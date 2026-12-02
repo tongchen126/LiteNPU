@@ -15,10 +15,11 @@
 3. **Portable Migen/LiteX Tile Engine & High-Speed `TensorDMA` (`U4`–`U5` — `core/`, `frontend/`)**:
    - Output-stationary `[TM, TN]` Tile Engine owning the full inner $K$-reduction loop, `SIMD_K x LANES_N` signed `INT8xINT8 -> INT32` MAC array, on-chip `INT32` accumulator (supporting multi-chunk $K$ partial sums), and 4-stage pipelined 64-bit requantization epilogue.
    - 2D strided `TensorDMA` (`frontend/dma.py`) supporting dedicated **`128-bit`/`64-bit` `LiteDRAMNativePort`** (`fifo_depth >= 32`, `fifo_buffered=False`, full write-FIFO drain tracking per [example_custom_ip_dma.py](example_custom_ip_dma.py)) as well as **`Wishbone`** for unit simulation and SRAM-only SoCs.
-4. **Zero-Malloc Bare-Metal C99 Runtime & Pluggable HAL (`U6` — `software/`)**:
-   - Verifies `PackageHeader`, IEEE CRC32, and hardware `CAPS0`/`CAPS1`/`DTYPE_MASK`, schedules Weight-Stationary or Activation-Stationary tile loops, enforces boundary-only dual-cache coherency (`flush_cpu_dcache()` + `flush_l2_cache()`), runs `NHWC im2col` + CPU fallback ops, and supports `EMBEDDED_C_ARRAY`, `SERIAL_UART` (`serialboot` & `"LXSL"` framed hot-load), `SPI_FLASH_MMAP`, `HOST_UPLOAD`, and `SDCARD_FAT32`.
-5. **Turnkey SoC Integration & Hardware Verification (`U7` — `soc/`, `bench/`)**:
-   - Single-call `add_litexnn(soc)` helper (`soc/integration.py`) and complete `XC7K70T` DDR2 target (`bench/xc7k70t_litexnn.py`) + automated on-board verification runner (`bench/run_hw_test.py`).
+4. **Zero-Malloc Bare-Metal C99 Runtime, Persistent Job Scheduler & Pluggable HAL (`U6` — `software/`)**:
+   - Verifies `PackageHeader`, IEEE CRC32, and hardware `CAPS0`/`CAPS1`/`DTYPE_MASK`, schedules Weight-Stationary or Activation-Stationary tile loops, enforces boundary-only dual-cache coherency (`flush_cpu_dcache()` + `flush_l2_cache()`), and runs `NHWC im2col` + CPU fallback ops.
+   - Includes a **model-agnostic persistent soft-core job scheduler** (`software/src/litexnn_scheduler.c`, standalone firmware in `software/firmware/`) that continuously polls the hardware `sched_pending` CSR (`SchedulerCSR`), executes queued 64-byte `JobDesc` slots across arbitrary models in DDR (caching initialized `litexnn_context_t` across consecutive same-model jobs), and supports live dynamic job addition and non-running job cancellation over SDCard `boot.json`, BIOS `serialboot`, or framed `"LXSL"` UART commands.
+5. **Turnkey SoC Integration & Clean Hardware Benchmark Loader (`U7` — `soc/`, `bench/`)**:
+   - Single-call `add_litexnn(soc)` helper (`soc/integration.py` pairing `TileEngine`, `TensorDMA`, and atomic `SchedulerCSR`), `XC7K70T` DDR2 target (`bench/xc7k70t_litexnn.py`), multi-segment DDR/SDCard staging & `"LXSL"` host client (`bench/loader.py`), and slim hardware verification runner (`bench/run_hw_test.py`).
 
 ---
 

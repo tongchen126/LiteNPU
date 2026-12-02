@@ -10,11 +10,73 @@ from migen import *
 
 from litex.gen import *
 from litex.soc.interconnect import wishbone
+from litex.soc.interconnect.csr import *
 from litex.soc.interconnect.csr_eventmanager import EventManager, EventSourceProcess
 
 from litexnn.common import DType, HardwareConfig
 from litexnn.core.engine import TileEngine
 from litexnn.frontend.dma import TensorDMA
+
+
+# Job Scheduler CSR Bank ---------------------------------------------------------------------------
+
+class SchedulerCSR(LiteXModule):
+    """Hardware-backed atomic pending job counter & table pointer CSR bank for the soft-core scheduler."""
+    def __init__(self):
+        self.pending = CSRStatus(
+            32,
+            description="Signed 32-bit pending job count polled by the soft-core scheduler.",
+        )
+        self.pending_set = CSRStorage(
+            32,
+            description="Write non-negative count to initialize/reset pending job count.",
+        )
+        self.pending_delta = CSRStorage(
+            32,
+            description="Write signed 32-bit delta (+k on add, -1 on complete/cancel) atomically.",
+        )
+        self.table_base = CSRStorage(
+            32,
+            reset=0,
+            description="Physical DDR base address of the 64B-aligned litexnn_job_table_t.",
+        )
+        self.status = CSRStorage(
+            32,
+            reset=0,
+            description="Scheduler telemetry status word updated by soft-core.",
+        )
+
+        # # #
+
+        pending_cnt = Signal((32, True), reset=0)
+        set_val     = Signal((32, True))
+        delta_val   = Signal((32, True))
+        next_sum    = Signal((33, True))
+
+        self.comb += [
+            set_val.eq(self.pending_set.storage),
+            delta_val.eq(self.pending_delta.storage),
+            next_sum.eq(pending_cnt + delta_val),
+            self.pending.status.eq(pending_cnt),
+        ]
+
+        self.sync += [
+            If(self.pending_set.re,
+                If(set_val < 0,
+                    pending_cnt.eq(0),
+                ).Else(
+                    pending_cnt.eq(set_val),
+                )
+            ).Elif(self.pending_delta.re,
+                If(next_sum <= 0,
+                    pending_cnt.eq(0),
+                ).Elif(next_sum > 0x7FFFFFFF,
+                    pending_cnt.eq(0x7FFFFFFF),
+                ).Else(
+                    pending_cnt.eq(next_sum[:32]),
+                )
+            )
+        ]
 
 
 # LiteXNN SoC Core Wrapper -------------------------------------------------------------------------
@@ -57,6 +119,8 @@ class LiteXNNCore(LiteXModule):
                 description = "Tile Engine tile completion rising-edge interrupt.",
             )
             self.ev.finalize()
+
+        self.sched = SchedulerCSR()
 
         # # #
 

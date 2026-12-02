@@ -80,6 +80,9 @@ static inline void *litexnn_memset(void *dst, int val, size_t n)
 #define LITEXNN_ERR_HAL_TIMEOUT       (-13)
 #define LITEXNN_ERR_BOUNDS            (-14)
 #define LITEXNN_ERR_IO                (-15)
+#define LITEXNN_ERR_JOB_TABLE_FULL    (-16)
+#define LITEXNN_ERR_JOB_NOT_FOUND     (-17)
+#define LITEXNN_ERR_JOB_BUSY          (-18)
 
 /* Tile Engine CSR bit definitions (matches doc/ONNX-LiteX-FPGA-v2.md section 3.5) */
 #define LITEXNN_CTRL_START           (1u << 0)
@@ -144,6 +147,16 @@ void litexnn_hal_sync_for_cpu(const void *addr, uint32_t bytes);
 
 void litexnn_hal_get_perf(litexnn_hal_perf_t *perf_out);
 void litexnn_hal_reset_perf(void);
+
+/* Scheduler Queue & Status Register HAL (implemented by litexnn_hal_sw.c and litexnn_hal_litex.c) */
+int32_t   litexnn_hal_sched_get_pending(void);
+void      litexnn_hal_sched_set_pending(int32_t count);
+int32_t   litexnn_hal_sched_add_pending(int32_t delta);
+uintptr_t litexnn_hal_sched_get_table_base(void);
+void      litexnn_hal_sched_set_table_base(uintptr_t addr);
+uint32_t  litexnn_hal_sched_get_status(void);
+void      litexnn_hal_sched_set_status(uint32_t status_word);
+uint32_t  litexnn_hal_read_cycles32(void);
 
 /* Host Software Emulation configuration hooks (implemented in litexnn_hal_sw.c) */
 void litexnn_hal_sw_set_caps(const litexnn_hw_caps_t *caps);

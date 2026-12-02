@@ -325,26 +325,22 @@ class TestCompilerU1ToU3(unittest.TestCase):
                 # 4. Verify C99 header compiles cleanly with GCC and matches binary byte-for-byte.
                 gcc = shutil.which("gcc")
                 if gcc is not None:
-                    c_src = os.path.join(self.work_dir, f"{key}_verify.c")
-                    c_exe = os.path.join(self.work_dir, f"{key}_verify")
-                    inc_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "software", "include"))
-                    with open(c_src, "w", encoding="utf-8") as f:
-                        f.write(
-                            '#include <stdio.h>\n'
-                            '#include <string.h>\n'
-                            '#include "litexnn_abi.h"\n'
-                            f'#include "{os.path.basename(hdr_path)}"\n'
-                            'int main(void) {\n'
-                            '    const litexnn_pkg_header_t *h = (const litexnn_pkg_header_t *)litexnn_model_pkg;\n'
-                            '    if (sizeof(litexnn_model_pkg) != LITEXNN_MODEL_PKG_LEN) return 1;\n'
-                            '    if (h->magic != LITEXNN_PKG_MAGIC) return 2;\n'
-                            f'    if (h->num_layers != {hdr.num_layers}u) return 3;\n'
-                            f'    if (h->payload_crc32 != 0x{hdr.payload_crc32:08x}u) return 4;\n'
-                            '    return 0;\n'
-                            '}\n'
-                        )
+                    test_dir = os.path.dirname(os.path.abspath(__file__))
+                    c_src    = os.path.join(test_dir, "c_fixtures", "pkg_header_check.c")
+                    c_exe    = os.path.join(self.work_dir, f"{key}_verify")
+                    inc_dir  = os.path.abspath(os.path.join(test_dir, "..", "software", "include"))
                     subprocess.run(
-                        [gcc, "-std=c11", "-O2", "-Wall", "-Werror", f"-I{inc_dir}", f"-I{self.work_dir}", c_src, "-o", c_exe],
+                        [
+                            gcc,
+                            "-std=c11", "-O2", "-Wall", "-Werror",
+                            f"-I{inc_dir}",
+                            f"-I{self.work_dir}",
+                            f'-DMODEL_HDR_FILE="{os.path.basename(hdr_path)}"',
+                            f"-DEXPECTED_LAYERS={hdr.num_layers}u",
+                            f"-DEXPECTED_CRC=0x{hdr.payload_crc32:08x}u",
+                            c_src,
+                            "-o", c_exe,
+                        ],
                         check=True,
                     )
                     subprocess.run([c_exe], check=True)

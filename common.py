@@ -9,15 +9,22 @@
 import zlib
 import struct
 from enum import IntEnum, IntFlag
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
 # ABI Constants ------------------------------------------------------------------------------------
 
-LITEXNN_PKG_MAGIC   = 0x4E4E584C  # Little-endian ASCII "LXNN".
-LITEXNN_ABI_VERSION = 2           # v2 architecture ABI.
-LITEXNN_ALIGN_BYTES = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
+LITEXNN_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".
+LITEXNN_ABI_VERSION     = 2           # v2 architecture ABI.
+LITEXNN_ALIGN_BYTES     = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
+
+LITEXNN_JOB_MAGIC       = 0x424A584C  # Little-endian ASCII "LXJB".
+LITEXNN_JOB_ABI_VERSION = 2           # v2 job scheduler ABI.
+
+LITEXNN_SERIAL_SYNC     = 0x4C58534C  # Little-endian ASCII "LXSL".
+LITEXNN_SERIAL_ACK      = 0x06
+LITEXNN_SERIAL_NAK      = 0x15
 
 # Format & Operator Enumerations -------------------------------------------------------------------
 
@@ -115,6 +122,53 @@ class ModelSource(IntEnum):
     SPI_FLASH_MMAP   = 2  # Memory-mapped SPI NOR flash region via LiteSPI.
     SDCARD_FAT32     = 3  # Loaded from FAT32 SD card via LiteSDCard + libfatfs.
     SERIAL_UART      = 4  # Loaded over LiteX UART (BIOS serialboot or framed LXSL hot-load).
+
+
+class SerialCmd(IntEnum):
+    """Framed runtime UART hot-load & scheduler control commands ('LXSL' protocol)."""
+    PING         = 0x01
+    LOAD_PKG     = 0x02
+    LOAD_IN      = 0x03
+    RUN          = 0x04
+    WRITE_MEM    = 0x10
+    READ_MEM     = 0x11
+    ADD_JOB      = 0x12
+    REMOVE_JOB   = 0x13
+    QUERY_STATUS = 0x14
+    SET_TABLE    = 0x15
+    REBOOT       = 0x1F
+    REPLY        = 0x80
+
+
+LITEXNN_SERIAL_CMD_PING         = int(SerialCmd.PING)
+LITEXNN_SERIAL_CMD_LOAD_PKG     = int(SerialCmd.LOAD_PKG)
+LITEXNN_SERIAL_CMD_LOAD_IN      = int(SerialCmd.LOAD_IN)
+LITEXNN_SERIAL_CMD_RUN          = int(SerialCmd.RUN)
+LITEXNN_SERIAL_CMD_WRITE_MEM    = int(SerialCmd.WRITE_MEM)
+LITEXNN_SERIAL_CMD_READ_MEM     = int(SerialCmd.READ_MEM)
+LITEXNN_SERIAL_CMD_ADD_JOB      = int(SerialCmd.ADD_JOB)
+LITEXNN_SERIAL_CMD_REMOVE_JOB   = int(SerialCmd.REMOVE_JOB)
+LITEXNN_SERIAL_CMD_QUERY_STATUS = int(SerialCmd.QUERY_STATUS)
+LITEXNN_SERIAL_CMD_SET_TABLE    = int(SerialCmd.SET_TABLE)
+LITEXNN_SERIAL_CMD_REBOOT       = int(SerialCmd.REBOOT)
+LITEXNN_SERIAL_CMD_REPLY        = int(SerialCmd.REPLY)
+
+
+class JobState(IntEnum):
+    """Job scheduler slot lifecycle states."""
+    FREE      = 0
+    WRITING   = 1
+    PENDING   = 2
+    RUNNING   = 3
+    DONE      = 4
+    ERROR     = 5
+    CANCELLED = 6
+
+
+class JobFlags(IntFlag):
+    """Per-job execution and lifecycle flags."""
+    NONE      = 0
+    AUTO_FREE = 1 << 0
 
 
 # Hardware Capability Descriptor -------------------------------------------------------------------
@@ -471,6 +525,157 @@ class ChannelEpilogue:
             raise ValueError(f"Buffer too short for ChannelEpilogue ({len(buf)} < {cls.SIZE_BYTES}).")
         eff_bias, mult, rshift, _, _, _ = struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES])
         return cls(effective_bias=eff_bias, mult=mult, rshift=rshift)
+
+
+# Binary Job Scheduler ABI (64-byte Table Header + 64-byte Job Descriptors) ------------------------
+
+@dataclass
+class JobTableHeader:
+    """64-byte little-endian header at offset 0 of a DDR job scheduler table (`litexnn_job_table_t`)."""
+    STRUCT_FMT = "<IIIiIIiiIIIIIIII"
+    SIZE_BYTES = 64
+
+    magic:               int = LITEXNN_JOB_MAGIC
+    abi_version:         int = LITEXNN_JOB_ABI_VERSION
+    capacity:            int = 64
+    boot_pending:        int = 0
+    default_arena_addr:  int = 0
+    default_arena_bytes: int = 0
+    active_slot:         int = -1
+    active_job_id:       int = -1
+    next_seq:            int = 0
+    completed_jobs:      int = 0
+    failed_jobs:         int = 0
+    cancelled_jobs:      int = 0
+    flags:               int = 0
+    reserved0:           int = 0
+    reserved1:           int = 0
+    reserved2:           int = 0
+
+    def pack(self) -> bytes:
+        assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
+        return struct.pack(
+            self.STRUCT_FMT,
+            int(self.magic) & 0xFFFFFFFF,
+            int(self.abi_version) & 0xFFFFFFFF,
+            int(self.capacity) & 0xFFFFFFFF,
+            int(self.boot_pending),
+            int(self.default_arena_addr) & 0xFFFFFFFF,
+            int(self.default_arena_bytes) & 0xFFFFFFFF,
+            int(self.active_slot),
+            int(self.active_job_id),
+            int(self.next_seq) & 0xFFFFFFFF,
+            int(self.completed_jobs) & 0xFFFFFFFF,
+            int(self.failed_jobs) & 0xFFFFFFFF,
+            int(self.cancelled_jobs) & 0xFFFFFFFF,
+            int(self.flags) & 0xFFFFFFFF,
+            int(self.reserved0) & 0xFFFFFFFF,
+            int(self.reserved1) & 0xFFFFFFFF,
+            int(self.reserved2) & 0xFFFFFFFF,
+        )
+
+    @classmethod
+    def unpack(cls, buf: bytes) -> "JobTableHeader":
+        if len(buf) < cls.SIZE_BYTES:
+            raise ValueError(f"Buffer too short for JobTableHeader ({len(buf)} < {cls.SIZE_BYTES}).")
+        hdr = cls(*struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
+        if hdr.magic != LITEXNN_JOB_MAGIC:
+            raise ValueError(f"Invalid LiteXNN job table magic: 0x{hdr.magic:08x}.")
+        if hdr.abi_version != LITEXNN_JOB_ABI_VERSION:
+            raise ValueError(
+                f"Unsupported LiteXNN job table ABI version {hdr.abi_version} "
+                f"(expected {LITEXNN_JOB_ABI_VERSION})."
+            )
+        return hdr
+
+
+@dataclass
+class JobDesc:
+    """64-byte little-endian per-slot job descriptor (`litexnn_job_desc_t`)."""
+    STRUCT_FMT = "<IBbHIIIIIIIIiIQQ"
+    SIZE_BYTES = 64
+
+    job_id:          int = 0
+    state:           int = int(JobState.FREE)
+    priority:        int = 0
+    flags:           int = int(JobFlags.NONE)
+    submit_seq:      int = 0
+    pkg_addr:        int = 0
+    pkg_bytes:       int = 0
+    input_addr:      int = 0
+    output_addr:     int = 0
+    arena_addr:      int = 0
+    arena_bytes:     int = 0
+    max_k_chunk:     int = 0
+    result_rc:       int = 0
+    cpu_cycles:      int = 0
+    hw_cycles:       int = 0
+    hw_stall_cycles: int = 0
+
+    def pack(self) -> bytes:
+        assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
+        return struct.pack(
+            self.STRUCT_FMT,
+            int(self.job_id) & 0xFFFFFFFF,
+            int(self.state) & 0xFF,
+            int(self.priority),
+            int(self.flags) & 0xFFFF,
+            int(self.submit_seq) & 0xFFFFFFFF,
+            int(self.pkg_addr) & 0xFFFFFFFF,
+            int(self.pkg_bytes) & 0xFFFFFFFF,
+            int(self.input_addr) & 0xFFFFFFFF,
+            int(self.output_addr) & 0xFFFFFFFF,
+            int(self.arena_addr) & 0xFFFFFFFF,
+            int(self.arena_bytes) & 0xFFFFFFFF,
+            int(self.max_k_chunk) & 0xFFFFFFFF,
+            int(self.result_rc),
+            int(self.cpu_cycles) & 0xFFFFFFFF,
+            int(self.hw_cycles) & 0xFFFFFFFFFFFFFFFF,
+            int(self.hw_stall_cycles) & 0xFFFFFFFFFFFFFFFF,
+        )
+
+    @classmethod
+    def unpack(cls, buf: bytes) -> "JobDesc":
+        if len(buf) < cls.SIZE_BYTES:
+            raise ValueError(f"Buffer too short for JobDesc ({len(buf)} < {cls.SIZE_BYTES}).")
+        return cls(*struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
+
+
+def pack_job_table(
+    header: JobTableHeader,
+    jobs: list[JobDesc],
+    capacity: int | None = None,
+) -> bytes:
+    """Serialize a `JobTableHeader` and `capacity` 64-byte `JobDesc` slots into a contiguous image."""
+    cap = int(header.capacity) if capacity is None else int(capacity)
+    if cap < 0:
+        raise ValueError(f"Job table capacity must be non-negative, got {cap}.")
+    if len(jobs) > cap:
+        raise ValueError(f"Number of jobs ({len(jobs)}) exceeds job table capacity ({cap}).")
+
+    hdr = replace(header, capacity=cap)
+    chunks = [hdr.pack()]
+    for job in jobs:
+        chunks.append(job.pack())
+    if len(jobs) < cap:
+        empty_slot = JobDesc().pack()
+        chunks.append(empty_slot * (cap - len(jobs)))
+    return b"".join(chunks)
+
+
+def unpack_job_table(buf: bytes) -> tuple[JobTableHeader, list[JobDesc]]:
+    """Unpack a serialized DDR job table image into `(JobTableHeader, list[JobDesc])`."""
+    hdr = JobTableHeader.unpack(buf)
+    expected_bytes = JobTableHeader.SIZE_BYTES + hdr.capacity * JobDesc.SIZE_BYTES
+    if len(buf) < expected_bytes:
+        raise ValueError(
+            f"Buffer too short for JobTable capacity={hdr.capacity} ({len(buf)} < {expected_bytes})."
+        )
+    jobs: list[JobDesc] = []
+    for i in range(hdr.capacity):
+        off = JobTableHeader.SIZE_BYTES + i * JobDesc.SIZE_BYTES
+        jobs.append(JobDesc.unpack(buf[off:off + JobDesc.SIZE_BYTES]))
+    return hdr, jobs
 
 
 def align_up(value: int, alignment: int = LITEXNN_ALIGN_BYTES) -> int:

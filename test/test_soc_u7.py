@@ -114,6 +114,8 @@ class TestSoCU7(unittest.TestCase):
         self.assertIn("#define LITEXNN_DMA_WISHBONE", soc_hdr)
         self.assertIn("CSR_LITEXNN_ENGINE_CAPS0_ADDR", csr_hdr)
         self.assertIn("CSR_LITEXNN_EV_PENDING_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_SCHED_PENDING_ADDR", csr_hdr)
+        self.assertIn("litexnn_sched_pending_delta_write", csr_hdr)
         self.assertIn("litexnn_engine_caps0_read", csr_hdr)
 
         # Build a real multi-tile [M=16, N=16, K=16] GEMM `litexnn_pkg.bin` for `(TM=8, TN=8, TK=8, SIMD_K=4)`.
@@ -241,16 +243,34 @@ class TestSoCU7(unittest.TestCase):
             got_out = np.frombuffer(bytes(out_bytes), dtype=np.int8).reshape(16, 16)
             np.testing.assert_array_equal(got_out, golden_out)
 
+            # Verify hardware SchedulerCSR (`pending`, `pending_set`, `pending_delta`, `table_base`, `status`)!
+            # Offsets after `engine` (0x00..0x3C) and `ev` (0x40..0x48): `sched` starts at 0x4C.
+            self.assertEqual((yield from csr_rd(0x4C)), 0)
+            yield from csr_wr(0x50, 2)               # pending_set = 2
+            self.assertEqual((yield from csr_rd(0x4C)), 2)
+            yield from csr_wr(0x54, 3)               # pending_delta = +3 -> 5
+            self.assertEqual((yield from csr_rd(0x4C)), 5)
+            yield from csr_wr(0x54, (-2) & 0xFFFFFFFF)  # pending_delta = -2 -> 3
+            self.assertEqual((yield from csr_rd(0x4C)), 3)
+            yield from csr_wr(0x54, (-10) & 0xFFFFFFFF) # underflow clamps cleanly to 0!
+            self.assertEqual((yield from csr_rd(0x4C)), 0)
+            yield from csr_wr(0x58, 0x40040000)      # table_base
+            self.assertEqual((yield from csr_rd(0x58)), 0x40040000)
+            yield from csr_wr(0x5C, 0x00050201)      # status
+            self.assertEqual((yield from csr_rd(0x5C)), 0x00050201)
+
         run_simulation(soc, tb())
 
     def test_02_xc7k70t_soc_elaboration_bios_and_baremetal_fw_build(self):
-        """Elaborate XC7K70T DDR2 SoC + BIOS + compile bare-metal `litexnn_fw.bin` against real `csr.h`."""
-        from bench.run_hw_test import prepare_and_build_hw_firmware
+        """Elaborate XC7K70T DDR2 SoC + BIOS + build model-agnostic `litexnn_scheduler_fw.bin`."""
+        from litexnn.bench.loader import DDRMemoryStager, export_sdcard_bundle
+        from litexnn.software import build_scheduler_firmware
 
         os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
         with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
             soc_out = Path(tmp) / "soc_xc7k70t"
             fw_work = Path(tmp) / "fw_work"
+            sd_out  = Path(tmp) / "sdcard_bundle"
 
             env = os.environ.copy()
             env["PATH"] = f"/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
@@ -272,39 +292,40 @@ class TestSoCU7(unittest.TestCase):
             csr_h = (soc_out / "software" / "include" / "generated" / "csr.h").read_text(encoding="utf-8")
             soc_h = (soc_out / "software" / "include" / "generated" / "soc.h").read_text(encoding="utf-8")
             self.assertIn("CSR_LITEXNN_ENGINE_CAPS0_ADDR", csr_h)
+            self.assertIn("CSR_LITEXNN_SCHED_PENDING_ADDR", csr_h)
+            self.assertIn("litexnn_sched_pending_delta_write", csr_h)
             self.assertIn("litexnn_engine_caps0_read", csr_h)
             self.assertIn("#define LITEXNN_DMA_NATIVE", soc_h)
 
-            fw_res = prepare_and_build_hw_firmware(
-                build_dir   = soc_out,
-                work_dir    = fw_work,
-                hw_cfg      = HardwareConfig(tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128),
-                num_samples = 4,
-                n_train     = 200,
-                epochs      = 2,
-                seed        = 42,
-            )
+            fw_res = build_scheduler_firmware(soc_build_dir=soc_out, output_dir=fw_work)
             self.assertTrue(Path(fw_res["bin_path"]).is_file())
             self.assertGreater(fw_res["bin_bytes"], 4096)
+            self.assertLess(fw_res["bin_bytes"], 131072)
 
-            # Verify every DMA-accessed global in `litexnn_fw.elf` sits in `main_ram` (>= 0x40000000) & 64B-aligned!
+            # Verify SDCard boot.json staging exporter.
+            stager = DDRMemoryStager()
+            stager.stage_bytes("dummy_pkg", b"\x00" * 128)
+            manifest = export_sdcard_bundle(
+                sd_out,
+                Path(fw_res["bin_path"]).read_bytes(),
+                stager.named_segments,
+            )
+            self.assertTrue(manifest.is_file())
+            self.assertTrue((sd_out / "boot.bin").is_file())
+
+            # Verify scheduler global `g_sched` in `litexnn_scheduler_fw.elf` sits in `main_ram` & 64B-aligned!
             nm_out = subprocess.check_output(
                 ["/usr/bin/riscv64-unknown-elf-nm", fw_res["elf_path"]],
                 text=True,
             )
-            checked_syms = {}
+            g_sched_addr = None
             for line in nm_out.splitlines():
                 parts = line.split()
-                if len(parts) == 3:
-                    addr_hex, _kind, sym = parts
-                    if sym in ("g_mlp_pkg", "g_cnn_pkg", "g_mlp_arena", "g_cnn_arena", "g_out_buf"):
-                        checked_syms[sym] = int(addr_hex, 16)
-
-            for sym in ("g_mlp_pkg", "g_cnn_pkg", "g_mlp_arena", "g_cnn_arena", "g_out_buf"):
-                self.assertIn(sym, checked_syms, f"Missing symbol {sym} in {fw_res['elf_path']}")
-                addr = checked_syms[sym]
-                self.assertGreaterEqual(addr, 0x40000000, f"{sym} (0x{addr:08x}) is not in main_ram!")
-                self.assertEqual(addr % 64, 0, f"{sym} (0x{addr:08x}) is not 64-byte aligned!")
+                if len(parts) == 3 and parts[2] == "g_sched":
+                    g_sched_addr = int(parts[0], 16)
+            self.assertIsNotNone(g_sched_addr, f"Missing g_sched in {fw_res['elf_path']}")
+            self.assertGreaterEqual(g_sched_addr, 0x40000000)
+            self.assertEqual(g_sched_addr % 64, 0)
 
 
 if __name__ == "__main__":

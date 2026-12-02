@@ -19,6 +19,8 @@ from litexnn.common import (
     DType,
     HardwareConfig,
     LayerDesc,
+    LayerFlags,
+    OpType,
     PackageHeader,
     align_up,
     compute_crc32,
@@ -182,6 +184,32 @@ def format_c_header(
     return "\n".join(lines)
 
 
+def compute_layer_ops(layer_descs: list[LayerDesc]) -> dict:
+    """Compute per-inference logical and tile-padded MAC / OP counts across HW-accelerated layers."""
+    logical_macs = 0
+    padded_macs = 0
+    for d in layer_descs:
+        if not (d.flags & int(LayerFlags.HW_ACCELERATED)):
+            continue
+        m_logical = int(d.out_h) * int(d.out_w)
+        n_logical = int(d.out_c)
+        if d.op_type == int(OpType.CONV2D):
+            kh = max((d.kernel_packed >> 12) & 0xF, 1)
+            kw = max((d.kernel_packed >> 8) & 0xF, 1)
+            k_logical = kh * kw * int(d.in_c)
+        else:
+            k_logical = int(d.in_c)
+        logical_macs += m_logical * n_logical * k_logical
+        padded_macs += int(d.m_padded) * int(d.n_padded) * int(d.k_padded)
+
+    return {
+        "logical_macs_per_inf": logical_macs,
+        "logical_ops_per_inf":  2 * logical_macs,
+        "padded_macs_per_inf":  padded_macs,
+        "padded_ops_per_inf":   2 * padded_macs,
+    }
+
+
 def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len: int) -> dict:
     """Build JSON-serializable compilation metadata dictionary."""
     return {
@@ -212,6 +240,7 @@ def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len:
         "weights_bytes":    header.weights_bytes,
         "epilogue_offset":  header.epilogue_offset,
         "epilogue_bytes":   header.epilogue_bytes,
+        **compute_layer_ops(lowered.layer_descs),
     }
 
 

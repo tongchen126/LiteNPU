@@ -95,27 +95,34 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── frontend/                               # [U5] `litexnn.frontend`: Memory bus & burst DMA stream adapters
 │   ├── __init__.py
 │   └── dma.py                              # Strided 2D `TensorDMA` (`LiteDRAMNativePort` + `Wishbone` backends)
-├── software/                               # [U6] `litexnn.software`: VexRiscv bare-metal C99 runtime & host HAL
-│   ├── __init__.py                         # Python helper locating C include/source paths for SoC/firmware builds
+├── software/                               # [U6] `litexnn.software`: VexRiscv bare-metal C99 runtime, scheduler & FW
+│   ├── __init__.py                         # Python helper locating C paths & building `litexnn_scheduler_fw.bin`
 │   ├── include/
-│   │   ├── litexnn_abi.h                   # 64B binary header/layer structs (`_Static_assert` checked)
-│   │   ├── litexnn_hal.h                   # Pluggable Tile HAL (Host SW emulation vs LiteX CSR + Cache flush)
-│   │   └── litexnn_runtime.h               # Public runtime API (`litexnn_init`, `litexnn_run`, loaders, stats)
-│   └── src/
-│       ├── litexnn_runtime.c               # CRC32, HW_CAPS check, topological graph & tile scheduler
-│       ├── litexnn_ops_cpu.c               # C99 `im2col_nhwc`, `MaxPool2D`, `AvgPool2D`, `Flatten`, `ArgMax`
-│       ├── litexnn_loader.c                # `EMBEDDED_C_ARRAY`, `SERIAL_UART` (`LXSL`), `SPI_FLASH`, `HOST_UPLOAD`
-│       ├── litexnn_hal_sw.c                # Host GCC bit-exact software Tile Engine backend
-│       └── litexnn_hal_litex.c             # Bare-metal LiteX CSR + `flush_cpu_dcache`/`flush_l2_cache` backend
+│   │   ├── litexnn_abi.h                   # 64B binary package/layer/job structs (`_Static_assert` checked)
+│   │   ├── litexnn_hal.h                   # Pluggable Tile + Scheduler CSR HAL (Host SW vs LiteX CSR + Cache)
+│   │   ├── litexnn_runtime.h               # Public graph runtime API (`litexnn_init`, `litexnn_run`, loaders)
+│   │   └── litexnn_scheduler.h             # Persistent job-table scheduler & framed `LXSL` control server API
+│   ├── src/
+│   │   ├── litexnn_runtime.c               # CRC32, HW_CAPS check, topological graph & tile scheduler
+│   │   ├── litexnn_scheduler.c             # Persistent `sched_pending` poller, dynamic job add/cancel, ctx cache
+│   │   ├── litexnn_ops_cpu.c               # C99 `im2col_nhwc`, `MaxPool2D`, `AvgPool2D`, `Flatten`, `ArgMax`
+│   │   ├── litexnn_loader.c                # `EMBEDDED_C_ARRAY`, `SERIAL_UART` (`LXSL`), `SPI_FLASH`, `HOST_UPLOAD`
+│   │   ├── litexnn_hal_sw.c                # Host GCC bit-exact software Tile + Scheduler CSR backend
+│   │   └── litexnn_hal_litex.c             # Bare-metal LiteX CSR + `flush_cpu_dcache`/`flush_l2_cache` backend
+│   └── firmware/                           # Standalone model-agnostic persistent RV32 scheduler firmware
+│       ├── Makefile
+│       ├── linker.ld
+│       └── main.c
 ├── soc/                                    # [U7] `litexnn.soc`: LiteX SoC integration wrapper
 │   ├── __init__.py
-│   └── integration.py                      # `LiteXNNCore` (glues `TileEngine` + `TensorDMA`) & `add_litexnn(soc)`
+│   └── integration.py                      # `LiteXNNCore` (`TileEngine` + `TensorDMA` + `SchedulerCSR`) & `add_litexnn`
 ├── examples/
 │   └── mnist_int8/                         # [U0] Self-contained MNIST training -> FP32 & INT8 QDQ ONNX + golden vectors
-├── bench/                                  # [U7] Board target & hardware verification scripts
+├── bench/                                  # [U7] Board target, DDR staging loader & hardware test runner
 │   ├── __init__.py
 │   ├── xc7k70t_litexnn.py                  # LiteXNN SoC target for HyVision XC7K70T (DDR2 NativePort + UART/JTAG)
-│   └── run_hw_test.py                      # Automated firmware build, `--load`, and UART/JTAG on-board test runner
+│   ├── loader.py                           # Multi-segment BIOS `serialboot`, SDCard `boot.json` & `LXSLClient`
+│   └── run_hw_test.py                      # Stages models/jobs into DDR & verifies live scheduler execution on FPGA
 └── test/                                   # Automated unit tests (`python3 -m unittest discover -s test -v`)
 ```
 

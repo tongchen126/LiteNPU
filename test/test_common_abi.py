@@ -14,17 +14,25 @@ import numpy as np
 
 from litexnn.common import (
     LITEXNN_ABI_VERSION,
+    LITEXNN_JOB_ABI_VERSION,
+    LITEXNN_JOB_MAGIC,
     LITEXNN_PKG_MAGIC,
     ActType,
     DType,
     HardwareConfig,
+    JobDesc,
+    JobFlags,
+    JobState,
+    JobTableHeader,
     LayerDesc,
     LayerFlags,
     OpType,
     PackageHeader,
     compute_crc32,
+    pack_job_table,
     quantize_multiplier,
     requantize_int32,
+    unpack_job_table,
 )
 
 
@@ -89,29 +97,67 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual(unpacked.abi_version, LITEXNN_ABI_VERSION)
         self.assertEqual(unpacked, hdr)
 
+    def test_job_table_and_desc_binary_roundtrip(self):
+        j0 = JobDesc(
+            job_id          = 101,
+            state           = int(JobState.PENDING),
+            priority        = 7,
+            flags           = int(JobFlags.AUTO_FREE),
+            submit_seq      = 0,
+            pkg_addr        = 0x40100000,
+            pkg_bytes       = 8192,
+            input_addr      = 0x40200000,
+            output_addr     = 0x40201000,
+            arena_addr      = 0x40080000,
+            arena_bytes     = 65536,
+            max_k_chunk     = 32,
+            result_rc       = 0,
+            cpu_cycles      = 12345,
+            hw_cycles       = 9876543210,
+            hw_stall_cycles = 4321,
+        )
+        raw_j0 = j0.pack()
+        self.assertEqual(len(raw_j0), 64)
+        self.assertEqual(JobDesc.unpack(raw_j0), j0)
+
+        thdr = JobTableHeader(
+            capacity            = 8,
+            boot_pending        = 1,
+            default_arena_addr  = 0x40080000,
+            default_arena_bytes = 0x00080000,
+            active_slot         = -1,
+            active_job_id       = -1,
+            next_seq            = 1,
+            completed_jobs      = 3,
+            failed_jobs         = 0,
+            cancelled_jobs      = 1,
+        )
+        raw_hdr = thdr.pack()
+        self.assertEqual(len(raw_hdr), 64)
+        unpacked_hdr = JobTableHeader.unpack(raw_hdr)
+        self.assertEqual(unpacked_hdr.magic, LITEXNN_JOB_MAGIC)
+        self.assertEqual(unpacked_hdr.abi_version, LITEXNN_JOB_ABI_VERSION)
+        self.assertEqual(unpacked_hdr, thdr)
+
+        tbl_blob = pack_job_table(thdr, [j0], capacity=8)
+        self.assertEqual(len(tbl_blob), (1 + 8) * 64)
+        got_hdr, got_slots = unpack_job_table(tbl_blob)
+        self.assertEqual(got_hdr, thdr)
+        self.assertEqual(len(got_slots), 8)
+        self.assertEqual(got_slots[0], j0)
+        self.assertEqual(got_slots[1].state, int(JobState.FREE))
+
     def test_c_header_abi_matches_python_structs(self):
         gcc = shutil.which("riscv64-unknown-elf-gcc") or shutil.which("gcc")
         if gcc is None:
             self.skipTest("No C compiler available.")
 
-        inc_dir = os.path.abspath(
-            os.path.join(os.path.dirname(__file__), "..", "software", "include")
-        )
+        test_dir = os.path.dirname(os.path.abspath(__file__))
+        inc_dir  = os.path.abspath(os.path.join(test_dir, "..", "software", "include"))
+        src      = os.path.join(test_dir, "c_fixtures", "abi_check.c")
         os.makedirs("/tmp/opencode", exist_ok=True)
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp:
-            src = os.path.join(tmp, "abi_check.c")
             obj = os.path.join(tmp, "abi_check.o")
-            with open(src, "w", encoding="utf-8") as f:
-                f.write(
-                    '#include <stddef.h>\n'
-                    '#include "litexnn_abi.h"\n'
-                    '_Static_assert(sizeof(litexnn_pkg_header_t) == 64, "hdr size");\n'
-                    '_Static_assert(sizeof(litexnn_layer_desc_t) == 64, "layer size");\n'
-                    '_Static_assert(offsetof(litexnn_pkg_header_t, payload_crc32) == 60, "crc off");\n'
-                    '_Static_assert(offsetof(litexnn_layer_desc_t, in_arena_off) == 28, "in_off");\n'
-                    '_Static_assert(offsetof(litexnn_layer_desc_t, clamp_min) == 52, "clamp_min");\n'
-                    'int litexnn_abi_ok(void) { return (int)LITEXNN_ABI_VERSION; }\n'
-                )
             subprocess.run([gcc, "-std=c11", "-Wall", "-Werror", f"-I{inc_dir}", "-c", src, "-o", obj], check=True)
             self.assertTrue(os.path.exists(obj))
 

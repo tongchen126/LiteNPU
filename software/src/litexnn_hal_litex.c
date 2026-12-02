@@ -326,3 +326,107 @@ void litexnn_hal_reset_perf(void)
     g_litex_perf.tile_dispatches = 0u;
     g_litex_perf.cache_flushes   = 0u;
 }
+
+#if !defined(CSR_LITEXNN_SCHED_PENDING_ADDR)
+static volatile int32_t   g_litex_sched_pending    = 0;
+static volatile uintptr_t g_litex_sched_table_base = 0u;
+static volatile uint32_t  g_litex_sched_status     = 0u;
+#endif
+
+int32_t litexnn_hal_sched_get_pending(void)
+{
+#if defined(CSR_LITEXNN_SCHED_PENDING_ADDR)
+    int32_t val = (int32_t)litexnn_sched_pending_read();
+    return (val < 0) ? 0 : val;
+#else
+    int32_t val = g_litex_sched_pending;
+    return (val < 0) ? 0 : val;
+#endif
+}
+
+void litexnn_hal_sched_set_pending(int32_t count)
+{
+    int32_t clamped = (count < 0) ? 0 : count;
+#if defined(CSR_LITEXNN_SCHED_PENDING_ADDR)
+    litexnn_sched_pending_set_write((uint32_t)clamped);
+#else
+    g_litex_sched_pending = clamped;
+#  if defined(CSR_CTRL_SCRATCH_ADDR)
+    ctrl_scratch_write((uint32_t)clamped);
+#  endif
+#endif
+}
+
+int32_t litexnn_hal_sched_add_pending(int32_t delta)
+{
+#if defined(CSR_LITEXNN_SCHED_PENDING_ADDR)
+    litexnn_sched_pending_delta_write((uint32_t)delta);
+    int32_t val = (int32_t)litexnn_sched_pending_read();
+    return (val < 0) ? 0 : val;
+#else
+    int64_t next = (int64_t)g_litex_sched_pending + (int64_t)delta;
+    if (next < 0) {
+        next = 0;
+    }
+    if (next > 0x7FFFFFFF) {
+        next = 0x7FFFFFFF;
+    }
+    g_litex_sched_pending = (int32_t)next;
+#  if defined(CSR_CTRL_SCRATCH_ADDR)
+    ctrl_scratch_write((uint32_t)g_litex_sched_pending);
+#  endif
+    return g_litex_sched_pending;
+#endif
+}
+
+uintptr_t litexnn_hal_sched_get_table_base(void)
+{
+#if defined(CSR_LITEXNN_SCHED_TABLE_BASE_ADDR)
+    return (uintptr_t)litexnn_sched_table_base_read();
+#else
+    return g_litex_sched_table_base;
+#endif
+}
+
+void litexnn_hal_sched_set_table_base(uintptr_t addr)
+{
+#if defined(CSR_LITEXNN_SCHED_TABLE_BASE_ADDR)
+    litexnn_sched_table_base_write((uint32_t)addr);
+#else
+    g_litex_sched_table_base = addr;
+#endif
+}
+
+uint32_t litexnn_hal_sched_get_status(void)
+{
+#if defined(CSR_LITEXNN_SCHED_STATUS_ADDR)
+    return litexnn_sched_status_read();
+#else
+    return g_litex_sched_status;
+#endif
+}
+
+void litexnn_hal_sched_set_status(uint32_t status_word)
+{
+#if defined(CSR_LITEXNN_SCHED_STATUS_ADDR)
+    litexnn_sched_status_write(status_word);
+#else
+    g_litex_sched_status = status_word;
+#endif
+}
+
+uint32_t litexnn_hal_read_cycles32(void)
+{
+#if defined(CSR_TIMER0_BASE)
+    if (timer0_en_read() == 0u || timer0_reload_read() != 0xFFFFFFFFu) {
+        timer0_en_write(0u);
+        timer0_reload_write(0xFFFFFFFFu);
+        timer0_load_write(0xFFFFFFFFu);
+        timer0_en_write(1u);
+    }
+    timer0_update_value_write(1u);
+    return 0xFFFFFFFFu - timer0_value_read();
+#else
+    return 0u;
+#endif
+}

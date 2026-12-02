@@ -27,8 +27,12 @@ static litexnn_hw_caps_t g_sw_caps = {
 /* Static on-chip [TM, TN] INT32 accumulators per simulated engine (zero malloc) */
 static int32_t g_sw_acc[LITEXNN_MAX_ENGINES][LITEXNN_MAX_TILE_DIM][LITEXNN_MAX_TILE_DIM];
 
-/* Cumulative HAL telemetry counters */
+/* Cumulative HAL telemetry counters & simulated scheduler CSR state */
 static litexnn_hal_perf_t g_sw_perf;
+static int32_t            g_sw_sched_pending;
+static uintptr_t          g_sw_sched_table_base;
+static uint32_t           g_sw_sched_status;
+static uint32_t           g_sw_cycles32;
 
 void litexnn_hal_sw_reset_default_caps(void)
 {
@@ -178,6 +182,7 @@ int litexnn_hal_run_tile(
 
     g_sw_perf.hw_cycles += sim_cycles;
     g_sw_perf.tile_dispatches += 1u;
+    g_sw_cycles32 += sim_cycles;
 
     if (cycles_out != NULL) {
         *cycles_out = sim_cycles;
@@ -212,4 +217,57 @@ void litexnn_hal_get_perf(litexnn_hal_perf_t *perf_out)
 void litexnn_hal_reset_perf(void)
 {
     litexnn_memset(&g_sw_perf, 0, sizeof(g_sw_perf));
+    g_sw_sched_pending    = 0;
+    g_sw_sched_table_base = 0u;
+    g_sw_sched_status     = 0u;
+    g_sw_cycles32         = 0u;
+}
+
+int32_t litexnn_hal_sched_get_pending(void)
+{
+    return g_sw_sched_pending;
+}
+
+void litexnn_hal_sched_set_pending(int32_t count)
+{
+    g_sw_sched_pending = (count < 0) ? 0 : count;
+}
+
+int32_t litexnn_hal_sched_add_pending(int32_t delta)
+{
+    int64_t next = (int64_t)g_sw_sched_pending + (int64_t)delta;
+    if (next < 0) {
+        next = 0;
+    }
+    if (next > 0x7FFFFFFF) {
+        next = 0x7FFFFFFF;
+    }
+    g_sw_sched_pending = (int32_t)next;
+    return g_sw_sched_pending;
+}
+
+uintptr_t litexnn_hal_sched_get_table_base(void)
+{
+    return g_sw_sched_table_base;
+}
+
+void litexnn_hal_sched_set_table_base(uintptr_t addr)
+{
+    g_sw_sched_table_base = addr;
+}
+
+uint32_t litexnn_hal_sched_get_status(void)
+{
+    return g_sw_sched_status;
+}
+
+void litexnn_hal_sched_set_status(uint32_t status_word)
+{
+    g_sw_sched_status = status_word;
+}
+
+uint32_t litexnn_hal_read_cycles32(void)
+{
+    g_sw_cycles32 += 1u;
+    return g_sw_cycles32;
 }

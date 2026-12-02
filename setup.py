@@ -34,10 +34,13 @@ setup(
         "litexnn.frontend",
         "litexnn.soc",
         "litexnn.software",
+        "litexnn.bench",
+        "litexnn.examples",
+        "litexnn.examples.mnist_int8",
     ],
     include_package_data          = True,
     package_data                  = {
-        "litexnn.software": ["include/*.h", "src/*.c", "Makefile"],
+        "litexnn.software": ["include/*.h", "src/*.c", "firmware/*"],
     },
     entry_points                  = {
         "console_scripts": [
