@@ -1,0 +1,33 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Binary, model & compiled artifacts
+*.onnx
+*.bin
+*.npz
+*.bit
+*.so
+*.o
+*.a
+*.elf
+*.docx
+
+# Simulation & Vivado outputs
+sim_output/
+xsim.dir/
+.Xil/
+*.vcd
+*.wdb
+*.pb
+*.jou
+*.log
+
+# Local design docs & scratchpad
+doc/
+Prompt.txt

@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+
+#
+# This file is part of LiteXNN.
+#
+# Copyright (c) 2026 LiteXNN Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# LiteXNN FPGA SoC Target for HyVision System HVS PCIe-OPT01 REV.F (XC7K70T-FBG676-1).
+#
+# Pairs a 100 MHz VexRiscv + 32-bit DDR2-800 (128-bit LiteDRAMNativePort) SoC with the
+# parameterizable LiteXNN Output-Stationary Tile Engine & Strided Burst TensorDMA (Unit U7).
+#
+
+import os
+import sys
+
+_LITEX_TEST_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _LITEX_TEST_DIR not in sys.path:
+    sys.path.insert(0, _LITEX_TEST_DIR)
+
+from migen import *
+
+from litex.gen import *
+
+from boards.platforms import xc7k70t_hyvision_pcie_opt01
+
+from litex.soc.integration.soc import *
+from litex.soc.integration.builder import *
+
+from litex.soc.cores.clock import *
+from litex.soc.cores.dna import S7DNA
+from litex.soc.cores.gpio import GPIOIn
+from litex.soc.cores.led import LedChaser
+from litex.soc.cores.xadc import S7SystemMonitor
+
+from litedram.common import PHYPadsReducer
+from litedram.core.controller import ControllerSettings
+from litedram.modules import K4T1G164QGBCE7
+from litedram.phy import s7ddrphy
+
+from litexnn.soc import add_litexnn
+
+# CRG ----------------------------------------------------------------------------------------------
+
+class _CRG(LiteXModule):
+    def __init__(self, platform, sys_clk_freq):
+        self.rst          = Signal()
+        self.cd_sys       = ClockDomain()
+        self.cd_sys2x     = ClockDomain()
+        self.cd_sys2x_dqs = ClockDomain()
+        self.cd_idelay    = ClockDomain()
+
+        # # #
+
+        clk200 = platform.request("clk200")
+
+        self.pll = pll = S7MMCM(speedgrade=-1)
+        self.comb += pll.reset.eq(self.rst)
+        pll.register_clkin(clk200, 200e6)
+        pll.create_clkout(self.cd_sys,       sys_clk_freq, margin=1e-3)
+        pll.create_clkout(self.cd_sys2x,     2 * sys_clk_freq, margin=1e-3)
+        pll.create_clkout(self.cd_sys2x_dqs, 2 * sys_clk_freq, phase=90, margin=1e-3)
+        pll.create_clkout(self.cd_idelay,    200e6, margin=1e-3)
+        platform.add_false_path_constraints(self.cd_sys.clk, pll.clkin)
+
+        self.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
+
+# LiteXNNSoC ---------------------------------------------------------------------------------------
+
+class LiteXNNSoC(SoCCore):
+    def __init__(
+        self,
+        toolchain        = "vivado",
+        sys_clk_freq     = 100e6,
+        ddram_width      = 32,
+        litexnn_mode     = "auto",
+        tile_m           = 16,
+        tile_n           = 16,
+        tile_k           = 16,
+        simd_k           = 8,
+        lanes_n          = 8,
+        dma_fifo_depth   = 32,
+        with_litexnn_irq = False,
+        with_dna         = False,
+        with_xadc        = False,
+        with_led_chaser  = True,
+        with_switches    = False,
+        with_spi_flash   = False,
+        **kwargs,
+    ):
+        if ddram_width not in (16, 32):
+            raise ValueError(f"Unsupported ddram_width={ddram_width}; expected 16 or 32.")
+
+        platform = xc7k70t_hyvision_pcie_opt01.Platform(toolchain=toolchain)
+
+        # CRG --------------------------------------------------------------------------------------
+        self.crg = _CRG(platform, sys_clk_freq)
+
+        # SoCCore ----------------------------------------------------------------------------------
+        kwargs.setdefault("uart_name", "serial")
+        SoCCore.__init__(
+            self,
+            platform,
+            sys_clk_freq,
+            ident = f"LiteXNN SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b)",
+            **kwargs,
+        )
+
+        # XADC -------------------------------------------------------------------------------------
+        if with_xadc:
+            self.xadc = S7SystemMonitor()
+
+        # DNA --------------------------------------------------------------------------------------
+        if with_dna:
+            self.dna = S7DNA()
+            self.dna.add_timing_constraints(platform, sys_clk_freq, self.crg.cd_sys.clk)
+
+        # DDR2 SDRAM (High-Bandwidth Tuned Controller) ---------------------------------------------
+        if not self.integrated_main_ram_size:
+            ddram_pads = platform.request("ddram")
+            chip1_pads = platform.request("ddram_chip1")
+            if ddram_width == 16:
+                phy_pads = PHYPadsReducer(ddram_pads, [0, 1])
+            else:
+                phy_pads = ddram_pads
+
+            self.ddrphy = s7ddrphy.K7DDRPHY(
+                pads         = phy_pads,
+                memtype      = "DDR2",
+                nphases      = 2,
+                sys_clk_freq = sys_clk_freq,
+            )
+
+            controller_settings = ControllerSettings(
+                cmd_buffer_depth    = 16,
+                cmd_buffer_buffered = False,
+                read_time           = 128,
+                write_time          = 64,
+                refresh_postponing  = 4,
+                with_auto_precharge = True,
+            )
+
+            self.add_sdram(
+                "sdram",
+                phy                    = self.ddrphy,
+                module                 = K4T1G164QGBCE7(sys_clk_freq, "1:2", speedgrade="800"),
+                l2_cache_size          = kwargs.get("l2_size", 8192),
+                l2_cache_bursting      = True,
+                l2_cache_refill_bypass = True,
+                controller_settings    = controller_settings,
+            )
+
+            if ddram_width == 16:
+                self.comb += [
+                    chip1_pads.cs_n.eq(1),
+                    chip1_pads.odt.eq(0),
+                ]
+            else:
+                ck_rst   = ResetSignal("sys") | self.ddrphy._rst.storage
+                cdly_rst = self.ddrphy._cdly_rst.wr_stb | self.ddrphy._rst.storage
+                cdly_inc = self.ddrphy._cdly_inc.wr_stb
+                for sig_name in ("cs_n", "odt"):
+                    pad = getattr(chip1_pads, sig_name)
+                    p0  = getattr(self.ddrphy.dfi.phases[0], sig_name)[0]
+                    p1  = getattr(self.ddrphy.dfi.phases[1], sig_name)[0]
+                    oq  = Signal()
+                    self.specials += Instance(
+                        "OSERDESE2",
+                        p_SERDES_MODE    = "MASTER",
+                        p_DATA_WIDTH     = 4,
+                        p_TRISTATE_WIDTH = 1,
+                        p_DATA_RATE_OQ   = "DDR",
+                        p_DATA_RATE_TQ   = "BUF",
+                        i_RST            = ck_rst,
+                        i_CLK            = ClockSignal("sys2x"),
+                        i_CLKDIV         = ClockSignal("sys"),
+                        i_D1             = p0,
+                        i_D2             = p0,
+                        i_D3             = p1,
+                        i_D4             = p1,
+                        i_D5             = 0,
+                        i_D6             = 0,
+                        i_D7             = 0,
+                        i_D8             = 0,
+                        i_OCE            = 1,
+                        o_OQ             = oq,
+                    )
+                    self.specials += Instance(
+                        "ODELAYE2",
+                        p_SIGNAL_PATTERN        = "DATA",
+                        p_DELAY_SRC             = "ODATAIN",
+                        p_CINVCTRL_SEL          = "FALSE",
+                        p_HIGH_PERFORMANCE_MODE = "TRUE",
+                        p_PIPE_SEL              = "FALSE",
+                        p_REFCLK_FREQUENCY      = 200.0,
+                        p_ODELAY_TYPE           = "VARIABLE",
+                        p_ODELAY_VALUE          = 0,
+                        i_C                     = ClockSignal("sys"),
+                        i_LD                    = cdly_rst,
+                        i_LDPIPEEN              = 0,
+                        i_CE                    = cdly_inc,
+                        i_INC                   = 1,
+                        o_ODATAIN               = oq,
+                        o_DATAOUT               = pad,
+                    )
+
+        # LiteXNN Hardware Tile Engine + Strided TensorDMA -----------------------------------------
+        add_litexnn(
+            self,
+            name       = "litexnn",
+            mode       = litexnn_mode,
+            tile_m     = tile_m,
+            tile_n     = tile_n,
+            tile_k     = tile_k,
+            simd_k     = simd_k,
+            lanes_n    = lanes_n,
+            fifo_depth = dma_fifo_depth,
+            with_irq   = with_litexnn_irq,
+        )
+
+        # SPI Flash --------------------------------------------------------------------------------
+        if with_spi_flash:
+            from litespi.modules import N25Q064A
+            from litespi.opcodes import SpiNorFlashOpCodes as Codes
+            self.add_spi_flash(mode="1x", module=N25Q064A(Codes.READ_1_1_1))
+
+        # Leds -------------------------------------------------------------------------------------
+        if with_led_chaser:
+            self.leds = LedChaser(
+                pads         = platform.request_all("user_led"),
+                sys_clk_freq = sys_clk_freq,
+            )
+
+        # Switches ---------------------------------------------------------------------------------
+        if with_switches:
+            self.switches = GPIOIn(pads=platform.request_all("user_sw"))
+
+# Build --------------------------------------------------------------------------------------------
+
+def main():
+    from litex.build.parser import LiteXArgumentParser
+    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteXNN SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
+    parser.add_target_argument("--sys-clk-freq",     default=100e6, type=float,                             help="System clock frequency.")
+    parser.add_target_argument("--ddram-width",      default=32, type=int, choices=[16, 32],                help="DDR2 data width in bits (16=128MB, 32=256MB).")
+    parser.add_target_argument("--litexnn-mode",     default="auto", choices=["auto", "native", "wishbone"], help="LiteXNN TensorDMA backend mode.")
+    parser.add_target_argument("--tile-m",           default=16, type=int,                                  help="TileEngine output-stationary M tile height.")
+    parser.add_target_argument("--tile-n",           default=16, type=int,                                  help="TileEngine output-stationary N tile width.")
+    parser.add_target_argument("--tile-k",           default=16, type=int,                                  help="TileEngine reduction K sub-tile depth.")
+    parser.add_target_argument("--simd-k",           default=8, type=int,                                   help="SIMD INT8 dot-product width per PE lane.")
+    parser.add_target_argument("--lanes-n",          default=8, type=int,                                   help="Number of parallel output-channel PE lanes.")
+    parser.add_target_argument("--dma-fifo-depth",   default=32, type=int,                                  help="TensorDMA read/write stream FIFO depth.")
+    parser.add_target_argument("--with-litexnn-irq", action="store_true",                                   help="Attach LiteXNN completion EventManager IRQ.")
+    parser.add_target_argument("--with-dna",         action="store_true",                                   help="Enable 7-Series DNA.")
+    parser.add_target_argument("--with-xadc",        action="store_true",                                   help="Enable 7-Series XADC.")
+    parser.add_target_argument("--with-switches",    action="store_true",                                   help="Enable DIP switches (SW1/SW2).")
+    parser.add_target_argument("--with-spi-flash",   action="store_true",                                   help="Enable memory-mapped SPI Flash (N25Q064A).")
+
+    parser.set_defaults(uart_name="serial")
+    args = parser.parse_args()
+
+    soc = LiteXNNSoC(
+        toolchain        = args.toolchain,
+        sys_clk_freq     = args.sys_clk_freq,
+        ddram_width      = args.ddram_width,
+        litexnn_mode     = args.litexnn_mode,
+        tile_m           = args.tile_m,
+        tile_n           = args.tile_n,
+        tile_k           = args.tile_k,
+        simd_k           = args.simd_k,
+        lanes_n          = args.lanes_n,
+        dma_fifo_depth   = args.dma_fifo_depth,
+        with_litexnn_irq = args.with_litexnn_irq,
+        with_dna         = args.with_dna,
+        with_xadc        = args.with_xadc,
+        with_switches    = args.with_switches,
+        with_spi_flash   = args.with_spi_flash,
+        **parser.soc_argdict,
+    )
+    builder = Builder(soc, **parser.builder_argdict)
+    if args.build:
+        builder.build(**parser.toolchain_argdict)
+
+    if args.load:
+        prog = soc.platform.create_programmer()
+        prog.load_bitstream(builder.get_bitstream_filename(mode="sram"))
+
+
+if __name__ == "__main__":
+    main()
