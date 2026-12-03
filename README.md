@@ -18,7 +18,7 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
 ```text
                         [Quantized ONNX (.onnx)]
                                    │
-                                   ▼  (litexnn_compile — optional standalone step)
+                                   ▼  (python3 compiler/cli.py — optional standalone step)
                            [litexnn_pkg.bin]
                                    │
 ┌──────────────────────────────────┼───────────────────────────────────────────────┐
@@ -28,11 +28,11 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
 │          ▼ --output-dir          │  Sole contract: csr.csv + gateware + bios.bin │
 │   [LiteX SoC Build Dir]          │                                               │
 │          │                       │                                               │
-│ Stage 1: Hardware & FW Builder   │  deploy/build_hw.py (litexnn_build_hw)        │
+│ Stage 1: Hardware & FW Builder   │  python3 deploy/build_hw.py                   │
 │          ▼ --hw-dir              │  Builds/collects fpga.bit, bios.bin,          │
 │   [HW Artifact Dir]              │  litexnn_scheduler_fw.bin & hw_manifest.json  │
 │          │                       │                                               │
-│ Stage 2: Deployment Bundler      │  deploy/bundle.py (litexnn_bundle)            │
+│ Stage 2: Deployment Bundler      │  python3 deploy/bundle.py                     │
 │          ├───────────────────────┘  Packs FW + models + optional initial jobs    │
 │          ▼ --bundle                 into a standalone, board-ready directory:    │
 │   [Deployment Bundle Dir]           fpga.bit, boot.bin, job_table.bin,           │
@@ -42,12 +42,11 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
 └──────────┬───────────────────────┬───────────────────────────────────────────────┘
            │                       │
            ▼ Manual / Live UART    ▼ Automated CI / Telemetry
-  deploy/transport.py       bench/run_hw_test.py
-     (litexnn_ctl)            (litexnn_hw_test)
-  - SFL serialboot upload   - Downloads bundle to FPGA
-  - Live "LXSL" UART cmds   - Verifies 0-ULP bit-exactness vs GoldenTileEmulator
-    (status/add/remove/mem) - Tests live LXSL job submission & slot reclamation
-                            - Reports E2E ms, HW Tile ms, Stall% & GOPS JSON/table
+  python3 deploy/transport.py  python3 bench/run_hw_test.py
+  - SFL serialboot upload      - Downloads bundle to FPGA
+  - Live "LXSL" UART cmds      - Verifies 0-ULP bit-exactness vs GoldenTileEmulator
+    (status/add/remove/mem)    - Tests live LXSL job submission & slot reclamation
+                               - Reports E2E ms, HW Tile ms, Stall% & GOPS JSON/table
 ```
 
 ### Stage Breakdown
@@ -55,17 +54,17 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
 1. **Stage 0 — Board SoC Target (`targets/<board>.py`, e.g. `targets/xc7k70t_litexnn.py`)**:
    - Standard LiteX `SoCCore` script calling `add_litexnn(soc, ...)`.
    - Exports hardware tile geometry and capabilities (`LITEXNN_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, `NUM_ENGINES`, `DTYPE_MASK`, `main_ram` base/size) directly into `csr.csv` constants alongside `build_info.json`, `gateware/*.bit`, and `software/bios/bios.bin`.
-2. **Stage 1 (File 1) — Universal Hardware & Scheduler Firmware Builder (`deploy/build_hw.py` / `litexnn_build_hw`)**:
+2. **Stage 1 (File 1) — Universal Hardware & Scheduler Firmware Builder (`deploy/build_hw.py`)**:
    - Invokes any board target script via subprocess (`--target ...`) or consumes an existing `--soc-dir`.
    - Compiles the model-agnostic persistent RV32 scheduler firmware (`software/firmware/` -> `litexnn_scheduler_fw.bin` & `.elf`) against the generated LiteX headers and collects `fpga.bit` (SRAM), `fpga.bin` (SPI, if generated), `bios.bin` (ROM BIOS), `csr.csv`, and a self-describing `hw_manifest.json`.
-3. **Stage 2 (File 2) — Board-Ready Deployment Bundle Generator (`deploy/bundle.py` / `litexnn_bundle`)**:
+3. **Stage 2 (File 2) — Board-Ready Deployment Bundle Generator (`deploy/bundle.py`)**:
    - Combines `--hw-dir` (or explicit `--bitstream`, `--firmware`, `--bios`, `--csr-csv`) with one or more `--model <[name=]path.onnx|.pkg.bin>` and optional initial `--input <[model=]path.npy|.npz|.bin>` into a standalone deployment folder used identically for production boot and hardware benchmarking:
      - `fpga.bit`, `bios.bin`, `boot.bin` (`0x40000000` scheduler FW), `job_table.bin` (`0x40040000`), `payload.bin` (`0x40100000` contiguous models + optional I/O tensors), `models/<name>.pkg.bin` + `<name>_meta.json`, `bundle_manifest.json`, and `boot.json`.
      - `boot.json` (`{"job_table.bin": "0x40040000", "payload.bin": "0x40100000", "boot.bin": "0x40000000", "bootargs": {"addr": "0x40000000"}}`) works out-of-the-box with **both** FAT32 MicroSD auto-boot and upstream `litex_term --images boot.json`.
-   - Prints the exact DDR memory map and copy-pasteable manual bring-up / `litexnn_ctl` debug commands on completion.
-4. **Host Transport & Live Debug Helper (`deploy/transport.py` / `litexnn_ctl`)**:
+   - Prints the exact DDR memory map and copy-pasteable manual bring-up / `python3 deploy/transport.py` debug commands on completion.
+4. **Host Transport & Live Debug Helper (`deploy/transport.py`)**:
    - Provides `load`, `status`, `read-mem`, `reboot`, and `commands` subcommands speaking LiteX BIOS `serialboot` (SFL) and the live framed `"LXSL"` UART protocol (`PING`, `QUERY_STATUS`, `ADD_JOB`, `REMOVE_JOB`, `READ_MEM`, `WRITE_MEM`, `REBOOT`).
-5. **Stage 3 (File 3) — Automated Hardware Verification & Benchmark Runner (`bench/run_hw_test.py` / `litexnn_hw_test`)**:
+5. **Stage 3 (File 3) — Automated Hardware Verification & Benchmark Runner (`bench/run_hw_test.py`)**:
    - Loads any pre-built `--bundle <dir>` (or auto-builds the default multi-model MNIST MLP + CNN benchmark bundle from `--hw-dir`), parses `[LITEXNN_SCHED_BOOT]`, `[HW_CAPS]`, and `[LITEXNN_SCHED_READY]` serial logs, checks **0-ULP byte-for-byte exactness** against `GoldenTileEmulator`, exercises live `LXSL` dynamic job submission and slot reclamation, and writes a performance table (`E2E ms`, `HW Tile ms`, `CPU Ovh%`, `Stall%`, `Padded GOPS`, `Logical GOPS`) + JSON report.
 
 ---
@@ -80,7 +79,7 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── README.md                               # Project documentation & usage guide
 ├── LICENSE                                 # BSD-2-Clause license
 ├── pyproject.toml                          # Setuptools build configuration
-├── setup.py                                # Flat package mapping & CLI entry points
+├── setup.py                                # Flat package mapping (`package_dir={"litexnn": "."}`)
 ├── __init__.py                             # Top-level package exports
 ├── common.py                               # DType/OpType/ActType enums, 64B ABI structs, fixed-point math
 ├── example_custom_ip_dma.py                # Standalone LiteDRAM NativePort burst DMA reference
@@ -90,7 +89,7 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── lowering.py                         # Tile blocking [TM, TN, TK], weight packing & arena planner
 │   ├── packer.py                           # Binary `litexnn_pkg.bin` serializer + CRC32
 │   ├── emulator.py                         # Bit-exact `GoldenTileEmulator` reference
-│   └── cli.py                              # `litexnn_compile` entry point
+│   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
 ├── core/                                   # Parameterizable Migen/LiteX compute datapath
 │   ├── pe.py                               # Unpack & `SIMD_K x LANES_N` parallel MAC array
 │   ├── accum.py                            # Output-stationary `[TM, TN]` INT32 accumulator bank
@@ -106,12 +105,12 @@ litexNN/                                    # Package root (`import litexnn`)
 │   └── integration.py                      # `LiteXNNCore` CSRs, interrupts & `add_litexnn(soc)`
 ├── targets/                                # Board-specific LiteX SoC targets (coupled ONLY via --output-dir)
 │   └── xc7k70t_litexnn.py                  # HyVision XC7K70T-FBG676-1 32-bit DDR2 NativePort target
-├── deploy/                                 # Hardware build, bundler & UART/JTAG transport tools
-│   ├── build_hw.py                         # [File 1] `litexnn_build_hw`
-│   ├── bundle.py                           # [File 2] `litexnn_bundle`
-│   └── transport.py                        # `litexnn_ctl` (SFL + live `LXSL` UART protocol)
+├── deploy/                                 # Hardware build, bundler & UART/JTAG transport scripts
+│   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`
+│   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`
+│   └── transport.py                        # `python3 deploy/transport.py` (SFL + live `LXSL` UART protocol)
 ├── bench/                                  # Hardware verification & telemetry runner
-│   └── run_hw_test.py                      # [File 3] `litexnn_hw_test`
+│   └── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`
 ├── examples/
 │   └── mnist_int8/                         # Self-contained MNIST trainer -> FP32 & INT8 QDQ ONNX + goldens
 └── test/                                   # Offline unit & RTL simulation suite (`unittest`)
@@ -125,28 +124,28 @@ litexNN/                                    # Package root (`import litexnn`)
 | `litexnn.software` | Portable C99 runtime (compiles for both host `gcc` native testing and `riscv64-unknown-elf-gcc` bare-metal) + persistent `LXSL` job scheduler firmware. |
 | `litexnn.soc` | `LiteXNNCore` LiteX module & `add_litexnn(soc)` helper exporting hardware geometry CSRs (`csr.csv`). |
 | `litexnn.targets` | Pure LiteX board SoC definitions (`xc7k70t_litexnn.py`). |
-| `litexnn.deploy` | `litexnn_build_hw`, `litexnn_bundle`, and `litexnn_ctl` host deployment and live UART control tools. |
-| `litexnn.bench` | `litexnn_hw_test` automated FPGA download, 0-ULP verification, live `LXSL` stress test, and GOPS profiler. |
+| `litexnn.deploy` | `deploy/build_hw.py`, `deploy/bundle.py`, and `deploy/transport.py` host deployment and live UART control scripts. |
+| `litexnn.bench` | `bench/run_hw_test.py` automated FPGA download, 0-ULP verification, live `LXSL` stress test, and GOPS profiler. |
 
 ---
 
-## 3. Installed CLI Tools Reference
+## 3. Command-Line Scripts Reference
 
-Installing the package (`pip install -e . --no-build-isolation`) exposes five console entry points:
+All tools are invoked directly as standard Python scripts (`python3 <script>.py <arguments>` from the `litexNN/` root — no custom console wrapper commands required):
 
-| CLI Command | Module | Purpose |
-|-------------|--------|---------|
-| `litexnn_compile` | `litexnn.compiler.cli` | Compile a quantized `.onnx` model into a standalone `.pkg.bin` (+ optional golden emulator check & JSON report). |
-| `litexnn_build_hw` | `litexnn.deploy.build_hw` | **Stage 1**: Build/collect board gateware (`fpga.bit`), LiteX `bios.bin`, persistent `litexnn_scheduler_fw.bin`, and `hw_manifest.json`. |
-| `litexnn_bundle` | `litexnn.deploy.bundle` | **Stage 2**: Pack hardware artifacts + `.onnx`/`.pkg.bin` models (+ optional initial inputs) into a bootable bundle (`boot.json`, `job_table.bin`, `payload.bin`). |
-| `litexnn_ctl` | `litexnn.deploy.transport` | Upload bundles via BIOS `serialboot`, inspect live scheduler `status`, read/write DDR (`read-mem`), `reboot`, or print manual helper `commands`. |
-| `litexnn_hw_test` | `litexnn.bench.run_hw_test` | **Stage 3**: Program FPGA, boot bundle, verify 0-ULP bit-exactness vs `GoldenTileEmulator`, test dynamic `LXSL` jobs, and record GOPS telemetry. |
+| Script Invocation | Module | Purpose |
+|-------------------|--------|---------|
+| `python3 compiler/cli.py` | `litexnn.compiler.cli` | Compile a quantized `.onnx` model into a standalone `.pkg.bin` (+ optional C99 header & JSON metadata). |
+| `python3 deploy/build_hw.py` | `litexnn.deploy.build_hw` | **Stage 1**: Build/collect board gateware (`fpga.bit`), LiteX `bios.bin`, persistent `litexnn_scheduler_fw.bin`, and `hw_manifest.json`. |
+| `python3 deploy/bundle.py` | `litexnn.deploy.bundle` | **Stage 2**: Pack hardware artifacts + `.onnx`/`.pkg.bin` models (+ optional initial inputs) into a bootable bundle (`boot.json`, `job_table.bin`, `payload.bin`). |
+| `python3 deploy/transport.py` | `litexnn.deploy.transport` | Upload bundles via BIOS `serialboot`, inspect live scheduler `status`, read/write DDR (`read-mem`), `reboot`, or print manual helper `commands`. |
+| `python3 bench/run_hw_test.py` | `litexnn.bench.run_hw_test` | **Stage 3**: Program FPGA, boot bundle, verify 0-ULP bit-exactness vs `GoldenTileEmulator`, test dynamic `LXSL` jobs, and record GOPS telemetry. |
 
 ---
 
 ## 4. DDR Memory Map (`MAIN_RAM` @ `0x40000000`)
 
-Both `litexnn_bundle` and `litexnn_scheduler_fw.bin` share a deterministic, self-describing DDR layout (while `LiteDRAMNativePort` DMA addresses `dram_offset = cpu_phys_addr - 0x40000000` directly):
+Both `deploy/bundle.py` and `litexnn_scheduler_fw.bin` share a deterministic, self-describing DDR layout (while `LiteDRAMNativePort` DMA addresses `dram_offset = cpu_phys_addr - 0x40000000` directly):
 
 | CPU Physical Address | NativePort Offset | Artifact | Contents |
 |----------------------|-------------------|----------|----------|
@@ -167,7 +166,7 @@ Both `litexnn_bundle` and `litexnn_scheduler_fw.bin` share a deterministic, self
 # 1. Load Vivado 2026.1 (needed for FPGA synthesis/bitstream or xsim RTL tests)
 source /root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh
 
-# 2. Prepend Conda environment (Python 3.11 + LiteX + ONNX/ORT + litexnn CLIs)
+# 2. Prepend Conda environment (Python 3.11 + LiteX + ONNX/ORT)
 export PATH="/root/conda_envs/litexR1/bin:$PATH"
 
 cd /root/workspace/fpga/litex_test/litexNN
@@ -178,11 +177,11 @@ cd /root/workspace/fpga/litex_test/litexNN
 
 ---
 
-### 5.1 Phase A — Build SoC Gateware & Persistent Scheduler Firmware (`targets/` -> `litexnn_build_hw`)
+### 5.1 Phase A — Build SoC Gateware & Persistent Scheduler Firmware (`targets/` -> `deploy/build_hw.py`)
 
 You can run Stage 0 and Stage 1 as **two explicit steps** or as a **single wrapper command**:
 
-#### Option 1: Explicit Two-Step Build (`targets/<board>.py` -> `litexnn_build_hw --soc-dir`)
+#### Option 1: Explicit Two-Step Build (`targets/<board>.py` -> `python3 deploy/build_hw.py --soc-dir`)
 ```sh
 # Step A1: Elaborate & synthesize the HyVision XC7K70T LiteXNN SoC
 python3 targets/xc7k70t_litexnn.py \
@@ -194,14 +193,14 @@ python3 targets/xc7k70t_litexnn.py \
   --output-dir /tmp/opencode/litexnn/soc_xc7k70t
 
 # Step A2: Compile persistent RV32 scheduler FW & package hw_manifest.json
-litexnn_build_hw \
+python3 deploy/build_hw.py \
   --soc-dir /tmp/opencode/litexnn/soc_xc7k70t \
   --output-dir /tmp/opencode/litexnn/hw_xc7k70t
 ```
 
-#### Option 2: One-Step Target + Firmware Build (`litexnn_build_hw --target`)
+#### Option 2: One-Step Target + Firmware Build (`python3 deploy/build_hw.py --target`)
 ```sh
-litexnn_build_hw \
+python3 deploy/build_hw.py \
   --target targets/xc7k70t_litexnn.py \
   --output-dir /tmp/opencode/litexnn/hw_xc7k70t \
   -- --ddram-width=32 --sys-clk-freq=100e6 --tile-m=16 --tile-n=16 --tile-k=16 --simd-k=8 --lanes-n=8
@@ -211,14 +210,14 @@ litexnn_build_hw \
 When iterating on BIOS or scheduler firmware without changing RTL parameters:
 ```sh
 # Elaborate SoC + compile BIOS & scheduler firmware without running Vivado synthesis:
-litexnn_build_hw \
+python3 deploy/build_hw.py \
   --target targets/xc7k70t_litexnn.py \
   --no-compile-gateware \
   --output-dir /tmp/opencode/litexnn/hw_xc7k70t_sw \
   -- --ddram-width=32 --sys-clk-freq=100e6
 
 # Or rebuild scheduler firmware in-place while reusing an existing <output-dir>/soc/gateware/*.bit:
-litexnn_build_hw \
+python3 deploy/build_hw.py \
   --target targets/xc7k70t_litexnn.py \
   --reuse-bitstream \
   --output-dir /tmp/opencode/litexnn/hw_xc7k70t
@@ -226,7 +225,7 @@ litexnn_build_hw \
 
 ---
 
-### 5.2 Phase B — Export/Compile ONNX Models & Build Deployment Bundle (`litexnn_bundle`)
+### 5.2 Phase B — Export/Compile ONNX Models & Build Deployment Bundle (`deploy/bundle.py`)
 
 #### Step B1: Generate INT8 QDQ ONNX Models (and Optional Standalone `.pkg.bin`)
 ```sh
@@ -235,7 +234,7 @@ python3 examples/mnist_int8/train_export.py --arch mlp --output-dir /tmp/opencod
 python3 examples/mnist_int8/train_export.py --arch cnn --output-dir /tmp/opencode/litexnn/mnist_cnn
 
 # (Optional) Compile a single ONNX model to .pkg.bin (+ C99 header) directly
-litexnn_compile \
+python3 compiler/cli.py \
   --model /tmp/opencode/litexnn/mnist_cnn/mnist_cnn_int8_qdq.onnx \
   --output /tmp/opencode/litexnn/mnist_cnn/mnist_cnn.pkg.bin \
   --tile-m 16 --tile-n 16 --tile-k 16 --simd-k 8 --lanes-n 8 --dma-bus-width 128
@@ -244,7 +243,7 @@ litexnn_compile \
 #### Step B2 (Mode 1): Bundle from `--hw-dir` with Pre-Queued Boot Jobs
 Packs multiple models + initial test inputs (`boot_pending > 0`) so the board executes them immediately upon boot and then enters the live `LXSL` daemon loop:
 ```sh
-litexnn_bundle \
+python3 deploy/bundle.py \
   --hw-dir /tmp/opencode/litexnn/hw_xc7k70t \
   --model mlp=/tmp/opencode/litexnn/mnist_mlp/mnist_mlp_int8_qdq.onnx \
   --model cnn=/tmp/opencode/litexnn/mnist_cnn/mnist_cnn_int8_qdq.onnx \
@@ -257,7 +256,7 @@ litexnn_bundle \
 #### Step B2 (Mode 2): Bundle via Explicit File Paths (Pure Daemon Mode, `boot_pending=0`)
 Omitting `--input` stages model weights in DDR and boots directly into `[LITEXNN_SCHED_READY]`, waiting for live UART `LXSL` job submissions:
 ```sh
-litexnn_bundle \
+python3 deploy/bundle.py \
   --bitstream /tmp/opencode/litexnn/hw_xc7k70t/fpga.bit \
   --firmware  /tmp/opencode/litexnn/hw_xc7k70t/litexnn_scheduler_fw.bin \
   --bios      /tmp/opencode/litexnn/hw_xc7k70t/bios.bin \
@@ -282,34 +281,34 @@ litex_term /dev/ttyUSB0 --speed 115200 --images /tmp/opencode/litexnn/bundle_mni
 > **Interactive Prompt Tip**: Once `litex_term` opens, press **Enter** to get the `litex>` BIOS prompt, then type **`serialboot`** and press **Enter** to upload `job_table.bin`, `payload.bin`, and `boot.bin` over UART and jump to `0x40000000`. Press **`Ctrl+C` twice** to exit `litex_term`.
 > *(For boards with MicroSD slots, copying the contents of `bundle_mnist/` onto a FAT32 SD card boots the exact same `boot.json` automatically without a host PC.)*
 
-#### 2. Scripted Upload & Live `"LXSL"` UART Debugging (`litexnn_ctl`)
+#### 2. Scripted Upload & Live `"LXSL"` UART Debugging (`deploy/transport.py`)
 ```sh
 # Print copy-pasteable helper commands for any bundle or hardware directory
-litexnn_ctl commands --dir /tmp/opencode/litexnn/bundle_mnist --port /dev/ttyUSB0
+python3 deploy/transport.py commands --dir /tmp/opencode/litexnn/bundle_mnist --port /dev/ttyUSB0
 
 # Program SRAM (optional --load-bitstream) and upload bundle via SFL serialboot (auto-reboots if running)
-litexnn_ctl load --bundle /tmp/opencode/litexnn/bundle_mnist --load-bitstream --port /dev/ttyUSB0
+python3 deploy/transport.py load --bundle /tmp/opencode/litexnn/bundle_mnist --load-bitstream --port /dev/ttyUSB0
 
 # Query live scheduler status, active slots, and completed/failed job counts
-litexnn_ctl status --port /dev/ttyUSB0
+python3 deploy/transport.py status --port /dev/ttyUSB0
 
 # Read JobTable or output tensor bytes directly from DDR over live LXSL protocol
-litexnn_ctl read-mem --port /dev/ttyUSB0 --addr 0x40040000 --length 128
+python3 deploy/transport.py read-mem --port /dev/ttyUSB0 --addr 0x40040000 --length 128
 
 # Soft-reboot the scheduler back to the LiteX BIOS `litex>` prompt
-litexnn_ctl reboot --port /dev/ttyUSB0
+python3 deploy/transport.py reboot --port /dev/ttyUSB0
 ```
 
-#### 3. Automated End-to-End Verification & GOPS Benchmarking (`litexnn_hw_test`)
+#### 3. Automated End-to-End Verification & GOPS Benchmarking (`bench/run_hw_test.py`)
 ```sh
 # Verify an existing deployment bundle (0-ULP check + live LXSL dynamic job test + GOPS report)
-litexnn_hw_test \
+python3 bench/run_hw_test.py \
   --bundle /tmp/opencode/litexnn/bundle_mnist \
   --load --port /dev/ttyUSB0 \
   --out-json /tmp/opencode/litexnn/bundle_mnist/hw_test_report.json
 
 # Or auto-generate and run the full multi-model benchmark suite directly from --hw-dir
-litexnn_hw_test \
+python3 bench/run_hw_test.py \
   --hw-dir /tmp/opencode/litexnn/hw_xc7k70t \
   --work-dir /tmp/opencode/litexnn/bench_run \
   --load --port /dev/ttyUSB0
@@ -340,10 +339,10 @@ Adding a new LiteX-supported FPGA board requires **zero edits** to `compiler/`, 
    `add_litexnn(soc)` automatically allocates dedicated `LiteDRAMNativePort` DMA channels (when `soc.sdram` is present), registers CSRs, and exports `LITEXNN_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, and `main_ram` geometry into `csr.csv`.
 2. **Build Hardware & Scheduler Firmware** into a fresh `--output-dir`:
    ```sh
-   litexnn_build_hw --target targets/my_new_board_litexnn.py --output-dir /tmp/opencode/litexnn/hw_new_board
+   python3 deploy/build_hw.py --target targets/my_new_board_litexnn.py --output-dir /tmp/opencode/litexnn/hw_new_board
    ```
 3. **Bundle & Test**:
-   Pass `--hw-dir /tmp/opencode/litexnn/hw_new_board` directly to `litexnn_bundle` and `litexnn_hw_test`. Models are automatically compiled and tiled to match the new board's `csr.csv` hardware geometry.
+   Pass `--hw-dir /tmp/opencode/litexnn/hw_new_board` directly to `python3 deploy/bundle.py` and `python3 bench/run_hw_test.py`. Models are automatically compiled and tiled to match the new board's `csr.csv` hardware geometry.
 
 ---
 

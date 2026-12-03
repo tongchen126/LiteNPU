@@ -16,6 +16,7 @@
 #
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -28,6 +29,13 @@ import serial
 _LITEXNN_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _LITEXNN_ROOT not in sys.path:
     sys.path.insert(0, _LITEXNN_ROOT)
+if importlib.util.find_spec("litexnn") is None:
+    _spec = importlib.util.spec_from_file_location(
+        "litexnn", os.path.join(_LITEXNN_ROOT, "__init__.py"), submodule_search_locations=[_LITEXNN_ROOT]
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules["litexnn"] = _mod
+    _spec.loader.exec_module(_mod)
 
 from litexnn.common import (
     LITEXNN_ALIGN_BYTES,
@@ -428,12 +436,11 @@ def format_perf_summary_table(report: dict) -> str:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog        = "litexnn_hw_test",
         description = "Download a LiteXNN deployment bundle to FPGA, analyze serial logs, verify bit-exactness, and record performance.",
     )
-    p.add_argument("--bundle",        default=None, type=Path, help="Pre-built deployment bundle directory (from `litexnn_bundle`).")
+    p.add_argument("--bundle",        default=None, type=Path, help="Pre-built deployment bundle directory (from `deploy/bundle.py`).")
     p.add_argument("--hw-dir", "--build-dir", dest="hw_dir", default="/tmp/opencode/litexnn/soc_xc7k70t", type=Path,
-                   help="Board hardware directory (`litexnn_build_hw`) or LiteX SoC build directory when `--bundle` is omitted.")
+                   help="Board hardware directory (`deploy/build_hw.py`) or LiteX SoC build directory when `--bundle` is omitted.")
     p.add_argument("--work-dir",      default="/tmp/opencode/litexnn/hw_test_work", type=Path, help="Scratch directory for generated MNIST models, bundle & JSON report.")
     p.add_argument("--port",          default="/dev/ttyUSB0", help="Serial UART device.")
     p.add_argument("--baud",          default=115200, type=int, help="Serial UART baudrate.")

@@ -34,9 +34,9 @@
    - **FPGA Tile Engine** owns the entire inner $K$-reduction loop over `[TM, TN]` output tiles, INT32 accumulation, per-channel/per-tensor 64-bit fixed-point requantization, clamping/ReLU, and strided burst DDR read/write.
 3. **Decoupled Three-Stage Deployment Pipeline (`targets/` -> `deploy/` -> `bench/`)**:
    - **Board SoC Targets (`targets/`)**: Pure LiteX SoC definitions (`xc7k70t_litexnn.py`, etc.). Downstream code **never `import`s board target files**; the sole interface is the LiteX `--output-dir` (`csr.csv` carries `LITEXNN_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, `main_ram` base/size, and `build_info.json`).
-   - **File 1 — Universal Hardware & Firmware Builder (`deploy/build_hw.py` / `litexnn_build_hw`)**: Runs any board target script (or reuses `--soc-dir`) to generate FPGA bitstream (`fpga.bit`), ROM `bios.bin`, generic persistent scheduler firmware (`litexnn_scheduler_fw.bin`), and `hw_manifest.json`.
-   - **File 2 — Deployment Bundle Generator (`deploy/bundle.py` / `litexnn_bundle`)**: Combines bitstream + scheduler firmware + ONNX/`.pkg.bin` models (+ optional initial inputs/jobs) into a standalone, board-ready directory (`fpga.bit`, `boot.bin`, `job_table.bin`, `payload.bin`, `boot.json` compatible with both `litex_term --serial-boot --images` and FAT32 SDCard boot, `models/*`, `bundle_manifest.json`) and prints copy-pasteable manual debug/UART helper commands (`litexnn_ctl`).
-   - **File 3 — Hardware Verification & Performance Runner (`bench/run_hw_test.py` / `litexnn_hw_test`)**: Downloads any deployment bundle to FPGA, parses serial output, checks 0-ULP bit-exactness against `GoldenTileEmulator`, tests live `LXSL` dynamic job operations, and records cycle/stall/GOPS telemetry.
+   - **File 1 — Universal Hardware & Firmware Builder (`deploy/build_hw.py`)**: Runs any board target script (or reuses `--soc-dir`) to generate FPGA bitstream (`fpga.bit`), ROM `bios.bin`, generic persistent scheduler firmware (`litexnn_scheduler_fw.bin`), and `hw_manifest.json`.
+   - **File 2 — Deployment Bundle Generator (`deploy/bundle.py`)**: Combines bitstream + scheduler firmware + ONNX/`.pkg.bin` models (+ optional initial inputs/jobs) into a standalone, board-ready directory (`fpga.bit`, `boot.bin`, `job_table.bin`, `payload.bin`, `boot.json` compatible with both `litex_term --serial-boot --images` and FAT32 SDCard boot, `models/*`, `bundle_manifest.json`) and prints copy-pasteable manual debug/UART helper commands (`python3 deploy/transport.py`).
+   - **File 3 — Hardware Verification & Performance Runner (`bench/run_hw_test.py`)**: Downloads any deployment bundle to FPGA, parses serial output, checks 0-ULP bit-exactness against `GoldenTileEmulator`, tests live `LXSL` dynamic job operations, and records cycle/stall/GOPS telemetry.
 4. **High-Bandwidth Memory Access Discipline (`example_custom_ip_dma.py`)**:
    - **Never** attach production tensor DMA solely to 32-bit Wishbone (`~40–80 MiB/s`). In DDR SoCs, allocate dedicated `LiteDRAMNativePort`s via `self.sdram.crossbar.get_port()` (`128-bit` on 32-bit DDR2 @ 100 MHz -> `~1.35 GiB/s` measured) with `fifo_depth >= 32` on `LiteDRAMDMAReader` and `fifo_buffered=False` on `LiteDRAMDMAWriter`.
    - **Native Port Base Offset**: CPU Wishbone sees `MAIN_RAM` at `0x40000000`, whereas `LiteDRAMNativePort` starts at byte offset `0x00000000` (`dram_offset = cpu_phys_addr - MAIN_RAM_BASE`). Wait for both command done AND write-FIFO drain (`~writer.fifo.source.valid`) before signaling tile `done`.
@@ -52,7 +52,7 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── README.md                               # Project overview & quickstart commands
 ├── LICENSE                                 # BSD-2-Clause
 ├── pyproject.toml                          # Setuptools build config
-├── setup.py                                # Flat package mapping (`package_dir={"litexnn": "."}`) + CLIs
+├── setup.py                                # Flat package mapping (`package_dir={"litexnn": "."}`)
 ├── __init__.py                             # Top-level exports (`litexnn`)
 ├── common.py                               # Shared DType/OpType/ActType enums, 64B ABI structs, fixed-point math
 ├── example_custom_ip_dma.py                # Standalone LiteDRAM NativePort high-speed DMA reference
@@ -63,7 +63,7 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── lowering.py
 │   ├── packer.py
 │   ├── emulator.py
-│   └── cli.py                              # `litexnn_compile` CLI
+│   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
 ├── core/                                   # [U4] `litexnn.core`: Portable Migen/LiteX compute datapath
 │   ├── __init__.py
 │   ├── pe.py
@@ -84,14 +84,14 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── targets/                                # [U7] Decoupled board-specific LiteX SoC targets (coupled ONLY via `--output-dir`)
 │   ├── __init__.py
 │   └── xc7k70t_litexnn.py                  # HyVision XC7K70T DDR2 NativePort SoC target
-├── deploy/                                 # [U7] Core FPGA build, deployment bundler & host transport entry points
+├── deploy/                                 # [U7] Core FPGA build, deployment bundler & host transport scripts
 │   ├── __init__.py
-│   ├── build_hw.py                         # [File 1] `litexnn_build_hw`: bitstream + BIOS + scheduler FW builder
-│   ├── bundle.py                           # [File 2] `litexnn_bundle`: ready-to-load FPGA deployment bundle builder
-│   └── transport.py                        # `litexnn_ctl`: SFL/JTAG/UART/`LXSL` transport & manual debug helpers
+│   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`: bitstream + BIOS + scheduler FW builder
+│   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`: ready-to-load FPGA deployment bundle builder
+│   └── transport.py                        # `python3 deploy/transport.py`: SFL/JTAG/UART/`LXSL` transport & manual debug helpers
 ├── bench/                                  # [U7] Hardware verification & performance benchmark runner
 │   ├── __init__.py
-│   └── run_hw_test.py                      # [File 3] `litexnn_hw_test`: download bundle, analyze serial & record GOPS
+│   └── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`: download bundle, analyze serial & record GOPS
 ├── examples/
 │   └── mnist_int8/                         # [U0] Self-contained MNIST training -> FP32 & INT8 QDQ ONNX + golden vectors
 └── test/                                   # Automated unit tests (`python3 -m unittest discover -s test -v`)

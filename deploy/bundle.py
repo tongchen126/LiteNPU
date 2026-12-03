@@ -6,16 +6,17 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# File 2 (`litexnn_bundle`): Board-Ready FPGA Deployment Bundle Builder.
+# File 2 (`deploy/bundle.py`): Board-Ready FPGA Deployment Bundle Builder.
 #
 # Combines an FPGA bitstream (`fpga.bit`), persistent soft-core scheduler firmware (`boot.bin`),
 # optional LiteX ROM `bios.bin`, and one or more quantized ONNX / `.pkg.bin` models (+ optional
 # pre-queued input tensors) into a self-contained directory ready for direct FPGA deployment
-# (via `litex_term --serial-boot --images boot.json`, `litexnn_ctl load`, FAT32 SDCard, or
-# `litexnn_hw_test --bundle`).
+# (via `litex_term --serial-boot --images boot.json`, `python3 deploy/transport.py load`, FAT32
+# SDCard, or `python3 bench/run_hw_test.py --bundle`).
 #
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -28,6 +29,13 @@ import numpy as np
 _LITEXNN_ROOT = Path(__file__).resolve().parent.parent
 if str(_LITEXNN_ROOT) not in sys.path:
     sys.path.insert(0, str(_LITEXNN_ROOT))
+if importlib.util.find_spec("litexnn") is None:
+    _spec = importlib.util.spec_from_file_location(
+        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules["litexnn"] = _mod
+    _spec.loader.exec_module(_mod)
 
 from litexnn.common import (
     HardwareConfig,
@@ -260,7 +268,7 @@ def create_deployment_bundle(
                 fw_bytes = Path(fw_info["bin_path"]).read_bytes()
         else:
             raise FileNotFoundError(
-                f"No `litexnn_scheduler_fw.bin` found in {hw_root}; run `litexnn_build_hw` or pass `--firmware`."
+                f"No `litexnn_scheduler_fw.bin` found in {hw_root}; run `python3 deploy/build_hw.py` or pass `--firmware`."
             )
     elif resolved_fw is not None:
         fw_p = Path(resolved_fw)
@@ -487,7 +495,7 @@ def create_deployment_bundle(
     return bundle_manifest
 
 
-# CLI Entry Point (`litexnn_bundle`) ---------------------------------------------------------------
+# CLI Entry Point (`deploy/bundle.py`) -------------------------------------------------------------
 
 def _expand_cli_inputs(
     raw_inputs: list[str],
@@ -534,11 +542,10 @@ def _expand_cli_inputs(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog        = "litexnn_bundle",
         description = "Generate a complete board-ready FPGA deployment directory (`boot.json` + bitstream + scheduler FW + models).",
     )
     p.add_argument("--output-dir",     required=True, type=Path, help="Destination deployment bundle directory.")
-    p.add_argument("--hw-dir",         default=None, type=Path,  help="Board hardware directory from `litexnn_build_hw` (or LiteX SoC build dir).")
+    p.add_argument("--hw-dir",         default=None, type=Path,  help="Board hardware directory from `deploy/build_hw.py` (or LiteX SoC build dir).")
     p.add_argument("--bitstream",      default=None, type=Path,  help="Explicit FPGA SRAM `.bit` file path.")
     p.add_argument("--firmware", "--scheduler-bin", dest="firmware", default=None, type=Path,
                    help="Explicit `litexnn_scheduler_fw.bin` path.")

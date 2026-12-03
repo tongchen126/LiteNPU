@@ -10,6 +10,7 @@
 
 import argparse
 import csv
+import importlib.util
 import json
 import os
 import re
@@ -24,6 +25,13 @@ import serial
 _LITEXNN_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _LITEXNN_ROOT not in sys.path:
     sys.path.insert(0, _LITEXNN_ROOT)
+if importlib.util.find_spec("litexnn") is None:
+    _spec = importlib.util.spec_from_file_location(
+        "litexnn", os.path.join(_LITEXNN_ROOT, "__init__.py"), submodule_search_locations=[_LITEXNN_ROOT]
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules["litexnn"] = _mod
+    _spec.loader.exec_module(_mod)
 
 from litexnn.common import (
     LITEXNN_ALIGN_BYTES,
@@ -736,14 +744,14 @@ def format_debug_commands(
             "     (Tip: at 'litex>' prompt type 'serialboot' + Enter to upload & boot; Ctrl+C twice to exit)",
             "",
             "  3) Scripted one-shot load & live scheduler status query (auto-reboots if running):",
-            f"     litexnn_ctl load --bundle {d}{f' --load-bitstream --cable {cable}' if has_bitstream else ''} --port {port} --baud {baud}",
-            f"     litexnn_ctl status --port {port} --baud {baud}",
+            f"     python3 deploy/transport.py load --bundle {d}{f' --load-bitstream --cable {cable}' if has_bitstream else ''} --port {port} --baud {baud}",
+            f"     python3 deploy/transport.py status --port {port} --baud {baud}",
             "",
             "  4) Attach raw UART console only (without re-uploading):",
             f"     litex_term {port} --speed {baud}",
             "",
             "  5) Run full automated verification & performance benchmark on this bundle:",
-            f"     litexnn_hw_test --bundle {d}{f' --load --cable {cable}' if has_bitstream else ''} --port {port} --baud {baud}",
+            f"     python3 bench/run_hw_test.py --bundle {d}{f' --load --cable {cable}' if has_bitstream else ''} --port {port} --baud {baud}",
         ])
     else:
         lines.extend([
@@ -751,17 +759,16 @@ def format_debug_commands(
             f"     litex_term {port} --speed {baud}",
             "",
             "  3) Package bitstream + scheduler FW + ONNX model into a ready-to-load bundle:",
-            f"     litexnn_bundle --hw-dir {d} --model <model.onnx> --output-dir /tmp/opencode/litexnn/bundle_out",
+            f"     python3 deploy/bundle.py --hw-dir {d} --model <model.onnx> --output-dir /tmp/opencode/litexnn/bundle_out",
         ])
 
     return "\n".join(lines)
 
 
-# Manual Board Control CLI (`litexnn_ctl`) ---------------------------------------------------------
+# Manual Board Control CLI (`deploy/transport.py`) -------------------------------------------------
 
 def build_ctl_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog        = "litexnn_ctl",
         description = "Manual board bring-up, bundle loader & live LXSL debug tool for LiteXNN.",
     )
     sub = p.add_subparsers(dest="subcmd", required=True)

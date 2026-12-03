@@ -44,15 +44,6 @@ setup(
     package_data                  = {
         "litexnn.software": ["include/*.h", "src/*.c", "firmware/*"],
     },
-    entry_points                  = {
-        "console_scripts": [
-            "litexnn_compile=litexnn.compiler.cli:main",
-            "litexnn_build_hw=litexnn.deploy.build_hw:main",
-            "litexnn_bundle=litexnn.deploy.bundle:main",
-            "litexnn_ctl=litexnn.deploy.transport:main",
-            "litexnn_hw_test=litexnn.bench.run_hw_test:main",
-        ],
-    },
     test_suite                    = "test",
     keywords                      = "ONNX FPGA LiteX neural-network quantization INT8",
 )

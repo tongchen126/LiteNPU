@@ -6,11 +6,24 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Command-line interface (`litexnn_compile`) for compiling ONNX QDQ models to `litexnn_pkg.bin`."""
+"""Command-line interface (`compiler/cli.py`) for compiling ONNX QDQ models to `litexnn_pkg.bin`."""
 
 import argparse
+import importlib.util
 import json
 import sys
+from pathlib import Path
+
+_LITEXNN_ROOT = Path(__file__).resolve().parent.parent
+if str(_LITEXNN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_LITEXNN_ROOT))
+if importlib.util.find_spec("litexnn") is None:
+    _spec = importlib.util.spec_from_file_location(
+        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules["litexnn"] = _mod
+    _spec.loader.exec_module(_mod)
 
 from litexnn.common import HardwareConfig
 from litexnn.compiler.packer import build_metadata_dict, compile_onnx_to_package
@@ -19,7 +32,6 @@ from litexnn.compiler.packer import build_metadata_dict, compile_onnx_to_package
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog        = "litexnn_compile",
         description = "Compile a quantized INT8 QDQ ONNX model into a LiteXNN binary package (`litexnn_pkg.bin`).",
     )
     parser.add_argument("--model",         required=True,               help="Input INT8 QDQ `.onnx` model path.")

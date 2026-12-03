@@ -6,7 +6,7 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# File 1 (`litexnn_build_hw`): Universal Board Bitstream, ROM BIOS & Scheduler Firmware Builder.
+# File 1 (`deploy/build_hw.py`): Universal Board Bitstream, ROM BIOS & Scheduler Firmware Builder.
 #
 # Decoupled from board target definitions: invokes any LiteX target `.py` script in a subprocess
 # (or consumes an existing `--soc-dir`) and packages the generic, model-agnostic board artifacts
@@ -15,6 +15,7 @@
 #
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -25,6 +26,13 @@ from pathlib import Path
 _LITEXNN_ROOT = Path(__file__).resolve().parent.parent
 if str(_LITEXNN_ROOT) not in sys.path:
     sys.path.insert(0, str(_LITEXNN_ROOT))
+if importlib.util.find_spec("litexnn") is None:
+    _spec = importlib.util.spec_from_file_location(
+        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules["litexnn"] = _mod
+    _spec.loader.exec_module(_mod)
 
 from litexnn.deploy.transport import format_debug_commands, parse_soc_metadata
 from litexnn.software import build_scheduler_firmware
@@ -178,7 +186,6 @@ def build_board_hardware(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog        = "litexnn_build_hw",
         description = "Build generic board bitstream, LiteX BIOS, and LiteXNN RV32 scheduler firmware (`hw_manifest.json`).",
     )
     p.add_argument("--target",              default=None, type=Path, help="Board SoC target `.py` script (default: `targets/xc7k70t_litexnn.py`).")

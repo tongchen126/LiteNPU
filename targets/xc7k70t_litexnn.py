@@ -12,12 +12,21 @@
 # parameterizable LiteXNN Output-Stationary Tile Engine & Strided Burst TensorDMA (Unit U7).
 #
 
+import importlib.util
 import os
 import sys
 
-_LITEX_TEST_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_LITEXNN_ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_LITEX_TEST_DIR = os.path.abspath(os.path.join(_LITEXNN_ROOT, ".."))
 if _LITEX_TEST_DIR not in sys.path:
     sys.path.insert(0, _LITEX_TEST_DIR)
+if importlib.util.find_spec("litexnn") is None:
+    _spec = importlib.util.spec_from_file_location(
+        "litexnn", os.path.join(_LITEXNN_ROOT, "__init__.py"), submodule_search_locations=[_LITEXNN_ROOT]
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules["litexnn"] = _mod
+    _spec.loader.exec_module(_mod)
 
 from migen import *
 
