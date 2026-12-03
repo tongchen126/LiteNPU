@@ -4,9 +4,11 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Unit U7 Verification Suite: LiteX SoC Integration (`soc/`), Target Elaboration & Bare-Metal Build."""
+"""Unit U7 Verification Suite: SoC Integration (`soc/`), Target Decoupling & Deployment Pipeline (`deploy/`, `bench/`)."""
 
+import ast
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -29,6 +31,8 @@ from litexnn.common import (
     ChannelEpilogue,
     DType,
     HardwareConfig,
+    JobDesc,
+    JobState,
     LayerDesc,
     LayerFlags,
     OpType,
@@ -42,7 +46,7 @@ from test.test_runtime_u6 import _assemble_pkg
 
 
 _LITEXNN_DIR = Path(__file__).resolve().parent.parent
-_TARGET_PATH = _LITEXNN_DIR / "bench" / "xc7k70t_litexnn.py"
+_TARGET_PATH = _LITEXNN_DIR / "targets" / "xc7k70t_litexnn.py"
 _SCRIPTS_DIR = Path("/root/workspace/fpga/litex_repo/litex-boards/.github/scripts")
 
 
@@ -80,9 +84,67 @@ class _WishboneSimSoC(SoCMini):
         )
 
 
+def _build_small_gemm_pkg(hw_cfg: HardwareConfig, seed: int = 707) -> tuple[bytes, np.ndarray, np.ndarray]:
+    rng    = np.random.default_rng(seed)
+    in_zp  = -24
+    out_zp = 7
+    m, n, k = hw_cfg.tile_m * 2, hw_cfg.tile_n * 2, hw_cfg.tile_k * 2
+    w_i8   = rng.integers(-64, 64, size=(n, k), dtype=np.int8)
+    b_i32  = rng.integers(-2000, 2000, size=(n,), dtype=np.int32)
+    w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, hw_cfg.tile_n, hw_cfg.tile_k, hw_cfg.simd_k)
+    w_blob = w_packed.tobytes()
+    w_blob += b"\x00" * (align_up(len(w_blob), LITEXNN_ALIGN_BYTES) - len(w_blob))
+
+    eff_b = b_i32 - in_zp * w_i8.astype(np.int32).sum(axis=1)
+    mult_arr, rsh_arr = quantize_multiplier(rng.uniform(0.003, 0.03, size=(n,)))
+    epi_blob = b"".join(
+        ChannelEpilogue(int(eff_b[i]), int(mult_arr[i]), int(rsh_arr[i])).pack()
+        for i in range(n)
+    )
+    epi_blob += b"\x00" * (align_up(len(epi_blob), LITEXNN_ALIGN_BYTES) - len(epi_blob))
+
+    in_bytes  = m * k
+    out_bytes = m * n
+    out_off   = align_up(in_bytes, LITEXNN_ALIGN_BYTES)
+    arena_sz  = align_up(out_off + out_bytes, LITEXNN_ALIGN_BYTES)
+
+    layer = LayerDesc(
+        op_type          = int(OpType.GEMM),
+        act_type         = int(ActType.RELU),
+        flags            = int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
+        in_h             = m, in_w=1, in_c=k,
+        out_h            = m, out_w=1, out_c=n,
+        m_padded         = m, n_padded=n_pad, k_padded=k_pad,
+        in_arena_off     = 0,
+        out_arena_off    = out_off,
+        weight_pkg_off   = 0,
+        epilogue_pkg_off = 0,
+        clamp_min        = out_zp,
+        clamp_max        = 127,
+        in_zp            = in_zp,
+        out_zp           = out_zp,
+    )
+    pkg_bytes = _assemble_pkg(
+        layers        = [layer],
+        weights_blob  = w_blob,
+        epilogue_blob = epi_blob,
+        arena_bytes   = arena_sz,
+        input_offset  = 0,
+        input_bytes   = in_bytes,
+        output_offset = out_off,
+        output_bytes  = out_bytes,
+        input_zp      = in_zp,
+        output_zp     = out_zp,
+        hw_cfg        = hw_cfg,
+    )
+    x_i8       = rng.integers(-128, 128, size=(m, k), dtype=np.int8)
+    golden_out = GoldenTileEmulator(pkg_bytes).run(x_i8).reshape(m, n)
+    return pkg_bytes, x_i8, golden_out
+
+
 class TestSoCU7(unittest.TestCase):
-    def test_00_target_parser_style_and_alignment(self):
-        """Verify `bench/xc7k70t_litexnn.py` passes LiteX-Boards parser style & alignment checks."""
+    def test_00_target_parser_style_alignment_and_strict_decoupling(self):
+        """Verify `targets/xc7k70t_litexnn.py` style & ensure zero downstream imports of `targets`."""
         self.assertTrue(_TARGET_PATH.is_file(), f"Missing target script: {_TARGET_PATH}")
 
         for script_name, fn_name in [
@@ -97,8 +159,26 @@ class TestSoCU7(unittest.TestCase):
             issues = getattr(mod, fn_name)(_TARGET_PATH)
             self.assertEqual(issues, [], f"{script_name} reported issues: {issues}")
 
+        # Enforce zero Python `import` coupling to `targets/` across all library/deploy/bench/test modules.
+        scan_dirs = ("compiler", "core", "frontend", "soc", "software", "deploy", "bench", "test")
+        forbidden = ("litexnn.targets", "targets.xc7k70t_litexnn", "xc7k70t_litexnn")
+        for sub in scan_dirs:
+            sub_dir = _LITEXNN_DIR / sub
+            if not sub_dir.is_dir():
+                continue
+            for py_file in sub_dir.rglob("*.py"):
+                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            for bad in forbidden:
+                                self.assertNotIn(bad, alias.name, f"{py_file} imports {alias.name}")
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        for bad in forbidden:
+                            self.assertNotIn(bad, node.module, f"{py_file} imports from {node.module}")
+
     def test_01_wishbone_soc_auto_mode_and_migen_sim_bit_exact(self):
-        """Verify `add_litexnn(mode='auto')` on SRAM SoC + full Wishbone interconnect simulation."""
+        """Verify `add_litexnn(mode='auto')` self-describing constants + Wishbone simulation."""
         soc = _WishboneSimSoC()
         self.assertIsInstance(soc.litexnn, LiteXNNCore)
         self.assertEqual(soc.litexnn.cfg.dma_bus_width, 32)
@@ -106,92 +186,48 @@ class TestSoCU7(unittest.TestCase):
         self.assertIn("litexnn_rd", soc.bus.masters)
         self.assertIn("litexnn_wr", soc.bus.masters)
         self.assertIn("LITEXNN_DMA_WISHBONE", soc.constants)
+        self.assertEqual(soc.constants["LITEXNN_TILE_M"], 8)
+        self.assertEqual(soc.constants["LITEXNN_SIMD_K"], 4)
+        self.assertEqual(soc.constants["LITEXNN_DMA_BUS_WIDTH"], 32)
         self.assertTrue(hasattr(soc.litexnn, "ev"))
 
         soc.finalize()
         soc_hdr = get_soc_header(soc.constants, with_access_functions=False)
         csr_hdr = get_csr_header(soc.csr.regions, soc.constants, with_access_functions=True)
         self.assertIn("#define LITEXNN_DMA_WISHBONE", soc_hdr)
+        self.assertIn("#define LITEXNN_TILE_M 8", soc_hdr)
+        self.assertIn("#define LITEXNN_DMA_BUS_WIDTH 32", soc_hdr)
         self.assertIn("CSR_LITEXNN_ENGINE_CAPS0_ADDR", csr_hdr)
         self.assertIn("CSR_LITEXNN_EV_PENDING_ADDR", csr_hdr)
         self.assertIn("CSR_LITEXNN_SCHED_PENDING_ADDR", csr_hdr)
         self.assertIn("litexnn_sched_pending_delta_write", csr_hdr)
         self.assertIn("litexnn_engine_caps0_read", csr_hdr)
 
-        # Build a real multi-tile [M=16, N=16, K=16] GEMM `litexnn_pkg.bin` for `(TM=8, TN=8, TK=8, SIMD_K=4)`.
-        rng    = np.random.default_rng(707)
         hw_cfg = soc.litexnn.cfg
-        in_zp  = -24
-        out_zp = 7
-        w_i8   = rng.integers(-64, 64, size=(16, 16), dtype=np.int8)
-        b_i32  = rng.integers(-2000, 2000, size=(16,), dtype=np.int32)
-        w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, hw_cfg.tile_n, hw_cfg.tile_k, hw_cfg.simd_k)
-        w_blob = w_packed.tobytes()
-        w_blob += b"\x00" * (align_up(len(w_blob), LITEXNN_ALIGN_BYTES) - len(w_blob))
+        pkg_bytes, x_i8, golden_out = _build_small_gemm_pkg(hw_cfg, seed=707)
+        emu     = GoldenTileEmulator(pkg_bytes)
+        hdr     = emu.header
+        layer   = emu.layers[0]
+        out_zp  = layer.out_zp
 
-        eff_b = b_i32 - in_zp * w_i8.astype(np.int32).sum(axis=1)
-        mult_arr, rsh_arr = quantize_multiplier(rng.uniform(0.003, 0.03, size=(16,)))
-        epi_blob = b"".join(
-            ChannelEpilogue(int(eff_b[i]), int(mult_arr[i]), int(rsh_arr[i])).pack()
-            for i in range(16)
-        )
-        epi_blob += b"\x00" * (align_up(len(epi_blob), LITEXNN_ALIGN_BYTES) - len(epi_blob))
-
-        layer = LayerDesc(
-            op_type          = int(OpType.GEMM),
-            act_type         = int(ActType.RELU),
-            flags            = int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
-            in_h             = 16, in_w=1, in_c=16,
-            out_h            = 16, out_w=1, out_c=16,
-            m_padded         = 16, n_padded=n_pad, k_padded=k_pad,
-            in_arena_off     = 0,
-            out_arena_off    = 512,
-            weight_pkg_off   = 0,
-            epilogue_pkg_off = 0,
-            clamp_min        = out_zp,
-            clamp_max        = 127,
-            in_zp            = in_zp,
-            out_zp           = out_zp,
-        )
-        pkg_bytes = _assemble_pkg(
-            layers        = [layer],
-            weights_blob  = w_blob,
-            epilogue_blob = epi_blob,
-            arena_bytes   = 1024,
-            input_offset  = 0,
-            input_bytes   = 256,
-            output_offset = 512,
-            output_bytes  = 256,
-            input_zp      = in_zp,
-            output_zp     = out_zp,
-            hw_cfg        = hw_cfg,
-        )
-
-        x_i8       = rng.integers(-128, 128, size=(16, 16), dtype=np.int8)
-        emu        = GoldenTileEmulator(pkg_bytes)
-        golden_out = emu.run(x_i8).reshape(16, 16)
-
-        # Populate SoC Wishbone SRAM (`0x40000000`) with `pkg_bytes` at `+0x0000` and `arena` at `+0x2000`.
         sram_img = bytearray(0x4000)
         pkg_off  = 0x0000
         arn_off  = 0x2000
         sram_img[pkg_off : pkg_off + len(pkg_bytes)] = pkg_bytes
         sram_img[arn_off : arn_off + x_i8.nbytes]    = x_i8.tobytes()
 
-        init_words = [
+        soc.main_ram.mem.init = [
             int.from_bytes(sram_img[i : i + 4], "little")
             for i in range(0, len(sram_img), 4)
         ]
-        soc.main_ram.mem.init = init_words
 
-        hdr      = emu.header
         csr_base = soc.csr.regions["litexnn"].origin
         ram_base = 0x40000000
         wb       = soc.host_wb
 
         def csr_rd(byte_off: int):
             val = (yield from wb.read((csr_base + byte_off) >> 2))
-            yield  # Deassert `host_wb.cyc` for 1 cycle so Wishbone Arbiter can grant DMA masters.
+            yield
             return val
 
         def csr_wr(byte_off: int, val: int):
@@ -211,15 +247,14 @@ class TestSoCU7(unittest.TestCase):
             yield from csr_wr(0x30, 16)
             yield from csr_wr(0x34, quant_val)
 
-            # Dispatch all 4 `(mt, nt)` 8x8 tiles over the real SoC Wishbone + Wishbone2CSR bus!
             for nt in range(2):
                 for mt in range(2):
-                    yield from csr_wr(0x44, 1)  # Clear EV_PENDING (`done`)
+                    yield from csr_wr(0x44, 1)
                     yield from csr_wr(0x18, ram_base + arn_off + layer.in_arena_off + (mt * 8) * 16)
                     yield from csr_wr(0x1C, ram_base + pkg_off + hdr.weights_offset + nt * (8 * 16))
                     yield from csr_wr(0x20, ram_base + pkg_off + hdr.epilogue_offset + (nt * 8) * 12)
                     yield from csr_wr(0x24, ram_base + arn_off + layer.out_arena_off + (mt * 8) * 16 + nt * 8)
-                    yield from csr_wr(0x0C, 1)  # CTRL_START pulse
+                    yield from csr_wr(0x0C, 1)
 
                     status = 0
                     for _ in range(400):
@@ -228,13 +263,11 @@ class TestSoCU7(unittest.TestCase):
                         status = (yield from csr_rd(0x10))
                         if (status & 0x2) and not (status & 0x1):
                             break
-                    self.assertEqual(status & 0x2, 0x2)  # STATUS_DONE
-                    self.assertEqual(status & 0xC, 0x0)  # Zero DMA/CFG errors
-                    self.assertGreater((yield from csr_rd(0x38)), 0)  # PERF_CYCLES > 0
-                    # Verify EventManager latched rising edge of `done` (`EV_PENDING` at 0x44)!
+                    self.assertEqual(status & 0x2, 0x2)
+                    self.assertEqual(status & 0xC, 0x0)
+                    self.assertGreater((yield from csr_rd(0x38)), 0)
                     self.assertEqual((yield from csr_rd(0x44)) & 0x1, 1)
 
-            # Read back the 256-byte `[16, 16]` output matrix over Wishbone from SoC `main_ram`!
             out_bytes = bytearray()
             for w_idx in range(256 // 4):
                 w_val = (yield from wb.read((ram_base + arn_off + layer.out_arena_off) // 4 + w_idx))
@@ -243,79 +276,58 @@ class TestSoCU7(unittest.TestCase):
             got_out = np.frombuffer(bytes(out_bytes), dtype=np.int8).reshape(16, 16)
             np.testing.assert_array_equal(got_out, golden_out)
 
-            # Verify hardware SchedulerCSR (`pending`, `pending_set`, `pending_delta`, `table_base`, `status`)!
-            # Offsets after `engine` (0x00..0x3C) and `ev` (0x40..0x48): `sched` starts at 0x4C.
             self.assertEqual((yield from csr_rd(0x4C)), 0)
-            yield from csr_wr(0x50, 2)               # pending_set = 2
+            yield from csr_wr(0x50, 2)
             self.assertEqual((yield from csr_rd(0x4C)), 2)
-            yield from csr_wr(0x54, 3)               # pending_delta = +3 -> 5
+            yield from csr_wr(0x54, 3)
             self.assertEqual((yield from csr_rd(0x4C)), 5)
-            yield from csr_wr(0x54, (-2) & 0xFFFFFFFF)  # pending_delta = -2 -> 3
+            yield from csr_wr(0x54, (-2) & 0xFFFFFFFF)
             self.assertEqual((yield from csr_rd(0x4C)), 3)
-            yield from csr_wr(0x54, (-10) & 0xFFFFFFFF) # underflow clamps cleanly to 0!
+            yield from csr_wr(0x54, (-10) & 0xFFFFFFFF)
             self.assertEqual((yield from csr_rd(0x4C)), 0)
-            yield from csr_wr(0x58, 0x40040000)      # table_base
+            yield from csr_wr(0x58, 0x40040000)
             self.assertEqual((yield from csr_rd(0x58)), 0x40040000)
-            yield from csr_wr(0x5C, 0x00050201)      # status
+            yield from csr_wr(0x5C, 0x00050201)
             self.assertEqual((yield from csr_rd(0x5C)), 0x00050201)
 
         run_simulation(soc, tb())
 
-    def test_02_xc7k70t_soc_elaboration_bios_and_baremetal_fw_build(self):
-        """Elaborate XC7K70T DDR2 SoC + BIOS + build model-agnostic `litexnn_scheduler_fw.bin`."""
-        from litexnn.bench.loader import DDRMemoryStager, export_sdcard_bundle
-        from litexnn.software import build_scheduler_firmware
+    def test_02_decoupled_build_hw_bundle_and_bench_pipeline(self):
+        """Verify File 1 (`build_hw.py`) -> File 2 (`bundle.py`) -> File 3 (`run_hw_test.py`) pipeline."""
+        from litexnn.bench.run_hw_test import (
+            build_golden_records_from_bundle,
+            format_perf_summary_table,
+            summarize_batch_results,
+            verify_hw_caps_against_manifest,
+        )
+        from litexnn.deploy.build_hw import build_board_hardware
+        from litexnn.deploy.bundle import create_deployment_bundle
+        from litexnn.deploy.transport import load_boot_json_segments, parse_scheduler_serial_log
 
         os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
         with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
-            soc_out = Path(tmp) / "soc_xc7k70t"
-            fw_work = Path(tmp) / "fw_work"
-            sd_out  = Path(tmp) / "sdcard_bundle"
+            hw_dir     = Path(tmp) / "hw_xc7k70t"
+            bundle_dir = Path(tmp) / "bundle_gemm"
 
-            env = os.environ.copy()
-            env["PATH"] = f"/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
-
-            subprocess.run(
-                [
-                    sys.executable,
-                    str(_TARGET_PATH),
-                    "--ddram-width=32",
-                    "--build",
-                    "--no-compile-gateware",
-                    "--output-dir",
-                    str(soc_out),
-                ],
-                env=env,
-                check=True,
+            # 1. File 1 (`deploy/build_hw.py`): Elaborate XC7K70T SoC + BIOS + RV32 scheduler FW.
+            hw_manifest = build_board_hardware(
+                output_dir       = hw_dir,
+                target_script    = _TARGET_PATH,
+                target_args      = ["--ddram-width=32"],
+                compile_gateware = False,
+                print_hints      = False,
             )
+            self.assertTrue((hw_dir / "hw_manifest.json").is_file())
+            self.assertTrue((hw_dir / "csr.csv").is_file())
+            self.assertTrue((hw_dir / "bios.bin").is_file())
+            self.assertTrue((hw_dir / "litexnn_scheduler_fw.bin").is_file())
+            self.assertEqual(hw_manifest["hw_config"]["dma_bus_width"], 128)
+            self.assertEqual(hw_manifest["hw_config"]["tile_m"], 16)
+            self.assertEqual(hw_manifest["dma_mode"], "native")
 
-            csr_h = (soc_out / "software" / "include" / "generated" / "csr.h").read_text(encoding="utf-8")
-            soc_h = (soc_out / "software" / "include" / "generated" / "soc.h").read_text(encoding="utf-8")
-            self.assertIn("CSR_LITEXNN_ENGINE_CAPS0_ADDR", csr_h)
-            self.assertIn("CSR_LITEXNN_SCHED_PENDING_ADDR", csr_h)
-            self.assertIn("litexnn_sched_pending_delta_write", csr_h)
-            self.assertIn("litexnn_engine_caps0_read", csr_h)
-            self.assertIn("#define LITEXNN_DMA_NATIVE", soc_h)
-
-            fw_res = build_scheduler_firmware(soc_build_dir=soc_out, output_dir=fw_work)
-            self.assertTrue(Path(fw_res["bin_path"]).is_file())
-            self.assertGreater(fw_res["bin_bytes"], 4096)
-            self.assertLess(fw_res["bin_bytes"], 131072)
-
-            # Verify SDCard boot.json staging exporter.
-            stager = DDRMemoryStager()
-            stager.stage_bytes("dummy_pkg", b"\x00" * 128)
-            manifest = export_sdcard_bundle(
-                sd_out,
-                Path(fw_res["bin_path"]).read_bytes(),
-                stager.named_segments,
-            )
-            self.assertTrue(manifest.is_file())
-            self.assertTrue((sd_out / "boot.bin").is_file())
-
-            # Verify scheduler global `g_sched` in `litexnn_scheduler_fw.elf` sits in `main_ram` & 64B-aligned!
+            # Verify g_sched symbol in scheduler ELF sits in main_ram and is 64B-aligned.
             nm_out = subprocess.check_output(
-                ["/usr/bin/riscv64-unknown-elf-nm", fw_res["elf_path"]],
+                ["/usr/bin/riscv64-unknown-elf-nm", hw_manifest["files"]["scheduler_fw_elf"]],
                 text=True,
             )
             g_sched_addr = None
@@ -323,9 +335,74 @@ class TestSoCU7(unittest.TestCase):
                 parts = line.split()
                 if len(parts) == 3 and parts[2] == "g_sched":
                     g_sched_addr = int(parts[0], 16)
-            self.assertIsNotNone(g_sched_addr, f"Missing g_sched in {fw_res['elf_path']}")
+            self.assertIsNotNone(g_sched_addr)
             self.assertGreaterEqual(g_sched_addr, 0x40000000)
             self.assertEqual(g_sched_addr % 64, 0)
+
+            # 2. File 2 (`deploy/bundle.py`): Assemble a board-ready deployment bundle.
+            hw_cfg = HardwareConfig(**{
+                k: hw_manifest["hw_config"][k]
+                for k in ("tile_m", "tile_n", "tile_k", "simd_k", "lanes_n", "dma_bus_width", "num_engines")
+            })
+            pkg_bytes, x_i8, golden_out = _build_small_gemm_pkg(hw_cfg, seed=909)
+            bundle_manifest = create_deployment_bundle(
+                output_dir  = bundle_dir,
+                hw_dir      = hw_dir,
+                models      = [{"name": "gemm_demo", "pkg_bytes": pkg_bytes}],
+                jobs        = [
+                    {"model": "gemm_demo", "input": x_i8.reshape(-1).tobytes(), "run_name": "gemm_demo", "label": int(golden_out.reshape(-1).argmax())},
+                    {"model": "gemm_demo", "input": x_i8.reshape(-1).tobytes(), "run_name": "gemm_demo_k16", "max_k_chunk": 16},
+                ],
+                print_hints = False,
+            )
+            self.assertTrue((bundle_dir / "boot.bin").is_file())
+            self.assertTrue((bundle_dir / "bios.bin").is_file())
+            self.assertTrue((bundle_dir / "job_table.bin").is_file())
+            self.assertTrue((bundle_dir / "payload.bin").is_file())
+            self.assertTrue((bundle_dir / "models" / "gemm_demo.pkg.bin").is_file())
+
+            boot_json_path = bundle_dir / "boot.json"
+            self.assertLess(boot_json_path.stat().st_size, 1024)
+            boot_json_obj = json.loads(boot_json_path.read_text(encoding="utf-8"))
+            self.assertNotIn("addr", boot_json_obj)
+            self.assertEqual(boot_json_obj["bootargs"]["addr"], "0x40000000")
+            segs, boot_addr = load_boot_json_segments(boot_json_path)
+            self.assertEqual(boot_addr, 0x40000000)
+            self.assertEqual(len(segs), 3)  # job_table.bin, payload.bin, boot.bin
+            # Input deduplication: both jobs share the exact same input_addr in payload.bin!
+            self.assertEqual(bundle_manifest["jobs"][0]["input_addr"], bundle_manifest["jobs"][1]["input_addr"])
+            self.assertNotEqual(bundle_manifest["jobs"][0]["output_addr"], bundle_manifest["jobs"][1]["output_addr"])
+
+            # 3. File 3 (`bench/run_hw_test.py`): Verify golden reconstruction, serial log parser & telemetry.
+            models_meta, exp_records = build_golden_records_from_bundle(bundle_dir, bundle_manifest)
+            self.assertEqual(len(exp_records), 2)
+            np.testing.assert_array_equal(exp_records[0]["expected_i8"], golden_out.reshape(-1))
+
+            fake_serial = (
+                "\x1b[0m[LITEXNN_SCHED_BOOT]\r\n"
+                '[HW_CAPS] {"rc":0,"tile_m":16,"tile_n":16,"tile_k":16,"simd_k":8,"lanes_n":8,"dma_bytes":16}\r\n'
+                '[LITEXNN_SCHED_READY] {"table_base":"0x40040000","capacity":64,"pending":2}\r\n'
+            )
+            parsed = parse_scheduler_serial_log(fake_serial)
+            self.assertTrue(parsed["boot_seen"])
+            self.assertEqual(verify_hw_caps_against_manifest(parsed["hw_caps"], bundle_manifest), [])
+
+            fake_slots = [
+                JobDesc(job_id=1, state=int(JobState.DONE), result_rc=0, cpu_cycles=1500, hw_cycles=1000, hw_stall_cycles=120),
+                JobDesc(job_id=2, state=int(JobState.DONE), result_rc=0, cpu_cycles=1700, hw_cycles=1150, hw_stall_cycles=150),
+            ]
+            outputs_by_job = {
+                1: exp_records[0]["expected_i8"].copy(),
+                2: exp_records[1]["expected_i8"].copy(),
+            }
+            ok, checked, mism, runs = summarize_batch_results(
+                fake_slots, outputs_by_job, exp_records, models_meta, 100_000_000
+            )
+            self.assertTrue(ok)
+            self.assertEqual(mism, 0)
+            self.assertEqual(checked, 2 * golden_out.size)
+            table_txt = format_perf_summary_table({"sys_clk_hz": 100_000_000, "model_runs": runs})
+            self.assertIn("gemm_demo", table_txt)
 
 
 if __name__ == "__main__":

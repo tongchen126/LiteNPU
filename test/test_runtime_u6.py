@@ -1084,7 +1084,7 @@ class TestRuntimeU6(unittest.TestCase):
 
     def test_06_scheduler_polling_dynamic_add_remove_and_lxsl_cmds(self):
         """Verify persistent C scheduler: priority+FIFO, mid-run add/cancel guards, context cache, & LXSL."""
-        from litexnn.bench.loader import encode_lxsl_frame
+        from litexnn.deploy.transport import encode_lxsl_frame
 
         rng    = np.random.default_rng(202612)
         hw_cfg = HardwareConfig()

@@ -4,4 +4,4 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN board targets, DDR staging loaders, and hardware test runners."""
+"""LiteXNN hardware verification, serial output analysis, and performance benchmark runners."""

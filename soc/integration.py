@@ -234,4 +234,15 @@ def add_litexnn(
     if with_irq and soc.irq.enabled:
         soc.irq.add(name, use_loc_if_exists=True)
 
+    prefix = name.upper()
+    soc.add_constant(f"{prefix}_HW_ABI_VERSION", cfg.abi_version)
+    soc.add_constant(f"{prefix}_TILE_M",         cfg.tile_m)
+    soc.add_constant(f"{prefix}_TILE_N",         cfg.tile_n)
+    soc.add_constant(f"{prefix}_TILE_K",         cfg.tile_k)
+    soc.add_constant(f"{prefix}_SIMD_K",         cfg.simd_k)
+    soc.add_constant(f"{prefix}_LANES_N",        cfg.lanes_n)
+    soc.add_constant(f"{prefix}_DMA_BUS_WIDTH",  cfg.dma_bus_width)
+    soc.add_constant(f"{prefix}_NUM_ENGINES",    cfg.num_engines)
+    soc.add_constant(f"{prefix}_DTYPE_MASK",     cfg.dtype_mask)
+
     return core

@@ -34,6 +34,8 @@ setup(
         "litexnn.frontend",
         "litexnn.soc",
         "litexnn.software",
+        "litexnn.targets",
+        "litexnn.deploy",
         "litexnn.bench",
         "litexnn.examples",
         "litexnn.examples.mnist_int8",
@@ -45,6 +47,10 @@ setup(
     entry_points                  = {
         "console_scripts": [
             "litexnn_compile=litexnn.compiler.cli:main",
+            "litexnn_build_hw=litexnn.deploy.build_hw:main",
+            "litexnn_bundle=litexnn.deploy.bundle:main",
+            "litexnn_ctl=litexnn.deploy.transport:main",
+            "litexnn_hw_test=litexnn.bench.run_hw_test:main",
         ],
     },
     test_suite                    = "test",
