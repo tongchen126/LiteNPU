@@ -450,6 +450,161 @@ class TestCoreU4(unittest.TestCase):
         self.assertGreater(stall_cnt, 0)
         self.assertGreater(stall_cyc, clean_cyc)
 
+    def test_tile_engine_dynamic_m_valid_and_pingpong(self):
+        cfg = HardwareConfig(tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128)
+        rng = np.random.default_rng(202604)
+        tm, tn = cfg.tile_m, cfg.tile_n
+        k_len  = 64  # 4 K-tiles of 16 -> exercises Ping-Pong double buffering + parallel epilogue drain
+
+        in_stride  = k_len + 32
+        out_stride = tn + 32
+
+        x_full = rng.integers(-128, 128, size=(tm + 2, in_stride), dtype=np.int8)
+        w_mat  = rng.integers(-127, 128, size=(tn, k_len), dtype=np.int8)
+        b_i32  = rng.integers(-10_000, 10_000, size=(tn,), dtype=np.int32)
+
+        zp_x      = -23
+        zp_y      = -64
+        clamp_min = -64
+        clamp_max = 120
+
+        eff_bias = b_i32 - zp_x * w_mat.astype(np.int32).sum(axis=1)
+        scales   = rng.uniform(0.0005, 0.025, size=(tn,))
+        mult_i32, rshift_u8 = quantize_multiplier(scales)
+
+        acc_ref = x_full[:tm, :k_len].astype(np.int32) @ w_mat.astype(np.int32).T
+        y_ref   = requantize_int32(
+            acc_ref,
+            eff_bias[None, :],
+            mult_i32[None, :],
+            rshift_u8[None, :],
+            zp_out=zp_y,
+            clamp_min=clamp_min,
+            clamp_max=clamp_max,
+        )
+
+        mem_bytes   = bytearray(65536)
+        in_base     = 0x0400
+        weight_base = 0x2000
+        epi_base    = 0x6000
+        out_region  = 0x8000
+        slot_step   = 0x0800
+
+        x_bytes = x_full.tobytes()
+        mem_bytes[in_base : in_base + len(x_bytes)] = x_bytes
+
+        w_bytes = pack_tile_weights(w_mat, cfg.simd_k)
+        mem_bytes[weight_base : weight_base + len(w_bytes)] = w_bytes
+
+        epi_bytes = pack_epilogue_table(eff_bias, mult_i32, rshift_u8)
+        mem_bytes[epi_base : epi_base + len(epi_bytes)] = epi_bytes
+
+        # Test backward-compatible `0` (=16), explicit `16`, and partial `m_valid` = `1, 3, 7, 15`.
+        m_cases  = [0, 16, 1, 3, 7, 15]
+        sentinel = np.full((tm + 2, out_stride), 0x5A, dtype=np.int8)
+        for idx in range(len(m_cases) + 1):
+            ob = out_region + idx * slot_step
+            mem_bytes[ob : ob + sentinel.nbytes] = sentinel.tobytes()
+
+        dut = TileEngine(cfg)
+        responder = make_stream_dma_responder(dut, mem_bytes, seed=909, stall_prob=0.0)
+        cycles_by_m: dict[int, int] = {}
+
+        def tb():
+            yield dut.in_base.storage.eq(in_base)
+            yield dut.weight_base.storage.eq(weight_base)
+            yield dut.epi_base.storage.eq(epi_base)
+            yield dut.in_row_stride.storage.eq(in_stride)
+            yield dut.out_row_stride.storage.eq(out_stride)
+            yield dut.k_len.storage.eq(k_len)
+            yield dut.quant_cfg.fields.out_zp.eq(zp_y & 0xFF)
+            yield dut.quant_cfg.fields.clamp_min.eq(clamp_min & 0xFF)
+            yield dut.quant_cfg.fields.clamp_max.eq(clamp_max & 0xFF)
+            yield dut.flags.fields.accum_init.eq(1)
+            yield dut.flags.fields.accum_out.eq(1)
+            yield dut.flags.fields.per_channel.eq(1)
+            yield dut.flags.fields.in_dtype.eq(int(DType.INT8))
+            yield dut.flags.fields.w_dtype.eq(int(DType.INT8))
+
+            for idx, m_cfg in enumerate(m_cases):
+                yield dut.out_base.storage.eq(out_region + idx * slot_step)
+                yield dut.flags.fields.m_valid.eq(m_cfg)
+                yield
+
+                yield dut.ctrl.fields.start.eq(1)
+                yield
+                yield dut.ctrl.fields.start.eq(0)
+                yield
+
+                for _ in range(25000):
+                    if (yield dut.status.fields.done) and not (yield dut.status.fields.busy):
+                        break
+                    yield
+
+                self.assertEqual((yield dut.status.fields.done), 1)
+                self.assertEqual((yield dut.status.fields.busy), 0)
+                self.assertEqual((yield dut.status.fields.dma_err), 0)
+                self.assertEqual((yield dut.status.fields.cfg_err), 0)
+                cycles_by_m[m_cfg] = (yield dut.perf_cycles.status)
+
+            # `m_valid = 17` (`> tile_m = 16`) must immediately flag `cfg_err == 1` and `done == 1`.
+            yield dut.ctrl.fields.soft_reset.eq(1)
+            yield
+            yield dut.ctrl.fields.soft_reset.eq(0)
+            yield
+            err_out_base = out_region + len(m_cases) * slot_step
+            yield dut.out_base.storage.eq(err_out_base)
+            yield dut.flags.fields.m_valid.eq(17)
+            yield
+            yield dut.ctrl.fields.start.eq(1)
+            yield
+            yield dut.ctrl.fields.start.eq(0)
+            yield
+            for _ in range(16):
+                if (yield dut.status.fields.done):
+                    break
+                yield
+            self.assertEqual((yield dut.status.fields.cfg_err), 1)
+            self.assertEqual((yield dut.status.fields.done), 1)
+
+            yield dut.ctrl.fields.soft_reset.eq(1)
+            yield
+            yield dut.ctrl.fields.soft_reset.eq(0)
+            yield
+            self.assertEqual((yield dut.status.fields.cfg_err), 0)
+            self.assertEqual((yield dut.status.fields.done), 0)
+
+        run_simulation(dut, [tb(), responder()])
+
+        for idx, m_cfg in enumerate(m_cases):
+            eff_m = tm if m_cfg == 0 else m_cfg
+            ob = out_region + idx * slot_step
+            out_arr = np.frombuffer(
+                bytes(mem_bytes[ob : ob + sentinel.nbytes]), dtype=np.int8
+            ).reshape(tm + 2, out_stride)
+            np.testing.assert_array_equal(
+                out_arr[:eff_m, :tn],
+                y_ref[:eff_m, :],
+                err_msg=f"0-ULP mismatch for m_valid={m_cfg}",
+            )
+            self.assertTrue(
+                np.all(out_arr[eff_m:, :] == 0x5A),
+                f"Trailing rows [{eff_m}:] overwritten for m_valid={m_cfg}",
+            )
+            self.assertTrue(
+                np.all(out_arr[:eff_m, tn:] == 0x5A),
+                f"Trailing columns [{tn}:] overwritten for m_valid={m_cfg}",
+            )
+
+        # Invalid `m_valid = 17` must not touch output memory.
+        err_ob = out_region + len(m_cases) * slot_step
+        err_arr = np.frombuffer(bytes(mem_bytes[err_ob : err_ob + sentinel.nbytes]), dtype=np.int8)
+        self.assertTrue(np.all(err_arr == 0x5A))
+
+        # `m_valid = 1` must take strictly fewer cycles than full `m_valid = 16` (and `0`).
+        self.assertLess(cycles_by_m[1], cycles_by_m[16])
+        self.assertLess(cycles_by_m[1], cycles_by_m[0])
+
     def test_tile_engine_cfg_error_and_soft_reset(self):
         cfg = HardwareConfig(tile_m=4, tile_n=8, tile_k=8, simd_k=4, lanes_n=4, dma_bus_width=64)
         dut = TileEngine(cfg)

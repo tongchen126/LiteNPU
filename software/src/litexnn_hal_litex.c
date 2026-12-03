@@ -10,8 +10,8 @@
  * `example_custom_ip_dma.py`:
  *   1. NativePort byte addresses start at 0x00000000 (`cpu_addr - MAIN_RAM_BASE`),
  *      whereas Wishbone DMA uses full CPU physical addresses (`LITEXNN_DMA_WISHBONE`).
- *   2. CPU -> DMA (`sync_for_device`): `flush_cpu_dcache()` BEFORE `flush_l2_cache()`.
- *   3. DMA -> CPU (`sync_for_cpu`):    `flush_l2_cache()` BEFORE `flush_cpu_dcache()`.
+ *   2. CPU -> DMA (`sync_for_device`): `flush_cpu_dcache()`, plus `flush_l2_cache()` when `CONFIG_L2_SIZE` is enabled.
+ *   3. DMA -> CPU (`sync_for_cpu`):    `flush_l2_cache()` (when `CONFIG_L2_SIZE` is enabled) -> `flush_cpu_dcache()`.
  */
 
 #include <stddef.h>
@@ -205,7 +205,8 @@ int litexnn_hal_run_tile(
         ((desc->accum_out   != 0u) ? LITEXNN_FLAG_ACCUM_OUT   : 0u) |
         ((desc->per_channel != 0u) ? LITEXNN_FLAG_PER_CHANNEL : 0u) |
         (((uint32_t)desc->in_dtype & 0x0Fu) << 8) |
-        (((uint32_t)desc->w_dtype  & 0x0Fu) << 12);
+        (((uint32_t)desc->w_dtype  & 0x0Fu) << 12) |
+        (((uint32_t)desc->m_valid  & 0xFFu) << 16);
 
     uint32_t quant_cfg_val =
         ((uint32_t)(uint8_t)desc->out_zp) |
@@ -277,6 +278,55 @@ int litexnn_hal_run_tile(
     return LITEXNN_OK;
 }
 
+#if defined(LITEXNN_HAS_GENERATED_CSR) && defined(CONFIG_L2_SIZE) && defined(LITEXNN_ENABLE_RANGE_L2_FLUSH)
+/*
+ * Opt-in range eviction for LiteX's 1-way direct-mapped Wishbone L2 cache (`wishbone.Cache`).
+ * Assumes a 1-way direct-mapped `wishbone.Cache` and is disabled by default in favor of the
+ * official LiteX `flush_l2_cache()` API unless `-DLITEXNN_ENABLE_RANGE_L2_FLUSH` is defined.
+ */
+#  if defined(LITEXNN_DMA_NATIVE) && defined(LITEXNN_DMA_BUS_WIDTH) && ((LITEXNN_DMA_BUS_WIDTH / 8) >= 4)
+#    define LITEXNN_L2_LINE_BYTES ((uintptr_t)(LITEXNN_DMA_BUS_WIDTH / 8))
+#  else
+#    define LITEXNN_L2_LINE_BYTES ((uintptr_t)4u)
+#  endif
+
+static void litexnn_sync_l2_range(const void *addr, uint32_t bytes)
+{
+    uintptr_t l2_sz    = (uintptr_t)CONFIG_L2_SIZE;
+    uintptr_t ram_base = (uintptr_t)MAIN_RAM_BASE;
+    uintptr_t line_sz  = LITEXNN_L2_LINE_BYTES;
+    uintptr_t line_msk = line_sz - 1u;
+
+    if (l2_sz == 0u || addr == NULL || bytes == 0u) {
+        return;
+    }
+    if ((uintptr_t)addr < ram_base) {
+        return;
+    }
+    if ((l2_sz & (l2_sz - 1u)) != 0u || (line_sz & line_msk) != 0u) {
+        flush_l2_cache();
+        return;
+    }
+
+    uintptr_t start = (uintptr_t)addr & ~line_msk;
+    uintptr_t end   = ((uintptr_t)addr + (uintptr_t)bytes + line_msk) & ~line_msk;
+
+    if (start >= ram_base && end > start && (end - start) < l2_sz) {
+        for (uintptr_t p = start; p < end; p += line_sz) {
+            uintptr_t off   = p - ram_base;
+            uintptr_t alias = (off < l2_sz)
+                ? (ram_base + l2_sz + off)
+                : (ram_base + (off & (l2_sz - 1u)));
+            (void)*(volatile const uint32_t *)alias;
+        }
+    } else {
+        for (uintptr_t off = 0u; off < (2u * l2_sz); off += line_sz) {
+            (void)*(volatile const uint32_t *)(ram_base + off);
+        }
+    }
+}
+#endif
+
 void litexnn_hal_sync_for_device(const void *addr, uint32_t bytes)
 {
     (void)addr;
@@ -284,7 +334,11 @@ void litexnn_hal_sync_for_device(const void *addr, uint32_t bytes)
 #ifdef LITEXNN_HAS_GENERATED_CSR
     flush_cpu_dcache();
 #  ifdef CONFIG_L2_SIZE
+#    ifdef LITEXNN_ENABLE_RANGE_L2_FLUSH
+    litexnn_sync_l2_range(addr, bytes);
+#    else
     flush_l2_cache();
+#    endif
 #  endif
 #elif defined(__riscv)
     /* VexRiscv custom D-Cache flush instruction (0x500F) + compiler fence */
@@ -301,7 +355,12 @@ void litexnn_hal_sync_for_cpu(const void *addr, uint32_t bytes)
     (void)bytes;
 #ifdef LITEXNN_HAS_GENERATED_CSR
 #  ifdef CONFIG_L2_SIZE
+#    ifdef LITEXNN_ENABLE_RANGE_L2_FLUSH
+    flush_cpu_dcache();
+    litexnn_sync_l2_range(addr, bytes);
+#    else
     flush_l2_cache();
+#    endif
 #  endif
     flush_cpu_dcache();
 #elif defined(__riscv)

@@ -89,7 +89,7 @@ class LiteXNNSoC(SoCCore):
         tile_k           = 16,
         simd_k           = 8,
         lanes_n          = 8,
-        dma_fifo_depth   = 32,
+        dma_fifo_depth   = 64,
         with_litexnn_irq = False,
         with_dna         = False,
         with_xadc        = False,
@@ -150,11 +150,16 @@ class LiteXNNSoC(SoCCore):
                 with_auto_precharge = True,
             )
 
+            # Disable Wishbone L2 cache by default (`l2_size=0`, overridable via `--l2-size`):
+            # TileEngine accesses DDR2 through dedicated 128-bit LiteDRAMNativePorts (bypassing
+            # Wishbone L2), while VexRiscv already includes 4 KiB L1 I$/D$; disabling Wishbone L2
+            # eliminates L2 cache-flush overhead, avoids write-allocate thrashing on large im2col
+            # buffers, saves 9 BRAM36 tiles, and improves 100 MHz timing slack.
             self.add_sdram(
                 "sdram",
                 phy                    = self.ddrphy,
                 module                 = K4T1G164QGBCE7(sys_clk_freq, "1:2", speedgrade="800"),
-                l2_cache_size          = kwargs.get("l2_size", 8192),
+                l2_cache_size          = kwargs.get("l2_size", 0),
                 l2_cache_bursting      = True,
                 l2_cache_refill_bypass = True,
                 controller_settings    = controller_settings,
@@ -258,14 +263,14 @@ def main():
     parser.add_target_argument("--tile-k",           default=16, type=int,                                  help="TileEngine reduction K sub-tile depth.")
     parser.add_target_argument("--simd-k",           default=8, type=int,                                   help="SIMD INT8 dot-product width per PE lane.")
     parser.add_target_argument("--lanes-n",          default=8, type=int,                                   help="Number of parallel output-channel PE lanes.")
-    parser.add_target_argument("--dma-fifo-depth",   default=32, type=int,                                  help="TensorDMA read/write stream FIFO depth.")
+    parser.add_target_argument("--dma-fifo-depth",   default=64, type=int,                                  help="TensorDMA read/write stream FIFO depth.")
     parser.add_target_argument("--with-litexnn-irq", action="store_true",                                   help="Attach LiteXNN completion EventManager IRQ.")
     parser.add_target_argument("--with-dna",         action="store_true",                                   help="Enable 7-Series DNA.")
     parser.add_target_argument("--with-xadc",        action="store_true",                                   help="Enable 7-Series XADC.")
     parser.add_target_argument("--with-switches",    action="store_true",                                   help="Enable DIP switches (SW1/SW2).")
     parser.add_target_argument("--with-spi-flash",   action="store_true",                                   help="Enable memory-mapped SPI Flash (N25Q064A).")
 
-    parser.set_defaults(uart_name="serial")
+    parser.set_defaults(uart_name="serial", l2_size=0)
     args = parser.parse_args()
 
     soc = LiteXNNSoC(

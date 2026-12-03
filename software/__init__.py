@@ -10,6 +10,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from litexnn.common import SchedDebugLevel
+
 _SOFTWARE_DIR = os.path.dirname(os.path.abspath(__file__))
 _INCLUDE_DIR  = os.path.join(_SOFTWARE_DIR, "include")
 _SRC_DIR      = os.path.join(_SOFTWARE_DIR, "src")
@@ -51,12 +53,14 @@ def get_litex_sources() -> list[str]:
 def build_scheduler_firmware(
     soc_build_dir: str | os.PathLike,
     output_dir: str | os.PathLike,
+    sched_debug: SchedDebugLevel | int | str = SchedDebugLevel.INFO,
     extra_cflags: str = "",
 ) -> dict:
     """Build `litexnn_scheduler_fw.bin` out-of-tree into `output_dir` from `software/firmware/`."""
-    soc_dir = Path(soc_build_dir).resolve()
-    out_dir = Path(output_dir).resolve()
-    fw_dir  = Path(_FIRMWARE_DIR).resolve()
+    dbg_level = SchedDebugLevel.parse(sched_debug)
+    soc_dir   = Path(soc_build_dir).resolve()
+    out_dir   = Path(output_dir).resolve()
+    fw_dir    = Path(_FIRMWARE_DIR).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
@@ -69,6 +73,7 @@ def build_scheduler_firmware(
         f"OUT_DIR={out_dir}",
         f"LITEXNN_INC={_INCLUDE_DIR}",
         f"LITEXNN_SRC={_SRC_DIR}",
+        f"SCHED_DEBUG={dbg_level.c_macro_name}",
     ]
     if extra_cflags:
         cmd.append(f"EXTRA_CFLAGS={extra_cflags}")
@@ -83,10 +88,12 @@ def build_scheduler_firmware(
     elf_p = out_dir / "litexnn_scheduler_fw.elf"
     bin_p = out_dir / "litexnn_scheduler_fw.bin"
     return {
-        "firmware_dir": str(out_dir),
-        "elf_path":     str(elf_p),
-        "bin_path":     str(bin_p),
-        "bin_bytes":    bin_p.stat().st_size,
+        "firmware_dir":      str(out_dir),
+        "elf_path":          str(elf_p),
+        "bin_path":          str(bin_p),
+        "bin_bytes":         bin_p.stat().st_size,
+        "sched_debug":       int(dbg_level),
+        "sched_debug_macro": dbg_level.c_macro_name,
     }
 
 

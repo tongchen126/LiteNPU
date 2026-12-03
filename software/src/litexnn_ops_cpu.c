@@ -110,28 +110,62 @@ int litexnn_im2col_nhwc(const litexnn_layer_desc_t *layer, const int8_t *src, in
         return LITEXNN_ERR_BOUNDS;
     }
 
-    uint32_t k_tail = k_padded - k_cols;
-    uint8_t  zp_byte = (uint8_t)layer->in_zp;
+    uint32_t k_tail         = k_padded - k_cols;
+    uint8_t  zp_byte        = (uint8_t)layer->in_zp;
+    size_t   kw_in_c        = (size_t)kw * (size_t)in_c;
+    size_t   src_row_stride = (size_t)layer->in_w * (size_t)in_c;
 
     for (uint32_t oh = 0; oh < out_h; ++oh) {
+        int32_t ih0         = (int32_t)(oh * sh) - pad_t;
+        int     oh_interior = (ih0 >= 0) && ((ih0 + (int32_t)kh) <= in_h);
+
         for (uint32_t ow = 0; ow < out_w; ++ow) {
             uint32_t m       = oh * out_w + ow;
             int8_t  *dst_row = dst + ((size_t)m * k_padded);
-            size_t   col_off = 0u;
+            int32_t  iw0     = (int32_t)(ow * sw) - pad_l;
 
-            for (uint32_t r = 0; r < kh; ++r) {
-                int32_t ih = (int32_t)(oh * sh + r) - pad_t;
-                for (uint32_t s = 0; s < kw; ++s) {
-                    int32_t iw = (int32_t)(ow * sw + s) - pad_l;
-                    if (ih < 0 || ih >= in_h || iw < 0 || iw >= in_w) {
-                        /* Spatial out-of-bounds pads with `in_zp` (real 0.0) */
-                        litexnn_memset(dst_row + col_off, (int)zp_byte, (size_t)in_c);
+            if (oh_interior && iw0 >= 0 && (iw0 + (int32_t)kw) <= in_w) {
+                /* Interior window: each kernel row is a contiguous `kw * in_c` NHWC span */
+                const int8_t *src_base = src +
+                    ((size_t)(uint32_t)ih0 * src_row_stride) +
+                    ((size_t)(uint32_t)iw0 * (size_t)in_c);
+                for (uint32_t r = 0; r < kh; ++r) {
+                    litexnn_memcpy(
+                        dst_row + ((size_t)r * kw_in_c),
+                        src_base + ((size_t)r * src_row_stride),
+                        kw_in_c
+                    );
+                }
+            } else {
+                size_t col_off = 0u;
+                for (uint32_t r = 0; r < kh; ++r) {
+                    int32_t ih = ih0 + (int32_t)r;
+                    if (ih < 0 || ih >= in_h) {
+                        /* Spatial out-of-bounds row pads with `in_zp` (real 0.0) */
+                        litexnn_memset(dst_row + col_off, (int)zp_byte, kw_in_c);
+                        col_off += kw_in_c;
                     } else {
-                        const int8_t *pix = src + ((((size_t)(uint32_t)ih * (size_t)layer->in_w) +
-                                                    (size_t)(uint32_t)iw) * (size_t)in_c);
-                        litexnn_memcpy(dst_row + col_off, pix, (size_t)in_c);
+                        const int8_t *src_h = src + ((size_t)(uint32_t)ih * src_row_stride);
+                        for (uint32_t s = 0; s < kw; ++s) {
+                            int32_t iw = iw0 + (int32_t)s;
+                            if (iw < 0 || iw >= in_w) {
+                                /* Spatial out-of-bounds tap pads with `in_zp` (real 0.0) */
+                                if (in_c == 1u) {
+                                    dst_row[col_off] = (int8_t)zp_byte;
+                                } else {
+                                    litexnn_memset(dst_row + col_off, (int)zp_byte, (size_t)in_c);
+                                }
+                            } else {
+                                const int8_t *pix = src_h + ((size_t)(uint32_t)iw * (size_t)in_c);
+                                if (in_c == 1u) {
+                                    dst_row[col_off] = pix[0];
+                                } else {
+                                    litexnn_memcpy(dst_row + col_off, pix, (size_t)in_c);
+                                }
+                            }
+                            col_off += (size_t)in_c;
+                        }
                     }
-                    col_off += (size_t)in_c;
                 }
             }
 

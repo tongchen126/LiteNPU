@@ -13,7 +13,6 @@
  */
 
 #include <stdint.h>
-#include <stdio.h>
 
 #include <generated/csr.h>
 #include <generated/mem.h>
@@ -23,6 +22,10 @@
 #include <system.h>
 
 #include "litexnn_scheduler.h"
+
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
+#include <stdio.h>
+#endif
 
 #ifndef MAIN_RAM_BASE
 #define MAIN_RAM_BASE 0x40000000UL
@@ -54,6 +57,7 @@ int main(void)
 #endif
     uart_init();
 
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
     printf("\n[LITEXNN_SCHED_BOOT]\n");
 
     litexnn_hw_caps_t caps;
@@ -88,6 +92,7 @@ int main(void)
            (unsigned)caps.lanes_n,
            (unsigned)caps.dma_bytes,
            (unsigned)caps.num_engines);
+#endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO */
 
     uintptr_t csr_tbl_base = litexnn_hal_sched_get_table_base();
     void *table_addr;
@@ -110,14 +115,18 @@ int main(void)
         );
     }
 
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
     printf("[LITEXNN_SCHED_READY] {\"table_base\":\"0x%08lx\",\"capacity\":%lu,"
-           "\"pending\":%ld,\"default_arena\":\"0x%08lx\",\"default_arena_bytes\":%lu}\n",
+           "\"pending\":%ld,\"default_arena\":\"0x%08lx\",\"default_arena_bytes\":%lu,"
+           "\"debug\":%d}\n",
            (unsigned long)(uintptr_t)g_sched.table,
            (unsigned long)((g_sched.table != NULL) ? g_sched.table->capacity : 0u),
            (long)litexnn_hal_sched_get_pending(),
            (unsigned long)((g_sched.table != NULL) ? g_sched.table->default_arena_addr : 0u),
-           (unsigned long)((g_sched.table != NULL) ? g_sched.table->default_arena_bytes : 0u));
+           (unsigned long)((g_sched.table != NULL) ? g_sched.table->default_arena_bytes : 0u),
+           (int)LITEXNN_SCHED_DEBUG);
     uart_sync();
+#endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO */
 
     (void)litexnn_sched_run_forever(&g_sched, litexnn_sched_poll_litex_uart, NULL);
 

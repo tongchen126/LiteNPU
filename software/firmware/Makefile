@@ -11,6 +11,7 @@ FW_DIR      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 OUT_DIR     ?= .
 LITEXNN_INC ?= $(abspath $(FW_DIR)/../include)
 LITEXNN_SRC ?= $(abspath $(FW_DIR)/../src)
+SCHED_DEBUG ?= LITEXNN_SCHED_DEBUG_INFO
 
 ifeq ($(strip $(BUILD_DIR)),)
 $(error BUILD_DIR must point to a LiteX SoC build directory containing software/include/generated/variables.mak)
@@ -19,8 +20,14 @@ endif
 include $(BUILD_DIR)/software/include/generated/variables.mak
 include $(SOC_DIRECTORY)/software/common.mak
 
+ifeq ($(findstring LITEXNN_SCHED_DEBUG,$(EXTRA_CFLAGS)),)
+SCHED_DEBUG_CFLAG := -DLITEXNN_SCHED_DEBUG=$(SCHED_DEBUG)
+else
+SCHED_DEBUG_CFLAG :=
+endif
+
 INCLUDES := $(patsubst -I%,-isystem %,$(INCLUDES))
-CFLAGS += -std=gnu11 -I$(LITEXNN_INC) -I$(FW_DIR) -O2 -Wall -Wextra -Werror $(EXTRA_CFLAGS)
+CFLAGS += -std=gnu11 -I$(LITEXNN_INC) -I$(FW_DIR) -O2 -Wall -Wextra -Werror $(SCHED_DEBUG_CFLAG) $(EXTRA_CFLAGS)
 
 OBJ_NAMES = \
 	crt0.o \

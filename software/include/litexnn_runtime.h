@@ -25,14 +25,39 @@ extern "C" {
 #define LITEXNN_DEFAULT_MAX_K_CHUNK 65536u
 #endif
 
-/* Per-inference runtime execution statistics */
+/* Maximum layers recorded in optional per-layer profiling buffer */
+#ifndef LITEXNN_MAX_LAYER_PROF
+#define LITEXNN_MAX_LAYER_PROF 64u
+#endif
+
+/* Per-layer execution & bottleneck telemetry record */
+typedef struct {
+    uint32_t total_cycles;
+    uint32_t hw_cycles;
+    uint32_t hw_stall_cycles;
+    uint32_t im2col_cycles;
+    uint32_t compact_cycles;
+    uint32_t cpu_op_cycles;
+    uint32_t cache_sync_cycles;
+    uint32_t tile_dispatches;
+} litexnn_layer_prof_t;
+
+/* Per-inference runtime execution & bottleneck breakdown statistics */
 typedef struct {
     uint64_t hw_cycles;
     uint64_t hw_stall_cycles;
+    uint32_t total_cycles;
+    uint32_t hw_wall_cycles;
+    uint32_t im2col_cycles;
+    uint32_t compact_cycles;
+    uint32_t cpu_op_cycles;
+    uint32_t cache_sync_cycles;
+    uint32_t io_copy_cycles;
     uint32_t tile_dispatches;
     uint32_t cache_sync_count;
     uint32_t hw_layers;
     uint32_t cpu_layers;
+    uint32_t profiled_layers;
 } litexnn_run_stats_t;
 
 /* Zero-malloc LiteXNN execution context */
@@ -42,9 +67,13 @@ typedef struct {
     const int8_t               *weights_blob;
     const uint8_t              *epilogue_blob;
     uint8_t                    *arena;
+    litexnn_layer_prof_t       *layer_prof;
+    uint32_t                    layer_prof_cap;
     uint32_t                    arena_capacity;
     uint32_t                    pkg_total_bytes;
     uint32_t                    max_k_chunk;
+    uint32_t                    arena_dirty_cpu_lo;
+    uint32_t                    arena_dirty_cpu_hi;
     litexnn_hw_caps_t           hw_caps;
     litexnn_run_stats_t         last_stats;
 } litexnn_context_t;
@@ -66,6 +95,11 @@ int  litexnn_init(
     size_t             arena_capacity);
 
 void litexnn_set_max_k_chunk(litexnn_context_t *ctx, uint32_t max_k_chunk);
+
+void litexnn_set_layer_prof_buffer(
+    litexnn_context_t    *ctx,
+    litexnn_layer_prof_t *prof_buf,
+    uint32_t              prof_capacity);
 
 int  litexnn_run(
     litexnn_context_t *ctx,

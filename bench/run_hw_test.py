@@ -42,6 +42,7 @@ from litexnn.common import (
     HardwareConfig,
     JobDesc,
     JobState,
+    SchedDebugLevel,
     align_up,
     unpack_job_table,
 )
@@ -515,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
     segments, boot_addr = load_boot_json_segments(bundle_dir / manifest["files"]["boot_json"])
     total_upload_bytes  = sum(len(b) for _, b in segments)
     sys_clk_freq        = int(manifest.get("sys_clk_freq", 100_000_000))
+    dbg_level           = SchedDebugLevel.parse(manifest.get("sched_debug", SchedDebugLevel.INFO))
     table_addr          = int(manifest["table_addr"])
     table_bytes         = int(manifest["table_bytes"])
 
@@ -530,11 +532,14 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"[3/4] Uploading {len(segments)} bundle images ({total_upload_bytes} bytes) & booting scheduler...")
         up_sec      = upload_segments_and_boot_sfl(ser, segments, jump_addr=boot_addr)
-        boot_info   = wait_scheduler_ready(ser, timeout=15.0)
+        boot_info   = wait_scheduler_ready(ser, timeout=15.0, sched_debug=dbg_level)
         parsed_boot = parse_scheduler_serial_log(boot_info["raw_log"])
-        caps_issues = verify_hw_caps_against_manifest(parsed_boot["hw_caps"], manifest)
+        caps_issues = (
+            verify_hw_caps_against_manifest(parsed_boot["hw_caps"], manifest)
+            if dbg_level >= SchedDebugLevel.INFO else []
+        )
 
-        client  = LXSLClient(ser)
+        client  = LXSLClient(ser, echo_console=(dbg_level >= SchedDebugLevel.INFO))
         idle_st = client.wait_until_idle(timeout=30.0)
 
         raw_tbl        = client.read_mem(table_addr, table_bytes)
@@ -563,17 +568,21 @@ def main(argv: list[str] | None = None) -> int:
         and tbl_hdr.completed_jobs == len(expected_records)
     )
 
+    parsed_console = parse_scheduler_serial_log(boot_info["raw_log"] + "\n" + client.console_log)
     fw_file = bundle_dir / manifest["files"]["firmware"]
     report  = {
         "passed":              passed,
         "bundle_dir":          str(bundle_dir),
         "sys_clk_hz":          sys_clk_freq,
+        "sched_debug":         int(dbg_level),
+        "sched_debug_macro":   dbg_level.c_macro_name,
         "firmware_bytes":      fw_file.stat().st_size,
         "staged_upload_bytes": total_upload_bytes,
         "upload_seconds":      round(up_sec, 3),
         "hw_caps":             parsed_boot["hw_caps"],
         "hw_caps_issues":      caps_issues,
         "sched_ready":         parsed_boot["sched_ready"],
+        "sched_stages":        parsed_console["sched_stages"],
         "batch_status":        idle_st,
         "checked_bytes":       checked_bytes,
         "mismatches":          mismatches,

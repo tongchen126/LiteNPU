@@ -171,6 +171,58 @@ class JobFlags(IntFlag):
     AUTO_FREE = 1 << 0
 
 
+class SchedDebugLevel(IntEnum):
+    """Compile-time scheduler console telemetry & profiling verbosity (`LITEXNN_SCHED_DEBUG`)."""
+    SILENT  = 0  # Suppresses all boot/stage/telemetry text output (pure binary LXSL).
+    INFO    = 1  # Default: stage transitions, completion progress & job/batch bottleneck breakdown.
+    PROFILE = 2  # Verbose: adds per-layer shape, padding utilization & cycle/stall profiler.
+
+    @classmethod
+    def parse(cls, value: "SchedDebugLevel | int | str") -> "SchedDebugLevel":
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, int) and not isinstance(value, bool):
+            try:
+                return cls(value)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Unsupported sched_debug={value!r}; expected 0/silent, 1/info, or 2/profile."
+                ) from exc
+        raw = str(value).strip().lower()
+        alias_map = {
+            "0":                           cls.SILENT,
+            "silent":                      cls.SILENT,
+            "off":                         cls.SILENT,
+            "litexnn_sched_debug_silent":  cls.SILENT,
+            "1":                           cls.INFO,
+            "info":                        cls.INFO,
+            "on":                          cls.INFO,
+            "litexnn_sched_debug_info":    cls.INFO,
+            "2":                           cls.PROFILE,
+            "profile":                     cls.PROFILE,
+            "verbose":                     cls.PROFILE,
+            "litexnn_sched_debug_profile": cls.PROFILE,
+        }
+        if raw in alias_map:
+            return alias_map[raw]
+        raise ValueError(
+            f"Unsupported sched_debug={value!r}; expected 0/silent, 1/info, or 2/profile."
+        )
+
+    @property
+    def c_macro_name(self) -> str:
+        return {
+            SchedDebugLevel.SILENT:  "LITEXNN_SCHED_DEBUG_SILENT",
+            SchedDebugLevel.INFO:    "LITEXNN_SCHED_DEBUG_INFO",
+            SchedDebugLevel.PROFILE: "LITEXNN_SCHED_DEBUG_PROFILE",
+        }[self]
+
+
+LITEXNN_SCHED_DEBUG_SILENT  = int(SchedDebugLevel.SILENT)
+LITEXNN_SCHED_DEBUG_INFO    = int(SchedDebugLevel.INFO)
+LITEXNN_SCHED_DEBUG_PROFILE = int(SchedDebugLevel.PROFILE)
+
+
 # Hardware Capability Descriptor -------------------------------------------------------------------
 
 @dataclass(frozen=True)

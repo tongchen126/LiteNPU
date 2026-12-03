@@ -32,6 +32,7 @@ from litexnn.common import (
     LayerFlags,
     OpType,
     PackageHeader,
+    SchedDebugLevel,
     SerialCmd,
     align_up,
     compute_crc32,
@@ -85,14 +86,35 @@ class CHwCaps(ctypes.Structure):
     ]
 
 
+class CLayerProf(ctypes.Structure):
+    _fields_ = [
+        ("total_cycles",      ctypes.c_uint32),
+        ("hw_cycles",         ctypes.c_uint32),
+        ("hw_stall_cycles",   ctypes.c_uint32),
+        ("im2col_cycles",     ctypes.c_uint32),
+        ("compact_cycles",    ctypes.c_uint32),
+        ("cpu_op_cycles",     ctypes.c_uint32),
+        ("cache_sync_cycles", ctypes.c_uint32),
+        ("tile_dispatches",   ctypes.c_uint32),
+    ]
+
+
 class CRunStats(ctypes.Structure):
     _fields_ = [
-        ("hw_cycles",       ctypes.c_uint64),
-        ("hw_stall_cycles", ctypes.c_uint64),
-        ("tile_dispatches", ctypes.c_uint32),
-        ("cache_sync_count", ctypes.c_uint32),
-        ("hw_layers",       ctypes.c_uint32),
-        ("cpu_layers",      ctypes.c_uint32),
+        ("hw_cycles",         ctypes.c_uint64),
+        ("hw_stall_cycles",   ctypes.c_uint64),
+        ("total_cycles",      ctypes.c_uint32),
+        ("hw_wall_cycles",    ctypes.c_uint32),
+        ("im2col_cycles",     ctypes.c_uint32),
+        ("compact_cycles",    ctypes.c_uint32),
+        ("cpu_op_cycles",     ctypes.c_uint32),
+        ("cache_sync_cycles", ctypes.c_uint32),
+        ("io_copy_cycles",    ctypes.c_uint32),
+        ("tile_dispatches",   ctypes.c_uint32),
+        ("cache_sync_count",  ctypes.c_uint32),
+        ("hw_layers",         ctypes.c_uint32),
+        ("cpu_layers",        ctypes.c_uint32),
+        ("profiled_layers",   ctypes.c_uint32),
     ]
 
 
@@ -107,16 +129,20 @@ class CHalPerf(ctypes.Structure):
 
 class CContext(ctypes.Structure):
     _fields_ = [
-        ("hdr",             ctypes.c_void_p),
-        ("layers",          ctypes.c_void_p),
-        ("weights_blob",    ctypes.c_void_p),
-        ("epilogue_blob",   ctypes.c_void_p),
-        ("arena",           ctypes.c_void_p),
-        ("arena_capacity",  ctypes.c_uint32),
-        ("pkg_total_bytes", ctypes.c_uint32),
-        ("max_k_chunk",     ctypes.c_uint32),
-        ("hw_caps",         CHwCaps),
-        ("last_stats",      CRunStats),
+        ("hdr",                ctypes.c_void_p),
+        ("layers",             ctypes.c_void_p),
+        ("weights_blob",       ctypes.c_void_p),
+        ("epilogue_blob",      ctypes.c_void_p),
+        ("arena",              ctypes.c_void_p),
+        ("layer_prof",         ctypes.POINTER(CLayerProf)),
+        ("layer_prof_cap",     ctypes.c_uint32),
+        ("arena_capacity",     ctypes.c_uint32),
+        ("pkg_total_bytes",    ctypes.c_uint32),
+        ("max_k_chunk",        ctypes.c_uint32),
+        ("arena_dirty_cpu_lo", ctypes.c_uint32),
+        ("arena_dirty_cpu_hi", ctypes.c_uint32),
+        ("hw_caps",            CHwCaps),
+        ("last_stats",         CRunStats),
     ]
 
 
@@ -282,6 +308,13 @@ class TestRuntimeU6(unittest.TestCase):
         lib.litexnn_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
         lib.litexnn_set_max_k_chunk.restype = None
 
+        lib.litexnn_set_layer_prof_buffer.argtypes = [
+            ctypes.POINTER(CContext),
+            ctypes.POINTER(CLayerProf),
+            ctypes.c_uint32,
+        ]
+        lib.litexnn_set_layer_prof_buffer.restype = None
+
         lib.litexnn_run.argtypes = [
             ctypes.POINTER(CContext),
             ctypes.c_void_p,
@@ -327,6 +360,9 @@ class TestRuntimeU6(unittest.TestCase):
 
         lib.litexnn_sched_sizeof.argtypes = []
         lib.litexnn_sched_sizeof.restype = ctypes.c_size_t
+
+        lib.litexnn_sched_debug_level.argtypes = []
+        lib.litexnn_sched_debug_level.restype = ctypes.c_int
 
         lib.litexnn_sched_set_addr_base.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         lib.litexnn_sched_set_addr_base.restype = None
@@ -962,9 +998,47 @@ class TestRuntimeU6(unittest.TestCase):
         )
         stats = CRunStats()
         self.lib.litexnn_get_last_stats(ctypes.byref(ctx), ctypes.byref(stats))
-        # Strictly 1 sync before Layer 0 + 1 sync after Layer 1 = 2 syncs total across 3 tile dispatches!
+        # Verify zero interlayer syncs: 1-layer and 2-layer pure HW graphs share identical boundary sync count!
+        w_s, e_s, _, _ = _build_hw_layer_blobs(rng, 16, 32, 0, hw_cfg)
+        single_pkg = _assemble_pkg(
+            layers=[
+                LayerDesc(
+                    op_type=int(OpType.GEMM), act_type=int(ActType.NONE),
+                    flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
+                    in_h=16, in_w=1, in_c=32, out_h=16, out_w=1, out_c=16,
+                    m_padded=16, n_padded=16, k_padded=32,
+                    in_arena_off=0, out_arena_off=1024,
+                    weight_pkg_off=0, epilogue_pkg_off=0,
+                    clamp_min=-128, clamp_max=127,
+                ),
+            ],
+            weights_blob=w_s,
+            epilogue_blob=e_s,
+            arena_bytes=4096,
+            input_offset=0,
+            input_bytes=512,
+            output_offset=1024,
+            output_bytes=256,
+        )
+        single_buf = AlignedBuffer(len(single_pkg), single_pkg)
+        single_ctx = CContext()
+        self.assertEqual(
+            self.lib.litexnn_init(ctypes.byref(single_ctx), single_buf.addr, len(single_pkg), arena_buf.addr, 4096),
+            LITEXNN_OK,
+        )
+        self.assertEqual(
+            self.lib.litexnn_run(
+                ctypes.byref(single_ctx),
+                ctypes.create_string_buffer(x_i8.tobytes(), 512),
+                out_c,
+            ),
+            LITEXNN_OK,
+        )
+        single_stats = CRunStats()
+        self.lib.litexnn_get_last_stats(ctypes.byref(single_ctx), ctypes.byref(single_stats))
         self.assertEqual(stats.tile_dispatches, 3)
-        self.assertEqual(stats.cache_sync_count, 2)
+        self.assertIn(stats.cache_sync_count, (2, 3))
+        self.assertEqual(stats.cache_sync_count, single_stats.cache_sync_count)
 
     def test_04_real_compiled_mnist_mlp_and_cnn_bit_exact_with_u3(self):
         """Compile real MNIST MLP & CNN ONNX QDQ models and assert 100% bit-exactness with U3."""
@@ -1066,14 +1140,24 @@ class TestRuntimeU6(unittest.TestCase):
         mock_inc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c_fixtures", "mock_litex")
 
         with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
-            # Pass 1: Standalone freestanding build (without <generated/csr.h>).
-            for src_path in get_litex_sources():
-                obj_path = os.path.join(tmp, os.path.basename(src_path) + ".standalone.o")
-                subprocess.run([*base_flags, "-c", src_path, "-o", obj_path], check=True)
-                self.assertTrue(os.path.isfile(obj_path))
+            # Pass 1: Standalone freestanding build across all SchedDebugLevel macros (without <generated/csr.h>).
+            for dbg in SchedDebugLevel:
+                for src_path in get_litex_sources():
+                    obj_path = os.path.join(tmp, f"{os.path.basename(src_path)}.standalone.{dbg.name.lower()}.o")
+                    subprocess.run(
+                        [*base_flags, f"-DLITEXNN_SCHED_DEBUG={dbg.c_macro_name}", "-c", src_path, "-o", obj_path],
+                        check=True,
+                    )
+                    self.assertTrue(os.path.isfile(obj_path))
 
-            # Pass 2: Build against static mock LiteX headers (both NativePort and Wishbone DMA modes).
-            for mode_tag, extra in [("native", []), ("wishbone", ["-DLITEXNN_DMA_WISHBONE"])]:
+            # Pass 2: Build against static mock LiteX headers (NativePort & Wishbone DMA + SILENT/INFO/PROFILE).
+            for mode_tag, extra in [
+                ("native_info",     [f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
+                ("native_silent",   [f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.SILENT.c_macro_name}"]),
+                ("native_profile",  [f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.PROFILE.c_macro_name}"]),
+                ("native_range_l2", ["-DLITEXNN_ENABLE_RANGE_L2_FLUSH", f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
+                ("wishbone_info",   ["-DLITEXNN_DMA_WISHBONE", f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
+            ]:
                 for src_path in get_litex_sources():
                     obj_path = os.path.join(tmp, f"{os.path.basename(src_path)}.{mode_tag}.o")
                     subprocess.run(
@@ -1129,6 +1213,19 @@ class TestRuntimeU6(unittest.TestCase):
         ddr = AlignedBuffer(256 * 1024)
         sched_buf = AlignedBuffer(int(self.lib.litexnn_sched_sizeof()) + 64)
         self.lib.litexnn_sched_set_addr_base(sched_buf.addr, ddr.addr)
+
+        # Capture default `LITEXNN_SCHED_DEBUG_INFO` stage & bottleneck output via `litexnn_sched_set_log_putc`.
+        self.assertEqual(self.lib.litexnn_sched_debug_level(), int(SchedDebugLevel.INFO))
+        LOG_PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
+        self.lib.litexnn_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
+        self.lib.litexnn_sched_set_log_putc.restype = None
+        captured_log = bytearray()
+
+        @LOG_PUTC_FN
+        def capture_putc(ch):
+            captured_log.append(int(ch))
+
+        self.lib.litexnn_sched_set_log_putc(sched_buf.addr, capture_putc)
 
         off_tbl   = 0x01000
         off_arena = 0x04000
@@ -1299,6 +1396,430 @@ class TestRuntimeU6(unittest.TestCase):
         _, _, rep_out = run_lxsl(SerialCmd.READ_MEM, struct.pack("<II", out_offs[4], 16))
         np.testing.assert_array_equal(np.frombuffer(rep_out, dtype=np.int8), emu_a.run(inputs[4]).reshape(-1))
         self.assertEqual(run_lxsl(SerialCmd.REBOOT), (1, LITEXNN_SERIAL_ACK, b""))
+
+        log_text = captured_log.decode("utf-8")
+        for expected_tok in (
+            "[SCHED] stage=INIT_TABLE",
+            "[SCHED] stage=DISPATCH job=20",
+            "[SCHED] stage=MODEL_INIT job=20",
+            "[SCHED] stage=INFER job=20 ctx=LOAD",
+            "[SCHED] stage=INFER job=10",
+            "[SCHED] stage=DONE job=20",
+            "done=1/3",
+            "cyc: e2e=",
+            "bound=",
+            "[SCHED] stage=IDLE completed=3/3",
+            "[SCHED] stage=ENQUEUE job=50",
+            "[SCHED] stage=REBOOT",
+        ):
+            self.assertIn(expected_tok, log_text, f"Missing '{expected_tok}' in scheduler log:\n{log_text}")
+        # Ensure debug text can never collide with binary LXSL framing / ACK / NAK control bytes.
+        self.assertNotIn("LXSL", log_text)
+        self.assertNotIn(LITEXNN_SERIAL_ACK, captured_log)
+        self.assertNotIn(LITEXNN_SERIAL_NAK, captured_log)
+
+    def test_07_scheduler_debug_macro_silent_and_verbose_profiler_modes(self):
+        """Verify `LITEXNN_SCHED_DEBUG_SILENT` and `LITEXNN_SCHED_DEBUG_PROFILE` modes."""
+        rng    = np.random.default_rng(7788)
+        hw_cfg = HardwareConfig()
+
+        # Multi-layer CNN+MLP model exercising HW Conv2D (im2col + compact), MaxPool2D (CPU), Flatten (ALIAS), GEMM.
+        w0, e0, n0_p, k0_p = _build_hw_layer_blobs(rng, 8, 9, 0, hw_cfg)
+        w3, e3, n3_p, k3_p = _build_hw_layer_blobs(rng, 10, 72, 0, hw_cfg)
+        layers = [
+            LayerDesc(
+                op_type=int(OpType.CONV2D), act_type=int(ActType.RELU),
+                flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ | LayerFlags.IM2COL_NEEDED),
+                in_h=8, in_w=8, in_c=1, out_h=6, out_w=6, out_c=8,
+                m_padded=48, n_padded=n0_p, k_padded=k0_p,
+                kernel_packed=LayerDesc.pack_kernel(3, 3, 1, 1), pads_packed=0,
+                in_arena_off=0, in2_arena_off=8192, out_arena_off=1024,
+                weight_pkg_off=0, epilogue_pkg_off=0, clamp_min=0, clamp_max=127,
+            ),
+            LayerDesc(
+                op_type=int(OpType.MAXPOOL2D), act_type=int(ActType.NONE), flags=0,
+                in_h=6, in_w=6, in_c=8, out_h=3, out_w=3, out_c=8,
+                kernel_packed=LayerDesc.pack_kernel(2, 2, 2, 2), pads_packed=0,
+                in_arena_off=1024, out_arena_off=2048, clamp_min=-128, clamp_max=127,
+            ),
+            LayerDesc(
+                op_type=int(OpType.FLATTEN_RESHAPE), act_type=int(ActType.NONE),
+                flags=int(LayerFlags.IN_PLACE_ALIAS),
+                in_h=3, in_w=3, in_c=8, out_h=1, out_w=1, out_c=72,
+                in_arena_off=2048, out_arena_off=2048,
+            ),
+            LayerDesc(
+                op_type=int(OpType.GEMM), act_type=int(ActType.NONE),
+                flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ | LayerFlags.IM2COL_NEEDED),
+                in_h=1, in_w=1, in_c=72, out_h=1, out_w=1, out_c=10,
+                m_padded=16, n_padded=n3_p, k_padded=k3_p,
+                in_arena_off=2048, in2_arena_off=8192, out_arena_off=4096,
+                weight_pkg_off=len(w0), epilogue_pkg_off=len(e0), clamp_min=-128, clamp_max=127,
+            ),
+        ]
+        pkg = _assemble_pkg(
+            layers=layers, weights_blob=w0 + w3, epilogue_blob=e0 + e3,
+            arena_bytes=16384, input_offset=0, input_bytes=64, output_offset=4096, output_bytes=10,
+        )
+        x_in = rng.integers(-128, 128, size=(64,), dtype=np.int8)
+        exp_out = GoldenTileEmulator(pkg).run(x_in.reshape(8, 8, 1)).reshape(-1)
+
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+            for dbg_level in (SchedDebugLevel.SILENT, SchedDebugLevel.PROFILE):
+                so_p = os.path.join(tmp, f"liblitexnn_{dbg_level.name.lower()}.so")
+                subprocess.run(
+                    [
+                        "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-shared", "-fPIC", f"-DLITEXNN_SCHED_DEBUG={dbg_level.c_macro_name}",
+                        f"-I{get_include_dir()}", *get_host_sources(), "-o", so_p,
+                    ],
+                    check=True,
+                )
+                dlib = ctypes.CDLL(so_p)
+                self._bind_ctypes(dlib)
+                self.assertEqual(dlib.litexnn_sched_debug_level(), int(dbg_level))
+
+                LOG_PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
+                dlib.litexnn_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
+                dlib.litexnn_sched_set_log_putc.restype = None
+                log_bytes = bytearray()
+
+                @LOG_PUTC_FN
+                def sink_putc(ch):
+                    log_bytes.append(int(ch))
+
+                ddr = AlignedBuffer(128 * 1024)
+                sched_b = AlignedBuffer(int(dlib.litexnn_sched_sizeof()) + 64)
+                dlib.litexnn_sched_set_addr_base(sched_b.addr, ddr.addr)
+                dlib.litexnn_sched_set_log_putc(sched_b.addr, sink_putc)
+
+                off_tbl, off_arn, off_pkg, off_in, off_out = 0x1000, 0x4000, 0x10000, 0x18000, 0x18400
+                ctypes.memmove(ddr.addr + off_pkg, pkg, len(pkg))
+                ctypes.memmove(ddr.addr + off_in, x_in.tobytes(), 64)
+                self.assertEqual(
+                    dlib.litexnn_sched_init_table(sched_b.addr, ddr.addr + off_tbl, 9 * 64, 8, off_arn, 16384),
+                    LITEXNN_OK,
+                )
+                slot_idx = ctypes.c_uint32(0)
+                j_raw = JobDesc(
+                    job_id=7, priority=1, pkg_addr=off_pkg, pkg_bytes=len(pkg),
+                    input_addr=off_in, output_addr=off_out,
+                ).pack()
+                self.assertEqual(
+                    dlib.litexnn_sched_add_job(sched_b.addr, ctypes.create_string_buffer(j_raw, 64), ctypes.byref(slot_idx)),
+                    LITEXNN_OK,
+                )
+                exec_s = ctypes.c_int(-1)
+                self.assertEqual(dlib.litexnn_sched_step(sched_b.addr, ctypes.byref(exec_s)), LITEXNN_OK)
+                np.testing.assert_array_equal(
+                    np.frombuffer(ddr.read_bytes(10, off_out), dtype=np.int8),
+                    exp_out,
+                )
+
+                if dbg_level == SchedDebugLevel.SILENT:
+                    self.assertEqual(len(log_bytes), 0, f"Expected silent mode, got: {log_bytes!r}")
+                else:
+                    txt = log_bytes.decode("utf-8")
+                    self.assertIn("layer[0] op=CONV2D(HW)", txt)
+                    self.assertIn("util=", txt)
+                    self.assertIn("layer[1] op=MAXPOOL2D(CPU)", txt)
+                    self.assertIn("layer[2] op=FLATTEN(ALIAS)", txt)
+                    self.assertIn("layer[3] op=GEMM(HW)", txt)
+                    self.assertNotIn("LXSL", txt)
+
+    def test_08_word_memops_and_multimodel_scheduler_cache(self):
+        """Verify word-aligned/unaligned memcpy/memset/memmove and A->B->C->A->B->C scheduler cache."""
+        rng = np.random.default_rng(202608)
+        inc_dir = get_include_dir()
+
+        hdr_includes = []
+        for fname in sorted(os.listdir(inc_dir)):
+            if not fname.endswith(".h"):
+                continue
+            with open(os.path.join(inc_dir, fname), "r", encoding="utf-8") as f:
+                src_txt = f.read()
+            if (
+                "litexnn_memcpy" in src_txt or
+                "litexnn_memset" in src_txt or
+                "litexnn_memmove" in src_txt
+            ):
+                hdr_includes.append(f'#include "{fname}"')
+
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+            if hdr_includes:
+                wrap_c  = os.path.join(tmp, "memops_wrap.c")
+                wrap_so = os.path.join(tmp, "libmemops_wrap.so")
+                includes_block = "\n".join(hdr_includes)
+                with open(wrap_c, "w", encoding="utf-8") as f:
+                    f.write(
+                        f"#include <stddef.h>\n"
+                        f"#include <stdint.h>\n"
+                        f"{includes_block}\n"
+                        f"void test_wrap_memcpy(void *dst, const void *src, size_t n) {{\n"
+                        f"    (void)litexnn_memcpy(dst, src, n);\n"
+                        f"}}\n"
+                        f"void test_wrap_memset(void *dst, uint8_t val, size_t n) {{\n"
+                        f"    (void)litexnn_memset(dst, val, n);\n"
+                        f"}}\n"
+                        f"void test_wrap_memmove(void *dst, const void *src, size_t n) {{\n"
+                        f"    (void)litexnn_memmove(dst, src, n);\n"
+                        f"}}\n"
+                    )
+                subprocess.run(
+                    [
+                        "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-shared", "-fPIC", f"-I{inc_dir}", wrap_c, *get_host_sources(), "-o", wrap_so,
+                    ],
+                    check=True,
+                )
+                mlib = ctypes.CDLL(wrap_so)
+                fn_memcpy  = mlib.test_wrap_memcpy
+                fn_memset  = mlib.test_wrap_memset
+                fn_memmove = mlib.test_wrap_memmove
+            else:
+                fn_memcpy  = self.lib.litexnn_memcpy
+                fn_memset  = self.lib.litexnn_memset
+                fn_memmove = self.lib.litexnn_memmove
+
+            fn_memcpy.argtypes  = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+            fn_memcpy.restype   = None
+            fn_memset.argtypes  = [ctypes.c_void_p, ctypes.c_uint8, ctypes.c_size_t]
+            fn_memset.restype   = None
+            fn_memmove.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+            fn_memmove.restype  = None
+
+            test_lengths = (0, 1, 3, 7, 16, 31, 64, 259)
+            misalignments = (0, 1, 2, 3, 5, 7)
+
+            src_buf = AlignedBuffer(512)
+            dst_buf = AlignedBuffer(512)
+
+            # 1. `litexnn_memcpy`: aligned & unaligned combinations + prefix/suffix guard checks.
+            for length in test_lengths:
+                payload = rng.integers(0, 256, size=(max(length, 1),), dtype=np.uint8).tobytes()[:length]
+                guard   = rng.integers(0, 256, size=(512,), dtype=np.uint8).tobytes()
+                for s_mis in misalignments:
+                    for d_mis in misalignments:
+                        s_off = 32 + s_mis
+                        d_off = 32 + d_mis
+                        ctypes.memmove(src_buf.addr, guard, 512)
+                        ctypes.memmove(dst_buf.addr, guard, 512)
+                        if length > 0:
+                            ctypes.memmove(src_buf.addr + s_off, payload, length)
+
+                        fn_memcpy(dst_buf.addr + d_off, src_buf.addr + s_off, length)
+
+                        expected = bytearray(guard)
+                        expected[d_off : d_off + length] = payload
+                        self.assertEqual(
+                            dst_buf.read_bytes(512),
+                            bytes(expected),
+                            f"litexnn_memcpy mismatch len={length}, s_mis={s_mis}, d_mis={d_mis}",
+                        )
+
+            # 2. `litexnn_memset`: aligned & unaligned + high-bit fill bytes (`0x80`, `0xFF`) + guards.
+            for length in test_lengths:
+                guard = rng.integers(0, 256, size=(512,), dtype=np.uint8).tobytes()
+                for d_mis in misalignments:
+                    for fill_val in (0x00, 0x5A, 0x80, 0xFF):
+                        d_off = 32 + d_mis
+                        ctypes.memmove(dst_buf.addr, guard, 512)
+                        fn_memset(dst_buf.addr + d_off, fill_val, length)
+
+                        expected = bytearray(guard)
+                        expected[d_off : d_off + length] = bytes([fill_val]) * length
+                        self.assertEqual(
+                            dst_buf.read_bytes(512),
+                            bytes(expected),
+                            f"litexnn_memset mismatch len={length}, d_mis={d_mis}, val=0x{fill_val:02x}",
+                        )
+
+            # 3. `litexnn_memmove`: exact alias, forward overlap (`dst < src`), and backward overlap (`dst > src`).
+            mv_buf = AlignedBuffer(512)
+            for length in test_lengths:
+                init_pat = rng.integers(0, 256, size=(512,), dtype=np.uint8).tobytes()
+                for base_mis in (0, 1, 2, 3):
+                    s_off = 64 + base_mis
+                    for delta in (0, -16, -13, -8, -7, -4, -3, -2, -1, 1, 2, 3, 4, 7, 8, 13, 16):
+                        d_off = s_off + delta
+                        ctypes.memmove(mv_buf.addr, init_pat, 512)
+                        fn_memmove(mv_buf.addr + d_off, mv_buf.addr + s_off, length)
+
+                        expected = bytearray(init_pat)
+                        expected[d_off : d_off + length] = expected[s_off : s_off + length]
+                        self.assertEqual(
+                            mv_buf.read_bytes(512),
+                            bytes(expected),
+                            f"litexnn_memmove mismatch len={length}, base_mis={base_mis}, delta={delta}",
+                        )
+
+        # 4. Multi-model alternating scheduler run (`Model A -> Model B -> Model C -> Model A -> Model B -> Model C`)
+        #    also exercising direct M-tail GEMM (`IM2COL_NEEDED` elided) + 4-slot context cache!
+        hw_cfg = HardwareConfig()
+
+        # Model A: Direct M=1 GEMM (1x32 -> 1x16, IM2COL_NEEDED elided).
+        w_a, e_a, n_a, k_a = _build_hw_layer_blobs(rng, 16, 32, 0, hw_cfg)
+        pkg_a = _assemble_pkg(
+            layers=[
+                LayerDesc(
+                    op_type=int(OpType.GEMM), act_type=int(ActType.RELU),
+                    flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
+                    in_h=1, in_w=1, in_c=32, out_h=1, out_w=1, out_c=16,
+                    m_padded=16, n_padded=n_a, k_padded=k_a,
+                    in_arena_off=0, out_arena_off=1024,
+                    weight_pkg_off=0, epilogue_pkg_off=0, clamp_min=0, clamp_max=127,
+                ),
+            ],
+            weights_blob=w_a, epilogue_blob=e_a,
+            arena_bytes=2048, input_offset=0, input_bytes=32, output_offset=1024, output_bytes=16,
+        )
+
+        # Model B: Direct M=3 GEMM with N-compaction (3x48 -> 3x10, asymmetric ZP, IM2COL_NEEDED elided).
+        w_b, e_b, n_b, k_b = _build_hw_layer_blobs(rng, 10, 48, -15, hw_cfg)
+        pkg_b = _assemble_pkg(
+            layers=[
+                LayerDesc(
+                    op_type=int(OpType.GEMM), act_type=int(ActType.NONE),
+                    flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
+                    in_h=3, in_w=1, in_c=48, out_h=3, out_w=1, out_c=10,
+                    m_padded=16, n_padded=n_b, k_padded=k_b,
+                    in_arena_off=0, out_arena_off=1024,
+                    weight_pkg_off=0, epilogue_pkg_off=0, clamp_min=-128, clamp_max=127,
+                    in_zp=-15, out_zp=7,
+                ),
+            ],
+            weights_blob=w_b, epilogue_blob=e_b,
+            arena_bytes=2048, input_offset=0, input_bytes=144, output_offset=1024, output_bytes=30,
+            input_zp=-15, output_zp=7,
+        )
+
+        # Model C: CONV2D (6x6x2 -> 4x4x16, IM2COL) -> FLATTEN (ALIAS) -> Direct M=1 GEMM (1x256 -> 1x12).
+        w_c0, e_c0, nc0, kc0 = _build_hw_layer_blobs(rng, 16, 18, 4, hw_cfg)
+        w_c2, e_c2, nc2, kc2 = _build_hw_layer_blobs(rng, 12, 256, 4, hw_cfg)
+        pkg_c = _assemble_pkg(
+            layers=[
+                LayerDesc(
+                    op_type=int(OpType.CONV2D), act_type=int(ActType.RELU),
+                    flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ | LayerFlags.IM2COL_NEEDED),
+                    in_h=6, in_w=6, in_c=2, out_h=4, out_w=4, out_c=16,
+                    m_padded=16, n_padded=nc0, k_padded=kc0,
+                    kernel_packed=LayerDesc.pack_kernel(3, 3, 1, 1), pads_packed=0,
+                    in_arena_off=0, in2_arena_off=12288, out_arena_off=4096,
+                    weight_pkg_off=0, epilogue_pkg_off=0, clamp_min=4, clamp_max=127,
+                    in_zp=4, out_zp=4,
+                ),
+                LayerDesc(
+                    op_type=int(OpType.FLATTEN_RESHAPE), act_type=int(ActType.NONE),
+                    flags=int(LayerFlags.IN_PLACE_ALIAS),
+                    in_h=4, in_w=4, in_c=16, out_h=1, out_w=1, out_c=256,
+                    m_padded=1, n_padded=256, k_padded=256,
+                    in_arena_off=4096, out_arena_off=4096, in_zp=4, out_zp=4,
+                ),
+                LayerDesc(
+                    op_type=int(OpType.GEMM), act_type=int(ActType.NONE),
+                    flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
+                    in_h=1, in_w=1, in_c=256, out_h=1, out_w=1, out_c=12,
+                    m_padded=16, n_padded=nc2, k_padded=kc2,
+                    in_arena_off=4096, out_arena_off=1024,
+                    weight_pkg_off=len(w_c0), epilogue_pkg_off=len(e_c0),
+                    clamp_min=-128, clamp_max=127, in_zp=4, out_zp=-9,
+                ),
+            ],
+            weights_blob=w_c0 + w_c2, epilogue_blob=e_c0 + e_c2,
+            arena_bytes=16384, input_offset=0, input_bytes=72, output_offset=1024, output_bytes=12,
+            input_zp=4, output_zp=-9,
+        )
+
+        emu_a = GoldenTileEmulator(pkg_a)
+        emu_b = GoldenTileEmulator(pkg_b)
+        emu_c = GoldenTileEmulator(pkg_c)
+
+        ddr = AlignedBuffer(512 * 1024)
+        sched_buf = AlignedBuffer(int(self.lib.litexnn_sched_sizeof()) + 64)
+        self.lib.litexnn_sched_set_addr_base(sched_buf.addr, ddr.addr)
+
+        LOG_PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
+        self.lib.litexnn_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
+        self.lib.litexnn_sched_set_log_putc.restype = None
+        captured_log = bytearray()
+
+        @LOG_PUTC_FN
+        def capture_putc(ch):
+            captured_log.append(int(ch))
+
+        self.lib.litexnn_sched_set_log_putc(sched_buf.addr, capture_putc)
+
+        off_tbl   = 0x01000
+        off_arena = 0x04000
+        off_pkg_a = 0x10000
+        off_pkg_b = 0x18000
+        off_pkg_c = 0x20000
+        off_io    = 0x30000
+
+        ctypes.memmove(ddr.addr + off_pkg_a, pkg_a, len(pkg_a))
+        ctypes.memmove(ddr.addr + off_pkg_b, pkg_b, len(pkg_b))
+        ctypes.memmove(ddr.addr + off_pkg_c, pkg_c, len(pkg_c))
+
+        self.assertEqual(
+            self.lib.litexnn_sched_init_table(
+                sched_buf.addr, ddr.addr + off_tbl, (1 + 8) * 64, 8, off_arena, 0x8000
+            ),
+            LITEXNN_OK,
+        )
+
+        # Sequence: Model A -> Model B -> Model C -> Model A -> Model B -> Model C
+        schedule_specs = [
+            (101, off_pkg_a, len(pkg_a), (1, 1, 32), 16, emu_a),
+            (102, off_pkg_b, len(pkg_b), (3, 1, 48), 30, emu_b),
+            (103, off_pkg_c, len(pkg_c), (6, 6, 2),  12, emu_c),
+            (104, off_pkg_a, len(pkg_a), (1, 1, 32), 16, emu_a),
+            (105, off_pkg_b, len(pkg_b), (3, 1, 48), 30, emu_b),
+            (106, off_pkg_c, len(pkg_c), (6, 6, 2),  12, emu_c),
+        ]
+
+        job_records = []
+        slot_u32 = ctypes.c_uint32(0)
+        for idx, (jid, p_off, p_len, in_shape, out_nbytes, emu) in enumerate(schedule_specs):
+            x_arr = rng.integers(-128, 128, size=in_shape, dtype=np.int8)
+            in_o  = off_io + idx * 512
+            out_o = in_o + 256
+            ctypes.memmove(ddr.addr + in_o, x_arr.tobytes(), x_arr.nbytes)
+            ctypes.memset(ddr.addr + out_o, 0x5A, 64)
+
+            raw = JobDesc(
+                job_id=jid, priority=5, pkg_addr=p_off, pkg_bytes=p_len,
+                input_addr=in_o, output_addr=out_o,
+            ).pack()
+            c_spec = ctypes.create_string_buffer(raw, 64)
+            self.assertEqual(
+                self.lib.litexnn_sched_add_job(sched_buf.addr, c_spec, ctypes.byref(slot_u32)),
+                LITEXNN_OK,
+            )
+            job_records.append((jid, x_arr, out_o, out_nbytes, emu))
+
+        self.assertEqual(self.lib.litexnn_hal_sched_get_pending(), 6)
+
+        exec_order: list[int] = []
+        exec_slot = ctypes.c_int(-1)
+        while self.lib.litexnn_hal_sched_get_pending() > 0:
+            rc = self.lib.litexnn_sched_step(sched_buf.addr, ctypes.byref(exec_slot))
+            self.assertEqual(rc, LITEXNN_OK)
+            _, cur_slots = unpack_job_table(ddr.read_bytes((1 + 8) * 64, off_tbl))
+            exec_order.append(cur_slots[exec_slot.value].job_id)
+
+        self.assertEqual(exec_order, [101, 102, 103, 104, 105, 106])
+        thdr, _ = unpack_job_table(ddr.read_bytes((1 + 8) * 64, off_tbl))
+        self.assertEqual(thdr.completed_jobs, 6)
+        self.assertEqual(thdr.failed_jobs, 0)
+
+        # Verify 4-slot context cache avoided re-running `MODEL_INIT` on the second A->B->C pass!
+        log_text = captured_log.decode("utf-8")
+        self.assertEqual(log_text.count("[SCHED] stage=MODEL_INIT"), 3, log_text)
+
+        for jid, x_arr, out_o, out_nbytes, emu in job_records:
+            got = np.frombuffer(ddr.read_bytes(out_nbytes, out_o), dtype=np.int8)
+            exp = emu.run(x_arr).reshape(-1)
+            np.testing.assert_array_equal(got, exp, err_msg=f"0-ULP mismatch on job {jid}")
 
 
 if __name__ == "__main__":

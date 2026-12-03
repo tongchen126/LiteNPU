@@ -103,6 +103,11 @@ int litexnn_hal_run_tile(
         return LITEXNN_ERR_HAL_CFG;
     }
 
+    uint32_t eff_m = (desc->m_valid == 0u) ? tm : (uint32_t)desc->m_valid;
+    if (eff_m > tm) {
+        return LITEXNN_ERR_HAL_CFG;
+    }
+
     if (desc->k_len == 0u || (desc->k_len % simd_k) != 0u) {
         return LITEXNN_ERR_HAL_CFG;
     }
@@ -117,7 +122,7 @@ int litexnn_hal_run_tile(
     }
 
     if (desc->accum_init != 0u) {
-        for (uint32_t m = 0; m < tm; ++m) {
+        for (uint32_t m = 0; m < eff_m; ++m) {
             for (uint32_t nl = 0; nl < tn; ++nl) {
                 g_sw_acc[engine_id][m][nl] = 0;
             }
@@ -130,7 +135,7 @@ int litexnn_hal_run_tile(
      */
     uint32_t k_steps = desc->k_len / simd_k;
     for (uint32_t ks = 0; ks < k_steps; ++ks) {
-        for (uint32_t m = 0; m < tm; ++m) {
+        for (uint32_t m = 0; m < eff_m; ++m) {
             const int8_t *act_ptr = desc->in_base +
                 ((size_t)m * desc->in_row_stride) + ((size_t)ks * simd_k);
 
@@ -159,7 +164,7 @@ int litexnn_hal_run_tile(
                 ? read_epi_record(desc->epi_base, nl)
                 : broadcast_epi;
 
-            for (uint32_t m = 0; m < tm; ++m) {
+            for (uint32_t m = 0; m < eff_m; ++m) {
                 int8_t *out_row = desc->out_base + ((size_t)m * desc->out_row_stride);
                 out_row[nl] = litexnn_requantize_scalar(
                     g_sw_acc[engine_id][m][nl],
@@ -175,7 +180,7 @@ int litexnn_hal_run_tile(
     }
 
     uint32_t n_groups = (tn + lanes - 1u) / lanes;
-    uint32_t sim_cycles = k_steps * tm * n_groups;
+    uint32_t sim_cycles = k_steps * eff_m * n_groups;
     if (sim_cycles == 0u) {
         sim_cycles = 1u;
     }

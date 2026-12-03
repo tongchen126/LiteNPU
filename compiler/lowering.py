@@ -123,6 +123,10 @@ def _plan_static_arena(
         the root storage buffer's liveness span extends across all aliases' consumers.
       - HW-accelerated layer output buffers reserve `align_up(m_padded * n_padded, 64)` bytes so
         full `[TM, TN]` Tile Engine writes never overflow adjacent live tensors.
+      - Direct-input HW-accelerated layers (`not needs_im2col_or_pad`) reserve at least
+        `align_up(m_padded * k_padded, 64)` bytes on their input root buffer so C runtime bounds
+        validation and `GoldenTileEmulator` padded views remain strictly within arena bounds when
+        M-tail zero-pad `im2col` is elided via hardware `m_valid`.
       - Simultaneously live root buffers never overlap in `[offset, offset + size_bytes)`.
     """
     tm, tn, tk = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
@@ -184,11 +188,13 @@ def _plan_static_arena(
                     layer.strides != (1, 1) or
                     layer.pads != (0, 0, 0, 0)
                 )) or
-                (m_logical != m_pad) or
                 (k_logical != k_pad)
             )
             if needs_im2col_or_pad:
                 max_scratch_bytes = max(max_scratch_bytes, align_up(m_pad * k_pad, LITEXNN_ALIGN_BYTES))
+            else:
+                r_in = _root(layer.inputs[0])
+                root_size[r_in] = max(root_size.get(r_in, 0), align_up(m_pad * k_pad, LITEXNN_ALIGN_BYTES))
         else:
             req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
 
@@ -320,7 +326,6 @@ def lower_graph_ir(
                     layer.strides != (1, 1) or
                     layer.pads != (0, 0, 0, 0)
                 )) or
-                (m_logical != m_padded) or
                 (k_logical != k_padded)
             )
 

@@ -108,6 +108,20 @@ typedef enum {
 #define LITEXNN_JOB_FLAG_NONE      0u
 #define LITEXNN_JOB_FLAG_AUTO_FREE (1u << 0)
 
+/*
+ * Scheduler console telemetry & profiling verbosity levels (matches litexnn.common.SchedDebugLevel):
+ *   LITEXNN_SCHED_DEBUG_SILENT  = Suppress all boot/stage/telemetry text output (pure binary LXSL)
+ *   LITEXNN_SCHED_DEBUG_INFO    = Default stage transitions, completion progress & bottleneck summary
+ *   LITEXNN_SCHED_DEBUG_PROFILE = Verbose per-layer shape, tile utilization & cycle/stall profiler
+ */
+#define LITEXNN_SCHED_DEBUG_SILENT  0
+#define LITEXNN_SCHED_DEBUG_INFO    1
+#define LITEXNN_SCHED_DEBUG_PROFILE 2
+
+#ifndef LITEXNN_SCHED_DEBUG
+#define LITEXNN_SCHED_DEBUG LITEXNN_SCHED_DEBUG_INFO
+#endif
+
 /* 64-byte package header (matches litexnn.common.PackageHeader; layer table follows at offset 64) */
 typedef struct __attribute__((packed)) {
     uint32_t magic;

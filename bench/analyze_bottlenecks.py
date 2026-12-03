@@ -1,0 +1,795 @@
+#!/usr/bin/env python3
+
+#
+# This file is part of LiteXNN.
+#
+# Copyright (c) 2026 LiteXNN Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Comprehensive On-Board Performance & Bottleneck Analyzer for LiteXNN (`bench/analyze_bottlenecks.py`).
+#
+# Executes 4 targeted hardware benchmark experiments on the connected FPGA board without modifying
+# core RTL, runtime, or scheduler source files:
+#   Exp 1: TileEngine & GEMM Microbenchmark Suite (K-sweep, MNK scaling, M-row padding, max_k_chunk)
+#   Exp 2: Conv2D Lowering (`im2col` / row compaction) & CPU Fallback Operator Microbenchmarks
+#   Exp 3: End-to-End Multi-Architecture INT8 QDQ ONNX Suite (MLP, LeNet, CIFAR-CNN, ResNet, Token-MLP)
+#   Exp 4: Scheduler, Context-Cache Thrashing, Slot-Scan Capacity, Debug-Level & LXSL Transport Overhead
+#
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import serial
+
+_LITEXNN_ROOT = Path(__file__).resolve().parent.parent
+if str(_LITEXNN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_LITEXNN_ROOT))
+if importlib.util.find_spec("litexnn") is None:
+    _spec = importlib.util.spec_from_file_location(
+        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+    )
+    _mod = importlib.util.module_from_spec(_spec)
+    sys.modules["litexnn"] = _mod
+    _spec.loader.exec_module(_mod)
+
+from litexnn.bench.profiler import (
+    fit_linear_ktile_model,
+    parse_detailed_profile_log,
+    theoretical_tile_fsm_breakdown,
+)
+from litexnn.bench.workloads import (
+    BenchWorkload,
+    build_conv_and_cpu_micro_suite,
+    build_gemm_microbench,
+    build_onnx_architecture_suite,
+    build_tile_gemm_micro_suite,
+)
+from litexnn.common import (
+    LITEXNN_ALIGN_BYTES,
+    HardwareConfig,
+    JobDesc,
+    JobState,
+    SchedDebugLevel,
+    align_up,
+    unpack_job_table,
+)
+from litexnn.compiler.emulator import GoldenTileEmulator
+from litexnn.deploy.bundle import create_deployment_bundle
+from litexnn.deploy.transport import (
+    LXSLClient,
+    load_boot_json_segments,
+    load_sram_bitstream,
+    parse_soc_metadata,
+    sync_bios_prompt,
+    upload_segments_and_boot_sfl,
+    wait_scheduler_ready,
+)
+from litexnn.software import build_scheduler_firmware
+
+
+# Bundle Execution Helper --------------------------------------------------------------------------
+
+def _workloads_to_bundle_specs(
+    workloads: list[BenchWorkload],
+    runs: list[tuple[str, str, int, int]],
+) -> tuple[list[dict], list[dict], dict[str, BenchWorkload]]:
+    """Convert `BenchWorkload` items and `(run_name, model_name, reps, max_k_chunk)` into bundle specs."""
+    by_name     = {w.name: w for w in workloads}
+    models_spec = [
+        {
+            "name":       w.name,
+            "pkg_bytes":  w.pkg_bytes,
+            "extra_meta": {"category": w.category, "description": w.description, **w.extra_meta},
+        }
+        for w in workloads
+    ]
+    jobs_spec: list[dict] = []
+    jid = 1
+    for run_name, m_name, reps, max_k_chunk in runs:
+        w = by_name[m_name]
+        for _ in range(reps):
+            jobs_spec.append({
+                "job_id":      jid,
+                "run_name":    run_name,
+                "model":       m_name,
+                "input":       w.input_i8.tobytes(),
+                "max_k_chunk": max_k_chunk,
+                "priority":    0,
+            })
+            jid += 1
+    return models_spec, jobs_spec, by_name
+
+
+def execute_bundle_on_board(
+    *,
+    ser: serial.Serial,
+    bundle_dir: Path,
+    manifest: dict,
+    verify_outputs: bool = True,
+    echo_uart: bool = False,
+    idle_timeout: float = 90.0,
+) -> dict[str, Any]:
+    """Upload a deployment bundle via SFL, wait for batch completion, verify bit-exactness & parse logs."""
+    segments, boot_addr = load_boot_json_segments(bundle_dir / manifest["files"]["boot_json"])
+    total_upload_bytes  = sum(len(b) for _, b in segments)
+    dbg_level           = SchedDebugLevel.parse(manifest.get("sched_debug", SchedDebugLevel.INFO))
+    table_addr          = int(manifest["table_addr"])
+    table_bytes         = int(manifest["table_bytes"])
+
+    sync_bios_prompt(ser, timeout=25.0)
+    up_sec = upload_segments_and_boot_sfl(ser, segments, jump_addr=boot_addr)
+
+    t_boot0   = time.monotonic()
+    boot_info = wait_scheduler_ready(ser, timeout=20.0, echo=echo_uart, sched_debug=dbg_level)
+    client    = LXSLClient(ser, cmd_timeout=5.0, echo_console=echo_uart)
+    idle_st   = client.wait_until_idle(timeout=idle_timeout, poll_interval=0.005)
+    wall_batch_sec = time.monotonic() - t_boot0
+
+    raw_tbl        = client.read_mem(table_addr, table_bytes)
+    tbl_hdr, slots = unpack_job_table(raw_tbl)
+
+    mismatches    = 0
+    checked_bytes = 0
+    if verify_outputs:
+        payload_rel  = manifest["files"].get("payload")
+        payload_blob = (bundle_dir / payload_rel).read_bytes() if payload_rel else b""
+        emulators    = {
+            m_name: GoldenTileEmulator((bundle_dir / m_info["pkg_relpath"]).read_bytes())
+            for m_name, m_info in manifest.get("models", {}).items()
+        }
+        # Verify at least the last sample of each distinct `(run_name, model)` group for speed over UART.
+        seen_runs: set[str] = set()
+        for job in reversed(manifest.get("jobs", [])):
+            rkey = f"{job.get('run_name')}:{job['model']}"
+            if rkey in seen_runs:
+                continue
+            seen_runs.add(rkey)
+            in_off = job["input_offset_in_payload"]
+            in_len = job["input_bytes"]
+            in_i8  = np.frombuffer(payload_blob[in_off : in_off + in_len], dtype=np.int8)
+            exp_i8 = emulators[job["model"]].run(in_i8).reshape(-1)
+            got_i8 = np.frombuffer(client.read_mem(job["output_addr"], job["output_bytes"]), dtype=np.int8)
+            checked_bytes += int(exp_i8.size)
+            mismatches    += int(np.count_nonzero(got_i8 != exp_i8))
+
+    combined_log = boot_info["raw_log"] + "\n" + client.console_log
+    prof_parsed  = parse_detailed_profile_log(combined_log)
+
+    return {
+        "upload_bytes":       total_upload_bytes,
+        "upload_seconds":     round(up_sec, 4),
+        "upload_kbps":        round((total_upload_bytes / 1024.0) / max(up_sec, 1e-6), 2),
+        "wall_batch_seconds": round(wall_batch_sec, 4),
+        "hw_caps":            boot_info["hw_caps"],
+        "sched_ready":        boot_info["sched_ready"],
+        "idle_status":        idle_st,
+        "table_header": {
+            "completed_jobs": tbl_hdr.completed_jobs,
+            "failed_jobs":    tbl_hdr.failed_jobs,
+            "cancelled_jobs": tbl_hdr.cancelled_jobs,
+        },
+        "slots":         slots,
+        "checked_bytes": checked_bytes,
+        "mismatches":    mismatches,
+        "profile":       prof_parsed,
+    }
+
+
+def aggregate_runs_from_execution(
+    manifest: dict,
+    exec_res: dict[str, Any],
+    by_name: dict[str, BenchWorkload],
+) -> list[dict[str, Any]]:
+    """Aggregate steady-state (`CTX_HIT` where available) and cold (`MODEL_INIT`) metrics per `run_name`."""
+    sys_clk    = int(manifest.get("sys_clk_freq", 100_000_000))
+    slots      = exec_res["slots"]
+    jobs_prof  = exec_res["profile"]["jobs_by_id"]
+    inits_prof = exec_res["profile"]["inits_by_job"]
+
+    grouped: dict[str, list[dict]] = {}
+    for j in manifest["jobs"]:
+        grouped.setdefault(j["run_name"], []).append(j)
+
+    summaries: list[dict[str, Any]] = []
+    for run_name, job_list in grouped.items():
+        m_name      = job_list[0]["model"]
+        max_k_chunk = job_list[0]["max_k_chunk"]
+        w           = by_name[m_name]
+        m_info      = manifest["models"][m_name]
+        log_ops     = int(m_info["logical_ops_per_inf"])
+        pad_ops     = int(m_info["padded_ops_per_inf"])
+
+        # Separate cold (first init) job from warm (`CTX_HIT`) jobs if len > 1.
+        init_cycles = None
+        for j in job_list:
+            if j["job_id"] in inits_prof:
+                init_cycles = inits_prof[j["job_id"]]["init_cycles"]
+                break
+
+        warm_jobs = [j for j in job_list if j["job_id"] not in inits_prof] or job_list
+
+        cpu_arr = [int(slots[j["slot_idx"]].cpu_cycles) for j in warm_jobs]
+        hw_arr  = [int(slots[j["slot_idx"]].hw_cycles) for j in warm_jobs]
+        st_arr  = [int(slots[j["slot_idx"]].hw_stall_cycles) for j in warm_jobs]
+
+        cpu_cyc = float(np.mean(cpu_arr))
+        hw_cyc  = float(np.mean(hw_arr))
+        st_cyc  = float(np.mean(st_arr))
+
+        # Pull detailed `[SCHED]` breakdown from the last warm job if present.
+        last_prof = jobs_prof.get(warm_jobs[-1]["job_id"], {})
+        im2col_c  = int(last_prof.get("im2col_cycles", 0))
+        cpu_op_c  = int(last_prof.get("cpu_op_cycles", 0))
+        compact_c = int(last_prof.get("compact_cycles", 0))
+        sync_c    = int(last_prof.get("sync_cycles", 0))
+        sync_n    = int(last_prof.get("sync_count", 0))
+        io_c      = int(last_prof.get("io_cycles", 0))
+        mmio_c    = int(last_prof.get("mmio_cycles", 0))
+        loop_c    = int(last_prof.get("graph_loop_cycles", 0))
+        tiles_n   = int(last_prof.get("tile_dispatches", 0))
+        bound_tag = last_prof.get("bottleneck_tag", "N/A")
+        layers_p  = last_prof.get("layers", [])
+
+        hw_comp_c = max(0.0, hw_cyc - st_cyc)
+        peak_gops = (2.0 * manifest["hw_config"]["simd_k"] * manifest["hw_config"]["lanes_n"] * sys_clk) / 1e9
+        hw_pad_gops = (pad_ops * sys_clk) / (hw_cyc * 1e9) if hw_cyc > 0 else 0.0
+        hw_log_gops = (log_ops * sys_clk) / (hw_cyc * 1e9) if hw_cyc > 0 else 0.0
+        e2e_log_gops = (log_ops * sys_clk) / (cpu_cyc * 1e9) if cpu_cyc > 0 else 0.0
+
+        summaries.append({
+            "run_name":             run_name,
+            "model":                m_name,
+            "category":             w.category,
+            "description":          w.description,
+            "max_k_chunk":          max_k_chunk,
+            "pkg_bytes":            int(m_info["pkg_bytes"]),
+            "arena_bytes":          int(m_info["arena_bytes"]),
+            "logical_ops":          log_ops,
+            "padded_ops":           pad_ops,
+            "pad_efficiency_pct":   round(100.0 * log_ops / pad_ops, 2) if pad_ops > 0 else None,
+            "init_cycles":          init_cycles,
+            "e2e_cycles":           round(cpu_cyc, 1),
+            "e2e_ms":               round(cpu_cyc * 1e3 / sys_clk, 4),
+            "hw_cycles":            round(hw_cyc, 1),
+            "hw_ms":                round(hw_cyc * 1e3 / sys_clk, 4),
+            "hw_compute_cycles":    round(hw_comp_c, 1),
+            "hw_stall_cycles":      round(st_cyc, 1),
+            "hw_stall_pct_of_hw":   round(100.0 * st_cyc / hw_cyc, 2) if hw_cyc > 0 else 0.0,
+            "mmio_cycles":          mmio_c,
+            "mmio_cycles_per_tile": round(mmio_c / tiles_n, 1) if tiles_n > 0 else 0.0,
+            "im2col_cycles":        im2col_c,
+            "cpu_op_cycles":        cpu_op_c,
+            "compact_cycles":       compact_c,
+            "sync_cycles":          sync_c,
+            "sync_count":           sync_n,
+            "io_cycles":            io_c,
+            "graph_loop_cycles":    loop_c,
+            "tile_dispatches":      tiles_n,
+            "bottleneck_tag":       bound_tag,
+            "pct_e2e": {
+                "hw_compute": round(100.0 * hw_comp_c / cpu_cyc, 2) if cpu_cyc > 0 else 0.0,
+                "dram_stall": round(100.0 * st_cyc / cpu_cyc, 2)    if cpu_cyc > 0 else 0.0,
+                "mmio_disp":  round(100.0 * mmio_c / cpu_cyc, 2)    if cpu_cyc > 0 else 0.0,
+                "im2col_pad": round(100.0 * im2col_c / cpu_cyc, 2)  if cpu_cyc > 0 else 0.0,
+                "cpu_ops":    round(100.0 * cpu_op_c / cpu_cyc, 2)  if cpu_cyc > 0 else 0.0,
+                "compact":    round(100.0 * compact_c / cpu_cyc, 2) if cpu_cyc > 0 else 0.0,
+                "cache_sync": round(100.0 * sync_c / cpu_cyc, 2)    if cpu_cyc > 0 else 0.0,
+                "io_loop":    round(100.0 * (io_c + loop_c) / cpu_cyc, 2) if cpu_cyc > 0 else 0.0,
+            },
+            "hw_padded_gops":       round(hw_pad_gops, 4),
+            "hw_logical_gops":      round(hw_log_gops, 4),
+            "e2e_logical_gops":     round(e2e_log_gops, 4),
+            "peak_array_util_pct":  round(100.0 * hw_pad_gops / peak_gops, 2) if peak_gops > 0 else 0.0,
+            "extra_meta":           w.extra_meta,
+            "layers":               layers_p,
+        })
+    return summaries
+
+
+# Experiment 4: Scheduler, Context-Switch, Slot-Scan, Debug-Level & LXSL Transport -----------------
+
+def run_scheduler_and_transport_experiment(
+    *,
+    ser: serial.Serial,
+    hw_cfg: HardwareConfig,
+    sys_clk_freq: int,
+    main_ram_base: int,
+    fw_bins: dict[SchedDebugLevel, Path],
+    work_dir: Path,
+) -> dict[str, Any]:
+    """Measure scheduler overhead axes: `MODEL_INIT` scaling, multi-model thrashing, slot scan, debug UART & LXSL."""
+    w_tiny = build_gemm_microbench(
+        name="sched_tiny_16x16x16", category="sched", m_rows=16, n_cols=16, k_cols=16, hw_cfg=hw_cfg, seed=901
+    )
+    w_med_a = build_gemm_microbench(
+        name="sched_medA_32x128x128", category="sched", m_rows=32, n_cols=128, k_cols=128, hw_cfg=hw_cfg, seed=902
+    )
+    w_med_b = build_gemm_microbench(
+        name="sched_medB_32x128x128", category="sched", m_rows=32, n_cols=128, k_cols=128, hw_cfg=hw_cfg, seed=903
+    )
+    w_large = build_gemm_microbench(
+        name="sched_large_16x256x256", category="sched", m_rows=16, n_cols=256, k_cols=256, hw_cfg=hw_cfg, seed=904
+    )
+
+    models_spec = [
+        {"name": w.name, "pkg_bytes": w.pkg_bytes, "extra_meta": w.extra_meta}
+        for w in (w_tiny, w_med_a, w_med_b, w_large)
+    ]
+
+    # 4A. Compare `SILENT (0)` vs `INFO (1)` vs `PROFILE (2)` wall-clock throughput on 32 tiny jobs.
+    debug_sweep: dict[str, Any] = {}
+    tiny_jobs = [
+        {
+            "job_id":   i + 1,
+            "run_name": "tiny_batch32",
+            "model":    w_tiny.name,
+            "input":    w_tiny.input_i8.tobytes(),
+        }
+        for i in range(32)
+    ]
+    for lvl in (SchedDebugLevel.SILENT, SchedDebugLevel.INFO, SchedDebugLevel.PROFILE):
+        bdir = work_dir / f"bundle_dbg_{lvl.name.lower()}"
+        man  = create_deployment_bundle(
+            output_dir     = bdir,
+            firmware_path  = fw_bins[lvl],
+            hw_config      = hw_cfg,
+            sys_clk_freq   = sys_clk_freq,
+            main_ram_base  = main_ram_base,
+            sched_debug    = lvl,
+            models         = [{"name": w_tiny.name, "pkg_bytes": w_tiny.pkg_bytes, "extra_meta": w_tiny.extra_meta}],
+            jobs           = tiny_jobs,
+            table_capacity = 64,
+            print_hints    = False,
+        )
+        res = execute_bundle_on_board(ser=ser, bundle_dir=bdir, manifest=man, verify_outputs=False)
+        warm_cpu = float(np.mean([s.cpu_cycles for s in res["slots"][1:32]]))
+        warm_hw  = float(np.mean([s.hw_cycles for s in res["slots"][1:32]]))
+        debug_sweep[lvl.name.lower()] = {
+            "sched_debug":          int(lvl),
+            "firmware_bytes":       fw_bins[lvl].stat().st_size,
+            "jobs":                 32,
+            "wall_batch_ms":        round(res["wall_batch_seconds"] * 1e3, 2),
+            "wall_per_job_ms":      round(res["wall_batch_seconds"] * 1e3 / 32.0, 3),
+            "internal_run_us":      round(warm_cpu * 1e6 / sys_clk_freq, 2),
+            "hw_tile_us":           round(warm_hw * 1e6 / sys_clk_freq, 2),
+            "effective_jobs_per_s": round(32.0 / max(res["wall_batch_seconds"], 1e-6), 2),
+        }
+
+    # 4B. Context-Cache Thrashing (`AAAA BBBB` grouped vs `ABABABAB` interleaved) + `MODEL_INIT` CRC32 cost.
+    grouped_jobs: list[dict] = []
+    jid = 1
+    for w in (w_tiny, w_med_a, w_large):
+        for _ in range(2):
+            grouped_jobs.append({
+                "job_id": jid, "run_name": f"init_{w.name}", "model": w.name, "input": w.input_i8.tobytes()
+            })
+            jid += 1
+
+    # Add 8 grouped (4x A then 4x B) vs 8 interleaved (A,B,A,B,A,B,A,B) in separate SILENT bundles for wall timing
+    # plus INFO bundle to capture exact `init_cyc` per package size!
+    bdir_init = work_dir / "bundle_init_scaling"
+    man_init  = create_deployment_bundle(
+        output_dir     = bdir_init,
+        firmware_path  = fw_bins[SchedDebugLevel.INFO],
+        hw_config      = hw_cfg,
+        sys_clk_freq   = sys_clk_freq,
+        main_ram_base  = main_ram_base,
+        sched_debug    = SchedDebugLevel.INFO,
+        models         = models_spec,
+        jobs           = grouped_jobs,
+        table_capacity = 64,
+        print_hints    = False,
+    )
+    res_init = execute_bundle_on_board(ser=ser, bundle_dir=bdir_init, manifest=man_init, verify_outputs=True)
+    init_scaling = []
+    for w in (w_tiny, w_med_a, w_large):
+        j_pair = [j for j in man_init["jobs"] if j["model"] == w.name]
+        init_rec = res_init["profile"]["inits_by_job"].get(j_pair[0]["job_id"], {})
+        init_cyc = int(init_rec.get("init_cycles", 0))
+        run_cyc  = int(res_init["slots"][j_pair[1]["slot_idx"]].cpu_cycles)
+        pkg_b    = len(w.pkg_bytes)
+        init_scaling.append({
+            "model":                w.name,
+            "pkg_bytes":            pkg_b,
+            "init_cycles":          init_cyc,
+            "init_ms":              round(init_cyc * 1e3 / sys_clk_freq, 4),
+            "cycles_per_pkg_byte":  round(init_cyc / max(pkg_b, 1), 2),
+            "warm_infer_cycles":    run_cyc,
+            "warm_infer_ms":        round(run_cyc * 1e3 / sys_clk_freq, 4),
+            "init_to_infer_ratio":  round(init_cyc / max(run_cyc, 1), 2),
+        })
+
+    # Measure grouped (8x A, 8x B = 2 inits) vs interleaved (A,B x 8 = 16 inits!) in SILENT mode,
+    # AND measure live `LXSL` interactive round-trip latency while the SILENT scheduler is active!
+    jobs_grouped16 = [
+        {"job_id": i + 1, "run_name": "grp", "model": (w_med_a.name if i < 8 else w_med_b.name),
+         "input": (w_med_a.input_i8 if i < 8 else w_med_b.input_i8).tobytes()}
+        for i in range(16)
+    ]
+    jobs_interleaved16 = [
+        {"job_id": i + 1, "run_name": "alt", "model": (w_med_a.name if (i % 2 == 0) else w_med_b.name),
+         "input": (w_med_a.input_i8 if (i % 2 == 0) else w_med_b.input_i8).tobytes()}
+        for i in range(16)
+    ]
+
+    thrash_results: dict[str, Any] = {}
+    for tag, jlist in [("grouped_8A_8B", jobs_grouped16), ("interleaved_ABx8", jobs_interleaved16)]:
+        bdir_t = work_dir / f"bundle_{tag}"
+        man_t  = create_deployment_bundle(
+            output_dir     = bdir_t,
+            firmware_path  = fw_bins[SchedDebugLevel.SILENT],
+            hw_config      = hw_cfg,
+            sys_clk_freq   = sys_clk_freq,
+            main_ram_base  = main_ram_base,
+            sched_debug    = SchedDebugLevel.SILENT,
+            models         = [
+                {"name": w_med_a.name, "pkg_bytes": w_med_a.pkg_bytes, "extra_meta": w_med_a.extra_meta},
+                {"name": w_med_b.name, "pkg_bytes": w_med_b.pkg_bytes, "extra_meta": w_med_b.extra_meta},
+            ],
+            jobs           = jlist,
+            table_capacity = 64,
+            print_hints    = False,
+        )
+        res_t = execute_bundle_on_board(ser=ser, bundle_dir=bdir_t, manifest=man_t, verify_outputs=False)
+        thrash_results[tag] = {
+            "jobs":          16,
+            "wall_batch_ms": round(res_t["wall_batch_seconds"] * 1e3, 2),
+            "avg_run_ms":    round(float(np.mean([s.cpu_cycles for s in res_t["slots"][:16]])) * 1e3 / sys_clk_freq, 4),
+        }
+
+    # 4C. Queue Capacity Scan Overhead (`capacity=64` vs `capacity=512`) + Live LXSL Interactive Breakdown.
+    bdir_cap512 = work_dir / "bundle_cap512"
+    man_cap512  = create_deployment_bundle(
+        output_dir     = bdir_cap512,
+        firmware_path  = fw_bins[SchedDebugLevel.SILENT],
+        hw_config      = hw_cfg,
+        sys_clk_freq   = sys_clk_freq,
+        main_ram_base  = main_ram_base,
+        sched_debug    = SchedDebugLevel.SILENT,
+        models         = [{"name": w_tiny.name, "pkg_bytes": w_tiny.pkg_bytes, "extra_meta": w_tiny.extra_meta}],
+        jobs           = tiny_jobs,
+        table_capacity = 512,
+        print_hints    = False,
+    )
+    res_cap512 = execute_bundle_on_board(ser=ser, bundle_dir=bdir_cap512, manifest=man_cap512, verify_outputs=False)
+
+    # While `bundle_cap512` (SILENT) is booted and idle, benchmark live `LXSL` interactive operations!
+    client     = LXSLClient(ser, cmd_timeout=5.0)
+    t0         = time.monotonic()
+    for _ in range(5):
+        client.ping()
+    ping_ms = (time.monotonic() - t0) * 1e3 / 5.0
+
+    scratch_base = align_up(int(man_cap512["payload_base"]) + int(man_cap512["payload_bytes"]) + 0x1000, LITEXNN_ALIGN_BYTES)
+    in_addr      = scratch_base
+    out_addr     = align_up(in_addr + 512, LITEXNN_ALIGN_BYTES)
+    m_tiny_info  = man_cap512["models"][w_tiny.name]
+
+    t_wm0 = time.monotonic()
+    client.write_mem(in_addr, w_tiny.input_i8.tobytes())
+    wm_256b_ms = (time.monotonic() - t_wm0) * 1e3
+
+    t_add0 = time.monotonic()
+    client.add_job(JobDesc(
+        job_id      = 7777,
+        priority    = 10,
+        pkg_addr    = int(m_tiny_info["pkg_addr"]),
+        pkg_bytes   = int(m_tiny_info["pkg_bytes"]),
+        input_addr  = in_addr,
+        output_addr = out_addr,
+    ))
+    add_job_ms = (time.monotonic() - t_add0) * 1e3
+
+    t_wait0 = time.monotonic()
+    client.wait_until_idle()
+    wait_idle_ms = (time.monotonic() - t_wait0) * 1e3
+
+    t_rm0 = time.monotonic()
+    _ = client.read_mem(out_addr, 256)
+    rm_256b_ms = (time.monotonic() - t_rm0) * 1e3
+
+    return {
+        "debug_level_wall_vs_internal": debug_sweep,
+        "model_init_crc32_scaling":     init_scaling,
+        "multi_model_ctx_thrashing":    thrash_results,
+        "slot_capacity_scan_32jobs": {
+            "cap_64_wall_ms":  debug_sweep["silent"]["wall_batch_ms"],
+            "cap_512_wall_ms": round(res_cap512["wall_batch_seconds"] * 1e3, 2),
+        },
+        "lxsl_interactive_115200_ms": {
+            "ping_rtt_ms":        round(ping_ms, 3),
+            "write_mem_256B_ms":  round(wm_256b_ms, 3),
+            "add_job_64B_ms":     round(add_job_ms, 3),
+            "query_status_ms":    round(wait_idle_ms, 3),
+            "read_mem_256B_ms":   round(rm_256b_ms, 3),
+            "total_256B_e2e_ms":  round(wm_256b_ms + add_job_ms + wait_idle_ms + rm_256b_ms, 3),
+        },
+    }
+
+
+# Markdown Report Formatter ------------------------------------------------------------------------
+
+def render_markdown_report(report: dict[str, Any]) -> str:
+    """Format a structured Markdown bottleneck analysis report from measured FPGA data."""
+    hw  = report["hw_config"]
+    clk = report["sys_clk_hz"] / 1e6
+    k_fit = report["exp1_tile_gemm"]["k_sweep_linear_fit"]
+    theo16 = report["exp1_tile_gemm"]["k16_theoretical_fsm"]
+    theo256 = report["exp1_tile_gemm"]["k256_theoretical_fsm"]
+
+    lines = [
+        "# LiteXNN On-Board Performance & Bottleneck Analysis Report",
+        "",
+        f"- **Platform / FPGA**: `{report['platform_name']}` (`{report['device']}`) @ **{clk:.1f} MHz**",
+        f"- **DMA Backend**: `{report['dma_mode']}` (`{hw['dma_bus_width']}`-bit `LiteDRAMNativePort`, 32-bit DDR2-800)",
+        f"- **Hardware Tile Config**: `TM={hw['tile_m']}, TN={hw['tile_n']}, TK={hw['tile_k']}, "
+        f"SIMD_K={hw['simd_k']}, LANES_N={hw['lanes_n']}, NUM_ENGINES={hw['num_engines']}`",
+        f"- **Theoretical Peak Compute**: **{report['peak_gops']:.2f} GOPS** (`{hw['simd_k'] * hw['lanes_n']}` INT8 MACs/cycle)",
+        f"- **Bit-Exactness Verification**: **{report['total_mismatches']} mismatches** across **{report['total_checked_bytes']}** checked output bytes",
+        "",
+        "---",
+        "",
+        "## 1. Exp 1 — TileEngine Micro-Architecture & Pure GEMM Scaling",
+        "",
+        "### 1.1 Single-Tile K-Reduction Linear Model (`[16, 16] x K`)",
+        f"- **Empirical Fit (`R^2 = {k_fit['r2_fit']}`)**: "
+        f"`hw_cycles(K) = {k_fit['fixed_cycles_per_output_tile']} + {k_fit['cycles_per_ktile']} * (K / {hw['tile_k']})`",
+        f"- **Zero-Stall Sub-Components**: fixed `{k_fit['non_stall_fixed_cycles']}` cyc (`LOAD_EPI`={theo16['epi_zero_stall_cycles']} + `DRAIN_OUT`={theo16['drain_epilogue_zero_stall_cycles']}) "
+        f"+ `{k_fit['non_stall_cycles_per_ktile']}` cyc per `TK=16` (`LOAD_ACT`+`LOAD_W`+`COMPUTE`={theo16['ktile_zero_stall_cycles']}, of which PE MAC active = `{theo16['pe_mac_issue_cycles_per_ktile']}` cyc)",
+        f"- **DRAM Latency / Stall Contribution**: fixed `{k_fit['fixed_stall_cycles_per_output_tile']}` cyc + `{k_fit['stall_cycles_per_ktile']}` stall cyc per `TK=16` (theoretical asymptotic zero-stall PE duty = `{theo256['asymptotic_zero_stall_pe_duty_pct']}%`)",
+        "",
+        "| Workload | M x N x K | Tiles | E2E (ms) | HW (ms) | HW Cyc | Stall% | MMIO/Tile | Pad GOPS | Log GOPS | Array Util% | Bound |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ]
+    for r in report["exp1_tile_gemm"]["runs"]:
+        m, n, k = r["extra_meta"]["m_logical"], r["extra_meta"]["n_logical"], r["extra_meta"]["k_logical"]
+        lines.append(
+            f"| `{r['run_name']}` | `{m}x{n}x{k}` | {r['tile_dispatches']} | {r['e2e_ms']:.4f} | {r['hw_ms']:.4f} | "
+            f"{r['hw_cycles']:.0f} | {r['hw_stall_pct_of_hw']:.1f}% | {r['mmio_cycles_per_tile']:.1f} | "
+            f"{r['hw_padded_gops']:.3f} | {r['hw_logical_gops']:.3f} | {r['peak_array_util_pct']:.1f}% | `{r['bottleneck_tag']}` |"
+        )
+
+    lines.extend([
+        "",
+        "## 2. Exp 2 — Conv2D `im2col`/Compaction & CPU Fallback Microbenchmarks",
+        "",
+        "| Workload | Description | E2E (ms) | HW% | Stall% | im2col% | CPU_Op% | Compact% | Sync% | MMIO% | Log GOPS | Bound |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    for r in report["exp2_conv_cpu"]["runs"]:
+        p = r["pct_e2e"]
+        lines.append(
+            f"| `{r['run_name']}` | {r['description']} | {r['e2e_ms']:.4f} | "
+            f"{p['hw_compute']:.1f}% | {p['dram_stall']:.1f}% | {p['im2col_pad']:.1f}% | "
+            f"{p['cpu_ops']:.1f}% | {p['compact']:.1f}% | {p['cache_sync']:.1f}% | {p['mmio_disp']:.1f}% | "
+            f"{r['e2e_logical_gops']:.4f} | `{r['bottleneck_tag']}` |"
+        )
+
+    lines.extend([
+        "",
+        "## 3. Exp 3 — End-to-End INT8 QDQ ONNX Neural Network Architectures",
+        "",
+        "| Model | Logical Ops | Pad Eff% | E2E (ms) | HW (ms) | HW Comp% | Stall% | im2col% | CPU_Op% | Compact% | Sync% | E2E GOPS | HW Pad GOPS | Bound |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+    ])
+    for r in report["exp3_e2e_onnx"]["runs"]:
+        p = r["pct_e2e"]
+        peff = f"{r['pad_efficiency_pct']:.1f}%" if r["pad_efficiency_pct"] is not None else "N/A"
+        lines.append(
+            f"| `{r['run_name']}` | {r['logical_ops']:,} | {peff} | {r['e2e_ms']:.4f} | {r['hw_ms']:.4f} | "
+            f"{p['hw_compute']:.1f}% | {p['dram_stall']:.1f}% | {p['im2col_pad']:.1f}% | "
+            f"{p['cpu_ops']:.1f}% | {p['compact']:.1f}% | {p['cache_sync']:.1f}% | "
+            f"{r['e2e_logical_gops']:.4f} | {r['hw_padded_gops']:.3f} | `{r['bottleneck_tag']}` |"
+        )
+
+    s4 = report["exp4_scheduler_transport"]
+    lines.extend([
+        "",
+        "## 4. Exp 4 — Scheduler, Context-Cache, Slot-Scan, UART Debug & LXSL Transport",
+        "",
+        "### 4.1 `LITEXNN_SCHED_DEBUG` Firmware Verbosity Impact (32x `16x16x16` Jobs)",
+        "| Mode | FW Bytes | Internal `litexnn_run` (us) | Wall Time / Job (ms) | Effective Jobs/s |",
+        "|---|---:|---:|---:|---:|",
+    ])
+    for mode, d in s4["debug_level_wall_vs_internal"].items():
+        lines.append(
+            f"| `{mode}` (`{d['sched_debug']}`) | {d['firmware_bytes']:,} | {d['internal_run_us']:.2f} | "
+            f"{d['wall_per_job_ms']:.3f} | {d['effective_jobs_per_s']:.1f} |"
+        )
+
+    lines.extend([
+        "",
+        "### 4.2 Cold `MODEL_INIT` (`CRC32` + Validation + Cache Sync) vs Warm `CTX_HIT`",
+        "| Model | Package Bytes | `MODEL_INIT` (ms) | Cycles / Byte | Warm Infer (ms) | Init / Infer Ratio |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
+    for row in s4["model_init_crc32_scaling"]:
+        lines.append(
+            f"| `{row['model']}` | {row['pkg_bytes']:,} | {row['init_ms']:.4f} | "
+            f"{row['cycles_per_pkg_byte']:.2f} | {row['warm_infer_ms']:.4f} | {row['init_to_infer_ratio']:.2f}x |"
+        )
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+# Main Runner CLI ----------------------------------------------------------------------------------
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description = "Run comprehensive multi-model / multi-size bottleneck analysis on connected LiteXNN FPGA.",
+    )
+    p.add_argument("--soc-dir",  default="/tmp/opencode/litexnn/soc_xc7k70t", type=Path,
+                   help="LiteX SoC build directory containing `csr.csv`, `gateware/*.bit`, and `variables.mak`.")
+    p.add_argument("--work-dir", default="/tmp/opencode/litexnn/perf_analysis", type=Path,
+                   help="Scratch directory for compiled firmwares, bundles, and JSON/Markdown reports.")
+    p.add_argument("--port",     default="/dev/ttyUSB0", help="Serial UART port.")
+    p.add_argument("--baud",     default=115200, type=int, help="Serial UART baudrate.")
+    p.add_argument("--cable",    default="digilent_hs2", help="openFPGALoader cable name.")
+    p.add_argument("--load",     action="store_true", help="Reload FPGA SRAM bitstream via JTAG before running.")
+    p.add_argument("--echo-uart", action="store_true", help="Echo raw `[SCHED]` serial logs during execution.")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args     = build_arg_parser().parse_args(argv)
+    work_dir = args.work_dir.resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    soc_meta      = parse_soc_metadata(args.soc_dir)
+    hw_cfg        = soc_meta["hw_config"]
+    sys_clk_freq  = int(soc_meta["sys_clk_freq"])
+    main_ram_base = int(soc_meta["main_ram_base"])
+    peak_gops     = (2.0 * hw_cfg.simd_k * hw_cfg.lanes_n * sys_clk_freq) / 1e9
+
+    print(f"[INIT] Target={soc_meta['platform_name']} ({soc_meta['device']}) @ {sys_clk_freq / 1e6:.1f} MHz | "
+          f"Tile={hw_cfg.tile_m}x{hw_cfg.tile_n}x{hw_cfg.tile_k} SIMD={hw_cfg.simd_k} LANES={hw_cfg.lanes_n} "
+          f"DMA={soc_meta['dma_mode']}({hw_cfg.dma_bus_width}b) Peak={peak_gops:.2f} GOPS")
+
+    # 1. Compile `SILENT`, `INFO`, and `PROFILE` scheduler firmwares into `work_dir` (zero source changes).
+    fw_bins: dict[SchedDebugLevel, Path] = {}
+    for lvl in (SchedDebugLevel.SILENT, SchedDebugLevel.INFO, SchedDebugLevel.PROFILE):
+        fw_out = work_dir / f"fw_{lvl.name.lower()}"
+        info   = build_scheduler_firmware(args.soc_dir, fw_out, sched_debug=lvl)
+        fw_bins[lvl] = Path(info["bin_path"])
+    print("[INIT] Built scheduler firmwares: " + ", ".join(f"{k.name.lower()}={v.stat().st_size}B" for k, v in fw_bins.items()))
+
+    # 2. Build all benchmark suites offline before opening UART.
+    print("[BUILD] Generating Suite 1 (Tile/GEMM), Suite 2 (Conv/CPU Ops) & Suite 3 (6x ONNX QDQ Models)...")
+    gemm_workloads = build_tile_gemm_micro_suite(hw_cfg)
+    conv_workloads = build_conv_and_cpu_micro_suite(hw_cfg)
+    onnx_workloads = build_onnx_architecture_suite(hw_cfg, work_dir / "onnx_build")
+
+    # Exp 1 runs: 2 reps per GEMM workload (1 cold + 1 warm) + `max_k_chunk` sweep on `gemm_64x64x256`.
+    exp1_runs: list[tuple[str, str, int, int]] = [(w.name, w.name, 2, 0) for w in gemm_workloads]
+    for kc in (128, 64, 32, 16):
+        exp1_runs.append((f"gemm_64x64x256_kchunk{kc}", "gemm_64x64x256", 2, kc))
+    m1_spec, j1_spec, by_name1 = _workloads_to_bundle_specs(gemm_workloads, exp1_runs)
+    bdir1 = work_dir / "bundle_exp1_gemm"
+    man1  = create_deployment_bundle(
+        output_dir=bdir1, firmware_path=fw_bins[SchedDebugLevel.PROFILE],
+        hw_config=hw_cfg, sys_clk_freq=sys_clk_freq, main_ram_base=main_ram_base,
+        sched_debug=SchedDebugLevel.PROFILE, models=m1_spec, jobs=j1_spec, print_hints=False,
+    )
+
+    # Exp 2 runs: 2 reps per Conv2D / CPU fallback workload.
+    exp2_runs = [(w.name, w.name, 2, 0) for w in conv_workloads]
+    m2_spec, j2_spec, by_name2 = _workloads_to_bundle_specs(conv_workloads, exp2_runs)
+    bdir2 = work_dir / "bundle_exp2_conv_cpu"
+    man2  = create_deployment_bundle(
+        output_dir=bdir2, firmware_path=fw_bins[SchedDebugLevel.PROFILE],
+        hw_config=hw_cfg, sys_clk_freq=sys_clk_freq, main_ram_base=main_ram_base,
+        sched_debug=SchedDebugLevel.PROFILE, models=m2_spec, jobs=j2_spec, print_hints=False,
+    )
+
+    # Exp 3 runs: 3 reps per E2E ONNX architecture (1 cold + 2 warm).
+    exp3_runs = [(w.name, w.name, 3, 0) for w in onnx_workloads]
+    m3_spec, j3_spec, by_name3 = _workloads_to_bundle_specs(onnx_workloads, exp3_runs)
+    bdir3 = work_dir / "bundle_exp3_onnx"
+    man3  = create_deployment_bundle(
+        output_dir=bdir3, firmware_path=fw_bins[SchedDebugLevel.PROFILE],
+        hw_config=hw_cfg, sys_clk_freq=sys_clk_freq, main_ram_base=main_ram_base,
+        sched_debug=SchedDebugLevel.PROFILE, models=m3_spec, jobs=j3_spec, print_hints=False,
+    )
+
+    # 3. Execute all 4 experiments on the connected FPGA board.
+    ser = serial.Serial(args.port, args.baud, timeout=0.05, write_timeout=2.0)
+    try:
+        if args.load:
+            ser.reset_input_buffer()
+            load_sram_bitstream(args.soc_dir, cable=args.cable)
+
+        print(f"[EXP 1/4] Running TileEngine & GEMM Microbenchmark Bundle ({man1['payload_bytes']}B payload)...")
+        res1  = execute_bundle_on_board(ser=ser, bundle_dir=bdir1, manifest=man1, echo_uart=args.echo_uart)
+        runs1 = aggregate_runs_from_execution(man1, res1, by_name1)
+
+        print(f"[EXP 2/4] Running Conv2D Lowering & CPU Operator Bundle ({man2['payload_bytes']}B payload)...")
+        res2  = execute_bundle_on_board(ser=ser, bundle_dir=bdir2, manifest=man2, echo_uart=args.echo_uart)
+        runs2 = aggregate_runs_from_execution(man2, res2, by_name2)
+
+        print(f"[EXP 3/4] Running 6-Model INT8 QDQ ONNX Suite ({man3['payload_bytes']}B payload)...")
+        res3  = execute_bundle_on_board(ser=ser, bundle_dir=bdir3, manifest=man3, echo_uart=args.echo_uart)
+        runs3 = aggregate_runs_from_execution(man3, res3, by_name3)
+
+        print("[EXP 4/4] Running Scheduler, Context-Switch, Slot-Scan, Debug-Level & LXSL Transport Tests...")
+        res4 = run_scheduler_and_transport_experiment(
+            ser           = ser,
+            hw_cfg        = hw_cfg,
+            sys_clk_freq  = sys_clk_freq,
+            main_ram_base = main_ram_base,
+            fw_bins       = fw_bins,
+            work_dir      = work_dir / "exp4_sched",
+        )
+    finally:
+        ser.close()
+
+    # 4. Fit K-sweep cycle model & assemble complete report.
+    k_pts = [
+        {
+            "k_len":           r["extra_meta"]["k_logical"],
+            "hw_cycles":       r["hw_cycles"],
+            "hw_stall_cycles": r["hw_stall_cycles"],
+            "mmio_cycles":     r["mmio_cycles"],
+            "theoretical":     theoretical_tile_fsm_breakdown(hw_cfg, r["extra_meta"]["k_logical"], accum_out=True),
+        }
+        for r in runs1 if r["category"] == "k_sweep"
+    ]
+    k_fit = fit_linear_ktile_model(k_pts, hw_cfg.tile_k)
+
+    tot_checked = res1["checked_bytes"] + res2["checked_bytes"] + res3["checked_bytes"]
+    tot_mis     = res1["mismatches"] + res2["mismatches"] + res3["mismatches"]
+
+    report = {
+        "platform_name":       soc_meta["platform_name"],
+        "device":              soc_meta["device"],
+        "sys_clk_hz":          sys_clk_freq,
+        "dma_mode":            soc_meta["dma_mode"],
+        "hw_config":           man1["hw_config"],
+        "peak_gops":           peak_gops,
+        "total_checked_bytes": tot_checked,
+        "total_mismatches":    tot_mis,
+        "exp1_tile_gemm": {
+            "upload_seconds":       res1["upload_seconds"],
+            "k_sweep_points":       k_pts,
+            "k_sweep_linear_fit":   k_fit,
+            "k16_theoretical_fsm":  theoretical_tile_fsm_breakdown(hw_cfg, 16, accum_out=True),
+            "k256_theoretical_fsm": theoretical_tile_fsm_breakdown(hw_cfg, 256, accum_out=True),
+            "runs":                 runs1,
+        },
+        "exp2_conv_cpu": {
+            "upload_seconds": res2["upload_seconds"],
+            "runs":           runs2,
+        },
+        "exp3_e2e_onnx": {
+            "upload_seconds": res3["upload_seconds"],
+            "runs":           runs3,
+        },
+        "exp4_scheduler_transport": res4,
+    }
+
+    json_out = work_dir / "bottleneck_report.json"
+    md_out   = work_dir / "bottleneck_report.md"
+    json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    md_text = render_markdown_report(report)
+    md_out.write_text(md_text, encoding="utf-8")
+
+    print("\n" + md_text)
+    print(f"\n[SAVED] JSON -> {json_out}")
+    print(f"[SAVED] Markdown -> {md_out}")
+    if tot_mis != 0:
+        print(f"[ERROR] Detected {tot_mis} output byte mismatches!", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

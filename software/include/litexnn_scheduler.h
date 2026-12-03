@@ -25,29 +25,66 @@ extern "C" {
 /* Scratch buffer size for framed "LXSL" control commands (supports 1024B WRITE_MEM chunks) */
 #define LITEXNN_SCHED_RX_SCRATCH_BYTES 1088u
 
+/* Persistent LRU context cache slots for zero-reinit multi-model switching */
+#define LITEXNN_SCHED_CTX_CACHE_SLOTS  4u
+
+typedef struct {
+    litexnn_context_t ctx;
+    uint32_t          pkg_addr;
+    uint32_t          arena_addr;
+    uint32_t          arena_bytes;
+    uint32_t          last_used_tick;
+    uint8_t           valid;
+    uint8_t           reserved[3];
+} litexnn_sched_ctx_slot_t;
+
 struct litexnn_scheduler;
 typedef int (*litexnn_sched_hook_fn)(struct litexnn_scheduler *sched, void *user_data);
 
 /* Zero-malloc persistent job scheduler state */
 typedef struct litexnn_scheduler {
-    litexnn_job_table_t  *table;
-    litexnn_job_desc_t   *slots;
-    uintptr_t             addr_base;
-    litexnn_context_t     model_ctx;
-    uint32_t              cached_pkg_addr;
-    uint32_t              cached_arena_addr;
-    uint32_t              cached_arena_bytes;
-    uint8_t               ctx_valid;
+    litexnn_job_table_t      *table;
+    litexnn_job_desc_t       *slots;
+    uintptr_t                 addr_base;
+    litexnn_context_t         model_ctx;
+    litexnn_sched_ctx_slot_t  ctx_cache[LITEXNN_SCHED_CTX_CACHE_SLOTS];
+    uint32_t                  ctx_lru_tick;
+    uint32_t                  cached_pkg_addr;
+    uint32_t                  cached_arena_addr;
+    uint32_t                  cached_arena_bytes;
+    uint8_t                   ctx_valid;
     uint8_t               sync_cnt;
     uint16_t              reserved_u16;
     uint32_t              sync_win;
+    uint32_t              batch_jobs_ok;
+    uint32_t              batch_jobs_fail;
+    uint64_t              batch_e2e_cycles;
+    uint64_t              batch_init_cycles;
+    uint64_t              batch_hw_cycles;
+    uint64_t              batch_stall_cycles;
+    uint64_t              batch_im2col_cycles;
+    uint64_t              batch_cpu_op_cycles;
+    uint64_t              batch_compact_cycles;
+    uint64_t              batch_sync_cycles;
+    uint64_t              batch_io_cycles;
+    uint64_t              batch_mmio_cycles;
+    uint32_t              batch_tiles;
+    uint32_t              batch_syncs;
+    litexnn_layer_prof_t  layer_prof[LITEXNN_MAX_LAYER_PROF];
     uint8_t               rx_scratch[LITEXNN_SCHED_RX_SCRATCH_BYTES] __attribute__((aligned(64)));
     litexnn_sched_hook_fn on_running_hook;
     void                 *on_running_user;
+    litexnn_uart_putc_fn  log_putc;
 } litexnn_scheduler_t;
 
 /* Query sizeof(litexnn_scheduler_t) for FFI / ctypes callers */
 size_t litexnn_sched_sizeof(void);
+
+/* Query compiled `LITEXNN_SCHED_DEBUG` level (`LITEXNN_SCHED_DEBUG_SILENT` / `INFO` / `PROFILE`) */
+int litexnn_sched_debug_level(void);
+
+/* Configure optional character sink for `[SCHED]` debug logs (`NULL` = default UART / stdout) */
+void litexnn_sched_set_log_putc(litexnn_scheduler_t *sched, litexnn_uart_putc_fn log_putc);
 
 /* Initialize a fresh 64B-aligned DDR JobTable + `capacity` empty slots */
 int litexnn_sched_init_table(

@@ -40,6 +40,7 @@ from litexnn.common import (
     LITEXNN_SERIAL_SYNC,
     HardwareConfig,
     JobDesc,
+    SchedDebugLevel,
     SerialCmd,
     align_up,
     compute_crc32,
@@ -94,6 +95,8 @@ ANSI_RE        = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PROMPT_RE      = re.compile(r"litex[^>]*>\s*$")
 SCHED_READY_RE = re.compile(r"\[LITEXNN_SCHED_READY\]\s*(\{[^\r\n]*\})")
 HW_CAPS_RE     = re.compile(r"\[HW_CAPS\]\s*(\{[^\r\n]*\})")
+SCHED_LINE_RE  = re.compile(r"^\[SCHED\]\s*(.*)$", re.MULTILINE)
+SCHED_STAGE_RE = re.compile(r"\[SCHED\]\s+stage=([A-Z0-9_]+)")
 
 
 def strip_ansi(text: str) -> str:
@@ -328,6 +331,7 @@ def parse_soc_metadata(soc_or_hw_dir: Path | str) -> dict:
         "main_ram_base":      main_ram_base,
         "main_ram_size":      main_ram_size,
         "hw_config":          hw_cfg,
+        "sched_debug":        int(SchedDebugLevel.parse(hw_manifest.get("sched_debug", SchedDebugLevel.INFO))),
         "csr_csv_path":       csr_csv_str,
         "bitstream_path":     bitstream_path,
         "spi_bitstream_path": spi_bit_path,
@@ -529,19 +533,42 @@ def upload_segments_and_boot_sfl(
 
 
 def parse_scheduler_serial_log(raw_text: str) -> dict:
-    """Parse scheduler boot banner, `[HW_CAPS]`, and `[LITEXNN_SCHED_READY]` from serial log text."""
+    """Parse scheduler boot banner, `[HW_CAPS]`, `[LITEXNN_SCHED_READY]`, and `[SCHED]` stage lines."""
     clean   = strip_ansi(raw_text)
     m_caps  = HW_CAPS_RE.search(clean)
     m_ready = SCHED_READY_RE.search(clean)
     return {
-        "boot_seen":   "[LITEXNN_SCHED_BOOT]" in clean,
-        "hw_caps":     json.loads(m_caps.group(1)) if m_caps else {},
-        "sched_ready": json.loads(m_ready.group(1)) if m_ready else {},
+        "boot_seen":    "[LITEXNN_SCHED_BOOT]" in clean,
+        "hw_caps":      json.loads(m_caps.group(1)) if m_caps else {},
+        "sched_ready":  json.loads(m_ready.group(1)) if m_ready else {},
+        "sched_lines":  [m.strip() for m in SCHED_LINE_RE.findall(clean)],
+        "sched_stages": SCHED_STAGE_RE.findall(clean),
     }
 
 
-def wait_scheduler_ready(ser, timeout: float = 15.0, echo: bool = True) -> dict:
-    """Capture scheduler startup banner until `[LITEXNN_SCHED_READY] {...}` newline."""
+def wait_scheduler_ready(
+    ser,
+    timeout: float = 15.0,
+    echo: bool = True,
+    sched_debug: SchedDebugLevel | int | str = SchedDebugLevel.INFO,
+) -> dict:
+    """Capture scheduler startup banner until `[LITEXNN_SCHED_READY] {...}` (or PING in silent mode)."""
+    dbg_level = SchedDebugLevel.parse(sched_debug)
+    if dbg_level == SchedDebugLevel.SILENT:
+        deadline = time.monotonic() + timeout
+        client   = LXSLClient(ser, cmd_timeout=0.5)
+        while time.monotonic() < deadline:
+            try:
+                if client.ping() == b"PONG":
+                    return {
+                        "raw_log":     "",
+                        "hw_caps":     {},
+                        "sched_ready": {"debug": int(SchedDebugLevel.SILENT), "silent": True},
+                    }
+            except Exception:
+                time.sleep(0.05)
+        raise TimeoutError("Timed out waiting for silent LiteXNN scheduler (`LITEXNN_SCHED_DEBUG_SILENT`) PING reply.")
+
     buf      = ""
     deadline = time.monotonic() + timeout
     ready_nl = re.compile(r"\[LITEXNN_SCHED_READY\]\s*(\{[^\n]*\})\r?\n")
@@ -572,10 +599,12 @@ def wait_scheduler_ready(ser, timeout: float = 15.0, echo: bool = True) -> dict:
 class LXSLClient:
     """Host serial client for interacting with the persistent soft-core LiteXNN scheduler."""
 
-    def __init__(self, ser, cmd_timeout: float = 3.0):
-        self.ser         = ser
-        self.cmd_timeout = cmd_timeout
-        self._seq        = 0
+    def __init__(self, ser, cmd_timeout: float = 3.0, echo_console: bool = False):
+        self.ser          = ser
+        self.cmd_timeout  = cmd_timeout
+        self.echo_console = echo_console
+        self.console_log  = ""
+        self._seq         = 0
 
     def _read_exact(self, nbytes: int, timeout: float) -> bytes:
         out      = bytearray()
@@ -634,6 +663,7 @@ class LXSLClient:
 
             deadline = time.monotonic() + self.cmd_timeout
             ack_byte = None
+            pre_text = bytearray()
             while time.monotonic() < deadline:
                 b = self.ser.read(1)
                 if not b:
@@ -641,6 +671,14 @@ class LXSLClient:
                 if b[0] in (LITEXNN_SERIAL_ACK, LITEXNN_SERIAL_NAK):
                     ack_byte = b[0]
                     break
+                pre_text.extend(b)
+
+            if pre_text:
+                decoded = pre_text.decode("utf-8", errors="replace")
+                self.console_log += decoded
+                if self.echo_console:
+                    sys.stdout.write(decoded)
+                    sys.stdout.flush()
 
             if ack_byte == LITEXNN_SERIAL_ACK:
                 if not expect_reply:
@@ -814,7 +852,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.subcmd == "load":
-        bdir = args.bundle.resolve()
+        bdir        = args.bundle.resolve()
+        bman_path   = bdir / "bundle_manifest.json"
+        bman        = json.loads(bman_path.read_text(encoding="utf-8")) if bman_path.is_file() else {}
+        dbg_level   = SchedDebugLevel.parse(bman.get("sched_debug", SchedDebugLevel.INFO))
         segs, boot_addr = load_boot_json_segments(bdir / "boot.json")
         ser = serial.Serial(args.port, args.baud, timeout=0.05, write_timeout=2.0)
         try:
@@ -823,8 +864,8 @@ def main(argv: list[str] | None = None) -> int:
                 load_sram_bitstream(bdir, cable=args.cable)
             sync_bios_prompt(ser, timeout=25.0)
             up_sec    = upload_segments_and_boot_sfl(ser, segs, jump_addr=boot_addr)
-            boot_info = wait_scheduler_ready(ser, timeout=15.0)
-            st        = LXSLClient(ser).query_status()
+            boot_info = wait_scheduler_ready(ser, timeout=15.0, sched_debug=dbg_level)
+            st        = LXSLClient(ser, echo_console=(dbg_level >= SchedDebugLevel.INFO)).query_status()
         finally:
             ser.close()
         print(json.dumps({

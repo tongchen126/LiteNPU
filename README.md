@@ -136,7 +136,7 @@ All tools are invoked directly as standard Python scripts (`python3 <script>.py 
 | Script Invocation | Module | Purpose |
 |-------------------|--------|---------|
 | `python3 compiler/cli.py` | `litexnn.compiler.cli` | Compile a quantized `.onnx` model into a standalone `.pkg.bin` (+ optional C99 header & JSON metadata). |
-| `python3 deploy/build_hw.py` | `litexnn.deploy.build_hw` | **Stage 1**: Build/collect board gateware (`fpga.bit`), LiteX `bios.bin`, persistent `litexnn_scheduler_fw.bin`, and `hw_manifest.json`. |
+| `python3 deploy/build_hw.py` | `litexnn.deploy.build_hw` | **Stage 1**: Build/collect board gateware (`fpga.bit`), LiteX `bios.bin`, persistent `litexnn_scheduler_fw.bin` (`--sched-debug {info,profile,silent}`), and `hw_manifest.json`. |
 | `python3 deploy/bundle.py` | `litexnn.deploy.bundle` | **Stage 2**: Pack hardware artifacts + `.onnx`/`.pkg.bin` models (+ optional initial inputs) into a bootable bundle (`boot.json`, `job_table.bin`, `payload.bin`). |
 | `python3 deploy/transport.py` | `litexnn.deploy.transport` | Upload bundles via BIOS `serialboot`, inspect live scheduler `status`, read/write DDR (`read-mem`), `reboot`, or print manual helper `commands`. |
 | `python3 bench/run_hw_test.py` | `litexnn.bench.run_hw_test` | **Stage 3**: Program FPGA, boot bundle, verify 0-ULP bit-exactness vs `GoldenTileEmulator`, test dynamic `LXSL` jobs, and record GOPS telemetry. |
@@ -198,7 +198,7 @@ python3 deploy/build_hw.py \
   --output-dir /tmp/opencode/litexnn/hw_xc7k70t
 ```
 
-#### Option 2: One-Step Target + Firmware Build (`python3 deploy/build_hw.py --target`)
+#### Optional: One-Step Target + Firmware Build (`python3 deploy/build_hw.py --target`)
 ```sh
 python3 deploy/build_hw.py \
   --target targets/xc7k70t_litexnn.py \
@@ -206,7 +206,7 @@ python3 deploy/build_hw.py \
   -- --ddram-width=32 --sys-clk-freq=100e6 --tile-m=16 --tile-n=16 --tile-k=16 --simd-k=8 --lanes-n=8
 ```
 
-#### Fast Software / BIOS Iteration (Skip Vivado Gateware Re-Synthesis)
+#### Optional: Fast Software / BIOS Iteration (Skip Vivado Gateware Re-Synthesis)
 When iterating on BIOS or scheduler firmware without changing RTL parameters:
 ```sh
 # Elaborate SoC + compile BIOS & scheduler firmware without running Vivado synthesis:
@@ -220,7 +220,33 @@ python3 deploy/build_hw.py \
 python3 deploy/build_hw.py \
   --target targets/xc7k70t_litexnn.py \
   --reuse-bitstream \
+  --sched-debug info \
   --output-dir /tmp/opencode/litexnn/hw_xc7k70t
+```
+
+#### Scheduler Debug & Bottleneck Profiling Modes (`--sched-debug` / `LITEXNN_SCHED_DEBUG`)
+`deploy/build_hw.py` controls the firmware's compile-time `LITEXNN_SCHED_DEBUG` macro via `--sched-debug {0,1,2,silent,info,profile}` (enabled at `LITEXNN_SCHED_DEBUG_INFO` by default):
+- **`LITEXNN_SCHED_DEBUG_INFO` (`--sched-debug info` / `1`, *default*)**: Prints lifecycle stage transitions (`ATTACH`/`INIT_TABLE`, `DISPATCH`, `MODEL_INIT`, `INFER`, `DONE`/`ERROR`, `IDLE`, `ENQUEUE`, `REMOVE`, `SET_TABLE`, `REBOOT`), completion progress (`done=X/Y`), fine-grained cycle breakdown (`e2e`, `hw`, `stall%`, `im2col%`, `cpu_op%`, `compact%`, `sync%`, `io`, `mmio`, `tiles`), and automatic bottleneck classification (`bound=HW_COMPUTE | DRAM_STALL | CPU_IM2COL | CPU_FALLBACK | CACHE_SYNC | CPU_COMPACT | CPU_DISPATCH`). UART TX is flushed prior to inference timing so cycle counters remain unperturbed.
+- **`LITEXNN_SCHED_DEBUG_PROFILE` (`--sched-debug profile` / `2`)**: Adds per-layer execution profiling (`shape`, logical vs. tile-padded `MxNxK` utilization `util%`, per-layer cycles, DMA stalls, `im2col`, compaction, and cache syncs) for pinpointing layer-level bottlenecks.
+- **`LITEXNN_SCHED_DEBUG_SILENT` (`--sched-debug silent` / `0`)**: Silent mode — compiles out all boot banners and `[SCHED]` console strings for minimal firmware size and pure binary `LXSL` operation.
+
+```sh
+# Rebuild scheduler firmware with per-layer bottleneck profiling (`LITEXNN_SCHED_DEBUG_PROFILE`):
+python3 deploy/build_hw.py --soc-dir /tmp/opencode/litexnn/soc_xc7k70t --sched-debug profile --output-dir /tmp/opencode/litexnn/hw_xc7k70t
+
+# Rebuild scheduler firmware in silent mode (`LITEXNN_SCHED_DEBUG_SILENT`):
+python3 deploy/build_hw.py --soc-dir /tmp/opencode/litexnn/soc_xc7k70t --sched-debug silent  --output-dir /tmp/opencode/litexnn/hw_xc7k70t
+```
+
+Example UART console output (`info` + `profile` layer lines):
+```text
+[SCHED] stage=ATTACH table=0x40040000 cap=64 pending=2 done=0 fail=0 arena=0x40080000(524288B)
+[SCHED] stage=DISPATCH job=1 slot=0 prio=0 seq=0 pkg=0x40100000 pending=2
+[SCHED] stage=MODEL_INIT job=1 pkg=0x40100000 bytes=33792 layers=4(hw=2,cpu=2) arena=16384B/524288B tile=16x16x16 init_cyc=18420
+[SCHED] stage=INFER job=1 ctx=LOAD layers=4 k_chunk=65536
+[SCHED] stage=DONE job=1 slot=0 rc=0(OK) done=1/2 (total_ok=1 fail=0 cancel=0 rem=1) lat=544.2us | cyc: e2e=54420 hw=46100(84.7%) stall=5120(11.1%) im2col=5200(9.6%) cpu_op=1100(2.0%) compact=420(0.8%) sync=1180(2.2%,n=4) io=190 mmio=230 tiles=12 | bound=HW_COMPUTE
+[SCHED]   layer[0] op=CONV2D(HW) shape=28x28x1->26x26x8 mnk=676x8x9(pad=688x16x16,util=27.6%) tiles=43 cyc=29400 hw=21200 stall=2800(13.2%) im2col=6900 compact=420 sync=880
+[SCHED] stage=IDLE completed=2/2 (ok=2 fail=0 total_ok=2 cancel=0) | sum_cyc: e2e=108840 init=18420 hw=92200(84.7%) stall=10240(11.1%) ... | bound=HW_COMPUTE
 ```
 
 ---
@@ -233,7 +259,7 @@ python3 deploy/build_hw.py \
 python3 examples/mnist_int8/train_export.py --arch mlp --output-dir /tmp/opencode/litexnn/mnist_mlp
 python3 examples/mnist_int8/train_export.py --arch cnn --output-dir /tmp/opencode/litexnn/mnist_cnn
 
-# (Optional) Compile a single ONNX model to .pkg.bin (+ C99 header) directly
+# (Optional) How to compile a single ONNX model to .pkg.bin (+ C99 header)
 python3 compiler/cli.py \
   --model /tmp/opencode/litexnn/mnist_cnn/mnist_cnn_int8_qdq.onnx \
   --output /tmp/opencode/litexnn/mnist_cnn/mnist_cnn.pkg.bin \

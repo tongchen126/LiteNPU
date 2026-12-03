@@ -49,10 +49,16 @@ class TileAccumulator(LiteXModule):
         self.acc_ng    = Signal(ng_bits)
         self.sums_i    = [Signal((32, True), name=f"sum_in_l{l}") for l in range(lanes_n)]
 
-        # Readout port (addresses a single `(rd_m, rd_n)` INT32 element for epilogue drain).
-        self.rd_m      = Signal(m_bits)
-        self.rd_n      = Signal(n_bits)
-        self.rd_data   = Signal((32, True))
+        # Readout port (addresses a single `(rd_m, rd_n)` INT32 element for legacy scalar readout).
+        self.rd_m        = Signal(m_bits)
+        self.rd_n        = Signal(n_bits)
+        self.rd_data     = Signal((32, True))
+
+        # Vector readout port (addresses `lanes_n` parallel INT32 elements for `(vec_rd_m, vec_rd_ng)`).
+        self.vec_rd_en   = Signal()
+        self.vec_rd_m    = Signal(m_bits)
+        self.vec_rd_ng   = Signal(ng_bits)
+        self.vec_rd_data = [Signal((32, True), name=f"vec_rd_l{l}") for l in range(lanes_n)]
 
         # # #
 
@@ -76,8 +82,14 @@ class TileAccumulator(LiteXModule):
         rd_n_cases["default"] = [rd_ng.eq(0), rd_lane.eq(0)]
         self.comb += Case(self.rd_n, rd_n_cases)
 
-        rd_idx = Signal(addr_bits)
-        self.comb += rd_idx.eq(self.rd_m * n_groups + rd_ng)
+        eff_rd_m  = Signal(m_bits)
+        eff_rd_ng = Signal(ng_bits)
+        rd_idx    = Signal(addr_bits)
+        self.comb += [
+            eff_rd_m.eq(Mux(self.vec_rd_en, self.vec_rd_m, self.rd_m)),
+            eff_rd_ng.eq(Mux(self.vec_rd_en, self.vec_rd_ng, rd_ng)),
+            rd_idx.eq(eff_rd_m * n_groups + eff_rd_ng),
+        ]
 
         # Banked distributed memories (one 32-bit bank per output lane).
         lane_drain_vals = []
@@ -107,7 +119,10 @@ class TileAccumulator(LiteXModule):
             ]
 
             drain_i32 = Signal((32, True), name=f"drain_acc_l{l}")
-            self.comb += drain_i32.eq(drain_rd_port.dat_r)
+            self.comb += [
+                drain_i32.eq(drain_rd_port.dat_r),
+                self.vec_rd_data[l].eq(drain_i32),
+            ]
             lane_drain_vals.append(drain_i32)
 
         lane_mux_cases = {l: self.rd_data.eq(lane_drain_vals[l]) for l in range(lanes_n)}

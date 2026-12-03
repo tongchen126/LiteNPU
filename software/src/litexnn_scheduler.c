@@ -8,6 +8,7 @@
  * Runtime Control Server (Zero-Malloc).
  */
 
+#include <stdarg.h>
 #include <stddef.h>
 
 #include "litexnn_scheduler.h"
@@ -17,15 +18,417 @@
 #    define LITEXNN_SCHED_HAS_CSR 1
 #    include <generated/csr.h>
 #  endif
+#  if __has_include(<generated/soc.h>)
+#    include <generated/soc.h>
+#  endif
 #  if __has_include(<libbase/uart.h>)
 #    define LITEXNN_SCHED_HAS_LIBBASE_UART 1
 #    include <libbase/uart.h>
 #  endif
 #endif
 
+#if (LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO) && !defined(LITEXNN_SCHED_HAS_LIBBASE_UART) && \
+    !(defined(LITEXNN_SCHED_HAS_CSR) && defined(CSR_UART_BASE)) && \
+    defined(__STDC_HOSTED__) && (__STDC_HOSTED__ == 1)
+#  include <stdio.h>
+#  define LITEXNN_SCHED_HAS_HOST_STDIO 1
+#endif
+
 #define LITEXNN_SCHED_MAX_CAPACITY     65536u
 #define LITEXNN_SCHED_RX_BLOCK_TIMEOUT 2000000u
 #define LITEXNN_SCHED_MAX_READ_MEM     1024u
+
+/* Zero-Malloc Debug Formatter & Bottleneck Diagnostics (`LITEXNN_SCHED_DEBUG`) ----------------- */
+
+int litexnn_sched_debug_level(void)
+{
+    return (int)LITEXNN_SCHED_DEBUG;
+}
+
+void litexnn_sched_set_log_putc(litexnn_scheduler_t *sched, litexnn_uart_putc_fn log_putc)
+{
+    if (sched != NULL) {
+        sched->log_putc = log_putc;
+    }
+}
+
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
+
+static void sched_noop_putc(uint8_t ch)
+{
+    (void)ch;
+}
+
+static void sched_log_emit_char(const litexnn_scheduler_t *sched, char ch)
+{
+    if (sched != NULL && sched->log_putc != NULL) {
+        sched->log_putc((uint8_t)ch);
+        return;
+    }
+#if defined(LITEXNN_SCHED_HAS_LIBBASE_UART)
+#  if defined(CSR_UART_BASE)
+    if (ch == '\n') {
+        uart_write('\r');
+    }
+    uart_write(ch);
+#  else
+    (void)ch;
+#  endif
+#elif defined(LITEXNN_SCHED_HAS_CSR) && defined(CSR_UART_BASE)
+    if (ch == '\n') {
+        while (uart_txfull_read()) {
+        }
+        uart_rxtx_write((uint32_t)'\r');
+    }
+    while (uart_txfull_read()) {
+    }
+    uart_rxtx_write((uint32_t)(uint8_t)ch);
+#elif defined(LITEXNN_SCHED_HAS_HOST_STDIO)
+    (void)putchar((int)(uint8_t)ch);
+#else
+    (void)ch;
+#endif
+}
+
+static void sched_log_flush(const litexnn_scheduler_t *sched)
+{
+    if (sched != NULL && sched->log_putc != NULL) {
+        return;
+    }
+#if defined(LITEXNN_SCHED_HAS_LIBBASE_UART)
+#  if defined(CSR_UART_BASE)
+    uart_sync();
+#  endif
+#elif defined(LITEXNN_SCHED_HAS_CSR) && defined(CSR_UART_BASE)
+#  if defined(CSR_UART_TXEMPTY_ADDR)
+    while (!uart_txempty_read()) {
+    }
+#  else
+    while (uart_txfull_read()) {
+    }
+#  endif
+#elif defined(LITEXNN_SCHED_HAS_HOST_STDIO)
+    (void)fflush(stdout);
+#endif
+}
+
+static void sched_log_emit_str(const litexnn_scheduler_t *sched, const char *s)
+{
+    const char *p = (s != NULL) ? s : "(null)";
+    while (*p != '\0') {
+        sched_log_emit_char(sched, *p++);
+    }
+}
+
+static void sched_log_emit_uint(
+    const litexnn_scheduler_t *sched,
+    unsigned long              val,
+    unsigned                   base,
+    unsigned                   width,
+    char                       pad_ch)
+{
+    char     buf[24];
+    unsigned len = 0u;
+    if (val == 0UL) {
+        buf[len++] = '0';
+    } else {
+        while (val > 0UL && len < sizeof(buf)) {
+            unsigned d = (unsigned)(val % base);
+            buf[len++] = (char)((d < 10u) ? ('0' + d) : ('a' + (d - 10u)));
+            val /= base;
+        }
+    }
+    while (len < width) {
+        sched_log_emit_char(sched, pad_ch);
+        width--;
+    }
+    while (len > 0u) {
+        sched_log_emit_char(sched, buf[--len]);
+    }
+}
+
+static void sched_log_printf(const litexnn_scheduler_t *sched, const char *fmt, ...)
+{
+    if (fmt == NULL) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    while (*fmt != '\0') {
+        if (*fmt != '%') {
+            sched_log_emit_char(sched, *fmt++);
+            continue;
+        }
+        fmt++;
+        if (*fmt == '%') {
+            sched_log_emit_char(sched, *fmt++);
+            continue;
+        }
+        char pad_ch = ' ';
+        if (*fmt == '0') {
+            pad_ch = '0';
+            fmt++;
+        }
+        unsigned width = 0u;
+        while (*fmt >= '0' && *fmt <= '9') {
+            width = (width * 10u) + (unsigned)(*fmt - '0');
+            fmt++;
+        }
+        int is_long = 0;
+        if (*fmt == 'l') {
+            is_long = 1;
+            fmt++;
+        }
+        char spec = *fmt;
+        if (spec == '\0') {
+            break;
+        }
+        fmt++;
+        switch (spec) {
+        case 'c': {
+            char c = (char)va_arg(ap, int);
+            sched_log_emit_char(sched, c);
+            break;
+        }
+        case 's': {
+            const char *s = va_arg(ap, const char *);
+            sched_log_emit_str(sched, s);
+            break;
+        }
+        case 'd': {
+            long sv = is_long ? va_arg(ap, long) : (long)va_arg(ap, int);
+            unsigned long uv;
+            if (sv < 0L) {
+                sched_log_emit_char(sched, '-');
+                uv = (unsigned long)(-(sv + 1L)) + 1UL;
+                if (width > 0u) {
+                    width--;
+                }
+            } else {
+                uv = (unsigned long)sv;
+            }
+            sched_log_emit_uint(sched, uv, 10u, width, pad_ch);
+            break;
+        }
+        case 'u': {
+            unsigned long uv = is_long ? va_arg(ap, unsigned long) : (unsigned long)va_arg(ap, unsigned int);
+            sched_log_emit_uint(sched, uv, 10u, width, pad_ch);
+            break;
+        }
+        case 'x': {
+            unsigned long uv = is_long ? va_arg(ap, unsigned long) : (unsigned long)va_arg(ap, unsigned int);
+            sched_log_emit_uint(sched, uv, 16u, width, pad_ch);
+            break;
+        }
+        default:
+            sched_log_emit_char(sched, '%');
+            sched_log_emit_char(sched, spec);
+            break;
+        }
+    }
+    va_end(ap);
+}
+
+static unsigned long sched_clamp_u64_to_ul(uint64_t val)
+{
+    if (sizeof(unsigned long) == 4u && val > 0xFFFFFFFFULL) {
+        return 0xFFFFFFFFUL;
+    }
+    return (unsigned long)val;
+}
+
+static uint32_t sched_pct_tenths(uint64_t part, uint64_t total)
+{
+    if (total == 0ULL || part == 0ULL) {
+        return 0u;
+    }
+    if (part >= total) {
+        return 1000u;
+    }
+    while (total > 0x003FFFFFULL) {
+        part  >>= 1;
+        total >>= 1;
+    }
+    if (total == 0ULL) {
+        return 0u;
+    }
+    uint32_t p32 = (uint32_t)part;
+    uint32_t t32 = (uint32_t)total;
+    return (p32 * 1000u + (t32 >> 1)) / t32;
+}
+
+static const char *sched_rc_name(int rc)
+{
+    switch (rc) {
+    case LITEXNN_OK:                    return "OK";
+    case LITEXNN_ERR_NULL_PTR:          return "NULL_PTR";
+    case LITEXNN_ERR_ALIGNMENT:         return "ALIGNMENT";
+    case LITEXNN_ERR_BAD_MAGIC:         return "BAD_MAGIC";
+    case LITEXNN_ERR_BAD_ABI:           return "BAD_ABI";
+    case LITEXNN_ERR_PKG_TRUNCATED:     return "PKG_TRUNCATED";
+    case LITEXNN_ERR_CRC_MISMATCH:      return "CRC_MISMATCH";
+    case LITEXNN_ERR_ARENA_TOO_SMALL:   return "ARENA_TOO_SMALL";
+    case LITEXNN_ERR_HW_CAPS_MISMATCH:  return "HW_CAPS_MISMATCH";
+    case LITEXNN_ERR_UNSUPPORTED_OP:    return "UNSUPPORTED_OP";
+    case LITEXNN_ERR_UNSUPPORTED_DTYPE: return "UNSUPPORTED_DTYPE";
+    case LITEXNN_ERR_HAL_DMA:           return "HAL_DMA";
+    case LITEXNN_ERR_HAL_CFG:           return "HAL_CFG";
+    case LITEXNN_ERR_HAL_TIMEOUT:       return "HAL_TIMEOUT";
+    case LITEXNN_ERR_BOUNDS:            return "BOUNDS";
+    case LITEXNN_ERR_IO:                return "IO";
+    case LITEXNN_ERR_JOB_TABLE_FULL:    return "JOB_TABLE_FULL";
+    case LITEXNN_ERR_JOB_NOT_FOUND:     return "JOB_NOT_FOUND";
+    case LITEXNN_ERR_JOB_BUSY:          return "JOB_BUSY";
+    default:                            return "ERR";
+    }
+}
+
+static const char *sched_classify_bottleneck(
+    uint64_t e2e_cyc,
+    uint64_t hw_cyc,
+    uint64_t stall_cyc,
+    uint64_t im2col_cyc,
+    uint64_t cpu_op_cyc,
+    uint64_t compact_cyc,
+    uint64_t sync_cyc,
+    uint64_t mmio_cyc)
+{
+    if (e2e_cyc == 0ULL && hw_cyc == 0ULL) {
+        return "NONE";
+    }
+    uint64_t hw_comp_cyc = (hw_cyc > stall_cyc) ? (hw_cyc - stall_cyc) : 0ULL;
+    const char *best_tag = "HW_COMPUTE";
+    uint64_t    best_val = hw_comp_cyc;
+
+    if (stall_cyc > best_val) {
+        best_val = stall_cyc;
+        best_tag = "DRAM_STALL";
+    }
+    if (im2col_cyc > best_val) {
+        best_val = im2col_cyc;
+        best_tag = "CPU_IM2COL";
+    }
+    if (cpu_op_cyc > best_val) {
+        best_val = cpu_op_cyc;
+        best_tag = "CPU_FALLBACK";
+    }
+    if (sync_cyc > best_val) {
+        best_val = sync_cyc;
+        best_tag = "CACHE_SYNC";
+    }
+    if (compact_cyc > best_val) {
+        best_val = compact_cyc;
+        best_tag = "CPU_COMPACT";
+    }
+    if (mmio_cyc > best_val) {
+        best_val = mmio_cyc;
+        best_tag = "CPU_DISPATCH";
+    }
+    return best_tag;
+}
+
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_PROFILE
+static const char *sched_op_name(uint8_t op_type)
+{
+    switch (op_type) {
+    case LITEXNN_OP_NOP:               return "NOP";
+    case LITEXNN_OP_GEMM:              return "GEMM";
+    case LITEXNN_OP_CONV2D:            return "CONV2D";
+    case LITEXNN_OP_QUANTIZE_INPUT:    return "QUANT_IN";
+    case LITEXNN_OP_DEQUANTIZE_OUTPUT: return "DEQUANT_OUT";
+    case LITEXNN_OP_MAXPOOL2D:         return "MAXPOOL2D";
+    case LITEXNN_OP_AVGPOOL2D:         return "AVGPOOL2D";
+    case LITEXNN_OP_GLOBAL_AVGPOOL2D:  return "GLOBAL_AVGPOOL";
+    case LITEXNN_OP_FLATTEN_RESHAPE:   return "FLATTEN";
+    case LITEXNN_OP_ELEMWISE_ADD:      return "ADD";
+    case LITEXNN_OP_ARGMAX:            return "ARGMAX";
+    case LITEXNN_OP_SOFTMAX_FP32:      return "SOFTMAX";
+    default:                           return "UNKNOWN";
+    }
+}
+
+static void sched_log_layers_prof(const litexnn_scheduler_t *sched)
+{
+    const litexnn_context_t *ctx = &sched->model_ctx;
+    if (ctx->hdr == NULL || ctx->layers == NULL) {
+        return;
+    }
+    uint32_t count = ctx->last_stats.profiled_layers;
+    for (uint32_t l = 0u; l < count; ++l) {
+        const litexnn_layer_desc_t *ly = &ctx->layers[l];
+        const litexnn_layer_prof_t *pr = &sched->layer_prof[l];
+        if (ly->op_type == (uint8_t)LITEXNN_OP_NOP) {
+            continue;
+        }
+
+        if ((ly->flags & LITEXNN_LAYER_FLAG_HW_ACCEL) != 0u) {
+            uint32_t m_log = (uint32_t)ly->out_h * (uint32_t)ly->out_w;
+            uint32_t n_log = (uint32_t)ly->out_c;
+            uint32_t k_log = (uint32_t)ly->in_c;
+            if (ly->op_type == (uint8_t)LITEXNN_OP_CONV2D) {
+                uint32_t kh = (uint32_t)((ly->kernel_packed >> 12) & 0x0Fu);
+                uint32_t kw = (uint32_t)((ly->kernel_packed >> 8)  & 0x0Fu);
+                k_log = kh * kw * (uint32_t)ly->in_c;
+            }
+            uint64_t log_macs = (uint64_t)m_log * (uint64_t)n_log * (uint64_t)k_log;
+            uint64_t pad_macs = (uint64_t)ly->m_padded * (uint64_t)ly->n_padded * (uint64_t)ly->k_padded;
+            uint32_t util_p   = sched_pct_tenths(log_macs, pad_macs);
+            uint32_t st_p     = sched_pct_tenths(pr->hw_stall_cycles, pr->hw_cycles);
+
+            sched_log_printf(
+                sched,
+                "[SCHED]   layer[%u] op=%s(HW) shape=%ux%ux%u->%ux%ux%u "
+                "mnk=%ux%ux%u(pad=%ux%ux%u,util=%u.%u%%) tiles=%u "
+                "cyc=%lu hw=%lu stall=%lu(%u.%u%%) im2col=%lu compact=%lu sync=%lu\n",
+                (unsigned)l,
+                sched_op_name(ly->op_type),
+                (unsigned)ly->in_h, (unsigned)ly->in_w, (unsigned)ly->in_c,
+                (unsigned)ly->out_h, (unsigned)ly->out_w, (unsigned)ly->out_c,
+                (unsigned)m_log, (unsigned)n_log, (unsigned)k_log,
+                (unsigned)ly->m_padded, (unsigned)ly->n_padded, (unsigned)ly->k_padded,
+                (unsigned)(util_p / 10u), (unsigned)(util_p % 10u),
+                (unsigned)pr->tile_dispatches,
+                (unsigned long)pr->total_cycles,
+                (unsigned long)pr->hw_cycles,
+                (unsigned long)pr->hw_stall_cycles,
+                (unsigned)(st_p / 10u), (unsigned)(st_p % 10u),
+                (unsigned long)pr->im2col_cycles,
+                (unsigned long)pr->compact_cycles,
+                (unsigned long)pr->cache_sync_cycles
+            );
+        } else {
+            const char *mode_str =
+                (ly->op_type == (uint8_t)LITEXNN_OP_FLATTEN_RESHAPE &&
+                 (ly->flags & LITEXNN_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
+                 ly->in_arena_off == ly->out_arena_off)
+                ? "ALIAS"
+                : "CPU";
+            sched_log_printf(
+                sched,
+                "[SCHED]   layer[%u] op=%s(%s) shape=%ux%ux%u->%ux%ux%u cyc=%lu cpu_op=%lu sync=%lu\n",
+                (unsigned)l,
+                sched_op_name(ly->op_type),
+                mode_str,
+                (unsigned)ly->in_h, (unsigned)ly->in_w, (unsigned)ly->in_c,
+                (unsigned)ly->out_h, (unsigned)ly->out_w, (unsigned)ly->out_c,
+                (unsigned long)pr->total_cycles,
+                (unsigned long)pr->cpu_op_cycles,
+                (unsigned long)pr->cache_sync_cycles
+            );
+        }
+    }
+}
+#endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_PROFILE */
+
+#define SCHED_LOG(sched, ...)   sched_log_printf((sched), __VA_ARGS__)
+#define SCHED_LOG_FLUSH(sched)  sched_log_flush((sched))
+
+#else /* LITEXNN_SCHED_DEBUG == LITEXNN_SCHED_DEBUG_SILENT */
+
+#define SCHED_LOG(sched, ...)   do { (void)(sched); } while (0)
+#define SCHED_LOG_FLUSH(sched)  do { (void)(sched); } while (0)
+
+#endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO */
 
 /* Little-Endian Wire Helpers ------------------------------------------------------------------- */
 
@@ -98,6 +501,56 @@ size_t litexnn_sched_sizeof(void)
     return sizeof(litexnn_scheduler_t);
 }
 
+static void sched_clear_ctx_cache(litexnn_scheduler_t *sched)
+{
+    litexnn_memset(sched->ctx_cache, 0, sizeof(sched->ctx_cache));
+    sched->ctx_lru_tick       = 0u;
+    sched->cached_pkg_addr    = 0u;
+    sched->cached_arena_addr  = 0u;
+    sched->cached_arena_bytes = 0u;
+    sched->ctx_valid          = 0u;
+}
+
+static int32_t sched_lookup_ctx_cache(
+    litexnn_scheduler_t *sched,
+    uint32_t             pkg_addr,
+    uint32_t             pkg_max_bytes,
+    uint32_t             arena_addr,
+    uint32_t             arena_bytes)
+{
+    for (uint32_t i = 0u; i < LITEXNN_SCHED_CTX_CACHE_SLOTS; ++i) {
+        litexnn_sched_ctx_slot_t *s = &sched->ctx_cache[i];
+        if (s->valid != 0u &&
+            s->pkg_addr == pkg_addr &&
+            s->arena_addr == arena_addr &&
+            s->arena_bytes == arena_bytes &&
+            (pkg_max_bytes == 0u || s->ctx.pkg_total_bytes <= pkg_max_bytes)) {
+            s->last_used_tick = ++sched->ctx_lru_tick;
+            return (int32_t)i;
+        }
+    }
+    return -1;
+}
+
+static int32_t sched_select_ctx_victim(litexnn_scheduler_t *sched)
+{
+    for (uint32_t i = 0u; i < LITEXNN_SCHED_CTX_CACHE_SLOTS; ++i) {
+        if (sched->ctx_cache[i].valid == 0u) {
+            return (int32_t)i;
+        }
+    }
+    uint32_t victim_idx = 0u;
+    uint32_t best_age   = sched->ctx_lru_tick - sched->ctx_cache[0].last_used_tick;
+    for (uint32_t i = 1u; i < LITEXNN_SCHED_CTX_CACHE_SLOTS; ++i) {
+        uint32_t age = sched->ctx_lru_tick - sched->ctx_cache[i].last_used_tick;
+        if (age > best_age) {
+            best_age   = age;
+            victim_idx = i;
+        }
+    }
+    return (int32_t)victim_idx;
+}
+
 /* Table Initialization & Attachment ------------------------------------------------------------ */
 
 int litexnn_sched_init_table(
@@ -124,9 +577,11 @@ int litexnn_sched_init_table(
         return LITEXNN_ERR_BOUNDS;
     }
 
-    uintptr_t saved_base = (sizeof(uintptr_t) > 4u) ? sched->addr_base : (uintptr_t)0u;
+    uintptr_t            saved_base = (sizeof(uintptr_t) > 4u) ? sched->addr_base : (uintptr_t)0u;
+    litexnn_uart_putc_fn saved_putc = sched->log_putc;
     litexnn_memset(sched, 0, sizeof(*sched));
     sched->addr_base = saved_base;
+    sched->log_putc  = saved_putc;
 
     litexnn_memset(table_mem, 0, total_bytes);
     litexnn_job_table_t *table = (litexnn_job_table_t *)table_mem;
@@ -146,11 +601,21 @@ int litexnn_sched_init_table(
 
     sched->table = table;
     sched->slots = (litexnn_job_desc_t *)((uint8_t *)table_mem + sizeof(litexnn_job_table_t));
+    sched_clear_ctx_cache(sched);
 
-    litexnn_hal_sync_for_device(table_mem, (uint32_t)total_bytes);
     litexnn_hal_sched_set_table_base((uintptr_t)table_mem);
     litexnn_hal_sched_set_pending(0);
     litexnn_hal_sched_set_status(0u);
+
+    SCHED_LOG(
+        sched,
+        "[SCHED] stage=INIT_TABLE table=0x%08lx cap=%lu arena=0x%08lx(%luB)\n",
+        (unsigned long)sched_encode_table_addr32(sched),
+        (unsigned long)capacity,
+        (unsigned long)default_arena_addr,
+        (unsigned long)default_arena_bytes
+    );
+    SCHED_LOG_FLUSH(sched);
     return LITEXNN_OK;
 }
 
@@ -191,10 +656,21 @@ int litexnn_sched_attach(
 
     sched->table              = table;
     sched->slots              = (litexnn_job_desc_t *)((uint8_t *)table_mem + sizeof(litexnn_job_table_t));
-    sched->cached_pkg_addr    = 0u;
-    sched->cached_arena_addr  = 0u;
-    sched->cached_arena_bytes = 0u;
-    sched->ctx_valid          = 0u;
+    sched_clear_ctx_cache(sched);
+    sched->batch_jobs_ok      = 0u;
+    sched->batch_jobs_fail    = 0u;
+    sched->batch_e2e_cycles   = 0ULL;
+    sched->batch_init_cycles  = 0ULL;
+    sched->batch_hw_cycles    = 0ULL;
+    sched->batch_stall_cycles = 0ULL;
+    sched->batch_im2col_cycles  = 0ULL;
+    sched->batch_cpu_op_cycles  = 0ULL;
+    sched->batch_compact_cycles = 0ULL;
+    sched->batch_sync_cycles  = 0ULL;
+    sched->batch_io_cycles    = 0ULL;
+    sched->batch_mmio_cycles  = 0ULL;
+    sched->batch_tiles        = 0u;
+    sched->batch_syncs        = 0u;
 
     litexnn_hal_sched_set_table_base((uintptr_t)table_mem);
 
@@ -202,10 +678,8 @@ int litexnn_sched_attach(
     if (boot_p > 0) {
         (void)litexnn_hal_sched_add_pending(boot_p);
         table->boot_pending = 0;
-        litexnn_hal_sync_for_device(table, (uint32_t)sizeof(litexnn_job_table_t));
     } else if (boot_p < 0) {
         table->boot_pending = 0;
-        litexnn_hal_sync_for_device(table, (uint32_t)sizeof(litexnn_job_table_t));
     }
 
     if (litexnn_hal_sched_get_pending() == 0 && boot_p == 0) {
@@ -221,6 +695,19 @@ int litexnn_sched_attach(
     }
 
     litexnn_hal_sched_set_status(sched_make_status_word(0u, 0xFFu, table->completed_jobs));
+
+    SCHED_LOG(
+        sched,
+        "[SCHED] stage=ATTACH table=0x%08lx cap=%lu pending=%ld done=%lu fail=%lu arena=0x%08lx(%luB)\n",
+        (unsigned long)sched_encode_table_addr32(sched),
+        (unsigned long)table->capacity,
+        (long)litexnn_hal_sched_get_pending(),
+        (unsigned long)table->completed_jobs,
+        (unsigned long)table->failed_jobs,
+        (unsigned long)table->default_arena_addr,
+        (unsigned long)table->default_arena_bytes
+    );
+    SCHED_LOG_FLUSH(sched);
     return LITEXNN_OK;
 }
 
@@ -264,11 +751,6 @@ int litexnn_sched_add_job(
     if (cap == 0u || cap > LITEXNN_SCHED_MAX_CAPACITY) {
         return LITEXNN_ERR_BOUNDS;
     }
-    litexnn_hal_sync_for_cpu(
-        sched->table,
-        (uint32_t)(((size_t)1u + (size_t)cap) * sizeof(litexnn_job_desc_t))
-    );
-    cap = sched->table->capacity;
 
     int32_t chosen = -1;
     for (uint32_t i = 0u; i < cap; ++i) {
@@ -310,8 +792,6 @@ int litexnn_sched_add_job(
     slot->hw_stall_cycles = 0ULL;
     slot->state           = (uint8_t)LITEXNN_JOB_PENDING;
 
-    litexnn_hal_sync_for_device(slot, (uint32_t)sizeof(litexnn_job_desc_t));
-    litexnn_hal_sync_for_device(sched->table, (uint32_t)sizeof(litexnn_job_table_t));
     (void)litexnn_hal_sched_add_pending(1);
 
     if (slot_out != NULL) {
@@ -333,11 +813,6 @@ int litexnn_sched_remove_job(
     if (cap == 0u || cap > LITEXNN_SCHED_MAX_CAPACITY) {
         return LITEXNN_ERR_BOUNDS;
     }
-    litexnn_hal_sync_for_cpu(
-        sched->table,
-        (uint32_t)(((size_t)1u + (size_t)cap) * sizeof(litexnn_job_desc_t))
-    );
-    cap = sched->table->capacity;
 
     /* 1. Never cancel or mutate an actively RUNNING job */
     for (uint32_t i = 0u; i < cap; ++i) {
@@ -359,8 +834,6 @@ int litexnn_sched_remove_job(
                 : (uint8_t)LITEXNN_JOB_CANCELLED;
             sched->table->cancelled_jobs += 1u;
 
-            litexnn_hal_sync_for_device(&sched->slots[i], (uint32_t)sizeof(litexnn_job_desc_t));
-            litexnn_hal_sync_for_device(sched->table, (uint32_t)sizeof(litexnn_job_table_t));
             (void)litexnn_hal_sched_add_pending(-1);
 
             if (slot_out != NULL) {
@@ -378,7 +851,6 @@ int litexnn_sched_remove_job(
              st == (uint8_t)LITEXNN_JOB_CANCELLED) &&
             sched->slots[i].job_id == job_id) {
             litexnn_memset(&sched->slots[i], 0, sizeof(litexnn_job_desc_t));
-            litexnn_hal_sync_for_device(&sched->slots[i], (uint32_t)sizeof(litexnn_job_desc_t));
             if (slot_out != NULL) {
                 *slot_out = i;
             }
@@ -399,11 +871,6 @@ int litexnn_sched_reclaim_finished(litexnn_scheduler_t *sched)
     if (cap == 0u || cap > LITEXNN_SCHED_MAX_CAPACITY) {
         return LITEXNN_ERR_BOUNDS;
     }
-    litexnn_hal_sync_for_cpu(
-        sched->table,
-        (uint32_t)(((size_t)1u + (size_t)cap) * sizeof(litexnn_job_desc_t))
-    );
-    cap = sched->table->capacity;
 
     int reclaimed = 0;
     for (uint32_t i = 0u; i < cap; ++i) {
@@ -412,7 +879,6 @@ int litexnn_sched_reclaim_finished(litexnn_scheduler_t *sched)
             st == (uint8_t)LITEXNN_JOB_ERROR ||
             st == (uint8_t)LITEXNN_JOB_CANCELLED) {
             litexnn_memset(&sched->slots[i], 0, sizeof(litexnn_job_desc_t));
-            litexnn_hal_sync_for_device(&sched->slots[i], (uint32_t)sizeof(litexnn_job_desc_t));
             reclaimed += 1;
         }
     }
@@ -440,11 +906,6 @@ int litexnn_sched_step(litexnn_scheduler_t *sched, int *executed_slot_out)
     if (cap == 0u || cap > LITEXNN_SCHED_MAX_CAPACITY) {
         return LITEXNN_ERR_BOUNDS;
     }
-    litexnn_hal_sync_for_cpu(
-        sched->table,
-        (uint32_t)(((size_t)1u + (size_t)cap) * sizeof(litexnn_job_desc_t))
-    );
-    cap = sched->table->capacity;
 
     int32_t best_idx = -1;
     for (uint32_t i = 0u; i < cap; ++i) {
@@ -476,8 +937,6 @@ int litexnn_sched_step(litexnn_scheduler_t *sched, int *executed_slot_out)
     sched->table->active_slot   = best_idx;
     sched->table->active_job_id = (int32_t)slot->job_id;
 
-    litexnn_hal_sync_for_device(slot, (uint32_t)sizeof(litexnn_job_desc_t));
-    litexnn_hal_sync_for_device(sched->table, (uint32_t)sizeof(litexnn_job_table_t));
     litexnn_hal_sched_set_status(
         sched_make_status_word(1u, (uint8_t)(best_idx & 0xFF), sched->table->completed_jobs)
     );
@@ -486,6 +945,9 @@ int litexnn_sched_step(litexnn_scheduler_t *sched, int *executed_slot_out)
         (void)sched->on_running_hook(sched, sched->on_running_user);
     }
 
+    uint32_t job_id       = slot->job_id;
+    int8_t   job_prio     = slot->priority;
+    uint32_t job_seq      = slot->submit_seq;
     uint32_t pkg_addr32   = slot->pkg_addr;
     uint32_t pkg_bytes    = slot->pkg_bytes;
     uint32_t in_addr32    = slot->input_addr;
@@ -494,21 +956,48 @@ int litexnn_sched_step(litexnn_scheduler_t *sched, int *executed_slot_out)
     uint32_t arena_bytes  = (slot->arena_bytes != 0u) ? slot->arena_bytes : sched->table->default_arena_bytes;
     uint32_t max_k_chunk  = slot->max_k_chunk;
     uint16_t job_flags    = slot->flags;
+    (void)job_id;
+    (void)job_prio;
+    (void)job_seq;
+
+    SCHED_LOG(
+        sched,
+        "[SCHED] stage=DISPATCH job=%lu slot=%ld prio=%d seq=%lu pkg=0x%08lx pending=%ld\n",
+        (unsigned long)job_id,
+        (long)best_idx,
+        (int)job_prio,
+        (unsigned long)job_seq,
+        (unsigned long)pkg_addr32,
+        (long)pending
+    );
 
     const void *pkg_ptr = sched_resolve_job_ptr(sched, pkg_addr32);
     void       *arn_ptr = sched_resolve_job_ptr(sched, arena_addr32);
     const void *in_ptr  = sched_resolve_job_ptr(sched, in_addr32);
     void       *out_ptr = sched_resolve_job_ptr(sched, out_addr32);
 
-    int      rc              = LITEXNN_OK;
-    uint32_t cpu_elapsed     = 0u;
-    uint64_t hw_cycles       = 0ULL;
-    uint64_t hw_stall_cycles = 0ULL;
+    int                 rc              = LITEXNN_OK;
+    uint8_t             ctx_hit         = 1u;
+    uint32_t            init_elapsed    = 0u;
+    uint32_t            cpu_elapsed     = 0u;
+    uint64_t            hw_cycles       = 0ULL;
+    uint64_t            hw_stall_cycles = 0ULL;
+    litexnn_run_stats_t stats;
+    litexnn_memset(&stats, 0, sizeof(stats));
+    (void)ctx_hit;
 
-    if (sched->ctx_valid == 0u ||
-        sched->cached_pkg_addr != pkg_addr32 ||
-        sched->cached_arena_addr != arena_addr32 ||
-        sched->cached_arena_bytes != arena_bytes) {
+    int32_t cache_slot = sched_lookup_ctx_cache(
+        sched, pkg_addr32, pkg_bytes, arena_addr32, arena_bytes
+    );
+    if (cache_slot >= 0) {
+        sched->model_ctx          = sched->ctx_cache[cache_slot].ctx;
+        sched->cached_pkg_addr    = pkg_addr32;
+        sched->cached_arena_addr  = arena_addr32;
+        sched->cached_arena_bytes = arena_bytes;
+        sched->ctx_valid          = 1u;
+    } else {
+        ctx_hit = 0u;
+        uint32_t t_init0 = litexnn_hal_read_cycles32();
         if (pkg_ptr != NULL) {
             litexnn_hal_sync_for_cpu(
                 pkg_ptr,
@@ -522,39 +1011,136 @@ int litexnn_sched_step(litexnn_scheduler_t *sched, int *executed_slot_out)
             arn_ptr,
             (size_t)arena_bytes
         );
+        init_elapsed = litexnn_hal_read_cycles32() - t_init0;
         if (rc == LITEXNN_OK) {
+            if (arn_ptr != NULL && sched->model_ctx.hdr->arena_bytes > 0u) {
+                litexnn_hal_sync_for_device(arn_ptr, sched->model_ctx.hdr->arena_bytes);
+                sched->model_ctx.arena_dirty_cpu_lo = 0u;
+                sched->model_ctx.arena_dirty_cpu_hi = 0u;
+            }
+            cache_slot = sched_select_ctx_victim(sched);
+            sched->ctx_cache[cache_slot].ctx            = sched->model_ctx;
+            sched->ctx_cache[cache_slot].pkg_addr       = pkg_addr32;
+            sched->ctx_cache[cache_slot].arena_addr     = arena_addr32;
+            sched->ctx_cache[cache_slot].arena_bytes    = arena_bytes;
+            sched->ctx_cache[cache_slot].last_used_tick = ++sched->ctx_lru_tick;
+            sched->ctx_cache[cache_slot].valid          = 1u;
+
             sched->cached_pkg_addr    = pkg_addr32;
             sched->cached_arena_addr  = arena_addr32;
             sched->cached_arena_bytes = arena_bytes;
             sched->ctx_valid          = 1u;
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
+            uint32_t hw_l = 0u, cpu_l = 0u;
+            for (uint32_t li = 0u; li < sched->model_ctx.hdr->num_layers; ++li) {
+                uint8_t op = sched->model_ctx.layers[li].op_type;
+                if (op == (uint8_t)LITEXNN_OP_NOP) {
+                    continue;
+                }
+                if ((sched->model_ctx.layers[li].flags & LITEXNN_LAYER_FLAG_HW_ACCEL) != 0u) {
+                    hw_l += 1u;
+                } else {
+                    cpu_l += 1u;
+                }
+            }
+            SCHED_LOG(
+                sched,
+                "[SCHED] stage=MODEL_INIT job=%lu pkg=0x%08lx bytes=%lu layers=%lu(hw=%lu,cpu=%lu) "
+                "arena=%luB/%luB tile=%ux%ux%u init_cyc=%lu\n",
+                (unsigned long)job_id,
+                (unsigned long)pkg_addr32,
+                (unsigned long)sched->model_ctx.pkg_total_bytes,
+                (unsigned long)sched->model_ctx.hdr->num_layers,
+                (unsigned long)hw_l,
+                (unsigned long)cpu_l,
+                (unsigned long)sched->model_ctx.hdr->arena_bytes,
+                (unsigned long)arena_bytes,
+                (unsigned)(uint8_t)sched->model_ctx.hdr->tile_m,
+                (unsigned)(uint8_t)sched->model_ctx.hdr->tile_n,
+                (unsigned)(uint8_t)sched->model_ctx.hdr->tile_k,
+                (unsigned long)init_elapsed
+            );
+#endif
         } else {
             sched->ctx_valid = 0u;
+            SCHED_LOG(
+                sched,
+                "[SCHED] stage=MODEL_INIT_ERR job=%lu pkg=0x%08lx rc=%d(%s) init_cyc=%lu\n",
+                (unsigned long)job_id,
+                (unsigned long)pkg_addr32,
+                rc,
+                sched_rc_name(rc),
+                (unsigned long)init_elapsed
+            );
         }
     }
 
     if (rc == LITEXNN_OK) {
-        litexnn_set_max_k_chunk(&sched->model_ctx, max_k_chunk);
-        if (in_ptr != NULL && sched->model_ctx.hdr != NULL && sched->model_ctx.hdr->input_bytes > 0u) {
-            litexnn_hal_sync_for_cpu(in_ptr, sched->model_ctx.hdr->input_bytes);
+        /* If another cached context sharing an overlapping arena modified it on CPU, mark arena dirty */
+        for (uint32_t ci = 0u; ci < LITEXNN_SCHED_CTX_CACHE_SLOTS; ++ci) {
+            if ((int32_t)ci == cache_slot || sched->ctx_cache[ci].valid == 0u) {
+                continue;
+            }
+            uint32_t oa_lo = sched->ctx_cache[ci].arena_addr;
+            uint32_t oa_hi = oa_lo + sched->ctx_cache[ci].arena_bytes;
+            uint32_t my_lo = arena_addr32;
+            uint32_t my_hi = my_lo + arena_bytes;
+            if (my_lo < oa_hi && oa_lo < my_hi &&
+                sched->ctx_cache[ci].ctx.arena_dirty_cpu_lo <
+                sched->ctx_cache[ci].ctx.arena_dirty_cpu_hi) {
+                sched->model_ctx.arena_dirty_cpu_lo = 0u;
+                sched->model_ctx.arena_dirty_cpu_hi = sched->model_ctx.hdr->arena_bytes;
+            }
         }
+
+        litexnn_set_max_k_chunk(&sched->model_ctx, max_k_chunk);
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_PROFILE
+        litexnn_set_layer_prof_buffer(&sched->model_ctx, sched->layer_prof, LITEXNN_MAX_LAYER_PROF);
+#else
+        litexnn_set_layer_prof_buffer(&sched->model_ctx, NULL, 0u);
+#endif
+
+        SCHED_LOG(
+            sched,
+            "[SCHED] stage=INFER job=%lu ctx=%s layers=%lu k_chunk=%lu\n",
+            (unsigned long)job_id,
+            (ctx_hit != 0u) ? "HIT" : "LOAD",
+            (unsigned long)((sched->model_ctx.hdr != NULL) ? sched->model_ctx.hdr->num_layers : 0u),
+            (unsigned long)sched->model_ctx.max_k_chunk
+        );
+        /* Drain UART TX before starting `t0..t1` so debug prints never perturb cycle telemetry */
+        SCHED_LOG_FLUSH(sched);
 
         uint32_t t0 = litexnn_hal_read_cycles32();
         rc = litexnn_run(&sched->model_ctx, in_ptr, out_ptr);
         uint32_t t1 = litexnn_hal_read_cycles32();
         cpu_elapsed = t1 - t0;
 
-        litexnn_run_stats_t stats;
         litexnn_get_last_stats(&sched->model_ctx, &stats);
         hw_cycles       = stats.hw_cycles;
         hw_stall_cycles = stats.hw_stall_cycles;
 
-        if (rc == LITEXNN_OK && out_ptr != NULL &&
-            sched->model_ctx.hdr != NULL && sched->model_ctx.hdr->output_bytes > 0u) {
-            litexnn_hal_sync_for_device(out_ptr, sched->model_ctx.hdr->output_bytes);
+        if (cache_slot >= 0) {
+            sched->ctx_cache[cache_slot].ctx = sched->model_ctx;
+            if (sched->model_ctx.arena_dirty_cpu_lo >= sched->model_ctx.arena_dirty_cpu_hi) {
+                for (uint32_t ci = 0u; ci < LITEXNN_SCHED_CTX_CACHE_SLOTS; ++ci) {
+                    if ((int32_t)ci == cache_slot || sched->ctx_cache[ci].valid == 0u) {
+                        continue;
+                    }
+                    if (sched->ctx_cache[ci].arena_addr == arena_addr32 &&
+                        sched->ctx_cache[ci].arena_bytes <= arena_bytes) {
+                        sched->ctx_cache[ci].ctx.arena_dirty_cpu_lo = 0u;
+                        sched->ctx_cache[ci].ctx.arena_dirty_cpu_hi = 0u;
+                    }
+                }
+            }
         }
     }
 
     if (rc != LITEXNN_OK) {
+        if (cache_slot >= 0) {
+            sched->ctx_cache[cache_slot].valid = 0u;
+        }
         sched->ctx_valid = 0u;
     }
 
@@ -567,19 +1153,192 @@ int litexnn_sched_step(litexnn_scheduler_t *sched, int *executed_slot_out)
     sched->table->active_job_id = -1;
     if (rc == LITEXNN_OK) {
         sched->table->completed_jobs += 1u;
+        sched->batch_jobs_ok         += 1u;
         slot->state = ((job_flags & LITEXNN_JOB_FLAG_AUTO_FREE) != 0u)
             ? (uint8_t)LITEXNN_JOB_FREE
             : (uint8_t)LITEXNN_JOB_DONE;
     } else {
         sched->table->failed_jobs += 1u;
+        sched->batch_jobs_fail    += 1u;
         slot->state = (uint8_t)LITEXNN_JOB_ERROR;
     }
 
-    litexnn_hal_sync_for_device(slot, (uint32_t)sizeof(litexnn_job_desc_t));
-    litexnn_hal_sync_for_device(sched->table, (uint32_t)sizeof(litexnn_job_table_t));
+    uint32_t mmio_ovh = ((uint64_t)stats.hw_wall_cycles > hw_cycles)
+        ? (uint32_t)((uint64_t)stats.hw_wall_cycles - hw_cycles)
+        : 0u;
 
-    (void)litexnn_hal_sched_add_pending(-1);
+    sched->batch_e2e_cycles     += (uint64_t)cpu_elapsed;
+    sched->batch_init_cycles    += (uint64_t)init_elapsed;
+    sched->batch_hw_cycles      += hw_cycles;
+    sched->batch_stall_cycles   += hw_stall_cycles;
+    sched->batch_im2col_cycles  += (uint64_t)stats.im2col_cycles;
+    sched->batch_cpu_op_cycles  += (uint64_t)stats.cpu_op_cycles;
+    sched->batch_compact_cycles += (uint64_t)stats.compact_cycles;
+    sched->batch_sync_cycles    += (uint64_t)stats.cache_sync_cycles;
+    sched->batch_io_cycles      += (uint64_t)stats.io_copy_cycles;
+    sched->batch_mmio_cycles    += (uint64_t)mmio_ovh;
+    sched->batch_tiles          += stats.tile_dispatches;
+    sched->batch_syncs          += stats.cache_sync_count;
+
+    int32_t  rem_pending = litexnn_hal_sched_add_pending(-1);
+    uint32_t batch_done  = sched->batch_jobs_ok + sched->batch_jobs_fail;
     litexnn_hal_sched_set_status(sched_make_status_word(0u, 0xFFu, sched->table->completed_jobs));
+
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
+    uint32_t batch_total = batch_done + (uint32_t)((rem_pending > 0) ? rem_pending : 0);
+    if (rc == LITEXNN_OK) {
+        uint32_t hw_p  = sched_pct_tenths(hw_cycles,               cpu_elapsed);
+        uint32_t st_p  = sched_pct_tenths(hw_stall_cycles,         hw_cycles);
+        uint32_t im_p  = sched_pct_tenths(stats.im2col_cycles,     cpu_elapsed);
+        uint32_t op_p  = sched_pct_tenths(stats.cpu_op_cycles,     cpu_elapsed);
+        uint32_t cp_p  = sched_pct_tenths(stats.compact_cycles,    cpu_elapsed);
+        uint32_t sy_p  = sched_pct_tenths(stats.cache_sync_cycles, cpu_elapsed);
+        const char *bound = sched_classify_bottleneck(
+            cpu_elapsed, hw_cycles, hw_stall_cycles,
+            stats.im2col_cycles, stats.cpu_op_cycles,
+            stats.compact_cycles, stats.cache_sync_cycles, mmio_ovh
+        );
+#if defined(CONFIG_CLOCK_FREQUENCY) && (CONFIG_CLOCK_FREQUENCY >= 1000000)
+        uint32_t clk_mhz   = (uint32_t)(CONFIG_CLOCK_FREQUENCY / 1000000UL);
+        uint32_t us_tenths = (clk_mhz > 0u) ? ((cpu_elapsed * 10u + (clk_mhz >> 1)) / clk_mhz) : 0u;
+        SCHED_LOG(
+            sched,
+            "[SCHED] stage=DONE job=%lu slot=%ld rc=0(OK) done=%lu/%lu "
+            "(total_ok=%lu fail=%lu cancel=%lu rem=%ld) lat=%lu.%luus | "
+            "cyc: e2e=%lu hw=%lu(%u.%u%%) stall=%lu(%u.%u%%) im2col=%lu(%u.%u%%) "
+            "cpu_op=%lu(%u.%u%%) compact=%lu(%u.%u%%) sync=%lu(%u.%u%%,n=%lu) "
+            "io=%lu mmio=%lu tiles=%lu | bound=%s\n",
+            (unsigned long)job_id,
+            (long)best_idx,
+            (unsigned long)batch_done,
+            (unsigned long)batch_total,
+            (unsigned long)sched->table->completed_jobs,
+            (unsigned long)sched->table->failed_jobs,
+            (unsigned long)sched->table->cancelled_jobs,
+            (long)rem_pending,
+            (unsigned long)(us_tenths / 10u), (unsigned long)(us_tenths % 10u),
+            (unsigned long)cpu_elapsed,
+            sched_clamp_u64_to_ul(hw_cycles),       (unsigned)(hw_p / 10u), (unsigned)(hw_p % 10u),
+            sched_clamp_u64_to_ul(hw_stall_cycles), (unsigned)(st_p / 10u), (unsigned)(st_p % 10u),
+            (unsigned long)stats.im2col_cycles,     (unsigned)(im_p / 10u), (unsigned)(im_p % 10u),
+            (unsigned long)stats.cpu_op_cycles,     (unsigned)(op_p / 10u), (unsigned)(op_p % 10u),
+            (unsigned long)stats.compact_cycles,    (unsigned)(cp_p / 10u), (unsigned)(cp_p % 10u),
+            (unsigned long)stats.cache_sync_cycles, (unsigned)(sy_p / 10u), (unsigned)(sy_p % 10u),
+            (unsigned long)stats.cache_sync_count,
+            (unsigned long)stats.io_copy_cycles,
+            (unsigned long)mmio_ovh,
+            (unsigned long)stats.tile_dispatches,
+            bound
+        );
+#else
+        SCHED_LOG(
+            sched,
+            "[SCHED] stage=DONE job=%lu slot=%ld rc=0(OK) done=%lu/%lu "
+            "(total_ok=%lu fail=%lu cancel=%lu rem=%ld) | "
+            "cyc: e2e=%lu hw=%lu(%u.%u%%) stall=%lu(%u.%u%%) im2col=%lu(%u.%u%%) "
+            "cpu_op=%lu(%u.%u%%) compact=%lu(%u.%u%%) sync=%lu(%u.%u%%,n=%lu) "
+            "io=%lu mmio=%lu tiles=%lu | bound=%s\n",
+            (unsigned long)job_id,
+            (long)best_idx,
+            (unsigned long)batch_done,
+            (unsigned long)batch_total,
+            (unsigned long)sched->table->completed_jobs,
+            (unsigned long)sched->table->failed_jobs,
+            (unsigned long)sched->table->cancelled_jobs,
+            (long)rem_pending,
+            (unsigned long)cpu_elapsed,
+            sched_clamp_u64_to_ul(hw_cycles),       (unsigned)(hw_p / 10u), (unsigned)(hw_p % 10u),
+            sched_clamp_u64_to_ul(hw_stall_cycles), (unsigned)(st_p / 10u), (unsigned)(st_p % 10u),
+            (unsigned long)stats.im2col_cycles,     (unsigned)(im_p / 10u), (unsigned)(im_p % 10u),
+            (unsigned long)stats.cpu_op_cycles,     (unsigned)(op_p / 10u), (unsigned)(op_p % 10u),
+            (unsigned long)stats.compact_cycles,    (unsigned)(cp_p / 10u), (unsigned)(cp_p % 10u),
+            (unsigned long)stats.cache_sync_cycles, (unsigned)(sy_p / 10u), (unsigned)(sy_p % 10u),
+            (unsigned long)stats.cache_sync_count,
+            (unsigned long)stats.io_copy_cycles,
+            (unsigned long)mmio_ovh,
+            (unsigned long)stats.tile_dispatches,
+            bound
+        );
+#endif
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_PROFILE
+        sched_log_layers_prof(sched);
+#endif
+    } else {
+        SCHED_LOG(
+            sched,
+            "[SCHED] stage=ERROR job=%lu slot=%ld rc=%d(%s) done=%lu/%lu "
+            "(total_ok=%lu fail=%lu cancel=%lu rem=%ld)\n",
+            (unsigned long)job_id,
+            (long)best_idx,
+            rc,
+            sched_rc_name(rc),
+            (unsigned long)batch_done,
+            (unsigned long)batch_total,
+            (unsigned long)sched->table->completed_jobs,
+            (unsigned long)sched->table->failed_jobs,
+            (unsigned long)sched->table->cancelled_jobs,
+            (long)rem_pending
+        );
+    }
+#endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO */
+
+    if (rem_pending == 0 && batch_done > 0u) {
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
+        uint32_t b_hw_p = sched_pct_tenths(sched->batch_hw_cycles,      sched->batch_e2e_cycles);
+        uint32_t b_st_p = sched_pct_tenths(sched->batch_stall_cycles,   sched->batch_hw_cycles);
+        uint32_t b_im_p = sched_pct_tenths(sched->batch_im2col_cycles,  sched->batch_e2e_cycles);
+        uint32_t b_op_p = sched_pct_tenths(sched->batch_cpu_op_cycles,  sched->batch_e2e_cycles);
+        uint32_t b_cp_p = sched_pct_tenths(sched->batch_compact_cycles, sched->batch_e2e_cycles);
+        uint32_t b_sy_p = sched_pct_tenths(sched->batch_sync_cycles,    sched->batch_e2e_cycles);
+        const char *b_bound = sched_classify_bottleneck(
+            sched->batch_e2e_cycles, sched->batch_hw_cycles, sched->batch_stall_cycles,
+            sched->batch_im2col_cycles, sched->batch_cpu_op_cycles,
+            sched->batch_compact_cycles, sched->batch_sync_cycles, sched->batch_mmio_cycles
+        );
+        SCHED_LOG(
+            sched,
+            "[SCHED] stage=IDLE completed=%lu/%lu (ok=%lu fail=%lu total_ok=%lu cancel=%lu) | "
+            "sum_cyc: e2e=%lu init=%lu hw=%lu(%u.%u%%) stall=%lu(%u.%u%%) "
+            "im2col=%lu(%u.%u%%) cpu_op=%lu(%u.%u%%) compact=%lu(%u.%u%%) "
+            "sync=%lu(%u.%u%%,n=%lu) io=%lu mmio=%lu tiles=%lu | bound=%s\n",
+            (unsigned long)sched->batch_jobs_ok,
+            (unsigned long)batch_done,
+            (unsigned long)sched->batch_jobs_ok,
+            (unsigned long)sched->batch_jobs_fail,
+            (unsigned long)sched->table->completed_jobs,
+            (unsigned long)sched->table->cancelled_jobs,
+            sched_clamp_u64_to_ul(sched->batch_e2e_cycles),
+            sched_clamp_u64_to_ul(sched->batch_init_cycles),
+            sched_clamp_u64_to_ul(sched->batch_hw_cycles),      (unsigned)(b_hw_p / 10u), (unsigned)(b_hw_p % 10u),
+            sched_clamp_u64_to_ul(sched->batch_stall_cycles),   (unsigned)(b_st_p / 10u), (unsigned)(b_st_p % 10u),
+            sched_clamp_u64_to_ul(sched->batch_im2col_cycles),  (unsigned)(b_im_p / 10u), (unsigned)(b_im_p % 10u),
+            sched_clamp_u64_to_ul(sched->batch_cpu_op_cycles),  (unsigned)(b_op_p / 10u), (unsigned)(b_op_p % 10u),
+            sched_clamp_u64_to_ul(sched->batch_compact_cycles), (unsigned)(b_cp_p / 10u), (unsigned)(b_cp_p % 10u),
+            sched_clamp_u64_to_ul(sched->batch_sync_cycles),    (unsigned)(b_sy_p / 10u), (unsigned)(b_sy_p % 10u),
+            (unsigned long)sched->batch_syncs,
+            sched_clamp_u64_to_ul(sched->batch_io_cycles),
+            sched_clamp_u64_to_ul(sched->batch_mmio_cycles),
+            (unsigned long)sched->batch_tiles,
+            b_bound
+        );
+        SCHED_LOG_FLUSH(sched);
+#endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO */
+
+        sched->batch_jobs_ok        = 0u;
+        sched->batch_jobs_fail      = 0u;
+        sched->batch_e2e_cycles     = 0ULL;
+        sched->batch_init_cycles    = 0ULL;
+        sched->batch_hw_cycles      = 0ULL;
+        sched->batch_stall_cycles   = 0ULL;
+        sched->batch_im2col_cycles  = 0ULL;
+        sched->batch_cpu_op_cycles  = 0ULL;
+        sched->batch_compact_cycles = 0ULL;
+        sched->batch_sync_cycles    = 0ULL;
+        sched->batch_io_cycles      = 0ULL;
+        sched->batch_mmio_cycles    = 0ULL;
+        sched->batch_tiles          = 0u;
+        sched->batch_syncs          = 0u;
+    }
 
     if (executed_slot_out != NULL) {
         *executed_slot_out = (int)best_idx;
@@ -764,12 +1523,18 @@ int litexnn_sched_service_serial_once(
             litexnn_memcpy(dst_ptr, &sched->rx_scratch[4], (size_t)write_len);
             litexnn_hal_sync_for_device(dst_ptr, write_len);
         }
-        if (sched->ctx_valid != 0u) {
-            uint32_t pkg_start = sched->cached_pkg_addr;
-            uint32_t pkg_end   = pkg_start + sched->model_ctx.pkg_total_bytes;
-            uint32_t wr_end    = dst_addr32 + write_len;
+        uint32_t wr_end = dst_addr32 + write_len;
+        for (uint32_t ci = 0u; ci < LITEXNN_SCHED_CTX_CACHE_SLOTS; ++ci) {
+            if (sched->ctx_cache[ci].valid == 0u) {
+                continue;
+            }
+            uint32_t pkg_start = sched->ctx_cache[ci].pkg_addr;
+            uint32_t pkg_end   = pkg_start + sched->ctx_cache[ci].ctx.pkg_total_bytes;
             if (dst_addr32 == pkg_start || (dst_addr32 < pkg_end && wr_end > pkg_start)) {
-                sched->ctx_valid = 0u;
+                sched->ctx_cache[ci].valid = 0u;
+                if (sched->cached_pkg_addr == pkg_start) {
+                    sched->ctx_valid = 0u;
+                }
             }
         }
         return LITEXNN_OK;
@@ -788,7 +1553,6 @@ int litexnn_sched_service_serial_once(
         }
         const void *src_ptr = sched_resolve_mem_ptr(sched, src_addr32);
         if (read_len > 0u && src_ptr != NULL) {
-            litexnn_hal_sync_for_cpu(src_ptr, read_len);
             sched_send_reply_frame(tx_putc, (const uint8_t *)src_ptr, read_len);
         } else {
             sched_send_reply_frame(tx_putc, sched->rx_scratch, 0u);
@@ -806,11 +1570,23 @@ int litexnn_sched_service_serial_once(
         litexnn_memcpy(&spec, sched->rx_scratch, sizeof(spec));
         uint32_t slot_idx = 0xFFFFFFFFu;
         int      rc       = litexnn_sched_add_job(sched, &spec, &slot_idx);
+        int32_t  pend_now = litexnn_hal_sched_get_pending();
         uint8_t  reply[12];
         sched_encode_le32(&reply[0], (uint32_t)(int32_t)rc);
         sched_encode_le32(&reply[4], slot_idx);
-        sched_encode_le32(&reply[8], (uint32_t)litexnn_hal_sched_get_pending());
+        sched_encode_le32(&reply[8], (uint32_t)pend_now);
         sched_send_reply_frame(tx_putc, reply, sizeof(reply));
+        SCHED_LOG(
+            sched,
+            "[SCHED] stage=ENQUEUE job=%lu slot=%ld prio=%d pkg=0x%08lx pending=%ld rc=%d(%s)\n",
+            (unsigned long)spec.job_id,
+            (long)(int32_t)slot_idx,
+            (int)spec.priority,
+            (unsigned long)spec.pkg_addr,
+            (long)pend_now,
+            rc,
+            sched_rc_name(rc)
+        );
         return LITEXNN_OK;
     }
 
@@ -823,19 +1599,26 @@ int litexnn_sched_service_serial_once(
         uint32_t job_id   = sched_decode_le32(&sched->rx_scratch[0]);
         uint32_t slot_idx = 0xFFFFFFFFu;
         int      rc       = litexnn_sched_remove_job(sched, job_id, &slot_idx);
+        int32_t  pend_now = litexnn_hal_sched_get_pending();
         uint8_t  reply[12];
         sched_encode_le32(&reply[0], (uint32_t)(int32_t)rc);
         sched_encode_le32(&reply[4], slot_idx);
-        sched_encode_le32(&reply[8], (uint32_t)litexnn_hal_sched_get_pending());
+        sched_encode_le32(&reply[8], (uint32_t)pend_now);
         sched_send_reply_frame(tx_putc, reply, sizeof(reply));
+        SCHED_LOG(
+            sched,
+            "[SCHED] stage=REMOVE job=%lu slot=%ld pending=%ld rc=%d(%s)\n",
+            (unsigned long)job_id,
+            (long)(int32_t)slot_idx,
+            (long)pend_now,
+            rc,
+            sched_rc_name(rc)
+        );
         return LITEXNN_OK;
     }
 
     case LITEXNN_SERIAL_CMD_QUERY_STATUS: {
         tx_putc((uint8_t)LITEXNN_SERIAL_ACK);
-        if (sched->table != NULL) {
-            litexnn_hal_sync_for_cpu(sched->table, (uint32_t)sizeof(litexnn_job_table_t));
-        }
         int32_t  pending        = litexnn_hal_sched_get_pending();
         int32_t  active_slot    = (sched->table != NULL) ? sched->table->active_slot : -1;
         int32_t  active_job_id  = (sched->table != NULL) ? sched->table->active_job_id : -1;
@@ -864,22 +1647,41 @@ int litexnn_sched_service_serial_once(
         tx_putc((uint8_t)LITEXNN_SERIAL_ACK);
         uint32_t table_addr32 = sched_decode_le32(&sched->rx_scratch[0]);
         uint32_t max_bytes    = sched_decode_le32(&sched->rx_scratch[4]);
-        int      rc           = litexnn_sched_attach(
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
+        litexnn_uart_putc_fn saved_putc = sched->log_putc;
+        sched->log_putc = sched_noop_putc;
+#endif
+        int rc = litexnn_sched_attach(
             sched,
             sched_resolve_mem_ptr(sched, table_addr32),
             (size_t)max_bytes
         );
-        uint32_t cap = (rc == LITEXNN_OK && sched->table != NULL) ? sched->table->capacity : 0u;
+#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
+        sched->log_putc = saved_putc;
+#endif
+        uint32_t cap      = (rc == LITEXNN_OK && sched->table != NULL) ? sched->table->capacity : 0u;
+        int32_t  pend_now = litexnn_hal_sched_get_pending();
         uint8_t  reply[12];
         sched_encode_le32(&reply[0], (uint32_t)(int32_t)rc);
         sched_encode_le32(&reply[4], cap);
-        sched_encode_le32(&reply[8], (uint32_t)litexnn_hal_sched_get_pending());
+        sched_encode_le32(&reply[8], (uint32_t)pend_now);
         sched_send_reply_frame(tx_putc, reply, sizeof(reply));
+        SCHED_LOG(
+            sched,
+            "[SCHED] stage=SET_TABLE table=0x%08lx cap=%lu pending=%ld rc=%d(%s)\n",
+            (unsigned long)table_addr32,
+            (unsigned long)cap,
+            (long)pend_now,
+            rc,
+            sched_rc_name(rc)
+        );
         return LITEXNN_OK;
     }
 
     case LITEXNN_SERIAL_CMD_REBOOT:
         tx_putc((uint8_t)LITEXNN_SERIAL_ACK);
+        SCHED_LOG(sched, "[SCHED] stage=REBOOT\n");
+        SCHED_LOG_FLUSH(sched);
         return 1;
 
     default:

@@ -42,6 +42,7 @@ from litexnn.common import (
     JobDesc,
     JobState,
     JobTableHeader,
+    SchedDebugLevel,
     compute_crc32,
     pack_job_table,
 )
@@ -201,6 +202,7 @@ def create_deployment_bundle(
     hw_config: HardwareConfig | None = None,
     sys_clk_freq: int | None = None,
     main_ram_base: int | None = None,
+    sched_debug: SchedDebugLevel | int | str | None = None,
     models: list[dict] | None = None,
     jobs: list[dict] | None = None,
     table_capacity: int | None = None,
@@ -257,6 +259,10 @@ def create_deployment_bundle(
         else:
             main_ram_base = 0x40000000
 
+    resolved_sched_debug = SchedDebugLevel.parse(
+        sched_debug if sched_debug is not None else soc_meta.get("sched_debug", SchedDebugLevel.INFO)
+    )
+
     # Auto-build scheduler firmware if `--hw-dir` points to a raw LiteX SoC build directory.
     if resolved_fw is None and hw_dir is not None:
         hw_root = Path(hw_dir).resolve()
@@ -264,7 +270,7 @@ def create_deployment_bundle(
         if var_mak.is_file():
             os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
             with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn", prefix="fw_auto_") as tmp_fw:
-                fw_info  = build_scheduler_firmware(hw_root, tmp_fw)
+                fw_info  = build_scheduler_firmware(hw_root, tmp_fw, sched_debug=resolved_sched_debug)
                 fw_bytes = Path(fw_info["bin_path"]).read_bytes()
         else:
             raise FileNotFoundError(
@@ -426,6 +432,8 @@ def create_deployment_bundle(
         "platform_name":       soc_meta.get("platform_name", "custom"),
         "sys_clk_freq":        int(sys_clk_freq),
         "dma_mode":            soc_meta.get("dma_mode", "native"),
+        "sched_debug":         int(resolved_sched_debug),
+        "sched_debug_macro":   resolved_sched_debug.c_macro_name,
         "main_ram_base":       stager.main_ram_base,
         "table_addr":          stager.table_addr,
         "table_bytes":         len(table_bytes),
@@ -557,6 +565,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-k-chunk",    default=0, type=int,      help="Optional `max_k_chunk` override on pre-staged jobs.")
     p.add_argument("--priority",       default=0, type=int,      help="Priority for pre-staged jobs.")
     p.add_argument("--table-capacity", default=None, type=int,   help="JobTable slot capacity (default: max(64, jobs + 8)).")
+    p.add_argument("--sched-debug",    default=None, type=SchedDebugLevel.parse,
+                   choices=list(SchedDebugLevel), metavar="{0,1,2,silent,info,profile}",
+                   help="Scheduler debug level if auto-compiling FW from raw SoC `--hw-dir` (silent/0, info/1, profile/2).")
     p.add_argument("--tile-m",         default=None, type=int)
     p.add_argument("--tile-n",         default=None, type=int)
     p.add_argument("--tile-k",         default=None, type=int)
@@ -608,6 +619,7 @@ def main(argv: list[str] | None = None) -> int:
         bios_path      = args.bios,
         csr_csv_path   = args.csr_csv,
         hw_config      = hw_override,
+        sched_debug    = args.sched_debug,
         models         = models_list,
         jobs           = jobs_list,
         table_capacity = args.table_capacity,

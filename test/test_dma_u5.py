@@ -53,11 +53,11 @@ def make_litedram_native_model(rd_port, wr_port, mem_bytes: bytearray, rd_latenc
             yield rd_port.rdata.valid.eq(0)
             yield wr_port.wdata.ready.eq(0)
 
-            # Advance read latency pipeline (emit at most 1 beat per cycle in FIFO order).
+            # Advance read latency pipeline (emit at most 1 beat per cycle in strict FIFO order).
             next_rd = []
             emitted_rd = False
-            for rem, word_addr in rd_pipe:
-                if rem == 0 and not emitted_rd:
+            for idx, (rem, word_addr) in enumerate(rd_pipe):
+                if idx == 0 and rem == 0 and not emitted_rd:
                     emitted_rd = True
                     yield rd_port.rdata.valid.eq(1)
                     yield rd_port.rdata.data.eq(read_mem_bytes(mem_bytes, word_addr * dma_bytes, dma_bytes))
@@ -65,12 +65,12 @@ def make_litedram_native_model(rd_port, wr_port, mem_bytes: bytearray, rd_latenc
                     next_rd.append((max(0, rem - 1), word_addr))
             rd_pipe = next_rd
 
-            # Advance write command -> write data acceptance pipeline with random `wdata.ready` stalls.
+            # Advance write command -> write data acceptance pipeline in strict FIFO order.
             next_wr = []
             capture_addr = None
             wdata_allow = (rng.random() > 0.30)
-            for rem, word_addr in wr_pipe:
-                if rem == 0 and capture_addr is None and wdata_allow:
+            for idx, (rem, word_addr) in enumerate(wr_pipe):
+                if idx == 0 and rem == 0 and capture_addr is None and wdata_allow:
                     yield wr_port.wdata.ready.eq(1)
                     capture_addr = word_addr
                 else:

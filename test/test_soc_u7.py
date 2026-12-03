@@ -36,6 +36,7 @@ from litexnn.common import (
     LayerDesc,
     LayerFlags,
     OpType,
+    SchedDebugLevel,
     align_up,
     quantize_multiplier,
 )
@@ -324,6 +325,48 @@ class TestSoCU7(unittest.TestCase):
             self.assertEqual(hw_manifest["hw_config"]["dma_bus_width"], 128)
             self.assertEqual(hw_manifest["hw_config"]["tile_m"], 16)
             self.assertEqual(hw_manifest["dma_mode"], "native")
+            self.assertEqual(hw_manifest["sched_debug"], int(SchedDebugLevel.INFO))
+            self.assertEqual(hw_manifest["sched_debug_macro"], "LITEXNN_SCHED_DEBUG_INFO")
+
+            fw_d1_bytes = (hw_dir / "litexnn_scheduler_fw.bin").read_bytes()
+            self.assertIn(b"[LITEXNN_SCHED_BOOT]", fw_d1_bytes)
+            self.assertIn(b"[SCHED] stage=", fw_d1_bytes)
+
+            # Verify `--sched-debug 0` / `silent` and `--sched-debug profile` / `2` CLI builds via `--soc-dir`.
+            from litexnn.deploy import build_hw as build_hw_cli
+            hw_dir_d0 = Path(tmp) / "hw_xc7k70t_silent"
+            hw_dir_d2 = Path(tmp) / "hw_xc7k70t_profile"
+            self.assertEqual(
+                build_hw_cli.main([
+                    "--soc-dir", str(hw_manifest["soc_dir"]),
+                    "--output-dir", str(hw_dir_d0),
+                    "--sched-debug", "0",
+                    "--quiet",
+                ]),
+                0,
+            )
+            self.assertEqual(
+                build_hw_cli.main([
+                    "--soc-dir", str(hw_manifest["soc_dir"]),
+                    "--output-dir", str(hw_dir_d2),
+                    "--sched-debug", "profile",
+                    "--quiet",
+                ]),
+                0,
+            )
+            d0_manifest = json.loads((hw_dir_d0 / "hw_manifest.json").read_text(encoding="utf-8"))
+            d2_manifest = json.loads((hw_dir_d2 / "hw_manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(d0_manifest["sched_debug"], int(SchedDebugLevel.SILENT))
+            self.assertEqual(d0_manifest["sched_debug_macro"], "LITEXNN_SCHED_DEBUG_SILENT")
+            self.assertEqual(d2_manifest["sched_debug"], int(SchedDebugLevel.PROFILE))
+            self.assertEqual(d2_manifest["sched_debug_macro"], "LITEXNN_SCHED_DEBUG_PROFILE")
+
+            fw_d0_bytes = (hw_dir_d0 / "litexnn_scheduler_fw.bin").read_bytes()
+            fw_d2_bytes = (hw_dir_d2 / "litexnn_scheduler_fw.bin").read_bytes()
+            self.assertNotIn(b"[LITEXNN_SCHED_BOOT]", fw_d0_bytes)
+            self.assertNotIn(b"[SCHED]", fw_d0_bytes)
+            self.assertLess(len(fw_d0_bytes), len(fw_d1_bytes))
+            self.assertIn(b"layer[%u] op=%s", fw_d2_bytes)
 
             # Verify g_sched symbol in scheduler ELF sits in main_ram and is 64B-aligned.
             nm_out = subprocess.check_output(
@@ -381,10 +424,14 @@ class TestSoCU7(unittest.TestCase):
             fake_serial = (
                 "\x1b[0m[LITEXNN_SCHED_BOOT]\r\n"
                 '[HW_CAPS] {"rc":0,"tile_m":16,"tile_n":16,"tile_k":16,"simd_k":8,"lanes_n":8,"dma_bytes":16}\r\n'
-                '[LITEXNN_SCHED_READY] {"table_base":"0x40040000","capacity":64,"pending":2}\r\n'
+                "[SCHED] stage=ATTACH table=0x40040000 cap=64 pending=2 done=0 fail=0 arena=0x40080000(524288B)\r\n"
+                '[LITEXNN_SCHED_READY] {"table_base":"0x40040000","capacity":64,"pending":2,"debug":1}\r\n'
+                "[SCHED] stage=DISPATCH job=1 slot=0 prio=0 seq=0 pkg=0x40100000 pending=2\r\n"
+                "[SCHED] stage=DONE job=1 slot=0 rc=0(OK) done=1/2 (total_ok=1 fail=0 cancel=0 rem=1) | cyc: e2e=1500 hw=1000(66.7%) | bound=HW_COMPUTE\r\n"
             )
             parsed = parse_scheduler_serial_log(fake_serial)
             self.assertTrue(parsed["boot_seen"])
+            self.assertEqual(parsed["sched_stages"], ["ATTACH", "DISPATCH", "DONE"])
             self.assertEqual(verify_hw_caps_against_manifest(parsed["hw_caps"], bundle_manifest), [])
 
             fake_slots = [

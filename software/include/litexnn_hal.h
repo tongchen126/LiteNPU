@@ -19,13 +19,58 @@
 extern "C" {
 #endif
 
-/* Freestanding-safe memory helpers (no dependency on host/newlib <string.h>) */
+/* Freestanding-safe fast word-aligned memory helpers (no host/newlib <string.h> dependency) */
+#if defined(__GNUC__) || defined(__clang__)
+typedef uint32_t litexnn_u32_alias_t __attribute__((__may_alias__));
+#else
+typedef uint32_t litexnn_u32_alias_t;
+#endif
+
 static inline void *litexnn_memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t       *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0u; i < n; ++i) {
-        d[i] = s[i];
+
+    if (n >= 16u && ((((uintptr_t)d ^ (uintptr_t)s) & 3u) == 0u)) {
+        while (((uintptr_t)d & 3u) != 0u) {
+            *d++ = *s++;
+            --n;
+        }
+        litexnn_u32_alias_t       *dw = (litexnn_u32_alias_t *)d;
+        const litexnn_u32_alias_t *sw = (const litexnn_u32_alias_t *)s;
+        while (n >= 16u) {
+            uint32_t w0 = sw[0];
+            uint32_t w1 = sw[1];
+            uint32_t w2 = sw[2];
+            uint32_t w3 = sw[3];
+            dw[0] = w0;
+            dw[1] = w1;
+            dw[2] = w2;
+            dw[3] = w3;
+            dw += 4;
+            sw += 4;
+            n  -= 16u;
+        }
+        while (n >= 4u) {
+            *dw++ = *sw++;
+            n    -= 4u;
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    } else if (n >= 4u && ((((uintptr_t)d | (uintptr_t)s) & 3u) == 0u)) {
+        litexnn_u32_alias_t       *dw = (litexnn_u32_alias_t *)d;
+        const litexnn_u32_alias_t *sw = (const litexnn_u32_alias_t *)s;
+        while (n >= 4u) {
+            *dw++ = *sw++;
+            n    -= 4u;
+        }
+        d = (uint8_t *)dw;
+        s = (const uint8_t *)sw;
+    }
+
+    while (n > 0u) {
+        *d++ = *s++;
+        --n;
     }
     return dst;
 }
@@ -38,10 +83,32 @@ static inline void *litexnn_memmove(void *dst, const void *src, size_t n)
         return dst;
     }
     if ((uintptr_t)d < (uintptr_t)s) {
-        for (size_t i = 0u; i < n; ++i) {
-            d[i] = s[i];
+        if (((uintptr_t)s - (uintptr_t)d) >= n || ((uintptr_t)s - (uintptr_t)d) >= 16u) {
+            return litexnn_memcpy(dst, src, n);
+        }
+        if (n >= 8u && ((((uintptr_t)d ^ (uintptr_t)s) & 3u) == 0u) &&
+            (((uintptr_t)s - (uintptr_t)d) >= 4u)) {
+            while (((uintptr_t)d & 3u) != 0u) {
+                *d++ = *s++;
+                --n;
+            }
+            litexnn_u32_alias_t       *dw = (litexnn_u32_alias_t *)d;
+            const litexnn_u32_alias_t *sw = (const litexnn_u32_alias_t *)s;
+            while (n >= 4u) {
+                *dw++ = *sw++;
+                n    -= 4u;
+            }
+            d = (uint8_t *)dw;
+            s = (const uint8_t *)sw;
+        }
+        while (n > 0u) {
+            *d++ = *s++;
+            --n;
         }
     } else {
+        if (((uintptr_t)d - (uintptr_t)s) >= n) {
+            return litexnn_memcpy(dst, src, n);
+        }
         for (size_t i = n; i > 0u; --i) {
             d[i - 1u] = s[i - 1u];
         }
@@ -53,8 +120,32 @@ static inline void *litexnn_memset(void *dst, int val, size_t n)
 {
     uint8_t *d = (uint8_t *)dst;
     uint8_t  b = (uint8_t)val;
-    for (size_t i = 0u; i < n; ++i) {
-        d[i] = b;
+
+    if (n >= 8u) {
+        while (((uintptr_t)d & 3u) != 0u) {
+            *d++ = b;
+            --n;
+        }
+        uint32_t w4 = (uint32_t)b * 0x01010101u;
+        litexnn_u32_alias_t *dw = (litexnn_u32_alias_t *)d;
+        while (n >= 16u) {
+            dw[0] = w4;
+            dw[1] = w4;
+            dw[2] = w4;
+            dw[3] = w4;
+            dw += 4;
+            n  -= 16u;
+        }
+        while (n >= 4u) {
+            *dw++ = w4;
+            n    -= 4u;
+        }
+        d = (uint8_t *)dw;
+    }
+
+    while (n > 0u) {
+        *d++ = b;
+        --n;
     }
     return dst;
 }
@@ -128,6 +219,7 @@ typedef struct {
     int8_t        out_zp;
     int8_t        clamp_min;
     int8_t        clamp_max;
+    uint8_t       m_valid;        /* 0 = full TILE_M rows; 1..TILE_M = valid rows for this tile */
 } litexnn_tile_desc_t;
 
 /* Cumulative HAL-level hardware & cache telemetry */
