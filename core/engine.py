@@ -286,10 +286,38 @@ class TileEngine(LiteXModule):
         cp_wr_cmd    = stream.Endpoint(DMA_CMD_LAYOUT, name="cp_wr_cmd")
         cp_wr_data   = stream.Endpoint([("data", dw)], name="cp_wr_data")
 
-        busy_reg       = Signal()
-        active_pw_op   = Signal()
-        active_dma_ops = Signal()
-        active_norm_op = Signal()
+        busy_reg        = Signal()
+        active_pw_op    = Signal()
+        active_dma_ops  = Signal()
+        active_norm_op  = Signal()
+        run_is_gemm        = Signal(reset_less=True)
+        run_is_bmm         = Signal(reset_less=True)
+        run_is_trans       = Signal(reset_less=True)
+        run_is_sp_reduce   = Signal(reset_less=True)
+        run_is_gemm_im2col = Signal(reset_less=True)
+        run_is_add         = Signal(reset_less=True)
+        run_is_mul         = Signal(reset_less=True)
+        run_is_lut         = Signal(reset_less=True)
+        run_is_pw          = Signal(reset_less=True)
+        run_in_u8          = Signal(reset_less=True)
+        run_w_u8           = Signal(reset_less=True)
+        run_out_u8         = Signal(reset_less=True)
+        run_w_4b           = Signal(reset_less=True)
+        run_w_u4           = Signal(reset_less=True)
+        run_grp_quant      = Signal(reset_less=True)
+        run_grp_shift      = Signal(4, reset_less=True)
+        run_accum_init     = Signal(reset_less=True)
+        run_accum_out      = Signal(reset_less=True)
+        run_per_channel    = Signal(reset_less=True)
+        run_fused_lut      = Signal(reset_less=True)
+        run_asym_w_zp      = Signal(reset_less=True)
+        run_pool_bypass    = Signal(reset_less=True)
+        run_can_reuse_lut  = Signal(reset_less=True)
+        run_zp_i16         = Signal((16, True), reset_less=True)
+        run_cmin_i16       = Signal((16, True), reset_less=True)
+        run_cmax_i16       = Signal((16, True), reset_less=True)
+        run_pad_zp_cfg     = Signal(32, reset_less=True)
+        run_spatial_cfg    = Signal(32, reset_less=True)
 
         self.comb += [
             self.dma_mux.reset.eq(self.ctrl.fields.soft_reset),
@@ -326,7 +354,7 @@ class TileEngine(LiteXModule):
             tr_wr_active = Signal()
             self.comb += [
                 tr_rd_cmd_active.eq(self.transpose.busy),
-                tr_wr_active.eq(self.flags.fields.op_mode == int(HWOpMode.TRANSPOSE_2D)),
+                tr_wr_active.eq(busy_reg & run_is_trans),
                 self.transpose.rd_data_valid.eq(main_rd_data.valid),
                 self.transpose.rd_data_data.eq(main_rd_data.data),
                 *mux_dma_cmd_2to1(main_wr_cmd, tr_wr_active, self.transpose.wr_cmd, cp_wr_cmd),
@@ -604,10 +632,10 @@ class TileEngine(LiteXModule):
         for epi_u in self.epilogues:
             self.comb += [
                 epi_u.reset.eq(self.ctrl.fields.soft_reset | abort_tile),
-                epi_u.zp_out.eq(zp_i16),
-                epi_u.clamp_min.eq(cmin_i16),
-                epi_u.clamp_max.eq(cmax_i16),
-                epi_u.pair_add.eq(is_add_op),
+                epi_u.zp_out.eq(run_zp_i16),
+                epi_u.clamp_min.eq(run_cmin_i16),
+                epi_u.clamp_max.eq(run_cmax_i16),
+                epi_u.pair_add.eq(run_is_add),
             ]
 
         # Buffer Wrapper, Stage-0 Pre-PE Register & PE/Accumulator Datapath Wiring -----------------
@@ -661,6 +689,11 @@ class TileEngine(LiteXModule):
         out_n_vec = Signal(nvec_bits)
         feed_done = Signal()
 
+        mem_s0_valid = Signal()
+        mem_s0_m     = Signal(m_bits,  reset_less=True)
+        mem_s0_ng    = Signal(ng_bits, reset_less=True)
+        mem_s0_init  = Signal(reset_less=True)
+
         pe_s0_valid  = Signal()
         pe_s0_m      = Signal(m_bits, reset_less=True)
         pe_s0_ng     = Signal(ng_bits, reset_less=True)
@@ -671,23 +704,23 @@ class TileEngine(LiteXModule):
 
         self.comb += [
             self.epi_buf.rd_data_bits.eq(main_rd_data.data),
-            self.epi_buf.is_bmm_scalar.eq(is_bmm_op & ~self.flags.fields.per_channel),
-            self.epi_buf.is_pw_epi.eq(is_add_op | is_mul_op),
+            self.epi_buf.is_bmm_scalar.eq(run_is_bmm & ~run_per_channel),
+            self.epi_buf.is_pw_epi.eq(run_is_add | run_is_mul),
             self.epi_buf.rd_n_vec.eq(out_n_vec),
-            self.epi_buf.per_channel.eq(self.flags.fields.per_channel),
-            self.epi_buf.zp_i16.eq(zp_i16),
+            self.epi_buf.per_channel.eq(run_per_channel),
+            self.epi_buf.zp_i16.eq(run_zp_i16),
 
             self.act_buf.ld_buf.eq(ld_buf),
             self.act_buf.act_wr_cnt.eq(act_wr_cnt),
             self.act_buf.act_wr_en.eq(act_wr_en),
             self.act_buf.main_rd_data.eq(main_rd_data.data),
             self.act_buf.ld_act_off.eq(ld_act_off),
-            self.act_buf.in_is_u8.eq(in_is_u8),
-            self.act_buf.w_is_u8.eq(w_is_u8),
-            self.act_buf.is_bmm_op.eq(is_bmm_op),
-            self.act_buf.spatial_cfg.eq(self.spatial_cfg.storage),
-            self.act_buf.pad_zp_byte.eq(self.pad_zp_cfg.storage[0:8]),
-            self.act_buf.is_gemm_im2col.eq(is_gemm_im2col),
+            self.act_buf.in_is_u8.eq(run_in_u8),
+            self.act_buf.w_is_u8.eq(run_w_u8),
+            self.act_buf.is_bmm_op.eq(run_is_bmm),
+            self.act_buf.spatial_cfg.eq(run_spatial_cfg),
+            self.act_buf.pad_zp_byte.eq(run_pad_zp_cfg[0:8]),
+            self.act_buf.is_gemm_im2col.eq(run_is_gemm_im2col),
             self.act_buf.cp_buf.eq(cp_buf),
             self.act_buf.comp_m.eq(comp_m),
             self.act_buf.comp_ks.eq(comp_ks),
@@ -697,12 +730,12 @@ class TileEngine(LiteXModule):
             self.w_buf.w_wr_bank.eq(w_wr_bank),
             self.w_buf.w_wr_en.eq(w_wr_en),
             self.w_buf.main_rd_data.eq(main_rd_data.data),
-            self.w_buf.w_is_u8.eq(w_is_u8),
-            self.w_buf.is_bmm_op.eq(is_bmm_op),
+            self.w_buf.w_is_u8.eq(run_w_u8),
+            self.w_buf.is_bmm_op.eq(run_is_bmm),
             self.w_buf.cp_buf.eq(cp_buf),
             self.w_buf.comp_ks.eq(comp_ks),
             self.w_buf.comp_ng.eq(comp_ng),
-            self.w_buf.w_is_4b.eq(w_is_4b),
+            self.w_buf.w_is_4b.eq(run_w_4b),
 
             self.pe.act_vec.eq(pe_s0_act),
         ]
@@ -722,11 +755,12 @@ class TileEngine(LiteXModule):
             ]
         if has_pointwise:
             self.comb += [
-                self.act_buf.pw_active.eq(is_add_op | is_mul_op),
+                self.act_buf.pw_active.eq(run_is_add | run_is_mul),
                 self.act_buf.pw_wr_buf.eq(self.pointwise.act_wr_buf),
                 self.act_buf.pw_wr_adr.eq(self.pointwise.act_wr_adr),
                 self.act_buf.pw_wr_en.eq(self.pointwise.act_wr_en),
                 self.act_buf.pw_rd_adr.eq(self.pointwise.act_rd_adr),
+                self.act_buf.pw_rd_en.eq(self.pointwise.act_rd_en_o),
                 self.pointwise.act_rd_dat0.eq(self.act_buf.rd_dat0),
                 self.pointwise.act_rd_dat1.eq(self.act_buf.rd_dat1),
             ]
@@ -747,9 +781,9 @@ class TileEngine(LiteXModule):
 
         if has_lowbit:
             self.comb += [
-                self.unpack.w_raw_vec.eq(pe_s0_w_vec),
+                self.unpack.w_raw_vec.eq(self.w_buf.w_step_vec),
                 *[self.unpack.grp_mult_lanes[l].eq(self.w_buf.pe_s0_gmult[l]) for l in range(ln)],
-                *[self.unpack.grp_wzp_lanes[l].eq(self.w_buf.pe_s0_gwzp[l])   for l in range(ln)],
+                *[self.unpack.grp_wzp_lanes[l].eq(self.w_buf.mem_gwzp[l])     for l in range(ln)],
             ]
             for l in range(ln):
                 self.comb += self.pe.w_lanes[l].eq(self.unpack.w_lanes_o[l])
@@ -766,9 +800,9 @@ class TileEngine(LiteXModule):
             self.comb += [
                 self.unpack.ce.eq(1),
                 self.unpack.valid_i.eq(self.pe.valid_i),
-                self.unpack.w_is_4b.eq(w_is_4b),
-                self.unpack.w_is_u4.eq(w_is_u4),
-                self.unpack.grp_quant_en.eq(is_grp_quant),
+                self.unpack.w_is_4b.eq(run_w_4b),
+                self.unpack.w_is_u4.eq(run_w_u4),
+                self.unpack.grp_quant_en.eq(run_grp_quant),
                 self.unpack.pe_valid_i.eq(self.pe.valid_o),
                 self.unpack.pe_tag_i.eq(self.pe.tag_o),
                 pe_acc_val.eq(self.unpack.acc_valid_o),
@@ -784,14 +818,14 @@ class TileEngine(LiteXModule):
 
         if has_spatial2d:
             self.comb += [
-                self.accum.acc_valid.eq(Mux(is_sp_reduce, self.spatial2d.acc_valid, pe_acc_val)),
-                self.accum.acc_m.eq(Mux(is_sp_reduce, self.spatial2d.acc_m, pe_out_m)),
-                self.accum.acc_ng.eq(Mux(is_sp_reduce, self.spatial2d.acc_ng, pe_out_ng)),
-                self.accum.acc_init.eq(Mux(is_sp_reduce, self.spatial2d.acc_init, pe_out_init)),
+                self.accum.acc_valid.eq(Mux(run_is_sp_reduce, self.spatial2d.acc_valid, pe_acc_val)),
+                self.accum.acc_m.eq(Mux(run_is_sp_reduce, self.spatial2d.acc_m, pe_out_m)),
+                self.accum.acc_ng.eq(Mux(run_is_sp_reduce, self.spatial2d.acc_ng, pe_out_ng)),
+                self.accum.acc_init.eq(Mux(run_is_sp_reduce, self.spatial2d.acc_init, pe_out_init)),
             ]
             for l in range(ln):
                 self.comb += [
-                    self.accum.sums_i[l].eq(Mux(is_sp_reduce, self.spatial2d.acc_sums[l], pe_acc_sums[l])),
+                    self.accum.sums_i[l].eq(Mux(run_is_sp_reduce, self.spatial2d.acc_sums[l], pe_acc_sums[l])),
                     self.spatial2d.accum_old_i[l].eq(self.accum.vec_rd_data[l]),
                 ]
         else:
@@ -825,12 +859,12 @@ class TileEngine(LiteXModule):
         self.comb += [
             Case(out_n_vec, nvec_cases),
             self.accum.vec_rd_en.eq(1),
-            self.epi_buf.pool_bypass.eq(pool_bypass_e),
+            self.epi_buf.pool_bypass.eq(run_pool_bypass),
         ]
         if has_spatial2d:
             self.comb += [
-                self.accum.vec_rd_m.eq(Mux(is_sp_reduce & ~in_gemm_drain, self.spatial2d.acc_m, out_m)),
-                self.accum.vec_rd_ng.eq(Mux(is_sp_reduce & ~in_gemm_drain, self.spatial2d.acc_ng, drain_ng)),
+                self.accum.vec_rd_m.eq(Mux(run_is_sp_reduce & ~in_gemm_drain, self.spatial2d.acc_m, out_m)),
+                self.accum.vec_rd_ng.eq(Mux(run_is_sp_reduce & ~in_gemm_drain, self.spatial2d.acc_ng, drain_ng)),
             ]
         else:
             self.comb += [
@@ -838,8 +872,11 @@ class TileEngine(LiteXModule):
                 self.accum.vec_rd_ng.eq(drain_ng),
             ]
 
+        dr0_ce = Signal()
         self.comb += [
+            self.epi_buf.rd_en.eq(dr0_ce),
             self.zp_comp.clear.eq(self.ctrl.fields.soft_reset | abort_tile),
+            self.zp_comp.dr_ce.eq(dr0_ce),
             self.zp_comp.pe_s0_valid.eq(pe_s0_valid),
             self.zp_comp.pe_s0_init.eq(pe_s0_init),
             self.zp_comp.pe_s0_m.eq(pe_s0_m),
@@ -847,14 +884,14 @@ class TileEngine(LiteXModule):
             self.zp_comp.act_vec.eq(self.pe.act_vec),
             self.zp_comp.act_hi_vec.eq(act_hi_vec),
             *[self.zp_comp.w_lanes[l].eq(self.pe.w_lanes[l]) for l in range(ln)],
-            self.zp_comp.w_is_4b.eq(w_is_4b),
-            self.zp_comp.is_gemm.eq(is_gemm),
-            self.zp_comp.is_bmm_op.eq(is_bmm_op),
-            self.zp_comp.asym_w_zp.eq(self.flags.fields.asym_w_zp),
-            self.zp_comp.is_grp_quant.eq(is_grp_quant),
-            self.zp_comp.in_is_u8.eq(in_is_u8),
-            self.zp_comp.w_is_u8.eq(w_is_u8),
-            self.zp_comp.pad_zp_cfg.eq(self.pad_zp_cfg.storage),
+            self.zp_comp.w_is_4b.eq(run_w_4b),
+            self.zp_comp.is_gemm.eq(run_is_gemm),
+            self.zp_comp.is_bmm_op.eq(run_is_bmm),
+            self.zp_comp.asym_w_zp.eq(run_asym_w_zp),
+            self.zp_comp.is_grp_quant.eq(run_grp_quant),
+            self.zp_comp.in_is_u8.eq(run_in_u8),
+            self.zp_comp.w_is_u8.eq(run_w_u8),
+            self.zp_comp.pad_zp_cfg.eq(run_pad_zp_cfg),
             self.zp_comp.out_m.eq(out_m),
             self.zp_comp.out_n_vec.eq(out_n_vec),
             self.zp_comp.drain_sub.eq(drain_sub),
@@ -864,29 +901,44 @@ class TileEngine(LiteXModule):
         lut_invalidate = Signal()
         lut_load_reset = Signal()
         lut_load_step  = Signal()
+        s5_ce          = Signal()
         if has_pointwise:
             self.comb += [
                 self.lut_buf.clear_valid.eq(self.ctrl.fields.soft_reset | abort_tile | lut_invalidate),
                 self.lut_buf.load_reset.eq(lut_load_reset),
                 self.lut_buf.load_step.eq(lut_load_step),
                 self.lut_buf.rd_data_bits.eq(main_rd_data.data),
+                self.lut_buf.rd_en.eq(Mux(run_is_lut, self.pointwise.lut_rd_en_o, s5_ce)),
             ]
 
-        dr0_valid  = Signal()
-        dr0_last   = Signal(reset_less=True)
-        dr0_ce     = Signal()
-        dr0_acc    = [Signal((32, True), name=f"dr0_acc_d{d}",   reset_less=True) for d in range(drain_lanes)]
-        dr0_corr   = [Signal((32, True), name=f"dr0_corr_d{d}",  reset_less=True) for d in range(drain_lanes)]
-        dr0_bias   = [Signal((32, True), name=f"dr0_bias_d{d}",  reset_less=True) for d in range(drain_lanes)]
-        dr0_mult   = [Signal((32, True), name=f"dr0_mult_d{d}",  reset_less=True) for d in range(drain_lanes)]
-        dr0_shift  = [Signal(8,          name=f"dr0_shift_d{d}", reset_less=True) for d in range(drain_lanes)]
-        dr0_corr_c = [Signal((32, True), name=f"dr0_corrc_d{d}") for d in range(drain_lanes)]
-        dr0_acc_c  = [Signal((32, True), name=f"dr0_accc_d{d}")  for d in range(drain_lanes)]
-        dr0_bias_c = [Signal((32, True), name=f"dr0_biasc_d{d}") for d in range(drain_lanes)]
-        dr0_mult_c = [Signal((32, True), name=f"dr0_multc_d{d}") for d in range(drain_lanes)]
-        dr0_sh_c   = [Signal(8,          name=f"dr0_shc_d{d}")   for d in range(drain_lanes)]
+        dr_rd_valid  = Signal()
+        dr_rd_last   = Signal(reset_less=True)
+        dr_rd_acc    = [Signal((32, True), name=f"dr_rd_acc_d{d}",  reset_less=True) for d in range(drain_lanes)]
+        gemm_acc_vec = [Signal((32, True), name=f"gemm_acc_d{d}")                    for d in range(drain_lanes)]
 
+        dr0_valid    = Signal()
+        dr0_last     = Signal(reset_less=True)
+        dr0_acc      = [Signal((32, True), name=f"dr0_acc_d{d}",   reset_less=True) for d in range(drain_lanes)]
+        dr0_corr_a   = [Signal((32, True), name=f"dr0_corra_d{d}", reset_less=True) for d in range(drain_lanes)]
+        dr0_corr_b   = [Signal((32, True), name=f"dr0_corrb_d{d}", reset_less=True) for d in range(drain_lanes)]
+        dr0_bias     = [Signal((32, True), name=f"dr0_bias_d{d}",  reset_less=True) for d in range(drain_lanes)]
+        dr0_mult     = [Signal((32, True), name=f"dr0_mult_d{d}",  reset_less=True) for d in range(drain_lanes)]
+        dr0_shift    = [Signal(8,          name=f"dr0_shift_d{d}", reset_less=True) for d in range(drain_lanes)]
+        dr0_corra_c  = [Signal((32, True), name=f"dr0_corrac_d{d}") for d in range(drain_lanes)]
+        dr0_corrb_c  = [Signal((32, True), name=f"dr0_corrbc_d{d}") for d in range(drain_lanes)]
+        dr0_acc_c    = [Signal((32, True), name=f"dr0_accc_d{d}")   for d in range(drain_lanes)]
+        dr0_bias_c   = [Signal((32, True), name=f"dr0_biasc_d{d}")  for d in range(drain_lanes)]
+        dr0_mult_c   = [Signal((32, True), name=f"dr0_multc_d{d}")  for d in range(drain_lanes)]
+        dr0_sh_c     = [Signal(8,          name=f"dr0_shc_d{d}")    for d in range(drain_lanes)]
+
+        s5_valid       = Signal()
+        s5_last        = Signal(reset_less=True)
+        pre_lut_bytes  = [Signal(8, name=f"pre_lut_b{d}")  for d in range(drain_lanes)]
         post_epi_bytes = [Signal(8, name=f"post_epi_b{d}") for d in range(drain_lanes)]
+
+        is_pw_arith = Signal()
+        self.comb += is_pw_arith.eq(run_is_add | run_is_mul)
+
         for d in range(drain_lanes):
             acc_sel_d = Signal((32, True), name=f"acc_drain_d{d}")
             if sub_vecs == 1:
@@ -900,14 +952,13 @@ class TileEngine(LiteXModule):
                 self.comb += Case(drain_sub, sub_cases)
 
             acc_pool_d = Signal((32, True), name=f"acc_pool_d{d}")
-            gemm_acc_d = Signal((32, True), name=f"gemm_acc_d{d}")
             dr0_diff_d = Signal((32, True), name=f"dr0_diff_d{d}")
             self.comb += [
-                acc_pool_d.eq(Mux(pool_bypass_e & out_is_u8, acc_sel_d - 128, acc_sel_d)),
-                gemm_acc_d.eq(
-                    Mux(is_bmm_op | (is_gemm & self.flags.fields.asym_w_zp & ~is_grp_quant), acc_sel_d, acc_pool_d)
+                acc_pool_d.eq(Mux(run_pool_bypass & run_out_u8, acc_sel_d - 128, acc_sel_d)),
+                gemm_acc_vec[d].eq(
+                    Mux(run_is_bmm | (run_is_gemm & run_asym_w_zp & ~run_grp_quant), acc_sel_d, acc_pool_d)
                 ),
-                dr0_diff_d.eq(dr0_acc[d] - dr0_corr[d]),
+                dr0_diff_d.eq((dr0_acc[d] - dr0_corr_a[d]) - dr0_corr_b[d]),
                 self.epilogues[d].sink.acc_i32.eq(dr0_diff_d),
                 self.epilogues[d].sink.bias_i32.eq(dr0_bias[d]),
                 self.epilogues[d].sink.mult_i32.eq(dr0_mult[d]),
@@ -915,28 +966,32 @@ class TileEngine(LiteXModule):
             ]
 
             if has_pointwise:
-                pre_lut_b = Signal(8, name=f"pre_lut_b{d}")
                 self.comb += [
-                    dr0_acc_c[d].eq(Mux(is_add_op | is_mul_op, self.pointwise.dr0_acc_o[d], gemm_acc_d)),
-                    dr0_corr_c[d].eq(Mux(is_add_op | is_mul_op, Constant(0, (32, True)), self.zp_comp.corr_o[d])),
-                    dr0_bias_c[d].eq(Mux(is_add_op | is_mul_op, self.pointwise.dr0_bias_o, self.epi_buf.bias_o[d])),
-                    dr0_mult_c[d].eq(Mux(is_add_op | is_mul_op, self.pointwise.dr0_mult_o, self.epi_buf.mult_o[d])),
-                    dr0_sh_c[d].eq(Mux(is_add_op | is_mul_op, self.pointwise.dr0_shift_o, self.epi_buf.shift_o[d])),
-                    pre_lut_b.eq(Mux(out_is_u8, self.epilogues[d].source.q_i8 ^ 0x80, self.epilogues[d].source.q_i8)),
-                    self.lut_buf.rd_adrs[d].eq(Mux(is_lut_op, self.pointwise.lut_rd_adrs_o[d], pre_lut_b)),
-                    post_epi_bytes[d].eq(Mux(self.flags.fields.fused_lut, self.lut_buf.rd_dats[d], pre_lut_b)),
+                    dr0_acc_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_acc_o[d], dr_rd_acc[d])),
+                    dr0_corra_c[d].eq(Mux(is_pw_arith, Constant(0, (32, True)), self.zp_comp.corr_a_o[d])),
+                    dr0_corrb_c[d].eq(Mux(is_pw_arith, Constant(0, (32, True)), self.zp_comp.corr_b_o[d])),
+                    dr0_bias_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_bias_o, self.epi_buf.bias_o[d])),
+                    dr0_mult_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_mult_o, self.epi_buf.mult_o[d])),
+                    dr0_sh_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_shift_o, self.epi_buf.shift_o[d])),
+                    pre_lut_bytes[d].eq(
+                        Mux(run_out_u8, self.epilogues[d].source.q_i8 ^ 0x80, self.epilogues[d].source.q_i8)
+                    ),
+                    self.lut_buf.rd_adrs[d].eq(Mux(run_is_lut, self.pointwise.lut_rd_adrs_o[d], pre_lut_bytes[d])),
+                    post_epi_bytes[d].eq(Mux(run_fused_lut, self.lut_buf.rd_dats[d], pre_lut_bytes[d])),
                     self.packer.in_bytes[d].eq(
                         Mux(self.pointwise.pack_use_lut_o, self.lut_buf.rd_dats[d], post_epi_bytes[d])
                     ),
                 ]
             else:
                 self.comb += [
-                    dr0_acc_c[d].eq(gemm_acc_d),
-                    dr0_corr_c[d].eq(self.zp_comp.corr_o[d]),
+                    dr0_acc_c[d].eq(dr_rd_acc[d]),
+                    dr0_corra_c[d].eq(self.zp_comp.corr_a_o[d]),
+                    dr0_corrb_c[d].eq(self.zp_comp.corr_b_o[d]),
                     dr0_bias_c[d].eq(self.epi_buf.bias_o[d]),
                     dr0_mult_c[d].eq(self.epi_buf.mult_o[d]),
                     dr0_sh_c[d].eq(self.epi_buf.shift_o[d]),
-                    post_epi_bytes[d].eq(self.epilogues[d].source.q_i8),
+                    pre_lut_bytes[d].eq(self.epilogues[d].source.q_i8),
+                    post_epi_bytes[d].eq(pre_lut_bytes[d]),
                     self.packer.in_bytes[d].eq(post_epi_bytes[d]),
                 ]
 
@@ -1279,7 +1334,7 @@ class TileEngine(LiteXModule):
 
         post_epi_lut_branch = (
             [
-                If(is_sp_reduce,
+                If(run_is_sp_reduce,
                     self.spatial2d.reduce_start.eq(1),
                     NextState("WAIT_SP_REDUCE"),
                 ).Else(
@@ -1290,8 +1345,8 @@ class TileEngine(LiteXModule):
             [NextState("CHECK_KTILE")]
         )
 
+        can_reuse_lut = Signal()
         if has_pointwise:
-            can_reuse_lut = Signal()
             lut_req_addr  = Signal(32)
             pw_kick_pulse = Signal()
             self.comb += [
@@ -1301,17 +1356,17 @@ class TileEngine(LiteXModule):
                 ),
                 lut_req_addr.eq(
                     Mux(
-                        is_add_op | is_mul_op,
+                        run_is_add | run_is_mul,
                         self.epi_base.storage + 64,
-                        Mux(is_bmm_op, self.weight_base.storage, self.in2_stride.storage),
+                        Mux(run_is_bmm, self.weight_base.storage, self.in2_stride.storage),
                     )
                 ),
                 self.pointwise.ld_kick.eq(pw_kick_pulse),
             ]
             after_epi_next = [
-                If(self.flags.fields.fused_lut & ~can_reuse_lut,
+                If(run_fused_lut & ~run_can_reuse_lut,
                     NextState("ISSUE_LUT_CMD"),
-                ).Elif(is_add_op | is_mul_op,
+                ).Elif(run_is_add | run_is_mul,
                     pw_kick_pulse.eq(1),
                     clr_ld_active.eq(1),
                     NextState("IDLE"),
@@ -1320,6 +1375,7 @@ class TileEngine(LiteXModule):
                 )
             ]
         else:
+            self.comb += can_reuse_lut.eq(0)
             after_epi_next = list(post_epi_lut_branch)
 
         if has_spatial2d and has_pointwise:
@@ -1450,7 +1506,7 @@ class TileEngine(LiteXModule):
                 ).Elif(main_rd_data.valid,
                     lut_load_step.eq(1),
                     If(self.lut_buf.load_done,
-                        If(is_pw_op,
+                        If(run_is_pw,
                             pw_kick_pulse.eq(1),
                             clr_ld_active.eq(1),
                             NextState("IDLE"),
@@ -1526,7 +1582,7 @@ class TileEngine(LiteXModule):
             ).Elif(~ld_buf_busy,
                 *(
                     [
-                        If(is_gemm_im2col,
+                        If(run_is_gemm_im2col,
                             self.spatial2d.im2col_start.eq(1),
                             NextState("WAIT_IM2COL_ACT"),
                         ).Else(
@@ -1558,11 +1614,11 @@ class TileEngine(LiteXModule):
 
             self.comb += [
                 self.w_buf.grp_beat_cnt.eq(grp_beat_cnt),
-                grp_kt_period.eq(Constant(1, 6) << grp_shift_cfg[0:3]),
-                ld_is_grp_head.eq(is_grp_quant & (ld_grp_kt_cnt == 0)),
+                grp_kt_period.eq(Constant(1, 6) << run_grp_shift[0:3]),
+                ld_is_grp_head.eq(run_grp_quant & (ld_grp_kt_cnt == 0)),
                 cur_w_bytes.eq(
                     Mux(
-                        w_is_4b,
+                        run_w_4b,
                         Mux(
                             ld_is_grp_head,
                             Constant(grp_hdr_bytes + w4_tile_bytes, 32),
@@ -1573,14 +1629,14 @@ class TileEngine(LiteXModule):
                 ),
                 eff_max_w_bank.eq(
                     Mux(
-                        w_is_4b,
+                        run_w_4b,
                         Constant(w4_beats_pw - 1, w_bank_sel_bits),
                         Constant(beats_per_wstep - 1, w_bank_sel_bits),
                     )
                 ),
                 eff_max_w_idx.eq(
                     Mux(
-                        w_is_4b,
+                        run_w_4b,
                         Constant(w4_max_w_idx, w_bank_addr_bits),
                         Constant((w_total_words // beats_per_wstep) - 1, w_bank_addr_bits),
                     )
@@ -1597,7 +1653,7 @@ class TileEngine(LiteXModule):
                 If(ld_is_grp_head,
                     NextState("LOAD_GRP_HDR"),
                 ).Else(
-                    If(is_grp_quant,
+                    If(run_grp_quant,
                         self.w_buf.grp_copy_en.eq(1),
                     ),
                     NextState("LOAD_W"),
@@ -1637,7 +1693,7 @@ class TileEngine(LiteXModule):
 
         ld_fsm.act("LOAD_ACT",
             ld_rd_data_rdy.eq(1),
-            If(~dma_err_r & is_gemm & ~w_cmd_prefetched,
+            If(~dma_err_r & run_is_gemm & ~w_cmd_prefetched,
                 *drive_dma_cmd_1d(ld_rd_cmd, self.weight_base.storage + ld_w_off, req_w_bytes),
                 If(ld_rd_cmd.ready,
                     NextValue(w_cmd_prefetched, 1),
@@ -1650,7 +1706,7 @@ class TileEngine(LiteXModule):
                 If(act_wr_cnt == (act_words_eff - 1),
                     *(
                         [
-                            If(is_bmm_op,
+                            If(run_is_bmm,
                                 self.transpose.bmm_start.eq(1),
                                 NextState("WAIT_BMM_B"),
                             ).Else(
@@ -1711,7 +1767,7 @@ class TileEngine(LiteXModule):
                             NextValue(ld_kt_idx,  ld_kt_idx + 1),
                             NextValue(ld_act_off, ld_act_off + tk),
                             NextValue(ld_w_off,   ld_w_off + cur_w_bytes),
-                            If(is_grp_quant,
+                            If(run_grp_quant,
                                 If((ld_grp_kt_cnt + 1) >= grp_kt_period,
                                     NextValue(ld_grp_kt_cnt, 0),
                                 ).Else(
@@ -1781,34 +1837,41 @@ class TileEngine(LiteXModule):
         self.comb += [
             cp_buf_avail.eq(Mux(cp_buf, buf1_ready, buf0_ready)),
             other_buf_avail.eq(Mux(cp_buf, buf0_ready, buf1_ready)),
-            comp_overwrite.eq(self.flags.fields.accum_init & first_ktile & (comp_ks == 0)),
+            comp_overwrite.eq(run_accum_init & first_ktile & (comp_ks == 0)),
             self.pe.ce.eq(1),
             self.pe.valid_i.eq(pe_s0_valid),
             self.pe.tag_i.eq(Cat(pe_s0_m, pe_s0_ng, pe_s0_init)),
             comp_ks_step.eq(
-                Mux(w_is_4b, Constant(2, ks_bits + 1), Constant(1, ks_bits + 1))
+                Mux(run_w_4b, Constant(2, ks_bits + 1), Constant(1, ks_bits + 1))
                 if (has_lowbit and double_k_4b) else
                 Constant(1, ks_bits + 1)
             ),
             comp_ks_last.eq(
-                Mux(w_is_4b, Constant(k_steps - 2, ks_bits), Constant(k_steps - 1, ks_bits))
+                Mux(run_w_4b, Constant(k_steps - 2, ks_bits), Constant(k_steps - 1, ks_bits))
                 if (has_lowbit and double_k_4b) else
                 Constant(k_steps - 1, ks_bits)
             ),
             pe_pipe_busy.eq(
-                pe_s0_valid | self.pe.s1_valid | self.pe.valid_o | (self.unpack.pipe_busy_o if has_lowbit else 0)
+                mem_s0_valid | pe_s0_valid | self.pe.s1_valid | self.pe.valid_o |
+                (self.unpack.pipe_busy_o if has_lowbit else 0)
             ),
         ]
+        # 2-cycle read-to-PE front-end (`pe_issuing -> mem_s0` synchronous Block RAM read -> `pe_s0`).
         self.sync += [
             If(self.ctrl.fields.soft_reset | abort_tile,
+                mem_s0_valid.eq(0),
                 pe_s0_valid.eq(0),
             ).Else(
-                pe_s0_valid.eq(pe_issuing),
-                pe_s0_m.eq(comp_m),
-                pe_s0_ng.eq(comp_ng),
-                pe_s0_init.eq(comp_overwrite),
+                mem_s0_valid.eq(pe_issuing),
+                mem_s0_m.eq(comp_m),
+                mem_s0_ng.eq(comp_ng),
+                mem_s0_init.eq(comp_overwrite),
+                pe_s0_valid.eq(mem_s0_valid),
+                pe_s0_m.eq(mem_s0_m),
+                pe_s0_ng.eq(mem_s0_ng),
+                pe_s0_init.eq(mem_s0_init),
                 pe_s0_act.eq(self.act_buf.act_slice_c),
-                pe_s0_act_hi.eq(self.act_buf.act_hi_c),
+                pe_s0_act_hi.eq(Mux(run_w_4b, self.act_buf.act_hi_c, Constant(0, simd_bits))),
                 pe_s0_w_vec.eq(self.w_buf.w_step_vec),
             )
         ]
@@ -1842,7 +1905,7 @@ class TileEngine(LiteXModule):
                 If(dma_err_r,
                     NextState("IDLE"),
                 ).Elif(sp_reduce_rdy,
-                    If(self.flags.fields.accum_out,
+                    If(run_accum_out,
                         NextState("ISSUE_WR_CMD"),
                     ).Elif(~ld_active_reg,
                         cp_set_done.eq(1),
@@ -1909,7 +1972,7 @@ class TileEngine(LiteXModule):
             If(dma_err_r,
                 NextState("IDLE"),
             ).Elif(~pe_pipe_busy,
-                If(self.flags.fields.accum_out,
+                If(run_accum_out,
                     NextState("ISSUE_WR_CMD"),
                 ).Elif(~ld_active_reg,
                     cp_set_done.eq(1),
@@ -1918,7 +1981,7 @@ class TileEngine(LiteXModule):
             ),
         )
 
-        # Shared `RequantEpilogue` Drain & `OutputWordPacker` Wiring -------------------------------
+        # Shared `RequantEpilogue + FUSED_LUT` Drain & `OutputWordPacker` Wiring -------------------
         epi_sink_ready    = Signal()
         epi_source_valid  = Signal()
         epi_source_ready  = Signal()
@@ -1928,6 +1991,7 @@ class TileEngine(LiteXModule):
         in_pw_drain       = Signal()
         in_any_epi_drain  = Signal()
         gemm_out_ready    = Signal()
+        pack_sink_rdy     = Signal()
         dr0_src_last      = Signal()
         dr0_feed_avail    = Signal()
         dr0_next_last     = Signal()
@@ -1953,30 +2017,36 @@ class TileEngine(LiteXModule):
             ),
         )
 
+        epi_out_valid = Signal()
+        epi_out_last  = Signal()
         self.comb += [
             in_gemm_drain.eq(in_gemm_drain_r),
             in_pw_drain.eq(self.pointwise.in_pw_drain_o if has_pointwise else 0),
             in_any_epi_drain.eq(in_gemm_drain | in_pw_drain),
             gemm_out_ready.eq(in_gemm_drain & (~self.packer.wr_valid | cp_wr_data.ready)),
+            pack_sink_rdy.eq(in_any_epi_drain & (~self.packer.wr_valid | cp_wr_data.ready)),
+            s5_ce.eq(~s5_valid | pack_sink_rdy),
             epi_source_ready.eq(
-                Mux(in_pw_drain, self.pointwise.epi_out_ready_o, gemm_out_ready)
+                Mux(run_fused_lut, in_any_epi_drain & s5_ce, pack_sink_rdy)
                 if has_pointwise else
-                gemm_out_ready
+                pack_sink_rdy
             ),
             epi_sink_ready.eq(self.epilogues[0].sink.ready),
             epi_source_valid.eq(self.epilogues[0].source.valid),
             epi_source_last.eq(self.epilogues[0].source.last),
+            epi_out_valid.eq(Mux(run_fused_lut, s5_valid, epi_source_valid) if has_pointwise else epi_source_valid),
+            epi_out_last.eq(Mux(run_fused_lut, s5_last, epi_source_last)    if has_pointwise else epi_source_last),
             dr0_ce.eq(~dr0_valid | epi_sink_ready),
             dr0_src_last.eq((out_m == (eff_m - 1)) & (out_n_vec == (n_vecs - 1))),
             dr0_feed_avail.eq(
-                Mux(in_pw_drain, self.pointwise.epi_feed_avail_o, ~feed_done)
+                Mux(in_pw_drain, self.pointwise.epi_feed_avail_o, dr_rd_valid)
                 if has_pointwise else
-                ~feed_done
+                dr_rd_valid
             ),
             dr0_next_last.eq(
-                Mux(in_pw_drain, self.pointwise.epi_sink_last_o, dr0_src_last)
+                Mux(in_pw_drain, self.pointwise.epi_sink_last_o, dr_rd_last)
                 if has_pointwise else
-                dr0_src_last
+                dr_rd_last
             ),
             epi_sink_last.eq(dr0_last),
             self.packer.wr_ready.eq(cp_wr_data.ready),
@@ -1987,19 +2057,19 @@ class TileEngine(LiteXModule):
         if has_pointwise:
             self.comb += [
                 self.packer.clear.eq(
-                    self.ctrl.fields.soft_reset | abort_tile | start_main |
+                    self.ctrl.fields.soft_reset | abort_tile | start_req |
                     gemm_pack_clear | self.pointwise.pack_clear_o
                 ),
                 self.packer.push_en.eq(gemm_pack_push_en | self.pointwise.pack_push_en_o),
                 self.packer.push_last.eq(
-                    Mux(active_pw_op, self.pointwise.pack_push_last_o, epi_source_last)
+                    Mux(active_pw_op, self.pointwise.pack_push_last_o, epi_out_last)
                 ),
                 cp_wr_data.valid.eq(
                     (in_gemm_drain | self.pointwise.wr_stream_en_o) & self.packer.wr_valid
                 ),
                 self.pointwise.dr0_ce_i.eq(dr0_ce),
-                self.pointwise.epi_source_valid_i.eq(epi_source_valid),
-                self.pointwise.epi_source_last_i.eq(epi_source_last),
+                self.pointwise.epi_source_valid_i.eq(epi_out_valid),
+                self.pointwise.epi_source_last_i.eq(epi_out_last),
                 self.pointwise.pack_wr_valid_i.eq(self.packer.wr_valid),
                 self.pointwise.pack_chunk_last_i.eq(self.packer.chunk_last),
                 self.pointwise.pack_last_done_i.eq(self.packer.last_done),
@@ -2007,24 +2077,38 @@ class TileEngine(LiteXModule):
         else:
             self.comb += [
                 self.packer.clear.eq(
-                    self.ctrl.fields.soft_reset | abort_tile | start_main | gemm_pack_clear
+                    self.ctrl.fields.soft_reset | abort_tile | start_req | gemm_pack_clear
                 ),
                 self.packer.push_en.eq(gemm_pack_push_en),
-                self.packer.push_last.eq(epi_source_last),
+                self.packer.push_last.eq(epi_out_last),
                 cp_wr_data.valid.eq(in_gemm_drain & self.packer.wr_valid),
             ]
 
         self.sync += [
+            If(self.ctrl.fields.soft_reset | abort_tile | start_req | ~in_gemm_drain,
+                dr_rd_valid.eq(0),
+            ).Elif(dr0_ce,
+                dr_rd_valid.eq(~feed_done),
+                dr_rd_last.eq(dr0_src_last),
+                *[dr_rd_acc[d].eq(gemm_acc_vec[d]) for d in range(drain_lanes)],
+            ),
             If(self.ctrl.fields.soft_reset | abort_tile | start_req | ~in_any_epi_drain,
                 dr0_valid.eq(0),
             ).Elif(dr0_ce,
                 dr0_valid.eq(dr0_feed_avail),
                 dr0_last.eq(dr0_next_last),
                 *[dr0_acc[d].eq(dr0_acc_c[d]) for d in range(drain_lanes)],
-                *[dr0_corr[d].eq(dr0_corr_c[d]) for d in range(drain_lanes)],
+                *[dr0_corr_a[d].eq(dr0_corra_c[d]) for d in range(drain_lanes)],
+                *[dr0_corr_b[d].eq(dr0_corrb_c[d]) for d in range(drain_lanes)],
                 *[dr0_bias[d].eq(dr0_bias_c[d]) for d in range(drain_lanes)],
                 *[dr0_mult[d].eq(dr0_mult_c[d]) for d in range(drain_lanes)],
                 *[dr0_shift[d].eq(dr0_sh_c[d]) for d in range(drain_lanes)],
+            ),
+            If(self.ctrl.fields.soft_reset | abort_tile | start_req | ~in_any_epi_drain | ~run_fused_lut,
+                s5_valid.eq(0),
+            ).Elif(s5_ce,
+                s5_valid.eq(in_any_epi_drain & epi_source_valid),
+                s5_last.eq(epi_source_last),
             ),
         ]
 
@@ -2059,7 +2143,7 @@ class TileEngine(LiteXModule):
                     NextState("WAIT_WR_DONE"),
                 ),
 
-                If(epi_source_valid & gemm_out_ready,
+                If(epi_out_valid & gemm_out_ready,
                     gemm_pack_push_en.eq(1),
                 ),
             ),
@@ -2148,6 +2232,34 @@ class TileEngine(LiteXModule):
                     active_pw_op.eq(is_pw_op),
                     active_dma_ops.eq(is_dma_op),
                     active_norm_op.eq(is_norm_op),
+                    run_is_gemm.eq(is_gemm),
+                    run_is_bmm.eq(is_bmm_op),
+                    run_is_trans.eq(is_trans_op),
+                    run_is_sp_reduce.eq(is_sp_reduce),
+                    run_is_gemm_im2col.eq(is_gemm_im2col),
+                    run_is_add.eq(is_add_op),
+                    run_is_mul.eq(is_mul_op),
+                    run_is_lut.eq(is_lut_op),
+                    run_is_pw.eq(is_pw_op),
+                    run_in_u8.eq(in_is_u8),
+                    run_w_u8.eq(w_is_u8),
+                    run_out_u8.eq(out_is_u8),
+                    run_w_4b.eq(w_is_4b),
+                    run_w_u4.eq(w_is_u4),
+                    run_grp_quant.eq(is_grp_quant),
+                    run_grp_shift.eq(grp_shift_cfg),
+                    run_accum_init.eq(self.flags.fields.accum_init),
+                    run_accum_out.eq(self.flags.fields.accum_out),
+                    run_per_channel.eq(self.flags.fields.per_channel),
+                    run_fused_lut.eq(self.flags.fields.fused_lut),
+                    run_asym_w_zp.eq(self.flags.fields.asym_w_zp),
+                    run_pool_bypass.eq(pool_bypass_e),
+                    run_can_reuse_lut.eq(can_reuse_lut),
+                    run_zp_i16.eq(zp_i16),
+                    run_cmin_i16.eq(cmin_i16),
+                    run_cmax_i16.eq(cmax_i16),
+                    run_pad_zp_cfg.eq(self.pad_zp_cfg.storage),
+                    run_spatial_cfg.eq(self.spatial_cfg.storage),
                     cfg_err_reg.eq(0),
                     done_reg.eq(0),
                 ),

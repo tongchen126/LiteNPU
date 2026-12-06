@@ -46,10 +46,16 @@ class ZeroPointCompensator(LiteXModule):
     Tracks per-row activation sums across `K`-tiles (`POINTWISE | TRANSFORMER | LOWBIT`) and
     per-column dynamic RHS sums (`TRANSFORMER` `BMM_DYN`) in lockstep with Stage-0 PE issue,
     emitting `drain_lanes`-wide `INT32` accumulator correction terms during output tile drain:
-      - `GEMM` (`asym_w_zp & ~is_grp_quant`): `corr[d] = w_zp[d] * row_sum_x[m]`
-      - `BMM_DYN` (`TRANSFORMER`): `corr[d] = zp_b * row_sum_x[m] + zp_a * col_sum_b[n]`
+      - `GEMM` (`asym_w_zp & ~is_grp_quant`): `corr_a[d] = w_zp[d] * row_sum_x[m]`, `corr_b[d] = 0`
+      - `BMM_DYN` (`TRANSFORMER`): `corr_a[d] = zp_b * row_sum_x[m]`, `corr_b[d] = zp_a * col_sum_b[n]`
         (the constant `K * zp_a * zp_b` cross-term is folded into scalar `epi_bias[0]`).
-      - When all three features are disabled (`CORE_BASE`), elaborates to zero logic (`corr_o = 0`).
+      - When all three features are disabled (`CORE_BASE`), elaborates to zero logic (`corr_* = 0`).
+
+    Drain Read Timing:
+      - `rsum_drn_r` and `csum_drn_r[d]` are captured on `dr_ce` (`Cycle T -> T+1`) in exact
+        lockstep with `EpilogueParamBuffer`'s synchronous Block RAM read (`epi_wzp_i[d]`), and
+        multiply a shared pre-muxed 9-bit factor so `corr_a_o` and `corr_b_o` feed `dr0` registers
+        directly from DSP outputs with zero post-DSP muxing or carry-chain addition.
     """
     def __init__(
         self,
@@ -96,21 +102,28 @@ class ZeroPointCompensator(LiteXModule):
         self.w_is_u8      = Signal()
         self.pad_zp_cfg   = Signal(32)
 
-        # Drain Readout Inputs & Per-Lane Correction Outputs.
+        # Drain Readout Inputs (`Cycle T`) & Per-Lane Correction Outputs (`Cycle T+1`).
+        self.dr_ce     = Signal(reset=1)
         self.out_m     = Signal(m_bits)
         self.out_n_vec = Signal(nvec_bits)
         self.drain_sub = Signal(sub_bits)
         self.epi_wzp_i = [Signal((8, True), name=f"zp_epi_wzp_d{d}") for d in range(drain_lanes)]
-        self.corr_o    = [Signal((32, True), name=f"zp_corr_d{d}") for d in range(drain_lanes)]
+        self.corr_a_o  = [Signal((32, True), name=f"zp_corra_d{d}") for d in range(drain_lanes)]
+        self.corr_b_o  = [Signal((32, True), name=f"zp_corrb_d{d}") for d in range(drain_lanes)]
+        self.corr_o    = [Signal((32, True), name=f"zp_corr_d{d}")  for d in range(drain_lanes)]
 
         # # #
 
         if not has_row_sum:
             for d in range(drain_lanes):
-                self.comb += self.corr_o[d].eq(0)
+                self.comb += [
+                    self.corr_a_o[d].eq(0),
+                    self.corr_b_o[d].eq(0),
+                    self.corr_o[d].eq(0),
+                ]
             return
 
-        # 1. Activation Row-Sum Tree & RMW Memory (`row_sum_mem`).
+        # 1. Activation Row-Sum Tree & 2-Port RMW Memory (`row_sum_mem`).
         act_step_sum_c = Signal((16, True))
         act_step_sum_r = Signal((16, True), reset_less=True)
         lo_sum16       = _build_signed_byte_sum_tree(self, self.act_vec, sk, "rsum")
@@ -123,13 +136,13 @@ class ZeroPointCompensator(LiteXModule):
         else:
             self.comb += act_step_sum_c.eq(lo_sum16)
 
-        rsum_mem    = Memory(32, max(2, tm), name="row_sum_mem")
-        rsum_rmw_rd = rsum_mem.get_port(async_read=True)
-        rsum_drn_rd = rsum_mem.get_port(async_read=True)
-        rsum_wr_prt = rsum_mem.get_port(write_capable=True)
-        self.specials += rsum_mem, rsum_rmw_rd, rsum_drn_rd, rsum_wr_prt
+        rsum_mem = Memory(32, max(2, tm), name="row_sum_mem")
+        rsum_rd  = rsum_mem.get_port(async_read=True)
+        rsum_wr  = rsum_mem.get_port(write_capable=True)
+        self.specials += rsum_mem, rsum_rd, rsum_wr
 
         cur_row_sum   = Signal((32, True))
+        rsum_drn_r    = Signal((32, True), reset_less=True)
         sum_pipe_v    = Signal()
         sum_pipe_init = Signal(reset_less=True)
         sum_pipe_m    = Signal(m_bits, reset_less=True)
@@ -138,15 +151,17 @@ class ZeroPointCompensator(LiteXModule):
         rsum_old_s32  = Signal((32, True))
 
         self.comb += [
-            rsum_drn_rd.adr.eq(self.out_m),
-            cur_row_sum.eq(rsum_drn_rd.dat_r),
+            rsum_rd.adr.eq(Mux(sum_pipe_v, sum_pipe_m, self.out_m)),
+            cur_row_sum.eq(rsum_rd.dat_r),
+            rsum_old_s32.eq(rsum_rd.dat_r),
             act_step_s32.eq(act_step_sum_r),
-            rsum_rmw_rd.adr.eq(sum_pipe_m),
-            rsum_old_s32.eq(rsum_rmw_rd.dat_r),
-            rsum_wr_prt.adr.eq(sum_pipe_m),
-            rsum_wr_prt.dat_w.eq(Mux(sum_pipe_init, act_step_s32, rsum_old_s32 + act_step_s32)),
-            rsum_wr_prt.we.eq(sum_pipe_v & (sum_pipe_ng == 0)),
+            rsum_wr.adr.eq(sum_pipe_m),
+            rsum_wr.dat_w.eq(Mux(sum_pipe_init, act_step_s32, rsum_old_s32 + act_step_s32)),
+            rsum_wr.we.eq(sum_pipe_v & (sum_pipe_ng == 0)),
         ]
+        gemm_wzp_en = Signal()
+        self.comb += gemm_wzp_en.eq(self.is_gemm & self.asym_w_zp & ~self.is_grp_quant)
+
         self.sync += [
             If(self.clear,
                 sum_pipe_v.eq(0),
@@ -156,31 +171,39 @@ class ZeroPointCompensator(LiteXModule):
                 sum_pipe_m.eq(self.pe_s0_m),
                 sum_pipe_ng.eq(self.pe_s0_ng),
                 act_step_sum_r.eq(act_step_sum_c),
-            )
+            ),
+            If(self.dr_ce,
+                rsum_drn_r.eq(
+                    Mux(self.is_bmm_op | gemm_wzp_en, cur_row_sum, Constant(0, (32, True)))
+                ),
+            ),
         ]
 
-        # 2. Optional Dynamic RHS Column-Sum Trees & RMW Memories (`TRANSFORMER` `BMM_DYN`).
+        # 2. Optional Dynamic RHS Column-Sum Trees & 2-Port RMW Memories (`TRANSFORMER` `BMM_DYN`).
         if has_transformer:
-            csum_rmw_rds     = []
             csum_drn_vals    = []
-            csum_wr_prts     = []
+            csum_drn_r       = [Signal((32, True), name=f"csum_drn_r_d{d}", reset_less=True) for d in range(drain_lanes)]
             csum_ng_shift    = log2_int(sub_vecs)
+            csum_drn_adr     = Signal(ng_bits)
+            eff_csum_rd_adr  = Signal(ng_bits)
             w_lane_step_c    = []
             w_lane_step_sums = [Signal((16, True), name=f"csum_step_l{l}", reset_less=True) for l in range(ln)]
 
+            self.comb += [
+                csum_drn_adr.eq(self.out_n_vec >> csum_ng_shift),
+                eff_csum_rd_adr.eq(Mux(sum_pipe_v, sum_pipe_ng, csum_drn_adr)),
+            ]
+
             for l in range(ln):
                 cmem = Memory(32, max(2, n_groups), name=f"col_sum_lane{l}")
-                crd0 = cmem.get_port(async_read=True)
-                crd1 = cmem.get_port(async_read=True)
+                crd  = cmem.get_port(async_read=True)
                 cwr  = cmem.get_port(write_capable=True)
-                self.specials += cmem, crd0, crd1, cwr
-                csum_rmw_rds.append(crd0)
-                csum_wr_prts.append(cwr)
+                self.specials += cmem, crd, cwr
 
                 cval = Signal((32, True), name=f"csum_drn_l{l}")
                 self.comb += [
-                    crd1.adr.eq(self.out_n_vec >> csum_ng_shift),
-                    cval.eq(crd1.dat_r),
+                    crd.adr.eq(eff_csum_rd_adr),
+                    cval.eq(crd.dat_r),
                 ]
                 csum_drn_vals.append(cval)
 
@@ -192,8 +215,7 @@ class ZeroPointCompensator(LiteXModule):
                 csum_old_l   = Signal((32, True), name=f"csum_old_l{l}")
                 self.comb += [
                     w_step_s32_l.eq(w_lane_step_sums[l]),
-                    crd0.adr.eq(sum_pipe_ng),
-                    csum_old_l.eq(crd0.dat_r),
+                    csum_old_l.eq(crd.dat_r),
                     cwr.adr.eq(sum_pipe_ng),
                     cwr.dat_w.eq(Mux(sum_pipe_init, w_step_s32_l, csum_old_l + w_step_s32_l)),
                     cwr.we.eq(sum_pipe_v & (sum_pipe_m == 0)),
@@ -201,27 +223,28 @@ class ZeroPointCompensator(LiteXModule):
 
             self.sync += [w_lane_step_sums[l].eq(w_lane_step_c[l]) for l in range(ln)]
 
-            bmm_zpa_raw = Signal(8)
-            bmm_zpb_raw = Signal(8)
-            bmm_zpa_s8  = Signal((8, True))
-            bmm_zpb_s8  = Signal((8, True))
-            bmm_zpa_s9  = Signal((9, True))
-            bmm_zpb_s9  = Signal((9, True))
+            bmm_zpa_raw  = Signal(8)
+            bmm_zpb_raw  = Signal(8)
+            bmm_zpa_s8   = Signal((8, True))
+            bmm_zpb_s8   = Signal((8, True))
+            bmm_zpa_s9_c = Signal((9, True))
+            bmm_zpb_s9_c = Signal((9, True))
+            bmm_zpa_s9_r = Signal((9, True), reset_less=True)
+            bmm_zpb_s9_r = Signal((9, True), reset_less=True)
             self.comb += [
                 bmm_zpa_raw.eq(Mux(self.in_is_u8, self.pad_zp_cfg[0:8] ^ 0x80, self.pad_zp_cfg[0:8])),
                 bmm_zpb_raw.eq(Mux(self.w_is_u8,  self.pad_zp_cfg[8:16] ^ 0x80, self.pad_zp_cfg[8:16])),
                 bmm_zpa_s8.eq(bmm_zpa_raw),
                 bmm_zpb_s8.eq(bmm_zpb_raw),
-                bmm_zpa_s9.eq(Cat(bmm_zpa_s8, bmm_zpa_s8[7])),
-                bmm_zpb_s9.eq(Cat(bmm_zpb_s8, bmm_zpb_s8[7])),
+                bmm_zpa_s9_c.eq(Cat(bmm_zpa_s8, bmm_zpa_s8[7])),
+                bmm_zpb_s9_c.eq(Cat(bmm_zpb_s8, bmm_zpb_s8[7])),
+            ]
+            self.sync += [
+                bmm_zpa_s9_r.eq(bmm_zpa_s9_c),
+                bmm_zpb_s9_r.eq(bmm_zpb_s9_c),
             ]
 
-        # 3. Drain-Time Per-Lane CorrectionMux (`wzp_corr_d` vs `bmm_corr_d`).
-        gemm_wzp_en = Signal()
-        self.comb += gemm_wzp_en.eq(self.is_gemm & self.asym_w_zp & ~self.is_grp_quant)
-
-        for d in range(drain_lanes):
-            if has_transformer:
+            for d in range(drain_lanes):
                 cur_csum_d = Signal((32, True), name=f"cur_csum_d{d}")
                 if sub_vecs == 1:
                     self.comb += cur_csum_d.eq(csum_drn_vals[d])
@@ -232,33 +255,42 @@ class ZeroPointCompensator(LiteXModule):
                     }
                     csum_cases["default"] = cur_csum_d.eq(0)
                     self.comb += Case(self.drain_sub, csum_cases)
+                self.sync += If(
+                    self.dr_ce,
+                    csum_drn_r[d].eq(Mux(self.is_bmm_op, cur_csum_d, Constant(0, (32, True)))),
+                )
 
-                bmm_zpb_c  = Signal((32, True), name=f"bmm_zpb_corr_d{d}")
-                bmm_zpa_c  = Signal((32, True), name=f"bmm_zpa_corr_d{d}")
-                bmm_corr_d = Signal((32, True), name=f"bmm_corr_d{d}")
-                self.comb += [
-                    bmm_zpb_c.eq(bmm_zpb_s9 * cur_row_sum),
-                    bmm_zpa_c.eq(bmm_zpa_s9 * cur_csum_d),
-                    bmm_corr_d.eq(bmm_zpb_c + bmm_zpa_c),
-                ]
-            else:
-                bmm_corr_d = Constant(0, (32, True))
+        # 3. Drain-Time Shared 9x32 Multiplier Per Lane (`corr_a_o` & `corr_b_o`).
+        if has_transformer:
+            csum_fac_s9 = Signal((9, True))
+            self.comb += csum_fac_s9.eq(Mux(self.is_bmm_op, bmm_zpa_s9_r, Constant(0, (9, True))))
 
-            if has_wzp:
-                wzp_s9     = Signal((9, True),  name=f"wzp_s9_d{d}")
-                wzp_corr_d = Signal((32, True), name=f"wzp_corr_d{d}")
+        for d in range(drain_lanes):
+            rsum_fac_s9 = Signal((9, True), name=f"rsum_fac_s9_d{d}")
+            if has_wzp and has_transformer:
+                wzp_s9 = Signal((9, True), name=f"wzp_s9_d{d}")
                 self.comb += [
                     wzp_s9.eq(Cat(self.epi_wzp_i[d], self.epi_wzp_i[d][7])),
-                    wzp_corr_d.eq(wzp_s9 * cur_row_sum),
-                    self.corr_o[d].eq(
+                    rsum_fac_s9.eq(
                         Mux(
                             self.is_bmm_op,
-                            bmm_corr_d,
-                            Mux(gemm_wzp_en, wzp_corr_d, Constant(0, (32, True))),
+                            bmm_zpb_s9_r,
+                            Mux(gemm_wzp_en, wzp_s9, Constant(0, (9, True))),
                         )
                     ),
                 ]
+            elif has_wzp:
+                wzp_s9 = Signal((9, True), name=f"wzp_s9_d{d}")
+                self.comb += [
+                    wzp_s9.eq(Cat(self.epi_wzp_i[d], self.epi_wzp_i[d][7])),
+                    rsum_fac_s9.eq(Mux(gemm_wzp_en, wzp_s9, Constant(0, (9, True)))),
+                ]
             else:
-                self.comb += self.corr_o[d].eq(
-                    Mux(self.is_bmm_op, bmm_corr_d, Constant(0, (32, True)))
-                )
+                self.comb += rsum_fac_s9.eq(Mux(self.is_bmm_op, bmm_zpb_s9_r, Constant(0, (9, True))))
+
+            self.comb += self.corr_a_o[d].eq(rsum_fac_s9 * rsum_drn_r)
+            if has_transformer:
+                self.comb += self.corr_b_o[d].eq(csum_fac_s9 * csum_drn_r[d])
+            else:
+                self.comb += self.corr_b_o[d].eq(0)
+            self.comb += self.corr_o[d].eq(self.corr_a_o[d] + self.corr_b_o[d])

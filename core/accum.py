@@ -91,36 +91,35 @@ class TileAccumulator(LiteXModule):
             rd_idx.eq(eff_rd_m * n_groups + eff_rd_ng),
         ]
 
-        # Banked distributed memories (one 32-bit bank per output lane).
+        # Banked distributed memories (one 32-bit 2-port bank per output lane; RMW and drain are
+        # strictly disjoint in time, so sharing a single read port halves LUTRAM primitives).
         lane_drain_vals = []
+        eff_mem_rd_adr  = Signal(addr_bits)
+        self.comb += eff_mem_rd_adr.eq(Mux(self.acc_valid, wr_idx, rd_idx))
+
         for l in range(lanes_n):
             mem = Memory(32, mem_depth, name=f"accum_lane{l}")
-            rmw_rd_port   = mem.get_port(async_read=True)
-            drain_rd_port = mem.get_port(async_read=True)
-            wr_port       = mem.get_port(write_capable=True)
-            self.specials += mem, rmw_rd_port, drain_rd_port, wr_port
+            rd_port = mem.get_port(async_read=True)
+            wr_port = mem.get_port(write_capable=True)
+            self.specials += mem, rd_port, wr_port
 
             old_i32  = Signal((32, True), name=f"old_acc_l{l}")
             base_i32 = Signal((32, True), name=f"base_acc_l{l}")
             next_i32 = Signal((32, True), name=f"next_acc_l{l}")
 
             self.comb += [
-                # RMW accumulate path.
-                rmw_rd_port.adr.eq(wr_idx),
-                old_i32.eq(rmw_rd_port.dat_r),
+                rd_port.adr.eq(eff_mem_rd_adr),
+                old_i32.eq(rd_port.dat_r),
                 base_i32.eq(Mux(self.acc_init, Constant(0, (32, True)), old_i32)),
                 next_i32.eq(base_i32 + self.sums_i[l]),
                 wr_port.adr.eq(wr_idx),
                 wr_port.dat_w.eq(next_i32),
                 wr_port.we.eq(self.acc_valid),
-
-                # Drain read path.
-                drain_rd_port.adr.eq(rd_idx),
             ]
 
             drain_i32 = Signal((32, True), name=f"drain_acc_l{l}")
             self.comb += [
-                drain_i32.eq(drain_rd_port.dat_r),
+                drain_i32.eq(rd_port.dat_r),
                 self.vec_rd_data[l].eq(drain_i32),
             ]
             lane_drain_vals.append(drain_i32)

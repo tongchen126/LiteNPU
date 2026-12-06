@@ -140,7 +140,13 @@ class NormReduceEngine(LiteXModule):
         out_str_al   = Signal()
         strides_ok   = Signal()
 
+        c_valid_hi16 = Signal(16)
+        rows_lo16    = Signal(16)
+        rows_gt_1    = Signal()
+
         self.comb += [
+            c_valid_hi16.eq(self.spatial_cfg[16:32]),
+            rows_lo16.eq(self.spatial_cfg[0:16]),
             m_ok.eq(self.m_valid <= tile_m),
             eff_m.eq(Mux(self.m_valid == 0, Constant(tile_m, effm_bits), self.m_valid[:effm_bits])),
             is_ln_cfg.eq(self.op_mode == int(HWOpMode.LAYERNORM)),
@@ -149,15 +155,20 @@ class NormReduceEngine(LiteXModule):
             mode_ok.eq(is_ln_cfg | is_rms_cfg | is_sm_cfg),
             row_aligned.eq(1 if dma_shift == 0 else (self.row_bytes[0:dma_shift] == 0)),
             row_bytes_ok.eq((self.row_bytes != 0) & (self.row_bytes <= max_row_bytes) & row_aligned),
-            c_valid_cfg.eq(Mux(self.spatial_cfg[16:32] == 0, self.row_bytes, self.spatial_cfg[16:32])),
-            c_valid_ok.eq((c_valid_cfg != 0) & (c_valid_cfg <= self.row_bytes)),
-            num_rows_cfg.eq(Mux(self.spatial_cfg[0:16] == 0, eff_m, self.spatial_cfg[0:16])),
-            rows_ok.eq((num_rows_cfg != 0) & Mux(self.spatial_cfg[0:16] == 0, m_ok, Constant(1, 1))),
+            c_valid_cfg.eq(Mux(c_valid_hi16 == 0, self.row_bytes, c_valid_hi16)),
+            c_valid_ok.eq(
+                (c_valid_hi16 == 0) |
+                (self.row_bytes[16:32] != 0) |
+                (c_valid_hi16 <= self.row_bytes[0:16])
+            ),
+            num_rows_cfg.eq(Mux(rows_lo16 == 0, eff_m, rows_lo16)),
+            rows_ok.eq(Mux(rows_lo16 == 0, m_ok, Constant(1, 1))),
+            rows_gt_1.eq(Mux(rows_lo16 == 0, eff_m > 1, rows_lo16[1:16] != 0)),
             in_str_al.eq(1 if dma_shift == 0 else (self.in_row_stride[0:dma_shift] == 0)),
             out_str_al.eq(1 if dma_shift == 0 else (self.out_row_stride[0:dma_shift] == 0)),
             strides_ok.eq(
                 Mux(
-                    num_rows_cfg > 1,
+                    rows_gt_1,
                     in_str_al & (self.in_row_stride >= self.row_bytes) &
                     out_str_al & (self.out_row_stride >= self.row_bytes),
                     Constant(1, 1),
@@ -166,37 +177,45 @@ class NormReduceEngine(LiteXModule):
             self.cfg_ok.eq(mode_ok & row_bytes_ok & c_valid_ok & rows_ok & strides_ok),
         ]
 
-        # Decode Input / Output Zero-Points & Clamps (Signed 32-bit for Unified Clamp) -------------
-        in_zp_s8_b  = Signal(8)
-        in_zp_s8    = Signal((8, True))
-        out_zp_s8   = Signal((8, True))
-        cmin_s8     = Signal((8, True))
-        cmax_s8     = Signal((8, True))
-        out_zp_s32  = Signal((32, True))
-        cmin_s32    = Signal((32, True))
-        cmax_s32    = Signal((32, True))
+        # Decode Input / Output Zero-Points & Clamps (Latched in `IDLE` to cut CSR routing fanout) -
+        in_is_u8_lat   = Signal(reset_less=True)
+        in_zp_s8_r     = Signal((8, True),  reset_less=True)
+        out_zp_raw_r   = Signal(8,          reset_less=True)
+        out_zp_s32_r   = Signal((32, True), reset_less=True)
+        cmin_s32_r     = Signal((32, True), reset_less=True)
+        cmax_s32_r     = Signal((32, True), reset_less=True)
+        scaled_pre_reg = Signal((32, True), reset_less=True)
+
+        in_zp_s8_b     = Signal(8)
+        in_zp_s8_c     = Signal((8, True))
+        out_zp_s8      = Signal((8, True))
+        cmin_s8        = Signal((8, True))
+        cmax_s8        = Signal((8, True))
+        out_zp_s32_c   = Signal((32, True))
+        cmin_s32_c     = Signal((32, True))
+        cmax_s32_c     = Signal((32, True))
 
         self.comb += [
             in_zp_s8_b.eq(Mux(self.in_is_u8, self.in_zp_raw ^ 0x80, self.in_zp_raw)),
-            in_zp_s8.eq(in_zp_s8_b),
+            in_zp_s8_c.eq(in_zp_s8_b),
             out_zp_s8.eq(self.out_zp_raw),
             cmin_s8.eq(self.clamp_min_raw),
             cmax_s8.eq(self.clamp_max_raw),
-            out_zp_s32.eq(
+            out_zp_s32_c.eq(
                 Mux(
                     self.out_is_u8,
                     Cat(self.out_zp_raw, Constant(0, 24)),
                     Cat(out_zp_s8, Replicate(out_zp_s8[7], 24)),
                 )
             ),
-            cmin_s32.eq(
+            cmin_s32_c.eq(
                 Mux(
                     self.out_is_u8,
                     Cat(self.clamp_min_raw, Constant(0, 24)),
                     Cat(cmin_s8, Replicate(cmin_s8[7], 24)),
                 )
             ),
-            cmax_s32.eq(
+            cmax_s32_c.eq(
                 Mux(
                     self.out_is_u8,
                     Cat(self.clamp_max_raw, Constant(0, 24)),
@@ -342,31 +361,31 @@ class NormReduceEngine(LiteXModule):
         mem_d_s10   = Signal((10, True))
 
         self.comb += [
-            in_s8_b.eq(Mux(self.in_is_u8, rd_beat_byte ^ 0x80, rd_beat_byte)),
+            in_s8_b.eq(Mux(in_is_u8_lat, rd_beat_byte ^ 0x80, rd_beat_byte)),
             in_s8.eq(in_s8_b),
             in_raw_s8.eq(rd_beat_byte),
             in_dec_s16.eq(
                 Mux(
-                    self.in_is_u8,
+                    in_is_u8_lat,
                     Cat(rd_beat_byte, Constant(0, 8)),
                     Cat(in_raw_s8, Replicate(in_raw_s8[7], 8)),
                 )
             ),
-            in_d_s10.eq(in_s8 - in_zp_s8),
+            in_d_s10.eq(in_s8 - in_zp_s8_r),
             in_d_s24.eq(in_d_s10),
 
             mem_raw_b.eq(row_rd.dat_r),
-            mem_s8_b.eq(Mux(self.in_is_u8, mem_raw_b ^ 0x80, mem_raw_b)),
+            mem_s8_b.eq(Mux(in_is_u8_lat, mem_raw_b ^ 0x80, mem_raw_b)),
             mem_s8.eq(mem_s8_b),
             mem_raw_s8.eq(mem_raw_b),
             mem_dec_s16.eq(
                 Mux(
-                    self.in_is_u8,
+                    in_is_u8_lat,
                     Cat(mem_raw_b, Constant(0, 8)),
                     Cat(mem_raw_s8, Replicate(mem_raw_s8[7], 8)),
                 )
             ),
-            mem_d_s10.eq(mem_s8 - in_zp_s8),
+            mem_d_s10.eq(mem_s8 - in_zp_s8_r),
         ]
 
         # Pipelined `SOFTMAX_EXP_LUT_Q16` Datapath (`mem_dec_s16 -> sm_prod_reg -> sm_lut_idx_r -> sm_w_reg`)
@@ -457,11 +476,11 @@ class NormReduceEngine(LiteXModule):
             acc_q32_s64.eq(prod_aff_reg + beta_sh16_s64),
             acc_rnd_s64.eq(acc_q32_s64 + Constant(1 << 31, (64, True))),
             scaled_pre_s32.eq(acc_rnd_s64[32:64]),
-            norm_q_uzp_s32.eq(scaled_pre_s32 + out_zp_s32),
-            If(norm_q_uzp_s32 < cmin_s32,
-                norm_clamped_b8.eq(cmin_s32[0:8]),
-            ).Elif(norm_q_uzp_s32 > cmax_s32,
-                norm_clamped_b8.eq(cmax_s32[0:8]),
+            norm_q_uzp_s32.eq(scaled_pre_reg + out_zp_s32_r),
+            If(norm_q_uzp_s32 < cmin_s32_r,
+                norm_clamped_b8.eq(cmin_s32_r[0:8]),
+            ).Elif(norm_q_uzp_s32 > cmax_s32_r,
+                norm_clamped_b8.eq(cmax_s32_r[0:8]),
             ).Else(
                 norm_clamped_b8.eq(norm_q_uzp_s32[0:8]),
             ),
@@ -473,11 +492,11 @@ class NormReduceEngine(LiteXModule):
         sm_clamped_b8  = Signal(8)
         self.comb += [
             sm_rem0_u64.eq(sm_num_reg + (sm_den_u48 >> 1)),
-            sm_q_s32.eq(Cat(sm_q_reg, Constant(0, 16)) + out_zp_s32),
-            If(sm_q_s32 < cmin_s32,
-                sm_clamped_b8.eq(cmin_s32[0:8]),
-            ).Elif(sm_q_s32 > cmax_s32,
-                sm_clamped_b8.eq(cmax_s32[0:8]),
+            sm_q_s32.eq(Cat(sm_q_reg, Constant(0, 16)) + out_zp_s32_r),
+            If(sm_q_s32 < cmin_s32_r,
+                sm_clamped_b8.eq(cmin_s32_r[0:8]),
+            ).Elif(sm_q_s32 > cmax_s32_r,
+                sm_clamped_b8.eq(cmax_s32_r[0:8]),
             ).Else(
                 sm_clamped_b8.eq(sm_q_s32[0:8]),
             ),
@@ -523,6 +542,12 @@ class NormReduceEngine(LiteXModule):
                 NextValue(is_ln_lat,       is_ln_cfg),
                 NextValue(is_sm_lat,       is_sm_cfg),
                 NextValue(per_ch_lat,      self.per_channel),
+                NextValue(in_is_u8_lat,    self.in_is_u8),
+                NextValue(in_zp_s8_r,      in_zp_s8_c),
+                NextValue(out_zp_raw_r,    self.out_zp_raw),
+                NextValue(out_zp_s32_r,    out_zp_s32_c),
+                NextValue(cmin_s32_r,      cmin_s32_c),
+                NextValue(cmax_s32_r,      cmax_s32_c),
                 NextValue(c_valid_lat,     c_valid_cfg[:col_bits]),
                 NextValue(row_b_lat,       self.row_bytes[:col_bits]),
                 NextValue(num_rows_lat,    num_rows_cfg),
@@ -609,7 +634,7 @@ class NormReduceEngine(LiteXModule):
                 on_ready  = [
                     NextValue(col_idx,   0),
                     NextValue(byte_sub,  0),
-                    NextValue(r_max_s16, Mux(self.in_is_u8, Constant(0, (16, True)), Constant(-128, (16, True)))),
+                    NextValue(r_max_s16, Mux(in_is_u8_lat, Constant(0, (16, True)), Constant(-128, (16, True)))),
                     NextValue(sum_d_s24, 0),
                     NextState("ROW_LOAD_P1"),
                 ],
@@ -623,8 +648,8 @@ class NormReduceEngine(LiteXModule):
         self.comb += [
             row_beat_done.eq(byte_sub == (dma_bytes - 1)),
             next_sum_d.eq(Mux(col_idx < c_valid_lat, sum_d_s24 + in_d_s24, sum_d_s24)),
-            sum_d_sh8_s32.eq(Cat(Constant(0, 8), next_sum_d)),
-            abs_sum_d_u32.eq(Mux(next_sum_d[23], (-sum_d_sh8_s32)[0:32], sum_d_sh8_s32[0:32])),
+            sum_d_sh8_s32.eq(Cat(Constant(0, 8), sum_d_s24)),
+            abs_sum_d_u32.eq(Mux(sum_d_s24[23], (-sum_d_sh8_s32)[0:32], sum_d_sh8_s32[0:32])),
         ]
 
         fsm.act("ROW_LOAD_P1",
@@ -651,12 +676,7 @@ class NormReduceEngine(LiteXModule):
                         NextValue(sum_w_u32, 0),
                         NextState("SM_P2_RD"),
                     ).Elif(is_ln_lat,
-                        NextValue(mean_neg, next_sum_d[23]),
-                        NextValue(div_rem,  abs_sum_d_u32 + (c_valid_lat >> 1)),
-                        NextValue(div_sub,  Cat(Constant(0, 16), c_valid_lat)),
-                        NextValue(div_q,    0),
-                        NextValue(div_cnt,  17),
-                        NextState("LN_MEAN_DIV"),
+                        NextState("LN_MEAN_PREP"),
                     ).Else(
                         NextValue(mean_q8_s20, 0),
                         NextValue(sum_sq_u48,  0),
@@ -665,6 +685,19 @@ class NormReduceEngine(LiteXModule):
                 ).Else(
                     NextValue(col_idx, col_idx + 1),
                 ),
+            ),
+        )
+
+        fsm.act("LN_MEAN_PREP",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Else(
+                NextValue(mean_neg, sum_d_s24[23]),
+                NextValue(div_rem,  abs_sum_d_u32 + (c_valid_lat >> 1)),
+                NextValue(div_sub,  Cat(Constant(0, 16), c_valid_lat)),
+                NextValue(div_q,    0),
+                NextValue(div_cnt,  17),
+                NextState("LN_MEAN_DIV"),
             ),
         )
 
@@ -917,7 +950,7 @@ class NormReduceEngine(LiteXModule):
                     ),
                 ),
             ).Elif(col_idx >= c_valid_lat,
-                *_advance_pack_stmts(self.out_zp_raw, None),
+                *_advance_pack_stmts(out_zp_raw_r, None),
             ).Else(
                 # Synchronous `row_rd`, `gamma_rd`, `beta_rd` latch `col_idx` on this edge!
                 NextState("NORM_EMIT_DIFF"),
@@ -962,6 +995,16 @@ class NormReduceEngine(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 NextValue(prod_aff_reg, norm_q16_reg * gamma_lat_reg),
+                NextState("NORM_EMIT_ADD"),
+            ),
+        )
+
+        fsm.act("NORM_EMIT_ADD",
+            If(self.dma_err,
+                NextValue(wr_valid_reg, 0),
+                NextState("IDLE"),
+            ).Else(
+                NextValue(scaled_pre_reg, scaled_pre_s32),
                 NextState("NORM_EMIT_PACK"),
             ),
         )
@@ -990,7 +1033,7 @@ class NormReduceEngine(LiteXModule):
                     ),
                 ),
             ).Elif(col_idx >= c_valid_lat,
-                *_advance_pack_stmts(self.out_zp_raw, None),
+                *_advance_pack_stmts(out_zp_raw_r, None),
             ).Else(
                 # Synchronous `row_rd` latches `col_idx` on this edge!
                 NextState("SM_EMIT_DIFF"),

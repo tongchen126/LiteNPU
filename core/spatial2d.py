@@ -209,7 +209,7 @@ class Spatial2DUnit(LiteXModule):
 
         self.comb += [
             k_tk_aligned.eq((self.k_len != 0) & (self.k_len[0:tk_shift] == 0)),
-            win_valid.eq((in_h_u16 != 0) & (in_w_u16 != 0) & (eff_kh != 0) & (eff_kw != 0)),
+            win_valid.eq((in_h_u16 != 0) & (in_w_u16 != 0) & (is_global | ((win_kh4 != 0) & (win_kw4 != 0)))),
             coord_valid.eq((self.out_w_cfg != 0) & (self.ow_start_cfg < self.out_w_cfg)),
             # In `spatial_im2col`, `in2_base[15:0]` carries `c_blocks = C_k_pad // TK` (`>= 1`).
             c_blk_cnt_cfg.eq(self.in2_base[0:16]),
@@ -228,15 +228,37 @@ class Spatial2DUnit(LiteXModule):
             ),
         ]
 
-        # Byte-mask helpers (`^ 0x80` for `UINT8`) & Zero-Point Vectors ----------------------------
+        # Byte-mask helpers (`^ 0x80` for `UINT8`) & Latched Job Config ----------------------------
+        eff_kh_r     = Signal(16, reset_less=True)
+        eff_kw_r     = Signal(16, reset_less=True)
+        eff_sh_r     = Signal(5,  reset_less=True)
+        eff_sw_r     = Signal(5,  reset_less=True)
+        eff_dh_r     = Signal(5,  reset_less=True)
+        eff_dw_r     = Signal(5,  reset_less=True)
+        pad_t_r      = Signal(8,  reset_less=True)
+        pad_l_r      = Signal(8,  reset_less=True)
+        in_h_r       = Signal(16, reset_less=True)
+        in_w_r       = Signal(16, reset_less=True)
+        in_is_u8_r   = Signal(reset_less=True)
+        w_is_u8_r    = Signal(reset_less=True)
+        asym_w_zp_r  = Signal(reset_less=True)
+        is_dw_r      = Signal(reset_less=True)
+        is_maxp_r    = Signal(reset_less=True)
+        is_avgp_r    = Signal(reset_less=True)
+        excl_pad_r   = Signal(reset_less=True)
+        in_zp_raw_r  = Signal(8,  reset_less=True)
+        in_zp_s8_b_r = Signal(8,  reset_less=True)
+        in_zp_s8_r   = Signal((8, True))
+
         msb_flip_mask = Constant(int.from_bytes(b"\x80" * dma_bytes, "little"), dw)
         zp_word_s8    = Signal(dw)
         rd_word_in_s8 = Signal(dw)
         rd_word_w_s8  = Signal(dw)
         self.comb += [
-            zp_word_s8.eq(Cat(*[in_zp_s8_b for _ in range(dma_bytes)])),
-            rd_word_in_s8.eq(Mux(self.in_is_u8, self.rd_data_data ^ msb_flip_mask, self.rd_data_data)),
-            rd_word_w_s8.eq(Mux(self.w_is_u8,   self.rd_data_data ^ msb_flip_mask, self.rd_data_data)),
+            in_zp_s8_r.eq(in_zp_s8_b_r),
+            zp_word_s8.eq(Cat(*[in_zp_s8_b_r for _ in range(dma_bytes)])),
+            rd_word_in_s8.eq(Mux(in_is_u8_r, self.rd_data_data ^ msb_flip_mask, self.rd_data_data)),
+            rd_word_w_s8.eq(Mux(w_is_u8_r,   self.rd_data_data ^ msb_flip_mask, self.rd_data_data)),
         ]
 
         # On-Chip Tap Weight Buffer (`tn_words` words) & Act Pixel Buffer (`max(act_row_words, tn_words)`).
@@ -289,59 +311,65 @@ class Spatial2DUnit(LiteXModule):
         excl_num_sc_r = Signal((64, True), reset_less=True)
         div_res_vec   = [Signal((32, True), name=f"sp_div_res_l{l}", reset_less=True) for l in range(ln)]
 
-        # Signed Coordinate & Bounds Logic (`ih, iw` registered in `ih_s24_r` / `iw_s24_r`) --------
-        oh_s24    = Signal((24, True))
-        ow_s24    = Signal((24, True))
-        kh_s24    = Signal((24, True))
-        kw_s24    = Signal((24, True))
-        sh_s24    = Signal((24, True))
-        sw_s24    = Signal((24, True))
-        dh_s24    = Signal((24, True))
-        dw_s24    = Signal((24, True))
-        pad_t_s24 = Signal((24, True))
-        pad_l_s24 = Signal((24, True))
-        in_h_s24  = Signal((24, True))
-        in_w_s24  = Signal((24, True))
-        ih_s24_c  = Signal((24, True))
-        iw_s24_c  = Signal((24, True))
-        ih_s24_r  = Signal((24, True), reset_less=True)
-        iw_s24_r  = Signal((24, True), reset_less=True)
-        in_bounds = Signal()
-        ih_u16    = Signal(16)
-        iw_u16    = Signal(16)
+        # Incremental Signed Coordinate & Bounds Logic (`0` DSPs in `IM2COL_COORD` / `RED_COORD`) --
+        oh_start_sh_r = Signal(24,          reset_less=True)
+        ow_start_sw_r = Signal(24,          reset_less=True)
+        oh_sh_r       = Signal(24,          reset_less=True)
+        ow_sw_r       = Signal(24,          reset_less=True)
+        kh_term_r     = Signal((24, True),  reset_less=True)
+        kw_term_r     = Signal((24, True),  reset_less=True)
+        oh_sh_s24     = Signal((24, True))
+        ow_sw_s24     = Signal((24, True))
+        dh_r_s24      = Signal((24, True))
+        dw_r_s24      = Signal((24, True))
+        pad_t_s24     = Signal((24, True))
+        pad_l_s24     = Signal((24, True))
+        pad_l_r_s24   = Signal((24, True))
+        in_h_s24      = Signal((24, True))
+        in_w_s24      = Signal((24, True))
+        ih_s24_c      = Signal((24, True))
+        iw_s24_c      = Signal((24, True))
+        ih_s24_r      = Signal((24, True),  reset_less=True)
+        iw_s24_r      = Signal((24, True),  reset_less=True)
+        in_bounds     = Signal()
+        ih_u16        = Signal(16)
+        iw_u16        = Signal(16)
 
         self.comb += [
-            oh_s24.eq(cur_oh),
-            ow_s24.eq(cur_ow),
-            kh_s24.eq(kh_idx),
-            kw_s24.eq(kw_idx),
-            sh_s24.eq(eff_sh),
-            sw_s24.eq(eff_sw),
-            dh_s24.eq(eff_dh),
-            dw_s24.eq(eff_dw),
+            oh_sh_s24.eq(oh_sh_r),
+            ow_sw_s24.eq(ow_sw_r),
+            dh_r_s24.eq(eff_dh_r),
+            dw_r_s24.eq(eff_dw_r),
             pad_t_s24.eq(pad_t_u8),
             pad_l_s24.eq(pad_l_u8),
-            in_h_s24.eq(in_h_u16),
-            in_w_s24.eq(in_w_u16),
+            pad_l_r_s24.eq(pad_l_r),
+            in_h_s24.eq(in_h_r),
+            in_w_s24.eq(in_w_r),
 
-            ih_s24_c.eq((oh_s24 * sh_s24) + (kh_s24 * dh_s24) - pad_t_s24),
-            iw_s24_c.eq((ow_s24 * sw_s24) + (kw_s24 * dw_s24) - pad_l_s24),
+            ih_s24_c.eq(oh_sh_s24 + kh_term_r),
+            iw_s24_c.eq(ow_sw_s24 + kw_term_r),
             in_bounds.eq(~ih_s24_r[23] & ~iw_s24_r[23] & (ih_s24_r < in_h_s24) & (iw_s24_r < in_w_s24)),
 
             ih_u16.eq(ih_s24_r[0:16]),
             iw_u16.eq(iw_s24_r[0:16]),
         ]
 
-        # Incremental `(cur_oh, cur_ow)` next-row step (avoids any hardware integer divider!).
-        next_oh = Signal(16)
-        next_ow = Signal(16)
+        # Incremental `(cur_oh, cur_ow, oh_sh_r, ow_sw_r)` next-row step (`0` dividers, `0` DSPs).
+        next_oh    = Signal(16)
+        next_ow    = Signal(16)
+        next_oh_sh = Signal(24)
+        next_ow_sw = Signal(24)
         self.comb += [
             If((cur_ow + 1) >= self.out_w_cfg,
                 next_oh.eq(cur_oh + 1),
                 next_ow.eq(0),
+                next_oh_sh.eq(oh_sh_r + eff_sh_r),
+                next_ow_sw.eq(0),
             ).Else(
                 next_oh.eq(cur_oh),
                 next_ow.eq(cur_ow + 1),
+                next_oh_sh.eq(oh_sh_r),
+                next_ow_sw.eq(ow_sw_r + eff_sw_r),
             )
         ]
 
@@ -423,29 +451,32 @@ class Spatial2DUnit(LiteXModule):
         self.comb += Case(ng_idx, wzp_grp_cases)
 
         oob_excl_zero = Signal()
-        self.comb += oob_excl_zero.eq(is_avgp_op & excl_pad & ~in_bounds)
+        self.comb += oob_excl_zero.eq(is_avgp_r & excl_pad_r & ~in_bounds)
         red_sums_c = [Signal((32, True), name=f"sp_sumc_l{l}") for l in range(ln)]
         red_sums_r = [Signal((32, True), name=f"sp_sumr_l{l}", reset_less=True) for l in range(ln)]
 
         for l in range(ln):
-            x_b      = Signal(8,          name=f"sp_xb_l{l}")
-            x_s8     = Signal((8, True),  name=f"sp_xs8_l{l}")
-            x_u8_raw = Signal(8,          name=f"sp_xu8_l{l}")
-            x_dec32  = Signal((32, True), name=f"sp_xdec_l{l}")
+            x_b       = Signal(8,          name=f"sp_xb_l{l}")
+            x_s8      = Signal((8, True),  name=f"sp_xs8_l{l}")
+            x_u8_raw  = Signal(8,          name=f"sp_xu8_l{l}")
+            x_dec32   = Signal((32, True), name=f"sp_xdec_l{l}")
 
-            w_s8     = Signal((8, True),  name=f"sp_ws8_l{l}")
-            wz_s8    = Signal((8, True),  name=f"sp_wzs8_l{l}")
-            w_s9     = Signal((9, True),  name=f"sp_ws9_l{l}")
-            wz_s9    = Signal((9, True),  name=f"sp_wzs9_l{l}")
-            wd_s9    = Signal((9, True),  name=f"sp_wd9_l{l}")
-            x_s9     = Signal((9, True),  name=f"sp_xs9_l{l}")
-            dw_p18   = Signal((18, True), name=f"sp_dwp18_l{l}")
-            dw_p32   = Signal((32, True), name=f"sp_dwp32_l{l}")
+            w_s8      = Signal((8, True),  name=f"sp_ws8_l{l}")
+            wz_s8     = Signal((8, True),  name=f"sp_wzs8_l{l}")
+            w_s9      = Signal((9, True),  name=f"sp_ws9_l{l}")
+            wz_s9     = Signal((9, True),  name=f"sp_wzs9_l{l}")
+            wd_s9     = Signal((9, True),  name=f"sp_wd9_l{l}")
+            x_s9      = Signal((9, True),  name=f"sp_xs9_l{l}")
+            dw_p18    = Signal((18, True), name=f"sp_dwp18_l{l}")
+            dw_p32    = Signal((32, True), name=f"sp_dwp32_l{l}")
 
-            old_v    = self.accum_old_i[l]
-            max_v    = Signal((32, True), name=f"sp_maxv_l{l}")
-            max_del  = Signal((32, True), name=f"sp_maxd_l{l}")
-            avg_term = Signal((32, True), name=f"sp_avgt_l{l}")
+            old_v     = self.accum_old_i[l]
+            x_dec11   = Signal((11, True), name=f"sp_xdec11_l{l}")
+            old_v11   = Signal((11, True), name=f"sp_old11_l{l}")
+            max_dif11 = Signal((11, True), name=f"sp_mdif11_l{l}")
+            pos_dif32 = Signal((32, True), name=f"sp_pdif32_l{l}")
+            max_del   = Signal((32, True), name=f"sp_maxd_l{l}")
+            avg_term  = Signal((32, True), name=f"sp_avgt_l{l}")
 
             self.comb += [
                 # `pix_act_regs` stores `in ^ 0x80` when `in_is_u8 == 1`, else raw signed `int8`.
@@ -455,14 +486,14 @@ class Spatial2DUnit(LiteXModule):
                 # Decoded true integer value (`0..255` when `in_is_u8`, `-128..127` when `INT8`) for `POOL`:
                 x_dec32.eq(
                     Mux(
-                        self.in_is_u8,
+                        in_is_u8_r,
                         Cat(x_u8_raw, Constant(0, 24)),
                         Cat(x_s8, Replicate(x_s8[7], 24)),
                     )
                 ),
 
                 w_s8.eq(grp_w_slice[8 * l : 8 * (l + 1)]),
-                wz_s8.eq(Mux(self.asym_w_zp, grp_wzp_slice[8 * l : 8 * (l + 1)], Constant(0, 8))),
+                wz_s8.eq(Mux(asym_w_zp_r, grp_wzp_slice[8 * l : 8 * (l + 1)], Constant(0, 8))),
                 w_s9.eq(Cat(w_s8, w_s8[7])),
                 wz_s9.eq(Cat(wz_s8, wz_s8[7])),
                 wd_s9.eq(w_s9 - wz_s9),
@@ -470,13 +501,18 @@ class Spatial2DUnit(LiteXModule):
                 dw_p18.eq(x_s9 * wd_s9),
                 dw_p32.eq(Cat(dw_p18, Replicate(dw_p18[17], 14))),
 
-                max_v.eq(Mux(x_dec32 > old_v, x_dec32, old_v)),
-                max_del.eq(Mux(first_tap, x_dec32, max_v - old_v)),
+                # Narrow 11-bit signed positive-delta `max(0, x_dec - old_v)` (`[-383, +383]`):
+                # replaces 32-bit compare + 32-bit mux + 32-bit subtract (16 CARRY4s -> 3 CARRY4s).
+                x_dec11.eq(x_dec32[0:11]),
+                old_v11.eq(old_v[0:11]),
+                max_dif11.eq(x_dec11 - old_v11),
+                pos_dif32.eq(Mux(max_dif11[10], Constant(0, (32, True)), Cat(max_dif11, Constant(0, 21)))),
+                max_del.eq(Mux(first_tap, x_dec32, pos_dif32)),
                 avg_term.eq(Mux(oob_excl_zero, Constant(0, (32, True)), x_dec32)),
 
-                If(is_dw_op,
+                If(is_dw_r,
                     red_sums_c[l].eq(dw_p32),
-                ).Elif(is_maxp_op,
+                ).Elif(is_maxp_r,
                     red_sums_c[l].eq(max_del),
                 ).Else(
                     red_sums_c[l].eq(avg_term),
@@ -515,8 +551,33 @@ class Spatial2DUnit(LiteXModule):
         c_blks_u24 = Signal(24)
         self.comb += c_blks_u24.eq(self.in2_base[0:16])
 
+        latch_job_stmts = [
+            NextValue(eff_kh_r,     eff_kh),
+            NextValue(eff_kw_r,     eff_kw),
+            NextValue(eff_sh_r,     eff_sh),
+            NextValue(eff_sw_r,     eff_sw),
+            NextValue(eff_dh_r,     eff_dh),
+            NextValue(eff_dw_r,     eff_dw),
+            NextValue(pad_t_r,      pad_t_u8),
+            NextValue(pad_l_r,      pad_l_u8),
+            NextValue(in_h_r,       in_h_u16),
+            NextValue(in_w_r,       in_w_u16),
+            NextValue(in_is_u8_r,   self.in_is_u8),
+            NextValue(w_is_u8_r,    self.w_is_u8),
+            NextValue(asym_w_zp_r,  self.asym_w_zp),
+            NextValue(is_dw_r,      is_dw_op),
+            NextValue(is_maxp_r,    is_maxp_op),
+            NextValue(is_avgp_r,    is_avgp_op),
+            NextValue(excl_pad_r,   excl_pad),
+            NextValue(in_zp_raw_r,  in_zp_raw),
+            NextValue(in_zp_s8_b_r, in_zp_s8_b),
+            NextValue(kh_term_r,    -pad_t_s24),
+            NextValue(kw_term_r,    -pad_l_s24),
+        ]
+
         fsm.act("IDLE",
             If(self.im2col_start,
+                *latch_job_stmts,
                 NextValue(is_im2col_lat, 1),
                 NextValue(row_idx,       0),
                 NextValue(cur_oh,        self.oh_start_cfg),
@@ -527,6 +588,7 @@ class Spatial2DUnit(LiteXModule):
                 NextValue(im_kt_rem,     self.im2col_kt),
                 NextState("SP_INIT"),
             ).Elif(self.reduce_start,
+                *latch_job_stmts,
                 NextValue(is_im2col_lat, 0),
                 NextValue(kh_idx,        0),
                 NextValue(kw_idx,        0),
@@ -537,15 +599,26 @@ class Spatial2DUnit(LiteXModule):
             ),
         )
 
+        init_oh_sh = Signal(24)
+        init_ow_sw = Signal(24)
+        self.comb += [
+            init_oh_sh.eq(self.oh_start_cfg * eff_sh_r),
+            init_ow_sw.eq(self.ow_start_cfg * eff_sw_r),
+        ]
+
         fsm.act("SP_INIT",
-            NextValue(in_row_bytes, in_w_u16 * self.in_row_stride),
-            NextValue(denom_cnt,    eff_kh * eff_kw),
-            NextValue(kw_cblks_r,   eff_kw[0:8] * c_blks_u24),
+            NextValue(in_row_bytes,  in_w_r * self.in_row_stride),
+            NextValue(denom_cnt,     eff_kh_r * eff_kw_r),
+            NextValue(kw_cblks_r,    eff_kw_r[0:8] * c_blks_u24),
+            NextValue(oh_start_sh_r, init_oh_sh),
+            NextValue(ow_start_sw_r, init_ow_sw),
+            NextValue(oh_sh_r,       init_oh_sh),
+            NextValue(ow_sw_r,       init_ow_sw),
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(is_im2col_lat,
                 NextState("IM2COL_DECODE_KT"),
-            ).Elif(is_dw_op,
+            ).Elif(is_dw_r,
                 NextState("RED_ISSUE_W"),
             ).Else(
                 NextValue(row_idx, 0),
@@ -566,9 +639,11 @@ class Spatial2DUnit(LiteXModule):
             ).Elif(im_kt_rem >= kw_cblks_r,
                 NextValue(im_kt_rem, im_kt_rem - kw_cblks_r),
                 NextValue(kh_idx,    kh_idx + 1),
+                NextValue(kh_term_r, kh_term_r + dh_r_s24),
             ).Elif(im_kt_rem >= c_blks_u24,
                 NextValue(im_kt_rem, im_kt_rem - c_blks_u24),
                 NextValue(kw_idx,    kw_idx + 1),
+                NextValue(kw_term_r, kw_term_r + dw_r_s24),
             ).Else(
                 NextValue(c_blk_off, im_kt_rem << tk_shift),
                 NextState("IM2COL_COORD"),
@@ -620,6 +695,8 @@ class Spatial2DUnit(LiteXModule):
                 NextValue(row_idx,  row_idx + 1),
                 NextValue(cur_oh,   next_oh),
                 NextValue(cur_ow,   next_ow),
+                NextValue(oh_sh_r,  next_oh_sh),
+                NextValue(ow_sw_r,  next_ow_sw),
                 NextState("IM2COL_COORD"),
             ).Else(
                 NextValue(beat_idx, beat_idx + 1),
@@ -651,6 +728,8 @@ class Spatial2DUnit(LiteXModule):
                     NextValue(row_idx,  row_idx + 1),
                     NextValue(cur_oh,   next_oh),
                     NextValue(cur_ow,   next_ow),
+                    NextValue(oh_sh_r,  next_oh_sh),
+                    NextValue(ow_sw_r,  next_ow_sw),
                     NextState("IM2COL_COORD"),
                 ).Else(
                     NextValue(beat_idx, beat_idx + 1),
@@ -684,6 +763,8 @@ class Spatial2DUnit(LiteXModule):
                     NextValue(row_idx, 0),
                     NextValue(cur_oh,  self.oh_start_cfg),
                     NextValue(cur_ow,  self.ow_start_cfg),
+                    NextValue(oh_sh_r, oh_start_sh_r),
+                    NextValue(ow_sw_r, ow_start_sw_r),
                     NextState("RED_COORD"),
                 ).Else(
                     NextValue(beat_idx, beat_idx + 1),
@@ -707,12 +788,12 @@ class Spatial2DUnit(LiteXModule):
             If(self.dma_err,
                 NextState("IDLE"),
             ).Else(
-                If(is_avgp_op & excl_pad,
+                If(is_avgp_r & excl_pad_r,
                     Case(row_idx[:m_bits], vcnt_inc_cases),
                 ),
                 If(~in_bounds,
                     *[
-                        NextValue(pix_act_regs[i], Mux(is_maxp_op, msb_flip_mask, zp_word_s8))
+                        NextValue(pix_act_regs[i], Mux(is_maxp_r, msb_flip_mask, zp_word_s8))
                         for i in range(tn_words)
                     ],
                     NextValue(ng_idx, 0),
@@ -775,7 +856,7 @@ class Spatial2DUnit(LiteXModule):
 
         fsm.act("RED_ACCUM",
             self.acc_valid.eq(1),
-            self.acc_init.eq(Mux(is_maxp_op, first_tap, self.accum_init & first_tap)),
+            self.acc_init.eq(Mux(is_maxp_r, first_tap, self.accum_init & first_tap)),
             self.acc_m.eq(row_idx[:m_bits]),
             self.acc_ng.eq(ng_idx),
             If(self.dma_err,
@@ -785,6 +866,8 @@ class Spatial2DUnit(LiteXModule):
                 NextValue(row_idx, row_idx + 1),
                 NextValue(cur_oh,  next_oh),
                 NextValue(cur_ow,  next_ow),
+                NextValue(oh_sh_r, next_oh_sh),
+                NextValue(ow_sw_r, next_ow_sw),
                 NextState("RED_COORD"),
             ).Else(
                 NextValue(ng_idx, ng_idx + 1),
@@ -795,10 +878,11 @@ class Spatial2DUnit(LiteXModule):
         fsm.act("RED_NEXT_TAP",
             If(self.dma_err,
                 NextState("IDLE"),
-            ).Elif((kw_idx + 1) >= eff_kw,
-                NextValue(kw_idx, 0),
-                If((kh_idx + 1) >= eff_kh,
-                    If(is_avgp_op & excl_pad,
+            ).Elif((kw_idx + 1) >= eff_kw_r,
+                NextValue(kw_idx,    0),
+                NextValue(kw_term_r, -pad_l_r_s24),
+                If((kh_idx + 1) >= eff_kh_r,
+                    If(is_avgp_r & excl_pad_r,
                         NextValue(row_idx, 0),
                         NextState("EXCL_CHECK_ROW"),
                     ).Else(
@@ -807,27 +891,33 @@ class Spatial2DUnit(LiteXModule):
                     ),
                 ).Else(
                     NextValue(kh_idx,       kh_idx + 1),
+                    NextValue(kh_term_r,    kh_term_r + dh_r_s24),
                     NextValue(tap_w_addr_r, tap_w_addr_r + tn),
                     NextValue(first_tap,    0),
-                    If(is_dw_op,
+                    If(is_dw_r,
                         NextState("RED_ISSUE_W"),
                     ).Else(
                         NextValue(row_idx, 0),
                         NextValue(cur_oh,  self.oh_start_cfg),
                         NextValue(cur_ow,  self.ow_start_cfg),
+                        NextValue(oh_sh_r, oh_start_sh_r),
+                        NextValue(ow_sw_r, ow_start_sw_r),
                         NextState("RED_COORD"),
                     ),
                 ),
             ).Else(
                 NextValue(kw_idx,       kw_idx + 1),
+                NextValue(kw_term_r,    kw_term_r + dw_r_s24),
                 NextValue(tap_w_addr_r, tap_w_addr_r + tn),
                 NextValue(first_tap,    0),
-                If(is_dw_op,
+                If(is_dw_r,
                     NextState("RED_ISSUE_W"),
                 ).Else(
                     NextValue(row_idx, 0),
                     NextValue(cur_oh,  self.oh_start_cfg),
                     NextValue(cur_ow,  self.ow_start_cfg),
+                    NextValue(oh_sh_r, oh_start_sh_r),
+                    NextValue(ow_sw_r, ow_start_sw_r),
                     NextState("RED_COORD"),
                 ),
             ),
@@ -848,9 +938,9 @@ class Spatial2DUnit(LiteXModule):
             eff_den_u16.eq(Mux(cur_vcnt == 0, Constant(1, 16), cur_vcnt)),
             in_zp_val9.eq(
                 Mux(
-                    self.in_is_u8,
-                    Cat(in_zp_raw, Constant(0, 1)),
-                    Cat(in_zp_s8, in_zp_s8[7]),
+                    in_is_u8_r,
+                    Cat(in_zp_raw_r, Constant(0, 1)),
+                    Cat(in_zp_s8_r, in_zp_s8_r[7]),
                 )
             ),
             excl_diff_s64.eq(Cat(excl_diff_r, Replicate(excl_diff_r[31], 32))),
@@ -896,6 +986,7 @@ class Spatial2DUnit(LiteXModule):
             ).Else(
                 NextValue(ng_idx,       0),
                 NextValue(div_lane_idx, 0),
+                NextValue(div_den_u32,  eff_den_u16),
                 NextState("EXCL_PREP_0"),
             ),
         )
@@ -907,9 +998,8 @@ class Spatial2DUnit(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 NextValue(excl_old_r,   div_cur_old),
-                NextValue(excl_vcnt_zp, eff_den_s17 * in_zp_val9),
+                NextValue(excl_vcnt_zp, Cat(div_den_u32[0:16], Constant(0, 1)) * in_zp_val9),
                 NextValue(excl_den_zp,  denom_s21 * in_zp_val9),
-                NextValue(div_den_u32,  eff_den_u16),
                 NextState("EXCL_PREP_1"),
             ),
         )

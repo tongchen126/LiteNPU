@@ -117,7 +117,11 @@ class SIMDPEArray(LiteXModule):
                         a_nd = level_nodes[idx]
                         b_nd = level_nodes[idx + 1]
                         out_w = min(32, max(len(a_nd), len(b_nd)) + 1)
-                        pair_sum = Signal((out_w, True), name=f"tree_l{l}_v{lvl}_i{idx // 2}")
+                        pair_sum = Signal(
+                            (out_w, True),
+                            name=f"tree_l{l}_v{lvl}_i{idx // 2}",
+                            attr={("use_dsp", "no")},
+                        )
                         self.comb += pair_sum.eq(a_nd + b_nd)
                         next_nodes.append(pair_sum)
                     else:

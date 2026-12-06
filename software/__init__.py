@@ -19,10 +19,10 @@ _FIRMWARE_DIR = os.path.join(_SOFTWARE_DIR, "firmware")
 
 _CORE_SOURCES = (
     "litexnn_runtime.c",
-    "litexnn_hw_dispatch.c",
     "litexnn_ops_cpu.c",
     "litexnn_loader.c",
     "litexnn_scheduler.c",
+    "litexnn_hw_dispatch.c",
 )
 
 

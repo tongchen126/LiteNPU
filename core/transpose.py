@@ -164,17 +164,21 @@ class TileTransposeUnit(LiteXModule):
         else:
             self.comb += self.tr_cfg_ok.eq(0)
 
-        # Zero-point & MSB-flip helpers.
+        # Zero-point & MSB-flip helpers (latched in `IDLE` to isolate CSR fanout).
         msb_flip_mask = Constant(int.from_bytes(b"\x80" * dma_bytes, "little"), dw)
         zb_raw        = Signal(8)
         zb_s8_b       = Signal(8)
         tr_fill_b     = Signal(8)
+        mod_flag_lat  = Signal(reset_less=True)
+        w_is_u8_lat   = Signal(reset_less=True)
+        zb_s8_lat     = Signal(8, reset_less=True)
+        tr_fill_lat   = Signal(8, reset_less=True)
         rd_word_w_s8  = Signal(dw)
         self.comb += [
             zb_raw.eq(self.pad_zp_cfg[8:16]),
             zb_s8_b.eq(Mux(self.w_is_u8, zb_raw ^ 0x80, zb_raw)),
             tr_fill_b.eq(self.pad_zp_cfg[0:8]),
-            rd_word_w_s8.eq(Mux(self.w_is_u8, self.rd_data_data ^ msb_flip_mask, self.rd_data_data)),
+            rd_word_w_s8.eq(Mux(w_is_u8_lat, self.rd_data_data ^ msb_flip_mask, self.rd_data_data)),
         ]
 
         # Diagonal-Banked Distributed LUTRAM Crossbar (`dim` x `Memory(8, dim)`) -------------------
@@ -246,7 +250,7 @@ class TileTransposeUnit(LiteXModule):
         beat_bytes    = [in_beat_cur[8 * j : 8 * (j + 1)] for j in range(dma_bytes)]
 
         self.comb += [
-            fill_byte_cur.eq(Mux(is_bmm_mode, zb_s8_b, tr_fill_b)),
+            fill_byte_cur.eq(Mux(is_bmm_mode, zb_s8_lat, tr_fill_lat)),
             in_beat_cur.eq(Mux(is_bmm_mode, rd_word_w_s8, self.rd_data_data)),
             row_col_lim.eq(Mux(mat_col_wr_en, eff_k_lat, eff_n_lat)),
         ]
@@ -357,14 +361,22 @@ class TileTransposeUnit(LiteXModule):
 
         fsm.act("IDLE",
             If(self.bmm_start,
-                NextValue(is_bmm_mode, 1),
-                NextValue(eff_n_lat,   start_effn),
-                NextValue(eff_k_lat,   cur_eff_k),
-                NextValue(k_base_lat,  k_base_off),
-                NextValue(clr_idx,     0),
+                NextValue(is_bmm_mode,  1),
+                NextValue(mod_flag_lat, self.modifier_flag),
+                NextValue(w_is_u8_lat,  self.w_is_u8),
+                NextValue(zb_s8_lat,    zb_s8_b),
+                NextValue(tr_fill_lat,  tr_fill_b),
+                NextValue(eff_n_lat,    start_effn),
+                NextValue(eff_k_lat,    cur_eff_k),
+                NextValue(k_base_lat,   k_base_off),
+                NextValue(clr_idx,      0),
                 NextState("CLEAR_MAT"),
             ).Elif(self.tr_start & (1 if tr_supported else 0),
                 NextValue(is_bmm_mode,  0),
+                NextValue(mod_flag_lat, 0),
+                NextValue(w_is_u8_lat,  self.w_is_u8),
+                NextValue(zb_s8_lat,    zb_s8_b),
+                NextValue(tr_fill_lat,  tr_fill_b),
                 NextValue(eff_m_lat,    self.eff_m),
                 NextValue(eff_n_lat,    start_effn),
                 NextValue(wr_valid_reg, 0),
@@ -384,7 +396,7 @@ class TileTransposeUnit(LiteXModule):
                     NextValue(
                         bmm_rd_base_r,
                         Mux(
-                            self.modifier_flag,
+                            mod_flag_lat,
                             self.in2_base + k_base_lat,
                             self.in2_base + bmm_base_prod,
                         ),
@@ -411,11 +423,11 @@ class TileTransposeUnit(LiteXModule):
         bmm_rd_rows  = Signal(16)
         bmm_rd_words = Signal(max(1, bits_for(max(tn_words, tk_words))))
         self.comb += [
-            bmm_rd_bytes.eq(Mux(self.modifier_flag, Constant(tk, 32), Constant(tn, 32))),
-            bmm_rd_rows.eq(Mux(self.modifier_flag, eff_n_lat, eff_k_lat)),
+            bmm_rd_bytes.eq(Mux(mod_flag_lat, Constant(tk, 32), Constant(tn, 32))),
+            bmm_rd_rows.eq(Mux(mod_flag_lat, eff_n_lat, eff_k_lat)),
             bmm_rd_words.eq(
                 Mux(
-                    self.modifier_flag,
+                    mod_flag_lat,
                     Constant(tk_words, bmm_rd_words.nbits),
                     Constant(tn_words, bmm_rd_words.nbits),
                 )
@@ -443,7 +455,7 @@ class TileTransposeUnit(LiteXModule):
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(self.rd_data_valid,
-                If(self.modifier_flag,
+                If(mod_flag_lat,
                     mat_col_wr_en.eq(1),
                 ).Else(
                     mat_row_wr_en.eq(1),

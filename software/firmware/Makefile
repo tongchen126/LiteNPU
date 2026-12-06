@@ -32,10 +32,10 @@ CFLAGS += -std=gnu11 -I$(LITEXNN_INC) -I$(LITEXNN_SRC) -I$(FW_DIR) -O2 -Wall -We
 OBJ_NAMES = \
 	crt0.o \
 	litexnn_runtime.o \
-	litexnn_hw_dispatch.o \
 	litexnn_ops_cpu.o \
 	litexnn_loader.o \
 	litexnn_scheduler.o \
+	litexnn_hw_dispatch.o \
 	litexnn_hal_litex.o \
 	main.o
 

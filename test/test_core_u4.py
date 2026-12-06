@@ -20,6 +20,8 @@ from migen.fhdl import verilog
 from litexnn.common import (
     ChannelEpilogue,
     DType,
+    HWFeature,
+    HWOpMode,
     HardwareConfig,
     quantize_multiplier,
     requantize_int32,
@@ -633,6 +635,197 @@ class TestCoreU4(unittest.TestCase):
             self.assertEqual((yield dut.status.fields.done), 0)
 
         run_simulation(dut, tb())
+
+    def test_sync_bram_fused_lut_reuse_and_first_last_beat_stalls(self):
+        """Verify synchronous Block RAM `+1` beat alignment on `FUSED_LUT`, `REUSE_LUT`, `LUT_ACT` & odd `m_valid`."""
+        cfg = HardwareConfig(
+            tile_m=8, tile_n=8, tile_k=8, simd_k=4, lanes_n=4, dma_bus_width=64, features=HWFeature.CNN
+        )
+        rng = np.random.default_rng(20261206)
+        tm, tn = cfg.tile_m, cfg.tile_n
+        k_len  = 24  # 3 K-tiles -> tests Ping-Pong bank wrap + first/last beat boundaries
+
+        in_stride  = k_len + 16
+        out_stride = tn + 16
+
+        x_full  = rng.integers(0, 256, size=(tm + 1, in_stride), dtype=np.uint8)
+        w_mat   = rng.integers(0, 256, size=(tn, k_len), dtype=np.uint8)
+        w_zp    = rng.integers(-64, 64, size=(tn,), dtype=np.int8)
+        b_i32   = rng.integers(-8_000, 8_000, size=(tn,), dtype=np.int32)
+        zp_x_u8 = 113
+        zp_y_u8 = 90
+        lut_a   = np.array([((i * 73 + 19) ^ 0xA5) & 0xFF for i in range(256)], dtype=np.uint8)
+        lut_b   = np.array([((255 - i) ^ 0x3C) & 0xFF for i in range(256)], dtype=np.uint8)
+
+        x_s8     = (x_full[:tm, :k_len].astype(np.int32) ^ 0x80) - 256 * (((x_full[:tm, :k_len].astype(np.int32) ^ 0x80) >= 128))
+        w_s8     = (w_mat.astype(np.int32) ^ 0x80) - 256 * (((w_mat.astype(np.int32) ^ 0x80) >= 128))
+        zp_x_s8  = int(np.int8(np.uint8(zp_x_u8 ^ 0x80)))
+        zp_y_s8  = int(np.int8(np.uint8(zp_y_u8 ^ 0x80)))
+        eff_bias = b_i32 - zp_x_s8 * (w_s8 - w_zp[:, None].astype(np.int32)).sum(axis=1)
+        mult_i32, rshift_u8 = quantize_multiplier(rng.uniform(0.001, 0.02, size=(tn,)))
+
+        raw_dot = x_s8 @ w_s8.T - x_s8.sum(axis=1, keepdims=True) * w_zp[None, :].astype(np.int32)
+        q_pre_s8 = requantize_int32(
+            raw_dot,
+            eff_bias[None, :],
+            mult_i32[None, :],
+            rshift_u8[None, :],
+            zp_out=zp_y_s8,
+            clamp_min=-128,
+            clamp_max=127,
+        )
+        q_pre_u8 = (q_pre_s8.view(np.uint8) ^ 0x80).astype(np.uint8)
+        y_lut_a  = lut_a[q_pre_u8]
+        y_lut_b  = lut_b[q_pre_u8]
+
+        mem_bytes   = bytearray(65536)
+        in_base     = 0x0400
+        weight_base = 0x1000
+        epi_base    = 0x2000
+        lut_a_base  = 0x2400
+        lut_b_base  = 0x2500
+        out_slot0   = 0x3000
+        out_slot1   = 0x3400
+        out_slot2   = 0x3800
+
+        mem_bytes[in_base : in_base + x_full.nbytes] = x_full.tobytes()
+        w_u8_packed = pack_tile_weights(w_mat.view(np.int8), cfg.simd_k)
+        mem_bytes[weight_base : weight_base + len(w_u8_packed)] = w_u8_packed
+        epi_chunks = [
+            ChannelEpilogue(int(b), int(m), int(r), int(z)).pack()
+            for b, m, r, z in zip(eff_bias, mult_i32, rshift_u8, w_zp)
+        ]
+        epi_raw = b"".join(epi_chunks)
+        mem_bytes[epi_base : epi_base + len(epi_raw)] = epi_raw
+        mem_bytes[lut_a_base : lut_a_base + 256] = lut_a.tobytes()
+        mem_bytes[lut_b_base : lut_b_base + 256] = lut_b.tobytes()
+
+        sentinel = np.full((tm + 1, out_stride), 0xEE, dtype=np.uint8)
+        for ob in (out_slot0, out_slot1, out_slot2):
+            mem_bytes[ob : ob + sentinel.nbytes] = sentinel.tobytes()
+
+        dut = TileEngine(cfg)
+        responder = make_stream_dma_responder(dut, mem_bytes, seed=515, stall_prob=0.45)
+
+        def _kick_and_wait():
+            yield dut.ctrl.fields.start.eq(1)
+            yield
+            yield dut.ctrl.fields.start.eq(0)
+            yield
+            for _ in range(25000):
+                if (yield dut.status.fields.done) and not (yield dut.status.fields.busy):
+                    break
+                yield
+            self.assertEqual((yield dut.status.fields.done), 1)
+            self.assertEqual((yield dut.status.fields.dma_err), 0)
+            self.assertEqual((yield dut.status.fields.cfg_err), 0)
+
+        def tb():
+            yield dut.in_base.storage.eq(in_base)
+            yield dut.weight_base.storage.eq(weight_base)
+            yield dut.epi_base.storage.eq(epi_base)
+            yield dut.in_row_stride.storage.eq(in_stride)
+            yield dut.out_row_stride.storage.eq(out_stride)
+            yield dut.k_len.storage.eq(k_len)
+            yield dut.quant_cfg.fields.out_zp.eq(zp_y_u8)
+            yield dut.quant_cfg.fields.clamp_min.eq(0)
+            yield dut.quant_cfg.fields.clamp_max.eq(255)
+            yield dut.pad_zp_cfg.storage.eq(zp_x_u8)
+
+            # Pass 1: odd `m_valid = 5` GEMM (`UINT8` + `asym_w_zp` + `FUSED_LUT` loading `lut_a`).
+            yield dut.flags.fields.op_mode.eq(int(HWOpMode.GEMM))
+            yield dut.flags.fields.accum_init.eq(1)
+            yield dut.flags.fields.accum_out.eq(1)
+            yield dut.flags.fields.per_channel.eq(1)
+            yield dut.flags.fields.in_dtype.eq(int(DType.UINT8))
+            yield dut.flags.fields.w_dtype.eq(int(DType.UINT8))
+            yield dut.flags.fields.out_dtype.eq(int(DType.UINT8))
+            yield dut.flags.fields.fused_lut.eq(1)
+            yield dut.flags.fields.asym_w_zp.eq(1)
+            yield dut.flags.fields.m_valid.eq(5)
+            yield dut.in2_stride.storage.eq(lut_a_base)
+            yield dut.window_cfg.storage.eq(0)
+            yield dut.out_base.storage.eq(out_slot0)
+            yield
+            yield from _kick_and_wait()
+
+            # Pass 2: `m_valid = 1` with `REUSE_LUT` bit (`window_cfg[31]=1`) while pointing `in2_stride`
+            # at `lut_b_base` -> must reuse cached `lut_a` without reloading `lut_b`!
+            yield dut.flags.fields.m_valid.eq(1)
+            yield dut.in2_stride.storage.eq(lut_b_base)
+            yield dut.window_cfg.storage.eq(1 << 31)
+            yield dut.out_base.storage.eq(out_slot1)
+            yield
+            yield from _kick_and_wait()
+
+            # Pass 3: standalone `LUT_ACT` (`m_valid = 3`, `REUSE_LUT = 0`) loading `lut_b` on `x_full[:3, :16]`.
+            yield dut.flags.fields.op_mode.eq(int(HWOpMode.LUT_ACT))
+            yield dut.flags.fields.fused_lut.eq(0)
+            yield dut.flags.fields.asym_w_zp.eq(0)
+            yield dut.flags.fields.m_valid.eq(3)
+            yield dut.k_len.storage.eq(16)
+            yield dut.spatial_cfg.storage.eq(0)
+            yield dut.in2_stride.storage.eq(lut_b_base)
+            yield dut.window_cfg.storage.eq(0)
+            yield dut.out_base.storage.eq(out_slot2)
+            yield
+            yield from _kick_and_wait()
+
+        run_simulation(dut, [tb(), responder()])
+
+        out0 = np.frombuffer(bytes(mem_bytes[out_slot0 : out_slot0 + sentinel.nbytes]), dtype=np.uint8).reshape(tm + 1, out_stride)
+        out1 = np.frombuffer(bytes(mem_bytes[out_slot1 : out_slot1 + sentinel.nbytes]), dtype=np.uint8).reshape(tm + 1, out_stride)
+        out2 = np.frombuffer(bytes(mem_bytes[out_slot2 : out_slot2 + sentinel.nbytes]), dtype=np.uint8).reshape(tm + 1, out_stride)
+
+        np.testing.assert_array_equal(out0[:5, :tn], y_lut_a[:5, :])
+        self.assertTrue(np.all(out0[5:, :] == 0xEE))
+        self.assertTrue(np.all(out0[:5, tn:] == 0xEE))
+
+        np.testing.assert_array_equal(out1[:1, :tn], y_lut_a[:1, :])
+        self.assertTrue(np.all(out1[1:, :] == 0xEE))
+
+        np.testing.assert_array_equal(out2[:3, :16], lut_b[x_full[:3, :16]])
+        self.assertTrue(np.all(out2[3:, :] == 0xEE))
+
+    def test_sync_bram_memory_port_audit(self):
+        """Verify all migrated table/tile/sub-engine memories use `async_read=False` and `<= 2` ports."""
+        eng  = TileEngine(HardwareConfig(features=HWFeature.FULL))
+        frag = eng.get_fragment()
+
+        bram_prefixes = (
+            "epi_bm_",
+            "epi_sz_",
+            "lut_mem_",
+            "act_tile_mem_",
+            "w_tile_bank",
+            "dma_rsz_pix_mem",
+            "norm_row_mem",
+            "norm_beta_mem",
+            "norm_gamma_mem",
+        )
+        mems = [s for s in frag.specials if isinstance(s, Memory)]
+        matched_prefixes = set()
+        for mem in mems:
+            name = mem.name_override
+            self.assertLessEqual(
+                len(mem.ports),
+                2,
+                f"Memory `{name}` has {len(mem.ports)} ports (>2 prevents BRAM/RAM32M packing)",
+            )
+            for pfx in bram_prefixes:
+                if name.startswith(pfx):
+                    matched_prefixes.add(pfx)
+                    self.assertGreaterEqual(
+                        mem.width * mem.depth,
+                        1024,
+                        f"Memory `{name}` ({mem.depth}x{mem.width}) < 1024 bits (below BRAM threshold)",
+                    )
+                    for port in mem.ports:
+                        self.assertFalse(
+                            port.async_read,
+                            f"Memory `{name}` still has `async_read=True` port",
+                        )
+        self.assertEqual(matched_prefixes, set(bram_prefixes))
 
     def test_vivado_xsim_requant_epilogue_and_pe_cosim(self):
         vivado_bin = "/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/bin"

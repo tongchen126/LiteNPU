@@ -4,7 +4,10 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""On-chip table, Ping-Pong tile buffer, and output stream word-packer wrappers (Unit U4)."""
+"""On-chip synchronous Block RAM table/tile buffers and output stream word-packer (Unit U4)."""
+
+from functools import reduce
+from operator import or_
 
 from migen import *
 
@@ -20,11 +23,14 @@ from litexnn.common import (
 # 1. Banked Per-Channel Epilogue Parameter Table Buffer --------------------------------------------
 
 class EpilogueParamBuffer(LiteXModule):
-    """Banked per-channel `(bias, mult, shift, wzp)` table memories, loader unpacker & drain muxes.
+    """Banked per-channel `(bias, mult, shift, wzp)` synchronous Block RAM table & loader unpacker.
 
-    Encapsulates `drain_lanes` banks of `epi_bias_b*`, `epi_mult_b*`, `epi_shift_b*`, and optional
-    `epi_wzp_b*` memories, plus scalar `ch0_*` / `ch1_*` broadcast registers (`GEMM`, `BMM_DYN`,
-    `SPATIAL2D`, `ELEMWISE_ADD/MUL`) and optional depthwise `dw_wzp_arr` registers.
+    Uses vendor-agnostic synchronous `Memory(..., async_read=False, mode=READ_FIRST)` banks sized
+    above the synthesis Block RAM inference threshold (`>= 1024` bits per RAM):
+      - `epi_bm_b*`: `drain_lanes` x `Memory(64, max(16, n_vecs))` (`we_granularity=32`) storing
+        packed `{mult_i32, bias_i32}` per lane (`1` `RAMB36` / `M20K` per lane, `0` LUTRAM).
+      - `epi_sz_p*`: `ceil(drain_lanes / 2)` x `Memory(32, max(32, n_vecs))` (`we_granularity=16`)
+        storing packed `{wzp_i8, shift_u8}` pairs (`1` `RAMB18` per 2 lanes, `0` LUTRAM).
     """
     def __init__(
         self,
@@ -41,8 +47,8 @@ class EpilogueParamBuffer(LiteXModule):
         n_vecs    = tn // drain_lanes
         nvec_bits = max(1, bits_for(n_vecs - 1))
 
-        epi_bank_depth  = max(2, n_vecs)
-        epi_addr_bits   = max(1, bits_for(epi_bank_depth - 1))
+        bm_bank_depth   = max(16, n_vecs)
+        bm_addr_bits    = max(1, bits_for(bm_bank_depth - 1))
         epi_lane_bits   = max(1, bits_for(max(1, drain_lanes - 1)))
         u32_per_beat    = dw // 32
         epi_read_bytes  = align_up(12 * tn, dma_bytes)
@@ -76,7 +82,8 @@ class EpilogueParamBuffer(LiteXModule):
         self.ch1_mult  = Signal((32, True), reset_less=True)
         self.ch1_shift = Signal(8,          reset_less=True)
 
-        # Drain readout inputs & per-lane outputs.
+        # Drain synchronous readout inputs (`Cycle T`) & per-lane outputs (`Cycle T+1`).
+        self.rd_en       = Signal(reset=1)
         self.rd_n_vec    = Signal(nvec_bits)
         self.per_channel = Signal()
         self.pool_bypass = Signal()
@@ -89,47 +96,54 @@ class EpilogueParamBuffer(LiteXModule):
 
         # # #
 
-        epi_bias_wrs  = []
-        epi_mult_wrs  = []
-        epi_shift_wrs = []
-        epi_wzp_wrs   = []
-        epi_bias_rds  = []
-        epi_mult_rds  = []
-        epi_shift_rds = []
-        epi_wzp_rds   = []
+        # Check whether paired `(2*p, 2*p+1)` lanes always share the same `row` on `fld == 2` beats.
+        pair_sz_ok = (drain_lanes % 2) == 0
+        if pair_sz_ok and epi_fast_unpack:
+            for b_idx in range(epi_total_beats):
+                pair_rows = {}
+                for j in range(u32_per_beat):
+                    w_idx = b_idx * u32_per_beat + j
+                    ch    = w_idx // 3
+                    fld   = w_idx % 3
+                    if ch >= tn or fld != 2:
+                        continue
+                    pair_idx = (ch % drain_lanes) // 2
+                    row      = ch // drain_lanes
+                    if pair_idx in pair_rows and pair_rows[pair_idx] != row:
+                        pair_sz_ok = False
+                if not pair_sz_ok:
+                    break
 
+        bm_wrs = []
+        bm_rds = []
         for d in range(drain_lanes):
-            b_mem = Memory(32, epi_bank_depth, name=f"epi_bias_b{d}")
-            m_mem = Memory(32, epi_bank_depth, name=f"epi_mult_b{d}")
-            s_mem = Memory(8,  epi_bank_depth, name=f"epi_shift_b{d}")
+            bm_mem = Memory(64, bm_bank_depth, name=f"epi_bm_b{d}")
+            bm_wr  = bm_mem.get_port(write_capable=True, we_granularity=32, mode=READ_FIRST)
+            bm_rd  = bm_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+            self.specials += bm_mem, bm_wr, bm_rd
+            bm_wrs.append(bm_wr)
+            bm_rds.append(bm_rd)
 
-            b_wr = b_mem.get_port(write_capable=True)
-            m_wr = m_mem.get_port(write_capable=True)
-            s_wr = s_mem.get_port(write_capable=True)
-
-            b_rd = b_mem.get_port(async_read=True)
-            m_rd = m_mem.get_port(async_read=True)
-            s_rd = s_mem.get_port(async_read=True)
-
-            self.specials += (
-                b_mem, b_wr, b_rd,
-                m_mem, m_wr, m_rd,
-                s_mem, s_wr, s_rd,
-            )
-            epi_bias_wrs.append(b_wr)
-            epi_mult_wrs.append(m_wr)
-            epi_shift_wrs.append(s_wr)
-            epi_bias_rds.append(b_rd)
-            epi_mult_rds.append(m_rd)
-            epi_shift_rds.append(s_rd)
-
-            if has_wzp:
-                z_mem = Memory(8, epi_bank_depth, name=f"epi_wzp_b{d}")
-                z_wr  = z_mem.get_port(write_capable=True)
-                z_rd  = z_mem.get_port(async_read=True)
-                self.specials += z_mem, z_wr, z_rd
-                epi_wzp_wrs.append(z_wr)
-                epi_wzp_rds.append(z_rd)
+        sz_wrs       = []
+        sz_rds       = []
+        sz_bank_dep  = max(32, n_vecs) if pair_sz_ok else max(64, n_vecs)
+        sz_addr_bits = max(1, bits_for(sz_bank_dep - 1))
+        if pair_sz_ok:
+            for p in range(drain_lanes // 2):
+                sz_mem = Memory(32, sz_bank_dep, name=f"epi_sz_p{p}")
+                sz_wr  = sz_mem.get_port(write_capable=True, we_granularity=16, mode=READ_FIRST)
+                sz_rd  = sz_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+                self.specials += sz_mem, sz_wr, sz_rd
+                sz_wrs.append(sz_wr)
+                sz_rds.append(sz_rd)
+        else:
+            for d in range(drain_lanes):
+                sz_mem = Memory(16, sz_bank_dep, name=f"epi_sz_b{d}")
+                sz_wr  = sz_mem.get_port(write_capable=True, mode=READ_FIRST)
+                sz_rd  = sz_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+                self.specials += sz_mem, sz_wr, sz_rd
+                sz_wrs.append(sz_wr)
+                sz_rds.append(sz_rd)
 
         dw_wzp_arr = [Signal(8, name=f"dw_wzp_c{c}", reset_less=True) for c in range(tn)] if has_spatial2d else []
         if has_spatial2d:
@@ -155,12 +169,12 @@ class EpilogueParamBuffer(LiteXModule):
             epi_cmd_beats.eq(epi_beats_expr),
         ]
 
-        # Write-Side Unpacker (`epi_fast_unpack` vs Multi-Cycle Fallback).
+        # Write-Side Unpacker (`epi_fast_unpack` with zero-default-free `dat_w` routing).
         if epi_fast_unpack:
-            epi_beat_comb_cases = {}
-            epi_fast_ch0_cases  = {}
+            bank_fld_hits     = {(d, fld): [] for d in range(drain_lanes) for fld in range(3)}
+            epi_fast_ch0_cases = {}
+
             for b_idx in range(epi_total_beats):
-                comb_stmts = []
                 sync_stmts = []
                 seen_ports = set()
                 for j in range(u32_per_beat):
@@ -173,39 +187,20 @@ class EpilogueParamBuffer(LiteXModule):
                     row  = ch // drain_lanes
                     assert (fld, bank) not in seen_ports
                     seen_ports.add((fld, bank))
+                    bank_fld_hits[(bank, fld)].append((b_idx, row, j))
+
                     w32 = self.rd_data_bits[32 * j : 32 * (j + 1)]
                     if fld == 0:
-                        comb_stmts += [
-                            epi_bias_wrs[bank].adr.eq(row),
-                            epi_bias_wrs[bank].dat_w.eq(w32),
-                            epi_bias_wrs[bank].we.eq(self.load_step),
-                        ]
                         if ch == 0:
                             sync_stmts.append(self.ch0_bias.eq(w32))
                         elif ch == 1 and has_pointwise:
                             sync_stmts.append(self.ch1_bias.eq(w32))
                     elif fld == 1:
-                        comb_stmts += [
-                            epi_mult_wrs[bank].adr.eq(row),
-                            epi_mult_wrs[bank].dat_w.eq(w32),
-                            epi_mult_wrs[bank].we.eq(self.load_step),
-                        ]
                         if ch == 0:
                             sync_stmts.append(self.ch0_mult.eq(w32))
                         elif ch == 1 and has_pointwise:
                             sync_stmts.append(self.ch1_mult.eq(w32))
                     else:
-                        comb_stmts += [
-                            epi_shift_wrs[bank].adr.eq(row),
-                            epi_shift_wrs[bank].dat_w.eq(w32[0:8]),
-                            epi_shift_wrs[bank].we.eq(self.load_step),
-                        ]
-                        if has_wzp:
-                            comb_stmts += [
-                                epi_wzp_wrs[bank].adr.eq(row),
-                                epi_wzp_wrs[bank].dat_w.eq(w32[8:16]),
-                                epi_wzp_wrs[bank].we.eq(self.load_step),
-                            ]
                         if ch == 0:
                             sync_stmts.append(self.ch0_shift.eq(w32[0:8]))
                             if has_wzp or has_spatial2d:
@@ -214,13 +209,88 @@ class EpilogueParamBuffer(LiteXModule):
                             sync_stmts.append(self.ch1_shift.eq(w32[0:8]))
                         if has_spatial2d:
                             sync_stmts.append(dw_wzp_arr[ch].eq(w32[8:16]))
-                if comb_stmts:
-                    epi_beat_comb_cases[b_idx] = comb_stmts
                 if sync_stmts:
                     epi_fast_ch0_cases[b_idx] = sync_stmts
 
+            def _drive_word_from_hits(sig32: Signal, hits: list[tuple[int, int, int]]) -> None:
+                if not hits:
+                    self.comb += sig32.eq(0)
+                    return
+                js = sorted({j for _, _, j in hits})
+                if len(js) == 1:
+                    j0 = js[0]
+                    self.comb += sig32.eq(self.rd_data_bits[32 * j0 : 32 * (j0 + 1)])
+                else:
+                    j_def = hits[0][2]
+                    cases = {
+                        b: sig32.eq(self.rd_data_bits[32 * j : 32 * (j + 1)])
+                        for b, _, j in hits
+                    }
+                    cases["default"] = sig32.eq(self.rd_data_bits[32 * j_def : 32 * (j_def + 1)])
+                    self.comb += Case(epi_beat_cnt, cases)
+
+            def _drive_row_from_hits(adr_sig: Signal, hits: list[tuple[int, int, int]]) -> None:
+                if not hits:
+                    self.comb += adr_sig.eq(0)
+                    return
+                rows = sorted({r for _, r, _ in hits})
+                if len(rows) == 1:
+                    self.comb += adr_sig.eq(rows[0])
+                else:
+                    r_def = hits[0][1]
+                    cases = {b: adr_sig.eq(r) for b, r, _ in hits}
+                    cases["default"] = adr_sig.eq(r_def)
+                    self.comb += Case(epi_beat_cnt, cases)
+
+            def _beat_match_expr(hits: list[tuple[int, int, int]]):
+                if not hits:
+                    return Constant(0, 1)
+                return reduce(or_, [(epi_beat_cnt == b) for b, _, _ in hits])
+
+            for d in range(drain_lanes):
+                hits_b = bank_fld_hits[(d, 0)]
+                hits_m = bank_fld_hits[(d, 1)]
+                dat_b  = Signal(32, name=f"epi_wdat_b_d{d}")
+                dat_m  = Signal(32, name=f"epi_wdat_m_d{d}")
+                _drive_word_from_hits(dat_b, hits_b)
+                _drive_word_from_hits(dat_m, hits_m)
+                _drive_row_from_hits(bm_wrs[d].adr, hits_b + hits_m)
+                self.comb += [
+                    bm_wrs[d].dat_w.eq(Cat(dat_b, dat_m)),
+                    bm_wrs[d].we[0].eq(self.load_step & _beat_match_expr(hits_b)),
+                    bm_wrs[d].we[1].eq(self.load_step & _beat_match_expr(hits_m)),
+                ]
+
+            if pair_sz_ok:
+                for p in range(drain_lanes // 2):
+                    hits_0 = bank_fld_hits[(2 * p,     2)]
+                    hits_1 = bank_fld_hits[(2 * p + 1, 2)]
+                    w32_s0 = Signal(32, name=f"epi_wdat_sz0_p{p}")
+                    w32_s1 = Signal(32, name=f"epi_wdat_sz1_p{p}")
+                    sz16_0 = Signal(16, name=f"epi_wsz16_0_p{p}")
+                    sz16_1 = Signal(16, name=f"epi_wsz16_1_p{p}")
+                    _drive_word_from_hits(w32_s0, hits_0)
+                    _drive_word_from_hits(w32_s1, hits_1)
+                    _drive_row_from_hits(sz_wrs[p].adr, hits_0 + hits_1)
+                    self.comb += [
+                        sz16_0.eq(w32_s0[0:16] if has_wzp else Cat(w32_s0[0:8], Constant(0, 8))),
+                        sz16_1.eq(w32_s1[0:16] if has_wzp else Cat(w32_s1[0:8], Constant(0, 8))),
+                        sz_wrs[p].dat_w.eq(Cat(sz16_0, sz16_1)),
+                        sz_wrs[p].we[0].eq(self.load_step & _beat_match_expr(hits_0)),
+                        sz_wrs[p].we[1].eq(self.load_step & _beat_match_expr(hits_1)),
+                    ]
+            else:
+                for d in range(drain_lanes):
+                    hits_s = bank_fld_hits[(d, 2)]
+                    w32_s  = Signal(32, name=f"epi_wdat_sz_d{d}")
+                    _drive_word_from_hits(w32_s, hits_s)
+                    _drive_row_from_hits(sz_wrs[d].adr, hits_s)
+                    self.comb += [
+                        sz_wrs[d].dat_w.eq(w32_s[0:16] if has_wzp else Cat(w32_s[0:8], Constant(0, 8))),
+                        sz_wrs[d].we.eq(self.load_step & _beat_match_expr(hits_s)),
+                    ]
+
             self.comb += [
-                Case(epi_beat_cnt, epi_beat_comb_cases),
                 self.rd_data_ready_unit.eq(1),
                 self.load_done.eq(epi_beat_cnt == (epi_cmd_beats - 1)),
             ]
@@ -241,7 +311,7 @@ class EpilogueParamBuffer(LiteXModule):
             epi_beat_done = Signal()
             epi_u32_word  = Signal(32)
             epi_wr_lane   = Signal(epi_lane_bits)
-            epi_wr_row    = Signal(epi_addr_bits)
+            epi_wr_row    = Signal(bm_addr_bits)
 
             epi_u32_cases = {
                 idx: epi_u32_word.eq(self.rd_data_bits[32 * idx : 32 * (idx + 1)])
@@ -261,6 +331,7 @@ class EpilogueParamBuffer(LiteXModule):
             epi_wr_bias_en  = Signal()
             epi_wr_mult_en  = Signal()
             epi_wr_shift_en = Signal()
+            sz16_word       = Signal(16)
 
             self.comb += [
                 Case(epi_sub_idx, epi_u32_cases),
@@ -271,27 +342,32 @@ class EpilogueParamBuffer(LiteXModule):
                 epi_wr_bias_en.eq(self.load_step & (epi_ch_idx < tn) & (epi_field_idx == 0)),
                 epi_wr_mult_en.eq(self.load_step & (epi_ch_idx < tn) & (epi_field_idx == 1)),
                 epi_wr_shift_en.eq(self.load_step & (epi_ch_idx < tn) & (epi_field_idx == 2)),
+                sz16_word.eq(epi_u32_word[0:16] if has_wzp else Cat(epi_u32_word[0:8], Constant(0, 8))),
             ]
 
             for d in range(drain_lanes):
                 lane_hit = Signal()
                 self.comb += [
                     lane_hit.eq(epi_wr_lane == d),
-                    epi_bias_wrs[d].adr.eq(epi_wr_row),
-                    epi_bias_wrs[d].dat_w.eq(epi_u32_word),
-                    epi_bias_wrs[d].we.eq(epi_wr_bias_en & lane_hit),
-                    epi_mult_wrs[d].adr.eq(epi_wr_row),
-                    epi_mult_wrs[d].dat_w.eq(epi_u32_word),
-                    epi_mult_wrs[d].we.eq(epi_wr_mult_en & lane_hit),
-                    epi_shift_wrs[d].adr.eq(epi_wr_row),
-                    epi_shift_wrs[d].dat_w.eq(epi_u32_word[0:8]),
-                    epi_shift_wrs[d].we.eq(epi_wr_shift_en & lane_hit),
+                    bm_wrs[d].adr.eq(epi_wr_row),
+                    bm_wrs[d].dat_w.eq(Cat(epi_u32_word, epi_u32_word)),
+                    bm_wrs[d].we[0].eq(epi_wr_bias_en & lane_hit),
+                    bm_wrs[d].we[1].eq(epi_wr_mult_en & lane_hit),
                 ]
-                if has_wzp:
+            if pair_sz_ok:
+                for p in range(drain_lanes // 2):
                     self.comb += [
-                        epi_wzp_wrs[d].adr.eq(epi_wr_row),
-                        epi_wzp_wrs[d].dat_w.eq(epi_u32_word[8:16]),
-                        epi_wzp_wrs[d].we.eq(epi_wr_shift_en & lane_hit),
+                        sz_wrs[p].adr.eq(epi_wr_row[:sz_addr_bits]),
+                        sz_wrs[p].dat_w.eq(Cat(sz16_word, sz16_word)),
+                        sz_wrs[p].we[0].eq(epi_wr_shift_en & (epi_wr_lane == (2 * p))),
+                        sz_wrs[p].we[1].eq(epi_wr_shift_en & (epi_wr_lane == (2 * p + 1))),
+                    ]
+            else:
+                for d in range(drain_lanes):
+                    self.comb += [
+                        sz_wrs[d].adr.eq(epi_wr_row[:sz_addr_bits]),
+                        sz_wrs[d].dat_w.eq(sz16_word),
+                        sz_wrs[d].we.eq(epi_wr_shift_en & (epi_wr_lane == d)),
                     ]
 
             self.sync += [
@@ -347,27 +423,41 @@ class EpilogueParamBuffer(LiteXModule):
                 ),
             ]
 
-        # Drain-Side Banked Read Wiring.
+        # Drain-Side Synchronous Banked Read Wiring (`Cycle T` addr -> `Cycle T+1` outputs).
+        if pair_sz_ok:
+            for p in range(drain_lanes // 2):
+                self.comb += [
+                    sz_rds[p].adr.eq(self.rd_n_vec),
+                    sz_rds[p].re.eq(self.rd_en),
+                ]
+        else:
+            for d in range(drain_lanes):
+                self.comb += [
+                    sz_rds[d].adr.eq(self.rd_n_vec),
+                    sz_rds[d].re.eq(self.rd_en),
+                ]
+
         for d in range(drain_lanes):
+            sz_slice16 = (
+                sz_rds[d // 2].dat_r[16 * (d % 2) : 16 * ((d % 2) + 1)]
+                if pair_sz_ok else
+                sz_rds[d].dat_r
+            )
             self.comb += [
-                epi_bias_rds[d].adr.eq(self.rd_n_vec[:epi_addr_bits]),
-                epi_mult_rds[d].adr.eq(self.rd_n_vec[:epi_addr_bits]),
-                epi_shift_rds[d].adr.eq(self.rd_n_vec[:epi_addr_bits]),
+                bm_rds[d].adr.eq(self.rd_n_vec),
+                bm_rds[d].re.eq(self.rd_en),
                 self.bias_o[d].eq(
-                    Mux(self.pool_bypass, -self.zp_i16, Mux(self.per_channel, epi_bias_rds[d].dat_r, self.ch0_bias))
+                    Mux(self.pool_bypass, -self.zp_i16, Mux(self.per_channel, bm_rds[d].dat_r[0:32], self.ch0_bias))
                 ),
                 self.mult_o[d].eq(
-                    Mux(self.pool_bypass, Constant(1, (32, True)), Mux(self.per_channel, epi_mult_rds[d].dat_r, self.ch0_mult))
+                    Mux(self.pool_bypass, Constant(1, (32, True)), Mux(self.per_channel, bm_rds[d].dat_r[32:64], self.ch0_mult))
                 ),
                 self.shift_o[d].eq(
-                    Mux(self.pool_bypass, Constant(0, 8), Mux(self.per_channel, epi_shift_rds[d].dat_r, self.ch0_shift))
+                    Mux(self.pool_bypass, Constant(0, 8), Mux(self.per_channel, sz_slice16[0:8], self.ch0_shift))
                 ),
             ]
             if has_wzp:
-                self.comb += [
-                    epi_wzp_rds[d].adr.eq(self.rd_n_vec[:epi_addr_bits]),
-                    self.wzp_o[d].eq(Mux(self.per_channel, epi_wzp_rds[d].dat_r, self.ch0_wzp)),
-                ]
+                self.comb += self.wzp_o[d].eq(Mux(self.per_channel, sz_slice16[8:16], self.ch0_wzp))
             else:
                 self.comb += self.wzp_o[d].eq(0)
 
@@ -375,7 +465,12 @@ class EpilogueParamBuffer(LiteXModule):
 # 2. Shared 256-Byte Programmable Activation LUT Buffer --------------------------------------------
 
 class LutTableBuffer(LiteXModule):
-    """Shared `drain_lanes x 256B` LUT memory array serving both `FUSED_LUT` and standalone `LUT_ACT`."""
+    """Shared `drain_lanes x 256B` synchronous Block RAM LUT serving `FUSED_LUT` and `LUT_ACT`.
+
+    Pairs adjacent read lanes `(2*p, 2*p+1)` onto True-Dual-Port `Memory(8, 256)` instances
+    (`async_read=False, has_re=True, mode=READ_FIRST`) so `8` parallel lookup lanes map cleanly to
+    `4` `RAMB18` (`2.0` `RAMB36`) blocks with `0` LUTRAMs and stall-safe read-enable gating.
+    """
     def __init__(self, dma_bus_width: int, drain_lanes: int):
         dma_bytes       = dma_bus_width // 8
         lut_total_beats = 256 // dma_bytes
@@ -384,6 +479,7 @@ class LutTableBuffer(LiteXModule):
         self.load_reset   = Signal()
         self.load_step    = Signal()
         self.rd_data_bits = Signal(dma_bus_width)
+        self.rd_en        = Signal(reset=1)
 
         self.lut_valid = Signal()
         self.beat_done = Signal()
@@ -392,16 +488,6 @@ class LutTableBuffer(LiteXModule):
         self.rd_dats   = [Signal(8, name=f"lut_rd_dat_d{d}") for d in range(drain_lanes)]
 
         # # #
-
-        lut_wrs = []
-        lut_rds = []
-        for d in range(drain_lanes):
-            l_mem = Memory(8, 256, name=f"lut_mem_b{d}")
-            l_wr  = l_mem.get_port(write_capable=True)
-            l_rd  = l_mem.get_port(async_read=True)
-            self.specials += l_mem, l_wr, l_rd
-            lut_wrs.append(l_wr)
-            lut_rds.append(l_rd)
 
         lut_beat_cnt = Signal(max(1, bits_for(max(1, lut_total_beats - 1))))
         lut_byte_sub = Signal(max(1, bits_for(max(1, dma_bytes - 1))))
@@ -421,14 +507,29 @@ class LutTableBuffer(LiteXModule):
             self.load_done.eq(self.beat_done & (lut_beat_cnt == (lut_total_beats - 1))),
         ]
 
-        for d in range(drain_lanes):
+        n_pairs = (drain_lanes + 1) // 2
+        for p in range(n_pairs):
+            l_mem  = Memory(8, 256, name=f"lut_mem_p{p}")
+            port_a = l_mem.get_port(write_capable=True, async_read=False, has_re=True, mode=READ_FIRST)
+            self.specials += l_mem, port_a
+
+            d0 = 2 * p
             self.comb += [
-                lut_wrs[d].adr.eq(lut_wr_adr),
-                lut_wrs[d].dat_w.eq(lut_wr_byte),
-                lut_wrs[d].we.eq(self.load_step),
-                lut_rds[d].adr.eq(self.rd_adrs[d]),
-                self.rd_dats[d].eq(lut_rds[d].dat_r),
+                port_a.adr.eq(Mux(self.load_step, lut_wr_adr, self.rd_adrs[d0])),
+                port_a.dat_w.eq(lut_wr_byte),
+                port_a.we.eq(self.load_step),
+                port_a.re.eq(self.rd_en & ~self.load_step),
+                self.rd_dats[d0].eq(port_a.dat_r),
             ]
+            d1 = 2 * p + 1
+            if d1 < drain_lanes:
+                port_b = l_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+                self.specials += port_b
+                self.comb += [
+                    port_b.adr.eq(self.rd_adrs[d1]),
+                    port_b.re.eq(self.rd_en & ~self.load_step),
+                    self.rd_dats[d1].eq(port_b.dat_r),
+                ]
 
         self.sync += [
             If(self.clear_valid,
@@ -455,7 +556,7 @@ class LutTableBuffer(LiteXModule):
 # 3. Ping-Pong Activation Sub-Tile Buffer ----------------------------------------------------------
 
 class ActivationPingPongBuffer(LiteXModule):
-    """Double-buffered `[TM, TK]` activation tile memory (`act_tile_mem_p{0,1}`)."""
+    """Double-buffered `[TM, TK]` synchronous Block RAM activation tile (`act_tile_mem_p{0,1}`)."""
     def __init__(
         self,
         cfg:             HardwareConfig,
@@ -470,13 +571,15 @@ class ActivationPingPongBuffer(LiteXModule):
         sk               = cfg.simd_k
         dw               = cfg.dma_bus_width
         dma_bytes        = dw // 8
+        dma_shift        = log2_int(dma_bytes)
         simd_bits        = sk * 8
         k_steps          = tk // sk
         act_row_words    = tk // dma_bytes
         act_total_words  = (tm * tk) // dma_bytes
         act_chunks_pword = dw // simd_bits
-        act_mem_depth    = max(2, act_total_words)
-        act_addr_bits    = max(1, bits_for(act_mem_depth - 1))
+        act_mem_depth    = max(16, act_total_words)
+        act_addr_bits    = max(1, bits_for(max(2, act_total_words) - 1))
+        mem_addr_bits    = max(1, bits_for(act_mem_depth - 1))
         m_bits           = max(1, bits_for(tm - 1))
         ks_bits          = max(1, bits_for(k_steps - 1))
 
@@ -500,14 +603,15 @@ class ActivationPingPongBuffer(LiteXModule):
         self.sp_wr_dat      = Signal(dw)
         self.sp_wr_en       = Signal()
 
-        # Pointwise dual-bank (`src1 -> p0`, `src2 -> p1`) write & read inputs.
+        # Pointwise dual-bank (`src1 -> p0`, `src2 -> p1`) write & synchronous read inputs.
         self.pw_active  = Signal()
         self.pw_wr_buf  = Signal()
         self.pw_wr_adr  = Signal(act_addr_bits)
         self.pw_wr_en   = Signal()
         self.pw_rd_adr  = Signal(act_addr_bits)
+        self.pw_rd_en   = Signal(reset=1)
 
-        # Compute read-side inputs & outputs.
+        # Compute read-side inputs (`Cycle T`) & synchronous outputs (`Cycle T+1`).
         self.cp_buf      = Signal()
         self.comp_m      = Signal(m_bits)
         self.comp_ks     = Signal(ks_bits)
@@ -522,8 +626,8 @@ class ActivationPingPongBuffer(LiteXModule):
         act_rd_ports = []
         for buf in range(2):
             a_mem = Memory(dw, act_mem_depth, name=f"act_tile_mem_p{buf}")
-            a_wr  = a_mem.get_port(write_capable=True)
-            a_rd  = a_mem.get_port(async_read=True)
+            a_wr  = a_mem.get_port(write_capable=True, mode=READ_FIRST)
+            a_rd  = a_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
             self.specials += a_mem, a_wr, a_rd
             act_wr_ports.append(a_wr)
             act_rd_ports.append(a_rd)
@@ -531,9 +635,11 @@ class ActivationPingPongBuffer(LiteXModule):
         total_act_chunks = tm * k_steps
         act_chunk_idx    = Signal(max(1, bits_for(total_act_chunks - 1)))
         gemm_act_rd_adr  = Signal(act_addr_bits)
-        act_rd_adr_0     = Signal(act_addr_bits)
-        act_rd_adr_1     = Signal(act_addr_bits)
+        act_rd_adr       = Signal(mem_addr_bits)
+        act_rd_re        = Signal()
         act_sub_sel      = Signal(max(1, bits_for(max(1, act_chunks_pword - 1))))
+        act_sub_sel_d1   = Signal(max(1, bits_for(max(1, act_chunks_pword - 1))), reset_less=True)
+        cp_buf_d1        = Signal(reset_less=True)
         act_rd_word      = Signal(dw)
 
         act_idx_cases = {
@@ -554,14 +660,20 @@ class ActivationPingPongBuffer(LiteXModule):
         self.comb += [
             act_chunk_idx.eq(self.comp_m * k_steps + self.comp_ks),
             Case(act_chunk_idx, act_idx_cases),
-            act_rd_adr_0.eq(Mux(self.pw_active, self.pw_rd_adr, gemm_act_rd_adr) if has_pointwise else gemm_act_rd_adr),
-            act_rd_adr_1.eq(Mux(self.pw_active, self.pw_rd_adr, gemm_act_rd_adr) if has_pointwise else gemm_act_rd_adr),
-            act_rd_ports[0].adr.eq(act_rd_adr_0),
-            act_rd_ports[1].adr.eq(act_rd_adr_1),
+            act_rd_adr.eq(Mux(self.pw_active, self.pw_rd_adr, gemm_act_rd_adr) if has_pointwise else gemm_act_rd_adr),
+            act_rd_re.eq(Mux(self.pw_active, self.pw_rd_en, Constant(1, 1)) if has_pointwise else Constant(1, 1)),
+            act_rd_ports[0].adr.eq(act_rd_adr),
+            act_rd_ports[0].re.eq(act_rd_re),
+            act_rd_ports[1].adr.eq(act_rd_adr),
+            act_rd_ports[1].re.eq(act_rd_re),
             self.rd_dat0.eq(act_rd_ports[0].dat_r),
             self.rd_dat1.eq(act_rd_ports[1].dat_r),
-            act_rd_word.eq(Mux(self.cp_buf, self.rd_dat1, self.rd_dat0)),
-            Case(act_sub_sel, act_slice_cases),
+            act_rd_word.eq(Mux(cp_buf_d1, self.rd_dat1, self.rd_dat0)),
+            Case(act_sub_sel_d1, act_slice_cases),
+        ]
+        self.sync += [
+            cp_buf_d1.eq(self.cp_buf),
+            act_sub_sel_d1.eq(act_sub_sel),
         ]
 
         if has_lowbit and double_k_4b:
@@ -575,34 +687,34 @@ class ActivationPingPongBuffer(LiteXModule):
                 for sub in range(act_chunks_pword)
             }
             act_hi_cases["default"] = self.act_hi_c.eq(0)
-            self.comb += Case(act_sub_sel, act_hi_cases)
+            self.comb += Case(act_sub_sel_d1, act_hi_cases)
         else:
             self.comb += self.act_hi_c.eq(0)
 
+        # Single unified write data path (`eff_ld_buf` gates `we` only; avoids duplicated 128b muxes).
         msb_flip_mask = Constant(int.from_bytes(b"\x80" * dma_bytes, "little"), dw)
-        act_wr_p0_u8  = Signal()
-        act_wr_p1_u8  = Signal()
-        raw_act_dat0  = Signal(dw)
-        raw_act_dat1  = Signal(dw)
-        bmm_act_dat0  = Signal(dw)
-        bmm_act_dat1  = Signal(dw)
-        eff_act_adr   = Signal(act_addr_bits)
-        eff_act_dat0  = Signal(dw)
-        eff_act_dat1  = Signal(dw)
+        eff_wr_u8     = Signal()
+        raw_act_dat   = Signal(dw)
+        bmm_act_dat   = Signal(dw)
+        eff_act_adr   = Signal(mem_addr_bits)
+        eff_act_dat   = Signal(dw)
         eff_act_we    = Signal()
         eff_ld_buf    = Signal()
 
         self.comb += [
-            act_wr_p0_u8.eq(self.in_is_u8),
-            act_wr_p1_u8.eq(Mux(self.pw_active, self.w_is_u8, self.in_is_u8) if has_pointwise else self.in_is_u8),
-            raw_act_dat0.eq(Mux(act_wr_p0_u8, self.main_rd_data ^ msb_flip_mask, self.main_rd_data)),
-            raw_act_dat1.eq(Mux(act_wr_p1_u8, self.main_rd_data ^ msb_flip_mask, self.main_rd_data)),
+            eff_wr_u8.eq(Mux(self.pw_active & self.pw_wr_buf, self.w_is_u8, self.in_is_u8) if has_pointwise else self.in_is_u8),
+            raw_act_dat.eq(Mux(eff_wr_u8, self.main_rd_data ^ msb_flip_mask, self.main_rd_data)),
         ]
 
         if has_transformer:
             bmm_mask_k   = Signal()
             bmm_zpa_s8_b = Signal(8)
             act_col_base = Signal(max(1, bits_for(tk)))
+            base_col_u32 = Signal(32)
+            rem_col_u32  = Signal(32)
+            mask_all     = Signal()
+            mask_part    = Signal()
+
             self.comb += [
                 bmm_mask_k.eq(~self.pw_active & self.is_bmm_op & (self.spatial_cfg != 0)),
                 bmm_zpa_s8_b.eq(Mux(self.in_is_u8, self.pad_zp_byte ^ 0x80, self.pad_zp_byte)),
@@ -617,71 +729,64 @@ class ActivationPingPongBuffer(LiteXModule):
                 col_base_cases["default"] = act_col_base.eq(0)
                 self.comb += Case(self.act_wr_cnt, col_base_cases)
 
-            bmm_d0_bytes = []
-            bmm_d1_bytes = []
-            for j in range(dma_bytes):
-                col_j = Signal(32, name=f"bmm_act_col_j{j}")
-                b0_j  = Signal(8,  name=f"bmm_act_d0_b{j}")
-                b1_j  = Signal(8,  name=f"bmm_act_d1_b{j}")
-                self.comb += [
-                    col_j.eq(self.ld_act_off + act_col_base + j),
-                    b0_j.eq(Mux(bmm_mask_k & (col_j >= self.spatial_cfg), bmm_zpa_s8_b, raw_act_dat0[8 * j : 8 * (j + 1)])),
-                    b1_j.eq(Mux(bmm_mask_k & (col_j >= self.spatial_cfg), bmm_zpa_s8_b, raw_act_dat1[8 * j : 8 * (j + 1)])),
-                ]
-                bmm_d0_bytes.append(b0_j)
-                bmm_d1_bytes.append(b1_j)
             self.comb += [
-                bmm_act_dat0.eq(Cat(*bmm_d0_bytes)),
-                bmm_act_dat1.eq(Cat(*bmm_d1_bytes)),
-            ]
-        else:
-            self.comb += [
-                bmm_act_dat0.eq(raw_act_dat0),
-                bmm_act_dat1.eq(raw_act_dat1),
+                base_col_u32.eq(self.ld_act_off + act_col_base),
+                rem_col_u32.eq(self.spatial_cfg - base_col_u32),
+                mask_all.eq(self.spatial_cfg <= base_col_u32),
+                mask_part.eq(~mask_all & (self.spatial_cfg < (base_col_u32 + dma_bytes))),
             ]
 
-        main_wr_adr  = Signal(act_addr_bits)
-        main_wr_dat0 = Signal(dw)
-        main_wr_dat1 = Signal(dw)
-        main_wr_we   = Signal()
+            bmm_bytes = []
+            for j in range(dma_bytes):
+                mask_j = Signal(name=f"bmm_mask_j{j}")
+                b_j    = Signal(8, name=f"bmm_act_b{j}")
+                if dma_shift == 0:
+                    self.comb += mask_j.eq(mask_all)
+                else:
+                    self.comb += mask_j.eq(mask_all | (mask_part & (Constant(j, dma_shift) >= rem_col_u32[0:dma_shift])))
+                self.comb += b_j.eq(Mux(bmm_mask_k & mask_j, bmm_zpa_s8_b, raw_act_dat[8 * j : 8 * (j + 1)]))
+                bmm_bytes.append(b_j)
+            self.comb += bmm_act_dat.eq(Cat(*bmm_bytes))
+        else:
+            self.comb += bmm_act_dat.eq(raw_act_dat)
+
+        main_wr_adr = Signal(act_addr_bits)
+        main_wr_dat = Signal(dw)
+        main_wr_we  = Signal()
         if has_spatial2d:
             self.comb += [
                 main_wr_adr.eq(Mux(self.is_gemm_im2col, self.sp_wr_adr, self.act_wr_cnt)),
-                main_wr_dat0.eq(Mux(self.is_gemm_im2col, self.sp_wr_dat, bmm_act_dat0)),
-                main_wr_dat1.eq(Mux(self.is_gemm_im2col, self.sp_wr_dat, bmm_act_dat1)),
+                main_wr_dat.eq(Mux(self.is_gemm_im2col, self.sp_wr_dat, bmm_act_dat)),
                 main_wr_we.eq(self.act_wr_en | self.sp_wr_en),
             ]
         else:
             self.comb += [
                 main_wr_adr.eq(self.act_wr_cnt),
-                main_wr_dat0.eq(bmm_act_dat0),
-                main_wr_dat1.eq(bmm_act_dat1),
+                main_wr_dat.eq(bmm_act_dat),
                 main_wr_we.eq(self.act_wr_en),
             ]
 
         if has_pointwise:
             self.comb += [
                 eff_act_adr.eq(Mux(self.pw_active, self.pw_wr_adr, main_wr_adr)),
-                eff_act_dat0.eq(Mux(self.pw_active, raw_act_dat0, main_wr_dat0)),
-                eff_act_dat1.eq(Mux(self.pw_active, raw_act_dat1, main_wr_dat1)),
+                eff_act_dat.eq(Mux(self.pw_active, raw_act_dat, main_wr_dat)),
                 eff_act_we.eq(Mux(self.pw_active, self.pw_wr_en, main_wr_we)),
                 eff_ld_buf.eq(Mux(self.pw_active, self.pw_wr_buf, self.ld_buf)),
             ]
         else:
             self.comb += [
                 eff_act_adr.eq(main_wr_adr),
-                eff_act_dat0.eq(main_wr_dat0),
-                eff_act_dat1.eq(main_wr_dat1),
+                eff_act_dat.eq(main_wr_dat),
                 eff_act_we.eq(main_wr_we),
                 eff_ld_buf.eq(self.ld_buf),
             ]
 
         self.comb += [
             act_wr_ports[0].adr.eq(eff_act_adr),
-            act_wr_ports[0].dat_w.eq(eff_act_dat0),
+            act_wr_ports[0].dat_w.eq(eff_act_dat),
             act_wr_ports[0].we.eq(eff_act_we & (eff_ld_buf == 0)),
             act_wr_ports[1].adr.eq(eff_act_adr),
-            act_wr_ports[1].dat_w.eq(eff_act_dat1),
+            act_wr_ports[1].dat_w.eq(eff_act_dat),
             act_wr_ports[1].we.eq(eff_act_we & (eff_ld_buf == 1)),
         ]
 
@@ -689,7 +794,13 @@ class ActivationPingPongBuffer(LiteXModule):
 # 4. Ping-Pong Weight Sub-Tile & Low-Bit Group Header Buffer ---------------------------------------
 
 class WeightPingPongBuffer(LiteXModule):
-    """Double-buffered `[TN, TK]` weight sub-tile memory (`w_tile_p{0,1}_bank*`) & `W4A8` group headers."""
+    """Double-buffered `[TN, TK]` synchronous Block RAM weight tile (`w_tile_bank*`) & `W4A8` headers.
+
+    Merges Ping (`buf = 0`) and Pong (`buf = 1`) slots into the upper address bit of a single
+    synchronous `Memory(dw, 2 * half_depth)` per beat bank (`async_read=False, mode=READ_FIRST`),
+    inferring dedicated Block RAM (`RAMB36` / `M20K`) while eliminating both `704` LUTRAMs and the
+    `512-bit` 2-to-1 Ping-Pong read mux.
+    """
     def __init__(
         self,
         cfg:             HardwareConfig,
@@ -725,6 +836,9 @@ class WeightPingPongBuffer(LiteXModule):
             w_bank_depth    = max(2, w_total_words)
 
         w_bank_addr_bits = max(1, bits_for(w_bank_depth - 1))
+        w_half_bits      = max(3, w_bank_addr_bits)
+        w_half_depth     = 1 << w_half_bits
+        w_mem_depth      = 2 * w_half_depth
         w_bank_sel_bits  = max(1, bits_for(max(1, beats_per_wstep - 1)))
         grp_hdr_bytes    = align_up(LOWBIT_GROUP_ENTRY_BYTES * tn, dma_bytes)
         grp_hdr_beats    = grp_hdr_bytes // dma_bytes
@@ -752,27 +866,27 @@ class WeightPingPongBuffer(LiteXModule):
         self.grp_beat_cnt = Signal(max(1, bits_for(max(1, grp_hdr_beats - 1))))
         self.grp_copy_en  = Signal()
 
-        # Compute read inputs & outputs.
+        # Compute read inputs (`Cycle T`), synchronous `w_step_vec` & `mem_gwzp` (`Cycle T+1`), & `pe_s0_*` (`Cycle T+2`).
         self.cp_buf      = Signal()
         self.comp_ks     = Signal(ks_bits)
         self.comp_ng     = Signal(ng_bits)
         self.w_is_4b     = Signal()
         self.w_step_vec  = Signal(w_step_bits)
+        self.mem_gwzp    = [Signal((6, True), name=f"mem_gwzp_l{l}")                 for l in range(ln)]
         self.pe_s0_gmult = [Signal(10,        name=f"s0_gmult_l{l}", reset_less=True) for l in range(ln)]
         self.pe_s0_gwzp  = [Signal((6, True), name=f"s0_gwzp_l{l}",  reset_less=True) for l in range(ln)]
 
         # # #
 
-        w_wr_ports = [[], []]
-        w_rd_ports = [[], []]
-        for buf in range(2):
-            for b in range(beats_per_wstep):
-                w_mem = Memory(dw, w_bank_depth, name=f"w_tile_p{buf}_bank{b}")
-                w_wr  = w_mem.get_port(write_capable=True)
-                w_rd  = w_mem.get_port(async_read=True)
-                self.specials += w_mem, w_wr, w_rd
-                w_wr_ports[buf].append(w_wr)
-                w_rd_ports[buf].append(w_rd)
+        w_wr_ports = []
+        w_rd_ports = []
+        for b in range(beats_per_wstep):
+            w_mem = Memory(dw, max(16, w_mem_depth), name=f"w_tile_bank{b}")
+            w_wr  = w_mem.get_port(write_capable=True, mode=READ_FIRST)
+            w_rd  = w_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+            self.specials += w_mem, w_wr, w_rd
+            w_wr_ports.append(w_wr)
+            w_rd_ports.append(w_rd)
 
         w_step_idx  = Signal(wstep_bits)
         eff_comp_ks = Signal(ks_bits)
@@ -782,21 +896,23 @@ class WeightPingPongBuffer(LiteXModule):
             self.comb += eff_comp_ks.eq(self.comp_ks)
         self.comb += w_step_idx.eq(eff_comp_ks * n_groups + self.comp_ng)
 
+        rd_half_adr = Signal(w_half_bits)
+        rd_mem_adr  = Signal(w_half_bits + 1)
+        self.comb += rd_mem_adr.eq(Cat(rd_half_adr, self.cp_buf))
+
         if w_step_bits >= dw:
-            w_rd_words = []
+            self.comb += rd_half_adr.eq(w_step_idx)
             for b in range(beats_per_wstep):
-                w_word_b = Signal(dw)
                 self.comb += [
-                    w_rd_ports[0][b].adr.eq(w_step_idx),
-                    w_rd_ports[1][b].adr.eq(w_step_idx),
-                    w_word_b.eq(Mux(self.cp_buf, w_rd_ports[1][b].dat_r, w_rd_ports[0][b].dat_r)),
+                    w_rd_ports[b].adr.eq(rd_mem_adr),
+                    w_rd_ports[b].re.eq(1),
                 ]
-                w_rd_words.append(w_word_b)
-            self.comb += self.w_step_vec.eq(Cat(*w_rd_words))
+            self.comb += self.w_step_vec.eq(Cat(*[w_rd_ports[b].dat_r for b in range(beats_per_wstep)]))
         else:
-            w_rd_adr  = Signal(w_bank_addr_bits)
-            w_sub_sel = Signal(max(1, bits_for(wsteps_per_beat - 1)))
-            w_idx_cases = {
+            w_rd_adr     = Signal(w_bank_addr_bits)
+            w_sub_sel    = Signal(max(1, bits_for(wsteps_per_beat - 1)))
+            w_sub_sel_d1 = Signal(max(1, bits_for(wsteps_per_beat - 1)), reset_less=True)
+            w_idx_cases  = {
                 ws: [
                     w_rd_adr.eq(ws // wsteps_per_beat),
                     w_sub_sel.eq(ws % wsteps_per_beat),
@@ -804,20 +920,21 @@ class WeightPingPongBuffer(LiteXModule):
                 for ws in range(num_wsteps)
             }
             w_idx_cases["default"] = [w_rd_adr.eq(0), w_sub_sel.eq(0)]
-            self.comb += Case(w_step_idx, w_idx_cases)
-
-            w_word_0 = Signal(dw)
             self.comb += [
-                w_rd_ports[0][0].adr.eq(w_rd_adr),
-                w_rd_ports[1][0].adr.eq(w_rd_adr),
-                w_word_0.eq(Mux(self.cp_buf, w_rd_ports[1][0].dat_r, w_rd_ports[0][0].dat_r)),
+                Case(w_step_idx, w_idx_cases),
+                rd_half_adr.eq(w_rd_adr),
+                w_rd_ports[0].adr.eq(rd_mem_adr),
+                w_rd_ports[0].re.eq(1),
             ]
+            self.sync += w_sub_sel_d1.eq(w_sub_sel)
+
+            w_word_0 = w_rd_ports[0].dat_r
             w_sub_cases = {
                 sub: self.w_step_vec.eq(w_word_0[sub * w_step_bits : (sub + 1) * w_step_bits])
                 for sub in range(wsteps_per_beat)
             }
             w_sub_cases["default"] = self.w_step_vec.eq(0)
-            self.comb += Case(w_sub_sel, w_sub_cases)
+            self.comb += Case(w_sub_sel_d1, w_sub_cases)
 
         msb_flip_mask = Constant(int.from_bytes(b"\x80" * dma_bytes, "little"), dw)
         w_wr_data     = Signal(dw)
@@ -825,6 +942,8 @@ class WeightPingPongBuffer(LiteXModule):
         eff_w_bank    = Signal(w_bank_sel_bits)
         eff_w_dat     = Signal(dw)
         eff_w_we      = Signal()
+        wr_half_adr   = Signal(w_half_bits)
+        wr_mem_adr    = Signal(w_half_bits + 1)
         self.comb += w_wr_data.eq(Mux(self.w_is_u8, self.main_rd_data ^ msb_flip_mask, self.main_rd_data))
 
         if has_transformer:
@@ -842,13 +961,18 @@ class WeightPingPongBuffer(LiteXModule):
                 eff_w_we.eq(self.w_wr_en),
             ]
 
-        for buf in range(2):
-            for b in range(beats_per_wstep):
-                self.comb += [
-                    w_wr_ports[buf][b].adr.eq(eff_w_idx),
-                    w_wr_ports[buf][b].dat_w.eq(eff_w_dat),
-                    w_wr_ports[buf][b].we.eq(eff_w_we & (self.ld_buf == buf) & (eff_w_bank == b)),
-                ]
+        w_buf_ld_r = Signal(reset_less=True)
+        self.sync += w_buf_ld_r.eq(self.ld_buf)
+        self.comb += [
+            wr_half_adr.eq(eff_w_idx),
+            wr_mem_adr.eq(Cat(wr_half_adr, w_buf_ld_r)),
+        ]
+        for b in range(beats_per_wstep):
+            self.comb += [
+                w_wr_ports[b].adr.eq(wr_mem_adr),
+                w_wr_ports[b].dat_w.eq(eff_w_dat),
+                w_wr_ports[b].we.eq(eff_w_we & (eff_w_bank == b)),
+            ]
 
         if has_lowbit and lowbit_geom_ok:
             u16_per_beat = dw // 16
@@ -863,8 +987,10 @@ class WeightPingPongBuffer(LiteXModule):
                 for b in range(2)
             ]
 
-            grp_mult_c = [Signal(10,        name=f"gmult_c_l{l}") for l in range(ln)]
-            grp_wzp_c  = [Signal((6, True), name=f"gwzp_c_l{l}")  for l in range(ln)]
+            grp_mult_c  = [Signal(10,        name=f"gmult_c_l{l}") for l in range(ln)]
+            grp_wzp_c   = [Signal((6, True), name=f"gwzp_c_l{l}")  for l in range(ln)]
+            s_mem_gmult = [Signal(10,        name=f"smem_gmult_l{l}", reset_less=True) for l in range(ln)]
+            s_mem_gwzp  = [Signal((6, True), name=f"smem_gwzp_l{l}",  reset_less=True) for l in range(ln)]
 
             ng_grp_cases = {}
             for ng_i in range(n_groups):
@@ -882,9 +1008,14 @@ class WeightPingPongBuffer(LiteXModule):
             ]
             self.comb += Case(self.comp_ng, ng_grp_cases)
 
+            # Delay `(grp_mult, grp_wzp)` 2 cycles (`Cycle T -> T+1 -> T+2`) to align with
+            # `w_tile_bank` synchronous Block RAM read (`T -> T+1`) + `pe_s0` (`T+1 -> T+2`).
+            self.comb += [self.mem_gwzp[l].eq(s_mem_gwzp[l]) for l in range(ln)]
             self.sync += [
-                *[self.pe_s0_gmult[l].eq(grp_mult_c[l]) for l in range(ln)],
-                *[self.pe_s0_gwzp[l].eq(grp_wzp_c[l]) for l in range(ln)],
+                *[s_mem_gmult[l].eq(grp_mult_c[l])     for l in range(ln)],
+                *[s_mem_gwzp[l].eq(grp_wzp_c[l])       for l in range(ln)],
+                *[self.pe_s0_gmult[l].eq(s_mem_gmult[l]) for l in range(ln)],
+                *[self.pe_s0_gwzp[l].eq(s_mem_gwzp[l])   for l in range(ln)],
             ]
 
             grp_hdr_beat_cases = {}
@@ -930,6 +1061,7 @@ class WeightPingPongBuffer(LiteXModule):
         else:
             for l in range(ln):
                 self.comb += [
+                    self.mem_gwzp[l].eq(0),
                     self.pe_s0_gmult[l].eq(0),
                     self.pe_s0_gwzp[l].eq(0),
                 ]

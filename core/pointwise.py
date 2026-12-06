@@ -26,13 +26,9 @@ from litexnn.core.subengine import (
 class PointwiseEngine(LiteXModule):
     """Decoupled streaming sub-engine implementing `ELEMWISE_ADD`, `ELEMWISE_MUL`, and `LUT_ACT`.
 
-    Strips all standalone streaming pointwise FSM states (`STREAM_ISSUE_RD`, `PW_CHECK_CHUNK`,
-    `PW_ISSUE_SRC1`, `PW_LOAD_SRC1`, `PW_ISSUE_SRC2`, `PW_LOAD_SRC2`, `PW_WAIT_CHUNK`,
-    `PW_ISSUE_WR`, `PW_DRAIN`, `LUT_WAIT_RDY`, `LUT_ISSUE_WR`, `LUT_STREAM_RUN`) out of
-    `TileEngine`'s main matrix `ld_fsm` / `cp_fsm` while sharing `EpilogueParamBuffer` (`ch0/ch1`),
-    `LutTableBuffer` (`8 x 256B` `lut_mem_b*` + single `REUSE_LUT` state), `ActivationPingPongBuffer`
-    (`src1 -> p0`, `src2 -> p1`), `OutputWordPacker`, and `8x RequantEpilogue + FUSED_LUT` with
-    zero LUT/FF/DSP bloat.
+    Aligned for synchronous Block RAM (`async_read=False`) on both `ActivationPingPongBuffer`
+    (`pw_s0` BRAM read -> `pw_s1` sub-word slice & zero-point subtract -> `dr0` multiply/add) and
+    `LutTableBuffer` (`lut_pipe` 1-cycle synchronous read stage in `LUT_STREAM_RUN`).
     """
     def __init__(self, cfg: HardwareConfig, drain_lanes: int):
         tm              = cfg.tile_m
@@ -59,16 +55,16 @@ class PointwiseEngine(LiteXModule):
         self.dma_err        = Signal()
 
         # Sub-engine lifecycle, validation & stall telemetry signals.
-        self.soft_reset = Signal()
-        self.abort      = Signal()
-        self.start_op   = Signal()
-        self.ld_kick    = Signal()
+        self.soft_reset   = Signal()
+        self.abort        = Signal()
+        self.start_op     = Signal()
+        self.ld_kick      = Signal()
         self.main_ld_busy = Signal()
-        self.ld_busy    = Signal()
-        self.done_pulse = Signal()
-        self.rd_wait    = Signal()
-        self.wr_wait    = Signal()
-        self.cfg_ok     = Signal()
+        self.ld_busy      = Signal()
+        self.done_pulse   = Signal()
+        self.rd_wait      = Signal()
+        self.wr_wait      = Signal()
+        self.cfg_ok       = Signal()
 
         # Configuration inputs wired from `TileEngine` CSRs & `EpilogueParamBuffer`.
         self.op_mode        = Signal(5)
@@ -100,10 +96,12 @@ class PointwiseEngine(LiteXModule):
         self.act_wr_adr  = Signal(act_addr_bits)
         self.act_wr_en   = Signal()
         self.act_rd_adr  = Signal(act_addr_bits)
+        self.act_rd_en_o = Signal()
         self.act_rd_dat0 = Signal(dw)
         self.act_rd_dat1 = Signal(dw)
 
-        # Shared `LutTableBuffer` standalone `LUT_ACT` readout addresses.
+        # Shared `LutTableBuffer` standalone `LUT_ACT` readout addresses & read-enable.
+        self.lut_rd_en_o   = Signal()
         self.lut_rd_adrs_o = [Signal(8, name=f"pw_lut_adr_d{d}") for d in range(drain_lanes)]
 
         # Shared `RequantEpilogue + FUSED_LUT` drain ports.
@@ -159,6 +157,37 @@ class PointwiseEngine(LiteXModule):
             ),
         ]
 
+        # Latched job parameters (captured on `start_op` to cut CSR fanout into arithmetic/DSPs).
+        is_add_lat  = Signal(reset_less=True)
+        bcast_lat   = Signal(reset_less=True)
+        pw_rows_r   = Signal(16,             reset_less=True)
+        row_words_r = Signal(32 - dma_shift, reset_less=True)
+        zp1_s9_r    = Signal((9, True),      reset_less=True)
+        zp2_s9_r    = Signal((9, True),      reset_less=True)
+
+        zp1_raw = Signal(8)
+        zp2_raw = Signal(8)
+        zp1_s8  = Signal((8, True))
+        zp2_s8  = Signal((8, True))
+        zp1_s9  = Signal((9, True))
+        zp2_s9  = Signal((9, True))
+        self.comb += [
+            zp1_raw.eq(Mux(self.in_is_u8, self.pad_zp_cfg[0:8] ^ 0x80, self.pad_zp_cfg[0:8])),
+            zp2_raw.eq(Mux(self.w_is_u8,  self.pad_zp_cfg[8:16] ^ 0x80, self.pad_zp_cfg[8:16])),
+            zp1_s8.eq(zp1_raw),
+            zp2_s8.eq(zp2_raw),
+            zp1_s9.eq(Cat(zp1_s8, zp1_s8[7])),
+            zp2_s9.eq(Cat(zp2_s8, zp2_s8[7])),
+        ]
+        self.sync += If(self.start_op,
+            is_add_lat.eq(is_add_op),
+            bcast_lat.eq(self.broadcast_in2),
+            pw_rows_r.eq(pw_rows),
+            row_words_r.eq(self.row_bytes[dma_shift:32]),
+            zp1_s9_r.eq(zp1_s9),
+            zp2_s9_r.eq(zp2_s9),
+        )
+
         # Inter-FSM Handshake Registers.
         pw_ld_active_r  = Signal()
         clr_pw_ld       = Signal()
@@ -184,29 +213,48 @@ class PointwiseEngine(LiteXModule):
         cp_pw_final    = Signal()
 
         # Compute/Stream-owned registers (`cp_fsm` exclusive `NextValue` ownership).
+        sub_bits          = max(1, bits_for(max(1, chunks_per_dma - 1)))
         pw_vec_idx        = Signal(max(1, bits_for(max(1, act_total_words * chunks_per_dma - 1))))
         pw_word_idx       = Signal(act_addr_bits)
-        pw_sub_idx        = Signal(max(1, bits_for(max(1, chunks_per_dma - 1))))
+        pw_sub_idx        = Signal(sub_bits)
         pw_phase          = Signal()
         pw_feed_done      = Signal()
         stream_word_reg   = Signal(dw, reset_less=True)
         stream_word_valid = Signal()
         stream_word_last  = Signal()
-        stream_sub_idx    = Signal(max(1, bits_for(max(1, chunks_per_dma - 1))))
+        stream_sub_idx    = Signal(sub_bits)
         stream_rem_beats  = Signal(32, reset_less=True)
+        lut_pipe_valid    = Signal()
+        lut_pipe_last     = Signal(reset_less=True)
 
+        # 2-stage lockstep `PW_DRAIN` pipeline (`pw_s0` BRAM read -> `pw_s1` slice/sub -> `dr0` mul).
+        pw_s0_valid = Signal()
+        pw_s0_sub   = Signal(sub_bits, reset_less=True)
+        pw_s0_phase = Signal(reset_less=True)
+        pw_s0_last  = Signal(reset_less=True)
+        pw_s1_valid = Signal()
+        pw_s1_phase = Signal(reset_less=True)
+        pw_s1_last  = Signal(reset_less=True)
+        pw_s1_d1    = [Signal((9, True), name=f"pw_s1_d1_l{d}", reset_less=True) for d in range(drain_lanes)]
+        pw_s1_d2    = [Signal((9, True), name=f"pw_s1_d2_l{d}", reset_less=True) for d in range(drain_lanes)]
+        pw_s1_x1    = [Signal((8, True), name=f"pw_s1_x1_l{d}", reset_less=True) for d in range(drain_lanes)]
+        pw_s1_x2    = [Signal((8, True), name=f"pw_s1_x2_l{d}", reset_less=True) for d in range(drain_lanes)]
+
+        lut_sink_rdy = Signal()
+        lut_pipe_ce  = Signal()
         self.comb += [
             self.ld_busy.eq(pw_ld_active_r),
             self.act_wr_buf.eq(ld_buf),
             self.act_wr_adr.eq(act_wr_cnt),
             self.act_rd_adr.eq(pw_word_idx),
+            self.act_rd_en_o.eq(self.dr0_ce_i),
             self.in_pw_drain_o.eq(in_pw_drain_r),
-            self.epi_feed_avail_o.eq(~pw_feed_done),
-            self.epi_sink_last_o.eq(
-                (pw_vec_idx == (cp_pw_vecs - 1)) &
-                Mux(is_add_op, pw_phase, Constant(1, 1))
-            ),
+            self.epi_feed_avail_o.eq(pw_s1_valid),
+            self.epi_sink_last_o.eq(pw_s1_last),
             self.epi_out_ready_o.eq(in_pw_drain_r & (~self.pack_wr_valid_i | self.wr_data_ready)),
+            lut_sink_rdy.eq(~self.pack_wr_valid_i | self.wr_data_ready),
+            lut_pipe_ce.eq(~lut_pipe_valid | lut_sink_rdy),
+            self.lut_rd_en_o.eq(lut_pipe_ce),
         ]
 
         self.sync += [
@@ -231,7 +279,7 @@ class PointwiseEngine(LiteXModule):
             ),
         ]
 
-        # Pointwise Arithmetic (`ADD` 2-phase pair sum & `MUL` signed product) + `LUT_ACT` Slicing.
+        # Pipelined Pointwise Arithmetic (`pw_s0 -> pw_s1 -> dr0`) + `LUT_ACT` Slicing.
         pw_vec_cases = {
             v_i: [
                 pw_word_idx.eq(v_i // chunks_per_dma),
@@ -252,13 +300,6 @@ class PointwiseEngine(LiteXModule):
         }
         pw_sub_cases["default"] = [pw_src1_sub.eq(0), pw_src2_sub.eq(0)]
 
-        zp1_raw = Signal(8)
-        zp2_raw = Signal(8)
-        zp1_s8  = Signal((8, True))
-        zp2_s8  = Signal((8, True))
-        zp1_s9  = Signal((9, True))
-        zp2_s9  = Signal((9, True))
-
         lut_stream_slice = Signal(drain_lanes * 8)
         lut_sub_cases    = {
             s_i: lut_stream_slice.eq(stream_word_reg[s_i * drain_lanes * 8 : (s_i + 1) * drain_lanes * 8])
@@ -266,28 +307,26 @@ class PointwiseEngine(LiteXModule):
         }
         lut_sub_cases["default"] = lut_stream_slice.eq(0)
 
+        pw_src_last = Signal()
         self.comb += [
             Case(pw_vec_idx, pw_vec_cases),
-            Case(pw_sub_idx, pw_sub_cases),
+            Case(pw_s0_sub, pw_sub_cases),
             Case(stream_sub_idx, lut_sub_cases),
-            zp1_raw.eq(Mux(self.in_is_u8, self.pad_zp_cfg[0:8] ^ 0x80, self.pad_zp_cfg[0:8])),
-            zp2_raw.eq(Mux(self.w_is_u8,  self.pad_zp_cfg[8:16] ^ 0x80, self.pad_zp_cfg[8:16])),
-            zp1_s8.eq(zp1_raw),
-            zp2_s8.eq(zp2_raw),
-            zp1_s9.eq(Cat(zp1_s8, zp1_s8[7])),
-            zp2_s9.eq(Cat(zp2_s8, zp2_s8[7])),
-            self.dr0_bias_o.eq(Mux(is_add_op & pw_phase, self.ch1_bias, self.ch0_bias)),
-            self.dr0_mult_o.eq(Mux(is_add_op & pw_phase, self.ch1_mult, self.ch0_mult)),
-            self.dr0_shift_o.eq(Mux(is_add_op & pw_phase, self.ch1_shift, self.ch0_shift)),
+            pw_src_last.eq(
+                (pw_vec_idx == (cp_pw_vecs - 1)) &
+                Mux(is_add_lat, pw_phase, Constant(1, 1))
+            ),
+            self.dr0_bias_o.eq(Mux(is_add_lat & pw_s1_phase, self.ch1_bias, self.ch0_bias)),
+            self.dr0_mult_o.eq(Mux(is_add_lat & pw_s1_phase, self.ch1_mult, self.ch0_mult)),
+            self.dr0_shift_o.eq(Mux(is_add_lat & pw_s1_phase, self.ch1_shift, self.ch0_shift)),
         ]
 
+        pw_s1_capture_stmts = []
         for d in range(drain_lanes):
             pw_s1_s8    = Signal((8, True),  name=f"pw_s1_d{d}")
             pw_s2_s8    = Signal((8, True),  name=f"pw_s2_d{d}")
             pw_s1_s9    = Signal((9, True),  name=f"pw_s1_s9_d{d}")
             pw_s2_s9    = Signal((9, True),  name=f"pw_s2_s9_d{d}")
-            pw_d1_s9    = Signal((9, True),  name=f"pw_d1_s9_d{d}")
-            pw_d2_s9    = Signal((9, True),  name=f"pw_d2_s9_d{d}")
             pw_prod_s18 = Signal((18, True), name=f"pw_prod_s18_d{d}")
             pw_prod_s32 = Signal((32, True), name=f"pw_prod_s32_d{d}")
             pw_add_in   = Signal((32, True), name=f"pw_add_in_d{d}")
@@ -297,20 +336,40 @@ class PointwiseEngine(LiteXModule):
                 pw_s2_s8.eq(pw_src2_sub[8 * d : 8 * (d + 1)]),
                 pw_s1_s9.eq(Cat(pw_s1_s8, pw_s1_s8[7])),
                 pw_s2_s9.eq(Cat(pw_s2_s8, pw_s2_s8[7])),
-                pw_d1_s9.eq(pw_s1_s9 - zp1_s9),
-                pw_d2_s9.eq(pw_s2_s9 - zp2_s9),
-                pw_prod_s18.eq(pw_d1_s9 * pw_d2_s9),
+                pw_prod_s18.eq(pw_s1_d1[d] * pw_s1_d2[d]),
                 pw_prod_s32.eq(Cat(pw_prod_s18, Replicate(pw_prod_s18[17], 14))),
                 pw_add_in.eq(
                     Mux(
-                        pw_phase,
-                        Cat(pw_s2_s8, Replicate(pw_s2_s8[7], 24)),
-                        Cat(pw_s1_s8, Replicate(pw_s1_s8[7], 24)),
+                        pw_s1_phase,
+                        Cat(pw_s1_x2[d], Replicate(pw_s1_x2[d][7], 24)),
+                        Cat(pw_s1_x1[d], Replicate(pw_s1_x1[d][7], 24)),
                     )
                 ),
-                self.dr0_acc_o[d].eq(Mux(is_add_op, pw_add_in, pw_prod_s32)),
+                self.dr0_acc_o[d].eq(Mux(is_add_lat, pw_add_in, pw_prod_s32)),
                 self.lut_rd_adrs_o[d].eq(lut_stream_slice[8 * d : 8 * (d + 1)]),
             ]
+            pw_s1_capture_stmts += [
+                pw_s1_d1[d].eq(pw_s1_s9 - zp1_s9_r),
+                pw_s1_d2[d].eq(pw_s2_s9 - zp2_s9_r),
+                pw_s1_x1[d].eq(pw_s1_s8),
+                pw_s1_x2[d].eq(pw_s2_s8),
+            ]
+
+        self.sync += [
+            If(self.soft_reset | self.abort | self.start_op | ~in_pw_drain_r,
+                pw_s0_valid.eq(0),
+                pw_s1_valid.eq(0),
+            ).Elif(self.dr0_ce_i,
+                pw_s0_valid.eq(~pw_feed_done),
+                pw_s0_sub.eq(pw_sub_idx),
+                pw_s0_phase.eq(pw_phase),
+                pw_s0_last.eq(pw_src_last),
+                pw_s1_valid.eq(pw_s0_valid),
+                pw_s1_phase.eq(pw_s0_phase),
+                pw_s1_last.eq(pw_s0_last),
+                *pw_s1_capture_stmts,
+            ),
+        ]
 
         self.ld_fsm = ld_fsm = ResetInserter()(FSM(reset_state="IDLE"))
         self.cp_fsm = cp_fsm = ResetInserter()(FSM(reset_state="IDLE"))
@@ -345,7 +404,7 @@ class PointwiseEngine(LiteXModule):
                 self.rd_cmd,
                 base       = self.in_base,
                 row_bytes  = self.row_bytes,
-                num_rows   = pw_rows,
+                num_rows   = pw_rows_r,
                 row_stride = self.in_row_stride,
                 dma_err    = self.dma_err,
                 on_ready   = [
@@ -368,13 +427,13 @@ class PointwiseEngine(LiteXModule):
             pw_cur_words.eq(pw_cur_bytes >> dma_shift),
             pw_next_col.eq(ld_pw_col_off + (ld_pw_words << dma_shift)),
             pw_col_end.eq(pw_next_col >= self.row_bytes),
-            pw_row_end.eq(ld_pw_row == (pw_rows - 1)),
+            pw_row_end.eq(ld_pw_row == (pw_rows_r - 1)),
         ]
 
         ld_fsm.act("PW_CHECK_CHUNK",
             If(self.dma_err,
                 NextState("IDLE"),
-            ).Elif(ld_pw_row >= pw_rows,
+            ).Elif(ld_pw_row >= pw_rows_r,
                 clr_pw_ld.eq(1),
                 NextState("IDLE"),
             ).Elif(~pw_chunk_ready,
@@ -441,7 +500,7 @@ class PointwiseEngine(LiteXModule):
                         NextValue(ld_pw_col_off,  0),
                         NextValue(ld_pw_row,      ld_pw_row + 1),
                         NextValue(ld_pw_in1_base, ld_pw_in1_base + self.in_row_stride),
-                        If(~self.broadcast_in2,
+                        If(~bcast_lat,
                             NextValue(ld_pw_in2_base, ld_pw_in2_base + self.in2_stride),
                         ),
                         NextValue(ld_pw_out_base, ld_pw_out_base + self.out_row_stride),
@@ -461,6 +520,7 @@ class PointwiseEngine(LiteXModule):
         cp_fsm.act("IDLE",
             If(self.start_op,
                 NextValue(stream_word_valid, 0),
+                NextValue(lut_pipe_valid,    0),
                 NextValue(in_pw_drain_r,     0),
                 If(is_add_op | is_mul_op,
                     NextState("PW_WAIT_CHUNK"),
@@ -503,7 +563,7 @@ class PointwiseEngine(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 If(~pw_feed_done & self.dr0_ce_i,
-                    If(is_add_op & ~pw_phase,
+                    If(is_add_lat & ~pw_phase,
                         NextValue(pw_phase, 1),
                     ).Else(
                         NextValue(pw_phase, 0),
@@ -533,7 +593,7 @@ class PointwiseEngine(LiteXModule):
         )
 
         cp_fsm.act("LUT_WAIT_RDY",
-            NextValue(stream_rem_beats, (self.row_bytes >> dma_shift) * pw_rows),
+            NextValue(stream_rem_beats, row_words_r * pw_rows_r),
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(stream_rd_ready,
@@ -546,17 +606,21 @@ class PointwiseEngine(LiteXModule):
                 self.wr_cmd,
                 base       = self.out_base,
                 row_bytes  = self.row_bytes,
-                num_rows   = pw_rows,
+                num_rows   = pw_rows_r,
                 row_stride = self.out_row_stride,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     self.pack_clear_o.eq(1),
                     NextValue(stream_word_valid, 0),
                     NextValue(stream_sub_idx,    0),
+                    NextValue(lut_pipe_valid,    0),
                     NextState("LUT_STREAM_RUN"),
                 ],
             ),
         )
+
+        stream_sub_last = Signal()
+        self.comb += stream_sub_last.eq(stream_sub_idx == (chunks_per_dma - 1))
 
         cp_fsm.act("LUT_STREAM_RUN",
             self.cp_rd_data_rdy.eq(~stream_word_valid),
@@ -564,23 +628,35 @@ class PointwiseEngine(LiteXModule):
             If(self.dma_err,
                 self.pack_clear_o.eq(1),
                 NextValue(stream_word_valid, 0),
+                NextValue(lut_pipe_valid,    0),
                 NextState("IDLE"),
             ).Else(
                 If(self.pack_last_done_i,
+                    NextValue(lut_pipe_valid, 0),
                     NextState("WAIT_WR_DONE"),
                 ),
 
-                If(~stream_word_valid & self.rd_data_valid & (stream_rem_beats != 0),
-                    NextValue(stream_word_reg,   self.rd_data_bits),
-                    NextValue(stream_word_last,  stream_rem_beats == 1),
-                    NextValue(stream_rem_beats,  stream_rem_beats - 1),
-                    NextValue(stream_sub_idx,    0),
-                    NextValue(stream_word_valid, 1),
-                ).Elif(stream_word_valid & (~self.pack_wr_valid_i | self.wr_data_ready),
+                If(lut_pipe_valid & lut_sink_rdy,
                     self.pack_push_en_o.eq(1),
-                    self.pack_push_last_o.eq(stream_word_last),
+                    self.pack_push_last_o.eq(lut_pipe_last),
                     self.pack_use_lut_o.eq(1),
-                    If(self.pack_chunk_last_i,
+                ),
+
+                If(~stream_word_valid,
+                    If(lut_pipe_ce,
+                        NextValue(lut_pipe_valid, 0),
+                    ),
+                    If(self.rd_data_valid & (stream_rem_beats != 0),
+                        NextValue(stream_word_reg,   self.rd_data_bits),
+                        NextValue(stream_word_last,  stream_rem_beats == 1),
+                        NextValue(stream_rem_beats,  stream_rem_beats - 1),
+                        NextValue(stream_sub_idx,    0),
+                        NextValue(stream_word_valid, 1),
+                    ),
+                ).Elif(lut_pipe_ce,
+                    NextValue(lut_pipe_valid, 1),
+                    NextValue(lut_pipe_last,  stream_word_last & stream_sub_last),
+                    If(stream_sub_last,
                         NextValue(stream_sub_idx,    0),
                         NextValue(stream_word_valid, 0),
                     ).Else(

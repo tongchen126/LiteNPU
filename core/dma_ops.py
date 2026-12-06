@@ -93,21 +93,17 @@ class DMA2DOpEngine(LiteXModule):
 
         # # #
 
-        # Dedicated Compact Ping-Pong Pixel Buffer for `RESIZE_NN` (`2 x (max_pixel_bytes // dma_bytes)`).
-        pix_max_words = max_pixel_bytes // dma_bytes
-        pix_mem_depth = max(2, pix_max_words)
-        pix_addr_bits = max(1, bits_for(pix_mem_depth - 1))
-        c_words_bits  = max(1, bits_for(pix_max_words))
+        # Dedicated Ping-Pong Synchronous Block RAM Pixel Buffer for `RESIZE_NN`.
+        pix_max_words  = max_pixel_bytes // dma_bytes
+        pix_addr_bits  = max(1, bits_for(max(2, pix_max_words) - 1))
+        pix_half_bits  = max(3, pix_addr_bits)
+        pix_mem_depth  = 2 * (1 << pix_half_bits)
+        c_words_bits   = max(1, bits_for(pix_max_words))
 
-        pix_wr_ports = []
-        pix_rd_ports = []
-        for buf in range(2):
-            p_mem = Memory(dw, pix_mem_depth, name=f"dma_rsz_pix_p{buf}")
-            p_wr  = p_mem.get_port(write_capable=True)
-            p_rd  = p_mem.get_port(async_read=True)
-            self.specials += p_mem, p_wr, p_rd
-            pix_wr_ports.append(p_wr)
-            pix_rd_ports.append(p_rd)
+        pix_mem     = Memory(dw, pix_mem_depth, name="dma_rsz_pix_mem")
+        pix_wr_port = pix_mem.get_port(write_capable=True, mode=READ_FIRST)
+        pix_rd_port = pix_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+        self.specials += pix_mem, pix_wr_port, pix_rd_port
 
         # Combinational Configuration Validation (`cfg_ok`) ----------------------------------------
         effm_bits    = max(1, bits_for(tile_m))
@@ -201,19 +197,23 @@ class DMA2DOpEngine(LiteXModule):
             self.wr_data.last.eq(wr_word_last),
         ]
 
-        # Pixel Ping-Pong Buffer Read/Write Wiring -------------------------------------------------
-        pix_wr_en   = Signal()
-        pix_rd_word = Signal(dw)
+        # Pixel Ping-Pong Synchronous Block RAM Read/Write Wiring ----------------------------------
+        pix_wr_en     = Signal()
+        pix_rd_word   = Signal(dw)
+        rsz_prime_rd  = Signal()
+        rsz_step_rd   = Signal()
+        rsz_next_widx = Signal(pix_addr_bits)
+        pix_wr_half   = Signal(pix_half_bits)
+        pix_rd_half   = Signal(pix_half_bits)
         self.comb += [
-            pix_wr_ports[0].adr.eq(pix_wr_cnt[:pix_addr_bits]),
-            pix_wr_ports[0].dat_w.eq(self.rd_data.data),
-            pix_wr_ports[0].we.eq(pix_wr_en & (ld_buf == 0)),
-            pix_wr_ports[1].adr.eq(pix_wr_cnt[:pix_addr_bits]),
-            pix_wr_ports[1].dat_w.eq(self.rd_data.data),
-            pix_wr_ports[1].we.eq(pix_wr_en & (ld_buf == 1)),
-            pix_rd_ports[0].adr.eq(cp_rsz_widx[:pix_addr_bits]),
-            pix_rd_ports[1].adr.eq(cp_rsz_widx[:pix_addr_bits]),
-            pix_rd_word.eq(Mux(cp_buf, pix_rd_ports[1].dat_r, pix_rd_ports[0].dat_r)),
+            pix_wr_half.eq(pix_wr_cnt[:pix_addr_bits]),
+            pix_wr_port.adr.eq(Cat(pix_wr_half, ld_buf)),
+            pix_wr_port.dat_w.eq(self.rd_data.data),
+            pix_wr_port.we.eq(pix_wr_en),
+            pix_rd_half.eq(rsz_next_widx),
+            pix_rd_port.adr.eq(Cat(pix_rd_half, cp_buf)),
+            pix_rd_port.re.eq(rsz_prime_rd | rsz_step_rd),
+            pix_rd_word.eq(pix_rd_port.dat_r),
         ]
 
         # Synchronous Handshake Registers ----------------------------------------------------------
@@ -518,6 +518,14 @@ class DMA2DOpEngine(LiteXModule):
             ),
         )
 
+        self.comb += rsz_next_widx.eq(
+            Mux(
+                rsz_prime_rd | rsz_pix_word_last,
+                Constant(0, pix_addr_bits),
+                (cp_rsz_widx + 1)[:pix_addr_bits],
+            )
+        )
+
         cp_fsm.act("RSZ_WAIT_PIX",
             self.wr_data.valid.eq(wr_word_valid),
             If(self.dma_err,
@@ -528,6 +536,7 @@ class DMA2DOpEngine(LiteXModule):
                     NextValue(wr_word_valid, 0),
                 ),
                 If(cp_buf_avail,
+                    rsz_prime_rd.eq(1),
                     NextValue(cp_rsz_rep,  0),
                     NextValue(cp_rsz_widx, 0),
                     NextState("RSZ_EMIT_PIX"),
@@ -542,6 +551,7 @@ class DMA2DOpEngine(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 If(~wr_word_valid | self.wr_data.ready,
+                    rsz_step_rd.eq(~(rsz_pix_word_last & rsz_pix_rep_last)),
                     NextValue(wr_word_reg,   pix_rd_word),
                     NextValue(wr_word_valid, 1),
                     NextValue(wr_word_last,  rsz_pix_word_last & rsz_pix_rep_last & rsz_row_pix_last),
