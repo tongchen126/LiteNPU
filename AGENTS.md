@@ -60,8 +60,10 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── compiler/                               # [U1-U3] `litexnn.compiler`: ONNX QDQ -> IR -> lowering -> pkg -> emulator
 │   ├── __init__.py
 │   ├── ir.py
-│   ├── frontend_onnx.py
-│   ├── lowering.py
+│   ├── frontend_onnx.py                    # ONNX QDQ/QLinear/W4A8 orchestrator & backward-compatible facade
+│   ├── onnx_frontend/                      # Modular operator-family ONNX parsers, context & IR evaluator
+│   ├── lowering.py                         # Tile blocking, weight packing & `LayerDesc` lowering
+│   ├── lowering_passes.py                  # Pre-lowering graph passes, HW predicates & static arena planner
 │   ├── packer.py
 │   ├── emulator.py
 │   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
@@ -70,20 +72,23 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── pe.py
 │   ├── accum.py
 │   ├── epilogue.py
-│   ├── subengine.py                        # Registered `DMAStreamMux` for peer streaming sub-engines
+│   ├── buffers.py                          # `EpilogueParamBuffer`, `LutTableBuffer`, Ping-Pong & `OutputWordPacker`
+│   ├── zp_comp.py                          # `ZeroPointCompensator` (`row_sum_x` & `col_sum_b` ZP correction)
+│   ├── subengine.py                        # Shared 2D DMA command helpers & registered `DMAStreamMux`
+│   ├── pointwise.py                        # `PointwiseEngine` (`ELEMWISE_ADD/MUL` & standalone `LUT_ACT`)
 │   ├── dma_ops.py                          # `DMA2DOpEngine` (`Concat/Slice/Pad/ResizeNearest`)
 │   ├── spatial2d.py                        # `Spatial2DUnit` (on-the-fly `im2col`/dilated, `DWConv`, `Pool`)
 │   ├── transpose.py                        # `TileTransposeUnit` (dynamic `BMM_DYN` & `TRANSPOSE_2D`)
 │   ├── norm_reduce.py                      # `NormReduceEngine` (`LayerNorm`, `RMSNorm`, `Row-Softmax`)
 │   ├── unpack.py                           # `WeightUnpacker` (`W4A8` 2x-K `128 MAC/cycle` + `GROUP_QUANT`)
-│   └── engine.py
+│   └── engine.py                           # Top-level `TileEngine` matrix FSM & CSRs
 ├── frontend/                               # [U5] `litexnn.frontend`: 2D strided `TensorDMA`
 │   ├── __init__.py
 │   └── dma.py
 ├── software/                               # [U6] `litexnn.software`: VexRiscv bare-metal C99 runtime, scheduler & FW
 │   ├── __init__.py
 │   ├── include/
-│   ├── src/
+│   ├── src/                                # `litexnn_runtime.c`, `litexnn_hw_dispatch.c`, CPU ops, loader & HALs
 │   └── firmware/                           # Model-agnostic persistent RV32 scheduler firmware (`litexnn_scheduler_fw.bin`)
 ├── soc/                                    # [U7] `litexnn.soc`: `LiteXNNCore` & `add_litexnn(soc)`
 │   ├── __init__.py

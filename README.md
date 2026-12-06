@@ -86,8 +86,10 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── example_custom_ip_dma.py                # Standalone LiteDRAM NativePort burst DMA reference
 ├── compiler/                               # ONNX QDQ frontend -> IR -> tile lowering -> packer -> emulator
 │   ├── ir.py                               # Tensor/Op graph IR & quantization metadata
-│   ├── frontend_onnx.py                    # Quantized ONNX QDQ parser & constant folder
-│   ├── lowering.py                         # Tile blocking [TM, TN, TK], weight packing & arena planner
+│   ├── frontend_onnx.py                    # Quantized ONNX QDQ orchestrator & public facade
+│   ├── onnx_frontend/                      # Modular operator-family ONNX extractors & IR evaluator
+│   ├── lowering.py                         # Tile blocking [TM, TN, TK], weight packing & `LayerDesc` builder
+│   ├── lowering_passes.py                  # Pre-lowering graph passes, HW predicates & static arena planner
 │   ├── packer.py                           # Binary `litexnn_pkg.bin` serializer + CRC32
 │   ├── emulator.py                         # Bit-exact `GoldenTileEmulator` reference
 │   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
@@ -95,18 +97,21 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── pe.py                               # `SIMD_K x LANES_N` parallel INT8 MAC array
 │   ├── accum.py                            # Output-stationary `[TM, TN]` INT32 accumulator bank
 │   ├── epilogue.py                         # 64-bit requantization, zero-point offset, clamp/ReLU
-│   ├── subengine.py                        # Registered `DMAStreamMux` for peer streaming sub-engines
+│   ├── buffers.py                          # `EpilogueParamBuffer`, `LutTableBuffer`, Ping-Pong & `OutputWordPacker`
+│   ├── zp_comp.py                          # `ZeroPointCompensator` (`row_sum_x` & `col_sum_b` ZP math)
+│   ├── subengine.py                        # Shared 2D DMA command helpers & registered `DMAStreamMux`
+│   ├── pointwise.py                        # `PointwiseEngine` (`ELEMWISE_ADD/MUL` & standalone `LUT_ACT`)
 │   ├── dma_ops.py                          # `DMA2DOpEngine` (`Concat`, `Slice`, `Pad`, `ResizeNearest`)
 │   ├── spatial2d.py                        # `Spatial2DUnit` (on-the-fly `im2col`, dilated, `DWConv`, `Pool`)
 │   ├── transpose.py                        # `TileTransposeUnit` (dynamic `BMM_DYN` & `TRANSPOSE_2D`)
 │   ├── norm_reduce.py                      # `NormReduceEngine` (`LayerNorm`, `RMSNorm`, `Row-Softmax`)
 │   ├── unpack.py                           # `WeightUnpacker` (`W4A8` `128 MAC/cyc` 2x-K + `GROUP_QUANT`)
-│   └── engine.py                           # Top-level `TileEngine` sequencing FSM, LUTs & CSRs
+│   └── engine.py                           # Top-level `TileEngine` matrix FSM & CSRs
 ├── frontend/                               # High-bandwidth memory movers
 │   └── dma.py                              # 2D strided `TensorDMA` (`LiteDRAMNativePort` / Wishbone)
 ├── software/                               # Bare-metal C99 runtime & persistent RV32 firmware
 │   ├── include/                            # C99 runtime ABI, HAL & scheduler headers
-│   ├── src/                                # Graph executor, `im2col`, CPU fallback ops & host HAL
+│   ├── src/                                # Graph executor, HW tile dispatchers, CPU fallback ops & HALs
 │   └── firmware/                           # Model-agnostic scheduler FW (`litexnn_scheduler_fw.bin`)
 ├── soc/                                    # LiteX SoC integration wrapper
 │   └── integration.py                      # `LiteXNNCore` CSRs, interrupts & `add_litexnn(soc)`

@@ -19,7 +19,10 @@ from litexnn.common import (
     SPATIAL_AUX_POOL_BYPASS,
     HardwareConfig,
 )
-from litexnn.core.subengine import DMA_CMD_LAYOUT
+from litexnn.core.subengine import (
+    DMA_CMD_LAYOUT,
+    act_issue_dma_cmd,
+)
 
 
 # 2D Spatial Sliding-Window Building Block ---------------------------------------------------------
@@ -624,16 +627,15 @@ class Spatial2DUnit(LiteXModule):
         )
 
         fsm.act("IM2COL_ISSUE_RD",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(pix_addr_r),
-            self.rd_cmd.row_bytes.eq(tk),
-            self.rd_cmd.num_rows.eq(1),
-            self.rd_cmd.row_stride.eq(tk),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                NextValue(beat_idx, 0),
-                NextState("IM2COL_LOAD_RD"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base      = pix_addr_r,
+                row_bytes = tk,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(beat_idx, 0),
+                    NextState("IM2COL_LOAD_RD"),
+                ],
             ),
         )
 
@@ -660,16 +662,15 @@ class Spatial2DUnit(LiteXModule):
         # Mode 2: Window Reduction (`DW_CONV`, `MAXPOOL`, `AVGPOOL` / `GLOBAL_AVGPOOL`)
         # ------------------------------------------------------------------------------------------
         fsm.act("RED_ISSUE_W",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(tap_w_addr_r),
-            self.rd_cmd.row_bytes.eq(tn),
-            self.rd_cmd.num_rows.eq(1),
-            self.rd_cmd.row_stride.eq(tn),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                NextValue(beat_idx, 0),
-                NextState("RED_LOAD_W"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base      = tap_w_addr_r,
+                row_bytes = tn,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(beat_idx, 0),
+                    NextState("RED_LOAD_W"),
+                ],
             ),
         )
 
@@ -734,16 +735,15 @@ class Spatial2DUnit(LiteXModule):
         )
 
         fsm.act("RED_ISSUE_ACT",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(pix_addr_r),
-            self.rd_cmd.row_bytes.eq(tn),
-            self.rd_cmd.num_rows.eq(1),
-            self.rd_cmd.row_stride.eq(tn),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                NextValue(beat_idx, 0),
-                NextState("RED_LOAD_ACT"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base      = pix_addr_r,
+                row_bytes = tn,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(beat_idx, 0),
+                    NextState("RED_LOAD_ACT"),
+                ],
             ),
         )
 

@@ -15,7 +15,10 @@ from litexnn.common import (
     HWOpMode,
     SOFTMAX_EXP_LUT_Q16,
 )
-from litexnn.core.subengine import DMA_CMD_LAYOUT
+from litexnn.core.subengine import (
+    DMA_CMD_LAYOUT,
+    act_issue_dma_cmd,
+)
 
 
 # Row Normalization & Softmax Peer Sub-Engine ------------------------------------------------------
@@ -537,19 +540,18 @@ class NormReduceEngine(LiteXModule):
 
         # 1. Load Parameter Table (`ChannelEpilogue` records from `epi_base`) ----------------------
         fsm.act("PARAM_ISSUE_RD",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(self.epi_base),
-            self.rd_cmd.row_bytes.eq(param_bytes_tot),
-            self.rd_cmd.num_rows.eq(1),
-            self.rd_cmd.row_stride.eq(param_bytes_tot),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                NextValue(param_beat_cnt, 0),
-                NextValue(param_sub_idx,  0),
-                NextValue(param_rec_idx,  0),
-                NextValue(param_fld_idx,  0),
-                NextState("PARAM_LOAD"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base      = self.epi_base,
+                row_bytes = param_bytes_tot,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(param_beat_cnt, 0),
+                    NextValue(param_sub_idx,  0),
+                    NextValue(param_rec_idx,  0),
+                    NextValue(param_fld_idx,  0),
+                    NextState("PARAM_LOAD"),
+                ],
             ),
         )
 
@@ -599,19 +601,18 @@ class NormReduceEngine(LiteXModule):
 
         # 2. Row DMA Read & Pass-1 Reduction (`r_max` / `sum_d` over `0 .. c_valid - 1`) -----------
         fsm.act("ROW_ISSUE_RD",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(cur_in_addr),
-            self.rd_cmd.row_bytes.eq(row_b_lat),
-            self.rd_cmd.num_rows.eq(1),
-            self.rd_cmd.row_stride.eq(row_b_lat),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                NextValue(col_idx,   0),
-                NextValue(byte_sub,  0),
-                NextValue(r_max_s16, Mux(self.in_is_u8, Constant(0, (16, True)), Constant(-128, (16, True)))),
-                NextValue(sum_d_s24, 0),
-                NextState("ROW_LOAD_P1"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base      = cur_in_addr,
+                row_bytes = row_b_lat,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(col_idx,   0),
+                    NextValue(byte_sub,  0),
+                    NextValue(r_max_s16, Mux(self.in_is_u8, Constant(0, (16, True)), Constant(-128, (16, True)))),
+                    NextValue(sum_d_s24, 0),
+                    NextState("ROW_LOAD_P1"),
+                ],
             ),
         )
 
@@ -852,23 +853,22 @@ class NormReduceEngine(LiteXModule):
 
         # 5. Row Write Command & Registered Pass-3 Element Emission --------------------------------
         fsm.act("ROW_ISSUE_WR",
-            self.wr_cmd.valid.eq(1),
-            self.wr_cmd.base.eq(cur_out_addr),
-            self.wr_cmd.row_bytes.eq(row_b_lat),
-            self.wr_cmd.num_rows.eq(1),
-            self.wr_cmd.row_stride.eq(row_b_lat),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.wr_cmd.ready,
-                NextValue(col_idx,      0),
-                NextValue(pack_sub,     0),
-                NextValue(wr_valid_reg, 0),
-                NextValue(wr_last_reg,  0),
-                If(is_sm_lat,
-                    NextState("SM_EMIT_WAIT"),
-                ).Else(
-                    NextState("NORM_EMIT_WAIT"),
-                ),
+            *act_issue_dma_cmd(
+                self.wr_cmd,
+                base      = cur_out_addr,
+                row_bytes = row_b_lat,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(col_idx,      0),
+                    NextValue(pack_sub,     0),
+                    NextValue(wr_valid_reg, 0),
+                    NextValue(wr_last_reg,  0),
+                    If(is_sm_lat,
+                        NextState("SM_EMIT_WAIT"),
+                    ).Else(
+                        NextState("NORM_EMIT_WAIT"),
+                    ),
+                ],
             ),
         )
 

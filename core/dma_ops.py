@@ -12,7 +12,10 @@ from litex.gen import *
 from litex.soc.interconnect import stream
 
 from litexnn.common import DMAOpSubMode
-from litexnn.core.subengine import DMA_CMD_LAYOUT
+from litexnn.core.subengine import (
+    DMA_CMD_LAYOUT,
+    act_issue_dma_cmd,
+)
 
 
 # 2D Streaming DMA Sub-Engine ----------------------------------------------------------------------
@@ -290,31 +293,31 @@ class DMA2DOpEngine(LiteXModule):
         )
 
         ld_fsm.act("COPY_ISSUE_RD",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(self.in_base),
-            self.rd_cmd.row_bytes.eq(self.row_bytes),
-            self.rd_cmd.num_rows.eq(num_rows),
-            self.rd_cmd.row_stride.eq(self.in_row_stride),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                set_copy_rd.eq(1),
-                clr_ld_active.eq(1),
-                NextState("IDLE"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base       = self.in_base,
+                row_bytes  = self.row_bytes,
+                num_rows   = num_rows,
+                row_stride = self.in_row_stride,
+                dma_err    = self.dma_err,
+                on_ready   = [
+                    set_copy_rd.eq(1),
+                    clr_ld_active.eq(1),
+                    NextState("IDLE"),
+                ],
             ),
         )
 
         ld_fsm.act("RSZ_ISSUE_RD",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(ld_rsz_in_addr),
-            self.rd_cmd.row_bytes.eq(rsz_in_rbytes_r),
-            self.rd_cmd.num_rows.eq(1),
-            self.rd_cmd.row_stride.eq(rsz_in_rbytes_r),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                NextValue(ld_rsz_iw, 0),
-                NextState("RSZ_WAIT_SLOT"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base      = ld_rsz_in_addr,
+                row_bytes = rsz_in_rbytes_r,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(ld_rsz_iw, 0),
+                    NextState("RSZ_WAIT_SLOT"),
+                ],
             ),
         )
 
@@ -424,17 +427,18 @@ class DMA2DOpEngine(LiteXModule):
         )
 
         cp_fsm.act("COPY_ISSUE_WR",
-            self.wr_cmd.valid.eq(1),
-            self.wr_cmd.base.eq(self.out_base),
-            self.wr_cmd.row_bytes.eq(self.row_bytes),
-            self.wr_cmd.num_rows.eq(num_rows),
-            self.wr_cmd.row_stride.eq(self.out_row_stride),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.wr_cmd.ready,
-                NextValue(wr_word_valid, 0),
-                NextValue(wr_word_last,  0),
-                NextState("COPY_RUN"),
+            *act_issue_dma_cmd(
+                self.wr_cmd,
+                base       = self.out_base,
+                row_bytes  = self.row_bytes,
+                num_rows   = num_rows,
+                row_stride = self.out_row_stride,
+                dma_err    = self.dma_err,
+                on_ready   = [
+                    NextValue(wr_word_valid, 0),
+                    NextValue(wr_word_last,  0),
+                    NextState("COPY_RUN"),
+                ],
             ),
         )
 
@@ -462,17 +466,18 @@ class DMA2DOpEngine(LiteXModule):
 
         # Submode 1: 2D Strided Constant Fill (`FILL_CONST`).
         cp_fsm.act("FILL_ISSUE_WR",
-            self.wr_cmd.valid.eq(1),
-            self.wr_cmd.base.eq(self.out_base),
-            self.wr_cmd.row_bytes.eq(self.row_bytes),
-            self.wr_cmd.num_rows.eq(num_rows),
-            self.wr_cmd.row_stride.eq(self.out_row_stride),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.wr_cmd.ready,
-                NextValue(wr_word_valid, 0),
-                NextValue(wr_word_last,  0),
-                NextState("FILL_RUN"),
+            *act_issue_dma_cmd(
+                self.wr_cmd,
+                base       = self.out_base,
+                row_bytes  = self.row_bytes,
+                num_rows   = num_rows,
+                row_stride = self.out_row_stride,
+                dma_err    = self.dma_err,
+                on_ready   = [
+                    NextValue(wr_word_valid, 0),
+                    NextValue(wr_word_last,  0),
+                    NextState("FILL_RUN"),
+                ],
             ),
         )
 
@@ -499,18 +504,17 @@ class DMA2DOpEngine(LiteXModule):
 
         # Submode 2: Nearest-Neighbor Spatial Upsampling (`RESIZE_NN`).
         cp_fsm.act("RSZ_ISSUE_WR",
-            self.wr_cmd.valid.eq(1),
-            self.wr_cmd.base.eq(cp_rsz_out_addr),
-            self.wr_cmd.row_bytes.eq(rsz_out_rbytes_r),
-            self.wr_cmd.num_rows.eq(1),
-            self.wr_cmd.row_stride.eq(rsz_out_rbytes_r),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.wr_cmd.ready,
-                NextValue(cp_rsz_iw,     0),
-                NextValue(wr_word_valid, 0),
-                NextValue(wr_word_last,  0),
-                NextState("RSZ_WAIT_PIX"),
+            *act_issue_dma_cmd(
+                self.wr_cmd,
+                base      = cp_rsz_out_addr,
+                row_bytes = rsz_out_rbytes_r,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(cp_rsz_iw,     0),
+                    NextValue(wr_word_valid, 0),
+                    NextValue(wr_word_last,  0),
+                    NextState("RSZ_WAIT_PIX"),
+                ],
             ),
         )
 

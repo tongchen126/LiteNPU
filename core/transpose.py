@@ -12,7 +12,10 @@ from litex.gen import *
 from litex.soc.interconnect import stream
 
 from litexnn.common import HardwareConfig
-from litexnn.core.subengine import DMA_CMD_LAYOUT
+from litexnn.core.subengine import (
+    DMA_CMD_LAYOUT,
+    act_issue_dma_cmd,
+)
 
 
 # On-Chip Tile Transpose & Dynamic BMM Packer Unit -------------------------------------------------
@@ -420,17 +423,18 @@ class TileTransposeUnit(LiteXModule):
         ]
 
         fsm.act("BMM_ISSUE_RD",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(bmm_rd_base_r),
-            self.rd_cmd.row_bytes.eq(bmm_rd_bytes),
-            self.rd_cmd.num_rows.eq(bmm_rd_rows),
-            self.rd_cmd.row_stride.eq(self.in2_stride),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                NextValue(rd_row_cnt,  0),
-                NextValue(rd_word_cnt, 0),
-                NextState("BMM_LOAD_RD"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base       = bmm_rd_base_r,
+                row_bytes  = bmm_rd_bytes,
+                num_rows   = bmm_rd_rows,
+                row_stride = self.in2_stride,
+                dma_err    = self.dma_err,
+                on_ready   = [
+                    NextValue(rd_row_cnt,  0),
+                    NextValue(rd_word_cnt, 0),
+                    NextState("BMM_LOAD_RD"),
+                ],
             ),
         )
 
@@ -496,17 +500,18 @@ class TileTransposeUnit(LiteXModule):
 
         # 2. `TRANSPOSE_2D` `[eff_m, eff_n] -> [eff_n, TM]` Read & Write States --------------------
         fsm.act("TR_ISSUE_RD",
-            self.rd_cmd.valid.eq(1),
-            self.rd_cmd.base.eq(self.in_base),
-            self.rd_cmd.row_bytes.eq(tn),
-            self.rd_cmd.num_rows.eq(eff_m_lat),
-            self.rd_cmd.row_stride.eq(self.in_row_stride),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.rd_cmd.ready,
-                NextValue(rd_row_cnt,  0),
-                NextValue(rd_word_cnt, 0),
-                NextState("TR_LOAD_RD"),
+            *act_issue_dma_cmd(
+                self.rd_cmd,
+                base       = self.in_base,
+                row_bytes  = tn,
+                num_rows   = eff_m_lat,
+                row_stride = self.in_row_stride,
+                dma_err    = self.dma_err,
+                on_ready   = [
+                    NextValue(rd_row_cnt,  0),
+                    NextValue(rd_word_cnt, 0),
+                    NextState("TR_LOAD_RD"),
+                ],
             ),
         )
 
@@ -530,19 +535,20 @@ class TileTransposeUnit(LiteXModule):
         )
 
         fsm.act("TR_ISSUE_WR",
-            self.wr_cmd.valid.eq(1),
-            self.wr_cmd.base.eq(self.out_base),
-            self.wr_cmd.row_bytes.eq(tm),
-            self.wr_cmd.num_rows.eq(eff_n_lat),
-            self.wr_cmd.row_stride.eq(self.out_row_stride),
-            If(self.dma_err,
-                NextState("IDLE"),
-            ).Elif(self.wr_cmd.ready,
-                NextValue(emit_n_cnt,   0),
-                NextValue(emit_w_cnt,   0),
-                NextValue(wr_valid_reg, 0),
-                NextValue(wr_last_reg,  0),
-                NextState("TR_EMIT"),
+            *act_issue_dma_cmd(
+                self.wr_cmd,
+                base       = self.out_base,
+                row_bytes  = tm,
+                num_rows   = eff_n_lat,
+                row_stride = self.out_row_stride,
+                dma_err    = self.dma_err,
+                on_ready   = [
+                    NextValue(emit_n_cnt,   0),
+                    NextValue(emit_w_cnt,   0),
+                    NextValue(wr_valid_reg, 0),
+                    NextValue(wr_last_reg,  0),
+                    NextState("TR_EMIT"),
+                ],
             ),
         )
 

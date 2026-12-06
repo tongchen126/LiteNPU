@@ -30,6 +30,7 @@ setup(
     packages                      = [
         "litexnn",
         "litexnn.compiler",
+        "litexnn.compiler.onnx_frontend",
         "litexnn.core",
         "litexnn.frontend",
         "litexnn.soc",
@@ -42,7 +43,7 @@ setup(
     ],
     include_package_data          = True,
     package_data                  = {
-        "litexnn.software": ["include/*.h", "src/*.c", "firmware/*"],
+        "litexnn.software": ["include/*.h", "src/*.c", "src/*.h", "firmware/*"],
     },
     test_suite                    = "test",
     keywords                      = "ONNX FPGA LiteX neural-network quantization INT8",

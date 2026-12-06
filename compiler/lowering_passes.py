@@ -1,0 +1,1201 @@
+#
+# This file is part of LiteXNN.
+#
+# Copyright (c) 2026 LiteXNN Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Pre-lowering graph transforms, HW capability predicates, and static liveness arena planner (Unit U2)."""
+
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from litexnn.common import (
+    LITEXNN_ALIGN_BYTES,
+    TRANSPOSE_SUBOP_MAT2D,
+    TRANSPOSE_SUBOP_SWAP_MID,
+    DType,
+    HWFeature,
+    HardwareConfig,
+    OpType,
+    _from_s8_for_dtype,
+    align_up,
+)
+from litexnn.compiler.ir import LayerIR, TensorIR
+
+
+# Arena Allocation Struct --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ArenaAllocation:
+    """Static byte interval `[offset, offset + size_bytes)` assigned to a tensor in DDR arena."""
+    name:       str
+    offset:     int
+    size_bytes: int
+    first_step: int
+    last_step:  int
+
+
+# Fused LUT & Pre-Lowering Graph Transforms --------------------------------------------------------
+
+_FUSABLE_PRE_OPS = (
+    OpType.CONV2D,
+    OpType.DEPTHWISE_CONV2D,
+    OpType.CONV_TRANSPOSE2D,
+    OpType.GEMM,
+    OpType.BATCHED_MATMUL,
+    OpType.ELEMWISE_ADD,
+    OpType.ELEMWISE_MUL,
+)
+
+_SPATIAL_POOL_OPS = (
+    OpType.MAXPOOL2D,
+    OpType.AVGPOOL2D,
+    OpType.GLOBAL_AVGPOOL2D,
+)
+
+
+def _resolve_alias_root(alias_parent: dict[str, str], tname: str) -> str:
+    while tname in alias_parent:
+        tname = alias_parent[tname]
+    return tname
+
+
+def _decompose_conv_transpose_layers(
+    layers: list[LayerIR],
+    tensors: dict[str, TensorIR],
+) -> tuple[list[LayerIR], dict[str, TensorIR]]:
+    """Lower eligible `CONV_TRANSPOSE2D` (`dh==1, dw==1, group==1`) into HW `CONV2D` + sub-pixel interleave."""
+    out_layers: list[LayerIR] = []
+    out_tensors               = dict(tensors)
+
+    for ly in layers:
+        if ly.op_type != OpType.CONV_TRANSPOSE2D:
+            out_layers.append(ly)
+            continue
+
+        kh, kw                     = ly.kernel_shape
+        sh, sw                     = ly.strides
+        dh, dw                     = ly.dilations
+        pad_t, pad_l, pad_b, pad_r = ly.pads
+        sub_kh                     = (kh + sh - 1) // sh
+        sub_kw                     = (kw + sw - 1) // sw
+        sub_out_c                  = ly.out_c * sh * sw
+
+        can_decompose = (
+            ly.w_dtype in (DType.INT8, DType.UINT8, DType.INT4, DType.UINT4) and
+            (ly.group_size == 0 or (ly.in_c % ly.group_size) == 0) and
+            (dh, dw) == (1, 1) and
+            ly.group == 1 and
+            1 <= sh <= 15 and
+            1 <= sw <= 15 and
+            1 <= sub_kh <= 15 and
+            1 <= sub_kw <= 15 and
+            sub_out_c <= 65535
+        )
+        if not can_decompose:
+            out_layers.append(ly)
+            continue
+
+        if sh == 1 and sw == 1:
+            w_4d   = ly.weights_nhwc_i8.reshape(ly.out_c, kh, kw, ly.in_c)
+            w_flip = np.ascontiguousarray(w_4d[:, ::-1, ::-1, :]).reshape(ly.out_c, kh * kw * ly.in_c)
+            eff_pt = kh - 1 - pad_t
+            eff_pl = kw - 1 - pad_l
+            eff_pb = ly.out_h - ly.in_h + kh - 1 - eff_pt
+            eff_pr = ly.out_w - ly.in_w + kw - 1 - eff_pl
+            if min(eff_pt, eff_pl, eff_pb, eff_pr) >= 0 and max(eff_pt, eff_pl, eff_pb, eff_pr) <= 255:
+                gm_flip = ly.g_mult_u16
+                gz_flip = ly.g_wzp_s8
+                sc_flip = ly.w_scales_ng
+                zp_flip = ly.w_zp_ng
+                if ly.group_size > 0:
+                    g_per_tap = ly.in_c // ly.group_size
+
+                    def _flip_tap_grid(arr: np.ndarray | None) -> np.ndarray | None:
+                        if arr is None:
+                            return None
+                        return np.ascontiguousarray(
+                            arr.reshape(ly.out_c, kh, kw, g_per_tap)[:, ::-1, ::-1, :]
+                        ).reshape(ly.out_c, -1)
+
+                    gm_flip = _flip_tap_grid(gm_flip)
+                    gz_flip = _flip_tap_grid(gz_flip)
+                    sc_flip = _flip_tap_grid(sc_flip)
+                    zp_flip = _flip_tap_grid(zp_flip)
+
+                out_layers.append(replace(
+                    ly,
+                    op_type         = OpType.CONV2D,
+                    pads            = (eff_pt, eff_pl, eff_pb, eff_pr),
+                    weights_nhwc_i8 = w_flip,
+                    g_mult_u16      = gm_flip,
+                    g_wzp_s8        = gz_flip,
+                    w_scales_ng     = sc_flip,
+                    w_zp_ng         = zp_flip,
+                ))
+                continue
+            out_layers.append(ly)
+            continue
+
+        if pad_t > 255 or pad_l > 255 or (sub_kh - 1) > 255 or (sub_kw - 1) > 255:
+            out_layers.append(ly)
+            continue
+
+        c_in       = ly.in_c
+        is_w4      = ly.w_dtype in (DType.INT4, DType.UINT4)
+        is_u4      = (ly.w_dtype == DType.UINT4)
+        zx_s       = (int(ly.in_zp) - 128) if ly.in_dtype == DType.UINT8 else int(ly.in_zp)
+        w_orig     = ly.weights_nhwc_i8.reshape(ly.out_c, kh, kw, c_in)
+        wzp_raw_oc = (
+            np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).astype(np.uint8)
+            if ly.w_zp_raw is not None
+            else np.full(
+                (ly.out_c,),
+                128 if ly.w_dtype == DType.UINT8 else (8 if is_u4 else 0),
+                dtype=np.uint8,
+            )
+        )
+        wzp_s8_oc = (
+            np.broadcast_to(ly.w_zp_s8, (ly.out_c,)).astype(np.int8)
+            if ly.w_zp_s8 is not None
+            else np.zeros((ly.out_c,), dtype=np.int8)
+        )
+        eff_b_oc    = np.broadcast_to(ly.effective_bias_i32, (ly.out_c,)).astype(np.int64)
+        mult_oc     = np.broadcast_to(ly.mult_i32, (ly.out_c,)).astype(np.int32)
+        rsh_oc      = np.broadcast_to(ly.rshift_u8, (ly.out_c,)).astype(np.uint8)
+        mult_sub    = np.tile(mult_oc, sh * sw)
+        rsh_sub     = np.tile(rsh_oc, sh * sw)
+        wzp_raw_sub = np.tile(wzp_raw_oc, sh * sw)
+        wzp_s8_sub  = np.tile(wzp_s8_oc, sh * sw)
+
+        gm_sub_2d: np.ndarray | None = None
+        gz_sub_2d: np.ndarray | None = None
+        sc_sub_2d: np.ndarray | None = None
+        zp_sub_2d: np.ndarray | None = None
+
+        if ly.group_size > 0:
+            gsz       = int(ly.group_size)
+            g_per_tap = c_in // gsz
+            gm_orig   = ly.g_mult_u16.reshape(ly.out_c, kh, kw, g_per_tap)
+            gz_orig   = (
+                ly.g_wzp_s8.reshape(ly.out_c, kh, kw, g_per_tap)
+                if ly.g_wzp_s8 is not None
+                else np.zeros((ly.out_c, kh, kw, g_per_tap), dtype=np.int8)
+            )
+            orig_w_s   = (w_orig.astype(np.int32) - 8) if is_u4 else w_orig.astype(np.int32)
+            orig_w_blk = orig_w_s.reshape(ly.out_c, kh, kw, g_per_tap, gsz)
+            orig_weighted_sum = (
+                (orig_w_blk - gz_orig.astype(np.int32)[..., None]).astype(np.int64).sum(axis=-1) *
+                gm_orig.astype(np.int64)
+            ).sum(axis=(1, 2, 3))
+            b_int_oc = eff_b_oc + np.int64(zx_s) * orig_weighted_sum
+
+            w_sub  = np.full((sh * sw, ly.out_c, sub_kh, sub_kw, c_in), 8 if is_u4 else 0, dtype=np.int8)
+            gm_sub = np.zeros((sh * sw, ly.out_c, sub_kh, sub_kw, g_per_tap), dtype=np.uint16)
+            gz_sub = np.zeros((sh * sw, ly.out_c, sub_kh, sub_kw, g_per_tap), dtype=np.int8)
+            sc_sub = (
+                np.zeros((sh * sw, ly.out_c, sub_kh, sub_kw, g_per_tap), dtype=np.float32)
+                if ly.w_scales_ng is not None else None
+            )
+            zp_sub = (
+                np.full(
+                    (sh * sw, ly.out_c, sub_kh, sub_kw, g_per_tap),
+                    8 if is_u4 else 0,
+                    dtype=(np.uint8 if is_u4 else np.int8),
+                )
+                if ly.w_zp_ng is not None else None
+            )
+            sc_orig = ly.w_scales_ng.reshape(ly.out_c, kh, kw, g_per_tap) if sc_sub is not None else None
+            zp_orig = ly.w_zp_ng.reshape(ly.out_c, kh, kw, g_per_tap)     if zp_sub is not None else None
+
+            for kh_i in range(kh):
+                ph, qh = kh_i % sh, kh_i // sh
+                uh     = sub_kh - 1 - qh
+                for kw_i in range(kw):
+                    pw, qw                     = kw_i % sw, kw_i // sw
+                    uw                         = sub_kw - 1 - qw
+                    p_idx                      = ph * sw + pw
+                    w_sub[p_idx, :, uh, uw, :]  = w_orig[:, kh_i, kw_i, :]
+                    gm_sub[p_idx, :, uh, uw, :] = gm_orig[:, kh_i, kw_i, :]
+                    gz_sub[p_idx, :, uh, uw, :] = gz_orig[:, kh_i, kw_i, :]
+                    if sc_sub is not None and sc_orig is not None:
+                        sc_sub[p_idx, :, uh, uw, :] = sc_orig[:, kh_i, kw_i, :]
+                    if zp_sub is not None and zp_orig is not None:
+                        zp_sub[p_idx, :, uh, uw, :] = zp_orig[:, kh_i, kw_i, :]
+
+            w_sub_2d  = np.ascontiguousarray(w_sub.reshape(sub_out_c, sub_kh * sub_kw * c_in))
+            gm_sub_2d = np.ascontiguousarray(gm_sub.reshape(sub_out_c, -1))
+            gz_sub_2d = np.ascontiguousarray(gz_sub.reshape(sub_out_c, -1))
+            if sc_sub is not None:
+                sc_sub_2d = np.ascontiguousarray(sc_sub.reshape(sub_out_c, -1))
+            if zp_sub is not None:
+                zp_sub_2d = np.ascontiguousarray(zp_sub.reshape(sub_out_c, -1))
+
+            sub_w_s   = (w_sub_2d.astype(np.int32) - 8) if is_u4 else w_sub_2d.astype(np.int32)
+            sub_w_blk = sub_w_s.reshape(sub_out_c, -1, gsz)
+            sub_weighted_sum = (
+                (sub_w_blk - gz_sub_2d.astype(np.int32)[..., None]).astype(np.int64).sum(axis=-1) *
+                gm_sub_2d.astype(np.int64)
+            ).sum(axis=1)
+            b_int_sub = np.tile(b_int_oc, sh * sw)
+            eff_b_sub = np.clip(b_int_sub - np.int64(zx_s) * sub_weighted_sum, -2147483648, 2147483647).astype(np.int32)
+            raw_b_sub = np.zeros((sub_out_c,), dtype=np.int32)
+        else:
+            fill_oc = (
+                (wzp_raw_oc.astype(np.int8) if is_u4 else wzp_s8_oc.astype(np.int8))
+                if is_w4
+                else wzp_raw_oc.view(np.int8)
+            )
+            w_sub = np.empty((sh * sw, ly.out_c, sub_kh, sub_kw, c_in), dtype=np.int8)
+            for p in range(sh * sw):
+                w_sub[p] = fill_oc[:, None, None, None]
+
+            for kh_i in range(kh):
+                ph, qh = kh_i % sh, kh_i // sh
+                uh     = sub_kh - 1 - qh
+                for kw_i in range(kw):
+                    pw, qw                            = kw_i % sw, kw_i // sw
+                    uw                                = sub_kw - 1 - qw
+                    w_sub[ph * sw + pw, :, uh, uw, :] = w_orig[:, kh_i, kw_i, :]
+
+            w_sub_2d = np.ascontiguousarray(w_sub.reshape(sub_out_c, sub_kh * sub_kw * c_in))
+            if is_w4:
+                orig_s        = (w_orig.reshape(ly.out_c, -1).astype(np.int32) - 8) if is_u4 else w_orig.reshape(ly.out_c, -1).astype(np.int32)
+                orig_diff_sum = (orig_s - wzp_s8_oc.astype(np.int32)[:, None]).astype(np.int64).sum(axis=1)
+                b_int_oc      = eff_b_oc + np.int64(zx_s) * orig_diff_sum
+                w_sub_s       = (w_sub_2d.astype(np.int32) - 8) if is_u4 else w_sub_2d.astype(np.int32)
+                w_diff_sum    = (w_sub_s - wzp_s8_sub.astype(np.int32)[:, None]).astype(np.int64).sum(axis=1)
+                eff_b_sub     = np.clip(np.tile(b_int_oc, sh * sw) - np.int64(zx_s) * w_diff_sum, -2147483648, 2147483647).astype(np.int32)
+                raw_b_sub     = np.zeros((sub_out_c,), dtype=np.int32)
+            else:
+                b_int_oc = (
+                    np.broadcast_to(ly.raw_bias_i32, (ly.out_c,)).astype(np.int64)
+                    if ly.raw_bias_i32 is not None
+                    else np.zeros((ly.out_c,), dtype=np.int64)
+                )
+                raw_b_sub  = np.tile(b_int_oc.astype(np.int32), sh * sw)
+                w_sub_s8   = (w_sub_2d.view(np.uint8).astype(np.int32) - 128) if ly.w_dtype == DType.UINT8 else w_sub_2d.astype(np.int32)
+                w_diff_sum = (w_sub_s8 - wzp_s8_sub.astype(np.int32)[:, None]).astype(np.int64).sum(axis=1)
+                eff_b_sub  = (raw_b_sub.astype(np.int64) - np.int64(zx_s) * w_diff_sum).astype(np.int32)
+
+        sub_h      = ly.in_h + sub_kh - 1
+        sub_w      = ly.in_w + sub_kw - 1
+        mid_name   = f"{ly.output}__deconv_sub_{len(out_tensors)}"
+        t_orig_out = out_tensors[ly.output]
+        out_tensors[mid_name] = TensorIR(
+            name         = mid_name,
+            shape_nhwc   = (sub_h, sub_w, sub_out_c),
+            dtype        = ly.out_dtype,
+            quant_scheme = ly.quant_scheme,
+            scale        = t_orig_out.scale.copy(),
+            zero_point   = int(t_orig_out.zero_point),
+        )
+
+        interleave_fill_zp = int(t_orig_out.zero_point)
+        if np.any(b_int_oc != 0) and (
+            (ly.out_h + pad_t) > (sub_h * sh) or (ly.out_w + pad_l) > (sub_w * sw)
+        ):
+            del out_tensors[mid_name]
+            out_layers.append(ly)
+            continue
+        if ly.fused_lut and ly.lut_bytes is not None:
+            pre_zp_idx         = ly.out_zp & 0xFF
+            interleave_fill_zp = _from_s8_for_dtype(int(ly.lut_bytes[pre_zp_idx]), int(ly.out_dtype))
+
+        sub_conv = LayerIR(
+            name               = f"{ly.name}_subconv",
+            op_type            = OpType.CONV2D,
+            inputs             = [ly.inputs[0]],
+            output             = mid_name,
+            act_type           = ly.act_type,
+            in_dtype           = ly.in_dtype,
+            w_dtype            = ly.w_dtype,
+            out_dtype          = ly.out_dtype,
+            quant_scheme       = ly.quant_scheme,
+            in_h               = ly.in_h,
+            in_w               = ly.in_w,
+            in_c               = c_in,
+            out_h              = sub_h,
+            out_w              = sub_w,
+            out_c              = sub_out_c,
+            kernel_shape       = (sub_kh, sub_kw),
+            strides            = (1, 1),
+            dilations          = (1, 1),
+            pads               = (sub_kh - 1, sub_kw - 1, sub_kh - 1, sub_kw - 1),
+            group              = 1,
+            in_zp              = ly.in_zp,
+            out_zp             = ly.out_zp,
+            clamp_min          = ly.clamp_min,
+            clamp_max          = ly.clamp_max,
+            weights_nhwc_i8    = w_sub_2d,
+            w_zp_s8            = wzp_s8_sub,
+            w_zp_raw           = wzp_raw_sub,
+            raw_bias_i32       = raw_b_sub,
+            effective_bias_i32 = eff_b_sub,
+            mult_i32           = mult_sub,
+            rshift_u8          = rsh_sub,
+            lut_bytes          = ly.lut_bytes,
+            fused_lut          = ly.fused_lut,
+            pre_lut_dtype      = ly.pre_lut_dtype,
+            in1_scale          = ly.in1_scale,
+            out_scale          = ly.out_scale,
+            group_size         = ly.group_size,
+            w_scales_ng        = sc_sub_2d,
+            w_zp_ng            = zp_sub_2d,
+            g_mult_u16         = gm_sub_2d,
+            g_wzp_s8           = gz_sub_2d,
+        )
+        interleave = LayerIR(
+            name              = f"{ly.name}_interleave",
+            op_type           = OpType.CONV_TRANSPOSE2D,
+            inputs            = [mid_name],
+            output            = ly.output,
+            in_dtype          = ly.out_dtype,
+            out_dtype         = ly.out_dtype,
+            quant_scheme      = ly.quant_scheme,
+            in_h              = sub_h,
+            in_w              = sub_w,
+            in_c              = sub_out_c,
+            out_h             = ly.out_h,
+            out_w             = ly.out_w,
+            out_c             = ly.out_c,
+            strides           = (sh, sw),
+            pads              = (pad_t, pad_l, 0, 0),
+            in_zp             = interleave_fill_zp,
+            out_zp            = interleave_fill_zp,
+            deconv_interleave = True,
+            in1_scale         = ly.out_scale,
+            out_scale         = ly.out_scale,
+        )
+        out_layers.append(sub_conv)
+        out_layers.append(interleave)
+
+    return out_layers, out_tensors
+
+
+def _insert_spatial2d_entry_pad_if_needed(
+    layers: list[LayerIR],
+    tensors: dict[str, TensorIR],
+    input_name: str,
+    hw_config: HardwareConfig,
+) -> tuple[list[LayerIR], dict[str, TensorIR]]:
+    """Insert a fast 16B channel-align `PAD` on unaligned entry tensors consumed by `SPATIAL2D` ops."""
+    if HWFeature.SPATIAL2D not in hw_config.features:
+        return layers, tensors
+
+    dma_bytes        = hw_config.dma_bus_width // 8
+    tk, tn           = hw_config.tile_k, hw_config.tile_n
+    t_in             = tensors[input_name]
+    in_h, in_w, in_c = t_in.shape_nhwc
+    if (in_c % max(dma_bytes, tk, tn)) == 0 or (in_h * in_w) <= 1:
+        return layers, tensors
+
+    c_aligned = align_up(in_c, max(dma_bytes, tk, tn))
+
+    def _wants_spatial2d_on_entry(ly: LayerIR) -> bool:
+        if not ly.inputs or ly.inputs[0] != input_name:
+            return False
+        if ly.group_size > 0:
+            return False
+        if ly.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
+            return False
+        kh, kw       = ly.kernel_shape
+        sh, sw       = ly.strides
+        dh, dw       = ly.dilations
+        pt, pl, _, _ = ly.pads
+        if ly.op_type == OpType.CONV2D and ly.group == 1:
+            is_spatial = (kh, kw) != (1, 1) or (sh, sw) != (1, 1) or ly.pads != (0, 0, 0, 0) or (dh, dw) != (1, 1)
+            return (
+                is_spatial and
+                1 <= kh <= 15 and 1 <= kw <= 15 and
+                1 <= sh <= 15 and 1 <= sw <= 15 and
+                1 <= dh <= 15 and 1 <= dw <= 15 and
+                pt <= 255 and pl <= 255 and
+                in_h <= 65535 and in_w <= 65535 and ly.out_w <= 65535 and
+                (kh * kw * c_aligned) <= 65535
+            )
+        return False
+
+    if not any(_wants_spatial2d_on_entry(ly) for ly in layers):
+        return layers, tensors
+
+    pad_name    = f"{input_name}__ch_pad16"
+    out_tensors = dict(tensors)
+    out_tensors[pad_name] = TensorIR(
+        name            = pad_name,
+        shape_nhwc      = (in_h, in_w, c_aligned),
+        dtype           = t_in.dtype,
+        quant_scheme    = t_in.quant_scheme,
+        scale           = t_in.scale.copy(),
+        zero_point      = int(t_in.zero_point),
+        orig_nchw_shape = (1, c_aligned, in_h, in_w),
+    )
+
+    pad_layer = LayerIR(
+        name         = "entry_ch_align_pad",
+        op_type      = OpType.PAD,
+        inputs       = [input_name],
+        output       = pad_name,
+        in_dtype     = t_in.dtype,
+        out_dtype    = t_in.dtype,
+        quant_scheme = t_in.quant_scheme,
+        in_h         = in_h,
+        in_w         = in_w,
+        in_c         = in_c,
+        out_h        = in_h,
+        out_w        = in_w,
+        out_c        = c_aligned,
+        pads         = (0, 0, 0, 0),
+        pad_channels = (0, c_aligned - in_c),
+        aux_offset   = 0,
+        pad_value    = int(t_in.zero_point) & 0xFF,
+        in_zp        = int(t_in.zero_point),
+        out_zp       = int(t_in.zero_point),
+        in1_scale    = float(t_in.scale.reshape(-1)[0]),
+        out_scale    = float(t_in.scale.reshape(-1)[0]),
+    )
+
+    new_layers: list[LayerIR] = [pad_layer]
+    for ly in layers:
+        if _wants_spatial2d_on_entry(ly) and ly.op_type == OpType.CONV2D and ly.group == 1:
+            kh, kw = ly.kernel_shape
+            w_4d   = ly.weights_nhwc_i8.reshape(ly.out_c, kh, kw, in_c)
+            w_ext  = np.zeros((ly.out_c, kh, kw, c_aligned), dtype=np.int8)
+            if ly.w_dtype == DType.INT4:
+                if ly.w_zp_s8 is not None:
+                    zp_c                  = np.broadcast_to(ly.w_zp_s8, (ly.out_c,)).astype(np.int8)
+                    w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
+            elif ly.w_dtype == DType.UINT4:
+                if ly.w_zp_raw is not None:
+                    zp_c                  = np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).astype(np.int8)
+                    w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
+                else:
+                    w_ext[:, :, :, in_c:] = np.int8(8)
+            elif ly.w_zp_raw is not None:
+                zp_c                  = np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).view(np.int8)
+                w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
+            elif ly.w_dtype == DType.UINT8:
+                w_ext[:, :, :, in_c:] = np.uint8(128).view(np.int8)
+            w_ext[:, :, :, :in_c] = w_4d
+            new_layers.append(replace(
+                ly,
+                inputs          = [pad_name, *ly.inputs[1:]],
+                in_c            = c_aligned,
+                weights_nhwc_i8 = np.ascontiguousarray(w_ext.reshape(ly.out_c, kh * kw * c_aligned)),
+            ))
+        else:
+            new_layers.append(ly)
+
+    return new_layers, out_tensors
+
+
+def _insert_transformer_entry_stride_pad_if_needed(
+    layers: list[LayerIR],
+    tensors: dict[str, TensorIR],
+    input_name: str,
+    output_name: str,
+    hw_config: HardwareConfig,
+) -> tuple[list[LayerIR], dict[str, TensorIR]]:
+    """Scatter unaligned multi-row entry tensors to `STRIDED_OUT` when consumed by `TRANSFORMER` HW ops."""
+    if HWFeature.TRANSFORMER not in hw_config.features or input_name == output_name:
+        return layers, tensors
+
+    dma_bytes        = hw_config.dma_bus_width // 8
+    tm, tn, tk       = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
+    t_in             = tensors[input_name]
+    in_h, in_w, in_c = t_in.shape_nhwc
+    s_aligned        = align_up(in_c, tn)
+    if (
+        (in_h * in_w) <= 1 or
+        s_aligned <= in_c or
+        (s_aligned % dma_bytes) != 0 or
+        t_in.dtype not in hw_config.supported_dtypes
+    ):
+        return layers, tensors
+
+    has_pw = HWFeature.POINTWISE in hw_config.features
+
+    def _unlocks_tf_hw(ly: LayerIR) -> bool:
+        if input_name not in ly.inputs:
+            return False
+        if ly.op_type in (OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX):
+            rb = align_up(in_c, dma_bytes)
+            return (
+                not ly.fused_lut and
+                1 <= in_c <= 2048 and
+                rb <= 2048 and
+                s_aligned >= rb and
+                ly.out_dtype in hw_config.supported_dtypes
+            )
+        if ly.op_type == OpType.BATCHED_MATMUL:
+            pre_dt = ly.pre_lut_dtype if (ly.fused_lut and ly.pre_lut_dtype is not None) else ly.out_dtype
+            if (ly.fused_lut or ly.in_dtype == DType.UINT8 or ly.in2_dtype == DType.UINT8 or pre_dt == DType.UINT8) and not has_pw:
+                return False
+            need_align = align_up(in_c, tk) if (ly.inputs[0] == input_name or ly.transpose_b) else align_up(in_c, tn)
+            return s_aligned >= need_align
+        if ly.op_type == OpType.TRANSPOSE_2D and ly.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
+            return (
+                not ly.fused_lut and
+                tm >= dma_bytes and (tm % dma_bytes) == 0 and
+                tn >= dma_bytes and (tn % dma_bytes) == 0 and
+                ly.out_dtype in hw_config.supported_dtypes
+            )
+        return False
+
+    if not any(_unlocks_tf_hw(ly) for ly in layers):
+        return layers, tensors
+
+    pad_name    = f"{input_name}__tf_strided"
+    out_tensors = dict(tensors)
+    out_tensors[pad_name] = TensorIR(
+        name          = pad_name,
+        shape_nhwc    = (in_h, in_w, in_c),
+        dtype         = t_in.dtype,
+        quant_scheme  = t_in.quant_scheme,
+        scale         = t_in.scale.copy(),
+        zero_point    = int(t_in.zero_point),
+        logical_shape = t_in.logical_shape,
+    )
+    pad_layer = LayerIR(
+        name         = "entry_tf_stride_pad",
+        op_type      = OpType.PAD,
+        inputs       = [input_name],
+        output       = pad_name,
+        in_dtype     = t_in.dtype,
+        out_dtype    = t_in.dtype,
+        quant_scheme = t_in.quant_scheme,
+        in_h         = in_h,
+        in_w         = in_w,
+        in_c         = in_c,
+        out_h        = in_h,
+        out_w        = in_w,
+        out_c        = in_c,
+        pads         = (0, 0, 0, 0),
+        pad_channels = (0, 0),
+        aux_offset   = 0,
+        pad_value    = int(t_in.zero_point) & 0xFF,
+        in_zp        = int(t_in.zero_point),
+        out_zp       = int(t_in.zero_point),
+        in1_scale    = float(t_in.scale.reshape(-1)[0]),
+        out_scale    = float(t_in.scale.reshape(-1)[0]),
+    )
+    new_layers: list[LayerIR] = [pad_layer]
+    for ly in layers:
+        if _unlocks_tf_hw(ly):
+            new_layers.append(replace(
+                ly,
+                inputs=[pad_name if inp == input_name else inp for inp in ly.inputs],
+            ))
+        else:
+            new_layers.append(ly)
+    return new_layers, out_tensors
+
+
+def _fuse_post_lut_layers(
+    layers: list[LayerIR],
+    output_name: str,
+    hw_config: HardwareConfig,
+) -> list[LayerIR]:
+    """Fuse single-consumer `LUT_ACT` onto preceding `CONV2D` / `DW` / `GEMM` / `ADD` / `MUL` (and HW `POOL`)."""
+    has_sp2d   = HWFeature.SPATIAL2D in hw_config.features
+    use_counts: dict[str, int] = {}
+    for ly in layers:
+        for inp in ly.inputs:
+            use_counts[inp] = use_counts.get(inp, 0) + 1
+    use_counts[output_name] = use_counts.get(output_name, 0) + 1
+
+    fused: list[LayerIR] = []
+    idx                  = 0
+    n                    = len(layers)
+    while idx < n:
+        cur          = layers[idx]
+        can_fuse_cur = cur.op_type in _FUSABLE_PRE_OPS
+        if (not can_fuse_cur) and has_sp2d and cur.op_type in _SPATIAL_POOL_OPS:
+            kh, kw       = cur.kernel_shape
+            sh, sw       = cur.strides
+            dh, dw       = cur.dilations
+            pt, pl, _, _ = cur.pads
+            dma_b        = hw_config.dma_bus_width // 8
+            c_ok         = (cur.in_c >= hw_config.tile_n and (cur.in_c % dma_b) == 0)
+            win_ok       = (
+                cur.op_type == OpType.GLOBAL_AVGPOOL2D or
+                (1 <= kh <= 15 and 1 <= kw <= 15 and 1 <= sh <= 15 and 1 <= sw <= 15 and
+                 1 <= dh <= 15 and 1 <= dw <= 15 and pt <= 255 and pl <= 255)
+            )
+            can_fuse_cur = c_ok and win_ok and cur.in_h <= 65535 and cur.in_w <= 65535 and cur.out_w <= 65535
+
+        if (
+            idx + 1 < n and
+            can_fuse_cur and
+            not cur.fused_lut and
+            use_counts.get(cur.output, 0) == 1 and
+            layers[idx + 1].op_type == OpType.LUT_ACT and
+            layers[idx + 1].inputs[0] == cur.output
+        ):
+            nxt    = layers[idx + 1]
+            merged = replace(
+                cur,
+                output        = nxt.output,
+                pre_lut_dtype = cur.out_dtype,
+                out_dtype     = nxt.out_dtype,
+                quant_scheme  = nxt.quant_scheme,
+                lut_bytes     = nxt.lut_bytes,
+                fused_lut     = True,
+            )
+            fused.append(merged)
+            idx += 2
+            continue
+        fused.append(cur)
+        idx += 1
+    return fused
+
+
+# Alias Tracking, Strided Root Selection & HW Capability Predicates --------------------------------
+
+def _build_alias_map(layers: list[LayerIR]) -> tuple[dict[str, str], set[str]]:
+    """Build zero-copy `FLATTEN_RESHAPE` parent map and set of roots with shape-changing views."""
+    alias_parent: dict[str, str] = {}
+    reshaped_roots: set[str]     = set()
+
+    for ly in layers:
+        if ly.op_type == OpType.FLATTEN_RESHAPE:
+            r                     = _resolve_alias_root(alias_parent, ly.inputs[0])
+            alias_parent[ly.output] = r
+            if (ly.in_h * ly.in_w) != (ly.out_h * ly.out_w) or ly.in_c != ly.out_c:
+                reshaped_roots.add(r)
+
+    return alias_parent, reshaped_roots
+
+
+def _compute_strided_roots(
+    layers: list[LayerIR],
+    tensors: dict[str, TensorIR],
+    input_name: str,
+    output_name: str,
+    hw_config: HardwareConfig,
+    alias_parent: dict[str, str],
+    reshaped_roots: set[str],
+) -> set[str]:
+    """Identify intermediate tensor roots eligible for A4 `STRIDED_OUT` (`align_up(C, tile_n)`)."""
+    tn       = hw_config.tile_n
+    in_root  = _resolve_alias_root(alias_parent, input_name)
+    out_root = _resolve_alias_root(alias_parent, output_name)
+
+    producers_by_root: dict[str, list[LayerIR]] = {}
+    for ly in layers:
+        if ly.op_type == OpType.FLATTEN_RESHAPE:
+            continue
+        producers_by_root.setdefault(_resolve_alias_root(alias_parent, ly.output), []).append(ly)
+
+    strided_roots: set[str] = set()
+    for rname, prods in producers_by_root.items():
+        if rname in (in_root, out_root) or rname in reshaped_roots:
+            continue
+        if len(prods) != 1:
+            continue
+        prod = prods[0]
+        if prod.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.ARGMAX):
+            continue
+        if (
+            prod.op_type == OpType.TRANSPOSE_2D and
+            prod.transpose_subop == TRANSPOSE_SUBOP_MAT2D and
+            HWFeature.TRANSFORMER in hw_config.features and
+            align_up(prod.out_c, tn) < align_up(prod.out_c, hw_config.tile_m)
+        ):
+            continue
+        if prod.op_type == OpType.CONV2D and prod.group > 1:
+            c_out_g = prod.out_c // prod.group
+            if (c_out_g % tn) != 0:
+                continue
+        h, w, c = tensors[prod.output].shape_nhwc
+        if (h * w) > 1 and align_up(c, tn) > c:
+            strided_roots.add(rname)
+
+    return strided_roots
+
+
+def _conv_can_use_spatial_im2col(
+    layer: LayerIR,
+    src_is_strided: bool,
+    hw_config: HardwareConfig,
+) -> bool:
+    """Return True when a spatial `CONV2D` can execute via hardware `spatial_im2col` (0 scratch)."""
+    if layer.op_type != OpType.CONV2D or HWFeature.SPATIAL2D not in hw_config.features:
+        return False
+    if layer.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
+        return False
+    kh, kw       = layer.kernel_shape
+    sh, sw       = layer.strides
+    dh, dw       = layer.dilations
+    pt, pl, _, _ = layer.pads
+    if (kh, kw) == (1, 1) and (sh, sw) == (1, 1) and layer.pads == (0, 0, 0, 0) and (dh, dw) == (1, 1):
+        return False
+    if not (1 <= kh <= 15 and 1 <= kw <= 15 and 1 <= sh <= 15 and 1 <= sw <= 15 and 1 <= dh <= 15 and 1 <= dw <= 15):
+        return False
+    if pt > 255 or pl > 255 or layer.in_h > 65535 or layer.in_w > 65535 or layer.out_w > 65535:
+        return False
+
+    tk        = hw_config.tile_k
+    tn        = hw_config.tile_n
+    dma_bytes = hw_config.dma_bus_width // 8
+    groups    = max(1, int(layer.group))
+    c_in_g    = layer.in_c // groups
+    if layer.group_size > 0 and (c_in_g % tk) != 0:
+        return False
+    s1_stride = align_up(layer.in_c, tn) if src_is_strided else layer.in_c
+
+    if (s1_stride % dma_bytes) != 0 or s1_stride < tk:
+        return False
+    if groups > 1 and (c_in_g % max(tk, dma_bytes)) != 0:
+        return False
+    if groups == 1 and align_up(c_in_g, tk) > s1_stride:
+        return False
+
+    c_k_pad  = align_up(c_in_g, tk)
+    k_padded = kh * kw * c_k_pad
+    return k_padded <= 65535
+
+
+def _spatial_dw_or_pool_can_hw(
+    layer: LayerIR,
+    src_is_strided: bool,
+    hw_config: HardwareConfig,
+) -> bool:
+    """Return True when `DEPTHWISE_CONV2D` / `MAXPOOL2D` / `AVGPOOL2D` / `GLOBAL_AVGPOOL2D` runs on HW."""
+    if HWFeature.SPATIAL2D not in hw_config.features:
+        return False
+    tn        = hw_config.tile_n
+    dma_bytes = hw_config.dma_bus_width // 8
+    s1_stride = align_up(layer.in_c, tn) if src_is_strided else layer.in_c
+    if (s1_stride % dma_bytes) != 0 or s1_stride < tn:
+        return False
+    if layer.in_h > 65535 or layer.in_w > 65535 or layer.out_w > 65535:
+        return False
+    if layer.op_type == OpType.GLOBAL_AVGPOOL2D:
+        return True
+    kh, kw       = layer.kernel_shape
+    sh, sw       = layer.strides
+    dh, dw       = layer.dilations
+    pt, pl, _, _ = layer.pads
+    return (
+        1 <= kh <= 15 and 1 <= kw <= 15 and
+        1 <= sh <= 15 and 1 <= sw <= 15 and
+        1 <= dh <= 15 and 1 <= dw <= 15 and
+        pt <= 255 and pl <= 255
+    )
+
+
+def _conv_or_gemm_needs_im2col(
+    layer: LayerIR,
+    src_is_strided: bool,
+    hw_config: HardwareConfig,
+) -> bool:
+    if layer.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
+        return False
+    if _conv_can_use_spatial_im2col(layer, src_is_strided, hw_config):
+        return False
+
+    tk        = hw_config.tile_k
+    tn        = hw_config.tile_n
+    groups    = max(1, int(layer.group)) if layer.op_type == OpType.CONV2D else 1
+    c_in_g    = layer.in_c // groups
+    kh, kw    = layer.kernel_shape
+    k_logical = (kh * kw * c_in_g) if layer.op_type == OpType.CONV2D else layer.in_c
+    k_padded  = align_up(k_logical, tk)
+
+    if layer.op_type == OpType.CONV2D:
+        if (kh, kw) != (1, 1) or layer.strides != (1, 1) or layer.pads != (0, 0, 0, 0) or layer.dilations != (1, 1):
+            return True
+        if groups > 1:
+            return (c_in_g % tk) != 0
+    if k_logical == k_padded:
+        return False
+    if src_is_strided and groups == 1 and align_up(layer.in_c, tn) == k_padded:
+        return False
+    return True
+
+
+def _bmm_dims(layer: LayerIR) -> tuple[int, int, int, int, int, int]:
+    """Return `(batch, m_per, tot_m, b_cols, b_rows_pb, b_tot_rows)` for `BATCHED_MATMUL`."""
+    batch = max(1, int(layer.batch_count))
+    m_per = (
+        layer.in_w
+        if (batch > 1 and layer.in_h == batch and layer.out_h == batch)
+        else (layer.out_h * layer.out_w)
+    )
+    tot_m      = batch * m_per
+    b_cols     = layer.in_c if layer.transpose_b else layer.out_c
+    b_rows_pb  = layer.out_c if layer.transpose_b else layer.in_c
+    b_batches  = 1 if layer.broadcast_in2 else batch
+    b_tot_rows = b_batches * b_rows_pb
+    return batch, m_per, tot_m, b_cols, b_rows_pb, b_tot_rows
+
+
+def _bmm_can_hw(
+    layer: LayerIR,
+    in1_strided: bool,
+    in2_strided: bool,
+    hw_config: HardwareConfig,
+) -> bool:
+    """Return True when `BATCHED_MATMUL` satisfies all `TileEngine` `BMM_DYN` hardware invariants."""
+    if HWFeature.TRANSFORMER not in hw_config.features:
+        return False
+    tm, tn, tk = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
+    dma_bytes  = hw_config.dma_bus_width // 8
+    has_pw     = HWFeature.POINTWISE in hw_config.features
+    b_dt       = layer.in2_dtype
+    pre_dt     = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
+    if (layer.in_dtype == DType.UINT8 or b_dt == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut) and not has_pw:
+        return False
+    if (
+        layer.in_dtype not in hw_config.supported_dtypes or
+        b_dt not in hw_config.supported_dtypes or
+        pre_dt not in hw_config.supported_dtypes
+    ):
+        return False
+
+    batch, m_per, tot_m, b_cols, _, b_tot_rows = _bmm_dims(layer)
+    if layer.in_c <= 0 or layer.out_c <= 0 or m_per <= 0 or batch > 65535:
+        return False
+    k_padded  = align_up(layer.in_c, tk)
+    n_padded  = align_up(layer.out_c, tn)
+    m_pad_per = align_up(m_per, tm)
+    if k_padded > 65535 or n_padded > 65535 or m_pad_per > 65535:
+        return False
+
+    s1_str = align_up(layer.in_c, tn) if in1_strided else layer.in_c
+    if tot_m > 1 and ((s1_str % dma_bytes) != 0 or s1_str < k_padded):
+        return False
+
+    s2_str     = align_up(b_cols, tn) if in2_strided else b_cols
+    b_min_s    = tk if layer.transpose_b else tn
+    b_row_tail = k_padded if layer.transpose_b else n_padded
+    if (s2_str % dma_bytes) != 0 or s2_str < b_min_s:
+        return False
+    if b_tot_rows > 1 and s2_str < b_row_tail:
+        return False
+    return True
+
+
+def _transpose_can_hw(
+    layer: LayerIR,
+    in1_strided: bool,
+    out_strided: bool,
+    hw_config: HardwareConfig,
+) -> bool:
+    """Return True when `TRANSPOSE_2D` (`MAT2D` or `SWAP_MID`) runs on `TileEngine` hardware."""
+    if layer.fused_lut:
+        return False
+    tm, tn    = hw_config.tile_m, hw_config.tile_n
+    dma_bytes = hw_config.dma_bus_width // 8
+    has_pw    = HWFeature.POINTWISE in hw_config.features
+    has_tf    = HWFeature.TRANSFORMER in hw_config.features
+    s1_str    = align_up(layer.in_c, tn) if in1_strided else layer.in_c
+    dst_str   = align_up(layer.out_c, tn) if out_strided else layer.out_c
+    batch     = max(1, int(layer.batch_count))
+
+    if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
+        if not has_tf:
+            return False
+        if (layer.in_dtype == DType.UINT8 or layer.out_dtype == DType.UINT8) and not has_pw:
+            return False
+        if layer.in_dtype not in hw_config.supported_dtypes or layer.out_dtype not in hw_config.supported_dtypes:
+            return False
+        if tm < dma_bytes or (tm % dma_bytes) != 0 or tn < dma_bytes or (tn % dma_bytes) != 0:
+            return False
+        if layer.in_c <= 0 or layer.out_c <= 0 or batch > 65535:
+            return False
+        if (s1_str % dma_bytes) != 0 or s1_str < align_up(layer.in_c, tn):
+            return False
+        if out_strided and ((dst_str % dma_bytes) != 0 or dst_str < align_up(layer.out_c, tm)):
+            return False
+        return True
+
+    if layer.transpose_subop == TRANSPOSE_SUBOP_SWAP_MID:
+        if not has_pw:
+            return False
+        if layer.in_c <= 0 or layer.in_c != layer.out_c or layer.in_w <= 0 or layer.out_w <= 0 or batch > 65535:
+            return False
+        row_b = align_up(layer.in_c, dma_bytes)
+        if (s1_str % dma_bytes) != 0 or s1_str < row_b or (dst_str % dma_bytes) != 0 or dst_str < row_b:
+            return False
+        if (layer.in_c % dma_bytes) != 0 and not out_strided:
+            return False
+        return True
+
+    return False
+
+
+def _norm_or_softmax_can_hw(
+    layer: LayerIR,
+    in1_strided: bool,
+    out_strided: bool,
+    hw_config: HardwareConfig,
+) -> bool:
+    """Return True when `LAYERNORM` / `RMSNORM` / `SOFTMAX` runs on `NormReduceEngine` hardware."""
+    if HWFeature.TRANSFORMER not in hw_config.features or layer.fused_lut:
+        return False
+    tn        = hw_config.tile_n
+    dma_bytes = hw_config.dma_bus_width // 8
+    has_pw    = HWFeature.POINTWISE in hw_config.features
+    if (layer.in_dtype == DType.UINT8 or layer.out_dtype == DType.UINT8) and not has_pw:
+        return False
+    if layer.in_dtype not in hw_config.supported_dtypes or layer.out_dtype not in hw_config.supported_dtypes:
+        return False
+
+    row_bytes = align_up(layer.in_c, dma_bytes)
+    m_rows    = layer.out_h * layer.out_w
+    if layer.in_c <= 0 or layer.in_c != layer.out_c or m_rows <= 0 or row_bytes > 2048:
+        return False
+
+    s1_str     = align_up(layer.in_c, tn) if in1_strided else layer.in_c
+    dst_str    = align_up(layer.out_c, tn) if out_strided else layer.out_c
+    hw_out_str = dst_str if out_strided else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b if False else row_bytes)
+    if m_rows > 1:
+        if (s1_str % dma_bytes) != 0 or s1_str < row_bytes:
+            return False
+        if (hw_out_str % dma_bytes) != 0 or hw_out_str < row_bytes:
+            return False
+    return True
+
+
+# Static Liveness Arena Allocator ------------------------------------------------------------------
+
+def _plan_static_arena(
+    layers: list[LayerIR],
+    tensors: dict[str, TensorIR],
+    input_name: str,
+    output_name: str,
+    hw_config: HardwareConfig,
+    alias_parent: dict[str, str],
+    strided_roots: set[str],
+) -> tuple[dict[str, ArenaAllocation], int, int, int]:
+    """Compute non-overlapping 64B-aligned static offsets for all tensors + shared im2col scratch."""
+    tm, tn, tk = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
+    num_layers = len(layers)
+
+    root_size: dict[str, int] = {}
+    birth: dict[str, int]     = {}
+    death: dict[str, int]     = {}
+
+    in_root            = _resolve_alias_root(alias_parent, input_name)
+    root_size[in_root] = align_up(tensors[input_name].nbytes, LITEXNN_ALIGN_BYTES)
+    birth[in_root]     = 0
+    death[in_root]     = 0
+
+    max_scratch_bytes = 0
+
+    for idx, layer in enumerate(layers):
+        step = idx + 1
+        for inp in layer.inputs:
+            r_in        = _resolve_alias_root(alias_parent, inp)
+            death[r_in] = max(death.get(r_in, step), step)
+
+        r_out = _resolve_alias_root(alias_parent, layer.output)
+        if r_out not in birth:
+            birth[r_out] = step
+        death[r_out] = max(death.get(r_out, step), step)
+
+        m_rows            = layer.out_h * layer.out_w
+        dst_stride        = align_up(layer.out_c, tn) if (r_out in strided_roots) else layer.out_c
+        logical_out_bytes = max(tensors[layer.output].nbytes, m_rows * dst_stride)
+
+        if layer.op_type in (OpType.CONV2D, OpType.GEMM):
+            r_in          = _resolve_alias_root(alias_parent, layer.inputs[0])
+            in_is_strided = (r_in in strided_roots)
+            is_w4_lin     = layer.w_dtype in (DType.INT4, DType.UINT4)
+            can_hw_lin    = (not is_w4_lin) or (HWFeature.LOWBIT in hw_config.features)
+            if not can_hw_lin:
+                req_out         = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+                src_s           = align_up(layer.in_c, tn) if in_is_strided else layer.in_c
+                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+            else:
+                use_sp_im2col = _conv_can_use_spatial_im2col(layer, in_is_strided, hw_config)
+                groups        = max(1, int(layer.group)) if layer.op_type == OpType.CONV2D else 1
+                c_in_g        = layer.in_c // groups
+                c_out_g       = layer.out_c // groups
+                if use_sp_im2col:
+                    k_pad = layer.kernel_shape[0] * layer.kernel_shape[1] * align_up(c_in_g, tk)
+                else:
+                    k_logical = (
+                        layer.kernel_shape[0] * layer.kernel_shape[1] * c_in_g
+                        if layer.op_type == OpType.CONV2D else layer.in_c
+                    )
+                    k_pad = align_up(k_logical, tk)
+                m_pad   = align_up(m_rows, tm)
+                n_pad   = groups * align_up(c_out_g, tn)
+                req_out = align_up(m_pad * n_pad, LITEXNN_ALIGN_BYTES)
+
+                needs_im2col = (not use_sp_im2col) and _conv_or_gemm_needs_im2col(layer, in_is_strided, hw_config)
+                if needs_im2col:
+                    max_scratch_bytes = max(max_scratch_bytes, align_up(m_pad * k_pad, LITEXNN_ALIGN_BYTES))
+                elif use_sp_im2col:
+                    src_s           = align_up(layer.in_c, tn) if in_is_strided else layer.in_c
+                    in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                    root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+                else:
+                    src_s           = align_up(layer.in_c, tn) if in_is_strided else layer.in_c
+                    in_req          = align_up(m_pad * max(src_s, k_pad), LITEXNN_ALIGN_BYTES)
+                    root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+        elif layer.op_type in (OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
+            r_in = _resolve_alias_root(alias_parent, layer.inputs[0])
+            if _spatial_dw_or_pool_can_hw(layer, r_in in strided_roots, hw_config):
+                m_pad           = align_up(m_rows, tm)
+                n_pad           = align_up(layer.out_c, tn)
+                req_out         = align_up(m_pad * n_pad, LITEXNN_ALIGN_BYTES)
+                src_s           = align_up(layer.in_c, tn) if (r_in in strided_roots) else layer.in_c
+                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+            else:
+                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        elif layer.op_type == OpType.BATCHED_MATMUL:
+            dma_bytes                                  = hw_config.dma_bus_width // 8
+            r_in1                                      = _resolve_alias_root(alias_parent, layer.inputs[0])
+            r_in2                                      = _resolve_alias_root(alias_parent, layer.inputs[1])
+            batch, m_per, tot_m, b_cols, _, b_tot_rows = _bmm_dims(layer)
+            in1_strided                                = (r_in1 in strided_roots)
+            in2_strided                                = (
+                (r_in2 in strided_roots) or
+                (b_tot_rows == 1 and align_up(b_cols, tn) > b_cols and (align_up(b_cols, tn) % dma_bytes) == 0)
+            )
+            s1_s = align_up(layer.in_c, tn) if in1_strided else layer.in_c
+            s2_s = align_up(b_cols, tn)     if in2_strided else b_cols
+            if _bmm_can_hw(layer, in1_strided, in2_strided, hw_config):
+                k_pad            = align_up(layer.in_c, tk)
+                n_pad            = align_up(layer.out_c, tn)
+                b_tail           = k_pad if layer.transpose_b else n_pad
+                in1_req          = align_up(((tot_m - 1) * s1_s + k_pad) if tot_m > 0 else 0, LITEXNN_ALIGN_BYTES)
+                in2_req          = align_up(((b_tot_rows - 1) * s2_s + b_tail) if b_tot_rows > 0 else 0, LITEXNN_ALIGN_BYTES)
+                req_out          = align_up(max(logical_out_bytes, batch * align_up(m_per, tm) * n_pad), LITEXNN_ALIGN_BYTES)
+                root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
+                root_size[r_in2] = max(root_size.get(r_in2, 0), in2_req)
+            else:
+                root_size[r_in1] = max(root_size.get(r_in1, 0), align_up(tot_m * s1_s, LITEXNN_ALIGN_BYTES))
+                root_size[r_in2] = max(root_size.get(r_in2, 0), align_up(b_tot_rows * s2_s, LITEXNN_ALIGN_BYTES))
+                req_out          = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        elif layer.op_type == OpType.TRANSPOSE_2D:
+            dma_bytes   = hw_config.dma_bus_width // 8
+            r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
+            in1_strided = (r_in1 in strided_roots)
+            out_strided = (r_out in strided_roots)
+            s1_s        = align_up(layer.in_c, tn) if in1_strided else layer.in_c
+            batch       = max(1, int(layer.batch_count))
+            if _transpose_can_hw(layer, in1_strided, out_strided, hw_config):
+                if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
+                    m_r, n_c = layer.out_c, layer.in_c
+                    hw_out_s = (
+                        dst_stride
+                        if (out_strided and dst_stride >= align_up(m_r, tm) and (dst_stride % dma_bytes) == 0)
+                        else align_up(m_r, tm)
+                    )
+                    in1_req          = align_up((batch * m_r - 1) * s1_s + align_up(n_c, tn), LITEXNN_ALIGN_BYTES)
+                    req_out          = align_up(max(logical_out_bytes, batch * n_c * hw_out_s), LITEXNN_ALIGN_BYTES)
+                    root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
+                else:
+                    d1, d2           = layer.out_w, layer.in_w
+                    row_b            = align_up(layer.in_c, dma_bytes)
+                    in1_req          = align_up((batch * d1 * d2 - 1) * s1_s + row_b, LITEXNN_ALIGN_BYTES)
+                    req_out          = align_up(max(logical_out_bytes, (batch * d2 * d1 - 1) * dst_stride + row_b), LITEXNN_ALIGN_BYTES)
+                    root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
+            else:
+                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        elif layer.op_type in (OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX):
+            dma_bytes   = hw_config.dma_bus_width // 8
+            r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
+            in1_strided = (r_in1 in strided_roots)
+            out_strided = (r_out in strided_roots)
+            s1_s        = align_up(layer.in_c, tn) if in1_strided else layer.in_c
+            if _norm_or_softmax_can_hw(layer, in1_strided, out_strided, hw_config):
+                row_b            = align_up(layer.in_c, dma_bytes)
+                hw_out_s         = dst_stride if out_strided else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b)
+                in1_req          = align_up((m_rows - 1) * s1_s + row_b, LITEXNN_ALIGN_BYTES)
+                req_out          = align_up(max(logical_out_bytes, (m_rows - 1) * hw_out_s + row_b), LITEXNN_ALIGN_BYTES)
+                root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
+            else:
+                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        else:
+            req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+
+        root_size[r_out] = max(root_size.get(r_out, 0), req_out)
+
+    out_root        = _resolve_alias_root(alias_parent, output_name)
+    death[out_root] = num_layers + 1
+
+    active: list[ArenaAllocation]       = []
+    free_blocks: list[tuple[int, int]]  = []
+    arena_top                           = 0
+    root_allocs: dict[str, ArenaAllocation] = {}
+
+    def _coalesce_free(blocks: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        if not blocks:
+            return []
+        blocks = sorted(blocks, key=lambda b: b[0])
+        merged = [blocks[0]]
+        for off, sz in blocks[1:]:
+            prev_off, prev_sz = merged[-1]
+            if prev_off + prev_sz == off:
+                merged[-1] = (prev_off, prev_sz + sz)
+            else:
+                merged.append((off, sz))
+        return merged
+
+    roots_by_birth = sorted(birth.keys(), key=lambda r: (birth[r], -root_size[r]))
+    cur_step       = -1
+    for rname in roots_by_birth:
+        b_step = birth[rname]
+        if b_step > cur_step:
+            cur_step   = b_step
+            still_live = []
+            for alloc in active:
+                if alloc.last_step < cur_step:
+                    free_blocks.append((alloc.offset, alloc.size_bytes))
+                else:
+                    still_live.append(alloc)
+            active      = still_live
+            free_blocks = _coalesce_free(free_blocks)
+
+        req_sz     = root_size[rname]
+        chosen_idx = -1
+        for i, (f_off, f_sz) in enumerate(free_blocks):
+            if f_sz >= req_sz:
+                chosen_idx = i
+                break
+
+        if chosen_idx >= 0:
+            f_off, f_sz = free_blocks.pop(chosen_idx)
+            alloc_off   = f_off
+            if f_sz > req_sz:
+                free_blocks.append((f_off + req_sz, f_sz - req_sz))
+                free_blocks = _coalesce_free(free_blocks)
+        else:
+            alloc_off  = arena_top
+            arena_top += req_sz
+
+        alloc = ArenaAllocation(
+            name       = rname,
+            offset     = alloc_off,
+            size_bytes = req_sz,
+            first_step = birth[rname],
+            last_step  = death[rname],
+        )
+        root_allocs[rname] = alloc
+        active.append(alloc)
+
+    all_allocs: dict[str, ArenaAllocation] = {}
+    for tname in tensors:
+        r = _resolve_alias_root(alias_parent, tname)
+        if r in root_allocs:
+            ra = root_allocs[r]
+            all_allocs[tname] = ArenaAllocation(
+                name       = tname,
+                offset     = ra.offset,
+                size_bytes = ra.size_bytes,
+                first_step = ra.first_step,
+                last_step  = ra.last_step,
+            )
+
+    scratch_offset    = arena_top if max_scratch_bytes > 0 else 0
+    total_arena_bytes = align_up(arena_top + max_scratch_bytes, LITEXNN_ALIGN_BYTES)
+    return all_allocs, total_arena_bytes, scratch_offset, max_scratch_bytes

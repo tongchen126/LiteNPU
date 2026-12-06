@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Shared DMA stream layout and registered internal peer sub-engine stream multiplexer (Unit U4)."""
+"""Shared 2D DMA command helpers, stream mux primitives, and peer sub-engine multiplexer (Unit U4)."""
 
 from migen import *
 
@@ -22,15 +22,130 @@ DMA_CMD_LAYOUT = [
 ]
 
 
+# Reusable 2D DMA Command & Stream Mux Helpers -----------------------------------------------------
+
+def drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, row_stride) -> list:
+    """Return Migen statements asserting `cmd.valid` with a 2D strided `TensorDMA` descriptor."""
+    return [
+        cmd.valid.eq(1),
+        cmd.base.eq(base),
+        cmd.row_bytes.eq(row_bytes),
+        cmd.num_rows.eq(num_rows),
+        cmd.row_stride.eq(row_stride),
+    ]
+
+
+def drive_dma_cmd_1d(cmd, base, length_bytes) -> list:
+    """Return Migen statements asserting `cmd.valid` for a contiguous 1-row `TensorDMA` burst."""
+    return drive_dma_cmd_2d(cmd, base, length_bytes, 1, length_bytes)
+
+
+def act_issue_dma_cmd(
+    cmd,
+    *,
+    base,
+    row_bytes,
+    num_rows       = 1,
+    row_stride     = None,
+    dma_err        = None,
+    err_state: str = "IDLE",
+    on_ready       = (),
+    extra_stmts    = (),
+) -> list:
+    """Build FSM state statements to issue a 1D/2D `TensorDMA` command and advance on `cmd.ready`.
+
+    Preserves zero combinational `ready <- valid` loops: `cmd.valid` is driven unconditionally in
+    the active FSM state, while `cmd.ready` only controls synchronous `NextState` / `NextValue`
+    and registered flag updates.
+    """
+    stride = row_bytes if row_stride is None else row_stride
+    stmts  = [
+        *drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, stride),
+        *extra_stmts,
+    ]
+    if dma_err is not None:
+        stmts.append(
+            If(dma_err,
+                NextState(err_state),
+            ).Elif(cmd.ready,
+                *on_ready,
+            )
+        )
+    else:
+        stmts.append(If(cmd.ready, *on_ready))
+    return stmts
+
+
+def mux_dma_cmd_2to1(dst_cmd, sel_a, cmd_a, cmd_b) -> list:
+    """Combinational 2-to-1 multiplexer for `DMA_CMD_LAYOUT` endpoints (`sel_a ? cmd_a : cmd_b`)."""
+    return [
+        dst_cmd.valid.eq(Mux(sel_a, cmd_a.valid, cmd_b.valid)),
+        dst_cmd.first.eq(Mux(sel_a, cmd_a.first, cmd_b.first)),
+        dst_cmd.last.eq(Mux(sel_a, cmd_a.last, cmd_b.last)),
+        dst_cmd.base.eq(Mux(sel_a, cmd_a.base, cmd_b.base)),
+        dst_cmd.row_bytes.eq(Mux(sel_a, cmd_a.row_bytes, cmd_b.row_bytes)),
+        dst_cmd.num_rows.eq(Mux(sel_a, cmd_a.num_rows, cmd_b.num_rows)),
+        dst_cmd.row_stride.eq(Mux(sel_a, cmd_a.row_stride, cmd_b.row_stride)),
+        cmd_a.ready.eq(sel_a & dst_cmd.ready),
+        cmd_b.ready.eq(~sel_a & dst_cmd.ready),
+    ]
+
+
+def mux_dma_cmd_3to1(dst_cmd, sel_a, cmd_a, sel_b, cmd_b, cmd_c) -> list:
+    """Combinational priority 3-to-1 multiplexer for `DMA_CMD_LAYOUT` endpoints."""
+    return [
+        If(sel_a,
+            dst_cmd.valid.eq(cmd_a.valid),
+            dst_cmd.first.eq(cmd_a.first),
+            dst_cmd.last.eq(cmd_a.last),
+            dst_cmd.base.eq(cmd_a.base),
+            dst_cmd.row_bytes.eq(cmd_a.row_bytes),
+            dst_cmd.num_rows.eq(cmd_a.num_rows),
+            dst_cmd.row_stride.eq(cmd_a.row_stride),
+        ).Elif(sel_b,
+            dst_cmd.valid.eq(cmd_b.valid),
+            dst_cmd.first.eq(cmd_b.first),
+            dst_cmd.last.eq(cmd_b.last),
+            dst_cmd.base.eq(cmd_b.base),
+            dst_cmd.row_bytes.eq(cmd_b.row_bytes),
+            dst_cmd.num_rows.eq(cmd_b.num_rows),
+            dst_cmd.row_stride.eq(cmd_b.row_stride),
+        ).Else(
+            dst_cmd.valid.eq(cmd_c.valid),
+            dst_cmd.first.eq(cmd_c.first),
+            dst_cmd.last.eq(cmd_c.last),
+            dst_cmd.base.eq(cmd_c.base),
+            dst_cmd.row_bytes.eq(cmd_c.row_bytes),
+            dst_cmd.num_rows.eq(cmd_c.num_rows),
+            dst_cmd.row_stride.eq(cmd_c.row_stride),
+        ),
+        cmd_a.ready.eq(sel_a & dst_cmd.ready),
+        cmd_b.ready.eq(~sel_a & sel_b & dst_cmd.ready),
+        cmd_c.ready.eq(~sel_a & ~sel_b & dst_cmd.ready),
+    ]
+
+
+def mux_dma_wr_data_2to1(dst_data, sel_a, data_a, data_b) -> list:
+    """Combinational 2-to-1 multiplexer for `wr_data` stream endpoints (`sel_a ? data_a : data_b`)."""
+    return [
+        dst_data.valid.eq(Mux(sel_a, data_a.valid, data_b.valid)),
+        dst_data.first.eq(Mux(sel_a, data_a.first, data_b.first)),
+        dst_data.last.eq(Mux(sel_a, data_a.last, data_b.last)),
+        dst_data.data.eq(Mux(sel_a, data_a.data, data_b.data)),
+        data_a.ready.eq(sel_a & dst_data.ready),
+        data_b.ready.eq(~sel_a & dst_data.ready),
+    ]
+
+
 # Internal Peer Sub-Engine DMA Stream Multiplexer --------------------------------------------------
 
 class DMAStreamMux(LiteXModule):
     """Registered `N`-to-`1` multiplexer for mutually-exclusive internal `TileEngine` DMA clients.
 
-    Routes `n_clients` internal DMA stream quartets (`client 0` = main matrix/pointwise datapath,
-    `client 1..N-1` = optional Tier-3 peer streaming sub-engines such as `DMA2DOpEngine` and future
-    `NormReduceEngine`) onto `TileEngine`'s single external `(rd_cmd, rd_data, wr_cmd, wr_data)`
-    interface.
+    Routes `n_clients` internal DMA stream quartets (`client 0` = main matrix datapath,
+    `client 1..N-1` = optional peer streaming sub-engines such as `PointwiseEngine`,
+    `DMA2DOpEngine`, and `NormReduceEngine`) onto `TileEngine`'s single external
+    `(rd_cmd, rd_data, wr_cmd, wr_data)` interface.
 
     Timing & Vivado `xsim` Discipline:
       - Stream selection is driven strictly by a synchronous register `sel_reg` (`self.sel`),

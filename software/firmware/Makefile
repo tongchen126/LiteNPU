@@ -27,11 +27,12 @@ SCHED_DEBUG_CFLAG :=
 endif
 
 INCLUDES := $(patsubst -I%,-isystem %,$(INCLUDES))
-CFLAGS += -std=gnu11 -I$(LITEXNN_INC) -I$(FW_DIR) -O2 -Wall -Wextra -Werror $(SCHED_DEBUG_CFLAG) $(EXTRA_CFLAGS)
+CFLAGS += -std=gnu11 -I$(LITEXNN_INC) -I$(LITEXNN_SRC) -I$(FW_DIR) -O2 -Wall -Wextra -Werror $(SCHED_DEBUG_CFLAG) $(EXTRA_CFLAGS)
 
 OBJ_NAMES = \
 	crt0.o \
 	litexnn_runtime.o \
+	litexnn_hw_dispatch.o \
 	litexnn_ops_cpu.o \
 	litexnn_loader.o \
 	litexnn_scheduler.o \
