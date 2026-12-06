@@ -17,6 +17,7 @@ from litexnn.common import (
     LITEXNN_ALIGN_BYTES,
     LITEXNN_PKG_MAGIC,
     DType,
+    HWFeature,
     HardwareConfig,
     LayerDesc,
     LayerFlags,
@@ -68,7 +69,6 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
     total_aligned = align_up(total_unaligned, LITEXNN_ALIGN_BYTES)
     pad_end = b"\x00" * (total_aligned - total_unaligned)
 
-    # Encode `simd_k` in `PackageHeader.reserved_u8` (backward-compatible diagnostic hint; default 8).
     payload = (
         layers_bytes +
         pad_after_layers +
@@ -82,7 +82,7 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
     hdr = PackageHeader(
         magic           = LITEXNN_PKG_MAGIC,
         abi_version     = LITEXNN_ABI_VERSION,
-        flags           = 0,
+        flags           = int(lowered.required_features) & 0xFFFF,
         num_layers      = num_layers,
         arena_bytes     = lowered.arena_bytes,
         input_offset    = lowered.input_offset,
@@ -93,8 +93,8 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
         tile_n          = lowered.hw_config.tile_n,
         tile_k          = lowered.hw_config.tile_k,
         reserved_u8     = lowered.hw_config.simd_k,
-        input_dtype     = int(DType.INT8),
-        output_dtype    = int(DType.INT8),
+        input_dtype     = int(lowered.input_dtype),
+        output_dtype    = int(lowered.output_dtype),
         input_zp        = lowered.input_zp,
         output_zp       = lowered.output_zp,
         weights_offset  = weights_offset,
@@ -147,6 +147,7 @@ def format_c_header(
         f" * Layers      : {len(lowered.layer_descs)}",
         f" * Tile Config : TM={lowered.hw_config.tile_m}, TN={lowered.hw_config.tile_n}, "
         f"TK={lowered.hw_config.tile_k}, SIMD_K={lowered.hw_config.simd_k}",
+        f" * Features    : {HWFeature.format_expr(lowered.required_features)} (0x{int(lowered.required_features):04x})",
         f" * Package Len : {len(pkg_bytes)} bytes",
         f" * Arena Bytes : {lowered.arena_bytes} bytes",
         " */",
@@ -160,6 +161,8 @@ def format_c_header(
         f"#define LITEXNN_MODEL_ARENA_BYTES  {lowered.arena_bytes}u",
         f"#define LITEXNN_MODEL_INPUT_BYTES  {lowered.input_bytes}u",
         f"#define LITEXNN_MODEL_OUTPUT_BYTES {lowered.output_bytes}u",
+        f"#define LITEXNN_INPUT_DTYPE        {int(lowered.input_dtype)}u",
+        f"#define LITEXNN_OUTPUT_DTYPE       {int(lowered.output_dtype)}u",
         f"#define LITEXNN_INPUT_SCALE        {lowered.input_scale:.10e}f",
         f"#define LITEXNN_INPUT_ZP           ({lowered.input_zp})",
         f"#define LITEXNN_OUTPUT_SCALE       {lowered.output_scale:.10e}f",
@@ -184,63 +187,126 @@ def format_c_header(
     return "\n".join(lines)
 
 
-def compute_layer_ops(layer_descs: list[LayerDesc]) -> dict:
+def compute_layer_ops(layer_descs: list[LayerDesc], tile_m: int = 16) -> dict:
     """Compute per-inference logical and tile-padded MAC / OP counts across HW-accelerated layers."""
     logical_macs = 0
     padded_macs = 0
+    logical_w4_macs = 0
+    padded_w4_macs = 0
+    logical_pw_ops = 0
+    tm = max(1, int(tile_m))
     for d in layer_descs:
         if not (d.flags & int(LayerFlags.HW_ACCELERATED)):
             continue
         m_logical = int(d.out_h) * int(d.out_w)
         n_logical = int(d.out_c)
-        if d.op_type == int(OpType.CONV2D):
+        if d.op_type in (int(OpType.GEMM), int(OpType.CONV2D)):
+            if d.op_type == int(OpType.CONV2D):
+                kh = max((d.kernel_packed >> 12) & 0xF, 1)
+                kw = max((d.kernel_packed >> 8) & 0xF, 1)
+                groups = max(1, int(d.aux_u16))
+                k_logical = kh * kw * (int(d.in_c) // groups)
+            else:
+                k_logical = int(d.in_c)
+            l_mac = m_logical * n_logical * k_logical
+            p_mac = int(d.m_padded) * int(d.n_padded) * int(d.k_padded)
+            logical_macs += l_mac
+            padded_macs += p_mac
+            if d.w_dtype in (int(DType.INT4), int(DType.UINT4)):
+                logical_w4_macs += l_mac
+                padded_w4_macs += p_mac
+        elif d.op_type == int(OpType.BATCHED_MATMUL):
+            batch = max(1, int(d.aux_u16))
+            m_per = (
+                int(d.in_w)
+                if (batch > 1 and d.in_h == batch and d.out_h == batch)
+                else (int(d.out_h) * int(d.out_w))
+            )
+            k_logical = int(d.in_c)
+            logical_macs += batch * m_per * n_logical * k_logical
+            m_pad_tot = batch * align_up(m_per, tm)
+            padded_macs += m_pad_tot * int(d.n_padded) * int(d.k_padded)
+        elif d.op_type == int(OpType.DEPTHWISE_CONV2D):
             kh = max((d.kernel_packed >> 12) & 0xF, 1)
             kw = max((d.kernel_packed >> 8) & 0xF, 1)
-            k_logical = kh * kw * int(d.in_c)
-        else:
-            k_logical = int(d.in_c)
-        logical_macs += m_logical * n_logical * k_logical
-        padded_macs += int(d.m_padded) * int(d.n_padded) * int(d.k_padded)
+            logical_macs += m_logical * n_logical * (kh * kw)
+            padded_macs += int(d.m_padded) * int(d.n_padded) * (kh * kw)
+        elif d.op_type in (
+            int(OpType.LAYERNORM),
+            int(OpType.RMSNORM),
+            int(OpType.SOFTMAX),
+        ):
+            base_m = int(d.out_h) * int(d.out_w)
+            batch = int(d.aux_u16) if (int(d.aux_u16) > 1 and int(d.m_padded) != base_m) else 1
+            mult_ops = 4 if d.op_type == int(OpType.LAYERNORM) else 3
+            logical_pw_ops += mult_ops * base_m * batch * n_logical
+        elif d.op_type == int(OpType.TRANSPOSE_2D):
+            if d.reserved0 == 0:  # MAT2D
+                m_rows = int(d.out_c)
+                n_cols = int(d.in_c)
+                in_tot = int(d.in_h) * int(d.in_w)
+                batch = int(d.aux_u16) if int(d.aux_u16) > 1 else (in_tot // max(1, m_rows))
+                logical_pw_ops += max(1, batch) * m_rows * n_cols
+            else:
+                logical_pw_ops += m_logical * n_logical
+        elif d.op_type in (
+            int(OpType.MAXPOOL2D),
+            int(OpType.AVGPOOL2D),
+            int(OpType.GLOBAL_AVGPOOL2D),
+            int(OpType.ELEMWISE_ADD),
+            int(OpType.ELEMWISE_MUL),
+            int(OpType.LUT_ACT),
+        ):
+            logical_pw_ops += m_logical * n_logical
 
     return {
-        "logical_macs_per_inf": logical_macs,
-        "logical_ops_per_inf":  2 * logical_macs,
-        "padded_macs_per_inf":  padded_macs,
-        "padded_ops_per_inf":   2 * padded_macs,
+        "logical_macs_per_inf":    logical_macs,
+        "logical_ops_per_inf":     2 * logical_macs + logical_pw_ops,
+        "padded_macs_per_inf":     padded_macs,
+        "padded_ops_per_inf":      2 * padded_macs + logical_pw_ops,
+        "logical_w4_macs_per_inf": logical_w4_macs,
+        "padded_w4_macs_per_inf":  padded_w4_macs,
     }
 
 
 def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len: int) -> dict:
     """Build JSON-serializable compilation metadata dictionary."""
+    req_f = header.required_features
     return {
-        "graph_name":       lowered.graph_name,
-        "abi_version":      header.abi_version,
-        "pkg_bytes":        pkg_len,
-        "payload_crc32":    f"0x{header.payload_crc32:08x}",
-        "num_layers":       header.num_layers,
-        "arena_bytes":      header.arena_bytes,
-        "scratch_offset":   lowered.scratch_offset,
-        "scratch_bytes":    lowered.scratch_bytes,
-        "tile_m":           lowered.hw_config.tile_m,
-        "tile_n":           lowered.hw_config.tile_n,
-        "tile_k":           lowered.hw_config.tile_k,
-        "simd_k":           lowered.hw_config.simd_k,
-        "lanes_n":          lowered.hw_config.lanes_n,
-        "input_nchw_shape": list(lowered.input_nchw_shape),
-        "output_shape":     list(lowered.output_shape),
-        "input_offset":     header.input_offset,
-        "input_bytes":      header.input_bytes,
-        "input_scale":      lowered.input_scale,
-        "input_zp":         header.input_zp,
-        "output_offset":    header.output_offset,
-        "output_bytes":     header.output_bytes,
-        "output_scale":     lowered.output_scale,
-        "output_zp":        header.output_zp,
-        "weights_offset":   header.weights_offset,
-        "weights_bytes":    header.weights_bytes,
-        "epilogue_offset":  header.epilogue_offset,
-        "epilogue_bytes":   header.epilogue_bytes,
-        **compute_layer_ops(lowered.layer_descs),
+        "graph_name":            lowered.graph_name,
+        "abi_version":           header.abi_version,
+        "pkg_bytes":             pkg_len,
+        "payload_crc32":         f"0x{header.payload_crc32:08x}",
+        "num_layers":            header.num_layers,
+        "arena_bytes":           header.arena_bytes,
+        "scratch_offset":        lowered.scratch_offset,
+        "scratch_bytes":         lowered.scratch_bytes,
+        "tile_m":                lowered.hw_config.tile_m,
+        "tile_n":                lowered.hw_config.tile_n,
+        "tile_k":                lowered.hw_config.tile_k,
+        "simd_k":                lowered.hw_config.simd_k,
+        "lanes_n":               lowered.hw_config.lanes_n,
+        "features":              lowered.hw_config.features_expr,
+        "feature_mask":          lowered.hw_config.feature_mask,
+        "required_features":     HWFeature.format_expr(req_f),
+        "required_feature_mask": int(req_f),
+        "input_dtype":           DType(header.input_dtype).name,
+        "output_dtype":          DType(header.output_dtype).name,
+        "input_nchw_shape":      list(lowered.input_nchw_shape),
+        "output_shape":          list(lowered.output_shape),
+        "input_offset":          header.input_offset,
+        "input_bytes":           header.input_bytes,
+        "input_scale":           lowered.input_scale,
+        "input_zp":              header.input_zp,
+        "output_offset":         header.output_offset,
+        "output_bytes":          header.output_bytes,
+        "output_scale":          lowered.output_scale,
+        "output_zp":             header.output_zp,
+        "weights_offset":        header.weights_offset,
+        "weights_bytes":         header.weights_bytes,
+        "epilogue_offset":       header.epilogue_offset,
+        "epilogue_bytes":        header.epilogue_bytes,
+        **compute_layer_ops(lowered.layer_descs, tile_m=lowered.hw_config.tile_m),
     }
 
 

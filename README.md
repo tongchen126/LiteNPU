@@ -5,10 +5,11 @@
 It compiles quantized **ONNX** models into a dynamic execution schedule + packed weights package (`litexnn_pkg.bin`) executed by a **VexRiscv RV32 soft-core + Migen/LiteX Output-Stationary Tile Engine** with high-bandwidth burst DMA — **without re-synthesizing FPGA bitstreams when models change**.
 
 - **Zero Bitstream Re-Synthesis per Model**: Swapping model architectures, layer dimensions, or trained weights only regenerates `litexnn_pkg.bin` (or a deployment bundle), never the FPGA gateware.
-- **Standard Quantized ONNX Frontend**: Tier-1 support for **INT8 QDQ** (`QuantizeLinear` / `DequantizeLinear` graphs produced by `onnxruntime.quantization`, PyTorch PT2E, or Brevitas `QuantFormat.QDQ`), architected cleanly to extend to `UINT8`, `INT4`/`W4A8`, `INT16`, and `FP16`/`BF16`.
+- **Modular `HWFeature` Capability System (`--features`)**: Statically tailor hardware area vs. operator coverage from a single source of truth (`CORE_BASE`, `POINTWISE`, `SPATIAL2D`, `TRANSFORMER`, `LOWBIT` and presets **`CNN`** *(default)*, `SEQ_TF`, `VIT`, `FULL`) — exported automatically into `csr.csv` / `hw_manifest.json` and checked against `PackageHeader.required_features` at runtime.
+- **Broad Quantized ONNX Coverage**: Supports **`INT8` & `UINT8` QDQ / QAT** (symmetric & asymmetric zero-points) plus **`W4A8` (`INT4` / `UINT4` Per-Channel & Group-Quant `16/32/64/128` + ORT `MatMulNBits`)** with **2× hardware compute throughput (`128 MAC/cycle` = `25.6 GOPS` array rate @ `100 MHz`)** and `0.5×` weight footprint across CNNs, ResNet, MobileNet, U-Net, YOLOv8, BERT/LLaMA Transformers, and Hybrid ViTs.
 - **Clean Control / Dataflow Split**:
-  - **VexRiscv C99 Runtime**: Package loading, CRC32 & `HW_CAPS` verification, topological graph execution, output-tile address calculation, `NHWC im2col` lowering, cache coherency at CPU/HW boundaries, and non-MAC fallback ops (`MaxPool`, `AveragePool`, `GlobalAveragePool`, `Flatten`, `Reshape`, `Add`, `Softmax`, `ArgMax`).
-  - **Migen/LiteX Hardware Tile Engine**: Parameterizable `[TM, TN]` output-stationary GEMM/Conv tile reduction over `K`, `SIMD_K x LANES_N` parallel MAC array, INT32 accumulation, 64-bit fixed-point per-channel/per-tensor requantization, clamping/ReLU epilogue, and 2D strided burst DDR DMA (`LiteDRAMNativePort`).
+  - **VexRiscv C99 Runtime**: Package loading, CRC32 & `HW_CAPS` / `feature_mask` verification, topological graph execution, tile dispatch, cache coherency at CPU/HW boundaries, and automatic bit-exact CPU fallback whenever an optional `HWFeature` block is synthesized out.
+  - **Modular Migen/LiteX Hardware Tile Engine**: Parameterizable `[TM, TN]` output-stationary matrix core (`SIMDPEArray` + `WeightUnpacker` 2× W4A8 + `TileAccumulator` + 8-lane 64-bit `RequantEpilogue` + `256B` programmable LUT + streaming `ElemwiseAdd/Mul`), `Spatial2DUnit` (on-the-fly `3D im2col`, dilated conv, `DepthwiseConv2D`, `Max/Avg/GlobalAvgPool`), `TileTransposeUnit` (dynamic `Act×Act BatchedMatMul` & `2D Transpose`), plus peer streaming sub-engines behind `DMAStreamMux`: `DMA2DOpEngine` (`Concat/Slice/Pad/ResizeNearest`) and `NormReduceEngine` (`LayerNorm/RMSNorm/Row-Softmax`).
 - **Zero Board-Target Code Coupling**: Downstream compiler, bundler, transport, and benchmark tools **never `import` board target Python files**; stages communicate strictly through LiteX `--output-dir` artifacts (`csr.csv`, `hw_manifest.json`, `bundle_manifest.json`).
 
 ---
@@ -90,11 +91,17 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── packer.py                           # Binary `litexnn_pkg.bin` serializer + CRC32
 │   ├── emulator.py                         # Bit-exact `GoldenTileEmulator` reference
 │   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
-├── core/                                   # Parameterizable Migen/LiteX compute datapath
-│   ├── pe.py                               # Unpack & `SIMD_K x LANES_N` parallel MAC array
+├── core/                                   # Parameterizable Migen/LiteX compute datapath & sub-engines
+│   ├── pe.py                               # `SIMD_K x LANES_N` parallel INT8 MAC array
 │   ├── accum.py                            # Output-stationary `[TM, TN]` INT32 accumulator bank
 │   ├── epilogue.py                         # 64-bit requantization, zero-point offset, clamp/ReLU
-│   └── engine.py                           # Tile sequencing FSM & performance counters
+│   ├── subengine.py                        # Registered `DMAStreamMux` for peer streaming sub-engines
+│   ├── dma_ops.py                          # `DMA2DOpEngine` (`Concat`, `Slice`, `Pad`, `ResizeNearest`)
+│   ├── spatial2d.py                        # `Spatial2DUnit` (on-the-fly `im2col`, dilated, `DWConv`, `Pool`)
+│   ├── transpose.py                        # `TileTransposeUnit` (dynamic `BMM_DYN` & `TRANSPOSE_2D`)
+│   ├── norm_reduce.py                      # `NormReduceEngine` (`LayerNorm`, `RMSNorm`, `Row-Softmax`)
+│   ├── unpack.py                           # `WeightUnpacker` (`W4A8` `128 MAC/cyc` 2x-K + `GROUP_QUANT`)
+│   └── engine.py                           # Top-level `TileEngine` sequencing FSM, LUTs & CSRs
 ├── frontend/                               # High-bandwidth memory movers
 │   └── dma.py                              # 2D strided `TensorDMA` (`LiteDRAMNativePort` / Wishbone)
 ├── software/                               # Bare-metal C99 runtime & persistent RV32 firmware
@@ -109,8 +116,13 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`
 │   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`
 │   └── transport.py                        # `python3 deploy/transport.py` (SFL + live `LXSL` UART protocol)
-├── bench/                                  # Hardware verification & telemetry runner
-│   └── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`
+├── bench/                                  # Hardware verification, profiler & roofline benchmark suite
+│   ├── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`
+│   ├── analyze_bottlenecks.py              # Comprehensive silicon operator, W4A8 & roofline analyzer
+│   ├── workloads.py                        # Parametric operator, W4A8 scaling & E2E ONNX benchmark builders
+│   └── profiler.py                         # `[SCHED]` log parser, linear K-tile fitter & roofline model
+├── doc/                                    # Architecture & operator extensibility design / silicon reports
+│   └── operator-extensibility-impl.md      # `HWFeature` ABI, modular RTL design & XC7K70T silicon results
 ├── examples/
 │   └── mnist_int8/                         # Self-contained MNIST trainer -> FP32 & INT8 QDQ ONNX + goldens
 └── test/                                   # Offline unit & RTL simulation suite (`unittest`)
@@ -135,11 +147,12 @@ All tools are invoked directly as standard Python scripts (`python3 <script>.py 
 
 | Script Invocation | Module | Purpose |
 |-------------------|--------|---------|
-| `python3 compiler/cli.py` | `litexnn.compiler.cli` | Compile a quantized `.onnx` model into a standalone `.pkg.bin` (+ optional C99 header & JSON metadata). |
-| `python3 deploy/build_hw.py` | `litexnn.deploy.build_hw` | **Stage 1**: Build/collect board gateware (`fpga.bit`), LiteX `bios.bin`, persistent `litexnn_scheduler_fw.bin` (`--sched-debug {info,profile,silent}`), and `hw_manifest.json`. |
+| `python3 compiler/cli.py` | `litexnn.compiler.cli` | Compile a quantized `.onnx` model into `.pkg.bin` (auto-reads hardware capabilities via `--hw-dir <dir>` or explicit `--features <EXPR>`). |
+| `python3 deploy/build_hw.py` | `litexnn.deploy.build_hw` | **Stage 1**: Build/collect board gateware (`fpga.bit`, `--features {CNN,SEQ_TF,VIT,FULL,...}`), LiteX `bios.bin`, `litexnn_scheduler_fw.bin` (`--sched-debug {info,profile,silent}`), and `hw_manifest.json`. |
 | `python3 deploy/bundle.py` | `litexnn.deploy.bundle` | **Stage 2**: Pack hardware artifacts + `.onnx`/`.pkg.bin` models (+ optional initial inputs) into a bootable bundle (`boot.json`, `job_table.bin`, `payload.bin`). |
 | `python3 deploy/transport.py` | `litexnn.deploy.transport` | Upload bundles via BIOS `serialboot`, inspect live scheduler `status`, read/write DDR (`read-mem`), `reboot`, or print manual helper `commands`. |
 | `python3 bench/run_hw_test.py` | `litexnn.bench.run_hw_test` | **Stage 3**: Program FPGA, boot bundle, verify 0-ULP bit-exactness vs `GoldenTileEmulator`, test dynamic `LXSL` jobs, and record GOPS telemetry. |
+| `python3 bench/analyze_bottlenecks.py` | `litexnn.bench.analyze_bottlenecks` | Run multi-bitstream operator speedups, `W4A8` vs `W8A8` scaling, progressive `HWFeature` ablation, and roofline profiling (`--suite step10`). |
 
 ---
 
@@ -372,26 +385,40 @@ Adding a new LiteX-supported FPGA board requires **zero edits** to `compiler/`, 
 
 ---
 
-## 7. Verified Hardware Results (`XC7K70T-FBG676-1`)
+## 7. Verified Hardware Results (`XC7K70T-FBG676-1` @ `100.0 MHz`)
 
-Verified on **HyVision System `HVS PCIe-OPT01 REV.F`** (`Xilinx Kintex-7 XC7K70T-FBG676-1`, Vivado 2026.1, VexRiscv @ `100 MHz`, 256 MiB 32-bit DDR2-800 via `128-bit` `LiteDRAMNativePort`):
+Verified on **HyVision System `HVS PCIe-OPT01 REV.F`** (`Xilinx Kintex-7 XC7K70T-FBG676-1`: `41,000` LUTs, `82,000` FFs, `135` BRAM36, `240` DSP48E1; Vivado 2026.1, VexRiscv @ `100.0 MHz`, 256 MiB 32-bit DDR2-800 via `128-bit` `LiteDRAMNativePort`, `TM=16, TN=16, TK=16, SIMD_K=8, LANES_N=8`):
 
-### Gateware Configuration & Resource Utilization
-| Parameter / Metric | Verified Value |
-|--------------------|----------------|
-| Tile Geometry | `TM = 16`, `TN = 16`, `TK = 16` (`SIMD_K = 8`, `LANES_N = 8`, `64` INT8 MACs/cycle = `12.8 GOPS` peak @ 100 MHz) |
-| Tensor DMA Bus | `128-bit` `LiteDRAMNativePort` @ `100 MHz` (`~1.35–1.41 GB/s` burst bandwidth) |
-| Timing Closure (`100 MHz`) | `WNS = +0.804 ns`, `WHS = +0.044 ns` (`0` failing endpoints) |
-| FPGA Utilization (`XC7K70T`) | `13,362` LUTs, `6,197` FFs, `23.5` BRAM36, `8` DSP48E1 (full SoC + DDR2 PHY + VexRiscv + L2 + `LiteXNNCore`) |
+### 7.1 Modular `HWFeature` Synthesis & Timing Closure (`100.0 MHz`, `0` Failing Endpoints)
 
-### End-to-End Accuracy & On-Board Telemetry
-- **Bit-Exactness**: **`480 / 480` output bytes = `0 ULP` exact match** against `GoldenTileEmulator` across static boot jobs and live `LXSL` dynamic jobs (`mnist_mlp`, `mnist_cnn`, and multi-chunk `K` stress `mnist_cnn_multik32` with `max_k_chunk = 32`).
+| `--features` Preset | `feature_mask` | Supported DTypes | Slice LUTs (`%`) | Slice FFs (`%`) | BRAM36 / 18 (`%`) | DSP48E1 (`%`) | WNS (ns) | Est. $F_{\max}$ |
+|---------------------|:--------------:|------------------|:----------------:|:---------------:|:-----------------:|:-------------:|:--------:|:---------------:|
+| **`CORE_BASE`** | `0x00` | `INT8` | `13,325` (`32.5%`) | `7,143` (`8.7%`) | `11 / 8` (`11.1%`) | `116` (`48.3%`) | **`+1.145`** | `112.9 MHz` |
+| **`CNN`** *(default)* | `0x03` | `INT8, UINT8` | `22,901` (`55.9%`) | `10,650` (`13.0%`) | `11 / 8` (`11.1%`) | `157` (`65.4%`) | **`+0.761`** | `108.2 MHz` |
+| **`SEQ_TF`** | `0x05` | `INT8, UINT8` | `25,577` (`62.4%`) | `11,140` (`13.6%`) | `15 / 9` (`14.4%`) | `171` (`71.3%`) | **`+0.264`** | `102.7 MHz` |
+| **`VIT`** | `0x07` | `INT8, UINT8` | `29,250` (`71.3%`) | `12,801` (`15.6%`) | `15 / 9` (`14.4%`) | `189` (`78.8%`) | **`+0.356`** | `103.7 MHz` |
+| **`CNN+LOWBIT`** | `0x0B` | `INT8, UINT8, INT4, UINT4` | `29,498` (`72.0%`) | `13,002` (`15.9%`) | `11 / 8` (`11.1%`) | `195` (`81.3%`) | **`+0.321`** | `103.3 MHz` |
+| **`FULL`** | `0x0F` | `INT8, UINT8, INT4, UINT4` | `35,054` (`85.5%`) | `14,598` (`17.8%`) | `15 / 9` (`14.4%`) | `227` (`94.6%`) | **`+0.017`** | `100.2 MHz` |
 
-| Model Workload | Tile / `K`-Chunk Config | HW Tile Time | Effective HW Throughput (Padded) | Effective HW Throughput (Logical) | Accuracy vs Emulator |
-|----------------|-------------------------|--------------|----------------------------------|-----------------------------------|----------------------|
-| `mnist_mlp` (INT8 QDQ, batch=1) | `16x16x16` | `0.331 ms` | **`4.95 GOPS`** | `0.31 GOPS` | **`0 ULP` (100% exact)** |
-| `mnist_cnn` (INT8 QDQ, batch=1) | `16x16x16` | `0.544 ms` | **`3.22 GOPS`** | **`1.13 GOPS`** | **`0 ULP` (100% exact)** |
-| `mnist_cnn_multik32` | `16x16x16` (`max_k_chunk=32`) | `0.558 ms` | **`3.14 GOPS`** | **`1.10 GOPS`** | **`0 ULP` (100% exact)** |
+### 7.2 Real-Silicon Accuracy, Throughput & End-to-End Network Speedups
+- **Silicon Bit-Exactness**: **`0 ULP` (`max_abs_diff == 0`) across `2,559,676+` checked output bytes** on physical `XC7K70T` silicon vs. `GoldenTileEmulator` & `evaluate_graph_ir` across all 6 bitstreams, 15+ CNN / Transformer / ViT / W4A8 LLM architectures, and 6 input distributions.
+- **Peak Compute & Bandwidth**:
+  - `W8A8` (`64 MAC/cycle` = `12.80 GOPS` array peak): sustains **`10.93–11.68 GOPS`** on real 32-bit DDR2-800 silicon (`19.31 GOPS` padded on MNIST MLP).
+  - `W4A8` (`128 MAC/cycle` = **`25.60 GOPS`** array peak, `32.0` cycles/K-tile in `xsim`, `0.5×` weight footprint): reaches **`13.71–14.43 GOPS`** on real DDR2-800 silicon (**exceeding the `12.80 GOPS` `W8A8` hardware ceiling**) with **`1.85×–1.96×` smaller `.pkg.bin` packages**.
+  - `DMA2DOpEngine` (`Concat` / `Slice` / `Pad` / `SWAP_MID`): sustains **`1.28–1.34 GB/s` (`91%–95%` of physical `128-bit` DDR2 NativePort bandwidth)**, **`31×–75×`** faster than VexRiscv CPU `memcpy`.
+
+| Workload / Architecture | Baseline (`CORE_BASE`) | Target Preset (`--features`) | Target Silicon E2E | End-to-End Speedup | Key Hardware Gain |
+|-------------------------|-----------------------:|-----------------------------:|-------------------:|-------------------:|-------------------|
+| `ResNet` Backbone | `30.46 ms` | `CNN` / `FULL` | **`5.56 ms`** | **`5.47×`** | `im2col: 20% -> 0%`, Arena **`3.82×` smaller** |
+| `MobileNetV3-SE` | `32.21 ms` | `CNN` / `FULL` | **`4.20 ms`** | **`7.67×`** | HW `DWConv` (`66×`) + SE Broadcast `Mul` (`55×`) + `FUSED_LUT` |
+| `YOLOv8-SPPF` Head | `13.03 ms` | `CNN+LOWBIT` | **`4.54 ms`** | **`2.87×`** | HW `MaxPool 3x3` + `Concat` + **`1.46×` smaller pkg** |
+| `2-Layer BERT` (`S=37`) | `153.12 ms` | `SEQ_TF` / `FULL` | **`11.40 ms`** | **`13.44×`** | HW `BMM` (`190×`) + `LayerNorm` + `Row-Softmax` (`cpu_op=0%`) |
+| `2-Layer LLaMA` (`UINT8`) | `135.02 ms` | `SEQ_TF` / `FULL` | **`11.93 ms`** | **`11.32×`** | HW `RMSNorm` + `SwiGLU` + `BMM` (`cpu_op=0%`) |
+| `ViT-Tiny` (`S=50` CLS) | `98.89 ms` | `VIT` / `FULL` | **`10.79 ms`** | **`9.16×`** | Patch-Conv + non-aligned `S=50` HW `Norm/Softmax/BMM` |
+| `MobileViT-PSA` Hybrid | `110.49 ms` | `VIT` / `FULL` | **`9.92 ms`** | **`11.14×`** | Simultaneous `POINTWISE + SPATIAL2D + TRANSFORMER`, Arena **`3.47×` smaller** |
+| `W4A8 LLM Block` (`M=29`) | `123.33 ms` | `FULL` (`W4A8`) | **`8.86 ms`** | **`13.93×`** | `MatMulNBits` 2× W4A8 + `RMSNorm` + `BMM`, Pkg **`1.63×` smaller** |
+
+For full per-submodule LUT/DSP breakdowns, operator microbenchmarks, and roofline analyses, see [`doc/operator-extensibility-impl.md`](./doc/operator-extensibility-impl.md).
 
 ---
 

@@ -78,12 +78,13 @@ int main(void)
 #endif
 
     printf("[HW_CAPS] {\"rc\":%d,\"caps0\":\"0x%08lx\",\"caps1\":\"0x%08lx\","
-           "\"dtype_mask\":\"0x%08lx\",\"abi\":%u,\"tile_m\":%u,\"tile_n\":%u,"
+           "\"dtype_mask\":\"0x%08lx\",\"feature_mask\":\"0x%08lx\",\"abi\":%u,\"tile_m\":%u,\"tile_n\":%u,"
            "\"tile_k\":%u,\"simd_k\":%u,\"lanes_n\":%u,\"dma_bytes\":%u,\"num_engines\":%u}\n",
            caps_rc,
            (unsigned long)raw_caps0,
            (unsigned long)raw_caps1,
            (unsigned long)raw_dmask,
+           (unsigned long)caps.feature_mask,
            (unsigned)caps.abi_version,
            (unsigned)caps.tile_m,
            (unsigned)caps.tile_n,

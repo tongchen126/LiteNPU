@@ -39,11 +39,14 @@ if importlib.util.find_spec("litexnn") is None:
 
 from litexnn.common import (
     LITEXNN_ALIGN_BYTES,
+    DType,
+    HWFeature,
     HardwareConfig,
     JobDesc,
     JobState,
     SchedDebugLevel,
     align_up,
+    load_hw_config_from_dir,
     unpack_job_table,
 )
 from litexnn.compiler.emulator import GoldenTileEmulator
@@ -110,7 +113,7 @@ def build_mnist_benchmark_bundle(
             output_meta_json_path = str(arch_dir / f"mnist_{arch}_meta.json"),
         )
 
-        emu        = GoldenTileEmulator(compiled.pkg_bytes)
+        emu        = GoldenTileEmulator(compiled.pkg_bytes, hw_config=hw_cfg)
         golden_npz = np.load(u0_rep["golden_npz_path"])
         x_fp32     = golden_npz["inputs_fp32"][:num_samples]
         y_labels   = golden_npz["labels_i64"][:num_samples].astype(np.uint8)
@@ -178,10 +181,19 @@ def build_mnist_benchmark_bundle(
 
 # Golden Reference & Telemetry Evaluation ----------------------------------------------------------
 
+def _model_np_dtypes(m_info: dict) -> tuple[np.dtype, np.dtype]:
+    in_name  = str(m_info.get("input_dtype", "INT8")).upper()
+    out_name = str(m_info.get("output_dtype", "INT8")).upper()
+    in_dt    = np.dtype(np.uint8 if in_name == "UINT8" else np.int8)
+    out_dt   = np.dtype(np.uint8 if out_name == "UINT8" else np.int8)
+    return in_dt, out_dt
+
+
 def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[dict, list[dict]]:
     """Reconstruct GoldenTileEmulator expected outputs directly from a deployment bundle."""
     payload_rel  = manifest.get("files", {}).get("payload")
     payload_blob = (bundle_dir / payload_rel).read_bytes() if payload_rel else b""
+    bundle_hw    = load_hw_config_from_dir(bundle_dir)
 
     emulators: dict[str, GoldenTileEmulator] = {}
     pkg_blobs: dict[str, bytes]              = {}
@@ -189,26 +201,34 @@ def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[
 
     for model_name, m_info in manifest.get("models", {}).items():
         pkg_bytes = (bundle_dir / m_info["pkg_relpath"]).read_bytes()
+        emu = GoldenTileEmulator(pkg_bytes, hw_config=bundle_hw)
         pkg_blobs[model_name] = pkg_bytes
-        emulators[model_name] = GoldenTileEmulator(pkg_bytes)
+        emulators[model_name] = emu
+        in_dt_name  = DType(emu.header.input_dtype).name
+        out_dt_name = DType(emu.header.output_dtype).name
         models_meta[model_name] = {
             **(m_info.get("extra_meta") or {}),
-            "pkg_bytes":          m_info["pkg_bytes"],
-            "arena_bytes":        m_info["arena_bytes"],
-            "input_bytes":        m_info["input_bytes"],
-            "output_bytes":       m_info["output_bytes"],
-            "num_layers":         m_info["num_layers"],
-            "logical_ops_per_inf": m_info["logical_ops_per_inf"],
-            "padded_ops_per_inf":  m_info["padded_ops_per_inf"],
+            "pkg_bytes":             m_info["pkg_bytes"],
+            "arena_bytes":           m_info["arena_bytes"],
+            "input_bytes":           m_info["input_bytes"],
+            "output_bytes":          m_info["output_bytes"],
+            "input_dtype":           m_info.get("input_dtype", in_dt_name),
+            "output_dtype":          m_info.get("output_dtype", out_dt_name),
+            "required_features":     m_info.get("required_features", HWFeature.format_expr(emu.header.required_features)),
+            "required_feature_mask": int(m_info.get("required_feature_mask", emu.header.required_features)),
+            "num_layers":            m_info["num_layers"],
+            "logical_ops_per_inf":   m_info["logical_ops_per_inf"],
+            "padded_ops_per_inf":    m_info["padded_ops_per_inf"],
         }
 
     expected_records: list[dict] = []
     for job in manifest.get("jobs", []):
-        m_name = job["model"]
-        in_off = job["input_offset_in_payload"]
-        in_len = job["input_bytes"]
-        in_i8  = np.frombuffer(payload_blob[in_off : in_off + in_len], dtype=np.int8).copy()
-        exp_i8 = emulators[m_name].run(in_i8).reshape(-1)
+        m_name        = job["model"]
+        in_dt, out_dt = _model_np_dtypes(models_meta[m_name])
+        in_off        = job["input_offset_in_payload"]
+        in_len        = job["input_bytes"]
+        in_arr        = np.frombuffer(payload_blob[in_off : in_off + in_len], dtype=in_dt).copy()
+        exp_arr       = emulators[m_name].run(in_arr).astype(out_dt, copy=False).reshape(-1)
         expected_records.append({
             "slot_idx":    job["slot_idx"],
             "job_id":      job["job_id"],
@@ -216,10 +236,11 @@ def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[
             "arch":        m_name,
             "max_k_chunk": job.get("max_k_chunk", 0),
             "pkg_addr":    job["pkg_addr"],
-            "in_bytes":    in_i8.tobytes(),
+            "in_bytes":    in_arr.tobytes(),
             "out_addr":    job["output_addr"],
             "out_bytes":   job["output_bytes"],
-            "expected_i8": exp_i8,
+            "out_dtype":   out_dt,
+            "expected_i8": exp_arr,
             "label":       job.get("label"),
         })
 
@@ -238,6 +259,18 @@ def verify_hw_caps_against_manifest(hw_caps: dict, manifest: dict) -> list[str]:
     for key in ("tile_m", "tile_n", "tile_k", "simd_k", "lanes_n"):
         if key in cfg and key in hw_caps and int(hw_caps[key]) != int(cfg[key]):
             issues.append(f"HW_CAPS mismatch on {key}: board={hw_caps[key]} vs bundle={cfg[key]}.")
+    if "feature_mask" in cfg and "feature_mask" in hw_caps:
+        board_fmask = int(str(hw_caps["feature_mask"]), 0)
+        if board_fmask != int(cfg["feature_mask"]):
+            issues.append(
+                f"HW_CAPS mismatch on feature_mask: board=0x{board_fmask:04x} vs bundle=0x{int(cfg['feature_mask']):04x}."
+            )
+    if "dtype_mask" in cfg and "dtype_mask" in hw_caps:
+        board_dmask = int(str(hw_caps["dtype_mask"]), 0)
+        if board_dmask != int(cfg["dtype_mask"]):
+            issues.append(
+                f"HW_CAPS mismatch on dtype_mask: board=0x{board_dmask:04x} vs bundle=0x{int(cfg['dtype_mask']):04x}."
+            )
     return issues
 
 
@@ -355,18 +388,21 @@ def verify_live_dynamic_ops(
 
     per_model: dict[str, dict] = {}
     all_dyn_ok = rem_ok
-    rng = np.random.default_rng(20261203)
+    rng        = np.random.default_rng(20261203)
+    bundle_hw  = load_hw_config_from_dir(bundle_dir)
 
     for idx, (m_name, m_info) in enumerate(manifest.get("models", {}).items()):
         pkg_bytes = (bundle_dir / m_info["pkg_relpath"]).read_bytes()
-        emu       = GoldenTileEmulator(pkg_bytes)
+        emu       = GoldenTileEmulator(pkg_bytes, hw_config=bundle_hw)
         in_len    = int(m_info["input_bytes"])
         out_len   = int(m_info["output_bytes"])
+        in_dt     = np.dtype(np.uint8 if emu.header.input_dtype == int(DType.UINT8) else np.int8)
+        out_dt    = np.dtype(np.uint8 if emu.header.output_dtype == int(DType.UINT8) else np.int8)
 
         in_blob = sample_in_by_model.get(m_name)
         if in_blob is None or len(in_blob) != in_len:
-            in_blob = rng.integers(-128, 128, size=(in_len,), dtype=np.int8).tobytes()
-        exp_out = emu.run(np.frombuffer(in_blob, dtype=np.int8)).reshape(-1)
+            in_blob = rng.integers(0, 256, size=(in_len,), dtype=np.uint8).tobytes()
+        exp_out = emu.run(np.frombuffer(in_blob, dtype=in_dt)).astype(out_dt, copy=False).reshape(-1)
 
         dyn_in_addr  = scratch_cursor
         scratch_cursor = align_up(dyn_in_addr + max(1, in_len), LITEXNN_ALIGN_BYTES)
@@ -386,7 +422,7 @@ def verify_live_dynamic_ops(
             )
         )
         client.wait_until_idle()
-        got_out   = np.frombuffer(client.read_mem(dyn_out_addr, out_len), dtype=np.int8)
+        got_out   = np.frombuffer(client.read_mem(dyn_out_addr, out_len), dtype=out_dt)
         bit_exact = bool(np.array_equal(got_out, exp_out))
 
         per_model[m_name] = {
@@ -412,10 +448,13 @@ def verify_live_dynamic_ops(
 
 def format_perf_summary_table(report: dict) -> str:
     """Format a concise ASCII performance & bit-exactness summary table."""
+    feat_str = report.get("hw_features") or "CNN"
+    fmask    = report.get("hw_feature_mask")
+    feat_hdr = f"{feat_str} (0x{int(fmask):02x})" if fmask is not None else feat_str
     lines = [
         "",
         "==========================================================================================================",
-        f"LiteXNN Hardware Verification & Performance Summary (clk = {report['sys_clk_hz'] / 1e6:.1f} MHz)",
+        f"LiteXNN Hardware Verification & Performance Summary (clk = {report['sys_clk_hz'] / 1e6:.1f} MHz, features = {feat_hdr})",
         "----------------------------------------------------------------------------------------------------------",
         f"{'Workload':<20} {'N':>4} {'Diff/Bytes':>12} {'E2E(ms)':>9} {'HW(ms)':>9} "
         f"{'CPU Ovh%':>9} {'Stall%':>8} {'Pad GOPS':>9} {'Log GOPS':>9}",
@@ -451,6 +490,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Generate the benchmark deployment bundle without opening UART.")
     p.add_argument("--skip-dynamic",  action="store_true", help="Skip live `LXSL` dynamic add/remove job verification.")
     p.add_argument("--export-sdcard", default=None, type=Path, help="Optional directory to copy SDCard boot files (`boot.json`, `boot.bin`, etc.).")
+    p.add_argument("--features",      default=None, type=str,  help="Optional `HWFeature` override when building benchmark bundle.")
     p.add_argument("--tile-m",        default=None, type=int)
     p.add_argument("--tile-n",        default=None, type=int)
     p.add_argument("--tile-k",        default=None, type=int)
@@ -472,9 +512,9 @@ def main(argv: list[str] | None = None) -> int:
         manifest   = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
         print(f"[1/4] Loaded existing deployment bundle: {bundle_dir}")
     else:
-        soc_meta = parse_soc_metadata(args.hw_dir)
-        base_cfg = soc_meta["hw_config"]
+        base_cfg = load_hw_config_from_dir(args.hw_dir)
         hw_cfg   = HardwareConfig(
+            abi_version   = base_cfg.abi_version,
             tile_m        = args.tile_m        if args.tile_m        is not None else base_cfg.tile_m,
             tile_n        = args.tile_n        if args.tile_n        is not None else base_cfg.tile_n,
             tile_k        = args.tile_k        if args.tile_k        is not None else base_cfg.tile_k,
@@ -482,6 +522,7 @@ def main(argv: list[str] | None = None) -> int:
             lanes_n       = args.lanes_n       if args.lanes_n       is not None else base_cfg.lanes_n,
             dma_bus_width = args.dma_bus_width if args.dma_bus_width is not None else base_cfg.dma_bus_width,
             num_engines   = base_cfg.num_engines,
+            features      = args.features      if args.features      is not None else base_cfg.features,
         )
         bundle_dir = (args.work_dir / "bundle").resolve()
         print(f"[1/4] Building MNIST MLP + CNN deployment bundle into {bundle_dir}...")
@@ -545,7 +586,10 @@ def main(argv: list[str] | None = None) -> int:
         raw_tbl        = client.read_mem(table_addr, table_bytes)
         tbl_hdr, slots = unpack_job_table(raw_tbl)
         outputs_by_job = {
-            rec["job_id"]: np.frombuffer(client.read_mem(rec["out_addr"], rec["out_bytes"]), dtype=np.int8).copy()
+            rec["job_id"]: np.frombuffer(
+                client.read_mem(rec["out_addr"], rec["out_bytes"]),
+                dtype=rec.get("out_dtype", np.int8),
+            ).copy()
             for rec in expected_records
         }
 
@@ -570,10 +614,18 @@ def main(argv: list[str] | None = None) -> int:
 
     parsed_console = parse_scheduler_serial_log(boot_info["raw_log"] + "\n" + client.console_log)
     fw_file = bundle_dir / manifest["files"]["firmware"]
+    hw_cfg_manifest = manifest.get("hw_config", {})
+    board_fmask = (
+        int(str(parsed_boot["hw_caps"]["feature_mask"]), 0)
+        if "feature_mask" in parsed_boot.get("hw_caps", {})
+        else int(hw_cfg_manifest.get("feature_mask", 0))
+    )
     report  = {
         "passed":              passed,
         "bundle_dir":          str(bundle_dir),
         "sys_clk_hz":          sys_clk_freq,
+        "hw_features":         HWFeature.format_expr(board_fmask),
+        "hw_feature_mask":     board_fmask,
         "sched_debug":         int(dbg_level),
         "sched_debug_macro":   dbg_level.c_macro_name,
         "firmware_bytes":      fw_file.stat().st_size,

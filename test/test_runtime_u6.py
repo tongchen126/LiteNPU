@@ -74,15 +74,16 @@ LITEXNN_SERIAL_NAK             = 0x15
 
 class CHwCaps(ctypes.Structure):
     _fields_ = [
-        ("abi_version", ctypes.c_uint8),
-        ("simd_k",      ctypes.c_uint8),
-        ("lanes_n",     ctypes.c_uint8),
-        ("dma_bytes",   ctypes.c_uint8),
-        ("tile_m",      ctypes.c_uint8),
-        ("tile_n",      ctypes.c_uint8),
-        ("tile_k",      ctypes.c_uint8),
-        ("num_engines", ctypes.c_uint8),
-        ("dtype_mask",  ctypes.c_uint32),
+        ("abi_version",  ctypes.c_uint8),
+        ("simd_k",       ctypes.c_uint8),
+        ("lanes_n",      ctypes.c_uint8),
+        ("dma_bytes",    ctypes.c_uint8),
+        ("tile_m",       ctypes.c_uint8),
+        ("tile_n",       ctypes.c_uint8),
+        ("tile_k",       ctypes.c_uint8),
+        ("num_engines",  ctypes.c_uint8),
+        ("dtype_mask",   ctypes.c_uint32),
+        ("feature_mask", ctypes.c_uint32),
     ]
 
 

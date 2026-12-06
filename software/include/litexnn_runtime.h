@@ -110,11 +110,27 @@ void litexnn_get_last_stats(const litexnn_context_t *ctx, litexnn_run_stats_t *s
 
 /* CPU Lowering & Fallback Operators (litexnn_ops_cpu.c) */
 int      litexnn_im2col_nhwc(const litexnn_layer_desc_t *layer, const int8_t *src, int8_t *dst);
+int      litexnn_im2col_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    const int8_t               *src,
+    uint32_t                    src_c_stride,
+    uint32_t                    group_idx,
+    uint32_t                    num_groups,
+    int8_t                     *dst);
 int      litexnn_pad_2d(
     uint32_t      m_rows,
     uint32_t      k_cols,
     uint32_t      m_padded,
     uint32_t      k_padded,
+    const int8_t *src,
+    int8_t       *dst);
+int      litexnn_pad_2d_ex(
+    uint32_t      m_rows,
+    uint32_t      k_cols,
+    uint32_t      src_row_stride,
+    uint32_t      m_padded,
+    uint32_t      k_padded,
+    uint8_t       pad_byte,
     const int8_t *src,
     int8_t       *dst);
 void     litexnn_compact_rows_inplace(
@@ -127,8 +143,20 @@ int      litexnn_maxpool2d_nhwc(
     const int8_t               *src,
     int8_t                     *dst,
     const void                 *epi_record);
+int      litexnn_maxpool2d_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const void                 *epi_record);
 int      litexnn_avgpool2d_nhwc(
     const litexnn_layer_desc_t *layer,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const void                 *epi_record);
+int      litexnn_avgpool2d_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
     const int8_t               *src,
     int8_t                     *dst,
     const void                 *epi_record);
@@ -137,13 +165,158 @@ int      litexnn_global_avgpool2d_nhwc(
     const int8_t               *src,
     int8_t                     *dst,
     const void                 *epi_record);
+int      litexnn_global_avgpool2d_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const void                 *epi_record);
+int      litexnn_gemm_ex(
+    const litexnn_layer_desc_t *layer,
+    const litexnn_hw_caps_t    *caps,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    const int8_t               *weights,
+    int8_t                     *dst,
+    const void                 *epi_records,
+    const uint8_t              *lut256);
+int      litexnn_conv2d_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    const litexnn_hw_caps_t    *caps,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    const int8_t               *weights,
+    int8_t                     *dst,
+    const void                 *epi_records,
+    const uint8_t              *lut256);
+int      litexnn_depthwise_conv2d_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    const int8_t               *weights,
+    int8_t                     *dst,
+    const void                 *epi_records,
+    const uint8_t              *lut256);
+int      litexnn_conv_transpose2d_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    const int8_t               *weights,
+    int8_t                     *dst,
+    const void                 *epi_records,
+    const uint8_t              *lut256);
+int      litexnn_deconv_interleave_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst);
 int      litexnn_elemwise_add_i8(
     const litexnn_layer_desc_t *layer,
     const int8_t               *src1,
     const int8_t               *src2,
     int8_t                     *dst,
     const void                 *epi_records);
+int      litexnn_elemwise_add_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src1_c_stride,
+    uint32_t                    src2_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src1,
+    const int8_t               *src2,
+    int8_t                     *dst,
+    const void                 *epi_records,
+    const uint8_t              *lut256);
+int      litexnn_elemwise_mul_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src1_c_stride,
+    uint32_t                    src2_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src1,
+    const int8_t               *src2,
+    int8_t                     *dst,
+    const void                 *epi_record,
+    const uint8_t              *lut256);
+int      litexnn_lut_act_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const uint8_t              *lut256);
+int      litexnn_concat_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const uint8_t              *lut256);
+int      litexnn_slice_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst);
+int      litexnn_pad_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst);
+int      litexnn_resize_nearest_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst);
+int      litexnn_softmax_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const void                 *epi_records);
+int      litexnn_bmm_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src1_c_stride,
+    uint32_t                    src2_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src1,
+    const int8_t               *src2,
+    int8_t                     *dst,
+    const void                 *epi_records,
+    const uint8_t              *lut256);
+int      litexnn_transpose_2d_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst);
+int      litexnn_layernorm_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const void                 *epi_records);
+int      litexnn_rmsnorm_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const void                 *epi_records);
+uint32_t litexnn_softmax_exp_q16(int64_t idx);
 int      litexnn_argmax_i8(const litexnn_layer_desc_t *layer, const int8_t *src, int8_t *dst);
+int      litexnn_argmax_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst);
 uint32_t litexnn_argmax_1d_i8(const int8_t *vec, uint32_t len);
 
 /* Model Loaders (litexnn_loader.c) */

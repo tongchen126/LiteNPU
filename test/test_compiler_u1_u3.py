@@ -427,10 +427,15 @@ class TestCompilerU1ToU3(unittest.TestCase):
             compiled.graph_ir.input_zp,
         )
 
-        # Export tile vectors from CNN Conv2 (layer_idx=2: Conv 8->16, 3x3, K=72 -> k_padded=80).
-        vec = export_golden_tile_vectors(compiled.pkg_bytes, q_in, layer_idx=2, m_tile=1, n_tile=0)
-        self.assertEqual(vec["act_tile_i8"].shape, (16, 80))
-        self.assertEqual(vec["weight_tile_packed_i8"].shape, (10, 16, 8))
+        # Export tile vectors from CNN Conv2 (Conv 8->16, 3x3, K=72 -> k_padded=80 or 144).
+        conv2_idx = next(
+            i for i, d in enumerate(compiled.lowered.layer_descs)
+            if d.op_type == int(OpType.CONV2D) and d.out_c == 16
+        )
+        vec = export_golden_tile_vectors(compiled.pkg_bytes, q_in, layer_idx=conv2_idx, m_tile=1, n_tile=0)
+        k_pad_c2 = vec["k_padded"]
+        self.assertEqual(vec["act_tile_i8"].shape, (16, k_pad_c2))
+        self.assertEqual(vec["weight_tile_packed_i8"].shape, (k_pad_c2 // 8, 16, 8))
         self.assertEqual(len(vec["epilogue_bytes"]), 16 * 12)
         self.assertEqual(vec["acc_i32"].shape, (16, 16))
         self.assertEqual(vec["out_tile_i8"].shape, (16, 16))

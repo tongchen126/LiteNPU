@@ -6,19 +6,20 @@
 
 #include <stdint.h>
 
-#define CSR_LITEXNN_BASE                    0xf0008000UL
-#define CSR_LITEXNN_ENGINE_CAPS0_ADDR       (CSR_LITEXNN_BASE + 0x00UL)
-#define CSR_LITEXNN_SCHED_PENDING_ADDR      (CSR_LITEXNN_BASE + 0x40UL)
-#define CSR_LITEXNN_SCHED_PENDING_SET_ADDR  (CSR_LITEXNN_BASE + 0x44UL)
-#define CSR_LITEXNN_SCHED_PENDING_DELTA_ADDR (CSR_LITEXNN_BASE + 0x48UL)
-#define CSR_LITEXNN_SCHED_TABLE_BASE_ADDR   (CSR_LITEXNN_BASE + 0x4cUL)
-#define CSR_LITEXNN_SCHED_STATUS_ADDR       (CSR_LITEXNN_BASE + 0x50UL)
-#define CSR_TIMER0_BASE                     0xf0003000UL
-#define CSR_UART_BASE                       0xf0003800UL
+#define CSR_LITEXNN_BASE                     0xf0008000UL
+#define CSR_LITEXNN_ENGINE_CAPS0_ADDR        (CSR_LITEXNN_BASE + 0x00UL)
+#define CSR_LITEXNN_SCHED_PENDING_ADDR       (CSR_LITEXNN_BASE + 0x5cUL)
+#define CSR_LITEXNN_SCHED_PENDING_SET_ADDR   (CSR_LITEXNN_BASE + 0x60UL)
+#define CSR_LITEXNN_SCHED_PENDING_DELTA_ADDR (CSR_LITEXNN_BASE + 0x64UL)
+#define CSR_LITEXNN_SCHED_TABLE_BASE_ADDR    (CSR_LITEXNN_BASE + 0x68UL)
+#define CSR_LITEXNN_SCHED_STATUS_ADDR        (CSR_LITEXNN_BASE + 0x6cUL)
+#define CSR_TIMER0_BASE                      0xf0003000UL
+#define CSR_UART_BASE                        0xf0003800UL
 
 static inline uint32_t litexnn_engine_caps0_read(void) { return 0x02080810u; }
 static inline uint32_t litexnn_engine_caps1_read(void) { return 0x10101001u; }
-static inline uint32_t litexnn_engine_dtype_mask_read(void) { return 0x2u; }
+static inline uint32_t litexnn_engine_dtype_mask_read(void) { return 0x6u; }
+static inline uint32_t litexnn_engine_feature_mask_read(void) { return 0x3u; }
 static inline uint32_t litexnn_engine_status_read(void) { return 0x2u; }
 static inline uint32_t litexnn_engine_perf_cycles_read(void) { return 16u; }
 static inline uint32_t litexnn_engine_perf_stall_cycles_read(void) { return 0u; }
@@ -32,6 +33,12 @@ static inline void litexnn_engine_in_row_stride_write(uint32_t v) { (void)v; }
 static inline void litexnn_engine_out_row_stride_write(uint32_t v) { (void)v; }
 static inline void litexnn_engine_k_len_write(uint32_t v) { (void)v; }
 static inline void litexnn_engine_quant_cfg_write(uint32_t v) { (void)v; }
+static inline void litexnn_engine_in2_base_write(uint32_t v) { (void)v; }
+static inline void litexnn_engine_in2_stride_write(uint32_t v) { (void)v; }
+static inline void litexnn_engine_spatial_cfg_write(uint32_t v) { (void)v; }
+static inline void litexnn_engine_window_cfg_write(uint32_t v) { (void)v; }
+static inline void litexnn_engine_pad_zp_cfg_write(uint32_t v) { (void)v; }
+static inline void litexnn_engine_tile_coord_write(uint32_t v) { (void)v; }
 
 static inline uint32_t litexnn_sched_pending_read(void) { return 0u; }
 static inline void litexnn_sched_pending_set_write(uint32_t v) { (void)v; }

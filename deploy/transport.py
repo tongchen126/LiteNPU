@@ -44,6 +44,7 @@ from litexnn.common import (
     SerialCmd,
     align_up,
     compute_crc32,
+    load_hw_config_from_dir,
 )
 
 # LiteX BIOS SerialBoot (SFL) Constants & CRC16-CCITT ---------------------------------------------
@@ -252,27 +253,10 @@ def parse_soc_metadata(soc_or_hw_dir: Path | str) -> dict:
         _csrs, constants = parse_csr_csv(csr_csv_str)
         regions          = parse_csr_regions(csr_csv_str)
 
-    default_cfg = HardwareConfig()
-    m_cfg       = hw_manifest.get("hw_config", {})
-
-    def _cfg_int(manifest_key: str, csr_key: str, fallback: int) -> int:
-        if manifest_key in m_cfg and m_cfg[manifest_key] is not None:
-            return int(m_cfg[manifest_key])
-        raw = constants.get(csr_key)
-        if isinstance(raw, int):
-            return raw
-        return fallback
-
-    hw_cfg = HardwareConfig(
-        abi_version   = _cfg_int("abi_version",   "litexnn_hw_abi_version", default_cfg.abi_version),
-        tile_m        = _cfg_int("tile_m",        "litexnn_tile_m",         default_cfg.tile_m),
-        tile_n        = _cfg_int("tile_n",        "litexnn_tile_n",        default_cfg.tile_n),
-        tile_k        = _cfg_int("tile_k",        "litexnn_tile_k",        default_cfg.tile_k),
-        simd_k        = _cfg_int("simd_k",        "litexnn_simd_k",        default_cfg.simd_k),
-        lanes_n       = _cfg_int("lanes_n",       "litexnn_lanes_n",       default_cfg.lanes_n),
-        dma_bus_width = _cfg_int("dma_bus_width", "litexnn_dma_bus_width", default_cfg.dma_bus_width),
-        num_engines   = _cfg_int("num_engines",   "litexnn_num_engines",   default_cfg.num_engines),
-    )
+    if hw_manifest_path.is_file() or csr_csv_str is not None:
+        hw_cfg = load_hw_config_from_dir(root)
+    else:
+        hw_cfg = HardwareConfig()
 
     if "dma_mode" in hw_manifest:
         dma_mode = str(hw_manifest["dma_mode"])

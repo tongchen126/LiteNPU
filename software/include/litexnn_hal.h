@@ -188,8 +188,49 @@ static inline void *litexnn_memset(void *dst, int val, size_t n)
 #define LITEXNN_FLAG_ACCUM_INIT      (1u << 0)
 #define LITEXNN_FLAG_ACCUM_OUT       (1u << 1)
 #define LITEXNN_FLAG_PER_CHANNEL     (1u << 2)
+#define LITEXNN_FLAG_FUSED_LUT       (1u << 28)
+#define LITEXNN_FLAG_ASYM_W_ZP       (1u << 29)
+#define LITEXNN_FLAG_MODIFIER        (1u << 30)
+#define LITEXNN_FLAG_SPATIAL_IM2COL  (1u << 31)
 
-/* Synthesized Hardware Capability Descriptor read from CAPS0 / CAPS1 / DTYPE_MASK */
+#define LITEXNN_WINDOW_REUSE_LUT     (1u << 31)
+
+/* `window_cfg[7:0]` auxiliary mode bits for `SPATIAL2D` ops */
+#define LITEXNN_SPATIAL_AUX_GLOBAL_POOL (1u << 0)
+#define LITEXNN_SPATIAL_AUX_EXCLUDE_PAD (1u << 1)
+#define LITEXNN_SPATIAL_AUX_POOL_BYPASS (1u << 2)
+
+/* `window_cfg[7:4]` group-size K-tile shift (`log2(group_size / tile_k)`) for `LOWBIT` `GROUP_QUANT` */
+#define LITEXNN_WINDOW_GRP_KT_SHIFT(s)     (((uint32_t)(s) & 0x0Fu) << 4)
+#define LITEXNN_WINDOW_GET_GRP_KT_SHIFT(w) (((uint32_t)(w) >> 4) & 0x0Fu)
+#define LITEXNN_LOWBIT_GROUP_ENTRY_BYTES   2u
+#define LITEXNN_LOWBIT_GROUP_MAX_MULT      1023u
+
+/* TileEngine hardware `op_mode` values (matches litexnn.common.HWOpMode) */
+typedef enum {
+    LITEXNN_HW_OP_GEMM         = 0,
+    LITEXNN_HW_OP_DW_CONV      = 1,
+    LITEXNN_HW_OP_MAXPOOL      = 2,
+    LITEXNN_HW_OP_AVGPOOL      = 3,
+    LITEXNN_HW_OP_ELEMWISE_ADD = 4,
+    LITEXNN_HW_OP_ELEMWISE_MUL = 5,
+    LITEXNN_HW_OP_LUT_ACT      = 6,
+    LITEXNN_HW_OP_DMA_2D_OP    = 7,
+    LITEXNN_HW_OP_TRANSPOSE_2D = 8,
+    LITEXNN_HW_OP_BMM_DYN      = 9,
+    LITEXNN_HW_OP_LAYERNORM    = 10,
+    LITEXNN_HW_OP_RMSNORM      = 11,
+    LITEXNN_HW_OP_ROW_SOFTMAX  = 12
+} litexnn_hw_op_mode_t;
+
+/* DMA_2D_OP sub-modes (`window_cfg[7:0]`, matches litexnn.common.DMAOpSubMode) */
+typedef enum {
+    LITEXNN_DMA_OP_COPY_2D    = 0,
+    LITEXNN_DMA_OP_FILL_CONST = 1,
+    LITEXNN_DMA_OP_RESIZE_NN  = 2
+} litexnn_dma_submode_t;
+
+/* Synthesized Hardware Capability Descriptor read from CAPS0 / CAPS1 / DTYPE_MASK / FEATURE_MASK */
 typedef struct {
     uint8_t  abi_version;
     uint8_t  simd_k;
@@ -200,26 +241,42 @@ typedef struct {
     uint8_t  tile_k;
     uint8_t  num_engines;
     uint32_t dtype_mask;
+    uint32_t feature_mask;
 } litexnn_hw_caps_t;
 
-/* Single [TM, TN] x K_LEN Output-Stationary Tile Job Descriptor */
+/* Single Hardware Tile / Streaming Job Descriptor */
 typedef struct {
-    const int8_t *in_base;        /* Pointer to first row of [TM, K_LEN] in memory */
-    const int8_t *weight_base;    /* Pointer to packed weights [K_LEN/SIMD_K, TN, SIMD_K] */
-    const void   *epi_base;       /* Pointer to TN x 12B litexnn_channel_epilogue_t records */
-    int8_t       *out_base;       /* Pointer to first row of [TM, TN] output in memory */
-    uint32_t      in_row_stride;  /* Input row stride in bytes (K_padded) */
-    uint32_t      out_row_stride; /* Output row stride in bytes (N_padded) */
-    uint32_t      k_len;          /* Reduction length K_padded (or K chunk length) */
+    const int8_t *in_base;        /* Pointer to primary input in memory */
+    const int8_t *weight_base;    /* Pointer to packed weights (GEMM / DW_CONV) */
+    const void   *epi_base;       /* Pointer to ChannelEpilogue records (or LUT base) */
+    int8_t       *out_base;       /* Pointer to output buffer in memory */
+    const void   *in2_base;       /* Secondary input (ELEMWISE/BMM) */
+    const void   *lut_base;       /* Optional 256B LUT address (when fused_lut or LUT_ACT) */
+    uint32_t      in_row_stride;  /* Input row stride in bytes */
+    uint32_t      out_row_stride; /* Output row stride in bytes */
+    uint32_t      in2_stride;     /* Secondary input row stride in bytes */
+    uint32_t      k_len;          /* Reduction length K_padded (or row_bytes / c_bytes) */
+    uint32_t      spatial_cfg;    /* [31:16]=in_h, [15:0]=in_w or num_rows */
+    uint32_t      window_cfg;     /* [31:28]=kh, [27:24]=kw, [23:20]=sh, [19:16]=sw, [15:12]=dh, [11:8]=dw, [7:0]=aux */
+    uint32_t      pad_zp_cfg;     /* [31:24]=pad_t, [23:16]=pad_l, [15:8]=in2_zp, [7:0]=in_zp */
+    uint8_t       op_mode;        /* litexnn_hw_op_mode_t (0 = GEMM) */
     uint8_t       accum_init;     /* 1 = clear accumulator before K loop */
     uint8_t       accum_out;      /* 1 = run epilogue & write [TM, TN] output */
     uint8_t       per_channel;    /* 1 = per-channel epilogue, 0 = broadcast record 0 */
-    uint8_t       in_dtype;
-    uint8_t       w_dtype;
-    int8_t        out_zp;
-    int8_t        clamp_min;
-    int8_t        clamp_max;
+    uint8_t       in_dtype;       /* Input 1 DType */
+    uint8_t       w_dtype;        /* Weight / Input 2 DType */
+    uint8_t       out_dtype;      /* Output DType (0 or INT8 -> INT8; UINT8 -> UINT8) */
+    uint8_t       fused_lut;      /* 1 = apply 256B LUT after epilogue */
+    uint8_t       asym_w_zp;      /* 1 = apply `- w_zp * row_sum_x` correction */
+    uint8_t       modifier_flag;  /* 1 = BROADCAST_IN2 or TRANSPOSE_B */
+    int8_t        out_zp;         /* Output zero-point byte (int8 for INT8, uint8 for UINT8) */
+    int8_t        clamp_min;      /* Clamp min byte (int8 for INT8, uint8 for UINT8) */
+    int8_t        clamp_max;      /* Clamp max byte (int8 for INT8, uint8 for UINT8) */
     uint8_t       m_valid;        /* 0 = full TILE_M rows; 1..TILE_M = valid rows for this tile */
+    uint8_t       spatial_im2col; /* 1 = on-the-fly 2D sliding-window im2col on GEMM (`SPATIAL2D`) */
+    uint8_t       reserved_pad[3];
+    uint32_t      tile_coord;     /* [31:16]=out_w, [15:0]=oh_start (`SPATIAL2D`) */
+    uint32_t      in2_raw_u32;    /* Raw 32-bit `in2_base` override (`[31:16]=ow_start, [15:0]=c_blocks`) */
 } litexnn_tile_desc_t;
 
 /* Cumulative HAL-level hardware & cache telemetry */
@@ -276,6 +333,84 @@ static inline int8_t litexnn_requantize_scalar(
         scaled = (int64_t)clamp_max;
     }
     return (int8_t)scaled;
+}
+
+/* Exact floor integer square-root (`floor(sqrt(n))`) for 64-bit unsigned integers (`n < 2^62`) */
+static inline uint64_t litexnn_isqrt_u64(uint64_t n)
+{
+    uint64_t x   = n;
+    uint64_t res = 0u;
+    uint64_t bit = (uint64_t)1u << 60;
+    while (bit > x) {
+        bit >>= 2;
+    }
+    while (bit != 0u) {
+        if (x >= (res + bit)) {
+            x   -= (res + bit);
+            res  = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return res;
+}
+
+/* Shared 4-bit `W4A8` (`FEAT_LOWBIT`) nibble & group-header decode helpers */
+static inline int litexnn_w4_is_double_k(
+    uint32_t tile_k,
+    uint32_t simd_k,
+    uint32_t lanes_n,
+    uint32_t dma_bytes)
+{
+    if (simd_k == 0u || dma_bytes == 0u) {
+        return 0;
+    }
+    return (((tile_k / simd_k) % 2u) == 0u &&
+            (dma_bytes / simd_k) >= 2u &&
+            (lanes_n * simd_k) >= dma_bytes) ? 1 : 0;
+}
+
+static inline int32_t litexnn_decode_nibble_s4(uint8_t nib_u4, int is_u4)
+{
+    uint8_t x = (uint8_t)((nib_u4 & 0x0Fu) ^ (is_u4 ? 0x08u : 0x00u));
+    return (x >= 8u) ? ((int32_t)x - 16) : (int32_t)x;
+}
+
+static inline void litexnn_decode_group_param_u16(
+    const uint8_t *p,
+    uint32_t      *g_mult_out,
+    int32_t       *g_wzp_out)
+{
+    uint16_t w16 = (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+    uint16_t r6  = (uint16_t)((w16 >> 10) & 0x3Fu);
+    *g_mult_out  = (uint32_t)(w16 & 0x03FFu);
+    *g_wzp_out   = (r6 >= 32u) ? ((int32_t)r6 - 64) : (int32_t)r6;
+}
+
+static inline int32_t litexnn_read_packed_w4_elem(
+    const uint8_t *ktile_bytes,
+    uint32_t       tn,
+    uint32_t       tk,
+    uint32_t       simd_k,
+    uint32_t       lanes_n,
+    int            double_k,
+    int            is_u4,
+    uint32_t       nl,
+    uint32_t       kl)
+{
+    (void)tk;
+    uint32_t n_groups   = tn / lanes_n;
+    uint32_t ng         = nl / lanes_n;
+    uint32_t lane       = nl % lanes_n;
+    uint32_t ks         = kl / simd_k;
+    uint32_t s          = kl % simd_k;
+    uint32_t nibble_idx = double_k
+        ? ((((((ks >> 1) * n_groups + ng) * lanes_n + lane) * 2u + (ks & 1u)) * simd_k) + s)
+        : ((((ks * n_groups + ng) * lanes_n + lane) * simd_k) + s);
+    uint8_t raw_b = ktile_bytes[nibble_idx >> 1];
+    uint8_t nib   = ((nibble_idx & 1u) != 0u) ? (uint8_t)(raw_b >> 4) : (uint8_t)(raw_b & 0x0Fu);
+    return litexnn_decode_nibble_s4(nib, is_u4);
 }
 
 #ifdef __cplusplus

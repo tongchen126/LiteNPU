@@ -190,6 +190,8 @@ class TestSoCU7(unittest.TestCase):
         self.assertEqual(soc.constants["LITEXNN_TILE_M"], 8)
         self.assertEqual(soc.constants["LITEXNN_SIMD_K"], 4)
         self.assertEqual(soc.constants["LITEXNN_DMA_BUS_WIDTH"], 32)
+        self.assertEqual(soc.constants["LITEXNN_FEATURE_MASK"], 0x03)
+        self.assertEqual(soc.constants["LITEXNN_FEATURES_EXPR"], "CNN")
         self.assertTrue(hasattr(soc.litexnn, "ev"))
 
         soc.finalize()
@@ -198,7 +200,9 @@ class TestSoCU7(unittest.TestCase):
         self.assertIn("#define LITEXNN_DMA_WISHBONE", soc_hdr)
         self.assertIn("#define LITEXNN_TILE_M 8", soc_hdr)
         self.assertIn("#define LITEXNN_DMA_BUS_WIDTH 32", soc_hdr)
+        self.assertIn("#define LITEXNN_FEATURE_MASK 3", soc_hdr)
         self.assertIn("CSR_LITEXNN_ENGINE_CAPS0_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_ENGINE_FEATURE_MASK_ADDR", csr_hdr)
         self.assertIn("CSR_LITEXNN_EV_PENDING_ADDR", csr_hdr)
         self.assertIn("CSR_LITEXNN_SCHED_PENDING_ADDR", csr_hdr)
         self.assertIn("litexnn_sched_pending_delta_write", csr_hdr)
@@ -239,6 +243,7 @@ class TestSoCU7(unittest.TestCase):
             self.assertEqual((yield from csr_rd(0x00)), hw_cfg.hw_caps_word0)
             self.assertEqual((yield from csr_rd(0x04)), hw_cfg.hw_caps_word1)
             self.assertEqual((yield from csr_rd(0x08)), hw_cfg.dtype_mask)
+            self.assertEqual((yield from csr_rd(0x40)), hw_cfg.feature_mask)
 
             flags_val = (1 << 0) | (1 << 1) | (1 << 2) | (int(DType.INT8) << 8) | (int(DType.INT8) << 12)
             quant_val = (out_zp & 0xFF) | ((out_zp & 0xFF) << 8) | (127 << 16)
@@ -250,7 +255,7 @@ class TestSoCU7(unittest.TestCase):
 
             for nt in range(2):
                 for mt in range(2):
-                    yield from csr_wr(0x44, 1)
+                    yield from csr_wr(0x60, 1)
                     yield from csr_wr(0x18, ram_base + arn_off + layer.in_arena_off + (mt * 8) * 16)
                     yield from csr_wr(0x1C, ram_base + pkg_off + hdr.weights_offset + nt * (8 * 16))
                     yield from csr_wr(0x20, ram_base + pkg_off + hdr.epilogue_offset + (nt * 8) * 12)
@@ -267,7 +272,7 @@ class TestSoCU7(unittest.TestCase):
                     self.assertEqual(status & 0x2, 0x2)
                     self.assertEqual(status & 0xC, 0x0)
                     self.assertGreater((yield from csr_rd(0x38)), 0)
-                    self.assertEqual((yield from csr_rd(0x44)) & 0x1, 1)
+                    self.assertEqual((yield from csr_rd(0x60)) & 0x1, 1)
 
             out_bytes = bytearray()
             for w_idx in range(256 // 4):
@@ -277,19 +282,19 @@ class TestSoCU7(unittest.TestCase):
             got_out = np.frombuffer(bytes(out_bytes), dtype=np.int8).reshape(16, 16)
             np.testing.assert_array_equal(got_out, golden_out)
 
-            self.assertEqual((yield from csr_rd(0x4C)), 0)
-            yield from csr_wr(0x50, 2)
-            self.assertEqual((yield from csr_rd(0x4C)), 2)
-            yield from csr_wr(0x54, 3)
-            self.assertEqual((yield from csr_rd(0x4C)), 5)
-            yield from csr_wr(0x54, (-2) & 0xFFFFFFFF)
-            self.assertEqual((yield from csr_rd(0x4C)), 3)
-            yield from csr_wr(0x54, (-10) & 0xFFFFFFFF)
-            self.assertEqual((yield from csr_rd(0x4C)), 0)
-            yield from csr_wr(0x58, 0x40040000)
-            self.assertEqual((yield from csr_rd(0x58)), 0x40040000)
-            yield from csr_wr(0x5C, 0x00050201)
-            self.assertEqual((yield from csr_rd(0x5C)), 0x00050201)
+            self.assertEqual((yield from csr_rd(0x68)), 0)
+            yield from csr_wr(0x6C, 2)
+            self.assertEqual((yield from csr_rd(0x68)), 2)
+            yield from csr_wr(0x70, 3)
+            self.assertEqual((yield from csr_rd(0x68)), 5)
+            yield from csr_wr(0x70, (-2) & 0xFFFFFFFF)
+            self.assertEqual((yield from csr_rd(0x68)), 3)
+            yield from csr_wr(0x70, (-10) & 0xFFFFFFFF)
+            self.assertEqual((yield from csr_rd(0x68)), 0)
+            yield from csr_wr(0x74, 0x40040000)
+            self.assertEqual((yield from csr_rd(0x74)), 0x40040000)
+            yield from csr_wr(0x78, 0x00050201)
+            self.assertEqual((yield from csr_rd(0x78)), 0x00050201)
 
         run_simulation(soc, tb())
 

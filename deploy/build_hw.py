@@ -34,7 +34,7 @@ if importlib.util.find_spec("litexnn") is None:
     sys.modules["litexnn"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litexnn.common import SchedDebugLevel
+from litexnn.common import HWFeature, SchedDebugLevel, load_hw_config_from_dir
 from litexnn.deploy.transport import format_debug_commands, parse_soc_metadata
 from litexnn.software import build_scheduler_firmware
 
@@ -59,6 +59,7 @@ def build_board_hardware(
     output_dir: Path | str,
     target_script: Path | str | None = None,
     soc_dir: Path | str | None = None,
+    features: HWFeature | str | int | None = None,
     target_args: list[str] | None = None,
     compile_gateware: bool = True,
     reuse_bitstream: bool = False,
@@ -67,8 +68,9 @@ def build_board_hardware(
     print_hints: bool = True,
 ) -> dict:
     """Build or collect board bitstream, LiteX BIOS, and `litexnn_scheduler_fw.bin` into `output_dir`."""
-    dbg_level = SchedDebugLevel.parse(sched_debug)
-    out_dir   = Path(output_dir).resolve()
+    dbg_level    = SchedDebugLevel.parse(sched_debug)
+    parsed_feats = HWFeature.parse(features) if features is not None else None
+    out_dir      = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if soc_dir is not None and target_script is None:
@@ -101,6 +103,12 @@ def build_board_hardware(
                     env.setdefault("XILINX_VIVADO", str(_DEFAULT_VIVADO_DIR))
             env["PATH"] = ":".join([*path_parts, env.get("PATH", "")])
 
+            extra_target_args = list(target_args or [])
+            if parsed_feats is not None and not any(
+                a == "--features" or a.startswith("--features=") for a in extra_target_args
+            ):
+                extra_target_args = [f"--features={HWFeature.format_expr(parsed_feats)}", *extra_target_args]
+
             cmd = [
                 sys.executable,
                 str(resolved_target),
@@ -108,7 +116,7 @@ def build_board_hardware(
                 *(["--no-compile-gateware"] if not compile_gateware else []),
                 "--output-dir",
                 str(soc_build_dir),
-                *(target_args or []),
+                *extra_target_args,
             ]
             subprocess.run(cmd, env=env, check=True)
 
@@ -122,7 +130,7 @@ def build_board_hardware(
     _copy_if_different(fw_res["elf_path"], out_dir / "litexnn_scheduler_fw.elf")
 
     meta   = parse_soc_metadata(soc_build_dir)
-    hw_cfg = meta["hw_config"]
+    hw_cfg = load_hw_config_from_dir(soc_build_dir)
 
     csr_dst  = _copy_if_different(meta["csr_csv_path"],       out_dir / "csr.csv")
     bit_dst  = _copy_if_different(meta["bitstream_path"],     out_dir / "fpga.bit")
@@ -150,6 +158,8 @@ def build_board_hardware(
             "lanes_n":       hw_cfg.lanes_n,
             "dma_bus_width": hw_cfg.dma_bus_width,
             "num_engines":   hw_cfg.num_engines,
+            "features":      hw_cfg.features_expr,
+            "feature_mask":  hw_cfg.feature_mask,
             "dtype_mask":    hw_cfg.dtype_mask,
         },
         "files": {
@@ -177,7 +187,7 @@ def build_board_hardware(
         print("=" * 80)
         print(f"  Platform      : {hw_manifest['platform_name']} ({hw_manifest['device'] or 'generic'})")
         print(f"  Sys Clock     : {hw_manifest['sys_clk_freq'] / 1e6:.1f} MHz  |  DMA: {hw_manifest['dma_mode']} ({hw_cfg.dma_bus_width}-bit)")
-        print(f"  Tile Config   : TM={hw_cfg.tile_m}, TN={hw_cfg.tile_n}, TK={hw_cfg.tile_k}, SIMD_K={hw_cfg.simd_k}, LANES_N={hw_cfg.lanes_n}")
+        print(f"  Tile Config   : TM={hw_cfg.tile_m}, TN={hw_cfg.tile_n}, TK={hw_cfg.tile_k}, SIMD_K={hw_cfg.simd_k}, LANES_N={hw_cfg.lanes_n} | Features={hw_cfg.features_expr} (0x{hw_cfg.feature_mask:02x})")
         print(f"  Bitstream     : {bit_dst or '(not compiled; --no-compile-gateware)'}")
         print(f"  ROM BIOS      : {bios_dst or '(none)'}")
         print(f"  Scheduler FW  : {out_dir / 'litexnn_scheduler_fw.bin'} ({fw_res['bin_bytes']} bytes, debug={dbg_desc})")
@@ -202,6 +212,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--target",              default=None, type=Path,                help="Board SoC target `.py` script (default: `targets/xc7k70t_litexnn.py`).")
     p.add_argument("--soc-dir",             default=None, type=Path,                help="Existing LiteX SoC `--output-dir` to package without re-running target script.")
     p.add_argument("--output-dir",          required=True, type=Path,               help="Destination hardware artifacts directory.")
+    p.add_argument("--features",            default="CNN", type=str,                help="LiteXNN `HWFeature` expression forwarded to target build (default: 'CNN').")
     p.add_argument("--no-compile-gateware", action="store_true",                    help="Elaborate SoC + compile BIOS & scheduler FW without running Vivado synthesis.")
     p.add_argument("--reuse-bitstream",     action="store_true",                    help="Skip re-running target script if `<soc-dir>/gateware/*.bit` already exists.")
     p.add_argument("--sched-debug",         default=SchedDebugLevel.INFO, type=SchedDebugLevel.parse,
@@ -222,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         output_dir       = args.output_dir,
         target_script    = args.target,
         soc_dir          = args.soc_dir,
+        features         = args.features if args.soc_dir is None or args.target is not None else None,
         target_args      = remainder,
         compile_gateware = not args.no_compile_gateware,
         reuse_bitstream  = args.reuse_bitstream,

@@ -42,6 +42,9 @@ typedef enum {
     LITEXNN_OP_NOP               = 0x00,
     LITEXNN_OP_GEMM              = 0x01,
     LITEXNN_OP_CONV2D            = 0x02,
+    LITEXNN_OP_DEPTHWISE_CONV2D  = 0x03,
+    LITEXNN_OP_CONV_TRANSPOSE2D  = 0x04,
+    LITEXNN_OP_BATCHED_MATMUL    = 0x05,
     LITEXNN_OP_QUANTIZE_INPUT    = 0x10,
     LITEXNN_OP_DEQUANTIZE_OUTPUT = 0x11,
     LITEXNN_OP_MAXPOOL2D         = 0x12,
@@ -50,7 +53,17 @@ typedef enum {
     LITEXNN_OP_FLATTEN_RESHAPE   = 0x15,
     LITEXNN_OP_ELEMWISE_ADD      = 0x16,
     LITEXNN_OP_ARGMAX            = 0x17,
-    LITEXNN_OP_SOFTMAX_FP32      = 0x18
+    LITEXNN_OP_SOFTMAX_FP32      = 0x18,
+    LITEXNN_OP_SOFTMAX           = 0x18,
+    LITEXNN_OP_ELEMWISE_MUL      = 0x19,
+    LITEXNN_OP_LUT_ACT           = 0x1A,
+    LITEXNN_OP_CONCAT            = 0x1B,
+    LITEXNN_OP_SLICE             = 0x1C,
+    LITEXNN_OP_RESIZE_NEAREST    = 0x1D,
+    LITEXNN_OP_PAD               = 0x1E,
+    LITEXNN_OP_TRANSPOSE_2D      = 0x1F,
+    LITEXNN_OP_LAYERNORM         = 0x20,
+    LITEXNN_OP_RMSNORM           = 0x21
 } litexnn_op_t;
 
 /* Fused activation / clamp modes (matches litexnn.common.ActType) */
@@ -61,11 +74,45 @@ typedef enum {
     LITEXNN_ACT_CLAMP = 3
 } litexnn_act_t;
 
+/* Hardware capability feature bits & composite presets (matches litexnn.common.HWFeature) */
+#define LITEXNN_FEAT_CORE_BASE   0x00u
+#define LITEXNN_FEAT_POINTWISE   (1u << 0)
+#define LITEXNN_FEAT_SPATIAL2D   (1u << 1)
+#define LITEXNN_FEAT_TRANSFORMER (1u << 2)
+#define LITEXNN_FEAT_LOWBIT      (1u << 3)
+
+#define LITEXNN_FEAT_CNN         (LITEXNN_FEAT_POINTWISE | LITEXNN_FEAT_SPATIAL2D)
+#define LITEXNN_FEAT_SEQ_TF      (LITEXNN_FEAT_POINTWISE | LITEXNN_FEAT_TRANSFORMER)
+#define LITEXNN_FEAT_VIT         (LITEXNN_FEAT_POINTWISE | LITEXNN_FEAT_SPATIAL2D | LITEXNN_FEAT_TRANSFORMER)
+#define LITEXNN_FEAT_FULL        (LITEXNN_FEAT_POINTWISE | LITEXNN_FEAT_SPATIAL2D | LITEXNN_FEAT_TRANSFORMER | LITEXNN_FEAT_LOWBIT)
+
 /* Layer flags (matches litexnn.common.LayerFlags) */
 #define LITEXNN_LAYER_FLAG_HW_ACCEL        (1u << 0)
 #define LITEXNN_LAYER_FLAG_PER_CHANNEL_REQ (1u << 1)
 #define LITEXNN_LAYER_FLAG_IM2COL_NEEDED   (1u << 2)
 #define LITEXNN_LAYER_FLAG_IN_PLACE_ALIAS  (1u << 3)
+#define LITEXNN_LAYER_FLAG_FUSED_LUT       (1u << 4)
+#define LITEXNN_LAYER_FLAG_STRIDED_IN      (1u << 5)
+#define LITEXNN_LAYER_FLAG_STRIDED_OUT     (1u << 6)
+#define LITEXNN_LAYER_FLAG_BROADCAST_IN2   (1u << 7)
+#define LITEXNN_LAYER_FLAG_ASYM_WEIGHT_ZP  (1u << 8)
+#define LITEXNN_LAYER_FLAG_GROUP_QUANT     (1u << 9)
+#define LITEXNN_LAYER_FLAG_TRANSPOSE_B     (1u << 10)
+#define LITEXNN_LAYER_FLAG_SPATIAL_IM2COL  (1u << 11)
+
+/* LayerDesc `reserved5` (`sub_flags`) bits */
+#define LITEXNN_SUBFLAG_IN2_UINT8         (1u << 0)
+#define LITEXNN_SUBFLAG_STRIDED_IN2       (1u << 1)
+#define LITEXNN_SUBFLAG_PRE_LUT_UINT8     (1u << 2)
+#define LITEXNN_SUBFLAG_POOL_EXCLUDE_PAD  (1u << 3)
+#define LITEXNN_SUBFLAG_AXIS_H            (1u << 4)
+#define LITEXNN_SUBFLAG_AXIS_W            (1u << 5)
+#define LITEXNN_SUBFLAG_FLAT_STREAM       (1u << 6)
+#define LITEXNN_SUBFLAG_DECONV_INTERLEAVE (1u << 7)
+
+/* `LayerDesc.reserved0` sub-op codes for `LITEXNN_OP_TRANSPOSE_2D` */
+#define LITEXNN_TRANSPOSE_SUBOP_MAT2D    0u
+#define LITEXNN_TRANSPOSE_SUBOP_SWAP_MID 1u
 
 /* Model package loading sources (matches litexnn.common.ModelSource) */
 typedef enum {
@@ -189,7 +236,8 @@ typedef struct __attribute__((packed)) {
     int32_t  effective_bias;
     int32_t  mult;
     uint8_t  rshift;
-    uint8_t  reserved[3];
+    int8_t   w_zp;
+    uint8_t  reserved[2];
 } litexnn_channel_epilogue_t;
 
 /* 64-byte DDR job scheduler table header (matches litexnn.common.JobTableHeader; slots at offset 64) */

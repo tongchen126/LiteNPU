@@ -13,7 +13,7 @@ from litex.soc.interconnect import wishbone
 from litex.soc.interconnect.csr import *
 from litex.soc.interconnect.csr_eventmanager import EventManager, EventSourceProcess
 
-from litexnn.common import DType, HardwareConfig
+from litexnn.common import DType, HWFeature, HardwareConfig
 from litexnn.core.engine import TileEngine
 from litexnn.frontend.dma import TensorDMA
 
@@ -90,6 +90,7 @@ class LiteXNNCore(LiteXModule):
     def __init__(
         self,
         cfg: HardwareConfig | None = None,
+        features: HWFeature | str | int | None = None,
         rd_port     = None,
         wr_port     = None,
         wb_rd       = None,
@@ -98,7 +99,20 @@ class LiteXNNCore(LiteXModule):
         with_irq: bool = False,
     ):
         if cfg is None:
-            cfg = HardwareConfig()
+            cfg = HardwareConfig(features=HWFeature.CNN if features is None else features)
+        elif features is not None:
+            cfg = HardwareConfig(
+                abi_version      = cfg.abi_version,
+                tile_m           = cfg.tile_m,
+                tile_n           = cfg.tile_n,
+                tile_k           = cfg.tile_k,
+                simd_k           = cfg.simd_k,
+                lanes_n          = cfg.lanes_n,
+                dma_bus_width    = cfg.dma_bus_width,
+                num_engines      = cfg.num_engines,
+                features         = features,
+                supported_dtypes = cfg.supported_dtypes,
+            )
         self.cfg = cfg
 
         # Keep `self.engine` declared first so its CSRs start at offset 0x00 of `CSR_<NAME>_BASE`.
@@ -146,7 +160,8 @@ def add_litexnn(
     simd_k: int = 8,
     lanes_n: int = 8,
     fifo_depth: int = 32,
-    supported_dtypes: tuple[DType, ...] = (DType.INT8,),
+    features: HWFeature | str | int = HWFeature.CNN,
+    supported_dtypes: tuple[DType, ...] | None = None,
     with_irq: bool = False,
 ) -> LiteXNNCore:
     """Attach a `LiteXNNCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance.
@@ -160,6 +175,8 @@ def add_litexnn(
     mode : {"auto", "native", "wishbone"}
         DMA backend selection. `"auto"` selects `"native"` (`LiteDRAMNativePort`) when `soc.sdram`
         is present and falls back to `"wishbone"` otherwise.
+    features : HWFeature | str | int
+        Hardware capability bitmask or preset expression (default `HWFeature.CNN`).
     """
     if mode == "auto":
         resolved_mode = "native" if hasattr(soc, "sdram") else "wishbone"
@@ -171,6 +188,7 @@ def add_litexnn(
         )
 
     soc.check_if_exists(name)
+    parsed_features = HWFeature.parse(features)
 
     if resolved_mode == "native":
         if not hasattr(soc, "sdram"):
@@ -186,6 +204,7 @@ def add_litexnn(
             simd_k           = eff_simd_k,
             lanes_n          = lanes_n,
             dma_bus_width    = dma_bus_width,
+            features         = parsed_features,
             supported_dtypes = supported_dtypes,
         )
         core = LiteXNNCore(
@@ -217,6 +236,7 @@ def add_litexnn(
             simd_k           = eff_simd_k,
             lanes_n          = lanes_n,
             dma_bus_width    = dma_bus_width,
+            features         = parsed_features,
             supported_dtypes = supported_dtypes,
         )
         core = LiteXNNCore(
@@ -244,5 +264,7 @@ def add_litexnn(
     soc.add_constant(f"{prefix}_DMA_BUS_WIDTH",  cfg.dma_bus_width)
     soc.add_constant(f"{prefix}_NUM_ENGINES",    cfg.num_engines)
     soc.add_constant(f"{prefix}_DTYPE_MASK",     cfg.dtype_mask)
+    soc.add_constant(f"{prefix}_FEATURE_MASK",   cfg.feature_mask)
+    soc.add_constant(f"{prefix}_FEATURES_EXPR",  cfg.features_expr)
 
     return core

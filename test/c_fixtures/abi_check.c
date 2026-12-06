@@ -18,6 +18,22 @@ _Static_assert(sizeof(litexnn_channel_epilogue_t)                == 12, "epilogu
 _Static_assert(offsetof(litexnn_pkg_header_t, payload_crc32)     == 60, "pkg crc32 offset");
 _Static_assert(offsetof(litexnn_layer_desc_t, in_arena_off)      == 28, "layer in_arena_off");
 _Static_assert(offsetof(litexnn_layer_desc_t, clamp_min)         == 52, "layer clamp_min");
+_Static_assert(offsetof(litexnn_layer_desc_t, reserved0)         == 58, "layer reserved0");
+_Static_assert(offsetof(litexnn_layer_desc_t, reserved5)         == 63, "layer reserved5");
+_Static_assert(offsetof(litexnn_channel_epilogue_t, w_zp)        ==  9, "epilogue w_zp");
+_Static_assert(LITEXNN_FEAT_CNN                                  ==  3u, "feat cnn mask");
+_Static_assert(LITEXNN_FEAT_TRANSFORMER                          ==  4u, "feat transformer mask");
+_Static_assert(LITEXNN_FEAT_SEQ_TF                               ==  5u, "feat seq_tf mask");
+_Static_assert(LITEXNN_FEAT_VIT                                  ==  7u, "feat vit mask");
+_Static_assert(LITEXNN_FEAT_FULL                                 == 15u, "feat full mask");
+_Static_assert(LITEXNN_OP_BATCHED_MATMUL                         == 0x05, "op batched_matmul");
+_Static_assert(LITEXNN_OP_SOFTMAX                                == 0x18, "op softmax");
+_Static_assert(LITEXNN_OP_TRANSPOSE_2D                           == 0x1F, "op transpose_2d");
+_Static_assert(LITEXNN_OP_LAYERNORM                              == 0x20, "op layernorm");
+_Static_assert(LITEXNN_OP_RMSNORM                                == 0x21, "op rmsnorm");
+_Static_assert(LITEXNN_LAYER_FLAG_TRANSPOSE_B                    == (1u << 10), "flag transpose_b");
+_Static_assert(LITEXNN_TRANSPOSE_SUBOP_MAT2D                     == 0u, "transpose subop mat2d");
+_Static_assert(LITEXNN_TRANSPOSE_SUBOP_SWAP_MID                  == 1u, "transpose subop swap_mid");
 
 /* Job scheduler table header and slot descriptor binary layout */
 _Static_assert(sizeof(litexnn_job_table_t)                       == 64, "job table size");

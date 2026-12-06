@@ -1,0 +1,199 @@
+#
+# This file is part of LiteXNN.
+#
+# Copyright (c) 2026 LiteXNN Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Shared DMA stream layout and registered internal peer sub-engine stream multiplexer (Unit U4)."""
+
+from migen import *
+
+from litex.gen import *
+from litex.soc.interconnect import stream
+
+
+# Stream Layouts -----------------------------------------------------------------------------------
+
+DMA_CMD_LAYOUT = [
+    ("base",       32),
+    ("row_bytes",  32),
+    ("num_rows",   16),
+    ("row_stride", 32),
+]
+
+
+# Internal Peer Sub-Engine DMA Stream Multiplexer --------------------------------------------------
+
+class DMAStreamMux(LiteXModule):
+    """Registered `N`-to-`1` multiplexer for mutually-exclusive internal `TileEngine` DMA clients.
+
+    Routes `n_clients` internal DMA stream quartets (`client 0` = main matrix/pointwise datapath,
+    `client 1..N-1` = optional Tier-3 peer streaming sub-engines such as `DMA2DOpEngine` and future
+    `NormReduceEngine`) onto `TileEngine`'s single external `(rd_cmd, rd_data, wr_cmd, wr_data)`
+    interface.
+
+    Timing & Vivado `xsim` Discipline:
+      - Stream selection is driven strictly by a synchronous register `sel_reg` (`self.sel`),
+        latched via `(sel_we, sel_next)` on the `IDLE -> BUSY` `start_tile` transition before any
+        client asserts `rd_cmd.valid`, `rd_data.ready`, `wr_cmd.valid`, or `wr_data.valid`.
+      - Contains zero Migen `FSM` instances and zero combinational `ready <- valid` paths, avoiding
+        both combinational loops and merged-FSM `always @(*)` delta-cycle re-triggering in `xsim`.
+      - When `n_clients == 1` (e.g. `CORE_BASE`), degenerates to direct wire connections (`0` LUTs).
+    """
+    def __init__(self, dma_bus_width: int = 128, n_clients: int = 2):
+        if dma_bus_width not in (32, 64, 128, 256):
+            raise ValueError(f"dma_bus_width ({dma_bus_width}) must be 32, 64, 128, or 256.")
+        if n_clients < 1:
+            raise ValueError(f"n_clients ({n_clients}) must be >= 1.")
+
+        self.dma_bus_width = dma_bus_width
+        self.n_clients     = n_clients
+        sel_bits           = max(1, bits_for(max(1, n_clients - 1)))
+
+        # Registered client selector (`sel` reflects active latched client index in `[0..n_clients-1]`).
+        self.sel_we   = Signal()
+        self.sel_next = Signal(sel_bits)
+        self.sel      = Signal(sel_bits)
+
+        # Client-facing DMA stream endpoints (`0 .. n_clients - 1`).
+        self.client_rd_cmds  = [
+            stream.Endpoint(DMA_CMD_LAYOUT, name=f"c{i}_rd_cmd") for i in range(n_clients)
+        ]
+        self.client_rd_datas = [
+            stream.Endpoint([("data", dma_bus_width)], name=f"c{i}_rd_data") for i in range(n_clients)
+        ]
+        self.client_wr_cmds  = [
+            stream.Endpoint(DMA_CMD_LAYOUT, name=f"c{i}_wr_cmd") for i in range(n_clients)
+        ]
+        self.client_wr_datas = [
+            stream.Endpoint([("data", dma_bus_width)], name=f"c{i}_wr_data") for i in range(n_clients)
+        ]
+
+        # External TensorDMA-facing stream endpoints.
+        self.rd_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.rd_data = stream.Endpoint([("data", dma_bus_width)])
+        self.wr_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.wr_data = stream.Endpoint([("data", dma_bus_width)])
+
+        # # #
+
+        sel_reg = Signal(sel_bits)
+        self.sync += If(self.sel_we,
+            sel_reg.eq(self.sel_next),
+        )
+        self.comb += self.sel.eq(sel_reg)
+
+        if n_clients == 1:
+            self.comb += [
+                self.client_rd_cmds[0].connect(self.rd_cmd),
+                self.rd_data.connect(self.client_rd_datas[0]),
+                self.client_wr_cmds[0].connect(self.wr_cmd),
+                self.client_wr_datas[0].connect(self.wr_data),
+            ]
+        else:
+            rd_cmd_cases  = {}
+            rd_rdy_cases  = {}
+            wr_cmd_cases  = {}
+            wr_data_cases = {}
+
+            for idx in range(n_clients):
+                c_rc = self.client_rd_cmds[idx]
+                c_rd = self.client_rd_datas[idx]
+                c_wc = self.client_wr_cmds[idx]
+                c_wd = self.client_wr_datas[idx]
+                hit  = Signal(name=f"mux_sel_hit{idx}")
+
+                self.comb += [
+                    hit.eq(sel_reg == idx),
+                    c_rc.ready.eq(hit & self.rd_cmd.ready),
+                    c_rd.valid.eq(hit & self.rd_data.valid),
+                    c_rd.first.eq(self.rd_data.first),
+                    c_rd.last.eq(self.rd_data.last),
+                    c_rd.data.eq(self.rd_data.data),
+                    c_wc.ready.eq(hit & self.wr_cmd.ready),
+                    c_wd.ready.eq(hit & self.wr_data.ready),
+                ]
+
+                rd_cmd_cases[idx] = [
+                    self.rd_cmd.valid.eq(c_rc.valid),
+                    self.rd_cmd.first.eq(c_rc.first),
+                    self.rd_cmd.last.eq(c_rc.last),
+                    self.rd_cmd.base.eq(c_rc.base),
+                    self.rd_cmd.row_bytes.eq(c_rc.row_bytes),
+                    self.rd_cmd.num_rows.eq(c_rc.num_rows),
+                    self.rd_cmd.row_stride.eq(c_rc.row_stride),
+                ]
+                rd_rdy_cases[idx] = [
+                    self.rd_data.ready.eq(c_rd.ready),
+                ]
+                wr_cmd_cases[idx] = [
+                    self.wr_cmd.valid.eq(c_wc.valid),
+                    self.wr_cmd.first.eq(c_wc.first),
+                    self.wr_cmd.last.eq(c_wc.last),
+                    self.wr_cmd.base.eq(c_wc.base),
+                    self.wr_cmd.row_bytes.eq(c_wc.row_bytes),
+                    self.wr_cmd.num_rows.eq(c_wc.num_rows),
+                    self.wr_cmd.row_stride.eq(c_wc.row_stride),
+                ]
+                wr_data_cases[idx] = [
+                    self.wr_data.valid.eq(c_wd.valid),
+                    self.wr_data.first.eq(c_wd.first),
+                    self.wr_data.last.eq(c_wd.last),
+                    self.wr_data.data.eq(c_wd.data),
+                ]
+
+            rd_cmd_cases["default"] = [
+                self.rd_cmd.valid.eq(0),
+                self.rd_cmd.first.eq(0),
+                self.rd_cmd.last.eq(0),
+                self.rd_cmd.base.eq(0),
+                self.rd_cmd.row_bytes.eq(0),
+                self.rd_cmd.num_rows.eq(0),
+                self.rd_cmd.row_stride.eq(0),
+            ]
+            rd_rdy_cases["default"] = [
+                self.rd_data.ready.eq(0),
+            ]
+            wr_cmd_cases["default"] = [
+                self.wr_cmd.valid.eq(0),
+                self.wr_cmd.first.eq(0),
+                self.wr_cmd.last.eq(0),
+                self.wr_cmd.base.eq(0),
+                self.wr_cmd.row_bytes.eq(0),
+                self.wr_cmd.num_rows.eq(0),
+                self.wr_cmd.row_stride.eq(0),
+            ]
+            wr_data_cases["default"] = [
+                self.wr_data.valid.eq(0),
+                self.wr_data.first.eq(0),
+                self.wr_data.last.eq(0),
+                self.wr_data.data.eq(0),
+            ]
+
+            self.comb += [
+                Case(sel_reg, rd_cmd_cases),
+                Case(sel_reg, rd_rdy_cases),
+                Case(sel_reg, wr_cmd_cases),
+                Case(sel_reg, wr_data_cases),
+            ]
+
+    def connect_client(self, idx: int, rd_cmd, rd_data, wr_cmd, wr_data) -> list:
+        """Connect client `idx`'s `(rd_cmd, rd_data, wr_cmd, wr_data)` stream quartet to this mux."""
+        if idx < 0 or idx >= self.n_clients:
+            raise IndexError(f"Client index {idx} out of range for n_clients={self.n_clients}.")
+        return [
+            rd_cmd.connect(self.client_rd_cmds[idx]),
+            self.client_rd_datas[idx].connect(rd_data),
+            wr_cmd.connect(self.client_wr_cmds[idx]),
+            wr_data.connect(self.client_wr_datas[idx]),
+        ]
+
+    def connect_subengine(self, idx: int, subengine) -> list:
+        """Connect a peer streaming sub-engine exposing `rd_cmd / rd_data / wr_cmd / wr_data`."""
+        return self.connect_client(
+            idx,
+            subengine.rd_cmd,
+            subengine.rd_data,
+            subengine.wr_cmd,
+            subengine.wr_data,
+        )

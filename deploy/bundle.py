@@ -38,15 +38,21 @@ if importlib.util.find_spec("litexnn") is None:
     _spec.loader.exec_module(_mod)
 
 from litexnn.common import (
+    DType,
+    HWFeature,
     HardwareConfig,
     JobDesc,
     JobState,
     JobTableHeader,
     SchedDebugLevel,
     compute_crc32,
+    load_hw_config_from_dir,
     pack_job_table,
 )
-from litexnn.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
+from litexnn.compiler.frontend_onnx import (
+    quantize_input_nchw_to_nhwc,
+    quantize_input_sequence,
+)
 from litexnn.compiler.packer import (
     build_metadata_dict,
     compile_onnx_to_package,
@@ -117,30 +123,44 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
         raise ValueError(
             f"Model '{name}' simd_k={hdr.reserved_u8} does not match target simd_k={hw_cfg.simd_k}."
         )
+    req_feats = hdr.flags & 0xFFFF
+    if (req_feats & ~hw_cfg.feature_mask) != 0:
+        raise ValueError(
+            f"Model '{name}' requires HWFeature {HWFeature.format_expr(req_feats)!r} (0x{req_feats:04x}), "
+            f"which is missing from target HardwareConfig {hw_cfg.features_expr!r} (0x{hw_cfg.feature_mask:04x})."
+        )
 
-    ops_info  = compute_layer_ops(layers)
+    ops_info  = compute_layer_ops(layers, tile_m=hdr.tile_m)
     meta_dict = {
-        "graph_name":      meta_in.get("graph_name", name),
-        "abi_version":     hdr.abi_version,
-        "pkg_bytes":       len(pkg_bytes),
-        "payload_crc32":   f"0x{hdr.payload_crc32:08x}",
-        "num_layers":      hdr.num_layers,
-        "arena_bytes":     hdr.arena_bytes,
-        "tile_m":          hdr.tile_m,
-        "tile_n":          hdr.tile_n,
-        "tile_k":          hdr.tile_k,
-        "simd_k":          hdr.reserved_u8 or hw_cfg.simd_k,
-        "lanes_n":         hw_cfg.lanes_n,
-        "input_offset":    hdr.input_offset,
-        "input_bytes":     hdr.input_bytes,
-        "input_scale":     meta_in.get("input_scale"),
-        "input_zp":        hdr.input_zp,
-        "output_offset":   hdr.output_offset,
-        "output_bytes":    hdr.output_bytes,
-        "output_scale":    meta_in.get("output_scale"),
-        "output_zp":       hdr.output_zp,
+        "graph_name":            meta_in.get("graph_name", name),
+        "abi_version":           hdr.abi_version,
+        "pkg_bytes":             len(pkg_bytes),
+        "payload_crc32":         f"0x{hdr.payload_crc32:08x}",
+        "num_layers":            hdr.num_layers,
+        "arena_bytes":           hdr.arena_bytes,
+        "tile_m":                hdr.tile_m,
+        "tile_n":                hdr.tile_n,
+        "tile_k":                hdr.tile_k,
+        "simd_k":                hdr.reserved_u8 or hw_cfg.simd_k,
+        "lanes_n":               hw_cfg.lanes_n,
+        "features":              hw_cfg.features_expr,
+        "feature_mask":          hw_cfg.feature_mask,
+        "required_features":     HWFeature.format_expr(req_feats),
+        "required_feature_mask": req_feats,
+        "input_dtype":           DType(hdr.input_dtype).name,
+        "output_dtype":          DType(hdr.output_dtype).name,
+        "input_nchw_shape":      meta_in.get("input_nchw_shape"),
+        "output_shape":          meta_in.get("output_shape"),
+        "input_offset":          hdr.input_offset,
+        "input_bytes":           hdr.input_bytes,
+        "input_scale":           meta_in.get("input_scale"),
+        "input_zp":              hdr.input_zp,
+        "output_offset":         hdr.output_offset,
+        "output_bytes":          hdr.output_bytes,
+        "output_scale":          meta_in.get("output_scale"),
+        "output_zp":             hdr.output_zp,
         **ops_info,
-        "extra_meta":      extra_meta,
+        "extra_meta":            extra_meta,
     }
     pkg_out.write_bytes(pkg_bytes)
     meta_out.write_text(json.dumps(meta_dict, indent=2) + "\n", encoding="utf-8")
@@ -149,6 +169,10 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
 
 def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
     expected_len = int(model_meta["input_bytes"])
+    in_dt_raw    = model_meta.get("input_dtype", "INT8")
+    in_dt        = DType[in_dt_raw] if isinstance(in_dt_raw, str) else DType(int(in_dt_raw))
+    in_np_dt     = np.uint8 if in_dt == DType.UINT8 else np.int8
+
     if isinstance(raw_input, (bytes, bytearray, memoryview)):
         b = bytes(raw_input)
         if len(b) != expected_len:
@@ -161,7 +185,9 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
             raw_input = np.load(p)
         elif p.suffix.lower() == ".npz":
             npz = np.load(p)
-            if "inputs_i8" in npz:
+            if "inputs_u8" in npz:
+                raw_input = npz["inputs_u8"][0]
+            elif "inputs_i8" in npz:
                 raw_input = npz["inputs_i8"][0]
             elif "inputs_fp32" in npz:
                 raw_input = npz["inputs_fp32"][0]
@@ -179,10 +205,27 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
         in_scale = model_meta.get("input_scale")
         if in_scale is None:
             raise ValueError("Floating-point input tensor requires `input_scale` in model metadata.")
-        sample = arr if arr.ndim == 4 else arr[np.newaxis, ...]
-        b = quantize_input_nchw_to_nhwc(sample[:1], float(in_scale), int(model_meta["input_zp"])).reshape(-1).tobytes()
+        in_shape = model_meta.get("input_nchw_shape")
+        if in_shape and len(in_shape) in (2, 3):
+            seq_in = (
+                arr[:1]
+                if (arr.ndim == len(in_shape) and arr.shape[0] > 1 and int(in_shape[0]) == 1)
+                else arr
+            )
+            b = quantize_input_sequence(
+                seq_in, float(in_scale), int(model_meta["input_zp"]), in_dt
+            ).reshape(-1).tobytes()
+        elif arr.ndim in (1, 2) and not (in_shape and len(in_shape) == 4):
+            b = quantize_input_sequence(
+                arr, float(in_scale), int(model_meta["input_zp"]), in_dt
+            ).reshape(-1).tobytes()
+        else:
+            sample = arr if arr.ndim == 4 else arr[np.newaxis, ...]
+            b = quantize_input_nchw_to_nhwc(
+                sample[:1], float(in_scale), int(model_meta["input_zp"]), in_dt
+            ).reshape(-1).tobytes()
     else:
-        b = arr.astype(np.int8).reshape(-1).tobytes()
+        b = arr.astype(in_np_dt).reshape(-1).tobytes()
 
     if len(b) != expected_len:
         raise ValueError(f"Quantized input length {len(b)} != model input_bytes {expected_len}.")
@@ -225,19 +268,10 @@ def create_deployment_bundle(
 
     if hw_config is not None:
         resolved_cfg = hw_config
-    elif "hw_config" in soc_meta:
-        resolved_cfg = soc_meta["hw_config"]
+    elif hw_dir is not None:
+        resolved_cfg = load_hw_config_from_dir(hw_dir)
     elif resolved_csr is not None:
-        _c, consts = parse_csr_csv(resolved_csr)
-        d_cfg      = HardwareConfig()
-        resolved_cfg = HardwareConfig(
-            tile_m        = int(consts["litexnn_tile_m"])        if isinstance(consts.get("litexnn_tile_m"), int)        else d_cfg.tile_m,
-            tile_n        = int(consts["litexnn_tile_n"])        if isinstance(consts.get("litexnn_tile_n"), int)        else d_cfg.tile_n,
-            tile_k        = int(consts["litexnn_tile_k"])        if isinstance(consts.get("litexnn_tile_k"), int)        else d_cfg.tile_k,
-            simd_k        = int(consts["litexnn_simd_k"])        if isinstance(consts.get("litexnn_simd_k"), int)        else d_cfg.simd_k,
-            lanes_n       = int(consts["litexnn_lanes_n"])       if isinstance(consts.get("litexnn_lanes_n"), int)       else d_cfg.lanes_n,
-            dma_bus_width = int(consts["litexnn_dma_bus_width"]) if isinstance(consts.get("litexnn_dma_bus_width"), int) else d_cfg.dma_bus_width,
-        )
+        resolved_cfg = load_hw_config_from_dir(resolved_csr)
     else:
         resolved_cfg = HardwareConfig()
 
@@ -317,17 +351,25 @@ def create_deployment_bundle(
             "pkg_offset_in_payload": pkg_addr - stager.payload_base,
             "pkg_bytes":             len(pkg_bytes),
             "pkg_crc32":             f"0x{compute_crc32(pkg_bytes):08x}",
-            "input_bytes":           int(m_meta["input_bytes"]),
-            "output_bytes":          int(m_meta["output_bytes"]),
-            "arena_bytes":           int(m_meta["arena_bytes"]),
-            "num_layers":            int(m_meta["num_layers"]),
-            "input_scale":           m_meta.get("input_scale"),
-            "input_zp":              int(m_meta["input_zp"]),
-            "output_scale":          m_meta.get("output_scale"),
-            "output_zp":             int(m_meta["output_zp"]),
-            "logical_ops_per_inf":   int(m_meta["logical_ops_per_inf"]),
-            "padded_ops_per_inf":    int(m_meta["padded_ops_per_inf"]),
-            "extra_meta":            m_meta.get("extra_meta") or {},
+            "required_features":       m_meta.get("required_features", "CORE_BASE"),
+            "required_feature_mask":   int(m_meta.get("required_feature_mask", 0)),
+            "input_dtype":             m_meta.get("input_dtype", "INT8"),
+            "output_dtype":            m_meta.get("output_dtype", "INT8"),
+            "input_nchw_shape":        m_meta.get("input_nchw_shape"),
+            "output_shape":            m_meta.get("output_shape"),
+            "input_bytes":             int(m_meta["input_bytes"]),
+            "output_bytes":            int(m_meta["output_bytes"]),
+            "arena_bytes":             int(m_meta["arena_bytes"]),
+            "num_layers":              int(m_meta["num_layers"]),
+            "input_scale":             m_meta.get("input_scale"),
+            "input_zp":                int(m_meta["input_zp"]),
+            "output_scale":            m_meta.get("output_scale"),
+            "output_zp":                int(m_meta["output_zp"]),
+            "logical_ops_per_inf":     int(m_meta["logical_ops_per_inf"]),
+            "padded_ops_per_inf":      int(m_meta["padded_ops_per_inf"]),
+            "logical_w4_macs_per_inf": int(m_meta.get("logical_w4_macs_per_inf", 0)),
+            "padded_w4_macs_per_inf":  int(m_meta.get("padded_w4_macs_per_inf", 0)),
+            "extra_meta":              m_meta.get("extra_meta") or {},
         }
 
     input_dedup_cache: dict[tuple[str, bytes], int] = {}
@@ -452,6 +494,8 @@ def create_deployment_bundle(
             "lanes_n":       resolved_cfg.lanes_n,
             "dma_bus_width": resolved_cfg.dma_bus_width,
             "num_engines":   resolved_cfg.num_engines,
+            "features":      resolved_cfg.features_expr,
+            "feature_mask":  resolved_cfg.feature_mask,
             "dtype_mask":    resolved_cfg.dtype_mask,
         },
         "defaults": {
@@ -524,7 +568,14 @@ def _expand_cli_inputs(
                 labels = None
             else:
                 npz    = np.load(path)
-                arr    = npz["inputs_i8"] if "inputs_i8" in npz else npz["inputs_fp32"]
+                if "inputs_u8" in npz:
+                    arr = npz["inputs_u8"]
+                elif "inputs_i8" in npz:
+                    arr = npz["inputs_i8"]
+                elif "inputs_fp32" in npz:
+                    arr = npz["inputs_fp32"]
+                else:
+                    arr = npz[list(npz.keys())[0]]
                 labels = npz["labels_i64"] if "labels_i64" in npz else None
             if arr.ndim >= 2:
                 count = arr.shape[0] if samples_cap is None else min(int(samples_cap), arr.shape[0])
@@ -568,6 +619,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--sched-debug",    default=None, type=SchedDebugLevel.parse,
                    choices=list(SchedDebugLevel), metavar="{0,1,2,silent,info,profile}",
                    help="Scheduler debug level if auto-compiling FW from raw SoC `--hw-dir` (silent/0, info/1, profile/2).")
+    p.add_argument("--features",       default=None, type=str,   help="Optional `HWFeature` override when `--hw-dir` is omitted.")
     p.add_argument("--tile-m",         default=None, type=int)
     p.add_argument("--tile-n",         default=None, type=int)
     p.add_argument("--tile-k",         default=None, type=int)
@@ -599,9 +651,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     hw_override = None
-    if any(v is not None for v in (args.tile_m, args.tile_n, args.tile_k, args.simd_k, args.lanes_n, args.dma_bus_width)):
-        base_cfg = parse_soc_metadata(args.hw_dir)["hw_config"] if args.hw_dir else HardwareConfig()
+    if any(v is not None for v in (args.features, args.tile_m, args.tile_n, args.tile_k, args.simd_k, args.lanes_n, args.dma_bus_width)):
+        base_cfg = load_hw_config_from_dir(args.hw_dir) if args.hw_dir else HardwareConfig()
         hw_override = HardwareConfig(
+            abi_version   = base_cfg.abi_version,
             tile_m        = args.tile_m        if args.tile_m        is not None else base_cfg.tile_m,
             tile_n        = args.tile_n        if args.tile_n        is not None else base_cfg.tile_n,
             tile_k        = args.tile_k        if args.tile_k        is not None else base_cfg.tile_k,
@@ -609,6 +662,7 @@ def main(argv: list[str] | None = None) -> int:
             lanes_n       = args.lanes_n       if args.lanes_n       is not None else base_cfg.lanes_n,
             dma_bus_width = args.dma_bus_width if args.dma_bus_width is not None else base_cfg.dma_bus_width,
             num_engines   = base_cfg.num_engines,
+            features      = args.features      if args.features      is not None else base_cfg.features,
         )
 
     create_deployment_bundle(

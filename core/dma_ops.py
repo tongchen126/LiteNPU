@@ -1,0 +1,616 @@
+#
+# This file is part of LiteXNN.
+#
+# Copyright (c) 2026 LiteXNN Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Tier-3 peer streaming 2D DMA operator sub-engine (`COPY_2D`, `FILL_CONST`, `RESIZE_NN`)."""
+
+from migen import *
+
+from litex.gen import *
+from litex.soc.interconnect import stream
+
+from litexnn.common import DMAOpSubMode
+from litexnn.core.subengine import DMA_CMD_LAYOUT
+
+
+# 2D Streaming DMA Sub-Engine ----------------------------------------------------------------------
+
+class DMA2DOpEngine(LiteXModule):
+    """Self-contained peer streaming sub-engine implementing `HWOpMode.DMA_2D_OP`.
+
+    Instantiated inside `TileEngine` only when `HWFeature.POINTWISE` is enabled and connected
+    through `DMAStreamMux`. Isolates all zero-arithmetic-sharing 2D DMA operations (`COPY_2D`,
+    `FILL_CONST`, `RESIZE_NN`) from the main matrix/epilogue datapath, including a dedicated
+    compact ping-pong pixel buffer (`2` banks of `max_pixel_bytes // dma_bytes` words) so
+    `RESIZE_NN` never touches `GEMM`'s `act_tile_mem_p{0,1}` read/write ports.
+
+    RTL & Vivado `xsim` Discipline:
+      - Strict single-FSM ownership of every `NextValue` register (`ld_fsm` vs `cp_fsm`).
+      - Zero cross-FSM `fsm.ongoing(...)` combinational dependencies: inter-FSM coordination
+        uses registered flip-flops (`buf0_ready`, `buf1_ready`, `copy_rd_ready`, `ld_active_reg`),
+        and `rd_data.ready` ORs disjoint `ld_rd_data_rdy | cp_rd_data_rdy` wires.
+      - Strict AXI-Stream backpressure invariance on `wr_data` (`data` and `last` remain 100%
+        stable while `wr_data.valid & ~wr_data.ready`).
+    """
+    def __init__(
+        self,
+        dma_bus_width:   int = 128,
+        tile_m:          int = 16,
+        tile_k:          int = 16,
+        max_pixel_bytes: int | None = None,
+    ):
+        if dma_bus_width not in (32, 64, 128, 256):
+            raise ValueError(f"dma_bus_width ({dma_bus_width}) must be 32, 64, 128, or 256.")
+        if tile_m <= 0 or tile_k <= 0:
+            raise ValueError("tile_m and tile_k must be >= 1.")
+
+        dma_bytes = dma_bus_width // 8
+        dma_shift = log2_int(dma_bytes)
+        if max_pixel_bytes is None:
+            max_pixel_bytes = tile_m * tile_k
+        if max_pixel_bytes < dma_bytes or (max_pixel_bytes % dma_bytes) != 0:
+            raise ValueError(
+                f"max_pixel_bytes ({max_pixel_bytes}) must be a positive multiple of dma_bytes ({dma_bytes})."
+            )
+
+        self.dma_bus_width   = dw = dma_bus_width
+        self.dma_bytes       = dma_bytes
+        self.tile_m          = tile_m
+        self.tile_k          = tile_k
+        self.max_pixel_bytes = max_pixel_bytes
+
+        # External / Mux-facing DMA stream & handshake ports.
+        self.rd_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.rd_data = stream.Endpoint([("data", dw)])
+        self.wr_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.wr_data = stream.Endpoint([("data", dw)])
+        self.wr_done = Signal(reset=1)
+        self.dma_err = Signal()
+
+        # Sub-engine control, validation & telemetry ports.
+        self.start      = Signal()
+        self.busy       = Signal()
+        self.done_pulse = Signal()
+        self.rd_stall   = Signal()
+        self.wr_stall   = Signal()
+        self.cfg_ok     = Signal()
+
+        # Configuration inputs wired from `TileEngine` CSR storage.
+        self.in_base        = Signal(32)
+        self.out_base       = Signal(32)
+        self.in_row_stride  = Signal(32)
+        self.out_row_stride = Signal(32)
+        self.row_bytes      = Signal(32)
+        self.spatial_cfg    = Signal(32)
+        self.window_cfg     = Signal(32)
+        self.fill_byte      = Signal(8)
+        self.m_valid        = Signal(8)
+
+        # # #
+
+        # Dedicated Compact Ping-Pong Pixel Buffer for `RESIZE_NN` (`2 x (max_pixel_bytes // dma_bytes)`).
+        pix_max_words = max_pixel_bytes // dma_bytes
+        pix_mem_depth = max(2, pix_max_words)
+        pix_addr_bits = max(1, bits_for(pix_mem_depth - 1))
+        c_words_bits  = max(1, bits_for(pix_max_words))
+
+        pix_wr_ports = []
+        pix_rd_ports = []
+        for buf in range(2):
+            p_mem = Memory(dw, pix_mem_depth, name=f"dma_rsz_pix_p{buf}")
+            p_wr  = p_mem.get_port(write_capable=True)
+            p_rd  = p_mem.get_port(async_read=True)
+            self.specials += p_mem, p_wr, p_rd
+            pix_wr_ports.append(p_wr)
+            pix_rd_ports.append(p_rd)
+
+        # Combinational Configuration Validation (`cfg_ok`) ----------------------------------------
+        effm_bits    = max(1, bits_for(tile_m))
+        m_ok         = Signal()
+        eff_m        = Signal(effm_bits)
+        row_aligned  = Signal()
+        row_bytes_ok = Signal()
+        num_rows     = Signal(16)
+        rows_ok      = Signal()
+        submode      = Signal(8)
+        rsz_h        = Signal(16)
+        rsz_w        = Signal(16)
+        rsz_sh       = Signal(4)
+        rsz_sw       = Signal(4)
+
+        self.comb += [
+            m_ok.eq(self.m_valid <= tile_m),
+            eff_m.eq(Mux(self.m_valid == 0, Constant(tile_m, effm_bits), self.m_valid[:effm_bits])),
+            row_aligned.eq(1 if dma_shift == 0 else (self.row_bytes[0:dma_shift] == 0)),
+            row_bytes_ok.eq((self.row_bytes != 0) & row_aligned),
+            num_rows.eq(Mux(self.spatial_cfg[0:16] == 0, eff_m, self.spatial_cfg[0:16])),
+            rows_ok.eq((num_rows != 0) & Mux(self.spatial_cfg[0:16] == 0, m_ok, Constant(1, 1))),
+            submode.eq(self.window_cfg[0:8]),
+            rsz_h.eq(self.spatial_cfg[16:32]),
+            rsz_w.eq(self.spatial_cfg[0:16]),
+            rsz_sh.eq(self.window_cfg[20:24]),
+            rsz_sw.eq(self.window_cfg[16:20]),
+            If(submode == int(DMAOpSubMode.COPY_2D),
+                self.cfg_ok.eq(row_bytes_ok & rows_ok),
+            ).Elif(submode == int(DMAOpSubMode.FILL_CONST),
+                self.cfg_ok.eq(row_bytes_ok & rows_ok),
+            ).Elif(submode == int(DMAOpSubMode.RESIZE_NN),
+                self.cfg_ok.eq(
+                    row_bytes_ok & (self.row_bytes <= max_pixel_bytes) &
+                    (rsz_h != 0) & (rsz_w != 0) & (rsz_sh != 0) & (rsz_sw != 0)
+                ),
+            ).Else(
+                self.cfg_ok.eq(0),
+            ),
+        ]
+
+        # Registered Inter-FSM Handshake & State Signals -------------------------------------------
+        busy_reg      = Signal()
+        start_run     = Signal()
+        ld_active_reg = Signal()
+        clr_ld_active = Signal()
+        cp_done_pulse = Signal()
+
+        buf0_ready    = Signal()
+        buf1_ready    = Signal()
+        set_buf0      = Signal()
+        set_buf1      = Signal()
+        clr_buf0      = Signal()
+        clr_buf1      = Signal()
+
+        copy_rd_ready = Signal()
+        set_copy_rd   = Signal()
+
+        # Loader-owned registers (`ld_fsm` exclusive `NextValue` ownership).
+        ld_buf          = Signal()
+        pix_wr_cnt      = Signal(c_words_bits)
+        rsz_c_words     = Signal(c_words_bits)
+        ld_rsz_ih       = Signal(16)
+        ld_rsz_rh       = Signal(4)
+        ld_rsz_iw       = Signal(16)
+        ld_rsz_in_addr  = Signal(32, reset_less=True)
+        rsz_in_rbytes_r = Signal(32, reset_less=True)
+
+        # Writer/Emitter-owned registers (`cp_fsm` exclusive `NextValue` ownership).
+        cp_buf           = Signal()
+        num_rows_lat     = Signal(16, reset_less=True)
+        row_words_lat    = Signal(32 - dma_shift, reset_less=True)
+        rem_beats        = Signal(32, reset_less=True)
+        cp_rsz_ih        = Signal(16)
+        cp_rsz_rh        = Signal(4)
+        cp_rsz_iw        = Signal(16)
+        cp_rsz_rep       = Signal(4)
+        cp_rsz_widx      = Signal(c_words_bits)
+        cp_rsz_out_addr  = Signal(32, reset_less=True)
+        rsz_w_sw_r       = Signal(20, reset_less=True)
+        rsz_out_rbytes_r = Signal(32, reset_less=True)
+        wr_word_reg      = Signal(dw, reset_less=True)
+        wr_word_valid    = Signal()
+        wr_word_last     = Signal()
+
+        self.comb += [
+            start_run.eq(self.start & ~busy_reg),
+            self.busy.eq(busy_reg),
+            self.done_pulse.eq(cp_done_pulse),
+            self.wr_data.data.eq(wr_word_reg),
+            self.wr_data.last.eq(wr_word_last),
+        ]
+
+        # Pixel Ping-Pong Buffer Read/Write Wiring -------------------------------------------------
+        pix_wr_en   = Signal()
+        pix_rd_word = Signal(dw)
+        self.comb += [
+            pix_wr_ports[0].adr.eq(pix_wr_cnt[:pix_addr_bits]),
+            pix_wr_ports[0].dat_w.eq(self.rd_data.data),
+            pix_wr_ports[0].we.eq(pix_wr_en & (ld_buf == 0)),
+            pix_wr_ports[1].adr.eq(pix_wr_cnt[:pix_addr_bits]),
+            pix_wr_ports[1].dat_w.eq(self.rd_data.data),
+            pix_wr_ports[1].we.eq(pix_wr_en & (ld_buf == 1)),
+            pix_rd_ports[0].adr.eq(cp_rsz_widx[:pix_addr_bits]),
+            pix_rd_ports[1].adr.eq(cp_rsz_widx[:pix_addr_bits]),
+            pix_rd_word.eq(Mux(cp_buf, pix_rd_ports[1].dat_r, pix_rd_ports[0].dat_r)),
+        ]
+
+        # Synchronous Handshake Registers ----------------------------------------------------------
+        self.sync += [
+            If(self.dma_err & busy_reg,
+                busy_reg.eq(0),
+                ld_active_reg.eq(0),
+                copy_rd_ready.eq(0),
+                buf0_ready.eq(0),
+                buf1_ready.eq(0),
+            ).Elif(start_run,
+                busy_reg.eq(1),
+                ld_active_reg.eq(submode != int(DMAOpSubMode.FILL_CONST)),
+                copy_rd_ready.eq(0),
+                buf0_ready.eq(0),
+                buf1_ready.eq(0),
+            ).Elif(busy_reg,
+                If(clr_ld_active,
+                    ld_active_reg.eq(0),
+                ),
+                If(set_copy_rd,
+                    copy_rd_ready.eq(1),
+                ),
+                If(set_buf0,
+                    buf0_ready.eq(1),
+                ).Elif(clr_buf0,
+                    buf0_ready.eq(0),
+                ),
+                If(set_buf1,
+                    buf1_ready.eq(1),
+                ).Elif(clr_buf1,
+                    buf1_ready.eq(0),
+                ),
+                If(cp_done_pulse,
+                    busy_reg.eq(0),
+                ),
+            )
+        ]
+
+        # Disjoint Read-Data Ready Signals (ORed in `self.comb`, never driven by both FSMs) --------
+        ld_rd_data_rdy = Signal()
+        cp_rd_data_rdy = Signal()
+        self.comb += self.rd_data.ready.eq(ld_rd_data_rdy | cp_rd_data_rdy)
+
+        self.ld_fsm = ld_fsm = FSM(reset_state="IDLE")
+        self.cp_fsm = cp_fsm = FSM(reset_state="IDLE")
+
+        # ------------------------------------------------------------------------------------------
+        # A. Read Command / Pixel Loader FSM (`ld_fsm`)
+        # ------------------------------------------------------------------------------------------
+        ld_buf_busy = Signal()
+        self.comb += ld_buf_busy.eq(Mux(ld_buf, buf1_ready, buf0_ready))
+
+        ld_fsm.act("IDLE",
+            If(start_run,
+                NextValue(ld_buf,         0),
+                NextValue(rsz_c_words,    (self.row_bytes >> dma_shift)[:c_words_bits]),
+                NextValue(ld_rsz_ih,      0),
+                NextValue(ld_rsz_rh,      0),
+                NextValue(ld_rsz_iw,      0),
+                NextValue(ld_rsz_in_addr, self.in_base),
+                If(submode == int(DMAOpSubMode.COPY_2D),
+                    NextState("COPY_ISSUE_RD"),
+                ).Elif(submode == int(DMAOpSubMode.RESIZE_NN),
+                    NextState("RSZ_PREP_RD"),
+                ),
+            ),
+        )
+
+        ld_fsm.act("RSZ_PREP_RD",
+            NextValue(rsz_in_rbytes_r, rsz_w * self.row_bytes),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Else(
+                NextState("RSZ_ISSUE_RD"),
+            ),
+        )
+
+        ld_fsm.act("COPY_ISSUE_RD",
+            self.rd_cmd.valid.eq(1),
+            self.rd_cmd.base.eq(self.in_base),
+            self.rd_cmd.row_bytes.eq(self.row_bytes),
+            self.rd_cmd.num_rows.eq(num_rows),
+            self.rd_cmd.row_stride.eq(self.in_row_stride),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(self.rd_cmd.ready,
+                set_copy_rd.eq(1),
+                clr_ld_active.eq(1),
+                NextState("IDLE"),
+            ),
+        )
+
+        ld_fsm.act("RSZ_ISSUE_RD",
+            self.rd_cmd.valid.eq(1),
+            self.rd_cmd.base.eq(ld_rsz_in_addr),
+            self.rd_cmd.row_bytes.eq(rsz_in_rbytes_r),
+            self.rd_cmd.num_rows.eq(1),
+            self.rd_cmd.row_stride.eq(rsz_in_rbytes_r),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(self.rd_cmd.ready,
+                NextValue(ld_rsz_iw, 0),
+                NextState("RSZ_WAIT_SLOT"),
+            ),
+        )
+
+        ld_fsm.act("RSZ_WAIT_SLOT",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(~ld_buf_busy,
+                NextValue(pix_wr_cnt, 0),
+                NextState("RSZ_LOAD_PIX"),
+            ),
+        )
+
+        ld_fsm.act("RSZ_LOAD_PIX",
+            ld_rd_data_rdy.eq(1),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(self.rd_data.valid,
+                pix_wr_en.eq(1),
+                If(pix_wr_cnt == (rsz_c_words - 1),
+                    If(ld_buf,
+                        set_buf1.eq(1),
+                    ).Else(
+                        set_buf0.eq(1),
+                    ),
+                    NextValue(ld_buf, ~ld_buf),
+                    If(ld_rsz_iw == (rsz_w - 1),
+                        If(ld_rsz_rh == (rsz_sh - 1),
+                            NextValue(ld_rsz_rh, 0),
+                            If(ld_rsz_ih == (rsz_h - 1),
+                                clr_ld_active.eq(1),
+                                NextState("IDLE"),
+                            ).Else(
+                                NextValue(ld_rsz_ih,      ld_rsz_ih + 1),
+                                NextValue(ld_rsz_in_addr, ld_rsz_in_addr + self.in_row_stride),
+                                NextState("RSZ_ISSUE_RD"),
+                            ),
+                        ).Else(
+                            NextValue(ld_rsz_rh, ld_rsz_rh + 1),
+                            NextState("RSZ_ISSUE_RD"),
+                        ),
+                    ).Else(
+                        NextValue(ld_rsz_iw, ld_rsz_iw + 1),
+                        NextState("RSZ_WAIT_SLOT"),
+                    ),
+                ).Else(
+                    NextValue(pix_wr_cnt, pix_wr_cnt + 1),
+                ),
+            ),
+        )
+
+        # ------------------------------------------------------------------------------------------
+        # B. Write Command / Stream Emitter FSM (`cp_fsm`)
+        # ------------------------------------------------------------------------------------------
+        cp_buf_avail      = Signal()
+        fill_word_const   = Signal(dw)
+        rsz_pix_word_last = Signal()
+        rsz_pix_rep_last  = Signal()
+        rsz_row_pix_last  = Signal()
+
+        self.comb += [
+            cp_buf_avail.eq(Mux(cp_buf, buf1_ready, buf0_ready)),
+            fill_word_const.eq(Cat(*[self.fill_byte for _ in range(dma_bytes)])),
+            rsz_pix_word_last.eq(cp_rsz_widx == (rsz_c_words - 1)),
+            rsz_pix_rep_last.eq(cp_rsz_rep == (rsz_sw - 1)),
+            rsz_row_pix_last.eq(cp_rsz_iw == (rsz_w - 1)),
+        ]
+
+        cp_fsm.act("IDLE",
+            If(start_run,
+                NextValue(cp_buf,          0),
+                NextValue(num_rows_lat,    num_rows),
+                NextValue(row_words_lat,   self.row_bytes[dma_shift:32]),
+                NextValue(cp_rsz_ih,       0),
+                NextValue(cp_rsz_rh,       0),
+                NextValue(cp_rsz_iw,       0),
+                NextValue(cp_rsz_out_addr, self.out_base),
+                NextValue(rsz_w_sw_r,      rsz_w * rsz_sw),
+                NextValue(wr_word_valid,   0),
+                NextValue(wr_word_last,    0),
+                NextState("CP_PREP"),
+            ),
+        )
+
+        cp_fsm.act("CP_PREP",
+            NextValue(rem_beats,        row_words_lat * num_rows_lat),
+            NextValue(rsz_out_rbytes_r, rsz_w_sw_r * self.row_bytes),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(submode == int(DMAOpSubMode.COPY_2D),
+                NextState("COPY_WAIT_RDY"),
+            ).Elif(submode == int(DMAOpSubMode.FILL_CONST),
+                NextState("FILL_ISSUE_WR"),
+            ).Elif(submode == int(DMAOpSubMode.RESIZE_NN),
+                NextState("RSZ_ISSUE_WR"),
+            ).Else(
+                NextState("IDLE"),
+            ),
+        )
+
+        # Submode 0: 2D Strided Burst Copy (`COPY_2D`).
+        cp_fsm.act("COPY_WAIT_RDY",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(copy_rd_ready,
+                NextState("COPY_ISSUE_WR"),
+            ),
+        )
+
+        cp_fsm.act("COPY_ISSUE_WR",
+            self.wr_cmd.valid.eq(1),
+            self.wr_cmd.base.eq(self.out_base),
+            self.wr_cmd.row_bytes.eq(self.row_bytes),
+            self.wr_cmd.num_rows.eq(num_rows),
+            self.wr_cmd.row_stride.eq(self.out_row_stride),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(self.wr_cmd.ready,
+                NextValue(wr_word_valid, 0),
+                NextValue(wr_word_last,  0),
+                NextState("COPY_RUN"),
+            ),
+        )
+
+        cp_fsm.act("COPY_RUN",
+            cp_rd_data_rdy.eq((~wr_word_valid | self.wr_data.ready) & (rem_beats != 0)),
+            self.wr_data.valid.eq(wr_word_valid),
+            If(self.dma_err,
+                NextValue(wr_word_valid, 0),
+                NextState("IDLE"),
+            ).Else(
+                If(wr_word_valid & self.wr_data.ready,
+                    NextValue(wr_word_valid, 0),
+                    If(wr_word_last,
+                        NextState("WAIT_WR_DONE"),
+                    ),
+                ),
+                If((rem_beats != 0) & (~wr_word_valid | self.wr_data.ready) & self.rd_data.valid,
+                    NextValue(wr_word_reg,   self.rd_data.data),
+                    NextValue(wr_word_valid, 1),
+                    NextValue(wr_word_last,  rem_beats == 1),
+                    NextValue(rem_beats,     rem_beats - 1),
+                ),
+            ),
+        )
+
+        # Submode 1: 2D Strided Constant Fill (`FILL_CONST`).
+        cp_fsm.act("FILL_ISSUE_WR",
+            self.wr_cmd.valid.eq(1),
+            self.wr_cmd.base.eq(self.out_base),
+            self.wr_cmd.row_bytes.eq(self.row_bytes),
+            self.wr_cmd.num_rows.eq(num_rows),
+            self.wr_cmd.row_stride.eq(self.out_row_stride),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(self.wr_cmd.ready,
+                NextValue(wr_word_valid, 0),
+                NextValue(wr_word_last,  0),
+                NextState("FILL_RUN"),
+            ),
+        )
+
+        cp_fsm.act("FILL_RUN",
+            self.wr_data.valid.eq(wr_word_valid),
+            If(self.dma_err,
+                NextValue(wr_word_valid, 0),
+                NextState("IDLE"),
+            ).Else(
+                If(wr_word_valid & self.wr_data.ready,
+                    NextValue(wr_word_valid, 0),
+                    If(wr_word_last,
+                        NextState("WAIT_WR_DONE"),
+                    ),
+                ),
+                If((rem_beats != 0) & (~wr_word_valid | self.wr_data.ready),
+                    NextValue(wr_word_reg,   fill_word_const),
+                    NextValue(wr_word_valid, 1),
+                    NextValue(wr_word_last,  rem_beats == 1),
+                    NextValue(rem_beats,     rem_beats - 1),
+                ),
+            ),
+        )
+
+        # Submode 2: Nearest-Neighbor Spatial Upsampling (`RESIZE_NN`).
+        cp_fsm.act("RSZ_ISSUE_WR",
+            self.wr_cmd.valid.eq(1),
+            self.wr_cmd.base.eq(cp_rsz_out_addr),
+            self.wr_cmd.row_bytes.eq(rsz_out_rbytes_r),
+            self.wr_cmd.num_rows.eq(1),
+            self.wr_cmd.row_stride.eq(rsz_out_rbytes_r),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(self.wr_cmd.ready,
+                NextValue(cp_rsz_iw,     0),
+                NextValue(wr_word_valid, 0),
+                NextValue(wr_word_last,  0),
+                NextState("RSZ_WAIT_PIX"),
+            ),
+        )
+
+        cp_fsm.act("RSZ_WAIT_PIX",
+            self.wr_data.valid.eq(wr_word_valid),
+            If(self.dma_err,
+                NextValue(wr_word_valid, 0),
+                NextState("IDLE"),
+            ).Else(
+                If(wr_word_valid & self.wr_data.ready,
+                    NextValue(wr_word_valid, 0),
+                ),
+                If(cp_buf_avail,
+                    NextValue(cp_rsz_rep,  0),
+                    NextValue(cp_rsz_widx, 0),
+                    NextState("RSZ_EMIT_PIX"),
+                ),
+            ),
+        )
+
+        cp_fsm.act("RSZ_EMIT_PIX",
+            self.wr_data.valid.eq(wr_word_valid),
+            If(self.dma_err,
+                NextValue(wr_word_valid, 0),
+                NextState("IDLE"),
+            ).Else(
+                If(~wr_word_valid | self.wr_data.ready,
+                    NextValue(wr_word_reg,   pix_rd_word),
+                    NextValue(wr_word_valid, 1),
+                    NextValue(wr_word_last,  rsz_pix_word_last & rsz_pix_rep_last & rsz_row_pix_last),
+                    If(rsz_pix_word_last,
+                        NextValue(cp_rsz_widx, 0),
+                        If(rsz_pix_rep_last,
+                            If(cp_buf,
+                                clr_buf1.eq(1),
+                            ).Else(
+                                clr_buf0.eq(1),
+                            ),
+                            NextValue(cp_buf, ~cp_buf),
+                            If(rsz_row_pix_last,
+                                NextState("RSZ_ROW_DRAIN"),
+                            ).Else(
+                                NextValue(cp_rsz_iw, cp_rsz_iw + 1),
+                                NextState("RSZ_WAIT_PIX"),
+                            ),
+                        ).Else(
+                            NextValue(cp_rsz_rep, cp_rsz_rep + 1),
+                        ),
+                    ).Else(
+                        NextValue(cp_rsz_widx, cp_rsz_widx + 1),
+                    ),
+                ),
+            ),
+        )
+
+        cp_fsm.act("RSZ_ROW_DRAIN",
+            self.wr_data.valid.eq(wr_word_valid),
+            If(self.dma_err,
+                NextValue(wr_word_valid, 0),
+                NextState("IDLE"),
+            ).Elif(wr_word_valid & self.wr_data.ready,
+                NextValue(wr_word_valid, 0),
+                If((cp_rsz_rh == (rsz_sh - 1)) & (cp_rsz_ih == (rsz_h - 1)),
+                    NextState("WAIT_WR_DONE"),
+                ).Elif(cp_rsz_rh == (rsz_sh - 1),
+                    NextValue(cp_rsz_rh,       0),
+                    NextValue(cp_rsz_ih,       cp_rsz_ih + 1),
+                    NextValue(cp_rsz_out_addr, cp_rsz_out_addr + self.out_row_stride),
+                    NextState("RSZ_ISSUE_WR"),
+                ).Else(
+                    NextValue(cp_rsz_rh,       cp_rsz_rh + 1),
+                    NextValue(cp_rsz_out_addr, cp_rsz_out_addr + self.out_row_stride),
+                    NextState("RSZ_ISSUE_WR"),
+                ),
+            ),
+        )
+
+        # Wait until BOTH TensorDMA write FIFO has physically drained AND loader is idle.
+        cp_fsm.act("WAIT_WR_DONE",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(self.wr_done & ~ld_active_reg,
+                cp_done_pulse.eq(1),
+                NextState("IDLE"),
+            ),
+        )
+
+        # Stall Telemetry Outputs (feed synchronous `perf_stall_reg` only) -------------------------
+        rd_wait_states = (
+            ld_fsm.ongoing("RSZ_LOAD_PIX") |
+            (cp_fsm.ongoing("COPY_RUN") & (rem_beats != 0))
+        )
+        self.comb += [
+            self.rd_stall.eq(
+                (self.rd_cmd.valid & ~self.rd_cmd.ready) |
+                (rd_wait_states & ~self.rd_data.valid)
+            ),
+            self.wr_stall.eq(
+                (self.wr_cmd.valid & ~self.wr_cmd.ready) |
+                (self.wr_data.valid & ~self.wr_data.ready) |
+                (cp_fsm.ongoing("WAIT_WR_DONE") & ~self.wr_done)
+            ),
+        ]

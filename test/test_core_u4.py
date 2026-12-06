@@ -689,6 +689,8 @@ class TestCoreU4(unittest.TestCase):
             "in_base", "weight_base", "epi_base", "out_base",
             "in_row_stride", "out_row_stride", "k_len", "quant_cfg",
             "perf_cycles", "perf_stall_cycles",
+            "feature_mask", "in2_base", "in2_stride",
+            "spatial_cfg", "window_cfg", "pad_zp_cfg", "tile_coord",
         ]
         self.assertEqual(csr_names, expected_csrs)
 

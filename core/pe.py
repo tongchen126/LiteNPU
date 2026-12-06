@@ -68,7 +68,15 @@ class SIMDPEArray(LiteXModule):
         self.comb += self.s1_valid.eq(s1_valid)
 
         s1_prods = [
-            [Signal((16, True), name=f"prod_l{l}_s{s}", reset_less=True) for s in range(simd_k)]
+            [
+                Signal(
+                    (16, True),
+                    name=f"prod_l{l}_s{s}",
+                    reset_less=True,
+                    attr={("use_dsp", "yes")},
+                )
+                for s in range(simd_k)
+            ]
             for l in range(lanes_n)
         ]
 
@@ -86,7 +94,7 @@ class SIMDPEArray(LiteXModule):
                 ]
                 s1_sync.append(s1_prods[l][s].eq(prod_c))
 
-        # Stage 2: Explicit-width signed 32-bit binary adder tree per lane -------------------------
+        # Stage 2: Narrow-width signed binary adder tree per lane (sign-extended at root) ----------
         s2_valid = Signal()
         s2_tag   = Signal(tag_width, reset_less=True)
         self.comb += [
@@ -100,27 +108,24 @@ class SIMDPEArray(LiteXModule):
         ]
 
         for l in range(lanes_n):
-            # Sign-extend each 16-bit product explicitly to 32-bit signed before tree reduction.
-            level_nodes = []
-            for s in range(simd_k):
-                p16  = s1_prods[l][s]
-                p32  = Signal((32, True), name=f"p32_l{l}_s{s}")
-                self.comb += p32.eq(Cat(p16, Replicate(p16[15], 16)))
-                level_nodes.append(p32)
-
+            level_nodes = list(s1_prods[l])
             lvl = 0
             while len(level_nodes) > 1:
                 next_nodes = []
                 for idx in range(0, len(level_nodes), 2):
                     if idx + 1 < len(level_nodes):
-                        pair_sum = Signal((32, True), name=f"tree_l{l}_v{lvl}_i{idx // 2}")
-                        self.comb += pair_sum.eq(level_nodes[idx] + level_nodes[idx + 1])
+                        a_nd = level_nodes[idx]
+                        b_nd = level_nodes[idx + 1]
+                        out_w = min(32, max(len(a_nd), len(b_nd)) + 1)
+                        pair_sum = Signal((out_w, True), name=f"tree_l{l}_v{lvl}_i{idx // 2}")
+                        self.comb += pair_sum.eq(a_nd + b_nd)
                         next_nodes.append(pair_sum)
                     else:
                         next_nodes.append(level_nodes[idx])
                 level_nodes = next_nodes
                 lvl += 1
 
+            self.comb += []
             s2_sync.append(self.sums_o[l].eq(level_nodes[0]))
 
         self.sync += If(self.ce, *s1_sync, *s2_sync)

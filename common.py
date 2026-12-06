@@ -6,10 +6,15 @@
 
 """Shared data types, binary ABI descriptors, and fixed-point quantization helpers for LiteXNN."""
 
+import csv
+import json
+import math
+import re
 import zlib
 import struct
 from enum import IntEnum, IntFlag
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 
@@ -83,10 +88,13 @@ class QuantScheme(IntEnum):
 class OpType(IntEnum):
     """Topological graph operator codes executed by either Hardware Tile Engine or C soft-core."""
     NOP               = 0x00
-    # Hardware-accelerated dense / convolutional operators (lowered to Tile Engine):
+    # Hardware-accelerated dense / convolutional / matrix operators (lowered to Tile Engine):
     GEMM              = 0x01  # Linear / Gemm / MatMul.
-    CONV2D            = 0x02  # 2D Convolution (lowered via NHWC im2col / 1x1 direct GEMM).
-    # Soft-core C runtime operators & fallbacks:
+    CONV2D            = 0x02  # 2D Convolution (lowered via NHWC im2col / 1x1 direct GEMM / grouped).
+    DEPTHWISE_CONV2D  = 0x03  # Channel-wise spatial convolution (`group == C`).
+    CONV_TRANSPOSE2D  = 0x04  # Transposed 2D convolution.
+    BATCHED_MATMUL    = 0x05  # Dynamic activation x activation MatMul (`A @ B` or `A @ B^T`).
+    # Pointwise, spatial, DMA, normalization & C soft-core fallback operators:
     QUANTIZE_INPUT    = 0x10  # Optional FP32/UINT8 -> INT8 entry quantization.
     DEQUANTIZE_OUTPUT = 0x11  # Optional INT8 -> FP32 exit dequantization.
     MAXPOOL2D         = 0x12
@@ -95,7 +103,17 @@ class OpType(IntEnum):
     FLATTEN_RESHAPE   = 0x15  # Zero-copy arena alias when contiguous, else memcpy.
     ELEMWISE_ADD      = 0x16  # Residual Add with dual-input requantization.
     ARGMAX            = 0x17
-    SOFTMAX_FP32      = 0x18
+    SOFTMAX_FP32      = 0x18  # Deterministic LUT+integer Softmax (quantized or exit float).
+    SOFTMAX           = 0x18
+    ELEMWISE_MUL      = 0x19  # Elementwise / broadcast `[1,1,C]` multiply + fixed-point rescale.
+    LUT_ACT           = 0x1A  # Standalone 256B programmable activation / rescale lookup table.
+    CONCAT            = 0x1B  # Channel / spatial concatenation (per-branch offset write).
+    SLICE             = 0x1C  # Strided channel / spatial slice.
+    RESIZE_NEAREST    = 0x1D  # Integer-scale nearest-neighbor upsampling (`sh x sw`).
+    PAD               = 0x1E  # Constant `pad_val` spatial / channel padding.
+    TRANSPOSE_2D      = 0x1F  # 2D matrix transpose `[M, N] -> [N, M]`.
+    LAYERNORM         = 0x20  # Row-wise LayerNormalization.
+    RMSNORM           = 0x21  # Row-wise RMSNormalization.
 
 
 class ActType(IntEnum):
@@ -106,13 +124,197 @@ class ActType(IntEnum):
     CLAMP  = 3  # Explicit [clamp_min, clamp_max].
 
 
+# LayerFlags (`uint16`):
 class LayerFlags(IntFlag):
     """Per-layer execution and layout flags."""
-    NONE             = 0
-    HW_ACCELERATED   = 1 << 0  # Dispatch to FPGA Tile Engine (0 = run on VexRiscv C fallback).
-    PER_CHANNEL_REQ  = 1 << 1  # Read per-output-channel (bias, mult, shift) table from epilogue_off.
-    IM2COL_NEEDED    = 1 << 2  # Materialize NHWC im2col patch buffer in scratch arena before GEMM.
-    IN_PLACE_ALIAS   = 1 << 3  # Zero-copy view (e.g. Flatten / Reshape).
+    NONE            = 0
+    HW_ACCELERATED  = 1 << 0   # Dispatch to FPGA Tile Engine (0 = run on VexRiscv C fallback).
+    PER_CHANNEL_REQ = 1 << 1   # Read per-output-channel (bias, mult, shift) table from epilogue_off.
+    IM2COL_NEEDED   = 1 << 2   # Materialize NHWC im2col patch buffer in scratch arena before GEMM.
+    IN_PLACE_ALIAS  = 1 << 3   # Zero-copy view (e.g. Flatten / Reshape).
+    FUSED_LUT       = 1 << 4   # Chain 256B programmable activation LUT after epilogue clamp.
+    STRIDED_IN      = 1 << 5   # Input tensor rows stored at `align_up(in_c, tile_n)` byte stride.
+    STRIDED_OUT     = 1 << 6   # Keep `n_padded` output row stride in arena (elides compact_rows).
+    BROADCAST_IN2   = 1 << 7   # Secondary input `in2` broadcasts `[1, 1, C]` across `M = H * W` rows.
+    ASYM_WEIGHT_ZP  = 1 << 8   # Non-zero signed weight / RHS zero-point compensated via `row_sum_x`.
+    GROUP_QUANT     = 1 << 9   # Group-wise quantization scale along K (`W4A8`).
+    TRANSPOSE_B     = 1 << 10  # Dynamic `BATCHED_MATMUL` RHS stored as `[N, K]` (`A @ B^T`).
+    SPATIAL_IM2COL  = 1 << 11  # On-the-fly hardware 2D sliding-window im2col (`SPATIAL2D`).
+
+
+# LayerDesc `reserved5` (`sub_flags`) bit definitions:
+SUBFLAG_IN2_UINT8        = 1 << 0
+SUBFLAG_STRIDED_IN2      = 1 << 1
+SUBFLAG_PRE_LUT_UINT8    = 1 << 2
+SUBFLAG_POOL_EXCLUDE_PAD = 1 << 3
+SUBFLAG_AXIS_H           = 1 << 4
+SUBFLAG_AXIS_W           = 1 << 5
+SUBFLAG_FLAT_STREAM      = 1 << 6
+SUBFLAG_DECONV_INTERLEAVE = 1 << 7
+
+# `window_cfg[7:0]` auxiliary mode bits for `SPATIAL2D` ops:
+SPATIAL_AUX_GLOBAL_POOL  = 1 << 0
+SPATIAL_AUX_EXCLUDE_PAD  = 1 << 1
+SPATIAL_AUX_POOL_BYPASS  = 1 << 2
+
+# `LayerDesc.reserved0` sub-operation codes for `OpType.TRANSPOSE_2D`:
+TRANSPOSE_SUBOP_MAT2D    = 0  # Batched 2D matrix transpose `[B, M, N] -> [B, N, M]`.
+TRANSPOSE_SUBOP_SWAP_MID = 1  # 4D middle-axis swap `[B, D1, D2, C] -> [B, D2, D1, C]`.
+
+# `window_cfg[7:4]` encoding for `W4A8` `GROUP_QUANT` (`flags.modifier_flag == 1` on `GEMM`):
+#   `grp_kt_shift = log2(group_size // tile_k)` in `0..4` (`bits[7:4]`; `bits[3:0]` stay 0 for `SPATIAL2D`).
+LOWBIT_WIN_GRP_KT_SHIFT_OFF  = 4
+LOWBIT_WIN_GRP_KT_SHIFT_MASK = 0x0F
+LOWBIT_GROUP_ENTRY_BYTES     = 2      # 16-bit LE per `(group, channel)`: `[9:0]=g_mult_u10`, `[15:10]=g_wzp_s6`.
+LOWBIT_GROUP_MAX_MULT        = 1023   # 10-bit unsigned group multiplier range `[0 .. 1023]`.
+LOWBIT_GROUP_SIZES           = (16, 32, 64, 128)
+
+
+class HWOpMode(IntEnum):
+    """TileEngine `flags.op_mode` (`bits[7:3]`) hardware execution modes."""
+    GEMM         = 0
+    DW_CONV      = 1
+    MAXPOOL      = 2
+    AVGPOOL      = 3
+    ELEMWISE_ADD = 4
+    ELEMWISE_MUL = 5
+    LUT_ACT      = 6
+    DMA_2D_OP    = 7
+    TRANSPOSE_2D = 8
+    BMM_DYN      = 9
+    LAYERNORM    = 10
+    RMSNORM      = 11
+    ROW_SOFTMAX  = 12
+
+
+class DMAOpSubMode(IntEnum):
+    """Sub-operation selector (`window_cfg[7:0]`) when `HWOpMode.DMA_2D_OP` is active."""
+    COPY_2D    = 0  # 2D strided burst copy (`CONCAT`, `SLICE`, interior `PAD`).
+    FILL_CONST = 1  # 2D strided burst constant fill (`PAD` background `in_zp`).
+    RESIZE_NN  = 2  # Integer `sh x sw` nearest-neighbor spatial upsampling.
+
+
+class HWFeature(IntFlag):
+    """Orthogonal hardware capability bits & composite presets (single source of truth)."""
+    CORE_BASE   = 0x00
+    POINTWISE   = 1 << 0  # 0x01: 256B LUT, UINT8/asym ZP, HW ElemwiseAdd/Mul, 2D DMA ops.
+    SPATIAL2D   = 1 << 1  # 0x02: On-the-fly 2D sliding window (im2col/dilated, DWConv, Pool).
+    TRANSFORMER = 1 << 2  # 0x04: 2D Transpose, dynamic Act*Act BMM, LayerNorm/RMSNorm/Softmax.
+    LOWBIT      = 1 << 3  # 0x08: W4A8 INT4/UINT4 online unpack + group-wise scale.
+
+    # Composite presets in the same namespace:
+    CNN    = POINTWISE | SPATIAL2D                         # 0x03 (Default)
+    SEQ_TF = POINTWISE | TRANSFORMER                       # 0x05
+    VIT    = POINTWISE | SPATIAL2D | TRANSFORMER           # 0x07
+    FULL   = POINTWISE | SPATIAL2D | TRANSFORMER | LOWBIT  # 0x0F
+
+    @classmethod
+    def parse(cls, value: "HWFeature | int | str") -> "HWFeature":
+        """Parse an integer, hex string, preset name, or `+`/`|`/`-` feature expression."""
+        if isinstance(value, cls):
+            return cls(int(value) & int(cls.FULL))
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < 0 or (value & ~int(cls.FULL)) != 0:
+                raise ValueError(
+                    f"Unsupported HWFeature bitmask 0x{value:x}; valid mask range is 0x0..0x{int(cls.FULL):x}."
+                )
+            return cls(value)
+        if not isinstance(value, str):
+            raise TypeError(f"Unsupported HWFeature type {type(value).__name__}: {value!r}")
+
+        raw = value.strip()
+        if not raw:
+            raise ValueError("Empty HWFeature expression; expected e.g. 'CNN', 'CORE_BASE', or 'FULL'.")
+
+        try:
+            as_int = int(raw, 0)
+            if as_int < 0 or (as_int & ~int(cls.FULL)) != 0:
+                raise ValueError(
+                    f"Unsupported HWFeature integer {raw!r}; valid range is 0x0..0x{int(cls.FULL):x}."
+                )
+            return cls(as_int)
+        except ValueError as exc:
+            if "valid range" in str(exc):
+                raise
+
+        token_map = {
+            "0":           cls.CORE_BASE,
+            "none":        cls.CORE_BASE,
+            "base":        cls.CORE_BASE,
+            "core_base":   cls.CORE_BASE,
+            "pointwise":   cls.POINTWISE,
+            "spatial2d":   cls.SPATIAL2D,
+            "transformer": cls.TRANSFORMER,
+            "lowbit":      cls.LOWBIT,
+            "cnn":         cls.CNN,
+            "seq_tf":      cls.SEQ_TF,
+            "vit":         cls.VIT,
+            "full":        cls.FULL,
+        }
+
+        normalized = raw.replace("|", "+").replace(",", "+")
+        parts = re.split(r"(\+|\-)", normalized)
+        acc = 0
+        op = "+"
+        saw_token = False
+        for part in parts:
+            tok = part.strip()
+            if not tok:
+                continue
+            if tok in ("+", "-"):
+                op = tok
+                continue
+            key = tok.lower()
+            for prefix in ("litexnn_feat_", "hwfeature.", "feat_"):
+                if key.startswith(prefix):
+                    key = key[len(prefix):]
+                    break
+            if key in token_map:
+                val = int(token_map[key])
+            else:
+                try:
+                    val = int(tok, 0)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Unknown HWFeature token {tok!r} in {value!r}; "
+                        "valid names: CORE_BASE, POINTWISE, SPATIAL2D, TRANSFORMER, LOWBIT, CNN, SEQ_TF, VIT, FULL."
+                    ) from exc
+                if val < 0 or (val & ~int(cls.FULL)) != 0:
+                    raise ValueError(f"Out-of-range HWFeature value {tok!r} in {value!r}.")
+            saw_token = True
+            if op == "+":
+                acc |= val
+            else:
+                acc &= ~val
+            op = "+"
+
+        if not saw_token:
+            raise ValueError(f"Invalid HWFeature expression {value!r}.")
+        return cls(acc & int(cls.FULL))
+
+    @classmethod
+    def format_expr(cls, mask: "HWFeature | int") -> str:
+        """Format a feature bitmask into its canonical preset or `+`-joined atomic expression."""
+        m = int(mask) & int(cls.FULL)
+        presets = {
+            int(cls.CORE_BASE): "CORE_BASE",
+            int(cls.CNN):       "CNN",
+            int(cls.SEQ_TF):    "SEQ_TF",
+            int(cls.VIT):       "VIT",
+            int(cls.FULL):      "FULL",
+        }
+        if m in presets:
+            return presets[m]
+        names = []
+        for bit, label in (
+            (cls.POINTWISE,   "POINTWISE"),
+            (cls.SPATIAL2D,   "SPATIAL2D"),
+            (cls.TRANSFORMER, "TRANSFORMER"),
+            (cls.LOWBIT,      "LOWBIT"),
+        ):
+            if m & int(bit):
+                names.append(label)
+        return "+".join(names) if names else "CORE_BASE"
 
 
 class ModelSource(IntEnum):
@@ -225,18 +427,44 @@ LITEXNN_SCHED_DEBUG_PROFILE = int(SchedDebugLevel.PROFILE)
 
 # Hardware Capability Descriptor -------------------------------------------------------------------
 
+def _derive_dtypes_for_features(features: HWFeature) -> tuple[DType, ...]:
+    dtypes = [DType.INT8]
+    if HWFeature.POINTWISE in features:
+        dtypes.append(DType.UINT8)
+    if HWFeature.LOWBIT in features:
+        dtypes.extend([DType.INT4, DType.UINT4])
+    return tuple(dtypes)
+
+
+def _dtypes_from_mask(mask: int) -> tuple[DType, ...]:
+    out = []
+    for dt in DType:
+        if mask & (1 << int(dt)):
+            out.append(dt)
+    return tuple(out) if out else (DType.INT8,)
+
+
 @dataclass(frozen=True)
 class HardwareConfig:
     """Static parameterization of a synthesized LiteXNN Tile Engine instance."""
-    abi_version:      int = LITEXNN_ABI_VERSION
-    tile_m:           int = 16
-    tile_n:           int = 16
-    tile_k:           int = 16
-    simd_k:           int = 8
-    lanes_n:          int = 8
-    dma_bus_width:    int = 128
-    num_engines:      int = 1
-    supported_dtypes: tuple[DType, ...] = (DType.INT8,)
+    abi_version:      int                        = LITEXNN_ABI_VERSION
+    tile_m:           int                        = 16
+    tile_n:           int                        = 16
+    tile_k:           int                        = 16
+    simd_k:           int                        = 8
+    lanes_n:          int                        = 8
+    dma_bus_width:    int                        = 128
+    num_engines:      int                        = 1
+    features:         HWFeature                  = HWFeature.CNN
+    supported_dtypes: tuple[DType, ...] | None   = None
+
+    def __post_init__(self) -> None:
+        parsed_feats = HWFeature.parse(self.features)
+        object.__setattr__(self, "features", parsed_feats)
+        if self.supported_dtypes is None:
+            object.__setattr__(self, "supported_dtypes", _derive_dtypes_for_features(parsed_feats))
+        else:
+            object.__setattr__(self, "supported_dtypes", tuple(DType(int(d)) for d in self.supported_dtypes))
 
     def validate(self) -> None:
         if self.tile_m <= 0 or self.tile_n <= 0 or self.tile_k <= 0:
@@ -251,6 +479,16 @@ class HardwareConfig:
             raise ValueError(
                 f"dma_bus_width ({self.dma_bus_width}) must be 32/64/128/256 and >= simd_k*8 ({self.simd_k * 8})."
             )
+        if HWFeature.LOWBIT in self.features and (self.tile_k % 2) != 0:
+            raise ValueError(f"LOWBIT requires even tile_k, got {self.tile_k}.")
+
+    @property
+    def feature_mask(self) -> int:
+        return int(self.features)
+
+    @property
+    def features_expr(self) -> str:
+        return HWFeature.format_expr(self.features)
 
     @property
     def dtype_mask(self) -> int:
@@ -278,6 +516,97 @@ class HardwareConfig:
             ((self.tile_k & 0xFF) << 8) |
             (self.num_engines & 0xFF)
         )
+
+
+def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConfig:
+    """Auto-discover `HardwareConfig` from a SoC build dir, `hw_manifest.json`, `bundle_manifest.json`, or `csr.csv`."""
+    target = Path(soc_or_hw_or_bundle_dir).expanduser().resolve()
+    if not target.exists():
+        raise FileNotFoundError(f"Hardware / bundle path does not exist: {target}")
+
+    manifest_obj: dict = {}
+    csr_path: Path | None = None
+
+    if target.is_file():
+        if target.suffix.lower() == ".json":
+            manifest_obj = json.loads(target.read_text(encoding="utf-8"))
+        elif target.name.lower().endswith(".csv"):
+            csr_path = target
+        else:
+            raise ValueError(f"Unsupported hardware config file: {target}")
+    else:
+        for mname in ("hw_manifest.json", "bundle_manifest.json"):
+            cand = target / mname
+            if cand.is_file():
+                manifest_obj = json.loads(cand.read_text(encoding="utf-8"))
+                break
+        for ccand in (target / "csr.csv", target / "soc" / "csr.csv"):
+            if ccand.is_file():
+                csr_path = ccand
+                break
+        if not manifest_obj and csr_path is None:
+            raise FileNotFoundError(
+                f"Could not find hw_manifest.json, bundle_manifest.json, or csr.csv in {target}"
+            )
+
+    constants: dict[str, int | str] = {}
+    if csr_path is not None and csr_path.is_file():
+        with open(csr_path, "r", encoding="utf-8") as f:
+            reader = csv.reader(line for line in f if line.strip() and not line.startswith("#"))
+            for row in reader:
+                if len(row) >= 3 and row[0] == "constant":
+                    k, v = row[1], row[2]
+                    try:
+                        constants[k] = int(v, 0)
+                    except ValueError:
+                        constants[k] = v
+
+    m_cfg = manifest_obj.get("hw_config", manifest_obj if "tile_m" in manifest_obj else {})
+    d_cfg = HardwareConfig()
+
+    def _get_int(m_key: str, c_key: str, fallback: int) -> int:
+        if m_key in m_cfg and m_cfg[m_key] is not None:
+            return int(m_cfg[m_key])
+        raw = constants.get(c_key)
+        if isinstance(raw, int):
+            return raw
+        return fallback
+
+    if "feature_mask" in m_cfg and m_cfg["feature_mask"] is not None:
+        feats = HWFeature.parse(int(m_cfg["feature_mask"]))
+    elif "features" in m_cfg and m_cfg["features"] is not None:
+        feats = HWFeature.parse(m_cfg["features"])
+    elif isinstance(constants.get("litexnn_feature_mask"), int):
+        feats = HWFeature.parse(int(constants["litexnn_feature_mask"]))
+    elif "litexnn_features_expr" in constants:
+        feats = HWFeature.parse(str(constants["litexnn_features_expr"]).strip('"'))
+    elif "dtype_mask" in m_cfg or "litexnn_dtype_mask" in constants:
+        # Legacy manifest/csr.csv without explicit feature_mask: infer CORE_BASE if only INT8 is set.
+        dm_legacy = _get_int("dtype_mask", "litexnn_dtype_mask", 1 << int(DType.INT8))
+        feats = HWFeature.CNN if (dm_legacy & (1 << int(DType.UINT8))) else HWFeature.CORE_BASE
+    else:
+        feats = d_cfg.features
+
+    dtypes_override: tuple[DType, ...] | None = None
+    if "dtype_mask" in m_cfg and m_cfg["dtype_mask"] is not None:
+        dtypes_override = _dtypes_from_mask(int(m_cfg["dtype_mask"]))
+    elif isinstance(constants.get("litexnn_dtype_mask"), int):
+        dtypes_override = _dtypes_from_mask(int(constants["litexnn_dtype_mask"]))
+
+    cfg = HardwareConfig(
+        abi_version      = _get_int("abi_version",   "litexnn_hw_abi_version", d_cfg.abi_version),
+        tile_m           = _get_int("tile_m",        "litexnn_tile_m",         d_cfg.tile_m),
+        tile_n           = _get_int("tile_n",        "litexnn_tile_n",         d_cfg.tile_n),
+        tile_k           = _get_int("tile_k",        "litexnn_tile_k",         d_cfg.tile_k),
+        simd_k           = _get_int("simd_k",        "litexnn_simd_k",         d_cfg.simd_k),
+        lanes_n          = _get_int("lanes_n",       "litexnn_lanes_n",        d_cfg.lanes_n),
+        dma_bus_width    = _get_int("dma_bus_width", "litexnn_dma_bus_width",  d_cfg.dma_bus_width),
+        num_engines      = _get_int("num_engines",   "litexnn_num_engines",    d_cfg.num_engines),
+        features         = feats,
+        supported_dtypes = dtypes_override,
+    )
+    cfg.validate()
+    return cfg
 
 
 # Fixed-Point Requantization Math (TFLite Micro / CMSIS-NN Compatible) -----------------------------
@@ -393,8 +722,8 @@ class PackageHeader:
     reserved_u8:      int = 0
     input_dtype:      int = int(DType.INT8)
     output_dtype:     int = int(DType.INT8)
-    input_zp:         int = 0  # Signed int8 zero-point.
-    output_zp:        int = 0  # Signed int8 zero-point.
+    input_zp:         int = 0  # Encoded as 1 byte (int8 for INT8, uint8 mod 256 for UINT8).
+    output_zp:        int = 0  # Encoded as 1 byte (int8 for INT8, uint8 mod 256 for UINT8).
     weights_offset:   int = 0  # Layer table always begins immediately at byte offset 64.
     weights_bytes:    int = 0
     epilogue_offset:  int = 0
@@ -404,6 +733,10 @@ class PackageHeader:
     @property
     def layers_offset(self) -> int:
         return self.SIZE_BYTES
+
+    @property
+    def required_features(self) -> HWFeature:
+        return HWFeature.parse(self.flags & 0xFFFF)
 
     def pack(self) -> bytes:
         assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
@@ -438,9 +771,13 @@ class PackageHeader:
         if len(buf) < cls.SIZE_BYTES:
             raise ValueError(f"Buffer too short for PackageHeader ({len(buf)} < {cls.SIZE_BYTES}).")
         fields = list(struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
-        # Interpret input_zp / output_zp as signed int8 (-128..127).
-        fields[15] = struct.unpack("<b", bytes([fields[15]]))[0]
-        fields[16] = struct.unpack("<b", bytes([fields[16]]))[0]
+        in_dt  = fields[13] & 0xFF
+        out_dt = fields[14] & 0xFF
+        # Interpret input_zp / output_zp as uint8 when DType.UINT8, else signed int8 (-128..127).
+        if in_dt != int(DType.UINT8):
+            fields[15] = struct.unpack("<b", bytes([fields[15]]))[0]
+        if out_dt != int(DType.UINT8):
+            fields[16] = struct.unpack("<b", bytes([fields[16]]))[0]
         hdr = cls(*fields)
         if hdr.magic != LITEXNN_PKG_MAGIC:
             raise ValueError(f"Invalid LiteXNN package magic: 0x{hdr.magic:08x}.")
@@ -449,6 +786,17 @@ class PackageHeader:
                 f"Unsupported LiteXNN ABI version {hdr.abi_version} (expected {LITEXNN_ABI_VERSION})."
             )
         return hdr
+
+
+def _to_s8(val: int) -> int:
+    b = int(val) & 0xFF
+    return b - 256 if b >= 128 else b
+
+
+def _from_s8_for_dtype(val: int, dt_code: int) -> int:
+    if (dt_code & 0xFF) == int(DType.UINT8):
+        return int(val) & 0xFF
+    return _to_s8(val)
 
 
 @dataclass
@@ -476,7 +824,7 @@ class LayerDesc:
     kernel_packed:    int = 0                   # [15:12]=kh, [11:8]=kw, [7:4]=sh, [3:0]=sw.
 
     in_arena_off:     int = 0                   # Byte offset in activation arena.
-    in2_arena_off:    int = 0                   # Secondary input offset (ELEMWISE_ADD) or im2col scratch offset.
+    in2_arena_off:    int = 0                   # Secondary input offset (ELEMWISE_ADD/MUL) or im2col scratch offset.
     out_arena_off:    int = 0                   # Output byte offset in activation arena.
     weight_pkg_off:   int = 0                   # Byte offset from start of weights blob.
     epilogue_pkg_off: int = 0                   # Byte offset from start of epilogue table blob.
@@ -486,12 +834,41 @@ class LayerDesc:
     clamp_max:        int = 127
     in_zp:            int = 0
     out_zp:           int = 0
-    reserved0:        int = 0
-    reserved1:        int = 0
-    reserved2:        int = 0
-    reserved3:        int = 0
-    reserved4:        int = 0
-    reserved5:        int = 0
+    reserved0:        int = 0                   # dilation_packed / pool_needs_requant / pre_lut_dtype
+    reserved1:        int = 0                   # param_u8 (resize sh/sw, pre_lut_zp, etc.)
+    reserved2:        int = 0                   # in2_zp / pad_val_byte
+    reserved3:        int = 0                   # aux_u16 low byte (group, concat/slice c_offset)
+    reserved4:        int = 0                   # aux_u16 high byte
+    reserved5:        int = 0                   # sub_flags (SUBFLAG_IN2_UINT8, SUBFLAG_STRIDED_IN2)
+
+    @property
+    def out_dtype_code(self) -> int:
+        return self.out_dtype & 0xFF
+
+    @property
+    def in2_dtype_code(self) -> int:
+        return int(DType.UINT8) if (self.reserved5 & SUBFLAG_IN2_UINT8) else int(DType.INT8)
+
+    @property
+    def in_zp_val(self) -> int:
+        return _from_s8_for_dtype(self.in_zp, self.in_dtype)
+
+    @property
+    def out_zp_val(self) -> int:
+        return _from_s8_for_dtype(self.out_zp, self.out_dtype_code)
+
+    @property
+    def in2_zp_val(self) -> int:
+        return _from_s8_for_dtype(self.reserved2, self.in2_dtype_code)
+
+    @property
+    def aux_u16(self) -> int:
+        return (self.reserved3 & 0xFF) | ((self.reserved4 & 0xFF) << 8)
+
+    @staticmethod
+    def pack_aux_u16(val: int) -> tuple[int, int]:
+        v = int(val) & 0xFFFF
+        return v & 0xFF, (v >> 8) & 0xFF
 
     @staticmethod
     def pack_kernel(kh: int, kw: int, sh: int = 1, sw: int = 1) -> int:
@@ -532,16 +909,16 @@ class LayerDesc:
             self.weight_pkg_off,
             self.epilogue_pkg_off,
             self.pads_packed,
-            self.clamp_min,
-            self.clamp_max,
-            self.in_zp,
-            self.out_zp,
-            self.reserved0,
-            self.reserved1,
-            self.reserved2,
-            self.reserved3,
-            self.reserved4,
-            self.reserved5,
+            int(self.clamp_min),
+            int(self.clamp_max),
+            _to_s8(self.in_zp),
+            _to_s8(self.out_zp),
+            self.reserved0 & 0xFF,
+            self.reserved1 & 0xFF,
+            self.reserved2 & 0xFF,
+            self.reserved3 & 0xFF,
+            self.reserved4 & 0xFF,
+            self.reserved5 & 0xFF,
         )
 
     @classmethod
@@ -554,12 +931,13 @@ class LayerDesc:
 @dataclass
 class ChannelEpilogue:
     """12-byte little-endian per-output-channel requantization record in epilogue table."""
-    STRUCT_FMT = "<iiBBBB"
+    STRUCT_FMT = "<iiBbBB"
     SIZE_BYTES = 12
 
     effective_bias: int = 0
     mult:           int = 0
     rshift:         int = 0
+    w_zp:           int = 0  # Signed int8 shifted weight zero-point (`z'_w`) when `ASYM_WEIGHT_ZP`.
 
     def pack(self) -> bytes:
         assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
@@ -568,15 +946,16 @@ class ChannelEpilogue:
             int(self.effective_bias),
             int(self.mult),
             int(self.rshift) & 0xFF,
-            0, 0, 0,
+            _to_s8(self.w_zp),
+            0, 0,
         )
 
     @classmethod
     def unpack(cls, buf: bytes) -> "ChannelEpilogue":
         if len(buf) < cls.SIZE_BYTES:
             raise ValueError(f"Buffer too short for ChannelEpilogue ({len(buf)} < {cls.SIZE_BYTES}).")
-        eff_bias, mult, rshift, _, _, _ = struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES])
-        return cls(effective_bias=eff_bias, mult=mult, rshift=rshift)
+        eff_bias, mult, rshift, w_zp, _, _ = struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES])
+        return cls(effective_bias=eff_bias, mult=mult, rshift=rshift, w_zp=w_zp)
 
 
 # Binary Job Scheduler ABI (64-byte Table Header + 64-byte Job Descriptors) ------------------------
@@ -738,3 +1117,1030 @@ def align_up(value: int, alignment: int = LITEXNN_ALIGN_BYTES) -> int:
 def compute_crc32(payload: bytes) -> int:
     """Compute unsigned 32-bit IEEE 802.3 CRC32 matching C soft-core verification."""
     return zlib.crc32(payload) & 0xFFFFFFFF
+
+
+# Deterministic Integer Softmax LUT & Evaluator ----------------------------------------------------
+
+SOFTMAX_EXP_LUT_Q16 = tuple(
+    int(math.floor(math.exp(-i / 32.0) * 65536.0 + 0.5))
+    for i in range(513)
+)
+
+
+def compute_softmax_lut_quantized(
+    x: np.ndarray,
+    in_scale: float,
+    out_scale: float,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    out_dtype: np.dtype = np.int8,
+) -> np.ndarray:
+    """Bit-exact deterministic integer Softmax over last axis (shared by U1, U3, and C runtime).
+
+    Uses `exp_mult, exp_shift = quantize_multiplier(in_scale * 32.0)` to map non-negative integer
+    differences `diff = q_max - q_i` (`0..255`) into Q5 LUT indices `idx` (`0..512`, clamped),
+    evaluates `w_i = SOFTMAX_EXP_LUT_Q16[idx]`, sums `sum_w = sum(w_i)` across channels, and
+    scales `p_i = w_i / sum_w` to output quantization `(out_scale, out_zp)` via 64-bit integer
+    division with round-half-up:
+        num = w_i * inv_out_scale_q16   (where inv_out_scale_q16 = round((1.0 / out_scale) * 65536))
+        den = sum_w * 65536
+        q_y = ((num + (den >> 1)) // den) + out_zp
+    """
+    exp_mult_arr, exp_shift_arr = quantize_multiplier(float(in_scale) * 32.0)
+    exp_mult  = int(exp_mult_arr)
+    exp_shift = int(exp_shift_arr)
+    inv_out_q16 = max(1, int(math.floor((1.0 / float(out_scale)) * 65536.0 + 0.5)))
+    return eval_softmax_rows_from_params(
+        x           = x,
+        exp_mult    = exp_mult,
+        exp_rshift  = exp_shift,
+        inv_out_q16 = inv_out_q16,
+        out_zp      = out_zp,
+        clamp_min   = clamp_min,
+        clamp_max   = clamp_max,
+        out_dtype   = out_dtype,
+    )
+
+
+def eval_softmax_rows_from_params(
+    x: np.ndarray,
+    exp_mult: int,
+    exp_rshift: int,
+    inv_out_q16: int,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    out_dtype: np.dtype = np.int8,
+) -> np.ndarray:
+    """Evaluate row-wise quantized Softmax strictly from integer epilogue parameters (0 float ops)."""
+    orig_shape = x.shape
+    c_len = int(orig_shape[-1])
+    rows = x.reshape(-1, c_len).astype(np.int32)
+    lut = np.asarray(SOFTMAX_EXP_LUT_Q16, dtype=np.int64)
+
+    r_max = rows.max(axis=1, keepdims=True)
+    diffs = (r_max - rows).astype(np.int64)  # >= 0
+
+    prod = diffs * np.int64(exp_mult)
+    if exp_rshift > 0:
+        idx = (prod + (np.int64(1) << (exp_rshift - 1))) >> exp_rshift
+    else:
+        idx = prod
+    idx = np.clip(idx, 0, 512)
+
+    weights = lut[idx]  # [M, C], each in [0..65536], max element has diff=0 -> 65536 >= 1
+    sum_w = weights.sum(axis=1, keepdims=True)  # >= 65536
+
+    num = weights * np.int64(inv_out_q16)
+    den = sum_w << 16
+    q_scaled = ((num + (den >> 1)) // den) + np.int64(out_zp)
+    q_clamped = np.clip(q_scaled, int(clamp_min), int(clamp_max)).astype(out_dtype)
+    return q_clamped.reshape(orig_shape)
+
+
+# Deterministic 0-Float Integer LayerNorm & RMSNorm Evaluators -------------------------------------
+
+def isqrt_u64(val: int) -> int:
+    """Exact floor integer square-root for unsigned 64-bit integers (`floor(sqrt(val))`)."""
+    v = int(val)
+    if v <= 0:
+        return 0
+    return math.isqrt(v)
+
+
+def _sdiv_round_half_away(num: np.ndarray, den: int) -> np.ndarray:
+    """Exact signed symmetric round-half-away-from-zero integer division by positive `den`."""
+    n = np.asarray(num, dtype=np.int64)
+    d = np.int64(den)
+    half = np.int64(den // 2)
+    return np.where(n >= 0, (n + half) // d, -(((-n) + half) // d))
+
+
+def compute_norm_epilogue_params(
+    in_scale: float,
+    out_scale: float,
+    eps: float = 1e-5,
+    gamma: np.ndarray | float | None = None,
+    beta: np.ndarray | float | None = None,
+    num_channels: int = 1,
+) -> tuple[int, np.ndarray, np.ndarray]:
+    """Quantize `(eps, gamma, beta)` into deterministic Q16 integer parameters `(eps_q16, gamma_q16, beta_q16)`."""
+    if in_scale <= 0.0 or out_scale <= 0.0:
+        raise ValueError(f"Norm scales must be positive, got in_scale={in_scale}, out_scale={out_scale}.")
+    if num_channels <= 0:
+        raise ValueError(f"num_channels must be >= 1, got {num_channels}.")
+
+    raw_eps_q16 = int(math.floor((max(0.0, float(eps)) / (float(in_scale) ** 2)) * 65536.0 + 0.5))
+    eps_q16 = min(0x7FFFFFFF, max(1, raw_eps_q16))
+
+    if gamma is None:
+        g_vec = np.ones((num_channels,), dtype=np.float64)
+    else:
+        g_vec = np.broadcast_to(np.asarray(gamma, dtype=np.float64).reshape(-1), (num_channels,))
+
+    if beta is None:
+        b_vec = np.zeros((num_channels,), dtype=np.float64)
+    else:
+        b_vec = np.broadcast_to(np.asarray(beta, dtype=np.float64).reshape(-1), (num_channels,))
+
+    gamma_q16 = np.clip(
+        np.floor((g_vec / float(out_scale)) * 65536.0 + 0.5),
+        -2147483648,
+        2147483647,
+    ).astype(np.int32)
+    beta_q16 = np.clip(
+        np.floor((b_vec / float(out_scale)) * 65536.0 + 0.5),
+        -2147483648,
+        2147483647,
+    ).astype(np.int32)
+    return eps_q16, gamma_q16, beta_q16
+
+
+def _eval_norm_rows_common(
+    x: np.ndarray,
+    in_zp: int,
+    eps_q16: int,
+    gamma_q16: np.ndarray | int,
+    beta_q16: np.ndarray | int | None,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    out_dtype: np.dtype,
+    subtract_mean: bool,
+) -> np.ndarray:
+    """Shared 0-float deterministic integer evaluator for `LAYERNORM` (`subtract_mean=True`) & `RMSNORM`."""
+    orig_shape = x.shape
+    c_len = int(orig_shape[-1])
+    if c_len <= 0:
+        raise ValueError(f"Normalization channel dimension must be >= 1, got shape {orig_shape}.")
+
+    rows = x.reshape(-1, c_len).astype(np.int64)
+    d = rows - np.int64(int(in_zp))
+
+    if subtract_mean:
+        sum_d = d.sum(axis=1, keepdims=True)
+        mean_q8 = _sdiv_round_half_away(sum_d << 8, c_len)
+    else:
+        mean_q8 = np.zeros((rows.shape[0], 1), dtype=np.int64)
+
+    diff_q8 = (d << 8) - mean_q8
+    sq_q16 = diff_q8 * diff_q8
+    sum_sq = sq_q16.sum(axis=1)
+
+    eff_eps = max(1, int(eps_q16) & 0xFFFFFFFF)
+    var_q16 = ((sum_sq + (c_len // 2)) // c_len) + np.int64(eff_eps)
+    std_q16 = np.array([max(1, math.isqrt(int(v) << 16)) for v in var_q16], dtype=np.int64)
+    inv_std_q20 = (((np.int64(1) << 36) + (std_q16 >> 1)) // std_q16)[:, None]
+
+    prod_norm = diff_q8 * inv_std_q20
+    norm_q16 = (prod_norm + np.int64(1 << 11)) >> 12
+
+    g_q16 = np.broadcast_to(np.asarray(gamma_q16, dtype=np.int64).reshape(-1), (c_len,))[None, :]
+    if beta_q16 is None:
+        b_q16 = np.zeros((1, c_len), dtype=np.int64)
+    else:
+        b_q16 = np.broadcast_to(np.asarray(beta_q16, dtype=np.int64).reshape(-1), (c_len,))[None, :]
+
+    acc_q32 = norm_q16 * g_q16 + (b_q16 << 16)
+    q_scaled = ((acc_q32 + (np.int64(1) << 31)) >> 32) + np.int64(int(out_zp))
+    q_clamped = np.clip(q_scaled, int(clamp_min), int(clamp_max)).astype(out_dtype)
+    return q_clamped.reshape(orig_shape)
+
+
+def eval_layernorm_rows_from_params(
+    x: np.ndarray,
+    in_zp: int,
+    eps_q16: int,
+    gamma_q16: np.ndarray | int,
+    beta_q16: np.ndarray | int,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    out_dtype: np.dtype = np.int8,
+) -> np.ndarray:
+    """Evaluate row-wise quantized LayerNorm strictly from integer parameters (0 float ops)."""
+    return _eval_norm_rows_common(
+        x             = x,
+        in_zp         = in_zp,
+        eps_q16       = eps_q16,
+        gamma_q16     = gamma_q16,
+        beta_q16      = beta_q16,
+        out_zp        = out_zp,
+        clamp_min     = clamp_min,
+        clamp_max     = clamp_max,
+        out_dtype     = out_dtype,
+        subtract_mean = True,
+    )
+
+
+def eval_rmsnorm_rows_from_params(
+    x: np.ndarray,
+    in_zp: int,
+    eps_q16: int,
+    gamma_q16: np.ndarray | int,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    out_dtype: np.dtype = np.int8,
+    beta_q16: np.ndarray | int | None = None,
+) -> np.ndarray:
+    """Evaluate row-wise quantized RMSNorm strictly from integer parameters (0 float ops)."""
+    return _eval_norm_rows_common(
+        x             = x,
+        in_zp         = in_zp,
+        eps_q16       = eps_q16,
+        gamma_q16     = gamma_q16,
+        beta_q16      = beta_q16,
+        out_zp        = out_zp,
+        clamp_min     = clamp_min,
+        clamp_max     = clamp_max,
+        out_dtype     = out_dtype,
+        subtract_mean = False,
+    )
+
+
+def compute_layernorm_quantized(
+    x: np.ndarray,
+    in_scale: float,
+    in_zp: int,
+    out_scale: float,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    eps: float = 1e-5,
+    gamma: np.ndarray | float | None = None,
+    beta: np.ndarray | float | None = None,
+    out_dtype: np.dtype = np.int8,
+) -> np.ndarray:
+    """Quantize `(eps, gamma, beta)` and evaluate bit-exact integer LayerNorm over the last axis."""
+    eps_q16, gamma_q16, beta_q16 = compute_norm_epilogue_params(
+        in_scale     = in_scale,
+        out_scale    = out_scale,
+        eps          = eps,
+        gamma        = gamma,
+        beta         = beta,
+        num_channels = int(x.shape[-1]),
+    )
+    return eval_layernorm_rows_from_params(
+        x         = x,
+        in_zp     = in_zp,
+        eps_q16   = eps_q16,
+        gamma_q16 = gamma_q16,
+        beta_q16  = beta_q16,
+        out_zp    = out_zp,
+        clamp_min = clamp_min,
+        clamp_max = clamp_max,
+        out_dtype = out_dtype,
+    )
+
+
+def compute_rmsnorm_quantized(
+    x: np.ndarray,
+    in_scale: float,
+    in_zp: int,
+    out_scale: float,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    eps: float = 1e-5,
+    gamma: np.ndarray | float | None = None,
+    out_dtype: np.dtype = np.int8,
+) -> np.ndarray:
+    """Quantize `(eps, gamma)` and evaluate bit-exact integer RMSNorm over the last axis."""
+    eps_q16, gamma_q16, _ = compute_norm_epilogue_params(
+        in_scale     = in_scale,
+        out_scale    = out_scale,
+        eps          = eps,
+        gamma        = gamma,
+        beta         = None,
+        num_channels = int(x.shape[-1]),
+    )
+    return eval_rmsnorm_rows_from_params(
+        x         = x,
+        in_zp     = in_zp,
+        eps_q16   = eps_q16,
+        gamma_q16 = gamma_q16,
+        out_zp    = out_zp,
+        clamp_min = clamp_min,
+        clamp_max = clamp_max,
+        out_dtype = out_dtype,
+    )
+
+
+def pack_norm_epilogue_records(
+    eps_q16: int,
+    gamma_q16: np.ndarray | int,
+    beta_q16: np.ndarray | int | None = None,
+    per_channel: bool = True,
+    align: int = LITEXNN_ALIGN_BYTES,
+) -> bytes:
+    """Pack `(eps_q16, gamma_q16, beta_q16)` into standard 12-byte `ChannelEpilogue` records.
+
+    Layout at `epi_base`:
+      - `Record[0]`: `ChannelEpilogue(effective_bias=eps_q16_i32, mult=0, rshift=0, w_zp=0)`
+      - `Record[1 .. K]` (`K = len(gamma_q16)` if `per_channel` else `1`):
+        `ChannelEpilogue(effective_bias=beta_q16[c], mult=gamma_q16[c], rshift=0, w_zp=0)`
+    """
+    eps_u32 = max(1, int(eps_q16) & 0xFFFFFFFF)
+    eps_i32 = eps_u32 if eps_u32 < (1 << 31) else (eps_u32 - (1 << 32))
+
+    g_arr = np.asarray(gamma_q16, dtype=np.int32).reshape(-1)
+    if g_arr.size == 0:
+        raise ValueError("gamma_q16 must contain at least 1 element.")
+    k_recs = int(g_arr.size) if per_channel else 1
+
+    if beta_q16 is None:
+        b_arr = np.zeros((k_recs,), dtype=np.int32)
+    else:
+        b_raw = np.asarray(beta_q16, dtype=np.int32).reshape(-1)
+        b_arr = np.broadcast_to(b_raw, (k_recs,))
+
+    chunks = [ChannelEpilogue(effective_bias=int(eps_i32), mult=0, rshift=0, w_zp=0).pack()]
+    for c in range(k_recs):
+        chunks.append(
+            ChannelEpilogue(
+                effective_bias = int(b_arr[c]),
+                mult           = int(g_arr[c]),
+                rshift         = 0,
+                w_zp           = 0,
+            ).pack()
+        )
+    raw = b"".join(chunks)
+    if align > 1:
+        pad = align_up(len(raw), int(align)) - len(raw)
+        if pad > 0:
+            raw = raw + (b"\x00" * pad)
+    return raw
+
+
+# Deterministic 0-Float Low-Bit (`W4A8` INT4/UINT4 & `GROUP_QUANT`) Helpers ------------------------
+
+def is_w4_double_k(cfg: HardwareConfig) -> bool:
+    """Return True when `TileEngine` executes 4-bit weights at `2 * simd_k` K-elements per cycle.
+
+    Standard `TM=16, TN=16, TK=16, SIMD_K=8, LANES_N=8, dma_bus_width=128` has:
+      - `k_steps = 16 // 8 = 2` (even),
+      - `act_chunks_pword = 128 // 64 = 2 >= 2`,
+      - `w_step_bits = 8 * 64 = 512 >= 128`,
+    yielding `double_k == True` (`8 lanes x 16 K/cycle = 128 MAC/cycle`, `32` cycles per K-tile).
+    """
+    k_steps = cfg.tile_k // cfg.simd_k
+    act_chunks_pword = cfg.dma_bus_width // (cfg.simd_k * 8)
+    w_step_bits = cfg.lanes_n * cfg.simd_k * 8
+    return ((k_steps % 2) == 0) and (act_chunks_pword >= 2) and (w_step_bits >= cfg.dma_bus_width)
+
+
+def pack_int4_nibbles(vals: np.ndarray, is_uint4: bool = False) -> np.ndarray:
+    """Pack an integer array `[..., K]` of `INT4` (`[-8..7]`) or `UINT4` (`[0..15]`) into `uint8` bytes.
+
+    Follows standard ONNX 4-bit nibble order:
+      - `byte & 0x0F`        = even element index `2 * i`
+      - `(byte >> 4) & 0x0F` = odd element index `2 * i + 1`
+    If `K` is odd, the trailing high nibble of the last byte is padded with `0` (`0x08` if `is_uint4` is
+    NOT shifted here — raw nibble `0` is written to match ONNX `TensorProto.INT4`/`UINT4` raw packing).
+    """
+    arr = np.asarray(vals)
+    if arr.ndim == 0:
+        arr = arr.reshape(1)
+    if is_uint4:
+        if np.any((arr < 0) | (arr > 15)):
+            raise ValueError(f"UINT4 values must be in [0..15], got range [{arr.min()}, {arr.max()}].")
+    else:
+        if np.any((arr < -8) | (arr > 7)):
+            raise ValueError(f"INT4 values must be in [-8..7], got range [{arr.min()}, {arr.max()}].")
+
+    nibs = (arr.astype(np.int16) & 0x0F).astype(np.uint8)
+    last_k = nibs.shape[-1]
+    if (last_k % 2) != 0:
+        pad_shape = (*nibs.shape[:-1], 1)
+        nibs = np.concatenate([nibs, np.zeros(pad_shape, dtype=np.uint8)], axis=-1)
+
+    even = nibs[..., 0::2]
+    odd  = nibs[..., 1::2]
+    return np.ascontiguousarray((even | (odd << 4)).astype(np.uint8))
+
+
+def unpack_int4_nibbles(
+    packed_u8: np.ndarray | bytes | memoryview,
+    count: int | None = None,
+    is_uint4: bool = False,
+) -> np.ndarray:
+    """Unpack 2-per-byte `INT4` (`int8` in `[-8..7]`) or `UINT4` (`uint8` in `[0..15]`) nibbles."""
+    if isinstance(packed_u8, (bytes, bytearray, memoryview)):
+        raw = np.frombuffer(packed_u8, dtype=np.uint8)
+    else:
+        raw = np.asarray(packed_u8, dtype=np.uint8)
+
+    lo = raw & 0x0F
+    hi = (raw >> 4) & 0x0F
+    interleaved = np.empty((*raw.shape[:-1], raw.shape[-1] * 2), dtype=np.uint8)
+    interleaved[..., 0::2] = lo
+    interleaved[..., 1::2] = hi
+    if count is not None:
+        interleaved = interleaved[..., :int(count)]
+
+    if is_uint4:
+        return np.ascontiguousarray(interleaved)
+    signed = np.where(interleaved >= 8, interleaved.astype(np.int16) - 16, interleaved.astype(np.int16))
+    return np.ascontiguousarray(signed.astype(np.int8))
+
+
+def pack_group_quant_header(
+    g_mult_tn: np.ndarray,
+    g_wzp_tn: np.ndarray | int = 0,
+    dma_bytes: int = 16,
+) -> bytes:
+    """Pack one N-tile group header (`TN` x `uint16`: `[9:0]=g_mult_u10`, `[15:10]=g_wzp_s6`)."""
+    gm = np.asarray(g_mult_tn, dtype=np.int32).reshape(-1)
+    tn = int(gm.size)
+    gz = np.broadcast_to(np.asarray(g_wzp_tn, dtype=np.int32).reshape(-1), (tn,))
+    if np.any((gm < 0) | (gm > LOWBIT_GROUP_MAX_MULT)):
+        raise ValueError(
+            f"Group multiplier g_mult must be in [0..{LOWBIT_GROUP_MAX_MULT}], "
+            f"got [{gm.min()}, {gm.max()}]."
+        )
+    if np.any((gz < -32) | (gz > 31)):
+        raise ValueError(f"Group shifted w_zp must be in [-32..31], got [{gz.min()}, {gz.max()}].")
+
+    words = ((gm & 0x03FF) | ((gz & 0x3F) << 10)).astype("<u2")
+    raw = words.tobytes()
+    hdr_bytes = align_up(len(raw), max(1, int(dma_bytes)))
+    if hdr_bytes > len(raw):
+        raw = raw + (b"\x00" * (hdr_bytes - len(raw)))
+    return raw
+
+
+def unpack_group_quant_header(
+    buf: bytes | bytearray | memoryview,
+    tile_n: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Unpack `(g_mult_u16[tile_n], g_wzp_i8[tile_n])` from a packed N-tile group header."""
+    need = int(tile_n) * LOWBIT_GROUP_ENTRY_BYTES
+    if len(buf) < need:
+        raise ValueError(f"Buffer too short for group header ({len(buf)} < {need}).")
+    words = np.frombuffer(memoryview(buf)[:need], dtype="<u2")
+    g_mult = (words & 0x03FF).astype(np.uint16)
+    raw6 = ((words >> 10) & 0x3F).astype(np.int16)
+    g_wzp = np.where(raw6 >= 32, raw6 - 64, raw6).astype(np.int8)
+    return g_mult, g_wzp
+
+
+def w4_ntile_weight_bytes(
+    k_padded: int,
+    cfg: HardwareConfig,
+    group_size: int = 0,
+) -> int:
+    """Return exact packed byte size of one `TN`-channel weight N-tile across `k_padded` K-elements."""
+    tn = int(cfg.tile_n)
+    tk = int(cfg.tile_k)
+    dma_bytes = int(cfg.dma_bus_width) // 8
+    if k_padded <= 0 or (k_padded % tk) != 0:
+        raise ValueError(f"k_padded ({k_padded}) must be a positive multiple of tile_k ({tk}).")
+    num_kt = int(k_padded) // tk
+    ktile_w4_bytes = (tn * tk) // 2
+    if group_size <= 0:
+        return num_kt * ktile_w4_bytes
+    if group_size not in LOWBIT_GROUP_SIZES or (group_size % tk) != 0:
+        raise ValueError(
+            f"group_size ({group_size}) must be in {LOWBIT_GROUP_SIZES} and a multiple of tile_k ({tk})."
+        )
+    num_groups = (int(k_padded) + int(group_size) - 1) // int(group_size)
+    grp_hdr_bytes = align_up(LOWBIT_GROUP_ENTRY_BYTES * tn, dma_bytes)
+    return num_groups * grp_hdr_bytes + num_kt * ktile_w4_bytes
+
+
+def pack_w4_ktile_bytes(w_nibbles_tn_tk: np.ndarray, cfg: HardwareConfig) -> bytes:
+    """Pack raw 4-bit nibbles (`0..15`) of shape `(tile_n, tile_k)` into one K-tile DMA payload."""
+    tn = int(cfg.tile_n)
+    tk = int(cfg.tile_k)
+    sk = int(cfg.simd_k)
+    ln = int(cfg.lanes_n)
+    arr = (np.asarray(w_nibbles_tn_tk, dtype=np.int16) & 0x0F).astype(np.uint8)
+    if arr.shape != (tn, tk):
+        raise ValueError(f"Expected `(tile_n={tn}, tile_k={tk})` nibble tile, got {arr.shape}.")
+
+    k_steps = tk // sk
+    n_groups = tn // ln
+    if is_w4_double_k(cfg):
+        ks_pairs = k_steps // 2
+        # Layout: `(ks_pair, ng, lane, half_lo_hi, s)` -> 8 bytes (16 nibbles) per lane per `(ks_pair, ng)`.
+        ordered = arr.reshape(n_groups, ln, ks_pairs, 2, sk).transpose(2, 0, 1, 3, 4)
+    else:
+        # 1x-K fallback layout: `(ks, ng, lane, s)`.
+        ordered = arr.reshape(n_groups, ln, k_steps, sk).transpose(2, 0, 1, 3)
+
+    flat = np.ascontiguousarray(ordered).reshape(-1, 2)
+    packed = (flat[:, 0] | (flat[:, 1] << 4)).astype(np.uint8)
+    return packed.tobytes()
+
+
+def unpack_w4_ktile_bytes(
+    buf: bytes | bytearray | memoryview,
+    cfg: HardwareConfig,
+    is_uint4: bool = False,
+) -> np.ndarray:
+    """Inverse of `pack_w4_ktile_bytes`: returns `(tile_n, tile_k)` (`uint8` if `is_uint4` else `int8`)."""
+    tn = int(cfg.tile_n)
+    tk = int(cfg.tile_k)
+    sk = int(cfg.simd_k)
+    ln = int(cfg.lanes_n)
+    need = (tn * tk) // 2
+    if len(buf) < need:
+        raise ValueError(f"Buffer too short for W4 K-tile ({len(buf)} < {need}).")
+
+    nibs = unpack_int4_nibbles(memoryview(buf)[:need], count=tn * tk, is_uint4=True)
+    k_steps = tk // sk
+    n_groups = tn // ln
+    if is_w4_double_k(cfg):
+        ks_pairs = k_steps // 2
+        grid = nibs.reshape(ks_pairs, n_groups, ln, 2, sk).transpose(1, 2, 0, 3, 4).reshape(tn, tk)
+    else:
+        grid = nibs.reshape(k_steps, n_groups, ln, sk).transpose(1, 2, 0, 3).reshape(tn, tk)
+
+    if is_uint4:
+        return np.ascontiguousarray(grid.astype(np.uint8))
+    signed = np.where(grid >= 8, grid.astype(np.int16) - 16, grid.astype(np.int16))
+    return np.ascontiguousarray(signed.astype(np.int8))
+
+
+def pack_weights_w4_to_tiles(
+    weights_nk: np.ndarray,
+    cfg: HardwareConfig,
+    is_uint4: bool = False,
+    w_zp_raw: np.ndarray | int | None = None,
+    group_size: int = 0,
+    g_mult_ng: np.ndarray | None = None,
+    g_wzp_ng: np.ndarray | int | None = None,
+) -> tuple[bytes, int, int]:
+    """Pad `[N, K]` 4-bit weights (`INT4` `[-8..7]` or `UINT4` `[0..15]`) and pack for `TileEngine`.
+
+    When `group_size > 0` (`LayerFlags.GROUP_QUANT`), interleaves an aligned `2 * TN`-byte
+    `GroupHeader` (`[9:0]=g_mult_u10`, `[15:10]=g_wzp_s6`) immediately ahead of the K-tiles
+    of each group within every `TN`-channel output tile `nt`.
+    """
+    w_arr = np.asarray(weights_nk)
+    if w_arr.ndim != 2:
+        raise ValueError(f"Expected 2D `[N, K]` weights, got shape {w_arr.shape}.")
+    if is_uint4:
+        if np.any((w_arr < 0) | (w_arr > 15)):
+            raise ValueError(f"UINT4 weights out of [0..15]: [{w_arr.min()}, {w_arr.max()}].")
+    else:
+        if np.any((w_arr < -8) | (w_arr > 7)):
+            raise ValueError(f"INT4 weights out of [-8..7]: [{w_arr.min()}, {w_arr.max()}].")
+
+    tn = int(cfg.tile_n)
+    tk = int(cfg.tile_k)
+    dma_bytes = int(cfg.dma_bus_width) // 8
+    n_orig, k_orig = int(w_arr.shape[0]), int(w_arr.shape[1])
+    n_padded = align_up(max(1, n_orig), tn)
+    k_padded = align_up(max(1, k_orig), tk)
+
+    neutral_nib = 0x08 if is_uint4 else 0x00
+    w_pad_nib = np.full((n_padded, k_padded), neutral_nib, dtype=np.uint8)
+    w_pad_nib[:n_orig, :k_orig] = (w_arr.astype(np.int16) & 0x0F).astype(np.uint8)
+
+    if group_size > 0:
+        if group_size not in LOWBIT_GROUP_SIZES or (group_size % tk) != 0:
+            raise ValueError(
+                f"Unsupported group_size={group_size}; expected one of {LOWBIT_GROUP_SIZES} (multiple of {tk})."
+            )
+        if g_mult_ng is None:
+            raise ValueError("g_mult_ng is required when group_size > 0.")
+        num_k_groups = (k_padded + group_size - 1) // group_size
+        gm_raw = np.asarray(g_mult_ng, dtype=np.uint16)
+        if gm_raw.ndim != 2 or gm_raw.shape[0] < n_orig or gm_raw.shape[1] < num_k_groups:
+            raise ValueError(
+                f"g_mult_ng shape {gm_raw.shape} too small for (n_orig={n_orig}, num_groups={num_k_groups})."
+            )
+        gm_pad = np.zeros((n_padded, num_k_groups), dtype=np.uint16)
+        gm_pad[:n_orig, :] = gm_raw[:n_orig, :num_k_groups]
+
+        gz_pad = np.zeros((n_padded, num_k_groups), dtype=np.int8)
+        if g_wzp_ng is not None:
+            gz_raw = np.broadcast_to(np.asarray(g_wzp_ng, dtype=np.int8), gm_raw.shape)
+            gz_pad[:n_orig, :] = gz_raw[:n_orig, :num_k_groups]
+
+        # Pad `[0:n_orig, k_orig:k_padded]` with each channel's group raw ZP so `w_s4 - g_wzp == 0`.
+        if k_padded > k_orig and n_orig > 0:
+            for k_col in range(k_orig, k_padded):
+                g_idx = k_col // group_size
+                raw_zp = (gz_pad[:n_orig, g_idx].astype(np.int16) + 8) if is_uint4 else gz_pad[:n_orig, g_idx].astype(np.int16)
+                w_pad_nib[:n_orig, k_col] = (raw_zp & 0x0F).astype(np.uint8)
+
+        kt_per_grp = group_size // tk
+        num_ktiles = k_padded // tk
+        chunks: list[bytes] = []
+        for nt in range(n_padded // tn):
+            c0, c1 = nt * tn, (nt + 1) * tn
+            for kt in range(num_ktiles):
+                if (kt % kt_per_grp) == 0:
+                    g_idx = kt // kt_per_grp
+                    chunks.append(
+                        pack_group_quant_header(
+                            gm_pad[c0:c1, g_idx],
+                            gz_pad[c0:c1, g_idx],
+                            dma_bytes=dma_bytes,
+                        )
+                    )
+                chunks.append(pack_w4_ktile_bytes(w_pad_nib[c0:c1, kt * tk : (kt + 1) * tk], cfg))
+        return b"".join(chunks), n_padded, k_padded
+
+    # Per-channel / per-tensor `W4A8`: pad `[0:n_orig, k_orig:k_padded]` with channel raw ZP.
+    if w_zp_raw is not None and k_padded > k_orig and n_orig > 0:
+        zp_vec = np.broadcast_to(np.asarray(w_zp_raw, dtype=np.int16).reshape(-1), (n_orig,))
+        w_pad_nib[:n_orig, k_orig:] = (zp_vec[:, None] & 0x0F).astype(np.uint8)
+
+    chunks = []
+    for nt in range(n_padded // tn):
+        c0, c1 = nt * tn, (nt + 1) * tn
+        for kt in range(k_padded // tk):
+            chunks.append(pack_w4_ktile_bytes(w_pad_nib[c0:c1, kt * tk : (kt + 1) * tk], cfg))
+    return b"".join(chunks), n_padded, k_padded
+
+
+def unpack_weights_w4_from_tiles(
+    w_packed_bytes: bytes | bytearray | memoryview,
+    n_padded: int,
+    k_padded: int,
+    cfg: HardwareConfig,
+    is_uint4: bool = False,
+    group_size: int = 0,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Unpack `[n_padded, k_padded]` 4-bit weights (plus `(g_mult, g_wzp)` when `group_size > 0`)."""
+    tn = int(cfg.tile_n)
+    tk = int(cfg.tile_k)
+    dma_bytes = int(cfg.dma_bus_width) // 8
+    nt_count = int(n_padded) // tn
+    num_ktiles = int(k_padded) // tk
+    ktile_bytes = (tn * tk) // 2
+    mv = memoryview(w_packed_bytes)
+
+    out_dt = np.uint8 if is_uint4 else np.int8
+    w_out = np.zeros((n_padded, k_padded), dtype=out_dt)
+
+    if group_size > 0:
+        kt_per_grp = int(group_size) // tk
+        num_k_groups = (int(k_padded) + int(group_size) - 1) // int(group_size)
+        grp_hdr_bytes = align_up(LOWBIT_GROUP_ENTRY_BYTES * tn, dma_bytes)
+        gm_out = np.zeros((n_padded, num_k_groups), dtype=np.uint16)
+        gz_out = np.zeros((n_padded, num_k_groups), dtype=np.int8)
+        cursor = 0
+        for nt in range(nt_count):
+            c0, c1 = nt * tn, (nt + 1) * tn
+            for kt in range(num_ktiles):
+                if (kt % kt_per_grp) == 0:
+                    g_idx = kt // kt_per_grp
+                    gm_t, gz_t = unpack_group_quant_header(mv[cursor : cursor + grp_hdr_bytes], tn)
+                    gm_out[c0:c1, g_idx] = gm_t
+                    gz_out[c0:c1, g_idx] = gz_t
+                    cursor += grp_hdr_bytes
+                w_out[c0:c1, kt * tk : (kt + 1) * tk] = unpack_w4_ktile_bytes(
+                    mv[cursor : cursor + ktile_bytes], cfg, is_uint4=is_uint4
+                )
+                cursor += ktile_bytes
+        return w_out, gm_out, gz_out
+
+    cursor = 0
+    for nt in range(nt_count):
+        c0, c1 = nt * tn, (nt + 1) * tn
+        for kt in range(num_ktiles):
+            w_out[c0:c1, kt * tk : (kt + 1) * tk] = unpack_w4_ktile_bytes(
+                mv[cursor : cursor + ktile_bytes], cfg, is_uint4=is_uint4
+            )
+            cursor += ktile_bytes
+    return w_out, None, None
+
+
+def pack_spatial_im2col_weights_w4_to_tiles(
+    weights_nhwc_w4: np.ndarray,
+    kh: int,
+    kw: int,
+    c_in_g: int,
+    cfg: HardwareConfig,
+    is_uint4: bool = False,
+    w_zp_raw: np.ndarray | int | None = None,
+    group_size: int = 0,
+    g_mult_ng: np.ndarray | None = None,
+    g_wzp_ng: np.ndarray | int | None = None,
+) -> tuple[bytes, int, int]:
+    """Pack `[n_orig, kh * kw * c_in_g]` 4-bit Conv weights into `(kh, kw, align_up(c_in_g, TK))` K-tiles."""
+    w_arr = np.asarray(weights_nhwc_w4)
+    n_orig = int(w_arr.shape[0])
+    tk = int(cfg.tile_k)
+    c_k_pad = align_up(int(c_in_g), tk)
+    w_4d = w_arr.reshape(n_orig, int(kh), int(kw), int(c_in_g))
+
+    neutral_val = 8 if is_uint4 else 0
+    w_pad_4d = np.full((n_orig, int(kh), int(kw), c_k_pad), neutral_val, dtype=w_arr.dtype)
+    if c_k_pad > c_in_g and n_orig > 0:
+        if group_size > 0 and g_wzp_ng is not None:
+            gz_arr = np.asarray(g_wzp_ng, dtype=np.int16)
+            for t_h in range(int(kh)):
+                for t_w in range(int(kw)):
+                    tap = t_h * int(kw) + t_w
+                    for c_col in range(int(c_in_g), c_k_pad):
+                        k_lin = tap * c_k_pad + c_col
+                        g_idx = min(k_lin // int(group_size), gz_arr.shape[1] - 1)
+                        rz = (gz_arr[:n_orig, g_idx] + 8) if is_uint4 else gz_arr[:n_orig, g_idx]
+                        w_pad_4d[:, t_h, t_w, c_col] = rz.astype(w_arr.dtype)
+        elif w_zp_raw is not None:
+            zp_col = np.broadcast_to(np.asarray(w_zp_raw, dtype=w_arr.dtype).reshape(-1), (n_orig,))
+            w_pad_4d[:, :, :, int(c_in_g):] = zp_col[:, None, None, None]
+    w_pad_4d[:, :, :, :int(c_in_g)] = w_4d
+
+    return pack_weights_w4_to_tiles(
+        w_pad_4d.reshape(n_orig, int(kh) * int(kw) * c_k_pad),
+        cfg        = cfg,
+        is_uint4   = is_uint4,
+        w_zp_raw   = w_zp_raw,
+        group_size = group_size,
+        g_mult_ng  = g_mult_ng,
+        g_wzp_ng   = g_wzp_ng,
+    )
+
+
+def compute_w4_per_channel_params(
+    weights_nk: np.ndarray,
+    in_scale: float,
+    in_zp: int,
+    in_dtype: DType,
+    w_scales: np.ndarray | float,
+    out_scale: float,
+    w_zp_raw: np.ndarray | int | None = None,
+    bias_fp32: np.ndarray | None = None,
+    is_uint4: bool = False,
+    n_padded: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Quantize per-channel (or per-tensor) `W4A8` `(eff_bias_i32, mult_i32, rshift_u8, wzp_s8)`."""
+    w_arr = np.asarray(weights_nk, dtype=np.int32)
+    n_orig, _ = w_arr.shape
+    n_pad = int(n_padded) if n_padded is not None else n_orig
+
+    if is_uint4:
+        w_s4 = w_arr - 8
+        default_zp = 8
+    else:
+        w_s4 = w_arr
+        default_zp = 0
+
+    if w_zp_raw is None:
+        zp_raw_vec = np.full((n_orig,), default_zp, dtype=np.int32)
+    else:
+        zp_raw_vec = np.broadcast_to(np.asarray(w_zp_raw, dtype=np.int32).reshape(-1), (n_orig,))
+    wzp_shifted = (zp_raw_vec - 8) if is_uint4 else zp_raw_vec
+
+    ws_vec = np.broadcast_to(np.asarray(w_scales, dtype=np.float64).reshape(-1), (n_orig,))
+    eff_scales = (float(in_scale) * ws_vec) / float(out_scale)
+    mult_orig, rshift_orig = quantize_multiplier(eff_scales)
+
+    if bias_fp32 is None:
+        b_int = np.zeros((n_orig,), dtype=np.int64)
+    else:
+        b_vec = np.broadcast_to(np.asarray(bias_fp32, dtype=np.float64).reshape(-1), (n_orig,))
+        denom = float(in_scale) * ws_vec
+        b_int = np.where(denom > 0.0, np.floor((b_vec / np.maximum(denom, 1e-30)) + 0.5), 0.0).astype(np.int64)
+
+    zx_prime = (int(in_zp) - 128) if DType(int(in_dtype)) == DType.UINT8 else int(in_zp)
+    w_diff_sum = (w_s4 - wzp_shifted[:, None]).astype(np.int64).sum(axis=1)
+    eff_bias_orig = np.clip(b_int - np.int64(zx_prime) * w_diff_sum, -2147483648, 2147483647).astype(np.int32)
+
+    eff_bias_pad = np.zeros((n_pad,), dtype=np.int32)
+    mult_pad     = np.zeros((n_pad,), dtype=np.int32)
+    rshift_pad   = np.zeros((n_pad,), dtype=np.uint8)
+    wzp_pad      = np.zeros((n_pad,), dtype=np.int8)
+
+    eff_bias_pad[:n_orig] = eff_bias_orig
+    mult_pad[:n_orig]     = mult_orig
+    rshift_pad[:n_orig]   = rshift_orig
+    wzp_pad[:n_orig]      = wzp_shifted.astype(np.int8)
+    return eff_bias_pad, mult_pad, rshift_pad, wzp_pad
+
+
+def compute_group_quant_params(
+    weights_nk: np.ndarray,
+    in_scale: float,
+    in_zp: int,
+    in_dtype: DType,
+    w_scales_ng: np.ndarray,
+    out_scale: float,
+    group_size: int,
+    w_zp_ng: np.ndarray | int | None = None,
+    bias_fp32: np.ndarray | None = None,
+    is_uint4: bool = False,
+    n_padded: int | None = None,
+    k_padded: int | None = None,
+    tile_k: int = 16,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Decompose floating-point group scales `w_scales_ng[N, G]` into deterministic integer parameters.
+
+    Returns
+    -------
+    eff_bias_i32 : np.ndarray `(n_padded,)` int32
+    mult_i32     : np.ndarray `(n_padded,)` int32
+    rshift_u8    : np.ndarray `(n_padded,)` uint8
+    g_mult_u16   : np.ndarray `(n_padded, num_k_groups)` uint16 (`[0 .. 1023]`)
+    g_wzp_s8     : np.ndarray `(n_padded, num_k_groups)` int8 (`[-8 .. 7]` shifted `z'_w`)
+    """
+    if group_size not in LOWBIT_GROUP_SIZES or (group_size % tile_k) != 0:
+        raise ValueError(
+            f"group_size ({group_size}) must be in {LOWBIT_GROUP_SIZES} and a multiple of tile_k ({tile_k})."
+        )
+    w_arr = np.asarray(weights_nk, dtype=np.int32)
+    if w_arr.ndim != 2:
+        raise ValueError(f"Expected 2D `[N, K]` weights, got {w_arr.shape}.")
+    n_orig, k_orig = int(w_arr.shape[0]), int(w_arr.shape[1])
+    n_pad = int(n_padded) if n_padded is not None else n_orig
+    k_pad = int(k_padded) if k_padded is not None else align_up(max(1, k_orig), tile_k)
+    num_orig_groups = (k_orig + group_size - 1) // group_size
+    num_k_groups    = (k_pad  + group_size - 1) // group_size
+
+    ws_raw = np.asarray(w_scales_ng, dtype=np.float64)
+    if ws_raw.ndim == 1:
+        ws_raw = ws_raw[:, None]
+    if ws_raw.shape[0] < n_orig or ws_raw.shape[1] < num_orig_groups:
+        raise ValueError(
+            f"w_scales_ng shape {ws_raw.shape} too small for ({n_orig}, {num_orig_groups})."
+        )
+
+    ws_mat = np.zeros((n_orig, num_k_groups), dtype=np.float64)
+    ws_mat[:, :num_orig_groups] = ws_raw[:n_orig, :num_orig_groups]
+
+    default_zp = 8 if is_uint4 else 0
+    if w_zp_ng is None:
+        zp_raw_mat = np.full((n_orig, num_k_groups), default_zp, dtype=np.int32)
+    else:
+        zp_in = np.asarray(w_zp_ng, dtype=np.int32)
+        if zp_in.ndim == 0:
+            zp_raw_mat = np.full((n_orig, num_k_groups), int(zp_in), dtype=np.int32)
+        elif zp_in.ndim == 1:
+            zp_raw_mat = np.broadcast_to(zp_in[:n_orig, None], (n_orig, num_k_groups)).copy()
+        else:
+            zp_raw_mat = np.full((n_orig, num_k_groups), default_zp, dtype=np.int32)
+            zp_raw_mat[:, :min(num_k_groups, zp_in.shape[1])] = zp_in[:n_orig, :min(num_k_groups, zp_in.shape[1])]
+
+    w_s4 = (w_arr - 8) if is_uint4 else w_arr
+    gz_mat = (zp_raw_mat - 8) if is_uint4 else zp_raw_mat
+
+    # Compute exact `w_diff[n, k] = w_s4[n, k] - gz_mat[n, k // group_size]` (0 on padded K tail).
+    w_diff = np.zeros((n_orig, k_pad), dtype=np.int32)
+    for k_idx in range(k_orig):
+        g_idx = k_idx // group_size
+        w_diff[:, k_idx] = w_s4[:, k_idx] - gz_mat[:, g_idx]
+
+    max_abs_diff = max(8, int(np.max(np.abs(w_diff))) if w_diff.size > 0 else 8)
+    safe_q_limit = max(1, (2147483647 - 65536) // max(1, k_pad * 128 * max_abs_diff))
+    q_max = min(LOWBIT_GROUP_MAX_MULT, safe_q_limit)
+
+    eff_bias_pad = np.zeros((n_pad,), dtype=np.int32)
+    mult_pad     = np.zeros((n_pad,), dtype=np.int32)
+    rshift_pad   = np.zeros((n_pad,), dtype=np.uint8)
+    g_mult_pad   = np.zeros((n_pad, num_k_groups), dtype=np.uint16)
+    g_wzp_pad    = np.zeros((n_pad, num_k_groups), dtype=np.int8)
+    g_wzp_pad[:n_orig, :] = np.clip(gz_mat, -32, 31).astype(np.int8)
+
+    zx_prime = (int(in_zp) - 128) if DType(int(in_dtype)) == DType.UINT8 else int(in_zp)
+    b_vec = (
+        np.zeros((n_orig,), dtype=np.float64)
+        if bias_fp32 is None
+        else np.broadcast_to(np.asarray(bias_fp32, dtype=np.float64).reshape(-1), (n_orig,))
+    )
+
+    for n in range(n_orig):
+        s_max = float(np.max(ws_mat[n])) if num_k_groups > 0 else 0.0
+        if s_max <= 0.0:
+            continue
+        s_unit = s_max / float(q_max)
+        gm_n = np.clip(np.floor((ws_mat[n] / s_unit) + 0.5), 0, LOWBIT_GROUP_MAX_MULT).astype(np.uint16)
+        g_mult_pad[n, :] = gm_n
+
+        m_real = (float(in_scale) * s_unit) / float(out_scale)
+        m_i32, r_u8 = quantize_multiplier(m_real)
+        mult_pad[n]   = np.int32(m_i32)
+        rshift_pad[n] = np.uint8(r_u8)
+
+        b_int = int(math.floor((float(b_vec[n]) / (float(in_scale) * s_unit)) + 0.5))
+        weighted_w_sum = 0
+        for g in range(num_k_groups):
+            k0 = g * group_size
+            k1 = min(k_orig, (g + 1) * group_size)
+            if k1 > k0:
+                weighted_w_sum += int(gm_n[g]) * int(w_diff[n, k0:k1].sum())
+
+        eff_b = b_int - int(zx_prime) * weighted_w_sum
+        eff_bias_pad[n] = np.int32(max(-2147483648, min(2147483647, eff_b)))
+
+    return eff_bias_pad, mult_pad, rshift_pad, g_mult_pad, g_wzp_pad
+
+
+def eval_w4_gemm_from_params(
+    x_mk: np.ndarray,
+    w_nk: np.ndarray,
+    eff_bias_i32: np.ndarray,
+    mult_i32: np.ndarray,
+    rshift_u8: np.ndarray,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    in_dtype: DType = DType.INT8,
+    w_dtype: DType = DType.INT4,
+    out_dtype: DType = DType.INT8,
+    wzp_s8: np.ndarray | int = 0,
+    group_size: int = 0,
+    g_mult_u16: np.ndarray | None = None,
+    g_wzp_s8: np.ndarray | None = None,
+    lut_bytes: bytes | bytearray | memoryview | None = None,
+) -> np.ndarray:
+    """Bit-exact 0-float reference evaluator for `W4A8` (`INT4`/`UINT4`, Per-Channel & `GROUP_QUANT`)."""
+    in_dt  = DType(int(in_dtype))
+    w_dt   = DType(int(w_dtype))
+    out_dt = DType(int(out_dtype))
+
+    x_raw = np.asarray(x_mk).view(np.uint8)
+    x_s8  = ((x_raw ^ 0x80).view(np.int8) if in_dt == DType.UINT8 else x_raw.view(np.int8)).astype(np.int32)
+    m_rows, k_cols = x_s8.shape
+
+    w_arr = np.asarray(w_nk, dtype=np.int32)
+    n_cols = int(w_arr.shape[0])
+    w_s4 = (w_arr - 8) if w_dt == DType.UINT4 else w_arr
+
+    if group_size > 0:
+        if g_mult_u16 is None:
+            raise ValueError("g_mult_u16 is required when group_size > 0.")
+        num_groups = (k_cols + int(group_size) - 1) // int(group_size)
+        gm = np.asarray(g_mult_u16, dtype=np.int32)[:n_cols, :num_groups]
+        gz = (
+            np.zeros((n_cols, num_groups), dtype=np.int32)
+            if g_wzp_s8 is None
+            else np.asarray(g_wzp_s8, dtype=np.int32)[:n_cols, :num_groups]
+        )
+        acc = np.zeros((m_rows, n_cols), dtype=np.int32)
+        for g in range(num_groups):
+            k0 = g * int(group_size)
+            k1 = min(k_cols, (g + 1) * int(group_size))
+            w_diff_g = w_s4[:, k0:k1] - gz[:, g : g + 1]
+            dot_g = x_s8[:, k0:k1] @ w_diff_g.T
+            acc = (acc + (dot_g * gm[:, g][None, :])).astype(np.int32)
+    else:
+        wz = np.broadcast_to(np.asarray(wzp_s8, dtype=np.int32).reshape(-1), (n_cols,))
+        row_sum = x_s8.sum(axis=1, dtype=np.int32)
+        raw_dot = (x_s8 @ w_s4.T).astype(np.int32)
+        acc = (raw_dot - (row_sum[:, None] * wz[None, :])).astype(np.int32)
+
+    out_is_u8 = (out_dt == DType.UINT8)
+    zp_s8  = _to_s8((int(out_zp) & 0xFF) ^ 0x80) if out_is_u8 else _to_s8(int(out_zp))
+    cmin_s = _to_s8(max(0, min(255, int(clamp_min))) ^ 0x80) if out_is_u8 else max(-128, min(127, int(clamp_min)))
+    cmax_s = _to_s8(max(0, min(255, int(clamp_max))) ^ 0x80) if out_is_u8 else max(-128, min(127, int(clamp_max)))
+
+    q_s8 = requantize_int32(
+        acc_i32            = acc,
+        effective_bias_i32 = np.asarray(eff_bias_i32, dtype=np.int32)[:n_cols][None, :],
+        mult_i32           = np.asarray(mult_i32, dtype=np.int32)[:n_cols][None, :],
+        total_rshift_u8    = np.asarray(rshift_u8, dtype=np.uint8)[:n_cols][None, :],
+        zp_out             = zp_s8,
+        clamp_min          = cmin_s,
+        clamp_max          = cmax_s,
+        out_dtype          = np.int8,
+    )
+    pre_u8 = (q_s8.view(np.uint8) ^ 0x80) if out_is_u8 else q_s8.view(np.uint8)
+    if lut_bytes is not None:
+        lut_arr = np.frombuffer(lut_bytes, dtype=np.uint8, count=256)
+        pre_u8 = lut_arr[pre_u8]
+    return pre_u8.astype(np.uint8) if out_is_u8 else pre_u8.view(np.int8)
+
+
+def eval_w4_group_gemm_from_params(
+    x_mk: np.ndarray,
+    w_nk: np.ndarray,
+    eff_bias_i32: np.ndarray,
+    mult_i32: np.ndarray,
+    rshift_u8: np.ndarray,
+    g_mult_u16: np.ndarray,
+    g_wzp_s8: np.ndarray | None,
+    group_size: int,
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    in_dtype: DType = DType.INT8,
+    w_dtype: DType = DType.INT4,
+    out_dtype: DType = DType.INT8,
+    lut_bytes: bytes | bytearray | memoryview | None = None,
+) -> np.ndarray:
+    """Convenience wrapper around `eval_w4_gemm_from_params` for `GROUP_QUANT` (`0` float ops)."""
+    return eval_w4_gemm_from_params(
+        x_mk         = x_mk,
+        w_nk         = w_nk,
+        eff_bias_i32 = eff_bias_i32,
+        mult_i32     = mult_i32,
+        rshift_u8    = rshift_u8,
+        out_zp       = out_zp,
+        clamp_min    = clamp_min,
+        clamp_max    = clamp_max,
+        in_dtype     = in_dtype,
+        w_dtype      = w_dtype,
+        out_dtype    = out_dtype,
+        group_size   = group_size,
+        g_mult_u16   = g_mult_u16,
+        g_wzp_s8     = g_wzp_s8,
+        lut_bytes    = lut_bytes,
+    )

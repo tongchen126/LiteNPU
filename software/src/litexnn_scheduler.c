@@ -334,6 +334,9 @@ static const char *sched_op_name(uint8_t op_type)
     case LITEXNN_OP_NOP:               return "NOP";
     case LITEXNN_OP_GEMM:              return "GEMM";
     case LITEXNN_OP_CONV2D:            return "CONV2D";
+    case LITEXNN_OP_DEPTHWISE_CONV2D:  return "DWCONV2D";
+    case LITEXNN_OP_CONV_TRANSPOSE2D:  return "CONV_T2D";
+    case LITEXNN_OP_BATCHED_MATMUL:    return "BMM";
     case LITEXNN_OP_QUANTIZE_INPUT:    return "QUANT_IN";
     case LITEXNN_OP_DEQUANTIZE_OUTPUT: return "DEQUANT_OUT";
     case LITEXNN_OP_MAXPOOL2D:         return "MAXPOOL2D";
@@ -343,6 +346,15 @@ static const char *sched_op_name(uint8_t op_type)
     case LITEXNN_OP_ELEMWISE_ADD:      return "ADD";
     case LITEXNN_OP_ARGMAX:            return "ARGMAX";
     case LITEXNN_OP_SOFTMAX_FP32:      return "SOFTMAX";
+    case LITEXNN_OP_ELEMWISE_MUL:      return "MUL";
+    case LITEXNN_OP_LUT_ACT:           return "LUT_ACT";
+    case LITEXNN_OP_CONCAT:            return "CONCAT";
+    case LITEXNN_OP_SLICE:             return "SLICE";
+    case LITEXNN_OP_RESIZE_NEAREST:    return "RESIZE_NN";
+    case LITEXNN_OP_PAD:               return "PAD";
+    case LITEXNN_OP_TRANSPOSE_2D:      return "TRANSPOSE";
+    case LITEXNN_OP_LAYERNORM:         return "LAYERNORM";
+    case LITEXNN_OP_RMSNORM:           return "RMSNORM";
     default:                           return "UNKNOWN";
     }
 }
@@ -368,7 +380,15 @@ static void sched_log_layers_prof(const litexnn_scheduler_t *sched)
             if (ly->op_type == (uint8_t)LITEXNN_OP_CONV2D) {
                 uint32_t kh = (uint32_t)((ly->kernel_packed >> 12) & 0x0Fu);
                 uint32_t kw = (uint32_t)((ly->kernel_packed >> 8)  & 0x0Fu);
-                k_log = kh * kw * (uint32_t)ly->in_c;
+                uint32_t gr = (uint32_t)ly->reserved3 | ((uint32_t)ly->reserved4 << 8);
+                if (gr == 0u) {
+                    gr = 1u;
+                }
+                k_log = kh * kw * ((uint32_t)ly->in_c / gr);
+            } else if (ly->op_type == (uint8_t)LITEXNN_OP_DEPTHWISE_CONV2D) {
+                uint32_t kh = (uint32_t)((ly->kernel_packed >> 12) & 0x0Fu);
+                uint32_t kw = (uint32_t)((ly->kernel_packed >> 8)  & 0x0Fu);
+                k_log = kh * kw;
             }
             uint64_t log_macs = (uint64_t)m_log * (uint64_t)n_log * (uint64_t)k_log;
             uint64_t pad_macs = (uint64_t)ly->m_padded * (uint64_t)ly->n_padded * (uint64_t)ly->k_padded;

@@ -82,6 +82,13 @@
 #define LITEXNN_REG_QUANT_CFG_OFF         0x34u
 #define LITEXNN_REG_PERF_CYCLES_OFF       0x38u
 #define LITEXNN_REG_PERF_STALL_CYCLES_OFF 0x3Cu
+#define LITEXNN_REG_FEATURE_MASK_OFF      0x40u
+#define LITEXNN_REG_IN2_BASE_OFF          0x44u
+#define LITEXNN_REG_IN2_STRIDE_OFF        0x48u
+#define LITEXNN_REG_SPATIAL_CFG_OFF       0x4Cu
+#define LITEXNN_REG_WINDOW_CFG_OFF        0x50u
+#define LITEXNN_REG_PAD_ZP_CFG_OFF        0x54u
+#define LITEXNN_REG_TILE_COORD_OFF        0x58u
 
 static litexnn_hal_perf_t g_litex_perf;
 
@@ -141,23 +148,25 @@ int litexnn_hal_read_caps(litexnn_hw_caps_t *caps)
         return LITEXNN_ERR_NULL_PTR;
     }
 
-    uint32_t caps0      = LITEXNN_ENG0_READ(caps0,      LITEXNN_REG_CAPS0_OFF);
-    uint32_t caps1      = LITEXNN_ENG0_READ(caps1,      LITEXNN_REG_CAPS1_OFF);
-    uint32_t dtype_mask = LITEXNN_ENG0_READ(dtype_mask, LITEXNN_REG_DTYPE_MASK_OFF);
+    uint32_t caps0        = LITEXNN_ENG0_READ(caps0,        LITEXNN_REG_CAPS0_OFF);
+    uint32_t caps1        = LITEXNN_ENG0_READ(caps1,        LITEXNN_REG_CAPS1_OFF);
+    uint32_t dtype_mask   = LITEXNN_ENG0_READ(dtype_mask,   LITEXNN_REG_DTYPE_MASK_OFF);
+    uint32_t feature_mask = LITEXNN_ENG0_READ(feature_mask, LITEXNN_REG_FEATURE_MASK_OFF);
 
-    caps->abi_version = (uint8_t)((caps0 >> 24) & 0xFFu);
-    caps->simd_k      = (uint8_t)((caps0 >> 16) & 0xFFu);
-    caps->lanes_n     = (uint8_t)((caps0 >> 8)  & 0xFFu);
-    caps->dma_bytes   = (uint8_t)(caps0         & 0xFFu);
+    caps->abi_version  = (uint8_t)((caps0 >> 24) & 0xFFu);
+    caps->simd_k       = (uint8_t)((caps0 >> 16) & 0xFFu);
+    caps->lanes_n      = (uint8_t)((caps0 >> 8)  & 0xFFu);
+    caps->dma_bytes    = (uint8_t)(caps0         & 0xFFu);
 
-    caps->tile_m      = (uint8_t)((caps1 >> 24) & 0xFFu);
-    caps->tile_n      = (uint8_t)((caps1 >> 16) & 0xFFu);
-    caps->tile_k      = (uint8_t)((caps1 >> 8)  & 0xFFu);
-    caps->num_engines = (uint8_t)(caps1         & 0xFFu);
+    caps->tile_m       = (uint8_t)((caps1 >> 24) & 0xFFu);
+    caps->tile_n       = (uint8_t)((caps1 >> 16) & 0xFFu);
+    caps->tile_k       = (uint8_t)((caps1 >> 8)  & 0xFFu);
+    caps->num_engines  = (uint8_t)(caps1         & 0xFFu);
     if (caps->num_engines == 0u) {
         caps->num_engines = 1u;
     }
-    caps->dtype_mask  = dtype_mask;
+    caps->dtype_mask   = dtype_mask;
+    caps->feature_mask = feature_mask;
     return LITEXNN_OK;
 }
 
@@ -167,25 +176,110 @@ int litexnn_hal_run_tile(
     uint32_t *cycles_out,
     uint32_t *stall_cycles_out)
 {
-    if (desc == NULL || desc->in_base == NULL || desc->weight_base == NULL) {
+    if (desc == NULL) {
         return LITEXNN_ERR_NULL_PTR;
     }
-    if (desc->accum_out != 0u && (desc->epi_base == NULL || desc->out_base == NULL)) {
-        return LITEXNN_ERR_NULL_PTR;
+
+    uint8_t op_mode    = desc->op_mode;
+    uint8_t is_sp_red  = (op_mode == (uint8_t)LITEXNN_HW_OP_DW_CONV ||
+                          op_mode == (uint8_t)LITEXNN_HW_OP_MAXPOOL ||
+                          op_mode == (uint8_t)LITEXNN_HW_OP_AVGPOOL) ? 1u : 0u;
+    uint8_t is_norm_op = (op_mode == (uint8_t)LITEXNN_HW_OP_LAYERNORM ||
+                          op_mode == (uint8_t)LITEXNN_HW_OP_RMSNORM ||
+                          op_mode == (uint8_t)LITEXNN_HW_OP_ROW_SOFTMAX) ? 1u : 0u;
+    uint8_t reuse_lut  = ((is_sp_red == 0u) &&
+                          (desc->spatial_im2col == 0u) &&
+                          ((desc->window_cfg & LITEXNN_WINDOW_REUSE_LUT) != 0u)) ? 1u : 0u;
+
+    if (op_mode == (uint8_t)LITEXNN_HW_OP_GEMM) {
+        if (desc->in_base == NULL || desc->weight_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (desc->accum_out != 0u && (desc->epi_base == NULL || desc->out_base == NULL)) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (desc->accum_out != 0u && desc->fused_lut != 0u && reuse_lut == 0u && desc->lut_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+    } else if (is_sp_red != 0u) {
+        if (desc->in_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (op_mode == (uint8_t)LITEXNN_HW_OP_DW_CONV && desc->weight_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        uint8_t pool_bypass = (op_mode == (uint8_t)LITEXNN_HW_OP_MAXPOOL &&
+                               ((desc->window_cfg & LITEXNN_SPATIAL_AUX_POOL_BYPASS) != 0u)) ? 1u : 0u;
+        if (desc->accum_out != 0u && (desc->out_base == NULL || (pool_bypass == 0u && desc->epi_base == NULL))) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (desc->accum_out != 0u && desc->fused_lut != 0u && desc->lut_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+    } else if (op_mode == (uint8_t)LITEXNN_HW_OP_ELEMWISE_ADD ||
+               op_mode == (uint8_t)LITEXNN_HW_OP_ELEMWISE_MUL) {
+        if (desc->in_base == NULL || desc->in2_base == NULL ||
+            desc->epi_base == NULL || desc->out_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+    } else if (op_mode == (uint8_t)LITEXNN_HW_OP_LUT_ACT) {
+        if (desc->in_base == NULL || desc->out_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (reuse_lut == 0u && desc->lut_base == NULL && desc->epi_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+    } else if (op_mode == (uint8_t)LITEXNN_HW_OP_DMA_2D_OP) {
+        uint8_t submode = (uint8_t)(desc->window_cfg & 0xFFu);
+        if (desc->out_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (submode != (uint8_t)LITEXNN_DMA_OP_FILL_CONST && desc->in_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+    } else if (op_mode == (uint8_t)LITEXNN_HW_OP_TRANSPOSE_2D) {
+        if (desc->in_base == NULL || desc->out_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+    } else if (op_mode == (uint8_t)LITEXNN_HW_OP_BMM_DYN) {
+        if (desc->in_base == NULL || desc->in2_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (desc->accum_out != 0u && (desc->epi_base == NULL || desc->out_base == NULL)) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (desc->accum_out != 0u && desc->fused_lut != 0u && reuse_lut == 0u &&
+            desc->lut_base == NULL && desc->weight_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+    } else if (is_norm_op != 0u) {
+        if (desc->in_base == NULL || desc->epi_base == NULL || desc->out_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
+        if (desc->fused_lut != 0u && reuse_lut == 0u && desc->lut_base == NULL) {
+            return LITEXNN_ERR_NULL_PTR;
+        }
     }
 
     uint32_t in_dma  = 0u;
     uint32_t w_dma   = 0u;
     uint32_t epi_dma = 0u;
     uint32_t out_dma = 0u;
+    uint32_t in2_dma = 0u;
+    uint32_t lut_dma = 0u;
+    int      rc      = LITEXNN_OK;
 
-    int rc = cpu_ptr_to_dma_addr(desc->in_base, &in_dma);
-    if (rc != LITEXNN_OK) {
-        return rc;
+    if (desc->in_base != NULL) {
+        rc = cpu_ptr_to_dma_addr(desc->in_base, &in_dma);
+        if (rc != LITEXNN_OK) {
+            return rc;
+        }
     }
-    rc = cpu_ptr_to_dma_addr(desc->weight_base, &w_dma);
-    if (rc != LITEXNN_OK) {
-        return rc;
+    if (desc->weight_base != NULL) {
+        rc = cpu_ptr_to_dma_addr(desc->weight_base, &w_dma);
+        if (rc != LITEXNN_OK) {
+            return rc;
+        }
     }
     if (desc->epi_base != NULL) {
         rc = cpu_ptr_to_dma_addr(desc->epi_base, &epi_dma);
@@ -199,14 +293,57 @@ int litexnn_hal_run_tile(
             return rc;
         }
     }
+    if (desc->in2_base != NULL) {
+        rc = cpu_ptr_to_dma_addr(desc->in2_base, &in2_dma);
+        if (rc != LITEXNN_OK) {
+            return rc;
+        }
+    } else if (desc->spatial_im2col != 0u || is_sp_red != 0u) {
+        in2_dma = desc->in2_raw_u32;
+    }
+    const void *eff_lut_ptr = (desc->lut_base != NULL)
+        ? desc->lut_base
+        : ((op_mode == (uint8_t)LITEXNN_HW_OP_LUT_ACT) ? desc->epi_base : NULL);
+    if (eff_lut_ptr != NULL) {
+        rc = cpu_ptr_to_dma_addr(eff_lut_ptr, &lut_dma);
+        if (rc != LITEXNN_OK) {
+            return rc;
+        }
+    }
+
+    /*
+     * Match TileEngine `lut_req_addr` (`core/engine.py`):
+     *   - `ELEMWISE_ADD` / `ELEMWISE_MUL`: `in2_stride` CSR carries secondary row stride, and
+     *     fused 256B LUT is fetched from `epi_base + 64`.
+     *   - `BMM_DYN` (`fused_lut == 1`): `in2_stride` CSR carries matrix `B` row stride, and
+     *     `weight_base` CSR carries `lut_dma`.
+     *   - `GEMM` / `DW_CONV` / `MAXPOOL` / `AVGPOOL` / `LAYERNORM` / `RMSNORM` / `ROW_SOFTMAX`
+     *     (`fused_lut == 1`) / `LUT_ACT`: `in2_stride` CSR carries `lut_dma`.
+     */
+    uint32_t in2_stride_csr = desc->in2_stride;
+    if (op_mode == (uint8_t)LITEXNN_HW_OP_BMM_DYN) {
+        if (desc->fused_lut != 0u && eff_lut_ptr != NULL) {
+            w_dma = lut_dma;
+        }
+    } else if ((op_mode == (uint8_t)LITEXNN_HW_OP_LUT_ACT) ||
+               ((op_mode == (uint8_t)LITEXNN_HW_OP_GEMM || is_sp_red != 0u || is_norm_op != 0u) &&
+                desc->fused_lut != 0u)) {
+        in2_stride_csr = lut_dma;
+    }
 
     uint32_t flags_val =
-        ((desc->accum_init  != 0u) ? LITEXNN_FLAG_ACCUM_INIT  : 0u) |
-        ((desc->accum_out   != 0u) ? LITEXNN_FLAG_ACCUM_OUT   : 0u) |
-        ((desc->per_channel != 0u) ? LITEXNN_FLAG_PER_CHANNEL : 0u) |
-        (((uint32_t)desc->in_dtype & 0x0Fu) << 8) |
-        (((uint32_t)desc->w_dtype  & 0x0Fu) << 12) |
-        (((uint32_t)desc->m_valid  & 0xFFu) << 16);
+        ((desc->accum_init     != 0u) ? LITEXNN_FLAG_ACCUM_INIT     : 0u) |
+        ((desc->accum_out      != 0u) ? LITEXNN_FLAG_ACCUM_OUT      : 0u) |
+        ((desc->per_channel    != 0u) ? LITEXNN_FLAG_PER_CHANNEL    : 0u) |
+        (((uint32_t)op_mode           & 0x1Fu) << 3)  |
+        (((uint32_t)desc->in_dtype    & 0x0Fu) << 8)  |
+        (((uint32_t)desc->w_dtype     & 0x0Fu) << 12) |
+        (((uint32_t)desc->m_valid     & 0xFFu) << 16) |
+        (((uint32_t)desc->out_dtype   & 0x0Fu) << 24) |
+        ((desc->fused_lut      != 0u) ? LITEXNN_FLAG_FUSED_LUT      : 0u) |
+        ((desc->asym_w_zp      != 0u) ? LITEXNN_FLAG_ASYM_W_ZP      : 0u) |
+        ((desc->modifier_flag  != 0u) ? LITEXNN_FLAG_MODIFIER       : 0u) |
+        ((desc->spatial_im2col != 0u) ? LITEXNN_FLAG_SPATIAL_IM2COL : 0u);
 
     uint32_t quant_cfg_val =
         ((uint32_t)(uint8_t)desc->out_zp) |
@@ -223,6 +360,12 @@ int litexnn_hal_run_tile(
         LITEXNN_ENG0_WRITE(out_row_stride, LITEXNN_REG_OUT_ROW_STRIDE_OFF, desc->out_row_stride);
         LITEXNN_ENG0_WRITE(k_len,          LITEXNN_REG_K_LEN_OFF,          desc->k_len);
         LITEXNN_ENG0_WRITE(quant_cfg,      LITEXNN_REG_QUANT_CFG_OFF,      quant_cfg_val);
+        LITEXNN_ENG0_WRITE(in2_base,       LITEXNN_REG_IN2_BASE_OFF,       in2_dma);
+        LITEXNN_ENG0_WRITE(in2_stride,     LITEXNN_REG_IN2_STRIDE_OFF,     in2_stride_csr);
+        LITEXNN_ENG0_WRITE(spatial_cfg,    LITEXNN_REG_SPATIAL_CFG_OFF,    desc->spatial_cfg);
+        LITEXNN_ENG0_WRITE(window_cfg,     LITEXNN_REG_WINDOW_CFG_OFF,     desc->window_cfg);
+        LITEXNN_ENG0_WRITE(pad_zp_cfg,     LITEXNN_REG_PAD_ZP_CFG_OFF,     desc->pad_zp_cfg);
+        LITEXNN_ENG0_WRITE(tile_coord,     LITEXNN_REG_TILE_COORD_OFF,     desc->tile_coord);
         LITEXNN_ENG0_WRITE(ctrl,           LITEXNN_REG_CTRL_OFF,           LITEXNN_CTRL_START);
     } else {
         engine_csr_write(engine_id, LITEXNN_REG_FLAGS_OFF,          flags_val);
@@ -234,6 +377,12 @@ int litexnn_hal_run_tile(
         engine_csr_write(engine_id, LITEXNN_REG_OUT_ROW_STRIDE_OFF, desc->out_row_stride);
         engine_csr_write(engine_id, LITEXNN_REG_K_LEN_OFF,          desc->k_len);
         engine_csr_write(engine_id, LITEXNN_REG_QUANT_CFG_OFF,      quant_cfg_val);
+        engine_csr_write(engine_id, LITEXNN_REG_IN2_BASE_OFF,       in2_dma);
+        engine_csr_write(engine_id, LITEXNN_REG_IN2_STRIDE_OFF,     in2_stride_csr);
+        engine_csr_write(engine_id, LITEXNN_REG_SPATIAL_CFG_OFF,    desc->spatial_cfg);
+        engine_csr_write(engine_id, LITEXNN_REG_WINDOW_CFG_OFF,     desc->window_cfg);
+        engine_csr_write(engine_id, LITEXNN_REG_PAD_ZP_CFG_OFF,     desc->pad_zp_cfg);
+        engine_csr_write(engine_id, LITEXNN_REG_TILE_COORD_OFF,     desc->tile_coord);
         engine_csr_write(engine_id, LITEXNN_REG_CTRL_OFF,           LITEXNN_CTRL_START);
     }
 

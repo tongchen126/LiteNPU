@@ -52,6 +52,8 @@ class RequantEpilogue(LiteXModule):
         self.zp_out    = Signal((16, True))
         self.clamp_min = Signal((16, True), reset=-128)
         self.clamp_max = Signal((16, True), reset=127)
+        # Optional 2-beat pair-addition mode (`ELEMWISE_ADD`: sums two consecutive Stage-3 outputs before Stage-4 clamp).
+        self.pair_add  = Signal(reset=0)
 
         # # #
 
@@ -61,6 +63,11 @@ class RequantEpilogue(LiteXModule):
         s2_valid = Signal()
         s3_valid = Signal()
         s4_valid = Signal()
+
+        s0_second = Signal()
+        s1_second = Signal(reset_less=True)
+        s2_second = Signal(reset_less=True)
+        s3_second = Signal(reset_less=True)
 
         s1_last  = Signal(reset_less=True)
         s2_last  = Signal(reset_less=True)
@@ -97,59 +104,123 @@ class RequantEpilogue(LiteXModule):
         s1_rshift     = Signal(8,          reset_less=True)
 
         # Stage 2: Registered 64-bit signed fixed-point product (maps to 7-Series DSP48E1) ---------
-        prod_c64  = Signal((64, True))
-        s1_acc64  = Signal((64, True))
-        s1_mult64 = Signal((64, True))
+        prod_c65 = Signal((65, True))
+        prod_c64 = Signal((64, True))
 
         self.comb += [
-            s1_acc64.eq(Cat(s1_acc_biased, Replicate(s1_acc_biased[32], 31))),
-            s1_mult64.eq(Cat(s1_mult, Replicate(s1_mult[31], 32))),
-            prod_c64.eq(s1_acc64 * s1_mult64),
+            prod_c65.eq(s1_acc_biased * s1_mult),
+            prod_c64.eq(prod_c65[0:64]),
         ]
 
         s2_prod   = Signal((64, True), reset_less=True)
         s2_rshift = Signal(8,          reset_less=True)
 
-        # Stage 3: Round-half-up offset + exact 64-bit signed arithmetic right shift ---------------
+        # Stage 3: 3-stage radix-4 (LUT6-native) round-half-up + 64-bit arithmetic right shift ----
+        rsh_in_range = Signal()
+        rsh_m1_6     = Signal(6)
+        rnd_r4_0     = Signal(4)
+        rnd_r4_1     = Signal(16)
+        rnd_r4_2     = Signal(64)
         round_offset = Signal((64, True))
-        round_cases  = {0: round_offset.eq(Constant(0, (64, True)))}
-        for k in range(1, 64):
-            round_cases[k] = round_offset.eq(Constant(1 << (k - 1), (64, True)))
-        round_cases["default"] = round_offset.eq(Constant(0, (64, True)))
-        self.comb += Case(s2_rshift, round_cases)
+
+        self.comb += [
+            rsh_in_range.eq((s2_rshift != 0) & (s2_rshift < 64)),
+            rsh_m1_6.eq((s2_rshift - 1)[0:6]),
+            Case(rsh_m1_6[0:2], {
+                0: rnd_r4_0.eq(Constant(0x1, 4)),
+                1: rnd_r4_0.eq(Constant(0x2, 4)),
+                2: rnd_r4_0.eq(Constant(0x4, 4)),
+                3: rnd_r4_0.eq(Constant(0x8, 4)),
+            }),
+            Case(rsh_m1_6[2:4], {
+                0: rnd_r4_1.eq(rnd_r4_0),
+                1: rnd_r4_1.eq(Cat(Constant(0, 4),  rnd_r4_0)),
+                2: rnd_r4_1.eq(Cat(Constant(0, 8),  rnd_r4_0)),
+                3: rnd_r4_1.eq(Cat(Constant(0, 12), rnd_r4_0)),
+            }),
+            Case(rsh_m1_6[4:6], {
+                0: rnd_r4_2.eq(rnd_r4_1),
+                1: rnd_r4_2.eq(Cat(Constant(0, 16), rnd_r4_1)),
+                2: rnd_r4_2.eq(Cat(Constant(0, 32), rnd_r4_1)),
+                3: rnd_r4_2.eq(Cat(Constant(0, 48), rnd_r4_1)),
+            }),
+            round_offset.eq(Mux(rsh_in_range, rnd_r4_2, Constant(0, 64))),
+        ]
 
         nudged_c64  = Signal((64, True))
         shifted_c64 = Signal((64, True))
-        self.comb += nudged_c64.eq(s2_prod + round_offset)
+        sh_amt6     = Signal(6)
+        sign_bit    = Signal()
+        ash_r4_0    = Signal(64)
+        ash_r4_1    = Signal(64)
 
-        shift_cases = {0: shifted_c64.eq(nudged_c64)}
-        for k in range(1, 64):
-            shift_cases[k] = shifted_c64.eq(Cat(nudged_c64[k:64], Replicate(nudged_c64[63], k)))
-        shift_cases["default"] = shift_cases[63]
-        self.comb += Case(s2_rshift, shift_cases)
+        self.comb += [
+            nudged_c64.eq(s2_prod + round_offset),
+            sh_amt6.eq(Mux(s2_rshift >= 64, Constant(63, 6), s2_rshift[0:6])),
+            sign_bit.eq(nudged_c64[63]),
+            Case(sh_amt6[4:6], {
+                0: ash_r4_0.eq(nudged_c64),
+                1: ash_r4_0.eq(Cat(nudged_c64[16:64], Replicate(sign_bit, 16))),
+                2: ash_r4_0.eq(Cat(nudged_c64[32:64], Replicate(sign_bit, 32))),
+                3: ash_r4_0.eq(Cat(nudged_c64[48:64], Replicate(sign_bit, 48))),
+            }),
+            Case(sh_amt6[2:4], {
+                0: ash_r4_1.eq(ash_r4_0),
+                1: ash_r4_1.eq(Cat(ash_r4_0[4:64],  Replicate(sign_bit, 4))),
+                2: ash_r4_1.eq(Cat(ash_r4_0[8:64],  Replicate(sign_bit, 8))),
+                3: ash_r4_1.eq(Cat(ash_r4_0[12:64], Replicate(sign_bit, 12))),
+            }),
+            Case(sh_amt6[0:2], {
+                0: shifted_c64.eq(ash_r4_1),
+                1: shifted_c64.eq(Cat(ash_r4_1[1:64], sign_bit)),
+                2: shifted_c64.eq(Cat(ash_r4_1[2:64], Replicate(sign_bit, 2))),
+                3: shifted_c64.eq(Cat(ash_r4_1[3:64], Replicate(sign_bit, 3))),
+            }),
+        ]
 
-        s3_shifted = Signal((64, True), reset_less=True)
+        s3_shifted    = Signal((64, True), reset_less=True)
+        s3_pair_first = Signal((64, True), reset_less=True)
 
-        # Stage 4: Output zero-point addition + full-range 65-bit signed clamping ------------------
-        shifted_65 = Signal((65, True))
-        zp_65      = Signal((65, True))
-        cmin_65    = Signal((65, True))
-        cmax_65    = Signal((65, True))
-        scaled_65  = Signal((65, True))
-        clamped_i8 = Signal((8, True))
+        # Stage 4: Output zero-point addition + exact 19-bit signed clamping -----------------------
+        # `zp_out`, `clamp_min`, and `clamp_max` are 16-bit signed (`[-32768, +32767]`), so any
+        # 65-bit `pair_sum_65` outside `[-131072, +131071]` (`[-2^17, 2^17 - 1]`) is guaranteed to
+        # saturate to `clamp_min` or `clamp_max`. Checking `pair_sum_65[17:65]` avoids two 66-bit
+        # comparators and a 3-input 66-bit adder per lane while staying 100% mathematically exact.
+        shifted_65  = Signal((65, True))
+        first_65    = Signal((65, True))
+        pair_sum_65 = Signal((65, True))
+        ovf_pos     = Signal()
+        ovf_neg     = Signal()
+        sum_19      = Signal((19, True))
+        zp_19       = Signal((19, True))
+        cmin_19     = Signal((19, True))
+        cmax_19     = Signal((19, True))
+        scaled_19   = Signal((19, True))
+        clamped_i8  = Signal((8, True))
 
         self.comb += [
             shifted_65.eq(Cat(s3_shifted, s3_shifted[63])),
-            zp_65.eq(Cat(self.zp_out, Replicate(self.zp_out[15], 49))),
-            cmin_65.eq(Cat(self.clamp_min, Replicate(self.clamp_min[15], 49))),
-            cmax_65.eq(Cat(self.clamp_max, Replicate(self.clamp_max[15], 49))),
-            scaled_65.eq(shifted_65 + zp_65),
-            If(scaled_65 < cmin_65,
+            first_65.eq(
+                Mux(
+                    self.pair_add,
+                    Cat(s3_pair_first, s3_pair_first[63]),
+                    Constant(0, (65, True)),
+                )
+            ),
+            pair_sum_65.eq(shifted_65 + first_65),
+            ovf_pos.eq(~pair_sum_65[64] & (pair_sum_65[17:64] != 0)),
+            ovf_neg.eq( pair_sum_65[64] & (pair_sum_65[17:64] != Replicate(Constant(1, 1), 47))),
+            sum_19.eq(Cat(pair_sum_65[0:18], pair_sum_65[17])),
+            zp_19.eq(Cat(self.zp_out, Replicate(self.zp_out[15], 3))),
+            cmin_19.eq(Cat(self.clamp_min, Replicate(self.clamp_min[15], 3))),
+            cmax_19.eq(Cat(self.clamp_max, Replicate(self.clamp_max[15], 3))),
+            scaled_19.eq(sum_19 + zp_19),
+            If(ovf_neg | (~ovf_pos & (scaled_19 < cmin_19)),
                 clamped_i8.eq(self.clamp_min[0:8]),
-            ).Elif(scaled_65 > cmax_65,
+            ).Elif(ovf_pos | (scaled_19 > cmax_19),
                 clamped_i8.eq(self.clamp_max[0:8]),
             ).Else(
-                clamped_i8.eq(scaled_65[0:8]),
+                clamped_i8.eq(scaled_19[0:8]),
             ),
         ]
 
@@ -157,9 +228,16 @@ class RequantEpilogue(LiteXModule):
         self.comb += source.q_i8.eq(s4_q_i8)
 
         # Synchronous 4-stage pipeline registers ---------------------------------------------------
+        self.sync += If(~self.pair_add,
+            s0_second.eq(0),
+        ).Elif(pipe_ce & sink.valid,
+            s0_second.eq(~s0_second),
+        )
+
         self.sync += If(pipe_ce,
             # Stage 1.
             s1_valid.eq(sink.valid),
+            s1_second.eq(s0_second),
             s1_last.eq(sink.last),
             s1_acc_biased.eq(sum_c33),
             s1_mult.eq(mult_in_s32),
@@ -167,17 +245,22 @@ class RequantEpilogue(LiteXModule):
 
             # Stage 2.
             s2_valid.eq(s1_valid),
+            s2_second.eq(s1_second),
             s2_last.eq(s1_last),
             s2_prod.eq(prod_c64),
             s2_rshift.eq(s1_rshift),
 
             # Stage 3.
             s3_valid.eq(s2_valid),
+            s3_second.eq(s2_second),
             s3_last.eq(s2_last),
             s3_shifted.eq(shifted_c64),
 
-            # Stage 4.
-            s4_valid.eq(s3_valid),
+            # Stage 3 -> Stage 4 pair capture & output register.
+            If(self.pair_add & s3_valid & ~s3_second,
+                s3_pair_first.eq(s3_shifted),
+            ),
+            s4_valid.eq(Mux(self.pair_add, s3_valid & s3_second, s3_valid)),
             s4_last.eq(s3_last),
             s4_q_i8.eq(clamped_i8),
         )

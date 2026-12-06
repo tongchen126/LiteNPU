@@ -51,9 +51,9 @@ class _Strided2DController(LiteXModule):
         empty_cmd = Signal()
         if shift > 0:
             self.comb += unaligned.eq(
-                (cmd_sink.base[:shift]       != 0) |
-                (cmd_sink.row_bytes[:shift]  != 0) |
-                (cmd_sink.row_stride[:shift] != 0)
+                (cmd_sink.base[:shift]      != 0) |
+                (cmd_sink.row_bytes[:shift] != 0) |
+                ((cmd_sink.num_rows > 1) & (cmd_sink.row_stride[:shift] != 0))
             )
         self.comb += [
             empty_cmd.eq((cmd_sink.row_bytes == 0) | (cmd_sink.num_rows == 0)),

@@ -1,6 +1,6 @@
 # AGENTS.md — `LiteXNN` Guide
 
-`LiteXNN` (`litexnn`) is an open-source, single-maintainer-friendly FPGA neural network deployment library built on the **LiteX** framework. It compiles quantized **ONNX** models (starting with **INT8 QDQ**, architected to extend cleanly to `UINT8`, `INT4/W4A8`, `INT16`, `FP16`/`BF16`) into a dynamic schedule + packed weights bundle (`litexnn_pkg.bin`) executed by a **VexRiscv soft-core + Migen/LiteX Hardware Tile Engine** without re-synthesizing FPGA bitstreams per model.
+`LiteXNN` (`litexnn`) is an open-source, single-maintainer-friendly FPGA neural network deployment library built on the **LiteX** framework. It compiles quantized **ONNX** models (**`INT8` & `UINT8` QDQ / QAT** plus **`W4A8` `INT4`/`UINT4` Per-Channel & Group-Quant / `MatMulNBits`**) into a dynamic schedule + packed weights bundle (`litexnn_pkg.bin`) executed by a **VexRiscv soft-core + Modular Migen/LiteX Hardware Tile Engine** (`HWFeature`: `CORE_BASE`, `POINTWISE`, `SPATIAL2D`, `TRANSFORMER`, `LOWBIT`; presets **`CNN`** default, `SEQ_TF`, `VIT`, `FULL`) without re-synthesizing FPGA bitstreams per model.
 
 ---
 
@@ -30,8 +30,9 @@
    - Hardware implements a parameterizable, high-density **Output-Stationary GEMM/Conv Tile Engine** (`Unpack -> SIMD MAC Array -> INT32 Accumulator -> Requant/Activation Epilogue`) with burst DMA.
    - Changing model topology, layer sizes, or weights **only regenerates `litexnn_pkg.bin`**, never the FPGA bitstream.
 2. **Control Flow in Soft-Core (C), Dataflow Math in Hardware (Migen/LiteX)**:
-   - **VexRiscv C runtime** owns package loading, CRC32 & `HW_CAPS` verification, topological graph execution, output-tile address calculation, `NHWC im2col` lowering, cache maintenance, and non-MAC fallback ops (`MaxPool`, `AveragePool`, `GlobalAveragePool`, `Flatten`, `Reshape`, `Add`, `Softmax`, `ArgMax`).
-   - **FPGA Tile Engine** owns the entire inner $K$-reduction loop over `[TM, TN]` output tiles, INT32 accumulation, per-channel/per-tensor 64-bit fixed-point requantization, clamping/ReLU, and strided burst DDR read/write.
+   - **Single Source of Truth (`HWFeature` in `common.py` & `load_hw_config_from_dir()`)**: Hardware capabilities are controlled via `--features <EXPR>` (default `CNN = POINTWISE | SPATIAL2D`, plus `CORE_BASE`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`), exported into `csr.csv` / `hw_manifest.json` (`LITEXNN_FEATURE_MASK`), exposed in silicon via `feature_mask` CSR, and verified against `PackageHeader.required_features` (`LITEXNN_ERR_HW_CAPS_MISMATCH` on incompatible bitstreams).
+   - **VexRiscv C runtime** owns package loading, CRC32 & `HW_CAPS` verification, topological graph execution, tile address calculation, cache maintenance, and bit-exact CPU fallbacks whenever optional `HWFeature` blocks are synthesized out.
+   - **FPGA Tile Engine (`core/`)** combines a shared compute pipeline (`SIMDPEArray` + `WeightUnpacker` `128 MAC/cycle` 2× `W4A8` + `TileAccumulator` + 8× 64-bit `RequantEpilogue` + `256B` `FUSED_LUT` + `Spatial2DUnit` + `TileTransposeUnit`) with isolated peer streaming sub-engines behind `DMAStreamMux` (`DMA2DOpEngine` for `Concat/Slice/Pad/ResizeNearest` and `NormReduceEngine` for `LayerNorm/RMSNorm/Row-Softmax`).
 3. **Decoupled Three-Stage Deployment Pipeline (`targets/` -> `deploy/` -> `bench/`)**:
    - **Board SoC Targets (`targets/`)**: Pure LiteX SoC definitions (`xc7k70t_litexnn.py`, etc.). Downstream code **never `import`s board target files**; the sole interface is the LiteX `--output-dir` (`csr.csv` carries `LITEXNN_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, `main_ram` base/size, and `build_info.json`).
    - **File 1 — Universal Hardware & Firmware Builder (`deploy/build_hw.py`)**: Runs any board target script (or reuses `--soc-dir`) to generate FPGA bitstream (`fpga.bit`), ROM `bios.bin`, generic persistent scheduler firmware (`litexnn_scheduler_fw.bin`), and `hw_manifest.json`.
@@ -64,11 +65,17 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── packer.py
 │   ├── emulator.py
 │   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
-├── core/                                   # [U4] `litexnn.core`: Portable Migen/LiteX compute datapath
+├── core/                                   # [U4] `litexnn.core`: Modular Migen/LiteX compute datapath & sub-engines
 │   ├── __init__.py
 │   ├── pe.py
 │   ├── accum.py
 │   ├── epilogue.py
+│   ├── subengine.py                        # Registered `DMAStreamMux` for peer streaming sub-engines
+│   ├── dma_ops.py                          # `DMA2DOpEngine` (`Concat/Slice/Pad/ResizeNearest`)
+│   ├── spatial2d.py                        # `Spatial2DUnit` (on-the-fly `im2col`/dilated, `DWConv`, `Pool`)
+│   ├── transpose.py                        # `TileTransposeUnit` (dynamic `BMM_DYN` & `TRANSPOSE_2D`)
+│   ├── norm_reduce.py                      # `NormReduceEngine` (`LayerNorm`, `RMSNorm`, `Row-Softmax`)
+│   ├── unpack.py                           # `WeightUnpacker` (`W4A8` 2x-K `128 MAC/cycle` + `GROUP_QUANT`)
 │   └── engine.py
 ├── frontend/                               # [U5] `litexnn.frontend`: 2D strided `TensorDMA`
 │   ├── __init__.py
@@ -89,9 +96,14 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`: bitstream + BIOS + scheduler FW builder
 │   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`: ready-to-load FPGA deployment bundle builder
 │   └── transport.py                        # `python3 deploy/transport.py`: SFL/JTAG/UART/`LXSL` transport & manual debug helpers
-├── bench/                                  # [U7] Hardware verification & performance benchmark runner
+├── bench/                                  # [U7] Hardware verification, profiler & roofline benchmark suite
 │   ├── __init__.py
-│   └── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`: download bundle, analyze serial & record GOPS
+│   ├── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`: download bundle, analyze serial & record GOPS
+│   ├── analyze_bottlenecks.py              # Multi-bitstream operator speedup, W4A8 scaling & roofline runner
+│   ├── workloads.py                        # Synthetic & ONNX benchmark workload generators
+│   └── profiler.py                         # `[SCHED]` log parser & analytical cycle/roofline models
+├── doc/                                    # Architecture & operator extensibility documentation
+│   └── operator-extensibility-impl.md
 ├── examples/
 │   └── mnist_int8/                         # [U0] Self-contained MNIST training -> FP32 & INT8 QDQ ONNX + golden vectors
 └── test/                                   # Automated unit tests (`python3 -m unittest discover -s test -v`)

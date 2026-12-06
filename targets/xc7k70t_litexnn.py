@@ -84,6 +84,7 @@ class LiteXNNSoC(SoCCore):
         sys_clk_freq     = 100e6,
         ddram_width      = 32,
         litexnn_mode     = "auto",
+        features         = "CNN",
         tile_m           = 16,
         tile_n           = 16,
         tile_k           = 16,
@@ -224,6 +225,7 @@ class LiteXNNSoC(SoCCore):
             self,
             name       = "litexnn",
             mode       = litexnn_mode,
+            features   = features,
             tile_m     = tile_m,
             tile_n     = tile_n,
             tile_k     = tile_k,
@@ -258,6 +260,7 @@ def main():
     parser.add_target_argument("--sys-clk-freq",     default=100e6, type=float,                             help="System clock frequency.")
     parser.add_target_argument("--ddram-width",      default=32, type=int, choices=[16, 32],                help="DDR2 data width in bits (16=128MB, 32=256MB).")
     parser.add_target_argument("--litexnn-mode",     default="auto", choices=["auto", "native", "wishbone"], help="LiteXNN TensorDMA backend mode.")
+    parser.add_target_argument("--features",         default="CNN", type=str,                               help="LiteXNN HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
     parser.add_target_argument("--tile-m",           default=16, type=int,                                  help="TileEngine output-stationary M tile height.")
     parser.add_target_argument("--tile-n",           default=16, type=int,                                  help="TileEngine output-stationary N tile width.")
     parser.add_target_argument("--tile-k",           default=16, type=int,                                  help="TileEngine reduction K sub-tile depth.")
@@ -270,7 +273,15 @@ def main():
     parser.add_target_argument("--with-switches",    action="store_true",                                   help="Enable DIP switches (SW1/SW2).")
     parser.add_target_argument("--with-spi-flash",   action="store_true",                                   help="Enable memory-mapped SPI Flash (N25Q064A).")
 
-    parser.set_defaults(uart_name="serial", l2_size=0)
+    parser.set_defaults(
+        uart_name                            = "serial",
+        l2_size                              = 0,
+        vivado_opt_directive                 = "Explore",
+        vivado_place_directive               = "Explore",
+        vivado_post_place_phys_opt_directive = "Explore",
+        vivado_route_directive               = "Explore",
+        vivado_post_route_phys_opt_directive = "Explore",
+    )
     args = parser.parse_args()
 
     soc = LiteXNNSoC(
@@ -278,6 +289,7 @@ def main():
         sys_clk_freq     = args.sys_clk_freq,
         ddram_width      = args.ddram_width,
         litexnn_mode     = args.litexnn_mode,
+        features         = args.features,
         tile_m           = args.tile_m,
         tile_n           = args.tile_n,
         tile_k           = args.tile_k,
