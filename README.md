@@ -122,10 +122,15 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── workloads.py                        # Parametric operator, W4A8 scaling & E2E ONNX benchmark builders
 │   └── profiler.py                         # `[SCHED]` log parser, linear K-tile fitter & roofline model
 ├── doc/                                    # Architecture & operator extensibility design / silicon reports
-│   └── operator-extensibility-impl.md      # `HWFeature` ABI, modular RTL design & XC7K70T silicon results
+│   ├── 20261206_operator-extensibility-impl.md
+│   └── 20261206_operator-extensibility-final-report.md
 ├── examples/
 │   └── mnist_int8/                         # Self-contained MNIST trainer -> FP32 & INT8 QDQ ONNX + goldens
-└── test/                                   # Offline unit & RTL simulation suite (`unittest`)
+└── test/                                   # Canonical unit tests & reusable 0-ULP verification harness (`test/README.md`)
+    ├── README.md                           # `test/` vs `bench/` guide, file map & multi-tier CLI/API reference
+    ├── verify_harness.py                   # Parameterized multi-tier 0-ULP CLI (`python3 test/verify_harness.py`)
+    ├── harness/                            # Reusable `ir`/`emulator`/`c_sw`/`migen_sim`/`xsim`/`fpga` harness
+    └── test_*.py                           # ABI, Compiler, Core RTL, DMA, C99 Runtime, SoC & E2E Matrix suites
 ```
 
 | Subsystem | Role |
@@ -138,6 +143,7 @@ litexNN/                                    # Package root (`import litexnn`)
 | `litexnn.targets` | Pure LiteX board SoC definitions (`xc7k70t_litexnn.py`). |
 | `litexnn.deploy` | `deploy/build_hw.py`, `deploy/bundle.py`, and `deploy/transport.py` host deployment and live UART control scripts. |
 | `litexnn.bench` | `bench/run_hw_test.py` automated FPGA download, 0-ULP verification, live `LXSL` stress test, and GOPS profiler. |
+| `test` / `test.harness` | Canonical `unittest` regression gate + reusable multi-scale, multi-distribution, multi-tier (`ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`) 0-ULP verification harness (see [`test/README.md`](./test/README.md)). |
 
 ---
 
@@ -153,6 +159,7 @@ All tools are invoked directly as standard Python scripts (`python3 <script>.py 
 | `python3 deploy/transport.py` | `litexnn.deploy.transport` | Upload bundles via BIOS `serialboot`, inspect live scheduler `status`, read/write DDR (`read-mem`), `reboot`, or print manual helper `commands`. |
 | `python3 bench/run_hw_test.py` | `litexnn.bench.run_hw_test` | **Stage 3**: Program FPGA, boot bundle, verify 0-ULP bit-exactness vs `GoldenTileEmulator`, test dynamic `LXSL` jobs, and record GOPS telemetry. |
 | `python3 bench/analyze_bottlenecks.py` | `litexnn.bench.analyze_bottlenecks` | Run multi-bitstream operator speedups, `W4A8` vs `W8A8` scaling, progressive `HWFeature` ablation, and roofline profiling (`--suite step10`). |
+| `python3 test/verify_harness.py` | `test.harness.cli` | Reusable parameterized 0-ULP verification harness across scales, odd dimensions, 6 distributions, `xsim`, and FPGA `--load` (see [`test/README.md`](./test/README.md)). |
 
 ---
 
@@ -184,8 +191,14 @@ export PATH="/root/conda_envs/litexR1/bin:$PATH"
 
 cd /root/workspace/fpga/litex_test/litexNN
 
-# 3. Run the offline unit test suite (compiler, Migen/xsim tile engine, DMA, C99 host HAL, bundler)
+# 3. Run the canonical offline unit test suite (ABI, compiler, Migen/xsim core RTL, DMA, C99 runtime, SoC, E2E matrix)
 /root/conda_envs/litexR1/bin/python3 -m unittest discover -s test -v
+
+# 4. (Optional) Run the reusable multi-scale / multi-distribution / multi-tier 0-ULP harness (see test/README.md)
+/root/conda_envs/litexR1/bin/python3 test/verify_harness.py \
+  --tiers ir,emulator,c_sw,xsim \
+  --features FULL \
+  --work-dir /tmp/opencode/litexnn/harness_run
 ```
 
 ---
@@ -418,7 +431,7 @@ Verified on **HyVision System `HVS PCIe-OPT01 REV.F`** (`Xilinx Kintex-7 XC7K70T
 | `MobileViT-PSA` Hybrid | `110.49 ms` | `VIT` / `FULL` | **`9.92 ms`** | **`11.14×`** | Simultaneous `POINTWISE + SPATIAL2D + TRANSFORMER`, Arena **`3.47×` smaller** |
 | `W4A8 LLM Block` (`M=29`) | `123.33 ms` | `FULL` (`W4A8`) | **`8.86 ms`** | **`13.93×`** | `MatMulNBits` 2× W4A8 + `RMSNorm` + `BMM`, Pkg **`1.63×` smaller** |
 
-For full per-submodule LUT/DSP breakdowns, operator microbenchmarks, and roofline analyses, see [`doc/operator-extensibility-impl.md`](./doc/operator-extensibility-impl.md).
+For full per-submodule LUT/DSP breakdowns, operator microbenchmarks, and roofline analyses, see [`doc/20261206_operator-extensibility-final-report.md`](./doc/20261206_operator-extensibility-final-report.md) and [`doc/20261206_operator-extensibility-impl.md`](./doc/20261206_operator-extensibility-impl.md).
 
 ---
 

@@ -1,0 +1,1710 @@
+#
+# This file is part of LiteXNN.
+#
+# Copyright (c) 2026 LiteXNN Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Unified execution backends for `LiteXNN` verification (`ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`)."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+from typing import Any
+
+import numpy as np
+
+from migen import Module, Signal, passive, run_simulation
+from migen.fhdl import verilog
+from litex.gen import LiteXModule
+from litedram.common import LiteDRAMNativePort
+
+from litexnn.common import (
+    LITEXNN_ALIGN_BYTES,
+    DType,
+    HWFeature,
+    HWOpMode,
+    HardwareConfig,
+    JobState,
+    PackageHeader,
+    SchedDebugLevel,
+    align_up,
+    load_hw_config_from_dir,
+    unpack_job_table,
+)
+from litexnn.compiler import (
+    CompiledPackage,
+    GoldenTileEmulator,
+    build_metadata_dict,
+    evaluate_graph_ir,
+)
+from litexnn.core import TileEngine
+from litexnn.deploy.bundle import create_deployment_bundle
+from litexnn.deploy.transport import (
+    LXSLClient,
+    load_boot_json_segments,
+    load_sram_bitstream,
+    parse_scheduler_serial_log,
+    parse_soc_metadata,
+    strip_ansi,
+    sync_bios_prompt,
+    upload_segments_and_boot_sfl,
+    wait_scheduler_ready,
+)
+from litexnn.frontend import TensorDMA
+from litexnn.software import (
+    build_scheduler_firmware,
+    get_firmware_dir,
+    get_host_sources,
+    get_include_dir,
+    get_src_dir,
+)
+
+
+# Shared Paths & C Error Codes ---------------------------------------------------------------------
+
+VIVADO_BIN = Path("/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/bin")
+
+LITEXNN_OK                    = 0
+LITEXNN_ERR_NULL_PTR          = -1
+LITEXNN_ERR_ALIGNMENT         = -2
+LITEXNN_ERR_HW_CAPS_MISMATCH  = -8
+LITEXNN_ERR_UNSUPPORTED_OP    = -9
+LITEXNN_ERR_UNSUPPORTED_DTYPE = -10
+LITEXNN_ERR_HAL_DMA           = -11
+LITEXNN_ERR_HAL_CFG           = -12
+LITEXNN_ERR_HAL_TIMEOUT       = -13
+LITEXNN_ERR_BOUNDS            = -14
+
+
+# Shared C Runtime ABI Structs & Aligned Memory ----------------------------------------------------
+
+class CHwCaps(ctypes.Structure):
+    _fields_ = [
+        ("abi_version",  ctypes.c_uint8),
+        ("simd_k",       ctypes.c_uint8),
+        ("lanes_n",      ctypes.c_uint8),
+        ("dma_bytes",    ctypes.c_uint8),
+        ("tile_m",       ctypes.c_uint8),
+        ("tile_n",       ctypes.c_uint8),
+        ("tile_k",       ctypes.c_uint8),
+        ("num_engines",  ctypes.c_uint8),
+        ("dtype_mask",   ctypes.c_uint32),
+        ("feature_mask", ctypes.c_uint32),
+    ]
+
+
+class CLayerProf(ctypes.Structure):
+    _fields_ = [
+        ("total_cycles",      ctypes.c_uint32),
+        ("hw_cycles",         ctypes.c_uint32),
+        ("hw_stall_cycles",   ctypes.c_uint32),
+        ("im2col_cycles",     ctypes.c_uint32),
+        ("compact_cycles",    ctypes.c_uint32),
+        ("cpu_op_cycles",     ctypes.c_uint32),
+        ("cache_sync_cycles", ctypes.c_uint32),
+        ("tile_dispatches",   ctypes.c_uint32),
+    ]
+
+
+class CRunStats(ctypes.Structure):
+    _fields_ = [
+        ("hw_cycles",         ctypes.c_uint64),
+        ("hw_stall_cycles",   ctypes.c_uint64),
+        ("total_cycles",      ctypes.c_uint32),
+        ("hw_wall_cycles",    ctypes.c_uint32),
+        ("im2col_cycles",     ctypes.c_uint32),
+        ("compact_cycles",    ctypes.c_uint32),
+        ("cpu_op_cycles",     ctypes.c_uint32),
+        ("cache_sync_cycles", ctypes.c_uint32),
+        ("io_copy_cycles",    ctypes.c_uint32),
+        ("tile_dispatches",   ctypes.c_uint32),
+        ("cache_sync_count",  ctypes.c_uint32),
+        ("hw_layers",         ctypes.c_uint32),
+        ("cpu_layers",        ctypes.c_uint32),
+        ("profiled_layers",   ctypes.c_uint32),
+    ]
+
+
+class CContext(ctypes.Structure):
+    _fields_ = [
+        ("hdr",                ctypes.c_void_p),
+        ("layers",             ctypes.c_void_p),
+        ("weights_blob",       ctypes.c_void_p),
+        ("epilogue_blob",      ctypes.c_void_p),
+        ("arena",              ctypes.c_void_p),
+        ("layer_prof",         ctypes.POINTER(CLayerProf)),
+        ("layer_prof_cap",     ctypes.c_uint32),
+        ("arena_capacity",     ctypes.c_uint32),
+        ("pkg_total_bytes",    ctypes.c_uint32),
+        ("max_k_chunk",        ctypes.c_uint32),
+        ("arena_dirty_cpu_lo", ctypes.c_uint32),
+        ("arena_dirty_cpu_hi", ctypes.c_uint32),
+        ("hw_caps",            CHwCaps),
+        ("last_stats",         CRunStats),
+    ]
+
+
+class CTileDesc(ctypes.Structure):
+    _fields_ = [
+        ("in_base",        ctypes.c_void_p),
+        ("weight_base",    ctypes.c_void_p),
+        ("epi_base",       ctypes.c_void_p),
+        ("out_base",       ctypes.c_void_p),
+        ("in2_base",       ctypes.c_void_p),
+        ("lut_base",       ctypes.c_void_p),
+        ("in_row_stride",  ctypes.c_uint32),
+        ("out_row_stride", ctypes.c_uint32),
+        ("in2_stride",     ctypes.c_uint32),
+        ("k_len",          ctypes.c_uint32),
+        ("spatial_cfg",    ctypes.c_uint32),
+        ("window_cfg",     ctypes.c_uint32),
+        ("pad_zp_cfg",     ctypes.c_uint32),
+        ("op_mode",        ctypes.c_uint8),
+        ("accum_init",     ctypes.c_uint8),
+        ("accum_out",      ctypes.c_uint8),
+        ("per_channel",    ctypes.c_uint8),
+        ("in_dtype",       ctypes.c_uint8),
+        ("w_dtype",        ctypes.c_uint8),
+        ("out_dtype",      ctypes.c_uint8),
+        ("fused_lut",      ctypes.c_uint8),
+        ("asym_w_zp",      ctypes.c_uint8),
+        ("modifier_flag",  ctypes.c_uint8),
+        ("out_zp",         ctypes.c_int8),
+        ("clamp_min",      ctypes.c_int8),
+        ("clamp_max",      ctypes.c_int8),
+        ("m_valid",        ctypes.c_uint8),
+        ("spatial_im2col", ctypes.c_uint8),
+        ("reserved_pad",   ctypes.c_uint8 * 3),
+        ("tile_coord",     ctypes.c_uint32),
+        ("in2_raw_u32",    ctypes.c_uint32),
+    ]
+
+
+class AlignedBuffer:
+    """64-byte aligned ctypes buffer backed by Python memory."""
+
+    def __init__(self, size_bytes: int, initial_bytes: bytes | None = None):
+        alloc_len  = max(size_bytes, 64) + LITEXNN_ALIGN_BYTES
+        self._raw  = (ctypes.c_uint8 * alloc_len)()
+        base_addr  = ctypes.addressof(self._raw)
+        rem        = base_addr % LITEXNN_ALIGN_BYTES
+        self.pad   = 0 if rem == 0 else (LITEXNN_ALIGN_BYTES - rem)
+        self.addr  = base_addr + self.pad
+        self.size  = max(size_bytes, 64)
+        if initial_bytes is not None:
+            if len(initial_bytes) > self.size:
+                raise ValueError(f"Initial bytes ({len(initial_bytes)}) exceed buffer size ({self.size}).")
+            ctypes.memmove(self.addr, initial_bytes, len(initial_bytes))
+
+    def read_bytes(self, nbytes: int | None = None, offset: int = 0) -> bytes:
+        length = self.size if nbytes is None else nbytes
+        return ctypes.string_at(self.addr + offset, length)
+
+
+def hw_caps_from_config(cfg: HardwareConfig) -> CHwCaps:
+    return CHwCaps(
+        abi_version  = cfg.abi_version,
+        simd_k       = cfg.simd_k,
+        lanes_n      = cfg.lanes_n,
+        dma_bytes    = cfg.dma_bus_width // 8,
+        tile_m       = cfg.tile_m,
+        tile_n       = cfg.tile_n,
+        tile_k       = cfg.tile_k,
+        num_engines  = cfg.num_engines,
+        dtype_mask   = cfg.dtype_mask,
+        feature_mask = cfg.feature_mask,
+    )
+
+
+def retarget_hw_config(base_cfg: HardwareConfig, features: HWFeature | int | str) -> HardwareConfig:
+    """Clone `base_cfg` with new `features` while recomputing default `supported_dtypes`."""
+    return HardwareConfig(
+        abi_version      = base_cfg.abi_version,
+        tile_m           = base_cfg.tile_m,
+        tile_n           = base_cfg.tile_n,
+        tile_k           = base_cfg.tile_k,
+        simd_k           = base_cfg.simd_k,
+        lanes_n          = base_cfg.lanes_n,
+        dma_bus_width    = base_cfg.dma_bus_width,
+        num_engines      = base_cfg.num_engines,
+        supported_dtypes = None,
+        features         = features,
+    )
+
+
+# CSR Bitfield Packing Helpers ---------------------------------------------------------------------
+
+def pack_flags_word(
+    *,
+    accum_init: int = 1,
+    accum_out: int = 1,
+    per_channel: int = 1,
+    op_mode: HWOpMode | int = HWOpMode.GEMM,
+    in_dtype: DType | int = DType.INT8,
+    w_dtype: DType | int = DType.INT8,
+    m_valid: int = 0,
+    out_dtype: DType | int = DType.INT8,
+    fused_lut: int = 0,
+    asym_w_zp: int = 0,
+    modifier_flag: int = 0,
+    spatial_im2col: int = 0,
+) -> int:
+    return (
+        ((accum_init & 1) << 0) |
+        ((accum_out & 1) << 1) |
+        ((per_channel & 1) << 2) |
+        ((int(op_mode) & 0x1F) << 3) |
+        ((int(in_dtype) & 0xF) << 8) |
+        ((int(w_dtype) & 0xF) << 12) |
+        ((m_valid & 0xFF) << 16) |
+        ((int(out_dtype) & 0xF) << 24) |
+        ((fused_lut & 1) << 28) |
+        ((asym_w_zp & 1) << 29) |
+        ((modifier_flag & 1) << 30) |
+        ((spatial_im2col & 1) << 31)
+    )
+
+
+def pack_quant_word(out_zp: int, clamp_min: int, clamp_max: int) -> int:
+    return ((out_zp & 0xFF) << 0) | ((clamp_min & 0xFF) << 8) | ((clamp_max & 0xFF) << 16)
+
+
+def pack_win_cfg(
+    kh: int,
+    kw: int,
+    sh: int = 1,
+    sw: int = 1,
+    dh: int = 1,
+    dw: int = 1,
+    aux: int = 0,
+    reuse_lut: bool = False,
+) -> int:
+    word = (
+        ((kh & 0xF) << 28) |
+        ((kw & 0xF) << 24) |
+        ((sh & 0xF) << 20) |
+        ((sw & 0xF) << 16) |
+        ((dh & 0xF) << 12) |
+        ((dw & 0xF) << 8)  |
+        (aux & 0xFF)
+    )
+    if reuse_lut:
+        word |= (1 << 31)
+    return word
+
+
+def pack_pad_zp(pad_t: int, pad_l: int, in_zp: int, in2_zp: int = 0) -> int:
+    return (
+        ((pad_t & 0xFF) << 24) |
+        ((pad_l & 0xFF) << 16) |
+        ((in2_zp & 0xFF) << 8) |
+        (in_zp & 0xFF)
+    )
+
+
+# Shared RTL Wrapper & Passive AXI-Stream Monitor --------------------------------------------------
+
+class EngineDMAHarness(LiteXModule):
+    """Unified `TileEngine` + `TensorDMA` (`LiteDRAMNativePort`) wrapper for Migen & Vivado `xsim`."""
+
+    def __init__(
+        self,
+        cfg: HardwareConfig,
+        addr_width: int = 18,
+        fifo_depth: int = 32,
+        expose_port_ios: bool = False,
+    ):
+        self.cfg             = cfg
+        self.expose_port_ios = expose_port_ios
+        self.rd_port = rd_port = LiteDRAMNativePort("read",  address_width=addr_width, data_width=cfg.dma_bus_width)
+        self.wr_port = wr_port = LiteDRAMNativePort("write", address_width=addr_width, data_width=cfg.dma_bus_width)
+        self.engine  = eng     = TileEngine(cfg)
+        self.dma     = dma     = TensorDMA(rd_port=rd_port, wr_port=wr_port, fifo_depth=fifo_depth)
+
+        self.cmd_start      = Signal()
+        self.cmd_soft_reset = Signal()
+        self.cfg_flags      = Signal(32)
+        self.cfg_in_base    = Signal(32)
+        self.cfg_w_base     = Signal(32)
+        self.cfg_epi_base   = Signal(32)
+        self.cfg_out_base   = Signal(32)
+        self.cfg_in_stride  = Signal(32)
+        self.cfg_out_stride = Signal(32)
+        self.cfg_k_len      = Signal(32)
+        self.cfg_quant      = Signal(32)
+        self.cfg_in2_base   = Signal(32)
+        self.cfg_in2_stride = Signal(32)
+        self.cfg_spatial    = Signal(32)
+        self.cfg_window     = Signal(32)
+        self.cfg_pad_zp     = Signal(32)
+        self.cfg_tile_coord = Signal(32)
+
+        self.sts_busy       = Signal()
+        self.sts_done       = Signal()
+        self.sts_dma_err    = Signal()
+        self.sts_cfg_err    = Signal()
+        self.sts_feat_mask  = Signal(32)
+        self.sts_cycles     = Signal(32)
+        self.sts_stalls     = Signal(32)
+
+        # # #
+
+        self.comb += [
+            dma.connect_engine(eng),
+            eng.ctrl.fields.start.eq(self.cmd_start),
+            eng.ctrl.fields.soft_reset.eq(self.cmd_soft_reset),
+            eng.flags.storage.eq(self.cfg_flags),
+            eng.flags.fields.accum_init.eq(self.cfg_flags[0]),
+            eng.flags.fields.accum_out.eq(self.cfg_flags[1]),
+            eng.flags.fields.per_channel.eq(self.cfg_flags[2]),
+            eng.flags.fields.op_mode.eq(self.cfg_flags[3:8]),
+            eng.flags.fields.in_dtype.eq(self.cfg_flags[8:12]),
+            eng.flags.fields.w_dtype.eq(self.cfg_flags[12:16]),
+            eng.flags.fields.m_valid.eq(self.cfg_flags[16:24]),
+            eng.flags.fields.out_dtype.eq(self.cfg_flags[24:28]),
+            eng.flags.fields.fused_lut.eq(self.cfg_flags[28]),
+            eng.flags.fields.asym_w_zp.eq(self.cfg_flags[29]),
+            eng.flags.fields.modifier_flag.eq(self.cfg_flags[30]),
+            eng.flags.fields.spatial_im2col.eq(self.cfg_flags[31]),
+            eng.in_base.storage.eq(self.cfg_in_base),
+            eng.weight_base.storage.eq(self.cfg_w_base),
+            eng.epi_base.storage.eq(self.cfg_epi_base),
+            eng.out_base.storage.eq(self.cfg_out_base),
+            eng.in_row_stride.storage.eq(self.cfg_in_stride),
+            eng.out_row_stride.storage.eq(self.cfg_out_stride),
+            eng.k_len.storage.eq(self.cfg_k_len),
+            eng.quant_cfg.storage.eq(self.cfg_quant),
+            eng.quant_cfg.fields.out_zp.eq(self.cfg_quant[0:8]),
+            eng.quant_cfg.fields.clamp_min.eq(self.cfg_quant[8:16]),
+            eng.quant_cfg.fields.clamp_max.eq(self.cfg_quant[16:24]),
+            eng.in2_base.storage.eq(self.cfg_in2_base),
+            eng.in2_stride.storage.eq(self.cfg_in2_stride),
+            eng.spatial_cfg.storage.eq(self.cfg_spatial),
+            eng.window_cfg.storage.eq(self.cfg_window),
+            eng.pad_zp_cfg.storage.eq(self.cfg_pad_zp),
+            eng.tile_coord.storage.eq(self.cfg_tile_coord),
+
+            self.sts_busy.eq(eng.status.fields.busy),
+            self.sts_done.eq(eng.status.fields.done),
+            self.sts_dma_err.eq(eng.status.fields.dma_err),
+            self.sts_cfg_err.eq(eng.status.fields.cfg_err),
+            self.sts_feat_mask.eq(eng.feature_mask.status),
+            self.sts_cycles.eq(eng.perf_cycles.status),
+            self.sts_stalls.eq(eng.perf_stall_cycles.status),
+        ]
+
+        if expose_port_ios:
+            self.rd_cmd_valid   = Signal()
+            self.rd_cmd_ready   = Signal()
+            self.rd_cmd_addr    = Signal(addr_width)
+            self.rd_rdata_valid = Signal()
+            self.rd_rdata_data  = Signal(cfg.dma_bus_width)
+
+            self.wr_cmd_valid   = Signal()
+            self.wr_cmd_ready   = Signal()
+            self.wr_cmd_addr    = Signal(addr_width)
+            self.wr_wdata_valid = Signal()
+            self.wr_wdata_ready = Signal()
+            self.wr_wdata_we    = Signal(cfg.dma_bus_width // 8)
+            self.wr_wdata_data  = Signal(cfg.dma_bus_width)
+
+            self.comb += [
+                self.rd_cmd_valid.eq(rd_port.cmd.valid),
+                rd_port.cmd.ready.eq(self.rd_cmd_ready),
+                self.rd_cmd_addr.eq(rd_port.cmd.addr),
+                rd_port.rdata.valid.eq(self.rd_rdata_valid),
+                rd_port.rdata.data.eq(self.rd_rdata_data),
+
+                self.wr_cmd_valid.eq(wr_port.cmd.valid),
+                wr_port.cmd.ready.eq(self.wr_cmd_ready),
+                self.wr_cmd_addr.eq(wr_port.cmd.addr),
+                self.wr_wdata_valid.eq(wr_port.wdata.valid),
+                wr_port.wdata.ready.eq(self.wr_wdata_ready),
+                self.wr_wdata_we.eq(wr_port.wdata.we),
+                self.wr_wdata_data.eq(wr_port.wdata.data),
+            ]
+
+    def ios(self) -> set:
+        ports = {
+            self.cmd_start, self.cmd_soft_reset, self.cfg_flags,
+            self.cfg_in_base, self.cfg_w_base, self.cfg_epi_base, self.cfg_out_base,
+            self.cfg_in_stride, self.cfg_out_stride, self.cfg_k_len, self.cfg_quant,
+            self.cfg_in2_base, self.cfg_in2_stride, self.cfg_spatial, self.cfg_window, self.cfg_pad_zp,
+            self.cfg_tile_coord,
+            self.sts_busy, self.sts_done, self.sts_dma_err, self.sts_cfg_err,
+            self.sts_feat_mask, self.sts_cycles, self.sts_stalls,
+        }
+        if self.expose_port_ios:
+            ports |= {
+                self.rd_cmd_valid, self.rd_cmd_ready, self.rd_cmd_addr,
+                self.rd_rdata_valid, self.rd_rdata_data,
+                self.wr_cmd_valid, self.wr_cmd_ready, self.wr_cmd_addr,
+                self.wr_wdata_valid, self.wr_wdata_ready, self.wr_wdata_we, self.wr_wdata_data,
+            }
+        return ports
+
+
+def make_axi_stream_protocol_monitor(eng: TileEngine):
+    """Passive Migen monitor asserting zero mutated stalled beats and exact `wr_data.last` counts."""
+
+    @passive
+    def monitor():
+        dma_bytes       = eng.cfg.dma_bus_width // 8
+        pending_wr_lens = []
+        cur_wr_rem      = 0
+        held_wr_valid   = 0
+        held_wr_data    = 0
+        held_wr_last    = 0
+
+        while True:
+            if (yield eng.soft_reset) or (yield eng.dma_err):
+                pending_wr_lens.clear()
+                cur_wr_rem    = 0
+                held_wr_valid = 0
+                yield
+                continue
+
+            wv = (yield eng.wr_data.valid)
+            wr = (yield eng.wr_data.ready)
+            wd = (yield eng.wr_data.data)
+            wl = (yield eng.wr_data.last)
+
+            if held_wr_valid:
+                if wv != 1:
+                    raise AssertionError("AXI-Stream violation: wr_data.valid dropped before wr_data.ready!")
+                if wd != held_wr_data or wl != held_wr_last:
+                    raise AssertionError(
+                        f"AXI-Stream violation: stalled wr_data mutated! "
+                        f"prev=(0x{held_wr_data:x}, last={held_wr_last}) vs cur=(0x{wd:x}, last={wl})"
+                    )
+
+            if (yield eng.wr_cmd.valid) and (yield eng.wr_cmd.ready):
+                rbytes = (yield eng.wr_cmd.row_bytes)
+                nrows  = (yield eng.wr_cmd.num_rows)
+                beats  = nrows * (rbytes // dma_bytes)
+                if cur_wr_rem == 0:
+                    cur_wr_rem = beats
+                else:
+                    pending_wr_lens.append(beats)
+
+            if wv and wr:
+                if cur_wr_rem <= 0:
+                    raise AssertionError("wr_data beat fired with no active wr_cmd beats remaining!")
+                exp_last = 1 if (cur_wr_rem == 1) else 0
+                if wl != exp_last:
+                    raise AssertionError(f"wr_data.last={wl} != expected {exp_last} (rem={cur_wr_rem})")
+                cur_wr_rem -= 1
+                if cur_wr_rem == 0 and pending_wr_lens:
+                    cur_wr_rem = pending_wr_lens.pop(0)
+                held_wr_valid = 0
+            elif wv and not wr:
+                held_wr_valid = 1
+                held_wr_data  = wd
+                held_wr_last  = wl
+            else:
+                held_wr_valid = 0
+
+            yield
+
+    return monitor()
+
+
+def make_native_dram_sim_model(rd_port, wr_port, mem_bytes: bytearray, rd_latency: int = 4, stall_prob: float = 0.2, seed: int = 0):
+    """Cycle-accurate `LiteDRAMNativePort` Migen model with configurable read latency and stalls."""
+    rng       = np.random.default_rng(seed)
+    dma_bytes = rd_port.data_width // 8
+
+    @passive
+    def dram_model():
+        rd_pipe = []
+        wr_pipe = []
+        while True:
+            rd_cmd_rdy = 1 if rng.random() >= stall_prob else 0
+            wr_cmd_rdy = 1 if rng.random() >= stall_prob else 0
+            yield rd_port.cmd.ready.eq(rd_cmd_rdy)
+            yield wr_port.cmd.ready.eq(wr_cmd_rdy)
+            yield rd_port.rdata.valid.eq(0)
+            yield wr_port.wdata.ready.eq(0)
+
+            next_rd    = []
+            emitted_rd = False
+            for idx, (rem, word_addr) in enumerate(rd_pipe):
+                if idx == 0 and rem == 0 and not emitted_rd:
+                    emitted_rd = True
+                    base_b     = word_addr * dma_bytes
+                    val        = int.from_bytes(mem_bytes[base_b : base_b + dma_bytes], byteorder="little")
+                    yield rd_port.rdata.valid.eq(1)
+                    yield rd_port.rdata.data.eq(val)
+                else:
+                    next_rd.append((max(0, rem - 1), word_addr))
+            rd_pipe = next_rd
+
+            next_wr      = []
+            capture_addr = None
+            wdata_allow  = (rng.random() >= stall_prob)
+            for idx, (rem, word_addr) in enumerate(wr_pipe):
+                if idx == 0 and rem == 0 and capture_addr is None and wdata_allow:
+                    yield wr_port.wdata.ready.eq(1)
+                    capture_addr = word_addr
+                else:
+                    next_wr.append((max(0, rem - 1), word_addr))
+            wr_pipe = next_wr
+
+            yield
+
+            if (yield rd_port.cmd.valid) and (yield rd_port.cmd.ready):
+                rd_pipe.append((rd_latency, (yield rd_port.cmd.addr)))
+
+            if (yield wr_port.cmd.valid) and (yield wr_port.cmd.ready):
+                wr_delay = int(rng.integers(0, 3)) if stall_prob > 0.0 else 0
+                wr_pipe.append((wr_delay, (yield wr_port.cmd.addr)))
+
+            if capture_addr is not None and (yield wr_port.wdata.valid) and (yield wr_port.wdata.ready):
+                wval   = (yield wr_port.wdata.data)
+                we_bm  = (yield wr_port.wdata.we)
+                base_b = capture_addr * dma_bytes
+                for b in range(dma_bytes):
+                    if (we_bm >> b) & 1:
+                        mem_bytes[base_b + b] = (wval >> (8 * b)) & 0xFF
+            elif capture_addr is not None:
+                wr_pipe.insert(0, (0, capture_addr))
+
+    return dram_model()
+
+
+# Tier 1 & Tier 2: IR Reference & GoldenTileEmulator -----------------------------------------------
+
+def run_ir_reference(compiled: CompiledPackage, x_fp32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate `GraphIR` and return `(quantized_output_flat, float_output_array)`."""
+    fp_out, env = evaluate_graph_ir(compiled.graph_ir, x_fp32, return_intermediates=True)
+    out_np_dt   = np.uint8 if compiled.header.output_dtype == int(DType.UINT8) else np.int8
+    q_out       = np.asarray(env[compiled.graph_ir.output_name], dtype=out_np_dt).reshape(-1).copy()
+    return q_out, fp_out
+
+
+def run_golden_emulator(
+    pkg_bytes: bytes,
+    q_in: np.ndarray,
+    hw_cfg: HardwareConfig,
+    max_k_chunk: int = 0,
+) -> np.ndarray:
+    """Run `GoldenTileEmulator` and return the flattened quantized output vector."""
+    emu       = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
+    out_np_dt = np.uint8 if emu.header.output_dtype == int(DType.UINT8) else np.int8
+    res       = emu.run(q_in, max_k_chunk=(max_k_chunk if max_k_chunk > 0 else 65536))
+    return np.asarray(res, dtype=out_np_dt).reshape(-1).copy()
+
+
+# Tier 3: Host C99 Software-HAL Runtime ------------------------------------------------------------
+
+class HostCSWRuntime:
+    """Cached native host `gcc` C99 runtime wrapper (`litexnn_hal_sw.c`)."""
+
+    _CACHE: dict[Path, ctypes.CDLL] = {}
+
+    def __init__(self, work_dir: Path | str):
+        self.work_dir = Path(work_dir).resolve()
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        so_path = self.work_dir / "liblitexnn_harness_host_sw.so"
+        if so_path not in self._CACHE or not so_path.is_file():
+            subprocess.run(
+                [
+                    "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-shared", "-fPIC", f"-I{get_include_dir()}",
+                    *get_host_sources(), "-o", str(so_path),
+                ],
+                check=True,
+            )
+            lib = ctypes.CDLL(str(so_path))
+            self._bind(lib)
+            self._CACHE[so_path] = lib
+        self.lib = self._CACHE[so_path]
+
+    @staticmethod
+    def _bind(lib: ctypes.CDLL) -> None:
+        lib.litexnn_init.argtypes = [
+            ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+        ]
+        lib.litexnn_init.restype = ctypes.c_int
+        lib.litexnn_run.argtypes = [ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_void_p]
+        lib.litexnn_run.restype  = ctypes.c_int
+        lib.litexnn_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
+        lib.litexnn_set_max_k_chunk.restype  = None
+        lib.litexnn_set_layer_prof_buffer.argtypes = [
+            ctypes.POINTER(CContext), ctypes.POINTER(CLayerProf), ctypes.c_uint32,
+        ]
+        lib.litexnn_set_layer_prof_buffer.restype = None
+        lib.litexnn_get_last_stats.argtypes = [ctypes.POINTER(CContext), ctypes.POINTER(CRunStats)]
+        lib.litexnn_get_last_stats.restype  = None
+        lib.litexnn_hal_sw_set_caps.argtypes = [ctypes.POINTER(CHwCaps)]
+        lib.litexnn_hal_sw_set_caps.restype  = None
+        lib.litexnn_hal_sw_reset_default_caps.argtypes = []
+        lib.litexnn_hal_sw_reset_default_caps.restype  = None
+        lib.litexnn_hal_run_tile.argtypes = [
+            ctypes.c_uint8, ctypes.POINTER(CTileDesc),
+            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.litexnn_hal_run_tile.restype = ctypes.c_int
+
+    def set_caps(self, cfg: HardwareConfig) -> None:
+        caps = hw_caps_from_config(cfg)
+        self.lib.litexnn_hal_sw_set_caps(ctypes.byref(caps))
+
+    def check_init(self, pkg_bytes: bytes, cfg: HardwareConfig) -> int:
+        self.set_caps(cfg)
+        hdr     = PackageHeader.unpack(pkg_bytes)
+        pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
+        arn_buf = AlignedBuffer(max(64, hdr.arena_bytes))
+        ctx     = CContext()
+        return int(self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
+
+    def run_tile(self, desc: CTileDesc, cfg: HardwareConfig | None = None) -> tuple[int, int, int]:
+        if cfg is not None:
+            self.set_caps(cfg)
+        cyc = ctypes.c_uint32(0)
+        stl = ctypes.c_uint32(0)
+        rc  = int(self.lib.litexnn_hal_run_tile(0, ctypes.byref(desc), ctypes.byref(cyc), ctypes.byref(stl)))
+        return rc, int(cyc.value), int(stl.value)
+
+    def run_package(
+        self,
+        pkg_bytes: bytes,
+        q_in: np.ndarray,
+        cfg: HardwareConfig,
+        max_k_chunk: int = 0,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Execute `pkg_bytes` on the native C99 runtime + SW Tile HAL."""
+        self.set_caps(cfg)
+        hdr       = PackageHeader.unpack(pkg_bytes)
+        out_np_dt = np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8
+
+        pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
+        arn_buf = AlignedBuffer(max(64, hdr.arena_bytes))
+        in_raw  = np.ascontiguousarray(q_in).tobytes()
+        in_buf  = AlignedBuffer(max(64, len(in_raw)), in_raw)
+        out_buf = AlignedBuffer(max(64, hdr.output_bytes))
+
+        ctx      = CContext()
+        prof_cap = max(16, hdr.num_layers + 4)
+        prof_arr = (CLayerProf * prof_cap)()
+
+        rc = int(self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
+        if rc != LITEXNN_OK:
+            raise RuntimeError(f"Host C99 litexnn_init failed with rc={rc} on {cfg.features_expr}.")
+        self.lib.litexnn_set_layer_prof_buffer(ctypes.byref(ctx), prof_arr, prof_cap)
+        if max_k_chunk > 0:
+            self.lib.litexnn_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
+
+        rc = int(self.lib.litexnn_run(ctypes.byref(ctx), in_buf.addr, out_buf.addr))
+        if rc != LITEXNN_OK:
+            raise RuntimeError(f"Host C99 litexnn_run failed with rc={rc} on {cfg.features_expr}.")
+
+        stats = CRunStats()
+        self.lib.litexnn_get_last_stats(ctypes.byref(ctx), ctypes.byref(stats))
+        out_arr = np.frombuffer(out_buf.read_bytes(hdr.output_bytes, 0), dtype=out_np_dt).copy()
+
+        layer_profs = [
+            {
+                "total_cycles":    int(prof_arr[i].total_cycles),
+                "hw_cycles":       int(prof_arr[i].hw_cycles),
+                "hw_stall_cycles": int(prof_arr[i].hw_stall_cycles),
+                "im2col_cycles":   int(prof_arr[i].im2col_cycles),
+                "compact_cycles":  int(prof_arr[i].compact_cycles),
+                "cpu_op_cycles":   int(prof_arr[i].cpu_op_cycles),
+                "tile_dispatches": int(prof_arr[i].tile_dispatches),
+            }
+            for i in range(int(stats.profiled_layers))
+        ]
+        meta = {
+            "hw_layers":        int(stats.hw_layers),
+            "cpu_layers":       int(stats.cpu_layers),
+            "tile_dispatches":  int(stats.tile_dispatches),
+            "cache_sync_count": int(stats.cache_sync_count),
+            "hw_cycles":        int(stats.hw_cycles),
+            "layer_profs":      layer_profs,
+        }
+        return out_arr, meta
+
+
+# Shared C `litexnn_hal_litex.c` Live CSR Bridge (Used by BOTH Migen & Vivado `xsim`) --------------
+
+class _RTLBridgeLibrary:
+    """Compiles `litexnn_runtime.c + litexnn_hal_litex.c` bridged via CSR callbacks to Migen/`xsim`."""
+
+    MAX_QUEUED_JOBS = 8192
+    _CACHE: dict[Path, ctypes.CDLL] = {}
+
+    def __init__(self, work_dir: Path | str):
+        wdir      = Path(work_dir).resolve()
+        wdir.mkdir(parents=True, exist_ok=True)
+        bridge_so = wdir / "liblitexnn_harness_rtl_bridge.so"
+        if bridge_so not in self._CACHE or not bridge_so.is_file():
+            bridge_c = wdir / "harness_rtl_bridge.c"
+            bridge_c.write_text(f"""
+#include <stddef.h>
+#include <stdint.h>
+#include "litexnn_hal.h"
+
+#define RTL_BRIDGE_MAX_JOBS {self.MAX_QUEUED_JOBS}u
+
+typedef void (*litexnn_rtl_flush_fn)(void);
+
+static uint32_t             g_csr[32];
+static uintptr_t            g_dram_base = 0u;
+static uint32_t             g_jobs[RTL_BRIDGE_MAX_JOBS * 15u];
+static uint32_t             g_job_cnt   = 0u;
+static litexnn_rtl_flush_fn g_flush_cb  = NULL;
+
+#define CSR_LITEXNN_CAPS0_ADDR 1
+#define LITEXNN_DMA_BASE_OFFSET (g_dram_base)
+
+static inline uint32_t litexnn_caps0_read(void)             {{ return g_csr[0]; }}
+static inline uint32_t litexnn_caps1_read(void)             {{ return g_csr[1]; }}
+static inline uint32_t litexnn_dtype_mask_read(void)        {{ return g_csr[2]; }}
+static inline uint32_t litexnn_status_read(void)            {{ return g_csr[4]; }}
+static inline uint32_t litexnn_perf_cycles_read(void)       {{ return g_csr[14]; }}
+static inline uint32_t litexnn_perf_stall_cycles_read(void) {{ return g_csr[15]; }}
+static inline uint32_t litexnn_feature_mask_read(void)      {{ return g_csr[16]; }}
+
+static inline void litexnn_flags_write(uint32_t v)          {{ g_csr[5]  = v; }}
+static inline void litexnn_in_base_write(uint32_t v)        {{ g_csr[6]  = v; }}
+static inline void litexnn_weight_base_write(uint32_t v)    {{ g_csr[7]  = v; }}
+static inline void litexnn_epi_base_write(uint32_t v)       {{ g_csr[8]  = v; }}
+static inline void litexnn_out_base_write(uint32_t v)       {{ g_csr[9]  = v; }}
+static inline void litexnn_in_row_stride_write(uint32_t v)  {{ g_csr[10] = v; }}
+static inline void litexnn_out_row_stride_write(uint32_t v) {{ g_csr[11] = v; }}
+static inline void litexnn_k_len_write(uint32_t v)          {{ g_csr[12] = v; }}
+static inline void litexnn_quant_cfg_write(uint32_t v)      {{ g_csr[13] = v; }}
+static inline void litexnn_in2_base_write(uint32_t v)       {{ g_csr[17] = v; }}
+static inline void litexnn_in2_stride_write(uint32_t v)     {{ g_csr[18] = v; }}
+static inline void litexnn_spatial_cfg_write(uint32_t v)    {{ g_csr[19] = v; }}
+static inline void litexnn_window_cfg_write(uint32_t v)     {{ g_csr[20] = v; }}
+static inline void litexnn_pad_zp_cfg_write(uint32_t v)     {{ g_csr[21] = v; }}
+static inline void litexnn_tile_coord_write(uint32_t v)     {{ g_csr[22] = v; }}
+
+static inline void litexnn_ctrl_write(uint32_t v)
+{{
+    g_csr[3] = v;
+    if ((v & LITEXNN_CTRL_START) != 0u) {{
+        if (g_job_cnt >= RTL_BRIDGE_MAX_JOBS && g_flush_cb != NULL) {{
+            g_flush_cb();
+        }}
+        if (g_job_cnt < RTL_BRIDGE_MAX_JOBS) {{
+            uint32_t *d = &g_jobs[g_job_cnt * 15u];
+            d[0]  = g_csr[5];
+            d[1]  = g_csr[6];
+            d[2]  = g_csr[7];
+            d[3]  = g_csr[8];
+            d[4]  = g_csr[9];
+            d[5]  = g_csr[10];
+            d[6]  = g_csr[11];
+            d[7]  = g_csr[12];
+            d[8]  = g_csr[13];
+            d[9]  = g_csr[17];
+            d[10] = g_csr[18];
+            d[11] = g_csr[19];
+            d[12] = (g_job_cnt == 0u) ? (g_csr[20] & ~LITEXNN_WINDOW_REUSE_LUT) : g_csr[20];
+            d[13] = g_csr[21];
+            d[14] = g_csr[22];
+            g_job_cnt += 1u;
+            g_csr[4]  = LITEXNN_STATUS_DONE;
+            g_csr[14] = 1u;
+            g_csr[15] = 0u;
+        }}
+    }}
+}}
+
+#define litexnn_hal_sync_for_cpu   litexnn_hal_sync_for_cpu_inner
+#define litexnn_hal_sync_for_device litexnn_hal_sync_for_device_inner
+#include "litexnn_hal_litex.c"
+#undef litexnn_hal_sync_for_cpu
+#undef litexnn_hal_sync_for_device
+
+void litexnn_hal_sync_for_cpu(const void *addr, uint32_t bytes)
+{{
+    litexnn_hal_sync_for_cpu_inner(addr, bytes);
+    if (g_job_cnt > 0u && g_flush_cb != NULL) {{
+        g_flush_cb();
+    }}
+}}
+
+void litexnn_hal_sync_for_device(const void *addr, uint32_t bytes)
+{{
+    litexnn_hal_sync_for_device_inner(addr, bytes);
+}}
+
+#include "litexnn_runtime.h"
+int __real_litexnn_im2col_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    const int8_t               *src,
+    uint32_t                    src_c_stride,
+    uint32_t                    group_idx,
+    uint32_t                    num_groups,
+    int8_t                     *dst);
+
+int __wrap_litexnn_im2col_nhwc_ex(
+    const litexnn_layer_desc_t *layer,
+    const int8_t               *src,
+    uint32_t                    src_c_stride,
+    uint32_t                    group_idx,
+    uint32_t                    num_groups,
+    int8_t                     *dst)
+{{
+    if (g_job_cnt > 0u && g_flush_cb != NULL) {{
+        g_flush_cb();
+    }}
+    return __real_litexnn_im2col_nhwc_ex(layer, src, src_c_stride, group_idx, num_groups, dst);
+}}
+
+int __real_litexnn_pad_2d_ex(
+    uint32_t m_rows, uint32_t k_cols, uint32_t src_row_stride,
+    uint32_t m_padded, uint32_t k_padded, uint8_t pad_byte,
+    const int8_t *src, int8_t *dst);
+
+int __wrap_litexnn_pad_2d_ex(
+    uint32_t m_rows, uint32_t k_cols, uint32_t src_row_stride,
+    uint32_t m_padded, uint32_t k_padded, uint8_t pad_byte,
+    const int8_t *src, int8_t *dst)
+{{
+    if (g_job_cnt > 0u && g_flush_cb != NULL) {{
+        g_flush_cb();
+    }}
+    return __real_litexnn_pad_2d_ex(m_rows, k_cols, src_row_stride, m_padded, k_padded, pad_byte, src, dst);
+}}
+
+void rtl_bridge_configure(
+    uintptr_t dram_base,
+    uint32_t caps0,
+    uint32_t caps1,
+    uint32_t dtype_mask,
+    uint32_t feature_mask,
+    litexnn_rtl_flush_fn cb)
+{{
+    g_dram_base = dram_base;
+    g_csr[0]    = caps0;
+    g_csr[1]    = caps1;
+    g_csr[2]    = dtype_mask;
+    g_csr[4]    = LITEXNN_STATUS_DONE;
+    g_csr[16]   = feature_mask;
+    g_job_cnt   = 0u;
+    g_flush_cb  = cb;
+}}
+
+uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
+{{
+    uint32_t n = g_job_cnt;
+    if (out_words != NULL && n > 0u) {{
+        for (uint32_t i = 0u; i < n * 15u; ++i) {{
+            out_words[i] = g_jobs[i];
+        }}
+    }}
+    g_job_cnt = 0u;
+    return n;
+}}
+""", encoding="utf-8")
+
+            c_files = [
+                str(bridge_c),
+                *[str(p) for p in get_host_sources() if not str(p).endswith("litexnn_hal_sw.c")],
+            ]
+            subprocess.run(
+                [
+                    "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-shared", "-fPIC",
+                    "-Wl,--wrap=litexnn_im2col_nhwc_ex",
+                    "-Wl,--wrap=litexnn_pad_2d_ex",
+                    f"-I{get_include_dir()}", f"-I{get_src_dir()}",
+                    *c_files, "-o", str(bridge_so),
+                ],
+                check=True,
+            )
+            lib = ctypes.CDLL(str(bridge_so))
+            lib.litexnn_init.argtypes = [
+                ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
+            ]
+            lib.litexnn_init.restype = ctypes.c_int
+            lib.litexnn_run.argtypes = [ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_void_p]
+            lib.litexnn_run.restype  = ctypes.c_int
+            lib.litexnn_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
+            lib.litexnn_set_max_k_chunk.restype  = None
+            lib.rtl_bridge_configure.argtypes = [
+                ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+            ]
+            lib.rtl_bridge_configure.restype = None
+            lib.rtl_bridge_pop_jobs.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
+            lib.rtl_bridge_pop_jobs.restype  = ctypes.c_uint32
+            self._CACHE[bridge_so] = lib
+        self.lib = self._CACHE[bridge_so]
+
+    def execute_with_executor(
+        self,
+        pkg_bytes: bytes,
+        q_in: np.ndarray,
+        cfg: HardwareConfig,
+        batch_executor,
+        max_k_chunk: int = 0,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Run `litexnn_run` while flushing hardware tile batches through `batch_executor(mem, jobs)`."""
+        hdr       = PackageHeader.unpack(pkg_bytes)
+        out_np_dt = np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8
+        pkg_off   = 0
+        arena_off = align_up(len(pkg_bytes) + 256, 256)
+        in_off    = align_up(arena_off + hdr.arena_bytes + 256, 64)
+        out_off   = align_up(in_off + align_up(q_in.nbytes, 64) + 64, 64)
+        tot_bytes = align_up(out_off + align_up(hdr.output_bytes, 64) + 64, 64)
+
+        dram   = AlignedBuffer(tot_bytes)
+        in_raw = np.ascontiguousarray(q_in).tobytes()
+        ctypes.memmove(dram.addr + pkg_off, pkg_bytes, len(pkg_bytes))
+        ctypes.memmove(dram.addr + in_off,  in_raw,    len(in_raw))
+
+        words_buf    = (ctypes.c_uint32 * (self.MAX_QUEUED_JOBS * 15))()
+        tot_tiles    = 0
+        tot_cycles   = 0
+        tot_stalls   = 0
+        flush_calls  = 0
+        cb_error: list[BaseException] = []
+
+        @ctypes.CFUNCTYPE(None)
+        def _flush_cb():
+            nonlocal tot_tiles, tot_cycles, tot_stalls, flush_calls
+            if cb_error:
+                return
+            try:
+                n_jobs = int(self.lib.rtl_bridge_pop_jobs(words_buf))
+                if n_jobs == 0:
+                    return
+                flush_calls += 1
+                tot_tiles   += n_jobs
+                jobs = [
+                    tuple(int(words_buf[j * 15 + k]) for k in range(15))
+                    for j in range(n_jobs)
+                ]
+                cur_img = dram.read_bytes(tot_bytes, 0)
+                new_img, cyc, stl = batch_executor(cur_img, jobs, flush_calls)
+                tot_cycles += int(cyc)
+                tot_stalls += int(stl)
+                ctypes.memmove(dram.addr, bytes(new_img[:tot_bytes]), tot_bytes)
+            except BaseException as exc:
+                cb_error.append(exc)
+
+        self.lib.rtl_bridge_configure(
+            dram.addr,
+            cfg.hw_caps_word0,
+            cfg.hw_caps_word1,
+            cfg.dtype_mask,
+            cfg.feature_mask,
+            ctypes.cast(_flush_cb, ctypes.c_void_p),
+        )
+        try:
+            ctx = CContext()
+            rc  = int(
+                self.lib.litexnn_init(
+                    ctypes.byref(ctx), dram.addr + pkg_off, len(pkg_bytes),
+                    dram.addr + arena_off, hdr.arena_bytes,
+                )
+            )
+            if rc != LITEXNN_OK:
+                raise RuntimeError(f"RTL-bridged litexnn_init failed with rc={rc} on {cfg.features_expr}.")
+            if max_k_chunk > 0:
+                self.lib.litexnn_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
+            rc = int(self.lib.litexnn_run(ctypes.byref(ctx), dram.addr + in_off, dram.addr + out_off))
+            if cb_error:
+                raise cb_error[0]
+            if rc != LITEXNN_OK:
+                raise RuntimeError(f"RTL-bridged litexnn_run failed with rc={rc} on {cfg.features_expr}.")
+            _flush_cb()
+            if cb_error:
+                raise cb_error[0]
+        finally:
+            self.lib.rtl_bridge_configure(0, 0, 0, 0, 0, None)
+
+        out_raw = dram.read_bytes(hdr.output_bytes, out_off)
+        out_arr = np.frombuffer(out_raw, dtype=out_np_dt).copy()
+        return out_arr, {
+            "dispatched_tiles": tot_tiles,
+            "rtl_cycles":       tot_cycles,
+            "rtl_stalls":       tot_stalls,
+            "flush_batches":    flush_calls,
+        }
+
+
+# Tier 4A: Migen Cycle-Accurate RTL Simulation Backend ---------------------------------------------
+
+class MigenRTLRunner:
+    """End-to-end Migen RTL simulator pairing `EngineDMAHarness` + `make_axi_stream_protocol_monitor`."""
+
+    def __init__(self, work_dir: Path | str, stall_prob: float = 0.15):
+        self.bridge     = _RTLBridgeLibrary(work_dir)
+        self.stall_prob = stall_prob
+
+    def run_jobs_direct(
+        self,
+        cfg: HardwareConfig,
+        mem_init: bytes | bytearray,
+        jobs: list[tuple[int, ...]],
+        seed: int = 0x2026,
+        stall_prob: float | None = None,
+    ) -> tuple[bytearray, int, int]:
+        """Run a list of 15-word hardware tile jobs on Migen `EngineDMAHarness` without `soft_reset` between jobs."""
+        dut       = EngineDMAHarness(cfg, addr_width=20, fifo_depth=32, expose_port_ios=False)
+        dma_bytes = cfg.dma_bus_width // 8
+        mem_bytes = bytearray(align_up(max(64, len(mem_init)), max(64, dma_bytes)))
+        mem_bytes[: len(mem_init)] = mem_init
+
+        sp        = self.stall_prob if stall_prob is None else stall_prob
+        dram_gen  = make_native_dram_sim_model(dut.rd_port, dut.wr_port, mem_bytes, rd_latency=2, stall_prob=sp, seed=seed)
+        mon_gen   = make_axi_stream_protocol_monitor(dut.engine)
+        totals    = [0, 0]
+
+        def tb():
+            if (yield dut.sts_feat_mask) != int(cfg.feature_mask):
+                raise AssertionError(f"Migen feature_mask mismatch: got={(yield dut.sts_feat_mask)} exp={cfg.feature_mask}")
+            for idx, jb in enumerate(jobs):
+                yield dut.cfg_flags.eq(jb[0])
+                yield dut.cfg_in_base.eq(jb[1])
+                yield dut.cfg_w_base.eq(jb[2])
+                yield dut.cfg_epi_base.eq(jb[3])
+                yield dut.cfg_out_base.eq(jb[4])
+                yield dut.cfg_in_stride.eq(jb[5])
+                yield dut.cfg_out_stride.eq(jb[6])
+                yield dut.cfg_k_len.eq(jb[7])
+                yield dut.cfg_quant.eq(jb[8])
+                yield dut.cfg_in2_base.eq(jb[9])
+                yield dut.cfg_in2_stride.eq(jb[10])
+                yield dut.cfg_spatial.eq(jb[11])
+                yield dut.cfg_window.eq(jb[12])
+                yield dut.cfg_pad_zp.eq(jb[13])
+                yield dut.cfg_tile_coord.eq(jb[14])
+                yield
+                yield dut.cmd_start.eq(1)
+                yield
+                yield dut.cmd_start.eq(0)
+                yield
+
+                timeout = 0
+                while not ((yield dut.sts_done) and not (yield dut.sts_busy)):
+                    yield
+                    timeout += 1
+                    if timeout > 500_000:
+                        raise TimeoutError(f"Migen job {idx} timed out (flags=0x{jb[0]:08x})!")
+
+                if (yield dut.sts_dma_err) or (yield dut.sts_cfg_err):
+                    raise AssertionError(
+                        f"Migen job {idx} error: dma_err={(yield dut.sts_dma_err)} cfg_err={(yield dut.sts_cfg_err)} flags=0x{jb[0]:08x}"
+                    )
+                totals[0] += int((yield dut.sts_cycles))
+                totals[1] += int((yield dut.sts_stalls))
+
+        run_simulation(dut, [tb(), dram_gen, mon_gen])
+        return mem_bytes, totals[0], totals[1]
+
+    def run_package(
+        self,
+        pkg_bytes: bytes,
+        q_in: np.ndarray,
+        cfg: HardwareConfig,
+        max_k_chunk: int = 0,
+        seed: int = 0x2026,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        def _exec(cur_img: bytes, jobs: list[tuple[int, ...]], batch_idx: int):
+            return self.run_jobs_direct(cfg, cur_img, jobs, seed=(seed ^ batch_idx))
+
+        return self.bridge.execute_with_executor(pkg_bytes, q_in, cfg, _exec, max_k_chunk=max_k_chunk)
+
+
+# Tier 4B: Vivado `xsim` Snapshot RTL Simulation Backend -------------------------------------------
+
+def is_vivado_xsim_available() -> bool:
+    return (
+        (VIVADO_BIN / "xvlog").is_file() and
+        (VIVADO_BIN / "xelab").is_file() and
+        (VIVADO_BIN / "xsim").is_file()
+    )
+
+
+class XSimSnapshotRunner:
+    """Cached Vivado `xvlog` + `xelab` snapshot runner parameterized by `HardwareConfig`."""
+
+    ADDR_WIDTH = 18  # Up to 262,144 words (4 MiB @ 128-bit DMA)
+    MAX_WORDS  = 1 << ADDR_WIDTH
+    MAX_JOBS   = _RTLBridgeLibrary.MAX_QUEUED_JOBS
+    _SNAPSHOT_CACHE: dict[tuple[Path, str], "XSimSnapshotRunner"] = {}
+
+    @classmethod
+    def get_or_build(cls, work_dir: Path | str, cfg: HardwareConfig) -> "XSimSnapshotRunner":
+        wdir = Path(work_dir).resolve()
+        key_str = (
+            f"tm{cfg.tile_m}_tn{cfg.tile_n}_tk{cfg.tile_k}_"
+            f"sk{cfg.simd_k}_ln{cfg.lanes_n}_dw{cfg.dma_bus_width}_fm{cfg.feature_mask:02x}"
+        )
+        cache_key = (wdir, key_str)
+        if cache_key not in cls._SNAPSHOT_CACHE:
+            cls._SNAPSHOT_CACHE[cache_key] = cls(wdir, key_str, cfg)
+        return cls._SNAPSHOT_CACHE[cache_key]
+
+    def __init__(self, work_dir: Path, tag: str, cfg: HardwareConfig):
+        self.cfg       = cfg
+        self.tag       = hashlib.md5(tag.encode("utf-8")).hexdigest()[:10]
+        self.sim_dir   = work_dir / f"xsim_{tag}"
+        self.sim_dir.mkdir(parents=True, exist_ok=True)
+        self.available = is_vivado_xsim_available()
+        if not self.available:
+            return
+
+        dw        = cfg.dma_bus_width
+        db        = dw // 8
+        mod_name  = f"xsim_dut_{self.tag}"
+        tb_name   = f"tb_{self.tag}"
+        self.snap = f"snap_{self.tag}"
+
+        snap_dir = self.sim_dir / "xsim.dir" / self.snap
+        self.env = os.environ.copy()
+        self.env["PATH"] = f"{VIVADO_BIN}:/root/conda_envs/litexR1/bin:{self.env.get('PATH', '')}"
+        if os.path.isdir("/usr/lib/x86_64-linux-gnu"):
+            self.env["LIBRARY_PATH"] = f"/usr/lib/x86_64-linux-gnu:{self.env.get('LIBRARY_PATH', '')}".rstrip(":")
+
+        if snap_dir.is_dir():
+            return
+
+        dut   = EngineDMAHarness(cfg, addr_width=self.ADDR_WIDTH, fifo_depth=32, expose_port_ios=True)
+        v_dut = self.sim_dir / f"{mod_name}.v"
+        verilog.convert(dut, ios=dut.ios(), name=mod_name).write(str(v_dut))
+
+        tb_sv = self.sim_dir / f"{tb_name}.sv"
+        tb_sv.write_text(f"""`timescale 1ns/1ps
+module dram_sim_{self.tag} (
+    input  wire            clk, rst,
+    input  wire [1:0]      dram_mode,
+    input  wire [31:0]     seed_in,
+    input  wire            rd_cmd_valid, output wire rd_cmd_ready, input wire [{self.ADDR_WIDTH - 1}:0] rd_cmd_addr,
+    output reg             rd_rdata_valid, output reg [{dw - 1}:0] rd_rdata_data,
+    input  wire            wr_cmd_valid, output wire wr_cmd_ready, input wire [{self.ADDR_WIDTH - 1}:0] wr_cmd_addr,
+    input  wire            wr_wdata_valid, output wire wr_wdata_ready, input wire [{db - 1}:0] wr_wdata_we, input wire [{dw - 1}:0] wr_wdata_data,
+    output reg  [31:0]     rd_beat_cnt
+);
+    reg [{dw - 1}:0] mem [0:{self.MAX_WORDS - 1}];
+    reg [31:0]       lfsr = 32'hCAFE_2026;
+    reg [2:0]        bw_cnt = 3'd0;
+    reg [{self.ADDR_WIDTH - 1}:0] rd_q [0:63];
+    reg [3:0]        rd_l [0:63];
+    integer          rh = 0, rt = 0, rc = 0;
+    reg [{self.ADDR_WIDTH - 1}:0] wr_q [0:63];
+    integer          wh = 0, wt = 0, wc = 0, k;
+
+    wire is_ideal  = (dram_mode == 2'd1);
+    wire is_bw_lim = (dram_mode == 2'd2);
+
+    assign rd_cmd_ready   = (!rst) && (rc < 60) && (is_ideal || is_bw_lim || (lfsr[0] | lfsr[2] | lfsr[11]));
+    assign wr_cmd_ready   = (!rst) && (wc < 60) && (is_ideal || is_bw_lim || (lfsr[1] | lfsr[4] | lfsr[12]));
+    assign wr_wdata_ready = (!rst) && (wc > 0)  && (is_ideal || is_bw_lim || (lfsr[3] | lfsr[5] | lfsr[13]));
+
+    always @(posedge clk) begin
+        if (rst) begin
+            rd_rdata_valid <= 0;
+            rd_rdata_data  <= 0;
+            rd_beat_cnt    <= 0;
+            bw_cnt         <= 0;
+            lfsr           <= (seed_in != 32'd0) ? seed_in : 32'hCAFE_2026;
+            rh <= 0; rt <= 0; rc <= 0; wh <= 0; wt <= 0; wc <= 0;
+        end else begin
+            lfsr <= {{lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1] ^ lfsr[0]}};
+            bw_cnt <= bw_cnt + 3'd1;
+            rd_rdata_valid <= 0;
+            for (k = 0; k < rc; k = k + 1)
+                if (rd_l[(rh + k) % 64] > 0) rd_l[(rh + k) % 64] <= rd_l[(rh + k) % 64] - 1'b1;
+            if (rc > 0 && rd_l[rh] == 0 && (is_ideal || (is_bw_lim ? (bw_cnt == 3'd0) : (lfsr[6] | lfsr[7] | lfsr[14])))) begin
+                rd_rdata_valid <= 1'b1;
+                rd_rdata_data  <= mem[rd_q[rh]];
+                rd_beat_cnt    <= rd_beat_cnt + 32'd1;
+                rh <= (rh + 1) % 64;
+                rc <= rc - 1 + ((rd_cmd_valid && rd_cmd_ready) ? 1 : 0);
+            end else if (rd_cmd_valid && rd_cmd_ready) begin
+                rc <= rc + 1;
+            end
+            if (rd_cmd_valid && rd_cmd_ready) begin
+                rd_q[rt] <= rd_cmd_addr;
+                rd_l[rt] <= (is_ideal || is_bw_lim) ? 4'd0 : (4'd1 + lfsr[9:8]);
+                rt <= (rt + 1) % 64;
+            end
+            if (wr_cmd_valid && wr_cmd_ready) begin
+                wr_q[wt] <= wr_cmd_addr;
+                wt <= (wt + 1) % 64;
+            end
+            if (wr_wdata_valid && wr_wdata_ready) begin
+                for (k = 0; k < {db}; k = k + 1)
+                    if (wr_wdata_we[k]) mem[wr_q[wh]][k*8 +: 8] <= wr_wdata_data[k*8 +: 8];
+                wh <= (wh + 1) % 64;
+            end
+            case ({{wr_cmd_valid && wr_cmd_ready, wr_wdata_valid && wr_wdata_ready}})
+                2'b10: wc <= wc + 1;
+                2'b01: wc <= wc - 1;
+                default: ;
+            endcase
+        end
+    end
+endmodule
+
+module {tb_name};
+    reg sys_clk = 0, sys_rst = 1;
+    always #5 sys_clk = ~sys_clk;
+
+    reg        c_start = 0, c_srst = 0;
+    reg [31:0] c_fl = 0, c_ib = 0, c_wb = 0, c_eb = 0, c_ob = 0, c_is = 0, c_os = 0, c_kl = 0, c_qt = 0;
+    reg [31:0] c_i2b = 0, c_i2s = 0, c_sp = 0, c_wn = 0, c_pd = 0, c_tc = 0;
+    wire       c_busy, c_done, c_derr, c_cerr;
+    wire [31:0] c_fm, c_cy, c_st;
+    wire       rc_v, rc_r, rd_v, wc_v, wc_r, wd_v, wd_r;
+    wire [{self.ADDR_WIDTH - 1}:0] rc_a, wc_a;
+    wire [{db - 1}:0] wd_we;
+    wire [{dw - 1}:0] rd_d, wd_d;
+
+    reg [31:0] sim_cfg [0:3];
+    reg [31:0] jobs_flat [0:{self.MAX_JOBS * 15 - 1}];
+    reg [31:0] seed_reg = 32'hCAFE_2026;
+    reg [1:0]  dram_mode_reg = 2'd0;
+    wire [31:0] dram_rd_beats;
+
+    {mod_name} u_dut (
+        .sys_clk(sys_clk), .sys_rst(sys_rst),
+        .cmd_start(c_start), .cmd_soft_reset(c_srst),
+        .cfg_flags(c_fl), .cfg_in_base(c_ib), .cfg_w_base(c_wb), .cfg_epi_base(c_eb), .cfg_out_base(c_ob),
+        .cfg_in_stride(c_is), .cfg_out_stride(c_os), .cfg_k_len(c_kl), .cfg_quant(c_qt),
+        .cfg_in2_base(c_i2b), .cfg_in2_stride(c_i2s), .cfg_spatial(c_sp), .cfg_window(c_wn),
+        .cfg_pad_zp(c_pd), .cfg_tile_coord(c_tc),
+        .sts_busy(c_busy), .sts_done(c_done), .sts_dma_err(c_derr), .sts_cfg_err(c_cerr),
+        .sts_feat_mask(c_fm), .sts_cycles(c_cy), .sts_stalls(c_st),
+        .rd_cmd_valid(rc_v), .rd_cmd_ready(rc_r), .rd_cmd_addr(rc_a), .rd_rdata_valid(rd_v), .rd_rdata_data(rd_d),
+        .wr_cmd_valid(wc_v), .wr_cmd_ready(wc_r), .wr_cmd_addr(wc_a), .wr_wdata_valid(wd_v), .wr_wdata_ready(wd_r), .wr_wdata_we(wd_we), .wr_wdata_data(wd_d)
+    );
+
+    dram_sim_{self.tag} u_dram (
+        .clk(sys_clk), .rst(sys_rst), .dram_mode(dram_mode_reg), .seed_in(seed_reg),
+        .rd_cmd_valid(rc_v), .rd_cmd_ready(rc_r), .rd_cmd_addr(rc_a), .rd_rdata_valid(rd_v), .rd_rdata_data(rd_d),
+        .wr_cmd_valid(wc_v), .wr_cmd_ready(wc_r), .wr_cmd_addr(wc_a), .wr_wdata_valid(wd_v), .wr_wdata_ready(wd_r), .wr_wdata_we(wd_we), .wr_wdata_data(wd_d),
+        .rd_beat_cnt(dram_rd_beats)
+    );
+
+    integer n_jobs, end_word, j, base_i, t;
+    longint unsigned tot_cy = 0, tot_st = 0;
+
+    initial begin
+        $readmemh("sim_cfg.hex", sim_cfg);
+        n_jobs        = sim_cfg[0];
+        end_word      = sim_cfg[1];
+        seed_reg      = sim_cfg[2];
+        dram_mode_reg = sim_cfg[3][1:0];
+        $readmemh("mem_init.hex", u_dram.mem, 0, end_word);
+        if (n_jobs > 0)
+            $readmemh("jobs_in.hex", jobs_flat, 0, n_jobs * 15 - 1);
+
+        repeat (6) @(posedge sys_clk);
+        sys_rst <= 0;
+        repeat (2) @(posedge sys_clk);
+        if (c_fm !== 32'd{int(cfg.feature_mask)})
+            $fatal(1, "Expected feature_mask=0x%x, got 0x%x", 32'd{int(cfg.feature_mask)}, c_fm);
+
+        for (j = 0; j < n_jobs; j = j + 1) begin
+            base_i = j * 15;
+            @(posedge sys_clk);
+            c_fl  <= jobs_flat[base_i + 0];
+            c_ib  <= jobs_flat[base_i + 1];
+            c_wb  <= jobs_flat[base_i + 2];
+            c_eb  <= jobs_flat[base_i + 3];
+            c_ob  <= jobs_flat[base_i + 4];
+            c_is  <= jobs_flat[base_i + 5];
+            c_os  <= jobs_flat[base_i + 6];
+            c_kl  <= jobs_flat[base_i + 7];
+            c_qt  <= jobs_flat[base_i + 8];
+            c_i2b <= jobs_flat[base_i + 9];
+            c_i2s <= jobs_flat[base_i + 10];
+            c_sp  <= jobs_flat[base_i + 11];
+            c_wn  <= jobs_flat[base_i + 12];
+            c_pd  <= jobs_flat[base_i + 13];
+            c_tc  <= jobs_flat[base_i + 14];
+            @(posedge sys_clk); c_start <= 1'b1;
+            @(posedge sys_clk); c_start <= 1'b0;
+            @(posedge sys_clk);
+            t = 0;
+            while (!(c_done && !c_busy) && t < 3000000) begin
+                @(posedge sys_clk);
+                t = t + 1;
+            end
+            if (!c_done || c_busy || c_derr || c_cerr) begin
+                $display("XSIM_JOB_FAIL idx=%0d done=%b busy=%b derr=%b cerr=%b t=%0d fl=0x%08x",
+                         j, c_done, c_busy, c_derr, c_cerr, t, c_fl);
+                $fatal(1);
+            end
+            tot_cy = tot_cy + c_cy;
+            tot_st = tot_st + c_st;
+        end
+
+        $writememh("mem_out.hex", u_dram.mem, 0, end_word);
+        $display("XSIM_BATCH_OK jobs=%0d cy=%0d st=%0d rb=%0d", n_jobs, tot_cy, tot_st, dram_rd_beats);
+        $finish;
+    end
+endmodule
+""", encoding="utf-8")
+
+        for cmd in [
+            [str(VIVADO_BIN / "xvlog"), "-sv", str(v_dut), str(tb_sv)],
+            [str(VIVADO_BIN / "xelab"), tb_name, "-s", self.snap, "-debug", "off"],
+        ]:
+            proc = subprocess.run(cmd, cwd=str(self.sim_dir), env=self.env, capture_output=True, text=True)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Vivado compile failed ({cmd[0]}):\n{proc.stdout}\n{proc.stderr}")
+
+    def run_jobs(
+        self,
+        mem_init: bytes | bytearray,
+        jobs: list[tuple[int, ...]],
+        seed: int = 0x5A3F2026,
+        dram_mode: int = 0,
+    ) -> tuple[bytearray, int, int]:
+        if not self.available:
+            raise RuntimeError(f"Vivado xsim not found under {VIVADO_BIN}.")
+        if len(jobs) > self.MAX_JOBS:
+            raise ValueError(f"Job count {len(jobs)} exceeds MAX_JOBS={self.MAX_JOBS}.")
+
+        db          = self.cfg.dma_bus_width // 8
+        total_bytes = align_up(max(db, len(mem_init)), db)
+        n_words     = total_bytes // db
+        if n_words > self.MAX_WORDS:
+            raise ValueError(f"DRAM image {total_bytes}B exceeds {self.MAX_WORDS * db}B.")
+
+        padded = bytearray(total_bytes)
+        padded[: len(mem_init)] = mem_init
+
+        (self.sim_dir / "sim_cfg.hex").write_text(
+            f"{len(jobs):08x}\n{n_words - 1:08x}\n{seed & 0xFFFFFFFF:08x}\n{dram_mode & 0x3:08x}\n",
+            encoding="utf-8",
+        )
+        with open(self.sim_dir / "mem_init.hex", "w", encoding="utf-8") as f:
+            f.writelines(f"{padded[w * db : (w + 1) * db][::-1].hex()}\n" for w in range(n_words))
+        if jobs:
+            with open(self.sim_dir / "jobs_in.hex", "w", encoding="utf-8") as f:
+                for jb in jobs:
+                    for v in jb:
+                        f.write(f"{int(v) & 0xFFFFFFFF:08x}\n")
+
+        proc = subprocess.run(
+            [str(VIVADO_BIN / "xsim"), self.snap, "-R"],
+            cwd=str(self.sim_dir),
+            env=self.env,
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0 or "XSIM_BATCH_OK" not in proc.stdout:
+            raise AssertionError(f"Vivado xsim ({self.tag}) failed:\n{proc.stdout}\n{proc.stderr}")
+
+        m_cy   = re.search(r"XSIM_BATCH_OK jobs=(\d+) cy=(\d+) st=(\d+) rb=(\d+)", proc.stdout)
+        cycles = int(m_cy.group(2)) if m_cy else 0
+        stalls = int(m_cy.group(3)) if m_cy else 0
+
+        out_mem   = bytearray(total_bytes)
+        out_lines = [
+            ln.strip()
+            for ln in (self.sim_dir / "mem_out.hex").read_text(encoding="utf-8").splitlines()
+            if ln.strip() and not ln.lstrip().startswith(("/", "@"))
+        ]
+        for w in range(n_words):
+            out_mem[w * db : (w + 1) * db] = bytes.fromhex(out_lines[w])[::-1]
+        return out_mem, cycles, stalls
+
+
+class VivadoXSimRunner:
+    """End-to-end Vivado `xsim` package runner."""
+
+    def __init__(self, work_dir: Path | str, dram_mode: str = "stalled"):
+        self.work_dir  = Path(work_dir).resolve()
+        self.bridge    = _RTLBridgeLibrary(self.work_dir)
+        self.dram_code = {"stalled": 0, "ideal": 1, "bw_limit": 2}[dram_mode]
+
+    def run_package(
+        self,
+        pkg_bytes: bytes,
+        q_in: np.ndarray,
+        cfg: HardwareConfig,
+        max_k_chunk: int = 0,
+        seed: int = 0x20261206,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        snap = XSimSnapshotRunner.get_or_build(self.work_dir, cfg)
+        if not snap.available:
+            raise RuntimeError(f"Vivado xsim binaries not available under {VIVADO_BIN}.")
+
+        def _exec(cur_img: bytes, jobs: list[tuple[int, ...]], batch_idx: int):
+            return snap.run_jobs(cur_img, jobs, seed=(seed ^ batch_idx), dram_mode=self.dram_code)
+
+        return self.bridge.execute_with_executor(pkg_bytes, q_in, cfg, _exec, max_k_chunk=max_k_chunk)
+
+
+# Tier 5: On-Board FPGA Hardware Runner (Strictly Serial, SRAM `--load` Only) ----------------------
+
+_SCHED_IDLE_LINE_RE = re.compile(r"\[SCHED\]\s+stage=IDLE\s+completed=(\d+)/(\d+)\b[^\n]*\r?\n")
+
+
+def _wait_for_sched_idle_banner(
+    ser,
+    initial_log: str = "",
+    timeout: float = 240.0,
+    echo: bool = False,
+) -> str:
+    """Passively drain `[SCHED]` UART output until `stage=IDLE` without filling the 16B RV32 RX FIFO."""
+    if _SCHED_IDLE_LINE_RE.search(initial_log):
+        return ""
+    buf      = ""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        chunk = ser.read(ser.in_waiting or 1)
+        if chunk:
+            text = chunk.decode("utf-8", errors="replace")
+            if echo:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+            buf += text
+            if _SCHED_IDLE_LINE_RE.search(strip_ansi(initial_log + "\n" + buf)):
+                return strip_ansi(buf)
+    raise TimeoutError(
+        f"Timed out waiting for `[SCHED] stage=IDLE` ({timeout}s). Tail:\n{strip_ansi(buf)[-800:]}"
+    )
+
+
+def _wait_client_idle_resilient(
+    client: LXSLClient,
+    timeout: float = 120.0,
+    poll_interval: float = 0.05,
+) -> dict:
+    """Poll `LXSL` status while tolerating transient `ack=None` timeouts during long CPU-fallback jobs."""
+    deadline = time.monotonic() + timeout
+    last_err: Exception | None = None
+    while time.monotonic() < deadline:
+        try:
+            st = client.query_status()
+            if st["pending"] == 0 and st["active_slot"] < 0:
+                return st
+        except (TimeoutError, RuntimeError) as exc:
+            last_err = exc
+            client.ser.reset_input_buffer()
+        time.sleep(poll_interval)
+    raise TimeoutError(
+        f"Timed out waiting for LiteXNN scheduler idle ({timeout}s); last_err={last_err!r}."
+    )
+
+
+def _latest_software_source_mtime() -> float:
+    """Return latest mtime across `software/include`, `software/src`, and `software/firmware`."""
+    latest = 0.0
+    for root_dir in (Path(get_include_dir()), Path(get_src_dir()), Path(get_firmware_dir())):
+        if not root_dir.is_dir():
+            continue
+        for p in root_dir.rglob("*"):
+            if p.is_file() and (p.suffix in (".c", ".h", ".ld") or p.name == "Makefile"):
+                latest = max(latest, p.stat().st_mtime)
+    return latest
+
+
+def resolve_or_rebuild_scheduler_firmware(
+    *,
+    hw_path: Path,
+    work_dir: Path,
+    sched_debug: SchedDebugLevel | int | str | None = None,
+    rebuild_firmware: bool | None = None,
+) -> Path | None:
+    """Return an up-to-date `litexnn_scheduler_fw.bin`, rebuilding out-of-tree into `work_dir` if stale.
+
+    Never modifies `hw_path` (preserving read-only baseline `--hw-dir` directories).
+    """
+    soc_meta = parse_soc_metadata(hw_path)
+    dbg_lvl  = SchedDebugLevel.parse(
+        sched_debug if sched_debug is not None else soc_meta.get("sched_debug", SchedDebugLevel.INFO)
+    )
+    orig_fw_str = soc_meta.get("scheduler_fw_path")
+    orig_fw     = Path(orig_fw_str) if orig_fw_str else (hw_path / "litexnn_scheduler_fw.bin")
+
+    if rebuild_firmware is False:
+        return orig_fw if orig_fw.is_file() else None
+
+    soc_dir: Path | None = None
+    for cand in (hw_path / "soc", hw_path):
+        if (cand / "software" / "include" / "generated" / "csr.h").is_file():
+            soc_dir = cand
+            break
+
+    if soc_dir is None:
+        if rebuild_firmware is True:
+            raise FileNotFoundError(
+                f"Cannot rebuild scheduler firmware: no `software/include/generated/csr.h` under {hw_path}."
+            )
+        return orig_fw if orig_fw.is_file() else None
+
+    src_mtime = _latest_software_source_mtime()
+    is_stale  = (not orig_fw.is_file()) or (src_mtime > orig_fw.stat().st_mtime)
+    if rebuild_firmware is None and not is_stale:
+        return orig_fw
+
+    out_fw_dir  = (work_dir.resolve() / "rebuilt_fw" / f"{hw_path.name}_{dbg_lvl.name.lower()}").resolve()
+    rebuilt_bin = out_fw_dir / "litexnn_scheduler_fw.bin"
+    if rebuild_firmware is None and rebuilt_bin.is_file() and rebuilt_bin.stat().st_mtime >= src_mtime:
+        return rebuilt_bin
+
+    fw_info = build_scheduler_firmware(
+        soc_build_dir = soc_dir,
+        output_dir    = out_fw_dir,
+        sched_debug   = dbg_lvl,
+    )
+    return Path(fw_info["bin_path"])
+
+
+def run_onboard_fpga_batch(
+    *,
+    hw_dir: Path | str,
+    work_dir: Path | str,
+    models_inputs: list[dict[str, Any]],
+    port: str = "/dev/ttyUSB0",
+    baud: int = 115200,
+    cable: str = "digilent_hs2",
+    load_bitstream: bool = False,
+    rebuild_firmware: bool | None = None,
+    idle_timeout: float | None = None,
+    echo_uart: bool = False,
+) -> dict[tuple[str, str], tuple[np.ndarray, dict[str, Any]]]:
+    """Execute a batch of `(model_name, sample_name)` jobs on physical FPGA silicon in one boot pass.
+
+    Note: Respects physical hardware mutex — never invoke concurrently from parallel subagents, and
+    only performs volatile SRAM configuration (`load_sram_bitstream`) when `load_bitstream=True`.
+    """
+    import serial
+
+    hw_path    = Path(hw_dir).resolve()
+    work_path  = Path(work_dir).resolve()
+    bundle_dir = (work_path / f"fpga_bundle_{hw_path.name}").resolve()
+    hw_cfg     = load_hw_config_from_dir(hw_path)
+    fw_override = resolve_or_rebuild_scheduler_firmware(
+        hw_path          = hw_path,
+        work_dir         = work_path,
+        rebuild_firmware = rebuild_firmware,
+    )
+
+    models_spec: list[dict] = []
+    jobs_spec: list[dict]   = []
+    job_key_map: dict[int, tuple[str, str, np.dtype]] = {}
+    job_id = 1
+
+    for entry in models_inputs:
+        m_name     = str(entry["name"])
+        pkg_bytes  = bytes(entry["pkg_bytes"])
+        compiled   = entry.get("compiled")
+        max_k_chk  = int(entry.get("max_k_chunk", 0))
+        hdr        = PackageHeader.unpack(pkg_bytes)
+        out_np_dt  = np.dtype(np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8)
+        meta_dict  = (
+            build_metadata_dict(compiled.header, compiled.lowered, len(pkg_bytes))
+            if compiled is not None else {}
+        )
+        models_spec.append({
+            "name":      m_name,
+            "pkg_bytes": pkg_bytes,
+            "meta":      meta_dict,
+        })
+        for s_name, q_in in entry["samples"]:
+            jobs_spec.append({
+                "job_id":      job_id,
+                "run_name":    f"{m_name}:{s_name}",
+                "model":       m_name,
+                "input":       np.ascontiguousarray(q_in).tobytes(),
+                "max_k_chunk": max_k_chk,
+                "priority":    0,
+            })
+            job_key_map[job_id] = (m_name, str(s_name), out_np_dt)
+            job_id += 1
+
+    manifest = create_deployment_bundle(
+        output_dir     = bundle_dir,
+        hw_dir         = hw_path,
+        firmware_path  = fw_override,
+        hw_config      = hw_cfg,
+        models         = models_spec,
+        jobs           = jobs_spec,
+        table_capacity = max(64, len(jobs_spec) + 8),
+        port           = port,
+        baud           = baud,
+        cable          = cable,
+        print_hints    = False,
+    )
+
+    segments, boot_addr = load_boot_json_segments(bundle_dir / manifest["files"]["boot_json"])
+    dbg_level           = SchedDebugLevel.parse(manifest.get("sched_debug", SchedDebugLevel.INFO))
+    table_addr          = int(manifest["table_addr"])
+    table_bytes         = int(manifest["table_bytes"])
+    eff_idle_timeout    = float(idle_timeout) if idle_timeout is not None else max(120.0, len(jobs_spec) * 15.0)
+
+    ser = serial.Serial(port, baud, timeout=0.05, write_timeout=2.0)
+    try:
+        if load_bitstream:
+            ser.reset_input_buffer()
+            bit_src = bundle_dir if manifest["files"].get("bitstream") else hw_path
+            load_sram_bitstream(bit_src, cable=cable)
+
+        sync_bios_prompt(ser, timeout=25.0)
+        upload_segments_and_boot_sfl(ser, segments, jump_addr=boot_addr)
+        boot_info   = wait_scheduler_ready(ser, timeout=20.0, echo=echo_uart, sched_debug=dbg_level)
+        parsed_boot = parse_scheduler_serial_log(boot_info["raw_log"])
+
+        if dbg_level >= SchedDebugLevel.INFO:
+            caps = parsed_boot.get("hw_caps") or {}
+            if caps.get("rc", -1) != 0:
+                raise RuntimeError(f"FPGA [HW_CAPS] reported non-zero rc: {caps}")
+            board_fm = int(str(caps.get("feature_mask", hw_cfg.feature_mask)), 0)
+            if board_fm != int(hw_cfg.feature_mask):
+                raise RuntimeError(
+                    f"FPGA feature_mask 0x{board_fm:02x} != expected 0x{hw_cfg.feature_mask:02x} ({hw_path})."
+                )
+            if jobs_spec:
+                _wait_for_sched_idle_banner(
+                    ser,
+                    initial_log = boot_info["raw_log"],
+                    timeout     = eff_idle_timeout,
+                    echo        = echo_uart,
+                )
+
+        client = LXSLClient(ser, cmd_timeout=10.0, echo_console=echo_uart)
+        _wait_client_idle_resilient(client, timeout=eff_idle_timeout)
+
+        raw_tbl        = client.read_mem(table_addr, table_bytes)
+        tbl_hdr, slots = unpack_job_table(raw_tbl)
+        if tbl_hdr.failed_jobs != 0 or tbl_hdr.completed_jobs != len(jobs_spec):
+            raise RuntimeError(
+                f"FPGA JobTable incomplete: completed={tbl_hdr.completed_jobs}/{len(jobs_spec)}, failed={tbl_hdr.failed_jobs}"
+            )
+
+        results: dict[tuple[str, str], tuple[np.ndarray, dict[str, Any]]] = {}
+        for j_meta in manifest.get("jobs", []):
+            jid                     = int(j_meta["job_id"])
+            slot_idx                = j_meta.get("slot_idx", j_meta.get("slot"))
+            if slot_idx is None:
+                raise KeyError(f"Job manifest entry missing 'slot_idx': {j_meta}")
+            slot                    = slots[int(slot_idx)]
+            m_name, s_name, out_dt  = job_key_map[jid]
+            if slot.state != int(JobState.DONE) or slot.result_rc != 0:
+                raise RuntimeError(f"FPGA job {jid} ({m_name}:{s_name}) failed: state={slot.state} rc={slot.result_rc}")
+            out_raw = client.read_mem(int(j_meta["output_addr"]), int(j_meta["output_bytes"]))
+            out_arr = np.frombuffer(out_raw, dtype=out_dt).copy()
+            results[(m_name, s_name)] = (
+                out_arr,
+                {
+                    "cpu_cycles":      int(slot.cpu_cycles),
+                    "hw_cycles":       int(slot.hw_cycles),
+                    "hw_stall_cycles": int(slot.hw_stall_cycles),
+                },
+            )
+        return results
+    finally:
+        ser.close()

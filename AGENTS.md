@@ -103,10 +103,16 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── workloads.py                        # Synthetic & ONNX benchmark workload generators
 │   └── profiler.py                         # `[SCHED]` log parser & analytical cycle/roofline models
 ├── doc/                                    # Architecture & operator extensibility documentation
-│   └── operator-extensibility-impl.md
+│   ├── 20261206_operator-extensibility-impl.md
+│   └── 20261206_operator-extensibility-final-report.md
 ├── examples/
 │   └── mnist_int8/                         # [U0] Self-contained MNIST training -> FP32 & INT8 QDQ ONNX + golden vectors
-└── test/                                   # Automated unit tests (`python3 -m unittest discover -s test -v`)
+└── test/                                   # Canonical unit tests & reusable 0-ULP verification harness (`test/README.md`)
+    ├── README.md                           # `test/` vs `bench/` boundary, file map, tiered commands & Stage B cookbook
+    ├── verify_harness.py                   # Parameterized multi-tier CLI (`python3 test/verify_harness.py`)
+    ├── harness/                            # Reusable `ir`/`emulator`/`c_sw`/`migen_sim`/`xsim`/`fpga` 0-ULP harness
+    ├── c_fixtures/                         # C11 ABI layout checks & mock LiteX headers
+    └── test_*.py                           # Canonical ABI, Compiler, Core RTL, DMA, Runtime, SoC & E2E Matrix suites
 ```
 
 ---
@@ -116,10 +122,14 @@ litexNN/                                    # Package root (`import litexnn`)
 1. **LiteX Style** (`/root/workspace/fpga/litex_repo/litex/doc/{coding_style.md,architectural_style.md}`):
    - BSD-2-Clause header, `# Section ---` banners, `# # #` separator inside `LiteXModule.__init__`, named `CSRField` descriptions, explicit bit-widths on sums/shifts/products, and zero combinational `sink.ready <- sink.valid` loops.
 2. **Board Target Decoupling**:
-   - Never `import` anything from `targets/` inside `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `deploy/`, or `bench/`. Always pass the LiteX build `--output-dir` (`csr.csv` / `hw_manifest.json`) between stages.
-3. **Test Runner**:
+   - Never `import` anything from `targets/` inside `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `deploy/`, `bench/`, or `test/`. Always pass the LiteX build `--output-dir` (`csr.csv` / `hw_manifest.json`) between stages.
+3. **Test Runner & Reusable Verification Harness** (see [`test/README.md`](./test/README.md) for full details & Stage B usage):
    ```sh
+   # Canonical offline unit + Migen/xsim regression suite (never scans untracked `test/stage/`)
    /root/conda_envs/litexR1/bin/python3 -m unittest discover -s test -v
+
+   # Multi-scale × multi-distribution × multi-tier 0-ULP harness (`ir,emulator,c_sw,migen_sim,xsim,fpga`)
+   /root/conda_envs/litexR1/bin/python3 test/verify_harness.py --tiers ir,emulator,c_sw,xsim --features FULL --work-dir /tmp/opencode/litexnn/harness_run
    ```
 4. **Workspace Hygiene**: Never leave generated `.onnx`, `.bin`, `build/`, or Vivado logs in `litexNN/`; write all test and build artifacts under `/tmp/opencode/litexnn/`.
 5. **Hardware Safety**: Never modify `/root/workspace/fpga/litex_repo` or `/root/workspace/fpga/litex_test/boards/`; never write SPI flash (`--flash`) unless explicitly requested — always use volatile SRAM `--load`.

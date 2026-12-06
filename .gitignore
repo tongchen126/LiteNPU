@@ -28,6 +28,7 @@ xsim.dir/
 *.jou
 *.log
 
-# Local design docs & scratchpad
+# Local design docs, archived stage tests & scratchpad
 doc/
 Prompt.txt
+test/stage/

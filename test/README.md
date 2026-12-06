@@ -1,0 +1,168 @@
+# `LiteXNN` Verification Suite & Reusable Harness (`test/`)
+
+This directory contains the automated unit test suites, ABI/RTL contract checks, and the **reusable parameterized multi-tier 0-ULP verification harness (`test/harness/`)** used across `LiteXNN` development and every v3 roadmap Phase (`P0-0` through `Final-Verify`).
+
+---
+
+## 1. Responsibility Boundary: `test/` vs `bench/`
+
+| Dimension | `test/` (This Directory) | `bench/` (`litexnn.bench`) |
+|-----------|--------------------------|----------------------------|
+| **Primary Goal** | **Correctness gate**: unit contracts, ABI/CSR invariants, feature gating, CPU fallbacks, and strict **0-ULP byte-for-byte parity** across all software, RTL, and silicon tiers. | **Performance & accuracy evaluation**: E2E latency, HW tile cycles, DMA `Stall%`, `MMIO%`, GOPS, Roofline modeling, `HWFeature` ablations, and real-dataset task accuracy. |
+| **Workloads** | Fast synthetic edge-case micro/medium/large QDQ/QAT/W4A8 graphs (aligned + odd boundaries `M=1,7,29`, `C=3,24,40`, `S=50,197`, odd `H/W`) + compact MNIST real digits. | Standardized operator microbenchmarks, `K`-sweep curves, and multi-level real-world model/dataset suites. |
+| **Execution Cadence** | Every code change & every Phase **Stage A / Stage B** gate (`unittest discover` + `test/verify_harness.py`). | Architectural bottleneck analysis, pre/post-optimization speedup measurement, and release reporting. |
+| **Board Coupling** | **Zero `targets/` imports**; consumes `--hw-dir` (`csr.csv` / `hw_manifest.json`) when running on FPGA. | **Zero `targets/` imports**; consumes `--hw-dir` or `--bundle` (`bundle_manifest.json`). |
+
+---
+
+## 2. Directory & File Map
+
+```text
+test/
+├── __init__.py                         # Test package marker
+├── README.md                           # Verification architecture & Stage B usage guide (this file)
+├── verify_harness.py                   # Standalone CLI entrypoint (`python3 test/verify_harness.py ...`)
+├── harness/                            # Reusable Parameterized Verification Harness (no `test_*.py` files)
+│   ├── __init__.py                     # Public Python API exports (`from test.harness import ...`)
+│   ├── distributions.py                # 6 deterministic input distributions + external / MNIST sample injection
+│   ├── models.py                       # Parameterized QDQ/QAT/W4A8 builders & micro/medium/large ModelSpec catalog
+│   ├── backends.py                     # Unified runners: `ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`
+│   ├── pipeline.py                     # Multi-tier 0-ULP comparator (`TierMismatchError`), fallback & caps verifier
+│   └── cli.py                          # CLI parser & batch runner (`python3 -m test.harness.cli ...`)
+├── c_fixtures/                         # Compile-time C11 `sizeof`/`offsetof` ABI checks & mock LiteX CSR headers
+├── stage/                              # Local untracked archive of historical `test_phase1..4_*.py` (NO `__init__.py`)
+├── test_common_abi.py                  # DTypes, 64B `PackageHeader`/`LayerDesc`/`JobDesc` round-trip, C ABI & requant
+├── test_compiler_u1_u3.py              # Compiler U1 (ONNX IR vs ORT), U2 (packing, arena, CRC32, CLI), U3 (Emulator)
+├── test_core_u4.py                     # `SIMDPEArray`, `RequantEpilogue`, `TileEngine` GEMM/Ping-Pong & xsim cosim
+├── test_dma_u5.py                      # `TensorDMA` (`LiteDRAMNativePort` 64/128b & Wishbone 32/64b) + alignment guards
+├── test_runtime_u6.py                  # Zero-malloc C99 runtime, loaders, RV32 cross-compile, scheduler & `LXSL`
+├── test_soc_u7.py                      # Target parser style, zero-`targets`-import AST check, Wishbone SoC & bundler
+├── test_mnist_demo.py                  # MNIST MLP & Conv+BN-fused CNN training + INT8 QDQ ONNX export
+├── test_hw_features_and_gating.py      # `HWFeature` parser, manifest loading, sub-engine elaboration & `cfg_err` gates
+├── test_core_subengines_rtl.py         # Migen RTL + backpressure + AXI-Stream monitor across all Phase 1–4 sub-engines
+└── test_e2e_operator_matrix.py         # Canonical multi-scale × 6-distribution × fallback × `xsim` 0-ULP matrix
+```
+
+> **Note on `test/stage/`**: Historical one-off scripts (`test_phase1_* ~ test_phase4_*`) are archived locally in `test/stage/` (listed in `.gitignore` and untracked by Git) **without** an `__init__.py`, ensuring `python3 -m unittest discover -s test -v` never scans `test/stage/`.
+
+---
+
+## 3. Tiered Verification Commands
+
+Always use the `litexR1` Conda interpreter and redirect all temporary build/simulation outputs to `/tmp/opencode/litexnn/`:
+
+```sh
+source /root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh
+export PATH="/root/conda_envs/litexR1/bin:$PATH"
+cd /root/workspace/fpga/litex_test/litexNN
+```
+
+### Tier A — Canonical Unit & Migen/`xsim` Regression Gate (No FPGA Board Needed)
+```sh
+# Run the full canonical test suite (ABI, Compiler, Core RTL, DMA, C99 Runtime, SoC, E2E Matrix)
+/root/conda_envs/litexR1/bin/python3 -m unittest discover -s test -v
+
+# List all 20 parameterized micro / medium / large ModelSpecs in the harness catalog
+/root/conda_envs/litexR1/bin/python3 test/verify_harness.py --list
+
+# Fast software 3-tier sweep (`IR Reference == GoldenTileEmulator == Host C99 SW-HAL`) across all scales & 6 distributions
+/root/conda_envs/litexR1/bin/python3 test/verify_harness.py \
+  --tiers ir,emulator,c_sw \
+  --scales all \
+  --distributions all \
+  --work-dir /tmp/opencode/litexnn/harness_sw
+```
+
+### Tier B — Vivado `xsim` Cycle-Accurate RTL Simulation (`TileEngine` + `TensorDMA` + LFSR DRAM Stalls)
+```sh
+# Verify odd-boundary & mixed-precision models end-to-end on Vivado xsim RTL (0-ULP vs IR/Emulator/C)
+/root/conda_envs/litexR1/bin/python3 test/verify_harness.py \
+  --tiers ir,emulator,c_sw,xsim \
+  --features FULL \
+  --scales micro,medium,large \
+  --distributions uniform,boundary,checkerboard \
+  --work-dir /tmp/opencode/litexnn/harness_xsim \
+  --out-json /tmp/opencode/litexnn/harness_xsim/report.json
+```
+
+### Tier C — On-Board Physical FPGA Verification (`XC7K70T` Volatile SRAM `--load`)
+> **Hardware Mutex Rule**: Physical FPGA JTAG (`openFPGALoader`) and UART (`/dev/ttyUSB0`) access MUST run strictly serially in a single process — never invoke `--tiers ...,fpga` concurrently across parallel subagents, and never use `--flash`.
+> Note: When `--hw-dir` contains `soc/software/include/generated/csr.h` and `software/` sources are newer than `litexnn_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
+
+```sh
+# Batch-compile, upload via SFL, execute on physical FPGA silicon, and assert 0-ULP vs Emulator/IR/C
+/root/conda_envs/litexR1/bin/python3 test/verify_harness.py \
+  --tiers ir,emulator,c_sw,fpga \
+  --hw-dir /tmp/opencode/litexnn/hw_builds/full \
+  --load \
+  --port /dev/ttyUSB0 \
+  --scales micro,medium,large \
+  --distributions uniform,boundary,sparse,sinusoidal_ramp \
+  --work-dir /tmp/opencode/litexnn/harness/fpga \
+  --out-json /tmp/opencode/litexnn/harness/fpga/fpga_report.json
+```
+
+---
+
+## 4. Guide for Phase `Stage B` Verification Subagents
+
+Every Phase's independent **Stage B Verification Subagent** should reuse and extend `test.harness` rather than writing ad-hoc C ctypes bridges, `xsim` testbenches, or UART loaders from scratch.
+
+### 4.1 Calling Parameterized Network Builders & Custom Dimensions in Python
+`test/harness/models.py` exposes fluent ONNX QDQ/W4A8 builders (`OnnxQDQGraphBuilder`) and parametric architecture factories covering arbitrary dimensions (`M=1, 7, 29`, `C=3, 24, 40`, `S=50, 197`, `K=1024`, wide spatial `H/W`, multi-block depth):
+
+```python
+from pathlib import Path
+from litexnn.common import DType, HWFeature, HardwareConfig
+from litexnn.compiler import compile_onnx_to_package
+from test.harness import (
+    CANONICAL_DISTRIBUTIONS,
+    VerificationPipeline,
+    build_parametric_gemm_onnx,
+    build_parametric_resnet_onnx,
+    build_parametric_transformer_onnx,
+    build_parametric_vit_onnx,
+    generate_input_suite,
+    inject_external_samples,
+    load_mnist_samples,
+)
+
+work_dir = Path("/tmp/opencode/litexnn/harness/stage_b_verify")
+pipe     = VerificationPipeline(work_dir=work_dir)
+
+# Example 1: Custom odd-boundary / large-K W4A8 model verified across IR, Emulator, C99, and Vivado xsim
+onnx_proto = build_parametric_gemm_onnx(
+    m_rows=29, k_cols=1024, n_cols=40, hidden_dim=128,
+    w_bits=4, group_size=64, is_uint_w=True, asym_w_zp=True, seed=99,
+)
+hw_cfg   = HardwareConfig(features=HWFeature.FULL)
+compiled = compile_onnx_to_package(onnx_proto, hw_config=hw_cfg)
+
+samples = generate_input_suite(
+    shape         = tuple(compiled.graph_ir.input_nchw_shape),
+    in_scale      = compiled.graph_ir.input_scale,
+    in_zp         = compiled.graph_ir.input_zp,
+    in_dtype      = compiled.graph_ir.input_dtype,
+    distributions = CANONICAL_DISTRIBUTIONS,  # uniform, gaussian, boundary, sparse, checkerboard, sinusoidal_ramp
+    mnist_samples = 2,                        # also injects 2 real MNIST stroke patterns adapted to input shape
+)
+
+records, fb_cnt, caps_cnt = pipe.verify_compiled_model(
+    name                  = "custom_m29_k1024_w4",
+    compiled              = compiled,
+    hw_cfg                = hw_cfg,
+    samples               = samples,
+    tiers                 = ("ir", "emulator", "c_sw", "xsim"),
+    max_k_chunk           = 64,
+    incompatible_features = (HWFeature.CNN, HWFeature.VIT, HWFeature.CORE_BASE),
+)
+```
+
+### 4.2 Injecting External Real-Sample Tensors (`.npy` / `.npz` / NumPy Arrays)
+- **CLI**: Pass `--external-input /path/to/samples.npz` (or `.npy` / `.bin`) to `python3 test/verify_harness.py`.
+- **Python**: Call `inject_external_samples(array_or_path, target_shape, in_scale, in_zp, in_dtype, allow_adapt=True)` or `load_mnist_samples(...)` and pass the returned `list[InputSample]` to `pipe.verify_compiled_model(...)` or `pipe.verify_model_specs(..., external_samples=...)`. Both float32 tensors and pre-quantized `int8`/`uint8` hardware-layout overrides (`q_override`) maintain exact 0-ULP alignment with `evaluate_graph_ir`.
+
+### 4.3 Adding New Phase-Specific `ModelSpec`s or Hardware Config Parameters
+When verifying a new v3 capability (e.g. `P0-2` synchronous BRAM latency, `P0-3` hardware Command Ring, `P1-2` `Spatial2DUnit` line buffer, `P2-1` on-chip Arena scratchpad, or `P3-1` `cd_npu`):
+1. Construct a `ModelSpec(...)` (or call `select_model_specs(...)` on the existing 20-model catalog) and pass a customized `hw_config_override=HardwareConfig(...)` or `--hw-dir /tmp/opencode/litexnn/...` into `pipe.verify_model_specs(...)`.
+2. Fan out stateless software / `xsim` checks across parallel subagents if needed (giving each subagent its own isolated `--work-dir` under `/tmp/opencode/litexnn/`), then run the physical `--tiers ...,fpga --load` pass **strictly serially** in a single process.
