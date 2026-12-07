@@ -29,9 +29,14 @@ static litexnn_hw_caps_t g_sw_caps = {
 static int32_t g_sw_acc[LITEXNN_MAX_ENGINES][LITEXNN_MAX_TILE_DIM][LITEXNN_MAX_TILE_DIM];
 static int32_t g_sw_row_sum_x[LITEXNN_MAX_ENGINES][LITEXNN_MAX_TILE_DIM];
 static int32_t g_sw_col_sum_b[LITEXNN_MAX_ENGINES][LITEXNN_MAX_TILE_DIM];
-static uint8_t g_sw_lut[LITEXNN_MAX_ENGINES][256];
-static uint8_t g_sw_lut_valid[LITEXNN_MAX_ENGINES];
-static uint8_t g_sw_norm_row[LITEXNN_MAX_ENGINES][2048];
+static uint8_t                  g_sw_lut[LITEXNN_MAX_ENGINES][256];
+static uint8_t                  g_sw_lut_valid[LITEXNN_MAX_ENGINES];
+static litexnn_channel_epilogue_t g_sw_epi_cache[LITEXNN_MAX_ENGINES][LITEXNN_MAX_TILE_DIM];
+static const void              *g_sw_epi_addr[LITEXNN_MAX_ENGINES];
+static uint8_t                  g_sw_epi_bmm_sc[LITEXNN_MAX_ENGINES];
+static uint8_t                  g_sw_epi_pw_mode[LITEXNN_MAX_ENGINES];
+static uint8_t                  g_sw_epi_valid[LITEXNN_MAX_ENGINES];
+static uint8_t                  g_sw_norm_row[LITEXNN_MAX_ENGINES][2048];
 
 /* Deterministic Q16 exp(-i / 32.0) LUT for i = 1..377 (matches litexnn.common.SOFTMAX_EXP_LUT_Q16) */
 static const uint16_t k_sw_softmax_exp_lut_tail[377] = {
@@ -157,6 +162,7 @@ void litexnn_hal_sw_reset_default_caps(void)
     g_sw_cmdq_depth        = 32u;
     g_sw_dma_base          = 0u;
     litexnn_memset(g_sw_lut_valid, 0, sizeof(g_sw_lut_valid));
+    litexnn_memset(g_sw_epi_valid, 0, sizeof(g_sw_epi_valid));
 }
 
 void litexnn_hal_sw_set_caps(const litexnn_hw_caps_t *caps)
@@ -169,6 +175,7 @@ void litexnn_hal_sw_set_caps(const litexnn_hw_caps_t *caps)
         g_sw_caps.num_engines = 1u;
     }
     litexnn_memset(g_sw_lut_valid, 0, sizeof(g_sw_lut_valid));
+    litexnn_memset(g_sw_epi_valid, 0, sizeof(g_sw_epi_valid));
 }
 
 int litexnn_hal_read_caps(litexnn_hw_caps_t *caps)
@@ -197,6 +204,31 @@ static inline int is_valid_8bit_dtype(uint8_t dt, uint32_t dtype_mask)
         return 0;
     }
     return ((dtype_mask & (1u << dt)) != 0u) ? 1 : 0;
+}
+
+static void load_epi_if_needed(
+    uint8_t                    engine_id,
+    const litexnn_tile_desc_t *desc,
+    uint32_t                   tn)
+{
+    uint8_t is_bmm_sc = (desc->op_mode == (uint8_t)LITEXNN_HW_OP_BMM_DYN && desc->per_channel == 0u) ? 1u : 0u;
+    uint8_t is_pw_epi = (desc->op_mode == (uint8_t)LITEXNN_HW_OP_ELEMWISE_ADD ||
+                         desc->op_mode == (uint8_t)LITEXNN_HW_OP_ELEMWISE_MUL) ? 1u : 0u;
+    if (desc->reuse_epi != 0u &&
+        g_sw_epi_valid[engine_id] != 0u &&
+        g_sw_epi_addr[engine_id] == desc->epi_base &&
+        g_sw_epi_bmm_sc[engine_id] == is_bmm_sc &&
+        g_sw_epi_pw_mode[engine_id] == is_pw_epi) {
+        return;
+    }
+    uint32_t n_rec = is_bmm_sc ? 1u : (is_pw_epi ? (tn < 2u ? tn : 2u) : tn);
+    for (uint32_t i = 0u; i < n_rec; ++i) {
+        g_sw_epi_cache[engine_id][i] = read_epi_record(desc->epi_base, i);
+    }
+    g_sw_epi_addr[engine_id]    = desc->epi_base;
+    g_sw_epi_bmm_sc[engine_id]  = is_bmm_sc;
+    g_sw_epi_pw_mode[engine_id] = is_pw_epi;
+    g_sw_epi_valid[engine_id]   = 1u;
 }
 
 static int load_lut_if_needed(
@@ -561,10 +593,8 @@ int litexnn_hal_run_tile(
         }
 
         if (desc->accum_out != 0u) {
-            litexnn_channel_epilogue_t broadcast_epi;
-            if (desc->per_channel == 0u) {
-                broadcast_epi = read_epi_record(desc->epi_base, 0u);
-            }
+            load_epi_if_needed(engine_id, desc, tn);
+            litexnn_channel_epilogue_t broadcast_epi = g_sw_epi_cache[engine_id][0];
 
             int8_t  zp_s8   = (int8_t)(out_is_u8 ? ((uint8_t)desc->out_zp    ^ 0x80u) : (uint8_t)desc->out_zp);
             int16_t cmin_s  = (int16_t)(int8_t)(out_is_u8 ? ((uint8_t)desc->clamp_min ^ 0x80u) : (uint8_t)desc->clamp_min);
@@ -572,7 +602,7 @@ int litexnn_hal_run_tile(
 
             for (uint32_t nl = 0; nl < tn; ++nl) {
                 litexnn_channel_epilogue_t epi = (desc->per_channel != 0u)
-                    ? read_epi_record(desc->epi_base, nl)
+                    ? g_sw_epi_cache[engine_id][nl]
                     : broadcast_epi;
 
                 for (uint32_t m = 0; m < eff_m; ++m) {
@@ -665,13 +695,26 @@ int litexnn_hal_run_tile(
 
         int8_t dw_wzp[LITEXNN_MAX_TILE_DIM];
         litexnn_memset(dw_wzp, 0, sizeof(dw_wzp));
+        if (desc->accum_out != 0u && !bypass && desc->epi_base != NULL) {
+            load_epi_if_needed(engine_id, desc, tn);
+        }
         if (op_mode == (uint8_t)LITEXNN_HW_OP_DW_CONV && desc->asym_w_zp != 0u && desc->epi_base != NULL) {
-            litexnn_channel_epilogue_t b_rec = read_epi_record(desc->epi_base, 0u);
-            for (uint32_t nl = 0; nl < tn; ++nl) {
-                litexnn_channel_epilogue_t r = (desc->per_channel != 0u)
-                    ? read_epi_record(desc->epi_base, nl)
-                    : b_rec;
-                dw_wzp[nl] = r.w_zp;
+            if (desc->accum_out != 0u && !bypass) {
+                litexnn_channel_epilogue_t b_rec = g_sw_epi_cache[engine_id][0];
+                for (uint32_t nl = 0; nl < tn; ++nl) {
+                    litexnn_channel_epilogue_t r = (desc->per_channel != 0u)
+                        ? g_sw_epi_cache[engine_id][nl]
+                        : b_rec;
+                    dw_wzp[nl] = r.w_zp;
+                }
+            } else {
+                litexnn_channel_epilogue_t b_rec = read_epi_record(desc->epi_base, 0u);
+                for (uint32_t nl = 0; nl < tn; ++nl) {
+                    litexnn_channel_epilogue_t r = (desc->per_channel != 0u)
+                        ? read_epi_record(desc->epi_base, nl)
+                        : b_rec;
+                    dw_wzp[nl] = r.w_zp;
+                }
             }
         }
 
@@ -771,8 +814,9 @@ int litexnn_hal_run_tile(
             int16_t cmax_s = (int16_t)(int8_t)(out_is_u8 ? ((uint8_t)desc->clamp_max ^ 0x80u) : (uint8_t)desc->clamp_max);
 
             litexnn_channel_epilogue_t broadcast_epi = { 0, 0, 0u, 0, { 0u, 0u } };
-            if (!bypass && desc->per_channel == 0u) {
-                broadcast_epi = read_epi_record(desc->epi_base, 0u);
+            if (!bypass) {
+                load_epi_if_needed(engine_id, desc, tn);
+                broadcast_epi = g_sw_epi_cache[engine_id][0];
             }
 
             for (uint32_t nl = 0; nl < tn; ++nl) {
@@ -782,7 +826,7 @@ int litexnn_hal_run_tile(
                     epi.mult           = 1;
                     epi.rshift         = 0u;
                 } else if (desc->per_channel != 0u) {
-                    epi = read_epi_record(desc->epi_base, nl);
+                    epi = g_sw_epi_cache[engine_id][nl];
                 }
 
                 for (uint32_t m = 0; m < eff_m; ++m) {
@@ -847,10 +891,11 @@ int litexnn_hal_run_tile(
         int16_t cmin_s = (int16_t)(int8_t)(out_is_u8 ? ((uint8_t)desc->clamp_min ^ 0x80u) : (uint8_t)desc->clamp_min);
         int16_t cmax_s = (int16_t)(int8_t)(out_is_u8 ? ((uint8_t)desc->clamp_max ^ 0x80u) : (uint8_t)desc->clamp_max);
 
-        litexnn_channel_epilogue_t rec0 = read_epi_record(desc->epi_base, 0u);
+        load_epi_if_needed(engine_id, desc, tn);
+        litexnn_channel_epilogue_t rec0 = g_sw_epi_cache[engine_id][0];
 
         if (op_mode == (uint8_t)LITEXNN_HW_OP_ELEMWISE_ADD) {
-            litexnn_channel_epilogue_t rec1 = read_epi_record(desc->epi_base, 1u);
+            litexnn_channel_epilogue_t rec1 = g_sw_epi_cache[engine_id][(tn < 2u) ? 0u : 1u];
             uint8_t r0 = (rec0.rshift > 62u) ? 0u : rec0.rshift;
             uint8_t r1 = (rec1.rshift > 62u) ? 0u : rec1.rshift;
 
@@ -1183,10 +1228,8 @@ int litexnn_hal_run_tile(
         }
 
         if (desc->accum_out != 0u) {
-            litexnn_channel_epilogue_t broadcast_epi;
-            if (desc->per_channel == 0u) {
-                broadcast_epi = read_epi_record(desc->epi_base, 0u);
-            }
+            load_epi_if_needed(engine_id, desc, tn);
+            litexnn_channel_epilogue_t broadcast_epi = g_sw_epi_cache[engine_id][0];
 
             int32_t zpa_s32 = (int32_t)zpa_s8;
             int32_t zpb_s32 = (int32_t)zpb_s8;
@@ -1196,7 +1239,7 @@ int litexnn_hal_run_tile(
 
             for (uint32_t nl = 0u; nl < tn; ++nl) {
                 litexnn_channel_epilogue_t epi = (desc->per_channel != 0u)
-                    ? read_epi_record(desc->epi_base, nl)
+                    ? g_sw_epi_cache[engine_id][nl]
                     : broadcast_epi;
                 int32_t c_corr = (int32_t)((uint32_t)zpa_s32 * (uint32_t)g_sw_col_sum_b[engine_id][nl]);
 
@@ -1603,7 +1646,9 @@ int litexnn_hal_pack_hw_desc(
     hw_desc_out->quant_cfg      =
         ((uint32_t)(uint8_t)desc->out_zp) |
         (((uint32_t)(uint8_t)desc->clamp_min) << 8) |
-        (((uint32_t)(uint8_t)desc->clamp_max) << 16);
+        (((uint32_t)(uint8_t)desc->clamp_max) << 16) |
+        ((desc->reuse_epi      != 0u) ? LITEXNN_QUANT_REUSE_EPI      : 0u) |
+        ((desc->sp_cache_reset != 0u) ? LITEXNN_QUANT_SP_CACHE_RESET : 0u);
     hw_desc_out->in2_base       = in2_dma;
     hw_desc_out->in2_stride     = in2_stride_csr;
     hw_desc_out->spatial_cfg    = desc->spatial_cfg;
@@ -1678,6 +1723,8 @@ static void sw_unpack_hw_desc(const litexnn_hw_tile_desc_t *hwd, litexnn_tile_de
     td->out_zp         = (int8_t)(uint8_t)(hwd->quant_cfg & 0xFFu);
     td->clamp_min      = (int8_t)(uint8_t)((hwd->quant_cfg >> 8) & 0xFFu);
     td->clamp_max      = (int8_t)(uint8_t)((hwd->quant_cfg >> 16) & 0xFFu);
+    td->reuse_epi      = ((hwd->quant_cfg & LITEXNN_QUANT_REUSE_EPI)      != 0u) ? 1u : 0u;
+    td->sp_cache_reset = ((hwd->quant_cfg & LITEXNN_QUANT_SP_CACHE_RESET) != 0u) ? 1u : 0u;
     td->spatial_cfg    = hwd->spatial_cfg;
     td->window_cfg     = hwd->window_cfg;
     td->pad_zp_cfg     = hwd->pad_zp_cfg;

@@ -178,10 +178,15 @@ def summarize_workload_static_profile(workload: BenchWorkload, hw_cfg: HardwareC
     est_hw_cyc = 0.0
     for d in layers:
         if d.k_padded > 0 and d.m_padded > 0 and d.n_padded > 0:
-            nt = max(1, (d.m_padded // hw_cfg.tile_m) * (d.n_padded // hw_cfg.tile_n))
+            mt_cnt = max(1, d.m_padded // hw_cfg.tile_m)
+            nt_cnt = max(1, d.n_padded // hw_cfg.tile_n)
             wb = 4 if int(d.w_dtype) in (5, 6) else 8
-            tf = theoretical_tile_fsm_breakdown(hw_cfg, int(d.k_padded), w_bits=wb)
-            est_hw_cyc += nt * float(tf["total_zero_stall_cycles"])
+            tf_first = theoretical_tile_fsm_breakdown(hw_cfg, int(d.k_padded), w_bits=wb, reuse_epi=False)
+            tf_reuse = theoretical_tile_fsm_breakdown(hw_cfg, int(d.k_padded), w_bits=wb, reuse_epi=True)
+            est_hw_cyc += nt_cnt * (
+                float(tf_first["total_zero_stall_cycles"]) +
+                max(0, mt_cnt - 1) * float(tf_reuse["total_zero_stall_cycles"])
+            )
     return {
         "name":             workload.name,
         "category":         workload.category,

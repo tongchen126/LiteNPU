@@ -466,7 +466,9 @@ int litexnn_hal_pack_hw_desc(
     hw_desc_out->quant_cfg      =
         ((uint32_t)(uint8_t)desc->out_zp) |
         (((uint32_t)(uint8_t)desc->clamp_min) << 8) |
-        (((uint32_t)(uint8_t)desc->clamp_max) << 16);
+        (((uint32_t)(uint8_t)desc->clamp_max) << 16) |
+        ((desc->reuse_epi      != 0u) ? LITEXNN_QUANT_REUSE_EPI      : 0u) |
+        ((desc->sp_cache_reset != 0u) ? LITEXNN_QUANT_SP_CACHE_RESET : 0u);
     hw_desc_out->in2_base       = in2_dma;
     hw_desc_out->in2_stride     = in2_stride_csr;
     hw_desc_out->spatial_cfg    = desc->spatial_cfg;

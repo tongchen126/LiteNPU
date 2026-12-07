@@ -21,6 +21,7 @@ def theoretical_tile_fsm_breakdown(
     k_len: int,
     accum_out: bool = True,
     *,
+    reuse_epi: bool = False,
     w_bits: int = 8,
     m_valid: int | None = None,
     group_size: int = 0,
@@ -50,7 +51,7 @@ def theoretical_tile_fsm_breakdown(
     epi_bytes      = align_up(12 * tn, dma_bytes)
     epi_beats      = epi_bytes // dma_bytes
     epi_per_beat   = 1 if (u32_pbeat <= 3 * drain_lanes) else u32_pbeat
-    epi_zero_stall = (1 + epi_beats * epi_per_beat) if accum_out else 0
+    epi_zero_stall = 0 if (not accum_out or reuse_epi) else (1 + epi_beats * epi_per_beat)
 
     act_beats_per_k = align_up(m_eff * tk, dma_bytes) // dma_bytes
     w_beats_per_k   = ((tn * tk) // 2) // dma_bytes if use_w4_half_bw else ((tn * tk) // dma_bytes)

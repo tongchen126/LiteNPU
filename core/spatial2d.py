@@ -14,6 +14,7 @@ from litex.soc.interconnect import stream
 from litexnn.common import (
     DType,
     HWOpMode,
+    SPATIAL_AUX_CACHE_RESET,
     SPATIAL_AUX_EXCLUDE_PAD,
     SPATIAL_AUX_GLOBAL_POOL,
     SPATIAL_AUX_POOL_BYPASS,
@@ -109,6 +110,7 @@ class Spatial2DUnit(LiteXModule):
         # Mode 2 (`DW_CONV` / `MAXPOOL` / `AVGPOOL`): full window reduction into `TileAccumulator`.
         self.reduce_start   = Signal()
         self.reduce_done    = Signal()
+        self.cache_clear    = Signal()     # Force on-chip Block RAM line-buffer tag invalidation.
         self.busy           = Signal()
         self.dma_err        = Signal()
 
@@ -144,6 +146,7 @@ class Spatial2DUnit(LiteXModule):
         is_global   = Signal()
         excl_pad    = Signal()
         pool_bypass = Signal()
+        aux_c_reset = Signal()
 
         eff_kh      = Signal(16)
         eff_kw      = Signal(16)
@@ -174,6 +177,7 @@ class Spatial2DUnit(LiteXModule):
             is_global.eq((aux_mode & SPATIAL_AUX_GLOBAL_POOL) != 0),
             excl_pad.eq((aux_mode & SPATIAL_AUX_EXCLUDE_PAD) != 0),
             pool_bypass.eq((aux_mode & SPATIAL_AUX_POOL_BYPASS) != 0),
+            aux_c_reset.eq((aux_mode & SPATIAL_AUX_CACHE_RESET) != 0),
             self.pool_bypass_o.eq(pool_bypass),
 
             is_dw_op.eq(self.op_mode == int(HWOpMode.DW_CONV)),
@@ -274,6 +278,58 @@ class Spatial2DUnit(LiteXModule):
             w_tn_vec.eq(Cat(*tap_w_regs)),
             self.row_sum_rd_val.eq(0),
         ]
+
+        # Parameterized Synchronous Block RAM Line Buffer (`sp_linebuf_mem`, `async_read=False`) ---
+        #   - Capacity: `cfg.sp_linebuf_bytes` (default `16 KiB = 1024 x 128-bit = 4 RAMB36E1`).
+        #   - Caches up to `LB_SLOTS = 8` full NHWC rows (`in_w * in_row_stride`) or `c_blk_off` / `TN`
+        #     channel-slice rows (`in_w * TK` or `in_w * TN` via 2D `TensorDMA` burst) across both
+        #     `m_tiles` (`oh` overlap) and `n_tiles` (`nt = 0 .. N_tiles - 1` weight reuse)!
+        #   - Automatically falls back to direct per-pixel streaming when `sp_linebuf_bytes == 0`
+        #     or ultra-wide `in_w` exceeds `slot_words`, preserving 100% 0-ULP universal support.
+        has_linebuf = cfg.sp_linebuf_bytes > 0
+        lb_slots    = 8
+        if has_linebuf:
+            raw_slot_w = max(8, (cfg.sp_linebuf_bytes // dma_bytes) // lb_slots)
+            slot_bits  = max(3, (raw_slot_w & -raw_slot_w).bit_length() - 1 if (raw_slot_w & (raw_slot_w - 1)) == 0 else (bits_for(raw_slot_w) - 1))
+            slot_words = 1 << slot_bits
+            lb_depth   = lb_slots * slot_words
+            lb_sbits   = log2_int(lb_slots)
+            lb_abits   = lb_sbits + slot_bits
+
+            lb_mem = Memory(dw, lb_depth, name="sp_linebuf_mem")
+            lb_wr  = lb_mem.get_port(write_capable=True, mode=READ_FIRST)
+            lb_rd  = lb_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+            self.specials += lb_mem, lb_wr, lb_rd
+        else:
+            slot_bits  = 1
+            slot_words = 0
+            lb_sbits   = 1
+            lb_abits   = 1
+            lb_wr      = None
+            lb_rd      = None
+        self.linebuf_slot_words = slot_words
+
+        lb_slot_valid = [Signal(name=f"sp_lb_v{s}") for s in range(lb_slots)] if has_linebuf else []
+        lb_slot_ih    = [Signal(16, name=f"sp_lb_ih{s}", reset_less=True) for s in range(lb_slots)] if has_linebuf else []
+        lb_slot_cblk  = [Signal(20, name=f"sp_lb_cb{s}", reset_less=True) for s in range(lb_slots)] if has_linebuf else []
+        lb_rr_ptr     = Signal(lb_sbits)
+        lb_ctx_valid  = Signal()
+        lb_ctx_base   = Signal(32, reset_less=True)
+        lb_ctx_str    = Signal(32, reset_less=True)
+        lb_ctx_sp     = Signal(32, reset_less=True)
+        lb_ctx_u8     = Signal(reset_less=True)
+        lb_ctx_full   = Signal(reset_less=True)
+        lb_ctx_slw    = Signal(8,  reset_less=True)
+
+        lb_en_r       = Signal()
+        lb_full_r     = Signal(reset_less=True)
+        lb_sl_words_r = Signal(8,  reset_less=True)
+        lb_row_w_r    = Signal(slot_bits + 1, reset_less=True)
+        lb_fill_w_cnt = Signal(slot_bits)
+        lb_sel_slot   = Signal(lb_sbits)
+        lb_rd_off     = Signal(slot_bits)
+        lb_rd_re      = Signal()
+        lb_wr_en      = Signal()
 
         # State Registers (exclusively owned by `self.fsm`) ----------------------------------------
         sp_valid_cnt  = [Signal(16, name=f"sp_vcnt_m{m_i}") for m_i in range(tm)]
@@ -389,6 +445,9 @@ class Spatial2DUnit(LiteXModule):
         # with ZERO extra storage, both for `MAXPOOL` (`max(old, x)`) AND for `AVGPOOL` border adjustment (`s_val` readout)!
         self.accum_old_i = [Signal((32, True), name=f"sp_old_l{l}") for l in range(ln)]
 
+        # Pre-staged `[ln * 8]` registers (`red_act_stg`, `red_w_stg`, `red_wzp_stg`) cut the
+        # `ng_idx` fanout (`593` -> `24`) and isolate `ng_idx -> 2:1 mux` into its own clock cycle
+        # ahead of the `9x9` signed multiplier (`sp_sumr_l*`), maintaining clean 100+ MHz WNS!
         grp_act_slice = Signal(ln * 8)
         grp_w_slice   = Signal(ln * 8)
         grp_cases = {
@@ -412,35 +471,6 @@ class Spatial2DUnit(LiteXModule):
         vcnt_rd_cases["default"] = cur_vcnt.eq(1)
         self.comb += Case(row_idx[:m_bits], vcnt_rd_cases)
 
-        # Sum of the first `min(TN, in_row_stride)` signed `x_s8` bytes? Wait: in `DW_CONV`, each channel `c`
-        # ONLY multiplies with `w[tap, c]` (1-to-1 channel-wise, NOT summed across channels)!
-        # Wait — check `asym_w_zp` math for `DW_CONV`!!
-        # Let's check this carefully!
-        # In `GEMM`: `y[m, n] = sum_k (x_s8[m, k] - z'_x) * (w_s8[n, k] - z'_w[n])`
-        #   `= sum_k x_s8[m, k] * w_s8[n, k] - z'_w[n] * sum_k x_s8[m, k] - z'_x * sum_k (w_s8[n, k] - z'_w[n])`
-        # In `DW_CONV`: channel `n` ONLY sums over taps `t = 0 .. Kh*Kw - 1` of **channel `n` itself**:
-        #   `y[m, n] = sum_t (x_s8[m, t, n] - z'_x) * (w_s8[n, t] - z'_w[n])`
-        # Notice `sum_t x_s8[m, t, n]` is DIFFERENT for every channel `n`! It is NOT a single scalar `row_sum_x[m]`!
-        # AND look how tiny `DW_CONV` is per tap: on every tap `t`, we ALREADY have `x_s8[c]` AND `w_s8[c]` AND `w_zp_s8[c]` (or we can compute `x_s8[c] * (w_s8[c] - z'_w[c])` directly in a `8x9 -> 17b` multiplier right here in `Spatial2DUnit`!)
-        # WAIT A SECOND! Look at that:
-        # In `DW_CONV`, `w_s8[c]` is 8-bit signed (`-128..127`), and `z'_w[c]` is 8-bit signed (`-128..127`, read from `epi_wzp` or passed per channel)!
-        # `(w_s8[c] - z'_w[c])` is 9-bit signed (`-255..255`), and `x_s8[c]` is 8-bit signed (`-128..127`)!
-        # Even simpler: `w_s8[c] - z'_w[c]` is CONSTANT weights! Wait — in `TileEngine`, `epi_wzp` is ALREADY loaded in `LOAD_EPI` into `epi_wzp_rds` (or `pad_zp_cfg[15:8]` / `ChannelEpilogue.w_zp`)!
-        # If `Spatial2DUnit` receives `dw_wzp_vec` (`TN` x 8-bit signed `w_zp` values latched during `LOAD_EPI`), then `Spatial2DUnit` computes:
-        #   `w_diff_s9 = w_s8[c] - (asym_w_zp ? w_zp_s8[c] : 0)`
-        #   `dw_prod_s17 = x_s8[c] * w_diff_s9`!
-        # Look what that achieves:
-        # 1. `TileAccumulator` ALREADY receives exact `sum_t x_s8[m, t, c] * (w_s8[c, t] - z'_w[c])` for EVERY channel `c` independently!
-        # 2. We don't need `sp_row_sum_x` at all, AND during `DRAIN_OUT` of `DW_CONV`, `TileEngine` doesn't subtract `wzp * row_sum_x` because `z'_w[c]` was ALREADY subtracted per-channel at every tap!
-        # Let's double check that algebra!
-        # `(x_s8 - z'_x) * (w_s8 - z'_w) = x_s8 * (w_s8 - z'_w) - z'_x * (w_s8 - z'_w)`
-        # And in `_compute_linear_epilogue` (`frontend_onnx.py` line 822):
-        #   `w_diff_sum_k = (w_s8 - w_zp_s8[:, None]).sum(axis=1)`
-        #   `eff_bias_i32 = raw_bias_i32 - z_x_s * w_diff_sum_k`
-        # Adding `eff_bias_i32[c]` to `sum_t x_s8[m, t, c] * (w_s8[c, t] - z'_w[c])` gives:
-        #   `raw_bias_i32[c] + sum_t (x_s8[m, t, c] - z'_x) * (w_s8[c, t] - z'_w[c])`!
-        # That is 100% EXACT for per-channel AND per-tensor asymmetric weight zero-points on `DW_CONV`, uses ZERO extra RAMs, and costs only 8 tiny 9-bit subtractors!
-
         self.dw_wzp_vec = Signal(tn * 8)
         grp_wzp_slice   = Signal(ln * 8)
         wzp_grp_cases   = {
@@ -449,6 +479,10 @@ class Spatial2DUnit(LiteXModule):
         }
         wzp_grp_cases["default"] = grp_wzp_slice.eq(0)
         self.comb += Case(ng_idx, wzp_grp_cases)
+
+        red_act_stg = Signal(ln * 8, reset_less=True)
+        red_w_stg   = Signal(ln * 8, reset_less=True)
+        red_wzp_stg = Signal(ln * 8, reset_less=True)
 
         oob_excl_zero = Signal()
         self.comb += oob_excl_zero.eq(is_avgp_r & excl_pad_r & ~in_bounds)
@@ -480,7 +514,7 @@ class Spatial2DUnit(LiteXModule):
 
             self.comb += [
                 # `pix_act_regs` stores `in ^ 0x80` when `in_is_u8 == 1`, else raw signed `int8`.
-                x_b.eq(grp_act_slice[8 * l : 8 * (l + 1)]),
+                x_b.eq(red_act_stg[8 * l : 8 * (l + 1)]),
                 x_s8.eq(x_b),
                 x_u8_raw.eq(x_b ^ 0x80),
                 # Decoded true integer value (`0..255` when `in_is_u8`, `-128..127` when `INT8`) for `POOL`:
@@ -492,8 +526,8 @@ class Spatial2DUnit(LiteXModule):
                     )
                 ),
 
-                w_s8.eq(grp_w_slice[8 * l : 8 * (l + 1)]),
-                wz_s8.eq(Mux(asym_w_zp_r, grp_wzp_slice[8 * l : 8 * (l + 1)], Constant(0, 8))),
+                w_s8.eq(red_w_stg[8 * l : 8 * (l + 1)]),
+                wz_s8.eq(Mux(asym_w_zp_r, red_wzp_stg[8 * l : 8 * (l + 1)], Constant(0, 8))),
                 w_s9.eq(Cat(w_s8, w_s8[7])),
                 wz_s9.eq(Cat(wz_s8, wz_s8[7])),
                 wd_s9.eq(w_s9 - wz_s9),
@@ -531,8 +565,13 @@ class Spatial2DUnit(LiteXModule):
             self.act_wr_adr.eq(im2col_act_adr),
         ]
 
+        pix_lb_word = lb_rd.dat_r if has_linebuf else Constant(0, dw)
         pix_wr_cases = {
             b_i: NextValue(pix_act_regs[b_i], rd_word_in_s8)
+            for b_i in range(buf_words)
+        }
+        pix_lb_wr_cases = {
+            b_i: NextValue(pix_act_regs[b_i], pix_lb_word)
             for b_i in range(buf_words)
         }
         tap_w_wr_cases = {
@@ -550,6 +589,79 @@ class Spatial2DUnit(LiteXModule):
 
         c_blks_u24 = Signal(24)
         self.comb += c_blks_u24.eq(self.in2_base[0:16])
+
+        # Line-Buffer Geometry, Context Invalidation & Associative Tag Lookup ----------------------
+        sl_words_c   = Signal(8)
+        full_words_c = Signal(32)
+        sl_tot_w_c   = Signal(32)
+        can_full_c   = Signal()
+        can_slice_c  = Signal()
+        ctx_match_c  = Signal()
+        lb_hit_c     = Signal()
+        lb_hit_slot  = Signal(lb_sbits)
+        lb_alloc_sl  = Signal(lb_sbits)
+        lb_fill_addr = Signal(32, reset_less=True)
+        lb_pix_off_w = Signal(slot_bits)
+
+        self.comb += [
+            sl_words_c.eq(Mux(is_im2col_lat, Constant(act_row_words, 8), Constant(tn_words, 8))),
+            full_words_c.eq(in_row_bytes >> dma_shift),
+            sl_tot_w_c.eq(in_w_r * sl_words_c),
+        ]
+        if has_linebuf:
+            self.comb += [
+                can_full_c.eq(is_im2col_lat & (full_words_c != 0) & (full_words_c <= slot_words)),
+                can_slice_c.eq((sl_tot_w_c != 0) & (sl_tot_w_c <= slot_words)),
+                ctx_match_c.eq(
+                    lb_ctx_valid &
+                    ~aux_c_reset &
+                    (lb_ctx_base == self.in_base) &
+                    (lb_ctx_str  == self.in_row_stride) &
+                    (lb_ctx_sp   == self.spatial_cfg) &
+                    (lb_ctx_u8   == in_is_u8_r) &
+                    (lb_ctx_full == can_full_c) &
+                    (lb_ctx_slw  == sl_words_c)
+                ),
+                lb_wr.adr.eq(Cat(lb_fill_w_cnt, lb_sel_slot)),
+                lb_wr.dat_w.eq(rd_word_in_s8),
+                lb_wr.we.eq(lb_wr_en),
+                lb_rd.adr.eq(Cat(lb_rd_off, lb_sel_slot)),
+                lb_rd.re.eq(lb_rd_re),
+                lb_pix_off_w.eq(
+                    Mux(
+                        lb_full_r,
+                        ((iw_u16 * self.in_row_stride + c_blk_off) >> dma_shift)[:slot_bits],
+                        (iw_u16 * lb_sl_words_r)[:slot_bits],
+                    )
+                ),
+            ]
+
+            cblk_tag_w = Signal(20)
+            self.comb += cblk_tag_w.eq(Mux(lb_full_r, Constant(0, 20), (c_blk_off >> dma_shift)[:20]))
+
+            hit_expr = Constant(0, 1)
+            hit_sl   = Constant(0, lb_sbits)
+            free_sl  = lb_rr_ptr
+            for s in reversed(range(lb_slots)):
+                s_match = lb_slot_valid[s] & (lb_slot_ih[s] == ih_u16) & (lb_slot_cblk[s] == cblk_tag_w)
+                hit_expr = hit_expr | s_match
+                hit_sl   = Mux(s_match, Constant(s, lb_sbits), hit_sl)
+                free_sl  = Mux(~lb_slot_valid[s], Constant(s, lb_sbits), free_sl)
+            self.comb += [
+                lb_hit_c.eq(hit_expr),
+                lb_hit_slot.eq(hit_sl),
+                lb_alloc_sl.eq(free_sl),
+            ]
+        else:
+            self.comb += [
+                can_full_c.eq(0),
+                can_slice_c.eq(0),
+                ctx_match_c.eq(0),
+                lb_hit_c.eq(0),
+                lb_hit_slot.eq(0),
+                lb_alloc_sl.eq(0),
+                lb_pix_off_w.eq(0),
+            ]
 
         latch_job_stmts = [
             NextValue(eff_kh_r,     eff_kh),
@@ -575,7 +687,19 @@ class Spatial2DUnit(LiteXModule):
             NextValue(kw_term_r,    -pad_l_s24),
         ]
 
+        clr_lb_stmts = (
+            [
+                NextValue(lb_ctx_valid, 0),
+                NextValue(lb_rr_ptr,    0),
+                *[NextValue(lb_slot_valid[s], 0) for s in range(lb_slots)],
+            ]
+            if has_linebuf else []
+        )
+
         fsm.act("IDLE",
+            If(self.cache_clear,
+                *clr_lb_stmts,
+            ),
             If(self.im2col_start,
                 *latch_job_stmts,
                 NextValue(is_im2col_lat, 1),
@@ -606,6 +730,29 @@ class Spatial2DUnit(LiteXModule):
             init_ow_sw.eq(self.ow_start_cfg * eff_sw_r),
         ]
 
+        sp_init_lb_stmts = (
+            [
+                NextValue(lb_en_r,       can_full_c | can_slice_c),
+                NextValue(lb_full_r,     can_full_c),
+                NextValue(lb_sl_words_r, sl_words_c),
+                NextValue(lb_row_w_r,    Mux(can_full_c, full_words_c[:slot_bits + 1], sl_tot_w_c[:slot_bits + 1])),
+                If(~(can_full_c | can_slice_c),
+                    *clr_lb_stmts,
+                ).Elif(~ctx_match_c,
+                    NextValue(lb_ctx_valid, 1),
+                    NextValue(lb_ctx_base,  self.in_base),
+                    NextValue(lb_ctx_str,   self.in_row_stride),
+                    NextValue(lb_ctx_sp,    self.spatial_cfg),
+                    NextValue(lb_ctx_u8,    in_is_u8_r),
+                    NextValue(lb_ctx_full,  can_full_c),
+                    NextValue(lb_ctx_slw,   sl_words_c),
+                    NextValue(lb_rr_ptr,    0),
+                    *[NextValue(lb_slot_valid[s], 0) for s in range(lb_slots)],
+                ),
+            ]
+            if has_linebuf else [NextValue(lb_en_r, 0)]
+        )
+
         fsm.act("SP_INIT",
             NextValue(in_row_bytes,  in_w_r * self.in_row_stride),
             NextValue(denom_cnt,     eff_kh_r * eff_kw_r),
@@ -614,6 +761,15 @@ class Spatial2DUnit(LiteXModule):
             NextValue(ow_start_sw_r, init_ow_sw),
             NextValue(oh_sh_r,       init_oh_sh),
             NextValue(ow_sw_r,       init_ow_sw),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Else(
+                NextState("SP_LB_CFG"),
+            ),
+        )
+
+        fsm.act("SP_LB_CFG",
+            *sp_init_lb_stmts,
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(is_im2col_lat,
@@ -663,6 +819,146 @@ class Spatial2DUnit(LiteXModule):
             ),
         )
 
+        if has_linebuf:
+            lb_inv_alloc_cases = {s: NextValue(lb_slot_valid[s], 0) for s in range(lb_slots)}
+            lb_set_alloc_cases = {
+                s: [
+                    NextValue(lb_slot_valid[s], 1),
+                    NextValue(lb_slot_ih[s],    ih_u16),
+                    NextValue(lb_slot_cblk[s],  Mux(lb_full_r, Constant(0, 20), (c_blk_off >> dma_shift)[:20])),
+                ]
+                for s in range(lb_slots)
+            }
+
+            fsm.act("LB_FILL_PREP",
+                NextValue(lb_fill_addr, self.in_base + ih_off_r + Mux(lb_full_r, Constant(0, 32), c_blk_off)),
+                If(self.dma_err,
+                    NextState("IDLE"),
+                ).Else(
+                    NextState("LB_FILL_ISSUE"),
+                ),
+            )
+
+            fsm.act("LB_FILL_ISSUE",
+                *act_issue_dma_cmd(
+                    self.rd_cmd,
+                    base       = lb_fill_addr,
+                    row_bytes  = Mux(lb_full_r, in_row_bytes, lb_sl_words_r << dma_shift),
+                    num_rows   = Mux(lb_full_r, Constant(1, 16), in_w_r),
+                    row_stride = Mux(lb_full_r, in_row_bytes, self.in_row_stride),
+                    dma_err    = self.dma_err,
+                    on_ready   = [
+                        NextValue(lb_fill_w_cnt, 0),
+                        NextState("LB_FILL_LOAD"),
+                    ],
+                ),
+            )
+
+            fsm.act("LB_FILL_LOAD",
+                self.rd_data_ready.eq(1),
+                If(self.dma_err,
+                    NextState("IDLE"),
+                ).Elif(self.rd_data_valid,
+                    lb_wr_en.eq(1),
+                    If(lb_fill_w_cnt == (lb_row_w_r - 1),
+                        Case(lb_sel_slot, lb_set_alloc_cases),
+                        NextValue(lb_rr_ptr, lb_sel_slot + 1),
+                        NextValue(lb_rd_off, lb_pix_off_w),
+                        NextValue(beat_idx,  0),
+                        If(is_im2col_lat,
+                            NextState("IM2COL_LB_PRIM"),
+                        ).Else(
+                            NextState("RED_LB_PRIM"),
+                        ),
+                    ).Else(
+                        NextValue(lb_fill_w_cnt, lb_fill_w_cnt + 1),
+                    ),
+                ),
+            )
+
+            fsm.act("IM2COL_LB_PRIM",
+                lb_rd_re.eq(1),
+                If(self.dma_err,
+                    NextState("IDLE"),
+                ).Else(
+                    If(act_row_words > 1,
+                        NextValue(lb_rd_off, lb_rd_off + 1),
+                    ),
+                    NextState("IM2COL_LB_READ"),
+                ),
+            )
+
+            fsm.act("IM2COL_LB_READ",
+                lb_rd_re.eq(beat_idx != (act_row_words - 1)),
+                self.act_wr_en.eq(1),
+                self.act_wr_dat.eq(pix_lb_word),
+                If(self.dma_err,
+                    NextState("IDLE"),
+                ).Elif(beat_idx == (act_row_words - 1),
+                    NextValue(beat_idx, 0),
+                    NextValue(row_idx,  row_idx + 1),
+                    NextValue(cur_oh,   next_oh),
+                    NextValue(cur_ow,   next_ow),
+                    NextValue(oh_sh_r,  next_oh_sh),
+                    NextValue(ow_sw_r,  next_ow_sw),
+                    NextState("IM2COL_COORD"),
+                ).Else(
+                    NextValue(beat_idx,  beat_idx + 1),
+                    NextValue(lb_rd_off, lb_rd_off + 1),
+                ),
+            )
+
+            fsm.act("RED_LB_PRIM",
+                lb_rd_re.eq(1),
+                If(self.dma_err,
+                    NextState("IDLE"),
+                ).Else(
+                    If(tn_words > 1,
+                        NextValue(lb_rd_off, lb_rd_off + 1),
+                    ),
+                    NextState("RED_LB_READ"),
+                ),
+            )
+
+            fsm.act("RED_LB_READ",
+                lb_rd_re.eq(beat_idx != (tn_words - 1)),
+                Case(beat_idx, pix_lb_wr_cases),
+                If(self.dma_err,
+                    NextState("IDLE"),
+                ).Elif(beat_idx == (tn_words - 1),
+                    NextValue(ng_idx, 0),
+                    NextState("RED_STAGE"),
+                ).Else(
+                    NextValue(beat_idx,  beat_idx + 1),
+                    NextValue(lb_rd_off, lb_rd_off + 1),
+                ),
+            )
+
+        im2col_miss_branch = (
+            If(lb_en_r,
+                If(lb_hit_c,
+                    NextValue(lb_sel_slot, lb_hit_slot),
+                    NextValue(lb_rd_off,   lb_pix_off_w),
+                    NextValue(beat_idx,    0),
+                    NextState("IM2COL_LB_PRIM"),
+                ).Else(
+                    Case(lb_alloc_sl, lb_inv_alloc_cases),
+                    NextValue(lb_sel_slot, lb_alloc_sl),
+                    NextValue(ih_off_r,    ih_u16 * in_row_bytes),
+                    NextState("LB_FILL_PREP"),
+                ),
+            ).Else(
+                NextValue(ih_off_r, ih_u16 * in_row_bytes),
+                NextValue(iw_off_r, iw_u16 * self.in_row_stride),
+                NextState("IM2COL_PREP_ADDR"),
+            )
+            if has_linebuf else [
+                NextValue(ih_off_r, ih_u16 * in_row_bytes),
+                NextValue(iw_off_r, iw_u16 * self.in_row_stride),
+                NextState("IM2COL_PREP_ADDR"),
+            ]
+        )
+
         fsm.act("IM2COL_CHECK_ROW",
             If(self.dma_err,
                 NextState("IDLE"),
@@ -670,9 +966,7 @@ class Spatial2DUnit(LiteXModule):
                 NextValue(beat_idx, 0),
                 NextState("IM2COL_FILL_ZP"),
             ).Else(
-                NextValue(ih_off_r, ih_u16 * in_row_bytes),
-                NextValue(iw_off_r, iw_u16 * self.in_row_stride),
-                NextState("IM2COL_PREP_ADDR"),
+                im2col_miss_branch,
             ),
         )
 
@@ -784,6 +1078,31 @@ class Spatial2DUnit(LiteXModule):
             ),
         )
 
+        red_miss_branch = (
+            If(lb_en_r,
+                If(lb_hit_c,
+                    NextValue(lb_sel_slot, lb_hit_slot),
+                    NextValue(lb_rd_off,   lb_pix_off_w),
+                    NextValue(beat_idx,    0),
+                    NextState("RED_LB_PRIM"),
+                ).Else(
+                    Case(lb_alloc_sl, lb_inv_alloc_cases),
+                    NextValue(lb_sel_slot, lb_alloc_sl),
+                    NextValue(ih_off_r,    ih_u16 * in_row_bytes),
+                    NextState("LB_FILL_PREP"),
+                ),
+            ).Else(
+                NextValue(ih_off_r, ih_u16 * in_row_bytes),
+                NextValue(iw_off_r, iw_u16 * self.in_row_stride),
+                NextState("RED_PREP_ADDR"),
+            )
+            if has_linebuf else [
+                NextValue(ih_off_r, ih_u16 * in_row_bytes),
+                NextValue(iw_off_r, iw_u16 * self.in_row_stride),
+                NextState("RED_PREP_ADDR"),
+            ]
+        )
+
         fsm.act("RED_CHECK_ROW",
             If(self.dma_err,
                 NextState("IDLE"),
@@ -797,11 +1116,9 @@ class Spatial2DUnit(LiteXModule):
                         for i in range(tn_words)
                     ],
                     NextValue(ng_idx, 0),
-                    NextState("RED_PIPE"),
+                    NextState("RED_STAGE"),
                 ).Else(
-                    NextValue(ih_off_r, ih_u16 * in_row_bytes),
-                    NextValue(iw_off_r, iw_u16 * self.in_row_stride),
-                    NextState("RED_PREP_ADDR"),
+                    red_miss_branch,
                 ),
             ),
         )
@@ -836,10 +1153,23 @@ class Spatial2DUnit(LiteXModule):
                 Case(beat_idx, pix_wr_cases),
                 If(beat_idx == (tn_words - 1),
                     NextValue(ng_idx, 0),
-                    NextState("RED_PIPE"),
+                    NextState("RED_STAGE"),
                 ).Else(
                     NextValue(beat_idx, beat_idx + 1),
                 ),
+            ),
+        )
+
+        fsm.act("RED_STAGE",
+            self.acc_m.eq(row_idx[:m_bits]),
+            self.acc_ng.eq(ng_idx),
+            NextValue(red_act_stg, grp_act_slice),
+            NextValue(red_w_stg,   grp_w_slice),
+            NextValue(red_wzp_stg, grp_wzp_slice),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Else(
+                NextState("RED_PIPE"),
             ),
         )
 
@@ -871,7 +1201,7 @@ class Spatial2DUnit(LiteXModule):
                 NextState("RED_COORD"),
             ).Else(
                 NextValue(ng_idx, ng_idx + 1),
-                NextState("RED_PIPE"),
+                NextState("RED_STAGE"),
             ),
         )
 
@@ -1092,7 +1422,9 @@ class Spatial2DUnit(LiteXModule):
         )
 
         # Stall Telemetry --------------------------------------------------------------------------
+        lb_rd_wait = fsm.ongoing("LB_FILL_LOAD") if has_linebuf else 0
         rd_wait = (
+            lb_rd_wait |
             fsm.ongoing("IM2COL_LOAD_RD") |
             fsm.ongoing("RED_LOAD_W") |
             fsm.ongoing("RED_LOAD_ACT")

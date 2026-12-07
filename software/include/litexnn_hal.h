@@ -212,11 +212,14 @@ static inline void *litexnn_memset(void *dst, int val, size_t n)
 #define LITEXNN_FLAG_SPATIAL_IM2COL  (1u << 31)
 
 #define LITEXNN_WINDOW_REUSE_LUT     (1u << 31)
+#define LITEXNN_QUANT_REUSE_EPI      (1u << 24)
+#define LITEXNN_QUANT_SP_CACHE_RESET (1u << 25)
 
 /* `window_cfg[7:0]` auxiliary mode bits for `SPATIAL2D` ops */
 #define LITEXNN_SPATIAL_AUX_GLOBAL_POOL (1u << 0)
 #define LITEXNN_SPATIAL_AUX_EXCLUDE_PAD (1u << 1)
 #define LITEXNN_SPATIAL_AUX_POOL_BYPASS (1u << 2)
+#define LITEXNN_SPATIAL_AUX_CACHE_RESET (1u << 3)
 
 /* `window_cfg[7:4]` group-size K-tile shift (`log2(group_size / tile_k)`) for `LOWBIT` `GROUP_QUANT` */
 #define LITEXNN_WINDOW_GRP_KT_SHIFT(s)     (((uint32_t)(s) & 0x0Fu) << 4)
@@ -292,7 +295,9 @@ typedef struct {
     int8_t        clamp_max;      /* Clamp max byte (int8 for INT8, uint8 for UINT8) */
     uint8_t       m_valid;        /* 0 = full TILE_M rows; 1..TILE_M = valid rows for this tile */
     uint8_t       spatial_im2col; /* 1 = on-the-fly 2D sliding-window im2col on GEMM (`SPATIAL2D`) */
-    uint8_t       reserved_pad[3];
+    uint8_t       reuse_epi;      /* 1 = reuse resident EpilogueParamBuffer when `epi_base` matches */
+    uint8_t       sp_cache_reset; /* 1 = force Spatial2DUnit line-buffer invalidation on tile start */
+    uint8_t       reserved_pad;
     uint32_t      tile_coord;     /* [31:16]=out_w, [15:0]=oh_start (`SPATIAL2D`) */
     uint32_t      in2_raw_u32;    /* Raw 32-bit `in2_base` override (`[31:16]=ow_start, [15:0]=c_blocks`) */
 } litexnn_tile_desc_t;

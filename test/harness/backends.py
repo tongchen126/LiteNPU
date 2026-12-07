@@ -181,7 +181,9 @@ class CTileDesc(ctypes.Structure):
         ("clamp_max",      ctypes.c_int8),
         ("m_valid",        ctypes.c_uint8),
         ("spatial_im2col", ctypes.c_uint8),
-        ("reserved_pad",   ctypes.c_uint8 * 3),
+        ("reuse_epi",      ctypes.c_uint8),
+        ("sp_cache_reset", ctypes.c_uint8),
+        ("reserved_pad",   ctypes.c_uint8),
         ("tile_coord",     ctypes.c_uint32),
         ("in2_raw_u32",    ctypes.c_uint32),
     ]
@@ -293,8 +295,20 @@ def pack_flags_word(
     )
 
 
-def pack_quant_word(out_zp: int, clamp_min: int, clamp_max: int) -> int:
-    return ((out_zp & 0xFF) << 0) | ((clamp_min & 0xFF) << 8) | ((clamp_max & 0xFF) << 16)
+def pack_quant_word(
+    out_zp: int,
+    clamp_min: int,
+    clamp_max: int,
+    *,
+    reuse_epi: bool = False,
+    sp_cache_reset: bool = False,
+) -> int:
+    word = ((out_zp & 0xFF) << 0) | ((clamp_min & 0xFF) << 8) | ((clamp_max & 0xFF) << 16)
+    if reuse_epi:
+        word |= (1 << 24)
+    if sp_cache_reset:
+        word |= (1 << 25)
+    return word
 
 
 def pack_win_cfg(
@@ -424,6 +438,8 @@ class EngineDMAHarness(LiteXModule):
             eng.quant_cfg.fields.out_zp.eq(self.cfg_quant[0:8]),
             eng.quant_cfg.fields.clamp_min.eq(self.cfg_quant[8:16]),
             eng.quant_cfg.fields.clamp_max.eq(self.cfg_quant[16:24]),
+            eng.quant_cfg.fields.reuse_epi.eq(self.cfg_quant[24]),
+            eng.quant_cfg.fields.sp_cache_reset.eq(self.cfg_quant[25]),
             eng.in2_base.storage.eq(self.cfg_in2_base),
             eng.in2_stride.storage.eq(self.cfg_in2_stride),
             eng.spatial_cfg.storage.eq(self.cfg_spatial),
@@ -664,7 +680,7 @@ class HostCSWRuntime:
     def __init__(self, work_dir: Path | str):
         self.work_dir = Path(work_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        so_path = self.work_dir / "liblitexnn_harness_host_sw_v6.so"
+        so_path = self.work_dir / "liblitexnn_harness_host_sw_v7.so"
         if so_path not in self._CACHE or not so_path.is_file():
             subprocess.run(
                 [
@@ -818,7 +834,7 @@ class _RTLBridgeLibrary:
     def __init__(self, work_dir: Path | str):
         wdir      = Path(work_dir).resolve()
         wdir.mkdir(parents=True, exist_ok=True)
-        bridge_so = wdir / "liblitexnn_harness_rtl_bridge_v4.so"
+        bridge_so = wdir / "liblitexnn_harness_rtl_bridge_v5.so"
         if bridge_so not in self._CACHE or not bridge_so.is_file():
             bridge_c = wdir / "harness_rtl_bridge_v3.c"
             bridge_c.write_text(f"""
@@ -1368,7 +1384,8 @@ class XSimSnapshotRunner:
         wdir = Path(work_dir).resolve()
         key_str = (
             f"tm{cfg.tile_m}_tn{cfg.tile_n}_tk{cfg.tile_k}_"
-            f"sk{cfg.simd_k}_ln{cfg.lanes_n}_dw{cfg.dma_bus_width}_fm{cfg.feature_mask:02x}_cr5"
+            f"sk{cfg.simd_k}_ln{cfg.lanes_n}_dw{cfg.dma_bus_width}_fm{cfg.feature_mask:02x}_"
+            f"lb{getattr(cfg, 'sp_linebuf_bytes', 0)}_pw{getattr(cfg, 'pw_chunk_bytes', 0)}_cr6"
         )
         cache_key = (wdir, key_str)
         if cache_key not in cls._SNAPSHOT_CACHE:

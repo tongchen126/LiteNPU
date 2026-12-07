@@ -14,34 +14,42 @@ from litex.soc.interconnect import stream
 from litexnn.common import (
     HWOpMode,
     HardwareConfig,
+    align_up,
 )
 from litexnn.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
+    drive_dma_cmd_1d,
 )
 
 
 # Standalone Pointwise Streaming Sub-Engine --------------------------------------------------------
 
 class PointwiseEngine(LiteXModule):
-    """Decoupled streaming sub-engine implementing `ELEMWISE_ADD`, `ELEMWISE_MUL`, and `LUT_ACT`.
+    """Decoupled double-buffered streaming sub-engine (`ELEMWISE_ADD`, `ELEMWISE_MUL`, `LUT_ACT`).
 
-    Aligned for synchronous Block RAM (`async_read=False`) on both `ActivationPingPongBuffer`
-    (`pw_s0` BRAM read -> `pw_s1` sub-word slice & zero-point subtract -> `dr0` multiply/add) and
-    `LutTableBuffer` (`lut_pipe` 1-cycle synchronous read stage in `LUT_STREAM_RUN`).
+    Uses true 2-slot ping-pong synchronous Block RAM (`Memory(dw, 2 * chunk_words, async_read=False)`)
+    for both Source A (`pw_src1_mem`) and Source B (`pw_src2_mem`), overlapping `TensorDMA` burst
+    prefetch of chunk `t + 1` (up to `cfg.pw_chunk_bytes` = `1024B` per slot, or fused multi-row 1D
+    bursts when rows are contiguous!) with `RequantEpilogue` compute & `TensorDMA` writeback of
+    chunk `t`.
     """
     def __init__(self, cfg: HardwareConfig, drain_lanes: int):
         tm              = cfg.tile_m
-        tk              = cfg.tile_k
         dw              = cfg.dma_bus_width
         dma_bytes       = dw // 8
         dma_shift       = log2_int(dma_bytes)
         chunks_per_dma  = dma_bytes // drain_lanes
-        act_buf_bytes   = tm * tk
-        act_total_words = act_buf_bytes // dma_bytes
-        act_mem_depth   = max(2, act_total_words)
-        act_addr_bits   = max(1, bits_for(act_mem_depth - 1))
+        pw_chunk_bytes  = max(dma_bytes, align_up(cfg.pw_chunk_bytes, dma_bytes))
+        chunk_words_raw = max(2, pw_chunk_bytes // dma_bytes)
+        half_bits       = max(4, bits_for(chunk_words_raw - 1))
+        half_words      = 1 << half_bits
+        chunk_max_bytes = half_words * dma_bytes
+        mem_depth       = 2 * half_words
         effm_bits       = max(1, bits_for(tm))
+
+        self.pw_chunk_bytes  = chunk_max_bytes
+        self.pw_chunk_words  = half_words
 
         # DMA command endpoints & stream handshakes (routed onto Client 0 when `active_pw_op`).
         self.rd_cmd         = stream.Endpoint(DMA_CMD_LAYOUT, name="pw_rd_cmd")
@@ -91,11 +99,13 @@ class PointwiseEngine(LiteXModule):
         self.ch1_mult       = Signal((32, True))
         self.ch1_shift      = Signal(8)
 
-        # Shared `ActivationPingPongBuffer` ports (`src1 -> p0`, `src2 -> p1`).
+        # Legacy `ActivationPingPongBuffer` tie-off ports (unused; kept idle so `act_buf` mux stays clean).
+        act_legacy_words = max(2, (tm * cfg.tile_k) // dma_bytes)
+        act_legacy_bits  = max(1, bits_for(act_legacy_words - 1))
         self.act_wr_buf  = Signal()
-        self.act_wr_adr  = Signal(act_addr_bits)
+        self.act_wr_adr  = Signal(act_legacy_bits)
         self.act_wr_en   = Signal()
-        self.act_rd_adr  = Signal(act_addr_bits)
+        self.act_rd_adr  = Signal(act_legacy_bits)
         self.act_rd_en_o = Signal()
         self.act_rd_dat0 = Signal(dw)
         self.act_rd_dat1 = Signal(dw)
@@ -129,6 +139,17 @@ class PointwiseEngine(LiteXModule):
 
         # # #
 
+        # Dedicated Vendor-Agnostic Ping-Pong Synchronous Block RAMs (`async_read=False`, `<= 2` ports):
+        #   - `pw_src1_mem`: `[2 * half_words] x dw` (Ping slot `0`, Pong slot `1`)
+        #   - `pw_src2_mem`: `[2 * half_words] x dw` (Ping slot `0`, Pong slot `1`, or cached broadcast row)
+        src1_mem = Memory(dw, mem_depth, name="pw_src1_mem")
+        src1_wr  = src1_mem.get_port(write_capable=True, mode=READ_FIRST)
+        src1_rd  = src1_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+        src2_mem = Memory(dw, mem_depth, name="pw_src2_mem")
+        src2_wr  = src2_mem.get_port(write_capable=True, mode=READ_FIRST)
+        src2_rd  = src2_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
+        self.specials += src1_mem, src1_wr, src1_rd, src2_mem, src2_wr, src2_rd
+
         is_add_op    = Signal()
         is_mul_op    = Signal()
         is_lut_op    = Signal()
@@ -136,6 +157,7 @@ class PointwiseEngine(LiteXModule):
         pw_k_ok      = Signal()
         pw_rows      = Signal(16)
         pw_rows_ok   = Signal()
+        contig_2d    = Signal()
 
         self.comb += [
             is_add_op.eq(self.op_mode == int(HWOpMode.ELEMWISE_ADD)),
@@ -148,6 +170,15 @@ class PointwiseEngine(LiteXModule):
                 (pw_rows != 0) &
                 Mux(self.spatial_cfg[0:16] == 0, self.m_ok, Constant(1, 1))
             ),
+            # Multi-row non-broadcast jobs with unit row strides (`stride == row_bytes`) coalesce
+            # cleanly into a single contiguous 1D stream of `pw_rows * row_bytes` bytes!
+            contig_2d.eq(
+                ~self.broadcast_in2 &
+                (pw_rows > 1) &
+                (self.in_row_stride  == self.row_bytes) &
+                (self.in2_stride     == self.row_bytes) &
+                (self.out_row_stride == self.row_bytes)
+            ),
             If(is_add_op | is_mul_op,
                 self.cfg_ok.eq(pw_k_ok & pw_rows_ok & self.dtype_ok & ~self.spatial_im2col),
             ).Elif(is_lut_op,
@@ -158,12 +189,17 @@ class PointwiseEngine(LiteXModule):
         ]
 
         # Latched job parameters (captured on `start_op` to cut CSR fanout into arithmetic/DSPs).
-        is_add_lat  = Signal(reset_less=True)
-        bcast_lat   = Signal(reset_less=True)
-        pw_rows_r   = Signal(16,             reset_less=True)
-        row_words_r = Signal(32 - dma_shift, reset_less=True)
-        zp1_s9_r    = Signal((9, True),      reset_less=True)
-        zp2_s9_r    = Signal((9, True),      reset_less=True)
+        is_add_lat    = Signal(reset_less=True)
+        bcast_lat     = Signal(reset_less=True)
+        in1_u8_lat    = Signal(reset_less=True)
+        in2_u8_lat    = Signal(reset_less=True)
+        pw_rows_r     = Signal(16,             reset_less=True)
+        eff_rows_r    = Signal(16,             reset_less=True)
+        eff_rbytes_r  = Signal(32,             reset_less=True)
+        row_words_r   = Signal(32 - dma_shift, reset_less=True)
+        bcast_fits_r  = Signal(reset_less=True)
+        zp1_s9_r      = Signal((9, True),      reset_less=True)
+        zp2_s9_r      = Signal((9, True),      reset_less=True)
 
         zp1_raw = Signal(8)
         zp2_raw = Signal(8)
@@ -182,40 +218,63 @@ class PointwiseEngine(LiteXModule):
         self.sync += If(self.start_op,
             is_add_lat.eq(is_add_op),
             bcast_lat.eq(self.broadcast_in2),
+            in1_u8_lat.eq(self.in_is_u8),
+            in2_u8_lat.eq(self.w_is_u8),
             pw_rows_r.eq(pw_rows),
+            eff_rows_r.eq(Mux(contig_2d, Constant(1, 16), pw_rows)),
+            eff_rbytes_r.eq(Mux(contig_2d, pw_rows * self.row_bytes, self.row_bytes)),
             row_words_r.eq(self.row_bytes[dma_shift:32]),
+            bcast_fits_r.eq(self.broadcast_in2 & (self.row_bytes <= chunk_max_bytes)),
             zp1_s9_r.eq(zp1_s9),
             zp2_s9_r.eq(zp2_s9),
         )
 
-        # Inter-FSM Handshake Registers.
+        # Inter-FSM Ping-Pong Slot Handshake (`slot_rdy[0]` / `slot_rdy[1]`).
         pw_ld_active_r  = Signal()
         clr_pw_ld       = Signal()
-        pw_chunk_ready  = Signal()
-        set_pw_chunk    = Signal()
-        clr_pw_chunk    = Signal()
+        slot0_ready     = Signal()
+        slot1_ready     = Signal()
+        set_slot0       = Signal()
+        set_slot1       = Signal()
+        clr_slot0       = Signal()
+        clr_slot1       = Signal()
         stream_rd_ready = Signal()
         set_stream_rd   = Signal()
         in_pw_drain_r   = Signal()
 
-        # Loader-owned registers (`ld_fsm` exclusive `NextValue` ownership; `reset_less` on wide regs).
-        ld_buf         = Signal()
-        act_wr_cnt     = Signal(act_addr_bits)
-        ld_pw_row      = Signal(16)
-        ld_pw_col_off  = Signal(32)
-        ld_pw_in1_base = Signal(32, reset_less=True)
-        ld_pw_in2_base = Signal(32, reset_less=True)
-        ld_pw_out_base = Signal(32, reset_less=True)
-        ld_pw_words    = Signal(max(1, bits_for(act_total_words)))
-        cp_pw_out_addr = Signal(32, reset_less=True)
-        cp_pw_words    = Signal(max(1, bits_for(act_total_words)))
-        cp_pw_vecs     = Signal(max(1, bits_for(act_total_words * chunks_per_dma)))
-        cp_pw_final    = Signal()
+        word_cnt_bits = max(1, bits_for(half_words))
+        vec_cnt_bits  = max(1, bits_for(half_words * chunks_per_dma))
+
+        # Per-slot metadata latched by `ld_fsm` before asserting `set_slot{0,1}`.
+        slot_out_addr  = [Signal(32,            name=f"pw_slot{s}_oadr",  reset_less=True) for s in range(2)]
+        slot_words     = [Signal(word_cnt_bits, name=f"pw_slot{s}_words", reset_less=True) for s in range(2)]
+        slot_vecs      = [Signal(vec_cnt_bits,  name=f"pw_slot{s}_vecs",  reset_less=True) for s in range(2)]
+        slot_final     = [Signal(               name=f"pw_slot{s}_final", reset_less=True) for s in range(2)]
+        slot_src2_zero = [Signal(               name=f"pw_slot{s}_s2z",   reset_less=True) for s in range(2)]
+
+        # Loader-owned registers (`ld_fsm` exclusive `NextValue` ownership).
+        ld_slot         = Signal()
+        ld_src_sel      = Signal()
+        wr_word_cnt     = Signal(half_bits)
+        ld_pw_row       = Signal(16)
+        ld_pw_col_off   = Signal(32)
+        ld_pw_in1_base  = Signal(32, reset_less=True)
+        ld_pw_in2_base  = Signal(32, reset_less=True)
+        ld_pw_out_base  = Signal(32, reset_less=True)
+        ld_pw_words     = Signal(word_cnt_bits)
+        bcast_src2_done = Signal()
+        src2_cmd_pref   = Signal()
 
         # Compute/Stream-owned registers (`cp_fsm` exclusive `NextValue` ownership).
+        cp_slot           = Signal()
+        cp_cur_oadr       = Signal(32, reset_less=True)
+        cp_cur_words      = Signal(word_cnt_bits, reset_less=True)
+        cp_cur_vecs       = Signal(vec_cnt_bits,  reset_less=True)
+        cp_cur_final      = Signal(reset_less=True)
+        cp_cur_s2_zero    = Signal(reset_less=True)
         sub_bits          = max(1, bits_for(max(1, chunks_per_dma - 1)))
-        pw_vec_idx        = Signal(max(1, bits_for(max(1, act_total_words * chunks_per_dma - 1))))
-        pw_word_idx       = Signal(act_addr_bits)
+        pw_vec_idx        = Signal(max(1, bits_for(max(1, half_words * chunks_per_dma - 1))))
+        pw_word_idx       = Signal(half_bits)
         pw_sub_idx        = Signal(sub_bits)
         pw_phase          = Signal()
         pw_feed_done      = Signal()
@@ -240,14 +299,29 @@ class PointwiseEngine(LiteXModule):
         pw_s1_x1    = [Signal((8, True), name=f"pw_s1_x1_l{d}", reset_less=True) for d in range(drain_lanes)]
         pw_s1_x2    = [Signal((8, True), name=f"pw_s1_x2_l{d}", reset_less=True) for d in range(drain_lanes)]
 
-        lut_sink_rdy = Signal()
-        lut_pipe_ce  = Signal()
+        msb_flip_mask = Constant(int.from_bytes(b"\x80" * dma_bytes, "little"), dw)
+        wr_dat_s1     = Signal(dw)
+        wr_dat_s2     = Signal(dw)
+        pw_wr_en_s1   = Signal()
+        pw_wr_en_s2   = Signal()
+        lut_sink_rdy  = Signal()
+        lut_pipe_ce   = Signal()
+
         self.comb += [
             self.ld_busy.eq(pw_ld_active_r),
-            self.act_wr_buf.eq(ld_buf),
-            self.act_wr_adr.eq(act_wr_cnt),
-            self.act_rd_adr.eq(pw_word_idx),
-            self.act_rd_en_o.eq(self.dr0_ce_i),
+            wr_dat_s1.eq(Mux(in1_u8_lat, self.rd_data_bits ^ msb_flip_mask, self.rd_data_bits)),
+            wr_dat_s2.eq(Mux(in2_u8_lat, self.rd_data_bits ^ msb_flip_mask, self.rd_data_bits)),
+            src1_wr.adr.eq(Cat(wr_word_cnt, ld_slot)),
+            src1_wr.dat_w.eq(wr_dat_s1),
+            src1_wr.we.eq(pw_wr_en_s1),
+            src2_wr.adr.eq(Cat(wr_word_cnt, Mux(bcast_fits_r, Constant(0, 1), ld_slot))),
+            src2_wr.dat_w.eq(wr_dat_s2),
+            src2_wr.we.eq(pw_wr_en_s2),
+            src1_rd.adr.eq(Cat(pw_word_idx, cp_slot)),
+            src1_rd.re.eq(self.dr0_ce_i),
+            src2_rd.adr.eq(Cat(pw_word_idx, Mux(cp_cur_s2_zero, Constant(0, 1), cp_slot))),
+            src2_rd.re.eq(self.dr0_ce_i),
+
             self.in_pw_drain_o.eq(in_pw_drain_r),
             self.epi_feed_avail_o.eq(pw_s1_valid),
             self.epi_sink_last_o.eq(pw_s1_last),
@@ -260,7 +334,8 @@ class PointwiseEngine(LiteXModule):
         self.sync += [
             If(self.soft_reset | self.abort | self.start_op,
                 pw_ld_active_r.eq(self.ld_kick & ~(self.soft_reset | self.abort)),
-                pw_chunk_ready.eq(0),
+                slot0_ready.eq(0),
+                slot1_ready.eq(0),
                 stream_rd_ready.eq(0),
             ).Else(
                 If(self.ld_kick,
@@ -268,10 +343,15 @@ class PointwiseEngine(LiteXModule):
                 ).Elif(clr_pw_ld,
                     pw_ld_active_r.eq(0),
                 ),
-                If(set_pw_chunk,
-                    pw_chunk_ready.eq(1),
-                ).Elif(clr_pw_chunk,
-                    pw_chunk_ready.eq(0),
+                If(set_slot0,
+                    slot0_ready.eq(1),
+                ).Elif(clr_slot0,
+                    slot0_ready.eq(0),
+                ),
+                If(set_slot1,
+                    slot1_ready.eq(1),
+                ).Elif(clr_slot1,
+                    slot1_ready.eq(0),
                 ),
                 If(set_stream_rd,
                     stream_rd_ready.eq(1),
@@ -280,21 +360,24 @@ class PointwiseEngine(LiteXModule):
         ]
 
         # Pipelined Pointwise Arithmetic (`pw_s0 -> pw_s1 -> dr0`) + `LUT_ACT` Slicing.
-        pw_vec_cases = {
-            v_i: [
-                pw_word_idx.eq(v_i // chunks_per_dma),
-                pw_sub_idx.eq(v_i % chunks_per_dma),
+        sub_sh = log2_int(chunks_per_dma) if chunks_per_dma > 1 else 0
+        if chunks_per_dma == 1:
+            self.comb += [
+                pw_word_idx.eq(pw_vec_idx[:half_bits]),
+                pw_sub_idx.eq(0),
             ]
-            for v_i in range(act_total_words * chunks_per_dma)
-        }
-        pw_vec_cases["default"] = [pw_word_idx.eq(0), pw_sub_idx.eq(0)]
+        else:
+            self.comb += [
+                pw_word_idx.eq((pw_vec_idx >> sub_sh)[:half_bits]),
+                pw_sub_idx.eq(pw_vec_idx[:sub_sh]),
+            ]
 
         pw_src1_sub = Signal(drain_lanes * 8)
         pw_src2_sub = Signal(drain_lanes * 8)
         pw_sub_cases = {
             s_i: [
-                pw_src1_sub.eq(self.act_rd_dat0[s_i * drain_lanes * 8 : (s_i + 1) * drain_lanes * 8]),
-                pw_src2_sub.eq(self.act_rd_dat1[s_i * drain_lanes * 8 : (s_i + 1) * drain_lanes * 8]),
+                pw_src1_sub.eq(src1_rd.dat_r[s_i * drain_lanes * 8 : (s_i + 1) * drain_lanes * 8]),
+                pw_src2_sub.eq(src2_rd.dat_r[s_i * drain_lanes * 8 : (s_i + 1) * drain_lanes * 8]),
             ]
             for s_i in range(chunks_per_dma)
         }
@@ -309,11 +392,10 @@ class PointwiseEngine(LiteXModule):
 
         pw_src_last = Signal()
         self.comb += [
-            Case(pw_vec_idx, pw_vec_cases),
             Case(pw_s0_sub, pw_sub_cases),
             Case(stream_sub_idx, lut_sub_cases),
             pw_src_last.eq(
-                (pw_vec_idx == (cp_pw_vecs - 1)) &
+                (pw_vec_idx == (cp_cur_vecs - 1)) &
                 Mux(is_add_lat, pw_phase, Constant(1, 1))
             ),
             self.dr0_bias_o.eq(Mux(is_add_lat & pw_s1_phase, self.ch1_bias, self.ch0_bias)),
@@ -379,16 +461,73 @@ class PointwiseEngine(LiteXModule):
         ]
 
         # ------------------------------------------------------------------------------------------
-        # A. Pointwise Loader FSM (`ld_fsm`: `STREAM_ISSUE_RD` & `SRC1/SRC2` Chunks)
+        # A. Pointwise Loader FSM (`ld_fsm`: `STREAM_ISSUE_RD` & Ping-Pong `SRC1/SRC2` Chunks)
         # ------------------------------------------------------------------------------------------
+        ld_slot_busy  = Signal()
+        need_src2_dma = Signal()
+        pw_rem_col    = Signal(32)
+        pw_cur_bytes  = Signal(32)
+        pw_cur_words  = Signal(word_cnt_bits)
+        pw_next_col   = Signal(32)
+        pw_col_end    = Signal()
+        pw_row_end    = Signal()
+
+        self.comb += [
+            ld_slot_busy.eq(Mux(ld_slot, slot1_ready, slot0_ready)),
+            need_src2_dma.eq(~(bcast_fits_r & bcast_src2_done)),
+            pw_rem_col.eq(eff_rbytes_r - ld_pw_col_off),
+            pw_cur_bytes.eq(Mux(pw_rem_col > chunk_max_bytes, Constant(chunk_max_bytes, 32), pw_rem_col)),
+            pw_cur_words.eq((pw_cur_bytes >> dma_shift)[:word_cnt_bits]),
+            pw_next_col.eq(ld_pw_col_off + (ld_pw_words << dma_shift)),
+            pw_col_end.eq(pw_next_col >= eff_rbytes_r),
+            pw_row_end.eq(ld_pw_row == (eff_rows_r - 1)),
+        ]
+
+        def _commit_ld_slot_and_advance() -> list:
+            return [
+                If(ld_slot,
+                    set_slot1.eq(1),
+                    NextValue(slot_out_addr[1],  ld_pw_out_base + ld_pw_col_off),
+                    NextValue(slot_words[1],     ld_pw_words),
+                    NextValue(slot_vecs[1],      ld_pw_words * chunks_per_dma),
+                    NextValue(slot_final[1],     pw_col_end & pw_row_end),
+                    NextValue(slot_src2_zero[1], bcast_fits_r),
+                ).Else(
+                    set_slot0.eq(1),
+                    NextValue(slot_out_addr[0],  ld_pw_out_base + ld_pw_col_off),
+                    NextValue(slot_words[0],     ld_pw_words),
+                    NextValue(slot_vecs[0],      ld_pw_words * chunks_per_dma),
+                    NextValue(slot_final[0],     pw_col_end & pw_row_end),
+                    NextValue(slot_src2_zero[0], bcast_fits_r),
+                ),
+                NextValue(ld_slot, ~ld_slot),
+                If(bcast_fits_r,
+                    NextValue(bcast_src2_done, 1),
+                ),
+                If(pw_col_end,
+                    NextValue(ld_pw_col_off,  0),
+                    NextValue(ld_pw_row,      ld_pw_row + 1),
+                    NextValue(ld_pw_in1_base, ld_pw_in1_base + self.in_row_stride),
+                    If(~bcast_lat,
+                        NextValue(ld_pw_in2_base, ld_pw_in2_base + self.in2_stride),
+                    ),
+                    NextValue(ld_pw_out_base, ld_pw_out_base + self.out_row_stride),
+                ).Else(
+                    NextValue(ld_pw_col_off, pw_next_col),
+                ),
+                NextState("PW_CHECK_CHUNK"),
+            ]
+
         ld_fsm.act("IDLE",
             If(self.start_op,
-                NextValue(ld_pw_row,      0),
-                NextValue(ld_pw_col_off,  0),
-                NextValue(ld_pw_in1_base, self.in_base),
-                NextValue(ld_pw_in2_base, self.in2_base),
-                NextValue(ld_pw_out_base, self.out_base),
-                NextValue(ld_buf,         0),
+                NextValue(ld_pw_row,       0),
+                NextValue(ld_pw_col_off,   0),
+                NextValue(ld_pw_in1_base,  self.in_base),
+                NextValue(ld_pw_in2_base,  self.in2_base),
+                NextValue(ld_pw_out_base,  self.out_base),
+                NextValue(ld_slot,         0),
+                NextValue(bcast_src2_done, 0),
+                NextValue(src2_cmd_pref,   0),
             ),
             If(self.ld_kick,
                 If(is_lut_op,
@@ -415,30 +554,15 @@ class PointwiseEngine(LiteXModule):
             ),
         )
 
-        pw_rem_col   = Signal(32)
-        pw_cur_bytes = Signal(32)
-        pw_cur_words = Signal(max(1, bits_for(act_total_words)))
-        pw_next_col  = Signal(32)
-        pw_col_end   = Signal()
-        pw_row_end   = Signal()
-        self.comb += [
-            pw_rem_col.eq(self.row_bytes - ld_pw_col_off),
-            pw_cur_bytes.eq(Mux(pw_rem_col > act_buf_bytes, Constant(act_buf_bytes, 32), pw_rem_col)),
-            pw_cur_words.eq(pw_cur_bytes >> dma_shift),
-            pw_next_col.eq(ld_pw_col_off + (ld_pw_words << dma_shift)),
-            pw_col_end.eq(pw_next_col >= self.row_bytes),
-            pw_row_end.eq(ld_pw_row == (pw_rows_r - 1)),
-        ]
-
         ld_fsm.act("PW_CHECK_CHUNK",
             If(self.dma_err,
                 NextState("IDLE"),
-            ).Elif(ld_pw_row >= pw_rows_r,
+            ).Elif(ld_pw_row >= eff_rows_r,
                 clr_pw_ld.eq(1),
                 NextState("IDLE"),
-            ).Elif(~pw_chunk_ready,
-                NextValue(ld_pw_words, pw_cur_words),
-                NextValue(ld_buf,      0),
+            ).Elif(~ld_slot_busy,
+                NextValue(ld_pw_words,   pw_cur_words),
+                NextValue(src2_cmd_pref, 0),
                 NextState("PW_ISSUE_SRC1"),
             ),
         )
@@ -450,7 +574,8 @@ class PointwiseEngine(LiteXModule):
                 row_bytes = ld_pw_words << dma_shift,
                 dma_err   = self.dma_err,
                 on_ready  = [
-                    NextValue(act_wr_cnt, 0),
+                    NextValue(wr_word_cnt,   0),
+                    NextValue(src2_cmd_pref, 0),
                     NextState("PW_LOAD_SRC1"),
                 ],
             ),
@@ -458,15 +583,27 @@ class PointwiseEngine(LiteXModule):
 
         ld_fsm.act("PW_LOAD_SRC1",
             self.ld_rd_data_rdy.eq(1),
+            If(~self.dma_err & need_src2_dma & ~src2_cmd_pref,
+                *drive_dma_cmd_1d(self.rd_cmd, ld_pw_in2_base + ld_pw_col_off, ld_pw_words << dma_shift),
+                If(self.rd_cmd.ready,
+                    NextValue(src2_cmd_pref, 1),
+                ),
+            ),
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(self.rd_data_valid,
-                self.act_wr_en.eq(1),
-                If(act_wr_cnt == (ld_pw_words - 1),
-                    NextValue(ld_buf, 1),
-                    NextState("PW_ISSUE_SRC2"),
+                pw_wr_en_s1.eq(1),
+                If(wr_word_cnt == (ld_pw_words - 1),
+                    If(~need_src2_dma,
+                        *_commit_ld_slot_and_advance(),
+                    ).Elif(src2_cmd_pref | self.rd_cmd.ready,
+                        NextValue(wr_word_cnt, 0),
+                        NextState("PW_LOAD_SRC2"),
+                    ).Else(
+                        NextState("PW_ISSUE_SRC2"),
+                    ),
                 ).Else(
-                    NextValue(act_wr_cnt, act_wr_cnt + 1),
+                    NextValue(wr_word_cnt, wr_word_cnt + 1),
                 ),
             ),
         )
@@ -478,7 +615,7 @@ class PointwiseEngine(LiteXModule):
                 row_bytes = ld_pw_words << dma_shift,
                 dma_err   = self.dma_err,
                 on_ready  = [
-                    NextValue(act_wr_cnt, 0),
+                    NextValue(wr_word_cnt, 0),
                     NextState("PW_LOAD_SRC2"),
                 ],
             ),
@@ -489,27 +626,11 @@ class PointwiseEngine(LiteXModule):
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(self.rd_data_valid,
-                self.act_wr_en.eq(1),
-                If(act_wr_cnt == (ld_pw_words - 1),
-                    set_pw_chunk.eq(1),
-                    NextValue(cp_pw_out_addr, ld_pw_out_base + ld_pw_col_off),
-                    NextValue(cp_pw_words,    ld_pw_words),
-                    NextValue(cp_pw_vecs,     ld_pw_words * chunks_per_dma),
-                    NextValue(cp_pw_final,    pw_col_end & pw_row_end),
-                    If(pw_col_end,
-                        NextValue(ld_pw_col_off,  0),
-                        NextValue(ld_pw_row,      ld_pw_row + 1),
-                        NextValue(ld_pw_in1_base, ld_pw_in1_base + self.in_row_stride),
-                        If(~bcast_lat,
-                            NextValue(ld_pw_in2_base, ld_pw_in2_base + self.in2_stride),
-                        ),
-                        NextValue(ld_pw_out_base, ld_pw_out_base + self.out_row_stride),
-                    ).Else(
-                        NextValue(ld_pw_col_off, pw_next_col),
-                    ),
-                    NextState("PW_CHECK_CHUNK"),
+                pw_wr_en_s2.eq(1),
+                If(wr_word_cnt == (ld_pw_words - 1),
+                    *_commit_ld_slot_and_advance(),
                 ).Else(
-                    NextValue(act_wr_cnt, act_wr_cnt + 1),
+                    NextValue(wr_word_cnt, wr_word_cnt + 1),
                 ),
             ),
         )
@@ -517,8 +638,12 @@ class PointwiseEngine(LiteXModule):
         # ------------------------------------------------------------------------------------------
         # B. Pointwise Compute / Stream Emitter FSM (`cp_fsm`: `PW_DRAIN` & `LUT_STREAM_RUN`)
         # ------------------------------------------------------------------------------------------
+        cp_slot_rdy = Signal()
+        self.comb += cp_slot_rdy.eq(Mux(cp_slot, slot1_ready, slot0_ready))
+
         cp_fsm.act("IDLE",
             If(self.start_op,
+                NextValue(cp_slot,           0),
                 NextValue(stream_word_valid, 0),
                 NextValue(lut_pipe_valid,    0),
                 NextValue(in_pw_drain_r,     0),
@@ -533,7 +658,12 @@ class PointwiseEngine(LiteXModule):
         cp_fsm.act("PW_WAIT_CHUNK",
             If(self.dma_err,
                 NextState("IDLE"),
-            ).Elif(pw_chunk_ready,
+            ).Elif(cp_slot_rdy,
+                NextValue(cp_cur_oadr,    Mux(cp_slot, slot_out_addr[1],  slot_out_addr[0])),
+                NextValue(cp_cur_words,   Mux(cp_slot, slot_words[1],     slot_words[0])),
+                NextValue(cp_cur_vecs,    Mux(cp_slot, slot_vecs[1],      slot_vecs[0])),
+                NextValue(cp_cur_final,   Mux(cp_slot, slot_final[1],     slot_final[0])),
+                NextValue(cp_cur_s2_zero, Mux(cp_slot, slot_src2_zero[1], slot_src2_zero[0])),
                 NextState("PW_ISSUE_WR"),
             ),
         )
@@ -541,8 +671,8 @@ class PointwiseEngine(LiteXModule):
         cp_fsm.act("PW_ISSUE_WR",
             *act_issue_dma_cmd(
                 self.wr_cmd,
-                base      = cp_pw_out_addr,
-                row_bytes = cp_pw_words << dma_shift,
+                base      = cp_cur_oadr,
+                row_bytes = cp_cur_words << dma_shift,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     self.pack_clear_o.eq(1),
@@ -567,7 +697,7 @@ class PointwiseEngine(LiteXModule):
                         NextValue(pw_phase, 1),
                     ).Else(
                         NextValue(pw_phase, 0),
-                        If(pw_vec_idx == (cp_pw_vecs - 1),
+                        If(pw_vec_idx == (cp_cur_vecs - 1),
                             NextValue(pw_feed_done, 1),
                         ).Else(
                             NextValue(pw_vec_idx, pw_vec_idx + 1),
@@ -576,9 +706,14 @@ class PointwiseEngine(LiteXModule):
                 ),
 
                 If(self.pack_last_done_i,
-                    clr_pw_chunk.eq(1),
+                    If(cp_slot,
+                        clr_slot1.eq(1),
+                    ).Else(
+                        clr_slot0.eq(1),
+                    ),
+                    NextValue(cp_slot,       ~cp_slot),
                     NextValue(in_pw_drain_r, 0),
-                    If(cp_pw_final,
+                    If(cp_cur_final,
                         NextState("WAIT_WR_DONE"),
                     ).Else(
                         NextState("PW_WAIT_CHUNK"),
@@ -620,10 +755,14 @@ class PointwiseEngine(LiteXModule):
         )
 
         stream_sub_last = Signal()
-        self.comb += stream_sub_last.eq(stream_sub_idx == (chunks_per_dma - 1))
+        lut_can_refill  = Signal()
+        self.comb += [
+            stream_sub_last.eq(stream_sub_idx == (chunks_per_dma - 1)),
+            lut_can_refill.eq(~stream_word_valid | (lut_pipe_ce & stream_sub_last)),
+        ]
 
         cp_fsm.act("LUT_STREAM_RUN",
-            self.cp_rd_data_rdy.eq(~stream_word_valid),
+            self.cp_rd_data_rdy.eq(lut_can_refill & (stream_rem_beats != 0)),
             self.wr_stream_en_o.eq(1),
             If(self.dma_err,
                 self.pack_clear_o.eq(1),
@@ -657,8 +796,15 @@ class PointwiseEngine(LiteXModule):
                     NextValue(lut_pipe_valid, 1),
                     NextValue(lut_pipe_last,  stream_word_last & stream_sub_last),
                     If(stream_sub_last,
-                        NextValue(stream_sub_idx,    0),
-                        NextValue(stream_word_valid, 0),
+                        NextValue(stream_sub_idx, 0),
+                        If(self.rd_data_valid & (stream_rem_beats != 0),
+                            NextValue(stream_word_reg,   self.rd_data_bits),
+                            NextValue(stream_word_last,  stream_rem_beats == 1),
+                            NextValue(stream_rem_beats,  stream_rem_beats - 1),
+                            NextValue(stream_word_valid, 1),
+                        ).Else(
+                            NextValue(stream_word_valid, 0),
+                        ),
                     ).Else(
                         NextValue(stream_sub_idx, stream_sub_idx + 1),
                     ),
@@ -677,8 +823,7 @@ class PointwiseEngine(LiteXModule):
 
         self.comb += [
             self.rd_wait.eq(
-                ld_fsm.ongoing("PW_LOAD_SRC1") |
-                ld_fsm.ongoing("PW_LOAD_SRC2") |
+                ((ld_fsm.ongoing("PW_LOAD_SRC1") | ld_fsm.ongoing("PW_LOAD_SRC2")) & ~in_pw_drain_r) |
                 (cp_fsm.ongoing("LUT_STREAM_RUN") & ~stream_word_valid & (stream_rem_beats != 0))
             ),
             self.wr_wait.eq(cp_fsm.ongoing("WAIT_WR_DONE")),

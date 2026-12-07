@@ -48,6 +48,8 @@ from test.harness import (
     EngineDMAHarness,
     HostCSWRuntime,
     MigenRTLRunner,
+    XSimSnapshotRunner,
+    is_vivado_xsim_available,
     make_axi_stream_protocol_monitor,
     make_native_dram_sim_model,
     pack_flags_word,
@@ -56,7 +58,7 @@ from test.harness import (
 )
 
 
-_WORK_ROOT = Path("/tmp/opencode/litexnn/v3/p0_3_p1_1_impl/cmd_ring_unit")
+_WORK_ROOT = Path("/tmp/opencode/litexnn/harness")
 
 
 def _build_multi_layer_mixed_onnx(seed: int = 77) -> tuple[object, np.ndarray]:
@@ -489,9 +491,15 @@ class TestCommandRingP03(unittest.TestCase):
             )
             mem_big[ring_off + i * 64 : ring_off + (i + 1) * 64] = hd.pack()
 
-        out_mem, _cyc, _stl, st_w, comp_n, _eidx = self.migen.run_cmdq_batch(
-            cfg_rtl, mem_big, ring_off, n_big, stall_prob=0.0
-        )
+        if is_vivado_xsim_available():
+            snap = XSimSnapshotRunner.get_or_build(_WORK_ROOT, cfg_rtl)
+            out_mem, _cyc, _stl, st_w, comp_n, _eidx = snap.run_cmdq_batch(
+                mem_big, ring_off, n_big, dram_mode=1
+            )
+        else:
+            out_mem, _cyc, _stl, st_w, comp_n, _eidx = self.migen.run_cmdq_batch(
+                cfg_rtl, mem_big, ring_off, n_big, stall_prob=0.0
+            )
         self.assertEqual(st_w & (1 << 2), 0)
         self.assertEqual(comp_n, n_big)
         for i in (0, 1, 31, 32, 511, 512, 1023, 1024, 1215):

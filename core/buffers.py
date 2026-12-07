@@ -64,14 +64,20 @@ class EpilogueParamBuffer(LiteXModule):
         self.epi_fast_unpack = epi_fast_unpack
 
         # Loader control & DMA data inputs/outputs.
+        self.clear_valid        = Signal()
         self.load_reset         = Signal()
         self.load_step          = Signal()
+        self.req_addr           = Signal(32)
         self.rd_data_bits       = Signal(dw)
         self.is_bmm_scalar      = Signal()
         self.is_pw_epi          = Signal()
         self.cmd_bytes          = Signal(32)
         self.rd_data_ready_unit = Signal()
         self.load_done          = Signal()
+        self.epi_valid          = Signal()
+        self.cached_epi_addr    = Signal(32)
+        self.cached_bmm_scalar  = Signal()
+        self.cached_pw_epi      = Signal()
 
         # Shared scalar `ch0` / `ch1` registers (exposed for `PointwiseEngine` `ADD`/`MUL`).
         self.ch0_bias  = Signal((32, True), reset_less=True)
@@ -167,6 +173,19 @@ class EpilogueParamBuffer(LiteXModule):
         self.comb += [
             self.cmd_bytes.eq(epi_bytes_expr),
             epi_cmd_beats.eq(epi_beats_expr),
+        ]
+
+        self.sync += [
+            If(self.clear_valid,
+                self.epi_valid.eq(0),
+            ).Elif(self.load_reset,
+                self.epi_valid.eq(0),
+                self.cached_epi_addr.eq(self.req_addr),
+                self.cached_bmm_scalar.eq(self.is_bmm_scalar),
+                self.cached_pw_epi.eq(self.is_pw_epi),
+            ).Elif(self.load_step & self.load_done,
+                self.epi_valid.eq(1),
+            ),
         ]
 
         # Write-Side Unpacker (`epi_fast_unpack` with zero-default-free `dat_w` routing).

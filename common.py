@@ -156,6 +156,15 @@ SUBFLAG_DECONV_INTERLEAVE = 1 << 7
 SPATIAL_AUX_GLOBAL_POOL  = 1 << 0
 SPATIAL_AUX_EXCLUDE_PAD  = 1 << 1
 SPATIAL_AUX_POOL_BYPASS  = 1 << 2
+SPATIAL_AUX_CACHE_RESET  = 1 << 3  # Invalidate `Spatial2DUnit` on-chip Block RAM line buffer before tile.
+
+
+class TileFlags(IntFlag):
+    """Per-tile on-chip table/cache residency flags (`quant_cfg[31:24]` & `window_cfg`)."""
+    NONE           = 0
+    REUSE_EPI      = 1 << 24  # `quant_cfg[24]`: reuse resident `EpilogueParamBuffer` when `epi_base` & mode match.
+    SP_CACHE_RESET = 1 << 25  # `quant_cfg[25]`: force `Spatial2DUnit` line-buffer tag invalidation on tile start.
+    REUSE_LUT      = 1 << 31  # `window_cfg[31]`: reuse resident 256B `LutTableBuffer` on non-spatial ops.
 
 # `LayerDesc.reserved0` sub-operation codes for `OpType.TRANSPOSE_2D`:
 TRANSPOSE_SUBOP_MAT2D    = 0  # Batched 2D matrix transpose `[B, M, N] -> [B, N, M]`.
@@ -458,6 +467,8 @@ class HardwareConfig:
     num_engines:      int                        = 1
     features:         HWFeature                  = HWFeature.CNN
     supported_dtypes: tuple[DType, ...] | None   = None
+    sp_linebuf_bytes: int                        = 16384
+    pw_chunk_bytes:   int                        = 1024
 
     def __post_init__(self) -> None:
         parsed_feats = HWFeature.parse(self.features)
@@ -482,6 +493,15 @@ class HardwareConfig:
             )
         if HWFeature.LOWBIT in self.features and (self.tile_k % 2) != 0:
             raise ValueError(f"LOWBIT requires even tile_k, got {self.tile_k}.")
+        dma_bytes = self.dma_bus_width // 8
+        if self.sp_linebuf_bytes < 0 or (self.sp_linebuf_bytes > 0 and (self.sp_linebuf_bytes % dma_bytes) != 0):
+            raise ValueError(
+                f"sp_linebuf_bytes ({self.sp_linebuf_bytes}) must be 0 or a positive multiple of dma_bytes ({dma_bytes})."
+            )
+        if self.pw_chunk_bytes <= 0 or (self.pw_chunk_bytes % dma_bytes) != 0:
+            raise ValueError(
+                f"pw_chunk_bytes ({self.pw_chunk_bytes}) must be a positive multiple of dma_bytes ({dma_bytes})."
+            )
 
     @property
     def feature_mask(self) -> int:
@@ -595,16 +615,18 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
         dtypes_override = _dtypes_from_mask(int(constants["litexnn_dtype_mask"]))
 
     cfg = HardwareConfig(
-        abi_version      = _get_int("abi_version",   "litexnn_hw_abi_version", d_cfg.abi_version),
-        tile_m           = _get_int("tile_m",        "litexnn_tile_m",         d_cfg.tile_m),
-        tile_n           = _get_int("tile_n",        "litexnn_tile_n",         d_cfg.tile_n),
-        tile_k           = _get_int("tile_k",        "litexnn_tile_k",         d_cfg.tile_k),
-        simd_k           = _get_int("simd_k",        "litexnn_simd_k",         d_cfg.simd_k),
-        lanes_n          = _get_int("lanes_n",       "litexnn_lanes_n",        d_cfg.lanes_n),
-        dma_bus_width    = _get_int("dma_bus_width", "litexnn_dma_bus_width",  d_cfg.dma_bus_width),
-        num_engines      = _get_int("num_engines",   "litexnn_num_engines",    d_cfg.num_engines),
+        abi_version      = _get_int("abi_version",      "litexnn_hw_abi_version",   d_cfg.abi_version),
+        tile_m           = _get_int("tile_m",           "litexnn_tile_m",           d_cfg.tile_m),
+        tile_n           = _get_int("tile_n",           "litexnn_tile_n",           d_cfg.tile_n),
+        tile_k           = _get_int("tile_k",           "litexnn_tile_k",           d_cfg.tile_k),
+        simd_k           = _get_int("simd_k",           "litexnn_simd_k",           d_cfg.simd_k),
+        lanes_n          = _get_int("lanes_n",          "litexnn_lanes_n",          d_cfg.lanes_n),
+        dma_bus_width    = _get_int("dma_bus_width",    "litexnn_dma_bus_width",    d_cfg.dma_bus_width),
+        num_engines      = _get_int("num_engines",      "litexnn_num_engines",      d_cfg.num_engines),
         features         = feats,
         supported_dtypes = dtypes_override,
+        sp_linebuf_bytes = _get_int("sp_linebuf_bytes", "litexnn_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
+        pw_chunk_bytes   = _get_int("pw_chunk_bytes",   "litexnn_pw_chunk_bytes",   d_cfg.pw_chunk_bytes),
     )
     cfg.validate()
     return cfg
