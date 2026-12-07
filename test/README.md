@@ -41,6 +41,8 @@ test/
 ├── test_hw_features_and_gating.py      # `HWFeature` parser, manifest loading, sub-engine elaboration & `cfg_err` gates
 ├── test_core_subengines_rtl.py         # Migen RTL + backpressure + AXI-Stream monitor across all Phase 1–4 sub-engines
 ├── test_cmd_ring.py                    # 64B `CommandRing` ABI, 2-cycle inter-tile auto-dispatch, fault halt & cross-layer 0-ULP
+├── test_p1_2_pipeline.py               # `Spatial2DUnit` Block-RAM line buffer, `PointwiseEngine` streaming & `REUSE_EPI` 0-ULP
+├── test_p2_1_p3_1.py                   # `PAD64` `+64B` stride, `TILE_BLOCKED` 256B bursts, `OnChipArenaScratchpad`, `cd_npu` CDC & XADC
 └── test_e2e_operator_matrix.py         # Canonical multi-scale × 6-distribution × fallback × `xsim` 0-ULP matrix
 ```
 

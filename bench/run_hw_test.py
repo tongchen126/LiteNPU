@@ -280,8 +280,11 @@ def summarize_batch_results(
     expected_records: list[dict],
     models_meta: dict,
     sys_clk_freq: int,
+    npu_clk_freq: int | None = None,
 ) -> tuple[bool, int, int, dict]:
     """Compare hardware job outputs byte-for-byte against U3 and compute per-workload telemetry."""
+    eff_npu     = int(npu_clk_freq if npu_clk_freq is not None else sys_clk_freq)
+    sys_per_npu = float(max(sys_clk_freq, 1)) / float(max(eff_npu, 1))
     grouped: dict[str, list[tuple[dict, JobDesc, np.ndarray]]] = {}
     for rec in expected_records:
         grouped.setdefault(rec["run_name"], []).append(
@@ -325,7 +328,7 @@ def summarize_batch_results(
 
         cpu_inf  = tot_cpu / samples
         hw_inf   = tot_hw / samples
-        ovh_inf  = max(0.0, cpu_inf - hw_inf)
+        ovh_inf  = max(0.0, cpu_inf - (hw_inf * sys_per_npu))
         st_inf   = tot_stall / samples
         pad_ops  = meta["padded_ops_per_inf"]
         log_ops  = meta["logical_ops_per_inf"]
@@ -350,9 +353,9 @@ def summarize_batch_results(
             "hw_stall_cycles_per_inf":     round(st_inf, 1),
             "hw_stall_pct":                round((100.0 * st_inf / hw_inf) if hw_inf > 0 else 0.0, 2),
             "e2e_latency_ms":              round((cpu_inf * 1e3) / sys_clk_freq, 4),
-            "hw_tile_time_ms":             round((hw_inf * 1e3) / sys_clk_freq, 4),
-            "hw_padded_gops":              round((pad_ops * sys_clk_freq) / (hw_inf * 1e9) if hw_inf > 0 else 0.0, 4),
-            "hw_logical_gops":             round((log_ops * sys_clk_freq) / (hw_inf * 1e9) if hw_inf > 0 else 0.0, 4),
+            "hw_tile_time_ms":             round((hw_inf * 1e3) / eff_npu, 4),
+            "hw_padded_gops":              round((pad_ops * eff_npu) / (hw_inf * 1e9) if hw_inf > 0 else 0.0, 4),
+            "hw_logical_gops":             round((log_ops * eff_npu) / (hw_inf * 1e9) if hw_inf > 0 else 0.0, 4),
             "e2e_logical_gops":            round((log_ops * sys_clk_freq) / (cpu_inf * 1e9) if cpu_inf > 0 else 0.0, 4),
         }
 
@@ -557,9 +560,11 @@ def main(argv: list[str] | None = None) -> int:
     segments, boot_addr = load_boot_json_segments(bundle_dir / manifest["files"]["boot_json"])
     total_upload_bytes  = sum(len(b) for _, b in segments)
     sys_clk_freq        = int(manifest.get("sys_clk_freq", 100_000_000))
+    npu_clk_freq        = int(manifest.get("npu_clk_freq", sys_clk_freq))
     dbg_level           = SchedDebugLevel.parse(manifest.get("sched_debug", SchedDebugLevel.INFO))
     table_addr          = int(manifest["table_addr"])
     table_bytes         = int(manifest["table_bytes"])
+    xadc_sample         = None
 
     ser = serial.Serial(args.port, args.baud, timeout=0.05, write_timeout=2.0)
     try:
@@ -582,6 +587,10 @@ def main(argv: list[str] | None = None) -> int:
 
         client  = LXSLClient(ser, echo_console=(dbg_level >= SchedDebugLevel.INFO))
         idle_st = client.wait_until_idle(timeout=30.0)
+        try:
+            xadc_sample = client.read_xadc(bundle_dir)
+        except (FileNotFoundError, KeyError):
+            xadc_sample = None
 
         raw_tbl        = client.read_mem(table_addr, table_bytes)
         tbl_hdr, slots = unpack_job_table(raw_tbl)
@@ -602,7 +611,7 @@ def main(argv: list[str] | None = None) -> int:
         ser.close()
 
     batch_ok, checked_bytes, mismatches, model_runs = summarize_batch_results(
-        slots, outputs_by_job, expected_records, models_meta, sys_clk_freq
+        slots, outputs_by_job, expected_records, models_meta, sys_clk_freq, npu_clk_freq=npu_clk_freq
     )
     passed = (
         batch_ok
@@ -624,6 +633,8 @@ def main(argv: list[str] | None = None) -> int:
         "passed":              passed,
         "bundle_dir":          str(bundle_dir),
         "sys_clk_hz":          sys_clk_freq,
+        "npu_clk_hz":          npu_clk_freq,
+        "xadc_telemetry":      xadc_sample,
         "hw_features":         HWFeature.format_expr(board_fmask),
         "hw_feature_mask":     board_fmask,
         "sched_debug":         int(dbg_level),

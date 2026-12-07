@@ -79,10 +79,11 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
     )
     payload_crc = compute_crc32(payload)
 
+    hdr_flags = (int(lowered.required_features) & 0xFFFF) | ((int(lowered.required_onchip_kb) & 0xFFFF) << 16)
     hdr = PackageHeader(
         magic           = LITEXNN_PKG_MAGIC,
         abi_version     = LITEXNN_ABI_VERSION,
-        flags           = int(lowered.required_features) & 0xFFFF,
+        flags           = hdr_flags,
         num_layers      = num_layers,
         arena_bytes     = lowered.arena_bytes,
         input_offset    = lowered.input_offset,

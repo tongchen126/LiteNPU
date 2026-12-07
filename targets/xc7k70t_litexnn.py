@@ -9,7 +9,8 @@
 # LiteXNN FPGA SoC Target for HyVision System HVS PCIe-OPT01 REV.F (XC7K70T-FBG676-1).
 #
 # Pairs a 100 MHz VexRiscv + 32-bit DDR2-800 (128-bit LiteDRAMNativePort) SoC with the
-# parameterizable LiteXNN Output-Stationary Tile Engine & Strided Burst TensorDMA (Unit U7).
+# parameterizable LiteXNN Output-Stationary Tile Engine, Strided Burst TensorDMA, On-Chip
+# Synchronous Block-RAM Scratchpad, and optional asynchronous high-frequency `cd_npu` (Unit U7).
 #
 
 import importlib.util
@@ -53,12 +54,21 @@ from litexnn.soc import add_litexnn
 # CRG ----------------------------------------------------------------------------------------------
 
 class _CRG(LiteXModule):
-    def __init__(self, platform, sys_clk_freq):
+    def __init__(self, platform, sys_clk_freq, npu_clk_freq=None):
         self.rst          = Signal()
         self.cd_sys       = ClockDomain()
         self.cd_sys2x     = ClockDomain()
         self.cd_sys2x_dqs = ClockDomain()
         self.cd_idelay    = ClockDomain()
+
+        has_npu_cd = (
+            npu_clk_freq is not None and
+            int(round(float(npu_clk_freq))) != int(round(float(sys_clk_freq)))
+        )
+        self.has_npu_cd = has_npu_cd
+        if has_npu_cd:
+            self.cd_npu     = ClockDomain()
+            self.cd_npu_raw = ClockDomain()
 
         # # #
 
@@ -73,6 +83,24 @@ class _CRG(LiteXModule):
         pll.create_clkout(self.cd_idelay,    200e6, margin=1e-3)
         platform.add_false_path_constraints(self.cd_sys.clk, pll.clkin)
 
+        if has_npu_cd:
+            pll.create_clkout(self.cd_npu_raw, float(npu_clk_freq), margin=1e-2)
+            # Two-stage replicable fabric reset pipeline (`max_fanout = 128`) isolating
+            # `AsyncResetSynchronizer` `FDPE` (`fo = 1`) with full placement travel across `cd_npu`.
+            npu_rst_s1  = Signal(reset=1)
+            npu_rst_buf = Signal(reset=1)
+            npu_rst_buf.attr.add(("max_fanout", "128"))
+            self.sync.npu_raw += [
+                npu_rst_s1.eq(0),
+                npu_rst_buf.eq(npu_rst_s1),
+            ]
+            self.comb += [
+                self.cd_npu.clk.eq(self.cd_npu_raw.clk),
+                self.cd_npu.rst.eq(npu_rst_buf),
+            ]
+            platform.add_false_path_constraints(self.cd_sys.clk, self.cd_npu_raw.clk)
+            platform.add_false_path_constraints(self.cd_npu_raw.clk, pll.clkin)
+
         self.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
 
 # LiteXNNSoC ---------------------------------------------------------------------------------------
@@ -82,6 +110,7 @@ class LiteXNNSoC(SoCCore):
         self,
         toolchain        = "vivado",
         sys_clk_freq     = 100e6,
+        npu_clk_freq     = None,
         ddram_width      = 32,
         litexnn_mode     = "auto",
         features         = "CNN",
@@ -91,9 +120,10 @@ class LiteXNNSoC(SoCCore):
         simd_k           = 8,
         lanes_n          = 8,
         dma_fifo_depth   = 64,
+        onchip_arena_kb  = 64,
         with_litexnn_irq = False,
         with_dna         = False,
-        with_xadc        = False,
+        with_xadc        = True,
         with_led_chaser  = True,
         with_switches    = False,
         with_spi_flash   = False,
@@ -102,22 +132,25 @@ class LiteXNNSoC(SoCCore):
         if ddram_width not in (16, 32):
             raise ValueError(f"Unsupported ddram_width={ddram_width}; expected 16 or 32.")
 
-        platform = xc7k70t_hyvision_pcie_opt01.Platform(toolchain=toolchain)
+        platform     = xc7k70t_hyvision_pcie_opt01.Platform(toolchain=toolchain)
+        eff_npu_freq = float(npu_clk_freq) if npu_clk_freq is not None else float(sys_clk_freq)
 
         # CRG --------------------------------------------------------------------------------------
-        self.crg = _CRG(platform, sys_clk_freq)
+        self.crg = _CRG(platform, sys_clk_freq, npu_clk_freq=npu_clk_freq)
+        npu_cd   = "npu" if self.crg.has_npu_cd else "sys"
 
         # SoCCore ----------------------------------------------------------------------------------
         kwargs.setdefault("uart_name", "serial")
+        npu_tag = f" NPU-{eff_npu_freq/1e6:.1f}MHz" if self.crg.has_npu_cd else ""
         SoCCore.__init__(
             self,
             platform,
             sys_clk_freq,
-            ident = f"LiteXNN SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b)",
+            ident = f"LiteXNN SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b{npu_tag})",
             **kwargs,
         )
 
-        # XADC -------------------------------------------------------------------------------------
+        # XADC (Enabled by default for live die temperature & VCCINT telemetry over LXSL) ----------
         if with_xadc:
             self.xadc = S7SystemMonitor()
 
@@ -220,19 +253,22 @@ class LiteXNNSoC(SoCCore):
                         o_DATAOUT               = pad,
                     )
 
-        # LiteXNN Hardware Tile Engine + Strided TensorDMA -----------------------------------------
+        # LiteXNN Hardware Tile Engine + Strided TensorDMA + On-Chip Scratchpad --------------------
         add_litexnn(
             self,
-            name       = "litexnn",
-            mode       = litexnn_mode,
-            features   = features,
-            tile_m     = tile_m,
-            tile_n     = tile_n,
-            tile_k     = tile_k,
-            simd_k     = simd_k,
-            lanes_n    = lanes_n,
-            fifo_depth = dma_fifo_depth,
-            with_irq   = with_litexnn_irq,
+            name            = "litexnn",
+            mode            = litexnn_mode,
+            features        = features,
+            tile_m          = tile_m,
+            tile_n          = tile_n,
+            tile_k          = tile_k,
+            simd_k          = simd_k,
+            lanes_n         = lanes_n,
+            fifo_depth      = dma_fifo_depth,
+            onchip_arena_kb = onchip_arena_kb,
+            clock_domain    = npu_cd,
+            npu_clk_freq    = eff_npu_freq,
+            with_irq        = with_litexnn_irq,
         )
 
         # SPI Flash --------------------------------------------------------------------------------
@@ -258,6 +294,7 @@ def main():
     from litex.build.parser import LiteXArgumentParser
     parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteXNN SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",     default=100e6, type=float,                             help="System clock frequency.")
+    parser.add_target_argument("--npu-clk-freq",     default=None, type=float,                              help="Optional independent TileEngine clock frequency in Hz.")
     parser.add_target_argument("--ddram-width",      default=32, type=int, choices=[16, 32],                help="DDR2 data width in bits (16=128MB, 32=256MB).")
     parser.add_target_argument("--litexnn-mode",     default="auto", choices=["auto", "native", "wishbone"], help="LiteXNN TensorDMA backend mode.")
     parser.add_target_argument("--features",         default="CNN", type=str,                               help="LiteXNN HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
@@ -267,9 +304,11 @@ def main():
     parser.add_target_argument("--simd-k",           default=8, type=int,                                   help="SIMD INT8 dot-product width per PE lane.")
     parser.add_target_argument("--lanes-n",          default=8, type=int,                                   help="Number of parallel output-channel PE lanes.")
     parser.add_target_argument("--dma-fifo-depth",   default=64, type=int,                                  help="TensorDMA read/write stream FIFO depth.")
+    parser.add_target_argument("--onchip-arena-kb",  default=64, type=int,                                  help="LiteXNN on-chip Block-RAM activation scratchpad in KiB.")
     parser.add_target_argument("--with-litexnn-irq", action="store_true",                                   help="Attach LiteXNN completion EventManager IRQ.")
     parser.add_target_argument("--with-dna",         action="store_true",                                   help="Enable 7-Series DNA.")
-    parser.add_target_argument("--with-xadc",        action="store_true",                                   help="Enable 7-Series XADC.")
+    parser.add_target_argument("--with-xadc",        action="store_true",                                   help="Enable 7-Series XADC (enabled by default).")
+    parser.add_target_argument("--without-xadc",     action="store_true",                                   help="Disable 7-Series XADC.")
     parser.add_target_argument("--with-switches",    action="store_true",                                   help="Enable DIP switches (SW1/SW2).")
     parser.add_target_argument("--with-spi-flash",   action="store_true",                                   help="Enable memory-mapped SPI Flash (N25Q064A).")
 
@@ -287,6 +326,7 @@ def main():
     soc = LiteXNNSoC(
         toolchain        = args.toolchain,
         sys_clk_freq     = args.sys_clk_freq,
+        npu_clk_freq     = args.npu_clk_freq,
         ddram_width      = args.ddram_width,
         litexnn_mode     = args.litexnn_mode,
         features         = args.features,
@@ -296,9 +336,10 @@ def main():
         simd_k           = args.simd_k,
         lanes_n          = args.lanes_n,
         dma_fifo_depth   = args.dma_fifo_depth,
+        onchip_arena_kb  = args.onchip_arena_kb,
         with_litexnn_irq = args.with_litexnn_irq,
         with_dna         = args.with_dna,
-        with_xadc        = args.with_xadc,
+        with_xadc        = (not args.without_xadc),
         with_switches    = args.with_switches,
         with_spi_flash   = args.with_spi_flash,
         **parser.soc_argdict,

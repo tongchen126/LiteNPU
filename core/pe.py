@@ -52,8 +52,8 @@ class SIMDPEArray(LiteXModule):
         self.act_vec = Signal(simd_k * 8)
         self.w_lanes = [Signal(simd_k * 8, name=f"w_lane{l}") for l in range(lanes_n)]
 
-        # Registered signed INT32 dot-product results per output lane.
-        self.sums_o  = [Signal((32, True), name=f"sum_lane{l}") for l in range(lanes_n)]
+        # Registered signed INT32 dot-product results per output lane (`reset_less=True` gated by `valid_o`).
+        self.sums_o  = [Signal((32, True), name=f"sum_lane{l}", reset_less=True) for l in range(lanes_n)]
 
         # # #
 

@@ -24,6 +24,13 @@ LITEXNN_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".
 LITEXNN_ABI_VERSION     = 2           # v2 architecture ABI.
 LITEXNN_ALIGN_BYTES     = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
 
+LITEXNN_ONCHIP_DMA_FLAG    = 0x80000000  # High DMA / arena offset bit selecting On-Chip Block RAM Scratchpad.
+LITEXNN_ONCHIP_OFFSET_MASK = 0x7FFFFFFF  # Byte offset mask inside On-Chip Block RAM Scratchpad.
+
+LITEXNN_PAD64_MIN_STRIDE   = 1024        # Minimum row stride in bytes triggering $2^k$ DDR bank-conflict check.
+LITEXNN_PAD64_CONFLICT_MOD = 512         # Same-bank page-conflict row-stride modulus (`512B`, `1024B`, `1536B`, `2048B`...).
+LITEXNN_PAD64_EXTRA_BYTES  = 64          # Anti-conflict `+64B` row padding (`align_up(row_bytes, 64) + 64`).
+
 LITEXNN_JOB_MAGIC       = 0x424A584C  # Little-endian ASCII "LXJB".
 LITEXNN_JOB_ABI_VERSION = 2           # v2 job scheduler ABI.
 
@@ -140,6 +147,10 @@ class LayerFlags(IntFlag):
     GROUP_QUANT     = 1 << 9   # Group-wise quantization scale along K (`W4A8`).
     TRANSPOSE_B     = 1 << 10  # Dynamic `BATCHED_MATMUL` RHS stored as `[N, K]` (`A @ B^T`).
     SPATIAL_IM2COL  = 1 << 11  # On-the-fly hardware 2D sliding-window im2col (`SPATIAL2D`).
+    PAD64_IN        = 1 << 12  # Input 1 physical row stride includes `+64B` anti-conflict padding (`align_up(s, 64) + 64`).
+    PAD64_OUT       = 1 << 13  # Output physical row stride includes `+64B` anti-conflict padding (`align_up(s, 64) + 64`).
+    TILE_BLOCKED_IN = 1 << 14  # Input 1 stored in `[ceil(M/TM), ceil(K/TK), TM, TK]` contiguous 256B tile blocks.
+    TILE_BLOCKED_OUT = 1 << 15 # Output stored in `[ceil(M/TM), ceil(N/TN), TM, TN]` contiguous 256B tile blocks.
 
 
 # LayerDesc `reserved5` (`sub_flags`) bit definitions:
@@ -160,11 +171,15 @@ SPATIAL_AUX_CACHE_RESET  = 1 << 3  # Invalidate `Spatial2DUnit` on-chip Block RA
 
 
 class TileFlags(IntFlag):
-    """Per-tile on-chip table/cache residency flags (`quant_cfg[31:24]` & `window_cfg`)."""
-    NONE           = 0
-    REUSE_EPI      = 1 << 24  # `quant_cfg[24]`: reuse resident `EpilogueParamBuffer` when `epi_base` & mode match.
-    SP_CACHE_RESET = 1 << 25  # `quant_cfg[25]`: force `Spatial2DUnit` line-buffer tag invalidation on tile start.
-    REUSE_LUT      = 1 << 31  # `window_cfg[31]`: reuse resident 256B `LutTableBuffer` on non-spatial ops.
+    """Per-tile on-chip table/cache residency & layout flags (`quant_cfg[31:24]` & `window_cfg`)."""
+    NONE            = 0
+    REUSE_EPI       = 1 << 24  # `quant_cfg[24]`: reuse resident `EpilogueParamBuffer` when `epi_base` & mode match.
+    SP_CACHE_RESET  = 1 << 25  # `quant_cfg[25]`: force `Spatial2DUnit` line-buffer tag invalidation on tile start.
+    TILE_BLOCKED_IN = 1 << 26  # `quant_cfg[26]`: step GEMM/BMM input DMA offset by `TM*TK` per K-tile (`row_stride=TK`).
+    REUSE_LUT       = 1 << 31  # `window_cfg[31]`: reuse resident 256B `LutTableBuffer` on non-spatial ops.
+
+# `LayerDesc.reserved0` auxiliary bit on `ELEMWISE_ADD` / `ELEMWISE_MUL` / `BATCHED_MATMUL`:
+R0_PAD64_IN2 = 1 << 0  # Secondary input `in2` physical row stride includes `+64B` anti-conflict padding.
 
 # `LayerDesc.reserved0` sub-operation codes for `OpType.TRANSPOSE_2D`:
 TRANSPOSE_SUBOP_MAT2D    = 0  # Batched 2D matrix transpose `[B, M, N] -> [B, N, M]`.
@@ -457,18 +472,19 @@ def _dtypes_from_mask(mask: int) -> tuple[DType, ...]:
 @dataclass(frozen=True)
 class HardwareConfig:
     """Static parameterization of a synthesized LiteXNN Tile Engine instance."""
-    abi_version:      int                        = LITEXNN_ABI_VERSION
-    tile_m:           int                        = 16
-    tile_n:           int                        = 16
-    tile_k:           int                        = 16
-    simd_k:           int                        = 8
-    lanes_n:          int                        = 8
-    dma_bus_width:    int                        = 128
-    num_engines:      int                        = 1
-    features:         HWFeature                  = HWFeature.CNN
-    supported_dtypes: tuple[DType, ...] | None   = None
-    sp_linebuf_bytes: int                        = 16384
-    pw_chunk_bytes:   int                        = 1024
+    abi_version:        int                        = LITEXNN_ABI_VERSION
+    tile_m:             int                        = 16
+    tile_n:             int                        = 16
+    tile_k:             int                        = 16
+    simd_k:             int                        = 8
+    lanes_n:            int                        = 8
+    dma_bus_width:      int                        = 128
+    num_engines:        int                        = 1
+    features:           HWFeature                  = HWFeature.CNN
+    supported_dtypes:   tuple[DType, ...] | None   = None
+    sp_linebuf_bytes:   int                        = 16384
+    pw_chunk_bytes:     int                        = 1024
+    onchip_arena_bytes: int                        = 0
 
     def __post_init__(self) -> None:
         parsed_feats = HWFeature.parse(self.features)
@@ -502,6 +518,18 @@ class HardwareConfig:
             raise ValueError(
                 f"pw_chunk_bytes ({self.pw_chunk_bytes}) must be a positive multiple of dma_bytes ({dma_bytes})."
             )
+        if (
+            self.onchip_arena_bytes < 0 or
+            (self.onchip_arena_bytes > 0 and (self.onchip_arena_bytes % max(dma_bytes, LITEXNN_ALIGN_BYTES)) != 0) or
+            self.onchip_arena_bytes > (0xFFFF * 1024)
+        ):
+            raise ValueError(
+                f"onchip_arena_bytes ({self.onchip_arena_bytes}) must be 0 or a 64B-aligned size <= {0xFFFF * 1024}."
+            )
+
+    @property
+    def onchip_arena_kb(self) -> int:
+        return self.onchip_arena_bytes // 1024
 
     @property
     def feature_mask(self) -> int:
@@ -614,19 +642,25 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
     elif isinstance(constants.get("litexnn_dtype_mask"), int):
         dtypes_override = _dtypes_from_mask(int(constants["litexnn_dtype_mask"]))
 
+    onchip_bytes_val = _get_int("onchip_arena_bytes", "litexnn_onchip_arena_bytes", -1)
+    if onchip_bytes_val < 0:
+        onchip_kb_val = _get_int("onchip_arena_kb", "litexnn_onchip_arena_kb", -1)
+        onchip_bytes_val = (onchip_kb_val * 1024) if onchip_kb_val >= 0 else d_cfg.onchip_arena_bytes
+
     cfg = HardwareConfig(
-        abi_version      = _get_int("abi_version",      "litexnn_hw_abi_version",   d_cfg.abi_version),
-        tile_m           = _get_int("tile_m",           "litexnn_tile_m",           d_cfg.tile_m),
-        tile_n           = _get_int("tile_n",           "litexnn_tile_n",           d_cfg.tile_n),
-        tile_k           = _get_int("tile_k",           "litexnn_tile_k",           d_cfg.tile_k),
-        simd_k           = _get_int("simd_k",           "litexnn_simd_k",           d_cfg.simd_k),
-        lanes_n          = _get_int("lanes_n",          "litexnn_lanes_n",          d_cfg.lanes_n),
-        dma_bus_width    = _get_int("dma_bus_width",    "litexnn_dma_bus_width",    d_cfg.dma_bus_width),
-        num_engines      = _get_int("num_engines",      "litexnn_num_engines",      d_cfg.num_engines),
-        features         = feats,
-        supported_dtypes = dtypes_override,
-        sp_linebuf_bytes = _get_int("sp_linebuf_bytes", "litexnn_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
-        pw_chunk_bytes   = _get_int("pw_chunk_bytes",   "litexnn_pw_chunk_bytes",   d_cfg.pw_chunk_bytes),
+        abi_version        = _get_int("abi_version",      "litexnn_hw_abi_version",   d_cfg.abi_version),
+        tile_m             = _get_int("tile_m",           "litexnn_tile_m",           d_cfg.tile_m),
+        tile_n             = _get_int("tile_n",           "litexnn_tile_n",           d_cfg.tile_n),
+        tile_k             = _get_int("tile_k",           "litexnn_tile_k",           d_cfg.tile_k),
+        simd_k             = _get_int("simd_k",           "litexnn_simd_k",           d_cfg.simd_k),
+        lanes_n            = _get_int("lanes_n",          "litexnn_lanes_n",          d_cfg.lanes_n),
+        dma_bus_width      = _get_int("dma_bus_width",    "litexnn_dma_bus_width",    d_cfg.dma_bus_width),
+        num_engines        = _get_int("num_engines",      "litexnn_num_engines",      d_cfg.num_engines),
+        features           = feats,
+        supported_dtypes   = dtypes_override,
+        sp_linebuf_bytes   = _get_int("sp_linebuf_bytes", "litexnn_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
+        pw_chunk_bytes     = _get_int("pw_chunk_bytes",   "litexnn_pw_chunk_bytes",   d_cfg.pw_chunk_bytes),
+        onchip_arena_bytes = onchip_bytes_val,
     )
     cfg.validate()
     return cfg
@@ -760,6 +794,14 @@ class PackageHeader:
     @property
     def required_features(self) -> HWFeature:
         return HWFeature.parse(self.flags & 0xFFFF)
+
+    @property
+    def required_onchip_kb(self) -> int:
+        return (int(self.flags) >> 16) & 0xFFFF
+
+    @property
+    def required_onchip_bytes(self) -> int:
+        return self.required_onchip_kb * 1024
 
     def pack(self) -> bytes:
         assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
@@ -1189,6 +1231,29 @@ def unpack_job_table(buf: bytes) -> tuple[JobTableHeader, list[JobDesc]]:
 def align_up(value: int, alignment: int = LITEXNN_ALIGN_BYTES) -> int:
     """Round `value` up to the next multiple of `alignment`."""
     return ((value + alignment - 1) // alignment) * alignment
+
+
+def needs_anti_conflict_pad64(row_bytes: int) -> bool:
+    """Return True when `row_bytes` (`>= 1024` and `% 512 == 0`) triggers DDR same-bank page thrashing."""
+    return int(row_bytes) >= LITEXNN_PAD64_MIN_STRIDE and (int(row_bytes) % LITEXNN_PAD64_CONFLICT_MOD) == 0
+
+
+def anti_conflict_row_stride(row_bytes: int) -> int:
+    """Pad conflict-prone `$2^k$` / `512B`-multiple row strides (`>= 1024B`) by `+64` bytes."""
+    rb = int(row_bytes)
+    if needs_anti_conflict_pad64(rb):
+        return align_up(rb, LITEXNN_ALIGN_BYTES) + LITEXNN_PAD64_EXTRA_BYTES
+    return rb
+
+
+def is_onchip_arena_offset(offset: int) -> bool:
+    """Return True when `offset` carries `LITEXNN_ONCHIP_DMA_FLAG` (`0x80000000`)."""
+    return (int(offset) & LITEXNN_ONCHIP_DMA_FLAG) != 0
+
+
+def strip_onchip_arena_flag(offset: int) -> int:
+    """Extract the 31-bit byte offset inside the On-Chip Block RAM Scratchpad."""
+    return int(offset) & LITEXNN_ONCHIP_OFFSET_MASK
 
 
 def compute_crc32(payload: bytes) -> int:

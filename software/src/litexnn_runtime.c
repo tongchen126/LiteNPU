@@ -76,13 +76,47 @@ static inline bool check_epi_with_optional_lut(
     return ((size_t)layer->epilogue_pkg_off + req) <= (size_t)ctx->hdr->epilogue_bytes;
 }
 
+static inline int check_arena_region_bounds(
+    const litexnn_context_t *ctx,
+    uint32_t                 arena_off,
+    size_t                   req_bytes,
+    bool                     allow_onchip)
+{
+    if ((arena_off & LITEXNN_ONCHIP_DMA_FLAG) != 0u) {
+        if (!allow_onchip) {
+            return LITEXNN_ERR_BOUNDS;
+        }
+        size_t sc_off = (size_t)(arena_off & LITEXNN_ONCHIP_OFFSET_MASK);
+        if (ctx->hw_caps.onchip_arena_bytes == 0u ||
+            sc_off > (size_t)ctx->hw_caps.onchip_arena_bytes ||
+            req_bytes > ((size_t)ctx->hw_caps.onchip_arena_bytes - sc_off)) {
+            return LITEXNN_ERR_BOUNDS;
+        }
+        return LITEXNN_OK;
+    }
+    if (arena_off > ctx->hdr->arena_bytes ||
+        req_bytes > ((size_t)ctx->hdr->arena_bytes - (size_t)arena_off)) {
+        return LITEXNN_ERR_BOUNDS;
+    }
+    return LITEXNN_OK;
+}
+
 static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_layer_desc_t *layer)
 {
     if (layer->op_type == (uint8_t)LITEXNN_OP_NOP) {
         return LITEXNN_OK;
     }
 
-    uint32_t arena_sz = ctx->hdr->arena_bytes;
+    bool     is_hw    = ((layer->flags & LITEXNN_LAYER_FLAG_HW_ACCEL) != 0u);
+    bool     is_alias = (layer->op_type == (uint8_t)LITEXNN_OP_FLATTEN_RESHAPE &&
+                         (layer->flags & LITEXNN_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
+                         layer->in_arena_off == layer->out_arena_off);
+    bool     in_allow_onchip = is_alias || (is_hw &&
+                         !((layer->op_type == (uint8_t)LITEXNN_OP_GEMM ||
+                            layer->op_type == (uint8_t)LITEXNN_OP_CONV2D) &&
+                           (layer->flags & LITEXNN_LAYER_FLAG_IM2COL_NEEDED) != 0u));
+    bool     out_allow_onchip = is_alias || is_hw;
+
     if (layer->op_type == (uint8_t)LITEXNN_OP_TRANSPOSE_2D) {
         uint32_t tb = 0u, tir = 0u, tor = 0u;
         int trc = rt_layer_transpose_dims(layer, &tb, &tir, &tor);
@@ -96,11 +130,17 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
     size_t s1_str   = (size_t)rt_layer_src1_stride(ctx, layer);
     size_t dst_str  = (size_t)rt_layer_dst_stride(ctx, layer);
 
-    size_t in_span  = (in_rows > 0u)  ? ((in_rows - 1u)  * s1_str  + (size_t)layer->in_c)  : 0u;
-    size_t out_span = (out_rows > 0u) ? ((out_rows - 1u) * dst_str + (size_t)layer->out_c) : 0u;
+    size_t in_span  = ((layer->flags & LITEXNN_LAYER_FLAG_TILE_BLOCKED_IN) != 0u)
+        ? ((size_t)rt_align_up_u32((uint32_t)in_rows, ctx->hw_caps.tile_m) *
+           (size_t)rt_align_up_u32(layer->in_c, ctx->hw_caps.tile_k))
+        : ((in_rows > 0u)  ? ((in_rows - 1u)  * s1_str  + (size_t)layer->in_c)  : 0u);
+    size_t out_span = ((layer->flags & LITEXNN_LAYER_FLAG_TILE_BLOCKED_OUT) != 0u)
+        ? ((size_t)rt_align_up_u32((uint32_t)out_rows, ctx->hw_caps.tile_m) *
+           (size_t)rt_align_up_u32(layer->out_c, ctx->hw_caps.tile_n))
+        : ((out_rows > 0u) ? ((out_rows - 1u) * dst_str + (size_t)layer->out_c) : 0u);
 
-    if ((size_t)layer->in_arena_off + in_span > (size_t)arena_sz ||
-        (size_t)layer->out_arena_off + out_span > (size_t)arena_sz) {
+    if (check_arena_region_bounds(ctx, layer->in_arena_off,  in_span,  in_allow_onchip)  != LITEXNN_OK ||
+        check_arena_region_bounds(ctx, layer->out_arena_off, out_span, out_allow_onchip) != LITEXNN_OK) {
         return LITEXNN_ERR_BOUNDS;
     }
 
@@ -109,7 +149,7 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
         size_t s2_str   = (size_t)rt_layer_src2_stride(ctx, layer);
         size_t in2_rows = ((layer->flags & LITEXNN_LAYER_FLAG_BROADCAST_IN2) != 0u) ? 1u : in_rows;
         size_t in2_span = (in2_rows > 0u) ? ((in2_rows - 1u) * s2_str + (size_t)layer->in_c) : 0u;
-        if ((size_t)layer->in2_arena_off + in2_span > (size_t)arena_sz) {
+        if (check_arena_region_bounds(ctx, layer->in2_arena_off, in2_span, is_hw) != LITEXNN_OK) {
             return LITEXNN_ERR_BOUNDS;
         }
     } else if (layer->op_type == (uint8_t)LITEXNN_OP_BATCHED_MATMUL) {
@@ -124,7 +164,7 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
         size_t b_batches = ((layer->flags & LITEXNN_LAYER_FLAG_BROADCAST_IN2) != 0u) ? 1u : (size_t)batch;
         size_t in2_rows  = b_batches * b_rows_pb;
         size_t in2_span  = (in2_rows > 0u) ? ((in2_rows - 1u) * s2_str + b_cols) : 0u;
-        if ((size_t)layer->in2_arena_off + in2_span > (size_t)arena_sz) {
+        if (check_arena_region_bounds(ctx, layer->in2_arena_off, in2_span, is_hw) != LITEXNN_OK) {
             return LITEXNN_ERR_BOUNDS;
         }
     }
@@ -176,8 +216,13 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
                 }
             }
 
-            size_t hw_out_bytes = (size_t)layer->m_padded * (size_t)layer->n_padded;
-            if ((size_t)layer->out_arena_off + hw_out_bytes > (size_t)arena_sz) {
+            size_t hw_out_str = ((layer->flags & LITEXNN_LAYER_FLAG_PAD64_OUT) != 0u)
+                ? dst_str
+                : (size_t)layer->n_padded;
+            size_t hw_out_bytes = ((layer->flags & LITEXNN_LAYER_FLAG_TILE_BLOCKED_OUT) != 0u)
+                ? ((size_t)layer->m_padded * (size_t)layer->n_padded)
+                : (((size_t)layer->m_padded - 1u) * hw_out_str + (size_t)layer->n_padded);
+            if (check_arena_region_bounds(ctx, layer->out_arena_off, hw_out_bytes, true) != LITEXNN_OK) {
                 return LITEXNN_ERR_BOUNDS;
             }
 
@@ -192,13 +237,18 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
                 }
             } else if ((layer->flags & LITEXNN_LAYER_FLAG_IM2COL_NEEDED) != 0u) {
                 size_t scratch_req = (size_t)layer->m_padded * (size_t)layer->k_padded;
-                if ((size_t)layer->in2_arena_off + scratch_req > (size_t)arena_sz) {
+                if (check_arena_region_bounds(ctx, layer->in2_arena_off, scratch_req, false) != LITEXNN_OK) {
+                    return LITEXNN_ERR_BOUNDS;
+                }
+            } else if ((layer->flags & LITEXNN_LAYER_FLAG_TILE_BLOCKED_IN) != 0u) {
+                size_t tb_in_req = (size_t)layer->m_padded * (size_t)layer->k_padded;
+                if (check_arena_region_bounds(ctx, layer->in_arena_off, tb_in_req, true) != LITEXNN_OK) {
                     return LITEXNN_ERR_BOUNDS;
                 }
             } else {
                 size_t m_eff         = (out_rows > 0u && out_rows <= (size_t)layer->m_padded) ? out_rows : (size_t)layer->m_padded;
                 size_t direct_in_req = (m_eff > 0u) ? ((m_eff - 1u) * s1_str + (size_t)layer->k_padded) : 0u;
-                if ((size_t)layer->in_arena_off + direct_in_req > (size_t)arena_sz) {
+                if (check_arena_region_bounds(ctx, layer->in_arena_off, direct_in_req, true) != LITEXNN_OK) {
                     return LITEXNN_ERR_BOUNDS;
                 }
             }
@@ -237,8 +287,11 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
                 (ctx->hw_caps.dtype_mask & (1u << layer->w_dtype)) == 0u) {
                 return LITEXNN_ERR_HW_CAPS_MISMATCH;
             }
-            size_t hw_out_bytes = (size_t)layer->m_padded * (size_t)layer->n_padded;
-            if ((size_t)layer->out_arena_off + hw_out_bytes > (size_t)arena_sz) {
+            size_t sp_out_str   = ((layer->flags & LITEXNN_LAYER_FLAG_PAD64_OUT) != 0u)
+                ? dst_str
+                : (size_t)layer->n_padded;
+            size_t hw_out_bytes = ((size_t)layer->m_padded - 1u) * sp_out_str + (size_t)layer->n_padded;
+            if (check_arena_region_bounds(ctx, layer->out_arena_off, hw_out_bytes, true) != LITEXNN_OK) {
                 return LITEXNN_ERR_BOUNDS;
             }
             if (layer->op_type == (uint8_t)LITEXNN_OP_DEPTHWISE_CONV2D) {
@@ -362,10 +415,13 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
             size_t b_tot_rows = b_batches * (size_t)rt_layer_bmm_src2_rows_per_batch(layer);
             size_t b_row_tail = trans_b ? (size_t)layer->k_padded : (size_t)layer->n_padded;
             size_t in2_hw_req = (b_tot_rows > 0u) ? ((b_tot_rows - 1u) * s2_str + b_row_tail) : 0u;
-            size_t out_hw_req = tot_m * (size_t)layer->n_padded;
-            if ((size_t)layer->in_arena_off + in1_hw_req > (size_t)arena_sz ||
-                (size_t)layer->in2_arena_off + in2_hw_req > (size_t)arena_sz ||
-                (size_t)layer->out_arena_off + out_hw_req > (size_t)arena_sz) {
+            size_t bmm_out_s  = ((layer->flags & LITEXNN_LAYER_FLAG_PAD64_OUT) != 0u)
+                ? dst_str
+                : (size_t)layer->n_padded;
+            size_t out_hw_req = (tot_m > 0u) ? ((tot_m - 1u) * bmm_out_s + (size_t)layer->n_padded) : 0u;
+            if (check_arena_region_bounds(ctx, layer->in_arena_off,  in1_hw_req, true) != LITEXNN_OK ||
+                check_arena_region_bounds(ctx, layer->in2_arena_off, in2_hw_req, true) != LITEXNN_OK ||
+                check_arena_region_bounds(ctx, layer->out_arena_off, out_hw_req, true) != LITEXNN_OK) {
                 return LITEXNN_ERR_BOUNDS;
             }
 
@@ -403,15 +459,15 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
                     s1_str < (size_t)rt_align_up_u32(layer->in_c, tn)) {
                     return LITEXNN_ERR_BOUNDS;
                 }
-                uint32_t hw_out_str = ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) != 0u &&
+                uint32_t hw_out_str = ((layer->flags & (LITEXNN_LAYER_FLAG_STRIDED_OUT | LITEXNN_LAYER_FLAG_PAD64_OUT)) != 0u &&
                                        dst_str >= (size_t)rt_align_up_u32(layer->out_c, tm) &&
                                        (dst_str % (size_t)dma_bytes) == 0u)
                     ? (uint32_t)dst_str
                     : rt_align_up_u32(layer->out_c, tm);
                 size_t in_hw_req  = (((size_t)batch * in_r) - 1u) * s1_str + (size_t)rt_align_up_u32(layer->in_c, tn);
                 size_t out_hw_req = (size_t)batch * (size_t)out_r * (size_t)hw_out_str;
-                if ((size_t)layer->in_arena_off + in_hw_req > (size_t)arena_sz ||
-                    (size_t)layer->out_arena_off + out_hw_req > (size_t)arena_sz) {
+                if (check_arena_region_bounds(ctx, layer->in_arena_off,  in_hw_req,  true) != LITEXNN_OK ||
+                    check_arena_region_bounds(ctx, layer->out_arena_off, out_hw_req, true) != LITEXNN_OK) {
                     return LITEXNN_ERR_BOUNDS;
                 }
             } else {
@@ -425,8 +481,8 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
                 }
                 size_t in_hw_req  = (((size_t)batch * in_r) - 1u)  * s1_str  + row_b;
                 size_t out_hw_req = (((size_t)batch * out_r) - 1u) * dst_str + row_b;
-                if ((size_t)layer->in_arena_off + in_hw_req > (size_t)arena_sz ||
-                    (size_t)layer->out_arena_off + out_hw_req > (size_t)arena_sz) {
+                if (check_arena_region_bounds(ctx, layer->in_arena_off,  in_hw_req,  true) != LITEXNN_OK ||
+                    check_arena_region_bounds(ctx, layer->out_arena_off, out_hw_req, true) != LITEXNN_OK) {
                     return LITEXNN_ERR_BOUNDS;
                 }
             }
@@ -451,7 +507,7 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
             if (layer->in_c == 0u || layer->in_c != layer->out_c || out_rows == 0u || row_bytes > 2048u) {
                 return LITEXNN_ERR_BOUNDS;
             }
-            size_t hw_out_str = ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) == 0u &&
+            size_t hw_out_str = ((layer->flags & (LITEXNN_LAYER_FLAG_STRIDED_OUT | LITEXNN_LAYER_FLAG_PAD64_OUT)) == 0u &&
                                  layer->n_padded >= row_bytes &&
                                  (layer->n_padded % dma_bytes) == 0u)
                 ? (size_t)layer->n_padded
@@ -463,8 +519,8 @@ static int validate_layer_bounds(const litexnn_context_t *ctx, const litexnn_lay
             }
             size_t in_hw_req  = (out_rows - 1u) * s1_str     + (size_t)row_bytes;
             size_t out_hw_req = (out_rows - 1u) * hw_out_str + (size_t)row_bytes;
-            if ((size_t)layer->in_arena_off + in_hw_req > (size_t)arena_sz ||
-                (size_t)layer->out_arena_off + out_hw_req > (size_t)arena_sz) {
+            if (check_arena_region_bounds(ctx, layer->in_arena_off,  in_hw_req,  true) != LITEXNN_OK ||
+                check_arena_region_bounds(ctx, layer->out_arena_off, out_hw_req, true) != LITEXNN_OK) {
                 return LITEXNN_ERR_BOUNDS;
             }
             size_t n_recs = (layer->op_type == (uint8_t)LITEXNN_OP_SOFTMAX)
@@ -634,8 +690,12 @@ int litexnn_init(
         return LITEXNN_ERR_HW_CAPS_MISMATCH;
     }
 
-    uint32_t req_features = hdr->flags & 0xFFFFu;
+    uint32_t req_features  = hdr->flags & 0xFFFFu;
+    uint32_t req_onchip_kb = (hdr->flags >> 16) & 0xFFFFu;
     if ((req_features & ~ctx->hw_caps.feature_mask) != 0u) {
+        return LITEXNN_ERR_HW_CAPS_MISMATCH;
+    }
+    if (((size_t)req_onchip_kb * 1024u) > (size_t)ctx->hw_caps.onchip_arena_bytes) {
         return LITEXNN_ERR_HW_CAPS_MISMATCH;
     }
 
@@ -920,7 +980,7 @@ static int run_cpu_layer(
 
 static inline void mark_interval(uint32_t *lo, uint32_t *hi, uint32_t off, uint32_t len)
 {
-    if (len == 0u) {
+    if (len == 0u || (off & LITEXNN_ONCHIP_DMA_FLAG) != 0u) {
         return;
     }
     uint32_t end = off + len;
@@ -1018,7 +1078,9 @@ static inline int compact_hw_rows_if_needed(
     uint32_t                   *dirty_hw_hi,
     litexnn_layer_prof_t       *lprof)
 {
-    if ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) == 0u &&
+    if ((layer->flags & (LITEXNN_LAYER_FLAG_STRIDED_OUT |
+                         LITEXNN_LAYER_FLAG_PAD64_OUT   |
+                         LITEXNN_LAYER_FLAG_TILE_BLOCKED_OUT)) == 0u &&
         hw_stride > (uint32_t)layer->out_c &&
         m_rows > 1u) {
         int frc = flush_pending_hw_batch_timed(ctx);
@@ -1134,7 +1196,9 @@ static bool is_bakeable_static_hw_layer(
 
     uint32_t dma_b    = (ctx->hw_caps.dma_bytes > 0u) ? (uint32_t)ctx->hw_caps.dma_bytes : 16u;
     uint32_t out_rows = rt_layer_total_out_rows(ly);
-    bool     str_out  = ((ly->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) != 0u);
+    bool     str_out  = ((ly->flags & (LITEXNN_LAYER_FLAG_STRIDED_OUT |
+                                       LITEXNN_LAYER_FLAG_PAD64_OUT   |
+                                       LITEXNN_LAYER_FLAG_TILE_BLOCKED_OUT)) != 0u);
 
     if (ly->op_type == (uint8_t)LITEXNN_OP_GEMM ||
         ly->op_type == (uint8_t)LITEXNN_OP_CONV2D) {
@@ -1215,8 +1279,8 @@ static int emit_static_hw_layer_into_ring(
     }
 
     uint32_t      dma_b    = (ctx->hw_caps.dma_bytes > 0u) ? (uint32_t)ctx->hw_caps.dma_bytes : 16u;
-    const int8_t *src1_ptr = (const int8_t *)(ctx->arena + layer->in_arena_off);
-    int8_t       *out_ptr  = (int8_t *)(ctx->arena + layer->out_arena_off);
+    const int8_t *src1_ptr = rt_arena_const_ptr(ctx, layer->in_arena_off);
+    int8_t       *out_ptr  = rt_arena_ptr(ctx, layer->out_arena_off);
 
     if (layer->op_type == (uint8_t)LITEXNN_OP_GEMM ||
         layer->op_type == (uint8_t)LITEXNN_OP_CONV2D) {
@@ -1224,11 +1288,14 @@ static int emit_static_hw_layer_into_ring(
         if (m_logical == 0u || m_logical > layer->m_padded) {
             m_logical = layer->m_padded;
         }
-        uint32_t groups  = (layer->op_type == (uint8_t)LITEXNN_OP_CONV2D && rt_aux_u16(layer) > 1u)
+        uint32_t groups     = (layer->op_type == (uint8_t)LITEXNN_OP_CONV2D && rt_aux_u16(layer) > 1u)
             ? (uint32_t)rt_aux_u16(layer) : 1u;
-        uint32_t c_in_g  = (uint32_t)layer->in_c / groups;
-        uint32_t n_pad_g = (uint32_t)layer->n_padded / groups;
-        uint32_t s1_str  = rt_layer_src1_stride(ctx, layer);
+        uint32_t c_in_g     = (uint32_t)layer->in_c / groups;
+        uint32_t n_pad_g    = (uint32_t)layer->n_padded / groups;
+        uint32_t s1_str     = rt_layer_src1_stride(ctx, layer);
+        uint32_t hw_out_str = ((layer->flags & LITEXNN_LAYER_FLAG_PAD64_OUT) != 0u)
+            ? rt_layer_dst_stride(ctx, layer)
+            : (uint32_t)layer->n_padded;
 
         const uint8_t *lut_ptr = NULL;
         if ((layer->flags & LITEXNN_LAYER_FLAG_FUSED_LUT) != 0u) {
@@ -1253,13 +1320,13 @@ static int emit_static_hw_layer_into_ring(
             int rc = litexnn_hw_run_gemm_group(
                 ctx, layer, src1_ptr + ((size_t)g * g_in_step), s1_str,
                 w_grp, epi_grp, lut_ptr, out_ptr + ((size_t)g * n_pad_g),
-                layer->n_padded, n_pad_g, &eng_lut_loaded_mask
+                hw_out_str, n_pad_g, &eng_lut_loaded_mask
             );
             if (rc != LITEXNN_OK) {
                 return rc;
             }
         }
-        mark_interval(dirty_hw_lo, dirty_hw_hi, layer->out_arena_off, m_logical * (uint32_t)layer->n_padded);
+        mark_interval(dirty_hw_lo, dirty_hw_hi, layer->out_arena_off, m_logical * hw_out_str);
         *hw_layers_cnt += 1u;
         return LITEXNN_OK;
     }
@@ -1340,7 +1407,9 @@ int litexnn_run(
         bool sole_consumer = (l0->in_arena_off == hdr->input_offset) &&
                              (l0->out_arena_off != hdr->input_offset) &&
                              (hdr->output_offset != hdr->input_offset) &&
-                             ((l0->flags & LITEXNN_LAYER_FLAG_STRIDED_IN) == 0u) &&
+                             ((l0->flags & (LITEXNN_LAYER_FLAG_STRIDED_IN |
+                                            LITEXNN_LAYER_FLAG_PAD64_IN   |
+                                            LITEXNN_LAYER_FLAG_TILE_BLOCKED_IN)) == 0u) &&
                              (l0_in_bytes <= (size_t)hdr->input_bytes);
         if (sole_consumer && layer_uses_in2_tensor(l0) && l0->in2_arena_off == hdr->input_offset) {
             sole_consumer = false;
@@ -1388,7 +1457,9 @@ int litexnn_run(
         const litexnn_layer_desc_t *ll = &ctx->layers[last_idx];
         bool valid_last_out = (ll->out_arena_off == hdr->output_offset) &&
                               (ll->op_type != (uint8_t)LITEXNN_OP_CONCAT) &&
-                              ((ll->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) == 0u) &&
+                              ((ll->flags & (LITEXNN_LAYER_FLAG_STRIDED_OUT |
+                                             LITEXNN_LAYER_FLAG_PAD64_OUT   |
+                                             LITEXNN_LAYER_FLAG_TILE_BLOCKED_OUT)) == 0u) &&
                               (ll->in_arena_off != ll->out_arena_off) &&
                               (!layer_uses_in2_tensor(ll) || ll->in2_arena_off != ll->out_arena_off);
         if (valid_last_out) {
@@ -1600,12 +1671,15 @@ int litexnn_run(
                 uint32_t c_out_g      = (uint32_t)layer->out_c / groups;
                 uint32_t n_pad_g      = (uint32_t)layer->n_padded / groups;
                 uint32_t s1_str       = rt_layer_src1_stride(ctx, layer);
+                uint32_t hw_out_str   = ((layer->flags & LITEXNN_LAYER_FLAG_PAD64_OUT) != 0u)
+                    ? rt_layer_dst_stride(ctx, layer)
+                    : (uint32_t)layer->n_padded;
                 bool     im2col_need  = ((layer->flags & LITEXNN_LAYER_FLAG_IM2COL_NEEDED) != 0u);
                 bool     out_in_arena = !(is_last && direct_out_hw);
 
                 const int8_t *raw_src = (is_first && (direct_in_cpu || direct_in_hw))
                     ? (const int8_t *)input_data
-                    : (const int8_t *)(ctx->arena + layer->in_arena_off);
+                    : rt_arena_const_ptr(ctx, layer->in_arena_off);
 
                 if (is_first && direct_in_hw && !im2col_need) {
                     timed_sync_for_device(ctx, input_data, hdr->input_bytes, lprof);
@@ -1616,7 +1690,7 @@ int litexnn_run(
 
                 int8_t *out_ptr = !out_in_arena
                     ? (int8_t *)output_data
-                    : (int8_t *)(ctx->arena + layer->out_arena_off);
+                    : rt_arena_ptr(ctx, layer->out_arena_off);
 
                 const uint8_t *lut_ptr = NULL;
                 if ((layer->flags & LITEXNN_LAYER_FLAG_FUSED_LUT) != 0u) {
@@ -1704,7 +1778,7 @@ int litexnn_run(
                     int rc = litexnn_hw_run_gemm_group(
                         ctx, layer, act_group_ptr, act_row_stride,
                         w_group_ptr, epi_group_ptr, lut_ptr,
-                        out_group_ptr, layer->n_padded, n_pad_g, &eng_lut_loaded_mask
+                        out_group_ptr, hw_out_str, n_pad_g, &eng_lut_loaded_mask
                     );
                     ctx->last_stats.hw_wall_cycles += (litexnn_hal_read_cycles32() - t_hw);
                     if (rc != LITEXNN_OK) {
@@ -1729,7 +1803,7 @@ int litexnn_run(
                 if (!out_in_arena) {
                     timed_sync_for_cpu(ctx, output_data, hdr->output_bytes, lprof);
                 } else {
-                    mark_interval(&dirty_hw_lo, &dirty_hw_hi, layer->out_arena_off, m_logical * (uint32_t)layer->n_padded);
+                    mark_interval(&dirty_hw_lo, &dirty_hw_hi, layer->out_arena_off, m_logical * hw_out_str);
                 }
 
                 uint32_t m_rows  = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
@@ -1759,8 +1833,8 @@ int litexnn_run(
                     mark_interval(&ctx->arena_dirty_cpu_lo, &ctx->arena_dirty_cpu_hi, layer->out_arena_off, m_rows * dst_str);
                 } else {
                     int crc = compact_hw_rows_if_needed(
-                        ctx, layer, (int8_t *)(ctx->arena + layer->out_arena_off),
-                        m_rows, layer->n_padded, &dirty_hw_lo, &dirty_hw_hi, lprof
+                        ctx, layer, rt_arena_ptr(ctx, layer->out_arena_off),
+                        m_rows, hw_out_str, &dirty_hw_lo, &dirty_hw_hi, lprof
                     );
                     if (crc != LITEXNN_OK) {
                         return crc;
@@ -1775,8 +1849,8 @@ int litexnn_run(
                     sync_arena_cpu_to_device(ctx, lprof);
                 }
 
-                const int8_t *src1_ptr = (const int8_t *)(ctx->arena + layer->in_arena_off);
-                int8_t       *out_ptr  = (int8_t *)(ctx->arena + layer->out_arena_off);
+                const int8_t *src1_ptr = rt_arena_const_ptr(ctx, layer->in_arena_off);
+                int8_t       *out_ptr  = rt_arena_ptr(ctx, layer->out_arena_off);
                 uint32_t      dma_b    = (ctx->hw_caps.dma_bytes > 0u) ? (uint32_t)ctx->hw_caps.dma_bytes : 16u;
 
                 uint64_t hw_cyc_b4     = ctx->last_stats.hw_cycles;

@@ -471,11 +471,25 @@ def create_deployment_bundle(
             shutil.copy2(resolved_bios, dst_bios)
         has_bios = True
 
+    has_csr = False
+    if resolved_csr and Path(resolved_csr).is_file():
+        dst_csr = out_dir / "csr.csv"
+        if Path(resolved_csr).resolve() != dst_csr.resolve():
+            shutil.copy2(resolved_csr, dst_csr)
+        has_csr = True
+
+    npu_clk_freq = int(soc_meta.get("npu_clk_freq") or sys_clk_freq)
+    if resolved_csr is not None and "npu_clk_freq" not in soc_meta:
+        _c_npu, consts_npu = parse_csr_csv(resolved_csr)
+        npu_clk_freq = int(consts_npu.get("litexnn_npu_clk_freq", sys_clk_freq))
+
     bundle_manifest = {
         "version":             1,
         "bundle_dir":          str(out_dir),
         "platform_name":       soc_meta.get("platform_name", "custom"),
         "sys_clk_freq":        int(sys_clk_freq),
+        "npu_clk_freq":        int(npu_clk_freq),
+        "clock_domain":        str(soc_meta.get("clock_domain", "sys")),
         "dma_mode":            soc_meta.get("dma_mode", "native"),
         "sched_debug":         int(resolved_sched_debug),
         "sched_debug_macro":   resolved_sched_debug.c_macro_name,
@@ -489,17 +503,21 @@ def create_deployment_bundle(
         "payload_base":        payload_addr,
         "payload_bytes":       len(payload_blob),
         "hw_config": {
-            "abi_version":   resolved_cfg.abi_version,
-            "tile_m":        resolved_cfg.tile_m,
-            "tile_n":        resolved_cfg.tile_n,
-            "tile_k":        resolved_cfg.tile_k,
-            "simd_k":        resolved_cfg.simd_k,
-            "lanes_n":       resolved_cfg.lanes_n,
-            "dma_bus_width": resolved_cfg.dma_bus_width,
-            "num_engines":   resolved_cfg.num_engines,
-            "features":      resolved_cfg.features_expr,
-            "feature_mask":  resolved_cfg.feature_mask,
-            "dtype_mask":    resolved_cfg.dtype_mask,
+            "abi_version":        resolved_cfg.abi_version,
+            "tile_m":             resolved_cfg.tile_m,
+            "tile_n":             resolved_cfg.tile_n,
+            "tile_k":             resolved_cfg.tile_k,
+            "simd_k":             resolved_cfg.simd_k,
+            "lanes_n":            resolved_cfg.lanes_n,
+            "dma_bus_width":      resolved_cfg.dma_bus_width,
+            "num_engines":        resolved_cfg.num_engines,
+            "features":           resolved_cfg.features_expr,
+            "feature_mask":       resolved_cfg.feature_mask,
+            "dtype_mask":         resolved_cfg.dtype_mask,
+            "sp_linebuf_bytes":   resolved_cfg.sp_linebuf_bytes,
+            "pw_chunk_bytes":     resolved_cfg.pw_chunk_bytes,
+            "onchip_arena_bytes": resolved_cfg.onchip_arena_bytes,
+            "onchip_arena_kb":    resolved_cfg.onchip_arena_kb,
         },
         "defaults": {
             "port":  port,
@@ -514,6 +532,7 @@ def create_deployment_bundle(
             "bitstream":     "fpga.bit" if has_bit else None,
             "spi_bitstream": "fpga.bin" if has_spi else None,
             "bios":          "bios.bin" if has_bios else None,
+            "csr_csv":       "csr.csv"  if has_csr else None,
         },
         "models": models_manifest,
         "jobs":   jobs_manifest,

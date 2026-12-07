@@ -7,12 +7,14 @@
 """LiteXNN bus & memory stream adapters (Unit U5: Wishbone and LiteDRAMNativePort TensorDMA)."""
 
 from litexnn.frontend.dma import (
+    OnChipArenaScratchpad,
     TensorDMA,
     TensorDMANative,
     TensorDMAWishbone,
 )
 
 __all__ = [
+    "OnChipArenaScratchpad",
     "TensorDMA",
     "TensorDMANative",
     "TensorDMAWishbone",

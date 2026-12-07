@@ -87,16 +87,17 @@ LITEXNN_ERR_BOUNDS            = -14
 
 class CHwCaps(ctypes.Structure):
     _fields_ = [
-        ("abi_version",  ctypes.c_uint8),
-        ("simd_k",       ctypes.c_uint8),
-        ("lanes_n",      ctypes.c_uint8),
-        ("dma_bytes",    ctypes.c_uint8),
-        ("tile_m",       ctypes.c_uint8),
-        ("tile_n",       ctypes.c_uint8),
-        ("tile_k",       ctypes.c_uint8),
-        ("num_engines",  ctypes.c_uint8),
-        ("dtype_mask",   ctypes.c_uint32),
-        ("feature_mask", ctypes.c_uint32),
+        ("abi_version",        ctypes.c_uint8),
+        ("simd_k",             ctypes.c_uint8),
+        ("lanes_n",            ctypes.c_uint8),
+        ("dma_bytes",          ctypes.c_uint8),
+        ("tile_m",             ctypes.c_uint8),
+        ("tile_n",             ctypes.c_uint8),
+        ("tile_k",             ctypes.c_uint8),
+        ("num_engines",        ctypes.c_uint8),
+        ("dtype_mask",         ctypes.c_uint32),
+        ("feature_mask",       ctypes.c_uint32),
+        ("onchip_arena_bytes", ctypes.c_uint32),
     ]
 
 
@@ -181,9 +182,9 @@ class CTileDesc(ctypes.Structure):
         ("clamp_max",      ctypes.c_int8),
         ("m_valid",        ctypes.c_uint8),
         ("spatial_im2col", ctypes.c_uint8),
-        ("reuse_epi",      ctypes.c_uint8),
-        ("sp_cache_reset", ctypes.c_uint8),
-        ("reserved_pad",   ctypes.c_uint8),
+        ("reuse_epi",       ctypes.c_uint8),
+        ("sp_cache_reset",  ctypes.c_uint8),
+        ("tile_blocked_in", ctypes.c_uint8),
         ("tile_coord",     ctypes.c_uint32),
         ("in2_raw_u32",    ctypes.c_uint32),
     ]
@@ -233,32 +234,36 @@ class AlignedBuffer:
 
 def hw_caps_from_config(cfg: HardwareConfig) -> CHwCaps:
     return CHwCaps(
-        abi_version  = cfg.abi_version,
-        simd_k       = cfg.simd_k,
-        lanes_n      = cfg.lanes_n,
-        dma_bytes    = cfg.dma_bus_width // 8,
-        tile_m       = cfg.tile_m,
-        tile_n       = cfg.tile_n,
-        tile_k       = cfg.tile_k,
-        num_engines  = cfg.num_engines,
-        dtype_mask   = cfg.dtype_mask,
-        feature_mask = cfg.feature_mask,
+        abi_version        = cfg.abi_version,
+        simd_k             = cfg.simd_k,
+        lanes_n            = cfg.lanes_n,
+        dma_bytes          = cfg.dma_bus_width // 8,
+        tile_m             = cfg.tile_m,
+        tile_n             = cfg.tile_n,
+        tile_k             = cfg.tile_k,
+        num_engines        = cfg.num_engines,
+        dtype_mask         = cfg.dtype_mask,
+        feature_mask       = cfg.feature_mask,
+        onchip_arena_bytes = cfg.onchip_arena_bytes,
     )
 
 
 def retarget_hw_config(base_cfg: HardwareConfig, features: HWFeature | int | str) -> HardwareConfig:
     """Clone `base_cfg` with new `features` while recomputing default `supported_dtypes`."""
     return HardwareConfig(
-        abi_version      = base_cfg.abi_version,
-        tile_m           = base_cfg.tile_m,
-        tile_n           = base_cfg.tile_n,
-        tile_k           = base_cfg.tile_k,
-        simd_k           = base_cfg.simd_k,
-        lanes_n          = base_cfg.lanes_n,
-        dma_bus_width    = base_cfg.dma_bus_width,
-        num_engines      = base_cfg.num_engines,
-        supported_dtypes = None,
-        features         = features,
+        abi_version        = base_cfg.abi_version,
+        tile_m             = base_cfg.tile_m,
+        tile_n             = base_cfg.tile_n,
+        tile_k             = base_cfg.tile_k,
+        simd_k             = base_cfg.simd_k,
+        lanes_n            = base_cfg.lanes_n,
+        dma_bus_width      = base_cfg.dma_bus_width,
+        num_engines        = base_cfg.num_engines,
+        supported_dtypes   = None,
+        features           = features,
+        sp_linebuf_bytes   = base_cfg.sp_linebuf_bytes,
+        pw_chunk_bytes     = base_cfg.pw_chunk_bytes,
+        onchip_arena_bytes = base_cfg.onchip_arena_bytes,
     )
 
 
@@ -302,12 +307,15 @@ def pack_quant_word(
     *,
     reuse_epi: bool = False,
     sp_cache_reset: bool = False,
+    tile_blocked_in: bool = False,
 ) -> int:
     word = ((out_zp & 0xFF) << 0) | ((clamp_min & 0xFF) << 8) | ((clamp_max & 0xFF) << 16)
     if reuse_epi:
         word |= (1 << 24)
     if sp_cache_reset:
         word |= (1 << 25)
+    if tile_blocked_in:
+        word |= (1 << 26)
     return word
 
 
@@ -362,7 +370,10 @@ class EngineDMAHarness(LiteXModule):
         self.rd_port = rd_port = LiteDRAMNativePort("read",  address_width=addr_width, data_width=cfg.dma_bus_width)
         self.wr_port = wr_port = LiteDRAMNativePort("write", address_width=addr_width, data_width=cfg.dma_bus_width)
         self.engine  = eng     = TileEngine(cfg, cmdq_depth=cmdq_depth)
-        self.dma     = dma     = TensorDMA(rd_port=rd_port, wr_port=wr_port, fifo_depth=fifo_depth)
+        self.dma     = dma     = TensorDMA(
+            rd_port=rd_port, wr_port=wr_port, fifo_depth=fifo_depth,
+            onchip_arena_bytes=cfg.onchip_arena_bytes,
+        )
 
         self.cmd_start      = Signal()
         self.cmd_soft_reset = Signal()
@@ -440,6 +451,7 @@ class EngineDMAHarness(LiteXModule):
             eng.quant_cfg.fields.clamp_max.eq(self.cfg_quant[16:24]),
             eng.quant_cfg.fields.reuse_epi.eq(self.cfg_quant[24]),
             eng.quant_cfg.fields.sp_cache_reset.eq(self.cfg_quant[25]),
+            eng.quant_cfg.fields.tile_blocked_in.eq(self.cfg_quant[26]),
             eng.in2_base.storage.eq(self.cfg_in2_base),
             eng.in2_stride.storage.eq(self.cfg_in2_stride),
             eng.spatial_cfg.storage.eq(self.cfg_spatial),
@@ -680,7 +692,7 @@ class HostCSWRuntime:
     def __init__(self, work_dir: Path | str):
         self.work_dir = Path(work_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        so_path = self.work_dir / "liblitexnn_harness_host_sw_v7.so"
+        so_path = self.work_dir / "liblitexnn_harness_host_sw_v9.so"
         if so_path not in self._CACHE or not so_path.is_file():
             subprocess.run(
                 [
@@ -834,9 +846,9 @@ class _RTLBridgeLibrary:
     def __init__(self, work_dir: Path | str):
         wdir      = Path(work_dir).resolve()
         wdir.mkdir(parents=True, exist_ok=True)
-        bridge_so = wdir / "liblitexnn_harness_rtl_bridge_v5.so"
+        bridge_so = wdir / "liblitexnn_harness_rtl_bridge_v7.so"
         if bridge_so not in self._CACHE or not bridge_so.is_file():
-            bridge_c = wdir / "harness_rtl_bridge_v3.c"
+            bridge_c = wdir / "harness_rtl_bridge_v5.c"
             bridge_c.write_text(f"""
 #include <stddef.h>
 #include <stdint.h>
@@ -1004,6 +1016,7 @@ void rtl_bridge_configure(
     uint32_t dtype_mask,
     uint32_t feature_mask,
     uint32_t cmdq_depth,
+    uint32_t onchip_kb,
     litexnn_rtl_flush_fn cb,
     litexnn_rtl_cmdq_fn  cmdq_cb)
 {{
@@ -1013,7 +1026,9 @@ void rtl_bridge_configure(
     g_csr[2]    = dtype_mask;
     g_csr[4]    = LITEXNN_STATUS_DONE;
     g_csr[16]   = feature_mask;
-    g_csr[24]   = ((cmdq_depth & 0xFFu) << LITEXNN_CMDQ_STATUS_DEPTH_SHIFT) | LITEXNN_CMDQ_STATUS_DONE;
+    g_csr[24]   = ((onchip_kb & 0xFFFFu) << LITEXNN_CMDQ_STATUS_ONCHIP_KB_SHIFT) |
+                  ((cmdq_depth & 0xFFu)  << LITEXNN_CMDQ_STATUS_DEPTH_SHIFT) |
+                  LITEXNN_CMDQ_STATUS_DONE;
     g_job_cnt   = 0u;
     g_flush_cb  = cb;
     g_cmdq_cb   = cmdq_cb;
@@ -1063,7 +1078,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
             lib.litexnn_set_cmd_ring_buffer.restype   = ctypes.c_int
             lib.rtl_bridge_configure.argtypes = [
                 ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
-                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
                 ctypes.c_void_p, ctypes.c_void_p,
             ]
             lib.rtl_bridge_configure.restype = None
@@ -1166,6 +1181,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
             cfg.dtype_mask,
             cfg.feature_mask,
             32 if use_ring else 0,
+            cfg.onchip_arena_kb,
             ctypes.cast(_flush_cb, ctypes.c_void_p),
             ctypes.cast(_cmdq_cb, ctypes.c_void_p) if use_ring else None,
         )
@@ -1194,7 +1210,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
         finally:
             self.lib.litexnn_set_cmd_ring_buffer(None, 0)
             self.lib.litexnn_set_cmd_ring_enabled(1)
-            self.lib.rtl_bridge_configure(0, 0, 0, 0, 0, 0, None, None)
+            self.lib.rtl_bridge_configure(0, 0, 0, 0, 0, 0, 0, None, None)
 
         out_raw = dram.read_bytes(hdr.output_bytes, out_off)
         out_arr = np.frombuffer(out_raw, dtype=out_np_dt).copy()
@@ -1385,7 +1401,8 @@ class XSimSnapshotRunner:
         key_str = (
             f"tm{cfg.tile_m}_tn{cfg.tile_n}_tk{cfg.tile_k}_"
             f"sk{cfg.simd_k}_ln{cfg.lanes_n}_dw{cfg.dma_bus_width}_fm{cfg.feature_mask:02x}_"
-            f"lb{getattr(cfg, 'sp_linebuf_bytes', 0)}_pw{getattr(cfg, 'pw_chunk_bytes', 0)}_cr6"
+            f"lb{getattr(cfg, 'sp_linebuf_bytes', 0)}_pw{getattr(cfg, 'pw_chunk_bytes', 0)}_"
+            f"oc{getattr(cfg, 'onchip_arena_bytes', 0)}_cr8"
         )
         cache_key = (wdir, key_str)
         if cache_key not in cls._SNAPSHOT_CACHE:
@@ -1403,6 +1420,15 @@ class XSimSnapshotRunner:
 
         dw        = cfg.dma_bus_width
         db        = dw // 8
+        oc_words  = cfg.onchip_arena_bytes // db
+        oc_load   = (
+            f'        $readmemh("onchip_state.hex", u_dut.onchip_scratchpad_mem, 0, {oc_words - 1});\n'
+            if oc_words > 0 else ""
+        )
+        oc_save   = (
+            f'        $writememh("onchip_state.hex", u_dut.onchip_scratchpad_mem, 0, {oc_words - 1});\n'
+            if oc_words > 0 else ""
+        )
         mod_name  = f"xsim_dut_{self.tag}"
         tb_name   = f"tb_{self.tag}"
         self.snap = f"snap_{self.tag}"
@@ -1430,11 +1456,15 @@ module dram_sim_{self.tag} (
     output reg             rd_rdata_valid, output reg [{dw - 1}:0] rd_rdata_data,
     input  wire            wr_cmd_valid, output wire wr_cmd_ready, input wire [{self.ADDR_WIDTH - 1}:0] wr_cmd_addr,
     input  wire            wr_wdata_valid, output wire wr_wdata_ready, input wire [{db - 1}:0] wr_wdata_we, input wire [{dw - 1}:0] wr_wdata_data,
-    output reg  [31:0]     rd_beat_cnt
+    output reg  [31:0]     rd_beat_cnt,
+    output reg  [31:0]     rd_burst_cnt,
+    output reg  [31:0]     wr_beat_cnt
 );
     reg [{dw - 1}:0] mem [0:{self.MAX_WORDS - 1}];
     reg [31:0]       lfsr = 32'hCAFE_2026;
     reg [2:0]        bw_cnt = 3'd0;
+    reg [{self.ADDR_WIDTH - 1}:0] prev_rd_addr = 0;
+    reg              has_prev_rd = 1'b0;
     reg [{self.ADDR_WIDTH - 1}:0] rd_q [0:63];
     reg [3:0]        rd_l [0:63];
     integer          rh = 0, rt = 0, rc = 0;
@@ -1453,6 +1483,10 @@ module dram_sim_{self.tag} (
             rd_rdata_valid <= 0;
             rd_rdata_data  <= 0;
             rd_beat_cnt    <= 0;
+            rd_burst_cnt   <= 0;
+            wr_beat_cnt    <= 0;
+            prev_rd_addr   <= 0;
+            has_prev_rd    <= 0;
             bw_cnt         <= 0;
             lfsr           <= (seed_in != 32'd0) ? seed_in : 32'hCAFE_2026;
             rh <= 0; rt <= 0; rc <= 0; wh <= 0; wt <= 0; wc <= 0;
@@ -1475,6 +1509,10 @@ module dram_sim_{self.tag} (
                 rd_q[rt] <= rd_cmd_addr;
                 rd_l[rt] <= (is_ideal || is_bw_lim) ? 4'd0 : (4'd1 + lfsr[9:8]);
                 rt <= (rt + 1) % 64;
+                if (!has_prev_rd || (rd_cmd_addr != (prev_rd_addr + 1'b1)))
+                    rd_burst_cnt <= rd_burst_cnt + 32'd1;
+                prev_rd_addr <= rd_cmd_addr;
+                has_prev_rd  <= 1'b1;
             end
             if (wr_cmd_valid && wr_cmd_ready) begin
                 wr_q[wt] <= wr_cmd_addr;
@@ -1484,6 +1522,7 @@ module dram_sim_{self.tag} (
                 for (k = 0; k < {db}; k = k + 1)
                     if (wr_wdata_we[k]) mem[wr_q[wh]][k*8 +: 8] <= wr_wdata_data[k*8 +: 8];
                 wh <= (wh + 1) % 64;
+                wr_beat_cnt <= wr_beat_cnt + 32'd1;
             end
             case ({{wr_cmd_valid && wr_cmd_ready, wr_wdata_valid && wr_wdata_ready}})
                 2'b10: wc <= wc + 1;
@@ -1515,7 +1554,7 @@ module {tb_name};
     reg [31:0] jobs_flat [0:{self.MAX_JOBS * 15 - 1}];
     reg [31:0] seed_reg = 32'hCAFE_2026;
     reg [1:0]  dram_mode_reg = 2'd0;
-    wire [31:0] dram_rd_beats;
+    wire [31:0] dram_rd_beats, dram_rd_bursts, dram_wr_beats;
 
     {mod_name} u_dut (
         .sys_clk(sys_clk), .sys_rst(sys_rst),
@@ -1538,7 +1577,7 @@ module {tb_name};
         .clk(sys_clk), .rst(sys_rst), .dram_mode(dram_mode_reg), .seed_in(seed_reg),
         .rd_cmd_valid(rc_v), .rd_cmd_ready(rc_r), .rd_cmd_addr(rc_a), .rd_rdata_valid(rd_v), .rd_rdata_data(rd_d),
         .wr_cmd_valid(wc_v), .wr_cmd_ready(wc_r), .wr_cmd_addr(wc_a), .wr_wdata_valid(wd_v), .wr_wdata_ready(wd_r), .wr_wdata_we(wd_we), .wr_wdata_data(wd_d),
-        .rd_beat_cnt(dram_rd_beats)
+        .rd_beat_cnt(dram_rd_beats), .rd_burst_cnt(dram_rd_bursts), .wr_beat_cnt(dram_wr_beats)
     );
 
     integer n_jobs, end_word, j, base_i, t, q_base_in, q_cnt_in;
@@ -1553,7 +1592,7 @@ module {tb_name};
         q_base_in     = sim_cfg[4];
         q_cnt_in      = sim_cfg[5];
         $readmemh("mem_init.hex", u_dram.mem, 0, end_word);
-        if (q_cnt_in == 0 && n_jobs > 0)
+{oc_load}        if (q_cnt_in == 0 && n_jobs > 0)
             $readmemh("jobs_in.hex", jobs_flat, 0, n_jobs * 15 - 1);
 
         repeat (6) @(posedge sys_clk);
@@ -1620,7 +1659,7 @@ module {tb_name};
         end
 
         $writememh("mem_out.hex", u_dram.mem, 0, end_word);
-        $display("XSIM_BATCH_OK jobs=%0d cy=%0d st=%0d rb=%0d", n_jobs, tot_cy, tot_st, dram_rd_beats);
+{oc_save}        $display("XSIM_BATCH_OK jobs=%0d cy=%0d st=%0d rb=%0d rburst=%0d wb=%0d", n_jobs, tot_cy, tot_st, dram_rd_beats, dram_rd_bursts, dram_wr_beats);
         $finish;
     end
 endmodule
@@ -1634,6 +1673,15 @@ endmodule
             if proc.returncode != 0:
                 raise RuntimeError(f"Vivado compile failed ({cmd[0]}):\n{proc.stdout}\n{proc.stderr}")
 
+    def reset_onchip_state(self) -> None:
+        if self.cfg.onchip_arena_bytes <= 0:
+            return
+        db       = self.cfg.dma_bus_width // 8
+        oc_words = self.cfg.onchip_arena_bytes // db
+        zero_ln  = ("00" * db) + "\n"
+        with open(self.sim_dir / "onchip_state.hex", "w", encoding="utf-8") as f:
+            f.writelines(zero_ln for _ in range(oc_words))
+
     def run_jobs(
         self,
         mem_init: bytes | bytearray,
@@ -1645,6 +1693,8 @@ endmodule
             raise RuntimeError(f"Vivado xsim not found under {VIVADO_BIN}.")
         if len(jobs) > self.MAX_JOBS:
             raise ValueError(f"Job count {len(jobs)} exceeds MAX_JOBS={self.MAX_JOBS}.")
+        if self.cfg.onchip_arena_bytes > 0 and not (self.sim_dir / "onchip_state.hex").is_file():
+            self.reset_onchip_state()
 
         db          = self.cfg.dma_bus_width // 8
         total_bytes = align_up(max(db, len(mem_init)), db)
@@ -1677,9 +1727,12 @@ endmodule
         if proc.returncode != 0 or "XSIM_BATCH_OK" not in proc.stdout:
             raise AssertionError(f"Vivado xsim ({self.tag}) failed:\n{proc.stdout}\n{proc.stderr}")
 
-        m_cy   = re.search(r"XSIM_BATCH_OK jobs=(\d+) cy=(\d+) st=(\d+) rb=(\d+)", proc.stdout)
+        m_cy = re.search(r"XSIM_BATCH_OK jobs=(\d+) cy=(\d+) st=(\d+) rb=(\d+) rburst=(\d+) wb=(\d+)", proc.stdout)
         cycles = int(m_cy.group(2)) if m_cy else 0
         stalls = int(m_cy.group(3)) if m_cy else 0
+        self.last_dram_rd_beats  = int(m_cy.group(4)) if m_cy else 0
+        self.last_dram_rd_bursts = int(m_cy.group(5)) if m_cy else 0
+        self.last_dram_wr_beats  = int(m_cy.group(6)) if m_cy else 0
 
         out_mem   = bytearray(total_bytes)
         out_lines = [
@@ -1701,6 +1754,8 @@ endmodule
     ) -> tuple[bytearray, int, int, int, int, int]:
         if not self.available:
             raise RuntimeError(f"Vivado xsim not found under {VIVADO_BIN}.")
+        if self.cfg.onchip_arena_bytes > 0 and not (self.sim_dir / "onchip_state.hex").is_file():
+            self.reset_onchip_state()
 
         db          = self.cfg.dma_bus_width // 8
         total_bytes = align_up(max(db, len(mem_init)), db)
@@ -1729,10 +1784,13 @@ endmodule
         if proc.returncode != 0 or "XSIM_BATCH_OK" not in proc.stdout:
             raise AssertionError(f"Vivado xsim cmdq ({self.tag}) failed:\n{proc.stdout}\n{proc.stderr}")
 
-        m_cy   = re.search(r"XSIM_BATCH_OK jobs=(\d+) cy=(\d+) st=(\d+) rb=(\d+)", proc.stdout)
+        m_cy = re.search(r"XSIM_BATCH_OK jobs=(\d+) cy=(\d+) st=(\d+) rb=(\d+) rburst=(\d+) wb=(\d+)", proc.stdout)
         comp   = int(m_cy.group(1)) if m_cy else cmdq_count
         cycles = int(m_cy.group(2)) if m_cy else 0
         stalls = int(m_cy.group(3)) if m_cy else 0
+        self.last_dram_rd_beats  = int(m_cy.group(4)) if m_cy else 0
+        self.last_dram_rd_bursts = int(m_cy.group(5)) if m_cy else 0
+        self.last_dram_wr_beats  = int(m_cy.group(6)) if m_cy else 0
 
         out_mem   = bytearray(total_bytes)
         out_lines = [
@@ -1766,17 +1824,32 @@ class VivadoXSimRunner:
         snap = XSimSnapshotRunner.get_or_build(self.work_dir, cfg)
         if not snap.available:
             raise RuntimeError(f"Vivado xsim binaries not available under {VIVADO_BIN}.")
+        snap.reset_onchip_state()
+
+        dram_acc = [0, 0, 0]
 
         def _exec(cur_img: bytes, jobs: list[tuple[int, ...]], batch_idx: int):
-            return snap.run_jobs(cur_img, jobs, seed=(seed ^ batch_idx), dram_mode=self.dram_code)
+            res = snap.run_jobs(cur_img, jobs, seed=(seed ^ batch_idx), dram_mode=self.dram_code)
+            dram_acc[0] += getattr(snap, "last_dram_rd_beats", 0)
+            dram_acc[1] += getattr(snap, "last_dram_rd_bursts", 0)
+            dram_acc[2] += getattr(snap, "last_dram_wr_beats", 0)
+            return res
 
         def _cmdq_exec(cur_img: bytes, base_off: int, count: int, batch_idx: int):
-            return snap.run_cmdq_batch(cur_img, base_off, count, seed=(seed ^ batch_idx), dram_mode=self.dram_code)
+            res = snap.run_cmdq_batch(cur_img, base_off, count, seed=(seed ^ batch_idx), dram_mode=self.dram_code)
+            dram_acc[0] += getattr(snap, "last_dram_rd_beats", 0)
+            dram_acc[1] += getattr(snap, "last_dram_rd_bursts", 0)
+            dram_acc[2] += getattr(snap, "last_dram_wr_beats", 0)
+            return res
 
-        return self.bridge.execute_with_executor(
+        out_arr, meta = self.bridge.execute_with_executor(
             pkg_bytes, q_in, cfg, _exec, max_k_chunk=max_k_chunk,
             cmdq_executor=_cmdq_exec, cmd_ring=cmd_ring,
         )
+        meta["dram_rd_beats"]  = dram_acc[0]
+        meta["dram_rd_bursts"] = dram_acc[1]
+        meta["dram_wr_beats"]  = dram_acc[2]
+        return out_arr, meta
 
 
 # Tier 5: On-Board FPGA Hardware Runner (Strictly Serial, SRAM `--load` Only) ----------------------

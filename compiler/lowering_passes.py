@@ -12,6 +12,7 @@ import numpy as np
 
 from litexnn.common import (
     LITEXNN_ALIGN_BYTES,
+    LITEXNN_ONCHIP_DMA_FLAG,
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
     DType,
@@ -20,6 +21,8 @@ from litexnn.common import (
     OpType,
     _from_s8_for_dtype,
     align_up,
+    anti_conflict_row_stride,
+    needs_anti_conflict_pad64,
 )
 from litexnn.compiler.ir import LayerIR, TensorIR
 
@@ -715,12 +718,159 @@ def _compute_strided_roots(
     return strided_roots
 
 
+def _tensor_root_stride(cols: int, tile_n: int, is_strided: bool, is_pad64: bool = False) -> int:
+    """Compute physical row byte stride for a tensor given `STRIDED` and `+64B` `PAD64` layout flags."""
+    base = align_up(cols, tile_n) if is_strided else cols
+    return anti_conflict_row_stride(base) if is_pad64 else base
+
+
+def _is_direct_hw_gemm_consumer(layer: LayerIR, hw_config: HardwareConfig) -> bool:
+    """Return True when `layer` reads `inputs[0]` directly as a 2D `[M, K]` matrix on `TileEngine`."""
+    if layer.op_type not in (OpType.GEMM, OpType.CONV2D):
+        return False
+    if layer.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
+        return False
+    if max(1, int(layer.group)) != 1:
+        return False
+    if layer.op_type == OpType.CONV2D:
+        return (
+            layer.kernel_shape == (1, 1) and
+            layer.strides == (1, 1) and
+            layer.pads == (0, 0, 0, 0) and
+            layer.dilations == (1, 1)
+        )
+    return True
+
+
+def _compute_tile_blocked_roots(
+    layers: list[LayerIR],
+    tensors: dict[str, TensorIR],
+    input_name: str,
+    output_name: str,
+    hw_config: HardwareConfig,
+    alias_parent: dict[str, str],
+    reshaped_roots: set[str],
+    enabled: bool = True,
+) -> set[str]:
+    """Identify intermediate tensor roots eligible for `[ceil(M/TM), ceil(K/TK), TM, TK]` 256B tile-blocking."""
+    if not enabled or hw_config.tile_n != hw_config.tile_k:
+        return set()
+
+    in_root    = _resolve_alias_root(alias_parent, input_name)
+    out_root   = _resolve_alias_root(alias_parent, output_name)
+    has_lowbit = HWFeature.LOWBIT in hw_config.features
+
+    producers_by_root: dict[str, list[LayerIR]] = {}
+    consumers_by_root: dict[str, list[tuple[LayerIR, int]]] = {}
+    for ly in layers:
+        if ly.op_type == OpType.FLATTEN_RESHAPE:
+            continue
+        producers_by_root.setdefault(_resolve_alias_root(alias_parent, ly.output), []).append(ly)
+        for port_idx, inp in enumerate(ly.inputs):
+            consumers_by_root.setdefault(_resolve_alias_root(alias_parent, inp), []).append((ly, port_idx))
+
+    tile_blocked_roots: set[str] = set()
+    for rname, prods in producers_by_root.items():
+        if rname in (in_root, out_root) or rname in reshaped_roots or len(prods) != 1:
+            continue
+        prod = prods[0]
+        if prod.op_type not in (OpType.GEMM, OpType.CONV2D):
+            continue
+        if prod.w_dtype in (DType.INT4, DType.UINT4) and not has_lowbit:
+            continue
+        if max(1, int(prod.group)) != 1:
+            continue
+        h, w, _ = tensors[prod.output].shape_nhwc
+        if (h * w) <= 1:
+            continue
+        cons_list = consumers_by_root.get(rname, [])
+        if not cons_list:
+            continue
+        if all(port_idx == 0 and _is_direct_hw_gemm_consumer(cons, hw_config) for cons, port_idx in cons_list):
+            tile_blocked_roots.add(rname)
+
+    return tile_blocked_roots
+
+
+def _compute_pad64_roots(
+    layers: list[LayerIR],
+    tensors: dict[str, TensorIR],
+    input_name: str,
+    output_name: str,
+    hw_config: HardwareConfig,
+    alias_parent: dict[str, str],
+    reshaped_roots: set[str],
+    strided_roots: set[str],
+    tile_blocked_roots: set[str],
+    enabled: bool = True,
+) -> set[str]:
+    """Identify intermediate tensor roots whose `$2^k$`/`512B` row stride gets `+64B` anti-conflict padding."""
+    if not enabled:
+        return set()
+
+    tn       = hw_config.tile_n
+    in_root  = _resolve_alias_root(alias_parent, input_name)
+    out_root = _resolve_alias_root(alias_parent, output_name)
+
+    producers_by_root: dict[str, list[LayerIR]] = {}
+    consumers_by_root: dict[str, list[LayerIR]] = {}
+    for ly in layers:
+        if ly.op_type == OpType.FLATTEN_RESHAPE:
+            continue
+        producers_by_root.setdefault(_resolve_alias_root(alias_parent, ly.output), []).append(ly)
+        for inp in ly.inputs:
+            consumers_by_root.setdefault(_resolve_alias_root(alias_parent, inp), []).append(ly)
+
+    pad64_roots: set[str] = set()
+    for rname, prods in producers_by_root.items():
+        if (
+            rname in (in_root, out_root) or
+            rname in reshaped_roots or
+            rname in tile_blocked_roots or
+            len(prods) != 1
+        ):
+            continue
+        prod = prods[0]
+        if prod.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.ARGMAX, OpType.CONV_TRANSPOSE2D):
+            continue
+        if (
+            prod.op_type == OpType.TRANSPOSE_2D and
+            prod.transpose_subop == TRANSPOSE_SUBOP_MAT2D and
+            HWFeature.TRANSFORMER in hw_config.features and
+            align_up(prod.out_c, tn) < align_up(prod.out_c, hw_config.tile_m)
+        ):
+            continue
+        if prod.op_type == OpType.CONV2D and prod.group > 1:
+            if ((prod.out_c // prod.group) % tn) != 0:
+                continue
+
+        cons_list = consumers_by_root.get(rname, [])
+        if any(
+            c.op_type in (OpType.PAD, OpType.RESIZE_NEAREST, OpType.CONV_TRANSPOSE2D) or
+            (c.op_type == OpType.CONCAT and c.concat_axis != 2) or
+            (c.op_type == OpType.SLICE and c.slice_starts[2] == 0 and c.out_c == c.in_c)
+            for c in cons_list
+        ):
+            continue
+
+        h, w, c = tensors[prod.output].shape_nhwc
+        base_s  = align_up(c, tn) if (rname in strided_roots) else c
+        if (h * w) > 1 and needs_anti_conflict_pad64(base_s):
+            pad64_roots.add(rname)
+
+    return pad64_roots
+
+
 def _conv_can_use_spatial_im2col(
     layer: LayerIR,
     src_is_strided: bool,
     hw_config: HardwareConfig,
+    src_is_pad64: bool = False,
+    src_is_tile_blocked: bool = False,
 ) -> bool:
     """Return True when a spatial `CONV2D` can execute via hardware `spatial_im2col` (0 scratch)."""
+    if src_is_tile_blocked:
+        return False
     if layer.op_type != OpType.CONV2D or HWFeature.SPATIAL2D not in hw_config.features:
         return False
     if layer.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
@@ -743,7 +893,7 @@ def _conv_can_use_spatial_im2col(
     c_in_g    = layer.in_c // groups
     if layer.group_size > 0 and (c_in_g % tk) != 0:
         return False
-    s1_stride = align_up(layer.in_c, tn) if src_is_strided else layer.in_c
+    s1_stride = _tensor_root_stride(layer.in_c, tn, src_is_strided, src_is_pad64)
 
     if (s1_stride % dma_bytes) != 0 or s1_stride < tk:
         return False
@@ -761,13 +911,14 @@ def _spatial_dw_or_pool_can_hw(
     layer: LayerIR,
     src_is_strided: bool,
     hw_config: HardwareConfig,
+    src_is_pad64: bool = False,
 ) -> bool:
     """Return True when `DEPTHWISE_CONV2D` / `MAXPOOL2D` / `AVGPOOL2D` / `GLOBAL_AVGPOOL2D` runs on HW."""
     if HWFeature.SPATIAL2D not in hw_config.features:
         return False
     tn        = hw_config.tile_n
     dma_bytes = hw_config.dma_bus_width // 8
-    s1_stride = align_up(layer.in_c, tn) if src_is_strided else layer.in_c
+    s1_stride = _tensor_root_stride(layer.in_c, tn, src_is_strided, src_is_pad64)
     if (s1_stride % dma_bytes) != 0 or s1_stride < tn:
         return False
     if layer.in_h > 65535 or layer.in_w > 65535 or layer.out_w > 65535:
@@ -790,10 +941,14 @@ def _conv_or_gemm_needs_im2col(
     layer: LayerIR,
     src_is_strided: bool,
     hw_config: HardwareConfig,
+    src_is_pad64: bool = False,
+    src_is_tile_blocked: bool = False,
 ) -> bool:
     if layer.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
         return False
-    if _conv_can_use_spatial_im2col(layer, src_is_strided, hw_config):
+    if src_is_tile_blocked:
+        return False
+    if _conv_can_use_spatial_im2col(layer, src_is_strided, hw_config, src_is_pad64=src_is_pad64):
         return False
 
     tk        = hw_config.tile_k
@@ -811,7 +966,8 @@ def _conv_or_gemm_needs_im2col(
             return (c_in_g % tk) != 0
     if k_logical == k_padded:
         return False
-    if src_is_strided and groups == 1 and align_up(layer.in_c, tn) == k_padded:
+    s1_s = _tensor_root_stride(layer.in_c, tn, src_is_strided, src_is_pad64)
+    if (src_is_strided or src_is_pad64) and groups == 1 and s1_s >= k_padded and (s1_s % (hw_config.dma_bus_width // 8)) == 0:
         return False
     return True
 
@@ -837,6 +993,8 @@ def _bmm_can_hw(
     in1_strided: bool,
     in2_strided: bool,
     hw_config: HardwareConfig,
+    in1_pad64: bool = False,
+    in2_pad64: bool = False,
 ) -> bool:
     """Return True when `BATCHED_MATMUL` satisfies all `TileEngine` `BMM_DYN` hardware invariants."""
     if HWFeature.TRANSFORMER not in hw_config.features:
@@ -864,11 +1022,11 @@ def _bmm_can_hw(
     if k_padded > 65535 or n_padded > 65535 or m_pad_per > 65535:
         return False
 
-    s1_str = align_up(layer.in_c, tn) if in1_strided else layer.in_c
+    s1_str = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_pad64)
     if tot_m > 1 and ((s1_str % dma_bytes) != 0 or s1_str < k_padded):
         return False
 
-    s2_str     = align_up(b_cols, tn) if in2_strided else b_cols
+    s2_str     = _tensor_root_stride(b_cols, tn, in2_strided, in2_pad64)
     b_min_s    = tk if layer.transpose_b else tn
     b_row_tail = k_padded if layer.transpose_b else n_padded
     if (s2_str % dma_bytes) != 0 or s2_str < b_min_s:
@@ -883,6 +1041,8 @@ def _transpose_can_hw(
     in1_strided: bool,
     out_strided: bool,
     hw_config: HardwareConfig,
+    in1_pad64: bool = False,
+    out_pad64: bool = False,
 ) -> bool:
     """Return True when `TRANSPOSE_2D` (`MAT2D` or `SWAP_MID`) runs on `TileEngine` hardware."""
     if layer.fused_lut:
@@ -891,8 +1051,9 @@ def _transpose_can_hw(
     dma_bytes = hw_config.dma_bus_width // 8
     has_pw    = HWFeature.POINTWISE in hw_config.features
     has_tf    = HWFeature.TRANSFORMER in hw_config.features
-    s1_str    = align_up(layer.in_c, tn) if in1_strided else layer.in_c
-    dst_str   = align_up(layer.out_c, tn) if out_strided else layer.out_c
+    s1_str    = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_pad64)
+    dst_str   = _tensor_root_stride(layer.out_c, tn, out_strided, out_pad64)
+    out_any_s = out_strided or out_pad64
     batch     = max(1, int(layer.batch_count))
 
     if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
@@ -908,7 +1069,7 @@ def _transpose_can_hw(
             return False
         if (s1_str % dma_bytes) != 0 or s1_str < align_up(layer.in_c, tn):
             return False
-        if out_strided and ((dst_str % dma_bytes) != 0 or dst_str < align_up(layer.out_c, tm)):
+        if out_any_s and ((dst_str % dma_bytes) != 0 or dst_str < align_up(layer.out_c, tm)):
             return False
         return True
 
@@ -920,7 +1081,7 @@ def _transpose_can_hw(
         row_b = align_up(layer.in_c, dma_bytes)
         if (s1_str % dma_bytes) != 0 or s1_str < row_b or (dst_str % dma_bytes) != 0 or dst_str < row_b:
             return False
-        if (layer.in_c % dma_bytes) != 0 and not out_strided:
+        if (layer.in_c % dma_bytes) != 0 and not out_any_s:
             return False
         return True
 
@@ -932,6 +1093,8 @@ def _norm_or_softmax_can_hw(
     in1_strided: bool,
     out_strided: bool,
     hw_config: HardwareConfig,
+    in1_pad64: bool = False,
+    out_pad64: bool = False,
 ) -> bool:
     """Return True when `LAYERNORM` / `RMSNORM` / `SOFTMAX` runs on `NormReduceEngine` hardware."""
     if HWFeature.TRANSFORMER not in hw_config.features or layer.fused_lut:
@@ -949,9 +1112,10 @@ def _norm_or_softmax_can_hw(
     if layer.in_c <= 0 or layer.in_c != layer.out_c or m_rows <= 0 or row_bytes > 2048:
         return False
 
-    s1_str     = align_up(layer.in_c, tn) if in1_strided else layer.in_c
-    dst_str    = align_up(layer.out_c, tn) if out_strided else layer.out_c
-    hw_out_str = dst_str if out_strided else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b if False else row_bytes)
+    s1_str     = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_pad64)
+    dst_str    = _tensor_root_stride(layer.out_c, tn, out_strided, out_pad64)
+    out_any_s  = out_strided or out_pad64
+    hw_out_str = dst_str if out_any_s else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
     if m_rows > 1:
         if (s1_str % dma_bytes) != 0 or s1_str < row_bytes:
             return False
@@ -960,173 +1124,225 @@ def _norm_or_softmax_can_hw(
     return True
 
 
-# Static Liveness Arena Allocator ------------------------------------------------------------------
-
-def _plan_static_arena(
-    layers: list[LayerIR],
-    tensors: dict[str, TensorIR],
-    input_name: str,
-    output_name: str,
-    hw_config: HardwareConfig,
+def _classify_layer_hw_io(
+    layer: LayerIR,
     alias_parent: dict[str, str],
     strided_roots: set[str],
-) -> tuple[dict[str, ArenaAllocation], int, int, int]:
-    """Compute non-overlapping 64B-aligned static offsets for all tensors + shared im2col scratch."""
-    tm, tn, tk = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
-    num_layers = len(layers)
+    pad64_roots: set[str],
+    tile_blocked_roots: set[str],
+    hw_config: HardwareConfig,
+) -> tuple[bool, bool, float]:
+    """Return `(inputs_pure_hw, output_pure_hw, traffic_weight)` for On-Chip Scratchpad eligibility."""
+    tm, tn, tk    = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
+    dma_bytes     = hw_config.dma_bus_width // 8
+    has_pointwise = HWFeature.POINTWISE in hw_config.features
+    has_spatial2d = HWFeature.SPATIAL2D in hw_config.features
+    has_lowbit    = HWFeature.LOWBIT in hw_config.features
 
-    root_size: dict[str, int] = {}
-    birth: dict[str, int]     = {}
-    death: dict[str, int]     = {}
+    if layer.op_type == OpType.FLATTEN_RESHAPE:
+        return True, True, 0.0
+    if layer.op_type == OpType.NOP:
+        return True, True, 0.0
+    if layer.op_type in (OpType.CONV_TRANSPOSE2D, OpType.ARGMAX):
+        return False, False, 1.0
 
-    in_root            = _resolve_alias_root(alias_parent, input_name)
-    root_size[in_root] = align_up(tensors[input_name].nbytes, LITEXNN_ALIGN_BYTES)
-    birth[in_root]     = 0
-    death[in_root]     = 0
+    r_in1     = _resolve_alias_root(alias_parent, layer.inputs[0])
+    r_out     = _resolve_alias_root(alias_parent, layer.output)
+    in1_str   = r_in1 in strided_roots
+    in1_p64   = r_in1 in pad64_roots
+    in1_tb    = r_in1 in tile_blocked_roots
+    out_str   = r_out in strided_roots
+    out_p64   = r_out in pad64_roots
+    out_tb    = r_out in tile_blocked_roots
+    out_any_s = out_str or out_p64 or out_tb
+    s1_s      = _tensor_root_stride(layer.in_c, tn, in1_str, in1_p64)
+    dst_s     = _tensor_root_stride(layer.out_c, tn, out_str, out_p64)
+    m_rows    = layer.out_h * layer.out_w
+    pre_dt    = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
 
-    max_scratch_bytes = 0
+    if layer.op_type in (OpType.CONV2D, OpType.GEMM):
+        is_w4  = layer.w_dtype in (DType.INT4, DType.UINT4)
+        can_hw = (not is_w4) or has_lowbit
+        if not can_hw:
+            return False, False, 1.0
+        groups       = max(1, int(layer.group)) if layer.op_type == OpType.CONV2D else 1
+        c_out_g      = layer.out_c // groups
+        n_pad_g      = align_up(c_out_g, tn)
+        n_padded     = groups * n_pad_g
+        use_sp       = _conv_can_use_spatial_im2col(layer, in1_str, hw_config, in1_p64, in1_tb)
+        needs_im2col = (not use_sp) and _conv_or_gemm_needs_im2col(layer, in1_str, hw_config, in1_p64, in1_tb)
+        needs_comp   = (groups > 1 and n_pad_g > c_out_g) or ((not out_any_s) and n_padded > layer.out_c and m_rows > 1)
+        n_tiles      = max(1, n_padded // tn)
+        return (not needs_im2col), (not needs_comp), float(n_tiles)
 
-    for idx, layer in enumerate(layers):
-        step = idx + 1
-        for inp in layer.inputs:
-            r_in        = _resolve_alias_root(alias_parent, inp)
-            death[r_in] = max(death.get(r_in, step), step)
+    if layer.op_type in (OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
+        if in1_tb or out_tb:
+            return False, False, 1.0
+        can_hw = has_spatial2d and _spatial_dw_or_pool_can_hw(layer, in1_str, hw_config, in1_p64)
+        if can_hw and (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut) and not has_pointwise:
+            can_hw = False
+        if not can_hw:
+            return False, False, 1.0
+        n_padded   = align_up(layer.out_c, tn)
+        needs_comp = (not out_any_s) and n_padded > layer.out_c and m_rows > 1
+        return True, (not needs_comp), 1.2
 
-        r_out = _resolve_alias_root(alias_parent, layer.output)
-        if r_out not in birth:
-            birth[r_out] = step
-        death[r_out] = max(death.get(r_out, step), step)
+    if layer.op_type in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL):
+        r_in2   = _resolve_alias_root(alias_parent, layer.inputs[1])
+        in2_str = r_in2 in strided_roots
+        in2_p64 = r_in2 in pad64_roots
+        in2_tb  = r_in2 in tile_blocked_roots
+        if in1_tb or in2_tb or out_tb or not has_pointwise:
+            return False, False, 1.0
+        s2_s     = _tensor_root_stride(layer.in_c, tn, in2_str, in2_p64)
+        can_flat = (
+            not layer.broadcast_in2 and
+            not in1_str and not in2_str and not out_str and
+            not in1_p64 and not in2_p64 and not out_p64
+        )
+        row_b      = align_up(layer.out_c, dma_bytes)
+        can_row_hw = (
+            (s1_s % dma_bytes == 0) and
+            (layer.broadcast_in2 or (s2_s % dma_bytes == 0)) and
+            (dst_s % dma_bytes == 0) and
+            row_b <= s1_s and
+            (layer.broadcast_in2 or row_b <= s2_s) and
+            row_b <= dst_s
+        )
+        can_hw = can_row_hw or can_flat
+        return can_hw, can_hw, 1.5
 
-        m_rows            = layer.out_h * layer.out_w
-        dst_stride        = align_up(layer.out_c, tn) if (r_out in strided_roots) else layer.out_c
-        logical_out_bytes = max(tensors[layer.output].nbytes, m_rows * dst_stride)
+    if layer.op_type == OpType.LUT_ACT:
+        if in1_tb or out_tb or not has_pointwise:
+            return False, False, 1.0
+        can_flat = (not in1_str) and (not out_str) and (not in1_p64) and (not out_p64)
+        row_b    = align_up(layer.out_c, dma_bytes)
+        can_row  = (s1_s % dma_bytes == 0) and (dst_s % dma_bytes == 0) and row_b <= s1_s and row_b <= dst_s
+        can_hw   = can_row or can_flat
+        return can_hw, can_hw, 1.0
 
-        if layer.op_type in (OpType.CONV2D, OpType.GEMM):
-            r_in          = _resolve_alias_root(alias_parent, layer.inputs[0])
-            in_is_strided = (r_in in strided_roots)
-            is_w4_lin     = layer.w_dtype in (DType.INT4, DType.UINT4)
-            can_hw_lin    = (not is_w4_lin) or (HWFeature.LOWBIT in hw_config.features)
-            if not can_hw_lin:
-                req_out         = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
-                src_s           = align_up(layer.in_c, tn) if in_is_strided else layer.in_c
-                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
-                root_size[r_in] = max(root_size.get(r_in, 0), in_req)
-            else:
-                use_sp_im2col = _conv_can_use_spatial_im2col(layer, in_is_strided, hw_config)
-                groups        = max(1, int(layer.group)) if layer.op_type == OpType.CONV2D else 1
-                c_in_g        = layer.in_c // groups
-                c_out_g       = layer.out_c // groups
-                if use_sp_im2col:
-                    k_pad = layer.kernel_shape[0] * layer.kernel_shape[1] * align_up(c_in_g, tk)
-                else:
-                    k_logical = (
-                        layer.kernel_shape[0] * layer.kernel_shape[1] * c_in_g
-                        if layer.op_type == OpType.CONV2D else layer.in_c
-                    )
-                    k_pad = align_up(k_logical, tk)
-                m_pad   = align_up(m_rows, tm)
-                n_pad   = groups * align_up(c_out_g, tn)
-                req_out = align_up(m_pad * n_pad, LITEXNN_ALIGN_BYTES)
-
-                needs_im2col = (not use_sp_im2col) and _conv_or_gemm_needs_im2col(layer, in_is_strided, hw_config)
-                if needs_im2col:
-                    max_scratch_bytes = max(max_scratch_bytes, align_up(m_pad * k_pad, LITEXNN_ALIGN_BYTES))
-                elif use_sp_im2col:
-                    src_s           = align_up(layer.in_c, tn) if in_is_strided else layer.in_c
-                    in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
-                    root_size[r_in] = max(root_size.get(r_in, 0), in_req)
-                else:
-                    src_s           = align_up(layer.in_c, tn) if in_is_strided else layer.in_c
-                    in_req          = align_up(m_pad * max(src_s, k_pad), LITEXNN_ALIGN_BYTES)
-                    root_size[r_in] = max(root_size.get(r_in, 0), in_req)
-        elif layer.op_type in (OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
-            r_in = _resolve_alias_root(alias_parent, layer.inputs[0])
-            if _spatial_dw_or_pool_can_hw(layer, r_in in strided_roots, hw_config):
-                m_pad           = align_up(m_rows, tm)
-                n_pad           = align_up(layer.out_c, tn)
-                req_out         = align_up(m_pad * n_pad, LITEXNN_ALIGN_BYTES)
-                src_s           = align_up(layer.in_c, tn) if (r_in in strided_roots) else layer.in_c
-                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
-                root_size[r_in] = max(root_size.get(r_in, 0), in_req)
-            else:
-                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
-        elif layer.op_type == OpType.BATCHED_MATMUL:
-            dma_bytes                                  = hw_config.dma_bus_width // 8
-            r_in1                                      = _resolve_alias_root(alias_parent, layer.inputs[0])
-            r_in2                                      = _resolve_alias_root(alias_parent, layer.inputs[1])
-            batch, m_per, tot_m, b_cols, _, b_tot_rows = _bmm_dims(layer)
-            in1_strided                                = (r_in1 in strided_roots)
-            in2_strided                                = (
-                (r_in2 in strided_roots) or
-                (b_tot_rows == 1 and align_up(b_cols, tn) > b_cols and (align_up(b_cols, tn) % dma_bytes) == 0)
+    if layer.op_type == OpType.CONCAT:
+        if in1_tb or out_tb or not has_pointwise:
+            return False, False, 1.0
+        if layer.concat_axis == 0:
+            can_hw = (
+                ((layer.aux_offset * layer.out_w * dst_s) % dma_bytes == 0) and
+                (
+                    (s1_s == dst_s == layer.in_c and ((layer.in_h * layer.in_w * layer.in_c) % dma_bytes == 0)) or
+                    ((s1_s % dma_bytes == 0) and (dst_s % dma_bytes == 0) and align_up(layer.in_c, dma_bytes) <= dst_s)
+                )
             )
-            s1_s = align_up(layer.in_c, tn) if in1_strided else layer.in_c
-            s2_s = align_up(b_cols, tn)     if in2_strided else b_cols
-            if _bmm_can_hw(layer, in1_strided, in2_strided, hw_config):
-                k_pad            = align_up(layer.in_c, tk)
-                n_pad            = align_up(layer.out_c, tn)
-                b_tail           = k_pad if layer.transpose_b else n_pad
-                in1_req          = align_up(((tot_m - 1) * s1_s + k_pad) if tot_m > 0 else 0, LITEXNN_ALIGN_BYTES)
-                in2_req          = align_up(((b_tot_rows - 1) * s2_s + b_tail) if b_tot_rows > 0 else 0, LITEXNN_ALIGN_BYTES)
-                req_out          = align_up(max(logical_out_bytes, batch * align_up(m_per, tm) * n_pad), LITEXNN_ALIGN_BYTES)
-                root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
-                root_size[r_in2] = max(root_size.get(r_in2, 0), in2_req)
-            else:
-                root_size[r_in1] = max(root_size.get(r_in1, 0), align_up(tot_m * s1_s, LITEXNN_ALIGN_BYTES))
-                root_size[r_in2] = max(root_size.get(r_in2, 0), align_up(b_tot_rows * s2_s, LITEXNN_ALIGN_BYTES))
-                req_out          = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
-        elif layer.op_type == OpType.TRANSPOSE_2D:
-            dma_bytes   = hw_config.dma_bus_width // 8
-            r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
-            in1_strided = (r_in1 in strided_roots)
-            out_strided = (r_out in strided_roots)
-            s1_s        = align_up(layer.in_c, tn) if in1_strided else layer.in_c
-            batch       = max(1, int(layer.batch_count))
-            if _transpose_can_hw(layer, in1_strided, out_strided, hw_config):
-                if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
-                    m_r, n_c = layer.out_c, layer.in_c
-                    hw_out_s = (
-                        dst_stride
-                        if (out_strided and dst_stride >= align_up(m_r, tm) and (dst_stride % dma_bytes) == 0)
-                        else align_up(m_r, tm)
-                    )
-                    in1_req          = align_up((batch * m_r - 1) * s1_s + align_up(n_c, tn), LITEXNN_ALIGN_BYTES)
-                    req_out          = align_up(max(logical_out_bytes, batch * n_c * hw_out_s), LITEXNN_ALIGN_BYTES)
-                    root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
-                else:
-                    d1, d2           = layer.out_w, layer.in_w
-                    row_b            = align_up(layer.in_c, dma_bytes)
-                    in1_req          = align_up((batch * d1 * d2 - 1) * s1_s + row_b, LITEXNN_ALIGN_BYTES)
-                    req_out          = align_up(max(logical_out_bytes, (batch * d2 * d1 - 1) * dst_stride + row_b), LITEXNN_ALIGN_BYTES)
-                    root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
-            else:
-                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
-        elif layer.op_type in (OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX):
-            dma_bytes   = hw_config.dma_bus_width // 8
-            r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
-            in1_strided = (r_in1 in strided_roots)
-            out_strided = (r_out in strided_roots)
-            s1_s        = align_up(layer.in_c, tn) if in1_strided else layer.in_c
-            if _norm_or_softmax_can_hw(layer, in1_strided, out_strided, hw_config):
-                row_b            = align_up(layer.in_c, dma_bytes)
-                hw_out_s         = dst_stride if out_strided else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b)
-                in1_req          = align_up((m_rows - 1) * s1_s + row_b, LITEXNN_ALIGN_BYTES)
-                req_out          = align_up(max(logical_out_bytes, (m_rows - 1) * hw_out_s + row_b), LITEXNN_ALIGN_BYTES)
-                root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
-            else:
-                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        elif layer.concat_axis == 1:
+            can_hw = (
+                layer.in_h <= 65535 and s1_s == layer.in_c and dst_s == layer.out_c and
+                ((layer.aux_offset * dst_s) % dma_bytes == 0) and
+                ((layer.in_w * s1_s) % dma_bytes == 0) and
+                ((layer.out_w * dst_s) % dma_bytes == 0)
+            )
         else:
-            req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+            can_hw = (
+                (layer.aux_offset % dma_bytes == 0) and (s1_s % dma_bytes == 0) and (dst_s % dma_bytes == 0) and
+                (
+                    (layer.in_c % dma_bytes == 0) or
+                    ((out_str or out_p64) and (layer.aux_offset + layer.in_c == layer.out_c) and
+                     (layer.aux_offset + align_up(layer.in_c, dma_bytes) <= dst_s))
+                )
+            )
+        return can_hw, can_hw, 1.0
 
-        root_size[r_out] = max(root_size.get(r_out, 0), req_out)
+    if layer.op_type == OpType.SLICE:
+        if in1_tb or out_tb or not has_pointwise:
+            return False, False, 1.0
+        h0, w0, c0 = layer.slice_starts
+        hs, ws, cs = layer.slice_steps
+        can_hw     = False
+        if (hs, ws, cs) == (1, 1, 1):
+            if c0 == 0 and layer.out_c == layer.in_c and s1_s == dst_s:
+                can_hw = (layer.out_h <= 65535) and ((s1_s % dma_bytes) == 0)
+            elif h0 == 0 and w0 == 0 and layer.out_h == layer.in_h and layer.out_w == layer.in_w:
+                row_b  = align_up(layer.out_c, dma_bytes)
+                can_hw = (
+                    (c0 % dma_bytes == 0) and (s1_s % dma_bytes == 0) and (dst_s % dma_bytes == 0) and
+                    ((layer.out_c % dma_bytes == 0) or ((out_str or out_p64) and (c0 + row_b <= s1_s) and (row_b <= dst_s)))
+                )
+        return can_hw, can_hw, 1.0
 
-    out_root        = _resolve_alias_root(alias_parent, output_name)
-    death[out_root] = num_layers + 1
+    if layer.op_type == OpType.PAD:
+        if in1_tb or out_tb or not has_pointwise:
+            return False, False, 1.0
+        pc0, pc1 = layer.pad_channels
+        can_hw   = (pc0 == 0 and pc1 == 0 and layer.out_h <= 65535 and s1_s == dst_s and (s1_s % dma_bytes == 0))
+        return can_hw, can_hw, 1.0
 
-    active: list[ArenaAllocation]       = []
-    free_blocks: list[tuple[int, int]]  = []
-    arena_top                           = 0
-    root_allocs: dict[str, ArenaAllocation] = {}
+    if layer.op_type == OpType.RESIZE_NEAREST:
+        if in1_tb or out_tb or not has_pointwise:
+            return False, False, 1.0
+        sh, sw = layer.resize_scales
+        can_hw = (
+            1 <= sh <= 15 and 1 <= sw <= 15 and layer.in_h <= 65535 and layer.in_w <= 65535 and
+            s1_s == dst_s and (s1_s % dma_bytes == 0) and s1_s <= (tm * tk)
+        )
+        return can_hw, can_hw, 1.0
+
+    if layer.op_type == OpType.BATCHED_MATMUL:
+        r_in2                                      = _resolve_alias_root(alias_parent, layer.inputs[1])
+        batch, m_per, tot_m, b_cols, _, b_tot_rows = _bmm_dims(layer)
+        in2_str                                    = (
+            (r_in2 in strided_roots) or
+            (b_tot_rows == 1 and align_up(b_cols, tn) > b_cols and (align_up(b_cols, tn) % dma_bytes) == 0)
+        )
+        in2_p64 = r_in2 in pad64_roots
+        if in1_tb or (r_in2 in tile_blocked_roots) or out_tb:
+            return False, False, 1.0
+        can_hw = _bmm_can_hw(layer, in1_str, in2_str, hw_config, in1_p64, in2_p64)
+        if not can_hw:
+            return False, False, 1.0
+        n_padded   = align_up(layer.out_c, tn)
+        needs_comp = (not out_any_s) and n_padded > layer.out_c and tot_m > 1
+        return True, (not needs_comp), float(max(1, n_padded // tn))
+
+    if layer.op_type == OpType.TRANSPOSE_2D:
+        if in1_tb or out_tb:
+            return False, False, 1.0
+        can_hw = _transpose_can_hw(layer, in1_str, out_str, hw_config, in1_p64, out_p64)
+        if not can_hw:
+            return False, False, 1.0
+        if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
+            m_r      = layer.out_c
+            hw_out_s = (
+                dst_s
+                if ((out_str or out_p64) and dst_s >= align_up(m_r, tm) and (dst_s % dma_bytes) == 0)
+                else align_up(m_r, tm)
+            )
+            tot_out    = max(1, int(layer.batch_count)) * layer.in_c
+            needs_comp = (not out_any_s) and hw_out_s > m_r and tot_out > 1
+            return True, (not needs_comp), 1.3
+        return True, True, 1.2
+
+    if layer.op_type in (OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX):
+        if in1_tb or out_tb:
+            return False, False, 1.0
+        can_hw = _norm_or_softmax_can_hw(layer, in1_str, out_str, hw_config, in1_p64, out_p64)
+        if not can_hw:
+            return False, False, 1.0
+        row_b      = align_up(layer.in_c, dma_bytes)
+        hw_out_s   = dst_s if (out_str or out_p64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b)
+        needs_comp = (not out_any_s) and hw_out_s > layer.out_c and m_rows > 1
+        return True, (not needs_comp), 1.3
+
+    return False, False, 1.0
+
+
+def _pack_liveness_pool(
+    roots: list[str],
+    birth: dict[str, int],
+    death: dict[str, int],
+    root_size: dict[str, int],
+    inplace_parent: dict[str, str],
+    base_flag: int = 0,
+    capacity_limit: int | None = None,
+) -> tuple[dict[str, ArenaAllocation], int]:
+    """Pack `roots` into `[0 .. arena_top)` (optionally bounded by `capacity_limit`) with liveness reuse."""
 
     def _coalesce_free(blocks: list[tuple[int, int]]) -> list[tuple[int, int]]:
         if not blocks:
@@ -1141,18 +1357,96 @@ def _plan_static_arena(
                 merged.append((off, sz))
         return merged
 
-    roots_by_birth = sorted(birth.keys(), key=lambda r: (birth[r], -root_size[r]))
-    cur_step       = -1
+    if capacity_limit is not None:
+        # Priority greedy packing for bounded On-Chip Scratchpad (`roots` already ordered by priority).
+        placed: dict[str, ArenaAllocation] = {}
+        raw_intervals: list[tuple[int, int, int, int]] = []  # (off, end, first_step, last_step)
+
+        def _eff_span(r: str) -> tuple[int, int]:
+            b_s, d_s = birth[r], death[r]
+            for child, par in inplace_parent.items():
+                cur = par
+                while cur in inplace_parent:
+                    cur = inplace_parent[cur]
+                if cur == r:
+                    d_s = max(d_s, death[child])
+            return b_s, d_s
+
+        for rname in roots:
+            if rname in inplace_parent:
+                continue
+            req_sz = root_size[rname]
+            if req_sz > capacity_limit:
+                continue
+            b_s, d_s = _eff_span(rname)
+            # Collect overlapping already-placed byte intervals `[off, end)`.
+            overlaps = sorted(
+                (off, end)
+                for off, end, fb, ld in raw_intervals
+                if not (ld < b_s or d_s < fb)
+            )
+            cand_off = 0
+            for ov_off, ov_end in overlaps:
+                if cand_off + req_sz <= ov_off:
+                    break
+                if ov_end > cand_off:
+                    cand_off = ov_end
+            if cand_off + req_sz <= capacity_limit:
+                raw_intervals.append((cand_off, cand_off + req_sz, b_s, d_s))
+                placed[rname] = ArenaAllocation(
+                    name       = rname,
+                    offset     = base_flag | cand_off,
+                    size_bytes = req_sz,
+                    first_step = birth[rname],
+                    last_step  = death[rname],
+                )
+
+        # Propagate in-place residual children whose chain root was placed in the pool.
+        for rname in roots:
+            if rname not in inplace_parent:
+                continue
+            par = rname
+            while par in inplace_parent:
+                par = inplace_parent[par]
+            if par in placed:
+                placed[rname] = ArenaAllocation(
+                    name       = rname,
+                    offset     = placed[par].offset,
+                    size_bytes = root_size[rname],
+                    first_step = birth[rname],
+                    last_step  = death[rname],
+                )
+
+        max_end = max(((a.offset & ~base_flag) + a.size_bytes for a in placed.values()), default=0)
+        return placed, max_end
+
+    # Unbounded DDR Arena liveness packer.
+    eff_death = dict(death)
+    for child, par in inplace_parent.items():
+        if child in roots and par in roots:
+            cur = par
+            while cur in inplace_parent and inplace_parent[cur] in roots:
+                cur = inplace_parent[cur]
+            eff_death[cur] = max(eff_death.get(cur, 0), death[child])
+
+    primary_roots  = [r for r in roots if not (r in inplace_parent and inplace_parent[r] in roots)]
+    roots_by_birth = sorted(primary_roots, key=lambda r: (birth[r], -root_size[r]))
+    active: list[tuple[int, int, int]] = []  # (raw_off, sz, eff_last_step)
+    free_blocks: list[tuple[int, int]] = []
+    arena_top                          = 0
+    allocs: dict[str, ArenaAllocation] = {}
+
+    cur_step = -1
     for rname in roots_by_birth:
         b_step = birth[rname]
         if b_step > cur_step:
             cur_step   = b_step
             still_live = []
-            for alloc in active:
-                if alloc.last_step < cur_step:
-                    free_blocks.append((alloc.offset, alloc.size_bytes))
+            for raw_off, sz, l_step in active:
+                if l_step < cur_step:
+                    free_blocks.append((raw_off, sz))
                 else:
-                    still_live.append(alloc)
+                    still_live.append((raw_off, sz, l_step))
             active      = still_live
             free_blocks = _coalesce_free(free_blocks)
 
@@ -1173,16 +1467,325 @@ def _plan_static_arena(
             alloc_off  = arena_top
             arena_top += req_sz
 
-        alloc = ArenaAllocation(
+        allocs[rname] = ArenaAllocation(
             name       = rname,
-            offset     = alloc_off,
+            offset     = base_flag | alloc_off,
             size_bytes = req_sz,
             first_step = birth[rname],
             last_step  = death[rname],
         )
-        root_allocs[rname] = alloc
-        active.append(alloc)
+        active.append((alloc_off, req_sz, eff_death[rname]))
 
+    for rname in roots:
+        if rname in allocs:
+            continue
+        par = rname
+        while par in inplace_parent and inplace_parent[par] in roots:
+            par = inplace_parent[par]
+        allocs[rname] = ArenaAllocation(
+            name       = rname,
+            offset     = allocs[par].offset,
+            size_bytes = root_size[rname],
+            first_step = birth[rname],
+            last_step  = death[rname],
+        )
+
+    return allocs, arena_top
+
+
+# Static Liveness Arena Allocator ------------------------------------------------------------------
+
+def _plan_static_arena(
+    layers: list[LayerIR],
+    tensors: dict[str, TensorIR],
+    input_name: str,
+    output_name: str,
+    hw_config: HardwareConfig,
+    alias_parent: dict[str, str],
+    strided_roots: set[str],
+    pad64_roots: set[str] | None = None,
+    tile_blocked_roots: set[str] | None = None,
+    reshaped_roots: set[str] | None = None,
+) -> tuple[dict[str, ArenaAllocation], int, int, int, int]:
+    """Compute non-overlapping 64B-aligned static offsets across DDR Arena + On-Chip Scratchpad."""
+    tm, tn, tk = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
+    num_layers = len(layers)
+    p64_roots  = set() if pad64_roots is None        else pad64_roots
+    tb_roots   = set() if tile_blocked_roots is None else tile_blocked_roots
+    rsh_roots  = set() if reshaped_roots is None     else reshaped_roots
+
+    root_size: dict[str, int] = {}
+    birth: dict[str, int]     = {}
+    death: dict[str, int]     = {}
+
+    in_root            = _resolve_alias_root(alias_parent, input_name)
+    out_root           = _resolve_alias_root(alias_parent, output_name)
+    root_size[in_root] = align_up(tensors[input_name].nbytes, LITEXNN_ALIGN_BYTES)
+    birth[in_root]     = 0
+    death[in_root]     = 0
+
+    max_scratch_bytes = 0
+
+    for idx, layer in enumerate(layers):
+        step = idx + 1
+        for inp in layer.inputs:
+            r_in        = _resolve_alias_root(alias_parent, inp)
+            death[r_in] = max(death.get(r_in, step), step)
+
+        r_out = _resolve_alias_root(alias_parent, layer.output)
+        if r_out not in birth:
+            birth[r_out] = step
+        death[r_out] = max(death.get(r_out, step), step)
+
+        m_rows            = layer.out_h * layer.out_w
+        out_is_strided    = r_out in strided_roots
+        out_is_p64        = r_out in p64_roots
+        out_is_tb         = r_out in tb_roots
+        dst_stride        = _tensor_root_stride(layer.out_c, tn, out_is_strided, out_is_p64)
+        logical_out_bytes = max(tensors[layer.output].nbytes, m_rows * dst_stride)
+
+        if layer.op_type in (OpType.CONV2D, OpType.GEMM):
+            r_in          = _resolve_alias_root(alias_parent, layer.inputs[0])
+            in_is_strided = r_in in strided_roots
+            in_is_p64     = r_in in p64_roots
+            in_is_tb      = r_in in tb_roots
+            src_s         = _tensor_root_stride(layer.in_c, tn, in_is_strided, in_is_p64)
+            is_w4_lin     = layer.w_dtype in (DType.INT4, DType.UINT4)
+            can_hw_lin    = (not is_w4_lin) or (HWFeature.LOWBIT in hw_config.features)
+            if not can_hw_lin:
+                req_out         = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+            else:
+                use_sp_im2col = _conv_can_use_spatial_im2col(layer, in_is_strided, hw_config, in_is_p64, in_is_tb)
+                groups        = max(1, int(layer.group)) if layer.op_type == OpType.CONV2D else 1
+                c_in_g        = layer.in_c // groups
+                c_out_g       = layer.out_c // groups
+                if use_sp_im2col:
+                    k_pad = layer.kernel_shape[0] * layer.kernel_shape[1] * align_up(c_in_g, tk)
+                else:
+                    k_logical = (
+                        layer.kernel_shape[0] * layer.kernel_shape[1] * c_in_g
+                        if layer.op_type == OpType.CONV2D else layer.in_c
+                    )
+                    k_pad = align_up(k_logical, tk)
+                m_pad = align_up(m_rows, tm)
+                n_pad = groups * align_up(c_out_g, tn)
+                if out_is_tb:
+                    req_out = align_up(m_pad * n_pad, LITEXNN_ALIGN_BYTES)
+                elif out_is_p64:
+                    hw_out_span = ((m_pad - 1) * dst_stride + n_pad) if m_pad > 0 else 0
+                    req_out     = align_up(max(logical_out_bytes, hw_out_span), LITEXNN_ALIGN_BYTES)
+                else:
+                    req_out = align_up(max(logical_out_bytes, m_pad * n_pad), LITEXNN_ALIGN_BYTES)
+
+                needs_im2col = (not use_sp_im2col) and _conv_or_gemm_needs_im2col(
+                    layer, in_is_strided, hw_config, in_is_p64, in_is_tb
+                )
+                if needs_im2col:
+                    max_scratch_bytes = max(max_scratch_bytes, align_up(m_pad * k_pad, LITEXNN_ALIGN_BYTES))
+                    in_req            = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                    root_size[r_in]   = max(root_size.get(r_in, 0), in_req)
+                elif use_sp_im2col:
+                    in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                    root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+                elif in_is_tb:
+                    in_req          = align_up(m_pad * k_pad, LITEXNN_ALIGN_BYTES)
+                    root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+                else:
+                    in_span         = ((m_pad - 1) * max(src_s, k_pad) + k_pad) if m_pad > 0 else 0
+                    in_req          = align_up(max(m_rows * src_s, in_span), LITEXNN_ALIGN_BYTES)
+                    root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+        elif layer.op_type in (OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
+            r_in      = _resolve_alias_root(alias_parent, layer.inputs[0])
+            in_is_str = r_in in strided_roots
+            in_is_p64 = r_in in p64_roots
+            if _spatial_dw_or_pool_can_hw(layer, in_is_str, hw_config, in_is_p64):
+                m_pad           = align_up(m_rows, tm)
+                n_pad           = align_up(layer.out_c, tn)
+                out_s           = dst_stride if out_is_p64 else n_pad
+                hw_span         = ((m_pad - 1) * out_s + n_pad) if m_pad > 0 else 0
+                req_out         = align_up(max(logical_out_bytes, hw_span), LITEXNN_ALIGN_BYTES)
+                src_s           = _tensor_root_stride(layer.in_c, tn, in_is_str, in_is_p64)
+                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                root_size[r_in] = max(root_size.get(r_in, 0), in_req)
+            else:
+                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        elif layer.op_type == OpType.BATCHED_MATMUL:
+            dma_bytes                                  = hw_config.dma_bus_width // 8
+            r_in1                                      = _resolve_alias_root(alias_parent, layer.inputs[0])
+            r_in2                                      = _resolve_alias_root(alias_parent, layer.inputs[1])
+            batch, m_per, tot_m, b_cols, _, b_tot_rows = _bmm_dims(layer)
+            in1_strided                                = r_in1 in strided_roots
+            in1_p64                                    = r_in1 in p64_roots
+            in2_strided                                = (
+                (r_in2 in strided_roots) or
+                (b_tot_rows == 1 and align_up(b_cols, tn) > b_cols and (align_up(b_cols, tn) % dma_bytes) == 0)
+            )
+            in2_p64 = r_in2 in p64_roots
+            s1_s    = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_p64)
+            s2_s    = _tensor_root_stride(b_cols, tn, in2_strided, in2_p64)
+            if _bmm_can_hw(layer, in1_strided, in2_strided, hw_config, in1_p64, in2_p64):
+                k_pad            = align_up(layer.in_c, tk)
+                n_pad            = align_up(layer.out_c, tn)
+                b_tail           = k_pad if layer.transpose_b else n_pad
+                out_s            = dst_stride if out_is_p64 else n_pad
+                in1_req          = align_up(((tot_m - 1) * s1_s + k_pad) if tot_m > 0 else 0, LITEXNN_ALIGN_BYTES)
+                in2_req          = align_up(((b_tot_rows - 1) * s2_s + b_tail) if b_tot_rows > 0 else 0, LITEXNN_ALIGN_BYTES)
+                req_out          = align_up(max(logical_out_bytes, batch * align_up(m_per, tm) * out_s), LITEXNN_ALIGN_BYTES)
+                root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
+                root_size[r_in2] = max(root_size.get(r_in2, 0), in2_req)
+            else:
+                root_size[r_in1] = max(root_size.get(r_in1, 0), align_up(tot_m * s1_s, LITEXNN_ALIGN_BYTES))
+                root_size[r_in2] = max(root_size.get(r_in2, 0), align_up(b_tot_rows * s2_s, LITEXNN_ALIGN_BYTES))
+                req_out          = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        elif layer.op_type == OpType.TRANSPOSE_2D:
+            dma_bytes   = hw_config.dma_bus_width // 8
+            r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
+            in1_strided = r_in1 in strided_roots
+            in1_p64     = r_in1 in p64_roots
+            s1_s        = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_p64)
+            batch       = max(1, int(layer.batch_count))
+            if _transpose_can_hw(layer, in1_strided, out_is_strided, hw_config, in1_p64, out_is_p64):
+                if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
+                    m_r, n_c = layer.out_c, layer.in_c
+                    hw_out_s = (
+                        dst_stride
+                        if ((out_is_strided or out_is_p64) and dst_stride >= align_up(m_r, tm) and (dst_stride % dma_bytes) == 0)
+                        else align_up(m_r, tm)
+                    )
+                    in1_req          = align_up((batch * m_r - 1) * s1_s + align_up(n_c, tn), LITEXNN_ALIGN_BYTES)
+                    req_out          = align_up(max(logical_out_bytes, batch * n_c * hw_out_s), LITEXNN_ALIGN_BYTES)
+                    root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
+                else:
+                    d1, d2           = layer.out_w, layer.in_w
+                    row_b            = align_up(layer.in_c, dma_bytes)
+                    in1_req          = align_up((batch * d1 * d2 - 1) * s1_s + row_b, LITEXNN_ALIGN_BYTES)
+                    req_out          = align_up(max(logical_out_bytes, (batch * d2 * d1 - 1) * dst_stride + row_b), LITEXNN_ALIGN_BYTES)
+                    root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
+            else:
+                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        elif layer.op_type in (OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX):
+            dma_bytes   = hw_config.dma_bus_width // 8
+            r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
+            in1_strided = r_in1 in strided_roots
+            in1_p64     = r_in1 in p64_roots
+            s1_s        = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_p64)
+            if _norm_or_softmax_can_hw(layer, in1_strided, out_is_strided, hw_config, in1_p64, out_is_p64):
+                row_b            = align_up(layer.in_c, dma_bytes)
+                hw_out_s         = dst_stride if (out_is_strided or out_is_p64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b)
+                in1_req          = align_up((m_rows - 1) * s1_s + row_b, LITEXNN_ALIGN_BYTES)
+                req_out          = align_up(max(logical_out_bytes, (m_rows - 1) * hw_out_s + row_b), LITEXNN_ALIGN_BYTES)
+                root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
+            else:
+                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        else:
+            req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+
+        root_size[r_out] = max(root_size.get(r_out, 0), req_out)
+
+    death[out_root] = num_layers + 1
+
+    # Analyze pure-HW eligibility, traffic score, and safe in-place residual `ElemwiseAdd` reuse.
+    root_pure_hw: dict[str, bool]   = {r: (r not in (in_root, out_root)) for r in birth}
+    root_traffic: dict[str, float]  = {r: 0.0 for r in birth}
+    inplace_cand: dict[str, str]    = {}
+    prod_count: dict[str, int]      = {}
+
+    for ly in layers:
+        if ly.op_type == OpType.FLATTEN_RESHAPE:
+            continue
+        r_o = _resolve_alias_root(alias_parent, ly.output)
+        prod_count[r_o] = prod_count.get(r_o, 0) + 1
+
+    for idx, ly in enumerate(layers):
+        step = idx + 1
+        in_ok, out_ok, weight = _classify_layer_hw_io(
+            ly, alias_parent, strided_roots, p64_roots, tb_roots, hw_config
+        )
+        r_o = _resolve_alias_root(alias_parent, ly.output)
+        if not out_ok:
+            root_pure_hw[r_o] = False
+        root_traffic[r_o] = root_traffic.get(r_o, 0.0) + float(root_size.get(r_o, 64)) * weight
+
+        for inp in ly.inputs:
+            r_i = _resolve_alias_root(alias_parent, inp)
+            if not in_ok:
+                root_pure_hw[r_i] = False
+            root_traffic[r_i] = root_traffic.get(r_i, 0.0) + float(root_size.get(r_i, 64)) * weight
+
+        # In-place residual `ElemwiseAdd` streamlining: overwrite dying main branch `r_in1` in place!
+        if (
+            ly.op_type == OpType.ELEMWISE_ADD and
+            not ly.broadcast_in2 and
+            in_ok and out_ok and
+            prod_count.get(r_o, 0) == 1
+        ):
+            r_in1 = _resolve_alias_root(alias_parent, ly.inputs[0])
+            r_in2 = _resolve_alias_root(alias_parent, ly.inputs[1])
+            s1_st = _tensor_root_stride(ly.in_c, tn, r_in1 in strided_roots, r_in1 in p64_roots)
+            ds_st = _tensor_root_stride(ly.out_c, tn, r_o in strided_roots, r_o in p64_roots)
+            if (
+                r_in1 not in (in_root, out_root, r_in2, r_o) and
+                r_o not in (in_root, out_root) and
+                r_in1 not in rsh_roots and r_o not in rsh_roots and
+                r_in1 not in tb_roots and r_o not in tb_roots and
+                birth.get(r_o) == step and
+                death.get(r_in1) == step and
+                s1_st == ds_st and
+                root_size.get(r_in1) == root_size.get(r_o)
+            ):
+                inplace_cand[r_o] = r_in1
+
+    onchip_cap                        = int(hw_config.onchip_arena_bytes)
+    onchip_allocs: dict[str, ArenaAllocation] = {}
+    onchip_bytes_used                 = 0
+
+    if onchip_cap > 0:
+        eligible = [
+            r for r in birth
+            if root_pure_hw.get(r, False) and root_size[r] <= onchip_cap
+        ]
+        # Keep in-place child paired with its parent only when both are pure-HW eligible.
+        onchip_inplace = {
+            ch: par for ch, par in inplace_cand.items()
+            if ch in eligible and par in eligible
+        }
+        eligible_sorted = sorted(
+            eligible,
+            key=lambda r: (
+                -root_traffic.get(r, 0.0) / float(max(64, root_size[r])),
+                birth[r],
+                r,
+            ),
+        )
+        onchip_allocs, raw_onchip_end = _pack_liveness_pool(
+            eligible_sorted,
+            birth          = birth,
+            death          = death,
+            root_size      = root_size,
+            inplace_parent = onchip_inplace,
+            base_flag      = LITEXNN_ONCHIP_DMA_FLAG,
+            capacity_limit = onchip_cap,
+        )
+        onchip_bytes_used = align_up(raw_onchip_end, LITEXNN_ALIGN_BYTES)
+
+    ddr_roots = [r for r in birth if r not in onchip_allocs]
+    ddr_inplace = {
+        ch: par for ch, par in inplace_cand.items()
+        if ch in ddr_roots and par in ddr_roots
+    }
+    ddr_allocs, arena_top = _pack_liveness_pool(
+        ddr_roots,
+        birth          = birth,
+        death          = death,
+        root_size      = root_size,
+        inplace_parent = ddr_inplace,
+        base_flag      = 0,
+        capacity_limit = None,
+    )
+
+    root_allocs = {**ddr_allocs, **onchip_allocs}
     all_allocs: dict[str, ArenaAllocation] = {}
     for tname in tensors:
         r = _resolve_alias_root(alias_parent, tname)
@@ -1197,5 +1800,5 @@ def _plan_static_arena(
             )
 
     scratch_offset    = arena_top if max_scratch_bytes > 0 else 0
-    total_arena_bytes = align_up(arena_top + max_scratch_bytes, LITEXNN_ALIGN_BYTES)
-    return all_allocs, total_arena_bytes, scratch_offset, max_scratch_bytes
+    total_arena_bytes = align_up(max(LITEXNN_ALIGN_BYTES, arena_top + max_scratch_bytes), LITEXNN_ALIGN_BYTES)
+    return all_allocs, total_arena_bytes, scratch_offset, max_scratch_bytes, onchip_bytes_used

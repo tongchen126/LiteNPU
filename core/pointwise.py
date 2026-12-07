@@ -188,18 +188,23 @@ class PointwiseEngine(LiteXModule):
             ),
         ]
 
-        # Latched job parameters (captured on `start_op` to cut CSR fanout into arithmetic/DSPs).
-        is_add_lat    = Signal(reset_less=True)
-        bcast_lat     = Signal(reset_less=True)
-        in1_u8_lat    = Signal(reset_less=True)
-        in2_u8_lat    = Signal(reset_less=True)
-        pw_rows_r     = Signal(16,             reset_less=True)
-        eff_rows_r    = Signal(16,             reset_less=True)
-        eff_rbytes_r  = Signal(32,             reset_less=True)
-        row_words_r   = Signal(32 - dma_shift, reset_less=True)
-        bcast_fits_r  = Signal(reset_less=True)
-        zp1_s9_r      = Signal((9, True),      reset_less=True)
-        zp2_s9_r      = Signal((9, True),      reset_less=True)
+        # Latched job parameters (captured on `start_op` to cut CSR fanout; `eff_rbytes_r`
+        # multiplies registered `pw_rows_r * row_bytes_r` one cycle later on `prep_rbytes_en`).
+        is_add_lat     = Signal(reset_less=True)
+        is_lut_lat     = Signal(reset_less=True)
+        bcast_lat      = Signal(reset_less=True)
+        contig_lat     = Signal(reset_less=True)
+        in1_u8_lat     = Signal(reset_less=True)
+        in2_u8_lat     = Signal(reset_less=True)
+        pw_rows_r      = Signal(16,             reset_less=True)
+        row_bytes_r    = Signal(32,             reset_less=True)
+        eff_rows_r     = Signal(16,             reset_less=True)
+        eff_rbytes_r   = Signal(32,             reset_less=True)
+        row_words_r    = Signal(32 - dma_shift, reset_less=True)
+        bcast_fits_r   = Signal(reset_less=True)
+        zp1_s9_r       = Signal((9, True),      reset_less=True)
+        zp2_s9_r       = Signal((9, True),      reset_less=True)
+        prep_rbytes_en = Signal()
 
         zp1_raw = Signal(8)
         zp2_raw = Signal(8)
@@ -215,19 +220,29 @@ class PointwiseEngine(LiteXModule):
             zp1_s9.eq(Cat(zp1_s8, zp1_s8[7])),
             zp2_s9.eq(Cat(zp2_s8, zp2_s8[7])),
         ]
-        self.sync += If(self.start_op,
-            is_add_lat.eq(is_add_op),
-            bcast_lat.eq(self.broadcast_in2),
-            in1_u8_lat.eq(self.in_is_u8),
-            in2_u8_lat.eq(self.w_is_u8),
-            pw_rows_r.eq(pw_rows),
-            eff_rows_r.eq(Mux(contig_2d, Constant(1, 16), pw_rows)),
-            eff_rbytes_r.eq(Mux(contig_2d, pw_rows * self.row_bytes, self.row_bytes)),
-            row_words_r.eq(self.row_bytes[dma_shift:32]),
-            bcast_fits_r.eq(self.broadcast_in2 & (self.row_bytes <= chunk_max_bytes)),
-            zp1_s9_r.eq(zp1_s9),
-            zp2_s9_r.eq(zp2_s9),
-        )
+        self.sync += [
+            If(self.soft_reset | self.abort,
+                prep_rbytes_en.eq(0),
+            ).Elif(self.start_op,
+                is_add_lat.eq(is_add_op),
+                is_lut_lat.eq(is_lut_op),
+                bcast_lat.eq(self.broadcast_in2),
+                contig_lat.eq(contig_2d),
+                in1_u8_lat.eq(self.in_is_u8),
+                in2_u8_lat.eq(self.w_is_u8),
+                pw_rows_r.eq(pw_rows),
+                row_bytes_r.eq(self.row_bytes),
+                eff_rows_r.eq(Mux(contig_2d, Constant(1, 16), pw_rows)),
+                row_words_r.eq(self.row_bytes[dma_shift:32]),
+                bcast_fits_r.eq(self.broadcast_in2 & (self.row_bytes <= chunk_max_bytes)),
+                zp1_s9_r.eq(zp1_s9),
+                zp2_s9_r.eq(zp2_s9),
+                prep_rbytes_en.eq(1),
+            ).Elif(prep_rbytes_en,
+                prep_rbytes_en.eq(0),
+                eff_rbytes_r.eq(Mux(contig_lat, pw_rows_r * row_bytes_r, row_bytes_r)),
+            ),
+        ]
 
         # Inter-FSM Ping-Pong Slot Handshake (`slot_rdy[0]` / `slot_rdy[1]`).
         pw_ld_active_r  = Signal()
@@ -530,7 +545,21 @@ class PointwiseEngine(LiteXModule):
                 NextValue(src2_cmd_pref,   0),
             ),
             If(self.ld_kick,
-                If(is_lut_op,
+                If(self.start_op | prep_rbytes_en,
+                    NextState("PW_PREP"),
+                ).Elif(is_lut_lat,
+                    NextState("STREAM_ISSUE_RD"),
+                ).Else(
+                    NextState("PW_CHECK_CHUNK"),
+                ),
+            ),
+        )
+
+        ld_fsm.act("PW_PREP",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(~prep_rbytes_en,
+                If(is_lut_lat,
                     NextState("STREAM_ISSUE_RD"),
                 ).Else(
                     NextState("PW_CHECK_CHUNK"),
@@ -541,8 +570,8 @@ class PointwiseEngine(LiteXModule):
         ld_fsm.act("STREAM_ISSUE_RD",
             *act_issue_dma_cmd(
                 self.rd_cmd,
-                base       = self.in_base,
-                row_bytes  = self.row_bytes,
+                base       = ld_pw_in1_base,
+                row_bytes  = row_bytes_r,
                 num_rows   = pw_rows_r,
                 row_stride = self.in_row_stride,
                 dma_err    = self.dma_err,
@@ -740,7 +769,7 @@ class PointwiseEngine(LiteXModule):
             *act_issue_dma_cmd(
                 self.wr_cmd,
                 base       = self.out_base,
-                row_bytes  = self.row_bytes,
+                row_bytes  = row_bytes_r,
                 num_rows   = pw_rows_r,
                 row_stride = self.out_row_stride,
                 dma_err    = self.dma_err,

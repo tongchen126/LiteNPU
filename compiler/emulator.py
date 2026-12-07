@@ -10,7 +10,10 @@ import numpy as np
 
 from litexnn.common import (
     LITEXNN_ALIGN_BYTES,
+    LITEXNN_ONCHIP_DMA_FLAG,
+    LITEXNN_ONCHIP_OFFSET_MASK,
     LOWBIT_GROUP_SIZES,
+    R0_PAD64_IN2,
     SUBFLAG_AXIS_H,
     SUBFLAG_AXIS_W,
     SUBFLAG_DECONV_INTERLEAVE,
@@ -29,6 +32,7 @@ from litexnn.common import (
     OpType,
     PackageHeader,
     align_up,
+    anti_conflict_row_stride,
     eval_layernorm_rows_from_params,
     eval_rmsnorm_rows_from_params,
     eval_softmax_rows_from_params,
@@ -67,10 +71,53 @@ def _np_dt(dt_code: int) -> np.dtype:
     return np.dtype(np.uint8 if (dt_code & 0xFF) == int(DType.UINT8) else np.int8)
 
 
+class _DualArena:
+    """Pairs simulated DDR Arena (`ddr`) with On-Chip Block-RAM Scratchpad (`onchip`)."""
+
+    def __init__(self, ddr_bytes: int, onchip_bytes: int = 0):
+        self.ddr    = bytearray(max(64, int(ddr_bytes)))
+        self.onchip = bytearray(int(onchip_bytes)) if int(onchip_bytes) > 0 else bytearray()
+
+    def __bytes__(self) -> bytes:
+        return bytes(self.ddr)
+
+    def __len__(self) -> int:
+        return len(self.ddr)
+
+
+def _resolve_mem(arena: bytearray | _DualArena, offset: int) -> tuple[bytearray, int]:
+    off = int(offset)
+    if off & LITEXNN_ONCHIP_DMA_FLAG:
+        raw_off = off & LITEXNN_ONCHIP_OFFSET_MASK
+        if isinstance(arena, _DualArena):
+            if len(arena.onchip) == 0:
+                raise ValueError(f"On-chip arena offset 0x{off:08x} accessed when onchip_arena_bytes == 0.")
+            return arena.onchip, raw_off
+        return arena, raw_off
+    if isinstance(arena, _DualArena):
+        return arena.ddr, off
+    return arena, off
+
+
+def _write_blob(arena: bytearray | _DualArena, offset: int, data: bytes) -> None:
+    buf, off = _resolve_mem(arena, offset)
+    if off + len(data) > len(buf):
+        raise ValueError(f"Arena write out of bounds: off=0x{off:x}, len={len(data)}, cap={len(buf)}.")
+    buf[off : off + len(data)] = data
+
+
+def _read_blob(arena: bytearray | _DualArena, offset: int, nbytes: int) -> bytes:
+    buf, off = _resolve_mem(arena, offset)
+    if off + nbytes > len(buf):
+        raise ValueError(f"Arena read out of bounds: off=0x{off:x}, len={nbytes}, cap={len(buf)}.")
+    return bytes(buf[off : off + nbytes])
+
+
 def _src1_stride(layer: LayerDesc, tile_n: int) -> int:
-    if layer.flags & int(LayerFlags.STRIDED_IN):
-        return align_up(int(layer.in_c), tile_n)
-    return int(layer.in_c)
+    base = align_up(int(layer.in_c), tile_n) if (layer.flags & int(LayerFlags.STRIDED_IN)) else int(layer.in_c)
+    if layer.flags & int(LayerFlags.PAD64_IN):
+        return anti_conflict_row_stride(base)
+    return base
 
 
 def _src2_stride(layer: LayerDesc, tile_n: int) -> int:
@@ -78,19 +125,23 @@ def _src2_stride(layer: LayerDesc, tile_n: int) -> int:
         cols = int(layer.in_c) if (layer.flags & int(LayerFlags.TRANSPOSE_B)) else int(layer.out_c)
     else:
         cols = int(layer.in_c)
-    if layer.reserved5 & SUBFLAG_STRIDED_IN2:
-        return align_up(cols, tile_n)
-    return cols
+    base = align_up(cols, tile_n) if (layer.reserved5 & SUBFLAG_STRIDED_IN2) else cols
+    if layer.op_type in (int(OpType.ELEMWISE_ADD), int(OpType.ELEMWISE_MUL), int(OpType.BATCHED_MATMUL)) and (
+        layer.reserved0 & R0_PAD64_IN2
+    ):
+        return anti_conflict_row_stride(base)
+    return base
 
 
 def _dst_stride(layer: LayerDesc, tile_n: int) -> int:
-    if layer.flags & int(LayerFlags.STRIDED_OUT):
-        return align_up(int(layer.out_c), tile_n)
-    return int(layer.out_c)
+    base = align_up(int(layer.out_c), tile_n) if (layer.flags & int(LayerFlags.STRIDED_OUT)) else int(layer.out_c)
+    if layer.flags & int(LayerFlags.PAD64_OUT):
+        return anti_conflict_row_stride(base)
+    return base
 
 
 def _read_rows_2d(
-    arena: bytearray,
+    arena: bytearray | _DualArena,
     offset: int,
     num_rows: int,
     logical_cols: int,
@@ -99,8 +150,9 @@ def _read_rows_2d(
 ) -> np.ndarray:
     if num_rows == 0 or logical_cols == 0:
         return np.empty((num_rows, logical_cols), dtype=np_dt)
+    buf, base_off = _resolve_mem(arena, offset)
     span = (num_rows - 1) * row_stride + logical_cols
-    raw = np.frombuffer(arena, dtype=np_dt, count=span, offset=offset)
+    raw = np.frombuffer(buf, dtype=np_dt, count=span, offset=base_off)
     if row_stride == logical_cols:
         return raw.reshape(num_rows, logical_cols).copy()
     out = np.empty((num_rows, logical_cols), dtype=np_dt)
@@ -110,19 +162,71 @@ def _read_rows_2d(
 
 
 def _write_rows_2d(
-    arena: bytearray,
+    arena: bytearray | _DualArena,
     offset: int,
     mat_2d: np.ndarray,
     row_stride: int,
 ) -> None:
     num_rows, cols = mat_2d.shape
     raw_bytes = mat_2d.view(np.uint8)
+    buf, base_off = _resolve_mem(arena, offset)
     if row_stride == cols:
-        arena[offset:offset + num_rows * cols] = raw_bytes.tobytes()
+        buf[base_off:base_off + num_rows * cols] = raw_bytes.tobytes()
         return
     for r in range(num_rows):
-        roff = offset + r * row_stride
-        arena[roff:roff + cols] = raw_bytes[r].tobytes()
+        roff = base_off + r * row_stride
+        buf[roff:roff + cols] = raw_bytes[r].tobytes()
+
+
+def _read_gemm_act_tile(
+    arena: bytearray | _DualArena,
+    act_base: int,
+    act_stride: int,
+    mt: int,
+    eff_m: int,
+    k_padded: int,
+    tile_m: int,
+    tile_k: int,
+    tile_blocked: bool,
+) -> np.ndarray:
+    """Read `[tile_m, k_padded]` activation rows in either row-major or `[M/TM, K/TK, TM, TK]` layout."""
+    buf, base_off = _resolve_mem(arena, act_base)
+    act_rows = np.zeros((tile_m, k_padded), dtype=np.int8)
+    if tile_blocked:
+        k_tiles   = k_padded // tile_k
+        tile_step = tile_m * tile_k
+        mt_base   = base_off + mt * k_tiles * tile_step
+        for kt in range(k_tiles):
+            k_off = mt_base + kt * tile_step
+            blk   = np.frombuffer(buf, dtype=np.int8, count=eff_m * tile_k, offset=k_off).reshape(eff_m, tile_k)
+            act_rows[:eff_m, kt * tile_k : (kt + 1) * tile_k] = blk
+    else:
+        for r in range(eff_m):
+            roff = base_off + (mt * tile_m + r) * act_stride
+            act_rows[r] = np.frombuffer(buf, dtype=np.int8, count=k_padded, offset=roff)
+    return act_rows
+
+
+def _read_tile_blocked_2d(
+    arena: bytearray | _DualArena,
+    offset: int,
+    num_rows: int,
+    logical_cols: int,
+    tile_m: int,
+    tile_k: int,
+    np_dt: np.dtype,
+) -> np.ndarray:
+    """Read logical `[num_rows, logical_cols]` from a `[ceil(M/TM), ceil(K/TK), TM, TK]` buffer."""
+    if num_rows == 0 or logical_cols == 0:
+        return np.empty((num_rows, logical_cols), dtype=np_dt)
+    k_padded = align_up(logical_cols, tile_k)
+    m_tiles  = align_up(num_rows, tile_m) // tile_m
+    out      = np.empty((num_rows, k_padded), dtype=np.int8)
+    for mt in range(m_tiles):
+        eff_m = min(tile_m, num_rows - mt * tile_m)
+        tile  = _read_gemm_act_tile(arena, offset, k_padded, mt, eff_m, k_padded, tile_m, tile_k, tile_blocked=True)
+        out[mt * tile_m : mt * tile_m + eff_m] = tile[:eff_m]
+    return out[:, :logical_cols].view(np_dt).copy()
 
 
 def _extract_spatial_im2col_tile(
@@ -150,6 +254,7 @@ def _extract_spatial_im2col_tile(
     c_blks = c_k_pad // tile_k
     out_w = max(1, int(layer.out_w))
 
+    buf, act_base_off = _resolve_mem(arena, act_base)
     act_u8 = np.zeros((tile_m, k_padded), dtype=np.uint8)
     zp_b = np.uint8(layer.in_zp & 0xFF)
 
@@ -166,11 +271,11 @@ def _extract_spatial_im2col_tile(
                 if ih < 0 or ih >= layer.in_h or iw < 0 or iw >= layer.in_w:
                     act_u8[r, col0:col0 + c_k_pad] = zp_b
                 else:
-                    pix_off = act_base + (ih * layer.in_w + iw) * act_stride
+                    pix_off = act_base_off + (ih * layer.in_w + iw) * act_stride
                     for b in range(c_blks):
                         boff = pix_off + b * tile_k
                         act_u8[r, col0 + b * tile_k:col0 + (b + 1) * tile_k] = np.frombuffer(
-                            arena, dtype=np.uint8, count=tile_k, offset=boff
+                            buf, dtype=np.uint8, count=tile_k, offset=boff
                         )
     return act_u8.view(np.int8)
 
@@ -233,7 +338,7 @@ def materialize_hw_input_buffer(
     else:
         scratch[:m_logical, :layer.in_c] = x_2d.view(np.uint8)
 
-    arena[layer.in2_arena_off:layer.in2_arena_off + dst_bytes] = scratch.tobytes()
+    _write_blob(arena, layer.in2_arena_off, scratch.tobytes())
 
 
 # Single-Tile Hardware Datapath Emulation ----------------------------------------------------------
@@ -419,6 +524,7 @@ class GoldenTileEmulator:
         self.max_k_chunk = max(0, int(max_k_chunk))
         self.last_hw_cycles: int = 0
         self.layer_hw_cycles: list[int] = []
+        self.last_onchip_arena: bytearray = bytearray()
 
         if hw_config is not None:
             req = int(self.header.flags) & 0xFFFF
@@ -427,6 +533,11 @@ class GoldenTileEmulator:
                     f"Package requires HWFeature {HWFeature.format_expr(req)!r} "
                     f"(0x{req:04x}), missing in target {hw_config.features_expr!r} "
                     f"(0x{hw_config.feature_mask:04x})."
+                )
+            if self.header.required_onchip_bytes > hw_config.onchip_arena_bytes:
+                raise ValueError(
+                    f"Package requires {self.header.required_onchip_kb} KiB on-chip scratchpad, "
+                    f"exceeding target {hw_config.onchip_arena_kb} KiB."
                 )
             for idx_l, ly in enumerate(self.layers):
                 if not (ly.flags & int(LayerFlags.HW_ACCELERATED)):
@@ -503,8 +614,13 @@ class GoldenTileEmulator:
                 f"Input byte length mismatch: expected {self.header.input_bytes}, got {in_raw.nbytes}."
             )
 
-        arena = bytearray(self.header.arena_bytes)
-        arena[self.header.input_offset:self.header.input_offset + self.header.input_bytes] = in_raw.tobytes()
+        eff_onchip_bytes = (
+            self.hw_config.onchip_arena_bytes
+            if self.hw_config is not None
+            else max(self.header.required_onchip_bytes, 0)
+        )
+        dual_arena = _DualArena(self.header.arena_bytes, eff_onchip_bytes)
+        _write_blob(dual_arena, self.header.input_offset, in_raw.tobytes())
 
         prev_k_chunk = self.max_k_chunk
         if max_k_chunk is not None:
@@ -514,14 +630,15 @@ class GoldenTileEmulator:
             self.layer_hw_cycles = []
             for layer in self.layers:
                 cyc_before = self.last_hw_cycles
-                self._execute_layer(arena, layer)
+                self._execute_layer(dual_arena, layer)
                 self.layer_hw_cycles.append(self.last_hw_cycles - cyc_before)
         finally:
             self.max_k_chunk = prev_k_chunk
 
+        self.last_onchip_arena = dual_arena.onchip
         out_np_dt = _np_dt(self.header.output_dtype)
         out_buf = np.frombuffer(
-            arena,
+            dual_arena.ddr,
             dtype=out_np_dt,
             count=self.header.output_bytes,
             offset=self.header.output_offset,
@@ -533,7 +650,7 @@ class GoldenTileEmulator:
             out_shaped = out_buf
 
         if return_arena:
-            return out_shaped, arena
+            return out_shaped, dual_arena.ddr
         return out_shaped
 
     def _execute_layer(self, arena: bytearray, layer: LayerDesc) -> None:
@@ -578,12 +695,10 @@ class GoldenTileEmulator:
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_bytes, LITEXNN_ALIGN_BYTES)
                 lut_slice = self.epilogue_mv[lut_off:lut_off + 256]
 
-            out_mat = np.frombuffer(
-                arena,
-                dtype=np.int8,
-                count=layer.m_padded * layer.n_padded,
-                offset=layer.out_arena_off,
-            ).reshape(layer.m_padded, layer.n_padded)
+            out_mat = np.zeros((layer.m_padded, layer.n_padded), dtype=np.int8)
+            in_tile_blocked  = (LayerFlags.TILE_BLOCKED_IN in flags) and (LayerFlags.IM2COL_NEEDED not in flags) and (LayerFlags.SPATIAL_IM2COL not in flags)
+            out_tile_blocked = (LayerFlags.TILE_BLOCKED_OUT in flags)
+            out_pad64        = (LayerFlags.PAD64_OUT in flags)
 
             n_groups_lanes = (tn + eff_cfg.lanes_n - 1) // max(1, eff_cfg.lanes_n)
             k_steps = k_padded // sk
@@ -643,10 +758,10 @@ class GoldenTileEmulator:
                                 arena, layer, act_base, act_stride, mt, tm, tk
                             )
                         else:
-                            act_rows = np.zeros((tm, k_padded), dtype=np.int8)
-                            for r in range(eff_m):
-                                roff = act_base + (mt * tm + r) * act_stride
-                                act_rows[r] = np.frombuffer(arena, dtype=np.int8, count=k_padded, offset=roff)
+                            act_rows = _read_gemm_act_tile(
+                                arena, act_base, act_stride, mt, eff_m, k_padded, tm, tk,
+                                tile_blocked=in_tile_blocked,
+                            )
 
                         if self.max_k_chunk > 0 and (LayerFlags.SPATIAL_IM2COL not in flags):
                             k_unit = max(tk, group_size)
@@ -714,6 +829,9 @@ class GoldenTileEmulator:
                             )
                         col0 = g * n_pad_g + nt * tn
                         out_mat[mt * tm:mt * tm + eff_m, col0:col0 + tn] = out_tile[:eff_m]
+                        if out_tile_blocked:
+                            tb_off = layer.out_arena_off + (mt * (layer.n_padded // tn) + (g * n_tiles_g + nt)) * (tm * tn)
+                            _write_blob(arena, tb_off, np.ascontiguousarray(out_tile[:eff_m]).tobytes())
                         tile_cyc = (
                             ((k_steps // 2) * eff_m * n_groups_lanes)
                             if double_k
@@ -721,16 +839,22 @@ class GoldenTileEmulator:
                         )
                         self.last_hw_cycles += max(1, int(tile_cyc))
 
-            if groups > 1 and n_pad_g > c_out_g:
+            if out_tile_blocked:
+                pass
+            elif groups > 1 and n_pad_g > c_out_g:
                 gathered = np.empty((m_logical, layer.out_c), dtype=np.int8)
                 for g in range(groups):
                     gathered[:, g * c_out_g:(g + 1) * c_out_g] = (
                         out_mat[:m_logical, g * n_pad_g:g * n_pad_g + c_out_g]
                     )
                 _write_rows_2d(arena, layer.out_arena_off, gathered, dst_str)
+            elif out_pad64:
+                _write_rows_2d(arena, layer.out_arena_off, out_mat[:m_logical, :layer.n_padded], dst_str)
             elif (LayerFlags.STRIDED_OUT not in flags) and layer.n_padded > layer.out_c and m_logical > 1:
                 compacted = np.ascontiguousarray(out_mat[:m_logical, :layer.out_c])
-                arena[layer.out_arena_off:layer.out_arena_off + compacted.nbytes] = compacted.tobytes()
+                _write_blob(arena, layer.out_arena_off, compacted.tobytes())
+            else:
+                _write_blob(arena, layer.out_arena_off, np.ascontiguousarray(out_mat[:m_logical]).tobytes())
 
         elif op in (OpType.GEMM, OpType.CONV2D):
             # CPU fallback path (`HW_ACCELERATED == 0`), matching `litexnn_gemm_ex` / `litexnn_conv2d_nhwc_ex`.
@@ -756,7 +880,12 @@ class GoldenTileEmulator:
                 else (int(DType.INT8) if fused_lut else layer.out_dtype_code)
             )
             in_np_dt = _np_dt(layer.in_dtype)
-            x_in_2d = _read_rows_2d(arena, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, in_np_dt)
+            if LayerFlags.TILE_BLOCKED_IN in flags:
+                x_in_2d = _read_tile_blocked_2d(
+                    arena, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, self.tile_m, tk, in_np_dt
+                )
+            else:
+                x_in_2d = _read_rows_2d(arena, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, in_np_dt)
 
             lut_slice = None
             if fused_lut:
@@ -876,12 +1005,27 @@ class GoldenTileEmulator:
                 y_groups.append(yg_u8)
 
             out_u8_2d = np.concatenate(y_groups, axis=1) if groups > 1 else y_groups[0]
-            if (LayerFlags.STRIDED_OUT in flags) and dst_str > layer.out_c:
+            if LayerFlags.TILE_BLOCKED_OUT in flags:
+                tm_c       = self.tile_m
+                n_pad_tot  = groups * n_pad_g
+                n_tiles_c  = n_pad_tot // tn
+                m_tiles_c  = align_up(m_rows, tm_c) // tm_c
+                lut_arr_t  = np.frombuffer(lut_slice, dtype=np.uint8, count=256) if lut_slice is not None else None
+                tail_b     = int(lut_arr_t[layer.out_zp & 0xFF]) if lut_arr_t is not None else (layer.out_zp & 0xFF)
+                pad_mat    = np.full((m_tiles_c * tm_c, n_pad_tot), tail_b, dtype=np.uint8)
+                pad_mat[:m_rows, :layer.out_c] = out_u8_2d
+                for mt_c in range(m_tiles_c):
+                    eff_m_c = min(tm_c, m_rows - mt_c * tm_c)
+                    for nt_c in range(n_tiles_c):
+                        tb_off = layer.out_arena_off + (mt_c * n_tiles_c + nt_c) * (tm_c * tn)
+                        blk    = np.ascontiguousarray(pad_mat[mt_c * tm_c : mt_c * tm_c + eff_m_c, nt_c * tn : (nt_c + 1) * tn])
+                        _write_blob(arena, tb_off, blk.tobytes())
+            elif ((LayerFlags.STRIDED_OUT in flags) or (LayerFlags.PAD64_OUT in flags)) and dst_str > layer.out_c:
                 lut_arr_t = np.frombuffer(lut_slice, dtype=np.uint8, count=256) if lut_slice is not None else None
                 tail_b = int(lut_arr_t[layer.out_zp & 0xFF]) if lut_arr_t is not None else (layer.out_zp & 0xFF)
                 padded_out = np.full((m_rows, dst_str), tail_b, dtype=np.uint8)
                 padded_out[:, :layer.out_c] = out_u8_2d
-                arena[layer.out_arena_off:layer.out_arena_off + padded_out.nbytes] = padded_out.tobytes()
+                _write_blob(arena, layer.out_arena_off, padded_out.tobytes())
             else:
                 _write_rows_2d(arena, layer.out_arena_off, out_u8_2d.view(out_np_dt), dst_str)
 
@@ -1273,9 +1417,7 @@ class GoldenTileEmulator:
             if LayerFlags.IN_PLACE_ALIAS in flags and layer.in_arena_off == layer.out_arena_off:
                 return
             nbytes = layer.out_h * layer.out_w * layer.out_c
-            arena[layer.out_arena_off:layer.out_arena_off + nbytes] = (
-                arena[layer.in_arena_off:layer.in_arena_off + nbytes]
-            )
+            _write_blob(arena, layer.out_arena_off, _read_blob(arena, layer.in_arena_off, nbytes))
 
         elif op == OpType.ELEMWISE_ADD:
             m_rows = layer.out_h * layer.out_w
@@ -1375,12 +1517,12 @@ class GoldenTileEmulator:
                 for h in range(layer.in_h):
                     for w in range(layer.in_w):
                         doff = layer.out_arena_off + (h * layer.out_w + offset + w) * dst_str
-                        arena[doff:doff + layer.in_c] = x_3d[h, w].tobytes()
+                        _write_blob(arena, doff, x_3d[h, w].tobytes())
             else:
                 m_rows = layer.out_h * layer.out_w
                 for m in range(m_rows):
                     doff = layer.out_arena_off + m * dst_str + offset
-                    arena[doff:doff + layer.in_c] = x_u8[m].tobytes()
+                    _write_blob(arena, doff, x_u8[m].tobytes())
 
         elif op == OpType.SLICE:
             in_rows = layer.in_h * layer.in_w
@@ -1525,10 +1667,13 @@ class GoldenTileEmulator:
                 pre_b = (q_s8.view(np.uint8) ^ 0x80) if pre_is_u8 else q_s8.view(np.uint8)
                 out_hw_u8 = lut_arr[pre_b] if lut_arr is not None else pre_b
 
-                arena[layer.out_arena_off:layer.out_arena_off + tot_m * n_padded] = out_hw_u8.tobytes()
-                if (LayerFlags.STRIDED_OUT not in flags) and n_padded > n_cols and tot_m > 1:
-                    compacted = np.ascontiguousarray(out_hw_u8[:, :n_cols])
-                    arena[layer.out_arena_off:layer.out_arena_off + compacted.nbytes] = compacted.tobytes()
+                if LayerFlags.PAD64_OUT in flags:
+                    _write_rows_2d(arena, layer.out_arena_off, out_hw_u8, dst_str)
+                else:
+                    _write_blob(arena, layer.out_arena_off, out_hw_u8.tobytes())
+                    if (LayerFlags.STRIDED_OUT not in flags) and n_padded > n_cols and tot_m > 1:
+                        compacted = np.ascontiguousarray(out_hw_u8[:, :n_cols])
+                        _write_blob(arena, layer.out_arena_off, compacted.tobytes())
             else:
                 zp1_v = int(zpa_raw) if in1_is_u8 else _s8_from_byte(zpa_raw)
                 zp2_v = int(zpb_raw) if in2_is_u8 else _s8_from_byte(zpb_raw)
@@ -1552,11 +1697,11 @@ class GoldenTileEmulator:
                 )
                 pre_b = (q_s8.view(np.uint8) ^ 0x80) if pre_is_u8 else q_s8.view(np.uint8)
                 out_u8 = lut_arr[pre_b] if lut_arr is not None else pre_b
-                if (LayerFlags.STRIDED_OUT in flags) and dst_str > n_cols:
+                if ((LayerFlags.STRIDED_OUT in flags) or (LayerFlags.PAD64_OUT in flags)) and dst_str > n_cols:
                     tail_b = int(lut_arr[layer.out_zp & 0xFF]) if lut_arr is not None else (layer.out_zp & 0xFF)
                     padded_out = np.full((tot_m, dst_str), tail_b, dtype=np.uint8)
                     padded_out[:, :n_cols] = out_u8
-                    arena[layer.out_arena_off:layer.out_arena_off + padded_out.nbytes] = padded_out.tobytes()
+                    _write_blob(arena, layer.out_arena_off, padded_out.tobytes())
                 else:
                     _write_rows_2d(arena, layer.out_arena_off, out_u8, dst_str)
 
@@ -1576,24 +1721,25 @@ class GoldenTileEmulator:
                 y_2d = np.ascontiguousarray(x_3d.transpose(0, 2, 1)).reshape(batch * n_cols, m_rows)
                 tot_out_rows = batch * n_cols
 
+                out_any_str = (LayerFlags.STRIDED_OUT in flags) or (LayerFlags.PAD64_OUT in flags)
                 if LayerFlags.HW_ACCELERATED in flags:
                     tm = self.tile_m
                     dma_bytes = (self.hw_config.dma_bus_width // 8) if self.hw_config is not None else 16
                     m_pad_tm = align_up(m_rows, tm)
                     hw_out_str = (
                         dst_str
-                        if ((LayerFlags.STRIDED_OUT in flags) and dst_str >= m_pad_tm and (dst_str % dma_bytes) == 0)
+                        if (out_any_str and dst_str >= m_pad_tm and (dst_str % dma_bytes) == 0)
                         else m_pad_tm
                     )
                     hw_mat = np.full((tot_out_rows, m_pad_tm), fill_b, dtype=np.uint8)
                     hw_mat[:, :m_rows] = y_2d
                     _write_rows_2d(arena, layer.out_arena_off, hw_mat, hw_out_str)
-                    if (LayerFlags.STRIDED_OUT not in flags) and hw_out_str > m_rows and tot_out_rows > 1:
-                        arena[layer.out_arena_off:layer.out_arena_off + y_2d.nbytes] = y_2d.tobytes()
-                elif (LayerFlags.STRIDED_OUT in flags) and dst_str > m_rows:
+                    if (not out_any_str) and hw_out_str > m_rows and tot_out_rows > 1:
+                        _write_blob(arena, layer.out_arena_off, y_2d.tobytes())
+                elif out_any_str and dst_str > m_rows:
                     padded_out = np.full((tot_out_rows, dst_str), fill_b, dtype=np.uint8)
                     padded_out[:, :m_rows] = y_2d
-                    arena[layer.out_arena_off:layer.out_arena_off + padded_out.nbytes] = padded_out.tobytes()
+                    _write_blob(arena, layer.out_arena_off, padded_out.tobytes())
                 else:
                     _write_rows_2d(arena, layer.out_arena_off, y_2d, dst_str)
 
@@ -1617,10 +1763,10 @@ class GoldenTileEmulator:
                         batch, d1, d2, ch
                     )
                     y_2d = np.ascontiguousarray(x_4d.transpose(0, 2, 1, 3)).reshape(batch * d2 * d1, ch)
-                    if (LayerFlags.STRIDED_OUT in flags) and dst_str > ch:
+                    if ((LayerFlags.STRIDED_OUT in flags) or (LayerFlags.PAD64_OUT in flags)) and dst_str > ch:
                         padded_out = np.full((batch * d2 * d1, dst_str), fill_b, dtype=np.uint8)
                         padded_out[:, :ch] = y_2d
-                        arena[layer.out_arena_off:layer.out_arena_off + padded_out.nbytes] = padded_out.tobytes()
+                        _write_blob(arena, layer.out_arena_off, padded_out.tobytes())
                     else:
                         _write_rows_2d(arena, layer.out_arena_off, y_2d, dst_str)
             else:
@@ -1691,11 +1837,11 @@ class GoldenTileEmulator:
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_u8 = lut_arr[out_u8]
 
-            if (LayerFlags.STRIDED_OUT in flags) and dst_str > ch:
+            if ((LayerFlags.STRIDED_OUT in flags) or (LayerFlags.PAD64_OUT in flags)) and dst_str > ch:
                 tail_b = int(lut_arr[layer.out_zp & 0xFF]) if lut_arr is not None else (layer.out_zp & 0xFF)
                 padded_out = np.full((m_rows, dst_str), tail_b, dtype=np.uint8)
                 padded_out[:, :ch] = out_u8
-                arena[layer.out_arena_off:layer.out_arena_off + padded_out.nbytes] = padded_out.tobytes()
+                _write_blob(arena, layer.out_arena_off, padded_out.tobytes())
             else:
                 _write_rows_2d(arena, layer.out_arena_off, out_u8.view(out_np_dt), dst_str)
 
@@ -1734,11 +1880,11 @@ class GoldenTileEmulator:
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_u8 = lut_arr[out_u8]
 
-            if (LayerFlags.STRIDED_OUT in flags) and dst_str > ch:
+            if ((LayerFlags.STRIDED_OUT in flags) or (LayerFlags.PAD64_OUT in flags)) and dst_str > ch:
                 tail_b = int(lut_arr[layer.out_zp & 0xFF]) if lut_arr is not None else (layer.out_zp & 0xFF)
                 padded_out = np.full((m_rows, dst_str), tail_b, dtype=np.uint8)
                 padded_out[:, :ch] = out_u8
-                arena[layer.out_arena_off:layer.out_arena_off + padded_out.nbytes] = padded_out.tobytes()
+                _write_blob(arena, layer.out_arena_off, padded_out.tobytes())
             else:
                 _write_rows_2d(arena, layer.out_arena_off, out_u8.view(out_np_dt), dst_str)
 
@@ -1747,7 +1893,7 @@ class GoldenTileEmulator:
             in_np_dt = _np_dt(layer.in_dtype)
             x_2d = _read_rows_2d(arena, layer.in_arena_off, m_rows, layer.in_c, s1_str, in_np_dt)
             out = np.minimum(x_2d.argmax(axis=1), 127).astype(np.int8)
-            arena[layer.out_arena_off:layer.out_arena_off + out.nbytes] = out.tobytes()
+            _write_blob(arena, layer.out_arena_off, out.tobytes())
 
         elif op == OpType.NOP:
             return
@@ -1771,8 +1917,8 @@ def export_golden_tile_vectors(
         raise ValueError(f"layer_idx {layer_idx} out of range [0, {len(emu.layers) - 1}].")
 
     in_flat = np.ascontiguousarray(input_i8).view(np.uint8).reshape(-1)
-    arena = bytearray(emu.header.arena_bytes)
-    arena[emu.header.input_offset:emu.header.input_offset + emu.header.input_bytes] = in_flat.tobytes()
+    arena = _DualArena(emu.header.arena_bytes, max(emu.header.required_onchip_bytes, 0))
+    _write_blob(arena, emu.header.input_offset, in_flat.tobytes())
 
     for idx in range(layer_idx):
         emu._execute_layer(arena, emu.layers[idx])
@@ -1813,10 +1959,10 @@ def export_golden_tile_vectors(
             arena, layer, act_base, act_stride, m_tile, tm, emu.tile_k
         )
     else:
-        act_tile_i8 = np.zeros((tm, k_padded), dtype=np.int8)
-        for r in range(eff_m):
-            roff = act_base + (m_tile * tm + r) * act_stride
-            act_tile_i8[r] = np.frombuffer(arena, dtype=np.int8, count=k_padded, offset=roff)
+        in_tb = (LayerFlags.TILE_BLOCKED_IN in flags) and (LayerFlags.IM2COL_NEEDED not in flags)
+        act_tile_i8 = _read_gemm_act_tile(
+            arena, act_base, act_stride, m_tile, eff_m, k_padded, tm, emu.tile_k, tile_blocked=in_tb
+        )
 
     w_is_4b = layer.w_dtype in (int(DType.INT4), int(DType.UINT4))
     w_is_u4 = (layer.w_dtype == int(DType.UINT4))

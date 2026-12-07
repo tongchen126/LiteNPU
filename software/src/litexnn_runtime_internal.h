@@ -221,14 +221,40 @@ static inline uint32_t rt_layer_total_out_rows(const litexnn_layer_desc_t *layer
     return (uint32_t)layer->out_h * (uint32_t)layer->out_w;
 }
 
+static inline uint32_t rt_anti_conflict_stride(uint32_t row_bytes)
+{
+    if (row_bytes >= LITEXNN_PAD64_MIN_STRIDE && (row_bytes % LITEXNN_PAD64_CONFLICT_MOD) == 0u) {
+        return rt_align_up_u32(row_bytes, LITEXNN_ALIGN_BYTES) + LITEXNN_PAD64_EXTRA_BYTES;
+    }
+    return row_bytes;
+}
+
+static inline int8_t *rt_arena_ptr(const litexnn_context_t *ctx, uint32_t arena_off)
+{
+    if ((arena_off & LITEXNN_ONCHIP_DMA_FLAG) != 0u) {
+        return (int8_t *)litexnn_onchip_ptr_from_off(arena_off);
+    }
+    return (int8_t *)(ctx->arena + arena_off);
+}
+
+static inline const int8_t *rt_arena_const_ptr(const litexnn_context_t *ctx, uint32_t arena_off)
+{
+    if ((arena_off & LITEXNN_ONCHIP_DMA_FLAG) != 0u) {
+        return (const int8_t *)litexnn_onchip_ptr_from_off(arena_off);
+    }
+    return (const int8_t *)(ctx->arena + arena_off);
+}
+
 static inline uint32_t rt_layer_src1_stride(
     const litexnn_context_t    *ctx,
     const litexnn_layer_desc_t *layer)
 {
-    if ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_IN) != 0u) {
-        return rt_align_up_u32(layer->in_c, ctx->hw_caps.tile_n);
-    }
-    return (uint32_t)layer->in_c;
+    uint32_t base = ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_IN) != 0u)
+        ? rt_align_up_u32(layer->in_c, ctx->hw_caps.tile_n)
+        : (uint32_t)layer->in_c;
+    return ((layer->flags & LITEXNN_LAYER_FLAG_PAD64_IN) != 0u)
+        ? rt_anti_conflict_stride(base)
+        : base;
 }
 
 static inline uint32_t rt_layer_src2_stride(
@@ -238,20 +264,26 @@ static inline uint32_t rt_layer_src2_stride(
     uint32_t cols = (layer->op_type == (uint8_t)LITEXNN_OP_BATCHED_MATMUL)
         ? rt_layer_bmm_src2_cols(layer)
         : (uint32_t)layer->in_c;
-    if ((layer->reserved5 & LITEXNN_SUBFLAG_STRIDED_IN2) != 0u) {
-        return rt_align_up_u32(cols, ctx->hw_caps.tile_n);
-    }
-    return cols;
+    uint32_t base = ((layer->reserved5 & LITEXNN_SUBFLAG_STRIDED_IN2) != 0u)
+        ? rt_align_up_u32(cols, ctx->hw_caps.tile_n)
+        : cols;
+    bool has_p64_in2 = (layer->op_type == (uint8_t)LITEXNN_OP_ELEMWISE_ADD ||
+                        layer->op_type == (uint8_t)LITEXNN_OP_ELEMWISE_MUL ||
+                        layer->op_type == (uint8_t)LITEXNN_OP_BATCHED_MATMUL) &&
+                       ((layer->reserved0 & LITEXNN_R0_PAD64_IN2) != 0u);
+    return has_p64_in2 ? rt_anti_conflict_stride(base) : base;
 }
 
 static inline uint32_t rt_layer_dst_stride(
     const litexnn_context_t    *ctx,
     const litexnn_layer_desc_t *layer)
 {
-    if ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) != 0u) {
-        return rt_align_up_u32(layer->out_c, ctx->hw_caps.tile_n);
-    }
-    return (uint32_t)layer->out_c;
+    uint32_t base = ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) != 0u)
+        ? rt_align_up_u32(layer->out_c, ctx->hw_caps.tile_n)
+        : (uint32_t)layer->out_c;
+    return ((layer->flags & LITEXNN_LAYER_FLAG_PAD64_OUT) != 0u)
+        ? rt_anti_conflict_stride(base)
+        : base;
 }
 
 static inline uint32_t rt_u32_log2_pow2(uint32_t v)

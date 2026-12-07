@@ -12,9 +12,9 @@ bench/
 ├── run_hw_test.py              # [File 3] Standard FPGA bundle verifier & LXSL job telemetry runner
 ├── analyze_bottlenecks.py      # Multi-suite bottleneck, W4A8 scaling, CommandRing A/B & ablation CLI
 ├── workloads.py                # Parametric synthetic `.pkg.bin` & Phase 1–4 ONNX microbenchmark builders
-├── profiler/                   # `[SCHED]` UART log parser, cycle decomposition & Roofline models
-│   ├── log_parser.py           # `MODEL_INIT` / `DONE` / per-layer `[SCHED]` parser & MMIO/Stall split
-│   └── roofline.py             # Analytical `TileEngine` + `CommandRing` cycle model & K-sweep regression
+├── profiler/                   # `[SCHED]` UART log parser, cycle decomposition, Roofline & XADC helpers
+│   ├── log_parser.py           # `MODEL_INIT` / `DONE` / per-layer `[SCHED]` parser & dual-clock (`sys`/`npu`) split
+│   └── roofline.py             # Analytical `TileEngine` + `CommandRing` cycle model (`npu_clk_freq`) & K-sweep regression
 ├── bottlenecks/                # Operator microbenchmarks, W4A8 scaling, CommandRing A/B & HWFeature ablation
 │   └── suites.py               # Reusable cross-backend bottleneck & CommandRing ON-vs-OFF A/B helpers
 ├── models/                     # Multi-Level Real Model & Real Dataset Zoo (cached in `/tmp/opencode/litexnn/bench_cache`)

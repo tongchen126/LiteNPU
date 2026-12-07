@@ -162,6 +162,10 @@ static inline void engine_csr_write(uint8_t engine_id, uint32_t reg_off, uint32_
 
 static inline int cpu_ptr_to_dma_addr(const void *ptr, uint32_t *dma_addr_out)
 {
+    if (litexnn_is_onchip_ptr(ptr)) {
+        *dma_addr_out = LITEXNN_ONCHIP_DMA_FLAG | litexnn_onchip_off_from_ptr(ptr);
+        return LITEXNN_OK;
+    }
     uintptr_t raw = (uintptr_t)ptr;
     uintptr_t off = (uintptr_t)LITEXNN_DMA_BASE_OFFSET;
     if (off != 0u && raw < off) {
@@ -269,6 +273,15 @@ int litexnn_hal_read_caps(litexnn_hw_caps_t *caps)
     }
     caps->dtype_mask   = dtype_mask;
     caps->feature_mask = feature_mask;
+#if LITEXNN_HAS_HW_CMDQ
+    uint32_t qst       = LITEXNN_CMDQ_READ(cmdq_status, LITEXNN_REG_CMDQ_STATUS_OFF);
+    uint32_t onchip_kb = (qst >> LITEXNN_CMDQ_STATUS_ONCHIP_KB_SHIFT) & LITEXNN_CMDQ_STATUS_ONCHIP_KB_MASK;
+    caps->onchip_arena_bytes = onchip_kb * 1024u;
+#elif defined(LITEXNN_ONCHIP_ARENA_BYTES)
+    caps->onchip_arena_bytes = (uint32_t)(LITEXNN_ONCHIP_ARENA_BYTES);
+#else
+    caps->onchip_arena_bytes = 0u;
+#endif
     g_cached_cmdq_depth = -1;
     return LITEXNN_OK;
 }
@@ -467,8 +480,9 @@ int litexnn_hal_pack_hw_desc(
         ((uint32_t)(uint8_t)desc->out_zp) |
         (((uint32_t)(uint8_t)desc->clamp_min) << 8) |
         (((uint32_t)(uint8_t)desc->clamp_max) << 16) |
-        ((desc->reuse_epi      != 0u) ? LITEXNN_QUANT_REUSE_EPI      : 0u) |
-        ((desc->sp_cache_reset != 0u) ? LITEXNN_QUANT_SP_CACHE_RESET : 0u);
+        ((desc->reuse_epi       != 0u) ? LITEXNN_QUANT_REUSE_EPI       : 0u) |
+        ((desc->sp_cache_reset  != 0u) ? LITEXNN_QUANT_SP_CACHE_RESET  : 0u) |
+        ((desc->tile_blocked_in != 0u) ? LITEXNN_QUANT_TILE_BLOCKED_IN : 0u);
     hw_desc_out->in2_base       = in2_dma;
     hw_desc_out->in2_stride     = in2_stride_csr;
     hw_desc_out->spatial_cfg    = desc->spatial_cfg;

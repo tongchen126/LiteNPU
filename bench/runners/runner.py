@@ -64,16 +64,17 @@ from litexnn.software import get_host_sources, get_include_dir
 
 class _BenchCHwCaps(ctypes.Structure):
     _fields_ = [
-        ("abi_version",  ctypes.c_uint8),
-        ("simd_k",       ctypes.c_uint8),
-        ("lanes_n",      ctypes.c_uint8),
-        ("dma_bytes",    ctypes.c_uint8),
-        ("tile_m",       ctypes.c_uint8),
-        ("tile_n",       ctypes.c_uint8),
-        ("tile_k",       ctypes.c_uint8),
-        ("num_engines",  ctypes.c_uint8),
-        ("dtype_mask",   ctypes.c_uint32),
-        ("feature_mask", ctypes.c_uint32),
+        ("abi_version",        ctypes.c_uint8),
+        ("simd_k",             ctypes.c_uint8),
+        ("lanes_n",            ctypes.c_uint8),
+        ("dma_bytes",          ctypes.c_uint8),
+        ("tile_m",             ctypes.c_uint8),
+        ("tile_n",             ctypes.c_uint8),
+        ("tile_k",             ctypes.c_uint8),
+        ("num_engines",        ctypes.c_uint8),
+        ("dtype_mask",         ctypes.c_uint32),
+        ("feature_mask",       ctypes.c_uint32),
+        ("onchip_arena_bytes", ctypes.c_uint32),
     ]
 
 
@@ -137,7 +138,7 @@ class BenchHostCSWRunner:
 
     def __init__(self, work_dir: Path):
         work_dir.mkdir(parents=True, exist_ok=True)
-        so_path = work_dir / "liblitexnn_bench_c_sw_v6.so"
+        so_path = work_dir / "liblitexnn_bench_c_sw_v8.so"
         if so_path not in self._SO_CACHE or not so_path.is_file():
             subprocess.run(
                 [
@@ -174,16 +175,17 @@ class BenchHostCSWRunner:
         cmd_ring: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         caps = _BenchCHwCaps(
-            abi_version  = hw_cfg.abi_version,
-            simd_k       = hw_cfg.simd_k,
-            lanes_n      = hw_cfg.lanes_n,
-            dma_bytes    = hw_cfg.dma_bus_width // 8,
-            tile_m       = hw_cfg.tile_m,
-            tile_n       = hw_cfg.tile_n,
-            tile_k       = hw_cfg.tile_k,
-            num_engines  = hw_cfg.num_engines,
-            dtype_mask   = hw_cfg.dtype_mask,
-            feature_mask = hw_cfg.feature_mask,
+            abi_version        = hw_cfg.abi_version,
+            simd_k             = hw_cfg.simd_k,
+            lanes_n            = hw_cfg.lanes_n,
+            dma_bytes          = hw_cfg.dma_bus_width // 8,
+            tile_m             = hw_cfg.tile_m,
+            tile_n             = hw_cfg.tile_n,
+            tile_k             = hw_cfg.tile_k,
+            num_engines        = hw_cfg.num_engines,
+            dtype_mask         = hw_cfg.dtype_mask,
+            feature_mask       = hw_cfg.feature_mask,
+            onchip_arena_bytes = hw_cfg.onchip_arena_bytes,
         )
         self.lib.litexnn_hal_sw_set_caps(ctypes.byref(caps))
         self.lib.litexnn_set_cmd_ring_enabled(1 if cmd_ring else 0)
@@ -283,7 +285,9 @@ def _build_backend_entry(
     mmio_cycles: float | None,
     tile_dispatches: int,
     sys_clk_freq: int,
+    npu_clk_freq: int | None = None,
 ) -> dict[str, Any]:
+    eff_npu    = int(npu_clk_freq if npu_clk_freq is not None else sys_clk_freq)
     mismatches = int(np.count_nonzero(got_q != ref_q))
     checked    = int(ref_q.size)
     shares     = decompose_job_cycle_shares(
@@ -293,6 +297,7 @@ def _build_backend_entry(
         mmio_cycles     = mmio_cycles,
         tile_dispatches = tile_dispatches,
         sys_clk_freq    = sys_clk_freq,
+        npu_clk_freq    = eff_npu,
     )
     rf = compute_analytical_roofline(
         hw_cfg,
@@ -302,6 +307,7 @@ def _build_backend_entry(
         e2e_cycles   = e2e_cycles,
         hw_cycles    = hw_cycles,
         sys_clk_freq = sys_clk_freq,
+        npu_clk_freq = eff_npu,
     )
     return {
         "backend":              backend,
@@ -337,6 +343,7 @@ def run_benchmark_suite(
     hw_dir: Path | str | None = None,
     features: HWFeature | str | int = "FULL",
     sys_clk_freq: int | None = None,
+    npu_clk_freq: int | None = None,
     cache_dir: Path | str | None = None,
     mnist_dir: Path | str | None = None,
     compare_cmd_ring: bool = False,
@@ -356,10 +363,12 @@ def run_benchmark_suite(
         soc_meta = parse_soc_metadata(hw_p)
         hw_cfg   = load_hw_config_from_dir(hw_p)
         clk_hz   = int(sys_clk_freq or soc_meta.get("sys_clk_freq") or 100_000_000)
+        npu_hz   = int(npu_clk_freq or soc_meta.get("npu_clk_freq") or clk_hz)
     else:
         hw_p   = None
         hw_cfg = HardwareConfig(features=HWFeature.parse(features))
         clk_hz = int(sys_clk_freq or 100_000_000)
+        npu_hz = int(npu_clk_freq or clk_hz)
 
     selected = list_zoo_models(levels=levels)
     if model_ids:
@@ -531,7 +540,7 @@ def run_benchmark_suite(
                 artifact=art, hw_cfg=hw_cfg, ops_info=ops_info,
                 got_q=emu_outs, ref_q=emu_outs,
                 e2e_cycles=est_hw, hw_cycles=est_hw, hw_stall_cycles=0.0,
-                mmio_cycles=0.0, tile_dispatches=0, sys_clk_freq=clk_hz,
+                mmio_cycles=0.0, tile_dispatches=0, sys_clk_freq=clk_hz, npu_clk_freq=npu_hz,
             )
 
         if "c_sw" in backends and c_runner is not None:
@@ -542,7 +551,7 @@ def run_benchmark_suite(
                 got_q=got_on, ref_q=emu_outs,
                 e2e_cycles=meta_on["hw_cycles"], hw_cycles=meta_on["hw_cycles"],
                 hw_stall_cycles=meta_on["hw_stall_cycles"], mmio_cycles=0.0,
-                tile_dispatches=meta_on["tile_dispatches"], sys_clk_freq=clk_hz,
+                tile_dispatches=meta_on["tile_dispatches"], sys_clk_freq=clk_hz, npu_clk_freq=npu_hz,
             )
             bruns["c_sw"] = entry_on
             total_checked    += entry_on["checked_bytes"]
@@ -557,7 +566,7 @@ def run_benchmark_suite(
                     e2e_cycles=meta_off["hw_cycles"] + 2698.0 * meta_off["tile_dispatches"],
                     hw_cycles=meta_off["hw_cycles"], hw_stall_cycles=meta_off["hw_stall_cycles"],
                     mmio_cycles=2698.0 * meta_off["tile_dispatches"],
-                    tile_dispatches=meta_off["tile_dispatches"], sys_clk_freq=clk_hz,
+                    tile_dispatches=meta_off["tile_dispatches"], sys_clk_freq=clk_hz, npu_clk_freq=npu_hz,
                 )
                 bruns["c_sw_legacy_csr"] = entry_off
                 total_checked    += entry_off["checked_bytes"]
@@ -578,7 +587,7 @@ def run_benchmark_suite(
                     got_q=fp_on["got_q"], ref_q=emu_outs,
                     e2e_cycles=fp_on["e2e_cycles"], hw_cycles=fp_on["hw_cycles"],
                     hw_stall_cycles=fp_on["hw_stall_cycles"], mmio_cycles=fp_on["mmio_cycles"],
-                    tile_dispatches=fp_on["tile_dispatches"], sys_clk_freq=clk_hz,
+                    tile_dispatches=fp_on["tile_dispatches"], sys_clk_freq=clk_hz, npu_clk_freq=npu_hz,
                 )
                 bruns["fpga"] = entry_fp_on
                 total_checked    += entry_fp_on["checked_bytes"]
@@ -592,7 +601,7 @@ def run_benchmark_suite(
                         got_q=fp_off["got_q"], ref_q=emu_outs,
                         e2e_cycles=fp_off["e2e_cycles"], hw_cycles=fp_off["hw_cycles"],
                         hw_stall_cycles=fp_off["hw_stall_cycles"], mmio_cycles=fp_off["mmio_cycles"],
-                        tile_dispatches=fp_off["tile_dispatches"], sys_clk_freq=clk_hz,
+                        tile_dispatches=fp_off["tile_dispatches"], sys_clk_freq=clk_hz, npu_clk_freq=npu_hz,
                     )
                     bruns["fpga_legacy_csr"] = entry_fp_off
                     total_checked    += entry_fp_off["checked_bytes"]
@@ -625,6 +634,7 @@ def run_benchmark_suite(
     return {
         "schema_version":      "litexnn_bench_v3",
         "sys_clk_freq":        clk_hz,
+        "npu_clk_freq":        npu_hz,
         "backends":            list(backends),
         "levels":              list(levels),
         "num_samples":         num_samples,

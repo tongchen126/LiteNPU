@@ -21,6 +21,13 @@ extern "C" {
 #define LITEXNN_ABI_VERSION     2u
 #define LITEXNN_ALIGN_BYTES     64u
 
+#define LITEXNN_ONCHIP_DMA_FLAG    0x80000000u
+#define LITEXNN_ONCHIP_OFFSET_MASK 0x7FFFFFFFu
+
+#define LITEXNN_PAD64_MIN_STRIDE   1024u
+#define LITEXNN_PAD64_CONFLICT_MOD 512u
+#define LITEXNN_PAD64_EXTRA_BYTES  64u
+
 #define LITEXNN_JOB_MAGIC       0x424A584Cu /* "LXJB" */
 #define LITEXNN_JOB_ABI_VERSION 2u
 
@@ -99,6 +106,13 @@ typedef enum {
 #define LITEXNN_LAYER_FLAG_GROUP_QUANT     (1u << 9)
 #define LITEXNN_LAYER_FLAG_TRANSPOSE_B     (1u << 10)
 #define LITEXNN_LAYER_FLAG_SPATIAL_IM2COL  (1u << 11)
+#define LITEXNN_LAYER_FLAG_PAD64_IN        (1u << 12)
+#define LITEXNN_LAYER_FLAG_PAD64_OUT       (1u << 13)
+#define LITEXNN_LAYER_FLAG_TILE_BLOCKED_IN  (1u << 14)
+#define LITEXNN_LAYER_FLAG_TILE_BLOCKED_OUT (1u << 15)
+
+/* `LayerDesc.reserved0` auxiliary bit on `ELEMWISE_ADD / ELEMWISE_MUL / BATCHED_MATMUL` */
+#define LITEXNN_R0_PAD64_IN2               (1u << 0)
 
 /* LayerDesc `reserved5` (`sub_flags`) bits */
 #define LITEXNN_SUBFLAG_IN2_UINT8         (1u << 0)

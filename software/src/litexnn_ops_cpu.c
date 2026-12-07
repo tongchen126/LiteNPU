@@ -2011,6 +2011,7 @@ int litexnn_gemm_ex(
         return LITEXNN_ERR_BOUNDS;
     }
 
+    uint32_t tm        = (caps != NULL && caps->tile_m > 0u)    ? (uint32_t)caps->tile_m    : 16u;
     uint32_t tn        = (caps != NULL && caps->tile_n > 0u)    ? (uint32_t)caps->tile_n    : 16u;
     uint32_t tk        = (caps != NULL && caps->tile_k > 0u)    ? (uint32_t)caps->tile_k    : 16u;
     uint32_t simd_k    = (caps != NULL && caps->simd_k > 0u)    ? (uint32_t)caps->simd_k    : 8u;
@@ -2023,8 +2024,15 @@ int litexnn_gemm_ex(
     uint32_t k_padded = (layer->k_padded >= k_cols)
         ? (uint32_t)layer->k_padded
         : (((k_cols + tk - 1u) / tk) * tk);
+    uint32_t n_padded = (layer->n_padded >= out_c)
+        ? (uint32_t)layer->n_padded
+        : (((out_c + tn - 1u) / tn) * tn);
     uint32_t s_str    = (src_c_stride == 0u) ? k_cols : src_c_stride;
     uint32_t d_str    = (dst_c_stride == 0u) ? out_c  : dst_c_stride;
+    int      in_tb    = ((layer->flags & LITEXNN_LAYER_FLAG_TILE_BLOCKED_IN)  != 0u) ? 1 : 0;
+    int      out_tb   = ((layer->flags & LITEXNN_LAYER_FLAG_TILE_BLOCKED_OUT) != 0u) ? 1 : 0;
+    uint32_t k_tiles  = k_padded / tk;
+    uint32_t n_tiles  = n_padded / tn;
 
     int in_is_u8   = (layer->in_dtype == (uint8_t)LITEXNN_DTYPE_UINT8) ? 1 : 0;
     int w_is_u8    = (layer->w_dtype  == (uint8_t)LITEXNN_DTYPE_UINT8) ? 1 : 0;
@@ -2061,8 +2069,10 @@ int litexnn_gemm_ex(
     litexnn_channel_epilogue_t b_rec = load_epilogue(epi_bytes);
 
     for (uint32_t m = 0u; m < m_rows; ++m) {
-        const uint8_t *srow = (const uint8_t *)src + ((size_t)m * s_str);
-        uint8_t       *drow = (uint8_t *)dst + ((size_t)m * d_str);
+        const uint8_t *srow  = (const uint8_t *)src + ((size_t)m * s_str);
+        uint8_t       *drow  = (uint8_t *)dst + ((size_t)m * d_str);
+        uint32_t       mt    = m / tm;
+        uint32_t       mr    = m % tm;
 
         for (uint32_t oc = 0u; oc < out_c; ++oc) {
             uint32_t nt = oc / tn;
@@ -2077,7 +2087,10 @@ int litexnn_gemm_ex(
             int32_t acc = 0;
             if (!grp_quant) {
                 for (uint32_t k = 0u; k < k_cols; ++k) {
-                    int32_t  xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(srow[k] ^ 0x80u) : srow[k]);
+                    uint8_t xb = in_tb
+                        ? ((const uint8_t *)src)[(((size_t)mt * k_tiles + (k / tk)) * tm * tk) + ((size_t)mr * tk) + (k % tk)]
+                        : srow[k];
+                    int32_t  xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(xb ^ 0x80u) : xb);
                     uint32_t gm = 1u;
                     int32_t  wd = cpu_read_gemm_w_diff_and_mult(
                         w_nt, tn, tk, simd_k, lanes_n, dma_bytes, double_k,
@@ -2091,7 +2104,10 @@ int litexnn_gemm_ex(
                     int32_t  dot_g = 0;
                     uint32_t gm    = 0u;
                     for (uint32_t k = g0; k < g_end; ++k) {
-                        int32_t xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(srow[k] ^ 0x80u) : srow[k]);
+                        uint8_t xb = in_tb
+                            ? ((const uint8_t *)src)[(((size_t)mt * k_tiles + (k / tk)) * tm * tk) + ((size_t)mr * tk) + (k % tk)]
+                            : srow[k];
+                        int32_t xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(xb ^ 0x80u) : xb);
                         int32_t wd = cpu_read_gemm_w_diff_and_mult(
                             w_nt, tn, tk, simd_k, lanes_n, dma_bytes, double_k,
                             w_is_4b, w_is_u4, w_is_u8, 1, group_size, 0, nl, k, &gm
@@ -2106,7 +2122,12 @@ int litexnn_gemm_ex(
                 acc, epi.effective_bias, epi.mult, epi.rshift, zp_s8, cmin_s, cmax_s
             );
             uint8_t pre_b = pre_lut_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
-            drow[oc] = fused_lut ? lut256[pre_b] : pre_b;
+            uint8_t y_b   = fused_lut ? lut256[pre_b] : pre_b;
+            if (out_tb) {
+                ((uint8_t *)dst)[(((size_t)mt * n_tiles + nt) * tm * tn) + ((size_t)mr * tn) + nl] = y_b;
+            } else {
+                drow[oc] = y_b;
+            }
         }
         if ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) != 0u && d_str > out_c) {
             uint8_t tail_b = fused_lut ? lut256[(uint8_t)layer->out_zp] : (uint8_t)layer->out_zp;

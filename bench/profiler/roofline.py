@@ -26,6 +26,7 @@ def theoretical_tile_fsm_breakdown(
     m_valid: int | None = None,
     group_size: int = 0,
     sys_clk_freq: int = 100_000_000,
+    npu_clk_freq: int | None = None,
     cmd_ring: bool = True,
     cmdq_depth: int = 32,
 ) -> dict[str, Any]:
@@ -80,7 +81,8 @@ def theoretical_tile_fsm_breakdown(
     )
     pure_mac_cycles = n_ktiles * pe_issues_per_k
     macs_per_cycle  = (2 if use_w4_2x else 1) * sk * ln
-    peak_gops       = (2.0 * macs_per_cycle * sys_clk_freq) / 1e9
+    eff_npu_clk     = float(npu_clk_freq if npu_clk_freq is not None else sys_clk_freq)
+    peak_gops       = (2.0 * macs_per_cycle * eff_npu_clk) / 1e9
 
     beats_per_desc  = max(1, 64 // dma_bytes)
     ring_amortized  = (2.0 + (2.0 + cmdq_depth * beats_per_desc) / max(1, cmdq_depth)) if cmd_ring else 2698.0
@@ -185,15 +187,17 @@ def compute_analytical_roofline(
     e2e_cycles: float = 0.0,
     hw_cycles: float = 0.0,
     sys_clk_freq: int = 100_000_000,
+    npu_clk_freq: int | None = None,
 ) -> dict[str, float]:
     """Compute board-agnostic peak GOPS ceiling & achieved E2E / HW Roofline utilization."""
-    use_w4_peak = bool(has_w4_macs and (HWFeature.LOWBIT in hw_cfg.features) and is_w4_double_k(hw_cfg))
+    eff_npu_clk  = float(npu_clk_freq if npu_clk_freq is not None else sys_clk_freq)
+    use_w4_peak  = bool(has_w4_macs and (HWFeature.LOWBIT in hw_cfg.features) and is_w4_double_k(hw_cfg))
     macs_per_cyc = (2 if use_w4_peak else 1) * hw_cfg.simd_k * hw_cfg.lanes_n * max(1, hw_cfg.num_engines)
-    peak_gops = (2.0 * macs_per_cyc * float(sys_clk_freq)) / 1e9
+    peak_gops    = (2.0 * macs_per_cyc * eff_npu_clk) / 1e9
 
-    e2e_log_gops = (float(logical_ops) * sys_clk_freq / (e2e_cycles * 1e9)) if e2e_cycles > 0 else 0.0
-    hw_log_gops  = (float(logical_ops) * sys_clk_freq / (hw_cycles * 1e9))  if hw_cycles > 0  else 0.0
-    hw_pad_gops  = (float(padded_ops)  * sys_clk_freq / (hw_cycles * 1e9))  if hw_cycles > 0  else 0.0
+    e2e_log_gops = (float(logical_ops) * float(sys_clk_freq) / (e2e_cycles * 1e9)) if e2e_cycles > 0 else 0.0
+    hw_log_gops  = (float(logical_ops) * eff_npu_clk / (hw_cycles * 1e9))          if hw_cycles > 0  else 0.0
+    hw_pad_gops  = (float(padded_ops)  * eff_npu_clk / (hw_cycles * 1e9))          if hw_cycles > 0  else 0.0
 
     return {
         "peak_gops":             round(peak_gops, 4),
@@ -220,20 +224,25 @@ def classify_post_opt_roofline(
     has_w4_macs: bool = False,
     bytes_moved: int = 0,
     sys_clk_freq: int = 100_000_000,
+    npu_clk_freq: int | None = None,
 ) -> dict[str, Any]:
     """Classify a workload into its hardware roofline regime across any LiteX FPGA target."""
-    e2e = max(float(e2e_cycles), 1.0)
-    hw  = max(float(hw_cycles), 0.0)
-    st  = max(float(hw_stall_cycles), 0.0)
-    cmp = max(0.0, hw - st)
+    eff_npu     = int(npu_clk_freq if npu_clk_freq is not None else sys_clk_freq)
+    sys_per_npu = float(max(sys_clk_freq, 1)) / float(max(eff_npu, 1))
+    e2e         = max(float(e2e_cycles), 1.0)
+    hw          = max(float(hw_cycles), 0.0)
+    st          = max(float(hw_stall_cycles), 0.0)
+    cmp         = max(0.0, hw - st)
 
     cpu_legacy  = float(im2col_cycles + cpu_op_cycles + compact_cycles)
-    sw_disp     = max(0.0, e2e - hw - cpu_legacy - float(sync_cycles))
+    sw_disp     = max(0.0, e2e - (hw * sys_per_npu) - cpu_legacy - float(sync_cycles))
     pad_eff     = (float(logical_ops) / float(padded_ops)) if padded_ops > 0 else 1.0
-    hw_pad_gops = (float(padded_ops) * sys_clk_freq / (hw * 1e9)) if hw > 0 else 0.0
-    hw_log_gops = (float(logical_ops) * sys_clk_freq / (hw * 1e9)) if hw > 0 else 0.0
-    bw_info     = compute_ddr_bandwidth_metrics(bytes_moved, hw if hw > 0 else e2e, sys_clk_freq=sys_clk_freq)
-    w8_ceiling  = (2.0 * 64.0 * sys_clk_freq) / 1e9
+    hw_pad_gops = (float(padded_ops) * float(eff_npu) / (hw * 1e9)) if hw > 0 else 0.0
+    hw_log_gops = (float(logical_ops) * float(eff_npu) / (hw * 1e9)) if hw > 0 else 0.0
+    bw_info     = compute_ddr_bandwidth_metrics(
+        bytes_moved, hw if hw > 0 else e2e, sys_clk_freq=(eff_npu if hw > 0 else sys_clk_freq)
+    )
+    w8_ceiling  = (2.0 * 64.0 * float(eff_npu)) / 1e9
 
     if cpu_legacy / e2e >= 0.30:
         regime = "CPU_FALLBACK_BOUND"

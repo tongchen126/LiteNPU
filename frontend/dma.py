@@ -26,9 +26,18 @@ class _Strided2DController(LiteXModule):
 
     Converts byte-addressed 2D commands on `cmd_sink` into word-addressed beats (`addr`, `last`)
     for either a DMA reader sink (`is_write=False`) or a DMA writer sink paired with `data_sink`
-    (`is_write=True`).
+    (`is_write=True`). Optional `max_words` / `reject_high_bit` enforce capacity & region bounds.
     """
-    def __init__(self, data_width, addr_width, byte_addressed=False, is_write=False):
+    def __init__(
+        self,
+        data_width,
+        addr_width,
+        byte_addressed=False,
+        is_write=False,
+        max_words=None,
+        reject_high_bit=False,
+        strip_high_bit=False,
+    ):
         self.cmd_sink  = cmd_sink  = stream.Endpoint(DMA_CMD_LAYOUT)
         self.addr_src  = addr_src  = stream.Endpoint([("address", addr_width), ("data", data_width)])
         self.data_sink = data_sink = stream.Endpoint([("data", data_width)])
@@ -37,31 +46,61 @@ class _Strided2DController(LiteXModule):
 
         # # #
 
-        shift      = log2_int(data_width // 8)
-        word_width = max(1, addr_width - (shift if byte_addressed else 0))
+        shift          = log2_int(data_width // 8)
+        word_width     = max(1, addr_width - (shift if byte_addressed else 0))
+        row_addr_width = max(word_width, bits_for(max_words) + 2) if max_words is not None else word_width
 
-        row_word_addr  = Signal(word_width)
+        row_word_addr  = Signal(row_addr_width)
         words_per_row  = Signal(32 - shift)
         stride_words   = Signal(32 - shift)
         rows_left      = Signal(16)
         col_word       = Signal(32 - shift)
         err_reg        = Signal()
 
-        unaligned = Signal()
-        empty_cmd = Signal()
+        base_hi_bit = 31 if strip_high_bit else 32
+        base_words  = Signal(base_hi_bit - shift)
+        self.comb += base_words.eq(cmd_sink.base[shift:base_hi_bit])
+
+        unaligned   = Signal()
+        empty_cmd   = Signal()
+        oob_cmd     = Signal()
+        run_row_oob = Signal()
         if shift > 0:
             self.comb += unaligned.eq(
                 (cmd_sink.base[:shift]      != 0) |
                 (cmd_sink.row_bytes[:shift] != 0) |
                 ((cmd_sink.num_rows > 1) & (cmd_sink.row_stride[:shift] != 0))
             )
+        oob_terms = []
+        if reject_high_bit:
+            oob_terms.append(cmd_sink.base[31])
+        if max_words is not None:
+            req_wpr   = Signal(32 - shift)
+            req_str   = Signal(32 - shift)
+            end0_word = Signal(max(len(base_words), 32 - shift) + 1)
+            row_end_w = Signal(max(row_addr_width, 32 - shift) + 1)
+            self.comb += [
+                req_wpr.eq(cmd_sink.row_bytes[shift:]),
+                req_str.eq(cmd_sink.row_stride[shift:]),
+                end0_word.eq(base_words + req_wpr),
+                row_end_w.eq(row_word_addr + words_per_row),
+                run_row_oob.eq((row_word_addr >= max_words) | (row_end_w > max_words)),
+            ]
+            oob_terms.append(
+                (base_words >= max_words) |
+                (end0_word > max_words) |
+                ((cmd_sink.num_rows > 1) & (req_str > max_words))
+            )
+        if oob_terms:
+            self.comb += oob_cmd.eq(Reduce("OR", oob_terms))
+
         self.comb += [
             empty_cmd.eq((cmd_sink.row_bytes == 0) | (cmd_sink.num_rows == 0)),
             self.err.eq(err_reg),
         ]
 
         cur_word_addr = Signal(word_width)
-        self.comb += cur_word_addr.eq(row_word_addr + col_word)
+        self.comb += cur_word_addr.eq(row_word_addr[:word_width] + col_word)
         if byte_addressed:
             self.comb += addr_src.address.eq(cur_word_addr << shift)
         else:
@@ -80,11 +119,11 @@ class _Strided2DController(LiteXModule):
         fsm.act("IDLE",
             cmd_sink.ready.eq(1),
             If(cmd_sink.valid,
-                If(unaligned | empty_cmd,
+                If(unaligned | empty_cmd | oob_cmd,
                     NextValue(err_reg, 1),
                 ).Else(
                     NextValue(err_reg,       0),
-                    NextValue(row_word_addr, cmd_sink.base[shift:]),
+                    NextValue(row_word_addr, base_words),
                     NextValue(words_per_row, cmd_sink.row_bytes[shift:]),
                     NextValue(stride_words,  cmd_sink.row_stride[shift:]),
                     NextValue(rows_left,     cmd_sink.num_rows),
@@ -97,21 +136,24 @@ class _Strided2DController(LiteXModule):
         beat_fire = Signal()
         if is_write:
             self.comb += [
-                addr_src.valid.eq(fsm.ongoing("RUN") & data_sink.valid),
+                addr_src.valid.eq(fsm.ongoing("RUN") & ~run_row_oob & data_sink.valid),
                 addr_src.data.eq(data_sink.data),
                 addr_src.last.eq(is_last_col & is_last_row),
-                data_sink.ready.eq(fsm.ongoing("RUN") & addr_src.ready),
-                beat_fire.eq(data_sink.valid & addr_src.ready),
+                data_sink.ready.eq(fsm.ongoing("RUN") & ~run_row_oob & addr_src.ready),
+                beat_fire.eq(~run_row_oob & data_sink.valid & addr_src.ready),
             ]
         else:
             self.comb += [
-                addr_src.valid.eq(fsm.ongoing("RUN")),
+                addr_src.valid.eq(fsm.ongoing("RUN") & ~run_row_oob),
                 addr_src.last.eq(is_last_col & is_last_row),
-                beat_fire.eq(addr_src.ready),
+                beat_fire.eq(~run_row_oob & addr_src.ready),
             ]
 
         fsm.act("RUN",
-            If(beat_fire,
+            If(run_row_oob,
+                NextValue(err_reg, 1),
+                NextState("IDLE"),
+            ).Elif(beat_fire,
                 If(is_last_col,
                     NextValue(col_word,      0),
                     NextValue(row_word_addr, row_word_addr + stride_words),
@@ -161,8 +203,12 @@ class TensorDMANative(LiteXModule):
         # Submodules.
         self.reader  = LiteDRAMDMAReader(rd_port, fifo_depth=fifo_depth, fifo_buffered=False, with_csr=False)
         self.writer  = LiteDRAMDMAWriter(wr_port, fifo_depth=fifo_depth, fifo_buffered=False, with_csr=False)
-        self.rd_ctrl = ResetInserter()(_Strided2DController(dw, rd_port.address_width, is_write=False))
-        self.wr_ctrl = ResetInserter()(_Strided2DController(dw, wr_port.address_width, is_write=True))
+        self.rd_ctrl = ResetInserter()(
+            _Strided2DController(dw, rd_port.address_width, is_write=False, reject_high_bit=True)
+        )
+        self.wr_ctrl = ResetInserter()(
+            _Strided2DController(dw, wr_port.address_width, is_write=True, reject_high_bit=True)
+        )
         self.wr_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False))
 
         # # #
@@ -310,11 +356,120 @@ class TensorDMAWishbone(LiteXModule):
         ]
 
 
+# Vendor-Agnostic On-Chip Synchronous Block RAM Scratchpad -----------------------------------------
+
+class OnChipArenaScratchpad(LiteXModule):
+    """1-beat/cycle vendor-agnostic synchronous Block RAM (`Memory(..., async_read=False)`) DMA target.
+
+    Uses strictly 2 ports (1 write port + 1 synchronous read port feeding a small skid/output FIFO
+    so BRAM `DO` outputs register directly without combinational muxing) and enforces alignment and
+    `[0 .. size_bytes)` capacity bounds via `dma_err`.
+    """
+    def __init__(self, data_width: int, size_bytes: int, fifo_depth: int = 8):
+        dma_bytes = data_width // 8
+        if size_bytes <= 0 or (size_bytes % dma_bytes) != 0:
+            raise ValueError(
+                f"OnChipArenaScratchpad size_bytes ({size_bytes}) must be a positive multiple of {dma_bytes}."
+            )
+        if fifo_depth < 4:
+            raise ValueError(f"OnChipArenaScratchpad fifo_depth ({fifo_depth}) must be >= 4.")
+
+        num_words = size_bytes // dma_bytes
+        addr_bits = max(1, bits_for(max(1, num_words - 1)))
+
+        self.data_width = dw = data_width
+        self.size_bytes = size_bytes
+        self.num_words  = num_words
+
+        self.rd_cmd     = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.rd_data    = stream.Endpoint([("data", dw)])
+        self.wr_cmd     = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.wr_data    = stream.Endpoint([("data", dw)])
+        self.wr_done    = Signal()
+        self.dma_err    = Signal()
+        self.soft_reset = Signal()
+
+        self.rd_ctrl = ResetInserter()(
+            _Strided2DController(
+                dw, addr_bits, is_write=False, max_words=num_words, strip_high_bit=True,
+            )
+        )
+        self.wr_ctrl = ResetInserter()(
+            _Strided2DController(
+                dw, addr_bits, is_write=True, max_words=num_words, strip_high_bit=True,
+            )
+        )
+        self.rd_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False))
+        self.wr_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False))
+
+        # # #
+
+        mem = Memory(dw, num_words, name="onchip_scratchpad_mem")
+        self.mem = mem
+        wr_port = mem.get_port(write_capable=True)
+        rd_port = mem.get_port(async_read=False)
+        self.specials += mem, wr_port, rd_port
+
+        rd_pipe_valid = Signal()
+        rd_pipe_last  = Signal(reset_less=True)
+        can_issue_rd  = Signal()
+        rd_in_flight  = Signal(bits_for(fifo_depth + 2))
+
+        self.comb += [
+            self.rd_ctrl.reset.eq(self.soft_reset),
+            self.wr_ctrl.reset.eq(self.soft_reset),
+            self.rd_fifo.reset.eq(self.soft_reset),
+            self.wr_fifo.reset.eq(self.soft_reset),
+
+            # Synchronous 1-cycle BRAM read pipeline with pre-reserved FIFO credit (1.0 beat/cycle).
+            self.rd_cmd.connect(self.rd_ctrl.cmd_sink),
+            rd_in_flight.eq(self.rd_fifo.level + rd_pipe_valid),
+            can_issue_rd.eq(rd_in_flight < (fifo_depth - 1)),
+            rd_port.adr.eq(self.rd_ctrl.addr_src.address),
+            self.rd_ctrl.addr_src.ready.eq(can_issue_rd),
+            self.rd_fifo.sink.valid.eq(rd_pipe_valid),
+            self.rd_fifo.sink.last.eq(rd_pipe_last),
+            self.rd_fifo.sink.data.eq(rd_port.dat_r),
+            self.rd_fifo.source.connect(self.rd_data),
+
+            # Synchronous 1-beat/cycle BRAM write path.
+            self.wr_cmd.connect(self.wr_ctrl.cmd_sink),
+            self.wr_data.connect(self.wr_fifo.sink),
+            self.wr_fifo.source.connect(self.wr_ctrl.data_sink),
+            wr_port.adr.eq(self.wr_ctrl.addr_src.address),
+            wr_port.dat_w.eq(self.wr_ctrl.addr_src.data),
+            wr_port.we.eq(self.wr_ctrl.addr_src.valid),
+            self.wr_ctrl.addr_src.ready.eq(1),
+
+            self.wr_done.eq(self.wr_ctrl.idle & ~self.wr_fifo.source.valid),
+            self.dma_err.eq(self.rd_ctrl.err | self.wr_ctrl.err),
+        ]
+
+        self.sync += [
+            If(self.soft_reset,
+                rd_pipe_valid.eq(0),
+            ).Else(
+                rd_pipe_valid.eq(self.rd_ctrl.addr_src.valid & can_issue_rd),
+                If(self.rd_ctrl.addr_src.valid & can_issue_rd,
+                    rd_pipe_last.eq(self.rd_ctrl.addr_src.last),
+                ),
+            ),
+        ]
+
+
 # Unified TensorDMA Facade -------------------------------------------------------------------------
 
 class TensorDMA(LiteXModule):
-    """Unified `TensorDMA` selecting `LiteDRAMNativePort` or `Wishbone` backend behind one contract."""
-    def __init__(self, rd_port=None, wr_port=None, wb_rd=None, wb_wr=None, fifo_depth=None):
+    """Unified `TensorDMA` selecting `LiteDRAMNativePort` or `Wishbone` (+ optional On-Chip Scratchpad)."""
+    def __init__(
+        self,
+        rd_port=None,
+        wr_port=None,
+        wb_rd=None,
+        wb_wr=None,
+        fifo_depth=None,
+        onchip_arena_bytes: int = 0,
+    ):
         if rd_port is not None or wr_port is not None:
             if rd_port is None or wr_port is None:
                 raise ValueError("Both rd_port and wr_port must be provided for LiteDRAMNativePort mode.")
@@ -328,26 +483,164 @@ class TensorDMA(LiteXModule):
         else:
             raise ValueError("TensorDMA requires either (rd_port, wr_port) or wb_rd.")
 
-        self.data_width = dw = backend.data_width
-        self.rd_cmd     = stream.Endpoint(DMA_CMD_LAYOUT)
-        self.rd_data    = stream.Endpoint([("data", dw)])
-        self.wr_cmd     = stream.Endpoint(DMA_CMD_LAYOUT)
-        self.wr_data    = stream.Endpoint([("data", dw)])
-        self.wr_done    = Signal()
-        self.dma_err    = Signal()
-        self.soft_reset = Signal()
+        self.data_width         = dw = backend.data_width
+        self.onchip_arena_bytes = int(onchip_arena_bytes)
+        self.rd_cmd             = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.rd_data            = stream.Endpoint([("data", dw)])
+        self.wr_cmd             = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.wr_data            = stream.Endpoint([("data", dw)])
+        self.wr_done            = Signal()
+        self.dma_err            = Signal()
+        self.soft_reset         = Signal()
+
+        if self.onchip_arena_bytes > 0:
+            self.scratchpad = scratchpad = OnChipArenaScratchpad(dw, self.onchip_arena_bytes)
 
         # # #
 
-        self.comb += [
-            self.rd_cmd.connect(backend.rd_cmd),
-            backend.rd_data.connect(self.rd_data),
-            self.wr_cmd.connect(backend.wr_cmd),
-            self.wr_data.connect(backend.wr_data),
-            self.wr_done.eq(backend.wr_done),
-            self.dma_err.eq(backend.dma_err),
-            backend.soft_reset.eq(self.soft_reset),
-        ]
+        if self.onchip_arena_bytes <= 0:
+            self.comb += [
+                self.rd_cmd.connect(backend.rd_cmd),
+                backend.rd_data.connect(self.rd_data),
+                self.wr_cmd.connect(backend.wr_cmd),
+                self.wr_data.connect(backend.wr_data),
+                self.wr_done.eq(backend.wr_done),
+                self.dma_err.eq(backend.dma_err),
+                backend.soft_reset.eq(self.soft_reset),
+            ]
+        else:
+            rd_flight_cnt   = Signal(4)
+            rd_cur_onchip   = Signal()
+            req_rd_onchip   = Signal()
+            rd_target_match = Signal()
+            rd_can_accept   = Signal()
+            rd_cmd_fire     = Signal()
+            rd_last_fire    = Signal()
+
+            wr_active       = Signal()
+            wr_cur_onchip   = Signal()
+            req_wr_onchip   = Signal()
+            wr_can_accept   = Signal()
+            wr_cmd_fire     = Signal()
+            wr_last_fire    = Signal()
+
+            self.comb += [
+                backend.soft_reset.eq(self.soft_reset),
+                scratchpad.soft_reset.eq(self.soft_reset),
+
+                # In-order Read Router (`base[31] == 1` -> `scratchpad`, `0` -> `backend`).
+                req_rd_onchip.eq(self.rd_cmd.base[31]),
+                rd_target_match.eq((rd_flight_cnt == 0) | (req_rd_onchip == rd_cur_onchip)),
+                rd_can_accept.eq(rd_target_match & (rd_flight_cnt != 8)),
+
+                scratchpad.rd_cmd.base.eq(self.rd_cmd.base),
+                scratchpad.rd_cmd.row_bytes.eq(self.rd_cmd.row_bytes),
+                scratchpad.rd_cmd.num_rows.eq(self.rd_cmd.num_rows),
+                scratchpad.rd_cmd.row_stride.eq(self.rd_cmd.row_stride),
+                scratchpad.rd_cmd.valid.eq(self.rd_cmd.valid & rd_can_accept & req_rd_onchip),
+
+                backend.rd_cmd.base.eq(self.rd_cmd.base),
+                backend.rd_cmd.row_bytes.eq(self.rd_cmd.row_bytes),
+                backend.rd_cmd.num_rows.eq(self.rd_cmd.num_rows),
+                backend.rd_cmd.row_stride.eq(self.rd_cmd.row_stride),
+                backend.rd_cmd.valid.eq(self.rd_cmd.valid & rd_can_accept & ~req_rd_onchip),
+
+                self.rd_cmd.ready.eq(
+                    rd_can_accept & Mux(req_rd_onchip, scratchpad.rd_cmd.ready, backend.rd_cmd.ready)
+                ),
+                rd_cmd_fire.eq(self.rd_cmd.valid & self.rd_cmd.ready),
+
+                If(rd_cur_onchip,
+                    self.rd_data.valid.eq(scratchpad.rd_data.valid),
+                    self.rd_data.first.eq(scratchpad.rd_data.first),
+                    self.rd_data.last.eq(scratchpad.rd_data.last),
+                    self.rd_data.data.eq(scratchpad.rd_data.data),
+                    scratchpad.rd_data.ready.eq(self.rd_data.ready),
+                    backend.rd_data.ready.eq(0),
+                ).Else(
+                    self.rd_data.valid.eq(backend.rd_data.valid),
+                    self.rd_data.first.eq(backend.rd_data.first),
+                    self.rd_data.last.eq(backend.rd_data.last),
+                    self.rd_data.data.eq(backend.rd_data.data),
+                    backend.rd_data.ready.eq(self.rd_data.ready),
+                    scratchpad.rd_data.ready.eq(0),
+                ),
+                rd_last_fire.eq(self.rd_data.valid & self.rd_data.ready & self.rd_data.last),
+
+                # In-order Write Router (`base[31] == 1` -> `scratchpad`, `0` -> `backend`).
+                req_wr_onchip.eq(self.wr_cmd.base[31]),
+                wr_can_accept.eq(
+                    ~wr_active &
+                    Mux(
+                        req_wr_onchip == wr_cur_onchip,
+                        Constant(1, 1),
+                        Mux(wr_cur_onchip, scratchpad.wr_done, backend.wr_done),
+                    )
+                ),
+
+                scratchpad.wr_cmd.base.eq(self.wr_cmd.base),
+                scratchpad.wr_cmd.row_bytes.eq(self.wr_cmd.row_bytes),
+                scratchpad.wr_cmd.num_rows.eq(self.wr_cmd.num_rows),
+                scratchpad.wr_cmd.row_stride.eq(self.wr_cmd.row_stride),
+                scratchpad.wr_cmd.valid.eq(self.wr_cmd.valid & wr_can_accept & req_wr_onchip),
+
+                backend.wr_cmd.base.eq(self.wr_cmd.base),
+                backend.wr_cmd.row_bytes.eq(self.wr_cmd.row_bytes),
+                backend.wr_cmd.num_rows.eq(self.wr_cmd.num_rows),
+                backend.wr_cmd.row_stride.eq(self.wr_cmd.row_stride),
+                backend.wr_cmd.valid.eq(self.wr_cmd.valid & wr_can_accept & ~req_wr_onchip),
+
+                self.wr_cmd.ready.eq(
+                    wr_can_accept & Mux(req_wr_onchip, scratchpad.wr_cmd.ready, backend.wr_cmd.ready)
+                ),
+                wr_cmd_fire.eq(self.wr_cmd.valid & self.wr_cmd.ready),
+
+                If(wr_active & wr_cur_onchip,
+                    scratchpad.wr_data.valid.eq(self.wr_data.valid),
+                    scratchpad.wr_data.first.eq(self.wr_data.first),
+                    scratchpad.wr_data.last.eq(self.wr_data.last),
+                    scratchpad.wr_data.data.eq(self.wr_data.data),
+                    self.wr_data.ready.eq(scratchpad.wr_data.ready),
+                    backend.wr_data.valid.eq(0),
+                ).Elif(wr_active,
+                    backend.wr_data.valid.eq(self.wr_data.valid),
+                    backend.wr_data.first.eq(self.wr_data.first),
+                    backend.wr_data.last.eq(self.wr_data.last),
+                    backend.wr_data.data.eq(self.wr_data.data),
+                    self.wr_data.ready.eq(backend.wr_data.ready),
+                    scratchpad.wr_data.valid.eq(0),
+                ).Else(
+                    backend.wr_data.valid.eq(0),
+                    scratchpad.wr_data.valid.eq(0),
+                    self.wr_data.ready.eq(0),
+                ),
+                wr_last_fire.eq(self.wr_data.valid & self.wr_data.ready & self.wr_data.last),
+
+                self.wr_done.eq(~wr_active & backend.wr_done & scratchpad.wr_done),
+                self.dma_err.eq(backend.dma_err | scratchpad.dma_err),
+            ]
+
+            self.sync += [
+                If(self.soft_reset | self.dma_err,
+                    rd_flight_cnt.eq(0),
+                    wr_active.eq(0),
+                ).Else(
+                    If(rd_cmd_fire,
+                        rd_cur_onchip.eq(req_rd_onchip),
+                    ),
+                    If(rd_cmd_fire & ~rd_last_fire,
+                        rd_flight_cnt.eq(rd_flight_cnt + 1),
+                    ).Elif(~rd_cmd_fire & rd_last_fire & (rd_flight_cnt != 0),
+                        rd_flight_cnt.eq(rd_flight_cnt - 1),
+                    ),
+                    If(wr_cmd_fire,
+                        wr_active.eq(1),
+                        wr_cur_onchip.eq(req_wr_onchip),
+                    ).Elif(wr_last_fire,
+                        wr_active.eq(0),
+                    ),
+                ),
+            ]
 
     def connect_engine(self, engine):
         return [

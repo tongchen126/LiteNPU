@@ -10,6 +10,10 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
 - **Clean Control / Dataflow Split**:
   - **VexRiscv C99 Runtime**: Package loading, CRC32 & `HW_CAPS` / `feature_mask` verification, topological graph execution, tile dispatch, cache coherency at CPU/HW boundaries, and automatic bit-exact CPU fallback whenever an optional `HWFeature` block is synthesized out.
   - **Modular Migen/LiteX Hardware Tile Engine**: Parameterizable `[TM, TN]` output-stationary matrix core (`SIMDPEArray` + `WeightUnpacker` 2× W4A8 + `TileAccumulator` + 8-lane 64-bit `RequantEpilogue` + `256B` programmable LUT + streaming `ElemwiseAdd/Mul`), `Spatial2DUnit` (on-the-fly `3D im2col`, dilated conv, `DepthwiseConv2D`, `Max/Avg/GlobalAvgPool`), `TileTransposeUnit` (dynamic `Act×Act BatchedMatMul` & `2D Transpose`), plus peer streaming sub-engines behind `DMAStreamMux`: `DMA2DOpEngine` (`Concat/Slice/Pad/ResizeNearest`) and `NormReduceEngine` (`LayerNorm/RMSNorm/Row-Softmax`).
+- **Multi-Layer Memory & High-Frequency `cd_npu` Optimizations (`P2-1` + `P3-1`)**:
+  - Compile-time `$2^k$`/`512B`-multiple (`>= 1024B`) row-stride `+64B` anti-conflict padding (`PAD64_IN/OUT`) and contiguous `256B` `[ceil(M/TM), ceil(K/TK), TM, TK]` tile-blocked activation layout (`TILE_BLOCKED_IN/OUT`) eliminating short strided bursts and DDR2 same-bank page thrashing.
+  - Parameterized vendor-agnostic 1-beat/cycle synchronous Block RAM activation scratchpad (`--onchip-arena-kb 0/64/128`, `0x80000000` DMA bit) with priority liveness placement, DDR spill, and in-place residual `ElemwiseAdd` reuse.
+  - Optional decoupled high-frequency `cd_npu` (`--npu-clk-freq`, e.g. `133.33 / 150+ MHz`) via `LiteDRAMNativePortCDC` + `_EngineCDCBridge`, plus live 7-Series XADC die temperature & `VCCINT` telemetry over UART `LXSL` (`python3 deploy/transport.py xadc`).
 - **Zero Board-Target Code Coupling**: Downstream compiler, bundler, transport, and benchmark tools **never `import` board target Python files**; stages communicate strictly through LiteX `--output-dir` artifacts (`csr.csv`, `hw_manifest.json`, `bundle_manifest.json`).
 
 ---

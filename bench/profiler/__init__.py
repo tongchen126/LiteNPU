@@ -17,6 +17,10 @@ from litexnn.bench.profiler.roofline import (
     fit_linear_ktile_model,
     theoretical_tile_fsm_breakdown,
 )
+from litexnn.deploy.transport import (
+    convert_xadc_raw_sample,
+    read_xadc_telemetry,
+)
 
 __all__ = [
     "parse_detailed_profile_log",
@@ -26,4 +30,6 @@ __all__ = [
     "compute_ddr_bandwidth_metrics",
     "compute_analytical_roofline",
     "classify_post_opt_roofline",
+    "convert_xadc_raw_sample",
+    "read_xadc_telemetry",
 ]

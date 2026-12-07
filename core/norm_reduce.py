@@ -245,22 +245,22 @@ class NormReduceEngine(LiteXModule):
         param_rec_idx   = Signal(16)
         param_fld_idx   = Signal(2)
 
-        # Scalar Softmax / Norm parameter registers.
-        eps_inv_u32  = Signal(32)   # `eps_q16` (`LAYERNORM`/`RMSNORM`) or `inv_out_q16` (`ROW_SOFTMAX`).
-        sm_exp_mult  = Signal(32)
-        sm_exp_rsh   = Signal(8)
+        # Scalar Softmax / Norm parameter registers (`reset_less=True`, loaded by `LOAD_PARAMS`).
+        eps_inv_u32  = Signal(32, reset_less=True)
+        sm_exp_mult  = Signal(32, reset_less=True)
+        sm_exp_rsh   = Signal(8,  reset_less=True)
 
-        # Row scan & reduction registers.
-        col_idx      = Signal(col_bits)
-        byte_sub     = Signal(max(1, bits_for(max(1, dma_bytes - 1))))
-        r_max_s16    = Signal((16, True))
-        sum_d_s24    = Signal((24, True))
-        mean_neg     = Signal()
-        mean_q8_s20  = Signal((20, True))
-        sum_sq_u48   = Signal(48)
-        inv_std_u32  = Signal(32)
-        sum_w_u32    = Signal(32)
-        sm_den_u48   = Signal(48)
+        # Row scan & reduction registers (`reset_less=True`, initialized by FSM per row).
+        col_idx      = Signal(col_bits, reset_less=True)
+        byte_sub     = Signal(max(1, bits_for(max(1, dma_bytes - 1))), reset_less=True)
+        r_max_s16    = Signal((16, True), reset_less=True)
+        sum_d_s24    = Signal((24, True), reset_less=True)
+        mean_neg     = Signal(reset_less=True)
+        mean_q8_s20  = Signal((20, True), reset_less=True)
+        sum_sq_u48   = Signal(48, reset_less=True)
+        inv_std_u32  = Signal(32, reset_less=True)
+        sum_w_u32    = Signal(32, reset_less=True)
+        sm_den_u48   = Signal(48, reset_less=True)
 
         # Dedicated Pipeline Registers Separating BRAM Reads & Wide DSP Multipliers ----------------
         sm_diff_reg   = Signal(8,            reset_less=True)
@@ -280,15 +280,15 @@ class NormReduceEngine(LiteXModule):
         prod_aff_reg  = Signal((64, True),   reset_less=True)
 
         # Shared 64-bit Unsigned Restoring Divider & 50-bit Binary `isqrt` Registers.
-        div_rem      = Signal(64)
-        div_sub      = Signal(64)
-        div_q        = Signal(32)
-        div_cnt      = Signal(6)
+        div_rem      = Signal(64, reset_less=True)
+        div_sub      = Signal(64, reset_less=True)
+        div_q        = Signal(32, reset_less=True)
+        div_cnt      = Signal(6,  reset_less=True)
 
-        isqrt_x      = Signal(50)
-        isqrt_res    = Signal(50)
-        isqrt_bit    = Signal(50)
-        isqrt_cnt    = Signal(5)
+        isqrt_x      = Signal(50, reset_less=True)
+        isqrt_res    = Signal(50, reset_less=True)
+        isqrt_bit    = Signal(50, reset_less=True)
+        isqrt_cnt    = Signal(5,  reset_less=True)
 
         # Output Beat Packer Registers (modified strictly when `wr_valid_reg == 0`).
         pack_sub      = Signal(max(1, bits_for(max(1, dma_bytes - 1))))

@@ -166,11 +166,12 @@ class TileEngine(LiteXModule):
         self.out_row_stride = CSRStorage(32, description="Output matrix row byte stride.")
         self.k_len          = CSRStorage(32, description="Reduction depth `K` (GEMM) or `row_bytes` / `pixel_bytes` (Pointwise/DMA).")
         self.quant_cfg      = CSRStorage(fields=[
-            CSRField("out_zp",         offset=0,  size=8, reset=0,    description="Output zero-point byte (`int8` for INT8, `uint8` for UINT8)."),
-            CSRField("clamp_min",      offset=8,  size=8, reset=0x80, description="Output minimum clamp byte (`int8` for INT8, `uint8` for UINT8)."),
-            CSRField("clamp_max",      offset=16, size=8, reset=0x7F, description="Output maximum clamp byte (`int8` for INT8, `uint8` for UINT8)."),
-            CSRField("reuse_epi",      offset=24, size=1, reset=0,    description="1 to reuse resident `EpilogueParamBuffer` when `epi_base` and format match."),
-            CSRField("sp_cache_reset", offset=25, size=1, reset=0,    description="1 to force `Spatial2DUnit` on-chip line-buffer invalidation on tile start."),
+            CSRField("out_zp",          offset=0,  size=8, reset=0,    description="Output zero-point byte (`int8` for INT8, `uint8` for UINT8)."),
+            CSRField("clamp_min",       offset=8,  size=8, reset=0x80, description="Output minimum clamp byte (`int8` for INT8, `uint8` for UINT8)."),
+            CSRField("clamp_max",       offset=16, size=8, reset=0x7F, description="Output maximum clamp byte (`int8` for INT8, `uint8` for UINT8)."),
+            CSRField("reuse_epi",       offset=24, size=1, reset=0,    description="1 to reuse resident `EpilogueParamBuffer` when `epi_base` and format match."),
+            CSRField("sp_cache_reset",  offset=25, size=1, reset=0,    description="1 to force `Spatial2DUnit` on-chip line-buffer invalidation on tile start."),
+            CSRField("tile_blocked_in", offset=26, size=1, reset=0,    description="1 when GEMM/BMM input is tile-blocked `[M/TM, K/TK, TM, TK]` (`+TM*TK` per K-tile)."),
         ])
 
         # Performance Telemetry CSRs (Read-Only, offsets 0x38..0x3C).
@@ -335,37 +336,39 @@ class TileEngine(LiteXModule):
         run_zp_i16         = Signal((16, True), reset_less=True)
         run_cmin_i16       = Signal((16, True), reset_less=True)
         run_cmax_i16       = Signal((16, True), reset_less=True)
-        run_pad_zp_cfg     = Signal(32, reset_less=True)
-        run_spatial_cfg    = Signal(32, reset_less=True)
-        use_cmdq_perf      = Signal()
+        run_pad_zp_cfg      = Signal(32, reset_less=True)
+        run_spatial_cfg     = Signal(32, reset_less=True)
+        run_tile_blocked_in = Signal(reset_less=True)
+        use_cmdq_perf       = Signal()
 
         # Active Tile Configuration Signals (muxed between `CommandRing` and direct CSRs).
-        cmdq_sel           = Signal()
-        eff_accum_init     = Signal()
-        eff_accum_out      = Signal()
-        eff_per_channel    = Signal()
-        eff_op_mode        = Signal(5)
-        eff_in_dtype       = Signal(4)
-        eff_w_dtype        = Signal(4)
-        eff_m_valid        = Signal(8)
-        eff_out_dtype      = Signal(4)
-        eff_fused_lut      = Signal()
-        eff_asym_w_zp      = Signal()
-        eff_modifier_flag  = Signal()
-        eff_spatial_im2col = Signal()
-        eff_in_base        = Signal(32)
-        eff_weight_base    = Signal(32)
-        eff_epi_base       = Signal(32)
-        eff_out_base       = Signal(32)
-        eff_in_row_stride  = Signal(32)
-        eff_out_row_stride = Signal(32)
-        eff_k_len          = Signal(32)
-        eff_out_zp         = Signal(8)
-        eff_clamp_min      = Signal(8)
-        eff_clamp_max      = Signal(8)
-        eff_reuse_epi      = Signal()
-        eff_sp_cache_reset = Signal()
-        eff_in2_base       = Signal(32)
+        cmdq_sel            = Signal()
+        eff_accum_init      = Signal()
+        eff_accum_out       = Signal()
+        eff_per_channel     = Signal()
+        eff_op_mode         = Signal(5)
+        eff_in_dtype        = Signal(4)
+        eff_w_dtype         = Signal(4)
+        eff_m_valid         = Signal(8)
+        eff_out_dtype       = Signal(4)
+        eff_fused_lut       = Signal()
+        eff_asym_w_zp       = Signal()
+        eff_modifier_flag   = Signal()
+        eff_spatial_im2col  = Signal()
+        eff_in_base         = Signal(32)
+        eff_weight_base     = Signal(32)
+        eff_epi_base        = Signal(32)
+        eff_out_base        = Signal(32)
+        eff_in_row_stride   = Signal(32)
+        eff_out_row_stride  = Signal(32)
+        eff_k_len           = Signal(32)
+        eff_out_zp          = Signal(8)
+        eff_clamp_min       = Signal(8)
+        eff_clamp_max       = Signal(8)
+        eff_reuse_epi       = Signal()
+        eff_sp_cache_reset  = Signal()
+        eff_tile_blocked_in = Signal()
+        eff_in2_base        = Signal(32)
         eff_in2_stride     = Signal(32)
         eff_spatial_cfg    = Signal(32)
         eff_window_cfg     = Signal(32)
@@ -397,8 +400,9 @@ class TileEngine(LiteXModule):
             eff_out_zp.eq(Mux(cmdq_sel, cw[8][0:8],     self.quant_cfg.fields.out_zp)),
             eff_clamp_min.eq(Mux(cmdq_sel, cw[8][8:16], self.quant_cfg.fields.clamp_min)),
             eff_clamp_max.eq(Mux(cmdq_sel, cw[8][16:24], self.quant_cfg.fields.clamp_max)),
-            eff_reuse_epi.eq(Mux(cmdq_sel, cw[8][24],    self.quant_cfg.fields.reuse_epi)),
-            eff_sp_cache_reset.eq(Mux(cmdq_sel, cw[8][25], self.quant_cfg.fields.sp_cache_reset)),
+            eff_reuse_epi.eq(Mux(cmdq_sel, cw[8][24],       self.quant_cfg.fields.reuse_epi)),
+            eff_sp_cache_reset.eq(Mux(cmdq_sel, cw[8][25],  self.quant_cfg.fields.sp_cache_reset)),
+            eff_tile_blocked_in.eq(Mux(cmdq_sel, cw[8][26], self.quant_cfg.fields.tile_blocked_in)),
             eff_in2_base.eq(Mux(cmdq_sel, cw[9],       self.in2_base.storage)),
             eff_in2_stride.eq(Mux(cmdq_sel, cw[10],    self.in2_stride.storage)),
             eff_spatial_cfg.eq(Mux(cmdq_sel, cw[11],   self.spatial_cfg.storage)),
@@ -763,10 +767,12 @@ class TileEngine(LiteXModule):
         trans_done_rdy = Signal()
         set_trans_done = Signal()
 
-        ld_k_rem   = Signal(32)
-        ld_kt_idx  = Signal(24)
-        ld_act_off = Signal(32)
-        ld_w_off   = Signal(32)
+        ld_k_rem       = Signal(32)
+        ld_kt_idx      = Signal(24)
+        ld_act_off     = Signal(32)
+        ld_act_dma_off = Signal(32)
+        ld_act_step    = Signal(32)
+        ld_w_off       = Signal(32)
         ld_buf     = Signal()
         act_wr_cnt = Signal(act_addr_bits)
         act_wr_en  = Signal()
@@ -1599,15 +1605,20 @@ class TileEngine(LiteXModule):
                 ),
             )
 
+        self.comb += ld_act_step.eq(
+            Mux(run_tile_blocked_in, Constant(tm * tk, 32), Constant(tk, 32))
+        )
+
         ld_fsm.act("IDLE",
             If(start_main,
-                NextValue(eff_m,         start_effm),
-                NextValue(act_words_eff, start_effm * act_row_words),
-                NextValue(ld_k_rem,      eff_k_len),
-                NextValue(ld_kt_idx,     0),
-                NextValue(ld_act_off,    0),
-                NextValue(ld_w_off,      0),
-                NextValue(ld_buf,        0),
+                NextValue(eff_m,          start_effm),
+                NextValue(act_words_eff,  start_effm * act_row_words),
+                NextValue(ld_k_rem,       eff_k_len),
+                NextValue(ld_kt_idx,      0),
+                NextValue(ld_act_off,     0),
+                NextValue(ld_act_dma_off, 0),
+                NextValue(ld_w_off,       0),
+                NextValue(ld_buf,         0),
                 ld_idle_chain,
             )
         )
@@ -1715,10 +1726,11 @@ class TileEngine(LiteXModule):
                     ).Else(
                         set_buf0.eq(1),
                     ),
-                    NextValue(ld_buf,     ~ld_buf),
-                    NextValue(ld_k_rem,   ld_k_rem - tk),
-                    NextValue(ld_kt_idx,  ld_kt_idx + 1),
-                    NextValue(ld_act_off, ld_act_off + tk),
+                    NextValue(ld_buf,         ~ld_buf),
+                    NextValue(ld_k_rem,       ld_k_rem - tk),
+                    NextValue(ld_kt_idx,      ld_kt_idx + 1),
+                    NextValue(ld_act_off,     ld_act_off + tk),
+                    NextValue(ld_act_dma_off, ld_act_dma_off + ld_act_step),
                     NextState("CHECK_KTILE"),
                 ),
             )
@@ -1835,7 +1847,7 @@ class TileEngine(LiteXModule):
         ld_fsm.act("ISSUE_ACT_CMD",
             *act_issue_dma_cmd(
                 ld_rd_cmd,
-                base       = eff_in_base + ld_act_off,
+                base       = eff_in_base + ld_act_dma_off,
                 row_bytes  = tk,
                 num_rows   = eff_m,
                 row_stride = eff_in_row_stride,
@@ -1927,11 +1939,12 @@ class TileEngine(LiteXModule):
                             ).Else(
                                 set_buf0.eq(1),
                             ),
-                            NextValue(ld_buf,     ~ld_buf),
-                            NextValue(ld_k_rem,   ld_k_rem - tk),
-                            NextValue(ld_kt_idx,  ld_kt_idx + 1),
-                            NextValue(ld_act_off, ld_act_off + tk),
-                            NextValue(ld_w_off,   ld_w_off + cur_w_bytes),
+                            NextValue(ld_buf,         ~ld_buf),
+                            NextValue(ld_k_rem,       ld_k_rem - tk),
+                            NextValue(ld_kt_idx,      ld_kt_idx + 1),
+                            NextValue(ld_act_off,     ld_act_off + tk),
+                            NextValue(ld_act_dma_off, ld_act_dma_off + ld_act_step),
+                            NextValue(ld_w_off,       ld_w_off + cur_w_bytes),
                             If(run_grp_quant,
                                 If((ld_grp_kt_cnt + 1) >= grp_kt_period,
                                     NextValue(ld_grp_kt_cnt, 0),
@@ -1973,11 +1986,12 @@ class TileEngine(LiteXModule):
                             ).Else(
                                 set_buf0.eq(1),
                             ),
-                            NextValue(ld_buf,     ~ld_buf),
-                            NextValue(ld_k_rem,   ld_k_rem - tk),
-                            NextValue(ld_kt_idx,  ld_kt_idx + 1),
-                            NextValue(ld_act_off, ld_act_off + tk),
-                            NextValue(ld_w_off,   ld_w_off + (tn * tk)),
+                            NextValue(ld_buf,         ~ld_buf),
+                            NextValue(ld_k_rem,       ld_k_rem - tk),
+                            NextValue(ld_kt_idx,      ld_kt_idx + 1),
+                            NextValue(ld_act_off,     ld_act_off + tk),
+                            NextValue(ld_act_dma_off, ld_act_dma_off + ld_act_step),
+                            NextValue(ld_w_off,       ld_w_off + (tn * tk)),
                             NextState("CHECK_KTILE"),
                         ).Else(
                             NextValue(w_wr_idx, w_wr_idx + 1),
@@ -2425,6 +2439,7 @@ class TileEngine(LiteXModule):
                     run_cmax_i16.eq(cmax_i16),
                     run_pad_zp_cfg.eq(eff_pad_zp_cfg),
                     run_spatial_cfg.eq(eff_spatial_cfg),
+                    run_tile_blocked_in.eq(eff_tile_blocked_in & is_mat_op & ~is_gemm_im2col),
                     cfg_err_reg.eq(0),
                     done_reg.eq(0),
                 ),

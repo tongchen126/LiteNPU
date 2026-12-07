@@ -60,6 +60,8 @@ def build_board_hardware(
     target_script: Path | str | None = None,
     soc_dir: Path | str | None = None,
     features: HWFeature | str | int | None = None,
+    npu_clk_freq: float | int | None = None,
+    onchip_arena_kb: int | None = None,
     target_args: list[str] | None = None,
     compile_gateware: bool = True,
     reuse_bitstream: bool = False,
@@ -108,6 +110,14 @@ def build_board_hardware(
                 a == "--features" or a.startswith("--features=") for a in extra_target_args
             ):
                 extra_target_args = [f"--features={HWFeature.format_expr(parsed_feats)}", *extra_target_args]
+            if npu_clk_freq is not None and not any(
+                a == "--npu-clk-freq" or a.startswith("--npu-clk-freq=") for a in extra_target_args
+            ):
+                extra_target_args = [f"--npu-clk-freq={int(round(float(npu_clk_freq)))}", *extra_target_args]
+            if onchip_arena_kb is not None and not any(
+                a == "--onchip-arena-kb" or a.startswith("--onchip-arena-kb=") for a in extra_target_args
+            ):
+                extra_target_args = [f"--onchip-arena-kb={int(onchip_arena_kb)}", *extra_target_args]
 
             cmd = [
                 sys.executable,
@@ -146,21 +156,27 @@ def build_board_hardware(
         "platform_name":      meta["platform_name"],
         "device":             meta["device"],
         "sys_clk_freq":       meta["sys_clk_freq"],
+        "npu_clk_freq":       meta["npu_clk_freq"],
+        "clock_domain":       meta["clock_domain"],
         "dma_mode":           meta["dma_mode"],
         "main_ram_base":      meta["main_ram_base"],
         "main_ram_size":      meta["main_ram_size"],
         "hw_config": {
-            "abi_version":   hw_cfg.abi_version,
-            "tile_m":        hw_cfg.tile_m,
-            "tile_n":        hw_cfg.tile_n,
-            "tile_k":        hw_cfg.tile_k,
-            "simd_k":        hw_cfg.simd_k,
-            "lanes_n":       hw_cfg.lanes_n,
-            "dma_bus_width": hw_cfg.dma_bus_width,
-            "num_engines":   hw_cfg.num_engines,
-            "features":      hw_cfg.features_expr,
-            "feature_mask":  hw_cfg.feature_mask,
-            "dtype_mask":    hw_cfg.dtype_mask,
+            "abi_version":        hw_cfg.abi_version,
+            "tile_m":             hw_cfg.tile_m,
+            "tile_n":             hw_cfg.tile_n,
+            "tile_k":             hw_cfg.tile_k,
+            "simd_k":             hw_cfg.simd_k,
+            "lanes_n":            hw_cfg.lanes_n,
+            "dma_bus_width":      hw_cfg.dma_bus_width,
+            "num_engines":        hw_cfg.num_engines,
+            "features":           hw_cfg.features_expr,
+            "feature_mask":       hw_cfg.feature_mask,
+            "dtype_mask":         hw_cfg.dtype_mask,
+            "sp_linebuf_bytes":   hw_cfg.sp_linebuf_bytes,
+            "pw_chunk_bytes":     hw_cfg.pw_chunk_bytes,
+            "onchip_arena_bytes": hw_cfg.onchip_arena_bytes,
+            "onchip_arena_kb":    hw_cfg.onchip_arena_kb,
         },
         "files": {
             "csr_csv":          csr_dst,
@@ -186,7 +202,11 @@ def build_board_hardware(
         print(f"LiteXNN Board Hardware Artifacts Ready: {out_dir}")
         print("=" * 80)
         print(f"  Platform      : {hw_manifest['platform_name']} ({hw_manifest['device'] or 'generic'})")
-        print(f"  Sys Clock     : {hw_manifest['sys_clk_freq'] / 1e6:.1f} MHz  |  DMA: {hw_manifest['dma_mode']} ({hw_cfg.dma_bus_width}-bit)")
+        print(
+            f"  Sys Clock     : {hw_manifest['sys_clk_freq'] / 1e6:.1f} MHz  |  "
+            f"NPU Clock: {hw_manifest['npu_clk_freq'] / 1e6:.2f} MHz ({hw_manifest['clock_domain']})  |  "
+            f"DMA: {hw_manifest['dma_mode']} ({hw_cfg.dma_bus_width}-bit)  |  OnChip: {hw_cfg.onchip_arena_kb} KiB"
+        )
         print(f"  Tile Config   : TM={hw_cfg.tile_m}, TN={hw_cfg.tile_n}, TK={hw_cfg.tile_k}, SIMD_K={hw_cfg.simd_k}, LANES_N={hw_cfg.lanes_n} | Features={hw_cfg.features_expr} (0x{hw_cfg.feature_mask:02x})")
         print(f"  Bitstream     : {bit_dst or '(not compiled; --no-compile-gateware)'}")
         print(f"  ROM BIOS      : {bios_dst or '(none)'}")
@@ -213,6 +233,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--soc-dir",             default=None, type=Path,                help="Existing LiteX SoC `--output-dir` to package without re-running target script.")
     p.add_argument("--output-dir",          required=True, type=Path,               help="Destination hardware artifacts directory.")
     p.add_argument("--features",            default="CNN", type=str,                help="LiteXNN `HWFeature` expression forwarded to target build (default: 'CNN').")
+    p.add_argument("--npu-clk-freq",        default=None, type=float,               help="Optional independent TileEngine clock frequency in Hz forwarded to target build.")
+    p.add_argument("--onchip-arena-kb",     default=None, type=int,                 help="Optional on-chip Block-RAM scratchpad capacity in KiB forwarded to target build.")
     p.add_argument("--no-compile-gateware", action="store_true",                    help="Elaborate SoC + compile BIOS & scheduler FW without running Vivado synthesis.")
     p.add_argument("--reuse-bitstream",     action="store_true",                    help="Skip re-running target script if `<soc-dir>/gateware/*.bit` already exists.")
     p.add_argument("--sched-debug",         default=SchedDebugLevel.INFO, type=SchedDebugLevel.parse,
@@ -234,6 +256,8 @@ def main(argv: list[str] | None = None) -> int:
         target_script    = args.target,
         soc_dir          = args.soc_dir,
         features         = args.features if args.soc_dir is None or args.target is not None else None,
+        npu_clk_freq     = args.npu_clk_freq,
+        onchip_arena_kb  = args.onchip_arena_kb,
         target_args      = remainder,
         compile_gateware = not args.no_compile_gateware,
         reuse_bitstream  = args.reuse_bitstream,

@@ -79,7 +79,8 @@ int main(void)
 
     printf("[HW_CAPS] {\"rc\":%d,\"caps0\":\"0x%08lx\",\"caps1\":\"0x%08lx\","
            "\"dtype_mask\":\"0x%08lx\",\"feature_mask\":\"0x%08lx\",\"abi\":%u,\"tile_m\":%u,\"tile_n\":%u,"
-           "\"tile_k\":%u,\"simd_k\":%u,\"lanes_n\":%u,\"dma_bytes\":%u,\"num_engines\":%u}\n",
+           "\"tile_k\":%u,\"simd_k\":%u,\"lanes_n\":%u,\"dma_bytes\":%u,\"num_engines\":%u,"
+           "\"onchip_arena_bytes\":%lu}\n",
            caps_rc,
            (unsigned long)raw_caps0,
            (unsigned long)raw_caps1,
@@ -92,7 +93,8 @@ int main(void)
            (unsigned)caps.simd_k,
            (unsigned)caps.lanes_n,
            (unsigned)caps.dma_bytes,
-           (unsigned)caps.num_engines);
+           (unsigned)caps.num_engines,
+           (unsigned long)caps.onchip_arena_bytes);
 #endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO */
 
     uintptr_t csr_tbl_base = litexnn_hal_sched_get_table_base();

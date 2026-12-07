@@ -200,8 +200,40 @@ static inline void *litexnn_memset(void *dst, int val, size_t n)
 #define LITEXNN_CMDQ_STATUS_ERR          (1u << 2)
 #define LITEXNN_CMDQ_STATUS_DMA_ERR      (1u << 3)
 #define LITEXNN_CMDQ_STATUS_CFG_ERR      (1u << 4)
-#define LITEXNN_CMDQ_STATUS_DEPTH_SHIFT  8u
-#define LITEXNN_CMDQ_STATUS_DEPTH_MASK   0xFFu
+#define LITEXNN_CMDQ_STATUS_DEPTH_SHIFT     8u
+#define LITEXNN_CMDQ_STATUS_DEPTH_MASK      0xFFu
+#define LITEXNN_CMDQ_STATUS_ONCHIP_KB_SHIFT 16u
+#define LITEXNN_CMDQ_STATUS_ONCHIP_KB_MASK  0xFFFFu
+
+/*
+ * Architecture-safe virtual pointer encoding for On-Chip Block RAM Scratchpad offsets:
+ *   - 32-bit RV32: `0x80000000 | sc_off` (disjoint from DDR `0x40000000..0x4FFFFFFF` & CSRs `0xF0000000+`).
+ *   - 64-bit Host: `0x4F4E434880000000ULL | sc_off` (disjoint from canonical user-space `0x00007f..` addresses).
+ */
+#if UINTPTR_MAX > 0xFFFFFFFFUL
+#define LITEXNN_ONCHIP_VIRT_BASE ((uintptr_t)0x4F4E434880000000ULL)
+#define LITEXNN_ONCHIP_VIRT_MASK ((uintptr_t)0xFFFFFFFFF0000000ULL)
+#else
+#define LITEXNN_ONCHIP_VIRT_BASE ((uintptr_t)0x80000000UL)
+#define LITEXNN_ONCHIP_VIRT_MASK ((uintptr_t)0xF0000000UL)
+#endif
+
+#define LITEXNN_ONCHIP_PTR_OFF_MASK ((uintptr_t)0x0FFFFFFFUL)
+
+static inline int litexnn_is_onchip_ptr(const void *ptr)
+{
+    return (ptr != NULL) && ((((uintptr_t)ptr) & LITEXNN_ONCHIP_VIRT_MASK) == LITEXNN_ONCHIP_VIRT_BASE);
+}
+
+static inline void *litexnn_onchip_ptr_from_off(uint32_t arena_or_dma_off)
+{
+    return (void *)(LITEXNN_ONCHIP_VIRT_BASE | ((uintptr_t)arena_or_dma_off & LITEXNN_ONCHIP_PTR_OFF_MASK));
+}
+
+static inline uint32_t litexnn_onchip_off_from_ptr(const void *ptr)
+{
+    return (uint32_t)(((uintptr_t)ptr) & LITEXNN_ONCHIP_PTR_OFF_MASK);
+}
 
 #define LITEXNN_FLAG_ACCUM_INIT      (1u << 0)
 #define LITEXNN_FLAG_ACCUM_OUT       (1u << 1)
@@ -211,9 +243,10 @@ static inline void *litexnn_memset(void *dst, int val, size_t n)
 #define LITEXNN_FLAG_MODIFIER        (1u << 30)
 #define LITEXNN_FLAG_SPATIAL_IM2COL  (1u << 31)
 
-#define LITEXNN_WINDOW_REUSE_LUT     (1u << 31)
-#define LITEXNN_QUANT_REUSE_EPI      (1u << 24)
-#define LITEXNN_QUANT_SP_CACHE_RESET (1u << 25)
+#define LITEXNN_WINDOW_REUSE_LUT      (1u << 31)
+#define LITEXNN_QUANT_REUSE_EPI       (1u << 24)
+#define LITEXNN_QUANT_SP_CACHE_RESET  (1u << 25)
+#define LITEXNN_QUANT_TILE_BLOCKED_IN (1u << 26)
 
 /* `window_cfg[7:0]` auxiliary mode bits for `SPATIAL2D` ops */
 #define LITEXNN_SPATIAL_AUX_GLOBAL_POOL (1u << 0)
@@ -263,6 +296,7 @@ typedef struct {
     uint8_t  num_engines;
     uint32_t dtype_mask;
     uint32_t feature_mask;
+    uint32_t onchip_arena_bytes;
 } litexnn_hw_caps_t;
 
 /* Single Hardware Tile / Streaming Job Descriptor */
@@ -295,9 +329,9 @@ typedef struct {
     int8_t        clamp_max;      /* Clamp max byte (int8 for INT8, uint8 for UINT8) */
     uint8_t       m_valid;        /* 0 = full TILE_M rows; 1..TILE_M = valid rows for this tile */
     uint8_t       spatial_im2col; /* 1 = on-the-fly 2D sliding-window im2col on GEMM (`SPATIAL2D`) */
-    uint8_t       reuse_epi;      /* 1 = reuse resident EpilogueParamBuffer when `epi_base` matches */
-    uint8_t       sp_cache_reset; /* 1 = force Spatial2DUnit line-buffer invalidation on tile start */
-    uint8_t       reserved_pad;
+    uint8_t       reuse_epi;       /* 1 = reuse resident EpilogueParamBuffer when `epi_base` matches */
+    uint8_t       sp_cache_reset;  /* 1 = force Spatial2DUnit line-buffer invalidation on tile start */
+    uint8_t       tile_blocked_in; /* 1 = input activation stored in `[M/TM, K/TK, TM, TK]` tile blocks */
     uint32_t      tile_coord;     /* [31:16]=out_w, [15:0]=oh_start (`SPATIAL2D`) */
     uint32_t      in2_raw_u32;    /* Raw 32-bit `in2_base` override (`[31:16]=ow_start, [15:0]=c_blocks`) */
 } litexnn_tile_desc_t;

@@ -278,6 +278,16 @@ def parse_soc_metadata(soc_or_hw_dir: Path | str) -> dict:
         or build_info.get("soc", {}).get("sys_clk_freq")
         or 100_000_000
     )
+    npu_clk_freq = int(
+        hw_manifest.get("npu_clk_freq")
+        or constants.get("litexnn_npu_clk_freq")
+        or sys_clk_freq
+    )
+    clock_domain = str(
+        hw_manifest.get("clock_domain")
+        or str(constants.get("litexnn_clock_domain", "sys")).strip('"')
+        or "sys"
+    )
     platform_name = str(
         hw_manifest.get("platform_name")
         or constants.get("config_platform_name")
@@ -311,6 +321,8 @@ def parse_soc_metadata(soc_or_hw_dir: Path | str) -> dict:
         "platform_name":      platform_name,
         "device":             device,
         "sys_clk_freq":       sys_clk_freq,
+        "npu_clk_freq":       npu_clk_freq,
+        "clock_domain":       clock_domain,
         "dma_mode":           dma_mode,
         "main_ram_base":      main_ram_base,
         "main_ram_size":      main_ram_size,
@@ -731,8 +743,92 @@ class LXSLClient:
             time.sleep(poll_interval)
         raise TimeoutError("Timed out waiting for LiteXNN scheduler pending queue to drain.")
 
+    def read_xadc(self, csr_or_dir: Path | str) -> dict[str, float | int]:
+        return read_xadc_telemetry(self, csr_or_dir)
+
     def reboot(self) -> None:
         self.send_command(SerialCmd.REBOOT, b"", expect_reply=False)
+
+
+# 7-Series XADC Live Telemetry Helper (`CSR_XADC_*` over `LXSLClient.read_mem`) --------------------
+
+def convert_xadc_raw_sample(
+    raw_temp: int,
+    raw_vccint: int | None = None,
+    raw_vccaux: int | None = None,
+    raw_vccbram: int | None = None,
+    *,
+    temp_divisor: int = 4096,
+    voltage_divisor: int = 4096,
+) -> dict[str, float | int]:
+    """Convert raw 12-bit Xilinx 7-Series `S7SystemMonitor` codes into Celsius & Volts."""
+    t_mask = max(1, int(temp_divisor)) - 1
+    v_mask = max(1, int(voltage_divisor)) - 1
+    t_code = int(raw_temp) & t_mask
+    out: dict[str, float | int] = {
+        "raw_temperature": t_code,
+        "temp_c":          round((float(t_code) * 503.975 / float(temp_divisor)) - 273.15, 2),
+    }
+    for key, val in (("vccint", raw_vccint), ("vccaux", raw_vccaux), ("vccbram", raw_vccbram)):
+        if val is not None:
+            v_code = int(val) & v_mask
+            out[f"raw_{key}"] = v_code
+            out[f"{key}_v"]   = round((float(v_code) * 3.0) / float(voltage_divisor), 4)
+    return out
+
+
+def read_xadc_telemetry(client: LXSLClient, csr_or_dir: Path | str) -> dict[str, float | int]:
+    """Read live FPGA die temperature & `VCCINT/VCCAUX/VCCBRAM` over `LXSL` using `csr.csv` MMIO addresses."""
+    target = Path(csr_or_dir).expanduser().resolve()
+    if target.is_dir():
+        csr_p = _first_existing([target / "csr.csv", target / "soc" / "csr.csv"])
+        if csr_p is None:
+            raise FileNotFoundError(f"Could not find csr.csv in {target}")
+        csr_path = Path(csr_p)
+    else:
+        csr_path = target
+
+    csrs, consts = parse_csr_csv(csr_path)
+    if "xadc_temperature" not in csrs:
+        raise KeyError(f"`xadc_temperature` CSR not present in {csr_path}; build SoC with XADC enabled.")
+
+    t_div = int(consts.get("xadc_hwmon_temp_divisor", 4096))
+    v_div = int(consts.get("xadc_hwmon_voltage_divisor", 4096))
+
+    # Single burst `read_mem` across `[min_addr .. max_addr + 4)` when XADC CSRs are contiguous!
+    reg_names = [n for n in ("xadc_temperature", "xadc_vccint", "xadc_vccaux", "xadc_vccbram") if n in csrs]
+    addrs     = [csrs[n] for n in reg_names]
+    min_a     = min(addrs)
+    span_b    = (max(addrs) - min_a) + 4
+    vals: dict[str, int] = {}
+    def _read_with_live_mmio_retry(addr: int, length: int, retries: int = 4) -> bytes:
+        for attempt in range(retries):
+            try:
+                return client.read_mem(addr, length)
+            except RuntimeError:
+                if attempt + 1 >= retries:
+                    raise
+                if getattr(client, "ser", None) is not None and hasattr(client.ser, "reset_input_buffer"):
+                    client.ser.reset_input_buffer()
+        raise RuntimeError("Unreachable XADC read retry exit.")
+
+    if span_b <= 64:
+        block = _read_with_live_mmio_retry(min_a, span_b)
+        for n in reg_names:
+            off     = csrs[n] - min_a
+            vals[n] = int(struct.unpack_from("<I", block, off)[0])
+    else:
+        for n in reg_names:
+            vals[n] = int(struct.unpack("<I", _read_with_live_mmio_retry(csrs[n], 4))[0])
+
+    return convert_xadc_raw_sample(
+        vals["xadc_temperature"],
+        vals.get("xadc_vccint"),
+        vals.get("xadc_vccaux"),
+        vals.get("xadc_vccbram"),
+        temp_divisor    = t_div,
+        voltage_divisor = v_div,
+    )
 
 
 # Manual Bring-Up & Debug Command Formatter --------------------------------------------------------
@@ -822,6 +918,11 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_cmd.add_argument("--port",  default="/dev/ttyUSB0")
     p_cmd.add_argument("--baud",  default=115200, type=int)
     p_cmd.add_argument("--cable", default="digilent_hs2")
+
+    p_xa = sub.add_parser("xadc", help="Read live 7-Series XADC die temperature & VCCINT/VCCAUX/VCCBRAM over LXSL.")
+    p_xa.add_argument("--dir",  required=True, type=Path, help="Hardware/SoC/bundle directory or `csr.csv` path.")
+    p_xa.add_argument("--port", default="/dev/ttyUSB0",   help="Serial UART device.")
+    p_xa.add_argument("--baud", default=115200, type=int, help="Serial UART baudrate.")
     return p
 
 
@@ -877,6 +978,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(data.hex())
         elif args.subcmd == "reboot":
             client.reboot()
+            print("Sent REBOOT frame.")
+        elif args.subcmd == "xadc":
+            print(json.dumps(read_xadc_telemetry(client, args.dir), indent=2))
             print("Sent LXSL REBOOT frame.")
     finally:
         ser.close()

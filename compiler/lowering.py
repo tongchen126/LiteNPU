@@ -14,6 +14,7 @@ import numpy as np
 from litexnn.common import (
     LITEXNN_ALIGN_BYTES,
     LOWBIT_GROUP_SIZES,
+    R0_PAD64_IN2,
     SUBFLAG_AXIS_H,
     SUBFLAG_AXIS_W,
     SUBFLAG_DECONV_INTERLEAVE,
@@ -47,7 +48,9 @@ from litexnn.compiler.lowering_passes import (
     _bmm_can_hw,
     _bmm_dims,
     _build_alias_map,
+    _compute_pad64_roots,
     _compute_strided_roots,
+    _compute_tile_blocked_roots,
     _conv_can_use_spatial_im2col,
     _conv_or_gemm_needs_im2col,
     _decompose_conv_transpose_layers,
@@ -58,6 +61,7 @@ from litexnn.compiler.lowering_passes import (
     _plan_static_arena,
     _resolve_alias_root,
     _spatial_dw_or_pool_can_hw,
+    _tensor_root_stride,
     _transpose_can_hw,
 )
 
@@ -186,6 +190,11 @@ class LoweredProgram:
     input_dtype:       DType     = DType.INT8
     output_dtype:      DType     = DType.INT8
     required_features: HWFeature = HWFeature.CORE_BASE
+    onchip_bytes_used: int       = 0
+
+    @property
+    def required_onchip_kb(self) -> int:
+        return align_up(self.onchip_bytes_used, 1024) // 1024
 
 
 # Shared Descriptor, Blob & Feature Helpers --------------------------------------------------------
@@ -460,6 +469,9 @@ def _pack_linear_group(
 def lower_graph_ir(
     graph_ir: GraphIR,
     hw_config: HardwareConfig = HardwareConfig(),
+    *,
+    allow_tile_blocked: bool = True,
+    allow_pad64: bool = True,
 ) -> LoweredProgram:
     """Lower canonical `GraphIR` into tile-aligned `LayerDesc`s, packed weights, and epilogue tables."""
     hw_config.validate()
@@ -486,9 +498,21 @@ def lower_graph_ir(
         layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name,
         hw_config, alias_parent, reshaped_roots,
     )
-    arena_plan, arena_bytes, scratch_offset, scratch_bytes = _plan_static_arena(
+    tile_blocked_roots           = _compute_tile_blocked_roots(
+        layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name,
+        hw_config, alias_parent, reshaped_roots, enabled=allow_tile_blocked,
+    )
+    pad64_roots                  = _compute_pad64_roots(
+        layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name,
+        hw_config, alias_parent, reshaped_roots, strided_roots, tile_blocked_roots,
+        enabled=allow_pad64,
+    )
+    arena_plan, arena_bytes, scratch_offset, scratch_bytes, onchip_bytes_used = _plan_static_arena(
         layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name,
         hw_config, alias_parent, strided_roots,
+        pad64_roots        = pad64_roots,
+        tile_blocked_roots = tile_blocked_roots,
+        reshaped_roots     = reshaped_roots,
     )
 
     blobs                       = _PackageBlobBuilder()
@@ -504,8 +528,12 @@ def lower_graph_ir(
         r_out           = _resolve_alias_root(alias_parent, layer.output)
         in1_strided     = (r_in1 in strided_roots)
         out_strided     = (r_out in strided_roots)
-        s1_stride       = align_up(layer.in_c, tn)  if in1_strided else layer.in_c
-        dst_stride      = align_up(layer.out_c, tn) if out_strided else layer.out_c
+        in1_pad64       = (r_in1 in pad64_roots)
+        out_pad64       = (r_out in pad64_roots)
+        in1_tb          = (r_in1 in tile_blocked_roots)
+        out_tb          = (r_out in tile_blocked_roots)
+        s1_stride       = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_pad64)
+        dst_stride      = _tensor_root_stride(layer.out_c, tn, out_strided, out_pad64)
         in_off          = arena_plan[layer.inputs[0]].offset
         out_off         = arena_plan[layer.output].offset
         out_dtype_field = (int(layer.quant_scheme) << 8) | int(layer.out_dtype)
@@ -516,6 +544,14 @@ def lower_graph_ir(
             base_flags |= LayerFlags.STRIDED_IN
         if out_strided:
             base_flags |= LayerFlags.STRIDED_OUT
+        if in1_pad64:
+            base_flags |= LayerFlags.PAD64_IN
+        if out_pad64:
+            base_flags |= LayerFlags.PAD64_OUT
+        if in1_tb:
+            base_flags |= LayerFlags.TILE_BLOCKED_IN
+        if out_tb:
+            base_flags |= LayerFlags.TILE_BLOCKED_OUT
 
         sub_flags = SUBFLAG_PRE_LUT_UINT8 if (layer.fused_lut and layer.pre_lut_dtype == DType.UINT8) else 0
 
@@ -572,7 +608,9 @@ def lower_graph_ir(
                         f"but target features={hw_config.features_expr!r}."
                     )
 
-            use_sp_im2col = can_hw_linear and _conv_can_use_spatial_im2col(layer, in1_strided, hw_config)
+            use_sp_im2col = can_hw_linear and _conv_can_use_spatial_im2col(
+                layer, in1_strided, hw_config, in1_pad64, in1_tb
+            )
             c_in_g        = layer.in_c // groups
             w_group_blobs = []
             epi_group_raw = []
@@ -598,7 +636,9 @@ def lower_graph_ir(
                 if is_w4:
                     req_features |= HWFeature.LOWBIT
                 m_padded     = align_up(m_logical, tm)
-                needs_im2col = (not use_sp_im2col) and _conv_or_gemm_needs_im2col(layer, in1_strided, hw_config)
+                needs_im2col = (not use_sp_im2col) and _conv_or_gemm_needs_im2col(
+                    layer, in1_strided, hw_config, in1_pad64, in1_tb
+                )
                 if use_sp_im2col:
                     flags        |= LayerFlags.SPATIAL_IM2COL
                     req_features |= HWFeature.SPATIAL2D
@@ -674,7 +714,7 @@ def lower_graph_ir(
             )
             epi_pkg_off = blobs.append_epilogue(epi_raw, layer)
 
-            can_hw = has_spatial2d and _spatial_dw_or_pool_can_hw(layer, in1_strided, hw_config)
+            can_hw = has_spatial2d and _spatial_dw_or_pool_can_hw(layer, in1_strided, hw_config, in1_pad64)
             flags  = base_flags | LayerFlags.PER_CHANNEL_REQ
             if can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
@@ -807,7 +847,7 @@ def lower_graph_ir(
             if not layer.count_include_pad and (pt, pl, pb, pr) != (0, 0, 0, 0):
                 sub_flags |= SUBFLAG_POOL_EXCLUDE_PAD
 
-            can_hw = has_spatial2d and _spatial_dw_or_pool_can_hw(layer, in1_strided, hw_config)
+            can_hw = has_spatial2d and _spatial_dw_or_pool_can_hw(layer, in1_strided, hw_config, in1_pad64)
             if can_hw and (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut):
                 if not has_pointwise:
                     can_hw = False
@@ -876,7 +916,8 @@ def lower_graph_ir(
         elif layer.op_type in (OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL):
             r_in2       = _resolve_alias_root(alias_parent, layer.inputs[1])
             in2_strided = (r_in2 in strided_roots)
-            s2_stride   = align_up(layer.in_c, tn) if in2_strided else layer.in_c
+            in2_pad64   = (r_in2 in pad64_roots)
+            s2_stride   = _tensor_root_stride(layer.in_c, tn, in2_strided, in2_pad64)
             in2_off     = arena_plan[layer.inputs[1]].offset
 
             if layer.in2_dtype == DType.UINT8:
@@ -890,7 +931,11 @@ def lower_graph_ir(
             if layer.fused_lut:
                 flags |= LayerFlags.FUSED_LUT
 
-            can_flat          = not layer.broadcast_in2 and not in1_strided and not in2_strided and not out_strided
+            can_flat = (
+                not layer.broadcast_in2 and
+                not in1_strided and not in2_strided and not out_strided and
+                not in1_pad64 and not in2_pad64 and not out_pad64
+            )
             row_bytes_aligned = align_up(layer.out_c, dma_bytes)
             can_row_hw        = (
                 (s1_stride % dma_bytes == 0) and
@@ -929,6 +974,7 @@ def lower_graph_ir(
                 in2_off          = in2_off,
                 out_off          = out_off,
                 epilogue_pkg_off = epi_pkg_off,
+                reserved0        = R0_PAD64_IN2 if in2_pad64 else 0,
                 reserved2        = layer.in2_zp & 0xFF,
                 sub_flags        = sub_flags,
             )
@@ -937,7 +983,7 @@ def lower_graph_ir(
             assert layer.lut_bytes is not None and len(layer.lut_bytes) == 256
             epi_pkg_off = blobs.append_epilogue(layer.lut_bytes)
             flags       = base_flags
-            can_flat    = (not in1_strided) and (not out_strided)
+            can_flat    = (not in1_strided) and (not out_strided) and (not in1_pad64) and (not out_pad64)
             can_row_hw  = (
                 (s1_stride % dma_bytes == 0) and
                 (dst_stride % dma_bytes == 0) and
@@ -998,7 +1044,7 @@ def lower_graph_ir(
                     (dst_stride % dma_bytes == 0) and
                     (
                         (layer.in_c % dma_bytes == 0) or
-                        (out_strided and (layer.aux_offset + layer.in_c == layer.out_c) and
+                        ((out_strided or out_pad64) and (layer.aux_offset + layer.in_c == layer.out_c) and
                          (layer.aux_offset + align_up(layer.in_c, dma_bytes) <= dst_stride))
                     )
                 )
@@ -1038,7 +1084,7 @@ def lower_graph_ir(
                         (dst_stride % dma_bytes == 0) and
                         (
                             (layer.out_c % dma_bytes == 0) or
-                            (out_strided and (c0 + row_b <= s1_stride) and (row_b <= dst_stride))
+                            ((out_strided or out_pad64) and (c0 + row_b <= s1_stride) and (row_b <= dst_stride))
                         )
                     )
             if has_pointwise and can_hw:
@@ -1133,7 +1179,8 @@ def lower_graph_ir(
                 (r_in2 in strided_roots) or
                 (b_tot_rows == 1 and align_up(b_cols, tn) > b_cols and (align_up(b_cols, tn) % dma_bytes) == 0)
             )
-            in2_off = arena_plan[layer.inputs[1]].offset
+            in2_pad64 = (r_in2 in pad64_roots)
+            in2_off   = arena_plan[layer.inputs[1]].offset
 
             if layer.in2_dtype == DType.UINT8:
                 sub_flags |= SUBFLAG_IN2_UINT8
@@ -1148,7 +1195,7 @@ def lower_graph_ir(
 
             k_padded  = align_up(layer.in_c, tk)
             n_padded  = align_up(layer.out_c, tn)
-            can_hw    = _bmm_can_hw(layer, in1_strided, in2_strided, hw_config)
+            can_hw    = _bmm_can_hw(layer, in1_strided, in2_strided, hw_config, in1_pad64, in2_pad64)
             raw_b_arr = np.asarray(layer.raw_bias_i32, dtype=np.int32).reshape(-1) if layer.raw_bias_i32 is not None else np.zeros((1,), dtype=np.int32)
             mult_arr  = np.asarray(layer.mult_i32, dtype=np.int32).reshape(-1)
             rsh_arr   = np.asarray(layer.rshift_u8, dtype=np.uint8).reshape(-1)
@@ -1211,6 +1258,7 @@ def lower_graph_ir(
                 in2_off          = in2_off,
                 out_off          = out_off,
                 epilogue_pkg_off = epi_pkg_off,
+                reserved0        = R0_PAD64_IN2 if in2_pad64 else 0,
                 reserved2        = layer.in2_zp & 0xFF,
                 aux_u16          = batch,
                 sub_flags        = sub_flags,
@@ -1222,7 +1270,7 @@ def lower_graph_ir(
                 layer.in_dtype == DType.UINT8 or layer.out_dtype == DType.UINT8,
                 "Transpose", layer, hw_config,
             )
-            can_hw = _transpose_can_hw(layer, in1_strided, out_strided, hw_config)
+            can_hw = _transpose_can_hw(layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64)
             flags  = base_flags
             if can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
@@ -1232,7 +1280,7 @@ def lower_graph_ir(
                 m_r        = layer.out_c
                 hw_out_str = (
                     dst_stride
-                    if (out_strided and dst_stride >= align_up(m_r, tm) and (dst_stride % dma_bytes) == 0)
+                    if ((out_strided or out_pad64) and dst_stride >= align_up(m_r, tm) and (dst_stride % dma_bytes) == 0)
                     else align_up(m_r, tm)
                 )
                 m_padded = min(65535, batch * align_up(m_r, tm)) if can_hw else min(65535, layer.out_h * layer.out_w)
@@ -1298,7 +1346,7 @@ def lower_graph_ir(
 
             m_rows    = layer.out_h * layer.out_w
             row_bytes = align_up(layer.in_c, dma_bytes)
-            can_hw    = _norm_or_softmax_can_hw(layer, in1_strided, out_strided, hw_config)
+            can_hw    = _norm_or_softmax_can_hw(layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64)
             flags     = base_flags
             if per_ch:
                 flags |= LayerFlags.PER_CHANNEL_REQ
@@ -1307,7 +1355,7 @@ def lower_graph_ir(
             if can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
                 req_features |= HWFeature.TRANSFORMER
-                n_padded      = dst_stride if out_strided else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
+                n_padded      = dst_stride if (out_strided or out_pad64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
             else:
                 n_padded = dst_stride
 
@@ -1337,14 +1385,14 @@ def lower_graph_ir(
 
             m_rows    = layer.out_h * layer.out_w
             row_bytes = align_up(layer.in_c, dma_bytes)
-            can_hw    = _norm_or_softmax_can_hw(layer, in1_strided, out_strided, hw_config)
+            can_hw    = _norm_or_softmax_can_hw(layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64)
             flags     = base_flags
             if layer.fused_lut:
                 flags |= LayerFlags.FUSED_LUT
             if can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
                 req_features |= HWFeature.TRANSFORMER
-                n_padded      = dst_stride if out_strided else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
+                n_padded      = dst_stride if (out_strided or out_pad64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
             else:
                 n_padded = dst_stride
 
@@ -1369,7 +1417,7 @@ def lower_graph_ir(
                 op_type         = OpType.ARGMAX,
                 act_type        = ActType.NONE,
                 out_dtype_field = out_dtype_field,
-                flags           = base_flags & LayerFlags.STRIDED_IN,
+                flags           = base_flags & (LayerFlags.STRIDED_IN | LayerFlags.PAD64_IN),
                 m_padded        = layer.in_h * layer.in_w,
                 n_padded        = 1,
                 k_padded        = s1_stride,
@@ -1415,4 +1463,5 @@ def lower_graph_ir(
         input_dtype       = graph_ir.input_dtype,
         output_dtype      = graph_ir.output_dtype,
         required_features = req_features,
+        onchip_bytes_used = onchip_bytes_used,
     )
