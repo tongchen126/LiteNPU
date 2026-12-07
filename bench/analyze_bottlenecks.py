@@ -1696,8 +1696,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description = "Run comprehensive multi-feature / multi-model bottleneck & roofline analysis on connected LiteXNN FPGA.",
     )
-    p.add_argument("--suite",         choices=["step10", "legacy"], default="step10",
-                   help="Benchmark suite to run: `step10` (Phase 1–4 6-bitstream ablation) or `legacy` (single `--soc-dir`).")
+    p.add_argument("--suite",         choices=["step10", "legacy", "models", "cmd_ring_ab"], default="step10",
+                   help="Suite: `step10`, `legacy`, `models` (Levels 1–3 real models), or `cmd_ring_ab` (CommandRing ON vs OFF).")
+    p.add_argument("--backends",      default="emulator,c_sw",
+                   help="Comma-separated backends for `--suite models` (`emulator,c_sw,fpga`).")
     p.add_argument("--hw-builds-dir", default="/tmp/opencode/litexnn/hw_builds", type=Path,
                    help="Directory containing `{core_base,cnn,seq_tf,vit,cnn_lowbit,full}` pre-built bitstreams & firmwares.")
     p.add_argument("--soc-dir",       default="/tmp/opencode/litexnn/soc_xc7k70t", type=Path,
@@ -1718,6 +1720,30 @@ def main(argv: list[str] | None = None) -> int:
     args     = build_arg_parser().parse_args(argv)
     work_dir = args.work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.suite in ("models", "cmd_ring_ab"):
+        from litexnn.bench.runners import run_benchmark_suite, write_benchmark_reports
+        b_list  = [b.strip() for b in args.backends.split(",") if b.strip()]
+        hw_path = args.soc_dir.resolve() if ("fpga" in b_list or args.soc_dir.is_dir()) else None
+        rep = run_benchmark_suite(
+            work_dir         = work_dir,
+            backends         = b_list,
+            levels           = (1, 2, 3),
+            hw_dir           = hw_path,
+            compare_cmd_ring = (args.suite == "cmd_ring_ab"),
+            port             = args.port,
+            baud             = args.baud,
+            cable            = args.cable,
+            load_bitstream   = args.load,
+            echo_uart        = args.echo_uart,
+        )
+        paths = write_benchmark_reports(rep, work_dir, stem=f"{args.suite}_report")
+        if args.out_json is not None:
+            args.out_json.resolve().write_text(Path(paths["json_path"]).read_text(encoding="utf-8"), encoding="utf-8")
+        if args.out_md is not None:
+            args.out_md.resolve().write_text(Path(paths["md_path"]).read_text(encoding="utf-8"), encoding="utf-8")
+        print(Path(paths["md_path"]).read_text(encoding="utf-8"))
+        return 0 if rep["all_0ulp_exact"] else 1
 
     if args.suite == "step10":
         rep = run_step10_silicon_suite(

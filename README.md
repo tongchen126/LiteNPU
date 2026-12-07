@@ -106,6 +106,7 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── transpose.py                        # `TileTransposeUnit` (dynamic `BMM_DYN` & `TRANSPOSE_2D`)
 │   ├── norm_reduce.py                      # `NormReduceEngine` (`LayerNorm`, `RMSNorm`, `Row-Softmax`)
 │   ├── unpack.py                           # `WeightUnpacker` (`W4A8` `128 MAC/cyc` 2x-K + `GROUP_QUANT`)
+│   ├── cmd_ring.py                         # `CommandRing` 64B burst descriptor ring & 2-cyc auto-dispatch
 │   └── engine.py                           # Top-level `TileEngine` matrix FSM & CSRs
 ├── frontend/                               # High-bandwidth memory movers
 │   └── dma.py                              # 2D strided `TensorDMA` (`LiteDRAMNativePort` / Wishbone)
@@ -121,11 +122,15 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`
 │   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`
 │   └── transport.py                        # `python3 deploy/transport.py` (SFL + live `LXSL` UART protocol)
-├── bench/                                  # Hardware verification, profiler & roofline benchmark suite
+├── bench/                                  # Modular cross-platform accuracy, profiler & roofline suite (`bench/README.md`)
+│   ├── README.md                           # `bench/` subpackage architecture, Level 1–3 model zoo & CLI guide
 │   ├── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`
-│   ├── analyze_bottlenecks.py              # Comprehensive silicon operator, W4A8 & roofline analyzer
+│   ├── analyze_bottlenecks.py              # Comprehensive silicon operator, W4A8, CommandRing A/B & roofline CLI
 │   ├── workloads.py                        # Parametric operator, W4A8 scaling & E2E ONNX benchmark builders
-│   └── profiler.py                         # `[SCHED]` log parser, linear K-tile fitter & roofline model
+│   ├── profiler/                           # `[SCHED]` log parser, linear K-tile fitter & Roofline analyzer
+│   ├── bottlenecks/                        # Operator microbenches, W4A8 scaling, CommandRing A/B & ablation suites
+│   ├── models/                             # Cached Level 1–3 real trained models & datasets (`/tmp/opencode/litexnn/bench_cache`)
+│   └── runners/                            # Unified `emulator`/`c_sw`/`fpga` runner (`python3 bench/runners/cli.py`)
 ├── doc/                                    # Architecture & operator extensibility design / silicon reports
 │   ├── 20261206_operator-extensibility-impl.md
 │   └── 20261206_operator-extensibility-final-report.md
@@ -163,7 +168,8 @@ All tools are invoked directly as standard Python scripts (`python3 <script>.py 
 | `python3 deploy/bundle.py` | `litexnn.deploy.bundle` | **Stage 2**: Pack hardware artifacts + `.onnx`/`.pkg.bin` models (+ optional initial inputs) into a bootable bundle (`boot.json`, `job_table.bin`, `payload.bin`). |
 | `python3 deploy/transport.py` | `litexnn.deploy.transport` | Upload bundles via BIOS `serialboot`, inspect live scheduler `status`, read/write DDR (`read-mem`), `reboot`, or print manual helper `commands`. |
 | `python3 bench/run_hw_test.py` | `litexnn.bench.run_hw_test` | **Stage 3**: Program FPGA, boot bundle, verify 0-ULP bit-exactness vs `GoldenTileEmulator`, test dynamic `LXSL` jobs, and record GOPS telemetry. |
-| `python3 bench/analyze_bottlenecks.py` | `litexnn.bench.analyze_bottlenecks` | Run multi-bitstream operator speedups, `W4A8` vs `W8A8` scaling, progressive `HWFeature` ablation, and roofline profiling (`--suite step10`). |
+| `python3 bench/analyze_bottlenecks.py` | `litexnn.bench.analyze_bottlenecks` | Run multi-bitstream operator speedups, `W4A8` vs `W8A8` scaling, `CommandRing` ON vs OFF A/B comparison, and roofline profiling (`--suite {step10,models,cmd_ring_ab,legacy}`). |
+| `python3 bench/runners/cli.py` | `litexnn.bench.runners.cli` | Unified cross-backend (`emulator,c_sw,fpga`) Level 1–3 real model accuracy (Top-1 / IoU / Cosine vs FP32) + Roofline GOPS runner (see [`bench/README.md`](./bench/README.md)). |
 | `python3 test/verify_harness.py` | `test.harness.cli` | Reusable parameterized 0-ULP verification harness across scales, odd dimensions, 6 distributions, `xsim`, and FPGA `--load` (see [`test/README.md`](./test/README.md)). |
 
 ---

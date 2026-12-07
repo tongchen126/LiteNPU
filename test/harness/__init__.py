@@ -7,6 +7,7 @@
 """Reusable parameterized multi-scale, multi-distribution, multi-tier verification harness (`test.harness`)."""
 
 from test.harness.backends import (
+    LITEXNN_ERR_ALIGNMENT,
     LITEXNN_ERR_BOUNDS,
     LITEXNN_ERR_HAL_CFG,
     LITEXNN_ERR_HAL_DMA,
@@ -16,6 +17,7 @@ from test.harness.backends import (
     AlignedBuffer,
     CContext,
     CHwCaps,
+    CHwTileDesc,
     CLayerProf,
     CRunStats,
     CTileDesc,
@@ -78,12 +80,14 @@ __all__ = [
     "CANONICAL_DISTRIBUTIONS",
     "VIVADO_BIN",
     "LITEXNN_OK",
+    "LITEXNN_ERR_ALIGNMENT",
     "LITEXNN_ERR_HW_CAPS_MISMATCH",
     "LITEXNN_ERR_HAL_DMA",
     "LITEXNN_ERR_HAL_CFG",
     "LITEXNN_ERR_BOUNDS",
     "AlignedBuffer",
     "CHwCaps",
+    "CHwTileDesc",
     "CLayerProf",
     "CRunStats",
     "CContext",

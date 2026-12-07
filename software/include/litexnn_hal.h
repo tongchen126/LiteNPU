@@ -185,6 +185,24 @@ static inline void *litexnn_memset(void *dst, int val, size_t n)
 #define LITEXNN_STATUS_DMA_ERR       (1u << 2)
 #define LITEXNN_STATUS_CFG_ERR       (1u << 3)
 
+/* Hardware Tile Descriptor Ring (`CommandRing`) CSR bits & sizing */
+#define LITEXNN_HW_DESC_BYTES            64u
+#define LITEXNN_HW_DESC_WORDS            16u
+#define LITEXNN_CMD_RING_DEFAULT_CAP     2048u
+#define LITEXNN_BAKED_CACHE_SLOTS        4u
+#define LITEXNN_BAKED_MAX_SEGMENTS       16u
+
+#define LITEXNN_CMDQ_CTRL_START          (1u << 0)
+#define LITEXNN_CMDQ_CTRL_ABORT          (1u << 1)
+
+#define LITEXNN_CMDQ_STATUS_BUSY         (1u << 0)
+#define LITEXNN_CMDQ_STATUS_DONE         (1u << 1)
+#define LITEXNN_CMDQ_STATUS_ERR          (1u << 2)
+#define LITEXNN_CMDQ_STATUS_DMA_ERR      (1u << 3)
+#define LITEXNN_CMDQ_STATUS_CFG_ERR      (1u << 4)
+#define LITEXNN_CMDQ_STATUS_DEPTH_SHIFT  8u
+#define LITEXNN_CMDQ_STATUS_DEPTH_MASK   0xFFu
+
 #define LITEXNN_FLAG_ACCUM_INIT      (1u << 0)
 #define LITEXNN_FLAG_ACCUM_OUT       (1u << 1)
 #define LITEXNN_FLAG_PER_CHANNEL     (1u << 2)
@@ -279,6 +297,35 @@ typedef struct {
     uint32_t      in2_raw_u32;    /* Raw 32-bit `in2_base` override (`[31:16]=ow_start, [15:0]=c_blocks`) */
 } litexnn_tile_desc_t;
 
+/*
+ * 64-byte (`512-bit`, `16 x uint32`, `4 x 128-bit` DMA beats) Hardware CommandRing Descriptor
+ * (matches `litexnn.common.HWTileDesc` and `core/cmd_ring.py`).
+ * Naturally 4-byte aligned (without `__attribute__((packed))`) so RV32 GCC emits 16 `sw`
+ * word stores instead of 64 `sb` byte stores!
+ */
+typedef struct {
+    uint32_t flags;          /*  0: TileEngine `flags` CSR word */
+    uint32_t in_base;        /*  4: Primary input DMA byte offset */
+    uint32_t weight_base;    /*  8: Weight / BMM-LUT DMA byte offset */
+    uint32_t epi_base;       /* 12: Epilogue table DMA byte offset */
+    uint32_t out_base;       /* 16: Output sub-matrix DMA byte offset */
+    uint32_t in_row_stride;  /* 20: Input 1 row byte stride */
+    uint32_t out_row_stride; /* 24: Output row byte stride */
+    uint32_t k_len;          /* 28: Reduction length K or streaming row_bytes */
+    uint32_t quant_cfg;      /* 32: [7:0]=out_zp, [15:8]=clamp_min, [23:16]=clamp_max */
+    uint32_t in2_base;       /* 36: Secondary input DMA byte offset or SPATIAL2D raw */
+    uint32_t in2_stride;     /* 40: Secondary stride or 256B LUT DMA byte offset */
+    uint32_t spatial_cfg;    /* 44: [31:16]=in_h/ch, [15:0]=in_w/num_rows */
+    uint32_t window_cfg;     /* 48: Kernel/stride/dilation/aux + bit31 REUSE_LUT */
+    uint32_t pad_zp_cfg;     /* 52: [31:24]=pad_t, [23:16]=pad_l, [15:8]=in2_zp, [7:0]=in_zp */
+    uint32_t tile_coord;     /* 56: [31:16]=out_w, [15:0]=oh_start / eff_n */
+    uint32_t desc_meta;      /* 60: Metadata / SW emulation tag (ignored by RTL) */
+} litexnn_hw_tile_desc_t;
+
+#if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(litexnn_hw_tile_desc_t) == 64, "litexnn_hw_tile_desc_t must be 64 bytes");
+#endif
+
 /* Cumulative HAL-level hardware & cache telemetry */
 typedef struct {
     uint64_t hw_cycles;
@@ -288,11 +335,26 @@ typedef struct {
 } litexnn_hal_perf_t;
 
 /* Core HAL interface implemented by both litexnn_hal_sw.c and litexnn_hal_litex.c */
-int  litexnn_hal_read_caps(litexnn_hw_caps_t *caps);
-int  litexnn_hal_run_tile(uint8_t engine_id, const litexnn_tile_desc_t *desc,
-                          uint32_t *cycles_out, uint32_t *stall_cycles_out);
-void litexnn_hal_sync_for_device(const void *addr, uint32_t bytes);
-void litexnn_hal_sync_for_cpu(const void *addr, uint32_t bytes);
+int      litexnn_hal_read_caps(litexnn_hw_caps_t *caps);
+int      litexnn_hal_ptr_to_dma_addr(const void *ptr, uint32_t *dma_addr_out);
+void     litexnn_hal_get_desc_scratch(litexnn_hw_tile_desc_t **default_ring_out,
+                                      uint32_t *ring_cap_out,
+                                      litexnn_hw_tile_desc_t **bake_pools_out,
+                                      uint32_t *bake_slot_cap_out);
+int      litexnn_hal_run_tile(uint8_t engine_id, const litexnn_tile_desc_t *desc,
+                              uint32_t *cycles_out, uint32_t *stall_cycles_out);
+uint32_t litexnn_hal_get_cmd_ring_depth(uint8_t engine_id);
+int      litexnn_hal_pack_hw_desc(uint8_t engine_id, const litexnn_tile_desc_t *desc,
+                                  litexnn_hw_tile_desc_t *hw_desc_out);
+int      litexnn_hal_submit_desc_batch_ex(uint8_t engine_id, const litexnn_hw_tile_desc_t *descs,
+                                          uint32_t count, int flush_descs,
+                                          uint32_t *completed_out, uint32_t *err_idx_out,
+                                          uint32_t *cycles_out, uint32_t *stall_cycles_out);
+int      litexnn_hal_submit_desc_batch(uint8_t engine_id, const litexnn_hw_tile_desc_t *descs,
+                                       uint32_t count, uint32_t *completed_out, uint32_t *err_idx_out,
+                                       uint32_t *cycles_out, uint32_t *stall_cycles_out);
+void     litexnn_hal_sync_for_device(const void *addr, uint32_t bytes);
+void     litexnn_hal_sync_for_cpu(const void *addr, uint32_t bytes);
 
 void litexnn_hal_get_perf(litexnn_hal_perf_t *perf_out);
 void litexnn_hal_reset_perf(void);

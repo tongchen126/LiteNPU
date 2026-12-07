@@ -40,6 +40,7 @@ test/
 ├── test_mnist_demo.py                  # MNIST MLP & Conv+BN-fused CNN training + INT8 QDQ ONNX export
 ├── test_hw_features_and_gating.py      # `HWFeature` parser, manifest loading, sub-engine elaboration & `cfg_err` gates
 ├── test_core_subengines_rtl.py         # Migen RTL + backpressure + AXI-Stream monitor across all Phase 1–4 sub-engines
+├── test_cmd_ring.py                    # 64B `CommandRing` ABI, 2-cycle inter-tile auto-dispatch, fault halt & cross-layer 0-ULP
 └── test_e2e_operator_matrix.py         # Canonical multi-scale × 6-distribution × fallback × `xsim` 0-ULP matrix
 ```
 

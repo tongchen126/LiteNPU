@@ -369,8 +369,9 @@ class JobState(IntEnum):
 
 class JobFlags(IntFlag):
     """Per-job execution and lifecycle flags."""
-    NONE      = 0
-    AUTO_FREE = 1 << 0
+    NONE        = 0
+    AUTO_FREE   = 1 << 0
+    NO_CMD_RING = 1 << 1  # Force single-tile CSR dispatch (disables hardware CommandRing for A/B profiling).
 
 
 class SchedDebugLevel(IntEnum):
@@ -1069,6 +1070,60 @@ class JobDesc:
     def unpack(cls, buf: bytes) -> "JobDesc":
         if len(buf) < cls.SIZE_BYTES:
             raise ValueError(f"Buffer too short for JobDesc ({len(buf)} < {cls.SIZE_BYTES}).")
+        return cls(*struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
+
+
+@dataclass
+class HWTileDesc:
+    """64-byte (`16 x uint32`, `512-bit`) little-endian hardware `CommandRing` tile descriptor (`litexnn_hw_tile_desc_t`)."""
+    STRUCT_FMT = "<16I"
+    SIZE_BYTES = 64
+
+    flags:          int = 0
+    in_base:        int = 0
+    weight_base:    int = 0
+    epi_base:       int = 0
+    out_base:       int = 0
+    in_row_stride:  int = 0
+    out_row_stride: int = 0
+    k_len:          int = 0
+    quant_cfg:      int = 0
+    in2_base:       int = 0
+    in2_stride:     int = 0
+    spatial_cfg:    int = 0
+    window_cfg:     int = 0
+    pad_zp_cfg:     int = 0
+    tile_coord:     int = 0
+    desc_meta:      int = 0
+
+    def to_words(self) -> tuple[int, ...]:
+        return (
+            int(self.flags) & 0xFFFFFFFF,
+            int(self.in_base) & 0xFFFFFFFF,
+            int(self.weight_base) & 0xFFFFFFFF,
+            int(self.epi_base) & 0xFFFFFFFF,
+            int(self.out_base) & 0xFFFFFFFF,
+            int(self.in_row_stride) & 0xFFFFFFFF,
+            int(self.out_row_stride) & 0xFFFFFFFF,
+            int(self.k_len) & 0xFFFFFFFF,
+            int(self.quant_cfg) & 0xFFFFFFFF,
+            int(self.in2_base) & 0xFFFFFFFF,
+            int(self.in2_stride) & 0xFFFFFFFF,
+            int(self.spatial_cfg) & 0xFFFFFFFF,
+            int(self.window_cfg) & 0xFFFFFFFF,
+            int(self.pad_zp_cfg) & 0xFFFFFFFF,
+            int(self.tile_coord) & 0xFFFFFFFF,
+            int(self.desc_meta) & 0xFFFFFFFF,
+        )
+
+    def pack(self) -> bytes:
+        assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
+        return struct.pack(self.STRUCT_FMT, *self.to_words())
+
+    @classmethod
+    def unpack(cls, buf: bytes) -> "HWTileDesc":
+        if len(buf) < cls.SIZE_BYTES:
+            raise ValueError(f"Buffer too short for HWTileDesc ({len(buf)} < {cls.SIZE_BYTES}).")
         return cls(*struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
 
 

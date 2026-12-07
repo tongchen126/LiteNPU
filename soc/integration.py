@@ -79,6 +79,46 @@ class SchedulerCSR(LiteXModule):
         ]
 
 
+# Hardware Tile Descriptor Ring CSR Bank -----------------------------------------------------------
+
+class CommandRingCSR(LiteXModule):
+    """CSR bank for `TileEngine.cmd_ring`, placed after `SchedulerCSR` to preserve legacy offsets."""
+    def __init__(self, engine: TileEngine):
+        self.ctrl = CSRStorage(fields=[
+            CSRField("start", offset=0, size=1, pulse=True, description="Pulse 1 to start executing `count` 64B descriptors from `base`."),
+            CSRField("abort", offset=1, size=1, pulse=True, description="Pulse 1 to reset/clear CommandRing state and error latches."),
+        ])
+        self.status = CSRStatus(fields=[
+            CSRField("busy",       offset=0, size=1, description="1 while CommandRing is fetching or executing descriptors."),
+            CSRField("done",       offset=1, size=1, description="1 when the submitted descriptor batch completed or halted."),
+            CSRField("err",        offset=2, size=1, description="1 if batch halted on `dma_err` or `cfg_err`."),
+            CSRField("dma_err",    offset=3, size=1, description="1 if halted on descriptor or tile DMA error."),
+            CSRField("cfg_err",    offset=4, size=1, description="1 if halted on invalid descriptor configuration."),
+            CSRField("fifo_depth", offset=8, size=8, reset=engine.cmdq_depth, description="On-chip synchronous Block-RAM descriptor FIFO capacity."),
+        ])
+        self.base      = CSRStorage(32, description="DMA byte base offset of 64B-aligned `litexnn_hw_tile_desc_t` array.")
+        self.count     = CSRStorage(32, description="Number of 64-byte descriptors to execute in the batch.")
+        self.completed = CSRStatus(32,  description="Number of descriptors completed in the most recent batch.")
+        self.err_idx   = CSRStatus(32,  description="0-based batch index of the faulting descriptor when `status.err == 1`.")
+
+        # # #
+
+        self.comb += [
+            engine.cmdq_start_i.eq(self.ctrl.fields.start),
+            engine.cmdq_abort_i.eq(self.ctrl.fields.abort),
+            engine.cmdq_base_i.eq(self.base.storage),
+            engine.cmdq_count_i.eq(self.count.storage),
+            self.status.fields.busy.eq(engine.cmdq_busy_o),
+            self.status.fields.done.eq(engine.cmdq_done_o),
+            self.status.fields.err.eq(engine.cmdq_err_o),
+            self.status.fields.dma_err.eq(engine.cmdq_dma_err_o),
+            self.status.fields.cfg_err.eq(engine.cmdq_cfg_err_o),
+            self.status.fields.fifo_depth.eq(engine.cmdq_depth),
+            self.completed.status.eq(engine.cmdq_completed_o),
+            self.err_idx.status.eq(engine.cmdq_err_idx_o),
+        ]
+
+
 # LiteXNN SoC Core Wrapper -------------------------------------------------------------------------
 
 class LiteXNNCore(LiteXModule):
@@ -135,6 +175,7 @@ class LiteXNNCore(LiteXModule):
             self.ev.finalize()
 
         self.sched = SchedulerCSR()
+        self.cmdq  = CommandRingCSR(self.engine)
 
         # # #
 
@@ -266,5 +307,6 @@ def add_litexnn(
     soc.add_constant(f"{prefix}_DTYPE_MASK",     cfg.dtype_mask)
     soc.add_constant(f"{prefix}_FEATURE_MASK",   cfg.feature_mask)
     soc.add_constant(f"{prefix}_FEATURES_EXPR",  cfg.features_expr)
+    soc.add_constant(f"{prefix}_CMDQ_DEPTH",     core.engine.cmdq_depth)
 
     return core

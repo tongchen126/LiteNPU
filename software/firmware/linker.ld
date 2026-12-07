@@ -102,6 +102,9 @@ SECTIONS
     } > main_ram
 }
 
+ASSERT(_ebss <= ORIGIN(main_ram) + 0x0003f000, "Firmware .bss exceeds +0x3f000 guard band before JobTable at +0x40000!")
+ASSERT(_ebss <= ORIGIN(main_ram) + 0x00040000, "Firmware .bss overlaps JobTable at +0x40000!")
+
 PROVIDE(_fstack = ORIGIN(sram) + LENGTH(sram));
 PROVIDE(_fdata_rom = LOADADDR(.data));
 PROVIDE(_edata_rom = LOADADDR(.data) + SIZEOF(.data));

@@ -81,6 +81,7 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── transpose.py                        # `TileTransposeUnit` (dynamic `BMM_DYN` & `TRANSPOSE_2D`)
 │   ├── norm_reduce.py                      # `NormReduceEngine` (`LayerNorm`, `RMSNorm`, `Row-Softmax`)
 │   ├── unpack.py                           # `WeightUnpacker` (`W4A8` 2x-K `128 MAC/cycle` + `GROUP_QUANT`)
+│   ├── cmd_ring.py                         # `CommandRing` 64B burst descriptor ring & 2-cyc auto-dispatch
 │   └── engine.py                           # Top-level `TileEngine` matrix FSM & CSRs
 ├── frontend/                               # [U5] `litexnn.frontend`: 2D strided `TensorDMA`
 │   ├── __init__.py
@@ -101,12 +102,16 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`: bitstream + BIOS + scheduler FW builder
 │   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`: ready-to-load FPGA deployment bundle builder
 │   └── transport.py                        # `python3 deploy/transport.py`: SFL/JTAG/UART/`LXSL` transport & manual debug helpers
-├── bench/                                  # [U7] Hardware verification, profiler & roofline benchmark suite
+├── bench/                                  # [U7] Modular benchmark, profiler & Level 1–3 model suite (`bench/README.md`)
 │   ├── __init__.py
+│   ├── README.md                           # `bench/` subpackage guide, Level 1–3 model zoo & CLI commands
 │   ├── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`: download bundle, analyze serial & record GOPS
-│   ├── analyze_bottlenecks.py              # Multi-bitstream operator speedup, W4A8 scaling & roofline runner
+│   ├── analyze_bottlenecks.py              # Multi-bitstream operator speedup, W4A8 scaling, CommandRing A/B & roofline runner
 │   ├── workloads.py                        # Synthetic & ONNX benchmark workload generators
-│   └── profiler.py                         # `[SCHED]` log parser & analytical cycle/roofline models
+│   ├── profiler/                           # `[SCHED]` log parser, cycle split & analytical Roofline models
+│   ├── bottlenecks/                        # Operator microbenchmarks, W4A8 scaling, CommandRing A/B & ablation suites
+│   ├── models/                             # Cached Level 1–3 real trained models & datasets (`/tmp/opencode/litexnn/bench_cache`)
+│   └── runners/                            # Unified `emulator`/`c_sw`/`fpga` runner (`python3 bench/runners/cli.py`)
 ├── doc/                                    # Architecture & operator extensibility documentation
 │   ├── 20261206_operator-extensibility-impl.md
 │   └── 20261206_operator-extensibility-final-report.md

@@ -37,6 +37,7 @@ from litexnn.core.spatial2d import Spatial2DUnit
 from litexnn.core.transpose import TileTransposeUnit
 from litexnn.core.norm_reduce import NormReduceEngine
 from litexnn.core.unpack import WeightUnpacker
+from litexnn.core.cmd_ring import CommandRing, HW_DESC_BYTES, HW_DESC_WORDS
 from litexnn.core.engine import TileEngine
 
 __all__ = [
@@ -65,5 +66,8 @@ __all__ = [
     "TileTransposeUnit",
     "NormReduceEngine",
     "WeightUnpacker",
+    "HW_DESC_BYTES",
+    "HW_DESC_WORDS",
+    "CommandRing",
     "TileEngine",
 ]

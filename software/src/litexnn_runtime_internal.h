@@ -291,7 +291,34 @@ static inline size_t rt_gemm_ntile_weight_bytes(
     return (num_grps * hdr_b) + (num_kt * ktile_b);
 }
 
-/* Hardware Layer-Family Dispatchers (`litexnn_hw_dispatch.c`) ---------------------------------- */
+/* Hardware Layer-Family Dispatchers & CommandRing Batch Queue (`litexnn_hw_dispatch.c`) ------ */
+
+typedef struct {
+    uint16_t start_layer;
+    uint16_t end_layer;
+    uint32_t desc_off;
+    uint32_t desc_cnt;
+    uint32_t hw_dirty_lo;
+    uint32_t hw_dirty_hi;
+    uint32_t hw_layers;
+} litexnn_baked_seg_t;
+
+void     litexnn_hw_reset_batch(void);
+uint32_t litexnn_hw_pending_batch_count(void);
+int      litexnn_hw_flush_batch(litexnn_context_t *ctx);
+bool     litexnn_hw_cmd_ring_active(const litexnn_context_t *ctx);
+
+void     litexnn_hw_begin_bake_capture(litexnn_hw_tile_desc_t *dst_buf, uint32_t cap);
+uint32_t litexnn_hw_end_bake_capture(bool *overflow_out);
+int      litexnn_hw_lookup_or_alloc_bake_slot(
+    const litexnn_context_t     *ctx,
+    uint8_t                      io_mode_flags,
+    int                         *is_hit_out,
+    litexnn_hw_tile_desc_t     **pool_out,
+    uint32_t                    *pool_cap_out,
+    litexnn_baked_seg_t        **segs_out,
+    uint32_t                   **num_segs_out);
+void     litexnn_hw_commit_bake_slot(int slot_idx, uint32_t total_descs);
 
 int litexnn_hw_run_gemm_group(
     litexnn_context_t          *ctx,

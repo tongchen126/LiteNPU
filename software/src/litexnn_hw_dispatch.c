@@ -4,20 +4,400 @@
  * Copyright (c) 2026 LiteXNN Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Hardware tile-descriptor setup & layer-family dispatchers for `TileEngine` (Unit U6).
+ * Layer-hoisted zero-overhead Hardware CommandRing emitters, prebaked multi-layer
+ * descriptor segment cache, and layer-family dispatchers for `TileEngine` (Unit U6).
  */
 
 #include "litexnn_runtime_internal.h"
 
 #define LITEXNN_MAX_STREAM_ROWS_PER_OP 32768u
 
-/* Shared Tile-Descriptor & Streaming Dispatch Helpers ------------------------------------------ */
+/* CommandRing Batch Queue & Prebaked Graph Descriptor Segment Cache ---------------------------- */
+
+static litexnn_hw_tile_desc_t *s_cmd_ring_buf    = NULL;
+static uint32_t                s_cmd_ring_cap    = 0u;
+static uint32_t                s_cmd_ring_used   = 0u;
+static uint8_t                 s_cmd_ring_custom = 0u;
+static uint8_t                 s_scratch_inited  = 0u;
+static int                     s_cmd_ring_en     = 1;
+static litexnn_hw_tile_desc_t *s_bake_pools_base = NULL;
+static uint32_t                s_bake_slot_cap   = 0u;
+
+/*
+ * Compact `.bss` metadata per prebaked model slot (`< 2 KiB` total for all 4 slots).
+ * The 64B descriptor backing arrays themselves are supplied by `litexnn_hal_get_desc_scratch()`
+ * (top 1 MiB of `MAIN_RAM` on RV32 bare-metal so `.bss` stays tiny and well below `0x40040000`,
+ * or static `.bss` on Host software emulation).
+ */
+typedef struct {
+    litexnn_baked_seg_t segs[LITEXNN_BAKED_MAX_SEGMENTS];
+    uintptr_t           hdr_addr;
+    uintptr_t           arena_addr;
+    uint32_t            pkg_crc32;
+    uint32_t            num_layers;
+    uint32_t            max_k_chunk;
+    uint32_t            feature_mask;
+    uint32_t            num_segs;
+    uint32_t            total_descs;
+    uint32_t            lru_tick;
+    uint8_t             valid;
+    uint8_t             io_mode_flags;
+    uint8_t             pad[2];
+} litexnn_baked_cache_slot_t;
+
+static litexnn_baked_cache_slot_t s_baked_slots[LITEXNN_BAKED_CACHE_SLOTS];
+static uint32_t                   s_baked_lru_tick = 0u;
+
+/* Optional capture sink used while baking contiguous pure-HW graph segments */
+static litexnn_hw_tile_desc_t *s_bake_dst      = NULL;
+static uint32_t                s_bake_cap      = 0u;
+static uint32_t                s_bake_cnt      = 0u;
+static bool                    s_bake_overflow = false;
+
+static inline void ensure_desc_scratch_init(void)
+{
+    if (s_scratch_inited != 0u) {
+        return;
+    }
+    litexnn_hw_tile_desc_t *def_ring = NULL;
+    uint32_t                def_cap  = 0u;
+    litexnn_hal_get_desc_scratch(&def_ring, &def_cap, &s_bake_pools_base, &s_bake_slot_cap);
+    if (s_cmd_ring_custom == 0u) {
+        s_cmd_ring_buf  = def_ring;
+        s_cmd_ring_cap  = def_cap;
+        s_cmd_ring_used = 0u;
+    }
+    s_scratch_inited = 1u;
+}
+
+void litexnn_invalidate_baked_cache(void)
+{
+    for (uint32_t i = 0u; i < LITEXNN_BAKED_CACHE_SLOTS; ++i) {
+        s_baked_slots[i].valid = 0u;
+    }
+}
+
+void litexnn_set_cmd_ring_enabled(int enabled)
+{
+    s_cmd_ring_en = (enabled != 0) ? 1 : 0;
+}
+
+int litexnn_get_cmd_ring_enabled(void)
+{
+    return s_cmd_ring_en;
+}
+
+int litexnn_set_cmd_ring_buffer(litexnn_hw_tile_desc_t *buf_64b_aligned, uint32_t capacity)
+{
+    ensure_desc_scratch_init();
+    litexnn_invalidate_baked_cache();
+    if (buf_64b_aligned == NULL) {
+        litexnn_hal_get_desc_scratch(&s_cmd_ring_buf, &s_cmd_ring_cap, &s_bake_pools_base, &s_bake_slot_cap);
+        s_cmd_ring_custom = 0u;
+        s_cmd_ring_used   = 0u;
+        return LITEXNN_OK;
+    }
+    if (((uintptr_t)buf_64b_aligned & (LITEXNN_ALIGN_BYTES - 1u)) != 0u) {
+        return LITEXNN_ERR_ALIGNMENT;
+    }
+    if (capacity == 0u) {
+        return LITEXNN_ERR_BOUNDS;
+    }
+    s_cmd_ring_buf    = buf_64b_aligned;
+    s_cmd_ring_cap    = capacity;
+    s_cmd_ring_custom = 1u;
+    s_cmd_ring_used   = 0u;
+    return LITEXNN_OK;
+}
+
+void litexnn_hw_reset_batch(void)
+{
+    ensure_desc_scratch_init();
+    s_cmd_ring_used = 0u;
+    s_bake_dst      = NULL;
+    s_bake_cap      = 0u;
+    s_bake_cnt      = 0u;
+    s_bake_overflow = false;
+}
+
+uint32_t litexnn_hw_pending_batch_count(void)
+{
+    return s_cmd_ring_used;
+}
+
+bool litexnn_hw_cmd_ring_active(const litexnn_context_t *ctx)
+{
+    ensure_desc_scratch_init();
+    return (s_cmd_ring_en != 0) &&
+           (s_cmd_ring_buf != NULL) &&
+           (s_cmd_ring_cap > 0u) &&
+           (ctx != NULL) &&
+           (ctx->hw_caps.num_engines <= 1u) &&
+           (litexnn_hal_get_cmd_ring_depth(0u) > 0u);
+}
+
+void litexnn_hw_begin_bake_capture(litexnn_hw_tile_desc_t *dst_buf, uint32_t cap)
+{
+    ensure_desc_scratch_init();
+    s_bake_dst      = dst_buf;
+    s_bake_cap      = cap;
+    s_bake_cnt      = 0u;
+    s_bake_overflow = false;
+}
+
+uint32_t litexnn_hw_end_bake_capture(bool *overflow_out)
+{
+    if (overflow_out != NULL) {
+        *overflow_out = s_bake_overflow;
+    }
+    uint32_t n      = s_bake_cnt;
+    s_bake_dst      = NULL;
+    s_bake_cap      = 0u;
+    s_bake_cnt      = 0u;
+    s_bake_overflow = false;
+    return n;
+}
+
+int litexnn_hw_lookup_or_alloc_bake_slot(
+    const litexnn_context_t     *ctx,
+    uint8_t                      io_mode_flags,
+    int                         *is_hit_out,
+    litexnn_hw_tile_desc_t     **pool_out,
+    uint32_t                    *pool_cap_out,
+    litexnn_baked_seg_t        **segs_out,
+    uint32_t                   **num_segs_out)
+{
+    ensure_desc_scratch_init();
+    if (ctx == NULL || ctx->hdr == NULL) {
+        return -1;
+    }
+    /* Disable prebaked pool when an explicit custom DRAM ring buffer is active or no pool exists */
+    if (s_cmd_ring_custom != 0u || s_bake_pools_base == NULL || s_bake_slot_cap == 0u) {
+        return -1;
+    }
+
+    uintptr_t h_addr = (uintptr_t)ctx->hdr;
+    uintptr_t a_addr = (uintptr_t)ctx->arena;
+    uint32_t  crc    = ctx->hdr->payload_crc32;
+    uint32_t  nl     = ctx->hdr->num_layers;
+    uint32_t  mkc    = ctx->max_k_chunk;
+    uint32_t  fmask  = ctx->hw_caps.feature_mask;
+
+    for (uint32_t i = 0u; i < LITEXNN_BAKED_CACHE_SLOTS; ++i) {
+        litexnn_baked_cache_slot_t *sl = &s_baked_slots[i];
+        if (sl->valid != 0u &&
+            sl->hdr_addr      == h_addr &&
+            sl->arena_addr    == a_addr &&
+            sl->pkg_crc32     == crc    &&
+            sl->num_layers    == nl     &&
+            sl->max_k_chunk   == mkc    &&
+            sl->feature_mask  == fmask  &&
+            sl->io_mode_flags == io_mode_flags) {
+            sl->lru_tick  = ++s_baked_lru_tick;
+            *is_hit_out   = 1;
+            *pool_out     = s_bake_pools_base + ((size_t)i * (size_t)s_bake_slot_cap);
+            *pool_cap_out = s_bake_slot_cap;
+            *segs_out     = sl->segs;
+            *num_segs_out = &sl->num_segs;
+            return (int)i;
+        }
+    }
+
+    uint32_t victim   = 0u;
+    bool     found_fr = false;
+    uint32_t best_age = 0u;
+    for (uint32_t i = 0u; i < LITEXNN_BAKED_CACHE_SLOTS; ++i) {
+        if (s_baked_slots[i].valid == 0u) {
+            victim   = i;
+            found_fr = true;
+            break;
+        }
+        uint32_t age = s_baked_lru_tick - s_baked_slots[i].lru_tick;
+        if (i == 0u || age > best_age) {
+            best_age = age;
+            victim   = i;
+        }
+    }
+    (void)found_fr;
+
+    litexnn_baked_cache_slot_t *sl = &s_baked_slots[victim];
+    sl->valid         = 0u;
+    sl->io_mode_flags = io_mode_flags;
+    sl->hdr_addr      = h_addr;
+    sl->arena_addr    = a_addr;
+    sl->pkg_crc32     = crc;
+    sl->num_layers    = nl;
+    sl->max_k_chunk   = mkc;
+    sl->feature_mask  = fmask;
+    sl->num_segs      = 0u;
+    sl->total_descs   = 0u;
+    sl->lru_tick      = ++s_baked_lru_tick;
+
+    *is_hit_out   = 0;
+    *pool_out     = s_bake_pools_base + ((size_t)victim * (size_t)s_bake_slot_cap);
+    *pool_cap_out = s_bake_slot_cap;
+    *segs_out     = sl->segs;
+    *num_segs_out = &sl->num_segs;
+    return (int)victim;
+}
+
+void litexnn_hw_commit_bake_slot(int slot_idx, uint32_t total_descs)
+{
+    ensure_desc_scratch_init();
+    if (slot_idx < 0 || (uint32_t)slot_idx >= LITEXNN_BAKED_CACHE_SLOTS || s_bake_pools_base == NULL) {
+        return;
+    }
+    litexnn_baked_cache_slot_t *sl   = &s_baked_slots[slot_idx];
+    litexnn_hw_tile_desc_t     *pool = s_bake_pools_base + ((size_t)(uint32_t)slot_idx * (size_t)s_bake_slot_cap);
+    if (total_descs > 0u) {
+        litexnn_hal_sync_for_device(pool, total_descs * (uint32_t)sizeof(litexnn_hw_tile_desc_t));
+    }
+    sl->total_descs = total_descs;
+    sl->valid       = 1u;
+}
+
+int litexnn_hw_flush_batch(litexnn_context_t *ctx)
+{
+    if (s_cmd_ring_used == 0u) {
+        return LITEXNN_OK;
+    }
+    if (ctx == NULL) {
+        s_cmd_ring_used = 0u;
+        return LITEXNN_ERR_NULL_PTR;
+    }
+
+    uint32_t count     = s_cmd_ring_used;
+    s_cmd_ring_used    = 0u;
+    uint32_t completed = 0u;
+    uint32_t err_idx   = 0u;
+    uint32_t cyc       = 0u;
+    uint32_t stalls    = 0u;
+
+    int rc = litexnn_hal_submit_desc_batch(
+        0u, s_cmd_ring_buf, count, &completed, &err_idx, &cyc, &stalls
+    );
+    ctx->last_stats.hw_cycles       += cyc;
+    ctx->last_stats.hw_stall_cycles += stalls;
+    ctx->last_stats.tile_dispatches += completed;
+    return rc;
+}
+
+/* Inline Zero-Overhead Descriptor Allocation & Address Helpers --------------------------------- */
+
+static inline int resolve_base_dma_once(const void *ptr, uint32_t *dma_out)
+{
+    if (ptr == NULL) {
+        *dma_out = 0u;
+        return LITEXNN_OK;
+    }
+    return litexnn_hal_ptr_to_dma_addr(ptr, dma_out);
+}
+
+static inline bool fast_dma_emit_available(
+    const litexnn_context_t *ctx,
+    const void              *p0,
+    const void              *p1,
+    const void              *p2)
+{
+    if (!litexnn_hw_cmd_ring_active(ctx)) {
+        return false;
+    }
+    if (sizeof(uintptr_t) == 4u) {
+        return true;
+    }
+    uint32_t tmp = 0u;
+    if (p0 != NULL && litexnn_hal_ptr_to_dma_addr(p0, &tmp) != LITEXNN_OK) {
+        return false;
+    }
+    if (p1 != NULL && litexnn_hal_ptr_to_dma_addr(p1, &tmp) != LITEXNN_OK) {
+        return false;
+    }
+    if (p2 != NULL && litexnn_hal_ptr_to_dma_addr(p2, &tmp) != LITEXNN_OK) {
+        return false;
+    }
+    return true;
+}
+
+static inline int reserve_ring_slot(
+    litexnn_context_t       *ctx,
+    litexnn_hw_tile_desc_t **slot_out)
+{
+    if (s_bake_dst != NULL) {
+        if (s_bake_cnt < s_bake_cap) {
+            *slot_out = &s_bake_dst[s_bake_cnt++];
+            return LITEXNN_OK;
+        }
+        s_bake_overflow = true;
+    }
+    if (s_cmd_ring_used >= s_cmd_ring_cap) {
+        int frc = litexnn_hw_flush_batch(ctx);
+        if (frc != LITEXNN_OK) {
+            return frc;
+        }
+    }
+    *slot_out = &s_cmd_ring_buf[s_cmd_ring_used++];
+    return LITEXNN_OK;
+}
+
+static inline uint32_t make_quant_word(const litexnn_layer_desc_t *layer, uint8_t out_dt)
+{
+    uint8_t cmin = (uint8_t)rt_pack_clamp_byte(layer->clamp_min, out_dt);
+    uint8_t cmax = (uint8_t)rt_pack_clamp_byte(layer->clamp_max, out_dt);
+    return ((uint32_t)(uint8_t)layer->out_zp) |
+           (((uint32_t)cmin) << 8) |
+           (((uint32_t)cmax) << 16);
+}
+
+static inline uint32_t make_flags_base(
+    uint8_t op_mode,
+    uint8_t in_dtype,
+    uint8_t w_dtype,
+    uint8_t out_dtype,
+    uint8_t per_ch,
+    uint8_t fused_lut,
+    uint8_t asym_wzp,
+    uint8_t mod_flag,
+    uint8_t sp_im2col)
+{
+    return ((per_ch    != 0u) ? LITEXNN_FLAG_PER_CHANNEL    : 0u) |
+           (((uint32_t)op_mode   & 0x1Fu) << 3)  |
+           (((uint32_t)in_dtype  & 0x0Fu) << 8)  |
+           (((uint32_t)w_dtype   & 0x0Fu) << 12) |
+           (((uint32_t)out_dtype & 0x0Fu) << 24) |
+           ((fused_lut != 0u) ? LITEXNN_FLAG_FUSED_LUT      : 0u) |
+           ((asym_wzp  != 0u) ? LITEXNN_FLAG_ASYM_W_ZP      : 0u) |
+           ((mod_flag  != 0u) ? LITEXNN_FLAG_MODIFIER       : 0u) |
+           ((sp_im2col != 0u) ? LITEXNN_FLAG_SPATIAL_IM2COL : 0u);
+}
 
 static inline int run_single_hal_op(
     litexnn_context_t         *ctx,
     uint8_t                    engine_id,
     const litexnn_tile_desc_t *tdesc)
 {
+    if (engine_id == 0u && litexnn_hw_cmd_ring_active(ctx)) {
+        litexnn_hw_tile_desc_t *slot = NULL;
+        int rrc = reserve_ring_slot(ctx, &slot);
+        if (rrc != LITEXNN_OK) {
+            return rrc;
+        }
+        int prc = litexnn_hal_pack_hw_desc(0u, tdesc, slot);
+        if (prc != LITEXNN_OK) {
+            return prc;
+        }
+        if (s_bake_dst == NULL && s_cmd_ring_used >= s_cmd_ring_cap) {
+            return litexnn_hw_flush_batch(ctx);
+        }
+        return LITEXNN_OK;
+    }
+
+    if (s_cmd_ring_used > 0u) {
+        int frc = litexnn_hw_flush_batch(ctx);
+        if (frc != LITEXNN_OK) {
+            return frc;
+        }
+    }
+
     uint32_t cyc    = 0u;
     uint32_t stalls = 0u;
     int rc = litexnn_hal_run_tile(engine_id, tdesc, &cyc, &stalls);
@@ -147,130 +527,7 @@ static int run_chunked_2d_rows_op(
     return LITEXNN_OK;
 }
 
-/* 1. Matrix / Conv GEMM Group Dispatcher ------------------------------------------------------- */
-
-static int dispatch_single_gemm_tile(
-    litexnn_context_t          *ctx,
-    const litexnn_layer_desc_t *layer,
-    const int8_t               *act_base_ptr,
-    uint32_t                    act_row_stride,
-    const int8_t               *w_group_ptr,
-    const uint8_t              *epi_group_ptr,
-    const uint8_t              *lut_ptr,
-    int8_t                     *out_group_ptr,
-    uint32_t                    out_row_stride,
-    uint32_t                    m_tiles,
-    uint32_t                    n_tiles,
-    uint32_t                    mt,
-    uint32_t                    nt,
-    uint8_t                     m_valid,
-    uint32_t                    k_step_max,
-    uint8_t                    *eng_lut_loaded_mask)
-{
-    uint32_t tm        = ctx->hw_caps.tile_m;
-    uint32_t tn        = ctx->hw_caps.tile_n;
-    uint32_t tk        = ctx->hw_caps.tile_k;
-    uint32_t k_padded  = layer->k_padded;
-    uint8_t  per_ch    = ((layer->flags & LITEXNN_LAYER_FLAG_PER_CHANNEL_REQ) != 0u) ? 1u : 0u;
-    uint8_t  fused_l   = ((layer->flags & LITEXNN_LAYER_FLAG_FUSED_LUT) != 0u) ? 1u : 0u;
-    uint8_t  asym_wzp  = ((layer->flags & LITEXNN_LAYER_FLAG_ASYM_WEIGHT_ZP) != 0u) ? 1u : 0u;
-    uint8_t  grp_quant = ((layer->flags & LITEXNN_LAYER_FLAG_GROUP_QUANT) != 0u) ? 1u : 0u;
-    uint8_t  sp_im2col = ((layer->flags & LITEXNN_LAYER_FLAG_SPATIAL_IM2COL) != 0u) ? 1u : 0u;
-    uint8_t  pre_dt    = rt_pre_lut_dtype_code(layer);
-    uint8_t  num_eng   = (ctx->hw_caps.num_engines == 0u) ? 1u : ctx->hw_caps.num_engines;
-    uint32_t grp_win_b = 0u;
-    if (grp_quant != 0u) {
-        uint32_t grp_sz    = 1u << layer->reserved1;
-        uint32_t grp_kt_sh = rt_u32_log2_pow2(grp_sz / tk);
-        grp_win_b = LITEXNN_WINDOW_GRP_KT_SHIFT(grp_kt_sh);
-    }
-
-    size_t  nt_w_bytes = rt_gemm_ntile_weight_bytes(ctx, layer, k_padded);
-    uint8_t engine_id  = (uint8_t)(((m_tiles >= n_tiles) ? mt : nt) % num_eng);
-
-    const uint8_t *epi_ptr = epi_group_ptr +
-        ((per_ch != 0u) ? ((size_t)nt * tn * sizeof(litexnn_channel_epilogue_t)) : 0u);
-    int8_t *out_ptr = out_group_ptr +
-        ((size_t)(mt * tm) * out_row_stride) + (size_t)(nt * tn);
-
-    if (sp_im2col != 0u) {
-        uint32_t kh     = (uint32_t)((layer->kernel_packed >> 12) & 0x0Fu);
-        uint32_t kw     = (uint32_t)((layer->kernel_packed >> 8)  & 0x0Fu);
-        uint32_t taps   = kh * kw;
-        uint32_t c_blks = (taps > 0u && tk > 0u) ? ((k_padded / taps) / tk) : 0u;
-        uint32_t m0     = mt * tm;
-        uint32_t out_w  = (layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u;
-        uint32_t oh0    = m0 / out_w;
-        uint32_t ow0    = m0 % out_w;
-
-        litexnn_tile_desc_t tdesc;
-        litexnn_memset(&tdesc, 0, sizeof(tdesc));
-        init_tile_quant_fields(&tdesc, layer, (uint8_t)LITEXNN_HW_OP_GEMM, layer->w_dtype, pre_dt);
-        tdesc.in_base        = act_base_ptr;
-        tdesc.weight_base    = w_group_ptr + ((size_t)nt * nt_w_bytes);
-        tdesc.epi_base       = epi_ptr;
-        tdesc.out_base       = out_ptr;
-        tdesc.lut_base       = lut_ptr;
-        tdesc.in_row_stride  = act_row_stride;
-        tdesc.out_row_stride = out_row_stride;
-        tdesc.k_len          = k_padded;
-        tdesc.spatial_cfg    = (((uint32_t)layer->in_h) << 16) | ((uint32_t)layer->in_w);
-        tdesc.window_cfg     = build_spatial_window_cfg(layer, (uint8_t)grp_win_b);
-        tdesc.pad_zp_cfg     = build_spatial_pad_zp_cfg(layer);
-        tdesc.tile_coord     = (out_w << 16) | (oh0 & 0xFFFFu);
-        tdesc.in2_raw_u32    = ((ow0 & 0xFFFFu) << 16) | (c_blks & 0xFFFFu);
-        tdesc.accum_init     = 1u;
-        tdesc.accum_out      = 1u;
-        tdesc.per_channel    = per_ch;
-        tdesc.fused_lut      = fused_l;
-        tdesc.asym_w_zp      = asym_wzp;
-        tdesc.modifier_flag  = grp_quant;
-        tdesc.spatial_im2col = 1u;
-        tdesc.m_valid        = m_valid;
-        return run_single_hal_op(ctx, engine_id, &tdesc);
-    }
-
-    for (uint32_t k_off = 0u; k_off < k_padded; k_off += k_step_max) {
-        uint32_t k_rem   = k_padded - k_off;
-        uint32_t k_chunk = (k_rem > k_step_max) ? k_step_max : k_rem;
-        uint8_t  is_out  = ((k_off + k_chunk) >= k_padded) ? 1u : 0u;
-        size_t   k_w_off = rt_gemm_ntile_weight_bytes(ctx, layer, k_off);
-
-        litexnn_tile_desc_t tdesc;
-        litexnn_memset(&tdesc, 0, sizeof(tdesc));
-        init_tile_quant_fields(&tdesc, layer, (uint8_t)LITEXNN_HW_OP_GEMM, layer->w_dtype, pre_dt);
-        tdesc.in_base        = act_base_ptr + ((size_t)(mt * tm) * act_row_stride) + (size_t)k_off;
-        tdesc.weight_base    = w_group_ptr + ((size_t)nt * nt_w_bytes) + k_w_off;
-        tdesc.epi_base       = epi_ptr;
-        tdesc.out_base       = out_ptr;
-        tdesc.lut_base       = lut_ptr;
-        tdesc.in_row_stride  = act_row_stride;
-        tdesc.out_row_stride = out_row_stride;
-        tdesc.k_len          = k_chunk;
-        tdesc.window_cfg     = grp_win_b;
-        tdesc.accum_init     = (k_off == 0u) ? 1u : 0u;
-        tdesc.accum_out      = is_out;
-        tdesc.per_channel    = per_ch;
-        tdesc.fused_lut      = fused_l;
-        tdesc.asym_w_zp      = asym_wzp;
-        tdesc.modifier_flag  = grp_quant;
-        tdesc.m_valid        = m_valid;
-
-        if (is_out != 0u && fused_l != 0u) {
-            if ((*eng_lut_loaded_mask & (uint8_t)(1u << engine_id)) != 0u) {
-                tdesc.window_cfg |= LITEXNN_WINDOW_REUSE_LUT;
-            } else {
-                *eng_lut_loaded_mask |= (uint8_t)(1u << engine_id);
-            }
-        }
-
-        int rc = run_single_hal_op(ctx, engine_id, &tdesc);
-        if (rc != LITEXNN_OK) {
-            return rc;
-        }
-    }
-    return LITEXNN_OK;
-}
+/* 1. Matrix / Conv GEMM Group Dispatcher (Layer-Hoisted Fast Path + Legacy Fallback) ----------- */
 
 int litexnn_hw_run_gemm_group(
     litexnn_context_t          *ctx,
@@ -288,6 +545,7 @@ int litexnn_hw_run_gemm_group(
     uint32_t tm        = ctx->hw_caps.tile_m;
     uint32_t tn        = ctx->hw_caps.tile_n;
     uint32_t tk        = ctx->hw_caps.tile_k;
+    uint32_t k_padded  = layer->k_padded;
     uint32_t m_logical = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
     if (m_logical == 0u || m_logical > layer->m_padded) {
         m_logical = layer->m_padded;
@@ -295,9 +553,20 @@ int litexnn_hw_run_gemm_group(
     uint32_t m_tiles = (m_logical + tm - 1u) / tm;
     uint32_t n_tiles = n_pad_group / tn;
 
-    uint32_t k_unit = tk;
-    if ((layer->flags & LITEXNN_LAYER_FLAG_GROUP_QUANT) != 0u) {
-        uint32_t grp_sz = 1u << layer->reserved1;
+    uint8_t  per_ch    = ((layer->flags & LITEXNN_LAYER_FLAG_PER_CHANNEL_REQ) != 0u) ? 1u : 0u;
+    uint8_t  fused_l   = ((layer->flags & LITEXNN_LAYER_FLAG_FUSED_LUT) != 0u) ? 1u : 0u;
+    uint8_t  asym_wzp  = ((layer->flags & LITEXNN_LAYER_FLAG_ASYM_WEIGHT_ZP) != 0u) ? 1u : 0u;
+    uint8_t  grp_quant = ((layer->flags & LITEXNN_LAYER_FLAG_GROUP_QUANT) != 0u) ? 1u : 0u;
+    uint8_t  sp_im2col = ((layer->flags & LITEXNN_LAYER_FLAG_SPATIAL_IM2COL) != 0u) ? 1u : 0u;
+    uint8_t  pre_dt    = rt_pre_lut_dtype_code(layer);
+    uint8_t  num_eng   = (ctx->hw_caps.num_engines == 0u) ? 1u : ctx->hw_caps.num_engines;
+
+    uint32_t k_unit    = tk;
+    uint32_t grp_win_b = 0u;
+    if (grp_quant != 0u) {
+        uint32_t grp_sz    = 1u << layer->reserved1;
+        uint32_t grp_kt_sh = rt_u32_log2_pow2(grp_sz / tk);
+        grp_win_b = LITEXNN_WINDOW_GRP_KT_SHIFT(grp_kt_sh);
         if (grp_sz > k_unit) {
             k_unit = grp_sz;
         }
@@ -307,22 +576,273 @@ int litexnn_hw_run_gemm_group(
         k_step_max = k_unit;
     }
 
-    uint32_t outer_lim = (m_tiles >= n_tiles) ? n_tiles : m_tiles;
-    uint32_t inner_lim = (m_tiles >= n_tiles) ? m_tiles : n_tiles;
+    size_t   nt_w_bytes  = rt_gemm_ntile_weight_bytes(ctx, layer, k_padded);
+    uint32_t epi_nt_step = (per_ch != 0u) ? (tn * (uint32_t)sizeof(litexnn_channel_epilogue_t)) : 0u;
+    uint32_t act_mt_step = tm * act_row_stride;
+    uint32_t out_mt_step = tm * out_row_stride;
+    bool     m_outer_n   = (m_tiles >= n_tiles);
+    uint32_t outer_lim   = m_outer_n ? n_tiles : m_tiles;
+    uint32_t inner_lim   = m_outer_n ? m_tiles : n_tiles;
+
+    /* Fast Layer-Hoisted CommandRing Emitter: 0 memset, 0 inner division, 0 struct copy */
+    if (fast_dma_emit_available(ctx, act_base_ptr, w_group_ptr, out_group_ptr)) {
+        uint32_t act_dma = 0u, w_dma = 0u, epi_dma = 0u, out_dma = 0u, lut_dma = 0u;
+        int rc = resolve_base_dma_once(act_base_ptr, &act_dma);
+        if (rc == LITEXNN_OK) rc = resolve_base_dma_once(w_group_ptr,   &w_dma);
+        if (rc == LITEXNN_OK) rc = resolve_base_dma_once(epi_group_ptr, &epi_dma);
+        if (rc == LITEXNN_OK) rc = resolve_base_dma_once(out_group_ptr, &out_dma);
+        if (rc == LITEXNN_OK && fused_l != 0u) {
+            if (lut_ptr == NULL) {
+                return LITEXNN_ERR_NULL_PTR;
+            }
+            rc = resolve_base_dma_once(lut_ptr, &lut_dma);
+        }
+        if (rc != LITEXNN_OK) {
+            return rc;
+        }
+
+        uint32_t base_flags = make_flags_base(
+            (uint8_t)LITEXNN_HW_OP_GEMM, layer->in_dtype, layer->w_dtype, pre_dt,
+            per_ch, fused_l, asym_wzp, grp_quant, sp_im2col
+        );
+        uint32_t quant_w    = make_quant_word(layer, pre_dt);
+        uint32_t in2_str_w  = (fused_l != 0u) ? lut_dma : 0u;
+
+        if (sp_im2col != 0u) {
+            uint32_t kh      = (uint32_t)((layer->kernel_packed >> 12) & 0x0Fu);
+            uint32_t kw      = (uint32_t)((layer->kernel_packed >> 8)  & 0x0Fu);
+            uint32_t taps    = kh * kw;
+            uint32_t c_blks  = (taps > 0u && tk > 0u) ? ((k_padded / taps) / tk) : 0u;
+            uint32_t out_w   = (layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u;
+            uint32_t sp_cfg  = (((uint32_t)layer->in_h) << 16) | ((uint32_t)layer->in_w);
+            uint32_t win_cfg = build_spatial_window_cfg(layer, (uint8_t)grp_win_b);
+            uint32_t pad_cfg = build_spatial_pad_zp_cfg(layer);
+            uint32_t fl_full = base_flags | LITEXNN_FLAG_ACCUM_INIT | LITEXNN_FLAG_ACCUM_OUT | ((tm & 0xFFu) << 16);
+
+            for (uint32_t outer = 0u; outer < outer_lim; ++outer) {
+                for (uint32_t inner = 0u; inner < inner_lim; ++inner) {
+                    uint32_t mt    = m_outer_n ? inner : outer;
+                    uint32_t nt    = m_outer_n ? outer : inner;
+                    uint32_t rem_m = m_logical - (mt * tm);
+                    uint32_t m_val = (rem_m < tm) ? rem_m : tm;
+                    uint32_t m0    = mt * tm;
+                    uint32_t oh0   = m0 / out_w;
+                    uint32_t ow0   = m0 - (oh0 * out_w);
+
+                    litexnn_hw_tile_desc_t *d = NULL;
+                    rc = reserve_ring_slot(ctx, &d);
+                    if (rc != LITEXNN_OK) {
+                        return rc;
+                    }
+                    d->flags          = (m_val == tm) ? fl_full
+                                                      : ((base_flags | LITEXNN_FLAG_ACCUM_INIT | LITEXNN_FLAG_ACCUM_OUT) | ((m_val & 0xFFu) << 16));
+                    d->in_base        = act_dma;
+                    d->weight_base    = w_dma   + (nt * (uint32_t)nt_w_bytes);
+                    d->epi_base       = epi_dma + (nt * epi_nt_step);
+                    d->out_base       = out_dma + (mt * out_mt_step) + (nt * tn);
+                    d->in_row_stride  = act_row_stride;
+                    d->out_row_stride = out_row_stride;
+                    d->k_len          = k_padded;
+                    d->quant_cfg      = quant_w;
+                    d->in2_base       = ((ow0 & 0xFFFFu) << 16) | (c_blks & 0xFFFFu);
+                    d->in2_stride     = in2_str_w;
+                    d->spatial_cfg    = sp_cfg;
+                    d->window_cfg     = win_cfg;
+                    d->pad_zp_cfg     = pad_cfg;
+                    d->tile_coord     = (out_w << 16) | (oh0 & 0xFFFFu);
+                    d->desc_meta      = 0u;
+                }
+            }
+            return LITEXNN_OK;
+        }
+
+        if (k_padded <= k_step_max) {
+            /* Single K-pass per output tile (covers >99% of GEMM/Conv layers!) */
+            uint32_t fl_full = base_flags | LITEXNN_FLAG_ACCUM_INIT | LITEXNN_FLAG_ACCUM_OUT | ((tm & 0xFFu) << 16);
+            for (uint32_t outer = 0u; outer < outer_lim; ++outer) {
+                for (uint32_t inner = 0u; inner < inner_lim; ++inner) {
+                    uint32_t mt    = m_outer_n ? inner : outer;
+                    uint32_t nt    = m_outer_n ? outer : inner;
+                    uint32_t rem_m = m_logical - (mt * tm);
+                    uint32_t m_val = (rem_m < tm) ? rem_m : tm;
+                    uint32_t win_w = grp_win_b;
+                    if (fused_l != 0u) {
+                        if ((*eng_lut_loaded_mask & 1u) != 0u) {
+                            win_w |= LITEXNN_WINDOW_REUSE_LUT;
+                        } else {
+                            *eng_lut_loaded_mask |= 1u;
+                        }
+                    }
+
+                    litexnn_hw_tile_desc_t *d = NULL;
+                    rc = reserve_ring_slot(ctx, &d);
+                    if (rc != LITEXNN_OK) {
+                        return rc;
+                    }
+                    d->flags          = (m_val == tm) ? fl_full
+                                                      : ((base_flags | LITEXNN_FLAG_ACCUM_INIT | LITEXNN_FLAG_ACCUM_OUT) | ((m_val & 0xFFu) << 16));
+                    d->in_base        = act_dma + (mt * act_mt_step);
+                    d->weight_base    = w_dma   + (nt * (uint32_t)nt_w_bytes);
+                    d->epi_base       = epi_dma + (nt * epi_nt_step);
+                    d->out_base       = out_dma + (mt * out_mt_step) + (nt * tn);
+                    d->in_row_stride  = act_row_stride;
+                    d->out_row_stride = out_row_stride;
+                    d->k_len          = k_padded;
+                    d->quant_cfg      = quant_w;
+                    d->in2_base       = 0u;
+                    d->in2_stride     = in2_str_w;
+                    d->spatial_cfg    = 0u;
+                    d->window_cfg     = win_w;
+                    d->pad_zp_cfg     = 0u;
+                    d->tile_coord     = 0u;
+                    d->desc_meta      = 0u;
+                }
+            }
+            return LITEXNN_OK;
+        }
+
+        uint32_t k_w_step = (uint32_t)rt_gemm_ntile_weight_bytes(ctx, layer, k_step_max);
+        for (uint32_t outer = 0u; outer < outer_lim; ++outer) {
+            for (uint32_t inner = 0u; inner < inner_lim; ++inner) {
+                uint32_t mt     = m_outer_n ? inner : outer;
+                uint32_t nt     = m_outer_n ? outer : inner;
+                uint32_t rem_m  = m_logical - (mt * tm);
+                uint32_t m_val  = (rem_m < tm) ? rem_m : tm;
+                uint32_t fl_m   = base_flags | ((m_val & 0xFFu) << 16);
+                uint32_t in_m   = act_dma + (mt * act_mt_step);
+                uint32_t w_nt   = w_dma   + (nt * (uint32_t)nt_w_bytes);
+                uint32_t ep_nt  = epi_dma + (nt * epi_nt_step);
+                uint32_t out_mn = out_dma + (mt * out_mt_step) + (nt * tn);
+                uint32_t kw_off = 0u;
+
+                for (uint32_t k_off = 0u; k_off < k_padded; k_off += k_step_max, kw_off += k_w_step) {
+                    uint32_t k_rem   = k_padded - k_off;
+                    uint32_t k_chunk = (k_rem > k_step_max) ? k_step_max : k_rem;
+                    uint8_t  is_out  = ((k_off + k_chunk) >= k_padded) ? 1u : 0u;
+                    uint32_t win_w   = grp_win_b;
+                    if (is_out != 0u && fused_l != 0u) {
+                        if ((*eng_lut_loaded_mask & 1u) != 0u) {
+                            win_w |= LITEXNN_WINDOW_REUSE_LUT;
+                        } else {
+                            *eng_lut_loaded_mask |= 1u;
+                        }
+                    }
+
+                    litexnn_hw_tile_desc_t *d = NULL;
+                    rc = reserve_ring_slot(ctx, &d);
+                    if (rc != LITEXNN_OK) {
+                        return rc;
+                    }
+                    d->flags          = fl_m |
+                        ((k_off == 0u) ? LITEXNN_FLAG_ACCUM_INIT : 0u) |
+                        ((is_out != 0u) ? LITEXNN_FLAG_ACCUM_OUT : 0u);
+                    d->in_base        = in_m  + k_off;
+                    d->weight_base    = w_nt  + kw_off;
+                    d->epi_base       = ep_nt;
+                    d->out_base       = out_mn;
+                    d->in_row_stride  = act_row_stride;
+                    d->out_row_stride = out_row_stride;
+                    d->k_len          = k_chunk;
+                    d->quant_cfg      = quant_w;
+                    d->in2_base       = 0u;
+                    d->in2_stride     = in2_str_w;
+                    d->spatial_cfg    = 0u;
+                    d->window_cfg     = win_w;
+                    d->pad_zp_cfg     = 0u;
+                    d->tile_coord     = 0u;
+                    d->desc_meta      = 0u;
+                }
+            }
+        }
+        return LITEXNN_OK;
+    }
+
+    /* Legacy Single-Tile CSR / Multi-Engine Path */
+    litexnn_tile_desc_t tdesc;
+    litexnn_memset(&tdesc, 0, sizeof(tdesc));
+    init_tile_quant_fields(&tdesc, layer, (uint8_t)LITEXNN_HW_OP_GEMM, layer->w_dtype, pre_dt);
+    tdesc.lut_base       = lut_ptr;
+    tdesc.in_row_stride  = act_row_stride;
+    tdesc.out_row_stride = out_row_stride;
+    tdesc.per_channel    = per_ch;
+    tdesc.fused_lut      = fused_l;
+    tdesc.asym_w_zp      = asym_wzp;
+    tdesc.modifier_flag  = grp_quant;
+    tdesc.spatial_im2col = sp_im2col;
+
+    if (sp_im2col != 0u) {
+        uint32_t kh     = (uint32_t)((layer->kernel_packed >> 12) & 0x0Fu);
+        uint32_t kw     = (uint32_t)((layer->kernel_packed >> 8)  & 0x0Fu);
+        uint32_t taps   = kh * kw;
+        uint32_t c_blks = (taps > 0u && tk > 0u) ? ((k_padded / taps) / tk) : 0u;
+        uint32_t out_w  = (layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u;
+
+        tdesc.in_base     = act_base_ptr;
+        tdesc.k_len       = k_padded;
+        tdesc.spatial_cfg = (((uint32_t)layer->in_h) << 16) | ((uint32_t)layer->in_w);
+        tdesc.window_cfg  = build_spatial_window_cfg(layer, (uint8_t)grp_win_b);
+        tdesc.pad_zp_cfg  = build_spatial_pad_zp_cfg(layer);
+        tdesc.accum_init  = 1u;
+        tdesc.accum_out   = 1u;
+
+        for (uint32_t outer = 0u; outer < outer_lim; ++outer) {
+            for (uint32_t inner = 0u; inner < inner_lim; ++inner) {
+                uint32_t mt        = m_outer_n ? inner : outer;
+                uint32_t nt        = m_outer_n ? outer : inner;
+                uint8_t  engine_id = (uint8_t)((m_outer_n ? mt : nt) % num_eng);
+                uint32_t rem_m     = m_logical - (mt * tm);
+                uint32_t m0        = mt * tm;
+                uint32_t oh0       = m0 / out_w;
+                uint32_t ow0       = m0 - (oh0 * out_w);
+
+                tdesc.weight_base = w_group_ptr   + ((size_t)nt * nt_w_bytes);
+                tdesc.epi_base    = epi_group_ptr + ((size_t)nt * epi_nt_step);
+                tdesc.out_base    = out_group_ptr + ((size_t)mt * out_mt_step) + (size_t)(nt * tn);
+                tdesc.tile_coord  = (out_w << 16) | (oh0 & 0xFFFFu);
+                tdesc.in2_raw_u32 = ((ow0 & 0xFFFFu) << 16) | (c_blks & 0xFFFFu);
+                tdesc.m_valid     = (rem_m < tm) ? (uint8_t)rem_m : (uint8_t)tm;
+                int rc = run_single_hal_op(ctx, engine_id, &tdesc);
+                if (rc != LITEXNN_OK) {
+                    return rc;
+                }
+            }
+        }
+        return LITEXNN_OK;
+    }
+
+    size_t k_w_step = rt_gemm_ntile_weight_bytes(ctx, layer, k_step_max);
     for (uint32_t outer = 0u; outer < outer_lim; ++outer) {
         for (uint32_t inner = 0u; inner < inner_lim; ++inner) {
-            uint32_t mt    = (m_tiles >= n_tiles) ? inner : outer;
-            uint32_t nt    = (m_tiles >= n_tiles) ? outer : inner;
-            uint32_t rem_m = m_logical - (mt * tm);
-            uint8_t  m_val = (rem_m < tm) ? (uint8_t)rem_m : (uint8_t)tm;
-            int rc = dispatch_single_gemm_tile(
-                ctx, layer, act_base_ptr, act_row_stride,
-                w_group_ptr, epi_group_ptr, lut_ptr,
-                out_group_ptr, out_row_stride,
-                m_tiles, n_tiles, mt, nt, m_val, k_step_max, eng_lut_loaded_mask
-            );
-            if (rc != LITEXNN_OK) {
-                return rc;
+            uint32_t mt        = m_outer_n ? inner : outer;
+            uint32_t nt        = m_outer_n ? outer : inner;
+            uint8_t  engine_id = (uint8_t)((m_outer_n ? mt : nt) % num_eng);
+            uint32_t rem_m     = m_logical - (mt * tm);
+            tdesc.epi_base     = epi_group_ptr + ((size_t)nt * epi_nt_step);
+            tdesc.out_base     = out_group_ptr + ((size_t)mt * out_mt_step) + (size_t)(nt * tn);
+            tdesc.m_valid      = (rem_m < tm) ? (uint8_t)rem_m : (uint8_t)tm;
+
+            size_t kw_off = 0u;
+            for (uint32_t k_off = 0u; k_off < k_padded; k_off += k_step_max, kw_off += k_w_step) {
+                uint32_t k_rem   = k_padded - k_off;
+                uint32_t k_chunk = (k_rem > k_step_max) ? k_step_max : k_rem;
+                uint8_t  is_out  = ((k_off + k_chunk) >= k_padded) ? 1u : 0u;
+                tdesc.in_base     = act_base_ptr + ((size_t)mt * act_mt_step) + (size_t)k_off;
+                tdesc.weight_base = w_group_ptr  + ((size_t)nt * nt_w_bytes)  + kw_off;
+                tdesc.k_len       = k_chunk;
+                tdesc.window_cfg  = grp_win_b;
+                tdesc.accum_init  = (k_off == 0u) ? 1u : 0u;
+                tdesc.accum_out   = is_out;
+                if (is_out != 0u && fused_l != 0u) {
+                    if ((*eng_lut_loaded_mask & (uint8_t)(1u << engine_id)) != 0u) {
+                        tdesc.window_cfg |= LITEXNN_WINDOW_REUSE_LUT;
+                    } else {
+                        *eng_lut_loaded_mask |= (uint8_t)(1u << engine_id);
+                    }
+                }
+                int rc = run_single_hal_op(ctx, engine_id, &tdesc);
+                if (rc != LITEXNN_OK) {
+                    return rc;
+                }
             }
         }
     }
@@ -377,8 +897,11 @@ int litexnn_hw_run_spatial2d_layer(
         aux_b |= LITEXNN_SPATIAL_AUX_GLOBAL_POOL;
     }
 
-    bool bypass_epi              = ((aux_b & LITEXNN_SPATIAL_AUX_POOL_BYPASS) != 0u);
+    bool           bypass_epi    = ((aux_b & LITEXNN_SPATIAL_AUX_POOL_BYPASS) != 0u);
     const uint8_t *epi_base_blob = bypass_epi ? NULL : (ctx->epilogue_blob + layer->epilogue_pkg_off);
+    const int8_t  *w_base_blob   = (layer->op_type == (uint8_t)LITEXNN_OP_DEPTHWISE_CONV2D)
+        ? (ctx->weights_blob + layer->weight_pkg_off)
+        : NULL;
     const uint8_t *lut_ptr       = NULL;
     if (fused_l != 0u) {
         size_t epi_rec_b = bypass_epi
@@ -390,47 +913,101 @@ int litexnn_hw_run_spatial2d_layer(
                   rt_align_up_size(epi_rec_b, LITEXNN_ALIGN_BYTES);
     }
 
-    uint32_t win_cfg = build_spatial_window_cfg(layer, aux_b);
-    uint32_t pad_cfg = build_spatial_pad_zp_cfg(layer);
-    uint32_t sp_cfg  = (((uint32_t)layer->in_h) << 16) | ((uint32_t)layer->in_w);
+    uint32_t win_cfg     = build_spatial_window_cfg(layer, aux_b);
+    uint32_t pad_cfg     = build_spatial_pad_zp_cfg(layer);
+    uint32_t sp_cfg      = (((uint32_t)layer->in_h) << 16) | ((uint32_t)layer->in_w);
+    uint32_t epi_nt_step = (epi_base_blob != NULL && per_ch != 0u)
+        ? (tn * (uint32_t)sizeof(litexnn_channel_epilogue_t))
+        : 0u;
+    uint32_t w_nt_step   = (w_base_blob != NULL) ? (taps * tn) : 0u;
+
+    if (fast_dma_emit_available(ctx, src_ptr, out_ptr, epi_base_blob)) {
+        uint32_t src_dma = 0u, w_dma = 0u, epi_dma = 0u, out_dma = 0u, lut_dma = 0u;
+        int rc = resolve_base_dma_once(src_ptr, &src_dma);
+        if (rc == LITEXNN_OK && w_base_blob   != NULL) rc = resolve_base_dma_once(w_base_blob,   &w_dma);
+        if (rc == LITEXNN_OK && epi_base_blob != NULL) rc = resolve_base_dma_once(epi_base_blob, &epi_dma);
+        if (rc == LITEXNN_OK)                          rc = resolve_base_dma_once(out_ptr,       &out_dma);
+        if (rc == LITEXNN_OK && fused_l       != 0u)   rc = resolve_base_dma_once(lut_ptr,       &lut_dma);
+        if (rc != LITEXNN_OK) {
+            return rc;
+        }
+
+        uint32_t base_fl = make_flags_base(hw_op, layer->in_dtype, layer->w_dtype, pre_dt,
+                                           per_ch, fused_l, asym_wz, 0u, 0u) |
+                           LITEXNN_FLAG_ACCUM_INIT | LITEXNN_FLAG_ACCUM_OUT;
+        uint32_t fl_full = base_fl | ((tm & 0xFFu) << 16);
+        uint32_t quant_w = make_quant_word(layer, pre_dt);
+        uint32_t out_str = (uint32_t)layer->n_padded;
+
+        for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
+            uint32_t in_nt  = src_dma + (nt * tn);
+            uint32_t w_nt   = (w_base_blob   != NULL) ? (w_dma   + nt * w_nt_step)   : 0u;
+            uint32_t epi_nt = (epi_base_blob != NULL) ? (epi_dma + nt * epi_nt_step) : 0u;
+            uint32_t out_nt = out_dma + (nt * tn);
+
+            for (uint32_t mt = 0u; mt < m_tiles; ++mt) {
+                uint32_t m0    = mt * tm;
+                uint32_t rem_m = m_logical - m0;
+                uint32_t m_val = (rem_m < tm) ? rem_m : tm;
+                uint32_t oh0   = m0 / out_w;
+                uint32_t ow0   = m0 - (oh0 * out_w);
+
+                litexnn_hw_tile_desc_t *d = NULL;
+                rc = reserve_ring_slot(ctx, &d);
+                if (rc != LITEXNN_OK) {
+                    return rc;
+                }
+                d->flags          = (m_val == tm) ? fl_full : (base_fl | ((m_val & 0xFFu) << 16));
+                d->in_base        = in_nt;
+                d->weight_base    = w_nt;
+                d->epi_base       = epi_nt;
+                d->out_base       = out_nt + (m0 * out_str);
+                d->in_row_stride  = s1_str;
+                d->out_row_stride = out_str;
+                d->k_len          = tn;
+                d->quant_cfg      = quant_w;
+                d->in2_base       = (ow0 & 0xFFFFu) << 16;
+                d->in2_stride     = (fused_l != 0u) ? lut_dma : 0u;
+                d->spatial_cfg    = sp_cfg;
+                d->window_cfg     = win_cfg;
+                d->pad_zp_cfg     = pad_cfg;
+                d->tile_coord     = (out_w << 16) | (oh0 & 0xFFFFu);
+                d->desc_meta      = 0u;
+            }
+        }
+        return LITEXNN_OK;
+    }
+
+    litexnn_tile_desc_t tdesc;
+    litexnn_memset(&tdesc, 0, sizeof(tdesc));
+    init_tile_quant_fields(&tdesc, layer, hw_op, layer->w_dtype, pre_dt);
+    tdesc.lut_base       = lut_ptr;
+    tdesc.in_row_stride  = s1_str;
+    tdesc.out_row_stride = layer->n_padded;
+    tdesc.k_len          = tn;
+    tdesc.spatial_cfg    = sp_cfg;
+    tdesc.window_cfg     = win_cfg;
+    tdesc.pad_zp_cfg     = pad_cfg;
+    tdesc.accum_init     = 1u;
+    tdesc.accum_out      = 1u;
+    tdesc.per_channel    = per_ch;
+    tdesc.fused_lut      = fused_l;
+    tdesc.asym_w_zp      = asym_wz;
 
     for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
-        const uint8_t *epi_ptr = (epi_base_blob == NULL)
-            ? NULL
-            : (epi_base_blob + ((per_ch != 0u) ? ((size_t)nt * tn * sizeof(litexnn_channel_epilogue_t)) : 0u));
-        const int8_t *w_ptr = (layer->op_type == (uint8_t)LITEXNN_OP_DEPTHWISE_CONV2D)
-            ? (ctx->weights_blob + layer->weight_pkg_off + ((size_t)nt * taps * tn))
-            : NULL;
+        tdesc.in_base     = src_ptr + ((size_t)nt * tn);
+        tdesc.weight_base = (w_base_blob != NULL) ? (w_base_blob + ((size_t)nt * w_nt_step)) : NULL;
+        tdesc.epi_base    = (epi_base_blob != NULL) ? (epi_base_blob + ((size_t)nt * epi_nt_step)) : NULL;
 
         for (uint32_t mt = 0u; mt < m_tiles; ++mt) {
-            uint32_t rem_m = m_logical - (mt * tm);
-            uint8_t  m_val = (rem_m < tm) ? (uint8_t)rem_m : (uint8_t)tm;
-            uint32_t m0    = mt * tm;
-            uint32_t oh0   = m0 / out_w;
-            uint32_t ow0   = m0 % out_w;
-
-            litexnn_tile_desc_t tdesc;
-            litexnn_memset(&tdesc, 0, sizeof(tdesc));
-            init_tile_quant_fields(&tdesc, layer, hw_op, layer->w_dtype, pre_dt);
-            tdesc.in_base        = src_ptr + ((size_t)nt * tn);
-            tdesc.weight_base    = w_ptr;
-            tdesc.epi_base       = epi_ptr;
-            tdesc.out_base       = out_ptr + ((size_t)m0 * layer->n_padded) + ((size_t)nt * tn);
-            tdesc.lut_base       = lut_ptr;
-            tdesc.in_row_stride  = s1_str;
-            tdesc.out_row_stride = layer->n_padded;
-            tdesc.k_len          = tn;
-            tdesc.spatial_cfg    = sp_cfg;
-            tdesc.window_cfg     = win_cfg;
-            tdesc.pad_zp_cfg     = pad_cfg;
-            tdesc.tile_coord     = (out_w << 16) | (oh0 & 0xFFFFu);
-            tdesc.in2_raw_u32    = ((ow0 & 0xFFFFu) << 16);
-            tdesc.accum_init     = 1u;
-            tdesc.accum_out      = 1u;
-            tdesc.per_channel    = per_ch;
-            tdesc.fused_lut      = fused_l;
-            tdesc.asym_w_zp      = asym_wz;
-            tdesc.m_valid        = m_val;
+            uint32_t m0       = mt * tm;
+            uint32_t rem_m    = m_logical - m0;
+            uint32_t oh0      = m0 / out_w;
+            uint32_t ow0      = m0 - (oh0 * out_w);
+            tdesc.out_base    = out_ptr + ((size_t)m0 * layer->n_padded) + ((size_t)nt * tn);
+            tdesc.tile_coord  = (out_w << 16) | (oh0 & 0xFFFFu);
+            tdesc.in2_raw_u32 = ((ow0 & 0xFFFFu) << 16);
+            tdesc.m_valid     = (rem_m < tm) ? (uint8_t)rem_m : (uint8_t)tm;
 
             int rc = run_single_hal_op(ctx, 0u, &tdesc);
             if (rc != LITEXNN_OK) {
@@ -589,7 +1166,6 @@ int litexnn_hw_run_pointwise_or_dma_layer(
         uint32_t pad_l     = (layer->pads_packed >> 16) & 0xFFu;
         uint32_t out_row_b = (uint32_t)layer->out_w * dst_str;
 
-        /* Pass 1: Constant fill entire output tensor with `pad_byte = layer->reserved2` */
         tdesc.op_mode        = (uint8_t)LITEXNN_HW_OP_DMA_2D_OP;
         tdesc.out_base       = out_ptr;
         tdesc.out_row_stride = out_row_b;
@@ -602,7 +1178,6 @@ int litexnn_hw_run_pointwise_or_dma_layer(
             return rc;
         }
 
-        /* Pass 2: Strided 2D copy of interior `[in_h, in_w * s1_str]` */
         uint32_t in_row_b    = (uint32_t)layer->in_w * s1_str;
         tdesc.in_base        = src1_ptr;
         tdesc.out_base       = out_ptr + (((size_t)pad_t * layer->out_w + pad_l) * dst_str);
@@ -691,6 +1266,101 @@ int litexnn_hw_run_bmm_layer(
 
     uint32_t pad_zp_word         = ((uint32_t)(uint8_t)layer->in_zp) | (((uint32_t)layer->reserved2) << 8);
     uint8_t  eng_lut_loaded_mask = 0u;
+    uint32_t epi_nt_step         = (per_ch != 0u) ? (tn * (uint32_t)sizeof(litexnn_channel_epilogue_t)) : 0u;
+    uint32_t s1_m1_str           = rt_align_up_u32(s1_str, dma_bytes);
+
+    if (fast_dma_emit_available(ctx, src1_ptr, src2_base, out_ptr)) {
+        uint32_t a_dma0 = 0u, b_dma0 = 0u, epi_dma = 0u, c_dma0 = 0u, lut_dma = 0u;
+        int rc = resolve_base_dma_once(src1_ptr,  &a_dma0);
+        if (rc == LITEXNN_OK) rc = resolve_base_dma_once(src2_base, &b_dma0);
+        if (rc == LITEXNN_OK) rc = resolve_base_dma_once(epi_base,  &epi_dma);
+        if (rc == LITEXNN_OK) rc = resolve_base_dma_once(out_ptr,   &c_dma0);
+        if (rc == LITEXNN_OK && fused_l != 0u) rc = resolve_base_dma_once(lut_ptr, &lut_dma);
+        if (rc != LITEXNN_OK) {
+            return rc;
+        }
+
+        uint32_t base_fl = make_flags_base((uint8_t)LITEXNN_HW_OP_BMM_DYN, layer->in_dtype, b_dt, pre_dt,
+                                           per_ch, fused_l, 0u, trans_b, 0u);
+        uint32_t quant_w = make_quant_word(layer, pre_dt);
+
+        for (uint32_t b = 0u; b < batch; ++b) {
+            uint32_t a_mat = a_dma0 + (b * m_per_b * s1_str);
+            uint32_t b_mat = b_dma0 + (bcast_b ? 0u : (b * b_rows * s2_str));
+            uint32_t c_mat = c_dma0 + (b * m_per_b * n_padded);
+
+            for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
+                uint32_t rem_n  = (n_cols > (nt * tn)) ? (n_cols - (nt * tn)) : 0u;
+                uint32_t n_val  = (rem_n < tn) ? rem_n : 0u;
+                uint32_t epi_nt = epi_dma + (nt * epi_nt_step);
+
+                for (uint32_t mt = 0u; mt < m_tiles; ++mt) {
+                    uint32_t rem_m   = m_per_b - (mt * tm);
+                    uint32_t m_val   = (rem_m < tm) ? rem_m : tm;
+                    uint32_t m_field = (m_val == tm) ? 0u : ((m_val & 0xFFu) << 16);
+                    uint32_t in_str  = (m_val > 1u) ? s1_str : s1_m1_str;
+                    uint32_t c_tile  = c_mat + (mt * tm * n_padded) + (nt * tn);
+
+                    for (uint32_t k_off = 0u; k_off < k_padded; k_off += k_step_max) {
+                        uint32_t k_rem   = k_padded - k_off;
+                        uint32_t k_chunk = (k_rem > k_step_max) ? k_step_max : k_rem;
+                        uint8_t  is_out  = ((k_off + k_chunk) >= k_padded) ? 1u : 0u;
+                        uint32_t k_val   = (k_cols < (k_off + k_chunk))
+                            ? ((k_cols > k_off) ? (k_cols - k_off) : 0u)
+                            : 0u;
+                        uint32_t win_w   = 0u;
+                        if (is_out != 0u && fused_l != 0u) {
+                            if ((eng_lut_loaded_mask & 1u) != 0u) {
+                                win_w = LITEXNN_WINDOW_REUSE_LUT;
+                            } else {
+                                eng_lut_loaded_mask |= 1u;
+                            }
+                        }
+
+                        litexnn_hw_tile_desc_t *d = NULL;
+                        rc = reserve_ring_slot(ctx, &d);
+                        if (rc != LITEXNN_OK) {
+                            return rc;
+                        }
+                        d->flags          = base_fl | m_field |
+                            ((k_off == 0u) ? LITEXNN_FLAG_ACCUM_INIT : 0u) |
+                            ((is_out != 0u) ? LITEXNN_FLAG_ACCUM_OUT : 0u);
+                        d->in_base        = a_mat + (mt * tm * s1_str) + k_off;
+                        d->weight_base    = (fused_l != 0u) ? lut_dma : 0u;
+                        d->epi_base       = epi_nt;
+                        d->out_base       = c_tile;
+                        d->in_row_stride  = in_str;
+                        d->out_row_stride = n_padded;
+                        d->k_len          = k_chunk;
+                        d->quant_cfg      = quant_w;
+                        d->in2_base       = (trans_b != 0u)
+                            ? (b_mat + (nt * tn * s2_str) + k_off)
+                            : (b_mat + (k_off * s2_str) + (nt * tn));
+                        d->in2_stride     = s2_str;
+                        d->spatial_cfg    = k_val;
+                        d->window_cfg     = win_w;
+                        d->pad_zp_cfg     = pad_zp_word;
+                        d->tile_coord     = n_val;
+                        d->desc_meta      = 0u;
+                    }
+                }
+            }
+        }
+        *hw_out_bytes_out  = rt_align_up_u32(batch * m_per_b * n_padded, dma_bytes);
+        *hw_out_stride_out = n_padded;
+        return LITEXNN_OK;
+    }
+
+    litexnn_tile_desc_t tdesc;
+    litexnn_memset(&tdesc, 0, sizeof(tdesc));
+    init_tile_quant_fields(&tdesc, layer, (uint8_t)LITEXNN_HW_OP_BMM_DYN, b_dt, pre_dt);
+    tdesc.lut_base       = lut_ptr;
+    tdesc.in2_stride     = s2_str;
+    tdesc.out_row_stride = n_padded;
+    tdesc.pad_zp_cfg     = pad_zp_word;
+    tdesc.per_channel    = per_ch;
+    tdesc.fused_lut      = fused_l;
+    tdesc.modifier_flag  = trans_b;
 
     for (uint32_t b = 0u; b < batch; ++b) {
         const int8_t *a_mat = src1_ptr + ((size_t)b * m_per_b * s1_str);
@@ -698,50 +1368,36 @@ int litexnn_hw_run_bmm_layer(
         int8_t       *c_mat = out_ptr + ((size_t)b * m_per_b * n_padded);
 
         for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
-            uint32_t rem_n         = (n_cols > (nt * tn)) ? (n_cols - (nt * tn)) : 0u;
-            uint8_t  n_val         = (rem_n < tn) ? (uint8_t)rem_n : 0u;
-            const uint8_t *epi_ptr = epi_base +
-                ((per_ch != 0u) ? ((size_t)nt * tn * sizeof(litexnn_channel_epilogue_t)) : 0u);
+            uint32_t rem_n    = (n_cols > (nt * tn)) ? (n_cols - (nt * tn)) : 0u;
+            uint8_t  n_val    = (rem_n < tn) ? (uint8_t)rem_n : 0u;
+            tdesc.epi_base    = epi_base + ((size_t)nt * epi_nt_step);
+            tdesc.tile_coord  = (uint32_t)n_val;
 
             for (uint32_t mt = 0u; mt < m_tiles; ++mt) {
-                uint32_t rem_m     = m_per_b - (mt * tm);
-                uint8_t  m_val     = (rem_m < tm) ? (uint8_t)rem_m : (uint8_t)tm;
-                uint8_t  engine_id = (uint8_t)(((m_tiles >= n_tiles) ? mt : nt) % num_eng);
-                int8_t  *tile_out  = c_mat + ((size_t)(mt * tm) * n_padded) + (size_t)(nt * tn);
+                uint32_t rem_m        = m_per_b - (mt * tm);
+                uint8_t  m_val        = (rem_m < tm) ? (uint8_t)rem_m : (uint8_t)tm;
+                uint8_t  engine_id    = (uint8_t)(((m_tiles >= n_tiles) ? mt : nt) % num_eng);
+                tdesc.out_base        = c_mat + ((size_t)(mt * tm) * n_padded) + (size_t)(nt * tn);
+                tdesc.in_row_stride   = (m_val > 1u) ? s1_str : s1_m1_str;
+                tdesc.m_valid         = (m_val == tm) ? 0u : m_val;
 
                 for (uint32_t k_off = 0u; k_off < k_padded; k_off += k_step_max) {
                     uint32_t k_rem   = k_padded - k_off;
                     uint32_t k_chunk = (k_rem > k_step_max) ? k_step_max : k_rem;
                     uint8_t  is_out  = ((k_off + k_chunk) >= k_padded) ? 1u : 0u;
-                    uint32_t k_val   = 0u;
-                    if (k_cols < (k_off + k_chunk)) {
-                        k_val = (k_cols > k_off) ? (k_cols - k_off) : 0u;
-                    }
+                    uint32_t k_val   = (k_cols < (k_off + k_chunk))
+                        ? ((k_cols > k_off) ? (k_cols - k_off) : 0u)
+                        : 0u;
 
-                    litexnn_tile_desc_t tdesc;
-                    litexnn_memset(&tdesc, 0, sizeof(tdesc));
-                    init_tile_quant_fields(&tdesc, layer, (uint8_t)LITEXNN_HW_OP_BMM_DYN, b_dt, pre_dt);
-                    tdesc.in_base        = a_mat + ((size_t)(mt * tm) * s1_str) + (size_t)k_off;
-                    tdesc.in2_base       = (trans_b != 0u)
+                    tdesc.in_base     = a_mat + ((size_t)(mt * tm) * s1_str) + (size_t)k_off;
+                    tdesc.in2_base    = (trans_b != 0u)
                         ? (b_mat + ((size_t)(nt * tn) * s2_str) + (size_t)k_off)
                         : (b_mat + ((size_t)k_off * s2_str) + (size_t)(nt * tn));
-                    tdesc.epi_base       = epi_ptr;
-                    tdesc.out_base       = tile_out;
-                    tdesc.lut_base       = lut_ptr;
-                    tdesc.in_row_stride  = (m_val > 1u) ? s1_str : rt_align_up_u32(s1_str, dma_bytes);
-                    tdesc.in2_stride     = s2_str;
-                    tdesc.out_row_stride = n_padded;
-                    tdesc.k_len          = k_chunk;
-                    tdesc.spatial_cfg    = k_val;
-                    tdesc.pad_zp_cfg     = pad_zp_word;
-                    tdesc.tile_coord     = (uint32_t)n_val;
-                    tdesc.accum_init     = (k_off == 0u) ? 1u : 0u;
-                    tdesc.accum_out      = is_out;
-                    tdesc.per_channel    = per_ch;
-                    tdesc.fused_lut      = fused_l;
-                    tdesc.modifier_flag  = trans_b;
-                    tdesc.m_valid        = (m_val == tm) ? 0u : m_val;
-
+                    tdesc.k_len       = k_chunk;
+                    tdesc.spatial_cfg = k_val;
+                    tdesc.accum_init  = (k_off == 0u) ? 1u : 0u;
+                    tdesc.accum_out   = is_out;
+                    tdesc.window_cfg  = 0u;
                     if (is_out != 0u && fused_l != 0u) {
                         if ((eng_lut_loaded_mask & (uint8_t)(1u << engine_id)) != 0u) {
                             tdesc.window_cfg = LITEXNN_WINDOW_REUSE_LUT;
@@ -796,30 +1452,83 @@ int litexnn_hw_run_transpose_layer(
             : rt_align_up_u32(m_rows, tm);
         uint8_t out_dt = rt_out_dtype_code(layer);
 
+        if (fast_dma_emit_available(ctx, src1_ptr, out_ptr, NULL)) {
+            uint32_t src_dma = 0u, dst_dma = 0u;
+            int rc = resolve_base_dma_once(src1_ptr, &src_dma);
+            if (rc == LITEXNN_OK) rc = resolve_base_dma_once(out_ptr, &dst_dma);
+            if (rc != LITEXNN_OK) {
+                return rc;
+            }
+            uint32_t base_fl = make_flags_base((uint8_t)LITEXNN_HW_OP_TRANSPOSE_2D, layer->in_dtype,
+                                               (uint8_t)LITEXNN_DTYPE_INT8, out_dt, 0u, 0u, 0u, 0u, 0u);
+            uint32_t pad_w   = (uint32_t)(uint8_t)layer->in_zp;
+
+            for (uint32_t b = 0u; b < batch; ++b) {
+                uint32_t b_src = src_dma + (b * m_rows * s1_str);
+                uint32_t b_dst = dst_dma + (b * n_cols * hw_out_str);
+
+                for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
+                    uint32_t rem_n  = n_cols - (nt * tn);
+                    uint32_t eff_n  = (rem_n < tn) ? rem_n : 0u;
+                    uint32_t dst_nt = b_dst + (nt * tn * hw_out_str);
+
+                    for (uint32_t mt = 0u; mt < m_tiles; ++mt) {
+                        uint32_t rem_m = m_rows - (mt * tm);
+                        uint32_t eff_m = (rem_m < tm) ? rem_m : 0u;
+
+                        litexnn_hw_tile_desc_t *d = NULL;
+                        rc = reserve_ring_slot(ctx, &d);
+                        if (rc != LITEXNN_OK) {
+                            return rc;
+                        }
+                        d->flags          = base_fl | ((eff_m & 0xFFu) << 16);
+                        d->in_base        = b_src + (mt * tm * s1_str) + (nt * tn);
+                        d->weight_base    = 0u;
+                        d->epi_base       = 0u;
+                        d->out_base       = dst_nt + (mt * tm);
+                        d->in_row_stride  = s1_str;
+                        d->out_row_stride = hw_out_str;
+                        d->k_len          = 0u;
+                        d->quant_cfg      = 0u;
+                        d->in2_base       = 0u;
+                        d->in2_stride     = 0u;
+                        d->spatial_cfg    = 0u;
+                        d->window_cfg     = 0u;
+                        d->pad_zp_cfg     = pad_w;
+                        d->tile_coord     = eff_n;
+                        d->desc_meta      = 0u;
+                    }
+                }
+            }
+            *hw_out_bytes_out  = rt_align_up_u32(batch * n_cols * hw_out_str, dma_bytes);
+            *hw_out_stride_out = hw_out_str;
+            return LITEXNN_OK;
+        }
+
+        litexnn_tile_desc_t tdesc;
+        litexnn_memset(&tdesc, 0, sizeof(tdesc));
+        tdesc.op_mode        = (uint8_t)LITEXNN_HW_OP_TRANSPOSE_2D;
+        tdesc.in_row_stride  = s1_str;
+        tdesc.out_row_stride = hw_out_str;
+        tdesc.in_dtype       = layer->in_dtype;
+        tdesc.out_dtype      = out_dt;
+        tdesc.pad_zp_cfg     = (uint32_t)(uint8_t)layer->in_zp;
+
         for (uint32_t b = 0u; b < batch; ++b) {
             const int8_t *b_src = src1_ptr + ((size_t)b * m_rows * s1_str);
             int8_t       *b_dst = out_ptr  + ((size_t)b * n_cols * hw_out_str);
 
             for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
-                uint32_t rem_n = n_cols - (nt * tn);
-                uint32_t eff_n = (rem_n < tn) ? rem_n : tn;
+                uint32_t rem_n   = n_cols - (nt * tn);
+                uint32_t eff_n   = (rem_n < tn) ? rem_n : tn;
+                tdesc.tile_coord = (eff_n < tn) ? eff_n : 0u;
 
                 for (uint32_t mt = 0u; mt < m_tiles; ++mt) {
                     uint32_t rem_m = m_rows - (mt * tm);
                     uint32_t eff_m = (rem_m < tm) ? rem_m : tm;
-
-                    litexnn_tile_desc_t tdesc;
-                    litexnn_memset(&tdesc, 0, sizeof(tdesc));
-                    tdesc.op_mode        = (uint8_t)LITEXNN_HW_OP_TRANSPOSE_2D;
-                    tdesc.in_base        = b_src + ((size_t)(mt * tm) * s1_str) + (size_t)(nt * tn);
-                    tdesc.out_base       = b_dst + ((size_t)(nt * tn) * hw_out_str) + (size_t)(mt * tm);
-                    tdesc.in_row_stride  = s1_str;
-                    tdesc.out_row_stride = hw_out_str;
-                    tdesc.in_dtype       = layer->in_dtype;
-                    tdesc.out_dtype      = out_dt;
-                    tdesc.pad_zp_cfg     = (uint32_t)(uint8_t)layer->in_zp;
-                    tdesc.m_valid        = (eff_m < tm) ? (uint8_t)eff_m : 0u;
-                    tdesc.tile_coord     = (eff_n < tn) ? eff_n : 0u;
+                    tdesc.in_base  = b_src + ((size_t)(mt * tm) * s1_str) + (size_t)(nt * tn);
+                    tdesc.out_base = b_dst + ((size_t)(nt * tn) * hw_out_str) + (size_t)(mt * tm);
+                    tdesc.m_valid  = (eff_m < tm) ? (uint8_t)eff_m : 0u;
 
                     int rc = run_single_hal_op(ctx, 0u, &tdesc);
                     if (rc != LITEXNN_OK) {

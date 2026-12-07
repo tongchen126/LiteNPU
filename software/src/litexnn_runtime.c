@@ -671,6 +671,7 @@ int litexnn_init(
     if (hdr->arena_bytes > 0u) {
         litexnn_hal_sync_for_device(arena_addr, hdr->arena_bytes);
     }
+    litexnn_invalidate_baked_cache();
     return LITEXNN_OK;
 }
 
@@ -968,6 +969,17 @@ static inline void timed_sync_for_cpu(
     }
 }
 
+static inline int flush_pending_hw_batch_timed(litexnn_context_t *ctx)
+{
+    if (litexnn_hw_pending_batch_count() == 0u) {
+        return LITEXNN_OK;
+    }
+    uint32_t t_fl = litexnn_hal_read_cycles32();
+    int rc = litexnn_hw_flush_batch(ctx);
+    ctx->last_stats.hw_wall_cycles += (litexnn_hal_read_cycles32() - t_fl);
+    return rc;
+}
+
 static inline void sync_arena_cpu_to_device(
     litexnn_context_t    *ctx,
     litexnn_layer_prof_t *lprof)
@@ -996,7 +1008,7 @@ static inline void sync_arena_hw_to_cpu(
     }
 }
 
-static inline void compact_hw_rows_if_needed(
+static inline int compact_hw_rows_if_needed(
     litexnn_context_t          *ctx,
     const litexnn_layer_desc_t *layer,
     int8_t                     *out_ptr,
@@ -1009,6 +1021,10 @@ static inline void compact_hw_rows_if_needed(
     if ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) == 0u &&
         hw_stride > (uint32_t)layer->out_c &&
         m_rows > 1u) {
+        int frc = flush_pending_hw_batch_timed(ctx);
+        if (frc != LITEXNN_OK) {
+            return frc;
+        }
         sync_arena_hw_to_cpu(ctx, dirty_hw_lo, dirty_hw_hi, lprof);
         uint32_t t_cp  = litexnn_hal_read_cycles32();
         litexnn_compact_rows_inplace(out_ptr, m_rows, hw_stride, layer->out_c);
@@ -1024,6 +1040,7 @@ static inline void compact_hw_rows_if_needed(
             m_rows * (uint32_t)layer->out_c
         );
     }
+    return LITEXNN_OK;
 }
 
 static inline bool is_noop_alias_layer(const litexnn_layer_desc_t *layer)
@@ -1070,6 +1087,215 @@ static inline bool ptr_is_dma_accessible(const litexnn_context_t *ctx, const voi
     return true;
 }
 
+static inline int litexnn_hw_lookup_io_flags(bool direct_in_hw, bool direct_out_hw)
+{
+    return (direct_in_hw ? 1 : 0) | (direct_out_hw ? 2 : 0);
+}
+
+/*
+ * Check whether layer `l` is a 100% pure-HW layer with static arena I/O (no CPU im2col,
+ * no CPU row compaction, and never dynamically redirected to external `input_data`/`output_data`).
+ *
+ * `first_idx`, `last_idx`, and any layer reading `hdr->input_offset` or writing `hdr->output_offset`
+ * are unconditionally excluded when `direct_in_hw` / `direct_out_hw` can apply, and `s_baked_slots`
+ * is additionally keyed on `(direct_in_hw, direct_out_hw)` plus full segment range containment.
+ */
+static bool is_bakeable_static_hw_layer(
+    const litexnn_context_t *ctx,
+    uint32_t                 l,
+    int32_t                  first_idx,
+    int32_t                  last_idx,
+    bool                     direct_in_hw,
+    bool                     direct_out_hw)
+{
+    const litexnn_layer_desc_t *ly  = &ctx->layers[l];
+    const litexnn_pkg_header_t *hdr = ctx->hdr;
+    if (is_noop_alias_layer(ly)) {
+        if ((first_idx >= 0 && (int32_t)l <= first_idx) ||
+            (last_idx  >= 0 && (int32_t)l >= last_idx)) {
+            return false;
+        }
+        return true;
+    }
+    if ((ly->flags & LITEXNN_LAYER_FLAG_HW_ACCEL) == 0u) {
+        return false;
+    }
+    if ((int32_t)l == first_idx || (int32_t)l == last_idx) {
+        return false;
+    }
+    if (direct_in_hw &&
+        (ly->in_arena_off == hdr->input_offset ||
+         (layer_uses_in2_tensor(ly) && ly->in2_arena_off == hdr->input_offset))) {
+        return false;
+    }
+    if (direct_out_hw && ly->out_arena_off == hdr->output_offset) {
+        return false;
+    }
+
+    uint32_t dma_b    = (ctx->hw_caps.dma_bytes > 0u) ? (uint32_t)ctx->hw_caps.dma_bytes : 16u;
+    uint32_t out_rows = rt_layer_total_out_rows(ly);
+    bool     str_out  = ((ly->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) != 0u);
+
+    if (ly->op_type == (uint8_t)LITEXNN_OP_GEMM ||
+        ly->op_type == (uint8_t)LITEXNN_OP_CONV2D) {
+        if ((ly->flags & LITEXNN_LAYER_FLAG_IM2COL_NEEDED) != 0u) {
+            return false;
+        }
+        uint32_t groups  = (ly->op_type == (uint8_t)LITEXNN_OP_CONV2D && rt_aux_u16(ly) > 1u)
+            ? (uint32_t)rt_aux_u16(ly) : 1u;
+        uint32_t c_out_g = (uint32_t)ly->out_c / groups;
+        uint32_t n_pad_g = (uint32_t)ly->n_padded / groups;
+        if (groups > 1u && n_pad_g > c_out_g) {
+            return false;
+        }
+        if (!str_out && ly->n_padded > ly->out_c && out_rows > 1u) {
+            return false;
+        }
+        return true;
+    }
+
+    if (ly->op_type == (uint8_t)LITEXNN_OP_DEPTHWISE_CONV2D ||
+        ly->op_type == (uint8_t)LITEXNN_OP_MAXPOOL2D ||
+        ly->op_type == (uint8_t)LITEXNN_OP_AVGPOOL2D ||
+        ly->op_type == (uint8_t)LITEXNN_OP_GLOBAL_AVGPOOL2D ||
+        ly->op_type == (uint8_t)LITEXNN_OP_BATCHED_MATMUL) {
+        if (!str_out && ly->n_padded > ly->out_c && out_rows > 1u) {
+            return false;
+        }
+        return true;
+    }
+
+    if (ly->op_type == (uint8_t)LITEXNN_OP_TRANSPOSE_2D) {
+        if (ly->reserved0 == (uint8_t)LITEXNN_TRANSPOSE_SUBOP_MAT2D) {
+            uint32_t tm      = ctx->hw_caps.tile_m;
+            uint32_t dst_str = rt_layer_dst_stride(ctx, ly);
+            uint32_t hw_str  = (str_out && dst_str >= rt_align_up_u32(ly->out_c, tm) && (dst_str % dma_b) == 0u)
+                ? dst_str
+                : rt_align_up_u32(ly->out_c, tm);
+            if (!str_out && hw_str > ly->out_c && out_rows > 1u) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (ly->op_type == (uint8_t)LITEXNN_OP_LAYERNORM ||
+        ly->op_type == (uint8_t)LITEXNN_OP_RMSNORM ||
+        ly->op_type == (uint8_t)LITEXNN_OP_SOFTMAX) {
+        uint32_t row_b   = rt_align_up_u32(ly->in_c, dma_b);
+        uint32_t dst_str = rt_layer_dst_stride(ctx, ly);
+        uint32_t hw_str  = (!str_out && ly->n_padded >= row_b && (ly->n_padded % dma_b) == 0u)
+            ? (uint32_t)ly->n_padded
+            : ((out_rows > 1u) ? dst_str : row_b);
+        if (!str_out && hw_str > ly->out_c && out_rows > 1u) {
+            return false;
+        }
+        return true;
+    }
+
+    return true;
+}
+
+static int emit_static_hw_layer_into_ring(
+    litexnn_context_t          *ctx,
+    const litexnn_layer_desc_t *layer,
+    uint32_t                   *dirty_hw_lo,
+    uint32_t                   *dirty_hw_hi,
+    uint32_t                   *hw_layers_cnt,
+    uint32_t                   *alias_cpu_cnt)
+{
+    if (layer->op_type == (uint8_t)LITEXNN_OP_NOP) {
+        return LITEXNN_OK;
+    }
+    if (layer->op_type == (uint8_t)LITEXNN_OP_FLATTEN_RESHAPE &&
+        (layer->flags & LITEXNN_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
+        layer->in_arena_off == layer->out_arena_off) {
+        *alias_cpu_cnt += 1u;
+        return LITEXNN_OK;
+    }
+
+    uint32_t      dma_b    = (ctx->hw_caps.dma_bytes > 0u) ? (uint32_t)ctx->hw_caps.dma_bytes : 16u;
+    const int8_t *src1_ptr = (const int8_t *)(ctx->arena + layer->in_arena_off);
+    int8_t       *out_ptr  = (int8_t *)(ctx->arena + layer->out_arena_off);
+
+    if (layer->op_type == (uint8_t)LITEXNN_OP_GEMM ||
+        layer->op_type == (uint8_t)LITEXNN_OP_CONV2D) {
+        uint32_t m_logical = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
+        if (m_logical == 0u || m_logical > layer->m_padded) {
+            m_logical = layer->m_padded;
+        }
+        uint32_t groups  = (layer->op_type == (uint8_t)LITEXNN_OP_CONV2D && rt_aux_u16(layer) > 1u)
+            ? (uint32_t)rt_aux_u16(layer) : 1u;
+        uint32_t c_in_g  = (uint32_t)layer->in_c / groups;
+        uint32_t n_pad_g = (uint32_t)layer->n_padded / groups;
+        uint32_t s1_str  = rt_layer_src1_stride(ctx, layer);
+
+        const uint8_t *lut_ptr = NULL;
+        if ((layer->flags & LITEXNN_LAYER_FLAG_FUSED_LUT) != 0u) {
+            size_t epi_records_bytes = ((layer->flags & LITEXNN_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                ? ((size_t)layer->n_padded * sizeof(litexnn_channel_epilogue_t))
+                : sizeof(litexnn_channel_epilogue_t);
+            lut_ptr = ctx->epilogue_blob + layer->epilogue_pkg_off +
+                      rt_align_up_size(epi_records_bytes, LITEXNN_ALIGN_BYTES);
+        }
+
+        uint8_t eng_lut_loaded_mask = 0u;
+        size_t  w_grp_bytes = (size_t)(n_pad_g / ctx->hw_caps.tile_n) *
+            rt_gemm_ntile_weight_bytes(ctx, layer, layer->k_padded);
+        uint32_t g_in_step = ((layer->flags & LITEXNN_LAYER_FLAG_SPATIAL_IM2COL) != 0u)
+            ? rt_align_up_u32(c_in_g, ctx->hw_caps.tile_k) : c_in_g;
+
+        for (uint32_t g = 0u; g < groups; ++g) {
+            const int8_t  *w_grp   = ctx->weights_blob + layer->weight_pkg_off + ((size_t)g * w_grp_bytes);
+            const uint8_t *epi_grp = ctx->epilogue_blob + layer->epilogue_pkg_off +
+                (((layer->flags & LITEXNN_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                 ? ((size_t)g * n_pad_g * sizeof(litexnn_channel_epilogue_t)) : 0u);
+            int rc = litexnn_hw_run_gemm_group(
+                ctx, layer, src1_ptr + ((size_t)g * g_in_step), s1_str,
+                w_grp, epi_grp, lut_ptr, out_ptr + ((size_t)g * n_pad_g),
+                layer->n_padded, n_pad_g, &eng_lut_loaded_mask
+            );
+            if (rc != LITEXNN_OK) {
+                return rc;
+            }
+        }
+        mark_interval(dirty_hw_lo, dirty_hw_hi, layer->out_arena_off, m_logical * (uint32_t)layer->n_padded);
+        *hw_layers_cnt += 1u;
+        return LITEXNN_OK;
+    }
+
+    uint32_t out_rows  = rt_layer_total_out_rows(layer);
+    uint32_t dirty_len = 0u;
+    uint32_t hw_str    = 0u;
+    int      rc        = LITEXNN_OK;
+
+    if (layer->op_type == (uint8_t)LITEXNN_OP_DEPTHWISE_CONV2D ||
+        layer->op_type == (uint8_t)LITEXNN_OP_MAXPOOL2D ||
+        layer->op_type == (uint8_t)LITEXNN_OP_AVGPOOL2D ||
+        layer->op_type == (uint8_t)LITEXNN_OP_GLOBAL_AVGPOOL2D) {
+        rc = litexnn_hw_run_spatial2d_layer(ctx, layer, src1_ptr, out_ptr);
+        uint32_t m_eff = (out_rows > 0u && out_rows <= layer->m_padded) ? out_rows : (uint32_t)layer->m_padded;
+        dirty_len = rt_align_up_u32(m_eff * (uint32_t)layer->n_padded, dma_b);
+    } else if (layer->op_type == (uint8_t)LITEXNN_OP_BATCHED_MATMUL) {
+        rc = litexnn_hw_run_bmm_layer(ctx, layer, src1_ptr, out_ptr, &dirty_len, &hw_str);
+    } else if (layer->op_type == (uint8_t)LITEXNN_OP_TRANSPOSE_2D) {
+        rc = litexnn_hw_run_transpose_layer(ctx, layer, src1_ptr, out_ptr, &dirty_len, &hw_str);
+    } else if (layer->op_type == (uint8_t)LITEXNN_OP_LAYERNORM ||
+               layer->op_type == (uint8_t)LITEXNN_OP_RMSNORM ||
+               layer->op_type == (uint8_t)LITEXNN_OP_SOFTMAX) {
+        rc = litexnn_hw_run_norm_or_softmax_layer(ctx, layer, src1_ptr, out_ptr, &dirty_len, &hw_str);
+    } else {
+        rc        = litexnn_hw_run_pointwise_or_dma_layer(ctx, layer, src1_ptr, out_ptr);
+        dirty_len = rt_align_up_u32(out_rows * rt_layer_dst_stride(ctx, layer), dma_b);
+    }
+    if (rc != LITEXNN_OK) {
+        return rc;
+    }
+    mark_interval(dirty_hw_lo, dirty_hw_hi, layer->out_arena_off, dirty_len);
+    *hw_layers_cnt += 1u;
+    return LITEXNN_OK;
+}
+
 int litexnn_run(
     litexnn_context_t *ctx,
     const void        *input_data,
@@ -1081,6 +1307,7 @@ int litexnn_run(
 
     const litexnn_pkg_header_t *hdr = ctx->hdr;
     litexnn_memset(&ctx->last_stats, 0, sizeof(ctx->last_stats));
+    litexnn_hw_reset_batch();
 
     uint32_t prof_cnt = 0u;
     if (ctx->layer_prof != NULL && ctx->layer_prof_cap > 0u) {
@@ -1210,7 +1437,138 @@ int litexnn_run(
         mark_interval(&ctx->arena_dirty_cpu_lo, &ctx->arena_dirty_cpu_hi, hdr->input_offset, hdr->input_bytes);
     }
 
+    /* Prepare Prebaked Multi-Layer CommandRing Segment Cache when `PROFILE` is disabled */
+    int                     bake_slot     = -1;
+    int                     bake_is_hit   = 0;
+    litexnn_hw_tile_desc_t *bake_pool     = NULL;
+    uint32_t                bake_pool_cap = 0u;
+    litexnn_baked_seg_t    *bake_segs     = NULL;
+    uint32_t               *bake_num_segs = NULL;
+    uint32_t                bake_cur_seg  = 0u;
+    uint32_t                bake_used     = 0u;
+
+    if (prof_cnt == 0u && litexnn_hw_cmd_ring_active(ctx)) {
+        uint8_t io_mode_flags = (uint8_t)litexnn_hw_lookup_io_flags(direct_in_hw, direct_out_hw);
+        bake_slot = litexnn_hw_lookup_or_alloc_bake_slot(
+            ctx, io_mode_flags, &bake_is_hit, &bake_pool, &bake_pool_cap, &bake_segs, &bake_num_segs
+        );
+        if (bake_slot >= 0 && bake_is_hit == 0) {
+            uint32_t scan_l = 0u;
+            bool     ok_all = true;
+            while (scan_l < hdr->num_layers) {
+                if (!is_bakeable_static_hw_layer(ctx, scan_l, first_idx, last_idx, direct_in_hw, direct_out_hw)) {
+                    ++scan_l;
+                    continue;
+                }
+                uint32_t seg_start = scan_l;
+                uint32_t real_hw   = 0u;
+                uint32_t alias_c   = 0u;
+                while (scan_l < hdr->num_layers &&
+                       is_bakeable_static_hw_layer(ctx, scan_l, first_idx, last_idx, direct_in_hw, direct_out_hw)) {
+                    if (!is_noop_alias_layer(&ctx->layers[scan_l])) {
+                        real_hw += 1u;
+                    }
+                    ++scan_l;
+                }
+                uint32_t seg_end = scan_l - 1u;
+                if (real_hw == 0u || *bake_num_segs >= LITEXNN_BAKED_MAX_SEGMENTS) {
+                    continue;
+                }
+
+                /* Descriptor base in `bake_pool` MUST be 64B-aligned (`sizeof(litexnn_hw_tile_desc_t) == 64`!) */
+                uint32_t seg_off  = bake_used;
+                uint32_t rem_cap  = (bake_pool_cap > seg_off) ? (bake_pool_cap - seg_off) : 0u;
+                if (rem_cap == 0u) {
+                    break;
+                }
+
+                uint32_t seg_dlo = 0u, seg_dhi = 0u, seg_hw_l = 0u;
+                litexnn_hw_begin_bake_capture(&bake_pool[seg_off], rem_cap);
+                for (uint32_t sl = seg_start; sl <= seg_end; ++sl) {
+                    int brc = emit_static_hw_layer_into_ring(
+                        ctx, &ctx->layers[sl], &seg_dlo, &seg_dhi, &seg_hw_l, &alias_c
+                    );
+                    if (brc != LITEXNN_OK) {
+                        ok_all = false;
+                        break;
+                    }
+                }
+                bool     ovf     = false;
+                uint32_t seg_cnt = litexnn_hw_end_bake_capture(&ovf);
+                litexnn_hw_reset_batch();
+                if (!ok_all) {
+                    break;
+                }
+                if (!ovf && seg_cnt > 0u) {
+                    litexnn_baked_seg_t *sg = &bake_segs[*bake_num_segs];
+                    sg->start_layer = (uint16_t)seg_start;
+                    sg->end_layer   = (uint16_t)seg_end;
+                    sg->desc_off    = seg_off;
+                    sg->desc_cnt    = seg_cnt;
+                    sg->hw_dirty_lo = seg_dlo;
+                    sg->hw_dirty_hi = seg_dhi;
+                    sg->hw_layers   = (seg_hw_l & 0xFFFFu) | ((alias_c & 0xFFFFu) << 16);
+                    *bake_num_segs += 1u;
+                    bake_used      += seg_cnt;
+                }
+            }
+            if (ok_all) {
+                litexnn_hw_commit_bake_slot(bake_slot, bake_used);
+                bake_is_hit = 1;
+            } else {
+                bake_slot = -1;
+            }
+        }
+    }
+
     for (uint32_t l = 0; l < hdr->num_layers; ++l) {
+        if (bake_slot >= 0 && bake_is_hit != 0 && bake_num_segs != NULL) {
+            while (bake_cur_seg < *bake_num_segs && bake_segs[bake_cur_seg].start_layer < l) {
+                bake_cur_seg++;
+            }
+            if (bake_cur_seg < *bake_num_segs && bake_segs[bake_cur_seg].start_layer == l) {
+                const litexnn_baked_seg_t *sg = &bake_segs[bake_cur_seg];
+                bool spans_first = (first_idx >= 0) &&
+                                   (sg->start_layer <= (uint32_t)first_idx && (uint32_t)first_idx <= sg->end_layer);
+                bool spans_last  = (last_idx >= 0) &&
+                                   (sg->start_layer <= (uint32_t)last_idx  && (uint32_t)last_idx  <= sg->end_layer);
+                if ((!direct_in_hw || !spans_first) && (!direct_out_hw || !spans_last)) {
+                    if (ctx->arena_dirty_cpu_lo < ctx->arena_dirty_cpu_hi) {
+                        int frc = flush_pending_hw_batch_timed(ctx);
+                        if (frc != LITEXNN_OK) {
+                            return frc;
+                        }
+                        sync_arena_cpu_to_device(ctx, NULL);
+                    }
+                    int frc = flush_pending_hw_batch_timed(ctx);
+                    if (frc != LITEXNN_OK) {
+                        return frc;
+                    }
+
+                    uint32_t completed = 0u, err_idx = 0u, cyc = 0u, stalls = 0u;
+                    uint32_t t_hw = litexnn_hal_read_cycles32();
+                    int rc = litexnn_hal_submit_desc_batch_ex(
+                        0u, &bake_pool[sg->desc_off], sg->desc_cnt, 0,
+                        &completed, &err_idx, &cyc, &stalls
+                    );
+                    ctx->last_stats.hw_wall_cycles  += (litexnn_hal_read_cycles32() - t_hw);
+                    ctx->last_stats.hw_cycles       += cyc;
+                    ctx->last_stats.hw_stall_cycles += stalls;
+                    ctx->last_stats.tile_dispatches += completed;
+                    if (rc != LITEXNN_OK) {
+                        return rc;
+                    }
+                    ctx->last_stats.hw_layers  += (sg->hw_layers & 0xFFFFu);
+                    ctx->last_stats.cpu_layers += ((sg->hw_layers >> 16) & 0xFFFFu);
+                    if (sg->hw_dirty_lo < sg->hw_dirty_hi) {
+                        mark_interval(&dirty_hw_lo, &dirty_hw_hi, sg->hw_dirty_lo, sg->hw_dirty_hi - sg->hw_dirty_lo);
+                    }
+                    l = (uint32_t)sg->end_layer;
+                    bake_cur_seg++;
+                    continue;
+                }
+            }
+        }
         const litexnn_layer_desc_t *layer = &ctx->layers[l];
         litexnn_layer_prof_t       *lprof = (l < prof_cnt) ? &ctx->layer_prof[l] : NULL;
         if (layer->op_type == (uint8_t)LITEXNN_OP_NOP) {
@@ -1284,6 +1642,10 @@ int litexnn_run(
                     uint32_t      act_row_stride;
 
                     if (im2col_need) {
+                        int frc = flush_pending_hw_batch_timed(ctx);
+                        if (frc != LITEXNN_OK) {
+                            return frc;
+                        }
                         if (!(is_first && direct_in_cpu) && g == 0u) {
                             sync_arena_hw_to_cpu(ctx, &dirty_hw_lo, &dirty_hw_hi, lprof);
                         }
@@ -1320,7 +1682,12 @@ int litexnn_run(
                     }
 
                     bool act_in_arena = !(is_first && direct_in_hw) || im2col_need;
-                    if (act_in_arena || out_in_arena) {
+                    if ((act_in_arena || out_in_arena) &&
+                        ctx->arena_dirty_cpu_lo < ctx->arena_dirty_cpu_hi) {
+                        int frc = flush_pending_hw_batch_timed(ctx);
+                        if (frc != LITEXNN_OK) {
+                            return frc;
+                        }
                         sync_arena_cpu_to_device(ctx, lprof);
                     }
 
@@ -1341,10 +1708,17 @@ int litexnn_run(
                     );
                     ctx->last_stats.hw_wall_cycles += (litexnn_hal_read_cycles32() - t_hw);
                     if (rc != LITEXNN_OK) {
+                        litexnn_hw_reset_batch();
                         return rc;
                     }
                 }
 
+                if (lprof != NULL || !out_in_arena) {
+                    int frc = flush_pending_hw_batch_timed(ctx);
+                    if (frc != LITEXNN_OK) {
+                        return frc;
+                    }
+                }
                 if (lprof != NULL) {
                     lprof->hw_cycles       = (uint32_t)(ctx->last_stats.hw_cycles - hw_cyc_b4);
                     lprof->hw_stall_cycles = (uint32_t)(ctx->last_stats.hw_stall_cycles - hw_stall_b4);
@@ -1361,6 +1735,10 @@ int litexnn_run(
                 uint32_t m_rows  = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
                 uint32_t dst_str = rt_layer_dst_stride(ctx, layer);
                 if (groups > 1u && n_pad_g > c_out_g) {
+                    int frc = flush_pending_hw_batch_timed(ctx);
+                    if (frc != LITEXNN_OK) {
+                        return frc;
+                    }
                     sync_arena_hw_to_cpu(ctx, &dirty_hw_lo, &dirty_hw_hi, lprof);
                     uint32_t t_cp = litexnn_hal_read_cycles32();
                     int8_t  *obuf = (int8_t *)(ctx->arena + layer->out_arena_off);
@@ -1380,13 +1758,22 @@ int litexnn_run(
                     }
                     mark_interval(&ctx->arena_dirty_cpu_lo, &ctx->arena_dirty_cpu_hi, layer->out_arena_off, m_rows * dst_str);
                 } else {
-                    compact_hw_rows_if_needed(
+                    int crc = compact_hw_rows_if_needed(
                         ctx, layer, (int8_t *)(ctx->arena + layer->out_arena_off),
                         m_rows, layer->n_padded, &dirty_hw_lo, &dirty_hw_hi, lprof
                     );
+                    if (crc != LITEXNN_OK) {
+                        return crc;
+                    }
                 }
             } else {
-                sync_arena_cpu_to_device(ctx, lprof);
+                if (ctx->arena_dirty_cpu_lo < ctx->arena_dirty_cpu_hi) {
+                    int frc = flush_pending_hw_batch_timed(ctx);
+                    if (frc != LITEXNN_OK) {
+                        return frc;
+                    }
+                    sync_arena_cpu_to_device(ctx, lprof);
+                }
 
                 const int8_t *src1_ptr = (const int8_t *)(ctx->arena + layer->in_arena_off);
                 int8_t       *out_ptr  = (int8_t *)(ctx->arena + layer->out_arena_off);
@@ -1428,21 +1815,29 @@ int litexnn_run(
                 }
 
                 ctx->last_stats.hw_wall_cycles += (litexnn_hal_read_cycles32() - t_hw);
+                if (rc != LITEXNN_OK) {
+                    litexnn_hw_reset_batch();
+                    return rc;
+                }
                 if (lprof != NULL) {
+                    int frc = flush_pending_hw_batch_timed(ctx);
+                    if (frc != LITEXNN_OK) {
+                        return frc;
+                    }
                     lprof->hw_cycles       = (uint32_t)(ctx->last_stats.hw_cycles - hw_cyc_b4);
                     lprof->hw_stall_cycles = (uint32_t)(ctx->last_stats.hw_stall_cycles - hw_stall_b4);
                     lprof->tile_dispatches = ctx->last_stats.tile_dispatches - tiles_b4;
-                }
-                if (rc != LITEXNN_OK) {
-                    return rc;
                 }
                 ctx->last_stats.hw_layers += 1u;
 
                 mark_interval(&dirty_hw_lo, &dirty_hw_hi, layer->out_arena_off, hw_dirty_len);
                 if (may_compact) {
-                    compact_hw_rows_if_needed(
+                    int crc = compact_hw_rows_if_needed(
                         ctx, layer, out_ptr, out_rows, hw_out_stride, &dirty_hw_lo, &dirty_hw_hi, lprof
                     );
+                    if (crc != LITEXNN_OK) {
+                        return crc;
+                    }
                 }
             }
         } else {
@@ -1451,6 +1846,11 @@ int litexnn_run(
                 layer->in_arena_off == layer->out_arena_off) {
                 ctx->last_stats.cpu_layers += 1u;
                 continue;
+            }
+
+            int frc = flush_pending_hw_batch_timed(ctx);
+            if (frc != LITEXNN_OK) {
+                return frc;
             }
 
             const int8_t *src_ovr = (is_first && direct_in_cpu) ? (const int8_t *)input_data : NULL;
@@ -1482,6 +1882,11 @@ int litexnn_run(
         if (lprof != NULL) {
             lprof->total_cycles = litexnn_hal_read_cycles32() - t_layer0;
         }
+    }
+
+    int final_frc = flush_pending_hw_batch_timed(ctx);
+    if (final_frc != LITEXNN_OK) {
+        return final_frc;
     }
 
     if (output_data != NULL && hdr->output_bytes > 0u && !direct_out_cpu && !direct_out_hw) {

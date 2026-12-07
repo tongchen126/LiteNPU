@@ -10,6 +10,7 @@
 #include <stddef.h>
 
 #include "litexnn_abi.h"
+#include "litexnn_hal.h"
 
 /* Package, layer, and channel epilogue binary layout */
 _Static_assert(sizeof(litexnn_pkg_header_t)                      == 64, "pkg header size");
@@ -61,6 +62,25 @@ _Static_assert(offsetof(litexnn_job_desc_t, result_rc)           == 40, "job res
 _Static_assert(offsetof(litexnn_job_desc_t, cpu_cycles)          == 44, "job cpu_cycles");
 _Static_assert(offsetof(litexnn_job_desc_t, hw_cycles)           == 48, "job hw_cycles");
 _Static_assert(offsetof(litexnn_job_desc_t, hw_stall_cycles)     == 56, "job hw_stall_cycles");
+
+/* Hardware CommandRing 64-byte tile descriptor binary layout */
+_Static_assert(sizeof(litexnn_hw_tile_desc_t)                      == 64, "hw tile desc size");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, flags)             ==  0, "hw desc flags");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, in_base)           ==  4, "hw desc in_base");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, weight_base)       ==  8, "hw desc weight_base");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, epi_base)          == 12, "hw desc epi_base");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, out_base)          == 16, "hw desc out_base");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, in_row_stride)     == 20, "hw desc in_row_stride");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, out_row_stride)    == 24, "hw desc out_row_stride");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, k_len)             == 28, "hw desc k_len");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, quant_cfg)         == 32, "hw desc quant_cfg");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, in2_base)          == 36, "hw desc in2_base");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, in2_stride)        == 40, "hw desc in2_stride");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, spatial_cfg)       == 44, "hw desc spatial_cfg");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, window_cfg)        == 48, "hw desc window_cfg");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, pad_zp_cfg)        == 52, "hw desc pad_zp_cfg");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, tile_coord)        == 56, "hw desc tile_coord");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, desc_meta)         == 60, "hw desc desc_meta");
 
 int litexnn_abi_ok(void)
 {

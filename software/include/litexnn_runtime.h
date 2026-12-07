@@ -108,6 +108,12 @@ int  litexnn_run(
 
 void litexnn_get_last_stats(const litexnn_context_t *ctx, litexnn_run_stats_t *stats_out);
 
+/* Hardware Tile Descriptor Ring (`CommandRing`) Runtime Controls */
+void litexnn_set_cmd_ring_enabled(int enabled);
+int  litexnn_get_cmd_ring_enabled(void);
+int  litexnn_set_cmd_ring_buffer(litexnn_hw_tile_desc_t *buf_64b_aligned, uint32_t capacity);
+void litexnn_invalidate_baked_cache(void);
+
 /* CPU Lowering & Fallback Operators (litexnn_ops_cpu.c) */
 int      litexnn_im2col_nhwc(const litexnn_layer_desc_t *layer, const int8_t *src, int8_t *dst);
 int      litexnn_im2col_nhwc_ex(

@@ -392,6 +392,7 @@ def create_deployment_bundle(
 
         job_id      = int(j_spec["job_id"]) if j_spec.get("job_id") is not None else (idx + 1)
         priority    = int(j_spec.get("priority", 0))
+        job_flags   = int(j_spec.get("flags", 0))
         max_k_chunk = int(j_spec.get("max_k_chunk", 0))
         run_name    = str(j_spec.get("run_name") or m_name)
 
@@ -400,6 +401,7 @@ def create_deployment_bundle(
                 job_id      = job_id,
                 state       = int(JobState.PENDING),
                 priority    = priority,
+                flags       = job_flags,
                 submit_seq  = idx,
                 pkg_addr    = int(m_info["pkg_addr"]),
                 pkg_bytes   = int(m_info["pkg_bytes"]),
@@ -415,6 +417,7 @@ def create_deployment_bundle(
             "model":                    m_name,
             "max_k_chunk":              max_k_chunk,
             "priority":                 priority,
+            "flags":                    job_flags,
             "pkg_addr":                 int(m_info["pkg_addr"]),
             "pkg_bytes":                int(m_info["pkg_bytes"]),
             "input_addr":               in_addr,

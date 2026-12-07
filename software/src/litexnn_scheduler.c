@@ -1131,10 +1131,15 @@ int litexnn_sched_step(litexnn_scheduler_t *sched, int *executed_slot_out)
         /* Drain UART TX before starting `t0..t1` so debug prints never perturb cycle telemetry */
         SCHED_LOG_FLUSH(sched);
 
+        int prev_ring_en = litexnn_get_cmd_ring_enabled();
+        litexnn_set_cmd_ring_enabled(((job_flags & LITEXNN_JOB_FLAG_NO_CMD_RING) == 0u) ? 1 : 0);
+
         uint32_t t0 = litexnn_hal_read_cycles32();
         rc = litexnn_run(&sched->model_ctx, in_ptr, out_ptr);
         uint32_t t1 = litexnn_hal_read_cycles32();
         cpu_elapsed = t1 - t0;
+
+        litexnn_set_cmd_ring_enabled(prev_ring_en);
 
         litexnn_get_last_stats(&sched->model_ctx, &stats);
         hw_cycles       = stats.hw_cycles;

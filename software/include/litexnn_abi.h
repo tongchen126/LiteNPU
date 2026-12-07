@@ -152,8 +152,9 @@ typedef enum {
 } litexnn_job_state_t;
 
 /* Job descriptor flags (matches litexnn.common.JobFlags) */
-#define LITEXNN_JOB_FLAG_NONE      0u
-#define LITEXNN_JOB_FLAG_AUTO_FREE (1u << 0)
+#define LITEXNN_JOB_FLAG_NONE        0u
+#define LITEXNN_JOB_FLAG_AUTO_FREE   (1u << 0)
+#define LITEXNN_JOB_FLAG_NO_CMD_RING (1u << 1)
 
 /*
  * Scheduler console telemetry & profiling verbosity levels (matches litexnn.common.SchedDebugLevel):

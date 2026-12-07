@@ -1,29 +1,87 @@
-# `litexnn.bench` — Hardware Verification & Performance Bottleneck Analysis
+# `litexnn.bench` — Cross-Platform Benchmark Framework & Real Model/Dataset Suite
 
-This directory contains the on-board verification and performance bottleneck analysis tools for **LiteXNN**:
+`litexnn.bench` is the **100% board-agnostic** performance profiling, bottleneck analysis, and quantized model accuracy evaluation framework for **LiteXNN** (coupled to hardware exclusively via `--hw-dir` / `--bundle` / `csr.csv` / `hw_manifest.json` — zero `targets/` imports).
 
-| File | Role |
-|------|------|
-| `run_hw_test.py` | Standard end-to-end hardware verification & MNIST MLP/CNN bit-exactness runner (Unit U7). |
-| `workloads.py` | Parametric synthetic `.pkg.bin` microbenchmark builder (GEMM K-sweep, MNK scaling, M-row padding, `max_k_chunk` splitting, Conv2D `1x1` vs `3x3` `im2col`/compaction, standalone CPU fallback ops) and 6-architecture INT8 QDQ ONNX suite generator. |
-| `profiler.py` | `[SCHED]` `DEBUG_INFO` / `DEBUG_PROFILE` serial telemetry parser, linear K-tile regression fitter, and exact zero-stall RTL FSM cycle model (`TileEngine`). |
-| `analyze_bottlenecks.py` | End-to-end automated bottleneck analyzer running 4 hardware experiment suites over JTAG + UART (`/dev/ttyUSB0`) and exporting JSON + Markdown reports. |
+---
 
-## Quickstart
+## 1. Modular Subpackage Layout
 
-Run all 4 hardware bottleneck experiments on a connected XC7K70T board (with `--load` to program volatile SRAM via JTAG):
+```text
+bench/
+├── README.md                   # Architecture & CLI reference (this file)
+├── run_hw_test.py              # [File 3] Standard FPGA bundle verifier & LXSL job telemetry runner
+├── analyze_bottlenecks.py      # Multi-suite bottleneck, W4A8 scaling, CommandRing A/B & ablation CLI
+├── workloads.py                # Parametric synthetic `.pkg.bin` & Phase 1–4 ONNX microbenchmark builders
+├── profiler/                   # `[SCHED]` UART log parser, cycle decomposition & Roofline models
+│   ├── log_parser.py           # `MODEL_INIT` / `DONE` / per-layer `[SCHED]` parser & MMIO/Stall split
+│   └── roofline.py             # Analytical `TileEngine` + `CommandRing` cycle model & K-sweep regression
+├── bottlenecks/                # Operator microbenchmarks, W4A8 scaling, CommandRing A/B & HWFeature ablation
+│   └── suites.py               # Reusable cross-backend bottleneck & CommandRing ON-vs-OFF A/B helpers
+├── models/                     # Multi-Level Real Model & Real Dataset Zoo (cached in `/tmp/opencode/litexnn/bench_cache`)
+│   ├── datasets.py             # Offline-resilient MNIST 28x28, Natural-Scene RGB 16x16x3 & Token-Motif datasets
+│   ├── trainers.py             # Pure-NumPy trainers, percentile QDQ calibrators, W4A8/MatMulNBits exporters
+│   └── zoo.py                  # 10 trained/calibrated models across Level 1, Level 2, and Level 3
+└── runners/                    # Unified cross-backend (`emulator`, `c_sw`, `fpga`) runner & JSON/MD reporter
+    ├── runner.py               # `run_benchmark_suite` (`0-ULP` parity + Task Accuracy + Roofline GOPS)
+    ├── reporter.py             # Structured JSON + GitHub-Flavored Markdown table generator
+    └── cli.py                  # Standalone CLI (`python3 bench/runners/cli.py`)
+```
 
+---
+
+## 2. Multi-Level Real Model & Dataset Zoo (`bench/models/`)
+
+All models and datasets are deterministically trained/calibrated in pure NumPy/ONNX (zero `torch` or network requirement; uses local IDX MNIST files automatically if `--mnist-dir` or `LITEXNN_MNIST_DIR` is provided) and cached under `/tmp/opencode/litexnn/bench_cache/`:
+
+| Level | Model ID | Family | Precision | Min `HWFeature` | Task & Metric |
+| :---: | :--- | :--- | :---: | :---: | :--- |
+| **L1** | `l1_mnist_mlp_int8` | MLP (`784->64->10`) | `INT8` | `CORE_BASE` | MNIST Top-1 + Cosine vs FP32 |
+| **L1** | `l1_mnist_mlp_w4a8` | MLP (`784->64->10`) | `W4A8` (`g=32`) | `LOWBIT` | MNIST Top-1 + Cosine vs FP32 |
+| **L1** | `l1_mnist_lenet_int8` | LeNet CNN | `INT8` | `CNN` | MNIST Top-1 + Cosine vs FP32 |
+| **L1** | `l1_mnist_lenet_w4a8` | LeNet CNN | `W4A8` (`g=16`) | `CNN+LOWBIT` | MNIST Top-1 + Cosine vs FP32 |
+| **L2** | `l2_resnet8_cifar_int8` | ResNet-8 (`16x16x3`) | `INT8` | `CNN` | 8-Class RGB Top-1 + Cosine vs FP32 |
+| **L2** | `l2_mobilenetv2_int8` | MobileNetV2 (`IRB+DW3x3+ReLU6`) | `INT8` | `CNN` | 8-Class RGB Top-1 + Cosine vs FP32 |
+| **L2** | `l2_sppf_unet_seg_int8` | SPPF + UNet Seg Head | `INT8` | `CNN` | Foreground Pixel IoU + Cosine vs FP32 |
+| **L3** | `l3_tinyllm_int8` | Micro Transformer / TinyLLM | `INT8` | `SEQ_TF` | Sequence Motif Top-1 + `tok/s` |
+| **L3** | `l3_tinyllm_w4a8_grp` | Micro Transformer (`MatMulNBits`) | `W4A8` (`g=16`) | `SEQ_TF+LOWBIT` | Sequence Motif Top-1 + `tok/s` |
+| **L3** | `l3_vit_patch_int8` | ViT-Tiny Patch Classifier | `INT8` | `VIT` | 8-Class RGB Top-1 + Cosine vs FP32 |
+
+---
+
+## 3. Quickstart Commands
+
+### Pure-Software Cross-Backend Evaluation (`emulator` + `c_sw`, No FPGA Required)
 ```sh
 PATH="/root/conda_envs/litexR1/bin:$PATH" \
-  /root/conda_envs/litexR1/bin/python3 bench/analyze_bottlenecks.py \
-  --soc-dir /tmp/opencode/litexnn/soc_xc7k70t \
-  --work-dir /tmp/opencode/litexnn/perf_analysis \
+  /root/conda_envs/litexR1/bin/python3 bench/runners/cli.py \
+  --backends emulator,c_sw \
+  --levels 1,2,3 \
+  --num-samples 24 \
+  --compare-cmd-ring \
+  --output-dir /tmp/opencode/litexnn/bench_sw_report
+```
+
+### Real-Silicon Evaluation on Any LiteXNN Board (`emulator` + `c_sw` + `fpga`, SRAM `--load`)
+```sh
+PATH="/root/conda_envs/litexR1/bin:$PATH" \
+  /root/conda_envs/litexR1/bin/python3 bench/runners/cli.py \
+  --backends emulator,c_sw,fpga \
+  --levels 1,2,3 \
+  --hw-dir /tmp/opencode/litexnn/hw_full \
   --port /dev/ttyUSB0 \
   --baud 115200 \
   --cable digilent_hs2 \
-  --load
+  --compare-cmd-ring \
+  --load \
+  --output-dir /tmp/opencode/litexnn/bench_fpga_report
 ```
 
-Outputs are written under `--work-dir`:
-- `bottleneck_report.json` — Full structured per-job, per-layer, K-sweep regression, scheduler, and `LXSL` transport telemetry.
-- `bottleneck_report.md` — Summary Markdown tables across all 4 experiment suites.
+### Multi-Bitstream Operator, `W4A8` Scaling & Roofline Bottleneck Analyzer
+```sh
+PATH="/root/conda_envs/litexR1/bin:$PATH" \
+  /root/conda_envs/litexR1/bin/python3 bench/analyze_bottlenecks.py \
+  --suite step10 \
+  --hw-builds-dir /tmp/opencode/litexnn/hw_builds \
+  --work-dir /tmp/opencode/litexnn/perf_analysis \
+  --port /dev/ttyUSB0
+```
