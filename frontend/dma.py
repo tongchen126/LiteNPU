@@ -174,7 +174,7 @@ class _Strided2DController(LiteXModule):
 class TensorDMANative(LiteXModule):
     """High-bandwidth 2D strided TensorDMA over dedicated `LiteDRAMNativePort` read/write ports.
 
-    Follows all high-speed LiteDRAM DMA rules (`example_custom_ip_dma.py`):
+    Follows all high-speed LiteDRAM DMA rules:
       - `fifo_depth >= 32` on `LiteDRAMDMAReader` to pipeline DRAM CAS/PHY latency.
       - `fifo_buffered=False` on `LiteDRAMDMAWriter` for 1-cycle LUTRAM write fallthrough.
       - `wr_done` waits for both 2D command completion AND `~writer.fifo.source.valid` write drain.

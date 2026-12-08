@@ -87,7 +87,6 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── setup.py                                # Flat package mapping (`package_dir={"litexnn": "."}`)
 ├── __init__.py                             # Top-level package exports
 ├── common.py                               # DType/OpType/ActType enums, 64B ABI structs, fixed-point math
-├── example_custom_ip_dma.py                # Standalone LiteDRAM NativePort burst DMA reference
 ├── compiler/                               # ONNX QDQ frontend -> IR -> tile lowering -> packer -> emulator
 │   ├── ir.py                               # Tensor/Op graph IR & quantization metadata
 │   ├── frontend_onnx.py                    # Quantized ONNX QDQ orchestrator & public facade

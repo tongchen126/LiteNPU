@@ -6,8 +6,7 @@
  *
  * Bare-Metal LiteX CSR + Dual-Cache Coherency HAL Backend (Unit U6).
  *
- * Follows the LiteDRAM NativePort addressing and cache coherency rules from
- * `example_custom_ip_dma.py`:
+ * Follows the LiteDRAM NativePort addressing and cache coherency rules:
  *   1. NativePort byte addresses start at 0x00000000 (`cpu_addr - MAIN_RAM_BASE`),
  *      whereas Wishbone DMA uses full CPU physical addresses (`LITEXNN_DMA_WISHBONE`).
  *   2. CPU -> DMA (`sync_for_device`): `flush_cpu_dcache()`, plus `flush_l2_cache()` when `CONFIG_L2_SIZE` is enabled.

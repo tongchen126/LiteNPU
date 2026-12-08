@@ -38,7 +38,7 @@
    - **File 1 — Universal Hardware & Firmware Builder (`deploy/build_hw.py`)**: Runs any board target script (or reuses `--soc-dir`) to generate FPGA bitstream (`fpga.bit`), ROM `bios.bin`, generic persistent scheduler firmware (`litexnn_scheduler_fw.bin`), and `hw_manifest.json`.
    - **File 2 — Deployment Bundle Generator (`deploy/bundle.py`)**: Combines bitstream + scheduler firmware + ONNX/`.pkg.bin` models (+ optional initial inputs/jobs) into a standalone, board-ready directory (`fpga.bit`, `boot.bin`, `job_table.bin`, `payload.bin`, `boot.json` compatible with both `litex_term --serial-boot --images` and FAT32 SDCard boot, `models/*`, `bundle_manifest.json`) and prints copy-pasteable manual debug/UART helper commands (`python3 deploy/transport.py`).
    - **File 3 — Hardware Verification & Performance Runner (`bench/run_hw_test.py`)**: Downloads any deployment bundle to FPGA, parses serial output, checks 0-ULP bit-exactness against `GoldenTileEmulator`, tests live `LXSL` dynamic job operations, and records cycle/stall/GOPS telemetry.
-4. **High-Bandwidth Memory Access Discipline (`example_custom_ip_dma.py`)**:
+4. **High-Bandwidth Memory Access Discipline**:
    - **Never** attach production tensor DMA solely to 32-bit Wishbone (`~40–80 MiB/s`). In DDR SoCs, allocate dedicated `LiteDRAMNativePort`s via `self.sdram.crossbar.get_port()` (`128-bit` on 32-bit DDR2 @ 100 MHz -> `~1.35 GiB/s` measured) with `fifo_depth >= 32` on `LiteDRAMDMAReader` and `fifo_buffered=False` on `LiteDRAMDMAWriter`.
    - **Native Port Base Offset**: CPU Wishbone sees `MAIN_RAM` at `0x40000000`, whereas `LiteDRAMNativePort` starts at byte offset `0x00000000` (`dram_offset = cpu_phys_addr - MAIN_RAM_BASE`). Wait for both command done AND write-FIFO drain (`~writer.fifo.source.valid`) before signaling tile `done`.
    - **Dual-Cache Coherency**: Native ports bypass both VexRiscv `D-Cache` and LiteX Wishbone `L2 Cache`. Software calls `flush_cpu_dcache()` + `flush_l2_cache()` **only at CPU<->HW graph/fallback boundaries**, never inside inner tile loops.
@@ -56,7 +56,6 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── setup.py                                # Flat package mapping (`package_dir={"litexnn": "."}`)
 ├── __init__.py                             # Top-level exports (`litexnn`)
 ├── common.py                               # Shared DType/OpType/ActType enums, 64B ABI structs, fixed-point math
-├── example_custom_ip_dma.py                # Standalone LiteDRAM NativePort high-speed DMA reference
 ├── compiler/                               # [U1-U3] `litexnn.compiler`: ONNX QDQ -> IR -> lowering -> pkg -> emulator
 │   ├── __init__.py
 │   ├── ir.py
