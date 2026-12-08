@@ -71,6 +71,7 @@ from litexnn.software import get_host_sources, get_include_dir
 from test.harness import (
     LITEXNN_ERR_HW_CAPS_MISMATCH,
     LITEXNN_OK,
+    EngineDMAHarness,
     HostCSWRuntime,
     VivadoXSimRunner,
     assert_0ulp_byte_exact,
@@ -85,7 +86,7 @@ from test.harness import (
 )
 
 
-_WORK_ROOT = Path("/tmp/opencode/litexnn/v3/p2_1_p3_1_fix_smoke/unit")
+_WORK_ROOT = Path("/tmp/opencode/litexnn/v3/p2_1_p3_1_fix_smoke/unit_v2")
 
 
 def _check_0ulp(ref_arr: np.ndarray, got_arr: np.ndarray, model_name: str, ref_tier: str, got_tier: str) -> None:
@@ -965,6 +966,78 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         cyc_deep,    stall_deep    = _run_ab(64, 64, 128)
         self.assertLess(stall_deep, stall_shallow)
         self.assertLess(cyc_deep, cyc_shallow)
+
+    def test_08_transpose_2d_after_partial_m_tile_launch_go_0ulp(self) -> None:
+        """Regression guard for `core/engine.py:677`: `TRANSPOSE_2D` after `m_valid < 16` latches `run_effm`."""
+        cfg = HardwareConfig(features=HWFeature.SEQ_TF)
+        dut = EngineDMAHarness(cfg, addr_width=14, fifo_depth=32)
+        mem = bytearray(32 * 1024)
+
+        src16 = (np.arange(256, dtype=np.uint8).reshape(16, 16) ^ 0x35)
+        src5  = (np.arange(80,  dtype=np.uint8).reshape(5,  16) ^ 0xA7)
+        mem[0x1000 : 0x1100] = src16.tobytes()
+        mem[0x1200 : 0x1250] = src5.tobytes()
+
+        m_i32, r_u8 = quantize_multiplier(0.01)
+        mem[0x0800 : 0x08C0] = b"".join(ChannelEpilogue(0, int(m_i32), int(r_u8)).pack() for _ in range(16))
+
+        # Chain `GEMM(m_valid=2)` -> `TRANSPOSE_2D(m_valid=0 -> 16)` -> `TRANSPOSE_2D(m_valid=5)` -> `TRANSPOSE_2D(m_valid=0 -> 16)`.
+        descs = [
+            HWTileDesc(
+                flags=pack_flags_word(accum_init=1, accum_out=1, per_channel=1, op_mode=HWOpMode.GEMM, m_valid=2),
+                in_base=0x0400, weight_base=0x0600, epi_base=0x0800, out_base=0x0C00,
+                in_row_stride=16, out_row_stride=16, k_len=16, quant_cfg=pack_quant_word(0, -128, 127),
+            ),
+            HWTileDesc(
+                flags=pack_flags_word(
+                    accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.TRANSPOSE_2D,
+                    in_dtype=DType.UINT8, w_dtype=DType.UINT8, out_dtype=DType.UINT8, m_valid=0,
+                ),
+                in_base=0x1000, out_base=0x2000, in_row_stride=16, out_row_stride=16, pad_zp_cfg=128, tile_coord=16,
+            ),
+            HWTileDesc(
+                flags=pack_flags_word(
+                    accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.TRANSPOSE_2D,
+                    in_dtype=DType.UINT8, w_dtype=DType.UINT8, out_dtype=DType.UINT8, m_valid=5,
+                ),
+                in_base=0x1200, out_base=0x2200, in_row_stride=16, out_row_stride=16, pad_zp_cfg=128, tile_coord=16,
+            ),
+            HWTileDesc(
+                flags=pack_flags_word(
+                    accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.TRANSPOSE_2D,
+                    in_dtype=DType.UINT8, w_dtype=DType.UINT8, out_dtype=DType.UINT8, m_valid=0,
+                ),
+                in_base=0x1000, out_base=0x2400, in_row_stride=16, out_row_stride=16, pad_zp_cfg=128, tile_coord=16,
+            ),
+        ]
+        ring_blob = b"".join(d.pack() for d in descs)
+        mem[0x3000 : 0x3000 + len(ring_blob)] = ring_blob
+
+        def tb():
+            yield dut.cmdq_base.eq(0x3000)
+            yield dut.cmdq_count.eq(len(descs))
+            yield
+            yield dut.cmdq_start.eq(1)
+            yield
+            yield dut.cmdq_start.eq(0)
+            yield
+            for _ in range(1500):
+                if (yield dut.sts_cmdq_done) and not (yield dut.sts_cmdq_busy):
+                    break
+                yield
+            self.assertEqual((yield dut.sts_cmdq_err), 0)
+
+        dram_gen = make_native_dram_sim_model(dut.rd_port, dut.wr_port, mem, rd_latency=1, stall_prob=0.0, seed=7)
+        run_simulation(dut, [tb(), dram_gen])
+
+        got_a = np.frombuffer(mem, dtype=np.uint8, count=256, offset=0x2000).reshape(16, 16)
+        got_b = np.frombuffer(mem, dtype=np.uint8, count=256, offset=0x2200).reshape(16, 16)
+        got_c = np.frombuffer(mem, dtype=np.uint8, count=256, offset=0x2400).reshape(16, 16)
+        ref_b = np.full((16, 16), 128, dtype=np.uint8)
+        ref_b[:, :5] = src5.T
+        _check_0ulp(src16.T, got_a, "tr_after_gemm_m2", "numpy", "migen_rtl")
+        _check_0ulp(ref_b,   got_b, "tr_partial_m5",    "numpy", "migen_rtl")
+        _check_0ulp(src16.T, got_c, "tr_after_tr_m5",   "numpy", "migen_rtl")
 
 
 if __name__ == "__main__":

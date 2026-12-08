@@ -674,7 +674,7 @@ class TileEngine(LiteXModule):
                 self.transpose.pad_zp_cfg.eq(eff_pad_zp_cfg),
                 self.transpose.tile_coord.eq(eff_tile_coord),
                 self.transpose.dma_err.eq(dma_err_r),
-                self.transpose.eff_m.eq(Mux(busy_reg, eff_m, start_effm)),
+                self.transpose.eff_m.eq(Mux(busy_reg, run_effm, start_effm)),
                 self.transpose.m_ok.eq(m_ok),
 
                 self.norm_reduce.reset.eq(self.ctrl.fields.soft_reset),
