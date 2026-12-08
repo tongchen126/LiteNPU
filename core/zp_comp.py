@@ -159,8 +159,14 @@ class ZeroPointCompensator(LiteXModule):
             rsum_wr.dat_w.eq(Mux(sum_pipe_init, act_step_s32, rsum_old_s32 + act_step_s32)),
             rsum_wr.we.eq(sum_pipe_v & (sum_pipe_ng == 0)),
         ]
-        gemm_wzp_en = Signal()
+        gemm_wzp_en   = Signal()
+        gemm_wzp_en_r = Signal(reset_less=True)
+        is_bmm_op_r   = Signal(reset_less=True)
         self.comb += gemm_wzp_en.eq(self.is_gemm & self.asym_w_zp & ~self.is_grp_quant)
+        self.sync += [
+            gemm_wzp_en_r.eq(gemm_wzp_en),
+            is_bmm_op_r.eq(self.is_bmm_op),
+        ]
 
         self.sync += [
             If(self.clear,
@@ -263,7 +269,7 @@ class ZeroPointCompensator(LiteXModule):
         # 3. Drain-Time Shared 9x32 Multiplier Per Lane (`corr_a_o` & `corr_b_o`).
         if has_transformer:
             csum_fac_s9 = Signal((9, True))
-            self.comb += csum_fac_s9.eq(Mux(self.is_bmm_op, bmm_zpa_s9_r, Constant(0, (9, True))))
+            self.comb += csum_fac_s9.eq(Mux(is_bmm_op_r, bmm_zpa_s9_r, Constant(0, (9, True))))
 
         for d in range(drain_lanes):
             rsum_fac_s9 = Signal((9, True), name=f"rsum_fac_s9_d{d}")
@@ -273,9 +279,9 @@ class ZeroPointCompensator(LiteXModule):
                     wzp_s9.eq(Cat(self.epi_wzp_i[d], self.epi_wzp_i[d][7])),
                     rsum_fac_s9.eq(
                         Mux(
-                            self.is_bmm_op,
+                            is_bmm_op_r,
                             bmm_zpb_s9_r,
-                            Mux(gemm_wzp_en, wzp_s9, Constant(0, (9, True))),
+                            Mux(gemm_wzp_en_r, wzp_s9, Constant(0, (9, True))),
                         )
                     ),
                 ]
@@ -283,10 +289,10 @@ class ZeroPointCompensator(LiteXModule):
                 wzp_s9 = Signal((9, True), name=f"wzp_s9_d{d}")
                 self.comb += [
                     wzp_s9.eq(Cat(self.epi_wzp_i[d], self.epi_wzp_i[d][7])),
-                    rsum_fac_s9.eq(Mux(gemm_wzp_en, wzp_s9, Constant(0, (9, True)))),
+                    rsum_fac_s9.eq(Mux(gemm_wzp_en_r, wzp_s9, Constant(0, (9, True)))),
                 ]
             else:
-                self.comb += rsum_fac_s9.eq(Mux(self.is_bmm_op, bmm_zpb_s9_r, Constant(0, (9, True))))
+                self.comb += rsum_fac_s9.eq(Mux(is_bmm_op_r, bmm_zpb_s9_r, Constant(0, (9, True))))
 
             self.comb += self.corr_a_o[d].eq(rsum_fac_s9 * rsum_drn_r)
             if has_transformer:

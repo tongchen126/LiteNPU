@@ -193,6 +193,7 @@ class DMAStreamMux(LiteXModule):
         # # #
 
         sel_reg = Signal(sel_bits)
+        sel_reg.attr.add(("max_fanout", "32"))
         self.sync += If(self.sel_we,
             sel_reg.eq(self.sel_next),
         )

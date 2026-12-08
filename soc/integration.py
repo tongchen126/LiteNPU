@@ -9,7 +9,7 @@
 from dataclasses import replace
 
 from migen import *
-from migen.genlib.cdc import MultiReg, PulseSynchronizer
+from migen.genlib.cdc import GrayCounter, MultiReg, PulseSynchronizer
 
 from litex.gen import *
 from litex.soc.interconnect import wishbone
@@ -343,7 +343,7 @@ class _EngineCDCBridge(LiteXModule):
 
         # `cd_npu` execution & frozen result capture registers (+ fanout-replicated `soft_reset`).
         soft_rst_npu_buf = Signal()
-        soft_rst_npu_buf.attr.add(("max_fanout", "128"))
+        soft_rst_npu_buf.attr.add(("max_fanout", "32"))
 
         tile_start_npu_d1 = Signal()
         tile_running_npu  = Signal()
@@ -558,6 +558,39 @@ class _EngineCDCBridge(LiteXModule):
         ]
 
 
+class _NativeWriteCDCDrainTracker(LiteXModule):
+    """Gray-coded write-commit tracker ensuring `cd_npu` `wr_done` waits for `wr_cdc -> sys` drain."""
+    def __init__(self, npu_wr_port, sys_wr_port, npu_cd: str):
+        self.drained_npu = Signal()
+
+        self.npu_cmd_cnt = ClockDomainsRenamer(npu_cd)(GrayCounter(16))
+        self.sys_cmd_cnt = ClockDomainsRenamer("sys")(GrayCounter(16))
+        self.npu_dat_cnt = ClockDomainsRenamer(npu_cd)(GrayCounter(16))
+        self.sys_dat_cnt = ClockDomainsRenamer("sys")(GrayCounter(16))
+
+        # # #
+
+        sys_cmd_q_npu = Signal(16)
+        sys_dat_q_npu = Signal(16)
+        self.sys_cmd_cnt.q.attr.add("no_retiming")
+        self.sys_dat_cnt.q.attr.add("no_retiming")
+        self.specials += [
+            MultiReg(self.sys_cmd_cnt.q, sys_cmd_q_npu, odomain=npu_cd),
+            MultiReg(self.sys_dat_cnt.q, sys_dat_q_npu, odomain=npu_cd),
+        ]
+
+        self.comb += [
+            self.npu_cmd_cnt.ce.eq(npu_wr_port.cmd.valid & npu_wr_port.cmd.ready & npu_wr_port.cmd.we),
+            self.sys_cmd_cnt.ce.eq(sys_wr_port.cmd.valid & sys_wr_port.cmd.ready & sys_wr_port.cmd.we),
+            self.npu_dat_cnt.ce.eq(npu_wr_port.wdata.valid & npu_wr_port.wdata.ready),
+            self.sys_dat_cnt.ce.eq(sys_wr_port.wdata.valid & sys_wr_port.wdata.ready),
+            self.drained_npu.eq(
+                (self.npu_cmd_cnt.q == sys_cmd_q_npu) &
+                (self.npu_dat_cnt.q == sys_dat_q_npu)
+            ),
+        ]
+
+
 # LiteXNN SoC Core Wrapper -------------------------------------------------------------------------
 
 class LiteXNNCore(LiteXModule):
@@ -574,6 +607,7 @@ class LiteXNNCore(LiteXModule):
         features: HWFeature | str | int | None = None,
         rd_port            = None,
         wr_port            = None,
+        sys_wr_port        = None,
         wb_rd              = None,
         wb_wr              = None,
         fifo_depth         = None,
@@ -586,7 +620,7 @@ class LiteXNNCore(LiteXModule):
             cfg = replace(cfg, features=features, supported_dtypes=cfg.supported_dtypes)
         self.cfg             = cfg
         self.clock_domain    = clock_domain
-        self.autocsr_exclude = {"npu_engine", "dma"}
+        self.autocsr_exclude = {"npu_engine", "dma", "wr_cdc_drain"}
 
         if clock_domain == "sys":
             # Keep `self.engine` declared first so its CSRs start at offset 0x00 of `CSR_<NAME>_BASE`.
@@ -614,6 +648,9 @@ class LiteXNNCore(LiteXModule):
                     onchip_arena_bytes = cfg.onchip_arena_bytes,
                 )
             )
+            if sys_wr_port is not None and wr_port is not None:
+                self.wr_cdc_drain = _NativeWriteCDCDrainTracker(wr_port, sys_wr_port, npu_cd=clock_domain)
+                self.comb += self.dma.ext_wr_drained.eq(self.wr_cdc_drain.drained_npu)
             # Declare `self.engine` first among AutoCSR children so `0x00..0x84` CSR offsets match 1:1.
             self.engine = _EngineCDCBridge(cfg, self.npu_engine, clock_domain=clock_domain)
 
@@ -643,6 +680,12 @@ class LiteXNNCore(LiteXModule):
 
 
 # SoC Integration Helper ---------------------------------------------------------------------------
+
+def _next_pow2(n: int) -> int:
+    """Return the smallest power of two `>= max(2, n)`."""
+    v = max(2, int(n))
+    return 1 << (v - 1).bit_length()
+
 
 def add_litexnn(
     soc,
@@ -681,8 +724,49 @@ def add_litexnn(
     if resolved_mode == "native":
         if not hasattr(soc, "sdram"):
             raise ValueError("LiteXNN mode='native' requires `soc.sdram` (LiteDRAM crossbar).")
-        rd_port       = soc.sdram.crossbar.get_port(mode="read",  clock_domain=clock_domain)
-        wr_port       = soc.sdram.crossbar.get_port(mode="write", clock_domain=clock_domain)
+        if clock_domain == "sys":
+            rd_port     = soc.sdram.crossbar.get_port(mode="read",  clock_domain="sys")
+            wr_port     = soc.sdram.crossbar.get_port(mode="write", clock_domain="sys")
+            sys_wr_port = None
+            rd_cdc      = None
+            wr_cdc      = None
+        else:
+            from litedram.common import LiteDRAMNativePort
+            from litedram.frontend.adapter import LiteDRAMNativePortCDC
+
+            sys_rd_port     = soc.sdram.crossbar.get_port(mode="read",  clock_domain="sys")
+            sys_wr_port     = soc.sdram.crossbar.get_port(mode="write", clock_domain="sys")
+            cdc_cmd_depth   = _next_pow2(max(32, int(fifo_depth)))
+            cdc_wdata_depth = _next_pow2(max(32, int(fifo_depth)))
+            cdc_rdata_depth = _next_pow2(max(64, 2 * int(fifo_depth)))
+            rd_port = LiteDRAMNativePort(
+                mode          = "read",
+                address_width = sys_rd_port.address_width,
+                data_width    = sys_rd_port.data_width,
+                clock_domain  = clock_domain,
+                id            = sys_rd_port.id,
+            )
+            wr_port = LiteDRAMNativePort(
+                mode          = "write",
+                address_width = sys_wr_port.address_width,
+                data_width    = sys_wr_port.data_width,
+                clock_domain  = clock_domain,
+                id            = sys_wr_port.id,
+            )
+            rd_cdc = LiteDRAMNativePortCDC(
+                rd_port,
+                sys_rd_port,
+                cmd_depth   = cdc_cmd_depth,
+                wdata_depth = cdc_wdata_depth,
+                rdata_depth = cdc_rdata_depth,
+            )
+            wr_cdc = LiteDRAMNativePortCDC(
+                wr_port,
+                sys_wr_port,
+                cmd_depth   = cdc_cmd_depth,
+                wdata_depth = cdc_wdata_depth,
+                rdata_depth = cdc_rdata_depth,
+            )
         dma_bus_width = rd_port.data_width
         eff_simd_k    = min(simd_k, dma_bus_width // 8)
         cfg = HardwareConfig(
@@ -700,11 +784,15 @@ def add_litexnn(
             cfg          = cfg,
             rd_port      = rd_port,
             wr_port      = wr_port,
+            sys_wr_port  = sys_wr_port,
             fifo_depth   = fifo_depth,
             with_irq     = with_irq,
             clock_domain = clock_domain,
         )
         soc.add_module(name=name, module=core)
+        if rd_cdc is not None and wr_cdc is not None:
+            setattr(soc.submodules, f"{name}_rd_cdc", rd_cdc)
+            setattr(soc.submodules, f"{name}_wr_cdc", wr_cdc)
         soc.add_constant(f"{name.upper()}_DMA_NATIVE")
     else:
         if clock_domain != "sys":

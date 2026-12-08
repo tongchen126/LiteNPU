@@ -399,7 +399,7 @@ class OnChipArenaScratchpad(LiteXModule):
                 dw, addr_bits, is_write=True, max_words=num_words, strip_high_bit=True,
             )
         )
-        self.rd_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False))
+        self.rd_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=True))
         self.wr_fifo = ResetInserter()(stream.SyncFIFO([("data", dw)], depth=fifo_depth, buffered=False))
 
         # # #
@@ -457,6 +457,96 @@ class OnChipArenaScratchpad(LiteXModule):
         ]
 
 
+# Registered 2-Slot DMA Command Skid Buffer --------------------------------------------------------
+
+class _CmdSkidBuffer(LiteXModule):
+    """2-register full skid buffer breaking both forward payload/valid and backward ready paths."""
+    def __init__(self):
+        self.clear  = Signal()
+        self.sink   = sink   = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.source = source = stream.Endpoint(DMA_CMD_LAYOUT)
+
+        # # #
+
+        b0_valid = Signal()
+        b0_first = Signal(reset_less=True)
+        b0_last  = Signal(reset_less=True)
+        b0_base  = Signal(32, reset_less=True)
+        b0_rbyte = Signal(32, reset_less=True)
+        b0_nrows = Signal(16, reset_less=True)
+        b0_rstr  = Signal(32, reset_less=True)
+
+        b1_valid = Signal()
+        b1_first = Signal(reset_less=True)
+        b1_last  = Signal(reset_less=True)
+        b1_base  = Signal(32, reset_less=True)
+        b1_rbyte = Signal(32, reset_less=True)
+        b1_nrows = Signal(16, reset_less=True)
+        b1_rstr  = Signal(32, reset_less=True)
+
+        push = Signal()
+        pop  = Signal()
+        self.comb += [
+            sink.ready.eq(~b1_valid),
+            source.valid.eq(b0_valid),
+            source.first.eq(b0_first),
+            source.last.eq(b0_last),
+            source.base.eq(b0_base),
+            source.row_bytes.eq(b0_rbyte),
+            source.num_rows.eq(b0_nrows),
+            source.row_stride.eq(b0_rstr),
+            push.eq(sink.valid & ~b1_valid),
+            pop.eq(b0_valid & source.ready),
+        ]
+
+        self.sync += [
+            If(self.clear,
+                b0_valid.eq(0),
+                b1_valid.eq(0),
+            ).Elif(~b0_valid,
+                If(push,
+                    b0_valid.eq(1),
+                    b0_first.eq(sink.first),
+                    b0_last.eq(sink.last),
+                    b0_base.eq(sink.base),
+                    b0_rbyte.eq(sink.row_bytes),
+                    b0_nrows.eq(sink.num_rows),
+                    b0_rstr.eq(sink.row_stride),
+                ),
+            ).Elif(~b1_valid,
+                If(push & pop,
+                    b0_valid.eq(1),
+                    b0_first.eq(sink.first),
+                    b0_last.eq(sink.last),
+                    b0_base.eq(sink.base),
+                    b0_rbyte.eq(sink.row_bytes),
+                    b0_nrows.eq(sink.num_rows),
+                    b0_rstr.eq(sink.row_stride),
+                ).Elif(push & ~pop,
+                    b1_valid.eq(1),
+                    b1_first.eq(sink.first),
+                    b1_last.eq(sink.last),
+                    b1_base.eq(sink.base),
+                    b1_rbyte.eq(sink.row_bytes),
+                    b1_nrows.eq(sink.num_rows),
+                    b1_rstr.eq(sink.row_stride),
+                ).Elif(~push & pop,
+                    b0_valid.eq(0),
+                ),
+            ).Else(
+                If(pop,
+                    b0_first.eq(b1_first),
+                    b0_last.eq(b1_last),
+                    b0_base.eq(b1_base),
+                    b0_rbyte.eq(b1_rbyte),
+                    b0_nrows.eq(b1_nrows),
+                    b0_rstr.eq(b1_rstr),
+                    b1_valid.eq(0),
+                ),
+            ),
+        ]
+
+
 # Unified TensorDMA Facade -------------------------------------------------------------------------
 
 class TensorDMA(LiteXModule):
@@ -490,11 +580,14 @@ class TensorDMA(LiteXModule):
         self.wr_cmd             = stream.Endpoint(DMA_CMD_LAYOUT)
         self.wr_data            = stream.Endpoint([("data", dw)])
         self.wr_done            = Signal()
+        self.ext_wr_drained     = Signal(reset=1)
         self.dma_err            = Signal()
         self.soft_reset         = Signal()
 
         if self.onchip_arena_bytes > 0:
-            self.scratchpad = scratchpad = OnChipArenaScratchpad(dw, self.onchip_arena_bytes)
+            self.rd_cmd_skid = rd_skid = _CmdSkidBuffer()
+            self.wr_cmd_skid = wr_skid = _CmdSkidBuffer()
+            self.scratchpad  = scratchpad = OnChipArenaScratchpad(dw, self.onchip_arena_bytes)
 
         # # #
 
@@ -504,11 +597,20 @@ class TensorDMA(LiteXModule):
                 backend.rd_data.connect(self.rd_data),
                 self.wr_cmd.connect(backend.wr_cmd),
                 self.wr_data.connect(backend.wr_data),
-                self.wr_done.eq(backend.wr_done),
+                self.wr_done.eq(backend.wr_done & self.ext_wr_drained),
                 self.dma_err.eq(backend.dma_err),
                 backend.soft_reset.eq(self.soft_reset),
             ]
         else:
+            self.comb += [
+                rd_skid.clear.eq(self.soft_reset | self.dma_err),
+                wr_skid.clear.eq(self.soft_reset | self.dma_err),
+                self.rd_cmd.connect(rd_skid.sink),
+                self.wr_cmd.connect(wr_skid.sink),
+            ]
+            rd_cmd_in = rd_skid.source
+            wr_cmd_in = wr_skid.source
+
             rd_flight_cnt   = Signal(4)
             rd_cur_onchip   = Signal()
             req_rd_onchip   = Signal()
@@ -529,26 +631,26 @@ class TensorDMA(LiteXModule):
                 scratchpad.soft_reset.eq(self.soft_reset),
 
                 # In-order Read Router (`base[31] == 1` -> `scratchpad`, `0` -> `backend`).
-                req_rd_onchip.eq(self.rd_cmd.base[31]),
+                req_rd_onchip.eq(rd_cmd_in.base[31]),
                 rd_target_match.eq((rd_flight_cnt == 0) | (req_rd_onchip == rd_cur_onchip)),
                 rd_can_accept.eq(rd_target_match & (rd_flight_cnt != 8)),
 
-                scratchpad.rd_cmd.base.eq(self.rd_cmd.base),
-                scratchpad.rd_cmd.row_bytes.eq(self.rd_cmd.row_bytes),
-                scratchpad.rd_cmd.num_rows.eq(self.rd_cmd.num_rows),
-                scratchpad.rd_cmd.row_stride.eq(self.rd_cmd.row_stride),
-                scratchpad.rd_cmd.valid.eq(self.rd_cmd.valid & rd_can_accept & req_rd_onchip),
+                scratchpad.rd_cmd.base.eq(rd_cmd_in.base),
+                scratchpad.rd_cmd.row_bytes.eq(rd_cmd_in.row_bytes),
+                scratchpad.rd_cmd.num_rows.eq(rd_cmd_in.num_rows),
+                scratchpad.rd_cmd.row_stride.eq(rd_cmd_in.row_stride),
+                scratchpad.rd_cmd.valid.eq(rd_cmd_in.valid & rd_can_accept & req_rd_onchip),
 
-                backend.rd_cmd.base.eq(self.rd_cmd.base),
-                backend.rd_cmd.row_bytes.eq(self.rd_cmd.row_bytes),
-                backend.rd_cmd.num_rows.eq(self.rd_cmd.num_rows),
-                backend.rd_cmd.row_stride.eq(self.rd_cmd.row_stride),
-                backend.rd_cmd.valid.eq(self.rd_cmd.valid & rd_can_accept & ~req_rd_onchip),
+                backend.rd_cmd.base.eq(rd_cmd_in.base),
+                backend.rd_cmd.row_bytes.eq(rd_cmd_in.row_bytes),
+                backend.rd_cmd.num_rows.eq(rd_cmd_in.num_rows),
+                backend.rd_cmd.row_stride.eq(rd_cmd_in.row_stride),
+                backend.rd_cmd.valid.eq(rd_cmd_in.valid & rd_can_accept & ~req_rd_onchip),
 
-                self.rd_cmd.ready.eq(
+                rd_cmd_in.ready.eq(
                     rd_can_accept & Mux(req_rd_onchip, scratchpad.rd_cmd.ready, backend.rd_cmd.ready)
                 ),
-                rd_cmd_fire.eq(self.rd_cmd.valid & self.rd_cmd.ready),
+                rd_cmd_fire.eq(rd_cmd_in.valid & rd_cmd_in.ready),
 
                 If(rd_cur_onchip,
                     self.rd_data.valid.eq(scratchpad.rd_data.valid),
@@ -568,7 +670,7 @@ class TensorDMA(LiteXModule):
                 rd_last_fire.eq(self.rd_data.valid & self.rd_data.ready & self.rd_data.last),
 
                 # In-order Write Router (`base[31] == 1` -> `scratchpad`, `0` -> `backend`).
-                req_wr_onchip.eq(self.wr_cmd.base[31]),
+                req_wr_onchip.eq(wr_cmd_in.base[31]),
                 wr_can_accept.eq(
                     ~wr_active &
                     Mux(
@@ -578,22 +680,22 @@ class TensorDMA(LiteXModule):
                     )
                 ),
 
-                scratchpad.wr_cmd.base.eq(self.wr_cmd.base),
-                scratchpad.wr_cmd.row_bytes.eq(self.wr_cmd.row_bytes),
-                scratchpad.wr_cmd.num_rows.eq(self.wr_cmd.num_rows),
-                scratchpad.wr_cmd.row_stride.eq(self.wr_cmd.row_stride),
-                scratchpad.wr_cmd.valid.eq(self.wr_cmd.valid & wr_can_accept & req_wr_onchip),
+                scratchpad.wr_cmd.base.eq(wr_cmd_in.base),
+                scratchpad.wr_cmd.row_bytes.eq(wr_cmd_in.row_bytes),
+                scratchpad.wr_cmd.num_rows.eq(wr_cmd_in.num_rows),
+                scratchpad.wr_cmd.row_stride.eq(wr_cmd_in.row_stride),
+                scratchpad.wr_cmd.valid.eq(wr_cmd_in.valid & wr_can_accept & req_wr_onchip),
 
-                backend.wr_cmd.base.eq(self.wr_cmd.base),
-                backend.wr_cmd.row_bytes.eq(self.wr_cmd.row_bytes),
-                backend.wr_cmd.num_rows.eq(self.wr_cmd.num_rows),
-                backend.wr_cmd.row_stride.eq(self.wr_cmd.row_stride),
-                backend.wr_cmd.valid.eq(self.wr_cmd.valid & wr_can_accept & ~req_wr_onchip),
+                backend.wr_cmd.base.eq(wr_cmd_in.base),
+                backend.wr_cmd.row_bytes.eq(wr_cmd_in.row_bytes),
+                backend.wr_cmd.num_rows.eq(wr_cmd_in.num_rows),
+                backend.wr_cmd.row_stride.eq(wr_cmd_in.row_stride),
+                backend.wr_cmd.valid.eq(wr_cmd_in.valid & wr_can_accept & ~req_wr_onchip),
 
-                self.wr_cmd.ready.eq(
+                wr_cmd_in.ready.eq(
                     wr_can_accept & Mux(req_wr_onchip, scratchpad.wr_cmd.ready, backend.wr_cmd.ready)
                 ),
-                wr_cmd_fire.eq(self.wr_cmd.valid & self.wr_cmd.ready),
+                wr_cmd_fire.eq(wr_cmd_in.valid & wr_cmd_in.ready),
 
                 If(wr_active & wr_cur_onchip,
                     scratchpad.wr_data.valid.eq(self.wr_data.valid),
@@ -616,7 +718,10 @@ class TensorDMA(LiteXModule):
                 ),
                 wr_last_fire.eq(self.wr_data.valid & self.wr_data.ready & self.wr_data.last),
 
-                self.wr_done.eq(~wr_active & backend.wr_done & scratchpad.wr_done),
+                self.wr_done.eq(
+                    ~wr_skid.source.valid & ~wr_active &
+                    backend.wr_done & scratchpad.wr_done & self.ext_wr_drained
+                ),
                 self.dma_err.eq(backend.dma_err | scratchpad.dma_err),
             ]
 

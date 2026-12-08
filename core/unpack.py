@@ -84,26 +84,27 @@ class WeightUnpacker(LiteXModule):
 
         # # #
 
-        # Local mode replicas to isolate fanout inside `WeightUnpacker` placement region.
-        upk_w4_r  = Signal(reset_less=True)
-        upk_u4_r  = Signal(reset_less=True)
+        # Per-lane mode replicas to isolate high-fanout control nets inside each lane's region.
         upk_grp_r = Signal(reset_less=True)
+        upk_w4_l  = [Signal(name=f"upk_w4_r_l{l}",  reset_less=True) for l in range(ln)]
+        upk_u4_l  = [Signal(name=f"upk_u4_r_l{l}",  reset_less=True) for l in range(ln)]
+        upk_grp_l = [Signal(name=f"upk_grp_r_l{l}", reset_less=True) for l in range(ln)]
 
-        # Stage 0 (`Cycle T-1 -> T`): Registered Raw Nibble + Group Zero-Point Capture --------------
-        # Register raw 4-bit nibbles (`INT4` or `UINT4 ^ 0x8`) and `eff_wzp_s7` directly out of
-        # `WeightPingPongBuffer` Block RAM (`0` carry-chain delay from `RAMB36` clock-to-out!),
-        # pushing the tiny 7-bit subtraction into `Cycle T -> T+1` DSP pre-adder / LUTs.
+        # Stage 0 (`Cycle T-1 -> T`): Registered Unpacked Low & High Weight Lanes -------------------
+        # Unpacks nibbles (`INT4` or `UINT4 ^ 0x8`) and subtracts `eff_wzp_s7` (`7-bit signed`) in
+        # Stage 0 for BOTH low and high halves so `s0_w_lo_lanes` and `s0_w_hi_s7` pack directly
+        # into `DSP48E1` `BREG = 1` with zero post-FF pre-adder setup penalty.
         s0_w_lo_lanes = [Signal(simd_bits, name=f"s0_w_lo_l{l}", reset_less=True) for l in range(ln)]
         s0_w_hi_s7    = [
             [Signal((7, True), name=f"s0_whi7_l{l}_s{s}", reset_less=True) for s in range(sk)]
             for l in range(ln)
         ]
-        s0_wzp_hi_s7  = [Signal((7, True), name=f"s0_wzphi_l{l}", reset_less=True) for l in range(ln)]
 
         s0_sync = [
-            upk_w4_r.eq(self.w_is_4b),
-            upk_u4_r.eq(self.w_is_u4),
             upk_grp_r.eq(self.grp_quant_en),
+            *[upk_w4_l[l].eq(self.w_is_4b)       for l in range(ln)],
+            *[upk_u4_l[l].eq(self.w_is_u4)       for l in range(ln)],
+            *[upk_grp_l[l].eq(self.grp_quant_en) for l in range(ln)],
         ]
 
         lane_nib_bits = (2 * sk * 4) if double_k else (sk * 4)
@@ -112,9 +113,8 @@ class WeightUnpacker(LiteXModule):
             eff_wzp_s7 = Signal((7, True), name=f"eff_wzp_s7_l{l}")
             wzp_l      = self.grp_wzp_lanes[l]
             self.comb += eff_wzp_s7.eq(
-                Mux(upk_grp_r, Cat(wzp_l, wzp_l[5]), Constant(0, (7, True)))
+                Mux(upk_grp_l[l], Cat(wzp_l, wzp_l[5]), Constant(0, (7, True)))
             )
-            s0_sync.append(s0_wzp_hi_s7[l].eq(Mux(upk_w4_r, eff_wzp_s7, Constant(0, (7, True)))))
 
             lo_bytes = []
             for s in range(sk):
@@ -124,7 +124,7 @@ class WeightUnpacker(LiteXModule):
                 diff_lo = Signal((7, True), name=f"w_diff_lo_l{l}_s{s}")
                 s8_lo   = Signal((8, True), name=f"w_s8_lo_l{l}_s{s}")
                 self.comb += [
-                    x_lo.eq(Mux(upk_u4_r, nib_lo ^ 0x8, nib_lo)),
+                    x_lo.eq(Mux(upk_u4_l[l], nib_lo ^ 0x8, nib_lo)),
                     s7_lo.eq(Cat(x_lo, Replicate(x_lo[3], 3))),
                     diff_lo.eq(s7_lo - eff_wzp_s7),
                     s8_lo.eq(Cat(diff_lo, diff_lo[6])),
@@ -132,15 +132,17 @@ class WeightUnpacker(LiteXModule):
                 lo_bytes.append(s8_lo)
 
                 if double_k:
-                    nib_hi = lane_slice[(4 * sk) + 4 * s : (4 * sk) + 4 * (s + 1)]
-                    x_hi   = Signal(4, name=f"nib_x_hi_l{l}_s{s}")
-                    s7_hi  = Signal((7, True), name=f"w_s7_hi_l{l}_s{s}")
+                    nib_hi  = lane_slice[(4 * sk) + 4 * s : (4 * sk) + 4 * (s + 1)]
+                    x_hi    = Signal(4, name=f"nib_x_hi_l{l}_s{s}")
+                    s7_hi   = Signal((7, True), name=f"w_s7_hi_l{l}_s{s}")
+                    diff_hi = Signal((7, True), name=f"w_diff_hi_l{l}_s{s}")
                     self.comb += [
-                        x_hi.eq(Mux(upk_u4_r, nib_hi ^ 0x8, nib_hi)),
+                        x_hi.eq(Mux(upk_u4_l[l], nib_hi ^ 0x8, nib_hi)),
                         s7_hi.eq(Cat(x_hi, Replicate(x_hi[3], 3))),
+                        diff_hi.eq(s7_hi - eff_wzp_s7),
                     ]
                     s0_sync.append(
-                        s0_w_hi_s7[l][s].eq(Mux(upk_w4_r, s7_hi, Constant(0, (7, True))))
+                        s0_w_hi_s7[l][s].eq(Mux(upk_w4_l[l], diff_hi, Constant(0, (7, True))))
                     )
                 else:
                     self.comb += s0_w_hi_s7[l][s].eq(0)
@@ -151,7 +153,7 @@ class WeightUnpacker(LiteXModule):
                 w4_lo_c.eq(Cat(*lo_bytes)),
                 w_lo_nx.eq(
                     Mux(
-                        upk_w4_r,
+                        upk_w4_l[l],
                         w4_lo_c,
                         self.w_raw_vec[l * simd_bits : (l + 1) * simd_bits],
                     )
@@ -165,27 +167,33 @@ class WeightUnpacker(LiteXModule):
         for s in range(sk):
             self.comb += act_hi_elems[s].eq(self.act_hi_vec[8 * s : 8 * (s + 1)])
 
-        # Stage 1 & Stage 2: Lockstep 2-Cycle High-Half Dot-Product Reduction ----------------------
-        s1_w4_en  = Signal()
-        s1_grp_en = Signal()
-        s2_w4_en  = Signal()
-        s2_grp_en = Signal()
+        # Stage 1, Stage 1b & Stage 2: Lockstep 3-Cycle High-Half Dot-Product Reduction -------------
+        s1_grp_en  = Signal()
+        s1b_grp_en = Signal()
+        s2_grp_en  = Signal()
+        s1_w4_l    = [Signal(name=f"s1_w4_l{l}")  for l in range(ln)]
+        s1b_w4_l   = [Signal(name=f"s1b_w4_l{l}") for l in range(ln)]
+        s2_w4_l    = [Signal(name=f"s2_w4_l{l}")  for l in range(ln)]
 
-        s1_gmult   = [Signal(10, name=f"s1_gmult_l{l}", reset_less=True)          for l in range(ln)]
-        s2_gmult   = [Signal(10, name=f"s2_gmult_l{l}", reset_less=True)          for l in range(ln)]
+        s1_gmult   = [Signal(10, name=f"s1_gmult_l{l}",  reset_less=True)         for l in range(ln)]
+        s1b_gmult  = [Signal(10, name=f"s1b_gmult_l{l}", reset_less=True)         for l in range(ln)]
+        s2_gmult   = [Signal(10, name=f"s2_gmult_l{l}",  reset_less=True)         for l in range(ln)]
         s2_hi_sums = [Signal((32, True), name=f"s2_hi_sum_l{l}", reset_less=True) for l in range(ln)]
 
         pipe_sync = [
             *s0_sync,
-            s1_w4_en.eq(self.valid_i & upk_w4_r),
             s1_grp_en.eq(self.valid_i & upk_grp_r),
-            s2_w4_en.eq(s1_w4_en),
-            s2_grp_en.eq(s1_grp_en),
+            s1b_grp_en.eq(s1_grp_en),
+            s2_grp_en.eq(s1b_grp_en),
         ]
         for l in range(ln):
             pipe_sync += [
+                s1_w4_l[l].eq(self.valid_i & upk_w4_l[l]),
+                s1b_w4_l[l].eq(s1_w4_l[l]),
+                s2_w4_l[l].eq(s1b_w4_l[l]),
                 s1_gmult[l].eq(self.grp_mult_lanes[l]),
-                s2_gmult[l].eq(s1_gmult[l]),
+                s1b_gmult[l].eq(s1_gmult[l]),
+                s2_gmult[l].eq(s1b_gmult[l]),
             ]
 
         if double_k:
@@ -195,7 +203,7 @@ class WeightUnpacker(LiteXModule):
                         (15, True),
                         name=f"s1_hip_l{l}_s{s}",
                         reset_less=True,
-                        attr={("use_dsp", "yes")} if (l < 3) else None,
+                        attr={("use_dsp", "yes")} if (l < 3) else {("use_dsp", "no")},
                     )
                     for s in range(sk)
                 ]
@@ -203,16 +211,29 @@ class WeightUnpacker(LiteXModule):
             ]
             for l in range(ln):
                 for s in range(sk):
-                    diff_hi   = Signal((7, True),  name=f"hi_diff_l{l}_s{s}")
                     hi_prod_c = Signal((15, True), name=f"hi_prod_c_l{l}_s{s}")
-                    self.comb += [
-                        diff_hi.eq(s0_w_hi_s7[l][s] - s0_wzp_hi_s7[l]),
-                        hi_prod_c.eq(act_hi_elems[s] * diff_hi),
-                    ]
+                    self.comb += hi_prod_c.eq(act_hi_elems[s] * s0_w_hi_s7[l][s])
                     pipe_sync.append(s1_hi_prods[l][s].eq(hi_prod_c))
 
-                level_nodes = list(s1_hi_prods[l])
-                lvl = 0
+                s1b_nodes = []
+                for idx in range(0, len(s1_hi_prods[l]), 2):
+                    if idx + 1 < len(s1_hi_prods[l]):
+                        a_nd  = s1_hi_prods[l][idx]
+                        b_nd  = s1_hi_prods[l][idx + 1]
+                        out_w = min(32, max(len(a_nd), len(b_nd)) + 1)
+                        p_c   = Signal((out_w, True), name=f"hitree_l{l}_v0_c{idx // 2}", attr={("use_dsp", "no")})
+                        p_r   = Signal((out_w, True), name=f"hitree_l{l}_v0_r{idx // 2}", reset_less=True)
+                        self.comb += p_c.eq(a_nd + b_nd)
+                        pipe_sync.append(p_r.eq(p_c))
+                        s1b_nodes.append(p_r)
+                    else:
+                        a_nd = s1_hi_prods[l][idx]
+                        p_r  = Signal((len(a_nd), True), name=f"hitree_l{l}_v0_r{idx // 2}", reset_less=True)
+                        pipe_sync.append(p_r.eq(a_nd))
+                        s1b_nodes.append(p_r)
+
+                level_nodes = s1b_nodes
+                lvl = 1
                 while len(level_nodes) > 1:
                     next_nodes = []
                     for idx in range(0, len(level_nodes), 2):
@@ -260,11 +281,11 @@ class WeightUnpacker(LiteXModule):
             prod_s31 = Signal((31, True), name=f"grp_prod31_l{l}")
             self.comb += [
                 comb_dots[l].eq(
-                    self.pe_sums_i[l] + Mux(s2_w4_en, s2_hi_sums[l], Constant(0, (32, True)))
+                    self.pe_sums_i[l] + Mux(s2_w4_l[l], s2_hi_sums[l], Constant(0, (32, True)))
                 ),
                 gm_s11.eq(Cat(s2b_gmult[l], Constant(0, 1))),
                 prod_s31.eq(s2b_dots[l] * gm_s11),
-                self.acc_sums_o[l].eq(Mux(upk_grp_r, s3_sums[l], comb_dots[l])),
+                self.acc_sums_o[l].eq(Mux(upk_grp_l[l], s3_sums[l], comb_dots[l])),
             ]
             pipe_sync += [
                 s2b_dots[l].eq(comb_dots[l][0:20]),

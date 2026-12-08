@@ -85,11 +85,11 @@ class _CRG(LiteXModule):
 
         if has_npu_cd:
             pll.create_clkout(self.cd_npu_raw, float(npu_clk_freq), margin=1e-2)
-            # Two-stage replicable fabric reset pipeline (`max_fanout = 128`) isolating
+            # Two-stage replicable fabric reset pipeline (`max_fanout = 32`) isolating
             # `AsyncResetSynchronizer` `FDPE` (`fo = 1`) with full placement travel across `cd_npu`.
             npu_rst_s1  = Signal(reset=1)
             npu_rst_buf = Signal(reset=1)
-            npu_rst_buf.attr.add(("max_fanout", "128"))
+            npu_rst_buf.attr.add(("max_fanout", "32"))
             self.sync.npu_raw += [
                 npu_rst_s1.eq(0),
                 npu_rst_buf.eq(npu_rst_s1),

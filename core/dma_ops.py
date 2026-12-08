@@ -267,10 +267,17 @@ class DMA2DOpEngine(LiteXModule):
         ld_buf_busy = Signal()
         self.comb += ld_buf_busy.eq(Mux(ld_buf, buf1_ready, buf0_ready))
 
+        pix_bytes_bits  = max(1, bits_for(max_pixel_bytes))
+        ld_rsz_w_lat    = Signal(16, reset_less=True)
+        ld_rsz_pix_lat  = Signal(pix_bytes_bits, reset_less=True)
+        cp_rsz_pix_lat  = Signal(pix_bytes_bits, reset_less=True)
+
         ld_fsm.act("IDLE",
             If(start_run,
                 NextValue(ld_buf,         0),
                 NextValue(rsz_c_words,    (self.row_bytes >> dma_shift)[:c_words_bits]),
+                NextValue(ld_rsz_w_lat,   rsz_w),
+                NextValue(ld_rsz_pix_lat, self.row_bytes[:pix_bytes_bits]),
                 NextValue(ld_rsz_ih,      0),
                 NextValue(ld_rsz_rh,      0),
                 NextValue(ld_rsz_iw,      0),
@@ -284,7 +291,7 @@ class DMA2DOpEngine(LiteXModule):
         )
 
         ld_fsm.act("RSZ_PREP_RD",
-            NextValue(rsz_in_rbytes_r, rsz_w * self.row_bytes),
+            NextValue(rsz_in_rbytes_r, ld_rsz_w_lat * ld_rsz_pix_lat),
             If(self.dma_err,
                 NextState("IDLE"),
             ).Else(
@@ -390,6 +397,7 @@ class DMA2DOpEngine(LiteXModule):
                 NextValue(cp_buf,          0),
                 NextValue(num_rows_lat,    num_rows),
                 NextValue(row_words_lat,   self.row_bytes[dma_shift:32]),
+                NextValue(cp_rsz_pix_lat,  self.row_bytes[:pix_bytes_bits]),
                 NextValue(cp_rsz_ih,       0),
                 NextValue(cp_rsz_rh,       0),
                 NextValue(cp_rsz_iw,       0),
@@ -403,7 +411,7 @@ class DMA2DOpEngine(LiteXModule):
 
         cp_fsm.act("CP_PREP",
             NextValue(rem_beats,        row_words_lat * num_rows_lat),
-            NextValue(rsz_out_rbytes_r, rsz_w_sw_r * self.row_bytes),
+            NextValue(rsz_out_rbytes_r, rsz_w_sw_r * cp_rsz_pix_lat),
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(submode == int(DMAOpSubMode.COPY_2D),

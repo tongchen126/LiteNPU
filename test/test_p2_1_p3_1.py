@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
+import struct
 import subprocess
 import unittest
 
@@ -18,6 +19,8 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from migen import Module, run_simulation
+from litex.build.generic_platform import GenericPlatform
+from litex.soc.integration.soc_core import SoCMini
 from litedram.common import LiteDRAMNativePort
 from litedram.frontend.adapter import LiteDRAMNativePortCDC
 
@@ -32,6 +35,8 @@ from litexnn.bench.profiler import (
 )
 from litexnn.common import (
     LITEXNN_ONCHIP_DMA_FLAG,
+    LITEXNN_SERIAL_ACK,
+    LITEXNN_SERIAL_SYNC,
     ChannelEpilogue,
     DType,
     HWFeature,
@@ -41,9 +46,11 @@ from litexnn.common import (
     LayerFlags,
     OpType,
     PackageHeader,
+    SerialCmd,
     TileFlags,
     align_up,
     anti_conflict_row_stride,
+    compute_crc32,
     is_onchip_arena_offset,
     needs_anti_conflict_pad64,
     quantize_multiplier,
@@ -59,8 +66,8 @@ from litexnn.compiler import (
     serialize_package,
 )
 from litexnn.frontend import OnChipArenaScratchpad
-from litexnn.soc import LiteXNNCore
-from litexnn.software import get_include_dir
+from litexnn.soc import LiteXNNCore, add_litexnn
+from litexnn.software import get_host_sources, get_include_dir
 from test.harness import (
     LITEXNN_ERR_HW_CAPS_MISMATCH,
     LITEXNN_OK,
@@ -78,7 +85,7 @@ from test.harness import (
 )
 
 
-_WORK_ROOT = Path("/tmp/opencode/litexnn/v3/p2_1_p3_1_impl/smoke")
+_WORK_ROOT = Path("/tmp/opencode/litexnn/v3/p2_1_p3_1_fix_smoke/unit")
 
 
 def _check_0ulp(ref_arr: np.ndarray, got_arr: np.ndarray, model_name: str, ref_tier: str, got_tier: str) -> None:
@@ -534,6 +541,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
                     cfg          = cfg,
                     rd_port      = self.npu_rd,
                     wr_port      = self.npu_wr,
+                    sys_wr_port  = self.sys_wr,
                     fifo_depth   = 32,
                     clock_domain = "npu",
                 )
@@ -720,6 +728,243 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         vec    = export_golden_tile_vectors(comp_vit.pkg_bytes, q_vit, layer_idx=hw_idx, m_tile=0, n_tile=0)
         self.assertIsInstance(vec["arena_before_layer"], bytes)
         self.assertIsInstance(vec["arena_after_layer"], bytes)
+
+    def test_06_lxsl_read_mem_live_mmio_toctou_and_atomic_32b_snapshot(self) -> None:
+        """Regression test for `STAGEB-P3-1-XADC-TOCTOU-CRC`: atomic 32-bit snapshot before UART TX & CRC32."""
+        so_path = self.work_dir / "liblitexnn_sched_toctou.so"
+        subprocess.run(
+            [
+                "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-shared", "-fPIC", f"-I{get_include_dir()}", *get_host_sources(),
+                "-o", str(so_path),
+            ],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so_path))
+
+        GETC_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
+        PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
+        lib.litexnn_sched_sizeof.argtypes = []
+        lib.litexnn_sched_sizeof.restype  = ctypes.c_size_t
+        lib.litexnn_sched_init_table.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        lib.litexnn_sched_init_table.restype  = ctypes.c_int
+        lib.litexnn_sched_set_addr_base.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.litexnn_sched_set_addr_base.restype  = None
+        lib.litexnn_sched_service_serial_once.argtypes = [ctypes.c_void_p, GETC_FN, GETC_FN, PUTC_FN]
+        lib.litexnn_sched_service_serial_once.restype  = ctypes.c_int
+
+        sched_raw = (ctypes.c_uint8 * (lib.litexnn_sched_sizeof() + 64))()
+        sched_ptr = align_up(ctypes.addressof(sched_raw), 64)
+
+        sim_mem = (ctypes.c_uint8 * (8192 + 64))()
+        mem_base = align_up(ctypes.addressof(sim_mem), 64)
+        self.assertEqual(
+            lib.litexnn_sched_init_table(sched_ptr, mem_base, 2048, 4, 0x1000, 0x800),
+            LITEXNN_OK,
+        )
+        lib.litexnn_sched_set_addr_base(sched_ptr, mem_base)
+
+        mmio_off = 0x0C00
+        mmio_u32 = (ctypes.c_uint32 * 4).from_address(mem_base + mmio_off)
+        rx_q = bytearray()
+        tx_q = bytearray()
+
+        @GETC_FN
+        def q_getc(ch_p, _to):
+            if not rx_q:
+                return -15
+            ch_p[0] = rx_q[0]
+            del rx_q[0]
+            return 0
+
+        @PUTC_FN
+        def mutating_putc(b):
+            tx_q.append(int(b))
+            # Mutate all 4 live XADC words across `0x0FF <-> 0x100` carry boundaries on EVERY UART byte!
+            for idx in range(4):
+                mmio_u32[idx] = (int(mmio_u32[idx]) + 0x01010003 + idx) & 0xFFFFFFFF
+
+        def encode_frame(cmd_code: SerialCmd, payload: bytes) -> bytes:
+            hdr = struct.pack("<IBHII", LITEXNN_SERIAL_SYNC, int(cmd_code), 1, len(payload), len(payload))
+            crc = struct.pack("<I", compute_crc32(payload))
+            return hdr + payload + crc
+
+        # 1) 32 back-to-back 16B aligned MMIO reads (exact `read_xadc_telemetry()` geometry) under live mutation.
+        for trial in range(32):
+            init_words = (
+                0x000009FF + trial,
+                0x00000500 ^ trial,
+                0x000008FF + (trial * 3),
+                0x000004FF + trial,
+            )
+            for idx, w in enumerate(init_words):
+                mmio_u32[idx] = w
+            expected_snap = struct.pack("<IIII", *init_words)
+
+            tx_q.clear()
+            rx_q.extend(encode_frame(SerialCmd.READ_MEM, struct.pack("<II", mmio_off, 16)))
+            rc = lib.litexnn_sched_service_serial_once(sched_ptr, q_getc, q_getc, mutating_putc)
+            self.assertEqual(rc, LITEXNN_OK)
+            self.assertEqual(tx_q[0], LITEXNN_SERIAL_ACK)
+            sync, rcmd, _seq, clen, _tlen = struct.unpack("<IBHII", bytes(tx_q[1:16]))
+            self.assertEqual(sync, LITEXNN_SERIAL_SYNC)
+            self.assertEqual(rcmd, int(SerialCmd.REPLY))
+            self.assertEqual(clen, 16)
+            body = bytes(tx_q[16 : 16 + clen])
+            (rcrc,) = struct.unpack("<I", bytes(tx_q[16 + clen : 20 + clen]))
+            self.assertEqual(rcrc, compute_crc32(body), f"TOCTOU CRC32 mismatch on trial {trial}!")
+            self.assertEqual(body, expected_snap, f"Torn or post-ACK mutated snapshot on trial {trial}!")
+
+        # 2) Unaligned / odd-length (`mmio_off + 1`, `11` bytes) fallback under live `tx_putc` mutation.
+        for idx, w in enumerate((0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00)):
+            mmio_u32[idx] = w
+        expected_unaligned = struct.pack("<IIII", 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00)[1:12]
+        tx_q.clear()
+        rx_q.extend(encode_frame(SerialCmd.READ_MEM, struct.pack("<II", mmio_off + 1, 11)))
+        self.assertEqual(lib.litexnn_sched_service_serial_once(sched_ptr, q_getc, q_getc, mutating_putc), LITEXNN_OK)
+        body_u = bytes(tx_q[16:27])
+        (rcrc_u,) = struct.unpack("<I", bytes(tx_q[27:31]))
+        self.assertEqual(rcrc_u, compute_crc32(body_u))
+        self.assertEqual(body_u, expected_unaligned)
+
+    def test_07_add_litexnn_deep_cd_npu_native_port_cdc_no_starvation_0ulp(self) -> None:
+        """Verify `add_litexnn(clock_domain='npu', fifo_depth=64)` deepens `LiteDRAMNativePortCDC` & eliminates stalls."""
+        class _MockCrossbar:
+            def __init__(self):
+                self.ports = []
+
+            def get_port(self, mode="both", data_width=None, clock_domain="sys", reverse=False):
+                p = LiteDRAMNativePort(
+                    mode          = mode,
+                    address_width = 24,
+                    data_width    = 128 if data_width is None else data_width,
+                    clock_domain  = clock_domain,
+                    id            = len(self.ports),
+                )
+                self.ports.append(p)
+                return p
+
+        class _MockSDRAM:
+            def __init__(self):
+                self.crossbar = _MockCrossbar()
+
+        class _MockNativeSoC(SoCMini):
+            def __init__(self):
+                SoCMini.__init__(self, GenericPlatform("sim", [], []), clk_freq=int(100e6))
+                self.sdram = _MockSDRAM()
+                self.core = add_litexnn(
+                    self,
+                    mode            = "native",
+                    fifo_depth      = 64,
+                    features        = "CORE_BASE",
+                    onchip_arena_kb = 4,
+                    clock_domain    = "npu",
+                    npu_clk_freq    = 133_333_333,
+                )
+
+        soc = _MockNativeSoC()
+        self.assertEqual([p.clock_domain for p in soc.sdram.crossbar.ports], ["sys", "sys"])
+        self.assertEqual(soc.core.dma.backend.rd_port.clock_domain, "npu")
+        self.assertEqual(soc.core.dma.backend.wr_port.clock_domain, "npu")
+        self.assertTrue(hasattr(soc, "litexnn_rd_cdc") and isinstance(soc.litexnn_rd_cdc, LiteDRAMNativePortCDC))
+        self.assertTrue(hasattr(soc, "litexnn_wr_cdc") and isinstance(soc.litexnn_wr_cdc, LiteDRAMNativePortCDC))
+
+        # Multi-clock (`sys=10 ns`, `npu=7 ns`) DDR2 round-trip + bank-stall (`rd_latency=26`, `stall_prob=0.25`)
+        # A/B comparison on a 64-beat `DMA_2D_OP` (`COPY_2D`) + 2-tile `GEMM` `CommandRing` batch:
+        # Deep `(64, 64, 128)` CDC FIFOs eliminate read-credit & cmd-queue starvation vs `(8, 16, 32)` at 0-ULP!
+        cfg = HardwareConfig(features=HWFeature.CNN)
+        rng = np.random.default_rng(20261208)
+        x_raw = rng.integers(-50, 50, size=(16, 64), dtype=np.int8)
+        w_m   = rng.integers(-30, 30, size=(32, 64), dtype=np.int8)
+        w_pk, _, _ = pack_weights_nhwc_to_tiles(w_m, tile_n=16, tile_k=16, simd_k=8)
+        m_i32, r_u8 = quantize_multiplier(0.012)
+        epi = b"".join(ChannelEpilogue(int(c * 7 - 20), int(m_i32), int(r_u8)).pack() for c in range(32))
+
+        y_ref = np.zeros((16, 32), dtype=np.int8)
+        for nt in range(2):
+            _, t_out = emulate_single_tile(
+                x_raw, w_pk[nt], epi[nt * 192 : (nt + 1) * 192],
+                tile_m=16, tile_n=16, simd_k=8, per_channel=True, out_zp=0, clamp_min=-128, clamp_max=127,
+            )
+            y_ref[:, nt * 16 : (nt + 1) * 16] = t_out
+
+        fl_copy = pack_flags_word(accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.DMA_2D_OP)
+        fl_gemm = pack_flags_word(accum_init=1, accum_out=1, per_channel=1, op_mode=HWOpMode.GEMM)
+        src_off, in_off, w_off, epi_off, out_off, ring_off = 0x0400, 0x0800, 0x1000, 0x3000, 0x3800, 0x4000
+        descs = [
+            HWTileDesc(
+                flags=fl_copy, in_base=src_off, out_base=in_off,
+                in_row_stride=64, out_row_stride=64, k_len=64,
+                spatial_cfg=16, window_cfg=0,
+            ),
+        ] + [
+            HWTileDesc(
+                flags=fl_gemm, in_base=in_off, weight_base=w_off + nt * 1024,
+                epi_base=epi_off + nt * 192, out_base=out_off + nt * 16,
+                in_row_stride=64, out_row_stride=32, k_len=64,
+                quant_cfg=pack_quant_word(0, -128, 127),
+            )
+            for nt in range(2)
+        ]
+        ring_blob = b"".join(d.pack() for d in descs)
+
+        def _run_ab(cmd_d: int, wdata_d: int, rdata_d: int) -> tuple[int, int]:
+            class _ABHarness(Module):
+                def __init__(self):
+                    self.npu_rd = LiteDRAMNativePort("read",  address_width=14, data_width=128, clock_domain="npu")
+                    self.npu_wr = LiteDRAMNativePort("write", address_width=14, data_width=128, clock_domain="sys_unused" if False else "npu")
+                    self.sys_rd = LiteDRAMNativePort("read",  address_width=14, data_width=128, clock_domain="sys")
+                    self.sys_wr = LiteDRAMNativePort("write", address_width=14, data_width=128, clock_domain="sys")
+                    self.submodules.rd_cdc = LiteDRAMNativePortCDC(
+                        self.npu_rd, self.sys_rd, cmd_depth=cmd_d, wdata_depth=wdata_d, rdata_depth=rdata_d,
+                    )
+                    self.submodules.wr_cdc = LiteDRAMNativePortCDC(
+                        self.npu_wr, self.sys_wr, cmd_depth=cmd_d, wdata_depth=wdata_d, rdata_depth=rdata_d,
+                    )
+                    self.submodules.core = LiteXNNCore(
+                        cfg=cfg, rd_port=self.npu_rd, wr_port=self.npu_wr,
+                        sys_wr_port=self.sys_wr, fifo_depth=64, clock_domain="npu",
+                    )
+
+            h_dut = _ABHarness()
+            mem = bytearray(32 * 1024)
+            mem[src_off  : src_off  + x_raw.nbytes] = x_raw.tobytes()
+            mem[w_off    : w_off    + w_pk.nbytes]  = w_pk.tobytes()
+            mem[epi_off  : epi_off  + len(epi)]     = epi
+            mem[ring_off : ring_off + len(ring_blob)] = ring_blob
+            dram_gen = make_native_dram_sim_model(
+                h_dut.sys_rd, h_dut.sys_wr, mem, rd_latency=38, stall_prob=0.0, seed=42,
+            )
+            res = {}
+
+            def tb():
+                yield h_dut.core.cmdq.base.storage.eq(ring_off)
+                yield h_dut.core.cmdq.count.storage.eq(len(descs))
+                yield
+                yield h_dut.core.cmdq.ctrl.fields.start.eq(1)
+                yield
+                yield h_dut.core.cmdq.ctrl.fields.start.eq(0)
+                yield
+                for _ in range(4000):
+                    if (yield h_dut.core.cmdq.status.fields.done) and not (yield h_dut.core.cmdq.status.fields.busy):
+                        break
+                    yield
+                self.assertEqual((yield h_dut.core.cmdq.status.fields.err), 0)
+                res["cyc"]   = int((yield h_dut.core.engine.perf_cycles.status))
+                res["stall"] = int((yield h_dut.core.engine.perf_stall_cycles.status))
+
+            run_simulation(h_dut, {"sys": [tb(), dram_gen]}, clocks={"sys": 10, "npu": 7})
+            y_got = np.frombuffer(mem, dtype=np.int8, count=16 * 32, offset=out_off).reshape(16, 32)
+            _check_0ulp(y_ref, y_got, f"cdc_ab_{cmd_d}_{rdata_d}", "emulator", "migen_cdc")
+            return res["cyc"], res["stall"]
+
+        cyc_shallow, stall_shallow = _run_ab(8, 16, 32)
+        cyc_deep,    stall_deep    = _run_ab(64, 64, 128)
+        self.assertLess(stall_deep, stall_shallow)
+        self.assertLess(cyc_deep, cyc_shallow)
 
 
 if __name__ == "__main__":

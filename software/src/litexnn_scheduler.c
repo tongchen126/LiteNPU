@@ -1570,18 +1570,35 @@ int litexnn_sched_service_serial_once(
             tx_putc((uint8_t)LITEXNN_SERIAL_NAK);
             return LITEXNN_OK;
         }
-        tx_putc((uint8_t)LITEXNN_SERIAL_ACK);
         uint32_t src_addr32 = sched_decode_le32(&sched->rx_scratch[0]);
         uint32_t read_len   = sched_decode_le32(&sched->rx_scratch[4]);
         if (read_len > LITEXNN_SCHED_MAX_READ_MEM) {
             read_len = LITEXNN_SCHED_MAX_READ_MEM;
         }
-        const void *src_ptr = sched_resolve_mem_ptr(sched, src_addr32);
-        if (read_len > 0u && src_ptr != NULL) {
-            sched_send_reply_frame(tx_putc, (const uint8_t *)src_ptr, read_len);
-        } else {
-            sched_send_reply_frame(tx_putc, sched->rx_scratch, 0u);
+        if (read_len > (uint32_t)sizeof(sched->rx_scratch)) {
+            read_len = (uint32_t)sizeof(sched->rx_scratch);
         }
+        const void *src_ptr  = sched_resolve_mem_ptr(sched, src_addr32);
+        uint32_t    snap_len = 0u;
+        if (read_len > 0u && src_ptr != NULL) {
+            /* Snapshot live MMIO / DDR into `rx_scratch` before any UART byte is sent so
+             * the transmitted payload and trailing CRC32 observe one atomic, tear-free sample. */
+            if ((((uintptr_t)src_ptr & 3u) == 0u) && ((read_len & 3u) == 0u)) {
+                const volatile uint32_t *src_w   = (const volatile uint32_t *)src_ptr;
+                uint32_t                 n_words = read_len >> 2;
+                for (uint32_t wi = 0u; wi < n_words; ++wi) {
+                    sched_encode_le32(&sched->rx_scratch[wi * 4u], src_w[wi]);
+                }
+            } else {
+                const volatile uint8_t *src_b = (const volatile uint8_t *)src_ptr;
+                for (uint32_t bi = 0u; bi < read_len; ++bi) {
+                    sched->rx_scratch[bi] = src_b[bi];
+                }
+            }
+            snap_len = read_len;
+        }
+        tx_putc((uint8_t)LITEXNN_SERIAL_ACK);
+        sched_send_reply_frame(tx_putc, sched->rx_scratch, snap_len);
         return LITEXNN_OK;
     }
 

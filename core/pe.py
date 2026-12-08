@@ -16,10 +16,10 @@ from litex.gen import *
 class SIMDPEArray(LiteXModule):
     """Pipelined `lanes_n x simd_k` signed INT8xINT8 -> INT32 dot-product array.
 
-    Pipeline latency is 2 clock cycles when `ce == 1`:
-      - Stage 1: Register all `lanes_n * simd_k` signed 16-bit products (`int8 * int8`).
-      - Stage 2: Sum `simd_k` products per output lane through an explicit-width signed
-                 binary reduction tree into a registered 32-bit signed output `sums_o[lane]`.
+    Pipeline latency is 3 clock cycles when `ce == 1`:
+      - Stage 1:  Register all `lanes_n * simd_k` signed 16-bit products (`int8 * int8`).
+      - Stage 1b: Register the first level of pairwise signed sums to break DSP-to-tree routing.
+      - Stage 2:  Sum the remaining signed levels into a registered 32-bit signed output `sums_o[lane]`.
 
     Parameters
     ----------
@@ -63,9 +63,11 @@ class SIMDPEArray(LiteXModule):
             self.comb += act_elems[s].eq(self.act_vec[8 * s : 8 * (s + 1)])
 
         # Stage 1: Signed 8x8 -> 16-bit registered multiplications ---------------------------------
-        s1_valid = Signal()
-        s1_tag   = Signal(tag_width, reset_less=True)
-        self.comb += self.s1_valid.eq(s1_valid)
+        s1_valid  = Signal()
+        s1_tag    = Signal(tag_width, reset_less=True)
+        s1b_valid = Signal()
+        s1b_tag   = Signal(tag_width, reset_less=True)
+        self.comb += self.s1_valid.eq(s1_valid | s1b_valid)
 
         s1_prods = [
             [
@@ -83,18 +85,20 @@ class SIMDPEArray(LiteXModule):
         s1_sync = [
             s1_valid.eq(self.valid_i),
             s1_tag.eq(self.tag_i),
+            s1b_valid.eq(s1_valid),
+            s1b_tag.eq(s1_tag),
         ]
         for l in range(lanes_n):
             for s in range(simd_k):
-                w_elem   = Signal((8, True),  name=f"w_l{l}_s{s}")
-                prod_c   = Signal((16, True), name=f"prod_comb_l{l}_s{s}")
+                w_elem = Signal((8, True),  name=f"w_l{l}_s{s}")
+                prod_c = Signal((16, True), name=f"prod_comb_l{l}_s{s}")
                 self.comb += [
                     w_elem.eq(self.w_lanes[l][8 * s : 8 * (s + 1)]),
                     prod_c.eq(act_elems[s] * w_elem),
                 ]
                 s1_sync.append(s1_prods[l][s].eq(prod_c))
 
-        # Stage 2: Narrow-width signed binary adder tree per lane (sign-extended at root) ----------
+        # Stage 1b & Stage 2: Pipelined signed binary adder tree per lane --------------------------
         s2_valid = Signal()
         s2_tag   = Signal(tag_width, reset_less=True)
         self.comb += [
@@ -103,13 +107,30 @@ class SIMDPEArray(LiteXModule):
         ]
 
         s2_sync = [
-            s2_valid.eq(s1_valid),
-            s2_tag.eq(s1_tag),
+            s2_valid.eq(s1b_valid),
+            s2_tag.eq(s1b_tag),
         ]
 
         for l in range(lanes_n):
-            level_nodes = list(s1_prods[l])
-            lvl = 0
+            s1b_nodes = []
+            for idx in range(0, len(s1_prods[l]), 2):
+                if idx + 1 < len(s1_prods[l]):
+                    a_nd  = s1_prods[l][idx]
+                    b_nd  = s1_prods[l][idx + 1]
+                    out_w = min(32, max(len(a_nd), len(b_nd)) + 1)
+                    p_c   = Signal((out_w, True), name=f"tree_l{l}_v0_c{idx // 2}", attr={("use_dsp", "no")})
+                    p_r   = Signal((out_w, True), name=f"tree_l{l}_v0_r{idx // 2}", reset_less=True)
+                    self.comb += p_c.eq(a_nd + b_nd)
+                    s1_sync.append(p_r.eq(p_c))
+                    s1b_nodes.append(p_r)
+                else:
+                    a_nd = s1_prods[l][idx]
+                    p_r  = Signal((len(a_nd), True), name=f"tree_l{l}_v0_r{idx // 2}", reset_less=True)
+                    s1_sync.append(p_r.eq(a_nd))
+                    s1b_nodes.append(p_r)
+
+            level_nodes = s1b_nodes
+            lvl = 1
             while len(level_nodes) > 1:
                 next_nodes = []
                 for idx in range(0, len(level_nodes), 2):
@@ -129,7 +150,6 @@ class SIMDPEArray(LiteXModule):
                 level_nodes = next_nodes
                 lvl += 1
 
-            self.comb += []
             s2_sync.append(self.sums_o[l].eq(level_nodes[0]))
 
         self.sync += If(self.ce, *s1_sync, *s2_sync)

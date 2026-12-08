@@ -630,12 +630,14 @@ class ActivationPingPongBuffer(LiteXModule):
         self.pw_rd_adr  = Signal(act_addr_bits)
         self.pw_rd_en   = Signal(reset=1)
 
-        # Compute read-side inputs (`Cycle T`) & synchronous outputs (`Cycle T+1`).
+        # Compute read-side inputs (`Cycle T`), synchronous outputs (`Cycle T+1`), & BRAM-output FFs (`Cycle T+2`).
         self.cp_buf      = Signal()
         self.comp_m      = Signal(m_bits)
         self.comp_ks     = Signal(ks_bits)
         self.act_slice_c = Signal(simd_bits)
         self.act_hi_c    = Signal(simd_bits)
+        self.act_slice_r = Signal(simd_bits, reset_less=True)
+        self.act_hi_r    = Signal(simd_bits, reset_less=True)
         self.rd_dat0     = Signal(dw)
         self.rd_dat1     = Signal(dw)
 
@@ -693,6 +695,8 @@ class ActivationPingPongBuffer(LiteXModule):
         self.sync += [
             cp_buf_d1.eq(self.cp_buf),
             act_sub_sel_d1.eq(act_sub_sel),
+            self.act_slice_r.eq(self.act_slice_c),
+            self.act_hi_r.eq(self.act_hi_c),
         ]
 
         if has_lowbit and double_k_4b:
@@ -726,17 +730,28 @@ class ActivationPingPongBuffer(LiteXModule):
         ]
 
         if has_transformer:
-            bmm_mask_k   = Signal()
-            bmm_zpa_s8_b = Signal(8)
-            act_col_base = Signal(max(1, bits_for(tk)))
-            base_col_u32 = Signal(32)
-            rem_col_u32  = Signal(32)
-            mask_all     = Signal()
-            mask_part    = Signal()
+            tk_col_bits        = max(1, bits_for(tk - 1))
+            bmm_mask_k         = Signal()
+            bmm_zpa_s8_b       = Signal(8)
+            bmm_zpa_s8_r       = Signal(8, reset_less=True)
+            bmm_mask_all_kt_r  = Signal(reset_less=True)
+            bmm_mask_part_kt_r = Signal(reset_less=True)
+            bmm_rem_kt_lo_r    = Signal(tk_col_bits, reset_less=True)
+            act_col_base       = Signal(max(1, bits_for(tk)))
 
             self.comb += [
                 bmm_mask_k.eq(~self.pw_active & self.is_bmm_op & (self.spatial_cfg != 0)),
                 bmm_zpa_s8_b.eq(Mux(self.in_is_u8, self.pad_zp_byte ^ 0x80, self.pad_zp_byte)),
+            ]
+            self.sync += [
+                bmm_zpa_s8_r.eq(bmm_zpa_s8_b),
+                bmm_mask_all_kt_r.eq(bmm_mask_k & (self.spatial_cfg <= self.ld_act_off)),
+                bmm_mask_part_kt_r.eq(
+                    bmm_mask_k &
+                    (self.spatial_cfg > self.ld_act_off) &
+                    (self.spatial_cfg < (self.ld_act_off + tk))
+                ),
+                bmm_rem_kt_lo_r.eq((self.spatial_cfg - self.ld_act_off)[:tk_col_bits]),
             ]
             if act_row_words == 1:
                 self.comb += act_col_base.eq(0)
@@ -748,22 +763,16 @@ class ActivationPingPongBuffer(LiteXModule):
                 col_base_cases["default"] = act_col_base.eq(0)
                 self.comb += Case(self.act_wr_cnt, col_base_cases)
 
-            self.comb += [
-                base_col_u32.eq(self.ld_act_off + act_col_base),
-                rem_col_u32.eq(self.spatial_cfg - base_col_u32),
-                mask_all.eq(self.spatial_cfg <= base_col_u32),
-                mask_part.eq(~mask_all & (self.spatial_cfg < (base_col_u32 + dma_bytes))),
-            ]
-
             bmm_bytes = []
             for j in range(dma_bytes):
                 mask_j = Signal(name=f"bmm_mask_j{j}")
                 b_j    = Signal(8, name=f"bmm_act_b{j}")
-                if dma_shift == 0:
-                    self.comb += mask_j.eq(mask_all)
-                else:
-                    self.comb += mask_j.eq(mask_all | (mask_part & (Constant(j, dma_shift) >= rem_col_u32[0:dma_shift])))
-                self.comb += b_j.eq(Mux(bmm_mask_k & mask_j, bmm_zpa_s8_b, raw_act_dat[8 * j : 8 * (j + 1)]))
+                col_j  = Signal(tk_col_bits, name=f"bmm_col_j{j}")
+                self.comb += [
+                    col_j.eq((act_col_base + j)[:tk_col_bits]),
+                    mask_j.eq(bmm_mask_all_kt_r | (bmm_mask_part_kt_r & (col_j >= bmm_rem_kt_lo_r))),
+                    b_j.eq(Mux(mask_j, bmm_zpa_s8_r, raw_act_dat[8 * j : 8 * (j + 1)])),
+                ]
                 bmm_bytes.append(b_j)
             self.comb += bmm_act_dat.eq(Cat(*bmm_bytes))
         else:
@@ -885,12 +894,13 @@ class WeightPingPongBuffer(LiteXModule):
         self.grp_beat_cnt = Signal(max(1, bits_for(max(1, grp_hdr_beats - 1))))
         self.grp_copy_en  = Signal()
 
-        # Compute read inputs (`Cycle T`), synchronous `w_step_vec` & `mem_gwzp` (`Cycle T+1`), & `pe_s0_*` (`Cycle T+2`).
+        # Compute read inputs (`Cycle T`), synchronous `w_step_vec` (`T+1`), BRAM-output FF `w_step_r` (`T+2`), & `pe_s0_*` (`T+3`).
         self.cp_buf      = Signal()
         self.comp_ks     = Signal(ks_bits)
         self.comp_ng     = Signal(ng_bits)
         self.w_is_4b     = Signal()
         self.w_step_vec  = Signal(w_step_bits)
+        self.w_step_r    = Signal(w_step_bits, reset_less=True)
         self.mem_gwzp    = [Signal((6, True), name=f"mem_gwzp_l{l}")                 for l in range(ln)]
         self.pe_s0_gmult = [Signal(10,        name=f"s0_gmult_l{l}", reset_less=True) for l in range(ln)]
         self.pe_s0_gwzp  = [Signal((6, True), name=f"s0_gwzp_l{l}",  reset_less=True) for l in range(ln)]
@@ -955,6 +965,8 @@ class WeightPingPongBuffer(LiteXModule):
             w_sub_cases["default"] = self.w_step_vec.eq(0)
             self.comb += Case(w_sub_sel_d1, w_sub_cases)
 
+        self.sync += self.w_step_r.eq(self.w_step_vec)
+
         msb_flip_mask = Constant(int.from_bytes(b"\x80" * dma_bytes, "little"), dw)
         w_wr_data     = Signal(dw)
         eff_w_idx     = Signal(w_bank_addr_bits)
@@ -1006,10 +1018,12 @@ class WeightPingPongBuffer(LiteXModule):
                 for b in range(2)
             ]
 
-            grp_mult_c  = [Signal(10,        name=f"gmult_c_l{l}") for l in range(ln)]
-            grp_wzp_c   = [Signal((6, True), name=f"gwzp_c_l{l}")  for l in range(ln)]
-            s_mem_gmult = [Signal(10,        name=f"smem_gmult_l{l}", reset_less=True) for l in range(ln)]
-            s_mem_gwzp  = [Signal((6, True), name=f"smem_gwzp_l{l}",  reset_less=True) for l in range(ln)]
+            grp_mult_c   = [Signal(10,        name=f"gmult_c_l{l}") for l in range(ln)]
+            grp_wzp_c    = [Signal((6, True), name=f"gwzp_c_l{l}")  for l in range(ln)]
+            s_mem_gmult  = [Signal(10,        name=f"smem_gmult_l{l}",  reset_less=True) for l in range(ln)]
+            s_mem_gwzp   = [Signal((6, True), name=f"smem_gwzp_l{l}",   reset_less=True) for l in range(ln)]
+            s_mem1_gmult = [Signal(10,        name=f"smem1_gmult_l{l}", reset_less=True) for l in range(ln)]
+            s_mem1_gwzp  = [Signal((6, True), name=f"smem1_gwzp_l{l}",  reset_less=True) for l in range(ln)]
 
             ng_grp_cases = {}
             for ng_i in range(n_groups):
@@ -1027,14 +1041,16 @@ class WeightPingPongBuffer(LiteXModule):
             ]
             self.comb += Case(self.comp_ng, ng_grp_cases)
 
-            # Delay `(grp_mult, grp_wzp)` 2 cycles (`Cycle T -> T+1 -> T+2`) to align with
-            # `w_tile_bank` synchronous Block RAM read (`T -> T+1`) + `pe_s0` (`T+1 -> T+2`).
-            self.comb += [self.mem_gwzp[l].eq(s_mem_gwzp[l]) for l in range(ln)]
+            # Delay `(grp_mult, grp_wzp)` 3 cycles (`Cycle T -> T+1 -> T+2 -> T+3`) to align with
+            # `w_tile_bank` synchronous Block RAM read (`T -> T+1`), `w_step_r` (`T+1 -> T+2`), & `pe_s0` (`T+2 -> T+3`).
+            self.comb += [self.mem_gwzp[l].eq(s_mem1_gwzp[l]) for l in range(ln)]
             self.sync += [
-                *[s_mem_gmult[l].eq(grp_mult_c[l])     for l in range(ln)],
-                *[s_mem_gwzp[l].eq(grp_wzp_c[l])       for l in range(ln)],
-                *[self.pe_s0_gmult[l].eq(s_mem_gmult[l]) for l in range(ln)],
-                *[self.pe_s0_gwzp[l].eq(s_mem_gwzp[l])   for l in range(ln)],
+                *[s_mem_gmult[l].eq(grp_mult_c[l])        for l in range(ln)],
+                *[s_mem_gwzp[l].eq(grp_wzp_c[l])          for l in range(ln)],
+                *[s_mem1_gmult[l].eq(s_mem_gmult[l])      for l in range(ln)],
+                *[s_mem1_gwzp[l].eq(s_mem_gwzp[l])        for l in range(ln)],
+                *[self.pe_s0_gmult[l].eq(s_mem1_gmult[l]) for l in range(ln)],
+                *[self.pe_s0_gwzp[l].eq(s_mem1_gwzp[l])   for l in range(ln)],
             ]
 
             grp_hdr_beat_cases = {}

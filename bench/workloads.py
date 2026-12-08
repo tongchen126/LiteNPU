@@ -1033,12 +1033,19 @@ def _build_a4_strided_pair(
 
     legacy_layers: list[LayerDesc] = []
     for d in ldescs:
-        nf = d.flags & ~(int(LayerFlags.STRIDED_IN) | int(LayerFlags.STRIDED_OUT))
+        nf = d.flags & ~(
+            int(LayerFlags.STRIDED_IN)
+            | int(LayerFlags.STRIDED_OUT)
+            | int(LayerFlags.PAD64_IN)
+            | int(LayerFlags.PAD64_OUT)
+            | int(LayerFlags.TILE_BLOCKED_IN)
+            | int(LayerFlags.TILE_BLOCKED_OUT)
+        )
         in2_off = d.in2_arena_off
         if int(d.in_c) != int(d.k_padded):
             nf |= int(LayerFlags.IM2COL_NEEDED)
             in2_off = scr_off
-        legacy_layers.append(replace(d, flags=nf, in2_arena_off=in2_off))
+        legacy_layers.append(replace(d, flags=nf, in2_arena_off=in2_off, reserved0=(int(d.reserved0) & ~1)))
 
     legacy_pkg = assemble_custom_pkg(
         layers            = legacy_layers,

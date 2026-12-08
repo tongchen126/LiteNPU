@@ -212,9 +212,14 @@ class TileTransposeUnit(LiteXModule):
         eff_m_lat     = Signal(effm_bits)
         eff_n_lat     = Signal(effn_bits)
         eff_k_lat     = Signal(effk_bits)
-        k_base_lat    = Signal(32)
-        bmm_base_prod = Signal(32, reset_less=True)
-        bmm_rd_base_r = Signal(32, reset_less=True)
+        k_base_lat     = Signal(32)
+        in2_base_lat   = Signal(32, reset_less=True)
+        in2_stride_lat = Signal(32, reset_less=True)
+        bmm_prod_lo    = Signal(32, reset_less=True)
+        bmm_prod_hl    = Signal(16, reset_less=True)
+        bmm_prod_lh    = Signal(16, reset_less=True)
+        bmm_base_prod  = Signal(32, reset_less=True)
+        bmm_rd_base_r  = Signal(32, reset_less=True)
         clr_idx       = Signal(dim_bits)
         rd_row_cnt    = Signal(dim_bits)
         rd_word_cnt   = Signal(max(1, bits_for(max(1, tn_words, tk_words) - 1)))
@@ -361,15 +366,17 @@ class TileTransposeUnit(LiteXModule):
 
         fsm.act("IDLE",
             If(self.bmm_start,
-                NextValue(is_bmm_mode,  1),
-                NextValue(mod_flag_lat, self.modifier_flag),
-                NextValue(w_is_u8_lat,  self.w_is_u8),
-                NextValue(zb_s8_lat,    zb_s8_b),
-                NextValue(tr_fill_lat,  tr_fill_b),
-                NextValue(eff_n_lat,    start_effn),
-                NextValue(eff_k_lat,    cur_eff_k),
-                NextValue(k_base_lat,   k_base_off),
-                NextValue(clr_idx,      0),
+                NextValue(is_bmm_mode,    1),
+                NextValue(mod_flag_lat,   self.modifier_flag),
+                NextValue(w_is_u8_lat,    self.w_is_u8),
+                NextValue(zb_s8_lat,      zb_s8_b),
+                NextValue(tr_fill_lat,    tr_fill_b),
+                NextValue(eff_n_lat,      start_effn),
+                NextValue(eff_k_lat,      cur_eff_k),
+                NextValue(k_base_lat,     k_base_off),
+                NextValue(in2_base_lat,   self.in2_base),
+                NextValue(in2_stride_lat, self.in2_stride),
+                NextValue(clr_idx,        0),
                 NextState("CLEAR_MAT"),
             ).Elif(self.tr_start & (1 if tr_supported else 0),
                 NextValue(is_bmm_mode,  0),
@@ -388,7 +395,10 @@ class TileTransposeUnit(LiteXModule):
 
         fsm.act("CLEAR_MAT",
             mat_clr_en.eq(1),
-            NextValue(bmm_base_prod, k_base_lat * self.in2_stride),
+            NextValue(bmm_prod_lo,   k_base_lat[0:16] * in2_stride_lat[0:16]),
+            NextValue(bmm_prod_hl,   (k_base_lat[0:16] * in2_stride_lat[16:32])[0:16]),
+            NextValue(bmm_prod_lh,   (k_base_lat[16:32] * in2_stride_lat[0:16])[0:16]),
+            NextValue(bmm_base_prod, bmm_prod_lo + Cat(Constant(0, 16), (bmm_prod_hl + bmm_prod_lh)[0:16])),
             If(self.dma_err,
                 NextState("IDLE"),
             ).Elif(clr_idx == (dim - 1),
@@ -397,8 +407,8 @@ class TileTransposeUnit(LiteXModule):
                         bmm_rd_base_r,
                         Mux(
                             mod_flag_lat,
-                            self.in2_base + k_base_lat,
-                            self.in2_base + bmm_base_prod,
+                            in2_base_lat + k_base_lat,
+                            in2_base_lat + bmm_base_prod,
                         ),
                     ),
                     If(eff_k_lat == 0,

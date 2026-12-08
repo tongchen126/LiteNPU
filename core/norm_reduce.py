@@ -264,6 +264,9 @@ class NormReduceEngine(LiteXModule):
 
         # Dedicated Pipeline Registers Separating BRAM Reads & Wide DSP Multipliers ----------------
         sm_diff_reg   = Signal(8,            reset_less=True)
+        sm_mult_lat   = Signal(32,           reset_less=True)
+        sm_p_lo_reg   = Signal(24,           reset_less=True)
+        sm_p_hi_reg   = Signal(24,           reset_less=True)
         sm_prod_reg   = Signal(48,           reset_less=True)
         sm_lut_idx_r  = Signal(10,           reset_less=True)
         sm_w_reg      = Signal(17,           reset_less=True)
@@ -275,9 +278,10 @@ class NormReduceEngine(LiteXModule):
         emit_diff_reg = Signal((20, True),   reset_less=True)
         prod_norm_reg = Signal((52, True),   reset_less=True)
         norm_q16_reg  = Signal((32, True),   reset_less=True)
-        gamma_lat_reg = Signal((32, True),   reset_less=True)
-        beta_lat_reg  = Signal((32, True),   reset_less=True)
-        prod_aff_reg  = Signal((64, True),   reset_less=True)
+        gamma_lat_reg    = Signal((32, True),   reset_less=True)
+        beta_lat_reg     = Signal((32, True),   reset_less=True)
+        prod_aff_reg     = Signal((64, True),   reset_less=True)
+        norm_clamped_reg = Signal(8,            reset_less=True)
 
         # Shared 64-bit Unsigned Restoring Divider & 50-bit Binary `isqrt` Registers.
         div_rem      = Signal(64, reset_less=True)
@@ -396,10 +400,14 @@ class NormReduceEngine(LiteXModule):
         sm_lut_idx_c = Signal(10)
         sm_w_u17_c   = Signal(17)
 
+        sm_p_lo_c = Signal(24)
+        sm_p_hi_c = Signal(24)
         self.comb += [
             sm_diff_s16.eq(r_max_s16 - mem_dec_s16),
             sm_diff_u8.eq(Mux(sm_diff_s16 <= 0, Constant(0, 8), sm_diff_s16[0:8])),
             sm_mult_u32.eq(Mux(sm_exp_mult[31] | (sm_exp_rsh > 62), Constant(0, 32), sm_exp_mult)),
+            sm_p_lo_c.eq(sm_diff_reg * sm_mult_lat[0:16]),
+            sm_p_hi_c.eq(sm_diff_reg * sm_mult_lat[16:32]),
         ]
 
         sm_rsh_in_rng = Signal()
@@ -673,7 +681,8 @@ class NormReduceEngine(LiteXModule):
                 If(col_idx == (row_b_lat - 1),
                     NextValue(col_idx, 0),
                     If(is_sm_lat,
-                        NextValue(sum_w_u32, 0),
+                        NextValue(sum_w_u32,   0),
+                        NextValue(sm_mult_lat, sm_mult_u32),
                         NextState("SM_P2_RD"),
                     ).Elif(is_ln_lat,
                         NextState("LN_MEAN_PREP"),
@@ -726,7 +735,17 @@ class NormReduceEngine(LiteXModule):
             If(self.dma_err,
                 NextState("IDLE"),
             ).Else(
-                NextValue(sm_prod_reg, sm_diff_reg * sm_mult_u32),
+                NextValue(sm_p_lo_reg, sm_p_lo_c),
+                NextValue(sm_p_hi_reg, sm_p_hi_c),
+                NextState("SM_P2_MUL_ADD"),
+            ),
+        )
+
+        fsm.act("SM_P2_MUL_ADD",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Else(
+                NextValue(sm_prod_reg, sm_p_lo_reg + Cat(Constant(0, 16), sm_p_hi_reg)),
                 NextState("SM_P2_SHIFT"),
             ),
         )
@@ -1005,6 +1024,16 @@ class NormReduceEngine(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 NextValue(scaled_pre_reg, scaled_pre_s32),
+                NextState("NORM_EMIT_CLAMP"),
+            ),
+        )
+
+        fsm.act("NORM_EMIT_CLAMP",
+            If(self.dma_err,
+                NextValue(wr_valid_reg, 0),
+                NextState("IDLE"),
+            ).Else(
+                NextValue(norm_clamped_reg, norm_clamped_b8),
                 NextState("NORM_EMIT_PACK"),
             ),
         )
@@ -1014,7 +1043,7 @@ class NormReduceEngine(LiteXModule):
                 NextValue(wr_valid_reg, 0),
                 NextState("IDLE"),
             ).Else(
-                *_advance_pack_stmts(norm_clamped_b8, "NORM_EMIT_WAIT"),
+                *_advance_pack_stmts(norm_clamped_reg, "NORM_EMIT_WAIT"),
             ),
         )
 
@@ -1055,7 +1084,18 @@ class NormReduceEngine(LiteXModule):
                 NextValue(wr_valid_reg, 0),
                 NextState("IDLE"),
             ).Else(
-                NextValue(sm_prod_reg, sm_diff_reg * sm_mult_u32),
+                NextValue(sm_p_lo_reg, sm_p_lo_c),
+                NextValue(sm_p_hi_reg, sm_p_hi_c),
+                NextState("SM_EMIT_MUL_ADD"),
+            ),
+        )
+
+        fsm.act("SM_EMIT_MUL_ADD",
+            If(self.dma_err,
+                NextValue(wr_valid_reg, 0),
+                NextState("IDLE"),
+            ).Else(
+                NextValue(sm_prod_reg, sm_p_lo_reg + Cat(Constant(0, 16), sm_p_hi_reg)),
                 NextState("SM_EMIT_SHIFT"),
             ),
         )

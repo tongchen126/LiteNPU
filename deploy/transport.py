@@ -56,6 +56,7 @@ SFL_CMD_LOAD    = 0x01
 SFL_CMD_JUMP    = 0x02
 SFL_ACK_SUCCESS = b"K"
 SFL_ACK_CRCERR  = b"C"
+SFL_ACK_ERROR   = b"E"
 
 CRC16_TABLE = [
     0x0000, 0x1021, 0x2042, 0x3063, 0x4084, 0x50A5, 0x60C6, 0x70E7,
@@ -505,7 +506,7 @@ def upload_segments_and_boot_sfl(
             ack = ser.read(1)
             if ack == SFL_ACK_SUCCESS:
                 return
-            if ack == SFL_ACK_CRCERR:
+            if ack in (SFL_ACK_CRCERR, SFL_ACK_ERROR):
                 continue
             raise RuntimeError(
                 f"SFL frame cmd=0x{cmd:02x} failed on attempt {attempt + 1}: reply={ack!r}"
@@ -981,7 +982,6 @@ def main(argv: list[str] | None = None) -> int:
             print("Sent REBOOT frame.")
         elif args.subcmd == "xadc":
             print(json.dumps(read_xadc_telemetry(client, args.dir), indent=2))
-            print("Sent LXSL REBOOT frame.")
     finally:
         ser.close()
     return 0
