@@ -420,7 +420,9 @@ static void sched_log_layers_prof(const litexnn_scheduler_t *sched)
             const char *mode_str =
                 (ly->op_type == (uint8_t)LITEXNN_OP_FLATTEN_RESHAPE &&
                  (ly->flags & LITEXNN_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
-                 ly->in_arena_off == ly->out_arena_off)
+                 ly->in_arena_off == ly->out_arena_off &&
+                 ((ly->out_dtype & LITEXNN_LAYER_SPACE_IN_ONCHIP) != 0u) ==
+                 ((ly->out_dtype & LITEXNN_LAYER_SPACE_OUT_ONCHIP) != 0u))
                 ? "ALIAS"
                 : "CPU";
             sched_log_printf(

@@ -11,20 +11,28 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect import stream
 
+from litexnn.common import PHYS_ADDR_BITS
+
 
 # Stream Layouts -----------------------------------------------------------------------------------
 
-DMA_CMD_LAYOUT = [
-    ("base",       32),
-    ("row_bytes",  32),
-    ("num_rows",   16),
-    ("row_stride", 32),
-]
+def make_dma_cmd_layout(phys_addr_bits: int = PHYS_ADDR_BITS) -> list[tuple[str, int]]:
+    """Return a `TensorDMA` 2D command layout parameterized by `phys_addr_bits`."""
+    return [
+        ("base",       int(phys_addr_bits)),
+        ("row_bytes",  32),
+        ("num_rows",   16),
+        ("row_stride", 32),
+        ("onchip",     1),
+    ]
+
+
+DMA_CMD_LAYOUT = make_dma_cmd_layout(PHYS_ADDR_BITS)
 
 
 # Reusable 2D DMA Command & Stream Mux Helpers -----------------------------------------------------
 
-def drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, row_stride) -> list:
+def drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, row_stride, onchip=0) -> list:
     """Return Migen statements asserting `cmd.valid` with a 2D strided `TensorDMA` descriptor."""
     return [
         cmd.valid.eq(1),
@@ -32,12 +40,13 @@ def drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, row_stride) -> list:
         cmd.row_bytes.eq(row_bytes),
         cmd.num_rows.eq(num_rows),
         cmd.row_stride.eq(row_stride),
+        cmd.onchip.eq(onchip),
     ]
 
 
-def drive_dma_cmd_1d(cmd, base, length_bytes) -> list:
+def drive_dma_cmd_1d(cmd, base, length_bytes, onchip=0) -> list:
     """Return Migen statements asserting `cmd.valid` for a contiguous 1-row `TensorDMA` burst."""
-    return drive_dma_cmd_2d(cmd, base, length_bytes, 1, length_bytes)
+    return drive_dma_cmd_2d(cmd, base, length_bytes, 1, length_bytes, onchip=onchip)
 
 
 def act_issue_dma_cmd(
@@ -47,6 +56,7 @@ def act_issue_dma_cmd(
     row_bytes,
     num_rows       = 1,
     row_stride     = None,
+    onchip         = 0,
     dma_err        = None,
     err_state: str = "IDLE",
     on_ready       = (),
@@ -60,7 +70,7 @@ def act_issue_dma_cmd(
     """
     stride = row_bytes if row_stride is None else row_stride
     stmts  = [
-        *drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, stride),
+        *drive_dma_cmd_2d(cmd, base, row_bytes, num_rows, stride, onchip=onchip),
         *extra_stmts,
     ]
     if dma_err is not None:
@@ -86,6 +96,7 @@ def mux_dma_cmd_2to1(dst_cmd, sel_a, cmd_a, cmd_b) -> list:
         dst_cmd.row_bytes.eq(Mux(sel_a, cmd_a.row_bytes, cmd_b.row_bytes)),
         dst_cmd.num_rows.eq(Mux(sel_a, cmd_a.num_rows, cmd_b.num_rows)),
         dst_cmd.row_stride.eq(Mux(sel_a, cmd_a.row_stride, cmd_b.row_stride)),
+        dst_cmd.onchip.eq(Mux(sel_a, cmd_a.onchip, cmd_b.onchip)),
         cmd_a.ready.eq(sel_a & dst_cmd.ready),
         cmd_b.ready.eq(~sel_a & dst_cmd.ready),
     ]
@@ -102,6 +113,7 @@ def mux_dma_cmd_3to1(dst_cmd, sel_a, cmd_a, sel_b, cmd_b, cmd_c) -> list:
             dst_cmd.row_bytes.eq(cmd_a.row_bytes),
             dst_cmd.num_rows.eq(cmd_a.num_rows),
             dst_cmd.row_stride.eq(cmd_a.row_stride),
+            dst_cmd.onchip.eq(cmd_a.onchip),
         ).Elif(sel_b,
             dst_cmd.valid.eq(cmd_b.valid),
             dst_cmd.first.eq(cmd_b.first),
@@ -110,6 +122,7 @@ def mux_dma_cmd_3to1(dst_cmd, sel_a, cmd_a, sel_b, cmd_b, cmd_c) -> list:
             dst_cmd.row_bytes.eq(cmd_b.row_bytes),
             dst_cmd.num_rows.eq(cmd_b.num_rows),
             dst_cmd.row_stride.eq(cmd_b.row_stride),
+            dst_cmd.onchip.eq(cmd_b.onchip),
         ).Else(
             dst_cmd.valid.eq(cmd_c.valid),
             dst_cmd.first.eq(cmd_c.first),
@@ -118,6 +131,7 @@ def mux_dma_cmd_3to1(dst_cmd, sel_a, cmd_a, sel_b, cmd_b, cmd_c) -> list:
             dst_cmd.row_bytes.eq(cmd_c.row_bytes),
             dst_cmd.num_rows.eq(cmd_c.num_rows),
             dst_cmd.row_stride.eq(cmd_c.row_stride),
+            dst_cmd.onchip.eq(cmd_c.onchip),
         ),
         cmd_a.ready.eq(sel_a & dst_cmd.ready),
         cmd_b.ready.eq(~sel_a & sel_b & dst_cmd.ready),
@@ -155,7 +169,12 @@ class DMAStreamMux(LiteXModule):
         both combinational loops and merged-FSM `always @(*)` delta-cycle re-triggering in `xsim`.
       - When `n_clients == 1` (e.g. `CORE_BASE`), degenerates to direct wire connections (`0` LUTs).
     """
-    def __init__(self, dma_bus_width: int = 128, n_clients: int = 2):
+    def __init__(
+        self,
+        dma_bus_width:  int = 128,
+        n_clients:      int = 2,
+        phys_addr_bits: int = PHYS_ADDR_BITS,
+    ):
         if dma_bus_width not in (32, 64, 128, 256):
             raise ValueError(f"dma_bus_width ({dma_bus_width}) must be 32, 64, 128, or 256.")
         if n_clients < 1:
@@ -164,6 +183,7 @@ class DMAStreamMux(LiteXModule):
         self.dma_bus_width = dma_bus_width
         self.n_clients     = n_clients
         sel_bits           = max(1, bits_for(max(1, n_clients - 1)))
+        cmd_layout         = make_dma_cmd_layout(phys_addr_bits)
 
         # Registered client selector (`sel` reflects active latched client index in `[0..n_clients-1]`).
         self.sel_we   = Signal()
@@ -172,22 +192,22 @@ class DMAStreamMux(LiteXModule):
 
         # Client-facing DMA stream endpoints (`0 .. n_clients - 1`).
         self.client_rd_cmds  = [
-            stream.Endpoint(DMA_CMD_LAYOUT, name=f"c{i}_rd_cmd") for i in range(n_clients)
+            stream.Endpoint(cmd_layout, name=f"c{i}_rd_cmd") for i in range(n_clients)
         ]
         self.client_rd_datas = [
             stream.Endpoint([("data", dma_bus_width)], name=f"c{i}_rd_data") for i in range(n_clients)
         ]
         self.client_wr_cmds  = [
-            stream.Endpoint(DMA_CMD_LAYOUT, name=f"c{i}_wr_cmd") for i in range(n_clients)
+            stream.Endpoint(cmd_layout, name=f"c{i}_wr_cmd") for i in range(n_clients)
         ]
         self.client_wr_datas = [
             stream.Endpoint([("data", dma_bus_width)], name=f"c{i}_wr_data") for i in range(n_clients)
         ]
 
         # External TensorDMA-facing stream endpoints.
-        self.rd_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.rd_cmd  = stream.Endpoint(cmd_layout)
         self.rd_data = stream.Endpoint([("data", dma_bus_width)])
-        self.wr_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.wr_cmd  = stream.Endpoint(cmd_layout)
         self.wr_data = stream.Endpoint([("data", dma_bus_width)])
 
         # # #
@@ -238,6 +258,7 @@ class DMAStreamMux(LiteXModule):
                     self.rd_cmd.row_bytes.eq(c_rc.row_bytes),
                     self.rd_cmd.num_rows.eq(c_rc.num_rows),
                     self.rd_cmd.row_stride.eq(c_rc.row_stride),
+                    self.rd_cmd.onchip.eq(c_rc.onchip),
                 ]
                 rd_rdy_cases[idx] = [
                     self.rd_data.ready.eq(c_rd.ready),
@@ -250,6 +271,7 @@ class DMAStreamMux(LiteXModule):
                     self.wr_cmd.row_bytes.eq(c_wc.row_bytes),
                     self.wr_cmd.num_rows.eq(c_wc.num_rows),
                     self.wr_cmd.row_stride.eq(c_wc.row_stride),
+                    self.wr_cmd.onchip.eq(c_wc.onchip),
                 ]
                 wr_data_cases[idx] = [
                     self.wr_data.valid.eq(c_wd.valid),
@@ -266,6 +288,7 @@ class DMAStreamMux(LiteXModule):
                 self.rd_cmd.row_bytes.eq(0),
                 self.rd_cmd.num_rows.eq(0),
                 self.rd_cmd.row_stride.eq(0),
+                self.rd_cmd.onchip.eq(0),
             ]
             rd_rdy_cases["default"] = [
                 self.rd_data.ready.eq(0),
@@ -278,6 +301,7 @@ class DMAStreamMux(LiteXModule):
                 self.wr_cmd.row_bytes.eq(0),
                 self.wr_cmd.num_rows.eq(0),
                 self.wr_cmd.row_stride.eq(0),
+                self.wr_cmd.onchip.eq(0),
             ]
             wr_data_cases["default"] = [
                 self.wr_data.valid.eq(0),

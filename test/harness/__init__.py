@@ -52,7 +52,9 @@ from test.harness.distributions import (
 from test.harness.models import (
     ModelSpec,
     OnnxQDQGraphBuilder,
+    build_parametric_causal_decoder_onnx,
     build_parametric_deconv_onnx,
+    build_parametric_embedding_gather_onnx,
     build_parametric_gemm_onnx,
     build_parametric_pointwise_dma_onnx,
     build_parametric_resnet_onnx,
@@ -122,6 +124,8 @@ __all__ = [
     "load_mnist_samples",
     "quantize_fp32_onnx_static",
     "build_parametric_gemm_onnx",
+    "build_parametric_embedding_gather_onnx",
+    "build_parametric_causal_decoder_onnx",
     "build_parametric_pointwise_dma_onnx",
     "build_parametric_spatial2d_onnx",
     "build_parametric_deconv_onnx",

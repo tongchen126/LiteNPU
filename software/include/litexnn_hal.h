@@ -175,46 +175,48 @@ static inline void *litexnn_memset(void *dst, int val, size_t n)
 #define LITEXNN_ERR_JOB_NOT_FOUND     (-17)
 #define LITEXNN_ERR_JOB_BUSY          (-18)
 
-/* Tile Engine CSR bit definitions (matches doc/ONNX-LiteX-FPGA-v2.md section 3.5) */
+/* Tile Engine CSR bit definitions */
 #define LITEXNN_CTRL_START           (1u << 0)
 #define LITEXNN_CTRL_SOFT_RESET      (1u << 1)
-#define LITEXNN_CTRL_IRQ_ENABLE      (1u << 2)
 
 #define LITEXNN_STATUS_BUSY          (1u << 0)
 #define LITEXNN_STATUS_DONE          (1u << 1)
 #define LITEXNN_STATUS_DMA_ERR       (1u << 2)
 #define LITEXNN_STATUS_CFG_ERR       (1u << 3)
+#define LITEXNN_STATUS_DMA_TIMEOUT   (1u << 4)
 
-/* Hardware Tile Descriptor Ring (`CommandRing`) CSR bits & sizing */
+/* Hardware Tile Descriptor Ring (`CommandRing v2`) CSR bits & sizing */
 #define LITEXNN_HW_DESC_BYTES            64u
 #define LITEXNN_HW_DESC_WORDS            16u
 #define LITEXNN_CMD_RING_DEFAULT_CAP     2048u
 #define LITEXNN_BAKED_CACHE_SLOTS        4u
 #define LITEXNN_BAKED_MAX_SEGMENTS       16u
 
-#define LITEXNN_CMDQ_CTRL_START          (1u << 0)
-#define LITEXNN_CMDQ_CTRL_ABORT          (1u << 1)
+#define LITEXNN_CMDQ_CTRL_ABORT          (1u << 0)
 
 #define LITEXNN_CMDQ_STATUS_BUSY         (1u << 0)
-#define LITEXNN_CMDQ_STATUS_DONE         (1u << 1)
+#define LITEXNN_CMDQ_STATUS_IDLE         (1u << 1)
+#define LITEXNN_CMDQ_STATUS_DONE         LITEXNN_CMDQ_STATUS_IDLE
 #define LITEXNN_CMDQ_STATUS_ERR          (1u << 2)
 #define LITEXNN_CMDQ_STATUS_DMA_ERR      (1u << 3)
 #define LITEXNN_CMDQ_STATUS_CFG_ERR      (1u << 4)
+#define LITEXNN_CMDQ_STATUS_DMA_TIMEOUT  (1u << 5)
 #define LITEXNN_CMDQ_STATUS_DEPTH_SHIFT     8u
 #define LITEXNN_CMDQ_STATUS_DEPTH_MASK      0xFFu
 #define LITEXNN_CMDQ_STATUS_ONCHIP_KB_SHIFT 16u
 #define LITEXNN_CMDQ_STATUS_ONCHIP_KB_MASK  0xFFFFu
 
 /*
- * Architecture-safe virtual pointer encoding for On-Chip Block RAM Scratchpad offsets:
- *   - 32-bit RV32: `0x80000000 | sc_off` (disjoint from DDR `0x40000000..0x4FFFFFFF` & CSRs `0xF0000000+`).
+ * Architecture-safe C runtime virtual pointer tag for On-Chip Block RAM Scratchpad (`AddrSpaceID=7`):
+ *   - 32-bit RV32: `0xE0000000 | sc_off` (disjoint from DDR `0x40000000+` & CSRs `0xF0000000+`).
  *   - 64-bit Host: `0x4F4E434880000000ULL | sc_off` (disjoint from canonical user-space `0x00007f..` addresses).
+ * Never emitted into hardware DMA address words; translated to `(space_id = 7, pure offset32)` in `w15`.
  */
 #if UINTPTR_MAX > 0xFFFFFFFFUL
 #define LITEXNN_ONCHIP_VIRT_BASE ((uintptr_t)0x4F4E434880000000ULL)
 #define LITEXNN_ONCHIP_VIRT_MASK ((uintptr_t)0xFFFFFFFFF0000000ULL)
 #else
-#define LITEXNN_ONCHIP_VIRT_BASE ((uintptr_t)0x80000000UL)
+#define LITEXNN_ONCHIP_VIRT_BASE ((uintptr_t)0xE0000000UL)
 #define LITEXNN_ONCHIP_VIRT_MASK ((uintptr_t)0xF0000000UL)
 #endif
 
@@ -225,9 +227,9 @@ static inline int litexnn_is_onchip_ptr(const void *ptr)
     return (ptr != NULL) && ((((uintptr_t)ptr) & LITEXNN_ONCHIP_VIRT_MASK) == LITEXNN_ONCHIP_VIRT_BASE);
 }
 
-static inline void *litexnn_onchip_ptr_from_off(uint32_t arena_or_dma_off)
+static inline void *litexnn_onchip_ptr_from_off(uint32_t sc_off)
 {
-    return (void *)(LITEXNN_ONCHIP_VIRT_BASE | ((uintptr_t)arena_or_dma_off & LITEXNN_ONCHIP_PTR_OFF_MASK));
+    return (void *)(LITEXNN_ONCHIP_VIRT_BASE | ((uintptr_t)sc_off & LITEXNN_ONCHIP_PTR_OFF_MASK));
 }
 
 static inline uint32_t litexnn_onchip_off_from_ptr(const void *ptr)
@@ -243,10 +245,10 @@ static inline uint32_t litexnn_onchip_off_from_ptr(const void *ptr)
 #define LITEXNN_FLAG_MODIFIER        (1u << 30)
 #define LITEXNN_FLAG_SPATIAL_IM2COL  (1u << 31)
 
-#define LITEXNN_WINDOW_REUSE_LUT      (1u << 31)
 #define LITEXNN_QUANT_REUSE_EPI       (1u << 24)
 #define LITEXNN_QUANT_SP_CACHE_RESET  (1u << 25)
 #define LITEXNN_QUANT_TILE_BLOCKED_IN (1u << 26)
+#define LITEXNN_QUANT_REUSE_LUT       (1u << 27)
 
 /* `window_cfg[7:0]` auxiliary mode bits for `SPATIAL2D` ops */
 #define LITEXNN_SPATIAL_AUX_GLOBAL_POOL (1u << 0)
@@ -279,10 +281,14 @@ typedef enum {
 
 /* DMA_2D_OP sub-modes (`window_cfg[7:0]`, matches litexnn.common.DMAOpSubMode) */
 typedef enum {
-    LITEXNN_DMA_OP_COPY_2D    = 0,
-    LITEXNN_DMA_OP_FILL_CONST = 1,
-    LITEXNN_DMA_OP_RESIZE_NN  = 2
+    LITEXNN_DMA_OP_COPY_2D     = 0,
+    LITEXNN_DMA_OP_FILL_CONST  = 1,
+    LITEXNN_DMA_OP_RESIZE_NN   = 2,
+    LITEXNN_DMA_OP_GATHER_ROWS = 3
 } litexnn_dma_submode_t;
+
+/* `window_cfg[7:0]` auxiliary mode bits for `ROW_SOFTMAX` (`NormReduceEngine`) */
+#define LITEXNN_NORM_AUX_CAUSAL_ROW_INC (1u << 0)
 
 /* Synthesized Hardware Capability Descriptor read from CAPS0 / CAPS1 / DTYPE_MASK / FEATURE_MASK */
 typedef struct {
@@ -298,6 +304,16 @@ typedef struct {
     uint32_t feature_mask;
     uint32_t onchip_arena_bytes;
 } litexnn_hw_caps_t;
+
+/* Self-describing Hardware Memory & CommandRing v2 Topology read from TOPOLOGY_INFO / VRAM_BYTES */
+typedef struct {
+    uint8_t  mem_is_device_local; /* 1 = discrete PCIe VRAM, 0 = shared SoC DRAM */
+    uint8_t  phys_addr_bits;      /* Physical DMA address width (default 48) */
+    uint8_t  cmdq_fifo_depth;     /* On-chip BRAM descriptor prefetch FIFO depth */
+    uint8_t  max_ring_order;      /* Maximum supported log2(ring_size) (default 16 = 65536) */
+    uint32_t onchip_kb;           /* Synthesized On-Chip Scratchpad size in KiB */
+    uint64_t vram_bytes;          /* Synthesized 64-bit physical DRAM/VRAM capacity in bytes */
+} litexnn_hw_topology_t;
 
 /* Single Hardware Tile / Streaming Job Descriptor */
 typedef struct {
@@ -332,8 +348,10 @@ typedef struct {
     uint8_t       reuse_epi;       /* 1 = reuse resident EpilogueParamBuffer when `epi_base` matches */
     uint8_t       sp_cache_reset;  /* 1 = force Spatial2DUnit line-buffer invalidation on tile start */
     uint8_t       tile_blocked_in; /* 1 = input activation stored in `[M/TM, K/TK, TM, TK]` tile blocks */
+    uint8_t       reuse_lut;       /* 1 = reuse resident 256B LutTableBuffer (`quant_cfg[27]`) */
     uint32_t      tile_coord;     /* [31:16]=out_w, [15:0]=oh_start (`SPATIAL2D`) */
     uint32_t      in2_raw_u32;    /* Raw 32-bit `in2_base` override (`[31:16]=ow_start, [15:0]=c_blocks`) */
+    uint32_t      addr_space_cfg; /* Optional explicit `w15` `AddrSpaceID` word (0 = RAW; ONCHIP auto-set) */
 } litexnn_tile_desc_t;
 
 /*
@@ -351,19 +369,52 @@ typedef struct {
     uint32_t in_row_stride;  /* 20: Input 1 row byte stride */
     uint32_t out_row_stride; /* 24: Output row byte stride */
     uint32_t k_len;          /* 28: Reduction length K or streaming row_bytes */
-    uint32_t quant_cfg;      /* 32: [7:0]=out_zp, [15:8]=clamp_min, [23:16]=clamp_max */
+    uint32_t quant_cfg;      /* 32: [7:0]=out_zp, [15:8]=cmin, [23:16]=cmax, [27:24]=REUSE/SP/TB */
     uint32_t in2_base;       /* 36: Secondary input DMA byte offset or SPATIAL2D raw */
     uint32_t in2_stride;     /* 40: Secondary stride or 256B LUT DMA byte offset */
     uint32_t spatial_cfg;    /* 44: [31:16]=in_h/ch, [15:0]=in_w/num_rows */
-    uint32_t window_cfg;     /* 48: Kernel/stride/dilation/aux + bit31 REUSE_LUT */
+    uint32_t window_cfg;     /* 48: [31:28]=kh, [27:24]=kw, [23:20]=sh, [19:16]=sw, [15:8]=dh/dw, [7:0]=aux */
     uint32_t pad_zp_cfg;     /* 52: [31:24]=pad_t, [23:16]=pad_l, [15:8]=in2_zp, [7:0]=in_zp */
     uint32_t tile_coord;     /* 56: [31:16]=out_w, [15:0]=oh_start / eff_n */
-    uint32_t desc_meta;      /* 60: Metadata / SW emulation tag (ignored by RTL) */
+    union {
+        uint32_t addr_space_cfg; /* 60: `w15` 3-bit `AddrSpaceID`s, `irq_fence`, & `desc_opcode` */
+        uint32_t desc_meta;
+    };
 } litexnn_hw_tile_desc_t;
 
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(litexnn_hw_tile_desc_t) == 64, "litexnn_hw_tile_desc_t must be 64 bytes");
 #endif
+
+static inline void litexnn_hw_desc_init_set_base(
+    litexnn_hw_tile_desc_t *hwd,
+    uint8_t                 space_id,
+    uint64_t                base_addr64,
+    uint8_t                 irq_fence)
+{
+    litexnn_memset(hwd, 0, sizeof(*hwd));
+    hwd->in_base        = (uint32_t)(base_addr64 & 0xFFFFFFFFULL);
+    hwd->weight_base    = (uint32_t)((base_addr64 >> 32) & 0xFFFFFFFFULL);
+    hwd->addr_space_cfg = litexnn_pack_addr_space_cfg(
+        0u, 0u, 0u, 0u, 0u, 0u,
+        irq_fence,
+        space_id,
+        (uint8_t)LITEXNN_DESC_OP_SET_BASE
+    );
+}
+
+static inline void litexnn_hw_desc_init_nop_fence(
+    litexnn_hw_tile_desc_t *hwd,
+    uint8_t                 irq_fence)
+{
+    litexnn_memset(hwd, 0, sizeof(*hwd));
+    hwd->addr_space_cfg = litexnn_pack_addr_space_cfg(
+        0u, 0u, 0u, 0u, 0u, 0u,
+        irq_fence,
+        0u,
+        (uint8_t)LITEXNN_DESC_OP_NOP_FENCE
+    );
+}
 
 /* Cumulative HAL-level hardware & cache telemetry */
 typedef struct {
@@ -375,7 +426,14 @@ typedef struct {
 
 /* Core HAL interface implemented by both litexnn_hal_sw.c and litexnn_hal_litex.c */
 int      litexnn_hal_read_caps(litexnn_hw_caps_t *caps);
+int      litexnn_hal_read_topology(litexnn_hw_topology_t *topo_out);
+int      litexnn_hal_set_base_reg(uint8_t engine_id, uint8_t space_id, uint64_t base_addr);
+uint64_t litexnn_hal_get_base_reg(uint8_t engine_id, uint8_t space_id);
+uint32_t litexnn_hal_read_irq_status(uint8_t engine_id);
+void     litexnn_hal_clear_irq_status(uint8_t engine_id, uint32_t w1c_mask);
+void     litexnn_hal_set_irq_enable(uint8_t engine_id, uint32_t enable_mask);
 int      litexnn_hal_ptr_to_dma_addr(const void *ptr, uint32_t *dma_addr_out);
+int      litexnn_hal_ptr_to_dma_loc(const void *ptr, uint32_t *dma_off_out, uint8_t *space_id_out);
 void     litexnn_hal_get_desc_scratch(litexnn_hw_tile_desc_t **default_ring_out,
                                       uint32_t *ring_cap_out,
                                       litexnn_hw_tile_desc_t **bake_pools_out,
@@ -385,6 +443,17 @@ int      litexnn_hal_run_tile(uint8_t engine_id, const litexnn_tile_desc_t *desc
 uint32_t litexnn_hal_get_cmd_ring_depth(uint8_t engine_id);
 int      litexnn_hal_pack_hw_desc(uint8_t engine_id, const litexnn_tile_desc_t *desc,
                                   litexnn_hw_tile_desc_t *hw_desc_out);
+int      litexnn_hal_cmdq_reset(uint8_t engine_id);
+int      litexnn_hal_cmdq_configure_ring(uint8_t engine_id,
+                                         const litexnn_hw_tile_desc_t *ring_base,
+                                         uint8_t ring_order);
+int      litexnn_hal_submit_cmd_ring(uint8_t engine_id,
+                                     uint32_t new_wptr,
+                                     uint32_t target_fence_seq,
+                                     int wait_completion,
+                                     uint32_t *rptr_out,
+                                     uint32_t *completed_seq_out,
+                                     uint32_t *err_idx_out);
 int      litexnn_hal_submit_desc_batch_ex(uint8_t engine_id, const litexnn_hw_tile_desc_t *descs,
                                           uint32_t count, int flush_descs,
                                           uint32_t *completed_out, uint32_t *err_idx_out,
@@ -409,8 +478,10 @@ void      litexnn_hal_sched_set_status(uint32_t status_word);
 uint32_t  litexnn_hal_read_cycles32(void);
 
 /* Host Software Emulation configuration hooks (implemented in litexnn_hal_sw.c) */
-void litexnn_hal_sw_set_caps(const litexnn_hw_caps_t *caps);
-void litexnn_hal_sw_reset_default_caps(void);
+void     litexnn_hal_sw_set_caps(const litexnn_hw_caps_t *caps);
+void     litexnn_hal_sw_reset_default_caps(void);
+void     litexnn_hal_sw_set_base_reg(uint8_t engine_id, uint8_t space_id, uint64_t base_addr);
+uint64_t litexnn_hal_sw_get_base_reg(uint8_t engine_id, uint8_t space_id);
 
 /* Shared bit-exact 64-bit integer requantization helper */
 static inline int8_t litexnn_requantize_scalar(

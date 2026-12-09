@@ -149,6 +149,10 @@ class LayerIR:
     eps_q16:            int               = 1
     gamma_q16:          np.ndarray | None = None
     beta_q16:           np.ndarray | None = None
+    causal_mask:        bool              = False  # Lower-triangular causal Softmax (`NORM_AUX_CAUSAL_ROW_INC`).
+    causal_base:        int               = 1      # `c_valid_base` (`>= 1`) on row 0 of each head.
+    vocab_rows:         int               = 0      # Upper-bound vocabulary/row count for `OpType.GATHER`.
+    gather_indices_i32: np.ndarray | None = None   # Constant `int32` index array for `OpType.GATHER`.
 
     # Low-Bit `W4A8` (`INT4`/`UINT4`) & `GROUP_QUANT` parameters (`FEAT_LOWBIT`):
     group_size:         int               = 0     # 0 = per-tensor/per-channel; {16, 32, 64, 128} = group-wise along K.

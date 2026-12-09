@@ -4,17 +4,20 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Tier-3 peer streaming 2D DMA operator sub-engine (`COPY_2D`, `FILL_CONST`, `RESIZE_NN`)."""
+"""Tier-3 peer streaming 2D DMA operator sub-engine (`COPY_2D`, `FILL_CONST`, `RESIZE_NN`, `GATHER_ROWS`)."""
 
 from migen import *
 
 from litex.gen import *
 from litex.soc.interconnect import stream
 
-from litexnn.common import DMAOpSubMode
+from litexnn.common import DMAOpSubMode, PHYS_ADDR_BITS
+from litexnn.core.buffers import apply_small_sync_ram_style
 from litexnn.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
+    make_dma_cmd_layout,
+    mux_dma_cmd_2to1,
 )
 
 
@@ -43,6 +46,8 @@ class DMA2DOpEngine(LiteXModule):
         tile_m:          int = 16,
         tile_k:          int = 16,
         max_pixel_bytes: int | None = None,
+        phys_addr_width: int = PHYS_ADDR_BITS,
+        small_ram_style: str = "auto",
     ):
         if dma_bus_width not in (32, 64, 128, 256):
             raise ValueError(f"dma_bus_width ({dma_bus_width}) must be 32, 64, 128, or 256.")
@@ -64,10 +69,12 @@ class DMA2DOpEngine(LiteXModule):
         self.tile_k          = tile_k
         self.max_pixel_bytes = max_pixel_bytes
 
+        cmd_layout = make_dma_cmd_layout(phys_addr_width)
+
         # External / Mux-facing DMA stream & handshake ports.
-        self.rd_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.rd_cmd  = stream.Endpoint(cmd_layout)
         self.rd_data = stream.Endpoint([("data", dw)])
-        self.wr_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.wr_cmd  = stream.Endpoint(cmd_layout)
         self.wr_data = stream.Endpoint([("data", dw)])
         self.wr_done = Signal(reset=1)
         self.dma_err = Signal()
@@ -76,18 +83,24 @@ class DMA2DOpEngine(LiteXModule):
         self.start      = Signal()
         self.busy       = Signal()
         self.done_pulse = Signal()
+        self.err_pulse  = Signal()
         self.rd_stall   = Signal()
         self.wr_stall   = Signal()
         self.cfg_ok     = Signal()
 
         # Configuration inputs wired from `TileEngine` CSR storage.
-        self.in_base        = Signal(32)
-        self.out_base       = Signal(32)
+        self.in_base        = Signal(phys_addr_width)
+        self.idx_base       = Signal(phys_addr_width)
+        self.out_base       = Signal(phys_addr_width)
+        self.in_onchip      = Signal()
+        self.idx_onchip     = Signal()
+        self.out_onchip     = Signal()
         self.in_row_stride  = Signal(32)
         self.out_row_stride = Signal(32)
         self.row_bytes      = Signal(32)
         self.spatial_cfg    = Signal(32)
         self.window_cfg     = Signal(32)
+        self.vocab_rows     = Signal(32)
         self.fill_byte      = Signal(8)
         self.m_valid        = Signal(8)
 
@@ -100,29 +113,36 @@ class DMA2DOpEngine(LiteXModule):
         pix_mem_depth  = 2 * (1 << pix_half_bits)
         c_words_bits   = max(1, bits_for(pix_max_words))
 
-        pix_mem     = Memory(dw, pix_mem_depth, name="dma_rsz_pix_mem")
+        pix_mem     = apply_small_sync_ram_style(
+            Memory(dw, pix_mem_depth, name="dma_rsz_pix_mem"),
+            small_ram_style,
+        )
         pix_wr_port = pix_mem.get_port(write_capable=True, mode=READ_FIRST)
         pix_rd_port = pix_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
         self.specials += pix_mem, pix_wr_port, pix_rd_port
 
         # Combinational Configuration Validation (`cfg_ok`) ----------------------------------------
-        effm_bits    = max(1, bits_for(tile_m))
-        m_ok         = Signal()
-        eff_m        = Signal(effm_bits)
-        row_aligned  = Signal()
-        row_bytes_ok = Signal()
-        num_rows     = Signal(16)
-        rows_ok      = Signal()
-        submode      = Signal(8)
-        rsz_h        = Signal(16)
-        rsz_w        = Signal(16)
-        rsz_sh       = Signal(4)
-        rsz_sw       = Signal(4)
+        effm_bits       = max(1, bits_for(tile_m))
+        m_ok            = Signal()
+        eff_m           = Signal(effm_bits)
+        row_aligned     = Signal()
+        in_str_aligned  = Signal()
+        out_str_aligned = Signal()
+        row_bytes_ok    = Signal()
+        num_rows        = Signal(16)
+        rows_ok         = Signal()
+        submode         = Signal(8)
+        rsz_h           = Signal(16)
+        rsz_w           = Signal(16)
+        rsz_sh          = Signal(4)
+        rsz_sw          = Signal(4)
 
         self.comb += [
             m_ok.eq(self.m_valid <= tile_m),
             eff_m.eq(Mux(self.m_valid == 0, Constant(tile_m, effm_bits), self.m_valid[:effm_bits])),
             row_aligned.eq(1 if dma_shift == 0 else (self.row_bytes[0:dma_shift] == 0)),
+            in_str_aligned.eq(1 if dma_shift == 0 else (self.in_row_stride[0:dma_shift] == 0)),
+            out_str_aligned.eq(1 if dma_shift == 0 else (self.out_row_stride[0:dma_shift] == 0)),
             row_bytes_ok.eq((self.row_bytes != 0) & row_aligned),
             num_rows.eq(Mux(self.spatial_cfg[0:16] == 0, eff_m, self.spatial_cfg[0:16])),
             rows_ok.eq((num_rows != 0) & Mux(self.spatial_cfg[0:16] == 0, m_ok, Constant(1, 1))),
@@ -140,6 +160,11 @@ class DMA2DOpEngine(LiteXModule):
                     row_bytes_ok & (self.row_bytes <= max_pixel_bytes) &
                     (rsz_h != 0) & (rsz_w != 0) & (rsz_sh != 0) & (rsz_sw != 0)
                 ),
+            ).Elif(submode == int(DMAOpSubMode.GATHER_ROWS),
+                self.cfg_ok.eq(
+                    row_bytes_ok & rows_ok & in_str_aligned &
+                    ((num_rows == 1) | out_str_aligned)
+                ),
             ).Else(
                 self.cfg_ok.eq(0),
             ),
@@ -149,6 +174,7 @@ class DMA2DOpEngine(LiteXModule):
         busy_reg      = Signal()
         start_run     = Signal()
         ld_active_reg = Signal()
+        is_gather_reg = Signal()
         clr_ld_active = Signal()
         cp_done_pulse = Signal()
 
@@ -169,7 +195,8 @@ class DMA2DOpEngine(LiteXModule):
         ld_rsz_ih       = Signal(16)
         ld_rsz_rh       = Signal(4)
         ld_rsz_iw       = Signal(16)
-        ld_rsz_in_addr  = Signal(32, reset_less=True)
+        ld_rsz_in_addr  = Signal(phys_addr_width, reset_less=True)
+        ld_in_onchip    = Signal(reset_less=True)
         rsz_in_rbytes_r = Signal(32, reset_less=True)
 
         # Writer/Emitter-owned registers (`cp_fsm` exclusive `NextValue` ownership).
@@ -182,7 +209,8 @@ class DMA2DOpEngine(LiteXModule):
         cp_rsz_iw        = Signal(16)
         cp_rsz_rep       = Signal(4)
         cp_rsz_widx      = Signal(c_words_bits)
-        cp_rsz_out_addr  = Signal(32, reset_less=True)
+        cp_rsz_out_addr  = Signal(phys_addr_width, reset_less=True)
+        cp_out_onchip    = Signal(reset_less=True)
         rsz_w_sw_r       = Signal(20, reset_less=True)
         rsz_out_rbytes_r = Signal(32, reset_less=True)
         wr_word_reg      = Signal(dw, reset_less=True)
@@ -218,15 +246,20 @@ class DMA2DOpEngine(LiteXModule):
 
         # Synchronous Handshake Registers ----------------------------------------------------------
         self.sync += [
-            If(self.dma_err & busy_reg,
+            If((self.dma_err | self.err_pulse) & busy_reg,
                 busy_reg.eq(0),
                 ld_active_reg.eq(0),
+                is_gather_reg.eq(0),
                 copy_rd_ready.eq(0),
                 buf0_ready.eq(0),
                 buf1_ready.eq(0),
             ).Elif(start_run,
                 busy_reg.eq(1),
-                ld_active_reg.eq(submode != int(DMAOpSubMode.FILL_CONST)),
+                ld_active_reg.eq(
+                    (submode != int(DMAOpSubMode.FILL_CONST)) &
+                    (submode != int(DMAOpSubMode.GATHER_ROWS))
+                ),
+                is_gather_reg.eq(submode == int(DMAOpSubMode.GATHER_ROWS)),
                 copy_rd_ready.eq(0),
                 buf0_ready.eq(0),
                 buf1_ready.eq(0),
@@ -249,14 +282,20 @@ class DMA2DOpEngine(LiteXModule):
                 ),
                 If(cp_done_pulse,
                     busy_reg.eq(0),
+                    is_gather_reg.eq(0),
                 ),
             )
         ]
 
-        # Disjoint Read-Data Ready Signals (ORed in `self.comb`, never driven by both FSMs) --------
+        # Disjoint Read-Command & Read-Data Wiring (zero cross-FSM `ongoing()` dependencies) -------
+        ld_rd_cmd      = stream.Endpoint(cmd_layout, name="dma_ops_ld_rd_cmd")
+        cp_rd_cmd      = stream.Endpoint(cmd_layout, name="dma_ops_cp_rd_cmd")
         ld_rd_data_rdy = Signal()
         cp_rd_data_rdy = Signal()
-        self.comb += self.rd_data.ready.eq(ld_rd_data_rdy | cp_rd_data_rdy)
+        self.comb += [
+            *mux_dma_cmd_2to1(self.rd_cmd, is_gather_reg, cp_rd_cmd, ld_rd_cmd),
+            self.rd_data.ready.eq(ld_rd_data_rdy | cp_rd_data_rdy),
+        ]
 
         self.ld_fsm = ld_fsm = FSM(reset_state="IDLE")
         self.cp_fsm = cp_fsm = FSM(reset_state="IDLE")
@@ -282,6 +321,7 @@ class DMA2DOpEngine(LiteXModule):
                 NextValue(ld_rsz_rh,      0),
                 NextValue(ld_rsz_iw,      0),
                 NextValue(ld_rsz_in_addr, self.in_base),
+                NextValue(ld_in_onchip,   self.in_onchip),
                 If(submode == int(DMAOpSubMode.COPY_2D),
                     NextState("COPY_ISSUE_RD"),
                 ).Elif(submode == int(DMAOpSubMode.RESIZE_NN),
@@ -301,11 +341,12 @@ class DMA2DOpEngine(LiteXModule):
 
         ld_fsm.act("COPY_ISSUE_RD",
             *act_issue_dma_cmd(
-                self.rd_cmd,
-                base       = self.in_base,
+                ld_rd_cmd,
+                base       = ld_rsz_in_addr,
                 row_bytes  = self.row_bytes,
                 num_rows   = num_rows,
                 row_stride = self.in_row_stride,
+                onchip     = ld_in_onchip,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     set_copy_rd.eq(1),
@@ -317,9 +358,10 @@ class DMA2DOpEngine(LiteXModule):
 
         ld_fsm.act("RSZ_ISSUE_RD",
             *act_issue_dma_cmd(
-                self.rd_cmd,
+                ld_rd_cmd,
                 base      = ld_rsz_in_addr,
                 row_bytes = rsz_in_rbytes_r,
+                onchip    = ld_in_onchip,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(ld_rsz_iw, 0),
@@ -392,8 +434,61 @@ class DMA2DOpEngine(LiteXModule):
             rsz_row_pix_last.eq(cp_rsz_iw == (rsz_w - 1)),
         ]
 
+        # `GATHER_ROWS` (`cp_fsm`-owned) 0-BRAM streaming indirect row-gather registers & wires.
+        u32_per_beat    = dw // 32
+        idx_rem_bits    = max(1, bits_for(u32_per_beat))
+        submode_lat     = Signal(8, reset_less=True)
+        gath_idx_addr   = Signal(phys_addr_width, reset_less=True)
+        gath_in_base    = Signal(phys_addr_width, reset_less=True)
+        gath_src_addr   = Signal(phys_addr_width, reset_less=True)
+        gath_idx_onchip = Signal(reset_less=True)
+        gath_in_onchip  = Signal(reset_less=True)
+        gath_in_stride  = Signal(32, reset_less=True)
+        gath_out_stride = Signal(32, reset_less=True)
+        gath_row_bytes  = Signal(32, reset_less=True)
+        gath_vocab_rows = Signal(32, reset_less=True)
+        gath_rows_rem   = Signal(16, reset_less=True)
+        gath_idx_rem    = Signal(idx_rem_bits, reset_less=True)
+        gath_idx_ovf    = Signal()
+        gath_out_ovf    = Signal()
+        idx_beat_reg    = Signal(dw, reset_less=True)
+        gath_p_lo       = Signal(48, reset_less=True)
+        gath_p_hi       = Signal(48, reset_less=True)
+        gath_off64      = Signal(64, reset_less=True)
+
+        cur_idx_u32   = Signal(32)
+        idx_neg       = Signal()
+        idx_hi_oob    = Signal()
+        gath_hi48     = Signal(48)
+        gath_sum_ext  = Signal(phys_addr_width + 1)
+        gath_addr_ovf = Signal()
+        next_idx_ext  = Signal(phys_addr_width + 1)
+        next_out_ext  = Signal(phys_addr_width + 1)
+        out_str_pad   = (
+            Cat(gath_out_stride, Constant(0, phys_addr_width + 1 - 32))
+            if (phys_addr_width + 1) > 32 else gath_out_stride[:phys_addr_width + 1]
+        )
+        hi_off_ovf    = (
+            (gath_off64[phys_addr_width:64] != 0)
+            if phys_addr_width < 64 else Constant(0, 1)
+        )
+        self.comb += [
+            cur_idx_u32.eq(idx_beat_reg[0:32]),
+            idx_neg.eq(cur_idx_u32[31]),
+            idx_hi_oob.eq((gath_vocab_rows != 0) & (cur_idx_u32 >= gath_vocab_rows)),
+            gath_hi48.eq(gath_p_lo[16:48] + gath_p_hi),
+            gath_sum_ext.eq(
+                Cat(gath_in_base, Constant(0, 1)) +
+                Cat(gath_off64[0:phys_addr_width], Constant(0, 1))
+            ),
+            gath_addr_ovf.eq(hi_off_ovf | gath_sum_ext[phys_addr_width]),
+            next_idx_ext.eq(Cat(gath_idx_addr, Constant(0, 1)) + Constant(dma_bytes, phys_addr_width + 1)),
+            next_out_ext.eq(Cat(cp_rsz_out_addr, Constant(0, 1)) + out_str_pad),
+        ]
+
         cp_fsm.act("IDLE",
             If(start_run,
+                NextValue(submode_lat,     submode),
                 NextValue(cp_buf,          0),
                 NextValue(num_rows_lat,    num_rows),
                 NextValue(row_words_lat,   self.row_bytes[dma_shift:32]),
@@ -402,7 +497,18 @@ class DMA2DOpEngine(LiteXModule):
                 NextValue(cp_rsz_rh,       0),
                 NextValue(cp_rsz_iw,       0),
                 NextValue(cp_rsz_out_addr, self.out_base),
+                NextValue(cp_out_onchip,   self.out_onchip),
                 NextValue(rsz_w_sw_r,      rsz_w * rsz_sw),
+                NextValue(gath_idx_addr,   self.idx_base),
+                NextValue(gath_in_base,    self.in_base),
+                NextValue(gath_idx_onchip, self.idx_onchip),
+                NextValue(gath_in_onchip,  self.in_onchip),
+                NextValue(gath_in_stride,  self.in_row_stride),
+                NextValue(gath_out_stride, self.out_row_stride),
+                NextValue(gath_row_bytes,  self.row_bytes),
+                NextValue(gath_vocab_rows, self.vocab_rows),
+                NextValue(gath_idx_ovf,    0),
+                NextValue(gath_out_ovf,    0),
                 NextValue(wr_word_valid,   0),
                 NextValue(wr_word_last,    0),
                 NextState("CP_PREP"),
@@ -414,12 +520,16 @@ class DMA2DOpEngine(LiteXModule):
             NextValue(rsz_out_rbytes_r, rsz_w_sw_r * cp_rsz_pix_lat),
             If(self.dma_err,
                 NextState("IDLE"),
-            ).Elif(submode == int(DMAOpSubMode.COPY_2D),
+            ).Elif(submode_lat == int(DMAOpSubMode.COPY_2D),
                 NextState("COPY_WAIT_RDY"),
-            ).Elif(submode == int(DMAOpSubMode.FILL_CONST),
+            ).Elif(submode_lat == int(DMAOpSubMode.FILL_CONST),
                 NextState("FILL_ISSUE_WR"),
-            ).Elif(submode == int(DMAOpSubMode.RESIZE_NN),
+            ).Elif(submode_lat == int(DMAOpSubMode.RESIZE_NN),
                 NextState("RSZ_ISSUE_WR"),
+            ).Elif(submode_lat == int(DMAOpSubMode.GATHER_ROWS),
+                NextValue(gath_rows_rem, num_rows_lat),
+                NextValue(gath_idx_rem,  0),
+                NextState("GATH_NEXT_ROW"),
             ).Else(
                 NextState("IDLE"),
             ),
@@ -437,10 +547,11 @@ class DMA2DOpEngine(LiteXModule):
         cp_fsm.act("COPY_ISSUE_WR",
             *act_issue_dma_cmd(
                 self.wr_cmd,
-                base       = self.out_base,
+                base       = cp_rsz_out_addr,
                 row_bytes  = self.row_bytes,
                 num_rows   = num_rows,
                 row_stride = self.out_row_stride,
+                onchip     = cp_out_onchip,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     NextValue(wr_word_valid, 0),
@@ -476,10 +587,11 @@ class DMA2DOpEngine(LiteXModule):
         cp_fsm.act("FILL_ISSUE_WR",
             *act_issue_dma_cmd(
                 self.wr_cmd,
-                base       = self.out_base,
+                base       = cp_rsz_out_addr,
                 row_bytes  = self.row_bytes,
                 num_rows   = num_rows,
                 row_stride = self.out_row_stride,
+                onchip     = cp_out_onchip,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     NextValue(wr_word_valid, 0),
@@ -516,6 +628,7 @@ class DMA2DOpEngine(LiteXModule):
                 self.wr_cmd,
                 base      = cp_rsz_out_addr,
                 row_bytes = rsz_out_rbytes_r,
+                onchip    = cp_out_onchip,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(cp_rsz_iw,     0),
@@ -610,6 +723,147 @@ class DMA2DOpEngine(LiteXModule):
             ),
         )
 
+        # Submode 3: Streaming Indirect Row Gather (`GATHER_ROWS`, 0 BRAM, arbitrary `row_bytes`).
+        cp_fsm.act("GATH_NEXT_ROW",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(gath_rows_rem == 0,
+                NextState("WAIT_WR_DONE"),
+            ).Elif(gath_out_ovf,
+                self.err_pulse.eq(1),
+                NextState("IDLE"),
+            ).Elif(gath_idx_rem == 0,
+                If(gath_idx_ovf,
+                    self.err_pulse.eq(1),
+                    NextState("IDLE"),
+                ).Else(
+                    NextState("GATH_IDX_CMD"),
+                ),
+            ).Else(
+                NextState("GATH_MUL"),
+            ),
+        )
+
+        cp_fsm.act("GATH_IDX_CMD",
+            *act_issue_dma_cmd(
+                cp_rd_cmd,
+                base      = gath_idx_addr,
+                row_bytes = dma_bytes,
+                onchip    = gath_idx_onchip,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(gath_idx_addr, next_idx_ext[0:phys_addr_width]),
+                    NextValue(gath_idx_ovf,  next_idx_ext[phys_addr_width]),
+                    NextState("GATH_IDX_WAIT"),
+                ],
+            ),
+        )
+
+        cp_fsm.act("GATH_IDX_WAIT",
+            cp_rd_data_rdy.eq(1),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(self.rd_data.valid,
+                NextValue(idx_beat_reg, self.rd_data.data),
+                NextValue(gath_idx_rem, Constant(u32_per_beat, idx_rem_bits)),
+                NextState("GATH_MUL"),
+            ),
+        )
+
+        idx_shift_stmts = (
+            [NextValue(idx_beat_reg, Cat(idx_beat_reg[32:dw], Constant(0, 32)))]
+            if u32_per_beat > 1 else []
+        )
+        cp_fsm.act("GATH_MUL",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(idx_neg | idx_hi_oob,
+                self.err_pulse.eq(1),
+                NextState("IDLE"),
+            ).Else(
+                NextValue(gath_p_lo,    cur_idx_u32[0:16]  * gath_in_stride),
+                NextValue(gath_p_hi,    cur_idx_u32[16:31] * gath_in_stride),
+                NextValue(gath_idx_rem, gath_idx_rem - 1),
+                *idx_shift_stmts,
+                NextState("GATH_ACC"),
+            ),
+        )
+
+        cp_fsm.act("GATH_ACC",
+            NextValue(gath_off64, Cat(gath_p_lo[0:16], gath_hi48)),
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Else(
+                NextState("GATH_ADDR"),
+            ),
+        )
+
+        cp_fsm.act("GATH_ADDR",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Elif(gath_addr_ovf,
+                self.err_pulse.eq(1),
+                NextState("IDLE"),
+            ).Else(
+                NextValue(gath_src_addr, gath_sum_ext[0:phys_addr_width]),
+                NextState("GATH_ROW_RD_CMD"),
+            ),
+        )
+
+        cp_fsm.act("GATH_ROW_RD_CMD",
+            *act_issue_dma_cmd(
+                cp_rd_cmd,
+                base      = gath_src_addr,
+                row_bytes = gath_row_bytes,
+                onchip    = gath_in_onchip,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextState("GATH_ROW_WR_CMD"),
+                ],
+            ),
+        )
+
+        cp_fsm.act("GATH_ROW_WR_CMD",
+            *act_issue_dma_cmd(
+                self.wr_cmd,
+                base      = cp_rsz_out_addr,
+                row_bytes = gath_row_bytes,
+                onchip    = cp_out_onchip,
+                dma_err   = self.dma_err,
+                on_ready  = [
+                    NextValue(rem_beats,     row_words_lat),
+                    NextValue(wr_word_valid, 0),
+                    NextValue(wr_word_last,  0),
+                    NextState("GATH_ROW_STREAM"),
+                ],
+            ),
+        )
+
+        cp_fsm.act("GATH_ROW_STREAM",
+            cp_rd_data_rdy.eq((~wr_word_valid | self.wr_data.ready) & (rem_beats != 0)),
+            self.wr_data.valid.eq(wr_word_valid),
+            If(self.dma_err,
+                NextValue(wr_word_valid, 0),
+                NextState("IDLE"),
+            ).Else(
+                If(wr_word_valid & self.wr_data.ready,
+                    NextValue(wr_word_valid, 0),
+                    If(wr_word_last,
+                        NextValue(gath_rows_rem,   gath_rows_rem - 1),
+                        NextValue(cp_rsz_out_addr, next_out_ext[0:phys_addr_width]),
+                        NextValue(gath_out_ovf,    (gath_rows_rem > 1) & next_out_ext[phys_addr_width]),
+                        NextState("GATH_NEXT_ROW"),
+                    ),
+                ),
+                If((rem_beats != 0) & (~wr_word_valid | self.wr_data.ready) & self.rd_data.valid,
+                    NextValue(wr_word_reg,   self.rd_data.data),
+                    NextValue(wr_word_valid, 1),
+                    NextValue(wr_word_last,  rem_beats == 1),
+                    NextValue(rem_beats,     rem_beats - 1),
+                ),
+            ),
+        )
+
         # Wait until BOTH TensorDMA write FIFO has physically drained AND loader is idle.
         cp_fsm.act("WAIT_WR_DONE",
             If(self.dma_err,
@@ -623,7 +877,8 @@ class DMA2DOpEngine(LiteXModule):
         # Stall Telemetry Outputs (feed synchronous `perf_stall_reg` only) -------------------------
         rd_wait_states = (
             ld_fsm.ongoing("RSZ_LOAD_PIX") |
-            (cp_fsm.ongoing("COPY_RUN") & (rem_beats != 0))
+            cp_fsm.ongoing("GATH_IDX_WAIT") |
+            ((cp_fsm.ongoing("COPY_RUN") | cp_fsm.ongoing("GATH_ROW_STREAM")) & (rem_beats != 0))
         )
         self.comb += [
             self.rd_stall.eq(

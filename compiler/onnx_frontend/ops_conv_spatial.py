@@ -9,13 +9,14 @@
 import numpy as np
 import onnx
 
-from litexnn.common import ActType, DType, OpType
+from litexnn.common import ActType, DType, OpType, QuantScheme
 from litexnn.compiler.ir import LayerIR, TensorIR
 from litexnn.compiler.onnx_frontend.context import OnnxFrontendContext
 from litexnn.compiler.onnx_frontend.utils import (
     _compute_clamp_bounds_for_dtype,
     _dtype_from_np,
     _get_attr,
+    _np_dtype_for,
     _onnx_shape_to_nhwc,
     _scalar_zp,
     _seq_logical_to_nhwc,
@@ -667,9 +668,258 @@ def handle_concat_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         running_off += tb.shape_nhwc[nhwc_axis]
 
 
+def _extract_static_gather_table(
+    ctx: OnnxFrontendContext,
+    tbl_name: str,
+    axis_raw: int,
+    node_name: str,
+) -> tuple[np.ndarray, np.ndarray | None, float | None, int | None, DType | None, int]:
+    """Extract a 2D `[vocab_rows, emb_dim]` static embedding table (`fp64` + optional exact `int8/uint8` QDQ)."""
+    exact_q: np.ndarray | None = None
+    exact_sc: float | None     = None
+    exact_zp: int | None       = None
+    exact_dt: DType | None     = None
+
+    if tbl_name in ctx.consts and ctx.consts[tbl_name].dtype in (np.int8, np.uint8):
+        q_raw   = np.asarray(ctx.consts[tbl_name])
+        rk      = q_raw.ndim
+        nax     = axis_raw + rk if axis_raw < 0 else axis_raw
+        if rk == 2 and nax == 0:
+            exact_q = q_raw
+        elif rk == 3 and q_raw.shape[0] == 1 and nax == 1:
+            exact_q = q_raw[0]
+        else:
+            raise ValueError(f"Unsupported static Gather axis={axis_raw} on table shape {q_raw.shape} ('{node_name}').")
+        exact_dt = _dtype_from_np(exact_q.dtype)
+        return exact_q.astype(np.float64), exact_q, None, None, exact_dt, rk
+
+    if tbl_name in ctx.producer and ctx.producer[tbl_name].op_type == "DequantizeLinear":
+        dq_p = ctx.producer[tbl_name]
+        if dq_p.input[0] in ctx.consts and ctx.consts[dq_p.input[0]].dtype in (np.int8, np.uint8):
+            sc_a, zp_a, q_dt = ctx.get_qparams(
+                dq_p.input[1], dq_p.input[2] if len(dq_p.input) > 2 else None, dq_p.input[0]
+            )
+            if sc_a.size == 1 and zp_a.size == 1 and int(_get_attr(dq_p, "block_size", 0)) == 0:
+                q_raw = np.asarray(ctx.consts[dq_p.input[0]])
+                rk    = q_raw.ndim
+                nax   = axis_raw + rk if axis_raw < 0 else axis_raw
+                if rk == 2 and nax == 0:
+                    exact_q  = q_raw
+                    exact_sc = float(sc_a.reshape(-1)[0])
+                    exact_zp = _scalar_zp(zp_a, dq_p.name or tbl_name)
+                    exact_dt = q_dt
+                elif rk == 3 and q_raw.shape[0] == 1 and nax == 1:
+                    exact_q  = q_raw[0]
+                    exact_sc = float(sc_a.reshape(-1)[0])
+                    exact_zp = _scalar_zp(zp_a, dq_p.name or tbl_name)
+                    exact_dt = q_dt
+
+    fp_raw = ctx.eval_const_fp(tbl_name)
+    rk     = fp_raw.ndim
+    nax    = axis_raw + rk if axis_raw < 0 else axis_raw
+    if rk == 2 and nax == 0:
+        fp_2d = fp_raw
+    elif rk == 3 and fp_raw.shape[0] == 1 and nax == 1:
+        fp_2d = fp_raw[0]
+    else:
+        raise ValueError(f"Unsupported static Gather axis={axis_raw} on table shape {fp_raw.shape} ('{node_name}').")
+    return fp_2d, exact_q, exact_sc, exact_zp, exact_dt, rk
+
+
+def _handle_gather_rows_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> bool:
+    """Lower embedding/row-lookup `Gather` into `OpType.GATHER` (returns False for uniform `SLICE` cases)."""
+    tbl_name = node.input[0]
+    idx_name = node.input[1]
+    g_ax     = int(_get_attr(node, "axis", 0))
+    raw_out  = node.output[0]
+
+    # Case 1: Static weight / embedding table (`W_dq` or `W_q`).
+    if tbl_name not in ctx.alias_to_ir:
+        if not ctx.is_const_expr(tbl_name):
+            raise ValueError(f"Unresolved Gather table input '{tbl_name}' on '{node.name}'.")
+        ctx.consumed_nodes.add(id(node))
+        fp_2d, exact_q, exact_sc, exact_zp, exact_dt, tbl_rk = _extract_static_gather_table(
+            ctx, tbl_name, g_ax, node.name or "Gather"
+        )
+        vocab_rows, emb_dim = int(fp_2d.shape[0]), int(fp_2d.shape[1])
+
+        if idx_name not in ctx.alias_to_ir:
+            raise ValueError(f"Static-table Gather '{node.name}' expects dynamic indices in '{idx_name}'.")
+        t_idx = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[idx_name]])
+        if t_idx.dtype != DType.INT32:
+            raise ValueError(f"Gather '{node.name}' expects INT32/INT64 indices, got {t_idx.dtype.name}.")
+
+        idx_log  = tuple(t_idx.logical_shape or (t_idx.num_elements,))
+        out_log  = (*idx_log, emb_dim) if tbl_rk == 2 else (1, *idx_log, emb_dim)
+        out_nhwc = _seq_logical_to_nhwc(out_log)
+
+        out_cons = ctx.consumers.get(raw_out, [])
+        if any(c.op_type == "QuantizeLinear" for c in out_cons) or (
+            len(out_cons) == 1 and out_cons[0].op_type in ("Relu", "Clip")
+        ):
+            t_out, act_type, clip_fp, direct_nl = ctx.consume_output_qdq_and_activation(
+                raw_out, orig_nchw_hint=None, fallback_nhwc=out_nhwc, logical_shape_hint=out_log,
+            )
+            out_sc     = float(t_out.scale.reshape(-1)[0])
+            out_zp     = int(t_out.zero_point)
+            cmin, cmax = _compute_clamp_bounds_for_dtype(t_out.dtype, act_type, out_sc, out_zp, clip_fp)
+            if (
+                exact_q is not None and exact_sc is not None and exact_zp is not None and
+                exact_dt == t_out.dtype and act_type == ActType.NONE and clip_fp is None and
+                exact_zp == out_zp and np.isclose(exact_sc, out_sc)
+            ):
+                tbl_q_2d = np.ascontiguousarray(exact_q)
+            else:
+                tbl_q_2d = np.clip(
+                    np.rint(fp_2d / float(out_sc)) + int(out_zp), cmin, cmax
+                ).astype(_np_dtype_for(t_out.dtype))
+        elif exact_q is not None and exact_dt is not None:
+            direct_nl = None
+            dq_nodes  = [c for c in out_cons if c.op_type == "DequantizeLinear"]
+            for dqn in dq_nodes:
+                ctx.consumed_nodes.add(id(dqn))
+            if exact_sc is not None and exact_zp is not None:
+                out_sc, out_zp = exact_sc, exact_zp
+            elif dq_nodes:
+                sc_a, zp_a, _ = ctx.get_qparams(
+                    dq_nodes[0].input[1],
+                    dq_nodes[0].input[2] if len(dq_nodes[0].input) > 2 else None,
+                    raw_out,
+                )
+                out_sc = float(sc_a.reshape(-1)[0])
+                out_zp = _scalar_zp(zp_a, dq_nodes[0].name or raw_out)
+            else:
+                out_sc = 1.0
+                out_zp = 128 if exact_dt == DType.UINT8 else 0
+            dq_out = dq_nodes[0].output[0] if dq_nodes else raw_out
+            sch    = QuantScheme.PER_TENSOR_SYM if (exact_dt == DType.INT8 and out_zp == 0) else QuantScheme.PER_TENSOR_AFFINE
+            t_out  = TensorIR(
+                name          = raw_out,
+                shape_nhwc    = out_nhwc,
+                dtype         = exact_dt,
+                quant_scheme  = sch,
+                scale         = np.array(out_sc, dtype=np.float32),
+                zero_point    = out_zp,
+                logical_shape = out_log,
+                onnx_q_name   = raw_out,
+                onnx_dq_name  = dq_out,
+            )
+            ctx.tensors[raw_out]     = t_out
+            ctx.alias_to_ir[raw_out] = raw_out
+            for dqn in dq_nodes:
+                ctx.alias_to_ir[dqn.output[0]] = raw_out
+            tbl_q_2d = np.ascontiguousarray(exact_q)
+        else:
+            raise ValueError(f"Float static Gather '{node.name}' requires trailing QuantizeLinear.")
+
+        ctx.layers.append(LayerIR(
+            name            = node.name or f"gather_emb_{len(ctx.layers)}",
+            op_type         = OpType.GATHER,
+            inputs          = [t_idx.name],
+            output          = t_out.name,
+            in_dtype        = DType.INT32,
+            w_dtype         = t_out.dtype,
+            out_dtype       = t_out.dtype,
+            quant_scheme    = t_out.quant_scheme,
+            in_h            = t_idx.shape_nhwc[0],
+            in_w            = t_idx.shape_nhwc[1],
+            in_c            = t_idx.shape_nhwc[2],
+            out_h           = out_nhwc[0],
+            out_w           = out_nhwc[1],
+            out_c           = emb_dim,
+            in_zp           = 0,
+            out_zp          = int(t_out.zero_point),
+            weights_nhwc_i8 = np.ascontiguousarray(tbl_q_2d.view(np.int8)),
+            vocab_rows      = vocab_rows,
+            in1_scale       = 1.0,
+            out_scale       = float(t_out.scale.reshape(-1)[0]),
+        ))
+        ctx.emit_post_direct_lut_if_needed(t_out, direct_nl, None)
+        return True
+
+    # Case 2: Dynamic activation table in `ctx.alias_to_ir` with dynamic indices OR non-uniform constant indices.
+    t_tbl = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[tbl_name]])
+    if t_tbl.orig_nchw_shape is not None:
+        return False
+    in_log = tuple(t_tbl.logical_shape or t_tbl.shape_nhwc)
+    rk     = len(in_log)
+    nax_g  = g_ax + rk if g_ax < 0 else g_ax
+    is_row_axis = (rk == 2 and nax_g == 0) or (rk == 3 and int(in_log[0]) == 1 and nax_g == 1)
+
+    dyn_idx = idx_name in ctx.alias_to_ir
+    const_nonuniform: np.ndarray | None = None
+    if not dyn_idx:
+        if idx_name not in ctx.consts:
+            return False
+        idx_arr  = np.asarray(ctx.consts[idx_name], dtype=np.int64)
+        dim_g    = int(in_log[nax_g])
+        idx_flat = [int(v + dim_g if v < 0 else v) for v in idx_arr.reshape(-1)]
+        is_uniform = (
+            len(idx_flat) == 1 or
+            (
+                len(idx_flat) > 1 and
+                (idx_flat[1] - idx_flat[0]) > 0 and
+                all((idx_flat[i] - idx_flat[i - 1]) == (idx_flat[1] - idx_flat[0]) for i in range(1, len(idx_flat)))
+            )
+        )
+        if is_uniform:
+            return False
+        if not is_row_axis:
+            raise ValueError(f"Non-uniform Gather on non-row axis={g_ax} shape={in_log} is unsupported ('{node.name}').")
+        if any(v < 0 or v >= dim_g for v in idx_flat):
+            raise ValueError(f"Gather constant index out of bounds [0, {dim_g}) on '{node.name}'.")
+        const_nonuniform = np.asarray(idx_flat, dtype=np.int32)
+        idx_log          = tuple(int(d) for d in idx_arr.shape)
+    else:
+        if not is_row_axis:
+            raise ValueError(f"Dynamic-index Gather '{node.name}' only supports leading row axis (shape={in_log}, axis={g_ax}).")
+        t_idx = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[idx_name]])
+        if t_idx.dtype != DType.INT32:
+            raise ValueError(f"Gather '{node.name}' expects INT32/INT64 indices, got {t_idx.dtype.name}.")
+        idx_log = tuple(t_idx.logical_shape or (t_idx.num_elements,))
+
+    ctx.consumed_nodes.add(id(node))
+    vocab_rows = t_tbl.shape_nhwc[0] * t_tbl.shape_nhwc[1]
+    emb_dim    = t_tbl.shape_nhwc[2]
+    out_log    = (*idx_log, emb_dim) if rk == 2 else (1, *idx_log, emb_dim)
+    out_nhwc   = _seq_logical_to_nhwc(out_log) if out_log else (1, 1, emb_dim)
+
+    t_final, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
+        raw_out, t_tbl, out_nhwc, None, logical_shape_hint=out_log or (emb_dim,),
+    )
+    t_op_out, post_lut = ctx.split_rescaled_layout_output(t_tbl, t_final, act_type, clip_fp)
+    lname              = node.name or f"gather_{len(ctx.layers)}"
+    ctx.layers.append(LayerIR(
+        name               = lname,
+        op_type            = OpType.GATHER,
+        inputs             = [t_tbl.name, t_idx.name] if dyn_idx else [t_tbl.name],
+        output             = t_op_out.name,
+        in_dtype           = t_tbl.dtype,
+        in2_dtype          = DType.INT32,
+        out_dtype          = t_op_out.dtype,
+        quant_scheme       = t_op_out.quant_scheme,
+        in_h               = t_tbl.shape_nhwc[0],
+        in_w               = t_tbl.shape_nhwc[1],
+        in_c               = emb_dim,
+        out_h              = out_nhwc[0],
+        out_w              = out_nhwc[1],
+        out_c              = emb_dim,
+        in_zp              = int(t_tbl.zero_point),
+        out_zp             = int(t_op_out.zero_point),
+        vocab_rows         = vocab_rows,
+        gather_indices_i32 = const_nonuniform,
+        in1_scale          = float(t_tbl.scale.reshape(-1)[0]),
+        out_scale          = float(t_op_out.scale.reshape(-1)[0]),
+    ))
+    ctx.emit_trailing_rescale_lut(lname, t_op_out, post_lut)
+    return True
+
+
 def handle_slice_or_gather_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
-    """Lower `Slice` or uniform-index `Gather` into `OpType.SLICE`."""
+    """Lower `Slice` or `Gather` into `OpType.GATHER` (embedding / dynamic / non-uniform) or `OpType.SLICE`."""
     op = node.op_type
+    if op == "Gather" and _handle_gather_rows_node(ctx, node):
+        return
     ctx.consumed_nodes.add(id(node))
     t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
     in_h, in_w, in_c = t_in.shape_nhwc

@@ -192,6 +192,26 @@ class TestCommonABI(unittest.TestCase):
         max_ulp_diff = int(np.max(np.abs(y_hw.astype(np.int32) - y_ref.astype(np.int32))))
         self.assertLessEqual(max_ulp_diff, 1)
 
+    def test_hw_tile_desc_dataclass_replace_and_desc_meta_compat(self):
+        from dataclasses import fields, is_dataclass, replace
+        from litexnn.common import HWTileDesc, pack_addr_space_cfg
+
+        self.assertTrue(is_dataclass(HWTileDesc))
+        self.assertEqual(len(fields(HWTileDesc)), 16)
+        d0 = HWTileDesc(
+            flags=0x11, in_base=0x400, weight_base=0x800, epi_base=0x1000, out_base=0x2000,
+            in_row_stride=16, out_row_stride=16, k_len=16, quant_cfg=0x100,
+            addr_space_cfg=pack_addr_space_cfg(in_space=3, weight_space=1, epi_space=5, out_space=7),
+        )
+        d1 = replace(d0, quant_cfg=0x200, out_base=0x2400)
+        self.assertEqual(d1.quant_cfg, 0x200)
+        self.assertEqual(d1.out_base, 0x2400)
+        self.assertEqual(d1.addr_space_cfg, d0.addr_space_cfg)
+        self.assertEqual(d1.desc_meta, d0.addr_space_cfg)
+        self.assertEqual(HWTileDesc.unpack(d1.pack()), d1)
+        d2 = HWTileDesc(flags=0x22, desc_meta=0xABCD)
+        self.assertEqual(d2.addr_space_cfg, 0xABCD)
+
 
 if __name__ == "__main__":
     unittest.main()

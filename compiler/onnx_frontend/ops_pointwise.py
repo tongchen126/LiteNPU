@@ -11,11 +11,14 @@ import math
 import numpy as np
 import onnx
 
+from onnx import TensorProto
+
 from litexnn.common import ActType, DType, OpType, QuantScheme, quantize_multiplier
 from litexnn.compiler.ir import LayerIR, TensorIR
 from litexnn.compiler.onnx_frontend.context import OnnxFrontendContext
 from litexnn.compiler.onnx_frontend.ops_transformer import (
     emit_norm_layer,
+    emit_softmax_layer,
     try_match_decomposed_rmsnorm,
 )
 from litexnn.compiler.onnx_frontend.utils import (
@@ -548,9 +551,67 @@ def handle_nonlinear_or_clip_node(ctx: OnnxFrontendContext, node: onnx.NodeProto
         ))
 
 
+def _try_match_causal_mask_add_to_softmax(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> bool:
+    """Fold `Add(scores, causal_neg_inf_mask) -> Softmax(axis=-1)` into causal `OpType.SOFTMAX`."""
+    if node.op_type != "Add" or not (ctx.is_const_expr(node.input[0]) ^ ctx.is_const_expr(node.input[1])):
+        return False
+    lhs_const      = ctx.is_const_expr(node.input[0])
+    const_inp_name = node.input[0] if lhs_const else node.input[1]
+    dyn_name       = node.input[1] if lhs_const else node.input[0]
+    if dyn_name not in ctx.alias_to_ir:
+        return False
+
+    res = ctx.get_logical_consumers(node.output[0])
+    if res is None or len(res[0]) != 1 or res[0][0].op_type != "Softmax":
+        return False
+    sm_node, bridges = res[0][0], res[1]
+
+    t_scores = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[dyn_name]])
+    if t_scores.orig_nchw_shape is not None:
+        return False
+    in_log = tuple(t_scores.logical_shape or t_scores.shape_nhwc)
+    if len(in_log) < 2:
+        return False
+    s_q, s_kv = int(in_log[-2]), int(in_log[-1])
+    if s_q < 1 or s_kv < 1:
+        return False
+
+    c_arr = ctx.peek_const_fp(const_inp_name)
+    try:
+        mask_b = np.broadcast_to(c_arr, in_log)
+    except ValueError:
+        return False
+
+    mask_3d    = mask_b.reshape(-1, s_q, s_kv)
+    is_zero    = np.abs(mask_3d) <= 1e-5
+    is_neg_inf = mask_3d <= -10.0
+    if not np.all(is_zero | is_neg_inf) or not np.any(is_neg_inf):
+        return False
+
+    row0_z = is_zero[0, 0]
+    c_base = int(np.count_nonzero(row0_z))
+    if c_base < 1 or c_base > s_kv or not np.all(row0_z[:c_base]) or np.any(row0_z[c_base:]):
+        return False
+
+    for r in range(s_q):
+        rv = min(s_kv, c_base + r)
+        if not np.all(is_zero[:, r, :rv]) or not np.all(is_neg_inf[:, r, rv:]):
+            return False
+
+    ctx.consumed_nodes.add(id(node))
+    ctx.mark_const_expr_consumed(const_inp_name)
+    for br in bridges:
+        ctx.consumed_nodes.add(id(br))
+    ctx.consumed_nodes.add(id(sm_node))
+    emit_softmax_layer(ctx, sm_node, t_scores, causal_mask=True, causal_base=c_base)
+    return True
+
+
 def handle_elemwise_arith_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     """Lower `Add`, `Mul`, `Sub`, `Div`, `QLinearAdd`, and `QLinearMul`."""
     op = node.op_type
+    if op == "Add" and _try_match_causal_mask_add_to_softmax(ctx, node):
+        return
     if (
         op == "Mul" and
         not ctx.is_const_expr(node.input[0]) and
@@ -828,7 +889,12 @@ def handle_elemwise_arith_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
 
 
 def handle_identity_or_dropout_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
-    """Propagate IR tensor alias across `Identity` or `Dropout`."""
+    """Propagate IR tensor alias across `Identity`, `Dropout`, or integer index `Cast`."""
+    if node.op_type == "Cast":
+        src_ir = ctx.alias_to_ir.get(node.input[0])
+        to_dt  = int(_get_attr(node, "to", 0))
+        if src_ir is None or ctx.tensors[src_ir].dtype != DType.INT32 or to_dt not in (TensorProto.INT32, TensorProto.INT64):
+            raise ValueError(f"Unsupported dynamic Cast to={to_dt} on '{node.name}'.")
     ctx.consumed_nodes.add(id(node))
     src_ir = ctx.alias_to_ir[node.input[0]]
     for out in node.output:

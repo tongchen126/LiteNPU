@@ -20,9 +20,11 @@ from litexnn.common import (
     SPATIAL_AUX_POOL_BYPASS,
     HardwareConfig,
 )
+from litexnn.core.buffers import apply_small_sync_ram_style
 from litexnn.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
+    make_dma_cmd_layout,
 )
 
 
@@ -81,8 +83,12 @@ class Spatial2DUnit(LiteXModule):
         self.w_is_u8        = Signal()
         self.out_is_u8      = Signal()
 
-        self.in_base        = Signal(32)
-        self.weight_base    = Signal(32)
+        addr_bits = cfg.phys_addr_width
+
+        self.in_base        = Signal(addr_bits)
+        self.weight_base    = Signal(addr_bits)
+        self.in_onchip      = Signal()
+        self.weight_onchip  = Signal()
         self.in_row_stride  = Signal(32)   # Input pixel channel byte stride (`C_stride`, 16B-aligned).
         self.k_len          = Signal(32)   # `Kh * Kw * C_k_pad` (`spatial_im2col`) or `C_k_pad` (`DW`/`Pool`).
         self.in2_base       = Signal(32)   # `[31:16] = ow_start`, `[15:0] = oh_start` (`in2_stride`[31:16] unused? No: see `out_w_cfg`).
@@ -115,7 +121,7 @@ class Spatial2DUnit(LiteXModule):
         self.dma_err        = Signal()
 
         # DMA read command / data interface (connects to `main_rd_cmd` / `main_rd_data` when active).
-        self.rd_cmd         = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.rd_cmd         = stream.Endpoint(make_dma_cmd_layout(addr_bits))
         self.rd_data_valid  = Signal()
         self.rd_data_data   = Signal(dw)
         self.rd_data_ready  = Signal()
@@ -243,7 +249,9 @@ class Spatial2DUnit(LiteXModule):
         pad_l_r        = Signal(8,  reset_less=True)
         in_h_r         = Signal(16, reset_less=True)
         in_w_r         = Signal(16, reset_less=True)
-        in_base_r      = Signal(32, reset_less=True)
+        in_base_r      = Signal(addr_bits, reset_less=True)
+        in_onchip_r    = Signal(reset_less=True)
+        w_onchip_r     = Signal(reset_less=True)
         in_stride_r    = Signal(32, reset_less=True)
         spatial_cfg_r  = Signal(32, reset_less=True)
         out_w_r        = Signal(16, reset_less=True)
@@ -304,7 +312,10 @@ class Spatial2DUnit(LiteXModule):
             lb_sbits   = log2_int(lb_slots)
             lb_abits   = lb_sbits + slot_bits
 
-            lb_mem = Memory(dw, lb_depth, name="sp_linebuf_mem")
+            lb_mem = apply_small_sync_ram_style(
+                Memory(dw, lb_depth, name="sp_linebuf_mem"),
+                cfg.small_ram_style,
+            )
             lb_wr  = lb_mem.get_port(write_capable=True, mode=READ_FIRST)
             lb_rd  = lb_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
             self.specials += lb_mem, lb_wr, lb_rd
@@ -322,7 +333,8 @@ class Spatial2DUnit(LiteXModule):
         lb_slot_cblk  = [Signal(20, name=f"sp_lb_cb{s}", reset_less=True) for s in range(lb_slots)] if has_linebuf else []
         lb_rr_ptr     = Signal(lb_sbits)
         lb_ctx_valid  = Signal()
-        lb_ctx_base   = Signal(32, reset_less=True)
+        lb_ctx_base   = Signal(addr_bits, reset_less=True)
+        lb_ctx_onchip = Signal(reset_less=True)
         lb_ctx_str    = Signal(32, reset_less=True)
         lb_ctx_sp     = Signal(32, reset_less=True)
         lb_ctx_u8     = Signal(reset_less=True)
@@ -339,15 +351,20 @@ class Spatial2DUnit(LiteXModule):
         lb_rd_re      = Signal()
         lb_wr_en      = Signal()
 
-        # State Registers (exclusively owned by `self.fsm`) ----------------------------------------
-        sp_valid_cnt  = [Signal(16, name=f"sp_vcnt_m{m_i}") for m_i in range(tm)]
+        # State Registers (exclusively owned by `self.fsm`, plus LUTRAM `sp_vcnt_mem`) -------------
+        vcnt_mem      = Memory(16, max(2, tm), name="sp_vcnt_mem")
+        vcnt_rd_port  = vcnt_mem.get_port(async_read=True)
+        vcnt_wr_port  = vcnt_mem.get_port(write_capable=True)
+        self.specials += vcnt_mem, vcnt_rd_port, vcnt_wr_port
+        vcnt_we       = Signal()
+
         is_im2col_lat = Signal()
         row_idx       = Signal(effm_bits)
         cur_oh        = Signal(16)
         cur_ow        = Signal(16)
         kh_idx        = Signal(16)
         kw_idx        = Signal(16)
-        tap_w_addr_r  = Signal(32, reset_less=True)
+        tap_w_addr_r  = Signal(addr_bits, reset_less=True)
         c_blk_off     = Signal(32)
         im_kt_rem     = Signal(24)
         kw_cblks_r    = Signal(24, reset_less=True)
@@ -365,7 +382,7 @@ class Spatial2DUnit(LiteXModule):
         iw_hi_r       = Signal(16, reset_less=True)
         ih_off_r      = Signal(32, reset_less=True)
         iw_off_r      = Signal(32, reset_less=True)
-        pix_addr_r    = Signal(32, reset_less=True)
+        pix_addr_r    = Signal(addr_bits, reset_less=True)
         cur_vcnt_r    = Signal(16, reset_less=True)
         in_stride_w_r = Signal(slot_bits, reset_less=True)
 
@@ -485,10 +502,22 @@ class Spatial2DUnit(LiteXModule):
         div_old_cases["default"] = div_cur_old.eq(0)
         self.comb += Case(div_lane_idx, div_old_cases)
 
-        cur_vcnt = Signal(16)
-        vcnt_rd_cases = {m_i: cur_vcnt.eq(sp_valid_cnt[m_i]) for m_i in range(tm)}
-        vcnt_rd_cases["default"] = cur_vcnt.eq(1)
-        self.comb += Case(row_idx[:m_bits], vcnt_rd_cases)
+        cur_vcnt     = Signal(16)
+        vcnt_inc_val = Signal(16)
+        self.comb += [
+            vcnt_rd_port.adr.eq(row_idx[:m_bits]),
+            cur_vcnt.eq(vcnt_rd_port.dat_r),
+            vcnt_inc_val.eq(
+                Mux(
+                    first_tap,
+                    Mux(in_bounds, Constant(1, 16), Constant(0, 16)),
+                    cur_vcnt + Mux(in_bounds, Constant(1, 16), Constant(0, 16)),
+                )
+            ),
+            vcnt_wr_port.adr.eq(row_idx[:m_bits]),
+            vcnt_wr_port.dat_w.eq(vcnt_inc_val),
+            vcnt_wr_port.we.eq(vcnt_we),
+        ]
 
         self.dw_wzp_vec = Signal(tn * 8)
         grp_wzp_slice   = Signal(ln * 8)
@@ -521,7 +550,7 @@ class Spatial2DUnit(LiteXModule):
             wz_s9     = Signal((9, True),  name=f"sp_wzs9_l{l}")
             wd_s9     = Signal((9, True),  name=f"sp_wd9_l{l}")
             x_s9      = Signal((9, True),  name=f"sp_xs9_l{l}")
-            dw_p18    = Signal((18, True), name=f"sp_dwp18_l{l}")
+            dw_p18    = Signal((18, True), name=f"sp_dwp18_l{l}", attr={("use_dsp", "yes")})
             dw_p32    = Signal((32, True), name=f"sp_dwp32_l{l}")
 
             x_dec11   = Signal((11, True), name=f"sp_xdec11_l{l}")
@@ -597,14 +626,6 @@ class Spatial2DUnit(LiteXModule):
             b_i: NextValue(tap_w_regs[b_i], rd_word_w_s8)
             for b_i in range(tn_words)
         }
-        vcnt_inc_cases = {
-            m_i: NextValue(
-                sp_valid_cnt[m_i],
-                Mux(first_tap, Mux(in_bounds, Constant(1, 16), Constant(0, 16)),
-                    sp_valid_cnt[m_i] + Mux(in_bounds, Constant(1, 16), Constant(0, 16))),
-            )
-            for m_i in range(tm)
-        }
 
         c_blks_u24 = Signal(24)
         self.comb += c_blks_u24.eq(self.in2_base[0:16])
@@ -619,7 +640,7 @@ class Spatial2DUnit(LiteXModule):
         lb_hit_c     = Signal()
         lb_hit_slot  = Signal(lb_sbits)
         lb_alloc_sl  = Signal(lb_sbits)
-        lb_fill_addr = Signal(32, reset_less=True)
+        lb_fill_addr = Signal(addr_bits, reset_less=True)
         lb_pix_off_w = Signal(slot_bits)
 
         self.comb += [
@@ -636,12 +657,13 @@ class Spatial2DUnit(LiteXModule):
                 ctx_match_c.eq(
                     lb_ctx_valid &
                     ~aux_c_reset &
-                    (lb_ctx_base == in_base_r) &
-                    (lb_ctx_str  == in_stride_r) &
-                    (lb_ctx_sp   == spatial_cfg_r) &
-                    (lb_ctx_u8   == in_is_u8_r) &
-                    (lb_ctx_full == can_full_c) &
-                    (lb_ctx_slw  == sl_words_c)
+                    (lb_ctx_base   == in_base_r) &
+                    (lb_ctx_onchip == in_onchip_r) &
+                    (lb_ctx_str    == in_stride_r) &
+                    (lb_ctx_sp     == spatial_cfg_r) &
+                    (lb_ctx_u8     == in_is_u8_r) &
+                    (lb_ctx_full   == can_full_c) &
+                    (lb_ctx_slw    == sl_words_c)
                 ),
                 lb_wr.adr.eq(Cat(lb_fill_w_cnt, lb_sel_slot)),
                 lb_wr.dat_w.eq(rd_word_in_s8),
@@ -696,6 +718,8 @@ class Spatial2DUnit(LiteXModule):
             NextValue(in_h_r,        in_h_u16),
             NextValue(in_w_r,        in_w_u16),
             NextValue(in_base_r,     self.in_base),
+            NextValue(in_onchip_r,   self.in_onchip),
+            NextValue(w_onchip_r,    self.weight_onchip),
             NextValue(in_stride_r,   self.in_row_stride),
             NextValue(in_stride_w_r, (self.in_row_stride >> dma_shift)[:slot_bits]),
             NextValue(spatial_cfg_r, self.spatial_cfg),
@@ -769,9 +793,10 @@ class Spatial2DUnit(LiteXModule):
                 If(~(can_full_c | can_slice_c),
                     *clr_lb_stmts,
                 ).Elif(~ctx_match_c,
-                    NextValue(lb_ctx_valid, 1),
-                    NextValue(lb_ctx_base,  in_base_r),
-                    NextValue(lb_ctx_str,   in_stride_r),
+                    NextValue(lb_ctx_valid,  1),
+                    NextValue(lb_ctx_base,   in_base_r),
+                    NextValue(lb_ctx_onchip, in_onchip_r),
+                    NextValue(lb_ctx_str,    in_stride_r),
                     NextValue(lb_ctx_sp,    spatial_cfg_r),
                     NextValue(lb_ctx_u8,    in_is_u8_r),
                     NextValue(lb_ctx_full,  can_full_c),
@@ -895,6 +920,7 @@ class Spatial2DUnit(LiteXModule):
                     row_bytes  = Mux(lb_full_r, in_row_bytes, lb_sl_words_r << dma_shift),
                     num_rows   = Mux(lb_full_r, Constant(1, 16), in_w_r),
                     row_stride = Mux(lb_full_r, in_row_bytes, in_stride_r),
+                    onchip     = in_onchip_r,
                     dma_err    = self.dma_err,
                     on_ready   = [
                         NextValue(lb_fill_w_cnt, 0),
@@ -1078,6 +1104,7 @@ class Spatial2DUnit(LiteXModule):
                 self.rd_cmd,
                 base      = pix_addr_r,
                 row_bytes = tk,
+                onchip    = in_onchip_r,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(beat_idx, 0),
@@ -1115,6 +1142,7 @@ class Spatial2DUnit(LiteXModule):
                 self.rd_cmd,
                 base      = tap_w_addr_r,
                 row_bytes = tn,
+                onchip    = w_onchip_r,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(beat_idx, 0),
@@ -1183,7 +1211,7 @@ class Spatial2DUnit(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 If(is_avgp_r & excl_pad_r,
-                    Case(row_idx[:m_bits], vcnt_inc_cases),
+                    vcnt_we.eq(1),
                 ),
                 If(~in_bounds,
                     *[
@@ -1222,6 +1250,7 @@ class Spatial2DUnit(LiteXModule):
                 self.rd_cmd,
                 base      = pix_addr_r,
                 row_bytes = tn,
+                onchip    = in_onchip_r,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(beat_idx, 0),
@@ -1433,7 +1462,7 @@ class Spatial2DUnit(LiteXModule):
             If(self.dma_err,
                 NextState("IDLE"),
             ).Else(
-                NextValue(excl_num_sc_r, excl_diff_s64 * denom_s64),
+                NextValue(excl_num_sc_r, excl_diff_r * denom_s21),
                 NextState("EXCL_PREP_3"),
             ),
         )

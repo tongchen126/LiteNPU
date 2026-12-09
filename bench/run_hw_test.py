@@ -184,8 +184,8 @@ def build_mnist_benchmark_bundle(
 def _model_np_dtypes(m_info: dict) -> tuple[np.dtype, np.dtype]:
     in_name  = str(m_info.get("input_dtype", "INT8")).upper()
     out_name = str(m_info.get("output_dtype", "INT8")).upper()
-    in_dt    = np.dtype(np.uint8 if in_name == "UINT8" else np.int8)
-    out_dt   = np.dtype(np.uint8 if out_name == "UINT8" else np.int8)
+    in_dt    = np.dtype(np.int32 if in_name == "INT32" else (np.uint8 if in_name == "UINT8" else np.int8))
+    out_dt   = np.dtype(np.int32 if out_name == "INT32" else (np.uint8 if out_name == "UINT8" else np.int8))
     return in_dt, out_dt
 
 

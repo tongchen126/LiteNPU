@@ -238,7 +238,8 @@ def compute_layer_ops(layer_descs: list[LayerDesc], tile_m: int = 16) -> dict:
             int(OpType.SOFTMAX),
         ):
             base_m = int(d.out_h) * int(d.out_w)
-            batch = int(d.aux_u16) if (int(d.aux_u16) > 1 and int(d.m_padded) != base_m) else 1
+            is_causal = (d.op_type == int(OpType.SOFTMAX)) and bool(d.reserved0 & 1)
+            batch = int(d.aux_u16) if ((not is_causal) and int(d.aux_u16) > 1 and int(d.m_padded) != base_m) else 1
             mult_ops = 4 if d.op_type == int(OpType.LAYERNORM) else 3
             logical_pw_ops += mult_ops * base_m * batch * n_logical
         elif d.op_type == int(OpType.TRANSPOSE_2D):

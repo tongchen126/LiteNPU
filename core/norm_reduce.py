@@ -13,11 +13,15 @@ from litex.soc.interconnect import stream
 
 from litexnn.common import (
     HWOpMode,
+    NORM_AUX_CAUSAL_ROW_INC,
+    PHYS_ADDR_BITS,
     SOFTMAX_EXP_LUT_Q16,
 )
+from litexnn.core.buffers import apply_small_sync_ram_style
 from litexnn.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
+    make_dma_cmd_layout,
 )
 
 
@@ -46,9 +50,11 @@ class NormReduceEngine(LiteXModule):
     """
     def __init__(
         self,
-        dma_bus_width: int = 128,
-        tile_m:        int = 16,
-        max_row_bytes: int = 2048,
+        dma_bus_width:   int = 128,
+        tile_m:          int = 16,
+        max_row_bytes:   int = 2048,
+        phys_addr_width: int = PHYS_ADDR_BITS,
+        small_ram_style: str = "auto",
     ):
         if dma_bus_width not in (32, 64, 128, 256):
             raise ValueError(f"dma_bus_width ({dma_bus_width}) must be 32, 64, 128, or 256.")
@@ -65,9 +71,10 @@ class NormReduceEngine(LiteXModule):
         self.max_row_bytes = max_row_bytes
 
         # External / Mux-facing DMA stream & handshake ports.
-        self.rd_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        cmd_layout   = make_dma_cmd_layout(phys_addr_width)
+        self.rd_cmd  = stream.Endpoint(cmd_layout)
         self.rd_data = stream.Endpoint([("data", dw)])
-        self.wr_cmd  = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.wr_cmd  = stream.Endpoint(cmd_layout)
         self.wr_data = stream.Endpoint([("data", dw)])
         self.wr_done = Signal(reset=1)
         self.dma_err = Signal()
@@ -86,13 +93,18 @@ class NormReduceEngine(LiteXModule):
         self.in_is_u8       = Signal()
         self.out_is_u8      = Signal()
         self.m_valid        = Signal(8)
-        self.in_base        = Signal(32)
-        self.epi_base       = Signal(32)
-        self.out_base       = Signal(32)
+        self.in_base        = Signal(phys_addr_width)
+        self.epi_base       = Signal(phys_addr_width)
+        self.out_base       = Signal(phys_addr_width)
+        self.in_onchip      = Signal()
+        self.epi_onchip     = Signal()
+        self.out_onchip     = Signal()
         self.in_row_stride  = Signal(32)
         self.out_row_stride = Signal(32)
         self.row_bytes      = Signal(32)   # `k_len` CSR: DMA-aligned bytes per row (`<= max_row_bytes`).
         self.spatial_cfg    = Signal(32)   # `[31:16] = c_valid` (`0 -> row_bytes`), `[15:0] = num_rows` (`0 -> eff_m`).
+        self.window_cfg     = Signal(32)   # `[0] = NORM_AUX_CAUSAL_ROW_INC` (`ROW_SOFTMAX` causal length increment).
+        self.tile_coord     = Signal(32)   # `[15:0] = max_c_valid` (`0 -> row_bytes` when `CAUSAL_ROW_INC` is set).
         self.in_zp_raw      = Signal(8)
         self.out_zp_raw     = Signal(8)
         self.clamp_min_raw  = Signal(8)
@@ -104,15 +116,24 @@ class NormReduceEngine(LiteXModule):
         col_bits = max(1, bits_for(max_row_bytes))
         adr_bits = max(1, bits_for(max_row_bytes - 1))
 
-        row_mem = Memory(8, max_row_bytes, name="norm_row_mem")
+        row_mem = apply_small_sync_ram_style(
+            Memory(8, max_row_bytes, name="norm_row_mem"),
+            small_ram_style,
+        )
         row_wr  = row_mem.get_port(write_capable=True)
         row_rd  = row_mem.get_port(async_read=False)
 
-        beta_mem  = Memory(32, max_row_bytes, name="norm_beta_mem")
+        beta_mem  = apply_small_sync_ram_style(
+            Memory(32, max_row_bytes, name="norm_beta_mem"),
+            small_ram_style,
+        )
         beta_wr   = beta_mem.get_port(write_capable=True)
         beta_rd   = beta_mem.get_port(async_read=False)
 
-        gamma_mem = Memory(32, max_row_bytes, name="norm_gamma_mem")
+        gamma_mem = apply_small_sync_ram_style(
+            Memory(32, max_row_bytes, name="norm_gamma_mem"),
+            small_ram_style,
+        )
         gamma_wr  = gamma_mem.get_port(write_capable=True)
         gamma_rd  = gamma_mem.get_port(async_read=False)
 
@@ -140,13 +161,21 @@ class NormReduceEngine(LiteXModule):
         out_str_al   = Signal()
         strides_ok   = Signal()
 
-        c_valid_hi16 = Signal(16)
-        rows_lo16    = Signal(16)
-        rows_gt_1    = Signal()
+        c_valid_hi16    = Signal(16)
+        rows_lo16       = Signal(16)
+        tc_lo16         = Signal(16)
+        causal_inc_cfg  = Signal()
+        aux_hi_zero     = Signal()
+        max_c_valid_cfg = Signal(32)
+        rows_gt_1       = Signal()
 
         self.comb += [
             c_valid_hi16.eq(self.spatial_cfg[16:32]),
             rows_lo16.eq(self.spatial_cfg[0:16]),
+            tc_lo16.eq(self.tile_coord[0:16]),
+            causal_inc_cfg.eq((self.window_cfg & int(NORM_AUX_CAUSAL_ROW_INC)) != 0),
+            aux_hi_zero.eq(self.window_cfg[1:8] == 0),
+            max_c_valid_cfg.eq(Mux(tc_lo16 == 0, self.row_bytes, tc_lo16)),
             m_ok.eq(self.m_valid <= tile_m),
             eff_m.eq(Mux(self.m_valid == 0, Constant(tile_m, effm_bits), self.m_valid[:effm_bits])),
             is_ln_cfg.eq(self.op_mode == int(HWOpMode.LAYERNORM)),
@@ -157,9 +186,16 @@ class NormReduceEngine(LiteXModule):
             row_bytes_ok.eq((self.row_bytes != 0) & (self.row_bytes <= max_row_bytes) & row_aligned),
             c_valid_cfg.eq(Mux(c_valid_hi16 == 0, self.row_bytes, c_valid_hi16)),
             c_valid_ok.eq(
-                (c_valid_hi16 == 0) |
-                (self.row_bytes[16:32] != 0) |
-                (c_valid_hi16 <= self.row_bytes[0:16])
+                Mux(
+                    causal_inc_cfg,
+                    is_sm_cfg &
+                    (c_valid_hi16 != 0) &
+                    (c_valid_hi16 <= max_c_valid_cfg) &
+                    (max_c_valid_cfg <= self.row_bytes),
+                    (c_valid_hi16 == 0) |
+                    (self.row_bytes[16:32] != 0) |
+                    (c_valid_hi16 <= self.row_bytes[0:16]),
+                )
             ),
             num_rows_cfg.eq(Mux(rows_lo16 == 0, eff_m, rows_lo16)),
             rows_ok.eq(Mux(rows_lo16 == 0, m_ok, Constant(1, 1))),
@@ -174,26 +210,28 @@ class NormReduceEngine(LiteXModule):
                     Constant(1, 1),
                 )
             ),
-            self.cfg_ok.eq(mode_ok & row_bytes_ok & c_valid_ok & rows_ok & strides_ok),
+            self.cfg_ok.eq(mode_ok & aux_hi_zero & row_bytes_ok & c_valid_ok & rows_ok & strides_ok),
         ]
 
         # Decode Input / Output Zero-Points & Clamps (Latched in `IDLE` to cut CSR routing fanout) -
-        in_is_u8_lat   = Signal(reset_less=True)
-        in_zp_s8_r     = Signal((8, True),  reset_less=True)
-        out_zp_raw_r   = Signal(8,          reset_less=True)
-        out_zp_s32_r   = Signal((32, True), reset_less=True)
-        cmin_s32_r     = Signal((32, True), reset_less=True)
-        cmax_s32_r     = Signal((32, True), reset_less=True)
-        scaled_pre_reg = Signal((32, True), reset_less=True)
+        in_is_u8_lat     = Signal(reset_less=True)
+        in_zp_s8_r       = Signal((8, True),  reset_less=True)
+        out_zp_raw_r     = Signal(8,          reset_less=True)
+        tail_pad_raw_r   = Signal(8,          reset_less=True)
+        out_zp_s32_r     = Signal((32, True), reset_less=True)
+        cmin_s32_r       = Signal((32, True), reset_less=True)
+        cmax_s32_r       = Signal((32, True), reset_less=True)
+        scaled_pre_reg   = Signal((32, True), reset_less=True)
 
-        in_zp_s8_b     = Signal(8)
-        in_zp_s8_c     = Signal((8, True))
-        out_zp_s8      = Signal((8, True))
-        cmin_s8        = Signal((8, True))
-        cmax_s8        = Signal((8, True))
-        out_zp_s32_c   = Signal((32, True))
-        cmin_s32_c     = Signal((32, True))
-        cmax_s32_c     = Signal((32, True))
+        in_zp_s8_b       = Signal(8)
+        in_zp_s8_c       = Signal((8, True))
+        out_zp_s8        = Signal((8, True))
+        cmin_s8          = Signal((8, True))
+        cmax_s8          = Signal((8, True))
+        out_zp_s32_c     = Signal((32, True))
+        cmin_s32_c       = Signal((32, True))
+        cmax_s32_c       = Signal((32, True))
+        masked_zero_b8_c = Signal(8)
 
         self.comb += [
             in_zp_s8_b.eq(Mux(self.in_is_u8, self.in_zp_raw ^ 0x80, self.in_zp_raw)),
@@ -222,19 +260,32 @@ class NormReduceEngine(LiteXModule):
                     Cat(cmax_s8, Replicate(cmax_s8[7], 24)),
                 )
             ),
+            If(out_zp_s32_c < cmin_s32_c,
+                masked_zero_b8_c.eq(cmin_s32_c[0:8]),
+            ).Elif(out_zp_s32_c > cmax_s32_c,
+                masked_zero_b8_c.eq(cmax_s32_c[0:8]),
+            ).Else(
+                masked_zero_b8_c.eq(out_zp_s32_c[0:8]),
+            ),
         ]
 
         # Latched Job Parameters & Single-FSM State Registers --------------------------------------
-        u32_per_beat = dw // 32
-        is_ln_lat    = Signal()
-        is_sm_lat    = Signal()
-        per_ch_lat   = Signal()
-        c_valid_lat  = Signal(col_bits)
-        row_b_lat    = Signal(col_bits)
-        num_rows_lat = Signal(16)
-        cur_row      = Signal(16)
-        cur_in_addr  = Signal(32, reset_less=True)
-        cur_out_addr = Signal(32, reset_less=True)
+        u32_per_beat    = dw // 32
+        is_ln_lat       = Signal()
+        is_sm_lat       = Signal()
+        per_ch_lat      = Signal()
+        causal_inc_lat  = Signal()
+        c_valid_lat     = Signal(col_bits)
+        max_c_valid_lat = Signal(col_bits, reset_less=True)
+        row_b_lat       = Signal(col_bits)
+        num_rows_lat   = Signal(16)
+        cur_row        = Signal(16)
+        cur_in_addr    = Signal(phys_addr_width, reset_less=True)
+        cur_out_addr   = Signal(phys_addr_width, reset_less=True)
+        epi_base_lat   = Signal(phys_addr_width, reset_less=True)
+        in_onchip_lat  = Signal(reset_less=True)
+        epi_onchip_lat = Signal(reset_less=True)
+        out_onchip_lat = Signal(reset_less=True)
 
         # Parameter loader registers (`ChannelEpilogue` 12B records).
         param_recs_tot  = Signal(16)
@@ -268,6 +319,7 @@ class NormReduceEngine(LiteXModule):
         sm_p_lo_reg   = Signal(24,           reset_less=True)
         sm_p_hi_reg   = Signal(24,           reset_less=True)
         sm_prod_reg   = Signal(48,           reset_less=True)
+        sm_nudged_reg = Signal(48,           reset_less=True)
         sm_lut_idx_r  = Signal(10,           reset_less=True)
         sm_w_reg      = Signal(17,           reset_less=True)
         sm_num_reg    = Signal(64,           reset_less=True)
@@ -446,7 +498,7 @@ class NormReduceEngine(LiteXModule):
             sm_rnd_off.eq(Mux(sm_rsh_in_rng, sm_rnd_s5, Constant(0, 48))),
             sm_nudged_u48.eq(sm_prod_reg + sm_rnd_off),
             sm_sh_amt6.eq(sm_exp_rsh[0:6]),
-            sm_sh_s0.eq(Mux(sm_sh_amt6[5], Cat(sm_nudged_u48[32:48], Constant(0, 32)), sm_nudged_u48)),
+            sm_sh_s0.eq(Mux(sm_sh_amt6[5], Cat(sm_nudged_reg[32:48], Constant(0, 32)), sm_nudged_reg)),
             sm_sh_s1.eq(Mux(sm_sh_amt6[4], Cat(sm_sh_s0[16:48],      Constant(0, 16)), sm_sh_s0)),
             sm_sh_s2.eq(Mux(sm_sh_amt6[3], Cat(sm_sh_s1[8:48],       Constant(0, 8)),  sm_sh_s1)),
             sm_sh_s3.eq(Mux(sm_sh_amt6[2], Cat(sm_sh_s2[4:48],       Constant(0, 4)),  sm_sh_s2)),
@@ -550,18 +602,25 @@ class NormReduceEngine(LiteXModule):
                 NextValue(is_ln_lat,       is_ln_cfg),
                 NextValue(is_sm_lat,       is_sm_cfg),
                 NextValue(per_ch_lat,      self.per_channel),
+                NextValue(causal_inc_lat,  causal_inc_cfg),
                 NextValue(in_is_u8_lat,    self.in_is_u8),
                 NextValue(in_zp_s8_r,      in_zp_s8_c),
                 NextValue(out_zp_raw_r,    self.out_zp_raw),
+                NextValue(tail_pad_raw_r,  Mux(causal_inc_cfg, masked_zero_b8_c, self.out_zp_raw)),
                 NextValue(out_zp_s32_r,    out_zp_s32_c),
                 NextValue(cmin_s32_r,      cmin_s32_c),
                 NextValue(cmax_s32_r,      cmax_s32_c),
                 NextValue(c_valid_lat,     c_valid_cfg[:col_bits]),
+                NextValue(max_c_valid_lat, max_c_valid_cfg[:col_bits]),
                 NextValue(row_b_lat,       self.row_bytes[:col_bits]),
                 NextValue(num_rows_lat,    num_rows_cfg),
                 NextValue(cur_row,         0),
                 NextValue(cur_in_addr,     self.in_base),
                 NextValue(cur_out_addr,    self.out_base),
+                NextValue(epi_base_lat,    self.epi_base),
+                NextValue(in_onchip_lat,   self.in_onchip),
+                NextValue(epi_onchip_lat,  self.epi_onchip),
+                NextValue(out_onchip_lat,  self.out_onchip),
                 NextValue(param_recs_tot,  start_recs),
                 NextValue(param_bytes_tot, start_pbyte),
                 NextValue(param_beats_tot, (start_pbyte >> dma_shift)[0:24]),
@@ -575,8 +634,9 @@ class NormReduceEngine(LiteXModule):
         fsm.act("PARAM_ISSUE_RD",
             *act_issue_dma_cmd(
                 self.rd_cmd,
-                base      = self.epi_base,
+                base      = epi_base_lat,
                 row_bytes = param_bytes_tot,
+                onchip    = epi_onchip_lat,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(param_beat_cnt, 0),
@@ -638,6 +698,7 @@ class NormReduceEngine(LiteXModule):
                 self.rd_cmd,
                 base      = cur_in_addr,
                 row_bytes = row_b_lat,
+                onchip    = in_onchip_lat,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(col_idx,   0),
@@ -746,6 +807,15 @@ class NormReduceEngine(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 NextValue(sm_prod_reg, sm_p_lo_reg + Cat(Constant(0, 16), sm_p_hi_reg)),
+                NextState("SM_P2_NUDGE"),
+            ),
+        )
+
+        fsm.act("SM_P2_NUDGE",
+            If(self.dma_err,
+                NextState("IDLE"),
+            ).Else(
+                NextValue(sm_nudged_reg, sm_nudged_u48),
                 NextState("SM_P2_SHIFT"),
             ),
         )
@@ -909,6 +979,7 @@ class NormReduceEngine(LiteXModule):
                 self.wr_cmd,
                 base      = cur_out_addr,
                 row_bytes = row_b_lat,
+                onchip    = out_onchip_lat,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(col_idx,      0),
@@ -1062,7 +1133,7 @@ class NormReduceEngine(LiteXModule):
                     ),
                 ),
             ).Elif(col_idx >= c_valid_lat,
-                *_advance_pack_stmts(out_zp_raw_r, None),
+                *_advance_pack_stmts(tail_pad_raw_r, None),
             ).Else(
                 # Synchronous `row_rd` latches `col_idx` on this edge!
                 NextState("SM_EMIT_DIFF"),
@@ -1096,6 +1167,16 @@ class NormReduceEngine(LiteXModule):
                 NextState("IDLE"),
             ).Else(
                 NextValue(sm_prod_reg, sm_p_lo_reg + Cat(Constant(0, 16), sm_p_hi_reg)),
+                NextState("SM_EMIT_NUDGE"),
+            ),
+        )
+
+        fsm.act("SM_EMIT_NUDGE",
+            If(self.dma_err,
+                NextValue(wr_valid_reg, 0),
+                NextState("IDLE"),
+            ).Else(
+                NextValue(sm_nudged_reg, sm_nudged_u48),
                 NextState("SM_EMIT_SHIFT"),
             ),
         )
@@ -1179,6 +1260,9 @@ class NormReduceEngine(LiteXModule):
                 NextValue(cur_row,      cur_row + 1),
                 NextValue(cur_in_addr,  cur_in_addr + self.in_row_stride),
                 NextValue(cur_out_addr, cur_out_addr + self.out_row_stride),
+                If(causal_inc_lat & (c_valid_lat < max_c_valid_lat),
+                    NextValue(c_valid_lat, c_valid_lat + 1),
+                ),
                 NextState("ROW_ISSUE_RD"),
             ),
         )

@@ -12,9 +12,9 @@ import numpy as np
 
 from litexnn.common import (
     LITEXNN_ALIGN_BYTES,
-    LITEXNN_ONCHIP_DMA_FLAG,
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
+    AddrSpaceID,
     DType,
     HWFeature,
     HardwareConfig,
@@ -31,12 +31,14 @@ from litexnn.compiler.ir import LayerIR, TensorIR
 
 @dataclass(frozen=True)
 class ArenaAllocation:
-    """Static byte interval `[offset, offset + size_bytes)` assigned to a tensor in DDR arena."""
+    """Static byte interval `[offset, offset + size_bytes)` assigned to a tensor in DDR or On-Chip arena."""
     name:       str
     offset:     int
     size_bytes: int
     first_step: int
     last_step:  int
+    onchip:     bool = False
+    space_id:   int  = int(AddrSpaceID.ARENA)
 
 
 # Fused LUT & Pre-Lowering Graph Transforms --------------------------------------------------------
@@ -700,6 +702,8 @@ def _compute_strided_roots(
         prod = prods[0]
         if prod.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.ARGMAX):
             continue
+        if tensors[prod.output].dtype not in (DType.INT8, DType.UINT8):
+            continue
         if (
             prod.op_type == OpType.TRANSPOSE_2D and
             prod.transpose_subop == TRANSPOSE_SUBOP_MAT2D and
@@ -1088,6 +1092,38 @@ def _transpose_can_hw(
     return False
 
 
+def _gather_can_hw(
+    layer: LayerIR,
+    in1_strided: bool,
+    out_strided: bool,
+    hw_config: HardwareConfig,
+    in1_pad64: bool = False,
+    out_pad64: bool = False,
+) -> bool:
+    """Return True when `OpType.GATHER` runs on `DMA2DOpEngine` (`GATHER_ROWS`)."""
+    if HWFeature.POINTWISE not in hw_config.features:
+        return False
+    tn        = hw_config.tile_n
+    dma_bytes = hw_config.dma_bus_width // 8
+    m_rows    = layer.out_h * layer.out_w
+    row_bytes = align_up(layer.out_c, dma_bytes)
+    v_rows    = layer.vocab_rows if layer.vocab_rows > 0 else (
+        int(layer.weights_nhwc_i8.shape[0]) if layer.weights_nhwc_i8 is not None else (layer.in_h * layer.in_w)
+    )
+    if layer.out_c <= 0 or m_rows <= 0 or v_rows <= 0:
+        return False
+    dst_str   = _tensor_root_stride(layer.out_c, tn, out_strided, out_pad64)
+    out_any_s = out_strided or out_pad64
+    hw_out_s  = dst_str if out_any_s else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
+    if m_rows > 1 and ((hw_out_s % dma_bytes) != 0 or hw_out_s < row_bytes):
+        return False
+    if layer.weights_nhwc_i8 is None:
+        s1_str = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_pad64)
+        if (s1_str % dma_bytes) != 0 or s1_str < row_bytes:
+            return False
+    return True
+
+
 def _norm_or_softmax_can_hw(
     layer: LayerIR,
     in1_strided: bool,
@@ -1284,6 +1320,17 @@ def _classify_layer_hw_io(
         )
         return can_hw, can_hw, 1.0
 
+    if layer.op_type == OpType.GATHER:
+        if in1_tb or out_tb or (len(layer.inputs) > 1 and _resolve_alias_root(alias_parent, layer.inputs[1]) in tile_blocked_roots):
+            return False, False, 1.0
+        can_hw = _gather_can_hw(layer, in1_str, out_str, hw_config, in1_p64, out_p64)
+        if not can_hw:
+            return False, False, 1.0
+        row_b      = align_up(layer.out_c, dma_bytes)
+        hw_out_s   = dst_s if (out_str or out_p64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b)
+        needs_comp = (not out_any_s) and hw_out_s > layer.out_c and m_rows > 1
+        return True, (not needs_comp), 1.2
+
     if layer.op_type == OpType.BATCHED_MATMUL:
         r_in2                                      = _resolve_alias_root(alias_parent, layer.inputs[1])
         batch, m_per, tot_m, b_cols, _, b_tot_rows = _bmm_dims(layer)
@@ -1339,10 +1386,11 @@ def _pack_liveness_pool(
     death: dict[str, int],
     root_size: dict[str, int],
     inplace_parent: dict[str, str],
-    base_flag: int = 0,
+    onchip: bool = False,
     capacity_limit: int | None = None,
 ) -> tuple[dict[str, ArenaAllocation], int]:
     """Pack `roots` into `[0 .. arena_top)` (optionally bounded by `capacity_limit`) with liveness reuse."""
+    space_id = int(AddrSpaceID.ONCHIP if onchip else AddrSpaceID.ARENA)
 
     def _coalesce_free(blocks: list[tuple[int, int]]) -> list[tuple[int, int]]:
         if not blocks:
@@ -1395,10 +1443,12 @@ def _pack_liveness_pool(
                 raw_intervals.append((cand_off, cand_off + req_sz, b_s, d_s))
                 placed[rname] = ArenaAllocation(
                     name       = rname,
-                    offset     = base_flag | cand_off,
+                    offset     = cand_off,
                     size_bytes = req_sz,
                     first_step = birth[rname],
                     last_step  = death[rname],
+                    onchip     = onchip,
+                    space_id   = space_id,
                 )
 
         # Propagate in-place residual children whose chain root was placed in the pool.
@@ -1415,9 +1465,11 @@ def _pack_liveness_pool(
                     size_bytes = root_size[rname],
                     first_step = birth[rname],
                     last_step  = death[rname],
+                    onchip     = onchip,
+                    space_id   = space_id,
                 )
 
-        max_end = max(((a.offset & ~base_flag) + a.size_bytes for a in placed.values()), default=0)
+        max_end = max((a.offset + a.size_bytes for a in placed.values()), default=0)
         return placed, max_end
 
     # Unbounded DDR Arena liveness packer.
@@ -1469,10 +1521,12 @@ def _pack_liveness_pool(
 
         allocs[rname] = ArenaAllocation(
             name       = rname,
-            offset     = base_flag | alloc_off,
+            offset     = alloc_off,
             size_bytes = req_sz,
             first_step = birth[rname],
             last_step  = death[rname],
+            onchip     = onchip,
+            space_id   = space_id,
         )
         active.append((alloc_off, req_sz, eff_death[rname]))
 
@@ -1488,6 +1542,8 @@ def _pack_liveness_pool(
             size_bytes = root_size[rname],
             first_step = birth[rname],
             last_step  = death[rname],
+            onchip     = onchip,
+            space_id   = space_id,
         )
 
     return allocs, arena_top
@@ -1679,6 +1735,29 @@ def _plan_static_arena(
                 root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
             else:
                 req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+        elif layer.op_type == OpType.GATHER:
+            dma_bytes   = hw_config.dma_bus_width // 8
+            r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
+            in1_strided = r_in1 in strided_roots
+            in1_p64     = r_in1 in p64_roots
+            can_hw_g    = _gather_can_hw(layer, in1_strided, out_is_strided, hw_config, in1_p64, out_is_p64)
+            row_b       = align_up(layer.out_c, dma_bytes)
+            idx_req     = align_up(align_up(m_rows * 4, dma_bytes) if can_hw_g else (m_rows * 4), LITEXNN_ALIGN_BYTES)
+            if layer.weights_nhwc_i8 is not None:
+                root_size[r_in1] = max(root_size.get(r_in1, 0), idx_req)
+            else:
+                s1_s    = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_p64)
+                v_rows  = max(1, layer.vocab_rows if layer.vocab_rows > 0 else (layer.in_h * layer.in_w))
+                tbl_req = align_up((v_rows - 1) * s1_s + (row_b if can_hw_g else layer.out_c), LITEXNN_ALIGN_BYTES)
+                root_size[r_in1] = max(root_size.get(r_in1, 0), tbl_req)
+                if len(layer.inputs) > 1:
+                    r_in2            = _resolve_alias_root(alias_parent, layer.inputs[1])
+                    root_size[r_in2] = max(root_size.get(r_in2, 0), idx_req)
+            if can_hw_g:
+                hw_out_s = dst_stride if (out_is_strided or out_is_p64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b)
+                req_out  = align_up(max(logical_out_bytes, (m_rows - 1) * hw_out_s + row_b), LITEXNN_ALIGN_BYTES)
+            else:
+                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
         else:
             req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
 
@@ -1765,7 +1844,7 @@ def _plan_static_arena(
             death          = death,
             root_size      = root_size,
             inplace_parent = onchip_inplace,
-            base_flag      = LITEXNN_ONCHIP_DMA_FLAG,
+            onchip         = True,
             capacity_limit = onchip_cap,
         )
         onchip_bytes_used = align_up(raw_onchip_end, LITEXNN_ALIGN_BYTES)
@@ -1781,7 +1860,7 @@ def _plan_static_arena(
         death          = death,
         root_size      = root_size,
         inplace_parent = ddr_inplace,
-        base_flag      = 0,
+        onchip         = False,
         capacity_limit = None,
     )
 
@@ -1797,6 +1876,8 @@ def _plan_static_arena(
                 size_bytes = ra.size_bytes,
                 first_step = ra.first_step,
                 last_step  = ra.last_step,
+                onchip     = ra.onchip,
+                space_id   = ra.space_id,
             )
 
     scratch_offset    = arena_top if max_scratch_bytes > 0 else 0

@@ -12,9 +12,15 @@ from dataclasses import dataclass
 import numpy as np
 
 from litexnn.common import (
+    GATHER_R0_CONST_INDICES,
+    GATHER_R0_WEIGHT_TABLE,
+    LAYER_SPACE_IN_ONCHIP,
+    LAYER_SPACE_IN2_ONCHIP,
+    LAYER_SPACE_OUT_ONCHIP,
     LITEXNN_ALIGN_BYTES,
     LOWBIT_GROUP_SIZES,
     R0_PAD64_IN2,
+    SOFTMAX_R0_CAUSAL_MASK,
     SUBFLAG_AXIS_H,
     SUBFLAG_AXIS_W,
     SUBFLAG_DECONV_INTERLEAVE,
@@ -55,6 +61,7 @@ from litexnn.compiler.lowering_passes import (
     _conv_or_gemm_needs_im2col,
     _decompose_conv_transpose_layers,
     _fuse_post_lut_layers,
+    _gather_can_hw,
     _insert_spatial2d_entry_pad_if_needed,
     _insert_transformer_entry_stride_pad_if_needed,
     _norm_or_softmax_can_hw,
@@ -534,9 +541,16 @@ def lower_graph_ir(
         out_tb          = (r_out in tile_blocked_roots)
         s1_stride       = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_pad64)
         dst_stride      = _tensor_root_stride(layer.out_c, tn, out_strided, out_pad64)
-        in_off          = arena_plan[layer.inputs[0]].offset
-        out_off         = arena_plan[layer.output].offset
-        out_dtype_field = (int(layer.quant_scheme) << 8) | int(layer.out_dtype)
+        in_alloc        = arena_plan[layer.inputs[0]]
+        out_alloc       = arena_plan[layer.output]
+        in_off          = in_alloc.offset
+        out_off         = out_alloc.offset
+        out_dtype_field = (
+            (int(layer.quant_scheme) << 8) |
+            int(layer.out_dtype) |
+            (LAYER_SPACE_IN_ONCHIP  if in_alloc.onchip  else 0) |
+            (LAYER_SPACE_OUT_ONCHIP if out_alloc.onchip else 0)
+        )
         pre_dt          = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
 
         base_flags = LayerFlags.NONE
@@ -904,7 +918,11 @@ def lower_graph_ir(
                 op_type         = OpType.FLATTEN_RESHAPE,
                 act_type        = ActType.NONE,
                 out_dtype_field = out_dtype_field,
-                flags           = LayerFlags.IN_PLACE_ALIAS if in_off == out_off else LayerFlags.NONE,
+                flags           = (
+                    LayerFlags.IN_PLACE_ALIAS
+                    if (in_off == out_off and in_alloc.onchip == out_alloc.onchip)
+                    else LayerFlags.NONE
+                ),
                 m_padded        = layer.out_h * layer.out_w,
                 n_padded        = layer.out_c,
                 k_padded        = layer.in_c,
@@ -918,7 +936,10 @@ def lower_graph_ir(
             in2_strided = (r_in2 in strided_roots)
             in2_pad64   = (r_in2 in pad64_roots)
             s2_stride   = _tensor_root_stride(layer.in_c, tn, in2_strided, in2_pad64)
-            in2_off     = arena_plan[layer.inputs[1]].offset
+            in2_alloc   = arena_plan[layer.inputs[1]]
+            in2_off     = in2_alloc.offset
+            if in2_alloc.onchip:
+                out_dtype_field |= LAYER_SPACE_IN2_ONCHIP
 
             if layer.in2_dtype == DType.UINT8:
                 sub_flags |= SUBFLAG_IN2_UINT8
@@ -1172,6 +1193,68 @@ def lower_graph_ir(
                 sub_flags       = sub_flags,
             )
 
+        elif layer.op_type == OpType.GATHER:
+            m_rows    = layer.out_h * layer.out_w
+            row_bytes = align_up(layer.out_c, dma_bytes)
+            can_hw    = _gather_can_hw(layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64)
+            flags     = base_flags
+            in2_off   = 0
+            w_pkg_off = 0
+            res0_gath = 0
+
+            if layer.weights_nhwc_i8 is not None:
+                res0_gath |= GATHER_R0_WEIGHT_TABLE
+                flags     &= ~(LayerFlags.STRIDED_IN | LayerFlags.PAD64_IN)
+                w_mat      = layer.weights_nhwc_i8.view(np.uint8)
+                v_rows     = int(layer.vocab_rows) if layer.vocab_rows > 0 else int(w_mat.shape[0])
+                tbl_stride = row_bytes
+                tbl_pad    = np.full((v_rows, tbl_stride), int(layer.out_zp) & 0xFF, dtype=np.uint8)
+                tbl_pad[:, :layer.out_c] = w_mat[:v_rows, :layer.out_c]
+                w_pkg_off  = blobs.append_weights(tbl_pad.tobytes())
+                k_padded_g = tbl_stride
+            elif layer.gather_indices_i32 is not None:
+                res0_gath |= GATHER_R0_CONST_INDICES
+                v_rows     = int(layer.vocab_rows) if layer.vocab_rows > 0 else (layer.in_h * layer.in_w)
+                idx_bytes  = np.asarray(layer.gather_indices_i32, dtype="<i4").reshape(-1).tobytes()
+                if len(idx_bytes) % dma_bytes != 0:
+                    idx_bytes += b"\x00" * (align_up(len(idx_bytes), dma_bytes) - len(idx_bytes))
+                w_pkg_off  = blobs.append_weights(idx_bytes)
+                k_padded_g = s1_stride
+            else:
+                v_rows    = int(layer.vocab_rows) if layer.vocab_rows > 0 else (layer.in_h * layer.in_w)
+                in2_alloc = arena_plan[layer.inputs[1]]
+                in2_off   = in2_alloc.offset
+                if in2_alloc.onchip:
+                    out_dtype_field |= LAYER_SPACE_IN2_ONCHIP
+                k_padded_g = s1_stride
+
+            if has_pointwise and can_hw:
+                flags        |= LayerFlags.HW_ACCELERATED
+                req_features |= HWFeature.POINTWISE
+                n_padded      = dst_stride if (out_strided or out_pad64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
+            else:
+                n_padded = dst_stride
+
+            desc = _build_layer_desc(
+                layer,
+                op_type         = OpType.GATHER,
+                act_type        = ActType.NONE,
+                w_dtype         = layer.w_dtype,
+                out_dtype_field = out_dtype_field,
+                flags           = flags,
+                m_padded        = min(65535, m_rows),
+                n_padded        = n_padded,
+                k_padded        = k_padded_g,
+                in_off          = in_off,
+                in2_off         = in2_off,
+                out_off         = out_off,
+                weight_pkg_off  = w_pkg_off,
+                pads_packed     = v_rows & 0xFFFFFFFF,
+                include_clamp   = False,
+                reserved0       = res0_gath,
+                sub_flags       = sub_flags,
+            )
+
         elif layer.op_type == OpType.BATCHED_MATMUL:
             r_in2                                      = _resolve_alias_root(alias_parent, layer.inputs[1])
             batch, m_per, tot_m, b_cols, _, b_tot_rows = _bmm_dims(layer)
@@ -1180,7 +1263,10 @@ def lower_graph_ir(
                 (b_tot_rows == 1 and align_up(b_cols, tn) > b_cols and (align_up(b_cols, tn) % dma_bytes) == 0)
             )
             in2_pad64 = (r_in2 in pad64_roots)
-            in2_off   = arena_plan[layer.inputs[1]].offset
+            in2_alloc = arena_plan[layer.inputs[1]]
+            in2_off   = in2_alloc.offset
+            if in2_alloc.onchip:
+                out_dtype_field |= LAYER_SPACE_IN2_ONCHIP
 
             if layer.in2_dtype == DType.UINT8:
                 sub_flags |= SUBFLAG_IN2_UINT8
@@ -1396,6 +1482,7 @@ def lower_graph_ir(
             else:
                 n_padded = dst_stride
 
+            c_base_sm = min(layer.in_c, max(1, int(layer.causal_base))) if layer.causal_mask else 0
             desc = _build_layer_desc(
                 layer,
                 op_type          = OpType.SOFTMAX,
@@ -1408,6 +1495,8 @@ def lower_graph_ir(
                 in_off           = in_off,
                 out_off          = out_off,
                 epilogue_pkg_off = epi_pkg_off,
+                reserved0        = SOFTMAX_R0_CAUSAL_MASK if layer.causal_mask else 0,
+                aux_u16          = c_base_sm,
                 sub_flags        = sub_flags,
             )
 

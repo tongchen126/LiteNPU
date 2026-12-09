@@ -38,6 +38,14 @@ from litexnn.core.transpose import TileTransposeUnit
 from litexnn.core.norm_reduce import NormReduceEngine
 from litexnn.core.unpack import WeightUnpacker
 from litexnn.core.cmd_ring import CommandRing, HW_DESC_BYTES, HW_DESC_WORDS
+from litexnn.core.csr_defs import (
+    DevReadbackCSRStorage,
+    attach_cmdq_engine_ports,
+    attach_engine_csrs,
+    build_w1c_irq_logic,
+    compute_engine_topology_word,
+    drive_readonly_cap_csrs,
+)
 from litexnn.core.engine import TileEngine
 
 __all__ = [

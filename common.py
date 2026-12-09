@@ -21,11 +21,11 @@ import numpy as np
 # ABI Constants ------------------------------------------------------------------------------------
 
 LITEXNN_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".
-LITEXNN_ABI_VERSION     = 2           # v2 architecture ABI.
+LITEXNN_ABI_VERSION     = 3           # v4 ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
 LITEXNN_ALIGN_BYTES     = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
-
-LITEXNN_ONCHIP_DMA_FLAG    = 0x80000000  # High DMA / arena offset bit selecting On-Chip Block RAM Scratchpad.
-LITEXNN_ONCHIP_OFFSET_MASK = 0x7FFFFFFF  # Byte offset mask inside On-Chip Block RAM Scratchpad.
+PHYS_ADDR_BITS          = 48          # Default physical DMA byte address width (`256 TiB`).
+LITEXNN_PHYS_ADDR_BITS  = PHYS_ADDR_BITS
+LITEXNN_DMA_TIMEOUT_DEFAULT = 0x0010_0000  # Default DMA stall watchdog threshold in cycles (`0` = disabled).
 
 LITEXNN_PAD64_MIN_STRIDE   = 1024        # Minimum row stride in bytes triggering $2^k$ DDR bank-conflict check.
 LITEXNN_PAD64_CONFLICT_MOD = 512         # Same-bank page-conflict row-stride modulus (`512B`, `1024B`, `1536B`, `2048B`...).
@@ -121,6 +121,7 @@ class OpType(IntEnum):
     TRANSPOSE_2D      = 0x1F  # 2D matrix transpose `[M, N] -> [N, M]`.
     LAYERNORM         = 0x20  # Row-wise LayerNormalization.
     RMSNORM           = 0x21  # Row-wise RMSNormalization.
+    GATHER            = 0x22  # Axis-0 row/embedding table gather (`DMAOpSubMode.GATHER_ROWS`).
 
 
 class ActType(IntEnum):
@@ -169,14 +170,119 @@ SPATIAL_AUX_EXCLUDE_PAD  = 1 << 1
 SPATIAL_AUX_POOL_BYPASS  = 1 << 2
 SPATIAL_AUX_CACHE_RESET  = 1 << 3  # Invalidate `Spatial2DUnit` on-chip Block RAM line buffer before tile.
 
+# `window_cfg[7:0]` auxiliary mode bits for `NormReduceEngine` (`HWOpMode.ROW_SOFTMAX`):
+NORM_AUX_CAUSAL_ROW_INC  = 1 << 0  # `row_c_valid(r) = min(max_c_valid, c_valid_base + r)` causal mask.
+
+
+# `LayerDesc.out_dtype` (`uint16`) high bits `[15:13]` encoding On-Chip Scratchpad (`AddrSpaceID.ONCHIP = 7`):
+#   `[7:0] = DType`, `[10:8] = QuantScheme`, `[13] = in_onchip`, `[14] = in2_onchip`, `[15] = out_onchip`.
+LAYER_SPACE_IN_ONCHIP  = 1 << 13
+LAYER_SPACE_IN2_ONCHIP = 1 << 14
+LAYER_SPACE_OUT_ONCHIP = 1 << 15
+
+
+class AddrSpaceID(IntEnum):
+    """3-bit logical address space identifier (`0..7`) in `HWTileDesc` `w15` / `addr_space_cfg`."""
+    RAW     = 0  # `BASE_REG[0]` (resets to `0`, compatible with raw physical offsets).
+    WEIGHTS = 1  # Resident model weights / parameter tables.
+    ARENA   = 2  # Dynamic activation scratch arena.
+    INPUT   = 3  # Primary input buffer.
+    OUTPUT  = 4  # Primary output buffer.
+    AUX_KV  = 5  # Auxiliary / persistent KV-Cache state space.
+    LUT     = 6  # Lookup table / auxiliary parameter space.
+    ONCHIP  = 7  # On-Chip synchronous Block RAM `OnChipArenaScratchpad` (bypasses external DRAM).
+
+
+class DescOpcode(IntEnum):
+    """4-bit hardware descriptor opcode in `w15[31:28]` (`HWTileDesc.addr_space_cfg`)."""
+    TILE         = 0x0  # Execute standard 64B `TileEngine` operator descriptor.
+    OP_SET_BASE  = 0x1  # Inline 64-bit `BASE_REG[op_space_id]` update (`w1=lo32`, `w2=hi32`) + cache invalidate.
+    OP_NOP_FENCE = 0x2  # No-op barrier pseudo-descriptor (`rptr++`, optional `IRQ_FENCE` after `wr_done`).
+
+
+# `CommandRing v2` ring sizing, `W1C` IRQ & `HW_TOPOLOGY` self-describing CSR bitfields:
+CMDQ_MIN_RING_ORDER     = 5   # Minimum external circular ring order (`2^5  = 32` descriptors = `2 KiB`).
+CMDQ_MAX_RING_ORDER     = 16  # Maximum external circular ring order (`2^16 = 65536` descriptors = `4 MiB`).
+CMDQ_DEFAULT_RING_ORDER = 10  # Default reset circular ring order (`2^10 = 1024` descriptors = `64 KiB`).
+
+IRQ_FENCE_DONE = 1 << 0  # `irq_status[0]` (`W1C`) / `irq_enable[0]`: `IRQ_FENCE` completed & DMA writes drained.
+IRQ_ERR_HALT   = 1 << 1  # `irq_status[1]` (`W1C`) / `irq_enable[1]`: engine or queue halted on error/timeout.
+
+TOPOLOGY_MEM_LOCAL_BIT        = 1 << 0
+TOPOLOGY_PHYS_ADDR_BITS_SHIFT = 1
+TOPOLOGY_PHYS_ADDR_BITS_MASK  = 0x7F
+TOPOLOGY_CMDQ_DEPTH_SHIFT     = 8
+TOPOLOGY_CMDQ_DEPTH_MASK      = 0xFF
+TOPOLOGY_MAX_RING_ORDER_SHIFT = 16
+TOPOLOGY_MAX_RING_ORDER_MASK  = 0x1F
+TOPOLOGY_ONCHIP_KB_SHIFT      = 21
+TOPOLOGY_ONCHIP_KB_MASK       = 0x7FF
+
+
+def pack_topology_info(
+    mem_is_device_local: bool = False,
+    phys_addr_bits:      int  = PHYS_ADDR_BITS,
+    cmdq_fifo_depth:     int  = 32,
+    max_ring_order:      int  = CMDQ_MAX_RING_ORDER,
+    onchip_kb:           int  = 0,
+) -> int:
+    """Pack 32-bit read-only `topology_info` (`HW_TOPOLOGY`) self-describing CSR word."""
+    clamped_kb = min(max(0, int(onchip_kb)), TOPOLOGY_ONCHIP_KB_MASK)
+    return (
+        (TOPOLOGY_MEM_LOCAL_BIT if mem_is_device_local else 0) |
+        ((int(phys_addr_bits)  & TOPOLOGY_PHYS_ADDR_BITS_MASK) << TOPOLOGY_PHYS_ADDR_BITS_SHIFT) |
+        ((int(cmdq_fifo_depth) & TOPOLOGY_CMDQ_DEPTH_MASK)     << TOPOLOGY_CMDQ_DEPTH_SHIFT) |
+        ((int(max_ring_order)  & TOPOLOGY_MAX_RING_ORDER_MASK) << TOPOLOGY_MAX_RING_ORDER_SHIFT) |
+        ((clamped_kb           & TOPOLOGY_ONCHIP_KB_MASK)      << TOPOLOGY_ONCHIP_KB_SHIFT)
+    ) & 0xFFFFFFFF
+
+
+# `HWTileDesc` Word 15 (`addr_space_cfg`) bitfield layout:
+W15_IN_SPACE_SHIFT     = 0
+W15_WEIGHT_SPACE_SHIFT = 3
+W15_EPI_SPACE_SHIFT    = 6
+W15_OUT_SPACE_SHIFT    = 9
+W15_IN2_SPACE_SHIFT    = 12
+W15_LUT_SPACE_SHIFT    = 15
+W15_SPACE_MASK         = 0x7
+W15_IRQ_FENCE          = 1 << 24
+W15_OP_SPACE_ID_SHIFT  = 25
+W15_DESC_OPCODE_SHIFT  = 28
+W15_DESC_OPCODE_MASK   = 0xF
+
+
+def pack_addr_space_cfg(
+    in_space:     int = int(AddrSpaceID.RAW),
+    weight_space: int = int(AddrSpaceID.RAW),
+    epi_space:    int = int(AddrSpaceID.RAW),
+    out_space:    int = int(AddrSpaceID.RAW),
+    in2_space:    int = int(AddrSpaceID.RAW),
+    lut_space:    int = int(AddrSpaceID.RAW),
+    irq_fence:    int | bool = 0,
+    op_space_id:  int = 0,
+    desc_opcode:  int = int(DescOpcode.TILE),
+) -> int:
+    """Pack 32-bit `HWTileDesc` `w15` (`addr_space_cfg`) word."""
+    return (
+        ((int(in_space)     & W15_SPACE_MASK)       << W15_IN_SPACE_SHIFT) |
+        ((int(weight_space) & W15_SPACE_MASK)       << W15_WEIGHT_SPACE_SHIFT) |
+        ((int(epi_space)    & W15_SPACE_MASK)       << W15_EPI_SPACE_SHIFT) |
+        ((int(out_space)    & W15_SPACE_MASK)       << W15_OUT_SPACE_SHIFT) |
+        ((int(in2_space)    & W15_SPACE_MASK)       << W15_IN2_SPACE_SHIFT) |
+        ((int(lut_space)    & W15_SPACE_MASK)       << W15_LUT_SPACE_SHIFT) |
+        (W15_IRQ_FENCE if irq_fence else 0) |
+        ((int(op_space_id)  & W15_SPACE_MASK)       << W15_OP_SPACE_ID_SHIFT) |
+        ((int(desc_opcode)  & W15_DESC_OPCODE_MASK) << W15_DESC_OPCODE_SHIFT)
+    ) & 0xFFFFFFFF
+
 
 class TileFlags(IntFlag):
-    """Per-tile on-chip table/cache residency & layout flags (`quant_cfg[31:24]` & `window_cfg`)."""
+    """Per-tile on-chip table/cache residency & layout flags (`quant_cfg[31:24]`)."""
     NONE            = 0
     REUSE_EPI       = 1 << 24  # `quant_cfg[24]`: reuse resident `EpilogueParamBuffer` when `epi_base` & mode match.
     SP_CACHE_RESET  = 1 << 25  # `quant_cfg[25]`: force `Spatial2DUnit` line-buffer tag invalidation on tile start.
     TILE_BLOCKED_IN = 1 << 26  # `quant_cfg[26]`: step GEMM/BMM input DMA offset by `TM*TK` per K-tile (`row_stride=TK`).
-    REUSE_LUT       = 1 << 31  # `window_cfg[31]`: reuse resident 256B `LutTableBuffer` on non-spatial ops.
+    REUSE_LUT       = 1 << 27  # `quant_cfg[27]`: reuse resident 256B `LutTableBuffer` across tiles (incl. SPATIAL2D).
 
 # `LayerDesc.reserved0` auxiliary bit on `ELEMWISE_ADD` / `ELEMWISE_MUL` / `BATCHED_MATMUL`:
 R0_PAD64_IN2 = 1 << 0  # Secondary input `in2` physical row stride includes `+64B` anti-conflict padding.
@@ -184,6 +290,13 @@ R0_PAD64_IN2 = 1 << 0  # Secondary input `in2` physical row stride includes `+64
 # `LayerDesc.reserved0` sub-operation codes for `OpType.TRANSPOSE_2D`:
 TRANSPOSE_SUBOP_MAT2D    = 0  # Batched 2D matrix transpose `[B, M, N] -> [B, N, M]`.
 TRANSPOSE_SUBOP_SWAP_MID = 1  # 4D middle-axis swap `[B, D1, D2, C] -> [B, D2, D1, C]`.
+
+# `LayerDesc.reserved0` auxiliary bit on `OpType.SOFTMAX`:
+SOFTMAX_R0_CAUSAL_MASK   = 1 << 0  # Lower-triangular causal Softmax (`aux_u16` = `c_valid_base` or `0->1`).
+
+# `LayerDesc.reserved0` source/index storage flags on `OpType.GATHER`:
+GATHER_R0_WEIGHT_TABLE   = 1 << 0  # Lookup table in `weights_blob + weight_pkg_off`; `int32` indices in `in_arena_off`.
+GATHER_R0_CONST_INDICES  = 1 << 1  # Lookup table in `in_arena_off`; constant `int32` indices in `weights_blob + weight_pkg_off`.
 
 # `window_cfg[7:4]` encoding for `W4A8` `GROUP_QUANT` (`flags.modifier_flag == 1` on `GEMM`):
 #   `grp_kt_shift = log2(group_size // tile_k)` in `0..4` (`bits[7:4]`; `bits[3:0]` stay 0 for `SPATIAL2D`).
@@ -213,9 +326,10 @@ class HWOpMode(IntEnum):
 
 class DMAOpSubMode(IntEnum):
     """Sub-operation selector (`window_cfg[7:0]`) when `HWOpMode.DMA_2D_OP` is active."""
-    COPY_2D    = 0  # 2D strided burst copy (`CONCAT`, `SLICE`, interior `PAD`).
-    FILL_CONST = 1  # 2D strided burst constant fill (`PAD` background `in_zp`).
-    RESIZE_NN  = 2  # Integer `sh x sw` nearest-neighbor spatial upsampling.
+    COPY_2D     = 0  # 2D strided burst copy (`CONCAT`, `SLICE`, interior `PAD`).
+    FILL_CONST  = 1  # 2D strided burst constant fill (`PAD` background `in_zp`).
+    RESIZE_NN   = 2  # Integer `sh x sw` nearest-neighbor spatial upsampling.
+    GATHER_ROWS = 3  # Streaming indirect row gather by `int32` index table at `in2_base`.
 
 
 class HWFeature(IntFlag):
@@ -472,19 +586,27 @@ def _dtypes_from_mask(mask: int) -> tuple[DType, ...]:
 @dataclass(frozen=True)
 class HardwareConfig:
     """Static parameterization of a synthesized LiteXNN Tile Engine instance."""
-    abi_version:        int                        = LITEXNN_ABI_VERSION
-    tile_m:             int                        = 16
-    tile_n:             int                        = 16
-    tile_k:             int                        = 16
-    simd_k:             int                        = 8
-    lanes_n:            int                        = 8
-    dma_bus_width:      int                        = 128
-    num_engines:        int                        = 1
-    features:           HWFeature                  = HWFeature.CNN
-    supported_dtypes:   tuple[DType, ...] | None   = None
-    sp_linebuf_bytes:   int                        = 16384
-    pw_chunk_bytes:     int                        = 1024
-    onchip_arena_bytes: int                        = 0
+    abi_version:         int                        = LITEXNN_ABI_VERSION
+    tile_m:              int                        = 16
+    tile_n:              int                        = 16
+    tile_k:              int                        = 16
+    simd_k:              int                        = 8
+    lanes_n:             int                        = 8
+    dma_bus_width:       int                        = 128
+    num_engines:         int                        = 1
+    features:            HWFeature                  = HWFeature.CNN
+    supported_dtypes:    tuple[DType, ...] | None   = None
+    sp_linebuf_bytes:    int                        = 16384
+    pw_chunk_bytes:      int                        = 1024
+    onchip_arena_bytes:  int                        = 0
+    phys_addr_width:     int                        = PHYS_ADDR_BITS
+    mem_is_device_local: bool                       = False
+    vram_bytes:          int                        = 0
+    dma_phys_offset:     int                        = 0
+    cmdq_fifo_depth:     int                        = 32
+    max_ring_order:      int                        = CMDQ_MAX_RING_ORDER
+    w4_dsp_lanes:        int | str | None           = "auto"
+    small_ram_style:     str                        = "auto"
 
     def __post_init__(self) -> None:
         parsed_feats = HWFeature.parse(self.features)
@@ -493,6 +615,31 @@ class HardwareConfig:
             object.__setattr__(self, "supported_dtypes", _derive_dtypes_for_features(parsed_feats))
         else:
             object.__setattr__(self, "supported_dtypes", tuple(DType(int(d)) for d in self.supported_dtypes))
+        w4_dsp = self.w4_dsp_lanes
+        if w4_dsp is None:
+            object.__setattr__(self, "w4_dsp_lanes", "auto")
+        elif isinstance(w4_dsp, str):
+            norm_w4 = w4_dsp.strip().lower()
+            if norm_w4 == "auto":
+                object.__setattr__(self, "w4_dsp_lanes", "auto")
+            else:
+                try:
+                    object.__setattr__(self, "w4_dsp_lanes", int(norm_w4, 0))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Unsupported w4_dsp_lanes={w4_dsp!r}; expected 'auto' or an integer in [0..lanes_n]."
+                    ) from exc
+        elif isinstance(w4_dsp, int) and not isinstance(w4_dsp, bool):
+            object.__setattr__(self, "w4_dsp_lanes", int(w4_dsp))
+        else:
+            raise TypeError(f"Unsupported w4_dsp_lanes type {type(w4_dsp).__name__}: {w4_dsp!r}")
+
+        ram_style = str(self.small_ram_style).strip().lower() if self.small_ram_style is not None else "auto"
+        if ram_style not in ("auto", "block", "distributed"):
+            raise ValueError(
+                f"Unsupported small_ram_style={self.small_ram_style!r}; expected 'auto', 'block', or 'distributed'."
+            )
+        object.__setattr__(self, "small_ram_style", ram_style)
 
     def validate(self) -> None:
         if self.tile_m <= 0 or self.tile_n <= 0 or self.tile_k <= 0:
@@ -526,10 +673,50 @@ class HardwareConfig:
             raise ValueError(
                 f"onchip_arena_bytes ({self.onchip_arena_bytes}) must be 0 or a 64B-aligned size <= {0xFFFF * 1024}."
             )
+        if self.phys_addr_width < 32 or self.phys_addr_width > 64:
+            raise ValueError(f"phys_addr_width ({self.phys_addr_width}) must be in [32..64].")
+        if self.vram_bytes < 0:
+            raise ValueError(f"vram_bytes ({self.vram_bytes}) must be >= 0.")
+        if self.dma_phys_offset < 0 or self.dma_phys_offset > 0xFFFFFFFF_FFFFFFFF:
+            raise ValueError(f"dma_phys_offset ({self.dma_phys_offset}) must be in [0..2^64-1].")
+        if self.cmdq_fifo_depth < 2 or (self.cmdq_fifo_depth & (self.cmdq_fifo_depth - 1)) != 0 or self.cmdq_fifo_depth > 128:
+            raise ValueError(f"cmdq_fifo_depth ({self.cmdq_fifo_depth}) must be a power of two in [2..128].")
+        if self.max_ring_order < CMDQ_MIN_RING_ORDER or self.max_ring_order > 31:
+            raise ValueError(f"max_ring_order ({self.max_ring_order}) must be in [{CMDQ_MIN_RING_ORDER}..31].")
+        if isinstance(self.w4_dsp_lanes, int) and (self.w4_dsp_lanes < 0 or self.w4_dsp_lanes > self.lanes_n):
+            raise ValueError(f"w4_dsp_lanes ({self.w4_dsp_lanes}) must be 'auto' or in [0..{self.lanes_n}].")
+        if self.small_ram_style not in ("auto", "block", "distributed"):
+            raise ValueError(f"small_ram_style ({self.small_ram_style!r}) must be 'auto', 'block', or 'distributed'.")
 
     @property
     def onchip_arena_kb(self) -> int:
         return self.onchip_arena_bytes // 1024
+
+    @property
+    def vram_bytes_lo(self) -> int:
+        return int(self.vram_bytes) & 0xFFFFFFFF
+
+    @property
+    def vram_bytes_hi(self) -> int:
+        return (int(self.vram_bytes) >> 32) & 0xFFFFFFFF
+
+    @property
+    def dma_phys_offset_lo(self) -> int:
+        return int(self.dma_phys_offset) & 0xFFFFFFFF
+
+    @property
+    def dma_phys_offset_hi(self) -> int:
+        return (int(self.dma_phys_offset) >> 32) & 0xFFFFFFFF
+
+    @property
+    def topology_info_word(self) -> int:
+        return pack_topology_info(
+            mem_is_device_local = bool(self.mem_is_device_local),
+            phys_addr_bits      = self.phys_addr_width,
+            cmdq_fifo_depth     = self.cmdq_fifo_depth,
+            max_ring_order      = self.max_ring_order,
+            onchip_kb           = self.onchip_arena_kb,
+        )
 
     @property
     def feature_mask(self) -> int:
@@ -604,7 +791,7 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
             reader = csv.reader(line for line in f if line.strip() and not line.startswith("#"))
             for row in reader:
                 if len(row) >= 3 and row[0] == "constant":
-                    k, v = row[1], row[2]
+                    k, v = row[1].strip().lower(), row[2]
                     try:
                         constants[k] = int(v, 0)
                     except ValueError:
@@ -647,20 +834,50 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
         onchip_kb_val = _get_int("onchip_arena_kb", "litexnn_onchip_arena_kb", -1)
         onchip_bytes_val = (onchip_kb_val * 1024) if onchip_kb_val >= 0 else d_cfg.onchip_arena_bytes
 
+    vram_lo = _get_int("vram_bytes_lo", "litexnn_vram_bytes_lo", -1)
+    vram_hi = _get_int("vram_bytes_hi", "litexnn_vram_bytes_hi", -1)
+    if "vram_bytes" in m_cfg and m_cfg["vram_bytes"] is not None:
+        vram_bytes_val = int(m_cfg["vram_bytes"])
+    elif vram_lo >= 0 or vram_hi >= 0:
+        vram_bytes_val = ((max(0, vram_hi) & 0xFFFFFFFF) << 32) | (max(0, vram_lo) & 0xFFFFFFFF)
+    else:
+        vram_bytes_val = d_cfg.vram_bytes
+
+    dma_off_lo = _get_int("dma_phys_offset_lo", "litexnn_dma_phys_offset_lo", -1)
+    dma_off_hi = _get_int("dma_phys_offset_hi", "litexnn_dma_phys_offset_hi", -1)
+    if "dma_phys_offset" in m_cfg and m_cfg["dma_phys_offset"] is not None:
+        dma_phys_offset_val = int(m_cfg["dma_phys_offset"])
+    elif dma_off_lo >= 0 or dma_off_hi >= 0:
+        dma_phys_offset_val = ((max(0, dma_off_hi) & 0xFFFFFFFF) << 32) | (max(0, dma_off_lo) & 0xFFFFFFFF)
+    else:
+        dma_phys_offset_val = d_cfg.dma_phys_offset
+
+    mem_local_val = bool(
+        m_cfg["mem_is_device_local"]
+        if ("mem_is_device_local" in m_cfg and m_cfg["mem_is_device_local"] is not None) else
+        _get_int("mem_is_device_local", "litexnn_mem_is_device_local", int(d_cfg.mem_is_device_local))
+    )
+
     cfg = HardwareConfig(
-        abi_version        = _get_int("abi_version",      "litexnn_hw_abi_version",   d_cfg.abi_version),
-        tile_m             = _get_int("tile_m",           "litexnn_tile_m",           d_cfg.tile_m),
-        tile_n             = _get_int("tile_n",           "litexnn_tile_n",           d_cfg.tile_n),
-        tile_k             = _get_int("tile_k",           "litexnn_tile_k",           d_cfg.tile_k),
-        simd_k             = _get_int("simd_k",           "litexnn_simd_k",           d_cfg.simd_k),
-        lanes_n            = _get_int("lanes_n",          "litexnn_lanes_n",          d_cfg.lanes_n),
-        dma_bus_width      = _get_int("dma_bus_width",    "litexnn_dma_bus_width",    d_cfg.dma_bus_width),
-        num_engines        = _get_int("num_engines",      "litexnn_num_engines",      d_cfg.num_engines),
-        features           = feats,
-        supported_dtypes   = dtypes_override,
-        sp_linebuf_bytes   = _get_int("sp_linebuf_bytes", "litexnn_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
-        pw_chunk_bytes     = _get_int("pw_chunk_bytes",   "litexnn_pw_chunk_bytes",   d_cfg.pw_chunk_bytes),
-        onchip_arena_bytes = onchip_bytes_val,
+        abi_version         = _get_int("abi_version",      "litexnn_hw_abi_version",   d_cfg.abi_version),
+        tile_m              = _get_int("tile_m",           "litexnn_tile_m",           d_cfg.tile_m),
+        tile_n              = _get_int("tile_n",           "litexnn_tile_n",           d_cfg.tile_n),
+        tile_k              = _get_int("tile_k",           "litexnn_tile_k",           d_cfg.tile_k),
+        simd_k              = _get_int("simd_k",           "litexnn_simd_k",           d_cfg.simd_k),
+        lanes_n             = _get_int("lanes_n",          "litexnn_lanes_n",          d_cfg.lanes_n),
+        dma_bus_width       = _get_int("dma_bus_width",    "litexnn_dma_bus_width",    d_cfg.dma_bus_width),
+        num_engines         = _get_int("num_engines",      "litexnn_num_engines",      d_cfg.num_engines),
+        features            = feats,
+        supported_dtypes    = dtypes_override,
+        sp_linebuf_bytes    = _get_int("sp_linebuf_bytes", "litexnn_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
+        pw_chunk_bytes      = _get_int("pw_chunk_bytes",   "litexnn_pw_chunk_bytes",   d_cfg.pw_chunk_bytes),
+        onchip_arena_bytes  = onchip_bytes_val,
+        phys_addr_width     = _get_int("phys_addr_width",  "litexnn_phys_addr_bits",   d_cfg.phys_addr_width),
+        mem_is_device_local = mem_local_val,
+        vram_bytes          = vram_bytes_val,
+        dma_phys_offset     = dma_phys_offset_val,
+        cmdq_fifo_depth     = _get_int("cmdq_fifo_depth",  "litexnn_cmdq_depth",       d_cfg.cmdq_fifo_depth),
+        max_ring_order      = _get_int("max_ring_order",   "litexnn_max_ring_order",   d_cfg.max_ring_order),
     )
     cfg.validate()
     return cfg
@@ -911,6 +1128,22 @@ class LayerDesc:
         return self.out_dtype & 0xFF
 
     @property
+    def quant_scheme_code(self) -> int:
+        return (self.out_dtype >> 8) & 0x07
+
+    @property
+    def in_onchip(self) -> bool:
+        return (self.out_dtype & LAYER_SPACE_IN_ONCHIP) != 0
+
+    @property
+    def in2_onchip(self) -> bool:
+        return (self.out_dtype & LAYER_SPACE_IN2_ONCHIP) != 0
+
+    @property
+    def out_onchip(self) -> bool:
+        return (self.out_dtype & LAYER_SPACE_OUT_ONCHIP) != 0
+
+    @property
     def in2_dtype_code(self) -> int:
         return int(DType.UINT8) if (self.reserved5 & SUBFLAG_IN2_UINT8) else int(DType.INT8)
 
@@ -1137,7 +1370,7 @@ class JobDesc:
         return cls(*struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
 
 
-@dataclass
+@dataclass(init=False)
 class HWTileDesc:
     """64-byte (`16 x uint32`, `512-bit`) little-endian hardware `CommandRing` tile descriptor (`litexnn_hw_tile_desc_t`)."""
     STRUCT_FMT = "<16I"
@@ -1158,7 +1391,66 @@ class HWTileDesc:
     window_cfg:     int = 0
     pad_zp_cfg:     int = 0
     tile_coord:     int = 0
-    desc_meta:      int = 0
+    addr_space_cfg: int = 0
+
+    def __init__(
+        self,
+        flags:          int = 0,
+        in_base:        int = 0,
+        weight_base:    int = 0,
+        epi_base:       int = 0,
+        out_base:       int = 0,
+        in_row_stride:  int = 0,
+        out_row_stride: int = 0,
+        k_len:          int = 0,
+        quant_cfg:      int = 0,
+        in2_base:       int = 0,
+        in2_stride:     int = 0,
+        spatial_cfg:    int = 0,
+        window_cfg:     int = 0,
+        pad_zp_cfg:     int = 0,
+        tile_coord:     int = 0,
+        addr_space_cfg: int = 0,
+        *,
+        desc_meta:      int | None = None,
+    ) -> None:
+        self.flags          = int(flags)
+        self.in_base        = int(in_base)
+        self.weight_base    = int(weight_base)
+        self.epi_base       = int(epi_base)
+        self.out_base       = int(out_base)
+        self.in_row_stride  = int(in_row_stride)
+        self.out_row_stride = int(out_row_stride)
+        self.k_len          = int(k_len)
+        self.quant_cfg      = int(quant_cfg)
+        self.in2_base       = int(in2_base)
+        self.in2_stride     = int(in2_stride)
+        self.spatial_cfg    = int(spatial_cfg)
+        self.window_cfg     = int(window_cfg)
+        self.pad_zp_cfg     = int(pad_zp_cfg)
+        self.tile_coord     = int(tile_coord)
+        self.addr_space_cfg = int(addr_space_cfg if desc_meta is None else desc_meta)
+
+    @property
+    def desc_meta(self) -> int:
+        return self.addr_space_cfg
+
+    @desc_meta.setter
+    def desc_meta(self, val: int) -> None:
+        self.addr_space_cfg = int(val)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, HWTileDesc):
+            return NotImplemented
+        return self.to_words() == other.to_words()
+
+    def __repr__(self) -> str:
+        return (
+            f"HWTileDesc(flags=0x{self.flags & 0xFFFFFFFF:08x}, in_base=0x{self.in_base & 0xFFFFFFFF:08x}, "
+            f"weight_base=0x{self.weight_base & 0xFFFFFFFF:08x}, epi_base=0x{self.epi_base & 0xFFFFFFFF:08x}, "
+            f"out_base=0x{self.out_base & 0xFFFFFFFF:08x}, quant_cfg=0x{self.quant_cfg & 0xFFFFFFFF:08x}, "
+            f"window_cfg=0x{self.window_cfg & 0xFFFFFFFF:08x}, addr_space_cfg=0x{self.addr_space_cfg & 0xFFFFFFFF:08x})"
+        )
 
     def to_words(self) -> tuple[int, ...]:
         return (
@@ -1177,7 +1469,7 @@ class HWTileDesc:
             int(self.window_cfg) & 0xFFFFFFFF,
             int(self.pad_zp_cfg) & 0xFFFFFFFF,
             int(self.tile_coord) & 0xFFFFFFFF,
-            int(self.desc_meta) & 0xFFFFFFFF,
+            int(self.addr_space_cfg) & 0xFFFFFFFF,
         )
 
     def pack(self) -> bytes:
@@ -1189,6 +1481,35 @@ class HWTileDesc:
         if len(buf) < cls.SIZE_BYTES:
             raise ValueError(f"Buffer too short for HWTileDesc ({len(buf)} < {cls.SIZE_BYTES}).")
         return cls(*struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
+
+    @classmethod
+    def make_set_base(
+        cls,
+        space_id:    int,
+        base_addr64: int,
+        irq_fence:   bool | int = False,
+    ) -> "HWTileDesc":
+        """Build an inline 64-bit `OP_SET_BASE` (`w15[31:28] = 0x1`) pseudo-descriptor."""
+        addr64 = int(base_addr64) & 0xFFFFFFFFFFFFFFFF
+        return cls(
+            in_base        = addr64 & 0xFFFFFFFF,
+            weight_base    = (addr64 >> 32) & 0xFFFFFFFF,
+            addr_space_cfg = pack_addr_space_cfg(
+                irq_fence   = irq_fence,
+                op_space_id = int(space_id),
+                desc_opcode = int(DescOpcode.OP_SET_BASE),
+            ),
+        )
+
+    @classmethod
+    def make_nop_fence(cls, irq_fence: bool | int = True) -> "HWTileDesc":
+        """Build an inline `OP_NOP_FENCE` (`w15[31:28] = 0x2`) barrier pseudo-descriptor."""
+        return cls(
+            addr_space_cfg = pack_addr_space_cfg(
+                irq_fence   = irq_fence,
+                desc_opcode = int(DescOpcode.OP_NOP_FENCE),
+            ),
+        )
 
 
 def pack_job_table(
@@ -1246,16 +1567,6 @@ def anti_conflict_row_stride(row_bytes: int) -> int:
     return rb
 
 
-def is_onchip_arena_offset(offset: int) -> bool:
-    """Return True when `offset` carries `LITEXNN_ONCHIP_DMA_FLAG` (`0x80000000`)."""
-    return (int(offset) & LITEXNN_ONCHIP_DMA_FLAG) != 0
-
-
-def strip_onchip_arena_flag(offset: int) -> int:
-    """Extract the 31-bit byte offset inside the On-Chip Block RAM Scratchpad."""
-    return int(offset) & LITEXNN_ONCHIP_OFFSET_MASK
-
-
 def compute_crc32(payload: bytes) -> int:
     """Compute unsigned 32-bit IEEE 802.3 CRC32 matching C soft-core verification."""
     return zlib.crc32(payload) & 0xFFFFFFFF
@@ -1277,6 +1588,10 @@ def compute_softmax_lut_quantized(
     clamp_min: int,
     clamp_max: int,
     out_dtype: np.dtype = np.int8,
+    *,
+    causal_mask: bool = False,
+    causal_base: int = 1,
+    seq_rows_per_head: int | None = None,
 ) -> np.ndarray:
     """Bit-exact deterministic integer Softmax over last axis (shared by U1, U3, and C runtime).
 
@@ -1294,14 +1609,17 @@ def compute_softmax_lut_quantized(
     exp_shift = int(exp_shift_arr)
     inv_out_q16 = max(1, int(math.floor((1.0 / float(out_scale)) * 65536.0 + 0.5)))
     return eval_softmax_rows_from_params(
-        x           = x,
-        exp_mult    = exp_mult,
-        exp_rshift  = exp_shift,
-        inv_out_q16 = inv_out_q16,
-        out_zp      = out_zp,
-        clamp_min   = clamp_min,
-        clamp_max   = clamp_max,
-        out_dtype   = out_dtype,
+        x                 = x,
+        exp_mult          = exp_mult,
+        exp_rshift        = exp_shift,
+        inv_out_q16       = inv_out_q16,
+        out_zp            = out_zp,
+        clamp_min         = clamp_min,
+        clamp_max         = clamp_max,
+        out_dtype         = out_dtype,
+        causal_mask       = causal_mask,
+        causal_base       = causal_base,
+        seq_rows_per_head = seq_rows_per_head,
     )
 
 
@@ -1314,31 +1632,74 @@ def eval_softmax_rows_from_params(
     clamp_min: int,
     clamp_max: int,
     out_dtype: np.dtype = np.int8,
+    *,
+    causal_mask: bool = False,
+    causal_base: int = 1,
+    seq_rows_per_head: int | None = None,
 ) -> np.ndarray:
     """Evaluate row-wise quantized Softmax strictly from integer epilogue parameters (0 float ops)."""
     orig_shape = x.shape
     c_len = int(orig_shape[-1])
     rows = x.reshape(-1, c_len).astype(np.int32)
     lut = np.asarray(SOFTMAX_EXP_LUT_Q16, dtype=np.int64)
+    eff_mult = 0 if (int(exp_mult) < 0 or int(exp_rshift) > 62) else int(exp_mult)
+    eff_rsh  = int(exp_rshift)
 
-    r_max = rows.max(axis=1, keepdims=True)
-    diffs = (r_max - rows).astype(np.int64)  # >= 0
+    if not causal_mask:
+        r_max = rows.max(axis=1, keepdims=True)
+        diffs = (r_max - rows).astype(np.int64)  # >= 0
 
-    prod = diffs * np.int64(exp_mult)
-    if exp_rshift > 0:
-        idx = (prod + (np.int64(1) << (exp_rshift - 1))) >> exp_rshift
-    else:
-        idx = prod
-    idx = np.clip(idx, 0, 512)
+        prod = diffs * np.int64(eff_mult)
+        if 0 < eff_rsh <= 47:
+            idx = (prod + (np.int64(1) << (eff_rsh - 1))) >> eff_rsh
+        elif eff_rsh == 0:
+            idx = prod
+        else:
+            idx = np.zeros_like(prod)
+        idx = np.clip(idx, 0, 512)
 
-    weights = lut[idx]  # [M, C], each in [0..65536], max element has diff=0 -> 65536 >= 1
-    sum_w = weights.sum(axis=1, keepdims=True)  # >= 65536
+        weights = lut[idx]  # [M, C], each in [0..65536], max element has diff=0 -> 65536 >= 1
+        sum_w = weights.sum(axis=1, keepdims=True)  # >= 65536
 
-    num = weights * np.int64(inv_out_q16)
-    den = sum_w << 16
-    q_scaled = ((num + (den >> 1)) // den) + np.int64(out_zp)
-    q_clamped = np.clip(q_scaled, int(clamp_min), int(clamp_max)).astype(out_dtype)
-    return q_clamped.reshape(orig_shape)
+        num = weights * np.int64(inv_out_q16)
+        den = sum_w << 16
+        q_in = np.minimum((num + (den >> 1)) // den, 512)
+        q_scaled = q_in + np.int64(out_zp)
+        q_clamped = np.clip(q_scaled, int(clamp_min), int(clamp_max)).astype(out_dtype)
+        return q_clamped.reshape(orig_shape)
+
+    tot_rows = int(rows.shape[0])
+    s_q = (
+        int(seq_rows_per_head)
+        if (seq_rows_per_head is not None and int(seq_rows_per_head) > 0)
+        else (int(orig_shape[-2]) if len(orig_shape) >= 2 else max(1, tot_rows))
+    )
+    c_base = max(1, int(causal_base))
+    masked_zero_q = int(np.clip(int(out_zp), int(clamp_min), int(clamp_max)))
+    out_2d = np.full((tot_rows, c_len), masked_zero_q, dtype=out_dtype)
+
+    for r_idx in range(tot_rows):
+        rv = min(c_len, c_base + (r_idx % s_q))
+        sub = rows[r_idx, :rv]
+        r_m = int(sub.max())
+        diffs = (r_m - sub).astype(np.int64)
+        prod = diffs * np.int64(eff_mult)
+        if 0 < eff_rsh <= 47:
+            idx = (prod + (np.int64(1) << (eff_rsh - 1))) >> eff_rsh
+        elif eff_rsh == 0:
+            idx = prod
+        else:
+            idx = np.zeros_like(prod)
+        idx = np.clip(idx, 0, 512)
+        w = lut[idx]
+        sum_w = np.int64(w.sum())
+        num = w * np.int64(inv_out_q16)
+        den = sum_w << 16
+        q_in = np.minimum((num + (den >> 1)) // den, 512)
+        q_scaled = q_in + np.int64(out_zp)
+        out_2d[r_idx, :rv] = np.clip(q_scaled, int(clamp_min), int(clamp_max)).astype(out_dtype)
+
+    return out_2d.reshape(orig_shape)
 
 
 # Deterministic 0-Float Integer LayerNorm & RMSNorm Evaluators -------------------------------------

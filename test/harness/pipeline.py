@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -156,6 +157,8 @@ class VerificationReport:
     fallbacks_verified:  int
     caps_gates_verified: int
     records:             list[SampleVerificationRecord] = field(default_factory=list)
+    xadc_telemetry:      dict[str, Any] = field(default_factory=dict)
+    elapsed_s:           float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -361,6 +364,8 @@ class VerificationPipeline:
         *,
         tiers: list[str] | tuple[str, ...] | str = ("ir", "emulator", "c_sw"),
         distributions: list[str] | tuple[str, ...] = ("uniform", "boundary", "checkerboard"),
+        mnist_samples: int = 0,
+        onchip_arena_kb: int | None = None,
         hw_config_override: HardwareConfig | None = None,
         hw_dir: Path | str | None = None,
         load_bitstream: bool = False,
@@ -374,15 +379,21 @@ class VerificationPipeline:
         seed: int = 1234,
     ) -> VerificationReport:
         """Compile and verify a list of `ModelSpec`s across all requested software, RTL, and FPGA tiers."""
+        t0_wall    = time.perf_counter()
         norm_tiers = self.normalize_tiers(tiers)
         want_fpga  = "fpga" in norm_tiers
         if want_fpga and hw_dir is None:
             raise ValueError("`--hw-dir` is required when `fpga` is included in `tiers`.")
 
+        default_oc_bytes = max(0, int(onchip_arena_kb)) * 1024 if onchip_arena_kb is not None else 0
         base_hw = (
             hw_config_override
             if hw_config_override is not None
-            else (load_hw_config_from_dir(hw_dir) if hw_dir is not None else HardwareConfig())
+            else (
+                load_hw_config_from_dir(hw_dir)
+                if hw_dir is not None
+                else HardwareConfig(onchip_arena_bytes=default_oc_bytes)
+            )
         )
 
         # Ensure at least one golden reference tier runs alongside `fpga`.
@@ -415,7 +426,7 @@ class VerificationPipeline:
             if spec.family == "mnist_real" and "mnist" not in [d.lower() for d in distributions]:
                 samples = load_mnist_samples(
                     target_shape = spec.input_shape,
-                    num_samples  = max(2, len(distributions)),
+                    num_samples  = max(2, len(distributions), int(mnist_samples)),
                     in_scale     = compiled.graph_ir.input_scale,
                     in_zp        = compiled.graph_ir.input_zp,
                     in_dtype     = compiled.graph_ir.input_dtype,
@@ -441,6 +452,7 @@ class VerificationPipeline:
                     distributions    = distributions if distributions else CANONICAL_DISTRIBUTIONS[:3],
                     seed             = seed + idx * 31,
                     external_samples = external_samples,
+                    mnist_samples    = max(0, int(mnist_samples)),
                 )
 
             use_primary_contracts = (target_cfg.features == spec.primary_features)
@@ -479,6 +491,7 @@ class VerificationPipeline:
                     "samples":     q_pairs,
                 })
 
+        xadc_telem: dict[str, Any] = {}
         if want_fpga and fpga_batch_entries:
             assert hw_dir is not None
             fpga_outs = run_onboard_fpga_batch(
@@ -493,6 +506,8 @@ class VerificationPipeline:
                 idle_timeout     = idle_timeout,
             )
             for (m_name, s_name), (fpga_arr, fpga_meta) in fpga_outs.items():
+                if not xadc_telem and isinstance(fpga_meta.get("xadc"), dict):
+                    xadc_telem = dict(fpga_meta["xadc"])
                 ref_tier, ref_arr, rec = golden_for_fpga[(m_name, s_name)]
                 assert_0ulp_byte_exact(
                     ref_arr,
@@ -519,4 +534,6 @@ class VerificationPipeline:
             fallbacks_verified  = tot_fb,
             caps_gates_verified = tot_caps,
             records             = all_records,
+            xadc_telemetry      = xadc_telem,
+            elapsed_s           = round(time.perf_counter() - t0_wall, 3),
         )

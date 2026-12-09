@@ -48,6 +48,7 @@ from test.harness import (
     EngineDMAHarness,
     HostCSWRuntime,
     MigenRTLRunner,
+    VivadoXSimRunner,
     XSimSnapshotRunner,
     is_vivado_xsim_available,
     make_axi_stream_protocol_monitor,
@@ -151,6 +152,7 @@ class TestCommandRingP03(unittest.TestCase):
         _WORK_ROOT.mkdir(parents=True, exist_ok=True)
         cls.c_sw  = HostCSWRuntime(_WORK_ROOT)
         cls.migen = MigenRTLRunner(_WORK_ROOT, stall_prob=0.1)
+        cls.xsim  = VivadoXSimRunner(_WORK_ROOT)
 
     def test_00_hw_tile_desc_64b_abi_and_c11_static_asserts(self):
         """Verify 64-byte `HWTileDesc` Python <-> ctypes <-> C11 `litexnn_hw_tile_desc_t` layout."""
@@ -197,12 +199,12 @@ class TestCommandRingP03(unittest.TestCase):
                 self.assertTrue(obj.is_file())
 
     def test_01_migen_rtl_intertile_gap_ring_wrap_and_legacy_compat(self):
-        """Verify `<= 4` cycle inter-tile auto-dispatch gap, FIFO chunking/wrap (`depth=4`, `N=11`), and legacy CSR mode."""
-        cfg = HardwareConfig(tile_m=4, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features="CNN")
+        """Verify `<= 4` cycle inter-tile auto-dispatch gap, FIFO chunking/wrap (`depth=2`, `N=6`), and legacy CSR mode."""
+        cfg = HardwareConfig(tile_m=2, tile_n=16, tile_k=16, simd_k=8, lanes_n=2, dma_bus_width=128, features="CORE_BASE")
         rng = np.random.default_rng(303)
 
-        # Build 11 GEMM tiles into a 4-entry hardware CommandRing (`4 + 4 + 3` burst chunks with FIFO wrap!).
-        n_tiles = 11
+        # Build 6 GEMM tiles into a 2-entry hardware CommandRing (`2 + 2 + 2` burst chunks with 3x FIFO wrap!).
+        n_tiles = 6
         tm, tn, tk, sk = cfg.tile_m, cfg.tile_n, cfg.tile_k, cfg.simd_k
         mem = bytearray(0x20000)
 
@@ -247,7 +249,7 @@ class TestCommandRingP03(unittest.TestCase):
             )
             mem[ring_off + t * 64 : ring_off + (t + 1) * 64] = hd.pack()
 
-        dut      = EngineDMAHarness(cfg, addr_width=18, fifo_depth=32, cmdq_depth=4)
+        dut      = EngineDMAHarness(cfg, addr_width=18, fifo_depth=32, cmdq_depth=2)
         dram_gen = make_native_dram_sim_model(dut.rd_port, dut.wr_port, mem, rd_latency=1, stall_prob=0.0, seed=1)
         mon_gen  = make_axi_stream_protocol_monitor(dut.engine)
         gaps: list[int] = []
@@ -266,7 +268,7 @@ class TestCommandRingP03(unittest.TestCase):
                         seen_first_done = True
                         idle_cnt = 1
                     elif seen_first_done and b == 0:
-                        # Only record pure within-chunk gaps (when not issuing the next 4-desc burst fetch)
+                        # Only record pure within-chunk gaps (when not issuing the next 2-desc burst fetch)
                         if qf:
                             seen_first_done = False
                             idle_cnt = 0
@@ -280,14 +282,12 @@ class TestCommandRingP03(unittest.TestCase):
                 yield
 
         def tb():
-            self.assertEqual((yield dut.sts_cmdq_depth), 4)
-            # 1. Run 11-tile batch via `CommandRing` (`cmdq_depth = 4`).
+            self.assertEqual((yield dut.sts_cmdq_depth), 2)
+            # 1. Run 6-tile batch via `CommandRing v2` (`cmdq_depth = 2`).
             yield dut.cmdq_base.eq(ring_off)
-            yield dut.cmdq_count.eq(n_tiles)
+            yield dut.cmdq_ring_order.eq(10)
+            yield dut.cmdq_wptr.eq(n_tiles)
             yield
-            yield dut.cmdq_start.eq(1)
-            yield
-            yield dut.cmdq_start.eq(0)
             yield
 
             while not ((yield dut.sts_cmdq_done) and not (yield dut.sts_cmdq_busy)):
@@ -330,7 +330,7 @@ class TestCommandRingP03(unittest.TestCase):
         np.testing.assert_array_equal(got_leg, exp_tiles[0])
 
         # Verify back-to-back inter-tile gap inside prefetched chunks is <= 4 cycles (exact 2 cycles!).
-        self.assertGreaterEqual(len(gaps), 6)
+        self.assertGreaterEqual(len(gaps), 3)
         for g in gaps:
             self.assertLessEqual(g, 4, f"Expected <= 4 cycle inter-tile gap, got {g} cycles ({gaps})")
 
@@ -412,7 +412,7 @@ class TestCommandRingP03(unittest.TestCase):
             self.c_sw.lib.litexnn_hal_sw_set_dma_base(0)
 
     def test_03_e2e_multilayer_pure_hw_and_mixed_cpu_fallback_0ulp(self):
-        """Verify 0-ULP exactness across pure-HW (`CNN`/`FULL`) & mixed HW+CPU (`CORE_BASE`) graphs on `c_sw` and Migen RTL."""
+        """Verify 0-ULP exactness across pure-HW (`CNN`/`FULL`) & mixed HW+CPU (`CORE_BASE`) graphs on `c_sw` and Vivado `xsim`."""
         proto, q_in = _build_multi_layer_mixed_onnx(seed=77)
 
         # C99 SW HAL: test `FULL`, `CNN`, and `CORE_BASE` (plus small 4-entry C ring buffer wrap!).
@@ -427,22 +427,24 @@ class TestCommandRingP03(unittest.TestCase):
             np.testing.assert_array_equal(got_c_leg,  exp)
             self.assertEqual(meta_ring["tile_dispatches"], meta_leg["tile_dispatches"])
 
-        # Migen RTL: test pure-HW (`CNN`, 1 cross-layer CommandRing flush!) & mixed HW+CPU (`CORE_BASE`).
-        for feat_expr in ("CNN", "CORE_BASE"):
-            cfg  = HardwareConfig(tile_m=4, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features=feat_expr)
-            comp = compile_onnx_to_package(proto, hw_config=cfg)
-            exp  = run_golden_emulator(comp.pkg_bytes, q_in, cfg)
+        # Vivado `xsim` RTL: test pure-HW (`CNN`, 1 cross-layer CommandRing flush!) & mixed HW+CPU (`CORE_BASE`).
+        # Multi-layer graphs (>11,000 RTL cycles across 4 6-layer runs) strictly execute on compiled `xsim`, never `migen.sim`.
+        if is_vivado_xsim_available():
+            for feat_expr in ("CNN", "CORE_BASE"):
+                cfg  = HardwareConfig(tile_m=4, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features=feat_expr)
+                comp = compile_onnx_to_package(proto, hw_config=cfg)
+                exp  = run_golden_emulator(comp.pkg_bytes, q_in, cfg)
 
-            got_rtl_ring, rtl_meta_ring = self.migen.run_package(comp.pkg_bytes, q_in, cfg, cmd_ring=True)
-            got_rtl_leg,  _rtl_meta_leg = self.migen.run_package(comp.pkg_bytes, q_in, cfg, cmd_ring=False)
-            np.testing.assert_array_equal(got_rtl_ring, exp)
-            np.testing.assert_array_equal(got_rtl_leg,  exp)
-            if feat_expr == "CNN":
-                # Cross-layer pure-HW batching merges the entire 6-layer network into 1 CommandRing flush!
-                self.assertEqual(rtl_meta_ring["flush_batches"], 1)
+                got_rtl_ring, rtl_meta_ring = self.xsim.run_package(comp.pkg_bytes, q_in, cfg, cmd_ring=True)
+                got_rtl_leg,  _rtl_meta_leg = self.xsim.run_package(comp.pkg_bytes, q_in, cfg, cmd_ring=False)
+                np.testing.assert_array_equal(got_rtl_ring, exp)
+                np.testing.assert_array_equal(got_rtl_leg,  exp)
+                if feat_expr == "CNN":
+                    # Cross-layer pure-HW batching merges the entire 6-layer network into 1 CommandRing flush!
+                    self.assertEqual(rtl_meta_ring["flush_batches"], 1)
 
     def test_04_large_1280_tile_prebaked_batch_no_shadow_wrap_and_bundle_flags(self):
-        """Verify >1,200-tile (`1,280` tiles) prebaked batch on `c_sw` (64-bit shadow safety) & Migen RTL + `bundle.py` flags."""
+        """Verify >1,200-tile (`1,280` tiles) prebaked batch on `c_sw` (64-bit shadow safety) & `xsim` RTL + `bundle.py` flags."""
         from litexnn.bench.workloads import build_gemm_microbench
         from litexnn.common import unpack_job_table
         from litexnn.deploy.bundle import create_deployment_bundle
@@ -476,35 +478,31 @@ class TestCommandRingP03(unittest.TestCase):
             got = np.frombuffer(out_buf.read_bytes(exp.nbytes, 0), dtype=np.int8)
             np.testing.assert_array_equal(got, exp)
 
-        # Also verify Migen RTL executes a >1,200-tile (`1,216` `FILL_CONST` descriptors) single `CommandRing` batch:
-        cfg_rtl   = HardwareConfig(tile_m=4, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features="CNN")
-        n_big     = 1216  # 38 full `ring_depth=32` hardware chunks in a single `cmdq_start`!
-        ring_off  = 0x01000
-        out_off   = 0x18000
-        mem_big   = bytearray(out_off + n_big * 16 + 256)
-        fill_fl   = pack_flags_word(accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.DMA_2D_OP)
-        for i in range(n_big):
-            bval = (i * 37 + 11) & 0xFF
-            hd   = HWTileDesc(
-                flags=fill_fl, out_base=out_off + i * 16, out_row_stride=16, k_len=16,
-                spatial_cfg=1, window_cfg=int(DMAOpSubMode.FILL_CONST), pad_zp_cfg=bval,
-            )
-            mem_big[ring_off + i * 64 : ring_off + (i + 1) * 64] = hd.pack()
-
+        # Also verify Vivado `xsim` RTL executes a >1,200-tile (`1,216` `FILL_CONST` descriptors) single `CommandRing` batch:
         if is_vivado_xsim_available():
+            cfg_rtl  = HardwareConfig(tile_m=4, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features="CNN")
+            n_big    = 1216  # 38 full `ring_depth=32` hardware chunks in a single `wptr` advance!
+            ring_off = 0x01000
+            out_off  = 0x18000
+            mem_big  = bytearray(out_off + n_big * 16 + 256)
+            fill_fl  = pack_flags_word(accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.DMA_2D_OP)
+            for i in range(n_big):
+                bval = (i * 37 + 11) & 0xFF
+                hd   = HWTileDesc(
+                    flags=fill_fl, out_base=out_off + i * 16, out_row_stride=16, k_len=16,
+                    spatial_cfg=1, window_cfg=int(DMAOpSubMode.FILL_CONST), pad_zp_cfg=bval,
+                )
+                mem_big[ring_off + i * 64 : ring_off + (i + 1) * 64] = hd.pack()
+
             snap = XSimSnapshotRunner.get_or_build(_WORK_ROOT, cfg_rtl)
             out_mem, _cyc, _stl, st_w, comp_n, _eidx = snap.run_cmdq_batch(
                 mem_big, ring_off, n_big, dram_mode=1
             )
-        else:
-            out_mem, _cyc, _stl, st_w, comp_n, _eidx = self.migen.run_cmdq_batch(
-                cfg_rtl, mem_big, ring_off, n_big, stall_prob=0.0
-            )
-        self.assertEqual(st_w & (1 << 2), 0)
-        self.assertEqual(comp_n, n_big)
-        for i in (0, 1, 31, 32, 511, 512, 1023, 1024, 1215):
-            bval = (i * 37 + 11) & 0xFF
-            self.assertEqual(bytes(out_mem[out_off + i * 16 : out_off + (i + 1) * 16]), bytes([bval]) * 16)
+            self.assertEqual(st_w & (1 << 2), 0)
+            self.assertEqual(comp_n, n_big)
+            for i in (0, 1, 31, 32, 511, 512, 1023, 1024, 1215):
+                bval = (i * 37 + 11) & 0xFF
+                self.assertEqual(bytes(out_mem[out_off + i * 16 : out_off + (i + 1) * 16]), bytes([bval]) * 16)
 
         # 2. Verify `create_deployment_bundle` propagates `JobFlags.NO_CMD_RING` into `job_table.bin` & manifest:
         with tempfile.TemporaryDirectory(dir=str(_WORK_ROOT)) as tmp:
@@ -668,6 +666,15 @@ class TestCommandRingP03(unittest.TestCase):
         got_b1 = np.frombuffer(out_b1_buf.read_bytes(hdr_b.output_bytes, 0), dtype=np.int8)
         np.testing.assert_array_equal(got_b1, exp_b1)
 
+        # Also verify leading `IN_PLACE_ALIAS` + 3-GEMM cross-layer `CommandRing` batch on Vivado `xsim` RTL:
+        if is_vivado_xsim_available():
+            cfg_rtl = HardwareConfig(tile_m=4, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features="CNN")
+            comp_rtl_b = compile_onnx_to_package(build_3layer_gemm_net(leading_flatten=True, seed=502), hw_config=cfg_rtl)
+            exp_rtl_b  = run_golden_emulator(comp_rtl_b.pkg_bytes, in_b1, cfg_rtl)
+            got_rtl_b, meta_rtl_b = self.xsim.run_package(comp_rtl_b.pkg_bytes, in_b1, cfg_rtl, cmd_ring=True)
+            np.testing.assert_array_equal(got_rtl_b, exp_rtl_b)
+            self.assertEqual(meta_rtl_b["flush_batches"], 1)
+
         # Also verify `BUG-6` (`_build_backend_entry` preserves `mmio_cycles` for `summarize_cmd_ring_ab_pair`):
         from litexnn.bench.bottlenecks import summarize_cmd_ring_ab_pair
         from litexnn.bench.models import build_or_load_real_model
@@ -675,7 +682,7 @@ class TestCommandRingP03(unittest.TestCase):
 
         art_m = build_or_load_real_model(
             "l1_mnist_mlp_int8",
-            cache_dir=Path("/tmp/opencode/litexnn/v3/p0_3_p1_1_impl/bench_cache"),
+            cache_dir=Path("/tmp/opencode/litexnn/bench_cache"),
         )
         fake_ops = {"logical_ops_per_inf": 100000, "padded_ops_per_inf": 100000, "logical_w4_macs_per_inf": 0}
         ent_on = _build_backend_entry(

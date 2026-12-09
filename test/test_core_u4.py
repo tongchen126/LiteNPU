@@ -364,7 +364,7 @@ class TestCoreU4(unittest.TestCase):
             yield dut.quant_cfg.fields.out_zp.eq(zp_y & 0xFF)
             yield dut.quant_cfg.fields.clamp_min.eq(clamp_min & 0xFF)
             yield dut.quant_cfg.fields.clamp_max.eq(clamp_max & 0xFF)
-            yield dut.ctrl.fields.irq_enable.eq(1)
+            yield dut.irq_enable.fields.fence_done.eq(1)
 
             for c in range(k_chunks):
                 is_first = (c == 0)
@@ -394,7 +394,8 @@ class TestCoreU4(unittest.TestCase):
                 self.assertEqual((yield dut.status.fields.busy), 0)
                 self.assertEqual((yield dut.status.fields.dma_err), 0)
                 self.assertEqual((yield dut.status.fields.cfg_err), 0)
-                self.assertEqual((yield dut.irq), 1)
+                # v4 Phase 1B abolishes single-tile `status.done` IRQ storms (`irq` stays 0 on single-tile done).
+                self.assertEqual((yield dut.irq), 0)
                 perf_total[0] += (yield dut.perf_cycles.status)
                 perf_total[1] += (yield dut.perf_stall_cycles.status)
 
@@ -749,16 +750,17 @@ class TestCoreU4(unittest.TestCase):
             yield
             yield from _kick_and_wait()
 
-            # Pass 2: `m_valid = 1` with `REUSE_LUT` bit (`window_cfg[31]=1`) while pointing `in2_stride`
+            # Pass 2: `m_valid = 1` with `REUSE_LUT` bit (`quant_cfg[27]=1`) while pointing `in2_stride`
             # at `lut_b_base` -> must reuse cached `lut_a` without reloading `lut_b`!
             yield dut.flags.fields.m_valid.eq(1)
             yield dut.in2_stride.storage.eq(lut_b_base)
-            yield dut.window_cfg.storage.eq(1 << 31)
+            yield dut.quant_cfg.fields.reuse_lut.eq(1)
             yield dut.out_base.storage.eq(out_slot1)
             yield
             yield from _kick_and_wait()
 
             # Pass 3: standalone `LUT_ACT` (`m_valid = 3`, `REUSE_LUT = 0`) loading `lut_b` on `x_full[:3, :16]`.
+            yield dut.quant_cfg.fields.reuse_lut.eq(0)
             yield dut.flags.fields.op_mode.eq(int(HWOpMode.LUT_ACT))
             yield dut.flags.fields.fused_lut.eq(0)
             yield dut.flags.fields.asym_w_zp.eq(0)
@@ -887,6 +889,15 @@ class TestCoreU4(unittest.TestCase):
             "perf_cycles", "perf_stall_cycles",
             "feature_mask", "in2_base", "in2_stride",
             "spatial_cfg", "window_cfg", "pad_zp_cfg", "tile_coord",
+            "addr_space_cfg",
+            *[
+                name
+                for s_idx in range(8)
+                for name in (f"base_reg{s_idx}_lo", f"base_reg{s_idx}_hi")
+            ],
+            "dma_timeout_cycles",
+            "irq_status", "irq_enable",
+            "topology_info", "vram_bytes_lo", "vram_bytes_hi",
         ]
         self.assertEqual(csr_names, expected_csrs)
 

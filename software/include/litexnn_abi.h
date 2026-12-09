@@ -17,12 +17,92 @@
 extern "C" {
 #endif
 
-#define LITEXNN_PKG_MAGIC       0x4E4E584Cu /* "LXNN" */
-#define LITEXNN_ABI_VERSION     2u
-#define LITEXNN_ALIGN_BYTES     64u
+#define LITEXNN_PKG_MAGIC           0x4E4E584Cu /* "LXNN" */
+#define LITEXNN_ABI_VERSION         3u
+#define LITEXNN_ALIGN_BYTES         64u
+#ifndef LITEXNN_PHYS_ADDR_BITS
+#define LITEXNN_PHYS_ADDR_BITS      48u
+#endif
+#define LITEXNN_DMA_TIMEOUT_DEFAULT 0x00100000u
 
-#define LITEXNN_ONCHIP_DMA_FLAG    0x80000000u
-#define LITEXNN_ONCHIP_OFFSET_MASK 0x7FFFFFFFu
+/* 3-bit logical address space identifier (`0..7`) in `HWTileDesc` `w15` (`addr_space_cfg`) */
+typedef enum {
+    LITEXNN_SPACE_RAW     = 0, /* `BASE_REG[0]` (default 0, raw physical offset) */
+    LITEXNN_SPACE_WEIGHTS = 1, /* Resident model weights / parameter tables */
+    LITEXNN_SPACE_ARENA   = 2, /* Dynamic activation scratch arena */
+    LITEXNN_SPACE_INPUT   = 3, /* Primary input buffer */
+    LITEXNN_SPACE_OUTPUT  = 4, /* Primary output buffer */
+    LITEXNN_SPACE_AUX_KV  = 5, /* Auxiliary / persistent KV-Cache state space */
+    LITEXNN_SPACE_LUT     = 6, /* Lookup table / auxiliary parameter space */
+    LITEXNN_SPACE_ONCHIP  = 7  /* On-Chip synchronous BRAM `OnChipArenaScratchpad` */
+} litexnn_addr_space_id_t;
+
+/* 4-bit hardware descriptor opcode in `w15[31:28]` (`HWTileDesc.addr_space_cfg`) */
+typedef enum {
+    LITEXNN_DESC_OP_TILE      = 0x0, /* Execute standard 64B `TileEngine` operator descriptor */
+    LITEXNN_DESC_OP_SET_BASE  = 0x1, /* Inline 64-bit `BASE_REG[op_space_id]` update + cache invalidate */
+    LITEXNN_DESC_OP_NOP_FENCE = 0x2  /* No-op barrier pseudo-descriptor (`rptr++`, optional `IRQ_FENCE`) */
+} litexnn_desc_opcode_t;
+
+/* `CommandRing v2` ring order limits & default */
+#define LITEXNN_CMDQ_MIN_RING_ORDER     5u  /* 2^5  = 32 descriptors (2 KiB) */
+#define LITEXNN_CMDQ_MAX_RING_ORDER     16u /* 2^16 = 65536 descriptors (4 MiB) */
+#define LITEXNN_CMDQ_DEFAULT_RING_ORDER 10u /* 2^10 = 1024 descriptors (64 KiB) */
+
+/* Standard W1C `irq_status` / `irq_enable` bit definitions */
+#define LITEXNN_IRQ_FENCE_DONE          (1u << 0)
+#define LITEXNN_IRQ_ERR_HALT            (1u << 1)
+
+/* `topology_info` (`HW_TOPOLOGY`) read-only self-describing CSR layout */
+#define LITEXNN_TOPOLOGY_MEM_LOCAL_BIT        (1u << 0)
+#define LITEXNN_TOPOLOGY_PHYS_ADDR_BITS_SHIFT 1u
+#define LITEXNN_TOPOLOGY_PHYS_ADDR_BITS_MASK  0x7Fu
+#define LITEXNN_TOPOLOGY_CMDQ_DEPTH_SHIFT     8u
+#define LITEXNN_TOPOLOGY_CMDQ_DEPTH_MASK      0xFFu
+#define LITEXNN_TOPOLOGY_MAX_RING_ORDER_SHIFT 16u
+#define LITEXNN_TOPOLOGY_MAX_RING_ORDER_MASK  0x1Fu
+#define LITEXNN_TOPOLOGY_ONCHIP_KB_SHIFT      21u
+#define LITEXNN_TOPOLOGY_ONCHIP_KB_MASK       0x7FFu
+
+/* `HWTileDesc` Word 15 (`addr_space_cfg`) bitfield constants */
+#define LITEXNN_W15_IN_SPACE_SHIFT     0u
+#define LITEXNN_W15_WEIGHT_SPACE_SHIFT 3u
+#define LITEXNN_W15_EPI_SPACE_SHIFT    6u
+#define LITEXNN_W15_OUT_SPACE_SHIFT    9u
+#define LITEXNN_W15_IN2_SPACE_SHIFT    12u
+#define LITEXNN_W15_LUT_SPACE_SHIFT    15u
+#define LITEXNN_W15_SPACE_MASK         0x7u
+#define LITEXNN_W15_IRQ_FENCE          (1u << 24)
+#define LITEXNN_W15_OP_SPACE_ID_SHIFT  25u
+#define LITEXNN_W15_DESC_OPCODE_SHIFT  28u
+#define LITEXNN_W15_DESC_OPCODE_MASK   0xFu
+
+static inline uint32_t litexnn_pack_addr_space_cfg(
+    uint8_t in_space,
+    uint8_t weight_space,
+    uint8_t epi_space,
+    uint8_t out_space,
+    uint8_t in2_space,
+    uint8_t lut_space,
+    uint8_t irq_fence,
+    uint8_t op_space_id,
+    uint8_t desc_opcode)
+{
+    return (((uint32_t)in_space     & LITEXNN_W15_SPACE_MASK)       << LITEXNN_W15_IN_SPACE_SHIFT)     |
+           (((uint32_t)weight_space & LITEXNN_W15_SPACE_MASK)       << LITEXNN_W15_WEIGHT_SPACE_SHIFT) |
+           (((uint32_t)epi_space    & LITEXNN_W15_SPACE_MASK)       << LITEXNN_W15_EPI_SPACE_SHIFT)    |
+           (((uint32_t)out_space    & LITEXNN_W15_SPACE_MASK)       << LITEXNN_W15_OUT_SPACE_SHIFT)    |
+           (((uint32_t)in2_space    & LITEXNN_W15_SPACE_MASK)       << LITEXNN_W15_IN2_SPACE_SHIFT)    |
+           (((uint32_t)lut_space    & LITEXNN_W15_SPACE_MASK)       << LITEXNN_W15_LUT_SPACE_SHIFT)    |
+           ((irq_fence != 0u) ? LITEXNN_W15_IRQ_FENCE : 0u)                                            |
+           (((uint32_t)op_space_id  & LITEXNN_W15_SPACE_MASK)       << LITEXNN_W15_OP_SPACE_ID_SHIFT)  |
+           (((uint32_t)desc_opcode  & LITEXNN_W15_DESC_OPCODE_MASK) << LITEXNN_W15_DESC_OPCODE_SHIFT);
+}
+
+/* `litexnn_layer_desc_t.out_dtype` (`uint16`) high bits `[15:13]` selecting `LITEXNN_SPACE_ONCHIP` */
+#define LITEXNN_LAYER_SPACE_IN_ONCHIP  (1u << 13)
+#define LITEXNN_LAYER_SPACE_IN2_ONCHIP (1u << 14)
+#define LITEXNN_LAYER_SPACE_OUT_ONCHIP (1u << 15)
 
 #define LITEXNN_PAD64_MIN_STRIDE   1024u
 #define LITEXNN_PAD64_CONFLICT_MOD 512u
@@ -70,7 +150,8 @@ typedef enum {
     LITEXNN_OP_PAD               = 0x1E,
     LITEXNN_OP_TRANSPOSE_2D      = 0x1F,
     LITEXNN_OP_LAYERNORM         = 0x20,
-    LITEXNN_OP_RMSNORM           = 0x21
+    LITEXNN_OP_RMSNORM           = 0x21,
+    LITEXNN_OP_GATHER            = 0x22
 } litexnn_op_t;
 
 /* Fused activation / clamp modes (matches litexnn.common.ActType) */
@@ -113,6 +194,13 @@ typedef enum {
 
 /* `LayerDesc.reserved0` auxiliary bit on `ELEMWISE_ADD / ELEMWISE_MUL / BATCHED_MATMUL` */
 #define LITEXNN_R0_PAD64_IN2               (1u << 0)
+
+/* `LayerDesc.reserved0` causal mask bit on `LITEXNN_OP_SOFTMAX` (`aux_u16` = `c_valid_base`) */
+#define LITEXNN_SOFTMAX_R0_CAUSAL_MASK     (1u << 0)
+
+/* `LayerDesc.reserved0` source-location flags on `LITEXNN_OP_GATHER` */
+#define LITEXNN_GATHER_R0_WEIGHT_TABLE     (1u << 0)
+#define LITEXNN_GATHER_R0_CONST_INDICES    (1u << 1)
 
 /* LayerDesc `reserved5` (`sub_flags`) bits */
 #define LITEXNN_SUBFLAG_IN2_UINT8         (1u << 0)

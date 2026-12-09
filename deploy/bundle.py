@@ -171,7 +171,7 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
     expected_len = int(model_meta["input_bytes"])
     in_dt_raw    = model_meta.get("input_dtype", "INT8")
     in_dt        = DType[in_dt_raw] if isinstance(in_dt_raw, str) else DType(int(in_dt_raw))
-    in_np_dt     = np.uint8 if in_dt == DType.UINT8 else np.int8
+    in_np_dt     = np.int32 if in_dt == DType.INT32 else (np.uint8 if in_dt == DType.UINT8 else np.int8)
 
     if isinstance(raw_input, (bytes, bytearray, memoryview)):
         b = bytes(raw_input)
@@ -185,7 +185,9 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
             raw_input = np.load(p)
         elif p.suffix.lower() == ".npz":
             npz = np.load(p)
-            if "inputs_u8" in npz:
+            if "inputs_i32" in npz:
+                raw_input = npz["inputs_i32"][0]
+            elif "inputs_u8" in npz:
                 raw_input = npz["inputs_u8"][0]
             elif "inputs_i8" in npz:
                 raw_input = npz["inputs_i8"][0]
@@ -201,7 +203,9 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
             return b
 
     arr = np.asarray(raw_input)
-    if np.issubdtype(arr.dtype, np.floating):
+    if in_dt == DType.INT32:
+        b = (np.rint(arr) if np.issubdtype(arr.dtype, np.floating) else arr).astype(np.int32).reshape(-1).tobytes()
+    elif np.issubdtype(arr.dtype, np.floating):
         in_scale = model_meta.get("input_scale")
         if in_scale is None:
             raise ValueError("Floating-point input tensor requires `input_scale` in model metadata.")

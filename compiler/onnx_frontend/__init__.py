@@ -37,6 +37,7 @@ from litexnn.compiler.onnx_frontend.ops_pointwise import (
 )
 from litexnn.compiler.onnx_frontend.ops_transformer import (
     emit_norm_layer,
+    emit_softmax_layer,
     handle_argmax_node,
     handle_norm_node,
     handle_pow_node,

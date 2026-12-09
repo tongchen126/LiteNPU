@@ -582,16 +582,35 @@ def evaluate_graph_ir(
                 np.repeat(np.repeat(x, sh, axis=0), sw, axis=1)
             ).view(out_np_dt)
 
+        elif layer.op_type == OpType.GATHER:
+            if layer.weights_nhwc_i8 is not None:
+                tbl_2d  = layer.weights_nhwc_i8.view(out_np_dt)
+                idx_vec = x.astype(np.int64, copy=False).reshape(-1)
+            elif layer.gather_indices_i32 is not None:
+                tbl_2d  = x.view(out_np_dt).reshape(-1, layer.out_c)
+                idx_vec = np.asarray(layer.gather_indices_i32, dtype=np.int64).reshape(-1)
+            else:
+                tbl_2d  = x.view(out_np_dt).reshape(-1, layer.out_c)
+                idx_vec = env[layer.inputs[1]].astype(np.int64, copy=False).reshape(-1)
+            v_lim = int(layer.vocab_rows) if int(layer.vocab_rows) > 0 else int(tbl_2d.shape[0])
+            if np.any(idx_vec < 0) or np.any(idx_vec >= v_lim):
+                raise ValueError(f"GATHER index out of bounds [0, {v_lim}) on layer '{layer.name}'.")
+            gathered = np.ascontiguousarray(tbl_2d[idx_vec])
+            env[layer.output] = gathered.reshape(layer.out_h, layer.out_w, layer.out_c)
+
         elif layer.op_type == OpType.SOFTMAX:
             pre_dt = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
             y_sm   = compute_softmax_lut_quantized(
                 x.view(_np_dtype_for(layer.in_dtype)),
-                in_scale  = layer.in1_scale,
-                out_scale = layer.out_scale,
-                out_zp    = layer.out_zp,
-                clamp_min = layer.clamp_min,
-                clamp_max = layer.clamp_max,
-                out_dtype = _np_dtype_for(pre_dt),
+                in_scale          = layer.in1_scale,
+                out_scale         = layer.out_scale,
+                out_zp            = layer.out_zp,
+                clamp_min         = layer.clamp_min,
+                clamp_max         = layer.clamp_max,
+                out_dtype         = _np_dtype_for(pre_dt),
+                causal_mask       = bool(layer.causal_mask),
+                causal_base       = max(1, int(layer.causal_base)),
+                seq_rows_per_head = max(1, int(layer.out_w)),
             )
             if layer.fused_lut and layer.lut_bytes is not None:
                 lut_arr = np.frombuffer(layer.lut_bytes, dtype=np.uint8)

@@ -15,11 +15,22 @@ from litex.soc.interconnect import stream
 from litex.soc.interconnect.csr import *
 
 from litexnn.common import (
+    AddrSpaceID,
+    DMAOpSubMode,
     DType,
+    DescOpcode,
     HWFeature,
     HWOpMode,
     HardwareConfig,
     is_w4_double_k,
+)
+from litexnn.core.csr_defs import (
+    attach_cmdq_engine_ports,
+    attach_engine_csrs,
+    build_w1c_irq_logic,
+    drive_readonly_cap_csrs,
+    pack_engine_flags_expr,
+    pack_engine_quant_expr,
 )
 from litexnn.core.pe import SIMDPEArray
 from litexnn.core.accum import TileAccumulator
@@ -38,6 +49,7 @@ from litexnn.core.subengine import (
     act_issue_dma_cmd,
     drive_dma_cmd_1d,
     drive_dma_cmd_2d,
+    make_dma_cmd_layout,
     mux_dma_cmd_2to1,
     mux_dma_cmd_3to1,
     mux_dma_wr_data_2to1,
@@ -73,7 +85,7 @@ class TileEngine(LiteXModule):
                        `NormReduceEngine` (`LAYERNORM`, `RMSNORM`, `ROW_SOFTMAX`).
       - `LOWBIT`: Adds `WeightUnpacker` (`W4A8` `INT4`/`UINT4` 2x-K MAC & `GROUP_QUANT`).
     """
-    def __init__(self, cfg: HardwareConfig | None = None, cmdq_depth: int = 32):
+    def __init__(self, cfg: HardwareConfig | None = None, cmdq_depth: int = 32, cdc_mode: bool = False):
         if cfg is None:
             cfg = HardwareConfig()
         cfg.validate()
@@ -116,92 +128,41 @@ class TileEngine(LiteXModule):
         self.has_lowbit      = has_lowbit
         self.double_k_4b     = double_k_4b
 
+        addr_bits  = cfg.phys_addr_width
+        cmd_layout = make_dma_cmd_layout(addr_bits)
+
         # Bus-agnostic DMA stream & handshake ports.
-        self.rd_cmd     = stream.Endpoint(DMA_CMD_LAYOUT)
-        self.rd_data    = stream.Endpoint([("data", cfg.dma_bus_width)])
-        self.wr_cmd     = stream.Endpoint(DMA_CMD_LAYOUT)
-        self.wr_data    = stream.Endpoint([("data", cfg.dma_bus_width)])
-        self.wr_done    = Signal(reset=1)
-        self.dma_err    = Signal()
-        self.soft_reset = Signal()
-        self.irq        = Signal()
+        self.rd_cmd            = stream.Endpoint(cmd_layout)
+        self.rd_data           = stream.Endpoint([("data", cfg.dma_bus_width)])
+        self.wr_cmd            = stream.Endpoint(cmd_layout)
+        self.wr_data           = stream.Endpoint([("data", cfg.dma_bus_width)])
+        self.wr_done           = Signal(reset=1)
+        self.dma_err           = Signal()
+        self.dma_timeout_err   = Signal()
+        self.dma_draining      = Signal()
+        self.dma_timeout_limit = Signal(32)
+        self.dma_abort         = Signal()
+        self.soft_reset        = Signal()
+        self.irq               = Signal()
 
-        # Capability CSRs (Read-Only, offsets 0x00..0x08 preserved).
-        self.caps0      = CSRStatus(32, reset=cfg.hw_caps_word0, description="Hardware capabilities word 0: [31:24]=abi, [23:16]=simd_k, [15:8]=lanes_n, [7:0]=dma_bytes.")
-        self.caps1      = CSRStatus(32, reset=cfg.hw_caps_word1, description="Hardware capabilities word 1: [31:24]=tile_m, [23:16]=tile_n, [15:8]=tile_k, [7:0]=num_engines.")
-        self.dtype_mask = CSRStatus(32, reset=cfg.dtype_mask,    description="Bitmask of supported DType encodings (bit `d` = 1 when DType `d` is supported).")
+        # Canonical Single-Source-of-Truth Engine CSRs (`0x00..0xB4`) & `CommandRing v2` Ports.
+        attach_engine_csrs(self, cfg, cmdq_depth=cmdq_depth)
+        attach_cmdq_engine_ports(self, addr_bits=addr_bits, cmdq_depth=cmdq_depth)
 
-        # Control & Status CSRs (offsets 0x0C..0x14 preserved).
-        self.ctrl = CSRStorage(fields=[
-            CSRField("start",      offset=0, size=1, pulse=True, description="Pulse 1 to start tile or streaming op execution."),
-            CSRField("soft_reset", offset=1, size=1, pulse=True, description="Pulse 1 to reset tile FSM, flags, LUT cache, and performance counters."),
-            CSRField("irq_enable", offset=2, size=1, reset=0,    description="Enable level interrupt output `irq` while `status.done == 1`."),
-        ])
-        self.status = CSRStatus(fields=[
-            CSRField("busy",    offset=0, size=1, description="1 while Tile Engine is executing an operation."),
-            CSRField("done",    offset=1, size=1, description="1 when the last started operation has completed (and writes drained)."),
-            CSRField("dma_err", offset=2, size=1, description="1 if TensorDMA reported an alignment or bus error."),
-            CSRField("cfg_err", offset=3, size=1, description="1 if configuration (`op_mode`, `k_len`, `m_valid`, or `dtype`) was invalid."),
-        ])
-        self.flags = CSRStorage(fields=[
-            CSRField("accum_init",     offset=0,  size=1, reset=1,               description="1 to overwrite accumulator on first K-step; 0 to accumulate onto existing partial sum."),
-            CSRField("accum_out",      offset=1,  size=1, reset=1,               description="1 to run epilogue requantization and write output tile to `out_base`."),
-            CSRField("per_channel",    offset=2,  size=1, reset=1,               description="1 to index per-channel epilogue record `n`; 0 to broadcast record `0`."),
-            CSRField("op_mode",        offset=3,  size=5, reset=0,               description="Hardware execution mode (`HWOpMode`: 0=GEMM, 4=ADD, 5=MUL, 6=LUT_ACT, 7=DMA_2D_OP)."),
-            CSRField("in_dtype",       offset=8,  size=4, reset=int(DType.INT8), description="Input 1 element DType code."),
-            CSRField("w_dtype",        offset=12, size=4, reset=int(DType.INT8), description="Weight / Input 2 element DType code."),
-            CSRField("m_valid",        offset=16, size=8, reset=0,               description="Active row count in [1..TILE_M]; 0 selects full TILE_M."),
-            CSRField("out_dtype",      offset=24, size=4, reset=0,               description="Output element DType code (0 or INT8 -> INT8; UINT8 -> UINT8)."),
-            CSRField("fused_lut",      offset=28, size=1, reset=0,               description="1 to pass epilogue output bytes through 256B LUT before packing."),
-            CSRField("asym_w_zp",      offset=29, size=1, reset=0,               description="1 to apply `- w_zp * row_sum_x` asymmetric weight zero-point compensation."),
-            CSRField("modifier_flag",  offset=30, size=1, reset=0,               description="1 for `BROADCAST_IN2` (`[1,1,C]` on `in2`) or `TRANSPOSE_B`."),
-            CSRField("spatial_im2col", offset=31, size=1, reset=0,               description="1 for on-the-fly 2D spatial sliding window (`SPATIAL2D`)."),
-        ])
-
-        # Tile Address & Dimension CSRs (offsets 0x18..0x3C preserved).
-        self.in_base        = CSRStorage(32, description="Primary input sub-matrix byte base offset in DMA memory.")
-        self.weight_base    = CSRStorage(32, description="Packed weight tile byte base offset in DMA memory.")
-        self.epi_base       = CSRStorage(32, description="Channel epilogue table (`12 * TN` bytes) base offset in DMA memory.")
-        self.out_base       = CSRStorage(32, description="Output sub-matrix byte base offset in DMA memory.")
-        self.in_row_stride  = CSRStorage(32, description="Input 1 matrix row byte stride.")
-        self.out_row_stride = CSRStorage(32, description="Output matrix row byte stride.")
-        self.k_len          = CSRStorage(32, description="Reduction depth `K` (GEMM) or `row_bytes` / `pixel_bytes` (Pointwise/DMA).")
-        self.quant_cfg      = CSRStorage(fields=[
-            CSRField("out_zp",          offset=0,  size=8, reset=0,    description="Output zero-point byte (`int8` for INT8, `uint8` for UINT8)."),
-            CSRField("clamp_min",       offset=8,  size=8, reset=0x80, description="Output minimum clamp byte (`int8` for INT8, `uint8` for UINT8)."),
-            CSRField("clamp_max",       offset=16, size=8, reset=0x7F, description="Output maximum clamp byte (`int8` for INT8, `uint8` for UINT8)."),
-            CSRField("reuse_epi",       offset=24, size=1, reset=0,    description="1 to reuse resident `EpilogueParamBuffer` when `epi_base` and format match."),
-            CSRField("sp_cache_reset",  offset=25, size=1, reset=0,    description="1 to force `Spatial2DUnit` on-chip line-buffer invalidation on tile start."),
-            CSRField("tile_blocked_in", offset=26, size=1, reset=0,    description="1 when GEMM/BMM input is tile-blocked `[M/TM, K/TK, TM, TK]` (`+TM*TK` per K-tile)."),
-        ])
-
-        # Performance Telemetry CSRs (Read-Only, offsets 0x38..0x3C).
-        self.perf_cycles       = CSRStatus(32, description="Total clock cycles elapsed during the most recent execution.")
-        self.perf_stall_cycles = CSRStatus(32, description="DMA command/data stall cycles elapsed during the most recent execution.")
-
-        # Extended Capability & Operator Parameter CSRs (appended at offsets 0x40..0x58).
-        self.feature_mask = CSRStatus(32, reset=cfg.feature_mask, description="Synthesized `HWFeature` capability bitmask.")
-        self.in2_base     = CSRStorage(32, description="Secondary input byte base offset (`ELEMWISE_ADD/MUL`, `BMM`, or `SPATIAL2D` `c_blocks`).")
-        self.in2_stride   = CSRStorage(32, description="Secondary input row byte stride, or 256B `lut_base` on GEMM/SPATIAL2D/LUT_ACT.")
-        self.spatial_cfg  = CSRStorage(32, description="[31:16]=in_h, [15:0]=in_w or streaming `num_rows`.")
-        self.window_cfg   = CSRStorage(32, description="[31:28]=kh, [27:24]=kw, [23:20]=sh, [19:16]=sw, [15:12]=dh, [11:8]=dw, [7:0]=aux_mode.")
-        self.pad_zp_cfg   = CSRStorage(32, description="[31:24]=pad_t, [23:16]=pad_l, [15:8]=in2_zp, [7:0]=in_zp.")
-        self.tile_coord   = CSRStorage(32, description="[31:16]=out_w, [15:0]=oh_start (`ow_start` in `in2_base[31:16]`) for `SPATIAL2D`.")
-
-        # Hardware Tile Descriptor Ring (`CommandRing`) ports (exposed as `LiteXNNCore.cmdq` CSRs
-        # after `ev` & `sched` so legacy `0x00..0x78` CSR byte offsets remain 100% unchanged).
-        self.cmdq_depth       = cmdq_depth
-        self.cmdq_start_i     = Signal()
-        self.cmdq_abort_i     = Signal()
-        self.cmdq_base_i      = Signal(32)
-        self.cmdq_count_i     = Signal(32)
-        self.cmdq_busy_o      = Signal()
-        self.cmdq_done_o      = Signal()
-        self.cmdq_err_o       = Signal()
-        self.cmdq_dma_err_o   = Signal()
-        self.cmdq_cfg_err_o   = Signal()
-        self.cmdq_completed_o = Signal(32)
-        self.cmdq_err_idx_o   = Signal(32)
+        # Internal `BASE_REG[0..7]` effective readback & async `_EngineCDCBridge` single-event ports.
+        self.cdc_mode_i         = Signal()
+        self.cdc_csr_base_we_i  = Signal()
+        self.cdc_csr_base_idx_i = Signal(4)
+        self.cdc_csr_base_dat_i = Signal(32)
+        self.op_base_ev_we_o    = Signal()
+        self.op_base_ev_space_o = Signal(3)
+        self.op_base_ev_lo_o    = Signal(32)
+        self.op_base_ev_hi_o    = Signal(32)
+        self.eff_base_lo_o      = [Signal(32, name=f"eff_base_lo_s{s}") for s in range(8)]
+        self.eff_base_hi_o      = [Signal(32, name=f"eff_base_hi_s{s}") for s in range(8)]
+        self.op_base_gen_o      = Signal(16)
+        self.fence_done_pulse_o = Signal()
+        self.err_halt_pulse_o   = Signal()
 
         # Datapath, Buffer Wrappers & Sub-Engine Submodules.
         tm          = cfg.tile_m
@@ -271,14 +232,32 @@ class TileEngine(LiteXModule):
         n_dma_clients   = 1 + int(has_pointwise) + int(has_transformer)
         dma_ops_mux_idx = 1
         norm_mux_idx    = 2 if has_pointwise else 1
-        self.dma_mux    = ResetInserter()(DMAStreamMux(dma_bus_width=dw, n_clients=n_dma_clients))
-        self.cmd_ring   = CommandRing(dma_bus_width=dw, ring_depth=cmdq_depth)
+        self.dma_mux    = ResetInserter()(
+            DMAStreamMux(dma_bus_width=dw, n_clients=n_dma_clients, phys_addr_bits=addr_bits)
+        )
+        self.cmd_ring   = CommandRing(
+            dma_bus_width   = dw,
+            ring_depth      = cmdq_depth,
+            phys_addr_width = addr_bits,
+            small_ram_style = cfg.small_ram_style,
+        )
 
         if has_pointwise:
-            self.lut_buf   = LutTableBuffer(dma_bus_width=dw, drain_lanes=drain_lanes)
+            self.lut_buf   = LutTableBuffer(
+                dma_bus_width   = dw,
+                drain_lanes     = drain_lanes,
+                small_ram_style = cfg.small_ram_style,
+            )
             self.pointwise = PointwiseEngine(cfg=cfg, drain_lanes=drain_lanes)
             self.dma_ops   = ResetInserter()(
-                DMA2DOpEngine(dma_bus_width=dw, tile_m=tm, tile_k=tk, max_pixel_bytes=tm * tk)
+                DMA2DOpEngine(
+                    dma_bus_width   = dw,
+                    tile_m          = tm,
+                    tile_k          = tk,
+                    max_pixel_bytes = tm * tk,
+                    phys_addr_width = addr_bits,
+                    small_ram_style = cfg.small_ram_style,
+                )
             )
         if has_spatial2d:
             self.spatial2d = ResetInserter()(Spatial2DUnit(cfg))
@@ -286,9 +265,11 @@ class TileEngine(LiteXModule):
             self.transpose   = ResetInserter()(TileTransposeUnit(cfg))
             self.norm_reduce = ResetInserter()(
                 NormReduceEngine(
-                    dma_bus_width = dw,
-                    tile_m        = tm,
-                    max_row_bytes = 2048,
+                    dma_bus_width   = dw,
+                    tile_m          = tm,
+                    max_row_bytes   = 2048,
+                    phys_addr_width = addr_bits,
+                    small_ram_style = cfg.small_ram_style,
                 )
             )
         if has_lowbit:
@@ -297,17 +278,22 @@ class TileEngine(LiteXModule):
         # # #
 
         # Internal Main Compute + Pointwise DMA Stream Quartet (Client 0 on `DMAStreamMux`).
-        main_rd_cmd  = stream.Endpoint(DMA_CMD_LAYOUT, name="main_rd_cmd")
+        main_rd_cmd  = stream.Endpoint(cmd_layout, name="main_rd_cmd")
         main_rd_data = stream.Endpoint([("data", dw)], name="main_rd_data")
-        main_wr_cmd  = stream.Endpoint(DMA_CMD_LAYOUT, name="main_wr_cmd")
+        main_wr_cmd  = stream.Endpoint(cmd_layout, name="main_wr_cmd")
         main_wr_data = stream.Endpoint([("data", dw)], name="main_wr_data")
-        ld_rd_cmd    = stream.Endpoint(DMA_CMD_LAYOUT, name="ld_rd_cmd")
-        base_rd_cmd  = stream.Endpoint(DMA_CMD_LAYOUT, name="base_rd_cmd")
-        gemm_wr_cmd  = stream.Endpoint(DMA_CMD_LAYOUT, name="gemm_wr_cmd")
-        cp_wr_cmd    = stream.Endpoint(DMA_CMD_LAYOUT, name="cp_wr_cmd")
+        ld_rd_cmd    = stream.Endpoint(cmd_layout, name="ld_rd_cmd")
+        base_rd_cmd  = stream.Endpoint(cmd_layout, name="base_rd_cmd")
+        gemm_wr_cmd  = stream.Endpoint(cmd_layout, name="gemm_wr_cmd")
+        cp_wr_cmd    = stream.Endpoint(cmd_layout, name="cp_wr_cmd")
         cp_wr_data   = stream.Endpoint([("data", dw)], name="cp_wr_data")
 
         busy_reg        = Signal()
+        prep_start_r    = Signal()
+        prep_cfg_ok_r   = Signal(reset_less=True)
+        prep_addr_ovf_r = Signal(reset_less=True)
+        prep_mux_sel_r  = Signal(self.dma_mux.sel_next.nbits, reset_less=True)
+        prep_words_r    = [Signal(32, name=f"prep_w{i}", reset_less=True) for i in range(16)]
         launch_go       = Signal()
         launch_go.attr.add(("max_fanout", "32"))
         active_pw_op    = Signal()
@@ -339,18 +325,24 @@ class TileEngine(LiteXModule):
         run_can_reuse_epi  = Signal(reset_less=True)
         run_can_reuse_lut  = Signal(reset_less=True)
         run_sp_cache_reset = Signal(reset_less=True)
-        run_effm           = Signal(effm_bits, reset_less=True)
-        run_in_base        = Signal(32, reset_less=True)
-        run_weight_base    = Signal(32, reset_less=True)
-        run_epi_base       = Signal(32, reset_less=True)
-        run_out_base       = Signal(32, reset_less=True)
-        run_in_row_stride  = Signal(32, reset_less=True)
-        run_out_row_stride = Signal(32, reset_less=True)
-        run_k_len          = Signal(32, reset_less=True)
-        run_in2_stride     = Signal(32, reset_less=True)
-        run_zp_i16         = Signal((16, True), reset_less=True)
-        run_cmin_i16       = Signal((16, True), reset_less=True)
-        run_cmax_i16       = Signal((16, True), reset_less=True)
+        run_effm            = Signal(effm_bits, reset_less=True)
+        run_in_base         = Signal(addr_bits, reset_less=True)
+        run_weight_base     = Signal(addr_bits, reset_less=True)
+        run_epi_base        = Signal(addr_bits, reset_less=True)
+        run_out_base        = Signal(addr_bits, reset_less=True)
+        run_lut_base        = Signal(addr_bits, reset_less=True)
+        run_in_onchip       = Signal(reset_less=True)
+        run_weight_onchip   = Signal(reset_less=True)
+        run_epi_onchip      = Signal(reset_less=True)
+        run_out_onchip      = Signal(reset_less=True)
+        run_lut_onchip      = Signal(reset_less=True)
+        run_in_row_stride   = Signal(32, reset_less=True)
+        run_out_row_stride  = Signal(32, reset_less=True)
+        run_k_len           = Signal(32, reset_less=True)
+        run_in2_stride      = Signal(32, reset_less=True)
+        run_zp_i16          = Signal((16, True), reset_less=True)
+        run_cmin_i16        = Signal((16, True), reset_less=True)
+        run_cmax_i16        = Signal((16, True), reset_less=True)
         run_pad_zp_cfg      = Signal(32, reset_less=True)
         run_spatial_cfg     = Signal(32, reset_less=True)
         run_tile_blocked_in = Signal(reset_less=True)
@@ -383,51 +375,101 @@ class TileEngine(LiteXModule):
         eff_reuse_epi       = Signal()
         eff_sp_cache_reset  = Signal()
         eff_tile_blocked_in = Signal()
+        eff_reuse_lut       = Signal()
         eff_in2_base        = Signal(32)
-        eff_in2_stride     = Signal(32)
-        eff_spatial_cfg    = Signal(32)
-        eff_window_cfg     = Signal(32)
-        eff_pad_zp_cfg     = Signal(32)
-        eff_tile_coord     = Signal(32)
+        eff_in2_stride      = Signal(32)
+        eff_spatial_cfg     = Signal(32)
+        eff_window_cfg      = Signal(32)
+        eff_pad_zp_cfg      = Signal(32)
+        eff_tile_coord      = Signal(32)
+        eff_addr_space_cfg  = Signal(32)
 
-        cw = self.cmd_ring.active_words
+        eff_in_space        = Signal(3)
+        eff_weight_space    = Signal(3)
+        eff_epi_space       = Signal(3)
+        eff_out_space       = Signal(3)
+        eff_in2_space       = Signal(3)
+        eff_lut_space       = Signal(3)
+        eff_desc_opcode     = Signal(4)
+
+        cw         = self.cmd_ring.active_words
+        csr_flags  = Signal(32)
+        csr_quant  = Signal(32)
+        raw_words  = [Signal(32, name=f"raw_cfg_w{i}") for i in range(16)]
+        csr_w_srcs = [
+            csr_flags,
+            self.in_base.storage,
+            self.weight_base.storage,
+            self.epi_base.storage,
+            self.out_base.storage,
+            self.in_row_stride.storage,
+            self.out_row_stride.storage,
+            self.k_len.storage,
+            csr_quant,
+            self.in2_base.storage,
+            self.in2_stride.storage,
+            self.spatial_cfg.storage,
+            self.window_cfg.storage,
+            self.pad_zp_cfg.storage,
+            self.tile_coord.storage,
+            self.addr_space_cfg.storage,
+        ]
         self.comb += [
             cmdq_sel.eq(self.cmd_ring.active),
-            eff_accum_init.eq(Mux(cmdq_sel, cw[0][0],     self.flags.fields.accum_init)),
-            eff_accum_out.eq(Mux(cmdq_sel, cw[0][1],      self.flags.fields.accum_out)),
-            eff_per_channel.eq(Mux(cmdq_sel, cw[0][2],    self.flags.fields.per_channel)),
-            eff_op_mode.eq(Mux(cmdq_sel, cw[0][3:8],      self.flags.fields.op_mode)),
-            eff_in_dtype.eq(Mux(cmdq_sel, cw[0][8:12],    self.flags.fields.in_dtype)),
-            eff_w_dtype.eq(Mux(cmdq_sel, cw[0][12:16],    self.flags.fields.w_dtype)),
-            eff_m_valid.eq(Mux(cmdq_sel, cw[0][16:24],    self.flags.fields.m_valid)),
-            eff_out_dtype.eq(Mux(cmdq_sel, cw[0][24:28],  self.flags.fields.out_dtype)),
-            eff_fused_lut.eq(Mux(cmdq_sel, cw[0][28],     self.flags.fields.fused_lut)),
-            eff_asym_w_zp.eq(Mux(cmdq_sel, cw[0][29],     self.flags.fields.asym_w_zp)),
-            eff_modifier_flag.eq(Mux(cmdq_sel, cw[0][30], self.flags.fields.modifier_flag)),
-            eff_spatial_im2col.eq(Mux(cmdq_sel, cw[0][31], self.flags.fields.spatial_im2col)),
-            eff_in_base.eq(Mux(cmdq_sel, cw[1],        self.in_base.storage)),
-            eff_weight_base.eq(Mux(cmdq_sel, cw[2],    self.weight_base.storage)),
-            eff_epi_base.eq(Mux(cmdq_sel, cw[3],       self.epi_base.storage)),
-            eff_out_base.eq(Mux(cmdq_sel, cw[4],       self.out_base.storage)),
-            eff_in_row_stride.eq(Mux(cmdq_sel, cw[5],  self.in_row_stride.storage)),
-            eff_out_row_stride.eq(Mux(cmdq_sel, cw[6], self.out_row_stride.storage)),
-            eff_k_len.eq(Mux(cmdq_sel, cw[7],          self.k_len.storage)),
-            eff_out_zp.eq(Mux(cmdq_sel, cw[8][0:8],     self.quant_cfg.fields.out_zp)),
-            eff_clamp_min.eq(Mux(cmdq_sel, cw[8][8:16], self.quant_cfg.fields.clamp_min)),
-            eff_clamp_max.eq(Mux(cmdq_sel, cw[8][16:24], self.quant_cfg.fields.clamp_max)),
-            eff_reuse_epi.eq(Mux(cmdq_sel, cw[8][24],       self.quant_cfg.fields.reuse_epi)),
-            eff_sp_cache_reset.eq(Mux(cmdq_sel, cw[8][25],  self.quant_cfg.fields.sp_cache_reset)),
-            eff_tile_blocked_in.eq(Mux(cmdq_sel, cw[8][26], self.quant_cfg.fields.tile_blocked_in)),
-            eff_in2_base.eq(Mux(cmdq_sel, cw[9],       self.in2_base.storage)),
-            eff_in2_stride.eq(Mux(cmdq_sel, cw[10],    self.in2_stride.storage)),
-            eff_spatial_cfg.eq(Mux(cmdq_sel, cw[11],   self.spatial_cfg.storage)),
-            eff_window_cfg.eq(Mux(cmdq_sel, cw[12],    self.window_cfg.storage)),
-            eff_pad_zp_cfg.eq(Mux(cmdq_sel, cw[13],    self.pad_zp_cfg.storage)),
-            eff_tile_coord.eq(Mux(cmdq_sel, cw[14],    self.tile_coord.storage)),
+            csr_flags.eq(pack_engine_flags_expr(self.flags)),
+            csr_quant.eq(pack_engine_quant_expr(self.quant_cfg)),
+            *[raw_words[i].eq(Mux(cmdq_sel, cw[i], csr_w_srcs[i])) for i in range(16)],
+        ]
+        ew = [Signal(32, name=f"eff_w{i}") for i in range(16)]
+        self.comb += [
+            *[ew[i].eq(Mux(busy_reg, prep_words_r[i], raw_words[i])) for i in range(16)],
+            eff_accum_init.eq(ew[0][0]),
+            eff_accum_out.eq(ew[0][1]),
+            eff_per_channel.eq(ew[0][2]),
+            eff_op_mode.eq(ew[0][3:8]),
+            eff_in_dtype.eq(ew[0][8:12]),
+            eff_w_dtype.eq(ew[0][12:16]),
+            eff_m_valid.eq(ew[0][16:24]),
+            eff_out_dtype.eq(ew[0][24:28]),
+            eff_fused_lut.eq(ew[0][28]),
+            eff_asym_w_zp.eq(ew[0][29]),
+            eff_modifier_flag.eq(ew[0][30]),
+            eff_spatial_im2col.eq(ew[0][31]),
+            eff_in_base.eq(ew[1]),
+            eff_weight_base.eq(ew[2]),
+            eff_epi_base.eq(ew[3]),
+            eff_out_base.eq(ew[4]),
+            eff_in_row_stride.eq(ew[5]),
+            eff_out_row_stride.eq(ew[6]),
+            eff_k_len.eq(ew[7]),
+            eff_out_zp.eq(ew[8][0:8]),
+            eff_clamp_min.eq(ew[8][8:16]),
+            eff_clamp_max.eq(ew[8][16:24]),
+            eff_reuse_epi.eq(ew[8][24]),
+            eff_sp_cache_reset.eq(ew[8][25]),
+            eff_tile_blocked_in.eq(ew[8][26]),
+            eff_reuse_lut.eq(ew[8][27]),
+            eff_in2_base.eq(ew[9]),
+            eff_in2_stride.eq(ew[10]),
+            eff_spatial_cfg.eq(ew[11]),
+            eff_window_cfg.eq(ew[12]),
+            eff_pad_zp_cfg.eq(ew[13]),
+            eff_tile_coord.eq(ew[14]),
+            eff_addr_space_cfg.eq(ew[15]),
+            eff_in_space.eq(eff_addr_space_cfg[0:3]),
+            eff_weight_space.eq(eff_addr_space_cfg[3:6]),
+            eff_epi_space.eq(eff_addr_space_cfg[6:9]),
+            eff_out_space.eq(eff_addr_space_cfg[9:12]),
+            eff_in2_space.eq(eff_addr_space_cfg[12:15]),
+            eff_lut_space.eq(eff_addr_space_cfg[15:18]),
+            eff_desc_opcode.eq(eff_addr_space_cfg[28:32]),
         ]
 
+        tile_rst   = Signal()
+        abort_tile = Signal()
         self.comb += [
-            self.dma_mux.reset.eq(self.ctrl.fields.soft_reset),
+            tile_rst.eq(self.ctrl.fields.soft_reset | self.cmdq_abort_i),
+            self.dma_mux.reset.eq(tile_rst | abort_tile),
             self.dma_mux.connect_client(0, main_rd_cmd, main_rd_data, main_wr_cmd, main_wr_data),
             *mux_dma_cmd_2to1(self.rd_cmd, self.cmd_ring.fetching, self.cmd_ring.rd_cmd, self.dma_mux.rd_cmd),
             self.cmd_ring.rd_data.valid.eq(self.cmd_ring.fetching & self.rd_data.valid),
@@ -497,7 +539,6 @@ class TileEngine(LiteXModule):
             self.comb += base_rd_cmd.connect(main_rd_cmd)
 
         # Mode Decode & Sub-Engine Wiring ----------------------------------------------------------
-        abort_tile     = Signal()
         dma_err_r      = Signal()
         op_mode        = Signal(5)
         is_gemm        = Signal()
@@ -530,16 +571,185 @@ class TileEngine(LiteXModule):
         start_effm    = Signal(effm_bits)
         ld_active_reg = Signal()
 
+        # 64-Bit `BASE_REG[0..7]` Relocation (CSR + `OP_SET_BASE`), Readback & Cache Invalidation --
+        base_regs_phys = [Signal(addr_bits, name=f"base_reg_phys_s{s}") for s in range(7)]
+        base_hi_oob    = [Signal(           name=f"base_hi_oob_s{s}")   for s in range(7)]
+        any_base_chg   = Signal()
+        base_cache_inv = Signal()
+        base_chg_terms = []
+
+        for s_idx, (lo_csr, hi_csr) in enumerate(self.base_reg_pairs):
+            half_specs = (
+                (0, lo_csr, self.cmd_ring.op_set_base_lo, self.eff_base_lo_o[s_idx]),
+                (1, hi_csr, self.cmd_ring.op_set_base_hi, self.eff_base_hi_o[s_idx]),
+            )
+            for half_i, csr_obj, op_val_sig, eff_out_sig in half_specs:
+                k            = 2 * s_idx + half_i
+                npu_val      = Signal(32, name=f"bnpu_val_k{k}")
+                cdc_we_k     = Signal(    name=f"bcdc_we_k{k}")
+                half_csr_chg = Signal(    name=f"bcsr_chg_k{k}")
+                eff_half     = Signal(32, name=f"beff_half_k{k}")
+                base_chg_terms.append(half_csr_chg)
+
+                if cdc_mode:
+                    self.comb += [
+                        cdc_we_k.eq(self.cdc_csr_base_we_i & (self.cdc_csr_base_idx_i == k)),
+                        half_csr_chg.eq(cdc_we_k),
+                        eff_half.eq(Mux(cdc_we_k, self.cdc_csr_base_dat_i, npu_val)),
+                        eff_out_sig.eq(eff_half),
+                        csr_obj.dev_rd_data.eq(eff_half),
+                    ]
+                    self.sync += [
+                        If(self.cmd_ring.op_set_base_we & (self.cmd_ring.op_set_base_space == s_idx),
+                            npu_val.eq(op_val_sig),
+                        ).Elif(cdc_we_k,
+                            npu_val.eq(self.cdc_csr_base_dat_i),
+                        ),
+                    ]
+                else:
+                    prev_csr  = Signal(32, name=f"prev_bcsr_k{k}")
+                    ovr_en    = Signal(    name=f"bovr_en_k{k}")
+                    ovr_val   = Signal(32, name=f"bovr_val_k{k}")
+                    local_chg = Signal(    name=f"blocal_chg_k{k}")
+
+                    self.comb += [
+                        local_chg.eq(csr_obj.re | (csr_obj.storage != prev_csr)),
+                        cdc_we_k.eq(self.cdc_csr_base_we_i & (self.cdc_csr_base_idx_i == k)),
+                        half_csr_chg.eq(Mux(self.cdc_mode_i, cdc_we_k, local_chg)),
+                        eff_half.eq(
+                            Mux(
+                                self.cdc_mode_i,
+                                Mux(cdc_we_k, self.cdc_csr_base_dat_i, npu_val),
+                                Mux(ovr_en & ~local_chg, ovr_val, csr_obj.storage),
+                            )
+                        ),
+                        eff_out_sig.eq(eff_half),
+                        csr_obj.dev_rd_data.eq(eff_half),
+                    ]
+                    self.sync += [
+                        prev_csr.eq(csr_obj.storage),
+                        If(self.cmd_ring.op_set_base_we & (self.cmd_ring.op_set_base_space == s_idx),
+                            ovr_en.eq(1),
+                            ovr_val.eq(op_val_sig),
+                            npu_val.eq(op_val_sig),
+                        ).Elif(self.cdc_mode_i,
+                            If(cdc_we_k,
+                                npu_val.eq(self.cdc_csr_base_dat_i),
+                            ),
+                        ).Elif(local_chg,
+                            ovr_en.eq(0),
+                        ),
+                    ]
+            if s_idx < 7:
+                full_64 = Signal(64, name=f"base_reg64_s{s_idx}")
+                self.comb += [
+                    full_64.eq(Cat(self.eff_base_lo_o[s_idx], self.eff_base_hi_o[s_idx])),
+                    base_regs_phys[s_idx].eq(full_64[:addr_bits]),
+                    base_hi_oob[s_idx].eq((full_64[addr_bits:64] != 0) if addr_bits < 64 else Constant(0, 1)),
+                ]
+
+        any_chg_expr = Constant(0, 1)
+        for term in base_chg_terms:
+            any_chg_expr = any_chg_expr | term
+        self.comb += [
+            any_base_chg.eq(any_chg_expr),
+            base_cache_inv.eq(self.cmd_ring.op_set_base_we | any_base_chg | tile_rst),
+            self.op_base_ev_we_o.eq(self.cmd_ring.op_set_base_we),
+            self.op_base_ev_space_o.eq(self.cmd_ring.op_set_base_space),
+            self.op_base_ev_lo_o.eq(self.cmd_ring.op_set_base_lo),
+            self.op_base_ev_hi_o.eq(self.cmd_ring.op_set_base_hi),
+        ]
+        self.sync += If(self.cmd_ring.op_set_base_we,
+            self.op_base_gen_o.eq(self.op_base_gen_o + 1),
+        )
+
+        def _build_ptr_relocator(tag: str, raw_off32, space3, ptr_used):
+            """Relocate 32-bit `raw_off32` into `(addr_bits, onchip, ovf)` using `BASE_REG[0..6]`."""
+            rel_addr   = Signal(addr_bits, name=f"rel_{tag}_addr")
+            rel_onchip = Signal(           name=f"rel_{tag}_onchip")
+            rel_ovf    = Signal(           name=f"rel_{tag}_ovf")
+            sel_base   = Signal(addr_bits, name=f"rel_{tag}_base")
+            sel_hi_oob = Signal(           name=f"rel_{tag}_hi_oob")
+            raw_ext    = Signal(addr_bits + 1, name=f"rel_{tag}_off_ext")
+            base_ext   = Signal(addr_bits + 1, name=f"rel_{tag}_base_ext")
+            sum_ext    = Signal(addr_bits + 1, name=f"rel_{tag}_sum")
+            is_onchip  = Signal(           name=f"rel_{tag}_is_onchip")
+            pad_hi_len = addr_bits - 32
+
+            base_cases = {
+                s: [
+                    sel_base.eq(base_regs_phys[s]),
+                    sel_hi_oob.eq(base_hi_oob[s]),
+                ]
+                for s in range(7)
+            }
+            base_cases["default"] = [
+                sel_base.eq(0),
+                sel_hi_oob.eq(0),
+            ]
+
+            raw_padded = Cat(raw_off32, Constant(0, pad_hi_len)) if pad_hi_len > 0 else raw_off32
+
+            self.comb += [
+                Case(space3, base_cases),
+                is_onchip.eq(space3 == int(AddrSpaceID.ONCHIP)),
+                raw_ext.eq(Cat(raw_padded, Constant(0, 1))),
+                base_ext.eq(Cat(sel_base, Constant(0, 1))),
+                sum_ext.eq(base_ext + raw_ext),
+                If(~ptr_used,
+                    rel_addr.eq(raw_padded),
+                    rel_onchip.eq(0),
+                    rel_ovf.eq(0),
+                ).Elif(is_onchip,
+                    rel_addr.eq(raw_padded),
+                    rel_onchip.eq(1),
+                    rel_ovf.eq(0),
+                ).Else(
+                    rel_addr.eq(sum_ext[:addr_bits]),
+                    rel_onchip.eq(0),
+                    rel_ovf.eq(sum_ext[addr_bits] | sel_hi_oob),
+                ),
+            ]
+            return rel_addr, rel_onchip, rel_ovf
+
+        in_ptr_used  = Signal()
+        w_ptr_used   = Signal()
+        epi_ptr_used = Signal()
+        out_ptr_used = Signal()
+        in2_ptr_used = Signal()
+        lut_ptr_used = Signal()
+        pool_byp_pre = Signal()
+
+        rel_in_base,  rel_in_onchip,  in_ovf  = _build_ptr_relocator("in",  eff_in_base,     eff_in_space,     in_ptr_used)
+        rel_w_base,   rel_w_onchip,   w_ovf   = _build_ptr_relocator("w",   eff_weight_base, eff_weight_space, w_ptr_used)
+        rel_epi_base, rel_epi_onchip, epi_ovf = _build_ptr_relocator("epi", eff_epi_base,    eff_epi_space,    epi_ptr_used)
+        rel_out_base, rel_out_onchip, out_ovf = _build_ptr_relocator("out", eff_out_base,    eff_out_space,    out_ptr_used)
+        rel_in2_base, rel_in2_onchip, in2_ovf = _build_ptr_relocator("in2", eff_in2_base,    eff_in2_space,    in2_ptr_used)
+        rel_lut_base, rel_lut_onchip, lut_ovf = _build_ptr_relocator("lut", eff_in2_stride,  eff_lut_space,    lut_ptr_used)
+
+        addr_ovf_err = Signal()
         self.comb += [
             op_mode.eq(eff_op_mode),
             is_gemm.eq(op_mode == int(HWOpMode.GEMM)),
             is_mat_op.eq(is_gemm | is_bmm_op),
-            self.caps0.status.eq(cfg.hw_caps_word0),
-            self.caps1.status.eq(cfg.hw_caps_word1),
-            self.dtype_mask.status.eq(cfg.dtype_mask),
-            self.feature_mask.status.eq(cfg.feature_mask),
+            in_ptr_used.eq(~(is_dma_op & (eff_window_cfg[0:8] == int(DMAOpSubMode.FILL_CONST)))),
+            w_ptr_used.eq(is_gemm | is_dw_op | (is_bmm_op & eff_fused_lut)),
+            epi_ptr_used.eq(
+                ((is_mat_op | is_sp_reduce) & eff_accum_out & ~pool_byp_pre) |
+                is_add_op | is_mul_op | is_norm_op
+            ),
+            out_ptr_used.eq(((is_mat_op | is_sp_reduce) & eff_accum_out) | is_pw_op | is_dma_op | is_trans_op | is_norm_op),
+            in2_ptr_used.eq(
+                is_add_op | is_mul_op | is_bmm_op |
+                (is_dma_op & (eff_window_cfg[0:8] == int(DMAOpSubMode.GATHER_ROWS)))
+            ),
+            lut_ptr_used.eq(is_lut_op | (eff_fused_lut & ~(is_add_op | is_mul_op | is_bmm_op))),
+            addr_ovf_err.eq(in_ovf | w_ovf | epi_ovf | out_ovf | in2_ovf | lut_ovf),
+            *drive_readonly_cap_csrs(self, cfg, cmdq_depth=cmdq_depth),
             self.soft_reset.eq(self.ctrl.fields.soft_reset),
-            self.pe.reset.eq(self.ctrl.fields.soft_reset | abort_tile),
+            self.dma_timeout_limit.eq(self.dma_timeout_cycles.storage),
+            self.dma_abort.eq(self.cmdq_abort_i | abort_tile),
+            self.pe.reset.eq(tile_rst | abort_tile),
         ]
 
         if has_spatial2d:
@@ -549,7 +759,7 @@ class TileEngine(LiteXModule):
                 is_avgp_op.eq(op_mode == int(HWOpMode.AVGPOOL)),
                 is_sp_reduce.eq(is_dw_op | is_maxp_op | is_avgp_op),
                 is_gemm_im2col.eq(is_gemm & eff_spatial_im2col),
-                self.spatial2d.reset.eq(self.ctrl.fields.soft_reset | abort_tile),
+                self.spatial2d.reset.eq(tile_rst | abort_tile),
                 self.spatial2d.op_mode.eq(op_mode),
                 self.spatial2d.spatial_im2col.eq(eff_spatial_im2col),
                 self.spatial2d.accum_init.eq(eff_accum_init),
@@ -557,8 +767,10 @@ class TileEngine(LiteXModule):
                 self.spatial2d.in_is_u8.eq(in_is_u8),
                 self.spatial2d.w_is_u8.eq(w_is_u8),
                 self.spatial2d.out_is_u8.eq(out_is_u8),
-                self.spatial2d.in_base.eq(eff_in_base),
-                self.spatial2d.weight_base.eq(eff_weight_base),
+                self.spatial2d.in_base.eq(rel_in_base),
+                self.spatial2d.weight_base.eq(rel_w_base),
+                self.spatial2d.in_onchip.eq(rel_in_onchip),
+                self.spatial2d.weight_onchip.eq(rel_w_onchip),
                 self.spatial2d.in_row_stride.eq(eff_in_row_stride),
                 self.spatial2d.k_len.eq(eff_k_len),
                 self.spatial2d.in2_base.eq(eff_in2_base),
@@ -592,7 +804,7 @@ class TileEngine(LiteXModule):
                 is_pw_op.eq(is_add_op | is_mul_op | is_lut_op),
                 is_dma_op.eq(op_mode == int(HWOpMode.DMA_2D_OP)),
 
-                self.pointwise.soft_reset.eq(self.ctrl.fields.soft_reset),
+                self.pointwise.soft_reset.eq(tile_rst),
                 self.pointwise.abort.eq(abort_tile),
                 self.pointwise.main_ld_busy.eq(ld_active_reg),
                 self.pointwise.rd_data_valid.eq(main_rd_data.valid),
@@ -608,9 +820,12 @@ class TileEngine(LiteXModule):
                 self.pointwise.spatial_im2col.eq(eff_spatial_im2col),
                 self.pointwise.m_ok.eq(m_ok),
                 self.pointwise.start_effm.eq(start_effm),
-                self.pointwise.in_base.eq(eff_in_base),
-                self.pointwise.in2_base.eq(eff_in2_base),
-                self.pointwise.out_base.eq(eff_out_base),
+                self.pointwise.in_base.eq(rel_in_base),
+                self.pointwise.in2_base.eq(rel_in2_base),
+                self.pointwise.out_base.eq(rel_out_base),
+                self.pointwise.in_onchip.eq(rel_in_onchip),
+                self.pointwise.in2_onchip.eq(rel_in2_onchip),
+                self.pointwise.out_onchip.eq(rel_out_onchip),
                 self.pointwise.in_row_stride.eq(eff_in_row_stride),
                 self.pointwise.in2_stride.eq(eff_in2_stride),
                 self.pointwise.out_row_stride.eq(eff_out_row_stride),
@@ -624,17 +839,22 @@ class TileEngine(LiteXModule):
                 self.pointwise.ch1_mult.eq(self.epi_buf.ch1_mult),
                 self.pointwise.ch1_shift.eq(self.epi_buf.ch1_shift),
 
-                self.dma_ops.reset.eq(self.ctrl.fields.soft_reset),
+                self.dma_ops.reset.eq(tile_rst | abort_tile),
                 self.dma_mux.connect_subengine(dma_ops_mux_idx, self.dma_ops),
                 self.dma_ops.wr_done.eq(self.wr_done),
                 self.dma_ops.dma_err.eq(dma_err_r),
-                self.dma_ops.in_base.eq(eff_in_base),
-                self.dma_ops.out_base.eq(eff_out_base),
+                self.dma_ops.in_base.eq(rel_in_base),
+                self.dma_ops.idx_base.eq(rel_in2_base),
+                self.dma_ops.out_base.eq(rel_out_base),
+                self.dma_ops.in_onchip.eq(rel_in_onchip),
+                self.dma_ops.idx_onchip.eq(rel_in2_onchip),
+                self.dma_ops.out_onchip.eq(rel_out_onchip),
                 self.dma_ops.in_row_stride.eq(eff_in_row_stride),
                 self.dma_ops.out_row_stride.eq(eff_out_row_stride),
                 self.dma_ops.row_bytes.eq(eff_k_len),
                 self.dma_ops.spatial_cfg.eq(eff_spatial_cfg),
                 self.dma_ops.window_cfg.eq(eff_window_cfg),
+                self.dma_ops.vocab_rows.eq(eff_tile_coord),
                 self.dma_ops.fill_byte.eq(eff_pad_zp_cfg[0:8]),
                 self.dma_ops.m_valid.eq(eff_m_valid),
             ]
@@ -660,15 +880,18 @@ class TileEngine(LiteXModule):
                     (op_mode == int(HWOpMode.ROW_SOFTMAX))
                 ),
 
-                self.transpose.reset.eq(self.ctrl.fields.soft_reset | abort_tile),
+                self.transpose.reset.eq(tile_rst | abort_tile),
                 self.transpose.modifier_flag.eq(eff_modifier_flag),
                 self.transpose.w_is_u8.eq(w_is_u8),
-                self.transpose.in_base.eq(eff_in_base),
-                self.transpose.out_base.eq(eff_out_base),
+                self.transpose.in_base.eq(rel_in_base),
+                self.transpose.out_base.eq(rel_out_base),
                 self.transpose.in_row_stride.eq(eff_in_row_stride),
                 self.transpose.out_row_stride.eq(eff_out_row_stride),
-                self.transpose.in2_base.eq(eff_in2_base),
+                self.transpose.in2_base.eq(rel_in2_base),
                 self.transpose.in2_stride.eq(eff_in2_stride),
+                self.transpose.in_onchip.eq(rel_in_onchip),
+                self.transpose.out_onchip.eq(rel_out_onchip),
+                self.transpose.in2_onchip.eq(rel_in2_onchip),
                 self.transpose.k_len.eq(eff_k_len),
                 self.transpose.spatial_cfg.eq(eff_spatial_cfg),
                 self.transpose.pad_zp_cfg.eq(eff_pad_zp_cfg),
@@ -677,7 +900,7 @@ class TileEngine(LiteXModule):
                 self.transpose.eff_m.eq(Mux(busy_reg, run_effm, start_effm)),
                 self.transpose.m_ok.eq(m_ok),
 
-                self.norm_reduce.reset.eq(self.ctrl.fields.soft_reset),
+                self.norm_reduce.reset.eq(tile_rst | abort_tile),
                 self.dma_mux.connect_subengine(norm_mux_idx, self.norm_reduce),
                 self.norm_reduce.wr_done.eq(self.wr_done),
                 self.norm_reduce.dma_err.eq(dma_err_r),
@@ -686,13 +909,18 @@ class TileEngine(LiteXModule):
                 self.norm_reduce.in_is_u8.eq(in_is_u8),
                 self.norm_reduce.out_is_u8.eq(out_is_u8),
                 self.norm_reduce.m_valid.eq(eff_m_valid),
-                self.norm_reduce.in_base.eq(eff_in_base),
-                self.norm_reduce.epi_base.eq(eff_epi_base),
-                self.norm_reduce.out_base.eq(eff_out_base),
+                self.norm_reduce.in_base.eq(rel_in_base),
+                self.norm_reduce.epi_base.eq(rel_epi_base),
+                self.norm_reduce.out_base.eq(rel_out_base),
+                self.norm_reduce.in_onchip.eq(rel_in_onchip),
+                self.norm_reduce.epi_onchip.eq(rel_epi_onchip),
+                self.norm_reduce.out_onchip.eq(rel_out_onchip),
                 self.norm_reduce.in_row_stride.eq(eff_in_row_stride),
                 self.norm_reduce.out_row_stride.eq(eff_out_row_stride),
                 self.norm_reduce.row_bytes.eq(eff_k_len),
                 self.norm_reduce.spatial_cfg.eq(eff_spatial_cfg),
+                self.norm_reduce.window_cfg.eq(eff_window_cfg),
+                self.norm_reduce.tile_coord.eq(eff_tile_coord),
                 self.norm_reduce.in_zp_raw.eq(eff_pad_zp_cfg[0:8]),
                 self.norm_reduce.out_zp_raw.eq(eff_out_zp),
                 self.norm_reduce.clamp_min_raw.eq(eff_clamp_min),
@@ -712,7 +940,7 @@ class TileEngine(LiteXModule):
                 w_is_4b.eq(is_gemm & (w_is_i4 | w_is_u4)),
                 is_grp_quant.eq(w_is_4b & eff_modifier_flag),
                 grp_shift_cfg.eq(eff_window_cfg[4:8]),
-                self.unpack.reset.eq(self.ctrl.fields.soft_reset | abort_tile),
+                self.unpack.reset.eq(tile_rst | abort_tile),
             ]
         else:
             self.comb += [
@@ -746,7 +974,7 @@ class TileEngine(LiteXModule):
         ]
         for epi_u in self.epilogues:
             self.comb += [
-                epi_u.reset.eq(self.ctrl.fields.soft_reset | abort_tile),
+                epi_u.reset.eq(tile_rst | abort_tile),
                 epi_u.zp_out.eq(run_zp_i16),
                 epi_u.clamp_min.eq(run_cmin_i16),
                 epi_u.clamp_max.eq(run_cmax_i16),
@@ -764,11 +992,12 @@ class TileEngine(LiteXModule):
         grp_hdr_bytes    = self.w_buf.grp_hdr_bytes
         grp_hdr_beats    = self.w_buf.grp_hdr_beats
 
-        done_reg       = Signal()
-        dma_err_reg    = Signal()
-        cfg_err_reg    = Signal()
-        perf_cyc_reg   = Signal(32)
-        perf_stall_reg = Signal(32)
+        done_reg        = Signal()
+        dma_err_reg     = Signal()
+        cfg_err_reg     = Signal()
+        dma_timeout_reg = Signal()
+        perf_cyc_reg    = Signal(32)
+        perf_stall_reg  = Signal(32)
         act_words_eff  = Signal(max(1, bits_for(act_total_words)))
 
         buf0_ready     = Signal()
@@ -825,8 +1054,9 @@ class TileEngine(LiteXModule):
         pe_s0_w_vec  = Signal(w_step_bits, reset_less=True)
 
         self.comb += [
-            self.epi_buf.clear_valid.eq(self.ctrl.fields.soft_reset | abort_tile),
+            self.epi_buf.clear_valid.eq(tile_rst | abort_tile | base_cache_inv),
             self.epi_buf.req_addr.eq(run_epi_base),
+            self.epi_buf.req_onchip.eq(run_epi_onchip),
             self.epi_buf.rd_data_bits.eq(main_rd_data.data),
             self.epi_buf.is_bmm_scalar.eq(run_is_bmm & ~run_per_channel),
             self.epi_buf.is_pw_epi.eq(run_is_add | run_is_mul),
@@ -971,6 +1201,7 @@ class TileEngine(LiteXModule):
             self.comb += pool_bypass_e.eq(is_maxp_op & self.spatial2d.pool_bypass_o)
         else:
             self.comb += pool_bypass_e.eq(0)
+        self.comb += pool_byp_pre.eq(pool_bypass_e)
 
         nvec_cases = {
             nv: [
@@ -999,7 +1230,7 @@ class TileEngine(LiteXModule):
         dr0_ce = Signal()
         self.comb += [
             self.epi_buf.rd_en.eq(dr0_ce),
-            self.zp_comp.clear.eq(self.ctrl.fields.soft_reset | abort_tile),
+            self.zp_comp.clear.eq(tile_rst | abort_tile),
             self.zp_comp.dr_ce.eq(dr0_ce),
             self.zp_comp.pe_s0_valid.eq(pe_s0_valid),
             self.zp_comp.pe_s0_init.eq(pe_s0_init),
@@ -1028,7 +1259,7 @@ class TileEngine(LiteXModule):
         s5_ce          = Signal()
         if has_pointwise:
             self.comb += [
-                self.lut_buf.clear_valid.eq(self.ctrl.fields.soft_reset | abort_tile | lut_invalidate),
+                self.lut_buf.clear_valid.eq(tile_rst | abort_tile | lut_invalidate | base_cache_inv),
                 self.lut_buf.load_reset.eq(lut_load_reset),
                 self.lut_buf.load_step.eq(lut_load_step),
                 self.lut_buf.rd_data_bits.eq(main_rd_data.data),
@@ -1039,6 +1270,13 @@ class TileEngine(LiteXModule):
         dr_rd_last   = Signal(reset_less=True)
         dr_rd_acc    = [Signal((32, True), name=f"dr_rd_acc_d{d}",  reset_less=True) for d in range(drain_lanes)]
         gemm_acc_vec = [Signal((32, True), name=f"gemm_acc_d{d}")                    for d in range(drain_lanes)]
+
+        dr_s1_valid  = Signal()
+        dr_s1_last   = Signal(reset_less=True)
+        dr_s1_acc    = [Signal((32, True), name=f"dr_s1_acc_d{d}",   reset_less=True) for d in range(drain_lanes)]
+        dr_s1_bias   = [Signal((32, True), name=f"dr_s1_bias_d{d}",  reset_less=True) for d in range(drain_lanes)]
+        dr_s1_mult   = [Signal((32, True), name=f"dr_s1_mult_d{d}",  reset_less=True) for d in range(drain_lanes)]
+        dr_s1_shift  = [Signal(8,          name=f"dr_s1_shift_d{d}", reset_less=True) for d in range(drain_lanes)]
 
         dr0_valid    = Signal()
         dr0_last     = Signal(reset_less=True)
@@ -1091,12 +1329,12 @@ class TileEngine(LiteXModule):
 
             if has_pointwise:
                 self.comb += [
-                    dr0_acc_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_acc_o[d], dr_rd_acc[d])),
+                    dr0_acc_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_acc_o[d], dr_s1_acc[d])),
                     dr0_corra_c[d].eq(Mux(is_pw_arith, Constant(0, (32, True)), self.zp_comp.corr_a_o[d])),
                     dr0_corrb_c[d].eq(Mux(is_pw_arith, Constant(0, (32, True)), self.zp_comp.corr_b_o[d])),
-                    dr0_bias_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_bias_o, self.epi_buf.bias_o[d])),
-                    dr0_mult_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_mult_o, self.epi_buf.mult_o[d])),
-                    dr0_sh_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_shift_o, self.epi_buf.shift_o[d])),
+                    dr0_bias_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_bias_o, dr_s1_bias[d])),
+                    dr0_mult_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_mult_o, dr_s1_mult[d])),
+                    dr0_sh_c[d].eq(Mux(is_pw_arith, self.pointwise.dr0_shift_o, dr_s1_shift[d])),
                     pre_lut_bytes[d].eq(
                         Mux(run_out_u8, self.epilogues[d].source.q_i8 ^ 0x80, self.epilogues[d].source.q_i8)
                     ),
@@ -1108,12 +1346,12 @@ class TileEngine(LiteXModule):
                 ]
             else:
                 self.comb += [
-                    dr0_acc_c[d].eq(dr_rd_acc[d]),
+                    dr0_acc_c[d].eq(dr_s1_acc[d]),
                     dr0_corra_c[d].eq(self.zp_comp.corr_a_o[d]),
                     dr0_corrb_c[d].eq(self.zp_comp.corr_b_o[d]),
-                    dr0_bias_c[d].eq(self.epi_buf.bias_o[d]),
-                    dr0_mult_c[d].eq(self.epi_buf.mult_o[d]),
-                    dr0_sh_c[d].eq(self.epi_buf.shift_o[d]),
+                    dr0_bias_c[d].eq(dr_s1_bias[d]),
+                    dr0_mult_c[d].eq(dr_s1_mult[d]),
+                    dr0_sh_c[d].eq(dr_s1_shift[d]),
                     pre_lut_bytes[d].eq(self.epilogues[d].source.q_i8),
                     post_epi_bytes[d].eq(pre_lut_bytes[d]),
                     self.packer.in_bytes[d].eq(post_epi_bytes[d]),
@@ -1123,8 +1361,8 @@ class TileEngine(LiteXModule):
         self.ld_fsm = ld_fsm = ResetInserter()(FSM(reset_state="IDLE"))
         self.cp_fsm = cp_fsm = ResetInserter()(FSM(reset_state="IDLE"))
         self.comb += [
-            ld_fsm.reset.eq(self.ctrl.fields.soft_reset),
-            cp_fsm.reset.eq(self.ctrl.fields.soft_reset),
+            ld_fsm.reset.eq(tile_rst | abort_tile),
+            cp_fsm.reset.eq(tile_rst | abort_tile),
         ]
 
         busy_sig       = Signal()
@@ -1132,6 +1370,8 @@ class TileEngine(LiteXModule):
         norm_dtype_ok  = Signal()
         trans_dtype_ok = Signal()
         k_ok           = Signal()
+        desc_op_ok     = Signal()
+        raw_cfg_ok     = Signal()
         cfg_ok         = Signal()
         start_tile     = Signal()
         start_main     = Signal()
@@ -1159,6 +1399,8 @@ class TileEngine(LiteXModule):
             in_dt_mask.eq(Constant(1, 32) << eff_in_dtype),
             w_dt_mask.eq(Constant(1, 32) << eff_w_dtype),
             k_ok.eq((eff_k_len != 0) & (eff_k_len >= tk) & k_aligned),
+            desc_op_ok.eq(eff_desc_opcode == int(DescOpcode.TILE)),
+            cfg_ok.eq(raw_cfg_ok & desc_op_ok),
         ]
 
         gemm_im2col_ok = Signal()
@@ -1275,21 +1517,21 @@ class TileEngine(LiteXModule):
                 trans_dtype_ok.eq(norm_dtype_ok),
                 gemm_cfg_ok.eq(k_ok & m_ok & gemm_dt_ok & gemm_mod_ok & gemm_im2col_ok),
                 If(is_gemm,
-                    cfg_ok.eq(gemm_cfg_ok),
+                    raw_cfg_ok.eq(gemm_cfg_ok),
                 ).Elif(is_sp_reduce,
-                    cfg_ok.eq(sp_reduce_ok),
+                    raw_cfg_ok.eq(sp_reduce_ok),
                 ).Elif(is_pw_op,
-                    cfg_ok.eq(self.pointwise.cfg_ok),
+                    raw_cfg_ok.eq(self.pointwise.cfg_ok),
                 ).Elif(is_dma_op,
-                    cfg_ok.eq(self.dma_ops.cfg_ok & ~eff_spatial_im2col),
+                    raw_cfg_ok.eq(self.dma_ops.cfg_ok & ~eff_spatial_im2col),
                 ).Elif(is_trans_op,
-                    cfg_ok.eq(trans_op_ok),
+                    raw_cfg_ok.eq(trans_op_ok),
                 ).Elif(is_bmm_op,
-                    cfg_ok.eq(bmm_op_ok),
+                    raw_cfg_ok.eq(bmm_op_ok),
                 ).Elif(is_norm_op,
-                    cfg_ok.eq(norm_op_ok),
+                    raw_cfg_ok.eq(norm_op_ok),
                 ).Else(
-                    cfg_ok.eq(0),
+                    raw_cfg_ok.eq(0),
                 ),
             ]
         else:
@@ -1331,17 +1573,17 @@ class TileEngine(LiteXModule):
                 ),
                 trans_dtype_ok.eq(norm_dtype_ok),
                 If(is_gemm,
-                    cfg_ok.eq(k_ok & m_ok & gemm_dt_no_pw & gemm_im2col_ok),
+                    raw_cfg_ok.eq(k_ok & m_ok & gemm_dt_no_pw & gemm_im2col_ok),
                 ).Elif(is_sp_reduce,
-                    cfg_ok.eq(sp_reduce_ok),
+                    raw_cfg_ok.eq(sp_reduce_ok),
                 ).Elif(is_trans_op,
-                    cfg_ok.eq(trans_op_ok),
+                    raw_cfg_ok.eq(trans_op_ok),
                 ).Elif(is_bmm_op,
-                    cfg_ok.eq(bmm_op_ok),
+                    raw_cfg_ok.eq(bmm_op_ok),
                 ).Elif(is_norm_op,
-                    cfg_ok.eq(norm_op_ok),
+                    raw_cfg_ok.eq(norm_op_ok),
                 ).Else(
-                    cfg_ok.eq(0),
+                    raw_cfg_ok.eq(0),
                 ),
             ]
 
@@ -1366,64 +1608,91 @@ class TileEngine(LiteXModule):
         else:
             mux_sel_expr = Constant(0, sel_bits)
 
+        any_err_settled  = Signal()
+        prev_err_settled = Signal()
+        sub_dma_err      = self.dma_ops.err_pulse if has_pointwise else Constant(0, 1)
+
         self.sync += [
             If(
                 self.ctrl.fields.soft_reset |
                 start_req |
-                self.cmdq_start_i |
                 self.cmdq_abort_i,
                 dma_err_r.eq(0),
-            ).Elif(self.dma_err,
+            ).Elif(self.dma_err | sub_dma_err,
                 dma_err_r.eq(1),
+            ),
+            If(self.ctrl.fields.soft_reset | self.cmdq_abort_i,
+                dma_timeout_reg.eq(0),
+            ).Elif(self.dma_timeout_err,
+                dma_timeout_reg.eq(1),
+            ).Elif(start_req,
+                dma_timeout_reg.eq(0),
             ),
             If(self.ctrl.fields.soft_reset | self.cmdq_abort_i | direct_start,
                 use_cmdq_perf.eq(0),
-            ).Elif(self.cmdq_start_i & ~busy_reg,
+            ).Elif(self.cmd_ring.active,
                 use_cmdq_perf.eq(1),
+            ),
+            If(tile_rst | start_req | (self.cmd_ring.active & ~self.cmd_ring.err),
+                prev_err_settled.eq(0),
+            ).Else(
+                prev_err_settled.eq(any_err_settled),
             ),
         ]
 
         self.comb += [
-            busy_sig.eq(busy_reg),
+            busy_sig.eq(busy_reg | self.dma_draining),
             abort_tile.eq(busy_reg & dma_err_r),
-            direct_start.eq(~busy_reg & ~self.cmd_ring.busy & self.ctrl.fields.start),
-            start_req.eq(~busy_reg & (direct_start | self.cmd_ring.tile_start)),
+            direct_start.eq(~tile_rst & ~busy_reg & ~self.dma_draining & ~self.cmd_ring.busy & self.ctrl.fields.start),
+            start_req.eq(~tile_rst & ~busy_reg & ~self.dma_draining & (direct_start | self.cmd_ring.tile_start)),
             start_tile.eq(launch_go & ~dma_err_r),
             start_main.eq(start_tile & ~active_dma_ops & ~active_norm_op),
             start_dma_ops.eq(start_tile & active_dma_ops),
             start_norm_ops.eq(start_tile & active_norm_op),
-            self.dma_mux.sel_we.eq(start_req & cfg_ok),
-            self.dma_mux.sel_next.eq(mux_sel_expr),
-            self.status.fields.busy.eq(busy_reg),
+            self.dma_mux.sel_we.eq(prep_start_r & prep_cfg_ok_r & ~prep_addr_ovf_r),
+            self.dma_mux.sel_next.eq(prep_mux_sel_r),
+            self.status.fields.busy.eq(busy_sig),
             self.status.fields.done.eq(done_reg),
             self.status.fields.dma_err.eq(dma_err_reg),
             self.status.fields.cfg_err.eq(cfg_err_reg),
+            self.status.fields.dma_timeout.eq(dma_timeout_reg),
             self.perf_cycles.status.eq(Mux(use_cmdq_perf, self.cmd_ring.batch_cycles, perf_cyc_reg)),
             self.perf_stall_cycles.status.eq(Mux(use_cmdq_perf, self.cmd_ring.batch_stall_cycles, perf_stall_reg)),
-            self.irq.eq(
-                self.ctrl.fields.irq_enable &
-                Mux(use_cmdq_perf, self.cmd_ring.done, done_reg)
-            ),
 
             self.cmd_ring.soft_reset.eq(self.ctrl.fields.soft_reset),
-            self.cmd_ring.cmd_start.eq(self.cmdq_start_i),
             self.cmd_ring.cmd_abort.eq(self.cmdq_abort_i),
-            self.cmd_ring.cmd_base.eq(self.cmdq_base_i),
-            self.cmd_ring.cmd_count.eq(self.cmdq_count_i),
+            self.cmd_ring.ring_base.eq(self.cmdq_ring_base_i),
+            self.cmd_ring.ring_base_ovf.eq(self.cmdq_ring_base_ovf_i),
+            self.cmd_ring.ring_order.eq(self.cmdq_ring_order_i),
+            self.cmd_ring.ring_order_ovf.eq(self.cmdq_ring_order_ovf_i),
+            self.cmd_ring.wptr.eq(self.cmdq_wptr_i),
+            self.cmd_ring.dma_draining.eq(self.dma_draining),
+            self.cmd_ring.wr_done.eq(self.wr_done),
             self.cmd_ring.engine_busy.eq(busy_reg),
             self.cmd_ring.engine_dma_err.eq(dma_err_reg),
             self.cmd_ring.engine_cfg_err.eq(cfg_err_reg),
             self.cmd_ring.engine_stall.eq(stall_sig),
-            self.cmd_ring.dma_err_in.eq(self.dma_err | dma_err_r),
+            self.cmd_ring.dma_err_in.eq(self.dma_err | sub_dma_err | dma_err_r),
 
             self.cmdq_busy_o.eq(self.cmd_ring.busy),
-            self.cmdq_done_o.eq(self.cmd_ring.done),
+            self.cmdq_idle_o.eq(self.cmd_ring.idle),
             self.cmdq_err_o.eq(self.cmd_ring.err),
             self.cmdq_dma_err_o.eq(self.cmd_ring.err_dma),
             self.cmdq_cfg_err_o.eq(self.cmd_ring.err_cfg),
-            self.cmdq_completed_o.eq(self.cmd_ring.completed_count),
+            self.cmdq_dma_timeout_o.eq(dma_timeout_reg),
+            self.cmdq_rptr_o.eq(self.cmd_ring.rptr),
+            self.cmdq_completed_seq_o.eq(self.cmd_ring.completed_seq),
             self.cmdq_err_idx_o.eq(self.cmd_ring.err_idx),
+
+            any_err_settled.eq(
+                (dma_err_reg | cfg_err_reg | dma_timeout_reg | self.cmd_ring.err) &
+                ~self.dma_draining & ~busy_reg & ~self.cmd_ring.fetching
+            ),
+            self.fence_done_pulse_o.eq(self.cmd_ring.fence_done_pulse),
+            self.err_halt_pulse_o.eq(any_err_settled & ~prev_err_settled),
         ]
+        build_w1c_irq_logic(self, self.fence_done_pulse_o, self.err_halt_pulse_o, err_immediate_rise=True)
+
         if has_pointwise:
             self.comb += [
                 self.pointwise.start_op.eq(start_main & run_is_pw),
@@ -1432,10 +1701,18 @@ class TileEngine(LiteXModule):
         if has_transformer:
             self.comb += self.norm_reduce.start.eq(start_norm_ops)
         if has_spatial2d:
+            pending_sp_cache_inv = Signal()
+            self.sync += [
+                If(base_cache_inv,
+                    pending_sp_cache_inv.eq(1),
+                ).Elif(~self.spatial2d.busy,
+                    pending_sp_cache_inv.eq(0),
+                ),
+            ]
             self.comb += self.spatial2d.cache_clear.eq(
-                (start_tile & (~(run_is_gemm_im2col | run_is_sp_reduce) | run_sp_cache_reset)) |
-                self.cmdq_start_i |
-                self.cmdq_abort_i
+                base_cache_inv |
+                pending_sp_cache_inv |
+                (start_tile & (~(run_is_gemm_im2col | run_is_sp_reduce) | run_sp_cache_reset))
             )
 
         done_expr = cp_set_done
@@ -1450,12 +1727,12 @@ class TileEngine(LiteXModule):
         self.comb += op_done.eq(done_expr)
 
         self.sync += [
-            If(self.ctrl.fields.soft_reset | abort_tile | start_main,
-                ld_active_reg.eq(start_main & ~clr_ld_active),
+            If(tile_rst | abort_tile | start_main,
+                ld_active_reg.eq(start_main & ~clr_ld_active & ~tile_rst & ~abort_tile),
             ).Elif(clr_ld_active,
                 ld_active_reg.eq(0),
             ),
-            If(self.ctrl.fields.soft_reset | abort_tile | start_main,
+            If(tile_rst | abort_tile | start_main,
                 buf0_ready.eq(0),
                 buf1_ready.eq(0),
             ).Else(
@@ -1474,7 +1751,7 @@ class TileEngine(LiteXModule):
 
         if has_spatial2d:
             self.sync += [
-                If(self.ctrl.fields.soft_reset | abort_tile | start_main,
+                If(tile_rst | abort_tile | start_main,
                     sp_reduce_rdy.eq(0),
                 ).Elif(set_sp_reduce,
                     sp_reduce_rdy.eq(1),
@@ -1482,7 +1759,7 @@ class TileEngine(LiteXModule):
             ]
         if has_transformer:
             self.sync += [
-                If(self.ctrl.fields.soft_reset | abort_tile | start_main,
+                If(tile_rst | abort_tile | start_main,
                     trans_done_rdy.eq(0),
                 ).Elif(set_trans_done,
                     trans_done_rdy.eq(1),
@@ -1541,24 +1818,31 @@ class TileEngine(LiteXModule):
         can_reuse_lut = Signal()
         self.comb += can_reuse_epi.eq(
             eff_reuse_epi &
+            ~base_cache_inv &
             self.epi_buf.epi_valid &
-            (eff_epi_base == self.epi_buf.cached_epi_addr) &
+            (rel_epi_base   == self.epi_buf.cached_epi_addr) &
+            (rel_epi_onchip == self.epi_buf.cached_epi_onchip) &
             ((is_bmm_op & ~eff_per_channel) == self.epi_buf.cached_bmm_scalar) &
             ((is_add_op | is_mul_op) == self.epi_buf.cached_pw_epi)
         )
         if has_pointwise:
-            lut_req_addr  = Signal(32)
-            pw_kick_pulse = Signal()
+            lut_req_addr   = Signal(addr_bits)
+            lut_req_onchip = Signal()
+            pw_kick_pulse  = Signal()
             self.comb += [
-                can_reuse_lut.eq(
-                    Mux(is_gemm_im2col | is_sp_reduce, Constant(0, 1), eff_window_cfg[31]) &
-                    self.lut_buf.lut_valid
-                ),
+                can_reuse_lut.eq(eff_reuse_lut & ~base_cache_inv & self.lut_buf.lut_valid),
                 lut_req_addr.eq(
                     Mux(
                         run_is_add | run_is_mul,
                         run_epi_base + 64,
-                        Mux(run_is_bmm, run_weight_base, run_in2_stride),
+                        Mux(run_is_bmm, run_weight_base, run_lut_base),
+                    )
+                ),
+                lut_req_onchip.eq(
+                    Mux(
+                        run_is_add | run_is_mul,
+                        run_epi_onchip,
+                        Mux(run_is_bmm, run_weight_onchip, run_lut_onchip),
                     )
                 ),
                 self.pointwise.ld_kick.eq(pw_kick_pulse),
@@ -1688,6 +1972,7 @@ class TileEngine(LiteXModule):
                 ld_rd_cmd,
                 base      = run_epi_base,
                 row_bytes = self.epi_buf.cmd_bytes,
+                onchip    = run_epi_onchip,
                 dma_err   = dma_err_r,
                 on_ready  = [
                     self.epi_buf.load_reset.eq(1),
@@ -1715,6 +2000,7 @@ class TileEngine(LiteXModule):
                     ld_rd_cmd,
                     base        = lut_req_addr,
                     row_bytes   = 256,
+                    onchip      = lut_req_onchip,
                     dma_err     = dma_err_r,
                     extra_stmts = [lut_invalidate.eq(1)],
                     on_ready    = [
@@ -1797,7 +2083,14 @@ class TileEngine(LiteXModule):
         # 3. GEMM / BMM Loader K-Tile Loop & Ping-Pong Slot Wait.
         w_cmd_prefetched = Signal()
         check_issue_act = [
-            *drive_dma_cmd_2d(ld_rd_cmd, run_in_base + ld_act_dma_off, tk, eff_m, run_in_row_stride),
+            *drive_dma_cmd_2d(
+                ld_rd_cmd,
+                run_in_base + ld_act_dma_off,
+                tk,
+                eff_m,
+                run_in_row_stride,
+                onchip=run_in_onchip,
+            ),
             NextValue(act_wr_cnt,       0),
             NextValue(w_cmd_prefetched, 0),
             If(ld_rd_cmd.ready,
@@ -1911,6 +2204,7 @@ class TileEngine(LiteXModule):
                 row_bytes  = tk,
                 num_rows   = eff_m,
                 row_stride = run_in_row_stride,
+                onchip     = run_in_onchip,
                 dma_err    = dma_err_r,
                 on_ready   = [
                     NextValue(act_wr_cnt,       0),
@@ -1931,7 +2225,7 @@ class TileEngine(LiteXModule):
         ld_fsm.act("LOAD_ACT",
             ld_rd_data_rdy.eq(1),
             If(~dma_err_r & run_is_gemm & ~w_cmd_prefetched,
-                *drive_dma_cmd_1d(ld_rd_cmd, run_weight_base + ld_w_off, req_w_bytes),
+                *drive_dma_cmd_1d(ld_rd_cmd, run_weight_base + ld_w_off, req_w_bytes, onchip=run_weight_onchip),
                 If(ld_rd_cmd.ready,
                     NextValue(w_cmd_prefetched, 1),
                 ),
@@ -1980,6 +2274,7 @@ class TileEngine(LiteXModule):
                     ld_rd_cmd,
                     base      = run_weight_base + ld_w_off,
                     row_bytes = cur_w_bytes,
+                    onchip    = run_weight_onchip,
                     dma_err   = dma_err_r,
                     on_ready  = enter_w_data_st,
                 ),
@@ -2041,6 +2336,7 @@ class TileEngine(LiteXModule):
                     ld_rd_cmd,
                     base      = run_weight_base + ld_w_off,
                     row_bytes = tn * tk,
+                    onchip    = run_weight_onchip,
                     dma_err   = dma_err_r,
                     on_ready  = enter_w_data_st,
                 ),
@@ -2111,7 +2407,7 @@ class TileEngine(LiteXModule):
         ]
         # 3-cycle read-to-PE front-end (`pe_issuing -> mem_s0` BRAM read -> `mem_s1` BRAM-out FF -> `pe_s0`).
         self.sync += [
-            If(self.ctrl.fields.soft_reset | abort_tile,
+            If(tile_rst | abort_tile,
                 mem_s0_valid.eq(0),
                 mem_s1_valid.eq(0),
                 pe_s0_valid.eq(0),
@@ -2263,6 +2559,7 @@ class TileEngine(LiteXModule):
                 row_bytes  = tn,
                 num_rows   = eff_m,
                 row_stride = run_out_row_stride,
+                onchip     = run_out_onchip,
                 dma_err    = dma_err_r,
                 on_ready   = [
                     gemm_pack_clear.eq(1),
@@ -2297,14 +2594,14 @@ class TileEngine(LiteXModule):
             dr0_ce.eq(~dr0_valid | epi_sink_ready),
             dr0_src_last.eq((out_m == (eff_m - 1)) & (out_n_vec == (n_vecs - 1))),
             dr0_feed_avail.eq(
-                Mux(in_pw_drain, self.pointwise.epi_feed_avail_o, dr_rd_valid)
+                Mux(in_pw_drain, self.pointwise.epi_feed_avail_o, dr_s1_valid)
                 if has_pointwise else
-                dr_rd_valid
+                dr_s1_valid
             ),
             dr0_next_last.eq(
-                Mux(in_pw_drain, self.pointwise.epi_sink_last_o, dr_rd_last)
+                Mux(in_pw_drain, self.pointwise.epi_sink_last_o, dr_s1_last)
                 if has_pointwise else
-                dr_rd_last
+                dr_s1_last
             ),
             epi_sink_last.eq(dr0_last),
             self.packer.wr_ready.eq(cp_wr_data.ready),
@@ -2315,7 +2612,7 @@ class TileEngine(LiteXModule):
         if has_pointwise:
             self.comb += [
                 self.packer.clear.eq(
-                    self.ctrl.fields.soft_reset | abort_tile | launch_go |
+                    tile_rst | abort_tile | launch_go |
                     gemm_pack_clear | self.pointwise.pack_clear_o
                 ),
                 self.packer.push_en.eq(gemm_pack_push_en | self.pointwise.pack_push_en_o),
@@ -2335,7 +2632,7 @@ class TileEngine(LiteXModule):
         else:
             self.comb += [
                 self.packer.clear.eq(
-                    self.ctrl.fields.soft_reset | abort_tile | launch_go | gemm_pack_clear
+                    tile_rst | abort_tile | launch_go | gemm_pack_clear
                 ),
                 self.packer.push_en.eq(gemm_pack_push_en),
                 self.packer.push_last.eq(epi_out_last),
@@ -2343,14 +2640,21 @@ class TileEngine(LiteXModule):
             ]
 
         self.sync += [
-            If(self.ctrl.fields.soft_reset | abort_tile | launch_go | ~in_gemm_drain,
+            If(tile_rst | abort_tile | launch_go | ~in_gemm_drain,
                 dr_rd_valid.eq(0),
+                dr_s1_valid.eq(0),
             ).Elif(dr0_ce,
                 dr_rd_valid.eq(~feed_done),
                 dr_rd_last.eq(dr0_src_last),
                 *[dr_rd_acc[d].eq(gemm_acc_vec[d]) for d in range(drain_lanes)],
+                dr_s1_valid.eq(dr_rd_valid),
+                dr_s1_last.eq(dr_rd_last),
+                *[dr_s1_acc[d].eq(dr_rd_acc[d]) for d in range(drain_lanes)],
+                *[dr_s1_bias[d].eq(self.epi_buf.bias_o[d]) for d in range(drain_lanes)],
+                *[dr_s1_mult[d].eq(self.epi_buf.mult_o[d]) for d in range(drain_lanes)],
+                *[dr_s1_shift[d].eq(self.epi_buf.shift_o[d]) for d in range(drain_lanes)],
             ),
-            If(self.ctrl.fields.soft_reset | abort_tile | launch_go | ~in_any_epi_drain,
+            If(tile_rst | abort_tile | launch_go | ~in_any_epi_drain,
                 dr0_valid.eq(0),
             ).Elif(dr0_ce,
                 dr0_valid.eq(dr0_feed_avail),
@@ -2362,7 +2666,7 @@ class TileEngine(LiteXModule):
                 *[dr0_mult[d].eq(dr0_mult_c[d]) for d in range(drain_lanes)],
                 *[dr0_shift[d].eq(dr0_sh_c[d]) for d in range(drain_lanes)],
             ),
-            If(self.ctrl.fields.soft_reset | abort_tile | launch_go | ~in_any_epi_drain | ~run_fused_lut,
+            If(tile_rst | abort_tile | launch_go | ~in_any_epi_drain | ~run_fused_lut,
                 s5_valid.eq(0),
             ).Elif(s5_ce,
                 s5_valid.eq(in_any_epi_drain & epi_source_valid),
@@ -2463,6 +2767,7 @@ class TileEngine(LiteXModule):
             launch_go.eq(0),
             If(self.ctrl.fields.soft_reset,
                 busy_reg.eq(0),
+                prep_start_r.eq(0),
                 active_pw_op.eq(0),
                 active_dma_ops.eq(0),
                 active_norm_op.eq(0),
@@ -2472,19 +2777,48 @@ class TileEngine(LiteXModule):
                 perf_cyc_reg.eq(0),
                 perf_stall_reg.eq(0),
                 in_gemm_drain_r.eq(0),
+            ).Elif(self.cmdq_abort_i,
+                busy_reg.eq(0),
+                prep_start_r.eq(0),
+                active_pw_op.eq(0),
+                active_dma_ops.eq(0),
+                active_norm_op.eq(0),
+                done_reg.eq(0),
+                dma_err_reg.eq(0),
+                cfg_err_reg.eq(0),
+                in_gemm_drain_r.eq(0),
             ).Elif(abort_tile,
                 busy_reg.eq(0),
+                prep_start_r.eq(0),
+                active_pw_op.eq(0),
+                active_dma_ops.eq(0),
+                active_norm_op.eq(0),
                 dma_err_reg.eq(1),
                 done_reg.eq(1),
                 in_gemm_drain_r.eq(0),
             ).Elif(start_req,
+                busy_reg.eq(1),
+                prep_start_r.eq(1),
+                prep_cfg_ok_r.eq(cfg_ok),
+                prep_addr_ovf_r.eq(addr_ovf_err),
+                prep_mux_sel_r.eq(mux_sel_expr),
+                *[prep_words_r[i].eq(raw_words[i]) for i in range(16)],
                 dma_err_reg.eq(0),
+                cfg_err_reg.eq(0),
+                done_reg.eq(0),
                 perf_cyc_reg.eq(0),
                 perf_stall_reg.eq(0),
                 in_gemm_drain_r.eq(0),
-                If(~cfg_ok,
+            ).Elif(prep_start_r,
+                prep_start_r.eq(0),
+                If(~prep_cfg_ok_r,
                     busy_reg.eq(0),
                     cfg_err_reg.eq(1),
+                    done_reg.eq(1),
+                ).Elif(prep_addr_ovf_r,
+                    busy_reg.eq(0),
+                    dma_err_reg.eq(1),
+                    cfg_err_reg.eq(0),
                     done_reg.eq(1),
                 ).Else(
                     busy_reg.eq(1),
@@ -2519,10 +2853,16 @@ class TileEngine(LiteXModule):
                     run_can_reuse_lut.eq(can_reuse_lut),
                     run_sp_cache_reset.eq(eff_sp_cache_reset),
                     run_effm.eq(start_effm),
-                    run_in_base.eq(eff_in_base),
-                    run_weight_base.eq(eff_weight_base),
-                    run_epi_base.eq(eff_epi_base),
-                    run_out_base.eq(eff_out_base),
+                    run_in_base.eq(rel_in_base),
+                    run_weight_base.eq(rel_w_base),
+                    run_epi_base.eq(rel_epi_base),
+                    run_out_base.eq(rel_out_base),
+                    run_lut_base.eq(rel_lut_base),
+                    run_in_onchip.eq(rel_in_onchip),
+                    run_weight_onchip.eq(rel_w_onchip),
+                    run_epi_onchip.eq(rel_epi_onchip),
+                    run_out_onchip.eq(rel_out_onchip),
+                    run_lut_onchip.eq(rel_lut_onchip),
                     run_in_row_stride.eq(eff_in_row_stride),
                     run_out_row_stride.eq(eff_out_row_stride),
                     run_k_len.eq(eff_k_len),

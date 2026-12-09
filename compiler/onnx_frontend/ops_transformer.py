@@ -996,10 +996,15 @@ def handle_transpose_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> Non
         raise ValueError(f"Unsupported Transpose perm={perm} on shape {in_log} (node '{node.name}').")
 
 
-def handle_softmax_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
-    """Lower row-wise `Softmax` into `OpType.SOFTMAX`."""
-    ctx.consumed_nodes.add(id(node))
-    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+def emit_softmax_layer(
+    ctx: OnnxFrontendContext,
+    node: onnx.NodeProto,
+    t_in: TensorIR,
+    *,
+    causal_mask: bool = False,
+    causal_base: int = 1,
+) -> None:
+    """Emit a quantized row-wise `OpType.SOFTMAX` layer (standard or `CAUSAL_ROW_INC` masked)."""
     in_h, in_w, in_c = t_in.shape_nhwc
     in_sc            = float(t_in.scale.reshape(-1)[0])
     in_zp            = int(t_in.zero_point)
@@ -1072,7 +1077,18 @@ def handle_softmax_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         in1_scale    = in_sc,
         out_scale    = out_sc,
         batch_count  = batch_cnt_sm,
+        causal_mask  = bool(causal_mask),
+        causal_base  = max(1, int(causal_base)),
     ))
+
+
+def handle_softmax_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
+    """Lower row-wise `Softmax` into `OpType.SOFTMAX`."""
+    ctx.consumed_nodes.add(id(node))
+    t_in   = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    c_attr = bool(int(_get_attr(node, "causal", 0)))
+    b_attr = int(_get_attr(node, "causal_base", 1))
+    emit_softmax_layer(ctx, node, t_in, causal_mask=c_attr, causal_base=b_attr)
 
 
 def handle_argmax_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:

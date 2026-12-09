@@ -197,13 +197,19 @@ class WeightUnpacker(LiteXModule):
             ]
 
         if double_k:
+            w4_dsp = cfg.w4_dsp_lanes
+            def _w4_hi_dsp_attr(lane_idx: int) -> set | None:
+                if isinstance(w4_dsp, int):
+                    return {("use_dsp", "yes")} if (lane_idx < w4_dsp) else {("use_dsp", "no")}
+                return None
+
             s1_hi_prods = [
                 [
                     Signal(
                         (15, True),
                         name=f"s1_hip_l{l}_s{s}",
                         reset_less=True,
-                        attr={("use_dsp", "yes")} if (l < 3) else {("use_dsp", "no")},
+                        attr=_w4_hi_dsp_attr(l),
                     )
                     for s in range(sk)
                 ]

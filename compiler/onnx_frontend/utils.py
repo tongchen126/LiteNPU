@@ -19,6 +19,8 @@ from litexnn.common import ActType, DType
 # Input / Output Quantization Helpers --------------------------------------------------------------
 
 def _np_dtype_for(dt: DType) -> np.dtype:
+    if dt == DType.INT32:
+        return np.dtype(np.int32)
     return np.dtype(np.uint8 if dt == DType.UINT8 else np.int8)
 
 
@@ -27,6 +29,8 @@ def _dtype_from_np(np_dt: np.dtype) -> DType:
         return DType.UINT8
     if np_dt == np.int8:
         return DType.INT8
+    if np_dt in (np.int32, np.int64):
+        return DType.INT32
     raise ValueError(f"Unsupported quantized numpy dtype: {np_dt}")
 
 
@@ -35,6 +39,8 @@ def _dtype_from_onnx_elem(elem_type: int) -> DType:
         return DType.UINT8
     if elem_type == TensorProto.INT8:
         return DType.INT8
+    if elem_type in (TensorProto.INT32, TensorProto.INT64):
+        return DType.INT32
     raise ValueError(f"Unsupported quantized ONNX elem_type={elem_type}.")
 
 
@@ -45,22 +51,26 @@ def quantize_input_nchw_to_nhwc(
     input_dtype: DType | int = DType.INT8,
     nchw: bool = True,
 ) -> np.ndarray:
-    """Quantize an FP32 input tensor (`[1, C, H, W]`, `[1, S, C]`, or `[1, C]`) to `int8`/`uint8`."""
-    dt         = DType(int(input_dtype))
-    out_np     = _np_dtype_for(dt)
-    qmin, qmax = dt.qmin_qmax
+    """Quantize an FP32 input tensor (`[1, C, H, W]`, `[1, S, C]`, or `[1, C]`) to `int8`/`uint8`/`int32`."""
+    dt     = DType(int(input_dtype))
+    out_np = _np_dtype_for(dt)
 
     arr = np.asarray(x_fp32_nchw)
-    if arr.dtype == out_np:
-        q = arr.copy()
-    elif arr.dtype in (np.int8, np.uint8) and not np.issubdtype(arr.dtype, np.floating):
-        q = arr.astype(out_np)
+    if dt == DType.INT32:
+        q = (np.rint(arr) if np.issubdtype(arr.dtype, np.floating) else arr).astype(np.int32)
+        nchw = False
     else:
-        q = np.clip(
-            np.rint(arr.astype(np.float32) / np.float32(input_scale)) + int(input_zp),
-            qmin,
-            qmax,
-        ).astype(out_np)
+        qmin, qmax = dt.qmin_qmax
+        if arr.dtype == out_np:
+            q = arr.copy()
+        elif arr.dtype in (np.int8, np.uint8) and not np.issubdtype(arr.dtype, np.floating):
+            q = arr.astype(out_np)
+        else:
+            q = np.clip(
+                np.rint(arr.astype(np.float32) / np.float32(input_scale)) + int(input_zp),
+                qmin,
+                qmax,
+            ).astype(out_np)
 
     if not nchw:
         if q.ndim >= 4:

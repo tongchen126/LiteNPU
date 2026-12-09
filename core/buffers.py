@@ -20,6 +20,16 @@ from litexnn.common import (
 )
 
 
+def apply_small_sync_ram_style(mem: Memory, small_ram_style: str = "auto") -> Memory:
+    """Optionally attach `ram_style` synthesis attribute to a <=2-port synchronous `Memory`."""
+    style = str(small_ram_style).strip().lower() if small_ram_style is not None else "auto"
+    if style in ("block", "distributed"):
+        if not hasattr(mem, "attr"):
+            mem.attr = set()
+        mem.attr.add(("ram_style", style))
+    return mem
+
+
 # 1. Banked Per-Channel Epilogue Parameter Table Buffer --------------------------------------------
 
 class EpilogueParamBuffer(LiteXModule):
@@ -63,11 +73,14 @@ class EpilogueParamBuffer(LiteXModule):
         self.epi_total_beats = epi_total_beats
         self.epi_fast_unpack = epi_fast_unpack
 
+        addr_bits = cfg.phys_addr_width
+
         # Loader control & DMA data inputs/outputs.
         self.clear_valid        = Signal()
         self.load_reset         = Signal()
         self.load_step          = Signal()
-        self.req_addr           = Signal(32)
+        self.req_addr           = Signal(addr_bits)
+        self.req_onchip         = Signal()
         self.rd_data_bits       = Signal(dw)
         self.is_bmm_scalar      = Signal()
         self.is_pw_epi          = Signal()
@@ -75,7 +88,8 @@ class EpilogueParamBuffer(LiteXModule):
         self.rd_data_ready_unit = Signal()
         self.load_done          = Signal()
         self.epi_valid          = Signal()
-        self.cached_epi_addr    = Signal(32)
+        self.cached_epi_addr    = Signal(addr_bits)
+        self.cached_epi_onchip  = Signal()
         self.cached_bmm_scalar  = Signal()
         self.cached_pw_epi      = Signal()
 
@@ -123,7 +137,10 @@ class EpilogueParamBuffer(LiteXModule):
         bm_wrs = []
         bm_rds = []
         for d in range(drain_lanes):
-            bm_mem = Memory(64, bm_bank_depth, name=f"epi_bm_b{d}")
+            bm_mem = apply_small_sync_ram_style(
+                Memory(64, bm_bank_depth, name=f"epi_bm_b{d}"),
+                cfg.small_ram_style,
+            )
             bm_wr  = bm_mem.get_port(write_capable=True, we_granularity=32, mode=READ_FIRST)
             bm_rd  = bm_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
             self.specials += bm_mem, bm_wr, bm_rd
@@ -136,7 +153,10 @@ class EpilogueParamBuffer(LiteXModule):
         sz_addr_bits = max(1, bits_for(sz_bank_dep - 1))
         if pair_sz_ok:
             for p in range(drain_lanes // 2):
-                sz_mem = Memory(32, sz_bank_dep, name=f"epi_sz_p{p}")
+                sz_mem = apply_small_sync_ram_style(
+                    Memory(32, sz_bank_dep, name=f"epi_sz_p{p}"),
+                    cfg.small_ram_style,
+                )
                 sz_wr  = sz_mem.get_port(write_capable=True, we_granularity=16, mode=READ_FIRST)
                 sz_rd  = sz_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
                 self.specials += sz_mem, sz_wr, sz_rd
@@ -144,7 +164,10 @@ class EpilogueParamBuffer(LiteXModule):
                 sz_rds.append(sz_rd)
         else:
             for d in range(drain_lanes):
-                sz_mem = Memory(16, sz_bank_dep, name=f"epi_sz_b{d}")
+                sz_mem = apply_small_sync_ram_style(
+                    Memory(16, sz_bank_dep, name=f"epi_sz_b{d}"),
+                    cfg.small_ram_style,
+                )
                 sz_wr  = sz_mem.get_port(write_capable=True, mode=READ_FIRST)
                 sz_rd  = sz_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
                 self.specials += sz_mem, sz_wr, sz_rd
@@ -181,6 +204,7 @@ class EpilogueParamBuffer(LiteXModule):
             ).Elif(self.load_reset,
                 self.epi_valid.eq(0),
                 self.cached_epi_addr.eq(self.req_addr),
+                self.cached_epi_onchip.eq(self.req_onchip),
                 self.cached_bmm_scalar.eq(self.is_bmm_scalar),
                 self.cached_pw_epi.eq(self.is_pw_epi),
             ).Elif(self.load_step & self.load_done,
@@ -490,7 +514,7 @@ class LutTableBuffer(LiteXModule):
     (`async_read=False, has_re=True, mode=READ_FIRST`) so `8` parallel lookup lanes map cleanly to
     `4` `RAMB18` (`2.0` `RAMB36`) blocks with `0` LUTRAMs and stall-safe read-enable gating.
     """
-    def __init__(self, dma_bus_width: int, drain_lanes: int):
+    def __init__(self, dma_bus_width: int, drain_lanes: int, small_ram_style: str = "auto"):
         dma_bytes       = dma_bus_width // 8
         lut_total_beats = 256 // dma_bytes
 
@@ -528,7 +552,10 @@ class LutTableBuffer(LiteXModule):
 
         n_pairs = (drain_lanes + 1) // 2
         for p in range(n_pairs):
-            l_mem  = Memory(8, 256, name=f"lut_mem_p{p}")
+            l_mem  = apply_small_sync_ram_style(
+                Memory(8, 256, name=f"lut_mem_p{p}"),
+                small_ram_style,
+            )
             port_a = l_mem.get_port(write_capable=True, async_read=False, has_re=True, mode=READ_FIRST)
             self.specials += l_mem, port_a
 
@@ -646,7 +673,10 @@ class ActivationPingPongBuffer(LiteXModule):
         act_wr_ports = []
         act_rd_ports = []
         for buf in range(2):
-            a_mem = Memory(dw, act_mem_depth, name=f"act_tile_mem_p{buf}")
+            a_mem = apply_small_sync_ram_style(
+                Memory(dw, act_mem_depth, name=f"act_tile_mem_p{buf}"),
+                cfg.small_ram_style,
+            )
             a_wr  = a_mem.get_port(write_capable=True, mode=READ_FIRST)
             a_rd  = a_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
             self.specials += a_mem, a_wr, a_rd
@@ -910,7 +940,10 @@ class WeightPingPongBuffer(LiteXModule):
         w_wr_ports = []
         w_rd_ports = []
         for b in range(beats_per_wstep):
-            w_mem = Memory(dw, max(16, w_mem_depth), name=f"w_tile_bank{b}")
+            w_mem = apply_small_sync_ram_style(
+                Memory(dw, max(16, w_mem_depth), name=f"w_tile_bank{b}"),
+                cfg.small_ram_style,
+            )
             w_wr  = w_mem.get_port(write_capable=True, mode=READ_FIRST)
             w_rd  = w_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
             self.specials += w_mem, w_wr, w_rd

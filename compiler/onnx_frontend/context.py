@@ -254,9 +254,13 @@ class OnnxFrontendContext:
 
         self.primary_in_name = primary_in_name
         self.in_onnx_shape   = self.shapes[primary_in_name]
-        self.in_is_nchw_4d   = self._detect_4d_input_is_nchw()
+        in_elem_type         = self.elem_types.get(primary_in_name, TensorProto.FLOAT)
+        self.in_is_nchw_4d   = (
+            False
+            if in_elem_type in (TensorProto.INT32, TensorProto.INT64)
+            else self._detect_4d_input_is_nchw()
+        )
         in_nhwc, in_orig_nchw = _onnx_shape_to_nhwc(self.in_onnx_shape, nchw_4d=self.in_is_nchw_4d)
-        in_elem_type          = self.elem_types.get(primary_in_name, TensorProto.FLOAT)
         self.input_is_float   = (in_elem_type == TensorProto.FLOAT)
 
         in_cons = self.consumers.get(primary_in_name, [])
@@ -375,7 +379,11 @@ class OnnxFrontendContext:
                         in_scale = float(sc_arr.reshape(-1)[0])
                         in_zp    = _scalar_zp(zp_arr, cnode.name or "input_QLinear")
             dq_out_name = dq_out_names[0] if dq_out_names else None
-            in_scheme   = QuantScheme.PER_TENSOR_SYM if (in_dtype == DType.INT8 and in_zp == 0) else QuantScheme.PER_TENSOR_AFFINE
+            in_scheme   = (
+                QuantScheme.NONE
+                if in_dtype == DType.INT32
+                else (QuantScheme.PER_TENSOR_SYM if (in_dtype == DType.INT8 and in_zp == 0) else QuantScheme.PER_TENSOR_AFFINE)
+            )
             t_in = TensorIR(
                 name            = primary_in_name,
                 shape_nhwc      = in_nhwc,
@@ -1544,9 +1552,14 @@ class OnnxFrontendContext:
                 c_zp    = 0
             q_use = np.clip(np.rint(fp_view / c_scale) + c_zp, qmin, qmax).astype(_np_dtype_for(c_dt))
 
-        c_scheme       = QuantScheme.PER_TENSOR_SYM if (c_dt == DType.INT8 and c_zp == 0) else QuantScheme.PER_TENSOR_AFFINE
-        t_anchor       = self.tensors[self.primary_in_name]
-        k_anchor       = t_anchor.shape_nhwc[2]
+        c_scheme = QuantScheme.PER_TENSOR_SYM if (c_dt == DType.INT8 and c_zp == 0) else QuantScheme.PER_TENSOR_AFFINE
+        t_anchor = self.tensors[self.primary_in_name]
+        if t_anchor.dtype not in (DType.INT8, DType.UINT8):
+            for t_cand in self.tensors.values():
+                if t_cand.dtype in (DType.INT8, DType.UINT8):
+                    t_anchor = t_cand
+                    break
+        k_anchor = t_anchor.shape_nhwc[2]
         eff_b          = (q_use.reshape(n_elem).astype(np.int32) - int(c_zp)).astype(np.int32)
         mult_1, rsh_1  = quantize_multiplier(np.ones((n_elem,), dtype=np.float64))
         qmin_c, qmax_c = c_dt.qmin_qmax
@@ -1823,6 +1836,21 @@ class OnnxFrontendContext:
         out_elem_type  = self.elem_types.get(onnx_out_name, TensorProto.FLOAT)
         out_onnx_shape = self.shapes.get(onnx_out_name, (1, t_final.num_elements))
 
+        t_in_ir      = self.tensors[self.primary_in_name]
+        in_scale_out = float(t_in_ir.scale.reshape(-1)[0])
+        if t_in_ir.dtype == DType.INT32:
+            in_aliases = {self.primary_in_name}
+            for ly in self.layers:
+                if ly.op_type == OpType.FLATTEN_RESHAPE and ly.inputs and ly.inputs[0] in in_aliases:
+                    in_aliases.add(ly.output)
+            vocab_bounds = [
+                int(ly.vocab_rows)
+                for ly in self.layers
+                if ly.op_type == OpType.GATHER and ly.vocab_rows > 0 and any(inp in in_aliases for inp in ly.inputs)
+            ]
+            if vocab_bounds:
+                in_scale_out = float(min(vocab_bounds))
+
         return GraphIR(
             name              = self.graph.name or "litexnn_model",
             tensors           = self.tensors,
@@ -1831,11 +1859,11 @@ class OnnxFrontendContext:
             output_name       = ir_out_name,
             input_nchw_shape  = self.in_onnx_shape,
             output_onnx_shape = out_onnx_shape,
-            input_scale       = float(self.tensors[self.primary_in_name].scale.reshape(-1)[0]),
-            input_zp          = int(self.tensors[self.primary_in_name].zero_point),
+            input_scale       = in_scale_out,
+            input_zp          = int(t_in_ir.zero_point),
             output_scale      = float(t_final.scale.reshape(-1)[0]),
             output_zp         = int(t_final.zero_point),
-            input_dtype       = self.tensors[self.primary_in_name].dtype,
+            input_dtype       = t_in_ir.dtype,
             output_dtype      = t_final.dtype,
             input_is_float    = self.input_is_float,
             output_is_float   = (out_elem_type == TensorProto.FLOAT),

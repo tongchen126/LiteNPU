@@ -206,6 +206,10 @@ class TestHWFeaturesAndGating(unittest.TestCase):
                 yield
                 yield d.ctrl.fields.start.eq(0)
                 yield
+                for _ in range(4):
+                    if (yield d.status.fields.done):
+                        break
+                    yield
                 self.assertEqual((yield d.status.fields.cfg_err), 1, f"RTL failed to reject {preset} {op_m.name}")
                 self.assertEqual((yield d.status.fields.done), 1)
                 self.assertEqual((yield d.status.fields.busy), 0)

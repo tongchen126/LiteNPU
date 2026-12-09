@@ -185,8 +185,10 @@ class CTileDesc(ctypes.Structure):
         ("reuse_epi",       ctypes.c_uint8),
         ("sp_cache_reset",  ctypes.c_uint8),
         ("tile_blocked_in", ctypes.c_uint8),
+        ("reuse_lut",       ctypes.c_uint8),
         ("tile_coord",     ctypes.c_uint32),
         ("in2_raw_u32",    ctypes.c_uint32),
+        ("addr_space_cfg", ctypes.c_uint32),
     ]
 
 
@@ -207,8 +209,16 @@ class CHwTileDesc(ctypes.Structure):
         ("window_cfg",     ctypes.c_uint32),
         ("pad_zp_cfg",     ctypes.c_uint32),
         ("tile_coord",     ctypes.c_uint32),
-        ("desc_meta",      ctypes.c_uint32),
+        ("addr_space_cfg", ctypes.c_uint32),
     ]
+
+    @property
+    def desc_meta(self) -> int:
+        return int(self.addr_space_cfg)
+
+    @desc_meta.setter
+    def desc_meta(self, val: int) -> None:
+        self.addr_space_cfg = int(val) & 0xFFFFFFFF
 
 
 class AlignedBuffer:
@@ -308,6 +318,7 @@ def pack_quant_word(
     reuse_epi: bool = False,
     sp_cache_reset: bool = False,
     tile_blocked_in: bool = False,
+    reuse_lut: bool = False,
 ) -> int:
     word = ((out_zp & 0xFF) << 0) | ((clamp_min & 0xFF) << 8) | ((clamp_max & 0xFF) << 16)
     if reuse_epi:
@@ -316,6 +327,8 @@ def pack_quant_word(
         word |= (1 << 25)
     if tile_blocked_in:
         word |= (1 << 26)
+    if reuse_lut:
+        word |= (1 << 27)
     return word
 
 
@@ -327,9 +340,8 @@ def pack_win_cfg(
     dh: int = 1,
     dw: int = 1,
     aux: int = 0,
-    reuse_lut: bool = False,
 ) -> int:
-    word = (
+    return (
         ((kh & 0xF) << 28) |
         ((kw & 0xF) << 24) |
         ((sh & 0xF) << 20) |
@@ -338,9 +350,6 @@ def pack_win_cfg(
         ((dw & 0xF) << 8)  |
         (aux & 0xFF)
     )
-    if reuse_lut:
-        word |= (1 << 31)
-    return word
 
 
 def pack_pad_zp(pad_t: int, pad_l: int, in_zp: int, in2_zp: int = 0) -> int:
@@ -392,6 +401,7 @@ class EngineDMAHarness(LiteXModule):
         self.cfg_window     = Signal(32)
         self.cfg_pad_zp     = Signal(32)
         self.cfg_tile_coord = Signal(32)
+        self.cfg_addr_space = Signal(32)
 
         self.sts_busy       = Signal()
         self.sts_done       = Signal()
@@ -401,19 +411,22 @@ class EngineDMAHarness(LiteXModule):
         self.sts_cycles     = Signal(32)
         self.sts_stalls     = Signal(32)
 
-        # CommandRing (`cmdq`) control & status signals.
-        self.cmdq_start         = Signal()
-        self.cmdq_abort         = Signal()
-        self.cmdq_base          = Signal(32)
-        self.cmdq_count         = Signal(32)
-        self.sts_cmdq_busy      = Signal()
-        self.sts_cmdq_done      = Signal()
-        self.sts_cmdq_err       = Signal()
-        self.sts_cmdq_dma_err   = Signal()
-        self.sts_cmdq_cfg_err   = Signal()
-        self.sts_cmdq_depth     = Signal(8)
-        self.sts_cmdq_completed = Signal(32)
-        self.sts_cmdq_err_idx   = Signal(32)
+        # CommandRing v2 (`cmdq`) control & status signals.
+        self.cmdq_abort             = Signal()
+        self.cmdq_base              = Signal(32)
+        self.cmdq_ring_order        = Signal(8, reset=16)
+        self.cmdq_wptr              = Signal(32)
+        self.sts_cmdq_busy          = Signal()
+        self.sts_cmdq_idle          = Signal()
+        self.sts_cmdq_done          = Signal()
+        self.sts_cmdq_err           = Signal()
+        self.sts_cmdq_dma_err       = Signal()
+        self.sts_cmdq_cfg_err       = Signal()
+        self.sts_cmdq_depth         = Signal(8)
+        self.sts_cmdq_rptr          = Signal(32)
+        self.sts_cmdq_completed_seq = Signal(32)
+        self.sts_cmdq_completed     = Signal(32)
+        self.sts_cmdq_err_idx       = Signal(32)
 
         # # #
 
@@ -421,10 +434,10 @@ class EngineDMAHarness(LiteXModule):
             dma.connect_engine(eng),
             eng.ctrl.fields.start.eq(self.cmd_start),
             eng.ctrl.fields.soft_reset.eq(self.cmd_soft_reset),
-            eng.cmdq_start_i.eq(self.cmdq_start),
             eng.cmdq_abort_i.eq(self.cmdq_abort),
-            eng.cmdq_base_i.eq(self.cmdq_base),
-            eng.cmdq_count_i.eq(self.cmdq_count),
+            eng.cmdq_ring_base_i.eq(self.cmdq_base),
+            eng.cmdq_ring_order_i.eq(self.cmdq_ring_order),
+            eng.cmdq_wptr_i.eq(self.cmdq_wptr),
             eng.flags.storage.eq(self.cfg_flags),
             eng.flags.fields.accum_init.eq(self.cfg_flags[0]),
             eng.flags.fields.accum_out.eq(self.cfg_flags[1]),
@@ -452,12 +465,14 @@ class EngineDMAHarness(LiteXModule):
             eng.quant_cfg.fields.reuse_epi.eq(self.cfg_quant[24]),
             eng.quant_cfg.fields.sp_cache_reset.eq(self.cfg_quant[25]),
             eng.quant_cfg.fields.tile_blocked_in.eq(self.cfg_quant[26]),
+            eng.quant_cfg.fields.reuse_lut.eq(self.cfg_quant[27]),
             eng.in2_base.storage.eq(self.cfg_in2_base),
             eng.in2_stride.storage.eq(self.cfg_in2_stride),
             eng.spatial_cfg.storage.eq(self.cfg_spatial),
             eng.window_cfg.storage.eq(self.cfg_window),
             eng.pad_zp_cfg.storage.eq(self.cfg_pad_zp),
             eng.tile_coord.storage.eq(self.cfg_tile_coord),
+            eng.addr_space_cfg.storage.eq(self.cfg_addr_space),
 
             self.sts_busy.eq(eng.status.fields.busy),
             self.sts_done.eq(eng.status.fields.done),
@@ -467,12 +482,15 @@ class EngineDMAHarness(LiteXModule):
             self.sts_cycles.eq(eng.perf_cycles.status),
             self.sts_stalls.eq(eng.perf_stall_cycles.status),
             self.sts_cmdq_busy.eq(eng.cmdq_busy_o),
-            self.sts_cmdq_done.eq(eng.cmdq_done_o),
+            self.sts_cmdq_idle.eq(eng.cmdq_idle_o),
+            self.sts_cmdq_done.eq(~eng.cmdq_busy_o & (eng.cmdq_idle_o | eng.cmdq_err_o)),
             self.sts_cmdq_err.eq(eng.cmdq_err_o),
             self.sts_cmdq_dma_err.eq(eng.cmdq_dma_err_o),
             self.sts_cmdq_cfg_err.eq(eng.cmdq_cfg_err_o),
             self.sts_cmdq_depth.eq(eng.cmdq_depth),
-            self.sts_cmdq_completed.eq(eng.cmdq_completed_o),
+            self.sts_cmdq_rptr.eq(eng.cmdq_rptr_o),
+            self.sts_cmdq_completed_seq.eq(eng.cmdq_completed_seq_o),
+            self.sts_cmdq_completed.eq(eng.cmdq_rptr_o),
             self.sts_cmdq_err_idx.eq(eng.cmdq_err_idx_o),
         ]
 
@@ -513,12 +531,13 @@ class EngineDMAHarness(LiteXModule):
             self.cfg_in_base, self.cfg_w_base, self.cfg_epi_base, self.cfg_out_base,
             self.cfg_in_stride, self.cfg_out_stride, self.cfg_k_len, self.cfg_quant,
             self.cfg_in2_base, self.cfg_in2_stride, self.cfg_spatial, self.cfg_window, self.cfg_pad_zp,
-            self.cfg_tile_coord,
+            self.cfg_tile_coord, self.cfg_addr_space,
             self.sts_busy, self.sts_done, self.sts_dma_err, self.sts_cfg_err,
             self.sts_feat_mask, self.sts_cycles, self.sts_stalls,
-            self.cmdq_start, self.cmdq_abort, self.cmdq_base, self.cmdq_count,
-            self.sts_cmdq_busy, self.sts_cmdq_done, self.sts_cmdq_err,
+            self.cmdq_abort, self.cmdq_base, self.cmdq_ring_order, self.cmdq_wptr,
+            self.sts_cmdq_busy, self.sts_cmdq_idle, self.sts_cmdq_done, self.sts_cmdq_err,
             self.sts_cmdq_dma_err, self.sts_cmdq_cfg_err, self.sts_cmdq_depth,
+            self.sts_cmdq_rptr, self.sts_cmdq_completed_seq,
             self.sts_cmdq_completed, self.sts_cmdq_err_idx,
         }
         if self.expose_port_ios:
@@ -692,7 +711,7 @@ class HostCSWRuntime:
     def __init__(self, work_dir: Path | str):
         self.work_dir = Path(work_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        so_path = self.work_dir / "liblitexnn_harness_host_sw_v9.so"
+        so_path = self.work_dir / "liblitexnn_harness_host_sw_v12.so"
         if so_path not in self._CACHE or not so_path.is_file():
             subprocess.run(
                 [
@@ -752,6 +771,10 @@ class HostCSWRuntime:
         lib.litexnn_hal_sw_set_cmdq_depth.restype  = None
         lib.litexnn_hal_sw_set_dma_base.argtypes   = [ctypes.c_size_t]
         lib.litexnn_hal_sw_set_dma_base.restype    = None
+        lib.litexnn_hal_sw_set_base_reg.argtypes   = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint64]
+        lib.litexnn_hal_sw_set_base_reg.restype    = None
+        lib.litexnn_hal_sw_get_base_reg.argtypes   = [ctypes.c_uint8, ctypes.c_uint8]
+        lib.litexnn_hal_sw_get_base_reg.restype    = ctypes.c_uint64
 
     def set_caps(self, cfg: HardwareConfig) -> None:
         caps = hw_caps_from_config(cfg)
@@ -846,9 +869,9 @@ class _RTLBridgeLibrary:
     def __init__(self, work_dir: Path | str):
         wdir      = Path(work_dir).resolve()
         wdir.mkdir(parents=True, exist_ok=True)
-        bridge_so = wdir / "liblitexnn_harness_rtl_bridge_v7.so"
+        bridge_so = wdir / "liblitexnn_harness_rtl_bridge_v10.so"
         if bridge_so not in self._CACHE or not bridge_so.is_file():
-            bridge_c = wdir / "harness_rtl_bridge_v5.c"
+            bridge_c = wdir / "harness_rtl_bridge_v7.c"
             bridge_c.write_text(f"""
 #include <stddef.h>
 #include <stdint.h>
@@ -866,12 +889,21 @@ typedef void (*litexnn_rtl_cmdq_fn)(
     uint32_t *cycles_out,
     uint32_t *stalls_out);
 
-static uint32_t             g_csr[32];
-static uintptr_t            g_dram_base = 0u;
-static uint32_t             g_jobs[RTL_BRIDGE_MAX_JOBS * 15u];
-static uint32_t             g_job_cnt   = 0u;
-static litexnn_rtl_flush_fn g_flush_cb  = NULL;
-static litexnn_rtl_cmdq_fn  g_cmdq_cb   = NULL;
+static uint32_t             g_csr[48];
+static uint32_t             g_cmdq_meta_mask = 0u;
+static uint32_t             g_cmdq_base_lo   = 0u;
+static uint32_t             g_cmdq_base_hi   = 0u;
+static uint32_t             g_cmdq_order     = 16u;
+static uint32_t             g_cmdq_wptr      = 0u;
+static uint32_t             g_cmdq_rptr      = 0u;
+static uint32_t             g_cmdq_seq       = 0u;
+static uint32_t             g_irq_status     = 0u;
+static uint32_t             g_irq_enable     = 0u;
+static uintptr_t            g_dram_base      = 0u;
+static uint32_t             g_jobs[RTL_BRIDGE_MAX_JOBS * 16u];
+static uint32_t             g_job_cnt        = 0u;
+static litexnn_rtl_flush_fn g_flush_cb       = NULL;
+static litexnn_rtl_cmdq_fn  g_cmdq_cb        = NULL;
 
 #define CSR_LITEXNN_CAPS0_ADDR       1
 #define CSR_LITEXNN_CMDQ_STATUS_ADDR 1
@@ -884,9 +916,22 @@ static inline uint32_t litexnn_status_read(void)            {{ return g_csr[4]; 
 static inline uint32_t litexnn_perf_cycles_read(void)       {{ return g_csr[14]; }}
 static inline uint32_t litexnn_perf_stall_cycles_read(void) {{ return g_csr[15]; }}
 static inline uint32_t litexnn_feature_mask_read(void)      {{ return g_csr[16]; }}
-static inline uint32_t litexnn_cmdq_status_read(void)       {{ return g_csr[24]; }}
-static inline uint32_t litexnn_cmdq_completed_read(void)    {{ return g_csr[27]; }}
-static inline uint32_t litexnn_cmdq_err_idx_read(void)      {{ return g_csr[28]; }}
+static inline uint32_t litexnn_irq_status_read(void)        {{ return g_irq_status; }}
+static inline void     litexnn_irq_status_write(uint32_t v) {{ g_irq_status &= ~v; }}
+static inline uint32_t litexnn_irq_enable_read(void)        {{ return g_irq_enable; }}
+static inline void     litexnn_irq_enable_write(uint32_t v) {{ g_irq_enable = v; }}
+static inline uint32_t litexnn_topology_info_read(void)     {{ return g_csr[30]; }}
+static inline uint32_t litexnn_vram_bytes_lo_read(void)     {{ return 0u; }}
+static inline uint32_t litexnn_vram_bytes_hi_read(void)     {{ return 0u; }}
+
+static inline uint32_t litexnn_cmdq_status_read(void)        {{ return g_csr[24]; }}
+static inline uint32_t litexnn_cmdq_ring_base_lo_read(void)  {{ return g_cmdq_base_lo; }}
+static inline uint32_t litexnn_cmdq_ring_base_hi_read(void)  {{ return g_cmdq_base_hi; }}
+static inline uint32_t litexnn_cmdq_ring_order_read(void)    {{ return g_cmdq_order; }}
+static inline uint32_t litexnn_cmdq_wptr_read(void)          {{ return g_cmdq_wptr; }}
+static inline uint32_t litexnn_cmdq_rptr_read(void)          {{ return g_cmdq_rptr; }}
+static inline uint32_t litexnn_cmdq_completed_seq_read(void) {{ return g_cmdq_seq; }}
+static inline uint32_t litexnn_cmdq_err_idx_read(void)       {{ return g_csr[28]; }}
 
 static inline void litexnn_flags_write(uint32_t v)          {{ g_csr[5]  = v; }}
 static inline void litexnn_in_base_write(uint32_t v)        {{ g_csr[6]  = v; }}
@@ -903,17 +948,54 @@ static inline void litexnn_spatial_cfg_write(uint32_t v)    {{ g_csr[19] = v; }}
 static inline void litexnn_window_cfg_write(uint32_t v)     {{ g_csr[20] = v; }}
 static inline void litexnn_pad_zp_cfg_write(uint32_t v)     {{ g_csr[21] = v; }}
 static inline void litexnn_tile_coord_write(uint32_t v)     {{ g_csr[22] = v; }}
-static inline void litexnn_cmdq_base_write(uint32_t v)      {{ g_csr[25] = v; }}
-static inline void litexnn_cmdq_count_write(uint32_t v)     {{ g_csr[26] = v; }}
+static inline void litexnn_addr_space_cfg_write(uint32_t v) {{ g_csr[29] = v; }}
+
+static inline void litexnn_cmdq_ring_base_lo_write(uint32_t v) {{ g_cmdq_base_lo = v; }}
+static inline void litexnn_cmdq_ring_base_hi_write(uint32_t v) {{ g_cmdq_base_hi = v; }}
+static inline void litexnn_cmdq_ring_order_write(uint32_t v)   {{ g_cmdq_order   = v; }}
 
 static inline void litexnn_cmdq_ctrl_write(uint32_t v)
 {{
     g_csr[23] = v;
-    if ((v & LITEXNN_CMDQ_CTRL_START) != 0u && g_cmdq_cb != NULL) {{
+    if ((v & LITEXNN_CMDQ_CTRL_ABORT) != 0u) {{
+        g_cmdq_wptr = 0u;
+        g_cmdq_rptr = 0u;
+        g_cmdq_seq  = 0u;
+        g_csr[28]   = 0u;
+        g_csr[24]   = g_cmdq_meta_mask | LITEXNN_CMDQ_STATUS_IDLE;
+    }}
+}}
+
+static inline void litexnn_cmdq_wptr_write(uint32_t v)
+{{
+    g_cmdq_wptr = v;
+    if (v != g_cmdq_rptr && g_cmdq_cb != NULL) {{
+        uint32_t ring_mask  = (1u << (g_cmdq_order & 0x1Fu)) - 1u;
+        uint32_t start_slot = g_cmdq_rptr & ring_mask;
+        uint32_t count      = v - g_cmdq_rptr;
+        uint32_t fetch_off  = g_cmdq_base_lo + (start_slot * 64u);
+        uint32_t st_w = 0u, comp = 0u, rel_eidx = 0u;
         g_cmdq_cb(
-            g_csr[25], g_csr[26],
-            &g_csr[24], &g_csr[27], &g_csr[28], &g_csr[14], &g_csr[15]
+            fetch_off, count,
+            &st_w, &comp, &rel_eidx, &g_csr[14], &g_csr[15]
         );
+        const litexnn_hw_tile_desc_t *ring_p =
+            (const litexnn_hw_tile_desc_t *)(g_dram_base + (uintptr_t)fetch_off);
+        for (uint32_t i = 0u; i < comp; ++i) {{
+            if ((ring_p[i].addr_space_cfg & LITEXNN_W15_IRQ_FENCE) != 0u) {{
+                g_cmdq_seq   += 1u;
+                g_irq_status |= LITEXNN_IRQ_FENCE_DONE;
+            }}
+        }}
+        uint32_t prev_rptr = g_cmdq_rptr;
+        g_cmdq_rptr += comp;
+        g_csr[24] = g_cmdq_meta_mask | (st_w & 0xFFu);
+        if ((st_w & LITEXNN_CMDQ_STATUS_ERR) != 0u) {{
+            g_csr[28]     = prev_rptr + rel_eidx;
+            g_irq_status |= LITEXNN_IRQ_ERR_HALT;
+        }} else {{
+            g_csr[24] |= LITEXNN_CMDQ_STATUS_IDLE;
+        }}
     }}
 }}
 
@@ -925,7 +1007,7 @@ static inline void litexnn_ctrl_write(uint32_t v)
             g_flush_cb();
         }}
         if (g_job_cnt < RTL_BRIDGE_MAX_JOBS) {{
-            uint32_t *d = &g_jobs[g_job_cnt * 15u];
+            uint32_t *d = &g_jobs[g_job_cnt * 16u];
             d[0]  = g_csr[5];
             d[1]  = g_csr[6];
             d[2]  = g_csr[7];
@@ -934,13 +1016,14 @@ static inline void litexnn_ctrl_write(uint32_t v)
             d[5]  = g_csr[10];
             d[6]  = g_csr[11];
             d[7]  = g_csr[12];
-            d[8]  = g_csr[13];
+            d[8]  = (g_job_cnt == 0u) ? (g_csr[13] & ~LITEXNN_QUANT_REUSE_LUT) : g_csr[13];
             d[9]  = g_csr[17];
             d[10] = g_csr[18];
             d[11] = g_csr[19];
-            d[12] = (g_job_cnt == 0u) ? (g_csr[20] & ~LITEXNN_WINDOW_REUSE_LUT) : g_csr[20];
+            d[12] = g_csr[20];
             d[13] = g_csr[21];
             d[14] = g_csr[22];
+            d[15] = g_csr[29];
             g_job_cnt += 1u;
             g_csr[4]  = LITEXNN_STATUS_DONE;
             g_csr[14] = 1u;
@@ -1020,18 +1103,28 @@ void rtl_bridge_configure(
     litexnn_rtl_flush_fn cb,
     litexnn_rtl_cmdq_fn  cmdq_cb)
 {{
-    g_dram_base = dram_base;
-    g_csr[0]    = caps0;
-    g_csr[1]    = caps1;
-    g_csr[2]    = dtype_mask;
-    g_csr[4]    = LITEXNN_STATUS_DONE;
-    g_csr[16]   = feature_mask;
-    g_csr[24]   = ((onchip_kb & 0xFFFFu) << LITEXNN_CMDQ_STATUS_ONCHIP_KB_SHIFT) |
-                  ((cmdq_depth & 0xFFu)  << LITEXNN_CMDQ_STATUS_DEPTH_SHIFT) |
-                  LITEXNN_CMDQ_STATUS_DONE;
-    g_job_cnt   = 0u;
-    g_flush_cb  = cb;
-    g_cmdq_cb   = cmdq_cb;
+    g_dram_base      = dram_base;
+    g_csr[0]         = caps0;
+    g_csr[1]         = caps1;
+    g_csr[2]         = dtype_mask;
+    g_csr[4]         = LITEXNN_STATUS_DONE;
+    g_csr[16]        = feature_mask;
+    g_cmdq_meta_mask = ((onchip_kb & 0xFFFFu) << LITEXNN_CMDQ_STATUS_ONCHIP_KB_SHIFT) |
+                       ((cmdq_depth & 0xFFu)  << LITEXNN_CMDQ_STATUS_DEPTH_SHIFT);
+    g_csr[24]        = g_cmdq_meta_mask | LITEXNN_CMDQ_STATUS_IDLE;
+    g_csr[28]        = 0u;
+    g_csr[30]        = ((onchip_kb & 0x7FFu) << 21) | (16u << 16) | ((cmdq_depth & 0xFFu) << 8) | (48u << 1);
+    g_cmdq_base_lo   = 0u;
+    g_cmdq_base_hi   = 0u;
+    g_cmdq_order     = 16u;
+    g_cmdq_wptr      = 0u;
+    g_cmdq_rptr      = 0u;
+    g_cmdq_seq       = 0u;
+    g_irq_status     = 0u;
+    g_irq_enable     = 0u;
+    g_job_cnt        = 0u;
+    g_flush_cb       = cb;
+    g_cmdq_cb        = cmdq_cb;
     g_cached_cmdq_depth = -1;
 }}
 
@@ -1039,7 +1132,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
 {{
     uint32_t n = g_job_cnt;
     if (out_words != NULL && n > 0u) {{
-        for (uint32_t i = 0u; i < n * 15u; ++i) {{
+        for (uint32_t i = 0u; i < n * 16u; ++i) {{
             out_words[i] = g_jobs[i];
         }}
     }}
@@ -1113,7 +1206,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
         ctypes.memmove(dram.addr + pkg_off, pkg_bytes, len(pkg_bytes))
         ctypes.memmove(dram.addr + in_off,  in_raw,    len(in_raw))
 
-        words_buf    = (ctypes.c_uint32 * (self.MAX_QUEUED_JOBS * 15))()
+        words_buf    = (ctypes.c_uint32 * (self.MAX_QUEUED_JOBS * 16))()
         tot_tiles    = 0
         tot_cycles   = 0
         tot_stalls   = 0
@@ -1133,7 +1226,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
                 flush_calls += 1
                 tot_tiles   += n_jobs
                 jobs = [
-                    tuple(int(words_buf[j * 15 + k]) for k in range(15))
+                    tuple(int(words_buf[j * 16 + k]) for k in range(16))
                     for j in range(n_jobs)
                 ]
                 cur_img = dram.read_bytes(tot_bytes, 0)
@@ -1270,6 +1363,7 @@ class MigenRTLRunner:
                 yield dut.cfg_window.eq(jb[12])
                 yield dut.cfg_pad_zp.eq(jb[13])
                 yield dut.cfg_tile_coord.eq(jb[14])
+                yield dut.cfg_addr_space.eq(jb[15] if len(jb) > 15 else 0)
                 yield
                 yield dut.cmd_start.eq(1)
                 yield
@@ -1316,12 +1410,15 @@ class MigenRTLRunner:
         res_out  = [0, 0, 0, 0, 0]
 
         def tb():
-            yield dut.cmdq_base.eq(cmdq_base & 0xFFFFFFFF)
-            yield dut.cmdq_count.eq(cmdq_count & 0xFFFFFFFF)
+            if cmdq_count <= 0:
+                yield dut.cmdq_base.eq(cmdq_base & 0xFFFFFFFF)
+                yield dut.cmdq_ring_order.eq(0)
+                yield dut.cmdq_wptr.eq(1)
+            else:
+                yield dut.cmdq_base.eq(cmdq_base & 0xFFFFFFFF)
+                yield dut.cmdq_ring_order.eq(16)
+                yield dut.cmdq_wptr.eq(cmdq_count & 0xFFFFFFFF)
             yield
-            yield dut.cmdq_start.eq(1)
-            yield
-            yield dut.cmdq_start.eq(0)
             yield
 
             timeout = 0
@@ -1402,7 +1499,7 @@ class XSimSnapshotRunner:
             f"tm{cfg.tile_m}_tn{cfg.tile_n}_tk{cfg.tile_k}_"
             f"sk{cfg.simd_k}_ln{cfg.lanes_n}_dw{cfg.dma_bus_width}_fm{cfg.feature_mask:02x}_"
             f"lb{getattr(cfg, 'sp_linebuf_bytes', 0)}_pw{getattr(cfg, 'pw_chunk_bytes', 0)}_"
-            f"oc{getattr(cfg, 'onchip_arena_bytes', 0)}_cr8"
+            f"oc{getattr(cfg, 'onchip_arena_bytes', 0)}_cr10"
         )
         cache_key = (wdir, key_str)
         if cache_key not in cls._SNAPSHOT_CACHE:
@@ -1537,21 +1634,22 @@ module {tb_name};
     reg sys_clk = 0, sys_rst = 1;
     always #5 sys_clk = ~sys_clk;
 
-    reg        c_start = 0, c_srst = 0, c_qstart = 0, c_qabort = 0;
+    reg        c_start = 0, c_srst = 0, c_qabort = 0;
+    reg [7:0]  c_qorder = 8'd16;
     reg [31:0] c_fl = 0, c_ib = 0, c_wb = 0, c_eb = 0, c_ob = 0, c_is = 0, c_os = 0, c_kl = 0, c_qt = 0;
-    reg [31:0] c_i2b = 0, c_i2s = 0, c_sp = 0, c_wn = 0, c_pd = 0, c_tc = 0;
-    reg [31:0] c_qbase = 0, c_qcnt = 0;
+    reg [31:0] c_i2b = 0, c_i2s = 0, c_sp = 0, c_wn = 0, c_pd = 0, c_tc = 0, c_as = 0;
+    reg [31:0] c_qbase = 0, c_qwptr = 0;
     wire       c_busy, c_done, c_derr, c_cerr;
-    wire       c_qbusy, c_qdone, c_qerr, c_qderr, c_qcerr;
+    wire       c_qbusy, c_qidle, c_qdone, c_qerr, c_qderr, c_qcerr;
     wire [7:0] c_qdepth;
-    wire [31:0] c_fm, c_cy, c_st, c_qcomp, c_qeidx;
+    wire [31:0] c_fm, c_cy, c_st, c_qrptr, c_qseq, c_qcomp, c_qeidx;
     wire       rc_v, rc_r, rd_v, wc_v, wc_r, wd_v, wd_r;
     wire [{self.ADDR_WIDTH - 1}:0] rc_a, wc_a;
     wire [{db - 1}:0] wd_we;
     wire [{dw - 1}:0] rd_d, wd_d;
 
     reg [31:0] sim_cfg [0:5];
-    reg [31:0] jobs_flat [0:{self.MAX_JOBS * 15 - 1}];
+    reg [31:0] jobs_flat [0:{self.MAX_JOBS * 16 - 1}];
     reg [31:0] seed_reg = 32'hCAFE_2026;
     reg [1:0]  dram_mode_reg = 2'd0;
     wire [31:0] dram_rd_beats, dram_rd_bursts, dram_wr_beats;
@@ -1559,15 +1657,16 @@ module {tb_name};
     {mod_name} u_dut (
         .sys_clk(sys_clk), .sys_rst(sys_rst),
         .cmd_start(c_start), .cmd_soft_reset(c_srst),
-        .cmdq_start(c_qstart), .cmdq_abort(c_qabort), .cmdq_base(c_qbase), .cmdq_count(c_qcnt),
+        .cmdq_abort(c_qabort), .cmdq_base(c_qbase), .cmdq_ring_order(c_qorder), .cmdq_wptr(c_qwptr),
         .cfg_flags(c_fl), .cfg_in_base(c_ib), .cfg_w_base(c_wb), .cfg_epi_base(c_eb), .cfg_out_base(c_ob),
         .cfg_in_stride(c_is), .cfg_out_stride(c_os), .cfg_k_len(c_kl), .cfg_quant(c_qt),
         .cfg_in2_base(c_i2b), .cfg_in2_stride(c_i2s), .cfg_spatial(c_sp), .cfg_window(c_wn),
-        .cfg_pad_zp(c_pd), .cfg_tile_coord(c_tc),
+        .cfg_pad_zp(c_pd), .cfg_tile_coord(c_tc), .cfg_addr_space(c_as),
         .sts_busy(c_busy), .sts_done(c_done), .sts_dma_err(c_derr), .sts_cfg_err(c_cerr),
         .sts_feat_mask(c_fm), .sts_cycles(c_cy), .sts_stalls(c_st),
-        .sts_cmdq_busy(c_qbusy), .sts_cmdq_done(c_qdone), .sts_cmdq_err(c_qerr),
+        .sts_cmdq_busy(c_qbusy), .sts_cmdq_idle(c_qidle), .sts_cmdq_done(c_qdone), .sts_cmdq_err(c_qerr),
         .sts_cmdq_dma_err(c_qderr), .sts_cmdq_cfg_err(c_qcerr), .sts_cmdq_depth(c_qdepth),
+        .sts_cmdq_rptr(c_qrptr), .sts_cmdq_completed_seq(c_qseq),
         .sts_cmdq_completed(c_qcomp), .sts_cmdq_err_idx(c_qeidx),
         .rd_cmd_valid(rc_v), .rd_cmd_ready(rc_r), .rd_cmd_addr(rc_a), .rd_rdata_valid(rd_v), .rd_rdata_data(rd_d),
         .wr_cmd_valid(wc_v), .wr_cmd_ready(wc_r), .wr_cmd_addr(wc_a), .wr_wdata_valid(wd_v), .wr_wdata_ready(wd_r), .wr_wdata_we(wd_we), .wr_wdata_data(wd_d)
@@ -1593,7 +1692,7 @@ module {tb_name};
         q_cnt_in      = sim_cfg[5];
         $readmemh("mem_init.hex", u_dram.mem, 0, end_word);
 {oc_load}        if (q_cnt_in == 0 && n_jobs > 0)
-            $readmemh("jobs_in.hex", jobs_flat, 0, n_jobs * 15 - 1);
+            $readmemh("jobs_in.hex", jobs_flat, 0, n_jobs * 16 - 1);
 
         repeat (6) @(posedge sys_clk);
         sys_rst <= 0;
@@ -1603,10 +1702,10 @@ module {tb_name};
 
         if (q_cnt_in > 0) begin
             @(posedge sys_clk);
-            c_qbase <= q_base_in;
-            c_qcnt  <= q_cnt_in;
-            @(posedge sys_clk); c_qstart <= 1'b1;
-            @(posedge sys_clk); c_qstart <= 1'b0;
+            c_qbase  <= q_base_in;
+            c_qorder <= 8'd16;
+            c_qwptr  <= q_cnt_in;
+            @(posedge sys_clk);
             @(posedge sys_clk);
             t = 0;
             while (!(c_qdone && !c_qbusy) && t < 15000000) begin
@@ -1623,7 +1722,7 @@ module {tb_name};
             n_jobs = c_qcomp;
         end else begin
             for (j = 0; j < n_jobs; j = j + 1) begin
-                base_i = j * 15;
+                base_i = j * 16;
                 @(posedge sys_clk);
                 c_fl  <= jobs_flat[base_i + 0];
                 c_ib  <= jobs_flat[base_i + 1];
@@ -1640,6 +1739,7 @@ module {tb_name};
                 c_wn  <= jobs_flat[base_i + 12];
                 c_pd  <= jobs_flat[base_i + 13];
                 c_tc  <= jobs_flat[base_i + 14];
+                c_as  <= jobs_flat[base_i + 15];
                 @(posedge sys_clk); c_start <= 1'b1;
                 @(posedge sys_clk); c_start <= 1'b0;
                 @(posedge sys_clk);
@@ -1714,7 +1814,8 @@ endmodule
         if jobs:
             with open(self.sim_dir / "jobs_in.hex", "w", encoding="utf-8") as f:
                 for jb in jobs:
-                    for v in jb:
+                    words16 = list(jb[:16]) + [0] * max(0, 16 - len(jb))
+                    for v in words16:
                         f.write(f"{int(v) & 0xFFFFFFFF:08x}\n")
 
         proc = subprocess.run(
@@ -2091,8 +2192,14 @@ def run_onboard_fpga_batch(
                 f"FPGA JobTable incomplete: completed={tbl_hdr.completed_jobs}/{len(jobs_spec)}, failed={tbl_hdr.failed_jobs}"
             )
 
+        xadc_sample: dict[str, Any] = {}
+        try:
+            xadc_sample = dict(client.read_xadc(bundle_dir))
+        except Exception:
+            xadc_sample = {}
+
         results: dict[tuple[str, str], tuple[np.ndarray, dict[str, Any]]] = {}
-        for j_meta in manifest.get("jobs", []):
+        for j_idx, j_meta in enumerate(manifest.get("jobs", [])):
             jid                     = int(j_meta["job_id"])
             slot_idx                = j_meta.get("slot_idx", j_meta.get("slot"))
             if slot_idx is None:
@@ -2103,14 +2210,14 @@ def run_onboard_fpga_batch(
                 raise RuntimeError(f"FPGA job {jid} ({m_name}:{s_name}) failed: state={slot.state} rc={slot.result_rc}")
             out_raw = client.read_mem(int(j_meta["output_addr"]), int(j_meta["output_bytes"]))
             out_arr = np.frombuffer(out_raw, dtype=out_dt).copy()
-            results[(m_name, s_name)] = (
-                out_arr,
-                {
-                    "cpu_cycles":      int(slot.cpu_cycles),
-                    "hw_cycles":       int(slot.hw_cycles),
-                    "hw_stall_cycles": int(slot.hw_stall_cycles),
-                },
-            )
+            meta_entry: dict[str, Any] = {
+                "cpu_cycles":      int(slot.cpu_cycles),
+                "hw_cycles":       int(slot.hw_cycles),
+                "hw_stall_cycles": int(slot.hw_stall_cycles),
+            }
+            if j_idx == 0 and xadc_sample:
+                meta_entry["xadc"] = xadc_sample
+            results[(m_name, s_name)] = (out_arr, meta_entry)
         return results
     finally:
         ser.close()

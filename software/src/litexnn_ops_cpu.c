@@ -1101,6 +1101,49 @@ int litexnn_resize_nearest_ex(
     return LITEXNN_OK;
 }
 
+int litexnn_gather_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    tbl_row_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *tbl_base,
+    const void                 *idx_base,
+    int8_t                     *dst)
+{
+    if (layer == NULL || tbl_base == NULL || idx_base == NULL || dst == NULL) {
+        return LITEXNN_ERR_NULL_PTR;
+    }
+    if (layer->out_c == 0u) {
+        return LITEXNN_ERR_BOUNDS;
+    }
+
+    uint32_t out_rows   = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
+    uint32_t out_c      = (uint32_t)layer->out_c;
+    uint32_t vocab_rows = layer->pads_packed;
+    uint32_t t_str      = (tbl_row_stride == 0u) ? out_c : tbl_row_stride;
+    uint32_t d_str      = (dst_c_stride == 0u)   ? out_c : dst_c_stride;
+    int      pad_tail   = ((layer->flags & (LITEXNN_LAYER_FLAG_STRIDED_OUT |
+                                            LITEXNN_LAYER_FLAG_PAD64_OUT)) != 0u && d_str > out_c) ? 1 : 0;
+    const uint8_t *ip_b = (const uint8_t *)idx_base;
+
+    for (uint32_t r = 0u; r < out_rows; ++r) {
+        const uint8_t *ip = ip_b + ((size_t)r * 4u);
+        uint32_t idx_u32  = (uint32_t)ip[0] |
+                            ((uint32_t)ip[1] << 8) |
+                            ((uint32_t)ip[2] << 16) |
+                            ((uint32_t)ip[3] << 24);
+        if ((idx_u32 >> 31) != 0u || (vocab_rows != 0u && idx_u32 >= vocab_rows)) {
+            return LITEXNN_ERR_HAL_DMA;
+        }
+        const int8_t *srow = tbl_base + ((size_t)idx_u32 * t_str);
+        int8_t       *drow = dst      + ((size_t)r       * d_str);
+        litexnn_memmove(drow, srow, (size_t)out_c);
+        if (pad_tail) {
+            litexnn_memset((uint8_t *)drow + out_c, (int)(uint8_t)layer->out_zp, (size_t)(d_str - out_c));
+        }
+    }
+    return LITEXNN_OK;
+}
+
 /* 5. Deterministic 0-Float Integer Softmax & ArgMax -------------------------------------------- */
 
 int litexnn_softmax_ex(
@@ -1118,12 +1161,18 @@ int litexnn_softmax_ex(
         return LITEXNN_ERR_BOUNDS;
     }
 
-    uint32_t base_m     = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
-    uint32_t batch      = (layer_aux_u16(layer) > 1u && layer->m_padded != base_m)
-                          ? (uint32_t)layer_aux_u16(layer)
-                          : 1u;
-    uint32_t m_rows     = base_m * batch;
-    uint32_t ch         = (uint32_t)layer->in_c;
+    int      causal_mask = ((layer->reserved0 & LITEXNN_SOFTMAX_R0_CAUSAL_MASK) != 0u) ? 1 : 0;
+    uint32_t base_m      = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
+    uint32_t batch       = (!causal_mask && layer_aux_u16(layer) > 1u && layer->m_padded != base_m)
+                           ? (uint32_t)layer_aux_u16(layer)
+                           : 1u;
+    uint32_t m_rows      = base_m * batch;
+    uint32_t ch          = (uint32_t)layer->in_c;
+    uint32_t s_q         = (layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u;
+    uint32_t c_base      = (layer_aux_u16(layer) > 0u) ? (uint32_t)layer_aux_u16(layer) : 1u;
+    if (causal_mask && c_base > ch) {
+        return LITEXNN_ERR_BOUNDS;
+    }
     uint32_t s_str      = (src_c_stride == 0u) ? ch : src_c_stride;
     uint32_t d_str      = (dst_c_stride == 0u) ? ch : dst_c_stride;
     int      fused_lut  = ((layer->flags & LITEXNN_LAYER_FLAG_FUSED_LUT) != 0u) ? 1 : 0;
@@ -1132,9 +1181,13 @@ int litexnn_softmax_ex(
         ? (((layer->reserved5 & LITEXNN_SUBFLAG_PRE_LUT_UINT8) != 0u) ? 1 : 0)
         : (((layer->out_dtype & 0xFFu) == (uint16_t)LITEXNN_DTYPE_UINT8) ? 1 : 0);
     int32_t  out_zp_v   = pre_lut_u8 ? (int32_t)(uint8_t)layer->out_zp : (int32_t)layer->out_zp;
+    int32_t  mz_s32     = (out_zp_v < (int32_t)layer->clamp_min)
+        ? (int32_t)layer->clamp_min
+        : ((out_zp_v > (int32_t)layer->clamp_max) ? (int32_t)layer->clamp_max : out_zp_v);
 
     const uint8_t *epi_bytes = (const uint8_t *)epi_records;
     const uint8_t *lut256    = fused_lut ? (epi_bytes + LITEXNN_ALIGN_BYTES) : NULL;
+    uint8_t        masked_b  = fused_lut ? lut256[(uint8_t)mz_s32] : (uint8_t)mz_s32;
 
     litexnn_channel_epilogue_t rec = load_epilogue(epi_bytes);
     uint64_t inv_out_q16 = (uint64_t)(uint32_t)rec.effective_bias;
@@ -1144,9 +1197,13 @@ int litexnn_softmax_ex(
     for (uint32_t m = 0; m < m_rows; ++m) {
         const int8_t *srow = src + ((size_t)m * s_str);
         uint8_t      *drow = (uint8_t *)dst + ((size_t)m * d_str);
+        uint32_t      c_lim = causal_mask ? (c_base + (m % s_q)) : ch;
+        if (c_lim > ch) {
+            c_lim = ch;
+        }
 
         int32_t r_max = decode_elem(srow[0], in_is_u8);
-        for (uint32_t c = 1u; c < ch; ++c) {
+        for (uint32_t c = 1u; c < c_lim; ++c) {
             int32_t v = decode_elem(srow[c], in_is_u8);
             if (v > r_max) {
                 r_max = v;
@@ -1154,7 +1211,7 @@ int litexnn_softmax_ex(
         }
 
         uint64_t sum_w = 0u;
-        for (uint32_t c = 0; c < ch; ++c) {
+        for (uint32_t c = 0; c < c_lim; ++c) {
             int64_t diff = (int64_t)(r_max - decode_elem(srow[c], in_is_u8));
             int64_t prod = diff * exp_mult;
             int64_t idx  = (exp_rshift > 0u)
@@ -1164,7 +1221,7 @@ int litexnn_softmax_ex(
         }
 
         uint64_t den = sum_w << 16;
-        for (uint32_t c = 0; c < ch; ++c) {
+        for (uint32_t c = 0; c < c_lim; ++c) {
             int64_t  diff = (int64_t)(r_max - decode_elem(srow[c], in_is_u8));
             int64_t  prod = diff * exp_mult;
             int64_t  idx  = (exp_rshift > 0u)
@@ -1182,8 +1239,13 @@ int litexnn_softmax_ex(
             uint8_t pre_b = (uint8_t)q_sc;
             drow[c] = fused_lut ? lut256[pre_b] : pre_b;
         }
-        if ((layer->flags & LITEXNN_LAYER_FLAG_STRIDED_OUT) != 0u && d_str > ch) {
-            uint8_t tail_b = fused_lut ? lut256[(uint8_t)layer->out_zp] : (uint8_t)layer->out_zp;
+        if (c_lim < ch) {
+            litexnn_memset(drow + c_lim, (int)masked_b, (size_t)(ch - c_lim));
+        }
+        if ((layer->flags & (LITEXNN_LAYER_FLAG_STRIDED_OUT | LITEXNN_LAYER_FLAG_PAD64_OUT)) != 0u && d_str > ch) {
+            uint8_t tail_b = causal_mask
+                ? masked_b
+                : (fused_lut ? lut256[(uint8_t)layer->out_zp] : (uint8_t)layer->out_zp);
             litexnn_memset(drow + ch, (int)tail_b, (size_t)(d_str - ch));
         }
     }

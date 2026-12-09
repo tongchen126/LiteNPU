@@ -172,8 +172,10 @@ static inline int rt_layer_transpose_dims(
 
 static inline uint32_t rt_layer_norm_total_rows(const litexnn_layer_desc_t *layer)
 {
-    uint32_t base_m = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
-    uint32_t batch  = (rt_aux_u16(layer) > 1u && layer->m_padded != base_m)
+    uint32_t base_m    = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
+    bool     is_causal = (layer->op_type == (uint8_t)LITEXNN_OP_SOFTMAX) &&
+                         ((layer->reserved0 & LITEXNN_SOFTMAX_R0_CAUSAL_MASK) != 0u);
+    uint32_t batch     = (!is_causal && rt_aux_u16(layer) > 1u && layer->m_padded != base_m)
         ? (uint32_t)rt_aux_u16(layer)
         : 1u;
     return base_m * batch;
@@ -229,17 +231,32 @@ static inline uint32_t rt_anti_conflict_stride(uint32_t row_bytes)
     return row_bytes;
 }
 
-static inline int8_t *rt_arena_ptr(const litexnn_context_t *ctx, uint32_t arena_off)
+static inline bool rt_layer_in_onchip(const litexnn_layer_desc_t *layer)
 {
-    if ((arena_off & LITEXNN_ONCHIP_DMA_FLAG) != 0u) {
+    return (layer->out_dtype & LITEXNN_LAYER_SPACE_IN_ONCHIP) != 0u;
+}
+
+static inline bool rt_layer_in2_onchip(const litexnn_layer_desc_t *layer)
+{
+    return (layer->out_dtype & LITEXNN_LAYER_SPACE_IN2_ONCHIP) != 0u;
+}
+
+static inline bool rt_layer_out_onchip(const litexnn_layer_desc_t *layer)
+{
+    return (layer->out_dtype & LITEXNN_LAYER_SPACE_OUT_ONCHIP) != 0u;
+}
+
+static inline int8_t *rt_arena_ptr(const litexnn_context_t *ctx, uint32_t arena_off, bool is_onchip)
+{
+    if (is_onchip) {
         return (int8_t *)litexnn_onchip_ptr_from_off(arena_off);
     }
     return (int8_t *)(ctx->arena + arena_off);
 }
 
-static inline const int8_t *rt_arena_const_ptr(const litexnn_context_t *ctx, uint32_t arena_off)
+static inline const int8_t *rt_arena_const_ptr(const litexnn_context_t *ctx, uint32_t arena_off, bool is_onchip)
 {
-    if ((arena_off & LITEXNN_ONCHIP_DMA_FLAG) != 0u) {
+    if (is_onchip) {
         return (const int8_t *)litexnn_onchip_ptr_from_off(arena_off);
     }
     return (const int8_t *)(ctx->arena + arena_off);

@@ -279,6 +279,13 @@ int      litexnn_resize_nearest_ex(
     uint32_t                    dst_c_stride,
     const int8_t               *src,
     int8_t                     *dst);
+int      litexnn_gather_ex(
+    const litexnn_layer_desc_t *layer,
+    uint32_t                    tbl_row_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *tbl_base,
+    const void                 *idx_base,
+    int8_t                     *dst);
 int      litexnn_softmax_ex(
     const litexnn_layer_desc_t *layer,
     uint32_t                    src_c_stride,

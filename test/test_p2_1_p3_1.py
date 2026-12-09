@@ -34,9 +34,10 @@ from litexnn.bench.profiler import (
     decompose_job_cycle_shares,
 )
 from litexnn.common import (
-    LITEXNN_ONCHIP_DMA_FLAG,
+    LITEXNN_ABI_VERSION,
     LITEXNN_SERIAL_ACK,
     LITEXNN_SERIAL_SYNC,
+    AddrSpaceID,
     ChannelEpilogue,
     DType,
     HWFeature,
@@ -51,8 +52,8 @@ from litexnn.common import (
     align_up,
     anti_conflict_row_stride,
     compute_crc32,
-    is_onchip_arena_offset,
     needs_anti_conflict_pad64,
+    pack_addr_space_cfg,
     quantize_multiplier,
 )
 from litexnn.compiler import (
@@ -293,7 +294,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         )
         lib = ctypes.CDLL(str(abi_so))
         lib.litexnn_abi_ok.restype = ctypes.c_int
-        self.assertEqual(int(lib.litexnn_abi_ok()), 2)
+        self.assertEqual(int(lib.litexnn_abi_ok()), LITEXNN_ABI_VERSION)
 
         # $2^k$ / 512B-multiple (>= 1024B) anti-conflict stride helper checks.
         self.assertFalse(needs_anti_conflict_pad64(512))
@@ -443,30 +444,30 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         comp_64k = _compile_model_variant(model, self.work_dir, "res_oc64k", cfg_64k)
         comp_4k  = _compile_model_variant(model, self.work_dir, "res_oc4k",  cfg_4k)
 
-        # 1) Mode 1 (`0 KiB`): zero on-chip offsets; loading `64 KiB` package on `0 KiB` HW -> `HW_CAPS_MISMATCH`.
+        # 1) Mode 1 (`0 KiB`): zero on-chip tensors; loading `64 KiB` package on `0 KiB` HW -> `HW_CAPS_MISMATCH`.
         self.assertEqual(comp_0k.header.required_onchip_kb, 0)
         for d in comp_0k.lowered.layer_descs:
-            self.assertFalse(is_onchip_arena_offset(d.out_arena_off))
+            self.assertFalse(d.out_onchip)
         self.assertEqual(self.c_sw.check_init(comp_64k.pkg_bytes, cfg_0k), LITEXNN_ERR_HW_CAPS_MISMATCH)
 
-        # 2) Mode 2 (`64 KiB` full fit): all 4 intermediate tensors live in On-Chip Scratchpad (`0x80000000 | off`),
+        # 2) Mode 2 (`64 KiB` full fit): all 4 intermediate tensors live in On-Chip Scratchpad (`AddrSpaceID.ONCHIP`),
         #    AND `ELEMWISE_ADD` reuses its dying main-branch input offset in-place!
         self.assertGreater(comp_64k.header.required_onchip_kb, 0)
         self.assertLess(comp_64k.header.arena_bytes, comp_0k.header.arena_bytes)
         descs_64 = comp_64k.lowered.layer_descs
         add_descs = [d for d in descs_64 if d.op_type == int(OpType.ELEMWISE_ADD)]
         self.assertEqual(len(add_descs), 1)
-        self.assertTrue(is_onchip_arena_offset(add_descs[0].in_arena_off))
-        self.assertTrue(is_onchip_arena_offset(add_descs[0].in2_arena_off))
-        self.assertTrue(is_onchip_arena_offset(add_descs[0].out_arena_off))
+        self.assertTrue(add_descs[0].in_onchip)
+        self.assertTrue(add_descs[0].in2_onchip)
+        self.assertTrue(add_descs[0].out_onchip)
         self.assertEqual(add_descs[0].out_arena_off, add_descs[0].in_arena_off)
 
         # 3) Mode 3 (`4 KiB` partial fit + DDR spill): each `[32, 128]` tensor is `4,096B` (`4 KiB`),
         #    so at least 1 hot tensor fits in `4 KiB` on-chip while overlapping live branches spill to DDR!
         self.assertEqual(comp_4k.header.required_onchip_kb, 4)
-        inter_offs_4k = [d.out_arena_off for d in comp_4k.lowered.layer_descs[:-1]]
-        self.assertTrue(any(is_onchip_arena_offset(o) for o in inter_offs_4k))
-        self.assertTrue(any(not is_onchip_arena_offset(o) for o in inter_offs_4k))
+        inter_descs_4k = comp_4k.lowered.layer_descs[:-1]
+        self.assertTrue(any(d.out_onchip for d in inter_descs_4k))
+        self.assertTrue(any(not d.out_onchip for d in inter_descs_4k))
 
         q_in     = quantize_for_graph(comp_64k.graph_ir, x_fp)
         ir_q, _  = run_ir_reference(comp_64k, x_fp)
@@ -499,8 +500,8 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         comp_mix  = _compile_model_variant(mix_model, self.work_dir, "res_mix_cpu", cfg_cnn)
         head_desc = comp_mix.lowered.layer_descs[-1]
         self.assertEqual(head_desc.flags & int(LayerFlags.HW_ACCELERATED), 0)
-        self.assertFalse(is_onchip_arena_offset(head_desc.in_arena_off))
-        self.assertTrue(any(is_onchip_arena_offset(d.out_arena_off) for d in comp_mix.lowered.layer_descs[:-1]))
+        self.assertFalse(head_desc.in_onchip)
+        self.assertTrue(any(d.out_onchip for d in comp_mix.lowered.layer_descs[:-1]))
 
         q_mix     = quantize_for_graph(comp_mix.graph_ir, x_fp)
         ir_mix, _ = run_ir_reference(comp_mix, x_fp)
@@ -509,11 +510,12 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         _check_0ulp(ir_mix, emu_mix, "mix_cpu_fb", "ir", "emulator")
         _check_0ulp(ir_mix, c_mix,   "mix_cpu_fb", "ir", "c_sw")
 
-        # 5) Micro RTL OOB guard check (`< 30` cycles): accessing `0x80001000` on `4 KiB` scratchpad asserts `dma_err`!
+        # 5) Micro RTL OOB guard check (`< 30` cycles): accessing `0x1000` on `4 KiB` scratchpad asserts `dma_err`!
         sc_dut = OnChipArenaScratchpad(data_width=128, size_bytes=4096)
 
         def oob_tb():
-            yield sc_dut.rd_cmd.base.eq(LITEXNN_ONCHIP_DMA_FLAG | 0x1000)
+            yield sc_dut.rd_cmd.base.eq(0x1000)
+            yield sc_dut.rd_cmd.onchip.eq(1)
             yield sc_dut.rd_cmd.row_bytes.eq(16)
             yield sc_dut.rd_cmd.num_rows.eq(1)
             yield sc_dut.rd_cmd.row_stride.eq(16)
@@ -552,9 +554,9 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
         # Stage a 4-tile 2-layer GEMM chain inside `CommandRing`:
         #   - Tiles 0 & 1 (`nt=0,1`): Layer 1 `[16, 16] @ [32, 16]^T -> [16, 32]` written to On-Chip Scratchpad
-        #     IN TILE-BLOCKED LAYOUT (`nt=0` -> `0x80000000`, `nt=1` -> `0x80000100`, `out_row_stride=16`)!
+        #     IN TILE-BLOCKED LAYOUT (`AddrSpaceID.ONCHIP`: `nt=0` -> `0x0000`, `nt=1` -> `0x0100`, `out_row_stride=16`)!
         #   - Tiles 2 & 3 (`nt=0,1`): Layer 2 `[16, 32] @ [32, 32]^T -> [16, 32]` reading On-Chip Scratchpad
-        #     with `TILE_BLOCKED_IN` (`in_base=0x80000000`, `in_row_stride=16`, `k_len=32`) -> DDR `out_off`!
+        #     with `TILE_BLOCKED_IN` (`AddrSpaceID.ONCHIP`, `in_base=0x0000`, `in_row_stride=16`, `k_len=32`) -> DDR `out_off`!
         x_in = rng.integers(-60, 60, size=(16, 16), dtype=np.int8)
         w1   = rng.integers(-30, 30, size=(32, 16), dtype=np.int8)
         w2   = rng.integers(-25, 25, size=(32, 32), dtype=np.int8)
@@ -600,17 +602,19 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         descs = [
             HWTileDesc(
                 flags=fl_gemm, in_base=in_off, weight_base=w1_off + nt * 256,
-                epi_base=epi1_off + nt * 192, out_base=LITEXNN_ONCHIP_DMA_FLAG | (nt * 256),
+                epi_base=epi1_off + nt * 192, out_base=nt * 256,
                 in_row_stride=16, out_row_stride=16, k_len=16,
                 quant_cfg=pack_quant_word(0, -128, 127),
+                addr_space_cfg=pack_addr_space_cfg(out_space=AddrSpaceID.ONCHIP),
             )
             for nt in range(2)
         ] + [
             HWTileDesc(
-                flags=fl_gemm, in_base=LITEXNN_ONCHIP_DMA_FLAG | 0, weight_base=w2_off + nt * 512,
+                flags=fl_gemm, in_base=0, weight_base=w2_off + nt * 512,
                 epi_base=epi2_off + nt * 192, out_base=out_off + nt * 16,
                 in_row_stride=16, out_row_stride=32, k_len=32,
                 quant_cfg=pack_quant_word(2, -128, 127, tile_blocked_in=True),
+                addr_space_cfg=pack_addr_space_cfg(in_space=AddrSpaceID.ONCHIP),
             )
             for nt in range(2)
         ]
@@ -623,27 +627,25 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
             core = dut.core
             self.assertEqual((yield core.cmdq.status.fields.onchip_kb), 4)
 
-            # 1) 4-tile CommandRing batch across `cd_sys (10) <-> cd_npu (7)`.
-            yield core.cmdq.base.storage.eq(ring_off)
-            yield core.cmdq.count.storage.eq(4)
+            # 1) 4-tile CommandRing v2 stream across `cd_sys (10) <-> cd_npu (7)`.
+            yield core.cmdq.ring_base_lo.storage.eq(ring_off)
+            yield core.cmdq.ring_order.storage.eq(10)
             yield
-            yield core.cmdq.ctrl.fields.start.eq(1)
+            yield core.cmdq.wptr.storage.eq(4)
             yield
-            yield core.cmdq.ctrl.fields.start.eq(0)
-            yield
-            # Immediate launch guarantee in `cd_sys`: `busy == 1` and `done == 0` on the very first `cd_sys` cycle!
+            # Immediate launch guarantee in `cd_sys`: `busy == 1` and `idle == 0` on the very first `cd_sys` cycle!
             self.assertEqual((yield core.cmdq.status.fields.busy), 1)
-            self.assertEqual((yield core.cmdq.status.fields.done), 0)
+            self.assertEqual((yield core.cmdq.status.fields.idle), 0)
 
             ticks = 0
-            while not ((yield core.cmdq.status.fields.done) and not (yield core.cmdq.status.fields.busy)):
+            while not ((yield core.cmdq.status.fields.idle) and not (yield core.cmdq.status.fields.busy)):
                 yield
                 ticks += 1
                 if ticks > 1500:
                     raise TimeoutError("Dual-clock cd_npu CommandRing timed out!")
 
             self.assertEqual((yield core.cmdq.status.fields.err), 0)
-            self.assertEqual((yield core.cmdq.completed.status), 4)
+            self.assertEqual((yield core.cmdq.rptr.status), 4)
             self.assertGreater((yield core.engine.perf_cycles.status), 80)
 
             # 2) Direct single-tile CSR error handshake (`k_len = 3` -> `cfg_err == 1`) across `cd_sys <-> cd_npu`.
@@ -675,7 +677,8 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         sc_dut = OnChipArenaScratchpad(data_width=128, size_bytes=4096)
 
         def multirow_oob_tb():
-            yield sc_dut.wr_cmd.base.eq(LITEXNN_ONCHIP_DMA_FLAG | 0x0800)
+            yield sc_dut.wr_cmd.base.eq(0x0800)
+            yield sc_dut.wr_cmd.onchip.eq(1)
             yield sc_dut.wr_cmd.row_bytes.eq(16)
             yield sc_dut.wr_cmd.num_rows.eq(2)
             yield sc_dut.wr_cmd.row_stride.eq(0x0800)
@@ -942,15 +945,13 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
             res = {}
 
             def tb():
-                yield h_dut.core.cmdq.base.storage.eq(ring_off)
-                yield h_dut.core.cmdq.count.storage.eq(len(descs))
+                yield h_dut.core.cmdq.ring_base_lo.storage.eq(ring_off)
+                yield h_dut.core.cmdq.ring_order.storage.eq(10)
                 yield
-                yield h_dut.core.cmdq.ctrl.fields.start.eq(1)
-                yield
-                yield h_dut.core.cmdq.ctrl.fields.start.eq(0)
+                yield h_dut.core.cmdq.wptr.storage.eq(len(descs))
                 yield
                 for _ in range(4000):
-                    if (yield h_dut.core.cmdq.status.fields.done) and not (yield h_dut.core.cmdq.status.fields.busy):
+                    if (yield h_dut.core.cmdq.status.fields.idle) and not (yield h_dut.core.cmdq.status.fields.busy):
                         break
                     yield
                 self.assertEqual((yield h_dut.core.cmdq.status.fields.err), 0)
@@ -1015,11 +1016,9 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
         def tb():
             yield dut.cmdq_base.eq(0x3000)
-            yield dut.cmdq_count.eq(len(descs))
+            yield dut.cmdq_ring_order.eq(10)
+            yield dut.cmdq_wptr.eq(len(descs))
             yield
-            yield dut.cmdq_start.eq(1)
-            yield
-            yield dut.cmdq_start.eq(0)
             yield
             for _ in range(1500):
                 if (yield dut.sts_cmdq_done) and not (yield dut.sts_cmdq_busy):

@@ -109,6 +109,7 @@ _NODE_DISPATCH: dict[str, Callable[[OnnxFrontendContext, onnx.NodeProto], None]]
     "ArgMax":                       handle_argmax_node,
     "Identity":                     handle_identity_or_dropout_node,
     "Dropout":                      handle_identity_or_dropout_node,
+    "Cast":                         handle_identity_or_dropout_node,
     "QuantizeLinear":               handle_standalone_quantize_node,
 }
 

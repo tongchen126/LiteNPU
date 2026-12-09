@@ -169,9 +169,9 @@ class TestE2EOperatorMatrix(unittest.TestCase):
         self.assertGreater(report.total_checked_bytes, 10_000)
 
     def test_04_large_scale_multichunk_deep_resnet_and_s197_vit(self):
-        """Verify large-scale `K=256` multi-chunk W4A8, deep 4-stage ResNet, `S=197` ViT, and `FULL` W8+W4 ViT."""
+        """Verify large-scale `K=256` multi-chunk W4A8, deep 4-stage ResNet, `S=197` ViT, `FULL` W8+W4 ViT, and `D=288` W4 Causal Decoder."""
         specs = select_model_specs(scales=("large",))
-        self.assertEqual(len(specs), 4)
+        self.assertEqual(len(specs), 5)
 
         report = self.pipeline.verify_model_specs(
             specs,
@@ -181,7 +181,7 @@ class TestE2EOperatorMatrix(unittest.TestCase):
             seed            = 3030,
         )
         self.assertTrue(report.passed)
-        self.assertEqual(report.total_models, 4)
+        self.assertEqual(report.total_models, 5)
         self.assertGreater(report.total_checked_bytes, 1_500)
 
     def test_05_vivado_xsim_end_to_end_and_cli_smoke(self):

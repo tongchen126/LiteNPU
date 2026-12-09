@@ -69,6 +69,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Comma-separated distributions from {','.join((*CANONICAL_DISTRIBUTIONS, 'mnist', 'all'))}.",
     )
     p.add_argument(
+        "--mnist-samples",
+        default=0,
+        type=int,
+        help="Number of real/deterministic MNIST digit samples to inject alongside synthetic distributions.",
+    )
+    p.add_argument(
+        "--onchip-arena-kb",
+        default=None,
+        type=int,
+        help="Optional OnChip scratchpad size in KiB (e.g. 0 or 64) when --hw-dir is not set.",
+    )
+    p.add_argument(
         "--external-input",
         default=None,
         type=Path,
@@ -156,7 +168,8 @@ def main(argv: list[str] | None = None) -> int:
         compat_feat = hw_override.features
     elif args.features.strip().lower() != "auto":
         parsed_f    = HWFeature.parse(args.features)
-        hw_override = HardwareConfig(features=parsed_f)
+        oc_bytes    = max(0, int(args.onchip_arena_kb)) * 1024 if args.onchip_arena_kb is not None else 0
+        hw_override = HardwareConfig(features=parsed_f, onchip_arena_bytes=oc_bytes)
         compat_feat = parsed_f
 
     model_names = _split_csv(args.models)
@@ -180,6 +193,8 @@ def main(argv: list[str] | None = None) -> int:
         specs              = specs,
         tiers              = args.tiers,
         distributions      = dists,
+        mnist_samples      = args.mnist_samples,
+        onchip_arena_kb    = args.onchip_arena_kb,
         hw_config_override = hw_override,
         hw_dir             = args.hw_dir,
         load_bitstream     = args.load,

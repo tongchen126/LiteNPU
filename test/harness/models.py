@@ -598,8 +598,10 @@ class OnnxQDQGraphBuilder:
         w_bits: int = 8,
         use_matmul_nbits: bool = False,
         group_size: int = 16,
+        causal: bool = False,
+        causal_base: int = 1,
     ) -> str:
-        """Append a quantized Multi-Head Self-Attention (`Q/K/V -> SWAP_MID -> BMM -> Softmax -> BMM -> OutProj`)."""
+        """Append a quantized Multi-Head Self-Attention (`Q/K/V -> SWAP_MID -> BMM -> [CausalMask] -> Softmax -> BMM -> OutProj`)."""
         tag      = self._next_id(prefix)
         head_dim = d_model // num_heads
 
@@ -629,7 +631,19 @@ class OnnxQDQGraphBuilder:
         self.nodes.append(helper.make_node("Mul", [f"{tag}_qk_raw", sc_inv], [f"{tag}_qk_sc"], name=f"{tag}_qk_mul"))
         qk_dq = self.qdq(f"{tag}_qk_sc", f"{tag}_qk", 0.06)
 
-        self.nodes.append(helper.make_node("Softmax", [qk_dq], [f"{tag}_sm_raw"], axis=-1, name=f"{tag}_sm"))
+        sm_in = qk_dq
+        if causal:
+            c_b    = max(1, int(causal_base))
+            mask_m = np.zeros((1, 1, seq_len, seq_len), dtype=np.float32)
+            for r in range(seq_len):
+                rv = min(seq_len, c_b + r)
+                if rv < seq_len:
+                    mask_m[:, :, r, rv:] = -1.0e9
+            m_name = self.const(f"{tag}_cmask", mask_m)
+            sm_in  = f"{tag}_qk_masked"
+            self.nodes.append(helper.make_node("Add", [qk_dq, m_name], [sm_in], name=f"{tag}_cmask_add"))
+
+        self.nodes.append(helper.make_node("Softmax", [sm_in], [f"{tag}_sm_raw"], axis=-1, name=f"{tag}_sm"))
         sm_zp = 0 if self.act_dtype == DType.UINT8 else -128
         sm_dq = self.qdq(f"{tag}_sm_raw", f"{tag}_sm", 1.0 / 256.0, sm_zp)
 
@@ -641,6 +655,49 @@ class OnnxQDQGraphBuilder:
             helper.make_node("Reshape",   [f"{tag}_ctx_sw", sh_3d], [f"{tag}_ctx_3d"], name=f"{tag}_ctx_rsh"),
         ])
         return _proj(f"{tag}_ctx_3d", f"{tag}_out")
+
+    def embedding_gather(
+        self,
+        rng: np.random.Generator,
+        idx_input: str,
+        prefix: str,
+        vocab_size: int,
+        emb_dim: int,
+        scale: float = 0.035,
+        zp: int | None = None,
+    ) -> str:
+        """Append a quantized `DequantizeLinear(W_emb) -> Gather(axis=0, idx_input) -> QDQ` embedding lookup."""
+        tag    = self._next_id(prefix)
+        tbl_fp = (rng.standard_normal((vocab_size, emb_dim)) * 0.25).astype(np.float32)
+        tbl_dq = self.const_dq(f"{tag}_tbl", tbl_fp, scale, zp, self.act_dtype)
+        raw    = f"{tag}_raw"
+        self.nodes.append(helper.make_node("Gather", [tbl_dq, idx_input], [raw], axis=0, name=tag))
+        return self.qdq(raw, tag, scale, zp, self.act_dtype)
+
+    def finalize_with_elem_types(
+        self,
+        input_name: str,
+        input_shape: tuple[int, ...],
+        input_elem_type: int,
+        output_src: str,
+        output_shape: tuple[int, ...],
+        output_name: str = "Y",
+        output_elem_type: int = TensorProto.FLOAT,
+    ) -> onnx.ModelProto:
+        self.nodes.append(helper.make_node("Identity", [output_src], [output_name], name=f"{self.graph_name}_out_id"))
+        opsets = [helper.make_opsetid("", 23)]
+        if self._uses_ms_domain:
+            opsets.append(helper.make_opsetid("com.microsoft", 1))
+        graph = helper.make_graph(
+            self.nodes,
+            self.graph_name,
+            [helper.make_tensor_value_info(input_name, input_elem_type, list(input_shape))],
+            [helper.make_tensor_value_info(output_name, output_elem_type, list(output_shape))],
+            self.inits,
+        )
+        model = helper.make_model(graph, opset_imports=opsets)
+        model.ir_version = 10
+        return model
 
     def finalize(self, input_name: str, input_shape: tuple[int, ...], output_src: str, output_shape: tuple[int, ...], output_name: str = "Y") -> onnx.ModelProto:
         self.nodes.append(helper.make_node("Identity", [output_src], [output_name], name=f"{self.graph_name}_out_id"))
@@ -1061,6 +1118,70 @@ def build_w4a8_comprehensive_onnx(*, m_rows: int = 29, seed: int = 1701) -> onnx
     return b.finalize("X", (1, m_rows, 48), out, (1, m_rows, 24))
 
 
+def build_parametric_embedding_gather_onnx(
+    *,
+    vocab_size: int = 48,
+    seq_len: int = 7,
+    emb_dim: int = 384,
+    out_dim: int = 24,
+    act_dtype: DType = DType.INT8,
+    index_elem_type: int = TensorProto.INT64,
+    seed: int = 1751,
+) -> onnx.ModelProto:
+    """Build a Token Embedding `Gather(axis=0)` (`D > 256` wide row or odd `D`) + `GEMM` QDQ model."""
+    rng = np.random.default_rng(seed)
+    b   = OnnxQDQGraphBuilder(f"param_emb_gather_v{vocab_size}_s{seq_len}_d{emb_dim}", act_dtype=act_dtype)
+    emb = b.embedding_gather(rng, "input_ids", "tok_emb", vocab_size, emb_dim, scale=0.035)
+    pos = b.const_dq("pos_emb", (rng.standard_normal((1, seq_len, emb_dim)) * 0.05).astype(np.float32), 0.035)
+    b.nodes.append(helper.make_node("Add", [emb, pos], ["emb_pos_r"], name="pos_add"))
+    cur = b.qdq("emb_pos_r", "emb_pos", 0.04)
+    out = b.linear(rng, cur, "proj", emb_dim, out_dim, act="relu")
+    return b.finalize_with_elem_types("input_ids", (1, seq_len), index_elem_type, out, (1, seq_len, out_dim))
+
+
+def build_parametric_causal_decoder_onnx(
+    *,
+    vocab_size: int = 64,
+    seq_len: int = 13,
+    d_model: int = 32,
+    num_heads: int = 2,
+    ffn_dim: int = 64,
+    num_blocks: int = 1,
+    act_dtype: DType = DType.INT8,
+    w_bits: int = 8,
+    causal_base: int = 1,
+    index_elem_type: int = TensorProto.INT32,
+    seed: int = 1801,
+) -> onnx.ModelProto:
+    """Build an autoregressive Causal Decoder (`Gather(axis=0) -> N * [RMSNorm -> Causal MHSA -> SwiGLU FFN]`)."""
+    rng = np.random.default_rng(seed)
+    b   = OnnxQDQGraphBuilder(f"param_causal_dec_s{seq_len}_d{d_model}", act_dtype=act_dtype)
+    emb = b.embedding_gather(rng, "input_ids", "tok_emb", vocab_size, d_model, scale=0.035)
+    pos = b.const_dq("pos_emb", (rng.standard_normal((1, seq_len, d_model)) * 0.05).astype(np.float32), 0.035)
+    b.nodes.append(helper.make_node("Add", [emb, pos], ["h0_r"], name="pos_add"))
+    cur = b.qdq("h0_r", "h0", 0.04)
+
+    for blk in range(max(1, int(num_blocks))):
+        p_tag = "" if int(num_blocks) == 1 else f"b{blk}_"
+        n1    = b.rmsnorm(rng, cur, f"{p_tag}rms1", d_model)
+        attn  = b.mhsa_block(
+            rng, n1, f"{p_tag}cmhsa", seq_len, d_model, num_heads,
+            w_bits=w_bits, group_size=16, causal=True, causal_base=causal_base,
+        )
+        b.nodes.append(helper.make_node("Add", [cur, attn], [f"{p_tag}r1_r"], name=f"{p_tag}res1"))
+        r1 = b.qdq(f"{p_tag}r1_r", f"{p_tag}r1", 0.04)
+
+        n2   = b.rmsnorm(rng, r1, f"{p_tag}rms2", d_model)
+        gate = b.linear(rng, n2, f"{p_tag}gate", d_model, ffn_dim, act="silu", w_bits=w_bits, group_size=(16 if w_bits == 4 else 0))
+        up   = b.linear(rng, n2, f"{p_tag}up",   d_model, ffn_dim, act=None,   w_bits=w_bits, group_size=(16 if w_bits == 4 else 0))
+        b.nodes.append(helper.make_node("Mul", [gate, up], [f"{p_tag}swi_r"], name=f"{p_tag}swiglu"))
+        hid  = b.qdq(f"{p_tag}swi_r", f"{p_tag}swi", 0.045)
+        down = b.linear(rng, hid, f"{p_tag}down", ffn_dim, d_model, act=None, w_bits=w_bits, group_size=(16 if w_bits == 4 else 0))
+        b.nodes.append(helper.make_node("Add", [r1, down], [f"{p_tag}r2_r"], name=f"{p_tag}res2"))
+        cur  = b.qdq(f"{p_tag}r2_r", f"{p_tag}r2", 0.045)
+    return b.finalize_with_elem_types("input_ids", (1, seq_len), index_elem_type, cur, (1, seq_len, d_model))
+
+
 # Canonical Model Catalog & Query API --------------------------------------------------------------
 
 def _build_or_reuse_mnist_cnn(work_dir: Path) -> str:
@@ -1136,6 +1257,34 @@ def get_model_catalog() -> dict[str, ModelSpec]:
             build_fn              = lambda _: build_parametric_pointwise_dma_onnx(in_c=3, in_h=4, in_w=4, mid_c=12, out_classes=6, seed=104),
             expected_hw_ops       = (OpType.CONV2D, OpType.ELEMWISE_ADD, OpType.ELEMWISE_MUL, OpType.LUT_ACT, OpType.SLICE, OpType.RESIZE_NEAREST, OpType.PAD),
             description           = "Multi-branch Pointwise + DMA2D (`C=3->12` STRIDED_OUT/IN, SiLU/HardSwish/Tanh LUT, SE broadcast Mul, Slice/Concat/Pad/Resize).",
+        ),
+        ModelSpec(
+            name                  = "micro_gather_emb_wide384",
+            family                = "embedding_gather",
+            scale                 = "micro",
+            alignment             = "odd",
+            quant_mode            = "int8",
+            primary_features      = HWFeature.CNN,
+            fallback_features     = (HWFeature.CORE_BASE,),
+            incompatible_features = (HWFeature.CORE_BASE,),
+            input_shape           = (1, 7),
+            build_fn              = lambda _: build_parametric_embedding_gather_onnx(vocab_size=48, seq_len=7, emb_dim=384, out_dim=24, seed=105),
+            expected_hw_ops       = (OpType.GATHER, OpType.ELEMWISE_ADD, OpType.GEMM),
+            description           = "Wide D=384 (>256B, 0-BRAM) Token Embedding Gather(axis=0, S=7) + PosAdd + GEMM.",
+        ),
+        ModelSpec(
+            name                  = "micro_causal_decoder_odd",
+            family                = "llama_decoder",
+            scale                 = "micro",
+            alignment             = "odd",
+            quant_mode            = "int8",
+            primary_features      = HWFeature.SEQ_TF,
+            fallback_features     = (HWFeature.CORE_BASE,),
+            incompatible_features = (HWFeature.CNN, HWFeature.CORE_BASE),
+            input_shape           = (1, 13),
+            build_fn              = lambda _: build_parametric_causal_decoder_onnx(vocab_size=64, seq_len=13, d_model=32, num_heads=2, ffn_dim=64, seed=106),
+            expected_hw_ops       = (OpType.GATHER, OpType.RMSNORM, OpType.BATCHED_MATMUL, OpType.SOFTMAX, OpType.GEMM, OpType.ELEMWISE_MUL),
+            description           = "Autoregressive S=13 Causal Decoder (`GATHER_ROWS` + `CAUSAL_ROW_INC` `ROW_SOFTMAX` + `RMSNorm` + `SwiGLU`).",
         ),
         ModelSpec(
             name                  = "micro_uint8_asym_odd_hw",
@@ -1283,6 +1432,24 @@ def get_model_catalog() -> dict[str, ModelSpec]:
             description           = "S=29 UINT8 LLaMA block (RMSNorm + MHSA + SwiGLU FFN).",
         ),
         ModelSpec(
+            name                  = "medium_gather_causal_u8_s21",
+            family                = "llama_decoder",
+            scale                 = "medium",
+            alignment             = "odd",
+            quant_mode            = "uint8",
+            primary_features      = HWFeature.SEQ_TF,
+            min_compile_features  = HWFeature.POINTWISE,
+            fallback_features     = (HWFeature.CNN,),
+            incompatible_features = (HWFeature.CNN, HWFeature.CORE_BASE),
+            input_shape           = (1, 21),
+            build_fn              = lambda _: build_parametric_causal_decoder_onnx(
+                vocab_size=96, seq_len=21, d_model=48, num_heads=3, ffn_dim=96,
+                act_dtype=DType.UINT8, causal_base=3, index_elem_type=TensorProto.INT64, seed=206,
+            ),
+            expected_hw_ops       = (OpType.GATHER, OpType.RMSNORM, OpType.BATCHED_MATMUL, OpType.SOFTMAX, OpType.GEMM, OpType.ELEMWISE_MUL),
+            description           = "S=21 UINT8 3-head Gather(axis=0, INT64) + KV-offset (causal_base=3) Causal Decoder.",
+        ),
+        ModelSpec(
             name                  = "medium_vit_cls_s50",
             family                = "vit_hybrid",
             scale                 = "medium",
@@ -1367,6 +1534,23 @@ def get_model_catalog() -> dict[str, ModelSpec]:
             build_fn              = lambda _: build_parametric_vit_onnx(in_c=3, img_h=14, img_w=14, patch=2, d_model=32, num_heads=2, mlp_dim=64, num_classes=10, w4_attn=True, seed=304),
             expected_hw_ops       = (OpType.CONV2D, OpType.LAYERNORM, OpType.BATCHED_MATMUL, OpType.SOFTMAX, OpType.GEMM),
             description           = "Mixed-precision W8A8 + W4A8 (MatMulNBits + group_size=16/32) Hybrid ViT exercising FULL=0x0F.",
+        ),
+        ModelSpec(
+            name                  = "large_gather_causal_w4_wide288",
+            family                = "llama_decoder",
+            scale                 = "large",
+            alignment             = "odd",
+            quant_mode            = "w4a8_grp",
+            primary_features      = HWFeature.FULL,
+            fallback_features     = (HWFeature.SEQ_TF, HWFeature.CORE_BASE),
+            incompatible_features = (HWFeature.SEQ_TF, HWFeature.CNN, HWFeature.CORE_BASE),
+            input_shape           = (1, 19),
+            build_fn              = lambda _: build_parametric_causal_decoder_onnx(
+                vocab_size=128, seq_len=19, d_model=288, num_heads=6, ffn_dim=384,
+                num_blocks=2, w_bits=4, causal_base=1, index_elem_type=TensorProto.INT32, seed=305,
+            ),
+            expected_hw_ops       = (OpType.GATHER, OpType.RMSNORM, OpType.BATCHED_MATMUL, OpType.SOFTMAX, OpType.GEMM, OpType.ELEMWISE_MUL),
+            description           = "2-layer D=288 (>256B 0-BRAM Gather) S=19 6-head W4A8 Causal LLaMA Decoder.",
         ),
     ]
     return {s.name: s for s in specs}

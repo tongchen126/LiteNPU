@@ -32,6 +32,12 @@ _Static_assert(LITEXNN_OP_SOFTMAX                                == 0x18, "op so
 _Static_assert(LITEXNN_OP_TRANSPOSE_2D                           == 0x1F, "op transpose_2d");
 _Static_assert(LITEXNN_OP_LAYERNORM                              == 0x20, "op layernorm");
 _Static_assert(LITEXNN_OP_RMSNORM                                == 0x21, "op rmsnorm");
+_Static_assert(LITEXNN_OP_GATHER                                 == 0x22, "op gather");
+_Static_assert(LITEXNN_DMA_OP_GATHER_ROWS                        == 3,    "dma submode gather_rows");
+_Static_assert(LITEXNN_NORM_AUX_CAUSAL_ROW_INC                   == (1u << 0), "norm aux causal_row_inc");
+_Static_assert(LITEXNN_SOFTMAX_R0_CAUSAL_MASK                    == (1u << 0), "softmax r0 causal_mask");
+_Static_assert(LITEXNN_GATHER_R0_WEIGHT_TABLE                    == (1u << 0), "gather r0 weight_table");
+_Static_assert(LITEXNN_GATHER_R0_CONST_INDICES                   == (1u << 1), "gather r0 const_indices");
 _Static_assert(LITEXNN_LAYER_FLAG_TRANSPOSE_B                    == (1u << 10), "flag transpose_b");
 _Static_assert(LITEXNN_TRANSPOSE_SUBOP_MAT2D                     == 0u, "transpose subop mat2d");
 _Static_assert(LITEXNN_TRANSPOSE_SUBOP_SWAP_MID                  == 1u, "transpose subop swap_mid");
@@ -63,18 +69,31 @@ _Static_assert(offsetof(litexnn_job_desc_t, cpu_cycles)          == 44, "job cpu
 _Static_assert(offsetof(litexnn_job_desc_t, hw_cycles)           == 48, "job hw_cycles");
 _Static_assert(offsetof(litexnn_job_desc_t, hw_stall_cycles)     == 56, "job hw_stall_cycles");
 
-/* Hardware CommandRing 64-byte tile descriptor binary layout */
-_Static_assert(sizeof(litexnn_tile_desc_t) >= 64, "sw tile desc valid");
-_Static_assert(LITEXNN_QUANT_REUSE_EPI          == (1u << 24), "quant reuse_epi bit");
-_Static_assert(LITEXNN_QUANT_SP_CACHE_RESET     == (1u << 25), "quant sp_cache_reset bit");
-_Static_assert(LITEXNN_QUANT_TILE_BLOCKED_IN    == (1u << 26), "quant tile_blocked_in bit");
-_Static_assert(LITEXNN_WINDOW_REUSE_LUT         == (1u << 31), "window reuse_lut bit");
-_Static_assert(LITEXNN_SPATIAL_AUX_CACHE_RESET  == (1u << 3),  "spatial aux cache_reset bit");
-_Static_assert(LITEXNN_LAYER_FLAG_PAD64_IN      == (1u << 12), "flag pad64_in");
-_Static_assert(LITEXNN_LAYER_FLAG_PAD64_OUT     == (1u << 13), "flag pad64_out");
+/* Hardware CommandRing 64-byte tile descriptor binary layout (ABI v3) */
+_Static_assert(LITEXNN_ABI_VERSION               == 3u,        "abi v3");
+_Static_assert(LITEXNN_PHYS_ADDR_BITS            == 48u,       "default 48-bit phys dma");
+_Static_assert(sizeof(litexnn_tile_desc_t)       >= 64,        "sw tile desc valid");
+_Static_assert(LITEXNN_QUANT_REUSE_EPI           == (1u << 24), "quant reuse_epi bit");
+_Static_assert(LITEXNN_QUANT_SP_CACHE_RESET      == (1u << 25), "quant sp_cache_reset bit");
+_Static_assert(LITEXNN_QUANT_TILE_BLOCKED_IN     == (1u << 26), "quant tile_blocked_in bit");
+_Static_assert(LITEXNN_QUANT_REUSE_LUT           == (1u << 27), "quant reuse_lut bit");
+_Static_assert(LITEXNN_SPATIAL_AUX_CACHE_RESET   == (1u << 3),  "spatial aux cache_reset bit");
+_Static_assert(LITEXNN_LAYER_FLAG_PAD64_IN       == (1u << 12), "flag pad64_in");
+_Static_assert(LITEXNN_LAYER_FLAG_PAD64_OUT      == (1u << 13), "flag pad64_out");
 _Static_assert(LITEXNN_LAYER_FLAG_TILE_BLOCKED_IN  == (1u << 14), "flag tile_blocked_in");
 _Static_assert(LITEXNN_LAYER_FLAG_TILE_BLOCKED_OUT == (1u << 15), "flag tile_blocked_out");
-_Static_assert(LITEXNN_ONCHIP_DMA_FLAG          == 0x80000000u, "onchip dma flag");
+_Static_assert(LITEXNN_SPACE_RAW                 == 0,          "space raw");
+_Static_assert(LITEXNN_SPACE_WEIGHTS             == 1,          "space weights");
+_Static_assert(LITEXNN_SPACE_ARENA               == 2,          "space arena");
+_Static_assert(LITEXNN_SPACE_INPUT               == 3,          "space input");
+_Static_assert(LITEXNN_SPACE_OUTPUT              == 4,          "space output");
+_Static_assert(LITEXNN_SPACE_AUX_KV              == 5,          "space aux_kv");
+_Static_assert(LITEXNN_SPACE_LUT                 == 6,          "space lut");
+_Static_assert(LITEXNN_SPACE_ONCHIP              == 7,          "space onchip");
+_Static_assert(LITEXNN_W15_IRQ_FENCE             == (1u << 24), "w15 irq_fence bit");
+_Static_assert(LITEXNN_DESC_OP_TILE              == 0x0,        "w15 desc_op tile");
+_Static_assert(LITEXNN_DESC_OP_SET_BASE          == 0x1,        "w15 desc_op set_base");
+_Static_assert(LITEXNN_STATUS_DMA_TIMEOUT        == (1u << 4),  "status dma_timeout bit");
 _Static_assert(sizeof(litexnn_hw_tile_desc_t)                      == 64, "hw tile desc size");
 _Static_assert(offsetof(litexnn_hw_tile_desc_t, flags)             ==  0, "hw desc flags");
 _Static_assert(offsetof(litexnn_hw_tile_desc_t, in_base)           ==  4, "hw desc in_base");
@@ -91,7 +110,8 @@ _Static_assert(offsetof(litexnn_hw_tile_desc_t, spatial_cfg)       == 44, "hw de
 _Static_assert(offsetof(litexnn_hw_tile_desc_t, window_cfg)        == 48, "hw desc window_cfg");
 _Static_assert(offsetof(litexnn_hw_tile_desc_t, pad_zp_cfg)        == 52, "hw desc pad_zp_cfg");
 _Static_assert(offsetof(litexnn_hw_tile_desc_t, tile_coord)        == 56, "hw desc tile_coord");
-_Static_assert(offsetof(litexnn_hw_tile_desc_t, desc_meta)         == 60, "hw desc desc_meta");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, addr_space_cfg)    == 60, "hw desc addr_space_cfg");
+_Static_assert(offsetof(litexnn_hw_tile_desc_t, desc_meta)         == 60, "hw desc desc_meta alias");
 
 int litexnn_abi_ok(void)
 {

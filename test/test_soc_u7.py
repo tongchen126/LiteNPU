@@ -22,7 +22,7 @@ from migen import *
 
 from litex.build.generic_platform import GenericPlatform
 from litex.soc.interconnect import wishbone
-from litex.soc.integration.export import get_csr_header, get_soc_header
+from litex.soc.integration.export import get_csr_csv, get_csr_header, get_soc_header
 from litex.soc.integration.soc_core import SoCMini
 
 from litexnn.common import (
@@ -38,6 +38,7 @@ from litexnn.common import (
     OpType,
     SchedDebugLevel,
     align_up,
+    load_hw_config_from_dir,
     quantize_multiplier,
 )
 from litexnn.compiler.emulator import GoldenTileEmulator
@@ -192,7 +193,11 @@ class TestSoCU7(unittest.TestCase):
         self.assertEqual(soc.constants["LITEXNN_DMA_BUS_WIDTH"], 32)
         self.assertEqual(soc.constants["LITEXNN_FEATURE_MASK"], 0x03)
         self.assertEqual(soc.constants["LITEXNN_FEATURES_EXPR"], "CNN")
-        self.assertTrue(hasattr(soc.litexnn, "ev"))
+        self.assertEqual(soc.constants["LITEXNN_DMA_PHYS_OFFSET_LO"], 0)
+        self.assertEqual(soc.constants["LITEXNN_DMA_PHYS_OFFSET_HI"], 0)
+        self.assertEqual(soc.litexnn.cfg.dma_phys_offset, 0)
+        self.assertFalse(hasattr(soc.litexnn, "ev"))
+        self.assertFalse(hasattr(soc.litexnn, "sched"))
 
         soc.finalize()
         soc_hdr = get_soc_header(soc.constants, with_access_functions=False)
@@ -203,9 +208,19 @@ class TestSoCU7(unittest.TestCase):
         self.assertIn("#define LITEXNN_FEATURE_MASK 3", soc_hdr)
         self.assertIn("CSR_LITEXNN_ENGINE_CAPS0_ADDR", csr_hdr)
         self.assertIn("CSR_LITEXNN_ENGINE_FEATURE_MASK_ADDR", csr_hdr)
-        self.assertIn("CSR_LITEXNN_EV_PENDING_ADDR", csr_hdr)
-        self.assertIn("CSR_LITEXNN_SCHED_PENDING_ADDR", csr_hdr)
-        self.assertIn("litexnn_sched_pending_delta_write", csr_hdr)
+        self.assertIn("CSR_LITEXNN_ENGINE_ADDR_SPACE_CFG_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_ENGINE_BASE_REG0_LO_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_ENGINE_DMA_TIMEOUT_CYCLES_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_ENGINE_IRQ_STATUS_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_ENGINE_IRQ_ENABLE_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_ENGINE_TOPOLOGY_INFO_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_ENGINE_VRAM_BYTES_LO_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_CMDQ_RING_BASE_LO_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_CMDQ_WPTR_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_CMDQ_RPTR_ADDR", csr_hdr)
+        self.assertIn("CSR_LITEXNN_CMDQ_COMPLETED_SEQ_ADDR", csr_hdr)
+        self.assertNotIn("CSR_LITEXNN_EV_PENDING_ADDR", csr_hdr)
+        self.assertNotIn("CSR_LITEXNN_SCHED_PENDING_ADDR", csr_hdr)
         self.assertIn("litexnn_engine_caps0_read", csr_hdr)
 
         hw_cfg = soc.litexnn.cfg
@@ -253,9 +268,17 @@ class TestSoCU7(unittest.TestCase):
             yield from csr_wr(0x30, 16)
             yield from csr_wr(0x34, quant_val)
 
+            # ABI v3 Phase 1B CSR offsets (`0x00..0xD8`, identical regardless of `with_irq`):
+            #   `irq_status = 0xA4`, `irq_enable = 0xA8`, `topology_info = 0xAC`, `vram_bytes = 0xB0/0xB4`.
+            irq_status_off = 0xA4
+            irq_enable_off = 0xA8
+            topo_info_off  = 0xAC
+            vram_lo_off    = 0xB0
+            vram_hi_off    = 0xB4
+
+            yield from csr_wr(irq_enable_off, 0x3)
             for nt in range(2):
                 for mt in range(2):
-                    yield from csr_wr(0x60, 1)
                     yield from csr_wr(0x18, ram_base + arn_off + layer.in_arena_off + (mt * 8) * 16)
                     yield from csr_wr(0x1C, ram_base + pkg_off + hdr.weights_offset + nt * (8 * 16))
                     yield from csr_wr(0x20, ram_base + pkg_off + hdr.epilogue_offset + (nt * 8) * 12)
@@ -272,7 +295,8 @@ class TestSoCU7(unittest.TestCase):
                     self.assertEqual(status & 0x2, 0x2)
                     self.assertEqual(status & 0xC, 0x0)
                     self.assertGreater((yield from csr_rd(0x38)), 0)
-                    self.assertEqual((yield from csr_rd(0x60)) & 0x1, 1)
+                    # Single-tile `done` never asserts `irq_status` (no single-tile interrupt storm).
+                    self.assertEqual((yield from csr_rd(irq_status_off)), 0)
 
             out_bytes = bytearray()
             for w_idx in range(256 // 4):
@@ -282,19 +306,10 @@ class TestSoCU7(unittest.TestCase):
             got_out = np.frombuffer(bytes(out_bytes), dtype=np.int8).reshape(16, 16)
             np.testing.assert_array_equal(got_out, golden_out)
 
-            self.assertEqual((yield from csr_rd(0x68)), 0)
-            yield from csr_wr(0x6C, 2)
-            self.assertEqual((yield from csr_rd(0x68)), 2)
-            yield from csr_wr(0x70, 3)
-            self.assertEqual((yield from csr_rd(0x68)), 5)
-            yield from csr_wr(0x70, (-2) & 0xFFFFFFFF)
-            self.assertEqual((yield from csr_rd(0x68)), 3)
-            yield from csr_wr(0x70, (-10) & 0xFFFFFFFF)
-            self.assertEqual((yield from csr_rd(0x68)), 0)
-            yield from csr_wr(0x74, 0x40040000)
-            self.assertEqual((yield from csr_rd(0x74)), 0x40040000)
-            yield from csr_wr(0x78, 0x00050201)
-            self.assertEqual((yield from csr_rd(0x78)), 0x00050201)
+            # Verify self-describing `topology_info` (`0xAC`) and 64-bit `vram_bytes` (`0xB0/0xB4`).
+            self.assertEqual((yield from csr_rd(topo_info_off)), hw_cfg.topology_info_word)
+            self.assertEqual((yield from csr_rd(vram_lo_off)), 0x10000)
+            self.assertEqual((yield from csr_rd(vram_hi_off)), 0)
 
         run_simulation(soc, tb())
 
@@ -455,6 +470,78 @@ class TestSoCU7(unittest.TestCase):
             self.assertEqual(checked, 2 * golden_out.size)
             table_txt = format_perf_summary_table({"sys_clk_hz": 100_000_000, "model_runs": runs})
             self.assertIn("gemm_demo", table_txt)
+
+    def test_03_csr_data_width_guard_and_dma_phys_offset_export(self):
+        """Verify 32-bit CSR data-width guard and `LITEXNN_DMA_PHYS_OFFSET_LO/HI` export across modes."""
+        from litedram.common import LiteDRAMNativePort
+
+        # (a) 8-bit / non-32-bit CSR data width must be rejected at `add_litexnn()` entry.
+        bad_soc = SoCMini(_SimPlatform(), clk_freq=int(100e6), bus_data_width=32, csr_data_width=8)
+        bad_soc.cd_sys = ClockDomain("sys")
+        bad_soc.add_ram("main_ram", origin=0x40000000, size=0x10000)
+        with self.assertRaisesRegex(ValueError, r"csr\.data_width == 32.*wptr"):
+            add_litexnn(bad_soc, mode="wishbone")
+
+        # (b) NativePort sharing `main_ram` vs device-local VRAM vs >4 GiB offset vs explicit override.
+        class _MockCrossbar:
+            def get_port(self, mode="read", data_width=128, clock_domain="sys"):
+                return LiteDRAMNativePort(
+                    mode=mode, address_width=24, data_width=data_width, clock_domain=clock_domain,
+                )
+
+        class _MockSDRAM:
+            def __init__(self):
+                self.crossbar = _MockCrossbar()
+
+        def _make_native_soc(main_ram_origin: int | None = 0x40000000, **kwargs):
+            s = SoCMini(_SimPlatform(), clk_freq=int(100e6), bus_data_width=32, csr_data_width=32)
+            s.cd_sys = ClockDomain("sys")
+            if main_ram_origin is not None:
+                s.mem_map["main_ram"] = main_ram_origin
+            s.sdram = _MockSDRAM()
+            add_litexnn(s, mode="native", **kwargs)
+            s.finalize()
+            return s
+
+        # Shared `main_ram` at `0x40000000` -> `LO = 0x40000000 (1073741824)`, `HI = 0`.
+        soc_shared = _make_native_soc(0x40000000, mem_is_device_local=False)
+        self.assertEqual(soc_shared.constants["LITEXNN_DMA_PHYS_OFFSET_LO"], 0x40000000)
+        self.assertEqual(soc_shared.constants["LITEXNN_DMA_PHYS_OFFSET_HI"], 0)
+        self.assertEqual(soc_shared.litexnn.cfg.dma_phys_offset, 0x40000000)
+
+        # Shared >4 GiB `main_ram` at `0x0000_0008_4000_0000` -> `LO = 0x40000000`, `HI = 8`, round-tripped via `csr.csv`.
+        soc_hi = _make_native_soc(0x0000_0008_4000_0000, mem_is_device_local=False)
+        self.assertEqual(soc_hi.constants["LITEXNN_DMA_PHYS_OFFSET_LO"], 0x40000000)
+        self.assertEqual(soc_hi.constants["LITEXNN_DMA_PHYS_OFFSET_HI"], 8)
+
+        # Device-local VRAM (`mem_is_device_local=True`) -> `LO = 0, HI = 0`.
+        soc_local = _make_native_soc(0x40000000, mem_is_device_local=True)
+        self.assertEqual(soc_local.constants["LITEXNN_DMA_PHYS_OFFSET_LO"], 0)
+        self.assertEqual(soc_local.constants["LITEXNN_DMA_PHYS_OFFSET_HI"], 0)
+
+        # Explicit `dma_phys_offset` override -> honored regardless of mode.
+        soc_ovr = _make_native_soc(0x40000000, mem_is_device_local=True, dma_phys_offset=0x0000_0002_9000_0000)
+        self.assertEqual(soc_ovr.constants["LITEXNN_DMA_PHYS_OFFSET_LO"], 0x90000000)
+        self.assertEqual(soc_ovr.constants["LITEXNN_DMA_PHYS_OFFSET_HI"], 2)
+
+        os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+            csv_hi = Path(tmp) / "hi_csr.csv"
+            csv_hi.write_text(
+                get_csr_csv(csr_regions=soc_hi.csr.regions, constants=soc_hi.constants, mem_regions=soc_hi.bus.regions),
+                encoding="utf-8",
+            )
+            loaded_hi = load_hw_config_from_dir(csv_hi)
+            self.assertEqual(loaded_hi.dma_phys_offset, 0x0000_0008_4000_0000)
+
+            # Backward compatibility: legacy `csr.csv` without `litexnn_dma_phys_offset_*` defaults to `0`.
+            legacy_lines = [
+                ln for ln in csv_hi.read_text(encoding="utf-8").splitlines()
+                if "dma_phys_offset" not in ln.lower()
+            ]
+            csv_legacy = Path(tmp) / "legacy_csr.csv"
+            csv_legacy.write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
+            self.assertEqual(load_hw_config_from_dir(csv_legacy).dma_phys_offset, 0)
 
 
 if __name__ == "__main__":

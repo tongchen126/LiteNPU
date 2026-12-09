@@ -16,10 +16,12 @@ from litexnn.common import (
     HardwareConfig,
     align_up,
 )
+from litexnn.core.buffers import apply_small_sync_ram_style
 from litexnn.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
     drive_dma_cmd_1d,
+    make_dma_cmd_layout,
 )
 
 
@@ -52,8 +54,9 @@ class PointwiseEngine(LiteXModule):
         self.pw_chunk_words  = half_words
 
         # DMA command endpoints & stream handshakes (routed onto Client 0 when `active_pw_op`).
-        self.rd_cmd         = stream.Endpoint(DMA_CMD_LAYOUT, name="pw_rd_cmd")
-        self.wr_cmd         = stream.Endpoint(DMA_CMD_LAYOUT, name="pw_wr_cmd")
+        cmd_layout          = make_dma_cmd_layout(cfg.phys_addr_width)
+        self.rd_cmd         = stream.Endpoint(cmd_layout, name="pw_rd_cmd")
+        self.wr_cmd         = stream.Endpoint(cmd_layout, name="pw_wr_cmd")
         self.rd_data_valid  = Signal()
         self.rd_data_bits   = Signal(dw)
         self.ld_rd_data_rdy = Signal()
@@ -74,6 +77,8 @@ class PointwiseEngine(LiteXModule):
         self.wr_wait      = Signal()
         self.cfg_ok       = Signal()
 
+        addr_bits = cfg.phys_addr_width
+
         # Configuration inputs wired from `TileEngine` CSRs & `EpilogueParamBuffer`.
         self.op_mode        = Signal(5)
         self.dtype_ok       = Signal()
@@ -83,9 +88,12 @@ class PointwiseEngine(LiteXModule):
         self.spatial_im2col = Signal()
         self.m_ok           = Signal()
         self.start_effm     = Signal(effm_bits)
-        self.in_base        = Signal(32)
-        self.in2_base       = Signal(32)
-        self.out_base       = Signal(32)
+        self.in_base        = Signal(addr_bits)
+        self.in2_base       = Signal(addr_bits)
+        self.out_base       = Signal(addr_bits)
+        self.in_onchip      = Signal()
+        self.in2_onchip     = Signal()
+        self.out_onchip     = Signal()
         self.in_row_stride  = Signal(32)
         self.in2_stride     = Signal(32)
         self.out_row_stride = Signal(32)
@@ -142,10 +150,16 @@ class PointwiseEngine(LiteXModule):
         # Dedicated Vendor-Agnostic Ping-Pong Synchronous Block RAMs (`async_read=False`, `<= 2` ports):
         #   - `pw_src1_mem`: `[2 * half_words] x dw` (Ping slot `0`, Pong slot `1`)
         #   - `pw_src2_mem`: `[2 * half_words] x dw` (Ping slot `0`, Pong slot `1`, or cached broadcast row)
-        src1_mem = Memory(dw, mem_depth, name="pw_src1_mem")
+        src1_mem = apply_small_sync_ram_style(
+            Memory(dw, mem_depth, name="pw_src1_mem"),
+            cfg.small_ram_style,
+        )
         src1_wr  = src1_mem.get_port(write_capable=True, mode=READ_FIRST)
         src1_rd  = src1_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
-        src2_mem = Memory(dw, mem_depth, name="pw_src2_mem")
+        src2_mem = apply_small_sync_ram_style(
+            Memory(dw, mem_depth, name="pw_src2_mem"),
+            cfg.small_ram_style,
+        )
         src2_wr  = src2_mem.get_port(write_capable=True, mode=READ_FIRST)
         src2_rd  = src2_mem.get_port(async_read=False, has_re=True, mode=READ_FIRST)
         self.specials += src1_mem, src1_wr, src1_rd, src2_mem, src2_wr, src2_rd
@@ -261,28 +275,33 @@ class PointwiseEngine(LiteXModule):
         vec_cnt_bits  = max(1, bits_for(half_words * chunks_per_dma))
 
         # Per-slot metadata latched by `ld_fsm` before asserting `set_slot{0,1}`.
-        slot_out_addr  = [Signal(32,            name=f"pw_slot{s}_oadr",  reset_less=True) for s in range(2)]
+        slot_out_addr  = [Signal(addr_bits,     name=f"pw_slot{s}_oadr",  reset_less=True) for s in range(2)]
         slot_words     = [Signal(word_cnt_bits, name=f"pw_slot{s}_words", reset_less=True) for s in range(2)]
         slot_vecs      = [Signal(vec_cnt_bits,  name=f"pw_slot{s}_vecs",  reset_less=True) for s in range(2)]
         slot_final     = [Signal(               name=f"pw_slot{s}_final", reset_less=True) for s in range(2)]
         slot_src2_zero = [Signal(               name=f"pw_slot{s}_s2z",   reset_less=True) for s in range(2)]
 
         # Loader-owned registers (`ld_fsm` exclusive `NextValue` ownership).
-        ld_slot         = Signal()
-        ld_src_sel      = Signal()
-        wr_word_cnt     = Signal(half_bits)
-        ld_pw_row       = Signal(16)
-        ld_pw_col_off   = Signal(32)
-        ld_pw_in1_base  = Signal(32, reset_less=True)
-        ld_pw_in2_base  = Signal(32, reset_less=True)
-        ld_pw_out_base  = Signal(32, reset_less=True)
-        ld_pw_words     = Signal(word_cnt_bits)
-        bcast_src2_done = Signal()
-        src2_cmd_pref   = Signal()
+        ld_slot           = Signal()
+        ld_src_sel        = Signal()
+        wr_word_cnt       = Signal(half_bits)
+        ld_pw_row         = Signal(16)
+        ld_pw_col_off     = Signal(32)
+        ld_pw_in1_base    = Signal(addr_bits, reset_less=True)
+        ld_pw_in2_base    = Signal(addr_bits, reset_less=True)
+        ld_pw_out_base    = Signal(addr_bits, reset_less=True)
+        ld_pw_in1_onchip  = Signal(reset_less=True)
+        ld_pw_in2_onchip  = Signal(reset_less=True)
+        ld_pw_out_onchip  = Signal(reset_less=True)
+        ld_pw_words       = Signal(word_cnt_bits)
+        bcast_src2_done   = Signal()
+        src2_cmd_pref     = Signal()
 
         # Compute/Stream-owned registers (`cp_fsm` exclusive `NextValue` ownership).
         cp_slot           = Signal()
-        cp_cur_oadr       = Signal(32, reset_less=True)
+        cp_cur_oadr       = Signal(addr_bits, reset_less=True)
+        cp_out_base_lat   = Signal(addr_bits, reset_less=True)
+        cp_out_onchip_lat = Signal(reset_less=True)
         cp_cur_words      = Signal(word_cnt_bits, reset_less=True)
         cp_cur_vecs       = Signal(vec_cnt_bits,  reset_less=True)
         cp_cur_final      = Signal(reset_less=True)
@@ -471,8 +490,8 @@ class PointwiseEngine(LiteXModule):
         self.ld_fsm = ld_fsm = ResetInserter()(FSM(reset_state="IDLE"))
         self.cp_fsm = cp_fsm = ResetInserter()(FSM(reset_state="IDLE"))
         self.comb += [
-            ld_fsm.reset.eq(self.soft_reset),
-            cp_fsm.reset.eq(self.soft_reset),
+            ld_fsm.reset.eq(self.soft_reset | self.abort),
+            cp_fsm.reset.eq(self.soft_reset | self.abort),
         ]
 
         # ------------------------------------------------------------------------------------------
@@ -535,14 +554,17 @@ class PointwiseEngine(LiteXModule):
 
         ld_fsm.act("IDLE",
             If(self.start_op,
-                NextValue(ld_pw_row,       0),
-                NextValue(ld_pw_col_off,   0),
-                NextValue(ld_pw_in1_base,  self.in_base),
-                NextValue(ld_pw_in2_base,  self.in2_base),
-                NextValue(ld_pw_out_base,  self.out_base),
-                NextValue(ld_slot,         0),
-                NextValue(bcast_src2_done, 0),
-                NextValue(src2_cmd_pref,   0),
+                NextValue(ld_pw_row,        0),
+                NextValue(ld_pw_col_off,    0),
+                NextValue(ld_pw_in1_base,   self.in_base),
+                NextValue(ld_pw_in2_base,   self.in2_base),
+                NextValue(ld_pw_out_base,   self.out_base),
+                NextValue(ld_pw_in1_onchip, self.in_onchip),
+                NextValue(ld_pw_in2_onchip, self.in2_onchip),
+                NextValue(ld_pw_out_onchip, self.out_onchip),
+                NextValue(ld_slot,          0),
+                NextValue(bcast_src2_done,  0),
+                NextValue(src2_cmd_pref,    0),
             ),
             If(self.ld_kick,
                 If(self.start_op | prep_rbytes_en,
@@ -574,6 +596,7 @@ class PointwiseEngine(LiteXModule):
                 row_bytes  = row_bytes_r,
                 num_rows   = pw_rows_r,
                 row_stride = self.in_row_stride,
+                onchip     = ld_pw_in1_onchip,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     set_stream_rd.eq(1),
@@ -601,6 +624,7 @@ class PointwiseEngine(LiteXModule):
                 self.rd_cmd,
                 base      = ld_pw_in1_base + ld_pw_col_off,
                 row_bytes = ld_pw_words << dma_shift,
+                onchip    = ld_pw_in1_onchip,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(wr_word_cnt,   0),
@@ -613,7 +637,12 @@ class PointwiseEngine(LiteXModule):
         ld_fsm.act("PW_LOAD_SRC1",
             self.ld_rd_data_rdy.eq(1),
             If(~self.dma_err & need_src2_dma & ~src2_cmd_pref,
-                *drive_dma_cmd_1d(self.rd_cmd, ld_pw_in2_base + ld_pw_col_off, ld_pw_words << dma_shift),
+                *drive_dma_cmd_1d(
+                    self.rd_cmd,
+                    ld_pw_in2_base + ld_pw_col_off,
+                    ld_pw_words << dma_shift,
+                    onchip=ld_pw_in2_onchip,
+                ),
                 If(self.rd_cmd.ready,
                     NextValue(src2_cmd_pref, 1),
                 ),
@@ -642,6 +671,7 @@ class PointwiseEngine(LiteXModule):
                 self.rd_cmd,
                 base      = ld_pw_in2_base + ld_pw_col_off,
                 row_bytes = ld_pw_words << dma_shift,
+                onchip    = ld_pw_in2_onchip,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     NextValue(wr_word_cnt, 0),
@@ -673,6 +703,8 @@ class PointwiseEngine(LiteXModule):
         cp_fsm.act("IDLE",
             If(self.start_op,
                 NextValue(cp_slot,           0),
+                NextValue(cp_out_base_lat,   self.out_base),
+                NextValue(cp_out_onchip_lat, self.out_onchip),
                 NextValue(stream_word_valid, 0),
                 NextValue(lut_pipe_valid,    0),
                 NextValue(in_pw_drain_r,     0),
@@ -702,6 +734,7 @@ class PointwiseEngine(LiteXModule):
                 self.wr_cmd,
                 base      = cp_cur_oadr,
                 row_bytes = cp_cur_words << dma_shift,
+                onchip    = cp_out_onchip_lat,
                 dma_err   = self.dma_err,
                 on_ready  = [
                     self.pack_clear_o.eq(1),
@@ -768,10 +801,11 @@ class PointwiseEngine(LiteXModule):
         cp_fsm.act("LUT_ISSUE_WR",
             *act_issue_dma_cmd(
                 self.wr_cmd,
-                base       = self.out_base,
+                base       = cp_out_base_lat,
                 row_bytes  = row_bytes_r,
                 num_rows   = pw_rows_r,
                 row_stride = self.out_row_stride,
+                onchip     = cp_out_onchip_lat,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     self.pack_clear_o.eq(1),

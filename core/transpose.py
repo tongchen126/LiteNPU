@@ -15,6 +15,7 @@ from litexnn.common import HardwareConfig
 from litexnn.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
+    make_dma_cmd_layout,
 )
 
 
@@ -88,11 +89,16 @@ class TileTransposeUnit(LiteXModule):
         # Configuration & CSR inputs.
         self.modifier_flag  = Signal()
         self.w_is_u8        = Signal()
-        self.in_base        = Signal(32)
-        self.out_base       = Signal(32)
+        addr_bits = cfg.phys_addr_width
+
+        self.in_base        = Signal(addr_bits)
+        self.out_base       = Signal(addr_bits)
         self.in_row_stride  = Signal(32)
         self.out_row_stride = Signal(32)
-        self.in2_base       = Signal(32)
+        self.in2_base       = Signal(addr_bits)
+        self.in_onchip      = Signal()
+        self.out_onchip     = Signal()
+        self.in2_onchip     = Signal()
         self.in2_stride     = Signal(32)
         self.k_len          = Signal(32)
         self.spatial_cfg    = Signal(32)   # `BMM_DYN`: `k_valid` (`0` = full `k_len`).
@@ -115,9 +121,10 @@ class TileTransposeUnit(LiteXModule):
         self.w_wr_data = Signal(dw)
 
         # Mode 2 (`TRANSPOSE_2D` `[eff_m, eff_n] -> [eff_n, TM]`).
+        cmd_layout    = make_dma_cmd_layout(addr_bits)
         self.tr_start = Signal()
         self.tr_done  = Signal()
-        self.wr_cmd   = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.wr_cmd   = stream.Endpoint(cmd_layout)
         self.wr_data  = stream.Endpoint([("data", dw)])
 
         # Shared DMA read & status ports.
@@ -125,7 +132,7 @@ class TileTransposeUnit(LiteXModule):
         self.dma_err       = Signal()
         self.rd_stall      = Signal()
         self.wr_stall      = Signal()
-        self.rd_cmd        = stream.Endpoint(DMA_CMD_LAYOUT)
+        self.rd_cmd        = stream.Endpoint(cmd_layout)
         self.rd_data_valid = Signal()
         self.rd_data_data  = Signal(dw)
         self.rd_data_ready = Signal()
@@ -212,14 +219,19 @@ class TileTransposeUnit(LiteXModule):
         eff_m_lat     = Signal(effm_bits)
         eff_n_lat     = Signal(effn_bits)
         eff_k_lat     = Signal(effk_bits)
-        k_base_lat     = Signal(32)
-        in2_base_lat   = Signal(32, reset_less=True)
-        in2_stride_lat = Signal(32, reset_less=True)
-        bmm_prod_lo    = Signal(32, reset_less=True)
-        bmm_prod_hl    = Signal(16, reset_less=True)
-        bmm_prod_lh    = Signal(16, reset_less=True)
-        bmm_base_prod  = Signal(32, reset_less=True)
-        bmm_rd_base_r  = Signal(32, reset_less=True)
+        k_base_lat      = Signal(32)
+        in_base_lat     = Signal(addr_bits, reset_less=True)
+        out_base_lat    = Signal(addr_bits, reset_less=True)
+        in2_base_lat    = Signal(addr_bits, reset_less=True)
+        in_onchip_lat   = Signal(reset_less=True)
+        out_onchip_lat  = Signal(reset_less=True)
+        in2_onchip_lat  = Signal(reset_less=True)
+        in2_stride_lat  = Signal(32, reset_less=True)
+        bmm_prod_lo     = Signal(32, reset_less=True)
+        bmm_prod_hl     = Signal(16, reset_less=True)
+        bmm_prod_lh     = Signal(16, reset_less=True)
+        bmm_base_prod   = Signal(32, reset_less=True)
+        bmm_rd_base_r   = Signal(addr_bits, reset_less=True)
         clr_idx       = Signal(dim_bits)
         rd_row_cnt    = Signal(dim_bits)
         rd_word_cnt   = Signal(max(1, bits_for(max(1, tn_words, tk_words) - 1)))
@@ -375,17 +387,22 @@ class TileTransposeUnit(LiteXModule):
                 NextValue(eff_k_lat,      cur_eff_k),
                 NextValue(k_base_lat,     k_base_off),
                 NextValue(in2_base_lat,   self.in2_base),
+                NextValue(in2_onchip_lat, self.in2_onchip),
                 NextValue(in2_stride_lat, self.in2_stride),
                 NextValue(clr_idx,        0),
                 NextState("CLEAR_MAT"),
             ).Elif(self.tr_start & (1 if tr_supported else 0),
-                NextValue(is_bmm_mode,  0),
-                NextValue(mod_flag_lat, 0),
-                NextValue(w_is_u8_lat,  self.w_is_u8),
-                NextValue(zb_s8_lat,    zb_s8_b),
-                NextValue(tr_fill_lat,  tr_fill_b),
-                NextValue(eff_m_lat,    self.eff_m),
-                NextValue(eff_n_lat,    start_effn),
+                NextValue(is_bmm_mode,    0),
+                NextValue(mod_flag_lat,   0),
+                NextValue(w_is_u8_lat,    self.w_is_u8),
+                NextValue(zb_s8_lat,      zb_s8_b),
+                NextValue(tr_fill_lat,    tr_fill_b),
+                NextValue(eff_m_lat,      self.eff_m),
+                NextValue(eff_n_lat,      start_effn),
+                NextValue(in_base_lat,    self.in_base),
+                NextValue(out_base_lat,   self.out_base),
+                NextValue(in_onchip_lat,  self.in_onchip),
+                NextValue(out_onchip_lat, self.out_onchip),
                 NextValue(wr_valid_reg, 0),
                 NextValue(wr_last_reg,  0),
                 NextValue(clr_idx,      0),
@@ -451,6 +468,7 @@ class TileTransposeUnit(LiteXModule):
                 row_bytes  = bmm_rd_bytes,
                 num_rows   = bmm_rd_rows,
                 row_stride = self.in2_stride,
+                onchip     = in2_onchip_lat,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     NextValue(rd_row_cnt,  0),
@@ -524,10 +542,11 @@ class TileTransposeUnit(LiteXModule):
         fsm.act("TR_ISSUE_RD",
             *act_issue_dma_cmd(
                 self.rd_cmd,
-                base       = self.in_base,
+                base       = in_base_lat,
                 row_bytes  = tn,
                 num_rows   = eff_m_lat,
                 row_stride = self.in_row_stride,
+                onchip     = in_onchip_lat,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     NextValue(rd_row_cnt,  0),
@@ -559,10 +578,11 @@ class TileTransposeUnit(LiteXModule):
         fsm.act("TR_ISSUE_WR",
             *act_issue_dma_cmd(
                 self.wr_cmd,
-                base       = self.out_base,
+                base       = out_base_lat,
                 row_bytes  = tm,
                 num_rows   = eff_n_lat,
                 row_stride = self.out_row_stride,
+                onchip     = out_onchip_lat,
                 dma_err    = self.dma_err,
                 on_ready   = [
                     NextValue(emit_n_cnt,   0),
