@@ -1,13 +1,13 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN offline compiler package (Units U1-U3: ONNX QDQ frontend, lowering, packer, golden emulator)."""
+"""LiteNPU offline compiler package (Units U1-U3: ONNX QDQ frontend, lowering, packer, golden emulator)."""
 
-from litexnn.compiler.ir import GraphIR, LayerIR, TensorIR, TransposeSubOp
-from litexnn.compiler.frontend_onnx import (
+from litenpu.compiler.ir import GraphIR, LayerIR, TensorIR, TransposeSubOp
+from litenpu.compiler.frontend_onnx import (
     dequantize_output,
     evaluate_graph_ir,
     extract_onnx_graph_ir,
@@ -15,7 +15,7 @@ from litexnn.compiler.frontend_onnx import (
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
 )
-from litexnn.compiler.lowering import (
+from litenpu.compiler.lowering import (
     ArenaAllocation,
     LoweredProgram,
     lower_graph_ir,
@@ -24,7 +24,7 @@ from litexnn.compiler.lowering import (
     pack_weights_nhwc_to_tiles,
     unpack_weights_from_tiles,
 )
-from litexnn.compiler.packer import (
+from litenpu.compiler.packer import (
     CompiledPackage,
     build_metadata_dict,
     compile_onnx_to_package,
@@ -33,7 +33,7 @@ from litexnn.compiler.packer import (
     parse_package,
     serialize_package,
 )
-from litexnn.compiler.emulator import (
+from litenpu.compiler.emulator import (
     GoldenTileEmulator,
     emulate_single_tile,
     export_golden_tile_vectors,

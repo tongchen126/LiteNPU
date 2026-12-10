@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """2D row-strided 48-bit burst TensorDMA supporting AXI4, LiteDRAMNativePort, and Wishbone backends (Unit U5)."""
@@ -17,9 +17,9 @@ from litex.soc.cores.dma import WishboneDMAReader, WishboneDMAWriter
 from litedram.common import LiteDRAMNativePort
 from litedram.frontend.dma import LiteDRAMDMAReader, LiteDRAMDMAWriter
 
-from litexnn.common import LITEXNN_DMA_TIMEOUT_DEFAULT, PHYS_ADDR_BITS
-from litexnn.core.buffers import apply_small_sync_ram_style
-from litexnn.core.subengine import DMA_CMD_LAYOUT, make_dma_cmd_layout
+from litenpu.common import LITENPU_DMA_TIMEOUT_DEFAULT, PHYS_ADDR_BITS
+from litenpu.core.buffers import apply_small_sync_ram_style
+from litenpu.core.subengine import DMA_CMD_LAYOUT, make_dma_cmd_layout
 
 
 def _apply_fifo_ram_style(obj, small_ram_style: str = "auto") -> None:
@@ -577,7 +577,7 @@ class TensorDMAAXI(LiteXModule):
         self.busy               = Signal()
         self.dma_err            = Signal()
         self.dma_timeout_err    = Signal()
-        self.timeout_limit      = Signal(32, reset=LITEXNN_DMA_TIMEOUT_DEFAULT)
+        self.timeout_limit      = Signal(32, reset=LITENPU_DMA_TIMEOUT_DEFAULT)
         self.dma_timeout_cycles = self.timeout_limit
         self.soft_reset         = Signal()
         self.abort              = Signal()
@@ -1396,7 +1396,7 @@ class TensorDMA(LiteXModule):
         self.ext_wr_drained     = Signal(reset=1)
         self.dma_err            = Signal()
         self.dma_timeout_err    = Signal()
-        self.timeout_limit      = Signal(32, reset=LITEXNN_DMA_TIMEOUT_DEFAULT)
+        self.timeout_limit      = Signal(32, reset=LITENPU_DMA_TIMEOUT_DEFAULT)
         self.soft_reset         = Signal()
         self.abort              = Signal()
         self.draining           = Signal()

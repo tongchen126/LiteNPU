@@ -1,7 +1,7 @@
 /*
- * This file is part of LiteXNN.
+ * This file is part of LiteNPU.
  *
- * Copyright (c) 2026 LiteXNN Contributors
+ * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Multi-core ABI v3 software mock backend (`mock://`) implementing sparse 64-bit
@@ -23,7 +23,7 @@
 #include <time.h>
 #endif
 
-#include "../common/litexnn_internal.h"
+#include "../common/litenpu_internal.h"
 #include "mock_tile_exec.h"
 
 #define MOCK_CMDQ_STATUS_OVERFLOW (1u << 6)
@@ -31,7 +31,7 @@
 /* Per-Context Slab & Core State Structures ----------------------------------------------------- */
 
 typedef struct {
-    litexnn_dev_addr_t dev_addr;
+    litenpu_dev_addr_t dev_addr;
     uint64_t           size;
     uint8_t           *dev_buf;
     uint8_t           *host_buf;
@@ -40,15 +40,15 @@ typedef struct {
 } mock_slab_t;
 
 typedef struct {
-    litexnn_core_caps_t       caps;
+    litenpu_core_caps_t       caps;
     uint8_t                  *onchip_buf;
-    litexnn_mock_tile_state_t tile_state;
+    litenpu_mock_tile_state_t tile_state;
 
     /* Single-tile CSR shadow (`0x10..0x5C`) */
     uint32_t                  status;
     uint32_t                  perf_cycles;
     uint32_t                  perf_stall_cycles;
-    litexnn_hw_tile_desc_t    single_desc;
+    litenpu_hw_tile_desc_t    single_desc;
 
     /* 64-bit relocation base registers (`0x60..0x9C`) & watchdog (`0xA0`) */
     uint64_t                  base_regs[8];
@@ -82,7 +82,7 @@ typedef struct {
     uint32_t           spin;
 #endif
     uint32_t           num_cores;
-    litexnn_dev_addr_t dev_base_addr;
+    litenpu_dev_addr_t dev_base_addr;
     uint64_t           vram_bytes;
     uint8_t            mem_is_device_local;
     uint8_t            phys_addr_bits;
@@ -90,7 +90,7 @@ typedef struct {
     mock_slab_t       *slabs;
     size_t             slab_cap;
 
-    mock_core_t        cores[LITEXNN_MAX_CORES];
+    mock_core_t        cores[LITENPU_MAX_CORES];
 } mock_ctx_t;
 
 /* Synchronization & Utility Helpers ------------------------------------------------------------ */
@@ -100,7 +100,7 @@ static inline void mock_lock(mock_ctx_t *ctx)
 #if !defined(__riscv)
     (void)pthread_mutex_lock(&ctx->mtx);
 #else
-    litexnn_drv_spin_lock(&ctx->spin);
+    litenpu_drv_spin_lock(&ctx->spin);
 #endif
 }
 
@@ -109,7 +109,7 @@ static inline void mock_unlock(mock_ctx_t *ctx)
 #if !defined(__riscv)
     (void)pthread_mutex_unlock(&ctx->mtx);
 #else
-    litexnn_drv_spin_unlock(&ctx->spin);
+    litenpu_drv_spin_unlock(&ctx->spin);
 #endif
 }
 
@@ -124,7 +124,7 @@ static inline void mock_wake_irqs(mock_ctx_t *ctx)
 
 static bool mock_key_eq(const char *s, size_t len, const char *key)
 {
-    return litexnn_drv_scheme_eq(s, len, key);
+    return litenpu_drv_scheme_eq(s, len, key);
 }
 
 static bool mock_parse_u64(const char *s, size_t len, uint64_t *out)
@@ -162,9 +162,9 @@ static bool mock_parse_u64(const char *s, size_t len, uint64_t *out)
     return true;
 }
 
-static int mock_parse_config(const char *uri, const litexnn_mock_cfg_t *in_cfg, litexnn_mock_cfg_t *cfg)
+static int mock_parse_config(const char *uri, const litenpu_mock_cfg_t *in_cfg, litenpu_mock_cfg_t *cfg)
 {
-    litexnn_mock_cfg_init_default(cfg);
+    litenpu_mock_cfg_init_default(cfg);
     if (in_cfg != NULL) {
         if (in_cfg->num_cores != 0u)           cfg->num_cores         = in_cfg->num_cores;
         if (in_cfg->has_dev_base_addr || in_cfg->dev_base_addr != 0ULL) cfg->dev_base_addr = in_cfg->dev_base_addr;
@@ -193,14 +193,14 @@ static int mock_parse_config(const char *uri, const litexnn_mock_cfg_t *in_cfg, 
             ++i;
         }
         if (p[i] == ':') {
-            if (!litexnn_drv_scheme_eq(p, i, "mock")) {
-                return LITEXNN_ERR_INVALID_ARG;
+            if (!litenpu_drv_scheme_eq(p, i, "mock")) {
+                return LITENPU_ERR_INVALID_ARG;
             }
             p += i + 1u;
             if (p[0] == '/' && p[1] == '/') {
                 p += 2u;
             }
-        } else if (litexnn_drv_scheme_eq(p, i, "mock")) {
+        } else if (litenpu_drv_scheme_eq(p, i, "mock")) {
             p += i;
         }
 
@@ -212,8 +212,8 @@ static int mock_parse_config(const char *uri, const litexnn_mock_cfg_t *in_cfg, 
             }
             if (host_len > 0u) {
                 uint64_t n = 0ULL;
-                if (!mock_parse_u64(p, host_len, &n) || n == 0ULL || n > LITEXNN_MAX_CORES) {
-                    return LITEXNN_ERR_INVALID_ARG;
+                if (!mock_parse_u64(p, host_len, &n) || n == 0ULL || n > LITENPU_MAX_CORES) {
+                    return LITENPU_ERR_INVALID_ARG;
                 }
                 cfg->num_cores = (uint32_t)n;
             }
@@ -234,7 +234,7 @@ static int mock_parse_config(const char *uri, const litexnn_mock_cfg_t *in_cfg, 
                     ++eq;
                 }
                 if (*eq != '=') {
-                    return LITEXNN_ERR_INVALID_ARG;
+                    return LITENPU_ERR_INVALID_ARG;
                 }
                 klen = (size_t)(eq - p);
                 amp = eq + 1;
@@ -243,60 +243,60 @@ static int mock_parse_config(const char *uri, const litexnn_mock_cfg_t *in_cfg, 
                 }
                 vlen = (size_t)(amp - (eq + 1));
                 if (!mock_parse_u64(eq + 1, vlen, &v)) {
-                    return LITEXNN_ERR_INVALID_ARG;
+                    return LITENPU_ERR_INVALID_ARG;
                 }
                 if (mock_key_eq(p, klen, "cores")) {
                     cfg->num_cores = (uint32_t)v;
                 } else if (mock_key_eq(p, klen, "base")) {
-                    cfg->dev_base_addr = (litexnn_dev_addr_t)v;
+                    cfg->dev_base_addr = (litenpu_dev_addr_t)v;
                 } else if (mock_key_eq(p, klen, "vram")) {
                     cfg->vram_bytes = v;
                 } else if (mock_key_eq(p, klen, "onchip_kb")) {
-                    if (v > LITEXNN_TOPOLOGY_ONCHIP_KB_MASK) return LITEXNN_ERR_INVALID_ARG;
+                    if (v > LITENPU_TOPOLOGY_ONCHIP_KB_MASK) return LITENPU_ERR_INVALID_ARG;
                     cfg->onchip_kb = (uint32_t)v;
                 } else if (mock_key_eq(p, klen, "device_local") || mock_key_eq(p, klen, "mem_local")) {
-                    if (v > 1ULL) return LITEXNN_ERR_INVALID_ARG;
+                    if (v > 1ULL) return LITENPU_ERR_INVALID_ARG;
                     cfg->mem_is_device_local = (uint8_t)v;
                 } else if (mock_key_eq(p, klen, "features")) {
                     cfg->feature_mask = (uint32_t)v;
                 } else if (mock_key_eq(p, klen, "dtypes")) {
                     cfg->dtype_mask = (uint32_t)v;
                 } else if (mock_key_eq(p, klen, "dma_phys_offset")) {
-                    cfg->dma_phys_offset = (litexnn_dev_addr_t)v;
+                    cfg->dma_phys_offset = (litenpu_dev_addr_t)v;
                 } else if (mock_key_eq(p, klen, "phys_addr_bits")) {
                     cfg->phys_addr_bits = (uint8_t)v;
                 } else {
-                    return LITEXNN_ERR_INVALID_ARG;
+                    return LITENPU_ERR_INVALID_ARG;
                 }
                 p = (*amp == '&') ? (amp + 1) : amp;
             }
         }
     }
 
-    if (cfg->num_cores == 0u || cfg->num_cores > LITEXNN_MAX_CORES || cfg->vram_bytes == 0ULL ||
+    if (cfg->num_cores == 0u || cfg->num_cores > LITENPU_MAX_CORES || cfg->vram_bytes == 0ULL ||
         cfg->phys_addr_bits < 16u || cfg->phys_addr_bits > 64u ||
-        cfg->onchip_kb > LITEXNN_TOPOLOGY_ONCHIP_KB_MASK ||
-        cfg->max_ring_order < LITEXNN_CMDQ_MIN_RING_ORDER || cfg->max_ring_order > LITEXNN_CMDQ_MAX_RING_ORDER) {
-        return LITEXNN_ERR_INVALID_ARG;
+        cfg->onchip_kb > LITENPU_TOPOLOGY_ONCHIP_KB_MASK ||
+        cfg->max_ring_order < LITENPU_CMDQ_MIN_RING_ORDER || cfg->max_ring_order > LITENPU_CMDQ_MAX_RING_ORDER) {
+        return LITENPU_ERR_INVALID_ARG;
     }
     if (cfg->dev_base_addr + cfg->vram_bytes < cfg->dev_base_addr) {
-        return LITEXNN_ERR_INVALID_ARG;
+        return LITENPU_ERR_INVALID_ARG;
     }
     if (cfg->phys_addr_bits < 64u && (cfg->dev_base_addr + cfg->vram_bytes) > (1ULL << cfg->phys_addr_bits)) {
-        return LITEXNN_ERR_INVALID_ARG;
+        return LITENPU_ERR_INVALID_ARG;
     }
     if (cfg->dtype_mask == 0u) {
-        uint32_t dm = (1u << LITEXNN_DTYPE_INT8) | (1u << LITEXNN_DTYPE_INT32);
-        if ((cfg->feature_mask & LITEXNN_FEAT_POINTWISE) != 0u) dm |= (1u << LITEXNN_DTYPE_UINT8);
-        if ((cfg->feature_mask & LITEXNN_FEAT_LOWBIT) != 0u)    dm |= (1u << LITEXNN_DTYPE_INT4) | (1u << LITEXNN_DTYPE_UINT4);
+        uint32_t dm = (1u << LITENPU_DTYPE_INT8) | (1u << LITENPU_DTYPE_INT32);
+        if ((cfg->feature_mask & LITENPU_FEAT_POINTWISE) != 0u) dm |= (1u << LITENPU_DTYPE_UINT8);
+        if ((cfg->feature_mask & LITENPU_FEAT_LOWBIT) != 0u)    dm |= (1u << LITENPU_DTYPE_INT4) | (1u << LITENPU_DTYPE_UINT4);
         cfg->dtype_mask = dm;
     }
-    return LITEXNN_OK;
+    return LITENPU_OK;
 }
 
 /* Sparse 64-Bit Slab Lookup & DMA Address Resolution ------------------------------------------- */
 
-static mock_slab_t *mock_find_slab_range(mock_ctx_t *ctx, litexnn_dev_addr_t addr, uint64_t bytes)
+static mock_slab_t *mock_find_slab_range(mock_ctx_t *ctx, litenpu_dev_addr_t addr, uint64_t bytes)
 {
     size_t i;
     for (i = 0u; i < ctx->slab_cap; ++i) {
@@ -342,88 +342,88 @@ static void *mock_resolve_tile_ptr(
     void *ptr;
     (void)is_write;
 
-    if (space_id == (uint8_t)LITEXNN_SPACE_ONCHIP) {
-        uint64_t off = core->base_regs[LITEXNN_SPACE_ONCHIP] + (uint64_t)offset32;
-        if (off < core->base_regs[LITEXNN_SPACE_ONCHIP] ||
+    if (space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        uint64_t off = core->base_regs[LITENPU_SPACE_ONCHIP] + (uint64_t)offset32;
+        if (off < core->base_regs[LITENPU_SPACE_ONCHIP] ||
             core->onchip_buf == NULL || access_bytes > core->caps.onchip_bytes ||
             off > (core->caps.onchip_bytes - access_bytes)) {
-            if (err_status_out != NULL) *err_status_out = LITEXNN_STATUS_DMA_ERR;
+            if (err_status_out != NULL) *err_status_out = LITENPU_STATUS_DMA_ERR;
             return NULL;
         }
         return core->onchip_buf + (size_t)off;
     }
 
-    if (space_id > (uint8_t)LITEXNN_SPACE_ONCHIP) {
-        if (err_status_out != NULL) *err_status_out = LITEXNN_STATUS_CFG_ERR;
+    if (space_id > (uint8_t)LITENPU_SPACE_ONCHIP) {
+        if (err_status_out != NULL) *err_status_out = LITENPU_STATUS_CFG_ERR;
         return NULL;
     }
     if (core->base_regs[space_id] + (uint64_t)offset32 < core->base_regs[space_id]) {
-        if (err_status_out != NULL) *err_status_out = LITEXNN_STATUS_DMA_ERR;
+        if (err_status_out != NULL) *err_status_out = LITENPU_STATUS_DMA_ERR;
         return NULL;
     }
     ptr = mock_resolve_dma_raw(ctx, core, core->base_regs[space_id] + (uint64_t)offset32, access_bytes);
     if (ptr == NULL && err_status_out != NULL) {
-        *err_status_out = LITEXNN_STATUS_DMA_ERR;
+        *err_status_out = LITENPU_STATUS_DMA_ERR;
     }
     return ptr;
 }
 
 /* Synthesized Read-Only Capability CSRs & `CommandRing v2` Stepper ----------------------------- */
 
-static uint32_t mock_synth_caps0(const litexnn_core_caps_t *c)
+static uint32_t mock_synth_caps0(const litenpu_core_caps_t *c)
 {
-    return (((uint32_t)c->abi_version & 0xFFu) << LITEXNN_CAPS0_ABI_VERSION_SHIFT) |
-           (((uint32_t)c->simd_k      & 0xFFu) << LITEXNN_CAPS0_SIMD_K_SHIFT)      |
-           (((uint32_t)c->lanes_n     & 0xFFu) << LITEXNN_CAPS0_LANES_N_SHIFT)     |
-           (((uint32_t)c->dma_bytes   & 0xFFu) << LITEXNN_CAPS0_DMA_BYTES_SHIFT);
+    return (((uint32_t)c->abi_version & 0xFFu) << LITENPU_CAPS0_ABI_VERSION_SHIFT) |
+           (((uint32_t)c->simd_k      & 0xFFu) << LITENPU_CAPS0_SIMD_K_SHIFT)      |
+           (((uint32_t)c->lanes_n     & 0xFFu) << LITENPU_CAPS0_LANES_N_SHIFT)     |
+           (((uint32_t)c->dma_bytes   & 0xFFu) << LITENPU_CAPS0_DMA_BYTES_SHIFT);
 }
 
-static uint32_t mock_synth_caps1(const litexnn_core_caps_t *c)
+static uint32_t mock_synth_caps1(const litenpu_core_caps_t *c)
 {
-    return (((uint32_t)c->tile_m      & 0xFFu) << LITEXNN_CAPS1_TILE_M_SHIFT)      |
-           (((uint32_t)c->tile_n      & 0xFFu) << LITEXNN_CAPS1_TILE_N_SHIFT)      |
-           (((uint32_t)c->tile_k      & 0xFFu) << LITEXNN_CAPS1_TILE_K_SHIFT)      |
-           (((uint32_t)c->num_engines & 0xFFu) << LITEXNN_CAPS1_NUM_ENGINES_SHIFT);
+    return (((uint32_t)c->tile_m      & 0xFFu) << LITENPU_CAPS1_TILE_M_SHIFT)      |
+           (((uint32_t)c->tile_n      & 0xFFu) << LITENPU_CAPS1_TILE_N_SHIFT)      |
+           (((uint32_t)c->tile_k      & 0xFFu) << LITENPU_CAPS1_TILE_K_SHIFT)      |
+           (((uint32_t)c->num_engines & 0xFFu) << LITENPU_CAPS1_NUM_ENGINES_SHIFT);
 }
 
-static uint32_t mock_synth_topology(const litexnn_core_caps_t *c)
+static uint32_t mock_synth_topology(const litenpu_core_caps_t *c)
 {
-    return (c->mem_is_device_local ? LITEXNN_TOPOLOGY_MEM_LOCAL_BIT : 0u) |
-           (((uint32_t)c->phys_addr_bits  & LITEXNN_TOPOLOGY_PHYS_ADDR_BITS_MASK) << LITEXNN_TOPOLOGY_PHYS_ADDR_BITS_SHIFT) |
-           (((uint32_t)c->cmdq_fifo_depth & LITEXNN_TOPOLOGY_CMDQ_DEPTH_MASK)     << LITEXNN_TOPOLOGY_CMDQ_DEPTH_SHIFT)     |
-           (((uint32_t)c->max_ring_order  & LITEXNN_TOPOLOGY_MAX_RING_ORDER_MASK) << LITEXNN_TOPOLOGY_MAX_RING_ORDER_SHIFT) |
-           (((uint32_t)c->onchip_kb       & LITEXNN_TOPOLOGY_ONCHIP_KB_MASK)      << LITEXNN_TOPOLOGY_ONCHIP_KB_SHIFT);
+    return (c->mem_is_device_local ? LITENPU_TOPOLOGY_MEM_LOCAL_BIT : 0u) |
+           (((uint32_t)c->phys_addr_bits  & LITENPU_TOPOLOGY_PHYS_ADDR_BITS_MASK) << LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT) |
+           (((uint32_t)c->cmdq_fifo_depth & LITENPU_TOPOLOGY_CMDQ_DEPTH_MASK)     << LITENPU_TOPOLOGY_CMDQ_DEPTH_SHIFT)     |
+           (((uint32_t)c->max_ring_order  & LITENPU_TOPOLOGY_MAX_RING_ORDER_MASK) << LITENPU_TOPOLOGY_MAX_RING_ORDER_SHIFT) |
+           (((uint32_t)c->onchip_kb       & LITENPU_TOPOLOGY_ONCHIP_KB_MASK)      << LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT);
 }
 
 static uint32_t mock_synth_cmdq_status(const mock_core_t *core)
 {
-    uint32_t st = (((uint32_t)core->caps.cmdq_fifo_depth & LITEXNN_CMDQ_STATUS_DEPTH_MASK)     << LITEXNN_CMDQ_STATUS_DEPTH_SHIFT) |
-                  (((uint32_t)core->caps.onchip_kb       & LITEXNN_CMDQ_STATUS_ONCHIP_KB_MASK) << LITEXNN_CMDQ_STATUS_ONCHIP_KB_SHIFT) |
+    uint32_t st = (((uint32_t)core->caps.cmdq_fifo_depth & LITENPU_CMDQ_STATUS_DEPTH_MASK)     << LITENPU_CMDQ_STATUS_DEPTH_SHIFT) |
+                  (((uint32_t)core->caps.onchip_kb       & LITENPU_CMDQ_STATUS_ONCHIP_KB_MASK) << LITENPU_CMDQ_STATUS_ONCHIP_KB_SHIFT) |
                   core->cmdq_err_mask;
     if (!core->cmdq_halted && core->cmdq_rptr == core->cmdq_wptr) {
-        st |= LITEXNN_CMDQ_STATUS_IDLE;
+        st |= LITENPU_CMDQ_STATUS_IDLE;
     } else if (!core->cmdq_halted) {
-        st |= LITEXNN_CMDQ_STATUS_BUSY;
+        st |= LITENPU_CMDQ_STATUS_BUSY;
     }
     return st;
 }
 
 static void mock_latch_cmdq_error(mock_core_t *core, uint32_t status_err, uint32_t err_rptr, uint32_t extra_cmdq_bits)
 {
-    uint32_t eff = status_err & LITEXNN_STATUS_ERR_MASK;
-    uint32_t ce  = LITEXNN_CMDQ_STATUS_ERR | extra_cmdq_bits;
+    uint32_t eff = status_err & LITENPU_STATUS_ERR_MASK;
+    uint32_t ce  = LITENPU_CMDQ_STATUS_ERR | extra_cmdq_bits;
     if (eff == 0u) {
-        eff = LITEXNN_STATUS_CFG_ERR;
+        eff = LITENPU_STATUS_CFG_ERR;
     }
-    if ((eff & LITEXNN_STATUS_DMA_ERR) != 0u)     ce |= LITEXNN_CMDQ_STATUS_DMA_ERR;
-    if ((eff & LITEXNN_STATUS_CFG_ERR) != 0u)     ce |= LITEXNN_CMDQ_STATUS_CFG_ERR;
-    if ((eff & LITEXNN_STATUS_DMA_TIMEOUT) != 0u) ce |= LITEXNN_CMDQ_STATUS_DMA_TIMEOUT;
+    if ((eff & LITENPU_STATUS_DMA_ERR) != 0u)     ce |= LITENPU_CMDQ_STATUS_DMA_ERR;
+    if ((eff & LITENPU_STATUS_CFG_ERR) != 0u)     ce |= LITENPU_CMDQ_STATUS_CFG_ERR;
+    if ((eff & LITENPU_STATUS_DMA_TIMEOUT) != 0u) ce |= LITENPU_CMDQ_STATUS_DMA_TIMEOUT;
 
-    core->status        = (core->status & ~(LITEXNN_STATUS_BUSY | LITEXNN_STATUS_DONE)) | eff;
+    core->status        = (core->status & ~(LITENPU_STATUS_BUSY | LITENPU_STATUS_DONE)) | eff;
     core->cmdq_err_mask |= ce;
     core->cmdq_err_idx  = err_rptr;
     core->cmdq_halted   = true;
-    core->irq_status   |= LITEXNN_IRQ_ERR_HALT;
+    core->irq_status   |= LITENPU_IRQ_ERR_HALT;
 }
 
 static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
@@ -434,10 +434,10 @@ static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
     if (core->cmdq_halted || core->cmdq_rptr == core->cmdq_wptr) {
         return;
     }
-    if (core->cmdq_ring_order < LITEXNN_CMDQ_MIN_RING_ORDER ||
+    if (core->cmdq_ring_order < LITENPU_CMDQ_MIN_RING_ORDER ||
         core->cmdq_ring_order > core->caps.max_ring_order ||
-        (core->cmdq_ring_base & ((uint64_t)LITEXNN_HW_DESC_BYTES - 1ULL)) != 0ULL) {
-        mock_latch_cmdq_error(core, LITEXNN_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
+        (core->cmdq_ring_base & ((uint64_t)LITENPU_HW_DESC_BYTES - 1ULL)) != 0ULL) {
+        mock_latch_cmdq_error(core, LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
         if ((core->irq_status & core->irq_enable) != 0u) mock_wake_irqs(ctx);
         return;
     }
@@ -445,22 +445,22 @@ static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
     ring_size = 1u << core->cmdq_ring_order;
     ring_mask = ring_size - 1u;
     if ((uint32_t)(core->cmdq_wptr - core->cmdq_rptr) > ring_size) {
-        mock_latch_cmdq_error(core, LITEXNN_STATUS_CFG_ERR, core->cmdq_rptr, MOCK_CMDQ_STATUS_OVERFLOW);
+        mock_latch_cmdq_error(core, LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, MOCK_CMDQ_STATUS_OVERFLOW);
         if ((core->irq_status & core->irq_enable) != 0u) mock_wake_irqs(ctx);
         return;
     }
 
     while (!core->cmdq_halted && core->cmdq_rptr != core->cmdq_wptr) {
-        uint64_t desc_dma = core->cmdq_ring_base + ((uint64_t)(core->cmdq_rptr & ring_mask) * LITEXNN_HW_DESC_BYTES);
-        const void *desc_ptr = mock_resolve_dma_raw(ctx, core, desc_dma, LITEXNN_HW_DESC_BYTES);
-        litexnn_hw_tile_desc_t desc;
+        uint64_t desc_dma = core->cmdq_ring_base + ((uint64_t)(core->cmdq_rptr & ring_mask) * LITENPU_HW_DESC_BYTES);
+        const void *desc_ptr = mock_resolve_dma_raw(ctx, core, desc_dma, LITENPU_HW_DESC_BYTES);
+        litenpu_hw_tile_desc_t desc;
         uint8_t opcode;
 
         if (desc_ptr == NULL) {
-            mock_latch_cmdq_error(core, LITEXNN_STATUS_DMA_ERR, core->cmdq_rptr, 0u);
+            mock_latch_cmdq_error(core, LITENPU_STATUS_DMA_ERR, core->cmdq_rptr, 0u);
             break;
         }
-        litexnn_drv_memcpy(&desc, desc_ptr, sizeof(desc));
+        litenpu_drv_memcpy(&desc, desc_ptr, sizeof(desc));
 
         if (core->fault_armed) {
             if (core->fault_countdown == 0u) {
@@ -473,38 +473,38 @@ static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
             core->fault_countdown -= 1u;
         }
 
-        opcode = (uint8_t)((desc.addr_space_cfg >> LITEXNN_W15_DESC_OPCODE_SHIFT) & LITEXNN_W15_DESC_OPCODE_MASK);
-        if (opcode == (uint8_t)LITEXNN_DESC_OP_SET_BASE) {
-            uint8_t sp = (uint8_t)((desc.addr_space_cfg >> LITEXNN_W15_OP_SPACE_ID_SHIFT) & LITEXNN_W15_SPACE_MASK);
-            if (sp >= (uint8_t)LITEXNN_SPACE_ONCHIP) {
-                mock_latch_cmdq_error(core, LITEXNN_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
+        opcode = (uint8_t)((desc.addr_space_cfg >> LITENPU_W15_DESC_OPCODE_SHIFT) & LITENPU_W15_DESC_OPCODE_MASK);
+        if (opcode == (uint8_t)LITENPU_DESC_OP_SET_BASE) {
+            uint8_t sp = (uint8_t)((desc.addr_space_cfg >> LITENPU_W15_OP_SPACE_ID_SHIFT) & LITENPU_W15_SPACE_MASK);
+            if (sp >= (uint8_t)LITENPU_SPACE_ONCHIP) {
+                mock_latch_cmdq_error(core, LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
                 break;
             }
             core->base_regs[sp] = (((uint64_t)desc.weight_base) << 32) | (uint64_t)desc.in_base;
-            litexnn_mock_tile_state_reset(&core->tile_state, true);
+            litenpu_mock_tile_state_reset(&core->tile_state, true);
             core->perf_cycles += 1u;
-        } else if (opcode == (uint8_t)LITEXNN_DESC_OP_NOP_FENCE) {
+        } else if (opcode == (uint8_t)LITENPU_DESC_OP_NOP_FENCE) {
             core->perf_cycles += 1u;
-        } else if (opcode == (uint8_t)LITEXNN_DESC_OP_TILE) {
+        } else if (opcode == (uint8_t)LITENPU_DESC_OP_TILE) {
             uint32_t hw_err = 0u, cyc = 0u;
-            int rc = litexnn_mock_exec_tile_desc(
+            int rc = litenpu_mock_exec_tile_desc(
                 &core->tile_state, &core->caps, core_id, &desc,
                 mock_resolve_tile_ptr, ctx, &hw_err, &cyc);
             core->perf_cycles += cyc;
-            if (rc != LITEXNN_OK || hw_err != 0u) {
-                mock_latch_cmdq_error(core, (hw_err != 0u) ? hw_err : LITEXNN_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
+            if (rc != LITENPU_OK || hw_err != 0u) {
+                mock_latch_cmdq_error(core, (hw_err != 0u) ? hw_err : LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
                 break;
             }
-            core->status = (core->status & ~LITEXNN_STATUS_ERR_MASK) | LITEXNN_STATUS_DONE;
+            core->status = (core->status & ~LITENPU_STATUS_ERR_MASK) | LITENPU_STATUS_DONE;
         } else {
-            mock_latch_cmdq_error(core, LITEXNN_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
+            mock_latch_cmdq_error(core, LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
             break;
         }
 
         core->cmdq_rptr += 1u;
-        if ((desc.addr_space_cfg & LITEXNN_W15_IRQ_FENCE) != 0u) {
+        if ((desc.addr_space_cfg & LITENPU_W15_IRQ_FENCE) != 0u) {
             core->cmdq_completed_seq += 1u;
-            core->irq_status         |= LITEXNN_IRQ_FENCE_DONE;
+            core->irq_status         |= LITENPU_IRQ_FENCE_DONE;
         }
     }
 
@@ -519,24 +519,24 @@ static void mock_close(void *bctx);
 
 static int mock_open(const char *uri, const void *backend_cfg, void **bctx_out)
 {
-    litexnn_mock_cfg_t cfg;
+    litenpu_mock_cfg_t cfg;
     mock_ctx_t *ctx;
     uint32_t c;
     int rc;
 
     if (bctx_out == NULL) {
-        return LITEXNN_ERR_NULL_PTR;
+        return LITENPU_ERR_NULL_PTR;
     }
     *bctx_out = NULL;
 
-    rc = mock_parse_config(uri, (const litexnn_mock_cfg_t *)backend_cfg, &cfg);
-    if (rc != LITEXNN_OK) {
+    rc = mock_parse_config(uri, (const litenpu_mock_cfg_t *)backend_cfg, &cfg);
+    if (rc != LITENPU_OK) {
         return rc;
     }
 
     ctx = (mock_ctx_t *)calloc(1u, sizeof(*ctx));
     if (ctx == NULL) {
-        return LITEXNN_ERR_NO_MEM;
+        return LITENPU_ERR_NO_MEM;
     }
 
 #if !defined(__riscv)
@@ -544,7 +544,7 @@ static int mock_open(const char *uri, const void *backend_cfg, void **bctx_out)
         pthread_condattr_t cattr;
         if (pthread_mutex_init(&ctx->mtx, NULL) != 0) {
             free(ctx);
-            return LITEXNN_ERR_BACKEND;
+            return LITENPU_ERR_BACKEND;
         }
         (void)pthread_condattr_init(&cattr);
         (void)pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
@@ -552,12 +552,12 @@ static int mock_open(const char *uri, const void *backend_cfg, void **bctx_out)
             (void)pthread_condattr_destroy(&cattr);
             (void)pthread_mutex_destroy(&ctx->mtx);
             free(ctx);
-            return LITEXNN_ERR_BACKEND;
+            return LITENPU_ERR_BACKEND;
         }
         (void)pthread_condattr_destroy(&cattr);
     }
 #else
-    litexnn_drv_spin_init(&ctx->spin);
+    litenpu_drv_spin_init(&ctx->spin);
 #endif
 
     ctx->num_cores           = cfg.num_cores;
@@ -569,7 +569,7 @@ static int mock_open(const char *uri, const void *backend_cfg, void **bctx_out)
     for (c = 0u; c < cfg.num_cores; ++c) {
         mock_core_t *core = &ctx->cores[c];
         core->caps.core_id             = c;
-        core->caps.abi_version         = (uint8_t)LITEXNN_ABI_VERSION;
+        core->caps.abi_version         = (uint8_t)LITENPU_ABI_VERSION;
         core->caps.simd_k              = cfg.simd_k;
         core->caps.lanes_n             = cfg.lanes_n;
         core->caps.dma_bytes           = cfg.dma_bytes;
@@ -587,21 +587,21 @@ static int mock_open(const char *uri, const void *backend_cfg, void **bctx_out)
         core->caps.onchip_bytes        = (uint64_t)cfg.onchip_kb * 1024ULL;
         core->caps.vram_bytes          = cfg.vram_bytes;
         core->caps.dma_phys_offset     = cfg.dma_phys_offset;
-        core->dma_timeout_cycles       = LITEXNN_DMA_TIMEOUT_DEFAULT;
-        core->cmdq_ring_order          = LITEXNN_CMDQ_DEFAULT_RING_ORDER;
-        litexnn_mock_tile_state_reset(&core->tile_state, false);
+        core->dma_timeout_cycles       = LITENPU_DMA_TIMEOUT_DEFAULT;
+        core->cmdq_ring_order          = LITENPU_CMDQ_DEFAULT_RING_ORDER;
+        litenpu_mock_tile_state_reset(&core->tile_state, false);
 
         if (cfg.onchip_kb > 0u) {
             core->onchip_buf = (uint8_t *)calloc(1u, (size_t)core->caps.onchip_bytes);
             if (core->onchip_buf == NULL) {
                 mock_close(ctx);
-                return LITEXNN_ERR_NO_MEM;
+                return LITENPU_ERR_NO_MEM;
             }
         }
     }
 
     *bctx_out = ctx;
-    return LITEXNN_OK;
+    return LITENPU_OK;
 }
 
 static void mock_close(void *bctx)
@@ -639,20 +639,20 @@ static uint32_t mock_get_num_cores(void *bctx)
     return (ctx != NULL) ? ctx->num_cores : 0u;
 }
 
-static int mock_get_core_topology(void *bctx, uint32_t core_id, litexnn_core_caps_t *out)
+static int mock_get_core_topology(void *bctx, uint32_t core_id, litenpu_core_caps_t *out)
 {
     mock_ctx_t *ctx = (mock_ctx_t *)bctx;
     const mock_core_t *core;
     if (ctx == NULL || out == NULL) {
-        return LITEXNN_ERR_NULL_PTR;
+        return LITENPU_ERR_NULL_PTR;
     }
     mock_lock(ctx);
     if (core_id >= ctx->num_cores) {
         mock_unlock(ctx);
-        return LITEXNN_ERR_BOUNDS;
+        return LITENPU_ERR_BOUNDS;
     }
     core = &ctx->cores[core_id];
-    litexnn_decode_core_caps_csrs(
+    litenpu_decode_core_caps_csrs(
         core_id,
         mock_synth_caps0(&core->caps),
         mock_synth_caps1(&core->caps),
@@ -665,7 +665,7 @@ static int mock_get_core_topology(void *bctx, uint32_t core_id, litexnn_core_cap
         core->caps.dma_phys_offset,
         out);
     mock_unlock(ctx);
-    return LITEXNN_OK;
+    return LITENPU_OK;
 }
 
 static uint32_t mock_reg_read32(void *bctx, uint32_t core_id, uint32_t reg_offset)
@@ -682,50 +682,50 @@ static uint32_t mock_reg_read32(void *bctx, uint32_t core_id, uint32_t reg_offse
     }
     core = &ctx->cores[core_id];
 
-    if (reg_offset >= LITEXNN_REG_BASE_REG0_LO && reg_offset <= LITEXNN_REG_BASE_REG7_HI && ((reg_offset & 3u) == 0u)) {
-        uint32_t idx = (reg_offset - LITEXNN_REG_BASE_REG0_LO) >> 3;
+    if (reg_offset >= LITENPU_REG_BASE_REG0_LO && reg_offset <= LITENPU_REG_BASE_REG7_HI && ((reg_offset & 3u) == 0u)) {
+        uint32_t idx = (reg_offset - LITENPU_REG_BASE_REG0_LO) >> 3;
         val = ((reg_offset & 4u) != 0u) ? (uint32_t)(core->base_regs[idx] >> 32)
                                         : (uint32_t)(core->base_regs[idx] & 0xFFFFFFFFULL);
     } else {
         switch (reg_offset) {
-            case LITEXNN_REG_CAPS0:              val = mock_synth_caps0(&core->caps); break;
-            case LITEXNN_REG_CAPS1:              val = mock_synth_caps1(&core->caps); break;
-            case LITEXNN_REG_DTYPE_MASK:         val = core->caps.dtype_mask; break;
-            case LITEXNN_REG_STATUS:             val = core->status; break;
-            case LITEXNN_REG_FLAGS:              val = core->single_desc.flags; break;
-            case LITEXNN_REG_IN_BASE:            val = core->single_desc.in_base; break;
-            case LITEXNN_REG_WEIGHT_BASE:        val = core->single_desc.weight_base; break;
-            case LITEXNN_REG_EPI_BASE:           val = core->single_desc.epi_base; break;
-            case LITEXNN_REG_OUT_BASE:           val = core->single_desc.out_base; break;
-            case LITEXNN_REG_IN_ROW_STRIDE:      val = core->single_desc.in_row_stride; break;
-            case LITEXNN_REG_OUT_ROW_STRIDE:     val = core->single_desc.out_row_stride; break;
-            case LITEXNN_REG_K_LEN:              val = core->single_desc.k_len; break;
-            case LITEXNN_REG_QUANT_CFG:          val = core->single_desc.quant_cfg; break;
-            case LITEXNN_REG_PERF_CYCLES:        val = core->perf_cycles; break;
-            case LITEXNN_REG_PERF_STALL_CYCLES:  val = core->perf_stall_cycles; break;
-            case LITEXNN_REG_FEATURE_MASK:       val = core->caps.feature_mask; break;
-            case LITEXNN_REG_IN2_BASE:           val = core->single_desc.in2_base; break;
-            case LITEXNN_REG_IN2_STRIDE:         val = core->single_desc.in2_stride; break;
-            case LITEXNN_REG_SPATIAL_CFG:        val = core->single_desc.spatial_cfg; break;
-            case LITEXNN_REG_WINDOW_CFG:         val = core->single_desc.window_cfg; break;
-            case LITEXNN_REG_PAD_ZP_CFG:         val = core->single_desc.pad_zp_cfg; break;
-            case LITEXNN_REG_TILE_COORD:         val = core->single_desc.tile_coord; break;
-            case LITEXNN_REG_ADDR_SPACE_CFG:     val = core->single_desc.addr_space_cfg; break;
-            case LITEXNN_REG_DMA_TIMEOUT_CYCLES: val = core->dma_timeout_cycles; break;
-            case LITEXNN_REG_IRQ_STATUS:         val = core->irq_status; break;
-            case LITEXNN_REG_IRQ_ENABLE:         val = core->irq_enable; break;
-            case LITEXNN_REG_TOPOLOGY_INFO:      val = mock_synth_topology(&core->caps); break;
-            case LITEXNN_REG_VRAM_BYTES_LO:      val = (uint32_t)(core->caps.vram_bytes & 0xFFFFFFFFULL); break;
-            case LITEXNN_REG_VRAM_BYTES_HI:      val = (uint32_t)(core->caps.vram_bytes >> 32); break;
-            case LITEXNN_REG_CMDQ_STATUS:        val = mock_synth_cmdq_status(core); break;
-            case LITEXNN_REG_CMDQ_RING_BASE_LO:  val = (uint32_t)(core->cmdq_ring_base & 0xFFFFFFFFULL); break;
-            case LITEXNN_REG_CMDQ_RING_BASE_HI:  val = (uint32_t)(core->cmdq_ring_base >> 32); break;
-            case LITEXNN_REG_CMDQ_RING_ORDER:    val = core->cmdq_ring_order; break;
-            case LITEXNN_REG_CMDQ_WPTR:          val = core->cmdq_wptr; break;
-            case LITEXNN_REG_CMDQ_RPTR:          val = core->cmdq_rptr; break;
-            case LITEXNN_REG_CMDQ_COMPLETED_SEQ: val = core->cmdq_completed_seq; break;
-            case LITEXNN_REG_CMDQ_ERR_IDX:       val = core->cmdq_err_idx; break;
-            case LITEXNN_MOCK_REG_FAULT_INJECT:  val = core->fault_armed ? core->fault_err_mask : 0u; break;
+            case LITENPU_REG_CAPS0:              val = mock_synth_caps0(&core->caps); break;
+            case LITENPU_REG_CAPS1:              val = mock_synth_caps1(&core->caps); break;
+            case LITENPU_REG_DTYPE_MASK:         val = core->caps.dtype_mask; break;
+            case LITENPU_REG_STATUS:             val = core->status; break;
+            case LITENPU_REG_FLAGS:              val = core->single_desc.flags; break;
+            case LITENPU_REG_IN_BASE:            val = core->single_desc.in_base; break;
+            case LITENPU_REG_WEIGHT_BASE:        val = core->single_desc.weight_base; break;
+            case LITENPU_REG_EPI_BASE:           val = core->single_desc.epi_base; break;
+            case LITENPU_REG_OUT_BASE:           val = core->single_desc.out_base; break;
+            case LITENPU_REG_IN_ROW_STRIDE:      val = core->single_desc.in_row_stride; break;
+            case LITENPU_REG_OUT_ROW_STRIDE:     val = core->single_desc.out_row_stride; break;
+            case LITENPU_REG_K_LEN:              val = core->single_desc.k_len; break;
+            case LITENPU_REG_QUANT_CFG:          val = core->single_desc.quant_cfg; break;
+            case LITENPU_REG_PERF_CYCLES:        val = core->perf_cycles; break;
+            case LITENPU_REG_PERF_STALL_CYCLES:  val = core->perf_stall_cycles; break;
+            case LITENPU_REG_FEATURE_MASK:       val = core->caps.feature_mask; break;
+            case LITENPU_REG_IN2_BASE:           val = core->single_desc.in2_base; break;
+            case LITENPU_REG_IN2_STRIDE:         val = core->single_desc.in2_stride; break;
+            case LITENPU_REG_SPATIAL_CFG:        val = core->single_desc.spatial_cfg; break;
+            case LITENPU_REG_WINDOW_CFG:         val = core->single_desc.window_cfg; break;
+            case LITENPU_REG_PAD_ZP_CFG:         val = core->single_desc.pad_zp_cfg; break;
+            case LITENPU_REG_TILE_COORD:         val = core->single_desc.tile_coord; break;
+            case LITENPU_REG_ADDR_SPACE_CFG:     val = core->single_desc.addr_space_cfg; break;
+            case LITENPU_REG_DMA_TIMEOUT_CYCLES: val = core->dma_timeout_cycles; break;
+            case LITENPU_REG_IRQ_STATUS:         val = core->irq_status; break;
+            case LITENPU_REG_IRQ_ENABLE:         val = core->irq_enable; break;
+            case LITENPU_REG_TOPOLOGY_INFO:      val = mock_synth_topology(&core->caps); break;
+            case LITENPU_REG_VRAM_BYTES_LO:      val = (uint32_t)(core->caps.vram_bytes & 0xFFFFFFFFULL); break;
+            case LITENPU_REG_VRAM_BYTES_HI:      val = (uint32_t)(core->caps.vram_bytes >> 32); break;
+            case LITENPU_REG_CMDQ_STATUS:        val = mock_synth_cmdq_status(core); break;
+            case LITENPU_REG_CMDQ_RING_BASE_LO:  val = (uint32_t)(core->cmdq_ring_base & 0xFFFFFFFFULL); break;
+            case LITENPU_REG_CMDQ_RING_BASE_HI:  val = (uint32_t)(core->cmdq_ring_base >> 32); break;
+            case LITENPU_REG_CMDQ_RING_ORDER:    val = core->cmdq_ring_order; break;
+            case LITENPU_REG_CMDQ_WPTR:          val = core->cmdq_wptr; break;
+            case LITENPU_REG_CMDQ_RPTR:          val = core->cmdq_rptr; break;
+            case LITENPU_REG_CMDQ_COMPLETED_SEQ: val = core->cmdq_completed_seq; break;
+            case LITENPU_REG_CMDQ_ERR_IDX:       val = core->cmdq_err_idx; break;
+            case LITENPU_MOCK_REG_FAULT_INJECT:  val = core->fault_armed ? core->fault_err_mask : 0u; break;
             default:                             val = 0u; break;
         }
     }
@@ -746,21 +746,21 @@ static void mock_reg_write32(void *bctx, uint32_t core_id, uint32_t reg_offset, 
     }
     core = &ctx->cores[core_id];
 
-    if (reg_offset >= LITEXNN_REG_BASE_REG0_LO && reg_offset <= LITEXNN_REG_BASE_REG7_HI && ((reg_offset & 3u) == 0u)) {
-        uint32_t idx = (reg_offset - LITEXNN_REG_BASE_REG0_LO) >> 3;
+    if (reg_offset >= LITENPU_REG_BASE_REG0_LO && reg_offset <= LITENPU_REG_BASE_REG7_HI && ((reg_offset & 3u) == 0u)) {
+        uint32_t idx = (reg_offset - LITENPU_REG_BASE_REG0_LO) >> 3;
         if ((reg_offset & 4u) != 0u) {
             core->base_regs[idx] = (core->base_regs[idx] & 0xFFFFFFFFULL) | (((uint64_t)val) << 32);
         } else {
             core->base_regs[idx] = (core->base_regs[idx] & 0xFFFFFFFF00000000ULL) | (uint64_t)val;
         }
-        litexnn_mock_tile_state_reset(&core->tile_state, true);
+        litenpu_mock_tile_state_reset(&core->tile_state, true);
         mock_unlock(ctx);
         return;
     }
 
     switch (reg_offset) {
-        case LITEXNN_REG_CTRL:
-            if ((val & LITEXNN_CTRL_SOFT_RESET) != 0u) {
+        case LITENPU_REG_CTRL:
+            if ((val & LITENPU_CTRL_SOFT_RESET) != 0u) {
                 core->status             = 0u;
                 core->perf_cycles        = 0u;
                 core->perf_stall_cycles  = 0u;
@@ -771,8 +771,8 @@ static void mock_reg_write32(void *bctx, uint32_t core_id, uint32_t reg_offset, 
                 core->cmdq_err_idx       = 0u;
                 core->cmdq_err_mask      = 0u;
                 core->cmdq_halted        = false;
-                litexnn_mock_tile_state_reset(&core->tile_state, false);
-            } else if ((val & LITEXNN_CTRL_START) != 0u) {
+                litenpu_mock_tile_state_reset(&core->tile_state, false);
+            } else if ((val & LITENPU_CTRL_START) != 0u) {
                 uint32_t hw_err = 0u, cyc = 0u;
                 if (core->fault_armed && core->fault_countdown == 0u) {
                     hw_err = core->fault_err_mask;
@@ -780,69 +780,69 @@ static void mock_reg_write32(void *bctx, uint32_t core_id, uint32_t reg_offset, 
                     core->fault_err_mask = 0u;
                 } else {
                     if (core->fault_armed) core->fault_countdown -= 1u;
-                    (void)litexnn_mock_exec_tile_desc(
+                    (void)litenpu_mock_exec_tile_desc(
                         &core->tile_state, &core->caps, core_id, &core->single_desc,
                         mock_resolve_tile_ptr, ctx, &hw_err, &cyc);
                 }
                 core->perf_cycles += cyc;
                 if (hw_err != 0u) {
-                    core->status      = hw_err & LITEXNN_STATUS_ERR_MASK;
-                    core->irq_status |= LITEXNN_IRQ_ERR_HALT;
+                    core->status      = hw_err & LITENPU_STATUS_ERR_MASK;
+                    core->irq_status |= LITENPU_IRQ_ERR_HALT;
                 } else {
-                    core->status = LITEXNN_STATUS_DONE;
-                    if ((core->single_desc.addr_space_cfg & LITEXNN_W15_IRQ_FENCE) != 0u) {
-                        core->irq_status |= LITEXNN_IRQ_FENCE_DONE;
+                    core->status = LITENPU_STATUS_DONE;
+                    if ((core->single_desc.addr_space_cfg & LITENPU_W15_IRQ_FENCE) != 0u) {
+                        core->irq_status |= LITENPU_IRQ_FENCE_DONE;
                     }
                 }
                 if ((core->irq_status & core->irq_enable) != 0u) mock_wake_irqs(ctx);
             }
             break;
-        case LITEXNN_REG_FLAGS:              core->single_desc.flags          = val; break;
-        case LITEXNN_REG_IN_BASE:            core->single_desc.in_base        = val; break;
-        case LITEXNN_REG_WEIGHT_BASE:        core->single_desc.weight_base    = val; break;
-        case LITEXNN_REG_EPI_BASE:           core->single_desc.epi_base       = val; break;
-        case LITEXNN_REG_OUT_BASE:           core->single_desc.out_base       = val; break;
-        case LITEXNN_REG_IN_ROW_STRIDE:      core->single_desc.in_row_stride  = val; break;
-        case LITEXNN_REG_OUT_ROW_STRIDE:     core->single_desc.out_row_stride = val; break;
-        case LITEXNN_REG_K_LEN:              core->single_desc.k_len          = val; break;
-        case LITEXNN_REG_QUANT_CFG:          core->single_desc.quant_cfg      = val; break;
-        case LITEXNN_REG_IN2_BASE:           core->single_desc.in2_base       = val; break;
-        case LITEXNN_REG_IN2_STRIDE:         core->single_desc.in2_stride     = val; break;
-        case LITEXNN_REG_SPATIAL_CFG:        core->single_desc.spatial_cfg    = val; break;
-        case LITEXNN_REG_WINDOW_CFG:         core->single_desc.window_cfg     = val; break;
-        case LITEXNN_REG_PAD_ZP_CFG:         core->single_desc.pad_zp_cfg     = val; break;
-        case LITEXNN_REG_TILE_COORD:         core->single_desc.tile_coord     = val; break;
-        case LITEXNN_REG_ADDR_SPACE_CFG:     core->single_desc.addr_space_cfg = val; break;
-        case LITEXNN_REG_DMA_TIMEOUT_CYCLES: core->dma_timeout_cycles         = val; break;
-        case LITEXNN_REG_IRQ_STATUS:         core->irq_status                &= ~val; break;
-        case LITEXNN_REG_IRQ_ENABLE:
-            core->irq_enable = val & LITEXNN_IRQ_ALL_MASK;
+        case LITENPU_REG_FLAGS:              core->single_desc.flags          = val; break;
+        case LITENPU_REG_IN_BASE:            core->single_desc.in_base        = val; break;
+        case LITENPU_REG_WEIGHT_BASE:        core->single_desc.weight_base    = val; break;
+        case LITENPU_REG_EPI_BASE:           core->single_desc.epi_base       = val; break;
+        case LITENPU_REG_OUT_BASE:           core->single_desc.out_base       = val; break;
+        case LITENPU_REG_IN_ROW_STRIDE:      core->single_desc.in_row_stride  = val; break;
+        case LITENPU_REG_OUT_ROW_STRIDE:     core->single_desc.out_row_stride = val; break;
+        case LITENPU_REG_K_LEN:              core->single_desc.k_len          = val; break;
+        case LITENPU_REG_QUANT_CFG:          core->single_desc.quant_cfg      = val; break;
+        case LITENPU_REG_IN2_BASE:           core->single_desc.in2_base       = val; break;
+        case LITENPU_REG_IN2_STRIDE:         core->single_desc.in2_stride     = val; break;
+        case LITENPU_REG_SPATIAL_CFG:        core->single_desc.spatial_cfg    = val; break;
+        case LITENPU_REG_WINDOW_CFG:         core->single_desc.window_cfg     = val; break;
+        case LITENPU_REG_PAD_ZP_CFG:         core->single_desc.pad_zp_cfg     = val; break;
+        case LITENPU_REG_TILE_COORD:         core->single_desc.tile_coord     = val; break;
+        case LITENPU_REG_ADDR_SPACE_CFG:     core->single_desc.addr_space_cfg = val; break;
+        case LITENPU_REG_DMA_TIMEOUT_CYCLES: core->dma_timeout_cycles         = val; break;
+        case LITENPU_REG_IRQ_STATUS:         core->irq_status                &= ~val; break;
+        case LITENPU_REG_IRQ_ENABLE:
+            core->irq_enable = val & LITENPU_IRQ_ALL_MASK;
             if ((core->irq_status & core->irq_enable) != 0u) mock_wake_irqs(ctx);
             break;
-        case LITEXNN_REG_CMDQ_CTRL:
+        case LITENPU_REG_CMDQ_CTRL:
             if (val != 0u) {
                 core->cmdq_wptr     = 0u;
                 core->cmdq_rptr     = 0u;
                 core->cmdq_err_mask = 0u;
                 core->cmdq_halted   = false;
-                core->status       &= ~LITEXNN_STATUS_ERR_MASK;
-                litexnn_mock_tile_state_reset(&core->tile_state, true);
+                core->status       &= ~LITENPU_STATUS_ERR_MASK;
+                litenpu_mock_tile_state_reset(&core->tile_state, true);
             }
             break;
-        case LITEXNN_REG_CMDQ_RING_BASE_LO:
+        case LITENPU_REG_CMDQ_RING_BASE_LO:
             core->cmdq_ring_base = (core->cmdq_ring_base & 0xFFFFFFFF00000000ULL) | (uint64_t)val;
             break;
-        case LITEXNN_REG_CMDQ_RING_BASE_HI:
+        case LITENPU_REG_CMDQ_RING_BASE_HI:
             core->cmdq_ring_base = (core->cmdq_ring_base & 0xFFFFFFFFULL) | (((uint64_t)val) << 32);
             break;
-        case LITEXNN_REG_CMDQ_RING_ORDER:
+        case LITENPU_REG_CMDQ_RING_ORDER:
             core->cmdq_ring_order = val;
             break;
-        case LITEXNN_REG_CMDQ_WPTR:
+        case LITENPU_REG_CMDQ_WPTR:
             core->cmdq_wptr = val;
             mock_step_cmdq(ctx, core_id);
             break;
-        case LITEXNN_MOCK_REG_FAULT_INJECT:
+        case LITENPU_MOCK_REG_FAULT_INJECT:
             core->fault_armed     = (val != 0u);
             core->fault_err_mask  = val;
             core->fault_countdown = 0u;
@@ -858,11 +858,11 @@ static uint8_t *mock_alloc_aligned_zero(uint64_t size, uint64_t align)
     void *ptr = NULL;
     size_t sz = (size_t)size;
 #if !defined(__riscv)
-    size_t al = (align > (uint64_t)LITEXNN_ALIGN_BYTES) ? (size_t)align : (size_t)LITEXNN_ALIGN_BYTES;
+    size_t al = (align > (uint64_t)LITENPU_ALIGN_BYTES) ? (size_t)align : (size_t)LITENPU_ALIGN_BYTES;
     if (posix_memalign(&ptr, al, sz) != 0) {
         return NULL;
     }
-    litexnn_drv_memzero(ptr, sz);
+    litenpu_drv_memzero(ptr, sz);
 #else
     (void)align;
     ptr = calloc(1u, sz);
@@ -874,30 +874,30 @@ static int mock_mem_alloc64(
     void               *bctx,
     uint64_t            size,
     uint64_t            align,
-    litexnn_dev_addr_t *dev_addr_out,
+    litenpu_dev_addr_t *dev_addr_out,
     void              **host_ptr_out)
 {
     mock_ctx_t *ctx = (mock_ctx_t *)bctx;
-    uint64_t eff_align = (align == 0ULL) ? (uint64_t)LITEXNN_ALIGN_BYTES : align;
+    uint64_t eff_align = (align == 0ULL) ? (uint64_t)LITENPU_ALIGN_BYTES : align;
     uint64_t vram_end, cand;
     size_t slot_idx, i;
     uint8_t *dev_buf = NULL, *host_buf = NULL;
     bool moved;
 
     if (ctx == NULL || dev_addr_out == NULL || host_ptr_out == NULL) {
-        return LITEXNN_ERR_NULL_PTR;
+        return LITENPU_ERR_NULL_PTR;
     }
-    *dev_addr_out = LITEXNN_DEV_ADDR_INVALID;
+    *dev_addr_out = LITENPU_DEV_ADDR_INVALID;
     *host_ptr_out = NULL;
 
     if (size == 0ULL || size > (uint64_t)(~(size_t)0u)) {
-        return LITEXNN_ERR_INVALID_ARG;
+        return LITENPU_ERR_INVALID_ARG;
     }
     if ((eff_align & (eff_align - 1ULL)) != 0ULL) {
-        return LITEXNN_ERR_ALIGNMENT;
+        return LITENPU_ERR_ALIGNMENT;
     }
-    if (eff_align < (uint64_t)LITEXNN_ALIGN_BYTES) {
-        eff_align = (uint64_t)LITEXNN_ALIGN_BYTES;
+    if (eff_align < (uint64_t)LITENPU_ALIGN_BYTES) {
+        eff_align = (uint64_t)LITENPU_ALIGN_BYTES;
     }
 
     mock_lock(ctx);
@@ -905,7 +905,7 @@ static int mock_mem_alloc64(
     cand     = (ctx->dev_base_addr + (eff_align - 1ULL)) & ~(eff_align - 1ULL);
     if (cand < ctx->dev_base_addr) {
         mock_unlock(ctx);
-        return LITEXNN_ERR_NO_MEM;
+        return LITENPU_ERR_NO_MEM;
     }
 
     do {
@@ -917,7 +917,7 @@ static int mock_mem_alloc64(
                 uint64_t next = (s->dev_addr + s->size + (eff_align - 1ULL)) & ~(eff_align - 1ULL);
                 if (next <= cand) {
                     mock_unlock(ctx);
-                    return LITEXNN_ERR_NO_MEM;
+                    return LITENPU_ERR_NO_MEM;
                 }
                 cand  = next;
                 moved = true;
@@ -929,7 +929,7 @@ static int mock_mem_alloc64(
     if (cand + size < cand || (cand + size) > vram_end ||
         (ctx->phys_addr_bits < 64u && (cand + size) > (1ULL << ctx->phys_addr_bits))) {
         mock_unlock(ctx);
-        return LITEXNN_ERR_NO_MEM;
+        return LITENPU_ERR_NO_MEM;
     }
 
     slot_idx = ctx->slab_cap;
@@ -944,9 +944,9 @@ static int mock_mem_alloc64(
         mock_slab_t *ns = (mock_slab_t *)realloc(ctx->slabs, new_cap * sizeof(*ns));
         if (ns == NULL) {
             mock_unlock(ctx);
-            return LITEXNN_ERR_NO_MEM;
+            return LITENPU_ERR_NO_MEM;
         }
-        litexnn_drv_memzero(&ns[ctx->slab_cap], (new_cap - ctx->slab_cap) * sizeof(*ns));
+        litenpu_drv_memzero(&ns[ctx->slab_cap], (new_cap - ctx->slab_cap) * sizeof(*ns));
         ctx->slabs    = ns;
         ctx->slab_cap = new_cap;
     }
@@ -954,14 +954,14 @@ static int mock_mem_alloc64(
     dev_buf = mock_alloc_aligned_zero(size, eff_align);
     if (dev_buf == NULL) {
         mock_unlock(ctx);
-        return LITEXNN_ERR_NO_MEM;
+        return LITENPU_ERR_NO_MEM;
     }
     if (ctx->mem_is_device_local != 0u) {
         host_buf = mock_alloc_aligned_zero(size, eff_align);
         if (host_buf == NULL) {
             free(dev_buf);
             mock_unlock(ctx);
-            return LITEXNN_ERR_NO_MEM;
+            return LITENPU_ERR_NO_MEM;
         }
     } else {
         host_buf = dev_buf;
@@ -976,10 +976,10 @@ static int mock_mem_alloc64(
     *dev_addr_out = cand;
     *host_ptr_out = host_buf;
     mock_unlock(ctx);
-    return LITEXNN_OK;
+    return LITENPU_OK;
 }
 
-static void mock_mem_free64(void *bctx, litexnn_dev_addr_t dev_addr, void *host_ptr, uint64_t size)
+static void mock_mem_free64(void *bctx, litenpu_dev_addr_t dev_addr, void *host_ptr, uint64_t size)
 {
     mock_ctx_t *ctx = (mock_ctx_t *)bctx;
     size_t i;
@@ -996,7 +996,7 @@ static void mock_mem_free64(void *bctx, litexnn_dev_addr_t dev_addr, void *host_
             if (!s->external_host || s->dev_buf != s->host_buf) {
                 free(s->dev_buf);
             }
-            litexnn_drv_memzero(s, sizeof(*s));
+            litenpu_drv_memzero(s, sizeof(*s));
             break;
         }
     }
@@ -1005,20 +1005,20 @@ static void mock_mem_free64(void *bctx, litexnn_dev_addr_t dev_addr, void *host_
 
 static mock_slab_t *mock_register_external_slab_locked(
     mock_ctx_t        *ctx,
-    litexnn_dev_addr_t dev_addr,
+    litenpu_dev_addr_t dev_addr,
     void              *host_ptr,
     uint64_t           size)
 {
     const uint64_t min_ring_bytes =
-        ((uint64_t)1ULL << LITEXNN_CMDQ_MIN_RING_ORDER) * (uint64_t)LITEXNN_HW_DESC_BYTES;
+        ((uint64_t)1ULL << LITENPU_CMDQ_MIN_RING_ORDER) * (uint64_t)LITENPU_HW_DESC_BYTES;
     size_t i, slot_idx;
     uint8_t *dev_buf;
 
     if (host_ptr == NULL || size < min_ring_bytes || size > (uint64_t)(~(size_t)0u)) {
         return NULL;
     }
-    if (((dev_addr & ((uint64_t)LITEXNN_ALIGN_BYTES - 1ULL)) != 0ULL) ||
-        ((size & ((uint64_t)LITEXNN_ALIGN_BYTES - 1ULL)) != 0ULL) ||
+    if (((dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) ||
+        ((size & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) ||
         (dev_addr + size < dev_addr)) {
         return NULL;
     }
@@ -1045,13 +1045,13 @@ static mock_slab_t *mock_register_external_slab_locked(
         if (ns == NULL) {
             return NULL;
         }
-        litexnn_drv_memzero(&ns[ctx->slab_cap], (new_cap - ctx->slab_cap) * sizeof(*ns));
+        litenpu_drv_memzero(&ns[ctx->slab_cap], (new_cap - ctx->slab_cap) * sizeof(*ns));
         ctx->slabs    = ns;
         ctx->slab_cap = new_cap;
     }
 
     if (ctx->mem_is_device_local != 0u) {
-        dev_buf = mock_alloc_aligned_zero(size, (uint64_t)LITEXNN_ALIGN_BYTES);
+        dev_buf = mock_alloc_aligned_zero(size, (uint64_t)LITENPU_ALIGN_BYTES);
         if (dev_buf == NULL) {
             return NULL;
         }
@@ -1070,7 +1070,7 @@ static mock_slab_t *mock_register_external_slab_locked(
 
 static int mock_mem_sync64(
     void              *bctx,
-    litexnn_dev_addr_t dev_addr,
+    litenpu_dev_addr_t dev_addr,
     void              *host_ptr,
     uint64_t           size,
     uint32_t           dir)
@@ -1080,32 +1080,32 @@ static int mock_mem_sync64(
     size_t off;
 
     if (ctx == NULL || (size > 0ULL && host_ptr == NULL)) {
-        return LITEXNN_ERR_NULL_PTR;
+        return LITENPU_ERR_NULL_PTR;
     }
     if (size == 0ULL) {
-        return LITEXNN_OK;
+        return LITENPU_OK;
     }
 
     mock_lock(ctx);
     s = mock_find_slab_range(ctx, dev_addr, size);
-    if (s == NULL && dir == LITEXNN_SYNC_TO_DEV) {
+    if (s == NULL && dir == LITENPU_SYNC_TO_DEV) {
         s = mock_register_external_slab_locked(ctx, dev_addr, host_ptr, size);
     }
     if (s == NULL) {
         mock_unlock(ctx);
-        return LITEXNN_ERR_BOUNDS;
+        return LITENPU_ERR_BOUNDS;
     }
     if (ctx->mem_is_device_local != 0u) {
         off = (size_t)(dev_addr - s->dev_addr);
-        if ((dir & LITEXNN_SYNC_TO_DEV) != 0u) {
-            litexnn_drv_memcpy(s->dev_buf + off, host_ptr, (size_t)size);
+        if ((dir & LITENPU_SYNC_TO_DEV) != 0u) {
+            litenpu_drv_memcpy(s->dev_buf + off, host_ptr, (size_t)size);
         }
-        if ((dir & LITEXNN_SYNC_FROM_DEV) != 0u) {
-            litexnn_drv_memcpy(host_ptr, s->dev_buf + off, (size_t)size);
+        if ((dir & LITENPU_SYNC_FROM_DEV) != 0u) {
+            litenpu_drv_memcpy(host_ptr, s->dev_buf + off, (size_t)size);
         }
     }
     mock_unlock(ctx);
-    return LITEXNN_OK;
+    return LITENPU_OK;
 }
 
 static uint32_t mock_scan_ready_irqs(const mock_ctx_t *ctx, uint32_t core_mask)
@@ -1126,7 +1126,7 @@ static int mock_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_ou
     uint32_t ready;
 
     if (ctx == NULL || ready_mask_out == NULL) {
-        return LITEXNN_ERR_NULL_PTR;
+        return LITENPU_ERR_NULL_PTR;
     }
 
     mock_lock(ctx);
@@ -1134,12 +1134,12 @@ static int mock_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_ou
     if (ready != 0u) {
         *ready_mask_out = ready;
         mock_unlock(ctx);
-        return LITEXNN_OK;
+        return LITENPU_OK;
     }
     if (timeout_ms == 0u || (core_mask & ((1u << ctx->num_cores) - 1u)) == 0u) {
         *ready_mask_out = 0u;
         mock_unlock(ctx);
-        return LITEXNN_ERR_HAL_TIMEOUT;
+        return LITENPU_ERR_HAL_TIMEOUT;
     }
 
 #if !defined(__riscv)
@@ -1163,7 +1163,7 @@ static int mock_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_ou
 
     *ready_mask_out = ready;
     mock_unlock(ctx);
-    return (ready != 0u) ? LITEXNN_OK : LITEXNN_ERR_HAL_TIMEOUT;
+    return (ready != 0u) ? LITENPU_OK : LITENPU_ERR_HAL_TIMEOUT;
 }
 
 static uint64_t mock_now_us(void *bctx)
@@ -1182,7 +1182,7 @@ static uint64_t mock_now_us(void *bctx)
 
 /* Public Mock Backend Ops & Fault-Injection Hooks ---------------------------------------------- */
 
-static const litexnn_backend_ops_t g_litexnn_mock_ops = {
+static const litenpu_backend_ops_t g_litenpu_mock_ops = {
     "mock",
     mock_open,
     mock_close,
@@ -1197,12 +1197,12 @@ static const litexnn_backend_ops_t g_litexnn_mock_ops = {
     mock_now_us
 };
 
-const litexnn_backend_ops_t *litexnn_backend_mock_ops(void)
+const litenpu_backend_ops_t *litenpu_backend_mock_ops(void)
 {
-    return &g_litexnn_mock_ops;
+    return &g_litenpu_mock_ops;
 }
 
-int litexnn_mock_bctx_inject_error(
+int litenpu_mock_bctx_inject_error(
     void    *bctx,
     uint32_t core_id,
     uint32_t err_status_mask,
@@ -1211,32 +1211,32 @@ int litexnn_mock_bctx_inject_error(
     mock_ctx_t *ctx = (mock_ctx_t *)bctx;
     mock_core_t *core;
     if (ctx == NULL) {
-        return LITEXNN_ERR_NULL_PTR;
+        return LITENPU_ERR_NULL_PTR;
     }
     mock_lock(ctx);
     if (core_id >= ctx->num_cores) {
         mock_unlock(ctx);
-        return LITEXNN_ERR_BOUNDS;
+        return LITENPU_ERR_BOUNDS;
     }
     core = &ctx->cores[core_id];
     core->fault_armed     = (err_status_mask != 0u);
     core->fault_err_mask  = err_status_mask;
     core->fault_countdown = trigger_after_descs;
     mock_unlock(ctx);
-    return LITEXNN_OK;
+    return LITENPU_OK;
 }
 
-int litexnn_mock_inject_error(
-    litexnn_device_t *dev,
+int litenpu_mock_inject_error(
+    litenpu_device_t *dev,
     uint32_t          core_id,
     uint32_t          err_status_mask,
     uint32_t          trigger_after_descs)
 {
     if (dev == NULL) {
-        return LITEXNN_ERR_NULL_PTR;
+        return LITENPU_ERR_NULL_PTR;
     }
-    if (dev->ops != &g_litexnn_mock_ops || dev->bctx == NULL) {
-        return LITEXNN_ERR_INVALID_ARG;
+    if (dev->ops != &g_litenpu_mock_ops || dev->bctx == NULL) {
+        return LITENPU_ERR_INVALID_ARG;
     }
-    return litexnn_mock_bctx_inject_error(dev->bctx, core_id, err_status_mask, trigger_after_descs);
+    return litenpu_mock_bctx_inject_error(dev->bctx, core_id, err_status_mask, trigger_after_descs);
 }

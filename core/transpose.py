@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Modular on-chip `[TM, TN]` byte transpose & dynamic RHS BMM packer (`FEAT_TRANSFORMER`)."""
@@ -11,8 +11,8 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect import stream
 
-from litexnn.common import HardwareConfig
-from litexnn.core.subengine import (
+from litenpu.common import HardwareConfig
+from litenpu.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
     make_dma_cmd_layout,

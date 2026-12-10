@@ -1,10 +1,10 @@
-# LiteXNN (`litexnn`)
+# LiteNPU (`litenpu`)
 
-**`LiteXNN`** is an open-source, single-maintainer-friendly FPGA neural network deployment library built on the **[LiteX](https://github.com/enjoy-digital/litex)** framework.
+**`LiteNPU`** is an open-source, single-maintainer-friendly FPGA neural network deployment library built on the **[LiteX](https://github.com/enjoy-digital/litex)** framework.
 
-It compiles quantized **ONNX** models into a dynamic execution schedule + packed weights package (`litexnn_pkg.bin`) executed by a **VexRiscv RV32 soft-core + Migen/LiteX Output-Stationary Tile Engine** with high-bandwidth burst DMA — **without re-synthesizing FPGA bitstreams when models change**.
+It compiles quantized **ONNX** models into a dynamic execution schedule + packed weights package (`litenpu_pkg.bin`) executed by a **VexRiscv RV32 soft-core + Migen/LiteX Output-Stationary Tile Engine** with high-bandwidth burst DMA — **without re-synthesizing FPGA bitstreams when models change**.
 
-- **Zero Bitstream Re-Synthesis per Model**: Swapping model architectures, layer dimensions, or trained weights only regenerates `litexnn_pkg.bin` (or a deployment bundle), never the FPGA gateware.
+- **Zero Bitstream Re-Synthesis per Model**: Swapping model architectures, layer dimensions, or trained weights only regenerates `litenpu_pkg.bin` (or a deployment bundle), never the FPGA gateware.
 - **Modular `HWFeature` Capability System (`--features`)**: Statically tailor hardware area vs. operator coverage from a single source of truth (`CORE_BASE`, `POINTWISE`, `SPATIAL2D`, `TRANSFORMER`, `LOWBIT` and presets **`CNN`** *(default)*, `SEQ_TF`, `VIT`, `FULL`) — exported automatically into `csr.csv` / `hw_manifest.json` and checked against `PackageHeader.required_features` at runtime.
 - **Broad Quantized ONNX Coverage**: Supports **`INT8` & `UINT8` QDQ / QAT** (symmetric & asymmetric zero-points) plus **`W4A8` (`INT4` / `UINT4` Per-Channel & Group-Quant `16/32/64/128` + ORT `MatMulNBits`)** with **2× hardware compute throughput (`128 MAC/cycle` = `25.6 GOPS` array rate @ `100 MHz`)** and `0.5×` weight footprint across CNNs, ResNet, MobileNet, U-Net, YOLOv8, BERT/LLaMA Transformers, and Hybrid ViTs.
 - **Clean Control / Dataflow Split**:
@@ -24,18 +24,18 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
                         [Quantized ONNX (.onnx)]
                                    │
                                    ▼  (python3 compiler/cli.py — optional standalone step)
-                           [litexnn_pkg.bin]
+                           [litenpu_pkg.bin]
                                    │
 ┌──────────────────────────────────┼───────────────────────────────────────────────┐
 │ Stage 0: Board SoC Target        │                                               │
-│   targets/<board>.py             │  Pure LiteX SoCCore + add_litexnn(soc)        │
+│   targets/<board>.py             │  Pure LiteX SoCCore + add_litenpu(soc)        │
 │          │                       │  Zero Python import coupling downstream!      │
 │          ▼ --output-dir          │  Sole contract: csr.csv + gateware + bios.bin │
 │   [LiteX SoC Build Dir]          │                                               │
 │          │                       │                                               │
 │ Stage 1: Hardware & FW Builder   │  python3 deploy/build_hw.py                   │
 │          ▼ --hw-dir              │  Builds/collects fpga.bit, bios.bin,          │
-│   [HW Artifact Dir]              │  litexnn_scheduler_fw.bin & hw_manifest.json  │
+│   [HW Artifact Dir]              │  litenpu_scheduler_fw.bin & hw_manifest.json  │
 │          │                       │                                               │
 │ Stage 2: Deployment Bundler      │  python3 deploy/bundle.py                     │
 │          ├───────────────────────┘  Packs FW + models + optional initial jobs    │
@@ -56,12 +56,12 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
 
 ### Stage Breakdown
 
-1. **Stage 0 — Board SoC Target (`targets/<board>.py`, e.g. `targets/xc7k70t_litexnn.py`)**:
-   - Standard LiteX `SoCCore` script calling `add_litexnn(soc, ...)`.
-   - Exports hardware tile geometry and capabilities (`LITEXNN_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, `NUM_ENGINES`, `DTYPE_MASK`, `main_ram` base/size) directly into `csr.csv` constants alongside `build_info.json`, `gateware/*.bit`, and `software/bios/bios.bin`.
+1. **Stage 0 — Board SoC Target (`targets/<board>.py`, e.g. `targets/xc7k70t_litenpu.py`)**:
+   - Standard LiteX `SoCCore` script calling `add_litenpu(soc, ...)`.
+   - Exports hardware tile geometry and capabilities (`LITENPU_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, `NUM_ENGINES`, `DTYPE_MASK`, `main_ram` base/size) directly into `csr.csv` constants alongside `build_info.json`, `gateware/*.bit`, and `software/bios/bios.bin`.
 2. **Stage 1 (File 1) — Universal Hardware & Scheduler Firmware Builder (`deploy/build_hw.py`)**:
    - Invokes any board target script via subprocess (`--target ...`) or consumes an existing `--soc-dir`.
-   - Compiles the model-agnostic persistent RV32 scheduler firmware (`software/firmware/` -> `litexnn_scheduler_fw.bin` & `.elf`) against the generated LiteX headers and collects `fpga.bit` (SRAM), `fpga.bin` (SPI, if generated), `bios.bin` (ROM BIOS), `csr.csv`, and a self-describing `hw_manifest.json`.
+   - Compiles the model-agnostic persistent RV32 scheduler firmware (`software/firmware/` -> `litenpu_scheduler_fw.bin` & `.elf`) against the generated LiteX headers and collects `fpga.bit` (SRAM), `fpga.bin` (SPI, if generated), `bios.bin` (ROM BIOS), `csr.csv`, and a self-describing `hw_manifest.json`.
 3. **Stage 2 (File 2) — Board-Ready Deployment Bundle Generator (`deploy/bundle.py`)**:
    - Combines `--hw-dir` (or explicit `--bitstream`, `--firmware`, `--bios`, `--csr-csv`) with one or more `--model <[name=]path.onnx|.pkg.bin>` and optional initial `--input <[model=]path.npy|.npz|.bin>` into a standalone deployment folder used identically for production boot and hardware benchmarking:
      - `fpga.bit`, `bios.bin`, `boot.bin` (`0x40000000` scheduler FW), `job_table.bin` (`0x40040000`), `payload.bin` (`0x40100000` contiguous models + optional I/O tensors), `models/<name>.pkg.bin` + `<name>_meta.json`, `bundle_manifest.json`, and `boot.json`.
@@ -70,22 +70,22 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
 4. **Host Transport & Live Debug Helper (`deploy/transport.py`)**:
    - Provides `load`, `status`, `read-mem`, `reboot`, and `commands` subcommands speaking LiteX BIOS `serialboot` (SFL) and the live framed `"LXSL"` UART protocol (`PING`, `QUERY_STATUS`, `ADD_JOB`, `REMOVE_JOB`, `READ_MEM`, `WRITE_MEM`, `REBOOT`).
 5. **Stage 3 (File 3) — Automated Hardware Verification & Benchmark Runner (`bench/run_hw_test.py`)**:
-   - Loads any pre-built `--bundle <dir>` (or auto-builds the default multi-model MNIST MLP + CNN benchmark bundle from `--hw-dir`), parses `[LITEXNN_SCHED_BOOT]`, `[HW_CAPS]`, and `[LITEXNN_SCHED_READY]` serial logs, checks **0-ULP byte-for-byte exactness** against `GoldenTileEmulator`, exercises live `LXSL` dynamic job submission and slot reclamation, and writes a performance table (`E2E ms`, `HW Tile ms`, `CPU Ovh%`, `Stall%`, `Padded GOPS`, `Logical GOPS`) + JSON report.
+   - Loads any pre-built `--bundle <dir>` (or auto-builds the default multi-model MNIST MLP + CNN benchmark bundle from `--hw-dir`), parses `[LITENPU_SCHED_BOOT]`, `[HW_CAPS]`, and `[LITENPU_SCHED_READY]` serial logs, checks **0-ULP byte-for-byte exactness** against `GoldenTileEmulator`, exercises live `LXSL` dynamic job submission and slot reclamation, and writes a performance table (`E2E ms`, `HW Tile ms`, `CPU Ovh%`, `Stall%`, `Padded GOPS`, `Logical GOPS`) + JSON report.
 
 ---
 
 ## 2. Repository Layout & Subsystems
 
-`LiteXNN` uses a clean, flat LiteX-style root package (`package_dir={"litexnn": "."}` — no redundant nested `litexnn/litexnn/` folder):
+`LiteNPU` uses a clean, flat LiteX-style root package (`package_dir={"litenpu": "."}` — no redundant nested `litenpu/litenpu/` folder):
 
 ```text
-litexNN/                                    # Package root (`import litexnn`)
+LiteNPU/                                    # Package root (`import litenpu`)
 ├── AGENTS.md                               # Agent & contributor engineering guide
 ├── README.md                               # Project documentation & usage guide
 ├── LICENSE                                 # BSD-2-Clause license
-├── env.sh                                  # Default environment variables & `litexnn_source_vivado` helper
+├── env.sh                                  # Default environment variables & `litenpu_source_vivado` helper
 ├── pyproject.toml                          # Setuptools build configuration
-├── setup.py                                # Flat package mapping (`package_dir={"litexnn": "."}`)
+├── setup.py                                # Flat package mapping (`package_dir={"litenpu": "."}`)
 ├── __init__.py                             # Top-level package exports
 ├── common.py                               # DType/OpType/ActType enums, 64B ABI structs, fixed-point math
 ├── compiler/                               # ONNX QDQ frontend -> IR -> tile lowering -> packer -> emulator
@@ -94,7 +94,7 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── onnx_frontend/                      # Modular operator-family ONNX extractors & IR evaluator
 │   ├── lowering.py                         # Tile blocking [TM, TN, TK], weight packing & `LayerDesc` builder
 │   ├── lowering_passes.py                  # Pre-lowering graph passes, HW predicates & static arena planner
-│   ├── packer.py                           # Binary `litexnn_pkg.bin` serializer + CRC32
+│   ├── packer.py                           # Binary `litenpu_pkg.bin` serializer + CRC32
 │   ├── emulator.py                         # Bit-exact `GoldenTileEmulator` reference
 │   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
 ├── core/                                   # Parameterizable Migen/LiteX compute datapath & sub-engines
@@ -117,11 +117,17 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── software/                               # Bare-metal C99 runtime & persistent RV32 firmware
 │   ├── include/                            # C99 runtime ABI, HAL & scheduler headers
 │   ├── src/                                # Graph executor, HW tile dispatchers, CPU fallback ops & HALs
-│   └── firmware/                           # Model-agnostic scheduler FW (`litexnn_scheduler_fw.bin`)
+│   └── firmware/                           # Model-agnostic scheduler FW (`litenpu_scheduler_fw.bin`)
+├── driver/                                 # Unified C driver & hardware backends
+├── demo/                                   # Multi-platform demos & `litenpu_demo_suite`
 ├── soc/                                    # LiteX SoC integration wrapper
-│   └── integration.py                      # `LiteXNNCore` CSRs, interrupts & `add_litexnn(soc)`
+│   └── integration.py                      # `LiteNPUCore` CSRs, interrupts & `add_litenpu(soc)`
 ├── targets/                                # Board-specific LiteX SoC targets (coupled ONLY via --output-dir)
-│   └── xc7k70t_litexnn.py                  # HyVision XC7K70T-FBG676-1 32-bit DDR2 NativePort target
+│   ├── xc7k70t_litenpu.py                  # HyVision XC7K70T-FBG676-1 32-bit DDR2 NativePort target
+│   ├── xc7k70t_litenpu_baremetal.py        # HyVision XC7K70T bare-metal CommandRing SoC target
+│   ├── xc7k70t_litenpu_pcie.py             # HyVision XC7K70T PCIe DMA/MMIO bridge target
+│   ├── xc7k70t_litenpu_riscv_linux.py      # HyVision XC7K70T Linux-capable RISC-V SoC target
+│   └── zynq_litenpu_axi.py                 # Zynq PS/PL AXI integration target
 ├── deploy/                                 # Hardware build, bundler & UART/JTAG transport scripts
 │   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`
 │   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`
@@ -131,6 +137,8 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── run_hw_test.py                      # [File 3] `python3 bench/run_hw_test.py`
 │   ├── analyze_bottlenecks.py              # Comprehensive silicon operator, W4A8, CommandRing A/B & roofline CLI
 │   ├── workloads.py                        # Parametric operator, W4A8 scaling & E2E ONNX benchmark builders
+│   ├── fixtures/
+│   │   └── mnist/                          # Self-contained MNIST trainer -> FP32 & INT8 QDQ ONNX + goldens
 │   ├── profiler/                           # `[SCHED]` log parser, linear K-tile fitter & Roofline analyzer
 │   ├── bottlenecks/                        # Operator microbenches, W4A8 scaling, CommandRing A/B & ablation suites
 │   ├── models/                             # Cached Level 1–3 real trained models & datasets (`build/bench_cache`)
@@ -138,8 +146,6 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── doc/                                    # Architecture & operator extensibility design / silicon reports
 │   ├── 20261206_operator-extensibility-impl.md
 │   └── 20261206_operator-extensibility-final-report.md
-├── examples/
-│   └── mnist_int8/                         # Self-contained MNIST trainer -> FP32 & INT8 QDQ ONNX + goldens
 └── test/                                   # Canonical unit tests & reusable 0-ULP verification harness (`test/README.md`)
     ├── README.md                           # `test/` vs `bench/` guide, file map & multi-tier CLI/API reference
     ├── verify_harness.py                   # Parameterized multi-tier 0-ULP CLI (`python3 test/verify_harness.py`)
@@ -149,45 +155,47 @@ litexNN/                                    # Package root (`import litexnn`)
 
 | Subsystem | Role |
 |-----------|------|
-| `litexnn.compiler` | Parses ONNX QDQ graphs, packs weights to `[ceil(N/TN), ceil(K/TK), TK/SIMD_K, TN, SIMD_K]`, plans static arenas, emits `litexnn_pkg.bin`, and runs `GoldenTileEmulator`. |
-| `litexnn.core` | Hardware tile engine (`Unpack -> SIMD MAC -> INT32 Accum -> 64-bit Requant/Act Epilogue`) with cycle and memory-stall telemetry CSRs. |
-| `litexnn.frontend` | 2D strided `TensorDMA` binding directly to `LiteDRAMNativePort` (`128-bit` @ 100 MHz on 32-bit DDR2) with write-FIFO drain synchronization. |
-| `litexnn.software` | Portable C99 runtime (compiles for both host `gcc` native testing and `riscv64-unknown-elf-gcc` bare-metal) + persistent `LXSL` job scheduler firmware. |
-| `litexnn.soc` | `LiteXNNCore` LiteX module & `add_litexnn(soc)` helper exporting hardware geometry CSRs (`csr.csv`). |
-| `litexnn.targets` | Pure LiteX board SoC definitions (`xc7k70t_litexnn.py`). |
-| `litexnn.deploy` | `deploy/build_hw.py`, `deploy/bundle.py`, and `deploy/transport.py` host deployment and live UART control scripts. |
-| `litexnn.bench` | `bench/run_hw_test.py` automated FPGA download, 0-ULP verification, live `LXSL` stress test, and GOPS profiler. |
+| `litenpu.compiler` | Parses ONNX QDQ graphs, packs weights to `[ceil(N/TN), ceil(K/TK), TK/SIMD_K, TN, SIMD_K]`, plans static arenas, emits `litenpu_pkg.bin`, and runs `GoldenTileEmulator`. |
+| `litenpu.core` | Hardware tile engine (`Unpack -> SIMD MAC -> INT32 Accum -> 64-bit Requant/Act Epilogue`) with cycle and memory-stall telemetry CSRs. |
+| `litenpu.frontend` | 2D strided `TensorDMA` binding directly to `LiteDRAMNativePort` (`128-bit` @ 100 MHz on 32-bit DDR2) with write-FIFO drain synchronization. |
+| `litenpu.software` | Portable C99 runtime (compiles for both host `gcc` native testing and `riscv64-unknown-elf-gcc` bare-metal) + persistent `LXSL` job scheduler firmware. |
+| `litenpu.driver` | Unified C driver, command builder, and hardware backends (`baremetal`, `pcie`, `zynq`, `riscv_linux`, `mock`). |
+| `litenpu.demo` | Multi-platform demo runners and shared `litenpu_demo_suite`. |
+| `litenpu.soc` | `LiteNPUCore` LiteX module & `add_litenpu(soc)` helper exporting hardware geometry CSRs (`csr.csv`). |
+| `litenpu.targets` | Pure LiteX board SoC definitions (`xc7k70t_litenpu*.py`, `zynq_litenpu_axi.py`). |
+| `litenpu.deploy` | `deploy/build_hw.py`, `deploy/bundle.py`, and `deploy/transport.py` host deployment and live UART control scripts. |
+| `litenpu.bench` | `bench/run_hw_test.py` automated FPGA download, 0-ULP verification, live `LXSL` stress test, and GOPS profiler. |
 | `test` / `test.harness` | Canonical `unittest` regression gate + reusable multi-scale, multi-distribution, multi-tier (`ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`) 0-ULP verification harness (see [`test/README.md`](./test/README.md)). |
 
 ---
 
 ## 3. Command-Line Scripts Reference
 
-All tools are invoked directly as standard Python scripts (`python3 <script>.py <arguments>` from the `litexNN/` root — no custom console wrapper commands required):
+All tools are invoked directly as standard Python scripts (`python3 <script>.py <arguments>` from the `LiteNPU/` root — no custom console wrapper commands required):
 
 | Script Invocation | Module | Purpose |
 |-------------------|--------|---------|
-| `python3 compiler/cli.py` | `litexnn.compiler.cli` | Compile a quantized `.onnx` model into `.pkg.bin` (auto-reads hardware capabilities via `--hw-dir <dir>` or explicit `--features <EXPR>`). |
-| `python3 deploy/build_hw.py` | `litexnn.deploy.build_hw` | **Stage 1**: Build/collect board gateware (`fpga.bit`, `--features {CNN,SEQ_TF,VIT,FULL,...}`), LiteX `bios.bin`, `litexnn_scheduler_fw.bin` (`--sched-debug {info,profile,silent}`), and `hw_manifest.json`. |
-| `python3 deploy/bundle.py` | `litexnn.deploy.bundle` | **Stage 2**: Pack hardware artifacts + `.onnx`/`.pkg.bin` models (+ optional initial inputs) into a bootable bundle (`boot.json`, `job_table.bin`, `payload.bin`). |
-| `python3 deploy/transport.py` | `litexnn.deploy.transport` | Upload bundles via BIOS `serialboot`, inspect live scheduler `status`, read/write DDR (`read-mem`), `reboot`, or print manual helper `commands`. |
-| `python3 bench/run_hw_test.py` | `litexnn.bench.run_hw_test` | **Stage 3**: Program FPGA, boot bundle, verify 0-ULP bit-exactness vs `GoldenTileEmulator`, test dynamic `LXSL` jobs, and record GOPS telemetry. |
-| `python3 bench/analyze_bottlenecks.py` | `litexnn.bench.analyze_bottlenecks` | Run multi-bitstream operator speedups, `W4A8` vs `W8A8` scaling, `CommandRing` ON vs OFF A/B comparison, and roofline profiling (`--suite {step10,models,cmd_ring_ab,legacy}`). |
-| `python3 bench/runners/cli.py` | `litexnn.bench.runners.cli` | Unified cross-backend (`emulator,c_sw,fpga`) Level 1–3 real model accuracy (Top-1 / IoU / Cosine vs FP32) + Roofline GOPS runner (see [`bench/README.md`](./bench/README.md)). |
+| `python3 compiler/cli.py` | `litenpu.compiler.cli` | Compile a quantized `.onnx` model into `.pkg.bin` (auto-reads hardware capabilities via `--hw-dir <dir>` or explicit `--features <EXPR>`). |
+| `python3 deploy/build_hw.py` | `litenpu.deploy.build_hw` | **Stage 1**: Build/collect board gateware (`fpga.bit`, `--features {CNN,SEQ_TF,VIT,FULL,...}`), LiteX `bios.bin`, `litenpu_scheduler_fw.bin` (`--sched-debug {info,profile,silent}`), and `hw_manifest.json`. |
+| `python3 deploy/bundle.py` | `litenpu.deploy.bundle` | **Stage 2**: Pack hardware artifacts + `.onnx`/`.pkg.bin` models (+ optional initial inputs) into a bootable bundle (`boot.json`, `job_table.bin`, `payload.bin`). |
+| `python3 deploy/transport.py` | `litenpu.deploy.transport` | Upload bundles via BIOS `serialboot`, inspect live scheduler `status`, read/write DDR (`read-mem`), `reboot`, or print manual helper `commands`. |
+| `python3 bench/run_hw_test.py` | `litenpu.bench.run_hw_test` | **Stage 3**: Program FPGA, boot bundle, verify 0-ULP bit-exactness vs `GoldenTileEmulator`, test dynamic `LXSL` jobs, and record GOPS telemetry. |
+| `python3 bench/analyze_bottlenecks.py` | `litenpu.bench.analyze_bottlenecks` | Run multi-bitstream operator speedups, `W4A8` vs `W8A8` scaling, `CommandRing` ON vs OFF A/B comparison, and roofline profiling (`--suite {step10,models,cmd_ring_ab,legacy}`). |
+| `python3 bench/runners/cli.py` | `litenpu.bench.runners.cli` | Unified cross-backend (`emulator,c_sw,fpga`) Level 1–3 real model accuracy (Top-1 / IoU / Cosine vs FP32) + Roofline GOPS runner (see [`bench/README.md`](./bench/README.md)). |
 | `python3 test/verify_harness.py` | `test.harness.cli` | Reusable parameterized 0-ULP verification harness across scales, odd dimensions, 6 distributions, `xsim`, and FPGA `--load` (see [`test/README.md`](./test/README.md)). |
 
 ---
 
 ## 4. DDR Memory Map (`MAIN_RAM` @ `0x40000000`)
 
-Both `deploy/bundle.py` and `litexnn_scheduler_fw.bin` share a deterministic, self-describing DDR layout (while `LiteDRAMNativePort` DMA addresses `dram_offset = cpu_phys_addr - 0x40000000` directly):
+Both `deploy/bundle.py` and `litenpu_scheduler_fw.bin` share a deterministic, self-describing DDR layout (while `LiteDRAMNativePort` DMA addresses `dram_offset = cpu_phys_addr - 0x40000000` directly):
 
 | CPU Physical Address | NativePort Offset | Artifact | Contents |
 |----------------------|-------------------|----------|----------|
-| `0x40000000` | `0x00000000` | `boot.bin` | Persistent RV32 `litexnn_scheduler_fw.bin` code, `.rodata`, `.bss`, stack |
+| `0x40000000` | `0x00000000` | `boot.bin` | Persistent RV32 `litenpu_scheduler_fw.bin` code, `.rodata`, `.bss`, stack |
 | `0x40040000` | `0x00040000` | `job_table.bin` | JobTable header (`LXJB`), pre-queued boot jobs (`boot_pending`), dynamic job slots |
 | `0x40080000` | `0x00080000` | *(runtime arena)* | Default 64B-aligned activation & `im2col` scratchpad arena (`512 KiB` default, auto-grown if needed) |
-| `0x40100000` | `0x00100000` | `payload.bin` | Contiguous 64B-aligned `litexnn_pkg.bin` model packages + pre-staged job input/output buffers |
+| `0x40100000` | `0x00100000` | `payload.bin` | Contiguous 64B-aligned `litenpu_pkg.bin` model packages + pre-staged job input/output buffers |
 
 > **Cache Coherency Note**: `LiteDRAMNativePort` bypasses VexRiscv `D-Cache` and LiteX Wishbone `L2 Cache`. The C99 runtime executes `flush_cpu_dcache()` + `flush_l2_cache()` strictly at CPU<->HW graph and fallback boundaries — never inside inner hardware tile loops.
 
@@ -201,7 +209,7 @@ Both `deploy/bundle.py` and `litexnn_scheduler_fw.bin` share a deterministic, se
 # 1. Load environment defaults (Conda Python 3.11 + LiteX + ONNX/ORT + Vivado paths)
 source env.sh
 # (Optional) Load Vivado 2026.1 into PATH when running FPGA synthesis/bitstream or xsim RTL tests
-litexnn_source_vivado
+litenpu_source_vivado
 
 # 2. Run the canonical offline unit test suite (ABI, compiler, Migen/xsim core RTL, DMA, C99 runtime, SoC, E2E matrix)
 python3 -m unittest discover -s test -v
@@ -221,8 +229,8 @@ You can run Stage 0 and Stage 1 as **two explicit steps** or as a **single wrapp
 
 #### Option 1: Explicit Two-Step Build (`targets/<board>.py` -> `python3 deploy/build_hw.py --soc-dir`)
 ```sh
-# Step A1: Elaborate & synthesize the HyVision XC7K70T LiteXNN SoC
-python3 targets/xc7k70t_litexnn.py \
+# Step A1: Elaborate & synthesize the HyVision XC7K70T LiteNPU SoC
+python3 targets/xc7k70t_litenpu.py \
   --ddram-width=32 \
   --sys-clk-freq=100e6 \
   --tile-m=16 --tile-n=16 --tile-k=16 \
@@ -239,7 +247,7 @@ python3 deploy/build_hw.py \
 #### Optional: One-Step Target + Firmware Build (`python3 deploy/build_hw.py --target`)
 ```sh
 python3 deploy/build_hw.py \
-  --target targets/xc7k70t_litexnn.py \
+  --target targets/xc7k70t_litenpu.py \
   --output-dir build/hw_xc7k70t \
   -- --ddram-width=32 --sys-clk-freq=100e6 --tile-m=16 --tile-n=16 --tile-k=16 --simd-k=8 --lanes-n=8
 ```
@@ -249,30 +257,30 @@ When iterating on BIOS or scheduler firmware without changing RTL parameters:
 ```sh
 # Elaborate SoC + compile BIOS & scheduler firmware without running Vivado synthesis:
 python3 deploy/build_hw.py \
-  --target targets/xc7k70t_litexnn.py \
+  --target targets/xc7k70t_litenpu.py \
   --no-compile-gateware \
   --output-dir build/hw_xc7k70t_sw \
   -- --ddram-width=32 --sys-clk-freq=100e6
 
 # Or rebuild scheduler firmware in-place while reusing an existing <output-dir>/soc/gateware/*.bit:
 python3 deploy/build_hw.py \
-  --target targets/xc7k70t_litexnn.py \
+  --target targets/xc7k70t_litenpu.py \
   --reuse-bitstream \
   --sched-debug info \
   --output-dir build/hw_xc7k70t
 ```
 
-#### Scheduler Debug & Bottleneck Profiling Modes (`--sched-debug` / `LITEXNN_SCHED_DEBUG`)
-`deploy/build_hw.py` controls the firmware's compile-time `LITEXNN_SCHED_DEBUG` macro via `--sched-debug {0,1,2,silent,info,profile}` (enabled at `LITEXNN_SCHED_DEBUG_INFO` by default):
-- **`LITEXNN_SCHED_DEBUG_INFO` (`--sched-debug info` / `1`, *default*)**: Prints lifecycle stage transitions (`ATTACH`/`INIT_TABLE`, `DISPATCH`, `MODEL_INIT`, `INFER`, `DONE`/`ERROR`, `IDLE`, `ENQUEUE`, `REMOVE`, `SET_TABLE`, `REBOOT`), completion progress (`done=X/Y`), fine-grained cycle breakdown (`e2e`, `hw`, `stall%`, `im2col%`, `cpu_op%`, `compact%`, `sync%`, `io`, `mmio`, `tiles`), and automatic bottleneck classification (`bound=HW_COMPUTE | DRAM_STALL | CPU_IM2COL | CPU_FALLBACK | CACHE_SYNC | CPU_COMPACT | CPU_DISPATCH`). UART TX is flushed prior to inference timing so cycle counters remain unperturbed.
-- **`LITEXNN_SCHED_DEBUG_PROFILE` (`--sched-debug profile` / `2`)**: Adds per-layer execution profiling (`shape`, logical vs. tile-padded `MxNxK` utilization `util%`, per-layer cycles, DMA stalls, `im2col`, compaction, and cache syncs) for pinpointing layer-level bottlenecks.
-- **`LITEXNN_SCHED_DEBUG_SILENT` (`--sched-debug silent` / `0`)**: Silent mode — compiles out all boot banners and `[SCHED]` console strings for minimal firmware size and pure binary `LXSL` operation.
+#### Scheduler Debug & Bottleneck Profiling Modes (`--sched-debug` / `LITENPU_SCHED_DEBUG`)
+`deploy/build_hw.py` controls the firmware's compile-time `LITENPU_SCHED_DEBUG` macro via `--sched-debug {0,1,2,silent,info,profile}` (enabled at `LITENPU_SCHED_DEBUG_INFO` by default):
+- **`LITENPU_SCHED_DEBUG_INFO` (`--sched-debug info` / `1`, *default*)**: Prints lifecycle stage transitions (`ATTACH`/`INIT_TABLE`, `DISPATCH`, `MODEL_INIT`, `INFER`, `DONE`/`ERROR`, `IDLE`, `ENQUEUE`, `REMOVE`, `SET_TABLE`, `REBOOT`), completion progress (`done=X/Y`), fine-grained cycle breakdown (`e2e`, `hw`, `stall%`, `im2col%`, `cpu_op%`, `compact%`, `sync%`, `io`, `mmio`, `tiles`), and automatic bottleneck classification (`bound=HW_COMPUTE | DRAM_STALL | CPU_IM2COL | CPU_FALLBACK | CACHE_SYNC | CPU_COMPACT | CPU_DISPATCH`). UART TX is flushed prior to inference timing so cycle counters remain unperturbed.
+- **`LITENPU_SCHED_DEBUG_PROFILE` (`--sched-debug profile` / `2`)**: Adds per-layer execution profiling (`shape`, logical vs. tile-padded `MxNxK` utilization `util%`, per-layer cycles, DMA stalls, `im2col`, compaction, and cache syncs) for pinpointing layer-level bottlenecks.
+- **`LITENPU_SCHED_DEBUG_SILENT` (`--sched-debug silent` / `0`)**: Silent mode — compiles out all boot banners and `[SCHED]` console strings for minimal firmware size and pure binary `LXSL` operation.
 
 ```sh
-# Rebuild scheduler firmware with per-layer bottleneck profiling (`LITEXNN_SCHED_DEBUG_PROFILE`):
+# Rebuild scheduler firmware with per-layer bottleneck profiling (`LITENPU_SCHED_DEBUG_PROFILE`):
 python3 deploy/build_hw.py --soc-dir build/soc_xc7k70t --sched-debug profile --output-dir build/hw_xc7k70t
 
-# Rebuild scheduler firmware in silent mode (`LITEXNN_SCHED_DEBUG_SILENT`):
+# Rebuild scheduler firmware in silent mode (`LITENPU_SCHED_DEBUG_SILENT`):
 python3 deploy/build_hw.py --soc-dir build/soc_xc7k70t --sched-debug silent  --output-dir build/hw_xc7k70t
 ```
 
@@ -294,8 +302,8 @@ Example UART console output (`info` + `profile` layer lines):
 #### Step B1: Generate INT8 QDQ ONNX Models (and Optional Standalone `.pkg.bin`)
 ```sh
 # Train/export reference FP32 + INT8 QDQ MNIST MLP & CNN models + golden vectors
-python3 examples/mnist_int8/train_export.py --arch mlp --output-dir build/mnist_mlp
-python3 examples/mnist_int8/train_export.py --arch cnn --output-dir build/mnist_cnn
+python3 bench/fixtures/mnist/train_export.py --arch mlp --output-dir build/mnist_mlp
+python3 bench/fixtures/mnist/train_export.py --arch cnn --output-dir build/mnist_cnn
 
 # (Optional) How to compile a single ONNX model to .pkg.bin (+ C99 header)
 python3 compiler/cli.py \
@@ -318,11 +326,11 @@ python3 deploy/bundle.py \
 ```
 
 #### Step B2 (Mode 2): Bundle via Explicit File Paths (Pure Daemon Mode, `boot_pending=0`)
-Omitting `--input` stages model weights in DDR and boots directly into `[LITEXNN_SCHED_READY]`, waiting for live UART `LXSL` job submissions:
+Omitting `--input` stages model weights in DDR and boots directly into `[LITENPU_SCHED_READY]`, waiting for live UART `LXSL` job submissions:
 ```sh
 python3 deploy/bundle.py \
   --bitstream build/hw_xc7k70t/fpga.bit \
-  --firmware  build/hw_xc7k70t/litexnn_scheduler_fw.bin \
+  --firmware  build/hw_xc7k70t/litenpu_scheduler_fw.bin \
   --bios      build/hw_xc7k70t/bios.bin \
   --csr-csv   build/hw_xc7k70t/csr.csv \
   --model     cnn=build/mnist_cnn/mnist_cnn.pkg.bin \
@@ -380,17 +388,17 @@ python3 bench/run_hw_test.py \
 
 ---
 
-## 6. Extending `LiteXNN` to a New FPGA Board (Zero Coupling)
+## 6. Extending `LiteNPU` to a New FPGA Board (Zero Coupling)
 
 Adding a new LiteX-supported FPGA board requires **zero edits** to `compiler/`, `core/`, `frontend/`, `software/`, `deploy/`, or `bench/`:
 
-1. **Create a LiteX Target Script** (e.g. `targets/my_new_board_litexnn.py`):
-   Instantiate your board's `SoCCore` + `LiteDRAM` (or SRAM) and call `add_litexnn(soc)`:
+1. **Create a LiteX Target Script** (e.g. `targets/my_new_board_litenpu.py`):
+   Instantiate your board's `SoCCore` + `LiteDRAM` (or SRAM) and call `add_litenpu(soc)`:
    ```python
-   from litexnn.soc import add_litexnn
+   from litenpu.soc import add_litenpu
 
    # Inside BaseSoC.__init__(...):
-   add_litexnn(
+   add_litenpu(
        self,
        mode    = "auto",  # Uses LiteDRAMNativePort if `self.sdram` exists, else Wishbone
        tile_m  = 16,
@@ -400,10 +408,10 @@ Adding a new LiteX-supported FPGA board requires **zero edits** to `compiler/`, 
        lanes_n = 8,
    )
    ```
-   `add_litexnn(soc)` automatically allocates dedicated `LiteDRAMNativePort` DMA channels (when `soc.sdram` is present), registers CSRs, and exports `LITEXNN_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, and `main_ram` geometry into `csr.csv`.
+   `add_litenpu(soc)` automatically allocates dedicated `LiteDRAMNativePort` DMA channels (when `soc.sdram` is present), registers CSRs, and exports `LITENPU_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, and `main_ram` geometry into `csr.csv`.
 2. **Build Hardware & Scheduler Firmware** into a fresh `--output-dir`:
    ```sh
-   python3 deploy/build_hw.py --target targets/my_new_board_litexnn.py --output-dir build/hw_new_board
+   python3 deploy/build_hw.py --target targets/my_new_board_litenpu.py --output-dir build/hw_new_board
    ```
 3. **Bundle & Test**:
    Pass `--hw-dir build/hw_new_board` directly to `python3 deploy/bundle.py` and `python3 bench/run_hw_test.py`. Models are automatically compiled and tiled to match the new board's `csr.csv` hardware geometry.

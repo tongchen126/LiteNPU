@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# LiteXNN RISC-V Soft-Core Linux SoC Target (Mode 4) for HyVision HVS PCIe-OPT01 REV.F (XC7K70T).
+# LiteNPU RISC-V Soft-Core Linux SoC Target (Mode 4) for HyVision HVS PCIe-OPT01 REV.F (XC7K70T).
 #
 # Pairs a zero-`sbt` pre-generated single-core Linux-capable `VexRiscvSMP` (`sv32` MMU, PLIC, CLINT,
 # 128-bit native LiteDRAM I$/D$ ports: `VexRiscvLitexSmpCluster_Cc1_Iw32Is4096Iy1_Dw32Ds4096Dy1_ITs4DTs4_Ldw128_Ood`)
-# and 32-bit DDR2-800 (256 MiB) with `LiteXNNCore` (`with_irq=True` wired to PLIC + `soc.json` export
+# and 32-bit DDR2-800 (256 MiB) with `LiteNPUCore` (`with_irq=True` wired to PLIC + `soc.json` export
 # for Device-Tree `generic-uio` generation).
 #
 
@@ -20,16 +20,16 @@ import shutil
 import sys
 
 _TARGETS_DIR    = os.path.abspath(os.path.dirname(__file__))
-_LITEXNN_ROOT   = os.path.abspath(os.path.join(_TARGETS_DIR, ".."))
-_LITEX_TEST_DIR = os.path.abspath(os.path.join(_LITEXNN_ROOT, ".."))
+_LITENPU_ROOT   = os.path.abspath(os.path.join(_TARGETS_DIR, ".."))
+_LITEX_TEST_DIR = os.path.abspath(os.path.join(_LITENPU_ROOT, ".."))
 if _LITEX_TEST_DIR not in sys.path:
     sys.path.insert(0, _LITEX_TEST_DIR)
-if importlib.util.find_spec("litexnn") is None:
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", os.path.join(_LITEXNN_ROOT, "__init__.py"), submodule_search_locations=[_LITEXNN_ROOT]
+        "litenpu", os.path.join(_LITENPU_ROOT, "__init__.py"), submodule_search_locations=[_LITENPU_ROOT]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
 from boards.platforms import xc7k70t_hyvision_pcie_opt01
@@ -37,17 +37,17 @@ from boards.platforms import xc7k70t_hyvision_pcie_opt01
 from litex.soc.cores.cpu.vexriscv_smp import VexRiscvSMP
 from litex.soc.integration.builder import Builder
 
-from litexnn.targets.xc7k70t_litexnn_baremetal import LiteXNNSoC as _BaremetalLiteXNNSoC, _CRG
+from litenpu.targets.xc7k70t_litenpu_baremetal import LiteNPUSoC as _BaremetalLiteNPUSoC, _CRG
 
-# LiteXNNRISCVLinuxSoC -----------------------------------------------------------------------------
+# LiteNPURISCVLinuxSoC -----------------------------------------------------------------------------
 
-class LiteXNNRISCVLinuxSoC(_BaremetalLiteXNNSoC):
+class LiteNPURISCVLinuxSoC(_BaremetalLiteNPUSoC):
     def __init__(
         self,
         sys_clk_freq     = 100e6,
         npu_clk_freq     = None,
         ddram_width      = 32,
-        with_litexnn_irq = True,
+        with_litenpu_irq = True,
         **kwargs,
     ):
         eff_npu_freq = float(npu_clk_freq) if npu_clk_freq is not None else float(sys_clk_freq)
@@ -62,42 +62,42 @@ class LiteXNNRISCVLinuxSoC(_BaremetalLiteXNNSoC):
         kwargs.setdefault("uart_name",   "serial")
         kwargs.setdefault(
             "ident",
-            f"LiteXNN RISC-V Linux SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b{npu_tag})",
+            f"LiteNPU RISC-V Linux SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b{npu_tag})",
         )
 
         super().__init__(
             sys_clk_freq     = sys_clk_freq,
             npu_clk_freq     = npu_clk_freq,
             ddram_width      = ddram_width,
-            with_litexnn_irq = with_litexnn_irq,
+            with_litenpu_irq = with_litenpu_irq,
             **kwargs,
         )
 
 
-LiteXNNSoC = LiteXNNRISCVLinuxSoC
+LiteNPUSoC = LiteNPURISCVLinuxSoC
 
 # Build --------------------------------------------------------------------------------------------
 
 def main():
     from litex.build.parser import LiteXArgumentParser
-    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteXNN RISC-V Linux (VexRiscvSMP) SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
+    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU RISC-V Linux (VexRiscvSMP) SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",        default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",        default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz.")
     parser.add_target_argument("--ddram-width",         default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MB, 32=256MB).")
-    parser.add_target_argument("--litexnn-mode",        default="auto", choices=["auto", "native", "wishbone"],      help="LiteXNN TensorDMA backend mode.")
-    parser.add_target_argument("--features",            default="CNN", type=str,                                     help="LiteXNN HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
+    parser.add_target_argument("--litenpu-mode",        default="auto", choices=["auto", "native", "wishbone"],      help="LiteNPU TensorDMA backend mode.")
+    parser.add_target_argument("--features",            default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
     parser.add_target_argument("--tile-m",              default=16, type=int,                                        help="TileEngine output-stationary M tile height.")
     parser.add_target_argument("--tile-n",              default=16, type=int,                                        help="TileEngine output-stationary N tile width.")
     parser.add_target_argument("--tile-k",              default=16, type=int,                                        help="TileEngine reduction K sub-tile depth.")
     parser.add_target_argument("--simd-k",              default=8, type=int,                                         help="SIMD INT8 dot-product width per PE lane.")
     parser.add_target_argument("--lanes-n",             default=8, type=int,                                         help="Number of parallel output-channel PE lanes.")
     parser.add_target_argument("--dma-fifo-depth",      default=32, type=int,                                        help="TensorDMA read/write stream FIFO depth.")
-    parser.add_target_argument("--onchip-arena-kb",     default=64, type=int,                                        help="LiteXNN on-chip Block-RAM activation scratchpad in KiB.")
+    parser.add_target_argument("--onchip-arena-kb",     default=64, type=int,                                        help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
     parser.add_target_argument("--phys-addr-width",     default=48, type=int,                                        help="Physical DMA byte address width in bits (32..64).")
     parser.add_target_argument("--w4-dsp-lanes",        default="8", type=str,                                       help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
     parser.add_target_argument("--small-ram-style",     default="block", choices=["auto", "block", "distributed"],   help="Synthesis ram_style for small <=2-port synchronous RAMs.")
-    parser.add_target_argument("--with-litexnn-irq",    action="store_true",                                         help="Attach LiteXNN completion IRQ to PLIC (enabled by default).")
-    parser.add_target_argument("--without-litexnn-irq", action="store_true",                                         help="Disable LiteXNN PLIC interrupt wiring.")
+    parser.add_target_argument("--with-litenpu-irq",    action="store_true",                                         help="Attach LiteNPU completion IRQ to PLIC (enabled by default).")
+    parser.add_target_argument("--without-litenpu-irq", action="store_true",                                         help="Disable LiteNPU PLIC interrupt wiring.")
     parser.add_target_argument("--with-dna",            action="store_true",                                         help="Enable 7-Series DNA.")
     parser.add_target_argument("--with-xadc",           action="store_true",                                         help="Enable 7-Series XADC (enabled by default).")
     parser.add_target_argument("--without-xadc",        action="store_true",                                         help="Disable 7-Series XADC.")
@@ -124,12 +124,12 @@ def main():
     if args.cpu_type == "vexriscv_smp" and int(getattr(args, "hardware_breakpoints", 0)) == 0:
         VexRiscvSMP.hardware_breakpoints = 0
 
-    soc = LiteXNNRISCVLinuxSoC(
+    soc = LiteNPURISCVLinuxSoC(
         toolchain        = args.toolchain,
         sys_clk_freq     = args.sys_clk_freq,
         npu_clk_freq     = args.npu_clk_freq,
         ddram_width      = args.ddram_width,
-        litexnn_mode     = args.litexnn_mode,
+        litenpu_mode     = args.litenpu_mode,
         features         = args.features,
         tile_m           = args.tile_m,
         tile_n           = args.tile_n,
@@ -141,7 +141,7 @@ def main():
         phys_addr_width  = args.phys_addr_width,
         w4_dsp_lanes     = args.w4_dsp_lanes,
         small_ram_style  = args.small_ram_style,
-        with_litexnn_irq = (not args.without_litexnn_irq),
+        with_litenpu_irq = (not args.without_litenpu_irq),
         with_dna         = args.with_dna,
         with_xadc        = (not args.without_xadc),
         with_switches    = args.with_switches,

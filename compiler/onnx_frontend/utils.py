@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """ONNX frontend quantization, LUT, nonlinear activation, and shape/attribute utilities (Unit U1)."""
@@ -13,7 +13,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto
 
-from litexnn.common import ActType, DType
+from litenpu.common import ActType, DType
 
 
 # Input / Output Quantization Helpers --------------------------------------------------------------
@@ -87,7 +87,7 @@ def quantize_input_nchw_to_nhwc(
 
     if q.ndim == 4:
         if q.shape[0] != 1:
-            raise ValueError(f"LiteXNN expects batch=1 input, got shape {q.shape}.")
+            raise ValueError(f"LiteNPU expects batch=1 input, got shape {q.shape}.")
         return np.ascontiguousarray(q[0].transpose(1, 2, 0))
     if q.ndim == 3:
         if q.shape[0] == 1:

@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """ONNX frontend handlers for LayerNorm, RMSNorm, ReduceMean, Pow, Transpose, Softmax, and ArgMax."""
@@ -11,7 +11,7 @@ import math
 import numpy as np
 import onnx
 
-from litexnn.common import (
+from litenpu.common import (
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
     DType,
@@ -19,9 +19,9 @@ from litexnn.common import (
     QuantScheme,
     compute_norm_epilogue_params,
 )
-from litexnn.compiler.ir import LayerIR, TensorIR
-from litexnn.compiler.onnx_frontend.context import OnnxFrontendContext
-from litexnn.compiler.onnx_frontend.utils import (
+from litenpu.compiler.ir import LayerIR, TensorIR
+from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
+from litenpu.compiler.onnx_frontend.utils import (
     _NONLINEAR_OPS,
     _compute_clamp_bounds_for_dtype,
     _get_attr,

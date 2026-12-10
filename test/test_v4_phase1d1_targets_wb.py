@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN v4 Phase 1D-1 Mode 3b CPU-less Wishbone Master & Reference Targets BIOS Verification."""
+"""LiteNPU v4 Phase 1D-1 Mode 3b CPU-less Wishbone Master & Reference Targets BIOS Verification."""
 
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ from litex.build.generic_platform import GenericPlatform
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.interconnect import wishbone
 
-from litexnn.common import (
-    LITEXNN_ALIGN_BYTES,
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
     ActType,
     AddrSpaceID,
     ChannelEpilogue,
@@ -42,15 +42,15 @@ from litexnn.common import (
     pack_addr_space_cfg,
     quantize_multiplier,
 )
-from litexnn.compiler.emulator import GoldenTileEmulator
-from litexnn.compiler.lowering import pack_weights_nhwc_to_tiles
-from litexnn.soc import add_litexnn
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
+from litenpu.soc import add_litenpu
 from test.harness import pack_flags_word, pack_quant_word
 from test.test_runtime_u6 import _assemble_pkg
 
 _REPO_ROOT    = Path(__file__).resolve().parent.parent
-_BAREMETAL_PY = _REPO_ROOT / "targets" / "xc7k70t_litexnn_baremetal.py"
-_LINUX_PY     = _REPO_ROOT / "targets" / "xc7k70t_litexnn_riscv_linux.py"
+_BAREMETAL_PY = _REPO_ROOT / "targets" / "xc7k70t_litenpu_baremetal.py"
+_LINUX_PY     = _REPO_ROOT / "targets" / "xc7k70t_litenpu_riscv_linux.py"
 _WORK_DIR     = get_build_dir("m6_targets_wb")
 
 
@@ -65,8 +65,8 @@ def _build_8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303):
     eff_b = b_i32 - in_zp * w_i8.astype(np.int32).sum(axis=1)
     mult_arr, rsh_arr = quantize_multiplier(rng.uniform(0.005, 0.03, size=(n,)))
     epi_raw = b"".join(ChannelEpilogue(int(eff_b[i]), int(mult_arr[i]), int(rsh_arr[i])).pack() for i in range(n))
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITEXNN_ALIGN_BYTES) - len(epi_raw))
-    out_off = align_up(m * k, LITEXNN_ALIGN_BYTES)
+    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
+    out_off = align_up(m * k, LITENPU_ALIGN_BYTES)
     layer = LayerDesc(
         op_type=int(OpType.GEMM), act_type=int(ActType.RELU),
         flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
@@ -77,7 +77,7 @@ def _build_8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303):
     )
     pkg = _assemble_pkg(
         layers=[layer], weights_blob=w_blob, epilogue_blob=epi_blob,
-        arena_bytes=align_up(out_off + m * n, LITEXNN_ALIGN_BYTES),
+        arena_bytes=align_up(out_off + m * n, LITENPU_ALIGN_BYTES),
         input_offset=0, input_bytes=m * k, output_offset=out_off, output_bytes=m * n,
         input_zp=in_zp, output_zp=out_zp, hw_cfg=cfg,
     )
@@ -146,7 +146,7 @@ class _HWHostWishboneMaster(Module):
 
 
 class _Mode3bCPULessWishboneSoC(SoCCore):
-    csr_map = {"litexnn": 0, "ctrl": 1}
+    csr_map = {"litenpu": 0, "ctrl": 1}
 
     def __init__(self):
         self.cd_sys = ClockDomain()
@@ -160,7 +160,7 @@ class _Mode3bCPULessWishboneSoC(SoCCore):
             with_uart                = False,
             with_timer               = False,
         )
-        add_litexnn(
+        add_litenpu(
             self, mode="wishbone", tile_m=8, tile_n=8, tile_k=8,
             simd_k=4, lanes_n=4, fifo_depth=16, onchip_arena_kb=16, with_irq=True,
         )
@@ -175,7 +175,7 @@ class TestV4Phase1D1TargetsAndWishbone(unittest.TestCase):
 
     def test_01_mode3b_cpuless_hw_wishbone_master_0ulp(self) -> None:
         soc = _Mode3bCPULessWishboneSoC()
-        x_b, w_b, epi_b, out_zp, golden_b = _build_8x8_gemm_golden(soc.litexnn.cfg)
+        x_b, w_b, epi_b, out_zp, golden_b = _build_8x8_gemm_golden(soc.litenpu.cfg)
 
         ram_base = int(soc.mem_map["main_ram"])
         csr_base = int(soc.mem_map["csr"])
@@ -213,10 +213,10 @@ class TestV4Phase1D1TargetsAndWishbone(unittest.TestCase):
             wr_table.append(((csr_base + csr_off) >> 2, val & 0xFFFF_FFFF))
 
         soc.submodules.hw_master = _HWHostWishboneMaster(
-            soc.host_wb, soc.litexnn.irq, wr_table, csr_base=csr_base, out_phys=ram_base + out_off, out_words_n=16,
+            soc.host_wb, soc.litenpu.irq, wr_table, csr_base=csr_base, out_phys=ram_base + out_off, out_words_n=16,
         )
         soc.finalize()
-        self.assertEqual(soc.csr.regions["litexnn"].origin, csr_base)
+        self.assertEqual(soc.csr.regions["litenpu"].origin, csr_base)
 
         stats: dict[str, int | bytes] = {}
         def sim_tb():
@@ -266,18 +266,18 @@ class TestV4Phase1D1TargetsAndWishbone(unittest.TestCase):
         self.assertTrue(bm_bios.is_file() and bm_bios.stat().st_size > 0)
         with (bm_dir / "csr.csv").open("r", encoding="utf-8") as fh:
             bm_consts = {r[1]: r[2] for r in csv.reader(fh) if r and r[0] == "constant"}
-        self.assertEqual(int(bm_consts["litexnn_dma_phys_offset_lo"], 0), 0x4000_0000)
+        self.assertEqual(int(bm_consts["litenpu_dma_phys_offset_lo"], 0), 0x4000_0000)
 
         lnx_dir = _WORK_DIR / "xc7k70t_riscv_linux"
         subprocess.run(
             [sys.executable, str(_LINUX_PY), "--build", "--no-compile-gateware", "--output-dir", str(lnx_dir)],
             env=env, check=True, capture_output=True, text=True,
         )
-        self.assertFalse(sbt_marker.exists(), "sbt must never be invoked by xc7k70t_litexnn_riscv_linux.py!")
+        self.assertFalse(sbt_marker.exists(), "sbt must never be invoked by xc7k70t_litenpu_riscv_linux.py!")
         lnx_bios = lnx_dir / "software" / "bios" / "bios.bin"
         self.assertTrue(lnx_bios.is_file() and lnx_bios.stat().st_size > 0)
         soc_meta = json.loads((lnx_dir / "soc.json").read_text(encoding="utf-8"))
-        self.assertIn("litexnn_interrupt", soc_meta.get("constants", {}))
+        self.assertIn("litenpu_interrupt", soc_meta.get("constants", {}))
         self.assertEqual(int(soc_meta["memories"]["main_ram"]["base"]), 0x4000_0000)
 
 

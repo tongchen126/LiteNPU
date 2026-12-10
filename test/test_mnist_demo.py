@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 import os
@@ -11,8 +11,8 @@ import unittest
 import numpy as np
 import onnx
 
-from examples.mnist_int8.train_export import build_and_export_mnist_demo
-from litexnn.common import get_build_dir
+from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
+from litenpu.common import get_build_dir
 
 
 class TestMnistOnnxDemo(unittest.TestCase):

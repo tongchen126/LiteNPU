@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Host-side SoC metadata parser, DDR memory stager, SFL/SDCard/JTAG loaders, LXSL client & debug CLI."""
@@ -23,22 +23,22 @@ from pathlib import Path
 
 import serial
 
-_LITEXNN_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if _LITEXNN_ROOT not in sys.path:
-    sys.path.insert(0, _LITEXNN_ROOT)
-if importlib.util.find_spec("litexnn") is None:
+_LITENPU_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _LITENPU_ROOT not in sys.path:
+    sys.path.insert(0, _LITENPU_ROOT)
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", os.path.join(_LITEXNN_ROOT, "__init__.py"), submodule_search_locations=[_LITEXNN_ROOT]
+        "litenpu", os.path.join(_LITENPU_ROOT, "__init__.py"), submodule_search_locations=[_LITENPU_ROOT]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litexnn.common import (
-    LITEXNN_ALIGN_BYTES,
-    LITEXNN_SERIAL_ACK,
-    LITEXNN_SERIAL_NAK,
-    LITEXNN_SERIAL_SYNC,
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
+    LITENPU_SERIAL_ACK,
+    LITENPU_SERIAL_NAK,
+    LITENPU_SERIAL_SYNC,
     HardwareConfig,
     JobDesc,
     SchedDebugLevel,
@@ -96,7 +96,7 @@ CRC16_TABLE = [
 
 ANSI_RE        = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 PROMPT_RE      = re.compile(r"litex[^>]*>\s*$")
-SCHED_READY_RE = re.compile(r"\[LITEXNN_SCHED_READY\]\s*(\{[^\r\n]*\})")
+SCHED_READY_RE = re.compile(r"\[LITENPU_SCHED_READY\]\s*(\{[^\r\n]*\})")
 HW_CAPS_RE     = re.compile(r"\[HW_CAPS\]\s*(\{[^\r\n]*\})")
 SCHED_LINE_RE  = re.compile(r"^\[SCHED\]\s*(.*)$", re.MULTILINE)
 SCHED_STAGE_RE = re.compile(r"\[SCHED\]\s+stage=([A-Z0-9_]+)")
@@ -125,7 +125,7 @@ def encode_lxsl_frame(cmd: int, payload: bytes = b"", seq: int = 0) -> bytes:
     """Encode a framed runtime 'LXSL' packet with IEEE CRC32."""
     hdr = struct.pack(
         "<IBHII",
-        LITEXNN_SERIAL_SYNC,
+        LITENPU_SERIAL_SYNC,
         int(cmd) & 0xFF,
         int(seq) & 0xFFFF,
         len(payload),
@@ -151,14 +151,14 @@ class DDRMemoryStager:
         self.table_addr          = table_addr
         self.default_arena_addr  = default_arena_addr
         self.default_arena_bytes = default_arena_bytes
-        self.payload_base        = align_up(payload_base, LITEXNN_ALIGN_BYTES)
+        self.payload_base        = align_up(payload_base, LITENPU_ALIGN_BYTES)
         self.cursor              = self.payload_base
         self.named_segments: list[tuple[str, int, bytes]] = []
 
-    def stage_bytes(self, name: str, data: bytes, align: int = LITEXNN_ALIGN_BYTES) -> int:
+    def stage_bytes(self, name: str, data: bytes, align: int = LITENPU_ALIGN_BYTES) -> int:
         addr = align_up(self.cursor, align)
         self.named_segments.append((name, addr, bytes(data)))
-        self.cursor = align_up(addr + max(1, len(data)), LITEXNN_ALIGN_BYTES)
+        self.cursor = align_up(addr + max(1, len(data)), LITENPU_ALIGN_BYTES)
         return addr
 
     def alloc_buffer(
@@ -166,7 +166,7 @@ class DDRMemoryStager:
         name: str,
         length: int,
         fill: int = 0x00,
-        align: int = LITEXNN_ALIGN_BYTES,
+        align: int = LITENPU_ALIGN_BYTES,
     ) -> int:
         return self.stage_bytes(name, bytes([fill & 0xFF]) * length, align=align)
 
@@ -181,7 +181,7 @@ class DDRMemoryStager:
         min_addr  = min(addr for _n, addr, _b in self.named_segments)
         max_end   = max(addr + len(b) for _n, addr, b in self.named_segments)
         base_addr = min(self.payload_base, min_addr)
-        total_len = align_up(max(0, max_end - base_addr), LITEXNN_ALIGN_BYTES)
+        total_len = align_up(max(0, max_end - base_addr), LITENPU_ALIGN_BYTES)
         buf       = bytearray(total_len)
         for _name, addr, blob in self.named_segments:
             off = addr - base_addr
@@ -262,7 +262,7 @@ def parse_soc_metadata(soc_or_hw_dir: Path | str) -> dict:
 
     if "dma_mode" in hw_manifest:
         dma_mode = str(hw_manifest["dma_mode"])
-    elif "litexnn_dma_wishbone" in constants:
+    elif "litenpu_dma_wishbone" in constants:
         dma_mode = "wishbone"
     else:
         dma_mode = "native"
@@ -282,12 +282,12 @@ def parse_soc_metadata(soc_or_hw_dir: Path | str) -> dict:
     )
     npu_clk_freq = int(
         hw_manifest.get("npu_clk_freq")
-        or constants.get("litexnn_npu_clk_freq")
+        or constants.get("litenpu_npu_clk_freq")
         or sys_clk_freq
     )
     clock_domain = str(
         hw_manifest.get("clock_domain")
-        or str(constants.get("litexnn_clock_domain", "sys")).strip('"')
+        or str(constants.get("litenpu_clock_domain", "sys")).strip('"')
         or "sys"
     )
     platform_name = str(
@@ -315,8 +315,8 @@ def parse_soc_metadata(soc_or_hw_dir: Path | str) -> dict:
         root / "soc" / "software" / "bios" / "bios.bin",
     ])
     sched_fw_path  = _first_existing([
-        root / "litexnn_scheduler_fw.bin",
-        root / "firmware" / "litexnn_scheduler_fw.bin",
+        root / "litenpu_scheduler_fw.bin",
+        root / "firmware" / "litenpu_scheduler_fw.bin",
     ])
 
     return {
@@ -408,7 +408,7 @@ def export_sdcard_bundle(
         if high_segs:
             base_addr = high_segs[0][1]
             max_end   = max(a + len(b) for _n, a, b in high_segs)
-            buf       = bytearray(align_up(max_end - base_addr, LITEXNN_ALIGN_BYTES))
+            buf       = bytearray(align_up(max_end - base_addr, LITENPU_ALIGN_BYTES))
             for _n, addr, blob in high_segs:
                 off = addr - base_addr
                 buf[off : off + len(blob)] = blob
@@ -532,12 +532,12 @@ def upload_segments_and_boot_sfl(
 
 
 def parse_scheduler_serial_log(raw_text: str) -> dict:
-    """Parse scheduler boot banner, `[HW_CAPS]`, `[LITEXNN_SCHED_READY]`, and `[SCHED]` stage lines."""
+    """Parse scheduler boot banner, `[HW_CAPS]`, `[LITENPU_SCHED_READY]`, and `[SCHED]` stage lines."""
     clean   = strip_ansi(raw_text)
     m_caps  = HW_CAPS_RE.search(clean)
     m_ready = SCHED_READY_RE.search(clean)
     return {
-        "boot_seen":    "[LITEXNN_SCHED_BOOT]" in clean,
+        "boot_seen":    "[LITENPU_SCHED_BOOT]" in clean,
         "hw_caps":      json.loads(m_caps.group(1)) if m_caps else {},
         "sched_ready":  json.loads(m_ready.group(1)) if m_ready else {},
         "sched_lines":  [m.strip() for m in SCHED_LINE_RE.findall(clean)],
@@ -551,7 +551,7 @@ def wait_scheduler_ready(
     echo: bool = True,
     sched_debug: SchedDebugLevel | int | str = SchedDebugLevel.INFO,
 ) -> dict:
-    """Capture scheduler startup banner until `[LITEXNN_SCHED_READY] {...}` (or PING in silent mode)."""
+    """Capture scheduler startup banner until `[LITENPU_SCHED_READY] {...}` (or PING in silent mode)."""
     dbg_level = SchedDebugLevel.parse(sched_debug)
     if dbg_level == SchedDebugLevel.SILENT:
         deadline = time.monotonic() + timeout
@@ -566,11 +566,11 @@ def wait_scheduler_ready(
                     }
             except Exception:
                 time.sleep(0.05)
-        raise TimeoutError("Timed out waiting for silent LiteXNN scheduler (`LITEXNN_SCHED_DEBUG_SILENT`) PING reply.")
+        raise TimeoutError("Timed out waiting for silent LiteNPU scheduler (`LITENPU_SCHED_DEBUG_SILENT`) PING reply.")
 
     buf      = ""
     deadline = time.monotonic() + timeout
-    ready_nl = re.compile(r"\[LITEXNN_SCHED_READY\]\s*(\{[^\n]*\})\r?\n")
+    ready_nl = re.compile(r"\[LITENPU_SCHED_READY\]\s*(\{[^\n]*\})\r?\n")
 
     while time.monotonic() < deadline:
         chunk = ser.read(ser.in_waiting or 1)
@@ -589,14 +589,14 @@ def wait_scheduler_ready(
                     "sched_ready": parsed["sched_ready"],
                 }
     raise TimeoutError(
-        f"Timed out waiting for [LITEXNN_SCHED_READY]. Captured:\n{strip_ansi(buf)[-800:]}"
+        f"Timed out waiting for [LITENPU_SCHED_READY]. Captured:\n{strip_ansi(buf)[-800:]}"
     )
 
 
 # Framed "LXSL" Runtime Scheduler Client -----------------------------------------------------------
 
 class LXSLClient:
-    """Host serial client for interacting with the persistent soft-core LiteXNN scheduler."""
+    """Host serial client for interacting with the persistent soft-core LiteNPU scheduler."""
 
     def __init__(self, ser, cmd_timeout: float = 3.0, echo_console: bool = False):
         self.ser          = ser
@@ -617,7 +617,7 @@ class LXSLClient:
         return bytes(out)
 
     def _recv_reply_frame(self, timeout: float) -> bytes:
-        sync_bytes = struct.pack("<I", LITEXNN_SERIAL_SYNC)
+        sync_bytes = struct.pack("<I", LITENPU_SERIAL_SYNC)
         win        = bytearray()
         deadline   = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -667,7 +667,7 @@ class LXSLClient:
                 b = self.ser.read(1)
                 if not b:
                     continue
-                if b[0] in (LITEXNN_SERIAL_ACK, LITEXNN_SERIAL_NAK):
+                if b[0] in (LITENPU_SERIAL_ACK, LITENPU_SERIAL_NAK):
                     ack_byte = b[0]
                     break
                 pre_text.extend(b)
@@ -679,11 +679,11 @@ class LXSLClient:
                     sys.stdout.write(decoded)
                     sys.stdout.flush()
 
-            if ack_byte == LITEXNN_SERIAL_ACK:
+            if ack_byte == LITENPU_SERIAL_ACK:
                 if not expect_reply:
                     return b""
                 return self._recv_reply_frame(self.cmd_timeout)
-            if ack_byte == LITEXNN_SERIAL_NAK and attempt + 1 < retries:
+            if ack_byte == LITENPU_SERIAL_NAK and attempt + 1 < retries:
                 continue
             raise RuntimeError(
                 f"LXSL command 0x{int(cmd):02x} failed on attempt {attempt + 1} (ack={ack_byte!r})."
@@ -744,7 +744,7 @@ class LXSLClient:
             if st["pending"] == 0 and st["active_slot"] < 0:
                 return st
             time.sleep(poll_interval)
-        raise TimeoutError("Timed out waiting for LiteXNN scheduler pending queue to drain.")
+        raise TimeoutError("Timed out waiting for LiteNPU scheduler pending queue to drain.")
 
     def read_xadc(self, csr_or_dir: Path | str) -> dict[str, float | int]:
         return read_xadc_telemetry(self, csr_or_dir)
@@ -893,7 +893,7 @@ def format_debug_commands(
 def build_ctl_parser() -> argparse.ArgumentParser:
     default_port = "/dev/ttyUSB0"
     p = argparse.ArgumentParser(
-        description = "Manual board bring-up, bundle loader & live LXSL debug tool for LiteXNN.",
+        description = "Manual board bring-up, bundle loader & live LXSL debug tool for LiteNPU.",
     )
     sub = p.add_subparsers(dest="subcmd", required=True)
 

@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Shared 2D DMA command helpers, stream mux primitives, and peer sub-engine multiplexer (Unit U4)."""
@@ -11,7 +11,7 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect import stream
 
-from litexnn.common import PHYS_ADDR_BITS
+from litenpu.common import PHYS_ADDR_BITS
 
 
 # Stream Layouts -----------------------------------------------------------------------------------

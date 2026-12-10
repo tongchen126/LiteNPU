@@ -1,12 +1,12 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Thin compatibility re-export shim of `litexnn.compiler` for v4 package-based test harnesses."""
+"""Thin compatibility re-export shim of `litenpu.compiler` for v4 package-based test harnesses."""
 
-from litexnn.compiler import (
+from litenpu.compiler import (
     ArenaAllocation,
     CompiledPackage,
     GoldenTileEmulator,
@@ -36,7 +36,7 @@ from litexnn.compiler import (
     serialize_package,
     unpack_weights_from_tiles,
 )
-from litexnn.compiler import (
+from litenpu.compiler import (
     cli,
     emulator,
     frontend_onnx,

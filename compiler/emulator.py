@@ -1,17 +1,17 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Bit-exact Python Golden Tile Emulator operating solely on `litexnn_pkg.bin` (Unit U3)."""
+"""Bit-exact Python Golden Tile Emulator operating solely on `litenpu_pkg.bin` (Unit U3)."""
 
 import numpy as np
 
-from litexnn.common import (
+from litenpu.common import (
     GATHER_R0_CONST_INDICES,
     GATHER_R0_WEIGHT_TABLE,
-    LITEXNN_ALIGN_BYTES,
+    LITENPU_ALIGN_BYTES,
     LOWBIT_GROUP_SIZES,
     R0_PAD64_IN2,
     SOFTMAX_R0_CAUSAL_MASK,
@@ -44,8 +44,8 @@ from litexnn.common import (
     unpack_weights_w4_from_tiles,
     w4_ntile_weight_bytes,
 )
-from litexnn.compiler.lowering import unpack_weights_from_tiles
-from litexnn.compiler.packer import parse_package
+from litenpu.compiler.lowering import unpack_weights_from_tiles
+from litenpu.compiler.packer import parse_package
 
 # Low-Level Kernel Unpack & NHWC Lowering Helpers --------------------------------------------------
 
@@ -507,7 +507,7 @@ def emulate_single_tile(
 # Full-Package Golden Tile Emulator ----------------------------------------------------------------
 
 class GoldenTileEmulator:
-    """Bit-exact reference executor operating strictly on `litexnn_pkg.bin` + quantized input."""
+    """Bit-exact reference executor operating strictly on `litenpu_pkg.bin` + quantized input."""
 
     def __init__(
         self,
@@ -707,7 +707,7 @@ class GoldenTileEmulator:
             lut_slice = None
             if fused_lut:
                 epi_rec_bytes = (layer.n_padded * 12) if per_ch else 12
-                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_bytes, LITEXNN_ALIGN_BYTES)
+                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_bytes, LITENPU_ALIGN_BYTES)
                 lut_slice = self.epilogue_mv[lut_off:lut_off + 256]
 
             out_mat = np.zeros((layer.m_padded, layer.n_padded), dtype=np.int8)
@@ -875,7 +875,7 @@ class GoldenTileEmulator:
                 _write_blob(out_mem, layer.out_arena_off, np.ascontiguousarray(out_mat[:m_logical]).tobytes())
 
         elif op in (OpType.GEMM, OpType.CONV2D):
-            # CPU fallback path (`HW_ACCELERATED == 0`), matching `litexnn_gemm_ex` / `litexnn_conv2d_nhwc_ex`.
+            # CPU fallback path (`HW_ACCELERATED == 0`), matching `litenpu_gemm_ex` / `litenpu_conv2d_nhwc_ex`.
             tk, sk = self.tile_k, self.simd_k
             eff_cfg = self._effective_hw_config()
             m_rows = layer.out_h * layer.out_w
@@ -909,7 +909,7 @@ class GoldenTileEmulator:
             if fused_lut:
                 n_rec_cnt = layer.n_padded if layer.n_padded >= layer.out_c else align_up(layer.out_c, tn)
                 epi_rec_b = (n_rec_cnt * 12) if per_ch else 12
-                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITEXNN_ALIGN_BYTES)
+                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_slice = self.epilogue_mv[lut_off:lut_off + 256]
 
             if op == OpType.CONV2D:
@@ -1135,7 +1135,7 @@ class GoldenTileEmulator:
             pre_u8 = (q_s8.view(np.uint8) ^ 0x80) if pre_is_u8 else q_s8.view(np.uint8)
             if fused_lut:
                 epi_rec_b = ((layer.n_padded if (LayerFlags.HW_ACCELERATED in flags) else n_pad_w) * 12) if per_ch else 12
-                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITEXNN_ALIGN_BYTES)
+                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_u8 = lut_arr[pre_u8]
             else:
@@ -1284,7 +1284,7 @@ class GoldenTileEmulator:
                 pre_u8 = (q_s8.view(np.uint8) ^ 0x80) if pre_is_u8 else q_s8.view(np.uint8)
                 if fused_lut:
                     epi_rec_b = (layer.out_c * 12) if per_ch else 12
-                    lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITEXNN_ALIGN_BYTES)
+                    lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                     lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                     out_u8 = lut_arr[pre_u8]
                 else:
@@ -1347,7 +1347,7 @@ class GoldenTileEmulator:
 
             if fused_lut:
                 epi_rec_b = 12 if (layer.reserved1 != 0 or (layer.reserved0 == 1 and layer.reserved1 == 0)) else 0
-                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITEXNN_ALIGN_BYTES)
+                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_q = lut_arr[out_q.view(np.uint8)].view(out_np_dt)
             _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
@@ -1426,7 +1426,7 @@ class GoldenTileEmulator:
                             out_dtype=pre_np_dt,
                         )
             if fused_lut:
-                lut_off = layer.epilogue_pkg_off + LITEXNN_ALIGN_BYTES
+                lut_off = layer.epilogue_pkg_off + LITENPU_ALIGN_BYTES
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_q = lut_arr[out_q.view(np.uint8)].view(out_np_dt)
             _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
@@ -1700,7 +1700,7 @@ class GoldenTileEmulator:
             lut_arr = None
             if fused_lut:
                 epi_rec_b = ((n_padded if hw_accel else n_cols) * 12) if per_ch else 12
-                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITEXNN_ALIGN_BYTES)
+                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
 
             if hw_accel:
@@ -1902,7 +1902,7 @@ class GoldenTileEmulator:
             lut_arr = None
             if fused_lut:
                 epi_rec_b = (1 + n_aff) * 12
-                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITEXNN_ALIGN_BYTES)
+                lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_u8 = lut_arr[out_u8]
 
@@ -1951,7 +1951,7 @@ class GoldenTileEmulator:
             out_u8 = out_q.view(np.uint8)
             lut_arr = None
             if fused_lut:
-                lut_off = layer.epilogue_pkg_off + LITEXNN_ALIGN_BYTES
+                lut_off = layer.epilogue_pkg_off + LITENPU_ALIGN_BYTES
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_u8 = lut_arr[out_u8]
 
@@ -2077,7 +2077,7 @@ def export_golden_tile_vectors(
     lut_bytes = None
     if fused_lut:
         epi_rec_bytes = (layer.n_padded * 12) if per_ch else 12
-        lut_off = layer.epilogue_pkg_off + align_up(epi_rec_bytes, LITEXNN_ALIGN_BYTES)
+        lut_off = layer.epilogue_pkg_off + align_up(epi_rec_bytes, LITENPU_ALIGN_BYTES)
         lut_bytes = bytes(emu.epilogue_mv[lut_off:lut_off + 256])
 
     acc_i32, out_tile_i8 = emulate_single_tile(

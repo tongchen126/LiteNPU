@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Command-line interface (`compiler/cli.py`) for compiling ONNX QDQ/QLinear models to `litexnn_pkg.bin`."""
+"""Command-line interface (`compiler/cli.py`) for compiling ONNX QDQ/QLinear models to `litenpu_pkg.bin`."""
 
 import argparse
 import importlib.util
@@ -14,32 +14,32 @@ import json
 import sys
 from pathlib import Path
 
-_LITEXNN_ROOT = Path(__file__).resolve().parent.parent
-if str(_LITEXNN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_LITEXNN_ROOT))
-if importlib.util.find_spec("litexnn") is None:
+_LITENPU_ROOT = Path(__file__).resolve().parent.parent
+if str(_LITENPU_ROOT) not in sys.path:
+    sys.path.insert(0, str(_LITENPU_ROOT))
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+        "litenpu", _LITENPU_ROOT / "__init__.py", submodule_search_locations=[str(_LITENPU_ROOT)]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litexnn.common import HWFeature, HardwareConfig, load_hw_config_from_dir
-from litexnn.compiler.packer import build_metadata_dict, compile_onnx_to_package
+from litenpu.common import HWFeature, HardwareConfig, load_hw_config_from_dir
+from litenpu.compiler.packer import build_metadata_dict, compile_onnx_to_package
 
 # CLI Entry Point ----------------------------------------------------------------------------------
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description = "Compile a quantized INT8/UINT8 ONNX model into a LiteXNN binary package (`litexnn_pkg.bin`).",
+        description = "Compile a quantized INT8/UINT8 ONNX model into a LiteNPU binary package (`litenpu_pkg.bin`).",
     )
     parser.add_argument("--model",         required=True,               help="Input quantized `.onnx` model path.")
-    parser.add_argument("--output",        required=True,               help="Output binary package path (`litexnn_pkg.bin`).")
+    parser.add_argument("--output",        required=True,               help="Output binary package path (`litenpu_pkg.bin`).")
     parser.add_argument("--hw-dir",        default=None, type=Path,     help="Optional SoC / build_hw / bundle dir to auto-load HardwareConfig.")
     parser.add_argument("--features",      default=None, type=str,      help="Target `HWFeature` expression (default: 'CNN', or inherited from `--hw-dir`).")
     parser.add_argument("--c-header",      default=None,                help="Optional C99 header output path (`model_pkg.h`).")
-    parser.add_argument("--c-symbol",      default="litexnn_model_pkg", help="C array symbol name when `--c-header` is set.")
+    parser.add_argument("--c-symbol",      default="litenpu_model_pkg", help="C array symbol name when `--c-header` is set.")
     parser.add_argument("--meta-json",     default=None,                help="Optional JSON sidecar path with scales/offsets.")
     parser.add_argument("--tile-m",        default=None, type=int,      help="Hardware output tile rows (TM).")
     parser.add_argument("--tile-n",        default=None, type=int,      help="Hardware output tile cols/channels (TN).")

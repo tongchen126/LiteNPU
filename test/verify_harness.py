@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Standalone CLI wrapper for `python3 test/verify_harness.py` (forwards to `test.harness.cli`)."""

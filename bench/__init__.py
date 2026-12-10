@@ -1,13 +1,13 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 
-"""LiteXNN hardware verification, serial output analysis, and performance benchmark runners."""
+"""LiteNPU hardware verification, serial output analysis, and performance benchmark runners."""
 
-from litexnn.bench.profiler import (
+from litenpu.bench.profiler import (
     classify_post_opt_roofline,
     compute_analytical_roofline,
     compute_ddr_bandwidth_metrics,
@@ -16,13 +16,13 @@ from litexnn.bench.profiler import (
     parse_detailed_profile_log,
     theoretical_tile_fsm_breakdown,
 )
-from litexnn.bench.bottlenecks import (
+from litenpu.bench.bottlenecks import (
     build_cmd_ring_ab_workloads,
     make_cmd_ring_ab_job_specs,
     summarize_cmd_ring_ab_pair,
     summarize_workload_static_profile,
 )
-from litexnn.bench.models import (
+from litenpu.bench.models import (
     DEFAULT_BENCH_CACHE_DIR,
     MODEL_ZOO_CATALOG,
     RealModelArtifact,
@@ -31,13 +31,13 @@ from litexnn.bench.models import (
     compute_accuracy_metrics,
     list_zoo_models,
 )
-from litexnn.bench.runners import (
+from litenpu.bench.runners import (
     BenchHostCSWRunner,
     format_benchmark_markdown,
     run_benchmark_suite,
     write_benchmark_reports,
 )
-from litexnn.bench.workloads import (
+from litenpu.bench.workloads import (
     BenchWorkload,
     assemble_custom_pkg,
     build_conv2d_microbench,

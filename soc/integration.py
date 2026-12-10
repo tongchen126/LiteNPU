@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteX SoC integration wrapper (`LiteXNNCore` and `add_litexnn`) for LiteXNN (Unit U7, v4 Phase 1B)."""
+"""LiteX SoC integration wrapper (`LiteNPUCore` and `add_litenpu`) for LiteNPU (Unit U7, v4 Phase 1B)."""
 
 from dataclasses import replace
 
@@ -16,16 +16,16 @@ from litex.soc.interconnect import wishbone
 from litex.soc.interconnect.axi.axi_full import AXIInterface
 from litex.soc.interconnect.csr import *
 
-from litexnn.common import (
+from litenpu.common import (
     CMDQ_DEFAULT_RING_ORDER,
     CMDQ_MAX_RING_ORDER,
     DType,
     HWFeature,
     HardwareConfig,
-    LITEXNN_DMA_TIMEOUT_DEFAULT,
+    LITENPU_DMA_TIMEOUT_DEFAULT,
     PHYS_ADDR_BITS,
 )
-from litexnn.core.csr_defs import (
+from litenpu.core.csr_defs import (
     DevReadbackCSRStorage,
     attach_cmdq_engine_ports,
     attach_engine_csrs,
@@ -34,8 +34,8 @@ from litexnn.core.csr_defs import (
     pack_engine_flags_expr,
     pack_engine_quant_expr,
 )
-from litexnn.core.engine import TileEngine
-from litexnn.frontend.dma import TensorDMA
+from litenpu.core.engine import TileEngine
+from litenpu.frontend.dma import TensorDMA
 
 
 # Streaming Hardware Tile Descriptor Ring CSR Bank (`CommandRing v2`, offsets `0xB8..0xD8`) --------
@@ -65,11 +65,11 @@ class CommandRingCSR(LiteXModule):
         ])
         self.ring_base_lo = CSRStorage(
             32, reset=0,
-            description="Low 32 bits of 64B-aligned circular `litexnn_hw_tile_desc_t` ring physical byte base.",
+            description="Low 32 bits of 64B-aligned circular `litenpu_hw_tile_desc_t` ring physical byte base.",
         )
         self.ring_base_hi = CSRStorage(
             32, reset=0,
-            description="High 32 bits of 64B-aligned circular `litexnn_hw_tile_desc_t` ring physical byte base.",
+            description="High 32 bits of 64B-aligned circular `litenpu_hw_tile_desc_t` ring physical byte base.",
         )
         self.ring_order = CSRStorage(
             32, reset=CMDQ_DEFAULT_RING_ORDER,
@@ -239,19 +239,19 @@ class _EngineCDCBridge(LiteXModule):
         fwd_rovf_hold     = Signal(           reset=0)
         fwd_rord_hold     = Signal(8,         reset=CMDQ_DEFAULT_RING_ORDER)
         fwd_rord_ovf_hold = Signal(           reset=0)
-        fwd_wd_hold       = Signal(32,        reset=LITEXNN_DMA_TIMEOUT_DEFAULT)
+        fwd_wd_hold       = Signal(32,        reset=LITENPU_DMA_TIMEOUT_DEFAULT)
         fwd_bwe_hold      = Signal(           reset=0)
         fwd_bidx_hold     = Signal(4,         reset_less=True)
         fwd_bval_hold     = Signal(32,        reset_less=True)
 
-        tile_wd_hold      = Signal(32, reset=LITEXNN_DMA_TIMEOUT_DEFAULT)
+        tile_wd_hold      = Signal(32, reset=LITENPU_DMA_TIMEOUT_DEFAULT)
 
         npu_wptr_reg      = Signal(32,        reset=0)
         npu_rbase_reg     = Signal(addr_bits, reset=0)
         npu_rovf_reg      = Signal(           reset=0)
         npu_rord_reg      = Signal(8,         reset=CMDQ_DEFAULT_RING_ORDER)
         npu_rord_ovf_reg  = Signal(           reset=0)
-        npu_wd_reg        = Signal(32,        reset=LITEXNN_DMA_TIMEOUT_DEFAULT)
+        npu_wd_reg        = Signal(32,        reset=LITENPU_DMA_TIMEOUT_DEFAULT)
         npu_bwe_pulse     = Signal(           reset=0)
         npu_bidx_reg      = Signal(4,         reset_less=True)
         npu_bdat_reg      = Signal(32,        reset_less=True)
@@ -311,7 +311,7 @@ class _EngineCDCBridge(LiteXModule):
         fwd_sent_rovf         = Signal(           reset=0)
         fwd_sent_rord         = Signal(8,         reset=CMDQ_DEFAULT_RING_ORDER)
         fwd_sent_rord_ovf     = Signal(           reset=0)
-        fwd_sent_wd           = Signal(32,        reset=LITEXNN_DMA_TIMEOUT_DEFAULT)
+        fwd_sent_wd           = Signal(32,        reset=LITENPU_DMA_TIMEOUT_DEFAULT)
 
         snap_req_tog_sys      = Signal()
         snap_ack_tog_sys      = Signal()
@@ -971,10 +971,10 @@ class _NativeWriteCDCDrainTracker(LiteXModule):
         ]
 
 
-# LiteXNN SoC Core Wrapper -------------------------------------------------------------------------
+# LiteNPU SoC Core Wrapper -------------------------------------------------------------------------
 
-class LiteXNNCore(LiteXModule):
-    """Unified platform-neutral LiteXNN accelerator IP pairing `TileEngine` (U4) with `TensorDMA` (U5).
+class LiteNPUCore(LiteXModule):
+    """Unified platform-neutral LiteNPU accelerator IP pairing `TileEngine` (U4) with `TensorDMA` (U5).
 
     Exposes strictly two clean CSR sub-banks (`self.engine` at `0x00..0xB4` and `self.cmdq` at
     `0xB8..0xD8`) with zero bare-metal `SchedulerCSR` scratchpad registers and zero per-tile
@@ -1074,7 +1074,7 @@ class LiteXNNCore(LiteXModule):
         else:
             if wb_rd is not None or wb_wr is not None or norm_mode == "wishbone":
                 raise ValueError(
-                    f"LiteXNNCore clock_domain={clock_domain!r} requires AXI or LiteDRAMNativePort DMA, not Wishbone."
+                    f"LiteNPUCore clock_domain={clock_domain!r} requires AXI or LiteDRAMNativePort DMA, not Wishbone."
                 )
             self.npu_engine = ClockDomainsRenamer(clock_domain)(
                 TileEngine(cfg, cmdq_depth=cfg.cmdq_fifo_depth, cdc_mode=True)
@@ -1161,9 +1161,9 @@ def _infer_soc_dma_phys_offset(
     return 0
 
 
-def add_litexnn(
+def add_litenpu(
     soc,
-    name: str = "litexnn",
+    name: str = "litenpu",
     mode: str = "auto",
     tile_m: int = 16,
     tile_n: int = 16,
@@ -1186,15 +1186,15 @@ def add_litexnn(
     m_axi = None,
     dma_bus_width: int | None = None,
     axi_id_width: int = 1,
-) -> LiteXNNCore:
-    """Attach a `LiteXNNCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance."""
+) -> LiteNPUCore:
+    """Attach a `LiteNPUCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance."""
     csr_handler = getattr(soc, "csr", None)
     csr_dw = getattr(csr_handler, "data_width", None)
     if csr_dw is None:
         csr_dw = getattr(soc, "csr_data_width", None)
     if csr_dw is None or int(csr_dw) != 32:
         raise ValueError(
-            f"LiteXNN requires 32-bit atomic CSR writes (soc.csr.data_width == 32, got {csr_dw!r}) "
+            f"LiteNPU requires 32-bit atomic CSR writes (soc.csr.data_width == 32, got {csr_dw!r}) "
             "so `cmdq.wptr` doorbell updates and 32-bit CSR registers are never torn by 8-bit CSR subwords."
         )
 
@@ -1209,7 +1209,7 @@ def add_litexnn(
         resolved_mode = mode
     else:
         raise ValueError(
-            f"Unsupported LiteXNN DMA mode={mode!r}; expected 'auto', 'axi', 'native', or 'wishbone'."
+            f"Unsupported LiteNPU DMA mode={mode!r}; expected 'auto', 'axi', 'native', or 'wishbone'."
         )
 
     if onchip_arena_kb < 0:
@@ -1232,7 +1232,7 @@ def add_litexnn(
             )
         else:
             if not isinstance(m_axi, AXIInterface):
-                raise TypeError("LiteXNN mode='axi' requires an AXIInterface instance for m_axi.")
+                raise TypeError("LiteNPU mode='axi' requires an AXIInterface instance for m_axi.")
             eff_dw = int(m_axi.data_width)
         eff_simd_k       = min(simd_k, eff_dw // 8)
         eff_vram_bytes   = _infer_soc_vram_bytes(soc, resolved_mode, explicit_vram_bytes=vram_bytes)
@@ -1259,7 +1259,7 @@ def add_litexnn(
             w4_dsp_lanes        = w4_dsp_lanes,
             small_ram_style     = small_ram_style,
         )
-        core = LiteXNNCore(
+        core = LiteNPUCore(
             cfg          = cfg,
             mode         = "axi",
             m_axi        = m_axi,
@@ -1272,7 +1272,7 @@ def add_litexnn(
         soc.add_constant(f"{name.upper()}_DMA_AXI")
     elif resolved_mode == "native":
         if not hasattr(soc, "sdram"):
-            raise ValueError("LiteXNN mode='native' requires `soc.sdram` (LiteDRAM crossbar).")
+            raise ValueError("LiteNPU mode='native' requires `soc.sdram` (LiteDRAM crossbar).")
         if clock_domain == "sys":
             rd_port     = soc.sdram.crossbar.get_port(mode="read",  clock_domain="sys")
             wr_port     = soc.sdram.crossbar.get_port(mode="write", clock_domain="sys")
@@ -1342,7 +1342,7 @@ def add_litexnn(
             w4_dsp_lanes        = w4_dsp_lanes,
             small_ram_style     = small_ram_style,
         )
-        core = LiteXNNCore(
+        core = LiteNPUCore(
             cfg          = cfg,
             rd_port      = rd_port,
             wr_port      = wr_port,
@@ -1359,7 +1359,7 @@ def add_litexnn(
     else:
         if clock_domain != "sys":
             raise ValueError(
-                f"LiteXNN mode='wishbone' does not support asynchronous clock_domain={clock_domain!r}."
+                f"LiteNPU mode='wishbone' does not support asynchronous clock_domain={clock_domain!r}."
             )
         dma_bus_width    = soc.bus.data_width
         eff_simd_k       = min(simd_k, dma_bus_width // 8)
@@ -1397,7 +1397,7 @@ def add_litexnn(
             w4_dsp_lanes        = w4_dsp_lanes,
             small_ram_style     = small_ram_style,
         )
-        core = LiteXNNCore(
+        core = LiteNPUCore(
             cfg        = cfg,
             wb_rd      = wb_rd,
             wb_wr      = wb_wr,

@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""CLI entrypoint for `litexnn.bench.runners`: Multi-Level Accuracy & Performance Benchmark Suite."""
+"""CLI entrypoint for `litenpu.bench.runners`: Multi-Level Accuracy & Performance Benchmark Suite."""
 
 from __future__ import annotations
 
@@ -13,26 +13,26 @@ import importlib.util
 from pathlib import Path
 import sys
 
-_LITEXNN_ROOT = Path(__file__).resolve().parent.parent.parent
-if str(_LITEXNN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_LITEXNN_ROOT))
-if importlib.util.find_spec("litexnn") is None:
+_LITENPU_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_LITENPU_ROOT) not in sys.path:
+    sys.path.insert(0, str(_LITENPU_ROOT))
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+        "litenpu", _LITENPU_ROOT / "__init__.py", submodule_search_locations=[str(_LITENPU_ROOT)]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litexnn.bench.models import DEFAULT_BENCH_CACHE_DIR, list_zoo_models
-from litexnn.bench.runners.reporter import write_benchmark_reports
-from litexnn.bench.runners.runner import run_benchmark_suite
-from litexnn.common import get_build_dir
+from litenpu.bench.models import DEFAULT_BENCH_CACHE_DIR, list_zoo_models
+from litenpu.bench.runners.reporter import write_benchmark_reports
+from litenpu.bench.runners.runner import run_benchmark_suite
+from litenpu.common import get_build_dir
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="LiteXNN Cross-Platform Multi-Level Real Model Accuracy & Performance Runner."
+        description="LiteNPU Cross-Platform Multi-Level Real Model Accuracy & Performance Runner."
     )
     parser.add_argument(
         "--backends", default="emulator,c_sw",
@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--hw-dir", default=None,
-        help="Path to LiteXNN board hardware directory (`hw_manifest.json` / `csr.csv`). Required for `fpga`.",
+        help="Path to LiteNPU board hardware directory (`hw_manifest.json` / `csr.csv`). Required for `fpga`.",
     )
     parser.add_argument(
         "--output-dir", default=str(get_build_dir("bench_run")),

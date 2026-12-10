@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Shared data types, binary ABI descriptors, and fixed-point quantization helpers for LiteXNN."""
+"""Shared data types, binary ABI descriptors, and fixed-point quantization helpers for LiteNPU."""
 
 import csv
 import json
@@ -122,10 +122,10 @@ def get_tool_env(include_vivado: bool = False) -> dict[str, str]:
 
 
 def get_build_dir(*parts: str | os.PathLike[str]) -> Path:
-    """Return absolute Path for `build` or `$LITEXNN_BUILD_DIR` joined with parts."""
-    if "LITEXNN_BUILD_DIR" not in os.environ:
+    """Return absolute Path for `build` or `$LITENPU_BUILD_DIR` joined with parts."""
+    if "LITENPU_BUILD_DIR" not in os.environ:
         load_repo_env()
-    build_base = Path(os.environ.get("LITEXNN_BUILD_DIR", "build"))
+    build_base = Path(os.environ.get("LITENPU_BUILD_DIR", "build"))
     if not build_base.is_absolute():
         repo_root = Path(__file__).resolve().parent
         build_base = repo_root / build_base
@@ -134,23 +134,23 @@ def get_build_dir(*parts: str | os.PathLike[str]) -> Path:
 
 # ABI Constants ------------------------------------------------------------------------------------
 
-LITEXNN_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".
-LITEXNN_ABI_VERSION     = 3           # v4 ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
-LITEXNN_ALIGN_BYTES     = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
+LITENPU_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".
+LITENPU_ABI_VERSION     = 3           # v4 ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
+LITENPU_ALIGN_BYTES     = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
 PHYS_ADDR_BITS          = 48          # Default physical DMA byte address width (`256 TiB`).
-LITEXNN_PHYS_ADDR_BITS  = PHYS_ADDR_BITS
-LITEXNN_DMA_TIMEOUT_DEFAULT = 0x0010_0000  # Default DMA stall watchdog threshold in cycles (`0` = disabled).
+LITENPU_PHYS_ADDR_BITS  = PHYS_ADDR_BITS
+LITENPU_DMA_TIMEOUT_DEFAULT = 0x0010_0000  # Default DMA stall watchdog threshold in cycles (`0` = disabled).
 
-LITEXNN_PAD64_MIN_STRIDE   = 1024        # Minimum row stride in bytes triggering $2^k$ DDR bank-conflict check.
-LITEXNN_PAD64_CONFLICT_MOD = 512         # Same-bank page-conflict row-stride modulus (`512B`, `1024B`, `1536B`, `2048B`...).
-LITEXNN_PAD64_EXTRA_BYTES  = 64          # Anti-conflict `+64B` row padding (`align_up(row_bytes, 64) + 64`).
+LITENPU_PAD64_MIN_STRIDE   = 1024        # Minimum row stride in bytes triggering $2^k$ DDR bank-conflict check.
+LITENPU_PAD64_CONFLICT_MOD = 512         # Same-bank page-conflict row-stride modulus (`512B`, `1024B`, `1536B`, `2048B`...).
+LITENPU_PAD64_EXTRA_BYTES  = 64          # Anti-conflict `+64B` row padding (`align_up(row_bytes, 64) + 64`).
 
-LITEXNN_JOB_MAGIC       = 0x424A584C  # Little-endian ASCII "LXJB".
-LITEXNN_JOB_ABI_VERSION = 2           # v2 job scheduler ABI.
+LITENPU_JOB_MAGIC       = 0x424A584C  # Little-endian ASCII "LXJB".
+LITENPU_JOB_ABI_VERSION = 2           # v2 job scheduler ABI.
 
-LITEXNN_SERIAL_SYNC     = 0x4C58534C  # Little-endian ASCII "LXSL".
-LITEXNN_SERIAL_ACK      = 0x06
-LITEXNN_SERIAL_NAK      = 0x15
+LITENPU_SERIAL_SYNC     = 0x4C58534C  # Little-endian ASCII "LXSL".
+LITENPU_SERIAL_ACK      = 0x06
+LITENPU_SERIAL_NAK      = 0x15
 
 # Format & Operator Enumerations -------------------------------------------------------------------
 
@@ -517,7 +517,7 @@ class HWFeature(IntFlag):
                 op = tok
                 continue
             key = tok.lower()
-            for prefix in ("litexnn_feat_", "hwfeature.", "feat_"):
+            for prefix in ("litenpu_feat_", "hwfeature.", "feat_"):
                 if key.startswith(prefix):
                     key = key[len(prefix):]
                     break
@@ -594,18 +594,18 @@ class SerialCmd(IntEnum):
     REPLY        = 0x80
 
 
-LITEXNN_SERIAL_CMD_PING         = int(SerialCmd.PING)
-LITEXNN_SERIAL_CMD_LOAD_PKG     = int(SerialCmd.LOAD_PKG)
-LITEXNN_SERIAL_CMD_LOAD_IN      = int(SerialCmd.LOAD_IN)
-LITEXNN_SERIAL_CMD_RUN          = int(SerialCmd.RUN)
-LITEXNN_SERIAL_CMD_WRITE_MEM    = int(SerialCmd.WRITE_MEM)
-LITEXNN_SERIAL_CMD_READ_MEM     = int(SerialCmd.READ_MEM)
-LITEXNN_SERIAL_CMD_ADD_JOB      = int(SerialCmd.ADD_JOB)
-LITEXNN_SERIAL_CMD_REMOVE_JOB   = int(SerialCmd.REMOVE_JOB)
-LITEXNN_SERIAL_CMD_QUERY_STATUS = int(SerialCmd.QUERY_STATUS)
-LITEXNN_SERIAL_CMD_SET_TABLE    = int(SerialCmd.SET_TABLE)
-LITEXNN_SERIAL_CMD_REBOOT       = int(SerialCmd.REBOOT)
-LITEXNN_SERIAL_CMD_REPLY        = int(SerialCmd.REPLY)
+LITENPU_SERIAL_CMD_PING         = int(SerialCmd.PING)
+LITENPU_SERIAL_CMD_LOAD_PKG     = int(SerialCmd.LOAD_PKG)
+LITENPU_SERIAL_CMD_LOAD_IN      = int(SerialCmd.LOAD_IN)
+LITENPU_SERIAL_CMD_RUN          = int(SerialCmd.RUN)
+LITENPU_SERIAL_CMD_WRITE_MEM    = int(SerialCmd.WRITE_MEM)
+LITENPU_SERIAL_CMD_READ_MEM     = int(SerialCmd.READ_MEM)
+LITENPU_SERIAL_CMD_ADD_JOB      = int(SerialCmd.ADD_JOB)
+LITENPU_SERIAL_CMD_REMOVE_JOB   = int(SerialCmd.REMOVE_JOB)
+LITENPU_SERIAL_CMD_QUERY_STATUS = int(SerialCmd.QUERY_STATUS)
+LITENPU_SERIAL_CMD_SET_TABLE    = int(SerialCmd.SET_TABLE)
+LITENPU_SERIAL_CMD_REBOOT       = int(SerialCmd.REBOOT)
+LITENPU_SERIAL_CMD_REPLY        = int(SerialCmd.REPLY)
 
 
 class JobState(IntEnum):
@@ -627,7 +627,7 @@ class JobFlags(IntFlag):
 
 
 class SchedDebugLevel(IntEnum):
-    """Compile-time scheduler console telemetry & profiling verbosity (`LITEXNN_SCHED_DEBUG`)."""
+    """Compile-time scheduler console telemetry & profiling verbosity (`LITENPU_SCHED_DEBUG`)."""
     SILENT  = 0  # Suppresses all boot/stage/telemetry text output (pure binary LXSL).
     INFO    = 1  # Default: stage transitions, completion progress & job/batch bottleneck breakdown.
     PROFILE = 2  # Verbose: adds per-layer shape, padding utilization & cycle/stall profiler.
@@ -648,15 +648,15 @@ class SchedDebugLevel(IntEnum):
             "0":                           cls.SILENT,
             "silent":                      cls.SILENT,
             "off":                         cls.SILENT,
-            "litexnn_sched_debug_silent":  cls.SILENT,
+            "litenpu_sched_debug_silent":  cls.SILENT,
             "1":                           cls.INFO,
             "info":                        cls.INFO,
             "on":                          cls.INFO,
-            "litexnn_sched_debug_info":    cls.INFO,
+            "litenpu_sched_debug_info":    cls.INFO,
             "2":                           cls.PROFILE,
             "profile":                     cls.PROFILE,
             "verbose":                     cls.PROFILE,
-            "litexnn_sched_debug_profile": cls.PROFILE,
+            "litenpu_sched_debug_profile": cls.PROFILE,
         }
         if raw in alias_map:
             return alias_map[raw]
@@ -667,15 +667,15 @@ class SchedDebugLevel(IntEnum):
     @property
     def c_macro_name(self) -> str:
         return {
-            SchedDebugLevel.SILENT:  "LITEXNN_SCHED_DEBUG_SILENT",
-            SchedDebugLevel.INFO:    "LITEXNN_SCHED_DEBUG_INFO",
-            SchedDebugLevel.PROFILE: "LITEXNN_SCHED_DEBUG_PROFILE",
+            SchedDebugLevel.SILENT:  "LITENPU_SCHED_DEBUG_SILENT",
+            SchedDebugLevel.INFO:    "LITENPU_SCHED_DEBUG_INFO",
+            SchedDebugLevel.PROFILE: "LITENPU_SCHED_DEBUG_PROFILE",
         }[self]
 
 
-LITEXNN_SCHED_DEBUG_SILENT  = int(SchedDebugLevel.SILENT)
-LITEXNN_SCHED_DEBUG_INFO    = int(SchedDebugLevel.INFO)
-LITEXNN_SCHED_DEBUG_PROFILE = int(SchedDebugLevel.PROFILE)
+LITENPU_SCHED_DEBUG_SILENT  = int(SchedDebugLevel.SILENT)
+LITENPU_SCHED_DEBUG_INFO    = int(SchedDebugLevel.INFO)
+LITENPU_SCHED_DEBUG_PROFILE = int(SchedDebugLevel.PROFILE)
 
 
 # Hardware Capability Descriptor -------------------------------------------------------------------
@@ -699,8 +699,8 @@ def _dtypes_from_mask(mask: int) -> tuple[DType, ...]:
 
 @dataclass(frozen=True)
 class HardwareConfig:
-    """Static parameterization of a synthesized LiteXNN Tile Engine instance."""
-    abi_version:         int                        = LITEXNN_ABI_VERSION
+    """Static parameterization of a synthesized LiteNPU Tile Engine instance."""
+    abi_version:         int                        = LITENPU_ABI_VERSION
     tile_m:              int                        = 16
     tile_n:              int                        = 16
     tile_k:              int                        = 16
@@ -781,7 +781,7 @@ class HardwareConfig:
             )
         if (
             self.onchip_arena_bytes < 0 or
-            (self.onchip_arena_bytes > 0 and (self.onchip_arena_bytes % max(dma_bytes, LITEXNN_ALIGN_BYTES)) != 0) or
+            (self.onchip_arena_bytes > 0 and (self.onchip_arena_bytes % max(dma_bytes, LITENPU_ALIGN_BYTES)) != 0) or
             self.onchip_arena_bytes > (0xFFFF * 1024)
         ):
             raise ValueError(
@@ -926,13 +926,13 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
         feats = HWFeature.parse(int(m_cfg["feature_mask"]))
     elif "features" in m_cfg and m_cfg["features"] is not None:
         feats = HWFeature.parse(m_cfg["features"])
-    elif isinstance(constants.get("litexnn_feature_mask"), int):
-        feats = HWFeature.parse(int(constants["litexnn_feature_mask"]))
-    elif "litexnn_features_expr" in constants:
-        feats = HWFeature.parse(str(constants["litexnn_features_expr"]).strip('"'))
-    elif "dtype_mask" in m_cfg or "litexnn_dtype_mask" in constants:
+    elif isinstance(constants.get("litenpu_feature_mask"), int):
+        feats = HWFeature.parse(int(constants["litenpu_feature_mask"]))
+    elif "litenpu_features_expr" in constants:
+        feats = HWFeature.parse(str(constants["litenpu_features_expr"]).strip('"'))
+    elif "dtype_mask" in m_cfg or "litenpu_dtype_mask" in constants:
         # Legacy manifest/csr.csv without explicit feature_mask: infer CORE_BASE if only INT8 is set.
-        dm_legacy = _get_int("dtype_mask", "litexnn_dtype_mask", 1 << int(DType.INT8))
+        dm_legacy = _get_int("dtype_mask", "litenpu_dtype_mask", 1 << int(DType.INT8))
         feats = HWFeature.CNN if (dm_legacy & (1 << int(DType.UINT8))) else HWFeature.CORE_BASE
     else:
         feats = d_cfg.features
@@ -940,16 +940,16 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
     dtypes_override: tuple[DType, ...] | None = None
     if "dtype_mask" in m_cfg and m_cfg["dtype_mask"] is not None:
         dtypes_override = _dtypes_from_mask(int(m_cfg["dtype_mask"]))
-    elif isinstance(constants.get("litexnn_dtype_mask"), int):
-        dtypes_override = _dtypes_from_mask(int(constants["litexnn_dtype_mask"]))
+    elif isinstance(constants.get("litenpu_dtype_mask"), int):
+        dtypes_override = _dtypes_from_mask(int(constants["litenpu_dtype_mask"]))
 
-    onchip_bytes_val = _get_int("onchip_arena_bytes", "litexnn_onchip_arena_bytes", -1)
+    onchip_bytes_val = _get_int("onchip_arena_bytes", "litenpu_onchip_arena_bytes", -1)
     if onchip_bytes_val < 0:
-        onchip_kb_val = _get_int("onchip_arena_kb", "litexnn_onchip_arena_kb", -1)
+        onchip_kb_val = _get_int("onchip_arena_kb", "litenpu_onchip_arena_kb", -1)
         onchip_bytes_val = (onchip_kb_val * 1024) if onchip_kb_val >= 0 else d_cfg.onchip_arena_bytes
 
-    vram_lo = _get_int("vram_bytes_lo", "litexnn_vram_bytes_lo", -1)
-    vram_hi = _get_int("vram_bytes_hi", "litexnn_vram_bytes_hi", -1)
+    vram_lo = _get_int("vram_bytes_lo", "litenpu_vram_bytes_lo", -1)
+    vram_hi = _get_int("vram_bytes_hi", "litenpu_vram_bytes_hi", -1)
     if "vram_bytes" in m_cfg and m_cfg["vram_bytes"] is not None:
         vram_bytes_val = int(m_cfg["vram_bytes"])
     elif vram_lo >= 0 or vram_hi >= 0:
@@ -957,8 +957,8 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
     else:
         vram_bytes_val = d_cfg.vram_bytes
 
-    dma_off_lo = _get_int("dma_phys_offset_lo", "litexnn_dma_phys_offset_lo", -1)
-    dma_off_hi = _get_int("dma_phys_offset_hi", "litexnn_dma_phys_offset_hi", -1)
+    dma_off_lo = _get_int("dma_phys_offset_lo", "litenpu_dma_phys_offset_lo", -1)
+    dma_off_hi = _get_int("dma_phys_offset_hi", "litenpu_dma_phys_offset_hi", -1)
     if "dma_phys_offset" in m_cfg and m_cfg["dma_phys_offset"] is not None:
         dma_phys_offset_val = int(m_cfg["dma_phys_offset"])
     elif dma_off_lo >= 0 or dma_off_hi >= 0:
@@ -969,29 +969,29 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
     mem_local_val = bool(
         m_cfg["mem_is_device_local"]
         if ("mem_is_device_local" in m_cfg and m_cfg["mem_is_device_local"] is not None) else
-        _get_int("mem_is_device_local", "litexnn_mem_is_device_local", int(d_cfg.mem_is_device_local))
+        _get_int("mem_is_device_local", "litenpu_mem_is_device_local", int(d_cfg.mem_is_device_local))
     )
 
     cfg = HardwareConfig(
-        abi_version         = _get_int("abi_version",      "litexnn_hw_abi_version",   d_cfg.abi_version),
-        tile_m              = _get_int("tile_m",           "litexnn_tile_m",           d_cfg.tile_m),
-        tile_n              = _get_int("tile_n",           "litexnn_tile_n",           d_cfg.tile_n),
-        tile_k              = _get_int("tile_k",           "litexnn_tile_k",           d_cfg.tile_k),
-        simd_k              = _get_int("simd_k",           "litexnn_simd_k",           d_cfg.simd_k),
-        lanes_n             = _get_int("lanes_n",          "litexnn_lanes_n",          d_cfg.lanes_n),
-        dma_bus_width       = _get_int("dma_bus_width",    "litexnn_dma_bus_width",    d_cfg.dma_bus_width),
-        num_engines         = _get_int("num_engines",      "litexnn_num_engines",      d_cfg.num_engines),
+        abi_version         = _get_int("abi_version",      "litenpu_hw_abi_version",   d_cfg.abi_version),
+        tile_m              = _get_int("tile_m",           "litenpu_tile_m",           d_cfg.tile_m),
+        tile_n              = _get_int("tile_n",           "litenpu_tile_n",           d_cfg.tile_n),
+        tile_k              = _get_int("tile_k",           "litenpu_tile_k",           d_cfg.tile_k),
+        simd_k              = _get_int("simd_k",           "litenpu_simd_k",           d_cfg.simd_k),
+        lanes_n             = _get_int("lanes_n",          "litenpu_lanes_n",          d_cfg.lanes_n),
+        dma_bus_width       = _get_int("dma_bus_width",    "litenpu_dma_bus_width",    d_cfg.dma_bus_width),
+        num_engines         = _get_int("num_engines",      "litenpu_num_engines",      d_cfg.num_engines),
         features            = feats,
         supported_dtypes    = dtypes_override,
-        sp_linebuf_bytes    = _get_int("sp_linebuf_bytes", "litexnn_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
-        pw_chunk_bytes      = _get_int("pw_chunk_bytes",   "litexnn_pw_chunk_bytes",   d_cfg.pw_chunk_bytes),
+        sp_linebuf_bytes    = _get_int("sp_linebuf_bytes", "litenpu_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
+        pw_chunk_bytes      = _get_int("pw_chunk_bytes",   "litenpu_pw_chunk_bytes",   d_cfg.pw_chunk_bytes),
         onchip_arena_bytes  = onchip_bytes_val,
-        phys_addr_width     = _get_int("phys_addr_width",  "litexnn_phys_addr_bits",   d_cfg.phys_addr_width),
+        phys_addr_width     = _get_int("phys_addr_width",  "litenpu_phys_addr_bits",   d_cfg.phys_addr_width),
         mem_is_device_local = mem_local_val,
         vram_bytes          = vram_bytes_val,
         dma_phys_offset     = dma_phys_offset_val,
-        cmdq_fifo_depth     = _get_int("cmdq_fifo_depth",  "litexnn_cmdq_depth",       d_cfg.cmdq_fifo_depth),
-        max_ring_order      = _get_int("max_ring_order",   "litexnn_max_ring_order",   d_cfg.max_ring_order),
+        cmdq_fifo_depth     = _get_int("cmdq_fifo_depth",  "litenpu_cmdq_depth",       d_cfg.cmdq_fifo_depth),
+        max_ring_order      = _get_int("max_ring_order",   "litenpu_max_ring_order",   d_cfg.max_ring_order),
     )
     cfg.validate()
     return cfg
@@ -1091,12 +1091,12 @@ def requantize_int32(
 
 @dataclass
 class PackageHeader:
-    """64-byte little-endian header at offset 0 of `litexnn_pkg.bin`."""
+    """64-byte little-endian header at offset 0 of `litenpu_pkg.bin`."""
     STRUCT_FMT = "<IIIIIIIIIbbbbBBBBIIIII"
     SIZE_BYTES = 64
 
-    magic:            int = LITEXNN_PKG_MAGIC
-    abi_version:      int = LITEXNN_ABI_VERSION
+    magic:            int = LITENPU_PKG_MAGIC
+    abi_version:      int = LITENPU_ABI_VERSION
     flags:            int = 0
     num_layers:       int = 0
     arena_bytes:      int = 0  # Required DDR activation + im2col scratch arena size in bytes.
@@ -1175,11 +1175,11 @@ class PackageHeader:
         if out_dt != int(DType.UINT8):
             fields[16] = struct.unpack("<b", bytes([fields[16]]))[0]
         hdr = cls(*fields)
-        if hdr.magic != LITEXNN_PKG_MAGIC:
-            raise ValueError(f"Invalid LiteXNN package magic: 0x{hdr.magic:08x}.")
-        if hdr.abi_version != LITEXNN_ABI_VERSION:
+        if hdr.magic != LITENPU_PKG_MAGIC:
+            raise ValueError(f"Invalid LiteNPU package magic: 0x{hdr.magic:08x}.")
+        if hdr.abi_version != LITENPU_ABI_VERSION:
             raise ValueError(
-                f"Unsupported LiteXNN ABI version {hdr.abi_version} (expected {LITEXNN_ABI_VERSION})."
+                f"Unsupported LiteNPU ABI version {hdr.abi_version} (expected {LITENPU_ABI_VERSION})."
             )
         return hdr
 
@@ -1197,7 +1197,7 @@ def _from_s8_for_dtype(val: int, dt_code: int) -> int:
 
 @dataclass
 class LayerDesc:
-    """64-byte little-endian descriptor per topological layer in `litexnn_pkg.bin`."""
+    """64-byte little-endian descriptor per topological layer in `litenpu_pkg.bin`."""
     STRUCT_FMT = "<BBBBHHHHHHHHHHHHIIIIIIhhbbBBBBBB"
     SIZE_BYTES = 64
 
@@ -1374,12 +1374,12 @@ class ChannelEpilogue:
 
 @dataclass
 class JobTableHeader:
-    """64-byte little-endian header at offset 0 of a DDR job scheduler table (`litexnn_job_table_t`)."""
+    """64-byte little-endian header at offset 0 of a DDR job scheduler table (`litenpu_job_table_t`)."""
     STRUCT_FMT = "<IIIiIIiiIIIIIIII"
     SIZE_BYTES = 64
 
-    magic:               int = LITEXNN_JOB_MAGIC
-    abi_version:         int = LITEXNN_JOB_ABI_VERSION
+    magic:               int = LITENPU_JOB_MAGIC
+    abi_version:         int = LITENPU_JOB_ABI_VERSION
     capacity:            int = 64
     boot_pending:        int = 0
     default_arena_addr:  int = 0
@@ -1422,19 +1422,19 @@ class JobTableHeader:
         if len(buf) < cls.SIZE_BYTES:
             raise ValueError(f"Buffer too short for JobTableHeader ({len(buf)} < {cls.SIZE_BYTES}).")
         hdr = cls(*struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
-        if hdr.magic != LITEXNN_JOB_MAGIC:
-            raise ValueError(f"Invalid LiteXNN job table magic: 0x{hdr.magic:08x}.")
-        if hdr.abi_version != LITEXNN_JOB_ABI_VERSION:
+        if hdr.magic != LITENPU_JOB_MAGIC:
+            raise ValueError(f"Invalid LiteNPU job table magic: 0x{hdr.magic:08x}.")
+        if hdr.abi_version != LITENPU_JOB_ABI_VERSION:
             raise ValueError(
-                f"Unsupported LiteXNN job table ABI version {hdr.abi_version} "
-                f"(expected {LITEXNN_JOB_ABI_VERSION})."
+                f"Unsupported LiteNPU job table ABI version {hdr.abi_version} "
+                f"(expected {LITENPU_JOB_ABI_VERSION})."
             )
         return hdr
 
 
 @dataclass
 class JobDesc:
-    """64-byte little-endian per-slot job descriptor (`litexnn_job_desc_t`)."""
+    """64-byte little-endian per-slot job descriptor (`litenpu_job_desc_t`)."""
     STRUCT_FMT = "<IBbHIIIIIIIIiIQQ"
     SIZE_BYTES = 64
 
@@ -1486,7 +1486,7 @@ class JobDesc:
 
 @dataclass(init=False)
 class HWTileDesc:
-    """64-byte (`16 x uint32`, `512-bit`) little-endian hardware `CommandRing` tile descriptor (`litexnn_hw_tile_desc_t`)."""
+    """64-byte (`16 x uint32`, `512-bit`) little-endian hardware `CommandRing` tile descriptor (`litenpu_hw_tile_desc_t`)."""
     STRUCT_FMT = "<16I"
     SIZE_BYTES = 64
 
@@ -1663,21 +1663,21 @@ def unpack_job_table(buf: bytes) -> tuple[JobTableHeader, list[JobDesc]]:
     return hdr, jobs
 
 
-def align_up(value: int, alignment: int = LITEXNN_ALIGN_BYTES) -> int:
+def align_up(value: int, alignment: int = LITENPU_ALIGN_BYTES) -> int:
     """Round `value` up to the next multiple of `alignment`."""
     return ((value + alignment - 1) // alignment) * alignment
 
 
 def needs_anti_conflict_pad64(row_bytes: int) -> bool:
     """Return True when `row_bytes` (`>= 1024` and `% 512 == 0`) triggers DDR same-bank page thrashing."""
-    return int(row_bytes) >= LITEXNN_PAD64_MIN_STRIDE and (int(row_bytes) % LITEXNN_PAD64_CONFLICT_MOD) == 0
+    return int(row_bytes) >= LITENPU_PAD64_MIN_STRIDE and (int(row_bytes) % LITENPU_PAD64_CONFLICT_MOD) == 0
 
 
 def anti_conflict_row_stride(row_bytes: int) -> int:
     """Pad conflict-prone `$2^k$` / `512B`-multiple row strides (`>= 1024B`) by `+64` bytes."""
     rb = int(row_bytes)
     if needs_anti_conflict_pad64(rb):
-        return align_up(rb, LITEXNN_ALIGN_BYTES) + LITEXNN_PAD64_EXTRA_BYTES
+        return align_up(rb, LITENPU_ALIGN_BYTES) + LITENPU_PAD64_EXTRA_BYTES
     return rb
 
 
@@ -2050,7 +2050,7 @@ def pack_norm_epilogue_records(
     gamma_q16: np.ndarray | int,
     beta_q16: np.ndarray | int | None = None,
     per_channel: bool = True,
-    align: int = LITEXNN_ALIGN_BYTES,
+    align: int = LITENPU_ALIGN_BYTES,
 ) -> bytes:
     """Pack `(eps_q16, gamma_q16, beta_q16)` into standard 12-byte `ChannelEpilogue` records.
 

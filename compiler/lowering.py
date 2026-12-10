@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Tile padding, canonical weight packing, and `GraphIR -> LoweredProgram` lowering (Unit U2)."""
@@ -11,13 +11,13 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from litexnn.common import (
+from litenpu.common import (
     GATHER_R0_CONST_INDICES,
     GATHER_R0_WEIGHT_TABLE,
     LAYER_SPACE_IN_ONCHIP,
     LAYER_SPACE_IN2_ONCHIP,
     LAYER_SPACE_OUT_ONCHIP,
-    LITEXNN_ALIGN_BYTES,
+    LITENPU_ALIGN_BYTES,
     LOWBIT_GROUP_SIZES,
     R0_PAD64_IN2,
     SOFTMAX_R0_CAUSAL_MASK,
@@ -48,8 +48,8 @@ from litexnn.common import (
     pack_weights_w4_to_tiles,
     quantize_multiplier,
 )
-from litexnn.compiler.ir import GraphIR, LayerIR
-from litexnn.compiler.lowering_passes import (
+from litenpu.compiler.ir import GraphIR, LayerIR
+from litenpu.compiler.lowering_passes import (
     ArenaAllocation,
     _bmm_can_hw,
     _bmm_dims,
@@ -217,7 +217,7 @@ class _PackageBlobBuilder:
 
     def append_weights(self, raw: bytes) -> int:
         off     = self.weights_cursor
-        pad_len = align_up(len(raw), LITEXNN_ALIGN_BYTES) - len(raw)
+        pad_len = align_up(len(raw), LITENPU_ALIGN_BYTES) - len(raw)
         self.weights_chunks.append(raw + b"\x00" * pad_len)
         self.weights_cursor += len(raw) + pad_len
         return off
@@ -226,14 +226,14 @@ class _PackageBlobBuilder:
         self,
         raw: bytes,
         layer: LayerIR | None = None,
-        lut_align: int = LITEXNN_ALIGN_BYTES,
+        lut_align: int = LITENPU_ALIGN_BYTES,
     ) -> int:
         if layer is not None and layer.fused_lut:
             assert layer.lut_bytes is not None and len(layer.lut_bytes) == 256
             epi_pad = align_up(len(raw), lut_align) - len(raw)
             raw     = raw + (b"\x00" * epi_pad) + layer.lut_bytes
         off     = self.epilogue_cursor
-        pad_len = align_up(len(raw), LITEXNN_ALIGN_BYTES) - len(raw)
+        pad_len = align_up(len(raw), LITENPU_ALIGN_BYTES) - len(raw)
         self.epilogue_chunks.append(raw + b"\x00" * pad_len)
         self.epilogue_cursor += len(raw) + pad_len
         return off

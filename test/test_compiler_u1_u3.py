@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Automated unit tests for LiteXNN Compiler Units U1, U2, and U3."""
+"""Automated unit tests for LiteNPU Compiler Units U1, U2, and U3."""
 
 import json
 import os
@@ -18,15 +18,15 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
 
-from examples.mnist_int8.train_export import build_and_export_mnist_demo
-from litexnn.common import (
-    LITEXNN_ALIGN_BYTES,
+from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
     HardwareConfig,
     LayerFlags,
     OpType,
     get_build_dir,
 )
-from litexnn.compiler import (
+from litenpu.compiler import (
     GoldenTileEmulator,
     compile_onnx_to_package,
     dequantize_output,
@@ -40,7 +40,7 @@ from litexnn.compiler import (
     quantize_input_nchw_to_nhwc,
     unpack_weights_from_tiles,
 )
-from litexnn.compiler.cli import main as cli_main
+from litenpu.compiler.cli import main as cli_main
 
 
 def _run_ort_with_q_intermediates(onnx_path: str, x_batch: np.ndarray, q_tensor_names: list[str]) -> dict[str, np.ndarray]:
@@ -278,20 +278,20 @@ class TestCompilerU1ToU3(unittest.TestCase):
 
                 # 1. Verify 64-byte alignment everywhere.
                 hdr = compiled.header
-                self.assertEqual(len(compiled.pkg_bytes) % LITEXNN_ALIGN_BYTES, 0)
+                self.assertEqual(len(compiled.pkg_bytes) % LITENPU_ALIGN_BYTES, 0)
                 self.assertEqual(hdr.layers_offset, 64)
-                self.assertEqual(hdr.weights_offset % LITEXNN_ALIGN_BYTES, 0)
-                self.assertEqual(hdr.epilogue_offset % LITEXNN_ALIGN_BYTES, 0)
-                self.assertEqual(hdr.arena_bytes % LITEXNN_ALIGN_BYTES, 0)
-                self.assertEqual(hdr.input_offset % LITEXNN_ALIGN_BYTES, 0)
-                self.assertEqual(hdr.output_offset % LITEXNN_ALIGN_BYTES, 0)
+                self.assertEqual(hdr.weights_offset % LITENPU_ALIGN_BYTES, 0)
+                self.assertEqual(hdr.epilogue_offset % LITENPU_ALIGN_BYTES, 0)
+                self.assertEqual(hdr.arena_bytes % LITENPU_ALIGN_BYTES, 0)
+                self.assertEqual(hdr.input_offset % LITENPU_ALIGN_BYTES, 0)
+                self.assertEqual(hdr.output_offset % LITENPU_ALIGN_BYTES, 0)
 
                 for desc in compiled.lowered.layer_descs:
-                    self.assertEqual(desc.in_arena_off % LITEXNN_ALIGN_BYTES, 0)
-                    self.assertEqual(desc.out_arena_off % LITEXNN_ALIGN_BYTES, 0)
-                    self.assertEqual(desc.in2_arena_off % LITEXNN_ALIGN_BYTES, 0)
-                    self.assertEqual(desc.weight_pkg_off % LITEXNN_ALIGN_BYTES, 0)
-                    self.assertEqual(desc.epilogue_pkg_off % LITEXNN_ALIGN_BYTES, 0)
+                    self.assertEqual(desc.in_arena_off % LITENPU_ALIGN_BYTES, 0)
+                    self.assertEqual(desc.out_arena_off % LITENPU_ALIGN_BYTES, 0)
+                    self.assertEqual(desc.in2_arena_off % LITENPU_ALIGN_BYTES, 0)
+                    self.assertEqual(desc.weight_pkg_off % LITENPU_ALIGN_BYTES, 0)
+                    self.assertEqual(desc.epilogue_pkg_off % LITENPU_ALIGN_BYTES, 0)
 
                 # 2. Verify liveness non-overlap across all execution steps.
                 plan = compiled.lowered.arena_plan

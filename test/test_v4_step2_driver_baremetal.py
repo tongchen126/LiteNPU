@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Canonical v4 Step 2 unit tests: freestanding C99 driver, >4GB multi-core mock & bare-metal demos."""
@@ -18,8 +18,8 @@ import subprocess
 import sys
 import unittest
 
-from litexnn.common import get_build_dir, get_tool_env
-from litexnn.driver import (
+from litenpu.common import get_build_dir, get_tool_env
+from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
     get_driver_include_dir,
@@ -95,11 +95,11 @@ _MOCK_HARNESS_C = r"""
 #include <stdio.h>
 #include <string.h>
 
-#include "litexnn_driver.h"
-#include "litexnn_cmd_builder.h"
-#include "litexnn_scheduler.h"
-#include "litexnn_internal.h"
-#include "litexnn_demo_suite.h"
+#include "litenpu_driver.h"
+#include "litenpu_cmd_builder.h"
+#include "litenpu_scheduler.h"
+#include "litenpu_internal.h"
+#include "litenpu_demo_suite.h"
 
 static void harness_log(void *ctx, const char *msg)
 {
@@ -112,62 +112,62 @@ static void harness_log(void *ctx, const char *msg)
 int main(void)
 {
     const char *uri = "mock://?cores=2&base=0x200000000&device_local=1&features=0x1f";
-    litexnn_device_t *dev = NULL;
-    litexnn_bo_t *probe_bo = NULL;
-    litexnn_bo_t *fault_bo = NULL;
-    litexnn_demo_summary_t summary;
-    litexnn_sched_stats_t stats_before;
-    litexnn_sched_stats_t stats_after;
-    litexnn_hw_tile_desc_t descs[64] __attribute__((aligned(64)));
-    litexnn_cmd_graph_t graph;
-    litexnn_cmd_builder_t bld;
-    litexnn_core_caps_t caps0;
-    litexnn_dma_2d_params_t copy_p;
-    litexnn_binding_table_t bt;
-    litexnn_submit_opts_t opts;
-    litexnn_fence_t fence;
+    litenpu_device_t *dev = NULL;
+    litenpu_bo_t *probe_bo = NULL;
+    litenpu_bo_t *fault_bo = NULL;
+    litenpu_demo_summary_t summary;
+    litenpu_sched_stats_t stats_before;
+    litenpu_sched_stats_t stats_after;
+    litenpu_hw_tile_desc_t descs[64] __attribute__((aligned(64)));
+    litenpu_cmd_graph_t graph;
+    litenpu_cmd_builder_t bld;
+    litenpu_core_caps_t caps0;
+    litenpu_dma_2d_params_t copy_p;
+    litenpu_binding_table_t bt;
+    litenpu_submit_opts_t opts;
+    litenpu_fence_t fence;
     uint32_t log_lines = 0u;
     int rc;
 
-    rc = litexnn_open_uri(uri, NULL, &dev);
-    if (rc != LITEXNN_OK || dev == NULL) {
-        fprintf(stderr, "FAIL: litexnn_open_uri rc=%d\n", rc);
+    rc = litenpu_open_uri(uri, NULL, &dev);
+    if (rc != LITENPU_OK || dev == NULL) {
+        fprintf(stderr, "FAIL: litenpu_open_uri rc=%d\n", rc);
         return 10;
     }
 
-    if (litexnn_get_num_cores(dev) != 2u) {
-        fprintf(stderr, "FAIL: expected 2 cores, got %u\n", litexnn_get_num_cores(dev));
-        litexnn_close(dev);
+    if (litenpu_get_num_cores(dev) != 2u) {
+        fprintf(stderr, "FAIL: expected 2 cores, got %u\n", litenpu_get_num_cores(dev));
+        litenpu_close(dev);
         return 11;
     }
 
     /* Verify >4GB device-local allocation (`base >= 0x200000000`) requiring 64-bit OP_SET_BASE. */
-    rc = litexnn_bo_alloc(dev, LITEXNN_BO_WEIGHTS, 4096u, &probe_bo);
-    if (rc != LITEXNN_OK || probe_bo == NULL) {
-        fprintf(stderr, "FAIL: litexnn_bo_alloc rc=%d\n", rc);
-        litexnn_close(dev);
+    rc = litenpu_bo_alloc(dev, LITENPU_BO_WEIGHTS, 4096u, &probe_bo);
+    if (rc != LITENPU_OK || probe_bo == NULL) {
+        fprintf(stderr, "FAIL: litenpu_bo_alloc rc=%d\n", rc);
+        litenpu_close(dev);
         return 12;
     }
-    if (litexnn_bo_dev_addr(probe_bo) < 0x200000000ULL) {
+    if (litenpu_bo_dev_addr(probe_bo) < 0x200000000ULL) {
         fprintf(stderr, "FAIL: expected >4GB dev_addr, got 0x%llx\n",
-                (unsigned long long)litexnn_bo_dev_addr(probe_bo));
-        litexnn_bo_free(dev, probe_bo);
-        litexnn_close(dev);
+                (unsigned long long)litenpu_bo_dev_addr(probe_bo));
+        litenpu_bo_free(dev, probe_bo);
+        litenpu_close(dev);
         return 13;
     }
-    rc = litexnn_bo_free(dev, probe_bo);
-    if (rc != LITEXNN_OK) {
-        fprintf(stderr, "FAIL: litexnn_bo_free rc=%d\n", rc);
-        litexnn_close(dev);
+    rc = litenpu_bo_free(dev, probe_bo);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_bo_free rc=%d\n", rc);
+        litenpu_close(dev);
         return 14;
     }
 
     /* Execute all 4 cross-platform workloads at >4GB base across 2 parallel cores. */
     memset(&summary, 0, sizeof(summary));
-    rc = litexnn_demo_run_all(dev, harness_log, &log_lines, &summary);
-    if (rc != LITEXNN_OK) {
-        fprintf(stderr, "FAIL: litexnn_demo_run_all rc=%d failed=%u\n", rc, summary.workloads_failed);
-        litexnn_close(dev);
+    rc = litenpu_demo_run_all(dev, harness_log, &log_lines, &summary);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_demo_run_all rc=%d failed=%u\n", rc, summary.workloads_failed);
+        litenpu_close(dev);
         return 20;
     }
     if (summary.num_cores != 2u ||
@@ -180,100 +180,100 @@ int main(void)
                 "FAIL: summary mismatch cores=%u passed=%u failed=%u ulp=%u bytes=%llu logs=%u\n",
                 summary.num_cores, summary.workloads_hw_passed, summary.workloads_failed,
                 summary.max_ulp_diff, (unsigned long long)summary.checked_bytes, log_lines);
-        litexnn_close(dev);
+        litenpu_close(dev);
         return 21;
     }
     if (summary.per_core_completed[0] == 0ULL || summary.per_core_completed[1] == 0ULL) {
         fprintf(stderr, "FAIL: expected 2-core load distribution, got core0=%llu core1=%llu\n",
                 (unsigned long long)summary.per_core_completed[0],
                 (unsigned long long)summary.per_core_completed[1]);
-        litexnn_close(dev);
+        litenpu_close(dev);
         return 22;
     }
 
     /* Fault-inject DMA watchdog timeout on Core 1 and verify isolated soft_reset recovery. */
-    rc = litexnn_get_core_caps(dev, 0u, &caps0);
-    if (rc != LITEXNN_OK) {
-        fprintf(stderr, "FAIL: litexnn_get_core_caps rc=%d\n", rc);
-        litexnn_close(dev);
+    rc = litenpu_get_core_caps(dev, 0u, &caps0);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_get_core_caps rc=%d\n", rc);
+        litenpu_close(dev);
         return 29;
     }
-    rc = litexnn_bo_alloc(dev, LITEXNN_BO_ARENA, 4096u, &fault_bo);
-    if (rc != LITEXNN_OK || fault_bo == NULL) {
+    rc = litenpu_bo_alloc(dev, LITENPU_BO_ARENA, 4096u, &fault_bo);
+    if (rc != LITENPU_OK || fault_bo == NULL) {
         fprintf(stderr, "FAIL: fault_bo alloc rc=%d\n", rc);
-        litexnn_close(dev);
+        litenpu_close(dev);
         return 29;
     }
-    rc = litexnn_cmd_graph_init(&graph, descs, 64u, NULL, 0u);
-    if (rc != LITEXNN_OK) {
-        fprintf(stderr, "FAIL: litexnn_cmd_graph_init rc=%d\n", rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+    rc = litenpu_cmd_graph_init(&graph, descs, 64u, NULL, 0u);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_cmd_graph_init rc=%d\n", rc);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 29;
     }
-    rc = litexnn_cmd_builder_init_graph(&bld, &caps0, &graph);
-    if (rc != LITEXNN_OK) {
-        fprintf(stderr, "FAIL: litexnn_cmd_builder_init_graph rc=%d\n", rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+    rc = litenpu_cmd_builder_init_graph(&bld, &caps0, &graph);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_cmd_builder_init_graph rc=%d\n", rc);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 29;
     }
     memset(&copy_p, 0, sizeof(copy_p));
-    copy_p.submode        = LITEXNN_DMA_OP_COPY_2D;
-    copy_p.src            = litexnn_ptr_bo(fault_bo, 0u);
-    copy_p.dst            = litexnn_ptr_bo(fault_bo, 256u);
+    copy_p.submode        = LITENPU_DMA_OP_COPY_2D;
+    copy_p.src            = litenpu_ptr_bo(fault_bo, 0u);
+    copy_p.dst            = litenpu_ptr_bo(fault_bo, 256u);
     copy_p.num_rows       = 4u;
     copy_p.row_bytes      = 16u;
     copy_p.src_row_stride = 16u;
     copy_p.dst_row_stride = 16u;
-    rc = litexnn_emit_dma_2d(&bld, &copy_p);
-    if (rc == LITEXNN_OK) {
-        rc = litexnn_cmd_graph_finalize(&graph, true);
+    rc = litenpu_emit_dma_2d(&bld, &copy_p);
+    if (rc == LITENPU_OK) {
+        rc = litenpu_cmd_graph_finalize(&graph, true);
     }
-    if (rc != LITEXNN_OK) {
+    if (rc != LITENPU_OK) {
         fprintf(stderr, "FAIL: build dma_2d graph rc=%d\n", rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 29;
     }
-    litexnn_binding_init(&bt);
-    litexnn_binding_set_bo(&bt, LITEXNN_SPACE_ARENA, fault_bo);
+    litenpu_binding_init(&bt);
+    litenpu_binding_set_bo(&bt, LITENPU_SPACE_ARENA, fault_bo);
 
-    rc = litexnn_get_sched_stats(dev, &stats_before);
-    if (rc != LITEXNN_OK) {
-        fprintf(stderr, "FAIL: litexnn_get_sched_stats before rc=%d\n", rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+    rc = litenpu_get_sched_stats(dev, &stats_before);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_get_sched_stats before rc=%d\n", rc);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 30;
     }
 
-    rc = litexnn_mock_inject_error(dev, 1u, LITEXNN_STATUS_DMA_TIMEOUT, 0u);
-    if (rc != LITEXNN_OK) {
-        fprintf(stderr, "FAIL: litexnn_mock_inject_error rc=%d\n", rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+    rc = litenpu_mock_inject_error(dev, 1u, LITENPU_STATUS_DMA_TIMEOUT, 0u);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_mock_inject_error rc=%d\n", rc);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 31;
     }
 
-    litexnn_submit_opts_init_default(&opts);
+    litenpu_submit_opts_init_default(&opts);
     opts.preferred_core = 1u;
-    rc = litexnn_submit_graph(dev, &graph, &bt, &opts, &fence);
-    if (rc == LITEXNN_OK) {
-        rc = litexnn_wait(dev, fence, 500u);
+    rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
+    if (rc == LITENPU_OK) {
+        rc = litenpu_wait(dev, fence, 500u);
     }
-    if (rc != LITEXNN_ERR_HAL_TIMEOUT) {
-        fprintf(stderr, "FAIL: expected LITEXNN_ERR_HAL_TIMEOUT (%d), got %d\n",
-                LITEXNN_ERR_HAL_TIMEOUT, rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+    if (rc != LITENPU_ERR_HAL_TIMEOUT) {
+        fprintf(stderr, "FAIL: expected LITENPU_ERR_HAL_TIMEOUT (%d), got %d\n",
+                LITENPU_ERR_HAL_TIMEOUT, rc);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 32;
     }
 
-    rc = litexnn_get_sched_stats(dev, &stats_after);
-    if (rc != LITEXNN_OK) {
-        fprintf(stderr, "FAIL: litexnn_get_sched_stats after rc=%d\n", rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+    rc = litenpu_get_sched_stats(dev, &stats_after);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_get_sched_stats after rc=%d\n", rc);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 33;
     }
     if (stats_after.cores[1].watchdog_resets <= stats_before.cores[1].watchdog_resets ||
@@ -281,34 +281,34 @@ int main(void)
         fprintf(stderr, "FAIL: watchdog isolation mismatch c0=%u->%u c1=%u->%u\n",
                 stats_before.cores[0].watchdog_resets, stats_after.cores[0].watchdog_resets,
                 stats_before.cores[1].watchdog_resets, stats_after.cores[1].watchdog_resets);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 34;
     }
 
     /* Post-recovery dispatch on Core 1 + full 0-ULP re-verification. */
-    rc = litexnn_submit_graph(dev, &graph, &bt, &opts, &fence);
-    if (rc != LITEXNN_OK) {
+    rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
+    if (rc != LITENPU_OK) {
         fprintf(stderr, "FAIL: post-reset submit on core 1 rc=%d\n", rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 35;
     }
-    rc = litexnn_wait(dev, fence, 500u);
-    if (rc != LITEXNN_OK) {
+    rc = litenpu_wait(dev, fence, 500u);
+    if (rc != LITENPU_OK) {
         fprintf(stderr, "FAIL: post-reset wait on core 1 rc=%d\n", rc);
-        litexnn_bo_free(dev, fault_bo);
-        litexnn_close(dev);
+        litenpu_bo_free(dev, fault_bo);
+        litenpu_close(dev);
         return 36;
     }
-    litexnn_bo_free(dev, fault_bo);
+    litenpu_bo_free(dev, fault_bo);
 
     memset(&summary, 0, sizeof(summary));
-    rc = litexnn_demo_run_all(dev, NULL, NULL, &summary);
-    if (rc != LITEXNN_OK || summary.workloads_hw_passed != 4u || summary.max_ulp_diff != 0u) {
+    rc = litenpu_demo_run_all(dev, NULL, NULL, &summary);
+    if (rc != LITENPU_OK || summary.workloads_hw_passed != 4u || summary.max_ulp_diff != 0u) {
         fprintf(stderr, "FAIL: post-reset demo suite rc=%d passed=%u ulp=%u\n",
                 rc, summary.workloads_hw_passed, summary.max_ulp_diff);
-        litexnn_close(dev);
+        litenpu_close(dev);
         return 37;
     }
 
@@ -320,7 +320,7 @@ int main(void)
            (unsigned long long)summary.per_core_completed[1],
            stats_after.cores[1].watchdog_resets);
 
-    litexnn_close(dev);
+    litenpu_close(dev);
     return 0;
 }
 """
@@ -359,7 +359,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 
             for loc in loc_inc_re.findall(stripped):
                 self.assertTrue(
-                    loc.startswith("litexnn_"),
+                    loc.startswith("litenpu_"),
                     f"Unexpected local #include \"{loc}\" in {path}",
                 )
 
@@ -451,7 +451,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
             + [
                 bak_dir / "mock_tile_exec.c",
                 bak_dir / "backend_mock.c",
-                suite_dir / "litexnn_demo_suite.c",
+                suite_dir / "litenpu_demo_suite.c",
             ]
         )
 
@@ -514,7 +514,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
             soc_dir = _PREBUILT_SOC_2C
         else:
             soc_dir = _WORK_ROOT / "soc_2c"
-            target_py = _REPO_ROOT / "targets" / "xc7k70t_litexnn_baremetal.py"
+            target_py = _REPO_ROOT / "targets" / "xc7k70t_litenpu_baremetal.py"
             elab_proc = subprocess.run(
                 [
                     sys.executable,

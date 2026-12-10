@@ -1,20 +1,20 @@
 /*
- * This file is part of LiteXNN.
+ * This file is part of LiteNPU.
  *
- * Copyright (c) 2026 LiteXNN Contributors
+ * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Auto-Running Onboard Boot Micro-Core ROM (`pcie_boot_rom.bin`) for
- * `targets/xc7k70t_litexnn_pcie.py` (XC7K70T PCIe x4 Accelerator):
+ * `targets/xc7k70t_litenpu_pcie.py` (XC7K70T PCIe x4 Accelerator):
  *   1. Initializes J7 UART (`115200 8N1`) and prints boot banner;
  *   2. Runs `sdram_init()` (`liblitedram`) to calibrate 32-bit DDR2-800 Read-Leveling;
- *   3. Verifies `LiteXNNCore` ABI v3, feature mask, `HW_TOPOLOGY` (`mem_is_device_local == 1`,
+ *   3. Verifies `LiteNPUCore` ABI v3, feature mask, `HW_TOPOLOGY` (`mem_is_device_local == 1`,
  *      `phys_addr_bits == 48`), and synthesized `vram_bytes`;
  *   4. Executes an onboard `CommandRing v2` 0-ULP self-test in DDR2 exercising 64-bit
  *      `OP_SET_BASE` relocation registers, `SpaceID=7` On-Chip BRAM Scratchpad write+read,
  *      `INT8 GEMM` tile execution + 64-bit `RequantEpilogue`, `IRQ_FENCE=1`, `completed_seq`,
  *      and `W1C` `irq_status` clear;
- *   5. Resets/clears `LiteXNNCore` + `VRAMDMABridge` + `LitePCIeMSI` cleanly for Host PCIe
+ *   5. Resets/clears `LiteNPUCore` + `VRAMDMABridge` + `LitePCIeMSI` cleanly for Host PCIe
  *      takeover, reports XADC die temperature & VCCINT, and idles passively.
  */
 
@@ -30,14 +30,14 @@
 #include <liblitedram/sdram.h>
 #include <system.h>
 
-#include "litexnn_abi.h"
-#include "litexnn_hal.h"
+#include "litenpu_abi.h"
+#include "litenpu_hal.h"
 
 #ifndef MAIN_RAM_BASE
 #define MAIN_RAM_BASE 0x40000000UL
 #endif
 
-/* LiteXNN CSR byte offsets within `CSR_LITEXNN_BASE` (`0x00..0xD8`) */
+/* LiteNPU CSR byte offsets within `CSR_LITENPU_BASE` (`0x00..0xD8`) */
 #define REG_CAPS0_OFF              0x00u
 #define REG_CAPS1_OFF              0x04u
 #define REG_DTYPE_MASK_OFF         0x08u
@@ -85,12 +85,12 @@
 
 static inline uint32_t lxnn_rd(uint32_t off)
 {
-    return *(volatile const uint32_t *)((uintptr_t)CSR_LITEXNN_BASE + (uintptr_t)off);
+    return *(volatile const uint32_t *)((uintptr_t)CSR_LITENPU_BASE + (uintptr_t)off);
 }
 
 static inline void lxnn_wr(uint32_t off, uint32_t val)
 {
-    *(volatile uint32_t *)((uintptr_t)CSR_LITEXNN_BASE + (uintptr_t)off) = val;
+    *(volatile uint32_t *)((uintptr_t)CSR_LITENPU_BASE + (uintptr_t)off) = val;
 }
 
 static inline volatile uint8_t *vram_cpu_ptr(uint64_t vram_off)
@@ -145,7 +145,7 @@ static int8_t ref_requant_elem(
 static void ref_gemm_tile(
     const int8_t                     *x,
     const int8_t                     *w_nk,
-    const litexnn_channel_epilogue_t *epi,
+    const litenpu_channel_epilogue_t *epi,
     int8_t                           *y,
     uint32_t                          tm,
     uint32_t                          tn,
@@ -191,18 +191,18 @@ static void pack_weight_tile(
     }
 }
 
-static void reset_litexnn_for_host(void)
+static void reset_litenpu_for_host(void)
 {
     lxnn_wr(REG_IRQ_ENABLE_OFF, 0u);
-    lxnn_wr(REG_CMDQ_CTRL_OFF, LITEXNN_CMDQ_CTRL_ABORT);
-    lxnn_wr(REG_CTRL_OFF, LITEXNN_CTRL_SOFT_RESET);
+    lxnn_wr(REG_CMDQ_CTRL_OFF, LITENPU_CMDQ_CTRL_ABORT);
+    lxnn_wr(REG_CTRL_OFF, LITENPU_CTRL_SOFT_RESET);
 
     for (uint32_t poll = 0u; poll < POLL_LIMIT_CYCLES; ++poll) {
         uint32_t st  = lxnn_rd(REG_STATUS_OFF);
         uint32_t qst = lxnn_rd(REG_CMDQ_STATUS_OFF);
-        if (((st & LITEXNN_STATUS_BUSY) == 0u) &&
-            ((qst & LITEXNN_CMDQ_STATUS_BUSY) == 0u) &&
-            ((qst & LITEXNN_CMDQ_STATUS_IDLE) != 0u)) {
+        if (((st & LITENPU_STATUS_BUSY) == 0u) &&
+            ((qst & LITENPU_CMDQ_STATUS_BUSY) == 0u) &&
+            ((qst & LITENPU_CMDQ_STATUS_IDLE) != 0u)) {
             break;
         }
     }
@@ -213,9 +213,9 @@ static void reset_litexnn_for_host(void)
     }
     lxnn_wr(REG_CMDQ_RING_BASE_LO_OFF, 0u);
     lxnn_wr(REG_CMDQ_RING_BASE_HI_OFF, 0u);
-    lxnn_wr(REG_CMDQ_RING_ORDER_OFF, LITEXNN_CMDQ_DEFAULT_RING_ORDER);
-    lxnn_wr(REG_DMA_TIMEOUT_OFF, LITEXNN_DMA_TIMEOUT_DEFAULT);
-    lxnn_wr(REG_IRQ_STATUS_OFF, LITEXNN_IRQ_FENCE_DONE | LITEXNN_IRQ_ERR_HALT);
+    lxnn_wr(REG_CMDQ_RING_ORDER_OFF, LITENPU_CMDQ_DEFAULT_RING_ORDER);
+    lxnn_wr(REG_DMA_TIMEOUT_OFF, LITENPU_DMA_TIMEOUT_DEFAULT);
+    lxnn_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
 
 #ifdef CSR_VRAM_DMA_BASE
     vram_dma_h2c_ctrl_write(1u << 1); /* abort/clear H2C */
@@ -290,10 +290,10 @@ static int verify_csrs_and_run_selftest(void)
     uint32_t tn        = (caps1 >> 16) & 0xFFu;
     uint32_t tk        = (caps1 >>  8) & 0xFFu;
 
-    uint32_t mem_local = (topo & LITEXNN_TOPOLOGY_MEM_LOCAL_BIT) ? 1u : 0u;
-    uint32_t addr_bits = (topo >> LITEXNN_TOPOLOGY_PHYS_ADDR_BITS_SHIFT) & LITEXNN_TOPOLOGY_PHYS_ADDR_BITS_MASK;
-    uint32_t q_depth   = (topo >> LITEXNN_TOPOLOGY_CMDQ_DEPTH_SHIFT)     & LITEXNN_TOPOLOGY_CMDQ_DEPTH_MASK;
-    uint32_t onchip_kb = (topo >> LITEXNN_TOPOLOGY_ONCHIP_KB_SHIFT)      & LITEXNN_TOPOLOGY_ONCHIP_KB_MASK;
+    uint32_t mem_local = (topo & LITENPU_TOPOLOGY_MEM_LOCAL_BIT) ? 1u : 0u;
+    uint32_t addr_bits = (topo >> LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT) & LITENPU_TOPOLOGY_PHYS_ADDR_BITS_MASK;
+    uint32_t q_depth   = (topo >> LITENPU_TOPOLOGY_CMDQ_DEPTH_SHIFT)     & LITENPU_TOPOLOGY_CMDQ_DEPTH_MASK;
+    uint32_t onchip_kb = (topo >> LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT)      & LITENPU_TOPOLOGY_ONCHIP_KB_MASK;
 
     printf("[PCIE-BOOT] CAPS: ABI=%" PRIu32 " TILE=%" PRIu32 "x%" PRIu32 "x%" PRIu32
            " SIMD_K=%" PRIu32 " LANES_N=%" PRIu32 " DMA_B=%" PRIu32
@@ -303,10 +303,10 @@ static int verify_csrs_and_run_selftest(void)
         feat_mask, mem_local, addr_bits, q_depth, onchip_kb,
         (uint32_t)(vram_sz >> 20));
 
-    uint64_t expected_vram = ((uint64_t)LITEXNN_VRAM_BYTES_HI << 32) | (uint64_t)LITEXNN_VRAM_BYTES_LO;
-    if (abi != LITEXNN_ABI_VERSION ||
+    uint64_t expected_vram = ((uint64_t)LITENPU_VRAM_BYTES_HI << 32) | (uint64_t)LITENPU_VRAM_BYTES_LO;
+    if (abi != LITENPU_ABI_VERSION ||
         mem_local != 1u ||
-        addr_bits != (uint32_t)LITEXNN_PHYS_ADDR_BITS ||
+        addr_bits != (uint32_t)LITENPU_PHYS_ADDR_BITS ||
         vram_sz != expected_vram ||
         tm == 0u || tn == 0u || tk == 0u ||
         tm > 64u || tn > 64u || tk > 64u ||
@@ -315,8 +315,8 @@ static int verify_csrs_and_run_selftest(void)
         return -1;
     }
 
-    reset_litexnn_for_host();
-    litexnn_memset((void *)vram_cpu_ptr(TEST_VRAM_SCRATCH_BASE), 0, TEST_VRAM_SCRATCH_SPAN);
+    reset_litenpu_for_host();
+    litenpu_memset((void *)vram_cpu_ptr(TEST_VRAM_SCRATCH_BASE), 0, TEST_VRAM_SCRATCH_SPAN);
 
     /* Reference buffers in calibrated DDR2 scratch (`TEST_REF_VRAM_BASE`, max 64x64 = 4 KiB each) */
     int8_t                     *x_ref    = (int8_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x00000ULL);
@@ -324,8 +324,8 @@ static int verify_csrs_and_run_selftest(void)
     int8_t                     *w2_ref   = (int8_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x02000ULL);
     int8_t                     *h_ref    = (int8_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x03000ULL);
     int8_t                     *y_ref    = (int8_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x04000ULL);
-    litexnn_channel_epilogue_t *epi1_ref = (litexnn_channel_epilogue_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x05000ULL);
-    litexnn_channel_epilogue_t *epi2_ref = (litexnn_channel_epilogue_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x05800ULL);
+    litenpu_channel_epilogue_t *epi1_ref = (litenpu_channel_epilogue_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x05000ULL);
+    litenpu_channel_epilogue_t *epi2_ref = (litenpu_channel_epilogue_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x05800ULL);
 
     for (uint32_t i = 0u; i < tm * tk; ++i) {
         x_ref[i] = (int8_t)((int32_t)((i * 13u + 7u) % 97u) - 48);
@@ -370,35 +370,35 @@ static int verify_csrs_and_run_selftest(void)
     }
 
     /* Stage inputs, packed weights, epilogue tables, and sentinel output buffer in DDR2 VRAM */
-    litexnn_memcpy((void *)vram_cpu_ptr(TEST_IN_SPACE_BASE + TEST_IN_REL_OFF), x_ref, tm * tk);
+    litenpu_memcpy((void *)vram_cpu_ptr(TEST_IN_SPACE_BASE + TEST_IN_REL_OFF), x_ref, tm * tk);
     pack_weight_tile(w1_ref, (volatile int8_t *)vram_cpu_ptr(TEST_W_SPACE_BASE + TEST_W1_REL_OFF), tn, tk, simd_k);
-    litexnn_memcpy((void *)vram_cpu_ptr(TEST_W_SPACE_BASE + TEST_EPI1_REL_OFF), epi1_ref, tn * sizeof(litexnn_channel_epilogue_t));
+    litenpu_memcpy((void *)vram_cpu_ptr(TEST_W_SPACE_BASE + TEST_EPI1_REL_OFF), epi1_ref, tn * sizeof(litenpu_channel_epilogue_t));
     if (use_sc) {
         pack_weight_tile(w2_ref, (volatile int8_t *)vram_cpu_ptr(TEST_W_SPACE_BASE + TEST_W2_REL_OFF), tn, tn, simd_k);
-        litexnn_memcpy((void *)vram_cpu_ptr(TEST_W_SPACE_BASE + TEST_EPI2_REL_OFF), epi2_ref, tn * sizeof(litexnn_channel_epilogue_t));
+        litenpu_memcpy((void *)vram_cpu_ptr(TEST_W_SPACE_BASE + TEST_EPI2_REL_OFF), epi2_ref, tn * sizeof(litenpu_channel_epilogue_t));
     }
-    litexnn_memset((void *)vram_cpu_ptr(TEST_OUT_SPACE_BASE + TEST_OUT_REL_OFF), 0xA5, tm * tn);
+    litenpu_memset((void *)vram_cpu_ptr(TEST_OUT_SPACE_BASE + TEST_OUT_REL_OFF), 0xA5, tm * tn);
 
     /* Build `CommandRing v2` descriptors in DDR2 VRAM */
-    litexnn_hw_tile_desc_t *ring = (litexnn_hw_tile_desc_t *)vram_cpu_ptr(TEST_RING_VRAM_BASE);
+    litenpu_hw_tile_desc_t *ring = (litenpu_hw_tile_desc_t *)vram_cpu_ptr(TEST_RING_VRAM_BASE);
     uint32_t                wptr = 0u;
 
-    litexnn_hw_desc_init_set_base(&ring[wptr++], (uint8_t)LITEXNN_SPACE_INPUT,   TEST_IN_SPACE_BASE,  0u);
-    litexnn_hw_desc_init_set_base(&ring[wptr++], (uint8_t)LITEXNN_SPACE_WEIGHTS, TEST_W_SPACE_BASE,   0u);
-    litexnn_hw_desc_init_set_base(&ring[wptr++], (uint8_t)LITEXNN_SPACE_OUTPUT,  TEST_OUT_SPACE_BASE, 0u);
+    litenpu_hw_desc_init_set_base(&ring[wptr++], (uint8_t)LITENPU_SPACE_INPUT,   TEST_IN_SPACE_BASE,  0u);
+    litenpu_hw_desc_init_set_base(&ring[wptr++], (uint8_t)LITENPU_SPACE_WEIGHTS, TEST_W_SPACE_BASE,   0u);
+    litenpu_hw_desc_init_set_base(&ring[wptr++], (uint8_t)LITENPU_SPACE_OUTPUT,  TEST_OUT_SPACE_BASE, 0u);
 
     const uint32_t gemm_flags =
-        LITEXNN_FLAG_ACCUM_INIT |
-        LITEXNN_FLAG_ACCUM_OUT |
-        LITEXNN_FLAG_PER_CHANNEL |
-        ((uint32_t)LITEXNN_HW_OP_GEMM << 3) |
-        ((uint32_t)LITEXNN_DTYPE_INT8 << 8) |
-        ((uint32_t)LITEXNN_DTYPE_INT8 << 12) |
-        ((uint32_t)LITEXNN_DTYPE_INT8 << 24);
+        LITENPU_FLAG_ACCUM_INIT |
+        LITENPU_FLAG_ACCUM_OUT |
+        LITENPU_FLAG_PER_CHANNEL |
+        ((uint32_t)LITENPU_HW_OP_GEMM << 3) |
+        ((uint32_t)LITENPU_DTYPE_INT8 << 8) |
+        ((uint32_t)LITENPU_DTYPE_INT8 << 12) |
+        ((uint32_t)LITENPU_DTYPE_INT8 << 24);
 
     if (use_sc) {
-        litexnn_hw_tile_desc_t *d1 = &ring[wptr++];
-        litexnn_memset(d1, 0, sizeof(*d1));
+        litenpu_hw_tile_desc_t *d1 = &ring[wptr++];
+        litenpu_memset(d1, 0, sizeof(*d1));
         d1->flags          = gemm_flags;
         d1->in_base        = TEST_IN_REL_OFF;
         d1->weight_base    = TEST_W1_REL_OFF;
@@ -410,18 +410,18 @@ static int verify_csrs_and_run_selftest(void)
         d1->quant_cfg      = ((uint32_t)(uint8_t)h_zp) |
                              (((uint32_t)(uint8_t)h_cmin) << 8) |
                              (((uint32_t)(uint8_t)h_cmax) << 16);
-        d1->addr_space_cfg = litexnn_pack_addr_space_cfg(
-            (uint8_t)LITEXNN_SPACE_INPUT,
-            (uint8_t)LITEXNN_SPACE_WEIGHTS,
-            (uint8_t)LITEXNN_SPACE_WEIGHTS,
-            (uint8_t)LITEXNN_SPACE_ONCHIP,
+        d1->addr_space_cfg = litenpu_pack_addr_space_cfg(
+            (uint8_t)LITENPU_SPACE_INPUT,
+            (uint8_t)LITENPU_SPACE_WEIGHTS,
+            (uint8_t)LITENPU_SPACE_WEIGHTS,
+            (uint8_t)LITENPU_SPACE_ONCHIP,
             0u, 0u,
             0u, 0u,
-            (uint8_t)LITEXNN_DESC_OP_TILE
+            (uint8_t)LITENPU_DESC_OP_TILE
         );
 
-        litexnn_hw_tile_desc_t *d2 = &ring[wptr++];
-        litexnn_memset(d2, 0, sizeof(*d2));
+        litenpu_hw_tile_desc_t *d2 = &ring[wptr++];
+        litenpu_memset(d2, 0, sizeof(*d2));
         d2->flags          = gemm_flags;
         d2->in_base        = TEST_ONCHIP_REL_OFF;
         d2->weight_base    = TEST_W2_REL_OFF;
@@ -433,19 +433,19 @@ static int verify_csrs_and_run_selftest(void)
         d2->quant_cfg      = ((uint32_t)(uint8_t)y_zp) |
                              (((uint32_t)(uint8_t)y_cmin) << 8) |
                              (((uint32_t)(uint8_t)y_cmax) << 16);
-        d2->addr_space_cfg = litexnn_pack_addr_space_cfg(
-            (uint8_t)LITEXNN_SPACE_ONCHIP,
-            (uint8_t)LITEXNN_SPACE_WEIGHTS,
-            (uint8_t)LITEXNN_SPACE_WEIGHTS,
-            (uint8_t)LITEXNN_SPACE_OUTPUT,
+        d2->addr_space_cfg = litenpu_pack_addr_space_cfg(
+            (uint8_t)LITENPU_SPACE_ONCHIP,
+            (uint8_t)LITENPU_SPACE_WEIGHTS,
+            (uint8_t)LITENPU_SPACE_WEIGHTS,
+            (uint8_t)LITENPU_SPACE_OUTPUT,
             0u, 0u,
             1u, /* IRQ_FENCE = 1 */
             0u,
-            (uint8_t)LITEXNN_DESC_OP_TILE
+            (uint8_t)LITENPU_DESC_OP_TILE
         );
     } else {
-        litexnn_hw_tile_desc_t *d1 = &ring[wptr++];
-        litexnn_memset(d1, 0, sizeof(*d1));
+        litenpu_hw_tile_desc_t *d1 = &ring[wptr++];
+        litenpu_memset(d1, 0, sizeof(*d1));
         d1->flags          = gemm_flags;
         d1->in_base        = TEST_IN_REL_OFF;
         d1->weight_base    = TEST_W1_REL_OFF;
@@ -457,15 +457,15 @@ static int verify_csrs_and_run_selftest(void)
         d1->quant_cfg      = ((uint32_t)(uint8_t)y_zp) |
                              (((uint32_t)(uint8_t)y_cmin) << 8) |
                              (((uint32_t)(uint8_t)y_cmax) << 16);
-        d1->addr_space_cfg = litexnn_pack_addr_space_cfg(
-            (uint8_t)LITEXNN_SPACE_INPUT,
-            (uint8_t)LITEXNN_SPACE_WEIGHTS,
-            (uint8_t)LITEXNN_SPACE_WEIGHTS,
-            (uint8_t)LITEXNN_SPACE_OUTPUT,
+        d1->addr_space_cfg = litenpu_pack_addr_space_cfg(
+            (uint8_t)LITENPU_SPACE_INPUT,
+            (uint8_t)LITENPU_SPACE_WEIGHTS,
+            (uint8_t)LITENPU_SPACE_WEIGHTS,
+            (uint8_t)LITENPU_SPACE_OUTPUT,
             0u, 0u,
             1u, /* IRQ_FENCE = 1 */
             0u,
-            (uint8_t)LITEXNN_DESC_OP_TILE
+            (uint8_t)LITENPU_DESC_OP_TILE
         );
     }
 
@@ -473,7 +473,7 @@ static int verify_csrs_and_run_selftest(void)
 
     /* Configure `CommandRing v2` & ring `wptr` doorbell (`irq_enable = 0` so zero premature MSI) */
     lxnn_wr(REG_IRQ_ENABLE_OFF, 0u);
-    lxnn_wr(REG_IRQ_STATUS_OFF, LITEXNN_IRQ_FENCE_DONE | LITEXNN_IRQ_ERR_HALT);
+    lxnn_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
     lxnn_wr(REG_CMDQ_RING_BASE_LO_OFF, (uint32_t)(TEST_RING_VRAM_BASE & 0xFFFFFFFFULL));
     lxnn_wr(REG_CMDQ_RING_BASE_HI_OFF, (uint32_t)((TEST_RING_VRAM_BASE >> 32) & 0xFFFFFFFFULL));
     lxnn_wr(REG_CMDQ_RING_ORDER_OFF, TEST_RING_ORDER);
@@ -482,13 +482,13 @@ static int verify_csrs_and_run_selftest(void)
     int timed_out = 1;
     for (uint32_t poll = 0u; poll < POLL_LIMIT_CYCLES; ++poll) {
         uint32_t qst = lxnn_rd(REG_CMDQ_STATUS_OFF);
-        if ((qst & LITEXNN_CMDQ_STATUS_ERR) != 0u) {
+        if ((qst & LITENPU_CMDQ_STATUS_ERR) != 0u) {
             printf("[PCIE-BOOT] CMDQ_ERR: qst=0x%08" PRIx32 " err_idx=%" PRIu32 "\n",
                 qst, lxnn_rd(REG_CMDQ_ERR_IDX_OFF));
             return -2;
         }
-        if (((qst & LITEXNN_CMDQ_STATUS_BUSY) == 0u) &&
-            ((qst & LITEXNN_CMDQ_STATUS_IDLE) != 0u) &&
+        if (((qst & LITENPU_CMDQ_STATUS_BUSY) == 0u) &&
+            ((qst & LITENPU_CMDQ_STATUS_IDLE) != 0u) &&
             (lxnn_rd(REG_CMDQ_RPTR_OFF) == wptr)) {
             timed_out = 0;
             break;
@@ -503,15 +503,15 @@ static int verify_csrs_and_run_selftest(void)
     /* Verify `OP_SET_BASE` CSR readback, `completed_seq`, `irq_status` `FENCE_DONE`, and `W1C` clear */
     uint32_t seq      = lxnn_rd(REG_CMDQ_COMPLETED_SEQ_OFF);
     uint32_t irq_st   = lxnn_rd(REG_IRQ_STATUS_OFF);
-    uint32_t b3_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITEXNN_SPACE_INPUT * 8u);
-    uint32_t b1_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITEXNN_SPACE_WEIGHTS * 8u);
-    uint32_t b4_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITEXNN_SPACE_OUTPUT * 8u);
+    uint32_t b3_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_INPUT * 8u);
+    uint32_t b1_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_WEIGHTS * 8u);
+    uint32_t b4_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_OUTPUT * 8u);
     uint32_t hw_cyc   = lxnn_rd(REG_PERF_CYCLES_OFF);
     uint32_t hw_stall = lxnn_rd(REG_PERF_STALL_OFF);
 
     if (seq != 1u ||
-        (irq_st & LITEXNN_IRQ_FENCE_DONE) == 0u ||
-        (irq_st & LITEXNN_IRQ_ERR_HALT) != 0u ||
+        (irq_st & LITENPU_IRQ_FENCE_DONE) == 0u ||
+        (irq_st & LITENPU_IRQ_ERR_HALT) != 0u ||
         b3_lo != (uint32_t)TEST_IN_SPACE_BASE ||
         b1_lo != (uint32_t)TEST_W_SPACE_BASE ||
         b4_lo != (uint32_t)TEST_OUT_SPACE_BASE) {
@@ -521,8 +521,8 @@ static int verify_csrs_and_run_selftest(void)
         return -4;
     }
 
-    lxnn_wr(REG_IRQ_STATUS_OFF, LITEXNN_IRQ_FENCE_DONE);
-    if ((lxnn_rd(REG_IRQ_STATUS_OFF) & (LITEXNN_IRQ_FENCE_DONE | LITEXNN_IRQ_ERR_HALT)) != 0u) {
+    lxnn_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE);
+    if ((lxnn_rd(REG_IRQ_STATUS_OFF) & (LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT)) != 0u) {
         printf("[PCIE-BOOT] W1C_CLEAR_FAIL: irq_st=0x%" PRIx32 "\n", lxnn_rd(REG_IRQ_STATUS_OFF));
         return -5;
     }
@@ -544,9 +544,9 @@ static int verify_csrs_and_run_selftest(void)
     }
 
     /* Scrub self-test DDR2 region and restore pristine hardware state for Host PCIe takeover */
-    litexnn_memset((void *)vram_cpu_ptr(TEST_VRAM_SCRATCH_BASE), 0, TEST_VRAM_SCRATCH_SPAN);
+    litenpu_memset((void *)vram_cpu_ptr(TEST_VRAM_SCRATCH_BASE), 0, TEST_VRAM_SCRATCH_SPAN);
     sync_caches_after_cpu_write();
-    reset_litexnn_for_host();
+    reset_litenpu_for_host();
 
     if (mism != 0u) {
         printf("[PCIE-BOOT] SELFTEST: FAIL (%" PRIu32 " mismatches)\n", mism);
@@ -568,7 +568,7 @@ __attribute__((__used__)) int main(void)
     uart_init();
 #endif
 
-    printf("\n[PCIE-BOOT] LiteXNN XC7K70T PCIe x4 Boot Micro-Core\n");
+    printf("\n[PCIE-BOOT] LiteNPU XC7K70T PCIe x4 Boot Micro-Core\n");
     print_pcie_phy_status();
 
     int sdr_ok = 1;
@@ -581,7 +581,7 @@ __attribute__((__used__)) int main(void)
     if (sdr_ok) {
         st_rc = verify_csrs_and_run_selftest();
     } else {
-        reset_litexnn_for_host();
+        reset_litenpu_for_host();
     }
 
     print_xadc_telemetry();

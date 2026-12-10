@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 from setuptools import setup
 
 setup(
-    name                          = "litexnn",
+    name                          = "litenpu",
     version                       = "0.2.0",
     description                   = "ONNX neural network deployment framework for LiteX FPGA SoCs",
     long_description              = open("README.md", encoding="utf-8").read(),
@@ -26,30 +26,32 @@ setup(
     extras_require                = {
         "doc": ["python-docx"],
     },
-    package_dir                   = {"litexnn": "."},
+    package_dir                   = {"litenpu": "."},
     packages                      = [
-        "litexnn",
-        "litexnn.compiler",
-        "litexnn.compiler.onnx_frontend",
-        "litexnn.core",
-        "litexnn.frontend",
-        "litexnn.soc",
-        "litexnn.software",
-        "litexnn.driver",
-        "litexnn.targets",
-        "litexnn.deploy",
-        "litexnn.bench",
-        "litexnn.bench.profiler",
-        "litexnn.bench.bottlenecks",
-        "litexnn.bench.models",
-        "litexnn.bench.runners",
-        "litexnn.examples",
-        "litexnn.examples.mnist_int8",
+        "litenpu",
+        "litenpu.compiler",
+        "litenpu.compiler.onnx_frontend",
+        "litenpu.core",
+        "litenpu.frontend",
+        "litenpu.soc",
+        "litenpu.software",
+        "litenpu.driver",
+        "litenpu.targets",
+        "litenpu.bench",
+        "litenpu.bench.bottlenecks",
+        "litenpu.bench.fixtures",
+        "litenpu.bench.fixtures.mnist",
+        "litenpu.bench.models",
+        "litenpu.bench.profiler",
+        "litenpu.bench.runners",
+        "litenpu.deploy",
+        "litenpu.demo",
+        "litenpu.test",
     ],
     include_package_data          = True,
     package_data                  = {
-        "litexnn.driver": ["include/*.h", "common/*.c", "common/*.h", "backends/*.c", "backends/*.h"],
-        "litexnn.software": ["include/*.h", "src/*.c", "src/*.h", "pcie_boot_rom/*"],
+        "litenpu.driver": ["include/*.h", "common/*.c", "common/*.h", "backends/*.c", "backends/*.h"],
+        "litenpu.software": ["include/*.h", "src/*.c", "src/*.h", "pcie_boot_rom/*"],
     },
     test_suite                    = "test",
     keywords                      = "ONNX FPGA LiteX neural-network quantization INT8",

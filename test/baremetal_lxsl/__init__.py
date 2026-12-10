@@ -1,14 +1,14 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Legacy bare-metal `LXSL` UART job-scheduler test firmware helpers (`test/baremetal_lxsl/firmware`)."""
 
 import os
 
-from litexnn.software import (
+from litenpu.software import (
     build_scheduler_firmware,
     get_firmware_dir,
     get_include_dir,

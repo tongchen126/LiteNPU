@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""On-chip [TM, TN] INT32 output-stationary tile accumulator for LiteXNN (Unit U4)."""
+"""On-chip [TM, TN] INT32 output-stationary tile accumulator for LiteNPU (Unit U4)."""
 
 from migen import *
 

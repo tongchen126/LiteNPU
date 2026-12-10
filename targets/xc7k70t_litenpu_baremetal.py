@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# LiteXNN Bare-Metal FPGA SoC Target for HyVision System HVS PCIe-OPT01 REV.F (XC7K70T-FBG676-1).
+# LiteNPU Bare-Metal FPGA SoC Target for HyVision System HVS PCIe-OPT01 REV.F (XC7K70T-FBG676-1).
 #
 # Pairs a 100 MHz VexRiscv + 32-bit DDR2-800 (128-bit LiteDRAMNativePort) SoC with the
-# parameterizable LiteXNN Output-Stationary Tile Engine, Strided Burst TensorDMA, On-Chip
+# parameterizable LiteNPU Output-Stationary Tile Engine, Strided Burst TensorDMA, On-Chip
 # Synchronous Block-RAM Scratchpad, and optional asynchronous high-frequency `cd_npu` (Unit U7).
 #
 
@@ -17,16 +17,16 @@ import importlib.util
 import os
 import sys
 
-_LITEXNN_ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_LITEX_TEST_DIR = os.path.abspath(os.path.join(_LITEXNN_ROOT, ".."))
+_LITENPU_ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_LITEX_TEST_DIR = os.path.abspath(os.path.join(_LITENPU_ROOT, ".."))
 if _LITEX_TEST_DIR not in sys.path:
     sys.path.insert(0, _LITEX_TEST_DIR)
-if importlib.util.find_spec("litexnn") is None:
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", os.path.join(_LITEXNN_ROOT, "__init__.py"), submodule_search_locations=[_LITEXNN_ROOT]
+        "litenpu", os.path.join(_LITENPU_ROOT, "__init__.py"), submodule_search_locations=[_LITENPU_ROOT]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
 from migen import *
@@ -49,7 +49,7 @@ from litedram.core.controller import ControllerSettings
 from litedram.modules import K4T1G164QGBCE7
 from litedram.phy import s7ddrphy
 
-from litexnn.soc import add_litexnn
+from litenpu.soc import add_litenpu
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -103,9 +103,9 @@ class _CRG(LiteXModule):
 
         self.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
 
-# LiteXNNSoC ---------------------------------------------------------------------------------------
+# LiteNPUSoC ---------------------------------------------------------------------------------------
 
-class LiteXNNSoC(SoCCore):
+class LiteNPUSoC(SoCCore):
     def __init__(
         self,
         toolchain        = "vivado",
@@ -113,7 +113,7 @@ class LiteXNNSoC(SoCCore):
         npu_clk_freq     = None,
         ddram_width      = 32,
         num_cores        = 1,
-        litexnn_mode     = "auto",
+        litenpu_mode     = "auto",
         features         = "CNN",
         tile_m           = 16,
         tile_n           = 16,
@@ -125,7 +125,7 @@ class LiteXNNSoC(SoCCore):
         phys_addr_width  = 48,
         w4_dsp_lanes     = 8,
         small_ram_style  = "block",
-        with_litexnn_irq = False,
+        with_litenpu_irq = False,
         with_dna         = False,
         with_xadc        = True,
         with_led_chaser  = True,
@@ -151,7 +151,7 @@ class LiteXNNSoC(SoCCore):
         npu_tag = f" NPU-{eff_npu_freq/1e6:.1f}MHz" if self.crg.has_npu_cd else ""
         kwargs.setdefault(
             "ident",
-            f"LiteXNN SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b{npu_tag})",
+            f"LiteNPU SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b{npu_tag})",
         )
         SoCCore.__init__(
             self,
@@ -263,14 +263,14 @@ class LiteXNNSoC(SoCCore):
                         o_DATAOUT               = pad,
                     )
 
-        # LiteXNN Hardware Tile Engine(s) + Strided TensorDMA + On-Chip Scratchpad -----------------
-        self.litexnn_cores = []
+        # LiteNPU Hardware Tile Engine(s) + Strided TensorDMA + On-Chip Scratchpad -----------------
+        self.litenpu_cores = []
         for core_idx in range(num_cores):
-            core_name = "litexnn" if core_idx == 0 else f"litexnn{core_idx}"
-            core = add_litexnn(
+            core_name = "litenpu" if core_idx == 0 else f"litenpu{core_idx}"
+            core = add_litenpu(
                 self,
                 name            = core_name,
-                mode            = litexnn_mode,
+                mode            = litenpu_mode,
                 features        = features,
                 tile_m          = tile_m,
                 tile_n          = tile_n,
@@ -282,13 +282,13 @@ class LiteXNNSoC(SoCCore):
                 phys_addr_width = phys_addr_width,
                 clock_domain    = npu_cd,
                 npu_clk_freq    = eff_npu_freq,
-                with_irq        = with_litexnn_irq,
+                with_irq        = with_litenpu_irq,
                 w4_dsp_lanes    = w4_dsp_lanes,
                 small_ram_style = small_ram_style,
             )
-            self.litexnn_cores.append(core)
-        self.litexnn = self.litexnn_cores[0]
-        self.add_constant("LITEXNN_NUM_CORES", num_cores)
+            self.litenpu_cores.append(core)
+        self.litenpu = self.litenpu_cores[0]
+        self.add_constant("LITENPU_NUM_CORES", num_cores)
 
         # SPI Flash --------------------------------------------------------------------------------
         if with_spi_flash:
@@ -311,24 +311,24 @@ class LiteXNNSoC(SoCCore):
 
 def main():
     from litex.build.parser import LiteXArgumentParser
-    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteXNN Bare-Metal SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
+    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU Bare-Metal SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",        default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",        default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz.")
     parser.add_target_argument("--ddram-width",         default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MB, 32=256MB).")
-    parser.add_target_argument("--num-cores",           default=1, type=int,                                         help="Number of independent LiteXNNCore instances (1..8).")
-    parser.add_target_argument("--litexnn-mode",        default="auto", choices=["auto", "native", "wishbone"],      help="LiteXNN TensorDMA backend mode.")
-    parser.add_target_argument("--features",            default="CNN", type=str,                                     help="LiteXNN HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
+    parser.add_target_argument("--num-cores",           default=1, type=int,                                         help="Number of independent LiteNPUCore instances (1..8).")
+    parser.add_target_argument("--litenpu-mode",        default="auto", choices=["auto", "native", "wishbone"],      help="LiteNPU TensorDMA backend mode.")
+    parser.add_target_argument("--features",            default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
     parser.add_target_argument("--tile-m",              default=16, type=int,                                        help="TileEngine output-stationary M tile height.")
     parser.add_target_argument("--tile-n",              default=16, type=int,                                        help="TileEngine output-stationary N tile width.")
     parser.add_target_argument("--tile-k",              default=16, type=int,                                        help="TileEngine reduction K sub-tile depth.")
     parser.add_target_argument("--simd-k",              default=8, type=int,                                         help="SIMD INT8 dot-product width per PE lane.")
     parser.add_target_argument("--lanes-n",             default=8, type=int,                                         help="Number of parallel output-channel PE lanes.")
     parser.add_target_argument("--dma-fifo-depth",      default=32, type=int,                                        help="TensorDMA read/write stream FIFO depth.")
-    parser.add_target_argument("--onchip-arena-kb",     default=64, type=int,                                        help="LiteXNN on-chip Block-RAM activation scratchpad in KiB.")
+    parser.add_target_argument("--onchip-arena-kb",     default=64, type=int,                                        help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
     parser.add_target_argument("--phys-addr-width",     default=48, type=int,                                        help="Physical DMA byte address width in bits (32..64).")
     parser.add_target_argument("--w4-dsp-lanes",        default="8", type=str,                                       help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
     parser.add_target_argument("--small-ram-style",     default="block", choices=["auto", "block", "distributed"],   help="Synthesis ram_style for small <=2-port synchronous RAMs.")
-    parser.add_target_argument("--with-litexnn-irq",    action="store_true",                                         help="Attach LiteXNN completion IRQ.")
+    parser.add_target_argument("--with-litenpu-irq",    action="store_true",                                         help="Attach LiteNPU completion IRQ.")
     parser.add_target_argument("--with-dna",            action="store_true",                                         help="Enable 7-Series DNA.")
     parser.add_target_argument("--with-xadc",           action="store_true",                                         help="Enable 7-Series XADC (enabled by default).")
     parser.add_target_argument("--without-xadc",        action="store_true",                                         help="Disable 7-Series XADC.")
@@ -346,13 +346,13 @@ def main():
     )
     args = parser.parse_args()
 
-    soc = LiteXNNSoC(
+    soc = LiteNPUSoC(
         toolchain        = args.toolchain,
         sys_clk_freq     = args.sys_clk_freq,
         npu_clk_freq     = args.npu_clk_freq,
         ddram_width      = args.ddram_width,
         num_cores        = args.num_cores,
-        litexnn_mode     = args.litexnn_mode,
+        litenpu_mode     = args.litenpu_mode,
         features         = args.features,
         tile_m           = args.tile_m,
         tile_n           = args.tile_n,
@@ -364,7 +364,7 @@ def main():
         phys_addr_width  = args.phys_addr_width,
         w4_dsp_lanes     = args.w4_dsp_lanes,
         small_ram_style  = args.small_ram_style,
-        with_litexnn_irq = args.with_litexnn_irq,
+        with_litenpu_irq = args.with_litenpu_irq,
         with_dna         = args.with_dna,
         with_xadc        = (not args.without_xadc),
         with_switches    = args.with_switches,

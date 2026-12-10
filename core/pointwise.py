@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Standalone streaming Pointwise sub-engine (`ELEMWISE_ADD`, `ELEMWISE_MUL`, `LUT_ACT`)."""
@@ -11,13 +11,13 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect import stream
 
-from litexnn.common import (
+from litenpu.common import (
     HWOpMode,
     HardwareConfig,
     align_up,
 )
-from litexnn.core.buffers import apply_small_sync_ram_style
-from litexnn.core.subengine import (
+from litenpu.core.buffers import apply_small_sync_ram_style
+from litenpu.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
     drive_dma_cmd_1d,

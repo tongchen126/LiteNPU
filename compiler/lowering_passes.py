@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Pre-lowering graph transforms, HW capability predicates, and static liveness arena planner (Unit U2)."""
@@ -10,8 +10,8 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from litexnn.common import (
-    LITEXNN_ALIGN_BYTES,
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
     AddrSpaceID,
@@ -24,7 +24,7 @@ from litexnn.common import (
     anti_conflict_row_stride,
     needs_anti_conflict_pad64,
 )
-from litexnn.compiler.ir import LayerIR, TensorIR
+from litenpu.compiler.ir import LayerIR, TensorIR
 
 
 # Arena Allocation Struct --------------------------------------------------------------------------
@@ -1576,7 +1576,7 @@ def _plan_static_arena(
 
     in_root            = _resolve_alias_root(alias_parent, input_name)
     out_root           = _resolve_alias_root(alias_parent, output_name)
-    root_size[in_root] = align_up(tensors[input_name].nbytes, LITEXNN_ALIGN_BYTES)
+    root_size[in_root] = align_up(tensors[input_name].nbytes, LITENPU_ALIGN_BYTES)
     birth[in_root]     = 0
     death[in_root]     = 0
 
@@ -1609,8 +1609,8 @@ def _plan_static_arena(
             is_w4_lin     = layer.w_dtype in (DType.INT4, DType.UINT4)
             can_hw_lin    = (not is_w4_lin) or (HWFeature.LOWBIT in hw_config.features)
             if not can_hw_lin:
-                req_out         = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
-                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                req_out         = align_up(logical_out_bytes, LITENPU_ALIGN_BYTES)
+                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITENPU_ALIGN_BYTES)
                 root_size[r_in] = max(root_size.get(r_in, 0), in_req)
             else:
                 use_sp_im2col = _conv_can_use_spatial_im2col(layer, in_is_strided, hw_config, in_is_p64, in_is_tb)
@@ -1628,29 +1628,29 @@ def _plan_static_arena(
                 m_pad = align_up(m_rows, tm)
                 n_pad = groups * align_up(c_out_g, tn)
                 if out_is_tb:
-                    req_out = align_up(m_pad * n_pad, LITEXNN_ALIGN_BYTES)
+                    req_out = align_up(m_pad * n_pad, LITENPU_ALIGN_BYTES)
                 elif out_is_p64:
                     hw_out_span = ((m_pad - 1) * dst_stride + n_pad) if m_pad > 0 else 0
-                    req_out     = align_up(max(logical_out_bytes, hw_out_span), LITEXNN_ALIGN_BYTES)
+                    req_out     = align_up(max(logical_out_bytes, hw_out_span), LITENPU_ALIGN_BYTES)
                 else:
-                    req_out = align_up(max(logical_out_bytes, m_pad * n_pad), LITEXNN_ALIGN_BYTES)
+                    req_out = align_up(max(logical_out_bytes, m_pad * n_pad), LITENPU_ALIGN_BYTES)
 
                 needs_im2col = (not use_sp_im2col) and _conv_or_gemm_needs_im2col(
                     layer, in_is_strided, hw_config, in_is_p64, in_is_tb
                 )
                 if needs_im2col:
-                    max_scratch_bytes = max(max_scratch_bytes, align_up(m_pad * k_pad, LITEXNN_ALIGN_BYTES))
-                    in_req            = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                    max_scratch_bytes = max(max_scratch_bytes, align_up(m_pad * k_pad, LITENPU_ALIGN_BYTES))
+                    in_req            = align_up((layer.in_h * layer.in_w) * src_s, LITENPU_ALIGN_BYTES)
                     root_size[r_in]   = max(root_size.get(r_in, 0), in_req)
                 elif use_sp_im2col:
-                    in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                    in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITENPU_ALIGN_BYTES)
                     root_size[r_in] = max(root_size.get(r_in, 0), in_req)
                 elif in_is_tb:
-                    in_req          = align_up(m_pad * k_pad, LITEXNN_ALIGN_BYTES)
+                    in_req          = align_up(m_pad * k_pad, LITENPU_ALIGN_BYTES)
                     root_size[r_in] = max(root_size.get(r_in, 0), in_req)
                 else:
                     in_span         = ((m_pad - 1) * max(src_s, k_pad) + k_pad) if m_pad > 0 else 0
-                    in_req          = align_up(max(m_rows * src_s, in_span), LITEXNN_ALIGN_BYTES)
+                    in_req          = align_up(max(m_rows * src_s, in_span), LITENPU_ALIGN_BYTES)
                     root_size[r_in] = max(root_size.get(r_in, 0), in_req)
         elif layer.op_type in (OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
             r_in      = _resolve_alias_root(alias_parent, layer.inputs[0])
@@ -1661,12 +1661,12 @@ def _plan_static_arena(
                 n_pad           = align_up(layer.out_c, tn)
                 out_s           = dst_stride if out_is_p64 else n_pad
                 hw_span         = ((m_pad - 1) * out_s + n_pad) if m_pad > 0 else 0
-                req_out         = align_up(max(logical_out_bytes, hw_span), LITEXNN_ALIGN_BYTES)
+                req_out         = align_up(max(logical_out_bytes, hw_span), LITENPU_ALIGN_BYTES)
                 src_s           = _tensor_root_stride(layer.in_c, tn, in_is_str, in_is_p64)
-                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITEXNN_ALIGN_BYTES)
+                in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITENPU_ALIGN_BYTES)
                 root_size[r_in] = max(root_size.get(r_in, 0), in_req)
             else:
-                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+                req_out = align_up(logical_out_bytes, LITENPU_ALIGN_BYTES)
         elif layer.op_type == OpType.BATCHED_MATMUL:
             dma_bytes                                  = hw_config.dma_bus_width // 8
             r_in1                                      = _resolve_alias_root(alias_parent, layer.inputs[0])
@@ -1686,15 +1686,15 @@ def _plan_static_arena(
                 n_pad            = align_up(layer.out_c, tn)
                 b_tail           = k_pad if layer.transpose_b else n_pad
                 out_s            = dst_stride if out_is_p64 else n_pad
-                in1_req          = align_up(((tot_m - 1) * s1_s + k_pad) if tot_m > 0 else 0, LITEXNN_ALIGN_BYTES)
-                in2_req          = align_up(((b_tot_rows - 1) * s2_s + b_tail) if b_tot_rows > 0 else 0, LITEXNN_ALIGN_BYTES)
-                req_out          = align_up(max(logical_out_bytes, batch * align_up(m_per, tm) * out_s), LITEXNN_ALIGN_BYTES)
+                in1_req          = align_up(((tot_m - 1) * s1_s + k_pad) if tot_m > 0 else 0, LITENPU_ALIGN_BYTES)
+                in2_req          = align_up(((b_tot_rows - 1) * s2_s + b_tail) if b_tot_rows > 0 else 0, LITENPU_ALIGN_BYTES)
+                req_out          = align_up(max(logical_out_bytes, batch * align_up(m_per, tm) * out_s), LITENPU_ALIGN_BYTES)
                 root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
                 root_size[r_in2] = max(root_size.get(r_in2, 0), in2_req)
             else:
-                root_size[r_in1] = max(root_size.get(r_in1, 0), align_up(tot_m * s1_s, LITEXNN_ALIGN_BYTES))
-                root_size[r_in2] = max(root_size.get(r_in2, 0), align_up(b_tot_rows * s2_s, LITEXNN_ALIGN_BYTES))
-                req_out          = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+                root_size[r_in1] = max(root_size.get(r_in1, 0), align_up(tot_m * s1_s, LITENPU_ALIGN_BYTES))
+                root_size[r_in2] = max(root_size.get(r_in2, 0), align_up(b_tot_rows * s2_s, LITENPU_ALIGN_BYTES))
+                req_out          = align_up(logical_out_bytes, LITENPU_ALIGN_BYTES)
         elif layer.op_type == OpType.TRANSPOSE_2D:
             dma_bytes   = hw_config.dma_bus_width // 8
             r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
@@ -1710,17 +1710,17 @@ def _plan_static_arena(
                         if ((out_is_strided or out_is_p64) and dst_stride >= align_up(m_r, tm) and (dst_stride % dma_bytes) == 0)
                         else align_up(m_r, tm)
                     )
-                    in1_req          = align_up((batch * m_r - 1) * s1_s + align_up(n_c, tn), LITEXNN_ALIGN_BYTES)
-                    req_out          = align_up(max(logical_out_bytes, batch * n_c * hw_out_s), LITEXNN_ALIGN_BYTES)
+                    in1_req          = align_up((batch * m_r - 1) * s1_s + align_up(n_c, tn), LITENPU_ALIGN_BYTES)
+                    req_out          = align_up(max(logical_out_bytes, batch * n_c * hw_out_s), LITENPU_ALIGN_BYTES)
                     root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
                 else:
                     d1, d2           = layer.out_w, layer.in_w
                     row_b            = align_up(layer.in_c, dma_bytes)
-                    in1_req          = align_up((batch * d1 * d2 - 1) * s1_s + row_b, LITEXNN_ALIGN_BYTES)
-                    req_out          = align_up(max(logical_out_bytes, (batch * d2 * d1 - 1) * dst_stride + row_b), LITEXNN_ALIGN_BYTES)
+                    in1_req          = align_up((batch * d1 * d2 - 1) * s1_s + row_b, LITENPU_ALIGN_BYTES)
+                    req_out          = align_up(max(logical_out_bytes, (batch * d2 * d1 - 1) * dst_stride + row_b), LITENPU_ALIGN_BYTES)
                     root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
             else:
-                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+                req_out = align_up(logical_out_bytes, LITENPU_ALIGN_BYTES)
         elif layer.op_type in (OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX):
             dma_bytes   = hw_config.dma_bus_width // 8
             r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
@@ -1730,11 +1730,11 @@ def _plan_static_arena(
             if _norm_or_softmax_can_hw(layer, in1_strided, out_is_strided, hw_config, in1_p64, out_is_p64):
                 row_b            = align_up(layer.in_c, dma_bytes)
                 hw_out_s         = dst_stride if (out_is_strided or out_is_p64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b)
-                in1_req          = align_up((m_rows - 1) * s1_s + row_b, LITEXNN_ALIGN_BYTES)
-                req_out          = align_up(max(logical_out_bytes, (m_rows - 1) * hw_out_s + row_b), LITEXNN_ALIGN_BYTES)
+                in1_req          = align_up((m_rows - 1) * s1_s + row_b, LITENPU_ALIGN_BYTES)
+                req_out          = align_up(max(logical_out_bytes, (m_rows - 1) * hw_out_s + row_b), LITENPU_ALIGN_BYTES)
                 root_size[r_in1] = max(root_size.get(r_in1, 0), in1_req)
             else:
-                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+                req_out = align_up(logical_out_bytes, LITENPU_ALIGN_BYTES)
         elif layer.op_type == OpType.GATHER:
             dma_bytes   = hw_config.dma_bus_width // 8
             r_in1       = _resolve_alias_root(alias_parent, layer.inputs[0])
@@ -1742,24 +1742,24 @@ def _plan_static_arena(
             in1_p64     = r_in1 in p64_roots
             can_hw_g    = _gather_can_hw(layer, in1_strided, out_is_strided, hw_config, in1_p64, out_is_p64)
             row_b       = align_up(layer.out_c, dma_bytes)
-            idx_req     = align_up(align_up(m_rows * 4, dma_bytes) if can_hw_g else (m_rows * 4), LITEXNN_ALIGN_BYTES)
+            idx_req     = align_up(align_up(m_rows * 4, dma_bytes) if can_hw_g else (m_rows * 4), LITENPU_ALIGN_BYTES)
             if layer.weights_nhwc_i8 is not None:
                 root_size[r_in1] = max(root_size.get(r_in1, 0), idx_req)
             else:
                 s1_s    = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_p64)
                 v_rows  = max(1, layer.vocab_rows if layer.vocab_rows > 0 else (layer.in_h * layer.in_w))
-                tbl_req = align_up((v_rows - 1) * s1_s + (row_b if can_hw_g else layer.out_c), LITEXNN_ALIGN_BYTES)
+                tbl_req = align_up((v_rows - 1) * s1_s + (row_b if can_hw_g else layer.out_c), LITENPU_ALIGN_BYTES)
                 root_size[r_in1] = max(root_size.get(r_in1, 0), tbl_req)
                 if len(layer.inputs) > 1:
                     r_in2            = _resolve_alias_root(alias_parent, layer.inputs[1])
                     root_size[r_in2] = max(root_size.get(r_in2, 0), idx_req)
             if can_hw_g:
                 hw_out_s = dst_stride if (out_is_strided or out_is_p64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_b)
-                req_out  = align_up(max(logical_out_bytes, (m_rows - 1) * hw_out_s + row_b), LITEXNN_ALIGN_BYTES)
+                req_out  = align_up(max(logical_out_bytes, (m_rows - 1) * hw_out_s + row_b), LITENPU_ALIGN_BYTES)
             else:
-                req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+                req_out = align_up(logical_out_bytes, LITENPU_ALIGN_BYTES)
         else:
-            req_out = align_up(logical_out_bytes, LITEXNN_ALIGN_BYTES)
+            req_out = align_up(logical_out_bytes, LITENPU_ALIGN_BYTES)
 
         root_size[r_out] = max(root_size.get(r_out, 0), req_out)
 
@@ -1847,7 +1847,7 @@ def _plan_static_arena(
             onchip         = True,
             capacity_limit = onchip_cap,
         )
-        onchip_bytes_used = align_up(raw_onchip_end, LITEXNN_ALIGN_BYTES)
+        onchip_bytes_used = align_up(raw_onchip_end, LITENPU_ALIGN_BYTES)
 
     ddr_roots = [r for r in birth if r not in onchip_allocs]
     ddr_inplace = {
@@ -1881,5 +1881,5 @@ def _plan_static_arena(
             )
 
     scratch_offset    = arena_top if max_scratch_bytes > 0 else 0
-    total_arena_bytes = align_up(max(LITEXNN_ALIGN_BYTES, arena_top + max_scratch_bytes), LITEXNN_ALIGN_BYTES)
+    total_arena_bytes = align_up(max(LITENPU_ALIGN_BYTES, arena_top + max_scratch_bytes), LITENPU_ALIGN_BYTES)
     return all_allocs, total_arena_bytes, scratch_offset, max_scratch_bytes, onchip_bytes_used

@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Modular 2D spatial sliding-window unit (`FEAT_SPATIAL2D`: on-the-fly im2col, DWConv & Pooling)."""
@@ -11,7 +11,7 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect import stream
 
-from litexnn.common import (
+from litenpu.common import (
     DType,
     HWOpMode,
     SPATIAL_AUX_CACHE_RESET,
@@ -20,8 +20,8 @@ from litexnn.common import (
     SPATIAL_AUX_POOL_BYPASS,
     HardwareConfig,
 )
-from litexnn.core.buffers import apply_small_sync_ram_style
-from litexnn.core.subengine import (
+from litenpu.core.buffers import apply_small_sync_ram_style
+from litenpu.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
     make_dma_cmd_layout,

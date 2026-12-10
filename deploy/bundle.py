@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # File 2 (`deploy/bundle.py`): Board-Ready FPGA Deployment Bundle Builder.
@@ -26,18 +26,18 @@ from pathlib import Path
 
 import numpy as np
 
-_LITEXNN_ROOT = Path(__file__).resolve().parent.parent
-if str(_LITEXNN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_LITEXNN_ROOT))
-if importlib.util.find_spec("litexnn") is None:
+_LITENPU_ROOT = Path(__file__).resolve().parent.parent
+if str(_LITENPU_ROOT) not in sys.path:
+    sys.path.insert(0, str(_LITENPU_ROOT))
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+        "litenpu", _LITENPU_ROOT / "__init__.py", submodule_search_locations=[str(_LITENPU_ROOT)]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litexnn.common import (
+from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
@@ -50,17 +50,17 @@ from litexnn.common import (
     load_hw_config_from_dir,
     pack_job_table,
 )
-from litexnn.compiler.frontend_onnx import (
+from litenpu.compiler.frontend_onnx import (
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
 )
-from litexnn.compiler.packer import (
+from litenpu.compiler.packer import (
     build_metadata_dict,
     compile_onnx_to_package,
     compute_layer_ops,
     parse_package,
 )
-from litexnn.deploy.transport import (
+from litenpu.deploy.transport import (
     DDRMemoryStager,
     export_boot_json,
     format_debug_commands,
@@ -68,7 +68,7 @@ from litexnn.deploy.transport import (
     parse_csr_regions,
     parse_soc_metadata,
 )
-from litexnn.software import build_scheduler_firmware
+from litenpu.software import build_scheduler_firmware
 
 
 # Input & Model Normalization Helpers --------------------------------------------------------------
@@ -316,7 +316,7 @@ def create_deployment_bundle(
                 fw_bytes = Path(fw_info["bin_path"]).read_bytes()
         else:
             raise FileNotFoundError(
-                f"No `litexnn_scheduler_fw.bin` found in {hw_root}; run `python3 deploy/build_hw.py` or pass `--firmware`."
+                f"No `litenpu_scheduler_fw.bin` found in {hw_root}; run `python3 deploy/build_hw.py` or pass `--firmware`."
             )
     elif resolved_fw is not None:
         fw_p = Path(resolved_fw)
@@ -324,7 +324,7 @@ def create_deployment_bundle(
             raise FileNotFoundError(f"Scheduler firmware binary not found: {fw_p}")
         fw_bytes = fw_p.read_bytes()
     else:
-        raise FileNotFoundError("Must provide either `--hw-dir` or `--firmware <litexnn_scheduler_fw.bin>`.")
+        raise FileNotFoundError("Must provide either `--hw-dir` or `--firmware <litenpu_scheduler_fw.bin>`.")
 
     # Stage models & optional initial jobs into DDR layout.
     max_arena_req = 0x00080000
@@ -489,7 +489,7 @@ def create_deployment_bundle(
     npu_clk_freq = int(soc_meta.get("npu_clk_freq") or sys_clk_freq)
     if resolved_csr is not None and "npu_clk_freq" not in soc_meta:
         _c_npu, consts_npu = parse_csr_csv(resolved_csr)
-        npu_clk_freq = int(consts_npu.get("litexnn_npu_clk_freq", sys_clk_freq))
+        npu_clk_freq = int(consts_npu.get("litenpu_npu_clk_freq", sys_clk_freq))
 
     bundle_manifest = {
         "version":             1,
@@ -551,7 +551,7 @@ def create_deployment_bundle(
 
     if print_hints:
         print("=" * 80)
-        print(f"LiteXNN Board-Ready Deployment Bundle: {out_dir}")
+        print(f"LiteNPU Board-Ready Deployment Bundle: {out_dir}")
         print("=" * 80)
         print("DDR Memory Map:")
         print(f"  0x{stager.main_ram_base:08x}  boot.bin        ({len(fw_bytes):>9,d} B)  Persistent RV32 Scheduler Firmware")
@@ -637,7 +637,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--hw-dir",         default=None, type=Path,  help="Board hardware directory from `deploy/build_hw.py` (or LiteX SoC build dir).")
     p.add_argument("--bitstream",      default=None, type=Path,  help="Explicit FPGA SRAM `.bit` file path.")
     p.add_argument("--firmware", "--scheduler-bin", dest="firmware", default=None, type=Path,
-                   help="Explicit `litexnn_scheduler_fw.bin` path.")
+                   help="Explicit `litenpu_scheduler_fw.bin` path.")
     p.add_argument("--bios",           default=None, type=Path,  help="Optional LiteX ROM `bios.bin` path to archive in bundle.")
     p.add_argument("--csr-csv",        default=None, type=Path,  help="Optional LiteX `csr.csv` path for hardware config auto-detection.")
     p.add_argument("--model",          action="append", default=[], help="Model `<[name=]path>` (`.onnx` or `.pkg.bin`, repeatable).")

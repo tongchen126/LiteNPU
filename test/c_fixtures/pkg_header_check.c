@@ -1,7 +1,7 @@
 /*
- * This file is part of LiteXNN.
+ * This file is part of LiteNPU.
  *
- * Copyright (c) 2026 LiteXNN Contributors
+ * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Validates compiler-emitted C99 model package header (MODEL_HDR_FILE).
@@ -21,19 +21,19 @@
 
 #include <stdint.h>
 
-#include "litexnn_abi.h"
+#include "litenpu_abi.h"
 #include MODEL_HDR_FILE
 
 int main(void)
 {
-    const litexnn_pkg_header_t *h = (const litexnn_pkg_header_t *)litexnn_model_pkg;
-    if (sizeof(litexnn_model_pkg) != LITEXNN_MODEL_PKG_LEN) {
+    const litenpu_pkg_header_t *h = (const litenpu_pkg_header_t *)litenpu_model_pkg;
+    if (sizeof(litenpu_model_pkg) != LITENPU_MODEL_PKG_LEN) {
         return 1;
     }
-    if ((((uintptr_t)litexnn_model_pkg) & (LITEXNN_ALIGN_BYTES - 1u)) != 0u) {
+    if ((((uintptr_t)litenpu_model_pkg) & (LITENPU_ALIGN_BYTES - 1u)) != 0u) {
         return 2;
     }
-    if (h->magic != LITEXNN_PKG_MAGIC) {
+    if (h->magic != LITENPU_PKG_MAGIC) {
         return 3;
     }
     if (h->num_layers != EXPECTED_LAYERS) {

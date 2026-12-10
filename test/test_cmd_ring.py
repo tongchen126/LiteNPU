@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Phase P0-3 Verification Suite: Hardware Tile Descriptor Ring (`CommandRing`) & C99 Batch Submission."""
@@ -19,8 +19,8 @@ import numpy as np
 from migen import passive, run_simulation
 from onnx import TensorProto, helper, numpy_helper
 
-from litexnn.common import (
-    LITEXNN_ALIGN_BYTES,
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
     ChannelEpilogue,
     DMAOpSubMode,
     DType,
@@ -34,13 +34,13 @@ from litexnn.common import (
     quantize_multiplier,
     requantize_int32,
 )
-from litexnn.compiler.lowering import pack_weights_nhwc_to_tiles
-from litexnn.compiler.packer import compile_onnx_to_package
-from litexnn.software import get_include_dir
+from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
+from litenpu.compiler.packer import compile_onnx_to_package
+from litenpu.software import get_include_dir
 from test.harness import (
-    LITEXNN_ERR_ALIGNMENT,
-    LITEXNN_ERR_HAL_CFG,
-    LITEXNN_OK,
+    LITENPU_ERR_ALIGNMENT,
+    LITENPU_ERR_HAL_CFG,
+    LITENPU_OK,
     AlignedBuffer,
     CContext,
     CHwTileDesc,
@@ -156,7 +156,7 @@ class TestCommandRingP03(unittest.TestCase):
         cls.xsim  = VivadoXSimRunner(_WORK_ROOT)
 
     def test_00_hw_tile_desc_64b_abi_and_c11_static_asserts(self):
-        """Verify 64-byte `HWTileDesc` Python <-> ctypes <-> C11 `litexnn_hw_tile_desc_t` layout."""
+        """Verify 64-byte `HWTileDesc` Python <-> ctypes <-> C11 `litenpu_hw_tile_desc_t` layout."""
         self.assertEqual(HWTileDesc.SIZE_BYTES, 64)
         self.assertEqual(ctypes.sizeof(CHwTileDesc), 64)
         self.assertEqual(int(JobFlags.NO_CMD_RING), 2)
@@ -381,36 +381,36 @@ class TestCommandRingP03(unittest.TestCase):
         self.assertEqual(bytes(out_mem[out_off + 64 : out_off + 80]), b"\x3c" * 16)
         self.assertEqual(bytes(out_mem[out_off + 192 : out_off + 208]), b"\x00" * 16)
 
-        # 2. C99 `litexnn_hal_submit_desc_batch` check (alignment + fault index):
+        # 2. C99 `litenpu_hal_submit_desc_batch` check (alignment + fault index):
         self.c_sw.set_caps(cfg)
         c_mem = AlignedBuffer(len(mem), bytes(mem))
-        self.c_sw.lib.litexnn_hal_sw_set_dma_base(c_mem.addr)
+        self.c_sw.lib.litenpu_hal_sw_set_dma_base(c_mem.addr)
         try:
             desc_ptr = ctypes.cast(c_mem.addr + ring_off, ctypes.POINTER(CHwTileDesc))
             c_comp   = ctypes.c_uint32(0)
             c_eidx   = ctypes.c_uint32(0)
             c_cyc    = ctypes.c_uint32(0)
             c_stl    = ctypes.c_uint32(0)
-            rc = int(self.c_sw.lib.litexnn_hal_submit_desc_batch(
+            rc = int(self.c_sw.lib.litenpu_hal_submit_desc_batch(
                 0, desc_ptr, len(descs),
                 ctypes.byref(c_comp), ctypes.byref(c_eidx), ctypes.byref(c_cyc), ctypes.byref(c_stl),
             ))
-            self.assertEqual(rc, LITEXNN_ERR_HAL_CFG)
+            self.assertEqual(rc, LITENPU_ERR_HAL_CFG)
             self.assertEqual(c_comp.value, 2)
             self.assertEqual(c_eidx.value, 2)
             self.assertEqual(c_mem.read_bytes(16, out_off), b"\x5a" * 16)
             self.assertEqual(c_mem.read_bytes(16, out_off + 64), b"\x3c" * 16)
             self.assertEqual(c_mem.read_bytes(16, out_off + 192), b"\x00" * 16)
 
-            # Misaligned descriptor pointer must return `LITEXNN_ERR_ALIGNMENT`.
+            # Misaligned descriptor pointer must return `LITENPU_ERR_ALIGNMENT`.
             bad_ptr = ctypes.cast(c_mem.addr + ring_off + 16, ctypes.POINTER(CHwTileDesc))
-            rc_align = int(self.c_sw.lib.litexnn_hal_submit_desc_batch(
+            rc_align = int(self.c_sw.lib.litenpu_hal_submit_desc_batch(
                 0, bad_ptr, 1,
                 ctypes.byref(c_comp), ctypes.byref(c_eidx), ctypes.byref(c_cyc), ctypes.byref(c_stl),
             ))
-            self.assertEqual(rc_align, LITEXNN_ERR_ALIGNMENT)
+            self.assertEqual(rc_align, LITENPU_ERR_ALIGNMENT)
         finally:
-            self.c_sw.lib.litexnn_hal_sw_set_dma_base(0)
+            self.c_sw.lib.litenpu_hal_sw_set_dma_base(0)
 
     def test_03_e2e_multilayer_pure_hw_and_mixed_cpu_fallback_0ulp(self):
         """Verify 0-ULP exactness across pure-HW (`CNN`/`FULL`) & mixed HW+CPU (`CORE_BASE`) graphs on `c_sw` and Vivado `xsim`."""
@@ -446,9 +446,9 @@ class TestCommandRingP03(unittest.TestCase):
 
     def test_04_large_1280_tile_prebaked_batch_no_shadow_wrap_and_bundle_flags(self):
         """Verify >1,200-tile (`1,280` tiles) prebaked batch on `c_sw` (64-bit shadow safety) & `xsim` RTL + `bundle.py` flags."""
-        from litexnn.bench.workloads import build_gemm_microbench
-        from litexnn.common import unpack_job_table
-        from litexnn.deploy.bundle import create_deployment_bundle
+        from litenpu.bench.workloads import build_gemm_microbench
+        from litenpu.common import unpack_job_table
+        from litenpu.deploy.bundle import create_deployment_bundle
 
         # 1. `M = 640, N = 512, K = 16` on `TM = 16, TN = 16, TK = 16` -> `40 * 32 = 1,280` tiles (> 1,024)!
         cfg = HardwareConfig(tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features="CNN")
@@ -458,23 +458,23 @@ class TestCommandRingP03(unittest.TestCase):
         )
         exp = run_golden_emulator(wl.pkg_bytes, wl.input_i8, cfg)
 
-        # Exercise non-profiled `litexnn_run` twice on `c_sw` so Run 0 bakes `1,280` descriptors and Run 1 replays them!
+        # Exercise non-profiled `litenpu_run` twice on `c_sw` so Run 0 bakes `1,280` descriptors and Run 1 replays them!
         self.c_sw.set_caps(cfg)
-        self.c_sw.lib.litexnn_set_cmd_ring_enabled(1)
+        self.c_sw.lib.litenpu_set_cmd_ring_enabled(1)
         pkg_buf = AlignedBuffer(len(wl.pkg_bytes), wl.pkg_bytes)
         arn_buf = AlignedBuffer(max(64, 1024 * 1024))
         in_buf  = AlignedBuffer(wl.input_i8.nbytes, wl.input_i8.tobytes())
         out_buf = AlignedBuffer(exp.nbytes)
         ctx     = CContext()
         self.assertEqual(
-            int(self.c_sw.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(wl.pkg_bytes), arn_buf.addr, arn_buf.size)),
-            LITEXNN_OK,
+            int(self.c_sw.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(wl.pkg_bytes), arn_buf.addr, arn_buf.size)),
+            LITENPU_OK,
         )
         for run_idx in range(3):
             ctypes.memset(out_buf.addr, 0, exp.nbytes)
-            self.assertEqual(int(self.c_sw.lib.litexnn_run(ctypes.byref(ctx), in_buf.addr, out_buf.addr)), LITEXNN_OK)
+            self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx), in_buf.addr, out_buf.addr)), LITENPU_OK)
             st = CRunStats()
-            self.c_sw.lib.litexnn_get_last_stats(ctypes.byref(ctx), ctypes.byref(st))
+            self.c_sw.lib.litenpu_get_last_stats(ctypes.byref(ctx), ctypes.byref(st))
             self.assertEqual(int(st.tile_dispatches), 1280, f"run {run_idx}")
             got = np.frombuffer(out_buf.read_bytes(exp.nbytes, 0), dtype=np.int8)
             np.testing.assert_array_equal(got, exp)
@@ -529,7 +529,7 @@ class TestCommandRingP03(unittest.TestCase):
 
     def test_05_mixed_direct_io_and_leading_alias_transitions(self):
         """Verify 0-ULP across consecutive `direct_in_hw`/`direct_out_hw` transitions & leading `IN_PLACE_ALIAS`."""
-        from litexnn.common import OpType
+        from litenpu.common import OpType
 
         def build_3layer_gemm_net(leading_flatten: bool, seed: int) -> object:
             rng = np.random.default_rng(seed)
@@ -583,7 +583,7 @@ class TestCommandRingP03(unittest.TestCase):
 
         cfg = HardwareConfig(tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features="CNN")
         self.c_sw.set_caps(cfg)
-        self.c_sw.lib.litexnn_set_cmd_ring_enabled(1)
+        self.c_sw.lib.litenpu_set_cmd_ring_enabled(1)
         rng = np.random.default_rng(202605)
 
         # Case 1: Pure-HW 3-GEMM graph (`k_padded == in_c == 32`, `n_padded == out_c == 16`) across all 4 I/O modes:
@@ -597,8 +597,8 @@ class TestCommandRingP03(unittest.TestCase):
         arn_a  = AlignedBuffer(max(64, hdr_a.arena_bytes + 4096))
         ctx_a  = CContext()
         self.assertEqual(
-            int(self.c_sw.lib.litexnn_init(ctypes.byref(ctx_a), pkg_a.addr, len(comp_a.pkg_bytes), arn_a.addr, arn_a.size)),
-            LITEXNN_OK,
+            int(self.c_sw.lib.litenpu_init(ctypes.byref(ctx_a), pkg_a.addr, len(comp_a.pkg_bytes), arn_a.addr, arn_a.size)),
+            LITENPU_OK,
         )
 
         inputs_a = [rng.integers(-128, 128, size=(hdr_a.input_bytes,), dtype=np.int8) for _ in range(4)]
@@ -606,14 +606,14 @@ class TestCommandRingP03(unittest.TestCase):
 
         # Run 0: `(in0, NULL)`
         in0_buf = AlignedBuffer(hdr_a.input_bytes, inputs_a[0].tobytes())
-        self.assertEqual(int(self.c_sw.lib.litexnn_run(ctypes.byref(ctx_a), in0_buf.addr, None)), LITEXNN_OK)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_a), in0_buf.addr, None)), LITENPU_OK)
         got0 = np.frombuffer(arn_a.read_bytes(hdr_a.output_bytes, hdr_a.output_offset), dtype=np.int8)
         np.testing.assert_array_equal(got0, exps_a[0])
 
         # Run 1: `(in1_16b_aligned, out1_16b_aligned)`
         in1_buf  = AlignedBuffer(hdr_a.input_bytes, inputs_a[1].tobytes())
         out1_buf = AlignedBuffer(hdr_a.output_bytes, b"\x5a" * hdr_a.output_bytes)
-        self.assertEqual(int(self.c_sw.lib.litexnn_run(ctypes.byref(ctx_a), in1_buf.addr, out1_buf.addr)), LITEXNN_OK)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_a), in1_buf.addr, out1_buf.addr)), LITENPU_OK)
         got1 = np.frombuffer(out1_buf.read_bytes(hdr_a.output_bytes, 0), dtype=np.int8)
         np.testing.assert_array_equal(got1, exps_a[1])
 
@@ -622,15 +622,15 @@ class TestCommandRingP03(unittest.TestCase):
         out2_raw = AlignedBuffer(hdr_a.output_bytes + 64, b"\xa5" * (hdr_a.output_bytes + 64))
         ctypes.memmove(in2_raw.addr + 3, inputs_a[2].tobytes(), hdr_a.input_bytes)
         self.assertEqual(
-            int(self.c_sw.lib.litexnn_run(ctypes.byref(ctx_a), in2_raw.addr + 3, out2_raw.addr + 5)),
-            LITEXNN_OK,
+            int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_a), in2_raw.addr + 3, out2_raw.addr + 5)),
+            LITENPU_OK,
         )
         got2 = np.frombuffer(out2_raw.read_bytes(hdr_a.output_bytes, 5), dtype=np.int8)
         np.testing.assert_array_equal(got2, exps_a[2])
 
         # Run 3: `(NULL, NULL)` (stage `inputs_a[3]` directly in `ctx_a.arena + input_offset`)
         ctypes.memmove(arn_a.addr + hdr_a.input_offset, inputs_a[3].tobytes(), hdr_a.input_bytes)
-        self.assertEqual(int(self.c_sw.lib.litexnn_run(ctypes.byref(ctx_a), None, None)), LITEXNN_OK)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_a), None, None)), LITENPU_OK)
         got3 = np.frombuffer(arn_a.read_bytes(hdr_a.output_bytes, hdr_a.output_offset), dtype=np.int8)
         np.testing.assert_array_equal(got3, exps_a[3])
 
@@ -642,8 +642,8 @@ class TestCommandRingP03(unittest.TestCase):
         arn_b = AlignedBuffer(max(64, hdr_b.arena_bytes + 4096))
         ctx_b = CContext()
         self.assertEqual(
-            int(self.c_sw.lib.litexnn_init(ctypes.byref(ctx_b), pkg_b.addr, len(comp_b.pkg_bytes), arn_b.addr, arn_b.size)),
-            LITEXNN_OK,
+            int(self.c_sw.lib.litenpu_init(ctypes.byref(ctx_b), pkg_b.addr, len(comp_b.pkg_bytes), arn_b.addr, arn_b.size)),
+            LITENPU_OK,
         )
 
         in_b0  = rng.integers(-128, 128, size=(hdr_b.input_bytes,), dtype=np.int8)
@@ -653,7 +653,7 @@ class TestCommandRingP03(unittest.TestCase):
 
         # Run 0: `(NULL, NULL)`
         ctypes.memmove(arn_b.addr + hdr_b.input_offset, in_b0.tobytes(), hdr_b.input_bytes)
-        self.assertEqual(int(self.c_sw.lib.litexnn_run(ctypes.byref(ctx_b), None, None)), LITEXNN_OK)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_b), None, None)), LITENPU_OK)
         got_b0 = np.frombuffer(arn_b.read_bytes(hdr_b.output_bytes, hdr_b.output_offset), dtype=np.int8)
         np.testing.assert_array_equal(got_b0, exp_b0)
 
@@ -661,8 +661,8 @@ class TestCommandRingP03(unittest.TestCase):
         in_b1_buf  = AlignedBuffer(hdr_b.input_bytes, in_b1.tobytes())
         out_b1_buf = AlignedBuffer(hdr_b.output_bytes, b"\x33" * hdr_b.output_bytes)
         self.assertEqual(
-            int(self.c_sw.lib.litexnn_run(ctypes.byref(ctx_b), in_b1_buf.addr, out_b1_buf.addr)),
-            LITEXNN_OK,
+            int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_b), in_b1_buf.addr, out_b1_buf.addr)),
+            LITENPU_OK,
         )
         got_b1 = np.frombuffer(out_b1_buf.read_bytes(hdr_b.output_bytes, 0), dtype=np.int8)
         np.testing.assert_array_equal(got_b1, exp_b1)
@@ -677,9 +677,9 @@ class TestCommandRingP03(unittest.TestCase):
             self.assertEqual(meta_rtl_b["flush_batches"], 1)
 
         # Also verify `BUG-6` (`_build_backend_entry` preserves `mmio_cycles` for `summarize_cmd_ring_ab_pair`):
-        from litexnn.bench.bottlenecks import summarize_cmd_ring_ab_pair
-        from litexnn.bench.models import build_or_load_real_model
-        from litexnn.bench.runners.runner import _build_backend_entry
+        from litenpu.bench.bottlenecks import summarize_cmd_ring_ab_pair
+        from litenpu.bench.models import build_or_load_real_model
+        from litenpu.bench.runners.runner import _build_backend_entry
 
         art_m = build_or_load_real_model(
             "l1_mnist_mlp_int8",

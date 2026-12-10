@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Unified cross-backend (`emulator`, `c_sw`, `fpga`) accuracy & performance runner (`bench.runners`)."""
@@ -19,8 +19,8 @@ from typing import Any
 import numpy as np
 import serial
 
-from litexnn.bench.bottlenecks import summarize_cmd_ring_ab_pair
-from litexnn.bench.models import (
+from litenpu.bench.bottlenecks import summarize_cmd_ring_ab_pair
+from litenpu.bench.models import (
     DEFAULT_BENCH_CACHE_DIR,
     RealModelArtifact,
     build_or_load_real_model,
@@ -28,13 +28,13 @@ from litexnn.bench.models import (
     compute_accuracy_metrics,
     list_zoo_models,
 )
-from litexnn.bench.profiler import (
+from litenpu.bench.profiler import (
     compute_analytical_roofline,
     decompose_job_cycle_shares,
     parse_detailed_profile_log,
 )
-from litexnn.common import (
-    LITEXNN_ALIGN_BYTES,
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
     DType,
     HWFeature,
     HardwareConfig,
@@ -45,9 +45,9 @@ from litexnn.common import (
     load_hw_config_from_dir,
     unpack_job_table,
 )
-from litexnn.compiler.emulator import GoldenTileEmulator
-from litexnn.deploy.bundle import create_deployment_bundle
-from litexnn.deploy.transport import (
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.deploy.bundle import create_deployment_bundle
+from litenpu.deploy.transport import (
     LXSLClient,
     load_boot_json_segments,
     load_sram_bitstream,
@@ -57,7 +57,7 @@ from litexnn.deploy.transport import (
     upload_segments_and_boot_sfl,
     wait_scheduler_ready,
 )
-from litexnn.software import get_host_sources, get_include_dir
+from litenpu.software import get_host_sources, get_include_dir
 
 
 # Standalone Host C99 SW-HAL Wrapper (Zero `test/` Imports) ----------------------------------------
@@ -118,11 +118,11 @@ class _BenchCContext(ctypes.Structure):
 
 class _AlignedHostBuf:
     def __init__(self, nbytes: int, init_bytes: bytes | None = None):
-        cap = max(64, nbytes) + LITEXNN_ALIGN_BYTES
+        cap = max(64, nbytes) + LITENPU_ALIGN_BYTES
         self._buf = (ctypes.c_uint8 * cap)()
         raw = ctypes.addressof(self._buf)
-        rem = raw % LITEXNN_ALIGN_BYTES
-        self.addr = raw + (0 if rem == 0 else (LITEXNN_ALIGN_BYTES - rem))
+        rem = raw % LITENPU_ALIGN_BYTES
+        self.addr = raw + (0 if rem == 0 else (LITENPU_ALIGN_BYTES - rem))
         self.size = max(64, nbytes)
         if init_bytes is not None:
             ctypes.memmove(self.addr, init_bytes, len(init_bytes))
@@ -138,7 +138,7 @@ class BenchHostCSWRunner:
 
     def __init__(self, work_dir: Path):
         work_dir.mkdir(parents=True, exist_ok=True)
-        so_path = work_dir / "liblitexnn_bench_c_sw_v8.so"
+        so_path = work_dir / "liblitenpu_bench_c_sw_v8.so"
         if so_path not in self._SO_CACHE or not so_path.is_file():
             subprocess.run(
                 [
@@ -149,20 +149,20 @@ class BenchHostCSWRunner:
                 check=True,
             )
             lib = ctypes.CDLL(str(so_path))
-            lib.litexnn_hal_sw_set_caps.argtypes   = [ctypes.POINTER(_BenchCHwCaps)]
-            lib.litexnn_hal_sw_set_caps.restype    = None
-            lib.litexnn_set_cmd_ring_enabled.argtypes = [ctypes.c_int]
-            lib.litexnn_set_cmd_ring_enabled.restype  = None
-            lib.litexnn_init.argtypes = [
+            lib.litenpu_hal_sw_set_caps.argtypes   = [ctypes.POINTER(_BenchCHwCaps)]
+            lib.litenpu_hal_sw_set_caps.restype    = None
+            lib.litenpu_set_cmd_ring_enabled.argtypes = [ctypes.c_int]
+            lib.litenpu_set_cmd_ring_enabled.restype  = None
+            lib.litenpu_init.argtypes = [
                 ctypes.POINTER(_BenchCContext), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
             ]
-            lib.litexnn_init.restype = ctypes.c_int
-            lib.litexnn_run.argtypes = [ctypes.POINTER(_BenchCContext), ctypes.c_void_p, ctypes.c_void_p]
-            lib.litexnn_run.restype  = ctypes.c_int
-            lib.litexnn_get_last_stats.argtypes = [
+            lib.litenpu_init.restype = ctypes.c_int
+            lib.litenpu_run.argtypes = [ctypes.POINTER(_BenchCContext), ctypes.c_void_p, ctypes.c_void_p]
+            lib.litenpu_run.restype  = ctypes.c_int
+            lib.litenpu_get_last_stats.argtypes = [
                 ctypes.POINTER(_BenchCContext), ctypes.POINTER(_BenchCRunStats),
             ]
-            lib.litexnn_get_last_stats.restype = None
+            lib.litenpu_get_last_stats.restype = None
             self._SO_CACHE[so_path] = lib
         self.lib = self._SO_CACHE[so_path]
 
@@ -187,8 +187,8 @@ class BenchHostCSWRunner:
             feature_mask       = hw_cfg.feature_mask,
             onchip_arena_bytes = hw_cfg.onchip_arena_bytes,
         )
-        self.lib.litexnn_hal_sw_set_caps(ctypes.byref(caps))
-        self.lib.litexnn_set_cmd_ring_enabled(1 if cmd_ring else 0)
+        self.lib.litenpu_hal_sw_set_caps(ctypes.byref(caps))
+        self.lib.litenpu_set_cmd_ring_enabled(1 if cmd_ring else 0)
 
         hdr       = PackageHeader.unpack(pkg_bytes)
         out_dt    = np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8
@@ -197,9 +197,9 @@ class BenchHostCSWRunner:
         out_buf   = _AlignedHostBuf(max(64, hdr.output_bytes))
         ctx       = _BenchCContext()
 
-        rc = int(self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arena_buf.addr, arena_buf.size))
+        rc = int(self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arena_buf.addr, arena_buf.size))
         if rc != 0:
-            raise RuntimeError(f"c_sw litexnn_init failed with rc={rc}")
+            raise RuntimeError(f"c_sw litenpu_init failed with rc={rc}")
 
         outs = []
         tot_e2e = tot_hw = tot_st = tot_tiles = 0
@@ -207,11 +207,11 @@ class BenchHostCSWRunner:
         for i in range(q_inputs.shape[0]):
             in_raw = np.ascontiguousarray(q_inputs[i]).tobytes()
             in_buf = _AlignedHostBuf(len(in_raw), in_raw)
-            rc = int(self.lib.litexnn_run(ctypes.byref(ctx), in_buf.addr, out_buf.addr))
+            rc = int(self.lib.litenpu_run(ctypes.byref(ctx), in_buf.addr, out_buf.addr))
             if rc != 0:
-                raise RuntimeError(f"c_sw litexnn_run failed on sample {i} with rc={rc}")
+                raise RuntimeError(f"c_sw litenpu_run failed on sample {i} with rc={rc}")
             st = _BenchCRunStats()
-            self.lib.litexnn_get_last_stats(ctypes.byref(ctx), ctypes.byref(st))
+            self.lib.litenpu_get_last_stats(ctypes.byref(ctx), ctypes.byref(st))
             tot_e2e   += int(st.total_cycles)
             tot_hw    += int(st.hw_cycles)
             tot_st    += int(st.hw_stall_cycles)
@@ -420,7 +420,7 @@ def run_benchmark_suite(
     fpga_results_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     if "fpga" in backends:
         if hw_p is None:
-            raise ValueError("Backend 'fpga' requires `--hw-dir` pointing to a LiteXNN hardware build directory.")
+            raise ValueError("Backend 'fpga' requires `--hw-dir` pointing to a LiteNPU hardware build directory.")
         models_spec = [
             {
                 "name":       item["artifact"].model_id,
@@ -632,7 +632,7 @@ def run_benchmark_suite(
         })
 
     return {
-        "schema_version":      "litexnn_bench_v3",
+        "schema_version":      "litenpu_bench_v3",
         "sys_clk_freq":        clk_hz,
         "npu_clk_freq":        npu_hz,
         "backends":            list(backends),

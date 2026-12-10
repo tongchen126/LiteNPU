@@ -1,14 +1,14 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Reference NHWC IR evaluator (`evaluate_graph_ir`) for Unit U1 bit-exact verification."""
 
 import numpy as np
 
-from litexnn.common import (
+from litenpu.common import (
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
     DType,
@@ -22,8 +22,8 @@ from litexnn.common import (
     quantize_multiplier,
     requantize_int32,
 )
-from litexnn.compiler.ir import GraphIR
-from litexnn.compiler.onnx_frontend.utils import (
+from litenpu.compiler.ir import GraphIR
+from litenpu.compiler.onnx_frontend.utils import (
     _np_dtype_for,
     dequantize_output,
     quantize_input_nchw_to_nhwc,

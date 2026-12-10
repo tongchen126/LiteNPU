@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Phase 1C-B1a Vivado `xsim` & 48-bit Sparse-DRAM Verification for `DMAOpSubMode.GATHER_ROWS`."""
@@ -16,7 +16,7 @@ import unittest
 import numpy as np
 from migen import passive, run_simulation
 
-from litexnn.common import (
+from litenpu.common import (
     AddrSpaceID, DMAOpSubMode, HWOpMode, HWTileDesc, HardwareConfig, align_up, get_build_dir,
     pack_addr_space_cfg,
 )

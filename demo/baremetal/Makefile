@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Out-of-tree LiteX bare-metal Makefile for `demo_baremetal.elf` / `demo_baremetal.bin`.
@@ -32,22 +32,22 @@ DEMO_CFLAGS := \
 	$(DEMO_INCLUDES)
 
 DRV_COMMON_SRCS := \
-	$(REPO_ROOT)/driver/common/litexnn_bo.c \
-	$(REPO_ROOT)/driver/common/litexnn_cmd_builder.c \
-	$(REPO_ROOT)/driver/common/litexnn_cpu_fallback.c \
-	$(REPO_ROOT)/driver/common/litexnn_diag_core.c \
-	$(REPO_ROOT)/driver/common/litexnn_scheduler.c \
-	$(REPO_ROOT)/driver/common/litexnn_weight_pack.c
+	$(REPO_ROOT)/driver/common/litenpu_bo.c \
+	$(REPO_ROOT)/driver/common/litenpu_cmd_builder.c \
+	$(REPO_ROOT)/driver/common/litenpu_cpu_fallback.c \
+	$(REPO_ROOT)/driver/common/litenpu_diag_core.c \
+	$(REPO_ROOT)/driver/common/litenpu_scheduler.c \
+	$(REPO_ROOT)/driver/common/litenpu_weight_pack.c
 
 BACKEND_SRC := $(REPO_ROOT)/driver/backends/backend_baremetal.c
-SUITE_SRC   := $(REPO_ROOT)/demo/app_common/litexnn_demo_suite.c
+SUITE_SRC   := $(REPO_ROOT)/demo/app_common/litenpu_demo_suite.c
 MAIN_SRC    := $(HERE)/main.c
 
 OBJECTS := \
 	$(OBJ_DIR)/crt0.o \
 	$(patsubst %.c,$(OBJ_DIR)/drv_%.o,$(notdir $(DRV_COMMON_SRCS))) \
 	$(OBJ_DIR)/backend_baremetal.o \
-	$(OBJ_DIR)/litexnn_demo_suite.o \
+	$(OBJ_DIR)/litenpu_demo_suite.o \
 	$(OBJ_DIR)/main.o
 
 COMMA                := ,
@@ -71,7 +71,7 @@ $(OBJ_DIR)/drv_%.o: $(REPO_ROOT)/driver/common/%.c | $(OBJ_DIR)
 $(OBJ_DIR)/backend_baremetal.o: $(BACKEND_SRC) | $(OBJ_DIR)
 	$(CC) -c $(DEMO_CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
 
-$(OBJ_DIR)/litexnn_demo_suite.o: $(SUITE_SRC) | $(OBJ_DIR)
+$(OBJ_DIR)/litenpu_demo_suite.o: $(SUITE_SRC) | $(OBJ_DIR)
 	$(CC) -c $(DEMO_CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
 
 $(OBJ_DIR)/main.o: $(MAIN_SRC) | $(OBJ_DIR)

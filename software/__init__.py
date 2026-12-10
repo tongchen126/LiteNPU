@@ -1,16 +1,16 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN bare-metal C runtime headers, scheduler, and firmware build helpers (Units U6/U8)."""
+"""LiteNPU bare-metal C runtime headers, scheduler, and firmware build helpers (Units U6/U8)."""
 
 import os
 import subprocess
 from pathlib import Path
 
-from litexnn.common import SchedDebugLevel, get_tool_env
+from litenpu.common import SchedDebugLevel, get_tool_env
 
 _SOFTWARE_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT    = os.path.dirname(_SOFTWARE_DIR)
@@ -19,21 +19,21 @@ _SRC_DIR      = os.path.join(_SOFTWARE_DIR, "src")
 _FIRMWARE_DIR = os.path.join(_REPO_ROOT, "test", "baremetal_lxsl", "firmware")
 
 _CORE_SOURCES = (
-    "litexnn_runtime.c",
-    "litexnn_ops_cpu.c",
-    "litexnn_loader.c",
-    "litexnn_scheduler.c",
-    "litexnn_hw_dispatch.c",
+    "litenpu_runtime.c",
+    "litenpu_ops_cpu.c",
+    "litenpu_loader.c",
+    "litenpu_scheduler.c",
+    "litenpu_hw_dispatch.c",
 )
 
 
 def get_include_dir() -> str:
-    """Return absolute path to the LiteXNN C header directory (`software/include`)."""
+    """Return absolute path to the LiteNPU C header directory (`software/include`)."""
     return _INCLUDE_DIR
 
 
 def get_src_dir() -> str:
-    """Return absolute path to the LiteXNN C source directory (`software/src`)."""
+    """Return absolute path to the LiteNPU C source directory (`software/src`)."""
     return _SRC_DIR
 
 
@@ -44,12 +44,12 @@ def get_firmware_dir() -> str:
 
 def get_host_sources() -> list[str]:
     """Return C source files for native host compilation with the software-emulated Tile HAL."""
-    return [os.path.join(_SRC_DIR, name) for name in (*_CORE_SOURCES, "litexnn_hal_sw.c")]
+    return [os.path.join(_SRC_DIR, name) for name in (*_CORE_SOURCES, "litenpu_hal_sw.c")]
 
 
 def get_litex_sources() -> list[str]:
     """Return C source files for bare-metal LiteX VexRiscv compilation with CSR + Cache HAL."""
-    return [os.path.join(_SRC_DIR, name) for name in (*_CORE_SOURCES, "litexnn_hal_litex.c")]
+    return [os.path.join(_SRC_DIR, name) for name in (*_CORE_SOURCES, "litenpu_hal_litex.c")]
 
 
 def _resolve_soc_build_dir(soc_build_dir: str | os.PathLike) -> Path:
@@ -67,7 +67,7 @@ def build_scheduler_firmware(
     sched_debug: SchedDebugLevel | int | str = SchedDebugLevel.INFO,
     extra_cflags: str = "",
 ) -> dict:
-    """Build `litexnn_scheduler_fw.bin` out-of-tree into `output_dir` from `test/baremetal_lxsl/firmware/`."""
+    """Build `litenpu_scheduler_fw.bin` out-of-tree into `output_dir` from `test/baremetal_lxsl/firmware/`."""
     dbg_level = SchedDebugLevel.parse(sched_debug)
     soc_dir   = _resolve_soc_build_dir(soc_build_dir)
     out_dir   = Path(output_dir).resolve()
@@ -81,8 +81,8 @@ def build_scheduler_firmware(
         "-C", str(fw_dir),
         f"BUILD_DIR={soc_dir}",
         f"OUT_DIR={out_dir}",
-        f"LITEXNN_INC={_INCLUDE_DIR}",
-        f"LITEXNN_SRC={_SRC_DIR}",
+        f"LITENPU_INC={_INCLUDE_DIR}",
+        f"LITENPU_SRC={_SRC_DIR}",
         f"SCHED_DEBUG={dbg_level.c_macro_name}",
     ]
     if extra_cflags:
@@ -95,8 +95,8 @@ def build_scheduler_firmware(
     if stray:
         raise RuntimeError(f"Unexpected build artifacts in {fw_dir}: {stray}")
 
-    elf_p = out_dir / "litexnn_scheduler_fw.elf"
-    bin_p = out_dir / "litexnn_scheduler_fw.bin"
+    elf_p = out_dir / "litenpu_scheduler_fw.elf"
+    bin_p = out_dir / "litenpu_scheduler_fw.bin"
     return {
         "firmware_dir":      str(out_dir),
         "elf_path":          str(elf_p),

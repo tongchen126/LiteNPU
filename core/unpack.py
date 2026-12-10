@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Modular W4A8 online nibble unpacker, 2x-K high-half PE tree & group-scale combiner (`FEAT_LOWBIT`)."""
@@ -10,7 +10,7 @@ from migen import *
 
 from litex.gen import *
 
-from litexnn.common import (
+from litenpu.common import (
     HardwareConfig,
     is_w4_double_k,
 )

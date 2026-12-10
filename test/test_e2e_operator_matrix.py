@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Canonical end-to-end multi-scale, multi-distribution, multi-feature 0-ULP matrix (`test.harness`)."""
@@ -13,7 +13,7 @@ import unittest
 
 import numpy as np
 
-from litexnn.common import (
+from litenpu.common import (
     SUBFLAG_DECONV_INTERLEAVE,
     DType,
     HWFeature,
@@ -22,7 +22,7 @@ from litexnn.common import (
     OpType,
     get_build_dir,
 )
-from litexnn.compiler import compile_onnx_to_package
+from litenpu.compiler import compile_onnx_to_package
 from test.harness import (
     CANONICAL_DISTRIBUTIONS,
     TierMismatchError,

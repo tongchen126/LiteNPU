@@ -1,17 +1,17 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Canonical typed intermediate representation (GraphIR) for LiteXNN Unit U1."""
+"""Canonical typed intermediate representation (GraphIR) for LiteNPU Unit U1."""
 
 from dataclasses import dataclass, field
 from enum import IntEnum
 
 import numpy as np
 
-from litexnn.common import (
+from litenpu.common import (
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
     ActType,

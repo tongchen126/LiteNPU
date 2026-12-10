@@ -1,12 +1,12 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Multi-level real model & real dataset suite (`litexnn.bench.models`, Levels 1–3)."""
+"""Multi-level real model & real dataset suite (`litenpu.bench.models`, Levels 1–3)."""
 
-from litexnn.bench.models.datasets import (
+from litenpu.bench.models.datasets import (
     DEFAULT_BENCH_CACHE_DIR,
     VISION16_CLASS_NAMES,
     load_or_build_mnist_dataset,
@@ -14,8 +14,8 @@ from litexnn.bench.models.datasets import (
     load_or_build_vision16_dataset,
     resolve_cache_dir,
 )
-from litexnn.bench.models.trainers import compute_accuracy_metrics
-from litexnn.bench.models.zoo import (
+from litenpu.bench.models.trainers import compute_accuracy_metrics
+from litenpu.bench.models.zoo import (
     MODEL_ZOO_CATALOG,
     RealModelArtifact,
     build_or_load_real_model,

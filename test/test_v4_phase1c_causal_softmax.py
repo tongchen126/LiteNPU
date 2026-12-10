@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Phase 1C-B1b Vivado `xsim` Verification for `ROW_SOFTMAX` `NORM_AUX_CAUSAL_ROW_INC`."""
@@ -15,7 +15,7 @@ import unittest
 
 import numpy as np
 
-from litexnn.common import (
+from litenpu.common import (
     AddrSpaceID, ChannelEpilogue, DMAOpSubMode, DType, HWOpMode, HWTileDesc, HardwareConfig,
     NORM_AUX_CAUSAL_ROW_INC, align_up, compute_softmax_lut_quantized, eval_softmax_rows_from_params,
     get_build_dir, pack_addr_space_cfg, quantize_multiplier,

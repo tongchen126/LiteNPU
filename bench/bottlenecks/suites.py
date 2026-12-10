@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Modular bottleneck microbenchmarks, W4A8 scaling, CommandRing A/B & HWFeature ablation (`bench.bottlenecks`)."""
@@ -13,8 +13,8 @@ from typing import Any
 
 import numpy as np
 
-from litexnn.bench.models import build_or_load_real_model, compile_real_model_for_hw
-from litexnn.bench.profiler import (
+from litenpu.bench.models import build_or_load_real_model, compile_real_model_for_hw
+from litenpu.bench.profiler import (
     classify_post_opt_roofline,
     compute_analytical_roofline,
     compute_ddr_bandwidth_metrics,
@@ -22,7 +22,7 @@ from litexnn.bench.profiler import (
     fit_linear_ktile_model,
     theoretical_tile_fsm_breakdown,
 )
-from litexnn.bench.workloads import (
+from litenpu.bench.workloads import (
     BenchWorkload,
     OperatorBenchPair,
     build_conv_and_cpu_micro_suite,
@@ -33,8 +33,8 @@ from litexnn.bench.workloads import (
     build_onnx_architecture_suite,
     build_tile_gemm_micro_suite,
 )
-from litexnn.common import HWFeature, HardwareConfig, JobFlags
-from litexnn.compiler.packer import compute_layer_ops, parse_package
+from litenpu.common import HWFeature, HardwareConfig, JobFlags
+from litenpu.compiler.packer import compute_layer_ops, parse_package
 
 
 def build_cmd_ring_ab_workloads(

@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN v4 Phase 1D-1 Standalone Zynq/ZynqMP AXI4 IP Verification Suite (Vivado `xsim`)."""
+"""LiteNPU v4 Phase 1D-1 Standalone Zynq/ZynqMP AXI4 IP Verification Suite (Vivado `xsim`)."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ import unittest
 
 import numpy as np
 
-from litexnn.common import (
-     LITEXNN_ALIGN_BYTES,
+from litenpu.common import (
+     LITENPU_ALIGN_BYTES,
     ActType,
     AddrSpaceID,
     ChannelEpilogue,
@@ -41,13 +41,13 @@ from litexnn.common import (
     pack_topology_info,
     quantize_multiplier,
 )
-from litexnn.compiler.emulator import GoldenTileEmulator
-from litexnn.compiler.lowering import pack_weights_nhwc_to_tiles
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
 from test.harness import is_vivado_xsim_available, pack_flags_word, pack_quant_word
 from test.test_runtime_u6 import _assemble_pkg
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_TARGET_PY = _REPO_ROOT / "targets" / "zynq_litexnn_axi.py"
+_TARGET_PY = _REPO_ROOT / "targets" / "zynq_litenpu_axi.py"
 _WORK_DIR  = get_build_dir("m6_zynq_xsim")
 
 
@@ -76,8 +76,8 @@ def _build_16x16_gemm_golden(cfg: HardwareConfig, seed: int = 1401):
     eff_b = b_i32 - in_zp * w_i8.astype(np.int32).sum(axis=1)
     mult_arr, rsh_arr = quantize_multiplier(rng.uniform(0.004, 0.025, size=(n,)))
     epi_raw = b"".join(ChannelEpilogue(int(eff_b[i]), int(mult_arr[i]), int(rsh_arr[i])).pack() for i in range(n))
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITEXNN_ALIGN_BYTES) - len(epi_raw))
-    out_off = align_up(m * k, LITEXNN_ALIGN_BYTES)
+    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
+    out_off = align_up(m * k, LITENPU_ALIGN_BYTES)
     layer = LayerDesc(
         op_type=int(OpType.GEMM), act_type=int(ActType.RELU),
         flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
@@ -88,7 +88,7 @@ def _build_16x16_gemm_golden(cfg: HardwareConfig, seed: int = 1401):
     )
     pkg = _assemble_pkg(
         layers=[layer], weights_blob=w_blob, epilogue_blob=epi_blob,
-        arena_bytes=align_up(out_off + m * n, LITEXNN_ALIGN_BYTES),
+        arena_bytes=align_up(out_off + m * n, LITENPU_ALIGN_BYTES),
         input_offset=0, input_bytes=m * k, output_offset=out_off, output_bytes=m * n,
         input_zp=in_zp, output_zp=out_zp, hw_cfg=cfg,
     )
@@ -99,7 +99,7 @@ def _build_16x16_gemm_golden(cfg: HardwareConfig, seed: int = 1401):
 
 _SV_TB_TEMPLATE = r"""
 `timescale 1ns / 1ps
-module tb_zynq_litexnn_axi;
+module tb_zynq_litenpu_axi;
     reg clk = 1'b0;
     always #5 clk = ~clk;
     reg rst = 1'b1;
@@ -132,7 +132,7 @@ module tb_zynq_litexnn_axi;
     reg          m_axi_dma_bvalid  = 1'b0,  m_axi_dma_bid    = 1'b0, m_axi_dma_buser = 1'b0;
     wire         m_axi_dma_wready;
 
-    zynq_litexnn_axi dut (.*);
+    zynq_litenpu_axi dut (.*);
 
     // 48-bit Associative-Array AXI4 Memory Slave BFM + Strict Protocol & BVALID Drain Assertions
     logic [127:0] ddr [longint unsigned];
@@ -321,7 +321,7 @@ endmodule
 
 @unittest.skipUnless(is_vivado_xsim_available(), "Vivado xsim is required for Zynq AXI IP verification.")
 class TestV4Phase1D1ZynqAXIXSim(unittest.TestCase):
-    """Subprocess-exports `zynq_litexnn_axi.v` and verifies >4 GiB 4 KiB-split AXI4 + BVALID drain in `xsim`."""
+    """Subprocess-exports `zynq_litenpu_axi.v` and verifies >4 GiB 4 KiB-split AXI4 + BVALID drain in `xsim`."""
 
     def _export_ip(self, out_dir: Path, mem_local: int) -> tuple[Path, dict[str, int], dict[str, str]]:
         cmd = [
@@ -331,7 +331,7 @@ class TestV4Phase1D1ZynqAXIXSim(unittest.TestCase):
             "--output-dir", str(out_dir),
         ]
         subprocess.run(cmd, check=True, capture_output=True, text=True)
-        v_path = out_dir / "gateware" / "zynq_litexnn_axi.v"
+        v_path = out_dir / "gateware" / "zynq_litenpu_axi.v"
         self.assertTrue(v_path.is_file())
         self.assertTrue((out_dir / "soc.json").is_file())
         regs, consts = _parse_csr_csv(out_dir / "csr.csv")
@@ -342,9 +342,9 @@ class TestV4Phase1D1ZynqAXIXSim(unittest.TestCase):
         v_m0, regs, c_m0 = self._export_ip(_WORK_DIR / "mode0_ps_ddr", mem_local=0)
         v_m1, _r1,  c_m1 = self._export_ip(_WORK_DIR / "mode1_pl_ddr", mem_local=1)
 
-        self.assertEqual(int(c_m0["litexnn_mem_is_device_local"]), 0)
-        self.assertEqual(int(c_m1["litexnn_mem_is_device_local"]), 1)
-        self.assertEqual(int(c_m0["litexnn_phys_addr_bits"]), 48)
+        self.assertEqual(int(c_m0["litenpu_mem_is_device_local"]), 0)
+        self.assertEqual(int(c_m1["litenpu_mem_is_device_local"]), 1)
+        self.assertEqual(int(c_m0["litenpu_phys_addr_bits"]), 48)
         topo_m0 = pack_topology_info(mem_is_device_local=False, phys_addr_bits=48, cmdq_fifo_depth=32, max_ring_order=16, onchip_kb=16)
         topo_m1 = pack_topology_info(mem_is_device_local=True,  phys_addr_bits=48, cmdq_fifo_depth=32, max_ring_order=16, onchip_kb=16)
         self.assertEqual(topo_m0 ^ topo_m1, TOPOLOGY_MEM_LOCAL_BIT)
@@ -415,25 +415,25 @@ class TestV4Phase1D1ZynqAXIXSim(unittest.TestCase):
             encoding="utf-8",
         )
         tb_sv = _SV_TB_TEMPLATE.format(
-            OFF_TOPO=f"32'h{regs['litexnn_engine_topology_info']:08x}",
+            OFF_TOPO=f"32'h{regs['litenpu_engine_topology_info']:08x}",
             EXP_TOPO=f"32'h{topo_m0:08x}",
-            OFF_IRQ_STS=f"32'h{regs['litexnn_engine_irq_status']:08x}",
-            OFF_IRQ_EN=f"32'h{regs['litexnn_engine_irq_enable']:08x}",
-            OFF_RING_LO=f"32'h{regs['litexnn_cmdq_ring_base_lo']:08x}",
-            OFF_RING_HI=f"32'h{regs['litexnn_cmdq_ring_base_hi']:08x}",
-            OFF_RING_ORD=f"32'h{regs['litexnn_cmdq_ring_order']:08x}",
-            OFF_WPTR=f"32'h{regs['litexnn_cmdq_wptr']:08x}",
-            OFF_RPTR=f"32'h{regs['litexnn_cmdq_rptr']:08x}",
-            OFF_SEQ=f"32'h{regs['litexnn_cmdq_completed_seq']:08x}",
-            OFF_BASE1_HI=f"32'h{regs['litexnn_engine_base_reg1_hi']:08x}",
+            OFF_IRQ_STS=f"32'h{regs['litenpu_engine_irq_status']:08x}",
+            OFF_IRQ_EN=f"32'h{regs['litenpu_engine_irq_enable']:08x}",
+            OFF_RING_LO=f"32'h{regs['litenpu_cmdq_ring_base_lo']:08x}",
+            OFF_RING_HI=f"32'h{regs['litenpu_cmdq_ring_base_hi']:08x}",
+            OFF_RING_ORD=f"32'h{regs['litenpu_cmdq_ring_order']:08x}",
+            OFF_WPTR=f"32'h{regs['litenpu_cmdq_wptr']:08x}",
+            OFF_RPTR=f"32'h{regs['litenpu_cmdq_rptr']:08x}",
+            OFF_SEQ=f"32'h{regs['litenpu_cmdq_completed_seq']:08x}",
+            OFF_BASE1_HI=f"32'h{regs['litenpu_engine_base_reg1_hi']:08x}",
         )
-        (sim_dir / "tb_zynq_litexnn_axi.sv").write_text(tb_sv, encoding="utf-8")
+        (sim_dir / "tb_zynq_litenpu_axi.sv").write_text(tb_sv, encoding="utf-8")
 
         env = get_tool_env(include_vivado=True)
         for cmd in (
             ["xvlog", str(v_m0)],
-            ["xvlog", "--sv", "tb_zynq_litexnn_axi.sv"],
-            ["xelab", "-debug", "off", "tb_zynq_litexnn_axi", "-s", "zynq_axi_snap"],
+            ["xvlog", "--sv", "tb_zynq_litenpu_axi.sv"],
+            ["xelab", "-debug", "off", "tb_zynq_litenpu_axi", "-s", "zynq_axi_snap"],
             ["xsim", "zynq_axi_snap", "-runall"],
         ):
             proc = subprocess.run(cmd, cwd=str(sim_dir), env=env, capture_output=True, text=True)

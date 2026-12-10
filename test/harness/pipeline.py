@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Multi-tier 0-ULP byte-exact consistency pipeline & fallback verifier for `LiteXNN`."""
+"""Multi-tier 0-ULP byte-exact consistency pipeline & fallback verifier for `LiteNPU`."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 import onnx
 
-from litexnn.common import (
+from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
@@ -26,13 +26,13 @@ from litexnn.common import (
     get_build_dir,
     load_hw_config_from_dir,
 )
-from litexnn.compiler import (
+from litenpu.compiler import (
     CompiledPackage,
     GoldenTileEmulator,
     compile_onnx_to_package,
 )
 from test.harness.backends import (
-    LITEXNN_ERR_HW_CAPS_MISMATCH,
+    LITENPU_ERR_HW_CAPS_MISMATCH,
     HostCSWRuntime,
     MigenRTLRunner,
     VivadoXSimRunner,
@@ -261,10 +261,10 @@ class VerificationPipeline:
                     f"[{name}] GoldenTileEmulator failed to reject {hw_cfg.features_expr} pkg on {bad_cfg.features_expr}!"
                 )
             rc_bad = self.c_sw.check_init(compiled.pkg_bytes, bad_cfg)
-            if rc_bad != LITEXNN_ERR_HW_CAPS_MISMATCH:
+            if rc_bad != LITENPU_ERR_HW_CAPS_MISMATCH:
                 raise AssertionError(
-                    f"[{name}] C litexnn_init returned rc={rc_bad} instead of "
-                    f"LITEXNN_ERR_HW_CAPS_MISMATCH ({LITEXNN_ERR_HW_CAPS_MISMATCH}) on {bad_cfg.features_expr}!"
+                    f"[{name}] C litenpu_init returned rc={rc_bad} instead of "
+                    f"LITENPU_ERR_HW_CAPS_MISMATCH ({LITENPU_ERR_HW_CAPS_MISMATCH}) on {bad_cfg.features_expr}!"
                 )
             caps_checked += 1
 

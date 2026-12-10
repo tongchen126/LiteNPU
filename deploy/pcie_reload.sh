@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Safe Single-Host Volatile JTAG SRAM PCIe Hot-Reload Helper (`deploy/pcie_reload.sh`).
@@ -27,7 +27,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") --bitstream <PATH> [OPTIONS]
 
-Safely hot-reload a LiteXNN PCIe FPGA bitstream into volatile SRAM on a single-host setup.
+Safely hot-reload a LiteNPU PCIe FPGA bitstream into volatile SRAM on a single-host setup.
 
 Options:
   --bitstream <PATH>     Path to FPGA SRAM bitstream (.bit) [required unless --dry-run]

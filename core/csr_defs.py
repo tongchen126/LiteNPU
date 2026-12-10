@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Single-source-of-truth CSR definitions & W1C IRQ helpers shared by `TileEngine` and `_EngineCDCBridge`."""
@@ -11,11 +11,11 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect.csr import *
 
-from litexnn.common import (
+from litenpu.common import (
     CMDQ_DEFAULT_RING_ORDER,
     DType,
     HardwareConfig,
-    LITEXNN_DMA_TIMEOUT_DEFAULT,
+    LITENPU_DMA_TIMEOUT_DEFAULT,
     pack_topology_info,
 )
 
@@ -161,7 +161,7 @@ def attach_engine_csrs(module: LiteXModule, cfg: HardwareConfig, cmdq_depth: int
 
     module.dma_timeout_cycles = CSRStorage(
         32,
-        reset       = LITEXNN_DMA_TIMEOUT_DEFAULT,
+        reset       = LITENPU_DMA_TIMEOUT_DEFAULT,
         description = "DMA stall watchdog timeout threshold in NPU clock cycles (0 = disabled).",
     )
 

@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """ONNX QDQ / QLinear graph extractor orchestrator & backward-compatible facade (Unit U1)."""
@@ -10,8 +10,8 @@ from typing import Callable
 
 import onnx
 
-from litexnn.compiler.ir import GraphIR
-from litexnn.compiler.onnx_frontend import (
+from litenpu.compiler.ir import GraphIR
+from litenpu.compiler.onnx_frontend import (
     _NONLINEAR_OPS,
     _STATIC_CONST_OPS,
     OnnxFrontendContext,

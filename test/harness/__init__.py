@@ -1,18 +1,18 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Reusable parameterized multi-scale, multi-distribution, multi-tier verification harness (`test.harness`)."""
 
 from test.harness.backends import (
-    LITEXNN_ERR_ALIGNMENT,
-    LITEXNN_ERR_BOUNDS,
-    LITEXNN_ERR_HAL_CFG,
-    LITEXNN_ERR_HAL_DMA,
-    LITEXNN_ERR_HW_CAPS_MISMATCH,
-    LITEXNN_OK,
+    LITENPU_ERR_ALIGNMENT,
+    LITENPU_ERR_BOUNDS,
+    LITENPU_ERR_HAL_CFG,
+    LITENPU_ERR_HAL_DMA,
+    LITENPU_ERR_HW_CAPS_MISMATCH,
+    LITENPU_OK,
     VIVADO_BIN,
     AlignedBuffer,
     CContext,
@@ -81,12 +81,12 @@ __all__ = [
     "ALL_TIERS",
     "CANONICAL_DISTRIBUTIONS",
     "VIVADO_BIN",
-    "LITEXNN_OK",
-    "LITEXNN_ERR_ALIGNMENT",
-    "LITEXNN_ERR_HW_CAPS_MISMATCH",
-    "LITEXNN_ERR_HAL_DMA",
-    "LITEXNN_ERR_HAL_CFG",
-    "LITEXNN_ERR_BOUNDS",
+    "LITENPU_OK",
+    "LITENPU_ERR_ALIGNMENT",
+    "LITENPU_ERR_HW_CAPS_MISMATCH",
+    "LITENPU_ERR_HAL_DMA",
+    "LITENPU_ERR_HAL_CFG",
+    "LITENPU_ERR_BOUNDS",
     "AlignedBuffer",
     "CHwCaps",
     "CHwTileDesc",

@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Unit U5 Verification Suite: TensorDMA (LiteDRAMNativePort & Wishbone) + TileEngine Multi-Tile GEMM."""
@@ -17,14 +17,14 @@ from litex.soc.interconnect import wishbone
 
 from litedram.common import LiteDRAMNativePort
 
-from litexnn.common import (
+from litenpu.common import (
     DType,
     HardwareConfig,
     quantize_multiplier,
     requantize_int32,
 )
-from litexnn.core import TileEngine
-from litexnn.frontend import TensorDMA
+from litenpu.core import TileEngine
+from litenpu.frontend import TensorDMA
 
 from test.test_core_u4 import (
     pack_epilogue_table,
@@ -300,7 +300,7 @@ class TestDMAU5(unittest.TestCase):
             clamp_max=clamp_max,
         )
 
-        # Layout full-layer buffers in simulated memory (64B aligned, matching `litexnn_pkg.bin` & arena).
+        # Layout full-layer buffers in simulated memory (64B aligned, matching `litenpu_pkg.bin` & arena).
         mem_bytes   = bytearray(131072)
         base_bus    = 0x40000000 if backend.startswith("wishbone") else 0x00000000
         in_off      = 0x001000

@@ -1,12 +1,12 @@
-# `LiteXNN` Verification Suite & Reusable Harness (`test/`)
+# `LiteNPU` Verification Suite & Reusable Harness (`test/`)
 
-This directory contains the automated unit test suites, ABI/RTL contract checks, and the **reusable parameterized multi-tier 0-ULP verification harness (`test/harness/`)** used across `LiteXNN` development and every v3 roadmap Phase (`P0-0` through `Final-Verify`).
+This directory contains the automated unit test suites, ABI/RTL contract checks, and the **reusable parameterized multi-tier 0-ULP verification harness (`test/harness/`)** used across `LiteNPU` development and every v3 roadmap Phase (`P0-0` through `Final-Verify`).
 
 ---
 
 ## 1. Responsibility Boundary: `test/` vs `bench/`
 
-| Dimension | `test/` (This Directory) | `bench/` (`litexnn.bench`) |
+| Dimension | `test/` (This Directory) | `bench/` (`litenpu.bench`) |
 |-----------|--------------------------|----------------------------|
 | **Primary Goal** | **Correctness gate**: unit contracts, ABI/CSR invariants, feature gating, CPU fallbacks, and strict **0-ULP byte-for-byte parity** across all software, RTL, and silicon tiers. | **Performance & accuracy evaluation**: E2E latency, HW tile cycles, DMA `Stall%`, `MMIO%`, GOPS, Roofline modeling, `HWFeature` ablations, and real-dataset task accuracy. |
 | **Workloads** | Fast synthetic edge-case micro/medium/large QDQ/QAT/W4A8 graphs (aligned + odd boundaries `M=1,7,29`, `C=3,24,40`, `S=50,197`, odd `H/W`) + compact MNIST real digits. | Standardized operator microbenchmarks, `K`-sweep curves, and multi-level real-world model/dataset suites. |
@@ -88,7 +88,7 @@ python3 test/verify_harness.py \
 
 ### Tier C — On-Board Physical FPGA Verification (`XC7K70T` Volatile SRAM `--load`)
 > **Hardware Mutex Rule**: Physical FPGA JTAG (`openFPGALoader`) and UART (`/dev/ttyUSB0`) access MUST run strictly serially in a single process — never invoke `--tiers ...,fpga` concurrently across parallel subagents, and never use `--flash`.
-> Note: When `--hw-dir` contains `soc/software/include/generated/csr.h` and `software/` sources are newer than `litexnn_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
+> Note: When `--hw-dir` contains `soc/software/include/generated/csr.h` and `software/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
 
 ```sh
 # Batch-compile, upload via SFL, execute on physical FPGA silicon, and assert 0-ULP vs Emulator/IR/C
@@ -114,8 +114,8 @@ Every Phase's independent **Stage B Verification Subagent** should reuse and ext
 
 ```python
 from pathlib import Path
-from litexnn.common import DType, HWFeature, HardwareConfig
-from litexnn.compiler import compile_onnx_to_package
+from litenpu.common import DType, HWFeature, HardwareConfig
+from litenpu.compiler import compile_onnx_to_package
 from test.harness import (
     CANONICAL_DISTRIBUTIONS,
     VerificationPipeline,

@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Canonical unit tests for `HWFeature` expressions, manifest loading, sub-engine gating & `HW_CAPS` guards."""
@@ -14,7 +14,7 @@ import unittest
 
 from migen import Module, run_simulation
 
-from litexnn.common import (
+from litenpu.common import (
     DType,
     HWFeature,
     HWOpMode,
@@ -24,8 +24,8 @@ from litexnn.common import (
     is_w4_double_k,
     load_hw_config_from_dir,
 )
-from litexnn.compiler import GoldenTileEmulator, compile_onnx_to_package
-from litexnn.core import (
+from litenpu.compiler import GoldenTileEmulator, compile_onnx_to_package
+from litenpu.core import (
     DMA2DOpEngine,
     NormReduceEngine,
     Spatial2DUnit,
@@ -34,8 +34,8 @@ from litexnn.core import (
     WeightUnpacker,
 )
 from test.harness import (
-    LITEXNN_ERR_HAL_CFG,
-    LITEXNN_ERR_HW_CAPS_MISMATCH,
+    LITENPU_ERR_HAL_CFG,
+    LITENPU_ERR_HW_CAPS_MISMATCH,
     AlignedBuffer,
     CTileDesc,
     HostCSWRuntime,
@@ -88,14 +88,14 @@ class TestHWFeaturesAndGating(unittest.TestCase):
         csr_dir = self.work_dir / "csr_only"
         csr_dir.mkdir()
         (csr_dir / "csr.csv").write_text(
-            "constant,litexnn_tile_m,8,,\n"
-            "constant,litexnn_tile_n,16,,\n"
-            "constant,litexnn_tile_k,16,,\n"
-            "constant,litexnn_simd_k,8,,\n"
-            "constant,litexnn_lanes_n,8,,\n"
-            "constant,litexnn_dma_bus_width,64,,\n"
-            "constant,litexnn_feature_mask,5,,\n"
-            "constant,litexnn_features_expr,SEQ_TF,,\n",
+            "constant,litenpu_tile_m,8,,\n"
+            "constant,litenpu_tile_n,16,,\n"
+            "constant,litenpu_tile_k,16,,\n"
+            "constant,litenpu_simd_k,8,,\n"
+            "constant,litenpu_lanes_n,8,,\n"
+            "constant,litenpu_dma_bus_width,64,,\n"
+            "constant,litenpu_feature_mask,5,,\n"
+            "constant,litenpu_features_expr,SEQ_TF,,\n",
             encoding="utf-8",
         )
         cfg_csr = load_hw_config_from_dir(csr_dir)
@@ -179,7 +179,7 @@ class TestHWFeaturesAndGating(unittest.TestCase):
                 fused_lut=flut, spatial_im2col=sp_im, modifier_flag=mod_f,
             )
             rc, _, _ = self.c_sw.run_tile(td, cfg=cfg)
-            self.assertEqual(rc, LITEXNN_ERR_HAL_CFG, f"C SW HAL accepted illegal {preset} {op_m.name}")
+            self.assertEqual(rc, LITENPU_ERR_HAL_CFG, f"C SW HAL accepted illegal {preset} {op_m.name}")
 
         def tb():
             for preset, op_m, in_dt, w_dt, flut, sp_im, mod_f in probes:
@@ -218,7 +218,7 @@ class TestHWFeaturesAndGating(unittest.TestCase):
         run_simulation(suite, tb())
 
     def test_03_compile_and_package_hw_caps_mismatch_guards(self):
-        """Verify compile-time `UINT8` guard on `CORE_BASE` and runtime `LITEXNN_ERR_HW_CAPS_MISMATCH`."""
+        """Verify compile-time `UINT8` guard on `CORE_BASE` and runtime `LITENPU_ERR_HW_CAPS_MISMATCH`."""
         u8_model = build_parametric_spatial2d_onnx(in_c=3, in_h=8, in_w=8, act_dtype=DType.UINT8, seed=71)
         u8_path  = self.work_dir / "u8_guard.onnx"
         with open(u8_path, "wb") as f:
@@ -233,7 +233,7 @@ class TestHWFeaturesAndGating(unittest.TestCase):
             bad_cfg = HardwareConfig(features=bad)
             with self.assertRaises(ValueError):
                 GoldenTileEmulator(w4_pkg.pkg_bytes, hw_config=bad_cfg)
-            self.assertEqual(self.c_sw.check_init(w4_pkg.pkg_bytes, bad_cfg), LITEXNN_ERR_HW_CAPS_MISMATCH)
+            self.assertEqual(self.c_sw.check_init(w4_pkg.pkg_bytes, bad_cfg), LITENPU_ERR_HW_CAPS_MISMATCH)
 
         # Verify `select_model_specs(compatible_with_hw_features=...)` compiles cleanly across all presets:
         for preset in ("CORE_BASE", "POINTWISE", "CNN", "SEQ_TF", "VIT", "CNN+LOWBIT", "FULL"):

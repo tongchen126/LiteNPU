@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN v4 Phase 1B Hardware & CDC Contract Verification Suite (Vivado `xvlog/xelab/xsim`).
+"""LiteNPU v4 Phase 1B Hardware & CDC Contract Verification Suite (Vivado `xvlog/xelab/xsim`).
 
 Verifies all seven Phase 1B hardware & architectural contracts end-to-end:
   1. Non-stop streaming `CommandRing v2` (`wptr / rptr` dynamic tail-chasing while active,
@@ -32,7 +32,7 @@ Verifies all seven Phase 1B hardware & architectural contracts end-to-end:
      and immediate post-recovery multi-batch `OP_SET_BASE + Tiles + IRQ_FENCE` streaming at 0-ULP.
   6. Self-describing `HW_TOPOLOGY` (`topology_info`) & `>4GB` `vram_bytes_lo/hi` (`8 GiB`) CSRs.
   7. Static Python `ast` & dual-SoC `csr.csv` cleanliness assertions: zero `SchedulerCSR` or
-     `EventManager` in `LiteXNNCore`, single-source `attach_engine_csrs` across `TileEngine` and
+     `EventManager` in `LiteNPUCore`, single-source `attach_engine_csrs` across `TileEngine` and
      `_EngineCDCBridge`, and 100% identical `csr.csv` between `sys` and `cd_npu` SoCs.
 """
 
@@ -57,7 +57,7 @@ from litex.soc.interconnect import csr_bus
 from litedram.common import LiteDRAMNativePort
 from litedram.frontend.adapter import LiteDRAMNativePortCDC
 
-from litexnn.common import (
+from litenpu.common import (
     AddrSpaceID,
     ChannelEpilogue,
     DMAOpSubMode,
@@ -88,13 +88,13 @@ from litexnn.common import (
     get_tool_env,
     get_vivado_bin,
 )
-from litexnn.compiler.lowering import (
+from litenpu.compiler.lowering import (
     pack_spatial_im2col_weights_to_tiles,
     pack_weights_nhwc_to_tiles,
 )
-from litexnn.soc.integration import LiteXNNCore, add_litexnn
+from litenpu.soc.integration import LiteNPUCore, add_litenpu
 from test.harness import (
-    LITEXNN_OK,
+    LITENPU_OK,
     AlignedBuffer,
     CTileDesc,
     HostCSWRuntime,
@@ -109,7 +109,7 @@ from test.harness import (
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _WORK_ROOT = get_build_dir("phase1b_verify", "final2")
 
-# Canonical MMIO Byte Offsets (`0x00 .. 0xD8`) inside `LiteXNNCore` CSR Bank -----------------------
+# Canonical MMIO Byte Offsets (`0x00 .. 0xD8`) inside `LiteNPUCore` CSR Bank -----------------------
 
 CSR_CTRL_OFF               = 0x0C
 CSR_STATUS_OFF             = 0x10
@@ -134,10 +134,10 @@ CSR_CMDQ_COMPLETED_SEQ_OFF = 0xD4
 CSR_CMDQ_ERR_IDX_OFF       = 0xD8
 
 
-# Shared Parameterized `LiteXNNCore + CSRBank` RTL Wrapper (`sys` & Async `cd_npu`) ----------------
+# Shared Parameterized `LiteNPUCore + CSRBank` RTL Wrapper (`sys` & Async `cd_npu`) ----------------
 
 class _Phase1BCoreCSRWrapper(Module):
-    """Real `LiteXNNCore` + `csr_bus.CSRBank` wrapper for sync `cd_sys` or async `cd_sys <-> cd_npu`."""
+    """Real `LiteNPUCore` + `csr_bus.CSRBank` wrapper for sync `cd_sys` or async `cd_sys <-> cd_npu`."""
 
     def __init__(self, *, async_npu: bool, features: HWFeature = HWFeature.CNN) -> None:
         self.async_npu = bool(async_npu)
@@ -166,7 +166,7 @@ class _Phase1BCoreCSRWrapper(Module):
             self.submodules.wr_cdc = LiteDRAMNativePortCDC(
                 self.npu_wr, self.sys_wr, cmd_depth=32, wdata_depth=32, rdata_depth=64,
             )
-            self.submodules.core = core = LiteXNNCore(
+            self.submodules.core = core = LiteNPUCore(
                 cfg          = cfg,
                 rd_port      = self.npu_rd,
                 wr_port      = self.npu_wr,
@@ -175,7 +175,7 @@ class _Phase1BCoreCSRWrapper(Module):
                 clock_domain = "npu",
             )
         else:
-            self.submodules.core = core = LiteXNNCore(
+            self.submodules.core = core = LiteNPUCore(
                 cfg          = cfg,
                 rd_port      = self.sys_rd,
                 wr_port      = self.sys_wr,
@@ -594,7 +594,7 @@ def _build_spatial2d_lut_model_variant(
             ),
             cfg=cfg,
         )
-        if rc != LITEXNN_OK:
+        if rc != LITENPU_OK:
             raise RuntimeError(f"HostCSWRuntime Spatial2D+LUT golden failed with rc={rc}")
 
     return img.tobytes(), wp.tobytes(), epi, lut, ctypes.string_at(b_out, 6 * 8 * 16)
@@ -655,7 +655,7 @@ def _make_spatial2d_lut_reuse_tiles(
 # Main Phase 1B Verification Test Suite ------------------------------------------------------------
 
 class TestV4Phase1BCmdRingV2AndCDC(unittest.TestCase):
-    """Vivado `xsim` + static AST / `csr.csv` verification suite for LiteXNN v4 Phase 1B."""
+    """Vivado `xsim` + static AST / `csr.csv` verification suite for LiteNPU v4 Phase 1B."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -741,7 +741,7 @@ class TestV4Phase1BCmdRingV2AndCDC(unittest.TestCase):
             if cd_name != "sys":
                 soc.clock_domains.cd_npu = ClockDomain(cd_name)
             soc.sdram = _DummySDRAM()
-            add_litexnn(
+            add_litenpu(
                 soc,
                 mode                = "native",
                 features            = HWFeature.CNN,
@@ -767,32 +767,32 @@ class TestV4Phase1BCmdRingV2AndCDC(unittest.TestCase):
             for row in csv.reader(csv_text.splitlines()):
                 if not row or row[0].startswith("#"):
                     continue
-                if row[0] == "csr_register" and row[1].startswith("litexnn_"):
+                if row[0] == "csr_register" and row[1].startswith("litenpu_"):
                     regs.append((row[1], int(row[2], 0), int(row[3], 0), row[4]))
-                elif row[0] == "constant" and row[1].startswith("LITEXNN_"):
+                elif row[0] == "constant" and row[1].startswith("LITENPU_"):
                     consts[row[1]] = row[2]
             return regs, consts
 
         regs_sys, consts_sys = build_csr_map("sys")
         regs_npu, consts_npu = build_csr_map("npu")
 
-        self.assertEqual(len(regs_sys), 55, f"Expected 55 LiteXNN CSRs (0x00..0xD8), got {len(regs_sys)}")
-        self.assertEqual(regs_sys, regs_npu, "LiteXNN CSR table mismatch between sys and cd_npu SoCs!")
+        self.assertEqual(len(regs_sys), 55, f"Expected 55 LiteNPU CSRs (0x00..0xD8), got {len(regs_sys)}")
+        self.assertEqual(regs_sys, regs_npu, "LiteNPU CSR table mismatch between sys and cd_npu SoCs!")
         base_addr = regs_sys[0][1]
-        self.assertEqual(regs_sys[0][0],  "litexnn_engine_caps0")
-        self.assertEqual(regs_sys[-1][0], "litexnn_cmdq_err_idx")
+        self.assertEqual(regs_sys[0][0],  "litenpu_engine_caps0")
+        self.assertEqual(regs_sys[-1][0], "litenpu_cmdq_err_idx")
         self.assertEqual(regs_sys[-1][1] - base_addr, CSR_CMDQ_ERR_IDX_OFF)
         for r_name, _, _, _ in regs_sys:
             self.assertNotIn("scheduler", r_name)
-            self.assertFalse(r_name.startswith("litexnn_ev_"), f"Unexpected EventManager CSR: {r_name}")
-        self.assertNotIn("LITEXNN_INTERRUPT", set(consts_sys) ^ set(consts_npu))
+            self.assertFalse(r_name.startswith("litenpu_ev_"), f"Unexpected EventManager CSR: {r_name}")
+        self.assertNotIn("LITENPU_INTERRUPT", set(consts_sys) ^ set(consts_npu))
 
     # ----------------------------------------------------------------------------------------------
     # Snapshot 1 (`cd_sys`): Contracts 1, 2, 4 & 6 in Real Vivado `xsim`
     # ----------------------------------------------------------------------------------------------
 
     def test_02_xsim_sync_streaming_wrap_aba_w1c_and_topology(self) -> None:
-        """Verify Contracts 1, 2, 4 & 6 on real `LiteXNNCore(sys) + CSRBank` in Vivado `xsim`."""
+        """Verify Contracts 1, 2, 4 & 6 on real `LiteNPUCore(sys) + CSRBank` in Vivado `xsim`."""
         if not is_vivado_xsim_available():
             self.skipTest("Vivado xsim binaries not installed.")
 
@@ -855,7 +855,7 @@ class TestV4Phase1BCmdRingV2AndCDC(unittest.TestCase):
                 ),
                 cfg=dut.cfg,
             )
-            self.assertEqual(rc, LITEXNN_OK)
+            self.assertEqual(rc, LITENPU_OK)
             c1_golden.append(ctypes.string_at(sw_buf.addr + 0x2000, 256))
 
             is_final = (idx == NUM_STREAM_DESCS - 1)
@@ -1056,7 +1056,7 @@ class TestV4Phase1BCmdRingV2AndCDC(unittest.TestCase):
             ),
             cfg=dut.cfg,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_ws_pw = ctypes.string_at(sw_buf.addr + 0x4800, 256)
         d_ws_pw = HWTileDesc(
             flags=pack_flags_word(op_mode=HWOpMode.ELEMWISE_ADD, per_channel=1),
@@ -1113,7 +1113,7 @@ class TestV4Phase1BCmdRingV2AndCDC(unittest.TestCase):
             ),
             cfg=dut.cfg,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_ws_ln = ctypes.string_at(sw_buf.addr + 0x5800, 256)
         d_ws_ln = HWTileDesc(
             flags=pack_flags_word(op_mode=HWOpMode.LAYERNORM, per_channel=1),
@@ -1745,7 +1745,7 @@ endmodule
                 ),
                 cfg=dut.cfg,
             )
-            self.assertEqual(rc, LITEXNN_OK)
+            self.assertEqual(rc, LITENPU_OK)
             async_tile_golden.append(ctypes.string_at(sw_buf.addr + 0x2000, 256))
 
             # Fence #1 on Tile 15 (`TILE` with `IRQ_FENCE=1`); Tiles 0..14 & 16..34 have `IRQ_FENCE=0`

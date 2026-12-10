@@ -1,10 +1,10 @@
 /*
- * This file is part of LiteXNN.
+ * This file is part of LiteNPU.
  *
- * Copyright (c) 2026 LiteXNN Contributors
+ * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * LiteX bare-metal `main_ram` linker script for the persistent LiteXNN scheduler firmware.
+ * LiteX bare-metal `main_ram` linker script for the persistent LiteNPU scheduler firmware.
  */
 
 INCLUDE generated/output_format.ld

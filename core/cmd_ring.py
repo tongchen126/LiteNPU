@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Streaming 64-Byte Circular Hardware Descriptor Ring (`CommandRing v2`) for `TileEngine` (v4 Phase 1B)."""
@@ -11,7 +11,7 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect import stream
 
-from litexnn.common import (
+from litenpu.common import (
     AddrSpaceID,
     CMDQ_DEFAULT_RING_ORDER,
     CMDQ_MAX_RING_ORDER,
@@ -19,8 +19,8 @@ from litexnn.common import (
     DescOpcode,
     PHYS_ADDR_BITS,
 )
-from litexnn.core.buffers import apply_small_sync_ram_style
-from litexnn.core.subengine import DMA_CMD_LAYOUT, drive_dma_cmd_1d, make_dma_cmd_layout
+from litenpu.core.buffers import apply_small_sync_ram_style
+from litenpu.core.subengine import DMA_CMD_LAYOUT, drive_dma_cmd_1d, make_dma_cmd_layout
 
 
 # Constants ----------------------------------------------------------------------------------------

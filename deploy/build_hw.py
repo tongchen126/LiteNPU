@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # File 1 (`deploy/build_hw.py`): Universal Board Bitstream, ROM BIOS & Scheduler Firmware Builder.
 #
 # Decoupled from board target definitions: invokes any LiteX target `.py` script in a subprocess
 # (or consumes an existing `--soc-dir`) and packages the generic, model-agnostic board artifacts
-# (`fpga.bit`, `bios.bin`, `litexnn_scheduler_fw.bin`, `csr.csv`, `hw_manifest.json`) used across
-# all LiteXNN deployments on that board.
+# (`fpga.bit`, `bios.bin`, `litenpu_scheduler_fw.bin`, `csr.csv`, `hw_manifest.json`) used across
+# all LiteNPU deployments on that board.
 #
 
 import argparse
@@ -23,20 +23,20 @@ import subprocess
 import sys
 from pathlib import Path
 
-_LITEXNN_ROOT = Path(__file__).resolve().parent.parent
-if str(_LITEXNN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_LITEXNN_ROOT))
-if importlib.util.find_spec("litexnn") is None:
+_LITENPU_ROOT = Path(__file__).resolve().parent.parent
+if str(_LITENPU_ROOT) not in sys.path:
+    sys.path.insert(0, str(_LITENPU_ROOT))
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+        "litenpu", _LITENPU_ROOT / "__init__.py", submodule_search_locations=[str(_LITENPU_ROOT)]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litexnn.common import HWFeature, SchedDebugLevel, get_tool_env, load_hw_config_from_dir
-from litexnn.deploy.transport import format_debug_commands, parse_soc_metadata
-from litexnn.software import build_scheduler_firmware
+from litenpu.common import HWFeature, SchedDebugLevel, get_tool_env, load_hw_config_from_dir
+from litenpu.deploy.transport import format_debug_commands, parse_soc_metadata
+from litenpu.software import build_scheduler_firmware
 
 
 def _copy_if_different(src: str | Path | None, dst: Path) -> str | None:
@@ -67,7 +67,7 @@ def build_board_hardware(
     extra_cflags: str = "",
     print_hints: bool = True,
 ) -> dict:
-    """Build or collect board bitstream, LiteX BIOS, and `litexnn_scheduler_fw.bin` into `output_dir`."""
+    """Build or collect board bitstream, LiteX BIOS, and `litenpu_scheduler_fw.bin` into `output_dir`."""
     dbg_level    = SchedDebugLevel.parse(sched_debug)
     parsed_feats = HWFeature.parse(features) if features is not None else None
     out_dir      = Path(output_dir).resolve()
@@ -125,8 +125,8 @@ def build_board_hardware(
         sched_debug   = dbg_level,
         extra_cflags  = extra_cflags,
     )
-    _copy_if_different(fw_res["bin_path"], out_dir / "litexnn_scheduler_fw.bin")
-    _copy_if_different(fw_res["elf_path"], out_dir / "litexnn_scheduler_fw.elf")
+    _copy_if_different(fw_res["bin_path"], out_dir / "litenpu_scheduler_fw.bin")
+    _copy_if_different(fw_res["elf_path"], out_dir / "litenpu_scheduler_fw.elf")
 
     meta   = parse_soc_metadata(soc_build_dir)
     hw_cfg = load_hw_config_from_dir(soc_build_dir)
@@ -172,8 +172,8 @@ def build_board_hardware(
             "bitstream":        bit_dst,
             "spi_bitstream":    spi_dst,
             "bios_bin":         bios_dst,
-            "scheduler_fw_bin": str(out_dir / "litexnn_scheduler_fw.bin"),
-            "scheduler_fw_elf": str(out_dir / "litexnn_scheduler_fw.elf"),
+            "scheduler_fw_bin": str(out_dir / "litenpu_scheduler_fw.bin"),
+            "scheduler_fw_elf": str(out_dir / "litenpu_scheduler_fw.elf"),
         },
         "scheduler_fw_bytes": fw_res["bin_bytes"],
         "sched_debug":        int(dbg_level),
@@ -188,7 +188,7 @@ def build_board_hardware(
             SchedDebugLevel.PROFILE: f"{dbg_level.c_macro_name} ({int(dbg_level)}: per-layer profiler)",
         }[dbg_level]
         print("=" * 80)
-        print(f"LiteXNN Board Hardware Artifacts Ready: {out_dir}")
+        print(f"LiteNPU Board Hardware Artifacts Ready: {out_dir}")
         print("=" * 80)
         print(f"  Platform      : {hw_manifest['platform_name']} ({hw_manifest['device'] or 'generic'})")
         print(
@@ -199,7 +199,7 @@ def build_board_hardware(
         print(f"  Tile Config   : TM={hw_cfg.tile_m}, TN={hw_cfg.tile_n}, TK={hw_cfg.tile_k}, SIMD_K={hw_cfg.simd_k}, LANES_N={hw_cfg.lanes_n} | Features={hw_cfg.features_expr} (0x{hw_cfg.feature_mask:02x})")
         print(f"  Bitstream     : {bit_dst or '(not compiled; --no-compile-gateware)'}")
         print(f"  ROM BIOS      : {bios_dst or '(none)'}")
-        print(f"  Scheduler FW  : {out_dir / 'litexnn_scheduler_fw.bin'} ({fw_res['bin_bytes']} bytes, debug={dbg_desc})")
+        print(f"  Scheduler FW  : {out_dir / 'litenpu_scheduler_fw.bin'} ({fw_res['bin_bytes']} bytes, debug={dbg_desc})")
         print("-" * 80)
         print("Next Steps:")
         print(
@@ -216,20 +216,20 @@ def build_board_hardware(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description = "Build generic board bitstream, LiteX BIOS, and LiteXNN RV32 scheduler firmware (`hw_manifest.json`).",
+        description = "Build generic board bitstream, LiteX BIOS, and LiteNPU RV32 scheduler firmware (`hw_manifest.json`).",
     )
     p.add_argument("--target",              default=None, type=Path,                help="Board SoC target `.py` script (required unless `--soc-dir` is given).")
     p.add_argument("--soc-dir",             default=None, type=Path,                help="Existing LiteX SoC `--output-dir` to package without re-running target script.")
     p.add_argument("--output-dir",          required=True, type=Path,               help="Destination hardware artifacts directory.")
-    p.add_argument("--features",            default="CNN", type=str,                help="LiteXNN `HWFeature` expression forwarded to target build (default: 'CNN').")
+    p.add_argument("--features",            default="CNN", type=str,                help="LiteNPU `HWFeature` expression forwarded to target build (default: 'CNN').")
     p.add_argument("--npu-clk-freq",        default=None, type=float,               help="Optional independent TileEngine clock frequency in Hz forwarded to target build.")
     p.add_argument("--onchip-arena-kb",     default=None, type=int,                 help="Optional on-chip Block-RAM scratchpad capacity in KiB forwarded to target build.")
     p.add_argument("--no-compile-gateware", action="store_true",                    help="Elaborate SoC + compile BIOS & scheduler FW without running Vivado synthesis.")
     p.add_argument("--reuse-bitstream",     action="store_true",                    help="Skip re-running target script if `<soc-dir>/gateware/*.bit` already exists.")
     p.add_argument("--sched-debug",         default=SchedDebugLevel.INFO, type=SchedDebugLevel.parse,
                    choices=list(SchedDebugLevel), metavar="{0,1,2,silent,info,profile}",
-                   help="Scheduler debug macro `LITEXNN_SCHED_DEBUG` (silent/0, info/1 [default], profile/2).")
-    p.add_argument("--extra-cflags",        default="",                             help="Optional extra C compiler flags for `litexnn_scheduler_fw.bin`.")
+                   help="Scheduler debug macro `LITENPU_SCHED_DEBUG` (silent/0, info/1 [default], profile/2).")
+    p.add_argument("--extra-cflags",        default="",                             help="Optional extra C compiler flags for `litenpu_scheduler_fw.bin`.")
     p.add_argument("--quiet",               action="store_true",                    help="Suppress next-step command banner.")
     return p
 

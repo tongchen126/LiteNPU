@@ -1,10 +1,10 @@
 /*
- * This file is part of LiteXNN.
+ * This file is part of LiteNPU.
  *
- * Copyright (c) 2026 LiteXNN Contributors
+ * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Generic Persistent LiteXNN Dynamic Model Scheduler Firmware (`litexnn_scheduler_fw.bin`).
+ * Generic Persistent LiteNPU Dynamic Model Scheduler Firmware (`litenpu_scheduler_fw.bin`).
  *
  * Attaches to a pre-staged DDR JobTable (e.g. uploaded via BIOS `serialboot` or SDCard `boot.json`)
  * or initializes a fresh 64-slot JobTable at `MAIN_RAM_BASE + 0x00040000`, then continuously polls
@@ -21,9 +21,9 @@
 #include <libbase/uart.h>
 #include <system.h>
 
-#include "litexnn_scheduler.h"
+#include "litenpu_scheduler.h"
 
-#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
+#if LITENPU_SCHED_DEBUG >= LITENPU_SCHED_DEBUG_INFO
 #include <stdio.h>
 #endif
 
@@ -31,23 +31,23 @@
 #define MAIN_RAM_BASE 0x40000000UL
 #endif
 
-#ifndef LITEXNN_DEFAULT_TABLE_OFFSET
-#define LITEXNN_DEFAULT_TABLE_OFFSET 0x00040000UL
+#ifndef LITENPU_DEFAULT_TABLE_OFFSET
+#define LITENPU_DEFAULT_TABLE_OFFSET 0x00040000UL
 #endif
 
-#ifndef LITEXNN_DEFAULT_TABLE_SLOTS
-#define LITEXNN_DEFAULT_TABLE_SLOTS 64u
+#ifndef LITENPU_DEFAULT_TABLE_SLOTS
+#define LITENPU_DEFAULT_TABLE_SLOTS 64u
 #endif
 
-#ifndef LITEXNN_DEFAULT_ARENA_OFFSET
-#define LITEXNN_DEFAULT_ARENA_OFFSET 0x00080000UL
+#ifndef LITENPU_DEFAULT_ARENA_OFFSET
+#define LITENPU_DEFAULT_ARENA_OFFSET 0x00080000UL
 #endif
 
-#ifndef LITEXNN_DEFAULT_ARENA_BYTES
-#define LITEXNN_DEFAULT_ARENA_BYTES 0x00080000UL
+#ifndef LITENPU_DEFAULT_ARENA_BYTES
+#define LITENPU_DEFAULT_ARENA_BYTES 0x00080000UL
 #endif
 
-static litexnn_scheduler_t g_sched __attribute__((aligned(64)));
+static litenpu_scheduler_t g_sched __attribute__((aligned(64)));
 
 int main(void)
 {
@@ -57,20 +57,20 @@ int main(void)
 #endif
     uart_init();
 
-#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
-    printf("\n[LITEXNN_SCHED_BOOT]\n");
+#if LITENPU_SCHED_DEBUG >= LITENPU_SCHED_DEBUG_INFO
+    printf("\n[LITENPU_SCHED_BOOT]\n");
 
-    litexnn_hw_caps_t caps;
-    int caps_rc = litexnn_hal_read_caps(&caps);
+    litenpu_hw_caps_t caps;
+    int caps_rc = litenpu_hal_read_caps(&caps);
 
-#if defined(CSR_LITEXNN_CAPS0_ADDR)
-    uint32_t raw_caps0 = litexnn_caps0_read();
-    uint32_t raw_caps1 = litexnn_caps1_read();
-    uint32_t raw_dmask = litexnn_dtype_mask_read();
-#elif defined(CSR_LITEXNN_ENGINE_CAPS0_ADDR)
-    uint32_t raw_caps0 = litexnn_engine_caps0_read();
-    uint32_t raw_caps1 = litexnn_engine_caps1_read();
-    uint32_t raw_dmask = litexnn_engine_dtype_mask_read();
+#if defined(CSR_LITENPU_CAPS0_ADDR)
+    uint32_t raw_caps0 = litenpu_caps0_read();
+    uint32_t raw_caps1 = litenpu_caps1_read();
+    uint32_t raw_dmask = litenpu_dtype_mask_read();
+#elif defined(CSR_LITENPU_ENGINE_CAPS0_ADDR)
+    uint32_t raw_caps0 = litenpu_engine_caps0_read();
+    uint32_t raw_caps1 = litenpu_engine_caps1_read();
+    uint32_t raw_dmask = litenpu_engine_dtype_mask_read();
 #else
     uint32_t raw_caps0 = 0u;
     uint32_t raw_caps1 = 0u;
@@ -95,43 +95,43 @@ int main(void)
            (unsigned)caps.dma_bytes,
            (unsigned)caps.num_engines,
            (unsigned long)caps.onchip_arena_bytes);
-#endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO */
+#endif /* LITENPU_SCHED_DEBUG >= LITENPU_SCHED_DEBUG_INFO */
 
-    uintptr_t csr_tbl_base = litexnn_hal_sched_get_table_base();
+    uintptr_t csr_tbl_base = litenpu_hal_sched_get_table_base();
     void *table_addr;
     if (csr_tbl_base >= (uintptr_t)MAIN_RAM_BASE &&
-        ((csr_tbl_base & (LITEXNN_ALIGN_BYTES - 1u)) == 0u)) {
+        ((csr_tbl_base & (LITENPU_ALIGN_BYTES - 1u)) == 0u)) {
         table_addr = (void *)csr_tbl_base;
     } else {
-        table_addr = (void *)((uintptr_t)MAIN_RAM_BASE + (uintptr_t)LITEXNN_DEFAULT_TABLE_OFFSET);
+        table_addr = (void *)((uintptr_t)MAIN_RAM_BASE + (uintptr_t)LITENPU_DEFAULT_TABLE_OFFSET);
     }
 
-    int attach_rc = litexnn_sched_attach(&g_sched, table_addr, 0u);
-    if (attach_rc != LITEXNN_OK) {
-        (void)litexnn_sched_init_table(
+    int attach_rc = litenpu_sched_attach(&g_sched, table_addr, 0u);
+    if (attach_rc != LITENPU_OK) {
+        (void)litenpu_sched_init_table(
             &g_sched,
             table_addr,
-            ((size_t)1u + (size_t)LITEXNN_DEFAULT_TABLE_SLOTS) * sizeof(litexnn_job_desc_t),
-            LITEXNN_DEFAULT_TABLE_SLOTS,
-            (uint32_t)((uintptr_t)MAIN_RAM_BASE + (uintptr_t)LITEXNN_DEFAULT_ARENA_OFFSET),
-            (uint32_t)LITEXNN_DEFAULT_ARENA_BYTES
+            ((size_t)1u + (size_t)LITENPU_DEFAULT_TABLE_SLOTS) * sizeof(litenpu_job_desc_t),
+            LITENPU_DEFAULT_TABLE_SLOTS,
+            (uint32_t)((uintptr_t)MAIN_RAM_BASE + (uintptr_t)LITENPU_DEFAULT_ARENA_OFFSET),
+            (uint32_t)LITENPU_DEFAULT_ARENA_BYTES
         );
     }
 
-#if LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO
-    printf("[LITEXNN_SCHED_READY] {\"table_base\":\"0x%08lx\",\"capacity\":%lu,"
+#if LITENPU_SCHED_DEBUG >= LITENPU_SCHED_DEBUG_INFO
+    printf("[LITENPU_SCHED_READY] {\"table_base\":\"0x%08lx\",\"capacity\":%lu,"
            "\"pending\":%ld,\"default_arena\":\"0x%08lx\",\"default_arena_bytes\":%lu,"
            "\"debug\":%d}\n",
            (unsigned long)(uintptr_t)g_sched.table,
            (unsigned long)((g_sched.table != NULL) ? g_sched.table->capacity : 0u),
-           (long)litexnn_hal_sched_get_pending(),
+           (long)litenpu_hal_sched_get_pending(),
            (unsigned long)((g_sched.table != NULL) ? g_sched.table->default_arena_addr : 0u),
            (unsigned long)((g_sched.table != NULL) ? g_sched.table->default_arena_bytes : 0u),
-           (int)LITEXNN_SCHED_DEBUG);
+           (int)LITENPU_SCHED_DEBUG);
     uart_sync();
-#endif /* LITEXNN_SCHED_DEBUG >= LITEXNN_SCHED_DEBUG_INFO */
+#endif /* LITENPU_SCHED_DEBUG >= LITENPU_SCHED_DEBUG_INFO */
 
-    (void)litexnn_sched_run_forever(&g_sched, litexnn_sched_poll_litex_uart, NULL);
+    (void)litenpu_sched_run_forever(&g_sched, litenpu_sched_poll_litex_uart, NULL);
 
     uart_sync();
 #ifdef CSR_UART_TXEMPTY_ADDR

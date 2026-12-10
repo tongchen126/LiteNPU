@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN v4 Phase 1A Hardware Contract Suite (Vivado `xvlog/xelab/xsim`).
+"""LiteNPU v4 Phase 1A Hardware Contract Suite (Vivado `xvlog/xelab/xsim`).
 
 Verifies all six Phase 1A hardware contracts end-to-end in cycle-accurate Vivado `xsim`:
   1. `>4GB` 48-bit physical `BASE_REG[0..6]` relocation (`0x1_0000_0000`, `0x2_8000_0000`),
@@ -15,7 +15,7 @@ Verifies all six Phase 1A hardware contracts end-to-end in cycle-accurate Vivado
      and connected `LiteDRAMNativePort.address_width` out-of-bounds accesses.
   2. `AddrSpaceID = 7` (`ONCHIP`) 64 KiB synchronous Block RAM scratchpad routing (`>4GB` DRAM
      -> `SpaceID=7` BRAM -> `>4GB` DRAM), immediate `dma_err` when `onchip_arena_bytes == 0`
-     receives `SpaceID=7`, and zero `LITEXNN_ONCHIP_DMA_FLAG` (`0x80000000`) residue in code.
+     receives `SpaceID=7`, and zero `LITENPU_ONCHIP_DMA_FLAG` (`0x80000000`) residue in code.
   3. Strict `op_mode` pointer-vs-scalar gating: `SPATIAL2D` `in2_base = (ow_start << 16) | c_blocks`
      and `ELEMWISE_ADD / ELEMWISE_MUL / BMM_DYN` `FUSED_LUT` `in2_stride` are never relocated or
      overflow-faulted when `BASE_REG[in2_space]` / `BASE_REG[lut_space]` hold `>4GB` values.
@@ -46,7 +46,7 @@ from litex.gen import LiteXModule
 from litedram.common import LiteDRAMNativePort
 from litedram.frontend.adapter import LiteDRAMNativePortCDC
 
-from litexnn.common import (
+from litenpu.common import (
     AddrSpaceID,
     ChannelEpilogue,
     DMAOpSubMode,
@@ -55,7 +55,7 @@ from litexnn.common import (
     HWOpMode,
     HWTileDesc,
     HardwareConfig,
-    LITEXNN_DMA_TIMEOUT_DEFAULT,
+    LITENPU_DMA_TIMEOUT_DEFAULT,
     compute_norm_epilogue_params,
     get_build_dir,
     get_tool_env,
@@ -64,16 +64,16 @@ from litexnn.common import (
     pack_norm_epilogue_records,
     quantize_multiplier,
 )
-from litexnn.compiler.lowering import (
+from litenpu.compiler.lowering import (
     pack_depthwise_weights_to_tiles,
     pack_spatial_im2col_weights_to_tiles,
     pack_weights_nhwc_to_tiles,
 )
-from litexnn.core.engine import TileEngine
-from litexnn.frontend.dma import TensorDMA
-from litexnn.soc.integration import LiteXNNCore
+from litenpu.core.engine import TileEngine
+from litenpu.frontend.dma import TensorDMA
+from litenpu.soc.integration import LiteNPUCore
 from test.harness import (
-    LITEXNN_OK,
+    LITENPU_OK,
     AlignedBuffer,
     CTileDesc,
     HostCSWRuntime,
@@ -122,7 +122,7 @@ class _Phase1ASyncAddr64DUT(LiteXModule):
         self.cfg_words        = [Signal(32, name=f"cfg_w{i}") for i in range(16)]
         self.base_lo          = [Signal(32, name=f"base_lo_{s}") for s in range(8)]
         self.base_hi          = [Signal(32, name=f"base_hi_{s}") for s in range(8)]
-        self.cfg_dma_timeout  = Signal(32, reset=LITEXNN_DMA_TIMEOUT_DEFAULT)
+        self.cfg_dma_timeout  = Signal(32, reset=LITENPU_DMA_TIMEOUT_DEFAULT)
 
         self.cmdq_start       = Signal()
         self.cmdq_abort       = Signal()
@@ -360,7 +360,7 @@ class _Phase1ASyncAddr64DUT(LiteXModule):
 
 
 class _Phase1AAsyncDualClockDUT(Module):
-    """Asynchronous `133.33 MHz cd_npu <-> 100 MHz cd_sys` `LiteXNNCore` + `LiteDRAMNativePortCDC`."""
+    """Asynchronous `133.33 MHz cd_npu <-> 100 MHz cd_sys` `LiteNPUCore` + `LiteDRAMNativePortCDC`."""
 
     def __init__(self) -> None:
         self.clock_domains.cd_sys = ClockDomain("sys")
@@ -379,7 +379,7 @@ class _Phase1AAsyncDualClockDUT(Module):
         self.submodules.wr_cdc = LiteDRAMNativePortCDC(
             self.npu_wr, self.sys_wr, cmd_depth=32, wdata_depth=32, rdata_depth=64,
         )
-        self.submodules.core = core = LiteXNNCore(
+        self.submodules.core = core = LiteNPUCore(
             cfg=cfg,
             rd_port=self.npu_rd,
             wr_port=self.npu_wr,
@@ -394,7 +394,7 @@ class _Phase1AAsyncDualClockDUT(Module):
         self.cfg_words        = [Signal(32, name=f"acfg_w{i}") for i in range(16)]
         self.base_lo          = [Signal(32, name=f"abase_lo_{s}") for s in range(8)]
         self.base_hi          = [Signal(32, name=f"abase_hi_{s}") for s in range(8)]
-        self.cfg_dma_timeout  = Signal(32, reset=LITEXNN_DMA_TIMEOUT_DEFAULT)
+        self.cfg_dma_timeout  = Signal(32, reset=LITENPU_DMA_TIMEOUT_DEFAULT)
 
         self.cmdq_start       = Signal()
         self.cmdq_abort       = Signal()
@@ -749,7 +749,7 @@ endmodule
 # Test Case Implementation -------------------------------------------------------------------------
 
 class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
-    """Vivado `xsim` hardware verification suite for LiteXNN v4 Step 1 Phase 1A."""
+    """Vivado `xsim` hardware verification suite for LiteNPU v4 Step 1 Phase 1A."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -763,9 +763,9 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
         cls._tmp.cleanup()
 
     def test_00_zero_legacy_onchip_flag_residue_in_codebase(self) -> None:
-        """Verify zero `LITEXNN_ONCHIP_DMA_FLAG` or `0x80000000` OnChip DMA bit residue in code."""
+        """Verify zero `LITENPU_ONCHIP_DMA_FLAG` or `0x80000000` OnChip DMA bit residue in code."""
         offenders: list[str] = []
-        flag_pat = re.compile(r"\b(LITEXNN_ONCHIP_DMA_FLAG|is_onchip_arena_offset)\b")
+        flag_pat = re.compile(r"\b(LITE(?:NPU|XNN)_ONCHIP_DMA_FLAG|is_onchip_arena_offset)\b")
         hex_pat  = re.compile(r"0x8000_?0000", re.IGNORECASE)
 
         for ext in ("*.py", "*.c", "*.h"):
@@ -865,7 +865,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_c1 = ctypes.string_at(sw_o1, 256)
 
         desc_c1_direct = HWTileDesc(
@@ -952,7 +952,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_mr_pw = ctypes.string_at(sw_opw, pw_a.nbytes)
 
         desc_mr_pw = HWTileDesc(
@@ -1013,7 +1013,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_mr_ln = ctypes.string_at(sw_lno, ln_in.nbytes)
 
         desc_mr_ln = HWTileDesc(
@@ -1085,7 +1085,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
                 ),
                 cfg=cfg_64k,
             )
-            self.assertEqual(rc, LITEXNN_OK)
+            self.assertEqual(rc, LITENPU_OK)
 
         rc, _, _ = self.c_sw.run_tile(
             CTileDesc(
@@ -1097,7 +1097,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
 
         rc, _, _ = self.c_sw.run_tile(
             CTileDesc(
@@ -1108,7 +1108,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_c2 = ctypes.string_at(sw_out2, 256)
 
         descs_c2_onchip = [
@@ -1187,7 +1187,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_c3_sp = ctypes.string_at(sw_spo, 9 * 16)
 
         desc_c3_sp = HWTileDesc(
@@ -1218,7 +1218,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_c3_add_lut = ctypes.string_at(sw_oadd_lut, pw_a.nbytes)
 
         desc_c3_add_lut = HWTileDesc(
@@ -1247,7 +1247,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_c3_mul_lut = ctypes.string_at(sw_omul, pw_a.nbytes)
 
         desc_c3_mul_lut = HWTileDesc(
@@ -1286,7 +1286,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_c3_bmm_lut = ctypes.string_at(sw_bo, 8 * 16)
 
         desc_c3_bmm_lut = HWTileDesc(
@@ -1358,7 +1358,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_kh9_nolut = ctypes.string_at(sw_k9o_nolut, 8 * 16)
 
         # Reference: kh=9 DW_CONV, FUSED_LUT=0
@@ -1375,7 +1375,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
             ),
             cfg=cfg_64k,
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         exp_kh9_dw_nolut = ctypes.string_at(sw_k9dw_nolut, 8 * 16)
 
         # Reference: kh=9 im2col Conv with FUSED_LUT=1 split into Tile 0 (oh=0..1, 4 rows, load lut_c4)
@@ -1394,7 +1394,7 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
                 ),
                 cfg=cfg_64k,
             )
-            self.assertEqual(rc, LITEXNN_OK)
+            self.assertEqual(rc, LITENPU_OK)
         exp_kh9_lut_t0 = ctypes.string_at(sw_k9o_lut_t0, 4 * 16)
         exp_kh9_lut_t1 = ctypes.string_at(sw_k9o_lut_t1, 4 * 16)
 
@@ -1950,7 +1950,7 @@ endmodule
                 ),
                 cfg=cfg_cnn,
             )
-            self.assertEqual(rc, LITEXNN_OK)
+            self.assertEqual(rc, LITENPU_OK)
         for nt in range(2):
             rc, _, _ = self.c_sw.run_tile(
                 CTileDesc(
@@ -1962,7 +1962,7 @@ endmodule
                 ),
                 cfg=cfg_cnn,
             )
-            self.assertEqual(rc, LITEXNN_OK)
+            self.assertEqual(rc, LITENPU_OK)
         exp_good      = ctypes.string_at(sb + 0x3000, 16 * 32)
         exp_direct_t0 = (
             np.frombuffer(ctypes.string_at(sb + 0x2000, 16 * 32), dtype=np.int8)

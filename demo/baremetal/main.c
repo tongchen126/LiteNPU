@@ -1,14 +1,14 @@
 /*
- * This file is part of LiteXNN.
+ * This file is part of LiteNPU.
  *
- * Copyright (c) 2026 LiteXNN Contributors
+ * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Self-contained freestanding C99 bare-metal production demo entrypoint for
- * LiteXNN v4 (`demo_baremetal`). Zero `malloc`/`free`/`printf`: uses direct
+ * LiteNPU v4 (`demo_baremetal`). Zero `malloc`/`free`/`printf`: uses direct
  * LiteX `uart_write()` + `uart_sync()`, reserves the NPU DDR BO arena safely
  * above `_ebss`, opens `"baremetal://0"`, runs all capability-gated workloads
- * via `litexnn_demo_run_all()`, and emits 0-ULP verification telemetry.
+ * via `litenpu_demo_run_all()`, and emits 0-ULP verification telemetry.
  */
 
 #include <stddef.h>
@@ -27,9 +27,9 @@
 #pragma GCC diagnostic pop
 #endif
 
-#include "litexnn_baremetal.h"
-#include "litexnn_demo_suite.h"
-#include "litexnn_driver.h"
+#include "litenpu_baremetal.h"
+#include "litenpu_demo_suite.h"
+#include "litenpu_driver.h"
 
 /* Linker-Exported End of Static `.bss` in `main_ram` ------------------------------------------- */
 
@@ -159,7 +159,7 @@ static void demo_uart_log(void *ctx, const char *msg)
 
 /* DDR BO Arena Placement Helper (Strictly Above `_ebss`) --------------------------------------- */
 
-static void demo_configure_ddr_arena(litexnn_baremetal_cfg_t *bm_cfg)
+static void demo_configure_ddr_arena(litenpu_baremetal_cfg_t *bm_cfg)
 {
     uint32_t i;
     uint8_t *raw = (uint8_t *)bm_cfg;
@@ -198,10 +198,10 @@ static void demo_configure_ddr_arena(litexnn_baremetal_cfg_t *bm_cfg)
 
 int main(void)
 {
-    litexnn_baremetal_cfg_t bm_cfg;
-    litexnn_device_cfg_t    dev_cfg;
-    litexnn_device_t       *dev = NULL;
-    litexnn_demo_summary_t  summary;
+    litenpu_baremetal_cfg_t bm_cfg;
+    litenpu_device_cfg_t    dev_cfg;
+    litenpu_device_t       *dev = NULL;
+    litenpu_demo_summary_t  summary;
     int                     rc;
     uint32_t                c;
 
@@ -213,7 +213,7 @@ int main(void)
     uart_init();
 #endif
 
-    demo_uart_puts("\n[BAREMETAL-DEMO] LiteXNN v4 Freestanding Bare-Metal Production Demo\n");
+    demo_uart_puts("\n[BAREMETAL-DEMO] LiteNPU v4 Freestanding Bare-Metal Production Demo\n");
     demo_configure_ddr_arena(&bm_cfg);
 
     demo_uart_puts("[BAREMETAL-DEMO] firmware _ebss=");
@@ -225,12 +225,12 @@ int main(void)
     demo_uart_putc('\n');
     demo_uart_sync();
 
-    litexnn_device_cfg_init_default(&dev_cfg);
+    litenpu_device_cfg_init_default(&dev_cfg);
     dev_cfg.backend_cfg = &bm_cfg;
 
-    rc = litexnn_open_uri("baremetal://0", &dev_cfg, &dev);
-    if (rc != LITEXNN_OK || dev == NULL) {
-        demo_uart_puts("[BAREMETAL-DEMO] litexnn_open_uri(\"baremetal://0\") failed rc=");
+    rc = litenpu_open_uri("baremetal://0", &dev_cfg, &dev);
+    if (rc != LITENPU_OK || dev == NULL) {
+        demo_uart_puts("[BAREMETAL-DEMO] litenpu_open_uri(\"baremetal://0\") failed rc=");
         demo_uart_put_i32((int32_t)rc);
         demo_uart_putc('\n');
         demo_uart_puts("[BAREMETAL-DEMO] RESULT: FAIL\n");
@@ -239,7 +239,7 @@ int main(void)
         }
     }
 
-    rc = litexnn_demo_run_all(dev, demo_uart_log, NULL, &summary);
+    rc = litenpu_demo_run_all(dev, demo_uart_log, NULL, &summary);
 
     demo_uart_puts("[BAREMETAL-DEMO] SUMMARY num_cores=");
     demo_uart_put_u32(summary.num_cores);
@@ -264,10 +264,10 @@ int main(void)
     }
     demo_uart_putc('\n');
 
-    litexnn_close(dev);
+    litenpu_close(dev);
     dev = NULL;
 
-    if (rc == LITEXNN_OK &&
+    if (rc == LITENPU_OK &&
         summary.workloads_failed == 0u &&
         summary.workloads_hw_passed > 0u &&
         summary.max_ulp_diff == 0u) {

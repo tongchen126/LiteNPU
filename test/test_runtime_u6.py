@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Unit U6 verification suite: Bare-Metal C99 Runtime, Loaders, CPU Fallbacks & RV32 Cross-Build."""
@@ -16,10 +16,10 @@ import unittest
 
 import numpy as np
 
-from litexnn.common import (
-    LITEXNN_ABI_VERSION,
-    LITEXNN_ALIGN_BYTES,
-    LITEXNN_PKG_MAGIC,
+from litenpu.common import (
+    LITENPU_ABI_VERSION,
+    LITENPU_ALIGN_BYTES,
+    LITENPU_PKG_MAGIC,
     ActType,
     ChannelEpilogue,
     DType,
@@ -41,9 +41,9 @@ from litexnn.common import (
     quantize_multiplier,
     unpack_job_table,
 )
-from litexnn.compiler.emulator import GoldenTileEmulator
-from litexnn.compiler.lowering import pack_weights_nhwc_to_tiles
-from litexnn.software import (
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
+from litenpu.software import (
     get_host_sources,
     get_include_dir,
     get_litex_sources,
@@ -52,25 +52,25 @@ from litexnn.software import (
 
 # C Struct Mirrors & Error Constants ---------------------------------------------------------------
 
-LITEXNN_OK                     = 0
-LITEXNN_ERR_NULL_PTR           = -1
-LITEXNN_ERR_ALIGNMENT          = -2
-LITEXNN_ERR_BAD_MAGIC          = -3
-LITEXNN_ERR_BAD_ABI            = -4
-LITEXNN_ERR_PKG_TRUNCATED      = -5
-LITEXNN_ERR_CRC_MISMATCH       = -6
-LITEXNN_ERR_ARENA_TOO_SMALL    = -7
-LITEXNN_ERR_HW_CAPS_MISMATCH   = -8
-LITEXNN_ERR_UNSUPPORTED_OP     = -9
-LITEXNN_ERR_UNSUPPORTED_DTYPE  = -10
-LITEXNN_ERR_JOB_TABLE_FULL     = -16
-LITEXNN_ERR_JOB_NOT_FOUND      = -17
-LITEXNN_ERR_JOB_BUSY           = -18
+LITENPU_OK                     = 0
+LITENPU_ERR_NULL_PTR           = -1
+LITENPU_ERR_ALIGNMENT          = -2
+LITENPU_ERR_BAD_MAGIC          = -3
+LITENPU_ERR_BAD_ABI            = -4
+LITENPU_ERR_PKG_TRUNCATED      = -5
+LITENPU_ERR_CRC_MISMATCH       = -6
+LITENPU_ERR_ARENA_TOO_SMALL    = -7
+LITENPU_ERR_HW_CAPS_MISMATCH   = -8
+LITENPU_ERR_UNSUPPORTED_OP     = -9
+LITENPU_ERR_UNSUPPORTED_DTYPE  = -10
+LITENPU_ERR_JOB_TABLE_FULL     = -16
+LITENPU_ERR_JOB_NOT_FOUND      = -17
+LITENPU_ERR_JOB_BUSY           = -18
 
-LITEXNN_SERIAL_SYNC            = 0x4C58534C
-LITEXNN_SERIAL_CMD_LOAD_PKG    = 0x02
-LITEXNN_SERIAL_ACK             = 0x06
-LITEXNN_SERIAL_NAK             = 0x15
+LITENPU_SERIAL_SYNC            = 0x4C58534C
+LITENPU_SERIAL_CMD_LOAD_PKG    = 0x02
+LITENPU_SERIAL_ACK             = 0x06
+LITENPU_SERIAL_NAK             = 0x15
 
 
 class CHwCaps(ctypes.Structure):
@@ -155,11 +155,11 @@ class AlignedBuffer:
     """Allocate a guaranteed 64B-aligned ctypes buffer backed by Python memory."""
 
     def __init__(self, size_bytes: int, initial_bytes: bytes | None = None):
-        alloc_len = max(size_bytes, 64) + LITEXNN_ALIGN_BYTES
+        alloc_len = max(size_bytes, 64) + LITENPU_ALIGN_BYTES
         self._raw = (ctypes.c_uint8 * alloc_len)()
         base_addr = ctypes.addressof(self._raw)
-        rem = base_addr % LITEXNN_ALIGN_BYTES
-        self.pad = 0 if rem == 0 else (LITEXNN_ALIGN_BYTES - rem)
+        rem = base_addr % LITENPU_ALIGN_BYTES
+        self.pad = 0 if rem == 0 else (LITENPU_ALIGN_BYTES - rem)
         self.addr = base_addr + self.pad
         self.size = size_bytes
         if initial_bytes is not None:
@@ -188,24 +188,24 @@ def _assemble_pkg(
 ) -> bytes:
     layers_bytes = b"".join(l.pack() for l in layers)
     layers_end = PackageHeader.SIZE_BYTES + len(layers_bytes)
-    weights_off = align_up(layers_end, LITEXNN_ALIGN_BYTES)
+    weights_off = align_up(layers_end, LITENPU_ALIGN_BYTES)
     pad_l = b"\x00" * (weights_off - layers_end)
 
-    w_padded_len = align_up(len(weights_blob), LITEXNN_ALIGN_BYTES)
+    w_padded_len = align_up(len(weights_blob), LITENPU_ALIGN_BYTES)
     w_pad = b"\x00" * (w_padded_len - len(weights_blob))
     epi_off = weights_off + w_padded_len
 
-    epi_padded_len = align_up(len(epilogue_blob), LITEXNN_ALIGN_BYTES)
+    epi_padded_len = align_up(len(epilogue_blob), LITENPU_ALIGN_BYTES)
     epi_pad = b"\x00" * (epi_padded_len - len(epilogue_blob))
 
     payload = layers_bytes + pad_l + weights_blob + w_pad + epilogue_blob + epi_pad
     crc = compute_crc32(payload)
     hdr = PackageHeader(
-        magic           = LITEXNN_PKG_MAGIC,
-        abi_version     = LITEXNN_ABI_VERSION,
+        magic           = LITENPU_PKG_MAGIC,
+        abi_version     = LITENPU_ABI_VERSION,
         flags           = 0,
         num_layers      = len(layers),
-        arena_bytes     = align_up(arena_bytes, LITEXNN_ALIGN_BYTES),
+        arena_bytes     = align_up(arena_bytes, LITENPU_ALIGN_BYTES),
         input_offset    = input_offset,
         input_bytes     = input_bytes,
         output_offset   = output_offset,
@@ -241,7 +241,7 @@ def _build_hw_layer_blobs(
         w_i8, hw_cfg.tile_n, hw_cfg.tile_k, hw_cfg.simd_k
     )
     w_bytes = w_packed.tobytes()
-    w_bytes += b"\x00" * (align_up(len(w_bytes), LITEXNN_ALIGN_BYTES) - len(w_bytes))
+    w_bytes += b"\x00" * (align_up(len(w_bytes), LITENPU_ALIGN_BYTES) - len(w_bytes))
 
     eff_b = np.zeros((n_padded,), dtype=np.int32)
     mult = np.zeros((n_padded,), dtype=np.int32)
@@ -258,7 +258,7 @@ def _build_hw_layer_blobs(
         ChannelEpilogue(int(eff_b[i]), int(mult[i]), int(rsh[i])).pack()
         for i in range(n_padded)
     )
-    epi_bytes += b"\x00" * (align_up(len(epi_bytes), LITEXNN_ALIGN_BYTES) - len(epi_bytes))
+    epi_bytes += b"\x00" * (align_up(len(epi_bytes), LITENPU_ALIGN_BYTES) - len(epi_bytes))
     return w_bytes, epi_bytes, n_padded, k_padded
 
 
@@ -270,7 +270,7 @@ class TestRuntimeU6(unittest.TestCase):
         base_tmp = get_build_dir("test_tmp")
         base_tmp.mkdir(parents=True, exist_ok=True)
         cls._tmpdir = tempfile.TemporaryDirectory(dir=str(base_tmp))
-        cls.so_path = os.path.join(cls._tmpdir.name, "liblitexnn_host.so")
+        cls.so_path = os.path.join(cls._tmpdir.name, "liblitenpu_host.so")
 
         cc = os.environ.get("CC") or shutil.which("gcc") or "gcc"
         cmd = [
@@ -298,81 +298,81 @@ class TestRuntimeU6(unittest.TestCase):
 
     @staticmethod
     def _bind_ctypes(lib: ctypes.CDLL) -> None:
-        lib.litexnn_crc32.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        lib.litexnn_crc32.restype = ctypes.c_uint32
+        lib.litenpu_crc32.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.litenpu_crc32.restype = ctypes.c_uint32
 
-        lib.litexnn_init.argtypes = [
+        lib.litenpu_init.argtypes = [
             ctypes.POINTER(CContext),
             ctypes.c_void_p,
             ctypes.c_size_t,
             ctypes.c_void_p,
             ctypes.c_size_t,
         ]
-        lib.litexnn_init.restype = ctypes.c_int
+        lib.litenpu_init.restype = ctypes.c_int
 
-        lib.litexnn_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
-        lib.litexnn_set_max_k_chunk.restype = None
+        lib.litenpu_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
+        lib.litenpu_set_max_k_chunk.restype = None
 
-        lib.litexnn_set_layer_prof_buffer.argtypes = [
+        lib.litenpu_set_layer_prof_buffer.argtypes = [
             ctypes.POINTER(CContext),
             ctypes.POINTER(CLayerProf),
             ctypes.c_uint32,
         ]
-        lib.litexnn_set_layer_prof_buffer.restype = None
+        lib.litenpu_set_layer_prof_buffer.restype = None
 
-        lib.litexnn_run.argtypes = [
+        lib.litenpu_run.argtypes = [
             ctypes.POINTER(CContext),
             ctypes.c_void_p,
             ctypes.c_void_p,
         ]
-        lib.litexnn_run.restype = ctypes.c_int
+        lib.litenpu_run.restype = ctypes.c_int
 
-        lib.litexnn_get_last_stats.argtypes = [
+        lib.litenpu_get_last_stats.argtypes = [
             ctypes.POINTER(CContext),
             ctypes.POINTER(CRunStats),
         ]
-        lib.litexnn_get_last_stats.restype = None
+        lib.litenpu_get_last_stats.restype = None
 
-        lib.litexnn_hal_sw_set_caps.argtypes = [ctypes.POINTER(CHwCaps)]
-        lib.litexnn_hal_sw_set_caps.restype = None
+        lib.litenpu_hal_sw_set_caps.argtypes = [ctypes.POINTER(CHwCaps)]
+        lib.litenpu_hal_sw_set_caps.restype = None
 
-        lib.litexnn_hal_sw_reset_default_caps.argtypes = []
-        lib.litexnn_hal_sw_reset_default_caps.restype = None
+        lib.litenpu_hal_sw_reset_default_caps.argtypes = []
+        lib.litenpu_hal_sw_reset_default_caps.restype = None
 
-        lib.litexnn_hal_get_perf.argtypes = [ctypes.POINTER(CHalPerf)]
-        lib.litexnn_hal_get_perf.restype = None
+        lib.litenpu_hal_get_perf.argtypes = [ctypes.POINTER(CHalPerf)]
+        lib.litenpu_hal_get_perf.restype = None
 
-        lib.litexnn_hal_reset_perf.argtypes = []
-        lib.litexnn_hal_reset_perf.restype = None
+        lib.litenpu_hal_reset_perf.argtypes = []
+        lib.litenpu_hal_reset_perf.restype = None
 
-        lib.litexnn_load_from_memory.argtypes = [
+        lib.litenpu_load_from_memory.argtypes = [
             ctypes.c_void_p,
             ctypes.c_size_t,
             ctypes.c_void_p,
             ctypes.c_size_t,
             ctypes.POINTER(ctypes.c_size_t),
         ]
-        lib.litexnn_load_from_memory.restype = ctypes.c_int
+        lib.litenpu_load_from_memory.restype = ctypes.c_int
 
-        lib.litexnn_hal_sched_get_pending.argtypes = []
-        lib.litexnn_hal_sched_get_pending.restype = ctypes.c_int32
+        lib.litenpu_hal_sched_get_pending.argtypes = []
+        lib.litenpu_hal_sched_get_pending.restype = ctypes.c_int32
 
-        lib.litexnn_hal_sched_set_pending.argtypes = [ctypes.c_int32]
-        lib.litexnn_hal_sched_set_pending.restype = None
+        lib.litenpu_hal_sched_set_pending.argtypes = [ctypes.c_int32]
+        lib.litenpu_hal_sched_set_pending.restype = None
 
-        lib.litexnn_hal_sched_add_pending.argtypes = [ctypes.c_int32]
-        lib.litexnn_hal_sched_add_pending.restype = ctypes.c_int32
+        lib.litenpu_hal_sched_add_pending.argtypes = [ctypes.c_int32]
+        lib.litenpu_hal_sched_add_pending.restype = ctypes.c_int32
 
-        lib.litexnn_sched_sizeof.argtypes = []
-        lib.litexnn_sched_sizeof.restype = ctypes.c_size_t
+        lib.litenpu_sched_sizeof.argtypes = []
+        lib.litenpu_sched_sizeof.restype = ctypes.c_size_t
 
-        lib.litexnn_sched_debug_level.argtypes = []
-        lib.litexnn_sched_debug_level.restype = ctypes.c_int
+        lib.litenpu_sched_debug_level.argtypes = []
+        lib.litenpu_sched_debug_level.restype = ctypes.c_int
 
-        lib.litexnn_sched_set_addr_base.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        lib.litexnn_sched_set_addr_base.restype = None
+        lib.litenpu_sched_set_addr_base.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.litenpu_sched_set_addr_base.restype = None
 
-        lib.litexnn_sched_init_table.argtypes = [
+        lib.litenpu_sched_init_table.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_size_t,
@@ -380,41 +380,41 @@ class TestRuntimeU6(unittest.TestCase):
             ctypes.c_uint32,
             ctypes.c_uint32,
         ]
-        lib.litexnn_sched_init_table.restype = ctypes.c_int
+        lib.litenpu_sched_init_table.restype = ctypes.c_int
 
-        lib.litexnn_sched_attach.argtypes = [
+        lib.litenpu_sched_attach.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.c_size_t,
         ]
-        lib.litexnn_sched_attach.restype = ctypes.c_int
+        lib.litenpu_sched_attach.restype = ctypes.c_int
 
-        lib.litexnn_sched_add_job.argtypes = [
+        lib.litenpu_sched_add_job.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_uint32),
         ]
-        lib.litexnn_sched_add_job.restype = ctypes.c_int
+        lib.litenpu_sched_add_job.restype = ctypes.c_int
 
-        lib.litexnn_sched_remove_job.argtypes = [
+        lib.litenpu_sched_remove_job.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint32),
         ]
-        lib.litexnn_sched_remove_job.restype = ctypes.c_int
+        lib.litenpu_sched_remove_job.restype = ctypes.c_int
 
-        lib.litexnn_sched_reclaim_finished.argtypes = [ctypes.c_void_p]
-        lib.litexnn_sched_reclaim_finished.restype = ctypes.c_int
+        lib.litenpu_sched_reclaim_finished.argtypes = [ctypes.c_void_p]
+        lib.litenpu_sched_reclaim_finished.restype = ctypes.c_int
 
-        lib.litexnn_sched_step.argtypes = [
+        lib.litenpu_sched_step.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_int),
         ]
-        lib.litexnn_sched_step.restype = ctypes.c_int
+        lib.litenpu_sched_step.restype = ctypes.c_int
 
     def setUp(self):
-        self.lib.litexnn_hal_sw_reset_default_caps()
-        self.lib.litexnn_hal_reset_perf()
+        self.lib.litenpu_hal_sw_reset_default_caps()
+        self.lib.litenpu_hal_reset_perf()
 
     def test_00_python_helper_paths_and_zero_malloc(self):
         self.assertTrue(os.path.isdir(get_include_dir()))
@@ -433,7 +433,7 @@ class TestRuntimeU6(unittest.TestCase):
             data = rng.integers(0, 256, size=(length,), dtype=np.uint8).tobytes()
             buf = ctypes.create_string_buffer(data, len(data)) if length > 0 else None
             ptr = ctypes.cast(buf, ctypes.c_void_p) if buf is not None else ctypes.c_void_p(0)
-            c_crc = self.lib.litexnn_crc32(ptr, length)
+            c_crc = self.lib.litenpu_crc32(ptr, length)
             py_crc = compute_crc32(data)
             self.assertEqual(c_crc, py_crc, f"CRC32 mismatch at length={length}")
 
@@ -462,30 +462,30 @@ class TestRuntimeU6(unittest.TestCase):
 
         # 1. Valid init succeeds.
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr, 256),
-            LITEXNN_OK,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr, 256),
+            LITENPU_OK,
         )
 
         # 2. Unaligned package or arena pointer rejected.
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr + 4, len(valid_pkg), arena_buf.addr, 256),
-            LITEXNN_ERR_ALIGNMENT,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr + 4, len(valid_pkg), arena_buf.addr, 256),
+            LITENPU_ERR_ALIGNMENT,
         )
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr + 8, 256),
-            LITEXNN_ERR_ALIGNMENT,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr + 8, 256),
+            LITENPU_ERR_ALIGNMENT,
         )
 
         # 3. Truncated max_bytes rejected.
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg) - 64, arena_buf.addr, 256),
-            LITEXNN_ERR_PKG_TRUNCATED,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg) - 64, arena_buf.addr, 256),
+            LITENPU_ERR_PKG_TRUNCATED,
         )
 
         # 4. Arena capacity too small rejected.
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr, 128),
-            LITEXNN_ERR_ARENA_TOO_SMALL,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr, 128),
+            LITENPU_ERR_ARENA_TOO_SMALL,
         )
 
         # 5. Corrupt magic rejected.
@@ -493,8 +493,8 @@ class TestRuntimeU6(unittest.TestCase):
         bad_magic[0] ^= 0xFF
         bm_buf = AlignedBuffer(len(bad_magic), bytes(bad_magic))
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), bm_buf.addr, len(bad_magic), arena_buf.addr, 256),
-            LITEXNN_ERR_BAD_MAGIC,
+            self.lib.litenpu_init(ctypes.byref(ctx), bm_buf.addr, len(bad_magic), arena_buf.addr, 256),
+            LITENPU_ERR_BAD_MAGIC,
         )
 
         # 6. Corrupt ABI version rejected.
@@ -502,8 +502,8 @@ class TestRuntimeU6(unittest.TestCase):
         bad_abi[4] = 99
         ba_buf = AlignedBuffer(len(bad_abi), bytes(bad_abi))
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), ba_buf.addr, len(bad_abi), arena_buf.addr, 256),
-            LITEXNN_ERR_BAD_ABI,
+            self.lib.litenpu_init(ctypes.byref(ctx), ba_buf.addr, len(bad_abi), arena_buf.addr, 256),
+            LITENPU_ERR_BAD_ABI,
         )
 
         # 7. Single-bit payload flip rejected by CRC32.
@@ -511,13 +511,13 @@ class TestRuntimeU6(unittest.TestCase):
         bad_crc[80] ^= 0x01
         bc_buf = AlignedBuffer(len(bad_crc), bytes(bad_crc))
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), bc_buf.addr, len(bad_crc), arena_buf.addr, 256),
-            LITEXNN_ERR_CRC_MISMATCH,
+            self.lib.litenpu_init(ctypes.byref(ctx), bc_buf.addr, len(bad_crc), arena_buf.addr, 256),
+            LITENPU_ERR_CRC_MISMATCH,
         )
 
         # 8. HW_CAPS mismatch (tile dimension or dtype_mask) rejected.
         bad_caps = CHwCaps(
-            abi_version = LITEXNN_ABI_VERSION,
+            abi_version = LITENPU_ABI_VERSION,
             simd_k      = 8,
             lanes_n     = 8,
             dma_bytes   = 16,
@@ -527,14 +527,14 @@ class TestRuntimeU6(unittest.TestCase):
             num_engines = 1,
             dtype_mask  = (1 << int(DType.INT8)),
         )
-        self.lib.litexnn_hal_sw_set_caps(ctypes.byref(bad_caps))
+        self.lib.litenpu_hal_sw_set_caps(ctypes.byref(bad_caps))
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr, 256),
-            LITEXNN_ERR_HW_CAPS_MISMATCH,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr, 256),
+            LITENPU_ERR_HW_CAPS_MISMATCH,
         )
 
         bad_dtype_caps = CHwCaps(
-            abi_version = LITEXNN_ABI_VERSION,
+            abi_version = LITENPU_ABI_VERSION,
             simd_k      = 8,
             lanes_n     = 8,
             dma_bytes   = 16,
@@ -544,10 +544,10 @@ class TestRuntimeU6(unittest.TestCase):
             num_engines = 1,
             dtype_mask  = (1 << int(DType.FP16)),  # Missing INT8
         )
-        self.lib.litexnn_hal_sw_set_caps(ctypes.byref(bad_dtype_caps))
+        self.lib.litenpu_hal_sw_set_caps(ctypes.byref(bad_dtype_caps))
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr, 256),
-            LITEXNN_ERR_HW_CAPS_MISMATCH,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(valid_pkg), arena_buf.addr, 256),
+            LITENPU_ERR_HW_CAPS_MISMATCH,
         )
 
     def test_02_memory_and_framed_serial_lxsl_loaders(self):
@@ -575,19 +575,19 @@ class TestRuntimeU6(unittest.TestCase):
             output_bytes=10,
         )
 
-        # Test A: `litexnn_load_from_memory` from an unaligned source address into 64B-aligned DDR.
+        # Test A: `litenpu_load_from_memory` from an unaligned source address into 64B-aligned DDR.
         unaligned_src = AlignedBuffer(len(pkg_bytes) + 64)
         ctypes.memmove(unaligned_src.addr + 13, pkg_bytes, len(pkg_bytes))
         dst_ddr = AlignedBuffer(len(pkg_bytes) + 64)
         loaded = ctypes.c_size_t(0)
-        rc = self.lib.litexnn_load_from_memory(
+        rc = self.lib.litenpu_load_from_memory(
             unaligned_src.addr + 13,
             len(pkg_bytes),
             dst_ddr.addr,
             dst_ddr.size,
             ctypes.byref(loaded),
         )
-        self.assertEqual(rc, LITEXNN_OK)
+        self.assertEqual(rc, LITENPU_OK)
         self.assertEqual(loaded.value, len(pkg_bytes))
         self.assertEqual(dst_ddr.read_bytes(len(pkg_bytes)), pkg_bytes)
 
@@ -597,7 +597,7 @@ class TestRuntimeU6(unittest.TestCase):
             payload = bytearray(chunk)
             if corrupt_byte and len(payload) > 0:
                 payload[len(payload) // 2] ^= 0x5A
-            header = struct.pack("<IBHII", LITEXNN_SERIAL_SYNC, cmd, seq, len(chunk), total)
+            header = struct.pack("<IBHII", LITENPU_SERIAL_SYNC, cmd, seq, len(chunk), total)
             return header + bytes(payload) + struct.pack("<I", crc)
 
         chunk_size = 256
@@ -606,13 +606,13 @@ class TestRuntimeU6(unittest.TestCase):
 
         tx_stream = bytearray()
         tx_stream.extend(b"\x00\xFFnoise!")  # Pre-frame UART garbage before "LXSL"
-        tx_stream.extend(make_frame(LITEXNN_SERIAL_CMD_LOAD_PKG, 0, chunks[0], len(pkg_bytes), corrupt_byte=False))
+        tx_stream.extend(make_frame(LITENPU_SERIAL_CMD_LOAD_PKG, 0, chunks[0], len(pkg_bytes), corrupt_byte=False))
         # Inject bit-flip on seq=1 first attempt -> must trigger NAK, followed by clean retransmission!
-        tx_stream.extend(make_frame(LITEXNN_SERIAL_CMD_LOAD_PKG, 1, chunks[1], len(pkg_bytes), corrupt_byte=True))
-        tx_stream.extend(make_frame(LITEXNN_SERIAL_CMD_LOAD_PKG, 1, chunks[1], len(pkg_bytes), corrupt_byte=False))
+        tx_stream.extend(make_frame(LITENPU_SERIAL_CMD_LOAD_PKG, 1, chunks[1], len(pkg_bytes), corrupt_byte=True))
+        tx_stream.extend(make_frame(LITENPU_SERIAL_CMD_LOAD_PKG, 1, chunks[1], len(pkg_bytes), corrupt_byte=False))
         for seq_idx in range(2, len(chunks)):
             tx_stream.extend(
-                make_frame(LITEXNN_SERIAL_CMD_LOAD_PKG, seq_idx, chunks[seq_idx], len(pkg_bytes), corrupt_byte=False)
+                make_frame(LITENPU_SERIAL_CMD_LOAD_PKG, seq_idx, chunks[seq_idx], len(pkg_bytes), corrupt_byte=False)
             )
 
         GETC_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
@@ -633,7 +633,7 @@ class TestRuntimeU6(unittest.TestCase):
         def mock_putc(byte_val):
             responses.append(int(byte_val))
 
-        self.lib.litexnn_serial_load_buffer.argtypes = [
+        self.lib.litenpu_serial_load_buffer.argtypes = [
             GETC_FN,
             PUTC_FN,
             ctypes.c_uint32,
@@ -643,12 +643,12 @@ class TestRuntimeU6(unittest.TestCase):
             ctypes.POINTER(ctypes.c_uint8),
             ctypes.POINTER(ctypes.c_size_t),
         ]
-        self.lib.litexnn_serial_load_buffer.restype = ctypes.c_int
+        self.lib.litenpu_serial_load_buffer.restype = ctypes.c_int
 
         rx_buf = AlignedBuffer(len(pkg_bytes) + 128)
         rx_cmd = ctypes.c_uint8(0)
         rx_len = ctypes.c_size_t(0)
-        rc = self.lib.litexnn_serial_load_buffer(
+        rc = self.lib.litenpu_serial_load_buffer(
             mock_getc,
             mock_putc,
             1000,
@@ -658,15 +658,15 @@ class TestRuntimeU6(unittest.TestCase):
             ctypes.byref(rx_cmd),
             ctypes.byref(rx_len),
         )
-        self.assertEqual(rc, LITEXNN_OK)
-        self.assertEqual(rx_cmd.value, LITEXNN_SERIAL_CMD_LOAD_PKG)
+        self.assertEqual(rc, LITENPU_OK)
+        self.assertEqual(rx_cmd.value, LITENPU_SERIAL_CMD_LOAD_PKG)
         self.assertEqual(rx_len.value, len(pkg_bytes))
         self.assertEqual(rx_buf.read_bytes(len(pkg_bytes)), pkg_bytes)
 
         # Expected protocol handshake: ACK(seq=0), NAK(corrupt seq=1), ACK(retry seq=1), ACK(seq=2..N-1).
         expected_handshake = (
-            [LITEXNN_SERIAL_ACK, LITEXNN_SERIAL_NAK, LITEXNN_SERIAL_ACK] +
-            [LITEXNN_SERIAL_ACK] * (len(chunks) - 2)
+            [LITENPU_SERIAL_ACK, LITENPU_SERIAL_NAK, LITENPU_SERIAL_ACK] +
+            [LITENPU_SERIAL_ACK] * (len(chunks) - 2)
         )
         self.assertEqual(responses, expected_handshake)
 
@@ -813,18 +813,18 @@ class TestRuntimeU6(unittest.TestCase):
             # Test both single-engine default AND 2-engine cluster + multi-chunk K (max_k_chunk=32)!
             for num_eng, max_k in [(1, 65536), (1, 32), (2, 16)]:
                 caps = CHwCaps(
-                    abi_version=LITEXNN_ABI_VERSION,
+                    abi_version=LITENPU_ABI_VERSION,
                     simd_k=8, lanes_n=8, dma_bytes=16,
                     tile_m=16, tile_n=16, tile_k=16,
                     num_engines=num_eng,
                     dtype_mask=(1 << int(DType.INT8)),
                 )
-                self.lib.litexnn_hal_sw_set_caps(ctypes.byref(caps))
+                self.lib.litenpu_hal_sw_set_caps(ctypes.byref(caps))
                 self.assertEqual(
-                    self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg), arena_buf.addr, arena_sz),
-                    LITEXNN_OK,
+                    self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg), arena_buf.addr, arena_sz),
+                    LITENPU_OK,
                 )
-                self.lib.litexnn_set_max_k_chunk(ctypes.byref(ctx), max_k)
+                self.lib.litenpu_set_max_k_chunk(ctypes.byref(ctx), max_k)
 
                 for sample_idx in range(5):
                     x_i8 = rng.integers(-128, 128, size=(12, 12, 1), dtype=np.int8)
@@ -832,8 +832,8 @@ class TestRuntimeU6(unittest.TestCase):
 
                     in_c_buf = ctypes.create_string_buffer(x_i8.tobytes(), x_i8.nbytes)
                     out_c_buf = (ctypes.c_int8 * 10)()
-                    rc = self.lib.litexnn_run(ctypes.byref(ctx), in_c_buf, out_c_buf)
-                    self.assertEqual(rc, LITEXNN_OK)
+                    rc = self.lib.litenpu_run(ctypes.byref(ctx), in_c_buf, out_c_buf)
+                    self.assertEqual(rc, LITENPU_OK)
 
                     got_out = np.frombuffer(out_c_buf, dtype=np.int8).copy()
                     np.testing.assert_array_equal(
@@ -848,7 +848,7 @@ class TestRuntimeU6(unittest.TestCase):
         self._verify_zero_interlayer_cache_flushes()
 
     def _verify_avgpool_add_argmax(self) -> None:
-        self.lib.litexnn_hal_sw_reset_default_caps()
+        self.lib.litenpu_hal_sw_reset_default_caps()
         rng = np.random.default_rng(999)
 
         # Epilogue blobs:
@@ -927,8 +927,8 @@ class TestRuntimeU6(unittest.TestCase):
         arena_buf = AlignedBuffer(8192)
         ctx = CContext()
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg), arena_buf.addr, 8192),
-            LITEXNN_OK,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg), arena_buf.addr, 8192),
+            LITENPU_OK,
         )
 
         for _ in range(10):
@@ -936,13 +936,13 @@ class TestRuntimeU6(unittest.TestCase):
             golden_out, golden_arena = emu.run(x_i8, return_arena=True)
             in_buf = ctypes.create_string_buffer(x_i8.tobytes(), x_i8.nbytes)
             out_buf = (ctypes.c_int8 * 1)()
-            self.assertEqual(self.lib.litexnn_run(ctypes.byref(ctx), in_buf, out_buf), LITEXNN_OK)
+            self.assertEqual(self.lib.litenpu_run(ctypes.byref(ctx), in_buf, out_buf), LITENPU_OK)
             self.assertEqual(int(out_buf[0]), int(golden_out.reshape(-1)[0]))
             # Also compare intermediate GAP vector [1, 1, 10] at offset 4096 for 0-ULP match!
             self.assertEqual(arena_buf.read_bytes(10, 4096), bytes(golden_arena[4096:4106]))
 
     def _verify_zero_interlayer_cache_flushes(self) -> None:
-        self.lib.litexnn_hal_sw_reset_default_caps()
+        self.lib.litenpu_hal_sw_reset_default_caps()
         rng = np.random.default_rng(314)
         hw_cfg = HardwareConfig()
 
@@ -984,25 +984,25 @@ class TestRuntimeU6(unittest.TestCase):
         arena_buf = AlignedBuffer(4096)
         ctx = CContext()
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg), arena_buf.addr, 4096),
-            LITEXNN_OK,
+            self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg), arena_buf.addr, 4096),
+            LITENPU_OK,
         )
         x_i8 = rng.integers(-128, 128, size=(16, 1, 32), dtype=np.int8)
         out_c = (ctypes.c_int8 * 256)()
         self.assertEqual(
-            self.lib.litexnn_run(
+            self.lib.litenpu_run(
                 ctypes.byref(ctx),
                 ctypes.create_string_buffer(x_i8.tobytes(), 512),
                 out_c,
             ),
-            LITEXNN_OK,
+            LITENPU_OK,
         )
         np.testing.assert_array_equal(
             np.frombuffer(out_c, dtype=np.int8),
             emu.run(x_i8).reshape(-1),
         )
         stats = CRunStats()
-        self.lib.litexnn_get_last_stats(ctypes.byref(ctx), ctypes.byref(stats))
+        self.lib.litenpu_get_last_stats(ctypes.byref(ctx), ctypes.byref(stats))
         # Verify zero interlayer syncs: 1-layer and 2-layer pure HW graphs share identical boundary sync count!
         w_s, e_s, _, _ = _build_hw_layer_blobs(rng, 16, 32, 0, hw_cfg)
         single_pkg = _assemble_pkg(
@@ -1028,28 +1028,28 @@ class TestRuntimeU6(unittest.TestCase):
         single_buf = AlignedBuffer(len(single_pkg), single_pkg)
         single_ctx = CContext()
         self.assertEqual(
-            self.lib.litexnn_init(ctypes.byref(single_ctx), single_buf.addr, len(single_pkg), arena_buf.addr, 4096),
-            LITEXNN_OK,
+            self.lib.litenpu_init(ctypes.byref(single_ctx), single_buf.addr, len(single_pkg), arena_buf.addr, 4096),
+            LITENPU_OK,
         )
         self.assertEqual(
-            self.lib.litexnn_run(
+            self.lib.litenpu_run(
                 ctypes.byref(single_ctx),
                 ctypes.create_string_buffer(x_i8.tobytes(), 512),
                 out_c,
             ),
-            LITEXNN_OK,
+            LITENPU_OK,
         )
         single_stats = CRunStats()
-        self.lib.litexnn_get_last_stats(ctypes.byref(single_ctx), ctypes.byref(single_stats))
+        self.lib.litenpu_get_last_stats(ctypes.byref(single_ctx), ctypes.byref(single_stats))
         self.assertEqual(stats.tile_dispatches, 3)
         self.assertIn(stats.cache_sync_count, (2, 3))
         self.assertEqual(stats.cache_sync_count, single_stats.cache_sync_count)
 
     def test_04_real_compiled_mnist_mlp_and_cnn_bit_exact_with_u3(self):
         """Compile real MNIST MLP & CNN ONNX QDQ models and assert 100% bit-exactness with U3."""
-        from litexnn.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
-        from litexnn.compiler.packer import compile_onnx_to_package
-        from litexnn.examples.mnist_int8.train_export import build_and_export_mnist_demo
+        from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
+        from litenpu.compiler.packer import compile_onnx_to_package
+        from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
 
         base_tmp = get_build_dir("test_tmp")
         base_tmp.mkdir(parents=True, exist_ok=True)
@@ -1076,14 +1076,14 @@ class TestRuntimeU6(unittest.TestCase):
                 arena_buf = AlignedBuffer(compiled.header.arena_bytes)
                 ctx = CContext()
                 self.assertEqual(
-                    self.lib.litexnn_init(
+                    self.lib.litenpu_init(
                         ctypes.byref(ctx),
                         pkg_buf.addr,
                         len(compiled.pkg_bytes),
                         arena_buf.addr,
                         compiled.header.arena_bytes,
                     ),
-                    LITEXNN_OK,
+                    LITENPU_OK,
                 )
 
                 golden_npz = np.load(art["golden_npz_path"])
@@ -1098,8 +1098,8 @@ class TestRuntimeU6(unittest.TestCase):
 
                     in_c = ctypes.create_string_buffer(q_in.tobytes(), q_in.nbytes)
                     out_c = (ctypes.c_int8 * compiled.header.output_bytes)()
-                    rc = self.lib.litexnn_run(ctypes.byref(ctx), in_c, out_c)
-                    self.assertEqual(rc, LITEXNN_OK)
+                    rc = self.lib.litenpu_run(ctypes.byref(ctx), in_c, out_c)
+                    self.assertEqual(rc, LITENPU_OK)
 
                     u6_out = np.frombuffer(out_c, dtype=np.int8)
                     np.testing.assert_array_equal(
@@ -1156,18 +1156,18 @@ class TestRuntimeU6(unittest.TestCase):
                 for src_path in get_litex_sources():
                     obj_path = os.path.join(tmp, f"{os.path.basename(src_path)}.standalone.{dbg.name.lower()}.o")
                     subprocess.run(
-                        [*base_flags, f"-DLITEXNN_SCHED_DEBUG={dbg.c_macro_name}", "-c", src_path, "-o", obj_path],
+                        [*base_flags, f"-DLITENPU_SCHED_DEBUG={dbg.c_macro_name}", "-c", src_path, "-o", obj_path],
                         check=True,
                     )
                     self.assertTrue(os.path.isfile(obj_path))
 
             # Pass 2: Build against static mock LiteX headers (NativePort & Wishbone DMA + SILENT/INFO/PROFILE).
             for mode_tag, extra in [
-                ("native_info",     [f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
-                ("native_silent",   [f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.SILENT.c_macro_name}"]),
-                ("native_profile",  [f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.PROFILE.c_macro_name}"]),
-                ("native_range_l2", ["-DLITEXNN_ENABLE_RANGE_L2_FLUSH", f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
-                ("wishbone_info",   ["-DLITEXNN_DMA_WISHBONE", f"-DLITEXNN_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
+                ("native_info",     [f"-DLITENPU_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
+                ("native_silent",   [f"-DLITENPU_SCHED_DEBUG={SchedDebugLevel.SILENT.c_macro_name}"]),
+                ("native_profile",  [f"-DLITENPU_SCHED_DEBUG={SchedDebugLevel.PROFILE.c_macro_name}"]),
+                ("native_range_l2", ["-DLITENPU_ENABLE_RANGE_L2_FLUSH", f"-DLITENPU_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
+                ("wishbone_info",   ["-DLITENPU_DMA_WISHBONE", f"-DLITENPU_SCHED_DEBUG={SchedDebugLevel.INFO.c_macro_name}"]),
             ]:
                 for src_path in get_litex_sources():
                     obj_path = os.path.join(tmp, f"{os.path.basename(src_path)}.{mode_tag}.o")
@@ -1179,7 +1179,7 @@ class TestRuntimeU6(unittest.TestCase):
 
     def test_06_scheduler_polling_dynamic_add_remove_and_lxsl_cmds(self):
         """Verify persistent C scheduler: priority+FIFO, mid-run add/cancel guards, context cache, & LXSL."""
-        from litexnn.deploy.transport import encode_lxsl_frame
+        from litenpu.deploy.transport import encode_lxsl_frame
 
         rng    = np.random.default_rng(202612)
         hw_cfg = HardwareConfig()
@@ -1220,23 +1220,23 @@ class TestRuntimeU6(unittest.TestCase):
         emu_a = GoldenTileEmulator(pkg_a)
         emu_b = GoldenTileEmulator(pkg_b)
 
-        # Simulated 256 KiB DDR buffer mapped via `litexnn_sched_set_addr_base`.
+        # Simulated 256 KiB DDR buffer mapped via `litenpu_sched_set_addr_base`.
         ddr = AlignedBuffer(256 * 1024)
-        sched_buf = AlignedBuffer(int(self.lib.litexnn_sched_sizeof()) + 64)
-        self.lib.litexnn_sched_set_addr_base(sched_buf.addr, ddr.addr)
+        sched_buf = AlignedBuffer(int(self.lib.litenpu_sched_sizeof()) + 64)
+        self.lib.litenpu_sched_set_addr_base(sched_buf.addr, ddr.addr)
 
-        # Capture default `LITEXNN_SCHED_DEBUG_INFO` stage & bottleneck output via `litexnn_sched_set_log_putc`.
-        self.assertEqual(self.lib.litexnn_sched_debug_level(), int(SchedDebugLevel.INFO))
+        # Capture default `LITENPU_SCHED_DEBUG_INFO` stage & bottleneck output via `litenpu_sched_set_log_putc`.
+        self.assertEqual(self.lib.litenpu_sched_debug_level(), int(SchedDebugLevel.INFO))
         LOG_PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
-        self.lib.litexnn_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
-        self.lib.litexnn_sched_set_log_putc.restype = None
+        self.lib.litenpu_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
+        self.lib.litenpu_sched_set_log_putc.restype = None
         captured_log = bytearray()
 
         @LOG_PUTC_FN
         def capture_putc(ch):
             captured_log.append(int(ch))
 
-        self.lib.litexnn_sched_set_log_putc(sched_buf.addr, capture_putc)
+        self.lib.litenpu_sched_set_log_putc(sched_buf.addr, capture_putc)
 
         off_tbl   = 0x01000
         off_arena = 0x04000
@@ -1259,12 +1259,12 @@ class TestRuntimeU6(unittest.TestCase):
             out_offs.append(out_o)
 
         self.assertEqual(
-            self.lib.litexnn_sched_init_table(
+            self.lib.litenpu_sched_init_table(
                 sched_buf.addr, ddr.addr + off_tbl, (1 + 8) * 64, 8, off_arena, 0x4000
             ),
-            LITEXNN_OK,
+            LITENPU_OK,
         )
-        self.assertEqual(self.lib.litexnn_hal_sched_get_pending(), 0)
+        self.assertEqual(self.lib.litenpu_hal_sched_get_pending(), 0)
 
         # Enqueue 3 initial jobs:
         #   job 10 (prio=1, model A), job 20 (prio=10, model A -> runs FIRST!), job 30 (prio=5, model B -> will be cancelled!)
@@ -1279,14 +1279,14 @@ class TestRuntimeU6(unittest.TestCase):
                 input_addr=in_offs[io_idx], output_addr=out_offs[io_idx],
             ).pack()
             c_spec = ctypes.create_string_buffer(raw, 64)
-            self.assertEqual(self.lib.litexnn_sched_add_job(sched_buf.addr, c_spec, ctypes.byref(slot_u32)), LITEXNN_OK)
+            self.assertEqual(self.lib.litenpu_sched_add_job(sched_buf.addr, c_spec, ctypes.byref(slot_u32)), LITENPU_OK)
 
-        self.assertEqual(self.lib.litexnn_hal_sched_get_pending(), 3)
+        self.assertEqual(self.lib.litenpu_hal_sched_get_pending(), 3)
 
         # Register mid-execution hook to mutate queue while job 20 is actively RUNNING!
         HOOK_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-        self.lib.litexnn_sched_set_running_hook.argtypes = [ctypes.c_void_p, HOOK_FN, ctypes.c_void_p]
-        self.lib.litexnn_sched_set_running_hook.restype = None
+        self.lib.litenpu_sched_set_running_hook.argtypes = [ctypes.c_void_p, HOOK_FN, ctypes.c_void_p]
+        self.lib.litenpu_sched_set_running_hook.restype = None
 
         hook_events: list[tuple] = []
 
@@ -1294,36 +1294,36 @@ class TestRuntimeU6(unittest.TestCase):
         def on_running(s_ptr, _ud):
             if len(hook_events) == 0:
                 s_idx = ctypes.c_uint32(99)
-                # 1. Attempting to remove RUNNING job 20 MUST fail with LITEXNN_ERR_JOB_BUSY (-18)!
-                rc_busy = self.lib.litexnn_sched_remove_job(s_ptr, 20, ctypes.byref(s_idx))
-                p_after_busy = self.lib.litexnn_hal_sched_get_pending()
+                # 1. Attempting to remove RUNNING job 20 MUST fail with LITENPU_ERR_JOB_BUSY (-18)!
+                rc_busy = self.lib.litenpu_sched_remove_job(s_ptr, 20, ctypes.byref(s_idx))
+                p_after_busy = self.lib.litenpu_hal_sched_get_pending()
                 # 2. Removing queued PENDING job 30 MUST succeed and decrement pending 3 -> 2!
-                rc_cancel = self.lib.litexnn_sched_remove_job(s_ptr, 30, ctypes.byref(s_idx))
-                p_after_cancel = self.lib.litexnn_hal_sched_get_pending()
+                rc_cancel = self.lib.litenpu_sched_remove_job(s_ptr, 30, ctypes.byref(s_idx))
+                p_after_cancel = self.lib.litenpu_hal_sched_get_pending()
                 # 3. Dynamically adding job 40 (prio=2, model B) while job 20 is RUNNING increments 2 -> 3!
                 j40 = JobDesc(
                     job_id=40, priority=2, pkg_addr=off_pkg_b, pkg_bytes=len(pkg_b),
                     input_addr=in_offs[3], output_addr=out_offs[3],
                 ).pack()
-                rc_add = self.lib.litexnn_sched_add_job(
+                rc_add = self.lib.litenpu_sched_add_job(
                     s_ptr, ctypes.create_string_buffer(j40, 64), ctypes.byref(s_idx)
                 )
-                p_after_add = self.lib.litexnn_hal_sched_get_pending()
+                p_after_add = self.lib.litenpu_hal_sched_get_pending()
                 hook_events.append((rc_busy, p_after_busy, rc_cancel, p_after_cancel, rc_add, p_after_add))
             return 0
 
-        self.lib.litexnn_sched_set_running_hook(sched_buf.addr, on_running, None)
+        self.lib.litenpu_sched_set_running_hook(sched_buf.addr, on_running, None)
 
         execution_order: list[int] = []
         exec_slot = ctypes.c_int(-1)
-        while self.lib.litexnn_hal_sched_get_pending() > 0:
-            rc = self.lib.litexnn_sched_step(sched_buf.addr, ctypes.byref(exec_slot))
-            self.assertEqual(rc, LITEXNN_OK)
+        while self.lib.litenpu_hal_sched_get_pending() > 0:
+            rc = self.lib.litenpu_sched_step(sched_buf.addr, ctypes.byref(exec_slot))
+            self.assertEqual(rc, LITENPU_OK)
             self.assertGreaterEqual(exec_slot.value, 0)
             _, cur_slots = unpack_job_table(ddr.read_bytes((1 + 8) * 64, off_tbl))
             execution_order.append(cur_slots[exec_slot.value].job_id)
 
-        self.assertEqual(hook_events, [(LITEXNN_ERR_JOB_BUSY, 3, LITEXNN_OK, 2, LITEXNN_OK, 3)])
+        self.assertEqual(hook_events, [(LITENPU_ERR_JOB_BUSY, 3, LITENPU_OK, 2, LITENPU_OK, 3)])
         # Expected priority order: job 20 (prio 10) -> job 40 (prio 2, dynamically added!) -> job 10 (prio 1); job 30 cancelled!
         self.assertEqual(execution_order, [20, 40, 10])
 
@@ -1352,8 +1352,8 @@ class TestRuntimeU6(unittest.TestCase):
         # Verify framed LXSL runtime control commands (PING, WRITE_MEM, ADD_JOB, QUERY_STATUS, READ_MEM, REBOOT).
         GETC_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
         PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
-        self.lib.litexnn_sched_service_serial_once.argtypes = [ctypes.c_void_p, GETC_FN, GETC_FN, PUTC_FN]
-        self.lib.litexnn_sched_service_serial_once.restype = ctypes.c_int
+        self.lib.litenpu_sched_service_serial_once.argtypes = [ctypes.c_void_p, GETC_FN, GETC_FN, PUTC_FN]
+        self.lib.litenpu_sched_service_serial_once.restype = ctypes.c_int
 
         rx_q = bytearray()
         tx_q = bytearray()
@@ -1373,40 +1373,40 @@ class TestRuntimeU6(unittest.TestCase):
         def run_lxsl(cmd_code: SerialCmd, payload: bytes = b"") -> tuple[int, int, bytes]:
             tx_q.clear()
             rx_q.extend(encode_lxsl_frame(cmd_code, payload))
-            svc_rc = self.lib.litexnn_sched_service_serial_once(sched_buf.addr, q_getc, q_getc, q_putc)
+            svc_rc = self.lib.litenpu_sched_service_serial_once(sched_buf.addr, q_getc, q_getc, q_putc)
             ack = tx_q[0]
             if len(tx_q) == 1:
                 return svc_rc, ack, b""
             sync, rcmd, _seq, clen, _tlen = struct.unpack("<IBHII", bytes(tx_q[1:16]))
-            self.assertEqual(sync, LITEXNN_SERIAL_SYNC)
+            self.assertEqual(sync, LITENPU_SERIAL_SYNC)
             self.assertEqual(rcmd, int(SerialCmd.REPLY))
             body = bytes(tx_q[16 : 16 + clen])
             (rcrc,) = struct.unpack("<I", bytes(tx_q[16 + clen : 20 + clen]))
             self.assertEqual(rcrc, compute_crc32(body))
             return svc_rc, ack, body
 
-        self.assertEqual(run_lxsl(SerialCmd.PING), (0, LITEXNN_SERIAL_ACK, b"PONG"))
+        self.assertEqual(run_lxsl(SerialCmd.PING), (0, LITENPU_SERIAL_ACK, b"PONG"))
         self.assertEqual(
             run_lxsl(SerialCmd.WRITE_MEM, struct.pack("<I", in_offs[4]) + inputs[4].tobytes()),
-            (0, LITEXNN_SERIAL_ACK, b""),
+            (0, LITENPU_SERIAL_ACK, b""),
         )
         j50 = JobDesc(
             job_id=50, priority=3, flags=int(JobFlags.AUTO_FREE),
             pkg_addr=off_pkg_a, pkg_bytes=len(pkg_a), input_addr=in_offs[4], output_addr=out_offs[4],
         )
         _, ack_add, rep_add = run_lxsl(SerialCmd.ADD_JOB, j50.pack())
-        self.assertEqual(ack_add, LITEXNN_SERIAL_ACK)
-        self.assertEqual(struct.unpack("<iii", rep_add)[0], LITEXNN_OK)
+        self.assertEqual(ack_add, LITENPU_SERIAL_ACK)
+        self.assertEqual(struct.unpack("<iii", rep_add)[0], LITENPU_OK)
         self.assertEqual(struct.unpack("<iii", rep_add)[2], 1)
 
-        self.assertEqual(self.lib.litexnn_sched_step(sched_buf.addr, ctypes.byref(exec_slot)), LITEXNN_OK)
+        self.assertEqual(self.lib.litenpu_sched_step(sched_buf.addr, ctypes.byref(exec_slot)), LITENPU_OK)
         _, _, rep_st = run_lxsl(SerialCmd.QUERY_STATUS)
         pending_now, act_s, _act_j, comp_n, fail_n, canc_n, _tbase = struct.unpack("<iiiIIII", rep_st)
         self.assertEqual((pending_now, act_s, comp_n, fail_n, canc_n), (0, -1, 4, 0, 1))
 
         _, _, rep_out = run_lxsl(SerialCmd.READ_MEM, struct.pack("<II", out_offs[4], 16))
         np.testing.assert_array_equal(np.frombuffer(rep_out, dtype=np.int8), emu_a.run(inputs[4]).reshape(-1))
-        self.assertEqual(run_lxsl(SerialCmd.REBOOT), (1, LITEXNN_SERIAL_ACK, b""))
+        self.assertEqual(run_lxsl(SerialCmd.REBOOT), (1, LITENPU_SERIAL_ACK, b""))
 
         log_text = captured_log.decode("utf-8")
         for expected_tok in (
@@ -1426,11 +1426,11 @@ class TestRuntimeU6(unittest.TestCase):
             self.assertIn(expected_tok, log_text, f"Missing '{expected_tok}' in scheduler log:\n{log_text}")
         # Ensure debug text can never collide with binary LXSL framing / ACK / NAK control bytes.
         self.assertNotIn("LXSL", log_text)
-        self.assertNotIn(LITEXNN_SERIAL_ACK, captured_log)
-        self.assertNotIn(LITEXNN_SERIAL_NAK, captured_log)
+        self.assertNotIn(LITENPU_SERIAL_ACK, captured_log)
+        self.assertNotIn(LITENPU_SERIAL_NAK, captured_log)
 
     def test_07_scheduler_debug_macro_silent_and_verbose_profiler_modes(self):
-        """Verify `LITEXNN_SCHED_DEBUG_SILENT` and `LITEXNN_SCHED_DEBUG_PROFILE` modes."""
+        """Verify `LITENPU_SCHED_DEBUG_SILENT` and `LITENPU_SCHED_DEBUG_PROFILE` modes."""
         rng    = np.random.default_rng(7788)
         hw_cfg = HardwareConfig()
 
@@ -1480,22 +1480,22 @@ class TestRuntimeU6(unittest.TestCase):
         base_tmp.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             for dbg_level in (SchedDebugLevel.SILENT, SchedDebugLevel.PROFILE):
-                so_p = os.path.join(tmp, f"liblitexnn_{dbg_level.name.lower()}.so")
+                so_p = os.path.join(tmp, f"liblitenpu_{dbg_level.name.lower()}.so")
                 subprocess.run(
                     [
                         cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                        "-shared", "-fPIC", f"-DLITEXNN_SCHED_DEBUG={dbg_level.c_macro_name}",
+                        "-shared", "-fPIC", f"-DLITENPU_SCHED_DEBUG={dbg_level.c_macro_name}",
                         f"-I{get_include_dir()}", *get_host_sources(), "-o", so_p,
                     ],
                     check=True,
                 )
                 dlib = ctypes.CDLL(so_p)
                 self._bind_ctypes(dlib)
-                self.assertEqual(dlib.litexnn_sched_debug_level(), int(dbg_level))
+                self.assertEqual(dlib.litenpu_sched_debug_level(), int(dbg_level))
 
                 LOG_PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
-                dlib.litexnn_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
-                dlib.litexnn_sched_set_log_putc.restype = None
+                dlib.litenpu_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
+                dlib.litenpu_sched_set_log_putc.restype = None
                 log_bytes = bytearray()
 
                 @LOG_PUTC_FN
@@ -1503,16 +1503,16 @@ class TestRuntimeU6(unittest.TestCase):
                     log_bytes.append(int(ch))
 
                 ddr = AlignedBuffer(128 * 1024)
-                sched_b = AlignedBuffer(int(dlib.litexnn_sched_sizeof()) + 64)
-                dlib.litexnn_sched_set_addr_base(sched_b.addr, ddr.addr)
-                dlib.litexnn_sched_set_log_putc(sched_b.addr, sink_putc)
+                sched_b = AlignedBuffer(int(dlib.litenpu_sched_sizeof()) + 64)
+                dlib.litenpu_sched_set_addr_base(sched_b.addr, ddr.addr)
+                dlib.litenpu_sched_set_log_putc(sched_b.addr, sink_putc)
 
                 off_tbl, off_arn, off_pkg, off_in, off_out = 0x1000, 0x4000, 0x10000, 0x18000, 0x18400
                 ctypes.memmove(ddr.addr + off_pkg, pkg, len(pkg))
                 ctypes.memmove(ddr.addr + off_in, x_in.tobytes(), 64)
                 self.assertEqual(
-                    dlib.litexnn_sched_init_table(sched_b.addr, ddr.addr + off_tbl, 9 * 64, 8, off_arn, 16384),
-                    LITEXNN_OK,
+                    dlib.litenpu_sched_init_table(sched_b.addr, ddr.addr + off_tbl, 9 * 64, 8, off_arn, 16384),
+                    LITENPU_OK,
                 )
                 slot_idx = ctypes.c_uint32(0)
                 j_raw = JobDesc(
@@ -1520,11 +1520,11 @@ class TestRuntimeU6(unittest.TestCase):
                     input_addr=off_in, output_addr=off_out,
                 ).pack()
                 self.assertEqual(
-                    dlib.litexnn_sched_add_job(sched_b.addr, ctypes.create_string_buffer(j_raw, 64), ctypes.byref(slot_idx)),
-                    LITEXNN_OK,
+                    dlib.litenpu_sched_add_job(sched_b.addr, ctypes.create_string_buffer(j_raw, 64), ctypes.byref(slot_idx)),
+                    LITENPU_OK,
                 )
                 exec_s = ctypes.c_int(-1)
-                self.assertEqual(dlib.litexnn_sched_step(sched_b.addr, ctypes.byref(exec_s)), LITEXNN_OK)
+                self.assertEqual(dlib.litenpu_sched_step(sched_b.addr, ctypes.byref(exec_s)), LITENPU_OK)
                 np.testing.assert_array_equal(
                     np.frombuffer(ddr.read_bytes(10, off_out), dtype=np.int8),
                     exp_out,
@@ -1553,9 +1553,9 @@ class TestRuntimeU6(unittest.TestCase):
             with open(os.path.join(inc_dir, fname), "r", encoding="utf-8") as f:
                 src_txt = f.read()
             if (
-                "litexnn_memcpy" in src_txt or
-                "litexnn_memset" in src_txt or
-                "litexnn_memmove" in src_txt
+                "litenpu_memcpy" in src_txt or
+                "litenpu_memset" in src_txt or
+                "litenpu_memmove" in src_txt
             ):
                 hdr_includes.append(f'#include "{fname}"')
 
@@ -1572,13 +1572,13 @@ class TestRuntimeU6(unittest.TestCase):
                         f"#include <stdint.h>\n"
                         f"{includes_block}\n"
                         f"void test_wrap_memcpy(void *dst, const void *src, size_t n) {{\n"
-                        f"    (void)litexnn_memcpy(dst, src, n);\n"
+                        f"    (void)litenpu_memcpy(dst, src, n);\n"
                         f"}}\n"
                         f"void test_wrap_memset(void *dst, uint8_t val, size_t n) {{\n"
-                        f"    (void)litexnn_memset(dst, val, n);\n"
+                        f"    (void)litenpu_memset(dst, val, n);\n"
                         f"}}\n"
                         f"void test_wrap_memmove(void *dst, const void *src, size_t n) {{\n"
-                        f"    (void)litexnn_memmove(dst, src, n);\n"
+                        f"    (void)litenpu_memmove(dst, src, n);\n"
                         f"}}\n"
                     )
                 cc = os.environ.get("CC") or shutil.which("gcc") or "gcc"
@@ -1594,9 +1594,9 @@ class TestRuntimeU6(unittest.TestCase):
                 fn_memset  = mlib.test_wrap_memset
                 fn_memmove = mlib.test_wrap_memmove
             else:
-                fn_memcpy  = self.lib.litexnn_memcpy
-                fn_memset  = self.lib.litexnn_memset
-                fn_memmove = self.lib.litexnn_memmove
+                fn_memcpy  = self.lib.litenpu_memcpy
+                fn_memset  = self.lib.litenpu_memset
+                fn_memmove = self.lib.litenpu_memmove
 
             fn_memcpy.argtypes  = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
             fn_memcpy.restype   = None
@@ -1611,7 +1611,7 @@ class TestRuntimeU6(unittest.TestCase):
             src_buf = AlignedBuffer(512)
             dst_buf = AlignedBuffer(512)
 
-            # 1. `litexnn_memcpy`: aligned & unaligned combinations + prefix/suffix guard checks.
+            # 1. `litenpu_memcpy`: aligned & unaligned combinations + prefix/suffix guard checks.
             for length in test_lengths:
                 payload = rng.integers(0, 256, size=(max(length, 1),), dtype=np.uint8).tobytes()[:length]
                 guard   = rng.integers(0, 256, size=(512,), dtype=np.uint8).tobytes()
@@ -1631,10 +1631,10 @@ class TestRuntimeU6(unittest.TestCase):
                         self.assertEqual(
                             dst_buf.read_bytes(512),
                             bytes(expected),
-                            f"litexnn_memcpy mismatch len={length}, s_mis={s_mis}, d_mis={d_mis}",
+                            f"litenpu_memcpy mismatch len={length}, s_mis={s_mis}, d_mis={d_mis}",
                         )
 
-            # 2. `litexnn_memset`: aligned & unaligned + high-bit fill bytes (`0x80`, `0xFF`) + guards.
+            # 2. `litenpu_memset`: aligned & unaligned + high-bit fill bytes (`0x80`, `0xFF`) + guards.
             for length in test_lengths:
                 guard = rng.integers(0, 256, size=(512,), dtype=np.uint8).tobytes()
                 for d_mis in misalignments:
@@ -1648,10 +1648,10 @@ class TestRuntimeU6(unittest.TestCase):
                         self.assertEqual(
                             dst_buf.read_bytes(512),
                             bytes(expected),
-                            f"litexnn_memset mismatch len={length}, d_mis={d_mis}, val=0x{fill_val:02x}",
+                            f"litenpu_memset mismatch len={length}, d_mis={d_mis}, val=0x{fill_val:02x}",
                         )
 
-            # 3. `litexnn_memmove`: exact alias, forward overlap (`dst < src`), and backward overlap (`dst > src`).
+            # 3. `litenpu_memmove`: exact alias, forward overlap (`dst < src`), and backward overlap (`dst > src`).
             mv_buf = AlignedBuffer(512)
             for length in test_lengths:
                 init_pat = rng.integers(0, 256, size=(512,), dtype=np.uint8).tobytes()
@@ -1667,7 +1667,7 @@ class TestRuntimeU6(unittest.TestCase):
                         self.assertEqual(
                             mv_buf.read_bytes(512),
                             bytes(expected),
-                            f"litexnn_memmove mismatch len={length}, base_mis={base_mis}, delta={delta}",
+                            f"litenpu_memmove mismatch len={length}, base_mis={base_mis}, delta={delta}",
                         )
 
         # 4. Multi-model alternating scheduler run (`Model A -> Model B -> Model C -> Model A -> Model B -> Model C`)
@@ -1752,19 +1752,19 @@ class TestRuntimeU6(unittest.TestCase):
         emu_c = GoldenTileEmulator(pkg_c)
 
         ddr = AlignedBuffer(512 * 1024)
-        sched_buf = AlignedBuffer(int(self.lib.litexnn_sched_sizeof()) + 64)
-        self.lib.litexnn_sched_set_addr_base(sched_buf.addr, ddr.addr)
+        sched_buf = AlignedBuffer(int(self.lib.litenpu_sched_sizeof()) + 64)
+        self.lib.litenpu_sched_set_addr_base(sched_buf.addr, ddr.addr)
 
         LOG_PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
-        self.lib.litexnn_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
-        self.lib.litexnn_sched_set_log_putc.restype = None
+        self.lib.litenpu_sched_set_log_putc.argtypes = [ctypes.c_void_p, LOG_PUTC_FN]
+        self.lib.litenpu_sched_set_log_putc.restype = None
         captured_log = bytearray()
 
         @LOG_PUTC_FN
         def capture_putc(ch):
             captured_log.append(int(ch))
 
-        self.lib.litexnn_sched_set_log_putc(sched_buf.addr, capture_putc)
+        self.lib.litenpu_sched_set_log_putc(sched_buf.addr, capture_putc)
 
         off_tbl   = 0x01000
         off_arena = 0x04000
@@ -1778,10 +1778,10 @@ class TestRuntimeU6(unittest.TestCase):
         ctypes.memmove(ddr.addr + off_pkg_c, pkg_c, len(pkg_c))
 
         self.assertEqual(
-            self.lib.litexnn_sched_init_table(
+            self.lib.litenpu_sched_init_table(
                 sched_buf.addr, ddr.addr + off_tbl, (1 + 8) * 64, 8, off_arena, 0x8000
             ),
-            LITEXNN_OK,
+            LITENPU_OK,
         )
 
         # Sequence: Model A -> Model B -> Model C -> Model A -> Model B -> Model C
@@ -1809,18 +1809,18 @@ class TestRuntimeU6(unittest.TestCase):
             ).pack()
             c_spec = ctypes.create_string_buffer(raw, 64)
             self.assertEqual(
-                self.lib.litexnn_sched_add_job(sched_buf.addr, c_spec, ctypes.byref(slot_u32)),
-                LITEXNN_OK,
+                self.lib.litenpu_sched_add_job(sched_buf.addr, c_spec, ctypes.byref(slot_u32)),
+                LITENPU_OK,
             )
             job_records.append((jid, x_arr, out_o, out_nbytes, emu))
 
-        self.assertEqual(self.lib.litexnn_hal_sched_get_pending(), 6)
+        self.assertEqual(self.lib.litenpu_hal_sched_get_pending(), 6)
 
         exec_order: list[int] = []
         exec_slot = ctypes.c_int(-1)
-        while self.lib.litexnn_hal_sched_get_pending() > 0:
-            rc = self.lib.litexnn_sched_step(sched_buf.addr, ctypes.byref(exec_slot))
-            self.assertEqual(rc, LITEXNN_OK)
+        while self.lib.litenpu_hal_sched_get_pending() > 0:
+            rc = self.lib.litenpu_sched_step(sched_buf.addr, ctypes.byref(exec_slot))
+            self.assertEqual(rc, LITENPU_OK)
             _, cur_slots = unpack_job_table(ddr.read_bytes((1 + 8) * 64, off_tbl))
             exec_order.append(cur_slots[exec_slot.value].job_id)
 

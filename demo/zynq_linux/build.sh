@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Zynq-7000 / Zynq UltraScale+ standalone AXI4 Verilog IP build script (`--target <path/to/target.py>`).
@@ -18,13 +18,13 @@ if [[ -f "${REPO_ROOT}/env.sh" ]]; then
 fi
 
 TARGET_PY=""
-DEFAULT_OUT_DIR="${LITEXNN_BUILD_DIR:-build}/demo_zynq_linux"
+DEFAULT_OUT_DIR="${LITENPU_BUILD_DIR:-build}/demo_zynq_linux"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") --target <PATH> [--output-dir <DIR>] [EXTRA_TARGET_ARGS...]
 
-Export a standalone LiteXNN Zynq/ZynqMP AXI4 Verilog IP, csr.csv, and soc.json.
+Export a standalone LiteNPU Zynq/ZynqMP AXI4 Verilog IP, csr.csv, and soc.json.
 
 Options:
   --target <PATH>      LiteX Zynq AXI4 target Python script (required)

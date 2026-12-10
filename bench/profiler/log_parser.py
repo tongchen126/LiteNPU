@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Structured `[SCHED]` UART telemetry parser & MMIO/Stall cycle decomposition (`bench.profiler`)."""
@@ -11,10 +11,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from litexnn.deploy.transport import strip_ansi
+from litenpu.deploy.transport import strip_ansi
 
 
-# Regular Expressions for `LITEXNN_SCHED_DEBUG_INFO` / `PROFILE` Logs ------------------------------
+# Regular Expressions for `LITENPU_SCHED_DEBUG_INFO` / `PROFILE` Logs ------------------------------
 
 _MODEL_INIT_RE = re.compile(
     r"\[SCHED\]\s+stage=MODEL_INIT\s+job=(\d+)\s+pkg=(0x[0-9a-fA-F]+)\s+bytes=(\d+)\s+"

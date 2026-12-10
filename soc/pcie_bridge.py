@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """64-bit PCIe <-> LiteDRAM NativePort DMA Bridge and Level-to-MSI Pulse Re-Arm Adapter (Phase 1D-2.1)."""
@@ -477,7 +477,7 @@ class VRAMDMABridge(LiteXModule, AutoCSR):
 # Level IRQ -> Single-Cycle PCIe MSI Pulse + W1C Re-Arm Adapter (`MSIPulseRearmAdapter`) -----------
 
 class MSIPulseRearmAdapter(LiteXModule):
-    """Convert active-high level `LiteXNNCore.irq` into storm-free 1-cycle `LitePCIeMSI` pulses.
+    """Convert active-high level `LiteNPUCore.irq` into storm-free 1-cycle `LitePCIeMSI` pulses.
 
     Behavior:
       1. Emits a 1-cycle `msi_pulse` on every `0 -> 1` rising edge of `level_irq`.

@@ -1,12 +1,12 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Operator microbenchmarks, W4A8 scaling, CommandRing A/B & HWFeature ablation (`litexnn.bench.bottlenecks`)."""
+"""Operator microbenchmarks, W4A8 scaling, CommandRing A/B & HWFeature ablation (`litenpu.bench.bottlenecks`)."""
 
-from litexnn.bench.bottlenecks.suites import (
+from litenpu.bench.bottlenecks.suites import (
     BenchWorkload,
     OperatorBenchPair,
     build_cmd_ring_ab_workloads,

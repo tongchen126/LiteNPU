@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """ONNX frontend handlers for `Gemm`, `MatMul`, `QLinearMatMul`, `BMM`, and `MatMulNBits` (`W4A8`)."""
@@ -9,7 +9,7 @@
 import numpy as np
 import onnx
 
-from litexnn.common import (
+from litenpu.common import (
     LOWBIT_GROUP_SIZES,
     ActType,
     DType,
@@ -20,9 +20,9 @@ from litexnn.common import (
     quantize_multiplier,
     unpack_int4_nibbles,
 )
-from litexnn.compiler.ir import LayerIR
-from litexnn.compiler.onnx_frontend.context import OnnxFrontendContext
-from litexnn.compiler.onnx_frontend.utils import (
+from litenpu.compiler.ir import LayerIR
+from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
+from litenpu.compiler.onnx_frontend.utils import (
     _compute_clamp_bounds_for_dtype,
     _dtype_from_np,
     _get_attr,

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Self-contained bare-metal FPGA SoC & production demo deliverable builder
@@ -19,14 +19,14 @@ if [[ -f "${REPO_ROOT}/env.sh" ]]; then
 fi
 
 TARGET_PY=""
-DEFAULT_OUT_DIR="${LITEXNN_BUILD_DIR:-build}/demo_baremetal"
+DEFAULT_OUT_DIR="${LITENPU_BUILD_DIR:-build}/demo_baremetal"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") --target <PATH> [--output-dir <DIR>] [EXTRA_TARGET_ARGS...]
        $(basename "$0") --reuse-soc-dir <DIR> [--output-dir <DIR>]
 
-Build a self-contained LiteXNN bare-metal production demo bundle in <OUT_DIR>:
+Build a self-contained LiteNPU bare-metal production demo bundle in <OUT_DIR>:
   - Runs <TARGET_PY> --build (or reuses --reuse-soc-dir)
   - Compiles demo/baremetal/{main.c,Makefile} -> demo_baremetal.{elf,bin}
   - Stages fpga.bit (if present), bios.bin (if present), csr.csv, soc.json (if present),
@@ -165,7 +165,7 @@ if [[ -n "${REUSE_SOC_DIR}" ]]; then
     fi
 else
     if [[ "${WANT_GATEWARE}" -eq 1 ]] && ! command -v vivado >/dev/null 2>&1; then
-        declare -F litexnn_source_vivado >/dev/null && litexnn_source_vivado
+        declare -F litenpu_source_vivado >/dev/null && litenpu_source_vivado
     fi
 
     SOC_BUILD_DIR="${OUT_DIR}/soc"

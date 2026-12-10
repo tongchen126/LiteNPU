@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Unified deterministic input distribution generator and external real-sample tensor injector."""
@@ -14,9 +14,9 @@ from pathlib import Path
 
 import numpy as np
 
-from examples.mnist_int8.dataset import generate_mnist28_dataset, load_idx_mnist
-from litexnn.common import DType
-from litexnn.compiler import (
+from litenpu.bench.fixtures.mnist.dataset import generate_mnist28_dataset, load_idx_mnist
+from litenpu.common import DType
+from litenpu.compiler import (
     GraphIR,
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
@@ -51,7 +51,7 @@ def quantize_for_graph(
     x_fp32: np.ndarray,
     q_override: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Quantize an ONNX-shaped float32/int32 input into the exact memory layout expected by `litexnn`."""
+    """Quantize an ONNX-shaped float32/int32 input into the exact memory layout expected by `litenpu`."""
     in_dt  = graph_ir.input_dtype
     np_dt  = np.int32 if in_dt == DType.INT32 else (np.uint8 if in_dt == DType.UINT8 else np.int8)
     in_shp = tuple(graph_ir.input_nchw_shape)

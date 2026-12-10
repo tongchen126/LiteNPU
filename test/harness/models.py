@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Parameterized multi-scale ONNX QDQ/QAT/W4A8 operator & network builders for `LiteXNN` verification."""
+"""Parameterized multi-scale ONNX QDQ/QAT/W4A8 operator & network builders for `LiteNPU` verification."""
 
 from __future__ import annotations
 
@@ -23,8 +23,8 @@ from onnxruntime.quantization import (
 )
 from onnxruntime.quantization.shape_inference import quant_pre_process
 
-from examples.mnist_int8.train_export import build_and_export_mnist_demo
-from litexnn.common import (
+from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
+from litenpu.common import (
     DType,
     HWFeature,
     OpType,

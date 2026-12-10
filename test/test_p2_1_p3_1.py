@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Merged Wave [P2-1 + P3-1] Verification Suite: PAD64, Tile-Blocked, On-Chip Scratchpad & `cd_npu` CDC."""
@@ -26,19 +26,19 @@ from litex.soc.integration.soc_core import SoCMini
 from litedram.common import LiteDRAMNativePort
 from litedram.frontend.adapter import LiteDRAMNativePortCDC
 
-from litexnn.bench.models import (
+from litenpu.bench.models import (
     build_or_load_real_model,
     compile_real_model_for_hw,
 )
-from litexnn.bench.profiler import (
+from litenpu.bench.profiler import (
     compute_analytical_roofline,
     convert_xadc_raw_sample,
     decompose_job_cycle_shares,
 )
-from litexnn.common import (
-    LITEXNN_ABI_VERSION,
-    LITEXNN_SERIAL_ACK,
-    LITEXNN_SERIAL_SYNC,
+from litenpu.common import (
+    LITENPU_ABI_VERSION,
+    LITENPU_SERIAL_ACK,
+    LITENPU_SERIAL_SYNC,
     AddrSpaceID,
     ChannelEpilogue,
     DType,
@@ -59,7 +59,7 @@ from litexnn.common import (
     pack_addr_space_cfg,
     quantize_multiplier,
 )
-from litexnn.compiler import (
+from litenpu.compiler import (
     CompiledPackage,
     GoldenTileEmulator,
     emulate_single_tile,
@@ -69,12 +69,12 @@ from litexnn.compiler import (
     pack_weights_nhwc_to_tiles,
     serialize_package,
 )
-from litexnn.frontend import OnChipArenaScratchpad
-from litexnn.soc import LiteXNNCore, add_litexnn
-from litexnn.software import get_host_sources, get_include_dir
+from litenpu.frontend import OnChipArenaScratchpad
+from litenpu.soc import LiteNPUCore, add_litenpu
+from litenpu.software import get_host_sources, get_include_dir
 from test.harness import (
-    LITEXNN_ERR_HW_CAPS_MISMATCH,
-    LITEXNN_OK,
+    LITENPU_ERR_HW_CAPS_MISMATCH,
+    LITENPU_OK,
     EngineDMAHarness,
     HostCSWRuntime,
     VivadoXSimRunner,
@@ -296,8 +296,8 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
             check=True,
         )
         lib = ctypes.CDLL(str(abi_so))
-        lib.litexnn_abi_ok.restype = ctypes.c_int
-        self.assertEqual(int(lib.litexnn_abi_ok()), LITEXNN_ABI_VERSION)
+        lib.litenpu_abi_ok.restype = ctypes.c_int
+        self.assertEqual(int(lib.litenpu_abi_ok()), LITENPU_ABI_VERSION)
 
         # $2^k$ / 512B-multiple (>= 1024B) anti-conflict stride helper checks.
         self.assertFalse(needs_anti_conflict_pad64(512))
@@ -451,7 +451,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         self.assertEqual(comp_0k.header.required_onchip_kb, 0)
         for d in comp_0k.lowered.layer_descs:
             self.assertFalse(d.out_onchip)
-        self.assertEqual(self.c_sw.check_init(comp_64k.pkg_bytes, cfg_0k), LITEXNN_ERR_HW_CAPS_MISMATCH)
+        self.assertEqual(self.c_sw.check_init(comp_64k.pkg_bytes, cfg_0k), LITENPU_ERR_HW_CAPS_MISMATCH)
 
         # 2) Mode 2 (`64 KiB` full fit): all 4 intermediate tensors live in On-Chip Scratchpad (`AddrSpaceID.ONCHIP`),
         #    AND `ELEMWISE_ADD` reuses its dying main-branch input offset in-place!
@@ -531,7 +531,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         run_simulation(sc_dut, oob_tb())
 
     def test_04_dual_clock_cd_npu_cdc_multiclock_simulation_0ulp(self) -> None:
-        """Verify asynchronous `cd_sys (10 ns) <-> cd_npu (7 ns)` `LiteXNNCore` + `LiteDRAMNativePortCDC` at 0-ULP."""
+        """Verify asynchronous `cd_sys (10 ns) <-> cd_npu (7 ns)` `LiteNPUCore` + `LiteDRAMNativePortCDC` at 0-ULP."""
         cfg = HardwareConfig(features=HWFeature.CORE_BASE, onchip_arena_bytes=4096)
         rng = np.random.default_rng(133150)
 
@@ -543,7 +543,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
                 self.sys_wr = LiteDRAMNativePort("write", address_width=14, data_width=128, clock_domain="sys")
                 self.submodules.rd_cdc = LiteDRAMNativePortCDC(self.npu_rd, self.sys_rd)
                 self.submodules.wr_cdc = LiteDRAMNativePortCDC(self.npu_wr, self.sys_wr)
-                self.submodules.core   = LiteXNNCore(
+                self.submodules.core   = LiteNPUCore(
                     cfg          = cfg,
                     rd_port      = self.npu_rd,
                     wr_port      = self.npu_wr,
@@ -738,7 +738,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
     def test_06_lxsl_read_mem_live_mmio_toctou_and_atomic_32b_snapshot(self) -> None:
         """Regression test for `STAGEB-P3-1-XADC-TOCTOU-CRC`: atomic 32-bit snapshot before UART TX & CRC32."""
-        so_path = self.work_dir / "liblitexnn_sched_toctou.so"
+        so_path = self.work_dir / "liblitenpu_sched_toctou.so"
         subprocess.run(
             [
                 os.environ.get("CC") or shutil.which("gcc") or "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
@@ -751,28 +751,28 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
         GETC_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
         PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
-        lib.litexnn_sched_sizeof.argtypes = []
-        lib.litexnn_sched_sizeof.restype  = ctypes.c_size_t
-        lib.litexnn_sched_init_table.argtypes = [
+        lib.litenpu_sched_sizeof.argtypes = []
+        lib.litenpu_sched_sizeof.restype  = ctypes.c_size_t
+        lib.litenpu_sched_init_table.argtypes = [
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
             ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
         ]
-        lib.litexnn_sched_init_table.restype  = ctypes.c_int
-        lib.litexnn_sched_set_addr_base.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        lib.litexnn_sched_set_addr_base.restype  = None
-        lib.litexnn_sched_service_serial_once.argtypes = [ctypes.c_void_p, GETC_FN, GETC_FN, PUTC_FN]
-        lib.litexnn_sched_service_serial_once.restype  = ctypes.c_int
+        lib.litenpu_sched_init_table.restype  = ctypes.c_int
+        lib.litenpu_sched_set_addr_base.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.litenpu_sched_set_addr_base.restype  = None
+        lib.litenpu_sched_service_serial_once.argtypes = [ctypes.c_void_p, GETC_FN, GETC_FN, PUTC_FN]
+        lib.litenpu_sched_service_serial_once.restype  = ctypes.c_int
 
-        sched_raw = (ctypes.c_uint8 * (lib.litexnn_sched_sizeof() + 64))()
+        sched_raw = (ctypes.c_uint8 * (lib.litenpu_sched_sizeof() + 64))()
         sched_ptr = align_up(ctypes.addressof(sched_raw), 64)
 
         sim_mem = (ctypes.c_uint8 * (8192 + 64))()
         mem_base = align_up(ctypes.addressof(sim_mem), 64)
         self.assertEqual(
-            lib.litexnn_sched_init_table(sched_ptr, mem_base, 2048, 4, 0x1000, 0x800),
-            LITEXNN_OK,
+            lib.litenpu_sched_init_table(sched_ptr, mem_base, 2048, 4, 0x1000, 0x800),
+            LITENPU_OK,
         )
-        lib.litexnn_sched_set_addr_base(sched_ptr, mem_base)
+        lib.litenpu_sched_set_addr_base(sched_ptr, mem_base)
 
         mmio_off = 0x0C00
         mmio_u32 = (ctypes.c_uint32 * 4).from_address(mem_base + mmio_off)
@@ -795,7 +795,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
                 mmio_u32[idx] = (int(mmio_u32[idx]) + 0x01010003 + idx) & 0xFFFFFFFF
 
         def encode_frame(cmd_code: SerialCmd, payload: bytes) -> bytes:
-            hdr = struct.pack("<IBHII", LITEXNN_SERIAL_SYNC, int(cmd_code), 1, len(payload), len(payload))
+            hdr = struct.pack("<IBHII", LITENPU_SERIAL_SYNC, int(cmd_code), 1, len(payload), len(payload))
             crc = struct.pack("<I", compute_crc32(payload))
             return hdr + payload + crc
 
@@ -813,11 +813,11 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
             tx_q.clear()
             rx_q.extend(encode_frame(SerialCmd.READ_MEM, struct.pack("<II", mmio_off, 16)))
-            rc = lib.litexnn_sched_service_serial_once(sched_ptr, q_getc, q_getc, mutating_putc)
-            self.assertEqual(rc, LITEXNN_OK)
-            self.assertEqual(tx_q[0], LITEXNN_SERIAL_ACK)
+            rc = lib.litenpu_sched_service_serial_once(sched_ptr, q_getc, q_getc, mutating_putc)
+            self.assertEqual(rc, LITENPU_OK)
+            self.assertEqual(tx_q[0], LITENPU_SERIAL_ACK)
             sync, rcmd, _seq, clen, _tlen = struct.unpack("<IBHII", bytes(tx_q[1:16]))
-            self.assertEqual(sync, LITEXNN_SERIAL_SYNC)
+            self.assertEqual(sync, LITENPU_SERIAL_SYNC)
             self.assertEqual(rcmd, int(SerialCmd.REPLY))
             self.assertEqual(clen, 16)
             body = bytes(tx_q[16 : 16 + clen])
@@ -831,14 +831,14 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         expected_unaligned = struct.pack("<IIII", 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00)[1:12]
         tx_q.clear()
         rx_q.extend(encode_frame(SerialCmd.READ_MEM, struct.pack("<II", mmio_off + 1, 11)))
-        self.assertEqual(lib.litexnn_sched_service_serial_once(sched_ptr, q_getc, q_getc, mutating_putc), LITEXNN_OK)
+        self.assertEqual(lib.litenpu_sched_service_serial_once(sched_ptr, q_getc, q_getc, mutating_putc), LITENPU_OK)
         body_u = bytes(tx_q[16:27])
         (rcrc_u,) = struct.unpack("<I", bytes(tx_q[27:31]))
         self.assertEqual(rcrc_u, compute_crc32(body_u))
         self.assertEqual(body_u, expected_unaligned)
 
-    def test_07_add_litexnn_deep_cd_npu_native_port_cdc_no_starvation_0ulp(self) -> None:
-        """Verify `add_litexnn(clock_domain='npu', fifo_depth=64)` deepens `LiteDRAMNativePortCDC` & eliminates stalls."""
+    def test_07_add_litenpu_deep_cd_npu_native_port_cdc_no_starvation_0ulp(self) -> None:
+        """Verify `add_litenpu(clock_domain='npu', fifo_depth=64)` deepens `LiteDRAMNativePortCDC` & eliminates stalls."""
         class _MockCrossbar:
             def __init__(self):
                 self.ports = []
@@ -862,7 +862,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
             def __init__(self):
                 SoCMini.__init__(self, GenericPlatform("sim", [], []), clk_freq=int(100e6))
                 self.sdram = _MockSDRAM()
-                self.core = add_litexnn(
+                self.core = add_litenpu(
                     self,
                     mode            = "native",
                     fifo_depth      = 64,
@@ -876,8 +876,8 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         self.assertEqual([p.clock_domain for p in soc.sdram.crossbar.ports], ["sys", "sys"])
         self.assertEqual(soc.core.dma.backend.rd_port.clock_domain, "npu")
         self.assertEqual(soc.core.dma.backend.wr_port.clock_domain, "npu")
-        self.assertTrue(hasattr(soc, "litexnn_rd_cdc") and isinstance(soc.litexnn_rd_cdc, LiteDRAMNativePortCDC))
-        self.assertTrue(hasattr(soc, "litexnn_wr_cdc") and isinstance(soc.litexnn_wr_cdc, LiteDRAMNativePortCDC))
+        self.assertTrue(hasattr(soc, "litenpu_rd_cdc") and isinstance(soc.litenpu_rd_cdc, LiteDRAMNativePortCDC))
+        self.assertTrue(hasattr(soc, "litenpu_wr_cdc") and isinstance(soc.litenpu_wr_cdc, LiteDRAMNativePortCDC))
 
         # Multi-clock (`sys=10 ns`, `npu=7 ns`) DDR2 round-trip + bank-stall (`rd_latency=26`, `stall_prob=0.25`)
         # A/B comparison on a 64-beat `DMA_2D_OP` (`COPY_2D`) + 2-tile `GEMM` `CommandRing` batch:
@@ -931,7 +931,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
                     self.submodules.wr_cdc = LiteDRAMNativePortCDC(
                         self.npu_wr, self.sys_wr, cmd_depth=cmd_d, wdata_depth=wdata_d, rdata_depth=rdata_d,
                     )
-                    self.submodules.core = LiteXNNCore(
+                    self.submodules.core = LiteNPUCore(
                         cfg=cfg, rd_port=self.npu_rd, wr_port=self.npu_wr,
                         sys_wr_port=self.sys_wr, fifo_depth=64, clock_domain="npu",
                     )

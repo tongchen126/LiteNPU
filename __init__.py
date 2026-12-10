@@ -1,13 +1,13 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-from litexnn.common import (
-    LITEXNN_ABI_VERSION,
-    LITEXNN_ALIGN_BYTES,
-    LITEXNN_PKG_MAGIC,
+from litenpu.common import (
+    LITENPU_ABI_VERSION,
+    LITENPU_ALIGN_BYTES,
+    LITENPU_PKG_MAGIC,
     PHYS_ADDR_BITS,
     AddrSpaceID,
     DescOpcode,
@@ -18,9 +18,9 @@ from litexnn.common import (
     IRQ_ERR_HALT,
     pack_addr_space_cfg,
     pack_topology_info,
-    LITEXNN_SCHED_DEBUG_SILENT,
-    LITEXNN_SCHED_DEBUG_INFO,
-    LITEXNN_SCHED_DEBUG_PROFILE,
+    LITENPU_SCHED_DEBUG_SILENT,
+    LITENPU_SCHED_DEBUG_INFO,
+    LITENPU_SCHED_DEBUG_PROFILE,
     DType,
     QuantScheme,
     OpType,
@@ -81,9 +81,9 @@ from litexnn.common import (
 __version__ = "0.2.0"
 
 __all__ = [
-    "LITEXNN_ABI_VERSION",
-    "LITEXNN_ALIGN_BYTES",
-    "LITEXNN_PKG_MAGIC",
+    "LITENPU_ABI_VERSION",
+    "LITENPU_ALIGN_BYTES",
+    "LITENPU_PKG_MAGIC",
     "PHYS_ADDR_BITS",
     "AddrSpaceID",
     "DescOpcode",
@@ -94,9 +94,9 @@ __all__ = [
     "IRQ_ERR_HALT",
     "pack_addr_space_cfg",
     "pack_topology_info",
-    "LITEXNN_SCHED_DEBUG_SILENT",
-    "LITEXNN_SCHED_DEBUG_INFO",
-    "LITEXNN_SCHED_DEBUG_PROFILE",
+    "LITENPU_SCHED_DEBUG_SILENT",
+    "LITENPU_SCHED_DEBUG_INFO",
+    "LITENPU_SCHED_DEBUG_PROFILE",
     "DType",
     "QuantScheme",
     "OpType",

@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Phase P1-2 Verification Suite: Spatial2D Line Buffer, Pointwise Ping-Pong & Intra-Layer `REUSE_EPI`."""
@@ -16,7 +16,7 @@ import unittest
 import numpy as np
 from onnx import TensorProto, helper, numpy_helper
 
-from litexnn.common import (
+from litenpu.common import (
     ChannelEpilogue,
     DType,
     HWFeature,
@@ -29,13 +29,13 @@ from litexnn.common import (
     get_build_dir,
     quantize_multiplier,
 )
-from litexnn.compiler import (
+from litenpu.compiler import (
     GoldenTileEmulator,
     compile_onnx_to_package,
     pack_weights_nhwc_to_tiles,
 )
 from test.harness import (
-    LITEXNN_OK,
+    LITENPU_OK,
     AlignedBuffer,
     CHwTileDesc,
     CTileDesc,
@@ -452,7 +452,7 @@ class TestPhaseP12Pipeline(unittest.TestCase):
         # Also verify `HostCSWRuntime` `submit_desc_batch` matches RTL 0-ULP on the exact same 3 descriptors:
         self.c_sw.set_caps(cfg)
         sw_buf = AlignedBuffer(len(mem_r), bytes(mem_r))
-        self.c_sw.lib.litexnn_hal_sw_set_dma_base(sw_buf.addr)
+        self.c_sw.lib.litenpu_hal_sw_set_dma_base(sw_buf.addr)
         try:
             import ctypes
             c_arr = ctypes.cast(sw_buf.addr + 0x3000, ctypes.POINTER(CHwTileDesc))
@@ -460,16 +460,16 @@ class TestPhaseP12Pipeline(unittest.TestCase):
             err_c = ctypes.c_uint32(0)
             cyc_c = ctypes.c_uint32(0)
             stl_c = ctypes.c_uint32(0)
-            rc = self.c_sw.lib.litexnn_hal_submit_desc_batch(
+            rc = self.c_sw.lib.litenpu_hal_submit_desc_batch(
                 0, c_arr, 3,
                 ctypes.byref(comp_c), ctypes.byref(err_c), ctypes.byref(cyc_c), ctypes.byref(stl_c),
             )
-            self.assertEqual(rc, LITEXNN_OK)
+            self.assertEqual(rc, LITENPU_OK)
             self.assertEqual(sw_buf.read_bytes(0x40, 0x2000), bytes(out_r[0x2000:0x2040]))
             self.assertEqual(sw_buf.read_bytes(0x40, 0x2100), bytes(out_r[0x2100:0x2140]))
             self.assertEqual(sw_buf.read_bytes(0x40, 0x2200), bytes(out_r[0x2200:0x2240]))
         finally:
-            self.c_sw.lib.litexnn_hal_sw_set_dma_base(0)
+            self.c_sw.lib.litenpu_hal_sw_set_dma_base(0)
 
 
 if __name__ == "__main__":

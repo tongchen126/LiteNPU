@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Comprehensive On-Board Performance, Multi-Feature Ablation & Roofline Bottleneck Analyzer
@@ -35,25 +35,25 @@ from typing import Any
 import numpy as np
 import serial
 
-_LITEXNN_ROOT = Path(__file__).resolve().parent.parent
-if str(_LITEXNN_ROOT) not in sys.path:
-    sys.path.insert(0, str(_LITEXNN_ROOT))
-if importlib.util.find_spec("litexnn") is None:
+_LITENPU_ROOT = Path(__file__).resolve().parent.parent
+if str(_LITENPU_ROOT) not in sys.path:
+    sys.path.insert(0, str(_LITENPU_ROOT))
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", _LITEXNN_ROOT / "__init__.py", submodule_search_locations=[str(_LITEXNN_ROOT)]
+        "litenpu", _LITENPU_ROOT / "__init__.py", submodule_search_locations=[str(_LITENPU_ROOT)]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litexnn.bench.profiler import (
+from litenpu.bench.profiler import (
     classify_post_opt_roofline,
     compute_ddr_bandwidth_metrics,
     fit_linear_ktile_model,
     parse_detailed_profile_log,
     theoretical_tile_fsm_breakdown,
 )
-from litexnn.bench.workloads import (
+from litenpu.bench.workloads import (
     BenchWorkload,
     OperatorBenchPair,
     build_conv_and_cpu_micro_suite,
@@ -64,8 +64,8 @@ from litexnn.bench.workloads import (
     build_onnx_architecture_suite,
     build_tile_gemm_micro_suite,
 )
-from litexnn.common import (
-    LITEXNN_ALIGN_BYTES,
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
     DType,
     HWFeature,
     HardwareConfig,
@@ -81,10 +81,10 @@ from litexnn.common import (
     pack_job_table,
     unpack_job_table,
 )
-from litexnn.compiler.emulator import GoldenTileEmulator
-from litexnn.compiler.packer import compute_layer_ops, parse_package
-from litexnn.deploy.bundle import create_deployment_bundle
-from litexnn.deploy.transport import (
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.packer import compute_layer_ops, parse_package
+from litenpu.deploy.bundle import create_deployment_bundle
+from litenpu.deploy.transport import (
     DDRMemoryStager,
     LXSLClient,
     load_boot_json_segments,
@@ -95,7 +95,7 @@ from litexnn.deploy.transport import (
     upload_segments_and_boot_sfl,
     wait_scheduler_ready,
 )
-from litexnn.software import build_scheduler_firmware
+from litenpu.software import build_scheduler_firmware
 
 _SCHED_IDLE_LINE_RE = re.compile(r"\[SCHED\]\s+stage=IDLE\s+completed=(\d+)/(\d+)\b[^\n]*\r?\n")
 
@@ -398,8 +398,8 @@ def execute_dual_pass_batch_on_board(
     sys_clk       = int(soc_meta["sys_clk_freq"])
     main_ram_base = int(soc_meta["main_ram_base"])
 
-    fw_info_path  = hw_dir / "litexnn_scheduler_fw.bin"
-    fw_prof_path  = hw_dir / "litexnn_scheduler_fw_profile.bin"
+    fw_info_path  = hw_dir / "litenpu_scheduler_fw.bin"
+    fw_prof_path  = hw_dir / "litenpu_scheduler_fw_profile.bin"
     if not fw_info_path.is_file() or not fw_prof_path.is_file():
         raise FileNotFoundError(f"Expected pre-built INFO & PROFILE firmwares in {hw_dir}")
 
@@ -470,7 +470,7 @@ def execute_dual_pass_batch_on_board(
         in_addrs[w.name] = in_dedup[in_b]
 
     payload_addr, payload_blob = stager.pack_contiguous_payload()
-    out_base_info = align_up(payload_addr + len(payload_blob) + 0x00020000, LITEXNN_ALIGN_BYTES)
+    out_base_info = align_up(payload_addr + len(payload_blob) + 0x00020000, LITENPU_ALIGN_BYTES)
     out_base_prof = out_base_info + 0x02000000  # Separate +32 MiB DDR2 region for Pass 2 outputs
 
     def _build_table_and_manifest(reps: int, out_region_start: int, dbg: SchedDebugLevel) -> tuple[bytes, dict]:
@@ -483,7 +483,7 @@ def execute_dual_pass_batch_on_board(
             out_len = int(h.output_bytes)
             for _ in range(reps):
                 o_addr  = out_cur
-                out_cur = align_up(o_addr + max(64, out_len), LITEXNN_ALIGN_BYTES)
+                out_cur = align_up(o_addr + max(64, out_len), LITENPU_ALIGN_BYTES)
                 idx     = len(j_descs)
                 j_descs.append(JobDesc(
                     job_id      = jid,
@@ -1538,9 +1538,9 @@ def run_scheduler_and_transport_experiment(
         client.ping()
     ping_ms = (time.monotonic() - t0) * 1e3 / 5.0
 
-    scratch_base = align_up(int(man_cap512["payload_base"]) + int(man_cap512["payload_bytes"]) + 0x1000, LITEXNN_ALIGN_BYTES)
+    scratch_base = align_up(int(man_cap512["payload_base"]) + int(man_cap512["payload_bytes"]) + 0x1000, LITENPU_ALIGN_BYTES)
     in_addr      = scratch_base
-    out_addr     = align_up(in_addr + 512, LITEXNN_ALIGN_BYTES)
+    out_addr     = align_up(in_addr + 512, LITENPU_ALIGN_BYTES)
     m_tiny_info  = man_cap512["models"][w_tiny.name]
 
     t_wm0 = time.monotonic()
@@ -1594,7 +1594,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     theo256 = report["exp1_tile_gemm"]["k256_theoretical_fsm"]
 
     lines = [
-        "# LiteXNN On-Board Performance & Bottleneck Analysis Report",
+        "# LiteNPU On-Board Performance & Bottleneck Analysis Report",
         "",
         f"- **Platform / FPGA**: `{report['platform_name']}` (`{report['device']}`) @ **{clk:.1f} MHz**",
         f"- **DMA Backend**: `{report['dma_mode']}` (`{hw['dma_bus_width']}`-bit `LiteDRAMNativePort`, 32-bit DDR2-800)",
@@ -1663,8 +1663,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         "",
         "## 4. Exp 4 — Scheduler, Context-Cache, Slot-Scan, UART Debug & LXSL Transport",
         "",
-        "### 4.1 `LITEXNN_SCHED_DEBUG` Firmware Verbosity Impact (32x `16x16x16` Jobs)",
-        "| Mode | FW Bytes | Internal `litexnn_run` (us) | Wall Time / Job (ms) | Effective Jobs/s |",
+        "### 4.1 `LITENPU_SCHED_DEBUG` Firmware Verbosity Impact (32x `16x16x16` Jobs)",
+        "| Mode | FW Bytes | Internal `litenpu_run` (us) | Wall Time / Job (ms) | Effective Jobs/s |",
         "|---|---:|---:|---:|---:|",
     ])
     for mode, d in s4["debug_level_wall_vs_internal"].items():
@@ -1693,7 +1693,7 @@ def render_markdown_report(report: dict[str, Any]) -> str:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description = "Run comprehensive multi-feature / multi-model bottleneck & roofline analysis on connected LiteXNN FPGA.",
+        description = "Run comprehensive multi-feature / multi-model bottleneck & roofline analysis on connected LiteNPU FPGA.",
     )
     p.add_argument("--suite",         choices=["step10", "legacy", "models", "cmd_ring_ab"], default="step10",
                    help="Suite: `step10`, `legacy`, `models` (Levels 1–3 real models), or `cmd_ring_ab` (CommandRing ON vs OFF).")
@@ -1721,7 +1721,7 @@ def main(argv: list[str] | None = None) -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
 
     if args.suite in ("models", "cmd_ring_ab"):
-        from litexnn.bench.runners import run_benchmark_suite, write_benchmark_reports
+        from litenpu.bench.runners import run_benchmark_suite, write_benchmark_reports
         b_list  = [b.strip() for b in args.backends.split(",") if b.strip()]
         hw_path = args.soc_dir.resolve() if ("fpga" in b_list or args.soc_dir.is_dir()) else None
         rep = run_benchmark_suite(

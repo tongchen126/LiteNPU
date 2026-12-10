@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 
@@ -25,10 +25,10 @@ from onnxruntime.quantization import (
 )
 from onnxruntime.quantization.shape_inference import quant_pre_process
 
-from litexnn.common import (
-    LITEXNN_ABI_VERSION,
-    LITEXNN_ALIGN_BYTES,
-    LITEXNN_PKG_MAGIC,
+from litenpu.common import (
+    LITENPU_ABI_VERSION,
+    LITENPU_ALIGN_BYTES,
+    LITENPU_PKG_MAGIC,
     SUBFLAG_STRIDED_IN2,
     ActType,
     ChannelEpilogue,
@@ -45,13 +45,13 @@ from litexnn.common import (
     pack_int4_nibbles,
     quantize_multiplier,
 )
-from litexnn.compiler.emulator import GoldenTileEmulator
-from litexnn.compiler.frontend_onnx import (
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.frontend_onnx import (
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
 )
-from litexnn.compiler.lowering import pack_weights_nhwc_to_tiles
-from litexnn.compiler.packer import (
+from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
+from litenpu.compiler.packer import (
     compile_onnx_to_package,
     compute_layer_ops,
     parse_package,
@@ -103,27 +103,27 @@ def assemble_custom_pkg(
     input_dtype: DType = DType.INT8,
     output_dtype: DType = DType.INT8,
 ) -> bytes:
-    """Pack a custom single- or multi-layer `LayerDesc` list into a valid 64B-aligned `litexnn_pkg.bin`."""
+    """Pack a custom single- or multi-layer `LayerDesc` list into a valid 64B-aligned `litenpu_pkg.bin`."""
     layers_bytes = b"".join(d.pack() for d in layers)
     layers_end   = PackageHeader.SIZE_BYTES + len(layers_bytes)
 
-    weights_off  = align_up(layers_end, LITEXNN_ALIGN_BYTES)
+    weights_off  = align_up(layers_end, LITENPU_ALIGN_BYTES)
     pad_layers   = b"\x00" * (weights_off - layers_end)
 
-    epi_off      = align_up(weights_off + len(weights_blob), LITEXNN_ALIGN_BYTES)
+    epi_off      = align_up(weights_off + len(weights_blob), LITENPU_ALIGN_BYTES)
     pad_weights  = b"\x00" * (epi_off - (weights_off + len(weights_blob)))
 
     raw_end      = epi_off + len(epilogue_blob)
-    aligned_end  = align_up(raw_end, LITEXNN_ALIGN_BYTES)
+    aligned_end  = align_up(raw_end, LITENPU_ALIGN_BYTES)
     pad_end      = b"\x00" * (aligned_end - raw_end)
 
     payload = layers_bytes + pad_layers + weights_blob + pad_weights + epilogue_blob + pad_end
     hdr = PackageHeader(
-        magic           = LITEXNN_PKG_MAGIC,
-        abi_version     = LITEXNN_ABI_VERSION,
+        magic           = LITENPU_PKG_MAGIC,
+        abi_version     = LITENPU_ABI_VERSION,
         flags           = int(required_features) & 0xFFFF,
         num_layers      = len(layers),
-        arena_bytes     = align_up(arena_bytes, LITEXNN_ALIGN_BYTES),
+        arena_bytes     = align_up(arena_bytes, LITENPU_ALIGN_BYTES),
         input_offset    = input_offset,
         input_bytes     = input_bytes,
         output_offset   = output_offset,
@@ -168,7 +168,7 @@ def build_gemm_microbench(
     w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, tn, tk, sk)
 
     w_raw  = w_packed.tobytes()
-    w_blob = w_raw + b"\x00" * (align_up(len(w_raw), LITEXNN_ALIGN_BYTES) - len(w_raw))
+    w_blob = w_raw + b"\x00" * (align_up(len(w_raw), LITENPU_ALIGN_BYTES) - len(w_raw))
 
     eff_b = np.zeros((n_pad,), dtype=np.int32)
     mult  = np.zeros((n_pad,), dtype=np.int32)
@@ -181,7 +181,7 @@ def build_gemm_microbench(
     rsh[:n_cols]   = r_arr
 
     epi_raw  = b"".join(ChannelEpilogue(int(eff_b[c]), int(mult[c]), int(rsh[c])).pack() for c in range(n_pad))
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITEXNN_ALIGN_BYTES) - len(epi_raw))
+    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
 
     needs_pad = (k_cols != k_pad)
     flags     = LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ
@@ -191,10 +191,10 @@ def build_gemm_microbench(
     in_bytes  = m_rows * k_cols
     out_bytes = m_rows * n_cols
     in_off    = 0
-    out_off   = align_up(max(in_bytes, m_pad * k_pad if not needs_pad else in_bytes), LITEXNN_ALIGN_BYTES)
-    hw_out_sz = align_up(m_pad * n_pad, LITEXNN_ALIGN_BYTES)
-    scr_off   = align_up(out_off + hw_out_sz, LITEXNN_ALIGN_BYTES) if needs_pad else 0
-    arena_sz  = align_up((scr_off + m_pad * k_pad) if needs_pad else (out_off + hw_out_sz), LITEXNN_ALIGN_BYTES)
+    out_off   = align_up(max(in_bytes, m_pad * k_pad if not needs_pad else in_bytes), LITENPU_ALIGN_BYTES)
+    hw_out_sz = align_up(m_pad * n_pad, LITENPU_ALIGN_BYTES)
+    scr_off   = align_up(out_off + hw_out_sz, LITENPU_ALIGN_BYTES) if needs_pad else 0
+    arena_sz  = align_up((scr_off + m_pad * k_pad) if needs_pad else (out_off + hw_out_sz), LITENPU_ALIGN_BYTES)
 
     out_dtype_field = (int(QuantScheme.PER_CHANNEL_SYM) << 8) | int(DType.INT8)
     layer = LayerDesc(
@@ -287,7 +287,7 @@ def build_conv2d_microbench(
     w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, tn, tk, sk)
 
     w_raw  = w_packed.tobytes()
-    w_blob = w_raw + b"\x00" * (align_up(len(w_raw), LITEXNN_ALIGN_BYTES) - len(w_raw))
+    w_blob = w_raw + b"\x00" * (align_up(len(w_raw), LITENPU_ALIGN_BYTES) - len(w_raw))
 
     eff_b = np.zeros((n_pad,), dtype=np.int32)
     mult  = np.zeros((n_pad,), dtype=np.int32)
@@ -299,7 +299,7 @@ def build_conv2d_microbench(
     rsh[:out_c]   = r_arr
 
     epi_raw  = b"".join(ChannelEpilogue(int(eff_b[c]), int(mult[c]), int(rsh[c])).pack() for c in range(n_pad))
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITEXNN_ALIGN_BYTES) - len(epi_raw))
+    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
 
     needs_im2col = (kh != 1) or (kw != 1) or (stride != 1) or (pad != 0) or (k_logical != k_pad)
     flags        = LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ
@@ -309,11 +309,11 @@ def build_conv2d_microbench(
     in_bytes  = in_h * in_w * in_c
     out_bytes = out_h * out_w * out_c
     in_off    = 0
-    in_alloc  = align_up(max(in_bytes, 0 if needs_im2col else m_pad * k_pad), LITEXNN_ALIGN_BYTES)
+    in_alloc  = align_up(max(in_bytes, 0 if needs_im2col else m_pad * k_pad), LITENPU_ALIGN_BYTES)
     out_off   = in_alloc
-    hw_out_sz = align_up(m_pad * n_pad, LITEXNN_ALIGN_BYTES)
-    scr_off   = align_up(out_off + hw_out_sz, LITEXNN_ALIGN_BYTES) if needs_im2col else 0
-    arena_sz  = align_up((scr_off + m_pad * k_pad) if needs_im2col else (out_off + hw_out_sz), LITEXNN_ALIGN_BYTES)
+    hw_out_sz = align_up(m_pad * n_pad, LITENPU_ALIGN_BYTES)
+    scr_off   = align_up(out_off + hw_out_sz, LITENPU_ALIGN_BYTES) if needs_im2col else 0
+    arena_sz  = align_up((scr_off + m_pad * k_pad) if needs_im2col else (out_off + hw_out_sz), LITENPU_ALIGN_BYTES)
 
     out_dtype_field = (int(QuantScheme.PER_CHANNEL_SYM) << 8) | int(DType.INT8)
     layer = LayerDesc(
@@ -393,7 +393,7 @@ def build_cpu_op_microbench(
     rng      = np.random.default_rng(seed)
     in_bytes = in_h * in_w * channels
     in_off   = 0
-    out_off  = align_up(in_bytes, LITEXNN_ALIGN_BYTES)
+    out_off  = align_up(in_bytes, LITENPU_ALIGN_BYTES)
 
     if op_kind in ("maxpool", "maxpool_req", "avgpool"):
         out_h, out_w = in_h // 2, in_w // 2
@@ -405,7 +405,7 @@ def build_cpu_op_microbench(
         if needs_req:
             m_s, r_s = quantize_multiplier((0.85 if op_kind == "maxpool_req" else 1.0) / float(denom))
             rec      = ChannelEpilogue(int(-denom * in_zp), int(m_s), int(r_s)).pack()
-            epi_blob = rec + b"\x00" * (LITEXNN_ALIGN_BYTES - len(rec))
+            epi_blob = rec + b"\x00" * (LITENPU_ALIGN_BYTES - len(rec))
         else:
             epi_blob = b""
         layer = LayerDesc(
@@ -438,7 +438,7 @@ def build_cpu_op_microbench(
         denom        = in_h * in_w
         m_s, r_s     = quantize_multiplier(0.95 / float(denom))
         rec          = ChannelEpilogue(int(-denom * in_zp), int(m_s), int(r_s)).pack()
-        epi_blob     = rec + b"\x00" * (LITEXNN_ALIGN_BYTES - len(rec))
+        epi_blob     = rec + b"\x00" * (LITENPU_ALIGN_BYTES - len(rec))
         layer = LayerDesc(
             op_type          = int(OpType.GLOBAL_AVGPOOL2D),
             act_type         = int(ActType.NONE),
@@ -471,7 +471,7 @@ def build_cpu_op_microbench(
             ChannelEpilogue(int(-in_zp), int(m_arr[0]), int(r_arr[0])).pack() +
             ChannelEpilogue(int(-in_zp), int(m_arr[1]), int(r_arr[1])).pack()
         )
-        epi_blob = raw_epi + b"\x00" * (LITEXNN_ALIGN_BYTES - len(raw_epi))
+        epi_blob = raw_epi + b"\x00" * (LITENPU_ALIGN_BYTES - len(raw_epi))
         layer = LayerDesc(
             op_type          = int(OpType.ELEMWISE_ADD),
             act_type         = int(ActType.RELU),
@@ -497,7 +497,7 @@ def build_cpu_op_microbench(
     else:
         raise ValueError(f"Unsupported CPU op_kind={op_kind!r}.")
 
-    arena_sz  = align_up(out_off + align_up(out_bytes, LITEXNN_ALIGN_BYTES), LITEXNN_ALIGN_BYTES)
+    arena_sz  = align_up(out_off + align_up(out_bytes, LITENPU_ALIGN_BYTES), LITENPU_ALIGN_BYTES)
     pkg_bytes = assemble_custom_pkg(
         layers        = [layer],
         weights_blob  = b"",
@@ -913,9 +913,9 @@ def _strip_slices_to_dual_input_pkg(
     hdr, layers, w_mv, e_mv = parse_package(compiled_pkg_bytes)
     tail = layers[-keep_tail_layers:]
 
-    in1_off = LITEXNN_ALIGN_BYTES
-    in2_off = align_up(in1_off + max(1, in1_bytes), LITEXNN_ALIGN_BYTES)
-    in_tot  = align_up(in2_off + max(1, in2_bytes), LITEXNN_ALIGN_BYTES)
+    in1_off = LITENPU_ALIGN_BYTES
+    in2_off = align_up(in1_off + max(1, in1_bytes), LITENPU_ALIGN_BYTES)
+    in_tot  = align_up(in2_off + max(1, in2_bytes), LITENPU_ALIGN_BYTES)
     out_off = in_tot
 
     max_hw_out = out_bytes
@@ -946,7 +946,7 @@ def _strip_slices_to_dual_input_pkg(
             out_arena_off = out_off,
         ))
 
-    arena_sz = align_up(out_off + align_up(max_hw_out, LITEXNN_ALIGN_BYTES) + LITEXNN_ALIGN_BYTES, LITEXNN_ALIGN_BYTES)
+    arena_sz = align_up(out_off + align_up(max_hw_out, LITENPU_ALIGN_BYTES) + LITENPU_ALIGN_BYTES, LITENPU_ALIGN_BYTES)
     req_feat = 0
     for d in new_layers:
         if d.flags & int(LayerFlags.HW_ACCELERATED):
@@ -1028,8 +1028,8 @@ def _build_a4_strided_pair(
     hdr, ldescs, w_mv, e_mv = parse_package(comp_a4.pkg_bytes)
     max_k_pad = max(int(d.k_padded) for d in ldescs)
     max_m_pad = max(int(d.m_padded) for d in ldescs)
-    scr_off   = align_up(hdr.arena_bytes + LITEXNN_ALIGN_BYTES, LITEXNN_ALIGN_BYTES)
-    scr_bytes = align_up(max_m_pad * max_k_pad, LITEXNN_ALIGN_BYTES)
+    scr_off   = align_up(hdr.arena_bytes + LITENPU_ALIGN_BYTES, LITENPU_ALIGN_BYTES)
+    scr_bytes = align_up(max_m_pad * max_k_pad, LITENPU_ALIGN_BYTES)
 
     legacy_layers: list[LayerDesc] = []
     for d in ldescs:

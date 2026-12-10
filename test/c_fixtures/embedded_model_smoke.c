@@ -1,7 +1,7 @@
 /*
- * This file is part of LiteXNN.
+ * This file is part of LiteNPU.
  *
- * Copyright (c) 2026 LiteXNN Contributors
+ * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Smoke test for ModelSource.EMBEDDED_C_ARRAY compilation + execution.
@@ -12,25 +12,25 @@
 #endif
 
 #include MODEL_HDR_FILE
-#include "litexnn_runtime.h"
+#include "litenpu_runtime.h"
 
-static uint8_t g_arena[LITEXNN_MODEL_ARENA_BYTES] __attribute__((aligned(64)));
-static int8_t  g_in[LITEXNN_MODEL_INPUT_BYTES];
-static int8_t  g_out[LITEXNN_MODEL_OUTPUT_BYTES];
+static uint8_t g_arena[LITENPU_MODEL_ARENA_BYTES] __attribute__((aligned(64)));
+static int8_t  g_in[LITENPU_MODEL_INPUT_BYTES];
+static int8_t  g_out[LITENPU_MODEL_OUTPUT_BYTES];
 
 int main(void)
 {
-    litexnn_context_t ctx;
-    int rc = litexnn_init(
+    litenpu_context_t ctx;
+    int rc = litenpu_init(
         &ctx,
-        litexnn_model_pkg,
-        LITEXNN_MODEL_PKG_LEN,
+        litenpu_model_pkg,
+        LITENPU_MODEL_PKG_LEN,
         g_arena,
         sizeof(g_arena)
     );
     if (rc != 0) {
         return 1;
     }
-    rc = litexnn_run(&ctx, g_in, g_out);
+    rc = litenpu_run(&ctx, g_in, g_out);
     return (rc == 0) ? 0 : 2;
 }

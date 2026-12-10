@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Command-line interface for the reusable `LiteXNN` parameterized verification harness."""
+"""Command-line interface for the reusable `LiteNPU` parameterized verification harness."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from litexnn.common import HWFeature, HardwareConfig, get_build_dir, load_hw_config_from_dir
+from litenpu.common import HWFeature, HardwareConfig, get_build_dir, load_hw_config_from_dir
 from test.harness.backends import retarget_hw_config
 from test.harness.distributions import CANONICAL_DISTRIBUTIONS
 from test.harness.models import get_model_catalog, select_model_specs
@@ -26,7 +26,7 @@ from test.harness.pipeline import ALL_TIERS, VerificationPipeline
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="LiteXNN reusable multi-scale, multi-distribution, multi-tier 0-ULP verification harness.",
+        description="LiteNPU reusable multi-scale, multi-distribution, multi-tier 0-ULP verification harness.",
     )
     p.add_argument(
         "--list",
@@ -109,13 +109,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rebuild-fw",
         action="store_true",
         default=None,
-        help="Force out-of-tree rebuild of litexnn_scheduler_fw.bin into --work-dir (default: auto-detect stale FW).",
+        help="Force out-of-tree rebuild of litenpu_scheduler_fw.bin into --work-dir (default: auto-detect stale FW).",
     )
     p.add_argument(
         "--no-rebuild-fw",
         dest="rebuild_fw",
         action="store_false",
-        help="Reuse existing litexnn_scheduler_fw.bin from --hw-dir without staleness rebuild.",
+        help="Reuse existing litenpu_scheduler_fw.bin from --hw-dir without staleness rebuild.",
     )
     p.add_argument(
         "--idle-timeout",

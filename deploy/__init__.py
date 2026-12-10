@@ -1,14 +1,14 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Core FPGA hardware build (`build_hw`), deployment bundle (`bundle`), and board transport (`transport`) APIs."""
 
-from litexnn.deploy.build_hw import build_board_hardware
-from litexnn.deploy.bundle import create_deployment_bundle
-from litexnn.deploy.transport import (
+from litenpu.deploy.build_hw import build_board_hardware
+from litenpu.deploy.bundle import create_deployment_bundle
+from litenpu.deploy.transport import (
     DDRMemoryStager,
     LXSLClient,
     encode_lxsl_frame,

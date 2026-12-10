@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """ONNX frontend handlers for decomposed GELU, nonlinear LUTs, Relu/Clip, and elementwise arithmetic."""
@@ -13,15 +13,15 @@ import onnx
 
 from onnx import TensorProto
 
-from litexnn.common import ActType, DType, OpType, QuantScheme, quantize_multiplier
-from litexnn.compiler.ir import LayerIR, TensorIR
-from litexnn.compiler.onnx_frontend.context import OnnxFrontendContext
-from litexnn.compiler.onnx_frontend.ops_transformer import (
+from litenpu.common import ActType, DType, OpType, QuantScheme, quantize_multiplier
+from litenpu.compiler.ir import LayerIR, TensorIR
+from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
+from litenpu.compiler.onnx_frontend.ops_transformer import (
     emit_norm_layer,
     emit_softmax_layer,
     try_match_decomposed_rmsnorm,
 )
-from litexnn.compiler.onnx_frontend.utils import (
+from litenpu.compiler.onnx_frontend.utils import (
     _compute_clamp_bounds_for_dtype,
     _get_attr,
     _make_nonlinear_fn,

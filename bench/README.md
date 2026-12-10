@@ -1,6 +1,6 @@
-# `litexnn.bench` — Cross-Platform Benchmark Framework & Real Model/Dataset Suite
+# `litenpu.bench` — Cross-Platform Benchmark Framework & Real Model/Dataset Suite
 
-`litexnn.bench` is the **100% board-agnostic** performance profiling, bottleneck analysis, and quantized model accuracy evaluation framework for **LiteXNN** (coupled to hardware exclusively via `--hw-dir` / `--bundle` / `csr.csv` / `hw_manifest.json` — zero `targets/` imports).
+`litenpu.bench` is the **100% board-agnostic** performance profiling, bottleneck analysis, and quantized model accuracy evaluation framework for **LiteNPU** (coupled to hardware exclusively via `--hw-dir` / `--bundle` / `csr.csv` / `hw_manifest.json` — zero `targets/` imports).
 
 ---
 
@@ -60,7 +60,7 @@ python3 bench/runners/cli.py \
   --output-dir build/bench_sw_report
 ```
 
-### Real-Silicon Evaluation on Any LiteXNN Board (`emulator` + `c_sw` + `fpga`, SRAM `--load`)
+### Real-Silicon Evaluation on Any LiteNPU Board (`emulator` + `c_sw` + `fpga`, SRAM `--load`)
 ```sh
 python3 bench/runners/cli.py \
   --backends emulator,c_sw,fpga \

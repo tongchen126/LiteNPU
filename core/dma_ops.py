@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Tier-3 peer streaming 2D DMA operator sub-engine (`COPY_2D`, `FILL_CONST`, `RESIZE_NN`, `GATHER_ROWS`)."""
@@ -11,9 +11,9 @@ from migen import *
 from litex.gen import *
 from litex.soc.interconnect import stream
 
-from litexnn.common import DMAOpSubMode, PHYS_ADDR_BITS
-from litexnn.core.buffers import apply_small_sync_ram_style
-from litexnn.core.subengine import (
+from litenpu.common import DMAOpSubMode, PHYS_ADDR_BITS
+from litenpu.core.buffers import apply_small_sync_ram_style
+from litenpu.core.subengine import (
     DMA_CMD_LAYOUT,
     act_issue_dma_cmd,
     make_dma_cmd_layout,

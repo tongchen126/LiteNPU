@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""JSON and GitHub-Flavored Markdown report formatters for `litexnn.bench.runners`."""
+"""JSON and GitHub-Flavored Markdown report formatters for `litenpu.bench.runners`."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def format_benchmark_markdown(report: dict[str, Any]) -> str:
     """Format a unified Accuracy + Performance benchmark report into GitHub-Flavored Markdown."""
     hw = report.get("hw_config", {})
     lines = [
-        "# LiteXNN Cross-Platform Accuracy & Performance Benchmark Report",
+        "# LiteNPU Cross-Platform Accuracy & Performance Benchmark Report",
         "",
         f"- **Hardware Config**: `TM={hw.get('tile_m')} TN={hw.get('tile_n')} TK={hw.get('tile_k')} "
         f"SIMD_K={hw.get('simd_k')} LANES_N={hw.get('lanes_n')} DW={hw.get('dma_bus_width')}b` "

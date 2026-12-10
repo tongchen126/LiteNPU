@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Bus-independent Output-Stationary GEMM/Conv & Modular Sub-Engine Tile Engine (Unit U4)."""
@@ -14,7 +14,7 @@ from litex.gen import *
 from litex.soc.interconnect import stream
 from litex.soc.interconnect.csr import *
 
-from litexnn.common import (
+from litenpu.common import (
     AddrSpaceID,
     DMAOpSubMode,
     DType,
@@ -24,7 +24,7 @@ from litexnn.common import (
     HardwareConfig,
     is_w4_double_k,
 )
-from litexnn.core.csr_defs import (
+from litenpu.core.csr_defs import (
     attach_cmdq_engine_ports,
     attach_engine_csrs,
     build_w1c_irq_logic,
@@ -32,18 +32,18 @@ from litexnn.core.csr_defs import (
     pack_engine_flags_expr,
     pack_engine_quant_expr,
 )
-from litexnn.core.pe import SIMDPEArray
-from litexnn.core.accum import TileAccumulator
-from litexnn.core.epilogue import RequantEpilogue
-from litexnn.core.buffers import (
+from litenpu.core.pe import SIMDPEArray
+from litenpu.core.accum import TileAccumulator
+from litenpu.core.epilogue import RequantEpilogue
+from litenpu.core.buffers import (
     ActivationPingPongBuffer,
     EpilogueParamBuffer,
     LutTableBuffer,
     OutputWordPacker,
     WeightPingPongBuffer,
 )
-from litexnn.core.zp_comp import ZeroPointCompensator
-from litexnn.core.subengine import (
+from litenpu.core.zp_comp import ZeroPointCompensator
+from litenpu.core.subengine import (
     DMA_CMD_LAYOUT,
     DMAStreamMux,
     act_issue_dma_cmd,
@@ -54,13 +54,13 @@ from litexnn.core.subengine import (
     mux_dma_cmd_3to1,
     mux_dma_wr_data_2to1,
 )
-from litexnn.core.pointwise import PointwiseEngine
-from litexnn.core.dma_ops import DMA2DOpEngine
-from litexnn.core.spatial2d import Spatial2DUnit
-from litexnn.core.transpose import TileTransposeUnit
-from litexnn.core.norm_reduce import NormReduceEngine
-from litexnn.core.unpack import WeightUnpacker
-from litexnn.core.cmd_ring import CommandRing
+from litenpu.core.pointwise import PointwiseEngine
+from litenpu.core.dma_ops import DMA2DOpEngine
+from litenpu.core.spatial2d import Spatial2DUnit
+from litenpu.core.transpose import TileTransposeUnit
+from litenpu.core.norm_reduce import NormReduceEngine
+from litenpu.core.unpack import WeightUnpacker
+from litenpu.core.cmd_ring import CommandRing
 
 
 # Tile Engine --------------------------------------------------------------------------------------

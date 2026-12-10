@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Stateful ONNX QDQ/QLinear extraction context & shared weight/bias/quantization helpers (Unit U1)."""
@@ -12,7 +12,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, numpy_helper
 
-from litexnn.common import (
+from litenpu.common import (
     LOWBIT_GROUP_SIZES,
     TRANSPOSE_SUBOP_MAT2D,
     ActType,
@@ -23,8 +23,8 @@ from litexnn.common import (
     compute_w4_per_channel_params,
     quantize_multiplier,
 )
-from litexnn.compiler.ir import GraphIR, LayerIR, TensorIR
-from litexnn.compiler.onnx_frontend.utils import (
+from litenpu.compiler.ir import GraphIR, LayerIR, TensorIR
+from litenpu.compiler.onnx_frontend.utils import (
     _NONLINEAR_OPS,
     _STATIC_CONST_OPS,
     _compute_clamp_bounds_for_dtype,
@@ -1852,7 +1852,7 @@ class OnnxFrontendContext:
                 in_scale_out = float(min(vocab_bounds))
 
         return GraphIR(
-            name              = self.graph.name or "litexnn_model",
+            name              = self.graph.name or "litenpu_model",
             tensors           = self.tensors,
             layers            = self.layers,
             input_name        = self.primary_in_name,

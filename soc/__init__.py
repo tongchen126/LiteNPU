@@ -1,17 +1,20 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN SoC integration helpers (Unit U7: `LiteXNNCore` and `add_litexnn`)."""
+"""LiteNPU SoC integration helpers (Unit U7: `LiteNPUCore` and `add_litenpu`)."""
 
-from litexnn.soc.integration import LiteXNNCore, add_litexnn
-from litexnn.soc.pcie_bridge import MSIPulseRearmAdapter, VRAMDMABridge
+from litenpu.soc.integration import (
+    LiteNPUCore,
+    add_litenpu,
+)
+from litenpu.soc.pcie_bridge import MSIPulseRearmAdapter, VRAMDMABridge
 
 __all__ = [
-    "LiteXNNCore",
+    "LiteNPUCore",
     "MSIPulseRearmAdapter",
     "VRAMDMABridge",
-    "add_litexnn",
+    "add_litenpu",
 ]

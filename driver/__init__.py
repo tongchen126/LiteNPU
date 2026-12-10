@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN unified freestanding C99 driver headers and source path helpers (v4 Step 2)."""
+"""LiteNPU unified freestanding C99 driver headers and source path helpers (v4 Step 2)."""
 
 import os
 

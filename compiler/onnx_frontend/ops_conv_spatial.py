@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """ONNX frontend handlers for Conv, ConvTranspose, Pool, Reshape/Flatten, Concat, Slice, Pad, Resize."""
@@ -9,10 +9,10 @@
 import numpy as np
 import onnx
 
-from litexnn.common import ActType, DType, OpType, QuantScheme
-from litexnn.compiler.ir import LayerIR, TensorIR
-from litexnn.compiler.onnx_frontend.context import OnnxFrontendContext
-from litexnn.compiler.onnx_frontend.utils import (
+from litenpu.common import ActType, DType, OpType, QuantScheme
+from litenpu.compiler.ir import LayerIR, TensorIR
+from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
+from litenpu.compiler.onnx_frontend.utils import (
     _compute_clamp_bounds_for_dtype,
     _dtype_from_np,
     _get_attr,

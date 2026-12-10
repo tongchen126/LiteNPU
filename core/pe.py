@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Parameterizable SIMD INT8xINT8 -> INT32 dot-product PE array for LiteXNN (Unit U4)."""
+"""Parameterizable SIMD INT8xINT8 -> INT32 dot-product PE array for LiteNPU (Unit U4)."""
 
 from migen import *
 

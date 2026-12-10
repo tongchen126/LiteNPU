@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Multi-Level Real Model & Real Dataset Benchmark Zoo (`bench.models.zoo`, Levels 1–3)."""
@@ -18,13 +18,13 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-from litexnn.bench.models.datasets import (
+from litenpu.bench.models.datasets import (
     load_or_build_mnist_dataset,
     load_or_build_sequence_dataset,
     load_or_build_vision16_dataset,
     resolve_cache_dir,
 )
-from litexnn.bench.models.trainers import (
+from litenpu.bench.models.trainers import (
     add_conv_weight_dq_4d,
     add_weight_dq_2d,
     append_qdq,
@@ -40,12 +40,12 @@ from litexnn.bench.models.trainers import (
     sigmoid_fp32,
     softmax_fp32,
 )
-from litexnn.common import HWFeature, HardwareConfig
-from litexnn.compiler.frontend_onnx import (
+from litenpu.common import HWFeature, HardwareConfig
+from litenpu.compiler.frontend_onnx import (
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
 )
-from litexnn.compiler.packer import compile_onnx_to_package, compute_layer_ops
+from litenpu.compiler.packer import compile_onnx_to_package, compute_layer_ops
 
 
 CACHE_SCHEMA_VERSION = "v3_p1_1_r4"
@@ -288,7 +288,7 @@ def _get_or_train_mnist_lenet_weights(cache_dir: Path, mnist_ds: dict[str, Any])
         d = np.load(wt_path)
         return {k: d[k] for k in d.files}
 
-    from litexnn.examples.mnist_int8.train_export import _train_cnn
+    from litenpu.bench.fixtures.mnist.train_export import _train_cnn
     fp_model = _train_cnn(mnist_ds["x_train"], mnist_ds["y_train"], epochs=6, batch_size=64, seed=42)
     init_map = {t.name: numpy_helper.to_array(t) for t in fp_model.graph.initializer}
 
@@ -307,8 +307,8 @@ def _get_or_train_mnist_lenet_weights(cache_dir: Path, mnist_ds: dict[str, Any])
         init_map["conv2_w"], init_map["conv2_b"],
         init_map["bn2_scale"], init_map["bn2_bias"], init_map["bn2_mean"], init_map["bn2_var"],
     )
-    # Note: ONNX `Flatten` after NCHW `[1, 16, 7, 7]` vs NHWC in LiteXNN:
-    # `LiteXNN`'s ONNX frontend permutes `Gemm` / `MatMul` weights after `Flatten` automatically when
+    # Note: ONNX `Flatten` after NCHW `[1, 16, 7, 7]` vs NHWC in LiteNPU:
+    # `LiteNPU`'s ONNX frontend permutes `Gemm` / `MatMul` weights after `Flatten` automatically when
     # the preceding tensor is 4D NCHW! Keep standard NCHW `[784, 32]` weight order for ONNX!
     fc1_w = np.ascontiguousarray(init_map["fc1_w"].T, dtype=np.float32)
     fc1_b = init_map["fc1_b"].astype(np.float32)

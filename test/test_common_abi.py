@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 import os
@@ -12,11 +12,11 @@ import subprocess
 
 import numpy as np
 
-from litexnn.common import (
-    LITEXNN_ABI_VERSION,
-    LITEXNN_JOB_ABI_VERSION,
-    LITEXNN_JOB_MAGIC,
-    LITEXNN_PKG_MAGIC,
+from litenpu.common import (
+    LITENPU_ABI_VERSION,
+    LITENPU_JOB_ABI_VERSION,
+    LITENPU_JOB_MAGIC,
+    LITENPU_PKG_MAGIC,
     ActType,
     DType,
     HardwareConfig,
@@ -94,8 +94,8 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual(len(hdr_bytes), 64)
         self.assertEqual(hdr.layers_offset, 64)
         unpacked = PackageHeader.unpack(hdr_bytes)
-        self.assertEqual(unpacked.magic, LITEXNN_PKG_MAGIC)
-        self.assertEqual(unpacked.abi_version, LITEXNN_ABI_VERSION)
+        self.assertEqual(unpacked.magic, LITENPU_PKG_MAGIC)
+        self.assertEqual(unpacked.abi_version, LITENPU_ABI_VERSION)
         self.assertEqual(unpacked, hdr)
 
     def test_job_table_and_desc_binary_roundtrip(self):
@@ -136,8 +136,8 @@ class TestCommonABI(unittest.TestCase):
         raw_hdr = thdr.pack()
         self.assertEqual(len(raw_hdr), 64)
         unpacked_hdr = JobTableHeader.unpack(raw_hdr)
-        self.assertEqual(unpacked_hdr.magic, LITEXNN_JOB_MAGIC)
-        self.assertEqual(unpacked_hdr.abi_version, LITEXNN_JOB_ABI_VERSION)
+        self.assertEqual(unpacked_hdr.magic, LITENPU_JOB_MAGIC)
+        self.assertEqual(unpacked_hdr.abi_version, LITENPU_JOB_ABI_VERSION)
         self.assertEqual(unpacked_hdr, thdr)
 
         tbl_blob = pack_job_table(thdr, [j0], capacity=8)
@@ -185,7 +185,7 @@ class TestCommonABI(unittest.TestCase):
         y_fp = x_fp @ w_fp.T + b_fp
         y_ref = np.clip(np.rint(y_fp / s_y) + zp_y, -128, 127).astype(np.int8)
 
-        # LiteXNN pure-integer hardware math (with zero-point folded into effective_bias_i32)
+        # LiteNPU pure-integer hardware math (with zero-point folded into effective_bias_i32)
         acc_i32 = x_i8.astype(np.int32) @ w_i8.astype(np.int32).T
         eff_bias = b_i32 - zp_x * w_i8.astype(np.int32).sum(axis=1)
         mult_i32, rshift_u8 = quantize_multiplier((s_x * s_w) / s_y)
@@ -196,7 +196,7 @@ class TestCommonABI(unittest.TestCase):
 
     def test_hw_tile_desc_dataclass_replace_and_desc_meta_compat(self):
         from dataclasses import fields, is_dataclass, replace
-        from litexnn.common import HWTileDesc, pack_addr_space_cfg
+        from litenpu.common import HWTileDesc, pack_addr_space_cfg
 
         self.assertTrue(is_dataclass(HWTileDesc))
         self.assertEqual(len(fields(HWTileDesc)), 16)

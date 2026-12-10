@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Board-Agnostic Standalone Zynq-7000 / Zynq UltraScale+ Verilog AXI IP Exporter (`zynq_litexnn_axi`).
+# Board-Agnostic Standalone Zynq-7000 / Zynq UltraScale+ Verilog AXI IP Exporter (`zynq_litenpu_axi`).
 #
-# Exports a vendor-XDC-free standalone Verilog IP (`zynq_litexnn_axi.v`) plus `csr.csv` and
+# Exports a vendor-XDC-free standalone Verilog IP (`zynq_litenpu_axi.v`) plus `csr.csv` and
 # `soc.json` ready for Vivado Block Design `Add Module` or RTL integration:
 #   - `clk` / `rst`     : Single synchronous clock & active-high synchronous reset (`cd_sys`).
 #   - `s_axi_ctrl_*`    : 32-bit byte-addressed AXI4-Lite Slave bridged via `AXILite2CSR` to
-#                         32-bit atomic `LiteXNNCore` CSRs (`0x00..0xD8` at `CSR_LITEXNN_BASE`).
+#                         32-bit atomic `LiteNPUCore` CSRs (`0x00..0xD8` at `CSR_LITENPU_BASE`).
 #   - `m_axi_dma_*`     : 48-bit (configurable) AXI4 Master (`128`/`64`/`32`-bit) driven by
 #                         `TensorDMAAXI` (256-beat & 4 KiB boundary burst splitting + BVALID drain).
 #   - `irq`             : Active-high level interrupt (`(irq_status & irq_enable) != 0`) for Zynq
@@ -29,13 +29,13 @@ import os
 import shutil
 import sys
 
-_LITEXNN_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-if importlib.util.find_spec("litexnn") is None:
+_LITENPU_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", os.path.join(_LITEXNN_ROOT, "__init__.py"), submodule_search_locations=[_LITEXNN_ROOT]
+        "litenpu", os.path.join(_LITENPU_ROOT, "__init__.py"), submodule_search_locations=[_LITENPU_ROOT]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
 from migen import *
@@ -48,7 +48,7 @@ from litex.soc.integration.builder import Builder
 from litex.soc.integration.soc import SoCCore
 from litex.soc.interconnect.axi import AXILiteInterface
 
-from litexnn.soc import add_litexnn
+from litenpu.soc import add_litenpu
 
 # Standalone Generic Platform & Pure-Verilog Exporter Toolchain ------------------------------------
 
@@ -83,7 +83,7 @@ class ZynqAXIPlatform(GenericPlatform):
 
     def __init__(self, toolchain="verilog"):
         del toolchain
-        GenericPlatform.__init__(self, device="", io=_io, connectors=[], name="zynq_litexnn_axi")
+        GenericPlatform.__init__(self, device="", io=_io, connectors=[], name="zynq_litenpu_axi")
         self.toolchain = _VerilogExportToolchain()
 
     def build(self, fragment, **kwargs):
@@ -106,11 +106,11 @@ class _CRG(LiteXModule):
         ]
 
 
-# ZynqLiteXNNAXISoC --------------------------------------------------------------------------------
+# ZynqLiteNPUAXISoC --------------------------------------------------------------------------------
 
-class ZynqLiteXNNAXISoC(SoCCore):
+class ZynqLiteNPUAXISoC(SoCCore):
     csr_map = {
-        "litexnn" : 0,
+        "litenpu" : 0,
         "ctrl"    : 1,
     }
     mem_map = {
@@ -176,7 +176,7 @@ class ZynqLiteXNNAXISoC(SoCCore):
         kwargs["with_timer"]               = False
         kwargs.setdefault(
             "ident",
-            f"LiteXNN Zynq AXI IP ({'PL-DDR' if int(mem_is_device_local) else 'PS-DDR'} "
+            f"LiteNPU Zynq AXI IP ({'PL-DDR' if int(mem_is_device_local) else 'PS-DDR'} "
             f"AXI{int(dma_bus_width)}b/{int(phys_addr_width)}b)",
         )
 
@@ -203,10 +203,10 @@ class ZynqLiteXNNAXISoC(SoCCore):
         ]
         self.bus.add_master(name="s_axi_ctrl", master=s_axi_bus)
 
-        # LiteXNN Hardware Tile Engine + 48-bit `TensorDMAAXI` + On-Chip Scratchpad ----------------
-        add_litexnn(
+        # LiteNPU Hardware Tile Engine + 48-bit `TensorDMAAXI` + On-Chip Scratchpad ----------------
+        add_litenpu(
             self,
-            name                = "litexnn",
+            name                = "litenpu",
             mode                = "axi",
             features            = features,
             tile_m              = tile_m,
@@ -226,11 +226,11 @@ class ZynqLiteXNNAXISoC(SoCCore):
         )
 
         # `m_axi_dma_*` (48-bit AXI4 Master) & `irq` (Active-High Level Interrupt) -----------------
-        m_axi_dma = self.litexnn.m_axi
+        m_axi_dma = self.litenpu.m_axi
         self.platform.add_extension(m_axi_dma.get_ios("m_axi_dma"))
         self.comb += [
             m_axi_dma.connect_to_pads(self.platform.request("m_axi_dma"), mode="master"),
-            self.platform.request("irq").eq(self.litexnn.irq),
+            self.platform.request("irq").eq(self.litenpu.irq),
         ]
 
 
@@ -238,20 +238,20 @@ class ZynqLiteXNNAXISoC(SoCCore):
 
 def main():
     from litex.build.parser import LiteXArgumentParser
-    parser = LiteXArgumentParser(platform=ZynqAXIPlatform, description="LiteXNN Standalone Zynq/ZynqMP AXI4 Verilog IP Exporter.")
+    parser = LiteXArgumentParser(platform=ZynqAXIPlatform, description="LiteNPU Standalone Zynq/ZynqMP AXI4 Verilog IP Exporter.")
     parser.add_target_argument("--sys-clk-freq",        default=100e6, type=float,                                 help="System/AXI clock frequency in Hz.")
     parser.add_target_argument("--mem-is-device-local", default=0, type=int, choices=[0, 1],                       help="0=Mode 2 Shared PS DDR (S_AXI_HP), 1=Mode 1 Dedicated PL DDR (MIG).")
     parser.add_target_argument("--vram-bytes",          default="0", type=str,                                     help="Optional physical DDR capacity in bytes (0=unbounded 48-bit space).")
     parser.add_target_argument("--dma-bus-width",       default=128, type=int, choices=[32, 64, 128],              help="AXI4 Master m_axi_dma data width in bits.")
     parser.add_target_argument("--phys-addr-width",     default=48, type=int,                                      help="AXI4 Master m_axi_dma byte address width in bits.")
-    parser.add_target_argument("--features",            default="FULL", type=str,                                  help="LiteXNN HWFeature expression (e.g. FULL, CNN, VIT, CORE_BASE).")
+    parser.add_target_argument("--features",            default="FULL", type=str,                                  help="LiteNPU HWFeature expression (e.g. FULL, CNN, VIT, CORE_BASE).")
     parser.add_target_argument("--tile-m",              default=16, type=int,                                      help="TileEngine output-stationary M tile height.")
     parser.add_target_argument("--tile-n",              default=16, type=int,                                      help="TileEngine output-stationary N tile width.")
     parser.add_target_argument("--tile-k",              default=16, type=int,                                      help="TileEngine reduction K sub-tile depth.")
     parser.add_target_argument("--simd-k",              default=8, type=int,                                       help="SIMD INT8 dot-product width per PE lane.")
     parser.add_target_argument("--lanes-n",             default=8, type=int,                                       help="Number of parallel output-channel PE lanes.")
     parser.add_target_argument("--dma-fifo-depth",      default=32, type=int,                                      help="TensorDMAAXI read/write stream FIFO depth.")
-    parser.add_target_argument("--onchip-arena-kb",     default=64, type=int,                                      help="LiteXNN on-chip Block-RAM activation scratchpad in KiB.")
+    parser.add_target_argument("--onchip-arena-kb",     default=64, type=int,                                      help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
     parser.add_target_argument("--w4-dsp-lanes",        default="auto", type=str,                                  help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
     parser.add_target_argument("--small-ram-style",     default="auto", choices=["auto", "block", "distributed"],  help="Synthesis ram_style for small <=2-port synchronous RAMs.")
     parser.add_target_argument("--compile-gateware",    action="store_true",                                       help="Run toolchain gateware synthesis after Verilog IP export.")
@@ -261,7 +261,7 @@ def main():
     )
     args = parser.parse_args()
 
-    soc = ZynqLiteXNNAXISoC(
+    soc = ZynqLiteNPUAXISoC(
         toolchain           = args.toolchain,
         sys_clk_freq        = args.sys_clk_freq,
         mem_is_device_local = args.mem_is_device_local,
@@ -289,7 +289,7 @@ def main():
     )
     builder = Builder(soc, **builder_kwargs)
     if args.build:
-        builder.build(build_name="zynq_litexnn_axi", **parser.toolchain_argdict)
+        builder.build(build_name="zynq_litenpu_axi", **parser.toolchain_argdict)
         soc_json_path = os.path.join(builder.output_dir, "soc.json")
         if (
             builder.csr_json

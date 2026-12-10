@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Host PCIe x86/ARM64 Linux FPGA accelerator build script (`--target <path/to/target.py>`).
@@ -18,13 +18,13 @@ if [[ -f "${REPO_ROOT}/env.sh" ]]; then
 fi
 
 TARGET_PY=""
-DEFAULT_OUT_DIR="${LITEXNN_BUILD_DIR:-build}/demo_pcie_linux"
+DEFAULT_OUT_DIR="${LITENPU_BUILD_DIR:-build}/demo_pcie_linux"
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") --target <PATH> [--output-dir <DIR>] [EXTRA_TARGET_ARGS...]
 
-Build a LiteXNN PCIe Linux FPGA accelerator target, exporting csr.csv and soc.json.
+Build a LiteNPU PCIe Linux FPGA accelerator target, exporting csr.csv and soc.json.
 
 Options:
   --target <PATH>      LiteX PCIe target Python script (required)
@@ -105,7 +105,7 @@ if [[ ! -f "${TARGET_PY}" ]]; then
 fi
 
 if [[ "${WANT_GATEWARE}" -eq 1 ]] && ! command -v vivado >/dev/null 2>&1; then
-    declare -F litexnn_source_vivado >/dev/null && litexnn_source_vivado
+    declare -F litenpu_source_vivado >/dev/null && litenpu_source_vivado
 fi
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"

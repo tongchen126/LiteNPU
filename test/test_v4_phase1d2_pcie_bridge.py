@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteXNN v4 Phase 1D-2 64-Bit `VRAMDMABridge`, `MSIPulseRearmAdapter` (`xsim`) & PCIe Target Verification."""
+"""LiteNPU v4 Phase 1D-2 64-Bit `VRAMDMABridge`, `MSIPulseRearmAdapter` (`xsim`) & PCIe Target Verification."""
 
 from __future__ import annotations
 
@@ -23,12 +23,12 @@ from litex.soc.integration.soc_core import SoCCore
 from litex.soc.interconnect import wishbone
 from litedram.common import LiteDRAMNativePort
 
-from litexnn.common import get_build_dir, get_tool_env, get_vivado_bin
-from litexnn.soc.pcie_bridge import MSIPulseRearmAdapter, VRAMDMABridge
+from litenpu.common import get_build_dir, get_tool_env, get_vivado_bin
+from litenpu.soc.pcie_bridge import MSIPulseRearmAdapter, VRAMDMABridge
 from test.harness import is_vivado_xsim_available
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_TARGET_PY = _REPO_ROOT / "targets" / "xc7k70t_litexnn_pcie.py"
+_TARGET_PY = _REPO_ROOT / "targets" / "xc7k70t_litenpu_pcie.py"
 _RELOAD_SH = _REPO_ROOT / "deploy" / "pcie_reload.sh"
 _WORK_DIR  = get_build_dir("m9_pcie_bridge_test")
 
@@ -490,8 +490,8 @@ class TestV4Phase1D2PCIeBridge(unittest.TestCase):
             self.assertIn(req_reg, regs)
         self.assertIn("pcie_msi", regions)
         self.assertTrue(any(k.startswith("pcie_msi_") for k in regs))
-        self.assertEqual(int(consts["litexnn_dma_phys_offset_lo"], 0), 0)
-        self.assertEqual(int(consts["litexnn_mem_is_device_local"], 0), 1)
+        self.assertEqual(int(consts["litenpu_dma_phys_offset_lo"], 0), 0)
+        self.assertEqual(int(consts["litenpu_mem_is_device_local"], 0), 1)
 
         dry = subprocess.run(["bash", str(_RELOAD_SH), "--dry-run"], capture_output=True, text=True)
         self.assertEqual(dry.returncode, 0, dry.stderr)

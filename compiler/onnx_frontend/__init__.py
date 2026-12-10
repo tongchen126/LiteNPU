@@ -1,18 +1,18 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Modular ONNX QDQ/QLinear frontend subpackage (`litexnn.compiler.onnx_frontend`)."""
+"""Modular ONNX QDQ/QLinear frontend subpackage (`litenpu.compiler.onnx_frontend`)."""
 
-from litexnn.compiler.onnx_frontend.context import OnnxFrontendContext
-from litexnn.compiler.onnx_frontend.evaluator import (
+from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
+from litenpu.compiler.onnx_frontend.evaluator import (
     _eval_linear_hw_exact,
     _im2col_nhwc_ref,
     evaluate_graph_ir,
 )
-from litexnn.compiler.onnx_frontend.ops_conv_spatial import (
+from litenpu.compiler.onnx_frontend.ops_conv_spatial import (
     handle_concat_node,
     handle_conv_node,
     handle_conv_transpose_node,
@@ -23,11 +23,11 @@ from litexnn.compiler.onnx_frontend.ops_conv_spatial import (
     handle_slice_or_gather_node,
     handle_split_node,
 )
-from litexnn.compiler.onnx_frontend.ops_gemm_lowbit import (
+from litenpu.compiler.onnx_frontend.ops_gemm_lowbit import (
     handle_gemm_or_matmul_node,
     handle_matmul_nbits_node,
 )
-from litexnn.compiler.onnx_frontend.ops_pointwise import (
+from litenpu.compiler.onnx_frontend.ops_pointwise import (
     emit_matched_gelu_subgraph,
     handle_elemwise_arith_node,
     handle_identity_or_dropout_node,
@@ -35,7 +35,7 @@ from litexnn.compiler.onnx_frontend.ops_pointwise import (
     handle_standalone_quantize_node,
     scan_decomposed_gelu_subgraphs,
 )
-from litexnn.compiler.onnx_frontend.ops_transformer import (
+from litenpu.compiler.onnx_frontend.ops_transformer import (
     emit_norm_layer,
     emit_softmax_layer,
     handle_argmax_node,
@@ -47,7 +47,7 @@ from litexnn.compiler.onnx_frontend.ops_transformer import (
     try_match_decomposed_layernorm,
     try_match_decomposed_rmsnorm,
 )
-from litexnn.compiler.onnx_frontend.utils import (
+from litenpu.compiler.onnx_frontend.utils import (
     _NONLINEAR_OPS,
     _STATIC_CONST_OPS,
     _compute_clamp_bounds_for_dtype,

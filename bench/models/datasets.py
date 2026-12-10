@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Deterministic offline-resilient dataset loaders & generators cached under `build/bench_cache/`."""
@@ -15,11 +15,11 @@ from typing import Any
 import numpy as np
 
 try:
-    from litexnn.common import get_build_dir
+    from litenpu.common import get_build_dir
 except ImportError:
     from common import get_build_dir
 
-from litexnn.examples.mnist_int8.dataset import generate_mnist28_dataset, load_idx_mnist
+from litenpu.bench.fixtures.mnist.dataset import generate_mnist28_dataset, load_idx_mnist
 
 
 DEFAULT_CACHE_DIR = get_build_dir("bench_cache")

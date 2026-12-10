@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Mode 3b CPU-less Pure-Hardware Wishbone Master Doorbell Reference Demo.
 
-Demonstrates driving `LiteXNNCore` (`mode="wishbone"`, `with_irq=True`) inside a
+Demonstrates driving `LiteNPUCore` (`mode="wishbone"`, `with_irq=True`) inside a
 CPU-less (`cpu_type=None`) LiteX `SoCCore` purely from a Migen hardware Wishbone
 Master FSM (`WishboneDoorbellController`) with zero soft-core CPU or C runtime:
 
@@ -39,9 +39,9 @@ from litex.build.generic_platform import GenericPlatform
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.interconnect import wishbone
 
-from litexnn.common import (
+from litenpu.common import (
     IRQ_FENCE_DONE,
-    LITEXNN_ALIGN_BYTES,
+    LITENPU_ALIGN_BYTES,
     ActType,
     AddrSpaceID,
     ChannelEpilogue,
@@ -56,13 +56,13 @@ from litexnn.common import (
     pack_addr_space_cfg,
     quantize_multiplier,
 )
-from litexnn.compiler.emulator import GoldenTileEmulator
-from litexnn.compiler.lowering import pack_weights_nhwc_to_tiles
-from litexnn.soc import add_litexnn
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
+from litenpu.soc import add_litenpu
 from test.harness import pack_flags_word, pack_quant_word
 from test.test_runtime_u6 import _assemble_pkg
 
-# LiteXNN CSR Byte Offsets (32-bit CSR data width) -------------------------------------------------
+# LiteNPU CSR Byte Offsets (32-bit CSR data width) -------------------------------------------------
 
 CSR_IRQ_STATUS_OFF         = 0xA4  # W1C interrupt status (`IRQ_FENCE_DONE` = bit 1)
 CSR_IRQ_ENABLE_OFF         = 0xA8  # Interrupt enable mask
@@ -108,9 +108,9 @@ def build_8x8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303) -> MicroTileWo
         ChannelEpilogue(int(eff_b[i]), int(mult_arr[i]), int(rsh_arr[i])).pack()
         for i in range(n)
     )
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITEXNN_ALIGN_BYTES) - len(epi_raw))
+    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
 
-    out_off = align_up(m * k, LITEXNN_ALIGN_BYTES)
+    out_off = align_up(m * k, LITENPU_ALIGN_BYTES)
     layer = LayerDesc(
         op_type=int(OpType.GEMM),
         act_type=int(ActType.RELU),
@@ -127,7 +127,7 @@ def build_8x8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303) -> MicroTileWo
         layers=[layer],
         weights_blob=w_blob,
         epilogue_blob=epi_blob,
-        arena_bytes=align_up(out_off + m * n, LITEXNN_ALIGN_BYTES),
+        arena_bytes=align_up(out_off + m * n, LITENPU_ALIGN_BYTES),
         input_offset=0,
         input_bytes=m * k,
         output_offset=out_off,
@@ -253,9 +253,9 @@ class WishboneDoorbellController(Module):
 # CPU-less Mode 3b Reference SoC -------------------------------------------------------------------
 
 class CPULessWishboneDoorbellSoC(SoCCore):
-    """CPU-less (`cpu_type=None`, `csr_data_width=32`) SoC with `LiteXNNCore` & HW Master FSM."""
+    """CPU-less (`cpu_type=None`, `csr_data_width=32`) SoC with `LiteNPUCore` & HW Master FSM."""
 
-    csr_map = {"litexnn": 0, "ctrl": 1}
+    csr_map = {"litenpu": 0, "ctrl": 1}
 
     def __init__(self, seed: int = 303) -> None:
         self.cd_sys = ClockDomain()
@@ -269,7 +269,7 @@ class CPULessWishboneDoorbellSoC(SoCCore):
             with_uart                = False,
             with_timer               = False,
         )
-        add_litexnn(
+        add_litenpu(
             self,
             mode            = "wishbone",
             tile_m          = 8,
@@ -288,14 +288,14 @@ class CPULessWishboneDoorbellSoC(SoCCore):
         )
         self.bus.add_master(name="hw_doorbell_fsm", master=self.host_wb)
 
-        self.workload = build_8x8x8_gemm_golden(self.litexnn.cfg, seed=seed)
+        self.workload = build_8x8x8_gemm_golden(self.litenpu.cfg, seed=seed)
         self.ram_base = int(self.mem_map["main_ram"])
         self.csr_base = int(self.mem_map["csr"])
         wr_table = self._build_init_and_doorbell_table(self.workload)
 
         self.submodules.hw_master = WishboneDoorbellController(
             wb          = self.host_wb,
-            irq         = self.litexnn.irq,
+            irq         = self.litenpu.irq,
             wr_table    = wr_table,
             csr_base    = self.csr_base,
             out_phys    = self.ram_base + OUT_SRAM_OFF,
@@ -364,7 +364,7 @@ def export_reference_verilog(out_dir: Path, seed: int = 303) -> tuple[Path, Path
         os.chdir(out_dir)
 
         wb = wishbone.Interface(data_width=32, address_width=30, addressing="word")
-        irq = Signal(name="litexnn_irq")
+        irq = Signal(name="litenpu_irq")
         sample_table = [
             ((0xF000_0000 + CSR_IRQ_ENABLE_OFF) >> 2, int(IRQ_FENCE_DONE)),
             ((0xF000_0000 + CSR_CMDQ_RING_BASE_LO_OFF) >> 2, 0x4000_0000),
@@ -398,7 +398,7 @@ def export_reference_verilog(out_dir: Path, seed: int = 303) -> tuple[Path, Path
                 soc.hw_master.done,
                 soc.hw_master.obs_seq,
                 soc.hw_master.irq_after_clear,
-                soc.litexnn.irq,
+                soc.litenpu.irq,
             },
             name="cpuless_wishbone_doorbell_soc",
         ).write(soc_v.name)

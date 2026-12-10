@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Canonical Migen RTL + AXI-Stream backpressure tests for Pointwise, DMA2D, Spatial2D, Transformer & LowBit units."""
@@ -14,7 +14,7 @@ import unittest
 import numpy as np
 from migen import Module, Signal, run_simulation
 
-from litexnn.common import (
+from litenpu.common import (
     ChannelEpilogue,
     DMAOpSubMode,
     DType,
@@ -26,15 +26,15 @@ from litexnn.common import (
     pack_norm_epilogue_records,
     quantize_multiplier,
 )
-from litexnn.compiler import (
+from litenpu.compiler import (
     GoldenTileEmulator,
     compile_onnx_to_package,
     export_golden_tile_vectors,
     quantize_input_sequence,
 )
-from litexnn.core import DMA2DOpEngine, DMAStreamMux
+from litenpu.core import DMA2DOpEngine, DMAStreamMux
 from test.harness import (
-    LITEXNN_OK,
+    LITENPU_OK,
     AlignedBuffer,
     CTileDesc,
     EngineDMAHarness,
@@ -209,7 +209,7 @@ class TestCoreSubenginesRTL(unittest.TestCase):
         out_rtl, _, _ = self.migen.run_jobs_direct(cfg, mem_rtl, [j[3] for j in pw_jobs], seed=0x1234, stall_prob=0.25)
         for lbl, off, length, _jb, sw_kw in pw_jobs:
             rc, _, _ = self.c_sw.run_tile(CTileDesc(**sw_kw), cfg=cfg)
-            self.assertEqual(rc, LITEXNN_OK, lbl)
+            self.assertEqual(rc, LITENPU_OK, lbl)
             self.assertEqual(bytes(out_rtl[off : off + length]), mem_sw.read_bytes(length, off), lbl)
 
     def test_03_transformer_transpose_bmm_and_norm_reduce_migen_rtl(self):
@@ -301,7 +301,7 @@ class TestCoreSubenginesRTL(unittest.TestCase):
         out_rtl, _, _ = self.migen.run_jobs_direct(cfg, mem_rtl, [s[3] for s in specs], seed=0x55AA, stall_prob=0.20)
         for lbl, off, length, _jb, sw_kw in specs:
             rc, _, _ = self.c_sw.run_tile(CTileDesc(**sw_kw), cfg=cfg)
-            self.assertEqual(rc, LITEXNN_OK, lbl)
+            self.assertEqual(rc, LITENPU_OK, lbl)
             self.assertEqual(bytes(out_rtl[off : off + length]), mem_sw.read_bytes(length, off), f"RTL != C SW HAL on {lbl}")
 
     def test_04_lowbit_weight_unpacker_2x_throughput_and_50pct_footprint_migen_rtl(self):

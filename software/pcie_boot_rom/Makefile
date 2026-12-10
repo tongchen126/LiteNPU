@@ -1,16 +1,16 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
 # Freestanding RISC-V Onboard DDR2 Calibration & CommandRing v2 0-ULP Self-Test Boot ROM
-# for `targets/xc7k70t_litexnn_pcie.py`.
+# for `targets/xc7k70t_litenpu_pcie.py`.
 #
 
 ROM_DIR     := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 OUT_DIR     ?= .
-LITEXNN_INC ?= $(abspath $(ROM_DIR)/../include)
+LITENPU_INC ?= $(abspath $(ROM_DIR)/../include)
 
 ifeq ($(strip $(BUILD_DIR)),)
 $(error BUILD_DIR must point to a LiteX SoC build directory containing software/include/generated/variables.mak)
@@ -20,7 +20,7 @@ include $(BUILD_DIR)/software/include/generated/variables.mak
 include $(SOC_DIRECTORY)/software/common.mak
 
 INCLUDES := $(patsubst -I%,-isystem %,$(INCLUDES))
-CFLAGS += -std=gnu11 -I$(LITEXNN_INC) -I$(ROM_DIR) -Os -Wall -Wextra -Werror $(EXTRA_CFLAGS)
+CFLAGS += -std=gnu11 -I$(LITENPU_INC) -I$(ROM_DIR) -Os -Wall -Wextra -Werror $(EXTRA_CFLAGS)
 
 OBJ_NAMES = \
 	crt0.o \

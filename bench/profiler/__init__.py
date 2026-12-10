@@ -1,23 +1,23 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Modular `[SCHED]` log parser, cycle decomposition & Roofline analyzer subpackage (`litexnn.bench.profiler`)."""
+"""Modular `[SCHED]` log parser, cycle decomposition & Roofline analyzer subpackage (`litenpu.bench.profiler`)."""
 
-from litexnn.bench.profiler.log_parser import (
+from litenpu.bench.profiler.log_parser import (
     decompose_job_cycle_shares,
     parse_detailed_profile_log,
 )
-from litexnn.bench.profiler.roofline import (
+from litenpu.bench.profiler.roofline import (
     classify_post_opt_roofline,
     compute_analytical_roofline,
     compute_ddr_bandwidth_metrics,
     fit_linear_ktile_model,
     theoretical_tile_fsm_breakdown,
 )
-from litexnn.deploy.transport import (
+from litenpu.deploy.transport import (
     convert_xadc_raw_sample,
     read_xadc_telemetry,
 )

@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Unit U4 Verification Suite: SIMDPEArray, TileAccumulator, RequantEpilogue, TileEngine & Vivado xsim."""
@@ -17,7 +17,7 @@ import numpy as np
 from migen import *
 from migen.fhdl import verilog
 
-from litexnn.common import (
+from litenpu.common import (
     ChannelEpilogue,
     DType,
     HWFeature,
@@ -29,7 +29,7 @@ from litexnn.common import (
     quantize_multiplier,
     requantize_int32,
 )
-from litexnn.core import (
+from litenpu.core import (
     RequantEpilogue,
     SIMDPEArray,
     TileEngine,
@@ -910,10 +910,10 @@ class TestCoreU4(unittest.TestCase):
         base_tmp.mkdir(parents=True, exist_ok=True)
         tmp_dir = tempfile.mkdtemp(prefix="xsim_u4_", dir=str(base_tmp))
         try:
-            eng_v_path = os.path.join(tmp_dir, "litexnn_tile_engine_check.v")
+            eng_v_path = os.path.join(tmp_dir, "litenpu_tile_engine_check.v")
             dut_v_path = os.path.join(tmp_dir, "requant_epilogue.v")
             tb_v_path  = os.path.join(tmp_dir, "tb_requant_epilogue.sv")
-            verilog.convert(eng, name="litexnn_tile_engine_check").write(eng_v_path)
+            verilog.convert(eng, name="litenpu_tile_engine_check").write(eng_v_path)
             verilog.convert(dut, ios=ios, name="requant_epilogue").write(dut_v_path)
 
             # Inspect exact port names emitted by Migen `verilog.convert`.

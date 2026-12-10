@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Pure-NumPy fast trainers, activation calibrators & QDQ / W4A8 / MatMulNBits ONNX builders (`bench.models`)."""
@@ -13,7 +13,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-from litexnn.common import pack_int4_nibbles
+from litenpu.common import pack_int4_nibbles
 
 
 # Quantization & Calibration Helpers ---------------------------------------------------------------

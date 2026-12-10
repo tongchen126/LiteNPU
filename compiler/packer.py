@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Binary `litexnn_pkg.bin` serializer, C header exporter, and end-to-end compile helper (Unit U2)."""
+"""Binary `litenpu_pkg.bin` serializer, C header exporter, and end-to-end compile helper (Unit U2)."""
 
 import json
 import os
@@ -12,10 +12,10 @@ from dataclasses import dataclass
 
 import onnx
 
-from litexnn.common import (
-    LITEXNN_ABI_VERSION,
-    LITEXNN_ALIGN_BYTES,
-    LITEXNN_PKG_MAGIC,
+from litenpu.common import (
+    LITENPU_ABI_VERSION,
+    LITENPU_ALIGN_BYTES,
+    LITENPU_PKG_MAGIC,
     DType,
     HWFeature,
     HardwareConfig,
@@ -26,9 +26,9 @@ from litexnn.common import (
     align_up,
     compute_crc32,
 )
-from litexnn.compiler.frontend_onnx import extract_onnx_qdq_graph
-from litexnn.compiler.ir import GraphIR
-from litexnn.compiler.lowering import LoweredProgram, lower_graph_ir
+from litenpu.compiler.frontend_onnx import extract_onnx_qdq_graph
+from litenpu.compiler.ir import GraphIR
+from litenpu.compiler.lowering import LoweredProgram, lower_graph_ir
 
 # Binary Package Serialization & Unpacking ---------------------------------------------------------
 
@@ -45,7 +45,7 @@ class CompiledPackage:
 
 
 def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
-    """Serialize `LoweredProgram` into a 64B-aligned `litexnn_pkg.bin` byte image + `PackageHeader`."""
+    """Serialize `LoweredProgram` into a 64B-aligned `litenpu_pkg.bin` byte image + `PackageHeader`."""
     hw = lowered.hw_config
     if max(hw.tile_m, hw.tile_n, hw.tile_k, hw.simd_k) > 127:
         raise ValueError(
@@ -57,16 +57,16 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
     assert len(layers_bytes) == num_layers * LayerDesc.SIZE_BYTES
 
     layers_end = PackageHeader.SIZE_BYTES + len(layers_bytes)
-    weights_offset = align_up(layers_end, LITEXNN_ALIGN_BYTES)
+    weights_offset = align_up(layers_end, LITENPU_ALIGN_BYTES)
     pad_after_layers = b"\x00" * (weights_offset - layers_end)
 
     weights_bytes = len(lowered.weights_blob)
-    epilogue_offset = align_up(weights_offset + weights_bytes, LITEXNN_ALIGN_BYTES)
+    epilogue_offset = align_up(weights_offset + weights_bytes, LITENPU_ALIGN_BYTES)
     pad_after_weights = b"\x00" * (epilogue_offset - (weights_offset + weights_bytes))
 
     epilogue_bytes = len(lowered.epilogue_blob)
     total_unaligned = epilogue_offset + epilogue_bytes
-    total_aligned = align_up(total_unaligned, LITEXNN_ALIGN_BYTES)
+    total_aligned = align_up(total_unaligned, LITENPU_ALIGN_BYTES)
     pad_end = b"\x00" * (total_aligned - total_unaligned)
 
     payload = (
@@ -81,8 +81,8 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
 
     hdr_flags = (int(lowered.required_features) & 0xFFFF) | ((int(lowered.required_onchip_kb) & 0xFFFF) << 16)
     hdr = PackageHeader(
-        magic           = LITEXNN_PKG_MAGIC,
-        abi_version     = LITEXNN_ABI_VERSION,
+        magic           = LITENPU_PKG_MAGIC,
+        abi_version     = LITENPU_ABI_VERSION,
         flags           = hdr_flags,
         num_layers      = num_layers,
         arena_bytes     = lowered.arena_bytes,
@@ -105,7 +105,7 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
         payload_crc32   = payload_crc,
     )
     pkg_bytes = hdr.pack() + payload
-    assert len(pkg_bytes) % LITEXNN_ALIGN_BYTES == 0
+    assert len(pkg_bytes) % LITENPU_ALIGN_BYTES == 0
     return hdr, pkg_bytes
 
 
@@ -113,12 +113,12 @@ def parse_package(pkg_bytes: bytes) -> tuple[PackageHeader, list[LayerDesc], mem
     """Validate magic, ABI version, alignment, and IEEE CRC32, then unpack header & layer table."""
     hdr = PackageHeader.unpack(pkg_bytes)
     if len(pkg_bytes) < PackageHeader.SIZE_BYTES + hdr.num_layers * LayerDesc.SIZE_BYTES:
-        raise ValueError("Truncated LiteXNN package: shorter than layer descriptor table.")
+        raise ValueError("Truncated LiteNPU package: shorter than layer descriptor table.")
 
     actual_crc = compute_crc32(pkg_bytes[PackageHeader.SIZE_BYTES:])
     if actual_crc != hdr.payload_crc32:
         raise ValueError(
-            f"LiteXNN package CRC32 mismatch: expected 0x{hdr.payload_crc32:08x}, got 0x{actual_crc:08x}."
+            f"LiteNPU package CRC32 mismatch: expected 0x{hdr.payload_crc32:08x}, got 0x{actual_crc:08x}."
         )
 
     layers: list[LayerDesc] = []
@@ -137,13 +137,13 @@ def parse_package(pkg_bytes: bytes) -> tuple[PackageHeader, list[LayerDesc], mem
 def format_c_header(
     pkg_bytes: bytes,
     lowered: LoweredProgram,
-    symbol_name: str = "litexnn_model_pkg",
+    symbol_name: str = "litenpu_model_pkg",
 ) -> str:
     """Format a 64B-aligned C99 header (`model_pkg.h`) for `ModelSource.EMBEDDED_C_ARRAY`."""
     guard = f"{symbol_name.upper()}_H"
     lines = [
         "/*",
-        " * Auto-generated by LiteXNN compiler (`litexnn.compiler.packer`).",
+        " * Auto-generated by LiteNPU compiler (`litenpu.compiler.packer`).",
         f" * Model       : {lowered.graph_name}",
         f" * Layers      : {len(lowered.layer_descs)}",
         f" * Tile Config : TM={lowered.hw_config.tile_m}, TN={lowered.hw_config.tile_n}, "
@@ -158,16 +158,16 @@ def format_c_header(
         "",
         "#include <stdint.h>",
         "",
-        f"#define LITEXNN_MODEL_PKG_LEN      {len(pkg_bytes)}u",
-        f"#define LITEXNN_MODEL_ARENA_BYTES  {lowered.arena_bytes}u",
-        f"#define LITEXNN_MODEL_INPUT_BYTES  {lowered.input_bytes}u",
-        f"#define LITEXNN_MODEL_OUTPUT_BYTES {lowered.output_bytes}u",
-        f"#define LITEXNN_INPUT_DTYPE        {int(lowered.input_dtype)}u",
-        f"#define LITEXNN_OUTPUT_DTYPE       {int(lowered.output_dtype)}u",
-        f"#define LITEXNN_INPUT_SCALE        {lowered.input_scale:.10e}f",
-        f"#define LITEXNN_INPUT_ZP           ({lowered.input_zp})",
-        f"#define LITEXNN_OUTPUT_SCALE       {lowered.output_scale:.10e}f",
-        f"#define LITEXNN_OUTPUT_ZP          ({lowered.output_zp})",
+        f"#define LITENPU_MODEL_PKG_LEN      {len(pkg_bytes)}u",
+        f"#define LITENPU_MODEL_ARENA_BYTES  {lowered.arena_bytes}u",
+        f"#define LITENPU_MODEL_INPUT_BYTES  {lowered.input_bytes}u",
+        f"#define LITENPU_MODEL_OUTPUT_BYTES {lowered.output_bytes}u",
+        f"#define LITENPU_INPUT_DTYPE        {int(lowered.input_dtype)}u",
+        f"#define LITENPU_OUTPUT_DTYPE       {int(lowered.output_dtype)}u",
+        f"#define LITENPU_INPUT_SCALE        {lowered.input_scale:.10e}f",
+        f"#define LITENPU_INPUT_ZP           ({lowered.input_zp})",
+        f"#define LITENPU_OUTPUT_SCALE       {lowered.output_scale:.10e}f",
+        f"#define LITENPU_OUTPUT_ZP          ({lowered.output_zp})",
         "",
         f"static const uint8_t {symbol_name}[{len(pkg_bytes)}] __attribute__((aligned(64))) = {{",
     ]
@@ -318,9 +318,9 @@ def compile_onnx_to_package(
     output_pkg_path: str | None = None,
     output_c_header_path: str | None = None,
     output_meta_json_path: str | None = None,
-    c_symbol_name: str = "litexnn_model_pkg",
+    c_symbol_name: str = "litenpu_model_pkg",
 ) -> CompiledPackage:
-    """End-to-end compiler entry point: ONNX QDQ -> GraphIR -> LoweredProgram -> `litexnn_pkg.bin`."""
+    """End-to-end compiler entry point: ONNX QDQ -> GraphIR -> LoweredProgram -> `litenpu_pkg.bin`."""
     graph_ir = extract_onnx_qdq_graph(onnx_path)
     lowered = lower_graph_ir(graph_ir, hw_config=hw_config)
     hdr, pkg_bytes = serialize_package(lowered)

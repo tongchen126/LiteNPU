@@ -1,7 +1,7 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
 """Analytical `TileEngine` + `CommandRing` cycle model, K-sweep regression & Roofline analyzer (`bench.profiler`)."""
@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from litexnn.common import HWFeature, HardwareConfig, align_up, is_w4_double_k
+from litenpu.common import HWFeature, HardwareConfig, align_up, is_w4_double_k
 
 
 def theoretical_tile_fsm_breakdown(

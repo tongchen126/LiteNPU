@@ -1,10 +1,10 @@
 /*
- * This file is part of LiteXNN.
+ * This file is part of LiteNPU.
  *
- * Copyright (c) 2026 LiteXNN Contributors
+ * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Bare-metal `main_ram` linker script for LiteXNN production demo (`demo_baremetal`).
+ * Bare-metal `main_ram` linker script for LiteNPU production demo (`demo_baremetal`).
  * Places `.text`, `.rodata`, `.init_array`, `.data`, and `.bss` in DDR `main_ram`
  * below `MAIN_RAM_BASE + 0x00200000` (2 MiB), leaving the upper DDR region free
  * for the NPU DMA BO arena, and places the CPU stack at the top of on-chip `sram`.

@@ -1,10 +1,10 @@
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Unified execution backends for `LiteXNN` verification (`ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`)."""
+"""Unified execution backends for `LiteNPU` verification (`ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`)."""
 
 from __future__ import annotations
 
@@ -26,8 +26,8 @@ from migen.fhdl import verilog
 from litex.gen import LiteXModule
 from litedram.common import LiteDRAMNativePort
 
-from litexnn.common import (
-    LITEXNN_ALIGN_BYTES,
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
     DType,
     HWFeature,
     HWOpMode,
@@ -41,15 +41,15 @@ from litexnn.common import (
     load_hw_config_from_dir,
     unpack_job_table,
 )
-from litexnn.compiler import (
+from litenpu.compiler import (
     CompiledPackage,
     GoldenTileEmulator,
     build_metadata_dict,
     evaluate_graph_ir,
 )
-from litexnn.core import TileEngine
-from litexnn.deploy.bundle import create_deployment_bundle
-from litexnn.deploy.transport import (
+from litenpu.core import TileEngine
+from litenpu.deploy.bundle import create_deployment_bundle
+from litenpu.deploy.transport import (
     LXSLClient,
     load_boot_json_segments,
     load_sram_bitstream,
@@ -60,8 +60,8 @@ from litexnn.deploy.transport import (
     upload_segments_and_boot_sfl,
     wait_scheduler_ready,
 )
-from litexnn.frontend import TensorDMA
-from litexnn.software import (
+from litenpu.frontend import TensorDMA
+from litenpu.software import (
     build_scheduler_firmware,
     get_firmware_dir,
     get_host_sources,
@@ -74,16 +74,16 @@ from litexnn.software import (
 
 VIVADO_BIN = get_vivado_bin()
 
-LITEXNN_OK                    = 0
-LITEXNN_ERR_NULL_PTR          = -1
-LITEXNN_ERR_ALIGNMENT         = -2
-LITEXNN_ERR_HW_CAPS_MISMATCH  = -8
-LITEXNN_ERR_UNSUPPORTED_OP    = -9
-LITEXNN_ERR_UNSUPPORTED_DTYPE = -10
-LITEXNN_ERR_HAL_DMA           = -11
-LITEXNN_ERR_HAL_CFG           = -12
-LITEXNN_ERR_HAL_TIMEOUT       = -13
-LITEXNN_ERR_BOUNDS            = -14
+LITENPU_OK                    = 0
+LITENPU_ERR_NULL_PTR          = -1
+LITENPU_ERR_ALIGNMENT         = -2
+LITENPU_ERR_HW_CAPS_MISMATCH  = -8
+LITENPU_ERR_UNSUPPORTED_OP    = -9
+LITENPU_ERR_UNSUPPORTED_DTYPE = -10
+LITENPU_ERR_HAL_DMA           = -11
+LITENPU_ERR_HAL_CFG           = -12
+LITENPU_ERR_HAL_TIMEOUT       = -13
+LITENPU_ERR_BOUNDS            = -14
 
 
 # Shared C Runtime ABI Structs & Aligned Memory ----------------------------------------------------
@@ -228,11 +228,11 @@ class AlignedBuffer:
     """64-byte aligned ctypes buffer backed by Python memory."""
 
     def __init__(self, size_bytes: int, initial_bytes: bytes | None = None):
-        alloc_len  = max(size_bytes, 64) + LITEXNN_ALIGN_BYTES
+        alloc_len  = max(size_bytes, 64) + LITENPU_ALIGN_BYTES
         self._raw  = (ctypes.c_uint8 * alloc_len)()
         base_addr  = ctypes.addressof(self._raw)
-        rem        = base_addr % LITEXNN_ALIGN_BYTES
-        self.pad   = 0 if rem == 0 else (LITEXNN_ALIGN_BYTES - rem)
+        rem        = base_addr % LITENPU_ALIGN_BYTES
+        self.pad   = 0 if rem == 0 else (LITENPU_ALIGN_BYTES - rem)
         self.addr  = base_addr + self.pad
         self.size  = max(size_bytes, 64)
         if initial_bytes is not None:
@@ -707,14 +707,14 @@ def run_golden_emulator(
 # Tier 3: Host C99 Software-HAL Runtime ------------------------------------------------------------
 
 class HostCSWRuntime:
-    """Cached native host `gcc` C99 runtime wrapper (`litexnn_hal_sw.c`)."""
+    """Cached native host `gcc` C99 runtime wrapper (`litenpu_hal_sw.c`)."""
 
     _CACHE: dict[Path, ctypes.CDLL] = {}
 
     def __init__(self, work_dir: Path | str):
         self.work_dir = Path(work_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        so_path = self.work_dir / "liblitexnn_harness_host_sw_v12.so"
+        so_path = self.work_dir / "liblitenpu_harness_host_sw_v12.so"
         if so_path not in self._CACHE or not so_path.is_file():
             gcc_bin = os.environ.get("CC") or shutil.which("gcc") or "gcc"
             subprocess.run(
@@ -732,57 +732,57 @@ class HostCSWRuntime:
 
     @staticmethod
     def _bind(lib: ctypes.CDLL) -> None:
-        lib.litexnn_init.argtypes = [
+        lib.litenpu_init.argtypes = [
             ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
         ]
-        lib.litexnn_init.restype = ctypes.c_int
-        lib.litexnn_run.argtypes = [ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_void_p]
-        lib.litexnn_run.restype  = ctypes.c_int
-        lib.litexnn_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
-        lib.litexnn_set_max_k_chunk.restype  = None
-        lib.litexnn_set_layer_prof_buffer.argtypes = [
+        lib.litenpu_init.restype = ctypes.c_int
+        lib.litenpu_run.argtypes = [ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_void_p]
+        lib.litenpu_run.restype  = ctypes.c_int
+        lib.litenpu_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
+        lib.litenpu_set_max_k_chunk.restype  = None
+        lib.litenpu_set_layer_prof_buffer.argtypes = [
             ctypes.POINTER(CContext), ctypes.POINTER(CLayerProf), ctypes.c_uint32,
         ]
-        lib.litexnn_set_layer_prof_buffer.restype = None
-        lib.litexnn_get_last_stats.argtypes = [ctypes.POINTER(CContext), ctypes.POINTER(CRunStats)]
-        lib.litexnn_get_last_stats.restype  = None
-        lib.litexnn_hal_sw_set_caps.argtypes = [ctypes.POINTER(CHwCaps)]
-        lib.litexnn_hal_sw_set_caps.restype  = None
-        lib.litexnn_hal_sw_reset_default_caps.argtypes = []
-        lib.litexnn_hal_sw_reset_default_caps.restype  = None
-        lib.litexnn_hal_run_tile.argtypes = [
+        lib.litenpu_set_layer_prof_buffer.restype = None
+        lib.litenpu_get_last_stats.argtypes = [ctypes.POINTER(CContext), ctypes.POINTER(CRunStats)]
+        lib.litenpu_get_last_stats.restype  = None
+        lib.litenpu_hal_sw_set_caps.argtypes = [ctypes.POINTER(CHwCaps)]
+        lib.litenpu_hal_sw_set_caps.restype  = None
+        lib.litenpu_hal_sw_reset_default_caps.argtypes = []
+        lib.litenpu_hal_sw_reset_default_caps.restype  = None
+        lib.litenpu_hal_run_tile.argtypes = [
             ctypes.c_uint8, ctypes.POINTER(CTileDesc),
             ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
         ]
-        lib.litexnn_hal_run_tile.restype = ctypes.c_int
-        lib.litexnn_set_cmd_ring_enabled.argtypes = [ctypes.c_int]
-        lib.litexnn_set_cmd_ring_enabled.restype  = None
-        lib.litexnn_get_cmd_ring_enabled.argtypes = []
-        lib.litexnn_get_cmd_ring_enabled.restype  = ctypes.c_int
-        lib.litexnn_hal_get_cmd_ring_depth.argtypes = [ctypes.c_uint8]
-        lib.litexnn_hal_get_cmd_ring_depth.restype  = ctypes.c_uint32
-        lib.litexnn_hal_pack_hw_desc.argtypes = [
+        lib.litenpu_hal_run_tile.restype = ctypes.c_int
+        lib.litenpu_set_cmd_ring_enabled.argtypes = [ctypes.c_int]
+        lib.litenpu_set_cmd_ring_enabled.restype  = None
+        lib.litenpu_get_cmd_ring_enabled.argtypes = []
+        lib.litenpu_get_cmd_ring_enabled.restype  = ctypes.c_int
+        lib.litenpu_hal_get_cmd_ring_depth.argtypes = [ctypes.c_uint8]
+        lib.litenpu_hal_get_cmd_ring_depth.restype  = ctypes.c_uint32
+        lib.litenpu_hal_pack_hw_desc.argtypes = [
             ctypes.c_uint8, ctypes.POINTER(CTileDesc), ctypes.POINTER(CHwTileDesc),
         ]
-        lib.litexnn_hal_pack_hw_desc.restype = ctypes.c_int
-        lib.litexnn_hal_submit_desc_batch.argtypes = [
+        lib.litenpu_hal_pack_hw_desc.restype = ctypes.c_int
+        lib.litenpu_hal_submit_desc_batch.argtypes = [
             ctypes.c_uint8, ctypes.POINTER(CHwTileDesc), ctypes.c_uint32,
             ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
             ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
         ]
-        lib.litexnn_hal_submit_desc_batch.restype = ctypes.c_int
-        lib.litexnn_hal_sw_set_cmdq_depth.argtypes = [ctypes.c_uint32]
-        lib.litexnn_hal_sw_set_cmdq_depth.restype  = None
-        lib.litexnn_hal_sw_set_dma_base.argtypes   = [ctypes.c_size_t]
-        lib.litexnn_hal_sw_set_dma_base.restype    = None
-        lib.litexnn_hal_sw_set_base_reg.argtypes   = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint64]
-        lib.litexnn_hal_sw_set_base_reg.restype    = None
-        lib.litexnn_hal_sw_get_base_reg.argtypes   = [ctypes.c_uint8, ctypes.c_uint8]
-        lib.litexnn_hal_sw_get_base_reg.restype    = ctypes.c_uint64
+        lib.litenpu_hal_submit_desc_batch.restype = ctypes.c_int
+        lib.litenpu_hal_sw_set_cmdq_depth.argtypes = [ctypes.c_uint32]
+        lib.litenpu_hal_sw_set_cmdq_depth.restype  = None
+        lib.litenpu_hal_sw_set_dma_base.argtypes   = [ctypes.c_size_t]
+        lib.litenpu_hal_sw_set_dma_base.restype    = None
+        lib.litenpu_hal_sw_set_base_reg.argtypes   = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint64]
+        lib.litenpu_hal_sw_set_base_reg.restype    = None
+        lib.litenpu_hal_sw_get_base_reg.argtypes   = [ctypes.c_uint8, ctypes.c_uint8]
+        lib.litenpu_hal_sw_get_base_reg.restype    = ctypes.c_uint64
 
     def set_caps(self, cfg: HardwareConfig) -> None:
         caps = hw_caps_from_config(cfg)
-        self.lib.litexnn_hal_sw_set_caps(ctypes.byref(caps))
+        self.lib.litenpu_hal_sw_set_caps(ctypes.byref(caps))
 
     def check_init(self, pkg_bytes: bytes, cfg: HardwareConfig) -> int:
         self.set_caps(cfg)
@@ -790,14 +790,14 @@ class HostCSWRuntime:
         pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
         arn_buf = AlignedBuffer(max(64, hdr.arena_bytes))
         ctx     = CContext()
-        return int(self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
+        return int(self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
 
     def run_tile(self, desc: CTileDesc, cfg: HardwareConfig | None = None) -> tuple[int, int, int]:
         if cfg is not None:
             self.set_caps(cfg)
         cyc = ctypes.c_uint32(0)
         stl = ctypes.c_uint32(0)
-        rc  = int(self.lib.litexnn_hal_run_tile(0, ctypes.byref(desc), ctypes.byref(cyc), ctypes.byref(stl)))
+        rc  = int(self.lib.litenpu_hal_run_tile(0, ctypes.byref(desc), ctypes.byref(cyc), ctypes.byref(stl)))
         return rc, int(cyc.value), int(stl.value)
 
     def run_package(
@@ -810,7 +810,7 @@ class HostCSWRuntime:
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Execute `pkg_bytes` on the native C99 runtime + SW Tile HAL."""
         self.set_caps(cfg)
-        self.lib.litexnn_set_cmd_ring_enabled(1 if cmd_ring else 0)
+        self.lib.litenpu_set_cmd_ring_enabled(1 if cmd_ring else 0)
         hdr       = PackageHeader.unpack(pkg_bytes)
         out_np_dt = np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8
 
@@ -824,19 +824,19 @@ class HostCSWRuntime:
         prof_cap = max(16, hdr.num_layers + 4)
         prof_arr = (CLayerProf * prof_cap)()
 
-        rc = int(self.lib.litexnn_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
-        if rc != LITEXNN_OK:
-            raise RuntimeError(f"Host C99 litexnn_init failed with rc={rc} on {cfg.features_expr}.")
-        self.lib.litexnn_set_layer_prof_buffer(ctypes.byref(ctx), prof_arr, prof_cap)
+        rc = int(self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
+        if rc != LITENPU_OK:
+            raise RuntimeError(f"Host C99 litenpu_init failed with rc={rc} on {cfg.features_expr}.")
+        self.lib.litenpu_set_layer_prof_buffer(ctypes.byref(ctx), prof_arr, prof_cap)
         if max_k_chunk > 0:
-            self.lib.litexnn_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
+            self.lib.litenpu_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
 
-        rc = int(self.lib.litexnn_run(ctypes.byref(ctx), in_buf.addr, out_buf.addr))
-        if rc != LITEXNN_OK:
-            raise RuntimeError(f"Host C99 litexnn_run failed with rc={rc} on {cfg.features_expr}.")
+        rc = int(self.lib.litenpu_run(ctypes.byref(ctx), in_buf.addr, out_buf.addr))
+        if rc != LITENPU_OK:
+            raise RuntimeError(f"Host C99 litenpu_run failed with rc={rc} on {cfg.features_expr}.")
 
         stats = CRunStats()
-        self.lib.litexnn_get_last_stats(ctypes.byref(ctx), ctypes.byref(stats))
+        self.lib.litenpu_get_last_stats(ctypes.byref(ctx), ctypes.byref(stats))
         out_arr = np.frombuffer(out_buf.read_bytes(hdr.output_bytes, 0), dtype=out_np_dt).copy()
 
         layer_profs = [
@@ -862,10 +862,10 @@ class HostCSWRuntime:
         return out_arr, meta
 
 
-# Shared C `litexnn_hal_litex.c` Live CSR Bridge (Used by BOTH Migen & Vivado `xsim`) --------------
+# Shared C `litenpu_hal_litex.c` Live CSR Bridge (Used by BOTH Migen & Vivado `xsim`) --------------
 
 class _RTLBridgeLibrary:
-    """Compiles `litexnn_runtime.c + litexnn_hal_litex.c` bridged via CSR callbacks to Migen/`xsim`."""
+    """Compiles `litenpu_runtime.c + litenpu_hal_litex.c` bridged via CSR callbacks to Migen/`xsim`."""
 
     MAX_QUEUED_JOBS = 8192
     _CACHE: dict[Path, ctypes.CDLL] = {}
@@ -873,18 +873,18 @@ class _RTLBridgeLibrary:
     def __init__(self, work_dir: Path | str):
         wdir      = Path(work_dir).resolve()
         wdir.mkdir(parents=True, exist_ok=True)
-        bridge_so = wdir / "liblitexnn_harness_rtl_bridge_v10.so"
+        bridge_so = wdir / "liblitenpu_harness_rtl_bridge_v10.so"
         if bridge_so not in self._CACHE or not bridge_so.is_file():
             bridge_c = wdir / "harness_rtl_bridge_v7.c"
             bridge_c.write_text(f"""
 #include <stddef.h>
 #include <stdint.h>
-#include "litexnn_hal.h"
+#include "litenpu_hal.h"
 
 #define RTL_BRIDGE_MAX_JOBS {self.MAX_QUEUED_JOBS}u
 
-typedef void (*litexnn_rtl_flush_fn)(void);
-typedef void (*litexnn_rtl_cmdq_fn)(
+typedef void (*litenpu_rtl_flush_fn)(void);
+typedef void (*litenpu_rtl_cmdq_fn)(
     uint32_t  base_off,
     uint32_t  count,
     uint32_t *status_out,
@@ -906,71 +906,71 @@ static uint32_t             g_irq_enable     = 0u;
 static uintptr_t            g_dram_base      = 0u;
 static uint32_t             g_jobs[RTL_BRIDGE_MAX_JOBS * 16u];
 static uint32_t             g_job_cnt        = 0u;
-static litexnn_rtl_flush_fn g_flush_cb       = NULL;
-static litexnn_rtl_cmdq_fn  g_cmdq_cb        = NULL;
+static litenpu_rtl_flush_fn g_flush_cb       = NULL;
+static litenpu_rtl_cmdq_fn  g_cmdq_cb        = NULL;
 
-#define CSR_LITEXNN_CAPS0_ADDR       1
-#define CSR_LITEXNN_CMDQ_STATUS_ADDR 1
-#define LITEXNN_DMA_BASE_OFFSET      (g_dram_base)
+#define CSR_LITENPU_CAPS0_ADDR       1
+#define CSR_LITENPU_CMDQ_STATUS_ADDR 1
+#define LITENPU_DMA_BASE_OFFSET      (g_dram_base)
 
-static inline uint32_t litexnn_caps0_read(void)             {{ return g_csr[0]; }}
-static inline uint32_t litexnn_caps1_read(void)             {{ return g_csr[1]; }}
-static inline uint32_t litexnn_dtype_mask_read(void)        {{ return g_csr[2]; }}
-static inline uint32_t litexnn_status_read(void)            {{ return g_csr[4]; }}
-static inline uint32_t litexnn_perf_cycles_read(void)       {{ return g_csr[14]; }}
-static inline uint32_t litexnn_perf_stall_cycles_read(void) {{ return g_csr[15]; }}
-static inline uint32_t litexnn_feature_mask_read(void)      {{ return g_csr[16]; }}
-static inline uint32_t litexnn_irq_status_read(void)        {{ return g_irq_status; }}
-static inline void     litexnn_irq_status_write(uint32_t v) {{ g_irq_status &= ~v; }}
-static inline uint32_t litexnn_irq_enable_read(void)        {{ return g_irq_enable; }}
-static inline void     litexnn_irq_enable_write(uint32_t v) {{ g_irq_enable = v; }}
-static inline uint32_t litexnn_topology_info_read(void)     {{ return g_csr[30]; }}
-static inline uint32_t litexnn_vram_bytes_lo_read(void)     {{ return 0u; }}
-static inline uint32_t litexnn_vram_bytes_hi_read(void)     {{ return 0u; }}
+static inline uint32_t litenpu_caps0_read(void)             {{ return g_csr[0]; }}
+static inline uint32_t litenpu_caps1_read(void)             {{ return g_csr[1]; }}
+static inline uint32_t litenpu_dtype_mask_read(void)        {{ return g_csr[2]; }}
+static inline uint32_t litenpu_status_read(void)            {{ return g_csr[4]; }}
+static inline uint32_t litenpu_perf_cycles_read(void)       {{ return g_csr[14]; }}
+static inline uint32_t litenpu_perf_stall_cycles_read(void) {{ return g_csr[15]; }}
+static inline uint32_t litenpu_feature_mask_read(void)      {{ return g_csr[16]; }}
+static inline uint32_t litenpu_irq_status_read(void)        {{ return g_irq_status; }}
+static inline void     litenpu_irq_status_write(uint32_t v) {{ g_irq_status &= ~v; }}
+static inline uint32_t litenpu_irq_enable_read(void)        {{ return g_irq_enable; }}
+static inline void     litenpu_irq_enable_write(uint32_t v) {{ g_irq_enable = v; }}
+static inline uint32_t litenpu_topology_info_read(void)     {{ return g_csr[30]; }}
+static inline uint32_t litenpu_vram_bytes_lo_read(void)     {{ return 0u; }}
+static inline uint32_t litenpu_vram_bytes_hi_read(void)     {{ return 0u; }}
 
-static inline uint32_t litexnn_cmdq_status_read(void)        {{ return g_csr[24]; }}
-static inline uint32_t litexnn_cmdq_ring_base_lo_read(void)  {{ return g_cmdq_base_lo; }}
-static inline uint32_t litexnn_cmdq_ring_base_hi_read(void)  {{ return g_cmdq_base_hi; }}
-static inline uint32_t litexnn_cmdq_ring_order_read(void)    {{ return g_cmdq_order; }}
-static inline uint32_t litexnn_cmdq_wptr_read(void)          {{ return g_cmdq_wptr; }}
-static inline uint32_t litexnn_cmdq_rptr_read(void)          {{ return g_cmdq_rptr; }}
-static inline uint32_t litexnn_cmdq_completed_seq_read(void) {{ return g_cmdq_seq; }}
-static inline uint32_t litexnn_cmdq_err_idx_read(void)       {{ return g_csr[28]; }}
+static inline uint32_t litenpu_cmdq_status_read(void)        {{ return g_csr[24]; }}
+static inline uint32_t litenpu_cmdq_ring_base_lo_read(void)  {{ return g_cmdq_base_lo; }}
+static inline uint32_t litenpu_cmdq_ring_base_hi_read(void)  {{ return g_cmdq_base_hi; }}
+static inline uint32_t litenpu_cmdq_ring_order_read(void)    {{ return g_cmdq_order; }}
+static inline uint32_t litenpu_cmdq_wptr_read(void)          {{ return g_cmdq_wptr; }}
+static inline uint32_t litenpu_cmdq_rptr_read(void)          {{ return g_cmdq_rptr; }}
+static inline uint32_t litenpu_cmdq_completed_seq_read(void) {{ return g_cmdq_seq; }}
+static inline uint32_t litenpu_cmdq_err_idx_read(void)       {{ return g_csr[28]; }}
 
-static inline void litexnn_flags_write(uint32_t v)          {{ g_csr[5]  = v; }}
-static inline void litexnn_in_base_write(uint32_t v)        {{ g_csr[6]  = v; }}
-static inline void litexnn_weight_base_write(uint32_t v)    {{ g_csr[7]  = v; }}
-static inline void litexnn_epi_base_write(uint32_t v)       {{ g_csr[8]  = v; }}
-static inline void litexnn_out_base_write(uint32_t v)       {{ g_csr[9]  = v; }}
-static inline void litexnn_in_row_stride_write(uint32_t v)  {{ g_csr[10] = v; }}
-static inline void litexnn_out_row_stride_write(uint32_t v) {{ g_csr[11] = v; }}
-static inline void litexnn_k_len_write(uint32_t v)          {{ g_csr[12] = v; }}
-static inline void litexnn_quant_cfg_write(uint32_t v)      {{ g_csr[13] = v; }}
-static inline void litexnn_in2_base_write(uint32_t v)       {{ g_csr[17] = v; }}
-static inline void litexnn_in2_stride_write(uint32_t v)     {{ g_csr[18] = v; }}
-static inline void litexnn_spatial_cfg_write(uint32_t v)    {{ g_csr[19] = v; }}
-static inline void litexnn_window_cfg_write(uint32_t v)     {{ g_csr[20] = v; }}
-static inline void litexnn_pad_zp_cfg_write(uint32_t v)     {{ g_csr[21] = v; }}
-static inline void litexnn_tile_coord_write(uint32_t v)     {{ g_csr[22] = v; }}
-static inline void litexnn_addr_space_cfg_write(uint32_t v) {{ g_csr[29] = v; }}
+static inline void litenpu_flags_write(uint32_t v)          {{ g_csr[5]  = v; }}
+static inline void litenpu_in_base_write(uint32_t v)        {{ g_csr[6]  = v; }}
+static inline void litenpu_weight_base_write(uint32_t v)    {{ g_csr[7]  = v; }}
+static inline void litenpu_epi_base_write(uint32_t v)       {{ g_csr[8]  = v; }}
+static inline void litenpu_out_base_write(uint32_t v)       {{ g_csr[9]  = v; }}
+static inline void litenpu_in_row_stride_write(uint32_t v)  {{ g_csr[10] = v; }}
+static inline void litenpu_out_row_stride_write(uint32_t v) {{ g_csr[11] = v; }}
+static inline void litenpu_k_len_write(uint32_t v)          {{ g_csr[12] = v; }}
+static inline void litenpu_quant_cfg_write(uint32_t v)      {{ g_csr[13] = v; }}
+static inline void litenpu_in2_base_write(uint32_t v)       {{ g_csr[17] = v; }}
+static inline void litenpu_in2_stride_write(uint32_t v)     {{ g_csr[18] = v; }}
+static inline void litenpu_spatial_cfg_write(uint32_t v)    {{ g_csr[19] = v; }}
+static inline void litenpu_window_cfg_write(uint32_t v)     {{ g_csr[20] = v; }}
+static inline void litenpu_pad_zp_cfg_write(uint32_t v)     {{ g_csr[21] = v; }}
+static inline void litenpu_tile_coord_write(uint32_t v)     {{ g_csr[22] = v; }}
+static inline void litenpu_addr_space_cfg_write(uint32_t v) {{ g_csr[29] = v; }}
 
-static inline void litexnn_cmdq_ring_base_lo_write(uint32_t v) {{ g_cmdq_base_lo = v; }}
-static inline void litexnn_cmdq_ring_base_hi_write(uint32_t v) {{ g_cmdq_base_hi = v; }}
-static inline void litexnn_cmdq_ring_order_write(uint32_t v)   {{ g_cmdq_order   = v; }}
+static inline void litenpu_cmdq_ring_base_lo_write(uint32_t v) {{ g_cmdq_base_lo = v; }}
+static inline void litenpu_cmdq_ring_base_hi_write(uint32_t v) {{ g_cmdq_base_hi = v; }}
+static inline void litenpu_cmdq_ring_order_write(uint32_t v)   {{ g_cmdq_order   = v; }}
 
-static inline void litexnn_cmdq_ctrl_write(uint32_t v)
+static inline void litenpu_cmdq_ctrl_write(uint32_t v)
 {{
     g_csr[23] = v;
-    if ((v & LITEXNN_CMDQ_CTRL_ABORT) != 0u) {{
+    if ((v & LITENPU_CMDQ_CTRL_ABORT) != 0u) {{
         g_cmdq_wptr = 0u;
         g_cmdq_rptr = 0u;
         g_cmdq_seq  = 0u;
         g_csr[28]   = 0u;
-        g_csr[24]   = g_cmdq_meta_mask | LITEXNN_CMDQ_STATUS_IDLE;
+        g_csr[24]   = g_cmdq_meta_mask | LITENPU_CMDQ_STATUS_IDLE;
     }}
 }}
 
-static inline void litexnn_cmdq_wptr_write(uint32_t v)
+static inline void litenpu_cmdq_wptr_write(uint32_t v)
 {{
     g_cmdq_wptr = v;
     if (v != g_cmdq_rptr && g_cmdq_cb != NULL) {{
@@ -983,30 +983,30 @@ static inline void litexnn_cmdq_wptr_write(uint32_t v)
             fetch_off, count,
             &st_w, &comp, &rel_eidx, &g_csr[14], &g_csr[15]
         );
-        const litexnn_hw_tile_desc_t *ring_p =
-            (const litexnn_hw_tile_desc_t *)(g_dram_base + (uintptr_t)fetch_off);
+        const litenpu_hw_tile_desc_t *ring_p =
+            (const litenpu_hw_tile_desc_t *)(g_dram_base + (uintptr_t)fetch_off);
         for (uint32_t i = 0u; i < comp; ++i) {{
-            if ((ring_p[i].addr_space_cfg & LITEXNN_W15_IRQ_FENCE) != 0u) {{
+            if ((ring_p[i].addr_space_cfg & LITENPU_W15_IRQ_FENCE) != 0u) {{
                 g_cmdq_seq   += 1u;
-                g_irq_status |= LITEXNN_IRQ_FENCE_DONE;
+                g_irq_status |= LITENPU_IRQ_FENCE_DONE;
             }}
         }}
         uint32_t prev_rptr = g_cmdq_rptr;
         g_cmdq_rptr += comp;
         g_csr[24] = g_cmdq_meta_mask | (st_w & 0xFFu);
-        if ((st_w & LITEXNN_CMDQ_STATUS_ERR) != 0u) {{
+        if ((st_w & LITENPU_CMDQ_STATUS_ERR) != 0u) {{
             g_csr[28]     = prev_rptr + rel_eidx;
-            g_irq_status |= LITEXNN_IRQ_ERR_HALT;
+            g_irq_status |= LITENPU_IRQ_ERR_HALT;
         }} else {{
-            g_csr[24] |= LITEXNN_CMDQ_STATUS_IDLE;
+            g_csr[24] |= LITENPU_CMDQ_STATUS_IDLE;
         }}
     }}
 }}
 
-static inline void litexnn_ctrl_write(uint32_t v)
+static inline void litenpu_ctrl_write(uint32_t v)
 {{
     g_csr[3] = v;
-    if ((v & LITEXNN_CTRL_START) != 0u) {{
+    if ((v & LITENPU_CTRL_START) != 0u) {{
         if (g_job_cnt >= RTL_BRIDGE_MAX_JOBS && g_flush_cb != NULL) {{
             g_flush_cb();
         }}
@@ -1020,7 +1020,7 @@ static inline void litexnn_ctrl_write(uint32_t v)
             d[5]  = g_csr[10];
             d[6]  = g_csr[11];
             d[7]  = g_csr[12];
-            d[8]  = (g_job_cnt == 0u) ? (g_csr[13] & ~LITEXNN_QUANT_REUSE_LUT) : g_csr[13];
+            d[8]  = (g_job_cnt == 0u) ? (g_csr[13] & ~LITENPU_QUANT_REUSE_LUT) : g_csr[13];
             d[9]  = g_csr[17];
             d[10] = g_csr[18];
             d[11] = g_csr[19];
@@ -1029,45 +1029,45 @@ static inline void litexnn_ctrl_write(uint32_t v)
             d[14] = g_csr[22];
             d[15] = g_csr[29];
             g_job_cnt += 1u;
-            g_csr[4]  = LITEXNN_STATUS_DONE;
+            g_csr[4]  = LITENPU_STATUS_DONE;
             g_csr[14] = 1u;
             g_csr[15] = 0u;
         }}
     }}
 }}
 
-#define litexnn_hal_sync_for_cpu   litexnn_hal_sync_for_cpu_inner
-#define litexnn_hal_sync_for_device litexnn_hal_sync_for_device_inner
-void litexnn_hal_sync_for_cpu_inner(const void *addr, uint32_t bytes);
-void litexnn_hal_sync_for_device_inner(const void *addr, uint32_t bytes);
-#include "litexnn_hal_litex.c"
-#undef litexnn_hal_sync_for_cpu
-#undef litexnn_hal_sync_for_device
+#define litenpu_hal_sync_for_cpu    litenpu_hal_sync_for_cpu_inner
+#define litenpu_hal_sync_for_device litenpu_hal_sync_for_device_inner
+void litenpu_hal_sync_for_cpu_inner(const void *addr, uint32_t bytes);
+void litenpu_hal_sync_for_device_inner(const void *addr, uint32_t bytes);
+#include "litenpu_hal_litex.c"
+#undef litenpu_hal_sync_for_cpu
+#undef litenpu_hal_sync_for_device
 
-void litexnn_hal_sync_for_cpu(const void *addr, uint32_t bytes)
+void litenpu_hal_sync_for_cpu(const void *addr, uint32_t bytes)
 {{
-    litexnn_hal_sync_for_cpu_inner(addr, bytes);
+    litenpu_hal_sync_for_cpu_inner(addr, bytes);
     if (g_job_cnt > 0u && g_flush_cb != NULL) {{
         g_flush_cb();
     }}
 }}
 
-void litexnn_hal_sync_for_device(const void *addr, uint32_t bytes)
+void litenpu_hal_sync_for_device(const void *addr, uint32_t bytes)
 {{
-    litexnn_hal_sync_for_device_inner(addr, bytes);
+    litenpu_hal_sync_for_device_inner(addr, bytes);
 }}
 
-#include "litexnn_runtime.h"
-int __real_litexnn_im2col_nhwc_ex(
-    const litexnn_layer_desc_t *layer,
+#include "litenpu_runtime.h"
+int __real_litenpu_im2col_nhwc_ex(
+    const litenpu_layer_desc_t *layer,
     const int8_t               *src,
     uint32_t                    src_c_stride,
     uint32_t                    group_idx,
     uint32_t                    num_groups,
     int8_t                     *dst);
 
-int __wrap_litexnn_im2col_nhwc_ex(
-    const litexnn_layer_desc_t *layer,
+int __wrap_litenpu_im2col_nhwc_ex(
+    const litenpu_layer_desc_t *layer,
     const int8_t               *src,
     uint32_t                    src_c_stride,
     uint32_t                    group_idx,
@@ -1077,15 +1077,15 @@ int __wrap_litexnn_im2col_nhwc_ex(
     if (g_job_cnt > 0u && g_flush_cb != NULL) {{
         g_flush_cb();
     }}
-    return __real_litexnn_im2col_nhwc_ex(layer, src, src_c_stride, group_idx, num_groups, dst);
+    return __real_litenpu_im2col_nhwc_ex(layer, src, src_c_stride, group_idx, num_groups, dst);
 }}
 
-int __real_litexnn_pad_2d_ex(
+int __real_litenpu_pad_2d_ex(
     uint32_t m_rows, uint32_t k_cols, uint32_t src_row_stride,
     uint32_t m_padded, uint32_t k_padded, uint8_t pad_byte,
     const int8_t *src, int8_t *dst);
 
-int __wrap_litexnn_pad_2d_ex(
+int __wrap_litenpu_pad_2d_ex(
     uint32_t m_rows, uint32_t k_cols, uint32_t src_row_stride,
     uint32_t m_padded, uint32_t k_padded, uint8_t pad_byte,
     const int8_t *src, int8_t *dst)
@@ -1093,7 +1093,7 @@ int __wrap_litexnn_pad_2d_ex(
     if (g_job_cnt > 0u && g_flush_cb != NULL) {{
         g_flush_cb();
     }}
-    return __real_litexnn_pad_2d_ex(m_rows, k_cols, src_row_stride, m_padded, k_padded, pad_byte, src, dst);
+    return __real_litenpu_pad_2d_ex(m_rows, k_cols, src_row_stride, m_padded, k_padded, pad_byte, src, dst);
 }}
 
 void rtl_bridge_configure(
@@ -1104,18 +1104,18 @@ void rtl_bridge_configure(
     uint32_t feature_mask,
     uint32_t cmdq_depth,
     uint32_t onchip_kb,
-    litexnn_rtl_flush_fn cb,
-    litexnn_rtl_cmdq_fn  cmdq_cb)
+    litenpu_rtl_flush_fn cb,
+    litenpu_rtl_cmdq_fn  cmdq_cb)
 {{
     g_dram_base      = dram_base;
     g_csr[0]         = caps0;
     g_csr[1]         = caps1;
     g_csr[2]         = dtype_mask;
-    g_csr[4]         = LITEXNN_STATUS_DONE;
+    g_csr[4]         = LITENPU_STATUS_DONE;
     g_csr[16]        = feature_mask;
-    g_cmdq_meta_mask = ((onchip_kb & 0xFFFFu) << LITEXNN_CMDQ_STATUS_ONCHIP_KB_SHIFT) |
-                       ((cmdq_depth & 0xFFu)  << LITEXNN_CMDQ_STATUS_DEPTH_SHIFT);
-    g_csr[24]        = g_cmdq_meta_mask | LITEXNN_CMDQ_STATUS_IDLE;
+    g_cmdq_meta_mask = ((onchip_kb & 0xFFFFu) << LITENPU_CMDQ_STATUS_ONCHIP_KB_SHIFT) |
+                       ((cmdq_depth & 0xFFu)  << LITENPU_CMDQ_STATUS_DEPTH_SHIFT);
+    g_csr[24]        = g_cmdq_meta_mask | LITENPU_CMDQ_STATUS_IDLE;
     g_csr[28]        = 0u;
     g_csr[30]        = ((onchip_kb & 0x7FFu) << 21) | (16u << 16) | ((cmdq_depth & 0xFFu) << 8) | (48u << 1);
     g_cmdq_base_lo   = 0u;
@@ -1147,33 +1147,33 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
 
             c_files = [
                 str(bridge_c),
-                *[str(p) for p in get_host_sources() if not str(p).endswith("litexnn_hal_sw.c")],
+                *[str(p) for p in get_host_sources() if not str(p).endswith("litenpu_hal_sw.c")],
             ]
             gcc_bin = os.environ.get("CC") or shutil.which("gcc") or "gcc"
             subprocess.run(
                 [
                     gcc_bin, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-shared", "-fPIC",
-                    "-Wl,--wrap=litexnn_im2col_nhwc_ex",
-                    "-Wl,--wrap=litexnn_pad_2d_ex",
+                    "-Wl,--wrap=litenpu_im2col_nhwc_ex",
+                    "-Wl,--wrap=litenpu_pad_2d_ex",
                     f"-I{get_include_dir()}", f"-I{get_src_dir()}",
                     *c_files, "-o", str(bridge_so),
                 ],
                 check=True,
             )
             lib = ctypes.CDLL(str(bridge_so))
-            lib.litexnn_init.argtypes = [
+            lib.litenpu_init.argtypes = [
                 ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t,
             ]
-            lib.litexnn_init.restype = ctypes.c_int
-            lib.litexnn_run.argtypes = [ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_void_p]
-            lib.litexnn_run.restype  = ctypes.c_int
-            lib.litexnn_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
-            lib.litexnn_set_max_k_chunk.restype  = None
-            lib.litexnn_set_cmd_ring_enabled.argtypes = [ctypes.c_int]
-            lib.litexnn_set_cmd_ring_enabled.restype  = None
-            lib.litexnn_set_cmd_ring_buffer.argtypes  = [ctypes.c_void_p, ctypes.c_uint32]
-            lib.litexnn_set_cmd_ring_buffer.restype   = ctypes.c_int
+            lib.litenpu_init.restype = ctypes.c_int
+            lib.litenpu_run.argtypes = [ctypes.POINTER(CContext), ctypes.c_void_p, ctypes.c_void_p]
+            lib.litenpu_run.restype  = ctypes.c_int
+            lib.litenpu_set_max_k_chunk.argtypes = [ctypes.POINTER(CContext), ctypes.c_uint32]
+            lib.litenpu_set_max_k_chunk.restype  = None
+            lib.litenpu_set_cmd_ring_enabled.argtypes = [ctypes.c_int]
+            lib.litenpu_set_cmd_ring_enabled.restype  = None
+            lib.litenpu_set_cmd_ring_buffer.argtypes  = [ctypes.c_void_p, ctypes.c_uint32]
+            lib.litenpu_set_cmd_ring_buffer.restype   = ctypes.c_int
             lib.rtl_bridge_configure.argtypes = [
                 ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
                 ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
@@ -1195,7 +1195,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
         cmdq_executor = None,
         cmd_ring: bool = True,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Run `litexnn_run` while executing hardware `CommandRing` batches (or legacy tile jobs)."""
+        """Run `litenpu_run` while executing hardware `CommandRing` batches (or legacy tile jobs)."""
         hdr       = PackageHeader.unpack(pkg_bytes)
         out_np_dt = np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8
         ring_cap  = 2048
@@ -1283,31 +1283,31 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
             ctypes.cast(_flush_cb, ctypes.c_void_p),
             ctypes.cast(_cmdq_cb, ctypes.c_void_p) if use_ring else None,
         )
-        self.lib.litexnn_set_cmd_ring_enabled(1 if use_ring else 0)
-        self.lib.litexnn_set_cmd_ring_buffer(dram.addr + ring_off, ring_cap)
+        self.lib.litenpu_set_cmd_ring_enabled(1 if use_ring else 0)
+        self.lib.litenpu_set_cmd_ring_buffer(dram.addr + ring_off, ring_cap)
         try:
             ctx = CContext()
             rc  = int(
-                self.lib.litexnn_init(
+                self.lib.litenpu_init(
                     ctypes.byref(ctx), dram.addr + pkg_off, len(pkg_bytes),
                     dram.addr + arena_off, hdr.arena_bytes,
                 )
             )
-            if rc != LITEXNN_OK:
-                raise RuntimeError(f"RTL-bridged litexnn_init failed with rc={rc} on {cfg.features_expr}.")
+            if rc != LITENPU_OK:
+                raise RuntimeError(f"RTL-bridged litenpu_init failed with rc={rc} on {cfg.features_expr}.")
             if max_k_chunk > 0:
-                self.lib.litexnn_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
-            rc = int(self.lib.litexnn_run(ctypes.byref(ctx), dram.addr + in_off, dram.addr + out_off))
+                self.lib.litenpu_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
+            rc = int(self.lib.litenpu_run(ctypes.byref(ctx), dram.addr + in_off, dram.addr + out_off))
             if cb_error:
                 raise cb_error[0]
-            if rc != LITEXNN_OK:
-                raise RuntimeError(f"RTL-bridged litexnn_run failed with rc={rc} on {cfg.features_expr}.")
+            if rc != LITENPU_OK:
+                raise RuntimeError(f"RTL-bridged litenpu_run failed with rc={rc} on {cfg.features_expr}.")
             _flush_cb()
             if cb_error:
                 raise cb_error[0]
         finally:
-            self.lib.litexnn_set_cmd_ring_buffer(None, 0)
-            self.lib.litexnn_set_cmd_ring_enabled(1)
+            self.lib.litenpu_set_cmd_ring_buffer(None, 0)
+            self.lib.litenpu_set_cmd_ring_enabled(1)
             self.lib.rtl_bridge_configure(0, 0, 0, 0, 0, 0, 0, None, None)
 
         out_raw = dram.read_bytes(hdr.output_bytes, out_off)
@@ -2017,7 +2017,7 @@ def _wait_client_idle_resilient(
             client.ser.reset_input_buffer()
         time.sleep(poll_interval)
     raise TimeoutError(
-        f"Timed out waiting for LiteXNN scheduler idle ({timeout}s); last_err={last_err!r}."
+        f"Timed out waiting for LiteNPU scheduler idle ({timeout}s); last_err={last_err!r}."
     )
 
 
@@ -2040,7 +2040,7 @@ def resolve_or_rebuild_scheduler_firmware(
     sched_debug: SchedDebugLevel | int | str | None = None,
     rebuild_firmware: bool | None = None,
 ) -> Path | None:
-    """Return an up-to-date `litexnn_scheduler_fw.bin`, rebuilding out-of-tree into `work_dir` if stale.
+    """Return an up-to-date `litenpu_scheduler_fw.bin`, rebuilding out-of-tree into `work_dir` if stale.
 
     Never modifies `hw_path` (preserving read-only baseline `--hw-dir` directories).
     """
@@ -2049,7 +2049,7 @@ def resolve_or_rebuild_scheduler_firmware(
         sched_debug if sched_debug is not None else soc_meta.get("sched_debug", SchedDebugLevel.INFO)
     )
     orig_fw_str = soc_meta.get("scheduler_fw_path")
-    orig_fw     = Path(orig_fw_str) if orig_fw_str else (hw_path / "litexnn_scheduler_fw.bin")
+    orig_fw     = Path(orig_fw_str) if orig_fw_str else (hw_path / "litenpu_scheduler_fw.bin")
 
     if rebuild_firmware is False:
         return orig_fw if orig_fw.is_file() else None
@@ -2073,7 +2073,7 @@ def resolve_or_rebuild_scheduler_firmware(
         return orig_fw
 
     out_fw_dir  = (work_dir.resolve() / "rebuilt_fw" / f"{hw_path.name}_{dbg_lvl.name.lower()}").resolve()
-    rebuilt_bin = out_fw_dir / "litexnn_scheduler_fw.bin"
+    rebuilt_bin = out_fw_dir / "litenpu_scheduler_fw.bin"
     if rebuild_firmware is None and rebuilt_bin.is_file() and rebuilt_bin.stat().st_mtime >= src_mtime:
         return rebuilt_bin
 

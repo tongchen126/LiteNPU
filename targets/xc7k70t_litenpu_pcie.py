@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 
 #
-# This file is part of LiteXNN.
+# This file is part of LiteNPU.
 #
-# Copyright (c) 2026 LiteXNN Contributors
+# Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# LiteXNN PCIe Gen2 x4 FPGA Accelerator SoC Target for HyVision System HVS PCIe-OPT01 REV.F
+# LiteNPU PCIe Gen2 x4 FPGA Accelerator SoC Target for HyVision System HVS PCIe-OPT01 REV.F
 # (`XC7K70T-FBG676-1`, Phase 1D-2.2).
 #
 # Architecture:
@@ -20,7 +20,7 @@
 #     all CSR/MSI state, logs XADC die temp/VCCINT, and idles passively for Host PCIe takeover).
 #   - Host PCIe Gen2 x4 Subsystem (`S7PCIEPHY`, 128-bit, 1 MiB BAR0 32-bit CSR MMIO + 128-bit
 #     `LitePCIeDMA` bridged directly to dedicated 128-bit `LiteDRAMNativePort`s via 64-bit
-#     `VRAMDMABridge`, plus `MSIPulseRearmAdapter` wiring `LiteXNNCore.irq` into `LitePCIeMSI`).
+#     `VRAMDMABridge`, plus `MSIPulseRearmAdapter` wiring `LiteNPUCore.irq` into `LitePCIeMSI`).
 #
 
 import importlib.util
@@ -28,16 +28,16 @@ import os
 import subprocess
 import sys
 
-_LITEXNN_ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-_LITEX_TEST_DIR = os.path.abspath(os.path.join(_LITEXNN_ROOT, ".."))
+_LITENPU_ROOT   = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+_LITEX_TEST_DIR = os.path.abspath(os.path.join(_LITENPU_ROOT, ".."))
 if _LITEX_TEST_DIR not in sys.path:
     sys.path.insert(0, _LITEX_TEST_DIR)
-if importlib.util.find_spec("litexnn") is None:
+if importlib.util.find_spec("litenpu") is None:
     _spec = importlib.util.spec_from_file_location(
-        "litexnn", os.path.join(_LITEXNN_ROOT, "__init__.py"), submodule_search_locations=[_LITEXNN_ROOT]
+        "litenpu", os.path.join(_LITENPU_ROOT, "__init__.py"), submodule_search_locations=[_LITENPU_ROOT]
     )
     _mod = importlib.util.module_from_spec(_spec)
-    sys.modules["litexnn"] = _mod
+    sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
 from migen import *
@@ -63,7 +63,7 @@ from litedram.phy import s7ddrphy
 from litepcie.phy.s7pciephy import S7PCIEPHY
 from litepcie.software import generate_litepcie_software
 
-from litexnn.soc import MSIPulseRearmAdapter, VRAMDMABridge, add_litexnn
+from litenpu.soc import MSIPulseRearmAdapter, VRAMDMABridge, add_litenpu
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -118,9 +118,9 @@ class _CRG(LiteXModule):
 
         self.idelayctrl = S7IDELAYCTRL(self.cd_idelay)
 
-# LiteXNNPCIeSoC -----------------------------------------------------------------------------------
+# LiteNPUPCIeSoC -----------------------------------------------------------------------------------
 
-class LiteXNNPCIeSoC(SoCCore):
+class LiteNPUPCIeSoC(SoCCore):
     def __init__(
         self,
         toolchain            = "vivado",
@@ -178,7 +178,7 @@ class LiteXNNPCIeSoC(SoCCore):
         npu_tag = f" NPU-{eff_npu_freq/1e6:.1f}MHz" if self.crg.has_npu_cd else ""
         kwargs.setdefault(
             "ident",
-            f"LiteXNN PCIe Gen2x{nlanes} SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b{npu_tag})",
+            f"LiteNPU PCIe Gen2x{nlanes} SoC on XC7K70T ({sys_clk_freq/1e6:.1f}MHz DDR2-{ddram_width}b{npu_tag})",
         )
         SoCCore.__init__(
             self,
@@ -198,7 +198,7 @@ class LiteXNNPCIeSoC(SoCCore):
 
         # 32-bit DDR2-800 SDRAM (256 MiB Device-Local VRAM) ----------------------------------------
         if self.integrated_main_ram_size:
-            raise ValueError("LiteXNNPCIeSoC requires external DDR2 SDRAM (`integrated_main_ram_size == 0`).")
+            raise ValueError("LiteNPUPCIeSoC requires external DDR2 SDRAM (`integrated_main_ram_size == 0`).")
 
         ddram_pads = platform.request("ddram")
         chip1_pads = platform.request("ddram_chip1")
@@ -289,10 +289,10 @@ class LiteXNNPCIeSoC(SoCCore):
                     o_DATAOUT               = pad,
                 )
 
-        # LiteXNN Hardware Tile Engine + Strided TensorDMA + On-Chip Scratchpad --------------------
-        add_litexnn(
+        # LiteNPU Hardware Tile Engine + Strided TensorDMA + On-Chip Scratchpad --------------------
+        add_litenpu(
             self,
-            name                = "litexnn",
+            name                = "litenpu",
             mode                = "native",
             mem_is_device_local = True,
             vram_bytes          = vram_bytes,
@@ -312,10 +312,10 @@ class LiteXNNPCIeSoC(SoCCore):
             small_ram_style     = small_ram_style,
         )
 
-        # Level-to-MSI Pulse Re-Arm Adapter (`LiteXNNCore.irq -> LitePCIeMSI`) ---------------------
-        self.litexnn_msi = MSIPulseRearmAdapter(
-            level_irq            = self.litexnn.irq,
-            w1c_ack_stb          = self.litexnn.engine.irq_status,
+        # Level-to-MSI Pulse Re-Arm Adapter (`LiteNPUCore.irq -> LitePCIeMSI`) ---------------------
+        self.litenpu_msi = MSIPulseRearmAdapter(
+            level_irq            = self.litenpu.irq,
+            w1c_ack_stb          = self.litenpu.engine.irq_status,
             rearm_timeout_cycles = msi_rearm_cycles,
         )
 
@@ -337,7 +337,7 @@ class LiteXNNPCIeSoC(SoCCore):
             dma_buffering_depth  = dma_buffering_depth,
             with_dma_loopback    = False,
             with_msi             = True,
-            msis                 = {"LITEXNN": self.litexnn_msi.msi_pulse},
+            msis                 = {"LITENPU": self.litenpu_msi.msi_pulse},
         )
         # Note: `SoCCore.add_pcie()` adds false-path constraints between `cd_sys` and `cd_pcie`;
         # also isolate `cd_npu` from `cd_pcie` when asynchronous `cd_npu` is synthesized.
@@ -354,8 +354,8 @@ class LiteXNNPCIeSoC(SoCCore):
             fifo_depth = dma_fifo_depth,
             vram_bytes = vram_bytes,
         )
-        self.add_constant("LITEXNN_PCIE_LANES",      nlanes)
-        self.add_constant("LITEXNN_PCIE_BAR0_BYTES", 0x10_0000)
+        self.add_constant("LITENPU_PCIE_LANES",      nlanes)
+        self.add_constant("LITENPU_PCIE_BAR0_BYTES", 0x10_0000)
 
         # SPI Flash --------------------------------------------------------------------------------
         if with_spi_flash:
@@ -383,7 +383,7 @@ class LiteXNNPCIeSoC(SoCCore):
         if not self.builder.compile_software or not self.integrated_rom_size:
             return
 
-        rom_src_dir = os.path.join(_LITEXNN_ROOT, "software", "pcie_boot_rom")
+        rom_src_dir = os.path.join(_LITENPU_ROOT, "software", "pcie_boot_rom")
         rom_out_dir = os.path.join(self.builder.software_dir, "pcie_boot_rom")
         os.makedirs(rom_out_dir, exist_ok=True)
         cpu_count = os.cpu_count() or 1
@@ -417,7 +417,7 @@ class LiteXNNPCIeSoC(SoCCore):
 
 def main():
     from litex.build.parser import LiteXArgumentParser
-    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteXNN PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
+    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",         default=100e6, type=float,                                   help="System clock frequency in Hz.")
     parser.add_target_argument("--npu-clk-freq",         default=133333333.0, type=float,                             help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
     parser.add_target_argument("--ddram-width",          default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")
@@ -426,14 +426,14 @@ def main():
     parser.add_target_argument("--dma-buffering-depth",  default=1024, type=int,                                      help="LitePCIeDMA stream buffering FIFO size in bytes.")
     parser.add_target_argument("--max-pending-requests", default=4, type=int,                                         help="Maximum in-flight PCIe non-posted read requests.")
     parser.add_target_argument("--msi-rearm-cycles",     default=100000, type=int,                                    help="MSIPulseRearmAdapter fallback re-arm timeout in sys_clk cycles.")
-    parser.add_target_argument("--features",             default="CNN", type=str,                                     help="LiteXNN HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
+    parser.add_target_argument("--features",             default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
     parser.add_target_argument("--tile-m",               default=16, type=int,                                        help="TileEngine output-stationary M tile height.")
     parser.add_target_argument("--tile-n",               default=16, type=int,                                        help="TileEngine output-stationary N tile width.")
     parser.add_target_argument("--tile-k",               default=16, type=int,                                        help="TileEngine reduction K sub-tile depth.")
     parser.add_target_argument("--simd-k",               default=8, type=int,                                         help="SIMD INT8 dot-product width per PE lane.")
     parser.add_target_argument("--lanes-n",              default=8, type=int,                                         help="Number of parallel output-channel PE lanes.")
     parser.add_target_argument("--dma-fifo-depth",       default=32, type=int,                                        help="TensorDMA and VRAMDMABridge stream FIFO depth.")
-    parser.add_target_argument("--onchip-arena-kb",      default=64, type=int,                                        help="LiteXNN on-chip Block-RAM activation scratchpad in KiB.")
+    parser.add_target_argument("--onchip-arena-kb",      default=64, type=int,                                        help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
     parser.add_target_argument("--phys-addr-width",      default=48, type=int,                                        help="Physical DMA byte address width in bits (32..64).")
     parser.add_target_argument("--w4-dsp-lanes",         default="8", type=str,                                       help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
     parser.add_target_argument("--small-ram-style",      default="block", choices=["auto", "block", "distributed"],   help="Synthesis ram_style for small <=2-port synchronous RAMs.")
@@ -462,7 +462,7 @@ def main():
     )
     args = parser.parse_args()
 
-    soc = LiteXNNPCIeSoC(
+    soc = LiteNPUPCIeSoC(
         toolchain            = args.toolchain,
         sys_clk_freq         = args.sys_clk_freq,
         npu_clk_freq         = args.npu_clk_freq,
