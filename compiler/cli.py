@@ -9,6 +9,7 @@
 """Command-line interface (`compiler/cli.py`) for compiling ONNX QDQ/QLinear models to `litenpu_pkg.bin`."""
 
 import argparse
+import dataclasses
 import importlib.util
 import json
 import sys
@@ -47,6 +48,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--simd-k",        default=None, type=int,      help="Hardware inner dot-product width (SIMD_K).")
     parser.add_argument("--lanes-n",       default=None, type=int,      help="Hardware parallel output channel lanes (LANES_N).")
     parser.add_argument("--dma-bus-width", default=None, type=int, choices=[32, 64, 128, 256], help="DMA data bus width in bits.")
+    parser.add_argument("--num-engines",   default=None, type=int,      help="Number of hardware tile engine instances.")
     parser.add_argument("--quiet",         action="store_true",         help="Suppress JSON summary on stdout.")
     return parser
 
@@ -56,19 +58,27 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     base_cfg = load_hw_config_from_dir(args.hw_dir) if args.hw_dir is not None else HardwareConfig()
-    feats = HWFeature.parse(args.features) if args.features is not None else base_cfg.features
+    overrides = {}
+    if args.tile_m is not None:
+        overrides["tile_m"] = args.tile_m
+    if args.tile_n is not None:
+        overrides["tile_n"] = args.tile_n
+    if args.tile_k is not None:
+        overrides["tile_k"] = args.tile_k
+    if args.simd_k is not None:
+        overrides["simd_k"] = args.simd_k
+    if args.lanes_n is not None:
+        overrides["lanes_n"] = args.lanes_n
+    if args.dma_bus_width is not None:
+        overrides["dma_bus_width"] = args.dma_bus_width
+    if args.num_engines is not None:
+        overrides["num_engines"] = args.num_engines
+    if args.features is not None:
+        overrides["features"] = HWFeature.parse(args.features)
+        overrides["supported_dtypes"] = None
 
-    hw_cfg = HardwareConfig(
-        abi_version   = base_cfg.abi_version,
-        tile_m        = args.tile_m        if args.tile_m        is not None else base_cfg.tile_m,
-        tile_n        = args.tile_n        if args.tile_n        is not None else base_cfg.tile_n,
-        tile_k        = args.tile_k        if args.tile_k        is not None else base_cfg.tile_k,
-        simd_k        = args.simd_k        if args.simd_k        is not None else base_cfg.simd_k,
-        lanes_n       = args.lanes_n       if args.lanes_n       is not None else base_cfg.lanes_n,
-        dma_bus_width = args.dma_bus_width if args.dma_bus_width is not None else base_cfg.dma_bus_width,
-        num_engines   = base_cfg.num_engines,
-        features      = feats,
-    )
+    hw_cfg = dataclasses.replace(base_cfg, **overrides)
+    hw_cfg.validate()
     compiled = compile_onnx_to_package(
         onnx_path             = args.model,
         hw_config             = hw_cfg,

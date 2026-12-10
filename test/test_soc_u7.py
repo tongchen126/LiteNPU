@@ -171,8 +171,14 @@ class TestSoCU7(unittest.TestCase):
             self.assertEqual(issues, [], f"{script_name} reported issues: {issues}")
 
         # Enforce zero Python `import` coupling to `targets/` across all library/deploy/bench/test modules.
-        scan_dirs = ("compiler", "core", "frontend", "soc", "software", "deploy", "bench", "test")
-        forbidden = ("litenpu.targets", "targets.xc7k70t_litenpu", "xc7k70t_litenpu")
+        scan_dirs = ("compiler", "core", "frontend", "soc", "software", "driver", "demo", "deploy", "bench", "test")
+        forbidden = (
+            "litenpu.targets",
+            "targets.xc7k70t_litenpu",
+            "xc7k70t_litenpu",
+            "targets.zynq_litenpu_axi",
+            "zynq_litenpu_axi",
+        )
         for sub in scan_dirs:
             sub_dir = _LITENPU_DIR / sub
             if not sub_dir.is_dir():

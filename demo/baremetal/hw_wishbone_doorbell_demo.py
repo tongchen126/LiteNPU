@@ -64,7 +64,7 @@ from test.test_runtime_u6 import _assemble_pkg
 
 # LiteNPU CSR Byte Offsets (32-bit CSR data width) -------------------------------------------------
 
-CSR_IRQ_STATUS_OFF         = 0xA4  # W1C interrupt status (`IRQ_FENCE_DONE` = bit 1)
+CSR_IRQ_STATUS_OFF         = 0xA4  # W1C interrupt status (`IRQ_FENCE_DONE` = bit 0)
 CSR_IRQ_ENABLE_OFF         = 0xA8  # Interrupt enable mask
 CSR_CMDQ_RING_BASE_LO_OFF  = 0xC0  # 64B-aligned ring buffer base [31:0]
 CSR_CMDQ_RING_BASE_HI_OFF  = 0xC4  # 64B-aligned ring buffer base [63:32]

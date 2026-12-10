@@ -83,12 +83,12 @@
 
 #define POLL_LIMIT_CYCLES      20000000UL
 
-static inline uint32_t lxnn_rd(uint32_t off)
+static inline uint32_t litenpu_rd(uint32_t off)
 {
     return *(volatile const uint32_t *)((uintptr_t)CSR_LITENPU_BASE + (uintptr_t)off);
 }
 
-static inline void lxnn_wr(uint32_t off, uint32_t val)
+static inline void litenpu_wr(uint32_t off, uint32_t val)
 {
     *(volatile uint32_t *)((uintptr_t)CSR_LITENPU_BASE + (uintptr_t)off) = val;
 }
@@ -193,13 +193,13 @@ static void pack_weight_tile(
 
 static void reset_litenpu_for_host(void)
 {
-    lxnn_wr(REG_IRQ_ENABLE_OFF, 0u);
-    lxnn_wr(REG_CMDQ_CTRL_OFF, LITENPU_CMDQ_CTRL_ABORT);
-    lxnn_wr(REG_CTRL_OFF, LITENPU_CTRL_SOFT_RESET);
+    litenpu_wr(REG_IRQ_ENABLE_OFF, 0u);
+    litenpu_wr(REG_CMDQ_CTRL_OFF, LITENPU_CMDQ_CTRL_ABORT);
+    litenpu_wr(REG_CTRL_OFF, LITENPU_CTRL_SOFT_RESET);
 
     for (uint32_t poll = 0u; poll < POLL_LIMIT_CYCLES; ++poll) {
-        uint32_t st  = lxnn_rd(REG_STATUS_OFF);
-        uint32_t qst = lxnn_rd(REG_CMDQ_STATUS_OFF);
+        uint32_t st  = litenpu_rd(REG_STATUS_OFF);
+        uint32_t qst = litenpu_rd(REG_CMDQ_STATUS_OFF);
         if (((st & LITENPU_STATUS_BUSY) == 0u) &&
             ((qst & LITENPU_CMDQ_STATUS_BUSY) == 0u) &&
             ((qst & LITENPU_CMDQ_STATUS_IDLE) != 0u)) {
@@ -208,14 +208,14 @@ static void reset_litenpu_for_host(void)
     }
 
     for (uint32_t s = 0u; s < 8u; ++s) {
-        lxnn_wr(REG_BASE_REG0_LO_OFF + (s * 8u),      0u);
-        lxnn_wr(REG_BASE_REG0_LO_OFF + (s * 8u) + 4u, 0u);
+        litenpu_wr(REG_BASE_REG0_LO_OFF + (s * 8u),      0u);
+        litenpu_wr(REG_BASE_REG0_LO_OFF + (s * 8u) + 4u, 0u);
     }
-    lxnn_wr(REG_CMDQ_RING_BASE_LO_OFF, 0u);
-    lxnn_wr(REG_CMDQ_RING_BASE_HI_OFF, 0u);
-    lxnn_wr(REG_CMDQ_RING_ORDER_OFF, LITENPU_CMDQ_DEFAULT_RING_ORDER);
-    lxnn_wr(REG_DMA_TIMEOUT_OFF, LITENPU_DMA_TIMEOUT_DEFAULT);
-    lxnn_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
+    litenpu_wr(REG_CMDQ_RING_BASE_LO_OFF, 0u);
+    litenpu_wr(REG_CMDQ_RING_BASE_HI_OFF, 0u);
+    litenpu_wr(REG_CMDQ_RING_ORDER_OFF, LITENPU_CMDQ_DEFAULT_RING_ORDER);
+    litenpu_wr(REG_DMA_TIMEOUT_OFF, LITENPU_DMA_TIMEOUT_DEFAULT);
+    litenpu_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
 
 #ifdef CSR_VRAM_DMA_BASE
     vram_dma_h2c_ctrl_write(1u << 1); /* abort/clear H2C */
@@ -274,12 +274,12 @@ static void print_pcie_phy_status(void)
 
 static int verify_csrs_and_run_selftest(void)
 {
-    uint32_t caps0     = lxnn_rd(REG_CAPS0_OFF);
-    uint32_t caps1     = lxnn_rd(REG_CAPS1_OFF);
-    uint32_t feat_mask = lxnn_rd(REG_FEATURE_MASK_OFF);
-    uint32_t topo      = lxnn_rd(REG_TOPOLOGY_INFO_OFF);
-    uint32_t vram_lo   = lxnn_rd(REG_VRAM_BYTES_LO_OFF);
-    uint32_t vram_hi   = lxnn_rd(REG_VRAM_BYTES_HI_OFF);
+    uint32_t caps0     = litenpu_rd(REG_CAPS0_OFF);
+    uint32_t caps1     = litenpu_rd(REG_CAPS1_OFF);
+    uint32_t feat_mask = litenpu_rd(REG_FEATURE_MASK_OFF);
+    uint32_t topo      = litenpu_rd(REG_TOPOLOGY_INFO_OFF);
+    uint32_t vram_lo   = litenpu_rd(REG_VRAM_BYTES_LO_OFF);
+    uint32_t vram_hi   = litenpu_rd(REG_VRAM_BYTES_HI_OFF);
     uint64_t vram_sz   = ((uint64_t)vram_hi << 32) | (uint64_t)vram_lo;
 
     uint32_t abi       = (caps0 >> 24) & 0xFFu;
@@ -472,42 +472,42 @@ static int verify_csrs_and_run_selftest(void)
     sync_caches_after_cpu_write();
 
     /* Configure `CommandRing v2` & ring `wptr` doorbell (`irq_enable = 0` so zero premature MSI) */
-    lxnn_wr(REG_IRQ_ENABLE_OFF, 0u);
-    lxnn_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
-    lxnn_wr(REG_CMDQ_RING_BASE_LO_OFF, (uint32_t)(TEST_RING_VRAM_BASE & 0xFFFFFFFFULL));
-    lxnn_wr(REG_CMDQ_RING_BASE_HI_OFF, (uint32_t)((TEST_RING_VRAM_BASE >> 32) & 0xFFFFFFFFULL));
-    lxnn_wr(REG_CMDQ_RING_ORDER_OFF, TEST_RING_ORDER);
-    lxnn_wr(REG_CMDQ_WPTR_OFF, wptr);
+    litenpu_wr(REG_IRQ_ENABLE_OFF, 0u);
+    litenpu_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
+    litenpu_wr(REG_CMDQ_RING_BASE_LO_OFF, (uint32_t)(TEST_RING_VRAM_BASE & 0xFFFFFFFFULL));
+    litenpu_wr(REG_CMDQ_RING_BASE_HI_OFF, (uint32_t)((TEST_RING_VRAM_BASE >> 32) & 0xFFFFFFFFULL));
+    litenpu_wr(REG_CMDQ_RING_ORDER_OFF, TEST_RING_ORDER);
+    litenpu_wr(REG_CMDQ_WPTR_OFF, wptr);
 
     int timed_out = 1;
     for (uint32_t poll = 0u; poll < POLL_LIMIT_CYCLES; ++poll) {
-        uint32_t qst = lxnn_rd(REG_CMDQ_STATUS_OFF);
+        uint32_t qst = litenpu_rd(REG_CMDQ_STATUS_OFF);
         if ((qst & LITENPU_CMDQ_STATUS_ERR) != 0u) {
             printf("[PCIE-BOOT] CMDQ_ERR: qst=0x%08" PRIx32 " err_idx=%" PRIu32 "\n",
-                qst, lxnn_rd(REG_CMDQ_ERR_IDX_OFF));
+                qst, litenpu_rd(REG_CMDQ_ERR_IDX_OFF));
             return -2;
         }
         if (((qst & LITENPU_CMDQ_STATUS_BUSY) == 0u) &&
             ((qst & LITENPU_CMDQ_STATUS_IDLE) != 0u) &&
-            (lxnn_rd(REG_CMDQ_RPTR_OFF) == wptr)) {
+            (litenpu_rd(REG_CMDQ_RPTR_OFF) == wptr)) {
             timed_out = 0;
             break;
         }
     }
     if (timed_out) {
         printf("[PCIE-BOOT] CMDQ_TIMEOUT: rptr=%" PRIu32 "/%" PRIu32 " qst=0x%08" PRIx32 "\n",
-            lxnn_rd(REG_CMDQ_RPTR_OFF), wptr, lxnn_rd(REG_CMDQ_STATUS_OFF));
+            litenpu_rd(REG_CMDQ_RPTR_OFF), wptr, litenpu_rd(REG_CMDQ_STATUS_OFF));
         return -3;
     }
 
     /* Verify `OP_SET_BASE` CSR readback, `completed_seq`, `irq_status` `FENCE_DONE`, and `W1C` clear */
-    uint32_t seq      = lxnn_rd(REG_CMDQ_COMPLETED_SEQ_OFF);
-    uint32_t irq_st   = lxnn_rd(REG_IRQ_STATUS_OFF);
-    uint32_t b3_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_INPUT * 8u);
-    uint32_t b1_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_WEIGHTS * 8u);
-    uint32_t b4_lo    = lxnn_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_OUTPUT * 8u);
-    uint32_t hw_cyc   = lxnn_rd(REG_PERF_CYCLES_OFF);
-    uint32_t hw_stall = lxnn_rd(REG_PERF_STALL_OFF);
+    uint32_t seq      = litenpu_rd(REG_CMDQ_COMPLETED_SEQ_OFF);
+    uint32_t irq_st   = litenpu_rd(REG_IRQ_STATUS_OFF);
+    uint32_t b3_lo    = litenpu_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_INPUT * 8u);
+    uint32_t b1_lo    = litenpu_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_WEIGHTS * 8u);
+    uint32_t b4_lo    = litenpu_rd(REG_BASE_REG0_LO_OFF + (uint32_t)LITENPU_SPACE_OUTPUT * 8u);
+    uint32_t hw_cyc   = litenpu_rd(REG_PERF_CYCLES_OFF);
+    uint32_t hw_stall = litenpu_rd(REG_PERF_STALL_OFF);
 
     if (seq != 1u ||
         (irq_st & LITENPU_IRQ_FENCE_DONE) == 0u ||
@@ -521,9 +521,9 @@ static int verify_csrs_and_run_selftest(void)
         return -4;
     }
 
-    lxnn_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE);
-    if ((lxnn_rd(REG_IRQ_STATUS_OFF) & (LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT)) != 0u) {
-        printf("[PCIE-BOOT] W1C_CLEAR_FAIL: irq_st=0x%" PRIx32 "\n", lxnn_rd(REG_IRQ_STATUS_OFF));
+    litenpu_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE);
+    if ((litenpu_rd(REG_IRQ_STATUS_OFF) & (LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT)) != 0u) {
+        printf("[PCIE-BOOT] W1C_CLEAR_FAIL: irq_st=0x%" PRIx32 "\n", litenpu_rd(REG_IRQ_STATUS_OFF));
         return -5;
     }
 

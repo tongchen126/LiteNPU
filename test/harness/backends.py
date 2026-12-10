@@ -2022,7 +2022,7 @@ def _wait_client_idle_resilient(
 
 
 def _latest_software_source_mtime() -> float:
-    """Return latest mtime across `software/include`, `software/src`, and `software/firmware`."""
+    """Return latest mtime across `software/include`, `software/src`, and `test/baremetal_lxsl/firmware`."""
     latest = 0.0
     for root_dir in (Path(get_include_dir()), Path(get_src_dir()), Path(get_firmware_dir())):
         if not root_dir.is_dir():

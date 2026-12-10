@@ -29,6 +29,8 @@ test/
 │   ├── backends.py                     # Unified runners: `ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`
 │   ├── pipeline.py                     # Multi-tier 0-ULP comparator (`TierMismatchError`), fallback & caps verifier
 │   └── cli.py                          # CLI parser & batch runner (`python3 -m test.harness.cli ...`)
+├── baremetal_lxsl/                     # Standalone bare-metal `LXSL` UART scheduler firmware (`firmware/` -> `litenpu_scheduler_fw.bin`)
+├── pkg_compiler/                       # Thin compatibility re-export shim of `litenpu.compiler` for v4 package test harnesses
 ├── c_fixtures/                         # Compile-time C11 `sizeof`/`offsetof` ABI checks & mock LiteX CSR headers
 ├── stage/                              # Local untracked archive of historical `test_phase1..4_*.py` (NO `__init__.py`)
 ├── test_common_abi.py                  # DTypes, 64B `PackageHeader`/`LayerDesc`/`JobDesc` round-trip, C ABI & requant
@@ -43,6 +45,7 @@ test/
 ├── test_cmd_ring.py                    # 64B `CommandRing` ABI, 2-cycle inter-tile auto-dispatch, fault halt & cross-layer 0-ULP
 ├── test_p1_2_pipeline.py               # `Spatial2DUnit` Block-RAM line buffer, `PointwiseEngine` streaming & `REUSE_EPI` 0-ULP
 ├── test_p2_1_p3_1.py                   # `PAD64` `+64B` stride, `TILE_BLOCKED` 256B bursts, `OnChipArenaScratchpad`, `cd_npu` CDC & XADC
+├── test_v4_*.py                        # v4 48b/64b `BASE_REG`, `CommandRing v2` CDC, Causal Softmax, Gather, Zynq AXI, PCIe & C99 driver suites
 └── test_e2e_operator_matrix.py         # Canonical multi-scale × 6-distribution × fallback × `xsim` 0-ULP matrix
 ```
 
@@ -88,7 +91,7 @@ python3 test/verify_harness.py \
 
 ### Tier C — On-Board Physical FPGA Verification (`XC7K70T` Volatile SRAM `--load`)
 > **Hardware Mutex Rule**: Physical FPGA JTAG (`openFPGALoader`) and UART (`/dev/ttyUSB0`) access MUST run strictly serially in a single process — never invoke `--tiers ...,fpga` concurrently across parallel subagents, and never use `--flash`.
-> Note: When `--hw-dir` contains `soc/software/include/generated/csr.h` and `software/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
+> Note: When `--hw-dir` contains `soc/software/include/generated/csr.h` and `software/` or `test/baremetal_lxsl/firmware/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
 
 ```sh
 # Batch-compile, upload via SFL, execute on physical FPGA silicon, and assert 0-ULP vs Emulator/IR/C

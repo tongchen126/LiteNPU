@@ -86,11 +86,11 @@ LiteNPU/                                    # Package root (`import litenpu`)
 ├── frontend/                               # [U5] `litenpu.frontend`: 2D strided `TensorDMA`
 │   ├── __init__.py
 │   └── dma.py
-├── software/                               # [U6] `litenpu.software`: VexRiscv bare-metal C99 runtime, scheduler & FW
+├── software/                               # [U6] `litenpu.software`: VexRiscv bare-metal C99 runtime, scheduler & boot ROM
 │   ├── __init__.py
 │   ├── include/
 │   ├── src/                                # `litenpu_runtime.c`, `litenpu_hw_dispatch.c`, CPU ops, loader & HALs
-│   └── firmware/                           # Model-agnostic persistent RV32 scheduler firmware (`litenpu_scheduler_fw.bin`)
+│   └── pcie_boot_rom/                      # Freestanding RV32 PCIe DDR2 calibration & CommandRing v2 self-test ROM
 ├── driver/                                 # `litenpu.driver`: Unified C driver & hardware backends
 ├── demo/                                   # `litenpu.demo`: Multi-platform demos & `litenpu_demo_suite`
 ├── soc/                                    # [U7] `litenpu.soc`: `LiteNPUCore` & `add_litenpu(soc)`
@@ -127,8 +127,10 @@ LiteNPU/                                    # Package root (`import litenpu`)
     ├── README.md                           # `test/` vs `bench/` boundary, file map, tiered commands & Stage B cookbook
     ├── verify_harness.py                   # Parameterized multi-tier CLI (`python3 test/verify_harness.py`)
     ├── harness/                            # Reusable `ir`/`emulator`/`c_sw`/`migen_sim`/`xsim`/`fpga` 0-ULP harness
+    ├── baremetal_lxsl/firmware/            # Model-agnostic persistent RV32 `LXSL` scheduler firmware (`litenpu_scheduler_fw.bin`)
+    ├── pkg_compiler/                       # Compatibility re-export shim of `litenpu.compiler` for v4 package test harnesses
     ├── c_fixtures/                         # C11 ABI layout checks & mock LiteX headers
-    └── test_*.py                           # Canonical ABI, Compiler, Core RTL, DMA, Runtime, SoC & E2E Matrix suites
+    └── test_*.py                           # Canonical ABI, Compiler, Core RTL, DMA, Runtime, SoC, v4 & E2E Matrix suites
 ```
 
 ---
@@ -138,7 +140,7 @@ LiteNPU/                                    # Package root (`import litenpu`)
 1. **LiteX Style** (upstream `litex/doc/{coding_style.md,architectural_style.md}`):
    - BSD-2-Clause header, `# Section ---` banners, `# # #` separator inside `LiteXModule.__init__`, named `CSRField` descriptions, explicit bit-widths on sums/shifts/products, and zero combinational `sink.ready <- sink.valid` loops.
 2. **Board Target Decoupling**:
-   - Never `import` anything from `targets/` inside `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `deploy/`, `bench/`, or `test/`. Always pass the LiteX build `--output-dir` (`csr.csv` / `hw_manifest.json`) between stages.
+   - Never `import` anything from `targets/` inside `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `driver/`, `demo/`, `deploy/`, `bench/`, or `test/`. Always pass the LiteX build `--output-dir` (`csr.csv` / `hw_manifest.json`) between stages.
 3. **Test Runner & Reusable Verification Harness** (see [`test/README.md`](./test/README.md) for full details & Stage B usage):
    ```sh
    source env.sh

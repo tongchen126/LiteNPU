@@ -61,7 +61,7 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
    - Exports hardware tile geometry and capabilities (`LITENPU_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, `NUM_ENGINES`, `DTYPE_MASK`, `main_ram` base/size) directly into `csr.csv` constants alongside `build_info.json`, `gateware/*.bit`, and `software/bios/bios.bin`.
 2. **Stage 1 (File 1) — Universal Hardware & Scheduler Firmware Builder (`deploy/build_hw.py`)**:
    - Invokes any board target script via subprocess (`--target ...`) or consumes an existing `--soc-dir`.
-   - Compiles the model-agnostic persistent RV32 scheduler firmware (`software/firmware/` -> `litenpu_scheduler_fw.bin` & `.elf`) against the generated LiteX headers and collects `fpga.bit` (SRAM), `fpga.bin` (SPI, if generated), `bios.bin` (ROM BIOS), `csr.csv`, and a self-describing `hw_manifest.json`.
+   - Compiles the model-agnostic persistent RV32 scheduler firmware (`test/baremetal_lxsl/firmware/` -> `litenpu_scheduler_fw.bin` & `.elf`) against the generated LiteX headers and collects `fpga.bit` (SRAM), `fpga.bin` (SPI, if generated), `bios.bin` (ROM BIOS), `csr.csv`, and a self-describing `hw_manifest.json`.
 3. **Stage 2 (File 2) — Board-Ready Deployment Bundle Generator (`deploy/bundle.py`)**:
    - Combines `--hw-dir` (or explicit `--bitstream`, `--firmware`, `--bios`, `--csr-csv`) with one or more `--model <[name=]path.onnx|.pkg.bin>` and optional initial `--input <[model=]path.npy|.npz|.bin>` into a standalone deployment folder used identically for production boot and hardware benchmarking:
      - `fpga.bit`, `bios.bin`, `boot.bin` (`0x40000000` scheduler FW), `job_table.bin` (`0x40040000`), `payload.bin` (`0x40100000` contiguous models + optional I/O tensors), `models/<name>.pkg.bin` + `<name>_meta.json`, `bundle_manifest.json`, and `boot.json`.
@@ -114,10 +114,10 @@ LiteNPU/                                    # Package root (`import litenpu`)
 │   └── engine.py                           # Top-level `TileEngine` matrix FSM & CSRs
 ├── frontend/                               # High-bandwidth memory movers
 │   └── dma.py                              # 2D strided `TensorDMA` (`LiteDRAMNativePort` / Wishbone)
-├── software/                               # Bare-metal C99 runtime & persistent RV32 firmware
+├── software/                               # Bare-metal C99 runtime, scheduler & PCIe boot ROM
 │   ├── include/                            # C99 runtime ABI, HAL & scheduler headers
 │   ├── src/                                # Graph executor, HW tile dispatchers, CPU fallback ops & HALs
-│   └── firmware/                           # Model-agnostic scheduler FW (`litenpu_scheduler_fw.bin`)
+│   └── pcie_boot_rom/                      # Freestanding RV32 PCIe DDR2 calibration & CommandRing v2 self-test ROM
 ├── driver/                                 # Unified C driver & hardware backends
 ├── demo/                                   # Multi-platform demos & `litenpu_demo_suite`
 ├── soc/                                    # LiteX SoC integration wrapper
@@ -150,7 +150,10 @@ LiteNPU/                                    # Package root (`import litenpu`)
     ├── README.md                           # `test/` vs `bench/` guide, file map & multi-tier CLI/API reference
     ├── verify_harness.py                   # Parameterized multi-tier 0-ULP CLI (`python3 test/verify_harness.py`)
     ├── harness/                            # Reusable `ir`/`emulator`/`c_sw`/`migen_sim`/`xsim`/`fpga` harness
-    └── test_*.py                           # ABI, Compiler, Core RTL, DMA, C99 Runtime, SoC & E2E Matrix suites
+    ├── baremetal_lxsl/firmware/            # Model-agnostic scheduler FW (`litenpu_scheduler_fw.bin`)
+    ├── pkg_compiler/                       # Compatibility re-export shim of `litenpu.compiler` for v4 package tests
+    ├── c_fixtures/                         # C11 ABI layout checks & mock LiteX headers
+    └── test_*.py                           # ABI, Compiler, Core RTL, DMA, C99 Runtime, SoC, v4 & E2E Matrix suites
 ```
 
 | Subsystem | Role |
@@ -158,7 +161,7 @@ LiteNPU/                                    # Package root (`import litenpu`)
 | `litenpu.compiler` | Parses ONNX QDQ graphs, packs weights to `[ceil(N/TN), ceil(K/TK), TK/SIMD_K, TN, SIMD_K]`, plans static arenas, emits `litenpu_pkg.bin`, and runs `GoldenTileEmulator`. |
 | `litenpu.core` | Hardware tile engine (`Unpack -> SIMD MAC -> INT32 Accum -> 64-bit Requant/Act Epilogue`) with cycle and memory-stall telemetry CSRs. |
 | `litenpu.frontend` | 2D strided `TensorDMA` binding directly to `LiteDRAMNativePort` (`128-bit` @ 100 MHz on 32-bit DDR2) with write-FIFO drain synchronization. |
-| `litenpu.software` | Portable C99 runtime (compiles for both host `gcc` native testing and `riscv64-unknown-elf-gcc` bare-metal) + persistent `LXSL` job scheduler firmware. |
+| `litenpu.software` | Portable C99 runtime (compiles for both host `gcc` native testing and `riscv64-unknown-elf-gcc` bare-metal), PCIe boot micro-core ROM (`software/pcie_boot_rom/`), and `LXSL` scheduler firmware builder (`test/baremetal_lxsl/firmware/`). |
 | `litenpu.driver` | Unified C driver, command builder, and hardware backends (`baremetal`, `pcie`, `zynq`, `riscv_linux`, `mock`). |
 | `litenpu.demo` | Multi-platform demo runners and shared `litenpu_demo_suite`. |
 | `litenpu.soc` | `LiteNPUCore` LiteX module & `add_litenpu(soc)` helper exporting hardware geometry CSRs (`csr.csv`). |
