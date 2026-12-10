@@ -34,11 +34,9 @@ if importlib.util.find_spec("litexnn") is None:
     sys.modules["litexnn"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litexnn.common import HWFeature, SchedDebugLevel, load_hw_config_from_dir
+from litexnn.common import HWFeature, SchedDebugLevel, get_tool_env, load_hw_config_from_dir
 from litexnn.deploy.transport import format_debug_commands, parse_soc_metadata
 from litexnn.software import build_scheduler_firmware
-
-_DEFAULT_VIVADO_DIR = Path("/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado")
 
 
 def _copy_if_different(src: str | Path | None, dst: Path) -> str | None:
@@ -79,12 +77,10 @@ def build_board_hardware(
         soc_build_dir = Path(soc_dir).resolve()
         if not (soc_build_dir / "csr.csv").is_file():
             raise FileNotFoundError(f"`--soc-dir` missing csr.csv: {soc_build_dir}")
+    elif target_script is None:
+        raise ValueError("Must provide either `target_script` (`--target`) or `soc_dir` (`--soc-dir`).")
     else:
-        resolved_target = (
-            Path(target_script).resolve()
-            if target_script is not None
-            else (_LITEXNN_ROOT / "targets" / "xc7k70t_litexnn.py").resolve()
-        )
+        resolved_target = Path(target_script).resolve()
         if not resolved_target.is_file():
             raise FileNotFoundError(f"Board target script not found: {resolved_target}")
 
@@ -96,14 +92,7 @@ def build_board_hardware(
         skip_run = reuse_bitstream and bool(existing_bits) and (soc_build_dir / "csr.csv").is_file()
 
         if not skip_run:
-            env         = os.environ.copy()
-            path_parts  = ["/root/conda_envs/litexR1/bin"]
-            if compile_gateware and shutil.which("vivado", path=env.get("PATH", "")) is None:
-                vivado_bin = _DEFAULT_VIVADO_DIR / "bin"
-                if vivado_bin.is_dir():
-                    path_parts.append(str(vivado_bin))
-                    env.setdefault("XILINX_VIVADO", str(_DEFAULT_VIVADO_DIR))
-            env["PATH"] = ":".join([*path_parts, env.get("PATH", "")])
+            env = get_tool_env(include_vivado=compile_gateware)
 
             extra_target_args = list(target_args or [])
             if parsed_feats is not None and not any(
@@ -229,7 +218,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description = "Build generic board bitstream, LiteX BIOS, and LiteXNN RV32 scheduler firmware (`hw_manifest.json`).",
     )
-    p.add_argument("--target",              default=None, type=Path,                help="Board SoC target `.py` script (default: `targets/xc7k70t_litexnn.py`).")
+    p.add_argument("--target",              default=None, type=Path,                help="Board SoC target `.py` script (required unless `--soc-dir` is given).")
     p.add_argument("--soc-dir",             default=None, type=Path,                help="Existing LiteX SoC `--output-dir` to package without re-running target script.")
     p.add_argument("--output-dir",          required=True, type=Path,               help="Destination hardware artifacts directory.")
     p.add_argument("--features",            default="CNN", type=str,                help="LiteXNN `HWFeature` expression forwarded to target build (default: 'CNN').")
@@ -250,6 +239,8 @@ def main(argv: list[str] | None = None) -> int:
     args, remainder = parser.parse_known_args(argv)
     if remainder and remainder[0] == "--":
         remainder = remainder[1:]
+    if args.target is None and args.soc_dir is None:
+        parser.error("Must specify either `--target <board_target.py>` or `--soc-dir <litex_soc_dir>`.")
 
     build_board_hardware(
         output_dir       = args.output_dir,

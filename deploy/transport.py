@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -355,8 +356,9 @@ def load_sram_bitstream(bit_or_dir: Path | str, cable: str = "digilent_hs2") -> 
     else:
         raise FileNotFoundError(f"Bitstream path not found: {target}")
 
+    loader_bin = shutil.which("openFPGALoader") or "openFPGALoader"
     print(f"[LOAD] Programming FPGA volatile SRAM via openFPGALoader ({cable}): {bit_path}")
-    subprocess.run(["/usr/bin/openFPGALoader", "-c", cable, str(bit_path)], check=True)
+    subprocess.run([loader_bin, "-c", cable, str(bit_path)], check=True)
     return bit_path
 
 
@@ -837,13 +839,15 @@ def read_xadc_telemetry(client: LXSLClient, csr_or_dir: Path | str) -> dict[str,
 def format_debug_commands(
     bundle_or_hw_dir: Path | str,
     *,
-    port: str = "/dev/ttyUSB0",
+    port: str | None = None,
     baud: int = 115200,
     cable: str = "digilent_hs2",
     has_bitstream: bool = True,
     is_bundle: bool = True,
 ) -> str:
     """Return copy-pasteable manual bring-up, UART terminal, and debug helper commands."""
+    if port is None:
+        port = "/dev/ttyUSB0"
     d     = Path(bundle_or_hw_dir).resolve()
     bit_p = d / "fpga.bit"
     lines: list[str] = []
@@ -878,7 +882,7 @@ def format_debug_commands(
             f"     litex_term {port} --speed {baud}",
             "",
             "  3) Package bitstream + scheduler FW + ONNX model into a ready-to-load bundle:",
-            f"     python3 deploy/bundle.py --hw-dir {d} --model <model.onnx> --output-dir /tmp/opencode/litexnn/bundle_out",
+            f"     python3 deploy/bundle.py --hw-dir {d} --model <model.onnx> --output-dir build/bundle_out",
         ])
 
     return "\n".join(lines)
@@ -887,6 +891,7 @@ def format_debug_commands(
 # Manual Board Control CLI (`deploy/transport.py`) -------------------------------------------------
 
 def build_ctl_parser() -> argparse.ArgumentParser:
+    default_port = "/dev/ttyUSB0"
     p = argparse.ArgumentParser(
         description = "Manual board bring-up, bundle loader & live LXSL debug tool for LiteXNN.",
     )
@@ -896,33 +901,33 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_load.add_argument("--bundle",         required=True, type=Path, help="Deployment bundle directory containing `boot.json`.")
     p_load.add_argument("--load-bitstream", action="store_true",      help="Program `<bundle>/fpga.bit` into SRAM via openFPGALoader first.")
     p_load.add_argument("--cable",          default="digilent_hs2",   help="openFPGALoader cable name.")
-    p_load.add_argument("--port",           default="/dev/ttyUSB0",   help="Serial UART device.")
+    p_load.add_argument("--port",           default=default_port,     help="Serial UART device.")
     p_load.add_argument("--baud",           default=115200, type=int, help="Serial UART baudrate.")
 
     p_st = sub.add_parser("status", help="Ping running scheduler and print queue/slot status over LXSL.")
-    p_st.add_argument("--port", default="/dev/ttyUSB0",   help="Serial UART device.")
+    p_st.add_argument("--port", default=default_port,     help="Serial UART device.")
     p_st.add_argument("--baud", default=115200, type=int, help="Serial UART baudrate.")
 
     p_rm = sub.add_parser("read-mem", help="Read DDR bytes from running scheduler over LXSL.")
-    p_rm.add_argument("--port",   default="/dev/ttyUSB0",              help="Serial UART device.")
+    p_rm.add_argument("--port",   default=default_port,                help="Serial UART device.")
     p_rm.add_argument("--baud",   default=115200, type=int,            help="Serial UART baudrate.")
     p_rm.add_argument("--addr",   required=True, type=lambda x: int(x, 0), help="Physical DDR address (e.g. 0x40040000).")
     p_rm.add_argument("--length", required=True, type=lambda x: int(x, 0), help="Number of bytes to read.")
     p_rm.add_argument("--out",    default=None, type=Path,             help="Optional output file path.")
 
     p_rb = sub.add_parser("reboot", help="Send LXSL REBOOT frame to return soft-core to LiteX BIOS.")
-    p_rb.add_argument("--port", default="/dev/ttyUSB0",   help="Serial UART device.")
+    p_rb.add_argument("--port", default=default_port,     help="Serial UART device.")
     p_rb.add_argument("--baud", default=115200, type=int, help="Serial UART baudrate.")
 
     p_cmd = sub.add_parser("commands", help="Print manual debug & bring-up commands for a bundle or hw directory.")
     p_cmd.add_argument("--dir",   required=True, type=Path, help="Deployment bundle or hardware build directory.")
-    p_cmd.add_argument("--port",  default="/dev/ttyUSB0")
+    p_cmd.add_argument("--port",  default=default_port)
     p_cmd.add_argument("--baud",  default=115200, type=int)
     p_cmd.add_argument("--cable", default="digilent_hs2")
 
     p_xa = sub.add_parser("xadc", help="Read live 7-Series XADC die temperature & VCCINT/VCCAUX/VCCBRAM over LXSL.")
     p_xa.add_argument("--dir",  required=True, type=Path, help="Hardware/SoC/bundle directory or `csr.csv` path.")
-    p_xa.add_argument("--port", default="/dev/ttyUSB0",   help="Serial UART device.")
+    p_xa.add_argument("--port", default=default_port,     help="Serial UART device.")
     p_xa.add_argument("--baud", default=115200, type=int, help="Serial UART baudrate.")
     return p
 

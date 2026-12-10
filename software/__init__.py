@@ -10,7 +10,7 @@ import os
 import subprocess
 from pathlib import Path
 
-from litexnn.common import SchedDebugLevel
+from litexnn.common import SchedDebugLevel, get_tool_env
 
 _SOFTWARE_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT    = os.path.dirname(_SOFTWARE_DIR)
@@ -74,8 +74,7 @@ def build_scheduler_firmware(
     fw_dir    = Path(_FIRMWARE_DIR).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    env = os.environ.copy()
-    env["PATH"] = f"/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
+    env = get_tool_env()
 
     cmd = [
         "make",

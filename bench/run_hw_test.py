@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 #
 # This file is part of LiteXNN.
 #
@@ -46,6 +44,7 @@ from litexnn.common import (
     JobState,
     SchedDebugLevel,
     align_up,
+    get_build_dir,
     load_hw_config_from_dir,
     unpack_job_table,
 )
@@ -482,9 +481,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description = "Download a LiteXNN deployment bundle to FPGA, analyze serial logs, verify bit-exactness, and record performance.",
     )
     p.add_argument("--bundle",        default=None, type=Path, help="Pre-built deployment bundle directory (from `deploy/bundle.py`).")
-    p.add_argument("--hw-dir", "--build-dir", dest="hw_dir", default="/tmp/opencode/litexnn/soc_xc7k70t", type=Path,
+    p.add_argument("--hw-dir", "--build-dir", dest="hw_dir", default=get_build_dir("soc_xc7k70t"), type=Path,
                    help="Board hardware directory (`deploy/build_hw.py`) or LiteX SoC build directory when `--bundle` is omitted.")
-    p.add_argument("--work-dir",      default="/tmp/opencode/litexnn/hw_test_work", type=Path, help="Scratch directory for generated MNIST models, bundle & JSON report.")
+    p.add_argument("--work-dir",      default=get_build_dir("hw_test_work"), type=Path, help="Scratch directory for generated MNIST models, bundle & JSON report.")
     p.add_argument("--port",          default="/dev/ttyUSB0", help="Serial UART device.")
     p.add_argument("--baud",          default=115200, type=int, help="Serial UART baudrate.")
     p.add_argument("--cable",         default="digilent_hs2", help="openFPGALoader JTAG cable name when `--load` is set.")

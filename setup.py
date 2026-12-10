@@ -35,6 +35,7 @@ setup(
         "litexnn.frontend",
         "litexnn.soc",
         "litexnn.software",
+        "litexnn.driver",
         "litexnn.targets",
         "litexnn.deploy",
         "litexnn.bench",
@@ -47,7 +48,8 @@ setup(
     ],
     include_package_data          = True,
     package_data                  = {
-        "litexnn.software": ["include/*.h", "src/*.c", "src/*.h", "firmware/*"],
+        "litexnn.driver": ["include/*.h", "common/*.c", "common/*.h", "backends/*.c", "backends/*.h"],
+        "litexnn.software": ["include/*.h", "src/*.c", "src/*.h", "pcie_boot_rom/*"],
     },
     test_suite                    = "test",
     keywords                      = "ONNX FPGA LiteX neural-network quantization INT8",

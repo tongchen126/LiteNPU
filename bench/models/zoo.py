@@ -1082,7 +1082,7 @@ def build_or_load_real_model(
     mnist_dir: Path | str | None = None,
     force_rebuild: bool = False,
 ) -> RealModelArtifact:
-    """Build (or load from `/tmp/opencode/litexnn/bench_cache/`) a real Level 1–3 benchmark model."""
+    """Build (or load from `build/bench_cache/`) a real Level 1–3 benchmark model."""
     spec = next((m for m in MODEL_ZOO_CATALOG if m["model_id"] == model_id), None)
     if spec is None:
         valid = ", ".join(m["model_id"] for m in MODEL_ZOO_CATALOG)

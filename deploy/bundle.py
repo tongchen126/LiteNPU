@@ -46,6 +46,7 @@ from litexnn.common import (
     JobTableHeader,
     SchedDebugLevel,
     compute_crc32,
+    get_build_dir,
     load_hw_config_from_dir,
     pack_job_table,
 )
@@ -253,12 +254,14 @@ def create_deployment_bundle(
     models: list[dict] | None = None,
     jobs: list[dict] | None = None,
     table_capacity: int | None = None,
-    port: str = "/dev/ttyUSB0",
+    port: str | None = None,
     baud: int = 115200,
     cable: str = "digilent_hs2",
     print_hints: bool = True,
 ) -> dict:
     """Assemble a complete, directly loadable FPGA deployment bundle directory."""
+    if port is None:
+        port = "/dev/ttyUSB0"
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -306,8 +309,9 @@ def create_deployment_bundle(
         hw_root = Path(hw_dir).resolve()
         var_mak = hw_root / "software" / "include" / "generated" / "variables.mak"
         if var_mak.is_file():
-            os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
-            with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn", prefix="fw_auto_") as tmp_fw:
+            build_root = get_build_dir()
+            build_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=build_root, prefix="fw_auto_") as tmp_fw:
                 fw_info  = build_scheduler_firmware(hw_root, tmp_fw, sched_debug=resolved_sched_debug)
                 fw_bytes = Path(fw_info["bin_path"]).read_bytes()
         else:
@@ -652,7 +656,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--simd-k",         default=None, type=int)
     p.add_argument("--lanes-n",        default=None, type=int)
     p.add_argument("--dma-bus-width",  default=None, type=int)
-    p.add_argument("--port",           default="/dev/ttyUSB0",   help="Default UART port shown in helper commands.")
+    p.add_argument("--port",           default="/dev/ttyUSB0",                                 help="Default UART port shown in helper commands.")
     p.add_argument("--baud",           default=115200, type=int, help="Default UART baudrate shown in helper commands.")
     p.add_argument("--cable",          default="digilent_hs2",   help="Default openFPGALoader cable shown in helper commands.")
     p.add_argument("--quiet",          action="store_true",      help="Suppress summary & helper commands on stdout.")

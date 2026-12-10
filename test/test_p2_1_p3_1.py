@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import unittest
@@ -52,6 +54,7 @@ from litexnn.common import (
     align_up,
     anti_conflict_row_stride,
     compute_crc32,
+    get_build_dir,
     needs_anti_conflict_pad64,
     pack_addr_space_cfg,
     quantize_multiplier,
@@ -87,7 +90,7 @@ from test.harness import (
 )
 
 
-_WORK_ROOT = Path("/tmp/opencode/litexnn/v3/p2_1_p3_1_fix_smoke/unit_v2")
+_WORK_ROOT = get_build_dir("v3", "p2_1_p3_1_fix_smoke", "unit_v2")
 
 
 def _check_0ulp(ref_arr: np.ndarray, got_arr: np.ndarray, model_name: str, ref_tier: str, got_tier: str) -> None:
@@ -286,7 +289,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         abi_c  = Path(__file__).resolve().parent / "c_fixtures" / "abi_check.c"
         subprocess.run(
             [
-                "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                os.environ.get("CC") or shutil.which("gcc") or "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-shared", "-fPIC", f"-I{get_include_dir()}",
                 str(abi_c), "-o", str(abi_so),
             ],
@@ -738,7 +741,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         so_path = self.work_dir / "liblitexnn_sched_toctou.so"
         subprocess.run(
             [
-                "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                os.environ.get("CC") or shutil.which("gcc") or "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-shared", "-fPIC", f"-I{get_include_dir()}", *get_host_sources(),
                 "-o", str(so_path),
             ],

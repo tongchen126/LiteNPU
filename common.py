@@ -9,14 +9,128 @@
 import csv
 import json
 import math
+import os
 import re
-import zlib
+import shutil
 import struct
+import sys
+import zlib
 from enum import IntEnum, IntFlag
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
+
+# Environment & Path Helpers -----------------------------------------------------------------------
+
+_ENV_ASSIGN_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
+_ENV_DEFAULT_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-(.*)\}$")
+_ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def load_local_env(env_path: Path | str | None = None) -> dict[str, str]:
+    """Load simple `export KEY=\"VAL\"` / `KEY=\"${KEY:-VAL}\"` from `.env.local` without overwriting `os.environ`."""
+    repo_root = Path(__file__).resolve().parent
+    target = Path(env_path) if env_path is not None else (repo_root / ".env.local")
+
+    resolved: dict[str, str] = {}
+    if not target.is_file():
+        return resolved
+
+    for raw_line in target.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        match = _ENV_ASSIGN_RE.match(line)
+        if not match:
+            continue
+        key, rhs = match.group(1), match.group(2).strip()
+        if len(rhs) >= 2 and ((rhs[0] == rhs[-1] == '"') or (rhs[0] == rhs[-1] == "'")):
+            rhs = rhs[1:-1]
+        if "$(" in rhs:
+            continue
+
+        default_match = _ENV_DEFAULT_RE.match(rhs)
+        if default_match:
+            ref_key, default_val = default_match.group(1), default_match.group(2)
+            existing = os.environ.get(ref_key)
+            val = existing if existing else default_val
+        else:
+            val = rhs
+
+        val = _ENV_REF_RE.sub(
+            lambda m: os.environ.get(m.group(1), resolved.get(m.group(1), "")),
+            val,
+        )
+        resolved[key] = os.environ.setdefault(key, val)
+
+    return resolved
+
+
+load_repo_env = load_local_env
+
+
+def get_vivado_bin() -> Path | None:
+    """Check PATH for `xvlog` or `vivado`, else inspect `LITEX_ENV_VIVADO` or `XILINX_VIVADO`."""
+    load_repo_env()
+    for tool in ("xvlog", "vivado"):
+        which_path = shutil.which(tool)
+        if which_path:
+            p = Path(which_path).resolve().parent
+            if (p / "xvlog").is_file() or (p / "vivado").is_file():
+                return p
+
+    for var in ("LITEX_ENV_VIVADO", "XILINX_VIVADO"):
+        cand = os.environ.get(var)
+        if cand:
+            p = Path(cand).resolve() / "bin"
+            if p.is_dir() and ((p / "xvlog").is_file() or (p / "vivado").is_file()):
+                return p
+    return None
+
+
+def get_tool_env(include_vivado: bool = False) -> dict[str, str]:
+    """Return an `os.environ` copy with repo tool directories (and optional Vivado/multiarch libs) prepended."""
+    load_repo_env()
+    env = os.environ.copy()
+
+    path_candidates: list[str] = []
+
+    py_bin = str(Path(sys.executable).resolve().parent)
+    if py_bin and os.path.isdir(py_bin):
+        path_candidates.append(py_bin)
+
+    if include_vivado:
+        viv_bin = get_vivado_bin()
+        if viv_bin is not None:
+            path_candidates.insert(0, str(viv_bin))
+
+        multiarch_lib = "/usr/lib/x86_64-linux-gnu"
+        if os.path.isdir(multiarch_lib):
+            prev_lp = env.get("LIBRARY_PATH", "")
+            lp_parts = [p for p in prev_lp.split(os.pathsep) if p]
+            if multiarch_lib not in lp_parts:
+                env["LIBRARY_PATH"] = os.pathsep.join([multiarch_lib, *lp_parts])
+
+    existing_path = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    merged_path: list[str] = []
+    for p in [*path_candidates, *existing_path]:
+        if p not in merged_path:
+            merged_path.append(p)
+    env["PATH"] = os.pathsep.join(merged_path)
+    return env
+
+
+def get_build_dir(*parts: str | os.PathLike[str]) -> Path:
+    """Return absolute Path for `build` or `$LITEXNN_BUILD_DIR` joined with parts."""
+    if "LITEXNN_BUILD_DIR" not in os.environ:
+        load_repo_env()
+    build_base = Path(os.environ.get("LITEXNN_BUILD_DIR", "build"))
+    if not build_base.is_absolute():
+        repo_root = Path(__file__).resolve().parent
+        build_base = repo_root / build_base
+    return build_base.joinpath(*parts)
+
 
 # ABI Constants ------------------------------------------------------------------------------------
 

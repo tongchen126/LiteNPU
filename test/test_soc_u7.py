@@ -10,6 +10,7 @@ import ast
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,7 @@ from litexnn.common import (
     OpType,
     SchedDebugLevel,
     align_up,
+    get_build_dir,
     load_hw_config_from_dir,
     quantize_multiplier,
 )
@@ -49,7 +51,12 @@ from test.test_runtime_u6 import _assemble_pkg
 
 _LITEXNN_DIR = Path(__file__).resolve().parent.parent
 _TARGET_PATH = _LITEXNN_DIR / "targets" / "xc7k70t_litexnn.py"
-_SCRIPTS_DIR = Path("/root/workspace/fpga/litex_repo/litex-boards/.github/scripts")
+_LITEX_BOARDS_SPEC = importlib.util.find_spec("litex_boards")
+_SCRIPTS_DIR = (
+    Path(_LITEX_BOARDS_SPEC.origin).resolve().parent.parent / ".github" / "scripts"
+    if _LITEX_BOARDS_SPEC and _LITEX_BOARDS_SPEC.origin
+    else None
+)
 
 
 class _SimPlatform(GenericPlatform):
@@ -148,6 +155,8 @@ class TestSoCU7(unittest.TestCase):
     def test_00_target_parser_style_alignment_and_strict_decoupling(self):
         """Verify `targets/xc7k70t_litexnn.py` style & ensure zero downstream imports of `targets`."""
         self.assertTrue(_TARGET_PATH.is_file(), f"Missing target script: {_TARGET_PATH}")
+        if _SCRIPTS_DIR is None or not _SCRIPTS_DIR.is_dir():
+            self.skipTest("litex-boards .github/scripts directory not found.")
 
         for script_name, fn_name in [
             ("check_target_parser_style.py", "check_target"),
@@ -325,8 +334,9 @@ class TestSoCU7(unittest.TestCase):
         from litexnn.deploy.bundle import create_deployment_bundle
         from litexnn.deploy.transport import load_boot_json_segments, parse_scheduler_serial_log
 
-        os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             hw_dir     = Path(tmp) / "hw_xc7k70t"
             bundle_dir = Path(tmp) / "bundle_gemm"
 
@@ -389,8 +399,11 @@ class TestSoCU7(unittest.TestCase):
             self.assertIn(b"layer[%u] op=%s", fw_d2_bytes)
 
             # Verify g_sched symbol in scheduler ELF sits in main_ram and is 64B-aligned.
+            nm_bin = shutil.which("riscv64-unknown-elf-nm")
+            if not nm_bin:
+                self.skipTest("riscv64-unknown-elf-nm not found in PATH")
             nm_out = subprocess.check_output(
-                ["/usr/bin/riscv64-unknown-elf-nm", hw_manifest["files"]["scheduler_fw_elf"]],
+                [nm_bin, hw_manifest["files"]["scheduler_fw_elf"]],
                 text=True,
             )
             g_sched_addr = None
@@ -524,8 +537,9 @@ class TestSoCU7(unittest.TestCase):
         self.assertEqual(soc_ovr.constants["LITEXNN_DMA_PHYS_OFFSET_LO"], 0x90000000)
         self.assertEqual(soc_ovr.constants["LITEXNN_DMA_PHYS_OFFSET_HI"], 2)
 
-        os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             csv_hi = Path(tmp) / "hi_csr.csv"
             csv_hi.write_text(
                 get_csr_csv(csr_regions=soc_hi.csr.regions, constants=soc_hi.constants, mem_regions=soc_hi.bus.regions),

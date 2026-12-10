@@ -37,6 +37,8 @@ from litexnn.common import (
     LayerFlags,
     OpType,
     align_up,
+    get_build_dir,
+    get_tool_env,
     pack_addr_space_cfg,
     quantize_multiplier,
 )
@@ -49,7 +51,7 @@ from test.test_runtime_u6 import _assemble_pkg
 _REPO_ROOT    = Path(__file__).resolve().parent.parent
 _BAREMETAL_PY = _REPO_ROOT / "targets" / "xc7k70t_litexnn_baremetal.py"
 _LINUX_PY     = _REPO_ROOT / "targets" / "xc7k70t_litexnn_riscv_linux.py"
-_WORK_DIR     = Path("/tmp/opencode/litexnn/m6_targets_wb")
+_WORK_DIR     = get_build_dir("m6_targets_wb")
 
 
 def _build_8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303):
@@ -252,8 +254,8 @@ class TestV4Phase1D1TargetsAndWishbone(unittest.TestCase):
         sbt_trap.write_text(f"#!/bin/sh\ntouch {sbt_marker}\nexit 99\n", encoding="utf-8")
         sbt_trap.chmod(sbt_trap.stat().st_mode | stat.S_IEXEC)
 
-        env = os.environ.copy()
-        env["PATH"] = f"{no_sbt_dir}:/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
+        env = get_tool_env(include_vivado=False)
+        env["PATH"] = f"{no_sbt_dir}:{env.get('PATH', '')}"
 
         bm_dir = _WORK_DIR / "xc7k70t_baremetal"
         subprocess.run(

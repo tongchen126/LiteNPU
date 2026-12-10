@@ -34,18 +34,21 @@ from litexnn.common import (
     OpType,
     TOPOLOGY_MEM_LOCAL_BIT,
     align_up,
+    get_build_dir,
+    get_tool_env,
+    get_vivado_bin,
     pack_addr_space_cfg,
     pack_topology_info,
     quantize_multiplier,
 )
 from litexnn.compiler.emulator import GoldenTileEmulator
 from litexnn.compiler.lowering import pack_weights_nhwc_to_tiles
-from test.harness import VIVADO_BIN, is_vivado_xsim_available, pack_flags_word, pack_quant_word
+from test.harness import is_vivado_xsim_available, pack_flags_word, pack_quant_word
 from test.test_runtime_u6 import _assemble_pkg
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _TARGET_PY = _REPO_ROOT / "targets" / "zynq_litexnn_axi.py"
-_WORK_DIR  = Path("/tmp/opencode/litexnn/m6_zynq_xsim")
+_WORK_DIR  = get_build_dir("m6_zynq_xsim")
 
 
 def _parse_csr_csv(csr_csv_path: Path) -> tuple[dict[str, int], dict[str, str]]:
@@ -426,10 +429,7 @@ class TestV4Phase1D1ZynqAXIXSim(unittest.TestCase):
         )
         (sim_dir / "tb_zynq_litexnn_axi.sv").write_text(tb_sv, encoding="utf-8")
 
-        env = os.environ.copy()
-        env["PATH"] = f"{VIVADO_BIN}:/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
-        if Path("/usr/lib/x86_64-linux-gnu").is_dir():
-            env["LIBRARY_PATH"] = f"/usr/lib/x86_64-linux-gnu:{env.get('LIBRARY_PATH', '')}".rstrip(":")
+        env = get_tool_env(include_vivado=True)
         for cmd in (
             ["xvlog", str(v_m0)],
             ["xvlog", "--sv", "tb_zynq_litexnn_axi.sv"],

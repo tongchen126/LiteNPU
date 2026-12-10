@@ -20,6 +20,7 @@ from litexnn.common import (
     HWOpMode,
     HardwareConfig,
     PackageHeader,
+    get_build_dir,
     is_w4_double_k,
     load_hw_config_from_dir,
 )
@@ -47,7 +48,7 @@ from test.harness import (
 class TestHWFeaturesAndGating(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        base = Path("/tmp/opencode/litexnn/harness")
+        base = get_build_dir("harness")
         base.mkdir(parents=True, exist_ok=True)
         cls._tmp = tempfile.TemporaryDirectory(dir=base, prefix="hw_gating_")
         cls.work_dir = Path(cls._tmp.name)

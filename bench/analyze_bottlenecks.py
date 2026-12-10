@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 #
 # This file is part of LiteXNN.
 #
@@ -77,6 +75,7 @@ from litexnn.common import (
     PackageHeader,
     SchedDebugLevel,
     align_up,
+    get_build_dir,
     is_w4_double_k,
     load_hw_config_from_dir,
     pack_job_table,
@@ -1700,11 +1699,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="Suite: `step10`, `legacy`, `models` (Levels 1–3 real models), or `cmd_ring_ab` (CommandRing ON vs OFF).")
     p.add_argument("--backends",      default="emulator,c_sw",
                    help="Comma-separated backends for `--suite models` (`emulator,c_sw,fpga`).")
-    p.add_argument("--hw-builds-dir", default="/tmp/opencode/litexnn/hw_builds", type=Path,
+    p.add_argument("--hw-builds-dir", default=get_build_dir("hw_builds"), type=Path,
                    help="Directory containing `{core_base,cnn,seq_tf,vit,cnn_lowbit,full}` pre-built bitstreams & firmwares.")
-    p.add_argument("--soc-dir",       default="/tmp/opencode/litexnn/soc_xc7k70t", type=Path,
+    p.add_argument("--soc-dir",       default=get_build_dir("soc_xc7k70t"), type=Path,
                    help="LiteX SoC build directory for `--suite legacy`.")
-    p.add_argument("--work-dir",      default="/tmp/opencode/litexnn/bench_results", type=Path,
+    p.add_argument("--work-dir",      default=get_build_dir("bench_results"), type=Path,
                    help="Output directory for generated bundles, JSON telemetry, and Markdown reports.")
     p.add_argument("--out-json",      default=None, type=Path, help="Optional explicit JSON output path.")
     p.add_argument("--out-md",        default=None, type=Path, help="Optional explicit Markdown report output path.")

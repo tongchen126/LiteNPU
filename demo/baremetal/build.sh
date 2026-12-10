@@ -5,34 +5,41 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Self-contained bare-metal FPGA SoC & production demo deliverable builder for
-# XC7K70T (`targets/xc7k70t_litexnn_baremetal.py` + `demo/baremetal/Makefile`).
+# Self-contained bare-metal FPGA SoC & production demo deliverable builder
+# (`--target <path/to/target.py>` + `demo/baremetal/Makefile`).
 #
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-TARGET_PY="${REPO_ROOT}/targets/xc7k70t_litexnn_baremetal.py"
-DEFAULT_OUT_DIR="/tmp/opencode/litexnn/demo_baremetal"
+if [[ -f "${REPO_ROOT}/env.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/env.sh"
+fi
+
+TARGET_PY=""
+DEFAULT_OUT_DIR="${LITEXNN_BUILD_DIR:-build}/demo_baremetal"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--output-dir <DIR>] [--reuse-soc-dir <DIR>] [EXTRA_TARGET_ARGS...]
+Usage: $(basename "$0") --target <PATH> [--output-dir <DIR>] [EXTRA_TARGET_ARGS...]
+       $(basename "$0") --reuse-soc-dir <DIR> [--output-dir <DIR>]
 
 Build a self-contained LiteXNN bare-metal production demo bundle in <OUT_DIR>:
-  - Runs targets/xc7k70t_litexnn_baremetal.py --build (or reuses --reuse-soc-dir)
+  - Runs <TARGET_PY> --build (or reuses --reuse-soc-dir)
   - Compiles demo/baremetal/{main.c,Makefile} -> demo_baremetal.{elf,bin}
   - Stages fpga.bit (if present), bios.bin (if present), csr.csv, soc.json (if present),
     demo_baremetal.elf, demo_baremetal.bin, boot.bin, and boot.json.
 
 Options:
+  --target <PATH>        LiteX SoC target Python script (required unless --reuse-soc-dir is set)
   --output-dir <DIR>     Deliverable output directory (default: ${OUTPUT_DIR:-${DEFAULT_OUT_DIR}})
   --reuse-soc-dir <DIR>  Skip target SoC/BIOS build and reuse an existing LiteX build directory
   -h, --help             Show this help message and exit
 
 All additional arguments (e.g. --num-cores 2, --features FULL, --no-compile-gateware)
-are forwarded directly to targets/xc7k70t_litexnn_baremetal.py --build.
+are forwarded directly to <TARGET_PY> --build.
 EOF
 }
 
@@ -49,6 +56,18 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             usage
             exit 0
+            ;;
+        --target)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --target requires a path argument." >&2
+                exit 1
+            fi
+            TARGET_PY="$2"
+            shift 2
+            ;;
+        --target=*)
+            TARGET_PY="${1#*=}"
+            shift
             ;;
         --output-dir)
             if [[ $# -lt 2 ]]; then
@@ -107,12 +126,20 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -d "/root/conda_envs/litexR1/bin" ]]; then
-    export PATH="/root/conda_envs/litexR1/bin:${PATH}"
-fi
-PYTHON_BIN="${PYTHON_BIN:-/root/conda_envs/litexR1/bin/python3}"
-if [[ ! -x "${PYTHON_BIN}" ]]; then
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v python3)"
+fi
+
+if [[ -z "${REUSE_SOC_DIR}" ]]; then
+    if [[ -z "${TARGET_PY}" ]]; then
+        echo "Error: --target <path/to/target.py> is required (unless --reuse-soc-dir is specified)." >&2
+        exit 1
+    fi
+    if [[ ! -f "${TARGET_PY}" ]]; then
+        echo "Error: target script not found: ${TARGET_PY}" >&2
+        exit 1
+    fi
 fi
 
 mkdir -p "${OUT_DIR}"
@@ -137,18 +164,8 @@ if [[ -n "${REUSE_SOC_DIR}" ]]; then
         exit 1
     fi
 else
-    if [[ ! -f "${TARGET_PY}" ]]; then
-        echo "Error: target script not found: ${TARGET_PY}" >&2
-        exit 1
-    fi
-
     if [[ "${WANT_GATEWARE}" -eq 1 ]] && ! command -v vivado >/dev/null 2>&1; then
-        if [[ -f "/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh" ]]; then
-            set +u
-            # shellcheck disable=SC1091
-            source "/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh" >/dev/null 2>&1 || true
-            set -u
-        fi
+        declare -F litexnn_source_vivado >/dev/null && litexnn_source_vivado
     fi
 
     SOC_BUILD_DIR="${OUT_DIR}/soc"

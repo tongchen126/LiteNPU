@@ -24,6 +24,7 @@ from litexnn.common import (
     HardwareConfig,
     LayerFlags,
     OpType,
+    get_build_dir,
 )
 from litexnn.compiler import (
     GoldenTileEmulator,
@@ -70,8 +71,9 @@ class TestCompilerU1ToU3(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        os.makedirs("/tmp/opencode", exist_ok=True)
-        cls._tmp_dir = tempfile.TemporaryDirectory(dir="/tmp/opencode")
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        cls._tmp_dir = tempfile.TemporaryDirectory(dir=str(base_tmp))
         cls.work_dir = cls._tmp_dir.name
 
         # Build fast, deterministic MNIST MLP & CNN models in both asymmetric and symmetric QDQ modes.

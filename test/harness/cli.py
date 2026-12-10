@@ -17,7 +17,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from litexnn.common import HWFeature, HardwareConfig, load_hw_config_from_dir
+from litexnn.common import HWFeature, HardwareConfig, get_build_dir, load_hw_config_from_dir
 from test.harness.backends import retarget_hw_config
 from test.harness.distributions import CANONICAL_DISTRIBUTIONS
 from test.harness.models import get_model_catalog, select_model_specs
@@ -126,7 +126,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--work-dir", "--output-dir",
         dest="work_dir",
-        default="/tmp/opencode/litexnn/harness/cli",
+        default=str(get_build_dir("harness", "cli")),
         type=Path,
         help="Temporary directory for compiled .onnx/.pkg.bin/.so/xsim/bundle artifacts.",
     )

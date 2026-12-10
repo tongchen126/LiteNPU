@@ -12,12 +12,14 @@ import numpy as np
 import onnx
 
 from examples.mnist_int8.train_export import build_and_export_mnist_demo
+from litexnn.common import get_build_dir
 
 
 class TestMnistOnnxDemo(unittest.TestCase):
     def setUp(self):
-        os.makedirs("/tmp/opencode", exist_ok=True)
-        self._tmp = tempfile.TemporaryDirectory(dir="/tmp/opencode")
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        self._tmp = tempfile.TemporaryDirectory(dir=str(base_tmp))
         self.out_dir = self._tmp.name
 
     def tearDown(self):

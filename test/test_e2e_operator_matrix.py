@@ -20,6 +20,7 @@ from litexnn.common import (
     HardwareConfig,
     LayerFlags,
     OpType,
+    get_build_dir,
 )
 from litexnn.compiler import compile_onnx_to_package
 from test.harness import (
@@ -42,7 +43,7 @@ from test.harness.cli import main as harness_cli_main
 class TestE2EOperatorMatrix(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        base = Path("/tmp/opencode/litexnn/harness")
+        base = get_build_dir("harness")
         base.mkdir(parents=True, exist_ok=True)
         cls._tmp = tempfile.TemporaryDirectory(dir=base, prefix="e2e_matrix_")
         cls.work_dir = Path(cls._tmp.name)

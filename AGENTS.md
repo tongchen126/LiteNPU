@@ -8,19 +8,19 @@
 
 | Item | Path / Version | Notes |
 |------|----------------|-------|
-| Project root | `/root/workspace/fpga/litex_test/litexNN` | Editable Python package `litexnn` mapped directly to `.` (`package_dir={"litexnn": "."}`) — **no redundant inner `litexnn/` directory** |
-| Parent board repo | `/root/workspace/fpga/litex_test` | Custom `boards.platforms` & `boards.targets` (`xc7k70t_hyvision_pcie_opt01`, `xc7a50t_i9plus_baseboard`) |
-| Conda Python | `/root/conda_envs/litexR1/bin/python3` (`3.11.18`) | **Always** use this interpreter; prepend `/root/conda_envs/litexR1/bin` to `PATH` when building LiteX BIOS/firmware |
-| ML / ONNX stack | `numpy 2.4.6`, `onnx 1.23.2`, `onnxruntime 1.32.0` | Installed in `litexR1`; pass `skip_symbolic_shape=True` to `quant_pre_process()`, and use `ORT_DISABLE_ALL` when evaluating QDQ reference models (avoids an `onnxruntime 1.32.0` x86 fused-QGemm bug on `ActivationSymmetric=True` + `per_channel=True`) |
-| LiteX ecosystem | `/root/workspace/fpga/litex_repo` -> `/root/conda_envs/litexR1/git_repo/` | Editable installs of `migen`, `litex`, `litex-boards`, `litedram`, `litespi`, `litesdcard`, `litescope`, `litedsp`, `litepcie`, `liteeth` |
-| Vivado & `xsim` | `/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh` | Synthesis, implementation, bitstream gen, and `xvlog`/`xelab`/`xsim` RTL simulation (GOLD license at `/root/.Xilinx/Xlnx_2026_1.lic`) |
-| RISC-V GCC | `/usr/bin/riscv64-unknown-elf-gcc` (`14.2.0`) | Compiles LiteX BIOS and bare-metal `litexnn` C99 runtime |
-| Host GCC | `/usr/bin/gcc` | Compiles C99 runtime with software-emulated Tile HAL for fast native bit-exact verification |
-| JTAG & Serial | `/usr/bin/openFPGALoader` (`v0.13.1`), `/dev/ttyUSB0` (FT232 `0403:6001`) | `openFPGALoader -c digilent_hs2` (default 6 MHz) for `--load`; external USB-UART `/dev/ttyUSB0` (`--uart-name=serial`, 115200) or `jtag_uart` (`openocd_xc7_ft232.cfg`) |
-| Primary FPGA board | HyVision `HVS PCIe-OPT01 REV.F` (`XC7K70T-FBG676-1`) | 240 DSP48E1, 135 BRAM36 (4.86 Mb), 256 MiB 32-bit DDR2 (`128-bit` NativePort @ 100 MHz = 1.41 GB/s measured), 8 MiB SPI Flash, JTAG + J7 UART (`/dev/ttyUSB0`). **No onboard SD card slot.** |
+| Project root | `.` (package root) | Editable Python package `litexnn` mapped directly to `.` (`package_dir={"litexnn": "."}`) — **no redundant inner `litexnn/` directory** |
+| Parent board repo | `..` (parent workspace directory) | Custom `boards.platforms` & `boards.targets` (`xc7k70t_hyvision_pcie_opt01`, `xc7a50t_i9plus_baseboard`) |
+| Python environment | Standard Python on `PATH` (`3.10+`) | LiteX + ONNX + ONNXRuntime; use `common.get_tool_env()` in Python or `source env.sh` (loads optional `.env.local`) |
+| ML / ONNX stack | `numpy 2.4.6`, `onnx 1.23.2`, `onnxruntime 1.32.0` | Pass `skip_symbolic_shape=True` to `quant_pre_process()`, and use `ORT_DISABLE_ALL` when evaluating QDQ reference models (avoids an `onnxruntime 1.32.0` x86 fused-QGemm bug on `ActivationSymmetric=True` + `per_channel=True`) |
+| LiteX ecosystem | Upstream LiteX on `PATH` / Python site-packages | Installs of `migen`, `litex`, `litex-boards`, `litedram`, `litespi`, `litesdcard`, `litescope`, `litedsp`, `litepcie`, `liteeth` |
+| Vivado & `xsim` | `vivado` on `PATH` / `LITEX_ENV_VIVADO` | Upstream LiteX standard `LITEX_ENV_VIVADO` or `vivado` on `PATH` (`litexnn_source_vivado` in `env.sh`); synthesis, implementation, bitstream gen, and `xvlog`/`xelab`/`xsim` RTL simulation |
+| RISC-V GCC | `riscv64-unknown-elf-gcc` (via `PATH`) | Compiles LiteX BIOS and bare-metal `litexnn` C99 runtime |
+| Host GCC | `gcc` (via `PATH` / `CC`) | Compiles C99 runtime with software-emulated Tile HAL for fast native bit-exact verification |
+| JTAG & Serial | `openFPGALoader` (via `PATH`), USB-UART (e.g. `/dev/ttyUSB0`) | `openFPGALoader -c digilent_hs2` (default 6 MHz) for `--load`; external USB-UART (`--uart-name=serial`, 115200) or `jtag_uart` (`openocd_xc7_ft232.cfg`) |
+| Primary FPGA board | HyVision `HVS PCIe-OPT01 REV.F` (`XC7K70T-FBG676-1`) | 240 DSP48E1, 135 BRAM36 (4.86 Mb), 256 MiB 32-bit DDR2 (`128-bit` NativePort @ 100 MHz = 1.41 GB/s measured), 8 MiB SPI Flash, JTAG + J7 UART. **No onboard SD card slot.** |
 | Secondary FPGA board | ColorLight `i9+` + Baseboard v1.0 (`XC7A50T-FGG484-1`) | 120 DSP48E1, 75 BRAM36, 8 MiB SDRAM, 16 MiB SPI Flash, CH340 USB-C UART, **MicroSD (`sdcard`/`spisdcard`)**, Dual GbE |
 | Missing optional tools | `verilator`, `yosys`, `pytest`, `torch` | Do **not** rely on them; use `python3 -m unittest`, `migen.sim.run_simulation`, and Vivado `xsim` |
-| Temp build / test dir | `/tmp/opencode/litexnn/` | **Always** redirect `--output-dir` and generated test/model artifacts here to keep `litexNN/` clean |
+| Build / cache / test dir | `build/` (`$LITEXNN_BUILD_DIR`, default `"build"`) | **Always** redirect `--output-dir`, `--work-dir`, and generated test/model artifacts under `build/` (via `common.get_build_dir()`) to keep the repo clean |
 
 ---
 
@@ -52,6 +52,7 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── AGENTS.md                               # Agent & developer reference (this file)
 ├── README.md                               # Project overview & quickstart commands
 ├── LICENSE                                 # BSD-2-Clause
+├── env.sh                                  # Default environment variables & `litexnn_source_vivado` helper
 ├── pyproject.toml                          # Setuptools build config
 ├── setup.py                                # Flat package mapping (`package_dir={"litexnn": "."}`)
 ├── __init__.py                             # Top-level exports (`litexnn`)
@@ -109,7 +110,7 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── workloads.py                        # Synthetic & ONNX benchmark workload generators
 │   ├── profiler/                           # `[SCHED]` log parser, cycle split & analytical Roofline models
 │   ├── bottlenecks/                        # Operator microbenchmarks, W4A8 scaling, CommandRing A/B & ablation suites
-│   ├── models/                             # Cached Level 1–3 real trained models & datasets (`/tmp/opencode/litexnn/bench_cache`)
+│   ├── models/                             # Cached Level 1–3 real trained models & datasets (`build/bench_cache`)
 │   └── runners/                            # Unified `emulator`/`c_sw`/`fpga` runner (`python3 bench/runners/cli.py`)
 ├── doc/                                    # Architecture & operator extensibility documentation
 │   ├── 20261206_operator-extensibility-impl.md
@@ -128,17 +129,19 @@ litexNN/                                    # Package root (`import litexnn`)
 
 ## 4. Coding Style & Guardrails
 
-1. **LiteX Style** (`/root/workspace/fpga/litex_repo/litex/doc/{coding_style.md,architectural_style.md}`):
+1. **LiteX Style** (upstream `litex/doc/{coding_style.md,architectural_style.md}`):
    - BSD-2-Clause header, `# Section ---` banners, `# # #` separator inside `LiteXModule.__init__`, named `CSRField` descriptions, explicit bit-widths on sums/shifts/products, and zero combinational `sink.ready <- sink.valid` loops.
 2. **Board Target Decoupling**:
    - Never `import` anything from `targets/` inside `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `deploy/`, `bench/`, or `test/`. Always pass the LiteX build `--output-dir` (`csr.csv` / `hw_manifest.json`) between stages.
 3. **Test Runner & Reusable Verification Harness** (see [`test/README.md`](./test/README.md) for full details & Stage B usage):
    ```sh
+   source env.sh
    # Canonical offline unit + Migen/xsim regression suite (never scans untracked `test/stage/`)
-   /root/conda_envs/litexR1/bin/python3 -m unittest discover -s test -v
+   python3 -m unittest discover -s test -v
 
    # Multi-scale × multi-distribution × multi-tier 0-ULP harness (`ir,emulator,c_sw,migen_sim,xsim,fpga`)
-   /root/conda_envs/litexR1/bin/python3 test/verify_harness.py --tiers ir,emulator,c_sw,xsim --features FULL --work-dir /tmp/opencode/litexnn/harness_run
+   python3 test/verify_harness.py --tiers ir,emulator,c_sw,xsim --features FULL --work-dir build/harness_run
    ```
-4. **Workspace Hygiene**: Never leave generated `.onnx`, `.bin`, `build/`, or Vivado logs in `litexNN/`; write all test and build artifacts under `/tmp/opencode/litexnn/`.
-5. **Hardware Safety**: Never modify `/root/workspace/fpga/litex_repo` or `/root/workspace/fpga/litex_test/boards/`; never write SPI flash (`--flash`) unless explicitly requested — always use volatile SRAM `--load`.
+4. **Workspace Hygiene**: Never commit generated `.onnx`, `.bin`, `build/`, or Vivado logs; write all test, cache, and build artifacts under relative `build/` (gitignored, via `LITEXNN_BUILD_DIR` / `common.get_build_dir()`).
+5. **Hardware Safety**: Never modify external LiteX ecosystem repos or parent `boards/`; never write SPI flash (`--flash`) unless explicitly requested — always use volatile SRAM `--load`.
+6. **No Hardcoded Absolute Paths**: Never hardcode `/root/...`, `/tmp/...`, or `/usr/bin/...` in Python, shell scripts, tests, or docs; define environment defaults in `env.sh` (sourced in shell or loaded via `common.py` helpers / `shutil.which` / `sys.executable`), and use relative `build/` for all work, cache, and test directories.

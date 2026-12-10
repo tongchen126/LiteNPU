@@ -23,13 +23,14 @@ from litex.soc.integration.soc_core import SoCCore
 from litex.soc.interconnect import wishbone
 from litedram.common import LiteDRAMNativePort
 
+from litexnn.common import get_build_dir, get_tool_env, get_vivado_bin
 from litexnn.soc.pcie_bridge import MSIPulseRearmAdapter, VRAMDMABridge
-from test.harness import VIVADO_BIN, is_vivado_xsim_available
+from test.harness import is_vivado_xsim_available
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _TARGET_PY = _REPO_ROOT / "targets" / "xc7k70t_litexnn_pcie.py"
 _RELOAD_SH = _REPO_ROOT / "deploy" / "pcie_reload.sh"
-_WORK_DIR  = Path("/tmp/opencode/litexnn/m9_pcie_bridge_test")
+_WORK_DIR  = get_build_dir("m9_pcie_bridge_test")
 
 
 def _parse_csr_csv_text(text: str) -> tuple[dict[str, int], dict[str, str], dict[str, int]]:
@@ -465,10 +466,7 @@ class TestV4Phase1D2PCIeBridge(unittest.TestCase):
             tb_sv = tb_sv.replace(tok, to_wb(reg_name))
         (sim_dir / "tb_pcie_bridge.sv").write_text(tb_sv, encoding="utf-8")
 
-        env = os.environ.copy()
-        env["PATH"] = f"{VIVADO_BIN}:/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
-        if Path("/usr/lib/x86_64-linux-gnu").is_dir():
-            env["LIBRARY_PATH"] = f"/usr/lib/x86_64-linux-gnu:{env.get('LIBRARY_PATH', '')}".rstrip(":")
+        env = get_tool_env(include_vivado=True)
         for cmd in (
             ["xvlog", "-sv", "pcie_bridge_dut.v", "tb_pcie_bridge.sv"],
             ["xelab", "-debug", "off", "tb_pcie_bridge", "-s", "pcie_bridge_snap"],
@@ -481,8 +479,7 @@ class TestV4Phase1D2PCIeBridge(unittest.TestCase):
     def test_02_pcie_target_csrs_and_hot_reload_script_safety(self) -> None:
         out_dir = _WORK_DIR / "pcie_target_no_compile"
         out_dir.mkdir(parents=True, exist_ok=True)
-        env = os.environ.copy()
-        env["PATH"] = f"/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
+        env = get_tool_env(include_vivado=False)
 
         subprocess.run(
             [sys.executable, str(_TARGET_PY), "--build", "--no-compile", "--output-dir", str(out_dir)],

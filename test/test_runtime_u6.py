@@ -36,6 +36,7 @@ from litexnn.common import (
     SerialCmd,
     align_up,
     compute_crc32,
+    get_build_dir,
     pack_job_table,
     quantize_multiplier,
     unpack_job_table,
@@ -266,12 +267,14 @@ def _build_hw_layer_blobs(
 class TestRuntimeU6(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
-        cls._tmpdir = tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn")
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        cls._tmpdir = tempfile.TemporaryDirectory(dir=str(base_tmp))
         cls.so_path = os.path.join(cls._tmpdir.name, "liblitexnn_host.so")
 
+        cc = os.environ.get("CC") or shutil.which("gcc") or "gcc"
         cmd = [
-            "/usr/bin/gcc",
+            cc,
             "-std=c11",
             "-O2",
             "-Wall",
@@ -1048,7 +1051,9 @@ class TestRuntimeU6(unittest.TestCase):
         from litexnn.compiler.packer import compile_onnx_to_package
         from litexnn.examples.mnist_int8.train_export import build_and_export_mnist_demo
 
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             for arch in ("mlp", "cnn"):
                 art = build_and_export_mnist_demo(
                     output_dir     = os.path.join(tmp, f"u0_{arch}"),
@@ -1107,9 +1112,10 @@ class TestRuntimeU6(unittest.TestCase):
                 test_dir = os.path.dirname(os.path.abspath(__file__))
                 emb_c    = os.path.join(test_dir, "c_fixtures", "embedded_model_smoke.c")
                 emb_bin  = os.path.join(tmp, f"test_embedded_{arch}")
+                cc = os.environ.get("CC") or shutil.which("gcc") or "gcc"
                 subprocess.run(
                     [
-                        "/usr/bin/gcc",
+                        cc,
                         "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                         f"-I{get_include_dir()}",
                         f"-I{tmp}",
@@ -1124,8 +1130,9 @@ class TestRuntimeU6(unittest.TestCase):
 
     def test_05_riscv_baremetal_cross_compilation_zero_warnings(self):
         """Cross-compile all bare-metal sources with riscv64-unknown-elf-gcc (rv32im_zicsr/ilp32)."""
-        rv_gcc = "/usr/bin/riscv64-unknown-elf-gcc"
-        self.assertTrue(os.path.isfile(rv_gcc), f"Missing RISC-V GCC at {rv_gcc}")
+        rv_gcc = shutil.which("riscv64-unknown-elf-gcc")
+        if not rv_gcc:
+            self.skipTest("riscv64-unknown-elf-gcc not found in PATH")
 
         base_flags = [
             rv_gcc,
@@ -1141,7 +1148,9 @@ class TestRuntimeU6(unittest.TestCase):
         ]
         mock_inc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c_fixtures", "mock_litex")
 
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             # Pass 1: Standalone freestanding build across all SchedDebugLevel macros (without <generated/csr.h>).
             for dbg in SchedDebugLevel:
                 for src_path in get_litex_sources():
@@ -1466,12 +1475,15 @@ class TestRuntimeU6(unittest.TestCase):
         x_in = rng.integers(-128, 128, size=(64,), dtype=np.int8)
         exp_out = GoldenTileEmulator(pkg).run(x_in.reshape(8, 8, 1)).reshape(-1)
 
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+        cc = os.environ.get("CC") or shutil.which("gcc") or "gcc"
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             for dbg_level in (SchedDebugLevel.SILENT, SchedDebugLevel.PROFILE):
                 so_p = os.path.join(tmp, f"liblitexnn_{dbg_level.name.lower()}.so")
                 subprocess.run(
                     [
-                        "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-shared", "-fPIC", f"-DLITEXNN_SCHED_DEBUG={dbg_level.c_macro_name}",
                         f"-I{get_include_dir()}", *get_host_sources(), "-o", so_p,
                     ],
@@ -1547,7 +1559,9 @@ class TestRuntimeU6(unittest.TestCase):
             ):
                 hdr_includes.append(f'#include "{fname}"')
 
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode/litexnn") as tmp:
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             if hdr_includes:
                 wrap_c  = os.path.join(tmp, "memops_wrap.c")
                 wrap_so = os.path.join(tmp, "libmemops_wrap.so")
@@ -1567,9 +1581,10 @@ class TestRuntimeU6(unittest.TestCase):
                         f"    (void)litexnn_memmove(dst, src, n);\n"
                         f"}}\n"
                     )
+                cc = os.environ.get("CC") or shutil.which("gcc") or "gcc"
                 subprocess.run(
                     [
-                        "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                        cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-shared", "-fPIC", f"-I{inc_dir}", wrap_c, *get_host_sources(), "-o", wrap_so,
                     ],
                     check=True,

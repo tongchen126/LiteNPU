@@ -142,7 +142,7 @@ class BenchHostCSWRunner:
         if so_path not in self._SO_CACHE or not so_path.is_file():
             subprocess.run(
                 [
-                    "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-shared", "-fPIC", f"-I{get_include_dir()}",
                     *get_host_sources(), "-o", str(so_path),
                 ],

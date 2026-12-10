@@ -57,6 +57,9 @@ from litexnn.common import (
     HardwareConfig,
     LITEXNN_DMA_TIMEOUT_DEFAULT,
     compute_norm_epilogue_params,
+    get_build_dir,
+    get_tool_env,
+    get_vivado_bin,
     pack_addr_space_cfg,
     pack_norm_epilogue_records,
     quantize_multiplier,
@@ -74,7 +77,6 @@ from test.harness import (
     AlignedBuffer,
     CTileDesc,
     HostCSWRuntime,
-    VIVADO_BIN,
     is_vivado_xsim_available,
     pack_flags_word,
     pack_pad_zp,
@@ -84,7 +86,7 @@ from test.harness import (
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_WORK_ROOT = Path("/tmp/opencode/litexnn/phase1a_verify")
+_WORK_ROOT = get_build_dir("phase1a_verify")
 
 
 # RTL Wrappers for Vivado `xsim`Elaboration --------------------------------------------------------
@@ -610,11 +612,7 @@ class _SparseDRAMImage:
 
 
 def _vivado_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env["PATH"] = f"{VIVADO_BIN}:/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
-    if os.path.isdir("/usr/lib/x86_64-linux-gnu"):
-        env["LIBRARY_PATH"] = f"/usr/lib/x86_64-linux-gnu:{env.get('LIBRARY_PATH', '')}".rstrip(":")
-    return env
+    return get_tool_env(include_vivado=True)
 
 
 def _run_vivado_cmd(cmd: list[str], cwd: Path) -> str:
@@ -775,6 +773,8 @@ class TestV4Phase1AAddr64AndDrain(unittest.TestCase):
                 if path.resolve() == Path(__file__).resolve():
                     continue
                 rel = path.relative_to(_REPO_ROOT)
+                if rel.parts and rel.parts[0] in ("build", ".git"):
+                    continue
                 for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
                     stripped = line.strip()
                     if flag_pat.search(line):
@@ -1855,12 +1855,12 @@ endmodule
             encoding="utf-8",
         )
 
-        _run_vivado_cmd([str(VIVADO_BIN / "xvlog"), "--sv", str(v_dut), str(tb_sv)], cwd=sim_dir)
+        _run_vivado_cmd(["xvlog", "--sv", str(v_dut), str(tb_sv)], cwd=sim_dir)
         _run_vivado_cmd(
-            [str(VIVADO_BIN / "xelab"), "tb_phase1a_sync", "-s", "snap_p1a_sync", "-debug", "off"],
+            ["xelab", "tb_phase1a_sync", "-s", "snap_p1a_sync", "-debug", "off"],
             cwd=sim_dir,
         )
-        sim_out = _run_vivado_cmd([str(VIVADO_BIN / "xsim"), "snap_p1a_sync", "-R"], cwd=sim_dir)
+        sim_out = _run_vivado_cmd(["xsim", "snap_p1a_sync", "-R"], cwd=sim_dir)
         self.assertIn("PHASE1A_SYNC_XSIM_ALL_OK", sim_out)
 
         out_img = _SparseDRAMImage.load_dump_file(sim_dir / "mem_out.txt")
@@ -2394,12 +2394,12 @@ endmodule
             encoding="utf-8",
         )
 
-        _run_vivado_cmd([str(VIVADO_BIN / "xvlog"), "--sv", str(v_dut), str(tb_sv)], cwd=sim_dir)
+        _run_vivado_cmd(["xvlog", "--sv", str(v_dut), str(tb_sv)], cwd=sim_dir)
         _run_vivado_cmd(
-            [str(VIVADO_BIN / "xelab"), "tb_phase1a_async", "-s", "snap_p1a_async", "-debug", "off"],
+            ["xelab", "tb_phase1a_async", "-s", "snap_p1a_async", "-debug", "off"],
             cwd=sim_dir,
         )
-        sim_out = _run_vivado_cmd([str(VIVADO_BIN / "xsim"), "snap_p1a_async", "-R"], cwd=sim_dir)
+        sim_out = _run_vivado_cmd(["xsim", "snap_p1a_async", "-R"], cwd=sim_dir)
         self.assertIn("PHASE1A_ASYNC_DRAIN_XSIM_ALL_OK", sim_out)
 
         out_img = _SparseDRAMImage.load_dump_file(sim_dir / "mem_out.txt")

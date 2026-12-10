@@ -29,6 +29,7 @@ from litexnn.common import (
     OpType,
     PackageHeader,
     compute_crc32,
+    get_build_dir,
     pack_job_table,
     quantize_multiplier,
     requantize_int32,
@@ -148,15 +149,16 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual(got_slots[1].state, int(JobState.FREE))
 
     def test_c_header_abi_matches_python_structs(self):
-        gcc = shutil.which("riscv64-unknown-elf-gcc") or shutil.which("gcc")
+        gcc = os.environ.get("CC") or shutil.which("riscv64-unknown-elf-gcc") or shutil.which("gcc")
         if gcc is None:
             self.skipTest("No C compiler available.")
 
         test_dir = os.path.dirname(os.path.abspath(__file__))
         inc_dir  = os.path.abspath(os.path.join(test_dir, "..", "software", "include"))
         src      = os.path.join(test_dir, "c_fixtures", "abi_check.c")
-        os.makedirs("/tmp/opencode", exist_ok=True)
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp:
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             obj = os.path.join(tmp, "abi_check.o")
             subprocess.run([gcc, "-std=c11", "-Wall", "-Werror", f"-I{inc_dir}", "-c", src, "-o", obj], check=True)
             self.assertTrue(os.path.exists(obj))

@@ -5,29 +5,34 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Zynq-7000 / Zynq UltraScale+ standalone AXI4 Verilog IP build skeleton (`targets/zynq_litexnn_axi.py`).
+# Zynq-7000 / Zynq UltraScale+ standalone AXI4 Verilog IP build script (`--target <path/to/target.py>`).
 #
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-TARGET_PY="${REPO_ROOT}/targets/zynq_litexnn_axi.py"
-DEFAULT_OUT_DIR="/tmp/opencode/litexnn/demo_zynq_linux"
+if [[ -f "${REPO_ROOT}/env.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/env.sh"
+fi
+
+TARGET_PY=""
+DEFAULT_OUT_DIR="${LITEXNN_BUILD_DIR:-build}/demo_zynq_linux"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--output-dir <DIR>] [EXTRA_TARGET_ARGS...]
+Usage: $(basename "$0") --target <PATH> [--output-dir <DIR>] [EXTRA_TARGET_ARGS...]
 
-Export the standalone LiteXNN Zynq/ZynqMP AXI4 Verilog IP, csr.csv, and soc.json
-(targets/zynq_litexnn_axi.py).
+Export a standalone LiteXNN Zynq/ZynqMP AXI4 Verilog IP, csr.csv, and soc.json.
 
 Options:
+  --target <PATH>      LiteX Zynq AXI4 target Python script (required)
   --output-dir <DIR>   Build output directory (default: ${OUTPUT_DIR:-${DEFAULT_OUT_DIR}}, or \$OUTPUT_DIR)
   -h, --help           Show this help message and exit
 
 All additional arguments (e.g. --mem-is-device-local 0, --dma-bus-width 128, --features FULL)
-are forwarded directly to targets/zynq_litexnn_axi.py --build.
+are forwarded directly to <TARGET_PY> --build.
 EOF
 }
 
@@ -41,6 +46,18 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             usage
             exit 0
+            ;;
+        --target)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --target requires a path argument." >&2
+                exit 1
+            fi
+            TARGET_PY="$2"
+            shift 2
+            ;;
+        --target=*)
+            TARGET_PY="${1#*=}"
+            shift
             ;;
         --output-dir)
             if [[ $# -lt 2 ]]; then
@@ -71,16 +88,18 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -z "${TARGET_PY}" ]]; then
+    echo "Error: --target <path/to/target.py> is required." >&2
+    exit 1
+fi
+
 if [[ ! -f "${TARGET_PY}" ]]; then
     echo "Error: target script not found: ${TARGET_PY}" >&2
     exit 1
 fi
 
-if [[ -d "/root/conda_envs/litexR1/bin" ]]; then
-    export PATH="/root/conda_envs/litexR1/bin:${PATH}"
-fi
-PYTHON_BIN="${PYTHON_BIN:-/root/conda_envs/litexR1/bin/python3}"
-if [[ ! -x "${PYTHON_BIN}" ]]; then
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v python3)"
 fi
 

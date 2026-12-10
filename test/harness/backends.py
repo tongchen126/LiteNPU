@@ -13,6 +13,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -35,6 +36,8 @@ from litexnn.common import (
     PackageHeader,
     SchedDebugLevel,
     align_up,
+    get_tool_env,
+    get_vivado_bin,
     load_hw_config_from_dir,
     unpack_job_table,
 )
@@ -69,7 +72,7 @@ from litexnn.software import (
 
 # Shared Paths & C Error Codes ---------------------------------------------------------------------
 
-VIVADO_BIN = Path("/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/bin")
+VIVADO_BIN = get_vivado_bin()
 
 LITEXNN_OK                    = 0
 LITEXNN_ERR_NULL_PTR          = -1
@@ -713,9 +716,10 @@ class HostCSWRuntime:
         self.work_dir.mkdir(parents=True, exist_ok=True)
         so_path = self.work_dir / "liblitexnn_harness_host_sw_v12.so"
         if so_path not in self._CACHE or not so_path.is_file():
+            gcc_bin = os.environ.get("CC") or shutil.which("gcc") or "gcc"
             subprocess.run(
                 [
-                    "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    gcc_bin, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-shared", "-fPIC", f"-I{get_include_dir()}",
                     *get_host_sources(), "-o", str(so_path),
                 ],
@@ -1145,9 +1149,10 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
                 str(bridge_c),
                 *[str(p) for p in get_host_sources() if not str(p).endswith("litexnn_hal_sw.c")],
             ]
+            gcc_bin = os.environ.get("CC") or shutil.which("gcc") or "gcc"
             subprocess.run(
                 [
-                    "/usr/bin/gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                    gcc_bin, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                     "-shared", "-fPIC",
                     "-Wl,--wrap=litexnn_im2col_nhwc_ex",
                     "-Wl,--wrap=litexnn_pad_2d_ex",
@@ -1477,10 +1482,13 @@ class MigenRTLRunner:
 # Tier 4B: Vivado `xsim` Snapshot RTL Simulation Backend -------------------------------------------
 
 def is_vivado_xsim_available() -> bool:
+    vbin = get_vivado_bin()
+    if vbin is None:
+        return False
     return (
-        (VIVADO_BIN / "xvlog").is_file() and
-        (VIVADO_BIN / "xelab").is_file() and
-        (VIVADO_BIN / "xsim").is_file()
+        (vbin / "xvlog").is_file() and
+        (vbin / "xelab").is_file() and
+        (vbin / "xsim").is_file()
     )
 
 
@@ -1531,10 +1539,7 @@ class XSimSnapshotRunner:
         self.snap = f"snap_{self.tag}"
 
         snap_dir = self.sim_dir / "xsim.dir" / self.snap
-        self.env = os.environ.copy()
-        self.env["PATH"] = f"{VIVADO_BIN}:/root/conda_envs/litexR1/bin:{self.env.get('PATH', '')}"
-        if os.path.isdir("/usr/lib/x86_64-linux-gnu"):
-            self.env["LIBRARY_PATH"] = f"/usr/lib/x86_64-linux-gnu:{self.env.get('LIBRARY_PATH', '')}".rstrip(":")
+        self.env = get_tool_env(include_vivado=True)
 
         if snap_dir.is_dir():
             return
@@ -1765,9 +1770,13 @@ module {tb_name};
 endmodule
 """, encoding="utf-8")
 
+        vbin = get_vivado_bin()
+        if vbin is None:
+            raise FileNotFoundError("Vivado xsim (xvlog/vivado) not found in PATH or LITEX_ENV_VIVADO.")
+
         for cmd in [
-            [str(VIVADO_BIN / "xvlog"), "-sv", str(v_dut), str(tb_sv)],
-            [str(VIVADO_BIN / "xelab"), tb_name, "-s", self.snap, "-debug", "off"],
+            [str(vbin / "xvlog"), "-sv", str(v_dut), str(tb_sv)],
+            [str(vbin / "xelab"), tb_name, "-s", self.snap, "-debug", "off"],
         ]:
             proc = subprocess.run(cmd, cwd=str(self.sim_dir), env=self.env, capture_output=True, text=True)
             if proc.returncode != 0:
@@ -1790,7 +1799,10 @@ endmodule
         dram_mode: int = 0,
     ) -> tuple[bytearray, int, int]:
         if not self.available:
-            raise RuntimeError(f"Vivado xsim not found under {VIVADO_BIN}.")
+            raise FileNotFoundError("Vivado xsim (xvlog/vivado) not found in PATH or LITEX_ENV_VIVADO.")
+        vbin = get_vivado_bin()
+        if vbin is None:
+            raise FileNotFoundError("Vivado xsim (xvlog/vivado) not found in PATH or LITEX_ENV_VIVADO.")
         if len(jobs) > self.MAX_JOBS:
             raise ValueError(f"Job count {len(jobs)} exceeds MAX_JOBS={self.MAX_JOBS}.")
         if self.cfg.onchip_arena_bytes > 0 and not (self.sim_dir / "onchip_state.hex").is_file():
@@ -1819,7 +1831,7 @@ endmodule
                         f.write(f"{int(v) & 0xFFFFFFFF:08x}\n")
 
         proc = subprocess.run(
-            [str(VIVADO_BIN / "xsim"), self.snap, "-R"],
+            [str(vbin / "xsim"), self.snap, "-R"],
             cwd=str(self.sim_dir),
             env=self.env,
             capture_output=True,
@@ -1854,7 +1866,10 @@ endmodule
         dram_mode: int = 0,
     ) -> tuple[bytearray, int, int, int, int, int]:
         if not self.available:
-            raise RuntimeError(f"Vivado xsim not found under {VIVADO_BIN}.")
+            raise FileNotFoundError("Vivado xsim (xvlog/vivado) not found in PATH or LITEX_ENV_VIVADO.")
+        vbin = get_vivado_bin()
+        if vbin is None:
+            raise FileNotFoundError("Vivado xsim (xvlog/vivado) not found in PATH or LITEX_ENV_VIVADO.")
         if self.cfg.onchip_arena_bytes > 0 and not (self.sim_dir / "onchip_state.hex").is_file():
             self.reset_onchip_state()
 
@@ -1876,7 +1891,7 @@ endmodule
             f.writelines(f"{padded[w * db : (w + 1) * db][::-1].hex()}\n" for w in range(n_words))
 
         proc = subprocess.run(
-            [str(VIVADO_BIN / "xsim"), self.snap, "-R"],
+            [str(vbin / "xsim"), self.snap, "-R"],
             cwd=str(self.sim_dir),
             env=self.env,
             capture_output=True,
@@ -1924,7 +1939,7 @@ class VivadoXSimRunner:
     ) -> tuple[np.ndarray, dict[str, Any]]:
         snap = XSimSnapshotRunner.get_or_build(self.work_dir, cfg)
         if not snap.available:
-            raise RuntimeError(f"Vivado xsim binaries not available under {VIVADO_BIN}.")
+            raise FileNotFoundError("Vivado xsim (xvlog/vivado) not found in PATH or LITEX_ENV_VIVADO.")
         snap.reset_onchip_state()
 
         dram_acc = [0, 0, 0]

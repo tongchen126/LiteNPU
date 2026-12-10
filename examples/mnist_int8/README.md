@@ -10,17 +10,17 @@ This directory provides a zero-external-download 28x28 digit classifier trainer 
 ## Quick Run
 
 ```sh
-# Generate CNN FP32 + Conv-BN-fused + INT8 QDQ ONNX + Golden .npz (writes to /tmp/opencode)
-/root/conda_envs/litexR1/bin/python3 examples/mnist_int8/train_export.py \
-  --arch cnn --output-dir /tmp/opencode/litexnn/mnist_cnn
+# Generate CNN FP32 + Conv-BN-fused + INT8 QDQ ONNX + Golden .npz (writes to build/mnist_cnn)
+python3 examples/mnist_int8/train_export.py \
+  --arch cnn --output-dir build/mnist_cnn
 
 # Generate MLP FP32 + INT8 QDQ ONNX + Golden .npz
-/root/conda_envs/litexR1/bin/python3 examples/mnist_int8/train_export.py \
-  --arch mlp --output-dir /tmp/opencode/litexnn/mnist_mlp
+python3 examples/mnist_int8/train_export.py \
+  --arch mlp --output-dir build/mnist_mlp
 
 # Optional: Train on standard LeCun IDX MNIST files if present locally
-/root/conda_envs/litexR1/bin/python3 examples/mnist_int8/train_export.py \
-  --arch cnn --mnist-dir /path/to/mnist --output-dir /tmp/opencode/litexnn/mnist_idx
+python3 examples/mnist_int8/train_export.py \
+  --arch cnn --mnist-dir /path/to/mnist --output-dir build/mnist_idx
 ```
 
 ## Exported Files

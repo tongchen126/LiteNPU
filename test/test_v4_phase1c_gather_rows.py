@@ -17,13 +17,14 @@ import numpy as np
 from migen import passive, run_simulation
 
 from litexnn.common import (
-    AddrSpaceID, DMAOpSubMode, HWOpMode, HWTileDesc, HardwareConfig, align_up, pack_addr_space_cfg,
+    AddrSpaceID, DMAOpSubMode, HWOpMode, HWTileDesc, HardwareConfig, align_up, get_build_dir,
+    pack_addr_space_cfg,
 )
 from test.harness import (
     EngineDMAHarness, MigenRTLRunner, XSimSnapshotRunner, is_vivado_xsim_available, pack_flags_word,
 )
 
-_WORK_DIR = Path("/tmp/opencode/litexnn/phase1c_verify/b1a_gather")
+_WORK_DIR = get_build_dir("phase1c_verify", "b1a_gather")
 _DMA_FL   = pack_flags_word(accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.DMA_2D_OP)
 
 

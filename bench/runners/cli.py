@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 #
 # This file is part of LiteXNN.
 #
@@ -29,6 +27,7 @@ if importlib.util.find_spec("litexnn") is None:
 from litexnn.bench.models import DEFAULT_BENCH_CACHE_DIR, list_zoo_models
 from litexnn.bench.runners.reporter import write_benchmark_reports
 from litexnn.bench.runners.runner import run_benchmark_suite
+from litexnn.common import get_build_dir
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to LiteXNN board hardware directory (`hw_manifest.json` / `csr.csv`). Required for `fpga`.",
     )
     parser.add_argument(
-        "--output-dir", default="/tmp/opencode/litexnn/bench_run",
+        "--output-dir", default=str(get_build_dir("bench_run")),
         help="Output directory for JSON/Markdown reports and temporary bundles.",
     )
     parser.add_argument(

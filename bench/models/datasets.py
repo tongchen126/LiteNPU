@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Deterministic offline-resilient dataset loaders & generators cached under `/tmp/opencode/litexnn/bench_cache/`."""
+"""Deterministic offline-resilient dataset loaders & generators cached under `build/bench_cache/`."""
 
 from __future__ import annotations
 
@@ -14,12 +14,16 @@ from typing import Any
 
 import numpy as np
 
+try:
+    from litexnn.common import get_build_dir
+except ImportError:
+    from common import get_build_dir
+
 from litexnn.examples.mnist_int8.dataset import generate_mnist28_dataset, load_idx_mnist
 
 
-DEFAULT_BENCH_CACHE_DIR = Path(
-    os.environ.get("LITEXNN_BENCH_CACHE_DIR", "/tmp/opencode/litexnn/bench_cache")
-)
+DEFAULT_CACHE_DIR = get_build_dir("bench_cache")
+DEFAULT_BENCH_CACHE_DIR = DEFAULT_CACHE_DIR
 
 VISION16_CLASS_NAMES = (
     "sky_grass_horizon",
@@ -53,12 +57,14 @@ def load_or_build_mnist_dataset(
     cdir = resolve_cache_dir(cache_dir) / "datasets"
     cdir.mkdir(parents=True, exist_ok=True)
 
-    search_dirs = []
+    search_dirs: list[Path] = []
     if mnist_dir is not None:
         search_dirs.append(Path(mnist_dir).expanduser().resolve())
-    env_mnist = os.environ.get("LITEXNN_MNIST_DIR")
-    if env_mnist:
-        search_dirs.append(Path(env_mnist).expanduser().resolve())
+    else:
+        if cache_dir is not None:
+            search_dirs.append(Path(cache_dir).expanduser().resolve() / "mnist")
+        search_dirs.append(Path(cdir).parent / "mnist")
+        search_dirs.append(get_build_dir("mnist").resolve())
     search_dirs.append(cdir / "mnist_idx")
 
     for cand in search_dirs:

@@ -52,40 +52,38 @@ test/
 
 ## 3. Tiered Verification Commands
 
-Always use the `litexR1` Conda interpreter and redirect all temporary build/simulation outputs to `/tmp/opencode/litexnn/`:
+Always activate your environment (`source env.sh` or standard `python3` + `LITEX_ENV_VIVADO`) and redirect temporary build/simulation outputs to `build/`:
 
 ```sh
-source /root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh
-export PATH="/root/conda_envs/litexR1/bin:$PATH"
-cd /root/workspace/fpga/litex_test/litexNN
+source env.sh
 ```
 
 ### Tier A — Canonical Unit & Migen/`xsim` Regression Gate (No FPGA Board Needed)
 ```sh
 # Run the full canonical test suite (ABI, Compiler, Core RTL, DMA, C99 Runtime, SoC, E2E Matrix)
-/root/conda_envs/litexR1/bin/python3 -m unittest discover -s test -v
+python3 -m unittest discover -s test -v
 
 # List all 20 parameterized micro / medium / large ModelSpecs in the harness catalog
-/root/conda_envs/litexR1/bin/python3 test/verify_harness.py --list
+python3 test/verify_harness.py --list
 
 # Fast software 3-tier sweep (`IR Reference == GoldenTileEmulator == Host C99 SW-HAL`) across all scales & 6 distributions
-/root/conda_envs/litexR1/bin/python3 test/verify_harness.py \
+python3 test/verify_harness.py \
   --tiers ir,emulator,c_sw \
   --scales all \
   --distributions all \
-  --work-dir /tmp/opencode/litexnn/harness_sw
+  --work-dir build/harness_sw
 ```
 
 ### Tier B — Vivado `xsim` Cycle-Accurate RTL Simulation (`TileEngine` + `TensorDMA` + LFSR DRAM Stalls)
 ```sh
 # Verify odd-boundary & mixed-precision models end-to-end on Vivado xsim RTL (0-ULP vs IR/Emulator/C)
-/root/conda_envs/litexR1/bin/python3 test/verify_harness.py \
+python3 test/verify_harness.py \
   --tiers ir,emulator,c_sw,xsim \
   --features FULL \
   --scales micro,medium,large \
   --distributions uniform,boundary,checkerboard \
-  --work-dir /tmp/opencode/litexnn/harness_xsim \
-  --out-json /tmp/opencode/litexnn/harness_xsim/report.json
+  --work-dir build/harness_xsim \
+  --out-json build/harness_xsim/report.json
 ```
 
 ### Tier C — On-Board Physical FPGA Verification (`XC7K70T` Volatile SRAM `--load`)
@@ -94,15 +92,15 @@ cd /root/workspace/fpga/litex_test/litexNN
 
 ```sh
 # Batch-compile, upload via SFL, execute on physical FPGA silicon, and assert 0-ULP vs Emulator/IR/C
-/root/conda_envs/litexR1/bin/python3 test/verify_harness.py \
+python3 test/verify_harness.py \
   --tiers ir,emulator,c_sw,fpga \
-  --hw-dir /tmp/opencode/litexnn/hw_builds/full \
+  --hw-dir build/hw_builds/full \
   --load \
   --port /dev/ttyUSB0 \
   --scales micro,medium,large \
   --distributions uniform,boundary,sparse,sinusoidal_ramp \
-  --work-dir /tmp/opencode/litexnn/harness/fpga \
-  --out-json /tmp/opencode/litexnn/harness/fpga/fpga_report.json
+  --work-dir build/harness/fpga \
+  --out-json build/harness/fpga/fpga_report.json
 ```
 
 ---
@@ -130,7 +128,7 @@ from test.harness import (
     load_mnist_samples,
 )
 
-work_dir = Path("/tmp/opencode/litexnn/harness/stage_b_verify")
+work_dir = Path("build/harness/stage_b_verify")
 pipe     = VerificationPipeline(work_dir=work_dir)
 
 # Example 1: Custom odd-boundary / large-K W4A8 model verified across IR, Emulator, C99, and Vivado xsim
@@ -167,5 +165,5 @@ records, fb_cnt, caps_cnt = pipe.verify_compiled_model(
 
 ### 4.3 Adding New Phase-Specific `ModelSpec`s or Hardware Config Parameters
 When verifying a new v3 capability (e.g. `P0-2` synchronous BRAM latency, `P0-3` hardware Command Ring, `P1-2` `Spatial2DUnit` line buffer, `P2-1` on-chip Arena scratchpad, or `P3-1` `cd_npu`):
-1. Construct a `ModelSpec(...)` (or call `select_model_specs(...)` on the existing 20-model catalog) and pass a customized `hw_config_override=HardwareConfig(...)` or `--hw-dir /tmp/opencode/litexnn/...` into `pipe.verify_model_specs(...)`.
-2. Fan out stateless software / `xsim` checks across parallel subagents if needed (giving each subagent its own isolated `--work-dir` under `/tmp/opencode/litexnn/`), then run the physical `--tiers ...,fpga --load` pass **strictly serially** in a single process.
+1. Construct a `ModelSpec(...)` (or call `select_model_specs(...)` on the existing 20-model catalog) and pass a customized `hw_config_override=HardwareConfig(...)` or `--hw-dir build/...` into `pipe.verify_model_specs(...)`.
+2. Fan out stateless software / `xsim` checks across parallel subagents if needed (giving each subagent its own isolated `--work-dir` under `build/`), then run the physical `--tiers ...,fpga --load` pass **strictly serially** in a single process.

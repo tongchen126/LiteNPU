@@ -1,5 +1,3 @@
-#!/usr/bin/env python3
-
 #
 # This file is part of LiteXNN.
 #
@@ -15,8 +13,8 @@ Supports two architectures exercising all Tier-1 LiteXNN operators:
              -> Flatten -> Gemm(784->32) -> Relu -> Gemm(32->10)
 
 Usage:
-  /root/conda_envs/litexR1/bin/python3 examples/mnist_int8/train_export.py \
-      --arch cnn --output-dir /tmp/opencode/litexnn/mnist_cnn
+  python3 examples/mnist_int8/train_export.py \
+      --arch cnn --output-dir build/mnist_cnn
 """
 
 import os
@@ -41,6 +39,11 @@ from onnxruntime.quantization import (
 from onnxruntime.quantization.shape_inference import quant_pre_process
 
 from examples.mnist_int8.dataset import generate_mnist28_dataset, load_idx_mnist
+
+try:
+    from litexnn.common import get_build_dir
+except ImportError:
+    from common import get_build_dir
 
 # Pure-NumPy Differentiable Layers for Fast Offline Demo Training ----------------------------------
 
@@ -486,7 +489,7 @@ def build_and_export_mnist_demo(
 def main():
     parser = argparse.ArgumentParser(description="LiteXNN Unit U0: Self-contained MNIST INT8 QDQ ONNX trainer & exporter.")
     parser.add_argument("--arch",           default="cnn", choices=["mlp", "cnn"], help="Demo model architecture.")
-    parser.add_argument("--output-dir",     default="/tmp/opencode/litexnn/mnist_demo", help="Directory for exported ONNX and golden vectors.")
+    parser.add_argument("--output-dir",     default=str(get_build_dir("mnist_demo")), help="Directory for exported ONNX and golden vectors.")
     parser.add_argument("--mnist-dir",      default=None,        help="Optional path to IDX MNIST dataset directory.")
     parser.add_argument("--n-train",        default=2000, type=int, help="Number of training samples.")
     parser.add_argument("--n-test",         default=400,  type=int, help="Number of evaluation samples.")

@@ -84,6 +84,9 @@ from litexnn.common import (
     pack_norm_epilogue_records,
     pack_topology_info,
     quantize_multiplier,
+    get_build_dir,
+    get_tool_env,
+    get_vivado_bin,
 )
 from litexnn.compiler.lowering import (
     pack_spatial_im2col_weights_to_tiles,
@@ -95,7 +98,6 @@ from test.harness import (
     AlignedBuffer,
     CTileDesc,
     HostCSWRuntime,
-    VIVADO_BIN,
     is_vivado_xsim_available,
     pack_flags_word,
     pack_pad_zp,
@@ -105,7 +107,7 @@ from test.harness import (
 
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_WORK_ROOT = Path("/tmp/opencode/litexnn/phase1b_verify/final2")
+_WORK_ROOT = get_build_dir("phase1b_verify", "final2")
 
 # Canonical MMIO Byte Offsets (`0x00 .. 0xD8`) inside `LiteXNNCore` CSR Bank -----------------------
 
@@ -340,11 +342,7 @@ class _SparseDRAMImage:
 
 
 def _vivado_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env["PATH"] = f"{VIVADO_BIN}:/root/conda_envs/litexR1/bin:{env.get('PATH', '')}"
-    if os.path.isdir("/usr/lib/x86_64-linux-gnu"):
-        env["LIBRARY_PATH"] = f"/usr/lib/x86_64-linux-gnu:{env.get('LIBRARY_PATH', '')}".rstrip(":")
-    return env
+    return get_tool_env(include_vivado=True)
 
 
 def _run_vivado_cmd(cmd: list[str], cwd: Path) -> str:

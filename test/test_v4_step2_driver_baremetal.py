@@ -18,6 +18,7 @@ import subprocess
 import sys
 import unittest
 
+from litexnn.common import get_build_dir, get_tool_env
 from litexnn.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
@@ -25,8 +26,8 @@ from litexnn.driver import (
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_WORK_ROOT = Path("/tmp/opencode/litexnn/test_step2_unit")
-_PREBUILT_SOC_2C = Path("/tmp/opencode/litexnn/step2_t24a_2c")
+_WORK_ROOT = get_build_dir("test_step2_unit")
+_PREBUILT_SOC_2C = get_build_dir("step2_t24a_2c")
 
 _ALLOWED_FREESTANDING_SYSTEM_HEADERS = frozenset({
     "float.h",
@@ -86,11 +87,7 @@ def _strip_c_comments_and_strings(src: str) -> str:
 
 
 def _tool_env() -> dict[str, str]:
-    env = os.environ.copy()
-    conda_bin = "/root/conda_envs/litexR1/bin"
-    if os.path.isdir(conda_bin):
-        env["PATH"] = f"{conda_bin}:{env.get('PATH', '')}"
-    return env
+    return get_tool_env(include_vivado=False)
 
 
 _MOCK_HARNESS_C = r"""

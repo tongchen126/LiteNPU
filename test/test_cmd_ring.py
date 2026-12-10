@@ -30,6 +30,7 @@ from litexnn.common import (
     HardwareConfig,
     JobFlags,
     align_up,
+    get_build_dir,
     quantize_multiplier,
     requantize_int32,
 )
@@ -59,7 +60,7 @@ from test.harness import (
 )
 
 
-_WORK_ROOT = Path("/tmp/opencode/litexnn/harness")
+_WORK_ROOT = get_build_dir("harness")
 
 
 def _build_multi_layer_mixed_onnx(seed: int = 77) -> tuple[object, np.ndarray]:
@@ -682,7 +683,7 @@ class TestCommandRingP03(unittest.TestCase):
 
         art_m = build_or_load_real_model(
             "l1_mnist_mlp_int8",
-            cache_dir=Path("/tmp/opencode/litexnn/bench_cache"),
+            cache_dir=get_build_dir("bench_cache"),
         )
         fake_ops = {"logical_ops_per_inf": 100000, "padded_ops_per_inf": 100000, "logical_w4_macs_per_inf": 0}
         ent_on = _build_backend_entry(

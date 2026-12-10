@@ -23,6 +23,7 @@ from litexnn.common import (
     HardwareConfig,
     LayerFlags,
     OpType,
+    get_build_dir,
     load_hw_config_from_dir,
 )
 from litexnn.compiler import (
@@ -169,7 +170,9 @@ class VerificationReport:
 class VerificationPipeline:
     """Reusable multi-tier 0-ULP verification engine for `unittest` suites and Phase Stage B runners."""
 
-    def __init__(self, work_dir: Path | str = "/tmp/opencode/litexnn/harness/pipeline"):
+    def __init__(self, work_dir: Path | str = get_build_dir("harness", "pipeline")):
+        if work_dir is None:
+            work_dir = get_build_dir("harness", "pipeline")
         self.work_dir = Path(work_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._c_sw: HostCSWRuntime | None     = None

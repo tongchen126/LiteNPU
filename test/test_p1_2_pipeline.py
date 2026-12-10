@@ -26,6 +26,7 @@ from litexnn.common import (
     SPATIAL_AUX_CACHE_RESET,
     TileFlags,
     align_up,
+    get_build_dir,
     quantize_multiplier,
 )
 from litexnn.compiler import (
@@ -53,7 +54,7 @@ from test.harness import (
 )
 
 
-_WORK_ROOT = Path("/tmp/opencode/litexnn/harness")
+_WORK_ROOT = get_build_dir("harness")
 
 
 def _qdq(ns: list, ins: list, src: str, tag: str, scale: float, zp: int = 0, u8: bool = False) -> str:

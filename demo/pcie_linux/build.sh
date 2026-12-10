@@ -5,28 +5,34 @@
 # Copyright (c) 2026 LiteXNN Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Host PCIe x86/ARM64 Linux FPGA accelerator build skeleton (`targets/xc7k70t_litexnn_pcie.py`).
+# Host PCIe x86/ARM64 Linux FPGA accelerator build script (`--target <path/to/target.py>`).
 #
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-TARGET_PY="${REPO_ROOT}/targets/xc7k70t_litexnn_pcie.py"
-DEFAULT_OUT_DIR="/tmp/opencode/litexnn/demo_pcie_linux"
+if [[ -f "${REPO_ROOT}/env.sh" ]]; then
+    # shellcheck disable=SC1091
+    source "${REPO_ROOT}/env.sh"
+fi
+
+TARGET_PY=""
+DEFAULT_OUT_DIR="${LITEXNN_BUILD_DIR:-build}/demo_pcie_linux"
 
 usage() {
     cat <<EOF
-Usage: $(basename "$0") [--output-dir <DIR>] [EXTRA_TARGET_ARGS...]
+Usage: $(basename "$0") --target <PATH> [--output-dir <DIR>] [EXTRA_TARGET_ARGS...]
 
-Build the LiteXNN PCIe Linux XC7K70T accelerator target (targets/xc7k70t_litexnn_pcie.py).
+Build a LiteXNN PCIe Linux FPGA accelerator target, exporting csr.csv and soc.json.
 
 Options:
+  --target <PATH>      LiteX PCIe target Python script (required)
   --output-dir <DIR>   Build output directory (default: ${OUTPUT_DIR:-${DEFAULT_OUT_DIR}}, or \$OUTPUT_DIR)
   -h, --help           Show this help message and exit
 
 All additional arguments (e.g. --no-compile, --nlanes 4, --features FULL)
-are forwarded directly to targets/xc7k70t_litexnn_pcie.py --build.
+are forwarded directly to <TARGET_PY> --build.
 EOF
 }
 
@@ -41,6 +47,18 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             usage
             exit 0
+            ;;
+        --target)
+            if [[ $# -lt 2 ]]; then
+                echo "Error: --target requires a path argument." >&2
+                exit 1
+            fi
+            TARGET_PY="$2"
+            shift 2
+            ;;
+        --target=*)
+            TARGET_PY="${1#*=}"
+            shift
             ;;
         --output-dir)
             if [[ $# -lt 2 ]]; then
@@ -76,25 +94,22 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -z "${TARGET_PY}" ]]; then
+    echo "Error: --target <path/to/target.py> is required." >&2
+    exit 1
+fi
+
 if [[ ! -f "${TARGET_PY}" ]]; then
     echo "Error: PCIe target script not found: ${TARGET_PY}" >&2
     exit 1
 fi
 
 if [[ "${WANT_GATEWARE}" -eq 1 ]] && ! command -v vivado >/dev/null 2>&1; then
-    if [[ -f "/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh" ]]; then
-        set +u
-        # shellcheck disable=SC1091
-        source "/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh" >/dev/null 2>&1 || true
-        set -u
-    fi
+    declare -F litexnn_source_vivado >/dev/null && litexnn_source_vivado
 fi
 
-if [[ -d "/root/conda_envs/litexR1/bin" ]]; then
-    export PATH="/root/conda_envs/litexR1/bin:${PATH}"
-fi
-PYTHON_BIN="${PYTHON_BIN:-/root/conda_envs/litexR1/bin/python3}"
-if [[ ! -x "${PYTHON_BIN}" ]]; then
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
     PYTHON_BIN="$(command -v python3)"
 fi
 

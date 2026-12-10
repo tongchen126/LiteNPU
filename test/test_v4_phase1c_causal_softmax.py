@@ -18,11 +18,11 @@ import numpy as np
 from litexnn.common import (
     AddrSpaceID, ChannelEpilogue, DMAOpSubMode, DType, HWOpMode, HWTileDesc, HardwareConfig,
     NORM_AUX_CAUSAL_ROW_INC, align_up, compute_softmax_lut_quantized, eval_softmax_rows_from_params,
-    pack_addr_space_cfg, quantize_multiplier,
+    get_build_dir, pack_addr_space_cfg, quantize_multiplier,
 )
 from test.harness import XSimSnapshotRunner, is_vivado_xsim_available, pack_flags_word, pack_quant_word
 
-_WORK_DIR = Path("/tmp/opencode/litexnn/phase1c_verify/b1b_causal")
+_WORK_DIR = get_build_dir("phase1c_verify", "b1b_causal")
 _CP_FLAGS = pack_flags_word(accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.DMA_2D_OP)
 
 

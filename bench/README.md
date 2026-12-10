@@ -17,7 +17,7 @@ bench/
 │   └── roofline.py             # Analytical `TileEngine` + `CommandRing` cycle model (`npu_clk_freq`) & K-sweep regression
 ├── bottlenecks/                # Operator microbenchmarks, W4A8 scaling, CommandRing A/B & HWFeature ablation
 │   └── suites.py               # Reusable cross-backend bottleneck & CommandRing ON-vs-OFF A/B helpers
-├── models/                     # Multi-Level Real Model & Real Dataset Zoo (cached in `/tmp/opencode/litexnn/bench_cache`)
+├── models/                     # Multi-Level Real Model & Real Dataset Zoo (cached in `build/bench_cache`)
 │   ├── datasets.py             # Offline-resilient MNIST 28x28, Natural-Scene RGB 16x16x3 & Token-Motif datasets
 │   ├── trainers.py             # Pure-NumPy trainers, percentile QDQ calibrators, W4A8/MatMulNBits exporters
 │   └── zoo.py                  # 10 trained/calibrated models across Level 1, Level 2, and Level 3
@@ -31,7 +31,7 @@ bench/
 
 ## 2. Multi-Level Real Model & Dataset Zoo (`bench/models/`)
 
-All models and datasets are deterministically trained/calibrated in pure NumPy/ONNX (zero `torch` or network requirement; uses local IDX MNIST files automatically if `--mnist-dir` or `LITEXNN_MNIST_DIR` is provided) and cached under `/tmp/opencode/litexnn/bench_cache/`:
+All models and datasets are deterministically trained/calibrated in pure NumPy/ONNX (zero `torch` or network requirement; uses local IDX MNIST files automatically if `--mnist-dir` is provided) and cached under `build/bench_cache/`:
 
 | Level | Model ID | Family | Precision | Min `HWFeature` | Task & Metric |
 | :---: | :--- | :--- | :---: | :---: | :--- |
@@ -52,36 +52,33 @@ All models and datasets are deterministically trained/calibrated in pure NumPy/O
 
 ### Pure-Software Cross-Backend Evaluation (`emulator` + `c_sw`, No FPGA Required)
 ```sh
-PATH="/root/conda_envs/litexR1/bin:$PATH" \
-  /root/conda_envs/litexR1/bin/python3 bench/runners/cli.py \
+python3 bench/runners/cli.py \
   --backends emulator,c_sw \
   --levels 1,2,3 \
   --num-samples 24 \
   --compare-cmd-ring \
-  --output-dir /tmp/opencode/litexnn/bench_sw_report
+  --output-dir build/bench_sw_report
 ```
 
 ### Real-Silicon Evaluation on Any LiteXNN Board (`emulator` + `c_sw` + `fpga`, SRAM `--load`)
 ```sh
-PATH="/root/conda_envs/litexR1/bin:$PATH" \
-  /root/conda_envs/litexR1/bin/python3 bench/runners/cli.py \
+python3 bench/runners/cli.py \
   --backends emulator,c_sw,fpga \
   --levels 1,2,3 \
-  --hw-dir /tmp/opencode/litexnn/hw_full \
+  --hw-dir build/hw_full \
   --port /dev/ttyUSB0 \
   --baud 115200 \
   --cable digilent_hs2 \
   --compare-cmd-ring \
   --load \
-  --output-dir /tmp/opencode/litexnn/bench_fpga_report
+  --output-dir build/bench_fpga_report
 ```
 
 ### Multi-Bitstream Operator, `W4A8` Scaling & Roofline Bottleneck Analyzer
 ```sh
-PATH="/root/conda_envs/litexR1/bin:$PATH" \
-  /root/conda_envs/litexR1/bin/python3 bench/analyze_bottlenecks.py \
+python3 bench/analyze_bottlenecks.py \
   --suite step10 \
-  --hw-builds-dir /tmp/opencode/litexnn/hw_builds \
-  --work-dir /tmp/opencode/litexnn/perf_analysis \
+  --hw-builds-dir build/hw_builds \
+  --work-dir build/perf_analysis \
   --port /dev/ttyUSB0
 ```

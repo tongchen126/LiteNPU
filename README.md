@@ -83,6 +83,7 @@ litexNN/                                    # Package root (`import litexnn`)
 ├── AGENTS.md                               # Agent & contributor engineering guide
 ├── README.md                               # Project documentation & usage guide
 ├── LICENSE                                 # BSD-2-Clause license
+├── env.sh                                  # Default environment variables & `litexnn_source_vivado` helper
 ├── pyproject.toml                          # Setuptools build configuration
 ├── setup.py                                # Flat package mapping (`package_dir={"litexnn": "."}`)
 ├── __init__.py                             # Top-level package exports
@@ -132,7 +133,7 @@ litexNN/                                    # Package root (`import litexnn`)
 │   ├── workloads.py                        # Parametric operator, W4A8 scaling & E2E ONNX benchmark builders
 │   ├── profiler/                           # `[SCHED]` log parser, linear K-tile fitter & Roofline analyzer
 │   ├── bottlenecks/                        # Operator microbenches, W4A8 scaling, CommandRing A/B & ablation suites
-│   ├── models/                             # Cached Level 1–3 real trained models & datasets (`/tmp/opencode/litexnn/bench_cache`)
+│   ├── models/                             # Cached Level 1–3 real trained models & datasets (`build/bench_cache`)
 │   └── runners/                            # Unified `emulator`/`c_sw`/`fpga` runner (`python3 bench/runners/cli.py`)
 ├── doc/                                    # Architecture & operator extensibility design / silicon reports
 │   ├── 20261206_operator-extensibility-impl.md
@@ -197,22 +198,19 @@ Both `deploy/bundle.py` and `litexnn_scheduler_fw.bin` share a deterministic, se
 ### 5.0 Environment Setup & Offline Unit Tests
 
 ```sh
-# 1. Load Vivado 2026.1 (needed for FPGA synthesis/bitstream or xsim RTL tests)
-source /root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/settings64.sh
+# 1. Load environment defaults (Conda Python 3.11 + LiteX + ONNX/ORT + Vivado paths)
+source env.sh
+# (Optional) Load Vivado 2026.1 into PATH when running FPGA synthesis/bitstream or xsim RTL tests
+litexnn_source_vivado
 
-# 2. Prepend Conda environment (Python 3.11 + LiteX + ONNX/ORT)
-export PATH="/root/conda_envs/litexR1/bin:$PATH"
+# 2. Run the canonical offline unit test suite (ABI, compiler, Migen/xsim core RTL, DMA, C99 runtime, SoC, E2E matrix)
+python3 -m unittest discover -s test -v
 
-cd /root/workspace/fpga/litex_test/litexNN
-
-# 3. Run the canonical offline unit test suite (ABI, compiler, Migen/xsim core RTL, DMA, C99 runtime, SoC, E2E matrix)
-/root/conda_envs/litexR1/bin/python3 -m unittest discover -s test -v
-
-# 4. (Optional) Run the reusable multi-scale / multi-distribution / multi-tier 0-ULP harness (see test/README.md)
-/root/conda_envs/litexR1/bin/python3 test/verify_harness.py \
+# 3. (Optional) Run the reusable multi-scale / multi-distribution / multi-tier 0-ULP harness (see test/README.md)
+python3 test/verify_harness.py \
   --tiers ir,emulator,c_sw,xsim \
   --features FULL \
-  --work-dir /tmp/opencode/litexnn/harness_run
+  --work-dir build/harness_run
 ```
 
 ---
@@ -230,19 +228,19 @@ python3 targets/xc7k70t_litexnn.py \
   --tile-m=16 --tile-n=16 --tile-k=16 \
   --simd-k=8 --lanes-n=8 \
   --build \
-  --output-dir /tmp/opencode/litexnn/soc_xc7k70t
+  --output-dir build/soc_xc7k70t
 
 # Step A2: Compile persistent RV32 scheduler FW & package hw_manifest.json
 python3 deploy/build_hw.py \
-  --soc-dir /tmp/opencode/litexnn/soc_xc7k70t \
-  --output-dir /tmp/opencode/litexnn/hw_xc7k70t
+  --soc-dir build/soc_xc7k70t \
+  --output-dir build/hw_xc7k70t
 ```
 
 #### Optional: One-Step Target + Firmware Build (`python3 deploy/build_hw.py --target`)
 ```sh
 python3 deploy/build_hw.py \
   --target targets/xc7k70t_litexnn.py \
-  --output-dir /tmp/opencode/litexnn/hw_xc7k70t \
+  --output-dir build/hw_xc7k70t \
   -- --ddram-width=32 --sys-clk-freq=100e6 --tile-m=16 --tile-n=16 --tile-k=16 --simd-k=8 --lanes-n=8
 ```
 
@@ -253,7 +251,7 @@ When iterating on BIOS or scheduler firmware without changing RTL parameters:
 python3 deploy/build_hw.py \
   --target targets/xc7k70t_litexnn.py \
   --no-compile-gateware \
-  --output-dir /tmp/opencode/litexnn/hw_xc7k70t_sw \
+  --output-dir build/hw_xc7k70t_sw \
   -- --ddram-width=32 --sys-clk-freq=100e6
 
 # Or rebuild scheduler firmware in-place while reusing an existing <output-dir>/soc/gateware/*.bit:
@@ -261,7 +259,7 @@ python3 deploy/build_hw.py \
   --target targets/xc7k70t_litexnn.py \
   --reuse-bitstream \
   --sched-debug info \
-  --output-dir /tmp/opencode/litexnn/hw_xc7k70t
+  --output-dir build/hw_xc7k70t
 ```
 
 #### Scheduler Debug & Bottleneck Profiling Modes (`--sched-debug` / `LITEXNN_SCHED_DEBUG`)
@@ -272,10 +270,10 @@ python3 deploy/build_hw.py \
 
 ```sh
 # Rebuild scheduler firmware with per-layer bottleneck profiling (`LITEXNN_SCHED_DEBUG_PROFILE`):
-python3 deploy/build_hw.py --soc-dir /tmp/opencode/litexnn/soc_xc7k70t --sched-debug profile --output-dir /tmp/opencode/litexnn/hw_xc7k70t
+python3 deploy/build_hw.py --soc-dir build/soc_xc7k70t --sched-debug profile --output-dir build/hw_xc7k70t
 
 # Rebuild scheduler firmware in silent mode (`LITEXNN_SCHED_DEBUG_SILENT`):
-python3 deploy/build_hw.py --soc-dir /tmp/opencode/litexnn/soc_xc7k70t --sched-debug silent  --output-dir /tmp/opencode/litexnn/hw_xc7k70t
+python3 deploy/build_hw.py --soc-dir build/soc_xc7k70t --sched-debug silent  --output-dir build/hw_xc7k70t
 ```
 
 Example UART console output (`info` + `profile` layer lines):
@@ -296,13 +294,13 @@ Example UART console output (`info` + `profile` layer lines):
 #### Step B1: Generate INT8 QDQ ONNX Models (and Optional Standalone `.pkg.bin`)
 ```sh
 # Train/export reference FP32 + INT8 QDQ MNIST MLP & CNN models + golden vectors
-python3 examples/mnist_int8/train_export.py --arch mlp --output-dir /tmp/opencode/litexnn/mnist_mlp
-python3 examples/mnist_int8/train_export.py --arch cnn --output-dir /tmp/opencode/litexnn/mnist_cnn
+python3 examples/mnist_int8/train_export.py --arch mlp --output-dir build/mnist_mlp
+python3 examples/mnist_int8/train_export.py --arch cnn --output-dir build/mnist_cnn
 
 # (Optional) How to compile a single ONNX model to .pkg.bin (+ C99 header)
 python3 compiler/cli.py \
-  --model /tmp/opencode/litexnn/mnist_cnn/mnist_cnn_int8_qdq.onnx \
-  --output /tmp/opencode/litexnn/mnist_cnn/mnist_cnn.pkg.bin \
+  --model build/mnist_cnn/mnist_cnn_int8_qdq.onnx \
+  --output build/mnist_cnn/mnist_cnn.pkg.bin \
   --tile-m 16 --tile-n 16 --tile-k 16 --simd-k 8 --lanes-n 8 --dma-bus-width 128
 ```
 
@@ -310,25 +308,25 @@ python3 compiler/cli.py \
 Packs multiple models + initial test inputs (`boot_pending > 0`) so the board executes them immediately upon boot and then enters the live `LXSL` daemon loop:
 ```sh
 python3 deploy/bundle.py \
-  --hw-dir /tmp/opencode/litexnn/hw_xc7k70t \
-  --model mlp=/tmp/opencode/litexnn/mnist_mlp/mnist_mlp_int8_qdq.onnx \
-  --model cnn=/tmp/opencode/litexnn/mnist_cnn/mnist_cnn_int8_qdq.onnx \
-  --input mlp=/tmp/opencode/litexnn/mnist_mlp/mnist_mlp_golden.npz \
-  --input cnn=/tmp/opencode/litexnn/mnist_cnn/mnist_cnn_golden.npz \
+  --hw-dir build/hw_xc7k70t \
+  --model mlp=build/mnist_mlp/mnist_mlp_int8_qdq.onnx \
+  --model cnn=build/mnist_cnn/mnist_cnn_int8_qdq.onnx \
+  --input mlp=build/mnist_mlp/mnist_mlp_golden.npz \
+  --input cnn=build/mnist_cnn/mnist_cnn_golden.npz \
   --samples 8 \
-  --output-dir /tmp/opencode/litexnn/bundle_mnist
+  --output-dir build/bundle_mnist
 ```
 
 #### Step B2 (Mode 2): Bundle via Explicit File Paths (Pure Daemon Mode, `boot_pending=0`)
 Omitting `--input` stages model weights in DDR and boots directly into `[LITEXNN_SCHED_READY]`, waiting for live UART `LXSL` job submissions:
 ```sh
 python3 deploy/bundle.py \
-  --bitstream /tmp/opencode/litexnn/hw_xc7k70t/fpga.bit \
-  --firmware  /tmp/opencode/litexnn/hw_xc7k70t/litexnn_scheduler_fw.bin \
-  --bios      /tmp/opencode/litexnn/hw_xc7k70t/bios.bin \
-  --csr-csv   /tmp/opencode/litexnn/hw_xc7k70t/csr.csv \
-  --model     cnn=/tmp/opencode/litexnn/mnist_cnn/mnist_cnn.pkg.bin \
-  --output-dir /tmp/opencode/litexnn/bundle_daemon
+  --bitstream build/hw_xc7k70t/fpga.bit \
+  --firmware  build/hw_xc7k70t/litexnn_scheduler_fw.bin \
+  --bios      build/hw_xc7k70t/bios.bin \
+  --csr-csv   build/hw_xc7k70t/csr.csv \
+  --model     cnn=build/mnist_cnn/mnist_cnn.pkg.bin \
+  --output-dir build/bundle_daemon
 ```
 
 ---
@@ -339,10 +337,10 @@ python3 deploy/bundle.py \
 Every generated bundle includes a standard `boot.json`, so you can bring up and inspect the board manually with standard LiteX tools:
 ```sh
 # 1. Load bitstream into volatile FPGA SRAM over JTAG (default 6 MHz on digilent_hs2)
-openFPGALoader -c digilent_hs2 /tmp/opencode/litexnn/bundle_mnist/fpga.bit
+openFPGALoader -c digilent_hs2 build/bundle_mnist/fpga.bit
 
 # 2. Attach litex_term with boot.json staged for SFL upload
-litex_term /dev/ttyUSB0 --speed 115200 --images /tmp/opencode/litexnn/bundle_mnist/boot.json
+litex_term /dev/ttyUSB0 --speed 115200 --images build/bundle_mnist/boot.json
 ```
 > **Interactive Prompt Tip**: Once `litex_term` opens, press **Enter** to get the `litex>` BIOS prompt, then type **`serialboot`** and press **Enter** to upload `job_table.bin`, `payload.bin`, and `boot.bin` over UART and jump to `0x40000000`. Press **`Ctrl+C` twice** to exit `litex_term`.
 > *(For boards with MicroSD slots, copying the contents of `bundle_mnist/` onto a FAT32 SD card boots the exact same `boot.json` automatically without a host PC.)*
@@ -350,10 +348,10 @@ litex_term /dev/ttyUSB0 --speed 115200 --images /tmp/opencode/litexnn/bundle_mni
 #### 2. Scripted Upload & Live `"LXSL"` UART Debugging (`deploy/transport.py`)
 ```sh
 # Print copy-pasteable helper commands for any bundle or hardware directory
-python3 deploy/transport.py commands --dir /tmp/opencode/litexnn/bundle_mnist --port /dev/ttyUSB0
+python3 deploy/transport.py commands --dir build/bundle_mnist --port /dev/ttyUSB0
 
 # Program SRAM (optional --load-bitstream) and upload bundle via SFL serialboot (auto-reboots if running)
-python3 deploy/transport.py load --bundle /tmp/opencode/litexnn/bundle_mnist --load-bitstream --port /dev/ttyUSB0
+python3 deploy/transport.py load --bundle build/bundle_mnist --load-bitstream --port /dev/ttyUSB0
 
 # Query live scheduler status, active slots, and completed/failed job counts
 python3 deploy/transport.py status --port /dev/ttyUSB0
@@ -369,14 +367,14 @@ python3 deploy/transport.py reboot --port /dev/ttyUSB0
 ```sh
 # Verify an existing deployment bundle (0-ULP check + live LXSL dynamic job test + GOPS report)
 python3 bench/run_hw_test.py \
-  --bundle /tmp/opencode/litexnn/bundle_mnist \
+  --bundle build/bundle_mnist \
   --load --port /dev/ttyUSB0 \
-  --out-json /tmp/opencode/litexnn/bundle_mnist/hw_test_report.json
+  --out-json build/bundle_mnist/hw_test_report.json
 
 # Or auto-generate and run the full multi-model benchmark suite directly from --hw-dir
 python3 bench/run_hw_test.py \
-  --hw-dir /tmp/opencode/litexnn/hw_xc7k70t \
-  --work-dir /tmp/opencode/litexnn/bench_run \
+  --hw-dir build/hw_xc7k70t \
+  --work-dir build/bench_run \
   --load --port /dev/ttyUSB0
 ```
 
@@ -405,10 +403,10 @@ Adding a new LiteX-supported FPGA board requires **zero edits** to `compiler/`, 
    `add_litexnn(soc)` automatically allocates dedicated `LiteDRAMNativePort` DMA channels (when `soc.sdram` is present), registers CSRs, and exports `LITEXNN_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, and `main_ram` geometry into `csr.csv`.
 2. **Build Hardware & Scheduler Firmware** into a fresh `--output-dir`:
    ```sh
-   python3 deploy/build_hw.py --target targets/my_new_board_litexnn.py --output-dir /tmp/opencode/litexnn/hw_new_board
+   python3 deploy/build_hw.py --target targets/my_new_board_litexnn.py --output-dir build/hw_new_board
    ```
 3. **Bundle & Test**:
-   Pass `--hw-dir /tmp/opencode/litexnn/hw_new_board` directly to `python3 deploy/bundle.py` and `python3 bench/run_hw_test.py`. Models are automatically compiled and tiled to match the new board's `csr.csv` hardware geometry.
+   Pass `--hw-dir build/hw_new_board` directly to `python3 deploy/bundle.py` and `python3 bench/run_hw_test.py`. Models are automatically compiled and tiled to match the new board's `csr.csv` hardware geometry.
 
 ---
 

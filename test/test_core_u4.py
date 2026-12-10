@@ -23,6 +23,9 @@ from litexnn.common import (
     HWFeature,
     HWOpMode,
     HardwareConfig,
+    get_build_dir,
+    get_tool_env,
+    get_vivado_bin,
     quantize_multiplier,
     requantize_int32,
 )
@@ -833,7 +836,9 @@ class TestCoreU4(unittest.TestCase):
         self.assertEqual(matched_prefixes, set(bram_prefixes))
 
     def test_vivado_xsim_requant_epilogue_and_pe_cosim(self):
-        vivado_bin = "/root/workspace/fpga/storage_500G/Vivado/2026.1/Vivado/bin"
+        vivado_bin = get_vivado_bin()
+        if vivado_bin is None:
+            self.skipTest("Vivado xsim binaries not found.")
         xvlog = os.path.join(vivado_bin, "xvlog")
         xelab = os.path.join(vivado_bin, "xelab")
         xsim  = os.path.join(vivado_bin, "xsim")
@@ -901,8 +906,9 @@ class TestCoreU4(unittest.TestCase):
         ]
         self.assertEqual(csr_names, expected_csrs)
 
-        os.makedirs("/tmp/opencode/litexnn", exist_ok=True)
-        tmp_dir = tempfile.mkdtemp(prefix="xsim_u4_", dir="/tmp/opencode/litexnn")
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        tmp_dir = tempfile.mkdtemp(prefix="xsim_u4_", dir=str(base_tmp))
         try:
             eng_v_path = os.path.join(tmp_dir, "litexnn_tile_engine_check.v")
             dut_v_path = os.path.join(tmp_dir, "requant_epilogue.v")
@@ -1060,11 +1066,7 @@ endmodule
             with open(tb_v_path, "w", encoding="utf-8") as f:
                 f.write(tb_sv)
 
-            env = os.environ.copy()
-            multiarch_lib = "/usr/lib/x86_64-linux-gnu"
-            if os.path.isdir(multiarch_lib):
-                prev_lp = env.get("LIBRARY_PATH", "")
-                env["LIBRARY_PATH"] = f"{multiarch_lib}:{prev_lp}" if prev_lp else multiarch_lib
+            env = get_tool_env(include_vivado=True)
 
             def _run_tool(cmd):
                 proc = subprocess.run(cmd, cwd=tmp_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

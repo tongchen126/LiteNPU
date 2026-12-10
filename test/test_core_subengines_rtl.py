@@ -22,6 +22,7 @@ from litexnn.common import (
     HWOpMode,
     HardwareConfig,
     compute_norm_epilogue_params,
+    get_build_dir,
     pack_norm_epilogue_records,
     quantize_multiplier,
 )
@@ -56,7 +57,7 @@ from test.test_core_u4 import make_stream_dma_responder
 class TestCoreSubenginesRTL(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        base = Path("/tmp/opencode/litexnn/harness")
+        base = get_build_dir("harness")
         base.mkdir(parents=True, exist_ok=True)
         cls._tmp = tempfile.TemporaryDirectory(dir=base, prefix="subengines_rtl_")
         cls.work_dir = Path(cls._tmp.name)
