@@ -112,6 +112,7 @@ class LiteXNNSoC(SoCCore):
         sys_clk_freq     = 100e6,
         npu_clk_freq     = None,
         ddram_width      = 32,
+        num_cores        = 1,
         litexnn_mode     = "auto",
         features         = "CNN",
         tile_m           = 16,
@@ -134,6 +135,9 @@ class LiteXNNSoC(SoCCore):
     ):
         if ddram_width not in (16, 32):
             raise ValueError(f"Unsupported ddram_width={ddram_width}; expected 16 or 32.")
+        if isinstance(num_cores, bool) or not (1 <= int(num_cores) <= 8):
+            raise ValueError(f"Unsupported num_cores={num_cores}; expected 1..8.")
+        num_cores = int(num_cores)
 
         platform     = xc7k70t_hyvision_pcie_opt01.Platform(toolchain=toolchain)
         eff_npu_freq = float(npu_clk_freq) if npu_clk_freq is not None else float(sys_clk_freq)
@@ -259,26 +263,32 @@ class LiteXNNSoC(SoCCore):
                         o_DATAOUT               = pad,
                     )
 
-        # LiteXNN Hardware Tile Engine + Strided TensorDMA + On-Chip Scratchpad --------------------
-        add_litexnn(
-            self,
-            name            = "litexnn",
-            mode            = litexnn_mode,
-            features        = features,
-            tile_m          = tile_m,
-            tile_n          = tile_n,
-            tile_k          = tile_k,
-            simd_k          = simd_k,
-            lanes_n         = lanes_n,
-            fifo_depth      = dma_fifo_depth,
-            onchip_arena_kb = onchip_arena_kb,
-            phys_addr_width = phys_addr_width,
-            clock_domain    = npu_cd,
-            npu_clk_freq    = eff_npu_freq,
-            with_irq        = with_litexnn_irq,
-            w4_dsp_lanes    = w4_dsp_lanes,
-            small_ram_style = small_ram_style,
-        )
+        # LiteXNN Hardware Tile Engine(s) + Strided TensorDMA + On-Chip Scratchpad -----------------
+        self.litexnn_cores = []
+        for core_idx in range(num_cores):
+            core_name = "litexnn" if core_idx == 0 else f"litexnn{core_idx}"
+            core = add_litexnn(
+                self,
+                name            = core_name,
+                mode            = litexnn_mode,
+                features        = features,
+                tile_m          = tile_m,
+                tile_n          = tile_n,
+                tile_k          = tile_k,
+                simd_k          = simd_k,
+                lanes_n         = lanes_n,
+                fifo_depth      = dma_fifo_depth,
+                onchip_arena_kb = onchip_arena_kb,
+                phys_addr_width = phys_addr_width,
+                clock_domain    = npu_cd,
+                npu_clk_freq    = eff_npu_freq,
+                with_irq        = with_litexnn_irq,
+                w4_dsp_lanes    = w4_dsp_lanes,
+                small_ram_style = small_ram_style,
+            )
+            self.litexnn_cores.append(core)
+        self.litexnn = self.litexnn_cores[0]
+        self.add_constant("LITEXNN_NUM_CORES", num_cores)
 
         # SPI Flash --------------------------------------------------------------------------------
         if with_spi_flash:
@@ -305,6 +315,7 @@ def main():
     parser.add_target_argument("--sys-clk-freq",        default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",        default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz.")
     parser.add_target_argument("--ddram-width",         default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MB, 32=256MB).")
+    parser.add_target_argument("--num-cores",           default=1, type=int,                                         help="Number of independent LiteXNNCore instances (1..8).")
     parser.add_target_argument("--litexnn-mode",        default="auto", choices=["auto", "native", "wishbone"],      help="LiteXNN TensorDMA backend mode.")
     parser.add_target_argument("--features",            default="CNN", type=str,                                     help="LiteXNN HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
     parser.add_target_argument("--tile-m",              default=16, type=int,                                        help="TileEngine output-stationary M tile height.")
@@ -340,6 +351,7 @@ def main():
         sys_clk_freq     = args.sys_clk_freq,
         npu_clk_freq     = args.npu_clk_freq,
         ddram_width      = args.ddram_width,
+        num_cores        = args.num_cores,
         litexnn_mode     = args.litexnn_mode,
         features         = args.features,
         tile_m           = args.tile_m,

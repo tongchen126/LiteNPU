@@ -9,8 +9,8 @@
 
 FW_DIR      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 OUT_DIR     ?= .
-LITEXNN_INC ?= $(abspath $(FW_DIR)/../include)
-LITEXNN_SRC ?= $(abspath $(FW_DIR)/../src)
+LITEXNN_INC ?= $(abspath $(FW_DIR)/../../../software/include)
+LITEXNN_SRC ?= $(abspath $(FW_DIR)/../../../software/src)
 SCHED_DEBUG ?= LITEXNN_SCHED_DEBUG_INFO
 
 ifeq ($(strip $(BUILD_DIR)),)

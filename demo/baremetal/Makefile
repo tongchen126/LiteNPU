@@ -1,0 +1,105 @@
+#
+# This file is part of LiteXNN.
+#
+# Copyright (c) 2026 LiteXNN Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Out-of-tree LiteX bare-metal Makefile for `demo_baremetal.elf` / `demo_baremetal.bin`.
+#
+
+HERE      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+REPO_ROOT := $(abspath $(HERE)/../..)
+
+BUILD_DIR ?= $(REPO_ROOT)/build
+OUT_DIR   ?= $(BUILD_DIR)
+OBJ_DIR   := $(OUT_DIR)/obj_baremetal
+
+include $(BUILD_DIR)/software/include/generated/variables.mak
+include $(SOC_DIRECTORY)/software/common.mak
+
+# Override BUILDINC_DIRECTORY in case variables.mak came from a relocated/reused SoC dir.
+override BUILDINC_DIRECTORY := $(BUILD_DIR)/software/include
+
+DEMO_INCLUDES := \
+	-I$(REPO_ROOT)/driver/include \
+	-I$(REPO_ROOT)/driver/common \
+	-I$(REPO_ROOT)/demo/app_common
+
+DEMO_CFLAGS := \
+	$(filter-out -Os -O0 -O1 -O3,$(CFLAGS)) \
+	-std=gnu99 -O2 -Wall -Wextra -Werror \
+	-ffunction-sections -fdata-sections \
+	$(DEMO_INCLUDES)
+
+DRV_COMMON_SRCS := \
+	$(REPO_ROOT)/driver/common/litexnn_bo.c \
+	$(REPO_ROOT)/driver/common/litexnn_cmd_builder.c \
+	$(REPO_ROOT)/driver/common/litexnn_cpu_fallback.c \
+	$(REPO_ROOT)/driver/common/litexnn_diag_core.c \
+	$(REPO_ROOT)/driver/common/litexnn_scheduler.c \
+	$(REPO_ROOT)/driver/common/litexnn_weight_pack.c
+
+BACKEND_SRC := $(REPO_ROOT)/driver/backends/backend_baremetal.c
+SUITE_SRC   := $(REPO_ROOT)/demo/app_common/litexnn_demo_suite.c
+MAIN_SRC    := $(HERE)/main.c
+
+OBJECTS := \
+	$(OBJ_DIR)/crt0.o \
+	$(patsubst %.c,$(OBJ_DIR)/drv_%.o,$(notdir $(DRV_COMMON_SRCS))) \
+	$(OBJ_DIR)/backend_baremetal.o \
+	$(OBJ_DIR)/litexnn_demo_suite.o \
+	$(OBJ_DIR)/main.o
+
+COMMA                := ,
+REGULAR_LIBS         := $(filter-out $(ALWAYS_LINK_LIBS),$(LIBS))
+ALWAYS_LINK_LIBFLAGS := $(if $(ALWAYS_LINK_LIBS),-Wl$(COMMA)--whole-archive $(ALWAYS_LINK_LIBS:lib%=-l%) -Wl$(COMMA)--no-whole-archive)
+
+ELF_TARGET := $(OUT_DIR)/demo_baremetal.elf
+BIN_TARGET := $(OUT_DIR)/demo_baremetal.bin
+
+all: $(BIN_TARGET)
+
+$(OBJ_DIR):
+	@mkdir -p $(OBJ_DIR) $(OUT_DIR)
+
+$(OBJ_DIR)/crt0.o: $(CPU_DIRECTORY)/crt0.S | $(OBJ_DIR)
+	$(CC) -c $(CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
+
+$(OBJ_DIR)/drv_%.o: $(REPO_ROOT)/driver/common/%.c | $(OBJ_DIR)
+	$(CC) -c $(DEMO_CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
+
+$(OBJ_DIR)/backend_baremetal.o: $(BACKEND_SRC) | $(OBJ_DIR)
+	$(CC) -c $(DEMO_CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
+
+$(OBJ_DIR)/litexnn_demo_suite.o: $(SUITE_SRC) | $(OBJ_DIR)
+	$(CC) -c $(DEMO_CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
+
+$(OBJ_DIR)/main.o: $(MAIN_SRC) | $(OBJ_DIR)
+	$(CC) -c $(DEMO_CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
+
+$(ELF_TARGET): $(OBJECTS) $(HERE)/linker.ld
+	$(CC) $(LDFLAGS) -L$(BUILDINC_DIRECTORY) -T $(HERE)/linker.ld -N -o $@ \
+		$(OBJECTS) \
+		$(PACKAGES:%=-L$(BUILD_DIR)/software/%) \
+		-Wl,--start-group \
+		$(REGULAR_LIBS:lib%=-l%) \
+		$(ALWAYS_LINK_LIBFLAGS) \
+		-Wl,--end-group \
+		-Wl,--gc-sections \
+		-Wl,-Map,$@.map
+ifneq ($(OS),Windows_NT)
+	chmod -x $@
+endif
+
+$(BIN_TARGET): $(ELF_TARGET)
+	$(OBJCOPY) -O binary $< $@
+ifneq ($(OS),Windows_NT)
+	chmod -x $@
+endif
+
+-include $(OBJECTS:.o=.d)
+
+clean:
+	$(RM) -r $(OBJ_DIR) $(ELF_TARGET) $(ELF_TARGET).map $(BIN_TARGET)
+
+.PHONY: all clean

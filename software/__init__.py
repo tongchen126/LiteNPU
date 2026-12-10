@@ -13,9 +13,10 @@ from pathlib import Path
 from litexnn.common import SchedDebugLevel
 
 _SOFTWARE_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT    = os.path.dirname(_SOFTWARE_DIR)
 _INCLUDE_DIR  = os.path.join(_SOFTWARE_DIR, "include")
 _SRC_DIR      = os.path.join(_SOFTWARE_DIR, "src")
-_FIRMWARE_DIR = os.path.join(_SOFTWARE_DIR, "firmware")
+_FIRMWARE_DIR = os.path.join(_REPO_ROOT, "test", "baremetal_lxsl", "firmware")
 
 _CORE_SOURCES = (
     "litexnn_runtime.c",
@@ -37,7 +38,7 @@ def get_src_dir() -> str:
 
 
 def get_firmware_dir() -> str:
-    """Return absolute path to the standalone scheduler firmware directory (`software/firmware`)."""
+    """Return absolute path to the standalone LXSL scheduler firmware directory (`test/baremetal_lxsl/firmware`)."""
     return _FIRMWARE_DIR
 
 
@@ -51,15 +52,24 @@ def get_litex_sources() -> list[str]:
     return [os.path.join(_SRC_DIR, name) for name in (*_CORE_SOURCES, "litexnn_hal_litex.c")]
 
 
+def _resolve_soc_build_dir(soc_build_dir: str | os.PathLike) -> Path:
+    """Resolve either a raw LiteX SoC build directory or a `deploy/build_hw.py` output directory."""
+    soc_dir = Path(soc_build_dir).resolve()
+    vars_rel = Path("software") / "include" / "generated" / "variables.mak"
+    if not (soc_dir / vars_rel).is_file() and (soc_dir / "soc" / vars_rel).is_file():
+        return (soc_dir / "soc").resolve()
+    return soc_dir
+
+
 def build_scheduler_firmware(
     soc_build_dir: str | os.PathLike,
     output_dir: str | os.PathLike,
     sched_debug: SchedDebugLevel | int | str = SchedDebugLevel.INFO,
     extra_cflags: str = "",
 ) -> dict:
-    """Build `litexnn_scheduler_fw.bin` out-of-tree into `output_dir` from `software/firmware/`."""
+    """Build `litexnn_scheduler_fw.bin` out-of-tree into `output_dir` from `test/baremetal_lxsl/firmware/`."""
     dbg_level = SchedDebugLevel.parse(sched_debug)
-    soc_dir   = Path(soc_build_dir).resolve()
+    soc_dir   = _resolve_soc_build_dir(soc_build_dir)
     out_dir   = Path(output_dir).resolve()
     fw_dir    = Path(_FIRMWARE_DIR).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
