@@ -51,10 +51,33 @@ static uint32_t wp_f32_to_bits(float v)
            ((uint32_t)p[3] << 24);
 }
 
+static uint64_t wp_udiv64_u32(uint64_t num, uint32_t den)
+{
+    uint64_t q = 0ULL;
+    uint64_t rem = 0ULL;
+    uint64_t d = (den > 0u) ? (uint64_t)den : 1ULL;
+    int      bit;
+
+    if ((num >> 32) == 0ULL) {
+        return (uint64_t)((uint32_t)num / (uint32_t)d);
+    }
+    for (bit = 63; bit >= 0; --bit) {
+        rem = (rem << 1) | ((num >> (unsigned)bit) & 1ULL);
+        if (rem >= d) {
+            rem -= d;
+            q |= (1ULL << (unsigned)bit);
+        }
+    }
+    return q;
+}
+
 static uint64_t wp_align_up64(uint64_t val, uint32_t align)
 {
     uint64_t a = (align > 0u) ? (uint64_t)align : 1ULL;
-    return ((val + a - 1ULL) / a) * a;
+    if ((a & (a - 1ULL)) == 0ULL) {
+        return (val + a - 1ULL) & ~(a - 1ULL);
+    }
+    return wp_udiv64_u32(val + a - 1ULL, (uint32_t)a) * a;
 }
 
 static bool wp_caps_valid_tile(const litenpu_core_caps_t *caps)
@@ -232,14 +255,14 @@ uint64_t litenpu_packed_weights_w4_bytes(
 
     n_pad   = wp_align_up64((uint64_t)n_channels, tn);
     k_pad   = wp_align_up64((uint64_t)k_depth,    tk);
-    n_tiles = n_pad / (uint64_t)tn;
-    num_kt  = k_pad / (uint64_t)tk;
-    ktile_b = ((uint64_t)tn * (uint64_t)tk) / 2ULL;
+    n_tiles = wp_udiv64_u32(n_pad, tn);
+    num_kt  = wp_udiv64_u32(k_pad, tk);
+    ktile_b = ((uint64_t)tn * (uint64_t)tk) >> 1;
 
     if (group_size == 0u) {
         ntile_b = num_kt * ktile_b;
     } else {
-        uint64_t num_groups = (k_pad + (uint64_t)group_size - 1ULL) / (uint64_t)group_size;
+        uint64_t num_groups = wp_udiv64_u32(k_pad + (uint64_t)group_size - 1ULL, group_size);
         uint64_t hdr_bytes  = wp_align_up64((uint64_t)LITENPU_LOWBIT_GROUP_ENTRY_BYTES * (uint64_t)tn, dma_bytes);
         ntile_b = (num_groups * hdr_bytes) + (num_kt * ktile_b);
     }

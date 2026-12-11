@@ -89,11 +89,17 @@ def handle_gemm_or_matmul_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
                 f"(transpose_b={trans_b_flag}, K={k_b})."
             )
         if batch_a == batch_b:
-            batch_cnt = batch_a
-            bcast_b   = False
+            batch_cnt      = batch_a
+            bcast_b        = False
+            kv_head_repeat = 1
         elif batch_b == 1 and batch_a > 1:
-            batch_cnt = batch_a
-            bcast_b   = True
+            batch_cnt      = batch_a
+            bcast_b        = True
+            kv_head_repeat = 1
+        elif batch_b > 1 and (batch_a % batch_b) == 0:
+            batch_cnt      = batch_a
+            bcast_b        = False
+            kv_head_repeat = batch_a // batch_b
         else:
             raise ValueError(
                 f"Unsupported batch broadcast in {op} '{node.name}': batch_a={batch_a} vs batch_b={batch_b}."
@@ -179,6 +185,7 @@ def handle_gemm_or_matmul_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
             broadcast_in2      = bcast_b,
             transpose_b        = trans_b_flag,
             batch_count        = batch_cnt,
+            kv_head_repeat     = kv_head_repeat,
             attn_scale         = float(bmm_scale_factor),
             in1_scale          = s_a,
             in2_scale          = s_b,

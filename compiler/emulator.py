@@ -9,11 +9,19 @@
 import numpy as np
 
 from litenpu.common import (
+    D2S_FLAG_CRD,
+    D2S_FLAG_S2D,
     GATHER_R0_CONST_INDICES,
     GATHER_R0_WEIGHT_TABLE,
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
     LITENPU_ALIGN_BYTES,
     LOWBIT_GROUP_SIZES,
+    PAD_MODE_EDGE,
+    PAD_MODE_REFLECT,
     R0_PAD64_IN2,
+    REDUCE_MODE_MAX,
+    REDUCE_MODE_MIN,
     SOFTMAX_R0_CAUSAL_MASK,
     SUBFLAG_AXIS_H,
     SUBFLAG_AXIS_W,
@@ -32,6 +40,7 @@ from litenpu.common import (
     LayerFlags,
     OpType,
     PackageHeader,
+    PackageIOBinding,
     align_up,
     anti_conflict_row_stride,
     eval_layernorm_rows_from_params,
@@ -41,10 +50,18 @@ from litenpu.common import (
     is_w4_double_k,
     requantize_int32,
     unpack_int4_nibbles,
+    unpack_package_io_bindings,
     unpack_weights_w4_from_tiles,
     w4_ntile_weight_bytes,
 )
 from litenpu.compiler.lowering import unpack_weights_from_tiles
+from litenpu.compiler.onnx_frontend.utils import (
+    eval_depth_to_space,
+    eval_groupnorm_integer,
+    eval_prelu_integer,
+    eval_resize_bilinear_q16,
+    eval_where_bytes,
+)
 from litenpu.compiler.packer import parse_package
 
 # Low-Level Kernel Unpack & NHWC Lowering Helpers --------------------------------------------------
@@ -243,7 +260,7 @@ def _extract_spatial_im2col_tile(
     tile_k: int,
 ) -> np.ndarray:
     """Assemble the exact `[tile_m, k_padded]` activation sub-tile produced by `Spatial2DUnit`."""
-    kh, kw, sh, sw = _unpack_kernel(layer.kernel_packed)
+    kh, kw, sh, sw = layer.unpack_kernel()
     sh = sh or 1
     sw = sw or 1
     dh = ((layer.reserved0 >> 4) & 0xF) or 1
@@ -314,7 +331,7 @@ def materialize_hw_input_buffer(
     x_nhwc = x_2d.reshape(layer.in_h, layer.in_w, layer.in_c)
 
     if layer.op_type == int(OpType.CONV2D):
-        kh, kw, sh, sw = _unpack_kernel(layer.kernel_packed)
+        kh, kw, sh, sw = layer.unpack_kernel()
         pad_t, pad_l, pad_b, pad_r = _unpack_pads(layer.pads_packed)
         dh = (layer.reserved0 >> 4) & 0xF or 1
         dw = layer.reserved0 & 0xF or 1
@@ -525,7 +542,19 @@ class GoldenTileEmulator:
         self.tile_m = int(self.header.tile_m)
         self.tile_n = int(self.header.tile_n)
         self.tile_k = int(self.header.tile_k)
-        self.simd_k = int(self.header.reserved_u8) if int(self.header.reserved_u8) > 0 else 8
+        cnt_u8 = int(self.header.reserved_u8) & 0xFF
+        trailer_off = align_up(
+            int(self.header.epilogue_offset) + int(self.header.epilogue_bytes),
+            LITENPU_ALIGN_BYTES,
+        )
+        if cnt_u8 > 0 and len(self.pkg_bytes) >= trailer_off + cnt_u8 * PackageIOBinding.SIZE_BYTES:
+            self.io_bindings = unpack_package_io_bindings(self.pkg_bytes, self.header)
+            default_sk = min(8, self.tile_k) if self.tile_k < 8 else 8
+            self.simd_k = hw_config.simd_k if hw_config is not None else default_sk
+        else:
+            self.io_bindings = []
+            default_sk = min(8, self.tile_k) if self.tile_k < 8 else 8
+            self.simd_k = hw_config.simd_k if hw_config is not None else (cnt_u8 if cnt_u8 > 0 else default_sk)
         self.hw_config = hw_config
         self.max_k_chunk = max(0, int(max_k_chunk))
         self.last_hw_cycles: int = 0
@@ -558,7 +587,8 @@ class GoldenTileEmulator:
                             f"missing in target {hw_config.features_expr!r}."
                         )
                 if (ly.flags & int(LayerFlags.SPATIAL_IM2COL)) or lop in (
-                    OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D
+                    OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D,
+                    OpType.GLOBAL_AVGPOOL2D, OpType.GLOBAL_MAXPOOL2D,
                 ):
                     if HWFeature.SPATIAL2D not in hw_config.features:
                         raise ValueError(
@@ -662,6 +692,89 @@ class GoldenTileEmulator:
             return out_shaped, dual_arena.ddr
         return out_shaped
 
+    def run_multi(
+        self,
+        inputs: dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...],
+        return_arena: bool = False,
+        max_k_chunk: int | None = None,
+    ) -> dict[str, np.ndarray] | tuple[dict[str, np.ndarray], bytearray]:
+        """Execute multi-input / multi-output packages and return named NHWC outputs."""
+        if not self.io_bindings:
+            if isinstance(inputs, dict):
+                if len(inputs) != 1:
+                    raise ValueError(f"Single-IO package requires 1 input, got {len(inputs)}.")
+                x_in = next(iter(inputs.values()))
+            else:
+                if len(inputs) != 1:
+                    raise ValueError(f"Single-IO package requires 1 input, got {len(inputs)}.")
+                x_in = inputs[0]
+            res = self.run(x_in, return_arena=return_arena, max_k_chunk=max_k_chunk)
+            if return_arena:
+                out_arr, ddr_buf = res
+                return {"output": out_arr}, ddr_buf
+            return {"output": res}
+
+        in_bindings  = [b for b in self.io_bindings if b.direction == IO_DIR_INPUT]
+        out_bindings = [b for b in self.io_bindings if b.direction == IO_DIR_OUTPUT]
+        if isinstance(inputs, dict):
+            in_map = inputs
+        else:
+            if len(inputs) != len(in_bindings):
+                raise ValueError(f"Expected {len(in_bindings)} positional inputs, got {len(inputs)}.")
+            in_map = {b.name: arr for b, arr in zip(in_bindings, inputs)}
+
+        eff_onchip_bytes = (
+            self.hw_config.onchip_arena_bytes
+            if self.hw_config is not None
+            else max(self.header.required_onchip_bytes, 0)
+        )
+        dual_arena = _DualArena(self.header.arena_bytes, eff_onchip_bytes)
+        for b in in_bindings:
+            if b.name not in in_map:
+                raise KeyError(f"Missing required input '{b.name}' for package.")
+            in_raw = np.ascontiguousarray(in_map[b.name]).view(np.uint8).reshape(-1)
+            if in_raw.nbytes != b.byte_size:
+                raise ValueError(
+                    f"Input '{b.name}' byte length mismatch: expected {b.byte_size}, got {in_raw.nbytes}."
+                )
+            _write_blob(dual_arena, b.arena_offset, in_raw.tobytes())
+
+        prev_k_chunk = self.max_k_chunk
+        if max_k_chunk is not None:
+            self.max_k_chunk = max(0, int(max_k_chunk))
+        try:
+            self.last_hw_cycles = 0
+            self.layer_hw_cycles = []
+            for layer in self.layers:
+                cyc_before = self.last_hw_cycles
+                self._execute_layer(dual_arena, layer)
+                self.layer_hw_cycles.append(self.last_hw_cycles - cyc_before)
+        finally:
+            self.max_k_chunk = prev_k_chunk
+
+        self.last_onchip_arena = dual_arena.onchip
+        outputs: dict[str, np.ndarray] = {}
+        for ob in out_bindings:
+            out_np_dt = _np_dt(ob.dtype)
+            out_buf = np.frombuffer(
+                dual_arena.ddr,
+                dtype=out_np_dt,
+                count=ob.byte_size,
+                offset=ob.arena_offset,
+            ).copy()
+            prod_layer = next(
+                (ly for ly in reversed(self.layers) if int(ly.out_arena_off) == int(ob.arena_offset)),
+                None,
+            )
+            if prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c) == ob.byte_size:
+                outputs[ob.name] = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+            else:
+                outputs[ob.name] = out_buf
+
+        if return_arena:
+            return outputs, dual_arena.ddr
+        return outputs
+
     def _execute_layer(self, arena: bytearray | _DualArena, layer: LayerDesc) -> None:
         flags = LayerFlags(layer.flags)
         op = OpType(layer.op_type)
@@ -694,7 +807,7 @@ class GoldenTileEmulator:
             w_is_4b = layer.w_dtype in (int(DType.INT4), int(DType.UINT4))
             w_is_u4 = (layer.w_dtype == int(DType.UINT4))
             grp_quant = (LayerFlags.GROUP_QUANT in flags)
-            group_size = (1 << int(layer.reserved1)) if grp_quant else 0
+            group_size = (1 << (int(layer.reserved1) & 0x0F)) if grp_quant else 0
             if grp_quant and (not w_is_4b or group_size not in LOWBIT_GROUP_SIZES or (group_size % tk) != 0):
                 raise ValueError(f"Invalid GROUP_QUANT configuration: w_dtype={layer.w_dtype}, group_size={group_size}.")
 
@@ -891,7 +1004,7 @@ class GoldenTileEmulator:
             w_is_4b = layer.w_dtype in (int(DType.INT4), int(DType.UINT4))
             w_is_u4 = (layer.w_dtype == int(DType.UINT4))
             grp_quant = (LayerFlags.GROUP_QUANT in flags)
-            group_size = (1 << int(layer.reserved1)) if grp_quant else 0
+            group_size = (1 << (int(layer.reserved1) & 0x0F)) if grp_quant else 0
             pre_dt = (
                 int(DType.UINT8)
                 if (fused_lut and (layer.reserved5 & SUBFLAG_PRE_LUT_UINT8))
@@ -913,7 +1026,7 @@ class GoldenTileEmulator:
                 lut_slice = self.epilogue_mv[lut_off:lut_off + 256]
 
             if op == OpType.CONV2D:
-                kh, kw, sh, sw = _unpack_kernel(layer.kernel_packed)
+                kh, kw, sh, sw = layer.unpack_kernel()
                 dh = ((layer.reserved0 >> 4) & 0xF) or 1
                 dw = (layer.reserved0 & 0xF) or 1
                 pad_t, pad_l, pad_b, pad_r = _unpack_pads(layer.pads_packed)
@@ -1048,7 +1161,7 @@ class GoldenTileEmulator:
                 _write_rows_2d(out_mem, layer.out_arena_off, out_u8_2d.view(out_np_dt), dst_str)
 
         elif op == OpType.DEPTHWISE_CONV2D:
-            kh, kw, sh, sw = _unpack_kernel(layer.kernel_packed)
+            kh, kw, sh, sw = layer.unpack_kernel()
             dh = ((layer.reserved0 >> 4) & 0xF) or 1
             dw = (layer.reserved0 & 0xF) or 1
             pad_t, pad_l, pad_b, pad_r = _unpack_pads(layer.pads_packed)
@@ -1160,7 +1273,7 @@ class GoldenTileEmulator:
                     out_u8[:vh, :vw, :] = grid[crop_t:crop_t + vh, crop_l:crop_l + vw, :]
                 _write_rows_2d(out_mem, layer.out_arena_off, out_u8.view(out_np_dt).reshape(-1, layer.out_c), dst_str)
             else:
-                kh, kw, sh, sw = _unpack_kernel(layer.kernel_packed)
+                kh, kw, sh, sw = layer.unpack_kernel()
                 dh = ((layer.reserved0 >> 4) & 0xF) or 1
                 dw = (layer.reserved0 & 0xF) or 1
                 pad_t, pad_l, _, _ = _unpack_pads(layer.pads_packed)
@@ -1180,7 +1293,7 @@ class GoldenTileEmulator:
                 w_is_4b = layer.w_dtype in (int(DType.INT4), int(DType.UINT4))
                 w_is_u4 = (layer.w_dtype == int(DType.UINT4))
                 grp_quant = (LayerFlags.GROUP_QUANT in flags)
-                group_size = (1 << int(layer.reserved1)) if grp_quant else 0
+                group_size = (1 << (int(layer.reserved1) & 0x0F)) if grp_quant else 0
                 k_per_oc = kh * kw * c_in_g
                 in_u8 = _read_rows_2d(
                     in_mem, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, np.uint8
@@ -1291,11 +1404,7 @@ class GoldenTileEmulator:
                     out_u8 = pre_u8
                 _write_rows_2d(out_mem, layer.out_arena_off, out_u8.view(out_np_dt), dst_str)
 
-        elif op == OpType.MAXPOOL2D:
-            kh, kw, sh, sw = _unpack_kernel(layer.kernel_packed)
-            dh = ((layer.reserved0 >> 4) & 0xF) or 1
-            dw = (layer.reserved0 & 0xF) or 1
-            pad_t, pad_l, pad_b, pad_r = _unpack_pads(layer.pads_packed)
+        elif op in (OpType.MAXPOOL2D, OpType.GLOBAL_MAXPOOL2D):
             fused_lut = (LayerFlags.FUSED_LUT in flags)
             pre_dt = (
                 int(DType.UINT8)
@@ -1308,22 +1417,30 @@ class GoldenTileEmulator:
                 in_mem, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, in_np_dt
             ).reshape(layer.in_h, layer.in_w, layer.in_c)
 
-            qmin_cast = np.uint8(0) if layer.in_dtype == int(DType.UINT8) else np.int8(-128)
-            x_pad = (
-                np.pad(x, ((pad_t, pad_b), (pad_l, pad_r), (0, 0)), mode="constant", constant_values=qmin_cast)
-                if (pad_t or pad_l or pad_b or pad_r) else x
-            )
-            out = np.empty((layer.out_h, layer.out_w, layer.out_c), dtype=in_np_dt)
-            for oh in range(layer.out_h):
-                hs = oh * sh
-                for ow in range(layer.out_w):
-                    ws = ow * sw
-                    out[oh, ow] = x_pad[hs:hs + kh * dh:dh, ws:ws + kw * dw:dw, :].max(axis=(0, 1))
+            if op == OpType.GLOBAL_MAXPOOL2D:
+                out = x.reshape(layer.in_h * layer.in_w, layer.in_c).max(axis=0).reshape(1, 1, layer.out_c)
+            else:
+                kh, kw, sh, sw = layer.unpack_kernel()
+                dh = ((layer.reserved0 >> 4) & 0xF) or 1
+                dw = (layer.reserved0 & 0xF) or 1
+                pad_t, pad_l, pad_b, pad_r = _unpack_pads(layer.pads_packed)
+                qmin_cast = np.uint8(0) if layer.in_dtype == int(DType.UINT8) else np.int8(-128)
+                x_pad = (
+                    np.pad(x, ((pad_t, pad_b), (pad_l, pad_r), (0, 0)), mode="constant", constant_values=qmin_cast)
+                    if (pad_t or pad_l or pad_b or pad_r) else x
+                )
+                out = np.empty((layer.out_h, layer.out_w, layer.out_c), dtype=in_np_dt)
+                for oh in range(layer.out_h):
+                    hs = oh * sh
+                    for ow in range(layer.out_w):
+                        ws = ow * sw
+                        out[oh, ow] = x_pad[hs:hs + kh * dh:dh, ws:ws + kw * dw:dw, :].max(axis=(0, 1))
 
             pre_zp_val = (layer.out_zp & 0xFF) if pre_dt == int(DType.UINT8) else _s8_from_byte(layer.out_zp)
+            req_flag = int(layer.reserved1) & 0x0F
             has_epi = (
-                layer.reserved1 != 0 or
-                (layer.reserved0 == 1 and layer.reserved1 == 0) or
+                req_flag != 0 or
+                (layer.reserved0 == 1 and req_flag == 0) or
                 layer.in_zp_val != pre_zp_val or
                 layer.in_dtype != pre_dt
             )
@@ -1346,7 +1463,7 @@ class GoldenTileEmulator:
                 out_q = np.clip(out.astype(np.int32), layer.clamp_min, layer.clamp_max).astype(pre_np_dt)
 
             if fused_lut:
-                epi_rec_b = 12 if (layer.reserved1 != 0 or (layer.reserved0 == 1 and layer.reserved1 == 0)) else 0
+                epi_rec_b = 12 if (req_flag != 0 or (layer.reserved0 == 1 and req_flag == 0)) else 0
                 lut_off = layer.epilogue_pkg_off + align_up(epi_rec_b, LITENPU_ALIGN_BYTES)
                 lut_arr = np.frombuffer(self.epilogue_mv, dtype=np.uint8, count=256, offset=lut_off)
                 out_q = lut_arr[out_q.view(np.uint8)].view(out_np_dt)
@@ -1357,7 +1474,7 @@ class GoldenTileEmulator:
                 kh, kw, sh, sw = layer.in_h, layer.in_w, 1, 1
                 pad_t, pad_l, pad_b, pad_r = 0, 0, 0, 0
             else:
-                kh, kw, sh, sw = _unpack_kernel(layer.kernel_packed)
+                kh, kw, sh, sw = layer.unpack_kernel()
                 pad_t, pad_l, pad_b, pad_r = _unpack_pads(layer.pads_packed)
 
             fused_lut = (LayerFlags.FUSED_LUT in flags)
@@ -1571,12 +1688,22 @@ class GoldenTileEmulator:
             x_3d = _read_rows_2d(in_mem, layer.in_arena_off, in_rows, layer.in_c, s1_str, np.uint8).reshape(
                 layer.in_h, layer.in_w, layer.in_c
             )
-            padded = np.pad(
-                x_3d,
-                ((pt, pb), (pl, pr), (pc0, pc1)),
-                mode="constant",
-                constant_values=np.uint8(layer.reserved2 & 0xFF),
-            )
+            pad_mode = int(layer.reserved0) & 0xFF
+            if pad_mode == PAD_MODE_EDGE:
+                padded = np.pad(x_3d, ((pt, pb), (pl, pr), (0, 0)), mode="edge")
+                if pc0 or pc1:
+                    padded = np.pad(padded, ((0, 0), (0, 0), (pc0, pc1)), mode="constant", constant_values=np.uint8(layer.reserved2 & 0xFF))
+            elif pad_mode == PAD_MODE_REFLECT:
+                padded = np.pad(x_3d, ((pt, pb), (pl, pr), (0, 0)), mode="reflect")
+                if pc0 or pc1:
+                    padded = np.pad(padded, ((0, 0), (0, 0), (pc0, pc1)), mode="constant", constant_values=np.uint8(layer.reserved2 & 0xFF))
+            else:
+                padded = np.pad(
+                    x_3d,
+                    ((pt, pb), (pl, pr), (pc0, pc1)),
+                    mode="constant",
+                    constant_values=np.uint8(layer.reserved2 & 0xFF),
+                )
             _write_rows_2d(out_mem, layer.out_arena_off, padded.reshape(-1, layer.out_c), dst_str)
 
         elif op == OpType.RESIZE_NEAREST:
@@ -1588,6 +1715,47 @@ class GoldenTileEmulator:
             )
             resized = np.ascontiguousarray(np.repeat(np.repeat(x_3d, sh, axis=0), sw, axis=1))
             _write_rows_2d(out_mem, layer.out_arena_off, resized.reshape(-1, layer.out_c), dst_str)
+
+        elif op == OpType.RESIZE_BILINEAR:
+            in_np_dt = _np_dt(layer.in_dtype)
+            x_3d = _read_rows_2d(in_mem, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, in_np_dt).reshape(
+                layer.in_h, layer.in_w, layer.in_c
+            )
+            needs_req = (int(layer.reserved1) & 0x0F) != 0
+            if needs_req:
+                rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+                mult_i32, rsh_u8, eff_in_zp = int(rec.mult), int(rec.rshift), -int(rec.effective_bias)
+            else:
+                mult_i32, rsh_u8, eff_in_zp = 0, 0, int(layer.in_zp_val)
+            out_q = eval_resize_bilinear_q16(
+                x_3d,
+                out_h       = layer.out_h,
+                out_w       = layer.out_w,
+                resize_mode = int(layer.reserved0) & 0xFF,
+                in_zp       = eff_in_zp,
+                out_zp      = layer.out_zp_val,
+                clamp_min   = layer.clamp_min,
+                clamp_max   = layer.clamp_max,
+                out_dtype   = out_np_dt,
+                requant     = needs_req,
+                mult_i32    = mult_i32,
+                rshift_u8   = rsh_u8,
+            )
+            _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
+
+        elif op == OpType.DEPTH_TO_SPACE:
+            x_3d = _read_rows_2d(
+                in_mem, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, out_np_dt
+            ).reshape(layer.in_h, layer.in_w, layer.in_c)
+            bs = int(layer.aux_u16) if int(layer.aux_u16) > 0 else int(layer.reserved1)
+            d2s_flags = int(layer.reserved0) & 0xFF
+            out_q = eval_depth_to_space(
+                x_3d,
+                blocksize = bs,
+                is_crd    = bool(d2s_flags & D2S_FLAG_CRD),
+                is_s2d    = bool(d2s_flags & D2S_FLAG_S2D),
+            )
+            _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
 
         elif op == OpType.GATHER:
             m_rows     = int(layer.out_h) * int(layer.out_w)
@@ -1665,7 +1833,8 @@ class GoldenTileEmulator:
 
             b_cols = k_cols if trans_b else n_cols
             b_rows = n_cols if trans_b else k_cols
-            b_batches = 1 if bcast_b else batch
+            kv_rep = max(1, int(layer.kernel_packed))
+            b_batches = 1 if bcast_b else max(1, batch // kv_rep)
 
             a_u8 = _read_rows_2d(in_mem, layer.in_arena_off, tot_m, k_cols, s1_str, np.uint8).reshape(batch, m_per, k_cols)
             b_u8 = _read_rows_2d(in2_mem, layer.in2_arena_off, b_batches * b_rows, b_cols, s2_str, np.uint8).reshape(
@@ -1713,6 +1882,8 @@ class GoldenTileEmulator:
                 b_in_s8 = (b_u8 ^ 0x80).view(np.int8) if in2_is_u8 else b_u8.view(np.int8)
                 b_kn_s8 = np.swapaxes(b_in_s8, -1, -2) if trans_b else b_in_s8
                 b_pad_s8[:, :k_cols, :n_cols] = b_kn_s8
+                if not bcast_b and kv_rep > 1:
+                    b_pad_s8 = np.repeat(b_pad_s8, kv_rep, axis=0)
 
                 a_i64 = a_pad_s8.astype(np.int64)
                 b_i64 = b_pad_s8.astype(np.int64)
@@ -1749,6 +1920,8 @@ class GoldenTileEmulator:
                 a_i32 = (a_u8.astype(np.int32) if in1_is_u8 else a_u8.view(np.int8).astype(np.int32)) - zp1_v
                 b_raw_i32 = (b_u8.astype(np.int32) if in2_is_u8 else b_u8.view(np.int8).astype(np.int32)) - zp2_v
                 b_i32 = np.swapaxes(b_raw_i32, -1, -2) if trans_b else b_raw_i32
+                if not bcast_b and kv_rep > 1:
+                    b_i32 = np.repeat(b_i32, kv_rep, axis=0)
                 dots = np.matmul(a_i32, b_i32).astype(np.int32).reshape(tot_m, n_cols)
 
                 zp_u32 = (int(k_padded) * za_s8 * zb_s8) & 0xFFFFFFFF
@@ -1965,6 +2138,138 @@ class GoldenTileEmulator:
             else:
                 _write_rows_2d(out_mem, layer.out_arena_off, out_u8.view(out_np_dt), dst_str)
 
+        elif op == OpType.GROUPNORM:
+            in_np_dt = _np_dt(layer.in_dtype)
+            x_3d = _read_rows_2d(
+                in_mem, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, in_np_dt
+            ).reshape(layer.in_h, layer.in_w, layer.in_c)
+            hdr = np.frombuffer(self.weights_mv, dtype="<i4", count=4, offset=layer.weight_pkg_off)
+            gb  = np.frombuffer(
+                self.weights_mv, dtype="<i4", count=layer.out_c * 2, offset=layer.weight_pkg_off + 16
+            ).reshape(layer.out_c, 2)
+            out_q = eval_groupnorm_integer(
+                x_3d,
+                num_groups = max(1, int(layer.aux_u16)),
+                in_zp      = layer.in_zp_val,
+                eps_q16    = int(hdr[0]),
+                gamma_q16  = gb[:, 0],
+                beta_q16   = gb[:, 1],
+                out_zp     = layer.out_zp_val,
+                clamp_min  = layer.clamp_min,
+                clamp_max  = layer.clamp_max,
+                out_dtype  = out_np_dt,
+            )
+            _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
+
+        elif op == OpType.REDUCE_OP:
+            in_np_dt = _np_dt(layer.in_dtype)
+            x_3d = _read_rows_2d(
+                in_mem, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, in_np_dt
+            ).reshape(layer.in_h, layer.in_w, layer.in_c)
+            rmode = int(layer.reserved0) & 0xFF
+            amask = int(layer.reserved1) & 0xFF
+            axes  = tuple(ax for ax in (0, 1, 2) if (amask & (1 << ax)) != 0)
+            x_i64 = x_3d.astype(np.int64)
+            if not axes:
+                val = x_i64
+            elif rmode == REDUCE_MODE_MAX:
+                val = x_i64.max(axis=axes, keepdims=True)
+            elif rmode == REDUCE_MODE_MIN:
+                val = x_i64.min(axis=axes, keepdims=True)
+            else:
+                val = x_i64.sum(axis=axes, keepdims=True)
+            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+            out_q = requantize_int32(
+                val,
+                np.int64(rec.effective_bias),
+                np.int32(rec.mult),
+                np.uint8(rec.rshift),
+                zp_out    = layer.out_zp_val,
+                clamp_min = layer.clamp_min,
+                clamp_max = layer.clamp_max,
+                out_dtype = out_np_dt,
+            )
+            _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
+
+        elif op == OpType.WHERE_SELECT:
+            out_shape  = (layer.out_h, layer.out_w, layer.out_c)
+            sflags     = int(layer.reserved0) & 0xFF
+            bmask      = int(layer.aux_u16)
+            cond_bcast = bmask & 0x3
+            x_bcast    = (bmask >> 2) & 0x3
+            y_bcast    = (bmask >> 4) & 0x3
+
+            def _bshape(code: int) -> tuple[int, int, int]:
+                if code == 1:
+                    return (1, 1, layer.out_c)
+                if code == 2:
+                    return (layer.out_h, layer.out_w, 1)
+                if code == 3:
+                    return (1, 1, 1)
+                return out_shape
+
+            c_sh = _bshape(cond_bcast)
+            if sflags & 4:
+                c_bytes = _read_rows_2d(
+                    in_mem, layer.in_arena_off, c_sh[0] * c_sh[1], c_sh[2] * 4, max(s1_str, c_sh[2] * 4), np.uint8
+                )
+                cond_arr = c_bytes.view(np.int32).reshape(c_sh)
+            else:
+                cond_arr = _read_rows_2d(
+                    in_mem, layer.in_arena_off, c_sh[0] * c_sh[1], c_sh[2], s1_str, np.uint8
+                ).reshape(c_sh)
+
+            if sflags & 1:
+                x_val: np.ndarray | int = int(layer.reserved1) & 0xFF
+            else:
+                x_sh = _bshape(x_bcast)
+                x_val = _read_rows_2d(
+                    in2_mem, layer.in2_arena_off, x_sh[0] * x_sh[1], x_sh[2], int(layer.kernel_packed), np.uint8
+                ).reshape(x_sh)
+
+            if sflags & 2:
+                y_val: np.ndarray | int = int(layer.reserved2) & 0xFF
+            else:
+                y_sh = _bshape(y_bcast)
+                y_val = _read_rows_2d(
+                    ddr_mem, layer.pads_packed, y_sh[0] * y_sh[1], y_sh[2], int(layer.weight_pkg_off), np.uint8
+                ).reshape(y_sh)
+
+            w_sub = int(layer.reserved5)
+            epi_c = layer.epilogue_pkg_off
+            x_lut = None
+            y_lut = None
+            if w_sub & 1:
+                x_lut = bytes(self.epilogue_mv[epi_c:epi_c + 256])
+                epi_c += 256
+            if w_sub & 2:
+                y_lut = bytes(self.epilogue_mv[epi_c:epi_c + 256])
+
+            out_u8 = eval_where_bytes(cond_arr, x_val, y_val, out_shape, x_lut=x_lut, y_lut=y_lut)
+            _write_rows_2d(out_mem, layer.out_arena_off, out_u8.view(out_np_dt).reshape(-1, layer.out_c), dst_str)
+
+        elif op == OpType.PRELU:
+            in_np_dt = _np_dt(layer.in_dtype)
+            x_3d = _read_rows_2d(
+                in_mem, layer.in_arena_off, layer.in_h * layer.in_w, layer.in_c, s1_str, in_np_dt
+            ).reshape(layer.in_h, layer.in_w, layer.in_c)
+            slopes_q16 = np.frombuffer(
+                self.weights_mv, dtype="<i4", count=layer.out_c, offset=layer.weight_pkg_off
+            )
+            rec = ChannelEpilogue.unpack(self.epilogue_mv[layer.epilogue_pkg_off:layer.epilogue_pkg_off + 12])
+            out_q = eval_prelu_integer(
+                x_3d,
+                in_zp      = -int(rec.effective_bias),
+                slopes_q16 = slopes_q16,
+                pos_mult   = int(rec.mult),
+                pos_rshift = int(rec.rshift),
+                out_zp     = layer.out_zp_val,
+                clamp_min  = layer.clamp_min,
+                clamp_max  = layer.clamp_max,
+                out_dtype  = out_np_dt,
+            )
+            _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
+
         elif op == OpType.ARGMAX:
             m_rows = layer.in_h * layer.in_w
             in_np_dt = _np_dt(layer.in_dtype)
@@ -2046,7 +2351,7 @@ def export_golden_tile_vectors(
     w_is_4b = layer.w_dtype in (int(DType.INT4), int(DType.UINT4))
     w_is_u4 = (layer.w_dtype == int(DType.UINT4))
     grp_quant = (LayerFlags.GROUP_QUANT in flags)
-    group_size = (1 << int(layer.reserved1)) if grp_quant else 0
+    group_size = (1 << (int(layer.reserved1) & 0x0F)) if grp_quant else 0
     eff_cfg = emu._effective_hw_config()
     nt_w_bytes = (
         w4_ntile_weight_bytes(k_padded, eff_cfg, group_size)

@@ -635,7 +635,8 @@ int litenpu_hal_pack_hw_desc(
         ((desc->reuse_epi       != 0u) ? LITENPU_QUANT_REUSE_EPI       : 0u) |
         ((desc->sp_cache_reset  != 0u) ? LITENPU_QUANT_SP_CACHE_RESET  : 0u) |
         ((desc->tile_blocked_in != 0u) ? LITENPU_QUANT_TILE_BLOCKED_IN : 0u) |
-        ((reuse_lut             != 0u) ? LITENPU_QUANT_REUSE_LUT       : 0u);
+        ((reuse_lut             != 0u) ? LITENPU_QUANT_REUSE_LUT       : 0u) |
+        (((uint32_t)(desc->win_hi4 & 0x0Fu)) << 28);
     hw_desc_out->in2_base       = in2_dma;
     hw_desc_out->in2_stride     = in2_stride_csr;
     hw_desc_out->spatial_cfg    = desc->spatial_cfg;

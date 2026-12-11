@@ -9,7 +9,22 @@
 import numpy as np
 import onnx
 
-from litenpu.common import ActType, DType, OpType, QuantScheme
+from litenpu.common import (
+    D2S_FLAG_CRD,
+    D2S_FLAG_S2D,
+    PAD_MODE_CONSTANT,
+    PAD_MODE_EDGE,
+    PAD_MODE_REFLECT,
+    RESIZE_COORD_ALIGN_CORNERS,
+    RESIZE_COORD_ASYMMETRIC,
+    RESIZE_COORD_HALF_PIXEL,
+    RESIZE_MODE_BILINEAR,
+    TRANSPOSE_SUBOP_MAT2D,
+    ActType,
+    DType,
+    OpType,
+    QuantScheme,
+)
 from litenpu.compiler.ir import LayerIR, TensorIR
 from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
 from litenpu.compiler.onnx_frontend.utils import (
@@ -24,22 +39,59 @@ from litenpu.compiler.onnx_frontend.utils import (
 )
 
 
+def _ensure_ncl_as_nhwc(ctx: OnnxFrontendContext, t_in: TensorIR, expected_c: int | None = None) -> tuple[TensorIR, bool]:
+    """Ensure a 3D NCL `[1, C, L]` tensor is stored as NHWC `(1, L, C)` with `orig_nchw_shape=(1, C, 1, L)`."""
+    if t_in.orig_nchw_shape is not None:
+        is_1d = (t_in.logical_shape is not None and len(t_in.logical_shape) == 3)
+        return t_in, is_1d
+    log_s = t_in.logical_shape
+    if log_s is not None and len(log_s) == 3 and int(log_s[0]) == 1:
+        c_dim, l_dim = int(log_s[1]), int(log_s[2])
+        if expected_c is None or c_dim == expected_c:
+            in_sc = float(t_in.scale.reshape(-1)[0])
+            in_zp = int(t_in.zero_point)
+            tr_name = f"{t_in.name}__ncl_to_nlc_{len(ctx.tensors)}"
+            t_nlc = TensorIR(
+                name            = tr_name,
+                shape_nhwc      = (1, l_dim, c_dim),
+                dtype           = t_in.dtype,
+                quant_scheme    = t_in.quant_scheme,
+                scale           = t_in.scale.copy(),
+                zero_point      = in_zp,
+                orig_nchw_shape = (1, c_dim, 1, l_dim),
+                logical_shape   = (1, c_dim, l_dim),
+            )
+            ctx.tensors[tr_name] = t_nlc
+            ctx.layers.append(LayerIR(
+                name            = f"ncl_to_nlc_{len(ctx.layers)}",
+                op_type         = OpType.TRANSPOSE_2D,
+                inputs          = [t_in.name],
+                output          = tr_name,
+                in_dtype        = t_in.dtype,
+                out_dtype       = t_in.dtype,
+                quant_scheme    = t_in.quant_scheme,
+                in_h            = 1,
+                in_w            = c_dim,
+                in_c            = l_dim,
+                out_h           = 1,
+                out_w           = l_dim,
+                out_c           = c_dim,
+                in_zp           = in_zp,
+                out_zp          = in_zp,
+                transpose_subop = TRANSPOSE_SUBOP_MAT2D,
+                batch_count     = 1,
+                in1_scale       = in_sc,
+                out_scale       = in_sc,
+            ))
+            return t_nlc, True
+    return t_in, False
+
+
 def handle_conv_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
-    """Lower `Conv` or `QLinearConv` into `OpType.CONV2D` or `OpType.DEPTHWISE_CONV2D`."""
+    """Lower `Conv` or `QLinearConv` (2D NCHW or 1D NCL) into `OpType.CONV2D` or `OpType.DEPTHWISE_CONV2D`."""
     op = node.op_type
     ctx.consumed_nodes.add(id(node))
-    t_in             = ctx.tensors[ctx.alias_to_ir[node.input[0]]]
-    in_h, in_w, in_c = t_in.shape_nhwc
-    in_scale_f       = float(t_in.scale.reshape(-1)[0])
-    in_zp            = int(t_in.zero_point)
-
-    group = int(_get_attr(node, "group", 1))
-    if group <= 0 or (in_c % group) != 0:
-        raise ValueError(f"Invalid Conv group={group} for in_c={in_c} on '{node.name}'.")
-    dilations = tuple(int(d) for d in _get_attr(node, "dilations", [1, 1]))
-    dh, dw    = dilations
-    if not (1 <= dh <= 15 and 1 <= dw <= 15):
-        raise ValueError(f"Conv dilations {dilations} out of supported range [1..15].")
+    t_in_raw = ctx.tensors[ctx.alias_to_ir[node.input[0]]]
 
     if op == "Conv":
         w_oihw, sc_oihw, zp_oihw, w_dtype, w_hint_bsz = ctx.extract_weight_full(node.input[1])
@@ -51,22 +103,50 @@ def handle_conv_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         w_oihw                   = np.asarray(ctx.consts[w_name])
         w_dtype                  = _dtype_from_np(w_oihw.dtype)
         w_scale_raw, w_zp_raw, _ = ctx.get_qparams(node.input[4], node.input[5], w_name)
-        b_sh                     = (w_oihw.shape[0], 1, 1, 1) if w_scale_raw.size == w_oihw.shape[0] else (1, 1, 1, 1)
+        if w_oihw.ndim == 3:
+            b_sh = (w_oihw.shape[0], 1, 1) if w_scale_raw.size == w_oihw.shape[0] else (1, 1, 1)
+        else:
+            b_sh = (w_oihw.shape[0], 1, 1, 1) if w_scale_raw.size == w_oihw.shape[0] else (1, 1, 1, 1)
         sc_oihw                  = np.broadcast_to(w_scale_raw.reshape(b_sh), w_oihw.shape).astype(np.float32)
         zp_oihw                  = np.broadcast_to(w_zp_raw.reshape(b_sh), w_oihw.shape)
         w_hint_bsz               = 0
         b_name                   = node.input[8] if len(node.input) > 8 and node.input[8] else None
 
+    is_1d = (w_oihw.ndim == 3)
+    if is_1d:
+        w_oihw  = w_oihw[:, :, None, :]
+        sc_oihw = sc_oihw[:, :, None, :]
+        zp_oihw = zp_oihw[:, :, None, :]
+
+    group = int(_get_attr(node, "group", 1))
     out_c, w_ic, kh, kw = (int(d) for d in w_oihw.shape)
+    if is_1d:
+        t_in, _ = _ensure_ncl_as_nhwc(ctx, t_in_raw, w_ic * group)
+    else:
+        t_in = t_in_raw
+    in_h, in_w, in_c = t_in.shape_nhwc
+    in_scale_f       = float(t_in.scale.reshape(-1)[0])
+    in_zp            = int(t_in.zero_point)
+
+    if group <= 0 or (in_c % group) != 0:
+        raise ValueError(f"Invalid Conv group={group} for in_c={in_c} on '{node.name}'.")
     if w_ic * group != in_c or (out_c % group) != 0:
         raise ValueError(
             f"Conv channel/group mismatch: in_c={in_c}, out_c={out_c}, group={group}, w_ic={w_ic}."
         )
 
-    strides_attr               = _get_attr(node, "strides", [1, 1])
-    sh, sw                     = int(strides_attr[0]), int(strides_attr[1])
-    pads_attr                  = _get_attr(node, "pads", [0, 0, 0, 0])
-    pad_t, pad_l, pad_b, pad_r = (int(p) for p in pads_attr)
+    dil_attr = [int(d) for d in _get_attr(node, "dilations", [1] if is_1d else [1, 1])]
+    dh, dw   = (1, dil_attr[0]) if len(dil_attr) == 1 else (dil_attr[0], dil_attr[1])
+    if not (1 <= dh <= 15 and 1 <= dw <= 15):
+        raise ValueError(f"Conv dilations {(dh, dw)} out of supported range [1..15].")
+
+    strides_attr = [int(s) for s in _get_attr(node, "strides", [1] if is_1d else [1, 1])]
+    sh, sw       = (1, strides_attr[0]) if len(strides_attr) == 1 else (strides_attr[0], strides_attr[1])
+    pads_attr    = [int(p) for p in _get_attr(node, "pads", [0, 0] if is_1d else [0, 0, 0, 0])]
+    if len(pads_attr) == 2:
+        pad_t, pad_l, pad_b, pad_r = 0, pads_attr[0], 0, pads_attr[1]
+    else:
+        pad_t, pad_l, pad_b, pad_r = pads_attr[0], pads_attr[1], pads_attr[2], pads_attr[3]
 
     eff_kh = dh * (kh - 1) + 1
     eff_kw = dw * (kw - 1) + 1
@@ -77,11 +157,13 @@ def handle_conv_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     sc_nhwc = np.ascontiguousarray(sc_oihw.transpose(0, 2, 3, 1)).reshape(out_c, kh * kw * w_ic)
     zp_nhwc = np.ascontiguousarray(zp_oihw.transpose(0, 2, 3, 1)).reshape(out_c, kh * kw * w_ic)
 
+    out_log_hint = (1, out_c, out_w) if is_1d else (1, out_c, out_h, out_w)
     if op == "Conv":
         t_out, act_type, clip_fp, direct_nl = ctx.consume_output_qdq_and_activation(
             node.output[0],
-            orig_nchw_hint = (1, out_c, out_h, out_w),
-            fallback_nhwc  = (out_h, out_w, out_c),
+            orig_nchw_hint     = (1, out_c, out_h, out_w),
+            fallback_nhwc      = (out_h, out_w, out_c),
+            logical_shape_hint = out_log_hint,
         )
     else:
         q_out                          = node.output[0]
@@ -89,6 +171,7 @@ def handle_conv_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         t_out = ctx.register_q_output(
             q_out, out_dt, float(out_sc_arr.reshape(-1)[0]),
             _scalar_zp(out_zp_arr, q_out), (out_h, out_w, out_c), (1, out_c, out_h, out_w),
+            logical_shape_hint=out_log_hint,
         )
         act_type, clip_fp, direct_nl = ActType.NONE, None, None
 
@@ -162,21 +245,10 @@ def handle_conv_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
 
 
 def handle_conv_transpose_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
-    """Lower `ConvTranspose` or `QLinearConvTranspose` into `OpType.CONV_TRANSPOSE2D`."""
+    """Lower `ConvTranspose` or `QLinearConvTranspose` (2D or 1D) into `OpType.CONV_TRANSPOSE2D`."""
     op = node.op_type
     ctx.consumed_nodes.add(id(node))
-    t_in             = ctx.tensors[ctx.alias_to_ir[node.input[0]]]
-    in_h, in_w, in_c = t_in.shape_nhwc
-    in_scale_f       = float(t_in.scale.reshape(-1)[0])
-    in_zp            = int(t_in.zero_point)
-
-    group = int(_get_attr(node, "group", 1))
-    if group <= 0 or (in_c % group) != 0:
-        raise ValueError(f"Invalid ConvTranspose group={group} for in_c={in_c} on '{node.name}'.")
-    dilations = tuple(int(d) for d in _get_attr(node, "dilations", [1, 1]))
-    dh, dw    = dilations
-    if not (1 <= dh <= 15 and 1 <= dw <= 15):
-        raise ValueError(f"ConvTranspose dilations {dilations} out of supported range [1..15].")
+    t_in_raw = ctx.tensors[ctx.alias_to_ir[node.input[0]]]
 
     if op == "ConvTranspose":
         w_iohw, sc_iohw, zp_iohw, w_dtype, w_hint_bsz = ctx.extract_weight_full(node.input[1])
@@ -189,17 +261,34 @@ def handle_conv_transpose_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
         w_dtype                  = _dtype_from_np(w_iohw.dtype)
         w_scale_raw, w_zp_raw, _ = ctx.get_qparams(node.input[4], node.input[5], w_name)
         if w_scale_raw.size == w_iohw.shape[1]:
-            b_sh = (1, w_iohw.shape[1], 1, 1)
+            b_sh = (1, w_iohw.shape[1], 1) if w_iohw.ndim == 3 else (1, w_iohw.shape[1], 1, 1)
         elif w_scale_raw.size == w_iohw.shape[0]:
-            b_sh = (w_iohw.shape[0], 1, 1, 1)
+            b_sh = (w_iohw.shape[0], 1, 1) if w_iohw.ndim == 3 else (w_iohw.shape[0], 1, 1, 1)
         else:
-            b_sh = (1, 1, 1, 1)
+            b_sh = (1, 1, 1) if w_iohw.ndim == 3 else (1, 1, 1, 1)
         sc_iohw    = np.broadcast_to(w_scale_raw.reshape(b_sh), w_iohw.shape).astype(np.float32)
         zp_iohw    = np.broadcast_to(w_zp_raw.reshape(b_sh), w_iohw.shape)
         w_hint_bsz = 0
         b_name     = node.input[8] if len(node.input) > 8 and node.input[8] else None
 
+    is_1d = (w_iohw.ndim == 3)
+    if is_1d:
+        w_iohw  = w_iohw[:, :, None, :]
+        sc_iohw = sc_iohw[:, :, None, :]
+        zp_iohw = zp_iohw[:, :, None, :]
+
+    group = int(_get_attr(node, "group", 1))
     w_in_c, w_oc_g, kh, kw = (int(d) for d in w_iohw.shape)
+    if is_1d:
+        t_in, _ = _ensure_ncl_as_nhwc(ctx, t_in_raw, w_in_c)
+    else:
+        t_in = t_in_raw
+    in_h, in_w, in_c = t_in.shape_nhwc
+    in_scale_f       = float(t_in.scale.reshape(-1)[0])
+    in_zp            = int(t_in.zero_point)
+
+    if group <= 0 or (in_c % group) != 0:
+        raise ValueError(f"Invalid ConvTranspose group={group} for in_c={in_c} on '{node.name}'.")
     if w_in_c != in_c:
         raise ValueError(
             f"ConvTranspose channel mismatch: input in_c={in_c}, weight dim0={w_in_c}."
@@ -207,18 +296,29 @@ def handle_conv_transpose_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
     out_c  = w_oc_g * group
     c_in_g = in_c // group
 
-    strides_attr               = _get_attr(node, "strides", [1, 1])
-    sh, sw                     = int(strides_attr[0]), int(strides_attr[1])
-    pads_attr                  = _get_attr(node, "pads", [0, 0, 0, 0])
-    pad_t, pad_l, pad_b, pad_r = (int(p) for p in pads_attr)
-    out_pad_attr               = _get_attr(node, "output_padding", [0, 0])
-    opad_h, opad_w             = int(out_pad_attr[0]), int(out_pad_attr[1])
-    out_shape_attr             = _get_attr(node, "output_shape", None)
+    dil_attr = [int(d) for d in _get_attr(node, "dilations", [1] if is_1d else [1, 1])]
+    dh, dw   = (1, dil_attr[0]) if len(dil_attr) == 1 else (dil_attr[0], dil_attr[1])
+    if not (1 <= dh <= 15 and 1 <= dw <= 15):
+        raise ValueError(f"ConvTranspose dilations {(dh, dw)} out of supported range [1..15].")
+
+    strides_attr = [int(s) for s in _get_attr(node, "strides", [1] if is_1d else [1, 1])]
+    sh, sw       = (1, strides_attr[0]) if len(strides_attr) == 1 else (strides_attr[0], strides_attr[1])
+    pads_attr    = [int(p) for p in _get_attr(node, "pads", [0, 0] if is_1d else [0, 0, 0, 0])]
+    if len(pads_attr) == 2:
+        pad_t, pad_l, pad_b, pad_r = 0, pads_attr[0], 0, pads_attr[1]
+    else:
+        pad_t, pad_l, pad_b, pad_r = pads_attr[0], pads_attr[1], pads_attr[2], pads_attr[3]
+    out_pad_attr   = [int(o) for o in _get_attr(node, "output_padding", [0] if is_1d else [0, 0])]
+    opad_h, opad_w = (0, out_pad_attr[0]) if len(out_pad_attr) == 1 else (out_pad_attr[0], out_pad_attr[1])
+    out_shape_attr = _get_attr(node, "output_shape", None)
 
     eff_kh = dh * (kh - 1) + 1
     eff_kw = dw * (kw - 1) + 1
-    if out_shape_attr is not None and len(out_shape_attr) >= 2:
-        out_h, out_w = int(out_shape_attr[-2]), int(out_shape_attr[-1])
+    if out_shape_attr is not None and len(out_shape_attr) >= (1 if is_1d else 2):
+        if is_1d:
+            out_h, out_w = 1, int(out_shape_attr[-1])
+        else:
+            out_h, out_w = int(out_shape_attr[-2]), int(out_shape_attr[-1])
     else:
         out_h = sh * (in_h - 1) + opad_h + eff_kh - pad_t - pad_b
         out_w = sw * (in_w - 1) + opad_w + eff_kw - pad_l - pad_r
@@ -233,11 +333,13 @@ def handle_conv_transpose_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
         zp_iohw.reshape(group, c_in_g, w_oc_g, kh, kw).transpose(0, 2, 3, 4, 1)
     ).reshape(out_c, kh * kw * c_in_g)
 
+    out_log_hint = (1, out_c, out_w) if is_1d else (1, out_c, out_h, out_w)
     if op == "ConvTranspose":
         t_out, act_type, clip_fp, direct_nl = ctx.consume_output_qdq_and_activation(
             node.output[0],
-            orig_nchw_hint = (1, out_c, out_h, out_w),
-            fallback_nhwc  = (out_h, out_w, out_c),
+            orig_nchw_hint     = (1, out_c, out_h, out_w),
+            fallback_nhwc      = (out_h, out_w, out_c),
+            logical_shape_hint = out_log_hint,
         )
     else:
         q_out                          = node.output[0]
@@ -245,6 +347,7 @@ def handle_conv_transpose_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
         t_out = ctx.register_q_output(
             q_out, out_dt, float(out_sc_arr.reshape(-1)[0]),
             _scalar_zp(out_zp_arr, q_out), (out_h, out_w, out_c), (1, out_c, out_h, out_w),
+            logical_shape_hint=out_log_hint,
         )
         act_type, clip_fp, direct_nl = ActType.NONE, None, None
 
@@ -314,37 +417,44 @@ def handle_conv_transpose_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
 
 
 def handle_pool_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
-    """Lower `MaxPool`, `AveragePool`, `GlobalAveragePool`, and QLinear variants."""
+    """Lower `MaxPool`, `AveragePool`, `GlobalAveragePool`, `GlobalMaxPool`, and QLinear variants."""
     op = node.op_type
     ctx.consumed_nodes.add(id(node))
-    t_in              = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    t_in_raw          = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    t_in, is_1d       = _ensure_ncl_as_nhwc(ctx, t_in_raw)
     in_h, in_w, in_c  = t_in.shape_nhwc
     in_scale_f        = float(t_in.scale.reshape(-1)[0])
     in_zp             = int(t_in.zero_point)
     count_include_pad = True
 
-    if op in ("GlobalAveragePool", "QLinearGlobalAveragePool"):
+    if op in ("GlobalAveragePool", "QLinearGlobalAveragePool", "GlobalMaxPool"):
         kh, kw                     = in_h, in_w
         sh, sw                     = 1, 1
         dh, dw                     = 1, 1
         pad_t, pad_l, pad_b, pad_r = 0, 0, 0, 0
         out_h, out_w               = 1, 1
-        ir_op                      = OpType.GLOBAL_AVGPOOL2D
+        ir_op                      = OpType.GLOBAL_MAXPOOL2D if op == "GlobalMaxPool" else OpType.GLOBAL_AVGPOOL2D
     else:
         if int(_get_attr(node, "ceil_mode", 0)) != 0:
             raise ValueError(f"{op} '{node.name}' with ceil_mode=1 is unsupported.")
-        k_attr                     = _get_attr(node, "kernel_shape", [2, 2])
-        s_attr                     = _get_attr(node, "strides", [1, 1])
-        p_attr                     = _get_attr(node, "pads", [0, 0, 0, 0])
-        d_attr                     = _get_attr(node, "dilations", [1, 1])
-        kh, kw                     = int(k_attr[0]), int(k_attr[1])
-        sh, sw                     = int(s_attr[0]), int(s_attr[1])
-        dh, dw                     = int(d_attr[0]), int(d_attr[1])
-        pad_t, pad_l, pad_b, pad_r = (int(p) for p in p_attr)
-        eff_kh                     = dh * (kh - 1) + 1
-        eff_kw                     = dw * (kw - 1) + 1
-        out_h                      = (in_h + pad_t + pad_b - eff_kh) // sh + 1
-        out_w                      = (in_w + pad_l + pad_r - eff_kw) // sw + 1
+        k_attr = [int(v) for v in _get_attr(node, "kernel_shape", [2] if is_1d else [2, 2])]
+        is_1d  = is_1d or (len(k_attr) == 1)
+        s_attr = [int(v) for v in _get_attr(node, "strides", [1] if len(k_attr) == 1 else [1, 1])]
+        p_attr = [int(v) for v in _get_attr(node, "pads", [0, 0] if len(k_attr) == 1 else [0, 0, 0, 0])]
+        d_attr = [int(v) for v in _get_attr(node, "dilations", [1] if len(k_attr) == 1 else [1, 1])]
+
+        kh, kw = (1, k_attr[0]) if len(k_attr) == 1 else (k_attr[0], k_attr[1])
+        sh, sw = (1, s_attr[0]) if len(s_attr) == 1 else (s_attr[0], s_attr[1])
+        dh, dw = (1, d_attr[0]) if len(d_attr) == 1 else (d_attr[0], d_attr[1])
+        if len(p_attr) == 2:
+            pad_t, pad_l, pad_b, pad_r = 0, p_attr[0], 0, p_attr[1]
+        else:
+            pad_t, pad_l, pad_b, pad_r = p_attr[0], p_attr[1], p_attr[2], p_attr[3]
+
+        eff_kh = dh * (kh - 1) + 1
+        eff_kw = dw * (kw - 1) + 1
+        out_h  = (in_h + pad_t + pad_b - eff_kh) // sh + 1
+        out_w  = (in_w + pad_l + pad_r - eff_kw) // sw + 1
         if op in ("AveragePool", "QLinearAveragePool"):
             if (dh, dw) != (1, 1):
                 raise ValueError(f"AveragePool '{node.name}' dilations={d_attr} unsupported.")
@@ -355,17 +465,20 @@ def handle_pool_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         else:
             ir_op = OpType.MAXPOOL2D
 
-    raw_out = node.output[0]
+    raw_out      = node.output[0]
+    out_log_hint = (1, in_c, out_w) if is_1d else (1, in_c, out_h, out_w)
     if op in ("QLinearAveragePool", "QLinearGlobalAveragePool"):
         out_sc_arr, out_zp_arr, out_dt = ctx.get_qparams(node.input[3], node.input[4], raw_out)
         t_out = ctx.register_q_output(
             raw_out, out_dt, float(out_sc_arr.reshape(-1)[0]),
             _scalar_zp(out_zp_arr, raw_out), (out_h, out_w, in_c), (1, in_c, out_h, out_w),
+            logical_shape_hint=out_log_hint,
         )
         act_type, clip_fp = ActType.NONE, None
     else:
         t_out, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
             raw_out, t_in, (out_h, out_w, in_c), (1, in_c, out_h, out_w),
+            logical_shape_hint=out_log_hint,
         )
 
     out_scale_f          = float(t_out.scale.reshape(-1)[0])
@@ -478,9 +591,13 @@ def handle_reshape_family_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
             (len(target_dims) == 3 and target_dims == (1, orig_c, orig_h * orig_w)) or
             (len(target_dims) == 2 and target_dims == (orig_c, orig_h * orig_w))
         ):
-            out_nhwc         = (1, orig_h * orig_w, orig_c)
-            preserved_nchw   = None
-            new_nchw_flat_cs = True
+            if orig_h == 1 and len(target_dims) == 3:
+                out_nhwc       = (1, orig_w, orig_c)
+                preserved_nchw = (1, orig_c, 1, orig_w)
+            else:
+                out_nhwc         = (1, orig_h * orig_w, orig_c)
+                preserved_nchw   = None
+                new_nchw_flat_cs = True
         elif len(target_dims) == 4 and target_dims[0] == 1 and target_dims[1] == orig_c:
             out_nhwc       = (target_dims[2], target_dims[3], orig_c)
             preserved_nchw = target_dims
@@ -561,7 +678,17 @@ def handle_concat_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
             raise ValueError(f"Unresolved Concat input '{rinp}' on '{node.name}'.")
 
     t0 = dyn_ref
-    if t0.orig_nchw_shape is not None:
+    is_ncl_3d = (t0.orig_nchw_shape is not None and t0.logical_shape is not None and len(t0.logical_shape) == 3)
+    if is_ncl_3d:
+        rank      = 3
+        norm_axis = axis_raw + rank if axis_raw < 0 else axis_raw
+        if norm_axis == 1:
+            nhwc_axis = 2
+        elif norm_axis == 2:
+            nhwc_axis = 1
+        else:
+            raise ValueError(f"Unsupported 3D NCL Concat axis={axis_raw} on '{node.name}'.")
+    elif t0.orig_nchw_shape is not None:
         rank      = 4
         norm_axis = axis_raw + rank if axis_raw < 0 else axis_raw
         if norm_axis == 1:
@@ -600,8 +727,10 @@ def handle_concat_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     out_dims[nhwc_axis] = sum(t.shape_nhwc[nhwc_axis] for t in in_tensors)
     out_nhwc            = (int(out_dims[0]), int(out_dims[1]), int(out_dims[2]))
     orig_nchw           = (1, out_nhwc[2], out_nhwc[0], out_nhwc[1]) if t0.orig_nchw_shape is not None else None
-    if orig_nchw is not None:
-        out_log_c: tuple[int, ...] = orig_nchw
+    if is_ncl_3d:
+        out_log_c: tuple[int, ...] = (1, out_nhwc[2], out_nhwc[1])
+    elif orig_nchw is not None:
+        out_log_c = orig_nchw
     else:
         base_log            = list(in_tensors[0].logical_shape or in_tensors[0].shape_nhwc)
         base_log[norm_axis] = sum(int((t.logical_shape or t.shape_nhwc)[norm_axis]) for t in in_tensors)
@@ -924,7 +1053,11 @@ def handle_slice_or_gather_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) 
     t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
     in_h, in_w, in_c = t_in.shape_nhwc
 
-    if t_in.orig_nchw_shape is not None:
+    is_ncl_3d = (t_in.orig_nchw_shape is not None and t_in.logical_shape is not None and len(t_in.logical_shape) == 3)
+    if is_ncl_3d:
+        rank     = 3
+        log_dims = [1, in_c, in_w]
+    elif t_in.orig_nchw_shape is not None:
         rank     = 4
         log_dims = [1, in_c, in_h, in_w]
     else:
@@ -984,7 +1117,11 @@ def handle_slice_or_gather_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) 
         en_c       = max(0, min(en_n, dim_len))
         s_map[nax] = (st_c, en_c, sp)
 
-    if t_in.orig_nchw_shape is not None:
+    if is_ncl_3d:
+        h0, h1, hs = 0, 1, 1
+        c0, c1, cs = s_map[1]
+        w0, w1, ws = s_map[2]
+    elif t_in.orig_nchw_shape is not None:
         c0, c1, cs = s_map[1]
         h0, h1, hs = s_map[2]
         w0, w1, ws = s_map[3]
@@ -1134,15 +1271,27 @@ def handle_pad_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     mode_attr = _get_attr(node, "mode", "constant")
     if isinstance(mode_attr, bytes):
         mode_attr = mode_attr.decode("utf-8")
-    if str(mode_attr).lower() != "constant":
-        raise ValueError(f"Only constant Pad mode is supported, got '{mode_attr}' on '{node.name}'.")
+    mode_str = str(mode_attr).lower()
+    if mode_str == "constant":
+        pad_mode = PAD_MODE_CONSTANT
+    elif mode_str == "edge":
+        pad_mode = PAD_MODE_EDGE
+    elif mode_str == "reflect":
+        pad_mode = PAD_MODE_REFLECT
+    else:
+        raise ValueError(f"Unsupported Pad mode '{mode_attr}' on '{node.name}'.")
 
     t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
     in_h, in_w, in_c = t_in.shape_nhwc
     in_sc            = float(t_in.scale.reshape(-1)[0])
     in_zp            = int(t_in.zero_point)
-    in_log_p         = t_in.orig_nchw_shape if t_in.orig_nchw_shape is not None else (t_in.logical_shape or t_in.shape_nhwc)
-    rank             = len(in_log_p)
+    is_ncl_3d = (t_in.orig_nchw_shape is not None and t_in.logical_shape is not None and len(t_in.logical_shape) == 3)
+    in_log_p  = (
+        (1, in_c, in_w)
+        if is_ncl_3d
+        else (t_in.orig_nchw_shape if t_in.orig_nchw_shape is not None else (t_in.logical_shape or t_in.shape_nhwc))
+    )
+    rank      = len(in_log_p)
 
     if len(node.input) >= 2 and node.input[1]:
         pads_raw = [int(v) for v in ctx.consts[node.input[1]].reshape(-1)]
@@ -1158,7 +1307,11 @@ def handle_pad_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
             full_pads[rank + nax] = pads_raw[len(axes_p) + idx_a]
         pads_raw = full_pads
 
-    if t_in.orig_nchw_shape is not None:
+    if is_ncl_3d:
+        pad_c0, pad_w0 = pads_raw[1], pads_raw[2]
+        pad_c1, pad_w1 = pads_raw[4], pads_raw[5]
+        pad_h0 = pad_h1 = 0
+    elif t_in.orig_nchw_shape is not None:
         pad_c0, pad_h0, pad_w0 = pads_raw[1], pads_raw[2], pads_raw[3]
         pad_c1, pad_h1, pad_w1 = pads_raw[5], pads_raw[6], pads_raw[7]
     elif rank == 2:
@@ -1190,8 +1343,14 @@ def handle_pad_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     out_c     = in_c + pad_c0 + pad_c1
     out_nhwc  = (out_h, out_w, out_c)
     orig_nchw = (1, out_c, out_h, out_w) if t_in.orig_nchw_shape is not None else None
-    out_log_p = orig_nchw if orig_nchw is not None else tuple(
-        int(in_log_p[i]) + pads_raw[i] + pads_raw[rank + i] for i in range(rank)
+    out_log_p = (
+        (1, out_c, out_w)
+        if is_ncl_3d
+        else (
+            orig_nchw
+            if orig_nchw is not None
+            else tuple(int(in_log_p[i]) + pads_raw[i] + pads_raw[rank + i] for i in range(rank))
+        )
     )
 
     t_final, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
@@ -1217,6 +1376,7 @@ def handle_pad_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         pad_channels = (pad_c0, pad_c1),
         aux_offset   = pad_c0,
         pad_value    = pad_byte,
+        pad_mode     = pad_mode,
         in_zp        = in_zp,
         out_zp       = int(t_op_out.zero_point),
         in1_scale    = in_sc,
@@ -1226,64 +1386,309 @@ def handle_pad_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
 
 
 def handle_resize_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
-    """Lower nearest-neighbor integer-scale `Resize` or `Upsample` into `OpType.RESIZE_NEAREST`."""
+    """Lower `Resize` / `Upsample` (`nearest` integer-scale -> `RESIZE_NEAREST`; `linear`/non-int -> `RESIZE_BILINEAR`)."""
     op = node.op_type
     ctx.consumed_nodes.add(id(node))
     mode_attr = _get_attr(node, "mode", "nearest")
     if isinstance(mode_attr, bytes):
         mode_attr = mode_attr.decode("utf-8")
-    if str(mode_attr).lower() != "nearest":
-        raise ValueError(f"Resize '{node.name}' mode='{mode_attr}' unsupported in Phase 1 (expected 'nearest').")
+    mode_str = str(mode_attr).lower()
+    if mode_str not in ("nearest", "linear", "bilinear"):
+        raise ValueError(f"Resize '{node.name}' mode='{mode_attr}' unsupported.")
 
-    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    ctm_attr = _get_attr(node, "coordinate_transformation_mode", "half_pixel")
+    if isinstance(ctm_attr, bytes):
+        ctm_attr = ctm_attr.decode("utf-8")
+    ctm_str = str(ctm_attr).lower()
+    if ctm_str == "align_corners":
+        coord_mode = RESIZE_COORD_ALIGN_CORNERS
+    elif ctm_str == "asymmetric":
+        coord_mode = RESIZE_COORD_ASYMMETRIC
+    else:
+        coord_mode = RESIZE_COORD_HALF_PIXEL
+
+    t_in_raw         = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    t_in, is_1d      = _ensure_ncl_as_nhwc(ctx, t_in_raw)
     in_h, in_w, in_c = t_in.shape_nhwc
 
-    sh = sw = 0
+    out_h = out_w = 0
     if op == "Upsample":
         sc_arr = ctx.consts.get(node.input[1]) if len(node.input) > 1 else np.asarray(_get_attr(node, "scales", [1, 1, 1, 1]))
-        sh, sw = int(round(float(sc_arr[-2]))), int(round(float(sc_arr[-1])))
+        sc_f   = [float(v) for v in np.asarray(sc_arr).reshape(-1)]
+        sc_h   = 1.0 if len(sc_f) == 3 else sc_f[-2]
+        sc_w   = sc_f[-1]
+        out_h  = max(1, int(round(in_h * sc_h))) if len(sc_f) != 3 else in_h
+        out_w  = max(1, int(round(in_w * sc_w)))
     else:
         if len(node.input) >= 4 and node.input[3] and node.input[3] in ctx.consts:
             sz_arr = [int(v) for v in ctx.consts[node.input[3]].reshape(-1)]
-            if sz_arr[-2] % in_h != 0 or sz_arr[-1] % in_w != 0:
-                raise ValueError(f"Resize '{node.name}' sizes {sz_arr} must be integer multiples of ({in_h}, {in_w}).")
-            sh, sw = sz_arr[-2] // in_h, sz_arr[-1] // in_w
+            out_h  = in_h if len(sz_arr) == 3 else int(sz_arr[-2])
+            out_w  = int(sz_arr[-1])
         elif len(node.input) >= 3 and node.input[2] and node.input[2] in ctx.consts:
             sc_arr = [float(v) for v in ctx.consts[node.input[2]].reshape(-1)]
-            if len(sc_arr) >= 2:
-                sh, sw = int(round(sc_arr[-2])), int(round(sc_arr[-1]))
+            if len(sc_arr) == 3:
+                out_h = in_h
+                out_w = max(1, int(round(in_w * sc_arr[-1])))
+            elif len(sc_arr) >= 2:
+                out_h = max(1, int(round(in_h * sc_arr[-2])))
+                out_w = max(1, int(round(in_w * sc_arr[-1])))
         elif len(node.input) == 2 and node.input[1] in ctx.consts:
             sc_arr = [float(v) for v in ctx.consts[node.input[1]].reshape(-1)]
-            sh, sw = int(round(sc_arr[-2])), int(round(sc_arr[-1]))
+            if len(sc_arr) == 3:
+                out_h = in_h
+                out_w = max(1, int(round(in_w * sc_arr[-1])))
+            else:
+                out_h = max(1, int(round(in_h * sc_arr[-2])))
+                out_w = max(1, int(round(in_w * sc_arr[-1])))
 
-    if sh <= 0 or sw <= 0:
-        raise ValueError(f"Invalid Resize integer scales ({sh}, {sw}) on '{node.name}'.")
+    if out_h <= 0 or out_w <= 0:
+        raise ValueError(f"Invalid Resize target dims ({out_h}, {out_w}) on '{node.name}'.")
 
-    out_h, out_w = in_h * sh, in_w * sw
     out_nhwc     = (out_h, out_w, in_c)
+    out_log_hint = (1, in_c, out_w) if is_1d else (1, in_c, out_h, out_w)
+    is_int_nearest = (
+        mode_str == "nearest" and
+        out_h >= in_h and out_w >= in_w and
+        (out_h % in_h) == 0 and (out_w % in_w) == 0
+    )
+
+    if is_int_nearest:
+        sh, sw = out_h // in_h, out_w // in_w
+        t_final, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
+            node.output[0], t_in, out_nhwc, (1, in_c, out_h, out_w), logical_shape_hint=out_log_hint,
+        )
+        t_op_out, post_lut = ctx.split_rescaled_layout_output(t_in, t_final, act_type, clip_fp)
+        lname              = node.name or f"resize_{len(ctx.layers)}"
+        ctx.layers.append(LayerIR(
+            name          = lname,
+            op_type       = OpType.RESIZE_NEAREST,
+            inputs        = [t_in.name],
+            output        = t_op_out.name,
+            in_dtype      = t_in.dtype,
+            out_dtype     = t_op_out.dtype,
+            quant_scheme  = t_op_out.quant_scheme,
+            in_h          = in_h,
+            in_w          = in_w,
+            in_c          = in_c,
+            out_h         = out_h,
+            out_w         = out_w,
+            out_c         = in_c,
+            resize_scales = (sh, sw),
+            in_zp         = int(t_in.zero_point),
+            out_zp        = int(t_op_out.zero_point),
+            in1_scale     = float(t_in.scale.reshape(-1)[0]),
+            out_scale     = float(t_op_out.scale.reshape(-1)[0]),
+        ))
+        ctx.emit_trailing_rescale_lut(lname, t_op_out, post_lut)
+        return
+
+    # Bilinear (`mode="linear"`/`"bilinear"`) or non-integer-scale `nearest` -> `OpType.RESIZE_BILINEAR`.
+    t_out, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
+        node.output[0], t_in, out_nhwc, (1, in_c, out_h, out_w), logical_shape_hint=out_log_hint,
+    )
+    out_sc     = float(t_out.scale.reshape(-1)[0])
+    out_zp     = int(t_out.zero_point)
+    cmin, cmax = _compute_clamp_bounds_for_dtype(t_out.dtype, act_type, out_sc, out_zp, clip_fp)
+    rmode      = (RESIZE_MODE_BILINEAR | coord_mode) if mode_str in ("linear", "bilinear") else coord_mode
+    ctx.layers.append(LayerIR(
+        name         = node.name or f"resize_bilinear_{len(ctx.layers)}",
+        op_type      = OpType.RESIZE_BILINEAR,
+        inputs       = [t_in.name],
+        output       = t_out.name,
+        act_type     = act_type,
+        in_dtype     = t_in.dtype,
+        out_dtype    = t_out.dtype,
+        quant_scheme = t_out.quant_scheme,
+        in_h         = in_h,
+        in_w         = in_w,
+        in_c         = in_c,
+        out_h        = out_h,
+        out_w        = out_w,
+        out_c        = in_c,
+        in_zp        = int(t_in.zero_point),
+        out_zp       = out_zp,
+        clamp_min    = cmin,
+        clamp_max    = cmax,
+        resize_mode  = rmode,
+        in1_scale    = float(t_in.scale.reshape(-1)[0]),
+        out_scale    = out_sc,
+    ))
+
+
+def handle_depth_to_space_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
+    """Lower `DepthToSpace` (`DCR` / `CRD`) and `SpaceToDepth` into `OpType.DEPTH_TO_SPACE`."""
+    op = node.op_type
+    ctx.consumed_nodes.add(id(node))
+    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    in_h, in_w, in_c = t_in.shape_nhwc
+    bs               = int(_get_attr(node, "blocksize", 1))
+    if bs <= 0:
+        raise ValueError(f"{op} '{node.name}' invalid blocksize={bs}.")
+
+    if op == "SpaceToDepth":
+        if (in_h % bs) != 0 or (in_w % bs) != 0:
+            raise ValueError(f"SpaceToDepth '{node.name}' spatial ({in_h}, {in_w}) not divisible by {bs}.")
+        out_h, out_w, out_c = in_h // bs, in_w // bs, in_c * bs * bs
+        d2s_flags = D2S_FLAG_S2D
+    else:
+        if (in_c % (bs * bs)) != 0:
+            raise ValueError(f"DepthToSpace '{node.name}' in_c={in_c} not divisible by {bs*bs}.")
+        out_h, out_w, out_c = in_h * bs, in_w * bs, in_c // (bs * bs)
+        mode_attr = _get_attr(node, "mode", "DCR")
+        if isinstance(mode_attr, bytes):
+            mode_attr = mode_attr.decode("utf-8")
+        d2s_flags = D2S_FLAG_CRD if str(mode_attr).upper() == "CRD" else 0
+
+    out_nhwc  = (out_h, out_w, out_c)
+    orig_nchw = (1, out_c, out_h, out_w) if t_in.orig_nchw_shape is not None else None
     t_final, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
-        node.output[0], t_in, out_nhwc, (1, in_c, out_h, out_w),
+        node.output[0], t_in, out_nhwc, orig_nchw, logical_shape_hint=orig_nchw or (1, out_h, out_w, out_c),
     )
     t_op_out, post_lut = ctx.split_rescaled_layout_output(t_in, t_final, act_type, clip_fp)
-    lname              = node.name or f"resize_{len(ctx.layers)}"
+    lname              = node.name or f"d2s_{len(ctx.layers)}"
     ctx.layers.append(LayerIR(
-        name          = lname,
-        op_type       = OpType.RESIZE_NEAREST,
-        inputs        = [t_in.name],
-        output        = t_op_out.name,
-        in_dtype      = t_in.dtype,
-        out_dtype     = t_op_out.dtype,
-        quant_scheme  = t_op_out.quant_scheme,
-        in_h          = in_h,
-        in_w          = in_w,
-        in_c          = in_c,
-        out_h         = out_h,
-        out_w         = out_w,
-        out_c         = in_c,
-        resize_scales = (sh, sw),
-        in_zp         = int(t_in.zero_point),
-        out_zp        = int(t_op_out.zero_point),
-        in1_scale     = float(t_in.scale.reshape(-1)[0]),
-        out_scale     = float(t_op_out.scale.reshape(-1)[0]),
+        name         = lname,
+        op_type      = OpType.DEPTH_TO_SPACE,
+        inputs       = [t_in.name],
+        output       = t_op_out.name,
+        in_dtype     = t_in.dtype,
+        out_dtype    = t_op_out.dtype,
+        quant_scheme = t_op_out.quant_scheme,
+        in_h         = in_h,
+        in_w         = in_w,
+        in_c         = in_c,
+        out_h        = out_h,
+        out_w        = out_w,
+        out_c        = out_c,
+        group        = bs,
+        aux_offset   = d2s_flags,
+        in_zp        = int(t_in.zero_point),
+        out_zp       = int(t_op_out.zero_point),
+        in1_scale    = float(t_in.scale.reshape(-1)[0]),
+        out_scale    = float(t_op_out.scale.reshape(-1)[0]),
     ))
     ctx.emit_trailing_rescale_lut(lname, t_op_out, post_lut)
+
+
+def handle_expand_or_tile_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
+    """Lower `Expand` / `Tile` into `FLATTEN_RESHAPE` + `CONCAT` replications."""
+    op = node.op_type
+    ctx.consumed_nodes.add(id(node))
+    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    in_h, in_w, in_c = t_in.shape_nhwc
+    is_ncl_3d        = (t_in.orig_nchw_shape is not None and t_in.logical_shape is not None and len(t_in.logical_shape) == 3)
+    in_log           = (
+        (1, in_c, in_w) if is_ncl_3d
+        else (t_in.orig_nchw_shape if t_in.orig_nchw_shape is not None else (t_in.logical_shape or t_in.shape_nhwc))
+    )
+
+    if op == "Expand":
+        if node.input[1] not in ctx.consts:
+            raise ValueError(f"Expand '{node.name}' requires constant shape.")
+        req_sh   = tuple(int(v) for v in ctx.consts[node.input[1]].reshape(-1))
+        out_log  = tuple(int(d) for d in np.broadcast_shapes(in_log, req_sh))
+        pad_len  = len(out_log) - len(in_log)
+        in_pad   = (1,) * pad_len + tuple(int(d) for d in in_log)
+        repeats  = [out_log[i] // in_pad[i] if in_pad[i] == 1 else 1 for i in range(len(out_log))]
+        if any(in_pad[i] != out_log[i] and in_pad[i] != 1 for i in range(len(out_log))):
+            raise ValueError(f"Incompatible Expand shapes {in_log} vs {req_sh} on '{node.name}'.")
+    else:
+        if node.input[1] not in ctx.consts:
+            raise ValueError(f"Tile '{node.name}' requires constant repeats.")
+        repeats  = [int(v) for v in ctx.consts[node.input[1]].reshape(-1)]
+        if len(repeats) != len(in_log):
+            raise ValueError(f"Tile '{node.name}' repeats len={len(repeats)} != rank={len(in_log)}.")
+        out_log  = tuple(int(in_log[i]) * repeats[i] for i in range(len(in_log)))
+
+    if t_in.orig_nchw_shape is not None and not is_ncl_3d:
+        if len(out_log) != 4 or out_log[0] != 1:
+            raise ValueError(f"{op} '{node.name}' NCHW output shape {out_log} unsupported.")
+        out_nhwc  = (int(out_log[2]), int(out_log[3]), int(out_log[1]))
+        orig_nchw = (1, out_nhwc[2], out_nhwc[0], out_nhwc[1])
+        ax_map    = {1: 2, 2: 0, 3: 1}
+        rep_pairs = [(ax_map[i], repeats[i]) for i in (1, 2, 3) if repeats[i] > 1]
+    elif is_ncl_3d:
+        if len(out_log) != 3 or out_log[0] != 1:
+            raise ValueError(f"{op} '{node.name}' NCL output shape {out_log} unsupported.")
+        out_nhwc  = (1, int(out_log[2]), int(out_log[1]))
+        orig_nchw = (1, out_nhwc[2], 1, out_nhwc[1])
+        ax_map    = {1: 2, 2: 1}
+        rep_pairs = [(ax_map[i], repeats[i]) for i in (1, 2) if repeats[i] > 1]
+    else:
+        out_nhwc  = _seq_logical_to_nhwc(out_log)
+        orig_nchw = None
+        rk        = len(out_log)
+        if rk == 1:
+            rep_pairs = [(2, repeats[0])] if repeats[0] > 1 else []
+        elif rk == 2:
+            if out_log[0] == 1:
+                rep_pairs = [(2, repeats[1])] if repeats[1] > 1 else []
+            else:
+                rep_pairs = [(ax, repeats[i]) for i, ax in ((0, 1), (1, 2)) if repeats[i] > 1]
+        elif rk == 3:
+            rep_pairs = [(i, repeats[i]) for i in (0, 1, 2) if repeats[i] > 1]
+        elif rk == 4 and out_log[0] == 1:
+            rep_pairs = [(i - 1, repeats[i]) for i in (1, 2, 3) if repeats[i] > 1]
+        else:
+            raise ValueError(f"Unsupported {op} rank={rk} shape={out_log} on '{node.name}'.")
+
+    t_final, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
+        node.output[0], t_in, out_nhwc, orig_nchw, logical_shape_hint=out_log,
+    )
+    t_op_out, post_lut = ctx.split_rescaled_layout_output(t_in, t_final, act_type, clip_fp)
+
+    if not rep_pairs:
+        lname = node.name or f"{op.lower()}_alias_{len(ctx.layers)}"
+        ctx.layers.append(LayerIR(
+            name=lname, op_type=OpType.FLATTEN_RESHAPE, inputs=[t_in.name], output=t_op_out.name,
+            in_dtype=t_in.dtype, out_dtype=t_op_out.dtype, quant_scheme=t_op_out.quant_scheme,
+            in_h=in_h, in_w=in_w, in_c=in_c, out_h=out_nhwc[0], out_w=out_nhwc[1], out_c=out_nhwc[2],
+            in_zp=int(t_in.zero_point), out_zp=int(t_op_out.zero_point),
+            in1_scale=float(t_in.scale.reshape(-1)[0]), out_scale=float(t_op_out.scale.reshape(-1)[0]),
+        ))
+        ctx.emit_trailing_rescale_lut(lname, t_op_out, post_lut)
+        return
+
+    t_cur = t_in
+    cur_dims = list(t_cur.shape_nhwc)
+    for step_idx, (nhwc_ax, rep) in enumerate(rep_pairs):
+        is_last = (step_idx == len(rep_pairs) - 1)
+        next_dims = list(cur_dims)
+        next_dims[nhwc_ax] *= rep
+        if is_last:
+            step_out_name = t_op_out.name
+        else:
+            step_out_name = f"{t_op_out.name}__{op.lower()}_{step_idx}_{len(ctx.tensors)}"
+            ctx.tensors[step_out_name] = TensorIR(
+                name=step_out_name, shape_nhwc=(next_dims[0], next_dims[1], next_dims[2]),
+                dtype=t_cur.dtype, quant_scheme=t_cur.quant_scheme, scale=t_cur.scale.copy(),
+                zero_point=int(t_cur.zero_point),
+            )
+        ch_step = cur_dims[nhwc_ax]
+        for b_i in range(rep):
+            ctx.layers.append(LayerIR(
+                name         = f"{node.name or op.lower()}_s{step_idx}_b{b_i}",
+                op_type      = OpType.CONCAT,
+                inputs       = [t_cur.name],
+                output       = step_out_name,
+                in_dtype     = t_cur.dtype,
+                out_dtype    = t_cur.dtype,
+                quant_scheme = t_cur.quant_scheme,
+                in_h         = cur_dims[0],
+                in_w         = cur_dims[1],
+                in_c         = cur_dims[2],
+                out_h        = next_dims[0],
+                out_w        = next_dims[1],
+                out_c        = next_dims[2],
+                in_zp        = int(t_cur.zero_point),
+                out_zp       = int(t_cur.zero_point),
+                concat_axis  = nhwc_ax,
+                aux_offset   = b_i * ch_step,
+                in1_scale    = float(t_cur.scale.reshape(-1)[0]),
+                out_scale    = float(t_cur.scale.reshape(-1)[0]),
+            ))
+        if not is_last:
+            t_cur    = ctx.tensors[step_out_name]
+            cur_dims = next_dims
+
+    ctx.emit_trailing_rescale_lut(node.name or op.lower(), t_op_out, post_lut)

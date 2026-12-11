@@ -90,6 +90,8 @@ typedef struct {
     size_t             arena_bytes;
     litenpu_bm_block_t blocks[LITENPU_BM_MAX_ALLOC_BLOCKS];
     uint32_t           num_blocks;
+    uint32_t           timer_last32;
+    uint64_t           timer_acc_cyc;
     uint64_t           sw_tick;
 } litenpu_bm_ctx_t;
 
@@ -165,6 +167,8 @@ static int bm_open(const char *uri, const void *backend_cfg, void **bctx_out)
     }
 
     ctx->in_use          = 1u;
+    ctx->timer_last32    = 0u;
+    ctx->timer_acc_cyc   = 0ULL;
     ctx->sw_tick         = 0ULL;
     ctx->clock_hz        = (uint32_t)CONFIG_CLOCK_FREQUENCY;
     ctx->dma_phys_offset = bm_default_dma_offset();
@@ -436,7 +440,7 @@ static int bm_mem_sync64(
     return LITENPU_OK;
 }
 
-#if defined(__riscv)
+#if defined(__riscv) || (defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE))
 static uint64_t bm_udivmod64_32(uint64_t num, uint32_t den, uint32_t *rem_out)
 {
     if ((num >> 32) == 0ULL) {
@@ -468,7 +472,35 @@ static uint64_t bm_now_us(void *bctx)
 {
     litenpu_bm_ctx_t *ctx = (litenpu_bm_ctx_t *)bctx;
     uint32_t hz = (ctx != NULL && ctx->clock_hz != 0u) ? ctx->clock_hz : (uint32_t)CONFIG_CLOCK_FREQUENCY;
-#if defined(__riscv)
+#if defined(LITENPU_HAS_GENERATED_CSR) && defined(CSR_TIMER0_BASE)
+    uint32_t cur32;
+    uint32_t delta32;
+    uint32_t rem = 0u;
+    uint64_t cyc;
+    uint64_t sec;
+
+    if (timer0_en_read() == 0u || timer0_reload_read() != 0xFFFFFFFFu) {
+        timer0_en_write(0u);
+        timer0_reload_write(0xFFFFFFFFu);
+        timer0_load_write(0xFFFFFFFFu);
+        timer0_en_write(1u);
+        if (ctx != NULL) {
+            ctx->timer_last32 = 0u;
+        }
+    }
+    timer0_update_value_write(1u);
+    cur32 = 0xFFFFFFFFu - timer0_value_read();
+    if (ctx != NULL) {
+        delta32             = (uint32_t)(cur32 - ctx->timer_last32);
+        ctx->timer_last32   = cur32;
+        ctx->timer_acc_cyc += (uint64_t)delta32;
+        cyc                 = ctx->timer_acc_cyc;
+    } else {
+        cyc = (uint64_t)cur32;
+    }
+    sec = bm_udivmod64_32(cyc, hz, &rem);
+    return sec * 1000000ULL + bm_udivmod64_32((uint64_t)rem * 1000000ULL, hz, NULL);
+#elif defined(__riscv)
     uint32_t hi0, lo, hi1, rem = 0u;
     uint64_t cyc, sec;
     do {

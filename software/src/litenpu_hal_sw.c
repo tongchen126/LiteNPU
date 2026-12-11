@@ -40,7 +40,8 @@ static const void              *g_sw_epi_addr[LITENPU_MAX_ENGINES];
 static uint8_t                  g_sw_epi_bmm_sc[LITENPU_MAX_ENGINES];
 static uint8_t                  g_sw_epi_pw_mode[LITENPU_MAX_ENGINES];
 static uint8_t                  g_sw_epi_valid[LITENPU_MAX_ENGINES];
-static uint8_t                  g_sw_norm_row[LITENPU_MAX_ENGINES][2048];
+static uint8_t                  g_sw_norm_row[LITENPU_MAX_ENGINES][4096];
+static uint8_t                  g_sw_win_hi4[LITENPU_MAX_ENGINES];
 
 /* Deterministic Q16 exp(-i / 32.0) LUT for i = 1..377 (matches litenpu.common.SOFTMAX_EXP_LUT_Q16) */
 static const uint16_t k_sw_softmax_exp_lut_tail[377] = {
@@ -498,10 +499,13 @@ int litenpu_hal_run_tile(
 
         uint32_t sp_in_h = (desc->spatial_cfg >> 16) & 0xFFFFu;
         uint32_t sp_in_w = desc->spatial_cfg & 0xFFFFu;
-        uint32_t sp_kh   = (desc->window_cfg >> 28) & 0x0Fu;
-        uint32_t sp_kw   = (desc->window_cfg >> 24) & 0x0Fu;
-        uint32_t sp_sh   = ((desc->window_cfg >> 20) & 0x0Fu) ? ((desc->window_cfg >> 20) & 0x0Fu) : 1u;
-        uint32_t sp_sw   = ((desc->window_cfg >> 16) & 0x0Fu) ? ((desc->window_cfg >> 16) & 0x0Fu) : 1u;
+        uint32_t win_hi4 = (uint32_t)(((desc->win_hi4 != 0u) ? desc->win_hi4 : g_sw_win_hi4[engine_id]) & 0x0Fu);
+        uint32_t sp_kh   = ((desc->window_cfg >> 28) & 0x0Fu) | (((win_hi4 >> 3) & 1u) << 4);
+        uint32_t sp_kw   = ((desc->window_cfg >> 24) & 0x0Fu) | (((win_hi4 >> 2) & 1u) << 4);
+        uint32_t sh_5    = ((desc->window_cfg >> 20) & 0x0Fu) | (((win_hi4 >> 1) & 1u) << 4);
+        uint32_t sw_5    = ((desc->window_cfg >> 16) & 0x0Fu) | ((win_hi4 & 1u) << 4);
+        uint32_t sp_sh   = (sh_5 != 0u) ? sh_5 : 1u;
+        uint32_t sp_sw   = (sw_5 != 0u) ? sw_5 : 1u;
         uint32_t sp_dh   = ((desc->window_cfg >> 12) & 0x0Fu) ? ((desc->window_cfg >> 12) & 0x0Fu) : 1u;
         uint32_t sp_dw   = ((desc->window_cfg >>  8) & 0x0Fu) ? ((desc->window_cfg >>  8) & 0x0Fu) : 1u;
         uint32_t sp_aux  = desc->window_cfg & 0xFFu;
@@ -786,10 +790,15 @@ int litenpu_hal_run_tile(
         int      excl_p = ((aux & LITENPU_SPATIAL_AUX_EXCLUDE_PAD) != 0u) ? 1 : 0;
         int      bypass = ((aux & LITENPU_SPATIAL_AUX_POOL_BYPASS) != 0u) ? 1 : 0;
 
-        uint32_t kh = is_glb ? in_h : ((desc->window_cfg >> 28) & 0x0Fu);
-        uint32_t kw = is_glb ? in_w : ((desc->window_cfg >> 24) & 0x0Fu);
-        uint32_t sh = is_glb ? 1u : (((desc->window_cfg >> 20) & 0x0Fu) ? ((desc->window_cfg >> 20) & 0x0Fu) : 1u);
-        uint32_t sw = is_glb ? 1u : (((desc->window_cfg >> 16) & 0x0Fu) ? ((desc->window_cfg >> 16) & 0x0Fu) : 1u);
+        uint32_t win_hi4 = (uint32_t)(((desc->win_hi4 != 0u) ? desc->win_hi4 : g_sw_win_hi4[engine_id]) & 0x0Fu);
+        uint32_t kh_5    = ((desc->window_cfg >> 28) & 0x0Fu) | (((win_hi4 >> 3) & 1u) << 4);
+        uint32_t kw_5    = ((desc->window_cfg >> 24) & 0x0Fu) | (((win_hi4 >> 2) & 1u) << 4);
+        uint32_t sh_5    = ((desc->window_cfg >> 20) & 0x0Fu) | (((win_hi4 >> 1) & 1u) << 4);
+        uint32_t sw_5    = ((desc->window_cfg >> 16) & 0x0Fu) | ((win_hi4 & 1u) << 4);
+        uint32_t kh = is_glb ? in_h : kh_5;
+        uint32_t kw = is_glb ? in_w : kw_5;
+        uint32_t sh = is_glb ? 1u : ((sh_5 != 0u) ? sh_5 : 1u);
+        uint32_t sw = is_glb ? 1u : ((sw_5 != 0u) ? sw_5 : 1u);
         uint32_t dh = is_glb ? 1u : (((desc->window_cfg >> 12) & 0x0Fu) ? ((desc->window_cfg >> 12) & 0x0Fu) : 1u);
         uint32_t dw = is_glb ? 1u : (((desc->window_cfg >>  8) & 0x0Fu) ? ((desc->window_cfg >>  8) & 0x0Fu) : 1u);
         int32_t  pad_t = is_glb ? 0 : (int32_t)((desc->pad_zp_cfg >> 24) & 0xFFu);
@@ -1159,8 +1168,9 @@ int litenpu_hal_run_tile(
             uint32_t rsz_w  = desc->spatial_cfg & 0xFFFFu;
             uint32_t rsz_sh = (desc->window_cfg >> 20) & 0x0Fu;
             uint32_t rsz_sw = (desc->window_cfg >> 16) & 0x0Fu;
+            uint32_t max_px = ((tm * tk) > 1024u) ? (tm * tk) : 1024u;
             if (rsz_h == 0u || rsz_w == 0u || rsz_sh == 0u || rsz_sw == 0u ||
-                desc->k_len > (tm * tk)) {
+                desc->k_len > max_px) {
                 return LITENPU_ERR_HAL_CFG;
             }
             uint32_t pix_bytes = desc->k_len;
@@ -1455,7 +1465,7 @@ int litenpu_hal_run_tile(
             return LITENPU_ERR_HAL_CFG;
         }
         uint32_t row_bytes = desc->k_len;
-        if (row_bytes == 0u || row_bytes > 2048u || (row_bytes % dma_bytes) != 0u) {
+        if (row_bytes == 0u || row_bytes > 4096u || (row_bytes % dma_bytes) != 0u) {
             return LITENPU_ERR_HAL_CFG;
         }
         uint32_t sp_hi       = (desc->spatial_cfg >> 16) & 0xFFFFu;
@@ -1938,7 +1948,8 @@ int litenpu_hal_pack_hw_desc(
         ((desc->reuse_epi       != 0u) ? LITENPU_QUANT_REUSE_EPI       : 0u) |
         ((desc->sp_cache_reset  != 0u) ? LITENPU_QUANT_SP_CACHE_RESET  : 0u) |
         ((desc->tile_blocked_in != 0u) ? LITENPU_QUANT_TILE_BLOCKED_IN : 0u) |
-        ((reuse_lut             != 0u) ? LITENPU_QUANT_REUSE_LUT       : 0u);
+        ((reuse_lut             != 0u) ? LITENPU_QUANT_REUSE_LUT       : 0u) |
+        (((uint32_t)(desc->win_hi4 & 0x0Fu)) << 28);
     hw_desc_out->in2_base       = in2_dma;
     hw_desc_out->in2_stride     = in2_stride_csr;
     hw_desc_out->spatial_cfg    = desc->spatial_cfg;
@@ -2141,7 +2152,13 @@ static int sw_exec_one_ring_desc(
             }
             return urc;
         }
+        if (engine_id < LITENPU_MAX_ENGINES) {
+            g_sw_win_hi4[engine_id] = (uint8_t)((hwd->quant_cfg >> 28) & 0x0Fu);
+        }
         int rc = litenpu_hal_run_tile(engine_id, &td, cyc_out, stl_out);
+        if (engine_id < LITENPU_MAX_ENGINES) {
+            g_sw_win_hi4[engine_id] = 0u;
+        }
         if (rc != LITENPU_OK) {
             if (engine_id < LITENPU_MAX_ENGINES) {
                 g_sw_irq_status[engine_id] |= LITENPU_IRQ_ERR_HALT;
@@ -2172,6 +2189,7 @@ int litenpu_hal_cmdq_reset(uint8_t engine_id)
     g_sw_completed_seq[engine_id] = 0u;
     g_sw_ring_err_idx[engine_id]  = 0u;
     g_sw_ring_last_rc[engine_id]  = LITENPU_OK;
+    g_sw_win_hi4[engine_id]       = 0u;
     sw_invalidate_engine_caches(engine_id);
     litenpu_hal_clear_irq_status(engine_id, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
     return LITENPU_OK;

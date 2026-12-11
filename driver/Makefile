@@ -1,0 +1,100 @@
+#
+# This file is part of LiteNPU.
+#
+# Copyright (c) 2026 LiteNPU Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Unified host / RISC-V Linux driver, ExecuTorch backend, and ONNX Runtime plugin Makefile.
+# Uses `${CC:-gcc}`, `${CXX:-g++}`, `${AR:-ar}`, and `${LITENPU_BUILD_DIR:-build}` with zero
+# hardcoded absolute paths.
+#
+
+HERE      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+REPO_ROOT := $(abspath $(HERE)/..)
+
+ifeq ($(origin CC),default)
+  CC := gcc
+endif
+ifeq ($(origin CXX),default)
+  CXX := g++
+endif
+ifeq ($(origin AR),default)
+  AR := ar
+endif
+
+LITENPU_BUILD_DIR ?= build
+ifeq ($(filter /%,$(LITENPU_BUILD_DIR)),)
+  OUT_DIR ?= $(REPO_ROOT)/$(LITENPU_BUILD_DIR)/driver
+else
+  OUT_DIR ?= $(LITENPU_BUILD_DIR)/driver
+endif
+OBJ_DIR := $(OUT_DIR)/obj
+
+COMMON_SRCS := $(sort $(wildcard $(HERE)/common/*.c))
+BACKEND_SRCS := \
+	$(HERE)/backends/linux_platform.c \
+	$(HERE)/backends/linux_file_io.c \
+	$(HERE)/backends/backend_linux_uio.c \
+	$(HERE)/backends/backend_pcie.c \
+	$(HERE)/backends/backend_mock.c \
+	$(HERE)/backends/mock_tile_exec.c
+
+COMMON_OBJS  := $(patsubst $(HERE)/common/%.c,$(OBJ_DIR)/common_%.o,$(COMMON_SRCS))
+BACKEND_OBJS := $(patsubst $(HERE)/backends/%.c,$(OBJ_DIR)/backend_%.o,$(BACKEND_SRCS))
+LIB_OBJS     := $(COMMON_OBJS) $(BACKEND_OBJS)
+
+COMMON_CFLAGS  := -std=c99 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/common $(EXTRA_CFLAGS)
+BACKEND_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/common -I$(HERE)/backends $(EXTRA_CFLAGS)
+ADAPTER_CXXFLAGS := -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(REPO_ROOT)/adapters/executorch $(EXTRA_CXXFLAGS)
+LDFLAGS_SHARED := -shared -fPIC -pthread -lm $(EXTRA_LDFLAGS)
+
+LIB_STATIC := $(OUT_DIR)/liblitenpu.a
+LIB_SHARED := $(OUT_DIR)/liblitenpu.so
+
+ORT_PLUGIN_SRC := $(REPO_ROOT)/adapters/onnxruntime/litenpu_ort_custom_op.c
+ORT_PLUGIN_OBJ := $(OBJ_DIR)/adapter_litenpu_ort_custom_op.o
+ORT_PLUGIN_SO  := $(OUT_DIR)/liblitenpu_ort.so
+
+ET_BACKEND_SRC := $(REPO_ROOT)/adapters/executorch/litenpu_et_backend.cpp
+ET_BACKEND_OBJ := $(OBJ_DIR)/adapter_litenpu_et_backend.o
+ET_BACKEND_LIB := $(OUT_DIR)/liblitenpu_et.a
+
+.PHONY: all ort_plugin et_backend adapters clean
+
+all: $(LIB_STATIC) $(LIB_SHARED)
+
+ort_plugin: $(ORT_PLUGIN_SO)
+
+et_backend: $(ET_BACKEND_LIB)
+
+adapters: ort_plugin et_backend
+
+$(OBJ_DIR) $(OUT_DIR):
+	@mkdir -p $@
+
+$(OBJ_DIR)/common_%.o: $(HERE)/common/%.c | $(OBJ_DIR)
+	$(CC) $(COMMON_CFLAGS) -c $< -o $@
+
+$(OBJ_DIR)/backend_%.o: $(HERE)/backends/%.c | $(OBJ_DIR)
+	$(CC) $(BACKEND_CFLAGS) -c $< -o $@
+
+$(LIB_STATIC): $(LIB_OBJS) | $(OUT_DIR)
+	$(AR) rcs $@ $(LIB_OBJS)
+
+$(LIB_SHARED): $(LIB_OBJS) | $(OUT_DIR)
+	$(CC) -shared -Wl,-soname,liblitenpu.so -o $@ $(LIB_OBJS) -pthread -lm $(EXTRA_LDFLAGS)
+
+$(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) | $(OBJ_DIR)
+	$(CC) $(BACKEND_CFLAGS) -I$(REPO_ROOT)/adapters/onnxruntime -c $< -o $@
+
+$(ORT_PLUGIN_SO): $(ORT_PLUGIN_OBJ) $(LIB_SHARED) | $(OUT_DIR)
+	$(CC) $(LDFLAGS_SHARED) -Wl,-rpath,'$$ORIGIN' -o $@ $(ORT_PLUGIN_OBJ) -L$(OUT_DIR) -llitenpu
+
+$(ET_BACKEND_OBJ): $(ET_BACKEND_SRC) | $(OBJ_DIR)
+	$(CXX) $(ADAPTER_CXXFLAGS) -c $< -o $@
+
+$(ET_BACKEND_LIB): $(ET_BACKEND_OBJ) | $(OUT_DIR)
+	$(AR) rcs $@ $(ET_BACKEND_OBJ)
+
+clean:
+	$(RM) -rf $(OBJ_DIR) $(LIB_STATIC) $(LIB_SHARED) $(ORT_PLUGIN_SO) $(ET_BACKEND_LIB)

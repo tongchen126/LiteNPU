@@ -1,0 +1,321 @@
+#
+# This file is part of LiteNPU.
+#
+# Copyright (c) 2026 LiteNPU Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""ONNX Runtime Execution-Provider / CustomOp graph partitioner for LiteNPU."""
+
+from copy import deepcopy
+
+import onnx
+from onnx import helper
+
+from litenpu.common import HardwareConfig, LayerFlags, OpType
+from litenpu.compiler.packer import compile_onnx_to_package
+from adapters.executorch.aot_partitioner import can_partition_onnx_node
+
+LITENPU_CUSTOM_OP_DOMAIN = "com.litenpu"
+LITENPU_CUSTOM_OP_NAME   = "LiteNPUSubgraph"
+
+_TRIVIAL_GLUE_OPS = frozenset({
+    "Identity",
+    "Dropout",
+    "Cast",
+    "Flatten",
+    "Reshape",
+    "Squeeze",
+    "Unsqueeze",
+    "QuantizeLinear",
+    "DequantizeLinear",
+})
+
+_BOUNDARY_PASS_OPS = frozenset({
+    int(OpType.NOP),
+    int(OpType.FLATTEN_RESHAPE),
+    int(OpType.QUANTIZE_INPUT),
+    int(OpType.DEQUANTIZE_OUTPUT),
+})
+
+
+def _clone_value_info_map(model: onnx.ModelProto) -> dict[str, onnx.ValueInfoProto]:
+    vi_map: dict[str, onnx.ValueInfoProto] = {}
+    for vi in list(model.graph.input) + list(model.graph.value_info) + list(model.graph.output):
+        if vi.name and vi.name not in vi_map:
+            vi_map[vi.name] = deepcopy(vi)
+    return vi_map
+
+
+def _build_subgraph_model(
+    base_model: onnx.ModelProto,
+    node_indices: list[int],
+    vi_map: dict[str, onnx.ValueInfoProto],
+    init_map: dict[str, onnx.TensorProto],
+    producer_of: dict[str, int],
+    consumers_of: dict[str, list[int]],
+    graph_outputs: set[str],
+    subgraph_name: str,
+) -> tuple[onnx.ModelProto, list[str], list[str]] | None:
+    """Extract a standalone `onnx.ModelProto` for `node_indices` with resolved IO & initializers."""
+    nodes = [deepcopy(base_model.graph.node[i]) for i in node_indices]
+    idx_set = set(node_indices)
+
+    # Pull in constant-only DequantizeLinear nodes feeding this cluster if needed.
+    extra_const_nodes: list[onnx.NodeProto] = []
+    extra_seen: set[int] = set()
+    for n in nodes:
+        for inp in n.input:
+            if not inp or inp in idx_set:
+                continue
+            p_idx = producer_of.get(inp)
+            if p_idx is None or p_idx in idx_set or p_idx in extra_seen:
+                continue
+            p_node = base_model.graph.node[p_idx]
+            if p_node.op_type == "DequantizeLinear" and all(
+                (not x) or (x in init_map) for x in p_node.input
+            ):
+                extra_seen.add(p_idx)
+                extra_const_nodes.append(deepcopy(p_node))
+
+    all_nodes = extra_const_nodes + nodes
+    produced_inside: set[str] = set()
+    for n in all_nodes:
+        for out in n.output:
+            if out:
+                produced_inside.add(out)
+
+    sub_input_names: list[str] = []
+    sub_input_seen: set[str] = set()
+    sub_init_names: list[str] = []
+    sub_init_seen: set[str] = set()
+
+    for n in all_nodes:
+        for inp in n.input:
+            if not inp or inp in produced_inside:
+                continue
+            if inp in init_map:
+                if inp not in sub_init_seen:
+                    sub_init_seen.add(inp)
+                    sub_init_names.append(inp)
+            elif inp not in sub_input_seen:
+                sub_input_seen.add(inp)
+                sub_input_names.append(inp)
+
+    sub_output_names: list[str] = []
+    sub_output_seen: set[str] = set()
+    for n in nodes:
+        for out in n.output:
+            if not out or out in sub_output_seen:
+                continue
+            is_ext_consumed = any(c not in idx_set for c in consumers_of.get(out, ()))
+            if out in graph_outputs or is_ext_consumed:
+                sub_output_seen.add(out)
+                sub_output_names.append(out)
+
+    if not sub_input_names or not sub_output_names:
+        return None
+
+    sub_inputs: list[onnx.ValueInfoProto] = []
+    for name in sub_input_names:
+        vi = vi_map.get(name)
+        if vi is None:
+            return None
+        sub_inputs.append(deepcopy(vi))
+
+    sub_outputs: list[onnx.ValueInfoProto] = []
+    for name in sub_output_names:
+        vi = vi_map.get(name)
+        if vi is None:
+            return None
+        sub_outputs.append(deepcopy(vi))
+
+    sub_inits = [deepcopy(init_map[name]) for name in sub_init_names]
+    sub_graph = helper.make_graph(
+        nodes=all_nodes,
+        name=subgraph_name,
+        inputs=sub_inputs,
+        outputs=sub_outputs,
+        initializer=sub_inits,
+    )
+    sub_model = helper.make_model(
+        sub_graph,
+        opset_imports=[deepcopy(op) for op in base_model.opset_import],
+    )
+    sub_model.ir_version = base_model.ir_version
+    return sub_model, sub_input_names, sub_output_names
+
+
+def _find_convex_clusters(
+    graph: onnx.GraphProto,
+    eligible: list[bool],
+) -> list[list[int]]:
+    """Group contiguous topological eligible nodes into cycle-free convex clusters."""
+    num_nodes = len(graph.node)
+    producer_of: dict[str, int] = {}
+    for idx, node in enumerate(graph.node):
+        for out in node.output:
+            if out:
+                producer_of[out] = idx
+
+    clusters: list[list[int]] = []
+    cur_cluster: list[int] = []
+    cur_set: set[int] = set()
+    tainted: set[int] = set()
+
+    def _flush() -> None:
+        nonlocal cur_cluster, cur_set, tainted
+        if cur_cluster:
+            clusters.append(cur_cluster)
+        cur_cluster = []
+        cur_set = set()
+        tainted = set()
+
+    for idx, node in enumerate(graph.node):
+        preds_tainted = any(
+            (producer_of.get(inp) in tainted) for inp in node.input if inp
+        )
+        preds_in_cur = any(
+            (producer_of.get(inp) in cur_set) for inp in node.input if inp
+        )
+        if eligible[idx]:
+            if preds_tainted:
+                # Adding `idx` to `cur_cluster` would create a cycle through an external node.
+                _flush()
+            cur_cluster.append(idx)
+            cur_set.add(idx)
+        else:
+            if preds_in_cur or preds_tainted:
+                tainted.add(idx)
+
+    _flush()
+    return clusters
+
+
+def partition_onnx_for_litenpu(
+    onnx_model: str | onnx.ModelProto,
+    hw_config: HardwareConfig = HardwareConfig(),
+    fallback_policy: str = "disabled",
+    min_nodes: int = 1,
+) -> onnx.ModelProto:
+    """Partition an ONNX model into `com.litenpu::LiteNPUSubgraph` CustomOp nodes + CPU EP nodes."""
+    orig = onnx.load(onnx_model) if isinstance(onnx_model, str) else deepcopy(onnx_model)
+    try:
+        model = onnx.shape_inference.infer_shapes(orig)
+    except Exception:
+        model = orig
+
+    graph = model.graph
+    num_nodes = len(graph.node)
+    if num_nodes == 0:
+        return model
+
+    vi_map = _clone_value_info_map(model)
+    init_map = {init.name: init for init in graph.initializer}
+    graph_outputs = {out.name for out in graph.output if out.name}
+
+    producer_of: dict[str, int] = {}
+    consumers_of: dict[str, list[int]] = {}
+    for idx, node in enumerate(graph.node):
+        for out in node.output:
+            if out:
+                producer_of[out] = idx
+        for inp in node.input:
+            if inp:
+                consumers_of.setdefault(inp, []).append(idx)
+
+    eligible = [
+        can_partition_onnx_node(node, hw_config=hw_config, fallback_policy=fallback_policy)
+        for node in graph.node
+    ]
+
+    clusters = _find_convex_clusters(graph, eligible)
+    replacements: dict[int, onnx.NodeProto] = {}
+    replaced_indices: set[int] = set()
+    sub_count = 0
+
+    for cluster in clusters:
+        has_compute = any(
+            graph.node[i].op_type not in _TRIVIAL_GLUE_OPS for i in cluster
+        )
+        if not has_compute or len(cluster) < int(min_nodes):
+            continue
+
+        extracted = _build_subgraph_model(
+            base_model=model,
+            node_indices=cluster,
+            vi_map=vi_map,
+            init_map=init_map,
+            producer_of=producer_of,
+            consumers_of=consumers_of,
+            graph_outputs=graph_outputs,
+            subgraph_name=f"litenpu_subgraph_{sub_count}",
+        )
+        if extracted is None:
+            continue
+
+        sub_model, sub_ins, sub_outs = extracted
+        try:
+            compiled = compile_onnx_to_package(sub_model, hw_config=hw_config)
+        except Exception:
+            continue
+
+        if str(fallback_policy).strip().lower() == "disabled":
+            has_cpu_layer = any(
+                not (d.flags & int(LayerFlags.HW_ACCELERATED))
+                and int(d.op_type) not in _BOUNDARY_PASS_OPS
+                for d in compiled.lowered.layer_descs
+            )
+            if has_cpu_layer:
+                continue
+
+        custom_node = helper.make_node(
+            LITENPU_CUSTOM_OP_NAME,
+            inputs=sub_ins,
+            outputs=sub_outs,
+            name=f"LiteNPUSubgraph_{sub_count}",
+            domain=LITENPU_CUSTOM_OP_DOMAIN,
+            litenpu_pkg_blob=compiled.pkg_bytes,
+            required_features=int(compiled.header.required_features),
+            num_layers=int(compiled.header.num_layers),
+            arena_bytes=int(compiled.header.arena_bytes),
+        )
+        replacements[cluster[-1]] = custom_node
+        replaced_indices.update(cluster)
+        sub_count += 1
+
+    if sub_count == 0:
+        return model
+
+    new_nodes: list[onnx.NodeProto] = []
+    for idx, node in enumerate(graph.node):
+        if idx in replaced_indices:
+            if idx in replacements:
+                new_nodes.append(replacements[idx])
+        else:
+            new_nodes.append(deepcopy(node))
+
+    # Keep only initializers still referenced by remaining CPU/CustomOp nodes or graph outputs.
+    used_names: set[str] = set(graph_outputs)
+    for node in new_nodes:
+        for inp in node.input:
+            if inp:
+                used_names.add(inp)
+    kept_inits = [
+        deepcopy(init) for init in graph.initializer if init.name in used_names
+    ]
+
+    new_graph = helper.make_graph(
+        nodes=new_nodes,
+        name=graph.name or "litenpu_partitioned",
+        inputs=[deepcopy(i) for i in graph.input],
+        outputs=[deepcopy(o) for o in graph.output],
+        initializer=kept_inits,
+        value_info=[deepcopy(vi) for vi in graph.value_info],
+    )
+    opsets = [deepcopy(op) for op in model.opset_import]
+    if not any(op.domain == LITENPU_CUSTOM_OP_DOMAIN for op in opsets):
+        opsets.append(helper.make_opsetid(LITENPU_CUSTOM_OP_DOMAIN, 1))
+
+    out_model = helper.make_model(new_graph, opset_imports=opsets)
+    out_model.ir_version = model.ir_version
+    return out_model

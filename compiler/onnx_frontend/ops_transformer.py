@@ -12,12 +12,18 @@ import numpy as np
 import onnx
 
 from litenpu.common import (
+    REDUCE_MODE_MAX,
+    REDUCE_MODE_MEAN,
+    REDUCE_MODE_MIN,
+    REDUCE_MODE_SUM,
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
+    ActType,
     DType,
     OpType,
     QuantScheme,
     compute_norm_epilogue_params,
+    quantize_multiplier,
 )
 from litenpu.compiler.ir import LayerIR, TensorIR
 from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
@@ -417,52 +423,214 @@ def handle_norm_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     )
 
 
-def handle_reduce_mean_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
-    """Lower decomposed LayerNorm anchored at `ReduceMean` or standalone token/spatial `ReduceMean`."""
-    t_in     = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
-    ln_match = try_match_decomposed_layernorm(ctx, node, t_in)
-    if ln_match is not None:
-        eps_val, gamma_arr, beta_arr, tail_out, sub_ids = ln_match
-        ctx.consumed_nodes.update(sub_ids)
-        emit_norm_layer(
-            ctx,
-            lname        = node.name or f"layernorm_{len(ctx.layers)}",
-            is_rms       = False,
-            t_src        = t_in,
-            eps_val      = eps_val,
-            gamma_arr    = gamma_arr,
-            beta_arr     = beta_arr,
-            raw_out_name = tail_out,
+def handle_groupnorm_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
+    """Lower `GroupNormalization` or `InstanceNormalization` into `OpType.GROUPNORM` (100% pure integer)."""
+    op = node.op_type
+    ctx.consumed_nodes.add(id(node))
+    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    in_h, in_w, in_c = t_in.shape_nhwc
+    in_sc            = float(t_in.scale.reshape(-1)[0])
+    in_zp            = int(t_in.zero_point)
+    eps_val          = float(_get_attr(node, "epsilon", 1e-5))
+
+    if op == "InstanceNormalization":
+        num_groups = in_c
+    else:
+        num_groups = int(_get_attr(node, "num_groups", 1))
+        if num_groups <= 0 or (in_c % num_groups) != 0:
+            raise ValueError(f"GroupNormalization '{node.name}' invalid num_groups={num_groups} for C={in_c}.")
+
+    gamma_raw = ctx.eval_const_fp(node.input[1]).astype(np.float64).reshape(-1) if (len(node.input) > 1 and node.input[1]) else None
+    beta_raw  = ctx.eval_const_fp(node.input[2]).astype(np.float64).reshape(-1) if (len(node.input) > 2 and node.input[2]) else None
+
+    if gamma_raw is not None and gamma_raw.size == num_groups and num_groups != in_c:
+        gamma_c = np.repeat(gamma_raw, in_c // num_groups)
+    elif gamma_raw is not None:
+        gamma_c = np.broadcast_to(gamma_raw, (in_c,)).copy()
+    else:
+        gamma_c = np.ones((in_c,), dtype=np.float64)
+
+    if beta_raw is not None and beta_raw.size == num_groups and num_groups != in_c:
+        beta_c = np.repeat(beta_raw, in_c // num_groups)
+    elif beta_raw is not None:
+        beta_c = np.broadcast_to(beta_raw, (in_c,)).copy()
+    else:
+        beta_c = np.zeros((in_c,), dtype=np.float64)
+
+    out_cons = ctx.consumers.get(node.output[0], [])
+    if any(c.op_type in ("QuantizeLinear", "Relu", "Clip", *_NONLINEAR_OPS) for c in out_cons):
+        t_out, act_type, clip_fp, direct_nl = ctx.consume_output_qdq_and_activation(
+            node.output[0],
+            orig_nchw_hint     = t_in.orig_nchw_shape,
+            fallback_nhwc      = t_in.shape_nhwc,
+            logical_shape_hint = t_in.logical_shape,
         )
-        return
+    else:
+        t_out, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
+            node.output[0],
+            t_in,
+            t_in.shape_nhwc,
+            t_in.orig_nchw_shape,
+            logical_shape_hint = t_in.logical_shape,
+        )
+        direct_nl = None
+
+    out_sc     = float(t_out.scale.reshape(-1)[0])
+    out_zp     = int(t_out.zero_point)
+    cmin, cmax = _compute_clamp_bounds_for_dtype(t_out.dtype, act_type, out_sc, out_zp, clip_fp)
+    eps_q16, gamma_q16, beta_q16 = compute_norm_epilogue_params(
+        in_scale     = in_sc,
+        out_scale    = out_sc,
+        eps          = eps_val,
+        gamma        = gamma_c,
+        beta         = beta_c,
+        num_channels = in_c,
+    )
+    ctx.layers.append(LayerIR(
+        name         = node.name or f"groupnorm_{len(ctx.layers)}",
+        op_type      = OpType.GROUPNORM,
+        inputs       = [t_in.name],
+        output       = t_out.name,
+        act_type     = act_type,
+        in_dtype     = t_in.dtype,
+        out_dtype    = t_out.dtype,
+        quant_scheme = t_out.quant_scheme,
+        in_h         = in_h,
+        in_w         = in_w,
+        in_c         = in_c,
+        out_h        = in_h,
+        out_w        = in_w,
+        out_c        = in_c,
+        group        = num_groups,
+        in_zp        = in_zp,
+        out_zp       = out_zp,
+        clamp_min    = cmin,
+        clamp_max    = cmax,
+        in1_scale    = in_sc,
+        out_scale    = out_sc,
+        eps          = float(eps_val),
+        norm_eps     = float(eps_val),
+        norm_gamma   = gamma_c.astype(np.float32),
+        norm_beta    = beta_c.astype(np.float32),
+        eps_q16      = int(eps_q16),
+        gamma_q16    = gamma_q16,
+        beta_q16     = beta_q16,
+    ))
+    ctx.emit_post_direct_lut_if_needed(t_out, direct_nl, t_in.orig_nchw_shape)
+
+
+def handle_reduce_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
+    """Lower `ReduceMean` / `ReduceMax` / `ReduceMin` / `ReduceSum` (LayerNorm, GAP/GMP, or `REDUCE_OP`)."""
+    op   = node.op_type
+    t_in = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    if op == "ReduceMean":
+        ln_match = try_match_decomposed_layernorm(ctx, node, t_in)
+        if ln_match is not None:
+            eps_val, gamma_arr, beta_arr, tail_out, sub_ids = ln_match
+            ctx.consumed_nodes.update(sub_ids)
+            emit_norm_layer(
+                ctx,
+                lname        = node.name or f"layernorm_{len(ctx.layers)}",
+                is_rms       = False,
+                t_src        = t_in,
+                eps_val      = eps_val,
+                gamma_arr    = gamma_arr,
+                beta_arr     = beta_arr,
+                raw_out_name = tail_out,
+            )
+            return
 
     ctx.consumed_nodes.add(id(node))
     in_h, in_w, in_c = t_in.shape_nhwc
     in_sc            = float(t_in.scale.reshape(-1)[0])
     in_zp            = int(t_in.zero_point)
-    in_log           = t_in.logical_shape or (t_in.orig_nchw_shape if t_in.orig_nchw_shape else t_in.shape_nhwc)
+    is_ncl_3d        = (t_in.orig_nchw_shape is not None and t_in.logical_shape is not None and len(t_in.logical_shape) == 3)
+    in_log           = (
+        (1, in_c, in_w) if is_ncl_3d
+        else (t_in.orig_nchw_shape if t_in.orig_nchw_shape is not None else (t_in.logical_shape or t_in.shape_nhwc))
+    )
     rank             = len(in_log)
     keepdims         = int(_get_attr(node, "keepdims", 1))
-    if len(node.input) > 1 and node.input[1] and node.input[1] in ctx.consts:
-        rm_axes = sorted((int(a) + rank if int(a) < 0 else int(a)) for a in ctx.consts[node.input[1]].reshape(-1))
-    else:
-        axes_a  = _get_attr(node, "axes", list(range(rank)))
-        rm_axes = sorted((int(a) + rank if int(a) < 0 else int(a)) for a in axes_a)
+    noop_empty       = int(_get_attr(node, "noop_with_empty_axes", 0))
 
-    if t_in.orig_nchw_shape is not None and rank == 4 and rm_axes == [2, 3]:
-        out_nhwc                                    = (1, 1, in_c)
-        orig_hint: tuple[int, int, int, int] | None = (1, in_c, 1, 1) if keepdims else None
-        out_log: tuple[int, ...]                    = (1, in_c, 1, 1) if keepdims else (1, in_c)
-        kh, kw                                      = in_h, in_w
-    elif t_in.orig_nchw_shape is None and rank == 3 and rm_axes == [1] and in_h == 1:
-        out_nhwc  = (1, 1, in_c)
-        orig_hint = None
-        out_log   = (1, 1, in_c) if keepdims else (1, in_c)
-        kh, kw    = 1, in_w
+    if len(node.input) > 1 and node.input[1] and node.input[1] in ctx.consts:
+        raw_axes = [int(a) for a in ctx.consts[node.input[1]].reshape(-1)]
+        rm_axes  = sorted((a + rank if a < 0 else a) for a in raw_axes)
     else:
-        raise ValueError(
-            f"Unsupported standalone ReduceMean axes={rm_axes} on shape {in_log} (node '{node.name}')."
-        )
+        axes_a = _get_attr(node, "axes", None)
+        if axes_a is None:
+            rm_axes = [] if noop_empty else list(range(rank))
+        else:
+            rm_axes = sorted((int(a) + rank if int(a) < 0 else int(a)) for a in axes_a)
+
+    # Map ONNX axes -> NHWC axis mask (bit 0 = H, bit 1 = W, bit 2 = C).
+    axis_mask = 0
+    if is_ncl_3d:
+        for ax in rm_axes:
+            if ax == 1:
+                axis_mask |= 4
+            elif ax == 2:
+                axis_mask |= 2
+            elif ax == 0 and in_log[0] == 1:
+                pass
+            else:
+                raise ValueError(f"Unsupported 3D NCL {op} axis={ax} on shape {in_log} ('{node.name}').")
+    elif t_in.orig_nchw_shape is not None:
+        for ax in rm_axes:
+            if ax == 1:
+                axis_mask |= 4
+            elif ax == 2:
+                axis_mask |= 1
+            elif ax == 3:
+                axis_mask |= 2
+            elif ax == 0 and in_log[0] == 1:
+                pass
+            else:
+                raise ValueError(f"Unsupported NCHW {op} axis={ax} on shape {in_log} ('{node.name}').")
+    else:
+        for ax in rm_axes:
+            if rank == 1:
+                if ax == 0:
+                    axis_mask |= 4
+            elif rank == 2:
+                if in_log[0] == 1:
+                    if ax == 1:
+                        axis_mask |= 4
+                else:
+                    if ax == 0:
+                        axis_mask |= 2
+                    elif ax == 1:
+                        axis_mask |= 4
+            elif rank == 3:
+                if ax in (0, 1, 2):
+                    axis_mask |= (1 << ax)
+            elif rank == 4 and in_log[0] == 1:
+                if ax in (1, 2, 3):
+                    axis_mask |= (1 << (ax - 1))
+            else:
+                raise ValueError(f"Unsupported {op} rank={rank} axis={ax} on shape {in_log} ('{node.name}').")
+
+    out_h    = 1 if (axis_mask & 1) else in_h
+    out_w    = 1 if (axis_mask & 2) else in_w
+    out_c    = 1 if (axis_mask & 4) else in_c
+    out_nhwc = (out_h, out_w, out_c)
+
+    if is_ncl_3d:
+        orig_hint = (1, out_c, 1, out_w) if keepdims else None
+        out_log   = (1, out_c, out_w) if keepdims else tuple(
+            int(in_log[i]) for i in range(rank) if i not in rm_axes
+        ) or (1,)
+    elif t_in.orig_nchw_shape is not None:
+        orig_hint = (1, out_c, out_h, out_w) if keepdims else None
+        out_log   = (1, out_c, out_h, out_w) if keepdims else tuple(
+            int(in_log[i]) for i in range(rank) if i not in rm_axes
+        ) or (1,)
+    else:
+        orig_hint = None
+        if keepdims:
+            out_log = tuple(1 if i in rm_axes else int(in_log[i]) for i in range(rank))
+        else:
+            out_log = tuple(int(in_log[i]) for i in range(rank) if i not in rm_axes) or (1,)
 
     t_out, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
         node.output[0], t_in, out_nhwc, orig_hint, logical_shape_hint=out_log,
@@ -470,33 +638,121 @@ def handle_reduce_mean_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> N
     out_sc     = float(t_out.scale.reshape(-1)[0])
     out_zp     = int(t_out.zero_point)
     cmin, cmax = _compute_clamp_bounds_for_dtype(t_out.dtype, act_type, out_sc, out_zp, clip_fp)
+
+    # Fast HW path for spatial GAP (`ReduceMean`) and spatial GMP (`ReduceMax`) when reducing H,W (not C).
+    is_spatial_gap_or_gmp = (
+        (axis_mask == 3) or
+        (axis_mask == 2 and in_h == 1 and out_c == in_c)
+    )
+    if op == "ReduceMean" and is_spatial_gap_or_gmp:
+        kh, kw = (in_h, in_w) if axis_mask == 3 else (1, in_w)
+        ctx.layers.append(LayerIR(
+            name              = node.name or f"mean_pool_{len(ctx.layers)}",
+            op_type           = OpType.GLOBAL_AVGPOOL2D,
+            inputs            = [t_in.name],
+            output            = t_out.name,
+            act_type          = act_type,
+            in_dtype          = t_in.dtype,
+            out_dtype         = t_out.dtype,
+            quant_scheme      = t_out.quant_scheme,
+            in_h              = in_h,
+            in_w              = in_w,
+            in_c              = in_c,
+            out_h             = 1,
+            out_w             = 1,
+            out_c             = in_c,
+            kernel_shape      = (kh, kw),
+            strides           = (1, 1),
+            dilations         = (1, 1),
+            pads              = (0, 0, 0, 0),
+            count_include_pad = True,
+            in_zp             = in_zp,
+            out_zp            = out_zp,
+            clamp_min         = cmin,
+            clamp_max         = cmax,
+            in1_scale         = in_sc,
+            out_scale         = out_sc,
+        ))
+        return
+
+    if op == "ReduceMax" and is_spatial_gap_or_gmp and in_h >= 1 and in_w >= 1 and axis_mask == 3:
+        ctx.layers.append(LayerIR(
+            name         = node.name or f"max_pool_{len(ctx.layers)}",
+            op_type      = OpType.GLOBAL_MAXPOOL2D,
+            inputs       = [t_in.name],
+            output       = t_out.name,
+            act_type     = act_type,
+            in_dtype     = t_in.dtype,
+            out_dtype    = t_out.dtype,
+            quant_scheme = t_out.quant_scheme,
+            in_h         = in_h,
+            in_w         = in_w,
+            in_c         = in_c,
+            out_h        = 1,
+            out_w        = 1,
+            out_c        = in_c,
+            kernel_shape = (in_h, in_w),
+            strides      = (1, 1),
+            dilations    = (1, 1),
+            pads         = (0, 0, 0, 0),
+            in_zp        = in_zp,
+            out_zp       = out_zp,
+            clamp_min    = cmin,
+            clamp_max    = cmax,
+            in1_scale    = in_sc,
+            out_scale    = out_sc,
+        ))
+        return
+
+    mode_map = {
+        "ReduceMean": REDUCE_MODE_MEAN,
+        "ReduceMax":  REDUCE_MODE_MAX,
+        "ReduceMin":  REDUCE_MODE_MIN,
+        "ReduceSum":  REDUCE_MODE_SUM,
+    }
+    rmode = mode_map[op]
+    count = (in_h if (axis_mask & 1) else 1) * (in_w if (axis_mask & 2) else 1) * (in_c if (axis_mask & 4) else 1)
+    if rmode == REDUCE_MODE_MEAN:
+        denom    = max(1, count)
+        m_s, r_s = quantize_multiplier(np.array([(in_sc / out_sc) / float(denom)], dtype=np.float64))
+        eff_b    = -denom * in_zp
+    elif rmode == REDUCE_MODE_SUM:
+        m_s, r_s = quantize_multiplier(np.array([in_sc / out_sc], dtype=np.float64))
+        eff_b    = -count * in_zp
+    else:
+        m_s, r_s = quantize_multiplier(np.array([in_sc / out_sc], dtype=np.float64))
+        eff_b    = -in_zp
+
     ctx.layers.append(LayerIR(
-        name              = node.name or f"mean_pool_{len(ctx.layers)}",
-        op_type           = OpType.GLOBAL_AVGPOOL2D,
-        inputs            = [t_in.name],
-        output            = t_out.name,
-        act_type          = act_type,
-        in_dtype          = t_in.dtype,
-        out_dtype         = t_out.dtype,
-        quant_scheme      = t_out.quant_scheme,
-        in_h              = in_h,
-        in_w              = in_w,
-        in_c              = in_c,
-        out_h             = 1,
-        out_w             = 1,
-        out_c             = in_c,
-        kernel_shape      = (kh, kw),
-        strides           = (1, 1),
-        dilations         = (1, 1),
-        pads              = (0, 0, 0, 0),
-        count_include_pad = True,
-        in_zp             = in_zp,
-        out_zp            = out_zp,
-        clamp_min         = cmin,
-        clamp_max         = cmax,
-        in1_scale         = in_sc,
-        out_scale         = out_sc,
+        name               = node.name or f"reduce_{len(ctx.layers)}",
+        op_type            = OpType.REDUCE_OP,
+        inputs             = [t_in.name],
+        output             = t_out.name,
+        act_type           = act_type,
+        in_dtype           = t_in.dtype,
+        out_dtype          = t_out.dtype,
+        quant_scheme       = t_out.quant_scheme,
+        in_h               = in_h,
+        in_w               = in_w,
+        in_c               = in_c,
+        out_h              = out_h,
+        out_w              = out_w,
+        out_c              = out_c,
+        in_zp              = in_zp,
+        out_zp             = out_zp,
+        clamp_min          = cmin,
+        clamp_max          = cmax,
+        effective_bias_i32 = np.array([eff_b], dtype=np.int32),
+        mult_i32           = m_s.astype(np.int32),
+        rshift_u8          = r_s.astype(np.uint8),
+        reduce_mode        = rmode,
+        reduce_axis_mask   = axis_mask,
+        in1_scale          = in_sc,
+        out_scale          = out_sc,
     ))
+
+
+handle_reduce_mean_node = handle_reduce_node
 
 
 def handle_pow_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:

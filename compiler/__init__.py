@@ -10,6 +10,7 @@ from litenpu.compiler.ir import GraphIR, LayerIR, TensorIR, TransposeSubOp
 from litenpu.compiler.frontend_onnx import (
     dequantize_output,
     evaluate_graph_ir,
+    evaluate_graph_ir_multi,
     extract_onnx_graph_ir,
     extract_onnx_qdq_graph,
     quantize_input_nchw_to_nhwc,
@@ -51,6 +52,7 @@ __all__ = [
     "extract_onnx_qdq_graph",
     "extract_onnx_graph_ir",
     "evaluate_graph_ir",
+    "evaluate_graph_ir_multi",
     "ArenaAllocation",
     "LoweredProgram",
     "pack_weights_nhwc_to_tiles",

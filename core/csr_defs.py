@@ -128,6 +128,10 @@ def attach_engine_csrs(module: LiteXModule, cfg: HardwareConfig, cmdq_depth: int
         CSRField("sp_cache_reset",  offset=25, size=1, reset=0,    description="1 to force `Spatial2DUnit` on-chip line-buffer invalidation on tile start."),
         CSRField("tile_blocked_in", offset=26, size=1, reset=0,    description="1 when GEMM/BMM input is tile-blocked `[M/TM, K/TK, TM, TK]` (`+TM*TK` per K-tile)."),
         CSRField("reuse_lut",       offset=27, size=1, reset=0,    description="1 to reuse resident 256B `LutTableBuffer` across tiles (including `SPATIAL2D`)."),
+        CSRField("win_sw_hi",       offset=28, size=1, reset=0,    description="5th bit (`sw[4]`) of `Spatial2DUnit` stride W (`0..31`)."),
+        CSRField("win_sh_hi",       offset=29, size=1, reset=0,    description="5th bit (`sh[4]`) of `Spatial2DUnit` stride H (`0..31`)."),
+        CSRField("win_kw_hi",       offset=30, size=1, reset=0,    description="5th bit (`kw[4]`) of `Spatial2DUnit` kernel W (`0..31`)."),
+        CSRField("win_kh_hi",       offset=31, size=1, reset=0,    description="5th bit (`kh[4]`) of `Spatial2DUnit` kernel H (`0..31`)."),
     ])
 
     # 4. Performance Telemetry CSRs (Read-Only, offsets `0x38..0x3C`).
@@ -261,7 +265,11 @@ def pack_engine_quant_expr(quant_csr: CSRStorage):
         (q.reuse_epi << 24) |
         (q.sp_cache_reset << 25) |
         (q.tile_blocked_in << 26) |
-        (q.reuse_lut << 27)
+        (q.reuse_lut << 27) |
+        (q.win_sw_hi << 28) |
+        (q.win_sh_hi << 29) |
+        (q.win_kw_hi << 30) |
+        (q.win_kh_hi << 31)
     )
 
 

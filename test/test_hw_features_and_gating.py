@@ -19,6 +19,7 @@ from litenpu.common import (
     HWFeature,
     HWOpMode,
     HardwareConfig,
+    LayerFlags,
     PackageHeader,
     get_build_dir,
     is_w4_double_k,
@@ -224,8 +225,9 @@ class TestHWFeaturesAndGating(unittest.TestCase):
         with open(u8_path, "wb") as f:
             f.write(u8_model.SerializeToString())
 
-        with self.assertRaises(ValueError):
-            compile_onnx_to_package(str(u8_path), hw_config=HardwareConfig(features="CORE_BASE"))
+        u8_pkg = compile_onnx_to_package(str(u8_path), hw_config=HardwareConfig(features="CORE_BASE"))
+        self.assertEqual(u8_pkg.header.required_features, HWFeature.CORE_BASE)
+        self.assertTrue(all((d.flags & int(LayerFlags.HW_ACCELERATED)) == 0 for d in u8_pkg.lowered.layer_descs))
 
         w4_model = build_w4a8_comprehensive_onnx(m_rows=4, seed=72)
         w4_pkg   = compile_onnx_to_package(w4_model, hw_config=HardwareConfig(features="FULL"))

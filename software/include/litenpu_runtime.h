@@ -279,6 +279,51 @@ int      litenpu_resize_nearest_ex(
     uint32_t                    dst_c_stride,
     const int8_t               *src,
     int8_t                     *dst);
+int      litenpu_resize_bilinear_nhwc_ex(
+    const litenpu_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const void                 *epi_record);
+int      litenpu_depth_to_space_ex(
+    const litenpu_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst);
+int      litenpu_groupnorm_ex(
+    const litenpu_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    const void                 *gn_params,
+    int8_t                     *dst);
+int      litenpu_reduce_op_ex(
+    const litenpu_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    int8_t                     *dst,
+    const void                 *epi_record);
+int      litenpu_where_select_ex(
+    const litenpu_layer_desc_t *layer,
+    uint32_t                    cond_stride,
+    const int8_t               *cond,
+    const int8_t               *x_ptr,
+    const int8_t               *y_ptr,
+    const uint8_t              *x_lut,
+    const uint8_t              *y_lut,
+    uint32_t                    dst_c_stride,
+    int8_t                     *dst);
+int      litenpu_prelu_ex(
+    const litenpu_layer_desc_t *layer,
+    uint32_t                    src_c_stride,
+    uint32_t                    dst_c_stride,
+    const int8_t               *src,
+    const void                 *slopes_q16,
+    int8_t                     *dst,
+    const void                 *epi_record);
 int      litenpu_gather_ex(
     const litenpu_layer_desc_t *layer,
     uint32_t                    tbl_row_stride,

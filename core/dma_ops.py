@@ -45,7 +45,7 @@ class DMA2DOpEngine(LiteXModule):
         dma_bus_width:   int = 128,
         tile_m:          int = 16,
         tile_k:          int = 16,
-        max_pixel_bytes: int | None = None,
+        max_pixel_bytes: int = 1024,
         phys_addr_width: int = PHYS_ADDR_BITS,
         small_ram_style: str = "auto",
     ):
@@ -57,7 +57,7 @@ class DMA2DOpEngine(LiteXModule):
         dma_bytes = dma_bus_width // 8
         dma_shift = log2_int(dma_bytes)
         if max_pixel_bytes is None:
-            max_pixel_bytes = tile_m * tile_k
+            max_pixel_bytes = max(tile_m * tile_k, 1024)
         if max_pixel_bytes < dma_bytes or (max_pixel_bytes % dma_bytes) != 0:
             raise ValueError(
                 f"max_pixel_bytes ({max_pixel_bytes}) must be a positive multiple of dma_bytes ({dma_bytes})."

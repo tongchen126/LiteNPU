@@ -533,8 +533,8 @@ typedef struct {
     litenpu_ptr_ref_t epilogue;       /* Header record `(eps_q16, ...)` + `1` or `c_valid` `(beta_q16, gamma_q16)` records */
     litenpu_ptr_ref_t output;
     uint32_t          num_rows;
-    uint32_t          c_valid;        /* Active logical channels per row (`<= 2048`) */
-    uint32_t          row_bytes;      /* `0` -> `align_up(c_valid, dma_bytes)` (`<= 2048`) */
+    uint32_t          c_valid;        /* Active logical channels per row (`<= 4096`) */
+    uint32_t          row_bytes;      /* `0` -> `align_up(c_valid, dma_bytes)` (`<= 4096`) */
     uint32_t          in_row_stride;  /* `0` -> `row_bytes` */
     uint32_t          out_row_stride; /* `0` -> `row_bytes` */
     bool              is_rmsnorm;     /* `false` = `LAYERNORM`, `true` = `RMSNORM` */
@@ -656,9 +656,83 @@ typedef struct {
     bool                       broadcast_in2;
     bool                       exclude_pad;
     bool                       causal_mask;
+
+    /* Optional extended fields (`0` / `false` / `NULL` preserve backward-compatible defaults) */
+    uint32_t                   groups;                     /* Grouped `CONV2D`/`CONV_TRANSPOSE2D` (`0` -> `1`) */
+    uint8_t                    transpose_subop;            /* `0` = `MAT2D`, `1` = `SWAP_MID` */
+    uint32_t                   swap_d1;                    /* `SWAP_MID` `[B, D1, D2, C] -> [B, D2, D1, C]` */
+    uint32_t                   swap_d2;
+    litenpu_dtype_t            pre_lut_dtype;              /* `0` -> `out_dtype`; else overrides pre-LUT requant dtype */
+    uint8_t                    pad_mode;                   /* `LITENPU_PAD_MODE_{CONSTANT,EDGE,REFLECT}` */
+    uint8_t                    resize_mode;                /* `RESIZE_BILINEAR` (`RESIZE_MODE_* | RESIZE_COORD_*`) */
+    bool                       resize_requant;             /* `RESIZE_BILINEAR`: apply `epilogue[0]` requantization */
+    uint8_t                    d2s_flags;                  /* `LITENPU_D2S_FLAG_{CRD,S2D}` (`0` = `DCR`) */
+    uint16_t                   blocksize;                  /* `DEPTH_TO_SPACE` / `SPACE_TO_DEPTH` factor */
+    uint16_t                   num_groups;                 /* `GROUPNORM` groups (`0` -> `1`) */
+    const void                *groupnorm_params;           /* `[eps_q16,0,0,0]` + `out_c * (gamma_q16, beta_q16)` (`NULL` -> `weights`) */
+    uint8_t                    reduce_mode;                /* `LITENPU_REDUCE_MODE_{MEAN,MAX,MIN,SUM}` */
+    uint8_t                    reduce_axis_mask;           /* Bitmask: `1=H, 2=W, 4=C` (`NHWC`) */
+    const void                *where_y;                    /* `WHERE_SELECT` Y tensor (`NULL` if scalar) */
+    uint32_t                   where_y_row_stride;         /* `WHERE_SELECT` Y row stride */
+    uint8_t                    where_sflags;               /* `bit0=x_scalar, bit1=y_scalar, bit2=cond_i32` */
+    uint8_t                    where_x_scalar_b;
+    uint8_t                    where_y_scalar_b;
+    uint16_t                   where_bcast_mask;           /* `[1:0]=cond, [3:2]=x, [5:4]=y` (`0=full,1=[1,1,C],2=[H,W,1],3=[1,1,1]`) */
+    const uint8_t             *where_y_lut256;             /* Optional secondary 256B LUT for Y branch (`lut256` = X branch) */
+    const int32_t             *prelu_slopes_q16;           /* `out_c` Q16 negative slopes (`NULL` -> `(const int32_t *)weights`) */
+    bool                       deconv_interleave;          /* `CONV_TRANSPOSE2D` sub-pixel scatter-interleave sub-op */
+    bool                       bmm_zp_bias_already_in_epi; /* `.pkg` `BMM`: `epi.effective_bias` already includes `k_padded*za*zb` */
+    uint32_t                   k_padded_override;          /* `.pkg` `k_padded` for `BMM` `zp_bias` & packed `CONV2D` */
+    bool                       spatial_im2col_packed;      /* `.pkg` `CONV2D`: per-group channel step padded to `tile_k` */
+    bool                       epi_group_padded;           /* `.pkg` grouped `CONV2D`: `epilogue` aligned per group (`n_pad_g`) */
+    bool                       strided_out_pad_zp;         /* Fill `[out_c .. out_row_stride)` tail with `(lut256 ? lut[out_zp] : out_zp)` */
+    bool                       tile_blocked_in;            /* Input in `[mt, tile_m, k_tile]` blocked layout */
+    bool                       tile_blocked_out;           /* Output in `[mt, nt, tile_m, tile_n]` blocked layout */
+    bool                       argmax_out_i32;             /* `ARGMAX`: write 32-bit little-endian indices when true */
+    uint32_t                   softmax_seq_rows_per_head;  /* `SOFTMAX`: rows per head for causal wrap (`0` -> `out_h * out_w`) */
 } litenpu_cpu_op_desc_t;
 
 int litenpu_cpu_exec_op(const litenpu_cpu_op_desc_t *op);
+
+int litenpu_cpu_pad_2d(
+    uint32_t    m_rows,
+    uint32_t    k_cols,
+    uint32_t    src_row_stride,
+    uint32_t    m_padded,
+    uint32_t    k_padded,
+    uint8_t     pad_byte,
+    const void *src,
+    void       *dst);
+
+int litenpu_cpu_im2col_nhwc(
+    const litenpu_layer_desc_t *layer,
+    const void                 *src,
+    uint32_t                    src_c_stride,
+    uint32_t                    group_idx,
+    uint32_t                    num_groups,
+    void                       *dst);
+
+void litenpu_cpu_compact_rows_inplace(
+    void    *buf,
+    uint32_t num_rows,
+    uint32_t valid_cols,
+    uint32_t src_row_stride);
+
+int litenpu_cpu_exec_pkg_layer(
+    const litenpu_layer_desc_t *layer,
+    const void                 *in1,
+    const void                 *in2,
+    void                       *out,
+    const void                 *weights_blob,
+    const void                 *epilogue_blob,
+    const void                 *arena_base,
+    uint32_t                    tile_m,
+    uint32_t                    tile_n,
+    uint32_t                    tile_k,
+    uint32_t                    simd_k,
+    uint32_t                    lanes_n,
+    uint32_t                    dma_bytes,
+    void                       *im2col_scratch);
 
 #ifdef __cplusplus
 }

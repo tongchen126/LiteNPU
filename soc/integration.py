@@ -1186,6 +1186,8 @@ def add_litenpu(
     m_axi = None,
     dma_bus_width: int | None = None,
     axi_id_width: int = 1,
+    norm_max_row_bytes: int = 4096,
+    resize_max_pixel_bytes: int = 1024,
 ) -> LiteNPUCore:
     """Attach a `LiteNPUCore` accelerator to a LiteX `SoCCore` / `SoCMini` instance."""
     csr_handler = getattr(soc, "csr", None)
@@ -1256,8 +1258,10 @@ def add_litenpu(
             mem_is_device_local = bool(mem_is_device_local),
             vram_bytes          = eff_vram_bytes,
             dma_phys_offset     = eff_dma_phys_off,
-            w4_dsp_lanes        = w4_dsp_lanes,
-            small_ram_style     = small_ram_style,
+            w4_dsp_lanes           = w4_dsp_lanes,
+            small_ram_style        = small_ram_style,
+            norm_max_row_bytes     = norm_max_row_bytes,
+            resize_max_pixel_bytes = resize_max_pixel_bytes,
         )
         core = LiteNPUCore(
             cfg          = cfg,
@@ -1339,8 +1343,10 @@ def add_litenpu(
             mem_is_device_local = bool(mem_is_device_local),
             vram_bytes          = eff_vram_bytes,
             dma_phys_offset     = eff_dma_phys_off,
-            w4_dsp_lanes        = w4_dsp_lanes,
-            small_ram_style     = small_ram_style,
+            w4_dsp_lanes           = w4_dsp_lanes,
+            small_ram_style        = small_ram_style,
+            norm_max_row_bytes     = norm_max_row_bytes,
+            resize_max_pixel_bytes = resize_max_pixel_bytes,
         )
         core = LiteNPUCore(
             cfg          = cfg,
@@ -1394,8 +1400,10 @@ def add_litenpu(
             mem_is_device_local = bool(mem_is_device_local),
             vram_bytes          = eff_vram_bytes,
             dma_phys_offset     = eff_dma_phys_off,
-            w4_dsp_lanes        = w4_dsp_lanes,
-            small_ram_style     = small_ram_style,
+            w4_dsp_lanes           = w4_dsp_lanes,
+            small_ram_style        = small_ram_style,
+            norm_max_row_bytes     = norm_max_row_bytes,
+            resize_max_pixel_bytes = resize_max_pixel_bytes,
         )
         core = LiteNPUCore(
             cfg        = cfg,
@@ -1429,8 +1437,10 @@ def add_litenpu(
     soc.add_constant(f"{prefix}_FEATURES_EXPR",       cfg.features_expr)
     soc.add_constant(f"{prefix}_CMDQ_DEPTH",          core.engine.cmdq_depth)
     soc.add_constant(f"{prefix}_MAX_RING_ORDER",      CMDQ_MAX_RING_ORDER)
-    soc.add_constant(f"{prefix}_SP_LINEBUF_BYTES",    cfg.sp_linebuf_bytes)
-    soc.add_constant(f"{prefix}_PW_CHUNK_BYTES",      cfg.pw_chunk_bytes)
+    soc.add_constant(f"{prefix}_SP_LINEBUF_BYTES",       cfg.sp_linebuf_bytes)
+    soc.add_constant(f"{prefix}_PW_CHUNK_BYTES",         cfg.pw_chunk_bytes)
+    soc.add_constant(f"{prefix}_NORM_MAX_ROW_BYTES",     cfg.norm_max_row_bytes)
+    soc.add_constant(f"{prefix}_RESIZE_MAX_PIXEL_BYTES", cfg.resize_max_pixel_bytes)
     soc.add_constant(f"{prefix}_ONCHIP_ARENA_BYTES",  cfg.onchip_arena_bytes)
     soc.add_constant(f"{prefix}_ONCHIP_ARENA_KB",     cfg.onchip_arena_kb)
     soc.add_constant(f"{prefix}_PHYS_ADDR_BITS",      cfg.phys_addr_width)

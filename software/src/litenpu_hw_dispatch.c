@@ -445,22 +445,57 @@ static inline void init_tile_quant_fields(
     tdesc->clamp_max = rt_pack_clamp_byte(layer->clamp_max, out_dtype);
 }
 
-static inline uint32_t build_spatial_window_cfg(
+static inline void decode_spatial_window_5b(
     const litenpu_layer_desc_t *layer,
-    uint8_t                     aux_bits)
+    uint32_t                   *kh_out,
+    uint32_t                   *kw_out,
+    uint32_t                   *sh_out,
+    uint32_t                   *sw_out)
 {
     uint32_t kh = (uint32_t)((layer->kernel_packed >> 12) & 0x0Fu);
     uint32_t kw = (uint32_t)((layer->kernel_packed >> 8)  & 0x0Fu);
     uint32_t sh = (uint32_t)((layer->kernel_packed >> 4)  & 0x0Fu);
     uint32_t sw = (uint32_t)(layer->kernel_packed         & 0x0Fu);
+    if (layer->op_type == (uint8_t)LITENPU_OP_CONV2D ||
+        layer->op_type == (uint8_t)LITENPU_OP_DEPTHWISE_CONV2D ||
+        layer->op_type == (uint8_t)LITENPU_OP_MAXPOOL2D ||
+        layer->op_type == (uint8_t)LITENPU_OP_AVGPOOL2D) {
+        uint32_t hi = (uint32_t)layer->reserved1;
+        kh |= ((hi >> 7) & 1u) << 4;
+        kw |= ((hi >> 6) & 1u) << 4;
+        sh |= ((hi >> 5) & 1u) << 4;
+        sw |= ((hi >> 4) & 1u) << 4;
+    }
+    *kh_out = kh;
+    *kw_out = kw;
+    *sh_out = (sh == 0u) ? 1u : sh;
+    *sw_out = (sw == 0u) ? 1u : sw;
+}
+
+static inline uint32_t build_spatial_quant_hi(const litenpu_layer_desc_t *layer)
+{
+    if (layer->op_type != (uint8_t)LITENPU_OP_CONV2D &&
+        layer->op_type != (uint8_t)LITENPU_OP_DEPTHWISE_CONV2D &&
+        layer->op_type != (uint8_t)LITENPU_OP_MAXPOOL2D &&
+        layer->op_type != (uint8_t)LITENPU_OP_AVGPOOL2D) {
+        return 0u;
+    }
+    uint32_t kh = 0u, kw = 0u, sh = 0u, sw = 0u;
+    decode_spatial_window_5b(layer, &kh, &kw, &sh, &sw);
+    return (((kh >> 4) & 1u) << 31) |
+           (((kw >> 4) & 1u) << 30) |
+           (((sh >> 4) & 1u) << 29) |
+           (((sw >> 4) & 1u) << 28);
+}
+
+static inline uint32_t build_spatial_window_cfg(
+    const litenpu_layer_desc_t *layer,
+    uint8_t                     aux_bits)
+{
+    uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+    decode_spatial_window_5b(layer, &kh, &kw, &sh, &sw);
     uint32_t dh = (uint32_t)((layer->reserved0 >> 4)      & 0x0Fu);
     uint32_t dw = (uint32_t)(layer->reserved0             & 0x0Fu);
-    if (sh == 0u) {
-        sh = 1u;
-    }
-    if (sw == 0u) {
-        sw = 1u;
-    }
     if (dh == 0u) {
         dh = 1u;
     }
@@ -587,7 +622,7 @@ int litenpu_hw_run_gemm_group(
     uint32_t k_unit    = tk;
     uint32_t grp_win_b = 0u;
     if (grp_quant != 0u) {
-        uint32_t grp_sz    = 1u << layer->reserved1;
+        uint32_t grp_sz    = 1u << (layer->reserved1 & 0x0Fu);
         uint32_t grp_kt_sh = rt_u32_log2_pow2(grp_sz / tk);
         grp_win_b = LITENPU_WINDOW_GRP_KT_SHIFT(grp_kt_sh);
         if (grp_sz > k_unit) {
@@ -645,12 +680,13 @@ int litenpu_hw_run_gemm_group(
             per_ch, fused_l, asym_wzp, grp_quant, sp_im2col
         );
         uint32_t quant_w    = make_quant_word(layer, pre_dt) |
-                              (in_tb ? LITENPU_QUANT_TILE_BLOCKED_IN : 0u);
+                              (in_tb ? LITENPU_QUANT_TILE_BLOCKED_IN : 0u) |
+                              ((sp_im2col != 0u) ? build_spatial_quant_hi(layer) : 0u);
         uint32_t in2_str_w  = (fused_l != 0u) ? lut_dma : 0u;
 
         if (sp_im2col != 0u) {
-            uint32_t kh        = (uint32_t)((layer->kernel_packed >> 12) & 0x0Fu);
-            uint32_t kw        = (uint32_t)((layer->kernel_packed >> 8)  & 0x0Fu);
+            uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+            decode_spatial_window_5b(layer, &kh, &kw, &sh, &sw);
             uint32_t taps      = kh * kw;
             uint32_t c_blks    = (taps > 0u && tk > 0u) ? ((k_padded / taps) / tk) : 0u;
             uint32_t out_w     = (layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u;
@@ -844,8 +880,8 @@ int litenpu_hw_run_gemm_group(
     tdesc.tile_blocked_in = in_tb ? 1u : 0u;
 
     if (sp_im2col != 0u) {
-        uint32_t kh     = (uint32_t)((layer->kernel_packed >> 12) & 0x0Fu);
-        uint32_t kw     = (uint32_t)((layer->kernel_packed >> 8)  & 0x0Fu);
+        uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+        decode_spatial_window_5b(layer, &kh, &kw, &sh, &sw);
         uint32_t taps   = kh * kw;
         uint32_t c_blks = (taps > 0u && tk > 0u) ? ((k_padded / taps) / tk) : 0u;
         uint32_t out_w  = (layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u;
@@ -858,6 +894,7 @@ int litenpu_hw_run_gemm_group(
         tdesc.k_len       = k_padded;
         tdesc.spatial_cfg = (((uint32_t)layer->in_h) << 16) | ((uint32_t)layer->in_w);
         tdesc.window_cfg  = build_spatial_window_cfg(layer, (uint8_t)grp_win_b);
+        tdesc.win_hi4     = (uint8_t)((build_spatial_quant_hi(layer) >> 28) & 0x0Fu);
         tdesc.pad_zp_cfg  = build_spatial_pad_zp_cfg(layer);
         tdesc.accum_init  = 1u;
         tdesc.accum_out   = 1u;
@@ -980,12 +1017,17 @@ int litenpu_hw_run_spatial2d_layer(
 
     if (layer->op_type == (uint8_t)LITENPU_OP_DEPTHWISE_CONV2D) {
         hw_op = (uint8_t)LITENPU_HW_OP_DW_CONV;
-        uint32_t kh = (uint32_t)((layer->kernel_packed >> 12) & 0x0Fu);
-        uint32_t kw = (uint32_t)((layer->kernel_packed >> 8)  & 0x0Fu);
+        uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+        decode_spatial_window_5b(layer, &kh, &kw, &sh, &sw);
         taps = kh * kw;
-    } else if (layer->op_type == (uint8_t)LITENPU_OP_MAXPOOL2D) {
+    } else if (layer->op_type == (uint8_t)LITENPU_OP_MAXPOOL2D ||
+               layer->op_type == (uint8_t)LITENPU_OP_GLOBAL_MAXPOOL2D) {
         hw_op = (uint8_t)LITENPU_HW_OP_MAXPOOL;
-        bool has_epi = (layer->reserved1 != 0u) || (layer->reserved0 == 1u && layer->reserved1 == 0u);
+        if (layer->op_type == (uint8_t)LITENPU_OP_GLOBAL_MAXPOOL2D) {
+            aux_b |= LITENPU_SPATIAL_AUX_GLOBAL_POOL;
+        }
+        uint8_t r1_lo = (uint8_t)(layer->reserved1 & 0x0Fu);
+        bool has_epi = (r1_lo != 0u) || (layer->reserved0 == 1u && r1_lo == 0u);
         if (!has_epi) {
             aux_b |= LITENPU_SPATIAL_AUX_POOL_BYPASS;
         }
@@ -1045,7 +1087,7 @@ int litenpu_hw_run_spatial2d_layer(
                                            per_ch, fused_l, asym_wz, 0u, 0u) |
                            LITENPU_FLAG_ACCUM_INIT | LITENPU_FLAG_ACCUM_OUT;
         uint32_t fl_full = base_fl | ((tm & 0xFFu) << 16);
-        uint32_t quant_w = make_quant_word(layer, pre_dt);
+        uint32_t quant_w = make_quant_word(layer, pre_dt) | build_spatial_quant_hi(layer);
 
         for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
             uint32_t in_nt  = src_dma + (nt * tn);
@@ -1099,6 +1141,7 @@ int litenpu_hw_run_spatial2d_layer(
     tdesc.k_len          = tn;
     tdesc.spatial_cfg    = sp_cfg;
     tdesc.window_cfg     = win_cfg;
+    tdesc.win_hi4        = (uint8_t)((build_spatial_quant_hi(layer) >> 28) & 0x0Fu);
     tdesc.pad_zp_cfg     = pad_cfg;
     tdesc.accum_init     = 1u;
     tdesc.accum_out      = 1u;
@@ -1463,12 +1506,14 @@ int litenpu_hw_run_bmm_layer(
         );
         uint32_t base_fl = make_flags_base((uint8_t)LITENPU_HW_OP_BMM_DYN, layer->in_dtype, b_dt, pre_dt,
                                            per_ch, fused_l, 0u, trans_b, 0u);
-        uint32_t quant_w = make_quant_word(layer, pre_dt);
+        uint32_t quant_w = make_quant_word(layer, pre_dt) | build_spatial_quant_hi(layer);
 
+        uint32_t kv_rep = (layer->kernel_packed > 1u) ? (uint32_t)layer->kernel_packed : 1u;
         bool first_bmm = true;
         for (uint32_t b = 0u; b < batch; ++b) {
+            uint32_t b_head = bcast_b ? 0u : (b / kv_rep);
             uint32_t a_mat = a_dma0 + (b * m_per_b * s1_str);
-            uint32_t b_mat = b_dma0 + (bcast_b ? 0u : (b * b_rows * s2_str));
+            uint32_t b_mat = b_dma0 + (b_head * b_rows * s2_str);
             uint32_t c_mat = c_dma0 + (b * m_per_b * out_str);
 
             for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
@@ -1550,10 +1595,12 @@ int litenpu_hw_run_bmm_layer(
     tdesc.fused_lut      = fused_l;
     tdesc.modifier_flag  = trans_b;
 
+    uint32_t kv_rep = (layer->kernel_packed > 1u) ? (uint32_t)layer->kernel_packed : 1u;
     for (uint32_t b = 0u; b < batch; ++b) {
-        const int8_t *a_mat = src1_ptr + ((size_t)b * m_per_b * s1_str);
-        const int8_t *b_mat = src2_base + (bcast_b ? 0u : ((size_t)b * b_rows * s2_str));
-        int8_t       *c_mat = out_ptr + ((size_t)b * m_per_b * out_str);
+        uint32_t      b_head = bcast_b ? 0u : (b / kv_rep);
+        const int8_t *a_mat  = src1_ptr + ((size_t)b * m_per_b * s1_str);
+        const int8_t *b_mat  = src2_base + ((size_t)b_head * b_rows * s2_str);
+        int8_t       *c_mat  = out_ptr + ((size_t)b * m_per_b * out_str);
 
         for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
             uint32_t rem_n    = (n_cols > (nt * tn)) ? (n_cols - (nt * tn)) : 0u;

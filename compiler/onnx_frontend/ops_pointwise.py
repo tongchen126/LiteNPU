@@ -638,6 +638,8 @@ def handle_elemwise_arith_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
 
     ctx.consumed_nodes.add(id(node))
 
+    neg1 = False
+    neg2 = False
     if op in ("Add", "Mul", "Sub", "Div") and (
         ctx.is_const_expr(node.input[0]) ^ ctx.is_const_expr(node.input[1])
     ):
@@ -690,29 +692,35 @@ def handle_elemwise_arith_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
             ))
             return
 
-        if op in ("Add", "Mul") or (op == "Sub" and not lhs_const):
-            t_in1    = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[dyn_name]])
-            in_c_dyn = t_in1.shape_nhwc[2]
-            if t_in1.orig_nchw_shape is None and c_arr.size == in_c_dyn and c_arr.shape[-1] == in_c_dyn:
-                t_in2 = ctx.materialize_const_tensor(
-                    const_inp_name, (1, 1, in_c_dyn), (1, 1, in_c_dyn), None, t_in1.dtype, negate=(op == "Sub"),
+        if op in ("Add", "Mul", "Sub"):
+            t_in_dyn = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[dyn_name]])
+            in_c_dyn = t_in_dyn.shape_nhwc[2]
+            sub_negate_const = (op == "Sub" and not lhs_const)
+            if t_in_dyn.orig_nchw_shape is None and c_arr.size == in_c_dyn and c_arr.shape[-1] == in_c_dyn:
+                t_c = ctx.materialize_const_tensor(
+                    const_inp_name, (1, 1, in_c_dyn), (1, 1, in_c_dyn), None, t_in_dyn.dtype, negate=sub_negate_const,
                 )
-            elif t_in1.orig_nchw_shape is not None and c_arr.size == in_c_dyn and (
+            elif t_in_dyn.orig_nchw_shape is not None and c_arr.size == in_c_dyn and (
                 c_arr.ndim == 1 or (c_arr.ndim == 4 and c_arr.shape == (1, in_c_dyn, 1, 1))
             ):
-                t_in2 = ctx.materialize_const_tensor(
-                    const_inp_name, (1, 1, in_c_dyn), (1, in_c_dyn, 1, 1), None, t_in1.dtype, negate=(op == "Sub"),
+                t_c = ctx.materialize_const_tensor(
+                    const_inp_name, (1, 1, in_c_dyn), (1, in_c_dyn, 1, 1), None, t_in_dyn.dtype, negate=sub_negate_const,
                 )
             else:
-                t_in2 = ctx.materialize_const_tensor(
-                    const_inp_name, t_in1.shape_nhwc, t_in1.logical_shape, t_in1.orig_nchw_shape,
-                    t_in1.dtype, negate=(op == "Sub"),
+                t_c = ctx.materialize_const_tensor(
+                    const_inp_name, t_in_dyn.shape_nhwc, t_in_dyn.logical_shape, t_in_dyn.orig_nchw_shape,
+                    t_in_dyn.dtype, negate=sub_negate_const,
                 )
+            if op == "Sub" and lhs_const:
+                t_in1, t_in2 = t_c, t_in_dyn
+                neg2 = True
+            else:
+                t_in1, t_in2 = t_in_dyn, t_c
             is_mul = (op == "Mul")
         else:
             raise ValueError(f"Unsupported non-scalar '{op}' on node '{node.name}'.")
     else:
-        if op not in ("Add", "Mul", "QLinearAdd", "QLinearMul"):
+        if op not in ("Add", "Mul", "Sub", "QLinearAdd", "QLinearMul"):
             raise ValueError(f"Unsupported non-scalar '{op}' on node '{node.name}'.")
 
         if op in ("QLinearAdd", "QLinearMul"):
@@ -725,6 +733,7 @@ def handle_elemwise_arith_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
             t_in1  = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
             t_in2  = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[1]]])
             is_mul = (op == "Mul")
+            neg2   = (op == "Sub")
 
     bcast_in2                                                             = False
     post_elem_reshape: tuple[tuple[int, int, int], tuple[int, ...] | None] | None = None
@@ -733,6 +742,7 @@ def handle_elemwise_arith_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
             bcast_in2 = True
         elif t_in1.shape_nhwc[:2] == (1, 1) and t_in1.shape_nhwc[2] == t_in2.shape_nhwc[2]:
             t_in1, t_in2 = t_in2, t_in1
+            neg1, neg2   = neg2, neg1
             bcast_in2    = True
         elif (
             t_in1.orig_nchw_shape is None and
@@ -846,6 +856,10 @@ def handle_elemwise_arith_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
         ))
     else:
         m_add, r_add = quantize_multiplier(np.array([s1 / sy, s2 / sy], dtype=np.float64))
+        if neg1:
+            m_add[0] = -m_add[0]
+        if neg2:
+            m_add[1] = -m_add[1]
         ctx.layers.append(LayerIR(
             name               = node.name or f"add_{len(ctx.layers)}",
             op_type            = OpType.ELEMWISE_ADD,
@@ -872,8 +886,8 @@ def handle_elemwise_arith_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -
             mult_i32           = m_add,
             rshift_u8          = r_add,
             broadcast_in2      = bcast_in2,
-            in1_scale          = s1,
-            in2_scale          = s2,
+            in1_scale          = -s1 if neg1 else s1,
+            in2_scale          = -s2 if neg2 else s2,
             out_scale          = sy,
         ))
 
@@ -941,4 +955,394 @@ def handle_standalone_quantize_node(ctx: OnnxFrontendContext, node: onnx.NodePro
         lut_bytes    = lut,
         in1_scale    = in_sc,
         out_scale    = out_sc,
+    ))
+
+
+def handle_prelu_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
+    """Lower `PRelu`: scalar slope -> 256B `LUT_ACT`; per-channel slope -> `OpType.PRELU` (Q16)."""
+    ctx.consumed_nodes.add(id(node))
+    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    in_h, in_w, in_c = t_in.shape_nhwc
+    in_sc            = float(t_in.scale.reshape(-1)[0])
+    in_zp            = int(t_in.zero_point)
+
+    if not ctx.is_const_expr(node.input[1]):
+        raise ValueError(f"PRelu '{node.name}' requires static constant slope.")
+    slope_fp = ctx.eval_const_fp(node.input[1]).astype(np.float64)
+
+    t_out, act_type, clip_fp, _ = ctx.consume_output_qdq_and_activation(
+        node.output[0], t_in.orig_nchw_shape, t_in.shape_nhwc, logical_shape_hint=t_in.logical_shape,
+    ) if any(c.op_type in ("QuantizeLinear", "Relu", "Clip") for c in ctx.consumers.get(node.output[0], [])) else (
+        *ctx.consume_optional_passthrough_qdq(
+            node.output[0], t_in, t_in.shape_nhwc, t_in.orig_nchw_shape, logical_shape_hint=t_in.logical_shape,
+        ), None
+    )
+    out_sc     = float(t_out.scale.reshape(-1)[0])
+    out_zp     = int(t_out.zero_point)
+    cmin, cmax = _compute_clamp_bounds_for_dtype(t_out.dtype, act_type, out_sc, out_zp, clip_fp)
+
+    flat_s = slope_fp.reshape(-1)
+    if flat_s.size == 1 or np.allclose(flat_s, flat_s[0]):
+        alpha = float(flat_s[0])
+        lut   = build_lut_256(
+            lambda x, a=alpha: np.where(x >= 0.0, x, a * x),
+            t_in.dtype, in_sc, in_zp, t_out.dtype, out_sc, out_zp, cmin, cmax,
+        )
+        ctx.layers.append(LayerIR(
+            name         = node.name or f"prelu_lut_{len(ctx.layers)}",
+            op_type      = OpType.LUT_ACT,
+            inputs       = [t_in.name],
+            output       = t_out.name,
+            in_dtype     = t_in.dtype,
+            out_dtype    = t_out.dtype,
+            quant_scheme = t_out.quant_scheme,
+            in_h         = in_h,
+            in_w         = in_w,
+            in_c         = in_c,
+            out_h        = in_h,
+            out_w        = in_w,
+            out_c        = in_c,
+            in_zp        = in_zp,
+            out_zp       = out_zp,
+            clamp_min    = t_out.dtype.qmin_qmax[0],
+            clamp_max    = t_out.dtype.qmin_qmax[1],
+            lut_bytes    = lut,
+            in1_scale    = in_sc,
+            out_scale    = out_sc,
+        ))
+        return
+
+    if flat_s.size == in_c:
+        slope_1d = flat_s
+    else:
+        raise ValueError(f"PRelu '{node.name}' slope size={flat_s.size} incompatible with channels={in_c}.")
+
+    slopes_q16 = np.clip(np.rint(slope_1d * 65536.0), -2147483648, 2147483647).astype(np.int32)
+    m_pos, r_pos = quantize_multiplier(np.array([in_sc / out_sc], dtype=np.float64))
+    ctx.layers.append(LayerIR(
+        name               = node.name or f"prelu_{len(ctx.layers)}",
+        op_type            = OpType.PRELU,
+        inputs             = [t_in.name],
+        output             = t_out.name,
+        act_type           = act_type,
+        in_dtype           = t_in.dtype,
+        out_dtype          = t_out.dtype,
+        quant_scheme       = t_out.quant_scheme,
+        in_h               = in_h,
+        in_w               = in_w,
+        in_c               = in_c,
+        out_h              = in_h,
+        out_w              = in_w,
+        out_c              = in_c,
+        in_zp              = in_zp,
+        out_zp             = out_zp,
+        clamp_min          = cmin,
+        clamp_max          = cmax,
+        effective_bias_i32 = np.array([-in_zp], dtype=np.int32),
+        mult_i32           = m_pos.astype(np.int32),
+        rshift_u8          = r_pos.astype(np.uint8),
+        prelu_slopes_q16   = slopes_q16,
+        in1_scale          = in_sc,
+        out_scale          = out_sc,
+    ))
+
+
+def handle_batchnorm_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
+    """Fold `BatchNormalization` into per-channel `ELEMWISE_MUL + ELEMWISE_ADD` (or `LUT_ACT` if scalar/1ch)."""
+    ctx.consumed_nodes.add(id(node))
+    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    in_h, in_w, in_c = t_in.shape_nhwc
+    in_sc            = float(t_in.scale.reshape(-1)[0])
+    in_zp            = int(t_in.zero_point)
+    eps_val          = float(_get_attr(node, "epsilon", 1e-5))
+
+    gamma = ctx.eval_const_fp(node.input[1]).astype(np.float64).reshape(-1)
+    beta  = ctx.eval_const_fp(node.input[2]).astype(np.float64).reshape(-1)
+    mean  = ctx.eval_const_fp(node.input[3]).astype(np.float64).reshape(-1)
+    var   = ctx.eval_const_fp(node.input[4]).astype(np.float64).reshape(-1)
+
+    inv_std   = 1.0 / np.sqrt(np.maximum(var, 0.0) + eps_val)
+    eff_scale = gamma * inv_std
+    eff_bias  = beta - mean * eff_scale
+
+    t_out, act_type, clip_fp, direct_nl = ctx.consume_output_qdq_and_activation(
+        node.output[0], t_in.orig_nchw_shape, t_in.shape_nhwc, logical_shape_hint=t_in.logical_shape,
+    ) if any(c.op_type in ("QuantizeLinear", "Relu", "Clip") for c in ctx.consumers.get(node.output[0], [])) else (
+        *ctx.consume_optional_passthrough_qdq(
+            node.output[0], t_in, t_in.shape_nhwc, t_in.orig_nchw_shape, logical_shape_hint=t_in.logical_shape,
+        ), None
+    )
+    out_sc     = float(t_out.scale.reshape(-1)[0])
+    out_zp     = int(t_out.zero_point)
+    cmin, cmax = _compute_clamp_bounds_for_dtype(t_out.dtype, act_type, out_sc, out_zp, clip_fp)
+
+    if in_c == 1 or (np.allclose(eff_scale, eff_scale[0]) and np.allclose(eff_bias, eff_bias[0])):
+        a_s = float(eff_scale[0])
+        b_s = float(eff_bias[0])
+        lut = build_lut_256(
+            lambda x, a=a_s, b=b_s: x * a + b,
+            t_in.dtype, in_sc, in_zp, t_out.dtype, out_sc, out_zp, cmin, cmax,
+        )
+        ctx.layers.append(LayerIR(
+            name         = node.name or f"bn_lut_{len(ctx.layers)}",
+            op_type      = OpType.LUT_ACT,
+            inputs       = [t_in.name],
+            output       = t_out.name,
+            in_dtype     = t_in.dtype,
+            out_dtype    = t_out.dtype,
+            quant_scheme = t_out.quant_scheme,
+            in_h         = in_h,
+            in_w         = in_w,
+            in_c         = in_c,
+            out_h        = in_h,
+            out_w        = in_w,
+            out_c        = in_c,
+            in_zp        = in_zp,
+            out_zp       = out_zp,
+            clamp_min    = t_out.dtype.qmin_qmax[0],
+            clamp_max    = t_out.dtype.qmin_qmax[1],
+            lut_bytes    = lut,
+            in1_scale    = in_sc,
+            out_scale    = out_sc,
+        ))
+        ctx.emit_post_direct_lut_if_needed(t_out, direct_nl, t_in.orig_nchw_shape)
+        return
+
+    b_name_base = node.name or f"bn_{len(ctx.layers)}"
+    t_scale = ctx.materialize_fp_array_tensor(
+        f"{b_name_base}_sc", eff_scale, (1, 1, in_c), (1, in_c, 1, 1) if t_in.orig_nchw_shape else (1, 1, in_c), None, t_in.dtype,
+    )
+    t_bias = ctx.materialize_fp_array_tensor(
+        f"{b_name_base}_bi", eff_bias, (1, 1, in_c), (1, in_c, 1, 1) if t_in.orig_nchw_shape else (1, 1, in_c), None, t_in.dtype,
+    )
+    sc_w     = float(t_scale.scale.reshape(-1)[0])
+    zp_w     = int(t_scale.zero_point)
+    in_q0, in_q1 = t_in.dtype.qmin_qmax
+    w_q0, w_q1   = t_scale.dtype.qmin_qmax
+    x_abs_max    = max(abs(in_q0 - in_zp), abs(in_q1 - in_zp)) * in_sc
+    w_abs_max    = max(abs(w_q0 - zp_w), abs(w_q1 - zp_w)) * sc_w
+    s_mid        = max((x_abs_max * w_abs_max) / 127.0, 1e-8)
+
+    mid_name = f"{t_out.name}__bn_mul_{len(ctx.tensors)}"
+    t_mid    = TensorIR(
+        name            = mid_name,
+        shape_nhwc      = t_in.shape_nhwc,
+        dtype           = DType.INT8,
+        quant_scheme    = QuantScheme.PER_TENSOR_SYM,
+        scale           = np.array(s_mid, dtype=np.float32),
+        zero_point      = 0,
+        orig_nchw_shape = t_in.orig_nchw_shape,
+        logical_shape   = t_in.logical_shape,
+    )
+    ctx.tensors[mid_name] = t_mid
+    m_mul, r_mul = quantize_multiplier(np.array([(in_sc * sc_w) / s_mid], dtype=np.float64))
+    ctx.layers.append(LayerIR(
+        name               = f"{b_name_base}_mul",
+        op_type            = OpType.ELEMWISE_MUL,
+        inputs             = [t_in.name, t_scale.name],
+        output             = mid_name,
+        act_type           = ActType.NONE,
+        in_dtype           = t_in.dtype,
+        in2_dtype          = t_scale.dtype,
+        w_dtype            = t_scale.dtype,
+        out_dtype          = DType.INT8,
+        quant_scheme       = QuantScheme.PER_TENSOR_SYM,
+        in_h               = in_h,
+        in_w               = in_w,
+        in_c               = in_c,
+        out_h              = in_h,
+        out_w              = in_w,
+        out_c              = in_c,
+        in_zp              = in_zp,
+        in2_zp             = zp_w,
+        out_zp             = 0,
+        clamp_min          = -128,
+        clamp_max          = 127,
+        effective_bias_i32 = np.zeros((1,), dtype=np.int32),
+        mult_i32           = m_mul,
+        rshift_u8          = r_mul,
+        broadcast_in2      = True,
+        in1_scale          = in_sc,
+        in2_scale          = sc_w,
+        out_scale          = s_mid,
+    ))
+
+    s_b = float(t_bias.scale.reshape(-1)[0])
+    m_add, r_add = quantize_multiplier(np.array([s_mid / out_sc, s_b / out_sc], dtype=np.float64))
+    ctx.layers.append(LayerIR(
+        name               = f"{b_name_base}_add",
+        op_type            = OpType.ELEMWISE_ADD,
+        inputs             = [mid_name, t_bias.name],
+        output             = t_out.name,
+        act_type           = act_type,
+        in_dtype           = DType.INT8,
+        in2_dtype          = t_bias.dtype,
+        w_dtype            = t_bias.dtype,
+        out_dtype          = t_out.dtype,
+        quant_scheme       = t_out.quant_scheme,
+        in_h               = in_h,
+        in_w               = in_w,
+        in_c               = in_c,
+        out_h              = in_h,
+        out_w              = in_w,
+        out_c              = in_c,
+        in_zp              = 0,
+        in2_zp             = int(t_bias.zero_point),
+        out_zp             = out_zp,
+        clamp_min          = cmin,
+        clamp_max          = cmax,
+        effective_bias_i32 = np.zeros((2,), dtype=np.int32),
+        mult_i32           = m_add,
+        rshift_u8          = r_add,
+        broadcast_in2      = True,
+        in1_scale          = s_mid,
+        in2_scale          = s_b,
+        out_scale          = out_sc,
+    ))
+    ctx.emit_post_direct_lut_if_needed(t_out, direct_nl, t_in.orig_nchw_shape)
+
+
+def _where_bcast_code(src_nhwc: tuple[int, int, int], out_nhwc: tuple[int, int, int]) -> int:
+    """Encode broadcast mode for `WHERE_SELECT`: 0=full [M,C], 1=[1,1,C], 2=[M,1], 3=[1,1,1]."""
+    sh, sw, sc = src_nhwc
+    oh, ow, oc = out_nhwc
+    if (sh, sw, sc) == (oh, ow, oc):
+        return 0
+    if (sh, sw, sc) == (1, 1, 1):
+        return 3
+    if (sh, sw) == (1, 1) and sc == oc:
+        return 1
+    if (sh, sw) == (oh, ow) and sc == 1:
+        return 2
+    raise ValueError(f"Unsupported Where broadcast from {src_nhwc} to {out_nhwc}.")
+
+
+def handle_where_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
+    """Lower `Where(condition, X, Y)` into `OpType.WHERE_SELECT` (`HW_ACCELERATED = 0`)."""
+    ctx.consumed_nodes.add(id(node))
+    cond_name, x_name, y_name = node.input[0], node.input[1], node.input[2]
+
+    # Resolve condition tensor into arena (materialize if static constant).
+    if cond_name in ctx.alias_to_ir:
+        t_cond = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[cond_name]])
+    elif ctx.is_const_expr(cond_name):
+        c_bool = (ctx.eval_const_fp(cond_name) != 0).astype(np.float64)
+        c_sh   = c_bool.shape or (1,)
+        c_nhwc, c_orig = _onnx_shape_to_nhwc(c_sh, nchw_4d=(len(c_sh) == 4 and c_sh[0] == 1))
+        t_cond = ctx.materialize_fp_array_tensor(
+            f"{cond_name}_bool", c_bool, c_nhwc, c_sh, c_orig, DType.UINT8,
+        )
+    else:
+        raise ValueError(f"Unresolved Where condition '{cond_name}' on '{node.name}'.")
+
+    def _resolve_val_operand(name: str, ref_hint: TensorIR | None) -> tuple[TensorIR | None, float | None]:
+        if name in ctx.alias_to_ir:
+            return ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[name]]), None
+        if ctx.is_const_expr(name):
+            arr = ctx.eval_const_fp(name)
+            if arr.size == 1:
+                return None, float(arr.reshape(-1)[0])
+            c_sh = arr.shape
+            use_nchw = (ref_hint is not None and ref_hint.orig_nchw_shape is not None and len(c_sh) == 4)
+            c_nhwc, c_orig = _onnx_shape_to_nhwc(c_sh, nchw_4d=use_nchw)
+            t_m = ctx.materialize_const_tensor(
+                name, c_nhwc, c_sh, c_orig, ref_hint.dtype if ref_hint is not None else DType.INT8,
+            )
+            return t_m, None
+        raise ValueError(f"Unresolved Where operand '{name}' on '{node.name}'.")
+
+    t_x_pre = ctx.tensors[ctx.alias_to_ir[x_name]] if x_name in ctx.alias_to_ir else None
+    t_y_pre = ctx.tensors[ctx.alias_to_ir[y_name]] if y_name in ctx.alias_to_ir else None
+    t_x, x_scalar_fp = _resolve_val_operand(x_name, t_y_pre or t_cond)
+    t_y, y_scalar_fp = _resolve_val_operand(y_name, t_x or t_cond)
+
+    active_ts = [t for t in (t_x, t_y, t_cond) if t is not None]
+    out_h = max(t.shape_nhwc[0] for t in active_ts)
+    out_w = max(t.shape_nhwc[1] for t in active_ts)
+    out_c = max(t.shape_nhwc[2] for t in active_ts)
+    out_nhwc = (out_h, out_w, out_c)
+
+    t_ref = t_x if t_x is not None else (t_y if t_y is not None else t_cond)
+    orig_nchw = (1, out_c, out_h, out_w) if t_ref.orig_nchw_shape is not None else None
+    out_log   = orig_nchw or (1, out_h, out_w, out_c) if orig_nchw is not None else (1, out_h, out_w, out_c)
+    if t_ref.logical_shape is not None and orig_nchw is None:
+        out_log = tuple(
+            max(int((t.logical_shape or t.shape_nhwc)[i]) if i < len(t.logical_shape or t.shape_nhwc) else 1 for t in active_ts)
+            for i in range(max(len(t.logical_shape or t.shape_nhwc) for t in active_ts))
+        )
+
+    t_out, act_type, clip_fp = ctx.consume_optional_passthrough_qdq(
+        node.output[0], t_ref, out_nhwc, orig_nchw, logical_shape_hint=out_log,
+    )
+    out_sc     = float(t_out.scale.reshape(-1)[0])
+    out_zp     = int(t_out.zero_point)
+    cmin, cmax = _compute_clamp_bounds_for_dtype(t_out.dtype, act_type, out_sc, out_zp, clip_fp)
+
+    scalar_flags = 0
+    x_scalar_b   = 0
+    y_scalar_b   = 0
+    x_lut: bytes | None = None
+    y_lut: bytes | None = None
+    in_list = [t_cond.name]
+
+    if x_scalar_fp is not None:
+        scalar_flags |= 1
+        x_q = int(np.clip(np.rint(x_scalar_fp / out_sc) + out_zp, cmin, cmax))
+        x_scalar_b = x_q & 0xFF
+        x_bcast = 3
+    else:
+        assert t_x is not None
+        in_list.append(t_x.name)
+        x_bcast = _where_bcast_code(t_x.shape_nhwc, out_nhwc)
+        x_sc = float(t_x.scale.reshape(-1)[0])
+        if t_x.dtype != t_out.dtype or int(t_x.zero_point) != out_zp or not np.isclose(x_sc, out_sc) or act_type != ActType.NONE:
+            x_lut = build_lut_256(lambda v: v, t_x.dtype, x_sc, int(t_x.zero_point), t_out.dtype, out_sc, out_zp, cmin, cmax)
+
+    if y_scalar_fp is not None:
+        scalar_flags |= 2
+        y_q = int(np.clip(np.rint(y_scalar_fp / out_sc) + out_zp, cmin, cmax))
+        y_scalar_b = y_q & 0xFF
+        y_bcast = 3
+    else:
+        assert t_y is not None
+        in_list.append(t_y.name)
+        y_bcast = _where_bcast_code(t_y.shape_nhwc, out_nhwc)
+        y_sc = float(t_y.scale.reshape(-1)[0])
+        if t_y.dtype != t_out.dtype or int(t_y.zero_point) != out_zp or not np.isclose(y_sc, out_sc) or act_type != ActType.NONE:
+            y_lut = build_lut_256(lambda v: v, t_y.dtype, y_sc, int(t_y.zero_point), t_out.dtype, out_sc, out_zp, cmin, cmax)
+
+    if t_cond.dtype == DType.INT32:
+        scalar_flags |= 4
+    cond_bcast = _where_bcast_code(t_cond.shape_nhwc, out_nhwc)
+    bcast_mask = cond_bcast | (x_bcast << 2) | (y_bcast << 4)
+
+    ctx.layers.append(LayerIR(
+        name               = node.name or f"where_{len(ctx.layers)}",
+        op_type            = OpType.WHERE_SELECT,
+        inputs             = in_list,
+        output             = t_out.name,
+        act_type           = act_type,
+        in_dtype           = t_cond.dtype,
+        in2_dtype          = t_x.dtype if t_x is not None else t_out.dtype,
+        w_dtype            = t_y.dtype if t_y is not None else t_out.dtype,
+        out_dtype          = t_out.dtype,
+        quant_scheme       = t_out.quant_scheme,
+        in_h               = t_cond.shape_nhwc[0],
+        in_w               = t_cond.shape_nhwc[1],
+        in_c               = t_cond.shape_nhwc[2],
+        out_h              = out_h,
+        out_w              = out_w,
+        out_c              = out_c,
+        in_zp              = int(t_cond.zero_point),
+        out_zp             = out_zp,
+        clamp_min          = cmin,
+        clamp_max          = cmax,
+        where_scalar_flags = scalar_flags,
+        where_x_scalar     = x_scalar_b,
+        where_y_scalar     = y_scalar_b,
+        where_bcast_mask   = bcast_mask,
+        where_x_lut        = x_lut,
+        where_y_lut        = y_lut,
+        in1_scale          = float(t_ref.scale.reshape(-1)[0]),
+        out_scale          = out_sc,
     ))

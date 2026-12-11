@@ -450,6 +450,11 @@ static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
         return;
     }
 
+    if (!core->cmdq_halted && core->cmdq_rptr != core->cmdq_wptr) {
+        core->perf_cycles       = 0u;
+        core->perf_stall_cycles = 0u;
+    }
+
     while (!core->cmdq_halted && core->cmdq_rptr != core->cmdq_wptr) {
         uint64_t desc_dma = core->cmdq_ring_base + ((uint64_t)(core->cmdq_rptr & ring_mask) * LITENPU_HW_DESC_BYTES);
         const void *desc_ptr = mock_resolve_dma_raw(ctx, core, desc_dma, LITENPU_HW_DESC_BYTES);
@@ -784,7 +789,8 @@ static void mock_reg_write32(void *bctx, uint32_t core_id, uint32_t reg_offset, 
                         &core->tile_state, &core->caps, core_id, &core->single_desc,
                         mock_resolve_tile_ptr, ctx, &hw_err, &cyc);
                 }
-                core->perf_cycles += cyc;
+                core->perf_cycles       = cyc;
+                core->perf_stall_cycles = 0u;
                 if (hw_err != 0u) {
                     core->status      = hw_err & LITENPU_STATUS_ERR_MASK;
                     core->irq_status |= LITENPU_IRQ_ERR_HALT;

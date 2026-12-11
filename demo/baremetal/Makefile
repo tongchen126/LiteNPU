@@ -10,9 +10,10 @@
 HERE      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(HERE)/../..)
 
-BUILD_DIR ?= $(REPO_ROOT)/build
-OUT_DIR   ?= $(BUILD_DIR)
-OBJ_DIR   := $(OUT_DIR)/obj_baremetal
+BUILD_DIR    ?= $(REPO_ROOT)/build
+OUT_DIR      ?= $(BUILD_DIR)
+OBJ_DIR      := $(OUT_DIR)/obj_baremetal
+EXTRA_CFLAGS ?=
 
 include $(BUILD_DIR)/software/include/generated/variables.mak
 include $(SOC_DIRECTORY)/software/common.mak
@@ -21,6 +22,7 @@ include $(SOC_DIRECTORY)/software/common.mak
 override BUILDINC_DIRECTORY := $(BUILD_DIR)/software/include
 
 DEMO_INCLUDES := \
+	-I$(OUT_DIR) \
 	-I$(REPO_ROOT)/driver/include \
 	-I$(REPO_ROOT)/driver/common \
 	-I$(REPO_ROOT)/demo/app_common
@@ -29,15 +31,18 @@ DEMO_CFLAGS := \
 	$(filter-out -Os -O0 -O1 -O3,$(CFLAGS)) \
 	-std=gnu99 -O2 -Wall -Wextra -Werror \
 	-ffunction-sections -fdata-sections \
-	$(DEMO_INCLUDES)
+	$(DEMO_INCLUDES) \
+	$(EXTRA_CFLAGS)
 
 DRV_COMMON_SRCS := \
 	$(REPO_ROOT)/driver/common/litenpu_bo.c \
+	$(REPO_ROOT)/driver/common/litenpu_weight_pack.c \
 	$(REPO_ROOT)/driver/common/litenpu_cmd_builder.c \
+	$(REPO_ROOT)/driver/common/litenpu_scheduler.c \
 	$(REPO_ROOT)/driver/common/litenpu_cpu_fallback.c \
 	$(REPO_ROOT)/driver/common/litenpu_diag_core.c \
-	$(REPO_ROOT)/driver/common/litenpu_scheduler.c \
-	$(REPO_ROOT)/driver/common/litenpu_weight_pack.c
+	$(REPO_ROOT)/driver/common/litenpu_runner.c \
+	$(REPO_ROOT)/driver/common/litenpu_session.c
 
 BACKEND_SRC := $(REPO_ROOT)/driver/backends/backend_baremetal.c
 SUITE_SRC   := $(REPO_ROOT)/demo/app_common/litenpu_demo_suite.c

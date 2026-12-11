@@ -52,7 +52,7 @@ class NormReduceEngine(LiteXModule):
         self,
         dma_bus_width:   int = 128,
         tile_m:          int = 16,
-        max_row_bytes:   int = 2048,
+        max_row_bytes:   int = 4096,
         phys_addr_width: int = PHYS_ADDR_BITS,
         small_ram_style: str = "auto",
     ):

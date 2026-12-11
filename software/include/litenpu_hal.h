@@ -249,6 +249,10 @@ static inline uint32_t litenpu_onchip_off_from_ptr(const void *ptr)
 #define LITENPU_QUANT_SP_CACHE_RESET  (1u << 25)
 #define LITENPU_QUANT_TILE_BLOCKED_IN (1u << 26)
 #define LITENPU_QUANT_REUSE_LUT       (1u << 27)
+#define LITENPU_QUANT_WIN_SW_HI       (1u << 28)
+#define LITENPU_QUANT_WIN_SH_HI       (1u << 29)
+#define LITENPU_QUANT_WIN_KW_HI       (1u << 30)
+#define LITENPU_QUANT_WIN_KH_HI       (1u << 31)
 
 /* `window_cfg[7:0]` auxiliary mode bits for `SPATIAL2D` ops */
 #define LITENPU_SPATIAL_AUX_GLOBAL_POOL (1u << 0)
@@ -349,6 +353,7 @@ typedef struct {
     uint8_t       sp_cache_reset;  /* 1 = force Spatial2DUnit line-buffer invalidation on tile start */
     uint8_t       tile_blocked_in; /* 1 = input activation stored in `[M/TM, K/TK, TM, TK]` tile blocks */
     uint8_t       reuse_lut;       /* 1 = reuse resident 256B LutTableBuffer (`quant_cfg[27]`) */
+    uint8_t       win_hi4;         /* [3:0] = {kh_b4, kw_b4, sh_b4, sw_b4} (`quant_cfg[31:28]`) */
     uint32_t      tile_coord;     /* [31:16]=out_w, [15:0]=oh_start (`SPATIAL2D`) */
     uint32_t      in2_raw_u32;    /* Raw 32-bit `in2_base` override (`[31:16]=ow_start, [15:0]=c_blocks`) */
     uint32_t      addr_space_cfg; /* Optional explicit `w15` `AddrSpaceID` word (0 = RAW; ONCHIP auto-set) */

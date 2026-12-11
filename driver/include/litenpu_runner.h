@@ -1,0 +1,162 @@
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Freestanding C99 L3 Model/Subgraph Runner unifying `.pkg.bin` (1-IO & Multi-IO)
+ * execution on top of `litenpu_bo_t`, `litenpu_cmd_builder_t`, `litenpu_scheduler`,
+ * and `litenpu_cpu_exec_pkg_layer`.
+ */
+
+#ifndef LITENPU_DRV_RUNNER_H
+#define LITENPU_DRV_RUNNER_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "litenpu_cmd_builder.h"
+#include "litenpu_driver.h"
+#include "litenpu_hw_regs.h"
+#include "litenpu_scheduler.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Runner Fallback Policy, Configuration, I/O Metadata & Stats Types ---------------------------- */
+
+typedef enum {
+    LITENPU_FALLBACK_AUTO_CPU  = 0, /* Baremetal default: dynamically fall back to CPU per layer */
+    LITENPU_FALLBACK_DISABLED  = 1, /* Linux EP/Delegate default: reject any non-HW layer at init */
+    LITENPU_FALLBACK_FORCE_CPU = 2  /* Diagnostic: execute every layer on CPU */
+} litenpu_fallback_policy_t;
+
+typedef struct {
+    litenpu_fallback_policy_t fallback_policy;
+    uint32_t                  preferred_core;     /* LITENPU_CORE_ANY or 0..num_cores-1 */
+    uint32_t                  timeout_ms;         /* Default 5000 */
+    bool                      enable_hw_baking;   /* Default true: emit reusable HW CommandGraphs */
+    void                     *static_arena_buf;   /* Optional static host/DDR scratch */
+    size_t                    static_arena_bytes;
+    litenpu_hw_tile_desc_t   *static_desc_buf;    /* Optional static desc buffer for CmdBuilder */
+    uint32_t                  static_desc_cap;
+} litenpu_runner_cfg_t;
+
+typedef struct {
+    uint8_t  direction;         /* LITENPU_IO_DIR_INPUT / OUTPUT / STATE_INOUT */
+    uint8_t  dtype;
+    int8_t   zp;
+    uint8_t  ndim;
+    uint32_t arena_offset;
+    uint32_t byte_size;
+    uint32_t row_stride_bytes;
+    float    scale;
+    uint32_t shape[4];
+    char     name[25];
+} litenpu_io_info_t;
+
+typedef struct {
+    const void   *data;
+    uint32_t      byte_size;
+    litenpu_bo_t *bo_opt; /* Optional zero-copy BO; if non-NULL & aligned, used directly */
+} litenpu_runner_in_t;
+
+typedef struct {
+    void         *data;
+    uint32_t      byte_size;
+    litenpu_bo_t *bo_opt;
+} litenpu_runner_out_t;
+
+typedef struct {
+    uint64_t elapsed_us;
+    uint64_t hw_cycles;
+    uint64_t stall_cycles;
+    uint64_t logical_ops;
+    uint64_t padded_ops;
+    uint32_t total_layers;
+    uint32_t hw_layers;
+    uint32_t cpu_fallback_layers;
+    uint32_t gops_x100;
+} litenpu_run_stats_t;
+
+typedef struct litenpu_runner litenpu_runner_t;
+
+typedef litenpu_op_t litenpu_op_type_t;
+
+/* Runner Lifecycle, Introspection, Execution & Hardware Feasibility APIs ----------------------- */
+
+void     litenpu_runner_cfg_init_default(litenpu_runner_cfg_t *cfg);
+size_t   litenpu_runner_struct_size(void);
+uint32_t litenpu_runner_crc32(const uint8_t *data, size_t len);
+
+int      litenpu_runner_create(
+    litenpu_device_t           *dev,
+    const void                 *pkg_blob,
+    size_t                      pkg_bytes,
+    const litenpu_runner_cfg_t *cfg,
+    litenpu_runner_t          **runner_out);
+
+void     litenpu_runner_destroy(litenpu_runner_t *runner);
+
+uint32_t litenpu_runner_num_inputs(const litenpu_runner_t *runner);
+uint32_t litenpu_runner_num_outputs(const litenpu_runner_t *runner);
+
+int      litenpu_runner_get_input_info(
+    const litenpu_runner_t *runner,
+    uint32_t                idx,
+    litenpu_io_info_t      *out);
+
+int      litenpu_runner_get_output_info(
+    const litenpu_runner_t *runner,
+    uint32_t                idx,
+    litenpu_io_info_t      *out);
+
+int      litenpu_runner_get_pkg_summary(
+    const litenpu_runner_t *runner,
+    uint32_t               *num_layers_out,
+    uint32_t               *hw_layers_out,
+    uint32_t               *cpu_layers_out,
+    uint32_t               *arena_bytes_out);
+
+int      litenpu_runner_run_multi(
+    litenpu_runner_t          *runner,
+    const litenpu_runner_in_t *inputs,
+    uint32_t                   num_inputs,
+    litenpu_runner_out_t      *outputs,
+    uint32_t                   num_outputs,
+    litenpu_run_stats_t       *stats_out);
+
+int      litenpu_runner_run(
+    litenpu_runner_t    *runner,
+    const void          *in_data,
+    size_t               in_bytes,
+    void                *out_data,
+    size_t               out_bytes,
+    litenpu_run_stats_t *stats_out);
+
+bool     litenpu_runner_can_accel_layer(
+    litenpu_device_t           *dev,
+    const litenpu_layer_desc_t *layer,
+    uint32_t                    core_id);
+
+bool     litenpu_can_accel_op(
+    litenpu_device_t *dev,
+    litenpu_op_type_t op_type,
+    uint8_t           in_dtype,
+    uint8_t           w_dtype,
+    uint8_t           out_dtype,
+    bool              asym_w_zp,
+    bool              fused_lut,
+    uint32_t          in_c,
+    uint32_t          kh,
+    uint32_t          kw,
+    uint32_t          sh,
+    uint32_t          sw);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LITENPU_DRV_RUNNER_H */

@@ -146,6 +146,18 @@ typedef struct {
     uint8_t                        cmdq_ring_order;      /* Ring order `[5..16]` when `cmdq_ring_host` is supplied */
 } litenpu_pool_cfg_t;
 
+/* Optional OS Platform Hooks (Host Allocator & Mutex; NULL on Bare-Metal) -------------------- */
+
+typedef struct {
+    void  *user_ctx;
+    void *(*host_alloc)(void *user_ctx, size_t size, size_t align);
+    void  (*host_free)(void *user_ctx, void *ptr);
+    int   (*mutex_init)(void *user_ctx, void **mtx_out);
+    void  (*mutex_lock)(void *user_ctx, void *mtx);
+    void  (*mutex_unlock)(void *user_ctx, void *mtx);
+    void  (*mutex_destroy)(void *user_ctx, void *mtx);
+} litenpu_platform_hooks_t;
+
 /* Thin Multi-Core Backend Virtual Function Table (`litenpu_backend_ops_t`) --------------------- */
 
 typedef struct litenpu_backend_ops {

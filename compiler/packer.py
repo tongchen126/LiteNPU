@@ -25,6 +25,7 @@ from litenpu.common import (
     PackageHeader,
     align_up,
     compute_crc32,
+    pack_package_io_bindings,
 )
 from litenpu.compiler.frontend_onnx import extract_onnx_qdq_graph
 from litenpu.compiler.ir import GraphIR
@@ -69,13 +70,28 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
     total_aligned = align_up(total_unaligned, LITENPU_ALIGN_BYTES)
     pad_end = b"\x00" * (total_aligned - total_unaligned)
 
+    n_in = len(lowered.input_names) if lowered.input_names else 1
+    n_out = len(lowered.output_names) if lowered.output_names else 1
+    is_multi_io = (n_in != 1 or n_out != 1) and len(lowered.io_bindings) > 0
+    if is_multi_io:
+        if len(lowered.io_bindings) > 127:
+            raise ValueError(
+                f"PackageHeader encodes num_io_bindings as int8 (<= 127); got {len(lowered.io_bindings)}."
+            )
+        io_trailer_bytes = pack_package_io_bindings(lowered.io_bindings)
+        hdr_reserved_u8 = len(lowered.io_bindings)
+    else:
+        io_trailer_bytes = b""
+        hdr_reserved_u8 = 0
+
     payload = (
         layers_bytes +
         pad_after_layers +
         lowered.weights_blob +
         pad_after_weights +
         lowered.epilogue_blob +
-        pad_end
+        pad_end +
+        io_trailer_bytes
     )
     payload_crc = compute_crc32(payload)
 
@@ -93,7 +109,7 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
         tile_m          = lowered.hw_config.tile_m,
         tile_n          = lowered.hw_config.tile_n,
         tile_k          = lowered.hw_config.tile_k,
-        reserved_u8     = lowered.hw_config.simd_k,
+        reserved_u8     = hdr_reserved_u8,
         input_dtype     = int(lowered.input_dtype),
         output_dtype    = int(lowered.output_dtype),
         input_zp        = lowered.input_zp,
@@ -203,8 +219,9 @@ def compute_layer_ops(layer_descs: list[LayerDesc], tile_m: int = 16) -> dict:
         n_logical = int(d.out_c)
         if d.op_type in (int(OpType.GEMM), int(OpType.CONV2D)):
             if d.op_type == int(OpType.CONV2D):
-                kh = max((d.kernel_packed >> 12) & 0xF, 1)
-                kw = max((d.kernel_packed >> 8) & 0xF, 1)
+                kh_u, kw_u, _, _ = d.unpack_kernel()
+                kh = max(kh_u, 1)
+                kw = max(kw_u, 1)
                 groups = max(1, int(d.aux_u16))
                 k_logical = kh * kw * (int(d.in_c) // groups)
             else:
@@ -228,8 +245,9 @@ def compute_layer_ops(layer_descs: list[LayerDesc], tile_m: int = 16) -> dict:
             m_pad_tot = batch * align_up(m_per, tm)
             padded_macs += m_pad_tot * int(d.n_padded) * int(d.k_padded)
         elif d.op_type == int(OpType.DEPTHWISE_CONV2D):
-            kh = max((d.kernel_packed >> 12) & 0xF, 1)
-            kw = max((d.kernel_packed >> 8) & 0xF, 1)
+            kh_u, kw_u, _, _ = d.unpack_kernel()
+            kh = max(kh_u, 1)
+            kw = max(kw_u, 1)
             logical_macs += m_logical * n_logical * (kh * kw)
             padded_macs += int(d.m_padded) * int(d.n_padded) * (kh * kw)
         elif d.op_type in (
@@ -255,6 +273,7 @@ def compute_layer_ops(layer_descs: list[LayerDesc], tile_m: int = 16) -> dict:
             int(OpType.MAXPOOL2D),
             int(OpType.AVGPOOL2D),
             int(OpType.GLOBAL_AVGPOOL2D),
+            int(OpType.GLOBAL_MAXPOOL2D),
             int(OpType.ELEMWISE_ADD),
             int(OpType.ELEMWISE_MUL),
             int(OpType.LUT_ACT),
@@ -308,6 +327,9 @@ def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len:
         "weights_bytes":         header.weights_bytes,
         "epilogue_offset":       header.epilogue_offset,
         "epilogue_bytes":        header.epilogue_bytes,
+        "num_io_bindings":       int(header.reserved_u8),
+        "input_names":           list(lowered.input_names) if lowered.input_names else [],
+        "output_names":          list(lowered.output_names) if lowered.output_names else [],
         **compute_layer_ops(lowered.layer_descs, tile_m=lowered.hw_config.tile_m),
     }
 

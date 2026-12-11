@@ -1,0 +1,190 @@
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * L4 Baremetal / Linux Session, Immutable Model, Framework Tensor View Binding,
+ * Shape-Keyed Cache, and 3-Function ExecuTorch/Runtime Delegate C API.
+ */
+
+#ifndef LITENPU_DRV_SESSION_H
+#define LITENPU_DRV_SESSION_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "litenpu_driver.h"
+#include "litenpu_hw_regs.h"
+#include "litenpu_runner.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Constants & Limits --------------------------------------------------------------------------- */
+
+#define LITENPU_TENSOR_MAX_DIMS      6u
+#define LITENPU_SESSION_SHAPE_CACHE  8u
+#define LITENPU_SESSION_ERR_CAP      256u
+
+/* Immutable Model Handle (`litenpu_model_t`) & Configuration ----------------------------------- */
+
+typedef struct litenpu_model litenpu_model_t;
+
+typedef struct {
+    litenpu_fallback_policy_t fallback_policy;
+    uint32_t                  preferred_core;
+    uint32_t                  timeout_ms;
+    bool                      enable_hw_baking;
+    bool                      copy_pkg_blob;
+} litenpu_model_cfg_t;
+
+void litenpu_model_cfg_init_default(litenpu_model_cfg_t *cfg);
+
+int  litenpu_model_load_buffer(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_model_t          **model_out);
+
+#ifndef LITENPU_FREESTANDING
+int  litenpu_model_load_file(
+    litenpu_device_t          *dev,
+    const char                *path,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_model_t          **model_out);
+#endif
+
+void litenpu_model_destroy(litenpu_model_t *model);
+
+uint32_t litenpu_model_num_inputs(const litenpu_model_t *model);
+uint32_t litenpu_model_num_outputs(const litenpu_model_t *model);
+
+int  litenpu_model_get_input_info(
+    const litenpu_model_t *model,
+    uint32_t               idx,
+    litenpu_io_info_t     *info_out);
+
+int  litenpu_model_get_output_info(
+    const litenpu_model_t *model,
+    uint32_t               idx,
+    litenpu_io_info_t     *info_out);
+
+int  litenpu_model_get_header(
+    const litenpu_model_t *model,
+    litenpu_pkg_header_t  *hdr_out);
+
+/* Per-Thread Execution Session (`litenpu_session_t`) & Configuration ----------------------------- */
+
+typedef struct litenpu_session litenpu_session_t;
+
+typedef struct {
+    bool                      override_runner_cfg;
+    litenpu_fallback_policy_t fallback_policy;
+    uint32_t                  preferred_core;
+    uint32_t                  timeout_ms;
+    bool                      enable_hw_baking;
+    bool                      thread_safe;
+    bool                      enable_shape_cache;
+    void                     *static_arena_buf;
+    size_t                    static_arena_bytes;
+    litenpu_hw_tile_desc_t   *static_desc_buf;
+    uint32_t                  static_desc_cap;
+    void                     *static_staging_buf;
+    size_t                    static_staging_bytes;
+} litenpu_session_cfg_t;
+
+void litenpu_session_cfg_init_default(litenpu_session_cfg_t *cfg);
+
+int  litenpu_session_create(
+    const litenpu_model_t       *model,
+    const litenpu_session_cfg_t *cfg,
+    litenpu_session_t          **sess_out);
+
+void litenpu_session_destroy(litenpu_session_t *sess);
+
+const char *litenpu_session_last_error(const litenpu_session_t *sess);
+
+/* Framework Tensor Binding (`litenpu_tensor_view_t`) --------------------------------------------- */
+
+typedef struct {
+    void              *data;
+    litenpu_dev_addr_t phys_addr;       /* `LITENPU_DEV_ADDR_INVALID` if unknown */
+    uint8_t            dtype;           /* `litenpu_dtype_t` */
+    uint32_t           ndim;            /* `1 .. LITENPU_TENSOR_MAX_DIMS` */
+    int64_t            shape[6];
+    int64_t            byte_strides[6]; /* All zeros = dense C-contiguous */
+    float              scale;           /* `<= 0.0f` = inherit model IO binding scale */
+    int32_t            zero_point;      /* Used with `scale > 0.0f` for boundary FP32 quant/dequant */
+} litenpu_tensor_view_t;
+
+static inline void litenpu_tensor_view_init(litenpu_tensor_view_t *view)
+{
+    uint32_t i;
+    if (view == NULL) {
+        return;
+    }
+    view->data       = NULL;
+    view->phys_addr  = LITENPU_DEV_ADDR_INVALID;
+    view->dtype      = (uint8_t)LITENPU_DTYPE_INT8;
+    view->ndim       = 0u;
+    view->scale      = 0.0f;
+    view->zero_point = 0;
+    for (i = 0u; i < LITENPU_TENSOR_MAX_DIMS; ++i) {
+        view->shape[i]        = 0;
+        view->byte_strides[i] = 0;
+    }
+}
+
+int litenpu_session_run(
+    litenpu_session_t           *sess,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_run_stats_t         *stats_out);
+
+/* Baremetal Batch Convenience API -------------------------------------------------------------- */
+
+int litenpu_bm_model_run_batch(
+    litenpu_session_t   *sess,
+    const void          *batch_in,
+    uint32_t             batch_size,
+    uint32_t             sample_in_bytes,
+    void                *batch_out,
+    uint32_t             sample_out_bytes,
+    litenpu_run_stats_t *stats_out);
+
+/* ExecuTorch-Ready 3-Function C Delegate API (`litenpu_delegate_t`) ---------------------------- */
+
+typedef struct litenpu_delegate litenpu_delegate_t;
+
+int  litenpu_delegate_init(
+    const char                *device_uri,
+    const void                *blob,
+    size_t                     blob_bytes,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_delegate_t       **out);
+
+int  litenpu_delegate_execute(
+    litenpu_delegate_t          *dlg,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_run_stats_t         *stats_out);
+
+void litenpu_delegate_destroy(litenpu_delegate_t *dlg);
+
+const char *litenpu_delegate_last_error(const litenpu_delegate_t *dlg);
+uint32_t    litenpu_delegate_num_inputs(const litenpu_delegate_t *dlg);
+uint32_t    litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LITENPU_DRV_SESSION_H */

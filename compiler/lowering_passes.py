@@ -12,6 +12,7 @@ import numpy as np
 
 from litenpu.common import (
     LITENPU_ALIGN_BYTES,
+    PAD_MODE_CONSTANT,
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
     AddrSpaceID,
@@ -57,7 +58,13 @@ _SPATIAL_POOL_OPS = (
     OpType.MAXPOOL2D,
     OpType.AVGPOOL2D,
     OpType.GLOBAL_AVGPOOL2D,
+    OpType.GLOBAL_MAXPOOL2D,
 )
+
+
+def _as_name_tuple(names: str | list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Normalize a single tensor name or sequence of tensor names to a tuple."""
+    return (names,) if isinstance(names, str) else tuple(names)
 
 
 def _resolve_alias_root(alias_parent: dict[str, str], tname: str) -> str:
@@ -94,8 +101,8 @@ def _decompose_conv_transpose_layers(
             ly.group == 1 and
             1 <= sh <= 15 and
             1 <= sw <= 15 and
-            1 <= sub_kh <= 15 and
-            1 <= sub_kw <= 15 and
+            1 <= sub_kh <= 31 and
+            1 <= sub_kw <= 31 and
             sub_out_c <= 65535
         )
         if not can_decompose:
@@ -382,233 +389,258 @@ def _decompose_conv_transpose_layers(
 def _insert_spatial2d_entry_pad_if_needed(
     layers: list[LayerIR],
     tensors: dict[str, TensorIR],
-    input_name: str,
+    input_name: str | list[str] | tuple[str, ...],
     hw_config: HardwareConfig,
 ) -> tuple[list[LayerIR], dict[str, TensorIR]]:
     """Insert a fast 16B channel-align `PAD` on unaligned entry tensors consumed by `SPATIAL2D` ops."""
     if HWFeature.SPATIAL2D not in hw_config.features:
         return layers, tensors
 
-    dma_bytes        = hw_config.dma_bus_width // 8
-    tk, tn           = hw_config.tile_k, hw_config.tile_n
-    t_in             = tensors[input_name]
-    in_h, in_w, in_c = t_in.shape_nhwc
-    if (in_c % max(dma_bytes, tk, tn)) == 0 or (in_h * in_w) <= 1:
-        return layers, tensors
+    dma_bytes = hw_config.dma_bus_width // 8
+    tk, tn    = hw_config.tile_k, hw_config.tile_n
+    cur_layers  = layers
+    cur_tensors = dict(tensors)
 
-    c_aligned = align_up(in_c, max(dma_bytes, tk, tn))
+    for in_name in _as_name_tuple(input_name):
+        t_in             = cur_tensors[in_name]
+        in_h, in_w, in_c = t_in.shape_nhwc
+        if (in_c % max(dma_bytes, tk, tn)) == 0 or (in_h * in_w) <= 1:
+            continue
 
-    def _wants_spatial2d_on_entry(ly: LayerIR) -> bool:
-        if not ly.inputs or ly.inputs[0] != input_name:
+        c_aligned = align_up(in_c, max(dma_bytes, tk, tn))
+
+        def _wants_spatial2d_on_entry(ly: LayerIR, _in_n: str = in_name, _c_al: int = c_aligned, _ih: int = in_h, _iw: int = in_w) -> bool:
+            if not ly.inputs or ly.inputs[0] != _in_n:
+                return False
+            if ly.group_size > 0:
+                return False
+            if ly.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
+                return False
+            pre_dt = ly.pre_lut_dtype if (ly.fused_lut and ly.pre_lut_dtype is not None) else ly.out_dtype
+            if (ly.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or ly.asym_w_zp != 0 or ly.fused_lut) and HWFeature.POINTWISE not in hw_config.features:
+                return False
+            kh, kw       = ly.kernel_shape
+            sh, sw       = ly.strides
+            dh, dw       = ly.dilations
+            pt, pl, _, _ = ly.pads
+            if ly.op_type == OpType.CONV2D and ly.group == 1:
+                is_spatial = (kh, kw) != (1, 1) or (sh, sw) != (1, 1) or ly.pads != (0, 0, 0, 0) or (dh, dw) != (1, 1)
+                return (
+                    is_spatial and
+                    1 <= kh <= 31 and 1 <= kw <= 31 and
+                    1 <= sh <= 31 and 1 <= sw <= 31 and
+                    1 <= dh <= 15 and 1 <= dw <= 15 and
+                    pt <= 255 and pl <= 255 and
+                    _ih <= 65535 and _iw <= 65535 and ly.out_w <= 65535 and
+                    (kh * kw * _c_al) <= 65535
+                )
             return False
-        if ly.group_size > 0:
-            return False
-        if ly.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
-            return False
-        kh, kw       = ly.kernel_shape
-        sh, sw       = ly.strides
-        dh, dw       = ly.dilations
-        pt, pl, _, _ = ly.pads
-        if ly.op_type == OpType.CONV2D and ly.group == 1:
-            is_spatial = (kh, kw) != (1, 1) or (sh, sw) != (1, 1) or ly.pads != (0, 0, 0, 0) or (dh, dw) != (1, 1)
-            return (
-                is_spatial and
-                1 <= kh <= 15 and 1 <= kw <= 15 and
-                1 <= sh <= 15 and 1 <= sw <= 15 and
-                1 <= dh <= 15 and 1 <= dw <= 15 and
-                pt <= 255 and pl <= 255 and
-                in_h <= 65535 and in_w <= 65535 and ly.out_w <= 65535 and
-                (kh * kw * c_aligned) <= 65535
-            )
-        return False
 
-    if not any(_wants_spatial2d_on_entry(ly) for ly in layers):
-        return layers, tensors
+        if not any(_wants_spatial2d_on_entry(ly) for ly in cur_layers):
+            continue
 
-    pad_name    = f"{input_name}__ch_pad16"
-    out_tensors = dict(tensors)
-    out_tensors[pad_name] = TensorIR(
-        name            = pad_name,
-        shape_nhwc      = (in_h, in_w, c_aligned),
-        dtype           = t_in.dtype,
-        quant_scheme    = t_in.quant_scheme,
-        scale           = t_in.scale.copy(),
-        zero_point      = int(t_in.zero_point),
-        orig_nchw_shape = (1, c_aligned, in_h, in_w),
-    )
+        pad_name = f"{in_name}__ch_pad16"
+        cur_tensors[pad_name] = TensorIR(
+            name            = pad_name,
+            shape_nhwc      = (in_h, in_w, c_aligned),
+            dtype           = t_in.dtype,
+            quant_scheme    = t_in.quant_scheme,
+            scale           = t_in.scale.copy(),
+            zero_point      = int(t_in.zero_point),
+            orig_nchw_shape = (1, c_aligned, in_h, in_w),
+        )
 
-    pad_layer = LayerIR(
-        name         = "entry_ch_align_pad",
-        op_type      = OpType.PAD,
-        inputs       = [input_name],
-        output       = pad_name,
-        in_dtype     = t_in.dtype,
-        out_dtype    = t_in.dtype,
-        quant_scheme = t_in.quant_scheme,
-        in_h         = in_h,
-        in_w         = in_w,
-        in_c         = in_c,
-        out_h        = in_h,
-        out_w        = in_w,
-        out_c        = c_aligned,
-        pads         = (0, 0, 0, 0),
-        pad_channels = (0, c_aligned - in_c),
-        aux_offset   = 0,
-        pad_value    = int(t_in.zero_point) & 0xFF,
-        in_zp        = int(t_in.zero_point),
-        out_zp       = int(t_in.zero_point),
-        in1_scale    = float(t_in.scale.reshape(-1)[0]),
-        out_scale    = float(t_in.scale.reshape(-1)[0]),
-    )
+        pad_layer = LayerIR(
+            name         = f"entry_ch_align_pad_{in_name}" if len(_as_name_tuple(input_name)) > 1 else "entry_ch_align_pad",
+            op_type      = OpType.PAD,
+            inputs       = [in_name],
+            output       = pad_name,
+            in_dtype     = t_in.dtype,
+            out_dtype    = t_in.dtype,
+            quant_scheme = t_in.quant_scheme,
+            in_h         = in_h,
+            in_w         = in_w,
+            in_c         = in_c,
+            out_h        = in_h,
+            out_w        = in_w,
+            out_c        = c_aligned,
+            pads         = (0, 0, 0, 0),
+            pad_channels = (0, c_aligned - in_c),
+            aux_offset   = 0,
+            pad_value    = int(t_in.zero_point) & 0xFF,
+            in_zp        = int(t_in.zero_point),
+            out_zp       = int(t_in.zero_point),
+            in1_scale    = float(t_in.scale.reshape(-1)[0]),
+            out_scale    = float(t_in.scale.reshape(-1)[0]),
+        )
 
-    new_layers: list[LayerIR] = [pad_layer]
-    for ly in layers:
-        if _wants_spatial2d_on_entry(ly) and ly.op_type == OpType.CONV2D and ly.group == 1:
-            kh, kw = ly.kernel_shape
-            w_4d   = ly.weights_nhwc_i8.reshape(ly.out_c, kh, kw, in_c)
-            w_ext  = np.zeros((ly.out_c, kh, kw, c_aligned), dtype=np.int8)
-            if ly.w_dtype == DType.INT4:
-                if ly.w_zp_s8 is not None:
-                    zp_c                  = np.broadcast_to(ly.w_zp_s8, (ly.out_c,)).astype(np.int8)
+        new_layers: list[LayerIR] = [pad_layer]
+        for ly in cur_layers:
+            if _wants_spatial2d_on_entry(ly) and ly.op_type == OpType.CONV2D and ly.group == 1:
+                kh, kw = ly.kernel_shape
+                w_4d   = ly.weights_nhwc_i8.reshape(ly.out_c, kh, kw, in_c)
+                w_ext  = np.zeros((ly.out_c, kh, kw, c_aligned), dtype=np.int8)
+                if ly.w_dtype == DType.INT4:
+                    if ly.w_zp_s8 is not None:
+                        zp_c                  = np.broadcast_to(ly.w_zp_s8, (ly.out_c,)).astype(np.int8)
+                        w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
+                elif ly.w_dtype == DType.UINT4:
+                    if ly.w_zp_raw is not None:
+                        zp_c                  = np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).astype(np.int8)
+                        w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
+                    else:
+                        w_ext[:, :, :, in_c:] = np.int8(8)
+                elif ly.w_zp_raw is not None:
+                    zp_c                  = np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).view(np.int8)
                     w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
-            elif ly.w_dtype == DType.UINT4:
-                if ly.w_zp_raw is not None:
-                    zp_c                  = np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).astype(np.int8)
-                    w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
-                else:
-                    w_ext[:, :, :, in_c:] = np.int8(8)
-            elif ly.w_zp_raw is not None:
-                zp_c                  = np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).view(np.int8)
-                w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
-            elif ly.w_dtype == DType.UINT8:
-                w_ext[:, :, :, in_c:] = np.uint8(128).view(np.int8)
-            w_ext[:, :, :, :in_c] = w_4d
-            new_layers.append(replace(
-                ly,
-                inputs          = [pad_name, *ly.inputs[1:]],
-                in_c            = c_aligned,
-                weights_nhwc_i8 = np.ascontiguousarray(w_ext.reshape(ly.out_c, kh * kw * c_aligned)),
-            ))
-        else:
-            new_layers.append(ly)
+                elif ly.w_dtype == DType.UINT8:
+                    w_ext[:, :, :, in_c:] = np.uint8(128).view(np.int8)
+                w_ext[:, :, :, :in_c] = w_4d
+                new_layers.append(replace(
+                    ly,
+                    inputs          = [pad_name, *ly.inputs[1:]],
+                    in_c            = c_aligned,
+                    weights_nhwc_i8 = np.ascontiguousarray(w_ext.reshape(ly.out_c, kh * kw * c_aligned)),
+                ))
+            else:
+                new_layers.append(ly)
+        cur_layers = new_layers
 
-    return new_layers, out_tensors
+    return cur_layers, cur_tensors
 
 
 def _insert_transformer_entry_stride_pad_if_needed(
     layers: list[LayerIR],
     tensors: dict[str, TensorIR],
-    input_name: str,
-    output_name: str,
+    input_name: str | list[str] | tuple[str, ...],
+    output_name: str | list[str] | tuple[str, ...],
     hw_config: HardwareConfig,
 ) -> tuple[list[LayerIR], dict[str, TensorIR]]:
     """Scatter unaligned multi-row entry tensors to `STRIDED_OUT` when consumed by `TRANSFORMER` HW ops."""
-    if HWFeature.TRANSFORMER not in hw_config.features or input_name == output_name:
+    if HWFeature.TRANSFORMER not in hw_config.features:
         return layers, tensors
 
-    dma_bytes        = hw_config.dma_bus_width // 8
-    tm, tn, tk       = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
-    t_in             = tensors[input_name]
-    in_h, in_w, in_c = t_in.shape_nhwc
-    s_aligned        = align_up(in_c, tn)
-    if (
-        (in_h * in_w) <= 1 or
-        s_aligned <= in_c or
-        (s_aligned % dma_bytes) != 0 or
-        t_in.dtype not in hw_config.supported_dtypes
-    ):
-        return layers, tensors
+    dma_bytes    = hw_config.dma_bus_width // 8
+    tm, tn, tk   = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
+    has_pw       = HWFeature.POINTWISE in hw_config.features
+    max_norm_rb  = int(hw_config.norm_max_row_bytes)
+    out_name_set = set(_as_name_tuple(output_name))
+    cur_layers   = layers
+    cur_tensors  = dict(tensors)
 
-    has_pw = HWFeature.POINTWISE in hw_config.features
+    for in_name in _as_name_tuple(input_name):
+        if in_name in out_name_set:
+            continue
+        t_in             = cur_tensors[in_name]
+        in_h, in_w, in_c = t_in.shape_nhwc
+        s_aligned        = align_up(in_c, tn)
+        if (
+            (in_h * in_w) <= 1 or
+            s_aligned <= in_c or
+            (s_aligned % dma_bytes) != 0 or
+            t_in.dtype not in hw_config.supported_dtypes
+        ):
+            continue
 
-    def _unlocks_tf_hw(ly: LayerIR) -> bool:
-        if input_name not in ly.inputs:
-            return False
-        if ly.op_type in (OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX):
-            rb = align_up(in_c, dma_bytes)
-            return (
-                not ly.fused_lut and
-                1 <= in_c <= 2048 and
-                rb <= 2048 and
-                s_aligned >= rb and
-                ly.out_dtype in hw_config.supported_dtypes
-            )
-        if ly.op_type == OpType.BATCHED_MATMUL:
-            pre_dt = ly.pre_lut_dtype if (ly.fused_lut and ly.pre_lut_dtype is not None) else ly.out_dtype
-            if (ly.fused_lut or ly.in_dtype == DType.UINT8 or ly.in2_dtype == DType.UINT8 or pre_dt == DType.UINT8) and not has_pw:
+        def _unlocks_tf_hw(
+            ly: LayerIR,
+            _in_n: str = in_name,
+            _in_c: int = in_c,
+            _s_al: int = s_aligned,
+        ) -> bool:
+            if _in_n not in ly.inputs:
                 return False
-            need_align = align_up(in_c, tk) if (ly.inputs[0] == input_name or ly.transpose_b) else align_up(in_c, tn)
-            return s_aligned >= need_align
-        if ly.op_type == OpType.TRANSPOSE_2D and ly.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
-            return (
-                not ly.fused_lut and
-                tm >= dma_bytes and (tm % dma_bytes) == 0 and
-                tn >= dma_bytes and (tn % dma_bytes) == 0 and
-                ly.out_dtype in hw_config.supported_dtypes
-            )
-        return False
+            if ly.op_type in (OpType.LAYERNORM, OpType.RMSNORM, OpType.SOFTMAX):
+                rb = align_up(_in_c, dma_bytes)
+                return (
+                    not ly.fused_lut and
+                    1 <= _in_c <= max_norm_rb and
+                    rb <= max_norm_rb and
+                    _s_al >= rb and
+                    ly.out_dtype in hw_config.supported_dtypes
+                )
+            if ly.op_type == OpType.BATCHED_MATMUL:
+                pre_dt = ly.pre_lut_dtype if (ly.fused_lut and ly.pre_lut_dtype is not None) else ly.out_dtype
+                if (ly.fused_lut or ly.in_dtype == DType.UINT8 or ly.in2_dtype == DType.UINT8 or pre_dt == DType.UINT8) and not has_pw:
+                    return False
+                need_align = align_up(_in_c, tk) if (ly.inputs[0] == _in_n or ly.transpose_b) else align_up(_in_c, tn)
+                return _s_al >= need_align
+            if ly.op_type == OpType.TRANSPOSE_2D and ly.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
+                return (
+                    not ly.fused_lut and
+                    tm >= dma_bytes and (tm % dma_bytes) == 0 and
+                    tn >= dma_bytes and (tn % dma_bytes) == 0 and
+                    ly.out_dtype in hw_config.supported_dtypes
+                )
+            return False
 
-    if not any(_unlocks_tf_hw(ly) for ly in layers):
-        return layers, tensors
+        if not any(_unlocks_tf_hw(ly) for ly in cur_layers):
+            continue
 
-    pad_name    = f"{input_name}__tf_strided"
-    out_tensors = dict(tensors)
-    out_tensors[pad_name] = TensorIR(
-        name          = pad_name,
-        shape_nhwc    = (in_h, in_w, in_c),
-        dtype         = t_in.dtype,
-        quant_scheme  = t_in.quant_scheme,
-        scale         = t_in.scale.copy(),
-        zero_point    = int(t_in.zero_point),
-        logical_shape = t_in.logical_shape,
-    )
-    pad_layer = LayerIR(
-        name         = "entry_tf_stride_pad",
-        op_type      = OpType.PAD,
-        inputs       = [input_name],
-        output       = pad_name,
-        in_dtype     = t_in.dtype,
-        out_dtype    = t_in.dtype,
-        quant_scheme = t_in.quant_scheme,
-        in_h         = in_h,
-        in_w         = in_w,
-        in_c         = in_c,
-        out_h        = in_h,
-        out_w        = in_w,
-        out_c        = in_c,
-        pads         = (0, 0, 0, 0),
-        pad_channels = (0, 0),
-        aux_offset   = 0,
-        pad_value    = int(t_in.zero_point) & 0xFF,
-        in_zp        = int(t_in.zero_point),
-        out_zp       = int(t_in.zero_point),
-        in1_scale    = float(t_in.scale.reshape(-1)[0]),
-        out_scale    = float(t_in.scale.reshape(-1)[0]),
-    )
-    new_layers: list[LayerIR] = [pad_layer]
-    for ly in layers:
-        if _unlocks_tf_hw(ly):
-            new_layers.append(replace(
-                ly,
-                inputs=[pad_name if inp == input_name else inp for inp in ly.inputs],
-            ))
-        else:
-            new_layers.append(ly)
-    return new_layers, out_tensors
+        pad_name = f"{in_name}__tf_strided"
+        cur_tensors[pad_name] = TensorIR(
+            name          = pad_name,
+            shape_nhwc    = (in_h, in_w, in_c),
+            dtype         = t_in.dtype,
+            quant_scheme  = t_in.quant_scheme,
+            scale         = t_in.scale.copy(),
+            zero_point    = int(t_in.zero_point),
+            logical_shape = t_in.logical_shape,
+        )
+        pad_layer = LayerIR(
+            name         = f"entry_tf_stride_pad_{in_name}" if len(_as_name_tuple(input_name)) > 1 else "entry_tf_stride_pad",
+            op_type      = OpType.PAD,
+            inputs       = [in_name],
+            output       = pad_name,
+            in_dtype     = t_in.dtype,
+            out_dtype    = t_in.dtype,
+            quant_scheme = t_in.quant_scheme,
+            in_h         = in_h,
+            in_w         = in_w,
+            in_c         = in_c,
+            out_h        = in_h,
+            out_w        = in_w,
+            out_c        = in_c,
+            pads         = (0, 0, 0, 0),
+            pad_channels = (0, 0),
+            aux_offset   = 0,
+            pad_value    = int(t_in.zero_point) & 0xFF,
+            in_zp        = int(t_in.zero_point),
+            out_zp       = int(t_in.zero_point),
+            in1_scale    = float(t_in.scale.reshape(-1)[0]),
+            out_scale    = float(t_in.scale.reshape(-1)[0]),
+        )
+        new_layers: list[LayerIR] = [pad_layer]
+        for ly in cur_layers:
+            if _unlocks_tf_hw(ly):
+                new_layers.append(replace(
+                    ly,
+                    inputs=[pad_name if inp == in_name else inp for inp in ly.inputs],
+                ))
+            else:
+                new_layers.append(ly)
+        cur_layers = new_layers
+
+    return cur_layers, cur_tensors
 
 
 def _fuse_post_lut_layers(
     layers: list[LayerIR],
-    output_name: str,
+    output_name: str | list[str] | tuple[str, ...],
     hw_config: HardwareConfig,
 ) -> list[LayerIR]:
     """Fuse single-consumer `LUT_ACT` onto preceding `CONV2D` / `DW` / `GEMM` / `ADD` / `MUL` (and HW `POOL`)."""
+    # Do not fuse post-LUT when POINTWISE hardware is disabled; let both execute on CPU fallback.
+    if HWFeature.POINTWISE not in hw_config.features:
+        return layers
+
     has_sp2d   = HWFeature.SPATIAL2D in hw_config.features
     use_counts: dict[str, int] = {}
     for ly in layers:
         for inp in ly.inputs:
             use_counts[inp] = use_counts.get(inp, 0) + 1
-    use_counts[output_name] = use_counts.get(output_name, 0) + 1
+    for out_n in _as_name_tuple(output_name):
+        use_counts[out_n] = use_counts.get(out_n, 0) + 1
 
     fused: list[LayerIR] = []
     idx                  = 0
@@ -624,8 +656,8 @@ def _fuse_post_lut_layers(
             dma_b        = hw_config.dma_bus_width // 8
             c_ok         = (cur.in_c >= hw_config.tile_n and (cur.in_c % dma_b) == 0)
             win_ok       = (
-                cur.op_type == OpType.GLOBAL_AVGPOOL2D or
-                (1 <= kh <= 15 and 1 <= kw <= 15 and 1 <= sh <= 15 and 1 <= sw <= 15 and
+                cur.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.GLOBAL_MAXPOOL2D) or
+                (1 <= kh <= 31 and 1 <= kw <= 31 and 1 <= sh <= 31 and 1 <= sw <= 31 and
                  1 <= dh <= 15 and 1 <= dw <= 15 and pt <= 255 and pl <= 255)
             )
             can_fuse_cur = c_ok and win_ok and cur.in_h <= 65535 and cur.in_w <= 65535 and cur.out_w <= 65535
@@ -676,16 +708,18 @@ def _build_alias_map(layers: list[LayerIR]) -> tuple[dict[str, str], set[str]]:
 def _compute_strided_roots(
     layers: list[LayerIR],
     tensors: dict[str, TensorIR],
-    input_name: str,
-    output_name: str,
+    input_name: str | list[str] | tuple[str, ...],
+    output_name: str | list[str] | tuple[str, ...],
     hw_config: HardwareConfig,
     alias_parent: dict[str, str],
     reshaped_roots: set[str],
 ) -> set[str]:
     """Identify intermediate tensor roots eligible for A4 `STRIDED_OUT` (`align_up(C, tile_n)`)."""
     tn       = hw_config.tile_n
-    in_root  = _resolve_alias_root(alias_parent, input_name)
-    out_root = _resolve_alias_root(alias_parent, output_name)
+    io_roots = {
+        _resolve_alias_root(alias_parent, n)
+        for n in (*_as_name_tuple(input_name), *_as_name_tuple(output_name))
+    }
 
     producers_by_root: dict[str, list[LayerIR]] = {}
     for ly in layers:
@@ -695,12 +729,12 @@ def _compute_strided_roots(
 
     strided_roots: set[str] = set()
     for rname, prods in producers_by_root.items():
-        if rname in (in_root, out_root) or rname in reshaped_roots:
+        if rname in io_roots or rname in reshaped_roots:
             continue
         if len(prods) != 1:
             continue
         prod = prods[0]
-        if prod.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.ARGMAX):
+        if prod.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.GLOBAL_MAXPOOL2D, OpType.ARGMAX):
             continue
         if tensors[prod.output].dtype not in (DType.INT8, DType.UINT8):
             continue
@@ -734,6 +768,11 @@ def _is_direct_hw_gemm_consumer(layer: LayerIR, hw_config: HardwareConfig) -> bo
         return False
     if layer.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
         return False
+    pre_dt = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
+    if (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.asym_w_zp != 0 or layer.fused_lut) and (
+        HWFeature.POINTWISE not in hw_config.features
+    ):
+        return False
     if max(1, int(layer.group)) != 1:
         return False
     if layer.op_type == OpType.CONV2D:
@@ -749,8 +788,8 @@ def _is_direct_hw_gemm_consumer(layer: LayerIR, hw_config: HardwareConfig) -> bo
 def _compute_tile_blocked_roots(
     layers: list[LayerIR],
     tensors: dict[str, TensorIR],
-    input_name: str,
-    output_name: str,
+    input_name: str | list[str] | tuple[str, ...],
+    output_name: str | list[str] | tuple[str, ...],
     hw_config: HardwareConfig,
     alias_parent: dict[str, str],
     reshaped_roots: set[str],
@@ -760,9 +799,12 @@ def _compute_tile_blocked_roots(
     if not enabled or hw_config.tile_n != hw_config.tile_k:
         return set()
 
-    in_root    = _resolve_alias_root(alias_parent, input_name)
-    out_root   = _resolve_alias_root(alias_parent, output_name)
+    io_roots = {
+        _resolve_alias_root(alias_parent, n)
+        for n in (*_as_name_tuple(input_name), *_as_name_tuple(output_name))
+    }
     has_lowbit = HWFeature.LOWBIT in hw_config.features
+    has_pw     = HWFeature.POINTWISE in hw_config.features
 
     producers_by_root: dict[str, list[LayerIR]] = {}
     consumers_by_root: dict[str, list[tuple[LayerIR, int]]] = {}
@@ -775,12 +817,15 @@ def _compute_tile_blocked_roots(
 
     tile_blocked_roots: set[str] = set()
     for rname, prods in producers_by_root.items():
-        if rname in (in_root, out_root) or rname in reshaped_roots or len(prods) != 1:
+        if rname in io_roots or rname in reshaped_roots or len(prods) != 1:
             continue
         prod = prods[0]
         if prod.op_type not in (OpType.GEMM, OpType.CONV2D):
             continue
         if prod.w_dtype in (DType.INT4, DType.UINT4) and not has_lowbit:
+            continue
+        pre_dt = prod.pre_lut_dtype if (prod.fused_lut and prod.pre_lut_dtype is not None) else prod.out_dtype
+        if (prod.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or prod.asym_w_zp != 0 or prod.fused_lut) and not has_pw:
             continue
         if max(1, int(prod.group)) != 1:
             continue
@@ -799,8 +844,8 @@ def _compute_tile_blocked_roots(
 def _compute_pad64_roots(
     layers: list[LayerIR],
     tensors: dict[str, TensorIR],
-    input_name: str,
-    output_name: str,
+    input_name: str | list[str] | tuple[str, ...],
+    output_name: str | list[str] | tuple[str, ...],
     hw_config: HardwareConfig,
     alias_parent: dict[str, str],
     reshaped_roots: set[str],
@@ -813,8 +858,10 @@ def _compute_pad64_roots(
         return set()
 
     tn       = hw_config.tile_n
-    in_root  = _resolve_alias_root(alias_parent, input_name)
-    out_root = _resolve_alias_root(alias_parent, output_name)
+    io_roots = {
+        _resolve_alias_root(alias_parent, n)
+        for n in (*_as_name_tuple(input_name), *_as_name_tuple(output_name))
+    }
 
     producers_by_root: dict[str, list[LayerIR]] = {}
     consumers_by_root: dict[str, list[LayerIR]] = {}
@@ -828,14 +875,14 @@ def _compute_pad64_roots(
     pad64_roots: set[str] = set()
     for rname, prods in producers_by_root.items():
         if (
-            rname in (in_root, out_root) or
+            rname in io_roots or
             rname in reshaped_roots or
             rname in tile_blocked_roots or
             len(prods) != 1
         ):
             continue
         prod = prods[0]
-        if prod.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.ARGMAX, OpType.CONV_TRANSPOSE2D):
+        if prod.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.GLOBAL_MAXPOOL2D, OpType.ARGMAX, OpType.CONV_TRANSPOSE2D):
             continue
         if (
             prod.op_type == OpType.TRANSPOSE_2D and
@@ -885,7 +932,7 @@ def _conv_can_use_spatial_im2col(
     pt, pl, _, _ = layer.pads
     if (kh, kw) == (1, 1) and (sh, sw) == (1, 1) and layer.pads == (0, 0, 0, 0) and (dh, dw) == (1, 1):
         return False
-    if not (1 <= kh <= 15 and 1 <= kw <= 15 and 1 <= sh <= 15 and 1 <= sw <= 15 and 1 <= dh <= 15 and 1 <= dw <= 15):
+    if not (1 <= kh <= 31 and 1 <= kw <= 31 and 1 <= sh <= 31 and 1 <= sw <= 31 and 1 <= dh <= 15 and 1 <= dw <= 15):
         return False
     if pt > 255 or pl > 255 or layer.in_h > 65535 or layer.in_w > 65535 or layer.out_w > 65535:
         return False
@@ -917,25 +964,30 @@ def _spatial_dw_or_pool_can_hw(
     hw_config: HardwareConfig,
     src_is_pad64: bool = False,
 ) -> bool:
-    """Return True when `DEPTHWISE_CONV2D` / `MAXPOOL2D` / `AVGPOOL2D` / `GLOBAL_AVGPOOL2D` runs on HW."""
+    """Return True when `DEPTHWISE_CONV2D` / `MAXPOOL2D` / `AVGPOOL2D` / `GLOBAL_*POOL2D` runs on HW."""
     if HWFeature.SPATIAL2D not in hw_config.features:
+        return False
+    pre_dt = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
+    if (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut) and (
+        HWFeature.POINTWISE not in hw_config.features
+    ):
         return False
     tn        = hw_config.tile_n
     dma_bytes = hw_config.dma_bus_width // 8
     s1_stride = _tensor_root_stride(layer.in_c, tn, src_is_strided, src_is_pad64)
     if (s1_stride % dma_bytes) != 0 or s1_stride < tn:
         return False
-    if layer.in_h > 65535 or layer.in_w > 65535 or layer.out_w > 65535:
+    if layer.in_h > 65535 or layer.in_w > 65535 or layer.out_w > 65535 or layer.in_c > 65535:
         return False
-    if layer.op_type == OpType.GLOBAL_AVGPOOL2D:
+    if layer.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.GLOBAL_MAXPOOL2D):
         return True
     kh, kw       = layer.kernel_shape
     sh, sw       = layer.strides
     dh, dw       = layer.dilations
     pt, pl, _, _ = layer.pads
     return (
-        1 <= kh <= 15 and 1 <= kw <= 15 and
-        1 <= sh <= 15 and 1 <= sw <= 15 and
+        1 <= kh <= 31 and 1 <= kw <= 31 and
+        1 <= sh <= 31 and 1 <= sw <= 31 and
         1 <= dh <= 15 and 1 <= dw <= 15 and
         pt <= 255 and pl <= 255
     )
@@ -987,7 +1039,8 @@ def _bmm_dims(layer: LayerIR) -> tuple[int, int, int, int, int, int]:
     tot_m      = batch * m_per
     b_cols     = layer.in_c if layer.transpose_b else layer.out_c
     b_rows_pb  = layer.out_c if layer.transpose_b else layer.in_c
-    b_batches  = 1 if layer.broadcast_in2 else batch
+    kv_rep     = max(1, int(layer.kv_head_repeat))
+    b_batches  = 1 if layer.broadcast_in2 else max(1, batch // kv_rep)
     b_tot_rows = b_batches * b_rows_pb
     return batch, m_per, tot_m, b_cols, b_rows_pb, b_tot_rows
 
@@ -1143,9 +1196,10 @@ def _norm_or_softmax_can_hw(
     if layer.in_dtype not in hw_config.supported_dtypes or layer.out_dtype not in hw_config.supported_dtypes:
         return False
 
-    row_bytes = align_up(layer.in_c, dma_bytes)
-    m_rows    = layer.out_h * layer.out_w
-    if layer.in_c <= 0 or layer.in_c != layer.out_c or m_rows <= 0 or row_bytes > 2048:
+    row_bytes     = align_up(layer.in_c, dma_bytes)
+    m_rows        = layer.out_h * layer.out_w
+    max_row_bytes = int(hw_config.norm_max_row_bytes)
+    if layer.in_c <= 0 or layer.in_c != layer.out_c or m_rows <= 0 or row_bytes > max_row_bytes:
         return False
 
     s1_str     = _tensor_root_stride(layer.in_c, tn, in1_strided, in1_pad64)
@@ -1197,8 +1251,14 @@ def _classify_layer_hw_io(
     pre_dt    = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
 
     if layer.op_type in (OpType.CONV2D, OpType.GEMM):
-        is_w4  = layer.w_dtype in (DType.INT4, DType.UINT4)
-        can_hw = (not is_w4) or has_lowbit
+        is_w4    = layer.w_dtype in (DType.INT4, DType.UINT4)
+        needs_pw = (
+            layer.in_dtype == DType.UINT8 or
+            pre_dt == DType.UINT8 or
+            layer.asym_w_zp != 0 or
+            layer.fused_lut
+        )
+        can_hw   = ((not is_w4) or has_lowbit) and ((not needs_pw) or has_pointwise)
         if not can_hw:
             return False, False, 1.0
         groups       = max(1, int(layer.group)) if layer.op_type == OpType.CONV2D else 1
@@ -1211,12 +1271,16 @@ def _classify_layer_hw_io(
         n_tiles      = max(1, n_padded // tn)
         return (not needs_im2col), (not needs_comp), float(n_tiles)
 
-    if layer.op_type in (OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
+    if layer.op_type in (
+        OpType.DEPTHWISE_CONV2D,
+        OpType.MAXPOOL2D,
+        OpType.AVGPOOL2D,
+        OpType.GLOBAL_AVGPOOL2D,
+        OpType.GLOBAL_MAXPOOL2D,
+    ):
         if in1_tb or out_tb:
             return False, False, 1.0
         can_hw = has_spatial2d and _spatial_dw_or_pool_can_hw(layer, in1_str, hw_config, in1_p64)
-        if can_hw and (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut) and not has_pointwise:
-            can_hw = False
         if not can_hw:
             return False, False, 1.0
         n_padded   = align_up(layer.out_c, tn)
@@ -1304,7 +1368,7 @@ def _classify_layer_hw_io(
         return can_hw, can_hw, 1.0
 
     if layer.op_type == OpType.PAD:
-        if in1_tb or out_tb or not has_pointwise:
+        if in1_tb or out_tb or not has_pointwise or layer.pad_mode != PAD_MODE_CONSTANT:
             return False, False, 1.0
         pc0, pc1 = layer.pad_channels
         can_hw   = (pc0 == 0 and pc1 == 0 and layer.out_h <= 65535 and s1_s == dst_s and (s1_s % dma_bytes == 0))
@@ -1316,7 +1380,7 @@ def _classify_layer_hw_io(
         sh, sw = layer.resize_scales
         can_hw = (
             1 <= sh <= 15 and 1 <= sw <= 15 and layer.in_h <= 65535 and layer.in_w <= 65535 and
-            s1_s == dst_s and (s1_s % dma_bytes == 0) and s1_s <= (tm * tk)
+            s1_s == dst_s and (s1_s % dma_bytes == 0) and s1_s <= int(hw_config.resize_max_pixel_bytes)
         )
         return can_hw, can_hw, 1.0
 
@@ -1554,8 +1618,8 @@ def _pack_liveness_pool(
 def _plan_static_arena(
     layers: list[LayerIR],
     tensors: dict[str, TensorIR],
-    input_name: str,
-    output_name: str,
+    input_name: str | list[str] | tuple[str, ...],
+    output_name: str | list[str] | tuple[str, ...],
     hw_config: HardwareConfig,
     alias_parent: dict[str, str],
     strided_roots: set[str],
@@ -1574,11 +1638,20 @@ def _plan_static_arena(
     birth: dict[str, int]     = {}
     death: dict[str, int]     = {}
 
-    in_root            = _resolve_alias_root(alias_parent, input_name)
-    out_root           = _resolve_alias_root(alias_parent, output_name)
-    root_size[in_root] = align_up(tensors[input_name].nbytes, LITENPU_ALIGN_BYTES)
-    birth[in_root]     = 0
-    death[in_root]     = 0
+    in_names  = _as_name_tuple(input_name)
+    out_names = _as_name_tuple(output_name)
+    in_roots  = {_resolve_alias_root(alias_parent, n) for n in in_names}
+    out_roots = {_resolve_alias_root(alias_parent, n) for n in out_names}
+    io_roots  = in_roots | out_roots
+
+    for in_n in in_names:
+        in_r            = _resolve_alias_root(alias_parent, in_n)
+        root_size[in_r] = max(
+            root_size.get(in_r, 0),
+            align_up(tensors[in_n].nbytes, LITENPU_ALIGN_BYTES),
+        )
+        birth[in_r] = 0
+        death[in_r] = max(death.get(in_r, 0), 0)
 
     max_scratch_bytes = 0
 
@@ -1607,7 +1680,17 @@ def _plan_static_arena(
             in_is_tb      = r_in in tb_roots
             src_s         = _tensor_root_stride(layer.in_c, tn, in_is_strided, in_is_p64)
             is_w4_lin     = layer.w_dtype in (DType.INT4, DType.UINT4)
-            can_hw_lin    = (not is_w4_lin) or (HWFeature.LOWBIT in hw_config.features)
+            pre_dt_lin    = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
+            needs_pw_lin  = (
+                layer.in_dtype == DType.UINT8 or
+                pre_dt_lin == DType.UINT8 or
+                layer.asym_w_zp != 0 or
+                layer.fused_lut
+            )
+            can_hw_lin = (
+                ((not is_w4_lin) or (HWFeature.LOWBIT in hw_config.features)) and
+                ((not needs_pw_lin) or (HWFeature.POINTWISE in hw_config.features))
+            )
             if not can_hw_lin:
                 req_out         = align_up(logical_out_bytes, LITENPU_ALIGN_BYTES)
                 in_req          = align_up((layer.in_h * layer.in_w) * src_s, LITENPU_ALIGN_BYTES)
@@ -1652,7 +1735,13 @@ def _plan_static_arena(
                     in_span         = ((m_pad - 1) * max(src_s, k_pad) + k_pad) if m_pad > 0 else 0
                     in_req          = align_up(max(m_rows * src_s, in_span), LITENPU_ALIGN_BYTES)
                     root_size[r_in] = max(root_size.get(r_in, 0), in_req)
-        elif layer.op_type in (OpType.DEPTHWISE_CONV2D, OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
+        elif layer.op_type in (
+            OpType.DEPTHWISE_CONV2D,
+            OpType.MAXPOOL2D,
+            OpType.AVGPOOL2D,
+            OpType.GLOBAL_AVGPOOL2D,
+            OpType.GLOBAL_MAXPOOL2D,
+        ):
             r_in      = _resolve_alias_root(alias_parent, layer.inputs[0])
             in_is_str = r_in in strided_roots
             in_is_p64 = r_in in p64_roots
@@ -1763,10 +1852,16 @@ def _plan_static_arena(
 
         root_size[r_out] = max(root_size.get(r_out, 0), req_out)
 
-    death[out_root] = num_layers + 1
+    for out_n in out_names:
+        out_r = _resolve_alias_root(alias_parent, out_n)
+        if out_r not in birth:
+            birth[out_r] = 0
+        if out_r not in root_size:
+            root_size[out_r] = align_up(tensors[out_n].nbytes, LITENPU_ALIGN_BYTES)
+        death[out_r] = num_layers + 1
 
     # Analyze pure-HW eligibility, traffic score, and safe in-place residual `ElemwiseAdd` reuse.
-    root_pure_hw: dict[str, bool]   = {r: (r not in (in_root, out_root)) for r in birth}
+    root_pure_hw: dict[str, bool]   = {r: (r not in io_roots) for r in birth}
     root_traffic: dict[str, float]  = {r: 0.0 for r in birth}
     inplace_cand: dict[str, str]    = {}
     prod_count: dict[str, int]      = {}
@@ -1805,8 +1900,9 @@ def _plan_static_arena(
             s1_st = _tensor_root_stride(ly.in_c, tn, r_in1 in strided_roots, r_in1 in p64_roots)
             ds_st = _tensor_root_stride(ly.out_c, tn, r_o in strided_roots, r_o in p64_roots)
             if (
-                r_in1 not in (in_root, out_root, r_in2, r_o) and
-                r_o not in (in_root, out_root) and
+                r_in1 not in io_roots and
+                r_in1 not in (r_in2, r_o) and
+                r_o not in io_roots and
                 r_in1 not in rsh_roots and r_o not in rsh_roots and
                 r_in1 not in tb_roots and r_o not in tb_roots and
                 birth.get(r_o) == step and

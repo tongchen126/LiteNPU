@@ -9,13 +9,23 @@
  */
 
 #include "litenpu_demo_suite.h"
+#include "litenpu_internal.h"
 
 /* Compile-Time Constants & Static Scratch Descriptors (Zero `malloc`) -------------------------- */
 
-#define DEMO_MAX_DESCS          256u
+#define DEMO_MAX_DESCS          512u
 #define DEMO_MAX_RELOCS         64u
 #define DEMO_MAX_PARALLEL_JOBS  (LITENPU_MAX_CORES * 2u)
 #define DEMO_WAIT_TIMEOUT_MS    5000u
+
+#define DEMO_POST_M             32u
+#define DEMO_POST_N             128u
+#define DEMO_POST_K             64u
+#define DEMO_POST_REPEATS       4u
+
+#define DEMO_W4_M               16u
+#define DEMO_W4_N               32u
+#define DEMO_W4_K               64u
 
 #define DEMO_MLP_M              19u
 #define DEMO_MLP_K1             48u
@@ -79,6 +89,45 @@ static uint32_t demo_align_up_u32(uint32_t val, uint32_t align)
     return ((val + align - 1u) / align) * align;
 }
 
+static uint64_t demo_udivmod64(uint64_t num, uint64_t den, uint64_t *rem_out)
+{
+    uint64_t quot = 0ULL;
+    uint64_t rem  = 0ULL;
+    int bit;
+
+    if (den == 0ULL) {
+        if (rem_out != NULL) {
+            *rem_out = 0ULL;
+        }
+        return 0ULL;
+    }
+    if ((num >> 32) == 0ULL && (den >> 32) == 0ULL) {
+        uint32_t n32 = (uint32_t)num;
+        uint32_t d32 = (uint32_t)den;
+        if (rem_out != NULL) {
+            *rem_out = (uint64_t)(n32 % d32);
+        }
+        return (uint64_t)(n32 / d32);
+    }
+    if (num < den) {
+        if (rem_out != NULL) {
+            *rem_out = num;
+        }
+        return 0ULL;
+    }
+    for (bit = 63; bit >= 0; --bit) {
+        rem = (rem << 1) | ((num >> (uint32_t)bit) & 1ULL);
+        if (rem >= den) {
+            rem  -= den;
+            quot |= (1ULL << (uint32_t)bit);
+        }
+    }
+    if (rem_out != NULL) {
+        *rem_out = rem;
+    }
+    return quot;
+}
+
 static uint32_t demo_xorshift32(uint32_t *state)
 {
     uint32_t x = *state;
@@ -121,7 +170,7 @@ static void demo_fill_i8_matrix(
 }
 
 typedef struct {
-    char   buf[256];
+    char   buf[320];
     size_t len;
 } demo_strbuf_t;
 
@@ -159,12 +208,32 @@ static void sb_put_u64(demo_strbuf_t *sb, uint64_t val)
         return;
     }
     while (val > 0ULL && n < sizeof(tmp)) {
-        tmp[n++] = (char)('0' + (val % 10ULL));
-        val /= 10ULL;
+        uint64_t rem = 0ULL;
+        val = demo_udivmod64(val, 10ULL, &rem);
+        tmp[n++] = (char)('0' + (uint32_t)rem);
     }
     while (n > 0u) {
         sb_putc(sb, tmp[--n]);
     }
+}
+
+static void sb_put_fixed_x100(demo_strbuf_t *sb, uint32_t val_x100)
+{
+    uint32_t whole = val_x100 / 100u;
+    uint32_t frac  = val_x100 % 100u;
+    sb_put_u64(sb, (uint64_t)whole);
+    sb_putc(sb, '.');
+    sb_putc(sb, (char)('0' + (frac / 10u)));
+    sb_putc(sb, (char)('0' + (frac % 10u)));
+}
+
+static void sb_put_fixed_x10(demo_strbuf_t *sb, uint32_t val_x10)
+{
+    uint32_t whole = val_x10 / 10u;
+    uint32_t frac  = val_x10 % 10u;
+    sb_put_u64(sb, (uint64_t)whole);
+    sb_putc(sb, '.');
+    sb_putc(sb, (char)('0' + frac));
 }
 
 static void sb_put_i64(demo_strbuf_t *sb, int64_t val)
@@ -228,6 +297,68 @@ static void demo_normalize_caps(litenpu_core_caps_t *caps)
     if (caps->dma_bytes == 0u) {
         caps->dma_bytes = 16u;
     }
+    if (caps->simd_k == 0u) {
+        caps->simd_k = 8u;
+    }
+    if (caps->lanes_n == 0u) {
+        caps->lanes_n = 8u;
+    }
+}
+
+typedef struct {
+    uint64_t t0_us;
+    uint32_t seq0[LITENPU_MAX_CORES];
+    uint32_t num_cores;
+} demo_perf_mark_t;
+
+static void demo_perf_begin(
+    litenpu_device_t *dev,
+    uint32_t          num_cores,
+    demo_perf_mark_t *mark)
+{
+    uint32_t c;
+    uint32_t n = (num_cores <= LITENPU_MAX_CORES) ? num_cores : LITENPU_MAX_CORES;
+    mark->num_cores = n;
+    for (c = 0u; c < n; ++c) {
+        mark->seq0[c] = dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_COMPLETED_SEQ);
+    }
+    mark->t0_us = (dev->ops->now_us != NULL) ? dev->ops->now_us(dev->bctx) : 0ULL;
+}
+
+static void demo_perf_end(
+    litenpu_device_t       *dev,
+    const demo_perf_mark_t *mark,
+    litenpu_demo_summary_t *summary)
+{
+    uint64_t t1_us = (dev->ops->now_us != NULL) ? dev->ops->now_us(dev->bctx) : mark->t0_us;
+    uint32_t c;
+    if (t1_us >= mark->t0_us) {
+        summary->elapsed_us += (t1_us - mark->t0_us);
+    }
+    /* `CommandRing` resets `PERF_CYCLES` / `PERF_STALL_CYCLES` on each batch start, so sample
+     * the completed batch counter directly for each core whose sequence counter advanced. */
+    for (c = 0u; c < mark->num_cores; ++c) {
+        uint32_t seq1 = dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_COMPLETED_SEQ);
+        if (seq1 != mark->seq0[c]) {
+            summary->total_hw_cycles    += (uint64_t)dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_PERF_CYCLES);
+            summary->total_stall_cycles += (uint64_t)dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_PERF_STALL_CYCLES);
+        }
+    }
+}
+
+static void demo_accum_gemm_ops(
+    const litenpu_core_caps_t *caps,
+    uint32_t                   m,
+    uint32_t                   n,
+    uint32_t                   k,
+    uint32_t                   repeats,
+    litenpu_demo_summary_t    *summary)
+{
+    uint32_t mp = demo_align_up_u32(m, caps->tile_m);
+    uint32_t np = demo_align_up_u32(n, caps->tile_n);
+    uint32_t kp = demo_align_up_u32(k, caps->tile_k);
+    summary->total_logical_ops += (uint64_t)repeats * 2ULL * (uint64_t)m * (uint64_t)n * (uint64_t)k;
+    summary->total_padded_ops  += (uint64_t)repeats * 2ULL * (uint64_t)mp * (uint64_t)np * (uint64_t)kp;
 }
 
 static int demo_verify_i8_0ulp(
@@ -518,12 +649,19 @@ static int demo_run_mlp_gemm_chain(
 
     litenpu_submit_opts_init_default(&opts);
     opts.preferred_core = 0u;
-    rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
-    if (rc == LITENPU_OK) {
-        summary->total_jobs_submitted += 1ULL;
-        rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+    {
+        demo_perf_mark_t mark;
+        demo_perf_begin(dev, summary->num_cores, &mark);
+        rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
+        if (rc == LITENPU_OK) {
+            summary->total_jobs_submitted += 1ULL;
+            rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+        }
+        demo_perf_end(dev, &mark, summary);
     }
     if (rc == LITENPU_OK) {
+        demo_accum_gemm_ops(caps, DEMO_MLP_M, DEMO_MLP_N1, DEMO_MLP_K1, 1u, summary);
+        demo_accum_gemm_ops(caps, DEMO_MLP_M, DEMO_MLP_N2, DEMO_MLP_N1, 1u, summary);
         rc = litenpu_bo_sync(dev, bo_out, LITENPU_SYNC_FROM_DEV);
     }
     if (rc != LITENPU_OK) {
@@ -744,31 +882,39 @@ static int demo_run_multicore_parallel_dispatch(
     (void)litenpu_get_sched_stats(dev, &stats_before);
 
     /* Submit all K jobs concurrently BEFORE waiting on any fence. */
-    for (j = 0u; j < k_jobs; ++j) {
-        litenpu_binding_table_t bt;
-        litenpu_submit_opts_t opts;
-        litenpu_binding_init(&bt);
-        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_WEIGHTS, bo_w);
-        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_AUX_KV, bo_e);
-        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_INPUT, bo_in[j]);
-        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_OUTPUT, bo_out[j]);
-        litenpu_submit_opts_init_default(&opts);
-        opts.preferred_core = LITENPU_CORE_ANY;
+    {
+        demo_perf_mark_t mark;
+        demo_perf_begin(dev, summary->num_cores, &mark);
+        for (j = 0u; j < k_jobs; ++j) {
+            litenpu_binding_table_t bt;
+            litenpu_submit_opts_t opts;
+            litenpu_binding_init(&bt);
+            (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_WEIGHTS, bo_w);
+            (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_AUX_KV, bo_e);
+            (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_INPUT, bo_in[j]);
+            (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_OUTPUT, bo_out[j]);
+            litenpu_submit_opts_init_default(&opts);
+            opts.preferred_core = LITENPU_CORE_ANY;
 
-        rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fences[j]);
-        if (rc != LITENPU_OK) {
-            demo_log_rc(log_fn, log_ctx, "multicore submit failed", rc);
-            break;
+            rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fences[j]);
+            if (rc != LITENPU_OK) {
+                demo_log_rc(log_fn, log_ctx, "multicore submit failed", rc);
+                break;
+            }
+            summary->total_jobs_submitted += 1ULL;
         }
-        summary->total_jobs_submitted += 1ULL;
+
+        /* Wait for all K fences and verify each output 0-ULP vs CPU golden. */
+        for (j = 0u; j < k_jobs && rc == LITENPU_OK; ++j) {
+            rc = litenpu_wait(dev, fences[j], DEMO_WAIT_TIMEOUT_MS);
+        }
+        demo_perf_end(dev, &mark, summary);
     }
-
-    /* Wait for all K fences and verify each output 0-ULP vs CPU golden. */
+    if (rc == LITENPU_OK) {
+        demo_accum_gemm_ops(caps, DEMO_MC_M, DEMO_MC_N, DEMO_MC_K, k_jobs, summary);
+    }
     for (j = 0u; j < k_jobs && rc == LITENPU_OK; ++j) {
-        rc = litenpu_wait(dev, fences[j], DEMO_WAIT_TIMEOUT_MS);
-        if (rc == LITENPU_OK) {
-            rc = litenpu_bo_sync(dev, bo_out[j], LITENPU_SYNC_FROM_DEV);
-        }
+        rc = litenpu_bo_sync(dev, bo_out[j], LITENPU_SYNC_FROM_DEV);
         if (rc == LITENPU_OK) {
             litenpu_cpu_op_desc_t cpu_op;
             uint32_t job_diff = 0u;
@@ -1357,12 +1503,32 @@ static int demo_run_cnn_block(
 
         litenpu_submit_opts_init_default(&opts);
         opts.preferred_core = LITENPU_CORE_ANY;
-        rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
-        if (rc == LITENPU_OK) {
-            summary->total_jobs_submitted += 1ULL;
-            rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+        {
+            demo_perf_mark_t mark;
+            demo_perf_begin(dev, summary->num_cores, &mark);
+            rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
+            if (rc == LITENPU_OK) {
+                summary->total_jobs_submitted += 1ULL;
+                rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+            }
+            demo_perf_end(dev, &mark, summary);
         }
         if (rc == LITENPU_OK) {
+            uint32_t m_hw = (uint32_t)DEMO_CNN_H * (uint32_t)DEMO_CNN_W;
+            uint32_t mp   = demo_align_up_u32(m_hw, caps->tile_m);
+            uint32_t cp   = demo_align_up_u32(channels, caps->tile_n);
+            uint32_t k1p  = demo_align_up_u32(9u * channels, caps->tile_k);
+            uint32_t k3p  = demo_align_up_u32(channels, caps->tile_k);
+            summary->total_logical_ops += 2ULL * (uint64_t)m_hw * (uint64_t)channels * (uint64_t)(9u * channels);
+            summary->total_padded_ops  += 2ULL * (uint64_t)mp * (uint64_t)cp * (uint64_t)k1p;
+            summary->total_logical_ops += 2ULL * (uint64_t)m_hw * (uint64_t)channels * 9ULL;
+            summary->total_padded_ops  += 2ULL * (uint64_t)mp * (uint64_t)cp * 9ULL;
+            summary->total_logical_ops += 2ULL * (uint64_t)m_hw * (uint64_t)channels * (uint64_t)channels;
+            summary->total_padded_ops  += 2ULL * (uint64_t)mp * (uint64_t)cp * (uint64_t)k3p;
+            summary->total_logical_ops += (uint64_t)m_hw * (uint64_t)channels;
+            summary->total_padded_ops  += (uint64_t)m_hw * (uint64_t)channels;
+            summary->total_logical_ops += (uint64_t)DEMO_CNN_POOL_H * (uint64_t)DEMO_CNN_POOL_W * (uint64_t)channels;
+            summary->total_padded_ops  += (uint64_t)DEMO_CNN_POOL_H * (uint64_t)DEMO_CNN_POOL_W * (uint64_t)channels;
             rc = litenpu_bo_sync(dev, bo_out, LITENPU_SYNC_FROM_DEV);
         }
         if (rc == LITENPU_OK) {
@@ -1836,12 +2002,30 @@ static int demo_run_vit_attention_block(
 
         litenpu_submit_opts_init_default(&opts);
         opts.preferred_core = LITENPU_CORE_ANY;
-        rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
-        if (rc == LITENPU_OK) {
-            summary->total_jobs_submitted += 1ULL;
-            rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+        {
+            demo_perf_mark_t mark;
+            demo_perf_begin(dev, summary->num_cores, &mark);
+            rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
+            if (rc == LITENPU_OK) {
+                summary->total_jobs_submitted += 1ULL;
+                rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+            }
+            demo_perf_end(dev, &mark, summary);
         }
         if (rc == LITENPU_OK) {
+            uint32_t m_pad_bmm = DEMO_VIT_HEADS * demo_align_up_u32(DEMO_VIT_SEQ, caps->tile_m);
+            uint32_t seq_np    = demo_align_up_u32(DEMO_VIT_SEQ, caps->tile_n);
+            uint32_t seq_kp    = demo_align_up_u32(DEMO_VIT_SEQ, caps->tile_k);
+            uint32_t hd_np     = demo_align_up_u32(head_dim, caps->tile_n);
+            uint32_t hd_kp     = demo_align_up_u32(head_dim, caps->tile_k);
+            summary->total_logical_ops += 4ULL * (uint64_t)DEMO_VIT_ROWS * (uint64_t)head_dim;
+            summary->total_padded_ops  += 4ULL * (uint64_t)DEMO_VIT_ROWS * (uint64_t)head_dim;
+            summary->total_logical_ops += 2ULL * (uint64_t)DEMO_VIT_HEADS * (uint64_t)DEMO_VIT_SEQ * (uint64_t)DEMO_VIT_SEQ * (uint64_t)head_dim;
+            summary->total_padded_ops  += 2ULL * (uint64_t)m_pad_bmm * (uint64_t)seq_np * (uint64_t)hd_kp;
+            summary->total_logical_ops += 3ULL * (uint64_t)DEMO_VIT_ROWS * (uint64_t)DEMO_VIT_SEQ;
+            summary->total_padded_ops  += 3ULL * (uint64_t)DEMO_VIT_ROWS * (uint64_t)DEMO_VIT_SEQ;
+            summary->total_logical_ops += 2ULL * (uint64_t)DEMO_VIT_HEADS * (uint64_t)DEMO_VIT_SEQ * (uint64_t)head_dim * (uint64_t)DEMO_VIT_SEQ;
+            summary->total_padded_ops  += 2ULL * (uint64_t)m_pad_bmm * (uint64_t)hd_np * (uint64_t)seq_kp;
             rc = litenpu_bo_sync(dev, bo_out, LITENPU_SYNC_FROM_DEV);
         }
         if (rc == LITENPU_OK) {
@@ -1890,6 +2074,438 @@ cleanup:
     return rc;
 }
 
+/* Workload 5 (POST Benchmark): Tiled INT8 GEMM Sustained GOPS & 0-ULP Check -------------------- */
+
+static int demo_run_post_gemm_bench(
+    litenpu_device_t          *dev,
+    const litenpu_core_caps_t *caps,
+    litenpu_demo_log_fn        log_fn,
+    void                      *log_ctx,
+    litenpu_demo_summary_t    *summary)
+{
+    int rc = LITENPU_OK;
+    uint32_t rng = 0x7E5A31C9u;
+    uint32_t align_k = demo_max_u32(caps->tile_k, caps->dma_bytes);
+    uint32_t align_n = demo_max_u32(caps->tile_n, caps->dma_bytes);
+    uint32_t m = DEMO_POST_M;
+    uint32_t n = DEMO_POST_N;
+    uint32_t k = DEMO_POST_K;
+    uint32_t in_stride = demo_align_up_u32(k, align_k);
+    uint32_t out_stride = demo_align_up_u32(n, align_n);
+
+    if ((uint64_t)m * (uint64_t)out_stride > (uint64_t)sizeof(g_cpu_buf_d)) {
+        n = 64u;
+        out_stride = demo_align_up_u32(n, align_n);
+    }
+
+    {
+        uint32_t mt = (m + caps->tile_m - 1u) / caps->tile_m;
+        uint32_t nt = (n + caps->tile_n - 1u) / caps->tile_n;
+        uint32_t kt = (k + caps->tile_k - 1u) / caps->tile_k;
+        uint32_t tiles_per_gemm = mt * nt * kt;
+        uint32_t repeats = DEMO_POST_REPEATS;
+        while (repeats > 1u && (repeats * tiles_per_gemm) > (DEMO_MAX_DESCS - 16u)) {
+            repeats /= 2u;
+        }
+        if (tiles_per_gemm == 0u) {
+            tiles_per_gemm = 1u;
+        }
+
+        uint64_t in_bytes  = LITENPU_PAD64((uint64_t)m * in_stride);
+        uint64_t out_bytes = LITENPU_PAD64((uint64_t)m * out_stride);
+        uint64_t w_bytes   = LITENPU_PAD64(litenpu_packed_weights_i8_bytes(caps, n, k));
+        uint64_t e_bytes   = LITENPU_PAD64(litenpu_packed_epilogue_bytes(caps, n, true));
+
+        litenpu_bo_t *bo_in  = NULL;
+        litenpu_bo_t *bo_out = NULL;
+        litenpu_bo_t *bo_w   = NULL;
+        litenpu_bo_t *bo_e   = NULL;
+
+        int32_t bias[DEMO_POST_N];
+        int32_t mult[DEMO_POST_N];
+        uint8_t rshift[DEMO_POST_N];
+        int8_t  w_zp[DEMO_POST_N];
+
+        litenpu_cmd_graph_t graph;
+        litenpu_cmd_builder_t builder;
+        litenpu_gemm_params_t gp;
+        litenpu_binding_table_t bt;
+        litenpu_submit_opts_t opts;
+        litenpu_fence_t fence;
+        litenpu_cpu_op_desc_t cpu_op;
+        uint32_t rep;
+        uint32_t max_diff = 0u;
+        uint32_t mismatches = 0u;
+
+        rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, in_bytes, &bo_in);
+        if (rc == LITENPU_OK) {
+            rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, out_bytes, &bo_out);
+        }
+        if (rc == LITENPU_OK) {
+            rc = litenpu_bo_alloc(dev, LITENPU_BO_WEIGHTS, w_bytes, &bo_w);
+        }
+        if (rc == LITENPU_OK) {
+            rc = litenpu_bo_alloc(dev, LITENPU_BO_AUX_KV, e_bytes, &bo_e);
+        }
+        if (rc != LITENPU_OK) {
+            demo_log_rc(log_fn, log_ctx, "post_gemm_bench alloc failed", rc);
+            goto bench_cleanup;
+        }
+
+        demo_zero_bytes(litenpu_bo_host_ptr(bo_in), (size_t)in_bytes);
+        demo_zero_bytes(litenpu_bo_host_ptr(bo_out), (size_t)out_bytes);
+        demo_zero_bytes(litenpu_bo_host_ptr(bo_w), (size_t)w_bytes);
+        demo_zero_bytes(litenpu_bo_host_ptr(bo_e), (size_t)e_bytes);
+
+        demo_fill_i8_matrix((int8_t *)litenpu_bo_host_ptr(bo_in), m, k, in_stride, 32, &rng);
+        demo_fill_i8_matrix(g_raw_w1, n, k, k, 32, &rng);
+        rc = litenpu_pack_weights_i8(caps, g_raw_w1, n, k,
+                                     litenpu_bo_host_ptr(bo_w), w_bytes, NULL);
+        if (rc == LITENPU_OK) {
+            demo_fill_epi_arrays(n, 0.015f, 300, bias, mult, rshift, w_zp, &rng);
+            rc = litenpu_pack_epilogue(caps, bias, mult, rshift, w_zp, n, true,
+                                       litenpu_bo_host_ptr(bo_e), e_bytes);
+        }
+        if (rc == LITENPU_OK) {
+            rc = litenpu_bo_sync(dev, bo_in, LITENPU_SYNC_TO_DEV);
+        }
+        if (rc == LITENPU_OK) {
+            rc = litenpu_bo_sync(dev, bo_w, LITENPU_SYNC_TO_DEV);
+        }
+        if (rc == LITENPU_OK) {
+            rc = litenpu_bo_sync(dev, bo_e, LITENPU_SYNC_TO_DEV);
+        }
+        if (rc != LITENPU_OK) {
+            demo_log_rc(log_fn, log_ctx, "post_gemm_bench setup failed", rc);
+            goto bench_cleanup;
+        }
+
+        rc = litenpu_cmd_graph_init(&graph, g_demo_descs, DEMO_MAX_DESCS, g_demo_relocs, DEMO_MAX_RELOCS);
+        if (rc == LITENPU_OK) {
+            rc = litenpu_cmd_builder_init_graph(&builder, caps, &graph);
+        }
+        if (rc != LITENPU_OK) {
+            goto bench_cleanup;
+        }
+
+        demo_zero_bytes(&gp, sizeof(gp));
+        gp.input          = litenpu_ptr_bo(bo_in, 0ULL);
+        gp.weights        = litenpu_ptr_bo(bo_w, 0ULL);
+        gp.epilogue       = litenpu_ptr_bo(bo_e, 0ULL);
+        gp.output         = litenpu_ptr_bo(bo_out, 0ULL);
+        gp.lut            = litenpu_ptr_null();
+        gp.m              = m;
+        gp.n              = n;
+        gp.k              = k;
+        gp.in_row_stride  = in_stride;
+        gp.out_row_stride = out_stride;
+        gp.in_dtype       = LITENPU_DTYPE_INT8;
+        gp.w_dtype        = LITENPU_DTYPE_INT8;
+        gp.out_dtype      = LITENPU_DTYPE_INT8;
+        gp.clamp_min      = -128;
+        gp.clamp_max      = 127;
+        gp.per_channel    = true;
+
+        for (rep = 0u; rep < repeats && rc == LITENPU_OK; ++rep) {
+            rc = litenpu_emit_gemm(&builder, &gp);
+        }
+        if (rc == LITENPU_OK) {
+            rc = litenpu_cmd_graph_finalize(&graph, true);
+        }
+        if (rc != LITENPU_OK) {
+            demo_log_rc(log_fn, log_ctx, "post_gemm_bench build failed", rc);
+            goto bench_cleanup;
+        }
+
+        litenpu_binding_init(&bt);
+        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_INPUT, bo_in);
+        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_OUTPUT, bo_out);
+        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_WEIGHTS, bo_w);
+        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_AUX_KV, bo_e);
+
+        litenpu_submit_opts_init_default(&opts);
+        opts.preferred_core = 0u;
+        {
+            demo_perf_mark_t mark;
+            demo_perf_begin(dev, summary->num_cores, &mark);
+            rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
+            if (rc == LITENPU_OK) {
+                summary->total_jobs_submitted += 1ULL;
+                rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+            }
+            demo_perf_end(dev, &mark, summary);
+        }
+        if (rc == LITENPU_OK) {
+            demo_accum_gemm_ops(caps, m, n, k, repeats, summary);
+            rc = litenpu_bo_sync(dev, bo_out, LITENPU_SYNC_FROM_DEV);
+        }
+        if (rc != LITENPU_OK) {
+            demo_log_rc(log_fn, log_ctx, "post_gemm_bench exec failed", rc);
+            goto bench_cleanup;
+        }
+
+        demo_zero_bytes(g_cpu_buf_d, (size_t)out_bytes);
+        demo_init_cpu_op(&cpu_op, caps);
+        cpu_op.op_type        = LITENPU_OP_GEMM;
+        cpu_op.in1            = litenpu_bo_host_ptr(bo_in);
+        cpu_op.weights        = litenpu_bo_host_ptr(bo_w);
+        cpu_op.epilogue       = litenpu_bo_host_ptr(bo_e);
+        cpu_op.out            = g_cpu_buf_d;
+        cpu_op.in_h           = m;
+        cpu_op.in_w           = 1u;
+        cpu_op.in_c           = k;
+        cpu_op.out_h          = m;
+        cpu_op.out_w          = 1u;
+        cpu_op.out_c          = n;
+        cpu_op.in1_row_stride = in_stride;
+        cpu_op.out_row_stride = out_stride;
+        cpu_op.weights_packed = true;
+        cpu_op.per_channel    = true;
+        rc = litenpu_cpu_exec_op(&cpu_op);
+        if (rc == LITENPU_OK) {
+            rc = demo_verify_i8_0ulp((const int8_t *)litenpu_bo_host_ptr(bo_out), g_cpu_buf_d,
+                                     m, n, out_stride, summary, &max_diff, &mismatches);
+        }
+
+        {
+            demo_strbuf_t sb;
+            sb_init(&sb);
+            sb_puts(&sb, "[DEMO] workload=post_gemm_gops_bench status=");
+            sb_puts(&sb, (rc == LITENPU_OK) ? "PASS" : "FAIL");
+            sb_puts(&sb, " shape=");
+            sb_put_u64(&sb, (uint64_t)m);
+            sb_putc(&sb, 'x');
+            sb_put_u64(&sb, (uint64_t)n);
+            sb_putc(&sb, 'x');
+            sb_put_u64(&sb, (uint64_t)k);
+            sb_puts(&sb, "x");
+            sb_put_u64(&sb, (uint64_t)repeats);
+            sb_puts(&sb, " descs=");
+            sb_put_u64(&sb, (uint64_t)graph.num_descs);
+            sb_puts(&sb, " max_ulp=");
+            sb_put_u64(&sb, (uint64_t)max_diff);
+            sb_puts(&sb, " mismatches=");
+            sb_put_u64(&sb, (uint64_t)mismatches);
+            demo_emit_log(log_fn, log_ctx, &sb);
+        }
+
+bench_cleanup:
+        (void)litenpu_bo_free(dev, bo_e);
+        (void)litenpu_bo_free(dev, bo_w);
+        (void)litenpu_bo_free(dev, bo_out);
+        (void)litenpu_bo_free(dev, bo_in);
+        return rc;
+    }
+}
+
+/* Workload 6 (POST LOWBIT Check): W4A8 INT4 GEMM (`LITENPU_FEAT_LOWBIT`) ----------------------- */
+
+static int demo_run_post_w4a8_gemm(
+    litenpu_device_t          *dev,
+    const litenpu_core_caps_t *caps,
+    litenpu_demo_log_fn        log_fn,
+    void                      *log_ctx,
+    litenpu_demo_summary_t    *summary)
+{
+    int rc = LITENPU_OK;
+    bool has_lowbit = ((caps->feature_mask & LITENPU_FEAT_LOWBIT) != 0u);
+    uint32_t rng = 0x9E3779B9u;
+    uint32_t align_k = demo_max_u32(caps->tile_k, caps->dma_bytes);
+    uint32_t align_n = demo_max_u32(caps->tile_n, caps->dma_bytes);
+    uint32_t in_stride  = demo_align_up_u32(DEMO_W4_K, align_k);
+    uint32_t out_stride = demo_align_up_u32(DEMO_W4_N, align_n);
+    uint64_t in_bytes   = LITENPU_PAD64((uint64_t)DEMO_W4_M * in_stride);
+    uint64_t out_bytes  = LITENPU_PAD64((uint64_t)DEMO_W4_M * out_stride);
+    uint64_t w_bytes    = LITENPU_PAD64(litenpu_packed_weights_w4_bytes(caps, DEMO_W4_N, DEMO_W4_K, 0u));
+    uint64_t e_bytes    = LITENPU_PAD64(litenpu_packed_epilogue_bytes(caps, DEMO_W4_N, true));
+
+    litenpu_bo_t *bo_in  = NULL;
+    litenpu_bo_t *bo_out = NULL;
+    litenpu_bo_t *bo_w   = NULL;
+    litenpu_bo_t *bo_e   = NULL;
+
+    int32_t bias[DEMO_W4_N];
+    int32_t mult[DEMO_W4_N];
+    uint8_t rshift[DEMO_W4_N];
+    int8_t  w_zp[DEMO_W4_N];
+
+    litenpu_cmd_graph_t graph;
+    litenpu_cmd_builder_t builder;
+    litenpu_gemm_params_t gp;
+    litenpu_binding_table_t bt;
+    litenpu_submit_opts_t opts;
+    litenpu_fence_t fence;
+    litenpu_cpu_op_desc_t cpu_op;
+    uint32_t max_diff = 0u;
+    uint32_t mismatches = 0u;
+
+    if (!has_lowbit) {
+        demo_strbuf_t sb;
+        sb_init(&sb);
+        sb_puts(&sb, "[DEMO] workload=post_w4a8_gemm status=SKIPPED (LOWBIT not in feature_mask)");
+        demo_emit_log(log_fn, log_ctx, &sb);
+        return LITENPU_OK;
+    }
+
+    rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, in_bytes, &bo_in);
+    if (rc == LITENPU_OK) {
+        rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, out_bytes, &bo_out);
+    }
+    if (rc == LITENPU_OK) {
+        rc = litenpu_bo_alloc(dev, LITENPU_BO_WEIGHTS, w_bytes, &bo_w);
+    }
+    if (rc == LITENPU_OK) {
+        rc = litenpu_bo_alloc(dev, LITENPU_BO_AUX_KV, e_bytes, &bo_e);
+    }
+    if (rc != LITENPU_OK) {
+        demo_log_rc(log_fn, log_ctx, "post_w4a8_gemm alloc failed", rc);
+        goto w4_cleanup;
+    }
+
+    demo_zero_bytes(litenpu_bo_host_ptr(bo_in), (size_t)in_bytes);
+    demo_zero_bytes(litenpu_bo_host_ptr(bo_out), (size_t)out_bytes);
+    demo_zero_bytes(litenpu_bo_host_ptr(bo_w), (size_t)w_bytes);
+    demo_zero_bytes(litenpu_bo_host_ptr(bo_e), (size_t)e_bytes);
+
+    demo_fill_i8_matrix((int8_t *)litenpu_bo_host_ptr(bo_in), DEMO_W4_M, DEMO_W4_K, in_stride, 32, &rng);
+    demo_fill_i8_matrix(g_raw_w1, DEMO_W4_N, DEMO_W4_K, DEMO_W4_K, 7, &rng);
+    rc = litenpu_pack_weights_w4(caps, g_raw_w1, false, false, DEMO_W4_N, DEMO_W4_K, 0u, NULL,
+                                 litenpu_bo_host_ptr(bo_w), w_bytes);
+    if (rc == LITENPU_OK) {
+        demo_fill_epi_arrays(DEMO_W4_N, 0.03f, 200, bias, mult, rshift, w_zp, &rng);
+        rc = litenpu_pack_epilogue(caps, bias, mult, rshift, w_zp, DEMO_W4_N, true,
+                                   litenpu_bo_host_ptr(bo_e), e_bytes);
+    }
+    if (rc == LITENPU_OK) {
+        rc = litenpu_bo_sync(dev, bo_in, LITENPU_SYNC_TO_DEV);
+    }
+    if (rc == LITENPU_OK) {
+        rc = litenpu_bo_sync(dev, bo_w, LITENPU_SYNC_TO_DEV);
+    }
+    if (rc == LITENPU_OK) {
+        rc = litenpu_bo_sync(dev, bo_e, LITENPU_SYNC_TO_DEV);
+    }
+    if (rc != LITENPU_OK) {
+        demo_log_rc(log_fn, log_ctx, "post_w4a8_gemm setup failed", rc);
+        goto w4_cleanup;
+    }
+
+    rc = litenpu_cmd_graph_init(&graph, g_demo_descs, DEMO_MAX_DESCS, g_demo_relocs, DEMO_MAX_RELOCS);
+    if (rc == LITENPU_OK) {
+        rc = litenpu_cmd_builder_init_graph(&builder, caps, &graph);
+    }
+    if (rc != LITENPU_OK) {
+        goto w4_cleanup;
+    }
+
+    demo_zero_bytes(&gp, sizeof(gp));
+    gp.input          = litenpu_ptr_bo(bo_in, 0ULL);
+    gp.weights        = litenpu_ptr_bo(bo_w, 0ULL);
+    gp.epilogue       = litenpu_ptr_bo(bo_e, 0ULL);
+    gp.output         = litenpu_ptr_bo(bo_out, 0ULL);
+    gp.lut            = litenpu_ptr_null();
+    gp.m              = DEMO_W4_M;
+    gp.n              = DEMO_W4_N;
+    gp.k              = DEMO_W4_K;
+    gp.in_row_stride  = in_stride;
+    gp.out_row_stride = out_stride;
+    gp.in_dtype       = LITENPU_DTYPE_INT8;
+    gp.w_dtype        = LITENPU_DTYPE_INT4;
+    gp.out_dtype      = LITENPU_DTYPE_INT8;
+    gp.clamp_min      = -128;
+    gp.clamp_max      = 127;
+    gp.group_size     = 0u;
+    gp.per_channel    = true;
+
+    rc = litenpu_emit_gemm(&builder, &gp);
+    if (rc == LITENPU_OK) {
+        rc = litenpu_cmd_graph_finalize(&graph, true);
+    }
+    if (rc != LITENPU_OK) {
+        demo_log_rc(log_fn, log_ctx, "post_w4a8_gemm build failed", rc);
+        goto w4_cleanup;
+    }
+
+    litenpu_binding_init(&bt);
+    (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_INPUT, bo_in);
+    (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_OUTPUT, bo_out);
+    (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_WEIGHTS, bo_w);
+    (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_AUX_KV, bo_e);
+
+    litenpu_submit_opts_init_default(&opts);
+    opts.preferred_core = 0u;
+    {
+        demo_perf_mark_t mark;
+        demo_perf_begin(dev, summary->num_cores, &mark);
+        rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
+        if (rc == LITENPU_OK) {
+            summary->total_jobs_submitted += 1ULL;
+            rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+        }
+        demo_perf_end(dev, &mark, summary);
+    }
+    if (rc == LITENPU_OK) {
+        demo_accum_gemm_ops(caps, DEMO_W4_M, DEMO_W4_N, DEMO_W4_K, 1u, summary);
+        rc = litenpu_bo_sync(dev, bo_out, LITENPU_SYNC_FROM_DEV);
+    }
+    if (rc != LITENPU_OK) {
+        demo_log_rc(log_fn, log_ctx, "post_w4a8_gemm exec failed", rc);
+        goto w4_cleanup;
+    }
+
+    demo_zero_bytes(g_cpu_buf_a, (size_t)out_bytes);
+    demo_init_cpu_op(&cpu_op, caps);
+    cpu_op.op_type        = LITENPU_OP_GEMM;
+    cpu_op.in1            = litenpu_bo_host_ptr(bo_in);
+    cpu_op.weights        = litenpu_bo_host_ptr(bo_w);
+    cpu_op.epilogue       = litenpu_bo_host_ptr(bo_e);
+    cpu_op.out            = g_cpu_buf_a;
+    cpu_op.in_h           = DEMO_W4_M;
+    cpu_op.in_w           = 1u;
+    cpu_op.in_c           = DEMO_W4_K;
+    cpu_op.out_h          = DEMO_W4_M;
+    cpu_op.out_w          = 1u;
+    cpu_op.out_c          = DEMO_W4_N;
+    cpu_op.in1_row_stride = in_stride;
+    cpu_op.out_row_stride = out_stride;
+    cpu_op.w_dtype        = LITENPU_DTYPE_INT4;
+    cpu_op.group_size     = 0u;
+    cpu_op.weights_packed = true;
+    cpu_op.per_channel    = true;
+    rc = litenpu_cpu_exec_op(&cpu_op);
+    if (rc == LITENPU_OK) {
+        rc = demo_verify_i8_0ulp((const int8_t *)litenpu_bo_host_ptr(bo_out), g_cpu_buf_a,
+                                 DEMO_W4_M, DEMO_W4_N, out_stride, summary, &max_diff, &mismatches);
+    }
+
+    {
+        demo_strbuf_t sb;
+        sb_init(&sb);
+        sb_puts(&sb, "[DEMO] workload=post_w4a8_gemm status=");
+        sb_puts(&sb, (rc == LITENPU_OK) ? "PASS" : "FAIL");
+        sb_puts(&sb, " shape=");
+        sb_put_u64(&sb, (uint64_t)DEMO_W4_M);
+        sb_putc(&sb, 'x');
+        sb_put_u64(&sb, (uint64_t)DEMO_W4_N);
+        sb_putc(&sb, 'x');
+        sb_put_u64(&sb, (uint64_t)DEMO_W4_K);
+        sb_puts(&sb, " descs=");
+        sb_put_u64(&sb, (uint64_t)graph.num_descs);
+        sb_puts(&sb, " max_ulp=");
+        sb_put_u64(&sb, (uint64_t)max_diff);
+        sb_puts(&sb, " mismatches=");
+        sb_put_u64(&sb, (uint64_t)mismatches);
+        demo_emit_log(log_fn, log_ctx, &sb);
+    }
+
+w4_cleanup:
+    (void)litenpu_bo_free(dev, bo_e);
+    (void)litenpu_bo_free(dev, bo_w);
+    (void)litenpu_bo_free(dev, bo_out);
+    (void)litenpu_bo_free(dev, bo_in);
+    return rc;
+}
+
 /* Public Entrypoint (`litenpu_demo_run_all`) --------------------------------------------------- */
 
 int litenpu_demo_run_all(
@@ -1929,6 +2545,32 @@ int litenpu_demo_run_all(
 
     sum->num_cores    = num_cores;
     sum->feature_mask = caps.feature_mask;
+
+    {
+        demo_strbuf_t sb;
+        sb_init(&sb);
+        sb_puts(&sb, "[LITENPU-POST] BIOS Hardware Power-On Self-Test | cores=");
+        sb_put_u64(&sb, (uint64_t)num_cores);
+        sb_puts(&sb, " feature_mask=");
+        sb_put_hex32(&sb, caps.feature_mask);
+        sb_puts(&sb, " tile=");
+        sb_put_u64(&sb, (uint64_t)caps.tile_m);
+        sb_putc(&sb, 'x');
+        sb_put_u64(&sb, (uint64_t)caps.tile_n);
+        sb_putc(&sb, 'x');
+        sb_put_u64(&sb, (uint64_t)caps.tile_k);
+        sb_puts(&sb, " pe=");
+        sb_put_u64(&sb, (uint64_t)caps.simd_k);
+        sb_putc(&sb, 'x');
+        sb_put_u64(&sb, (uint64_t)caps.lanes_n);
+        sb_puts(&sb, " dma_bytes=");
+        sb_put_u64(&sb, (uint64_t)caps.dma_bytes);
+        sb_puts(&sb, " onchip_kb=");
+        sb_put_u64(&sb, (uint64_t)caps.onchip_kb);
+        sb_puts(&sb, " mem=");
+        sb_puts(&sb, (caps.mem_is_device_local != 0u) ? "local" : "shared");
+        demo_emit_log(log_fn, log_ctx, &sb);
+    }
 
     {
         demo_strbuf_t sb;
@@ -2002,10 +2644,44 @@ int litenpu_demo_run_all(
         }
     }
 
+    /* 5) POST tiled INT8 GEMM sustained GOPS + 0-ULP benchmark */
+    rc = demo_run_post_gemm_bench(dev, &caps, log_fn, log_ctx, sum);
+    if (rc != LITENPU_OK) {
+        sum->workloads_failed += 1u;
+        if (first_err == LITENPU_OK) {
+            first_err = rc;
+        }
+    }
+
+    /* 6) POST W4A8 INT4 GEMM check (when LITENPU_FEAT_LOWBIT is synthesized) */
+    rc = demo_run_post_w4a8_gemm(dev, &caps, log_fn, log_ctx, sum);
+    if (rc != LITENPU_OK) {
+        sum->workloads_failed += 1u;
+        if (first_err == LITENPU_OK) {
+            first_err = rc;
+        }
+    }
+
     if (litenpu_get_sched_stats(dev, &stats) == LITENPU_OK) {
         for (c = 0u; c < 8u && c < num_cores; ++c) {
             sum->per_core_completed[c] = stats.cores[c].completed_jobs;
         }
+    }
+
+    if (sum->elapsed_us > 0ULL) {
+        uint64_t denom_us10 = sum->elapsed_us * 10ULL;
+        if (sum->total_logical_ops > 0ULL) {
+            uint64_t g_log = demo_udivmod64(sum->total_logical_ops, denom_us10, NULL);
+            sum->measured_gops_x100 = (g_log > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)g_log;
+        }
+        if (sum->total_padded_ops > 0ULL) {
+            uint64_t g_pad = demo_udivmod64(sum->total_padded_ops, denom_us10, NULL);
+            sum->padded_gops_x100 = (g_pad > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)g_pad;
+        }
+    }
+    if (sum->total_hw_cycles > 0ULL) {
+        uint64_t st_x10 = demo_udivmod64(sum->total_stall_cycles * 1000ULL, sum->total_hw_cycles, NULL);
+        sum->stall_pct_x10 = (st_x10 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)st_x10;
     }
 
     {
@@ -2023,6 +2699,31 @@ int litenpu_demo_run_all(
         sb_put_u64(&sb, (uint64_t)sum->max_ulp_diff);
         sb_puts(&sb, " jobs=");
         sb_put_u64(&sb, sum->total_jobs_submitted);
+        demo_emit_log(log_fn, log_ctx, &sb);
+    }
+
+    {
+        bool post_ok = (first_err == LITENPU_OK &&
+                        sum->workloads_failed == 0u &&
+                        sum->max_ulp_diff == 0u &&
+                        sum->workloads_hw_passed > 0u);
+        demo_strbuf_t sb;
+        sb_init(&sb);
+        sb_puts(&sb, "[LITENPU-POST] BIOS SELFTEST: ");
+        sb_puts(&sb, post_ok ? "PASS (0-ULP)" : "FAIL");
+        sb_puts(&sb, " | ops=");
+        sb_put_u64(&sb, sum->total_logical_ops);
+        sb_puts(&sb, " hw_cyc=");
+        sb_put_u64(&sb, sum->total_hw_cycles);
+        sb_puts(&sb, " stall=");
+        sb_put_fixed_x10(&sb, sum->stall_pct_x10);
+        sb_puts(&sb, "% elapsed_us=");
+        sb_put_u64(&sb, sum->elapsed_us);
+        sb_puts(&sb, " | logical=");
+        sb_put_fixed_x100(&sb, sum->measured_gops_x100);
+        sb_puts(&sb, " GOPS padded=");
+        sb_put_fixed_x100(&sb, sum->padded_gops_x100);
+        sb_puts(&sb, " GOPS");
         demo_emit_log(log_fn, log_ctx, &sb);
     }
 

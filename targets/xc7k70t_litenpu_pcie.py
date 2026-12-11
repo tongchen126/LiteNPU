@@ -141,9 +141,11 @@ class LiteNPUPCIeSoC(SoCCore):
         dma_fifo_depth       = 32,
         onchip_arena_kb      = 64,
         phys_addr_width      = 48,
-        w4_dsp_lanes         = 8,
-        small_ram_style      = "block",
-        with_standard_bios   = False,
+        w4_dsp_lanes           = 8,
+        small_ram_style        = "block",
+        norm_max_row_bytes     = 4096,
+        resize_max_pixel_bytes = 1024,
+        with_standard_bios     = False,
         with_dna             = False,
         with_xadc            = True,
         with_led_chaser      = True,
@@ -308,8 +310,10 @@ class LiteNPUPCIeSoC(SoCCore):
             clock_domain        = npu_cd,
             npu_clk_freq        = eff_npu_freq,
             with_irq            = False,
-            w4_dsp_lanes        = w4_dsp_lanes,
-            small_ram_style     = small_ram_style,
+            w4_dsp_lanes           = w4_dsp_lanes,
+            small_ram_style        = small_ram_style,
+            norm_max_row_bytes     = norm_max_row_bytes,
+            resize_max_pixel_bytes = resize_max_pixel_bytes,
         )
 
         # Level-to-MSI Pulse Re-Arm Adapter (`LiteNPUCore.irq -> LitePCIeMSI`) ---------------------
@@ -418,32 +422,34 @@ class LiteNPUPCIeSoC(SoCCore):
 def main():
     from litex.build.parser import LiteXArgumentParser
     parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
-    parser.add_target_argument("--sys-clk-freq",         default=100e6, type=float,                                   help="System clock frequency in Hz.")
-    parser.add_target_argument("--npu-clk-freq",         default=133333333.0, type=float,                             help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
-    parser.add_target_argument("--ddram-width",          default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")
-    parser.add_target_argument("--nlanes",               default=4, type=int, choices=[1, 2, 4],                      help="PCIe Gen2 lane count (1, 2, or 4).")
-    parser.add_target_argument("--pcie-dma-addr-width",  default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64).")
-    parser.add_target_argument("--dma-buffering-depth",  default=1024, type=int,                                      help="LitePCIeDMA stream buffering FIFO size in bytes.")
-    parser.add_target_argument("--max-pending-requests", default=4, type=int,                                         help="Maximum in-flight PCIe non-posted read requests.")
-    parser.add_target_argument("--msi-rearm-cycles",     default=100000, type=int,                                    help="MSIPulseRearmAdapter fallback re-arm timeout in sys_clk cycles.")
-    parser.add_target_argument("--features",             default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
-    parser.add_target_argument("--tile-m",               default=16, type=int,                                        help="TileEngine output-stationary M tile height.")
-    parser.add_target_argument("--tile-n",               default=16, type=int,                                        help="TileEngine output-stationary N tile width.")
-    parser.add_target_argument("--tile-k",               default=16, type=int,                                        help="TileEngine reduction K sub-tile depth.")
-    parser.add_target_argument("--simd-k",               default=8, type=int,                                         help="SIMD INT8 dot-product width per PE lane.")
-    parser.add_target_argument("--lanes-n",              default=8, type=int,                                         help="Number of parallel output-channel PE lanes.")
-    parser.add_target_argument("--dma-fifo-depth",       default=32, type=int,                                        help="TensorDMA and VRAMDMABridge stream FIFO depth.")
-    parser.add_target_argument("--onchip-arena-kb",      default=64, type=int,                                        help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
-    parser.add_target_argument("--phys-addr-width",      default=48, type=int,                                        help="Physical DMA byte address width in bits (32..64).")
-    parser.add_target_argument("--w4-dsp-lanes",         default="8", type=str,                                       help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
-    parser.add_target_argument("--small-ram-style",      default="block", choices=["auto", "block", "distributed"],   help="Synthesis ram_style for small <=2-port synchronous RAMs.")
-    parser.add_target_argument("--with-standard-bios",   action="store_true",                                         help="Embed standard LiteX interactive BIOS instead of pcie_boot_rom.")
-    parser.add_target_argument("--driver",               action="store_true",                                         help="Generate LitePCIe kernel/user software headers in <output-dir>/driver.")
-    parser.add_target_argument("--with-dna",             action="store_true",                                         help="Enable 7-Series DNA.")
-    parser.add_target_argument("--with-xadc",            action="store_true",                                         help="Enable 7-Series XADC (enabled by default).")
-    parser.add_target_argument("--without-xadc",         action="store_true",                                         help="Disable 7-Series XADC.")
-    parser.add_target_argument("--with-switches",        action="store_true",                                         help="Enable DIP switches (SW1/SW2).")
-    parser.add_target_argument("--with-spi-flash",       action="store_true",                                         help="Enable memory-mapped SPI Flash (N25Q064A).")
+    parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency in Hz.")
+    parser.add_target_argument("--npu-clk-freq",           default=133333333.0, type=float,                             help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
+    parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")
+    parser.add_target_argument("--nlanes",                 default=4, type=int, choices=[1, 2, 4],                      help="PCIe Gen2 lane count (1, 2, or 4).")
+    parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64).")
+    parser.add_target_argument("--dma-buffering-depth",    default=1024, type=int,                                      help="LitePCIeDMA stream buffering FIFO size in bytes.")
+    parser.add_target_argument("--max-pending-requests",   default=4, type=int,                                         help="Maximum in-flight PCIe non-posted read requests.")
+    parser.add_target_argument("--msi-rearm-cycles",       default=100000, type=int,                                    help="MSIPulseRearmAdapter fallback re-arm timeout in sys_clk cycles.")
+    parser.add_target_argument("--features",               default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
+    parser.add_target_argument("--tile-m",                 default=16, type=int,                                        help="TileEngine output-stationary M tile height.")
+    parser.add_target_argument("--tile-n",                 default=16, type=int,                                        help="TileEngine output-stationary N tile width.")
+    parser.add_target_argument("--tile-k",                 default=16, type=int,                                        help="TileEngine reduction K sub-tile depth.")
+    parser.add_target_argument("--simd-k",                 default=8, type=int,                                         help="SIMD INT8 dot-product width per PE lane.")
+    parser.add_target_argument("--lanes-n",                default=8, type=int,                                         help="Number of parallel output-channel PE lanes.")
+    parser.add_target_argument("--dma-fifo-depth",         default=32, type=int,                                        help="TensorDMA and VRAMDMABridge stream FIFO depth.")
+    parser.add_target_argument("--onchip-arena-kb",        default=64, type=int,                                        help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
+    parser.add_target_argument("--phys-addr-width",        default=48, type=int,                                        help="Physical DMA byte address width in bits (32..64).")
+    parser.add_target_argument("--w4-dsp-lanes",           default="8", type=str,                                       help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
+    parser.add_target_argument("--small-ram-style",        default="block", choices=["auto", "block", "distributed"],   help="Synthesis ram_style for small <=2-port synchronous RAMs.")
+    parser.add_target_argument("--norm-max-row-bytes",     default=4096, type=int,                                      help="NormReduceEngine maximum row buffer size in bytes.")
+    parser.add_target_argument("--resize-max-pixel-bytes", default=1024, type=int,                                      help="DMA2DOpEngine RESIZE_NN maximum pixel buffer size in bytes.")
+    parser.add_target_argument("--with-standard-bios",     action="store_true",                                         help="Embed standard LiteX interactive BIOS instead of pcie_boot_rom.")
+    parser.add_target_argument("--driver",                 action="store_true",                                         help="Generate LitePCIe kernel/user software headers in <output-dir>/driver.")
+    parser.add_target_argument("--with-dna",               action="store_true",                                         help="Enable 7-Series DNA.")
+    parser.add_target_argument("--with-xadc",              action="store_true",                                         help="Enable 7-Series XADC (enabled by default).")
+    parser.add_target_argument("--without-xadc",           action="store_true",                                         help="Disable 7-Series XADC.")
+    parser.add_target_argument("--with-switches",          action="store_true",                                         help="Enable DIP switches (SW1/SW2).")
+    parser.add_target_argument("--with-spi-flash",         action="store_true",                                         help="Enable memory-mapped SPI Flash (N25Q064A).")
 
     parser.set_defaults(
         cpu_type                             = "vexriscv",
@@ -463,31 +469,33 @@ def main():
     args = parser.parse_args()
 
     soc = LiteNPUPCIeSoC(
-        toolchain            = args.toolchain,
-        sys_clk_freq         = args.sys_clk_freq,
-        npu_clk_freq         = args.npu_clk_freq,
-        ddram_width          = args.ddram_width,
-        nlanes               = args.nlanes,
-        pcie_dma_addr_width  = args.pcie_dma_addr_width,
-        dma_buffering_depth  = args.dma_buffering_depth,
-        max_pending_requests = args.max_pending_requests,
-        msi_rearm_cycles     = args.msi_rearm_cycles,
-        features             = args.features,
-        tile_m               = args.tile_m,
-        tile_n               = args.tile_n,
-        tile_k               = args.tile_k,
-        simd_k               = args.simd_k,
-        lanes_n              = args.lanes_n,
-        dma_fifo_depth       = args.dma_fifo_depth,
-        onchip_arena_kb      = args.onchip_arena_kb,
-        phys_addr_width      = args.phys_addr_width,
-        w4_dsp_lanes         = args.w4_dsp_lanes,
-        small_ram_style      = args.small_ram_style,
-        with_standard_bios   = args.with_standard_bios,
-        with_dna             = args.with_dna,
-        with_xadc            = (not args.without_xadc),
-        with_switches        = args.with_switches,
-        with_spi_flash       = args.with_spi_flash,
+        toolchain              = args.toolchain,
+        sys_clk_freq           = args.sys_clk_freq,
+        npu_clk_freq           = args.npu_clk_freq,
+        ddram_width            = args.ddram_width,
+        nlanes                 = args.nlanes,
+        pcie_dma_addr_width    = args.pcie_dma_addr_width,
+        dma_buffering_depth    = args.dma_buffering_depth,
+        max_pending_requests   = args.max_pending_requests,
+        msi_rearm_cycles       = args.msi_rearm_cycles,
+        features               = args.features,
+        tile_m                 = args.tile_m,
+        tile_n                 = args.tile_n,
+        tile_k                 = args.tile_k,
+        simd_k                 = args.simd_k,
+        lanes_n                = args.lanes_n,
+        dma_fifo_depth         = args.dma_fifo_depth,
+        onchip_arena_kb        = args.onchip_arena_kb,
+        phys_addr_width        = args.phys_addr_width,
+        w4_dsp_lanes           = args.w4_dsp_lanes,
+        small_ram_style        = args.small_ram_style,
+        norm_max_row_bytes     = args.norm_max_row_bytes,
+        resize_max_pixel_bytes = args.resize_max_pixel_bytes,
+        with_standard_bios     = args.with_standard_bios,
+        with_dna               = args.with_dna,
+        with_xadc              = (not args.without_xadc),
+        with_switches          = args.with_switches,
+        with_spi_flash         = args.with_spi_flash,
         **parser.soc_argdict,
     )
     builder = Builder(soc, **parser.builder_argdict)

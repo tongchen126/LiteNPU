@@ -57,6 +57,8 @@ typedef enum {
     LITENPU_BO_CMDQ_RING = 8  /* Circular `CommandRing v2` 64B descriptor buffer (`SPACE_RAW`) */
 } litenpu_bo_partition_t;
 
+typedef litenpu_bo_partition_t litenpu_mem_partition_t;
+
 /*
  * 64-bit Buffer Object metadata slot (`litenpu_bo_t`).
  * Exposed transparently so bare-metal callers can declare static `litenpu_bo_t` arrays in `.bss`
@@ -76,19 +78,21 @@ typedef struct litenpu_bo {
     uint8_t            space_id;    /* Hardware `litenpu_addr_space_id_t` (`0..7`) */
     uint8_t            is_subview;  /* `1` if sliced from `parent` via `litenpu_bo_subview` */
     uint8_t            in_use;      /* `1` while slot is active */
-    uint8_t            reserved[2];
+    uint8_t            is_imported; /* `1` if external zero-copy BO via `litenpu_bo_import_external` */
+    uint8_t            reserved;
 } litenpu_bo_t;
 
 /* Device Open Configuration (`litenpu_device_cfg_t`) ------------------------------------------- */
 
 typedef struct {
-    uint8_t            cmdq_ring_order;      /* `0` = `LITENPU_CMDQ_DEFAULT_RING_ORDER` (`10` -> 1024 descs) */
-    bool               enable_irqs;          /* Enable `IRQ_FENCE_DONE | IRQ_ERR_HALT` & `ops->wait_irq` */
-    bool               override_dma_timeout; /* When true, program `REG_DMA_TIMEOUT_CYCLES` to `dma_timeout_cycles` */
-    uint32_t           dma_timeout_cycles;   /* Custom DMA stall watchdog cycles (`0` = disable hardware watchdog) */
-    uint32_t           default_timeout_ms;   /* Default scheduler/fence wait timeout in milliseconds (`0` = 5000 ms) */
-    const void        *backend_cfg;          /* Optional backend-specific open parameters passed to `ops->open` */
-    litenpu_pool_cfg_t pools;                /* Optional static zero-malloc metadata & ring pools */
+    uint8_t                  cmdq_ring_order;      /* `0` = `LITENPU_CMDQ_DEFAULT_RING_ORDER` (`10` -> 1024 descs) */
+    bool                     enable_irqs;          /* Enable `IRQ_FENCE_DONE | IRQ_ERR_HALT` & `ops->wait_irq` */
+    bool                     override_dma_timeout; /* When true, program `REG_DMA_TIMEOUT_CYCLES` to `dma_timeout_cycles` */
+    uint32_t                 dma_timeout_cycles;   /* Custom DMA stall watchdog cycles (`0` = disable hardware watchdog) */
+    uint32_t                 default_timeout_ms;   /* Default scheduler/fence wait timeout in milliseconds (`0` = 5000 ms) */
+    const void              *backend_cfg;          /* Optional backend-specific open parameters passed to `ops->open` */
+    litenpu_pool_cfg_t       pools;                /* Optional static zero-malloc metadata & ring pools */
+    litenpu_platform_hooks_t platform_hooks;       /* Optional OS allocator/mutex hooks (auto-populated on Linux) */
 } litenpu_device_cfg_t;
 
 void litenpu_device_cfg_init_default(litenpu_device_cfg_t *cfg);
@@ -143,6 +147,20 @@ int  litenpu_bo_subview(
     uint64_t          offset_bytes,
     uint64_t          size_bytes,
     litenpu_bo_t    **sub_bo_out);
+
+/*
+ * Wrap an externally allocated zero-copy DMA buffer (`dev_addr`, optional `host_ptr`) as a root BO.
+ * Supports `litenpu_bo_subview` and `litenpu_bo_sync*`; `litenpu_bo_free` releases metadata only.
+ */
+int  litenpu_bo_import_external(
+    litenpu_device_t      *dev,
+    litenpu_bo_partition_t partition,
+    litenpu_dev_addr_t     dev_addr,
+    void                  *host_ptr,
+    uint64_t               size_bytes,
+    litenpu_bo_t         **bo_out);
+
+const char *litenpu_strerror(int err_code);
 
 int  litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo);
 

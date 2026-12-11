@@ -139,6 +139,7 @@ class LayerIR:
     transpose_b:        bool              = False
     transpose_subop:    int               = TRANSPOSE_SUBOP_MAT2D
     batch_count:        int               = 1
+    kv_head_repeat:     int               = 1
     swap_d1:            int               = 1
     swap_d2:            int               = 1
     attn_scale:         float             = 1.0
@@ -154,6 +155,19 @@ class LayerIR:
     vocab_rows:         int               = 0      # Upper-bound vocabulary/row count for `OpType.GATHER`.
     gather_indices_i32: np.ndarray | None = None   # Constant `int32` index array for `OpType.GATHER`.
 
+    # Expanded CPU-fallback operator metadata (`PAD` edge/reflect, `RESIZE_BILINEAR`, `PRELU`, `REDUCE_OP`, `WHERE_SELECT`):
+    pad_mode:           int               = 0
+    resize_mode:        int               = 0
+    prelu_slopes_q16:   np.ndarray | None = None
+    reduce_mode:        int               = 0
+    reduce_axis_mask:   int               = 0
+    where_scalar_flags: int               = 0
+    where_x_scalar:     int               = 0
+    where_y_scalar:     int               = 0
+    where_bcast_mask:   int               = 0
+    where_x_lut:        bytes | None      = None
+    where_y_lut:        bytes | None      = None
+
     # Low-Bit `W4A8` (`INT4`/`UINT4`) & `GROUP_QUANT` parameters (`FEAT_LOWBIT`):
     group_size:         int               = 0     # 0 = per-tensor/per-channel; {16, 32, 64, 128} = group-wise along K.
     w_scales_ng:        np.ndarray | None = None  # `[N, num_groups]` float scales when `group_size > 0`, or `[N]` per-channel.
@@ -162,25 +176,53 @@ class LayerIR:
     g_wzp_s8:           np.ndarray | None = None  # `[N, num_groups]` int8 shifted zero-points `z'_w[n, g]`.
     raw_bias_fp32:      np.ndarray | None = None  # `[N]` exact FP32 bias before integer quantization.
 
+    @property
+    def asym_w_zp(self) -> int:
+        return 1 if (self.w_zp_s8 is not None and bool(np.any(self.w_zp_s8 != 0))) else 0
+
 
 @dataclass
 class GraphIR:
     """Complete canonical quantized graph extracted from an ONNX QDQ / QLinear model."""
-    name:              str
-    tensors:           dict[str, TensorIR]
-    layers:            list[LayerIR]
-    input_name:        str
-    output_name:       str
-    input_nchw_shape:  tuple[int, ...]
-    output_onnx_shape: tuple[int, ...]
-    input_scale:       float
-    input_zp:          int
-    output_scale:      float
-    output_zp:         int
-    input_dtype:       DType = DType.INT8
-    output_dtype:      DType = DType.INT8
-    input_is_float:    bool  = True
-    output_is_float:   bool  = True
+    name:               str
+    tensors:            dict[str, TensorIR]
+    layers:             list[LayerIR]
+    input_name:         str
+    output_name:        str
+    input_nchw_shape:   tuple[int, ...]
+    output_onnx_shape:  tuple[int, ...]
+    input_scale:        float
+    input_zp:           int
+    output_scale:       float
+    output_zp:          int
+    input_dtype:        DType = DType.INT8
+    output_dtype:       DType = DType.INT8
+    input_is_float:     bool  = True
+    output_is_float:    bool  = True
+    input_names:        list[str] | None              = None
+    output_names:       list[str] | None              = None
+    input_onnx_shapes:  list[tuple[int, ...]] | None  = None
+    output_onnx_shapes: list[tuple[int, ...]] | None  = None
+    input_is_floats:    list[bool] | None             = None
+    output_is_floats:   list[bool] | None             = None
+
+    def __post_init__(self) -> None:
+        if self.input_names is None:
+            self.input_names = [self.input_name]
+        elif self.input_names and not self.input_name:
+            self.input_name = self.input_names[0]
+        if self.output_names is None:
+            self.output_names = [self.output_name]
+        elif self.output_names and not self.output_name:
+            self.output_name = self.output_names[0]
+        if self.input_onnx_shapes is None:
+            self.input_onnx_shapes = [self.input_nchw_shape]
+        if self.output_onnx_shapes is None:
+            self.output_onnx_shapes = [self.output_onnx_shape]
+        if self.input_is_floats is None:
+            self.input_is_floats = [self.input_is_float]
+        if self.output_is_floats is None:
+            self.output_is_floats = [self.output_is_float]
 
     @property
     def input_tensor(self) -> TensorIR:
@@ -189,3 +231,11 @@ class GraphIR:
     @property
     def output_tensor(self) -> TensorIR:
         return self.tensors[self.output_name]
+
+    @property
+    def input_tensors(self) -> list[TensorIR]:
+        return [self.tensors[n] for n in (self.input_names or [self.input_name])]
+
+    @property
+    def output_tensors(self) -> list[TensorIR]:
+        return [self.tensors[n] for n in (self.output_names or [self.output_name])]

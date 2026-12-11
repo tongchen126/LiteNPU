@@ -504,10 +504,12 @@ int litenpu_mock_exec_tile_desc(
 
         uint32_t sp_in_h = (hwd->spatial_cfg >> 16) & 0xFFFFu;
         uint32_t sp_in_w = hwd->spatial_cfg & 0xFFFFu;
-        uint32_t sp_kh   = (hwd->window_cfg >> 28) & 0x0Fu;
-        uint32_t sp_kw   = (hwd->window_cfg >> 24) & 0x0Fu;
-        uint32_t sp_sh   = ((hwd->window_cfg >> 20) & 0x0Fu) ? ((hwd->window_cfg >> 20) & 0x0Fu) : 1u;
-        uint32_t sp_sw   = ((hwd->window_cfg >> 16) & 0x0Fu) ? ((hwd->window_cfg >> 16) & 0x0Fu) : 1u;
+        uint32_t sp_kh   = ((hwd->window_cfg >> 28) & 0x0Fu) | (((hwd->quant_cfg & LITENPU_QUANT_WIN_KH_HI) != 0u) ? 0x10u : 0u);
+        uint32_t sp_kw   = ((hwd->window_cfg >> 24) & 0x0Fu) | (((hwd->quant_cfg & LITENPU_QUANT_WIN_KW_HI) != 0u) ? 0x10u : 0u);
+        uint32_t sp_sh_r = ((hwd->window_cfg >> 20) & 0x0Fu) | (((hwd->quant_cfg & LITENPU_QUANT_WIN_SH_HI) != 0u) ? 0x10u : 0u);
+        uint32_t sp_sw_r = ((hwd->window_cfg >> 16) & 0x0Fu) | (((hwd->quant_cfg & LITENPU_QUANT_WIN_SW_HI) != 0u) ? 0x10u : 0u);
+        uint32_t sp_sh   = (sp_sh_r != 0u) ? sp_sh_r : 1u;
+        uint32_t sp_sw   = (sp_sw_r != 0u) ? sp_sw_r : 1u;
         uint32_t sp_dh   = ((hwd->window_cfg >> 12) & 0x0Fu) ? ((hwd->window_cfg >> 12) & 0x0Fu) : 1u;
         uint32_t sp_dw   = ((hwd->window_cfg >>  8) & 0x0Fu) ? ((hwd->window_cfg >>  8) & 0x0Fu) : 1u;
         uint32_t sp_aux  = hwd->window_cfg & 0xFFu;
@@ -818,10 +820,14 @@ int litenpu_mock_exec_tile_desc(
         int      excl_p = ((aux & LITENPU_SPATIAL_AUX_EXCLUDE_PAD) != 0u) ? 1 : 0;
         int      bypass = ((aux & LITENPU_SPATIAL_AUX_POOL_BYPASS) != 0u) ? 1 : 0;
 
-        uint32_t kh = is_glb ? in_h : ((hwd->window_cfg >> 28) & 0x0Fu);
-        uint32_t kw = is_glb ? in_w : ((hwd->window_cfg >> 24) & 0x0Fu);
-        uint32_t sh = is_glb ? 1u : (((hwd->window_cfg >> 20) & 0x0Fu) ? ((hwd->window_cfg >> 20) & 0x0Fu) : 1u);
-        uint32_t sw = is_glb ? 1u : (((hwd->window_cfg >> 16) & 0x0Fu) ? ((hwd->window_cfg >> 16) & 0x0Fu) : 1u);
+        uint32_t kh_r = ((hwd->window_cfg >> 28) & 0x0Fu) | (((hwd->quant_cfg & LITENPU_QUANT_WIN_KH_HI) != 0u) ? 0x10u : 0u);
+        uint32_t kw_r = ((hwd->window_cfg >> 24) & 0x0Fu) | (((hwd->quant_cfg & LITENPU_QUANT_WIN_KW_HI) != 0u) ? 0x10u : 0u);
+        uint32_t sh_r = ((hwd->window_cfg >> 20) & 0x0Fu) | (((hwd->quant_cfg & LITENPU_QUANT_WIN_SH_HI) != 0u) ? 0x10u : 0u);
+        uint32_t sw_r = ((hwd->window_cfg >> 16) & 0x0Fu) | (((hwd->quant_cfg & LITENPU_QUANT_WIN_SW_HI) != 0u) ? 0x10u : 0u);
+        uint32_t kh = is_glb ? in_h : kh_r;
+        uint32_t kw = is_glb ? in_w : kw_r;
+        uint32_t sh = is_glb ? 1u : ((sh_r != 0u) ? sh_r : 1u);
+        uint32_t sw = is_glb ? 1u : ((sw_r != 0u) ? sw_r : 1u);
         uint32_t dh = is_glb ? 1u : (((hwd->window_cfg >> 12) & 0x0Fu) ? ((hwd->window_cfg >> 12) & 0x0Fu) : 1u);
         uint32_t dw = is_glb ? 1u : (((hwd->window_cfg >>  8) & 0x0Fu) ? ((hwd->window_cfg >>  8) & 0x0Fu) : 1u);
         int32_t  pad_t   = is_glb ? 0 : (int32_t)((hwd->pad_zp_cfg >> 24) & 0xFFu);
@@ -1271,8 +1277,11 @@ int litenpu_mock_exec_tile_desc(
             uint32_t rsz_w  = hwd->spatial_cfg & 0xFFFFu;
             uint32_t rsz_sh = (hwd->window_cfg >> 20) & 0x0Fu;
             uint32_t rsz_sw = (hwd->window_cfg >> 16) & 0x0Fu;
+            uint32_t max_px = ((tm * tk) > LITENPU_DEFAULT_RESIZE_MAX_PIXEL_BYTES)
+                ? (tm * tk)
+                : LITENPU_DEFAULT_RESIZE_MAX_PIXEL_BYTES;
             if (rsz_h == 0u || rsz_w == 0u || rsz_sh == 0u || rsz_sw == 0u ||
-                hwd->k_len > (tm * tk)) {
+                hwd->k_len > max_px) {
                 return mte_fail_cfg(hw_err_mask_out);
             }
             uint32_t pix_bytes = hwd->k_len;
@@ -1625,7 +1634,7 @@ int litenpu_mock_exec_tile_desc(
             return mte_fail_cfg(hw_err_mask_out);
         }
         uint32_t row_bytes = hwd->k_len;
-        if (row_bytes == 0u || row_bytes > 2048u || (row_bytes % dma_bytes) != 0u) {
+        if (row_bytes == 0u || row_bytes > LITENPU_DEFAULT_NORM_MAX_ROW_BYTES || (row_bytes % dma_bytes) != 0u) {
             return mte_fail_cfg(hw_err_mask_out);
         }
         uint32_t sp_hi       = (hwd->spatial_cfg >> 16) & 0xFFFFu;
@@ -1704,7 +1713,7 @@ int litenpu_mock_exec_tile_desc(
         uint8_t tail_pad_b = causal_inc ? (uint8_t)mz_s32 : out_zp_raw;
 
         litenpu_channel_epilogue_t hdr_rec = mte_read_epi_buf(p_epi, 0u);
-        uint8_t rbuf[2048];
+        uint8_t rbuf[LITENPU_DEFAULT_NORM_MAX_ROW_BYTES];
 
         if (op_mode == (uint8_t)LITENPU_HW_OP_ROW_SOFTMAX) {
             uint64_t inv_out_q16 = (uint64_t)(uint32_t)hdr_rec.effective_bias;

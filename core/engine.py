@@ -254,7 +254,7 @@ class TileEngine(LiteXModule):
                     dma_bus_width   = dw,
                     tile_m          = tm,
                     tile_k          = tk,
-                    max_pixel_bytes = tm * tk,
+                    max_pixel_bytes = max(tm * tk, cfg.resize_max_pixel_bytes),
                     phys_addr_width = addr_bits,
                     small_ram_style = cfg.small_ram_style,
                 )
@@ -267,7 +267,7 @@ class TileEngine(LiteXModule):
                 NormReduceEngine(
                     dma_bus_width   = dw,
                     tile_m          = tm,
-                    max_row_bytes   = 2048,
+                    max_row_bytes   = cfg.norm_max_row_bytes,
                     phys_addr_width = addr_bits,
                     small_ram_style = cfg.small_ram_style,
                 )
@@ -376,6 +376,7 @@ class TileEngine(LiteXModule):
         eff_sp_cache_reset  = Signal()
         eff_tile_blocked_in = Signal()
         eff_reuse_lut       = Signal()
+        eff_win_hi4         = Signal(4)
         eff_in2_base        = Signal(32)
         eff_in2_stride      = Signal(32)
         eff_spatial_cfg     = Signal(32)
@@ -449,6 +450,7 @@ class TileEngine(LiteXModule):
             eff_sp_cache_reset.eq(ew[8][25]),
             eff_tile_blocked_in.eq(ew[8][26]),
             eff_reuse_lut.eq(ew[8][27]),
+            eff_win_hi4.eq(ew[8][28:32]),
             eff_in2_base.eq(ew[9]),
             eff_in2_stride.eq(ew[10]),
             eff_spatial_cfg.eq(ew[11]),
@@ -779,6 +781,7 @@ class TileEngine(LiteXModule):
                 self.spatial2d.ow_start_cfg.eq(eff_in2_base[16:32]),
                 self.spatial2d.spatial_cfg.eq(eff_spatial_cfg),
                 self.spatial2d.window_cfg.eq(eff_window_cfg),
+                self.spatial2d.win_hi4.eq(eff_win_hi4),
                 self.spatial2d.pad_zp_cfg.eq(eff_pad_zp_cfg),
                 self.spatial2d.dma_err.eq(dma_err_r),
                 self.spatial2d.eff_m.eq(eff_m),

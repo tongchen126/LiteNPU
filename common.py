@@ -236,6 +236,13 @@ class OpType(IntEnum):
     LAYERNORM         = 0x20  # Row-wise LayerNormalization.
     RMSNORM           = 0x21  # Row-wise RMSNormalization.
     GATHER            = 0x22  # Axis-0 row/embedding table gather (`DMAOpSubMode.GATHER_ROWS`).
+    GLOBAL_MAXPOOL2D  = 0x23  # Global 2D MaxPool (reduces HxW -> 1x1).
+    RESIZE_BILINEAR   = 0x24  # Deterministic Q16 integer bilinear spatial upsampling.
+    DEPTH_TO_SPACE    = 0x25  # PixelShuffle / DepthToSpace & SpaceToDepth (`D2S_FLAG_*`).
+    GROUPNORM         = 0x26  # Channel GroupNormalization (`aux_u16 = num_groups`).
+    REDUCE_OP         = 0x27  # General tensor reduction (`REDUCE_MODE_*`: MEAN/MAX/MIN/SUM).
+    WHERE_SELECT      = 0x28  # Elementwise ternary select (`cond ? x : y`).
+    PRELU             = 0x29  # Parametric ReLU (`x >= 0 ? x : alpha * x`).
 
 
 class ActType(IntEnum):
@@ -397,6 +404,61 @@ class TileFlags(IntFlag):
     SP_CACHE_RESET  = 1 << 25  # `quant_cfg[25]`: force `Spatial2DUnit` line-buffer tag invalidation on tile start.
     TILE_BLOCKED_IN = 1 << 26  # `quant_cfg[26]`: step GEMM/BMM input DMA offset by `TM*TK` per K-tile (`row_stride=TK`).
     REUSE_LUT       = 1 << 27  # `quant_cfg[27]`: reuse resident 256B `LutTableBuffer` across tiles (incl. SPATIAL2D).
+    WIN_SW_HI       = 1 << 28  # `quant_cfg[28]`: 5th bit (`sw[4]`) of `Spatial2DUnit` stride W (`0..31`).
+    WIN_SH_HI       = 1 << 29  # `quant_cfg[29]`: 5th bit (`sh[4]`) of `Spatial2DUnit` stride H (`0..31`).
+    WIN_KW_HI       = 1 << 30  # `quant_cfg[30]`: 5th bit (`kw[4]`) of `Spatial2DUnit` kernel W (`0..31`).
+    WIN_KH_HI       = 1 << 31  # `quant_cfg[31]`: 5th bit (`kh[4]`) of `Spatial2DUnit` kernel H (`0..31`).
+
+
+def pack_spatial_window_5b(
+    kh: int,
+    kw: int,
+    sh: int = 1,
+    sw: int = 1,
+    dh: int = 1,
+    dw: int = 1,
+    aux: int = 0,
+) -> tuple[int, int]:
+    """Pack 5-bit `(kh, kw, sh, sw)` in `0..31` into `(window_cfg_u32, quant_cfg_hi_u32)`."""
+    for name, val in (("kh", kh), ("kw", kw), ("sh", sh), ("sw", sw)):
+        if int(val) < 0 or int(val) > 31:
+            raise ValueError(f"5-bit spatial parameter {name}={val} must be in [0..31].")
+    ikh, ikw, ish, isw = int(kh), int(kw), int(sh), int(sw)
+    window_cfg = (
+        ((ikh & 0xF) << 28) |
+        ((ikw & 0xF) << 24) |
+        ((ish & 0xF) << 20) |
+        ((isw & 0xF) << 16) |
+        ((int(dh) & 0xF) << 12) |
+        ((int(dw) & 0xF) << 8) |
+        (int(aux) & 0xFF)
+    ) & 0xFFFFFFFF
+    quant_cfg_hi = (
+        (((ikh >> 4) & 1) << 31) |
+        (((ikw >> 4) & 1) << 30) |
+        (((ish >> 4) & 1) << 29) |
+        (((isw >> 4) & 1) << 28)
+    ) & 0xFFFFFFFF
+    return window_cfg, quant_cfg_hi
+
+
+# Deterministic operator sub-mode / attribute constants for CPU & Compiler (`0x1D..0x29`):
+REDUCE_MODE_MEAN         = 0
+REDUCE_MODE_MAX          = 1
+REDUCE_MODE_MIN          = 2
+REDUCE_MODE_SUM          = 3
+
+RESIZE_MODE_BILINEAR     = 1
+RESIZE_COORD_HALF_PIXEL  = 0
+RESIZE_COORD_ALIGN_CORNERS = 2
+RESIZE_COORD_ASYMMETRIC  = 4
+
+PAD_MODE_CONSTANT        = 0
+PAD_MODE_EDGE            = 1
+PAD_MODE_REFLECT         = 2
+
+D2S_FLAG_CRD             = 1
+D2S_FLAG_S2D             = 2
 
 # `LayerDesc.reserved0` auxiliary bit on `ELEMWISE_ADD` / `ELEMWISE_MUL` / `BATCHED_MATMUL`:
 R0_PAD64_IN2 = 1 << 0  # Secondary input `in2` physical row stride includes `+64B` anti-conflict padding.
@@ -719,8 +781,10 @@ class HardwareConfig:
     dma_phys_offset:     int                        = 0
     cmdq_fifo_depth:     int                        = 32
     max_ring_order:      int                        = CMDQ_MAX_RING_ORDER
-    w4_dsp_lanes:        int | str | None           = "auto"
-    small_ram_style:     str                        = "auto"
+    w4_dsp_lanes:           int | str | None           = "auto"
+    small_ram_style:        str                        = "auto"
+    norm_max_row_bytes:     int                        = 4096
+    resize_max_pixel_bytes: int                        = 1024
 
     def __post_init__(self) -> None:
         parsed_feats = HWFeature.parse(self.features)
@@ -801,6 +865,24 @@ class HardwareConfig:
             raise ValueError(f"w4_dsp_lanes ({self.w4_dsp_lanes}) must be 'auto' or in [0..{self.lanes_n}].")
         if self.small_ram_style not in ("auto", "block", "distributed"):
             raise ValueError(f"small_ram_style ({self.small_ram_style!r}) must be 'auto', 'block', or 'distributed'.")
+        if (
+            self.norm_max_row_bytes < 256 or
+            self.norm_max_row_bytes > 16384 or
+            (self.norm_max_row_bytes % dma_bytes) != 0
+        ):
+            raise ValueError(
+                f"norm_max_row_bytes ({self.norm_max_row_bytes}) must be in [256..16384] "
+                f"and a multiple of dma_bytes ({dma_bytes})."
+            )
+        if (
+            self.resize_max_pixel_bytes < 256 or
+            self.resize_max_pixel_bytes > 4096 or
+            (self.resize_max_pixel_bytes % dma_bytes) != 0
+        ):
+            raise ValueError(
+                f"resize_max_pixel_bytes ({self.resize_max_pixel_bytes}) must be in [256..4096] "
+                f"and a multiple of dma_bytes ({dma_bytes})."
+            )
 
     @property
     def onchip_arena_kb(self) -> int:
@@ -990,8 +1072,10 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
         mem_is_device_local = mem_local_val,
         vram_bytes          = vram_bytes_val,
         dma_phys_offset     = dma_phys_offset_val,
-        cmdq_fifo_depth     = _get_int("cmdq_fifo_depth",  "litenpu_cmdq_depth",       d_cfg.cmdq_fifo_depth),
-        max_ring_order      = _get_int("max_ring_order",   "litenpu_max_ring_order",   d_cfg.max_ring_order),
+        cmdq_fifo_depth        = _get_int("cmdq_fifo_depth",        "litenpu_cmdq_depth",             d_cfg.cmdq_fifo_depth),
+        max_ring_order         = _get_int("max_ring_order",         "litenpu_max_ring_order",         d_cfg.max_ring_order),
+        norm_max_row_bytes     = _get_int("norm_max_row_bytes",     "litenpu_norm_max_row_bytes",     d_cfg.norm_max_row_bytes),
+        resize_max_pixel_bytes = _get_int("resize_max_pixel_bytes", "litenpu_resize_max_pixel_bytes", d_cfg.resize_max_pixel_bytes),
     )
     cfg.validate()
     return cfg
@@ -1287,6 +1371,41 @@ class LayerDesc:
         return ((kh & 0xF) << 12) | ((kw & 0xF) << 8) | ((sh & 0xF) << 4) | (sw & 0xF)
 
     @staticmethod
+    def pack_kernel_ext(kh: int, kw: int, sh: int = 1, sw: int = 1) -> tuple[int, int]:
+        """Pack 5-bit `(kh, kw, sh, sw)` in `0..31` into `(kernel_packed_u16, reserved1_hi_nibble_u8)`."""
+        for name, val in (("kh", kh), ("kw", kw), ("sh", sh), ("sw", sw)):
+            if int(val) < 0 or int(val) > 31:
+                raise ValueError(f"5-bit kernel/stride parameter {name}={val} must be in [0..31].")
+        ikh, ikw, ish, isw = int(kh), int(kw), int(sh), int(sw)
+        kp_u16 = LayerDesc.pack_kernel(ikh, ikw, ish, isw)
+        hi_u8 = (
+            (((ikh >> 4) & 1) << 7) |
+            (((ikw >> 4) & 1) << 6) |
+            (((ish >> 4) & 1) << 5) |
+            (((isw >> 4) & 1) << 4)
+        )
+        return kp_u16, hi_u8
+
+    def unpack_kernel(self) -> tuple[int, int, int, int]:
+        """Unpack `(kh, kw, sh, sw)` combining `kernel_packed` with `reserved1[7:4]` on spatial ops."""
+        kh = (int(self.kernel_packed) >> 12) & 0xF
+        kw = (int(self.kernel_packed) >> 8) & 0xF
+        sh = (int(self.kernel_packed) >> 4) & 0xF
+        sw = int(self.kernel_packed) & 0xF
+        if int(self.op_type) in (
+            int(OpType.CONV2D),
+            int(OpType.DEPTHWISE_CONV2D),
+            int(OpType.MAXPOOL2D),
+            int(OpType.AVGPOOL2D),
+        ):
+            hi = int(self.reserved1) & 0xFF
+            kh |= ((hi >> 7) & 1) << 4
+            kw |= ((hi >> 6) & 1) << 4
+            sh |= ((hi >> 5) & 1) << 4
+            sw |= ((hi >> 4) & 1) << 4
+        return kh, kw, sh, sw
+
+    @staticmethod
     def pack_pads(top: int, left: int, bottom: int, right: int) -> int:
         return (
             ((top & 0xFF) << 24) |
@@ -1368,6 +1487,99 @@ class ChannelEpilogue:
             raise ValueError(f"Buffer too short for ChannelEpilogue ({len(buf)} < {cls.SIZE_BYTES}).")
         eff_bias, mult, rshift, w_zp, _, _ = struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES])
         return cls(effective_bias=eff_bias, mult=mult, rshift=rshift, w_zp=w_zp)
+
+
+# Multi-IO Package Trailer ABI (64-byte I/O Binding Records) ----------------------------------------
+
+IO_DIR_INPUT       = 0
+IO_DIR_OUTPUT      = 1
+IO_DIR_STATE_INOUT = 2
+
+
+@dataclass
+class PackageIOBinding:
+    """64-byte little-endian I/O tensor binding descriptor stored in the optional package trailer.
+
+    `PackageHeader.reserved_u8` stores `num_io_bindings` (`0` for standard 1-in/1-out packages so
+    legacy packages remain byte-identical; `> 0` places `num_io_bindings` 64-byte records at
+    `align_up(hdr.epilogue_offset + hdr.epilogue_bytes, LITENPU_ALIGN_BYTES)` inside CRC32).
+    """
+    STRUCT_FMT = "<BBBBIIIfIIII24s4x"
+    SIZE_BYTES = 64
+
+    direction:        int   = IO_DIR_INPUT
+    dtype:            int   = int(DType.INT8)
+    zp:               int   = 0
+    ndim:             int   = 4
+    arena_offset:     int   = 0
+    byte_size:        int   = 0
+    row_stride_bytes: int   = 0
+    scale:            float = 1.0
+    shape0:           int   = 1
+    shape1:           int   = 1
+    shape2:           int   = 1
+    shape3:           int   = 1
+    name:             str   = ""
+
+    def pack(self) -> bytes:
+        assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
+        dt = int(self.dtype) & 0xFF
+        zp_u8 = (int(self.zp) & 0xFF) if dt == int(DType.UINT8) else (_to_s8(self.zp) & 0xFF)
+        name_bytes = str(self.name).encode("utf-8")[:24].ljust(24, b"\x00")
+        return struct.pack(
+            self.STRUCT_FMT,
+            int(self.direction) & 0xFF,
+            dt,
+            zp_u8,
+            int(self.ndim) & 0xFF,
+            int(self.arena_offset) & 0xFFFFFFFF,
+            int(self.byte_size) & 0xFFFFFFFF,
+            int(self.row_stride_bytes) & 0xFFFFFFFF,
+            float(self.scale),
+            int(self.shape0) & 0xFFFFFFFF,
+            int(self.shape1) & 0xFFFFFFFF,
+            int(self.shape2) & 0xFFFFFFFF,
+            int(self.shape3) & 0xFFFFFFFF,
+            name_bytes,
+        )
+
+    @classmethod
+    def unpack(cls, buf: bytes) -> "PackageIOBinding":
+        if len(buf) < cls.SIZE_BYTES:
+            raise ValueError(f"Buffer too short for PackageIOBinding ({len(buf)} < {cls.SIZE_BYTES}).")
+        fields = list(struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
+        dt = int(fields[1]) & 0xFF
+        fields[2] = _from_s8_for_dtype(fields[2], dt)
+        raw_name = fields[12]
+        fields[12] = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        return cls(*fields)
+
+
+def pack_package_io_bindings(bindings: list[PackageIOBinding] | tuple[PackageIOBinding, ...]) -> bytes:
+    """Serialize a sequence of `PackageIOBinding` records into a 64-byte-aligned trailer blob."""
+    return b"".join(b.pack() for b in bindings)
+
+
+def unpack_package_io_bindings(pkg_bytes: bytes, hdr: PackageHeader) -> list[PackageIOBinding]:
+    """Decode `hdr.reserved_u8` 64-byte `PackageIOBinding` records from a package buffer."""
+    count = int(hdr.reserved_u8) & 0xFF
+    if count == 0:
+        return []
+    trailer_off = align_up(int(hdr.epilogue_offset) + int(hdr.epilogue_bytes), LITENPU_ALIGN_BYTES)
+    need_bytes = trailer_off + (count * PackageIOBinding.SIZE_BYTES)
+    if len(pkg_bytes) < need_bytes:
+        raise ValueError(
+            f"Package buffer too short for {count} PackageIOBinding records ({len(pkg_bytes)} < {need_bytes})."
+        )
+    return [
+        PackageIOBinding.unpack(
+            pkg_bytes[
+                trailer_off + i * PackageIOBinding.SIZE_BYTES :
+                trailer_off + (i + 1) * PackageIOBinding.SIZE_BYTES
+            ]
+        )
+        for i in range(count)
+    ]
 
 
 # Binary Job Scheduler ABI (64-byte Table Header + 64-byte Job Descriptors) ------------------------

@@ -1,0 +1,331 @@
+#
+# This file is part of LiteNPU.
+#
+# Copyright (c) 2026 LiteNPU Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Canonical v4 verification for bare-metal external Wishbone feeder & model package tools."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import unittest
+
+import numpy as np
+import onnx
+
+from litenpu.common import (
+    LITENPU_ALIGN_BYTES,
+    LITENPU_PKG_MAGIC,
+    DType,
+    HWFeature,
+    get_build_dir,
+    get_tool_env,
+    load_hw_config_from_dir,
+)
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.packer import parse_package
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_WORK_ROOT = get_build_dir("verify_3v2")
+
+
+def _tool_env() -> dict[str, str]:
+    return get_tool_env(include_vivado=False)
+
+
+def _write_csr_csv(path: Path, features_expr: str, feature_mask: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        "constant,litenpu_tile_m,8,,\n"
+        "constant,litenpu_tile_n,8,,\n"
+        "constant,litenpu_tile_k,8,,\n"
+        "constant,litenpu_simd_k,4,,\n"
+        "constant,litenpu_lanes_n,4,,\n"
+        "constant,litenpu_dma_bus_width,32,,\n"
+        f"constant,litenpu_feature_mask,{int(feature_mask)},,\n"
+        f"constant,litenpu_features_expr,{features_expr},,\n",
+        encoding="utf-8",
+    )
+
+
+def _parse_c_byte_array(header_text: str, symbol: str) -> bytes:
+    pattern = re.compile(
+        rf"static\s+const\s+uint8_t\s+{re.escape(symbol)}\[(\d+)\][^{{]*\{{(.*?)\}};",
+        re.DOTALL,
+    )
+    match = pattern.search(header_text)
+    if match is None:
+        raise AssertionError(f"C array `{symbol}` not found in generated header")
+    declared_len = int(match.group(1))
+    vals = [int(tok, 16) for tok in re.findall(r"0x[0-9a-fA-F]+", match.group(2))]
+    if len(vals) != declared_len:
+        raise AssertionError(
+            f"C array `{symbol}` length mismatch: declared={declared_len}, parsed={len(vals)}"
+        )
+    return bytes(vals)
+
+
+class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
+    """End-to-end RTL simulation & packaging tests for `demo/baremetal` Wishbone components."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        _WORK_ROOT.mkdir(parents=True, exist_ok=True)
+
+    def test_01_wb_feeder_3batch_0ulp_rtl_sim(self) -> None:
+        """Verify 3-batch external Wishbone master feeder RTL sim: CSR doorbell, TileEngine, 0-ULP & CRC."""
+        feeder_py = _REPO_ROOT / "demo" / "baremetal" / "fpga_img_batch_feeder.py"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(feeder_py),
+                "--sim",
+                "--batches",
+                "3",
+                "--batch-size",
+                "2",
+                "--period-cycles",
+                "40",
+            ],
+            cwd=str(_REPO_ROOT),
+            env=_tool_env(),
+            capture_output=True,
+            text=True,
+            timeout=600,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"fpga_img_batch_feeder.py --sim failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        match = re.search(
+            r"\[WB-FEEDER-SIM\]\s+PASS:\s+batches=(\d+)\s+batch_size=(\d+)\s+"
+            r"min_interval=(\d+)\s+\(>=40 cyc\)\s+max_wb_lat_cyc=(\d+)\s+total_cyc=(\d+)\s+"
+            r"\(0-ULP \+ RTL CRC exact\)",
+            proc.stdout,
+        )
+        self.assertIsNotNone(
+            match,
+            f"Expected `[WB-FEEDER-SIM] PASS` summary line in stdout:\n{proc.stdout}",
+        )
+        assert match is not None
+        self.assertEqual(int(match.group(1)), 3)
+        self.assertEqual(int(match.group(2)), 2)
+        self.assertGreaterEqual(int(match.group(3)), 40)
+        self.assertGreater(int(match.group(4)), 0)
+        self.assertGreater(int(match.group(5)), 0)
+
+    def test_02_default_model_pkg_gen_default_and_compile_onnx_roundtrip(self) -> None:
+        """Verify `default_model_pkg.py` `gen-default` & `compile-onnx` LNOX 64B alignment & 0-ULP."""
+        from demo.baremetal import default_model_pkg
+
+        pkg_tool_py = _REPO_ROOT / "demo" / "baremetal" / "default_model_pkg.py"
+        pkg_work = _WORK_ROOT / "default_model_pkg"
+        pkg_work.mkdir(parents=True, exist_ok=True)
+        env = _tool_env()
+
+        variants = [
+            ("cnn", "CNN", int(HWFeature.CNN), "default_cnn_4x4x8", default_model_pkg._build_default_cnn_onnx),
+            ("base", "CORE_BASE", int(HWFeature.CORE_BASE), "default_mlp_8x16", default_model_pkg._build_default_mlp_onnx),
+        ]
+
+        for tag, expr, mask, exp_model_name, model_fn in variants:
+            with self.subTest(variant=tag):
+                csr_csv = pkg_work / f"soc_{tag}" / "csr.csv"
+                _write_csr_csv(csr_csv, expr, mask)
+                hw_cfg = load_hw_config_from_dir(csr_csv)
+
+                # 1) `gen-default` -> C header validation + 0-ULP check.
+                out_header = pkg_work / f"generated_default_pkg_{tag}.h"
+                gen_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(pkg_tool_py),
+                        "gen-default",
+                        "--csr-csv",
+                        str(csr_csv),
+                        "--out-header",
+                        str(out_header),
+                    ],
+                    cwd=str(_REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+                self.assertEqual(
+                    gen_proc.returncode,
+                    0,
+                    f"default_model_pkg.py gen-default ({tag}) failed:\n"
+                    f"STDOUT:\n{gen_proc.stdout}\nSTDERR:\n{gen_proc.stderr}",
+                )
+                self.assertTrue(out_header.is_file())
+                hdr_text = out_header.read_text(encoding="utf-8")
+                self.assertIn(f'#define DEMO_DEFAULT_MODEL_NAME       "{exp_model_name}"', hdr_text)
+
+                pkg_bytes = _parse_c_byte_array(hdr_text, "g_default_model_pkg")
+                golden_in = _parse_c_byte_array(hdr_text, "g_default_golden_in")
+                golden_out = _parse_c_byte_array(hdr_text, "g_default_golden_out")
+                self.assertGreater(len(pkg_bytes), 64)
+                self.assertGreater(len(golden_in), 0)
+                self.assertGreater(len(golden_out), 0)
+                self.assertIn(f"#define DEMO_DEFAULT_PKG_BYTES        {len(pkg_bytes)}u", hdr_text)
+                self.assertIn(f"#define DEMO_DEFAULT_GOLDEN_IN_BYTES  {len(golden_in)}u", hdr_text)
+                self.assertIn(f"#define DEMO_DEFAULT_GOLDEN_OUT_BYTES {len(golden_out)}u", hdr_text)
+
+                parsed_hdr, _, _, _ = parse_package(pkg_bytes)
+                self.assertEqual(parsed_hdr.magic, LITENPU_PKG_MAGIC)
+
+                emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
+                in_dt = np.uint8 if parsed_hdr.input_dtype == int(DType.UINT8) else np.int8
+                emu_out = np.ascontiguousarray(
+                    emu.run(np.frombuffer(golden_in, dtype=in_dt))
+                ).view(np.uint8).tobytes()
+                self.assertEqual(emu_out, golden_out, f"gen-default ({tag}) 0-ULP mismatch")
+
+                # 2) `compile-onnx` -> `model_payload.bin` header magic 0x4C4E4F58, 64B alignment & 0-ULP.
+                onnx_path = pkg_work / f"model_{tag}.onnx"
+                onnx.save(model_fn(), str(onnx_path))
+
+                out_payload = pkg_work / f"model_payload_{tag}.bin"
+                out_pkg = pkg_work / f"model_pkg_{tag}.bin"
+                comp_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(pkg_tool_py),
+                        "compile-onnx",
+                        "--onnx",
+                        str(onnx_path),
+                        "--csr-csv",
+                        str(csr_csv),
+                        "--out-payload",
+                        str(out_payload),
+                        "--out-pkg",
+                        str(out_pkg),
+                    ],
+                    cwd=str(_REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+                self.assertEqual(
+                    comp_proc.returncode,
+                    0,
+                    f"default_model_pkg.py compile-onnx ({tag}) failed:\n"
+                    f"STDOUT:\n{comp_proc.stdout}\nSTDERR:\n{comp_proc.stderr}",
+                )
+                self.assertTrue(out_payload.is_file())
+                self.assertTrue(out_pkg.is_file())
+
+                payload = out_payload.read_bytes()
+                self.assertGreaterEqual(len(payload), 64)
+                self.assertEqual(len(payload) % LITENPU_ALIGN_BYTES, 0)
+
+                (
+                    magic,
+                    version,
+                    pkg_off,
+                    pkg_len,
+                    in_off,
+                    in_len,
+                    out_off,
+                    out_len,
+                    name_raw,
+                ) = struct.unpack("<IIIIIIII32s", payload[:64])
+
+                self.assertEqual(magic, 0x4C4E4F58)
+                self.assertEqual(version, 1)
+                self.assertEqual(pkg_off % LITENPU_ALIGN_BYTES, 0)
+                self.assertEqual(in_off % LITENPU_ALIGN_BYTES, 0)
+                self.assertEqual(out_off % LITENPU_ALIGN_BYTES, 0)
+                self.assertGreaterEqual(pkg_off, 64)
+                self.assertGreater(pkg_len, 0)
+                self.assertGreater(in_len, 0)
+                self.assertGreater(out_len, 0)
+                self.assertGreaterEqual(in_off, pkg_off + pkg_len)
+                self.assertGreaterEqual(out_off, in_off + in_len)
+                self.assertGreaterEqual(len(payload), out_off + out_len)
+                self.assertEqual(name_raw.split(b"\x00", 1)[0].decode("utf-8"), onnx_path.stem)
+
+                pay_pkg = payload[pkg_off:pkg_off + pkg_len]
+                pay_in = payload[in_off:in_off + in_len]
+                pay_out = payload[out_off:out_off + out_len]
+                self.assertEqual(pay_pkg, out_pkg.read_bytes())
+
+                pay_hdr, _, _, _ = parse_package(pay_pkg)
+                self.assertEqual(pay_hdr.magic, LITENPU_PKG_MAGIC)
+                pay_emu = GoldenTileEmulator(pay_pkg, hw_config=hw_cfg)
+                pay_in_dt = np.uint8 if pay_hdr.input_dtype == int(DType.UINT8) else np.int8
+                pay_emu_out = np.ascontiguousarray(
+                    pay_emu.run(np.frombuffer(pay_in, dtype=pay_in_dt))
+                ).view(np.uint8).tobytes()
+                self.assertEqual(pay_emu_out, pay_out, f"compile-onnx ({tag}) 0-ULP mismatch")
+
+                # 3) `.pkg.bin` pass-through round-trip via `compile-onnx`.
+                out_payload_pkg = pkg_work / f"model_payload_{tag}_from_pkg.bin"
+                pkg_proc = subprocess.run(
+                    [
+                        sys.executable,
+                        str(pkg_tool_py),
+                        "compile-onnx",
+                        "--onnx",
+                        str(out_pkg),
+                        "--csr-csv",
+                        str(csr_csv),
+                        "--out-payload",
+                        str(out_payload_pkg),
+                    ],
+                    cwd=str(_REPO_ROOT),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+                self.assertEqual(pkg_proc.returncode, 0, pkg_proc.stderr)
+                pkg_payload = out_payload_pkg.read_bytes()
+                self.assertEqual(pkg_payload[64:], payload[64:])
+
+    def test_03_hw_wishbone_doorbell_mode3b_0ulp_sim(self) -> None:
+        """Verify existing Mode 3b CPU-less pure-hardware Wishbone doorbell demo passes 0-ULP."""
+        doorbell_py = _REPO_ROOT / "demo" / "baremetal" / "hw_wishbone_doorbell_demo.py"
+        proc = subprocess.run(
+            [sys.executable, str(doorbell_py), "--sim", "--max-cycles", "600"],
+            cwd=str(_REPO_ROOT),
+            env=_tool_env(),
+            capture_output=True,
+            text=True,
+            timeout=240,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"hw_wishbone_doorbell_demo.py --sim failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        match = re.search(
+            r"\[Mode3b-WB\]\s+SIM PASS:\s+cycles=(\d+)\s+\(<600\),\s+"
+            r"completed_seq=1,\s+irq_after_clear=0,\s+max_ulp=0\s+\(0-ULP bit-exact\)",
+            proc.stdout,
+        )
+        self.assertIsNotNone(
+            match,
+            f"Expected `[Mode3b-WB] SIM PASS` summary line in stdout:\n{proc.stdout}",
+        )
+        assert match is not None
+        self.assertLess(int(match.group(1)), 600)
+
+
+if __name__ == "__main__":
+    unittest.main()

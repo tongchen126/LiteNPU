@@ -132,11 +132,17 @@ class ZynqLiteNPUAXISoC(SoCCore):
         simd_k              = 8,
         lanes_n             = 8,
         dma_fifo_depth      = 32,
-        onchip_arena_kb     = 64,
-        w4_dsp_lanes        = "auto",
-        small_ram_style     = "auto",
+        onchip_arena_kb        = 64,
+        w4_dsp_lanes           = "auto",
+        small_ram_style        = "auto",
+        num_cores              = 1,
+        norm_max_row_bytes     = 4096,
+        resize_max_pixel_bytes = 1024,
         **kwargs,
     ):
+        if isinstance(num_cores, bool) or not (1 <= int(num_cores) <= 8):
+            raise ValueError(f"Unsupported num_cores={num_cores}; expected 1..8.")
+        num_cores = int(num_cores)
         if int(mem_is_device_local) not in (0, 1):
             raise ValueError(f"Unsupported mem_is_device_local={mem_is_device_local}; expected 0 or 1.")
         if int(dma_bus_width) not in (32, 64, 128):
@@ -204,34 +210,43 @@ class ZynqLiteNPUAXISoC(SoCCore):
         self.bus.add_master(name="s_axi_ctrl", master=s_axi_bus)
 
         # LiteNPU Hardware Tile Engine + 48-bit `TensorDMAAXI` + On-Chip Scratchpad ----------------
-        add_litenpu(
-            self,
-            name                = "litenpu",
-            mode                = "axi",
-            features            = features,
-            tile_m              = tile_m,
-            tile_n              = tile_n,
-            tile_k              = tile_k,
-            simd_k              = simd_k,
-            lanes_n             = lanes_n,
-            fifo_depth          = dma_fifo_depth,
-            onchip_arena_kb     = onchip_arena_kb,
-            vram_bytes          = eff_vram_bytes,
-            mem_is_device_local = bool(int(mem_is_device_local)),
-            phys_addr_width     = int(phys_addr_width),
-            dma_bus_width       = int(dma_bus_width),
-            w4_dsp_lanes        = eff_w4_dsp_lanes,
-            small_ram_style     = small_ram_style,
-            with_irq            = False,
-        )
-
-        # `m_axi_dma_*` (48-bit AXI4 Master) & `irq` (Active-High Level Interrupt) -----------------
-        m_axi_dma = self.litenpu.m_axi
-        self.platform.add_extension(m_axi_dma.get_ios("m_axi_dma"))
-        self.comb += [
-            m_axi_dma.connect_to_pads(self.platform.request("m_axi_dma"), mode="master"),
-            self.platform.request("irq").eq(self.litenpu.irq),
-        ]
+        self.litenpu_cores = []
+        for core_idx in range(num_cores):
+            core_name = "litenpu" if core_idx == 0 else f"litenpu{core_idx}"
+            core = add_litenpu(
+                self,
+                name                   = core_name,
+                mode                   = "axi",
+                features               = features,
+                tile_m                 = tile_m,
+                tile_n                 = tile_n,
+                tile_k                 = tile_k,
+                simd_k                 = simd_k,
+                lanes_n                = lanes_n,
+                fifo_depth             = dma_fifo_depth,
+                onchip_arena_kb        = onchip_arena_kb,
+                vram_bytes             = eff_vram_bytes,
+                mem_is_device_local    = bool(int(mem_is_device_local)),
+                phys_addr_width        = int(phys_addr_width),
+                dma_bus_width          = int(dma_bus_width),
+                w4_dsp_lanes           = eff_w4_dsp_lanes,
+                small_ram_style        = small_ram_style,
+                norm_max_row_bytes     = norm_max_row_bytes,
+                resize_max_pixel_bytes = resize_max_pixel_bytes,
+                with_irq               = False,
+            )
+            self.litenpu_cores.append(core)
+            dma_io_name = "m_axi_dma" if core_idx == 0 else f"m_axi_dma{core_idx}"
+            self.platform.add_extension(core.m_axi.get_ios(dma_io_name))
+            self.comb += core.m_axi.connect_to_pads(self.platform.request(dma_io_name), mode="master")
+            if core_idx == 0:
+                self.comb += self.platform.request("irq").eq(core.irq)
+            else:
+                irq_io_name = f"irq{core_idx}"
+                self.platform.add_extension([(irq_io_name, 0, Pins(1))])
+                self.comb += self.platform.request(irq_io_name).eq(core.irq)
+        self.litenpu = self.litenpu_cores[0]
+        self.add_constant("LITENPU_NUM_CORES", num_cores)
 
 
 # Build --------------------------------------------------------------------------------------------
@@ -239,22 +254,25 @@ class ZynqLiteNPUAXISoC(SoCCore):
 def main():
     from litex.build.parser import LiteXArgumentParser
     parser = LiteXArgumentParser(platform=ZynqAXIPlatform, description="LiteNPU Standalone Zynq/ZynqMP AXI4 Verilog IP Exporter.")
-    parser.add_target_argument("--sys-clk-freq",        default=100e6, type=float,                                 help="System/AXI clock frequency in Hz.")
-    parser.add_target_argument("--mem-is-device-local", default=0, type=int, choices=[0, 1],                       help="0=Mode 2 Shared PS DDR (S_AXI_HP), 1=Mode 1 Dedicated PL DDR (MIG).")
-    parser.add_target_argument("--vram-bytes",          default="0", type=str,                                     help="Optional physical DDR capacity in bytes (0=unbounded 48-bit space).")
-    parser.add_target_argument("--dma-bus-width",       default=128, type=int, choices=[32, 64, 128],              help="AXI4 Master m_axi_dma data width in bits.")
-    parser.add_target_argument("--phys-addr-width",     default=48, type=int,                                      help="AXI4 Master m_axi_dma byte address width in bits.")
-    parser.add_target_argument("--features",            default="FULL", type=str,                                  help="LiteNPU HWFeature expression (e.g. FULL, CNN, VIT, CORE_BASE).")
-    parser.add_target_argument("--tile-m",              default=16, type=int,                                      help="TileEngine output-stationary M tile height.")
-    parser.add_target_argument("--tile-n",              default=16, type=int,                                      help="TileEngine output-stationary N tile width.")
-    parser.add_target_argument("--tile-k",              default=16, type=int,                                      help="TileEngine reduction K sub-tile depth.")
-    parser.add_target_argument("--simd-k",              default=8, type=int,                                       help="SIMD INT8 dot-product width per PE lane.")
-    parser.add_target_argument("--lanes-n",             default=8, type=int,                                       help="Number of parallel output-channel PE lanes.")
-    parser.add_target_argument("--dma-fifo-depth",      default=32, type=int,                                      help="TensorDMAAXI read/write stream FIFO depth.")
-    parser.add_target_argument("--onchip-arena-kb",     default=64, type=int,                                      help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
-    parser.add_target_argument("--w4-dsp-lanes",        default="auto", type=str,                                  help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
-    parser.add_target_argument("--small-ram-style",     default="auto", choices=["auto", "block", "distributed"],  help="Synthesis ram_style for small <=2-port synchronous RAMs.")
-    parser.add_target_argument("--compile-gateware",    action="store_true",                                       help="Run toolchain gateware synthesis after Verilog IP export.")
+    parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                 help="System/AXI clock frequency in Hz.")
+    parser.add_target_argument("--mem-is-device-local",    default=0, type=int, choices=[0, 1],                       help="0=Mode 2 Shared PS DDR (S_AXI_HP), 1=Mode 1 Dedicated PL DDR (MIG).")
+    parser.add_target_argument("--vram-bytes",             default="0", type=str,                                     help="Optional physical DDR capacity in bytes (0=unbounded 48-bit space).")
+    parser.add_target_argument("--dma-bus-width",          default=128, type=int, choices=[32, 64, 128],              help="AXI4 Master m_axi_dma data width in bits.")
+    parser.add_target_argument("--phys-addr-width",        default=48, type=int,                                      help="AXI4 Master m_axi_dma byte address width in bits.")
+    parser.add_target_argument("--features",               default="FULL", type=str,                                  help="LiteNPU HWFeature expression (e.g. FULL, CNN, VIT, CORE_BASE).")
+    parser.add_target_argument("--tile-m",                 default=16, type=int,                                      help="TileEngine output-stationary M tile height.")
+    parser.add_target_argument("--tile-n",                 default=16, type=int,                                      help="TileEngine output-stationary N tile width.")
+    parser.add_target_argument("--tile-k",                 default=16, type=int,                                      help="TileEngine reduction K sub-tile depth.")
+    parser.add_target_argument("--simd-k",                 default=8, type=int,                                       help="SIMD INT8 dot-product width per PE lane.")
+    parser.add_target_argument("--lanes-n",                default=8, type=int,                                       help="Number of parallel output-channel PE lanes.")
+    parser.add_target_argument("--dma-fifo-depth",         default=32, type=int,                                      help="TensorDMAAXI read/write stream FIFO depth.")
+    parser.add_target_argument("--onchip-arena-kb",        default=64, type=int,                                      help="LiteNPU on-chip Block-RAM activation scratchpad in KiB.")
+    parser.add_target_argument("--w4-dsp-lanes",           default="auto", type=str,                                  help="High-half W4A8 DSP lane count ('auto' or 0..lanes_n).")
+    parser.add_target_argument("--small-ram-style",        default="auto", choices=["auto", "block", "distributed"],  help="Synthesis ram_style for small <=2-port synchronous RAMs.")
+    parser.add_target_argument("--num-cores",              default=1, type=int,                                       help="Number of independent LiteNPUCore instances (1..8).")
+    parser.add_target_argument("--norm-max-row-bytes",     default=4096, type=int,                                    help="NormReduceEngine maximum row buffer size in bytes.")
+    parser.add_target_argument("--resize-max-pixel-bytes", default=1024, type=int,                                    help="DMA2DOpEngine RESIZE_NN maximum pixel buffer size in bytes.")
+    parser.add_target_argument("--compile-gateware",       action="store_true",                                       help="Run toolchain gateware synthesis after Verilog IP export.")
 
     parser.set_defaults(
         cpu_type = "None",
@@ -262,22 +280,25 @@ def main():
     args = parser.parse_args()
 
     soc = ZynqLiteNPUAXISoC(
-        toolchain           = args.toolchain,
-        sys_clk_freq        = args.sys_clk_freq,
-        mem_is_device_local = args.mem_is_device_local,
-        vram_bytes          = args.vram_bytes,
-        dma_bus_width       = args.dma_bus_width,
-        phys_addr_width     = args.phys_addr_width,
-        features            = args.features,
-        tile_m              = args.tile_m,
-        tile_n              = args.tile_n,
-        tile_k              = args.tile_k,
-        simd_k              = args.simd_k,
-        lanes_n             = args.lanes_n,
-        dma_fifo_depth      = args.dma_fifo_depth,
-        onchip_arena_kb     = args.onchip_arena_kb,
-        w4_dsp_lanes        = args.w4_dsp_lanes,
-        small_ram_style     = args.small_ram_style,
+        toolchain              = args.toolchain,
+        sys_clk_freq           = args.sys_clk_freq,
+        mem_is_device_local    = args.mem_is_device_local,
+        vram_bytes             = args.vram_bytes,
+        dma_bus_width          = args.dma_bus_width,
+        phys_addr_width        = args.phys_addr_width,
+        features               = args.features,
+        tile_m                 = args.tile_m,
+        tile_n                 = args.tile_n,
+        tile_k                 = args.tile_k,
+        simd_k                 = args.simd_k,
+        lanes_n                = args.lanes_n,
+        dma_fifo_depth         = args.dma_fifo_depth,
+        onchip_arena_kb        = args.onchip_arena_kb,
+        w4_dsp_lanes           = args.w4_dsp_lanes,
+        small_ram_style        = args.small_ram_style,
+        num_cores              = args.num_cores,
+        norm_max_row_bytes     = args.norm_max_row_bytes,
+        resize_max_pixel_bytes = args.resize_max_pixel_bytes,
         **parser.soc_argdict,
     )
     builder_kwargs = dict(parser.builder_argdict)

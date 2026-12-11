@@ -9,8 +9,13 @@
 import numpy as np
 
 from litenpu.common import (
+    D2S_FLAG_CRD,
+    D2S_FLAG_S2D,
+    PAD_MODE_EDGE,
+    PAD_MODE_REFLECT,
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
+    ActType,
     DType,
     OpType,
     compute_norm_epilogue_params,
@@ -22,10 +27,16 @@ from litenpu.common import (
     quantize_multiplier,
     requantize_int32,
 )
-from litenpu.compiler.ir import GraphIR
+from litenpu.compiler.ir import GraphIR, TensorIR
 from litenpu.compiler.onnx_frontend.utils import (
     _np_dtype_for,
     dequantize_output,
+    eval_depth_to_space,
+    eval_groupnorm_integer,
+    eval_prelu_integer,
+    eval_reduce_integer,
+    eval_resize_bilinear_q16,
+    eval_where_bytes,
     quantize_input_nchw_to_nhwc,
 )
 
@@ -172,21 +183,58 @@ def _eval_w4_or_w8_slice(
     return yg.view(out_np_dt)
 
 
-def evaluate_graph_ir(
+def _format_ir_output(
+    q_final: np.ndarray,
+    t_out: TensorIR,
+    out_shape: tuple[int, ...],
+    out_is_float: bool,
+) -> np.ndarray:
+    """De-transpose / dequantize a single `TensorIR` output to its ONNX shape."""
+    out_is_ncl_3d  = len(out_shape) == 3 and t_out.orig_nchw_shape is not None
+    out_is_nchw_4d = len(out_shape) == 4 and t_out.orig_nchw_shape is not None
+    if out_is_float:
+        fp_final = dequantize_output(
+            q_final, float(t_out.scale.reshape(-1)[0]), int(t_out.zero_point),
+        )
+        if out_is_nchw_4d:
+            return fp_final.transpose(2, 0, 1)[None, ...]
+        if out_is_ncl_3d:
+            return np.ascontiguousarray(fp_final.transpose(0, 2, 1))
+        return fp_final.reshape(out_shape)
+    if out_is_nchw_4d and q_final.ndim == 3:
+        return np.ascontiguousarray(q_final.transpose(2, 0, 1)[None, ...])
+    if out_is_ncl_3d and q_final.ndim == 3:
+        return np.ascontiguousarray(q_final.transpose(0, 2, 1))
+    return q_final.reshape(out_shape)
+
+
+def _evaluate_graph_ir_env(
     graph_ir: GraphIR,
-    x_input: np.ndarray,
-    return_intermediates: bool = False,
-) -> np.ndarray | tuple[np.ndarray, dict[str, np.ndarray]]:
-    """Execute `GraphIR` using exact integer hardware math for U1 verification against ORT."""
-    in_is_nchw = graph_ir.input_tensor.orig_nchw_shape is not None
-    q_in = quantize_input_nchw_to_nhwc(
-        x_input,
-        graph_ir.input_scale,
-        graph_ir.input_zp,
-        graph_ir.input_dtype,
-        nchw = in_is_nchw,
-    ).reshape(graph_ir.input_tensor.shape_nhwc)
-    env: dict[str, np.ndarray] = {graph_ir.input_name: q_in}
+    raw_inputs: dict[str, np.ndarray],
+) -> dict[str, np.ndarray]:
+    """Execute `GraphIR` over named inputs and return the full tensor environment."""
+    env: dict[str, np.ndarray] = {}
+    for idx, in_name in enumerate(graph_ir.input_names):
+        if in_name not in raw_inputs:
+            raise KeyError(f"Missing required graph input '{in_name}'.")
+        t_in       = graph_ir.tensors[in_name]
+        if isinstance(graph_ir.input_onnx_shapes, dict):
+            in_shape = graph_ir.input_onnx_shapes.get(in_name, t_in.logical_shape or t_in.shape_nhwc)
+        elif idx < len(graph_ir.input_onnx_shapes):
+            in_shape = graph_ir.input_onnx_shapes[idx]
+        else:
+            in_shape = t_in.logical_shape or t_in.shape_nhwc
+        is_ncl_3d  = (t_in.orig_nchw_shape is not None and len(in_shape) == 3)
+        is_nchw_4d = (t_in.orig_nchw_shape is not None and not is_ncl_3d)
+        q_in       = quantize_input_nchw_to_nhwc(
+            raw_inputs[in_name],
+            float(t_in.scale.reshape(-1)[0]),
+            int(t_in.zero_point),
+            t_in.dtype,
+            nchw   = is_nchw_4d,
+            ncl_3d = is_ncl_3d,
+        ).reshape(t_in.shape_nhwc)
+        env[in_name] = q_in
 
     for layer in graph_ir.layers:
         x         = env[layer.inputs[0]]
@@ -317,7 +365,8 @@ def evaluate_graph_ir(
             )
             k_cols    = layer.in_c
             n_cols    = layer.out_c
-            b_batches = 1 if layer.broadcast_in2 else batch
+            kv_rep    = max(1, int(layer.kv_head_repeat))
+            b_batches = 1 if layer.broadcast_in2 else max(1, batch // kv_rep)
 
             a_mat = x1_t.reshape(batch, m_per, k_cols).astype(np.int32) - np.int32(layer.in_zp)
             if layer.transpose_b:
@@ -325,6 +374,8 @@ def evaluate_graph_ir(
                 b_mat = np.swapaxes(b_raw, -1, -2)
             else:
                 b_mat = x2_t.reshape(b_batches, k_cols, n_cols).astype(np.int32) - np.int32(layer.in2_zp)
+            if not layer.broadcast_in2 and kv_rep > 1:
+                b_mat = np.repeat(b_mat, kv_rep, axis=0)
 
             dots = np.matmul(a_mat, b_mat).astype(np.int32).reshape(batch * m_per, n_cols)
             raw_b = (
@@ -413,25 +464,30 @@ def evaluate_graph_ir(
                 y_norm  = lut_arr[y_norm.view(np.uint8)].view(out_np_dt)
             env[layer.output] = y_norm.reshape(layer.out_h, layer.out_w, layer.out_c)
 
-        elif layer.op_type == OpType.MAXPOOL2D:
-            kh, kw                     = layer.kernel_shape
-            sh, sw                     = layer.strides
-            dh, dw                     = layer.dilations
-            pad_t, pad_l, pad_b, pad_r = layer.pads
-            qmin_pad                   = np.uint8(0) if x.dtype == np.uint8 else np.int8(-128)
-            x_pad = (
-                np.pad(x, ((pad_t, pad_b), (pad_l, pad_r), (0, 0)), mode="constant", constant_values=qmin_pad)
-                if (pad_t or pad_l or pad_b or pad_r) else x
-            )
-            out = np.empty((layer.out_h, layer.out_w, layer.out_c), dtype=x.dtype)
-            for oh in range(layer.out_h):
-                hs = oh * sh
-                for ow in range(layer.out_w):
-                    ws = ow * sw
-                    out[oh, ow] = x_pad[hs:hs + kh * dh:dh, ws:ws + kw * dw:dw, :].max(axis=(0, 1))
+        elif layer.op_type in (OpType.MAXPOOL2D, OpType.GLOBAL_MAXPOOL2D):
+            if layer.op_type == OpType.GLOBAL_MAXPOOL2D:
+                out = x.reshape(layer.in_h * layer.in_w, layer.in_c).max(axis=0).reshape(1, 1, layer.out_c)
+            else:
+                kh, kw                     = layer.kernel_shape
+                sh, sw                     = layer.strides
+                dh, dw                     = layer.dilations
+                pad_t, pad_l, pad_b, pad_r = layer.pads
+                qmin_pad                   = np.uint8(0) if x.dtype == np.uint8 else np.int8(-128)
+                x_pad = (
+                    np.pad(x, ((pad_t, pad_b), (pad_l, pad_r), (0, 0)), mode="constant", constant_values=qmin_pad)
+                    if (pad_t or pad_l or pad_b or pad_r) else x
+                )
+                out = np.empty((layer.out_h, layer.out_w, layer.out_c), dtype=x.dtype)
+                for oh in range(layer.out_h):
+                    hs = oh * sh
+                    for ow in range(layer.out_w):
+                        ws = ow * sw
+                        out[oh, ow] = x_pad[hs:hs + kh * dh:dh, ws:ws + kw * dw:dw, :].max(axis=(0, 1))
+            pre_dt    = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
+            pre_np_dt = _np_dtype_for(pre_dt)
             if (
                 layer.in_zp != layer.out_zp or
-                layer.in_dtype != layer.out_dtype or
+                layer.in_dtype != pre_dt or
                 not np.isclose(layer.in1_scale, layer.out_scale)
             ):
                 m_s, r_s = quantize_multiplier(layer.in1_scale / layer.out_scale)
@@ -443,11 +499,14 @@ def evaluate_graph_ir(
                     zp_out    = layer.out_zp,
                     clamp_min = layer.clamp_min,
                     clamp_max = layer.clamp_max,
-                    out_dtype = out_np_dt,
+                    out_dtype = pre_np_dt,
                 )
             else:
-                out = np.clip(out.astype(np.int32), layer.clamp_min, layer.clamp_max).astype(out_np_dt)
-            env[layer.output] = out
+                out = np.clip(out.astype(np.int32), layer.clamp_min, layer.clamp_max).astype(pre_np_dt)
+            if layer.fused_lut and layer.lut_bytes is not None:
+                lut_arr = np.frombuffer(layer.lut_bytes, dtype=np.uint8)
+                out     = lut_arr[out.view(np.uint8)].view(out_np_dt)
+            env[layer.output] = out.reshape(layer.out_h, layer.out_w, layer.out_c)
 
         elif layer.op_type in (OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
             kh, kw                     = layer.kernel_shape
@@ -568,19 +627,146 @@ def evaluate_graph_ir(
         elif layer.op_type == OpType.PAD:
             pt, pl, pb, pr = layer.pads
             pc0, pc1       = layer.pad_channels
-            pad_val        = np.uint8(layer.pad_value).view(out_np_dt)
-            env[layer.output] = np.pad(
-                x.view(out_np_dt),
-                ((pt, pb), (pl, pr), (pc0, pc1)),
-                mode            = "constant",
-                constant_values = pad_val,
-            )
+            x_typed        = x.view(out_np_dt)
+            if layer.pad_mode == PAD_MODE_EDGE:
+                y_sp = np.pad(x_typed, ((pt, pb), (pl, pr), (0, 0)), mode="edge")
+                if pc0 or pc1:
+                    pad_val = np.uint8(layer.pad_value).view(out_np_dt)
+                    y_sp    = np.pad(y_sp, ((0, 0), (0, 0), (pc0, pc1)), mode="constant", constant_values=pad_val)
+                env[layer.output] = y_sp
+            elif layer.pad_mode == PAD_MODE_REFLECT:
+                y_sp = np.pad(x_typed, ((pt, pb), (pl, pr), (0, 0)), mode="reflect")
+                if pc0 or pc1:
+                    pad_val = np.uint8(layer.pad_value).view(out_np_dt)
+                    y_sp    = np.pad(y_sp, ((0, 0), (0, 0), (pc0, pc1)), mode="constant", constant_values=pad_val)
+                env[layer.output] = y_sp
+            else:
+                pad_val        = np.uint8(layer.pad_value).view(out_np_dt)
+                env[layer.output] = np.pad(
+                    x_typed,
+                    ((pt, pb), (pl, pr), (pc0, pc1)),
+                    mode            = "constant",
+                    constant_values = pad_val,
+                )
 
         elif layer.op_type == OpType.RESIZE_NEAREST:
             sh, sw = layer.resize_scales
             env[layer.output] = np.ascontiguousarray(
                 np.repeat(np.repeat(x, sh, axis=0), sw, axis=1)
             ).view(out_np_dt)
+
+        elif layer.op_type == OpType.RESIZE_BILINEAR:
+            needs_req = (
+                layer.in_zp != layer.out_zp or
+                layer.in_dtype != layer.out_dtype or
+                not np.isclose(layer.in1_scale, layer.out_scale) or
+                layer.act_type != ActType.NONE
+            )
+            m_s, r_s = quantize_multiplier(float(layer.in1_scale) / float(layer.out_scale)) if needs_req else (0, 0)
+            env[layer.output] = eval_resize_bilinear_q16(
+                x.view(_np_dtype_for(layer.in_dtype)),
+                out_h       = layer.out_h,
+                out_w       = layer.out_w,
+                resize_mode = layer.resize_mode,
+                in_zp       = layer.in_zp,
+                out_zp      = layer.out_zp,
+                clamp_min   = layer.clamp_min,
+                clamp_max   = layer.clamp_max,
+                out_dtype   = out_np_dt,
+                requant     = needs_req,
+                mult_i32    = int(m_s),
+                rshift_u8   = int(r_s),
+            )
+
+        elif layer.op_type == OpType.DEPTH_TO_SPACE:
+            d2s_flags = int(layer.aux_offset)
+            env[layer.output] = eval_depth_to_space(
+                x,
+                blocksize = int(layer.group),
+                is_crd    = bool(d2s_flags & D2S_FLAG_CRD),
+                is_s2d    = bool(d2s_flags & D2S_FLAG_S2D),
+            ).view(out_np_dt)
+
+        elif layer.op_type == OpType.GROUPNORM:
+            if layer.gamma_q16 is not None:
+                eps_q16   = int(layer.eps_q16)
+                gamma_q16 = np.asarray(layer.gamma_q16, dtype=np.int32)
+                beta_q16  = np.asarray(layer.beta_q16, dtype=np.int32) if layer.beta_q16 is not None else np.zeros((layer.out_c,), dtype=np.int32)
+            else:
+                eps_v = layer.norm_eps if layer.norm_eps != 1e-5 else layer.eps
+                eps_q16, gamma_q16, beta_q16 = compute_norm_epilogue_params(
+                    in_scale     = layer.in1_scale,
+                    out_scale    = layer.out_scale,
+                    eps          = eps_v,
+                    gamma        = layer.norm_gamma,
+                    beta         = layer.norm_beta,
+                    num_channels = layer.out_c,
+                )
+            env[layer.output] = eval_groupnorm_integer(
+                x.view(_np_dtype_for(layer.in_dtype)),
+                num_groups = max(1, int(layer.group)),
+                in_zp      = layer.in_zp,
+                eps_q16    = eps_q16,
+                gamma_q16  = gamma_q16,
+                beta_q16   = beta_q16,
+                out_zp     = layer.out_zp,
+                clamp_min  = layer.clamp_min,
+                clamp_max  = layer.clamp_max,
+                out_dtype  = out_np_dt,
+            )
+
+        elif layer.op_type == OpType.REDUCE_OP:
+            m_s = int(layer.mult_i32.reshape(-1)[0])  if layer.mult_i32 is not None  else (1 << 30)
+            r_s = int(layer.rshift_u8.reshape(-1)[0]) if layer.rshift_u8 is not None else 30
+            env[layer.output] = eval_reduce_integer(
+                x.view(_np_dtype_for(layer.in_dtype)),
+                reduce_mode = int(layer.reduce_mode),
+                axis_mask   = int(layer.reduce_axis_mask),
+                in_zp       = layer.in_zp,
+                mult_i32    = m_s,
+                rshift_u8   = r_s,
+                out_zp      = layer.out_zp,
+                clamp_min   = layer.clamp_min,
+                clamp_max   = layer.clamp_max,
+                out_dtype   = out_np_dt,
+            ).reshape(layer.out_h, layer.out_w, layer.out_c)
+
+        elif layer.op_type == OpType.WHERE_SELECT:
+            x_is_sc = bool(layer.where_scalar_flags & 1)
+            y_is_sc = bool(layer.where_scalar_flags & 2)
+            ptr_idx = 1
+            if not x_is_sc:
+                x_val = env[layer.inputs[ptr_idx]]
+                ptr_idx += 1
+            else:
+                x_val = int(layer.where_x_scalar)
+            if not y_is_sc:
+                y_val = env[layer.inputs[ptr_idx]]
+                ptr_idx += 1
+            else:
+                y_val = int(layer.where_y_scalar)
+            env[layer.output] = eval_where_bytes(
+                x, x_val, y_val,
+                (layer.out_h, layer.out_w, layer.out_c),
+                x_lut = layer.where_x_lut,
+                y_lut = layer.where_y_lut,
+            ).view(out_np_dt)
+
+        elif layer.op_type == OpType.PRELU:
+            assert layer.prelu_slopes_q16 is not None
+            m_pos = int(layer.mult_i32.reshape(-1)[0])
+            r_pos = int(layer.rshift_u8.reshape(-1)[0])
+            env[layer.output] = eval_prelu_integer(
+                x.view(_np_dtype_for(layer.in_dtype)),
+                in_zp      = layer.in_zp,
+                slopes_q16 = layer.prelu_slopes_q16,
+                pos_mult   = m_pos,
+                pos_rshift = r_pos,
+                out_zp     = layer.out_zp,
+                clamp_min  = layer.clamp_min,
+                clamp_max  = layer.clamp_max,
+                out_dtype  = out_np_dt,
+            )
 
         elif layer.op_type == OpType.GATHER:
             if layer.weights_nhwc_i8 is not None:
@@ -624,20 +810,59 @@ def evaluate_graph_ir(
         else:
             raise ValueError(f"Unsupported LayerIR op_type={layer.op_type}.")
 
-    q_final        = env[graph_ir.output_name]
-    out_is_nchw_4d = len(graph_ir.output_onnx_shape) == 4 and graph_ir.output_tensor.orig_nchw_shape is not None
-    if graph_ir.output_is_float:
-        fp_final = dequantize_output(q_final, graph_ir.output_scale, graph_ir.output_zp)
-        if out_is_nchw_4d:
-            result = fp_final.transpose(2, 0, 1)[None, ...]
-        else:
-            result = fp_final.reshape(graph_ir.output_onnx_shape)
-    else:
-        if out_is_nchw_4d and q_final.ndim == 3:
-            result = np.ascontiguousarray(q_final.transpose(2, 0, 1)[None, ...])
-        else:
-            result = q_final.reshape(graph_ir.output_onnx_shape)
+    return env
 
+
+def evaluate_graph_ir(
+    graph_ir: GraphIR,
+    x_input: np.ndarray,
+    return_intermediates: bool = False,
+) -> np.ndarray | tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Execute `GraphIR` using exact integer hardware math for U1 verification against ORT."""
+    env    = _evaluate_graph_ir_env(graph_ir, {graph_ir.input_name: x_input})
+    result = _format_ir_output(
+        env[graph_ir.output_name],
+        graph_ir.output_tensor,
+        graph_ir.output_onnx_shape,
+        graph_ir.output_is_float,
+    )
     if return_intermediates:
         return result, env
     return result
+
+
+def evaluate_graph_ir_multi(
+    graph_ir: GraphIR,
+    inputs: dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...],
+    return_intermediates: bool = False,
+) -> dict[str, np.ndarray] | tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Execute multi-input/multi-output `GraphIR` and return named outputs."""
+    if isinstance(inputs, dict):
+        in_map = inputs
+    else:
+        if len(inputs) != len(graph_ir.input_names):
+            raise ValueError(
+                f"Expected {len(graph_ir.input_names)} positional inputs, got {len(inputs)}."
+            )
+        in_map = {n: arr for n, arr in zip(graph_ir.input_names, inputs)}
+
+    env     = _evaluate_graph_ir_env(graph_ir, in_map)
+    outputs = {}
+    for idx, out_n in enumerate(graph_ir.output_names):
+        t_out = graph_ir.tensors[out_n]
+        if isinstance(graph_ir.output_onnx_shapes, dict):
+            o_shape = graph_ir.output_onnx_shapes.get(out_n, t_out.logical_shape or t_out.shape_nhwc)
+        elif idx < len(graph_ir.output_onnx_shapes):
+            o_shape = graph_ir.output_onnx_shapes[idx]
+        else:
+            o_shape = t_out.logical_shape or t_out.shape_nhwc
+        if isinstance(graph_ir.output_is_floats, dict):
+            o_flt = graph_ir.output_is_floats.get(out_n, graph_ir.output_is_float)
+        elif idx < len(graph_ir.output_is_floats):
+            o_flt = graph_ir.output_is_floats[idx]
+        else:
+            o_flt = graph_ir.output_is_float
+        outputs[out_n] = _format_ir_output(env[out_n], t_out, o_shape, o_flt)
+    if return_intermediates:
+        return outputs, env
+    return outputs

@@ -206,19 +206,20 @@ class OnnxFrontendContext:
                     self.consts[out0] = np.trunc(a_c / b_c).astype(a_c.dtype)
                 self.consumed_nodes.add(id(node))
 
-    def _detect_4d_input_is_nchw(self) -> bool:
-        if len(self.in_onnx_shape) != 4:
+    def _detect_4d_input_is_nchw(self, in_name: str, in_shape: tuple[int, ...]) -> bool:
+        if len(in_shape) != 4:
             return False
         spatial_ops = {
             "Conv", "QLinearConv", "ConvTranspose", "QLinearConvTranspose",
-            "MaxPool", "AveragePool", "GlobalAveragePool",
+            "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
             "QLinearAveragePool", "QLinearGlobalAveragePool",
-            "Resize", "Upsample",
+            "Resize", "Upsample", "DepthToSpace", "SpaceToDepth",
+            "BatchNormalization", "GroupNormalization", "InstanceNormalization",
         }
         if any(n.op_type in spatial_ops for n in self.nodes):
             return True
         seq_entry_ops = {"MatMul", "QLinearMatMul", "LayerNormalization", "SimplifiedLayerNormalization", "RMSNormalization"}
-        frontier      = [self.primary_in_name]
+        frontier      = [in_name]
         seen_t: set[str] = set()
         first_compute: list[onnx.NodeProto] = []
         while frontier:
@@ -241,30 +242,55 @@ class OnnxFrontendContext:
             return False
         return True
 
-    def _parse_primary_input(self) -> None:
-        if len(self.graph.input) == 0:
-            raise ValueError("ONNX graph has no inputs.")
-        init_names  = {i.name for i in self.graph.initializer}
-        user_inputs = [vi for vi in self.graph.input if vi.name not in init_names]
-        if len(user_inputs) != 1:
-            raise ValueError(f"Expected exactly 1 primary graph input, got {[v.name for v in user_inputs]}.")
-        primary_in_name = user_inputs[0].name
+    def _detect_3d_input_is_ncl(self, in_name: str, in_shape: tuple[int, ...]) -> bool:
+        if len(in_shape) != 3 or int(in_shape[0]) != 1:
+            return False
+        ncl_entry_ops = {
+            "Conv", "QLinearConv", "ConvTranspose", "QLinearConvTranspose",
+            "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
+            "QLinearAveragePool", "QLinearGlobalAveragePool",
+            "BatchNormalization", "GroupNormalization", "InstanceNormalization",
+        }
+        frontier      = [in_name]
+        seen_t: set[str] = set()
+        first_compute: list[onnx.NodeProto] = []
+        while frontier:
+            cur_t = frontier.pop()
+            if cur_t in seen_t:
+                continue
+            seen_t.add(cur_t)
+            for cn in self.consumers.get(cur_t, []):
+                if cn.op_type in ("QuantizeLinear", "DequantizeLinear", "Identity", "Dropout"):
+                    frontier.extend(o for o in cn.output if o)
+                else:
+                    first_compute.append(cn)
+        if any(cn.op_type in ncl_entry_ops for cn in first_compute):
+            return True
+        return False
+
+    def _parse_single_input(self, vi: onnx.ValueInfoProto) -> tuple[str, tuple[int, ...], bool, bool]:
+        primary_in_name = vi.name
         if primary_in_name not in self.shapes:
             raise ValueError(f"Primary input '{primary_in_name}' must have static shape.")
 
-        self.primary_in_name = primary_in_name
-        self.in_onnx_shape   = self.shapes[primary_in_name]
-        in_elem_type         = self.elem_types.get(primary_in_name, TensorProto.FLOAT)
-        self.in_is_nchw_4d   = (
-            False
-            if in_elem_type in (TensorProto.INT32, TensorProto.INT64)
-            else self._detect_4d_input_is_nchw()
-        )
-        in_nhwc, in_orig_nchw = _onnx_shape_to_nhwc(self.in_onnx_shape, nchw_4d=self.in_is_nchw_4d)
-        self.input_is_float   = (in_elem_type == TensorProto.FLOAT)
+        in_onnx_shape = self.shapes[primary_in_name]
+        in_elem_type  = self.elem_types.get(primary_in_name, TensorProto.FLOAT)
+        if in_elem_type in (TensorProto.INT32, TensorProto.INT64, TensorProto.BOOL):
+            in_is_nchw_4d = False
+            in_is_ncl_3d  = False
+        else:
+            in_is_nchw_4d = self._detect_4d_input_is_nchw(primary_in_name, in_onnx_shape)
+            in_is_ncl_3d  = self._detect_3d_input_is_ncl(primary_in_name, in_onnx_shape)
+
+        if in_is_ncl_3d:
+            in_nhwc      = (1, int(in_onnx_shape[2]), int(in_onnx_shape[1]))
+            in_orig_nchw = (1, int(in_onnx_shape[1]), 1, int(in_onnx_shape[2]))
+        else:
+            in_nhwc, in_orig_nchw = _onnx_shape_to_nhwc(in_onnx_shape, nchw_4d=in_is_nchw_4d)
+        input_is_float = (in_elem_type == TensorProto.FLOAT)
 
         in_cons = self.consumers.get(primary_in_name, [])
-        if self.input_is_float:
+        if input_is_float:
             entry_q_node: onnx.NodeProto | None       = None
             pre_q_reshape_node: onnx.NodeProto | None = None
             if len(in_cons) == 1 and in_cons[0].op_type == "QuantizeLinear":
@@ -307,7 +333,7 @@ class OnnxFrontendContext:
                 scale           = np.array(in_scale, dtype=np.float32),
                 zero_point      = in_zp,
                 orig_nchw_shape = in_orig_nchw,
-                logical_shape   = self.in_onnx_shape,
+                logical_shape   = in_onnx_shape,
                 onnx_q_name     = q_out_name,
                 onnx_dq_name    = dq_out_name,
             )
@@ -360,7 +386,7 @@ class OnnxFrontendContext:
         else:
             in_dtype     = _dtype_from_onnx_elem(in_elem_type)
             in_scale     = 1.0
-            in_zp        = 128 if in_dtype == DType.UINT8 else 0
+            in_zp        = 0 if in_elem_type == TensorProto.BOOL else (128 if in_dtype == DType.UINT8 else 0)
             dq_out_names = []
             for cnode in in_cons:
                 if cnode.op_type == "DequantizeLinear":
@@ -392,7 +418,7 @@ class OnnxFrontendContext:
                 scale           = np.array(in_scale, dtype=np.float32),
                 zero_point      = in_zp,
                 orig_nchw_shape = in_orig_nchw,
-                logical_shape   = self.in_onnx_shape,
+                logical_shape   = in_onnx_shape,
                 onnx_q_name     = primary_in_name,
                 onnx_dq_name    = dq_out_name,
             )
@@ -400,6 +426,33 @@ class OnnxFrontendContext:
             self.alias_to_ir[primary_in_name] = primary_in_name
             for dqn in dq_out_names:
                 self.alias_to_ir[dqn] = primary_in_name
+
+        return primary_in_name, in_onnx_shape, input_is_float, in_is_nchw_4d
+
+    def _parse_primary_input(self) -> None:
+        if len(self.graph.input) == 0:
+            raise ValueError("ONNX graph has no inputs.")
+        init_names  = {i.name for i in self.graph.initializer}
+        user_inputs = [vi for vi in self.graph.input if vi.name not in init_names]
+        if len(user_inputs) == 0:
+            raise ValueError(f"Expected >= 1 primary graph input, got 0.")
+
+        self.input_names:       list[str]              = []
+        self.input_onnx_shapes: list[tuple[int, ...]]  = []
+        self.input_is_floats:   list[bool]             = []
+        first_nchw_4d = False
+        for idx_u, vi in enumerate(user_inputs):
+            in_name, in_shape, is_flt, is_nchw = self._parse_single_input(vi)
+            self.input_names.append(in_name)
+            self.input_onnx_shapes.append(in_shape)
+            self.input_is_floats.append(is_flt)
+            if idx_u == 0:
+                first_nchw_4d = is_nchw
+
+        self.primary_in_name = self.input_names[0]
+        self.in_onnx_shape   = self.input_onnx_shapes[0]
+        self.input_is_float  = self.input_is_floats[0]
+        self.in_is_nchw_4d   = first_nchw_4d
 
     # Constant & QDQ Parameter Helpers -------------------------------------------------------------
 
@@ -536,6 +589,8 @@ class OnnxFrontendContext:
             return self.peek_const_fp(p.input[0]) * self.peek_const_fp(p.input[1])
         if pop == "Div":
             return self.peek_const_fp(p.input[0]) / self.peek_const_fp(p.input[1])
+        if pop in _NONLINEAR_OPS:
+            return _make_nonlinear_fn(p)(self.peek_const_fp(p.input[0]))
         raise ValueError(f"Unsupported static constant expression op '{pop}' on '{tname}'.")
 
     def eval_const_fp(self, tname: str) -> np.ndarray:
@@ -1145,10 +1200,10 @@ class OnnxFrontendContext:
         if orig_nchw_hint is not None:
             if q_out in self.shapes and len(self.shapes[q_out]) == 4:
                 nhwc, orig_nchw = _onnx_shape_to_nhwc(self.shapes[q_out], nchw_4d=True)
-                log_shape: tuple[int, ...] | None = self.shapes[q_out]
+                log_shape: tuple[int, ...] | None = logical_shape_hint if logical_shape_hint is not None else self.shapes[q_out]
             else:
                 nhwc, orig_nchw = fallback_nhwc, orig_nchw_hint
-                log_shape       = orig_nchw_hint
+                log_shape       = logical_shape_hint if logical_shape_hint is not None else orig_nchw_hint
         else:
             nhwc      = fallback_nhwc
             orig_nchw = None
@@ -1362,9 +1417,9 @@ class OnnxFrontendContext:
         dq_out = dq_nodes[0].output[0] if dq_nodes else raw_out
 
         log_shape = (
-            orig_nchw_hint
-            if orig_nchw_hint is not None
-            else (logical_shape_hint if logical_shape_hint is not None else self.shapes.get(raw_out, out_nhwc))
+            logical_shape_hint
+            if logical_shape_hint is not None
+            else (orig_nchw_hint if orig_nchw_hint is not None else self.shapes.get(raw_out, out_nhwc))
         )
         t_out = TensorIR(
             name            = raw_out,
@@ -1645,6 +1700,121 @@ class OnnxFrontendContext:
         self.const_tensor_cache[cache_key] = t_shaped
         return t_shaped
 
+    def materialize_fp_array_tensor(
+        self,
+        name_hint: str,
+        fp_arr: np.ndarray,
+        target_nhwc: tuple[int, int, int],
+        logical_shape: tuple[int, ...] | None,
+        orig_nchw_shape: tuple[int, int, int, int] | None,
+        ref_dtype: DType,
+    ) -> TensorIR:
+        """Materialize a computed float64 constant array (e.g. folded BatchNorm scale/bias) into the arena."""
+        n_elem = int(target_nhwc[0] * target_nhwc[1] * target_nhwc[2])
+        fp_view = np.ascontiguousarray(np.broadcast_to(fp_arr.reshape(-1), (n_elem,)).reshape(target_nhwc))
+        c_dt    = ref_dtype
+        qmin, qmax = c_dt.qmin_qmax
+        if c_dt == DType.UINT8:
+            f_lo    = min(0.0, float(np.min(fp_view))) if fp_view.size else 0.0
+            f_hi    = max(0.0, float(np.max(fp_view))) if fp_view.size else 0.0
+            c_scale = max((f_hi - f_lo) / 255.0, 1e-6)
+            c_zp    = int(np.clip(round(-f_lo / c_scale), 0, 255))
+        else:
+            max_abs = float(np.max(np.abs(fp_view))) if fp_view.size else 0.0
+            c_scale = max(max_abs / 127.0, 1e-6)
+            c_zp    = 0
+        q_use    = np.clip(np.rint(fp_view / c_scale) + c_zp, qmin, qmax).astype(_np_dtype_for(c_dt))
+        c_scheme = QuantScheme.PER_TENSOR_SYM if (c_dt == DType.INT8 and c_zp == 0) else QuantScheme.PER_TENSOR_AFFINE
+
+        t_anchor = self.tensors[self.primary_in_name]
+        if t_anchor.dtype not in (DType.INT8, DType.UINT8):
+            for t_cand in self.tensors.values():
+                if t_cand.dtype in (DType.INT8, DType.UINT8):
+                    t_anchor = t_cand
+                    break
+        k_anchor       = t_anchor.shape_nhwc[2]
+        eff_b          = (q_use.reshape(n_elem).astype(np.int32) - int(c_zp)).astype(np.int32)
+        mult_1, rsh_1  = quantize_multiplier(np.ones((n_elem,), dtype=np.float64))
+        qmin_c, qmax_c = c_dt.qmin_qmax
+
+        need_reshape = target_nhwc[:2] != (1, 1)
+        out_1d_name  = f"{name_hint}__const1d_{len(self.tensors)}" if need_reshape else f"{name_hint}__const_{len(self.tensors)}"
+        t_1d         = TensorIR(
+            name            = out_1d_name,
+            shape_nhwc      = (1, 1, n_elem),
+            dtype           = c_dt,
+            quant_scheme    = c_scheme,
+            scale           = np.array(c_scale, dtype=np.float32),
+            zero_point      = c_zp,
+            orig_nchw_shape = orig_nchw_shape if not need_reshape else None,
+            logical_shape   = (1, n_elem) if need_reshape else (logical_shape or target_nhwc),
+        )
+        self.tensors[out_1d_name] = t_1d
+        self.layers.append(LayerIR(
+            name               = f"const_load_{len(self.layers)}",
+            op_type            = OpType.GEMM,
+            inputs             = [t_anchor.name],
+            output             = out_1d_name,
+            in_dtype           = t_anchor.dtype,
+            w_dtype            = DType.INT8,
+            out_dtype          = c_dt,
+            quant_scheme       = c_scheme,
+            in_h               = 1,
+            in_w               = 1,
+            in_c               = k_anchor,
+            out_h              = 1,
+            out_w              = 1,
+            out_c              = n_elem,
+            in_zp              = int(t_anchor.zero_point),
+            out_zp             = c_zp,
+            clamp_min          = qmin_c,
+            clamp_max          = qmax_c,
+            weights_nhwc_i8    = np.zeros((n_elem, k_anchor), dtype=np.int8),
+            w_zp_s8            = np.zeros((n_elem,), dtype=np.int8),
+            w_zp_raw           = np.zeros((n_elem,), dtype=np.uint8),
+            raw_bias_i32       = eff_b,
+            effective_bias_i32 = eff_b,
+            mult_i32           = mult_1,
+            rshift_u8          = rsh_1,
+            in1_scale          = float(t_anchor.scale.reshape(-1)[0]),
+            out_scale          = c_scale,
+        ))
+        if not need_reshape:
+            return t_1d
+
+        shaped_name = f"{name_hint}__const_{len(self.tensors)}"
+        t_shaped    = TensorIR(
+            name            = shaped_name,
+            shape_nhwc      = target_nhwc,
+            dtype           = c_dt,
+            quant_scheme    = c_scheme,
+            scale           = np.array(c_scale, dtype=np.float32),
+            zero_point      = c_zp,
+            orig_nchw_shape = orig_nchw_shape,
+            logical_shape   = logical_shape or target_nhwc,
+        )
+        self.tensors[shaped_name] = t_shaped
+        self.layers.append(LayerIR(
+            name         = f"const_view_{len(self.layers)}",
+            op_type      = OpType.FLATTEN_RESHAPE,
+            inputs       = [out_1d_name],
+            output       = shaped_name,
+            in_dtype     = c_dt,
+            out_dtype    = c_dt,
+            quant_scheme = c_scheme,
+            in_h         = 1,
+            in_w         = 1,
+            in_c         = n_elem,
+            out_h        = target_nhwc[0],
+            out_w        = target_nhwc[1],
+            out_c        = target_nhwc[2],
+            in_zp        = c_zp,
+            out_zp       = c_zp,
+            in1_scale    = c_scale,
+            out_scale    = c_scale,
+        ))
+        return t_shaped
+
     def materialize_nchw_flat_for_group_gemm(self, t_src: TensorIR, k_in: int) -> TensorIR:
         """Reorder an NCHW-flattened `[1, 1, C*H*W]` activation (stored as `[H, W, C]`) to `[C, H*W]` for `GROUP_QUANT`."""
         assert t_src.orig_nchw_shape is not None
@@ -1826,15 +1996,27 @@ class OnnxFrontendContext:
     # GraphIR Finalizer ----------------------------------------------------------------------------
 
     def finalize_graph_ir(self) -> GraphIR:
-        if len(self.graph.output) != 1:
-            raise ValueError(f"Expected 1 primary graph output, got {[o.name for o in self.graph.output]}.")
-        onnx_out_name = self.graph.output[0].name
-        if onnx_out_name not in self.alias_to_ir:
-            raise ValueError(f"Graph output '{onnx_out_name}' could not be mapped to any quantized IR tensor.")
-        ir_out_name    = self.alias_to_ir[onnx_out_name]
+        if len(self.graph.output) == 0:
+            raise ValueError("Expected >= 1 primary graph output, got 0.")
+
+        ir_out_names:    list[str]             = []
+        out_onnx_shapes: list[tuple[int, ...]] = []
+        out_is_floats:   list[bool]            = []
+        for out_vi in self.graph.output:
+            onnx_out_name = out_vi.name
+            if onnx_out_name not in self.alias_to_ir:
+                raise ValueError(f"Graph output '{onnx_out_name}' could not be mapped to any quantized IR tensor.")
+            ir_out_name    = self.alias_to_ir[onnx_out_name]
+            t_out_i        = self.tensors[ir_out_name]
+            out_elem_type  = self.elem_types.get(onnx_out_name, TensorProto.FLOAT)
+            out_shape_i    = self.shapes.get(onnx_out_name, (1, t_out_i.num_elements))
+            ir_out_names.append(ir_out_name)
+            out_onnx_shapes.append(out_shape_i)
+            out_is_floats.append(out_elem_type == TensorProto.FLOAT)
+
+        ir_out_name    = ir_out_names[0]
         t_final        = self.tensors[ir_out_name]
-        out_elem_type  = self.elem_types.get(onnx_out_name, TensorProto.FLOAT)
-        out_onnx_shape = self.shapes.get(onnx_out_name, (1, t_final.num_elements))
+        out_onnx_shape = out_onnx_shapes[0]
 
         t_in_ir      = self.tensors[self.primary_in_name]
         in_scale_out = float(t_in_ir.scale.reshape(-1)[0])
@@ -1852,19 +2034,25 @@ class OnnxFrontendContext:
                 in_scale_out = float(min(vocab_bounds))
 
         return GraphIR(
-            name              = self.graph.name or "litenpu_model",
-            tensors           = self.tensors,
-            layers            = self.layers,
-            input_name        = self.primary_in_name,
-            output_name       = ir_out_name,
-            input_nchw_shape  = self.in_onnx_shape,
-            output_onnx_shape = out_onnx_shape,
-            input_scale       = in_scale_out,
-            input_zp          = int(t_in_ir.zero_point),
-            output_scale      = float(t_final.scale.reshape(-1)[0]),
-            output_zp         = int(t_final.zero_point),
-            input_dtype       = t_in_ir.dtype,
-            output_dtype      = t_final.dtype,
-            input_is_float    = self.input_is_float,
-            output_is_float   = (out_elem_type == TensorProto.FLOAT),
+            name               = self.graph.name or "litenpu_model",
+            tensors            = self.tensors,
+            layers             = self.layers,
+            input_name         = self.primary_in_name,
+            output_name        = ir_out_name,
+            input_nchw_shape   = self.in_onnx_shape,
+            output_onnx_shape  = out_onnx_shape,
+            input_scale        = in_scale_out,
+            input_zp           = int(t_in_ir.zero_point),
+            output_scale       = float(t_final.scale.reshape(-1)[0]),
+            output_zp          = int(t_final.zero_point),
+            input_dtype        = t_in_ir.dtype,
+            output_dtype       = t_final.dtype,
+            input_is_float     = self.input_is_float,
+            output_is_float    = out_is_floats[0],
+            input_names        = list(self.input_names),
+            output_names       = ir_out_names,
+            input_onnx_shapes  = list(self.input_onnx_shapes),
+            output_onnx_shapes = out_onnx_shapes,
+            input_is_floats    = list(self.input_is_floats),
+            output_is_floats   = out_is_floats,
         )

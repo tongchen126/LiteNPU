@@ -97,6 +97,7 @@ class Spatial2DUnit(LiteXModule):
         self.ow_start_cfg   = Signal(16)   # Starting `ow` of row `0` in this tile (`< out_w`).
         self.spatial_cfg    = Signal(32)   # `[31:16] = in_h`, `[15:0] = in_w`.
         self.window_cfg     = Signal(32)   # `[31:28]=kh, [27:24]=kw, [23:20]=sh, [19:16]=sw, [15:12]=dh, [11:8]=dw, [7:0]=aux`.
+        self.win_hi4        = Signal(4)    # `quant_cfg[31:28]`: `[3]=kh[4], [2]=kw[4], [1]=sh[4], [0]=sw[4]`.
         self.pad_zp_cfg     = Signal(32)   # `[31:24]=pad_t, [23:16]=pad_l, [15:8]=w_zp, [7:0]=in_zp`.
         self.eff_m          = Signal(effm_bits)
 
@@ -146,6 +147,10 @@ class Spatial2DUnit(LiteXModule):
         win_kw4     = Signal(4)
         win_sh4     = Signal(4)
         win_sw4     = Signal(4)
+        win_kh5     = Signal(5)
+        win_kw5     = Signal(5)
+        win_sh5     = Signal(5)
+        win_sw5     = Signal(5)
         win_dh4     = Signal(4)
         win_dw4     = Signal(4)
         aux_mode    = Signal(8)
@@ -177,6 +182,10 @@ class Spatial2DUnit(LiteXModule):
             win_kw4.eq(self.window_cfg[24:28]),
             win_sh4.eq(self.window_cfg[20:24]),
             win_sw4.eq(self.window_cfg[16:20]),
+            win_kh5.eq(Cat(win_kh4, self.win_hi4[3])),
+            win_kw5.eq(Cat(win_kw4, self.win_hi4[2])),
+            win_sh5.eq(Cat(win_sh4, self.win_hi4[1])),
+            win_sw5.eq(Cat(win_sw4, self.win_hi4[0])),
             win_dh4.eq(self.window_cfg[12:16]),
             win_dw4.eq(self.window_cfg[8:12]),
             aux_mode.eq(self.window_cfg[0:8]),
@@ -190,10 +199,10 @@ class Spatial2DUnit(LiteXModule):
             is_maxp_op.eq(self.op_mode == int(HWOpMode.MAXPOOL)),
             is_avgp_op.eq(self.op_mode == int(HWOpMode.AVGPOOL)),
 
-            eff_kh.eq(Mux(is_global, in_h_u16, win_kh4)),
-            eff_kw.eq(Mux(is_global, in_w_u16, win_kw4)),
-            eff_sh.eq(Mux(is_global, Constant(1, 5), Mux(win_sh4 == 0, Constant(1, 5), win_sh4))),
-            eff_sw.eq(Mux(is_global, Constant(1, 5), Mux(win_sw4 == 0, Constant(1, 5), win_sw4))),
+            eff_kh.eq(Mux(is_global, in_h_u16, win_kh5)),
+            eff_kw.eq(Mux(is_global, in_w_u16, win_kw5)),
+            eff_sh.eq(Mux(is_global, Constant(1, 5), Mux(win_sh5 == 0, Constant(1, 5), win_sh5))),
+            eff_sw.eq(Mux(is_global, Constant(1, 5), Mux(win_sw5 == 0, Constant(1, 5), win_sw5))),
             eff_dh.eq(Mux(is_global, Constant(1, 5), Mux(win_dh4 == 0, Constant(1, 5), win_dh4))),
             eff_dw.eq(Mux(is_global, Constant(1, 5), Mux(win_dw4 == 0, Constant(1, 5), win_dw4))),
             pad_t_u8.eq(Mux(is_global, Constant(0, 8), self.pad_zp_cfg[24:32])),
@@ -219,7 +228,7 @@ class Spatial2DUnit(LiteXModule):
 
         self.comb += [
             k_tk_aligned.eq((self.k_len != 0) & (self.k_len[0:tk_shift] == 0)),
-            win_valid.eq((in_h_u16 != 0) & (in_w_u16 != 0) & (is_global | ((win_kh4 != 0) & (win_kw4 != 0)))),
+            win_valid.eq((in_h_u16 != 0) & (in_w_u16 != 0) & (is_global | ((win_kh5 != 0) & (win_kw5 != 0)))),
             coord_valid.eq((self.out_w_cfg != 0) & (self.ow_start_cfg < self.out_w_cfg)),
             # In `spatial_im2col`, `in2_base[15:0]` carries `c_blocks = C_k_pad // TK` (`>= 1`).
             c_blk_cnt_cfg.eq(self.in2_base[0:16]),

@@ -7,6 +7,7 @@
 """Tile padding, canonical weight packing, and `GraphIR -> LoweredProgram` lowering (Unit U2)."""
 
 import math
+import struct
 from dataclasses import dataclass
 
 import numpy as np
@@ -14,11 +15,14 @@ import numpy as np
 from litenpu.common import (
     GATHER_R0_CONST_INDICES,
     GATHER_R0_WEIGHT_TABLE,
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
     LAYER_SPACE_IN_ONCHIP,
     LAYER_SPACE_IN2_ONCHIP,
     LAYER_SPACE_OUT_ONCHIP,
     LITENPU_ALIGN_BYTES,
     LOWBIT_GROUP_SIZES,
+    PAD_MODE_CONSTANT,
     R0_PAD64_IN2,
     SOFTMAX_R0_CAUSAL_MASK,
     SUBFLAG_AXIS_H,
@@ -38,6 +42,7 @@ from litenpu.common import (
     LayerDesc,
     LayerFlags,
     OpType,
+    PackageIOBinding,
     align_up,
     compute_group_quant_params,
     compute_norm_epilogue_params,
@@ -194,10 +199,13 @@ class LoweredProgram:
     output_scale:      float
     input_nchw_shape:  tuple[int, ...]
     output_shape:      tuple[int, ...]
-    input_dtype:       DType     = DType.INT8
-    output_dtype:      DType     = DType.INT8
-    required_features: HWFeature = HWFeature.CORE_BASE
-    onchip_bytes_used: int       = 0
+    input_dtype:       DType                         = DType.INT8
+    output_dtype:      DType                         = DType.INT8
+    required_features: HWFeature                     = HWFeature.CORE_BASE
+    onchip_bytes_used: int                           = 0
+    input_names:       tuple[str, ...]               = ()
+    output_names:      tuple[str, ...]               = ()
+    io_bindings:       tuple[PackageIOBinding, ...]  = ()
 
     @property
     def required_onchip_kb(self) -> int:
@@ -245,13 +253,9 @@ def _pack_dilations_byte(dilations: tuple[int, int]) -> int:
 
 
 def _require_pointwise(cond: bool, label: str, layer: LayerIR, hw_config: HardwareConfig) -> HWFeature:
-    if not cond:
+    """Return `HWFeature.POINTWISE` only when `cond` holds and `POINTWISE` is enabled."""
+    if not cond or HWFeature.POINTWISE not in hw_config.features:
         return HWFeature.CORE_BASE
-    if HWFeature.POINTWISE not in hw_config.features:
-        raise ValueError(
-            f"{label} layer '{layer.name}' requires HWFeature.POINTWISE, "
-            f"but target features={hw_config.features_expr!r}."
-        )
     return HWFeature.POINTWISE
 
 
@@ -489,33 +493,33 @@ def lower_graph_ir(
     has_lowbit    = HWFeature.LOWBIT in hw_config.features
 
     layers_eff = (
-        _fuse_post_lut_layers(graph_ir.layers, graph_ir.output_name, hw_config)
+        _fuse_post_lut_layers(graph_ir.layers, graph_ir.output_names, hw_config)
         if has_pointwise else list(graph_ir.layers)
     )
     layers_eff, tensors_eff = _decompose_conv_transpose_layers(layers_eff, graph_ir.tensors)
     layers_eff, tensors_eff = _insert_spatial2d_entry_pad_if_needed(
-        layers_eff, tensors_eff, graph_ir.input_name, hw_config
+        layers_eff, tensors_eff, graph_ir.input_names, hw_config
     )
     layers_eff, tensors_eff = _insert_transformer_entry_stride_pad_if_needed(
-        layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name, hw_config
+        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names, hw_config
     )
 
     alias_parent, reshaped_roots = _build_alias_map(layers_eff)
     strided_roots                = _compute_strided_roots(
-        layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name,
+        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names,
         hw_config, alias_parent, reshaped_roots,
     )
     tile_blocked_roots           = _compute_tile_blocked_roots(
-        layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name,
+        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names,
         hw_config, alias_parent, reshaped_roots, enabled=allow_tile_blocked,
     )
     pad64_roots                  = _compute_pad64_roots(
-        layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name,
+        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names,
         hw_config, alias_parent, reshaped_roots, strided_roots, tile_blocked_roots,
         enabled=allow_pad64,
     )
     arena_plan, arena_bytes, scratch_offset, scratch_bytes, onchip_bytes_used = _plan_static_arena(
-        layers_eff, tensors_eff, graph_ir.input_name, graph_ir.output_name,
+        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names,
         hw_config, alias_parent, strided_roots,
         pad64_roots        = pad64_roots,
         tile_blocked_roots = tile_blocked_roots,
@@ -526,9 +530,6 @@ def lower_graph_ir(
     layer_descs: list[LayerDesc] = []
     layer_names: list[str]      = []
     req_features                = HWFeature.CORE_BASE
-
-    if graph_ir.input_dtype == DType.UINT8 or graph_ir.output_dtype == DType.UINT8:
-        req_features |= HWFeature.POINTWISE
 
     for layer in layers_eff:
         r_in1           = _resolve_alias_root(alias_parent, layer.inputs[0])
@@ -603,24 +604,16 @@ def lower_graph_ir(
                 )
             )
             has_asym_wzp = (grp_sz == 0) and bool(np.any(wzp_s8_full != 0))
-
-            if can_hw_linear:
-                needs_pw = (
-                    layer.in_dtype == DType.UINT8 or
-                    layer.w_dtype == DType.UINT8 or
-                    pre_dt == DType.UINT8 or
-                    layer.fused_lut or
-                    (not is_w4 and has_asym_wzp)
-                )
-                req_features |= _require_pointwise(needs_pw, "Linear", layer, hw_config)
-            elif layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut:
-                if has_pointwise:
-                    req_features |= HWFeature.POINTWISE
-                elif layer.fused_lut:
-                    raise ValueError(
-                        f"Layer '{layer.name}' with fused_lut requires HWFeature.POINTWISE, "
-                        f"but target features={hw_config.features_expr!r}."
-                    )
+            needs_pw     = (
+                layer.in_dtype == DType.UINT8 or
+                layer.w_dtype == DType.UINT8 or
+                pre_dt == DType.UINT8 or
+                layer.fused_lut or
+                (not is_w4 and has_asym_wzp)
+            )
+            can_hw_linear = can_hw_linear and ((not needs_pw) or has_pointwise)
+            if can_hw_linear and needs_pw:
+                req_features |= HWFeature.POINTWISE
 
             use_sp_im2col = can_hw_linear and _conv_can_use_spatial_im2col(
                 layer, in1_strided, hw_config, in1_pad64, in1_tb
@@ -674,6 +667,7 @@ def lower_graph_ir(
             epi_pkg_off = blobs.append_epilogue(b"".join(epi_group_raw), layer)
             kh, kw      = layer.kernel_shape
             sh, sw      = layer.strides
+            kp_u16, k_hi = LayerDesc.pack_kernel_ext(kh, kw, sh, sw)
             desc        = _build_layer_desc(
                 layer,
                 w_dtype          = layer.w_dtype,
@@ -687,10 +681,10 @@ def lower_graph_ir(
                 out_off          = out_off,
                 weight_pkg_off   = w_pkg_off,
                 epilogue_pkg_off = epi_pkg_off,
-                kernel_packed    = LayerDesc.pack_kernel(kh, kw, sh, sw),
+                kernel_packed    = kp_u16,
                 pads_packed      = LayerDesc.pack_pads(*layer.pads),
                 reserved0        = _pack_dilations_byte(layer.dilations),
-                reserved1        = res1_val,
+                reserved1        = (res1_val & 0x0F) | (k_hi & 0xF0),
                 aux_u16          = groups if groups > 1 else 0,
                 sub_flags        = sub_flags,
             )
@@ -708,9 +702,12 @@ def lower_graph_ir(
                 else (np.full((layer.out_c,), 128, dtype=np.uint8) if layer.w_dtype == DType.UINT8 else None)
             )
             has_asym_wzp  = bool(np.any(wzp_s8_full != 0))
-            req_features |= _require_pointwise(
-                layer.in_dtype == DType.UINT8 or layer.w_dtype == DType.UINT8 or pre_dt == DType.UINT8 or has_asym_wzp or layer.fused_lut,
-                "Depthwise", layer, hw_config,
+            needs_pw      = (
+                layer.in_dtype == DType.UINT8 or
+                layer.w_dtype == DType.UINT8 or
+                pre_dt == DType.UINT8 or
+                has_asym_wzp or
+                layer.fused_lut
             )
 
             w_packed_dw, n_padded = pack_depthwise_weights_to_tiles(
@@ -728,11 +725,17 @@ def lower_graph_ir(
             )
             epi_pkg_off = blobs.append_epilogue(epi_raw, layer)
 
-            can_hw = has_spatial2d and _spatial_dw_or_pool_can_hw(layer, in1_strided, hw_config, in1_pad64)
+            can_hw = (
+                has_spatial2d and
+                ((not needs_pw) or has_pointwise) and
+                _spatial_dw_or_pool_can_hw(layer, in1_strided, hw_config, in1_pad64)
+            )
             flags  = base_flags | LayerFlags.PER_CHANNEL_REQ
             if can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
                 req_features |= HWFeature.SPATIAL2D
+                if needs_pw:
+                    req_features |= HWFeature.POINTWISE
                 m_padded      = align_up(layer.out_h * layer.out_w, tm)
             else:
                 m_padded = layer.out_h * layer.out_w
@@ -741,6 +744,7 @@ def lower_graph_ir(
             if layer.fused_lut:
                 flags |= LayerFlags.FUSED_LUT
 
+            kp_u16, k_hi = LayerDesc.pack_kernel_ext(kh, kw, sh, sw)
             desc = _build_layer_desc(
                 layer,
                 op_type          = OpType.DEPTHWISE_CONV2D,
@@ -754,9 +758,10 @@ def lower_graph_ir(
                 out_off          = out_off,
                 weight_pkg_off   = w_pkg_off,
                 epilogue_pkg_off = epi_pkg_off,
-                kernel_packed    = LayerDesc.pack_kernel(kh, kw, sh, sw),
+                kernel_packed    = kp_u16,
                 pads_packed      = LayerDesc.pack_pads(*layer.pads),
                 reserved0        = _pack_dilations_byte(layer.dilations),
+                reserved1        = k_hi & 0xF0,
                 aux_u16          = tn,
                 sub_flags        = sub_flags,
             )
@@ -793,11 +798,6 @@ def lower_graph_ir(
                 rsh_full     = np.broadcast_to(layer.rshift_u8, (layer.out_c,))
                 wzp_s8_full  = np.broadcast_to(layer.w_zp_s8, (layer.out_c,)) if layer.w_zp_s8 is not None else np.zeros((layer.out_c,), dtype=np.int8)
                 has_asym_wzp = (grp_sz == 0) and bool(np.any(wzp_s8_full != 0))
-
-                req_features |= _require_pointwise(
-                    layer.in_dtype == DType.UINT8 or layer.w_dtype == DType.UINT8 or pre_dt == DType.UINT8 or (not is_w4 and has_asym_wzp) or layer.fused_lut,
-                    "ConvTranspose", layer, hw_config,
-                )
 
                 if is_w4:
                     w_val = layer.weights_nhwc_i8.astype(np.uint8 if is_u4 else np.int8)
@@ -854,19 +854,26 @@ def lower_graph_ir(
                     sub_flags        = sub_flags,
                 )
 
-        elif layer.op_type in (OpType.MAXPOOL2D, OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D):
+        elif layer.op_type in (
+            OpType.MAXPOOL2D,
+            OpType.AVGPOOL2D,
+            OpType.GLOBAL_AVGPOOL2D,
+            OpType.GLOBAL_MAXPOOL2D,
+        ):
             kh, kw         = layer.kernel_shape
             sh, sw         = layer.strides
             pt, pl, pb, pr = layer.pads
             if not layer.count_include_pad and (pt, pl, pb, pr) != (0, 0, 0, 0):
                 sub_flags |= SUBFLAG_POOL_EXCLUDE_PAD
 
-            can_hw = has_spatial2d and _spatial_dw_or_pool_can_hw(layer, in1_strided, hw_config, in1_pad64)
-            if can_hw and (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut):
-                if not has_pointwise:
-                    can_hw = False
-                else:
-                    req_features |= HWFeature.POINTWISE
+            needs_pw = (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut)
+            can_hw   = (
+                has_spatial2d and
+                ((not needs_pw) or has_pointwise) and
+                _spatial_dw_or_pool_can_hw(layer, in1_strided, hw_config, in1_pad64)
+            )
+            if can_hw and needs_pw:
+                req_features |= HWFeature.POINTWISE
 
             pool_needs_requant = (
                 layer.op_type in (OpType.AVGPOOL2D, OpType.GLOBAL_AVGPOOL2D) or
@@ -891,8 +898,12 @@ def lower_graph_ir(
                 n_padded = dst_stride
 
             if layer.fused_lut:
-                flags        |= LayerFlags.FUSED_LUT
-                req_features |= HWFeature.POINTWISE
+                flags |= LayerFlags.FUSED_LUT
+
+            if layer.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.GLOBAL_MAXPOOL2D):
+                kp_u16, k_hi = 0, 0
+            else:
+                kp_u16, k_hi = LayerDesc.pack_kernel_ext(kh, kw, sh, sw)
 
             epi_pkg_off = blobs.append_epilogue(raw_epi, layer) if (raw_epi or layer.fused_lut) else 0
             desc        = _build_layer_desc(
@@ -905,10 +916,10 @@ def lower_graph_ir(
                 in_off           = in_off,
                 out_off          = out_off,
                 epilogue_pkg_off = epi_pkg_off,
-                kernel_packed    = 0 if layer.op_type == OpType.GLOBAL_AVGPOOL2D else LayerDesc.pack_kernel(kh, kw, sh, sw),
+                kernel_packed    = kp_u16,
                 pads_packed      = LayerDesc.pack_pads(pt, pl, pb, pr),
                 reserved0        = _pack_dilations_byte(layer.dilations),
-                reserved1        = 1 if pool_needs_requant else 0,
+                reserved1        = (1 if pool_needs_requant else 0) | (k_hi & 0xF0),
                 sub_flags        = sub_flags,
             )
 
@@ -1134,6 +1145,7 @@ def lower_graph_ir(
             pc0, pc1 = layer.pad_channels
             flags    = base_flags
             can_hw   = (
+                layer.pad_mode == PAD_MODE_CONSTANT and
                 pc0 == 0 and pc1 == 0 and
                 layer.out_h <= 65535 and
                 s1_stride == dst_stride and
@@ -1156,6 +1168,7 @@ def lower_graph_ir(
                 out_off         = out_off,
                 pads_packed     = LayerDesc.pack_pads(*layer.pads),
                 include_clamp   = False,
+                reserved0       = int(layer.pad_mode) & 0xFF,
                 reserved2       = layer.pad_value & 0xFF,
                 aux_u16         = pc0,
                 sub_flags       = sub_flags,
@@ -1171,7 +1184,7 @@ def lower_graph_ir(
                 layer.in_w <= 65535 and
                 s1_stride == dst_stride and
                 (s1_stride % dma_bytes == 0) and
-                s1_stride <= (tm * tk)
+                s1_stride <= int(hw_config.resize_max_pixel_bytes)
             )
             if has_pointwise and can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
@@ -1190,6 +1203,52 @@ def lower_graph_ir(
                 out_off         = out_off,
                 include_clamp   = False,
                 reserved1       = (((sh & 0xF) << 4) | (sw & 0xF)) if (sh <= 15 and sw <= 15) else 0,
+                sub_flags       = sub_flags,
+            )
+
+        elif layer.op_type == OpType.RESIZE_BILINEAR:
+            needs_req = (
+                layer.in_zp != layer.out_zp or
+                layer.in_dtype != layer.out_dtype or
+                not np.isclose(layer.in1_scale, layer.out_scale) or
+                layer.act_type != ActType.NONE
+            )
+            epi_pkg_off = 0
+            if needs_req:
+                m_s, r_s    = quantize_multiplier(float(layer.in1_scale) / float(layer.out_scale))
+                epi_pkg_off = blobs.append_epilogue(ChannelEpilogue(-int(layer.in_zp), int(m_s), int(r_s)).pack())
+            desc = _build_layer_desc(
+                layer,
+                op_type          = OpType.RESIZE_BILINEAR,
+                out_dtype_field  = out_dtype_field,
+                flags            = base_flags,
+                m_padded         = layer.out_h * layer.out_w,
+                n_padded         = dst_stride,
+                k_padded         = s1_stride,
+                in_off           = in_off,
+                out_off          = out_off,
+                epilogue_pkg_off = epi_pkg_off,
+                reserved0        = int(layer.resize_mode) & 0xFF,
+                reserved1        = 1 if needs_req else 0,
+                sub_flags        = sub_flags,
+            )
+
+        elif layer.op_type == OpType.DEPTH_TO_SPACE:
+            desc = _build_layer_desc(
+                layer,
+                op_type         = OpType.DEPTH_TO_SPACE,
+                act_type        = ActType.NONE,
+                out_dtype_field = out_dtype_field,
+                flags           = base_flags,
+                m_padded        = layer.out_h * layer.out_w,
+                n_padded        = dst_stride,
+                k_padded        = s1_stride,
+                in_off          = in_off,
+                out_off         = out_off,
+                include_clamp   = False,
+                reserved0       = int(layer.aux_offset) & 0xFF,
+                reserved1       = int(layer.group) & 0xFF,
+                aux_u16         = int(layer.group),
                 sub_flags       = sub_flags,
             )
 
@@ -1273,15 +1332,16 @@ def lower_graph_ir(
             if in2_strided:
                 sub_flags |= SUBFLAG_STRIDED_IN2
 
-            b_dt          = layer.in2_dtype
-            req_features |= _require_pointwise(
-                layer.in_dtype == DType.UINT8 or b_dt == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut,
-                "BatchedMatMul", layer, hw_config,
-            )
+            b_dt     = layer.in2_dtype
+            needs_pw = (layer.in_dtype == DType.UINT8 or b_dt == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut)
 
             k_padded  = align_up(layer.in_c, tk)
             n_padded  = align_up(layer.out_c, tn)
-            can_hw    = _bmm_can_hw(layer, in1_strided, in2_strided, hw_config, in1_pad64, in2_pad64)
+            can_hw    = ((not needs_pw) or has_pointwise) and _bmm_can_hw(
+                layer, in1_strided, in2_strided, hw_config, in1_pad64, in2_pad64
+            )
+            if can_hw and needs_pw:
+                req_features |= HWFeature.POINTWISE
             raw_b_arr = np.asarray(layer.raw_bias_i32, dtype=np.int32).reshape(-1) if layer.raw_bias_i32 is not None else np.zeros((1,), dtype=np.int32)
             mult_arr  = np.asarray(layer.mult_i32, dtype=np.int32).reshape(-1)
             rsh_arr   = np.asarray(layer.rshift_u8, dtype=np.uint8).reshape(-1)
@@ -1331,6 +1391,7 @@ def lower_graph_ir(
             if layer.fused_lut:
                 flags |= LayerFlags.FUSED_LUT
 
+            kv_rep = max(1, int(layer.kv_head_repeat))
             desc = _build_layer_desc(
                 layer,
                 op_type          = OpType.BATCHED_MATMUL,
@@ -1344,6 +1405,7 @@ def lower_graph_ir(
                 in2_off          = in2_off,
                 out_off          = out_off,
                 epilogue_pkg_off = epi_pkg_off,
+                kernel_packed    = kv_rep if kv_rep > 1 else 0,
                 reserved0        = R0_PAD64_IN2 if in2_pad64 else 0,
                 reserved2        = layer.in2_zp & 0xFF,
                 aux_u16          = batch,
@@ -1351,16 +1413,15 @@ def lower_graph_ir(
             )
 
         elif layer.op_type == OpType.TRANSPOSE_2D:
-            batch         = max(1, int(layer.batch_count))
-            req_features |= _require_pointwise(
-                layer.in_dtype == DType.UINT8 or layer.out_dtype == DType.UINT8,
-                "Transpose", layer, hw_config,
-            )
-            can_hw = _transpose_can_hw(layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64)
-            flags  = base_flags
+            batch       = max(1, int(layer.batch_count))
+            needs_pw_dt = (layer.in_dtype == DType.UINT8 or layer.out_dtype == DType.UINT8)
+            can_hw      = _transpose_can_hw(layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64)
+            flags       = base_flags
             if can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
                 req_features |= HWFeature.TRANSFORMER if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D else HWFeature.POINTWISE
+                if needs_pw_dt:
+                    req_features |= HWFeature.POINTWISE
 
             if layer.transpose_subop == TRANSPOSE_SUBOP_MAT2D:
                 m_r        = layer.out_c
@@ -1392,11 +1453,8 @@ def lower_graph_ir(
             )
 
         elif layer.op_type in (OpType.LAYERNORM, OpType.RMSNORM):
-            is_rms        = (layer.op_type == OpType.RMSNORM)
-            req_features |= _require_pointwise(
-                layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut,
-                "Norm", layer, hw_config,
-            )
+            is_rms   = (layer.op_type == OpType.RMSNORM)
+            needs_pw = (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut)
 
             if layer.gamma_q16 is not None:
                 eps_q16   = int(layer.eps_q16)
@@ -1432,7 +1490,9 @@ def lower_graph_ir(
 
             m_rows    = layer.out_h * layer.out_w
             row_bytes = align_up(layer.in_c, dma_bytes)
-            can_hw    = _norm_or_softmax_can_hw(layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64)
+            can_hw    = ((not needs_pw) or has_pointwise) and _norm_or_softmax_can_hw(
+                layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64
+            )
             flags     = base_flags
             if per_ch:
                 flags |= LayerFlags.PER_CHANNEL_REQ
@@ -1441,6 +1501,8 @@ def lower_graph_ir(
             if can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
                 req_features |= HWFeature.TRANSFORMER
+                if needs_pw:
+                    req_features |= HWFeature.POINTWISE
                 n_padded      = dst_stride if (out_strided or out_pad64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
             else:
                 n_padded = dst_stride
@@ -1459,10 +1521,7 @@ def lower_graph_ir(
             )
 
         elif layer.op_type == OpType.SOFTMAX:
-            req_features |= _require_pointwise(
-                layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut,
-                "Softmax", layer, hw_config,
-            )
+            needs_pw = (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.fused_lut)
             exp_mult_arr, exp_shift_arr = quantize_multiplier(float(layer.in1_scale) * 32.0)
             inv_out_q16                 = max(1, int(math.floor((1.0 / float(layer.out_scale)) * 65536.0 + 0.5)))
             inv_i32                     = inv_out_q16 if inv_out_q16 < (1 << 31) else (inv_out_q16 - (1 << 32))
@@ -1471,13 +1530,17 @@ def lower_graph_ir(
 
             m_rows    = layer.out_h * layer.out_w
             row_bytes = align_up(layer.in_c, dma_bytes)
-            can_hw    = _norm_or_softmax_can_hw(layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64)
+            can_hw    = ((not needs_pw) or has_pointwise) and _norm_or_softmax_can_hw(
+                layer, in1_strided, out_strided, hw_config, in1_pad64, out_pad64
+            )
             flags     = base_flags
             if layer.fused_lut:
                 flags |= LayerFlags.FUSED_LUT
             if can_hw:
                 flags        |= LayerFlags.HW_ACCELERATED
                 req_features |= HWFeature.TRANSFORMER
+                if needs_pw:
+                    req_features |= HWFeature.POINTWISE
                 n_padded      = dst_stride if (out_strided or out_pad64) else (align_up(layer.out_c, max(tn, dma_bytes)) if m_rows > 1 else row_bytes)
             else:
                 n_padded = dst_stride
@@ -1497,6 +1560,143 @@ def lower_graph_ir(
                 epilogue_pkg_off = epi_pkg_off,
                 reserved0        = SOFTMAX_R0_CAUSAL_MASK if layer.causal_mask else 0,
                 aux_u16          = c_base_sm,
+                sub_flags        = sub_flags,
+            )
+
+        elif layer.op_type == OpType.GROUPNORM:
+            if layer.gamma_q16 is not None:
+                eps_q16   = int(layer.eps_q16)
+                gamma_q16 = np.broadcast_to(np.asarray(layer.gamma_q16, dtype=np.int32).reshape(-1), (layer.out_c,))
+                beta_q16  = (
+                    np.broadcast_to(np.asarray(layer.beta_q16, dtype=np.int32).reshape(-1), (layer.out_c,))
+                    if layer.beta_q16 is not None else np.zeros((layer.out_c,), dtype=np.int32)
+                )
+            else:
+                eps_v = layer.norm_eps if layer.norm_eps != 1e-5 else layer.eps
+                eps_q16, gamma_q16, beta_q16 = compute_norm_epilogue_params(
+                    in_scale     = layer.in1_scale,
+                    out_scale    = layer.out_scale,
+                    eps          = eps_v,
+                    gamma        = layer.norm_gamma,
+                    beta         = layer.norm_beta,
+                    num_channels = layer.out_c,
+                )
+            gn_hdr  = struct.pack("<iiii", int(eps_q16), 0, 0, 0)
+            gn_body = np.column_stack([
+                gamma_q16.astype(np.int32),
+                beta_q16.astype(np.int32),
+            ]).astype("<i4").tobytes()
+            w_pkg_off = blobs.append_weights(gn_hdr + gn_body)
+            desc = _build_layer_desc(
+                layer,
+                op_type         = OpType.GROUPNORM,
+                out_dtype_field = out_dtype_field,
+                flags           = base_flags,
+                m_padded        = layer.out_h * layer.out_w,
+                n_padded        = dst_stride,
+                k_padded        = s1_stride,
+                in_off          = in_off,
+                out_off         = out_off,
+                weight_pkg_off  = w_pkg_off,
+                aux_u16         = max(1, int(layer.group)),
+                sub_flags       = sub_flags,
+            )
+
+        elif layer.op_type == OpType.REDUCE_OP:
+            eff_b = int(layer.effective_bias_i32.reshape(-1)[0]) if layer.effective_bias_i32 is not None else -int(layer.in_zp)
+            m_s   = int(layer.mult_i32.reshape(-1)[0])           if layer.mult_i32 is not None           else (1 << 30)
+            r_s   = int(layer.rshift_u8.reshape(-1)[0])          if layer.rshift_u8 is not None          else 30
+            epi_pkg_off = blobs.append_epilogue(ChannelEpilogue(eff_b, m_s, r_s).pack())
+            desc = _build_layer_desc(
+                layer,
+                op_type          = OpType.REDUCE_OP,
+                out_dtype_field  = out_dtype_field,
+                flags            = base_flags,
+                m_padded         = layer.out_h * layer.out_w,
+                n_padded         = dst_stride,
+                k_padded         = s1_stride,
+                in_off           = in_off,
+                out_off          = out_off,
+                epilogue_pkg_off = epi_pkg_off,
+                reserved0        = int(layer.reduce_mode) & 0xFF,
+                reserved1        = int(layer.reduce_axis_mask) & 0xFF,
+                sub_flags        = sub_flags,
+            )
+
+        elif layer.op_type == OpType.WHERE_SELECT:
+            x_is_sc = bool(layer.where_scalar_flags & 1)
+            y_is_sc = bool(layer.where_scalar_flags & 2)
+            ptr_idx = 1
+            if not x_is_sc:
+                x_name = layer.inputs[ptr_idx]
+                ptr_idx += 1
+                r_x      = _resolve_alias_root(alias_parent, x_name)
+                x_alloc  = arena_plan[x_name]
+                x_off    = x_alloc.offset
+                x_stride = _tensor_root_stride(tensors_eff[x_name].shape_nhwc[2], tn, r_x in strided_roots, r_x in pad64_roots)
+            else:
+                x_off, x_stride = 0, 0
+            if not y_is_sc:
+                y_name = layer.inputs[ptr_idx]
+                ptr_idx += 1
+                r_y      = _resolve_alias_root(alias_parent, y_name)
+                y_alloc  = arena_plan[y_name]
+                y_off    = y_alloc.offset
+                y_stride = _tensor_root_stride(tensors_eff[y_name].shape_nhwc[2], tn, r_y in strided_roots, r_y in pad64_roots)
+            else:
+                y_off, y_stride = 0, 0
+
+            epi_parts: list[bytes] = []
+            w_sub = 0
+            if layer.where_x_lut is not None:
+                w_sub |= 1
+                epi_parts.append(layer.where_x_lut)
+            if layer.where_y_lut is not None:
+                w_sub |= 2
+                epi_parts.append(layer.where_y_lut)
+            epi_pkg_off = blobs.append_epilogue(b"".join(epi_parts)) if epi_parts else 0
+            desc = _build_layer_desc(
+                layer,
+                op_type          = OpType.WHERE_SELECT,
+                out_dtype_field  = out_dtype_field,
+                flags            = base_flags,
+                m_padded         = layer.out_h * layer.out_w,
+                n_padded         = dst_stride,
+                k_padded         = s1_stride,
+                kernel_packed    = int(x_stride) & 0xFFFF,
+                in_off           = in_off,
+                in2_off          = x_off,
+                out_off          = out_off,
+                weight_pkg_off   = y_stride,
+                epilogue_pkg_off = epi_pkg_off,
+                pads_packed      = y_off & 0xFFFFFFFF,
+                reserved0        = int(layer.where_scalar_flags) & 0xFF,
+                reserved1        = int(layer.where_x_scalar) & 0xFF,
+                reserved2        = int(layer.where_y_scalar) & 0xFF,
+                aux_u16          = int(layer.where_bcast_mask) & 0xFFFF,
+                sub_flags        = w_sub,
+            )
+
+        elif layer.op_type == OpType.PRELU:
+            assert layer.prelu_slopes_q16 is not None
+            slopes_bytes = np.asarray(layer.prelu_slopes_q16, dtype="<i4").reshape(layer.out_c).tobytes()
+            w_pkg_off    = blobs.append_weights(slopes_bytes)
+            eff_b        = int(layer.effective_bias_i32.reshape(-1)[0]) if layer.effective_bias_i32 is not None else -int(layer.in_zp)
+            m_pos        = int(layer.mult_i32.reshape(-1)[0])
+            r_pos        = int(layer.rshift_u8.reshape(-1)[0])
+            epi_pkg_off  = blobs.append_epilogue(ChannelEpilogue(eff_b, m_pos, r_pos).pack())
+            desc = _build_layer_desc(
+                layer,
+                op_type          = OpType.PRELU,
+                out_dtype_field  = out_dtype_field,
+                flags            = base_flags,
+                m_padded         = layer.out_h * layer.out_w,
+                n_padded         = dst_stride,
+                k_padded         = s1_stride,
+                in_off           = in_off,
+                out_off          = out_off,
+                weight_pkg_off   = w_pkg_off,
+                epilogue_pkg_off = epi_pkg_off,
                 sub_flags        = sub_flags,
             )
 
@@ -1528,6 +1728,37 @@ def lower_graph_ir(
             f"which exceeds target HardwareConfig features {hw_config.features_expr!r}."
         )
 
+    def _make_io_binding(direction: int, tname: str) -> PackageIOBinding:
+        t     = tensors_eff[tname]
+        alloc = arena_plan[tname]
+        lshape = (
+            t.logical_shape
+            if t.logical_shape is not None
+            else (t.orig_nchw_shape if t.orig_nchw_shape is not None else (1, t.shape_nhwc[2], t.shape_nhwc[0], t.shape_nhwc[1]))
+        )
+        ndim  = max(1, min(4, len(lshape)))
+        s_pad = [int(d) for d in lshape[:4]] + [1] * (4 - min(4, len(lshape)))
+        return PackageIOBinding(
+            direction        = direction,
+            dtype            = int(t.dtype),
+            zp               = int(t.zero_point),
+            ndim             = ndim,
+            arena_offset     = int(alloc.offset),
+            byte_size        = int(t.nbytes),
+            row_stride_bytes = int(t.shape_nhwc[2]),
+            scale            = float(t.scale.reshape(-1)[0]),
+            shape0           = s_pad[0],
+            shape1           = s_pad[1],
+            shape2           = s_pad[2],
+            shape3           = s_pad[3],
+            name             = str(tname)[:24],
+        )
+
+    io_bindings = tuple(
+        [_make_io_binding(IO_DIR_INPUT, n) for n in graph_ir.input_names] +
+        [_make_io_binding(IO_DIR_OUTPUT, n) for n in graph_ir.output_names]
+    )
+
     return LoweredProgram(
         graph_name        = graph_ir.name,
         hw_config         = hw_config,
@@ -1553,4 +1784,7 @@ def lower_graph_ir(
         output_dtype      = graph_ir.output_dtype,
         required_features = req_features,
         onchip_bytes_used = onchip_bytes_used,
+        input_names       = tuple(graph_ir.input_names),
+        output_names      = tuple(graph_ir.output_names),
+        io_bindings       = io_bindings,
     )

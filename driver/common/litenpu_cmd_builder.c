@@ -16,7 +16,7 @@
 #include "litenpu_cmd_builder.h"
 
 #define LITENPU_CMD_MAX_STREAM_ROWS 32768u
-#define LITENPU_CMD_MAX_NORM_BYTES  2048u
+#define LITENPU_CMD_MAX_NORM_BYTES  LITENPU_DEFAULT_NORM_MAX_ROW_BYTES
 #define LITENPU_CMD_NUM_RELOC_SPACE 7u /* AddrSpaceID 0..6 (7 = ONCHIP, non-relocatable) */
 #define LITENPU_CMD_WINDOW_SPAN     0x100000000ULL
 
@@ -54,6 +54,14 @@ static inline void cmdb_copy_desc(litenpu_hw_tile_desc_t *dst, const litenpu_hw_
     for (i = 0u; i < LITENPU_HW_DESC_WORDS; ++i) {
         dw[i] = sw[i];
     }
+}
+
+static inline uint32_t cmdb_pack_win_hi_bits(uint32_t kh, uint32_t kw, uint32_t sh, uint32_t sw)
+{
+    return (((kh >> 4) & 1u) != 0u ? LITENPU_QUANT_WIN_KH_HI : 0u) |
+           (((kw >> 4) & 1u) != 0u ? LITENPU_QUANT_WIN_KW_HI : 0u) |
+           (((sh >> 4) & 1u) != 0u ? LITENPU_QUANT_WIN_SH_HI : 0u) |
+           (((sw >> 4) & 1u) != 0u ? LITENPU_QUANT_WIN_SW_HI : 0u);
 }
 
 static inline uint32_t cmdb_cap_tm(const litenpu_cmd_builder_t *b)
@@ -1022,10 +1030,10 @@ int litenpu_emit_conv2d(litenpu_cmd_builder_t *b, const litenpu_conv2d_params_t 
     }
     if (p->in_h == 0u || p->in_w == 0u || p->in_c == 0u ||
         p->out_h == 0u || p->out_w == 0u || p->out_c == 0u ||
-        p->kh == 0u || p->kw == 0u || p->kh > 15u || p->kw > 15u) {
+        p->kh == 0u || p->kw == 0u || p->kh > 31u || p->kw > 31u) {
         return cmdb_fail(b, LITENPU_ERR_INVALID_ARG);
     }
-    if (p->stride_h > 15u || p->stride_w > 15u || p->dilation_h > 15u || p->dilation_w > 15u) {
+    if (p->stride_h > 31u || p->stride_w > 31u || p->dilation_h > 15u || p->dilation_w > 15u) {
         return cmdb_fail(b, LITENPU_ERR_INVALID_ARG);
     }
     if (!cmdb_is_8bit_dtype(p->in_dtype) || !cmdb_is_8bit_dtype(p->out_dtype) ||
@@ -1140,7 +1148,7 @@ int litenpu_emit_conv2d(litenpu_cmd_builder_t *b, const litenpu_conv2d_params_t 
         cmdb_pack_clamp_byte(p->clamp_min, p->out_dtype),
         cmdb_pack_clamp_byte(p->clamp_max, p->out_dtype),
         false, false, false, false
-    );
+    ) | cmdb_pack_win_hi_bits(kh, kw, sh, sw);
     sp_cfg  = ((p->in_h & 0xFFFFu) << 16) | (p->in_w & 0xFFFFu);
     win_cfg = litenpu_pack_window_cfg_word(
         (uint8_t)kh, (uint8_t)kw, (uint8_t)sh, (uint8_t)sw,
@@ -1285,10 +1293,10 @@ int litenpu_emit_dwconv2d(litenpu_cmd_builder_t *b, const litenpu_dwconv2d_param
     }
     if (p->in_h == 0u || p->in_w == 0u || p->channels == 0u ||
         p->out_h == 0u || p->out_w == 0u ||
-        p->kh == 0u || p->kw == 0u || p->kh > 15u || p->kw > 15u) {
+        p->kh == 0u || p->kw == 0u || p->kh > 31u || p->kw > 31u) {
         return cmdb_fail(b, LITENPU_ERR_INVALID_ARG);
     }
-    if (p->stride_h > 15u || p->stride_w > 15u || p->dilation_h > 15u || p->dilation_w > 15u) {
+    if (p->stride_h > 31u || p->stride_w > 31u || p->dilation_h > 15u || p->dilation_w > 15u) {
         return cmdb_fail(b, LITENPU_ERR_INVALID_ARG);
     }
     if (p->in_h > 0xFFFFu || p->in_w > 0xFFFFu || p->out_w > 0xFFFFu || p->out_h > 0xFFFFu) {
@@ -1337,7 +1345,7 @@ int litenpu_emit_dwconv2d(litenpu_cmd_builder_t *b, const litenpu_dwconv2d_param
         cmdb_pack_clamp_byte(p->clamp_min, p->out_dtype),
         cmdb_pack_clamp_byte(p->clamp_max, p->out_dtype),
         false, false, false, false
-    );
+    ) | cmdb_pack_win_hi_bits(kh, kw, sh, sw);
     sp_cfg  = ((p->in_h & 0xFFFFu) << 16) | (p->in_w & 0xFFFFu);
     win_cfg = litenpu_pack_window_cfg_word(
         (uint8_t)kh, (uint8_t)kw, (uint8_t)sh, (uint8_t)sw,
@@ -1479,10 +1487,10 @@ int litenpu_emit_pool2d(litenpu_cmd_builder_t *b, const litenpu_pool2d_params_t 
         p->out_h == 0u || p->out_w == 0u) {
         return cmdb_fail(b, LITENPU_ERR_INVALID_ARG);
     }
-    if (!p->is_global_pool && (p->kh == 0u || p->kw == 0u || p->kh > 15u || p->kw > 15u)) {
+    if (!p->is_global_pool && (p->kh == 0u || p->kw == 0u || p->kh > 31u || p->kw > 31u)) {
         return cmdb_fail(b, LITENPU_ERR_INVALID_ARG);
     }
-    if (p->stride_h > 15u || p->stride_w > 15u) {
+    if (p->stride_h > 31u || p->stride_w > 31u) {
         return cmdb_fail(b, LITENPU_ERR_INVALID_ARG);
     }
     if (p->in_h > 0xFFFFu || p->in_w > 0xFFFFu || p->out_w > 0xFFFFu || p->out_h > 0xFFFFu) {
@@ -1497,10 +1505,11 @@ int litenpu_emit_pool2d(litenpu_cmd_builder_t *b, const litenpu_pool2d_params_t 
     batches   = (p->batch == 0u) ? 1u : p->batch;
     hw_op     = p->is_avgpool ? (uint8_t)LITENPU_HW_OP_AVGPOOL : (uint8_t)LITENPU_HW_OP_MAXPOOL;
     aux_b     = 0u;
+    if (p->is_global_pool) {
+        aux_b |= (uint8_t)LITENPU_SPATIAL_AUX_GLOBAL_POOL;
+    }
     if (p->is_avgpool) {
-        if (p->is_global_pool) {
-            aux_b |= (uint8_t)LITENPU_SPATIAL_AUX_GLOBAL_POOL;
-        } else if (p->exclude_pad) {
+        if (!p->is_global_pool && p->exclude_pad) {
             aux_b |= (uint8_t)LITENPU_SPATIAL_AUX_EXCLUDE_PAD;
         }
     } else if (p->pool_bypass) {
@@ -1533,6 +1542,11 @@ int litenpu_emit_pool2d(litenpu_cmd_builder_t *b, const litenpu_pool2d_params_t 
         cmdb_pack_clamp_byte(p->clamp_min, p->out_dtype),
         cmdb_pack_clamp_byte(p->clamp_max, p->out_dtype),
         false, false, false, false
+    ) | cmdb_pack_win_hi_bits(
+        p->is_global_pool ? 0u : (uint32_t)p->kh,
+        p->is_global_pool ? 0u : (uint32_t)p->kw,
+        sh,
+        sw
     );
     sp_cfg  = ((p->in_h & 0xFFFFu) << 16) | (p->in_w & 0xFFFFu);
     win_cfg = litenpu_pack_window_cfg_word(
@@ -2643,6 +2657,11 @@ int litenpu_emit_dma_2d(litenpu_cmd_builder_t *b, const litenpu_dma_2d_params_t 
     }
 
     if (p->submode == LITENPU_DMA_OP_RESIZE_NN) {
+        uint32_t tm = cmdb_cap_tm(b);
+        uint32_t tk = cmdb_cap_tk(b);
+        uint32_t max_px = ((tm * tk) > LITENPU_DEFAULT_RESIZE_MAX_PIXEL_BYTES)
+            ? (tm * tk)
+            : LITENPU_DEFAULT_RESIZE_MAX_PIXEL_BYTES;
         uint32_t s_str;
         uint32_t d_str;
         cmdb_operand_t ops[2];
@@ -2657,7 +2676,8 @@ int litenpu_emit_dma_2d(litenpu_cmd_builder_t *b, const litenpu_dma_2d_params_t 
             p->in_w == 0u || p->in_w > 0xFFFFu ||
             p->scale_h == 0u || p->scale_h > 15u ||
             p->scale_w == 0u || p->scale_w > 15u ||
-            p->row_bytes == 0u || (p->row_bytes % dma_b) != 0u) {
+            p->row_bytes == 0u || (p->row_bytes % dma_b) != 0u ||
+            p->row_bytes > max_px) {
             return cmdb_fail(b, LITENPU_ERR_INVALID_ARG);
         }
 

@@ -48,7 +48,19 @@ extern "C" {
 #endif
 
 #ifndef LITENPU_DEFERRED_DESC_CAP
-#define LITENPU_DEFERRED_DESC_CAP     256u
+#define LITENPU_DEFERRED_DESC_CAP     1024u
+#endif
+
+#ifndef LITENPU_DEFAULT_DYN_BO_SLOTS
+#define LITENPU_DEFAULT_DYN_BO_SLOTS  256u
+#endif
+
+#ifndef LITENPU_DEFAULT_DYN_JOB_SLOTS
+#define LITENPU_DEFAULT_DYN_JOB_SLOTS 256u
+#endif
+
+#ifndef LITENPU_DEFAULT_DYN_DEF_QUEUE
+#define LITENPU_DEFAULT_DYN_DEF_QUEUE 64u
 #endif
 
 #ifndef LITENPU_DEFAULT_WAIT_TIMEOUT_MS
@@ -59,6 +71,7 @@ extern "C" {
 
 #define LITENPU_JOB_SLOT_DISPATCHED   0u
 #define LITENPU_JOB_SLOT_QUEUED       1u
+#define LITENPU_JOB_SLOT_STREAMING    2u
 
 /* Freestanding Atomic Spinlock (Zero OS Headers, TSAN-Clean on Host, Safe on `rv32im`) --------- */
 
@@ -141,41 +154,66 @@ static inline bool litenpu_drv_scheme_eq(const char *s, size_t len, const char *
     return (target[len] == '\0');
 }
 
+/* Dynamic BO Metadata Chunk Node (Pointer-Stable Growth When `hooks.host_alloc != NULL`) ------ */
+
+typedef struct litenpu_bo_chunk {
+    struct litenpu_bo_chunk *next;
+    uint32_t                 cap;
+    litenpu_bo_t            *slots;
+} litenpu_bo_chunk_t;
+
 /* Deferred Software Priority Queue Entry (When Hardware `CommandRing v2` Is Backpressured) ----- */
 
 typedef struct {
     uint64_t                job_id;
     uint32_t                job_slot_idx;
     uint32_t                core_id;
-    uint32_t                desc_offset;  /* Offset inside `dev->deferred_descs` */
+    uint32_t                desc_offset;  /* Offset inside `dev->deferred_descs` when `dyn_descs == NULL` */
     uint32_t                desc_count;   /* Number of 64B descriptors staged (relocs pre-applied) */
+    litenpu_hw_tile_desc_t *dyn_descs;    /* Dynamically allocated copy when `hooks.host_alloc != NULL` */
     litenpu_binding_table_t bindings;
     bool                    has_bindings;
     uint8_t                 priority;     /* `litenpu_sched_prio_t` (`HIGH=2 > NORMAL=1 > LOW=0`) */
-    uint8_t                 in_use;
+    uint8_t                 in_use;       /* `0` = free, `1` = queued, `2` = pinned for streaming */
 } litenpu_deferred_job_t;
 
 /* Per-Core Runtime & `CommandRing v2` State ---------------------------------------------------- */
 
 typedef struct {
-    litenpu_core_caps_t        caps;
-    uint64_t                   onchip_bump_off;
-    litenpu_hw_tile_desc_t    *ring_host;
-    litenpu_dev_addr_t         ring_dev_addr;
-    uint64_t                   ring_alloc_bytes;
-    uint32_t                   ring_size;
-    uint32_t                   ring_mask;
-    uint8_t                    ring_order;
-    bool                       ring_is_static_pool;
-    uint32_t                   sw_wptr;
-    uint32_t                   hw_rptr;
-    uint32_t                   next_fence_seq;
-    uint32_t                   hw_completed_seq;
-    uint32_t                   queued_descs;
-    uint32_t                   reset_epoch;
-    litenpu_dev_addr_t         cached_base_addrs[LITENPU_NUM_BINDABLE_SPACES];
-    uint8_t                    cached_base_valid_mask;
-    litenpu_core_sched_stats_t stats;
+    litenpu_core_caps_t           caps;
+    uint64_t                      onchip_bump_off;
+    litenpu_hw_tile_desc_t       *ring_host;
+    litenpu_dev_addr_t            ring_dev_addr;
+    uint64_t                      ring_alloc_bytes;
+    uint32_t                      ring_size;
+    uint32_t                      ring_mask;
+    uint8_t                       ring_order;
+    bool                          ring_is_static_pool;
+    uint32_t                      sw_wptr;
+    uint32_t                      hw_rptr;
+    uint32_t                      next_fence_seq;
+    uint32_t                      hw_completed_seq;
+    uint32_t                      queued_descs;
+    uint32_t                      reset_epoch;
+    litenpu_dev_addr_t            cached_base_addrs[LITENPU_NUM_BINDABLE_SPACES];
+    uint8_t                       cached_base_valid_mask;
+    bool                          stream_active;
+    uint64_t                      stream_job_id;
+    uint32_t                      stream_job_slot_idx;
+    litenpu_hw_tile_desc_t       *stream_descs_owned;
+    const litenpu_hw_tile_desc_t *stream_descs_const;
+    const litenpu_cmd_graph_t    *stream_graph;
+    int32_t                       stream_deferred_q_idx;
+    uint32_t                      stream_num_descs;
+    uint32_t                      stream_cursor;
+    litenpu_binding_table_t       stream_bindings;
+    bool                          stream_has_bindings;
+    bool                          stream_base_restore_raw0;
+    uint8_t                       stream_base_pending_mask;
+    bool                          stream_need_nop_fence;
+    bool                          stream_nop_emitted;
+    uint32_t                      stream_submit_flags;
+    litenpu_core_sched_stats_t    stats;
 } litenpu_core_state_t;
 
 /* Unified Device Instance (`struct litenpu_device`) -------------------------------------------- */
@@ -189,6 +227,14 @@ struct litenpu_device {
     uint32_t                     dma_timeout_cycles;
     uint32_t                     default_timeout_ms;
     uint8_t                      requested_ring_order;
+
+    litenpu_platform_hooks_t     hooks;
+    void                        *os_mtx;
+    bool                         owns_heap_dev;
+    bool                         bo_pools_dynamic;
+    bool                         job_slots_dynamic;
+    bool                         deferred_dynamic;
+    litenpu_bo_chunk_t          *bo_chunks;
 
     int32_t                      static_dev_slot;
     int32_t                      static_bo_pool_slot;
@@ -218,7 +264,9 @@ struct litenpu_device {
     uint32_t                     deferred_desc_cap;
     uint32_t                     deferred_desc_head;
     uint32_t                     deferred_desc_used;
-    litenpu_deferred_job_t       deferred_queue[LITENPU_DEFERRED_QUEUE_CAP];
+    litenpu_deferred_job_t      *deferred_queue;
+    uint32_t                     deferred_queue_cap;
+    litenpu_deferred_job_t       static_deferred_queue[LITENPU_DEFERRED_QUEUE_CAP];
     uint32_t                     deferred_job_count;
 
     litenpu_core_state_t         cores[LITENPU_MAX_CORES];
@@ -226,14 +274,22 @@ struct litenpu_device {
 
 static inline void litenpu_dev_lock(litenpu_device_t *dev)
 {
-    LITENPU_LOCK_ACQUIRE(&dev->lock);
-    litenpu_drv_spin_lock(&dev->spin);
+    if (dev->hooks.mutex_lock != NULL && dev->os_mtx != NULL) {
+        dev->hooks.mutex_lock(dev->hooks.user_ctx, dev->os_mtx);
+    } else {
+        LITENPU_LOCK_ACQUIRE(&dev->lock);
+        litenpu_drv_spin_lock(&dev->spin);
+    }
 }
 
 static inline void litenpu_dev_unlock(litenpu_device_t *dev)
 {
-    litenpu_drv_spin_unlock(&dev->spin);
-    LITENPU_LOCK_RELEASE(&dev->lock);
+    if (dev->hooks.mutex_unlock != NULL && dev->os_mtx != NULL) {
+        dev->hooks.mutex_unlock(dev->hooks.user_ctx, dev->os_mtx);
+    } else {
+        litenpu_drv_spin_unlock(&dev->spin);
+        LITENPU_LOCK_RELEASE(&dev->lock);
+    }
 }
 
 /* Cross-Unit Internal Driver / Scheduler Hooks ------------------------------------------------- */

@@ -151,8 +151,33 @@ typedef enum {
     LITENPU_OP_TRANSPOSE_2D      = 0x1F,
     LITENPU_OP_LAYERNORM         = 0x20,
     LITENPU_OP_RMSNORM           = 0x21,
-    LITENPU_OP_GATHER            = 0x22
+    LITENPU_OP_GATHER            = 0x22,
+    LITENPU_OP_GLOBAL_MAXPOOL2D  = 0x23,
+    LITENPU_OP_RESIZE_BILINEAR   = 0x24,
+    LITENPU_OP_DEPTH_TO_SPACE    = 0x25,
+    LITENPU_OP_GROUPNORM         = 0x26,
+    LITENPU_OP_REDUCE_OP         = 0x27,
+    LITENPU_OP_WHERE_SELECT      = 0x28,
+    LITENPU_OP_PRELU             = 0x29
 } litenpu_op_t;
+
+/* Deterministic operator sub-mode / attribute constants (`0x1D..0x29`) */
+#define LITENPU_REDUCE_MODE_MEAN          0u
+#define LITENPU_REDUCE_MODE_MAX           1u
+#define LITENPU_REDUCE_MODE_MIN           2u
+#define LITENPU_REDUCE_MODE_SUM           3u
+
+#define LITENPU_RESIZE_MODE_BILINEAR      1u
+#define LITENPU_RESIZE_COORD_HALF_PIXEL   0u
+#define LITENPU_RESIZE_COORD_ALIGN_CORNERS 2u
+#define LITENPU_RESIZE_COORD_ASYMMETRIC   4u
+
+#define LITENPU_PAD_MODE_CONSTANT         0u
+#define LITENPU_PAD_MODE_EDGE             1u
+#define LITENPU_PAD_MODE_REFLECT          2u
+
+#define LITENPU_D2S_FLAG_CRD              1u
+#define LITENPU_D2S_FLAG_S2D              2u
 
 /* Fused activation / clamp modes (matches litenpu.common.ActType) */
 typedef enum {
@@ -343,6 +368,25 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved[2];
 } litenpu_channel_epilogue_t;
 
+/* Multi-IO package trailer directions & 64-byte I/O binding descriptor */
+#define LITENPU_IO_DIR_INPUT       0u
+#define LITENPU_IO_DIR_OUTPUT      1u
+#define LITENPU_IO_DIR_STATE_INOUT 2u
+
+typedef struct __attribute__((packed)) {
+    uint8_t  direction;
+    uint8_t  dtype;
+    int8_t   zp;
+    uint8_t  ndim;
+    uint32_t arena_offset;
+    uint32_t byte_size;
+    uint32_t row_stride_bytes;
+    float    scale;
+    uint32_t shape[4];
+    char     name[24];
+    uint8_t  reserved[4];
+} litenpu_pkg_io_binding_t;
+
 /* 64-byte DDR job scheduler table header (matches litenpu.common.JobTableHeader; slots at offset 64) */
 typedef struct __attribute__((packed)) {
     uint32_t magic;               /*  0: 0x424A584C ("LXJB") */
@@ -387,6 +431,7 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(litenpu_pkg_header_t)       == 64, "litenpu_pkg_header_t must be 64 bytes");
 _Static_assert(sizeof(litenpu_layer_desc_t)       == 64, "litenpu_layer_desc_t must be 64 bytes");
 _Static_assert(sizeof(litenpu_channel_epilogue_t) == 12, "litenpu_channel_epilogue_t must be 12 bytes");
+_Static_assert(sizeof(litenpu_pkg_io_binding_t)   == 64, "litenpu_pkg_io_binding_t must be 64 bytes");
 _Static_assert(sizeof(litenpu_job_table_t)        == 64, "litenpu_job_table_t must be 64 bytes");
 _Static_assert(sizeof(litenpu_job_desc_t)         == 64, "litenpu_job_desc_t must be 64 bytes");
 #endif
