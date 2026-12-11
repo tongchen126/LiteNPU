@@ -38,7 +38,7 @@
 
 #define DEMO_CNN_H              8u
 #define DEMO_CNN_W              8u
-#define DEMO_CNN_MAX_C          64u
+#define DEMO_CNN_MAX_C          128u
 #define DEMO_CNN_POOL_H         4u
 #define DEMO_CNN_POOL_W         4u
 
@@ -48,18 +48,26 @@
 #define DEMO_VIT_KV_HEADS       (DEMO_VIT_HEADS / DEMO_VIT_KV_REPEAT)
 #define DEMO_VIT_SEQ            8u
 #define DEMO_VIT_ROWS           (DEMO_VIT_HEADS * DEMO_VIT_SEQ)
-#define DEMO_VIT_MAX_D          64u
+#define DEMO_VIT_MAX_D          128u
+
+#define DEMO_CNN_BUF_BYTES      (DEMO_CNN_H * DEMO_CNN_W * DEMO_CNN_MAX_C)
+#define DEMO_VIT_BUF_BYTES      (DEMO_VIT_ROWS * DEMO_VIT_MAX_D)
+#define DEMO_POST_BUF_BYTES     (DEMO_POST_M * DEMO_POST_N)
+#define DEMO_CPU_BUF_BYTES \
+    ((DEMO_CNN_BUF_BYTES >= DEMO_VIT_BUF_BYTES) ? \
+     ((DEMO_CNN_BUF_BYTES >= DEMO_POST_BUF_BYTES) ? DEMO_CNN_BUF_BYTES : DEMO_POST_BUF_BYTES) : \
+     ((DEMO_VIT_BUF_BYTES >= DEMO_POST_BUF_BYTES) ? DEMO_VIT_BUF_BYTES : DEMO_POST_BUF_BYTES))
 
 /* Static `.bss` storage so stack frames stay small on bare-metal RV32 targets. */
 static litenpu_hw_tile_desc_t g_demo_descs[DEMO_MAX_DESCS];
 static litenpu_graph_reloc_t  g_demo_relocs[DEMO_MAX_RELOCS];
 
-/* CPU golden scratch buffers (bounded by max supported tile/DMA alignment <= 64B). */
-static int8_t g_cpu_buf_a[DEMO_VIT_ROWS * DEMO_VIT_MAX_D];
-static int8_t g_cpu_buf_b[DEMO_VIT_ROWS * DEMO_VIT_MAX_D];
-static int8_t g_cpu_buf_c[DEMO_VIT_ROWS * DEMO_VIT_MAX_D];
-static int8_t g_cpu_buf_d[DEMO_CNN_H * DEMO_CNN_W * DEMO_CNN_MAX_C];
-static int8_t g_cpu_buf_e[DEMO_CNN_H * DEMO_CNN_W * DEMO_CNN_MAX_C];
+/* CPU golden scratch buffers sized to fit the largest CNN/ViT/POST workload activation. */
+static int8_t g_cpu_buf_a[DEMO_CPU_BUF_BYTES];
+static int8_t g_cpu_buf_b[DEMO_CPU_BUF_BYTES];
+static int8_t g_cpu_buf_c[DEMO_CPU_BUF_BYTES];
+static int8_t g_cpu_buf_d[DEMO_CPU_BUF_BYTES];
+static int8_t g_cpu_buf_e[DEMO_CPU_BUF_BYTES];
 
 static int8_t g_raw_w1[DEMO_CNN_MAX_C * 9u * DEMO_CNN_MAX_C];
 static int8_t g_raw_w2[DEMO_CNN_MAX_C * 9u];
@@ -669,6 +677,12 @@ static int demo_run_mlp_gemm_chain(
         goto cleanup;
     }
 
+    if (mid_bytes > (uint64_t)sizeof(g_cpu_buf_a) || out_bytes > (uint64_t)sizeof(g_cpu_buf_b)) {
+        rc = LITENPU_ERR_BOUNDS;
+        demo_log_rc(log_fn, log_ctx, "mlp_gemm_chain cpu buf bounds", rc);
+        goto cleanup;
+    }
+
     demo_zero_bytes(g_cpu_buf_a, (size_t)mid_bytes);
     demo_zero_bytes(g_cpu_buf_b, (size_t)out_bytes);
 
@@ -920,6 +934,12 @@ static int demo_run_multicore_parallel_dispatch(
             uint32_t job_diff = 0u;
             uint32_t job_mis = 0u;
 
+            if (out_bytes > (uint64_t)sizeof(g_cpu_buf_a)) {
+                rc = LITENPU_ERR_BOUNDS;
+                demo_log_rc(log_fn, log_ctx, "multicore cpu buf bounds", rc);
+                break;
+            }
+
             demo_zero_bytes(g_cpu_buf_a, (size_t)out_bytes);
             demo_init_cpu_op(&cpu_op, caps);
             cpu_op.op_type        = LITENPU_OP_GEMM;
@@ -1014,7 +1034,12 @@ static int demo_run_cnn_block(
     uint32_t c_align = demo_max_u32(demo_max_u32(caps->tile_k, caps->tile_n), caps->dma_bytes);
     uint32_t channels = demo_align_up_u32(16u, c_align);
     if (channels > DEMO_CNN_MAX_C) {
-        channels = DEMO_CNN_MAX_C;
+        demo_strbuf_t sb;
+        *hw_executed_out = false;
+        sb_init(&sb);
+        sb_puts(&sb, "[DEMO] workload=cnn_resnet_mobilenet_block status=SKIPPED (alignment exceeds static scratch)");
+        demo_emit_log(log_fn, log_ctx, &sb);
+        return LITENPU_OK;
     }
 
     uint64_t act_bytes  = LITENPU_PAD64((uint64_t)DEMO_CNN_H * DEMO_CNN_W * channels);
@@ -1171,6 +1196,16 @@ static int demo_run_cnn_block(
     }
 
     /* Compute CPU golden reference chain across all 5 stages. */
+    if (act_bytes > (uint64_t)sizeof(g_cpu_buf_d) ||
+        act_bytes > (uint64_t)sizeof(g_cpu_buf_e) ||
+        act_bytes > (uint64_t)sizeof(g_cpu_buf_a) ||
+        act_bytes > (uint64_t)sizeof(g_cpu_buf_b) ||
+        pool_bytes > (uint64_t)sizeof(g_cpu_buf_c)) {
+        rc = LITENPU_ERR_BOUNDS;
+        demo_log_rc(log_fn, log_ctx, "cnn_block cpu buf bounds", rc);
+        goto cleanup;
+    }
+
     demo_zero_bytes(g_cpu_buf_d, (size_t)act_bytes);
     demo_zero_bytes(g_cpu_buf_e, (size_t)act_bytes);
     demo_zero_bytes(g_cpu_buf_a, (size_t)act_bytes);
@@ -1592,8 +1627,13 @@ static int demo_run_vit_attention_block(
     uint32_t align_d = demo_max_u32(demo_max_u32(caps->tile_k, caps->tile_n), caps->dma_bytes);
     uint32_t head_dim = demo_align_up_u32(16u, align_d);
     uint32_t scores_stride = demo_align_up_u32(DEMO_VIT_SEQ, demo_max_u32(caps->tile_n, caps->dma_bytes));
-    if (head_dim > DEMO_VIT_MAX_D) {
-        head_dim = DEMO_VIT_MAX_D;
+    if (head_dim > DEMO_VIT_MAX_D || scores_stride > DEMO_VIT_MAX_D) {
+        demo_strbuf_t sb;
+        *hw_executed_out = false;
+        sb_init(&sb);
+        sb_puts(&sb, "[DEMO] workload=vit_attention_block status=SKIPPED (alignment exceeds static scratch)");
+        demo_emit_log(log_fn, log_ctx, &sb);
+        return LITENPU_OK;
     }
 
     uint64_t emb_bytes    = LITENPU_PAD64((uint64_t)DEMO_VIT_VOCAB * head_dim);
@@ -1729,6 +1769,16 @@ static int demo_run_vit_attention_block(
     (void)litenpu_quantize_multiplier_f32(0.01f, &epi_rec[0].mult, &epi_rec[0].rshift);
 
     /* Compute CPU golden reference chain across all 5 stages. */
+    if (q_bytes > (uint64_t)sizeof(g_cpu_buf_a) ||
+        q_bytes > (uint64_t)sizeof(g_cpu_buf_b) ||
+        scores_bytes > (uint64_t)sizeof(g_cpu_buf_c) ||
+        scores_bytes > (uint64_t)sizeof(g_cpu_buf_a) ||
+        out_bytes > (uint64_t)sizeof(g_cpu_buf_b)) {
+        rc = LITENPU_ERR_BOUNDS;
+        demo_log_rc(log_fn, log_ctx, "vit_block cpu buf bounds", rc);
+        goto cleanup;
+    }
+
     demo_zero_bytes(g_cpu_buf_a, (size_t)q_bytes);
     demo_zero_bytes(g_cpu_buf_b, (size_t)q_bytes);
     demo_zero_bytes(g_cpu_buf_c, (size_t)scores_bytes);
@@ -2093,9 +2143,21 @@ static int demo_run_post_gemm_bench(
     uint32_t in_stride = demo_align_up_u32(k, align_k);
     uint32_t out_stride = demo_align_up_u32(n, align_n);
 
-    if ((uint64_t)m * (uint64_t)out_stride > (uint64_t)sizeof(g_cpu_buf_d)) {
-        n = 64u;
-        out_stride = demo_align_up_u32(n, align_n);
+    if (LITENPU_PAD64((uint64_t)m * (uint64_t)out_stride) > (uint64_t)sizeof(g_cpu_buf_d)) {
+        if (align_n <= 64u) {
+            n = 64u;
+            out_stride = demo_align_up_u32(n, align_n);
+        }
+        while (m > 1u && LITENPU_PAD64((uint64_t)m * (uint64_t)out_stride) > (uint64_t)sizeof(g_cpu_buf_d)) {
+            m /= 2u;
+        }
+        if (LITENPU_PAD64((uint64_t)m * (uint64_t)out_stride) > (uint64_t)sizeof(g_cpu_buf_d)) {
+            demo_strbuf_t sb;
+            sb_init(&sb);
+            sb_puts(&sb, "[DEMO] workload=post_gemm_gops_bench status=SKIPPED (stride exceeds static scratch)");
+            demo_emit_log(log_fn, log_ctx, &sb);
+            return LITENPU_OK;
+        }
     }
 
     {
@@ -2156,6 +2218,12 @@ static int demo_run_post_gemm_bench(
         demo_zero_bytes(litenpu_bo_host_ptr(bo_out), (size_t)out_bytes);
         demo_zero_bytes(litenpu_bo_host_ptr(bo_w), (size_t)w_bytes);
         demo_zero_bytes(litenpu_bo_host_ptr(bo_e), (size_t)e_bytes);
+
+        if ((uint64_t)n * (uint64_t)k > (uint64_t)sizeof(g_raw_w1)) {
+            rc = LITENPU_ERR_BOUNDS;
+            demo_log_rc(log_fn, log_ctx, "post_gemm_bench raw_w bounds", rc);
+            goto bench_cleanup;
+        }
 
         demo_fill_i8_matrix((int8_t *)litenpu_bo_host_ptr(bo_in), m, k, in_stride, 32, &rng);
         demo_fill_i8_matrix(g_raw_w1, n, k, k, 32, &rng);
@@ -2241,6 +2309,12 @@ static int demo_run_post_gemm_bench(
         }
         if (rc != LITENPU_OK) {
             demo_log_rc(log_fn, log_ctx, "post_gemm_bench exec failed", rc);
+            goto bench_cleanup;
+        }
+
+        if (out_bytes > (uint64_t)sizeof(g_cpu_buf_d)) {
+            rc = LITENPU_ERR_BOUNDS;
+            demo_log_rc(log_fn, log_ctx, "post_gemm_bench cpu buf bounds", rc);
             goto bench_cleanup;
         }
 
@@ -2450,6 +2524,12 @@ static int demo_run_post_w4a8_gemm(
     }
     if (rc != LITENPU_OK) {
         demo_log_rc(log_fn, log_ctx, "post_w4a8_gemm exec failed", rc);
+        goto w4_cleanup;
+    }
+
+    if (out_bytes > (uint64_t)sizeof(g_cpu_buf_a)) {
+        rc = LITENPU_ERR_BOUNDS;
+        demo_log_rc(log_fn, log_ctx, "post_w4a8_gemm cpu buf bounds", rc);
         goto w4_cleanup;
     }
 

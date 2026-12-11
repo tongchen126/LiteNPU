@@ -378,16 +378,20 @@ static void sched_log_layers_prof(const litenpu_scheduler_t *sched)
             uint32_t n_log = (uint32_t)ly->out_c;
             uint32_t k_log = (uint32_t)ly->in_c;
             if (ly->op_type == (uint8_t)LITENPU_OP_CONV2D) {
-                uint32_t kh = (uint32_t)((ly->kernel_packed >> 12) & 0x0Fu);
-                uint32_t kw = (uint32_t)((ly->kernel_packed >> 8)  & 0x0Fu);
+                uint32_t kh = (uint32_t)((ly->kernel_packed >> 12) & 0x0Fu) |
+                              ((((uint32_t)ly->reserved1 >> 7) & 1u) << 4);
+                uint32_t kw = (uint32_t)((ly->kernel_packed >> 8)  & 0x0Fu) |
+                              ((((uint32_t)ly->reserved1 >> 6) & 1u) << 4);
                 uint32_t gr = (uint32_t)ly->reserved3 | ((uint32_t)ly->reserved4 << 8);
                 if (gr == 0u) {
                     gr = 1u;
                 }
                 k_log = kh * kw * ((uint32_t)ly->in_c / gr);
             } else if (ly->op_type == (uint8_t)LITENPU_OP_DEPTHWISE_CONV2D) {
-                uint32_t kh = (uint32_t)((ly->kernel_packed >> 12) & 0x0Fu);
-                uint32_t kw = (uint32_t)((ly->kernel_packed >> 8)  & 0x0Fu);
+                uint32_t kh = (uint32_t)((ly->kernel_packed >> 12) & 0x0Fu) |
+                              ((((uint32_t)ly->reserved1 >> 7) & 1u) << 4);
+                uint32_t kw = (uint32_t)((ly->kernel_packed >> 8)  & 0x0Fu) |
+                              ((((uint32_t)ly->reserved1 >> 6) & 1u) << 4);
                 k_log = kh * kw;
             }
             uint64_t log_macs = (uint64_t)m_log * (uint64_t)n_log * (uint64_t)k_log;

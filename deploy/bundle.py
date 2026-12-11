@@ -16,6 +16,7 @@
 #
 
 import argparse
+import dataclasses
 import importlib.util
 import json
 import os
@@ -120,9 +121,11 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
             f"Model '{name}' tile config ({hdr.tile_m}, {hdr.tile_n}, {hdr.tile_k}) "
             f"does not match target HardwareConfig ({hw_cfg.tile_m}, {hw_cfg.tile_n}, {hw_cfg.tile_k})."
         )
-    if hdr.reserved_u8 > 0 and hdr.reserved_u8 != hw_cfg.simd_k:
+    if hdr.required_onchip_bytes > hw_cfg.onchip_arena_bytes:
         raise ValueError(
-            f"Model '{name}' simd_k={hdr.reserved_u8} does not match target simd_k={hw_cfg.simd_k}."
+            f"Model '{name}' requires on-chip arena {hdr.required_onchip_bytes}B "
+            f"({hdr.required_onchip_kb} KiB), which exceeds target HardwareConfig "
+            f"onchip_arena_bytes={hw_cfg.onchip_arena_bytes}B ({hw_cfg.onchip_arena_kb} KiB)."
         )
     req_feats = hdr.flags & 0xFFFF
     if (req_feats & ~hw_cfg.feature_mask) != 0:
@@ -142,7 +145,8 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
         "tile_m":                hdr.tile_m,
         "tile_n":                hdr.tile_n,
         "tile_k":                hdr.tile_k,
-        "simd_k":                hdr.reserved_u8 or hw_cfg.simd_k,
+        "simd_k":                hw_cfg.simd_k,
+        "num_io_bindings":       int(hdr.reserved_u8) & 0xFF,
         "lanes_n":               hw_cfg.lanes_n,
         "features":              hw_cfg.features_expr,
         "feature_mask":          hw_cfg.feature_mask,
@@ -511,21 +515,31 @@ def create_deployment_bundle(
         "payload_base":        payload_addr,
         "payload_bytes":       len(payload_blob),
         "hw_config": {
-            "abi_version":        resolved_cfg.abi_version,
-            "tile_m":             resolved_cfg.tile_m,
-            "tile_n":             resolved_cfg.tile_n,
-            "tile_k":             resolved_cfg.tile_k,
-            "simd_k":             resolved_cfg.simd_k,
-            "lanes_n":            resolved_cfg.lanes_n,
-            "dma_bus_width":      resolved_cfg.dma_bus_width,
-            "num_engines":        resolved_cfg.num_engines,
-            "features":           resolved_cfg.features_expr,
-            "feature_mask":       resolved_cfg.feature_mask,
-            "dtype_mask":         resolved_cfg.dtype_mask,
-            "sp_linebuf_bytes":   resolved_cfg.sp_linebuf_bytes,
-            "pw_chunk_bytes":     resolved_cfg.pw_chunk_bytes,
-            "onchip_arena_bytes": resolved_cfg.onchip_arena_bytes,
-            "onchip_arena_kb":    resolved_cfg.onchip_arena_kb,
+            "abi_version":            resolved_cfg.abi_version,
+            "tile_m":                 resolved_cfg.tile_m,
+            "tile_n":                 resolved_cfg.tile_n,
+            "tile_k":                 resolved_cfg.tile_k,
+            "simd_k":                 resolved_cfg.simd_k,
+            "lanes_n":                resolved_cfg.lanes_n,
+            "dma_bus_width":          resolved_cfg.dma_bus_width,
+            "num_engines":            resolved_cfg.num_engines,
+            "features":               resolved_cfg.features_expr,
+            "feature_mask":           resolved_cfg.feature_mask,
+            "dtype_mask":             resolved_cfg.dtype_mask,
+            "sp_linebuf_bytes":       resolved_cfg.sp_linebuf_bytes,
+            "pw_chunk_bytes":         resolved_cfg.pw_chunk_bytes,
+            "onchip_arena_bytes":     resolved_cfg.onchip_arena_bytes,
+            "onchip_arena_kb":        resolved_cfg.onchip_arena_kb,
+            "phys_addr_width":        resolved_cfg.phys_addr_width,
+            "mem_is_device_local":    resolved_cfg.mem_is_device_local,
+            "vram_bytes":             resolved_cfg.vram_bytes,
+            "dma_phys_offset":        resolved_cfg.dma_phys_offset,
+            "cmdq_fifo_depth":        resolved_cfg.cmdq_fifo_depth,
+            "max_ring_order":         resolved_cfg.max_ring_order,
+            "w4_dsp_lanes":           resolved_cfg.w4_dsp_lanes,
+            "small_ram_style":        resolved_cfg.small_ram_style,
+            "norm_max_row_bytes":     resolved_cfg.norm_max_row_bytes,
+            "resize_max_pixel_bytes": resolved_cfg.resize_max_pixel_bytes,
         },
         "defaults": {
             "port":  port,
@@ -683,17 +697,29 @@ def main(argv: list[str] | None = None) -> int:
     hw_override = None
     if any(v is not None for v in (args.features, args.tile_m, args.tile_n, args.tile_k, args.simd_k, args.lanes_n, args.dma_bus_width)):
         base_cfg = load_hw_config_from_dir(args.hw_dir) if args.hw_dir else HardwareConfig()
-        hw_override = HardwareConfig(
-            abi_version   = base_cfg.abi_version,
-            tile_m        = args.tile_m        if args.tile_m        is not None else base_cfg.tile_m,
-            tile_n        = args.tile_n        if args.tile_n        is not None else base_cfg.tile_n,
-            tile_k        = args.tile_k        if args.tile_k        is not None else base_cfg.tile_k,
-            simd_k        = args.simd_k        if args.simd_k        is not None else base_cfg.simd_k,
-            lanes_n       = args.lanes_n       if args.lanes_n       is not None else base_cfg.lanes_n,
-            dma_bus_width = args.dma_bus_width if args.dma_bus_width is not None else base_cfg.dma_bus_width,
-            num_engines   = base_cfg.num_engines,
-            features      = args.features      if args.features      is not None else base_cfg.features,
-        )
+        replace_kw = {}
+        if args.tile_m is not None:
+            replace_kw["tile_m"] = args.tile_m
+        if args.tile_n is not None:
+            replace_kw["tile_n"] = args.tile_n
+        if args.tile_k is not None:
+            replace_kw["tile_k"] = args.tile_k
+        if args.simd_k is not None:
+            replace_kw["simd_k"] = args.simd_k
+        if args.lanes_n is not None:
+            replace_kw["lanes_n"] = args.lanes_n
+        if args.dma_bus_width is not None:
+            replace_kw["dma_bus_width"] = args.dma_bus_width
+        if args.features is not None:
+            replace_kw["features"] = args.features
+            replace_kw["supported_dtypes"] = None
+        hw_override = dataclasses.replace(base_cfg, **replace_kw)
+        if args.hw_dir and args.features is not None and (hw_override.feature_mask & ~base_cfg.feature_mask) != 0:
+            raise ValueError(
+                f"Requested --features {hw_override.features_expr!r} (0x{hw_override.feature_mask:04x}) "
+                f"is not supported by --hw-dir {args.hw_dir} "
+                f"({base_cfg.features_expr!r}, 0x{base_cfg.feature_mask:04x})."
+            )
 
     create_deployment_bundle(
         output_dir     = args.output_dir,

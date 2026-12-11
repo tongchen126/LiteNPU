@@ -14,6 +14,7 @@
 #
 
 import argparse
+import dataclasses
 import importlib.util
 import json
 import os
@@ -515,17 +516,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[1/4] Loaded existing deployment bundle: {bundle_dir}")
     else:
         base_cfg = load_hw_config_from_dir(args.hw_dir)
-        hw_cfg   = HardwareConfig(
-            abi_version   = base_cfg.abi_version,
-            tile_m        = args.tile_m        if args.tile_m        is not None else base_cfg.tile_m,
-            tile_n        = args.tile_n        if args.tile_n        is not None else base_cfg.tile_n,
-            tile_k        = args.tile_k        if args.tile_k        is not None else base_cfg.tile_k,
-            simd_k        = args.simd_k        if args.simd_k        is not None else base_cfg.simd_k,
-            lanes_n       = args.lanes_n       if args.lanes_n       is not None else base_cfg.lanes_n,
-            dma_bus_width = args.dma_bus_width if args.dma_bus_width is not None else base_cfg.dma_bus_width,
-            num_engines   = base_cfg.num_engines,
-            features      = args.features      if args.features      is not None else base_cfg.features,
-        )
+        replace_kw = {}
+        if args.tile_m is not None:
+            replace_kw["tile_m"] = args.tile_m
+        if args.tile_n is not None:
+            replace_kw["tile_n"] = args.tile_n
+        if args.tile_k is not None:
+            replace_kw["tile_k"] = args.tile_k
+        if args.simd_k is not None:
+            replace_kw["simd_k"] = args.simd_k
+        if args.lanes_n is not None:
+            replace_kw["lanes_n"] = args.lanes_n
+        if args.dma_bus_width is not None:
+            replace_kw["dma_bus_width"] = args.dma_bus_width
+        if args.features is not None:
+            replace_kw["features"] = args.features
+            replace_kw["supported_dtypes"] = None
+        hw_cfg = dataclasses.replace(base_cfg, **replace_kw)
         bundle_dir = (args.work_dir / "bundle").resolve()
         print(f"[1/4] Building MNIST MLP + CNN deployment bundle into {bundle_dir}...")
         manifest = build_mnist_benchmark_bundle(

@@ -1655,6 +1655,10 @@ def lower_graph_ir(
                 w_sub |= 2
                 epi_parts.append(layer.where_y_lut)
             epi_pkg_off = blobs.append_epilogue(b"".join(epi_parts)) if epi_parts else 0
+            if int(x_stride) > 0xFFFF:
+                raise ValueError(
+                    f"WHERE_SELECT layer '{layer.name}' x_stride={x_stride} exceeds 16-bit kernel_packed limit (65535)."
+                )
             desc = _build_layer_desc(
                 layer,
                 op_type          = OpType.WHERE_SELECT,

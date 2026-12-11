@@ -131,7 +131,7 @@ def assemble_custom_pkg(
         tile_m          = hw_cfg.tile_m,
         tile_n          = hw_cfg.tile_n,
         tile_k          = hw_cfg.tile_k,
-        reserved_u8     = hw_cfg.simd_k,
+        reserved_u8     = 0,
         input_dtype     = int(input_dtype),
         output_dtype    = int(output_dtype),
         input_zp        = input_zp,

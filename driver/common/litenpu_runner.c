@@ -2555,6 +2555,851 @@ static bool runner_compute_direct_out_eligible(const litenpu_runner_t *r, uint32
     return false;
 }
 
+static inline bool runner_check_pkg_span(uint32_t off, uint64_t span, uint32_t total_bytes)
+{
+    if ((uint64_t)off > (uint64_t)total_bytes) {
+        return false;
+    }
+    return span <= ((uint64_t)total_bytes - (uint64_t)off);
+}
+
+static inline bool runner_check_epi_with_optional_lut(
+    const litenpu_pkg_header_t *hdr,
+    const litenpu_layer_desc_t *layer,
+    uint64_t                    epi_rec_bytes)
+{
+    uint64_t req = ((layer->flags & LITENPU_LAYER_FLAG_FUSED_LUT) != 0u)
+        ? (runner_align_up64(epi_rec_bytes) + (uint64_t)LITENPU_LUT_BYTES)
+        : epi_rec_bytes;
+    return runner_check_pkg_span(layer->epilogue_pkg_off, req, hdr->epilogue_bytes);
+}
+
+static inline int runner_check_arena_region_bounds(
+    uint64_t arena_bytes,
+    uint64_t onchip_limit_bytes,
+    uint32_t arena_off,
+    uint64_t req_bytes,
+    bool     is_onchip,
+    bool     allow_onchip)
+{
+    uint64_t off = (uint64_t)arena_off;
+
+    if (is_onchip) {
+        if (!allow_onchip ||
+            onchip_limit_bytes == 0ULL ||
+            off > onchip_limit_bytes ||
+            req_bytes > (onchip_limit_bytes - off)) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        return LITENPU_OK;
+    }
+    if (off > arena_bytes || req_bytes > (arena_bytes - off)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    return LITENPU_OK;
+}
+
+static int runner_validate_layer_bounds(
+    const litenpu_pkg_header_t *hdr,
+    const litenpu_core_caps_t  *caps,
+    uint64_t                    req_oc_b,
+    bool                        can_hw,
+    const litenpu_layer_desc_t *layer)
+{
+    litenpu_core_caps_t eff_caps;
+    uint64_t            arena_bytes;
+    uint64_t            oc_limit;
+    uint32_t            tm;
+    uint32_t            tn;
+    uint32_t            tk;
+    uint32_t            dma_bytes;
+    bool                in_oc;
+    bool                in2_oc;
+    bool                out_oc;
+    bool                is_hw;
+    bool                is_alias;
+    bool                in_allow_onchip;
+    bool                out_allow_onchip;
+    uint64_t            in_rows;
+    uint64_t            out_rows;
+    uint64_t            s1_str;
+    uint64_t            dst_str;
+    uint64_t            in_span;
+    uint64_t            out_span;
+
+    if (layer->op_type == (uint8_t)LITENPU_OP_NOP) {
+        return LITENPU_OK;
+    }
+
+    eff_caps = *caps;
+    if (!can_hw) {
+        eff_caps.tile_m = (uint8_t)hdr->tile_m;
+        eff_caps.tile_n = (uint8_t)hdr->tile_n;
+        eff_caps.tile_k = (uint8_t)hdr->tile_k;
+    }
+    tm        = (eff_caps.tile_m > 0u)    ? (uint32_t)eff_caps.tile_m    : 16u;
+    tn        = (eff_caps.tile_n > 0u)    ? (uint32_t)eff_caps.tile_n    : 16u;
+    tk        = (eff_caps.tile_k > 0u)    ? (uint32_t)eff_caps.tile_k    : 16u;
+    dma_bytes = (eff_caps.dma_bytes > 0u) ? (uint32_t)eff_caps.dma_bytes : 16u;
+
+    arena_bytes = (uint64_t)hdr->arena_bytes;
+    oc_limit    = (req_oc_b > 0ULL) ? req_oc_b : caps->onchip_bytes;
+
+    in_oc            = runner_layer_in_onchip(layer);
+    in2_oc           = runner_layer_in2_onchip(layer);
+    out_oc           = runner_layer_out_onchip(layer);
+    is_hw            = ((layer->flags & LITENPU_LAYER_FLAG_HW_ACCEL) != 0u);
+    is_alias         = (layer->op_type == (uint8_t)LITENPU_OP_FLATTEN_RESHAPE &&
+                        (layer->flags & LITENPU_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
+                        in_oc == out_oc &&
+                        layer->in_arena_off == layer->out_arena_off);
+    in_allow_onchip  = is_alias || (is_hw &&
+                                    !((layer->op_type == (uint8_t)LITENPU_OP_GEMM ||
+                                       layer->op_type == (uint8_t)LITENPU_OP_CONV2D) &&
+                                      (layer->flags & LITENPU_LAYER_FLAG_IM2COL_NEEDED) != 0u));
+    out_allow_onchip = is_alias || is_hw;
+
+    in_rows  = (uint64_t)layer->in_h * (uint64_t)layer->in_w;
+    out_rows = (uint64_t)layer->out_h * (uint64_t)layer->out_w;
+    if (layer->op_type == (uint8_t)LITENPU_OP_TRANSPOSE_2D) {
+        uint32_t tb = 0u, tir = 0u, tor = 0u;
+        int trc = runner_transpose_dims(layer, &tb, &tir, &tor);
+        if (trc != LITENPU_OK) {
+            return trc;
+        }
+        in_rows  = (uint64_t)tb * (uint64_t)tir;
+        out_rows = (uint64_t)tb * (uint64_t)tor;
+    } else if (layer->op_type == (uint8_t)LITENPU_OP_BATCHED_MATMUL) {
+        uint32_t tb = 1u, tm_b = 0u;
+        runner_bmm_dims(layer, &tb, &tm_b);
+        in_rows  = (uint64_t)tb * (uint64_t)tm_b;
+        out_rows = in_rows;
+    } else if (layer->op_type == (uint8_t)LITENPU_OP_LAYERNORM ||
+               layer->op_type == (uint8_t)LITENPU_OP_RMSNORM ||
+               layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX) {
+        in_rows  = (uint64_t)runner_norm_total_rows(layer);
+        out_rows = in_rows;
+    }
+
+    s1_str  = (uint64_t)runner_src1_stride(&eff_caps, layer);
+    dst_str = (uint64_t)runner_dst_stride(&eff_caps, layer);
+
+    if ((layer->flags & LITENPU_LAYER_FLAG_TILE_BLOCKED_IN) != 0u) {
+        if (in_rows > 0xFFFFFFFFULL) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        in_span = (uint64_t)runner_align_up_u32((uint32_t)in_rows, tm) *
+                  (uint64_t)runner_align_up_u32(layer->in_c, tk);
+    } else {
+        in_span = (in_rows > 0ULL) ? ((in_rows - 1ULL) * s1_str + (uint64_t)layer->in_c) : 0ULL;
+    }
+
+    if ((layer->flags & LITENPU_LAYER_FLAG_TILE_BLOCKED_OUT) != 0u) {
+        if (out_rows > 0xFFFFFFFFULL) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        out_span = (uint64_t)runner_align_up_u32((uint32_t)out_rows, tm) *
+                   (uint64_t)runner_align_up_u32(layer->out_c, tn);
+    } else {
+        out_span = (out_rows > 0ULL) ? ((out_rows - 1ULL) * dst_str + (uint64_t)layer->out_c) : 0ULL;
+    }
+
+    if (layer->op_type == (uint8_t)LITENPU_OP_GATHER) {
+        if ((layer->reserved0 & LITENPU_GATHER_R0_WEIGHT_TABLE) != 0u) {
+            in_span = out_rows * 4ULL;
+        } else {
+            uint64_t v_rows = (layer->pads_packed > 0u) ? (uint64_t)layer->pads_packed : in_rows;
+            in_span = (v_rows > 0ULL) ? ((v_rows - 1ULL) * s1_str + (uint64_t)layer->out_c) : 0ULL;
+        }
+    } else if (layer->op_type == (uint8_t)LITENPU_OP_FLATTEN_RESHAPE &&
+               layer->in_dtype == (uint8_t)LITENPU_DTYPE_INT32) {
+        in_span  = in_rows  * (uint64_t)layer->in_c  * 4ULL;
+        out_span = out_rows * (uint64_t)layer->out_c * 4ULL;
+    } else if (layer->op_type == (uint8_t)LITENPU_OP_ARGMAX &&
+               runner_out_dtype(layer) == (uint8_t)LITENPU_DTYPE_INT32) {
+        out_span = out_rows * 4ULL;
+    } else if (layer->op_type == (uint8_t)LITENPU_OP_WHERE_SELECT) {
+        uint16_t bmask      = runner_aux_u16(layer);
+        uint32_t cond_bcast = (uint32_t)(bmask & 0x3u);
+        uint32_t c_h        = (cond_bcast == 1u || cond_bcast == 3u) ? 1u : ((layer->out_h > 0u) ? (uint32_t)layer->out_h : 1u);
+        uint32_t c_w        = (cond_bcast == 1u || cond_bcast == 3u) ? 1u : ((layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u);
+        uint32_t c_c        = (cond_bcast == 2u || cond_bcast == 3u) ? 1u : (uint32_t)layer->out_c;
+        uint64_t c_rows     = (uint64_t)c_h * (uint64_t)c_w;
+        uint64_t c_eb       = ((layer->reserved0 & 4u) != 0u) ? 4ULL : 1ULL;
+        uint64_t c_prod     = (uint64_t)c_c * c_eb;
+        uint64_t c_str      = (s1_str > c_prod) ? s1_str : c_prod;
+        in_span = (c_rows > 0ULL) ? ((c_rows - 1ULL) * c_str + c_prod) : 0ULL;
+    }
+
+    if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off,  in_span,  in_oc,  in_allow_onchip)  != LITENPU_OK ||
+        runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->out_arena_off, out_span, out_oc, out_allow_onchip) != LITENPU_OK) {
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    if (layer->op_type == (uint8_t)LITENPU_OP_WHERE_SELECT) {
+        uint16_t bmask   = runner_aux_u16(layer);
+        uint32_t x_bcast = (uint32_t)((bmask >> 2) & 0x3u);
+        uint32_t y_bcast = (uint32_t)((bmask >> 4) & 0x3u);
+        if ((layer->reserved0 & 1u) == 0u) {
+            uint32_t x_h    = (x_bcast == 1u || x_bcast == 3u) ? 1u : ((layer->out_h > 0u) ? (uint32_t)layer->out_h : 1u);
+            uint32_t x_w    = (x_bcast == 1u || x_bcast == 3u) ? 1u : ((layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u);
+            uint32_t x_c    = (x_bcast == 2u || x_bcast == 3u) ? 1u : (uint32_t)layer->out_c;
+            uint64_t x_rows = (uint64_t)x_h * (uint64_t)x_w;
+            uint64_t x_str  = (layer->kernel_packed > 0u) ? (uint64_t)layer->kernel_packed : (uint64_t)x_c;
+            uint64_t x_span = (x_rows > 0ULL) ? ((x_rows - 1ULL) * x_str + (uint64_t)x_c) : 0ULL;
+            if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in2_arena_off, x_span, in2_oc, is_hw) != LITENPU_OK) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        }
+        if ((layer->reserved0 & 2u) == 0u) {
+            uint32_t y_h    = (y_bcast == 1u || y_bcast == 3u) ? 1u : ((layer->out_h > 0u) ? (uint32_t)layer->out_h : 1u);
+            uint32_t y_w    = (y_bcast == 1u || y_bcast == 3u) ? 1u : ((layer->out_w > 0u) ? (uint32_t)layer->out_w : 1u);
+            uint32_t y_c    = (y_bcast == 2u || y_bcast == 3u) ? 1u : (uint32_t)layer->out_c;
+            uint64_t y_rows = (uint64_t)y_h * (uint64_t)y_w;
+            uint64_t y_str  = (layer->weight_pkg_off > 0u) ? (uint64_t)layer->weight_pkg_off : (uint64_t)y_c;
+            uint64_t y_span = (y_rows > 0ULL) ? ((y_rows - 1ULL) * y_str + (uint64_t)y_c) : 0ULL;
+            if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->pads_packed, y_span, false, is_hw) != LITENPU_OK) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        }
+    }
+
+    if (layer->op_type == (uint8_t)LITENPU_OP_GATHER &&
+        (layer->reserved0 & (LITENPU_GATHER_R0_WEIGHT_TABLE | LITENPU_GATHER_R0_CONST_INDICES)) == 0u) {
+        if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in2_arena_off, out_rows * 4ULL, in2_oc, is_hw) != LITENPU_OK) {
+            return LITENPU_ERR_BOUNDS;
+        }
+    }
+
+    if (layer->op_type == (uint8_t)LITENPU_OP_ELEMWISE_ADD ||
+        layer->op_type == (uint8_t)LITENPU_OP_ELEMWISE_MUL) {
+        uint64_t s2_str   = (uint64_t)runner_src2_stride(&eff_caps, layer);
+        uint64_t in2_rows = ((layer->flags & LITENPU_LAYER_FLAG_BROADCAST_IN2) != 0u) ? 1ULL : in_rows;
+        uint64_t in2_span = (in2_rows > 0ULL) ? ((in2_rows - 1ULL) * s2_str + (uint64_t)layer->in_c) : 0ULL;
+        if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in2_arena_off, in2_span, in2_oc, is_hw) != LITENPU_OK) {
+            return LITENPU_ERR_BOUNDS;
+        }
+    } else if (layer->op_type == (uint8_t)LITENPU_OP_BATCHED_MATMUL) {
+        uint32_t batch = 1u, m_per_b = 0u;
+        uint32_t kv_rep;
+        uint64_t s2_str;
+        uint64_t b_cols;
+        uint64_t b_rows_pb;
+        uint64_t b_batches;
+        uint64_t in2_rows;
+        uint64_t in2_span;
+
+        runner_bmm_dims(layer, &batch, &m_per_b);
+        if (layer->in_c == 0u || layer->out_c == 0u || m_per_b == 0u) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        kv_rep = (layer->kernel_packed > 1u) ? (uint32_t)layer->kernel_packed : 1u;
+        if ((batch % kv_rep) != 0u) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        s2_str    = (uint64_t)runner_src2_stride(&eff_caps, layer);
+        b_cols    = ((layer->flags & LITENPU_LAYER_FLAG_TRANSPOSE_B) != 0u) ? (uint64_t)layer->in_c : (uint64_t)layer->out_c;
+        b_rows_pb = ((layer->flags & LITENPU_LAYER_FLAG_TRANSPOSE_B) != 0u) ? (uint64_t)layer->out_c : (uint64_t)layer->in_c;
+        b_batches = ((layer->flags & LITENPU_LAYER_FLAG_BROADCAST_IN2) != 0u) ? 1ULL : (uint64_t)(batch / kv_rep);
+        in2_rows  = b_batches * b_rows_pb;
+        in2_span  = (in2_rows > 0ULL) ? ((in2_rows - 1ULL) * s2_str + b_cols) : 0ULL;
+        if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in2_arena_off, in2_span, in2_oc, is_hw) != LITENPU_OK) {
+            return LITENPU_ERR_BOUNDS;
+        }
+    }
+
+    if (can_hw) {
+        if (layer->op_type == (uint8_t)LITENPU_OP_GEMM ||
+            layer->op_type == (uint8_t)LITENPU_OP_CONV2D) {
+            uint64_t hw_out_str;
+            uint64_t hw_out_bytes;
+            uint64_t w_req;
+            uint64_t epi_records_bytes;
+
+            if (layer->m_padded == 0u || layer->n_padded == 0u || layer->k_padded == 0u ||
+                (layer->m_padded % tm) != 0u ||
+                (layer->n_padded % tn) != 0u ||
+                (layer->k_padded % tk) != 0u) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            hw_out_str   = ((layer->flags & LITENPU_LAYER_FLAG_PAD64_OUT) != 0u) ? dst_str : (uint64_t)layer->n_padded;
+            hw_out_bytes = ((layer->flags & LITENPU_LAYER_FLAG_TILE_BLOCKED_OUT) != 0u)
+                ? ((uint64_t)layer->m_padded * (uint64_t)layer->n_padded)
+                : (((uint64_t)layer->m_padded - 1ULL) * hw_out_str + (uint64_t)layer->n_padded);
+            if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->out_arena_off, hw_out_bytes, out_oc, true) != LITENPU_OK) {
+                return LITENPU_ERR_BOUNDS;
+            }
+
+            if ((layer->flags & LITENPU_LAYER_FLAG_SPATIAL_IM2COL) != 0u) {
+                if ((s1_str % (uint64_t)dma_bytes) != 0ULL || s1_str < (uint64_t)tk) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            } else if ((layer->flags & LITENPU_LAYER_FLAG_IM2COL_NEEDED) != 0u) {
+                uint64_t scratch_req = (uint64_t)layer->m_padded * (uint64_t)layer->k_padded;
+                if (in2_oc || runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in2_arena_off, scratch_req, false, false) != LITENPU_OK) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            } else if ((layer->flags & LITENPU_LAYER_FLAG_TILE_BLOCKED_IN) != 0u) {
+                uint64_t tb_in_req = (uint64_t)layer->m_padded * (uint64_t)layer->k_padded;
+                if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off, tb_in_req, in_oc, true) != LITENPU_OK) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            } else {
+                uint64_t m_eff         = (out_rows > 0ULL && out_rows <= (uint64_t)layer->m_padded) ? out_rows : (uint64_t)layer->m_padded;
+                uint64_t direct_in_req = (m_eff > 0ULL) ? ((m_eff - 1ULL) * s1_str + (uint64_t)layer->k_padded) : 0ULL;
+                if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off, direct_in_req, in_oc, true) != LITENPU_OK) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+
+            w_req = (uint64_t)((uint32_t)layer->n_padded / tn) *
+                    (uint64_t)runner_gemm_ntile_weight_bytes(&eff_caps, layer, layer->k_padded);
+            if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+
+            epi_records_bytes = ((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                ? ((uint64_t)layer->n_padded * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES;
+            if (!runner_check_epi_with_optional_lut(hdr, layer, epi_records_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_DEPTHWISE_CONV2D ||
+                   layer->op_type == (uint8_t)LITENPU_OP_MAXPOOL2D ||
+                   layer->op_type == (uint8_t)LITENPU_OP_AVGPOOL2D ||
+                   layer->op_type == (uint8_t)LITENPU_OP_GLOBAL_AVGPOOL2D ||
+                   layer->op_type == (uint8_t)LITENPU_OP_GLOBAL_MAXPOOL2D) {
+            uint64_t sp_out_str;
+            uint64_t hw_out_bytes;
+            uint8_t  r1_lo;
+            bool     bypass_epi;
+            uint64_t epi_records_bytes;
+
+            if (layer->m_padded == 0u || layer->n_padded == 0u ||
+                (layer->m_padded % tm) != 0u ||
+                (layer->n_padded % tn) != 0u ||
+                (((uint32_t)s1_str) % dma_bytes) != 0u ||
+                s1_str < (uint64_t)tn) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            sp_out_str   = ((layer->flags & LITENPU_LAYER_FLAG_PAD64_OUT) != 0u) ? dst_str : (uint64_t)layer->n_padded;
+            hw_out_bytes = ((uint64_t)layer->m_padded - 1ULL) * sp_out_str + (uint64_t)layer->n_padded;
+            if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->out_arena_off, hw_out_bytes, out_oc, true) != LITENPU_OK) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            if (layer->op_type == (uint8_t)LITENPU_OP_DEPTHWISE_CONV2D) {
+                uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+                uint64_t w_req;
+                runner_unpack_kernel_5b(layer, &kh, &kw, &sh, &sw);
+                w_req = (uint64_t)layer->n_padded * (uint64_t)kh * (uint64_t)kw;
+                if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+            r1_lo      = (uint8_t)(layer->reserved1 & 0x0Fu);
+            bypass_epi = ((layer->op_type == (uint8_t)LITENPU_OP_MAXPOOL2D ||
+                           layer->op_type == (uint8_t)LITENPU_OP_GLOBAL_MAXPOOL2D) &&
+                          r1_lo == 0u &&
+                          !(layer->reserved0 == 1u && r1_lo == 0u));
+            epi_records_bytes = bypass_epi
+                ? 0ULL
+                : (((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                   ? ((uint64_t)layer->n_padded * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                   : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES);
+            if ((epi_records_bytes > 0ULL || (layer->flags & LITENPU_LAYER_FLAG_FUSED_LUT) != 0u) &&
+                !runner_check_epi_with_optional_lut(hdr, layer, epi_records_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_ELEMWISE_ADD ||
+                   layer->op_type == (uint8_t)LITENPU_OP_ELEMWISE_MUL) {
+            uint64_t epi_req = (layer->op_type == (uint8_t)LITENPU_OP_ELEMWISE_ADD)
+                ? (2ULL * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES;
+            epi_req = (uint64_t)runner_align_up_u32((uint32_t)epi_req, dma_bytes);
+            if ((layer->flags & LITENPU_LAYER_FLAG_FUSED_LUT) != 0u) {
+                epi_req = 64ULL + (uint64_t)LITENPU_LUT_BYTES;
+            }
+            if (!runner_check_pkg_span(layer->epilogue_pkg_off, epi_req, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_LUT_ACT) {
+            if (!runner_check_pkg_span(layer->epilogue_pkg_off, (uint64_t)LITENPU_LUT_BYTES, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_CONCAT ||
+                   layer->op_type == (uint8_t)LITENPU_OP_SLICE ||
+                   layer->op_type == (uint8_t)LITENPU_OP_PAD ||
+                   layer->op_type == (uint8_t)LITENPU_OP_RESIZE_NEAREST ||
+                   layer->op_type == (uint8_t)LITENPU_OP_GATHER) {
+            if (layer->op_type == (uint8_t)LITENPU_OP_GATHER) {
+                uint64_t row_b      = (uint64_t)runner_align_up_u32(layer->out_c, dma_bytes);
+                uint64_t idx_hw_b   = (uint64_t)runner_align_up_u32((uint32_t)(out_rows * 4ULL), dma_bytes);
+                uint64_t hw_out_str = (uint64_t)runner_hw_out_stride(&eff_caps, layer);
+                uint64_t out_hw_req;
+
+                if (out_rows > 0x3FFFFFFFULL || layer->out_c == 0u || out_rows == 0ULL ||
+                    (out_rows > 1ULL && ((((uint32_t)hw_out_str) % dma_bytes) != 0u || hw_out_str < row_b))) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                out_hw_req = (out_rows - 1ULL) * hw_out_str + row_b;
+                if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->out_arena_off, out_hw_req, out_oc, true) != LITENPU_OK) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                if ((layer->reserved0 & LITENPU_GATHER_R0_WEIGHT_TABLE) != 0u) {
+                    uint64_t t_str  = (layer->k_padded > 0u) ? (uint64_t)layer->k_padded : row_b;
+                    uint64_t v_rows = (uint64_t)layer->pads_packed;
+                    uint64_t w_req;
+                    if (v_rows == 0ULL || (t_str > 0xFFFFFFFFULL) || (((uint32_t)t_str) % dma_bytes) != 0u || t_str < row_b) {
+                        return LITENPU_ERR_BOUNDS;
+                    }
+                    w_req = (v_rows - 1ULL) * t_str + row_b;
+                    if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                        return LITENPU_ERR_BOUNDS;
+                    }
+                    if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off, idx_hw_b, in_oc, true) != LITENPU_OK) {
+                        return LITENPU_ERR_BOUNDS;
+                    }
+                } else if ((layer->reserved0 & LITENPU_GATHER_R0_CONST_INDICES) != 0u) {
+                    uint64_t v_rows = (layer->pads_packed > 0u) ? (uint64_t)layer->pads_packed : in_rows;
+                    uint64_t tbl_hw_req;
+                    if (v_rows == 0ULL || (((uint32_t)s1_str) % dma_bytes) != 0u || s1_str < row_b) {
+                        return LITENPU_ERR_BOUNDS;
+                    }
+                    tbl_hw_req = (v_rows - 1ULL) * s1_str + row_b;
+                    if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off, tbl_hw_req, in_oc, true) != LITENPU_OK) {
+                        return LITENPU_ERR_BOUNDS;
+                    }
+                    if (!runner_check_pkg_span(layer->weight_pkg_off, idx_hw_b, hdr->weights_bytes)) {
+                        return LITENPU_ERR_BOUNDS;
+                    }
+                } else {
+                    uint64_t v_rows = (layer->pads_packed > 0u) ? (uint64_t)layer->pads_packed : in_rows;
+                    uint64_t tbl_hw_req;
+                    if (v_rows == 0ULL || (((uint32_t)s1_str) % dma_bytes) != 0u || s1_str < row_b) {
+                        return LITENPU_ERR_BOUNDS;
+                    }
+                    tbl_hw_req = (v_rows - 1ULL) * s1_str + row_b;
+                    if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off,  tbl_hw_req, in_oc,  true) != LITENPU_OK ||
+                        runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in2_arena_off, idx_hw_b,   in2_oc, true) != LITENPU_OK) {
+                        return LITENPU_ERR_BOUNDS;
+                    }
+                }
+            }
+            if (layer->op_type == (uint8_t)LITENPU_OP_CONCAT &&
+                (layer->flags & LITENPU_LAYER_FLAG_FUSED_LUT) != 0u &&
+                !runner_check_pkg_span(layer->epilogue_pkg_off, (uint64_t)LITENPU_LUT_BYTES, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            if (layer->op_type == (uint8_t)LITENPU_OP_PAD) {
+                uint32_t pad_t = (layer->pads_packed >> 24) & 0xFFu;
+                uint32_t pad_l = (layer->pads_packed >> 16) & 0xFFu;
+                if ((pad_t + (uint32_t)layer->in_h) > (uint32_t)layer->out_h ||
+                    (pad_l + (uint32_t)layer->in_w) > (uint32_t)layer->out_w ||
+                    layer->in_c > layer->out_c) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+            if (layer->op_type == (uint8_t)LITENPU_OP_SLICE) {
+                uint32_t start_h = ((layer->pads_packed >> 24) & 0xFFu) | (((layer->pads_packed >> 8) & 0xFFu) << 8);
+                uint32_t start_w = ((layer->pads_packed >> 16) & 0xFFu) | ((layer->pads_packed & 0xFFu) << 8);
+                uint32_t start_c = (uint32_t)runner_aux_u16(layer);
+                if ((start_h + (uint32_t)layer->out_h) > (uint32_t)layer->in_h ||
+                    (start_w + (uint32_t)layer->out_w) > (uint32_t)layer->in_w ||
+                    (start_c + (uint32_t)layer->out_c) > (uint32_t)layer->in_c) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+            if (layer->op_type == (uint8_t)LITENPU_OP_RESIZE_NEAREST) {
+                uint32_t sh     = (uint32_t)((layer->reserved1 >> 4) & 0x0Fu);
+                uint32_t sw     = (uint32_t)(layer->reserved1 & 0x0Fu);
+                uint64_t max_px = (((uint64_t)tm * (uint64_t)tk) > 1024ULL) ? ((uint64_t)tm * (uint64_t)tk) : 1024ULL;
+                if (sh == 0u && layer->in_h > 0u) {
+                    sh = (uint32_t)layer->out_h / (uint32_t)layer->in_h;
+                }
+                if (sw == 0u && layer->in_w > 0u) {
+                    sw = (uint32_t)layer->out_w / (uint32_t)layer->in_w;
+                }
+                if (s1_str == 0ULL || s1_str != dst_str ||
+                    s1_str > max_px ||
+                    (((uint32_t)s1_str) % dma_bytes) != 0u ||
+                    sh == 0u || sh > 15u || sw == 0u || sw > 15u ||
+                    ((uint64_t)layer->in_h * (uint64_t)sh) != (uint64_t)layer->out_h ||
+                    ((uint64_t)layer->in_w * (uint64_t)sw) != (uint64_t)layer->out_w) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_BATCHED_MATMUL) {
+            uint32_t batch = 1u, m_per_b = 0u;
+            uint32_t kv_rep;
+            uint64_t tot_m;
+            uint64_t s2_str;
+            bool     trans_b;
+            uint64_t b_min_s;
+            uint64_t in1_hw_req;
+            uint64_t b_batches;
+            uint64_t b_rows_pb;
+            uint64_t b_tot_rows;
+            uint64_t b_row_tail;
+            uint64_t in2_hw_req;
+            uint64_t bmm_out_s;
+            uint64_t out_hw_req;
+            uint64_t epi_rec;
+
+            if (layer->m_padded == 0u || layer->n_padded == 0u || layer->k_padded == 0u ||
+                (layer->m_padded % tm) != 0u ||
+                (layer->n_padded % tn) != 0u ||
+                (layer->k_padded % tk) != 0u ||
+                layer->n_padded < layer->out_c ||
+                layer->k_padded < layer->in_c) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            runner_bmm_dims(layer, &batch, &m_per_b);
+            tot_m   = (uint64_t)batch * (uint64_t)m_per_b;
+            s2_str  = (uint64_t)runner_src2_stride(&eff_caps, layer);
+            trans_b = ((layer->flags & LITENPU_LAYER_FLAG_TRANSPOSE_B) != 0u);
+            b_min_s = trans_b ? (uint64_t)tk : (uint64_t)tn;
+
+            if (tot_m > 1ULL && ((((uint32_t)s1_str) % dma_bytes) != 0u || s1_str < (uint64_t)layer->k_padded)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            if ((((uint32_t)s2_str) % dma_bytes) != 0u || s2_str < b_min_s) {
+                return LITENPU_ERR_BOUNDS;
+            }
+
+            kv_rep     = (layer->kernel_packed > 1u) ? (uint32_t)layer->kernel_packed : 1u;
+            in1_hw_req = (tot_m > 0ULL) ? ((tot_m - 1ULL) * s1_str + (uint64_t)layer->k_padded) : 0ULL;
+            b_batches  = ((layer->flags & LITENPU_LAYER_FLAG_BROADCAST_IN2) != 0u) ? 1ULL : (uint64_t)(batch / kv_rep);
+            b_rows_pb  = trans_b ? (uint64_t)layer->out_c : (uint64_t)layer->in_c;
+            b_tot_rows = b_batches * b_rows_pb;
+            b_row_tail = trans_b ? (uint64_t)layer->k_padded : (uint64_t)layer->n_padded;
+            in2_hw_req = (b_tot_rows > 0ULL) ? ((b_tot_rows - 1ULL) * s2_str + b_row_tail) : 0ULL;
+            bmm_out_s  = ((layer->flags & LITENPU_LAYER_FLAG_PAD64_OUT) != 0u) ? dst_str : (uint64_t)layer->n_padded;
+            out_hw_req = (tot_m > 0ULL) ? ((tot_m - 1ULL) * bmm_out_s + (uint64_t)layer->n_padded) : 0ULL;
+            if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off,  in1_hw_req, in_oc,  true) != LITENPU_OK ||
+                runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in2_arena_off, in2_hw_req, in2_oc, true) != LITENPU_OK ||
+                runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->out_arena_off, out_hw_req, out_oc, true) != LITENPU_OK) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            epi_rec = ((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                ? ((uint64_t)layer->n_padded * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES;
+            if (!runner_check_epi_with_optional_lut(hdr, layer, epi_rec)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_TRANSPOSE_2D) {
+            uint32_t batch = 1u, in_r = 0u, out_r = 0u;
+            (void)runner_transpose_dims(layer, &batch, &in_r, &out_r);
+            if (layer->reserved0 == (uint8_t)LITENPU_TRANSPOSE_SUBOP_MAT2D) {
+                uint64_t hw_out_str = (uint64_t)runner_hw_out_stride(&eff_caps, layer);
+                uint64_t tot_in_r   = (uint64_t)batch * (uint64_t)in_r;
+                uint64_t in_hw_req  = (tot_in_r > 0ULL)
+                    ? ((tot_in_r - 1ULL) * s1_str + (uint64_t)runner_align_up_u32(layer->in_c, tn))
+                    : 0ULL;
+                uint64_t out_hw_req = (uint64_t)batch * (uint64_t)out_r * hw_out_str;
+
+                if ((tm % dma_bytes) != 0u || (tn % dma_bytes) != 0u ||
+                    (((uint32_t)s1_str) % dma_bytes) != 0u ||
+                    s1_str < (uint64_t)runner_align_up_u32(layer->in_c, tn)) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off,  in_hw_req,  in_oc,  true) != LITENPU_OK ||
+                    runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->out_arena_off, out_hw_req, out_oc, true) != LITENPU_OK) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            } else {
+                uint64_t row_b      = (uint64_t)runner_align_up_u32(layer->in_c, dma_bytes);
+                uint64_t tot_in_r   = (uint64_t)batch * (uint64_t)in_r;
+                uint64_t tot_out_r  = (uint64_t)batch * (uint64_t)out_r;
+                uint64_t in_hw_req  = (tot_in_r  > 0ULL) ? ((tot_in_r  - 1ULL) * s1_str  + row_b) : 0ULL;
+                uint64_t out_hw_req = (tot_out_r > 0ULL) ? ((tot_out_r - 1ULL) * dst_str + row_b) : 0ULL;
+
+                if ((((uint32_t)s1_str)  % dma_bytes) != 0u || s1_str  < row_b ||
+                    (((uint32_t)dst_str) % dma_bytes) != 0u || dst_str < row_b) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off,  in_hw_req,  in_oc,  true) != LITENPU_OK ||
+                    runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->out_arena_off, out_hw_req, out_oc, true) != LITENPU_OK) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_LAYERNORM ||
+                   layer->op_type == (uint8_t)LITENPU_OP_RMSNORM ||
+                   layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX) {
+            uint32_t row_bytes = runner_align_up_u32(layer->in_c, dma_bytes);
+            uint64_t hw_out_str;
+            uint64_t in_hw_req;
+            uint64_t out_hw_req;
+            uint64_t n_recs;
+
+            if (layer->in_c == 0u || layer->in_c != layer->out_c || out_rows == 0ULL ||
+                row_bytes > LITENPU_DEFAULT_NORM_MAX_ROW_BYTES) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            hw_out_str = (uint64_t)runner_hw_out_stride(&eff_caps, layer);
+            if (out_rows > 1ULL &&
+                ((((uint32_t)s1_str) % dma_bytes) != 0u || s1_str < (uint64_t)row_bytes ||
+                 (((uint32_t)hw_out_str) % dma_bytes) != 0u || hw_out_str < (uint64_t)row_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            in_hw_req  = (out_rows - 1ULL) * s1_str     + (uint64_t)row_bytes;
+            out_hw_req = (out_rows - 1ULL) * hw_out_str + (uint64_t)row_bytes;
+            if (runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->in_arena_off,  in_hw_req,  in_oc,  true) != LITENPU_OK ||
+                runner_check_arena_region_bounds(arena_bytes, oc_limit, layer->out_arena_off, out_hw_req, out_oc, true) != LITENPU_OK) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            if (layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX &&
+                (layer->reserved0 & LITENPU_SOFTMAX_R0_CAUSAL_MASK) != 0u) {
+                uint32_t c_base = (runner_aux_u16(layer) > 0u) ? (uint32_t)runner_aux_u16(layer) : 1u;
+                if (c_base > (uint32_t)layer->in_c) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+            n_recs = (layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX)
+                ? 1ULL
+                : (1ULL + (((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u) ? (uint64_t)layer->in_c : 1ULL));
+            if (!runner_check_pkg_span(layer->epilogue_pkg_off, n_recs * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        }
+    } else {
+        if (layer->op_type == (uint8_t)LITENPU_OP_GATHER) {
+            if ((layer->reserved0 & LITENPU_GATHER_R0_WEIGHT_TABLE) != 0u) {
+                uint64_t t_str  = (layer->k_padded > 0u) ? (uint64_t)layer->k_padded : (uint64_t)layer->out_c;
+                uint64_t v_rows = (uint64_t)layer->pads_packed;
+                uint64_t w_req;
+                if (v_rows == 0ULL || t_str < (uint64_t)layer->out_c) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                w_req = (v_rows - 1ULL) * t_str + (uint64_t)layer->out_c;
+                if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            } else if ((layer->reserved0 & LITENPU_GATHER_R0_CONST_INDICES) != 0u) {
+                uint64_t w_req = out_rows * 4ULL;
+                if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_ELEMWISE_ADD ||
+                   layer->op_type == (uint8_t)LITENPU_OP_ELEMWISE_MUL) {
+            uint64_t base_epi = (layer->op_type == (uint8_t)LITENPU_OP_ELEMWISE_ADD)
+                ? (2ULL * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES;
+            uint64_t epi_req = ((layer->flags & LITENPU_LAYER_FLAG_FUSED_LUT) != 0u)
+                ? (64ULL + (uint64_t)LITENPU_LUT_BYTES)
+                : base_epi;
+            if (!runner_check_pkg_span(layer->epilogue_pkg_off, epi_req, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_LUT_ACT ||
+                   (layer->op_type == (uint8_t)LITENPU_OP_CONCAT &&
+                    (layer->flags & LITENPU_LAYER_FLAG_FUSED_LUT) != 0u)) {
+            if (!runner_check_pkg_span(layer->epilogue_pkg_off, (uint64_t)LITENPU_LUT_BYTES, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX) {
+            if (!runner_check_epi_with_optional_lut(hdr, layer, (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_LAYERNORM ||
+                   layer->op_type == (uint8_t)LITENPU_OP_RMSNORM) {
+            uint64_t n_recs = 1ULL + (((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u) ? (uint64_t)layer->in_c : 1ULL);
+            if (!runner_check_epi_with_optional_lut(hdr, layer, n_recs * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_GEMM ||
+                   layer->op_type == (uint8_t)LITENPU_OP_CONV2D) {
+            uint32_t groups = (layer->op_type == (uint8_t)LITENPU_OP_CONV2D && runner_aux_u16(layer) > 1u)
+                ? (uint32_t)runner_aux_u16(layer)
+                : 1u;
+            bool w_is_4b = (layer->w_dtype == (uint8_t)LITENPU_DTYPE_INT4 ||
+                            layer->w_dtype == (uint8_t)LITENPU_DTYPE_UINT4);
+            uint64_t w_req;
+            uint64_t epi_rec;
+            uint32_t n_rec_cnt;
+
+            if (layer->in_c == 0u || layer->out_c == 0u ||
+                (layer->in_c % groups) != 0u || (layer->out_c % groups) != 0u) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            if ((layer->flags & LITENPU_LAYER_FLAG_GROUP_QUANT) != 0u) {
+                uint8_t  gsz_log2 = (uint8_t)(layer->reserved1 & 0x0Fu);
+                uint32_t gsz;
+                if (!w_is_4b || gsz_log2 < 4u || gsz_log2 > 7u) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                gsz = 1u << gsz_log2;
+                if (gsz < tk || (gsz % tk) != 0u) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+            if (is_hw) {
+                uint32_t n_pad = (layer->n_padded >= layer->out_c)
+                    ? (uint32_t)layer->n_padded
+                    : (groups * runner_align_up_u32((uint32_t)layer->out_c / groups, tn));
+                uint32_t k_pad = (uint32_t)layer->k_padded;
+                if (k_pad == 0u) {
+                    if (layer->op_type == (uint8_t)LITENPU_OP_CONV2D) {
+                        uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+                        runner_unpack_kernel_5b(layer, &kh, &kw, &sh, &sw);
+                        k_pad = runner_align_up_u32(kh * kw * ((uint32_t)layer->in_c / groups), tk);
+                    } else {
+                        k_pad = runner_align_up_u32(layer->in_c, tk);
+                    }
+                }
+                w_req = (uint64_t)(n_pad / tn) *
+                        (uint64_t)runner_gemm_ntile_weight_bytes(&eff_caps, layer, k_pad);
+            } else {
+                uint32_t k_raw;
+                if (layer->op_type == (uint8_t)LITENPU_OP_CONV2D) {
+                    uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+                    runner_unpack_kernel_5b(layer, &kh, &kw, &sh, &sw);
+                    k_raw = kh * kw * ((uint32_t)layer->in_c / groups);
+                } else {
+                    k_raw = (uint32_t)layer->in_c;
+                }
+                w_req = (uint64_t)layer->out_c * (uint64_t)(w_is_4b ? ((k_raw + 1u) / 2u) : k_raw);
+            }
+            if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            n_rec_cnt = (is_hw && layer->n_padded >= layer->out_c)
+                ? (uint32_t)layer->n_padded
+                : (uint32_t)layer->out_c;
+            epi_rec = ((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                ? ((uint64_t)n_rec_cnt * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES;
+            if (!runner_check_epi_with_optional_lut(hdr, layer, epi_rec)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_DEPTHWISE_CONV2D) {
+            uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+            uint32_t n_cnt;
+            uint64_t w_req;
+            uint64_t epi_rec;
+            runner_unpack_kernel_5b(layer, &kh, &kw, &sh, &sw);
+            if (kh == 0u) kh = 1u;
+            if (kw == 0u) kw = 1u;
+            n_cnt = is_hw ? runner_align_up_u32(layer->out_c, tn) : (uint32_t)layer->out_c;
+            w_req = (uint64_t)n_cnt * (uint64_t)kh * (uint64_t)kw;
+            if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            epi_rec = ((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                ? ((uint64_t)layer->out_c * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES;
+            if (!runner_check_epi_with_optional_lut(hdr, layer, epi_rec)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_BATCHED_MATMUL) {
+            uint64_t epi_rec = ((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                ? ((uint64_t)layer->out_c * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES;
+            if (!runner_check_epi_with_optional_lut(hdr, layer, epi_rec)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_CONV_TRANSPOSE2D) {
+            if ((layer->reserved5 & LITENPU_SUBFLAG_DECONV_INTERLEAVE) == 0u) {
+                uint32_t kh = 0u, kw = 0u, sh = 1u, sw = 1u;
+                uint32_t groups   = (runner_aux_u16(layer) > 0u) ? (uint32_t)runner_aux_u16(layer) : 1u;
+                uint32_t k_per_oc;
+                bool     w_is_4b;
+                bool     grp_q;
+                uint32_t nib_bytes;
+                uint32_t hdr_b;
+                uint32_t oc_stride;
+                uint64_t w_req;
+                uint64_t epi_rec;
+
+                if (layer->in_c == 0u || layer->out_c == 0u ||
+                    (layer->in_c % groups) != 0u || (layer->out_c % groups) != 0u) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                runner_unpack_kernel_5b(layer, &kh, &kw, &sh, &sw);
+                if (kh == 0u) kh = 1u;
+                if (kw == 0u) kw = 1u;
+                k_per_oc  = kh * kw * ((uint32_t)layer->in_c / groups);
+                w_is_4b   = (layer->w_dtype == (uint8_t)LITENPU_DTYPE_INT4 ||
+                             layer->w_dtype == (uint8_t)LITENPU_DTYPE_UINT4);
+                grp_q     = ((layer->flags & LITENPU_LAYER_FLAG_GROUP_QUANT) != 0u);
+                if (grp_q && !w_is_4b) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                nib_bytes = (k_per_oc + 1u) / 2u;
+                if (grp_q) {
+                    uint8_t  gsz_log2 = (uint8_t)(layer->reserved1 & 0x0Fu);
+                    uint32_t gsz      = 1u << gsz_log2;
+                    hdr_b = ((k_per_oc + gsz - 1u) / gsz) * 2u;
+                } else {
+                    hdr_b = 0u;
+                }
+                oc_stride = w_is_4b ? (hdr_b + nib_bytes) : k_per_oc;
+                w_req     = (uint64_t)layer->out_c * (uint64_t)oc_stride;
+                if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+                epi_rec = ((layer->flags & LITENPU_LAYER_FLAG_PER_CHANNEL_REQ) != 0u)
+                    ? ((uint64_t)layer->out_c * (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES)
+                    : (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES;
+                if (!runner_check_epi_with_optional_lut(hdr, layer, epi_rec)) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_MAXPOOL2D ||
+                   layer->op_type == (uint8_t)LITENPU_OP_GLOBAL_MAXPOOL2D ||
+                   layer->op_type == (uint8_t)LITENPU_OP_AVGPOOL2D ||
+                   layer->op_type == (uint8_t)LITENPU_OP_GLOBAL_AVGPOOL2D) {
+            uint8_t r1_lo    = (uint8_t)(layer->reserved1 & 0x0Fu);
+            bool    req_flag = (r1_lo != 0u || (layer->reserved0 == 1u && r1_lo == 0u));
+            uint8_t pre_dt   = runner_pre_lut_dtype(layer);
+            int32_t in_zpv   = (layer->in_dtype == (uint8_t)LITENPU_DTYPE_UINT8) ? (int32_t)(uint8_t)layer->in_zp : (int32_t)layer->in_zp;
+            int32_t pre_zpv  = (pre_dt == (uint8_t)LITENPU_DTYPE_UINT8) ? (int32_t)(uint8_t)layer->out_zp : (int32_t)layer->out_zp;
+            bool    has_epi  = req_flag || (in_zpv != pre_zpv) || (layer->in_dtype != pre_dt);
+            bool    is_avg   = (layer->op_type == (uint8_t)LITENPU_OP_AVGPOOL2D ||
+                                layer->op_type == (uint8_t)LITENPU_OP_GLOBAL_AVGPOOL2D);
+            bool    fused_l  = ((layer->flags & LITENPU_LAYER_FLAG_FUSED_LUT) != 0u);
+            if (has_epi || fused_l) {
+                uint64_t epi_rec = (is_avg || req_flag) ? (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES : 0ULL;
+                if (!runner_check_epi_with_optional_lut(hdr, layer, epi_rec)) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_RESIZE_BILINEAR) {
+            if ((layer->reserved1 & 0x0Fu) != 0u &&
+                !runner_check_pkg_span(layer->epilogue_pkg_off, (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_GROUPNORM) {
+            uint32_t g_cnt = (runner_aux_u16(layer) > 0u) ? (uint32_t)runner_aux_u16(layer) : 1u;
+            uint64_t w_req = 16ULL + ((uint64_t)layer->out_c * 8ULL);
+            if (layer->in_c == 0u || (layer->in_c % g_cnt) != 0u ||
+                !runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_REDUCE_OP) {
+            if (!runner_check_pkg_span(layer->epilogue_pkg_off, (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_WHERE_SELECT) {
+            uint8_t  w_sub   = layer->reserved5;
+            uint64_t lut_req = (((w_sub & 1u) != 0u) ? (uint64_t)LITENPU_LUT_BYTES : 0ULL) +
+                               (((w_sub & 2u) != 0u) ? (uint64_t)LITENPU_LUT_BYTES : 0ULL);
+            if (lut_req > 0ULL &&
+                !runner_check_pkg_span(layer->epilogue_pkg_off, lut_req, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else if (layer->op_type == (uint8_t)LITENPU_OP_PRELU) {
+            uint64_t w_req = (uint64_t)layer->out_c * 4ULL;
+            if (!runner_check_pkg_span(layer->weight_pkg_off, w_req, hdr->weights_bytes) ||
+                !runner_check_pkg_span(layer->epilogue_pkg_off, (uint64_t)LITENPU_CHANNEL_EPILOGUE_BYTES, hdr->epilogue_bytes)) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        }
+    }
+
+    return LITENPU_OK;
+}
+
 int litenpu_runner_create(
     litenpu_device_t           *dev,
     const void                 *pkg_blob,
@@ -2864,6 +3709,54 @@ int litenpu_runner_create(
             bool is_noop;
             bool can_hw;
 
+            is_noop = runner_is_noop_alias(ly);
+            if (is_noop) {
+                rc = runner_validate_layer_bounds(&hdr, &caps, req_oc_b, false, ly);
+                if (rc != LITENPU_OK) {
+                    litenpu_runner_destroy(r);
+                    return rc;
+                }
+                if (in_oc || in2_oc || out_oc) {
+                    uint64_t m_r  = (uint64_t)runner_total_in_rows(ly);
+                    uint64_t o_r  = (uint64_t)runner_total_out_rows(ly);
+                    uint64_t s1_s = (uint64_t)runner_src1_stride(&caps, ly);
+                    uint64_t s2_s = (uint64_t)runner_src2_stride(&caps, ly);
+                    uint64_t o_s  = (uint64_t)runner_hw_out_stride(&caps, ly);
+                    any_onchip = true;
+                    if (in_oc) {
+                        uint64_t e = runner_align_up64((uint64_t)ly->in_arena_off + (m_r > 0ULL ? m_r * s1_s : 64ULL));
+                        if (e > max_oc_end) max_oc_end = e;
+                    }
+                    if (in2_oc) {
+                        uint64_t e = runner_align_up64((uint64_t)ly->in2_arena_off + (m_r > 0ULL ? m_r * s2_s : 64ULL));
+                        if (e > max_oc_end) max_oc_end = e;
+                    }
+                    if (out_oc) {
+                        uint64_t e = runner_align_up64((uint64_t)ly->out_arena_off + (o_r > 0ULL ? o_r * o_s : 64ULL));
+                        if (e > max_oc_end) max_oc_end = e;
+                    }
+                }
+                r->layer_use_hw[i] = false;
+                r->layer_kinds[i]  = (uint8_t)RUNNER_LAYER_NOOP;
+                continue;
+            }
+
+            if (eff_cfg.fallback_policy == LITENPU_FALLBACK_FORCE_CPU) {
+                can_hw = false;
+            } else {
+                can_hw = tile_match && runner_can_accel_layer_with_caps(&caps, ly);
+                if (!can_hw && eff_cfg.fallback_policy == LITENPU_FALLBACK_DISABLED) {
+                    litenpu_runner_destroy(r);
+                    return LITENPU_ERR_HW_CAPS_MISMATCH;
+                }
+            }
+
+            rc = runner_validate_layer_bounds(&hdr, &caps, req_oc_b, can_hw, ly);
+            if (rc != LITENPU_OK) {
+                litenpu_runner_destroy(r);
+                return rc;
+            }
+
             if (in_oc || in2_oc || out_oc) {
                 uint64_t m_r   = (uint64_t)runner_total_in_rows(ly);
                 uint64_t o_r   = (uint64_t)runner_total_out_rows(ly);
@@ -2885,24 +3778,7 @@ int litenpu_runner_create(
                 }
             }
 
-            is_noop = runner_is_noop_alias(ly);
-            if (is_noop) {
-                r->layer_use_hw[i] = false;
-                r->layer_kinds[i]  = (uint8_t)RUNNER_LAYER_NOOP;
-                continue;
-            }
-
             runner_accum_layer_ops(&caps, ly, &r->logical_ops, &r->padded_ops);
-
-            if (eff_cfg.fallback_policy == LITENPU_FALLBACK_FORCE_CPU) {
-                can_hw = false;
-            } else {
-                can_hw = tile_match && runner_can_accel_layer_with_caps(&caps, ly);
-                if (!can_hw && eff_cfg.fallback_policy == LITENPU_FALLBACK_DISABLED) {
-                    litenpu_runner_destroy(r);
-                    return LITENPU_ERR_HW_CAPS_MISMATCH;
-                }
-            }
 
             r->layer_use_hw[i] = can_hw;
             if (can_hw) {

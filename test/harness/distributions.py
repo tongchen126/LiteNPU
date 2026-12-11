@@ -72,6 +72,7 @@ def quantize_for_graph(
         graph_ir.input_zp,
         in_dt,
         nchw=in_is_nchw,
+        ncl_3d=(in_is_nchw and len(in_shp) == 3),
     )
 
 

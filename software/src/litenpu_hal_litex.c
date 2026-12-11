@@ -67,7 +67,7 @@
 #endif
 
 #ifndef LITENPU_ENGINE_CSR_STRIDE
-#define LITENPU_ENGINE_CSR_STRIDE ((uintptr_t)0x200UL)
+#define LITENPU_ENGINE_CSR_STRIDE ((uintptr_t)0x800UL)
 #endif
 
 /* Fallback register byte offsets inside a Tile Engine CSR bank (`0x00..0xD8`) */
@@ -159,16 +159,55 @@ static inline void mmio_write32(uintptr_t addr, uint32_t val)
 #define LITENPU_HAS_HW_CMDQ 0
 #endif
 
+static inline uintptr_t engine_csr_base(uint8_t engine_id)
+{
+    switch (engine_id) {
+#ifdef CSR_LITENPU_BASE
+    case 0u:
+        return (uintptr_t)CSR_LITENPU_BASE;
+#endif
+#ifdef CSR_LITENPU1_BASE
+    case 1u:
+        return (uintptr_t)CSR_LITENPU1_BASE;
+#endif
+#ifdef CSR_LITENPU2_BASE
+    case 2u:
+        return (uintptr_t)CSR_LITENPU2_BASE;
+#endif
+#ifdef CSR_LITENPU3_BASE
+    case 3u:
+        return (uintptr_t)CSR_LITENPU3_BASE;
+#endif
+#ifdef CSR_LITENPU4_BASE
+    case 4u:
+        return (uintptr_t)CSR_LITENPU4_BASE;
+#endif
+#ifdef CSR_LITENPU5_BASE
+    case 5u:
+        return (uintptr_t)CSR_LITENPU5_BASE;
+#endif
+#ifdef CSR_LITENPU6_BASE
+    case 6u:
+        return (uintptr_t)CSR_LITENPU6_BASE;
+#endif
+#ifdef CSR_LITENPU7_BASE
+    case 7u:
+        return (uintptr_t)CSR_LITENPU7_BASE;
+#endif
+    default:
+        break;
+    }
+    return LITENPU_CSR_MMIO_BASE + ((uintptr_t)engine_id * LITENPU_ENGINE_CSR_STRIDE);
+}
+
 static inline uint32_t engine_csr_read(uint8_t engine_id, uint32_t reg_off)
 {
-    uintptr_t base = LITENPU_CSR_MMIO_BASE + ((uintptr_t)engine_id * LITENPU_ENGINE_CSR_STRIDE);
-    return mmio_read32(base + reg_off);
+    return mmio_read32(engine_csr_base(engine_id) + reg_off);
 }
 
 static inline void engine_csr_write(uint8_t engine_id, uint32_t reg_off, uint32_t val)
 {
-    uintptr_t base = LITENPU_CSR_MMIO_BASE + ((uintptr_t)engine_id * LITENPU_ENGINE_CSR_STRIDE);
-    mmio_write32(base + reg_off, val);
+    mmio_write32(engine_csr_base(engine_id) + reg_off, val);
 }
 
 static inline int cpu_ptr_to_dma_loc(

@@ -1076,19 +1076,19 @@ int litenpu_slice_ex(
 
 static uint32_t ops_reflect_coord(int32_t idx, uint32_t in_sz)
 {
-    int32_t n = (int32_t)in_sz;
-    if (n <= 1) {
+    if (in_sz <= 1u) {
         return 0u;
     }
-    while (idx < 0 || idx >= n) {
-        if (idx < 0) {
-            idx = -idx;
-        }
-        if (idx >= n) {
-            idx = (2 * (n - 1)) - idx;
-        }
+    int64_t n      = (int64_t)in_sz;
+    int64_t period = 2LL * (n - 1LL);
+    int64_t rem    = (int64_t)idx % period;
+    if (rem < 0LL) {
+        rem += period;
     }
-    return (uint32_t)idx;
+    if (rem >= n) {
+        rem = period - rem;
+    }
+    return (uint32_t)rem;
 }
 
 int litenpu_pad_nhwc_ex(
@@ -1125,6 +1125,9 @@ int litenpu_pad_nhwc_ex(
 
     if (pad_mode == (uint8_t)LITENPU_PAD_MODE_EDGE ||
         pad_mode == (uint8_t)LITENPU_PAD_MODE_REFLECT) {
+        if (in_h == 0u || in_w == 0u) {
+            return LITENPU_ERR_BOUNDS;
+        }
         for (uint32_t oh = 0u; oh < out_h; ++oh) {
             int32_t  rel_h = (int32_t)oh - (int32_t)pad_t;
             uint32_t ih    = (pad_mode == (uint8_t)LITENPU_PAD_MODE_EDGE)
@@ -2541,10 +2544,11 @@ int litenpu_resize_bilinear_nhwc_ex(
     uint32_t in_c   = (uint32_t)layer->in_c;
     uint32_t out_h  = (uint32_t)layer->out_h;
     uint32_t out_w  = (uint32_t)layer->out_w;
-    uint32_t s_str  = (src_c_stride == 0u) ? in_c : src_c_stride;
-    uint32_t d_str  = (dst_c_stride == 0u) ? in_c : dst_c_stride;
+    uint32_t out_c  = (layer->out_c > 0u) ? (uint32_t)layer->out_c : in_c;
+    uint32_t s_str  = (src_c_stride == 0u) ? in_c  : src_c_stride;
+    uint32_t d_str  = (dst_c_stride == 0u) ? out_c : dst_c_stride;
     if (in_h == 0u || in_w == 0u || in_c == 0u || out_h == 0u || out_w == 0u ||
-        s_str < in_c || d_str < in_c) {
+        s_str < in_c || d_str < out_c) {
         return LITENPU_ERR_BOUNDS;
     }
 
@@ -2954,6 +2958,9 @@ int litenpu_where_select_ex(
     uint32_t x_str   = (layer->kernel_packed > 0u) ? (uint32_t)layer->kernel_packed : x_c;
     uint32_t y_c     = (y_bcast == 2u || y_bcast == 3u) ? 1u : out_c;
     uint32_t y_str   = (layer->weight_pkg_off > 0u) ? layer->weight_pkg_off : y_c;
+    if ((!x_scalar && x_str < x_c) || (!y_scalar && y_str < y_c)) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
     const uint8_t *cp = (const uint8_t *)cond;
     const uint8_t *xp = (const uint8_t *)x_ptr;

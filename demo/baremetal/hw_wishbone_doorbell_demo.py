@@ -137,7 +137,7 @@ def build_8x8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303) -> MicroTileWo
         hw_cfg=cfg,
     )
     x_i8 = rng.integers(-128, 128, size=(m, k), dtype=np.int8)
-    golden = GoldenTileEmulator(pkg).run(x_i8).reshape(m, n)
+    golden = GoldenTileEmulator(pkg, hw_config=cfg).run(x_i8).reshape(m, n)
     return MicroTileWorkload(
         x_bytes=x_i8.tobytes(),
         w_bytes=w_blob,

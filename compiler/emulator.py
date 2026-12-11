@@ -86,7 +86,12 @@ def _s8_from_byte(val: int) -> int:
     b = int(val) & 0xFF
     return b - 256 if b >= 128 else b
 def _np_dt(dt_code: int) -> np.dtype:
-    return np.dtype(np.uint8 if (dt_code & 0xFF) == int(DType.UINT8) else np.int8)
+    code = int(dt_code) & 0xFF
+    if code == int(DType.UINT8):
+        return np.dtype(np.uint8)
+    if code == int(DType.INT32):
+        return np.dtype(np.int32)
+    return np.dtype(np.int8)
 
 
 class _DualArena:
@@ -679,11 +684,11 @@ class GoldenTileEmulator:
         out_buf = np.frombuffer(
             dual_arena.ddr,
             dtype=out_np_dt,
-            count=self.header.output_bytes,
+            count=self.header.output_bytes // out_np_dt.itemsize,
             offset=self.header.output_offset,
         ).copy()
         last = self.layers[-1]
-        if last.out_h * last.out_w * last.out_c == self.header.output_bytes:
+        if (last.out_h * last.out_w * last.out_c * out_np_dt.itemsize) == self.header.output_bytes:
             out_shaped = out_buf.reshape(last.out_h, last.out_w, last.out_c)
         else:
             out_shaped = out_buf
@@ -759,14 +764,14 @@ class GoldenTileEmulator:
             out_buf = np.frombuffer(
                 dual_arena.ddr,
                 dtype=out_np_dt,
-                count=ob.byte_size,
+                count=ob.byte_size // out_np_dt.itemsize,
                 offset=ob.arena_offset,
             ).copy()
             prod_layer = next(
                 (ly for ly in reversed(self.layers) if int(ly.out_arena_off) == int(ob.arena_offset)),
                 None,
             )
-            if prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c) == ob.byte_size:
+            if prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * out_np_dt.itemsize) == ob.byte_size:
                 outputs[ob.name] = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
             else:
                 outputs[ob.name] = out_buf

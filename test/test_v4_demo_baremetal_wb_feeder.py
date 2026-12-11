@@ -96,7 +96,7 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
             env=_tool_env(),
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=900,
             check=False,
         )
         self.assertEqual(

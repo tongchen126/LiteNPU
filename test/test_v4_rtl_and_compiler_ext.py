@@ -66,22 +66,22 @@ def _assert_ir_vs_emulator_0ulp(
     x_input: np.ndarray,
     *,
     label: str,
+    c_sw: HostCSWRuntime | None = None,
 ):
-    """Compile ONNX model, run IR reference and GoldenTileEmulator, and assert strict 0-ULP."""
+    """Compile ONNX model, run IR reference and GoldenTileEmulator (and optional C-SW), and assert strict 0-ULP."""
     compiled = compile_onnx_to_package(model, hw_config=hw_cfg)
     ir_q, _  = run_ir_reference(compiled, x_input)
-    t_in     = compiled.graph_ir.input_tensor
-    is_ncl3d = (t_in.orig_nchw_shape is not None and len(compiled.graph_ir.input_nchw_shape) == 3)
-    if is_ncl3d:
-        q_in = quantize_input_nchw_to_nhwc(
-            x_input, compiled.graph_ir.input_scale, compiled.graph_ir.input_zp,
-            t_in.dtype, nchw=False, ncl_3d=True,
-        )
-    else:
-        q_in = quantize_for_graph(compiled.graph_ir, x_input)
+    q_in     = quantize_for_graph(compiled.graph_ir, x_input)
     emu      = GoldenTileEmulator(compiled.pkg_bytes, hw_config=hw_cfg)
     emu_q    = np.asarray(emu.run(q_in), dtype=ir_q.dtype).reshape(-1)
     np.testing.assert_array_equal(emu_q, ir_q, err_msg=f"0-ULP mismatch (emulator != ir) on {label}")
+    if c_sw is not None:
+        c_q, _ = c_sw.run_package(compiled.pkg_bytes, q_in, hw_cfg)
+        np.testing.assert_array_equal(
+            np.asarray(c_q, dtype=ir_q.dtype).reshape(-1),
+            ir_q,
+            err_msg=f"0-ULP mismatch (c_sw != ir) on {label}",
+        )
     return compiled, ir_q, emu_q, q_in
 
 
@@ -447,6 +447,15 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
                 err_msg=f"0-ULP mismatch on multi-output '{oname}'",
             )
 
+        c_outs = self.c_sw.run_multi(compiled.pkg_bytes, q_inputs, cfg)
+        self.assertEqual(set(c_outs.keys()), set(out_ir_names))
+        for oname in out_ir_names:
+            np.testing.assert_array_equal(
+                np.asarray(c_outs[oname]).reshape(-1),
+                np.asarray(ir_env[oname]).reshape(-1),
+                err_msg=f"0-ULP mismatch (c_sw != ir) on multi-output '{oname}'",
+            )
+
         # Standard 1-in/1-out model must still have PackageHeader.reserved_u8 == 0.
         m_single = build_parametric_gemm_onnx(m_rows=4, k_cols=16, n_cols=16, seed=55)
         comp_s   = compile_onnx_to_package(m_single, hw_config=cfg)
@@ -465,7 +474,9 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         x_fp = rng.uniform(-1.0, 1.0, size=(1, 3, 6, 6)).astype(np.float32)
 
         cfg_cnn = HardwareConfig(features=HWFeature.CNN)
-        comp_cnn, ir_q, _, q_in = _assert_ir_vs_emulator_0ulp(self, model, cfg_cnn, x_fp, label="gmp_cnn")
+        comp_cnn, ir_q, _, q_in = _assert_ir_vs_emulator_0ulp(
+            self, model, cfg_cnn, x_fp, label="gmp_cnn", c_sw=self.c_sw,
+        )
         gmp_desc_cnn = next(d for d in comp_cnn.lowered.layer_descs if d.op_type == int(OpType.GLOBAL_MAXPOOL2D))
         self.assertNotEqual(gmp_desc_cnn.flags & int(LayerFlags.HW_ACCELERATED), 0)
 
@@ -478,7 +489,9 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         x_mg_fp = rng.uniform(-1.0, 1.0, size=(1, 8, 4, 4)).astype(np.float32)
 
         cfg_migen = HardwareConfig(tile_m=4, tile_n=8, tile_k=8, simd_k=4, lanes_n=4, dma_bus_width=64, features=HWFeature.CNN)
-        comp_mg, ir_mg, _, q_mg = _assert_ir_vs_emulator_0ulp(self, m_mg, cfg_migen, x_mg_fp, label="gmp_cnn_migen")
+        comp_mg, ir_mg, _, q_mg = _assert_ir_vs_emulator_0ulp(
+            self, m_mg, cfg_migen, x_mg_fp, label="gmp_cnn_migen", c_sw=self.c_sw,
+        )
         rtl_q, rtl_met = self.migen.run_package(comp_mg.pkg_bytes, q_mg, cfg_migen, cmd_ring=True)
         self.assertGreater(rtl_met["dispatched_tiles"], 0)
         self.assertLess(rtl_met["rtl_cycles"], 2000)
@@ -486,13 +499,17 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
 
         if self.has_xsim:
             cfg_vit = HardwareConfig(features=HWFeature.VIT)
-            comp_v, ir_v, _, q_v = _assert_ir_vs_emulator_0ulp(self, model, cfg_vit, x_fp, label="gmp_cnn_xsim")
+            comp_v, ir_v, _, q_v = _assert_ir_vs_emulator_0ulp(
+                self, model, cfg_vit, x_fp, label="gmp_cnn_xsim", c_sw=self.c_sw,
+            )
             xsim_q, xsim_met = self.xsim.run_package(comp_v.pkg_bytes, q_v, cfg_vit, cmd_ring=True)
             self.assertGreater(xsim_met["dispatched_tiles"], 0)
             np.testing.assert_array_equal(np.asarray(xsim_q, dtype=ir_v.dtype).reshape(-1), ir_v)
 
         cfg_base = HardwareConfig(features=HWFeature.CORE_BASE)
-        comp_base, _, _, _ = _assert_ir_vs_emulator_0ulp(self, model, cfg_base, x_fp, label="gmp_core_base")
+        comp_base, _, _, _ = _assert_ir_vs_emulator_0ulp(
+            self, model, cfg_base, x_fp, label="gmp_core_base", c_sw=self.c_sw,
+        )
         gmp_desc_base = next(d for d in comp_base.lowered.layer_descs if d.op_type == int(OpType.GLOBAL_MAXPOOL2D))
         self.assertEqual(gmp_desc_base.flags & int(LayerFlags.HW_ACCELERATED), 0)
 
@@ -651,7 +668,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
             b.nodes.append(helper.make_node("PRelu", [x_dq, sl_n], ["pr_r"]))
             y_dq = b.qdq("pr_r", "out", 0.03, -4)
             m = b.finalize("X", (1, 16, 4, 4), y_dq, (1, 16, 4, 4))
-            _assert_ir_vs_emulator_0ulp(self, m, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label=p_tag)
+            _assert_ir_vs_emulator_0ulp(self, m, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label=p_tag, c_sw=self.c_sw)
 
         # (2) Resize (mode="linear" bilinear)
         b_lin = OnnxQDQGraphBuilder("resize_linear", act_dtype=DType.INT8)
@@ -661,7 +678,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         b_lin.nodes.append(helper.make_node("Resize", [x_lin, roi_l, sc_l], ["rsz_l"], mode="linear"))
         y_lin = b_lin.qdq("rsz_l", "out", 0.03, -5)
         m_lin = b_lin.finalize("X", (1, 8, 3, 4), y_lin, (1, 8, 6, 8))
-        _assert_ir_vs_emulator_0ulp(self, m_lin, cfg, rng.uniform(-1.0, 1.0, size=(1, 8, 3, 4)).astype(np.float32), label="resize_linear")
+        _assert_ir_vs_emulator_0ulp(self, m_lin, cfg, rng.uniform(-1.0, 1.0, size=(1, 8, 3, 4)).astype(np.float32), label="resize_linear", c_sw=self.c_sw)
 
         # (3) DepthToSpace (DCR & CRD) + SpaceToDepth
         for mode_s in ("DCR", "CRD"):
@@ -669,13 +686,13 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
             x_d2s = b_d2s.qdq("X", "in", 0.03, 0)
             b_d2s.nodes.append(helper.make_node("DepthToSpace", [x_d2s], ["d2s_r"], blocksize=2, mode=mode_s))
             m_d2s = b_d2s.finalize("X", (1, 16, 3, 4), "d2s_r", (1, 4, 6, 8))
-            _assert_ir_vs_emulator_0ulp(self, m_d2s, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 3, 4)).astype(np.float32), label=f"d2s_{mode_s}")
+            _assert_ir_vs_emulator_0ulp(self, m_d2s, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 3, 4)).astype(np.float32), label=f"d2s_{mode_s}", c_sw=self.c_sw)
 
         b_s2d = OnnxQDQGraphBuilder("s2d", act_dtype=DType.INT8)
         x_s2d = b_s2d.qdq("X", "in", 0.03, 0)
         b_s2d.nodes.append(helper.make_node("SpaceToDepth", [x_s2d], ["s2d_r"], blocksize=2))
         m_s2d = b_s2d.finalize("X", (1, 4, 6, 8), "s2d_r", (1, 16, 3, 4))
-        _assert_ir_vs_emulator_0ulp(self, m_s2d, cfg, rng.uniform(-1.0, 1.0, size=(1, 4, 6, 8)).astype(np.float32), label="s2d")
+        _assert_ir_vs_emulator_0ulp(self, m_s2d, cfg, rng.uniform(-1.0, 1.0, size=(1, 4, 6, 8)).astype(np.float32), label="s2d", c_sw=self.c_sw)
 
         # (4) BatchNormalization
         b_bn = OnnxQDQGraphBuilder("batchnorm", act_dtype=DType.INT8)
@@ -694,17 +711,17 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         ))
         y_bn = b_bn.qdq("bn_r", "out", 0.035, 2)
         m_bn = b_bn.finalize("X", (1, 16, 4, 4), y_bn, (1, 16, 4, 4))
-        _assert_ir_vs_emulator_0ulp(self, m_bn, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label="batchnorm")
+        _assert_ir_vs_emulator_0ulp(self, m_bn, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label="batchnorm", c_sw=self.c_sw)
 
-        # (5) GroupNormalization & InstanceNormalization
+        # (5) GroupNormalization (opset 23 `(C,)` weights) & InstanceNormalization
         b_gn = OnnxQDQGraphBuilder("groupnorm", act_dtype=DType.INT8)
         x_gn = b_gn.qdq("X", "in", 0.03, -2)
         b_gn.nodes.append(helper.make_node(
             "GroupNormalization",
             [
                 x_gn,
-                b_gn.const("gamma", rng.uniform(0.5, 1.5, size=(4,)).astype(np.float32)),
-                b_gn.const("beta",  rng.uniform(-0.2, 0.2, size=(4,)).astype(np.float32)),
+                b_gn.const("gamma", rng.uniform(0.5, 1.5, size=(16,)).astype(np.float32)),
+                b_gn.const("beta",  rng.uniform(-0.2, 0.2, size=(16,)).astype(np.float32)),
             ],
             ["gn_r"],
             num_groups=4,
@@ -712,7 +729,8 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         ))
         y_gn = b_gn.qdq("gn_r", "out", 0.035, 1)
         m_gn = b_gn.finalize("X", (1, 16, 4, 4), y_gn, (1, 16, 4, 4))
-        _assert_ir_vs_emulator_0ulp(self, m_gn, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label="groupnorm")
+        onnx.checker.check_model(m_gn)
+        _assert_ir_vs_emulator_0ulp(self, m_gn, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label="groupnorm", c_sw=self.c_sw)
 
         b_in = OnnxQDQGraphBuilder("instancenorm", act_dtype=DType.INT8)
         x_in = b_in.qdq("X", "in", 0.03, -2)
@@ -728,7 +746,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         ))
         y_in = b_in.qdq("in_r", "out", 0.035, 1)
         m_in = b_in.finalize("X", (1, 16, 4, 4), y_in, (1, 16, 4, 4))
-        _assert_ir_vs_emulator_0ulp(self, m_in, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label="instancenorm")
+        _assert_ir_vs_emulator_0ulp(self, m_in, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label="instancenorm", c_sw=self.c_sw)
 
         # (6) General ReduceMean / ReduceMax / ReduceSum (channel axis=1 -> REDUCE_OP)
         for red_op in ("ReduceMean", "ReduceMax", "ReduceSum"):
@@ -739,7 +757,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
             y_rd = b_rd.qdq("rd_r", "out", 0.06 if red_op == "ReduceSum" else 0.03, 0)
             m_rd = b_rd.finalize("X", (1, 16, 4, 4), y_rd, (1, 1, 4, 4))
             comp_rd, _, _, _ = _assert_ir_vs_emulator_0ulp(
-                self, m_rd, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label=red_op,
+                self, m_rd, cfg, rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32), label=red_op, c_sw=self.c_sw,
             )
             self.assertTrue(any(d.op_type == int(OpType.REDUCE_OP) for d in comp_rd.lowered.layer_descs), red_op)
 
@@ -749,7 +767,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         sh_n = b_ex.const("shape", np.array([1, 16, 3, 4], dtype=np.int64))
         b_ex.nodes.append(helper.make_node("Expand", [x_ex, sh_n], ["ex_r"]))
         m_ex = b_ex.finalize("X", (1, 1, 3, 1), "ex_r", (1, 16, 3, 4))
-        _assert_ir_vs_emulator_0ulp(self, m_ex, cfg, rng.uniform(-1.0, 1.0, size=(1, 1, 3, 1)).astype(np.float32), label="expand")
+        _assert_ir_vs_emulator_0ulp(self, m_ex, cfg, rng.uniform(-1.0, 1.0, size=(1, 1, 3, 1)).astype(np.float32), label="expand", c_sw=self.c_sw)
 
         # (8) Where (BOOL condition + X tensor + Y tensor)
         b_wh = OnnxQDQGraphBuilder("where_op", act_dtype=DType.INT8)
@@ -790,6 +808,12 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         wh_emu   = GoldenTileEmulator(comp_wh.pkg_bytes, hw_config=cfg).run_multi(wh_q_in)
         wh_out_n = comp_wh.graph_ir.output_name
         np.testing.assert_array_equal(np.asarray(wh_emu[wh_out_n]).reshape(-1), np.asarray(wh_env[wh_out_n]).reshape(-1))
+        wh_c     = self.c_sw.run_multi(comp_wh.pkg_bytes, wh_q_in, cfg)
+        np.testing.assert_array_equal(
+            np.asarray(wh_c[wh_out_n]).reshape(-1),
+            np.asarray(wh_env[wh_out_n]).reshape(-1),
+            err_msg="0-ULP mismatch (c_sw != ir) on Where",
+        )
 
         # (9) Pad (edge & reflect)
         for p_mode in ("edge", "reflect"):
@@ -798,7 +822,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
             pd_n = b_pd.const("pads", np.array([0, 0, 1, 2, 0, 0, 2, 1], dtype=np.int64))
             b_pd.nodes.append(helper.make_node("Pad", [x_pd, pd_n], ["pd_r"], mode=p_mode))
             m_pd = b_pd.finalize("X", (1, 8, 4, 5), "pd_r", (1, 8, 7, 8))
-            _assert_ir_vs_emulator_0ulp(self, m_pd, cfg, rng.uniform(-1.0, 1.0, size=(1, 8, 4, 5)).astype(np.float32), label=f"pad_{p_mode}")
+            _assert_ir_vs_emulator_0ulp(self, m_pd, cfg, rng.uniform(-1.0, 1.0, size=(1, 8, 4, 5)).astype(np.float32), label=f"pad_{p_mode}", c_sw=self.c_sw)
 
 
 if __name__ == "__main__":

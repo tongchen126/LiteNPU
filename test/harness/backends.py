@@ -225,6 +225,23 @@ class CHwTileDesc(ctypes.Structure):
         self.addr_space_cfg = int(val) & 0xFFFFFFFF
 
 
+class CPackageIOBinding(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("direction",        ctypes.c_uint8),
+        ("dtype",            ctypes.c_uint8),
+        ("zp",               ctypes.c_int8),
+        ("ndim",             ctypes.c_uint8),
+        ("arena_offset",     ctypes.c_uint32),
+        ("byte_size",        ctypes.c_uint32),
+        ("row_stride_bytes", ctypes.c_uint32),
+        ("scale",            ctypes.c_float),
+        ("shape",            ctypes.c_uint32 * 4),
+        ("name",             ctypes.c_char * 24),
+        ("reserved",         ctypes.c_uint8 * 4),
+    ]
+
+
 class AlignedBuffer:
     """64-byte aligned ctypes buffer backed by Python memory."""
 
@@ -719,7 +736,7 @@ class HostCSWRuntime:
     def __init__(self, work_dir: Path | str):
         self.work_dir = Path(work_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        so_path = self.work_dir / "liblitenpu_harness_host_sw_v12.so"
+        so_path = self.work_dir / "liblitenpu_harness_host_sw_v13.so"
         if so_path not in self._CACHE or not so_path.is_file():
             gcc_bin = os.environ.get("CC") or shutil.which("gcc") or "gcc"
             subprocess.run(
@@ -784,6 +801,25 @@ class HostCSWRuntime:
         lib.litenpu_hal_sw_set_base_reg.restype    = None
         lib.litenpu_hal_sw_get_base_reg.argtypes   = [ctypes.c_uint8, ctypes.c_uint8]
         lib.litenpu_hal_sw_get_base_reg.restype    = ctypes.c_uint64
+        if hasattr(lib, "litenpu_run_multi"):
+            lib.litenpu_get_num_inputs.argtypes = [ctypes.POINTER(CContext)]
+            lib.litenpu_get_num_inputs.restype  = ctypes.c_uint32
+            lib.litenpu_get_num_outputs.argtypes = [ctypes.POINTER(CContext)]
+            lib.litenpu_get_num_outputs.restype  = ctypes.c_uint32
+            lib.litenpu_get_input_binding.argtypes = [
+                ctypes.POINTER(CContext), ctypes.c_uint32, ctypes.POINTER(CPackageIOBinding),
+            ]
+            lib.litenpu_get_input_binding.restype = ctypes.c_int
+            lib.litenpu_get_output_binding.argtypes = [
+                ctypes.POINTER(CContext), ctypes.c_uint32, ctypes.POINTER(CPackageIOBinding),
+            ]
+            lib.litenpu_get_output_binding.restype = ctypes.c_int
+            lib.litenpu_run_multi.argtypes = [
+                ctypes.POINTER(CContext),
+                ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+            ]
+            lib.litenpu_run_multi.restype = ctypes.c_int
 
     def set_caps(self, cfg: HardwareConfig) -> None:
         caps = hw_caps_from_config(cfg)
@@ -817,7 +853,10 @@ class HostCSWRuntime:
         self.set_caps(cfg)
         self.lib.litenpu_set_cmd_ring_enabled(1 if cmd_ring else 0)
         hdr       = PackageHeader.unpack(pkg_bytes)
-        out_np_dt = np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8
+        out_np_dt = (
+            np.int32 if hdr.output_dtype == int(DType.INT32)
+            else (np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8)
+        )
 
         pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
         arn_buf = AlignedBuffer(max(64, hdr.arena_bytes))
@@ -865,6 +904,102 @@ class HostCSWRuntime:
             "layer_profs":      layer_profs,
         }
         return out_arr, meta
+
+    def run_multi(
+        self,
+        pkg_bytes: bytes,
+        q_inputs: dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...],
+        cfg: HardwareConfig,
+        max_k_chunk: int = 0,
+        cmd_ring: bool = True,
+    ) -> dict[str, np.ndarray]:
+        """Execute multi-input / multi-output `pkg_bytes` via `litenpu_run_multi` and return named outputs."""
+        if not hasattr(self.lib, "litenpu_run_multi"):
+            raise RuntimeError(
+                "litenpu_run_multi is not exported by the compiled C99 runtime library "
+                "(requires Package A software/ multi-IO runtime support)."
+            )
+        self.set_caps(cfg)
+        self.lib.litenpu_set_cmd_ring_enabled(1 if cmd_ring else 0)
+        hdr = PackageHeader.unpack(pkg_bytes)
+
+        pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
+        arn_buf = AlignedBuffer(max(64, hdr.arena_bytes))
+        ctx     = CContext()
+
+        rc = int(self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
+        if rc != LITENPU_OK:
+            raise RuntimeError(f"Host C99 litenpu_init failed with rc={rc} on {cfg.features_expr}.")
+        if max_k_chunk > 0:
+            self.lib.litenpu_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
+
+        n_in  = int(self.lib.litenpu_get_num_inputs(ctypes.byref(ctx)))
+        n_out = int(self.lib.litenpu_get_num_outputs(ctypes.byref(ctx)))
+
+        in_bindings: list[CPackageIOBinding] = []
+        for idx in range(n_in):
+            ib = CPackageIOBinding()
+            rc = int(self.lib.litenpu_get_input_binding(ctypes.byref(ctx), idx, ctypes.byref(ib)))
+            if rc != LITENPU_OK:
+                raise RuntimeError(f"litenpu_get_input_binding({idx}) failed with rc={rc}.")
+            in_bindings.append(ib)
+
+        out_bindings: list[CPackageIOBinding] = []
+        for idx in range(n_out):
+            ob = CPackageIOBinding()
+            rc = int(self.lib.litenpu_get_output_binding(ctypes.byref(ctx), idx, ctypes.byref(ob)))
+            if rc != LITENPU_OK:
+                raise RuntimeError(f"litenpu_get_output_binding({idx}) failed with rc={rc}.")
+            out_bindings.append(ob)
+
+        if not isinstance(q_inputs, dict) and len(q_inputs) != n_in:
+            raise ValueError(f"Expected {n_in} positional inputs, got {len(q_inputs)}.")
+
+        in_bufs: list[AlignedBuffer] = []
+        for idx, ib in enumerate(in_bindings):
+            b_name = bytes(ib.name).decode("utf-8", errors="replace")
+            if isinstance(q_inputs, dict):
+                if b_name in q_inputs:
+                    arr = q_inputs[b_name]
+                elif n_in == 1 and len(q_inputs) == 1:
+                    arr = next(iter(q_inputs.values()))
+                else:
+                    raise KeyError(f"Missing required input '{b_name}' for multi-IO C runtime.")
+            else:
+                arr = q_inputs[idx]
+            in_raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+            if in_raw.nbytes != int(ib.byte_size):
+                raise ValueError(
+                    f"Input '{b_name}' byte length mismatch: expected {int(ib.byte_size)}, got {in_raw.nbytes}."
+                )
+            in_bufs.append(AlignedBuffer(max(64, len(in_raw)), in_raw.tobytes()))
+
+        out_bufs = [AlignedBuffer(max(64, int(ob.byte_size))) for ob in out_bindings]
+        in_ptrs  = (ctypes.c_void_p * n_in)(*[b.addr for b in in_bufs])
+        out_ptrs = (ctypes.c_void_p * n_out)(*[b.addr for b in out_bufs])
+
+        rc = int(self.lib.litenpu_run_multi(ctypes.byref(ctx), n_in, in_ptrs, n_out, out_ptrs))
+        if rc != LITENPU_OK:
+            raise RuntimeError(f"Host C99 litenpu_run_multi failed with rc={rc} on {cfg.features_expr}.")
+
+        outputs: dict[str, np.ndarray] = {}
+        for ob, out_buf in zip(out_bindings, out_bufs):
+            b_name  = bytes(ob.name).decode("utf-8", errors="replace")
+            dt_code = int(ob.dtype) & 0xFF
+            if dt_code == int(DType.INT32):
+                out_np_dt = np.dtype(np.int32)
+            elif dt_code == int(DType.UINT8):
+                out_np_dt = np.dtype(np.uint8)
+            else:
+                out_np_dt = np.dtype(np.int8)
+            arr = np.frombuffer(out_buf.read_bytes(int(ob.byte_size), 0), dtype=out_np_dt).copy()
+            ndim = int(ob.ndim)
+            if 0 < ndim <= 4:
+                shp = tuple(int(ob.shape[k]) for k in range(ndim))
+                if int(np.prod(shp)) * out_np_dt.itemsize == int(ob.byte_size):
+                    arr = arr.reshape(shp)
+            outputs[b_name] = arr
+        return outputs
 
 
 # Shared C `litenpu_hal_litex.c` Live CSR Bridge (Used by BOTH Migen & Vivado `xsim`) --------------
@@ -1202,7 +1337,10 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Run `litenpu_run` while executing hardware `CommandRing` batches (or legacy tile jobs)."""
         hdr       = PackageHeader.unpack(pkg_bytes)
-        out_np_dt = np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8
+        out_np_dt = (
+            np.int32 if hdr.output_dtype == int(DType.INT32)
+            else (np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8)
+        )
         ring_cap  = 2048
         pkg_off   = 0
         arena_off = align_up(len(pkg_bytes) + 256, 256)
@@ -1971,6 +2109,102 @@ class VivadoXSimRunner:
         meta["dram_rd_bursts"] = dram_acc[1]
         meta["dram_wr_beats"]  = dram_acc[2]
         return out_arr, meta
+
+    def run_multi(
+        self,
+        pkg_bytes: bytes,
+        q_inputs: dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...],
+        cfg: HardwareConfig,
+        max_k_chunk: int = 0,
+        cmd_ring: bool = True,
+    ) -> dict[str, np.ndarray]:
+        """Execute multi-input / multi-output `pkg_bytes` via `litenpu_run_multi` and return named outputs."""
+        if not hasattr(self.lib, "litenpu_run_multi"):
+            raise RuntimeError(
+                "litenpu_run_multi is not exported by the compiled C99 runtime library "
+                "(requires Package A software/ multi-IO runtime support)."
+            )
+        self.set_caps(cfg)
+        self.lib.litenpu_set_cmd_ring_enabled(1 if cmd_ring else 0)
+        hdr = PackageHeader.unpack(pkg_bytes)
+
+        pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
+        arn_buf = AlignedBuffer(max(64, hdr.arena_bytes))
+        ctx     = CContext()
+
+        rc = int(self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
+        if rc != LITENPU_OK:
+            raise RuntimeError(f"Host C99 litenpu_init failed with rc={rc} on {cfg.features_expr}.")
+        if max_k_chunk > 0:
+            self.lib.litenpu_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
+
+        n_in  = int(self.lib.litenpu_get_num_inputs(ctypes.byref(ctx)))
+        n_out = int(self.lib.litenpu_get_num_outputs(ctypes.byref(ctx)))
+
+        in_bindings: list[CPackageIOBinding] = []
+        for idx in range(n_in):
+            ib = CPackageIOBinding()
+            rc = int(self.lib.litenpu_get_input_binding(ctypes.byref(ctx), idx, ctypes.byref(ib)))
+            if rc != LITENPU_OK:
+                raise RuntimeError(f"litenpu_get_input_binding({idx}) failed with rc={rc}.")
+            in_bindings.append(ib)
+
+        out_bindings: list[CPackageIOBinding] = []
+        for idx in range(n_out):
+            ob = CPackageIOBinding()
+            rc = int(self.lib.litenpu_get_output_binding(ctypes.byref(ctx), idx, ctypes.byref(ob)))
+            if rc != LITENPU_OK:
+                raise RuntimeError(f"litenpu_get_output_binding({idx}) failed with rc={rc}.")
+            out_bindings.append(ob)
+
+        if not isinstance(q_inputs, dict) and len(q_inputs) != n_in:
+            raise ValueError(f"Expected {n_in} positional inputs, got {len(q_inputs)}.")
+
+        in_bufs: list[AlignedBuffer] = []
+        for idx, ib in enumerate(in_bindings):
+            b_name = bytes(ib.name).decode("utf-8", errors="replace")
+            if isinstance(q_inputs, dict):
+                if b_name in q_inputs:
+                    arr = q_inputs[b_name]
+                elif n_in == 1 and len(q_inputs) == 1:
+                    arr = next(iter(q_inputs.values()))
+                else:
+                    raise KeyError(f"Missing required input '{b_name}' for multi-IO C runtime.")
+            else:
+                arr = q_inputs[idx]
+            in_raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+            if in_raw.nbytes != int(ib.byte_size):
+                raise ValueError(
+                    f"Input '{b_name}' byte length mismatch: expected {int(ib.byte_size)}, got {in_raw.nbytes}."
+                )
+            in_bufs.append(AlignedBuffer(max(64, len(in_raw)), in_raw.tobytes()))
+
+        out_bufs = [AlignedBuffer(max(64, int(ob.byte_size))) for ob in out_bindings]
+        in_ptrs  = (ctypes.c_void_p * n_in)(*[b.addr for b in in_bufs])
+        out_ptrs = (ctypes.c_void_p * n_out)(*[b.addr for b in out_bufs])
+
+        rc = int(self.lib.litenpu_run_multi(ctypes.byref(ctx), n_in, in_ptrs, n_out, out_ptrs))
+        if rc != LITENPU_OK:
+            raise RuntimeError(f"Host C99 litenpu_run_multi failed with rc={rc} on {cfg.features_expr}.")
+
+        outputs: dict[str, np.ndarray] = {}
+        for ob, out_buf in zip(out_bindings, out_bufs):
+            b_name  = bytes(ob.name).decode("utf-8", errors="replace")
+            dt_code = int(ob.dtype) & 0xFF
+            if dt_code == int(DType.INT32):
+                out_np_dt = np.dtype(np.int32)
+            elif dt_code == int(DType.UINT8):
+                out_np_dt = np.dtype(np.uint8)
+            else:
+                out_np_dt = np.dtype(np.int8)
+            arr = np.frombuffer(out_buf.read_bytes(int(ob.byte_size), 0), dtype=out_np_dt).copy()
+            ndim = int(ob.ndim)
+            if 0 < ndim <= 4:
+                shp = tuple(int(ob.shape[k]) for k in range(ndim))
+                if int(np.prod(shp)) * out_np_dt.itemsize == int(ob.byte_size):
+                    arr = arr.reshape(shp)
+            outputs[b_name] = arr
+        return outputs
 
 
 # Tier 5: On-Board FPGA Hardware Runner (Strictly Serial, SRAM `--load` Only) ----------------------

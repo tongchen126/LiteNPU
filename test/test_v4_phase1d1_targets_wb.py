@@ -82,7 +82,7 @@ def _build_8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303):
         input_zp=in_zp, output_zp=out_zp, hw_cfg=cfg,
     )
     x_i8 = rng.integers(-128, 128, size=(m, k), dtype=np.int8)
-    golden = GoldenTileEmulator(pkg).run(x_i8).reshape(m, n)
+    golden = GoldenTileEmulator(pkg, hw_config=cfg).run(x_i8).reshape(m, n)
     return x_i8.tobytes(), w_blob, epi_raw, out_zp, golden.tobytes()
 
 

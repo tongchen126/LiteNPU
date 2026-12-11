@@ -356,8 +356,8 @@ int main(void)
     litenpu_runner_t       *runner = NULL;
     litenpu_demo_summary_t  summary;
     litenpu_runner_cfg_t    rcfg;
-    litenpu_io_info_t       in_info;
-    litenpu_io_info_t       out_info;
+    litenpu_io_info_t       in_info          = {0};
+    litenpu_io_info_t       out_info         = {0};
     const void             *pkg_ptr          = NULL;
     uint32_t                pkg_bytes        = 0u;
     const uint8_t          *golden_in_ptr    = NULL;
@@ -527,9 +527,33 @@ int main(void)
         }
     }
 
-    (void)litenpu_runner_get_pkg_summary(runner, &num_layers, &hw_layers, &cpu_layers, &arena_bytes);
-    (void)litenpu_runner_get_input_info(runner, 0u, &in_info);
-    (void)litenpu_runner_get_output_info(runner, 0u, &out_info);
+    rc = litenpu_runner_get_pkg_summary(runner, &num_layers, &hw_layers, &cpu_layers, &arena_bytes);
+    if (rc != LITENPU_OK) {
+        demo_uart_puts("[MODEL-LOAD] FAIL get_pkg_summary rc=");
+        demo_uart_put_i32((int32_t)rc);
+        demo_uart_putc('\n');
+        demo_uart_sync();
+        litenpu_runner_destroy(runner);
+        litenpu_close(dev);
+        for (;;) {
+        }
+    }
+    if (litenpu_runner_num_inputs(runner) > 0u) {
+        rc = litenpu_runner_get_input_info(runner, 0u, &in_info);
+        if (rc != LITENPU_OK) {
+            demo_uart_puts("[MODEL-LOAD] WARN get_input_info rc=");
+            demo_uart_put_i32((int32_t)rc);
+            demo_uart_putc('\n');
+        }
+    }
+    if (litenpu_runner_num_outputs(runner) > 0u) {
+        rc = litenpu_runner_get_output_info(runner, 0u, &out_info);
+        if (rc != LITENPU_OK) {
+            demo_uart_puts("[MODEL-LOAD] WARN get_output_info rc=");
+            demo_uart_put_i32((int32_t)rc);
+            demo_uart_putc('\n');
+        }
+    }
 
     demo_uart_puts("[MODEL-LOAD] name=");
     demo_uart_puts(model_name);
@@ -593,6 +617,12 @@ int main(void)
                 demo_uart_putc('\n');
             }
             (void)litenpu_bo_free(dev, test_out_bo);
+        } else {
+            demo_uart_puts("[MODEL-SELFTEST] FAIL BO alloc rc=");
+            demo_uart_put_i32((int32_t)rc);
+            demo_uart_puts(" bytes=");
+            demo_uart_put_u32(golden_out_bytes);
+            demo_uart_putc('\n');
         }
     } else {
         demo_uart_puts("[MODEL-SELFTEST] SKIP (no single-IO golden vector)\n");
@@ -623,6 +653,24 @@ int main(void)
 
         if (batch_size == 0u) {
             batch_size = 4u;
+        }
+        if (batch_size > 0xFFFFu ||
+            sample_in_bytes > 0xFFFFFFu ||
+            sample_out_bytes > 0xFFFFFFu ||
+            batch_size > ((UINT32_MAX - 63u) / sample_in_bytes) ||
+            batch_size > ((UINT32_MAX - 63u) / sample_out_bytes)) {
+            demo_uart_puts("[WB-BRIDGE] FAIL invalid batch/sample limits batch=");
+            demo_uart_put_u32(batch_size);
+            demo_uart_puts(" in_bytes=");
+            demo_uart_put_u32(sample_in_bytes);
+            demo_uart_puts(" out_bytes=");
+            demo_uart_put_u32(sample_out_bytes);
+            demo_uart_putc('\n');
+            demo_uart_sync();
+            litenpu_runner_destroy(runner);
+            litenpu_close(dev);
+            for (;;) {
+            }
         }
         in_total_bytes  = batch_size * sample_in_bytes;
         out_total_bytes = batch_size * sample_out_bytes;
@@ -761,7 +809,23 @@ int main(void)
 
             /* 5) Acknowledge completion and wait for RTL Wishbone readback + checksum latch. */
             npu_bridge_done_seq_write(cur_seq);
-            while (npu_bridge_batches_completed_read() < cur_seq) {
+            {
+                uint32_t wait_spins = 0u;
+                const uint32_t max_wait_spins = 50000000u;
+                while (npu_bridge_batches_completed_read() < cur_seq) {
+                    if (++wait_spins >= max_wait_spins) {
+                        break;
+                    }
+                }
+                if (npu_bridge_batches_completed_read() < cur_seq) {
+                    demo_uart_puts("[WB-BATCH #");
+                    demo_uart_put_u32(cur_seq);
+                    demo_uart_puts("] FAIL timeout waiting for batches_completed (got=");
+                    demo_uart_put_u32(npu_bridge_batches_completed_read());
+                    demo_uart_puts(")\n");
+                    demo_uart_sync();
+                    break;
+                }
             }
 
             rtl_crc = npu_bridge_last_result_checksum_read();

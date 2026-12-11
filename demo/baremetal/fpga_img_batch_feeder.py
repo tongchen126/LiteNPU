@@ -35,7 +35,7 @@ CLI Modes:
   - `--inject-target <TARGET_PY> [--batch-size 4] [--interval-ms 5000] -- [ARGS...]`
     Hooks `litex.soc.integration.builder.Builder.__init__` and runs any LiteX
     board target script via `runpy.run_path()` with zero `targets.*` imports.
-  - `--sim [--batches 3] [--period-cycles 200]`
+  - `--sim [--batches 3] [--period-cycles 40]`
     Runs a self-contained CPU-less Migen RTL simulation with a real `LiteNPUCore`
     (`CommandRing v2` + `TileEngine`) verifying 0-ULP outputs, exact RTL
     checksum parity, and inter-batch interval timing across multiple batches.
@@ -121,17 +121,26 @@ class NPUBatchBridgeCSR(LiteXModule):
         self.sample_in_bytes = CSRStorage(
             32,
             reset=0,
-            description="Input frame byte size per sample.",
+            description=(
+                "Input frame byte size per sample (hardware uses bits [23:0], max 0xFFFFFF / < 16 MiB; "
+                "batch_size * sample_in_bytes must fit in 32 bits)."
+            ),
         )
         self.sample_out_bytes = CSRStorage(
             32,
             reset=0,
-            description="Output result byte size per sample.",
+            description=(
+                "Output result byte size per sample (hardware uses bits [23:0], max 0xFFFFFF / < 16 MiB; "
+                "batch_size * sample_out_bytes must fit in 32 bits)."
+            ),
         )
         self.batch_size = CSRStorage(
             32,
             reset=int(default_batch_size),
-            description="Number of frames/tasks per batch.",
+            description=(
+                "Number of frames/tasks per batch (hardware uses bits [15:0], max 65535; "
+                "batch_size * sample_*_bytes must fit in 32 bits)."
+            ),
         )
         self.period_cycles = CSRStorage(
             32,
@@ -201,11 +210,13 @@ class FPGAImageBatchFeeder(LiteXModule):
         checksum        = Signal(32, reset=0x811C9DC5)
         sample0_w0      = Signal(32, reset=0)
 
-        batches_done = Signal(32, reset=0)
-        last_lat     = Signal(32, reset=0)
-        last_crc     = Signal(32, reset=0)
-        last_w0      = Signal(32, reset=0)
-        state_code   = Signal(32, reset=self.STATE_IDLE)
+        batches_done       = Signal(32, reset=0)
+        last_lat           = Signal(32, reset=0)
+        last_crc           = Signal(32, reset=0)
+        last_w0            = Signal(32, reset=0)
+        state_code         = Signal(32, reset=self.STATE_IDLE)
+        soft_reset_latched = Signal(reset=0)
+        soft_reset_req     = Signal()
 
         ready      = bridge.svc_ctrl.storage[0]
         pause      = bridge.svc_ctrl.storage[1]
@@ -235,6 +246,7 @@ class FPGAImageBatchFeeder(LiteXModule):
 
         self.comb += [
             next_seq.eq((cur_seq + Constant(1, 32))[:32]),
+            soft_reset_req.eq(soft_reset | soft_reset_latched),
             bridge.feeder_state.status.eq(state_code),
             bridge.batches_completed.status.eq(batches_done),
             bridge.last_batch_lat_cycles.status.eq(last_lat),
@@ -242,16 +254,31 @@ class FPGAImageBatchFeeder(LiteXModule):
             bridge.last_sample0_word0.status.eq(last_w0),
         ]
 
-        self.submodules.fsm = fsm = FSM(reset_state="IDLE")
-        fsm.act("IDLE",
-            state_code.eq(self.STATE_IDLE),
-            If(soft_reset,
+        def _reset_actions(to_idle: bool = False):
+            acts = [
                 NextValue(cur_seq, 0),
+                NextValue(word_idx, 0),
+                NextValue(total_in_words, 0),
+                NextValue(total_out_words, 0),
+                NextValue(lat_cnt, 0),
+                NextValue(wait_cnt, 0),
+                NextValue(checksum, Constant(0x811C9DC5, 32)),
+                NextValue(sample0_w0, 0),
                 NextValue(batches_done, 0),
                 NextValue(last_lat, 0),
                 NextValue(last_crc, 0),
                 NextValue(last_w0, 0),
-                NextValue(wait_cnt, 0),
+                NextValue(soft_reset_latched, 0),
+            ]
+            if to_idle:
+                acts.append(NextState("IDLE"))
+            return acts
+
+        self.submodules.fsm = fsm = FSM(reset_state="IDLE")
+        fsm.act("IDLE",
+            state_code.eq(self.STATE_IDLE),
+            If(soft_reset_req,
+                *_reset_actions(to_idle=False),
             ).Elif(ready & ~pause & (bridge.batch_size.storage != 0) & (bridge.sample_in_bytes.storage != 0),
                 NextValue(word_idx, 0),
                 NextValue(total_in_words, calc_in_words),
@@ -268,13 +295,17 @@ class FPGAImageBatchFeeder(LiteXModule):
             self.wb.adr.eq(in_word_adr),
             self.wb.dat_w.eq(synth_word),
             If(self.wb.ack,
-                If((word_idx + Constant(1, 32)) >= total_in_words,
+                If(soft_reset_req,
+                    *_reset_actions(to_idle=True),
+                ).Elif((word_idx + Constant(1, 32)) >= total_in_words,
                     NextValue(cur_seq, next_seq),
                     NextValue(lat_cnt, 0),
                     NextState("RING_CSR"),
                 ).Else(
                     NextValue(word_idx, (word_idx + Constant(1, 32))[:32]),
                 ),
+            ).Elif(soft_reset,
+                NextValue(soft_reset_latched, 1),
             ),
         )
         fsm.act("RING_CSR",
@@ -286,16 +317,20 @@ class FPGAImageBatchFeeder(LiteXModule):
             self.wb.adr.eq(db_word_adr),
             self.wb.dat_w.eq(cur_seq),
             If(self.wb.ack,
-                NextValue(lat_cnt, 0),
-                NextState("WAIT_DONE"),
+                If(soft_reset_req,
+                    *_reset_actions(to_idle=True),
+                ).Else(
+                    NextValue(lat_cnt, 0),
+                    NextState("WAIT_DONE"),
+                ),
+            ).Elif(soft_reset,
+                NextValue(soft_reset_latched, 1),
             ),
         )
         fsm.act("WAIT_DONE",
             state_code.eq(self.STATE_WAIT_DONE),
-            If(soft_reset,
-                NextValue(cur_seq, 0),
-                NextValue(batches_done, 0),
-                NextState("IDLE"),
+            If(soft_reset_req,
+                *_reset_actions(to_idle=True),
             ).Elif(bridge.done_seq.storage == cur_seq,
                 NextValue(last_lat, lat_cnt),
                 If(total_out_words == 0,
@@ -319,28 +354,31 @@ class FPGAImageBatchFeeder(LiteXModule):
             self.wb.sel.eq(0xF),
             self.wb.adr.eq(out_word_adr),
             If(self.wb.ack,
-                If(word_idx == 0,
-                    NextValue(sample0_w0, self.wb.dat_r),
-                ),
-                NextValue(checksum, next_hash),
-                If((word_idx + Constant(1, 32)) >= total_out_words,
-                    NextValue(last_crc, next_hash),
-                    NextValue(last_w0, Mux(word_idx == 0, self.wb.dat_r, sample0_w0)),
-                    NextValue(batches_done, (batches_done + Constant(1, 32))[:32]),
-                    NextValue(wait_cnt, 0),
-                    NextState("WAIT_INTERVAL"),
+                If(soft_reset_req,
+                    *_reset_actions(to_idle=True),
                 ).Else(
-                    NextValue(word_idx, (word_idx + Constant(1, 32))[:32]),
+                    If(word_idx == 0,
+                        NextValue(sample0_w0, self.wb.dat_r),
+                    ),
+                    NextValue(checksum, next_hash),
+                    If((word_idx + Constant(1, 32)) >= total_out_words,
+                        NextValue(last_crc, next_hash),
+                        NextValue(last_w0, Mux(word_idx == 0, self.wb.dat_r, sample0_w0)),
+                        NextValue(batches_done, (batches_done + Constant(1, 32))[:32]),
+                        NextValue(wait_cnt, 0),
+                        NextState("WAIT_INTERVAL"),
+                    ).Else(
+                        NextValue(word_idx, (word_idx + Constant(1, 32))[:32]),
+                    ),
                 ),
+            ).Elif(soft_reset,
+                NextValue(soft_reset_latched, 1),
             ),
         )
         fsm.act("WAIT_INTERVAL",
             state_code.eq(self.STATE_WAIT_5S),
-            If(soft_reset,
-                NextValue(cur_seq, 0),
-                NextValue(batches_done, 0),
-                NextValue(wait_cnt, 0),
-                NextState("IDLE"),
+            If(soft_reset_req,
+                *_reset_actions(to_idle=True),
             ).Elif(wait_cnt >= bridge.period_cycles.storage,
                 NextState("IDLE"),
             ).Else(
@@ -417,7 +455,7 @@ def _run_inject_target(target_py: Path, batch_size: int, interval_ms: int, targe
 
 # Self-Contained CPU-less Migen RTL Simulation (`--sim`) -------------------------------------------
 
-def run_feeder_sim(num_batches: int = 3, period_cycles: int = 200, batch_size: int = 4) -> dict[str, int]:
+def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: int = 4) -> dict[str, int]:
     """Simulate `FPGAImageBatchFeeder` + `LiteNPUCore` (`CommandRing v2`) for `num_batches` loops."""
     _ensure_litenpu_imported()
 

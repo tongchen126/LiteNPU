@@ -1301,7 +1301,7 @@ class LayerDesc:
     m_padded:         int = 16                  # Padded M (multiple of tile_m for HW ops).
     n_padded:         int = 16                  # Padded N (multiple of tile_n for HW ops).
     k_padded:         int = 16                  # Padded K (multiple of tile_k for HW ops).
-    kernel_packed:    int = 0                   # [15:12]=kh, [11:8]=kw, [7:4]=sh, [3:0]=sw.
+    kernel_packed:    int = 0                   # Low 4b of (kh, kw, sh, sw): [15:12]=kh[3:0], [11:8]=kw[3:0], [7:4]=sh[3:0], [3:0]=sw[3:0]; bit 4 MSB in reserved1[7:4].
 
     in_arena_off:     int = 0                   # Byte offset in activation arena.
     in2_arena_off:    int = 0                   # Secondary input offset (ELEMWISE_ADD/MUL) or im2col scratch offset.
@@ -1315,7 +1315,7 @@ class LayerDesc:
     in_zp:            int = 0
     out_zp:           int = 0
     reserved0:        int = 0                   # dilation_packed / pool_needs_requant / pre_lut_dtype
-    reserved1:        int = 0                   # param_u8 (resize sh/sw, pre_lut_zp, etc.)
+    reserved1:        int = 0                   # param_u8 (spatial: [7:4]=MSB bit 4 of kh,kw,sh,sw; resize/prelu/lut: param_u8, pre_lut_zp, etc.)
     reserved2:        int = 0                   # in2_zp / pad_val_byte
     reserved3:        int = 0                   # aux_u16 low byte (group, concat/slice c_offset)
     reserved4:        int = 0                   # aux_u16 high byte

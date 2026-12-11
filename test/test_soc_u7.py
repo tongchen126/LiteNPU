@@ -147,7 +147,7 @@ def _build_small_gemm_pkg(hw_cfg: HardwareConfig, seed: int = 707) -> tuple[byte
         hw_cfg        = hw_cfg,
     )
     x_i8       = rng.integers(-128, 128, size=(m, k), dtype=np.int8)
-    golden_out = GoldenTileEmulator(pkg_bytes).run(x_i8).reshape(m, n)
+    golden_out = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg).run(x_i8).reshape(m, n)
     return pkg_bytes, x_i8, golden_out
 
 
@@ -240,7 +240,7 @@ class TestSoCU7(unittest.TestCase):
 
         hw_cfg = soc.litenpu.cfg
         pkg_bytes, x_i8, golden_out = _build_small_gemm_pkg(hw_cfg, seed=707)
-        emu     = GoldenTileEmulator(pkg_bytes)
+        emu     = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
         hdr     = emu.header
         layer   = emu.layers[0]
         out_zp  = layer.out_zp

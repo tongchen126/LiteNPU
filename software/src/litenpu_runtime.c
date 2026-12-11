@@ -32,7 +32,7 @@ uint32_t litenpu_crc32(const void *data, size_t len)
     return ~crc;
 }
 
-size_t litenpu_pkg_expected_bytes(const litenpu_pkg_header_t *hdr)
+static inline size_t rt_pkg_base_aligned(const litenpu_pkg_header_t *hdr)
 {
     if (hdr == NULL || hdr->num_layers > 65536u) {
         return 0u;
@@ -61,6 +61,39 @@ size_t litenpu_pkg_expected_bytes(const litenpu_pkg_header_t *hdr)
         max_end = epi_end;
     }
     return rt_align_up_size(max_end, LITENPU_ALIGN_BYTES);
+}
+
+static inline const litenpu_pkg_io_binding_t *rt_pkg_io_bindings(const litenpu_pkg_header_t *hdr)
+{
+    if (hdr == NULL) {
+        return NULL;
+    }
+    size_t io_cnt = (size_t)((uint8_t)hdr->reserved_u8);
+    if (io_cnt == 0u || io_cnt > 127u) {
+        return NULL;
+    }
+    size_t base_aligned = rt_pkg_base_aligned(hdr);
+    if (base_aligned == 0u) {
+        return NULL;
+    }
+    return (const litenpu_pkg_io_binding_t *)((const uint8_t *)hdr + base_aligned);
+}
+
+size_t litenpu_pkg_expected_bytes(const litenpu_pkg_header_t *hdr)
+{
+    size_t base_aligned = rt_pkg_base_aligned(hdr);
+    if (base_aligned == 0u) {
+        return 0u;
+    }
+    size_t io_cnt = (size_t)((uint8_t)hdr->reserved_u8);
+    if (io_cnt > 127u) {
+        return 0u;
+    }
+    size_t io_bytes = io_cnt * sizeof(litenpu_pkg_io_binding_t);
+    if (base_aligned > ((size_t)0xFFFFFFFFu - io_bytes)) {
+        return 0u;
+    }
+    return base_aligned + io_bytes;
 }
 
 /* Package Bounds & HW Capability Validation ---------------------------------------------------- */
@@ -185,6 +218,9 @@ static int validate_layer_bounds(const litenpu_context_t *ctx, const litenpu_lay
             uint32_t x_c    = (x_bcast == 2u || x_bcast == 3u) ? 1u : (uint32_t)layer->out_c;
             size_t   x_rows = (size_t)x_h * (size_t)x_w;
             size_t   x_str  = (layer->kernel_packed > 0u) ? (size_t)layer->kernel_packed : (size_t)x_c;
+            if (x_str < (size_t)x_c) {
+                return LITENPU_ERR_BOUNDS;
+            }
             size_t   x_span = (x_rows > 0u) ? ((x_rows - 1u) * x_str + (size_t)x_c) : 0u;
             if (check_arena_region_bounds(ctx, layer->in2_arena_off, x_span, in2_onchip, is_hw) != LITENPU_OK) {
                 return LITENPU_ERR_BOUNDS;
@@ -196,6 +232,9 @@ static int validate_layer_bounds(const litenpu_context_t *ctx, const litenpu_lay
             uint32_t y_c    = (y_bcast == 2u || y_bcast == 3u) ? 1u : (uint32_t)layer->out_c;
             size_t   y_rows = (size_t)y_h * (size_t)y_w;
             size_t   y_str  = (layer->weight_pkg_off > 0u) ? (size_t)layer->weight_pkg_off : (size_t)y_c;
+            if (y_str < (size_t)y_c) {
+                return LITENPU_ERR_BOUNDS;
+            }
             size_t   y_span = (y_rows > 0u) ? ((y_rows - 1u) * y_str + (size_t)y_c) : 0u;
             if (check_arena_region_bounds(ctx, layer->pads_packed, y_span, false, is_hw) != LITENPU_OK) {
                 return LITENPU_ERR_BOUNDS;
@@ -865,9 +904,26 @@ int litenpu_init(
     if (arena_capacity < (size_t)hdr->arena_bytes) {
         return LITENPU_ERR_ARENA_TOO_SMALL;
     }
-    if ((size_t)hdr->input_offset + (size_t)hdr->input_bytes > (size_t)hdr->arena_bytes ||
-        (size_t)hdr->output_offset + (size_t)hdr->output_bytes > (size_t)hdr->arena_bytes) {
+    if (((uint64_t)hdr->input_offset + (uint64_t)hdr->input_bytes) > (uint64_t)hdr->arena_bytes ||
+        ((uint64_t)hdr->output_offset + (uint64_t)hdr->output_bytes) > (uint64_t)hdr->arena_bytes) {
         return LITENPU_ERR_BOUNDS;
+    }
+
+    uint8_t io_cnt = (uint8_t)hdr->reserved_u8;
+    if (io_cnt > 0u) {
+        const litenpu_pkg_io_binding_t *bindings = rt_pkg_io_bindings(hdr);
+        if (bindings == NULL) {
+            return LITENPU_ERR_BAD_ABI;
+        }
+        for (uint32_t i = 0u; i < (uint32_t)io_cnt; ++i) {
+            const litenpu_pkg_io_binding_t *b = &bindings[i];
+            if (b->direction > (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+                return LITENPU_ERR_BAD_ABI;
+            }
+            if (((uint64_t)b->arena_offset + (uint64_t)b->byte_size) > (uint64_t)hdr->arena_bytes) {
+                return LITENPU_ERR_BOUNDS;
+            }
+        }
     }
 
     int rc = litenpu_hal_read_caps(&ctx->hw_caps);
@@ -879,9 +935,6 @@ int litenpu_init(
         hdr->tile_m <= 0 || (uint8_t)hdr->tile_m != ctx->hw_caps.tile_m ||
         hdr->tile_n <= 0 || (uint8_t)hdr->tile_n != ctx->hw_caps.tile_n ||
         hdr->tile_k <= 0 || (uint8_t)hdr->tile_k != ctx->hw_caps.tile_k) {
-        return LITENPU_ERR_HW_CAPS_MISMATCH;
-    }
-    if (hdr->reserved_u8 > 0 && (uint8_t)hdr->reserved_u8 != ctx->hw_caps.simd_k) {
         return LITENPU_ERR_HW_CAPS_MISMATCH;
     }
 
@@ -1102,11 +1155,11 @@ static int run_cpu_layer(
             }
         }
         if ((layer->flags & LITENPU_LAYER_FLAG_FUSED_LUT) != 0u) {
-            size_t epi_rec = (r1_lo != 0u || (layer->reserved0 == 1u && r1_lo == 0u))
+            size_t epi_rec_bytes = (r1_lo != 0u || (layer->reserved0 == 1u && r1_lo == 0u))
                 ? sizeof(litenpu_channel_epilogue_t) : 0u;
             apply_cpu_post_lut_rows(
                 dst, (uint32_t)layer->out_h * (uint32_t)layer->out_w,
-                layer->out_c, dst_str, resolve_cpu_fused_lut(ctx, layer, epi_rec)
+                layer->out_c, dst_str, resolve_cpu_fused_lut(ctx, layer, epi_rec_bytes)
             );
         }
         return LITENPU_OK;
@@ -1702,16 +1755,123 @@ static int emit_static_hw_layer_into_ring(
     return LITENPU_OK;
 }
 
-int litenpu_run(
-    litenpu_context_t *ctx,
-    const void        *input_data,
-    void              *output_data)
+static inline bool rt_is_input_dir(uint8_t dir)
 {
-    if (ctx == NULL || ctx->hdr == NULL || ctx->arena == NULL) {
+    return (dir == (uint8_t)LITENPU_IO_DIR_INPUT || dir == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
+}
+
+static inline bool rt_is_output_dir(uint8_t dir)
+{
+    return (dir == (uint8_t)LITENPU_IO_DIR_OUTPUT || dir == (uint8_t)LITENPU_IO_DIR_STATE_INOUT);
+}
+
+static uint32_t rt_count_io_bindings(const litenpu_context_t *ctx, bool is_input)
+{
+    if (ctx == NULL || ctx->hdr == NULL) {
+        return 0u;
+    }
+    uint8_t io_cnt = (uint8_t)ctx->hdr->reserved_u8;
+    if (io_cnt == 0u) {
+        return 1u;
+    }
+    const litenpu_pkg_io_binding_t *bindings = rt_pkg_io_bindings(ctx->hdr);
+    if (bindings == NULL) {
+        return 0u;
+    }
+    uint32_t count = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)io_cnt; ++i) {
+        if (is_input ? rt_is_input_dir(bindings[i].direction) : rt_is_output_dir(bindings[i].direction)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static int rt_get_io_binding(
+    const litenpu_context_t  *ctx,
+    uint32_t                  idx,
+    bool                      is_input,
+    litenpu_pkg_io_binding_t *out)
+{
+    if (ctx == NULL || ctx->hdr == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-
     const litenpu_pkg_header_t *hdr = ctx->hdr;
+    uint8_t io_cnt = (uint8_t)hdr->reserved_u8;
+    if (io_cnt == 0u) {
+        if (idx != 0u) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        litenpu_memset(out, 0, sizeof(*out));
+        out->direction    = is_input ? (uint8_t)LITENPU_IO_DIR_INPUT : (uint8_t)LITENPU_IO_DIR_OUTPUT;
+        out->dtype        = is_input ? hdr->input_dtype  : hdr->output_dtype;
+        out->zp           = is_input ? hdr->input_zp     : hdr->output_zp;
+        out->arena_offset = is_input ? hdr->input_offset : hdr->output_offset;
+        out->byte_size    = is_input ? hdr->input_bytes  : hdr->output_bytes;
+        out->scale        = 1.0f;
+        return LITENPU_OK;
+    }
+    const litenpu_pkg_io_binding_t *bindings = rt_pkg_io_bindings(hdr);
+    if (bindings == NULL) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+    uint32_t match = 0u;
+    for (uint32_t i = 0u; i < (uint32_t)io_cnt; ++i) {
+        bool hit = is_input ? rt_is_input_dir(bindings[i].direction) : rt_is_output_dir(bindings[i].direction);
+        if (!hit) {
+            continue;
+        }
+        if (match == idx) {
+            *out = bindings[i];
+            return LITENPU_OK;
+        }
+        ++match;
+    }
+    return LITENPU_ERR_BOUNDS;
+}
+
+uint32_t litenpu_get_num_inputs(const litenpu_context_t *ctx)
+{
+    return rt_count_io_bindings(ctx, true);
+}
+
+uint32_t litenpu_get_num_outputs(const litenpu_context_t *ctx)
+{
+    return rt_count_io_bindings(ctx, false);
+}
+
+int litenpu_get_input_binding(
+    const litenpu_context_t  *ctx,
+    uint32_t                  idx,
+    litenpu_pkg_io_binding_t *out)
+{
+    return rt_get_io_binding(ctx, idx, true, out);
+}
+
+int litenpu_get_output_binding(
+    const litenpu_context_t  *ctx,
+    uint32_t                  idx,
+    litenpu_pkg_io_binding_t *out)
+{
+    return rt_get_io_binding(ctx, idx, false, out);
+}
+
+static int rt_run_internal(
+    litenpu_context_t *ctx,
+    const void        *input_data,
+    void              *output_data,
+    bool               is_multi_io,
+    uint32_t           num_inputs,
+    const void *const *input_ptrs,
+    uint32_t           num_outputs,
+    void *const       *output_ptrs)
+{
+    const litenpu_pkg_header_t     *hdr         = ctx->hdr;
+    const litenpu_pkg_io_binding_t *io_bindings = is_multi_io ? rt_pkg_io_bindings(hdr) : NULL;
+    if (is_multi_io && io_bindings == NULL) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+
     litenpu_memset(&ctx->last_stats, 0, sizeof(ctx->last_stats));
     litenpu_hw_reset_batch();
 
@@ -1844,7 +2004,33 @@ int litenpu_run(
         }
     }
 
-    if (input_data != NULL && hdr->input_bytes > 0u && !direct_in_cpu && !direct_in_hw) {
+    if (is_multi_io) {
+        uint32_t io_cnt = (uint32_t)(uint8_t)hdr->reserved_u8;
+        uint32_t in_idx = 0u;
+        for (uint32_t i = 0u; i < io_cnt; ++i) {
+            const litenpu_pkg_io_binding_t *b = &io_bindings[i];
+            if (!rt_is_input_dir(b->direction)) {
+                continue;
+            }
+            if (b->byte_size > 0u) {
+                if (input_ptrs != NULL && in_idx < num_inputs && input_ptrs[in_idx] != NULL) {
+                    if ((uintptr_t)input_ptrs[in_idx] != (uintptr_t)(ctx->arena + b->arena_offset)) {
+                        uint32_t t_io = litenpu_hal_read_cycles32();
+                        litenpu_memcpy(ctx->arena + b->arena_offset, input_ptrs[in_idx], (size_t)b->byte_size);
+                        ctx->last_stats.io_copy_cycles += (litenpu_hal_read_cycles32() - t_io);
+                    }
+                }
+                mark_interval(
+                    &ctx->arena_dirty_cpu_lo,
+                    &ctx->arena_dirty_cpu_hi,
+                    b->arena_offset,
+                    b->byte_size,
+                    false
+                );
+            }
+            ++in_idx;
+        }
+    } else if (input_data != NULL && hdr->input_bytes > 0u && !direct_in_cpu && !direct_in_hw) {
         if ((uintptr_t)input_data != (uintptr_t)(ctx->arena + hdr->input_offset)) {
             uint32_t t_io = litenpu_hal_read_cycles32();
             litenpu_memcpy(ctx->arena + hdr->input_offset, input_data, (size_t)hdr->input_bytes);
@@ -2329,7 +2515,27 @@ int litenpu_run(
         return final_frc;
     }
 
-    if (output_data != NULL && hdr->output_bytes > 0u && !direct_out_cpu && !direct_out_hw) {
+    if (is_multi_io) {
+        sync_arena_hw_to_cpu(ctx, &dirty_hw_lo, &dirty_hw_hi, NULL);
+        if (output_ptrs != NULL && num_outputs > 0u) {
+            uint32_t io_cnt  = (uint32_t)(uint8_t)hdr->reserved_u8;
+            uint32_t out_idx = 0u;
+            for (uint32_t i = 0u; i < io_cnt; ++i) {
+                const litenpu_pkg_io_binding_t *b = &io_bindings[i];
+                if (!rt_is_output_dir(b->direction)) {
+                    continue;
+                }
+                if (out_idx < num_outputs && output_ptrs[out_idx] != NULL && b->byte_size > 0u) {
+                    if ((uintptr_t)output_ptrs[out_idx] != (uintptr_t)(ctx->arena + b->arena_offset)) {
+                        uint32_t t_io = litenpu_hal_read_cycles32();
+                        litenpu_memcpy(output_ptrs[out_idx], ctx->arena + b->arena_offset, (size_t)b->byte_size);
+                        ctx->last_stats.io_copy_cycles += (litenpu_hal_read_cycles32() - t_io);
+                    }
+                }
+                ++out_idx;
+            }
+        }
+    } else if (output_data != NULL && hdr->output_bytes > 0u && !direct_out_cpu && !direct_out_hw) {
         sync_arena_hw_to_cpu(ctx, &dirty_hw_lo, &dirty_hw_hi, NULL);
         if ((uintptr_t)output_data != (uintptr_t)(ctx->arena + hdr->output_offset)) {
             uint32_t t_io = litenpu_hal_read_cycles32();
@@ -2343,6 +2549,55 @@ int litenpu_run(
     ctx->last_stats.total_cycles    = litenpu_hal_read_cycles32() - t_run0;
     ctx->last_stats.profiled_layers = prof_cnt;
     return LITENPU_OK;
+}
+
+int litenpu_run(
+    litenpu_context_t *ctx,
+    const void        *input_data,
+    void              *output_data)
+{
+    if (ctx == NULL || ctx->hdr == NULL || ctx->arena == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if ((uint8_t)ctx->hdr->reserved_u8 > 0u) {
+        uint32_t n_in  = litenpu_get_num_inputs(ctx);
+        uint32_t n_out = litenpu_get_num_outputs(ctx);
+        if (n_in != 1u || n_out != 1u) {
+            if (input_data != NULL || output_data != NULL) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            return rt_run_internal(ctx, NULL, NULL, true, 0u, NULL, 0u, NULL);
+        }
+        const void *in_arr[1]  = { input_data };
+        void       *out_arr[1] = { output_data };
+        return rt_run_internal(ctx, NULL, NULL, true, 1u, in_arr, 1u, out_arr);
+    }
+    return rt_run_internal(ctx, input_data, output_data, false, 0u, NULL, 0u, NULL);
+}
+
+int litenpu_run_multi(
+    litenpu_context_t *ctx,
+    uint32_t           num_inputs,
+    const void *const *input_ptrs,
+    uint32_t           num_outputs,
+    void *const       *output_ptrs)
+{
+    if (ctx == NULL || ctx->hdr == NULL || ctx->arena == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if ((num_inputs > 0u && input_ptrs == NULL) ||
+        (num_outputs > 0u && output_ptrs == NULL)) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    uint32_t n_in  = litenpu_get_num_inputs(ctx);
+    uint32_t n_out = litenpu_get_num_outputs(ctx);
+    if (num_inputs != n_in || num_outputs != n_out) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if ((uint8_t)ctx->hdr->reserved_u8 == 0u) {
+        return rt_run_internal(ctx, input_ptrs[0], output_ptrs[0], false, 0u, NULL, 0u, NULL);
+    }
+    return rt_run_internal(ctx, NULL, NULL, true, num_inputs, input_ptrs, num_outputs, output_ptrs);
 }
 
 void litenpu_get_last_stats(const litenpu_context_t *ctx, litenpu_run_stats_t *stats_out)

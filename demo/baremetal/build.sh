@@ -19,7 +19,12 @@ if [[ -f "${REPO_ROOT}/env.sh" ]]; then
     source "${REPO_ROOT}/env.sh"
 fi
 
-DEFAULT_OUT_DIR="${LITENPU_BUILD_DIR:-build}/demo_baremetal"
+_RAW_BUILD_DIR="${LITENPU_BUILD_DIR:-build}"
+if [[ "${_RAW_BUILD_DIR}" == /* ]]; then
+    DEFAULT_OUT_DIR="${_RAW_BUILD_DIR}/demo_baremetal"
+else
+    DEFAULT_OUT_DIR="${REPO_ROOT}/${_RAW_BUILD_DIR}/demo_baremetal"
+fi
 OUT_DIR="${OUTPUT_DIR:-${DEFAULT_OUT_DIR}}"
 
 TARGET_PY=""
@@ -538,6 +543,7 @@ boot_map = {}
 if payload_addr:
     boot_map["model_payload.bin"] = payload_addr
 boot_map["demo_baremetal.bin"] = boot_addr
+boot_map["bootargs"] = {"addr": boot_addr}
 
 (out_dir / "boot.json").write_text(json.dumps(boot_map, indent=2) + "\n", encoding="utf-8")
 PY

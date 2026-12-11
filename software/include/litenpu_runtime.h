@@ -16,6 +16,10 @@
 #include "litenpu_abi.h"
 #include "litenpu_hal.h"
 
+#ifndef LITENPU_ERR_INVALID_ARG
+#define LITENPU_ERR_INVALID_ARG (-19)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -105,6 +109,24 @@ int  litenpu_run(
     litenpu_context_t *ctx,
     const void        *input_data,
     void              *output_data);
+
+/* Multi-I/O Package Inspection & Execution */
+uint32_t litenpu_get_num_inputs(const litenpu_context_t *ctx);
+uint32_t litenpu_get_num_outputs(const litenpu_context_t *ctx);
+int      litenpu_get_input_binding(
+    const litenpu_context_t  *ctx,
+    uint32_t                  idx,
+    litenpu_pkg_io_binding_t *out);
+int      litenpu_get_output_binding(
+    const litenpu_context_t  *ctx,
+    uint32_t                  idx,
+    litenpu_pkg_io_binding_t *out);
+int      litenpu_run_multi(
+    litenpu_context_t *ctx,
+    uint32_t           num_inputs,
+    const void *const *input_ptrs,
+    uint32_t           num_outputs,
+    void *const       *output_ptrs);
 
 void litenpu_get_last_stats(const litenpu_context_t *ctx, litenpu_run_stats_t *stats_out);
 
