@@ -266,6 +266,16 @@ static void sb_put_hex32(demo_strbuf_t *sb, uint32_t val)
     }
 }
 
+static void sb_put_hex64(demo_strbuf_t *sb, uint64_t val)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    int shift;
+    sb_puts(sb, "0x");
+    for (shift = 60; shift >= 0; shift -= 4) {
+        sb_putc(sb, hex[(unsigned)((val >> (unsigned)shift) & 0xFULL)]);
+    }
+}
+
 static void demo_emit_log(
     litenpu_demo_log_fn log_fn,
     void               *log_ctx,
@@ -273,6 +283,160 @@ static void demo_emit_log(
 {
     if (log_fn != NULL) {
         log_fn(log_ctx, sb->buf);
+    }
+}
+
+static void demo_emit_post_hw_details(
+    litenpu_device_t          *dev,
+    const litenpu_core_caps_t *caps,
+    uint32_t                   num_cores,
+    litenpu_demo_log_fn        log_fn,
+    void                      *log_ctx)
+{
+    static const struct {
+        uint32_t    bit;
+        const char *name;
+    } k_feats[] = {
+        { LITENPU_FEAT_POINTWISE,   "POINTWISE" },
+        { LITENPU_FEAT_SPATIAL2D,   "SPATIAL2D" },
+        { LITENPU_FEAT_TRANSFORMER, "TRANSFORMER" },
+        { LITENPU_FEAT_LOWBIT,      "LOWBIT" }
+    };
+    static const struct {
+        uint8_t     dt;
+        const char *name;
+    } k_dtypes[] = {
+        { (uint8_t)LITENPU_DTYPE_INT8,  "INT8" },
+        { (uint8_t)LITENPU_DTYPE_UINT8, "UINT8" },
+        { (uint8_t)LITENPU_DTYPE_INT16, "INT16" },
+        { (uint8_t)LITENPU_DTYPE_INT32, "INT32" },
+        { (uint8_t)LITENPU_DTYPE_INT4,  "INT4" },
+        { (uint8_t)LITENPU_DTYPE_UINT4, "UINT4" },
+        { (uint8_t)LITENPU_DTYPE_FP16,  "FP16" },
+        { (uint8_t)LITENPU_DTYPE_BF16,  "BF16" },
+        { (uint8_t)LITENPU_DTYPE_FP32,  "FP32" }
+    };
+    demo_strbuf_t sb;
+    uint64_t int8_macs;
+    uint64_t w4a8_macs;
+    uint32_t c;
+    size_t i;
+    bool any_dt;
+
+    /* 1. HW-ARCH */
+    sb_init(&sb);
+    sb_puts(&sb, "[LITENPU-POST] HW-ARCH: abi=v");
+    sb_put_u64(&sb, (uint64_t)caps->abi_version);
+    sb_puts(&sb, " cores=");
+    sb_put_u64(&sb, (uint64_t)num_cores);
+    sb_puts(&sb, " mem=");
+    sb_puts(&sb, (caps->mem_is_device_local != 0u) ? "device-local-vram" : "shared-dram(zero-copy)");
+    sb_puts(&sb, " phys_addr_bits=");
+    sb_put_u64(&sb, (uint64_t)caps->phys_addr_bits);
+    sb_puts(&sb, " dma_offset=");
+    sb_put_hex64(&sb, caps->dma_phys_offset);
+    sb_puts(&sb, " vram_mib=");
+    sb_put_u64(&sb, caps->vram_bytes >> 20);
+    sb_puts(&sb, " (");
+    sb_put_hex64(&sb, caps->vram_bytes);
+    sb_puts(&sb, " B)");
+    demo_emit_log(log_fn, log_ctx, &sb);
+
+    /* 2. HW-DATAPATH */
+    int8_macs = (uint64_t)caps->simd_k * (uint64_t)caps->lanes_n;
+    w4a8_macs = ((caps->feature_mask & LITENPU_FEAT_LOWBIT) != 0u) ? (2ULL * int8_macs) : 0ULL;
+    sb_init(&sb);
+    sb_puts(&sb, "[LITENPU-POST] HW-DATAPATH: tile=");
+    sb_put_u64(&sb, (uint64_t)caps->tile_m);
+    sb_putc(&sb, 'x');
+    sb_put_u64(&sb, (uint64_t)caps->tile_n);
+    sb_putc(&sb, 'x');
+    sb_put_u64(&sb, (uint64_t)caps->tile_k);
+    sb_puts(&sb, " pe=");
+    sb_put_u64(&sb, (uint64_t)caps->simd_k);
+    sb_putc(&sb, 'x');
+    sb_put_u64(&sb, (uint64_t)caps->lanes_n);
+    sb_puts(&sb, " int8_macs_per_cyc=");
+    sb_put_u64(&sb, int8_macs);
+    sb_puts(&sb, " int8_ops_per_cyc=");
+    sb_put_u64(&sb, 2ULL * int8_macs);
+    sb_puts(&sb, " w4a8_macs_per_cyc=");
+    sb_put_u64(&sb, w4a8_macs);
+    sb_puts(&sb, " dma_bus=");
+    sb_put_u64(&sb, (uint64_t)caps->dma_bytes * 8ULL);
+    sb_puts(&sb, "b (");
+    sb_put_u64(&sb, (uint64_t)caps->dma_bytes);
+    sb_puts(&sb, "B/beat) onchip_scratchpad=");
+    sb_put_u64(&sb, (uint64_t)caps->onchip_kb);
+    sb_puts(&sb, "KiB (SpaceID=7)");
+    demo_emit_log(log_fn, log_ctx, &sb);
+
+    /* 3. HW-FEATURES */
+    sb_init(&sb);
+    sb_puts(&sb, "[LITENPU-POST] HW-FEATURES: mask=");
+    sb_put_hex32(&sb, caps->feature_mask);
+    sb_puts(&sb, " [CORE_BASE");
+    for (i = 0u; i < sizeof(k_feats) / sizeof(k_feats[0]); ++i) {
+        if ((caps->feature_mask & k_feats[i].bit) != 0u) {
+            sb_putc(&sb, ' ');
+            sb_puts(&sb, k_feats[i].name);
+        }
+    }
+    sb_puts(&sb, "] | dtypes=");
+    sb_put_hex32(&sb, caps->dtype_mask);
+    sb_puts(&sb, " [");
+    any_dt = false;
+    for (i = 0u; i < sizeof(k_dtypes) / sizeof(k_dtypes[0]); ++i) {
+        if ((caps->dtype_mask & (1u << k_dtypes[i].dt)) != 0u) {
+            if (any_dt) {
+                sb_putc(&sb, ' ');
+            }
+            sb_puts(&sb, k_dtypes[i].name);
+            any_dt = true;
+        }
+    }
+    if (!any_dt) {
+        sb_puts(&sb, "NONE");
+    }
+    sb_putc(&sb, ']');
+    demo_emit_log(log_fn, log_ctx, &sb);
+
+    /* 4. Per-core HW-CORE[c] */
+    for (c = 0u; c < num_cores; ++c) {
+        litenpu_core_caps_t cc;
+        litenpu_core_snapshot_t snap;
+        uint64_t slots;
+
+        demo_zero_bytes(&cc, sizeof(cc));
+        demo_zero_bytes(&snap, sizeof(snap));
+        if (litenpu_get_core_caps(dev, c, &cc) != LITENPU_OK) {
+            continue;
+        }
+        if (litenpu_diag_core_snapshot(dev, c, &snap) != LITENPU_OK) {
+            continue;
+        }
+        slots = (snap.cmdq_ring_order < 31u) ? (1ULL << snap.cmdq_ring_order) : 0ULL;
+
+        sb_init(&sb);
+        sb_puts(&sb, "[LITENPU-POST] HW-CORE[");
+        sb_put_u64(&sb, (uint64_t)c);
+        sb_puts(&sb, "]: ring_order=");
+        sb_put_u64(&sb, (uint64_t)snap.cmdq_ring_order);
+        sb_puts(&sb, " (");
+        sb_put_u64(&sb, slots);
+        sb_puts(&sb, " slots @ ");
+        sb_put_hex64(&sb, snap.cmdq_ring_base);
+        sb_puts(&sb, ") fifo_depth=");
+        sb_put_u64(&sb, (uint64_t)cc.cmdq_fifo_depth);
+        sb_puts(&sb, " max_ring_order=");
+        sb_put_u64(&sb, (uint64_t)cc.max_ring_order);
+        sb_puts(&sb, " irq_en=");
+        sb_put_hex32(&sb, snap.irq_enable);
+        sb_puts(&sb, " watchdog_cyc=");
+        sb_put_hex32(&sb, snap.dma_timeout_cycles);
+        sb_puts(&sb, " cmdq_status=");
+        sb_put_hex32(&sb, snap.cmdq_status);
+        demo_emit_log(log_fn, log_ctx, &sb);
     }
 }
 
@@ -2651,6 +2815,8 @@ int litenpu_demo_run_all(
         sb_puts(&sb, (caps.mem_is_device_local != 0u) ? "local" : "shared");
         demo_emit_log(log_fn, log_ctx, &sb);
     }
+
+    demo_emit_post_hw_details(dev, &caps, num_cores, log_fn, log_ctx);
 
     {
         demo_strbuf_t sb;

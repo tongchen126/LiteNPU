@@ -33,6 +33,7 @@ OBJ_DIR := $(OUT_DIR)/obj
 COMMON_SRCS := $(sort $(wildcard $(HERE)/common/*.c))
 BACKEND_SRCS := \
 	$(HERE)/backends/linux_platform.c \
+	$(HERE)/backends/linux_backends_init.c \
 	$(HERE)/backends/linux_file_io.c \
 	$(HERE)/backends/backend_linux_uio.c \
 	$(HERE)/backends/backend_pcie.c \
@@ -43,13 +44,18 @@ COMMON_OBJS  := $(patsubst $(HERE)/common/%.c,$(OBJ_DIR)/common_%.o,$(COMMON_SRC
 BACKEND_OBJS := $(patsubst $(HERE)/backends/%.c,$(OBJ_DIR)/backend_%.o,$(BACKEND_SRCS))
 LIB_OBJS     := $(COMMON_OBJS) $(BACKEND_OBJS)
 
-COMMON_CFLAGS  := -std=c99 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/common $(EXTRA_CFLAGS)
-BACKEND_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/common -I$(HERE)/backends $(EXTRA_CFLAGS)
+COMMON_CFLAGS  := -std=c99 -D_FILE_OFFSET_BITS=64 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/common $(EXTRA_CFLAGS)
+BACKEND_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/common -I$(HERE)/backends $(EXTRA_CFLAGS)
+TOOL_CFLAGS    := -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -Wall -Wextra -Werror -I$(HERE)/include $(EXTRA_CFLAGS)
 ADAPTER_CXXFLAGS := -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(REPO_ROOT)/adapters/executorch $(EXTRA_CXXFLAGS)
 LDFLAGS_SHARED := -shared -fPIC -pthread -lm $(EXTRA_LDFLAGS)
 
 LIB_STATIC := $(OUT_DIR)/liblitenpu.a
 LIB_SHARED := $(OUT_DIR)/liblitenpu.so
+
+DIAG_SRC   := $(HERE)/tools/litenpu_diag.c
+DIAG_OBJ   := $(OBJ_DIR)/tool_litenpu_diag.o
+DIAG_BIN   := $(OUT_DIR)/litenpu_diag
 
 ORT_PLUGIN_SRC := $(REPO_ROOT)/adapters/onnxruntime/litenpu_ort_custom_op.c
 ORT_PLUGIN_OBJ := $(OBJ_DIR)/adapter_litenpu_ort_custom_op.o
@@ -59,9 +65,11 @@ ET_BACKEND_SRC := $(REPO_ROOT)/adapters/executorch/litenpu_et_backend.cpp
 ET_BACKEND_OBJ := $(OBJ_DIR)/adapter_litenpu_et_backend.o
 ET_BACKEND_LIB := $(OUT_DIR)/liblitenpu_et.a
 
-.PHONY: all ort_plugin et_backend adapters clean
+.PHONY: all tools ort_plugin et_backend adapters clean
 
-all: $(LIB_STATIC) $(LIB_SHARED)
+all: $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN)
+
+tools: $(DIAG_BIN)
 
 ort_plugin: $(ORT_PLUGIN_SO)
 
@@ -84,6 +92,12 @@ $(LIB_STATIC): $(LIB_OBJS) | $(OUT_DIR)
 $(LIB_SHARED): $(LIB_OBJS) | $(OUT_DIR)
 	$(CC) -shared -Wl,-soname,liblitenpu.so -o $@ $(LIB_OBJS) -pthread -lm $(EXTRA_LDFLAGS)
 
+$(DIAG_OBJ): $(DIAG_SRC) | $(OBJ_DIR)
+	$(CC) $(TOOL_CFLAGS) -c $< -o $@
+
+$(DIAG_BIN): $(DIAG_OBJ) $(LIB_STATIC) | $(OUT_DIR)
+	$(CC) -O2 -o $@ $(DIAG_OBJ) $(LIB_STATIC) -pthread -lm $(EXTRA_LDFLAGS)
+
 $(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) | $(OBJ_DIR)
 	$(CC) $(BACKEND_CFLAGS) -I$(REPO_ROOT)/adapters/onnxruntime -c $< -o $@
 
@@ -97,4 +111,4 @@ $(ET_BACKEND_LIB): $(ET_BACKEND_OBJ) | $(OUT_DIR)
 	$(AR) rcs $@ $(ET_BACKEND_OBJ)
 
 clean:
-	$(RM) -rf $(OBJ_DIR) $(LIB_STATIC) $(LIB_SHARED) $(ORT_PLUGIN_SO) $(ET_BACKEND_LIB)
+	$(RM) -rf $(OBJ_DIR) $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN) $(ORT_PLUGIN_SO) $(ET_BACKEND_LIB)

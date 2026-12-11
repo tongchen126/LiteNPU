@@ -5,8 +5,15 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# RISC-V Soft-Core Linux (VexRiscvSMP) SoC & BIOS POST (`demo_post`) build script.
-# Requires `--target <PATH>` (unless `--reuse-soc-dir <DIR>` is specified).
+# Full self-contained RISC-V Soft-Core Linux (VexRiscvSMP) builder:
+#   - Elaborates/synthesizes any LiteX RISC-V Linux `--target` (or `--reuse-soc-dir`)
+#   - Builds/reuses cached RV32IMA musl toolchain, OpenSBI, Linux 6.6 + UIO `.ko`,
+#     and BusyBox via `build_system_images.sh`
+#   - Cross-compiles `liblitenpu.so`, `liblitenpu.a`, `litenpu_diag`, `demo_post`,
+#     and `demo_riscv_linux`
+#   - Compiles quantized ONNX/representative model + golden samples (`samples.bin`)
+#   - Packs `rootfs.cpio.gz`, patches & compiles `rv32.dts` -> `rv32.dtb`, and
+#     writes `boot.json` for `litex_term --serial-boot --images`
 #
 
 set -euo pipefail
@@ -18,14 +25,26 @@ if [[ -f "${REPO_ROOT}/env.sh" ]]; then
     source "${REPO_ROOT}/env.sh"
 fi
 
-DEFAULT_OUT_DIR="${LITENPU_BUILD_DIR:-build}/demo_riscv_linux"
+_RAW_BUILD_DIR="${LITENPU_BUILD_DIR:-build}"
+if [[ "${_RAW_BUILD_DIR}" == /* ]]; then
+    DEFAULT_OUT_DIR="${_RAW_BUILD_DIR}/demo_riscv_linux"
+else
+    DEFAULT_OUT_DIR="${REPO_ROOT}/${_RAW_BUILD_DIR}/demo_riscv_linux"
+fi
 OUT_DIR="${OUTPUT_DIR:-${DEFAULT_OUT_DIR}}"
+
 TARGET_PY=""
 REUSE_SOC_DIR=""
+ONNX_PATH=""
+SAMPLES_N="4"
+DMA_POOL_MB="64"
+BAUDRATE="115200"
+
 HAS_CSR_CSV=0
 HAS_CSR_JSON=0
 WANT_GATEWARE=1
 SKIP_HOST_SW=0
+SKIP_LINUX_IMAGE=0
 EXTRA_ARGS=()
 
 usage() {
@@ -33,70 +52,68 @@ usage() {
 Usage: $(basename "$0") --target <PATH> [OPTIONS...] [EXTRA_TARGET_ARGS...]
        $(basename "$0") --reuse-soc-dir <DIR> [OPTIONS...]
 
-Build a LiteNPU RISC-V Soft-Core Linux (VexRiscvSMP) SoC target (exporting
-csr.csv, soc.json, and gateware) and compile liblitenpu.a + demo_post (BIOS-style
-0-ULP + GOPS Power-On Self-Test) into <OUT_DIR>.
+Build a complete LiteNPU RISC-V Soft-Core Linux (VexRiscvSMP) deployment bundle
+into <OUT_DIR> (fpga.bit, bios.bin, opensbi.bin, Image, rv32.dtb,
+rootfs.cpio.gz, boot.json, liblitenpu.so, demo_post, litenpu_diag,
+demo_riscv_linux, and staged model bundle).
 
 Board-Swapping & Target Selection:
   --target <PATH>              LiteX RISC-V Linux SoC target Python script
                                (REQUIRED unless --reuse-soc-dir is specified).
-                               Swap boards cleanly by pointing --target to any
-                               board-compatible LiteX target script without
-                               modifying build.sh or runtime code.
                                Example: --target targets/xc7k70t_litenpu_riscv_linux.py
   --reuse-soc-dir <DIR>        Skip target elaboration/synthesis and reuse an
                                existing LiteX SoC build directory (copies
-                               csr.csv, soc.json, fpga.bit if present, then
-                               builds liblitenpu.a + demo_post).
+                               csr.csv, soc.json, bios.bin, fpga.bit if present).
   --output-dir <DIR>           Build output directory
                                (default: ${DEFAULT_OUT_DIR}, or \$OUTPUT_DIR).
   --no-compile-gateware        Elaborate SoC Verilog + csr.csv + soc.json only;
-                               skip Vivado bitstream synthesis/PnR (still builds
-                               liblitenpu.a + demo_post).
-  --skip-host-build            Skip building liblitenpu.a and demo_post.
+                               skip Vivado bitstream synthesis/PnR.
+  --no-compile                 Alias for --no-compile-gateware.
+  --skip-host-build            Skip building liblitenpu / demo_post / demo_riscv_linux
+                               (mainly for --skip-linux-image mode).
+  --skip-linux-image           Skip OpenSBI/Linux/rootfs assembly; build only SoC +
+                               host/cross liblitenpu, demo_post, litenpu_diag,
+                               demo_riscv_linux, rv32.dts/dtb, and model bundle.
+
+Model & Linux Bundle Options:
+  --onnx <PATH>                Optional quantized .onnx or precompiled .pkg.bin
+                               to stage into /usr/share/litenpu/model.pkg.bin
+                               (default: auto-builds hardware-matched QDQ ONNX).
+  --samples <N>                Number of golden samples in samples.bin (default: 4).
+  --dma-pool-mb <MB>           Device-Tree reserved-memory zero-copy NPU DMA pool
+                               size in MiB (default: 64).
+  --baudrate <N>               LiteUART serial console baudrate in DT bootargs
+                               (default: 115200).
 
 LiteNPU Hardware Architecture Flags (forwarded to <TARGET_PY> --build):
   --features <EXPR>            HWFeature capability bitmask preset or expression
                                (default: CNN). Choices: CORE_BASE, CNN, SEQ_TF,
-                               VIT, CNN+LOWBIT, FULL. Controls which optional
-                               hardware sub-engines (Pointwise, Spatial2D,
-                               Transformer, W4A8 LowBit) are synthesized vs LUT/
-                               DSP/BRAM area.
+                               VIT, CNN+LOWBIT, FULL.
   --num-cores <N>              Parallel TileEngine core instances 1..8 (default: 1).
-                               Scales DSP/BRAM/LUT linearly and enables multi-core
-                               CommandRing v2 load balancing.
   --tile-m <M>                 Output-stationary M tile height in rows (default: 16).
-                               Scales accumulator/output staging BRAM & LUT.
   --tile-n <N>                 Output-stationary N tile width in channels (default: 16).
-                               Must be a multiple of --lanes-n; scales accumulators.
   --tile-k <K>                 Reduction K sub-tile depth (default: 16).
-                               Must be a multiple of --simd-k; scales staging BRAM.
   --simd-k <K>                 SIMD INT8 dot-product width per PE lane (default: 8).
-                               Peak MACs/cycle = SIMD_K x LANES_N; scales DSP48/LUT.
   --lanes-n <N>                Parallel output-channel PE lanes (default: 8).
-                               Peak MACs/cycle = SIMD_K x LANES_N; scales DSP48/LUT.
   --onchip-arena-kb <KB>       Per-core synchronous BRAM activation scratchpad in
                                KiB (AddrSpaceID=7, default: 64, 0 disables).
-                               Trades BRAM36 blocks for DDR bandwidth savings.
-  --norm-max-row-bytes <BYTES> NormReduceEngine max row buffer width in bytes for
-                               LayerNorm/RMSNorm/Softmax (default: 4096).
-                               Affects BRAM allocation when TRANSFORMER is enabled.
-  --npu-clk-freq <HZ>          Optional async TileEngine clock frequency in Hz
-                               (e.g. 133333333 or 150e6). Inserts CDC bridges for
-                               higher NPU Fmax decoupled from sys_clk/DDR.
+  --norm-max-row-bytes <BYTES> NormReduceEngine max row buffer width in bytes
+                               (default: 4096).
+  --npu-clk-freq <HZ>          Optional async TileEngine clock frequency in Hz.
   --sys-clk-freq <HZ>          SoC system/Wishbone clock frequency in Hz
-                               (default: 100e6). Affects DDR/CPU/bus timing.
-  -h, --help                   Show this help message and exit.
+                               (default: 100e6).
+  -h, --help                   Show this help message and exit
 
 Software Build Environment Variables:
-  CROSS_CC / CC                C compiler for liblitenpu.a + demo_post (e.g.
-                               CROSS_CC=riscv64-unknown-linux-gnu-gcc; default:
-                               \${CC:-gcc} for host-buildable mock/debug mode).
-  CROSS_AR / AR                Archiver tool (default: derived or \${AR:-ar}).
+  CROSS_CC / CC                Compiler used when --skip-linux-image is set
+                               (default: \${CC:-gcc}).
+  CROSS_AR / AR                Archiver used when --skip-linux-image is set.
+  LITENPU_RISCV_*              System image cache overrides (see build_system_images.sh).
 
 Examples:
-  $(basename "$0") --target targets/xc7k70t_litenpu_riscv_linux.py --features VIT --num-cores 2 --no-compile-gateware
-  CROSS_CC=riscv64-unknown-linux-gnu-gcc $(basename "$0") --reuse-soc-dir build/soc_rv --output-dir build/rv_bundle
+  $(basename "$0") --target targets/xc7k70t_litenpu_riscv_linux.py --features CNN --num-cores 1
+  $(basename "$0") --reuse-soc-dir build/soc_rv --onnx path/to/model_int8.onnx --output-dir build/rv_bundle
+  $(basename "$0") --target targets/xc7k70t_litenpu_riscv_linux.py --no-compile-gateware --skip-linux-image
 EOF
 }
 
@@ -138,6 +155,46 @@ while [[ $# -gt 0 ]]; do
             ;;
         --output-dir=*)
             OUT_DIR="${1#*=}"
+            shift
+            ;;
+        --onnx)
+            require_arg "$#" "$1"
+            ONNX_PATH="$2"
+            shift 2
+            ;;
+        --onnx=*)
+            ONNX_PATH="${1#*=}"
+            shift
+            ;;
+        --samples)
+            require_arg "$#" "$1"
+            SAMPLES_N="$2"
+            shift 2
+            ;;
+        --samples=*)
+            SAMPLES_N="${1#*=}"
+            shift
+            ;;
+        --dma-pool-mb)
+            require_arg "$#" "$1"
+            DMA_POOL_MB="$2"
+            shift 2
+            ;;
+        --dma-pool-mb=*)
+            DMA_POOL_MB="${1#*=}"
+            shift
+            ;;
+        --baudrate)
+            require_arg "$#" "$1"
+            BAUDRATE="$2"
+            shift 2
+            ;;
+        --baudrate=*)
+            BAUDRATE="${1#*=}"
+            shift
+            ;;
+        --skip-linux-image)
+            SKIP_LINUX_IMAGE=1
             shift
             ;;
         --features|--num-cores|--tile-m|--tile-n|--tile-k|--simd-k|--lanes-n|\
@@ -199,6 +256,11 @@ if [[ -z "${REUSE_SOC_DIR}" ]]; then
     fi
 fi
 
+if [[ -n "${ONNX_PATH}" && ! -f "${ONNX_PATH}" ]]; then
+    echo "Error: --onnx model file not found: ${ONNX_PATH}" >&2
+    exit 1
+fi
+
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
@@ -217,6 +279,36 @@ copy_if_distinct() {
     return 1
 }
 
+build_demo_post() {
+    local cc_bin="$1"
+    local obj_dir="$2"
+    local lib_dir="$3"
+    local out_bin="$4"
+    local rpath_arg="$5"
+
+    mkdir -p "${obj_dir}"
+    "${cc_bin}" -std=c99 -O2 -Wall -Wextra -Werror \
+        -I"${REPO_ROOT}/driver/include" \
+        -I"${REPO_ROOT}/driver/common" \
+        -I"${REPO_ROOT}/demo/app_common" \
+        -c "${REPO_ROOT}/demo/app_common/litenpu_demo_suite.c" \
+        -o "${obj_dir}/litenpu_demo_suite.o"
+    "${cc_bin}" -std=c11 -O2 -Wall -Wextra -Werror \
+        -I"${REPO_ROOT}/driver/include" \
+        -I"${REPO_ROOT}/driver/common" \
+        -I"${REPO_ROOT}/demo/app_common" \
+        -c "${REPO_ROOT}/demo/app_common/post_host_main.c" \
+        -o "${obj_dir}/post_host_main.o"
+    "${cc_bin}" -O2 \
+        "${obj_dir}/post_host_main.o" \
+        "${obj_dir}/litenpu_demo_suite.o" \
+        -L"${lib_dir}" "-Wl,-rpath,${rpath_arg}" -llitenpu \
+        -pthread -lm \
+        -o "${out_bin}"
+}
+
+# 1. Stage or Elaborate/Synthesize SoC -------------------------------------------------------------
+
 if [[ -n "${REUSE_SOC_DIR}" ]]; then
     if [[ ! -d "${REUSE_SOC_DIR}" ]]; then
         echo "Error: --reuse-soc-dir directory does not exist: ${REUSE_SOC_DIR}" >&2
@@ -228,6 +320,12 @@ if [[ -n "${REUSE_SOC_DIR}" ]]; then
     done
     for cand in "${REUSE_SOC_DIR}/soc.json" "${REUSE_SOC_DIR}/soc/soc.json"; do
         copy_if_distinct "${cand}" "${OUT_DIR}/soc.json" && break || true
+    done
+    for cand in \
+        "${REUSE_SOC_DIR}/bios.bin" \
+        "${REUSE_SOC_DIR}/software/bios/bios.bin" \
+        "${REUSE_SOC_DIR}/soc/software/bios/bios.bin"; do
+        copy_if_distinct "${cand}" "${OUT_DIR}/bios.bin" && break || true
     done
     BIT_CAND="$(find "${REUSE_SOC_DIR}" -maxdepth 3 -type f -name '*.bit' | sort | head -n 1 || true)"
     if [[ -n "${BIT_CAND}" && -f "${BIT_CAND}" ]]; then
@@ -245,9 +343,14 @@ else
     if [[ "${HAS_CSR_JSON}" -eq 0 ]]; then
         CMD+=(--csr-json "${OUT_DIR}/soc.json")
     fi
-    CMD+=("${EXTRA_ARGS[@]}")
+    if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
+        CMD+=("${EXTRA_ARGS[@]}")
+    fi
     "${CMD[@]}"
 
+    if [[ -f "${OUT_DIR}/software/bios/bios.bin" ]]; then
+        copy_if_distinct "${OUT_DIR}/software/bios/bios.bin" "${OUT_DIR}/bios.bin"
+    fi
     if [[ -d "${OUT_DIR}/gateware" ]]; then
         BIT_CAND="$(find "${OUT_DIR}/gateware" -maxdepth 1 -type f -name '*.bit' | sort | head -n 1 || true)"
         if [[ -n "${BIT_CAND}" && -f "${BIT_CAND}" ]]; then
@@ -256,41 +359,287 @@ else
     fi
 fi
 
-if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
-    BUILD_CC="${CROSS_CC:-${CC:-gcc}}"
-    if [[ -n "${CROSS_AR:-}" ]]; then
-        BUILD_AR="${CROSS_AR}"
-    elif [[ -n "${CROSS_CC:-}" ]] && command -v "${CROSS_CC%-gcc}-ar" >/dev/null 2>&1; then
-        BUILD_AR="${CROSS_CC%-gcc}-ar"
-    else
-        BUILD_AR="${AR:-ar}"
+# 2. Skip-Linux-Image Mode (SoC + Host/Cross Userspace SW + DTS + Optional Model Bundle) -----------
+
+if [[ "${SKIP_LINUX_IMAGE}" -eq 1 ]]; then
+    if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
+        BUILD_CC="${CROSS_CC:-${CC:-gcc}}"
+        if [[ -n "${CROSS_AR:-}" ]]; then
+            BUILD_AR="${CROSS_AR}"
+        elif [[ -n "${CROSS_CC:-}" ]] && command -v "${CROSS_CC%-gcc}-ar" >/dev/null 2>&1; then
+            BUILD_AR="${CROSS_CC%-gcc}-ar"
+        else
+            BUILD_AR="${AR:-ar}"
+        fi
+
+        if command -v "${BUILD_CC}" >/dev/null 2>&1; then
+            echo "[build.sh] Building liblitenpu.{a,so}, litenpu_diag, demo_post, demo_riscv_linux with CC=${BUILD_CC}"
+            make -C "${REPO_ROOT}/driver" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" all
+            build_demo_post "${BUILD_CC}" "${OUT_DIR}/obj_post" "${OUT_DIR}" "${OUT_DIR}/demo_post" '$ORIGIN'
+            make -C "${REPO_ROOT}/demo/riscv_linux" \
+                CC="${BUILD_CC}" \
+                DRIVER_DIR="${OUT_DIR}" \
+                OUT_DIR="${OUT_DIR}" \
+                all
+        else
+            echo "[build.sh] Warning: compiler '${BUILD_CC}' not found on PATH; skipping software build." >&2
+        fi
     fi
 
-    if command -v "${BUILD_CC}" >/dev/null 2>&1; then
-        echo "[build.sh] Building liblitenpu.a and demo_post with CC=${BUILD_CC}"
-        make -C "${REPO_ROOT}/driver" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" all
-        mkdir -p "${OUT_DIR}/obj_post"
-        "${BUILD_CC}" -std=c99 -O2 -Wall -Wextra -Werror \
-            -I"${REPO_ROOT}/driver/include" \
-            -I"${REPO_ROOT}/driver/common" \
-            -I"${REPO_ROOT}/demo/app_common" \
-            -c "${REPO_ROOT}/demo/app_common/litenpu_demo_suite.c" \
-            -o "${OUT_DIR}/obj_post/litenpu_demo_suite.o"
-        "${BUILD_CC}" -std=c11 -O2 -Wall -Wextra -Werror \
-            -I"${REPO_ROOT}/driver/include" \
-            -I"${REPO_ROOT}/driver/common" \
-            -I"${REPO_ROOT}/demo/app_common" \
-            -c "${REPO_ROOT}/demo/app_common/post_host_main.c" \
-            -o "${OUT_DIR}/obj_post/post_host_main.o"
-        "${BUILD_CC}" -O2 \
-            "${OUT_DIR}/obj_post/post_host_main.o" \
-            "${OUT_DIR}/obj_post/litenpu_demo_suite.o" \
-            "${OUT_DIR}/liblitenpu.a" \
-            -pthread -lm \
-            -o "${OUT_DIR}/demo_post"
-    else
-        echo "[build.sh] Warning: compiler '${BUILD_CC}' not found on PATH; skipping demo_post build." >&2
+    if [[ -f "${OUT_DIR}/csr.csv" ]] && "${PYTHON_BIN}" -c "import numpy, onnx" >/dev/null 2>&1; then
+        MODEL_CMD=(
+            "${PYTHON_BIN}" "${SCRIPT_DIR}/prepare_model_bundle.py"
+            --csr-csv "${OUT_DIR}/csr.csv"
+            --out-dir "${OUT_DIR}"
+            --num-samples "${SAMPLES_N}"
+        )
+        if [[ -n "${ONNX_PATH}" ]]; then
+            MODEL_CMD+=(--onnx "${ONNX_PATH}")
+        fi
+        "${MODEL_CMD[@]}"
     fi
+
+    if [[ -f "${OUT_DIR}/soc.json" ]] && "${PYTHON_BIN}" -c "import litex.tools.litex_json2dts_linux" >/dev/null 2>&1; then
+        DTS_CMD=(
+            "${PYTHON_BIN}" "${SCRIPT_DIR}/gen_dts.py"
+            --soc-json "${OUT_DIR}/soc.json"
+            --out-dts "${OUT_DIR}/rv32.dts"
+            --dma-pool-mb "${DMA_POOL_MB}"
+            --baudrate "${BAUDRATE}"
+        )
+        if command -v dtc >/dev/null 2>&1; then
+            DTS_CMD+=(--out-dtb "${OUT_DIR}/rv32.dtb")
+        fi
+        "${DTS_CMD[@]}"
+    fi
+
+    echo "[build.sh] RISC-V Linux partial bundle (--skip-linux-image) staged in: ${OUT_DIR}"
+    exit 0
 fi
 
-echo "[build.sh] RISC-V Linux demo bundle staged in: ${OUT_DIR}"
+# 3. Full RISC-V Linux Pipeline --------------------------------------------------------------------
+
+[[ -f "${OUT_DIR}/csr.csv" ]] || { echo "Error: csr.csv missing in ${OUT_DIR}" >&2; exit 1; }
+[[ -f "${OUT_DIR}/soc.json" ]] || { echo "Error: soc.json missing in ${OUT_DIR}" >&2; exit 1; }
+
+SYS_ENV_FILE="${OUT_DIR}/sys_images.env"
+"${SCRIPT_DIR}/build_system_images.sh" --out-env "${SYS_ENV_FILE}"
+# shellcheck disable=SC1090
+source "${SYS_ENV_FILE}"
+
+# 4. Cross-Compile Userspace Stack (liblitenpu, litenpu_diag, demo_post, demo_riscv_linux) ---------
+
+TARGET_SW_DIR="${OUT_DIR}/target_sw"
+mkdir -p "${TARGET_SW_DIR}"
+
+echo "[build.sh] Cross-compiling liblitenpu, litenpu_diag, demo_post, demo_riscv_linux (RV32IMA musl)"
+make -C "${REPO_ROOT}/driver" \
+    OUT_DIR="${TARGET_SW_DIR}" \
+    CC="${RV32_CC}" \
+    AR="${RV32_AR}" \
+    clean all
+
+build_demo_post \
+    "${RV32_CC}" \
+    "${TARGET_SW_DIR}/obj_post" \
+    "${TARGET_SW_DIR}" \
+    "${TARGET_SW_DIR}/demo_post" \
+    '$ORIGIN:$ORIGIN/../lib'
+
+make -C "${REPO_ROOT}/demo/riscv_linux" \
+    CC="${RV32_CC}" \
+    DRIVER_DIR="${TARGET_SW_DIR}" \
+    OUT_DIR="${TARGET_SW_DIR}" \
+    EXTRA_LDFLAGS='-Wl,-rpath,\$$ORIGIN:\$$ORIGIN/../lib' \
+    clean all
+
+# 5. Prepare Model & Golden Samples Bundle ---------------------------------------------------------
+
+MODEL_CMD=(
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/prepare_model_bundle.py"
+    --csr-csv "${OUT_DIR}/csr.csv"
+    --out-dir "${OUT_DIR}"
+    --num-samples "${SAMPLES_N}"
+)
+if [[ -n "${ONNX_PATH}" ]]; then
+    MODEL_CMD+=(--onnx "${ONNX_PATH}")
+fi
+"${MODEL_CMD[@]}"
+
+# 6. Assemble Rootfs & Pack rootfs.cpio.gz ---------------------------------------------------------
+
+ROOTFS_DIR="${OUT_DIR}/rootfs"
+rm -rf "${ROOTFS_DIR}"
+mkdir -p "${ROOTFS_DIR}"
+cp -a "${BUSYBOX_ROOT}/." "${ROOTFS_DIR}/"
+
+mkdir -p \
+    "${ROOTFS_DIR}/bin" \
+    "${ROOTFS_DIR}/sbin" \
+    "${ROOTFS_DIR}/etc" \
+    "${ROOTFS_DIR}/proc" \
+    "${ROOTFS_DIR}/sys" \
+    "${ROOTFS_DIR}/dev" \
+    "${ROOTFS_DIR}/dev/pts" \
+    "${ROOTFS_DIR}/tmp" \
+    "${ROOTFS_DIR}/lib" \
+    "${ROOTFS_DIR}/lib/modules" \
+    "${ROOTFS_DIR}/usr/bin" \
+    "${ROOTFS_DIR}/usr/lib" \
+    "${ROOTFS_DIR}/usr/include/litenpu" \
+    "${ROOTFS_DIR}/usr/share/litenpu"
+
+cp -f "${SCRIPT_DIR}/rootfs_overlay/init" "${ROOTFS_DIR}/init"
+chmod 0755 "${ROOTFS_DIR}/init"
+
+LIBC_SO_SRC=""
+for cand in "${RV32_SYSROOT}/usr/lib/libc.so" "${RV32_SYSROOT}/lib/libc.so"; do
+    if [[ -f "${cand}" ]]; then
+        LIBC_SO_SRC="${cand}"
+        break
+    fi
+done
+[[ -n "${LIBC_SO_SRC}" ]] || { echo "Error: musl libc.so not found in RV32_SYSROOT=${RV32_SYSROOT}" >&2; exit 1; }
+cp -fL "${LIBC_SO_SRC}" "${ROOTFS_DIR}/lib/libc.so"
+chmod 0755 "${ROOTFS_DIR}/lib/libc.so"
+ln -sf libc.so "${ROOTFS_DIR}/lib/ld-musl-riscv32-sf.so.1"
+ln -sf ../../lib/libc.so "${ROOTFS_DIR}/usr/lib/libc.so"
+printf '/usr/lib\n/lib\n' > "${ROOTFS_DIR}/etc/ld-musl-riscv32-sf.path"
+
+cp -f "${MODULES_DIR}/uio.ko" "${ROOTFS_DIR}/lib/modules/uio.ko"
+cp -f "${MODULES_DIR}/uio_pdrv_genirq.ko" "${ROOTFS_DIR}/lib/modules/uio_pdrv_genirq.ko"
+
+cp -f "${TARGET_SW_DIR}/liblitenpu.so" "${ROOTFS_DIR}/usr/lib/liblitenpu.so"
+cp -f "${TARGET_SW_DIR}/liblitenpu.a" "${ROOTFS_DIR}/usr/lib/liblitenpu.a"
+cp -f "${REPO_ROOT}/driver/include/"*.h "${ROOTFS_DIR}/usr/include/litenpu/"
+
+for bin_name in demo_post litenpu_diag demo_riscv_linux; do
+    cp -f "${TARGET_SW_DIR}/${bin_name}" "${ROOTFS_DIR}/usr/bin/${bin_name}"
+    chmod 0755 "${ROOTFS_DIR}/usr/bin/${bin_name}"
+done
+
+if command -v "${RV32_STRIP}" >/dev/null 2>&1; then
+    "${RV32_STRIP}" --strip-unneeded \
+        "${ROOTFS_DIR}/lib/libc.so" \
+        "${ROOTFS_DIR}/usr/lib/liblitenpu.so" \
+        "${ROOTFS_DIR}/usr/bin/demo_post" \
+        "${ROOTFS_DIR}/usr/bin/litenpu_diag" \
+        "${ROOTFS_DIR}/usr/bin/demo_riscv_linux" 2>/dev/null || true
+fi
+
+for mf in model.onnx model.pkg.bin samples.bin model_info.json; do
+    if [[ -f "${OUT_DIR}/${mf}" ]]; then
+        cp -f "${OUT_DIR}/${mf}" "${ROOTFS_DIR}/usr/share/litenpu/${mf}"
+    fi
+done
+
+cat > "${ROOTFS_DIR}/etc/passwd" <<'EOF'
+root:x:0:0:root:/root:/bin/sh
+EOF
+cat > "${ROOTFS_DIR}/etc/group" <<'EOF'
+root:x:0:
+EOF
+printf 'litenpu-rv32\n' > "${ROOTFS_DIR}/etc/hostname"
+cat > "${ROOTFS_DIR}/etc/inittab" <<'EOF'
+::sysinit:/init
+ttyLXU0::respawn:/bin/sh
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/umount -a -r
+EOF
+
+mknod -m 600 "${ROOTFS_DIR}/dev/console" c 5 1 2>/dev/null || true
+mknod -m 666 "${ROOTFS_DIR}/dev/null" c 1 3 2>/dev/null || true
+mknod -m 666 "${ROOTFS_DIR}/dev/zero" c 1 5 2>/dev/null || true
+
+(
+    cd "${ROOTFS_DIR}"
+    find . -print0 | LC_ALL=C sort -z | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "${OUT_DIR}/rootfs.cpio.gz"
+)
+
+# 7. Stage System Images & Top-Level Inspection Artifacts -------------------------------------------
+
+copy_if_distinct "${OPENSBI_BIN}" "${OUT_DIR}/opensbi.bin"
+copy_if_distinct "${KERNEL_IMAGE}" "${OUT_DIR}/Image"
+copy_if_distinct "${MODULES_DIR}/uio.ko" "${OUT_DIR}/uio.ko"
+copy_if_distinct "${MODULES_DIR}/uio_pdrv_genirq.ko" "${OUT_DIR}/uio_pdrv_genirq.ko"
+for art in liblitenpu.so liblitenpu.a demo_post litenpu_diag demo_riscv_linux; do
+    copy_if_distinct "${TARGET_SW_DIR}/${art}" "${OUT_DIR}/${art}"
+done
+
+# 8. Generate Device Tree (.dts/.dtb) & Validate Memory Layout + Write boot.json -------------------
+
+INITRD_START_HEX="$("${PYTHON_BIN}" - "${OUT_DIR}/soc.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+soc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+main_ram_base = int(soc["memories"]["main_ram"]["base"])
+print(f"0x{main_ram_base + 0x01000000:08x}")
+PY
+)"
+
+"${PYTHON_BIN}" "${SCRIPT_DIR}/gen_dts.py" \
+    --soc-json "${OUT_DIR}/soc.json" \
+    --out-dts "${OUT_DIR}/rv32.dts" \
+    --out-dtb "${OUT_DIR}/rv32.dtb" \
+    --dma-pool-mb "${DMA_POOL_MB}" \
+    --baudrate "${BAUDRATE}" \
+    --initrd-start "${INITRD_START_HEX}" \
+    --initrd-file "${OUT_DIR}/rootfs.cpio.gz"
+
+"${PYTHON_BIN}" - "${OUT_DIR}" "${DMA_POOL_MB}" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+dma_pool_mb = int(sys.argv[2])
+
+soc = json.loads((out_dir / "soc.json").read_text(encoding="utf-8"))
+main_ram_base = int(soc["memories"]["main_ram"]["base"])
+main_ram_size = int(soc["memories"]["main_ram"]["size"])
+
+image_addr   = main_ram_base + 0x00000000
+dtb_addr     = main_ram_base + 0x00ef0000
+opensbi_addr = main_ram_base + 0x00f00000
+initrd_addr  = main_ram_base + 0x01000000
+
+image_sz   = (out_dir / "Image").stat().st_size
+dtb_sz     = (out_dir / "rv32.dtb").stat().st_size
+opensbi_sz = (out_dir / "opensbi.bin").stat().st_size
+initrd_sz  = (out_dir / "rootfs.cpio.gz").stat().st_size
+
+if image_sz >= 0x00ef0000:
+    raise SystemExit(f"Error: Image ({image_sz} B) exceeds 0x00ef0000 slot before rv32.dtb.")
+if dtb_sz >= 0x00010000:
+    raise SystemExit(f"Error: rv32.dtb ({dtb_sz} B) exceeds 0x00010000 slot before opensbi.bin.")
+if opensbi_sz >= 0x00100000:
+    raise SystemExit(f"Error: opensbi.bin ({opensbi_sz} B) exceeds 0x00100000 slot before rootfs.cpio.gz.")
+
+pool_bytes = min(dma_pool_mb * 1024 * 1024, main_ram_size // 4) & ~0xFFF
+pool_base = main_ram_base + main_ram_size - pool_bytes
+if initrd_addr + initrd_sz > pool_base:
+    raise SystemExit(
+        f"Error: rootfs.cpio.gz [0x{initrd_addr:08x}, 0x{initrd_addr + initrd_sz:08x}) "
+        f"collides with reserved-memory DMA pool [0x{pool_base:08x}, 0x{pool_base + pool_bytes:08x})."
+    )
+
+# opensbi.bin MUST be listed last so LiteX BIOS jumps to OpenSBI!
+boot_map = {
+    "Image": f"0x{image_addr:08x}",
+    "rv32.dtb": f"0x{dtb_addr:08x}",
+    "rootfs.cpio.gz": f"0x{initrd_addr:08x}",
+    "opensbi.bin": f"0x{opensbi_addr:08x}",
+    "bootargs": {"addr": f"0x{opensbi_addr:08x}"},
+}
+(out_dir / "boot.json").write_text(json.dumps(boot_map, indent=2) + "\n", encoding="utf-8")
+
+print(
+    f"[build.sh] Memory map verified: Image={image_sz}B@0x{image_addr:08x}, "
+    f"dtb={dtb_sz}B@0x{dtb_addr:08x}, initrd={initrd_sz}B@0x{initrd_addr:08x}, "
+    f"opensbi={opensbi_sz}B@0x{opensbi_addr:08x}, dma_pool=[0x{pool_base:08x},0x{pool_base+pool_bytes:08x})"
+)
+PY
+
+echo "[build.sh] RISC-V Linux deployment bundle staged in: ${OUT_DIR}"

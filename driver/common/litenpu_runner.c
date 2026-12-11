@@ -2831,7 +2831,10 @@ static int runner_validate_layer_bounds(
             }
 
             if ((layer->flags & LITENPU_LAYER_FLAG_SPATIAL_IM2COL) != 0u) {
-                if ((s1_str % (uint64_t)dma_bytes) != 0ULL || s1_str < (uint64_t)tk) {
+                uint64_t s1_rem = ((dma_bytes & (dma_bytes - 1u)) == 0u)
+                    ? (s1_str & (uint64_t)(dma_bytes - 1u))
+                    : (s1_str - runner_udiv64(s1_str, (uint64_t)dma_bytes) * (uint64_t)dma_bytes);
+                if (s1_rem != 0ULL || s1_str < (uint64_t)tk) {
                     return LITENPU_ERR_BOUNDS;
                 }
             } else if ((layer->flags & LITENPU_LAYER_FLAG_IM2COL_NEEDED) != 0u) {

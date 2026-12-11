@@ -1,0 +1,96 @@
+#!/bin/sh
+#
+# This file is part of LiteNPU.
+#
+# Copyright (c) 2026 LiteNPU Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# PID 1 init script for LiteNPU RISC-V Soft-Core Linux (VexRiscv-SMP).
+#
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+export LD_LIBRARY_PATH="/usr/lib:/lib"
+
+mkdir -p /proc /sys /dev /tmp /dev/pts
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+
+[ -e /dev/console ] || mknod -m 600 /dev/console c 5 1 2>/dev/null || true
+[ -e /dev/null ]    || mknod -m 666 /dev/null c 1 3 2>/dev/null || true
+[ -e /dev/zero ]    || mknod -m 666 /dev/zero c 1 5 2>/dev/null || true
+
+echo "========================================================================"
+echo "LiteNPU RISC-V Soft-Core Linux (VexRiscv-SMP Sv32) Booting..."
+echo "========================================================================"
+
+if [ ! -d /sys/module/uio ] && [ -f /lib/modules/uio.ko ]; then
+    echo "[init] Loading /lib/modules/uio.ko"
+    insmod /lib/modules/uio.ko || echo "[init] Warning: insmod uio.ko failed"
+fi
+
+if [ ! -d /sys/module/uio_pdrv_genirq ] && [ -f /lib/modules/uio_pdrv_genirq.ko ]; then
+    echo "[init] Loading /lib/modules/uio_pdrv_genirq.ko of_id=generic-uio"
+    insmod /lib/modules/uio_pdrv_genirq.ko of_id=generic-uio || \
+        echo "[init] Warning: insmod uio_pdrv_genirq.ko failed"
+fi
+
+if [ ! -e /sys/class/uio/uio0 ] && [ -d /sys/bus/platform/drivers/uio_pdrv_genirq ]; then
+    for pdev in /sys/bus/platform/devices/*.litenpu*; do
+        [ -e "${pdev}" ] || continue
+        [ -e "${pdev}/driver" ] && continue
+        pdev_name="${pdev##*/}"
+        echo uio_pdrv_genirq > "${pdev}/driver_override" 2>/dev/null || true
+        echo "${pdev_name}" > /sys/bus/platform/drivers/uio_pdrv_genirq/bind 2>/dev/null || true
+    done
+fi
+
+echo "[init] Discovered UIO devices:"
+found_uio=0
+for uio_dir in /sys/class/uio/uio*; do
+    [ -e "${uio_dir}" ] || continue
+    found_uio=1
+    uio_dev="${uio_dir##*/}"
+    uio_name="$(cat "${uio_dir}/name" 2>/dev/null || echo unknown)"
+    echo "  /dev/${uio_dev} -> ${uio_name}"
+done
+if [ "${found_uio}" -eq 0 ]; then
+    echo "  (no /sys/class/uio/uio* entries found)"
+fi
+ls -l /dev/uio* 2>/dev/null || echo "  (no /dev/uio* device nodes found)"
+
+echo "------------------------------------------------------------------------"
+echo "[init] Running BIOS-style Hardware POST (/usr/bin/demo_post --uri uio://)"
+echo "------------------------------------------------------------------------"
+if grep -q "litenpu.skip_post=1" /proc/cmdline 2>/dev/null; then
+    echo "[init] Skipping boot-time demo_post (litenpu.skip_post=1)"
+elif [ -x /usr/bin/demo_post ]; then
+    /usr/bin/demo_post --uri uio://
+    post_rc=$?
+    echo "[init] demo_post finished with exit code ${post_rc}"
+else
+    echo "[init] Warning: /usr/bin/demo_post not found"
+fi
+
+echo "========================================================================"
+echo "Staged LiteNPU Model Bundle:"
+echo "  Package : /usr/share/litenpu/model.pkg.bin"
+echo "  Samples : /usr/share/litenpu/samples.bin"
+if [ -f /usr/share/litenpu/model_info.json ]; then
+    echo "  Metadata: /usr/share/litenpu/model_info.json"
+fi
+echo ""
+echo "Interactive Commands:"
+echo "  demo_riscv_linux --uri uio://"
+echo "  litenpu_diag --uri uio://"
+echo "  demo_post --uri uio://"
+echo "========================================================================"
+
+if command -v setsid >/dev/null 2>&1 && command -v cttyhack >/dev/null 2>&1; then
+    exec setsid cttyhack /bin/sh
+fi
+exec /bin/sh </dev/console >/dev/console 2>&1

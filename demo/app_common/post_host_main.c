@@ -18,13 +18,13 @@
 
 #include "litenpu_demo_suite.h"
 #include "litenpu_driver.h"
-#include "litenpu_internal.h"
 #include "litenpu_linux.h"
+#include "litenpu_scheduler.h"
 
 static void post_print_usage(const char *prog)
 {
     printf(
-        "Usage: %s [--uri <URI>] [--quiet] [-h|--help]\n"
+        "Usage: %s [--uri <URI>] [--quiet] [--no-irq] [-h|--help]\n"
         "\n"
         "Run the LiteNPU BIOS-style Hardware Power-On Self-Test (0-ULP + GOPS).\n"
         "\n"
@@ -32,6 +32,7 @@ static void post_print_usage(const char *prog)
         "  --uri <URI>   Device URI (examples: uio://0, pcie://0, devmem://0x..., mock://)\n"
         "                (default: mock://)\n"
         "  --quiet       Suppress per-workload log lines (still prints final BIOS POST summary)\n"
+        "  --no-irq      Disable interrupt-driven wait_irq and use polling fallback\n"
         "  -h, --help    Show this help message and exit\n",
         (prog != NULL) ? prog : "demo_post");
 }
@@ -49,24 +50,16 @@ static void post_log_cb(void *ctx, const char *msg)
     fflush(stdout);
 }
 
-static void post_register_all_linux_backends(void)
-{
-    (void)litenpu_register_backend("uio", litenpu_backend_linux_uio_ops());
-    (void)litenpu_register_backend("linux_uio", litenpu_backend_linux_uio_ops());
-    (void)litenpu_register_backend("devmem", litenpu_backend_linux_uio_ops());
-    (void)litenpu_register_backend("pcie", litenpu_backend_pcie_ops());
-    (void)litenpu_register_backend("pcie_linux", litenpu_backend_pcie_ops());
-    (void)litenpu_register_backend("mock", litenpu_backend_mock_ops());
-}
-
 int main(int argc, char **argv)
 {
     const char *uri = "mock://";
     bool quiet = false;
+    bool enable_irqs = true;
     int i;
     litenpu_device_cfg_t dev_cfg;
     litenpu_device_t *dev = NULL;
     litenpu_demo_summary_t summary;
+    litenpu_sched_stats_t sched_stats;
     int rc;
     bool pass;
     uint32_t c;
@@ -78,6 +71,10 @@ int main(int argc, char **argv)
         }
         if (strcmp(argv[i], "--quiet") == 0) {
             quiet = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--no-irq") == 0) {
+            enable_irqs = false;
             continue;
         }
         if (strcmp(argv[i], "--uri") == 0) {
@@ -100,9 +97,16 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    post_register_all_linux_backends();
+    rc = litenpu_linux_init();
+    if (rc != LITENPU_OK) {
+        fprintf(stderr,
+                "[LITENPU-POST] FAIL: litenpu_linux_init() returned rc=%d (%s)\n",
+                rc, litenpu_strerror(rc));
+        return 1;
+    }
 
     litenpu_device_cfg_init_default(&dev_cfg);
+    dev_cfg.enable_irqs = enable_irqs;
     (void)litenpu_linux_get_platform_hooks(&dev_cfg.platform_hooks);
 
     if (!quiet) {
@@ -119,11 +123,18 @@ int main(int argc, char **argv)
     }
 
     memset(&summary, 0, sizeof(summary));
+    memset(&sched_stats, 0, sizeof(sched_stats));
     rc = litenpu_demo_run_all(dev, post_log_cb, &quiet, &summary);
+    (void)litenpu_get_sched_stats(dev, &sched_stats);
 
     printf("[LITENPU-POST] PER_CORE_JOBS");
     for (c = 0u; c < summary.num_cores && c < 8u; ++c) {
         printf(" core%u=%" PRIu64, c, summary.per_core_completed[c]);
+    }
+    printf("\n");
+    printf("[LITENPU-POST] PER_CORE_IRQS");
+    for (c = 0u; c < summary.num_cores && c < 8u; ++c) {
+        printf(" core%u=%" PRIu64, c, sched_stats.cores[c].irq_wakeups);
     }
     printf("\n");
 

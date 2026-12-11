@@ -24,6 +24,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -55,6 +56,7 @@ typedef struct {
     uint32_t           num_cores;
     uio_core_map_t     cores[LITENPU_MAX_CORES];
     int                mem_fd;
+    int                pool_mem_fd;
     void              *pool_map_base;
     size_t             pool_map_len;
     uint8_t           *pool_vaddr;
@@ -62,6 +64,7 @@ typedef struct {
     uint64_t           pool_bytes;
     uint64_t           dma_phys_offset;
     uint8_t            mem_is_device_local;
+    bool               use_vexriscv_dcache_flush;
     uio_mem_block_t   *blocks;
     uint32_t           num_blocks;
     uint32_t           cap_blocks;
@@ -86,6 +89,8 @@ typedef struct {
     uint32_t csr_stride;
     uint8_t  device_local;
     bool     has_device_local;
+    bool     cached_mem;
+    int      cache_sync_mode; /* 0=auto, 1=fence, 2=vexriscv */
 } uio_uri_opts_t;
 
 /* Helpers -------------------------------------------------------------------------------------- */
@@ -208,6 +213,45 @@ static bool uio_read_dt_u32(const char *path, uint32_t *out)
     return true;
 }
 
+static bool uio_dt_prop_icontains(const char *path, const char *needle)
+{
+    char buf[256];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n;
+    ssize_t i;
+    if (fd < 0) {
+        return false;
+    }
+    n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    for (i = 0; i < n; ++i) {
+        if (buf[i] == '\0') {
+            buf[i] = ' ';
+        }
+    }
+    buf[(size_t)n] = '\0';
+    return uio_str_icontains(buf, needle);
+}
+
+static bool uio_dt_reserved_is_blacklisted(const char *name, const char *compat_path)
+{
+    static const char *const k_blacklist[] = {
+        "opensbi", "mmode_resv", "pmp", "atf", "bl31",
+        "secmon", "optee", "ramoops", "pstore"
+    };
+    size_t i;
+    for (i = 0u; i < sizeof(k_blacklist) / sizeof(k_blacklist[0]); ++i) {
+        if (uio_str_icontains(name, k_blacklist[i]) ||
+            uio_dt_prop_icontains(compat_path, k_blacklist[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void uio_parse_uri(const char *uri, uio_uri_opts_t *opts)
 {
     const char *sep;
@@ -294,6 +338,16 @@ static void uio_parse_uri(const char *uri, uio_uri_opts_t *opts)
             } else if (strcmp(k, "device_local") == 0 && uio_parse_u64(v, &val)) {
                 opts->device_local     = (val != 0ULL) ? 1u : 0u;
                 opts->has_device_local = true;
+            } else if (strcmp(k, "cached") == 0 && uio_parse_u64(v, &val)) {
+                opts->cached_mem = (val != 0ULL);
+            } else if (strcmp(k, "cache_sync") == 0) {
+                if (strcasecmp(v, "vexriscv") == 0) {
+                    opts->cache_sync_mode = 2;
+                } else if (strcasecmp(v, "fence") == 0) {
+                    opts->cache_sync_mode = 1;
+                } else if (strcasecmp(v, "auto") == 0) {
+                    opts->cache_sync_mode = 0;
+                }
             }
         }
     }
@@ -307,6 +361,9 @@ static bool uio_probe_dt_reserved_mem(uint64_t *base_out, uint64_t *size_out, ui
     };
     size_t r;
 
+    *base_out    = 0ULL;
+    *size_out    = 0ULL;
+    *dma_off_out = 0ULL;
     *has_dma_off = false;
     for (r = 0u; r < sizeof(dt_roots) / sizeof(dt_roots[0]); ++r) {
         char rm_dir[256];
@@ -316,9 +373,10 @@ static bool uio_probe_dt_reserved_mem(uint64_t *base_out, uint64_t *size_out, ui
         uint32_t sc = 2u;
         DIR *d;
         struct dirent *ent;
-        bool found = false;
-        uint64_t cand_base = 0ULL;
-        uint64_t cand_size = 0ULL;
+        int best_prio = 0;
+        bool best_nomap = false;
+        uint64_t best_base = 0ULL;
+        uint64_t best_size = 0ULL;
 
         snprintf(rm_dir, sizeof(rm_dir), "%s/reserved-memory", dt_roots[r]);
         d = opendir(rm_dir);
@@ -335,16 +393,22 @@ static bool uio_probe_dt_reserved_mem(uint64_t *base_out, uint64_t *size_out, ui
 
         while ((ent = readdir(d)) != NULL) {
             char reg_path[1024];
+            char compat_path[1024];
+            char nomap_path[1024];
             uint8_t reg_buf[32];
             int fd;
             ssize_t n;
             size_t need = (size_t)(ac + sc) * 4u;
             uint64_t b, sz;
+            bool has_nomap;
+            int prio = 0;
 
             if (ent->d_name[0] == '.' || ent->d_name[0] == '#') {
                 continue;
             }
-            if (snprintf(reg_path, sizeof(reg_path), "%s/%s/reg", rm_dir, ent->d_name) >= (int)sizeof(reg_path)) {
+            if (snprintf(reg_path, sizeof(reg_path), "%s/%s/reg", rm_dir, ent->d_name) >= (int)sizeof(reg_path) ||
+                snprintf(compat_path, sizeof(compat_path), "%s/%s/compatible", rm_dir, ent->d_name) >= (int)sizeof(compat_path) ||
+                snprintf(nomap_path, sizeof(nomap_path), "%s/%s/no-map", rm_dir, ent->d_name) >= (int)sizeof(nomap_path)) {
                 continue;
             }
             fd = open(reg_path, O_RDONLY | O_CLOEXEC);
@@ -361,42 +425,68 @@ static bool uio_probe_dt_reserved_mem(uint64_t *base_out, uint64_t *size_out, ui
             if (sz == 0ULL) {
                 continue;
             }
+            if (uio_dt_reserved_is_blacklisted(ent->d_name, compat_path)) {
+                continue;
+            }
+            has_nomap = (access(nomap_path, F_OK) == 0);
             if (uio_str_icontains(ent->d_name, "litenpu") ||
                 uio_str_icontains(ent->d_name, "npu") ||
-                uio_str_icontains(ent->d_name, "dma")) {
-                *base_out = b;
-                *size_out = sz;
-                found     = true;
-                break;
+                uio_dt_prop_icontains(compat_path, "litenpu") ||
+                uio_dt_prop_icontains(compat_path, "npu")) {
+                prio = 3;
+            } else if (uio_str_icontains(ent->d_name, "dma") ||
+                       uio_str_icontains(ent->d_name, "buffer") ||
+                       uio_dt_prop_icontains(compat_path, "dma") ||
+                       uio_dt_prop_icontains(compat_path, "buffer")) {
+                prio = 2;
+            } else if (has_nomap) {
+                prio = 1;
+            } else {
+                continue;
             }
-            if (!found) {
-                cand_base = b;
-                cand_size = sz;
-                found     = true;
+
+            if (prio > best_prio ||
+                (prio == best_prio && ((has_nomap && !best_nomap) ||
+                                       (has_nomap == best_nomap && sz > best_size)))) {
+                best_prio  = prio;
+                best_nomap = has_nomap;
+                best_base  = b;
+                best_size  = sz;
             }
         }
         closedir(d);
 
-        if (found) {
+        if (best_prio > 0) {
             static const char *const dr_paths[] = { "dma-ranges", "soc/dma-ranges" };
             size_t dp;
-            if (*size_out == 0ULL) {
-                *base_out = cand_base;
-                *size_out = cand_size;
-            }
+            *base_out = best_base;
+            *size_out = best_size;
             for (dp = 0u; dp < 2u; ++dp) {
                 char dr_path[300];
                 uint8_t dr_buf[48];
+                uint32_t child_ac  = ac;
+                uint32_t parent_ac = ac;
+                uint32_t child_sc  = sc;
                 int fd;
                 ssize_t n;
+                if (dp == 1u) {
+                    char cac_path[300], csc_path[300], pac_path[300];
+                    uint32_t v = 0u;
+                    snprintf(cac_path, sizeof(cac_path), "%s/soc/#address-cells", dt_roots[r]);
+                    snprintf(csc_path, sizeof(csc_path), "%s/soc/#size-cells", dt_roots[r]);
+                    snprintf(pac_path, sizeof(pac_path), "%s/#address-cells", dt_roots[r]);
+                    if (uio_read_dt_u32(cac_path, &v) && v >= 1u && v <= 2u) child_ac  = v;
+                    if (uio_read_dt_u32(csc_path, &v) && v >= 1u && v <= 2u) child_sc  = v;
+                    if (uio_read_dt_u32(pac_path, &v) && v >= 1u && v <= 2u) parent_ac = v;
+                }
                 snprintf(dr_path, sizeof(dr_path), "%s/%s", dt_roots[r], dr_paths[dp]);
                 fd = open(dr_path, O_RDONLY | O_CLOEXEC);
                 if (fd >= 0) {
                     n = read(fd, dr_buf, sizeof(dr_buf));
                     close(fd);
-                    if (n >= (ssize_t)((ac + ac + sc) * 4u)) {
-                        uint64_t child_addr = uio_read_dt_cells(dr_buf, ac);
-                        uint64_t parent_addr = uio_read_dt_cells(dr_buf + ((size_t)ac * 4u), ac);
+                    if (n >= (ssize_t)((child_ac + parent_ac + child_sc) * 4u)) {
+                        uint64_t child_addr = uio_read_dt_cells(dr_buf, child_ac);
+                        uint64_t parent_addr = uio_read_dt_cells(dr_buf + ((size_t)child_ac * 4u), parent_ac);
                         if (parent_addr >= child_addr) {
                             *dma_off_out = parent_addr - child_addr;
                             *has_dma_off = true;
@@ -469,7 +559,8 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
     if (ctx == NULL) {
         return LITENPU_ERR_NO_MEM;
     }
-    ctx->mem_fd = -1;
+    ctx->mem_fd      = -1;
+    ctx->pool_mem_fd = -1;
     for (c = 0u; c < LITENPU_MAX_CORES; ++c) {
         ctx->cores[c].fd = -1;
     }
@@ -509,7 +600,7 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
             ctx->num_cores += 1u;
         }
     } else if (opts.has_dev_path) {
-        int fd = open(opts.dev_path, O_RDWR | O_CLOEXEC);
+        int fd = open(opts.dev_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) {
             uio_close(ctx);
             return LITENPU_ERR_IO;
@@ -539,46 +630,87 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
         ctx->cores[0].has_uio_irq = S_ISCHR(st.st_mode);
         ctx->num_cores            = 1u;
     } else {
-        uint32_t matched_idx[LITENPU_MAX_CORES];
+        typedef struct {
+            uint32_t uio_idx;
+            uint64_t eff_phys;
+        } uio_match_t;
+        uio_match_t matched[32];
         uint32_t matched_cnt = 0u;
         if (!opts.has_uio_base) {
             uint32_t idx;
-            for (idx = 0u; idx < 32u && matched_cnt < max_cores; ++idx) {
+            for (idx = 0u; idx < 32u; ++idx) {
                 char npath[128], nbuf[128];
                 snprintf(npath, sizeof(npath), "/sys/class/uio/uio%u/name", idx);
                 if (uio_read_sysfs_str(npath, nbuf, sizeof(nbuf)) == 0 &&
                     (uio_str_icontains(nbuf, "litenpu") || uio_str_icontains(nbuf, "npu"))) {
-                    matched_idx[matched_cnt++] = idx;
+                    char apath[128], opath[128];
+                    uint64_t addr = 0ULL;
+                    uint64_t map0_off = 0ULL;
+                    uint64_t addr_in_page;
+                    uint64_t eff_off;
+                    uint64_t eff_phys;
+                    snprintf(apath, sizeof(apath), "/sys/class/uio/uio%u/maps/map0/addr", idx);
+                    snprintf(opath, sizeof(opath), "/sys/class/uio/uio%u/maps/map0/offset", idx);
+                    (void)uio_read_sysfs_u64(apath, &addr);
+                    (void)uio_read_sysfs_u64(opath, &map0_off);
+                    addr_in_page = addr & (uint64_t)(page_sz - 1u);
+                    eff_off      = (map0_off != 0ULL) ? map0_off : addr_in_page;
+                    eff_phys     = (addr & ~(uint64_t)(page_sz - 1u)) + eff_off;
+                    matched[matched_cnt].uio_idx  = idx;
+                    matched[matched_cnt].eff_phys = eff_phys;
+                    matched_cnt += 1u;
                 }
+            }
+            for (uint32_t i = 1u; i < matched_cnt; ++i) {
+                uio_match_t key = matched[i];
+                uint32_t j = i;
+                while (j > 0u &&
+                       (matched[j - 1u].eff_phys > key.eff_phys ||
+                        (matched[j - 1u].eff_phys == key.eff_phys &&
+                         matched[j - 1u].uio_idx > key.uio_idx))) {
+                    matched[j] = matched[j - 1u];
+                    --j;
+                }
+                matched[j] = key;
             }
         }
         if (matched_cnt == 0u) {
             uint32_t base_idx = opts.has_uio_base ? opts.uio_base : 0u;
             uint32_t limit = opts.has_cores_req ? max_cores : 1u;
-            for (c = 0u; c < limit; ++c) {
-                matched_idx[matched_cnt++] = base_idx + c;
+            for (c = 0u; c < limit && matched_cnt < 32u; ++c) {
+                matched[matched_cnt].uio_idx  = base_idx + c;
+                matched[matched_cnt].eff_phys = 0ULL;
+                matched_cnt += 1u;
             }
         }
         for (c = 0u; c < matched_cnt && ctx->num_cores < max_cores; ++c) {
-            uint32_t u_idx = matched_idx[c];
-            char devp[64], addrp[128], sizep[128];
-            uint64_t map0_addr = 0ULL, map0_size = 0ULL;
-            size_t pg_off = 0u, map_len = page_sz;
+            uint32_t u_idx = matched[c].uio_idx;
+            char devp[64], addrp[128], offp[128], sizep[128];
+            uint64_t map0_addr = 0ULL, map0_off = 0ULL, map0_size = 0ULL;
+            size_t addr_in_page = 0u, pg_off = 0u, map_len = page_sz;
             int fd;
             void *m;
 
             snprintf(devp, sizeof(devp), "/dev/uio%u", u_idx);
-            fd = open(devp, O_RDWR | O_CLOEXEC);
+            fd = open(devp, O_RDWR | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0) {
                 continue;
             }
             snprintf(addrp, sizeof(addrp), "/sys/class/uio/uio%u/maps/map0/addr", u_idx);
+            snprintf(offp,  sizeof(offp),  "/sys/class/uio/uio%u/maps/map0/offset", u_idx);
             snprintf(sizep, sizeof(sizep), "/sys/class/uio/uio%u/maps/map0/size", u_idx);
             if (uio_read_sysfs_u64(addrp, &map0_addr)) {
-                pg_off = (size_t)(map0_addr & (uint64_t)(page_sz - 1u));
+                addr_in_page = (size_t)(map0_addr & (uint64_t)(page_sz - 1u));
             }
+            (void)uio_read_sysfs_u64(offp, &map0_off);
+            pg_off = (map0_off != 0ULL) ? (size_t)map0_off : addr_in_page;
             if (uio_read_sysfs_u64(sizep, &map0_size) && map0_size > 0ULL) {
-                map_len = (size_t)(((pg_off + map0_size) + page_sz - 1u) & ~(uint64_t)(page_sz - 1u));
+                map_len = (size_t)((((uint64_t)addr_in_page + map0_size) + (uint64_t)(page_sz - 1u)) &
+                                   ~(uint64_t)(page_sz - 1u));
+            }
+            if (pg_off + LITENPU_REG_BANK_BYTES > map_len) {
+                close(fd);
+                continue;
             }
             m = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             if (m == MAP_FAILED) {
@@ -608,8 +740,11 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
 
     /* 2. Discover and map DMA memory pool (URI -> UIO map1 -> Device-Tree reserved-memory). */
     {
-        uint64_t pool_phys = 0ULL;
-        uint64_t pool_sz   = 0ULL;
+        uint64_t pool_phys  = 0ULL;
+        uint64_t pool_sz    = 0ULL;
+        uint64_t m1_addr    = 0ULL;
+        uint64_t m1_off     = 0ULL;
+        uint64_t m1_size    = 0ULL;
         uint64_t dt_dma_off = 0ULL;
         bool has_dt_dma_off = false;
         bool use_uio_map1   = false;
@@ -618,13 +753,14 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
             pool_phys = opts.mem_base;
             pool_sz   = opts.mem_size;
         } else if (!opts.is_devmem && ctx->cores[0].fd >= 0 && !opts.has_dev_path) {
-            char addrp[128], sizep[128];
-            uint64_t m1_addr = 0ULL, m1_size = 0ULL;
+            char addrp[128], offp[128], sizep[128];
             snprintf(addrp, sizeof(addrp), "/sys/class/uio/uio%u/maps/map1/addr", ctx->cores[0].uio_idx);
+            snprintf(offp,  sizeof(offp),  "/sys/class/uio/uio%u/maps/map1/offset", ctx->cores[0].uio_idx);
             snprintf(sizep, sizeof(sizep), "/sys/class/uio/uio%u/maps/map1/size", ctx->cores[0].uio_idx);
             if (uio_read_sysfs_u64(addrp, &m1_addr) &&
                 uio_read_sysfs_u64(sizep, &m1_size) &&
                 m1_size > 0ULL) {
+                (void)uio_read_sysfs_u64(offp, &m1_off);
                 pool_phys    = m1_addr;
                 pool_sz      = m1_size;
                 use_uio_map1 = true;
@@ -641,10 +777,23 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
         }
 
         if (use_uio_map1) {
-            size_t pg_off = (size_t)(pool_phys & (uint64_t)(page_sz - 1u));
-            size_t map_len = (size_t)(((pg_off + pool_sz) + page_sz - 1u) & ~(uint64_t)(page_sz - 1u));
-            void *pm = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED,
-                            ctx->cores[0].fd, (off_t)page_sz);
+            size_t addr_in_page = (size_t)(m1_addr & (uint64_t)(page_sz - 1u));
+            size_t pg_off = (m1_off != 0ULL) ? (size_t)m1_off : addr_in_page;
+            size_t map_len = (size_t)((((uint64_t)addr_in_page + m1_size) + (uint64_t)(page_sz - 1u)) &
+                                      ~(uint64_t)(page_sz - 1u));
+            void *pm;
+            if (pg_off >= map_len) {
+                uio_close(ctx);
+                return LITENPU_ERR_IO;
+            }
+            if ((uint64_t)pg_off + pool_sz > (uint64_t)map_len) {
+                pool_sz = (uint64_t)map_len - (uint64_t)pg_off;
+            }
+            if (m1_off != 0ULL && addr_in_page == 0u) {
+                pool_phys = (m1_addr & ~(uint64_t)(page_sz - 1u)) + (uint64_t)pg_off;
+            }
+            pm = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED,
+                      ctx->cores[0].fd, (off_t)page_sz);
             if (pm == MAP_FAILED) {
                 uio_close(ctx);
                 return LITENPU_ERR_IO;
@@ -653,17 +802,25 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
             ctx->pool_map_len  = map_len;
             ctx->pool_vaddr    = (uint8_t *)pm + pg_off;
         } else {
-            if (ctx->mem_fd < 0) {
-                ctx->mem_fd = open("/dev/mem", O_RDWR | O_CLOEXEC);
+            int pfd = -1;
+            int mem_flags = O_RDWR | O_CLOEXEC | (opts.cached_mem ? 0 : O_SYNC);
+            if (ctx->mem_fd >= 0 && !opts.cached_mem) {
+                pfd = ctx->mem_fd;
+            } else if (ctx->mem_fd < 0) {
+                ctx->mem_fd = open("/dev/mem", mem_flags);
+                pfd = ctx->mem_fd;
+            } else {
+                ctx->pool_mem_fd = open("/dev/mem", mem_flags);
+                pfd = ctx->pool_mem_fd;
             }
-            if (ctx->mem_fd < 0) {
+            if (pfd < 0) {
                 uio_close(ctx);
                 return LITENPU_ERR_IO;
             }
             size_t pg_off  = (size_t)(pool_phys & (uint64_t)(page_sz - 1u));
             size_t map_len = (size_t)(((pg_off + pool_sz) + page_sz - 1u) & ~(uint64_t)(page_sz - 1u));
             off_t map_off  = (off_t)(pool_phys - pg_off);
-            void *pm = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->mem_fd, map_off);
+            void *pm = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, pfd, map_off);
             if (pm == MAP_FAILED) {
                 uio_close(ctx);
                 return LITENPU_ERR_IO;
@@ -702,6 +859,27 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
     ctx->blocks[0].size   = ctx->pool_bytes;
     ctx->blocks[0].used   = 0u;
 
+#if defined(__riscv)
+    if (opts.cache_sync_mode == 2) {
+        ctx->use_vexriscv_dcache_flush = true;
+    } else if (opts.cache_sync_mode == 0) {
+        static const char *const dt_compat_paths[] = {
+            "/proc/device-tree/cpus/cpu@0/compatible",
+            "/proc/device-tree/compatible",
+            "/sys/firmware/devicetree/base/cpus/cpu@0/compatible",
+            "/sys/firmware/devicetree/base/compatible"
+        };
+        size_t p;
+        for (p = 0u; p < sizeof(dt_compat_paths) / sizeof(dt_compat_paths[0]); ++p) {
+            if (uio_dt_prop_icontains(dt_compat_paths[p], "vexriscv") ||
+                uio_dt_prop_icontains(dt_compat_paths[p], "litex")) {
+                ctx->use_vexriscv_dcache_flush = true;
+                break;
+            }
+        }
+    }
+#endif
+
     *bctx_out = ctx;
     return LITENPU_OK;
 }
@@ -716,6 +894,9 @@ static void uio_close(void *bctx)
     }
     if (ctx->pool_map_base != NULL && ctx->pool_map_len > 0u) {
         munmap(ctx->pool_map_base, ctx->pool_map_len);
+    }
+    if (ctx->pool_mem_fd >= 0) {
+        close(ctx->pool_mem_fd);
     }
     if (ctx->mem_fd >= 0) {
         close(ctx->mem_fd);
@@ -933,13 +1114,18 @@ static int uio_mem_sync64(
     uint64_t            size,
     uint32_t            dir)
 {
-    (void)bctx;
+    uio_ctx_t *ctx = (uio_ctx_t *)bctx;
+    (void)ctx;
     (void)dev_addr;
     (void)host_ptr;
     (void)size;
     (void)dir;
 #if defined(__riscv)
-    __asm__ __volatile__("fence iorw, iorw" : : : "memory");
+    if (ctx != NULL && ctx->use_vexriscv_dcache_flush) {
+        __asm__ __volatile__(".word 0x0000500f\n\tfence iorw, iorw" : : : "memory");
+    } else {
+        __asm__ __volatile__("fence iorw, iorw" : : : "memory");
+    }
 #else
     __sync_synchronize();
 #endif
@@ -959,6 +1145,7 @@ static int uio_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out
     }
     *ready_mask_out = 0u;
 
+    /* Check if any masked core already has IRQ_STATUS or error status asserted. */
     for (c = 0u; c < ctx->num_cores; ++c) {
         if ((core_mask & (1u << c)) != 0u) {
             uint32_t irq = uio_reg_read32(bctx, c, LITENPU_REG_IRQ_STATUS);
@@ -966,20 +1153,38 @@ static int uio_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out
             if ((irq & LITENPU_IRQ_ALL_MASK) != 0u || (st & LITENPU_STATUS_ERR_MASK) != 0u) {
                 *ready_mask_out |= (1u << c);
             }
-            if (ctx->cores[c].has_uio_irq && ctx->cores[c].fd >= 0) {
-                uint32_t en = 1u;
-                (void)write(ctx->cores[c].fd, &en, sizeof(en));
-                pfds[nfds].fd      = ctx->cores[c].fd;
-                pfds[nfds].events  = POLLIN;
-                pfds[nfds].revents = 0;
-                pcores[nfds]       = c;
-                nfds += 1u;
-            }
         }
     }
 
     if (*ready_mask_out != 0u) {
+        for (c = 0u; c < ctx->num_cores; ++c) {
+            if ((core_mask & (1u << c)) != 0u &&
+                ctx->cores[c].has_uio_irq && ctx->cores[c].fd >= 0) {
+                uint32_t cnt = 0u;
+                while (read(ctx->cores[c].fd, &cnt, sizeof(cnt)) > 0) {
+                }
+            }
+        }
         return LITENPU_OK;
+    }
+
+    /* Arm UIO IRQs only after draining any stale event counts. */
+    for (c = 0u; c < ctx->num_cores; ++c) {
+        if ((core_mask & (1u << c)) != 0u &&
+            ctx->cores[c].has_uio_irq && ctx->cores[c].fd >= 0) {
+            uint32_t cnt = 0u;
+            uint32_t en  = 1u;
+            ssize_t wrc;
+            while (read(ctx->cores[c].fd, &cnt, sizeof(cnt)) > 0) {
+            }
+            wrc = write(ctx->cores[c].fd, &en, sizeof(en));
+            (void)wrc;
+            pfds[nfds].fd      = ctx->cores[c].fd;
+            pfds[nfds].events  = POLLIN;
+            pfds[nfds].revents = 0;
+            pcores[nfds]       = c;
+            nfds += 1u;
+        }
     }
 
     if (nfds > 0u) {
@@ -994,10 +1199,8 @@ static int uio_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out
         for (nfds_t k = 0u; k < nfds; ++k) {
             if ((pfds[k].revents & POLLIN) != 0) {
                 uint32_t cnt = 0u;
-                uint32_t en  = 1u;
                 ssize_t rrc  = read(pfds[k].fd, &cnt, sizeof(cnt));
                 (void)rrc;
-                (void)write(pfds[k].fd, &en, sizeof(en));
                 *ready_mask_out |= (1u << pcores[k]);
             }
         }

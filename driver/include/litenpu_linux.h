@@ -21,6 +21,9 @@
 extern "C" {
 #endif
 
+/* Register all Linux backends (`uio`, `linux_uio`, `devmem`, `pcie`, `pcie_linux`, `mock`). */
+int litenpu_linux_init(void);
+
 /* Populate `out` with Linux allocator and `pthread_mutex_t` platform hooks. */
 int litenpu_linux_get_platform_hooks(litenpu_platform_hooks_t *out);
 

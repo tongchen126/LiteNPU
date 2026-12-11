@@ -56,7 +56,7 @@ It compiles quantized **ONNX** models into a dynamic execution schedule + packed
 
 ### Stage Breakdown
 
-1. **Stage 0 — Board SoC Target (`targets/<board>.py`, e.g. `targets/xc7k70t_litenpu.py`)**:
+1. **Stage 0 — Board SoC Target (`targets/<board>.py`, e.g. `targets/xc7k70t_litenpu_baremetal.py`)**:
    - Standard LiteX `SoCCore` script calling `add_litenpu(soc, ...)`.
    - Exports hardware tile geometry and capabilities (`LITENPU_TILE_M/N/K`, `SIMD_K`, `LANES_N`, `DMA_BUS_WIDTH`, `NUM_ENGINES`, `DTYPE_MASK`, `main_ram` base/size) directly into `csr.csv` constants alongside `build_info.json`, `gateware/*.bit`, and `software/bios/bios.bin`.
 2. **Stage 1 (File 1) — Universal Hardware & Scheduler Firmware Builder (`deploy/build_hw.py`)**:
@@ -123,7 +123,6 @@ LiteNPU/                                    # Package root (`import litenpu`)
 ├── soc/                                    # LiteX SoC integration wrapper
 │   └── integration.py                      # `LiteNPUCore` CSRs, interrupts & `add_litenpu(soc)`
 ├── targets/                                # Board-specific LiteX SoC targets (coupled ONLY via --output-dir)
-│   ├── xc7k70t_litenpu.py                  # HyVision XC7K70T-FBG676-1 32-bit DDR2 NativePort target
 │   ├── xc7k70t_litenpu_baremetal.py        # HyVision XC7K70T bare-metal CommandRing SoC target
 │   ├── xc7k70t_litenpu_pcie.py             # HyVision XC7K70T PCIe DMA/MMIO bridge target
 │   ├── xc7k70t_litenpu_riscv_linux.py      # HyVision XC7K70T Linux-capable RISC-V SoC target
@@ -233,7 +232,7 @@ You can run Stage 0 and Stage 1 as **two explicit steps** or as a **single wrapp
 #### Option 1: Explicit Two-Step Build (`targets/<board>.py` -> `python3 deploy/build_hw.py --soc-dir`)
 ```sh
 # Step A1: Elaborate & synthesize the HyVision XC7K70T LiteNPU SoC
-python3 targets/xc7k70t_litenpu.py \
+python3 targets/xc7k70t_litenpu_baremetal.py \
   --ddram-width=32 \
   --sys-clk-freq=100e6 \
   --tile-m=16 --tile-n=16 --tile-k=16 \
@@ -250,7 +249,7 @@ python3 deploy/build_hw.py \
 #### Optional: One-Step Target + Firmware Build (`python3 deploy/build_hw.py --target`)
 ```sh
 python3 deploy/build_hw.py \
-  --target targets/xc7k70t_litenpu.py \
+  --target targets/xc7k70t_litenpu_baremetal.py \
   --output-dir build/hw_xc7k70t \
   -- --ddram-width=32 --sys-clk-freq=100e6 --tile-m=16 --tile-n=16 --tile-k=16 --simd-k=8 --lanes-n=8
 ```
@@ -260,14 +259,14 @@ When iterating on BIOS or scheduler firmware without changing RTL parameters:
 ```sh
 # Elaborate SoC + compile BIOS & scheduler firmware without running Vivado synthesis:
 python3 deploy/build_hw.py \
-  --target targets/xc7k70t_litenpu.py \
+  --target targets/xc7k70t_litenpu_baremetal.py \
   --no-compile-gateware \
   --output-dir build/hw_xc7k70t_sw \
   -- --ddram-width=32 --sys-clk-freq=100e6
 
 # Or rebuild scheduler firmware in-place while reusing an existing <output-dir>/soc/gateware/*.bit:
 python3 deploy/build_hw.py \
-  --target targets/xc7k70t_litenpu.py \
+  --target targets/xc7k70t_litenpu_baremetal.py \
   --reuse-bitstream \
   --sched-debug info \
   --output-dir build/hw_xc7k70t
