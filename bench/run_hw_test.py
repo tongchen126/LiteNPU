@@ -193,6 +193,98 @@ def build_mnist_benchmark_bundle(
     )
 
 
+def _sample_random_input_for_binding(rng: np.random.Generator, ib: PackageIOBinding) -> np.ndarray:
+    dt = _np_dtype_from_code(ib.dtype)
+    elem_b = max(1, int(dt.itemsize))
+    count = max(1, int(ib.byte_size) // elem_b)
+    if dt == np.dtype(np.int32):
+        return rng.integers(-1024, 1025, size=(count,), dtype=np.int32)
+    if dt == np.dtype(np.uint8):
+        return rng.integers(0, 256, size=(count,), dtype=np.uint8)
+    return rng.integers(-128, 128, size=(count,), dtype=np.int8)
+
+
+def build_onnx_benchmark_bundle(
+    *,
+    onnx_path: Path,
+    hw_dir: Path | None = None,
+    csr_csv_path: Path | None = None,
+    work_dir: Path,
+    bundle_dir: Path,
+    hw_cfg_override: HardwareConfig | None = None,
+    num_samples: int = 4,
+    seed: int = 42,
+    port: str = "/dev/ttyUSB0",
+    baud: int = 115200,
+    cable: str = "digilent_hs2",
+    print_hints: bool = False,
+) -> dict:
+    """Compile an arbitrary QDQ ONNX model (single- or multi-IO) and package it for FPGA testing."""
+    soc_meta = parse_soc_metadata(hw_dir) if hw_dir is not None else {}
+    if hw_cfg_override is not None:
+        hw_cfg = hw_cfg_override
+    elif soc_meta:
+        hw_cfg = soc_meta["hw_config"]
+    elif csr_csv_path is not None:
+        hw_cfg = load_hw_config_from_dir(csr_csv_path)
+    else:
+        raise ValueError("Must provide `hw_dir`, `csr_csv_path`, or `hw_cfg_override`.")
+
+    model_name = onnx_path.stem or "onnx_model"
+    model_dir = work_dir / "models" / model_name
+    model_dir.mkdir(parents=True, exist_ok=True)
+    pkg_path = model_dir / f"{model_name}.pkg.bin"
+    meta_path = model_dir / f"{model_name}_meta.json"
+
+    compiled = compile_onnx_to_package(
+        str(onnx_path),
+        hw_config             = hw_cfg,
+        output_pkg_path       = str(pkg_path),
+        output_meta_json_path = str(meta_path),
+    )
+    emu = GoldenTileEmulator(compiled.pkg_bytes, hw_config=hw_cfg)
+    in_bs, out_bs = _emu_io_bindings(emu)
+    is_multi = (len(in_bs) != 1 or len(out_bs) != 1)
+    ops_info = compute_layer_ops(compiled.lowered.layer_descs, tile_m=hw_cfg.tile_m)
+
+    rng = np.random.default_rng(seed)
+    jobs_spec: list[dict] = []
+    for s in range(max(1, int(num_samples))):
+        sample_arrs = [_sample_random_input_for_binding(rng, ib) for ib in in_bs]
+        if is_multi:
+            job_entry = {
+                "job_id":      s + 1,
+                "run_name":    model_name,
+                "model":       model_name,
+                "inputs":      {ib.name: arr for ib, arr in zip(in_bs, sample_arrs)},
+                "max_k_chunk": 0,
+                "priority":    0,
+            }
+        else:
+            job_entry = {
+                "job_id":      s + 1,
+                "run_name":    model_name,
+                "model":       model_name,
+                "input":       sample_arrs[0].reshape(-1).tobytes(),
+                "max_k_chunk": 0,
+                "priority":    0,
+            }
+        jobs_spec.append(job_entry)
+
+    return create_deployment_bundle(
+        output_dir   = bundle_dir,
+        hw_dir       = hw_dir,
+        csr_csv_path = csr_csv_path,
+        hw_config    = hw_cfg,
+        models       = [{"name": model_name, "path": pkg_path, "extra_meta": ops_info}],
+        jobs         = jobs_spec,
+        port         = port,
+        baud         = baud,
+        cable        = cable,
+        print_hints  = print_hints,
+    )
+
+
 # Golden Reference & Telemetry Evaluation ----------------------------------------------------------
 
 def _np_dtype_from_code(dt_raw: int | str) -> np.dtype:
@@ -694,6 +786,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         description = "Download a LiteNPU deployment bundle to FPGA, analyze serial logs, verify bit-exactness, and record performance.",
     )
     p.add_argument("--bundle",        default=None, type=Path, help="Pre-built deployment bundle directory (from `deploy/bundle.py`).")
+    p.add_argument("--onnx",          default=None, type=Path, help="Optional quantized ONNX model to compile and verify instead of default MNIST MLP + CNN.")
     p.add_argument("--hw-dir", "--build-dir", dest="hw_dir", default=get_build_dir("soc_xc7k70t"), type=Path,
                    action=_MarkExplicitPath,
                    help="Board hardware directory (`deploy/build_hw.py`) or LiteX SoC build directory when `--bundle` is omitted.")
@@ -726,6 +819,8 @@ def main(argv: list[str] | None = None) -> int:
     hw_dir_explicit = bool(getattr(args, "_hw_dir_explicit", False))
 
     if args.bundle is not None:
+        if args.onnx is not None:
+            raise ValueError("Cannot specify both `--bundle` and `--onnx`.")
         bundle_dir = args.bundle.resolve()
         manifest   = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
         print(f"[1/4] Loaded existing deployment bundle: {bundle_dir}")
@@ -751,21 +846,40 @@ def main(argv: list[str] | None = None) -> int:
             else (args.csr_csv.parent if args.csr_csv.parent.is_dir() else None)
         )
         bundle_dir = (args.work_dir / "bundle").resolve()
-        print(f"[1/4] Building MNIST MLP + CNN deployment bundle into {bundle_dir}...")
-        manifest = build_mnist_benchmark_bundle(
-            hw_dir          = eff_hw_dir,
-            csr_csv_path    = args.csr_csv,
-            work_dir        = args.work_dir,
-            bundle_dir      = bundle_dir,
-            hw_cfg_override = hw_cfg,
-            num_samples     = args.samples,
-            n_train         = args.n_train,
-            epochs          = args.epochs,
-            port            = args.port,
-            baud            = args.baud,
-            cable           = args.cable,
-            print_hints     = args.bundle_only,
-        )
+        if args.onnx is not None:
+            onnx_path = args.onnx.resolve()
+            if not onnx_path.is_file():
+                raise FileNotFoundError(f"ONNX model not found: {onnx_path}")
+            print(f"[1/4] Building ONNX deployment bundle from {onnx_path} into {bundle_dir}...")
+            manifest = build_onnx_benchmark_bundle(
+                onnx_path       = onnx_path,
+                hw_dir          = eff_hw_dir,
+                csr_csv_path    = args.csr_csv,
+                work_dir        = args.work_dir,
+                bundle_dir      = bundle_dir,
+                hw_cfg_override = hw_cfg,
+                num_samples     = args.samples,
+                port            = args.port,
+                baud            = args.baud,
+                cable           = args.cable,
+                print_hints     = args.bundle_only,
+            )
+        else:
+            print(f"[1/4] Building MNIST MLP + CNN deployment bundle into {bundle_dir}...")
+            manifest = build_mnist_benchmark_bundle(
+                hw_dir          = eff_hw_dir,
+                csr_csv_path    = args.csr_csv,
+                work_dir        = args.work_dir,
+                bundle_dir      = bundle_dir,
+                hw_cfg_override = hw_cfg,
+                num_samples     = args.samples,
+                n_train         = args.n_train,
+                epochs          = args.epochs,
+                port            = args.port,
+                baud            = args.baud,
+                cable           = args.cable,
+                print_hints     = args.bundle_only,
+            )
 
     if args.export_sdcard is not None:
         sd_dir = args.export_sdcard.resolve()

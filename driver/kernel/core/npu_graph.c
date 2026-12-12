@@ -38,9 +38,32 @@ static bool npu_dtype_is_4bit(u32 dt)
  */
 static u64 npu_align_span(u64 v, u32 beat)
 {
-	if (beat == 0u)
+	if (beat <= 1u || v == 0ULL)
 		return v;
-	return ((v + (u64)beat - 1ULL) / (u64)beat) * (u64)beat;
+	if ((beat & (beat - 1u)) == 0u)
+		return (v + (u64)(beat - 1u)) & ~((u64)(beat - 1u));
+	if (v <= (u64)U32_MAX) {
+		u32 q = (((u32)v - 1u) / beat) + 1u;
+
+		return (u64)q * (u64)beat;
+	}
+	/* Fallback 64-bit / 32-bit binary long division avoids RV32 `__udivdi3`/`__umoddi3`. */
+	{
+		u64 n = v - 1ULL;
+		u64 d = (u64)beat;
+		u64 q = 0ULL;
+		u64 rem = 0ULL;
+		int bit;
+
+		for (bit = 63; bit >= 0; --bit) {
+			rem = (rem << 1) | ((n >> (unsigned)bit) & 1ULL);
+			if (rem >= d) {
+				rem -= d;
+				q |= (1ULL << (unsigned)bit);
+			}
+		}
+		return (q + 1ULL) * d;
+	}
 }
 
 static int npu_account_ptr(struct npu_dev *nd, struct npu_graph *g,
@@ -186,8 +209,11 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 				group_size = (u64)tk << grp_kt_sh;
 				if (group_size == 0ULL)
 					return -EINVAL;
-				/* u64: `k_len` near U32_MAX must not wrap the round-up. */
-				num_grps = ((u64)k_len + group_size - 1ULL) / group_size;
+				/* 32-bit div avoids RV32 `__udivdi3`/`__umoddi3` when `group_size < k_len`. */
+				if ((u64)k_len <= group_size)
+					num_grps = 1ULL;
+				else
+					num_grps = (u64)(1u + ((k_len - 1u) / (u32)group_size));
 				hdr_b = npu_align_span(2ULL * (u64)tn, dma_b);
 				w_span = (num_grps * hdr_b) + ((u64)num_kt * ktile_b);
 			}

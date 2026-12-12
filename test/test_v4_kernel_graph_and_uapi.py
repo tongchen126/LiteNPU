@@ -572,6 +572,20 @@ int main(int argc, char **argv)
 							 expect > 0xFFFFFFFFull);
 	}
 
+	/* --- W4A8 group-quant: k_len <= group_size => 1 group, and >U32_MAX align fallback --- */
+	{
+		u64 big_aligned = npu_align_span(0x100000005ULL, 12u);
+		CHECK("npu_align_span_u64_non_pow2", big_aligned == 0x100000008ULL);
+
+		base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_MODIFIER);
+		d.flags = (d.flags & ~(LITENPU_FLAG_W_DTYPE_MASK << LITENPU_FLAG_W_DTYPE_SHIFT)) |
+			  (LITENPU_DTYPE_INT4 << LITENPU_FLAG_W_DTYPE_SHIFT);
+		d.k_len = 32u;
+		d.window_cfg = 4u << LITENPU_WIN_GRP_KT_SHIFT_OFF; /* group_size=256 >= k_len=32 */
+		rc = run(nd, &d, g);
+		CHECK("w4_group_k_le_groupsize", rc == 0 && g->min_space_bytes[SP_W] == al(2 * nd->tile_n, dma_b) + ((u64)(32u / 16u) * ((nd->tile_n * nd->tile_k) >> 1)));
+	}
+
 	free(g);
 	free(nd);
 	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
@@ -980,6 +994,12 @@ class TestGraphValidator(KernelHostTestBase):
         self.assertIn("PASS gather_rows_index_span", out)
         self.assertIn("PASS elemwise_op5_epi_span", out)
 
+    def test_graph_validator_asan_non_pow2_dma12(self) -> None:
+        out = self._build_run("graph_harness12", GRAPH_HARNESS_C, ["12"])
+        self.assertIn("PASS npu_align_span_u64_non_pow2", out)
+        self.assertIn("PASS w4_group_k_le_groupsize", out)
+        self.assertIn("PASS w4_group_num_grps_no_u32_wrap", out)
+
 
 class TestQueueFenceLifecycle(KernelHostTestBase):
     def test_fence_lifetime_and_batch_unwind_asan(self) -> None:
@@ -1015,6 +1035,54 @@ class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):
             for src in ("bus/npu_platform.c", "core/npu_queue.c"):
                 with self.subTest(src=src, extra=extra):
                     self._syntax(src, extra)
+
+    def test_rv32_kernel_sources_no_64bit_div_helpers(self) -> None:
+        """RV32 Linux kernel modules cannot link libgcc `__udivdi3`/`__umoddi3`/`__divdi3`/`__moddi3`."""
+        rv_cc = shutil.which("riscv64-unknown-elf-gcc")
+        rv_nm = shutil.which("riscv64-unknown-elf-nm")
+        if not rv_cc or not rv_nm:
+            self.skipTest("riscv64-unknown-elf toolchain unavailable")
+        rv_shim = self.work / "rv32_shim"
+        (rv_shim / "linux").mkdir(parents=True, exist_ok=True)
+        (rv_shim / "sys").mkdir(parents=True, exist_ok=True)
+        (rv_shim / "kshim.h").write_text(KSHIM_H)
+        for name in SHIM_HEADERS:
+            (rv_shim / "linux" / f"{name}.h").write_text('#include "../kshim.h"\n')
+        for name in ("errno", "limits"):
+            (rv_shim / "linux" / f"{name}.h").write_text('#include "../kshim.h"\n')
+        (rv_shim / "linux" / "types.h").write_text("#include <stdint.h>\n")
+        (rv_shim / "linux" / "stddef.h").write_text("#include <stddef.h>\n")
+        (rv_shim / "linux" / "ioctl.h").write_text(
+            "#define _IOC(d,t,n,s) (((d)<<30)|((s)<<16)|((t)<<8)|(n))\n"
+            "#define _IO(t,n) _IOC(0,(t),(n),0)\n"
+            "#define _IOR(t,n,s) _IOC(2,(t),(n),sizeof(s))\n"
+            "#define _IOW(t,n,s) _IOC(1,(t),(n),sizeof(s))\n"
+            "#define _IOWR(t,n,s) _IOC(3,(t),(n),sizeof(s))\n"
+        )
+        (rv_shim / "errno.h").write_text(
+            "#define EPERM 1\n#define ENOENT 2\n#define EIO 5\n#define ENXIO 6\n"
+            "#define EBADF 9\n#define ENOMEM 12\n#define EACCES 13\n#define EFAULT 14\n"
+            "#define EBUSY 16\n#define ENODEV 19\n#define EINVAL 22\n#define ENOTTY 25\n"
+            "#define ENOSPC 28\n#define EPROTO 71\n#define EOPNOTSUPP 95\n#define ETIMEDOUT 110\n"
+        )
+        (rv_shim / "sys" / "types.h").write_text("typedef long ssize_t;\ntypedef long long loff_t;\ntypedef unsigned int dev_t;\n")
+        (rv_shim / "stdio.h").write_text("int snprintf(char *, __SIZE_TYPE__, const char *, ...);\n")
+        (rv_shim / "stdlib.h").write_text("void *malloc(__SIZE_TYPE__);\nvoid *calloc(__SIZE_TYPE__, __SIZE_TYPE__);\nvoid free(void *);\n")
+        (rv_shim / "string.h").write_text("void *memcpy(void *, const void *, __SIZE_TYPE__);\nvoid *memset(void *, int, __SIZE_TYPE__);\n__SIZE_TYPE__ strlen(const char *);\n")
+        rv_kflags = [f"-I{rv_shim}" if fl == f"-I{self.shim}" else fl for fl in self.kflags]
+        forbidden = {"__udivdi3", "__umoddi3", "__divdi3", "__moddi3"}
+        for src in self.SOURCES:
+            with self.subTest(src=src):
+                obj = self.work / f"{Path(src).stem}_rv32.o"
+                r = _run([rv_cc, "-march=rv32ima", "-mabi=ilp32", "-O2", "-c",
+                          "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-format",
+                          "-DCONFIG_DEBUG_FS", *rv_kflags, str(KDIR / src), "-o", str(obj)])
+                self.assertEqual(r.returncode, 0, f"RV32 compile failed for {src}:\n{r.stderr}")
+                nm_r = _run([rv_nm, "-u", str(obj)])
+                self.assertEqual(nm_r.returncode, 0)
+                undefs = {tok.split()[-1] for tok in nm_r.stdout.splitlines() if tok.strip()}
+                self.assertEqual(undefs & forbidden, set(),
+                                 f"{src} references forbidden RV32 64-bit div helpers: {undefs & forbidden}")
 
 
 if __name__ == "__main__":

@@ -1813,6 +1813,36 @@ class TestMultiOutputE2E(unittest.TestCase):
         )
         self.assertIn("PASS EDGE_CASES_M2_M3_BOUNDS_SEC5", proc.stdout)
 
+    def test_07_run_hw_test_onnx_multi_io_bundle_only(self) -> None:
+        """Verify `bench/run_hw_test.py --onnx` compiles 1-in/2-out ONNX and stages MULTI_IO bundle."""
+        from litenpu.bench.run_hw_test import main as run_hw_test_main
+
+        work = self._work_root / "run_hw_test_onnx_multi"
+        work.mkdir(parents=True, exist_ok=True)
+        csr_csv = work / "csr.csv"
+        _write_csr_csv(csr_csv, features_expr="CNN", feature_mask=int(HWFeature.CNN), onchip_bytes=65536)
+        (work / "litenpu_scheduler_fw.bin").write_bytes(b"\x13\x00\x00\x00" * 16)
+        onnx_a = work / "model_a.onnx"
+        onnx.save(self.models_onnx["model_a"], str(onnx_a))
+
+        rc = run_hw_test_main([
+            "--csr-csv", str(csr_csv),
+            "--onnx", str(onnx_a),
+            "--samples", "3",
+            "--work-dir", str(work / "hw_work"),
+            "--bundle-only",
+        ])
+        self.assertEqual(rc, 0)
+        bdir = work / "hw_work" / "bundle"
+        manifest = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(manifest["jobs"]), 3)
+        self.assertTrue(all(j["multi_io"] and (j["flags"] & int(JobFlags.MULTI_IO)) for j in manifest["jobs"]))
+        _meta, exp_recs = build_golden_records_from_bundle(bdir, manifest)
+        self.assertEqual(len(exp_recs), 3)
+        for rec in exp_recs:
+            self.assertTrue(rec["multi_io"])
+            self.assertEqual(len(rec["expected_outputs"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
