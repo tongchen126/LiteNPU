@@ -12,16 +12,19 @@ import json
 from pathlib import Path
 from typing import Any
 
+from litenpu.common import HWFeature
+
 
 def format_benchmark_markdown(report: dict[str, Any]) -> str:
     """Format a unified Accuracy + Performance benchmark report into GitHub-Flavored Markdown."""
     hw = report.get("hw_config", {})
+    feat_expr = hw.get("features") or HWFeature.format_expr(int(hw.get("feature_mask", 0)))
     lines = [
         "# LiteNPU Cross-Platform Accuracy & Performance Benchmark Report",
         "",
         f"- **Hardware Config**: `TM={hw.get('tile_m')} TN={hw.get('tile_n')} TK={hw.get('tile_k')} "
         f"SIMD_K={hw.get('simd_k')} LANES_N={hw.get('lanes_n')} DW={hw.get('dma_bus_width')}b` "
-        f"| **Features**: `{hw.get('features')}` (`0x{int(hw.get('feature_mask', 0)):02x}`)",
+        f"| **Features**: `{feat_expr}` (`0x{int(hw.get('feature_mask', 0)):02x}`)",
         f"- **System Clock**: `{report.get('sys_clk_freq', 100_000_000) / 1e6:.1f} MHz` "
         f"| **NPU Clock**: `{report.get('npu_clk_freq', report.get('sys_clk_freq', 100_000_000)) / 1e6:.2f} MHz`",
         f"- **Backends Evaluated**: `{', '.join(report.get('backends', []))}`",

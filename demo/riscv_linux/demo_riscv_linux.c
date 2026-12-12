@@ -143,6 +143,20 @@ static size_t align_up_64(size_t n)
     return (n + 63u) & ~(size_t)63u;
 }
 
+static bool safe_align_up_64(uint64_t n, size_t *out)
+{
+    uint64_t aligned;
+    if (n > (uint64_t)SIZE_MAX - 63ULL) {
+        return false;
+    }
+    aligned = (n + 63ULL) & ~63ULL;
+    if (aligned > (uint64_t)SIZE_MAX) {
+        return false;
+    }
+    *out = (size_t)aligned;
+    return true;
+}
+
 static const char *dtype_name(uint8_t dt)
 {
     switch ((litenpu_dtype_t)dt) {
@@ -330,11 +344,13 @@ static int load_samples_bundle(const char *path, lnsm_bundle_t *out)
 {
     FILE *fp = NULL;
     long fsz_l;
+    uint64_t total_io;
+    uint64_t desc_bytes64;
+    uint64_t stride64 = 0ULL;
+    uint64_t need_bytes64;
     size_t fsz;
     uint8_t *blob = NULL;
     size_t desc_bytes;
-    size_t sample_stride = 0u;
-    size_t need_bytes;
     uint32_t j;
 
     memset(out, 0, sizeof(*out));
@@ -346,6 +362,11 @@ static int load_samples_bundle(const char *path, lnsm_bundle_t *out)
     }
     if (fseek(fp, 0, SEEK_END) != 0 || (fsz_l = ftell(fp)) < 0 || fseek(fp, 0, SEEK_SET) != 0) {
         fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: failed to stat samples '%s'\n", path);
+        fclose(fp);
+        return -1;
+    }
+    if ((uint64_t)fsz_l > (uint64_t)SIZE_MAX) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: samples file too large (%ld bytes)\n", fsz_l);
         fclose(fp);
         return -1;
     }
@@ -383,35 +404,70 @@ static int load_samples_bundle(const char *path, lnsm_bundle_t *out)
         return -1;
     }
 
-    desc_bytes = ((size_t)out->hdr.num_inputs + (size_t)out->hdr.num_outputs) * sizeof(lnsm_io_desc_t);
-    if (fsz < sizeof(lnsm_header_t) + desc_bytes) {
+    total_io = (uint64_t)out->hdr.num_inputs + (uint64_t)out->hdr.num_outputs;
+    if (total_io > (UINT64_MAX / (uint64_t)sizeof(lnsm_io_desc_t))) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: IO descriptor table overflow in '%s'\n", path);
+        free(blob);
+        return -1;
+    }
+    desc_bytes64 = total_io * (uint64_t)sizeof(lnsm_io_desc_t);
+    if (desc_bytes64 > (uint64_t)SIZE_MAX - (uint64_t)sizeof(lnsm_header_t) ||
+        (uint64_t)fsz < (uint64_t)sizeof(lnsm_header_t) + desc_bytes64) {
         fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: truncated IO descriptors in '%s'\n", path);
         free(blob);
         return -1;
     }
+    desc_bytes = (size_t)desc_bytes64;
 
     out->in_descs  = (const lnsm_io_desc_t *)(blob + sizeof(lnsm_header_t));
     out->out_descs = out->in_descs + out->hdr.num_inputs;
     out->payload   = blob + sizeof(lnsm_header_t) + desc_bytes;
 
     for (j = 0u; j < out->hdr.num_inputs; ++j) {
-        sample_stride += align_up_64((size_t)out->in_descs[j].byte_size);
+        uint64_t raw_sz = (uint64_t)out->in_descs[j].byte_size;
+        uint64_t aligned_sz = (raw_sz + 63ULL) & ~63ULL;
+        if (stride64 > UINT64_MAX - aligned_sz) {
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: sample input stride overflow in '%s'\n", path);
+            free(blob);
+            return -1;
+        }
+        stride64 += aligned_sz;
     }
     for (j = 0u; j < out->hdr.num_outputs; ++j) {
-        sample_stride += align_up_64((size_t)out->out_descs[j].byte_size);
+        uint64_t raw_sz = (uint64_t)out->out_descs[j].byte_size;
+        uint64_t aligned_sz = (raw_sz + 63ULL) & ~63ULL;
+        if (stride64 > UINT64_MAX - aligned_sz) {
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: sample output stride overflow in '%s'\n", path);
+            free(blob);
+            return -1;
+        }
+        stride64 += aligned_sz;
     }
-    need_bytes = sizeof(lnsm_header_t) + desc_bytes + (size_t)out->hdr.num_samples * sample_stride;
-    if (fsz < need_bytes) {
+    if (stride64 > (uint64_t)SIZE_MAX) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: sample stride exceeds address space in '%s'\n", path);
+        free(blob);
+        return -1;
+    }
+    if (stride64 > 0ULL &&
+        (uint64_t)out->hdr.num_samples >
+            ((UINT64_MAX - (uint64_t)sizeof(lnsm_header_t) - desc_bytes64) / stride64)) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: samples payload size overflow in '%s'\n", path);
+        free(blob);
+        return -1;
+    }
+    need_bytes64 = (uint64_t)sizeof(lnsm_header_t) + desc_bytes64 +
+                   (uint64_t)out->hdr.num_samples * stride64;
+    if ((uint64_t)fsz < need_bytes64) {
         fprintf(stderr,
-                "[RISCV-LINUX-DEMO] ERROR: truncated samples payload (got %zu, need %zu)\n",
-                fsz, need_bytes);
+                "[RISCV-LINUX-DEMO] ERROR: truncated samples payload (got %zu, need %" PRIu64 ")\n",
+                fsz, need_bytes64);
         free(blob);
         return -1;
     }
 
     out->blob          = blob;
     out->blob_bytes    = fsz;
-    out->sample_stride = sample_stride;
+    out->sample_stride = (size_t)stride64;
     return 0;
 }
 
@@ -620,6 +676,7 @@ int main(int argc, char **argv)
 
     uint32_t eff_samples         = 0u;
     uint32_t num_timed_iters     = 0u;
+    uint32_t completed_iters     = 0u;
     uint32_t global_max_ulp      = 0u;
     uint64_t total_checked_bytes = 0ULL;
     uint64_t total_timed_ns      = 0ULL;
@@ -925,7 +982,11 @@ int main(int argc, char **argv)
     for (b = 0u; b < batch; ++b) {
         for (j = 0u; j < num_in; ++j) {
             size_t idx = (size_t)b * num_in + j;
-            size_t alloc_sz = align_up_64((size_t)in_infos[j].byte_size);
+            size_t alloc_sz = 0u;
+            if (!safe_align_up_64((uint64_t)in_infos[j].byte_size, &alloc_sz)) {
+                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: input tensor %u size overflow\n", j);
+                goto cleanup;
+            }
             if (alloc_sz == 0u) alloc_sz = 64u;
             if (zero_copy) {
                 rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)alloc_sz, &in_bos[idx]);
@@ -935,6 +996,11 @@ int main(int argc, char **argv)
                     goto cleanup;
                 }
                 in_ptrs[idx] = litenpu_bo_host_ptr(in_bos[idx]);
+                if (in_ptrs[idx] == NULL) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_bo_host_ptr(in[%u][%u]) returned NULL\n",
+                            b, j);
+                    goto cleanup;
+                }
             } else {
                 in_ptrs[idx] = calloc(1u, alloc_sz);
                 if (in_ptrs[idx] == NULL) {
@@ -951,7 +1017,11 @@ int main(int argc, char **argv)
 
         for (j = 0u; j < num_out; ++j) {
             size_t idx = (size_t)b * num_out + j;
-            size_t alloc_sz = align_up_64((size_t)out_infos[j].byte_size);
+            size_t alloc_sz = 0u;
+            if (!safe_align_up_64((uint64_t)out_infos[j].byte_size, &alloc_sz)) {
+                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: output tensor %u size overflow\n", j);
+                goto cleanup;
+            }
             if (alloc_sz == 0u) alloc_sz = 64u;
             if (zero_copy) {
                 rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)alloc_sz, &out_bos[idx]);
@@ -961,6 +1031,11 @@ int main(int argc, char **argv)
                     goto cleanup;
                 }
                 out_ptrs[idx] = litenpu_bo_host_ptr(out_bos[idx]);
+                if (out_ptrs[idx] == NULL) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_bo_host_ptr(out[%u][%u]) returned NULL\n",
+                            b, j);
+                    goto cleanup;
+                }
             } else {
                 out_ptrs[idx] = calloc(1u, alloc_sz);
                 if (out_ptrs[idx] == NULL) {
@@ -1038,7 +1113,11 @@ int main(int argc, char **argv)
                 all_ok = false;
                 break;
             }
-            iter_lats_us[it]   = (t_b >= t_a) ? ((t_b - t_a) / 1000ULL) : 0ULL;
+            if (completed_iters < num_timed_iters) {
+                iter_lats_us[completed_iters++] = (t_b >= t_a) ? ((t_b - t_a) / 1000ULL) : 0ULL;
+            } else {
+                completed_iters += 1u;
+            }
             total_logical_ops += rstats.logical_ops;
             total_padded_ops  += rstats.padded_ops;
             total_hw_cycles   += rstats.hw_cycles;
@@ -1078,7 +1157,11 @@ int main(int argc, char **argv)
             {
                 uint64_t dt_ns = (t_b >= t_a) ? (t_b - t_a) : 0ULL;
                 total_timed_ns    += dt_ns;
-                iter_lats_us[it]   = dt_ns / 1000ULL;
+                if (completed_iters < num_timed_iters) {
+                    iter_lats_us[completed_iters++] = dt_ns / 1000ULL;
+                } else {
+                    completed_iters += 1u;
+                }
             }
             total_logical_ops  += rstats.logical_ops;
             total_padded_ops   += rstats.padded_ops;
@@ -1101,7 +1184,6 @@ int main(int argc, char **argv)
         }
     } else {
         uint32_t s_base = 0u;
-        uint32_t chunk_idx = 0u;
         while (s_base < eff_samples) {
             uint32_t chunk_n = eff_samples - s_base;
             litenpu_run_stats_t rstats;
@@ -1136,8 +1218,10 @@ int main(int argc, char **argv)
                 uint64_t dt_ns = (t_b >= t_a) ? (t_b - t_a) : 0ULL;
                 total_timed_ns += dt_ns;
                 dt_us = dt_ns / 1000ULL;
-                if (chunk_idx < num_timed_iters) {
-                    iter_lats_us[chunk_idx] = dt_us;
+                if (completed_iters < num_timed_iters) {
+                    iter_lats_us[completed_iters++] = dt_us;
+                } else {
+                    completed_iters += 1u;
                 }
             }
             total_logical_ops  += rstats.logical_ops;
@@ -1178,7 +1262,6 @@ int main(int argc, char **argv)
             }
 
             s_base    += chunk_n;
-            chunk_idx += 1u;
         }
     }
 
@@ -1186,10 +1269,11 @@ report:
     (void)litenpu_get_device_stats(dev, &st_after);
 
     {
+        uint32_t lat_count = (completed_iters <= num_timed_iters) ? completed_iters : num_timed_iters;
         double f_mhz = read_npu_mhz_env();
         uint64_t elapsed_us = total_timed_ns / 1000ULL;
         double elapsed_us_f = (total_timed_ns > 0ULL) ? ((double)total_timed_ns / 1000.0) : 0.0;
-        uint64_t avg_lat_us = (num_timed_iters > 0u) ? (elapsed_us / (uint64_t)num_timed_iters) : 0ULL;
+        uint64_t avg_lat_us = (completed_iters > 0u) ? (elapsed_us / (uint64_t)completed_iters) : 0ULL;
         uint64_t p50_lat_us = 0ULL;
         uint64_t min_lat_us = 0ULL;
         uint64_t max_lat_us = 0ULL;
@@ -1230,15 +1314,15 @@ report:
             ? (perf_only ? "PASS (PERF-ONLY)" : "PASS (0-ULP)")
             : "FAIL";
         const char *verdict_str = "NOMINAL";
-        const char *mode_str = group_wait
-            ? "group-wait"
-            : (use_async ? "async" : ((batch > 1u) ? "batch" : "sync"));
+        const char *mode_str = use_async
+            ? "async"
+            : (group_wait ? "group-wait" : ((batch > 1u) ? "batch" : "sync"));
 
-        if (num_timed_iters > 0u && iter_lats_us != NULL) {
-            qsort(iter_lats_us, num_timed_iters, sizeof(*iter_lats_us), cmp_u64);
+        if (lat_count > 0u && iter_lats_us != NULL) {
+            qsort(iter_lats_us, lat_count, sizeof(*iter_lats_us), cmp_u64);
             min_lat_us = iter_lats_us[0];
-            p50_lat_us = iter_lats_us[num_timed_iters / 2u];
-            max_lat_us = iter_lats_us[num_timed_iters - 1u];
+            p50_lat_us = iter_lats_us[lat_count / 2u];
+            max_lat_us = iter_lats_us[lat_count - 1u];
         }
 
         memset(per_core_delta, 0, sizeof(per_core_delta));

@@ -30,17 +30,6 @@ OUT_DIR="${OUTPUT_DIR:-${DEFAULT_OUT_DIR}}"
 TARGET_PY=""
 REUSE_SOC_DIR=""
 ONNX_PATH=""
-FEATURES="CNN"
-NUM_CORES="1"
-TILE_M="16"
-TILE_N="16"
-TILE_K="16"
-SIMD_K="8"
-LANES_N="8"
-ONCHIP_ARENA_KB="64"
-NORM_MAX_ROW_BYTES="4096"
-NPU_CLK_FREQ=""
-SYS_CLK_FREQ=""
 BATCH_SIZE="4"
 INTERVAL_MS="5000"
 WITH_WB_FEEDER=1
@@ -48,6 +37,8 @@ WITH_LITENPU_IRQ=1
 
 HAS_CSR_CSV=0
 HAS_CSR_JSON=0
+CUSTOM_CSR_CSV=""
+CUSTOM_CSR_JSON=""
 WANT_GATEWARE=1
 SKIP_SOFTWARE=0
 TARGET_ARGS=()
@@ -152,124 +143,14 @@ while [[ $# -gt 0 ]]; do
             ONNX_PATH="${1#*=}"
             shift
             ;;
-        --features)
+        --features|--num-cores|--tile-m|--tile-n|--tile-k|--simd-k|--lanes-n|\
+        --onchip-arena-kb|--norm-max-row-bytes|--npu-clk-freq|--sys-clk-freq)
             require_arg "$@"
-            FEATURES="$2"
-            TARGET_ARGS+=(--features "$2")
+            TARGET_ARGS+=("$1" "$2")
             shift 2
             ;;
-        --features=*)
-            FEATURES="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --num-cores)
-            require_arg "$@"
-            NUM_CORES="$2"
-            TARGET_ARGS+=(--num-cores "$2")
-            shift 2
-            ;;
-        --num-cores=*)
-            NUM_CORES="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --tile-m)
-            require_arg "$@"
-            TILE_M="$2"
-            TARGET_ARGS+=(--tile-m "$2")
-            shift 2
-            ;;
-        --tile-m=*)
-            TILE_M="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --tile-n)
-            require_arg "$@"
-            TILE_N="$2"
-            TARGET_ARGS+=(--tile-n "$2")
-            shift 2
-            ;;
-        --tile-n=*)
-            TILE_N="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --tile-k)
-            require_arg "$@"
-            TILE_K="$2"
-            TARGET_ARGS+=(--tile-k "$2")
-            shift 2
-            ;;
-        --tile-k=*)
-            TILE_K="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --simd-k)
-            require_arg "$@"
-            SIMD_K="$2"
-            TARGET_ARGS+=(--simd-k "$2")
-            shift 2
-            ;;
-        --simd-k=*)
-            SIMD_K="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --lanes-n)
-            require_arg "$@"
-            LANES_N="$2"
-            TARGET_ARGS+=(--lanes-n "$2")
-            shift 2
-            ;;
-        --lanes-n=*)
-            LANES_N="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --onchip-arena-kb)
-            require_arg "$@"
-            ONCHIP_ARENA_KB="$2"
-            TARGET_ARGS+=(--onchip-arena-kb "$2")
-            shift 2
-            ;;
-        --onchip-arena-kb=*)
-            ONCHIP_ARENA_KB="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --norm-max-row-bytes)
-            require_arg "$@"
-            NORM_MAX_ROW_BYTES="$2"
-            TARGET_ARGS+=(--norm-max-row-bytes "$2")
-            shift 2
-            ;;
-        --norm-max-row-bytes=*)
-            NORM_MAX_ROW_BYTES="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --npu-clk-freq)
-            require_arg "$@"
-            NPU_CLK_FREQ="$2"
-            TARGET_ARGS+=(--npu-clk-freq "$2")
-            shift 2
-            ;;
-        --npu-clk-freq=*)
-            NPU_CLK_FREQ="${1#*=}"
-            TARGET_ARGS+=("$1")
-            shift
-            ;;
-        --sys-clk-freq)
-            require_arg "$@"
-            SYS_CLK_FREQ="$2"
-            TARGET_ARGS+=(--sys-clk-freq "$2")
-            shift 2
-            ;;
-        --sys-clk-freq=*)
-            SYS_CLK_FREQ="${1#*=}"
+        --features=*|--num-cores=*|--tile-m=*|--tile-n=*|--tile-k=*|--simd-k=*|--lanes-n=*|\
+        --onchip-arena-kb=*|--norm-max-row-bytes=*|--npu-clk-freq=*|--sys-clk-freq=*)
             TARGET_ARGS+=("$1")
             shift
             ;;
@@ -303,20 +184,36 @@ while [[ $# -gt 0 ]]; do
             WITH_LITENPU_IRQ=0
             shift
             ;;
-        --csr-csv|--csr-csv=*)
+        --csr-csv)
+            require_arg "$@"
             HAS_CSR_CSV=1
+            CUSTOM_CSR_CSV="$2"
+            EXTRA_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --csr-csv=*)
+            HAS_CSR_CSV=1
+            CUSTOM_CSR_CSV="${1#*=}"
             EXTRA_ARGS+=("$1")
             shift
             ;;
-        --csr-json|--csr-json=*)
+        --csr-json)
+            require_arg "$@"
             HAS_CSR_JSON=1
+            CUSTOM_CSR_JSON="$2"
+            EXTRA_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --csr-json=*)
+            HAS_CSR_JSON=1
+            CUSTOM_CSR_JSON="${1#*=}"
             EXTRA_ARGS+=("$1")
             shift
             ;;
         --no-compile)
             WANT_GATEWARE=0
             SKIP_SOFTWARE=1
-            EXTRA_ARGS+=("$1")
+            EXTRA_ARGS+=(--no-compile-gateware --no-compile-software)
             shift
             ;;
         --no-compile-software)
@@ -437,13 +334,15 @@ copy_if_distinct() {
 }
 
 # Stage csr.csv, soc.json, bios.bin, and fpga.bit
-for cand in "${SOC_BUILD_DIR}/csr.csv" "${SOC_PARENT_DIR}/csr.csv"; do
+for cand in "${CUSTOM_CSR_CSV}" "${SOC_BUILD_DIR}/csr.csv" "${SOC_PARENT_DIR}/csr.csv"; do
+    [[ -n "${cand}" ]] || continue
     if copy_if_distinct "${cand}" "${OUT_DIR}/csr.csv"; then
         break
     fi
 done
 
-for cand in "${SOC_BUILD_DIR}/soc.json" "${SOC_PARENT_DIR}/soc.json"; do
+for cand in "${CUSTOM_CSR_JSON}" "${SOC_BUILD_DIR}/soc.json" "${SOC_PARENT_DIR}/soc.json"; do
+    [[ -n "${cand}" ]] || continue
     if copy_if_distinct "${cand}" "${OUT_DIR}/soc.json"; then
         break
     fi
@@ -484,8 +383,8 @@ fi
     --csr-csv "${CSR_FOR_PKG}" \
     --out-header "${OUT_DIR}/generated_default_pkg.h"
 
-# Resolve MAIN_RAM_BASE from mem.h or csr.csv
-MAIN_RAM_BASE_HEX="$("${PYTHON_BIN}" - "${SOC_BUILD_DIR}" "${CSR_FOR_PKG}" <<'PY'
+# Resolve MAIN_RAM_BASE and MAIN_RAM_SIZE from mem.h or csr.csv
+read -r MAIN_RAM_BASE_HEX MAIN_RAM_SIZE_HEX <<< "$("${PYTHON_BIN}" - "${SOC_BUILD_DIR}" "${CSR_FOR_PKG}" <<'PY'
 import csv
 import re
 import sys
@@ -495,24 +394,33 @@ soc_dir = Path(sys.argv[1])
 csr_csv = Path(sys.argv[2])
 
 main_ram_base = None
+main_ram_size = None
 mem_h = soc_dir / "software" / "include" / "generated" / "mem.h"
 if mem_h.is_file():
     text = mem_h.read_text(encoding="utf-8", errors="replace")
-    m = re.search(r"#define\s+MAIN_RAM_BASE\s+(0x[0-9a-fA-F]+|\d+)", text)
-    if m:
-        main_ram_base = int(m.group(1), 0)
+    mb = re.search(r"#define\s+MAIN_RAM_BASE\s+(0x[0-9a-fA-F]+|\d+)", text)
+    ms = re.search(r"#define\s+MAIN_RAM_SIZE\s+(0x[0-9a-fA-F]+|\d+)", text)
+    if mb:
+        main_ram_base = int(mb.group(1), 0)
+    if ms:
+        main_ram_size = int(ms.group(1), 0)
 
-if main_ram_base is None and csr_csv.is_file():
+if (main_ram_base is None or main_ram_size is None) and csr_csv.is_file():
     with csr_csv.open("r", encoding="utf-8", errors="replace") as f:
         for row in csv.reader(f):
-            if len(row) >= 3 and row[0].strip() == "memory_region" and row[1].strip() == "main_ram":
-                main_ram_base = int(row[2].strip(), 0)
+            if len(row) >= 4 and row[0].strip() == "memory_region" and row[1].strip() == "main_ram":
+                if main_ram_base is None:
+                    main_ram_base = int(row[2].strip(), 0)
+                if main_ram_size is None:
+                    main_ram_size = int(row[3].strip(), 0)
                 break
 
 if main_ram_base is None:
     main_ram_base = 0x40000000
+if main_ram_size is None:
+    main_ram_size = 0x10000000
 
-print(f"0x{main_ram_base:08x}")
+print(f"0x{main_ram_base:08x} 0x{main_ram_size:08x}")
 PY
 )"
 
@@ -520,17 +428,33 @@ EXTRA_CFLAGS_VAL="${EXTRA_CFLAGS:-}"
 PAYLOAD_ADDR_HEX=""
 
 if [[ -n "${ONNX_PATH}" ]]; then
-    PAYLOAD_ADDR_HEX="$("${PYTHON_BIN}" - "${MAIN_RAM_BASE_HEX}" <<'PY'
-import sys
-base = int(sys.argv[1], 0)
-print(f"0x{base + 0x00800000:08x}")
-PY
-)"
     "${PYTHON_BIN}" "${SCRIPT_DIR}/default_model_pkg.py" compile-onnx \
         --onnx "${ONNX_PATH}" \
         --csr-csv "${CSR_FOR_PKG}" \
         --out-payload "${OUT_DIR}/model_payload.bin" \
         --out-pkg "${OUT_DIR}/model_pkg.bin"
+    PAYLOAD_ADDR_HEX="$("${PYTHON_BIN}" - "${MAIN_RAM_BASE_HEX}" "${MAIN_RAM_SIZE_HEX}" "${OUT_DIR}/model_payload.bin" <<'PY'
+import sys
+from pathlib import Path
+
+base = int(sys.argv[1], 0)
+size = int(sys.argv[2], 0)
+payload_bytes = Path(sys.argv[3]).stat().st_size
+aligned_sz = (payload_bytes + 4095) & ~4095
+
+# Prefer +8 MiB on >=16 MiB RAM when payload fits; otherwise place near top of RAM above 2 MiB FW reserve.
+if size >= 0x01000000 and (0x00800000 + aligned_sz) <= size:
+    off = 0x00800000
+elif size > (0x00200000 + aligned_sz + 4096):
+    off = (size - aligned_sz) & ~4095
+else:
+    raise SystemExit(
+        f"Error: model_payload.bin ({payload_bytes} B) does not fit in MAIN_RAM_SIZE=0x{size:x} "
+        f"above 2 MiB firmware reserve."
+    )
+print(f"0x{base + off:08x}")
+PY
+)"
     EXTRA_CFLAGS_VAL="${EXTRA_CFLAGS_VAL} -DDEMO_ONNX_PAYLOAD_ADDR=${PAYLOAD_ADDR_HEX}u"
 fi
 

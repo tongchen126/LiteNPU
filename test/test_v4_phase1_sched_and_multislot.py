@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 import numpy as np
@@ -39,7 +40,11 @@ from litenpu.driver import (
 )
 from test.harness import OnnxQDQGraphBuilder
 
-_WORK_ROOT = get_build_dir("verify_phase1")
+def _find_compiler(env_var: str = "CC", default_bin: str = "gcc") -> str | None:
+    cand = os.environ.get(env_var, "").strip()
+    if cand:
+        return shutil.which(cand) or cand
+    return shutil.which(default_bin)
 
 
 def _sanitizer_env() -> dict[str, str]:
@@ -56,9 +61,9 @@ def _compile_c_binary(
     include_linux_platform: bool,
     extra_c_flags: list[str] | None = None,
 ) -> Path:
-    cc = shutil.which("gcc")
+    cc = _find_compiler("CC", "gcc")
     if cc is None:
-        raise RuntimeError("Host gcc not found on PATH")
+        raise RuntimeError("Host C compiler not found on PATH (CC / gcc)")
 
     inc_dir = Path(get_driver_include_dir())
     int_dir = Path(get_driver_internal_include_dir())
@@ -1253,19 +1258,25 @@ class TestV4Phase1SchedAndMultislot(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        if _WORK_ROOT.exists():
-            shutil.rmtree(_WORK_ROOT)
-        _WORK_ROOT.mkdir(parents=True, exist_ok=True)
+        base_dir = get_build_dir("verify_phase1")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        cls._tmp_dir   = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="run_")
+        cls._work_root = Path(cls._tmp_dir.name)
 
         rng = np.random.default_rng(20261212)
         cls.batch_cnt = 16
         cls.m1 = _build_gemm_model(rng, "phase1_gemm1", 16, 32, 16, hidden_dim=None)
         cls.m2 = _build_gemm_model(rng, "phase1_gemm2", 16, 32, 16, hidden_dim=32)
-        cls.v1 = _compile_gemm_and_vectors(_WORK_ROOT, "gemm1", cls.m1, rng, 16, 32, cls.batch_cnt)
-        cls.v2 = _compile_gemm_and_vectors(_WORK_ROOT, "gemm2", cls.m2, rng, 16, 32, cls.batch_cnt)
+        cls.v1 = _compile_gemm_and_vectors(cls._work_root, "gemm1", cls.m1, rng, 16, 32, cls.batch_cnt)
+        cls.v2 = _compile_gemm_and_vectors(cls._work_root, "gemm2", cls.m2, rng, 16, 32, cls.batch_cnt)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "_tmp_dir"):
+            cls._tmp_dir.cleanup()
 
     def test_01_baremetal_profile_static_pools_and_zero_malloc_session(self) -> None:
-        sub = _WORK_ROOT / "t1_baremetal_static"
+        sub = self._work_root / "t1_baremetal_static"
         sub.mkdir(parents=True, exist_ok=True)
         src = sub / "bm_static.c"
         src.write_text(_BAREMETAL_STATIC_C, encoding="utf-8")
@@ -1293,7 +1304,7 @@ class TestV4Phase1SchedAndMultislot(unittest.TestCase):
         self.assertIn("PASS baremetal_static_all", proc.stdout)
 
     def test_02_o1_job_slot_stress_and_progress_watchdog(self) -> None:
-        sub = _WORK_ROOT / "t2_sched_watchdog"
+        sub = self._work_root / "t2_sched_watchdog"
         sub.mkdir(parents=True, exist_ok=True)
         src = sub / "sched_watchdog.c"
         src.write_text(_WRAP_SCHED_WATCHDOG_C, encoding="utf-8")
@@ -1320,7 +1331,7 @@ class TestV4Phase1SchedAndMultislot(unittest.TestCase):
         self.assertIn("PASS sched_and_watchdog_all", proc.stdout)
 
     def test_03_multislot_session_async_batch_bo_1_2_4_cores(self) -> None:
-        sub = _WORK_ROOT / "t3_multislot"
+        sub = self._work_root / "t3_multislot"
         sub.mkdir(parents=True, exist_ok=True)
         src = sub / "multislot.c"
         src.write_text(_MULTISLOT_RUN_C, encoding="utf-8")

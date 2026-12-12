@@ -83,6 +83,7 @@ typedef struct {
 #endif
     uint32_t           num_cores;
     litenpu_dev_addr_t dev_base_addr;
+    litenpu_dev_addr_t dma_phys_offset;
     uint64_t           vram_bytes;
     uint8_t            mem_is_device_local;
     uint8_t            phys_addr_bits;
@@ -567,6 +568,7 @@ static int mock_open(const char *uri, const void *backend_cfg, void **bctx_out)
 
     ctx->num_cores           = cfg.num_cores;
     ctx->dev_base_addr       = cfg.dev_base_addr;
+    ctx->dma_phys_offset     = cfg.dma_phys_offset;
     ctx->vram_bytes          = cfg.vram_bytes;
     ctx->mem_is_device_local = cfg.mem_is_device_local;
     ctx->phys_addr_bits      = cfg.phys_addr_bits;
@@ -913,15 +915,29 @@ static int mock_mem_alloc64(
         mock_unlock(ctx);
         return LITENPU_ERR_NO_MEM;
     }
+    if (cand < ctx->dma_phys_offset) {
+        uint64_t off_cand = (ctx->dma_phys_offset + (eff_align - 1ULL)) & ~(eff_align - 1ULL);
+        if (off_cand < ctx->dma_phys_offset) {
+            mock_unlock(ctx);
+            return LITENPU_ERR_NO_MEM;
+        }
+        cand = off_cand;
+    }
 
     do {
+        if (cand > vram_end || size > (vram_end - cand) ||
+            (ctx->phys_addr_bits < 64u && (cand + size) > (1ULL << ctx->phys_addr_bits))) {
+            mock_unlock(ctx);
+            return LITENPU_ERR_NO_MEM;
+        }
         moved = false;
         for (i = 0u; i < ctx->slab_cap; ++i) {
             const mock_slab_t *s = &ctx->slabs[i];
             if (!s->in_use) continue;
             if (cand < (s->dev_addr + s->size) && s->dev_addr < (cand + size)) {
-                uint64_t next = (s->dev_addr + s->size + (eff_align - 1ULL)) & ~(eff_align - 1ULL);
-                if (next <= cand) {
+                uint64_t end  = s->dev_addr + s->size;
+                uint64_t next = (end + (eff_align - 1ULL)) & ~(eff_align - 1ULL);
+                if (end < s->dev_addr || next <= cand) {
                     mock_unlock(ctx);
                     return LITENPU_ERR_NO_MEM;
                 }
@@ -931,12 +947,6 @@ static int mock_mem_alloc64(
             }
         }
     } while (moved);
-
-    if (cand + size < cand || (cand + size) > vram_end ||
-        (ctx->phys_addr_bits < 64u && (cand + size) > (1ULL << ctx->phys_addr_bits))) {
-        mock_unlock(ctx);
-        return LITENPU_ERR_NO_MEM;
-    }
 
     slot_idx = ctx->slab_cap;
     for (i = 0u; i < ctx->slab_cap; ++i) {
@@ -979,7 +989,7 @@ static int mock_mem_alloc64(
     ctx->slabs[slot_idx].host_buf = host_buf;
     ctx->slabs[slot_idx].in_use   = true;
 
-    *dev_addr_out = cand;
+    *dev_addr_out = cand - ctx->dma_phys_offset;
     *host_ptr_out = host_buf;
     mock_unlock(ctx);
     return LITENPU_OK;
@@ -989,13 +999,16 @@ static void mock_mem_free64(void *bctx, litenpu_dev_addr_t dev_addr, void *host_
 {
     mock_ctx_t *ctx = (mock_ctx_t *)bctx;
     size_t i;
+    uint64_t phys_addr;
     (void)host_ptr;
     (void)size;
     if (ctx == NULL) return;
+    phys_addr = dev_addr + ctx->dma_phys_offset;
+    if (phys_addr < dev_addr) return;
     mock_lock(ctx);
     for (i = 0u; i < ctx->slab_cap; ++i) {
         mock_slab_t *s = &ctx->slabs[i];
-        if (s->in_use && s->dev_addr == dev_addr) {
+        if (s->in_use && s->dev_addr == phys_addr) {
             if (!s->external_host && s->host_buf != s->dev_buf) {
                 free(s->host_buf);
             }
@@ -1015,12 +1028,10 @@ static mock_slab_t *mock_register_external_slab_locked(
     void              *host_ptr,
     uint64_t           size)
 {
-    const uint64_t min_ring_bytes =
-        ((uint64_t)1ULL << LITENPU_CMDQ_MIN_RING_ORDER) * (uint64_t)LITENPU_HW_DESC_BYTES;
     size_t i, slot_idx;
     uint8_t *dev_buf;
 
-    if (host_ptr == NULL || size < min_ring_bytes || size > (uint64_t)(~(size_t)0u)) {
+    if (host_ptr == NULL || size < (uint64_t)LITENPU_ALIGN_BYTES || size > (uint64_t)(~(size_t)0u)) {
         return NULL;
     }
     if (((dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) ||
@@ -1083,26 +1094,35 @@ static int mock_mem_sync64(
 {
     mock_ctx_t *ctx = (mock_ctx_t *)bctx;
     mock_slab_t *s;
+    uint64_t phys_addr;
     size_t off;
 
     if (ctx == NULL || (size > 0ULL && host_ptr == NULL)) {
         return LITENPU_ERR_NULL_PTR;
     }
+    if (dir == 0u || (dir & ~(LITENPU_SYNC_TO_DEV | LITENPU_SYNC_FROM_DEV)) != 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
     if (size == 0ULL) {
         return LITENPU_OK;
     }
+    phys_addr = dev_addr + ctx->dma_phys_offset;
+    if (phys_addr < dev_addr) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
     mock_lock(ctx);
-    s = mock_find_slab_range(ctx, dev_addr, size);
-    if (s == NULL && dir == LITENPU_SYNC_TO_DEV) {
-        s = mock_register_external_slab_locked(ctx, dev_addr, host_ptr, size);
+    s = mock_find_slab_range(ctx, phys_addr, size);
+    if (s == NULL && (dir & (LITENPU_SYNC_TO_DEV | LITENPU_SYNC_FROM_DEV)) != 0u &&
+        (dev_addr & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) == 0ULL) {
+        s = mock_register_external_slab_locked(ctx, phys_addr, host_ptr, size);
     }
     if (s == NULL) {
         mock_unlock(ctx);
         return LITENPU_ERR_BOUNDS;
     }
     if (ctx->mem_is_device_local != 0u) {
-        off = (size_t)(dev_addr - s->dev_addr);
+        off = (size_t)(phys_addr - s->dev_addr);
         if ((dir & LITENPU_SYNC_TO_DEV) != 0u) {
             litenpu_drv_memcpy(s->dev_buf + off, host_ptr, (size_t)size);
         }

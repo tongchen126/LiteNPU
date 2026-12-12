@@ -14,11 +14,11 @@
 #
 
 import argparse
-import dataclasses
 import importlib.util
 import json
 import os
 import shutil
+import struct
 import sys
 from pathlib import Path
 
@@ -37,12 +37,17 @@ if importlib.util.find_spec("litenpu") is None:
     _spec.loader.exec_module(_mod)
 
 from litenpu.common import (
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
     DType,
     HWFeature,
     HardwareConfig,
     JobDesc,
+    JobFlags,
     JobState,
+    PackageIOBinding,
     SchedDebugLevel,
     align_up,
     get_build_dir,
@@ -52,7 +57,7 @@ from litenpu.common import (
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
 from litenpu.compiler.packer import compile_onnx_to_package, compute_layer_ops
-from litenpu.deploy.bundle import create_deployment_bundle
+from litenpu.deploy.bundle import create_deployment_bundle, resolve_cli_hw_config_override
 from litenpu.deploy.transport import (
     LXSLClient,
     format_debug_commands,
@@ -71,7 +76,8 @@ from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_dem
 
 def build_mnist_benchmark_bundle(
     *,
-    hw_dir: Path,
+    hw_dir: Path | None = None,
+    csr_csv_path: Path | None = None,
     work_dir: Path,
     bundle_dir: Path,
     hw_cfg_override: HardwareConfig | None = None,
@@ -85,8 +91,15 @@ def build_mnist_benchmark_bundle(
     print_hints: bool = False,
 ) -> dict:
     """Train/export MNIST MLP + CNN INT8 QDQ models and package them via `create_deployment_bundle`."""
-    soc_meta = parse_soc_metadata(hw_dir)
-    hw_cfg   = hw_cfg_override or soc_meta["hw_config"]
+    soc_meta = parse_soc_metadata(hw_dir) if hw_dir is not None else {}
+    if hw_cfg_override is not None:
+        hw_cfg = hw_cfg_override
+    elif soc_meta:
+        hw_cfg = soc_meta["hw_config"]
+    elif csr_csv_path is not None:
+        hw_cfg = load_hw_config_from_dir(csr_csv_path)
+    else:
+        raise ValueError("Must provide `hw_dir`, `csr_csv_path`, or `hw_cfg_override`.")
 
     models_spec = []
     inputs_by_arch: dict[str, np.ndarray] = {}
@@ -167,26 +180,55 @@ def build_mnist_benchmark_bundle(
             job_id += 1
 
     return create_deployment_bundle(
-        output_dir = bundle_dir,
-        hw_dir     = hw_dir,
-        hw_config  = hw_cfg,
-        models     = models_spec,
-        jobs       = jobs_spec,
-        port       = port,
-        baud       = baud,
-        cable      = cable,
-        print_hints = print_hints,
+        output_dir   = bundle_dir,
+        hw_dir       = hw_dir,
+        csr_csv_path = csr_csv_path,
+        hw_config    = hw_cfg,
+        models       = models_spec,
+        jobs         = jobs_spec,
+        port         = port,
+        baud         = baud,
+        cable        = cable,
+        print_hints  = print_hints,
     )
 
 
 # Golden Reference & Telemetry Evaluation ----------------------------------------------------------
 
+def _np_dtype_from_code(dt_raw: int | str) -> np.dtype:
+    if isinstance(dt_raw, str):
+        name = dt_raw.strip().upper()
+        return np.dtype(np.int32 if name == "INT32" else (np.uint8 if name == "UINT8" else np.int8))
+    code = int(dt_raw) & 0xFF
+    if code == int(DType.INT32):
+        return np.dtype(np.int32)
+    if code == int(DType.UINT8):
+        return np.dtype(np.uint8)
+    return np.dtype(np.int8)
+
+
 def _model_np_dtypes(m_info: dict) -> tuple[np.dtype, np.dtype]:
-    in_name  = str(m_info.get("input_dtype", "INT8")).upper()
-    out_name = str(m_info.get("output_dtype", "INT8")).upper()
-    in_dt    = np.dtype(np.int32 if in_name == "INT32" else (np.uint8 if in_name == "UINT8" else np.int8))
-    out_dt   = np.dtype(np.int32 if out_name == "INT32" else (np.uint8 if out_name == "UINT8" else np.int8))
+    in_dt  = _np_dtype_from_code(str(m_info.get("input_dtype", "INT8")))
+    out_dt = _np_dtype_from_code(str(m_info.get("output_dtype", "INT8")))
     return in_dt, out_dt
+
+
+def _emu_io_bindings(emu: GoldenTileEmulator) -> tuple[list[PackageIOBinding], list[PackageIOBinding]]:
+    if emu.io_bindings:
+        in_bs  = [b for b in emu.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+        out_bs = [b for b in emu.io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
+        return in_bs, out_bs
+    hdr = emu.header
+    return (
+        [PackageIOBinding(direction=IO_DIR_INPUT, dtype=int(hdr.input_dtype), zp=int(hdr.input_zp),
+                          arena_offset=int(hdr.input_offset), byte_size=int(hdr.input_bytes), name="input")],
+        [PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(hdr.output_dtype), zp=int(hdr.output_zp),
+                          arena_offset=int(hdr.output_offset), byte_size=int(hdr.output_bytes), name="output")],
+    )
+
+
+def _resolve_output_key(ob: PackageIOBinding, idx: int, total_outs: int) -> str:
+    return ob.name if ob.name else (f"output_{idx}" if total_outs > 1 else "output")
 
 
 def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[dict, list[dict]]:
@@ -206,12 +248,17 @@ def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[
         emulators[model_name] = emu
         in_dt_name  = DType(emu.header.input_dtype).name
         out_dt_name = DType(emu.header.output_dtype).name
+        in_bs, out_bs = _emu_io_bindings(emu)
         models_meta[model_name] = {
             **(m_info.get("extra_meta") or {}),
             "pkg_bytes":             m_info["pkg_bytes"],
             "arena_bytes":           m_info["arena_bytes"],
             "input_bytes":           m_info["input_bytes"],
             "output_bytes":          m_info["output_bytes"],
+            "num_inputs":            int(m_info.get("num_inputs", len(in_bs))),
+            "num_outputs":           int(m_info.get("num_outputs", len(out_bs))),
+            "inputs":                m_info.get("inputs") or [],
+            "outputs":               m_info.get("outputs") or [],
             "input_dtype":           m_info.get("input_dtype", in_dt_name),
             "output_dtype":          m_info.get("output_dtype", out_dt_name),
             "required_features":     m_info.get("required_features", HWFeature.format_expr(emu.header.required_features)),
@@ -221,28 +268,101 @@ def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[
             "padded_ops_per_inf":    m_info["padded_ops_per_inf"],
         }
 
+    payload_base = int(manifest.get("payload_base", 0))
     expected_records: list[dict] = []
     for job in manifest.get("jobs", []):
         m_name        = job["model"]
-        in_dt, out_dt = _model_np_dtypes(models_meta[m_name])
-        in_off        = job["input_offset_in_payload"]
-        in_len        = job["input_bytes"]
-        in_arr        = np.frombuffer(payload_blob[in_off : in_off + in_len], dtype=in_dt).copy()
-        exp_arr       = emulators[m_name].run(in_arr).astype(out_dt, copy=False).reshape(-1)
-        expected_records.append({
-            "slot_idx":    job["slot_idx"],
-            "job_id":      job["job_id"],
-            "run_name":    job.get("run_name") or m_name,
-            "arch":        m_name,
-            "max_k_chunk": job.get("max_k_chunk", 0),
-            "pkg_addr":    job["pkg_addr"],
-            "in_bytes":    in_arr.tobytes(),
-            "out_addr":    job["output_addr"],
-            "out_bytes":   job["output_bytes"],
-            "out_dtype":   out_dt,
-            "expected_i8": exp_arr,
-            "label":       job.get("label"),
-        })
+        emu           = emulators[m_name]
+        in_bs, out_bs = _emu_io_bindings(emu)
+        is_multi      = (
+            bool(int(job.get("flags", 0)) & int(JobFlags.MULTI_IO))
+            or bool(job.get("multi_io"))
+            or (len(in_bs) != 1 or len(out_bs) != 1)
+        )
+
+        if not is_multi:
+            in_dt, out_dt = _model_np_dtypes(models_meta[m_name])
+            in_off        = job["input_offset_in_payload"]
+            in_len        = job["input_bytes"]
+            in_arr        = np.frombuffer(payload_blob[in_off : in_off + in_len], dtype=in_dt).copy()
+            exp_arr       = emu.run(in_arr).astype(out_dt, copy=False).reshape(-1)
+            expected_records.append({
+                "slot_idx":    job["slot_idx"],
+                "job_id":      job["job_id"],
+                "run_name":    job.get("run_name") or m_name,
+                "arch":        m_name,
+                "max_k_chunk": job.get("max_k_chunk", 0),
+                "pkg_addr":    job["pkg_addr"],
+                "multi_io":    False,
+                "in_bytes":    in_arr.tobytes(),
+                "out_addr":    job["output_addr"],
+                "out_bytes":   job["output_bytes"],
+                "out_dtype":   out_dt,
+                "expected_i8": exp_arr,
+                "label":       job.get("label"),
+            })
+        else:
+            if "input_offsets_in_payload" in job:
+                in_offsets = [int(x) for x in job["input_offsets_in_payload"]]
+                in_sizes   = [int(x) for x in (job.get("input_sizes") or [b.byte_size for b in in_bs])]
+            elif in_bs:
+                tbl_off    = int(job["input_offset_in_payload"])
+                in_addrs   = struct.unpack_from(f"<{len(in_bs)}I", payload_blob, tbl_off)
+                in_offsets = [int(a) - payload_base for a in in_addrs]
+                in_sizes   = [int(b.byte_size) for b in in_bs]
+            else:
+                in_offsets, in_sizes = [], []
+
+            in_arrs: list[np.ndarray] = []
+            in_blobs: list[bytes]     = []
+            for ib, off, sz in zip(in_bs, in_offsets, in_sizes):
+                ib_dt = _np_dtype_from_code(ib.dtype)
+                arr   = np.frombuffer(payload_blob[off : off + sz], dtype=ib_dt).copy()
+                in_arrs.append(arr)
+                in_blobs.append(arr.tobytes())
+
+            exp_map = emu.run_multi(in_arrs)
+            exp_outs: list[np.ndarray] = []
+            out_dtypes: list[np.dtype] = []
+            out_names: list[str]       = []
+            for oi, ob in enumerate(out_bs):
+                odt  = _np_dtype_from_code(ob.dtype)
+                okey = _resolve_output_key(ob, oi, len(out_bs))
+                exp_outs.append(np.asarray(exp_map[okey]).astype(odt, copy=False).reshape(-1))
+                out_dtypes.append(odt)
+                out_names.append(okey)
+
+            if "output_addrs" in job:
+                out_addrs = [int(x) for x in job["output_addrs"]]
+                out_sizes = [int(x) for x in (job.get("output_sizes") or [b.byte_size for b in out_bs])]
+            elif out_bs:
+                tbl_off   = int(job["output_offset_in_payload"])
+                out_addrs = [int(a) for a in struct.unpack_from(f"<{len(out_bs)}I", payload_blob, tbl_off)]
+                out_sizes = [int(b.byte_size) for b in out_bs]
+            else:
+                out_addrs, out_sizes = [], []
+
+            expected_records.append({
+                "slot_idx":         job["slot_idx"],
+                "job_id":           job["job_id"],
+                "run_name":         job.get("run_name") or m_name,
+                "arch":             m_name,
+                "max_k_chunk":      job.get("max_k_chunk", 0),
+                "pkg_addr":         job["pkg_addr"],
+                "multi_io":         True,
+                "in_bytes":         in_blobs[0] if in_blobs else b"",
+                "in_blobs":         in_blobs,
+                "out_addr":         out_addrs[0] if out_addrs else 0,
+                "out_bytes":        out_sizes[0] if out_sizes else 0,
+                "out_dtype":        out_dtypes[0] if out_dtypes else np.dtype(np.int8),
+                "out_addrs":        out_addrs,
+                "out_sizes":        out_sizes,
+                "out_dtypes":       out_dtypes,
+                "out_names":        out_names,
+                "expected_i8":      exp_outs[0] if exp_outs else np.empty((0,), dtype=np.int8),
+                "expected_outputs": exp_outs,
+                "label":            job.get("label"),
+            })
 
     return models_meta, expected_records
 
@@ -305,20 +425,29 @@ def summarize_batch_results(
         checked = mismatches = max_diff = u3_top1 = label_top1 = labeled_cnt = 0
         tot_cpu = tot_hw = tot_stall = 0
 
-        for rec, slot, got_i8 in items:
+        for rec, slot, got_val in items:
             if slot.state != int(JobState.DONE) or slot.result_rc != 0:
                 all_jobs_ok = False
-            exp_i8 = rec["expected_i8"]
-            diffs  = np.abs(got_i8.astype(np.int32) - exp_i8.astype(np.int32))
-            checked    += int(diffs.size)
-            mismatches += int(np.count_nonzero(diffs))
-            max_diff    = max(max_diff, int(diffs.max(initial=0)))
-            if int(got_i8.argmax()) == int(exp_i8.argmax()):
-                u3_top1 += 1
-            if rec.get("label") is not None:
-                labeled_cnt += 1
-                if int(got_i8.argmax()) == int(rec["label"]):
-                    label_top1 += 1
+            if rec.get("multi_io"):
+                exp_list = list(rec["expected_outputs"])
+                got_list = list(got_val) if isinstance(got_val, (list, tuple)) else [got_val]
+            else:
+                exp_list = [rec["expected_i8"]]
+                got_list = [got_val]
+            if len(got_list) != len(exp_list):
+                all_jobs_ok = False
+            for got_arr, exp_arr in zip(got_list, exp_list):
+                diffs = np.abs(got_arr.astype(np.int64) - exp_arr.astype(np.int64))
+                checked    += int(diffs.size)
+                mismatches += int(np.count_nonzero(diffs))
+                max_diff    = max(max_diff, int(diffs.max(initial=0)))
+            if got_list and exp_list and exp_list[0].size > 0 and got_list[0].size > 0:
+                if int(got_list[0].argmax()) == int(exp_list[0].argmax()):
+                    u3_top1 += 1
+                if rec.get("label") is not None:
+                    labeled_cnt += 1
+                    if int(got_list[0].argmax()) == int(rec["label"]):
+                        label_top1 += 1
             tot_cpu   += int(slot.cpu_cycles)
             tot_hw    += int(slot.hw_cycles)
             tot_stall += int(slot.hw_stall_cycles)
@@ -385,9 +514,10 @@ def verify_live_dynamic_ops(
         LITENPU_ALIGN_BYTES,
     )
 
-    sample_in_by_model: dict[str, bytes] = {}
+    sample_in_by_model: dict[str, list[bytes]] = {}
     for rec in expected_records:
-        sample_in_by_model.setdefault(rec["arch"], rec["in_bytes"])
+        if rec["arch"] not in sample_in_by_model:
+            sample_in_by_model[rec["arch"]] = list(rec.get("in_blobs") or [rec["in_bytes"]])
 
     per_model: dict[str, dict] = {}
     all_dyn_ok = rem_ok
@@ -395,38 +525,114 @@ def verify_live_dynamic_ops(
     bundle_hw  = load_hw_config_from_dir(bundle_dir)
 
     for idx, (m_name, m_info) in enumerate(manifest.get("models", {}).items()):
-        pkg_bytes = (bundle_dir / m_info["pkg_relpath"]).read_bytes()
-        emu       = GoldenTileEmulator(pkg_bytes, hw_config=bundle_hw)
-        in_len    = int(m_info["input_bytes"])
-        out_len   = int(m_info["output_bytes"])
-        in_dt     = np.dtype(np.uint8 if emu.header.input_dtype == int(DType.UINT8) else np.int8)
-        out_dt    = np.dtype(np.uint8 if emu.header.output_dtype == int(DType.UINT8) else np.int8)
-
-        in_blob = sample_in_by_model.get(m_name)
-        if in_blob is None or len(in_blob) != in_len:
-            in_blob = rng.integers(0, 256, size=(in_len,), dtype=np.uint8).tobytes()
-        exp_out = emu.run(np.frombuffer(in_blob, dtype=in_dt)).astype(out_dt, copy=False).reshape(-1)
-
-        dyn_in_addr  = scratch_cursor
-        scratch_cursor = align_up(dyn_in_addr + max(1, in_len), LITENPU_ALIGN_BYTES)
-        dyn_out_addr = scratch_cursor
-        scratch_cursor = align_up(dyn_out_addr + max(1, out_len), LITENPU_ALIGN_BYTES)
-
-        client.write_mem(dyn_in_addr, in_blob)
-        client.write_mem(dyn_out_addr, b"\xA5" * out_len)
-        add_rc, slot_idx, _ = client.add_job(
-            JobDesc(
-                job_id      = 9001 + idx,
-                priority    = 5 + idx * 5,
-                pkg_addr    = int(m_info["pkg_addr"]),
-                pkg_bytes   = int(m_info["pkg_bytes"]),
-                input_addr  = dyn_in_addr,
-                output_addr = dyn_out_addr,
-            )
+        pkg_bytes     = (bundle_dir / m_info["pkg_relpath"]).read_bytes()
+        emu           = GoldenTileEmulator(pkg_bytes, hw_config=bundle_hw)
+        in_bs, out_bs = _emu_io_bindings(emu)
+        is_multi      = (
+            int(m_info.get("num_inputs", len(in_bs))) != 1
+            or int(m_info.get("num_outputs", len(out_bs))) != 1
+            or len(in_bs) != 1
+            or len(out_bs) != 1
         )
-        client.wait_until_idle()
-        got_out   = np.frombuffer(client.read_mem(dyn_out_addr, out_len), dtype=out_dt)
-        bit_exact = bool(np.array_equal(got_out, exp_out))
+        samples = sample_in_by_model.get(m_name)
+
+        if not is_multi:
+            in_len  = int(m_info["input_bytes"])
+            out_len = int(m_info["output_bytes"])
+            in_dt   = _np_dtype_from_code(emu.header.input_dtype)
+            out_dt  = _np_dtype_from_code(emu.header.output_dtype)
+
+            in_blob = samples[0] if samples else None
+            if in_blob is None or len(in_blob) != in_len:
+                in_blob = rng.integers(0, 256, size=(in_len,), dtype=np.uint8).tobytes()
+            exp_out = emu.run(np.frombuffer(in_blob, dtype=in_dt)).astype(out_dt, copy=False).reshape(-1)
+
+            dyn_in_addr  = scratch_cursor
+            scratch_cursor = align_up(dyn_in_addr + max(1, in_len), LITENPU_ALIGN_BYTES)
+            dyn_out_addr = scratch_cursor
+            scratch_cursor = align_up(dyn_out_addr + max(1, out_len), LITENPU_ALIGN_BYTES)
+
+            client.write_mem(dyn_in_addr, in_blob)
+            client.write_mem(dyn_out_addr, b"\xA5" * out_len)
+            add_rc, slot_idx, _ = client.add_job(
+                JobDesc(
+                    job_id      = 9001 + idx,
+                    priority    = 5 + idx * 5,
+                    pkg_addr    = int(m_info["pkg_addr"]),
+                    pkg_bytes   = int(m_info["pkg_bytes"]),
+                    input_addr  = dyn_in_addr,
+                    output_addr = dyn_out_addr,
+                )
+            )
+            client.wait_until_idle()
+            got_out   = np.frombuffer(client.read_mem(dyn_out_addr, out_len), dtype=out_dt)
+            bit_exact = bool(np.array_equal(got_out, exp_out))
+        else:
+            in_blobs: list[bytes]     = []
+            in_arrs: list[np.ndarray] = []
+            for ii, ib in enumerate(in_bs):
+                ib_len  = int(ib.byte_size)
+                ib_dt   = _np_dtype_from_code(ib.dtype)
+                blob    = samples[ii] if (samples and ii < len(samples)) else None
+                if blob is None or len(blob) != ib_len:
+                    blob = rng.integers(0, 256, size=(ib_len,), dtype=np.uint8).tobytes()
+                in_blobs.append(blob)
+                in_arrs.append(np.frombuffer(blob, dtype=ib_dt).copy())
+
+            exp_map  = emu.run_multi(in_arrs)
+            exp_outs = [
+                np.asarray(exp_map[_resolve_output_key(ob, oi, len(out_bs))]).astype(
+                    _np_dtype_from_code(ob.dtype), copy=False
+                ).reshape(-1)
+                for oi, ob in enumerate(out_bs)
+            ]
+
+            dyn_in_addrs: list[int] = []
+            for blob in in_blobs:
+                addr = scratch_cursor
+                scratch_cursor = align_up(addr + max(1, len(blob)), LITENPU_ALIGN_BYTES)
+                client.write_mem(addr, blob)
+                dyn_in_addrs.append(addr)
+
+            dyn_out_addrs: list[int] = []
+            for ob in out_bs:
+                olen = int(ob.byte_size)
+                addr = scratch_cursor
+                scratch_cursor = align_up(addr + max(1, olen), LITENPU_ALIGN_BYTES)
+                client.write_mem(addr, b"\x00" * olen)
+                dyn_out_addrs.append(addr)
+
+            dyn_in_tbl_addr = 0
+            if dyn_in_addrs:
+                in_tbl_blob     = struct.pack(f"<{len(dyn_in_addrs)}I", *dyn_in_addrs)
+                dyn_in_tbl_addr = scratch_cursor
+                scratch_cursor  = align_up(dyn_in_tbl_addr + max(1, len(in_tbl_blob)), LITENPU_ALIGN_BYTES)
+                client.write_mem(dyn_in_tbl_addr, in_tbl_blob)
+
+            dyn_out_tbl_addr = 0
+            if dyn_out_addrs:
+                out_tbl_blob     = struct.pack(f"<{len(dyn_out_addrs)}I", *dyn_out_addrs)
+                dyn_out_tbl_addr = scratch_cursor
+                scratch_cursor   = align_up(dyn_out_tbl_addr + max(1, len(out_tbl_blob)), LITENPU_ALIGN_BYTES)
+                client.write_mem(dyn_out_tbl_addr, out_tbl_blob)
+
+            add_rc, slot_idx, _ = client.add_job(
+                JobDesc(
+                    job_id      = 9001 + idx,
+                    priority    = 5 + idx * 5,
+                    flags       = int(JobFlags.MULTI_IO),
+                    pkg_addr    = int(m_info["pkg_addr"]),
+                    pkg_bytes   = int(m_info["pkg_bytes"]),
+                    input_addr  = dyn_in_tbl_addr,
+                    output_addr = dyn_out_tbl_addr,
+                )
+            )
+            client.wait_until_idle()
+            got_outs = [
+                np.frombuffer(client.read_mem(oa, int(ob.byte_size)), dtype=_np_dtype_from_code(ob.dtype))
+                for oa, ob in zip(dyn_out_addrs, out_bs)
+            ]
+            bit_exact = all(np.array_equal(g, e) for g, e in zip(got_outs, exp_outs))
 
         per_model[m_name] = {
             "add_rc":    add_rc,
@@ -477,13 +683,21 @@ def format_perf_summary_table(report: dict) -> str:
 
 # CLI Entry Point ----------------------------------------------------------------------------------
 
+class _MarkExplicitPath(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description = "Download a LiteNPU deployment bundle to FPGA, analyze serial logs, verify bit-exactness, and record performance.",
     )
     p.add_argument("--bundle",        default=None, type=Path, help="Pre-built deployment bundle directory (from `deploy/bundle.py`).")
     p.add_argument("--hw-dir", "--build-dir", dest="hw_dir", default=get_build_dir("soc_xc7k70t"), type=Path,
+                   action=_MarkExplicitPath,
                    help="Board hardware directory (`deploy/build_hw.py`) or LiteX SoC build directory when `--bundle` is omitted.")
+    p.add_argument("--csr-csv",       default=None, type=Path, help="Optional LiteX `csr.csv` path for hardware config auto-detection.")
     p.add_argument("--work-dir",      default=get_build_dir("hw_test_work"), type=Path, help="Scratch directory for generated MNIST models, bundle & JSON report.")
     p.add_argument("--port",          default="/dev/ttyUSB0", help="Serial UART device.")
     p.add_argument("--baud",          default=115200, type=int, help="Serial UART baudrate.")
@@ -509,34 +723,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    hw_dir_explicit = bool(getattr(args, "_hw_dir_explicit", False))
 
     if args.bundle is not None:
         bundle_dir = args.bundle.resolve()
         manifest   = json.loads((bundle_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
         print(f"[1/4] Loaded existing deployment bundle: {bundle_dir}")
     else:
-        base_cfg = load_hw_config_from_dir(args.hw_dir)
-        replace_kw = {}
-        if args.tile_m is not None:
-            replace_kw["tile_m"] = args.tile_m
-        if args.tile_n is not None:
-            replace_kw["tile_n"] = args.tile_n
-        if args.tile_k is not None:
-            replace_kw["tile_k"] = args.tile_k
-        if args.simd_k is not None:
-            replace_kw["simd_k"] = args.simd_k
-        if args.lanes_n is not None:
-            replace_kw["lanes_n"] = args.lanes_n
-        if args.dma_bus_width is not None:
-            replace_kw["dma_bus_width"] = args.dma_bus_width
-        if args.features is not None:
-            replace_kw["features"] = args.features
-            replace_kw["supported_dtypes"] = None
-        hw_cfg = dataclasses.replace(base_cfg, **replace_kw)
+        src_hw_dir = args.hw_dir if (hw_dir_explicit or args.csr_csv is None) else None
+        hw_cfg     = resolve_cli_hw_config_override(
+            hw_dir        = src_hw_dir,
+            csr_csv       = args.csr_csv,
+            features      = args.features,
+            tile_m        = args.tile_m,
+            tile_n        = args.tile_n,
+            tile_k        = args.tile_k,
+            simd_k        = args.simd_k,
+            lanes_n       = args.lanes_n,
+            dma_bus_width = args.dma_bus_width,
+        )
+        if hw_cfg is None:
+            hw_cfg = load_hw_config_from_dir(src_hw_dir if src_hw_dir is not None else args.csr_csv)
+            hw_cfg.validate()
+        eff_hw_dir = (
+            args.hw_dir
+            if (hw_dir_explicit or args.csr_csv is None)
+            else (args.csr_csv.parent if args.csr_csv.parent.is_dir() else None)
+        )
         bundle_dir = (args.work_dir / "bundle").resolve()
         print(f"[1/4] Building MNIST MLP + CNN deployment bundle into {bundle_dir}...")
         manifest = build_mnist_benchmark_bundle(
-            hw_dir          = args.hw_dir,
+            hw_dir          = eff_hw_dir,
+            csr_csv_path    = args.csr_csv,
             work_dir        = args.work_dir,
             bundle_dir      = bundle_dir,
             hw_cfg_override = hw_cfg,
@@ -600,13 +818,18 @@ def main(argv: list[str] | None = None) -> int:
 
         raw_tbl        = client.read_mem(table_addr, table_bytes)
         tbl_hdr, slots = unpack_job_table(raw_tbl)
-        outputs_by_job = {
-            rec["job_id"]: np.frombuffer(
-                client.read_mem(rec["out_addr"], rec["out_bytes"]),
-                dtype=rec.get("out_dtype", np.int8),
-            ).copy()
-            for rec in expected_records
-        }
+        outputs_by_job = {}
+        for rec in expected_records:
+            if rec.get("multi_io"):
+                outputs_by_job[rec["job_id"]] = [
+                    np.frombuffer(client.read_mem(oa, osz), dtype=odt).copy()
+                    for oa, osz, odt in zip(rec["out_addrs"], rec["out_sizes"], rec["out_dtypes"])
+                ]
+            else:
+                outputs_by_job[rec["job_id"]] = np.frombuffer(
+                    client.read_mem(rec["out_addr"], rec["out_bytes"]),
+                    dtype=rec.get("out_dtype", np.int8),
+                ).copy()
 
         if not args.skip_dynamic and manifest.get("models"):
             print("[4/4] Verifying live dynamic job submission & slot management over LXSL...")

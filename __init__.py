@@ -6,6 +6,8 @@
 
 from litenpu.common import (
     LITENPU_ABI_VERSION,
+    LITENPU_HW_ABI_VERSION,
+    LITENPU_PKG_ABI_VERSION,
     LITENPU_ALIGN_BYTES,
     LITENPU_PKG_MAGIC,
     PHYS_ADDR_BITS,
@@ -82,6 +84,8 @@ __version__ = "0.2.0"
 
 __all__ = [
     "LITENPU_ABI_VERSION",
+    "LITENPU_HW_ABI_VERSION",
+    "LITENPU_PKG_ABI_VERSION",
     "LITENPU_ALIGN_BYTES",
     "LITENPU_PKG_MAGIC",
     "PHYS_ADDR_BITS",

@@ -21,6 +21,7 @@ import importlib.util
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -39,17 +40,25 @@ if importlib.util.find_spec("litenpu") is None:
     _spec.loader.exec_module(_mod)
 
 from litenpu.common import (
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
+    LITENPU_PKG_ABI_VERSION,
     DType,
     HWFeature,
     HardwareConfig,
     JobDesc,
+    JobFlags,
     JobState,
     JobTableHeader,
+    PackageHeader,
     SchedDebugLevel,
+    _derive_dtypes_for_features,
     compute_crc32,
     get_build_dir,
     load_hw_config_from_dir,
     pack_job_table,
+    unpack_package_io_bindings,
 )
 from litenpu.compiler.frontend_onnx import (
     quantize_input_nchw_to_nhwc,
@@ -85,6 +94,74 @@ def _parse_named_arg(raw: str, default_stem: bool = True) -> tuple[str | None, P
     return stem, p
 
 
+def _extract_io_meta_list(
+    pkg_bytes: bytes,
+    hdr: PackageHeader,
+    meta_in: dict,
+) -> tuple[list[dict], list[dict], int]:
+    """Return `(inputs_meta, outputs_meta, num_io_bindings)` from trailer or legacy `PackageHeader`."""
+    n_bind = int(hdr.reserved_u8) & 0xFF
+    if n_bind > 0:
+        bindings = unpack_package_io_bindings(pkg_bytes, hdr)
+        items = []
+        for b in bindings:
+            ndim = max(1, min(4, int(b.ndim)))
+            items.append({
+                "name":             b.name,
+                "direction":        int(b.direction),
+                "dtype":            DType(int(b.dtype)).name,
+                "dtype_code":       int(b.dtype),
+                "zp":               int(b.zp),
+                "scale":            float(b.scale),
+                "ndim":             ndim,
+                "shape":            [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim],
+                "arena_offset":     int(b.arena_offset),
+                "byte_size":        int(b.byte_size),
+                "row_stride_bytes": int(b.row_stride_bytes),
+            })
+        in_meta  = [m for m in items if m["direction"] in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+        out_meta = [m for m in items if m["direction"] in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
+        return in_meta, out_meta, len(bindings)
+
+    if meta_in.get("inputs") and meta_in.get("outputs"):
+        return list(meta_in["inputs"]), list(meta_in["outputs"]), 0
+
+    in_shape  = list(meta_in.get("input_nchw_shape") or [])
+    out_shape = list(meta_in.get("output_shape") or [])
+    in_names  = list(meta_in.get("input_names") or [])
+    out_names = list(meta_in.get("output_names") or [])
+    in_scale  = meta_in.get("input_scale")
+    out_scale = meta_in.get("output_scale")
+
+    in_meta = [{
+        "name":             in_names[0] if in_names else "input",
+        "direction":        IO_DIR_INPUT,
+        "dtype":            DType(hdr.input_dtype).name,
+        "dtype_code":       int(hdr.input_dtype),
+        "zp":               int(hdr.input_zp),
+        "scale":            float(in_scale) if in_scale is not None else 1.0,
+        "ndim":             len(in_shape) if in_shape else 4,
+        "shape":            in_shape,
+        "arena_offset":     int(hdr.input_offset),
+        "byte_size":        int(hdr.input_bytes),
+        "row_stride_bytes": int(hdr.input_bytes),
+    }]
+    out_meta = [{
+        "name":             out_names[0] if out_names else "output",
+        "direction":        IO_DIR_OUTPUT,
+        "dtype":            DType(hdr.output_dtype).name,
+        "dtype_code":       int(hdr.output_dtype),
+        "zp":               int(hdr.output_zp),
+        "scale":            float(out_scale) if out_scale is not None else 1.0,
+        "ndim":             len(out_shape) if out_shape else 4,
+        "shape":            out_shape,
+        "arena_offset":     int(hdr.output_offset),
+        "byte_size":        int(hdr.output_bytes),
+        "row_stride_bytes": int(hdr.output_bytes),
+    }]
+    return in_meta, out_meta, 0
+
+
 def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Path) -> tuple[str, bytes, dict]:
     name       = str(entry["name"])
     extra_meta = dict(entry.get("extra_meta") or {})
@@ -107,7 +184,16 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
                 output_meta_json_path = str(meta_out),
             )
             meta_dict = build_metadata_dict(compiled.header, compiled.lowered, len(compiled.pkg_bytes))
-            return name, compiled.pkg_bytes, {**meta_dict, "extra_meta": extra_meta}
+            in_meta, out_meta, n_bind = _extract_io_meta_list(compiled.pkg_bytes, compiled.header, meta_dict)
+            meta_dict.update({
+                "num_inputs":      len(in_meta),
+                "num_outputs":     len(out_meta),
+                "num_io_bindings": n_bind,
+                "inputs":          in_meta,
+                "outputs":         out_meta,
+                "extra_meta":      extra_meta,
+            })
+            return name, compiled.pkg_bytes, meta_dict
 
         pkg_bytes = src_path.read_bytes()
         sidecar   = src_path.parent / (
@@ -116,10 +202,24 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
         meta_in   = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.is_file() else {}
 
     hdr, layers, _w_mv, _e_mv = parse_package(pkg_bytes)
+    if hdr.abi_version != LITENPU_PKG_ABI_VERSION:
+        raise ValueError(
+            f"Model '{name}' package ABI version {hdr.abi_version} != expected {LITENPU_PKG_ABI_VERSION}."
+        )
     if (hdr.tile_m, hdr.tile_n, hdr.tile_k) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
         raise ValueError(
             f"Model '{name}' tile config ({hdr.tile_m}, {hdr.tile_n}, {hdr.tile_k}) "
             f"does not match target HardwareConfig ({hw_cfg.tile_m}, {hw_cfg.tile_n}, {hw_cfg.tile_k})."
+        )
+    if hdr.simd_k != 0 and hdr.simd_k != hw_cfg.simd_k:
+        raise ValueError(
+            f"Model '{name}' was packed for simd_k={hdr.simd_k}, "
+            f"which does not match target HardwareConfig simd_k={hw_cfg.simd_k}."
+        )
+    if meta_in.get("simd_k") is not None and int(meta_in["simd_k"]) != hw_cfg.simd_k:
+        raise ValueError(
+            f"Model '{name}' metadata simd_k={meta_in['simd_k']} "
+            f"does not match target HardwareConfig simd_k={hw_cfg.simd_k}."
         )
     if hdr.required_onchip_bytes > hw_cfg.onchip_arena_bytes:
         raise ValueError(
@@ -127,13 +227,14 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
             f"({hdr.required_onchip_kb} KiB), which exceeds target HardwareConfig "
             f"onchip_arena_bytes={hw_cfg.onchip_arena_bytes}B ({hw_cfg.onchip_arena_kb} KiB)."
         )
-    req_feats = hdr.flags & 0xFFFF
+    req_feats = int(hdr.flags) & 0xFF  # flags[7:0]; [15:8] = simd_k, [31:16] = on-chip KiB
     if (req_feats & ~hw_cfg.feature_mask) != 0:
         raise ValueError(
             f"Model '{name}' requires HWFeature {HWFeature.format_expr(req_feats)!r} (0x{req_feats:04x}), "
             f"which is missing from target HardwareConfig {hw_cfg.features_expr!r} (0x{hw_cfg.feature_mask:04x})."
         )
 
+    in_meta, out_meta, n_bind = _extract_io_meta_list(pkg_bytes, hdr, meta_in)
     ops_info  = compute_layer_ops(layers, tile_m=hdr.tile_m)
     meta_dict = {
         "graph_name":            meta_in.get("graph_name", name),
@@ -145,8 +246,14 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
         "tile_m":                hdr.tile_m,
         "tile_n":                hdr.tile_n,
         "tile_k":                hdr.tile_k,
-        "simd_k":                hw_cfg.simd_k,
-        "num_io_bindings":       int(hdr.reserved_u8) & 0xFF,
+        "simd_k":                hdr.simd_k or hw_cfg.simd_k,
+        "num_inputs":            len(in_meta),
+        "num_outputs":           len(out_meta),
+        "num_io_bindings":       n_bind,
+        "input_names":           [m["name"] for m in in_meta],
+        "output_names":          [m["name"] for m in out_meta],
+        "inputs":                in_meta,
+        "outputs":               out_meta,
         "lanes_n":               hw_cfg.lanes_n,
         "features":              hw_cfg.features_expr,
         "feature_mask":          hw_cfg.feature_mask,
@@ -172,9 +279,9 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
     return name, pkg_bytes, meta_dict
 
 
-def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
-    expected_len = int(model_meta["input_bytes"])
-    in_dt_raw    = model_meta.get("input_dtype", "INT8")
+def _coerce_single_input_bytes(raw_input, io_meta: dict) -> bytes:
+    expected_len = int(io_meta.get("byte_size", io_meta.get("input_bytes", 0)))
+    in_dt_raw    = io_meta.get("dtype", io_meta.get("input_dtype", "INT8"))
     in_dt        = DType[in_dt_raw] if isinstance(in_dt_raw, str) else DType(int(in_dt_raw))
     in_np_dt     = np.int32 if in_dt == DType.INT32 else (np.uint8 if in_dt == DType.UINT8 else np.int8)
 
@@ -190,6 +297,7 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
             raw_input = np.load(p)
         elif p.suffix.lower() == ".npz":
             npz = np.load(p)
+            io_name = io_meta.get("name")
             if "inputs_i32" in npz:
                 raw_input = npz["inputs_i32"][0]
             elif "inputs_u8" in npz:
@@ -198,8 +306,10 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
                 raw_input = npz["inputs_i8"][0]
             elif "inputs_fp32" in npz:
                 raw_input = npz["inputs_fp32"][0]
+            elif io_name and io_name in npz:
+                raw_input = npz[io_name]
             else:
-                first_key = list(npz.keys())[0]
+                first_key = [k for k in npz.files if k != "labels_i64"][0]
                 raw_input = npz[first_key]
         else:
             b = p.read_bytes()
@@ -211,10 +321,11 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
     if in_dt == DType.INT32:
         b = (np.rint(arr) if np.issubdtype(arr.dtype, np.floating) else arr).astype(np.int32).reshape(-1).tobytes()
     elif np.issubdtype(arr.dtype, np.floating):
-        in_scale = model_meta.get("input_scale")
+        in_scale = io_meta.get("scale", io_meta.get("input_scale"))
+        in_zp    = io_meta.get("zp", io_meta.get("input_zp", 0))
         if in_scale is None:
             raise ValueError("Floating-point input tensor requires `input_scale` in model metadata.")
-        in_shape = model_meta.get("input_nchw_shape")
+        in_shape = io_meta.get("shape", io_meta.get("input_nchw_shape"))
         if in_shape and len(in_shape) in (2, 3):
             seq_in = (
                 arr[:1]
@@ -222,16 +333,16 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
                 else arr
             )
             b = quantize_input_sequence(
-                seq_in, float(in_scale), int(model_meta["input_zp"]), in_dt
+                seq_in, float(in_scale), int(in_zp), in_dt
             ).reshape(-1).tobytes()
         elif arr.ndim in (1, 2) and not (in_shape and len(in_shape) == 4):
             b = quantize_input_sequence(
-                arr, float(in_scale), int(model_meta["input_zp"]), in_dt
+                arr, float(in_scale), int(in_zp), in_dt
             ).reshape(-1).tobytes()
         else:
             sample = arr if arr.ndim == 4 else arr[np.newaxis, ...]
             b = quantize_input_nchw_to_nhwc(
-                sample[:1], float(in_scale), int(model_meta["input_zp"]), in_dt
+                sample[:1], float(in_scale), int(in_zp), in_dt
             ).reshape(-1).tobytes()
     else:
         b = arr.astype(in_np_dt).reshape(-1).tobytes()
@@ -239,6 +350,81 @@ def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
     if len(b) != expected_len:
         raise ValueError(f"Quantized input length {len(b)} != model input_bytes {expected_len}.")
     return b
+
+
+def _coerce_input_bytes(raw_input, model_meta: dict) -> bytes:
+    return _coerce_single_input_bytes(raw_input, model_meta)
+
+
+def _coerce_input_blobs(raw_input, model_meta: dict) -> list[bytes]:
+    """Coerce single- or multi-input payloads (`bytes`/`ndarray`/`.npy`/`.npz`/`list`/`dict`) into ordered byte blobs."""
+    in_bindings = list(model_meta.get("inputs") or [])
+    if not in_bindings:
+        in_bindings = [{
+            "name":       "input",
+            "dtype":      model_meta.get("input_dtype", "INT8"),
+            "zp":         model_meta.get("input_zp", 0),
+            "scale":      model_meta.get("input_scale"),
+            "shape":      model_meta.get("input_nchw_shape"),
+            "byte_size":  int(model_meta["input_bytes"]),
+        }]
+
+    if len(in_bindings) == 1:
+        b0 = in_bindings[0]
+        if isinstance(raw_input, dict):
+            if b0["name"] in raw_input:
+                val = raw_input[b0["name"]]
+            elif len(raw_input) == 1:
+                val = next(iter(raw_input.values()))
+            else:
+                raise KeyError(f"Missing required input '{b0['name']}' in dict input {list(raw_input.keys())}.")
+        elif isinstance(raw_input, (list, tuple)):
+            if len(raw_input) != 1:
+                raise ValueError(f"Model expects 1 input, got {len(raw_input)}.")
+            val = raw_input[0]
+        else:
+            val = raw_input
+        return [_coerce_single_input_bytes(val, model_meta)]
+
+    if isinstance(raw_input, (str, os.PathLike)):
+        p = Path(raw_input).resolve()
+        if p.suffix.lower() != ".npz":
+            raise ValueError(
+                f"Multi-input model requires dict, list/tuple, or `.npz` archive; got single file {p}."
+            )
+        npz = np.load(p)
+        non_label_keys = [k for k in npz.files if k != "labels_i64"]
+        items: list = []
+        for idx, b in enumerate(in_bindings):
+            if b["name"] in npz:
+                arr = npz[b["name"]]
+            elif len(non_label_keys) == len(in_bindings):
+                arr = npz[non_label_keys[idx]]
+            else:
+                raise KeyError(f"Missing input '{b['name']}' in `.npz` archive {p} (keys: {non_label_keys}).")
+            b_shp = b.get("shape") or []
+            if arr.ndim >= 2 and b_shp and (len(arr.shape) == len(b_shp) + 1 or (int(b_shp[0]) == 1 and arr.shape[0] > 1)):
+                arr = arr[0]
+            items.append(arr)
+        return [_coerce_single_input_bytes(v, b) for v, b in zip(items, in_bindings)]
+
+    if isinstance(raw_input, dict):
+        blobs = []
+        for b in in_bindings:
+            if b["name"] not in raw_input:
+                raise KeyError(f"Missing required input '{b['name']}' (provided: {list(raw_input.keys())}).")
+            blobs.append(_coerce_single_input_bytes(raw_input[b["name"]], b))
+        return blobs
+
+    if isinstance(raw_input, (list, tuple)):
+        if len(raw_input) != len(in_bindings):
+            raise ValueError(f"Model expects {len(in_bindings)} inputs, got {len(raw_input)}.")
+        return [_coerce_single_input_bytes(v, b) for v, b in zip(raw_input, in_bindings)]
+
+    raise ValueError(
+        f"Multi-input model ({len(in_bindings)} inputs) requires dict, list/tuple, or `.npz`; "
+        f"got {type(raw_input).__name__}."
+    )
 
 
 # Deployment Bundle Generator ----------------------------------------------------------------------
@@ -304,6 +490,16 @@ def create_deployment_bundle(
         else:
             main_ram_base = 0x40000000
 
+    if "main_ram_size" in soc_meta:
+        main_ram_size = int(soc_meta["main_ram_size"])
+    elif resolved_csr is not None:
+        regs_sz       = parse_csr_regions(resolved_csr)
+        main_ram_size = regs_sz.get("main_ram", (main_ram_base, 0))[1]
+    else:
+        main_ram_size = 0
+
+    resolved_cfg.validate()
+
     resolved_sched_debug = SchedDebugLevel.parse(
         sched_debug if sched_debug is not None else soc_meta.get("sched_debug", SchedDebugLevel.INFO)
     )
@@ -344,6 +540,16 @@ def create_deployment_bundle(
     default_arena_bytes = max(0x00080000, ((max_arena_req + 0xFFFF) // 0x10000) * 0x10000)
     payload_base        = max(main_ram_base + 0x00100000, default_arena_addr + default_arena_bytes)
 
+    if main_ram_base + len(fw_bytes) > table_addr:
+        raise ValueError(
+            f"Scheduler firmware size ({len(fw_bytes)} B) exceeds space before JobTable "
+            f"(0x{main_ram_base:08x}..0x{table_addr:08x}, max {table_addr - main_ram_base} B)."
+        )
+    if main_ram_size > 0 and (main_ram_base + len(fw_bytes)) > (main_ram_base + main_ram_size):
+        raise ValueError(
+            f"Scheduler firmware ({len(fw_bytes)} B) exceeds main_ram size ({main_ram_size} B)."
+        )
+
     stager = DDRMemoryStager(
         main_ram_base       = main_ram_base,
         table_addr          = table_addr,
@@ -365,6 +571,13 @@ def create_deployment_bundle(
             "pkg_crc32":             f"0x{compute_crc32(pkg_bytes):08x}",
             "required_features":       m_meta.get("required_features", "CORE_BASE"),
             "required_feature_mask":   int(m_meta.get("required_feature_mask", 0)),
+            "num_inputs":              int(m_meta.get("num_inputs", 1)),
+            "num_outputs":             int(m_meta.get("num_outputs", 1)),
+            "num_io_bindings":         int(m_meta.get("num_io_bindings", 0)),
+            "input_names":             list(m_meta.get("input_names") or []),
+            "output_names":            list(m_meta.get("output_names") or []),
+            "inputs":                  list(m_meta.get("inputs") or []),
+            "outputs":                 list(m_meta.get("outputs") or []),
             "input_dtype":             m_meta.get("input_dtype", "INT8"),
             "output_dtype":            m_meta.get("output_dtype", "INT8"),
             "input_nchw_shape":        m_meta.get("input_nchw_shape"),
@@ -384,62 +597,140 @@ def create_deployment_bundle(
             "extra_meta":              m_meta.get("extra_meta") or {},
         }
 
-    input_dedup_cache: dict[tuple[str, bytes], int] = {}
-    job_descs: list[JobDesc]                        = []
-    jobs_manifest: list[dict]                       = []
+    input_dedup_cache: dict[tuple[str, int, bytes], int] = {}
+    job_descs: list[JobDesc]                             = []
+    jobs_manifest: list[dict]                            = []
 
     for idx, j_spec in enumerate(jobs or []):
         m_name = str(j_spec["model"])
         if m_name not in models_manifest:
             raise KeyError(f"Job {idx} references unknown model '{m_name}' (staged: {list(models_manifest)}).")
-        m_info  = models_manifest[m_name]
-        in_blob = _coerce_input_bytes(j_spec["input"], m_info)
-
-        dedup_key = (m_name, in_blob)
-        if dedup_key not in input_dedup_cache:
-            input_dedup_cache[dedup_key] = stager.stage_bytes(f"{m_name}_in_{len(input_dedup_cache)}", in_blob)
-        in_addr  = input_dedup_cache[dedup_key]
-        out_len  = int(m_info["output_bytes"])
-        out_addr = stager.alloc_buffer(f"job_{idx}_out", out_len, fill=0x5A)
+        m_info = models_manifest[m_name]
+        raw_in = j_spec["inputs"] if "inputs" in j_spec else j_spec["input"]
+        in_blobs = _coerce_input_blobs(raw_in, m_info)
 
         job_id      = int(j_spec["job_id"]) if j_spec.get("job_id") is not None else (idx + 1)
         priority    = int(j_spec.get("priority", 0))
-        job_flags   = int(j_spec.get("flags", 0))
+        base_flags  = int(j_spec.get("flags", 0))
         max_k_chunk = int(j_spec.get("max_k_chunk", 0))
         run_name    = str(j_spec.get("run_name") or m_name)
 
-        job_descs.append(
-            JobDesc(
-                job_id      = job_id,
-                state       = int(JobState.PENDING),
-                priority    = priority,
-                flags       = job_flags,
-                submit_seq  = idx,
-                pkg_addr    = int(m_info["pkg_addr"]),
-                pkg_bytes   = int(m_info["pkg_bytes"]),
-                input_addr  = in_addr,
-                output_addr = out_addr,
-                max_k_chunk = max_k_chunk,
+        num_inputs  = int(m_info.get("num_inputs", 1))
+        num_outputs = int(m_info.get("num_outputs", 1))
+        is_multi_io = (num_inputs != 1 or num_outputs != 1) or bool(base_flags & int(JobFlags.MULTI_IO))
+
+        if not is_multi_io:
+            in_blob   = in_blobs[0]
+            dedup_key = (m_name, 0, in_blob)
+            if dedup_key not in input_dedup_cache:
+                input_dedup_cache[dedup_key] = stager.stage_bytes(f"{m_name}_in_{len(input_dedup_cache)}", in_blob)
+            in_addr   = input_dedup_cache[dedup_key]
+            out_len   = int(m_info["output_bytes"])
+            out_addr  = stager.alloc_buffer(f"job_{idx}_out", out_len, fill=0x5A)
+            job_flags = base_flags
+
+            job_descs.append(
+                JobDesc(
+                    job_id      = job_id,
+                    state       = int(JobState.PENDING),
+                    priority    = priority,
+                    flags       = job_flags,
+                    submit_seq  = idx,
+                    pkg_addr    = int(m_info["pkg_addr"]),
+                    pkg_bytes   = int(m_info["pkg_bytes"]),
+                    input_addr  = in_addr,
+                    output_addr = out_addr,
+                    max_k_chunk = max_k_chunk,
+                )
             )
-        )
-        jobs_manifest.append({
-            "slot_idx":                 idx,
-            "job_id":                   job_id,
-            "run_name":                 run_name,
-            "model":                    m_name,
-            "max_k_chunk":              max_k_chunk,
-            "priority":                 priority,
-            "flags":                    job_flags,
-            "pkg_addr":                 int(m_info["pkg_addr"]),
-            "pkg_bytes":                int(m_info["pkg_bytes"]),
-            "input_addr":               in_addr,
-            "input_offset_in_payload":  in_addr - stager.payload_base,
-            "input_bytes":              len(in_blob),
-            "output_addr":              out_addr,
-            "output_offset_in_payload": out_addr - stager.payload_base,
-            "output_bytes":             out_len,
-            "label":                    j_spec.get("label"),
-        })
+            jobs_manifest.append({
+                "slot_idx":                 idx,
+                "job_id":                   job_id,
+                "run_name":                 run_name,
+                "model":                    m_name,
+                "max_k_chunk":              max_k_chunk,
+                "priority":                 priority,
+                "flags":                    job_flags,
+                "pkg_addr":                 int(m_info["pkg_addr"]),
+                "pkg_bytes":                int(m_info["pkg_bytes"]),
+                "input_addr":               in_addr,
+                "input_offset_in_payload":  in_addr - stager.payload_base,
+                "input_bytes":              len(in_blob),
+                "output_addr":              out_addr,
+                "output_offset_in_payload": out_addr - stager.payload_base,
+                "output_bytes":             out_len,
+                "label":                    j_spec.get("label"),
+            })
+        else:
+            in_addrs: list[int] = []
+            for ii, in_blob in enumerate(in_blobs):
+                dedup_key = (m_name, ii, in_blob)
+                if dedup_key not in input_dedup_cache:
+                    input_dedup_cache[dedup_key] = stager.stage_bytes(
+                        f"{m_name}_in{ii}_{len(input_dedup_cache)}", in_blob
+                    )
+                in_addrs.append(input_dedup_cache[dedup_key])
+
+            out_bindings = list(m_info.get("outputs") or [])
+            if not out_bindings:
+                out_bindings = [{"byte_size": int(m_info["output_bytes"])}]
+            out_sizes = [int(ob["byte_size"]) for ob in out_bindings]
+            out_addrs = [
+                stager.alloc_buffer(f"job_{idx}_out{oi}", sz, fill=0x00)
+                for oi, sz in enumerate(out_sizes)
+            ]
+
+            in_table_addr  = (
+                stager.stage_bytes(f"job_{idx}_in_tbl", struct.pack(f"<{len(in_addrs)}I", *in_addrs))
+                if in_addrs else 0
+            )
+            out_table_addr = (
+                stager.stage_bytes(f"job_{idx}_out_tbl", struct.pack(f"<{len(out_addrs)}I", *out_addrs))
+                if out_addrs else 0
+            )
+            job_flags = base_flags | int(JobFlags.MULTI_IO)
+
+            job_descs.append(
+                JobDesc(
+                    job_id      = job_id,
+                    state       = int(JobState.PENDING),
+                    priority    = priority,
+                    flags       = job_flags,
+                    submit_seq  = idx,
+                    pkg_addr    = int(m_info["pkg_addr"]),
+                    pkg_bytes   = int(m_info["pkg_bytes"]),
+                    input_addr  = in_table_addr,
+                    output_addr = out_table_addr,
+                    max_k_chunk = max_k_chunk,
+                )
+            )
+            jobs_manifest.append({
+                "slot_idx":                  idx,
+                "job_id":                    job_id,
+                "run_name":                  run_name,
+                "model":                     m_name,
+                "max_k_chunk":               max_k_chunk,
+                "priority":                  priority,
+                "flags":                     job_flags,
+                "multi_io":                  True,
+                "pkg_addr":                  int(m_info["pkg_addr"]),
+                "pkg_bytes":                 int(m_info["pkg_bytes"]),
+                "input_addr":                in_table_addr,
+                "input_offset_in_payload":   (in_table_addr - stager.payload_base) if in_table_addr else 0,
+                "input_bytes":               sum(len(b) for b in in_blobs),
+                "output_addr":               out_table_addr,
+                "output_offset_in_payload":  (out_table_addr - stager.payload_base) if out_table_addr else 0,
+                "output_bytes":              sum(out_sizes),
+                "input_addrs":               in_addrs,
+                "input_offsets_in_payload":  [a - stager.payload_base for a in in_addrs],
+                "input_sizes":               [len(b) for b in in_blobs],
+                "output_addrs":              out_addrs,
+                "output_offsets_in_payload": [a - stager.payload_base for a in out_addrs],
+                "output_sizes":              out_sizes,
+                "in_table_addr":             in_table_addr,
+                "out_table_addr":            out_table_addr,
+                "label":                     j_spec.get("label"),
+            })
 
     cap = int(table_capacity) if table_capacity is not None else max(64, len(job_descs) + 8)
     tbl_hdr = JobTableHeader(
@@ -451,6 +742,24 @@ def create_deployment_bundle(
     )
     table_bytes                = pack_job_table(tbl_hdr, job_descs, capacity=cap)
     payload_addr, payload_blob = stager.pack_contiguous_payload()
+
+    if stager.table_addr + len(table_bytes) > stager.default_arena_addr:
+        raise ValueError(
+            f"JobTable ({len(table_bytes)} B, capacity={cap}) exceeds region before default_arena "
+            f"(0x{stager.table_addr:08x}..0x{stager.default_arena_addr:08x})."
+        )
+    if main_ram_size > 0:
+        ram_end = main_ram_base + main_ram_size
+        if stager.default_arena_addr + stager.default_arena_bytes > ram_end:
+            raise ValueError(
+                f"Default arena [0x{stager.default_arena_addr:08x}..0x{stager.default_arena_addr + stager.default_arena_bytes:08x}) "
+                f"exceeds main_ram end 0x{ram_end:08x} ({main_ram_size} B)."
+            )
+        if payload_blob and (payload_addr + len(payload_blob)) > ram_end:
+            raise ValueError(
+                f"Payload [0x{payload_addr:08x}..0x{payload_addr + len(payload_blob):08x}) "
+                f"exceeds main_ram end 0x{ram_end:08x} ({main_ram_size} B)."
+            )
 
     (out_dir / "boot.bin").write_bytes(fw_bytes)
     (out_dir / "job_table.bin").write_bytes(table_bytes)
@@ -602,25 +911,71 @@ def _expand_cli_inputs(
 ) -> list[dict]:
     jobs: list[dict] = []
     for raw in raw_inputs:
-        m_name, path = _parse_named_arg(raw, default_stem=False)
-        target_model = m_name or default_model
+        if "=" in raw:
+            m_name, rhs = raw.split("=", 1)
+            target_model = m_name.strip()
+        else:
+            rhs = raw
+            target_model = default_model
         if not target_model:
             raise ValueError(f"Input '{raw}' must specify `<model_name>=<path>` when multiple models are bundled.")
+
+        path = Path(rhs).expanduser().resolve()
+        if not path.exists() and "," in rhs:
+            parts = [Path(p.strip()).expanduser().resolve() for p in rhs.split(",") if p.strip()]
+            if len(parts) > 1:
+                jobs.append({
+                    "model":       target_model,
+                    "input":       parts,
+                    "run_name":    target_model,
+                    "max_k_chunk": max_k_chunk,
+                    "priority":    priority,
+                })
+                continue
+
         if path.suffix.lower() in (".npy", ".npz"):
             if path.suffix.lower() == ".npy":
                 arr    = np.load(path)
                 labels = None
             else:
                 npz    = np.load(path)
-                if "inputs_u8" in npz:
+                labels = npz["labels_i64"] if "labels_i64" in npz else None
+                if "inputs_i32" in npz:
+                    arr = npz["inputs_i32"]
+                elif "inputs_u8" in npz:
                     arr = npz["inputs_u8"]
                 elif "inputs_i8" in npz:
                     arr = npz["inputs_i8"]
                 elif "inputs_fp32" in npz:
                     arr = npz["inputs_fp32"]
                 else:
-                    arr = npz[list(npz.keys())[0]]
-                labels = npz["labels_i64"] if "labels_i64" in npz else None
+                    non_label_keys = [k for k in npz.files if k != "labels_i64"]
+                    if len(non_label_keys) > 1:
+                        first_arr = npz[non_label_keys[0]]
+                        if (
+                            all(npz[k].ndim >= 2 and npz[k].shape[0] == first_arr.shape[0] for k in non_label_keys)
+                            and (first_arr.shape[0] > 1 or samples_cap is not None)
+                        ):
+                            count = first_arr.shape[0] if samples_cap is None else min(int(samples_cap), first_arr.shape[0])
+                            for s in range(count):
+                                jobs.append({
+                                    "model":       target_model,
+                                    "input":       {k: npz[k][s] for k in non_label_keys},
+                                    "run_name":    target_model,
+                                    "max_k_chunk": max_k_chunk,
+                                    "priority":    priority,
+                                    "label":       int(labels[s]) if labels is not None and s < len(labels) else None,
+                                })
+                            continue
+                        jobs.append({
+                            "model":       target_model,
+                            "input":       path,
+                            "run_name":    target_model,
+                            "max_k_chunk": max_k_chunk,
+                            "priority":    priority,
+                        })
+                        continue
+                    arr = npz[non_label_keys[0]]
             if arr.ndim >= 2:
                 count = arr.shape[0] if samples_cap is None else min(int(samples_cap), arr.shape[0])
                 for s in range(count):
@@ -641,6 +996,74 @@ def _expand_cli_inputs(
             "priority":    priority,
         })
     return jobs
+
+
+def resolve_cli_hw_config_override(
+    *,
+    hw_dir: Path | None = None,
+    csr_csv: Path | None = None,
+    features: str | None = None,
+    tile_m: int | None = None,
+    tile_n: int | None = None,
+    tile_k: int | None = None,
+    simd_k: int | None = None,
+    lanes_n: int | None = None,
+    dma_bus_width: int | None = None,
+) -> HardwareConfig | None:
+    """Resolve and validate CLI `HardwareConfig` overrides against `--hw-dir` / `--csr-csv`."""
+    if not any(
+        v is not None for v in (features, tile_m, tile_n, tile_k, simd_k, lanes_n, dma_bus_width)
+    ):
+        return None
+
+    has_hw_src = (hw_dir is not None) or (csr_csv is not None)
+    if hw_dir is not None:
+        base_cfg = load_hw_config_from_dir(hw_dir)
+        src_desc = f"--hw-dir {hw_dir}"
+    elif csr_csv is not None:
+        base_cfg = load_hw_config_from_dir(csr_csv)
+        src_desc = f"--csr-csv {csr_csv}"
+    else:
+        base_cfg = HardwareConfig()
+        src_desc = "default HardwareConfig"
+
+    replace_kw: dict[str, object] = {}
+    geom_overrides = (
+        ("tile_m",        "--tile-m",        tile_m),
+        ("tile_n",        "--tile-n",        tile_n),
+        ("tile_k",        "--tile-k",        tile_k),
+        ("simd_k",        "--simd-k",        simd_k),
+        ("lanes_n",       "--lanes-n",       lanes_n),
+        ("dma_bus_width", "--dma-bus-width", dma_bus_width),
+    )
+    for field_name, flag_name, cli_val in geom_overrides:
+        if cli_val is not None:
+            base_val = int(getattr(base_cfg, field_name))
+            if has_hw_src and int(cli_val) != base_val:
+                raise ValueError(
+                    f"Requested {flag_name}={cli_val} conflicts with hardware {field_name}={base_val} from {src_desc}."
+                )
+            replace_kw[field_name] = int(cli_val)
+
+    if features is not None:
+        parsed_feats = HWFeature.parse(features)
+        if has_hw_src and (int(parsed_feats) & ~base_cfg.feature_mask) != 0:
+            raise ValueError(
+                f"Requested --features {HWFeature.format_expr(parsed_feats)!r} (0x{int(parsed_feats):04x}) "
+                f"is not supported by {src_desc} "
+                f"({base_cfg.features_expr!r}, 0x{base_cfg.feature_mask:04x})."
+            )
+        replace_kw["features"] = parsed_feats
+        if has_hw_src:
+            derived  = _derive_dtypes_for_features(parsed_feats)
+            narrowed = tuple(dt for dt in base_cfg.supported_dtypes if dt in derived)
+            replace_kw["supported_dtypes"] = narrowed if narrowed else (DType.INT8,)
+        else:
+            replace_kw["supported_dtypes"] = None
+
+    hw_override = dataclasses.replace(base_cfg, **replace_kw)
+    hw_override.validate()
+    return hw_override
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -694,32 +1117,17 @@ def main(argv: list[str] | None = None) -> int:
         priority      = args.priority,
     )
 
-    hw_override = None
-    if any(v is not None for v in (args.features, args.tile_m, args.tile_n, args.tile_k, args.simd_k, args.lanes_n, args.dma_bus_width)):
-        base_cfg = load_hw_config_from_dir(args.hw_dir) if args.hw_dir else HardwareConfig()
-        replace_kw = {}
-        if args.tile_m is not None:
-            replace_kw["tile_m"] = args.tile_m
-        if args.tile_n is not None:
-            replace_kw["tile_n"] = args.tile_n
-        if args.tile_k is not None:
-            replace_kw["tile_k"] = args.tile_k
-        if args.simd_k is not None:
-            replace_kw["simd_k"] = args.simd_k
-        if args.lanes_n is not None:
-            replace_kw["lanes_n"] = args.lanes_n
-        if args.dma_bus_width is not None:
-            replace_kw["dma_bus_width"] = args.dma_bus_width
-        if args.features is not None:
-            replace_kw["features"] = args.features
-            replace_kw["supported_dtypes"] = None
-        hw_override = dataclasses.replace(base_cfg, **replace_kw)
-        if args.hw_dir and args.features is not None and (hw_override.feature_mask & ~base_cfg.feature_mask) != 0:
-            raise ValueError(
-                f"Requested --features {hw_override.features_expr!r} (0x{hw_override.feature_mask:04x}) "
-                f"is not supported by --hw-dir {args.hw_dir} "
-                f"({base_cfg.features_expr!r}, 0x{base_cfg.feature_mask:04x})."
-            )
+    hw_override = resolve_cli_hw_config_override(
+        hw_dir        = args.hw_dir,
+        csr_csv       = args.csr_csv,
+        features      = args.features,
+        tile_m        = args.tile_m,
+        tile_n        = args.tile_n,
+        tile_k        = args.tile_k,
+        simd_k        = args.simd_k,
+        lanes_n       = args.lanes_n,
+        dma_bus_width = args.dma_bus_width,
+    )
 
     create_deployment_bundle(
         output_dir     = args.output_dir,

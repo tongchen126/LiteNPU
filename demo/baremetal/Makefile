@@ -10,7 +10,12 @@
 HERE      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(HERE)/../..)
 
-BUILD_DIR    ?= $(REPO_ROOT)/build
+LITENPU_BUILD_DIR ?= build
+ifeq ($(filter /%,$(LITENPU_BUILD_DIR)),)
+  BUILD_DIR ?= $(REPO_ROOT)/$(LITENPU_BUILD_DIR)
+else
+  BUILD_DIR ?= $(LITENPU_BUILD_DIR)
+endif
 OUT_DIR      ?= $(BUILD_DIR)
 OBJ_DIR      := $(OUT_DIR)/obj_baremetal
 EXTRA_CFLAGS ?=

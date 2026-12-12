@@ -52,6 +52,13 @@ void litenpu_sched_set_log_putc(litenpu_scheduler_t *sched, litenpu_uart_putc_fn
     }
 }
 
+void litenpu_sched_reset(litenpu_scheduler_t *sched)
+{
+    if (sched != NULL) {
+        litenpu_memset(sched, 0, sizeof(*sched));
+    }
+}
+
 #if LITENPU_SCHED_DEBUG >= LITENPU_SCHED_DEBUG_INFO
 
 static void sched_noop_putc(uint8_t ch)
@@ -279,6 +286,7 @@ static const char *sched_rc_name(int rc)
     case LITENPU_ERR_JOB_TABLE_FULL:    return "JOB_TABLE_FULL";
     case LITENPU_ERR_JOB_NOT_FOUND:     return "JOB_NOT_FOUND";
     case LITENPU_ERR_JOB_BUSY:          return "JOB_BUSY";
+    case LITENPU_ERR_INVALID_ARG:       return "INVALID_ARG";
     default:                            return "ERR";
     }
 }
@@ -355,6 +363,14 @@ static const char *sched_op_name(uint8_t op_type)
     case LITENPU_OP_TRANSPOSE_2D:      return "TRANSPOSE";
     case LITENPU_OP_LAYERNORM:         return "LAYERNORM";
     case LITENPU_OP_RMSNORM:           return "RMSNORM";
+    case LITENPU_OP_GATHER:            return "GATHER";
+    case LITENPU_OP_GLOBAL_MAXPOOL2D:  return "GLOBAL_MAXPOOL";
+    case LITENPU_OP_RESIZE_BILINEAR:   return "RESIZE_BILIN";
+    case LITENPU_OP_DEPTH_TO_SPACE:    return "DEPTH_TO_SPACE";
+    case LITENPU_OP_GROUPNORM:         return "GROUPNORM";
+    case LITENPU_OP_REDUCE_OP:         return "REDUCE";
+    case LITENPU_OP_WHERE_SELECT:      return "WHERE_SELECT";
+    case LITENPU_OP_PRELU:             return "PRELU";
     default:                           return "UNKNOWN";
     }
 }
@@ -603,6 +619,11 @@ int litenpu_sched_init_table(
         return LITENPU_ERR_BOUNDS;
     }
 
+    /*
+     * Preserve pre-configured `addr_base` / `log_putc` across `init_table` so callers using
+     * zero-initialized structs (`.bss`, `AlignedBuffer`, or `litenpu_sched_reset()`) can invoke
+     * setters either before or after `litenpu_sched_init_table()`.
+     */
     uintptr_t            saved_base = (sizeof(uintptr_t) > 4u) ? sched->addr_base : (uintptr_t)0u;
     litenpu_uart_putc_fn saved_putc = sched->log_putc;
     litenpu_memset(sched, 0, sizeof(*sched));
@@ -700,24 +721,26 @@ int litenpu_sched_attach(
 
     litenpu_hal_sched_set_table_base((uintptr_t)table_mem);
 
-    int32_t boot_p = table->boot_pending;
-    if (boot_p > 0) {
-        (void)litenpu_hal_sched_add_pending(boot_p);
-        table->boot_pending = 0;
-    } else if (boot_p < 0) {
-        table->boot_pending = 0;
+    int32_t actual_pending = 0;
+    for (uint32_t i = 0u; i < table->capacity; ++i) {
+        if (sched->slots[i].state == (uint8_t)LITENPU_JOB_PENDING) {
+            actual_pending += 1;
+        }
     }
 
-    if (litenpu_hal_sched_get_pending() == 0 && boot_p == 0) {
-        int32_t actual_pending = 0;
-        for (uint32_t i = 0u; i < table->capacity; ++i) {
-            if (sched->slots[i].state == (uint8_t)LITENPU_JOB_PENDING) {
-                actual_pending += 1;
-            }
+    int32_t boot_p = table->boot_pending;
+    if (boot_p > 0) {
+        table->boot_pending = 0;
+        if (litenpu_hal_sched_get_pending() == 0) {
+            litenpu_hal_sched_set_pending((actual_pending > boot_p) ? actual_pending : boot_p);
+        } else {
+            (void)litenpu_hal_sched_add_pending(boot_p);
         }
-        if (actual_pending > 0) {
-            litenpu_hal_sched_set_pending(actual_pending);
+    } else {
+        if (boot_p < 0) {
+            table->boot_pending = 0;
         }
+        litenpu_hal_sched_set_pending(actual_pending);
     }
 
     litenpu_hal_sched_set_status(sched_make_status_word(0u, 0xFFu, table->completed_jobs));
@@ -1024,19 +1047,21 @@ int litenpu_sched_step(litenpu_scheduler_t *sched, int *executed_slot_out)
     } else {
         ctx_hit = 0u;
         uint32_t t_init0 = litenpu_hal_read_cycles32();
-        if (pkg_ptr != NULL) {
-            litenpu_hal_sync_for_cpu(
+        if (pkg_bytes < (uint32_t)sizeof(litenpu_pkg_header_t)) {
+            /* Bounded length is mandatory: `pkg_bytes == 0` ("derive from header") is no longer accepted. */
+            rc = LITENPU_ERR_PKG_TRUNCATED;
+        } else {
+            if (pkg_ptr != NULL) {
+                litenpu_hal_sync_for_cpu(pkg_ptr, pkg_bytes);
+            }
+            rc = litenpu_init(
+                &sched->model_ctx,
                 pkg_ptr,
-                (pkg_bytes != 0u) ? pkg_bytes : (uint32_t)sizeof(litenpu_pkg_header_t)
+                (size_t)pkg_bytes,
+                arn_ptr,
+                (size_t)arena_bytes
             );
         }
-        rc = litenpu_init(
-            &sched->model_ctx,
-            pkg_ptr,
-            (size_t)pkg_bytes,
-            arn_ptr,
-            (size_t)arena_bytes
-        );
         init_elapsed = litenpu_hal_read_cycles32() - t_init0;
         if (rc == LITENPU_OK) {
             if (arn_ptr != NULL && sched->model_ctx.hdr->arena_bytes > 0u) {
@@ -1107,10 +1132,10 @@ int litenpu_sched_step(litenpu_scheduler_t *sched, int *executed_slot_out)
             if ((int32_t)ci == cache_slot || sched->ctx_cache[ci].valid == 0u) {
                 continue;
             }
-            uint32_t oa_lo = sched->ctx_cache[ci].arena_addr;
-            uint32_t oa_hi = oa_lo + sched->ctx_cache[ci].arena_bytes;
-            uint32_t my_lo = arena_addr32;
-            uint32_t my_hi = my_lo + arena_bytes;
+            uint64_t oa_lo = (uint64_t)sched->ctx_cache[ci].arena_addr;
+            uint64_t oa_hi = oa_lo + (uint64_t)sched->ctx_cache[ci].arena_bytes;
+            uint64_t my_lo = (uint64_t)arena_addr32;
+            uint64_t my_hi = my_lo + (uint64_t)arena_bytes;
             if (my_lo < oa_hi && oa_lo < my_hi &&
                 sched->ctx_cache[ci].ctx.arena_dirty_cpu_lo <
                 sched->ctx_cache[ci].ctx.arena_dirty_cpu_hi) {
@@ -1141,7 +1166,37 @@ int litenpu_sched_step(litenpu_scheduler_t *sched, int *executed_slot_out)
         litenpu_set_cmd_ring_enabled(((job_flags & LITENPU_JOB_FLAG_NO_CMD_RING) == 0u) ? 1 : 0);
 
         uint32_t t0 = litenpu_hal_read_cycles32();
-        rc = litenpu_run(&sched->model_ctx, in_ptr, out_ptr);
+        if ((job_flags & LITENPU_JOB_FLAG_MULTI_IO) != 0u) {
+            uint32_t n_in  = litenpu_get_num_inputs(&sched->model_ctx);
+            uint32_t n_out = litenpu_get_num_outputs(&sched->model_ctx);
+            if (n_in > LITENPU_SCHED_MAX_MULTI_IO || n_out > LITENPU_SCHED_MAX_MULTI_IO) {
+                rc = LITENPU_ERR_INVALID_ARG;
+            } else {
+                const void *in_ptrs[LITENPU_SCHED_MAX_MULTI_IO];
+                void       *out_ptrs[LITENPU_SCHED_MAX_MULTI_IO];
+                litenpu_memset(in_ptrs, 0, sizeof(in_ptrs));
+                litenpu_memset(out_ptrs, 0, sizeof(out_ptrs));
+                if (in_addr32 != 0u && in_ptr != NULL && n_in > 0u) {
+                    litenpu_hal_sync_for_cpu(in_ptr, n_in * 4u);
+                    const uint8_t *in_tbl = (const uint8_t *)in_ptr;
+                    for (uint32_t ii = 0u; ii < n_in; ++ii) {
+                        uint32_t a32 = sched_decode_le32(in_tbl + ((size_t)ii * 4u));
+                        in_ptrs[ii]  = sched_resolve_job_ptr(sched, a32);
+                    }
+                }
+                if (out_addr32 != 0u && out_ptr != NULL && n_out > 0u) {
+                    litenpu_hal_sync_for_cpu(out_ptr, n_out * 4u);
+                    const uint8_t *out_tbl = (const uint8_t *)out_ptr;
+                    for (uint32_t oi = 0u; oi < n_out; ++oi) {
+                        uint32_t a32 = sched_decode_le32(out_tbl + ((size_t)oi * 4u));
+                        out_ptrs[oi] = sched_resolve_job_ptr(sched, a32);
+                    }
+                }
+                rc = litenpu_run_multi(&sched->model_ctx, n_in, in_ptrs, n_out, out_ptrs);
+            }
+        } else {
+            rc = litenpu_run(&sched->model_ctx, in_ptr, out_ptr);
+        }
         uint32_t t1 = litenpu_hal_read_cycles32();
         cpu_elapsed = t1 - t0;
 
@@ -1231,7 +1286,9 @@ int litenpu_sched_step(litenpu_scheduler_t *sched, int *executed_slot_out)
         );
 #if defined(CONFIG_CLOCK_FREQUENCY) && (CONFIG_CLOCK_FREQUENCY >= 1000000)
         uint32_t clk_mhz   = (uint32_t)(CONFIG_CLOCK_FREQUENCY / 1000000UL);
-        uint32_t us_tenths = (clk_mhz > 0u) ? ((cpu_elapsed * 10u + (clk_mhz >> 1)) / clk_mhz) : 0u;
+        uint64_t us_tenths = (clk_mhz > 0u)
+            ? ((((uint64_t)cpu_elapsed * 10ULL) + ((uint64_t)clk_mhz >> 1)) / (uint64_t)clk_mhz)
+            : 0ULL;
         SCHED_LOG(
             sched,
             "[SCHED] stage=DONE job=%lu slot=%ld rc=0(OK) done=%lu/%lu "
@@ -1247,7 +1304,7 @@ int litenpu_sched_step(litenpu_scheduler_t *sched, int *executed_slot_out)
             (unsigned long)sched->table->failed_jobs,
             (unsigned long)sched->table->cancelled_jobs,
             (long)rem_pending,
-            (unsigned long)(us_tenths / 10u), (unsigned long)(us_tenths % 10u),
+            sched_clamp_u64_to_ul(us_tenths / 10ULL), (unsigned long)(us_tenths % 10ULL),
             (unsigned long)cpu_elapsed,
             sched_clamp_u64_to_ul(hw_cycles),       (unsigned)(hw_p / 10u), (unsigned)(hw_p % 10u),
             sched_clamp_u64_to_ul(hw_stall_cycles), (unsigned)(st_p / 10u), (unsigned)(st_p % 10u),
@@ -1554,16 +1611,17 @@ int litenpu_sched_service_serial_once(
             litenpu_memcpy(dst_ptr, &sched->rx_scratch[4], (size_t)write_len);
             litenpu_hal_sync_for_device(dst_ptr, write_len);
         }
-        uint32_t wr_end = dst_addr32 + write_len;
+        uint64_t wr_lo  = (uint64_t)dst_addr32;
+        uint64_t wr_end = wr_lo + (uint64_t)write_len;
         for (uint32_t ci = 0u; ci < LITENPU_SCHED_CTX_CACHE_SLOTS; ++ci) {
             if (sched->ctx_cache[ci].valid == 0u) {
                 continue;
             }
-            uint32_t pkg_start = sched->ctx_cache[ci].pkg_addr;
-            uint32_t pkg_end   = pkg_start + sched->ctx_cache[ci].ctx.pkg_total_bytes;
-            if (dst_addr32 == pkg_start || (dst_addr32 < pkg_end && wr_end > pkg_start)) {
+            uint64_t pkg_start = (uint64_t)sched->ctx_cache[ci].pkg_addr;
+            uint64_t pkg_end   = pkg_start + (uint64_t)sched->ctx_cache[ci].ctx.pkg_total_bytes;
+            if (wr_lo == pkg_start || (wr_lo < pkg_end && wr_end > pkg_start)) {
                 sched->ctx_cache[ci].valid = 0u;
-                if (sched->cached_pkg_addr == pkg_start) {
+                if (sched->cached_pkg_addr == sched->ctx_cache[ci].pkg_addr) {
                     sched->ctx_valid = 0u;
                 }
             }
@@ -1699,11 +1757,16 @@ int litenpu_sched_service_serial_once(
         litenpu_uart_putc_fn saved_putc = sched->log_putc;
         sched->log_putc = sched_noop_putc;
 #endif
+        int32_t prev_pending = litenpu_hal_sched_get_pending();
+        litenpu_hal_sched_set_pending(0);
         int rc = litenpu_sched_attach(
             sched,
             sched_resolve_mem_ptr(sched, table_addr32),
             (size_t)max_bytes
         );
+        if (rc != LITENPU_OK) {
+            litenpu_hal_sched_set_pending(prev_pending);
+        }
 #if LITENPU_SCHED_DEBUG >= LITENPU_SCHED_DEBUG_INFO
         sched->log_putc = saved_putc;
 #endif
@@ -1755,7 +1818,7 @@ static int sched_litex_uart_poll_getc(uint8_t *ch, uint32_t timeout_loops)
         return LITENPU_ERR_IO;
     }
     *ch = (uint8_t)uart_rxtx_read();
-    uart_ev_pending_write(1u);
+    uart_ev_pending_write(2u); /* UART_EV_RX = bit 1 */
     return LITENPU_OK;
 #endif
 }
@@ -1778,7 +1841,7 @@ static int sched_litex_uart_blocking_getc(uint8_t *ch, uint32_t timeout_loops)
         }
     }
     *ch = (uint8_t)uart_rxtx_read();
-    uart_ev_pending_write(1u);
+    uart_ev_pending_write(2u); /* UART_EV_RX = bit 1 */
     return LITENPU_OK;
 #endif
 }

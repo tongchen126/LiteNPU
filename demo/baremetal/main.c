@@ -49,6 +49,7 @@ extern char _ebss[];
 #define DEMO_BM_MAX_ARENA_BYTES   ((uintptr_t)0x04000000u) /* Cap at 64 MiB */
 
 #define DEMO_ONNX_PAYLOAD_MAGIC   0x4C4E4F58u /* "LNOX" */
+#define DEMO_BM_MAX_MODEL_IO      16u
 
 #ifndef DEMO_MAX_BATCHES
 #define DEMO_MAX_BATCHES 0u /* 0 = continuous service loop forever */
@@ -65,6 +66,14 @@ typedef struct {
     uint32_t golden_out_bytes;
     char     model_name[32];
 } demo_onnx_payload_hdr_t;
+
+static litenpu_io_info_t    g_bm_in_infos[DEMO_BM_MAX_MODEL_IO];
+static litenpu_io_info_t    g_bm_out_infos[DEMO_BM_MAX_MODEL_IO];
+static litenpu_bo_t        *g_bm_out_bos[DEMO_BM_MAX_MODEL_IO];
+static litenpu_runner_in_t  g_bm_run_ins[DEMO_BM_MAX_MODEL_IO];
+static litenpu_runner_out_t g_bm_run_outs[DEMO_BM_MAX_MODEL_IO];
+static uint32_t             g_bm_in_offsets[DEMO_BM_MAX_MODEL_IO];
+static uint32_t             g_bm_out_offsets[DEMO_BM_MAX_MODEL_IO];
 
 int main(void);
 
@@ -293,8 +302,29 @@ static void demo_uart_log(void *ctx, const char *msg)
 
 static uintptr_t demo_align_up_ptr(uintptr_t val, uintptr_t align)
 {
+    if (align == 0u || (UINTPTR_MAX - val) < (align - (uintptr_t)1u)) {
+        return val & ~(align - (uintptr_t)1u);
+    }
     return (val + (align - (uintptr_t)1u)) & ~(align - (uintptr_t)1u);
 }
+
+#if defined(DEMO_ONNX_PAYLOAD_ADDR) && defined(MAIN_RAM_BASE) && defined(MAIN_RAM_SIZE)
+static bool demo_payload_span_ok(uintptr_t avail, uint32_t off, uint32_t bytes, uintptr_t *span_max)
+{
+    uintptr_t u_off = (uintptr_t)off;
+    uintptr_t u_len = (uintptr_t)bytes;
+    uintptr_t end;
+
+    if (u_off > avail || u_len > (avail - u_off)) {
+        return false;
+    }
+    end = u_off + u_len;
+    if (end > *span_max) {
+        *span_max = end;
+    }
+    return true;
+}
+#endif
 
 static void demo_configure_ddr_arena(litenpu_baremetal_cfg_t *bm_cfg)
 {
@@ -309,45 +339,76 @@ static void demo_configure_ddr_arena(litenpu_baremetal_cfg_t *bm_cfg)
     {
         const uintptr_t ram_base     = (uintptr_t)MAIN_RAM_BASE;
         const uintptr_t ram_size     = (uintptr_t)MAIN_RAM_SIZE;
-        const uintptr_t ram_end      = ram_base + ram_size;
+        const uintptr_t ram_end      = (UINTPTR_MAX - ram_base >= ram_size)
+            ? (ram_base + ram_size)
+            : UINTPTR_MAX;
         const uintptr_t ebss_aligned = demo_align_up_ptr((uintptr_t)_ebss, (uintptr_t)64u);
-        uintptr_t       arena_start  = ram_base + DEMO_BM_FW_RESERVE_BYTES;
+        uintptr_t       fw_floor     = (ram_size > DEMO_BM_FW_RESERVE_BYTES)
+            ? (ram_base + DEMO_BM_FW_RESERVE_BYTES)
+            : ebss_aligned;
+        uintptr_t       arena_start;
+        uintptr_t       arena_end    = ram_end;
 
-        if (ram_size >= DEMO_BM_LARGE_RAM_THRESH) {
-            arena_start = ram_base + DEMO_BM_HIGH_ARENA_OFFSET;
+        if (ebss_aligned > fw_floor) {
+            fw_floor = ebss_aligned;
         }
-        if (ebss_aligned > arena_start) {
-            arena_start = ebss_aligned;
+        arena_start = fw_floor;
+        if (ram_size >= DEMO_BM_LARGE_RAM_THRESH &&
+            (ram_end - ram_base) > DEMO_BM_HIGH_ARENA_OFFSET) {
+            uintptr_t high_start = ram_base + DEMO_BM_HIGH_ARENA_OFFSET;
+            if (high_start > arena_start) {
+                arena_start = high_start;
+            }
         }
 
 #ifdef DEMO_ONNX_PAYLOAD_ADDR
         {
             const uintptr_t p_addr = (uintptr_t)DEMO_ONNX_PAYLOAD_ADDR;
-            if (p_addr >= ram_base && p_addr < ram_end) {
-                const demo_onnx_payload_hdr_t *hdr =
-                    (const demo_onnx_payload_hdr_t *)p_addr;
-                if (hdr->magic == DEMO_ONNX_PAYLOAD_MAGIC && hdr->version == 1u) {
-                    uintptr_t p_end = (uintptr_t)hdr->pkg_offset + (uintptr_t)hdr->pkg_bytes;
-                    uintptr_t gi_end = (uintptr_t)hdr->golden_in_offset + (uintptr_t)hdr->golden_in_bytes;
-                    uintptr_t go_end = (uintptr_t)hdr->golden_out_offset + (uintptr_t)hdr->golden_out_bytes;
-                    uintptr_t span = p_end;
-                    if (gi_end > span) {
-                        span = gi_end;
+            if (p_addr >= ram_base && p_addr < ram_end &&
+                (ram_end - p_addr) >= (uintptr_t)sizeof(demo_onnx_payload_hdr_t)) {
+                const uintptr_t                p_avail = ram_end - p_addr;
+                const demo_onnx_payload_hdr_t *hdr     = (const demo_onnx_payload_hdr_t *)p_addr;
+                uintptr_t                      span    = (uintptr_t)sizeof(demo_onnx_payload_hdr_t);
+
+                if (hdr->magic == DEMO_ONNX_PAYLOAD_MAGIC && hdr->version == 1u &&
+                    hdr->pkg_bytes >= 64u &&
+                    demo_payload_span_ok(p_avail, hdr->pkg_offset, hdr->pkg_bytes, &span) &&
+                    demo_payload_span_ok(p_avail, hdr->golden_in_offset, hdr->golden_in_bytes, &span) &&
+                    demo_payload_span_ok(p_avail, hdr->golden_out_offset, hdr->golden_out_bytes, &span)) {
+                    uintptr_t p_floor = p_addr & ~(uintptr_t)63u;
+                    uintptr_t p_end   = demo_align_up_ptr(p_addr + span, (uintptr_t)64u);
+                    if (p_end < p_addr || p_end > ram_end) {
+                        p_end = ram_end;
                     }
-                    if (go_end > span) {
-                        span = go_end;
-                    }
-                    p_end = demo_align_up_ptr(p_addr + span, (uintptr_t)64u);
-                    if (p_addr <= arena_start && p_end > arena_start) {
-                        arena_start = p_end;
+
+                    /* Keep DDR arena strictly disjoint from the staged ONNX payload. */
+                    if (p_floor < arena_end && p_end > arena_start) {
+                        uintptr_t before_len  = (p_floor > fw_floor)
+                            ? ((p_floor - fw_floor) & ~(uintptr_t)63u)
+                            : 0u;
+                        uintptr_t after_start = (p_end > fw_floor) ? p_end : fw_floor;
+                        uintptr_t after_len   = (ram_end > after_start)
+                            ? ((ram_end - after_start) & ~(uintptr_t)63u)
+                            : 0u;
+
+                        if (after_len >= before_len && after_len >= (uintptr_t)4096u) {
+                            arena_start = after_start;
+                            arena_end   = ram_end;
+                        } else if (before_len >= (uintptr_t)4096u) {
+                            arena_start = fw_floor;
+                            arena_end   = p_floor;
+                        } else {
+                            arena_start = ram_end;
+                            arena_end   = ram_end;
+                        }
                     }
                 }
             }
         }
 #endif
 
-        if (arena_start < ram_end) {
-            uintptr_t arena_len = (ram_end - arena_start) & ~(uintptr_t)63u;
+        if (arena_start < arena_end) {
+            uintptr_t arena_len = (arena_end - arena_start) & ~(uintptr_t)63u;
             if (arena_len > DEMO_BM_MAX_ARENA_BYTES) {
                 arena_len = DEMO_BM_MAX_ARENA_BYTES;
             }
@@ -391,6 +452,43 @@ static uint32_t demo_max_ulp_diff(
     uint32_t max_d = 0u;
     uint32_t i;
 
+    if (dtype == (uint8_t)LITENPU_DTYPE_INT32) {
+        uint32_t n = nbytes / 4u;
+        for (i = 0u; i < n; ++i) {
+            uint32_t off = i * 4u;
+            uint32_t ua  = ((uint32_t)got[off + 0u]) |
+                           ((uint32_t)got[off + 1u] << 8) |
+                           ((uint32_t)got[off + 2u] << 16) |
+                           ((uint32_t)got[off + 3u] << 24);
+            uint32_t ub  = ((uint32_t)ref[off + 0u]) |
+                           ((uint32_t)ref[off + 1u] << 8) |
+                           ((uint32_t)ref[off + 2u] << 16) |
+                           ((uint32_t)ref[off + 3u] << 24);
+            int64_t  diff = (int64_t)(int32_t)ua - (int64_t)(int32_t)ub;
+            uint64_t u    = (diff < 0) ? (uint64_t)(-diff) : (uint64_t)diff;
+            uint32_t uc   = (u > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)u;
+            if (uc > max_d) {
+                max_d = uc;
+            }
+        }
+        return max_d;
+    }
+
+    if (dtype == (uint8_t)LITENPU_DTYPE_INT16) {
+        uint32_t n = nbytes / 2u;
+        for (i = 0u; i < n; ++i) {
+            uint32_t off = i * 2u;
+            int16_t  a   = (int16_t)(uint16_t)(((uint16_t)got[off + 0u]) | ((uint16_t)got[off + 1u] << 8));
+            int16_t  b   = (int16_t)(uint16_t)(((uint16_t)ref[off + 0u]) | ((uint16_t)ref[off + 1u] << 8));
+            int32_t  diff = (int32_t)a - (int32_t)b;
+            uint32_t u    = (diff < 0) ? (uint32_t)(-diff) : (uint32_t)diff;
+            if (u > max_d) {
+                max_d = u;
+            }
+        }
+        return max_d;
+    }
+
     for (i = 0u; i < nbytes; ++i) {
         int32_t a;
         int32_t b;
@@ -428,15 +526,21 @@ int main(void)
     uint32_t                golden_in_bytes  = 0u;
     const uint8_t          *golden_out_ptr   = NULL;
     uint32_t                golden_out_bytes = 0u;
+    bool                    used_onnx_payload = false;
     char                    model_name[32];
-    uint32_t                num_layers = 0u;
-    uint32_t                hw_layers  = 0u;
-    uint32_t                cpu_layers = 0u;
+    uint32_t                num_layers  = 0u;
+    uint32_t                hw_layers   = 0u;
+    uint32_t                cpu_layers  = 0u;
     uint32_t                arena_bytes = 0u;
+    uint32_t                n_in        = 0u;
+    uint32_t                n_out       = 0u;
     int                     rc;
     uint32_t                c;
     uint32_t                i;
 
+#ifdef CSR_UART_BASE
+    uart_init();
+#endif
 #ifdef CONFIG_CPU_HAS_INTERRUPT
     {
         unsigned int irq_mask = 0u;
@@ -508,9 +612,6 @@ int main(void)
         irq_setmask(irq_mask);
         irq_setie(1u);
     }
-#endif
-#ifdef CSR_UART_BASE
-    uart_init();
 #endif
 
     demo_uart_puts("\n[BAREMETAL-DEMO] LiteNPU v4 Freestanding Bare-Metal Production Demo\n");
@@ -613,15 +714,51 @@ int main(void)
 
 #ifdef DEMO_ONNX_PAYLOAD_ADDR
     {
-        const uint8_t                 *pbase = (const uint8_t *)(uintptr_t)DEMO_ONNX_PAYLOAD_ADDR;
+        const uintptr_t p_addr = (uintptr_t)DEMO_ONNX_PAYLOAD_ADDR;
+#if defined(MAIN_RAM_BASE) && defined(MAIN_RAM_SIZE)
+        const uintptr_t ram_base = (uintptr_t)MAIN_RAM_BASE;
+        const uintptr_t ram_size = (uintptr_t)MAIN_RAM_SIZE;
+        const uintptr_t ram_end  = (UINTPTR_MAX - ram_base >= ram_size)
+            ? (ram_base + ram_size)
+            : UINTPTR_MAX;
+        if (p_addr >= ram_base && p_addr < ram_end &&
+            (ram_end - p_addr) >= (uintptr_t)sizeof(demo_onnx_payload_hdr_t)) {
+            const uintptr_t                p_avail = ram_end - p_addr;
+            const uint8_t                 *pbase   = (const uint8_t *)p_addr;
+            const demo_onnx_payload_hdr_t *phdr    = (const demo_onnx_payload_hdr_t *)pbase;
+            uintptr_t                      span    = (uintptr_t)sizeof(demo_onnx_payload_hdr_t);
+            if (phdr->magic == DEMO_ONNX_PAYLOAD_MAGIC && phdr->version == 1u &&
+                phdr->pkg_bytes >= 64u &&
+                demo_payload_span_ok(p_avail, phdr->pkg_offset, phdr->pkg_bytes, &span) &&
+                demo_payload_span_ok(p_avail, phdr->golden_in_offset, phdr->golden_in_bytes, &span) &&
+                demo_payload_span_ok(p_avail, phdr->golden_out_offset, phdr->golden_out_bytes, &span)) {
+                pkg_ptr           = (const void *)(pbase + phdr->pkg_offset);
+                pkg_bytes         = phdr->pkg_bytes;
+                golden_in_ptr     = (phdr->golden_in_bytes > 0u) ? (pbase + phdr->golden_in_offset) : NULL;
+                golden_in_bytes   = phdr->golden_in_bytes;
+                golden_out_ptr    = (phdr->golden_out_bytes > 0u) ? (pbase + phdr->golden_out_offset) : NULL;
+                golden_out_bytes  = phdr->golden_out_bytes;
+                used_onnx_payload = true;
+                for (i = 0u; i < 31u; ++i) {
+                    model_name[i] = phdr->model_name[i];
+                    if (phdr->model_name[i] == '\0') {
+                        break;
+                    }
+                }
+                model_name[31] = '\0';
+            }
+        }
+#else
+        const uint8_t                 *pbase = (const uint8_t *)p_addr;
         const demo_onnx_payload_hdr_t *phdr  = (const demo_onnx_payload_hdr_t *)pbase;
         if (phdr->magic == DEMO_ONNX_PAYLOAD_MAGIC && phdr->version == 1u && phdr->pkg_bytes >= 64u) {
-            pkg_ptr          = (const void *)(pbase + phdr->pkg_offset);
-            pkg_bytes        = phdr->pkg_bytes;
-            golden_in_ptr    = (phdr->golden_in_bytes > 0u) ? (pbase + phdr->golden_in_offset) : NULL;
-            golden_in_bytes  = phdr->golden_in_bytes;
-            golden_out_ptr   = (phdr->golden_out_bytes > 0u) ? (pbase + phdr->golden_out_offset) : NULL;
-            golden_out_bytes = phdr->golden_out_bytes;
+            pkg_ptr           = (const void *)(pbase + phdr->pkg_offset);
+            pkg_bytes         = phdr->pkg_bytes;
+            golden_in_ptr     = (phdr->golden_in_bytes > 0u) ? (pbase + phdr->golden_in_offset) : NULL;
+            golden_in_bytes   = phdr->golden_in_bytes;
+            golden_out_ptr    = (phdr->golden_out_bytes > 0u) ? (pbase + phdr->golden_out_offset) : NULL;
+            golden_out_bytes  = phdr->golden_out_bytes;
+            used_onnx_payload = true;
             for (i = 0u; i < 31u; ++i) {
                 model_name[i] = phdr->model_name[i];
                 if (phdr->model_name[i] == '\0') {
@@ -630,6 +767,7 @@ int main(void)
             }
             model_name[31] = '\0';
         }
+#endif
     }
 #endif
 
@@ -673,94 +811,236 @@ int main(void)
         for (;;) {
         }
     }
-    if (litenpu_runner_num_inputs(runner) > 0u) {
-        rc = litenpu_runner_get_input_info(runner, 0u, &in_info);
-        if (rc != LITENPU_OK) {
-            demo_uart_puts("[MODEL-LOAD] WARN get_input_info rc=");
-            demo_uart_put_i32((int32_t)rc);
-            demo_uart_putc('\n');
+
+    n_in  = litenpu_runner_num_inputs(runner);
+    n_out = litenpu_runner_num_outputs(runner);
+    {
+        uint32_t total_in_bytes  = 0u;
+        uint32_t total_out_bytes = 0u;
+        bool     io_meta_ok      = (n_in > 0u && n_out > 0u &&
+                                    n_in <= DEMO_BM_MAX_MODEL_IO && n_out <= DEMO_BM_MAX_MODEL_IO);
+
+        for (i = 0u; i < DEMO_BM_MAX_MODEL_IO; ++i) {
+            g_bm_out_bos[i]     = NULL;
+            g_bm_in_offsets[i]  = 0u;
+            g_bm_out_offsets[i] = 0u;
         }
-    }
-    if (litenpu_runner_num_outputs(runner) > 0u) {
-        rc = litenpu_runner_get_output_info(runner, 0u, &out_info);
-        if (rc != LITENPU_OK) {
-            demo_uart_puts("[MODEL-LOAD] WARN get_output_info rc=");
-            demo_uart_put_i32((int32_t)rc);
-            demo_uart_putc('\n');
+        if (io_meta_ok) {
+            for (i = 0u; i < n_in; ++i) {
+                if (litenpu_runner_get_input_info(runner, i, &g_bm_in_infos[i]) != LITENPU_OK) {
+                    io_meta_ok = false;
+                    break;
+                }
+                g_bm_in_offsets[i] = total_in_bytes;
+                if (UINT32_MAX - total_in_bytes < g_bm_in_infos[i].byte_size) {
+                    io_meta_ok = false;
+                    break;
+                }
+                total_in_bytes += g_bm_in_infos[i].byte_size;
+            }
         }
-    }
+        if (io_meta_ok) {
+            for (i = 0u; i < n_out; ++i) {
+                if (litenpu_runner_get_output_info(runner, i, &g_bm_out_infos[i]) != LITENPU_OK) {
+                    io_meta_ok = false;
+                    break;
+                }
+                g_bm_out_offsets[i] = total_out_bytes;
+                if (UINT32_MAX - total_out_bytes < g_bm_out_infos[i].byte_size) {
+                    io_meta_ok = false;
+                    break;
+                }
+                total_out_bytes += g_bm_out_infos[i].byte_size;
+            }
+        }
+        if (n_in > 0u) {
+            in_info = g_bm_in_infos[0];
+        }
+        if (n_out > 0u) {
+            out_info = g_bm_out_infos[0];
+        }
 
-    demo_uart_puts("[MODEL-LOAD] name=");
-    demo_uart_puts(model_name);
-    demo_uart_puts(" layers=");
-    demo_uart_put_u32(num_layers);
-    demo_uart_puts(" (hw=");
-    demo_uart_put_u32(hw_layers);
-    demo_uart_puts(" cpu_fallback=");
-    demo_uart_put_u32(cpu_layers);
-    demo_uart_puts(") in_bytes=");
-    demo_uart_put_u32(in_info.byte_size);
-    demo_uart_puts(" out_bytes=");
-    demo_uart_put_u32(out_info.byte_size);
-    demo_uart_putc('\n');
-    demo_uart_sync();
+#ifdef DEMO_DEFAULT_NUM_INPUTS
+        if (!used_onnx_payload && io_meta_ok) {
+            if (n_in != g_demo_model_num_inputs || n_out != g_demo_model_num_outputs) {
+                io_meta_ok = false;
+            } else {
+                for (i = 0u; i < n_in; ++i) {
+                    if (g_bm_in_infos[i].byte_size != g_demo_model_in_sizes[i]) {
+                        io_meta_ok = false;
+                        break;
+                    }
+                    g_bm_in_offsets[i] = g_demo_model_in_offsets[i];
+                }
+                for (i = 0u; i < n_out && io_meta_ok; ++i) {
+                    if (g_bm_out_infos[i].byte_size != g_demo_model_out_sizes[i]) {
+                        io_meta_ok = false;
+                        break;
+                    }
+                    g_bm_out_offsets[i] = g_demo_model_out_offsets[i];
+                }
+            }
+        }
+#else
+        (void)used_onnx_payload;
+#endif
 
-    if (litenpu_runner_num_inputs(runner) == 1u &&
-        litenpu_runner_num_outputs(runner) == 1u &&
-        golden_in_ptr != NULL &&
-        golden_out_ptr != NULL &&
-        golden_in_bytes == in_info.byte_size &&
-        golden_out_bytes == out_info.byte_size) {
-        litenpu_bo_t       *test_out_bo = NULL;
-        litenpu_run_stats_t rstats;
+        demo_uart_puts("[MODEL-LOAD] name=");
+        demo_uart_puts(model_name);
+        demo_uart_puts(" layers=");
+        demo_uart_put_u32(num_layers);
+        demo_uart_puts(" (hw=");
+        demo_uart_put_u32(hw_layers);
+        demo_uart_puts(" cpu_fallback=");
+        demo_uart_put_u32(cpu_layers);
+        demo_uart_puts(") inputs=");
+        demo_uart_put_u32(n_in);
+        demo_uart_puts(" outputs=");
+        demo_uart_put_u32(n_out);
+        demo_uart_puts(" in_bytes=");
+        demo_uart_put_u32(in_info.byte_size);
+        demo_uart_puts(" out_bytes=");
+        demo_uart_put_u32(out_info.byte_size);
+        demo_uart_putc('\n');
+        demo_uart_sync();
 
-        rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)golden_out_bytes, &test_out_bo);
-        if (rc == LITENPU_OK && test_out_bo != NULL) {
-            rc = litenpu_runner_run(
-                runner,
-                golden_in_ptr,
-                (size_t)golden_in_bytes,
-                litenpu_bo_host_ptr(test_out_bo),
-                (size_t)golden_out_bytes,
-                &rstats);
-            if (rc == LITENPU_OK) {
-                uint32_t ulp = demo_max_ulp_diff(
-                    (const uint8_t *)litenpu_bo_host_ptr(test_out_bo),
-                    golden_out_ptr,
-                    golden_out_bytes,
-                    out_info.dtype);
-                if (ulp == 0u) {
-                    demo_uart_puts("[MODEL-SELFTEST] PASS (0-ULP) lat_us=");
-                    demo_uart_put_u64(rstats.elapsed_us);
-                    demo_uart_puts(" gops=");
-                    demo_uart_put_fixed_x100(rstats.gops_x100);
+        if (io_meta_ok &&
+            golden_in_ptr != NULL &&
+            golden_out_ptr != NULL &&
+            golden_in_bytes == total_in_bytes &&
+            golden_out_bytes == total_out_bytes) {
+            litenpu_run_stats_t rstats;
+            bool                selftest_ok = false;
+            uint32_t            max_ulp     = 0u;
+
+            for (i = 0u; i < (uint32_t)sizeof(rstats); ++i) {
+                ((uint8_t *)&rstats)[i] = 0u;
+            }
+
+            if (n_in == 1u && n_out == 1u) {
+                litenpu_bo_t *test_out_bo = NULL;
+                uint64_t      out_alloc   = (golden_out_bytes > 0u) ? (uint64_t)golden_out_bytes : 64ULL;
+
+                rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, out_alloc, &test_out_bo);
+                if (rc != LITENPU_OK || test_out_bo == NULL || litenpu_bo_host_ptr(test_out_bo) == NULL) {
+                    demo_uart_puts("[MODEL-SELFTEST] FAIL BO alloc rc=");
+                    demo_uart_put_i32((int32_t)((rc != LITENPU_OK) ? rc : LITENPU_ERR_NULL_PTR));
+                    demo_uart_puts(" bytes=");
+                    demo_uart_put_u32(golden_out_bytes);
                     demo_uart_putc('\n');
                 } else {
-                    demo_uart_puts("[MODEL-SELFTEST] FAIL max_ulp=");
-                    demo_uart_put_u32(ulp);
-                    demo_uart_putc('\n');
-                    (void)litenpu_bo_free(dev, test_out_bo);
-                    litenpu_runner_destroy(runner);
-                    litenpu_close(dev);
-                    demo_uart_sync();
-                    for (;;) {
+                    rc = litenpu_runner_run(
+                        runner,
+                        golden_in_ptr,
+                        (size_t)golden_in_bytes,
+                        litenpu_bo_host_ptr(test_out_bo),
+                        (size_t)golden_out_bytes,
+                        &rstats);
+                    if (rc != LITENPU_OK) {
+                        demo_uart_puts("[MODEL-SELFTEST] FAIL run rc=");
+                        demo_uart_put_i32((int32_t)rc);
+                        demo_uart_putc('\n');
+                    } else {
+                        max_ulp = demo_max_ulp_diff(
+                            (const uint8_t *)litenpu_bo_host_ptr(test_out_bo),
+                            golden_out_ptr,
+                            golden_out_bytes,
+                            out_info.dtype);
+                        if (max_ulp == 0u) {
+                            selftest_ok = true;
+                        } else {
+                            demo_uart_puts("[MODEL-SELFTEST] FAIL max_ulp=");
+                            demo_uart_put_u32(max_ulp);
+                            demo_uart_putc('\n');
+                        }
                     }
                 }
+                if (test_out_bo != NULL) {
+                    (void)litenpu_bo_free(dev, test_out_bo);
+                }
             } else {
-                demo_uart_puts("[MODEL-SELFTEST] FAIL run rc=");
-                demo_uart_put_i32((int32_t)rc);
-                demo_uart_putc('\n');
+                bool alloc_ok = true;
+                for (i = 0u; i < n_in; ++i) {
+                    g_bm_run_ins[i].data      = golden_in_ptr + g_bm_in_offsets[i];
+                    g_bm_run_ins[i].byte_size = g_bm_in_infos[i].byte_size;
+                    g_bm_run_ins[i].bo_opt    = NULL;
+                }
+                for (i = 0u; i < n_out; ++i) {
+                    uint64_t sz = (uint64_t)((g_bm_out_infos[i].byte_size + 63u) & ~63u);
+                    if (sz < 64ULL) {
+                        sz = 64ULL;
+                    }
+                    rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, sz, &g_bm_out_bos[i]);
+                    if (rc != LITENPU_OK || g_bm_out_bos[i] == NULL ||
+                        litenpu_bo_host_ptr(g_bm_out_bos[i]) == NULL) {
+                        demo_uart_puts("[MODEL-SELFTEST] FAIL BO alloc head=");
+                        demo_uart_put_u32(i);
+                        demo_uart_puts(" rc=");
+                        demo_uart_put_i32((int32_t)((rc != LITENPU_OK) ? rc : LITENPU_ERR_NULL_PTR));
+                        demo_uart_putc('\n');
+                        alloc_ok = false;
+                        break;
+                    }
+                    g_bm_run_outs[i].data      = litenpu_bo_host_ptr(g_bm_out_bos[i]);
+                    g_bm_run_outs[i].byte_size = g_bm_out_infos[i].byte_size;
+                    g_bm_run_outs[i].bo_opt    = g_bm_out_bos[i];
+                }
+                if (alloc_ok) {
+                    rc = litenpu_runner_run_multi(
+                        runner, g_bm_run_ins, n_in, g_bm_run_outs, n_out, &rstats);
+                    if (rc != LITENPU_OK) {
+                        demo_uart_puts("[MODEL-SELFTEST] FAIL run_multi rc=");
+                        demo_uart_put_i32((int32_t)rc);
+                        demo_uart_putc('\n');
+                    } else {
+                        for (i = 0u; i < n_out; ++i) {
+                            uint32_t u = demo_max_ulp_diff(
+                                (const uint8_t *)litenpu_bo_host_ptr(g_bm_out_bos[i]),
+                                golden_out_ptr + g_bm_out_offsets[i],
+                                g_bm_out_infos[i].byte_size,
+                                g_bm_out_infos[i].dtype);
+                            if (u > max_ulp) {
+                                max_ulp = u;
+                            }
+                        }
+                        if (max_ulp == 0u) {
+                            selftest_ok = true;
+                        } else {
+                            demo_uart_puts("[MODEL-SELFTEST] FAIL max_ulp=");
+                            demo_uart_put_u32(max_ulp);
+                            demo_uart_putc('\n');
+                        }
+                    }
+                }
+                for (i = 0u; i < n_out; ++i) {
+                    if (g_bm_out_bos[i] != NULL) {
+                        (void)litenpu_bo_free(dev, g_bm_out_bos[i]);
+                        g_bm_out_bos[i] = NULL;
+                    }
+                }
             }
-            (void)litenpu_bo_free(dev, test_out_bo);
+
+            if (selftest_ok) {
+                demo_uart_puts("[MODEL-SELFTEST] PASS (0-ULP)");
+                if (n_out > 1u) {
+                    demo_uart_puts(" heads=");
+                    demo_uart_put_u32(n_out);
+                }
+                demo_uart_puts(" lat_us=");
+                demo_uart_put_u64(rstats.elapsed_us);
+                demo_uart_puts(" gops=");
+                demo_uart_put_fixed_x100(rstats.gops_x100);
+                demo_uart_putc('\n');
+            } else {
+                litenpu_runner_destroy(runner);
+                litenpu_close(dev);
+                demo_uart_sync();
+                for (;;) {
+                }
+            }
         } else {
-            demo_uart_puts("[MODEL-SELFTEST] FAIL BO alloc rc=");
-            demo_uart_put_i32((int32_t)rc);
-            demo_uart_puts(" bytes=");
-            demo_uart_put_u32(golden_out_bytes);
-            demo_uart_putc('\n');
+            demo_uart_puts("[MODEL-SELFTEST] SKIP (no compatible golden vector)\n");
         }
-    } else {
-        demo_uart_puts("[MODEL-SELFTEST] SKIP (no single-IO golden vector)\n");
     }
     demo_uart_sync();
 
@@ -865,9 +1145,13 @@ int main(void)
             (void)litenpu_bo_sync(dev, out_bo[s], LITENPU_SYNC_TO_DEV);
         }
 
+#if defined(CONFIG_L2_SIZE) && ((CONFIG_L2_SIZE + 0) > 0)
+        zero_copy_coherent = false;
+#else
         zero_copy_coherent = litenpu_runner_is_pure_hw_single_seg(runner) &&
                              ((sample_in_bytes & 63u) == 0u) &&
                              ((sample_out_bytes & 63u) == 0u);
+#endif
 
         /* Reset feeder state cleanly in case firmware was reloaded over an active FPGA bitstream. */
         npu_bridge_svc_ctrl_write(4u);
@@ -904,7 +1188,10 @@ int main(void)
 #else
         clock_hz = 100000000u;
 #endif
-        interval_s = (clock_hz > 0u) ? ((period_cyc + (clock_hz / 2u)) / clock_hz) : 5u;
+        interval_s = (clock_hz > 0u)
+            ? (uint32_t)demo_udiv64((uint64_t)period_cyc + ((uint64_t)clock_hz / 2ULL),
+                                    (uint64_t)clock_hz)
+            : 5u;
 
         demo_uart_puts("[WB-BRIDGE] ready batch_size=");
         demo_uart_put_u32(batch_size);

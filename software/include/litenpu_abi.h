@@ -18,7 +18,21 @@ extern "C" {
 #endif
 
 #define LITENPU_PKG_MAGIC           0x4E4E584Cu /* "LXNN" */
-#define LITENPU_ABI_VERSION         3u
+/*
+ * Two independent ABI versions:
+ *   LITENPU_HW_ABI_VERSION  = hardware `CAPS0[31:24]` ABI (tile engine / CSR / HWTileDesc layout). Fixed by RTL (3).
+ *   LITENPU_ABI_VERSION     = legacy alias of the HW ABI; used ONLY for CSR / hw-caps comparisons.
+ *   LITENPU_PKG_ABI_VERSION = `litenpu_pkg_header_t.abi_version` (model package binary layout).
+ *                             v4: `reserved_u8` = num_io_bindings, `flags[15:8]` = simd_k,
+ *                             unified trailer rule (see `litenpu_pkg_header_t`).
+ */
+#ifndef LITENPU_HW_ABI_VERSION
+#define LITENPU_HW_ABI_VERSION      3u
+#endif
+#ifndef LITENPU_ABI_VERSION
+#define LITENPU_ABI_VERSION         LITENPU_HW_ABI_VERSION
+#endif
+#define LITENPU_PKG_ABI_VERSION     4u
 #define LITENPU_ALIGN_BYTES         64u
 #ifndef LITENPU_PHYS_ADDR_BITS
 #define LITENPU_PHYS_ADDR_BITS      48u
@@ -282,6 +296,7 @@ typedef enum {
 #define LITENPU_JOB_FLAG_NONE        0u
 #define LITENPU_JOB_FLAG_AUTO_FREE   (1u << 0)
 #define LITENPU_JOB_FLAG_NO_CMD_RING (1u << 1)
+#define LITENPU_JOB_FLAG_MULTI_IO    (1u << 2) /* Job uses multi-input/output pointer tables (consumers added in later phases) */
 
 /*
  * Scheduler console telemetry & profiling verbosity levels (matches litenpu.common.SchedDebugLevel):
@@ -297,7 +312,34 @@ typedef enum {
 #define LITENPU_SCHED_DEBUG LITENPU_SCHED_DEBUG_INFO
 #endif
 
-/* 64-byte package header (matches litenpu.common.PackageHeader; layer table follows at offset 64) */
+/*
+ * `litenpu_pkg_header_t.flags` layout (matches litenpu.common.PackageHeader):
+ *   [7:0]   required_features (`LITENPU_FEAT_*`, narrow 8-bit mask)
+ *   [15:8]  simd_k the weights were packed for (0 = unspecified / wildcard, 1..127)
+ *   [31:16] required_onchip_kb
+ */
+#define LITENPU_PKG_FLAGS_FEATURES_MASK   0xFFu
+#define LITENPU_PKG_FLAGS_SIMD_K_SHIFT    8u
+#define LITENPU_PKG_FLAGS_SIMD_K_MASK     0xFFu
+#define LITENPU_PKG_FLAGS_ONCHIP_KB_SHIFT 16u
+#define LITENPU_PKG_FLAGS_ONCHIP_KB_MASK  0xFFFFu
+#define LITENPU_PKG_REQUIRED_FEATURES(flags) ((uint32_t)(flags) & LITENPU_PKG_FLAGS_FEATURES_MASK)
+#define LITENPU_PKG_SIMD_K(flags)            (((uint32_t)(flags) >> LITENPU_PKG_FLAGS_SIMD_K_SHIFT) & LITENPU_PKG_FLAGS_SIMD_K_MASK)
+#define LITENPU_PKG_REQUIRED_ONCHIP_KB(flags) (((uint32_t)(flags) >> LITENPU_PKG_FLAGS_ONCHIP_KB_SHIFT) & LITENPU_PKG_FLAGS_ONCHIP_KB_MASK)
+
+/* Maximum number of `litenpu_pkg_io_binding_t` trailer records (`reserved_u8` must be <= 127). */
+#define LITENPU_PKG_MAX_IO_BINDINGS       127u
+
+/*
+ * 64-byte package header (matches litenpu.common.PackageHeader; layer table follows at offset 64).
+ *
+ * Canonical package layout (one rule shared by packer, emulator, bare-metal runtime and driver):
+ *   base_end    = max(64 + num_layers*64, weights_offset + weights_bytes, epilogue_offset + epilogue_bytes)
+ *   trailer_off = align_up(base_end, 64)
+ *   io_cnt      = (uint8_t)reserved_u8   (<= 127; 0 = legacy 1-in/1-out, no trailer)
+ *   total_bytes = trailer_off + io_cnt * 64
+ *   payload_crc32 = IEEE CRC32 over bytes [64, total_bytes)
+ */
 typedef struct __attribute__((packed)) {
     uint32_t magic;
     uint32_t abi_version;
@@ -311,7 +353,7 @@ typedef struct __attribute__((packed)) {
     int8_t   tile_m;
     int8_t   tile_n;
     int8_t   tile_k;
-    int8_t   reserved_u8;
+    uint8_t  reserved_u8;   /* num_io_bindings (offset 39) */
     uint8_t  input_dtype;
     uint8_t  output_dtype;
     int8_t   input_zp;
@@ -415,7 +457,7 @@ typedef struct __attribute__((packed)) {
     uint16_t flags;           /*  6: LITENPU_JOB_FLAG_* */
     uint32_t submit_seq;      /*  8: Assigned monotonic sequence number */
     uint32_t pkg_addr;        /* 12: 64B-aligned DDR address of litenpu_pkg.bin */
-    uint32_t pkg_bytes;       /* 16: Max package bytes (0 = derive from header) */
+    uint32_t pkg_bytes;       /* 16: Package buffer bytes (bound for validation/CRC; must be >= 64, 0 is rejected with PKG_TRUNCATED) */
     uint32_t input_addr;      /* 20: Input tensor DDR address */
     uint32_t output_addr;     /* 24: Output tensor DDR address */
     uint32_t arena_addr;      /* 28: Per-job 64B-aligned arena address (0 = use table default) */

@@ -9,12 +9,15 @@
 from __future__ import annotations
 
 import csv
+import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -51,7 +54,23 @@ from test.test_runtime_u6 import _assemble_pkg
 _REPO_ROOT    = Path(__file__).resolve().parent.parent
 _BAREMETAL_PY = _REPO_ROOT / "targets" / "xc7k70t_litenpu_baremetal.py"
 _LINUX_PY     = _REPO_ROOT / "targets" / "xc7k70t_litenpu_riscv_linux.py"
-_WORK_DIR     = get_build_dir("m6_targets_wb")
+
+
+def _has_boards_repo() -> bool:
+    """Return True if sibling `boards` repo is importable without polluting `sys.path`."""
+    parent_dir = str(_REPO_ROOT.parent)
+    added = False
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+        added = True
+    try:
+        return importlib.util.find_spec("boards") is not None
+    finally:
+        if added:
+            try:
+                sys.path.remove(parent_dir)
+            except ValueError:
+                pass
 
 
 def _build_8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303):
@@ -244,41 +263,48 @@ class TestV4Phase1D1TargetsAndWishbone(unittest.TestCase):
         self.assertEqual(stats["out_mem"], golden_b)
 
     def test_02_xc7k70t_baremetal_and_riscv_linux_bios_compile(self) -> None:
-        _WORK_DIR.mkdir(parents=True, exist_ok=True)
-        no_sbt_dir = _WORK_DIR / "no_sbt_bin"
-        no_sbt_dir.mkdir(parents=True, exist_ok=True)
-        sbt_trap = no_sbt_dir / "sbt"
-        sbt_marker = _WORK_DIR / "sbt_was_invoked.flag"
-        if sbt_marker.exists():
-            sbt_marker.unlink()
-        sbt_trap.write_text(f"#!/bin/sh\ntouch {sbt_marker}\nexit 99\n", encoding="utf-8")
-        sbt_trap.chmod(sbt_trap.stat().st_mode | stat.S_IEXEC)
-
+        if not _has_boards_repo():
+            self.skipTest("Sibling 'boards' repository is not available")
         env = get_tool_env(include_vivado=False)
-        env["PATH"] = f"{no_sbt_dir}:{env.get('PATH', '')}"
+        if shutil.which("riscv64-unknown-elf-gcc", path=env.get("PATH")) is None:
+            self.skipTest("riscv64-unknown-elf-gcc not found on PATH")
 
-        bm_dir = _WORK_DIR / "xc7k70t_baremetal"
-        subprocess.run(
-            [sys.executable, str(_BAREMETAL_PY), "--build", "--no-compile-gateware", "--output-dir", str(bm_dir)],
-            env=env, check=True, capture_output=True, text=True,
-        )
-        bm_bios = bm_dir / "software" / "bios" / "bios.bin"
-        self.assertTrue(bm_bios.is_file() and bm_bios.stat().st_size > 0)
-        with (bm_dir / "csr.csv").open("r", encoding="utf-8") as fh:
-            bm_consts = {r[1]: r[2] for r in csv.reader(fh) if r and r[0] == "constant"}
-        self.assertEqual(int(bm_consts["litenpu_dma_phys_offset_lo"], 0), 0x4000_0000)
+        base_dir = get_build_dir("m6_targets_wb")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(base_dir), prefix="run_") as tmp:
+            work_dir = Path(tmp)
+            no_sbt_dir = work_dir / "no_sbt_bin"
+            no_sbt_dir.mkdir(parents=True, exist_ok=True)
+            sbt_trap = no_sbt_dir / "sbt"
+            sbt_marker = work_dir / "sbt_was_invoked.flag"
+            sbt_trap.write_text(f"#!/bin/sh\ntouch {sbt_marker}\nexit 99\n", encoding="utf-8")
+            sbt_trap.chmod(sbt_trap.stat().st_mode | stat.S_IEXEC)
 
-        lnx_dir = _WORK_DIR / "xc7k70t_riscv_linux"
-        subprocess.run(
-            [sys.executable, str(_LINUX_PY), "--build", "--no-compile-gateware", "--output-dir", str(lnx_dir)],
-            env=env, check=True, capture_output=True, text=True,
-        )
-        self.assertFalse(sbt_marker.exists(), "sbt must never be invoked by xc7k70t_litenpu_riscv_linux.py!")
-        lnx_bios = lnx_dir / "software" / "bios" / "bios.bin"
-        self.assertTrue(lnx_bios.is_file() and lnx_bios.stat().st_size > 0)
-        soc_meta = json.loads((lnx_dir / "soc.json").read_text(encoding="utf-8"))
-        self.assertIn("litenpu_interrupt", soc_meta.get("constants", {}))
-        self.assertEqual(int(soc_meta["memories"]["main_ram"]["base"]), 0x4000_0000)
+            run_env = dict(env)
+            run_env["PATH"] = f"{no_sbt_dir}:{run_env.get('PATH', '')}"
+
+            bm_dir = work_dir / "xc7k70t_baremetal"
+            subprocess.run(
+                [sys.executable, str(_BAREMETAL_PY), "--build", "--no-compile-gateware", "--output-dir", str(bm_dir)],
+                env=run_env, check=True, capture_output=True, text=True,
+            )
+            bm_bios = bm_dir / "software" / "bios" / "bios.bin"
+            self.assertTrue(bm_bios.is_file() and bm_bios.stat().st_size > 0)
+            with (bm_dir / "csr.csv").open("r", encoding="utf-8") as fh:
+                bm_consts = {r[1]: r[2] for r in csv.reader(fh) if r and r[0] == "constant"}
+            self.assertEqual(int(bm_consts["litenpu_dma_phys_offset_lo"], 0), 0x4000_0000)
+
+            lnx_dir = work_dir / "xc7k70t_riscv_linux"
+            subprocess.run(
+                [sys.executable, str(_LINUX_PY), "--build", "--no-compile-gateware", "--output-dir", str(lnx_dir)],
+                env=run_env, check=True, capture_output=True, text=True,
+            )
+            self.assertFalse(sbt_marker.exists(), "sbt must never be invoked by xc7k70t_litenpu_riscv_linux.py!")
+            lnx_bios = lnx_dir / "software" / "bios" / "bios.bin"
+            self.assertTrue(lnx_bios.is_file() and lnx_bios.stat().st_size > 0)
+            soc_meta = json.loads((lnx_dir / "soc.json").read_text(encoding="utf-8"))
+            self.assertIn("litenpu_interrupt", soc_meta.get("constants", {}))
+            self.assertEqual(int(soc_meta["memories"]["main_ram"]["base"]), 0x4000_0000)
 
 
 if __name__ == "__main__":

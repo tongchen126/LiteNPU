@@ -26,7 +26,7 @@ from onnxruntime.quantization import (
 from onnxruntime.quantization.shape_inference import quant_pre_process
 
 from litenpu.common import (
-    LITENPU_ABI_VERSION,
+    LITENPU_PKG_ABI_VERSION,
     LITENPU_ALIGN_BYTES,
     LITENPU_PKG_MAGIC,
     SUBFLAG_STRIDED_IN2,
@@ -42,6 +42,7 @@ from litenpu.common import (
     QuantScheme,
     align_up,
     compute_crc32,
+    pack_package_flags,
     pack_int4_nibbles,
     quantize_multiplier,
 )
@@ -120,8 +121,8 @@ def assemble_custom_pkg(
     payload = layers_bytes + pad_layers + weights_blob + pad_weights + epilogue_blob + pad_end
     hdr = PackageHeader(
         magic           = LITENPU_PKG_MAGIC,
-        abi_version     = LITENPU_ABI_VERSION,
-        flags           = int(required_features) & 0xFFFF,
+        abi_version     = LITENPU_PKG_ABI_VERSION,
+        flags           = pack_package_flags(int(required_features) & 0xFF, int(hw_cfg.simd_k)),
         num_layers      = len(layers),
         arena_bytes     = align_up(arena_bytes, LITENPU_ALIGN_BYTES),
         input_offset    = input_offset,

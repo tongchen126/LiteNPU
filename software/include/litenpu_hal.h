@@ -174,6 +174,9 @@ static inline void *litenpu_memset(void *dst, int val, size_t n)
 #define LITENPU_ERR_JOB_TABLE_FULL    (-16)
 #define LITENPU_ERR_JOB_NOT_FOUND     (-17)
 #define LITENPU_ERR_JOB_BUSY          (-18)
+#ifndef LITENPU_ERR_INVALID_ARG
+#define LITENPU_ERR_INVALID_ARG       (-19)
+#endif
 
 /* Tile Engine CSR bit definitions */
 #define LITENPU_CTRL_START           (1u << 0)
@@ -485,6 +488,8 @@ uint32_t  litenpu_hal_read_cycles32(void);
 /* Host Software Emulation configuration hooks (implemented in litenpu_hal_sw.c) */
 void     litenpu_hal_sw_set_caps(const litenpu_hw_caps_t *caps);
 void     litenpu_hal_sw_reset_default_caps(void);
+void     litenpu_hal_sw_set_cmdq_depth(uint32_t depth);
+void     litenpu_hal_sw_set_dma_base(uintptr_t base);
 void     litenpu_hal_sw_set_base_reg(uint8_t engine_id, uint8_t space_id, uint64_t base_addr);
 uint64_t litenpu_hal_sw_get_base_reg(uint8_t engine_id, uint8_t space_id);
 

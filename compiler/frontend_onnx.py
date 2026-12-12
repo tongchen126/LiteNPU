@@ -169,4 +169,5 @@ __all__ = [
     "extract_onnx_qdq_graph",
     "extract_onnx_graph_ir",
     "evaluate_graph_ir",
+    "evaluate_graph_ir_multi",
 ]

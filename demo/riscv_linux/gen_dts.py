@@ -122,19 +122,32 @@ def _format_cells(val: int, cells: int) -> str:
     return " ".join(words)
 
 
-def _parse_reg_spans(block_body: str, addr_cells: int, size_cells: int) -> list[tuple[str, int, int]]:
-    """Extract child node `(name, base, size)` tuples from a DTS container block body."""
-    spans: list[tuple[str, int, int]] = []
-    node_pat = re.compile(r"(?m)^[ \t]*(?:[A-Za-z0-9_]+:\s*)?([A-Za-z0-9_.,+-]+(?:@[0-9a-fA-F]+)?)\s*\{")
+def _read_root_addr_cells(dts: str) -> int:
+    """Read root `/` `#address-cells` property prior to its first child node."""
+    m = re.search(r"(?m)/\s*\{", dts)
+    if m is None:
+        return 1
+    body_start = m.end()
+    next_brace = dts.find("{", body_start)
+    header = dts[body_start : next_brace if next_brace != -1 else len(dts)]
+    return _read_cells(header, "#address-cells", default=1)
+
+
+def _parse_reg_spans(block_body: str, addr_cells: int, size_cells: int) -> list[tuple[str | None, str, int, int, bool]]:
+    """Extract child `(label, name, base, size, is_litenpu_dma)` tuples from a DTS container block."""
+    spans: list[tuple[str | None, str, int, int, bool]] = []
+    node_pat = re.compile(r"(?m)^[ \t]*(?:([A-Za-z0-9_]+):\s*)?([A-Za-z0-9_.,+-]+(?:@[0-9a-fA-F]+)?)\s*\{")
     pos = 0
     while True:
         m = node_pat.search(block_body, pos)
         if m is None:
             break
-        child_name = m.group(1)
+        label = m.group(1)
+        child_name = m.group(2)
         open_idx = m.end() - 1
         close_idx = _find_matching_brace(block_body, open_idx)
         child_body = block_body[open_idx + 1 : close_idx]
+        is_litenpu_dma = (label == "litenpu_dma") or ('"litex,litenpu-dma"' in child_body)
         reg_m = re.search(r"reg\s*=\s*<([^>]+)>\s*;", child_body)
         if reg_m is not None:
             nums = [int(tok, 0) for tok in reg_m.group(1).strip().split()]
@@ -146,9 +159,40 @@ def _parse_reg_spans(block_body: str, addr_cells: int, size_cells: int) -> list[
                 size = 0
                 for w in nums[addr_cells:stride]:
                     size = (size << 32) | (w & 0xFFFFFFFF)
-                spans.append((child_name, base, size))
+                spans.append((label, child_name, base, size, is_litenpu_dma))
         pos = close_idx + 1
     return spans
+
+
+def _strip_matching_child_nodes(block_body: str, predicate) -> str:
+    """Remove top-level child `{ ... };` blocks inside `block_body` matching `predicate(label, name, body)`."""
+    node_pat = re.compile(r"(?m)^[ \t]*(?:([A-Za-z0-9_]+):\s*)?([A-Za-z0-9_.,+-]+(?:@[0-9a-fA-F]+)?)\s*\{")
+    out: list[str] = []
+    pos = 0
+    while True:
+        m = node_pat.search(block_body, pos)
+        if m is None:
+            out.append(block_body[pos:])
+            break
+        label = m.group(1)
+        child_name = m.group(2)
+        open_idx = m.end() - 1
+        close_idx = _find_matching_brace(block_body, open_idx)
+        child_body = block_body[open_idx + 1 : close_idx]
+        after = close_idx + 1
+        while after < len(block_body) and block_body[after] in (" ", "\t"):
+            after += 1
+        if after < len(block_body) and block_body[after] == ";":
+            after += 1
+        if after < len(block_body) and block_body[after] == "\n":
+            after += 1
+        if predicate(label, child_name, child_body):
+            out.append(block_body[pos:m.start()])
+            pos = after
+        else:
+            out.append(block_body[pos:after])
+            pos = after
+    return "".join(out)
 
 
 def _set_or_insert_prop(body: str, child_indent: str, prop_name: str, prop_line: str) -> str:
@@ -222,7 +266,17 @@ def patch_dts(
         hi = int(constants.get("litenpu_dma_phys_offset_hi", 0)) & 0xFFFFFFFF
         dma_phys_offset = (hi << 32) | lo
     else:
-        dma_phys_offset = 0x40000000
+        dma_mode = str(constants.get("litenpu_dma_mode", "")).strip().lower()
+        is_wb = (
+            dma_mode == "wishbone"
+            or (
+                "litenpu_dma_bus_width" in constants
+                and int(constants["litenpu_dma_bus_width"]) <= 32
+                and "sdram" not in csr_bases
+                and "ddrphy" not in csr_bases
+            )
+        )
+        dma_phys_offset = 0 if is_wb else main_ram_base
 
     litenpu_cores = discover_litenpu_cores(soc_dict)
     if not litenpu_cores:
@@ -248,6 +302,7 @@ def patch_dts(
         )
 
     dts = base_dts
+    root_ac = _read_root_addr_cells(dts)
 
     # 1. Update /chosen (bootargs + optional initrd).
     open_c, close_c, indent_c = _find_node_span(dts, "chosen")
@@ -277,24 +332,24 @@ def patch_dts(
             chosen_body,
             child_indent_c,
             "linux,initrd-start",
-            f"linux,initrd-start = <0x{eff_initrd_start:08x}>;",
+            f"linux,initrd-start = <{_format_cells(eff_initrd_start, root_ac)}>;",
         )
         chosen_body = _set_or_insert_prop(
             chosen_body,
             child_indent_c,
             "linux,initrd-end",
-            f"linux,initrd-end = <0x{initrd_end:08x}>;",
+            f"linux,initrd-end = <{_format_cells(initrd_end, root_ac)}>;",
         )
     dts = dts[: open_c + 1] + chosen_body + dts[close_c:]
 
-    # 2. Inject `litenpu_dma: buffer@<hex>` inside existing `reserved-memory { ... }`.
+    # 2. Inject `litenpu_dma: buffer@<hex>` inside existing `reserved-memory { ... }` (idempotent).
     open_r, close_r, indent_r = _find_node_span(dts, "reserved-memory")
     rm_body = dts[open_r + 1 : close_r]
     rm_ac = _read_cells(rm_body, "#address-cells", default=1)
     rm_sc = _read_cells(rm_body, "#size-cells", default=1)
     existing_rm = _parse_reg_spans(rm_body, rm_ac, rm_sc)
-    for r_name, r_base, r_size in existing_rm:
-        if r_name.startswith("buffer@") or "litenpu_dma" in r_name:
+    for _r_label, r_name, r_base, r_size, is_litenpu_dma in existing_rm:
+        if is_litenpu_dma:
             continue
         if _ranges_overlap(pool_base, pool_bytes, r_base, r_size):
             raise ValueError(
@@ -302,13 +357,19 @@ def patch_dts(
                 f"reserved-memory '{r_name}' [0x{r_base:x}, 0x{r_base + r_size:x})."
             )
     if eff_initrd_size > 0:
-        for r_name, r_base, r_size in existing_rm:
+        for _r_label, r_name, r_base, r_size, is_litenpu_dma in existing_rm:
+            if is_litenpu_dma:
+                continue
             if _ranges_overlap(eff_initrd_start, eff_initrd_size, r_base, r_size):
                 raise ValueError(
                     f"initrd [0x{eff_initrd_start:x}, 0x{eff_initrd_start + eff_initrd_size:x}) "
                     f"overlaps reserved-memory '{r_name}' [0x{r_base:x}, 0x{r_base + r_size:x})."
                 )
 
+    rm_body = _strip_matching_child_nodes(
+        rm_body,
+        lambda lbl, _nm, body: (lbl == "litenpu_dma") or ('"litex,litenpu-dma"' in body),
+    )
     child_indent_r = indent_r + "\t"
     dma_node = (
         f"{child_indent_r}litenpu_dma: buffer@{pool_base:x} {{\n"
@@ -317,17 +378,26 @@ def patch_dts(
         f"{child_indent_r}\tno-map;\n"
         f"{child_indent_r}}};\n"
     )
-    if "litenpu_dma:" not in rm_body:
-        rm_body = rm_body.rstrip() + "\n" + dma_node + indent_r
+    rm_body = rm_body.rstrip() + "\n" + dma_node + indent_r
     dts = dts[: open_r + 1] + rm_body + dts[close_r:]
 
-    # 3. Inject `dma-ranges` and `litenpu0..N-1` nodes inside `soc { ... }`.
-    root_ac = _read_cells(dts[:open_r], "#address-cells", default=1)
+    # 3. Inject `dma-ranges` and `npu` / `litenpu0..N-1` nodes inside `soc { ... }` (idempotent).
     open_s, close_s, indent_s = _find_node_span(dts, "soc")
     soc_body = dts[open_s + 1 : close_s]
     soc_ac = _read_cells(soc_body, "#address-cells", default=1)
     soc_sc = _read_cells(soc_body, "#size-cells", default=1)
     child_indent_s = indent_s + "\t"
+    soc_body = _strip_matching_child_nodes(
+        soc_body,
+        lambda lbl, nm, body: (
+            lbl == "npu"
+            or nm.startswith("npu@")
+            or (lbl is not None and lbl.startswith("litenpu"))
+            or nm.startswith("litenpu@")
+            or ('"litex,npu"' in body)
+            or ('"litex,litenpu"' in body)
+        ),
+    )
 
     if dma_phys_offset > main_ram_base:
         raise ValueError(

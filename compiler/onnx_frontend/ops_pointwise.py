@@ -16,6 +16,7 @@ from onnx import TensorProto
 from litenpu.common import ActType, DType, OpType, QuantScheme, quantize_multiplier
 from litenpu.compiler.ir import LayerIR, TensorIR
 from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
+from litenpu.compiler.onnx_frontend.ops_conv_spatial import _ensure_ncl_as_nhwc
 from litenpu.compiler.onnx_frontend.ops_transformer import (
     emit_norm_layer,
     emit_softmax_layer,
@@ -370,7 +371,7 @@ def handle_nonlinear_or_clip_node(ctx: OnnxFrontendContext, node: onnx.NodeProto
         raw_cons = ctx.consumers.get(raw_out, [])
         mid_q_params: tuple[float, int, DType] | None = None
 
-        if op in ("Sigmoid", "HardSigmoid"):
+        if op in ("Sigmoid", "HardSigmoid") and raw_out not in ctx.graph_out_names:
             if len(raw_cons) == 1 and raw_cons[0].op_type == "Mul":
                 cand_mul  = raw_cons[0]
                 other_inp = cand_mul.input[1] if cand_mul.input[0] == raw_out else cand_mul.input[0]
@@ -379,10 +380,18 @@ def handle_nonlinear_or_clip_node(ctx: OnnxFrontendContext, node: onnx.NodeProto
             elif len(raw_cons) == 1 and raw_cons[0].op_type == "QuantizeLinear":
                 q_mid      = raw_cons[0]
                 q_mid_cons = ctx.consumers.get(q_mid.output[0], [])
-                if len(q_mid_cons) == 1 and q_mid_cons[0].op_type == "DequantizeLinear":
+                if (
+                    q_mid.output[0] not in ctx.graph_out_names and
+                    len(q_mid_cons) == 1 and
+                    q_mid_cons[0].op_type == "DequantizeLinear"
+                ):
                     dq_mid      = q_mid_cons[0]
                     dq_mid_cons = ctx.consumers.get(dq_mid.output[0], [])
-                    if len(dq_mid_cons) == 1 and dq_mid_cons[0].op_type == "Mul":
+                    if (
+                        dq_mid.output[0] not in ctx.graph_out_names and
+                        len(dq_mid_cons) == 1 and
+                        dq_mid_cons[0].op_type == "Mul"
+                    ):
                         cand_mul  = dq_mid_cons[0]
                         other_inp = cand_mul.input[1] if cand_mul.input[0] == dq_mid.output[0] else cand_mul.input[0]
                         if ctx.alias_to_ir.get(other_inp) == t_in.name:
@@ -1050,13 +1059,14 @@ def handle_prelu_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
 def handle_batchnorm_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     """Fold `BatchNormalization` into per-channel `ELEMWISE_MUL + ELEMWISE_ADD` (or `LUT_ACT` if scalar/1ch)."""
     ctx.consumed_nodes.add(id(node))
-    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    t_in_raw         = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    gamma            = ctx.eval_const_fp(node.input[1]).astype(np.float64).reshape(-1)
+    t_in, _          = _ensure_ncl_as_nhwc(ctx, t_in_raw, expected_c=int(gamma.size))
     in_h, in_w, in_c = t_in.shape_nhwc
     in_sc            = float(t_in.scale.reshape(-1)[0])
     in_zp            = int(t_in.zero_point)
     eps_val          = float(_get_attr(node, "epsilon", 1e-5))
 
-    gamma = ctx.eval_const_fp(node.input[1]).astype(np.float64).reshape(-1)
     beta  = ctx.eval_const_fp(node.input[2]).astype(np.float64).reshape(-1)
     mean  = ctx.eval_const_fp(node.input[3]).astype(np.float64).reshape(-1)
     var   = ctx.eval_const_fp(node.input[4]).astype(np.float64).reshape(-1)

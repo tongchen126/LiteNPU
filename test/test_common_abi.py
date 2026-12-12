@@ -14,12 +14,16 @@ import numpy as np
 
 from litenpu.common import (
     LITENPU_ABI_VERSION,
+    LITENPU_HW_ABI_VERSION,
     LITENPU_JOB_ABI_VERSION,
     LITENPU_JOB_MAGIC,
+    LITENPU_PKG_ABI_VERSION,
     LITENPU_PKG_MAGIC,
+    PKG_FLAGS_SIMD_K_SHIFT,
     ActType,
     DType,
     HardwareConfig,
+    HWFeature,
     JobDesc,
     JobFlags,
     JobState,
@@ -28,9 +32,15 @@ from litenpu.common import (
     LayerFlags,
     OpType,
     PackageHeader,
+    PackageIOBinding,
     compute_crc32,
     get_build_dir,
     pack_job_table,
+    pack_package_flags,
+    pack_package_io_bindings,
+    package_expected_bytes,
+    package_trailer_layout,
+    package_trailer_offset,
     quantize_multiplier,
     requantize_int32,
     unpack_job_table,
@@ -95,8 +105,136 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual(hdr.layers_offset, 64)
         unpacked = PackageHeader.unpack(hdr_bytes)
         self.assertEqual(unpacked.magic, LITENPU_PKG_MAGIC)
-        self.assertEqual(unpacked.abi_version, LITENPU_ABI_VERSION)
+        self.assertEqual(unpacked.abi_version, LITENPU_PKG_ABI_VERSION)
         self.assertEqual(unpacked, hdr)
+
+    def test_pkg_abi_is_decoupled_from_hw_abi(self):
+        self.assertEqual(LITENPU_HW_ABI_VERSION, 3)
+        self.assertEqual(LITENPU_ABI_VERSION, LITENPU_HW_ABI_VERSION)  # legacy alias for CSR / hw-caps checks
+        self.assertEqual(LITENPU_PKG_ABI_VERSION, 4)
+        self.assertEqual(PackageHeader().abi_version, LITENPU_PKG_ABI_VERSION)
+        self.assertEqual(HardwareConfig().abi_version, LITENPU_HW_ABI_VERSION)
+        legacy = bytearray(PackageHeader().pack())
+        legacy[4:8] = (3).to_bytes(4, "little")
+        with self.assertRaises(ValueError):
+            PackageHeader.unpack(bytes(legacy))
+
+    def test_package_header_field_offsets_and_flags_helpers(self):
+        raw = PackageHeader(tile_m=16, tile_n=32, tile_k=64, reserved_u8=5).pack()
+        self.assertEqual(len(raw), 64)
+        self.assertEqual((raw[36], raw[37], raw[38], raw[39]), (16, 32, 64, 5))  # reserved_u8 @ offset 39
+        # reserved_u8 is unsigned (>=128 must round-trip so the loader can reject it).
+        raw128 = PackageHeader(reserved_u8=128).pack()
+        self.assertEqual(raw128[39], 128)
+        self.assertEqual(PackageHeader.unpack(raw128).reserved_u8, 128)
+
+        flags = pack_package_flags(int(HWFeature.FULL), 8, 96)
+        self.assertEqual(flags, 0x0F | (8 << 8) | (96 << 16))
+        hdr = PackageHeader(flags=flags)
+        self.assertEqual(hdr.required_features, HWFeature.FULL)
+        self.assertEqual(hdr.simd_k, 8)
+        self.assertEqual(hdr.required_onchip_kb, 96)
+        self.assertEqual(PKG_FLAGS_SIMD_K_SHIFT, 8)
+        self.assertEqual(PackageHeader(flags=int(HWFeature.CNN)).simd_k, 0)  # wildcard
+        with self.assertRaises(ValueError):
+            pack_package_flags(0x100, 8, 0)
+        with self.assertRaises(ValueError):
+            pack_package_flags(0, 128, 0)
+
+    def test_canonical_trailer_helper(self):
+        # 2 layers -> layers_end=192; weights end 448, epilogue end 640 -> aligned 640; 3 io bindings.
+        hdr = PackageHeader(
+            num_layers=2, weights_offset=192, weights_bytes=256,
+            epilogue_offset=448, epilogue_bytes=192, reserved_u8=3,
+        )
+        self.assertEqual(package_trailer_layout(hdr), (640, 3, 640 + 3 * 64))
+        self.assertEqual(package_trailer_offset(hdr), 640)
+        self.assertEqual(package_expected_bytes(hdr), 832)
+        # Empty blobs: trailer follows the layer table.
+        h0 = PackageHeader(num_layers=3)
+        self.assertEqual(package_trailer_layout(h0), (256, 0, 256))
+        # Unaligned epilogue end is rounded up to 64B.
+        h1 = PackageHeader(num_layers=1, weights_offset=128, weights_bytes=10,
+                           epilogue_offset=192, epilogue_bytes=12, reserved_u8=1)
+        self.assertEqual(package_trailer_layout(h1), (256, 1, 320))
+        # Blob placed before the layer table end is rejected; >127 bindings rejected.
+        with self.assertRaises(ValueError):
+            package_trailer_layout(PackageHeader(num_layers=2, weights_offset=64, weights_bytes=64))
+        with self.assertRaises(ValueError):
+            package_trailer_layout(PackageHeader(num_layers=1, epilogue_offset=0, epilogue_bytes=64))
+        with self.assertRaises(ValueError):
+            package_trailer_layout(PackageHeader(reserved_u8=128))
+        # unpack_package_io_bindings follows the same rule and detects truncation.
+        bindings = [
+            PackageIOBinding(direction=0, name="a", byte_size=16),
+            PackageIOBinding(direction=1, name="b", byte_size=16),
+        ]
+        h2 = PackageHeader(num_layers=1, weights_offset=128, weights_bytes=0,
+                           epilogue_offset=128, epilogue_bytes=64, reserved_u8=2)
+        blob = bytes(64) + bytes(64) + bytes(64) + bytes(64) + pack_package_io_bindings(bindings)
+        # layers_end=128, epilogue end=192 -> trailer_off=192
+        self.assertEqual(package_trailer_offset(h2), 192)
+        from litenpu.common import unpack_package_io_bindings
+        got = unpack_package_io_bindings(blob[:192] + pack_package_io_bindings(bindings), h2)
+        self.assertEqual([b.name for b in got], ["a", "b"])
+        with self.assertRaises(ValueError):
+            unpack_package_io_bindings(blob[:192 + 64], h2)
+
+    def test_trailer_rule_agrees_between_common_packer_and_emulator(self):
+        from types import SimpleNamespace
+
+        from litenpu.common import unpack_package_io_bindings
+        from litenpu.compiler.emulator import GoldenTileEmulator
+        from litenpu.compiler.packer import parse_package, serialize_package
+
+        hw = HardwareConfig()
+        bindings = [
+            PackageIOBinding(direction=0, name="a", byte_size=16, arena_offset=0),
+            PackageIOBinding(direction=0, name="b", byte_size=16, arena_offset=64),
+            PackageIOBinding(direction=1, name="c", byte_size=16, arena_offset=128),
+        ]
+        lowered = SimpleNamespace(
+            hw_config=hw,
+            layer_descs=[LayerDesc(op_type=int(OpType.NOP), flags=0)],
+            weights_blob=b"\x01" * 70, epilogue_blob=b"\x02" * 30,        # unaligned on purpose
+            input_names=["a", "b"], output_names=["c"], io_bindings=bindings,
+            required_features=HWFeature.CNN, required_onchip_kb=0, arena_bytes=256,
+            input_offset=0, input_bytes=16, output_offset=128, output_bytes=16,
+            input_dtype=DType.INT8, output_dtype=DType.INT8, input_zp=0, output_zp=0,
+        )
+        hdr, pkg = serialize_package(lowered)
+        self.assertEqual(hdr.abi_version, LITENPU_PKG_ABI_VERSION)
+        self.assertEqual(hdr.simd_k, hw.simd_k)
+        self.assertEqual(hdr.required_features, HWFeature.CNN)
+        trailer_off, io_cnt, expected = package_trailer_layout(hdr)
+        self.assertEqual(io_cnt, 3)
+        self.assertEqual(expected, len(pkg))                       # packer output == canonical rule
+        self.assertEqual(trailer_off, len(pkg) - 3 * 64)
+        self.assertEqual(compute_crc32(pkg[64:expected]), hdr.payload_crc32)
+        _hdr2, _layers, _w, _e = parse_package(pkg)                # packer parser accepts it
+        self.assertEqual(
+            [b.name for b in unpack_package_io_bindings(pkg, hdr)], ["a", "b", "c"]
+        )
+        emu = GoldenTileEmulator(pkg)
+        self.assertEqual([b.name for b in emu.io_bindings], ["a", "b", "c"])  # emulator agrees
+        self.assertEqual(emu.simd_k, hw.simd_k)                    # taken from the header, not guessed
+        # Trailing garbage beyond the canonical length is not covered by the CRC and does not break parsing.
+        GoldenTileEmulator(pkg + b"\x00" * 64)
+        # Truncated trailer is rejected by the packer-side parser.
+        with self.assertRaises(ValueError):
+            parse_package(pkg[:-64])
+        # simd_k handling in the emulator: mismatch raises, wildcard falls back to hw_config.
+        with self.assertRaises(ValueError):
+            GoldenTileEmulator(pkg, hw_config=HardwareConfig(simd_k=4))
+        self.assertEqual(GoldenTileEmulator(pkg, hw_config=hw).simd_k, hw.simd_k)
+        wild_hdr = PackageHeader.unpack(pkg[:64])
+        wild_hdr.flags &= ~(0xFF << PKG_FLAGS_SIMD_K_SHIFT)
+        wild_pkg = wild_hdr.pack() + pkg[64:]
+        self.assertEqual(GoldenTileEmulator(wild_pkg).simd_k, 8)
+        self.assertEqual(GoldenTileEmulator(wild_pkg, hw_config=HardwareConfig(simd_k=4)).simd_k, 4)
+
+    def test_job_flag_multi_io(self):
+        self.assertEqual(int(JobFlags.MULTI_IO), 4)
 
     def test_job_table_and_desc_binary_roundtrip(self):
         j0 = JobDesc(

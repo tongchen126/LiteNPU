@@ -28,6 +28,13 @@
 #  endif
 #endif
 
+#if !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL) && \
+    (!defined(__STDC_HOSTED__) || (__STDC_HOSTED__ != 0)) && \
+    (defined(__linux__) || !defined(__riscv))
+#  include <stdlib.h>
+#  define LITENPU_DEMO_ALLOW_ENV_HZ 1
+#endif
+
 #include "litenpu_demo_suite.h"
 #include "litenpu_internal.h"
 
@@ -517,6 +524,21 @@ typedef struct {
     uint32_t num_cores;
 } demo_perf_mark_t;
 
+static uint64_t demo_resolve_npu_hz(void)
+{
+#ifdef LITENPU_DEMO_ALLOW_ENV_HZ
+    const char *hz_env = getenv("LITENPU_NPU_HZ");
+    if (hz_env != NULL && hz_env[0] != '\0') {
+        char  *end = NULL;
+        double parsed = strtod(hz_env, &end);
+        if (end != hz_env && *end == '\0' && parsed >= 1000.0 && parsed < 1.0e13) {
+            return (uint64_t)parsed;
+        }
+    }
+#endif
+    return LITENPU_DEMO_NPU_HZ;
+}
+
 static void demo_perf_begin(
     litenpu_device_t *dev,
     uint32_t          num_cores,
@@ -524,30 +546,88 @@ static void demo_perf_begin(
 {
     uint32_t c;
     uint32_t n = (num_cores <= LITENPU_MAX_CORES) ? num_cores : LITENPU_MAX_CORES;
+    bool has_reg = (dev != NULL && dev->ops != NULL && dev->ops->reg_read32 != NULL);
     mark->num_cores = n;
     for (c = 0u; c < n; ++c) {
-        mark->seq0[c] = dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_COMPLETED_SEQ);
+        mark->seq0[c] = has_reg
+            ? dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_COMPLETED_SEQ)
+            : 0u;
     }
-    mark->t0_us = (dev->ops->now_us != NULL) ? dev->ops->now_us(dev->bctx) : 0ULL;
+    mark->t0_us = (dev != NULL && dev->ops != NULL && dev->ops->now_us != NULL)
+        ? dev->ops->now_us(dev->bctx)
+        : 0ULL;
+}
+
+/* Sample completed idle cores before a subsequent submit overwrites or resets `PERF_CYCLES`. */
+static void demo_perf_sample_idle_cores(
+    litenpu_device_t       *dev,
+    demo_perf_mark_t       *mark,
+    litenpu_demo_summary_t *summary)
+{
+    uint32_t c;
+    if (dev == NULL || dev->ops == NULL || dev->ops->reg_read32 == NULL) {
+        return;
+    }
+    for (c = 0u; c < mark->num_cores; ++c) {
+        uint32_t seq1 = dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_COMPLETED_SEQ);
+        if (seq1 != mark->seq0[c]) {
+            uint32_t cmdq_st = dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_STATUS);
+            uint32_t wptr    = dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_WPTR);
+            uint32_t rptr    = dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_RPTR);
+            if ((cmdq_st & LITENPU_CMDQ_STATUS_BUSY) == 0u &&
+                (cmdq_st & LITENPU_CMDQ_STATUS_IDLE) != 0u &&
+                wptr == rptr) {
+                summary->total_hw_cycles    += (uint64_t)dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_PERF_CYCLES);
+                summary->total_stall_cycles += (uint64_t)dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_PERF_STALL_CYCLES);
+                mark->seq0[c] = seq1;
+            }
+        }
+    }
+}
+
+static int demo_wait_and_accum_perf(
+    litenpu_device_t       *dev,
+    litenpu_fence_t         fence,
+    uint32_t                timeout_ms,
+    demo_perf_mark_t       *mark,
+    litenpu_demo_summary_t *summary)
+{
+    uint64_t job_hw  = 0ULL;
+    uint64_t job_stl = 0ULL;
+    int wrc = litenpu_wait_with_stats(dev, fence, timeout_ms, &job_hw, &job_stl);
+    if (wrc == LITENPU_OK) {
+        if (dev == NULL || dev->ops == NULL || dev->ops->reg_read32 == NULL) {
+            summary->total_hw_cycles    += job_hw;
+            summary->total_stall_cycles += job_stl;
+        } else {
+            demo_perf_sample_idle_cores(dev, mark, summary);
+        }
+    }
+    return wrc;
 }
 
 static void demo_perf_end(
     litenpu_device_t       *dev,
-    const demo_perf_mark_t *mark,
+    demo_perf_mark_t       *mark,
     litenpu_demo_summary_t *summary)
 {
-    uint64_t t1_us = (dev->ops->now_us != NULL) ? dev->ops->now_us(dev->bctx) : mark->t0_us;
+    uint64_t t1_us = (dev != NULL && dev->ops != NULL && dev->ops->now_us != NULL)
+        ? dev->ops->now_us(dev->bctx)
+        : mark->t0_us;
     uint32_t c;
     if (t1_us >= mark->t0_us) {
         summary->elapsed_us += (t1_us - mark->t0_us);
     }
-    /* `CommandRing` resets `PERF_CYCLES` / `PERF_STALL_CYCLES` on each batch start, so sample
-     * the completed batch counter directly for each core whose sequence counter advanced. */
+    if (dev == NULL || dev->ops == NULL || dev->ops->reg_read32 == NULL) {
+        return;
+    }
+    /* Sample any core whose sequence counter advanced and was not yet folded when idle. */
     for (c = 0u; c < mark->num_cores; ++c) {
         uint32_t seq1 = dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_CMDQ_COMPLETED_SEQ);
         if (seq1 != mark->seq0[c]) {
             summary->total_hw_cycles    += (uint64_t)dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_PERF_CYCLES);
             summary->total_stall_cycles += (uint64_t)dev->ops->reg_read32(dev->bctx, c, LITENPU_REG_PERF_STALL_CYCLES);
+            mark->seq0[c] = seq1;
         }
     }
 }
@@ -860,7 +940,7 @@ static DEMO_NOINLINE int demo_run_mlp_gemm_chain(
         rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
         if (rc == LITENPU_OK) {
             summary->total_jobs_submitted += 1ULL;
-            rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+            rc = demo_wait_and_accum_perf(dev, fence, DEMO_WAIT_TIMEOUT_MS, &mark, summary);
         }
         demo_perf_end(dev, &mark, summary);
     }
@@ -1090,10 +1170,12 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
     /* Submit all K jobs concurrently BEFORE waiting on any fence. */
     {
         demo_perf_mark_t mark;
+        uint32_t submitted_count = 0u;
         demo_perf_begin(dev, summary->num_cores, &mark);
         for (j = 0u; j < k_jobs; ++j) {
             litenpu_binding_table_t bt;
             litenpu_submit_opts_t opts;
+            demo_perf_sample_idle_cores(dev, &mark, summary);
             litenpu_binding_init(&bt);
             (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_WEIGHTS, bo_w);
             (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_AUX_KV, bo_e);
@@ -1107,12 +1189,17 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
                 demo_log_rc(log_fn, log_ctx, "multicore submit failed", rc);
                 break;
             }
+            submitted_count += 1u;
             summary->total_jobs_submitted += 1ULL;
+            demo_perf_sample_idle_cores(dev, &mark, summary);
         }
 
-        /* Wait for all K fences and verify each output 0-ULP vs CPU golden. */
-        for (j = 0u; j < k_jobs && rc == LITENPU_OK; ++j) {
-            rc = litenpu_wait(dev, fences[j], DEMO_WAIT_TIMEOUT_MS);
+        /* Drain ALL submitted fences even on mid-loop failure to prevent DMA UAF in cleanup. */
+        for (j = 0u; j < submitted_count; ++j) {
+            int wrc = demo_wait_and_accum_perf(dev, fences[j], DEMO_WAIT_TIMEOUT_MS, &mark, summary);
+            if (rc == LITENPU_OK && wrc != LITENPU_OK) {
+                rc = wrc;
+            }
         }
         demo_perf_end(dev, &mark, summary);
     }
@@ -1737,7 +1824,7 @@ static DEMO_NOINLINE int demo_run_cnn_block(
             rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
             if (rc == LITENPU_OK) {
                 summary->total_jobs_submitted += 1ULL;
-                rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+                rc = demo_wait_and_accum_perf(dev, fence, DEMO_WAIT_TIMEOUT_MS, &mark, summary);
             }
             demo_perf_end(dev, &mark, summary);
         }
@@ -2251,7 +2338,7 @@ static DEMO_NOINLINE int demo_run_vit_attention_block(
             rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
             if (rc == LITENPU_OK) {
                 summary->total_jobs_submitted += 1ULL;
-                rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+                rc = demo_wait_and_accum_perf(dev, fence, DEMO_WAIT_TIMEOUT_MS, &mark, summary);
             }
             demo_perf_end(dev, &mark, summary);
         }
@@ -2337,10 +2424,6 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
     uint32_t out_stride = demo_align_up_u32(n, align_n);
 
     if (LITENPU_PAD64((uint64_t)m * (uint64_t)out_stride) > (uint64_t)sizeof(g_cpu_buf_d)) {
-        if (align_n <= 64u) {
-            n = 64u;
-            out_stride = demo_align_up_u32(n, align_n);
-        }
         while (m > 1u && LITENPU_PAD64((uint64_t)m * (uint64_t)out_stride) > (uint64_t)sizeof(g_cpu_buf_d)) {
             m /= 2u;
         }
@@ -2514,13 +2597,14 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
             demo_perf_begin(dev, summary->num_cores, &mark);
             for (rep = 0u; rep < repeats; ++rep) {
                 if (in_flight == max_conc) {
-                    rc = litenpu_wait(dev, fences[head], DEMO_WAIT_TIMEOUT_MS);
+                    rc = demo_wait_and_accum_perf(dev, fences[head], DEMO_WAIT_TIMEOUT_MS, &mark, summary);
                     head = (head + 1u) % max_conc;
                     in_flight -= 1u;
                     if (rc != LITENPU_OK) {
                         break;
                     }
                 }
+                demo_perf_sample_idle_cores(dev, &mark, summary);
                 rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fences[tail]);
                 if (rc != LITENPU_OK) {
                     break;
@@ -2528,9 +2612,10 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
                 summary->total_jobs_submitted += 1ULL;
                 tail = (tail + 1u) % max_conc;
                 in_flight += 1u;
+                demo_perf_sample_idle_cores(dev, &mark, summary);
             }
             while (in_flight > 0u) {
-                int wrc = litenpu_wait(dev, fences[head], DEMO_WAIT_TIMEOUT_MS);
+                int wrc = demo_wait_and_accum_perf(dev, fences[head], DEMO_WAIT_TIMEOUT_MS, &mark, summary);
                 head = (head + 1u) % max_conc;
                 in_flight -= 1u;
                 if (rc == LITENPU_OK && wrc != LITENPU_OK) {
@@ -2747,7 +2832,7 @@ static DEMO_NOINLINE int demo_run_post_w4a8_gemm(
         rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
         if (rc == LITENPU_OK) {
             summary->total_jobs_submitted += 1ULL;
-            rc = litenpu_wait(dev, fence, DEMO_WAIT_TIMEOUT_MS);
+            rc = demo_wait_and_accum_perf(dev, fence, DEMO_WAIT_TIMEOUT_MS, &mark, summary);
         }
         demo_perf_end(dev, &mark, summary);
     }
@@ -3000,7 +3085,7 @@ int litenpu_demo_run_all(
     }
     if (sum->total_hw_cycles > 0ULL) {
         uint64_t st_x10    = demo_udivmod64(sum->total_stall_cycles * 1000ULL, sum->total_hw_cycles, NULL);
-        uint64_t npu_hz    = LITENPU_DEMO_NPU_HZ;
+        uint64_t npu_hz    = demo_resolve_npu_hz();
         uint64_t npu_mhz10 = demo_udivmod64(npu_hz, 100000ULL, NULL);
         sum->stall_pct_x10 = (st_x10 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)st_x10;
         if (npu_mhz10 > 0ULL && sum->total_logical_ops > 0ULL) {

@@ -15,6 +15,7 @@
 #include <linux/idr.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -34,7 +35,60 @@ MODULE_PARM_DESC(per_fd_quota_bytes,
 static dev_t npu_devt_base;
 static struct class *npu_class;
 static DECLARE_BITMAP(npu_dev_bitmap, NPU_MAX_DEVICES);
+/* Minor -> device table; protected by `npu_dev_bitmap_lock`. NULL once unregistered. */
+static struct npu_dev *npu_devs[NPU_MAX_DEVICES];
 static DEFINE_MUTEX(npu_dev_bitmap_lock);
+
+/* Device Lifetime (`kref`) ---------------------------------------------------------------------- */
+
+struct npu_dev *npu_dev_alloc(struct device *dev)
+{
+	struct npu_dev *nd;
+
+	nd = kzalloc(sizeof(*nd), GFP_KERNEL);
+	if (!nd)
+		return NULL;
+
+	if (init_srcu_struct(&nd->unplug_srcu)) {
+		kfree(nd);
+		return NULL;
+	}
+	kref_init(&nd->refcount);
+	nd->dev = get_device(dev);
+	return nd;
+}
+
+static void npu_dev_release(struct kref *ref)
+{
+	struct npu_dev *nd = container_of(ref, struct npu_dev, refcount);
+
+	/* Last reference: no file, VMA, fence, graph or BO can reference `nd` any more. */
+	if (nd->core_inited) {
+		npu_pool_destroy(nd);
+		idr_destroy(&nd->fence_idr);
+		idr_destroy(&nd->graph_idr);
+		idr_destroy(&nd->bo_idr);
+		mutex_destroy(&nd->obj_lock);
+		nd->core_inited = false;
+	}
+	cleanup_srcu_struct(&nd->unplug_srcu);
+	put_device(nd->dev);
+	kfree(nd);
+}
+
+void npu_dev_put(struct npu_dev *nd)
+{
+	if (nd)
+		kref_put(&nd->refcount, npu_dev_release);
+}
+
+static void npu_dev_name(const struct npu_dev *nd, char *buf, size_t len)
+{
+	if (nd->dev_index == 0)
+		strscpy(buf, "npu", len);
+	else
+		snprintf(buf, len, "npu%d", nd->dev_index);
+}
 
 #ifdef CONFIG_DEBUG_FS
 static struct dentry *npu_debugfs_root;
@@ -50,7 +104,7 @@ static int npu_debugfs_info_show(struct seq_file *m, void *v)
 	seq_printf(m, "num_cores: %u\n", nd->num_cores);
 	seq_printf(m, "feature_mask: 0x%08x\n", nd->feature_mask);
 	seq_printf(m, "feature_mask_any: 0x%08x\n", nd->feature_mask_any);
-	seq_printf(m, "mem_total_bytes: %llu\n", nd->pool_size);
+	seq_printf(m, "mem_total_bytes: %llu\n", nd->mem_total_bytes);
 	seq_printf(m, "mem_free_bytes: %llu\n", READ_ONCE(nd->mem_free_bytes));
 	seq_printf(m, "onchip_total_bytes: %llu\n", nd->onchip_total_bytes);
 
@@ -217,8 +271,10 @@ ATTRIBUTE_GROUPS(npu_dev);
 static void npu_file_release(struct kref *ref)
 {
 	struct npu_file *nf = container_of(ref, struct npu_file, refcount);
+	struct npu_dev *nd = nf->nd;
 
 	kfree(nf);
+	npu_dev_put(nd);
 }
 
 void npu_file_put(struct npu_file *nf)
@@ -229,12 +285,26 @@ void npu_file_put(struct npu_file *nf)
 
 static int npu_open(struct inode *inode, struct file *filp)
 {
-	struct npu_dev *nd = container_of(inode->i_cdev, struct npu_dev, cdev);
+	struct npu_dev *nd = NULL;
 	struct npu_file *nf;
+	int idx = (int)iminor(inode) - (int)MINOR(npu_devt_base);
+
+	/* Look the device up by minor under the registry lock so open() cannot race unbind. */
+	mutex_lock(&npu_dev_bitmap_lock);
+	if (idx >= 0 && idx < NPU_MAX_DEVICES && npu_devs[idx] &&
+	    !READ_ONCE(npu_devs[idx]->unregistered)) {
+		nd = npu_devs[idx];
+		kref_get(&nd->refcount);
+	}
+	mutex_unlock(&npu_dev_bitmap_lock);
+	if (!nd)
+		return -ENODEV;
 
 	nf = kzalloc(sizeof(*nf), GFP_KERNEL);
-	if (!nf)
+	if (!nf) {
+		npu_dev_put(nd);
 		return -ENOMEM;
+	}
 
 	kref_init(&nf->refcount);
 	nf->nd = nd;
@@ -269,13 +339,8 @@ static int npu_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
-static long npu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+static long npu_ioctl_dispatch(struct npu_file *nf, unsigned int cmd, unsigned long arg)
 {
-	struct npu_file *nf = filp->private_data;
-
-	if (!nf || !nf->nd || !nf->nd->ldev)
-		return -ENODEV;
-
 	switch (cmd) {
 	case NPU_IOC_QUERY_DEVICE:
 		return npu_ioctl_query_device(nf, arg);
@@ -307,6 +372,63 @@ static long npu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 }
 
+static long npu_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+	struct npu_file *nf = filp->private_data;
+	struct npu_dev *nd;
+	long rc;
+	int idx;
+
+	if (!nf || !nf->nd)
+		return -ENODEV;
+	nd = nf->nd;
+
+	if (npu_dev_enter(nd, &idx))
+		return -ENODEV;
+	if (!nd->ldev)
+		rc = -ENODEV;
+	else
+		rc = npu_ioctl_dispatch(nf, cmd, arg);
+	npu_dev_exit(nd, idx);
+	return rc;
+}
+
+static int npu_mmap(struct file *filp, struct vm_area_struct *vma)
+{
+	struct npu_file *nf = filp->private_data;
+	struct npu_dev *nd;
+	int idx;
+	int rc;
+
+	if (!nf || !nf->nd)
+		return -ENODEV;
+	nd = nf->nd;
+
+	if (npu_dev_enter(nd, &idx))
+		return -ENODEV;
+	rc = npu_bo_mmap(filp, vma);
+	npu_dev_exit(nd, idx);
+	return rc;
+}
+
+static __poll_t npu_poll(struct file *filp, struct poll_table_struct *wait)
+{
+	struct npu_file *nf = filp->private_data;
+	struct npu_dev *nd;
+	__poll_t mask;
+	int idx;
+
+	if (!nf || !nf->nd)
+		return EPOLLERR;
+	nd = nf->nd;
+
+	if (npu_dev_enter(nd, &idx))
+		return EPOLLERR | EPOLLHUP;
+	mask = nd->ldev ? npu_queue_poll(filp, wait) : (EPOLLERR | EPOLLHUP);
+	npu_dev_exit(nd, idx);
+	return mask;
+}
+
 static const struct file_operations npu_fops = {
 	.owner          = THIS_MODULE,
 	.open           = npu_open,
@@ -315,8 +437,8 @@ static const struct file_operations npu_fops = {
 #ifdef CONFIG_COMPAT
 	.compat_ioctl   = compat_ptr_ioctl,
 #endif
-	.mmap           = npu_bo_mmap,
-	.poll           = npu_queue_poll,
+	.mmap           = npu_mmap,
+	.poll           = npu_poll,
 	.llseek         = noop_llseek,
 };
 
@@ -324,6 +446,7 @@ static const struct file_operations npu_fops = {
 
 int npu_core_register(struct npu_dev *nd)
 {
+	char name[16];
 	int idx;
 	int rc;
 
@@ -337,6 +460,7 @@ int npu_core_register(struct npu_dev *nd)
 	mutex_unlock(&npu_dev_bitmap_lock);
 
 	nd->dev_index = idx;
+	npu_dev_name(nd, name, sizeof(name));
 	mutex_init(&nd->obj_lock);
 	idr_init(&nd->bo_idr);
 	idr_init(&nd->graph_idr);
@@ -355,18 +479,29 @@ int npu_core_register(struct npu_dev *nd)
 	else
 		nd->per_fd_quota_bytes = nd->mem_total_bytes;
 
-	cdev_init(&nd->cdev, &npu_fops);
-	nd->cdev.owner = THIS_MODULE;
-	nd->devt = MKDEV(MAJOR(npu_devt_base), nd->dev_index);
-
-	rc = cdev_add(&nd->cdev, nd->devt, 1);
-	if (rc)
+	nd->cdev = cdev_alloc();
+	if (!nd->cdev) {
+		rc = -ENOMEM;
 		goto err_queue;
+	}
+	nd->cdev->ops   = &npu_fops;
+	nd->cdev->owner = THIS_MODULE;
+	nd->devt = MKDEV(MAJOR(npu_devt_base), MINOR(npu_devt_base) + nd->dev_index);
+
+	/* Publish before cdev_add() so a racing open() finds the device in the table. */
+	mutex_lock(&npu_dev_bitmap_lock);
+	npu_devs[idx] = nd;
+	mutex_unlock(&npu_dev_bitmap_lock);
+
+	rc = cdev_add(nd->cdev, nd->devt, 1);
+	if (rc) {
+		kobject_put(&nd->cdev->kobj);
+		nd->cdev = NULL;
+		goto err_table;
+	}
 	nd->cdev_added = true;
 
-	nd->chrdev = device_create(npu_class, nd->dev, nd->devt, nd,
-				   (nd->dev_index == 0) ? "npu" : "npu%d",
-				   nd->dev_index);
+	nd->chrdev = device_create(npu_class, nd->dev, nd->devt, nd, "%s", name);
 	if (IS_ERR(nd->chrdev)) {
 		rc = PTR_ERR(nd->chrdev);
 		nd->chrdev = NULL;
@@ -376,11 +511,7 @@ int npu_core_register(struct npu_dev *nd)
 
 #ifdef CONFIG_DEBUG_FS
 	if (npu_debugfs_root) {
-		char dname[16];
-
-		snprintf(dname, sizeof(dname), (nd->dev_index == 0) ? "npu" : "npu%d",
-			 nd->dev_index);
-		nd->debugfs_dir = debugfs_create_dir(dname, npu_debugfs_root);
+		nd->debugfs_dir = debugfs_create_dir(name, npu_debugfs_root);
 		if (!IS_ERR_OR_NULL(nd->debugfs_dir)) {
 			debugfs_create_file("info", 0444, nd->debugfs_dir,
 					    nd, &npu_debugfs_info_fops);
@@ -388,16 +519,22 @@ int npu_core_register(struct npu_dev *nd)
 	}
 #endif
 
+	nd->core_inited = true;
 	dev_info(nd->dev,
 		 "registered /dev/%s (%u cores, feat=0x%x/0x%x, tile=%ux%ux%u, pool=%lluB)\n",
-		 (nd->dev_index == 0) ? "npu" : "npuN",
+		 name,
 		 nd->num_cores, nd->feature_mask, nd->feature_mask_any,
 		 nd->tile_m, nd->tile_n, nd->tile_k, nd->pool_size);
 	return 0;
 
 err_cdev:
-	cdev_del(&nd->cdev);
+	cdev_del(nd->cdev);
+	nd->cdev = NULL;
 	nd->cdev_added = false;
+err_table:
+	mutex_lock(&npu_dev_bitmap_lock);
+	npu_devs[idx] = NULL;
+	mutex_unlock(&npu_dev_bitmap_lock);
 err_queue:
 	npu_queue_shutdown(nd);
 err_pool:
@@ -413,10 +550,25 @@ err_idr:
 	return rc;
 }
 
+/*
+ * Unbind: stop new opens, fail/drain every in-flight user entry point (`-ENODEV`), tear down the
+ * char device + HW scheduler. The `npu_dev` object itself (pool bookkeeping, idrs, `obj_lock`) is
+ * kept until the last open file / VMA / fence / BO reference is dropped (`npu_dev_put()`).
+ */
 void npu_core_unregister(struct npu_dev *nd)
 {
-	if (!nd)
+	if (!nd || !nd->core_inited)
 		return;
+
+	mutex_lock(&npu_dev_bitmap_lock);
+	if (npu_devs[nd->dev_index] == nd)
+		npu_devs[nd->dev_index] = NULL;
+	WRITE_ONCE(nd->unregistered, true);
+	mutex_unlock(&npu_dev_bitmap_lock);
+
+	/* Kick sleeping waiters/pollers, then wait for every in-flight ioctl/mmap/poll to leave. */
+	wake_up_interruptible_all(&nd->irq_wq);
+	synchronize_srcu(&nd->unplug_srcu);
 
 #ifdef CONFIG_DEBUG_FS
 	debugfs_remove_recursive(nd->debugfs_dir);
@@ -429,17 +581,12 @@ void npu_core_unregister(struct npu_dev *nd)
 		nd->chrdev_created = false;
 	}
 	if (nd->cdev_added) {
-		cdev_del(&nd->cdev);
+		cdev_del(nd->cdev);
+		nd->cdev = NULL;
 		nd->cdev_added = false;
 	}
 
 	npu_queue_shutdown(nd);
-	npu_pool_destroy(nd);
-
-	idr_destroy(&nd->fence_idr);
-	idr_destroy(&nd->graph_idr);
-	idr_destroy(&nd->bo_idr);
-	mutex_destroy(&nd->obj_lock);
 
 	mutex_lock(&npu_dev_bitmap_lock);
 	clear_bit(nd->dev_index, npu_dev_bitmap);

@@ -1190,7 +1190,12 @@ def handle_split_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     ctx.consumed_nodes.add(id(node))
     t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
     in_h, in_w, in_c = t_in.shape_nhwc
-    in_log_sp        = t_in.orig_nchw_shape if t_in.orig_nchw_shape is not None else (t_in.logical_shape or t_in.shape_nhwc)
+    is_ncl_3d        = (t_in.orig_nchw_shape is not None and t_in.logical_shape is not None and len(t_in.logical_shape) == 3)
+    in_log_sp        = (
+        (1, in_c, in_w)
+        if is_ncl_3d
+        else (t_in.orig_nchw_shape if t_in.orig_nchw_shape is not None else (t_in.logical_shape or t_in.shape_nhwc))
+    )
     rank_sp          = len(in_log_sp)
     axis_sp          = int(_get_attr(node, "axis", 0))
     nax_sp           = axis_sp + rank_sp if axis_sp < 0 else axis_sp
@@ -1211,7 +1216,11 @@ def handle_split_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         s_map         = {a: (0, int(in_log_sp[a])) for a in range(rank_sp)}
         s_map[nax_sp] = (cur_off, cur_off + sz_sp)
         cur_off      += sz_sp
-        if t_in.orig_nchw_shape is not None:
+        if is_ncl_3d:
+            h0, h1 = 0, 1
+            c0, c1 = s_map[1]
+            w0, w1 = s_map[2]
+        elif t_in.orig_nchw_shape is not None:
             c0, c1 = s_map[1]
             h0, h1 = s_map[2]
             w0, w1 = s_map[3]

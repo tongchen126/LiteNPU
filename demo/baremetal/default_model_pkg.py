@@ -50,6 +50,9 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from litenpu.common import (
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
     LITENPU_PKG_MAGIC,
     DType,
@@ -192,28 +195,115 @@ def _build_default_mlp_onnx() -> onnx.ModelProto:
 
 
 def _format_c_byte_array(symbol: str, blob: bytes) -> list[str]:
-    lines = [f"static const uint8_t {symbol}[{len(blob)}] __attribute__((aligned(64))) = {{"]
-    for start in range(0, len(blob), 16):
-        chunk = blob[start:start + 16]
+    eff = blob if len(blob) > 0 else b"\x00"
+    lines = [f"static const uint8_t {symbol}[{len(eff)}] __attribute__((aligned(64))) = {{"]
+    for start in range(0, len(eff), 16):
+        chunk = eff[start:start + 16]
         hex_items = ", ".join(f"0x{b:02x}" for b in chunk)
-        comma = "," if (start + 16) < len(blob) else ""
+        comma = "," if (start + 16) < len(eff) else ""
         lines.append(f"    {hex_items}{comma}")
     lines.append("};")
     return lines
 
 
+def _format_c_u32_array(symbol: str, vals: list[int]) -> str:
+    eff = vals if vals else [0]
+    items = ", ".join(f"{int(v)}u" for v in eff)
+    return f"static const uint32_t {symbol}[{len(eff)}] = {{ {items} }};"
+
+
+def _validate_precompiled_pkg(hdr, hw_cfg: HardwareConfig) -> None:
+    """Validate pre-compiled `.pkg.bin` geometry, simd_k, features, and on-chip arena vs `hw_cfg`."""
+    if (hdr.tile_m, hdr.tile_n, hdr.tile_k) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
+        raise ValueError(
+            f"Pre-compiled package tile ({hdr.tile_m}, {hdr.tile_n}, {hdr.tile_k}) != "
+            f"target hardware tile ({hw_cfg.tile_m}, {hw_cfg.tile_n}, {hw_cfg.tile_k})."
+        )
+    if hdr.simd_k != 0 and hdr.simd_k != hw_cfg.simd_k:
+        raise ValueError(
+            f"Pre-compiled package simd_k={hdr.simd_k} != target hardware simd_k={hw_cfg.simd_k}."
+        )
+    missing_feats = int(hdr.required_features) & ~int(hw_cfg.features)
+    if missing_feats != 0:
+        raise ValueError(
+            f"Pre-compiled package requires features 0x{int(hdr.required_features):02x}, "
+            f"missing 0x{missing_feats:02x} on target (0x{int(hw_cfg.features):02x})."
+        )
+    if int(hdr.required_onchip_kb) * 1024 > int(hw_cfg.onchip_arena_bytes):
+        raise ValueError(
+            f"Pre-compiled package requires {int(hdr.required_onchip_kb)} KiB on-chip arena, "
+            f"exceeding target {int(hw_cfg.onchip_arena_bytes) // 1024} KiB."
+        )
+
+
+def _gen_deterministic_tensor(rng: np.random.Generator, byte_size: int, dtype: int) -> np.ndarray:
+    dt = DType(int(dtype))
+    if dt == DType.INT8:
+        return rng.integers(-128, 128, size=(byte_size,), dtype=np.int8)
+    if dt == DType.UINT8:
+        return rng.integers(0, 256, size=(byte_size,), dtype=np.uint8)
+    if dt == DType.INT16:
+        return rng.integers(-256, 256, size=(byte_size // 2,), dtype=np.int16)
+    if dt == DType.INT32:
+        return rng.integers(0, 16, size=(byte_size // 4,), dtype=np.int32)
+    if dt == DType.FP32:
+        return rng.uniform(-1.0, 1.0, size=(byte_size // 4,)).astype(np.float32)
+    if dt in (DType.INT4, DType.UINT4):
+        return rng.integers(0, 256, size=(byte_size,), dtype=np.uint8)
+    return rng.integers(0, 256, size=(byte_size,), dtype=np.uint8)
+
+
+def _eval_golden_io(
+    pkg_bytes: bytes,
+    hw_cfg: HardwareConfig,
+    seed: int = 42,
+) -> tuple[bytes, bytes, list[int], list[int], list[int], list[int]]:
+    """Evaluate 1 deterministic input/output set (single-IO or multi-IO via `GoldenTileEmulator`)."""
+    emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
+    rng = np.random.default_rng(seed)
+
+    if emu.io_bindings:
+        in_b = [b for b in emu.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+        out_b = [b for b in emu.io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
+        in_arrs = [_gen_deterministic_tensor(rng, int(b.byte_size), int(b.dtype)) for b in in_b]
+        in_map = {b.name: arr for b, arr in zip(in_b, in_arrs)}
+        out_map = emu.run_multi(in_map)
+        out_arrs = [out_map[b.name] for b in out_b]
+    else:
+        hdr = emu.header
+        in_arrs = [_gen_deterministic_tensor(rng, int(hdr.input_bytes), int(hdr.input_dtype))]
+        out_arrs = [emu.run(in_arrs[0])]
+
+    in_chunks: list[bytes] = []
+    in_offsets: list[int] = []
+    in_sizes: list[int] = []
+    cur_in = 0
+    for arr in in_arrs:
+        raw = np.ascontiguousarray(arr).view(np.uint8).tobytes()
+        in_offsets.append(cur_in)
+        in_sizes.append(len(raw))
+        in_chunks.append(raw)
+        cur_in += len(raw)
+
+    out_chunks: list[bytes] = []
+    out_offsets: list[int] = []
+    out_sizes: list[int] = []
+    cur_out = 0
+    for arr in out_arrs:
+        raw = np.ascontiguousarray(arr).view(np.uint8).tobytes()
+        out_offsets.append(cur_out)
+        out_sizes.append(len(raw))
+        out_chunks.append(raw)
+        cur_out += len(raw)
+
+    return b"".join(in_chunks), b"".join(out_chunks), in_offsets, in_sizes, out_offsets, out_sizes
+
+
 def _eval_single_io_golden(pkg_bytes: bytes, hw_cfg: HardwareConfig, seed: int = 42) -> tuple[bytes, bytes]:
     """Generate 1 deterministic test input and evaluate 0-ULP output via `GoldenTileEmulator`."""
-    emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
-    if emu.io_bindings:
+    golden_in, golden_out, _, in_sizes, _, out_sizes = _eval_golden_io(pkg_bytes, hw_cfg, seed=seed)
+    if len(in_sizes) != 1 or len(out_sizes) != 1:
         return b"", b""
-    hdr = emu.header
-    rng = np.random.default_rng(seed)
-    in_dt = np.uint8 if hdr.input_dtype == int(DType.UINT8) else np.int8
-    in_raw = rng.integers(0, 256, size=(hdr.input_bytes,), dtype=np.uint8)
-    out_arr = emu.run(in_raw.view(in_dt))
-    golden_in = in_raw.tobytes()
-    golden_out = np.ascontiguousarray(out_arr).view(np.uint8).tobytes()
     return golden_in, golden_out
 
 
@@ -230,12 +320,19 @@ def cmd_gen_default(csr_csv: Path, out_header: Path) -> int:
 
     compiled = compile_onnx_to_package(onnx_path=model, hw_config=hw_cfg)
     pkg_bytes = compiled.pkg_bytes
-    if len(pkg_bytes) >= 16 * 1024:
+    if len(pkg_bytes) >= 1024 * 1024:
         raise RuntimeError(
-            f"Built-in default package unexpectedly large ({len(pkg_bytes)} bytes >= 16 KiB)"
+            f"Built-in default package unexpectedly large ({len(pkg_bytes)} bytes >= 1 MiB)"
+        )
+    if len(pkg_bytes) >= 64 * 1024:
+        print(
+            f"[default_model_pkg] WARN: built-in default package is {len(pkg_bytes)} B "
+            f"for tile=({hw_cfg.tile_m},{hw_cfg.tile_n},{hw_cfg.tile_k})"
         )
 
-    golden_in, golden_out = _eval_single_io_golden(pkg_bytes, hw_cfg, seed=42)
+    golden_in, golden_out, in_offsets, in_sizes, out_offsets, out_sizes = _eval_golden_io(
+        pkg_bytes, hw_cfg, seed=42
+    )
 
     lines = [
         "/*",
@@ -255,6 +352,15 @@ def cmd_gen_default(csr_csv: Path, out_header: Path) -> int:
         f"#define DEMO_DEFAULT_PKG_BYTES        {len(pkg_bytes)}u",
         f"#define DEMO_DEFAULT_GOLDEN_IN_BYTES  {len(golden_in)}u",
         f"#define DEMO_DEFAULT_GOLDEN_OUT_BYTES {len(golden_out)}u",
+        f"#define DEMO_DEFAULT_NUM_INPUTS       {len(in_sizes)}u",
+        f"#define DEMO_DEFAULT_NUM_OUTPUTS      {len(out_sizes)}u",
+        "",
+        f"static const uint32_t g_demo_model_num_inputs  = {len(in_sizes)}u;",
+        f"static const uint32_t g_demo_model_num_outputs = {len(out_sizes)}u;",
+        _format_c_u32_array("g_demo_model_in_offsets", in_offsets),
+        _format_c_u32_array("g_demo_model_in_sizes", in_sizes),
+        _format_c_u32_array("g_demo_model_out_offsets", out_offsets),
+        _format_c_u32_array("g_demo_model_out_sizes", out_sizes),
         "",
         *_format_c_byte_array("g_default_model_pkg", pkg_bytes),
         "",
@@ -270,7 +376,8 @@ def cmd_gen_default(csr_csv: Path, out_header: Path) -> int:
     out_header.write_text("\n".join(lines), encoding="utf-8")
     print(
         f"[default_model_pkg] Generated {out_header} ({model_name}, "
-        f"pkg={len(pkg_bytes)} B, in={len(golden_in)} B, out={len(golden_out)} B)"
+        f"pkg={len(pkg_bytes)} B, in={len(golden_in)} B ({len(in_sizes)} IO), "
+        f"out={len(golden_out)} B ({len(out_sizes)} IO))"
     )
     return 0
 
@@ -294,6 +401,7 @@ def cmd_compile_onnx(
     if is_pkg:
         pkg_bytes = onnx_path.read_bytes()
         hdr, _, _, _ = parse_package(pkg_bytes)
+        _validate_precompiled_pkg(hdr, hw_cfg)
         if out_pkg is not None:
             out_pkg.parent.mkdir(parents=True, exist_ok=True)
             out_pkg.write_bytes(pkg_bytes)
@@ -307,7 +415,7 @@ def cmd_compile_onnx(
         pkg_bytes = compiled.pkg_bytes
         num_layers = compiled.header.num_layers
 
-    golden_in, golden_out = _eval_single_io_golden(pkg_bytes, hw_cfg, seed=42)
+    golden_in, golden_out, _, in_sizes, _, out_sizes = _eval_golden_io(pkg_bytes, hw_cfg, seed=42)
 
     pkg_offset = align_up(DEMO_ONNX_PAYLOAD_HDR_SIZE, LITENPU_ALIGN_BYTES)
     golden_in_offset = align_up(pkg_offset + len(pkg_bytes), LITENPU_ALIGN_BYTES)
@@ -340,8 +448,8 @@ def cmd_compile_onnx(
     out_payload.write_bytes(bytes(buf))
     print(
         f"[default_model_pkg] Packaged {onnx_path.name} -> {out_payload} "
-        f"(layers={num_layers}, pkg={len(pkg_bytes)} B, in={len(golden_in)} B, "
-        f"out={len(golden_out)} B, total={total_size} B)"
+        f"(layers={num_layers}, pkg={len(pkg_bytes)} B, in={len(golden_in)} B ({len(in_sizes)} IO), "
+        f"out={len(golden_out)} B ({len(out_sizes)} IO), total={total_size} B)"
     )
     return 0
 

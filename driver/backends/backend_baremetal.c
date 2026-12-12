@@ -352,6 +352,9 @@ static int bm_mem_alloc64(
         if (ctx->blocks[i].size < pad + req_size) {
             continue;
         }
+        if ((uint64_t)aligned_addr < ctx->dma_phys_offset) {
+            return LITENPU_ERR_BOUNDS;
+        }
         if (pad > 0u) {
             if (bm_insert_block(ctx, i, ctx->blocks[i].offset, pad, 0u) != LITENPU_OK) {
                 return LITENPU_ERR_POOL_EXHAUSTED;

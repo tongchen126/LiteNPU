@@ -34,6 +34,9 @@ from litenpu.bench.profiler import (
     parse_detailed_profile_log,
 )
 from litenpu.common import (
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
     DType,
     HWFeature,
@@ -41,11 +44,13 @@ from litenpu.common import (
     JobFlags,
     JobState,
     PackageHeader,
+    PackageIOBinding,
     SchedDebugLevel,
     load_hw_config_from_dir,
     unpack_job_table,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc, quantize_input_sequence
 from litenpu.deploy.bundle import create_deployment_bundle
 from litenpu.deploy.transport import (
     LXSLClient,
@@ -116,6 +121,42 @@ class _BenchCContext(ctypes.Structure):
     ]
 
 
+class _BenchCPackageIOBinding(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("direction",        ctypes.c_uint8),
+        ("dtype",            ctypes.c_uint8),
+        ("zp",               ctypes.c_int8),
+        ("ndim",             ctypes.c_uint8),
+        ("arena_offset",     ctypes.c_uint32),
+        ("byte_size",        ctypes.c_uint32),
+        ("row_stride_bytes", ctypes.c_uint32),
+        ("scale",            ctypes.c_float),
+        ("shape",            ctypes.c_uint32 * 4),
+        ("name",             ctypes.c_char * 24),
+        ("reserved",         ctypes.c_uint8 * 4),
+    ]
+
+
+def _np_dt_from_code(dt_code: int) -> np.dtype:
+    code = int(dt_code) & 0xFF
+    if code == int(DType.INT32):
+        return np.dtype(np.int32)
+    if code == int(DType.UINT8):
+        return np.dtype(np.uint8)
+    return np.dtype(np.int8)
+
+
+def _binding_name(b: _BenchCPackageIOBinding | PackageIOBinding, idx: int, total: int, default_prefix: str) -> str:
+    if isinstance(b, _BenchCPackageIOBinding):
+        raw_name = bytes(b.name).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    else:
+        raw_name = str(b.name)
+    if raw_name:
+        return raw_name
+    return f"{default_prefix}_{idx}" if total > 1 else default_prefix
+
+
 class _AlignedHostBuf:
     def __init__(self, nbytes: int, init_bytes: bytes | None = None):
         cap = max(64, nbytes) + LITENPU_ALIGN_BYTES
@@ -138,7 +179,7 @@ class BenchHostCSWRunner:
 
     def __init__(self, work_dir: Path):
         work_dir.mkdir(parents=True, exist_ok=True)
-        so_path = work_dir / "liblitenpu_bench_c_sw_v8.so"
+        so_path = work_dir / "liblitenpu_bench_c_sw_v9.so"
         if so_path not in self._SO_CACHE or not so_path.is_file():
             subprocess.run(
                 [
@@ -149,8 +190,8 @@ class BenchHostCSWRunner:
                 check=True,
             )
             lib = ctypes.CDLL(str(so_path))
-            lib.litenpu_hal_sw_set_caps.argtypes   = [ctypes.POINTER(_BenchCHwCaps)]
-            lib.litenpu_hal_sw_set_caps.restype    = None
+            lib.litenpu_hal_sw_set_caps.argtypes      = [ctypes.POINTER(_BenchCHwCaps)]
+            lib.litenpu_hal_sw_set_caps.restype       = None
             lib.litenpu_set_cmd_ring_enabled.argtypes = [ctypes.c_int]
             lib.litenpu_set_cmd_ring_enabled.restype  = None
             lib.litenpu_init.argtypes = [
@@ -159,6 +200,24 @@ class BenchHostCSWRunner:
             lib.litenpu_init.restype = ctypes.c_int
             lib.litenpu_run.argtypes = [ctypes.POINTER(_BenchCContext), ctypes.c_void_p, ctypes.c_void_p]
             lib.litenpu_run.restype  = ctypes.c_int
+            lib.litenpu_get_num_inputs.argtypes  = [ctypes.POINTER(_BenchCContext)]
+            lib.litenpu_get_num_inputs.restype   = ctypes.c_uint32
+            lib.litenpu_get_num_outputs.argtypes = [ctypes.POINTER(_BenchCContext)]
+            lib.litenpu_get_num_outputs.restype  = ctypes.c_uint32
+            lib.litenpu_get_input_binding.argtypes = [
+                ctypes.POINTER(_BenchCContext), ctypes.c_uint32, ctypes.POINTER(_BenchCPackageIOBinding),
+            ]
+            lib.litenpu_get_input_binding.restype = ctypes.c_int
+            lib.litenpu_get_output_binding.argtypes = [
+                ctypes.POINTER(_BenchCContext), ctypes.c_uint32, ctypes.POINTER(_BenchCPackageIOBinding),
+            ]
+            lib.litenpu_get_output_binding.restype = ctypes.c_int
+            lib.litenpu_run_multi.argtypes = [
+                ctypes.POINTER(_BenchCContext),
+                ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+            ]
+            lib.litenpu_run_multi.restype = ctypes.c_int
             lib.litenpu_get_last_stats.argtypes = [
                 ctypes.POINTER(_BenchCContext), ctypes.POINTER(_BenchCRunStats),
             ]
@@ -166,14 +225,13 @@ class BenchHostCSWRunner:
             self._SO_CACHE[so_path] = lib
         self.lib = self._SO_CACHE[so_path]
 
-    def run_batch(
+    def _init_ctx(
         self,
         pkg_bytes: bytes,
-        q_inputs: np.ndarray,
         hw_cfg: HardwareConfig,
         *,
         cmd_ring: bool = True,
-    ) -> tuple[np.ndarray, dict[str, Any]]:
+    ) -> tuple[_BenchCContext, _AlignedHostBuf, _AlignedHostBuf, PackageHeader]:
         caps = _BenchCHwCaps(
             abi_version        = hw_cfg.abi_version,
             simd_k             = hw_cfg.simd_k,
@@ -191,17 +249,147 @@ class BenchHostCSWRunner:
         self.lib.litenpu_set_cmd_ring_enabled(1 if cmd_ring else 0)
 
         hdr       = PackageHeader.unpack(pkg_bytes)
-        out_dt    = np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8
         pkg_buf   = _AlignedHostBuf(len(pkg_bytes), pkg_bytes)
         arena_buf = _AlignedHostBuf(max(64, hdr.arena_bytes))
-        out_buf   = _AlignedHostBuf(max(64, hdr.output_bytes))
         ctx       = _BenchCContext()
-
         rc = int(self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arena_buf.addr, arena_buf.size))
         if rc != 0:
             raise RuntimeError(f"c_sw litenpu_init failed with rc={rc}")
+        return ctx, pkg_buf, arena_buf, hdr
 
-        outs = []
+    def _run_multi_samples(
+        self,
+        ctx: _BenchCContext,
+        n_in: int,
+        n_out: int,
+        samples: list[dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...] | np.ndarray],
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        in_bindings: list[_BenchCPackageIOBinding] = []
+        for ii in range(n_in):
+            ib = _BenchCPackageIOBinding()
+            rc = int(self.lib.litenpu_get_input_binding(ctypes.byref(ctx), ii, ctypes.byref(ib)))
+            if rc != 0:
+                raise RuntimeError(f"c_sw litenpu_get_input_binding({ii}) failed with rc={rc}")
+            in_bindings.append(ib)
+
+        out_bindings: list[_BenchCPackageIOBinding] = []
+        for oi in range(n_out):
+            ob = _BenchCPackageIOBinding()
+            rc = int(self.lib.litenpu_get_output_binding(ctypes.byref(ctx), oi, ctypes.byref(ob)))
+            if rc != 0:
+                raise RuntimeError(f"c_sw litenpu_get_output_binding({oi}) failed with rc={rc}")
+            out_bindings.append(ob)
+
+        in_names  = [_binding_name(ib, ii, n_in, "input") for ii, ib in enumerate(in_bindings)]
+        out_names = [_binding_name(ob, oi, n_out, "output") for oi, ob in enumerate(out_bindings)]
+        out_dts   = [_np_dt_from_code(ob.dtype) for ob in out_bindings]
+        out_bufs  = [_AlignedHostBuf(max(64, int(ob.byte_size))) for ob in out_bindings]
+        out_ptrs  = (ctypes.c_void_p * n_out)(*[b.addr for b in out_bufs]) if n_out > 0 else None
+
+        outs_by_name: dict[str, list[np.ndarray]] = {k: [] for k in out_names}
+        tot_e2e = tot_hw = tot_st = tot_tiles = 0
+        t0 = time.perf_counter()
+
+        for s_idx, sample in enumerate(samples):
+            if isinstance(sample, dict):
+                if n_in == 1 and in_names[0] not in sample and len(sample) == 1:
+                    s_arrs = [next(iter(sample.values()))]
+                else:
+                    s_arrs = [sample[k] for k in in_names]
+            elif isinstance(sample, (list, tuple)):
+                if len(sample) != n_in:
+                    raise ValueError(f"Sample {s_idx} expected {n_in} inputs, got {len(sample)}.")
+                s_arrs = list(sample)
+            elif n_in == 1:
+                s_arrs = [sample]
+            else:
+                raise ValueError(f"Multi-input model ({n_in} inputs) requires dict/list per sample.")
+
+            in_bufs = []
+            for ii, arr in enumerate(s_arrs):
+                raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1).tobytes()
+                exp_b = int(in_bindings[ii].byte_size)
+                if len(raw) != exp_b:
+                    raise ValueError(f"Sample {s_idx} input '{in_names[ii]}' bytes {len(raw)} != {exp_b}.")
+                in_bufs.append(_AlignedHostBuf(len(raw), raw))
+            in_ptrs = (ctypes.c_void_p * n_in)(*[b.addr for b in in_bufs]) if n_in > 0 else None
+
+            rc = int(self.lib.litenpu_run_multi(ctypes.byref(ctx), n_in, in_ptrs, n_out, out_ptrs))
+            if rc != 0:
+                raise RuntimeError(f"c_sw litenpu_run_multi failed on sample {s_idx} with rc={rc}")
+            st = _BenchCRunStats()
+            self.lib.litenpu_get_last_stats(ctypes.byref(ctx), ctypes.byref(st))
+            tot_e2e   += int(st.total_cycles)
+            tot_hw    += int(st.hw_cycles)
+            tot_st    += int(st.hw_stall_cycles)
+            tot_tiles += int(st.tile_dispatches)
+            for ob, obuf, oname, odt in zip(out_bindings, out_bufs, out_names, out_dts):
+                outs_by_name[oname].append(
+                    np.frombuffer(obuf.to_bytes(int(ob.byte_size)), dtype=odt).copy()
+                )
+
+        host_sec = time.perf_counter() - t0
+        n = max(1, len(samples))
+        return {k: np.stack(v, axis=0) for k, v in outs_by_name.items()}, {
+            "e2e_cycles":      tot_e2e / n,
+            "hw_cycles":       tot_hw / n,
+            "hw_stall_cycles": tot_st / n,
+            "tile_dispatches": int(round(tot_tiles / n)),
+            "host_wall_ms":    round(1e3 * host_sec / n, 4),
+        }
+
+    def run_multi(
+        self,
+        pkg_bytes: bytes,
+        q_inputs: dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...] | np.ndarray,
+        hw_cfg: HardwareConfig,
+        *,
+        cmd_ring: bool = True,
+    ) -> dict[str, np.ndarray]:
+        """Execute a single multi-input / multi-output sample via `litenpu_run_multi`."""
+        ctx, _pkg_buf, _arena_buf, _hdr = self._init_ctx(pkg_bytes, hw_cfg, cmd_ring=cmd_ring)
+        n_in  = int(self.lib.litenpu_get_num_inputs(ctypes.byref(ctx)))
+        n_out = int(self.lib.litenpu_get_num_outputs(ctypes.byref(ctx)))
+        outs_dict, _ = self._run_multi_samples(ctx, n_in, n_out, [q_inputs])
+        return {k: v[0] for k, v in outs_dict.items()}
+
+    def run_batch(
+        self,
+        pkg_bytes: bytes,
+        q_inputs: np.ndarray | dict[str, np.ndarray] | list[Any] | tuple[Any, ...],
+        hw_cfg: HardwareConfig,
+        *,
+        cmd_ring: bool = True,
+    ) -> tuple[np.ndarray | dict[str, np.ndarray], dict[str, Any]]:
+        ctx, _pkg_buf, _arena_buf, hdr = self._init_ctx(pkg_bytes, hw_cfg, cmd_ring=cmd_ring)
+        n_in  = int(self.lib.litenpu_get_num_inputs(ctypes.byref(ctx)))
+        n_out = int(self.lib.litenpu_get_num_outputs(ctypes.byref(ctx)))
+
+        if n_in != 1 or n_out != 1:
+            if isinstance(q_inputs, np.ndarray):
+                samples = [q_inputs[i] for i in range(q_inputs.shape[0])]
+            elif isinstance(q_inputs, dict):
+                n_s = int(next(iter(q_inputs.values())).shape[0])
+                samples = [{k: v[i] for k, v in q_inputs.items()} for i in range(n_s)]
+            elif isinstance(q_inputs, (list, tuple)):
+                if not q_inputs:
+                    samples = []
+                elif isinstance(q_inputs[0], (dict, list, tuple)) or (
+                    n_in == 1 and isinstance(q_inputs[0], np.ndarray)
+                ):
+                    samples = list(q_inputs)
+                elif len(q_inputs) == n_in and all(isinstance(x, np.ndarray) for x in q_inputs):
+                    n_s = int(q_inputs[0].shape[0])
+                    samples = [[x[i] for x in q_inputs] for i in range(n_s)]
+                else:
+                    samples = list(q_inputs)
+            else:
+                raise TypeError(f"Unsupported q_inputs type {type(q_inputs).__name__} for multi-IO batch.")
+            return self._run_multi_samples(ctx, n_in, n_out, samples)
+
+        out_dt  = _np_dt_from_code(hdr.output_dtype)
+        out_buf = _AlignedHostBuf(max(64, hdr.output_bytes))
+        outs    = []
         tot_e2e = tot_hw = tot_st = tot_tiles = 0
         t0 = time.perf_counter()
         for i in range(q_inputs.shape[0]):
@@ -265,9 +453,31 @@ def _format_throughput(artifact: RealModelArtifact, e2e_ms: float) -> str:
         return "-"
     inf_per_s = 1000.0 / e2e_ms
     if artifact.task_type == "sequence_cls":
-        seq_len = int(artifact.inputs_fp32.shape[1])
+        seq_in = next(iter(artifact.inputs_fp32.values())) if isinstance(artifact.inputs_fp32, dict) else artifact.inputs_fp32
+        seq_len = int(seq_in.shape[1])
         return f"{seq_len * inf_per_s:.1f} tok/s ({inf_per_s:.1f} seq/s)"
     return f"{inf_per_s:.1f} img/s"
+
+
+def _count_ulp_mismatches(
+    got_q: np.ndarray | dict[str, np.ndarray],
+    ref_q: np.ndarray | dict[str, np.ndarray],
+) -> tuple[int, int]:
+    if isinstance(ref_q, dict):
+        if not isinstance(got_q, dict) or set(got_q.keys()) != set(ref_q.keys()):
+            raise ValueError(
+                f"Multi-output key mismatch: got={sorted(got_q.keys()) if isinstance(got_q, dict) else type(got_q).__name__} "
+                f"vs ref={sorted(ref_q.keys())}."
+            )
+        mismatches = 0
+        checked    = 0
+        for k, ref_arr in ref_q.items():
+            got_arr = np.asarray(got_q[k])
+            mismatches += int(np.count_nonzero(got_arr != ref_arr))
+            checked    += int(ref_arr.size)
+        return mismatches, checked
+    got_arr = np.asarray(got_q)
+    return int(np.count_nonzero(got_arr != ref_q)), int(ref_q.size)
 
 
 def _build_backend_entry(
@@ -277,8 +487,8 @@ def _build_backend_entry(
     artifact: RealModelArtifact,
     hw_cfg: HardwareConfig,
     ops_info: dict[str, Any],
-    got_q: np.ndarray,
-    ref_q: np.ndarray,
+    got_q: np.ndarray | dict[str, np.ndarray],
+    ref_q: np.ndarray | dict[str, np.ndarray],
     e2e_cycles: float,
     hw_cycles: float,
     hw_stall_cycles: float,
@@ -287,9 +497,8 @@ def _build_backend_entry(
     sys_clk_freq: int,
     npu_clk_freq: int | None = None,
 ) -> dict[str, Any]:
-    eff_npu    = int(npu_clk_freq if npu_clk_freq is not None else sys_clk_freq)
-    mismatches = int(np.count_nonzero(got_q != ref_q))
-    checked    = int(ref_q.size)
+    eff_npu             = int(npu_clk_freq if npu_clk_freq is not None else sys_clk_freq)
+    mismatches, checked = _count_ulp_mismatches(got_q, ref_q)
     shares     = decompose_job_cycle_shares(
         e2e_cycles      = e2e_cycles,
         hw_cycles       = hw_cycles,
@@ -387,33 +596,86 @@ def run_benchmark_suite(
         compiled = comp_res["compiled"]
         ops_info = comp_res["ops_info"]
 
-        n_eval   = min(int(num_samples), int(art.inputs_fp32.shape[0]))
-        q_inputs = art.quantize_inputs(compiled.lowered.input_scale, compiled.lowered.input_zp, num_samples=n_eval)
+        if isinstance(art.inputs_fp32, dict):
+            n_eval = min(int(num_samples), int(next(iter(art.inputs_fp32.values())).shape[0]))
+        else:
+            n_eval = min(int(num_samples), int(art.inputs_fp32.shape[0]))
 
-        emu      = GoldenTileEmulator(compiled.pkg_bytes, hw_config=hw_cfg)
-        out_dt   = np.uint8 if compiled.header.output_dtype == int(DType.UINT8) else np.int8
-        emu_outs = np.stack(
-            [emu.run(q_inputs[i]).astype(out_dt, copy=False).reshape(-1) for i in range(n_eval)],
-            axis=0,
+        emu = GoldenTileEmulator(compiled.pkg_bytes, hw_config=hw_cfg)
+        in_bs = [b for b in emu.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+        out_bs = [b for b in emu.io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
+        is_multi_io = bool(emu.io_bindings) and (len(in_bs) != 1 or len(out_bs) != 1)
+
+        if isinstance(art.inputs_fp32, dict):
+            q_inputs: np.ndarray | dict[str, np.ndarray] = {}
+            for ib in in_bs:
+                x_raw = art.inputs_fp32[ib.name][:n_eval]
+                ib_dt = DType(int(ib.dtype))
+                if ib_dt == DType.INT32:
+                    q_inputs[ib.name] = np.rint(x_raw).astype(np.int32)
+                elif art.is_sequence_input:
+                    q_inputs[ib.name] = np.stack(
+                        [quantize_input_sequence(x_raw[i : i + 1], float(ib.scale), int(ib.zp), ib_dt).reshape(-1)
+                         for i in range(n_eval)],
+                        axis=0,
+                    )
+                else:
+                    q_inputs[ib.name] = np.stack(
+                        [quantize_input_nchw_to_nhwc(x_raw[i : i + 1], float(ib.scale), int(ib.zp), ib_dt).reshape(-1)
+                         for i in range(n_eval)],
+                        axis=0,
+                    )
+        else:
+            q_inputs = art.quantize_inputs(compiled.lowered.input_scale, compiled.lowered.input_zp, num_samples=n_eval)
+
+        if not is_multi_io:
+            out_dt   = _np_dt_from_code(compiled.header.output_dtype)
+            emu_outs: np.ndarray | dict[str, np.ndarray] = np.stack(
+                [emu.run(q_inputs[i]).astype(out_dt, copy=False).reshape(-1) for i in range(n_eval)],
+                axis=0,
+            )
+            primary_emu = emu_outs
+        else:
+            out_names = [_binding_name(ob, oi, len(out_bs), "output") for oi, ob in enumerate(out_bs)]
+            out_dts   = [_np_dt_from_code(ob.dtype) for ob in out_bs]
+            per_head: dict[str, list[np.ndarray]] = {k: [] for k in out_names}
+            for i in range(n_eval):
+                sample_in = (
+                    {k: v[i] for k, v in q_inputs.items()}
+                    if isinstance(q_inputs, dict)
+                    else [q_inputs[i]]
+                )
+                res_map = emu.run_multi(sample_in)
+                for oname, odt in zip(out_names, out_dts):
+                    per_head[oname].append(np.asarray(res_map[oname]).astype(odt, copy=False).reshape(-1))
+            emu_outs    = {k: np.stack(v, axis=0) for k, v in per_head.items()}
+            primary_emu = emu_outs[out_names[0]]
+
+        out_sc   = float(compiled.lowered.output_scale)
+        out_zp   = int(compiled.lowered.output_zp)
+        deq_outs = (primary_emu.astype(np.float32) - float(out_zp)) * out_sc
+        fp_ref   = (
+            next(iter(art.fp32_ref_outputs.values()))[:n_eval]
+            if isinstance(art.fp32_ref_outputs, dict)
+            else art.fp32_ref_outputs[:n_eval]
         )
-        out_sc = float(compiled.lowered.output_scale)
-        out_zp = int(compiled.lowered.output_zp)
-        deq_outs = (emu_outs.astype(np.float32) - float(out_zp)) * out_sc
         acc_info = compute_accuracy_metrics(
             task_type       = art.task_type,
-            fp32_outputs    = art.fp32_ref_outputs[:n_eval],
+            fp32_outputs    = fp_ref,
             dequant_outputs = deq_outs,
             labels          = art.labels[:n_eval],
         )
 
         prepared.append({
-            "artifact": art,
-            "compiled": compiled,
-            "ops_info": ops_info,
-            "n_eval":   n_eval,
-            "q_inputs": q_inputs,
-            "emu_outs": emu_outs,
-            "acc_info": acc_info,
+            "artifact":     art,
+            "compiled":     compiled,
+            "ops_info":     ops_info,
+            "n_eval":       n_eval,
+            "q_inputs":     q_inputs,
+            "emu_outs":     emu_outs,
+            "acc_info":     acc_info,
+            "is_multi_io":  is_multi_io,
+            "out_bindings": out_bs,
         })
 
     # Optional On-Board FPGA execution across all prepared models in one unified deployment bundle:
@@ -437,15 +699,24 @@ def run_benchmark_suite(
         for item in prepared:
             mid = item["artifact"].model_id
             for m_tag, jfl in modes:
+                eff_flags = (jfl | int(JobFlags.MULTI_IO)) if item["is_multi_io"] else jfl
                 for s in range(item["n_eval"]):
+                    if item["is_multi_io"]:
+                        sample_in = (
+                            {k: v[s] for k, v in item["q_inputs"].items()}
+                            if isinstance(item["q_inputs"], dict)
+                            else item["q_inputs"][s]
+                        )
+                    else:
+                        sample_in = item["q_inputs"][s].tobytes()
                     jobs_spec.append({
                         "job_id":      jid,
                         "run_name":    f"{mid}__{m_tag}",
                         "model":       mid,
-                        "input":       item["q_inputs"][s].tobytes(),
+                        "input":       sample_in,
                         "max_k_chunk": 0,
                         "priority":    0,
-                        "flags":       jfl,
+                        "flags":       eff_flags,
                     })
                     jid += 1
 
@@ -491,15 +762,29 @@ def run_benchmark_suite(
             for rname, jlist in by_run.items():
                 mid_part, mode_part = rname.split("__", 1)
                 item = next(p for p in prepared if p["artifact"].model_id == mid_part)
-                out_dt = np.uint8 if item["compiled"].header.output_dtype == int(DType.UINT8) else np.int8
-                got_list = []
+                is_multi_item = bool(item["is_multi_io"])
+                out_bs_item   = item["out_bindings"]
+                out_names_item = [
+                    _binding_name(ob, oi, len(out_bs_item), "output")
+                    for oi, ob in enumerate(out_bs_item)
+                ]
+                out_dts_item = [_np_dt_from_code(ob.dtype) for ob in out_bs_item]
+                out_dt       = _np_dt_from_code(item["compiled"].header.output_dtype)
+
+                got_list: list[np.ndarray]            = []
+                got_by_head: dict[str, list[np.ndarray]] = {k: [] for k in out_names_item}
                 e2es, hws, sts, mmios, tiles = [], [], [], [], []
                 for jb in jlist:
                     sl = slots[jb["slot_idx"]]
                     if sl.state != int(JobState.DONE) or sl.result_rc != 0:
                         raise RuntimeError(f"FPGA job {jb['job_id']} ({rname}) failed: state={sl.state} rc={sl.result_rc}")
-                    raw_out = client.read_mem(jb["output_addr"], jb["output_bytes"])
-                    got_list.append(np.frombuffer(raw_out, dtype=out_dt).copy())
+                    if is_multi_item:
+                        for oa, osz, oname, odt in zip(jb["output_addrs"], jb["output_sizes"], out_names_item, out_dts_item):
+                            raw_o = client.read_mem(oa, osz)
+                            got_by_head[oname].append(np.frombuffer(raw_o, dtype=odt).copy())
+                    else:
+                        raw_out = client.read_mem(jb["output_addr"], jb["output_bytes"])
+                        got_list.append(np.frombuffer(raw_out, dtype=out_dt).copy())
                     e2es.append(int(sl.cpu_cycles))
                     hws.append(int(sl.hw_cycles))
                     sts.append(int(sl.hw_stall_cycles))
@@ -511,8 +796,13 @@ def run_benchmark_suite(
 
                 # Exclude cold job 0 `MODEL_INIT` if multiple samples ran:
                 sl_slice = slice(1, None) if len(e2es) > 1 else slice(None)
+                got_q_val: np.ndarray | dict[str, np.ndarray] = (
+                    {k: np.stack(v, axis=0) for k, v in got_by_head.items()}
+                    if is_multi_item
+                    else np.stack(got_list, axis=0)
+                )
                 fpga_results_by_key[(mid_part, mode_part)] = {
-                    "got_q":           np.stack(got_list, axis=0),
+                    "got_q":           got_q_val,
                     "e2e_cycles":      float(np.mean(e2es[sl_slice])),
                     "hw_cycles":       float(np.mean(hws[sl_slice])),
                     "hw_stall_cycles": float(np.mean(sts[sl_slice])),

@@ -18,9 +18,40 @@
 
 /* Alignment, DType & Clamping Helpers ---------------------------------------------------------- */
 
+static inline uint64_t rt_align_up_u64(uint64_t val, uint64_t align)
+{
+    if (align <= 1u) {
+        return val;
+    }
+    uint64_t rem = val % align;
+    if (rem == 0u) {
+        return val;
+    }
+    uint64_t pad = align - rem;
+    return (val > (UINT64_MAX - pad)) ? UINT64_MAX : (val + pad);
+}
+
+static inline bool rt_add_u64(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a > (UINT64_MAX - b)) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+static inline bool rt_mul_u64(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (a != 0u && b > (UINT64_MAX / a)) {
+        return false;
+    }
+    *out = a * b;
+    return true;
+}
+
 static inline size_t rt_align_up_size(size_t val, size_t align)
 {
-    return ((val + align - 1u) / align) * align;
+    return (size_t)rt_align_up_u64((uint64_t)val, (uint64_t)align);
 }
 
 static inline uint32_t rt_align_up_u32(uint32_t val, uint32_t align)
@@ -124,18 +155,18 @@ static inline int rt_layer_transpose_dims(
             return LITENPU_ERR_BOUNDS;
         }
         uint32_t aux_b   = (uint32_t)rt_aux_u16(layer);
-        uint32_t in_tot  = (uint32_t)layer->in_h  * (uint32_t)layer->in_w;
-        uint32_t out_tot = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
+        uint64_t in_tot  = (uint64_t)layer->in_h  * (uint64_t)layer->in_w;
+        uint64_t out_tot = (uint64_t)layer->out_h * (uint64_t)layer->out_w;
         uint32_t batch   = 1u;
         if (aux_b > 1u) {
             batch = aux_b;
-        } else if (in_tot >= m_rows && out_tot >= n_cols &&
-                   (in_tot % m_rows) == 0u && (out_tot % n_cols) == 0u &&
-                   (in_tot / m_rows) == (out_tot / n_cols)) {
-            batch = in_tot / m_rows;
+        } else if (in_tot >= (uint64_t)m_rows && out_tot >= (uint64_t)n_cols &&
+                   (in_tot % (uint64_t)m_rows) == 0u && (out_tot % (uint64_t)n_cols) == 0u &&
+                   (in_tot / (uint64_t)m_rows) == (out_tot / (uint64_t)n_cols)) {
+            batch = (uint32_t)(in_tot / (uint64_t)m_rows);
         }
-        if ((in_tot != m_rows && in_tot != (batch * m_rows)) ||
-            (out_tot != n_cols && out_tot != (batch * n_cols))) {
+        if ((in_tot != (uint64_t)m_rows && in_tot != ((uint64_t)batch * (uint64_t)m_rows)) ||
+            (out_tot != (uint64_t)n_cols && out_tot != ((uint64_t)batch * (uint64_t)n_cols))) {
             return LITENPU_ERR_BOUNDS;
         }
         *batch_out          = batch;
@@ -170,57 +201,75 @@ static inline int rt_layer_transpose_dims(
     return LITENPU_ERR_UNSUPPORTED_OP;
 }
 
-static inline uint32_t rt_layer_norm_total_rows(const litenpu_layer_desc_t *layer)
+static inline uint64_t rt_layer_norm_total_rows64(const litenpu_layer_desc_t *layer)
 {
-    uint32_t base_m    = (uint32_t)layer->out_h * (uint32_t)layer->out_w;
+    uint64_t base_m    = (uint64_t)layer->out_h * (uint64_t)layer->out_w;
     bool     is_causal = (layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX) &&
                          ((layer->reserved0 & LITENPU_SOFTMAX_R0_CAUSAL_MASK) != 0u);
-    uint32_t batch     = (!is_causal && rt_aux_u16(layer) > 1u && layer->m_padded != base_m)
-        ? (uint32_t)rt_aux_u16(layer)
+    uint64_t batch     = (!is_causal && rt_aux_u16(layer) > 1u && (uint64_t)layer->m_padded != base_m)
+        ? (uint64_t)rt_aux_u16(layer)
         : 1u;
     return base_m * batch;
 }
 
-static inline uint32_t rt_layer_total_in_rows(const litenpu_layer_desc_t *layer)
+static inline uint32_t rt_layer_norm_total_rows(const litenpu_layer_desc_t *layer)
+{
+    uint64_t r = rt_layer_norm_total_rows64(layer);
+    return (r > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)r;
+}
+
+static inline uint64_t rt_layer_total_in_rows64(const litenpu_layer_desc_t *layer)
 {
     if (layer->op_type == (uint8_t)LITENPU_OP_BATCHED_MATMUL) {
         uint32_t b = 1u, m = 0u;
         rt_layer_bmm_dims(layer, &b, &m);
-        return b * m;
+        return (uint64_t)b * (uint64_t)m;
     }
     if (layer->op_type == (uint8_t)LITENPU_OP_TRANSPOSE_2D) {
         uint32_t b = 1u, ir = 0u, orows = 0u;
         if (rt_layer_transpose_dims(layer, &b, &ir, &orows) == LITENPU_OK) {
-            return b * ir;
+            return (uint64_t)b * (uint64_t)ir;
         }
     }
     if (layer->op_type == (uint8_t)LITENPU_OP_LAYERNORM ||
         layer->op_type == (uint8_t)LITENPU_OP_RMSNORM ||
         layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX) {
-        return rt_layer_norm_total_rows(layer);
+        return rt_layer_norm_total_rows64(layer);
     }
-    return (uint32_t)layer->in_h * (uint32_t)layer->in_w;
+    return (uint64_t)layer->in_h * (uint64_t)layer->in_w;
+}
+
+static inline uint32_t rt_layer_total_in_rows(const litenpu_layer_desc_t *layer)
+{
+    uint64_t r = rt_layer_total_in_rows64(layer);
+    return (r > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)r;
+}
+
+static inline uint64_t rt_layer_total_out_rows64(const litenpu_layer_desc_t *layer)
+{
+    if (layer->op_type == (uint8_t)LITENPU_OP_BATCHED_MATMUL) {
+        uint32_t b = 1u, m = 0u;
+        rt_layer_bmm_dims(layer, &b, &m);
+        return (uint64_t)b * (uint64_t)m;
+    }
+    if (layer->op_type == (uint8_t)LITENPU_OP_TRANSPOSE_2D) {
+        uint32_t b = 1u, ir = 0u, orows = 0u;
+        if (rt_layer_transpose_dims(layer, &b, &ir, &orows) == LITENPU_OK) {
+            return (uint64_t)b * (uint64_t)orows;
+        }
+    }
+    if (layer->op_type == (uint8_t)LITENPU_OP_LAYERNORM ||
+        layer->op_type == (uint8_t)LITENPU_OP_RMSNORM ||
+        layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX) {
+        return rt_layer_norm_total_rows64(layer);
+    }
+    return (uint64_t)layer->out_h * (uint64_t)layer->out_w;
 }
 
 static inline uint32_t rt_layer_total_out_rows(const litenpu_layer_desc_t *layer)
 {
-    if (layer->op_type == (uint8_t)LITENPU_OP_BATCHED_MATMUL) {
-        uint32_t b = 1u, m = 0u;
-        rt_layer_bmm_dims(layer, &b, &m);
-        return b * m;
-    }
-    if (layer->op_type == (uint8_t)LITENPU_OP_TRANSPOSE_2D) {
-        uint32_t b = 1u, ir = 0u, orows = 0u;
-        if (rt_layer_transpose_dims(layer, &b, &ir, &orows) == LITENPU_OK) {
-            return b * orows;
-        }
-    }
-    if (layer->op_type == (uint8_t)LITENPU_OP_LAYERNORM ||
-        layer->op_type == (uint8_t)LITENPU_OP_RMSNORM ||
-        layer->op_type == (uint8_t)LITENPU_OP_SOFTMAX) {
-        return rt_layer_norm_total_rows(layer);
-    }
-    return (uint32_t)layer->out_h * (uint32_t)layer->out_w;
+    uint64_t r = rt_layer_total_out_rows64(layer);
+    return (r > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)r;
 }
 
 static inline uint32_t rt_anti_conflict_stride(uint32_t row_bytes)
@@ -313,30 +362,31 @@ static inline uint32_t rt_u32_log2_pow2(uint32_t v)
     return sh;
 }
 
-static inline size_t rt_gemm_ntile_weight_bytes(
+static inline uint64_t rt_gemm_ntile_weight_bytes(
     const litenpu_context_t    *ctx,
     const litenpu_layer_desc_t *layer,
     uint32_t                    k_span)
 {
-    uint32_t tn        = (ctx->hw_caps.tile_n > 0u)    ? (uint32_t)ctx->hw_caps.tile_n    : 16u;
-    uint32_t tk        = (ctx->hw_caps.tile_k > 0u)    ? (uint32_t)ctx->hw_caps.tile_k    : 16u;
-    uint32_t dma_bytes = (ctx->hw_caps.dma_bytes > 0u) ? (uint32_t)ctx->hw_caps.dma_bytes : 16u;
+    uint64_t tn        = (ctx->hw_caps.tile_n > 0u)    ? (uint64_t)ctx->hw_caps.tile_n    : 16u;
+    uint64_t tk        = (ctx->hw_caps.tile_k > 0u)    ? (uint64_t)ctx->hw_caps.tile_k    : 16u;
+    uint64_t dma_bytes = (ctx->hw_caps.dma_bytes > 0u) ? (uint64_t)ctx->hw_caps.dma_bytes : 16u;
     if (k_span == 0u) {
         return 0u;
     }
     bool w_is_4b = (layer->w_dtype == (uint8_t)LITENPU_DTYPE_INT4 ||
                     layer->w_dtype == (uint8_t)LITENPU_DTYPE_UINT4);
     if (!w_is_4b) {
-        return (size_t)k_span * (size_t)tn;
+        return (uint64_t)k_span * tn;
     }
-    size_t num_kt  = (size_t)(k_span / tk);
-    size_t ktile_b = (size_t)((tn * tk) / 2u);
+    uint64_t num_kt  = (uint64_t)k_span / tk;
+    uint64_t ktile_b = (tn * tk) / 2u;
     if ((layer->flags & LITENPU_LAYER_FLAG_GROUP_QUANT) == 0u) {
         return num_kt * ktile_b;
     }
-    uint32_t group_size = 1u << layer->reserved1;
-    size_t   num_grps   = (size_t)((k_span + group_size - 1u) / group_size);
-    size_t   hdr_b      = (size_t)rt_align_up_u32(2u * tn, dma_bytes);
+    uint32_t grp_shift  = (uint32_t)(layer->reserved1 & 0x0Fu);
+    uint64_t group_size = (grp_shift < 31u) ? ((uint64_t)1u << grp_shift) : ((uint64_t)1u << 30u);
+    uint64_t num_grps   = ((uint64_t)k_span + group_size - 1u) / group_size;
+    uint64_t hdr_b      = rt_align_up_u64(2u * tn, dma_bytes);
     return (num_grps * hdr_b) + (num_kt * ktile_b);
 }
 

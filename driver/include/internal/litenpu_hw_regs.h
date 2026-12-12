@@ -32,8 +32,15 @@ extern "C" {
 #ifndef LITENPU_PKG_MAGIC
 #define LITENPU_PKG_MAGIC               0x4E4E584Cu /* Little-endian "LXNN" */
 #endif
+/* Hardware ABI (`CAPS0[31:24]`) is decoupled from the model package ABI. */
+#ifndef LITENPU_HW_ABI_VERSION
+#define LITENPU_HW_ABI_VERSION          3u          /* HW ABI v3 (64-bit BASE_REG + AddrSpaceID + REUSE_LUT) */
+#endif
 #ifndef LITENPU_ABI_VERSION
-#define LITENPU_ABI_VERSION             3u          /* v4 ABI v3 (64-bit BASE_REG + AddrSpaceID + REUSE_LUT) */
+#define LITENPU_ABI_VERSION             LITENPU_HW_ABI_VERSION /* Alias: CSR / hw-caps checks only */
+#endif
+#ifndef LITENPU_PKG_ABI_VERSION
+#define LITENPU_PKG_ABI_VERSION         4u          /* `litenpu_pkg_header_t.abi_version` (package layout v4) */
 #endif
 #ifndef LITENPU_ALIGN_BYTES
 #define LITENPU_ALIGN_BYTES             64u         /* 64-byte cache-line & burst DMA alignment */
@@ -186,7 +193,7 @@ extern "C" {
 #define LITENPU_REG_CMDQ_ERR_IDX            0xD8u
 
 #define LITENPU_REG_BANK_BYTES              0xDCu
-#define LITENPU_CORE_CSR_STRIDE_DEFAULT     0x200u
+#define LITENPU_CORE_CSR_STRIDE_DEFAULT     0x800u
 
 /* CSR Bitfields, Shifts & Masks ---------------------------------------------------------------- */
 
@@ -525,7 +532,7 @@ typedef struct {
     int8_t   tile_m;
     int8_t   tile_n;
     int8_t   tile_k;
-    int8_t   reserved_u8;
+    uint8_t  reserved_u8;   /* num_io_bindings (offset 39) */
     uint8_t  input_dtype;
     uint8_t  output_dtype;
     int8_t   input_zp;
@@ -597,6 +604,80 @@ LITENPU_STATIC_ASSERT(sizeof(litenpu_layer_desc_t)     == 64u, layer_desc_must_b
 LITENPU_STATIC_ASSERT(sizeof(litenpu_pkg_io_binding_t) == 64u, pkg_io_binding_must_be_64_bytes);
 
 #endif /* !LITENPU_PKG_ABI_STRUCTS_DEFINED */
+
+/*
+ * `litenpu_pkg_header_t.flags` layout (package ABI v4): [7:0]=required_features, [15:8]=simd_k
+ * (0 = unspecified / wildcard, 1..127), [31:16]=required_onchip_kb.
+ */
+#ifndef LITENPU_PKG_FLAGS_FEATURES_MASK
+#define LITENPU_PKG_FLAGS_FEATURES_MASK   0xFFu
+#define LITENPU_PKG_FLAGS_SIMD_K_SHIFT    8u
+#define LITENPU_PKG_FLAGS_SIMD_K_MASK     0xFFu
+#define LITENPU_PKG_FLAGS_ONCHIP_KB_SHIFT 16u
+#define LITENPU_PKG_FLAGS_ONCHIP_KB_MASK  0xFFFFu
+#define LITENPU_PKG_REQUIRED_FEATURES(flags) ((uint32_t)(flags) & LITENPU_PKG_FLAGS_FEATURES_MASK)
+#define LITENPU_PKG_SIMD_K(flags)            (((uint32_t)(flags) >> LITENPU_PKG_FLAGS_SIMD_K_SHIFT) & LITENPU_PKG_FLAGS_SIMD_K_MASK)
+#define LITENPU_PKG_REQUIRED_ONCHIP_KB(flags) (((uint32_t)(flags) >> LITENPU_PKG_FLAGS_ONCHIP_KB_SHIFT) & LITENPU_PKG_FLAGS_ONCHIP_KB_MASK)
+#define LITENPU_PKG_MAX_IO_BINDINGS       127u
+#endif
+
+/* Result codes of `litenpu_pkg_layout64()` (callers map them to `LITENPU_ERR_*`). */
+#define LITENPU_PKG_LAYOUT_OK        0
+#define LITENPU_PKG_LAYOUT_BOUNDS   (-1) /* weights/epilogue blob overlaps the layer table */
+#define LITENPU_PKG_LAYOUT_TRUNCATED (-2) /* io_cnt > 127 or total size exceeds 32 bits */
+
+/*
+ * Canonical package layout rule (shared with `litenpu.common.package_expected_bytes`, the packer, the golden
+ * emulator and the bare-metal runtime); all arithmetic is 64-bit:
+ *   base_end    = max(64 + num_layers*64, weights_offset + weights_bytes, epilogue_offset + epilogue_bytes)
+ *   trailer_off = align_up(base_end, 64)
+ *   io_cnt      = (uint8_t)reserved_u8   (<= 127)
+ *   total_bytes = trailer_off + io_cnt*64            (payload CRC32 covers [64, total_bytes))
+ */
+static inline int litenpu_pkg_layout64(
+    const litenpu_pkg_header_t *hdr,
+    uint64_t                   *trailer_off_out,
+    uint32_t                   *io_cnt_out,
+    uint64_t                   *total_bytes_out)
+{
+    uint64_t layers_end = 64ULL + ((uint64_t)hdr->num_layers * 64ULL);
+    uint64_t w_end      = (uint64_t)hdr->weights_offset  + (uint64_t)hdr->weights_bytes;
+    uint64_t epi_end    = (uint64_t)hdr->epilogue_offset + (uint64_t)hdr->epilogue_bytes;
+    uint64_t base_end   = layers_end;
+    uint64_t trailer_off;
+    uint32_t io_cnt;
+    uint64_t total;
+
+    if ((hdr->weights_bytes  != 0u && (uint64_t)hdr->weights_offset  < layers_end) ||
+        (hdr->epilogue_bytes != 0u && (uint64_t)hdr->epilogue_offset < layers_end)) {
+        return LITENPU_PKG_LAYOUT_BOUNDS;
+    }
+    if (w_end > base_end) {
+        base_end = w_end;
+    }
+    if (epi_end > base_end) {
+        base_end = epi_end;
+    }
+    trailer_off = (base_end + 63ULL) & ~63ULL;
+    io_cnt      = (uint32_t)(uint8_t)hdr->reserved_u8;
+    if (io_cnt > LITENPU_PKG_MAX_IO_BINDINGS) {
+        return LITENPU_PKG_LAYOUT_TRUNCATED;
+    }
+    total = trailer_off + ((uint64_t)io_cnt * 64ULL);
+    if (total > 0xFFFFFFFFULL) {
+        return LITENPU_PKG_LAYOUT_TRUNCATED;
+    }
+    if (trailer_off_out != 0) {
+        *trailer_off_out = trailer_off;
+    }
+    if (io_cnt_out != 0) {
+        *io_cnt_out = io_cnt;
+    }
+    if (total_bytes_out != 0) {
+        *total_bytes_out = total;
+    }
+    return LITENPU_PKG_LAYOUT_OK;
+}
 
 static inline uint32_t litenpu_pack_addr_space_cfg(
     uint8_t in_space,

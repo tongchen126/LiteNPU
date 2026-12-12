@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 from litenpu.common import get_build_dir, get_tool_env
@@ -27,8 +29,29 @@ from litenpu.driver import (
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_WORK_ROOT = get_build_dir("test_step2_unit")
-_PREBUILT_SOC_2C = get_build_dir("step2_t24a_2c")
+
+
+def _find_compiler(env_var: str = "CC", default_bin: str = "gcc") -> str | None:
+    cand = os.environ.get(env_var, "").strip()
+    if cand:
+        return shutil.which(cand) or cand
+    return shutil.which(default_bin)
+
+
+def _has_boards_repo() -> bool:
+    parent_dir = str(_REPO_ROOT.parent)
+    added = False
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+        added = True
+    try:
+        return importlib.util.find_spec("boards") is not None
+    finally:
+        if added:
+            try:
+                sys.path.remove(parent_dir)
+            except ValueError:
+                pass
 
 _ALLOWED_FREESTANDING_SYSTEM_HEADERS = frozenset({
     "float.h",
@@ -346,8 +369,8 @@ static void init_valid_gemm_pkg(test_pkg_t *pkg)
     litenpu_channel_epilogue_t epi;
     memset(pkg, 0, sizeof(*pkg));
     pkg->hdr.magic           = LITENPU_PKG_MAGIC;
-    pkg->hdr.abi_version     = LITENPU_ABI_VERSION;
-    pkg->hdr.flags           = LITENPU_FEAT_POINTWISE;
+    pkg->hdr.abi_version     = LITENPU_PKG_ABI_VERSION;
+    pkg->hdr.flags           = LITENPU_FEAT_POINTWISE | (8u << LITENPU_PKG_FLAGS_SIMD_K_SHIFT);
     pkg->hdr.num_layers      = 1u;
     pkg->hdr.arena_bytes     = 512u;
     pkg->hdr.input_offset    = 0u;
@@ -394,9 +417,18 @@ static void init_valid_gemm_pkg(test_pkg_t *pkg)
 static void seal_pkg_crc(test_pkg_t *pkg)
 {
     const uint8_t *u8 = (const uint8_t *)pkg;
+    uint64_t       trailer_off = 0u;
+    uint64_t       total       = 0u;
+    uint32_t       io_cnt      = 0u;
+
+    /* Canonical rule: CRC covers [64, trailer_off + io_cnt*64). */
+    if (litenpu_pkg_layout64(&pkg->hdr, &trailer_off, &io_cnt, &total) != LITENPU_PKG_LAYOUT_OK ||
+        total > sizeof(*pkg)) {
+        total = sizeof(*pkg);
+    }
     pkg->hdr.payload_crc32 = litenpu_runner_crc32(
         u8 + sizeof(litenpu_pkg_header_t),
-        sizeof(*pkg) - sizeof(litenpu_pkg_header_t)
+        (size_t)total - sizeof(litenpu_pkg_header_t)
     );
 }
 
@@ -570,6 +602,61 @@ int main(void)
         return 14;
     }
 
+    /* 9. Package ABI / simd_k / trailer gates. */
+    init_valid_gemm_pkg(&pkg);
+    pkg.hdr.abi_version = 3u; /* legacy v3 package (reserved_u8 meaning differs) */
+    seal_pkg_crc(&pkg);
+    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
+    if (rc != LITENPU_ERR_BAD_ABI || runner != NULL) {
+        fprintf(stderr, "FAIL: legacy v3 package expected BAD_ABI, got rc=%d\n", rc);
+        litenpu_close(dev);
+        return 15;
+    }
+
+    init_valid_gemm_pkg(&pkg);
+    pkg.hdr.flags = (pkg.hdr.flags & ~(0xFFu << LITENPU_PKG_FLAGS_SIMD_K_SHIFT)) | (4u << LITENPU_PKG_FLAGS_SIMD_K_SHIFT);
+    seal_pkg_crc(&pkg);
+    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
+    if (rc != LITENPU_ERR_HW_CAPS_MISMATCH || runner != NULL) {
+        fprintf(stderr, "FAIL: simd_k mismatch expected HW_CAPS_MISMATCH, got rc=%d\n", rc);
+        litenpu_close(dev);
+        return 16;
+    }
+
+    init_valid_gemm_pkg(&pkg);
+    pkg.hdr.flags &= ~(0xFFu << LITENPU_PKG_FLAGS_SIMD_K_SHIFT); /* simd_k = 0: wildcard accepted */
+    seal_pkg_crc(&pkg);
+    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
+    if (rc != LITENPU_OK || runner == NULL) {
+        fprintf(stderr, "FAIL: simd_k wildcard expected OK, got rc=%d\n", rc);
+        litenpu_close(dev);
+        return 17;
+    }
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+
+    /* Truncated trailer: 3 declared bindings but buffer ends before the trailer -> PKG_TRUNCATED (never 1-in/1-out). */
+    init_valid_gemm_pkg(&pkg);
+    pkg.hdr.reserved_u8 = 3u;
+    seal_pkg_crc(&pkg);
+    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg) - 64u, NULL, &runner);
+    if (rc != LITENPU_ERR_PKG_TRUNCATED || runner != NULL) {
+        fprintf(stderr, "FAIL: truncated trailer expected PKG_TRUNCATED, got rc=%d\n", rc);
+        litenpu_close(dev);
+        return 18;
+    }
+
+    /* reserved_u8 >= 128 (previously sign-extended) is rejected as PKG_TRUNCATED. */
+    init_valid_gemm_pkg(&pkg);
+    pkg.hdr.reserved_u8 = 128u;
+    seal_pkg_crc(&pkg);
+    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
+    if (rc != LITENPU_ERR_PKG_TRUNCATED || runner != NULL) {
+        fprintf(stderr, "FAIL: reserved_u8=128 expected PKG_TRUNCATED, got rc=%d\n", rc);
+        litenpu_close(dev);
+        return 19;
+    }
+
     printf("PASS bounds_negative_all\n");
     litenpu_close(dev);
     return 0;
@@ -582,9 +669,15 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        if _WORK_ROOT.exists():
-            shutil.rmtree(_WORK_ROOT)
-        _WORK_ROOT.mkdir(parents=True, exist_ok=True)
+        base_dir = get_build_dir("test_step2_unit")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        cls._tmp_dir   = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="run_")
+        cls._work_root = Path(cls._tmp_dir.name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "_tmp_dir"):
+            cls._tmp_dir.cleanup()
 
     def test_freestanding_headers_and_zero_malloc_rv32_audit(self) -> None:
         inc_dir = Path(get_driver_include_dir())
@@ -636,10 +729,10 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 
         rv_gcc = shutil.which("riscv64-unknown-elf-gcc")
         rv_nm = shutil.which("riscv64-unknown-elf-nm")
-        self.assertIsNotNone(rv_gcc, "riscv64-unknown-elf-gcc must be installed")
-        self.assertIsNotNone(rv_nm, "riscv64-unknown-elf-nm must be installed")
+        if rv_gcc is None or rv_nm is None:
+            self.skipTest("riscv64-unknown-elf-gcc / riscv64-unknown-elf-nm not found on PATH")
 
-        obj_dir = _WORK_ROOT / "rv32_audit_objs"
+        obj_dir = self._work_root / "rv32_audit_objs"
         obj_dir.mkdir(parents=True, exist_ok=True)
 
         c_sources = sorted(com_dir.glob("*.c")) + [bak_dir / "backend_baremetal.c"]
@@ -696,8 +789,8 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         )
 
     def test_mock_multicore_4gb_and_demo_suite_0ulp(self) -> None:
-        host_gcc = shutil.which("gcc")
-        self.assertIsNotNone(host_gcc, "Host gcc must be installed")
+        host_gcc = _find_compiler("CC", "gcc")
+        self.assertIsNotNone(host_gcc, "Host C compiler (CC / gcc) must be installed")
 
         inc_dir = Path(get_driver_include_dir())
         int_dir = Path(get_driver_internal_include_dir())
@@ -705,7 +798,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         bak_dir = Path(get_driver_backends_dir())
         suite_dir = _REPO_ROOT / "demo" / "app_common"
 
-        mock_dir = _WORK_ROOT / "mock_harness"
+        mock_dir = self._work_root / "mock_harness"
         mock_dir.mkdir(parents=True, exist_ok=True)
         harness_c = mock_dir / "harness_main.c"
         harness_bin = mock_dir / "harness_main"
@@ -723,14 +816,18 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 
         def _compile_host(src: Path) -> tuple[Path, subprocess.CompletedProcess[str]]:
             obj = mock_dir / f"{src.stem}.o"
+            is_backend = src.parent == bak_dir
             cmd = [
                 host_gcc,
-                "-std=c99",
+                "-std=gnu99" if is_backend else "-std=c99",
                 "-D_POSIX_C_SOURCE=200809L",
                 "-O1",
+                "-g",
+                "-fno-omit-frame-pointer",
                 "-Wall",
                 "-Wextra",
                 "-Werror",
+                "-fsanitize=address,undefined",
                 "-pthread",
                 f"-I{inc_dir}",
                 f"-I{int_dir}",
@@ -755,14 +852,24 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
                 host_objs.append(obj)
 
         comp = subprocess.run(
-            [host_gcc, "-pthread", *[str(o) for o in host_objs], "-o", str(harness_bin)],
+            [
+                host_gcc,
+                "-fsanitize=address,undefined",
+                "-pthread",
+                *[str(o) for o in host_objs],
+                "-o",
+                str(harness_bin),
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(comp.returncode, 0, f"Host mock harness link failed:\n{comp.stderr}")
 
-        run = subprocess.run([str(harness_bin)], capture_output=True, text=True, timeout=15, check=False)
+        run_env = _tool_env()
+        run_env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
+        run_env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        run = subprocess.run([str(harness_bin)], env=run_env, capture_output=True, text=True, timeout=15, check=False)
         self.assertEqual(
             run.returncode,
             0,
@@ -772,43 +879,46 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         self.assertIn("PASS cores=2 passed=4", run.stdout)
 
     def test_baremetal_demo_build_and_cpuless_wishbone_doorbell(self) -> None:
+        if not _has_boards_repo():
+            self.skipTest("Sibling 'boards' repository is not available")
         env = _tool_env()
+        rv_gcc = shutil.which("riscv64-unknown-elf-gcc", path=env.get("PATH"))
+        rv_nm = shutil.which("riscv64-unknown-elf-nm", path=env.get("PATH"))
+        if rv_gcc is None or rv_nm is None:
+            self.skipTest("riscv64-unknown-elf-gcc / riscv64-unknown-elf-nm not found on PATH")
 
         # 1) Run Mode 3b CPU-less Wishbone Master doorbell --sim (< 600 cycles, 0-ULP)
         # and bare-metal 2-core demo bundle build concurrently.
         doorbell_py = _REPO_ROOT / "demo" / "baremetal" / "hw_wishbone_doorbell_demo.py"
-        if (_PREBUILT_SOC_2C / "software" / "include" / "generated" / "variables.mak").is_file():
-            soc_dir = _PREBUILT_SOC_2C
-        else:
-            soc_dir = _WORK_ROOT / "soc_2c"
-            target_py = _REPO_ROOT / "targets" / "xc7k70t_litenpu_baremetal.py"
-            elab_proc = subprocess.run(
-                [
-                    sys.executable,
-                    str(target_py),
-                    "--build",
-                    "--no-compile-gateware",
-                    "--num-cores",
-                    "2",
-                    "--features",
-                    "CORE_BASE",
-                    "--output-dir",
-                    str(soc_dir),
-                ],
-                cwd=str(_REPO_ROOT),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            self.assertEqual(
-                elab_proc.returncode,
-                0,
-                f"Fast 2-core bare-metal SoC elaboration failed:\n{elab_proc.stdout}\n{elab_proc.stderr}",
-            )
+        soc_dir = self._work_root / "soc_2c"
+        target_py = _REPO_ROOT / "targets" / "xc7k70t_litenpu_baremetal.py"
+        elab_proc = subprocess.run(
+            [
+                sys.executable,
+                str(target_py),
+                "--build",
+                "--no-compile-gateware",
+                "--num-cores",
+                "2",
+                "--features",
+                "CORE_BASE",
+                "--output-dir",
+                str(soc_dir),
+            ],
+            cwd=str(_REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            elab_proc.returncode,
+            0,
+            f"Fast 2-core bare-metal SoC elaboration failed:\n{elab_proc.stdout}\n{elab_proc.stderr}",
+        )
 
-        bundle_dir = _WORK_ROOT / "bm_bundle"
+        bundle_dir = self._work_root / "bm_bundle"
         build_sh = _REPO_ROOT / "demo" / "baremetal" / "build.sh"
         bm_env = dict(env)
         bm_env.setdefault("MAKEFLAGS", f"-j{os.cpu_count() or 4}")
@@ -873,7 +983,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         self.assertIsInstance(boot_map, dict)
         self.assertGreaterEqual(len(boot_map), 1)
 
-        rv_nm = shutil.which("riscv64-unknown-elf-nm")
+        rv_nm = shutil.which("riscv64-unknown-elf-nm", path=env.get("PATH"))
         self.assertIsNotNone(rv_nm)
         elf_nm = subprocess.run([rv_nm, str(demo_elf)], capture_output=True, text=True, check=True)
         elf_syms = {
@@ -890,15 +1000,15 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         )
 
     def test_runner_bounds_validation_negative_asan_ubsan(self) -> None:
-        host_gcc = shutil.which("gcc")
-        self.assertIsNotNone(host_gcc, "Host gcc must be installed")
+        host_gcc = _find_compiler("CC", "gcc")
+        self.assertIsNotNone(host_gcc, "Host C compiler (CC / gcc) must be installed")
 
         inc_dir = Path(get_driver_include_dir())
         int_dir = Path(get_driver_internal_include_dir())
         com_dir = Path(get_driver_common_dir())
         bak_dir = Path(get_driver_backends_dir())
 
-        neg_dir = _WORK_ROOT / "bounds_neg_harness"
+        neg_dir = self._work_root / "bounds_neg_harness"
         neg_dir.mkdir(parents=True, exist_ok=True)
         harness_c = neg_dir / "bounds_neg_main.c"
         harness_bin = neg_dir / "bounds_neg_main"
@@ -984,15 +1094,15 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         self.assertIn("PASS bounds_negative_all", run.stdout)
 
     def test_stage1a_device_info_stats_watchdog_bw_cap_and_baremetal_profile(self) -> None:
-        host_gcc = shutil.which("gcc")
-        self.assertIsNotNone(host_gcc, "Host gcc must be installed")
+        host_gcc = _find_compiler("CC", "gcc")
+        self.assertIsNotNone(host_gcc, "Host C compiler (CC / gcc) must be installed")
 
         inc_dir = Path(get_driver_include_dir())
         int_dir = Path(get_driver_internal_include_dir())
         com_dir = Path(get_driver_common_dir())
         bak_dir = Path(get_driver_backends_dir())
 
-        s1a_dir = _WORK_ROOT / "stage1a_harness"
+        s1a_dir = self._work_root / "stage1a_harness"
         s1a_dir.mkdir(parents=True, exist_ok=True)
         harness_c = s1a_dir / "stage1a_main.c"
         harness_bin = s1a_dir / "stage1a_main"
@@ -1166,7 +1276,7 @@ int main(void)
 
     /* 1. Test litenpu_get_device_info & mem_free_bytes tracking */
     rc = litenpu_get_device_info(dev, &info);
-    if (rc != LITENPU_OK || info.abi_version != LITENPU_ABI_VERSION || info.drv_version == 0u ||
+    if (rc != LITENPU_OK || info.abi_version != LITENPU_HW_ABI_VERSION || info.drv_version == 0u ||
         info.num_cores != 2u || info.tile_m != 16u || info.onchip_total_bytes != 131072ULL ||
         strcmp(info.name, "wrap_mock") != 0) {
         fprintf(stderr, "FAIL: get_device_info mismatch rc=%d name=%s\n", rc, info.name);

@@ -13,6 +13,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -31,7 +32,6 @@ from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.packer import parse_package
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_WORK_ROOT = get_build_dir("verify_3v2")
 
 
 def _tool_env() -> dict[str, str]:
@@ -75,7 +75,15 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        _WORK_ROOT.mkdir(parents=True, exist_ok=True)
+        base_dir = get_build_dir("verify_3v2")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        cls._tmp_dir = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="run_")
+        cls._work_root = Path(cls._tmp_dir.name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "_tmp_dir"):
+            cls._tmp_dir.cleanup()
 
     def test_01_wb_feeder_3batch_0ulp_rtl_sim(self) -> None:
         """Verify 3-batch external Wishbone master feeder RTL sim: CSR doorbell, TileEngine, 0-ULP & CRC."""
@@ -127,7 +135,7 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
         from demo.baremetal import default_model_pkg
 
         pkg_tool_py = _REPO_ROOT / "demo" / "baremetal" / "default_model_pkg.py"
-        pkg_work = _WORK_ROOT / "default_model_pkg"
+        pkg_work = self._work_root / "default_model_pkg"
         pkg_work.mkdir(parents=True, exist_ok=True)
         env = _tool_env()
 

@@ -11,7 +11,9 @@
 
 #include <linux/errno.h>
 #include <linux/ktime.h>
+#include <linux/mm.h>
 #include <linux/mutex.h>
+#include <linux/overflow.h>
 #include <linux/slab.h>
 
 #include "npu_drv.h"
@@ -31,8 +33,12 @@ static void *npu_hook_alloc(void *user_ctx, size_t size, size_t align)
 	if ((eff_align & (eff_align - 1u)) != 0u)
 		eff_align = 64u;
 
-	total = size + eff_align + sizeof(void *);
-	raw = kzalloc(total, GFP_KERNEL);
+	/* `size`/`align` come from firmware-style callers; never let the sum wrap. */
+	if (check_add_overflow(size, eff_align, &total) ||
+	    check_add_overflow(total, sizeof(void *), &total))
+		return NULL;
+	/* May exceed KMALLOC_MAX_SIZE (e.g. big deferred descriptor copies): fall back to vmalloc. */
+	raw = kvzalloc(total, GFP_KERNEL);
 	if (!raw)
 		return NULL;
 
@@ -47,7 +53,7 @@ static void npu_hook_free(void *user_ctx, void *ptr)
 	(void)user_ctx;
 	if (ptr) {
 		void *raw = ((void **)ptr)[-1];
-		kfree(raw);
+		kvfree(raw);
 	}
 }
 

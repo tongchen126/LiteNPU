@@ -43,6 +43,7 @@ if importlib.util.find_spec("litenpu") is None:
 from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
     DType,
     HWFeature,
@@ -52,7 +53,7 @@ from litenpu.common import (
     pack_int4_nibbles,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.compiler.onnx_frontend.evaluator import evaluate_graph_ir
+from litenpu.compiler.onnx_frontend.evaluator import evaluate_graph_ir, evaluate_graph_ir_multi
 from litenpu.compiler.packer import compile_onnx_to_package
 
 LNSM_MAGIC   = 0x4D534E4C  # "LNSM" little-endian
@@ -92,16 +93,38 @@ def resolve_target_hw_config(csr_csv: Path | None, soc_json: Path | None) -> Har
         if onchip_b < 0:
             kb = _cint("litenpu_onchip_arena_kb", -1)
             onchip_b = (kb * 1024) if kb >= 0 else d_cfg.onchip_arena_bytes
-        return HardwareConfig(
-            tile_m             = _cint("litenpu_tile_m", d_cfg.tile_m),
-            tile_n             = _cint("litenpu_tile_n", d_cfg.tile_n),
-            tile_k             = _cint("litenpu_tile_k", d_cfg.tile_k),
-            simd_k             = _cint("litenpu_simd_k", d_cfg.simd_k),
-            lanes_n            = _cint("litenpu_lanes_n", d_cfg.lanes_n),
-            dma_bus_width      = _cint("litenpu_dma_bus_width", d_cfg.dma_bus_width),
-            features           = feats,
-            onchip_arena_bytes = onchip_b,
-            norm_max_row_bytes = _cint("litenpu_norm_max_row_bytes", d_cfg.norm_max_row_bytes),
+        off_lo = _cint("litenpu_dma_phys_offset_lo", d_cfg.dma_phys_offset & 0xFFFFFFFF)
+        off_hi = _cint("litenpu_dma_phys_offset_hi", (d_cfg.dma_phys_offset >> 32) & 0xFFFFFFFF)
+        phys_bits = _cint(
+            "litenpu_phys_addr_bits",
+            _cint("litenpu_phys_addr_width", d_cfg.phys_addr_width),
+        )
+        return replace(
+            d_cfg,
+            abi_version            = _cint("litenpu_hw_abi_version", d_cfg.abi_version),
+            tile_m                 = _cint("litenpu_tile_m", d_cfg.tile_m),
+            tile_n                 = _cint("litenpu_tile_n", d_cfg.tile_n),
+            tile_k                 = _cint("litenpu_tile_k", d_cfg.tile_k),
+            simd_k                 = _cint("litenpu_simd_k", d_cfg.simd_k),
+            lanes_n                = _cint("litenpu_lanes_n", d_cfg.lanes_n),
+            dma_bus_width          = _cint("litenpu_dma_bus_width", d_cfg.dma_bus_width),
+            num_engines            = _cint("litenpu_num_engines", d_cfg.num_engines),
+            features               = feats,
+            supported_dtypes       = None,
+            sp_linebuf_bytes       = _cint("litenpu_sp_linebuf_bytes", d_cfg.sp_linebuf_bytes),
+            pw_chunk_bytes         = _cint("litenpu_pw_chunk_bytes", d_cfg.pw_chunk_bytes),
+            onchip_arena_bytes     = onchip_b,
+            phys_addr_width        = phys_bits,
+            mem_is_device_local    = bool(_cint("litenpu_mem_is_device_local", int(d_cfg.mem_is_device_local))),
+            vram_bytes             = (
+                ((_cint("litenpu_vram_bytes_hi", (d_cfg.vram_bytes >> 32) & 0xFFFFFFFF) & 0xFFFFFFFF) << 32)
+                | (_cint("litenpu_vram_bytes_lo", d_cfg.vram_bytes & 0xFFFFFFFF) & 0xFFFFFFFF)
+            ),
+            dma_phys_offset        = ((off_hi & 0xFFFFFFFF) << 32) | (off_lo & 0xFFFFFFFF),
+            cmdq_fifo_depth        = _cint("litenpu_cmdq_depth", d_cfg.cmdq_fifo_depth),
+            max_ring_order         = _cint("litenpu_max_ring_order", d_cfg.max_ring_order),
+            norm_max_row_bytes     = _cint("litenpu_norm_max_row_bytes", d_cfg.norm_max_row_bytes),
+            resize_max_pixel_bytes = _cint("litenpu_resize_max_pixel_bytes", d_cfg.resize_max_pixel_bytes),
         )
     return HardwareConfig()
 
@@ -209,11 +232,13 @@ def _save_model(nodes: list, inits: list, name: str, in_vi, out_vi, out_path: Pa
     import onnx
     from onnx import helper
 
+    in_vis = list(in_vi) if isinstance(in_vi, (list, tuple)) else [in_vi]
+    out_vis = list(out_vi) if isinstance(out_vi, (list, tuple)) else [out_vi]
     opsets = [helper.make_opsetid("", 17)]
     if not check:
         opsets.append(helper.make_opsetid("com.microsoft", 1))
     model = helper.make_model(
-        helper.make_graph(nodes, name, [in_vi], [out_vi], inits),
+        helper.make_graph(nodes, name, in_vis, out_vis, inits),
         opset_imports=opsets,
         ir_version=8,
     )
@@ -323,7 +348,7 @@ def _build_lowbit_w4a8(out_path: Path, hw_cfg: HardwareConfig) -> None:
     m_rows     = max(16, hw_cfg.tile_m)
     k_cols     = max(32, align_up(32, hw_cfg.tile_k))
     n_cols     = max(16, hw_cfg.tile_n)
-    block_size = 16
+    block_size = max(16, hw_cfg.tile_k)
     n_blocks   = (k_cols + block_size - 1) // block_size
     w_pad_k    = n_blocks * block_size
 
@@ -362,6 +387,37 @@ def _build_lowbit_w4a8(out_path: Path, hw_cfg: HardwareConfig) -> None:
     _save_model(nodes, inits, "post_lowbit_w4a8", in_vi, out_vi, out_path, check=False)
 
 
+def _build_multi_head_2out(out_path: Path, hw_cfg: HardwareConfig) -> None:
+    from onnx import TensorProto, helper
+
+    rng = np.random.default_rng(707)
+    m  = max(16, hw_cfg.tile_m)
+    k  = max(16, hw_cfg.tile_k)
+    n0 = max(16, hw_cfg.tile_n)
+    n1 = max(16, hw_cfg.tile_n)
+    in_vi   = helper.make_tensor_value_info("x", TensorProto.FLOAT, [m, k])
+    out0_vi = helper.make_tensor_value_info("y0", TensorProto.FLOAT, [m, n0])
+    out1_vi = helper.make_tensor_value_info("y1", TensorProto.FLOAT, [m, n1])
+    nodes: list = []
+    inits: list = []
+
+    s_in = 0.02
+    x_dq = _add_qdq_act(nodes, inits, "x_in", "x", s_in, -3)
+
+    w0_dq, b0_dq = _add_qdq_gemm_params(nodes, inits, rng, "h0", k, n0, s_in)
+    nodes.append(helper.make_node("Gemm", [x_dq, w0_dq, b0_dq], ["h0_raw"], transB=1))
+    nodes.append(helper.make_node("Relu", ["h0_raw"], ["h0_relu"]))
+    _ = _add_qdq_act(nodes, inits, "y0_out", "h0_relu", 0.035, -128)
+    nodes[-1].output[0] = "y0"
+
+    w1_dq, b1_dq = _add_qdq_gemm_params(nodes, inits, rng, "h1", k, n1, s_in)
+    nodes.append(helper.make_node("Gemm", [x_dq, w1_dq, b1_dq], ["h1_raw"], transB=1))
+    _ = _add_qdq_act(nodes, inits, "y1_out", "h1_raw", 0.04, 2)
+    nodes[-1].output[0] = "y1"
+
+    _save_model(nodes, inits, "post_multi_head_2out", in_vi, [out0_vi, out1_vi], out_path)
+
+
 # Golden Sample Generation & 0-ULP Self-Verification -----------------------------------------------
 
 def _gen_deterministic_tensor(rng: np.random.Generator, byte_size: int, dtype: int) -> np.ndarray:
@@ -373,7 +429,7 @@ def _gen_deterministic_tensor(rng: np.random.Generator, byte_size: int, dtype: i
     if dt == DType.INT16:
         return rng.integers(-256, 256, size=(byte_size // 2,), dtype=np.int16)
     if dt == DType.INT32:
-        return rng.integers(-256, 256, size=(byte_size // 4,), dtype=np.int32)
+        return rng.integers(0, 16, size=(byte_size // 4,), dtype=np.int32)
     if dt == DType.FP32:
         return rng.uniform(-1.0, 1.0, size=(byte_size // 4,)).astype(np.float32)
     if dt in (DType.INT4, DType.UINT4):
@@ -390,8 +446,8 @@ def _pad64(raw: bytes) -> bytes:
 
 def _resolve_io_descs(emu: GoldenTileEmulator) -> tuple[list[tuple[int, int, int, str]], list[tuple[int, int, int, str]]]:
     if emu.io_bindings:
-        in_b  = [b for b in emu.io_bindings if b.direction == IO_DIR_INPUT]
-        out_b = [b for b in emu.io_bindings if b.direction == IO_DIR_OUTPUT]
+        in_b  = [b for b in emu.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+        out_b = [b for b in emu.io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
         ins   = [(int(b.byte_size), int(b.dtype), int(b.zp), b.name) for b in in_b]
         outs  = [(int(b.byte_size), int(b.dtype), int(b.zp), b.name) for b in out_b]
         return ins, outs
@@ -400,6 +456,25 @@ def _resolve_io_descs(emu: GoldenTileEmulator) -> tuple[list[tuple[int, int, int
         [(int(hdr.input_bytes), int(hdr.input_dtype), int(hdr.input_zp), "input")],
         [(int(hdr.output_bytes), int(hdr.output_dtype), int(hdr.output_zp), "output")],
     )
+
+
+def _ir_fp_input_for(graph_ir, in_name_ir: str, q_arr: np.ndarray, idx: int) -> np.ndarray:
+    t_in = graph_ir.tensors[in_name_ir]
+    q_nhwc = q_arr.reshape(t_in.shape_nhwc).astype(np.float32)
+    sc_in = float(t_in.scale.reshape(-1)[0])
+    zp_in = float(t_in.zero_point)
+    fp_nhwc = (q_nhwc - zp_in) * sc_in
+    if isinstance(graph_ir.input_onnx_shapes, dict):
+        in_shape = graph_ir.input_onnx_shapes.get(in_name_ir, t_in.logical_shape or t_in.shape_nhwc)
+    elif idx < len(graph_ir.input_onnx_shapes):
+        in_shape = graph_ir.input_onnx_shapes[idx]
+    else:
+        in_shape = graph_ir.input_nchw_shape
+    if t_in.orig_nchw_shape is not None and len(in_shape) == 4:
+        return np.ascontiguousarray(fp_nhwc.transpose(2, 0, 1)[None, ...])
+    if t_in.orig_nchw_shape is not None and len(in_shape) == 3:
+        return np.ascontiguousarray(fp_nhwc.transpose(0, 2, 1))
+    return np.ascontiguousarray(fp_nhwc.reshape(in_shape))
 
 
 def _write_lnsm_samples(
@@ -434,20 +509,17 @@ def _write_lnsm_samples(
             out_arrays = [out_arr]
 
         # Independent GraphIR-vs-GoldenTileEmulator 0-ULP consistency check.
-        in_name_ir = graph_ir.input_names[0] if graph_ir.input_names else graph_ir.input_name
-        t_in = graph_ir.tensors[in_name_ir]
-        q_nhwc = in_arrays[0].reshape(t_in.shape_nhwc).astype(np.float32)
-        sc_in = float(t_in.scale.reshape(-1)[0])
-        zp_in = float(t_in.zero_point)
-        fp_nhwc = (q_nhwc - zp_in) * sc_in
-        if t_in.orig_nchw_shape is not None and len(graph_ir.input_nchw_shape) == 4:
-            x_fp = np.ascontiguousarray(fp_nhwc.transpose(2, 0, 1)[None, ...])
-        elif t_in.orig_nchw_shape is not None and len(graph_ir.input_nchw_shape) == 3:
-            x_fp = np.ascontiguousarray(fp_nhwc.transpose(0, 2, 1))
+        in_names_ir = list(graph_ir.input_names) if graph_ir.input_names else [graph_ir.input_name]
+        if len(in_names_ir) > 1:
+            x_fp_map = {
+                in_n: _ir_fp_input_for(graph_ir, in_n, in_arrays[i], i)
+                for i, in_n in enumerate(in_names_ir)
+            }
+            _fp_outs, ir_env = evaluate_graph_ir_multi(graph_ir, x_fp_map, return_intermediates=True)
         else:
-            x_fp = np.ascontiguousarray(fp_nhwc.reshape(graph_ir.input_nchw_shape))
-        _fp_out, ir_env = evaluate_graph_ir(graph_ir, x_fp, return_intermediates=True)
-        for idx, (_bsz, _dt, _zp, name) in enumerate(out_descs):
+            x_fp = _ir_fp_input_for(graph_ir, in_names_ir[0], in_arrays[0], 0)
+            _fp_out, ir_env = evaluate_graph_ir(graph_ir, x_fp, return_intermediates=True)
+        for idx, (_bsz, _dt, _zp, _name) in enumerate(out_descs):
             ir_name = graph_ir.output_names[idx] if idx < len(graph_ir.output_names) else graph_ir.output_name
             ref_flat = np.asarray(ir_env[ir_name]).reshape(-1).astype(np.int64)
             got_flat = np.asarray(out_arrays[idx]).reshape(-1).astype(np.int64)
@@ -524,13 +596,27 @@ def prepare_post_packages(
             5000,
         ),
         (
+            "multi_head_2out",
+            "func",
+            HWFeature.CORE_BASE,
+            lambda p: _build_multi_head_2out(p, hw_cfg),
+            7000,
+        ),
+    ]
+    lowbit_block = max(16, tk)
+    if lowbit_block in (16, 32, 64, 128) and (lowbit_block % tk) == 0:
+        specs.append((
             "lowbit_w4a8",
             "func",
             HWFeature.POINTWISE | HWFeature.LOWBIT,
             lambda p: _build_lowbit_w4a8(p, hw_cfg),
             6000,
-        ),
-    ]
+        ))
+    else:
+        print(
+            f"[prepare_post_packages] Skipping lowbit_w4a8: tile_k={tk} incompatible with "
+            f"LOWBIT group_size={lowbit_block}."
+        )
 
     manifest_lines = [
         "# LiteNPU POST manifest: <name> <role> <req_feat_hex> <pkg_file> <samples_file>"
@@ -558,7 +644,7 @@ def prepare_post_packages(
             if onnx_tmp.exists():
                 onnx_tmp.unlink()
 
-        req_feat = int(compiled.header.flags) & 0xFFFF
+        req_feat = int(compiled.header.flags) & 0xFF
         manifest_lines.append(f"{name} {role} 0x{req_feat:02x} {pkg_file} {samples_file}")
         results.append({
             "name": name,

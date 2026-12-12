@@ -17,8 +17,9 @@ import unittest
 import numpy as np
 
 from litenpu.common import (
-    LITENPU_ABI_VERSION,
     LITENPU_ALIGN_BYTES,
+    LITENPU_HW_ABI_VERSION,
+    LITENPU_PKG_ABI_VERSION,
     LITENPU_PKG_MAGIC,
     ActType,
     ChannelEpilogue,
@@ -36,13 +37,17 @@ from litenpu.common import (
     OpType,
     PackageHeader,
     PackageIOBinding,
+    SUBFLAG_AXIS_H,
+    SUBFLAG_AXIS_W,
     SchedDebugLevel,
     SerialCmd,
     align_up,
     compute_crc32,
     get_build_dir,
     pack_job_table,
+    pack_package_flags,
     pack_package_io_bindings,
+    package_expected_bytes,
     quantize_multiplier,
     unpack_job_table,
 )
@@ -226,8 +231,8 @@ def _assemble_pkg(
     crc = compute_crc32(payload)
     hdr = PackageHeader(
         magic           = LITENPU_PKG_MAGIC,
-        abi_version     = LITENPU_ABI_VERSION,
-        flags           = 0,
+        abi_version     = LITENPU_PKG_ABI_VERSION,
+        flags           = pack_package_flags(0, hw_cfg.simd_k),
         num_layers      = len(layers),
         arena_bytes     = align_up(arena_bytes, LITENPU_ALIGN_BYTES),
         input_offset    = input_offset,
@@ -602,7 +607,7 @@ class TestRuntimeU6(unittest.TestCase):
 
         # 8. HW_CAPS mismatch (tile dimension or dtype_mask) rejected.
         bad_caps = CHwCaps(
-            abi_version = LITENPU_ABI_VERSION,
+            abi_version = LITENPU_HW_ABI_VERSION,
             simd_k      = 8,
             lanes_n     = 8,
             dma_bytes   = 16,
@@ -619,7 +624,7 @@ class TestRuntimeU6(unittest.TestCase):
         )
 
         bad_dtype_caps = CHwCaps(
-            abi_version = LITENPU_ABI_VERSION,
+            abi_version = LITENPU_HW_ABI_VERSION,
             simd_k      = 8,
             lanes_n     = 8,
             dma_bytes   = 16,
@@ -890,7 +895,7 @@ class TestRuntimeU6(unittest.TestCase):
                 hw_cfg=hw_cfg,
             )
 
-            emu = GoldenTileEmulator(pkg)
+            emu = GoldenTileEmulator(pkg, hw_config=hw_cfg)
             pkg_buf = AlignedBuffer(len(pkg), pkg)
             arena_buf = AlignedBuffer(arena_sz)
             ctx = CContext()
@@ -898,7 +903,7 @@ class TestRuntimeU6(unittest.TestCase):
             # Test both single-engine default AND 2-engine cluster + multi-chunk K (max_k_chunk=32)!
             for num_eng, max_k in [(1, 65536), (1, 32), (2, 16)]:
                 caps = CHwCaps(
-                    abi_version=LITENPU_ABI_VERSION,
+                    abi_version=LITENPU_HW_ABI_VERSION,
                     simd_k=8, lanes_n=8, dma_bytes=16,
                     tile_m=16, tile_n=16, tile_k=16,
                     num_engines=num_eng,
@@ -935,6 +940,7 @@ class TestRuntimeU6(unittest.TestCase):
     def _verify_avgpool_add_argmax(self) -> None:
         self.lib.litenpu_hal_sw_reset_default_caps()
         rng = np.random.default_rng(999)
+        hw_cfg = HardwareConfig()
 
         # Epilogue blobs:
         # [0]: AVGPOOL2D 2x2 (denom=4, in_zp=-20, out_zp=10, scale_ratio=0.85)
@@ -1007,7 +1013,7 @@ class TestRuntimeU6(unittest.TestCase):
             input_zp=-20,
             output_zp=0,
         )
-        emu = GoldenTileEmulator(pkg)
+        emu = GoldenTileEmulator(pkg, hw_config=hw_cfg)
         pkg_buf = AlignedBuffer(len(pkg), pkg)
         arena_buf = AlignedBuffer(8192)
         ctx = CContext()
@@ -1064,7 +1070,7 @@ class TestRuntimeU6(unittest.TestCase):
             output_offset=2048,
             output_bytes=256,
         )
-        emu = GoldenTileEmulator(pkg)
+        emu = GoldenTileEmulator(pkg, hw_config=hw_cfg)
         pkg_buf = AlignedBuffer(len(pkg), pkg)
         arena_buf = AlignedBuffer(4096)
         ctx = CContext()
@@ -1155,7 +1161,7 @@ class TestRuntimeU6(unittest.TestCase):
                     art["int8_qdq_onnx_path"],
                     output_c_header_path=c_hdr_path,
                 )
-                emu = GoldenTileEmulator(compiled.pkg_bytes)
+                emu = GoldenTileEmulator(compiled.pkg_bytes, hw_config=compiled.lowered.hw_config)
 
                 pkg_buf = AlignedBuffer(len(compiled.pkg_bytes), compiled.pkg_bytes)
                 arena_buf = AlignedBuffer(compiled.header.arena_bytes)
@@ -1227,11 +1233,13 @@ class TestRuntimeU6(unittest.TestCase):
             "-O2",
             "-Wall",
             "-Wextra",
+            "-Wshadow",
             "-Werror",
             "-ffreestanding",
             f"-I{get_include_dir()}",
         ]
         mock_inc = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c_fixtures", "mock_litex")
+        rv_nm = shutil.which("riscv64-unknown-elf-nm")
 
         base_tmp = get_build_dir("test_tmp")
         base_tmp.mkdir(parents=True, exist_ok=True)
@@ -1245,6 +1253,9 @@ class TestRuntimeU6(unittest.TestCase):
                         check=True,
                     )
                     self.assertTrue(os.path.isfile(obj_path))
+                    if rv_nm and os.path.basename(src_path) == "litenpu_ops_cpu.c":
+                        nm_u = subprocess.check_output([rv_nm, "-u", obj_path], text=True)
+                        self.assertNotIn("__moddi3", nm_u)
 
             # Pass 2: Build against static mock LiteX headers (NativePort & Wishbone DMA + SILENT/INFO/PROFILE).
             for mode_tag, extra in [
@@ -1261,6 +1272,10 @@ class TestRuntimeU6(unittest.TestCase):
                         check=True,
                     )
                     self.assertTrue(os.path.isfile(obj_path))
+                    if rv_nm:
+                        nm_u = subprocess.check_output([rv_nm, "-u", obj_path], text=True)
+                        for forbidden in ("malloc", "calloc", "realloc", "free", "__moddi3"):
+                            self.assertNotIn(forbidden, nm_u)
 
     def test_06_scheduler_polling_dynamic_add_remove_and_lxsl_cmds(self):
         """Verify persistent C scheduler: priority+FIFO, mid-run add/cancel guards, context cache, & LXSL."""
@@ -1302,8 +1317,8 @@ class TestRuntimeU6(unittest.TestCase):
             arena_bytes=2048, input_offset=0, input_bytes=32, output_offset=256, output_bytes=10,
             input_zp=-10, output_zp=5,
         )
-        emu_a = GoldenTileEmulator(pkg_a)
-        emu_b = GoldenTileEmulator(pkg_b)
+        emu_a = GoldenTileEmulator(pkg_a, hw_config=hw_cfg)
+        emu_b = GoldenTileEmulator(pkg_b, hw_config=hw_cfg)
 
         # Simulated 256 KiB DDR buffer mapped via `litenpu_sched_set_addr_base`.
         ddr = AlignedBuffer(256 * 1024)
@@ -1558,7 +1573,7 @@ class TestRuntimeU6(unittest.TestCase):
             arena_bytes=16384, input_offset=0, input_bytes=64, output_offset=4096, output_bytes=10,
         )
         x_in = rng.integers(-128, 128, size=(64,), dtype=np.int8)
-        exp_out = GoldenTileEmulator(pkg).run(x_in.reshape(8, 8, 1)).reshape(-1)
+        exp_out = GoldenTileEmulator(pkg, hw_config=hw_cfg).run(x_in.reshape(8, 8, 1)).reshape(-1)
 
         cc = os.environ.get("CC") or shutil.which("gcc") or "gcc"
         base_tmp = get_build_dir("test_tmp")
@@ -1832,9 +1847,9 @@ class TestRuntimeU6(unittest.TestCase):
             input_zp=4, output_zp=-9,
         )
 
-        emu_a = GoldenTileEmulator(pkg_a)
-        emu_b = GoldenTileEmulator(pkg_b)
-        emu_c = GoldenTileEmulator(pkg_c)
+        emu_a = GoldenTileEmulator(pkg_a, hw_config=hw_cfg)
+        emu_b = GoldenTileEmulator(pkg_b, hw_config=hw_cfg)
+        emu_c = GoldenTileEmulator(pkg_c, hw_config=hw_cfg)
 
         ddr = AlignedBuffer(512 * 1024)
         sched_buf = AlignedBuffer(int(self.lib.litenpu_sched_sizeof()) + 64)
@@ -1968,7 +1983,7 @@ class TestRuntimeU6(unittest.TestCase):
         trailer = pack_package_io_bindings(bindings)
         full_payload = base_payload + trailer
         hdr = PackageHeader(
-            magic=LITENPU_PKG_MAGIC, abi_version=LITENPU_ABI_VERSION, flags=0,
+            magic=LITENPU_PKG_MAGIC, abi_version=LITENPU_PKG_ABI_VERSION, flags=pack_package_flags(0, 8),
             num_layers=2, arena_bytes=256,
             input_offset=0, input_bytes=in0_bytes, output_offset=128, output_bytes=out0_bytes,
             tile_m=16, tile_n=16, tile_k=16, reserved_u8=len(bindings),
@@ -2102,6 +2117,468 @@ class TestRuntimeU6(unittest.TestCase):
             ),
             LITENPU_ERR_BOUNDS,
         )
+
+        # 4. `JobFlags.MULTI_IO` persistent scheduler execution (1-in/2-out + 2-in/2-out + 0 in-arena + >32 IO).
+        ddr = AlignedBuffer(128 * 1024)
+        sched_buf = AlignedBuffer(int(self.lib.litenpu_sched_sizeof()) + 64)
+        self.lib.litenpu_sched_set_addr_base(sched_buf.addr, ddr.addr)
+        tbl_off = 0x1000
+        arn_off = 0x4000
+        self.assertEqual(
+            self.lib.litenpu_sched_init_table(sched_buf.addr, ddr.addr + tbl_off, 4096, 8, arn_off, 4096),
+            LITENPU_OK,
+        )
+
+        # 4a. 1-in/2-out multi-IO model (`y0 = x0 + x0`, `y1 = x0 * x0`).
+        l0_1in = LayerDesc(
+            op_type=int(OpType.ELEMWISE_ADD),
+            in_dtype=int(DType.INT8), w_dtype=int(DType.INT8), out_dtype=int(DType.INT8),
+            in_h=1, in_w=1, in_c=16, out_h=1, out_w=1, out_c=16,
+            in_arena_off=0, in2_arena_off=0, out_arena_off=64,
+            epilogue_pkg_off=0, clamp_min=-128, clamp_max=127,
+        )
+        l1_1in = LayerDesc(
+            op_type=int(OpType.ELEMWISE_MUL),
+            in_dtype=int(DType.INT8), w_dtype=int(DType.INT8), out_dtype=int(DType.INT8),
+            in_h=1, in_w=1, in_c=16, out_h=1, out_w=1, out_c=16,
+            in_arena_off=0, in2_arena_off=0, out_arena_off=128,
+            epilogue_pkg_off=64, clamp_min=-128, clamp_max=127,
+        )
+        b_1in = [
+            PackageIOBinding(direction=IO_DIR_INPUT,  dtype=int(DType.INT8), arena_offset=0,   byte_size=16, name="x"),
+            PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(DType.INT8), arena_offset=64,  byte_size=16, name="y_double"),
+            PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(DType.INT8), arena_offset=128, byte_size=16, name="y_sq"),
+        ]
+        ly_1in = l0_1in.pack() + l1_1in.pack()
+        wo_1in = align_up(PackageHeader.SIZE_BYTES + len(ly_1in), LITENPU_ALIGN_BYTES)
+        pl_1in = ly_1in + b"\x00" * (wo_1in - (PackageHeader.SIZE_BYTES + len(ly_1in))) + epi_blob + pack_package_io_bindings(b_1in)
+        pkg_1in = PackageHeader(
+            magic=LITENPU_PKG_MAGIC, abi_version=LITENPU_PKG_ABI_VERSION, flags=pack_package_flags(0, 8),
+            num_layers=2, arena_bytes=256,
+            input_offset=0, input_bytes=16, output_offset=64, output_bytes=16,
+            tile_m=16, tile_n=16, tile_k=16, reserved_u8=len(b_1in),
+            input_dtype=int(DType.INT8), output_dtype=int(DType.INT8),
+            weights_offset=wo_1in, weights_bytes=0,
+            epilogue_offset=wo_1in, epilogue_bytes=len(epi_blob),
+            payload_crc32=compute_crc32(pl_1in),
+        ).pack() + pl_1in
+
+        pkg_1in_off = 0x10000
+        pkg_2in_off = 0x14000
+        io_off = 0x18000
+        ctypes.memmove(ddr.addr + pkg_1in_off, pkg_1in, len(pkg_1in))
+        ctypes.memmove(ddr.addr + pkg_2in_off, multi_pkg, len(multi_pkg))
+
+        x_1in = rng.integers(-8, 9, size=(16,), dtype=np.int8)
+        ctypes.memmove(ddr.addr + io_off, x_1in.tobytes(), 16)
+        in_tbl_1in = io_off + 256
+        out_tbl_1in = io_off + 320
+        ctypes.memmove(ddr.addr + in_tbl_1in, struct.pack("<I", io_off), 4)
+        ctypes.memmove(ddr.addr + out_tbl_1in, struct.pack("<2I", io_off + 64, io_off + 128), 8)
+
+        spec_1in = JobDesc(
+            job_id=101, priority=1, flags=int(JobFlags.MULTI_IO),
+            pkg_addr=pkg_1in_off, pkg_bytes=len(pkg_1in),
+            input_addr=in_tbl_1in, output_addr=out_tbl_1in,
+            arena_addr=arn_off, arena_bytes=4096,
+        )
+        self.assertEqual(self.lib.litenpu_sched_add_job(sched_buf.addr, spec_1in.pack(), None), LITENPU_OK)
+        self.assertEqual(self.lib.litenpu_sched_step(sched_buf.addr, None), LITENPU_OK)
+        _, slots_1 = unpack_job_table(ddr.read_bytes(64 + 8 * 64, tbl_off))
+        self.assertEqual(slots_1[0].state, int(JobState.DONE))
+        self.assertEqual(slots_1[0].result_rc, LITENPU_OK)
+        np.testing.assert_array_equal(np.frombuffer(ddr.read_bytes(16, io_off + 64), dtype=np.int8), x_1in + x_1in)
+        np.testing.assert_array_equal(np.frombuffer(ddr.read_bytes(16, io_off + 128), dtype=np.int8), x_1in * x_1in)
+
+        # 4b. 2-in/2-out via JobFlags.MULTI_IO: mixed pointer table + `0` in-arena entries, then `(0, 0)` all in-arena.
+        x0_s = rng.integers(-9, 10, size=(16,), dtype=np.int8)
+        x1_s = rng.integers(-9, 10, size=(16,), dtype=np.int8)
+        ctypes.memmove(ddr.addr + io_off + 512, x0_s.tobytes(), 16)
+        ctypes.memmove(ddr.addr + arn_off + 64, x1_s.tobytes(), 16)  # in1 pre-staged in arena
+        in_tbl_2in = io_off + 768
+        out_tbl_2in = io_off + 832
+        ctypes.memmove(ddr.addr + in_tbl_2in, struct.pack("<2I", io_off + 512, 0), 8)
+        ctypes.memmove(ddr.addr + out_tbl_2in, struct.pack("<2I", io_off + 576, 0), 8)
+
+        spec_2a = JobDesc(
+            job_id=102, priority=1, flags=int(JobFlags.MULTI_IO),
+            pkg_addr=pkg_2in_off, pkg_bytes=len(multi_pkg),
+            input_addr=in_tbl_2in, output_addr=out_tbl_2in,
+            arena_addr=arn_off, arena_bytes=4096,
+        )
+        self.assertEqual(self.lib.litenpu_sched_add_job(sched_buf.addr, spec_2a.pack(), None), LITENPU_OK)
+        self.assertEqual(self.lib.litenpu_sched_step(sched_buf.addr, None), LITENPU_OK)
+        _, slots_2a = unpack_job_table(ddr.read_bytes(64 + 8 * 64, tbl_off))
+        self.assertEqual(slots_2a[1].result_rc, LITENPU_OK)
+        np.testing.assert_array_equal(np.frombuffer(ddr.read_bytes(16, io_off + 576), dtype=np.int8), x0_s + x1_s)
+        np.testing.assert_array_equal(np.frombuffer(ddr.read_bytes(16, arn_off + 192), dtype=np.int8), x0_s * x1_s)
+
+        x0_ar = rng.integers(-7, 8, size=(16,), dtype=np.int8)
+        x1_ar = rng.integers(-7, 8, size=(16,), dtype=np.int8)
+        ctypes.memmove(ddr.addr + arn_off + 0, x0_ar.tobytes(), 16)
+        ctypes.memmove(ddr.addr + arn_off + 64, x1_ar.tobytes(), 16)
+        spec_2b = JobDesc(
+            job_id=103, priority=1, flags=int(JobFlags.MULTI_IO),
+            pkg_addr=pkg_2in_off, pkg_bytes=len(multi_pkg),
+            input_addr=0, output_addr=0,
+            arena_addr=arn_off, arena_bytes=4096,
+        )
+        self.assertEqual(self.lib.litenpu_sched_add_job(sched_buf.addr, spec_2b.pack(), None), LITENPU_OK)
+        self.assertEqual(self.lib.litenpu_sched_step(sched_buf.addr, None), LITENPU_OK)
+        _, slots_2b = unpack_job_table(ddr.read_bytes(64 + 8 * 64, tbl_off))
+        self.assertEqual(slots_2b[2].result_rc, LITENPU_OK)
+        np.testing.assert_array_equal(np.frombuffer(ddr.read_bytes(16, arn_off + 128), dtype=np.int8), x0_ar + x1_ar)
+        np.testing.assert_array_equal(np.frombuffer(ddr.read_bytes(16, arn_off + 192), dtype=np.int8), x0_ar * x1_ar)
+
+        # > LITENPU_SCHED_MAX_MULTI_IO (32) rejected with LITENPU_ERR_INVALID_ARG.
+        b_33 = [b_1in[0]] + [
+            PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(DType.INT8), arena_offset=64, byte_size=16, name=f"y{i}")
+            for i in range(33)
+        ]
+        pl_33 = ly_1in + b"\x00" * (wo_1in - (PackageHeader.SIZE_BYTES + len(ly_1in))) + epi_blob + pack_package_io_bindings(b_33)
+        pkg_33 = PackageHeader(
+            magic=LITENPU_PKG_MAGIC, abi_version=LITENPU_PKG_ABI_VERSION, flags=pack_package_flags(0, 8),
+            num_layers=2, arena_bytes=256,
+            input_offset=0, input_bytes=16, output_offset=64, output_bytes=16,
+            tile_m=16, tile_n=16, tile_k=16, reserved_u8=len(b_33),
+            input_dtype=int(DType.INT8), output_dtype=int(DType.INT8),
+            weights_offset=wo_1in, weights_bytes=0,
+            epilogue_offset=wo_1in, epilogue_bytes=len(epi_blob),
+            payload_crc32=compute_crc32(pl_33),
+        ).pack() + pl_33
+        pkg_33_off = 0x1A000
+        ctypes.memmove(ddr.addr + pkg_33_off, pkg_33, len(pkg_33))
+        spec_33 = JobDesc(
+            job_id=104, priority=1, flags=int(JobFlags.MULTI_IO),
+            pkg_addr=pkg_33_off, pkg_bytes=len(pkg_33),
+            input_addr=0, output_addr=0,
+            arena_addr=arn_off, arena_bytes=4096,
+        )
+        self.assertEqual(self.lib.litenpu_sched_add_job(sched_buf.addr, spec_33.pack(), None), LITENPU_OK)
+        self.assertEqual(self.lib.litenpu_sched_step(sched_buf.addr, None), LITENPU_ERR_INVALID_ARG)
+        _, slots_33 = unpack_job_table(ddr.read_bytes(64 + 8 * 64, tbl_off))
+        self.assertEqual(slots_33[3].state, int(JobState.ERROR))
+        self.assertEqual(slots_33[3].result_rc, LITENPU_ERR_INVALID_ARG)
+
+        # 5. CONCAT invalid `aux_u16`, RESIZE_BILINEAR `out_c == 0` / `in_c != out_c`, `out_onchip` + compaction, ARGMAX, PRELU.
+        cat_arena = AlignedBuffer(4096)
+        for bad_concat in (
+            LayerDesc(op_type=int(OpType.CONCAT), flags=0, in_h=2, in_w=2, in_c=16, out_h=4, out_w=2, out_c=16, reserved3=3, reserved5=SUBFLAG_AXIS_H),
+            LayerDesc(op_type=int(OpType.CONCAT), flags=int(LayerFlags.HW_ACCELERATED), in_h=2, in_w=2, in_c=16, out_h=4, out_w=2, out_c=16, reserved3=3, reserved5=SUBFLAG_AXIS_H),
+            LayerDesc(op_type=int(OpType.CONCAT), flags=0, in_h=2, in_w=2, in_c=16, out_h=2, out_w=4, out_c=16, reserved3=3, reserved5=SUBFLAG_AXIS_W),
+            LayerDesc(op_type=int(OpType.CONCAT), flags=0, in_h=2, in_w=2, in_c=16, out_h=2, out_w=2, out_c=32, reserved3=20, reserved5=0x00),
+            LayerDesc(op_type=int(OpType.CONCAT), flags=0, in_h=2, in_w=2, in_c=16, out_h=2, out_w=2, out_c=16, reserved3=0, reserved5=(SUBFLAG_AXIS_H | SUBFLAG_AXIS_W)),
+        ):
+            p_cat = _assemble_pkg([bad_concat], b"", b"", 4096, 0, 64, 512, 64)
+            p_buf = AlignedBuffer(len(p_cat), p_cat)
+            self.assertEqual(
+                self.lib.litenpu_init(ctypes.byref(ctx), p_buf.addr, len(p_cat), cat_arena.addr, 4096),
+                LITENPU_ERR_BOUNDS,
+            )
+
+        for oc_bad in (0, 8):
+            rs_bad_desc = LayerDesc(
+                op_type=int(OpType.RESIZE_BILINEAR),
+                in_h=2, in_w=2, in_c=4, out_h=2, out_w=2, out_c=oc_bad,
+            )
+            self.assertEqual(
+                self.lib.litenpu_resize_bilinear_nhwc_ex(
+                    ctypes.create_string_buffer(rs_bad_desc.pack(), 64), 4, 8, pad_src.addr, pad_dst.addr, None
+                ),
+                LITENPU_ERR_BOUNDS,
+            )
+            p_rs = _assemble_pkg([rs_bad_desc], b"", b"", 512, 0, 16, 64, 16)
+            self.assertEqual(
+                self.lib.litenpu_init(
+                    ctypes.byref(ctx), AlignedBuffer(len(p_rs), p_rs).addr, len(p_rs), arena_buf.addr, 512
+                ),
+                LITENPU_ERR_BOUNDS,
+            )
+
+        # `out_onchip` disallowed when CPU row compaction will run.
+        caps_oc = CHwCaps(
+            abi_version=LITENPU_HW_ABI_VERSION, simd_k=8, lanes_n=8, dma_bytes=16,
+            tile_m=16, tile_n=16, tile_k=16, num_engines=1,
+            dtype_mask=(1 << int(DType.INT8)) | (1 << int(DType.UINT8)),
+            feature_mask=0x0F, onchip_arena_bytes=65536,
+        )
+        self.lib.litenpu_hal_sw_set_caps(ctypes.byref(caps_oc))
+        w_oc, e_oc, n_oc, k_oc = _build_hw_layer_blobs(rng, 4, 16, 0, HardwareConfig())
+        ly_oc = LayerDesc(
+            op_type=int(OpType.GEMM), flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
+            out_dtype=(int(DType.INT8) | 0x8000),  # LITENPU_LAYER_SPACE_OUT_ONCHIP
+            in_h=2, in_w=1, in_c=16, out_h=2, out_w=1, out_c=4,
+            m_padded=16, n_padded=n_oc, k_padded=k_oc,
+            in_arena_off=0, out_arena_off=0,
+        )
+        p_oc = _assemble_pkg([ly_oc], w_oc, e_oc, 512, 0, 32, 0, 8)
+        p_oc_buf = AlignedBuffer(len(p_oc), p_oc)
+        self.assertEqual(
+            self.lib.litenpu_init(ctypes.byref(ctx), p_oc_buf.addr, len(p_oc), arena_buf.addr, 512),
+            LITENPU_ERR_BOUNDS,
+        )
+        self.lib.litenpu_hal_sw_reset_default_caps()
+
+        # ARGMAX UINT8 clamps to 255 (not 127) and rejects `in_rows > out_rows`.
+        self.lib.litenpu_argmax_ex.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
+        self.lib.litenpu_argmax_ex.restype = ctypes.c_int
+        am_arr = np.zeros((300,), dtype=np.uint8)
+        am_arr[270] = 250
+        am_in = AlignedBuffer(320, am_arr.tobytes())
+        am_out = AlignedBuffer(64)
+        am_u8 = LayerDesc(
+            op_type=int(OpType.ARGMAX), in_dtype=int(DType.UINT8), out_dtype=int(DType.UINT8),
+            in_h=1, in_w=1, in_c=300, out_h=1, out_w=1, out_c=1,
+        )
+        self.assertEqual(
+            self.lib.litenpu_argmax_ex(ctypes.create_string_buffer(am_u8.pack(), 64), 300, am_in.addr, am_out.addr),
+            LITENPU_OK,
+        )
+        self.assertEqual(am_out.read_bytes(1)[0], 255)
+        am_bad = LayerDesc(op_type=int(OpType.ARGMAX), in_h=2, in_w=2, in_c=4, out_h=1, out_w=2, out_c=1)
+        self.assertEqual(
+            self.lib.litenpu_argmax_ex(ctypes.create_string_buffer(am_bad.pack(), 64), 4, am_in.addr, am_out.addr),
+            LITENPU_ERR_BOUNDS,
+        )
+
+        # PRELU `rshift > 62` rejected safely without shift UB.
+        self.lib.litenpu_prelu_ex.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        self.lib.litenpu_prelu_ex.restype = ctypes.c_int
+        pr_desc = LayerDesc(op_type=int(OpType.PRELU), in_h=1, in_w=1, in_c=4, out_h=1, out_w=1, out_c=4)
+        pr_epi = ChannelEpilogue(0, 1 << 20, 63).pack()
+        pr_slopes = np.zeros((4,), dtype=np.int32).tobytes()
+        self.assertEqual(
+            self.lib.litenpu_prelu_ex(
+                ctypes.create_string_buffer(pr_desc.pack(), 64), 4, 4,
+                am_in.addr, ctypes.create_string_buffer(pr_slopes, 16), am_out.addr,
+                ctypes.create_string_buffer(pr_epi, 16),
+            ),
+            LITENPU_ERR_BOUNDS,
+        )
+
+        # 6. GQA BMM (`kv_rep > 1`) CPU 0-ULP + non-divisible `batch % kv_rep` rejection.
+        self.lib.litenpu_bmm_ex.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        self.lib.litenpu_bmm_ex.restype = ctypes.c_int
+        gqa_b, gqa_kv_rep, gqa_m, gqa_k, gqa_n = 4, 2, 3, 8, 5
+        a_gqa = rng.integers(-12, 13, size=(gqa_b, gqa_m, gqa_k), dtype=np.int8)
+        b_gqa = rng.integers(-12, 13, size=(gqa_b // gqa_kv_rep, gqa_k, gqa_n), dtype=np.int8)
+        m_bmm, r_bmm = quantize_multiplier(0.25)
+        epi_bmm = ChannelEpilogue(0, int(m_bmm), int(r_bmm)).pack()
+        gqa_desc = LayerDesc(
+            op_type=int(OpType.BATCHED_MATMUL),
+            in_h=gqa_b, in_w=gqa_m, in_c=gqa_k,
+            out_h=gqa_b, out_w=gqa_m, out_c=gqa_n,
+            kernel_packed=gqa_kv_rep, reserved3=gqa_b,
+            clamp_min=-128, clamp_max=127,
+        )
+        gqa_in_a = AlignedBuffer(256, a_gqa.tobytes())
+        gqa_in_b = AlignedBuffer(256, b_gqa.tobytes())
+        gqa_out = AlignedBuffer(256)
+        self.assertEqual(
+            self.lib.litenpu_bmm_ex(
+                ctypes.create_string_buffer(gqa_desc.pack(), 64),
+                gqa_k, gqa_n, gqa_n,
+                gqa_in_a.addr,
+                gqa_in_b.addr,
+                gqa_out.addr,
+                ctypes.create_string_buffer(epi_bmm, 16),
+                None,
+            ),
+            LITENPU_OK,
+        )
+        got_gqa = np.frombuffer(gqa_out.read_bytes(gqa_b * gqa_m * gqa_n), dtype=np.int8).reshape(gqa_b, gqa_m, gqa_n)
+        exp_gqa = np.zeros_like(got_gqa)
+        rnd_bmm = (1 << (int(r_bmm) - 1)) if int(r_bmm) > 0 else 0
+        for bh in range(gqa_b):
+            acc = a_gqa[bh].astype(np.int64) @ b_gqa[bh // gqa_kv_rep].astype(np.int64)
+            scaled = (acc * int(m_bmm) + rnd_bmm) >> int(r_bmm)
+            exp_gqa[bh] = np.clip(scaled, -128, 127).astype(np.int8)
+        np.testing.assert_array_equal(got_gqa, exp_gqa)
+        bad_gqa = LayerDesc(
+            op_type=int(OpType.BATCHED_MATMUL),
+            in_h=3, in_w=gqa_m, in_c=gqa_k, out_h=3, out_w=gqa_m, out_c=gqa_n,
+            kernel_packed=2, reserved3=3,
+        )
+        self.assertEqual(
+            self.lib.litenpu_bmm_ex(
+                ctypes.create_string_buffer(bad_gqa.pack(), 64),
+                gqa_k, gqa_n, gqa_n, am_in.addr, am_in.addr, gqa_out.addr,
+                ctypes.create_string_buffer(epi_bmm, 16), None,
+            ),
+            LITENPU_ERR_BOUNDS,
+        )
+
+        # 7. Bake-capture overflow safety (`reserve_ring_slot` must not emit to `s_cmd_ring_buf` or HW).
+        self.lib.litenpu_hw_reset_batch.argtypes = []
+        self.lib.litenpu_hw_reset_batch.restype = None
+        self.lib.litenpu_hw_pending_batch_count.argtypes = []
+        self.lib.litenpu_hw_pending_batch_count.restype = ctypes.c_uint32
+        self.lib.litenpu_hw_begin_bake_capture.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self.lib.litenpu_hw_begin_bake_capture.restype = None
+        self.lib.litenpu_hw_end_bake_capture.argtypes = [ctypes.POINTER(ctypes.c_bool)]
+        self.lib.litenpu_hw_end_bake_capture.restype = ctypes.c_uint32
+        self.lib.litenpu_hw_run_gemm_group.argtypes = [
+            ctypes.POINTER(CContext), ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32,
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint8),
+        ]
+        self.lib.litenpu_hw_run_gemm_group.restype = ctypes.c_int
+
+        w_bk, e_bk, n_bk, k_bk = _build_hw_layer_blobs(rng, 32, 16, 0, HardwareConfig())
+        ly_bk = LayerDesc(
+            op_type=int(OpType.GEMM), flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
+            in_h=32, in_w=1, in_c=16, out_h=32, out_w=1, out_c=32,
+            m_padded=32, n_padded=n_bk, k_padded=k_bk,
+            in_arena_off=0, out_arena_off=1024, weight_pkg_off=0, epilogue_pkg_off=0,
+        )
+        p_bk = _assemble_pkg([ly_bk], w_bk, e_bk, 4096, 0, 512, 1024, 1024)
+        bk_arena = AlignedBuffer(4096)
+        bk_pkg_buf = AlignedBuffer(len(p_bk), p_bk)
+        bk_ctx = CContext()
+        self.assertEqual(
+            self.lib.litenpu_init(
+                ctypes.byref(bk_ctx), bk_pkg_buf.addr, len(p_bk), bk_arena.addr, 4096
+            ),
+            LITENPU_OK,
+        )
+        self.lib.litenpu_hal_reset_perf()
+        self.lib.litenpu_hw_reset_batch()
+        bake_pool = AlignedBuffer(4 * 64)
+        self.lib.litenpu_hw_begin_bake_capture(bake_pool.addr, 2)  # 4 tiles needed -> overflows on 3rd tile
+        eng_mask = ctypes.c_uint8(0)
+        rc_bk = self.lib.litenpu_hw_run_gemm_group(
+            ctypes.byref(bk_ctx), ctypes.create_string_buffer(ly_bk.pack(), 64),
+            bk_arena.addr, 16,
+            ctypes.create_string_buffer(w_bk, len(w_bk)),
+            ctypes.create_string_buffer(e_bk, len(e_bk)),
+            None, bk_arena.addr + 1024, 32, 32, ctypes.byref(eng_mask),
+        )
+        self.assertEqual(rc_bk, LITENPU_ERR_BOUNDS)
+        self.assertEqual(self.lib.litenpu_hw_pending_batch_count(), 0)
+        ovf_flag = ctypes.c_bool(False)
+        captured = self.lib.litenpu_hw_end_bake_capture(ctypes.byref(ovf_flag))
+        self.assertTrue(ovf_flag.value)
+        self.assertEqual(captured, 2)
+        perf_bk = CHalPerf()
+        self.lib.litenpu_hal_get_perf(ctypes.byref(perf_bk))
+        self.assertEqual(perf_bk.tile_dispatches, 0)
+        self.lib.litenpu_hw_reset_batch()
+
+
+    def _pkg_with_bindings(self, base_pkg: bytes, bindings, **hdr_overrides) -> bytes:
+        """Re-seal `base_pkg` with an `PackageIOBinding` trailer (canonical offset) and header overrides."""
+        hdr = PackageHeader.unpack(base_pkg[:PackageHeader.SIZE_BYTES])
+        payload = base_pkg[PackageHeader.SIZE_BYTES:package_expected_bytes(hdr)]
+        hdr.reserved_u8 = len(bindings)
+        full = payload + pack_package_io_bindings(bindings)
+        for k, v in hdr_overrides.items():
+            setattr(hdr, k, v)
+        hdr.payload_crc32 = compute_crc32(full)
+        return hdr.pack() + full
+
+    def test_11_package_abi_v4_simd_k_trailer_and_bounded_length_gates(self):
+        lib = self.lib
+        lib.litenpu_hal_sw_reset_default_caps()
+        nop_layer = LayerDesc(
+            op_type=int(OpType.NOP), flags=int(LayerFlags.NONE),
+            in_h=1, in_w=1, in_c=16, out_h=1, out_w=1, out_c=16, in_arena_off=0, out_arena_off=0,
+        )
+        valid = _assemble_pkg(
+            layers=[nop_layer], weights_blob=b"", epilogue_blob=b"", arena_bytes=256,
+            input_offset=0, input_bytes=16, output_offset=0, output_bytes=16,
+        )
+        arena = AlignedBuffer(256)
+
+        def init_pkg(pkg: bytes, max_bytes: int | None = None) -> int:
+            buf = AlignedBuffer(len(pkg) + 64, pkg)
+            ctx = CContext()
+            return lib.litenpu_init(
+                ctypes.byref(ctx), buf.addr, len(pkg) if max_bytes is None else max_bytes, arena.addr, 256
+            )
+
+        self.assertEqual(init_pkg(valid), LITENPU_OK)
+        hdr = PackageHeader.unpack(valid[:64])
+        self.assertEqual((hdr.abi_version, hdr.simd_k), (LITENPU_PKG_ABI_VERSION, 8))
+
+        # Legacy v3 package (reserved_u8 meant simd_k) -> BAD_ABI.
+        legacy = bytearray(valid)
+        legacy[4:8] = (3).to_bytes(4, "little")
+        self.assertEqual(init_pkg(bytes(legacy)), LITENPU_ERR_BAD_ABI)
+
+        # simd_k mismatch -> HW_CAPS_MISMATCH; wildcard (0) accepted.
+        mism = bytearray(valid)
+        mism[9] = 4  # flags[15:8]
+        self.assertEqual(init_pkg(bytes(mism)), LITENPU_ERR_HW_CAPS_MISMATCH)
+        wild = bytearray(valid)
+        wild[9] = 0
+        self.assertEqual(init_pkg(bytes(wild)), LITENPU_OK)
+
+        # Degenerate / inconsistent HW geometry is rejected.
+        for kw in (dict(simd_k=0), dict(lanes_n=0), dict(simd_k=7), dict(lanes_n=5)):
+            fields = dict(
+                abi_version=LITENPU_HW_ABI_VERSION, simd_k=8, lanes_n=8, dma_bytes=16,
+                tile_m=16, tile_n=16, tile_k=16, num_engines=1,
+                dtype_mask=(1 << int(DType.INT8)) | (1 << int(DType.UINT8)),
+            )
+            fields.update(kw)
+            lib.litenpu_hal_sw_set_caps(ctypes.byref(CHwCaps(**fields)))
+            self.assertEqual(init_pkg(bytes(wild)), LITENPU_ERR_HW_CAPS_MISMATCH, str(kw))
+        lib.litenpu_hal_sw_reset_default_caps()
+
+        # Bounded length: pkg_max_bytes == 0 (old "derive") is rejected; so is src_max_bytes == 0.
+        self.assertEqual(init_pkg(valid, 0), LITENPU_ERR_PKG_TRUNCATED)
+        src = AlignedBuffer(len(valid), valid)
+        dst = AlignedBuffer(len(valid))
+        loaded = ctypes.c_size_t(0)
+        self.assertEqual(
+            lib.litenpu_load_from_memory(src.addr, 0, dst.addr, len(valid), ctypes.byref(loaded)),
+            LITENPU_ERR_PKG_TRUNCATED,
+        )
+        self.assertEqual(
+            lib.litenpu_load_from_memory(src.addr, len(valid), dst.addr, len(valid), ctypes.byref(loaded)),
+            LITENPU_OK,
+        )
+
+        # Truncated trailer (reserved_u8 = 3 but no trailer present) and reserved_u8 >= 128 -> PKG_TRUNCATED.
+        trunc = bytearray(valid)
+        trunc[39] = 3
+        self.assertEqual(init_pkg(bytes(trunc)), LITENPU_ERR_PKG_TRUNCATED)
+        self.assertEqual(
+            lib.litenpu_load_from_memory(
+                AlignedBuffer(len(trunc), bytes(trunc)).addr, len(trunc), dst.addr, len(valid), ctypes.byref(loaded)
+            ),
+            LITENPU_ERR_PKG_TRUNCATED,
+        )
+        big = bytearray(valid + bytes(128 * 64))
+        big[39] = 128
+        self.assertEqual(init_pkg(bytes(big)), LITENPU_ERR_PKG_TRUNCATED)
+
+        # Weights / epilogue blobs may not overlap the layer table.
+        ovl = bytearray(valid)
+        ovl[52:56] = (64).to_bytes(4, "little")   # epilogue_offset (hdr byte 52) < layers_end
+        ovl[56:60] = (64).to_bytes(4, "little")   # epilogue_bytes (hdr byte 56)
+        self.assertEqual(init_pkg(bytes(ovl)), LITENPU_ERR_BOUNDS)
+
+        # Multi-IO: INT32 outputs (hdr + binding) are accepted; unsupported binding dtype is rejected.
+        io_ok = [
+            PackageIOBinding(direction=IO_DIR_INPUT,  dtype=int(DType.INT8),  arena_offset=0,  byte_size=16, name="x"),
+            PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(DType.INT32), arena_offset=64, byte_size=64, name="y"),
+        ]
+        pkg_i32 = self._pkg_with_bindings(valid, io_ok, output_dtype=int(DType.INT32))
+        self.assertEqual(init_pkg(pkg_i32), LITENPU_OK)
+        io_bad = [io_ok[0], PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(DType.FP16), arena_offset=64, byte_size=32, name="y")]
+        self.assertEqual(init_pkg(self._pkg_with_bindings(valid, io_bad)), LITENPU_ERR_UNSUPPORTED_DTYPE)
+        # Header output dtype outside {INT8, UINT8, INT32} is rejected.
+        bad_out = bytearray(valid)
+        bad_out[41] = int(DType.FP16)
+        self.assertEqual(init_pkg(bytes(bad_out)), LITENPU_ERR_UNSUPPORTED_DTYPE)
 
 
 if __name__ == "__main__":

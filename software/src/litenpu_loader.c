@@ -8,6 +8,7 @@
  * and Framed "LXSL" Runtime Serial Loader with CRC32 + ACK/NAK flow control (Unit U6).
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 
 #include "litenpu_runtime.h"
@@ -73,7 +74,7 @@ int litenpu_load_from_memory(
     if (((uintptr_t)dst_addr & (LITENPU_ALIGN_BYTES - 1u)) != 0u) {
         return LITENPU_ERR_ALIGNMENT;
     }
-    if (src_max_bytes != 0u && src_max_bytes < sizeof(litenpu_pkg_header_t)) {
+    if (src_max_bytes < sizeof(litenpu_pkg_header_t)) { /* includes 0: unbounded length is not allowed */
         return LITENPU_ERR_PKG_TRUNCATED;
     }
 
@@ -82,15 +83,20 @@ int litenpu_load_from_memory(
     if (hdr.magic != LITENPU_PKG_MAGIC) {
         return LITENPU_ERR_BAD_MAGIC;
     }
-    if (hdr.abi_version != LITENPU_ABI_VERSION) {
+    if (hdr.abi_version != LITENPU_PKG_ABI_VERSION) {
         return LITENPU_ERR_BAD_ABI;
     }
 
-    size_t pkg_bytes = litenpu_pkg_expected_bytes(&hdr);
+    uint32_t pkg_total = 0u;
+    int layout_rc = litenpu_pkg_layout(&hdr, NULL, NULL, &pkg_total);
+    if (layout_rc != LITENPU_OK) {
+        return layout_rc;
+    }
+    size_t pkg_bytes = (size_t)pkg_total;
     if (pkg_bytes < sizeof(litenpu_pkg_header_t)) {
         return LITENPU_ERR_PKG_TRUNCATED;
     }
-    if (src_max_bytes != 0u && pkg_bytes > src_max_bytes) {
+    if (pkg_bytes > src_max_bytes) {
         return LITENPU_ERR_PKG_TRUNCATED;
     }
     if (pkg_bytes > dst_capacity) {
@@ -213,6 +219,7 @@ int litenpu_serial_load_buffer(
     uint16_t expected_seq = 0u;
     uint8_t  locked_cmd   = 0u;
     uint32_t retries      = 0u;
+    bool     started      = false;
 
     for (;;) {
         uint8_t  cmd         = 0u;
@@ -247,9 +254,10 @@ int litenpu_serial_load_buffer(
         }
 
         /* Validate sequence continuity and total_bytes consistency across chunks */
-        if (expected_seq == 0u) {
+        if (!started) {
             if (seq != 0u || (size_t)total_bytes > dst_capacity ||
-                (size_t)chunk_len > (size_t)total_bytes) {
+                (size_t)chunk_len > (size_t)total_bytes ||
+                (total_bytes > 0u && chunk_len == 0u)) {
                 putc_fn((uint8_t)LITENPU_SERIAL_NAK);
                 if (++retries > max_retries) {
                     return LITENPU_ERR_BOUNDS;
@@ -258,9 +266,11 @@ int litenpu_serial_load_buffer(
             }
             locked_cmd   = cmd;
             expected_tot = (size_t)total_bytes;
+            started      = true;
         } else {
             if (cmd != locked_cmd || seq != expected_seq ||
                 (size_t)total_bytes != expected_tot ||
+                chunk_len == 0u ||
                 (offset + (size_t)chunk_len) > expected_tot) {
                 putc_fn((uint8_t)LITENPU_SERIAL_NAK);
                 if (++retries > max_retries) {
@@ -303,7 +313,7 @@ static int litex_hw_uart_getc(uint8_t *ch, uint32_t timeout_loops)
         }
     }
     *ch = (uint8_t)uart_rxtx_read();
-    uart_ev_pending_write(1u);
+    uart_ev_pending_write(2u); /* UART_EV_RX = bit 1 */
     return LITENPU_OK;
 }
 

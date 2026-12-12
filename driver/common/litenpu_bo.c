@@ -55,6 +55,26 @@ __attribute__((weak)) const litenpu_kernel_backend_ops_t *litenpu_npu_dev_match_
 #endif
 #endif
 
+#if defined(LITENPU_LINK_LINUX_BACKENDS) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
+LITENPU_API int litenpu_linux_init(void);
+
+static void litenpu_ensure_linux_backends_linked(void)
+{
+    static uint32_t inited = 0u;
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4)
+    if (__atomic_load_n(&inited, __ATOMIC_ACQUIRE) == 0u) {
+        (void)litenpu_linux_init();
+        __atomic_store_n(&inited, 1u, __ATOMIC_RELEASE);
+    }
+#else
+    if (inited == 0u) {
+        (void)litenpu_linux_init();
+        inited = 1u;
+    }
+#endif
+}
+#endif
+
 const litenpu_kernel_backend_ops_t *litenpu_get_kernel_backend_ops(
     const litenpu_backend_ops_t *ops)
 {
@@ -315,6 +335,10 @@ int litenpu_open_uri(
     }
     *dev_out = NULL;
 
+#if defined(LITENPU_LINK_LINUX_BACKENDS) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
+    litenpu_ensure_linux_backends_linked();
+#endif
+
     ops = litenpu_resolve_uri_backend(uri, &scheme_len);
     if (ops == NULL) {
         return (scheme_len == 0u) ? LITENPU_ERR_INVALID_ARG : LITENPU_ERR_NOT_FOUND;
@@ -356,6 +380,10 @@ int litenpu_open_with_backend(
         return LITENPU_ERR_NULL_PTR;
     }
     *dev_out = NULL;
+
+#if defined(LITENPU_LINK_LINUX_BACKENDS) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
+    litenpu_ensure_linux_backends_linked();
+#endif
 
     if (!backend_ops_valid(ops)) {
         return LITENPU_ERR_INVALID_ARG;
@@ -584,7 +612,7 @@ int litenpu_open_with_backend(
     LITENPU_LOCK_INIT(&dev->lock);
     litenpu_drv_spin_init(&dev->spin);
 
-    /* 5. Discover per-core capabilities & verify ABI version (`3`). */
+    /* 5. Discover per-core capabilities & verify HW ABI version (`3`) + geometry. */
     for (i = 0u; i < num_cores; ++i) {
         rc = ops->get_core_topology(bctx, i, &dev->cores[i].caps);
         if (rc != LITENPU_OK) {
@@ -593,10 +621,20 @@ int litenpu_open_with_backend(
             return rc;
         }
         dev->cores[i].caps.core_id = i;
-        if (dev->cores[i].caps.abi_version != (uint8_t)LITENPU_ABI_VERSION) {
+        /* Hardware ABI (`CAPS0[31:24]`), independent of the model package ABI. */
+        if (dev->cores[i].caps.abi_version != (uint8_t)LITENPU_HW_ABI_VERSION) {
             LITENPU_LOCK_DESTROY(&dev->lock);
             release_device_pools(dev);
             return LITENPU_ERR_BAD_ABI;
+        }
+        /* Geometry gate: weights are packed per (simd_k, lanes_n) group; reject degenerate caps. */
+        if (dev->cores[i].caps.simd_k == 0u || dev->cores[i].caps.lanes_n == 0u ||
+            dev->cores[i].caps.tile_k == 0u || dev->cores[i].caps.tile_n == 0u ||
+            (dev->cores[i].caps.tile_k % dev->cores[i].caps.simd_k) != 0u ||
+            (dev->cores[i].caps.tile_n % dev->cores[i].caps.lanes_n) != 0u) {
+            LITENPU_LOCK_DESTROY(&dev->lock);
+            release_device_pools(dev);
+            return LITENPU_ERR_HW_CAPS_MISMATCH;
         }
         if (dev->cores[i].caps.phys_addr_bits == 0u) {
             dev->cores[i].caps.phys_addr_bits = (uint8_t)LITENPU_PHYS_ADDR_BITS;
@@ -1225,6 +1263,8 @@ const char *litenpu_strerror(int err_code)
 int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
 {
     uint16_t saved_idx;
+    uint8_t saved_space;
+    uint32_t saved_core;
 
     if (dev == NULL || bo == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -1253,13 +1293,52 @@ int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
         return LITENPU_ERR_BUSY;
     }
 
-    if (bo->space_id != (uint8_t)LITENPU_SPACE_ONCHIP && bo->is_imported == 0u) {
+    saved_space = bo->space_id;
+    saved_core  = bo->owner_core;
+    if (saved_space != (uint8_t)LITENPU_SPACE_ONCHIP && bo->is_imported == 0u) {
         dev->ops->mem_free64(dev->bctx, bo->dev_addr, bo->host_ptr, bo->alloc_bytes);
     }
 
     saved_idx = bo->slot_index;
     litenpu_drv_memzero(bo, sizeof(*bo));
     bo->slot_index = saved_idx;
+
+    /* Rewind on-chip bump pointer to remaining high-water mark (0 when active count == 0). */
+    if (saved_space == (uint8_t)LITENPU_SPACE_ONCHIP && saved_core < dev->num_cores) {
+        uint64_t max_end = 0ULL;
+        uint32_t i;
+        if (dev->bo_chunks != NULL) {
+            const litenpu_bo_chunk_t *chunk = dev->bo_chunks;
+            while (chunk != NULL) {
+                for (i = 0u; i < chunk->cap; ++i) {
+                    const litenpu_bo_t *other = &chunk->slots[i];
+                    if (other->in_use != 0u && other->is_subview == 0u &&
+                        other->space_id == (uint8_t)LITENPU_SPACE_ONCHIP &&
+                        other->owner_core == saved_core) {
+                        uint64_t end = other->dev_addr + other->alloc_bytes;
+                        if (end > max_end) {
+                            max_end = end;
+                        }
+                    }
+                }
+                chunk = chunk->next;
+            }
+        } else if (dev->bo_slots != NULL) {
+            for (i = 0u; i < dev->bo_slot_cap; ++i) {
+                const litenpu_bo_t *other = &dev->bo_slots[i];
+                if (other->in_use != 0u && other->is_subview == 0u &&
+                    other->space_id == (uint8_t)LITENPU_SPACE_ONCHIP &&
+                    other->owner_core == saved_core) {
+                    uint64_t end = other->dev_addr + other->alloc_bytes;
+                    if (end > max_end) {
+                        max_end = end;
+                    }
+                }
+            }
+        }
+        dev->cores[saved_core].onchip_bump_off = max_end;
+    }
+
     litenpu_dev_unlock(dev);
     return LITENPU_OK;
 }

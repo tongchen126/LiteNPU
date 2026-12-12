@@ -386,6 +386,19 @@ def _decompose_conv_transpose_layers(
     return out_layers, out_tensors
 
 
+def _linear_needs_pointwise(layer: LayerIR) -> bool:
+    """Return True when a GEMM/CONV2D layer requires `HWFeature.POINTWISE` (matches `lowering.py`)."""
+    is_w4  = layer.w_dtype in (DType.INT4, DType.UINT4)
+    pre_dt = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
+    return (
+        layer.in_dtype == DType.UINT8 or
+        layer.w_dtype == DType.UINT8 or
+        pre_dt == DType.UINT8 or
+        layer.fused_lut or
+        ((not is_w4) and layer.asym_w_zp != 0)
+    )
+
+
 def _insert_spatial2d_entry_pad_if_needed(
     layers: list[LayerIR],
     tensors: dict[str, TensorIR],
@@ -416,8 +429,7 @@ def _insert_spatial2d_entry_pad_if_needed(
                 return False
             if ly.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
                 return False
-            pre_dt = ly.pre_lut_dtype if (ly.fused_lut and ly.pre_lut_dtype is not None) else ly.out_dtype
-            if (ly.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or ly.asym_w_zp != 0 or ly.fused_lut) and HWFeature.POINTWISE not in hw_config.features:
+            if _linear_needs_pointwise(ly) and HWFeature.POINTWISE not in hw_config.features:
                 return False
             kh, kw       = ly.kernel_shape
             sh, sw       = ly.strides
@@ -768,10 +780,7 @@ def _is_direct_hw_gemm_consumer(layer: LayerIR, hw_config: HardwareConfig) -> bo
         return False
     if layer.w_dtype in (DType.INT4, DType.UINT4) and HWFeature.LOWBIT not in hw_config.features:
         return False
-    pre_dt = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
-    if (layer.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or layer.asym_w_zp != 0 or layer.fused_lut) and (
-        HWFeature.POINTWISE not in hw_config.features
-    ):
+    if _linear_needs_pointwise(layer) and HWFeature.POINTWISE not in hw_config.features:
         return False
     if max(1, int(layer.group)) != 1:
         return False
@@ -824,8 +833,7 @@ def _compute_tile_blocked_roots(
             continue
         if prod.w_dtype in (DType.INT4, DType.UINT4) and not has_lowbit:
             continue
-        pre_dt = prod.pre_lut_dtype if (prod.fused_lut and prod.pre_lut_dtype is not None) else prod.out_dtype
-        if (prod.in_dtype == DType.UINT8 or pre_dt == DType.UINT8 or prod.asym_w_zp != 0 or prod.fused_lut) and not has_pw:
+        if _linear_needs_pointwise(prod) and not has_pw:
             continue
         if max(1, int(prod.group)) != 1:
             continue
@@ -883,6 +891,8 @@ def _compute_pad64_roots(
             continue
         prod = prods[0]
         if prod.op_type in (OpType.GLOBAL_AVGPOOL2D, OpType.GLOBAL_MAXPOOL2D, OpType.ARGMAX, OpType.CONV_TRANSPOSE2D):
+            continue
+        if tensors[prod.output].dtype not in (DType.INT8, DType.UINT8):
             continue
         if (
             prod.op_type == OpType.TRANSPOSE_2D and
@@ -1252,12 +1262,7 @@ def _classify_layer_hw_io(
 
     if layer.op_type in (OpType.CONV2D, OpType.GEMM):
         is_w4    = layer.w_dtype in (DType.INT4, DType.UINT4)
-        needs_pw = (
-            layer.in_dtype == DType.UINT8 or
-            pre_dt == DType.UINT8 or
-            layer.asym_w_zp != 0 or
-            layer.fused_lut
-        )
+        needs_pw = _linear_needs_pointwise(layer)
         can_hw   = ((not is_w4) or has_lowbit) and ((not needs_pw) or has_pointwise)
         if not can_hw:
             return False, False, 1.0
@@ -1680,13 +1685,7 @@ def _plan_static_arena(
             in_is_tb      = r_in in tb_roots
             src_s         = _tensor_root_stride(layer.in_c, tn, in_is_strided, in_is_p64)
             is_w4_lin     = layer.w_dtype in (DType.INT4, DType.UINT4)
-            pre_dt_lin    = layer.pre_lut_dtype if (layer.fused_lut and layer.pre_lut_dtype is not None) else layer.out_dtype
-            needs_pw_lin  = (
-                layer.in_dtype == DType.UINT8 or
-                pre_dt_lin == DType.UINT8 or
-                layer.asym_w_zp != 0 or
-                layer.fused_lut
-            )
+            needs_pw_lin  = _linear_needs_pointwise(layer)
             can_hw_lin = (
                 ((not is_w4_lin) or (HWFeature.LOWBIT in hw_config.features)) and
                 ((not needs_pw_lin) or (HWFeature.POINTWISE in hw_config.features))

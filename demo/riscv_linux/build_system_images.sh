@@ -9,7 +9,7 @@
 # system stack for LiteNPU Mode 4 (`demo/riscv_linux`):
 #   - Userspace `rv32ima-linux-musl-gcc` wrapper + `musl-1.2.5` sysroot + pure
 #     `rv32ima` PIC `crtbeginS.o`/`crtendS.o`
-#   - OpenSBI v1.5.1 (`FW_JUMP_ADDR=0x40000000`, `FW_JUMP_FDT_ADDR=0x40ef0000`)
+#   - OpenSBI v1.5.1 (configurable `FW_JUMP_ADDR`, `FW_JUMP_FDT_ADDR`)
 #   - Linux 6.6.63 LTS `Image` + `uio.ko` & `uio_pdrv_genirq.ko`
 #   - Minimal dynamically linked BusyBox v1.36.1 rootfs base
 #
@@ -34,6 +34,9 @@ MUSL_URL="${LITENPU_MUSL_URL:-https://musl.libc.org/releases/musl-${MUSL_VER}.ta
 BUSYBOX_URL="${LITENPU_BUSYBOX_URL:-https://busybox.net/downloads/busybox-${BUSYBOX_VER}.tar.bz2 https://sources.buildroot.net/busybox/busybox-${BUSYBOX_VER}.tar.bz2}"
 
 RAW_CACHE_DIR="${LITENPU_RISCV_CACHE_DIR:-${LITENPU_BUILD_DIR:-build}/riscv_linux_cache}"
+OPENSBI_JUMP_ADDR="${LITENPU_OPENSBI_JUMP_ADDR:-0x40000000}"
+OPENSBI_FDT_ADDR="${LITENPU_OPENSBI_FDT_ADDR:-0x40ef0000}"
+PYTHON_BIN="${PYTHON_BIN:-python3}"
 OUT_ENV_FILE=""
 PRINT_ENV=0
 JOBS="$(nproc 2>/dev/null || echo 4)"
@@ -63,11 +66,14 @@ Options:
 
 Environment Overrides:
   LITENPU_RISCV_OPENSBI_BIN    Prebuilt opensbi.bin (skips OpenSBI build)
-  LITENPU_RISCV_KERNEL_IMAGE   Prebuilt Linux Image (skips Linux build if modules dir also set)
+  LITENPU_OPENSBI_JUMP_ADDR    OpenSBI FW_JUMP_ADDR (default: 0x40000000)
+  LITENPU_OPENSBI_FDT_ADDR     OpenSBI FW_JUMP_FDT_ADDR fallback (default: 0x40ef0000)
+  LITENPU_RISCV_KERNEL_IMAGE   Prebuilt Linux Image (requires LITENPU_RISCV_MODULES_DIR too)
   LITENPU_RISCV_MODULES_DIR    Prebuilt directory containing uio.ko & uio_pdrv_genirq.ko
   LITENPU_RISCV_SYSROOT        Prebuilt RV32IMA sysroot path
   LITENPU_RISCV_BUSYBOX_ROOT   Prebuilt BusyBox rootfs base directory
   RISCV_LINUX_CROSS_COMPILE    Prebuilt userspace toolchain prefix (skips musl build)
+  PYTHON_BIN                   Python interpreter executable (default: python3)
 EOF
 }
 
@@ -128,6 +134,14 @@ resolve_path() {
         printf '%s/%s\n' "${REPO_ROOT}" "${p}"
     fi
 }
+
+if [[ ! "${OPENSBI_JUMP_ADDR}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+    die "Invalid LITENPU_OPENSBI_JUMP_ADDR: '${OPENSBI_JUMP_ADDR}' (expected hex address e.g. 0x40000000)."
+fi
+if [[ ! "${OPENSBI_FDT_ADDR}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+    die "Invalid LITENPU_OPENSBI_FDT_ADDR: '${OPENSBI_FDT_ADDR}' (expected hex address e.g. 0x40ef0000)."
+fi
+command -v "${PYTHON_BIN}" >/dev/null 2>&1 || die "Python interpreter not found: ${PYTHON_BIN}"
 
 CACHE_DIR="$(resolve_path "${RAW_CACHE_DIR}")"
 mkdir -p "${CACHE_DIR}" "${CACHE_DIR}/dl" "${CACHE_DIR}/src" "${CACHE_DIR}/build" \
@@ -251,34 +265,41 @@ else
     RV32_OBJDUMP="${CACHE_DIR}/bin/rv32ima-linux-musl-objdump"
     RV32_READELF="${CACHE_DIR}/bin/rv32ima-linux-musl-readelf"
 
-    if [[ ! -f "${CACHE_DIR}/markers/toolchain_rv32ima_v3.done" || \
+    if ! command -v riscv32-amd-linux-gnu-gcc >/dev/null 2>&1 && \
+       ! command -v riscv32-linux-gnu-gcc >/dev/null 2>&1 && \
+       ! command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 && \
+       ! command -v riscv64-unknown-linux-gnu-gcc >/dev/null 2>&1; then
+        declare -F litenpu_source_vivado >/dev/null && litenpu_source_vivado || true
+    fi
+
+    HOST_RISCV_LINUX_CC=""
+    for cand in riscv32-amd-linux-gnu-gcc riscv32-linux-gnu-gcc riscv64-linux-gnu-gcc riscv64-unknown-linux-gnu-gcc; do
+        if command -v "${cand}" >/dev/null 2>&1; then
+            HOST_RISCV_LINUX_CC="$(command -v "${cand}")"
+            break
+        fi
+    done
+    if [[ -z "${HOST_RISCV_LINUX_CC}" ]]; then
+        die "No RISC-V Linux GCC supporting -shared ELF linking found (tried riscv32-amd-linux-gnu-gcc, riscv32-linux-gnu-gcc, riscv64-linux-gnu-gcc)."
+    fi
+    HOST_LINUX_PREFIX="${HOST_RISCV_LINUX_CC%-gcc}-"
+
+    PURE_RV32IA_LIBGCC="$("${BAREMETAL_CC}" -march=rv32ima -mabi=ilp32 -print-libgcc-file-name)"
+    if [[ ! -f "${PURE_RV32IA_LIBGCC}" ]]; then
+        PURE_RV32IA_LIBGCC="$("${BAREMETAL_CC}" -march=rv32ia -mabi=ilp32 -print-libgcc-file-name)"
+    fi
+    [[ -f "${PURE_RV32IA_LIBGCC}" ]] || die "Pure rv32ia/ilp32 libgcc.a not found via ${BAREMETAL_CC}"
+    GCC_INC_DIR="$("${HOST_RISCV_LINUX_CC}" -print-file-name=include)"
+    SPECS_FILE="${RV32_SYSROOT}/lib/musl-rv32ima.specs"
+    TOOLCHAIN_MARKER="${CACHE_DIR}/markers/toolchain_rv32ima_v4.done"
+    TOOLCHAIN_KEY="sysroot=${RV32_SYSROOT}|cc=${HOST_RISCV_LINUX_CC}|libgcc=${PURE_RV32IA_LIBGCC}|inc=${GCC_INC_DIR}"
+
+    if [[ ! -f "${TOOLCHAIN_MARKER}" || \
+          "$(cat "${TOOLCHAIN_MARKER}" 2>/dev/null || true)" != "${TOOLCHAIN_KEY}" || \
+          ! -f "${SPECS_FILE}" || \
           ! -x "${RV32_CC}" || \
           ! -e "${RV32_SYSROOT}/lib/ld-musl-riscv32-sf.so.1" ]]; then
-
-        if ! command -v riscv32-amd-linux-gnu-gcc >/dev/null 2>&1 && \
-           ! command -v riscv32-linux-gnu-gcc >/dev/null 2>&1 && \
-           ! command -v riscv64-linux-gnu-gcc >/dev/null 2>&1; then
-            declare -F litenpu_source_vivado >/dev/null && litenpu_source_vivado || true
-        fi
-
-        HOST_RISCV_LINUX_CC=""
-        for cand in riscv32-amd-linux-gnu-gcc riscv32-linux-gnu-gcc riscv64-linux-gnu-gcc riscv64-unknown-linux-gnu-gcc; do
-            if command -v "${cand}" >/dev/null 2>&1; then
-                HOST_RISCV_LINUX_CC="$(command -v "${cand}")"
-                break
-            fi
-        done
-        if [[ -z "${HOST_RISCV_LINUX_CC}" ]]; then
-            die "No RISC-V Linux GCC supporting -shared ELF linking found (tried riscv32-amd-linux-gnu-gcc, riscv32-linux-gnu-gcc, riscv64-linux-gnu-gcc)."
-        fi
-        HOST_LINUX_PREFIX="${HOST_RISCV_LINUX_CC%-gcc}-"
         log "Host RISC-V Linux compiler for wrapper: ${HOST_RISCV_LINUX_CC}"
-
-        PURE_RV32IA_LIBGCC="$("${BAREMETAL_CC}" -march=rv32ima -mabi=ilp32 -print-libgcc-file-name)"
-        if [[ ! -f "${PURE_RV32IA_LIBGCC}" ]]; then
-            PURE_RV32IA_LIBGCC="$("${BAREMETAL_CC}" -march=rv32ia -mabi=ilp32 -print-libgcc-file-name)"
-        fi
-        [[ -f "${PURE_RV32IA_LIBGCC}" ]] || die "Pure rv32ia/ilp32 libgcc.a not found via ${BAREMETAL_CC}"
         log "Pure rv32ia/ilp32 libgcc.a: ${PURE_RV32IA_LIBGCC}"
 
         # 2a. Linux UAPI headers
@@ -337,8 +358,6 @@ EOF
         ln -sf libc.so "${RV32_SYSROOT}/lib/ld-musl-riscv32-sf.so.1"
 
         # 2d. Custom musl-rv32ima.specs & rv32ima-linux-musl-* wrappers
-        GCC_INC_DIR="$("${HOST_RISCV_LINUX_CC}" -print-file-name=include)"
-        SPECS_FILE="${RV32_SYSROOT}/lib/musl-rv32ima.specs"
         cat > "${SPECS_FILE}" <<EOF
 %rename cpp_options old_cpp_options
 
@@ -395,7 +414,7 @@ EOF
             chmod +x "${CACHE_DIR}/bin/rv32ima-linux-musl-${tool}"
         done
 
-        touch "${CACHE_DIR}/markers/toolchain_rv32ima_v3.done"
+        printf '%s\n' "${TOOLCHAIN_KEY}" > "${TOOLCHAIN_MARKER}"
         log "Cached rv32ima-linux-musl toolchain in ${CACHE_DIR}/bin"
     fi
 fi
@@ -438,16 +457,18 @@ resolve_elf_linker_for_kernel() {
 
 # 3. OpenSBI v1.5.1 (FW_JUMP) ----------------------------------------------------------------------
 
-OPENSBI_BIN="${LITENPU_RISCV_OPENSBI_BIN:-${CACHE_DIR}/artifacts/opensbi.bin}"
+OPENSBI_ADDR_KEY="${OPENSBI_JUMP_ADDR}_${OPENSBI_FDT_ADDR}"
+OPENSBI_BIN="${LITENPU_RISCV_OPENSBI_BIN:-${CACHE_DIR}/artifacts/opensbi_${OPENSBI_ADDR_KEY}.bin}"
+OPENSBI_MARKER="${CACHE_DIR}/markers/opensbi_v2_${OPENSBI_VER}_${OPENSBI_ADDR_KEY}.done"
 if [[ -n "${LITENPU_RISCV_OPENSBI_BIN:-}" ]]; then
     [[ -f "${OPENSBI_BIN}" ]] || die "LITENPU_RISCV_OPENSBI_BIN not found: ${OPENSBI_BIN}"
     log "Using prebuilt OPENSBI_BIN=${OPENSBI_BIN}"
 else
-    if [[ ! -f "${CACHE_DIR}/markers/opensbi_v2.done" || ! -f "${OPENSBI_BIN}" ]]; then
+    if [[ ! -f "${OPENSBI_MARKER}" || ! -f "${OPENSBI_BIN}" ]]; then
         OPENSBI_SRC="$(ensure_source "${OPENSBI_URL}" "opensbi-${OPENSBI_VER}.tar.gz" "opensbi-${OPENSBI_VER}")"
         OPENSBI_BUILD="${CACHE_DIR}/build/opensbi-${OPENSBI_VER}"
         rm -rf "${OPENSBI_BUILD}"
-        python3 - "${OPENSBI_SRC}/firmware/fw_base.S" "${OPENSBI_SRC}/platform/generic/configs/defconfig" <<'PY'
+        "${PYTHON_BIN}" - "${OPENSBI_SRC}/firmware/fw_base.S" "${OPENSBI_SRC}/platform/generic/configs/defconfig" <<'PY'
 import sys
 from pathlib import Path
 
@@ -479,7 +500,7 @@ if "CONFIG_SERIAL_SEMIHOSTING=y" in def_txt:
     )
 PY
         resolve_elf_linker_for_kernel
-        log "Building OpenSBI v${OPENSBI_VER} (rv32ima_zicsr_zifencei, FW_JUMP=0x40000000)"
+        log "Building OpenSBI v${OPENSBI_VER} (rv32ima_zicsr_zifencei, FW_JUMP=${OPENSBI_JUMP_ADDR}, FDT=${OPENSBI_FDT_ADDR})"
         make -C "${OPENSBI_SRC}" -j"${JOBS}" \
             O="${OPENSBI_BUILD}" \
             PLATFORM=generic \
@@ -487,14 +508,14 @@ PY
             PLATFORM_RISCV_ISA=rv32ima_zicsr_zifencei \
             PLATFORM_RISCV_ABI=ilp32 \
             FW_JUMP=y \
-            FW_JUMP_ADDR=0x40000000 \
-            FW_JUMP_FDT_ADDR=0x40ef0000 \
+            FW_JUMP_ADDR="${OPENSBI_JUMP_ADDR}" \
+            FW_JUMP_FDT_ADDR="${OPENSBI_FDT_ADDR}" \
             CC="${ELF_CC}" \
             LD="${ELF_LD}" \
             CROSS_COMPILE="${BAREMETAL_CROSS}" >&2
         cp -f "${OPENSBI_BUILD}/platform/generic/firmware/fw_jump.bin" "${OPENSBI_BIN}"
-        cp -f "${OPENSBI_BUILD}/platform/generic/firmware/fw_jump.elf" "${CACHE_DIR}/artifacts/fw_jump.elf"
-        touch "${CACHE_DIR}/markers/opensbi_v2.done"
+        cp -f "${OPENSBI_BUILD}/platform/generic/firmware/fw_jump.elf" "${CACHE_DIR}/artifacts/fw_jump_${OPENSBI_ADDR_KEY}.elf"
+        touch "${OPENSBI_MARKER}"
     fi
 fi
 
@@ -508,6 +529,8 @@ if [[ -n "${LITENPU_RISCV_KERNEL_IMAGE:-}" && -n "${LITENPU_RISCV_MODULES_DIR:-}
     [[ -f "${KERNEL_IMAGE}" ]] || die "LITENPU_RISCV_KERNEL_IMAGE not found: ${KERNEL_IMAGE}"
     [[ -d "${MODULES_DIR}" ]] || die "LITENPU_RISCV_MODULES_DIR not found: ${MODULES_DIR}"
     log "Using prebuilt KERNEL_IMAGE=${KERNEL_IMAGE} and MODULES_DIR=${MODULES_DIR}"
+elif [[ -n "${LITENPU_RISCV_KERNEL_IMAGE:-}" || -n "${LITENPU_RISCV_MODULES_DIR:-}" ]]; then
+    die "Both LITENPU_RISCV_KERNEL_IMAGE and LITENPU_RISCV_MODULES_DIR must be set together for prebuilt kernel artifacts (got LITENPU_RISCV_KERNEL_IMAGE='${LITENPU_RISCV_KERNEL_IMAGE:-}', LITENPU_RISCV_MODULES_DIR='${LITENPU_RISCV_MODULES_DIR:-}'). Set both (plus LITENPU_RISCV_KERNEL_BUILD_DIR if building out-of-tree modules) or unset both to build from source."
 else
     if [[ ! -f "${CACHE_DIR}/markers/linux_strict_devmem_v1.done" || \
           ! -f "${KERNEL_IMAGE}" || \
@@ -590,7 +613,7 @@ else
         make -C "${BUSYBOX_SRC}" O="${BB_BUILD}" allnoconfig >&2
 
         BB_CFG="${BB_BUILD}/.config"
-        python3 - "${BB_CFG}" "${BUSYBOX_ROOT}" <<'PY'
+        "${PYTHON_BIN}" - "${BB_CFG}" "${BUSYBOX_ROOT}" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -727,6 +750,8 @@ export RV32_OBJDUMP=$(printf '%q' "${RV32_OBJDUMP}")
 export RV32_READELF=$(printf '%q' "${RV32_READELF}")
 export RV32_SYSROOT=$(printf '%q' "${RV32_SYSROOT}")
 export OPENSBI_BIN=$(printf '%q' "${OPENSBI_BIN}")
+export OPENSBI_JUMP_ADDR=$(printf '%q' "${OPENSBI_JUMP_ADDR}")
+export OPENSBI_FDT_ADDR=$(printf '%q' "${OPENSBI_FDT_ADDR}")
 export KERNEL_IMAGE=$(printf '%q' "${KERNEL_IMAGE}")
 export MODULES_DIR=$(printf '%q' "${MODULES_DIR}")
 export KERNEL_BUILD_DIR=$(printf '%q' "${KERNEL_BUILD_DIR}")

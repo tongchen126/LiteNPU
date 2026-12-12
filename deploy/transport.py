@@ -388,9 +388,14 @@ def export_sdcard_bundle(
     boot_addr: int = 0x40000000,
 ) -> Path:
     """Export FAT32 SDCard `boot.json` + binary segments (compacting large lists under 1024B limit)."""
+    if len(fw_bytes) > 0x00100000:
+        raise ValueError(
+            f"Boot firmware size ({len(fw_bytes)} B) exceeds 0x00100000-byte payload split window."
+        )
     out = Path(output_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     image_entries: list[tuple[str, int]] = []
+    split_addr = int(boot_addr) + 0x00100000
 
     if len(named_segments) <= 8:
         for seg_name, addr, blob in named_segments:
@@ -399,8 +404,8 @@ def export_sdcard_bundle(
             image_entries.append((fname, addr))
     else:
         sorted_segs = sorted(named_segments, key=lambda item: item[1])
-        low_segs    = [s for s in sorted_segs if s[1] < 0x40100000]
-        high_segs   = [s for s in sorted_segs if s[1] >= 0x40100000]
+        low_segs    = [s for s in sorted_segs if s[1] < split_addr]
+        high_segs   = [s for s in sorted_segs if s[1] >= split_addr]
         for seg_name, addr, blob in low_segs:
             fname = f"{seg_name}.bin"
             (out / fname).write_bytes(blob)

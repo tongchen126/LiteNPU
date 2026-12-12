@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import struct
+import tempfile
 import unittest
 
 import numpy as np
@@ -24,7 +25,6 @@ from test.harness import (
     EngineDMAHarness, MigenRTLRunner, XSimSnapshotRunner, is_vivado_xsim_available, pack_flags_word,
 )
 
-_WORK_DIR = get_build_dir("phase1c_verify", "b1a_gather")
 _DMA_FL   = pack_flags_word(accum_init=0, accum_out=0, per_channel=0, op_mode=HWOpMode.DMA_2D_OP)
 
 
@@ -49,11 +49,19 @@ class TestV4Phase1CGatherRows(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        _WORK_DIR.mkdir(parents=True, exist_ok=True)
+        base_dir = get_build_dir("phase1c_verify")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        cls._tmp_dir  = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="b1a_gather_")
+        cls._work_dir = Path(cls._tmp_dir.name)
         cls.cfg    = HardwareConfig(tile_m=4, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features="CNN", onchip_arena_bytes=16384)
         cls.cfg_pw = HardwareConfig(tile_m=4, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128, features="POINTWISE")
-        cls.snap   = XSimSnapshotRunner.get_or_build(_WORK_DIR, cls.cfg)
-        cls.migen  = MigenRTLRunner(_WORK_DIR)
+        cls.snap   = XSimSnapshotRunner.get_or_build(cls._work_dir, cls.cfg)
+        cls.migen  = MigenRTLRunner(cls._work_dir)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "_tmp_dir"):
+            cls._tmp_dir.cleanup()
 
     def _run_xsim(self, mem: bytes | bytearray, ring_off: int, count: int, *, allow_error: bool = False):
         out_mem, _cy, _st, _stw, comp, _ = self.snap.run_cmdq_batch(mem, ring_off, count, dram_mode=0)

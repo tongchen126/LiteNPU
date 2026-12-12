@@ -89,6 +89,9 @@ typedef void (*litenpu_uart_putc_fn)(uint8_t ch);
 /* CRC32 & Package Validation */
 uint32_t litenpu_crc32(const void *data, size_t len);
 size_t   litenpu_pkg_expected_bytes(const litenpu_pkg_header_t *hdr);
+/* Canonical package layout rule (trailer offset / io count / total bytes); returns LITENPU_OK or LITENPU_ERR_* */
+int      litenpu_pkg_layout(const litenpu_pkg_header_t *hdr, uint32_t *trailer_off_out,
+                            uint32_t *io_cnt_out, uint32_t *total_bytes_out);
 
 /* Core Runtime Lifecycle & Execution */
 int  litenpu_init(

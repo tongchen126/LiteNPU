@@ -95,7 +95,7 @@ fi
 echo "------------------------------------------------------------------------"
 echo "[init] Running BIOS-style Hardware POST (/usr/bin/demo_post --uri ${DEFAULT_URI} --perf ${POST_PERF_MODE})"
 echo "------------------------------------------------------------------------"
-if grep -q "litenpu.skip_post=1" /proc/cmdline 2>/dev/null; then
+if grep -Eq '(^|[[:space:]])litenpu\.skip_post=1([[:space:]]|$)' /proc/cmdline 2>/dev/null; then
     echo "[init] Skipping boot-time demo_post (litenpu.skip_post=1)"
 elif [ -x /usr/bin/demo_post ]; then
     /usr/bin/demo_post --uri "${DEFAULT_URI}" --perf "${POST_PERF_MODE}"

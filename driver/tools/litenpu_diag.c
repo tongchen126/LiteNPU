@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -356,6 +357,11 @@ static int diag_run_memtest(
     if (memtest_kb == 0ULL) {
         printf("[MEMTEST] skipped (--memtest-kb 0)\n");
         return LITENPU_OK;
+    }
+
+    if (memtest_kb > ((uint64_t)SIZE_MAX / 1024ULL)) {
+        fprintf(stderr, "[MEMTEST] FAIL: --memtest-kb %" PRIu64 " overflows size_t\n", memtest_kb);
+        return LITENPU_ERR_INVALID_ARG;
     }
 
     size_bytes = memtest_kb * 1024ULL;

@@ -28,6 +28,9 @@ extern "C" {
 /* Persistent LRU context cache slots for zero-reinit multi-model switching */
 #define LITENPU_SCHED_CTX_CACHE_SLOTS  4u
 
+/* Maximum per-job inputs/outputs supported when `LITENPU_JOB_FLAG_MULTI_IO` is set */
+#define LITENPU_SCHED_MAX_MULTI_IO     32u
+
 typedef struct {
     litenpu_context_t ctx;
     uint32_t          pkg_addr;
@@ -85,6 +88,9 @@ int litenpu_sched_debug_level(void);
 
 /* Configure optional character sink for `[SCHED]` debug logs (`NULL` = default UART / stdout) */
 void litenpu_sched_set_log_putc(litenpu_scheduler_t *sched, litenpu_uart_putc_fn log_putc);
+
+/* Explicitly zero-initialize an uninitialized `litenpu_scheduler_t` struct before configuration */
+void litenpu_sched_reset(litenpu_scheduler_t *sched);
 
 /* Initialize a fresh 64B-aligned DDR JobTable + `capacity` empty slots */
 int litenpu_sched_init_table(

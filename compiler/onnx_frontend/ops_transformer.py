@@ -27,6 +27,7 @@ from litenpu.common import (
 )
 from litenpu.compiler.ir import LayerIR, TensorIR
 from litenpu.compiler.onnx_frontend.context import OnnxFrontendContext
+from litenpu.compiler.onnx_frontend.ops_conv_spatial import _ensure_ncl_as_nhwc
 from litenpu.compiler.onnx_frontend.utils import (
     _NONLINEAR_OPS,
     _compute_clamp_bounds_for_dtype,
@@ -427,7 +428,8 @@ def handle_groupnorm_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> Non
     """Lower `GroupNormalization` or `InstanceNormalization` into `OpType.GROUPNORM` (100% pure integer)."""
     op = node.op_type
     ctx.consumed_nodes.add(id(node))
-    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    t_in_raw         = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    t_in, _          = _ensure_ncl_as_nhwc(ctx, t_in_raw)
     in_h, in_w, in_c = t_in.shape_nhwc
     in_sc            = float(t_in.scale.reshape(-1)[0])
     in_zp            = int(t_in.zero_point)
@@ -1350,7 +1352,8 @@ def handle_softmax_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
 def handle_argmax_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
     """Lower channel-axis `ArgMax` into `OpType.ARGMAX`."""
     ctx.consumed_nodes.add(id(node))
-    t_in             = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    t_in_raw         = ctx.ensure_row_major_tensor(ctx.tensors[ctx.alias_to_ir[node.input[0]]])
+    t_in, _          = _ensure_ncl_as_nhwc(ctx, t_in_raw)
     in_h, in_w, in_c = t_in.shape_nhwc
     in_log_am        = t_in.orig_nchw_shape if t_in.orig_nchw_shape is not None else (t_in.logical_shape or t_in.shape_nhwc)
     rank             = len(in_log_am)
@@ -1371,10 +1374,11 @@ def handle_argmax_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         out_log_am = (*in_log_am[:-1], 1) if t_in.orig_nchw_shape is None else (1, 1, in_h, in_w)
     else:
         out_log_am = in_log_am[:-1] if t_in.orig_nchw_shape is None else (1, in_h, in_w)
+    out_dt_am = DType.INT32 if in_c > 128 else DType.INT8
     t_out = TensorIR(
         name            = raw_out,
         shape_nhwc      = (in_h, in_w, 1),
-        dtype           = DType.INT8,
+        dtype           = out_dt_am,
         quant_scheme    = QuantScheme.NONE,
         scale           = np.array(1.0, dtype=np.float32),
         zero_point      = 0,
@@ -1391,7 +1395,7 @@ def handle_argmax_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> None:
         inputs    = [t_in.name],
         output    = t_out.name,
         in_dtype  = t_in.dtype,
-        out_dtype = DType.INT8,
+        out_dtype = out_dt_am,
         in_h      = in_h,
         in_w      = in_w,
         in_c      = in_c,

@@ -113,7 +113,19 @@ _Static_assert(offsetof(litenpu_job_desc_t, hw_cycles)           == 48, "job hw_
 _Static_assert(offsetof(litenpu_job_desc_t, hw_stall_cycles)     == 56, "job hw_stall_cycles");
 
 /* Hardware CommandRing 64-byte tile descriptor binary layout (ABI v3) */
-_Static_assert(LITENPU_ABI_VERSION               == 3u,        "abi v3");
+_Static_assert(LITENPU_ABI_VERSION               == 3u,        "abi v3 (legacy alias of the HW ABI)");
+_Static_assert(LITENPU_HW_ABI_VERSION            == 3u,        "hw abi v3 (CAPS0[31:24])");
+_Static_assert(LITENPU_PKG_ABI_VERSION           == 4u,        "package abi v4");
+_Static_assert(offsetof(litenpu_pkg_header_t, tile_m)            == 36, "pkg tile_m");
+_Static_assert(offsetof(litenpu_pkg_header_t, reserved_u8)       == 39, "pkg reserved_u8 (num_io_bindings)");
+_Static_assert(offsetof(litenpu_pkg_header_t, input_dtype)       == 40, "pkg input_dtype");
+_Static_assert(LITENPU_PKG_FLAGS_FEATURES_MASK   == 0xFFu,     "pkg flags features mask");
+_Static_assert(LITENPU_PKG_FLAGS_SIMD_K_SHIFT    == 8u,        "pkg flags simd_k shift");
+_Static_assert(LITENPU_PKG_SIMD_K(0x00081F0Fu)   == 0x1Fu,     "pkg flags simd_k extract");
+_Static_assert(LITENPU_PKG_REQUIRED_FEATURES(0x00081F0Fu) == 0x0Fu, "pkg flags features extract");
+_Static_assert(LITENPU_PKG_REQUIRED_ONCHIP_KB(0x00081F0Fu) == 8u,   "pkg flags onchip_kb extract");
+_Static_assert(LITENPU_ERR_INVALID_ARG           == -19,       "err invalid_arg");
+_Static_assert(LITENPU_JOB_FLAG_MULTI_IO         == 4u,        "job flag multi_io");
 _Static_assert(LITENPU_PHYS_ADDR_BITS            == 48u,       "default 48-bit phys dma");
 _Static_assert(sizeof(litenpu_tile_desc_t)       >= 64,        "sw tile desc valid");
 _Static_assert(LITENPU_QUANT_REUSE_EPI           == (1u << 24), "quant reuse_epi bit");
@@ -159,4 +171,9 @@ _Static_assert(offsetof(litenpu_hw_tile_desc_t, desc_meta)         == 60, "hw de
 int litenpu_abi_ok(void)
 {
     return (int)LITENPU_ABI_VERSION;
+}
+
+int litenpu_pkg_abi_ok(void)
+{
+    return (int)LITENPU_PKG_ABI_VERSION;
 }

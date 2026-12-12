@@ -32,6 +32,10 @@ int litenpu_linux_init(void)
     };
     size_t i;
     int first_err = LITENPU_OK;
+    litenpu_platform_hooks_t hooks_probe;
+
+    /* Strongly reference `linux_platform.o` so static `liblitenpu.a` links pull it in. */
+    (void)litenpu_get_default_platform_hooks(&hooks_probe);
 
     for (i = 0u; i < sizeof(k_linux_backends) / sizeof(k_linux_backends[0]); ++i) {
         const litenpu_backend_ops_t *ops = k_linux_backends[i].ops_fn();

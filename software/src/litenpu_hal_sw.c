@@ -9,7 +9,7 @@
 
 #include <stddef.h>
 
-#include "litenpu_hal.h"
+#include "litenpu_runtime.h"
 
 /* Default Hardware Capabilities (matches litenpu.common.HardwareConfig(features=HWFeature.CNN)) */
 static litenpu_hw_caps_t g_sw_caps = {
@@ -42,53 +42,6 @@ static uint8_t                  g_sw_epi_pw_mode[LITENPU_MAX_ENGINES];
 static uint8_t                  g_sw_epi_valid[LITENPU_MAX_ENGINES];
 static uint8_t                  g_sw_norm_row[LITENPU_MAX_ENGINES][4096];
 static uint8_t                  g_sw_win_hi4[LITENPU_MAX_ENGINES];
-
-/* Deterministic Q16 exp(-i / 32.0) LUT for i = 1..377 (matches litenpu.common.SOFTMAX_EXP_LUT_Q16) */
-static const uint16_t k_sw_softmax_exp_lut_tail[377] = {
-    63520u, 61565u, 59671u, 57835u, 56056u, 54331u, 52660u, 51039u, 49469u, 47947u, 46472u, 45042u,
-    43656u, 42313u, 41011u, 39750u, 38527u, 37341u, 36192u, 35079u, 34000u, 32954u, 31940u, 30957u,
-    30005u, 29081u, 28187u, 27319u, 26479u, 25664u, 24875u, 24109u, 23368u, 22649u, 21952u, 21276u,
-    20622u, 19987u, 19372u, 18776u, 18199u, 17639u, 17096u, 16570u, 16060u, 15566u, 15087u, 14623u,
-    14173u, 13737u, 13314u, 12905u, 12508u, 12123u, 11750u, 11388u, 11038u, 10698u, 10369u, 10050u,
-     9741u,  9441u,  9151u,  8869u,  8596u,  8332u,  8076u,  7827u,  7586u,  7353u,  7127u,  6907u,
-     6695u,  6489u,  6289u,  6096u,  5908u,  5726u,  5550u,  5380u,  5214u,  5054u,  4898u,  4747u,
-     4601u,  4460u,  4323u,  4190u,  4061u,  3936u,  3815u,  3697u,  3584u,  3473u,  3366u,  3263u,
-     3162u,  3065u,  2971u,  2879u,  2791u,  2705u,  2622u,  2541u,  2463u,  2387u,  2314u,  2243u,
-     2174u,  2107u,  2042u,  1979u,  1918u,  1859u,  1802u,  1746u,  1693u,  1641u,  1590u,  1541u,
-     1494u,  1448u,  1403u,  1360u,  1318u,  1278u,  1238u,  1200u,  1163u,  1128u,  1093u,  1059u,
-     1027u,   995u,   964u,   935u,   906u,   878u,   851u,   825u,   800u,   775u,   751u,   728u,
-      706u,   684u,   663u,   642u,   623u,   604u,   585u,   567u,   550u,   533u,   516u,   500u,
-      485u,   470u,   456u,   442u,   428u,   415u,   402u,   390u,   378u,   366u,   355u,   344u,
-      333u,   323u,   313u,   303u,   294u,   285u,   276u,   268u,   260u,   252u,   244u,   236u,
-      229u,   222u,   215u,   209u,   202u,   196u,   190u,   184u,   178u,   173u,   168u,   162u,
-      157u,   153u,   148u,   143u,   139u,   135u,   131u,   127u,   123u,   119u,   115u,   112u,
-      108u,   105u,   102u,    99u,    95u,    93u,    90u,    87u,    84u,    82u,    79u,    77u,
-       74u,    72u,    70u,    68u,    66u,    64u,    62u,    60u,    58u,    56u,    54u,    53u,
-       51u,    50u,    48u,    47u,    45u,    44u,    42u,    41u,    40u,    39u,    37u,    36u,
-       35u,    34u,    33u,    32u,    31u,    30u,    29u,    28u,    27u,    27u,    26u,    25u,
-       24u,    23u,    23u,    22u,    21u,    21u,    20u,    19u,    19u,    18u,    18u,    17u,
-       17u,    16u,    16u,    15u,    15u,    14u,    14u,    13u,    13u,    13u,    12u,    12u,
-       11u,    11u,    11u,    10u,    10u,    10u,     9u,     9u,     9u,     9u,     8u,     8u,
-        8u,     8u,     7u,     7u,     7u,     7u,     6u,     6u,     6u,     6u,     6u,     6u,
-        5u,     5u,     5u,     5u,     5u,     5u,     4u,     4u,     4u,     4u,     4u,     4u,
-        4u,     4u,     3u,     3u,     3u,     3u,     3u,     3u,     3u,     3u,     3u,     3u,
-        3u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,
-        2u,     2u,     2u,     2u,     2u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
-        1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
-        1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
-        1u,     1u,     1u,     1u,     1u
-};
-
-static inline uint32_t sw_softmax_exp_q16(uint64_t idx)
-{
-    if (idx == 0u) {
-        return 65536u;
-    }
-    if (idx >= 378u) {
-        return 0u;
-    }
-    return (uint32_t)k_sw_softmax_exp_lut_tail[(size_t)(idx - 1u)];
-}
 
 /* Cumulative HAL telemetry counters & simulated scheduler CSR state */
 static litenpu_hal_perf_t  g_sw_perf;
@@ -141,13 +94,6 @@ void litenpu_hal_get_desc_scratch(
     if (bake_slot_cap_out != NULL) {
         *bake_slot_cap_out = LITENPU_CMD_RING_DEFAULT_CAP;
     }
-}
-
-void litenpu_hal_sw_set_shadow_buffer(litenpu_tile_desc_t *buf, uint32_t capacity)
-{
-    (void)buf;
-    (void)capacity;
-    g_sw_shadow_wr = 0u;
 }
 
 void litenpu_hal_sw_set_cmdq_depth(uint32_t depth)
@@ -247,6 +193,7 @@ void litenpu_hal_sw_reset_default_caps(void)
     g_sw_caps.onchip_arena_bytes = 0u;
     g_sw_cmdq_depth              = 32u;
     g_sw_dma_base                = 0u;
+    g_sw_shadow_wr               = 0u;
     litenpu_memset(g_sw_base_regs,     0, sizeof(g_sw_base_regs));
     litenpu_memset(g_sw_irq_status,    0, sizeof(g_sw_irq_status));
     litenpu_memset(g_sw_irq_enable,    0, sizeof(g_sw_irq_enable));
@@ -259,6 +206,10 @@ void litenpu_hal_sw_reset_default_caps(void)
     litenpu_memset(g_sw_ring_last_rc,  0, sizeof(g_sw_ring_last_rc));
     litenpu_memset(g_sw_lut_valid,     0, sizeof(g_sw_lut_valid));
     litenpu_memset(g_sw_epi_valid,     0, sizeof(g_sw_epi_valid));
+    litenpu_memset(g_sw_epi_addr,      0, sizeof(g_sw_epi_addr));
+    litenpu_memset(g_sw_epi_bmm_sc,    0, sizeof(g_sw_epi_bmm_sc));
+    litenpu_memset(g_sw_epi_pw_mode,   0, sizeof(g_sw_epi_pw_mode));
+    litenpu_memset(g_sw_win_hi4,       0, sizeof(g_sw_win_hi4));
 }
 
 void litenpu_hal_sw_set_caps(const litenpu_hw_caps_t *caps)
@@ -1546,7 +1497,7 @@ int litenpu_hal_run_tile(
                     if (idx > 512u) {
                         idx = 512u;
                     }
-                    sum_w += (uint64_t)sw_softmax_exp_q16(idx);
+                    sum_w += (uint64_t)litenpu_softmax_exp_q16((int64_t)idx);
                 }
 
                 uint64_t den = sum_w << 16;
@@ -1564,7 +1515,7 @@ int litenpu_hal_run_tile(
                     if (idx > 512u) {
                         idx = 512u;
                     }
-                    uint64_t w_c  = (uint64_t)sw_softmax_exp_q16(idx);
+                    uint64_t w_c  = (uint64_t)litenpu_softmax_exp_q16((int64_t)idx);
                     uint64_t rem0 = (w_c * inv_out_q16) + (den >> 1);
                     uint64_t q_in = (rem0 < den)
                         ? 0u
@@ -2106,6 +2057,7 @@ static int sw_unpack_hw_desc(uint8_t engine_id, const litenpu_hw_tile_desc_t *hw
     td->sp_cache_reset  = ((hwd->quant_cfg & LITENPU_QUANT_SP_CACHE_RESET)  != 0u) ? 1u : 0u;
     td->tile_blocked_in = ((hwd->quant_cfg & LITENPU_QUANT_TILE_BLOCKED_IN) != 0u) ? 1u : 0u;
     td->reuse_lut       = ((hwd->quant_cfg & LITENPU_QUANT_REUSE_LUT)       != 0u) ? 1u : 0u;
+    td->win_hi4         = (uint8_t)((hwd->quant_cfg >> 28) & 0x0Fu);
     td->spatial_cfg     = hwd->spatial_cfg;
     td->window_cfg      = hwd->window_cfg;
     td->pad_zp_cfg      = hwd->pad_zp_cfg;

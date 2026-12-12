@@ -141,7 +141,8 @@ int main(int argc, char **argv)
     printf("[LITENPU-POST] TELEMETRY hw_passed=%u skipped=%u failed=%u checked_bytes=%" PRIu64
            " max_ulp=%u logical_ops=%" PRIu64 " padded_ops=%" PRIu64
            " hw_cyc=%" PRIu64 " stall_cyc=%" PRIu64 " stall=%u.%u%% elapsed_us=%" PRIu64
-           " logical=%u.%02u_GOPS padded=%u.%02u_GOPS\n",
+           " logical=%u.%02u_GOPS padded=%u.%02u_GOPS"
+           " busy=%u.%02u_GOPS duty=%u.%u%% qdepth=%u\n",
            summary.workloads_hw_passed,
            summary.workloads_skipped,
            summary.workloads_failed,
@@ -157,7 +158,12 @@ int main(int argc, char **argv)
            summary.measured_gops_x100 / 100u,
            summary.measured_gops_x100 % 100u,
            summary.padded_gops_x100 / 100u,
-           summary.padded_gops_x100 % 100u);
+           summary.padded_gops_x100 % 100u,
+           summary.busy_gops_x100 / 100u,
+           summary.busy_gops_x100 % 100u,
+           summary.duty_pct_x10 / 10u,
+           summary.duty_pct_x10 % 10u,
+           summary.peak_qdepth);
 
     litenpu_close(dev);
     dev = NULL;

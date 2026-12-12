@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -60,7 +61,11 @@ from test.harness import (
 )
 
 
-_WORK_ROOT = get_build_dir("harness")
+def _find_cc() -> str | None:
+    cand = os.environ.get("CC", "").strip()
+    if cand:
+        return shutil.which(cand) or cand
+    return shutil.which("gcc")
 
 
 def _build_multi_layer_mixed_onnx(seed: int = 77) -> tuple[object, np.ndarray]:
@@ -150,10 +155,18 @@ def _build_multi_layer_mixed_onnx(seed: int = 77) -> tuple[object, np.ndarray]:
 class TestCommandRingP03(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        _WORK_ROOT.mkdir(parents=True, exist_ok=True)
-        cls.c_sw  = HostCSWRuntime(_WORK_ROOT)
-        cls.migen = MigenRTLRunner(_WORK_ROOT, stall_prob=0.1)
-        cls.xsim  = VivadoXSimRunner(_WORK_ROOT)
+        base_dir = get_build_dir("harness")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        cls._tmp_dir   = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="cmd_ring_")
+        cls._work_root = Path(cls._tmp_dir.name)
+        cls.c_sw  = HostCSWRuntime(cls._work_root)
+        cls.migen = MigenRTLRunner(cls._work_root, stall_prob=0.1)
+        cls.xsim  = VivadoXSimRunner(cls._work_root)
+
+    @classmethod
+    def tearDownClass(cls):
+        if hasattr(cls, "_tmp_dir"):
+            cls._tmp_dir.cleanup()
 
     def test_00_hw_tile_desc_64b_abi_and_c11_static_asserts(self):
         """Verify 64-byte `HWTileDesc` Python <-> ctypes <-> C11 `litenpu_hw_tile_desc_t` layout."""
@@ -188,10 +201,10 @@ class TestCommandRingP03(unittest.TestCase):
         self.assertEqual(c_desc.k_len, 256)
         self.assertEqual(c_desc.tile_coord, 0x00100002)
 
-        gcc = shutil.which("riscv64-unknown-elf-gcc") or shutil.which("gcc")
+        gcc = shutil.which("riscv64-unknown-elf-gcc") or _find_cc()
         if gcc is not None:
             fixture = Path(__file__).resolve().parent / "c_fixtures" / "abi_check.c"
-            with tempfile.TemporaryDirectory(dir=str(_WORK_ROOT)) as tmp:
+            with tempfile.TemporaryDirectory(dir=str(self._work_root)) as tmp:
                 obj = Path(tmp) / "abi_check.o"
                 subprocess.run(
                     [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", f"-I{get_include_dir()}", "-c", str(fixture), "-o", str(obj)],
@@ -495,7 +508,7 @@ class TestCommandRingP03(unittest.TestCase):
                 )
                 mem_big[ring_off + i * 64 : ring_off + (i + 1) * 64] = hd.pack()
 
-            snap = XSimSnapshotRunner.get_or_build(_WORK_ROOT, cfg_rtl)
+            snap = XSimSnapshotRunner.get_or_build(self._work_root, cfg_rtl)
             out_mem, _cyc, _stl, st_w, comp_n, _eidx = snap.run_cmdq_batch(
                 mem_big, ring_off, n_big, dram_mode=1
             )
@@ -506,7 +519,7 @@ class TestCommandRingP03(unittest.TestCase):
                 self.assertEqual(bytes(out_mem[out_off + i * 16 : out_off + (i + 1) * 16]), bytes([bval]) * 16)
 
         # 2. Verify `create_deployment_bundle` propagates `JobFlags.NO_CMD_RING` into `job_table.bin` & manifest:
-        with tempfile.TemporaryDirectory(dir=str(_WORK_ROOT)) as tmp:
+        with tempfile.TemporaryDirectory(dir=str(self._work_root)) as tmp:
             bdir = Path(tmp) / "bundle_flags"
             fake_fw = Path(tmp) / "fake_fw.bin"
             fake_fw.write_bytes(b"\x13\x00\x00\x00" * 16)
@@ -683,7 +696,7 @@ class TestCommandRingP03(unittest.TestCase):
 
         art_m = build_or_load_real_model(
             "l1_mnist_mlp_int8",
-            cache_dir=get_build_dir("bench_cache"),
+            cache_dir=self._work_root / "bench_cache",
         )
         fake_ops = {"logical_ops_per_inf": 100000, "padded_ops_per_inf": 100000, "logical_w4_macs_per_inf": 0}
         ent_on = _build_backend_entry(

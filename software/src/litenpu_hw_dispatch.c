@@ -204,12 +204,10 @@ int litenpu_hw_lookup_or_alloc_bake_slot(
     }
 
     uint32_t victim   = 0u;
-    bool     found_fr = false;
     uint32_t best_age = 0u;
     for (uint32_t i = 0u; i < LITENPU_BAKED_CACHE_SLOTS; ++i) {
         if (s_baked_slots[i].valid == 0u) {
-            victim   = i;
-            found_fr = true;
+            victim = i;
             break;
         }
         uint32_t age = s_baked_lru_tick - s_baked_slots[i].lru_tick;
@@ -218,7 +216,6 @@ int litenpu_hw_lookup_or_alloc_bake_slot(
             victim   = i;
         }
     }
-    (void)found_fr;
 
     litenpu_baked_cache_slot_t *sl = &s_baked_slots[victim];
     sl->valid         = 0u;
@@ -347,6 +344,8 @@ static inline int reserve_ring_slot(
             return LITENPU_OK;
         }
         s_bake_overflow = true;
+        *slot_out       = NULL;
+        return LITENPU_ERR_BOUNDS;
     }
     if (s_cmd_ring_used >= s_cmd_ring_cap) {
         int frc = litenpu_hw_flush_batch(ctx);
@@ -634,7 +633,7 @@ int litenpu_hw_run_gemm_group(
         k_step_max = k_unit;
     }
 
-    size_t   nt_w_bytes  = rt_gemm_ntile_weight_bytes(ctx, layer, k_padded);
+    size_t   nt_w_bytes  = (size_t)rt_gemm_ntile_weight_bytes(ctx, layer, k_padded);
     uint32_t epi_nt_step = (per_ch != 0u) ? (tn * (uint32_t)sizeof(litenpu_channel_epilogue_t)) : 0u;
     bool     in_tb       = (sp_im2col == 0u) &&
                            ((layer->flags & LITENPU_LAYER_FLAG_IM2COL_NEEDED) == 0u) &&
@@ -936,7 +935,7 @@ int litenpu_hw_run_gemm_group(
         return LITENPU_OK;
     }
 
-    size_t   k_w_step = rt_gemm_ntile_weight_bytes(ctx, layer, k_step_max);
+    size_t   k_w_step = (size_t)rt_gemm_ntile_weight_bytes(ctx, layer, k_step_max);
     bool     leg_nt_o = (num_eng <= 1u);
     uint32_t g_out    = leg_nt_o ? n_tiles : outer_lim;
     uint32_t g_in     = leg_nt_o ? m_tiles : inner_lim;
@@ -1087,7 +1086,7 @@ int litenpu_hw_run_spatial2d_layer(
                                            per_ch, fused_l, asym_wz, 0u, 0u) |
                            LITENPU_FLAG_ACCUM_INIT | LITENPU_FLAG_ACCUM_OUT;
         uint32_t fl_full = base_fl | ((tm & 0xFFu) << 16);
-        uint32_t quant_w = make_quant_word(layer, pre_dt) | build_spatial_quant_hi(layer);
+        uint32_t quant_w = make_quant_word(layer, pre_dt);
 
         for (uint32_t nt = 0u; nt < n_tiles; ++nt) {
             uint32_t in_nt  = src_dma + (nt * tn);
@@ -1402,13 +1401,17 @@ int litenpu_hw_run_pointwise_or_dma_layer(
             max_gath_chk = chunk_align;
         }
 
+        uint32_t vocab_rows = layer->pads_packed;
+        if (vocab_rows == 0u && (layer->reserved0 & LITENPU_GATHER_R0_WEIGHT_TABLE) == 0u) {
+            vocab_rows = (uint32_t)layer->in_h * (uint32_t)layer->in_w;
+        }
         tdesc.op_mode        = (uint8_t)LITENPU_HW_OP_DMA_2D_OP;
         tdesc.in_base        = tbl_ptr;
         tdesc.in_row_stride  = tbl_str;
         tdesc.out_row_stride = hw_out_str;
         tdesc.k_len          = row_bytes;
         tdesc.window_cfg     = (uint32_t)LITENPU_DMA_OP_GATHER_ROWS;
-        tdesc.tile_coord     = layer->pads_packed;
+        tdesc.tile_coord     = vocab_rows;
 
         for (uint32_t r0 = 0u; r0 < m_rows; r0 += max_gath_chk) {
             uint32_t r_chunk     = ((m_rows - r0) > max_gath_chk) ? max_gath_chk : (m_rows - r0);
@@ -1506,7 +1509,7 @@ int litenpu_hw_run_bmm_layer(
         );
         uint32_t base_fl = make_flags_base((uint8_t)LITENPU_HW_OP_BMM_DYN, layer->in_dtype, b_dt, pre_dt,
                                            per_ch, fused_l, 0u, trans_b, 0u);
-        uint32_t quant_w = make_quant_word(layer, pre_dt) | build_spatial_quant_hi(layer);
+        uint32_t quant_w = make_quant_word(layer, pre_dt);
 
         uint32_t kv_rep = (layer->kernel_packed > 1u) ? (uint32_t)layer->kernel_packed : 1u;
         bool first_bmm = true;

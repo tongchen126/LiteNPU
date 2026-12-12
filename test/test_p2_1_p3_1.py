@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import tempfile
 import unittest
 
 import numpy as np
@@ -36,7 +37,8 @@ from litenpu.bench.profiler import (
     decompose_job_cycle_shares,
 )
 from litenpu.common import (
-    LITENPU_ABI_VERSION,
+    LITENPU_HW_ABI_VERSION,
+    LITENPU_PKG_ABI_VERSION,
     LITENPU_SERIAL_ACK,
     LITENPU_SERIAL_SYNC,
     AddrSpaceID,
@@ -90,7 +92,11 @@ from test.harness import (
 )
 
 
-_WORK_ROOT = get_build_dir("v3", "p2_1_p3_1_fix_smoke", "unit_v2")
+def _find_cc() -> str:
+    cand = os.environ.get("CC", "").strip()
+    if cand:
+        return shutil.which(cand) or cand
+    return shutil.which("gcc") or "gcc"
 
 
 def _check_0ulp(ref_arr: np.ndarray, got_arr: np.ndarray, model_name: str, ref_tier: str, got_tier: str) -> None:
@@ -278,10 +284,17 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.work_dir = _WORK_ROOT
-        cls.work_dir.mkdir(parents=True, exist_ok=True)
+        base_dir = get_build_dir("v3", "p2_1_p3_1_fix_smoke")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        cls._tmp_dir = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="unit_v2_")
+        cls.work_dir = Path(cls._tmp_dir.name)
         cls.c_sw = HostCSWRuntime(cls.work_dir / "c_sw")
         cls.xsim = VivadoXSimRunner(cls.work_dir / "xsim", dram_mode="stalled")
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "_tmp_dir"):
+            cls._tmp_dir.cleanup()
 
     def test_01_abi_and_xadc_profiler_helpers(self) -> None:
         """Verify C11 `abi_check.c`, `+64B` stride math, XADC conversion, and dual-clock `cd_npu` profiler."""
@@ -289,7 +302,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         abi_c  = Path(__file__).resolve().parent / "c_fixtures" / "abi_check.c"
         subprocess.run(
             [
-                os.environ.get("CC") or shutil.which("gcc") or "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                _find_cc(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-shared", "-fPIC", f"-I{get_include_dir()}",
                 str(abi_c), "-o", str(abi_so),
             ],
@@ -297,7 +310,9 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         )
         lib = ctypes.CDLL(str(abi_so))
         lib.litenpu_abi_ok.restype = ctypes.c_int
-        self.assertEqual(int(lib.litenpu_abi_ok()), LITENPU_ABI_VERSION)
+        lib.litenpu_pkg_abi_ok.restype = ctypes.c_int
+        self.assertEqual(int(lib.litenpu_abi_ok()), LITENPU_HW_ABI_VERSION)       # HW ABI (CAPS0[31:24])
+        self.assertEqual(int(lib.litenpu_pkg_abi_ok()), LITENPU_PKG_ABI_VERSION)  # model package ABI
 
         # $2^k$ / 512B-multiple (>= 1024B) anti-conflict stride helper checks.
         self.assertFalse(needs_anti_conflict_pad64(512))
@@ -741,7 +756,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         so_path = self.work_dir / "liblitenpu_sched_toctou.so"
         subprocess.run(
             [
-                os.environ.get("CC") or shutil.which("gcc") or "gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                _find_cc(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                 "-shared", "-fPIC", f"-I{get_include_dir()}", *get_host_sources(),
                 "-o", str(so_path),
             ],

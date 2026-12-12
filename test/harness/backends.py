@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import ctypes
+import dataclasses
 import hashlib
 import os
 from pathlib import Path
@@ -27,26 +28,34 @@ from litex.gen import LiteXModule
 from litedram.common import LiteDRAMNativePort
 
 from litenpu.common import (
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
     DType,
     HWFeature,
     HWOpMode,
     HardwareConfig,
     JobState,
+    OpType,
     PackageHeader,
+    PackageIOBinding,
     SchedDebugLevel,
     align_up,
     get_tool_env,
     get_vivado_bin,
     load_hw_config_from_dir,
     unpack_job_table,
+    unpack_package_io_bindings,
 )
 from litenpu.compiler import (
     CompiledPackage,
     GoldenTileEmulator,
     build_metadata_dict,
     evaluate_graph_ir,
+    parse_package,
 )
+from litenpu.compiler.emulator import _nhwc_shape_from_io_binding
 from litenpu.core import TileEngine
 from litenpu.deploy.bundle import create_deployment_bundle
 from litenpu.deploy.transport import (
@@ -281,21 +290,128 @@ def hw_caps_from_config(cfg: HardwareConfig) -> CHwCaps:
 
 def retarget_hw_config(base_cfg: HardwareConfig, features: HWFeature | int | str) -> HardwareConfig:
     """Clone `base_cfg` with new `features` while recomputing default `supported_dtypes`."""
-    return HardwareConfig(
-        abi_version        = base_cfg.abi_version,
-        tile_m             = base_cfg.tile_m,
-        tile_n             = base_cfg.tile_n,
-        tile_k             = base_cfg.tile_k,
-        simd_k             = base_cfg.simd_k,
-        lanes_n            = base_cfg.lanes_n,
-        dma_bus_width      = base_cfg.dma_bus_width,
-        num_engines        = base_cfg.num_engines,
-        supported_dtypes   = None,
-        features           = features,
-        sp_linebuf_bytes   = base_cfg.sp_linebuf_bytes,
-        pw_chunk_bytes     = base_cfg.pw_chunk_bytes,
-        onchip_arena_bytes = base_cfg.onchip_arena_bytes,
+    return dataclasses.replace(base_cfg, features=features, supported_dtypes=None)
+
+
+def _np_dtype_from_code(dt_code: int) -> np.dtype:
+    code = int(dt_code) & 0xFF
+    if code == int(DType.INT32):
+        return np.dtype(np.int32)
+    if code == int(DType.UINT8):
+        return np.dtype(np.uint8)
+    return np.dtype(np.int8)
+
+
+def _bind_multi_io_symbols(lib: ctypes.CDLL) -> None:
+    if hasattr(lib, "litenpu_run_multi"):
+        lib.litenpu_get_num_inputs.argtypes = [ctypes.POINTER(CContext)]
+        lib.litenpu_get_num_inputs.restype  = ctypes.c_uint32
+        lib.litenpu_get_num_outputs.argtypes = [ctypes.POINTER(CContext)]
+        lib.litenpu_get_num_outputs.restype  = ctypes.c_uint32
+        lib.litenpu_get_input_binding.argtypes = [
+            ctypes.POINTER(CContext), ctypes.c_uint32, ctypes.POINTER(CPackageIOBinding),
+        ]
+        lib.litenpu_get_input_binding.restype = ctypes.c_int
+        lib.litenpu_get_output_binding.argtypes = [
+            ctypes.POINTER(CContext), ctypes.c_uint32, ctypes.POINTER(CPackageIOBinding),
+        ]
+        lib.litenpu_get_output_binding.restype = ctypes.c_int
+        lib.litenpu_run_multi.argtypes = [
+            ctypes.POINTER(CContext),
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
+        ]
+        lib.litenpu_run_multi.restype = ctypes.c_int
+
+
+def _c_binding_to_pkg_io(ob: CPackageIOBinding) -> PackageIOBinding:
+    b_name = bytes(ob.name).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+    return PackageIOBinding(
+        direction        = int(ob.direction),
+        dtype            = int(ob.dtype),
+        zp               = int(ob.zp),
+        ndim             = int(ob.ndim),
+        arena_offset     = int(ob.arena_offset),
+        byte_size        = int(ob.byte_size),
+        row_stride_bytes = int(ob.row_stride_bytes),
+        scale            = float(ob.scale),
+        shape0           = int(ob.shape[0]),
+        shape1           = int(ob.shape[1]),
+        shape2           = int(ob.shape[2]),
+        shape3           = int(ob.shape[3]),
+        name             = b_name,
     )
+
+
+def _resolve_multi_input_blobs(
+    in_spec: list[tuple[str, int]],
+    q_inputs: dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...],
+) -> list[bytes]:
+    if not isinstance(q_inputs, dict) and len(q_inputs) != len(in_spec):
+        raise ValueError(f"Expected {len(in_spec)} positional inputs, got {len(q_inputs)}.")
+    blobs: list[bytes] = []
+    for idx, (b_name, exp_bytes) in enumerate(in_spec):
+        if isinstance(q_inputs, dict):
+            if b_name in q_inputs:
+                arr = q_inputs[b_name]
+            elif len(in_spec) == 1 and len(q_inputs) == 1:
+                arr = next(iter(q_inputs.values()))
+            else:
+                raise KeyError(f"Missing required input '{b_name}' for multi-IO runtime.")
+        else:
+            arr = q_inputs[idx]
+        raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
+        if raw.nbytes != exp_bytes:
+            raise ValueError(f"Input '{b_name}' byte length mismatch: expected {exp_bytes}, got {raw.nbytes}.")
+        blobs.append(raw.tobytes())
+    return blobs
+
+
+def _decode_multi_io_outputs(
+    pkg_bytes: bytes,
+    out_bindings: list[CPackageIOBinding],
+    raw_out_bytes: list[bytes],
+) -> dict[str, np.ndarray]:
+    _, pkg_layers, _, _ = parse_package(pkg_bytes)
+    pkg_obs = [_c_binding_to_pkg_io(ob) for ob in out_bindings]
+    alias_counts: dict[int, int] = {}
+    for pob in pkg_obs:
+        off = int(pob.arena_offset)
+        alias_counts[off] = alias_counts.get(off, 0) + 1
+
+    outputs: dict[str, np.ndarray] = {}
+    for idx, (pob, raw_b) in enumerate(zip(pkg_obs, raw_out_bytes)):
+        out_np_dt = _np_dtype_from_code(pob.dtype)
+        elem_b    = int(out_np_dt.itemsize)
+        arr       = np.frombuffer(raw_b, dtype=out_np_dt).copy()
+        c_hint    = (int(pob.row_stride_bytes) // elem_b) if (
+            int(pob.row_stride_bytes) >= elem_b and (int(pob.row_stride_bytes) % elem_b) == 0
+        ) else 0
+        prod_layer = next(
+            (
+                ly for ly in reversed(pkg_layers)
+                if (not ly.out_onchip) and
+                ly.op_type != int(OpType.NOP) and
+                int(ly.out_arena_off) == int(pob.arena_offset) and
+                (c_hint == 0 or int(ly.out_c) == c_hint)
+            ),
+            None,
+        )
+        if (
+            alias_counts.get(int(pob.arena_offset), 0) <= 1 and
+            prod_layer is not None and
+            (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * elem_b) == int(pob.byte_size)
+        ):
+            arr = arr.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+        else:
+            ob_shp = _nhwc_shape_from_io_binding(pob, elem_b)
+            if ob_shp is not None:
+                arr = arr.reshape(ob_shp)
+            elif prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * elem_b) == int(pob.byte_size):
+                arr = arr.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+        out_key = pob.name if pob.name else (f"output_{idx}" if len(pkg_obs) > 1 else "output")
+        outputs[out_key] = arr
+    return outputs
 
 
 # CSR Bitfield Packing Helpers ---------------------------------------------------------------------
@@ -708,7 +824,7 @@ def make_native_dram_sim_model(rd_port, wr_port, mem_bytes: bytearray, rd_latenc
 def run_ir_reference(compiled: CompiledPackage, x_fp32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Evaluate `GraphIR` and return `(quantized_output_flat, float_output_array)`."""
     fp_out, env = evaluate_graph_ir(compiled.graph_ir, x_fp32, return_intermediates=True)
-    out_np_dt   = np.uint8 if compiled.header.output_dtype == int(DType.UINT8) else np.int8
+    out_np_dt   = _np_dtype_from_code(compiled.header.output_dtype)
     q_out       = np.asarray(env[compiled.graph_ir.output_name], dtype=out_np_dt).reshape(-1).copy()
     return q_out, fp_out
 
@@ -721,7 +837,7 @@ def run_golden_emulator(
 ) -> np.ndarray:
     """Run `GoldenTileEmulator` and return the flattened quantized output vector."""
     emu       = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
-    out_np_dt = np.uint8 if emu.header.output_dtype == int(DType.UINT8) else np.int8
+    out_np_dt = _np_dtype_from_code(emu.header.output_dtype)
     res       = emu.run(q_in, max_k_chunk=(max_k_chunk if max_k_chunk > 0 else 65536))
     return np.asarray(res, dtype=out_np_dt).reshape(-1).copy()
 
@@ -801,25 +917,7 @@ class HostCSWRuntime:
         lib.litenpu_hal_sw_set_base_reg.restype    = None
         lib.litenpu_hal_sw_get_base_reg.argtypes   = [ctypes.c_uint8, ctypes.c_uint8]
         lib.litenpu_hal_sw_get_base_reg.restype    = ctypes.c_uint64
-        if hasattr(lib, "litenpu_run_multi"):
-            lib.litenpu_get_num_inputs.argtypes = [ctypes.POINTER(CContext)]
-            lib.litenpu_get_num_inputs.restype  = ctypes.c_uint32
-            lib.litenpu_get_num_outputs.argtypes = [ctypes.POINTER(CContext)]
-            lib.litenpu_get_num_outputs.restype  = ctypes.c_uint32
-            lib.litenpu_get_input_binding.argtypes = [
-                ctypes.POINTER(CContext), ctypes.c_uint32, ctypes.POINTER(CPackageIOBinding),
-            ]
-            lib.litenpu_get_input_binding.restype = ctypes.c_int
-            lib.litenpu_get_output_binding.argtypes = [
-                ctypes.POINTER(CContext), ctypes.c_uint32, ctypes.POINTER(CPackageIOBinding),
-            ]
-            lib.litenpu_get_output_binding.restype = ctypes.c_int
-            lib.litenpu_run_multi.argtypes = [
-                ctypes.POINTER(CContext),
-                ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
-                ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
-            ]
-            lib.litenpu_run_multi.restype = ctypes.c_int
+        _bind_multi_io_symbols(lib)
 
     def set_caps(self, cfg: HardwareConfig) -> None:
         caps = hw_caps_from_config(cfg)
@@ -853,10 +951,7 @@ class HostCSWRuntime:
         self.set_caps(cfg)
         self.lib.litenpu_set_cmd_ring_enabled(1 if cmd_ring else 0)
         hdr       = PackageHeader.unpack(pkg_bytes)
-        out_np_dt = (
-            np.int32 if hdr.output_dtype == int(DType.INT32)
-            else (np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8)
-        )
+        out_np_dt = _np_dtype_from_code(hdr.output_dtype)
 
         pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
         arn_buf = AlignedBuffer(max(64, hdr.arena_bytes))
@@ -952,28 +1047,12 @@ class HostCSWRuntime:
                 raise RuntimeError(f"litenpu_get_output_binding({idx}) failed with rc={rc}.")
             out_bindings.append(ob)
 
-        if not isinstance(q_inputs, dict) and len(q_inputs) != n_in:
-            raise ValueError(f"Expected {n_in} positional inputs, got {len(q_inputs)}.")
-
-        in_bufs: list[AlignedBuffer] = []
-        for idx, ib in enumerate(in_bindings):
-            b_name = bytes(ib.name).decode("utf-8", errors="replace")
-            if isinstance(q_inputs, dict):
-                if b_name in q_inputs:
-                    arr = q_inputs[b_name]
-                elif n_in == 1 and len(q_inputs) == 1:
-                    arr = next(iter(q_inputs.values()))
-                else:
-                    raise KeyError(f"Missing required input '{b_name}' for multi-IO C runtime.")
-            else:
-                arr = q_inputs[idx]
-            in_raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
-            if in_raw.nbytes != int(ib.byte_size):
-                raise ValueError(
-                    f"Input '{b_name}' byte length mismatch: expected {int(ib.byte_size)}, got {in_raw.nbytes}."
-                )
-            in_bufs.append(AlignedBuffer(max(64, len(in_raw)), in_raw.tobytes()))
-
+        in_spec  = [
+            (bytes(ib.name).split(b"\x00", 1)[0].decode("utf-8", errors="replace"), int(ib.byte_size))
+            for ib in in_bindings
+        ]
+        in_blobs = _resolve_multi_input_blobs(in_spec, q_inputs)
+        in_bufs  = [AlignedBuffer(max(64, len(blob)), blob) for blob in in_blobs]
         out_bufs = [AlignedBuffer(max(64, int(ob.byte_size))) for ob in out_bindings]
         in_ptrs  = (ctypes.c_void_p * n_in)(*[b.addr for b in in_bufs])
         out_ptrs = (ctypes.c_void_p * n_out)(*[b.addr for b in out_bufs])
@@ -982,24 +1061,8 @@ class HostCSWRuntime:
         if rc != LITENPU_OK:
             raise RuntimeError(f"Host C99 litenpu_run_multi failed with rc={rc} on {cfg.features_expr}.")
 
-        outputs: dict[str, np.ndarray] = {}
-        for ob, out_buf in zip(out_bindings, out_bufs):
-            b_name  = bytes(ob.name).decode("utf-8", errors="replace")
-            dt_code = int(ob.dtype) & 0xFF
-            if dt_code == int(DType.INT32):
-                out_np_dt = np.dtype(np.int32)
-            elif dt_code == int(DType.UINT8):
-                out_np_dt = np.dtype(np.uint8)
-            else:
-                out_np_dt = np.dtype(np.int8)
-            arr = np.frombuffer(out_buf.read_bytes(int(ob.byte_size), 0), dtype=out_np_dt).copy()
-            ndim = int(ob.ndim)
-            if 0 < ndim <= 4:
-                shp = tuple(int(ob.shape[k]) for k in range(ndim))
-                if int(np.prod(shp)) * out_np_dt.itemsize == int(ob.byte_size):
-                    arr = arr.reshape(shp)
-            outputs[b_name] = arr
-        return outputs
+        raw_outs = [out_buf.read_bytes(int(ob.byte_size), 0) for ob, out_buf in zip(out_bindings, out_bufs)]
+        return _decode_multi_io_outputs(pkg_bytes, out_bindings, raw_outs)
 
 
 # Shared C `litenpu_hal_litex.c` Live CSR Bridge (Used by BOTH Migen & Vivado `xsim`) --------------
@@ -1013,9 +1076,9 @@ class _RTLBridgeLibrary:
     def __init__(self, work_dir: Path | str):
         wdir      = Path(work_dir).resolve()
         wdir.mkdir(parents=True, exist_ok=True)
-        bridge_so = wdir / "liblitenpu_harness_rtl_bridge_v10.so"
+        bridge_so = wdir / "liblitenpu_harness_rtl_bridge_v11.so"
         if bridge_so not in self._CACHE or not bridge_so.is_file():
-            bridge_c = wdir / "harness_rtl_bridge_v7.c"
+            bridge_c = wdir / "harness_rtl_bridge_v8.c"
             bridge_c.write_text(f"""
 #include <stddef.h>
 #include <stdint.h>
@@ -1114,30 +1177,56 @@ static inline void litenpu_cmdq_wptr_write(uint32_t v)
 {{
     g_cmdq_wptr = v;
     if (v != g_cmdq_rptr && g_cmdq_cb != NULL) {{
-        uint32_t ring_mask  = (1u << (g_cmdq_order & 0x1Fu)) - 1u;
-        uint32_t start_slot = g_cmdq_rptr & ring_mask;
-        uint32_t count      = v - g_cmdq_rptr;
-        uint32_t fetch_off  = g_cmdq_base_lo + (start_slot * 64u);
-        uint32_t st_w = 0u, comp = 0u, rel_eidx = 0u;
-        g_cmdq_cb(
-            fetch_off, count,
-            &st_w, &comp, &rel_eidx, &g_csr[14], &g_csr[15]
-        );
-        const litenpu_hw_tile_desc_t *ring_p =
-            (const litenpu_hw_tile_desc_t *)(g_dram_base + (uintptr_t)fetch_off);
-        for (uint32_t i = 0u; i < comp; ++i) {{
-            if ((ring_p[i].addr_space_cfg & LITENPU_W15_IRQ_FENCE) != 0u) {{
-                g_cmdq_seq   += 1u;
-                g_irq_status |= LITENPU_IRQ_FENCE_DONE;
+        uint32_t order = g_cmdq_order & 0x1Fu;
+        if (order > 30u) {{
+            order = 30u;
+        }}
+        uint32_t ring_slots = 1u << order;
+        uint32_t ring_mask  = ring_slots - 1u;
+        uint32_t tot_cyc    = 0u;
+        uint32_t tot_stl    = 0u;
+        uint32_t last_st    = LITENPU_CMDQ_STATUS_IDLE;
+
+        while (g_cmdq_rptr != v) {{
+            uint32_t start_slot = g_cmdq_rptr & ring_mask;
+            uint32_t rem        = v - g_cmdq_rptr;
+            uint32_t tail       = ring_slots - start_slot;
+            uint32_t chunk      = (rem > tail) ? tail : rem;
+            uint32_t fetch_off  = g_cmdq_base_lo + (start_slot * 64u);
+            uint32_t st_w = 0u, comp = 0u, rel_eidx = 0u, cyc_p = 0u, stl_p = 0u;
+
+            g_cmdq_cb(
+                fetch_off, chunk,
+                &st_w, &comp, &rel_eidx, &cyc_p, &stl_p
+            );
+            tot_cyc += cyc_p;
+            tot_stl += stl_p;
+            last_st  = st_w;
+
+            const litenpu_hw_tile_desc_t *ring_p =
+                (const litenpu_hw_tile_desc_t *)(g_dram_base + (uintptr_t)fetch_off);
+            uint32_t comp_clamped = (comp > chunk) ? chunk : comp;
+            for (uint32_t i = 0u; i < comp_clamped; ++i) {{
+                if ((ring_p[i].addr_space_cfg & LITENPU_W15_IRQ_FENCE) != 0u) {{
+                    g_cmdq_seq   += 1u;
+                    g_irq_status |= LITENPU_IRQ_FENCE_DONE;
+                }}
+            }}
+            uint32_t prev_rptr = g_cmdq_rptr;
+            g_cmdq_rptr += comp;
+            if ((st_w & LITENPU_CMDQ_STATUS_ERR) != 0u) {{
+                g_csr[28]     = prev_rptr + rel_eidx;
+                g_irq_status |= LITENPU_IRQ_ERR_HALT;
+                break;
+            }}
+            if (comp < chunk) {{
+                break;
             }}
         }}
-        uint32_t prev_rptr = g_cmdq_rptr;
-        g_cmdq_rptr += comp;
-        g_csr[24] = g_cmdq_meta_mask | (st_w & 0xFFu);
-        if ((st_w & LITENPU_CMDQ_STATUS_ERR) != 0u) {{
-            g_csr[28]     = prev_rptr + rel_eidx;
-            g_irq_status |= LITENPU_IRQ_ERR_HALT;
-        }} else {{
+        g_csr[14] = tot_cyc;
+        g_csr[15] = tot_stl;
+        g_csr[24] = g_cmdq_meta_mask | (last_st & 0xFFu);
+        if ((last_st & LITENPU_CMDQ_STATUS_ERR) == 0u) {{
             g_csr[24] |= LITENPU_CMDQ_STATUS_IDLE;
         }}
     }}
@@ -1244,6 +1333,7 @@ void rtl_bridge_configure(
     uint32_t feature_mask,
     uint32_t cmdq_depth,
     uint32_t onchip_kb,
+    uint32_t topology_info,
     litenpu_rtl_flush_fn cb,
     litenpu_rtl_cmdq_fn  cmdq_cb)
 {{
@@ -1257,7 +1347,7 @@ void rtl_bridge_configure(
                        ((cmdq_depth & 0xFFu)  << LITENPU_CMDQ_STATUS_DEPTH_SHIFT);
     g_csr[24]        = g_cmdq_meta_mask | LITENPU_CMDQ_STATUS_IDLE;
     g_csr[28]        = 0u;
-    g_csr[30]        = ((onchip_kb & 0x7FFu) << 21) | (16u << 16) | ((cmdq_depth & 0xFFu) << 8) | (48u << 1);
+    g_csr[30]        = topology_info;
     g_cmdq_base_lo   = 0u;
     g_cmdq_base_hi   = 0u;
     g_cmdq_order     = 16u;
@@ -1316,44 +1406,34 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
             lib.litenpu_set_cmd_ring_buffer.restype   = ctypes.c_int
             lib.rtl_bridge_configure.argtypes = [
                 ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32,
-                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
                 ctypes.c_void_p, ctypes.c_void_p,
             ]
             lib.rtl_bridge_configure.restype = None
             lib.rtl_bridge_pop_jobs.argtypes = [ctypes.POINTER(ctypes.c_uint32)]
             lib.rtl_bridge_pop_jobs.restype  = ctypes.c_uint32
+            _bind_multi_io_symbols(lib)
             self._CACHE[bridge_so] = lib
         self.lib = self._CACHE[bridge_so]
 
-    def execute_with_executor(
+    def _run_bridged_dram(
         self,
+        *,
         pkg_bytes: bytes,
-        q_in: np.ndarray,
+        hdr: PackageHeader,
+        dram: AlignedBuffer,
+        pkg_off: int,
+        arena_off: int,
+        ring_off: int,
+        ring_cap: int,
         cfg: HardwareConfig,
         batch_executor,
-        max_k_chunk: int = 0,
-        cmdq_executor = None,
-        cmd_ring: bool = True,
-    ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Run `litenpu_run` while executing hardware `CommandRing` batches (or legacy tile jobs)."""
-        hdr       = PackageHeader.unpack(pkg_bytes)
-        out_np_dt = (
-            np.int32 if hdr.output_dtype == int(DType.INT32)
-            else (np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8)
-        )
-        ring_cap  = 2048
-        pkg_off   = 0
-        arena_off = align_up(len(pkg_bytes) + 256, 256)
-        in_off    = align_up(arena_off + hdr.arena_bytes + 256, 64)
-        out_off   = align_up(in_off + align_up(q_in.nbytes, 64) + 64, 64)
-        ring_off  = align_up(out_off + align_up(hdr.output_bytes, 64) + 64, 64)
-        tot_bytes = align_up(ring_off + ring_cap * 64 + 64, 64)
-
-        dram   = AlignedBuffer(tot_bytes)
-        in_raw = np.ascontiguousarray(q_in).tobytes()
-        ctypes.memmove(dram.addr + pkg_off, pkg_bytes, len(pkg_bytes))
-        ctypes.memmove(dram.addr + in_off,  in_raw,    len(in_raw))
-
+        cmdq_executor,
+        cmd_ring: bool,
+        max_k_chunk: int,
+        run_fn,
+    ) -> dict[str, Any]:
+        tot_bytes    = dram.size
         words_buf    = (ctypes.c_uint32 * (self.MAX_QUEUED_JOBS * 16))()
         tot_tiles    = 0
         tot_cycles   = 0
@@ -1361,6 +1441,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
         flush_calls  = 0
         cb_error: list[BaseException] = []
         use_ring     = bool(cmd_ring and cmdq_executor is not None)
+        err_st_word  = ((int(cfg.cmdq_fifo_depth) & 0xFF) << 8) | (1 << 1) | (1 << 2) | (1 << 4)
 
         @ctypes.CFUNCTYPE(None)
         def _flush_cb():
@@ -1395,7 +1476,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
         def _cmdq_cb(base_off, count, st_p, comp_p, eidx_p, cyc_p, stl_p):
             nonlocal tot_tiles, tot_cycles, tot_stalls, flush_calls
             if cb_error:
-                st_p[0] = (32 << 8) | (1 << 1) | (1 << 2) | (1 << 4)
+                st_p[0] = err_st_word
                 return
             try:
                 flush_calls += 1
@@ -1413,7 +1494,7 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
                 ctypes.memmove(dram.addr, bytes(new_img[:tot_bytes]), tot_bytes)
             except BaseException as exc:
                 cb_error.append(exc)
-                st_p[0] = (32 << 8) | (1 << 1) | (1 << 2) | (1 << 4)
+                st_p[0] = err_st_word
 
         self.lib.rtl_bridge_configure(
             dram.addr,
@@ -1421,8 +1502,9 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
             cfg.hw_caps_word1,
             cfg.dtype_mask,
             cfg.feature_mask,
-            32 if use_ring else 0,
+            int(cfg.cmdq_fifo_depth) if use_ring else 0,
             cfg.onchip_arena_kb,
+            cfg.topology_info_word,
             ctypes.cast(_flush_cb, ctypes.c_void_p),
             ctypes.cast(_cmdq_cb, ctypes.c_void_p) if use_ring else None,
         )
@@ -1440,28 +1522,161 @@ uint32_t rtl_bridge_pop_jobs(uint32_t *out_words)
                 raise RuntimeError(f"RTL-bridged litenpu_init failed with rc={rc} on {cfg.features_expr}.")
             if max_k_chunk > 0:
                 self.lib.litenpu_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
-            rc = int(self.lib.litenpu_run(ctypes.byref(ctx), dram.addr + in_off, dram.addr + out_off))
+            run_fn(ctx, cb_error)
             if cb_error:
                 raise cb_error[0]
-            if rc != LITENPU_OK:
-                raise RuntimeError(f"RTL-bridged litenpu_run failed with rc={rc} on {cfg.features_expr}.")
             _flush_cb()
             if cb_error:
                 raise cb_error[0]
         finally:
             self.lib.litenpu_set_cmd_ring_buffer(None, 0)
             self.lib.litenpu_set_cmd_ring_enabled(1)
-            self.lib.rtl_bridge_configure(0, 0, 0, 0, 0, 0, 0, None, None)
+            self.lib.rtl_bridge_configure(0, 0, 0, 0, 0, 0, 0, 0, None, None)
 
-        out_raw = dram.read_bytes(hdr.output_bytes, out_off)
-        out_arr = np.frombuffer(out_raw, dtype=out_np_dt).copy()
-        return out_arr, {
+        return {
             "dispatched_tiles": tot_tiles,
             "rtl_cycles":       tot_cycles,
             "rtl_stalls":       tot_stalls,
             "flush_batches":    flush_calls,
             "cmd_ring":         use_ring,
         }
+
+    def execute_with_executor(
+        self,
+        pkg_bytes: bytes,
+        q_in: np.ndarray,
+        cfg: HardwareConfig,
+        batch_executor,
+        max_k_chunk: int = 0,
+        cmdq_executor = None,
+        cmd_ring: bool = True,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Run `litenpu_run` while executing hardware `CommandRing` batches (or legacy tile jobs)."""
+        hdr       = PackageHeader.unpack(pkg_bytes)
+        out_np_dt = _np_dtype_from_code(hdr.output_dtype)
+        ring_cap  = 2048
+        pkg_off   = 0
+        arena_off = align_up(len(pkg_bytes) + 256, 256)
+        in_off    = align_up(arena_off + hdr.arena_bytes + 256, 64)
+        out_off   = align_up(in_off + align_up(q_in.nbytes, 64) + 64, 64)
+        ring_off  = align_up(out_off + align_up(hdr.output_bytes, 64) + 64, 64)
+        tot_bytes = align_up(ring_off + ring_cap * 64 + 64, 64)
+
+        dram   = AlignedBuffer(tot_bytes)
+        in_raw = np.ascontiguousarray(q_in).tobytes()
+        ctypes.memmove(dram.addr + pkg_off, pkg_bytes, len(pkg_bytes))
+        ctypes.memmove(dram.addr + in_off,  in_raw,    len(in_raw))
+
+        def _run_single(ctx: CContext, cb_error: list[BaseException]) -> None:
+            rc = int(self.lib.litenpu_run(ctypes.byref(ctx), dram.addr + in_off, dram.addr + out_off))
+            if cb_error:
+                raise cb_error[0]
+            if rc != LITENPU_OK:
+                raise RuntimeError(f"RTL-bridged litenpu_run failed with rc={rc} on {cfg.features_expr}.")
+
+        meta = self._run_bridged_dram(
+            pkg_bytes      = pkg_bytes,
+            hdr            = hdr,
+            dram           = dram,
+            pkg_off        = pkg_off,
+            arena_off      = arena_off,
+            ring_off       = ring_off,
+            ring_cap       = ring_cap,
+            cfg            = cfg,
+            batch_executor = batch_executor,
+            cmdq_executor  = cmdq_executor,
+            cmd_ring       = cmd_ring,
+            max_k_chunk    = max_k_chunk,
+            run_fn         = _run_single,
+        )
+        out_raw = dram.read_bytes(hdr.output_bytes, out_off)
+        out_arr = np.frombuffer(out_raw, dtype=out_np_dt).copy()
+        return out_arr, meta
+
+    def execute_multi_with_executor(
+        self,
+        pkg_bytes: bytes,
+        q_inputs: dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...],
+        cfg: HardwareConfig,
+        batch_executor,
+        max_k_chunk: int = 0,
+        cmdq_executor = None,
+        cmd_ring: bool = True,
+    ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+        """Run `litenpu_run_multi` while executing hardware `CommandRing` / legacy tile batches."""
+        if not hasattr(self.lib, "litenpu_run_multi"):
+            raise RuntimeError("litenpu_run_multi is not exported by the compiled RTL bridge library.")
+        hdr         = PackageHeader.unpack(pkg_bytes)
+        io_bindings = unpack_package_io_bindings(pkg_bytes, hdr)
+        if io_bindings:
+            in_spec  = [(b.name, int(b.byte_size)) for b in io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+            out_spec = [int(b.byte_size) for b in io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
+        else:
+            in_spec  = [("input", int(hdr.input_bytes))]
+            out_spec = [int(hdr.output_bytes)]
+
+        in_blobs = _resolve_multi_input_blobs(in_spec, q_inputs)
+
+        ring_cap  = 2048
+        pkg_off   = 0
+        arena_off = align_up(len(pkg_bytes) + 256, 256)
+        cur       = align_up(arena_off + hdr.arena_bytes + 256, 64)
+        in_offs: list[int] = []
+        for blob in in_blobs:
+            in_offs.append(cur)
+            cur = align_up(cur + max(64, len(blob)) + 64, 64)
+        out_offs: list[int] = []
+        for out_b in out_spec:
+            out_offs.append(cur)
+            cur = align_up(cur + max(64, out_b) + 64, 64)
+        ring_off  = cur
+        tot_bytes = align_up(ring_off + ring_cap * 64 + 64, 64)
+
+        dram = AlignedBuffer(tot_bytes)
+        ctypes.memmove(dram.addr + pkg_off, pkg_bytes, len(pkg_bytes))
+        for off, blob in zip(in_offs, in_blobs):
+            ctypes.memmove(dram.addr + off, blob, len(blob))
+
+        out_bindings: list[CPackageIOBinding] = []
+
+        def _run_multi(ctx: CContext, cb_error: list[BaseException]) -> None:
+            n_in  = int(self.lib.litenpu_get_num_inputs(ctypes.byref(ctx)))
+            n_out = int(self.lib.litenpu_get_num_outputs(ctypes.byref(ctx)))
+            if n_in != len(in_offs) or n_out != len(out_offs):
+                raise RuntimeError(
+                    f"Multi-IO binding count mismatch: C reported ({n_in}, {n_out}) vs expected ({len(in_offs)}, {len(out_offs)})."
+                )
+            for idx in range(n_out):
+                ob = CPackageIOBinding()
+                rc_b = int(self.lib.litenpu_get_output_binding(ctypes.byref(ctx), idx, ctypes.byref(ob)))
+                if rc_b != LITENPU_OK:
+                    raise RuntimeError(f"litenpu_get_output_binding({idx}) failed with rc={rc_b}.")
+                out_bindings.append(ob)
+            in_ptrs  = (ctypes.c_void_p * n_in)(*[dram.addr + o for o in in_offs])
+            out_ptrs = (ctypes.c_void_p * n_out)(*[dram.addr + o for o in out_offs])
+            rc = int(self.lib.litenpu_run_multi(ctypes.byref(ctx), n_in, in_ptrs, n_out, out_ptrs))
+            if cb_error:
+                raise cb_error[0]
+            if rc != LITENPU_OK:
+                raise RuntimeError(f"RTL-bridged litenpu_run_multi failed with rc={rc} on {cfg.features_expr}.")
+
+        meta = self._run_bridged_dram(
+            pkg_bytes      = pkg_bytes,
+            hdr            = hdr,
+            dram           = dram,
+            pkg_off        = pkg_off,
+            arena_off      = arena_off,
+            ring_off       = ring_off,
+            ring_cap       = ring_cap,
+            cfg            = cfg,
+            batch_executor = batch_executor,
+            cmdq_executor  = cmdq_executor,
+            cmd_ring       = cmd_ring,
+            max_k_chunk    = max_k_chunk,
+            run_fn         = _run_multi,
+        )
+        raw_outs = [dram.read_bytes(int(ob.byte_size), off) for ob, off in zip(out_bindings, out_offs)]
+        return _decode_multi_io_outputs(pkg_bytes, out_bindings, raw_outs), meta
 
 
 # Tier 4A: Migen Cycle-Accurate RTL Simulation Backend ---------------------------------------------
@@ -1621,6 +1836,27 @@ class MigenRTLRunner:
             cmdq_executor=_cmdq_exec, cmd_ring=cmd_ring,
         )
 
+    def run_multi(
+        self,
+        pkg_bytes: bytes,
+        q_inputs: dict[str, np.ndarray] | list[np.ndarray] | tuple[np.ndarray, ...],
+        cfg: HardwareConfig,
+        max_k_chunk: int = 0,
+        seed: int = 0x2026,
+        cmd_ring: bool = True,
+    ) -> dict[str, np.ndarray]:
+        def _exec(cur_img: bytes, jobs: list[tuple[int, ...]], batch_idx: int):
+            return self.run_jobs_direct(cfg, cur_img, jobs, seed=(seed ^ batch_idx))
+
+        def _cmdq_exec(cur_img: bytes, base_off: int, count: int, batch_idx: int):
+            return self.run_cmdq_batch(cfg, cur_img, base_off, count, seed=(seed ^ batch_idx))
+
+        outputs, _ = self.bridge.execute_multi_with_executor(
+            pkg_bytes, q_inputs, cfg, _exec, max_k_chunk=max_k_chunk,
+            cmdq_executor=_cmdq_exec, cmd_ring=cmd_ring,
+        )
+        return outputs
+
 
 # Tier 4B: Vivado `xsim` Snapshot RTL Simulation Backend -------------------------------------------
 
@@ -1649,8 +1885,10 @@ class XSimSnapshotRunner:
         key_str = (
             f"tm{cfg.tile_m}_tn{cfg.tile_n}_tk{cfg.tile_k}_"
             f"sk{cfg.simd_k}_ln{cfg.lanes_n}_dw{cfg.dma_bus_width}_fm{cfg.feature_mask:02x}_"
-            f"lb{getattr(cfg, 'sp_linebuf_bytes', 0)}_pw{getattr(cfg, 'pw_chunk_bytes', 0)}_"
-            f"oc{getattr(cfg, 'onchip_arena_bytes', 0)}_cr10"
+            f"lb{cfg.sp_linebuf_bytes}_pw{cfg.pw_chunk_bytes}_oc{cfg.onchip_arena_bytes}_"
+            f"cq{cfg.cmdq_fifo_depth}_ro{cfg.max_ring_order}_pa{cfg.phys_addr_width}_"
+            f"w4{cfg.w4_dsp_lanes}_rs{cfg.small_ram_style}_"
+            f"nm{cfg.norm_max_row_bytes}_rz{cfg.resize_max_pixel_bytes}_cr11"
         )
         cache_key = (wdir, key_str)
         if cache_key not in cls._SNAPSHOT_CACHE:
@@ -2059,7 +2297,7 @@ endmodule
         ]
         for w in range(n_words):
             out_mem[w * db : (w + 1) * db] = bytes.fromhex(out_lines[w])[::-1]
-        st_word = (32 << 8) | (1 << 1)
+        st_word = ((int(self.cfg.cmdq_fifo_depth) & 0xFF) << 8) | (1 << 1)
         return out_mem, cycles, stalls, st_word, comp, 0
 
 
@@ -2117,93 +2355,24 @@ class VivadoXSimRunner:
         cfg: HardwareConfig,
         max_k_chunk: int = 0,
         cmd_ring: bool = True,
+        seed: int = 0x20261206,
     ) -> dict[str, np.ndarray]:
-        """Execute multi-input / multi-output `pkg_bytes` via `litenpu_run_multi` and return named outputs."""
-        if not hasattr(self.lib, "litenpu_run_multi"):
-            raise RuntimeError(
-                "litenpu_run_multi is not exported by the compiled C99 runtime library "
-                "(requires Package A software/ multi-IO runtime support)."
-            )
-        self.set_caps(cfg)
-        self.lib.litenpu_set_cmd_ring_enabled(1 if cmd_ring else 0)
-        hdr = PackageHeader.unpack(pkg_bytes)
+        """Execute multi-input / multi-output `pkg_bytes` through live Vivado `xsim` RTL."""
+        snap = XSimSnapshotRunner.get_or_build(self.work_dir, cfg)
+        if not snap.available:
+            raise FileNotFoundError("Vivado xsim (xvlog/vivado) not found in PATH or LITEX_ENV_VIVADO.")
+        snap.reset_onchip_state()
 
-        pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
-        arn_buf = AlignedBuffer(max(64, hdr.arena_bytes))
-        ctx     = CContext()
+        def _exec(cur_img: bytes, jobs: list[tuple[int, ...]], batch_idx: int):
+            return snap.run_jobs(cur_img, jobs, seed=(seed ^ batch_idx), dram_mode=self.dram_code)
 
-        rc = int(self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arn_buf.addr, arn_buf.size))
-        if rc != LITENPU_OK:
-            raise RuntimeError(f"Host C99 litenpu_init failed with rc={rc} on {cfg.features_expr}.")
-        if max_k_chunk > 0:
-            self.lib.litenpu_set_max_k_chunk(ctypes.byref(ctx), int(max_k_chunk))
+        def _cmdq_exec(cur_img: bytes, base_off: int, count: int, batch_idx: int):
+            return snap.run_cmdq_batch(cur_img, base_off, count, seed=(seed ^ batch_idx), dram_mode=self.dram_code)
 
-        n_in  = int(self.lib.litenpu_get_num_inputs(ctypes.byref(ctx)))
-        n_out = int(self.lib.litenpu_get_num_outputs(ctypes.byref(ctx)))
-
-        in_bindings: list[CPackageIOBinding] = []
-        for idx in range(n_in):
-            ib = CPackageIOBinding()
-            rc = int(self.lib.litenpu_get_input_binding(ctypes.byref(ctx), idx, ctypes.byref(ib)))
-            if rc != LITENPU_OK:
-                raise RuntimeError(f"litenpu_get_input_binding({idx}) failed with rc={rc}.")
-            in_bindings.append(ib)
-
-        out_bindings: list[CPackageIOBinding] = []
-        for idx in range(n_out):
-            ob = CPackageIOBinding()
-            rc = int(self.lib.litenpu_get_output_binding(ctypes.byref(ctx), idx, ctypes.byref(ob)))
-            if rc != LITENPU_OK:
-                raise RuntimeError(f"litenpu_get_output_binding({idx}) failed with rc={rc}.")
-            out_bindings.append(ob)
-
-        if not isinstance(q_inputs, dict) and len(q_inputs) != n_in:
-            raise ValueError(f"Expected {n_in} positional inputs, got {len(q_inputs)}.")
-
-        in_bufs: list[AlignedBuffer] = []
-        for idx, ib in enumerate(in_bindings):
-            b_name = bytes(ib.name).decode("utf-8", errors="replace")
-            if isinstance(q_inputs, dict):
-                if b_name in q_inputs:
-                    arr = q_inputs[b_name]
-                elif n_in == 1 and len(q_inputs) == 1:
-                    arr = next(iter(q_inputs.values()))
-                else:
-                    raise KeyError(f"Missing required input '{b_name}' for multi-IO C runtime.")
-            else:
-                arr = q_inputs[idx]
-            in_raw = np.ascontiguousarray(arr).view(np.uint8).reshape(-1)
-            if in_raw.nbytes != int(ib.byte_size):
-                raise ValueError(
-                    f"Input '{b_name}' byte length mismatch: expected {int(ib.byte_size)}, got {in_raw.nbytes}."
-                )
-            in_bufs.append(AlignedBuffer(max(64, len(in_raw)), in_raw.tobytes()))
-
-        out_bufs = [AlignedBuffer(max(64, int(ob.byte_size))) for ob in out_bindings]
-        in_ptrs  = (ctypes.c_void_p * n_in)(*[b.addr for b in in_bufs])
-        out_ptrs = (ctypes.c_void_p * n_out)(*[b.addr for b in out_bufs])
-
-        rc = int(self.lib.litenpu_run_multi(ctypes.byref(ctx), n_in, in_ptrs, n_out, out_ptrs))
-        if rc != LITENPU_OK:
-            raise RuntimeError(f"Host C99 litenpu_run_multi failed with rc={rc} on {cfg.features_expr}.")
-
-        outputs: dict[str, np.ndarray] = {}
-        for ob, out_buf in zip(out_bindings, out_bufs):
-            b_name  = bytes(ob.name).decode("utf-8", errors="replace")
-            dt_code = int(ob.dtype) & 0xFF
-            if dt_code == int(DType.INT32):
-                out_np_dt = np.dtype(np.int32)
-            elif dt_code == int(DType.UINT8):
-                out_np_dt = np.dtype(np.uint8)
-            else:
-                out_np_dt = np.dtype(np.int8)
-            arr = np.frombuffer(out_buf.read_bytes(int(ob.byte_size), 0), dtype=out_np_dt).copy()
-            ndim = int(ob.ndim)
-            if 0 < ndim <= 4:
-                shp = tuple(int(ob.shape[k]) for k in range(ndim))
-                if int(np.prod(shp)) * out_np_dt.itemsize == int(ob.byte_size):
-                    arr = arr.reshape(shp)
-            outputs[b_name] = arr
+        outputs, _ = self.bridge.execute_multi_with_executor(
+            pkg_bytes, q_inputs, cfg, _exec, max_k_chunk=max_k_chunk,
+            cmdq_executor=_cmdq_exec, cmd_ring=cmd_ring,
+        )
         return outputs
 
 
@@ -2365,7 +2534,7 @@ def run_onboard_fpga_batch(
         compiled   = entry.get("compiled")
         max_k_chk  = int(entry.get("max_k_chunk", 0))
         hdr        = PackageHeader.unpack(pkg_bytes)
-        out_np_dt  = np.dtype(np.uint8 if hdr.output_dtype == int(DType.UINT8) else np.int8)
+        out_np_dt  = _np_dtype_from_code(hdr.output_dtype)
         meta_dict  = (
             build_metadata_dict(compiled.header, compiled.lowered, len(pkg_bytes))
             if compiled is not None else {}

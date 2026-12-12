@@ -1,0 +1,1021 @@
+#
+# This file is part of LiteNPU.
+#
+# Copyright (c) 2026 LiteNPU Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+#
+
+"""Linux kernel driver (`driver/kernel/`) host-side regression tests.
+
+The kernel module cannot be built here (no kernel build tree), so these tests compile the *real*
+driver sources against a tiny generated host shim of the kernel API (`linux/*.h`, written into a
+temp dir under `get_build_dir()`):
+
+  * UAPI header (`include/uapi/litenpu.h`): struct sizes / ioctl number stability, user mode and
+    `__KERNEL__` mode (with generated `<linux/types.h>` / `<linux/ioctl.h>` shims).
+  * `npu_graph.c` descriptor validator: ASAN+UBSAN host harness (`#include "npu_graph.c"`) that
+    checks im2col stride, RTL-aligned epilogue / gather / norm spans and `k_len` overflow.
+  * `npu_queue.c` fence lifetime (concurrent-waiter refcounting) and batch-submit error unwinding.
+  * `-fsyntax-only` of every kernel source (incl. `npu_platform.c`) against the shim.
+
+Approach taken: shim `npu_graph.c` / `npu_queue.c` directly (no `npu_graph_checks.h` extraction).
+Skips cleanly when no C compiler (or no ASAN/UBSAN runtime) is available.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from litenpu.common import get_build_dir
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+KDIR = REPO_ROOT / "driver" / "kernel"
+
+# Linux generic ioctl encoding (x86 / arm / riscv): dir[31:30] size[29:16] type[15:8] nr[7:0].
+_IOC_WRITE, _IOC_READ = 1, 2
+_NPU_IOC_MAGIC = ord("N")
+
+# struct name -> expected sizeof
+UAPI_SIZES = {
+    "npu_ioc_device_info": 120,
+    "npu_ioc_device_stats": 120,
+    "npu_ioc_bo_create": 32,
+    "npu_ioc_bo_destroy": 8,
+    "npu_ioc_bo_map": 24,
+    "npu_ioc_bo_sync": 24,
+    "npu_ioc_bo_dmabuf": 16,
+    "npu_graph_reloc": 16,
+    "npu_ioc_graph_create": 40,
+    "npu_ioc_graph_destroy": 8,
+    "npu_space_binding": 24,
+    "npu_ioc_submit": 32,
+    "npu_ioc_submit_batch": 32,
+    "npu_ioc_wait": 32,
+}
+
+# ioctl macro -> (dir, nr, struct)
+UAPI_IOCTLS = {
+    "NPU_IOC_QUERY_DEVICE": (_IOC_READ, 0x00, "npu_ioc_device_info"),
+    "NPU_IOC_QUERY_STATS": (_IOC_READ, 0x01, "npu_ioc_device_stats"),
+    "NPU_IOC_BO_CREATE": (_IOC_READ | _IOC_WRITE, 0x10, "npu_ioc_bo_create"),
+    "NPU_IOC_BO_DESTROY": (_IOC_WRITE, 0x11, "npu_ioc_bo_destroy"),
+    "NPU_IOC_BO_MAP": (_IOC_READ | _IOC_WRITE, 0x12, "npu_ioc_bo_map"),
+    "NPU_IOC_BO_SYNC": (_IOC_WRITE, 0x13, "npu_ioc_bo_sync"),
+    "NPU_IOC_BO_IMPORT_DMABUF": (_IOC_READ | _IOC_WRITE, 0x14, "npu_ioc_bo_dmabuf"),
+    "NPU_IOC_BO_EXPORT_DMABUF": (_IOC_READ | _IOC_WRITE, 0x15, "npu_ioc_bo_dmabuf"),
+    "NPU_IOC_GRAPH_CREATE": (_IOC_READ | _IOC_WRITE, 0x20, "npu_ioc_graph_create"),
+    "NPU_IOC_GRAPH_DESTROY": (_IOC_WRITE, 0x21, "npu_ioc_graph_destroy"),
+    "NPU_IOC_SUBMIT": (_IOC_READ | _IOC_WRITE, 0x30, "npu_ioc_submit"),
+    "NPU_IOC_SUBMIT_BATCH": (_IOC_READ | _IOC_WRITE, 0x31, "npu_ioc_submit_batch"),
+    "NPU_IOC_WAIT": (_IOC_READ | _IOC_WRITE, 0x32, "npu_ioc_wait"),
+}
+
+# Shim-visible `linux/<name>.h` headers (all alias the single `kshim.h`).
+SHIM_HEADERS = (
+    "slab sched mm uaccess mutex version poll platform_device overflow module ktime idr fs "
+    "dma-mapping debugfs atomic wait srcu spinlock smp seq_file of_reserved_mem of_irq of "
+    "of_address list kref jiffies io interrupt device cdev bitops"
+).split()
+
+KSHIM_H = r'''/* Host-side shim of the tiny subset of the Linux kernel API used by driver/kernel/. */
+#ifndef KSHIM_H
+#define KSHIM_H
+
+#include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/types.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t s8;
+typedef int16_t s16;
+typedef int32_t s32;
+typedef int64_t s64;
+typedef uint64_t dma_addr_t;
+typedef uint64_t phys_addr_t;
+typedef uint64_t resource_size_t;
+typedef unsigned int gfp_t;
+typedef unsigned int __poll_t;
+typedef uint32_t __be32;
+
+#define __user
+#define __iomem
+#define __init
+#define __exit
+#define __force
+#define __must_check
+#define likely(x) (x)
+#define unlikely(x) (x)
+#define U32_MAX UINT32_MAX
+#define INT_MAX_K INT_MAX
+#define GFP_KERNEL 0u
+#define IS_ENABLED(x) 0
+#define BUILD_BUG_ON(x) ((void)sizeof(char[1 - 2 * !!(x)]))
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
+#define ALIGN(x, a) (((x) + ((__typeof__(x))(a) - 1)) & ~((__typeof__(x))(a) - 1))
+#define PAGE_SHIFT 12
+#define PAGE_SIZE (1UL << PAGE_SHIFT)
+#define PAGE_ALIGN(x) ALIGN(x, PAGE_SIZE)
+#define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
+#define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
+#define IS_ERR_VALUE(x) ((unsigned long)(void *)(x) >= (unsigned long)-4095)
+static inline bool IS_ERR(const void *p) { return IS_ERR_VALUE(p); }
+static inline bool IS_ERR_OR_NULL(const void *p) { return !p || IS_ERR_VALUE(p); }
+static inline long PTR_ERR(const void *p) { return (long)p; }
+static inline void *ERR_PTR(long e) { return (void *)e; }
+#define ERESTARTSYS 512
+#define EPOLLIN 1u
+#define EPOLLRDNORM 2u
+#define EPOLLERR 4u
+#define EPOLLHUP 8u
+#define BIT(n) (1UL << (n))
+#define THIS_MODULE ((void *)0)
+#define KERNEL_VERSION(a, b, c) (((a) << 16) + ((b) << 8) + (c))
+#ifndef LINUX_VERSION_CODE
+#define LINUX_VERSION_CODE KERNEL_VERSION(6, 6, 0)
+#endif
+
+#define cond_resched() do { } while (0)
+
+/* mem ----------------------------------------------------------------------------------------- */
+static inline void *kzalloc(size_t n, gfp_t f) { (void)f; return calloc(1, n ? n : 1); }
+static inline void *kmalloc(size_t n, gfp_t f) { (void)f; return malloc(n ? n : 1); }
+static inline void *kcalloc(size_t n, size_t s, gfp_t f) { (void)f; return calloc(n ? n : 1, s ? s : 1); }
+static inline void *kvzalloc(size_t n, gfp_t f) { (void)f; return calloc(1, n ? n : 1); }
+static inline void *kvcalloc(size_t n, size_t s, gfp_t f) { (void)f; return calloc(n ? n : 1, s ? s : 1); }
+static inline void kfree(const void *p) { free((void *)p); }
+static inline void kvfree(const void *p) { free((void *)p); }
+static inline size_t strscpy(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); return strlen(d); }
+static inline unsigned long copy_from_user(void *to, const void *from, unsigned long n) { memcpy(to, from, n); return 0; }
+static inline unsigned long copy_to_user(void *to, const void *from, unsigned long n) { memcpy(to, from, n); return 0; }
+
+/* list ---------------------------------------------------------------------------------------- */
+struct list_head { struct list_head *next, *prev; };
+static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
+static inline void __list_add(struct list_head *n, struct list_head *p, struct list_head *x)
+{ x->prev = n; n->next = x; n->prev = p; p->next = n; }
+static inline void list_add(struct list_head *n, struct list_head *h) { __list_add(n, h, h->next); }
+static inline void list_add_tail(struct list_head *n, struct list_head *h) { __list_add(n, h->prev, h); }
+static inline void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; e->next = e->prev = NULL; }
+static inline void list_del_init(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; INIT_LIST_HEAD(e); }
+static inline int list_empty(const struct list_head *h) { return h->next == h; }
+static inline int list_is_last(const struct list_head *l, const struct list_head *h) { return l->next == h; }
+static inline int list_is_first(const struct list_head *l, const struct list_head *h) { return l->prev == h; }
+#define list_entry(p, t, m) container_of(p, t, m)
+#define list_first_entry_or_null(h, t, m) (list_empty(h) ? NULL : list_entry((h)->next, t, m))
+#define list_next_entry(p, m) list_entry((p)->m.next, __typeof__(*(p)), m)
+#define list_prev_entry(p, m) list_entry((p)->m.prev, __typeof__(*(p)), m)
+#define list_for_each_entry(p, h, m) \
+	for (p = list_entry((h)->next, __typeof__(*p), m); &p->m != (h); p = list_entry(p->m.next, __typeof__(*p), m))
+#define list_for_each_entry_safe(p, n, h, m) \
+	for (p = list_entry((h)->next, __typeof__(*p), m), n = list_entry(p->m.next, __typeof__(*p), m); \
+	     &p->m != (h); p = n, n = list_entry(n->m.next, __typeof__(*n), m))
+
+/* sync ---------------------------------------------------------------------------------------- */
+struct kref { int refcount; };
+static inline void kref_init(struct kref *k) { k->refcount = 1; }
+static inline void kref_get(struct kref *k) { k->refcount++; }
+static inline int kref_put(struct kref *k, void (*rel)(struct kref *))
+{ if (--k->refcount == 0) { rel(k); return 1; } return 0; }
+struct mutex { int locked; };
+#define DEFINE_MUTEX(n) struct mutex n
+static inline void mutex_init(struct mutex *m) { m->locked = 0; }
+static inline void mutex_lock(struct mutex *m) { m->locked++; }
+static inline void mutex_unlock(struct mutex *m) { m->locked--; }
+static inline void mutex_destroy(struct mutex *m) { (void)m; }
+typedef struct { int dummy; } spinlock_t;
+static inline void spin_lock_init(spinlock_t *l) { (void)l; }
+#define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
+#define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+typedef struct { int counter; } atomic_t;
+static inline int atomic_read(const atomic_t *a) { return a->counter; }
+static inline void atomic_set(atomic_t *a, int v) { a->counter = v; }
+static inline void atomic_inc(atomic_t *a) { a->counter++; }
+static inline void atomic_or(int v, atomic_t *a) { a->counter |= v; }
+static inline void atomic_andnot(int v, atomic_t *a) { a->counter &= ~v; }
+struct srcu_struct { int dummy; };
+static inline int init_srcu_struct(struct srcu_struct *s) { (void)s; return 0; }
+static inline void cleanup_srcu_struct(struct srcu_struct *s) { (void)s; }
+static inline int srcu_read_lock(struct srcu_struct *s) { (void)s; return 0; }
+static inline void srcu_read_unlock(struct srcu_struct *s, int i) { (void)s; (void)i; }
+static inline void synchronize_srcu(struct srcu_struct *s) { (void)s; }
+typedef struct { int dummy; } wait_queue_head_t;
+static inline void init_waitqueue_head(wait_queue_head_t *w) { (void)w; }
+#define wake_up_interruptible_all(w) ((void)(w))
+#define wait_event_interruptible_timeout(wq, cond, to) ({ (void)&(wq); (void)(to); (long)((cond) ? 1 : 0); })
+struct poll_table_struct { int dummy; };
+#define poll_wait(f, w, p) do { (void)(f); (void)(w); (void)(p); } while (0)
+extern unsigned long jiffies;
+#define time_after_eq(a, b) ((long)((a) - (b)) >= 0)
+static inline unsigned long msecs_to_jiffies(unsigned int ms) { return ms; }
+typedef long long ktime_t;
+static inline ktime_t ktime_get(void) { return 0; }
+static inline long long ktime_to_us(ktime_t t) { return t; }
+
+/* idr (no-op stubs: lifecycle tests drive their own tables) ----------------------------------- */
+struct idr { void *slots[64]; };
+static inline void idr_init(struct idr *i) { memset(i, 0, sizeof(*i)); }
+static inline void idr_destroy(struct idr *i) { (void)i; }
+static inline int idr_alloc(struct idr *i, void *p, int s, int e, gfp_t f)
+{ (void)e; (void)f; for (int k = s; k < 64; ++k) if (!i->slots[k]) { i->slots[k] = p; return k; } return -ENOMEM; }
+static inline int idr_alloc_cyclic(struct idr *i, void *p, int s, int e, gfp_t f) { return idr_alloc(i, p, s, e, f); }
+static inline void *idr_find(struct idr *i, unsigned long id) { return id < 64 ? i->slots[id] : NULL; }
+static inline void *idr_remove(struct idr *i, unsigned long id) { void *p = i->slots[id]; i->slots[id] = NULL; return p; }
+
+/* bitops -------------------------------------------------------------------------------------- */
+#define DECLARE_BITMAP(n, bits) unsigned long n[((bits) + 63) / 64]
+static inline int find_first_zero_bit(const unsigned long *a, unsigned long sz)
+{ for (unsigned long i = 0; i < sz; ++i) if (!(a[i / 64] & (1UL << (i % 64)))) return (int)i; return (int)sz; }
+static inline void set_bit(long n, unsigned long *a) { a[n / 64] |= 1UL << (n % 64); }
+static inline void clear_bit(long n, unsigned long *a) { a[n / 64] &= ~(1UL << (n % 64)); }
+
+/* mm / device / platform ---------------------------------------------------------------------- */
+struct vm_operations_struct;
+struct vm_area_struct {
+	unsigned long vm_start, vm_end, vm_pgoff;
+	unsigned long vm_page_prot;
+	void *vm_private_data;
+	const struct vm_operations_struct *vm_ops;
+};
+struct vm_operations_struct {
+	void (*open)(struct vm_area_struct *);
+	void (*close)(struct vm_area_struct *);
+};
+extern int remap_pfn_range(struct vm_area_struct *, unsigned long, unsigned long, unsigned long, unsigned long);
+struct kobject { int dummy; };
+struct device { struct kobject kobj; void *drvdata; const char *name; struct device_node *of_node; const struct attribute_group **groups_dummy; };
+struct device_node { int dummy; };
+struct attribute { const char *name; unsigned short mode; };
+struct device_attribute {
+	struct attribute attr;
+	ssize_t (*show)(struct device *, struct device_attribute *, char *);
+	ssize_t (*store)(struct device *, struct device_attribute *, const char *, size_t);
+};
+struct attribute_group { struct attribute **attrs; };
+#define __ATTR_RO(n) { .attr = { .name = #n, .mode = 0444 }, .show = n##_show }
+#define __ATTR_RW(n) { .attr = { .name = #n, .mode = 0644 }, .show = n##_show, .store = n##_store }
+#define DEVICE_ATTR_RO(n) struct device_attribute dev_attr_##n = __ATTR_RO(n)
+#define DEVICE_ATTR_RW(n) struct device_attribute dev_attr_##n = __ATTR_RW(n)
+#define ATTRIBUTE_GROUPS(n) \
+	static const struct attribute_group n##_group = { .attrs = n##_attrs }; \
+	static const struct attribute_group *n##_groups[] = { &n##_group, NULL }
+struct class { const struct attribute_group **dev_groups; };
+extern struct class *class_create(const char *);
+extern void class_destroy(struct class *);
+extern struct device *device_create(struct class *, struct device *, dev_t, void *, const char *, ...);
+extern void device_destroy(struct class *, dev_t);
+extern struct device *get_device(struct device *);
+extern void put_device(struct device *);
+static inline void *dev_get_drvdata(const struct device *d) { return d->drvdata; }
+extern int dev_info_k(struct device *, const char *, ...);
+#define dev_info(d, ...) dev_info_k(d, __VA_ARGS__)
+#define dev_err(d, ...) dev_info_k(d, __VA_ARGS__)
+#define dev_name(d) ((d)->name)
+#define sysfs_emit(buf, ...) snprintf(buf, 4096, __VA_ARGS__)
+extern int kstrtou64(const char *, unsigned int, u64 *);
+#define MAJOR(d) ((d) >> 20)
+#define MINOR(d) ((d) & 0xfffff)
+#define MKDEV(ma, mi) (((ma) << 20) | (mi))
+struct inode;
+struct file;
+struct file_operations {
+	void *owner;
+	int (*open)(struct inode *, struct file *);
+	int (*release)(struct inode *, struct file *);
+	long (*unlocked_ioctl)(struct file *, unsigned int, unsigned long);
+	long (*compat_ioctl)(struct file *, unsigned int, unsigned long);
+	int (*mmap)(struct file *, struct vm_area_struct *);
+	__poll_t (*poll)(struct file *, struct poll_table_struct *);
+	loff_t (*llseek)(struct file *, loff_t, int);
+};
+struct cdev { struct kobject kobj; const struct file_operations *ops; void *owner; };
+struct inode { struct cdev *i_cdev; unsigned int minor; };
+struct file { void *private_data; };
+static inline unsigned int iminor(const struct inode *i) { return i->minor; }
+extern struct cdev *cdev_alloc(void);
+extern int cdev_add(struct cdev *, dev_t, unsigned);
+extern void cdev_del(struct cdev *);
+extern void kobject_put(struct kobject *);
+extern int alloc_chrdev_region(dev_t *, unsigned, unsigned, const char *);
+extern void unregister_chrdev_region(dev_t, unsigned);
+extern loff_t noop_llseek(struct file *, loff_t, int);
+extern long compat_ptr_ioctl(struct file *, unsigned int, unsigned long);
+#define module_param(n, t, p)
+#define MODULE_PARM_DESC(n, d)
+#define MODULE_LICENSE(x)
+#define MODULE_AUTHOR(x)
+#define MODULE_DESCRIPTION(x)
+#define MODULE_DEVICE_TABLE(a, b)
+#define module_init(f) int (*init_##f##_k)(void) = f
+#define module_exit(f) void (*exit_##f##_k)(void) = f
+typedef unsigned long ulong;
+
+/* seq_file / debugfs -------------------------------------------------------------------------- */
+struct seq_file { void *private; };
+struct dentry { int dummy; };
+extern int seq_printf(struct seq_file *, const char *, ...);
+extern struct dentry *debugfs_create_dir(const char *, struct dentry *);
+extern void debugfs_remove_recursive(struct dentry *);
+extern struct dentry *debugfs_create_file(const char *, unsigned short, struct dentry *, void *, const struct file_operations *);
+#define DEFINE_SHOW_ATTRIBUTE(n) static const struct file_operations n##_fops = { 0 }
+
+/* dma / io / OF / platform -------------------------------------------------------------------- */
+enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
+#define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1))
+extern void *dma_alloc_coherent(struct device *, size_t, dma_addr_t *, gfp_t);
+extern void dma_free_coherent(struct device *, size_t, void *, dma_addr_t);
+extern int dma_mmap_coherent(struct device *, struct vm_area_struct *, void *, dma_addr_t, size_t);
+extern void dma_sync_single_for_device(struct device *, dma_addr_t, size_t, enum dma_data_direction);
+extern void dma_sync_single_for_cpu(struct device *, dma_addr_t, size_t, enum dma_data_direction);
+extern int dma_set_mask_and_coherent(struct device *, u64);
+extern u32 readl(const void __iomem *);
+extern void writel(u32, void __iomem *);
+extern void *memremap(phys_addr_t, size_t, unsigned long);
+extern void memunmap(void *);
+#define MEMREMAP_WB 1
+typedef int irqreturn_t;
+#define IRQ_HANDLED 1
+extern int request_irq(unsigned int, irqreturn_t (*)(int, void *), unsigned long, const char *, void *);
+extern void free_irq(unsigned int, void *);
+extern int smp_call_k(void (*)(void *), void *);
+#define on_each_cpu(f, i, w) (f(i))
+struct resource { int dummy; };
+struct reserved_mem { phys_addr_t base; phys_addr_t size; };
+#define IORESOURCE_MEM 0x200
+struct platform_device { struct device dev; };
+struct of_device_id { char compatible[128]; };
+struct platform_driver {
+	int (*probe)(struct platform_device *);
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+	void (*remove)(struct platform_device *);
+#else
+	int (*remove)(struct platform_device *);
+#endif
+	struct { const char *name; const struct of_device_id *of_match_table; } driver;
+};
+extern int platform_driver_register(struct platform_driver *);
+extern void platform_driver_unregister(struct platform_driver *);
+extern void *platform_get_drvdata(const struct platform_device *);
+extern void platform_set_drvdata(struct platform_device *, void *);
+extern struct resource *platform_get_resource(struct platform_device *, unsigned, unsigned);
+extern void *devm_ioremap_resource(struct device *, struct resource *);
+extern int platform_get_irq_optional(struct platform_device *, unsigned);
+extern struct device_node *of_parse_phandle(const struct device_node *, const char *, int);
+extern struct reserved_mem *of_reserved_mem_lookup(struct device_node *);
+extern void of_node_put(struct device_node *);
+extern int of_device_is_compatible(const struct device_node *, const char *);
+extern bool of_dma_is_coherent(struct device_node *);
+extern int of_property_read_u64(const struct device_node *, const char *, u64 *);
+extern struct device_node *of_get_parent(const struct device_node *);
+extern const void *of_get_property(const struct device_node *, const char *, int *);
+extern int of_n_addr_cells(struct device_node *);
+extern int of_n_size_cells(struct device_node *);
+#define be32_to_cpu(x) (x)
+
+#endif /* KSHIM_H */
+'''
+
+GRAPH_HARNESS_C = r'''/* Host harness: exercises npu_graph.c's descriptor validator against the kernel shim. */
+#include "npu_graph.c"
+
+unsigned long jiffies;
+void npu_file_put(struct npu_file *nf) { (void)nf; }
+
+static int g_fail;
+#define CHECK(name, cond) do { \
+	if (cond) printf("PASS %s\n", name); \
+	else { printf("FAIL %s\n", name); g_fail++; } } while (0)
+
+static struct npu_dev *mk_nd(u32 dma_b)
+{
+	struct npu_dev *nd = calloc(1, sizeof(*nd));
+	nd->tile_m = 16; nd->tile_n = 10; nd->tile_k = 16;
+	nd->dma_bytes = dma_b;
+	nd->feature_mask_any = 0xFu;
+	nd->onchip_per_core_bytes = 0x10000;
+	return nd;
+}
+
+static u32 w15(u32 in, u32 w, u32 epi, u32 out, u32 in2, u32 lut)
+{
+	return (in << LITENPU_W15_IN_SPACE_SHIFT) | (w << LITENPU_W15_WEIGHT_SPACE_SHIFT) |
+	       (epi << LITENPU_W15_EPI_SPACE_SHIFT) | (out << LITENPU_W15_OUT_SPACE_SHIFT) |
+	       (in2 << LITENPU_W15_IN2_SPACE_SHIFT) | (lut << LITENPU_W15_LUT_SPACE_SHIFT);
+}
+
+/* Distinct spaces per role so each span is observable in g->min_space_bytes[]. */
+#define SP_W 1u
+#define SP_ARENA 2u
+#define SP_IN 3u
+#define SP_OUT 4u
+#define SP_EPI 5u
+#define SP_IN2 6u
+
+static void base_desc(litenpu_hw_tile_desc_t *d, u32 op, u32 extra_flags)
+{
+	memset(d, 0, sizeof(*d));
+	d->flags = (op << LITENPU_FLAG_OP_MODE_SHIFT) |
+		   (LITENPU_DTYPE_INT8 << LITENPU_FLAG_IN_DTYPE_SHIFT) |
+		   (LITENPU_DTYPE_INT8 << LITENPU_FLAG_W_DTYPE_SHIFT) |
+		   (LITENPU_DTYPE_INT8 << LITENPU_FLAG_OUT_DTYPE_SHIFT) | extra_flags;
+	d->addr_space_cfg = w15(SP_IN, SP_W, SP_EPI, SP_OUT, SP_IN2, SP_IN2);
+	d->in_row_stride = 64;
+	d->out_row_stride = 64;
+	d->k_len = 16;
+}
+
+static int run(struct npu_dev *nd, litenpu_hw_tile_desc_t *d, struct npu_graph *g)
+{
+	u32 feats = 0;
+	memset(g, 0, sizeof(*g));
+	return npu_validate_and_account_desc(nd, g, d, &feats);
+}
+
+static u64 al(u64 v, u64 a) { return ((v + a - 1) / a) * a; }
+
+int main(int argc, char **argv)
+{
+	u32 dma_b = argc > 1 ? (u32)strtoul(argv[1], NULL, 0) : 16u;
+	struct npu_dev *nd = mk_nd(dma_b);
+	struct npu_graph *g = calloc(1, sizeof(*g));
+	litenpu_hw_tile_desc_t d;
+	int rc;
+	char nm[96];
+
+	/* --- spatial_im2col: c_blks * tk must fit in in_row_stride --------------------------- */
+	nd->feature_mask_any = 0xFu;
+	base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_SPATIAL_IM2COL | LITENPU_FLAG_ACCUM_OUT);
+	d.spatial_cfg = (4u << 16) | 4u;   /* in_h=4 in_w=4 */
+	d.in2_base = 3u;                    /* c_blks=3 -> 48 B of tiles per pixel */
+	d.in_row_stride = 32;               /* < 48: RTL would DMA far past in_span */
+	rc = run(nd, &d, g);
+	CHECK("im2col_c_blks_x_tk_gt_stride_rejected", rc == -EINVAL);
+	d.in_row_stride = 48;
+	rc = run(nd, &d, g);
+	CHECK("im2col_c_blks_x_tk_eq_stride_accepted", rc == 0 && g->min_space_bytes[SP_IN] == 4ull * 4 * 48);
+	d.in_row_stride = 47;
+	CHECK("im2col_stride_just_below_rejected", run(nd, &d, g) == -EINVAL);
+	d.in2_base = 0x10000u | 3u;         /* high half is ow_start, must not widen c_blks */
+	d.in_row_stride = 48;
+	CHECK("im2col_ow_start_ignored", run(nd, &d, g) == 0);
+
+	/* --- GEMM epilogue is ALIGN(12*tn, dma_b) regardless of per_channel ------------------- */
+	for (int pc = 0; pc < 2; ++pc) {
+		base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_ACCUM_OUT | (pc ? LITENPU_FLAG_PER_CHANNEL : 0));
+		rc = run(nd, &d, g);
+		snprintf(nm, sizeof nm, "gemm_epi_span_pc%d", pc);
+		CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] == al(12ull * nd->tile_n, dma_b));
+	}
+
+	/* --- DW_CONV / MAXPOOL / AVGPOOL ------------------------------------------------------ */
+	{
+		u32 ops[3] = { LITENPU_HW_OP_DW_CONV, LITENPU_HW_OP_MAXPOOL, LITENPU_HW_OP_AVGPOOL };
+		for (int i = 0; i < 3; ++i) {
+			base_desc(&d, ops[i], LITENPU_FLAG_ACCUM_OUT);
+			d.spatial_cfg = (4u << 16) | 4u;
+			d.window_cfg = (3u << 28) | (3u << 24);
+			d.in_row_stride = 16;
+			rc = run(nd, &d, g);
+			snprintf(nm, sizeof nm, "spatial_op%u_epi_span", ops[i]);
+			CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] == al(12ull * nd->tile_n, dma_b));
+		}
+	}
+
+	/* --- ELEMWISE ADD/MUL (no fused LUT): ALIGN(24, dma_b) ------------------------------- */
+	{
+		u32 ops[2] = { LITENPU_HW_OP_ELEMWISE_ADD, LITENPU_HW_OP_ELEMWISE_MUL };
+		for (int i = 0; i < 2; ++i) {
+			base_desc(&d, ops[i], 0);
+			d.spatial_cfg = 2u;
+			d.in2_stride = 64;
+			rc = run(nd, &d, g);
+			snprintf(nm, sizeof nm, "elemwise_op%u_epi_span", ops[i]);
+			CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] >= al(24, dma_b) &&
+				  g->min_space_bytes[SP_EPI] == al(24, dma_b));
+		}
+	}
+
+	/* --- BMM_DYN: per_channel==0 -> ALIGN(16), per_channel==1 -> ALIGN(12*tn) ------------ */
+	for (int pc = 0; pc < 2; ++pc) {
+		base_desc(&d, LITENPU_HW_OP_BMM_DYN, LITENPU_FLAG_ACCUM_OUT | (pc ? LITENPU_FLAG_PER_CHANNEL : 0));
+		d.in2_stride = 64;
+		rc = run(nd, &d, g);
+		snprintf(nm, sizeof nm, "bmm_epi_span_pc%d", pc);
+		CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] ==
+				     (pc ? al(12ull * nd->tile_n, dma_b) : al(16, dma_b)));
+	}
+
+	/* --- GATHER_ROWS: index words fetched in whole beats --------------------------------- */
+	nd->feature_mask_any = 0xFu;
+	base_desc(&d, LITENPU_HW_OP_DMA_2D_OP, 0);
+	d.window_cfg = LITENPU_DMA_OP_GATHER_ROWS;
+	d.spatial_cfg = 5u;     /* r_chunk = 5 -> 20 B of indices */
+	d.tile_coord = 8u;      /* vocab_rows */
+	d.k_len = 16;
+	d.in2_base = 0;
+	d.addr_space_cfg = w15(SP_IN, SP_W, SP_EPI, SP_OUT, SP_IN2, SP_IN2);
+	rc = run(nd, &d, g);
+	CHECK("gather_rows_index_span", rc == 0 && g->min_space_bytes[SP_IN2] == al(20, dma_b));
+
+	/* --- LAYERNORM / RMSNORM / ROW_SOFTMAX ------------------------------------------------ */
+	{
+		u32 ops[3] = { LITENPU_HW_OP_LAYERNORM, LITENPU_HW_OP_RMSNORM, LITENPU_HW_OP_ROW_SOFTMAX };
+		for (int i = 0; i < 3; ++i) {
+			for (int pc = 0; pc < 2; ++pc) {
+				u64 recs = (ops[i] == LITENPU_HW_OP_ROW_SOFTMAX) ? 1 : (1 + (pc ? 3 : 1));
+				base_desc(&d, ops[i], pc ? LITENPU_FLAG_PER_CHANNEL : 0);
+				d.spatial_cfg = (3u << 16) | 2u;   /* c_valid=3, r_chunk=2 */
+				rc = run(nd, &d, g);
+				snprintf(nm, sizeof nm, "norm_op%u_pc%d_epi_span", ops[i], pc);
+				CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] == al(recs * 12, dma_b));
+			}
+		}
+	}
+
+	/* --- W4A8 group-quant: k_len near UINT32_MAX must not wrap num_grps ------------------ */
+	{
+		u32 k_len = 0xFFFFFFF0u;                 /* multiple of tk=16 */
+		u32 grp_sh = 4u;                         /* group_size = 16 << 4 = 256 */
+		u64 tn = nd->tile_n, tk = nd->tile_k;
+		u64 num_grps = ((u64)k_len + 255ull) / 256ull;
+		u64 hdr_b = al(2 * tn, dma_b);
+		u64 ktile_b = (tn * tk) >> 1;
+		u64 expect = num_grps * hdr_b + (u64)(k_len / 16u) * ktile_b;
+
+		base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_MODIFIER);
+		d.flags = (d.flags & ~(LITENPU_FLAG_W_DTYPE_MASK << LITENPU_FLAG_W_DTYPE_SHIFT)) |
+			  (LITENPU_DTYPE_INT4 << LITENPU_FLAG_W_DTYPE_SHIFT);
+		d.k_len = k_len;
+		d.window_cfg = grp_sh << LITENPU_WIN_GRP_KT_SHIFT_OFF;
+		rc = run(nd, &d, g);
+		CHECK("w4_group_num_grps_no_u32_wrap", rc == 0 && g->min_space_bytes[SP_W] == expect &&
+							 expect > 0xFFFFFFFFull);
+	}
+
+	free(g);
+	free(nd);
+	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
+	return g_fail ? 1 : 0;
+}
+'''
+
+QUEUE_HARNESS_C = r'''/* Host harness: fence lifetime + batch-submit error unwinding in npu_queue.c (kernel shim). */
+#include "npu_queue.c"
+
+unsigned long jiffies;
+
+/* ---- event log: ordering of HW waits vs BO reference drops --------------------------------- */
+enum { EV_WAIT = 1, EV_BO_PUT = 2, EV_SUBMIT = 3 };
+static int g_ev[4096];
+static int g_nev;
+static void ev(int e) { if (g_nev < 4096) g_ev[g_nev++] = e; }
+
+static int g_fail;
+#define CHECK(name, cond) do { \
+	if (cond) printf("PASS %s\n", name); \
+	else { printf("FAIL %s\n", name); g_fail++; } } while (0)
+
+/* ---- stubs for everything npu_queue.c links against ---------------------------------------- */
+static int g_files_released;
+static void file_release(struct kref *r) { (void)r; g_files_released++; }
+void npu_file_put(struct npu_file *nf) { if (nf) kref_put(&nf->refcount, file_release); }
+
+static int g_bo_live;
+void npu_bo_get(struct npu_bo *bo) { if (bo) { kref_get(&bo->refcount); g_bo_live++; } }
+static void bo_rel(struct kref *r) { (void)r; }
+void npu_bo_put(struct npu_bo *bo) { if (bo) { ev(EV_BO_PUT); g_bo_live--; kref_put(&bo->refcount, bo_rel); } }
+static struct npu_bo g_bo;
+struct npu_bo *npu_bo_lookup_get(struct npu_file *nf, u32 handle, int *err_out)
+{
+	(void)nf; (void)handle;
+	g_bo.size = 4096; g_bo.dev_addr = 0x1000;
+	kref_get(&g_bo.refcount); g_bo_live++;
+	*err_out = 0;
+	return &g_bo;
+}
+static struct npu_graph g_graph;
+void npu_graph_put(struct npu_graph *g) { (void)g; }
+struct npu_graph *npu_graph_lookup_get(struct npu_file *nf, u32 h, int *e) { (void)nf; (void)h; *e = 0; return &g_graph; }
+
+static int g_submit_budget;          /* number of litenpu_submit_graph calls that succeed */
+static u64 g_next_job = 1;
+static int g_waits;
+int litenpu_submit_graph(litenpu_device_t *d, const litenpu_cmd_graph_t *g, const litenpu_binding_table_t *bt,
+			 const litenpu_submit_opts_t *o, litenpu_fence_t *out)
+{
+	(void)d; (void)g; (void)bt; (void)o;
+	if (g_submit_budget-- <= 0)
+		return LITENPU_ERR_BUSY;
+	memset(out, 0, sizeof(*out));
+	out->job_id = g_next_job++;
+	ev(EV_SUBMIT);
+	return LITENPU_OK;
+}
+int litenpu_wait(litenpu_device_t *d, litenpu_fence_t f, uint32_t t) { (void)d; (void)f; (void)t; g_waits++; ev(EV_WAIT); return LITENPU_OK; }
+int litenpu_poll(litenpu_device_t *d, litenpu_fence_t f) { (void)d; (void)f; return LITENPU_POLL_DONE; }
+
+/* Any other external symbol npu_queue.c references is satisfied below if the linker asks. */
+void npu_init_backend_ops(struct npu_dev *nd) { (void)nd; }
+void npu_init_platform_hooks(litenpu_platform_hooks_t *h) { (void)h; }
+void litenpu_device_cfg_init_default(litenpu_device_cfg_t *c) { memset(c, 0, sizeof(*c)); }
+int litenpu_open_with_backend(const litenpu_backend_ops_t *o, void *b, bool t, const litenpu_device_cfg_t *c, litenpu_device_t **d)
+{ (void)o; (void)b; (void)t; (void)c; (void)d; return LITENPU_ERR_BACKEND; }
+void litenpu_close(litenpu_device_t *d) { (void)d; }
+int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i) { (void)d; (void)i; return LITENPU_ERR_BACKEND; }
+int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
+int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w, int32_t e, uint32_t f, bool h)
+{ (void)d; (void)c; (void)w; (void)e; (void)f; (void)h; return 0; }
+
+static u32 reg_read(struct npu_dev *nd, u32 c, u32 o) { (void)nd; (void)c; (void)o; return 0; }
+static void reg_write(struct npu_dev *nd, u32 c, u32 o, u32 v) { (void)nd; (void)c; (void)o; (void)v; }
+static const struct npu_transport_ops g_tr = { .name = "t", .reg_read32 = reg_read, .reg_write32 = reg_write };
+
+static struct npu_dev *mk_nd(struct npu_file **nf_out)
+{
+	struct npu_dev *nd = calloc(1, sizeof(*nd));
+	struct npu_file *nf = calloc(1, sizeof(*nf));
+	litenpu_device_t *ldev = calloc(1, sizeof(*ldev));
+
+	nd->transport = &g_tr;
+	nd->num_cores = 1;
+	nd->ldev = ldev;
+	mutex_init(&nd->obj_lock);
+	idr_init(&nd->fence_idr);
+	kref_init(&nf->refcount);
+	nf->nd = nd;
+	INIT_LIST_HEAD(&nf->bo_list);
+	INIT_LIST_HEAD(&nf->graph_list);
+	INIT_LIST_HEAD(&nf->fence_list);
+	*nf_out = nf;
+	return nd;
+}
+
+static int idr_count(struct npu_dev *nd)
+{
+	int n = 0;
+	for (int i = 0; i < 64; ++i) if (nd->fence_idr.slots[i]) n++;
+	return n;
+}
+
+static void mk_batch(struct npu_ioc_submit *subs, int n)
+{
+	static struct npu_space_binding bind;
+	bind.space_id = 1; bind.bo_handle = 1; bind.offset = 0; bind.flags = NPU_BIND_READ | NPU_BIND_WRITE;
+	for (int i = 0; i < n; ++i) {
+		memset(&subs[i], 0, sizeof(subs[i]));
+		subs[i].graph_handle = 1;
+		subs[i].num_bindings = 1;
+		subs[i].bindings_ptr = (uintptr_t)&bind;
+		subs[i].repeat = 2;       /* 2 HW fences per submit */
+	}
+}
+
+static long do_batch(struct npu_file *nf, int n, int budget, u32 flags, int with_out, u32 *outs, u32 *group)
+{
+	struct npu_ioc_submit subs[8];
+	struct npu_ioc_submit_batch ioc;
+	long rc;
+
+	mk_batch(subs, n);
+	memset(&ioc, 0, sizeof(ioc));
+	ioc.submits_ptr = (uintptr_t)subs;
+	ioc.num_submits = n;
+	ioc.flags = flags;
+	ioc.fences_out_ptr = with_out ? (uintptr_t)outs : 0;
+	g_submit_budget = budget; g_nev = 0; g_waits = 0;
+	rc = npu_ioctl_submit_batch(nf, (unsigned long)&ioc);
+	if (group) *group = ioc.group_fence;
+	return rc;
+}
+
+/* BO reference drops that happen before the first HW wait (i.e. while submitted jobs are live). */
+static int bo_puts_before_first_wait(void)
+{
+	int n = 0;
+	for (int i = 0; i < g_nev; ++i) {
+		if (g_ev[i] == EV_WAIT) break;
+		if (g_ev[i] == EV_BO_PUT) n++;
+	}
+	return n;
+}
+
+int main(void)
+{
+	struct npu_file *nf;
+	struct npu_dev *nd = mk_nd(&nf);
+	u32 outs[8], group = 0;
+	long rc;
+
+	/* 1. Concurrent-waiter fence lifetime: exactly one unregister wins, one free. */
+	{
+		struct npu_fence_entry *fe = npu_fence_entry_alloc(nd);
+		struct npu_fence_entry *a, *b;
+		int err = 0;
+		u32 id;
+
+		CHECK("fence_alloc_items", npu_fence_alloc_items(fe, 3) == 0 && fe->num_hw_fences == 3);
+		CHECK("fence_register", npu_register_fence_entry(nf, fe) == 0 && fe->fence_id != 0);
+		id = fe->fence_id;
+		npu_fence_put(fe);                         /* creator ref */
+		a = npu_fence_lookup_get(nf, id, &err);    /* waiter A */
+		b = npu_fence_lookup_get(nf, id, &err);    /* waiter B */
+		CHECK("two_waiters_same_entry", a && a == b);
+		CHECK("waiter_A_wins_unregister", npu_fence_unregister(nf, a) == true);
+		CHECK("waiter_B_unregister_returns_false", npu_fence_unregister(nf, b) == false);
+		CHECK("lookup_after_unregister_enoent", npu_fence_lookup_get(nf, id, &err) == NULL && err == -ENOENT);
+		npu_fence_put(a);                          /* registration ref (winner) */
+		npu_fence_put(a);                          /* waiter A */
+		npu_fence_put(b);                          /* waiter B -> frees */
+		CHECK("fence_owner_file_ref_balanced", nf->refcount.refcount == 1);
+	}
+
+	/* 2. Batch: submit #3 fails after 2 submits -> all earlier HW fences drained before BO puts. */
+	rc = do_batch(nf, 3, 4 /* 2 submits x repeat 2 */, 0, 0, outs, &group);
+	CHECK("batch_midloop_failure_returns_error", rc == -EBUSY);
+	CHECK("batch_midloop_all_submitted_waited", g_waits == 4);
+	/* only the not-yet-submitted 3rd submit may drop its (single) BO ref before the drain */
+	CHECK("batch_midloop_wait_before_bo_put", bo_puts_before_first_wait() <= 1);
+	CHECK("batch_midloop_no_registered_fences", idr_count(nd) == 0 && list_empty(&nf->fence_list));
+	CHECK("batch_midloop_no_bo_leak", g_bo_live == 0);
+
+	/* 3. Group-fence registration failure after all submits succeeded. */
+	nf->closing = true;                                   /* register_fence_entry -> -EBADF */
+	rc = do_batch(nf, 2, 100, 0, 0, outs, &group);
+	CHECK("batch_group_reg_failure_returns_ebadf", rc == -EBADF);
+	CHECK("batch_group_reg_failure_all_waited", g_waits == 4);
+	CHECK("batch_group_reg_failure_wait_before_bo_put", bo_puts_before_first_wait() == 0);
+	CHECK("batch_group_reg_failure_no_leak", g_bo_live == 0 && idr_count(nd) == 0);
+	nf->closing = false;
+
+	/* 4. Success, per-submit fences only: no group fence allocated/registered. */
+	rc = do_batch(nf, 2, 100, 0, 1, outs, &group);
+	CHECK("batch_sub_only_ok", rc == 0 && group == 0);
+	CHECK("batch_sub_only_two_entries", idr_count(nd) == 2 && outs[0] && outs[1] && outs[0] != outs[1]);
+	npu_queue_release_file(nf);
+	CHECK("release_file_frees_all", idr_count(nd) == 0 && list_empty(&nf->fence_list) && g_bo_live == 0);
+	CHECK("release_file_file_ref_balanced", nf->refcount.refcount == 1);
+
+	/* 5. Per-submit + explicit group fence. */
+	rc = do_batch(nf, 2, 100, NPU_BATCH_GROUP_FENCE, 1, outs, &group);
+	CHECK("batch_sub_and_group_ok", rc == 0 && group != 0 && idr_count(nd) == 3);
+	npu_queue_release_file(nf);
+	CHECK("batch_sub_and_group_cleanup", idr_count(nd) == 0 && g_bo_live == 0);
+
+	/* 6. Group fence only (no fences_out): single registered entry, no BO leak after release. */
+	rc = do_batch(nf, 2, 100, 0, 0, outs, &group);
+	CHECK("batch_group_only_ok", rc == 0 && group != 0 && idr_count(nd) == 1);
+	npu_queue_release_file(nf);
+	CHECK("batch_group_only_cleanup", idr_count(nd) == 0 && g_bo_live == 0);
+
+	/* 7. Wait ioctl twice on the same fence (sequential stand-in for racing waiters). */
+	{
+		struct npu_ioc_wait w;
+		struct npu_ioc_submit sub[1];
+		struct npu_ioc_submit_batch ioc;
+		u32 fid;
+
+		mk_batch(sub, 1);
+		sub[0].repeat = 1;
+		memset(&ioc, 0, sizeof(ioc));
+		ioc.submits_ptr = (uintptr_t)sub; ioc.num_submits = 1;
+		g_submit_budget = 10;
+		rc = npu_ioctl_submit_batch(nf, (unsigned long)&ioc);
+		fid = ioc.group_fence;
+		CHECK("wait_setup", rc == 0 && fid != 0);
+		memset(&w, 0, sizeof(w)); w.fence_id = fid; w.timeout_ms = 10;
+		nd->ldev->default_timeout_ms = 100;
+		rc = npu_ioctl_wait(nf, (unsigned long)&w);
+		CHECK("wait_first_ok", rc == 0 && idr_count(nd) == 0);
+		rc = npu_ioctl_wait(nf, (unsigned long)&w);
+		CHECK("wait_second_enoent", rc == -ENOENT);
+	}
+	CHECK("final_bo_balance", g_bo_live == 0);
+	CHECK("final_file_ref_balance", nf->refcount.refcount == 1);
+
+	free(nd->ldev); free(nd); free(nf);
+	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
+	return g_fail ? 1 : 0;
+}
+'''
+
+UAPI_C = r'''
+#include <stddef.h>
+#include <stdio.h>
+#include "uapi/litenpu.h"
+
+#define SZ(s) printf("sizeof %s %zu\n", #s, sizeof(struct s))
+#define IO(m) printf("ioctl %s 0x%08lx\n", #m, (unsigned long)(m))
+
+int main(void)
+{
+	SZ(npu_ioc_device_info); SZ(npu_ioc_device_stats); SZ(npu_ioc_bo_create);
+	SZ(npu_ioc_bo_destroy); SZ(npu_ioc_bo_map); SZ(npu_ioc_bo_sync); SZ(npu_ioc_bo_dmabuf);
+	SZ(npu_graph_reloc); SZ(npu_ioc_graph_create); SZ(npu_ioc_graph_destroy);
+	SZ(npu_space_binding); SZ(npu_ioc_submit); SZ(npu_ioc_submit_batch); SZ(npu_ioc_wait);
+	IO(NPU_IOC_QUERY_DEVICE); IO(NPU_IOC_QUERY_STATS); IO(NPU_IOC_BO_CREATE);
+	IO(NPU_IOC_BO_DESTROY); IO(NPU_IOC_BO_MAP); IO(NPU_IOC_BO_SYNC);
+	IO(NPU_IOC_BO_IMPORT_DMABUF); IO(NPU_IOC_BO_EXPORT_DMABUF); IO(NPU_IOC_GRAPH_CREATE);
+	IO(NPU_IOC_GRAPH_DESTROY); IO(NPU_IOC_SUBMIT); IO(NPU_IOC_SUBMIT_BATCH); IO(NPU_IOC_WAIT);
+	printf("offsetof submit.fence_id %zu\n", offsetof(struct npu_ioc_submit, fence_id));
+	printf("offsetof batch.group_fence %zu\n", offsetof(struct npu_ioc_submit_batch, group_fence));
+	printf("offsetof wait.hw_cycles %zu\n", offsetof(struct npu_ioc_wait, hw_cycles));
+	printf("const ABI %u MAXBATCH %u MAXREPEAT %u MAXDESCS %u GROUP_FENCE %u\n",
+	       NPU_UAPI_ABI_VERSION, NPU_UAPI_MAX_BATCH, NPU_UAPI_MAX_REPEAT, NPU_UAPI_MAX_DESCS,
+	       NPU_BATCH_GROUP_FENCE);
+	return 0;
+}
+'''
+
+def _cc_argv() -> list[str]:
+    """`$CC` (may carry flags) else `gcc` from PATH; empty list when unavailable."""
+    cc = os.environ.get("CC", "").strip()
+    argv = shlex.split(cc) if cc else []
+    if not argv:
+        gcc = shutil.which("gcc")
+        argv = [gcc] if gcc else []
+    if argv and shutil.which(argv[0]) is None:
+        return []
+    return argv
+
+
+def _run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=600, **kw)
+
+
+class KernelHostTestBase(unittest.TestCase):
+    """Generates the kernel-API shim once per class under `get_build_dir()`."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.cc = _cc_argv()
+        if not cls.cc:
+            raise unittest.SkipTest("no C compiler ($CC / gcc) available")
+        base = get_build_dir("kernel_graph_uapi_test")
+        base.mkdir(parents=True, exist_ok=True)
+        cls.work = Path(tempfile.mkdtemp(dir=base))
+        cls.addClassCleanup(shutil.rmtree, cls.work, ignore_errors=True)
+
+        cls.shim = cls.work / "shim"
+        (cls.shim / "linux").mkdir(parents=True)
+        (cls.shim / "kshim.h").write_text(KSHIM_H)
+        for name in SHIM_HEADERS:
+            (cls.shim / "linux" / f"{name}.h").write_text('#include "../kshim.h"\n')
+        # glibc's <errno.h>/<limits.h> pull in <linux/errno.h>/<linux/limits.h>: chain to the system copy.
+        for name in ("errno", "limits"):
+            (cls.shim / "linux" / f"{name}.h").write_text(
+                f'#include_next <linux/{name}.h>\n#include "../kshim.h"\n')
+
+        cls.kflags = [
+            "-D__KERNEL__", "-DLITENPU_FREESTANDING=1", "-DLITENPU_DEFAULT_MAX_DEVICES=1",
+            f"-I{cls.shim}", f"-I{KDIR / 'include'}", f"-I{KDIR / 'core'}",
+            f"-I{REPO_ROOT / 'driver' / 'include' / 'internal'}",
+            f"-I{REPO_ROOT / 'driver' / 'common'}",
+        ]
+
+    @classmethod
+    def _sanitizer_flags(cls) -> list[str]:
+        probe = cls.work / "san_probe.c"
+        probe.write_text("int main(void){return 0;}\n")
+        flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined"]
+        r = _run(cls.cc + flags + [str(probe), "-o", str(cls.work / "san_probe")])
+        if r.returncode != 0:
+            raise unittest.SkipTest("compiler lacks -fsanitize=address,undefined: " + r.stderr[-200:])
+        return flags
+
+    def _build_run(self, name: str, source: str, args: list[str] | None = None,
+                   sanitize: bool = True) -> str:
+        src = self.work / f"{name}.c"
+        src.write_text(source)
+        exe = self.work / name
+        san = self._sanitizer_flags() if sanitize else []
+        cmd = (self.cc + ["-g", "-O1", "-Wall", "-Wextra", "-Wno-unused-function",
+                          "-Wno-unused-parameter", "-Wno-format"] + san + self.kflags +
+               [str(src), "-o", str(exe)])
+        r = _run(cmd)
+        self.assertEqual(r.returncode, 0, f"compile {name} failed:\n{r.stderr}")
+        r = _run([str(exe)] + (args or []))
+        self.assertEqual(r.returncode, 0, f"{name} {args} failed:\n{r.stdout}\n{r.stderr}")
+        self.assertIn("RESULT OK", r.stdout)
+        self.assertNotIn("FAIL", r.stdout)
+        return r.stdout
+
+
+class TestUapiAbi(KernelHostTestBase):
+    def _expected_ioctl(self, dir_: int, nr: int, struct: str) -> int:
+        return (dir_ << 30) | (UAPI_SIZES[struct] << 16) | (_NPU_IOC_MAGIC << 8) | nr
+
+    def _check(self, out: str) -> None:
+        sizes = {}
+        ioctls = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if parts[:1] == ["sizeof"]:
+                sizes[parts[1]] = int(parts[2])
+            elif parts[:1] == ["ioctl"]:
+                ioctls[parts[1]] = int(parts[2], 16)
+        self.assertEqual(sizes, UAPI_SIZES)
+        for macro, (d, nr, struct) in UAPI_IOCTLS.items():
+            self.assertEqual(ioctls[macro], self._expected_ioctl(d, nr, struct), macro)
+        self.assertIn("offsetof submit.fence_id 28", out)
+        self.assertIn("offsetof batch.group_fence 24", out)
+        self.assertIn("offsetof wait.hw_cycles 16", out)
+        self.assertIn("const ABI 1 MAXBATCH 1024 MAXREPEAT 4096 MAXDESCS 65536 GROUP_FENCE 2", out)
+        for s in sizes.values():
+            self.assertEqual(s % 8, 0)
+
+    def _compile_run(self, name: str, extra: list[str]) -> str:
+        src = self.work / f"{name}.c"
+        src.write_text(UAPI_C)
+        exe = self.work / name
+        r = _run(self.cc + ["-Wall", "-Wextra", "-Werror", f"-I{KDIR / 'include'}"] + extra +
+                 [str(src), "-o", str(exe)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = _run([str(exe)])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_uapi_user_mode(self) -> None:
+        self._check(self._compile_run("uapi_user", []))
+
+    def test_uapi_kernel_mode_with_linux_shims(self) -> None:
+        """`__KERNEL__` branch: provide `<linux/types.h>` / `<linux/ioctl.h>` shims."""
+        shim = self.work / "uapi_shim" / "linux"
+        shim.mkdir(parents=True)
+        (shim / "types.h").write_text("#include <stdint.h>\n")
+        # `<asm/ioctl.h>` provides _IOR/_IOW/_IOWR (+ the size check macro) without recursing into this shim.
+        (shim / "ioctl.h").write_text(
+            "#include <asm/ioctl.h>\n#ifndef _IOC_TYPECHECK\n#define _IOC_TYPECHECK(t) (sizeof(t))\n#endif\n")
+        self._check(self._compile_run(
+            "uapi_kernel", ["-D__KERNEL__", f"-I{self.work / 'uapi_shim'}"]))
+
+
+class TestGraphValidator(KernelHostTestBase):
+    def test_graph_validator_asan_dma16(self) -> None:
+        out = self._build_run("graph_harness16", GRAPH_HARNESS_C, ["16"])
+        self.assertIn("PASS im2col_c_blks_x_tk_gt_stride_rejected", out)
+        self.assertIn("PASS w4_group_num_grps_no_u32_wrap", out)
+
+    def test_graph_validator_asan_dma64(self) -> None:
+        out = self._build_run("graph_harness64", GRAPH_HARNESS_C, ["64"])
+        self.assertIn("PASS gather_rows_index_span", out)
+        self.assertIn("PASS elemwise_op5_epi_span", out)
+
+
+class TestQueueFenceLifecycle(KernelHostTestBase):
+    def test_fence_lifetime_and_batch_unwind_asan(self) -> None:
+        out = self._build_run("queue_harness", QUEUE_HARNESS_C)
+        for name in ("waiter_B_unregister_returns_false",
+                     "batch_group_reg_failure_wait_before_bo_put",
+                     "batch_sub_only_ok", "wait_second_enoent"):
+            self.assertIn(f"PASS {name}", out)
+
+
+class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):
+    SOURCES = [
+        "core/npu_main.c", "core/npu_mem.c", "core/npu_graph.c",
+        "core/npu_queue.c", "core/npu_ops.c", "bus/npu_platform.c",
+    ]
+
+    def _syntax(self, src: str, extra: list[str]) -> None:
+        r = _run(self.cc + ["-fsyntax-only", "-Wall", "-Wextra", "-Wno-unused-parameter",
+                            "-Wno-format", "-DCONFIG_DEBUG_FS"] + extra + self.kflags +
+                 [str(KDIR / src)])
+        self.assertEqual(r.returncode, 0, f"{src} {extra}:\n{r.stderr}")
+        self.assertNotIn("warning:", r.stderr, f"{src} {extra}:\n{r.stderr}")
+
+    def test_all_sources_syntax_clean(self) -> None:
+        for src in self.SOURCES:
+            with self.subTest(src=src):
+                self._syntax(src, [])
+
+    def test_arch_and_version_variants(self) -> None:
+        # Non-VexRiscv RISC-V (Zicbom/T-Head DMA ops) must use dma_sync_*, kernels >= 6.11 use void remove().
+        for extra in (["-D__riscv"], ["-D__riscv", "-DCONFIG_RISCV_DMA_NONCOHERENT"],
+                      ["-DLINUX_VERSION_CODE=396032"]):
+            for src in ("bus/npu_platform.c", "core/npu_queue.c"):
+                with self.subTest(src=src, extra=extra):
+                    self._syntax(src, extra)
+
+
+if __name__ == "__main__":
+    unittest.main()

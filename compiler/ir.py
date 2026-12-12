@@ -181,6 +181,81 @@ class LayerIR:
         return 1 if (self.w_zp_s8 is not None and bool(np.any(self.w_zp_s8 != 0))) else 0
 
 
+def _truncate_utf8(name: str, max_bytes: int = 23) -> str:
+    """Truncate `name` at a UTF-8 character boundary so its encoded byte length is `<= max_bytes`."""
+    raw = str(name).encode("utf-8")
+    if len(raw) <= max_bytes:
+        return str(name)
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _disambiguate_io_names(
+    ir_names: list[str],
+    onnx_names: list[str],
+    max_bytes: int = 23,
+) -> list[str]:
+    """Resolve `PackageIOBinding.name` values (`<= max_bytes` UTF-8 bytes) without collisions.
+
+    Distinct non-aliased IR names fitting within `max_bytes` are preserved verbatim. When two
+    outputs alias the same IR tensor or collide under `max_bytes` truncation, prefer distinct
+    ONNX output names and fall back to deterministic `_{idx}` suffixes.
+    """
+    n = len(ir_names)
+    if n == 0:
+        return []
+    ir_counts: dict[str, int] = {}
+    trunc_counts: dict[str, int] = {}
+    trunc_ir: list[str] = []
+    for nm in ir_names:
+        ir_counts[nm] = ir_counts.get(nm, 0) + 1
+        t_nm = _truncate_utf8(nm, max_bytes)
+        trunc_ir.append(t_nm)
+        trunc_counts[t_nm] = trunc_counts.get(t_nm, 0) + 1
+
+    out: list[str | None] = [None] * n
+    used: set[str] = set()
+    for i in range(n):
+        nm = ir_names[i]
+        t_nm = trunc_ir[i]
+        if ir_counts[nm] == 1 and trunc_counts[t_nm] == 1 and t_nm and t_nm not in used:
+            out[i] = t_nm
+            used.add(t_nm)
+
+    for i in range(n):
+        if out[i] is not None:
+            continue
+        ir_nm = ir_names[i]
+        ox_nm = onnx_names[i] if i < len(onnx_names) else ""
+        candidates: list[str] = []
+        if ir_counts[ir_nm] > 1 and ox_nm:
+            candidates.append(_truncate_utf8(ox_nm, max_bytes))
+            candidates.append(trunc_ir[i])
+        else:
+            candidates.append(trunc_ir[i])
+            if ox_nm:
+                candidates.append(_truncate_utf8(ox_nm, max_bytes))
+
+        chosen: str | None = None
+        for c in candidates:
+            if c and c not in used:
+                chosen = c
+                break
+        if chosen is None:
+            stem = ox_nm if (ir_counts[ir_nm] > 1 and ox_nm) else (ir_nm or ox_nm or "io")
+            for k in (i, *range(n + 256)):
+                sfx = f"_{k}"
+                sfx_b = len(sfx.encode("utf-8"))
+                cand = _truncate_utf8(stem, max(1, max_bytes - sfx_b)) + sfx
+                if cand not in used:
+                    chosen = cand
+                    break
+            assert chosen is not None
+        out[i] = chosen
+        used.add(chosen)
+
+    return [str(x) for x in out]
+
+
 @dataclass
 class GraphIR:
     """Complete canonical quantized graph extracted from an ONNX QDQ / QLinear model."""
@@ -201,6 +276,8 @@ class GraphIR:
     output_is_float:    bool  = True
     input_names:        list[str] | None              = None
     output_names:       list[str] | None              = None
+    onnx_input_names:   list[str] | None              = None
+    onnx_output_names:  list[str] | None              = None
     input_onnx_shapes:  list[tuple[int, ...]] | None  = None
     output_onnx_shapes: list[tuple[int, ...]] | None  = None
     input_is_floats:    list[bool] | None             = None
@@ -215,6 +292,10 @@ class GraphIR:
             self.output_names = [self.output_name]
         elif self.output_names and not self.output_name:
             self.output_name = self.output_names[0]
+        if self.onnx_input_names is None:
+            self.onnx_input_names = list(self.input_names)
+        if self.onnx_output_names is None:
+            self.onnx_output_names = list(self.output_names)
         if self.input_onnx_shapes is None:
             self.input_onnx_shapes = [self.input_nchw_shape]
         if self.output_onnx_shapes is None:
@@ -239,3 +320,15 @@ class GraphIR:
     @property
     def output_tensors(self) -> list[TensorIR]:
         return [self.tensors[n] for n in (self.output_names or [self.output_name])]
+
+    @property
+    def input_binding_names(self) -> list[str]:
+        ir_ns   = list(self.input_names or [self.input_name])
+        onnx_ns = list(self.onnx_input_names or ir_ns)
+        return _disambiguate_io_names(ir_ns, onnx_ns, max_bytes=23)
+
+    @property
+    def output_binding_names(self) -> list[str]:
+        ir_ns   = list(self.output_names or [self.output_name])
+        onnx_ns = list(self.onnx_output_names or ir_ns)
+        return _disambiguate_io_names(ir_ns, onnx_ns, max_bytes=23)

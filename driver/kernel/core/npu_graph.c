@@ -31,6 +31,18 @@ static bool npu_dtype_is_4bit(u32 dt)
 	return (dt == LITENPU_DTYPE_INT4 || dt == LITENPU_DTYPE_UINT4);
 }
 
+/*
+ * Round `v` up to the DMA beat size. The RTL epilogue / index / parameter loaders always issue
+ * whole-beat bursts (`align_up(n, dma_bytes)` in `core/buffers.py`, `core/dma_ops.py`,
+ * `core/norm_reduce.py`), so the span a descriptor may touch is the *aligned* byte count.
+ */
+static u64 npu_align_span(u64 v, u32 beat)
+{
+	if (beat == 0u)
+		return v;
+	return ((v + (u64)beat - 1ULL) / (u64)beat) * (u64)beat;
+}
+
 static int npu_account_ptr(struct npu_dev *nd, struct npu_graph *g,
 			   u32 space_id, u32 off32, u64 span)
 {
@@ -138,6 +150,12 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 			desc_feats |= LITENPU_FEAT_SPATIAL2D;
 			if (in_h == 0u || in_w == 0u || d->in_row_stride < tk || c_blks == 0u)
 				return -EINVAL;
+			/*
+			 * The RTL walks `c_blks` channel tiles of `tk` bytes inside each pixel row; if
+			 * they do not fit in `in_row_stride` the DMA reads far past the accounted span.
+			 */
+			if ((u64)c_blks * (u64)tk > (u64)d->in_row_stride)
+				return -EINVAL;
 			in_span = (u64)in_h * (u64)in_w * (u64)d->in_row_stride;
 		} else if (tile_blocked_in) {
 			in_span = (u64)tm * (u64)k_len;
@@ -159,26 +177,27 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 			} else {
 				u32 grp_kt_sh = (d->window_cfg >> LITENPU_WIN_GRP_KT_SHIFT_OFF) &
 						LITENPU_WIN_GRP_KT_SHIFT_MASK;
-				u32 group_size;
-				u32 num_grps;
+				u64 group_size;
+				u64 num_grps;
 				u64 hdr_b;
 
 				if (grp_kt_sh > 4u)
 					return -EINVAL;
-				group_size = tk << grp_kt_sh;
-				if (group_size == 0u)
+				group_size = (u64)tk << grp_kt_sh;
+				if (group_size == 0ULL)
 					return -EINVAL;
-				num_grps = (k_len + group_size - 1u) / group_size;
-				hdr_b = ALIGN((u64)(2u * tn), (u64)dma_b);
-				w_span = ((u64)num_grps * hdr_b) + ((u64)num_kt * ktile_b);
+				/* u64: `k_len` near U32_MAX must not wrap the round-up. */
+				num_grps = ((u64)k_len + group_size - 1ULL) / group_size;
+				hdr_b = npu_align_span(2ULL * (u64)tn, dma_b);
+				w_span = (num_grps * hdr_b) + ((u64)num_kt * ktile_b);
 			}
 		}
 
 		if (accum_out) {
 			epi_used = true;
-			epi_span = per_channel ?
-				   ((u64)tn * (u64)LITENPU_CHANNEL_EPILOGUE_BYTES) :
-				   (u64)LITENPU_CHANNEL_EPILOGUE_BYTES;
+			/* RTL always loads ALIGN(12*tn, dma_b) bytes, also when per_channel == 0. */
+			epi_span = npu_align_span((u64)tn * (u64)LITENPU_CHANNEL_EPILOGUE_BYTES,
+						  dma_b);
 			out_used = true;
 			out_span = ((u64)(eff_m - 1u) * (u64)d->out_row_stride) + (u64)tn;
 			if (fused_lut) {
@@ -227,9 +246,9 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 		if (accum_out) {
 			if (!pool_bypass) {
 				epi_used = true;
-				epi_span = per_channel ?
-					   ((u64)tn * (u64)LITENPU_CHANNEL_EPILOGUE_BYTES) :
-					   (u64)LITENPU_CHANNEL_EPILOGUE_BYTES;
+				/* Same whole-table burst as GEMM (not gated on per_channel). */
+				epi_span = npu_align_span((u64)tn * (u64)LITENPU_CHANNEL_EPILOGUE_BYTES,
+							  dma_b);
 			}
 			out_used = true;
 			out_span = ((u64)(eff_m - 1u) * (u64)d->out_row_stride) + (u64)tn;
@@ -266,11 +285,10 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 			    (((u64)(r_chunk - 1u) * (u64)d->in2_stride) + (u64)row_bytes) :
 			    (u64)row_bytes);
 		epi_used = true;
-		epi_span = fused_lut ?
-			   (64ULL + (u64)LITENPU_LUT_BYTES) :
-			   ((op_mode == LITENPU_HW_OP_ELEMWISE_MUL) ?
-			    (u64)LITENPU_CHANNEL_EPILOGUE_BYTES :
-			    (2ULL * (u64)LITENPU_CHANNEL_EPILOGUE_BYTES));
+		/* RTL (`is_pw_epi`) loads ALIGN(24, dma_b) for both ADD and MUL (MUL used to be 12). */
+		epi_span = npu_align_span(2ULL * (u64)LITENPU_CHANNEL_EPILOGUE_BYTES, dma_b);
+		if (fused_lut && epi_span < (64ULL + (u64)LITENPU_LUT_BYTES))
+			epi_span = 64ULL + (u64)LITENPU_LUT_BYTES;
 		out_used = true;
 		out_span = (r_chunk > 1u) ?
 			   (((u64)(r_chunk - 1u) * (u64)d->out_row_stride) + (u64)row_bytes) :
@@ -358,7 +376,8 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 			in_used  = true;
 			in_span  = ((u64)(vocab_rows - 1u) * (u64)d->in_row_stride) + (u64)row_bytes;
 			in2_used = true;
-			in2_span = (u64)r_chunk * 4ULL;
+			/* Index words are fetched in whole `dma_b` beats (`GATH_IDX_CMD`). */
+			in2_span = npu_align_span((u64)r_chunk * 4ULL, dma_b);
 			out_used = true;
 			out_span = (r_chunk > 1u) ?
 				   (((u64)(r_chunk - 1u) * (u64)d->out_row_stride) + (u64)row_bytes) :
@@ -419,9 +438,10 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 
 		if (accum_out) {
 			epi_used = true;
+			/* per_channel: ALIGN(12*tn); scalar BMM (`is_bmm_scalar`): ALIGN(16). */
 			epi_span = per_channel ?
-				   ((u64)tn * (u64)LITENPU_CHANNEL_EPILOGUE_BYTES) :
-				   (u64)LITENPU_CHANNEL_EPILOGUE_BYTES;
+				   npu_align_span((u64)tn * (u64)LITENPU_CHANNEL_EPILOGUE_BYTES, dma_b) :
+				   npu_align_span(16ULL, dma_b);
 			out_used = true;
 			out_span = ((u64)(eff_m - 1u) * (u64)d->out_row_stride) + (u64)tn;
 			if (fused_lut) {
@@ -456,11 +476,12 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 			   (((u64)(r_chunk - 1u) * (u64)d->in_row_stride) + (u64)row_bytes) :
 			   (u64)row_bytes;
 		epi_used = true;
+		/* `NormReduceEngine` loads ALIGN(start_recs * 12, dma_b) parameter bytes. */
 		if (op_mode == LITENPU_HW_OP_ROW_SOFTMAX) {
-			epi_span = (u64)LITENPU_CHANNEL_EPILOGUE_BYTES;
+			epi_span = npu_align_span((u64)LITENPU_CHANNEL_EPILOGUE_BYTES, dma_b);
 		} else {
-			epi_span = (1ULL + (per_channel ? (u64)c_valid : 1ULL)) *
-				   (u64)LITENPU_CHANNEL_EPILOGUE_BYTES;
+			epi_span = npu_align_span((1ULL + (per_channel ? (u64)c_valid : 1ULL)) *
+						  (u64)LITENPU_CHANNEL_EPILOGUE_BYTES, dma_b);
 		}
 		out_used = true;
 		out_span = (r_chunk > 1u) ?

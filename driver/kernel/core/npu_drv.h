@@ -20,6 +20,7 @@
 #include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/spinlock.h>
+#include <linux/srcu.h>
 #include <linux/types.h>
 #include <linux/wait.h>
 
@@ -29,10 +30,18 @@
 #include "litenpu_scheduler.h"
 
 #ifdef CONFIG_DEBUG_FS
-#include <linux/dentry.h>
+#include <linux/debugfs.h>
 #endif
 
 #define NPU_MAX_DEVICES 16
+
+/*
+ * One full VexRiscv D-Cache flush covers every BO, so per-BO loops may stop after the first
+ * flush. Other architectures (incl. other RISC-V with Zicbom/T-Head DMA ops) sync each BO.
+ */
+#if defined(__riscv) && !defined(CONFIG_RISCV_DMA_NONCOHERENT)
+#define NPU_USE_VEXRISCV_FLUSH 1
+#endif
 
 struct npu_dev;
 struct npu_file;
@@ -86,9 +95,21 @@ struct npu_kmem_alloc {
 };
 
 struct npu_dev {
+	/*
+	 * Lifetime: one reference for the platform binding plus one per open `npu_file`
+	 * (VMAs / fences / graphs / BOs pin the owning `npu_file`). `unregistered` is set
+	 * on unbind; ioctl/mmap/poll entry points run inside `unplug_srcu` read sections
+	 * and fail with -ENODEV once it is set, so no HW access happens after `remove()`.
+	 */
+	struct kref                     refcount;
+	struct srcu_struct              unplug_srcu;
+	bool                            unregistered;
+	bool                            core_inited;
+
 	struct device                  *dev;
 	struct device                  *chrdev;
-	struct cdev                     cdev;
+	/* Dynamically allocated so the cdev kobject may outlive `nd` (inode keeps a ref). */
+	struct cdev                    *cdev;
 	dev_t                           devt;
 	int                             dev_index;
 	bool                            cdev_added;
@@ -212,6 +233,9 @@ struct npu_hw_fence_item {
 };
 
 struct npu_fence_entry {
+	struct kref               refcount;   /* 1 = idr/file registration, +1 per in-flight waiter */
+	struct mutex              lock;       /* serializes HW-fence polling / CPU sync among waiters */
+	bool                      cpu_synced; /* protected by `lock` */
 	struct npu_dev           *nd;
 	struct npu_file          *owner;
 	struct list_head          file_node;
@@ -225,9 +249,27 @@ struct npu_fence_entry {
 
 /* Core lifecycle & shared entry points --------------------------------------------------------- */
 
+struct npu_dev *npu_dev_alloc(struct device *dev);
+void npu_dev_put(struct npu_dev *nd);
 int  npu_core_register(struct npu_dev *nd);
 void npu_core_unregister(struct npu_dev *nd);
 void npu_file_put(struct npu_file *nf);
+
+/* Unplug gate: wrap every user-facing entry point that may touch HW or device state. */
+static inline int npu_dev_enter(struct npu_dev *nd, int *idx)
+{
+	*idx = srcu_read_lock(&nd->unplug_srcu);
+	if (READ_ONCE(nd->unregistered)) {
+		srcu_read_unlock(&nd->unplug_srcu, *idx);
+		return -ENODEV;
+	}
+	return 0;
+}
+
+static inline void npu_dev_exit(struct npu_dev *nd, int idx)
+{
+	srcu_read_unlock(&nd->unplug_srcu, idx);
+}
 
 /* Memory pool & BO management (npu_mem.c) ------------------------------------------------------ */
 

@@ -13,7 +13,10 @@ from dataclasses import dataclass
 import onnx
 
 from litenpu.common import (
-    LITENPU_ABI_VERSION,
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
+    LITENPU_PKG_ABI_VERSION,
     LITENPU_ALIGN_BYTES,
     LITENPU_PKG_MAGIC,
     DType,
@@ -25,7 +28,9 @@ from litenpu.common import (
     PackageHeader,
     align_up,
     compute_crc32,
+    pack_package_flags,
     pack_package_io_bindings,
+    package_trailer_layout,
 )
 from litenpu.compiler.frontend_onnx import extract_onnx_qdq_graph
 from litenpu.compiler.ir import GraphIR
@@ -95,10 +100,12 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
     )
     payload_crc = compute_crc32(payload)
 
-    hdr_flags = (int(lowered.required_features) & 0xFFFF) | ((int(lowered.required_onchip_kb) & 0xFFFF) << 16)
+    hdr_flags = pack_package_flags(
+        int(lowered.required_features), int(hw.simd_k), int(lowered.required_onchip_kb)
+    )
     hdr = PackageHeader(
         magic           = LITENPU_PKG_MAGIC,
-        abi_version     = LITENPU_ABI_VERSION,
+        abi_version     = LITENPU_PKG_ABI_VERSION,
         flags           = hdr_flags,
         num_layers      = num_layers,
         arena_bytes     = lowered.arena_bytes,
@@ -122,6 +129,8 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
     )
     pkg_bytes = hdr.pack() + payload
     assert len(pkg_bytes) % LITENPU_ALIGN_BYTES == 0
+    # Single canonical trailer rule shared with common / emulator / C runtime / C driver.
+    assert package_trailer_layout(hdr)[2] == len(pkg_bytes), "packer / canonical trailer rule mismatch"
     return hdr, pkg_bytes
 
 
@@ -131,7 +140,12 @@ def parse_package(pkg_bytes: bytes) -> tuple[PackageHeader, list[LayerDesc], mem
     if len(pkg_bytes) < PackageHeader.SIZE_BYTES + hdr.num_layers * LayerDesc.SIZE_BYTES:
         raise ValueError("Truncated LiteNPU package: shorter than layer descriptor table.")
 
-    actual_crc = compute_crc32(pkg_bytes[PackageHeader.SIZE_BYTES:])
+    _trailer_off, _io_cnt, expected_bytes = package_trailer_layout(hdr)
+    if len(pkg_bytes) < expected_bytes:
+        raise ValueError(
+            f"Truncated LiteNPU package: {len(pkg_bytes)} bytes < expected {expected_bytes} bytes."
+        )
+    actual_crc = compute_crc32(pkg_bytes[PackageHeader.SIZE_BYTES:expected_bytes])
     if actual_crc != hdr.payload_crc32:
         raise ValueError(
             f"LiteNPU package CRC32 mismatch: expected 0x{hdr.payload_crc32:08x}, got 0x{actual_crc:08x}."
@@ -184,9 +198,34 @@ def format_c_header(
         f"#define LITENPU_INPUT_ZP           ({lowered.input_zp})",
         f"#define LITENPU_OUTPUT_SCALE       {lowered.output_scale:.10e}f",
         f"#define LITENPU_OUTPUT_ZP          ({lowered.output_zp})",
+    ]
+    in_b  = [b for b in lowered.io_bindings if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+    out_b = [b for b in lowered.io_bindings if int(b.direction) in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
+    n_in  = len(in_b)  if in_b  else (len(lowered.input_names)  if lowered.input_names  else 1)
+    n_out = len(out_b) if out_b else (len(lowered.output_names) if lowered.output_names else 1)
+    if n_in != 1 or n_out != 1:
+        lines.extend([
+            f"#define LITENPU_MODEL_NUM_INPUTS   {n_in}u",
+            f"#define LITENPU_MODEL_NUM_OUTPUTS  {n_out}u",
+        ])
+        for i, b in enumerate(in_b):
+            lines.extend([
+                f"#define LITENPU_MODEL_IN{i}_BYTES   {int(b.byte_size)}u",
+                f"#define LITENPU_MODEL_IN{i}_DTYPE   {int(b.dtype)}u",
+                f"#define LITENPU_MODEL_IN{i}_SCALE   {float(b.scale):.10e}f",
+                f"#define LITENPU_MODEL_IN{i}_ZP      ({int(b.zp)})",
+            ])
+        for i, b in enumerate(out_b):
+            lines.extend([
+                f"#define LITENPU_MODEL_OUT{i}_BYTES  {int(b.byte_size)}u",
+                f"#define LITENPU_MODEL_OUT{i}_DTYPE  {int(b.dtype)}u",
+                f"#define LITENPU_MODEL_OUT{i}_SCALE  {float(b.scale):.10e}f",
+                f"#define LITENPU_MODEL_OUT{i}_ZP     ({int(b.zp)})",
+            ])
+    lines.extend([
         "",
         f"static const uint8_t {symbol_name}[{len(pkg_bytes)}] __attribute__((aligned(64))) = {{",
-    ]
+    ])
 
     row_size = 16
     for start in range(0, len(pkg_bytes), row_size):
@@ -293,6 +332,26 @@ def compute_layer_ops(layer_descs: list[LayerDesc], tile_m: int = 16) -> dict:
 def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len: int) -> dict:
     """Build JSON-serializable compilation metadata dictionary."""
     req_f = header.required_features
+
+    def _io_meta(b) -> dict:
+        ndim = max(1, min(4, int(b.ndim)))
+        shape = [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim]
+        return {
+            "name":             b.name,
+            "direction":        int(b.direction),
+            "dtype":            DType(int(b.dtype)).name,
+            "dtype_code":       int(b.dtype),
+            "zp":               int(b.zp),
+            "scale":            float(b.scale),
+            "ndim":             ndim,
+            "shape":            shape,
+            "arena_offset":     int(b.arena_offset),
+            "byte_size":        int(b.byte_size),
+            "row_stride_bytes": int(b.row_stride_bytes),
+        }
+
+    in_meta  = [_io_meta(b) for b in lowered.io_bindings if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+    out_meta = [_io_meta(b) for b in lowered.io_bindings if int(b.direction) in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
     return {
         "graph_name":            lowered.graph_name,
         "abi_version":           header.abi_version,
@@ -330,6 +389,8 @@ def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len:
         "num_io_bindings":       int(header.reserved_u8),
         "input_names":           list(lowered.input_names) if lowered.input_names else [],
         "output_names":          list(lowered.output_names) if lowered.output_names else [],
+        "inputs":                in_meta,
+        "outputs":               out_meta,
         **compute_layer_ops(lowered.layer_descs, tile_m=lowered.hw_config.tile_m),
     }
 

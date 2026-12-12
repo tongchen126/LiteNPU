@@ -47,9 +47,12 @@
  */
 #ifndef LITENPU_DMA_BASE_OFFSET
 #  ifdef LITENPU_DMA_WISHBONE
-#    define LITENPU_DMA_BASE_OFFSET ((uintptr_t)0UL)
+#    define LITENPU_DMA_BASE_OFFSET ((uint64_t)0ULL)
+#  elif defined(LITENPU_DMA_PHYS_OFFSET_LO) && defined(LITENPU_DMA_PHYS_OFFSET_HI)
+#    define LITENPU_DMA_BASE_OFFSET ((((uint64_t)(uint32_t)LITENPU_DMA_PHYS_OFFSET_HI) << 32) | \
+                                     (uint64_t)(uint32_t)LITENPU_DMA_PHYS_OFFSET_LO)
 #  else
-#    define LITENPU_DMA_BASE_OFFSET ((uintptr_t)MAIN_RAM_BASE)
+#    define LITENPU_DMA_BASE_OFFSET ((uint64_t)(uintptr_t)MAIN_RAM_BASE)
 #  endif
 #endif
 
@@ -159,8 +162,64 @@ static inline void mmio_write32(uintptr_t addr, uint32_t val)
 #define LITENPU_HAS_HW_CMDQ 0
 #endif
 
+#if defined(CSR_LITENPU_BASE_REG0_LO_ADDR) && defined(CSR_LITENPU_BASE_REG0_HI_ADDR)
+#define LITENPU_ENG0_BASE_REG0_LO_ADDR CSR_LITENPU_BASE_REG0_LO_ADDR
+#define LITENPU_ENG0_BASE_REG0_HI_ADDR CSR_LITENPU_BASE_REG0_HI_ADDR
+#elif defined(CSR_LITENPU_ENGINE_BASE_REG0_LO_ADDR) && defined(CSR_LITENPU_ENGINE_BASE_REG0_HI_ADDR)
+#define LITENPU_ENG0_BASE_REG0_LO_ADDR CSR_LITENPU_ENGINE_BASE_REG0_LO_ADDR
+#define LITENPU_ENG0_BASE_REG0_HI_ADDR CSR_LITENPU_ENGINE_BASE_REG0_HI_ADDR
+#endif
+
+static uint8_t g_litex_num_engines = 0u;
+
+static inline uint8_t hal_compiletime_num_engines(void)
+{
+#ifdef CSR_LITENPU7_BASE
+    return 8u;
+#elif defined(CSR_LITENPU6_BASE)
+    return 7u;
+#elif defined(CSR_LITENPU5_BASE)
+    return 6u;
+#elif defined(CSR_LITENPU4_BASE)
+    return 5u;
+#elif defined(CSR_LITENPU3_BASE)
+    return 4u;
+#elif defined(CSR_LITENPU2_BASE)
+    return 3u;
+#elif defined(CSR_LITENPU1_BASE)
+    return 2u;
+#elif defined(CSR_LITENPU_BASE)
+    return 1u;
+#else
+    return 0u;
+#endif
+}
+
+static inline uint8_t hal_num_engines(void)
+{
+    uint8_t n = g_litex_num_engines;
+    if (n == 0u) {
+        n = hal_compiletime_num_engines();
+        if (n == 0u) {
+            uint32_t caps1 = LITENPU_ENG0_READ(caps1, LITENPU_REG_CAPS1_OFF);
+            n = (uint8_t)(caps1 & 0xFFu);
+            if (n == 0u) {
+                n = 1u;
+            }
+        }
+        if (n > (uint8_t)LITENPU_MAX_ENGINES) {
+            n = (uint8_t)LITENPU_MAX_ENGINES;
+        }
+        g_litex_num_engines = n;
+    }
+    return n;
+}
+
 static inline uintptr_t engine_csr_base(uint8_t engine_id)
 {
+    if (engine_id >= hal_num_engines()) {
+        return (uintptr_t)0u;
+    }
     switch (engine_id) {
 #ifdef CSR_LITENPU_BASE
     case 0u:
@@ -197,17 +256,25 @@ static inline uintptr_t engine_csr_base(uint8_t engine_id)
     default:
         break;
     }
+#ifdef CSR_LITENPU_BASE
+    return (uintptr_t)0u;
+#else
     return LITENPU_CSR_MMIO_BASE + ((uintptr_t)engine_id * LITENPU_ENGINE_CSR_STRIDE);
+#endif
 }
 
 static inline uint32_t engine_csr_read(uint8_t engine_id, uint32_t reg_off)
 {
-    return mmio_read32(engine_csr_base(engine_id) + reg_off);
+    uintptr_t base = engine_csr_base(engine_id);
+    return (base != (uintptr_t)0u) ? mmio_read32(base + reg_off) : 0u;
 }
 
 static inline void engine_csr_write(uint8_t engine_id, uint32_t reg_off, uint32_t val)
 {
-    mmio_write32(engine_csr_base(engine_id) + reg_off, val);
+    uintptr_t base = engine_csr_base(engine_id);
+    if (base != (uintptr_t)0u) {
+        mmio_write32(base + reg_off, val);
+    }
 }
 
 static inline int cpu_ptr_to_dma_loc(
@@ -221,16 +288,14 @@ static inline int cpu_ptr_to_dma_loc(
         *space_id_out = (uint8_t)LITENPU_SPACE_ONCHIP;
         return LITENPU_OK;
     }
-    uintptr_t raw = (uintptr_t)ptr;
-    uintptr_t off = (uintptr_t)LITENPU_DMA_BASE_OFFSET;
-    if (off != 0u && raw < off) {
+    uint64_t raw = (uint64_t)(uintptr_t)ptr;
+    uint64_t off = (uint64_t)LITENPU_DMA_BASE_OFFSET;
+    if (off != 0ULL && raw < off) {
         return LITENPU_ERR_HAL_CFG;
     }
-#if UINTPTR_MAX > 0xFFFFFFFFUL
-    if ((uint64_t)(raw - off) > 0xFFFFFFFFULL) {
+    if ((raw - off) > 0xFFFFFFFFULL) {
         return LITENPU_ERR_HAL_CFG;
     }
-#endif
     *dma_off_out  = (uint32_t)(raw - off);
     *space_id_out = (uint8_t)(default_space & LITENPU_W15_SPACE_MASK);
     return LITENPU_OK;
@@ -350,6 +415,15 @@ int litenpu_hal_read_caps(litenpu_hw_caps_t *caps)
     if (caps->num_engines == 0u) {
         caps->num_engines = 1u;
     }
+    uint8_t ct_n = hal_compiletime_num_engines();
+    uint8_t n_e  = caps->num_engines;
+    if (ct_n > 0u && n_e > ct_n) {
+        n_e = ct_n;
+    }
+    if (n_e > (uint8_t)LITENPU_MAX_ENGINES) {
+        n_e = (uint8_t)LITENPU_MAX_ENGINES;
+    }
+    g_litex_num_engines = n_e;
     caps->dtype_mask   = dtype_mask;
     caps->feature_mask = feature_mask;
 #if LITENPU_HAS_HW_CMDQ
@@ -396,15 +470,15 @@ int litenpu_hal_read_topology(litenpu_hw_topology_t *topo_out)
 
 int litenpu_hal_set_base_reg(uint8_t engine_id, uint8_t space_id, uint64_t base_addr)
 {
-    if (space_id >= 7u) {
+    if (engine_id >= hal_num_engines() || space_id >= 7u) {
         return LITENPU_ERR_HAL_CFG;
     }
     uint32_t lo = (uint32_t)(base_addr & 0xFFFFFFFFULL);
     uint32_t hi = (uint32_t)((base_addr >> 32) & 0xFFFFFFFFULL);
-#if defined(CSR_LITENPU_ENGINE_BASE_REG0_LO_ADDR) && defined(CSR_LITENPU_ENGINE_BASE_REG0_HI_ADDR)
+#if defined(LITENPU_ENG0_BASE_REG0_LO_ADDR) && defined(LITENPU_ENG0_BASE_REG0_HI_ADDR)
     if (engine_id == 0u) {
-        uintptr_t step = (uintptr_t)(CSR_LITENPU_ENGINE_BASE_REG0_HI_ADDR - CSR_LITENPU_ENGINE_BASE_REG0_LO_ADDR);
-        uintptr_t base = (uintptr_t)CSR_LITENPU_ENGINE_BASE_REG0_LO_ADDR + ((uintptr_t)space_id * 2u * step);
+        uintptr_t step = (uintptr_t)(LITENPU_ENG0_BASE_REG0_HI_ADDR - LITENPU_ENG0_BASE_REG0_LO_ADDR);
+        uintptr_t base = (uintptr_t)LITENPU_ENG0_BASE_REG0_LO_ADDR + ((uintptr_t)space_id * 2u * step);
         mmio_write32(base,        lo);
         mmio_write32(base + step, hi);
         return LITENPU_OK;
@@ -418,13 +492,13 @@ int litenpu_hal_set_base_reg(uint8_t engine_id, uint8_t space_id, uint64_t base_
 
 uint64_t litenpu_hal_get_base_reg(uint8_t engine_id, uint8_t space_id)
 {
-    if (space_id >= 8u) {
+    if (engine_id >= hal_num_engines() || space_id >= 8u) {
         return 0ULL;
     }
-#if defined(CSR_LITENPU_ENGINE_BASE_REG0_LO_ADDR) && defined(CSR_LITENPU_ENGINE_BASE_REG0_HI_ADDR)
+#if defined(LITENPU_ENG0_BASE_REG0_LO_ADDR) && defined(LITENPU_ENG0_BASE_REG0_HI_ADDR)
     if (engine_id == 0u) {
-        uintptr_t step = (uintptr_t)(CSR_LITENPU_ENGINE_BASE_REG0_HI_ADDR - CSR_LITENPU_ENGINE_BASE_REG0_LO_ADDR);
-        uintptr_t base = (uintptr_t)CSR_LITENPU_ENGINE_BASE_REG0_LO_ADDR + ((uintptr_t)space_id * 2u * step);
+        uintptr_t step = (uintptr_t)(LITENPU_ENG0_BASE_REG0_HI_ADDR - LITENPU_ENG0_BASE_REG0_LO_ADDR);
+        uintptr_t base = (uintptr_t)LITENPU_ENG0_BASE_REG0_LO_ADDR + ((uintptr_t)space_id * 2u * step);
         uint32_t  lo   = mmio_read32(base);
         uint32_t  hi   = mmio_read32(base + step);
         return ((uint64_t)hi << 32) | (uint64_t)lo;
@@ -438,6 +512,9 @@ uint64_t litenpu_hal_get_base_reg(uint8_t engine_id, uint8_t space_id)
 
 uint32_t litenpu_hal_read_irq_status(uint8_t engine_id)
 {
+    if (engine_id >= hal_num_engines()) {
+        return 0u;
+    }
     if (engine_id == 0u) {
         return LITENPU_ENG0_READ(irq_status, LITENPU_REG_IRQ_STATUS_OFF);
     }
@@ -446,6 +523,9 @@ uint32_t litenpu_hal_read_irq_status(uint8_t engine_id)
 
 void litenpu_hal_clear_irq_status(uint8_t engine_id, uint32_t w1c_mask)
 {
+    if (engine_id >= hal_num_engines()) {
+        return;
+    }
     if (engine_id == 0u) {
         LITENPU_ENG0_WRITE(irq_status, LITENPU_REG_IRQ_STATUS_OFF, w1c_mask);
     } else {
@@ -455,6 +535,9 @@ void litenpu_hal_clear_irq_status(uint8_t engine_id, uint32_t w1c_mask)
 
 void litenpu_hal_set_irq_enable(uint8_t engine_id, uint32_t enable_mask)
 {
+    if (engine_id >= hal_num_engines()) {
+        return;
+    }
     if (engine_id == 0u) {
         LITENPU_ENG0_WRITE(irq_enable, LITENPU_REG_IRQ_ENABLE_OFF, enable_mask);
     } else {
@@ -465,6 +548,9 @@ void litenpu_hal_set_irq_enable(uint8_t engine_id, uint32_t enable_mask)
 uint32_t litenpu_hal_get_cmd_ring_depth(uint8_t engine_id)
 {
 #if LITENPU_HAS_HW_CMDQ
+    if (engine_id >= hal_num_engines()) {
+        return 0u;
+    }
     if (engine_id == 0u) {
         if (g_cached_cmdq_depth < 0) {
             uint32_t st = LITENPU_CMDQ_READ(cmdq_status, LITENPU_REG_CMDQ_STATUS_OFF);
@@ -697,6 +783,9 @@ int litenpu_hal_run_tile(
     uint32_t *cycles_out,
     uint32_t *stall_cycles_out)
 {
+    if (engine_id >= hal_num_engines()) {
+        return LITENPU_ERR_HAL_CFG;
+    }
     litenpu_hw_tile_desc_t hwd;
     int rc = litenpu_hal_pack_hw_desc(engine_id, desc, &hwd);
     if (rc != LITENPU_OK) {
@@ -823,6 +912,9 @@ static inline void cmdq_write_reg(uint8_t engine_id, uint32_t off, uint32_t val)
 int litenpu_hal_cmdq_reset(uint8_t engine_id)
 {
 #if LITENPU_HAS_HW_CMDQ
+    if (engine_id >= hal_num_engines()) {
+        return LITENPU_ERR_HAL_CFG;
+    }
     cmdq_write_reg(engine_id, LITENPU_REG_CMDQ_CTRL_OFF, LITENPU_CMDQ_CTRL_ABORT);
     uint32_t polls = 0u;
     while ((cmdq_read_reg(engine_id, LITENPU_REG_CMDQ_STATUS_OFF) & LITENPU_CMDQ_STATUS_BUSY) != 0u) {
@@ -843,6 +935,9 @@ int litenpu_hal_cmdq_configure_ring(
     const litenpu_hw_tile_desc_t *ring_base,
     uint8_t                       ring_order)
 {
+    if (engine_id >= hal_num_engines()) {
+        return LITENPU_ERR_HAL_CFG;
+    }
     if (ring_base == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
@@ -883,6 +978,9 @@ int litenpu_hal_submit_cmd_ring(
     uint32_t *err_idx_out)
 {
 #if LITENPU_HAS_HW_CMDQ
+    if (engine_id >= hal_num_engines()) {
+        return LITENPU_ERR_HAL_CFG;
+    }
     cmdq_write_reg(engine_id, LITENPU_REG_CMDQ_WPTR_OFF, new_wptr);
     if (wait_completion == 0) {
         if (rptr_out != NULL) {
@@ -980,6 +1078,9 @@ int litenpu_hal_submit_desc_batch_ex(
     }
     if (descs == NULL) {
         return LITENPU_ERR_NULL_PTR;
+    }
+    if (engine_id >= hal_num_engines()) {
+        return LITENPU_ERR_HAL_CFG;
     }
     if (((uintptr_t)descs & (LITENPU_ALIGN_BYTES - 1u)) != 0u) {
         return LITENPU_ERR_ALIGNMENT;

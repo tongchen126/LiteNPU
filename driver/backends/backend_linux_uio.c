@@ -606,8 +606,9 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
             return LITENPU_ERR_IO;
         }
         struct stat st;
+        bool have_stat = (fstat(fd, &st) == 0);
         size_t mlen = page_sz;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (size_t)st.st_size >= LITENPU_REG_BANK_BYTES) {
+        if (have_stat && S_ISREG(st.st_mode) && (size_t)st.st_size >= LITENPU_REG_BANK_BYTES) {
             mlen = (size_t)st.st_size;
         }
         void *m = mmap(NULL, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
@@ -627,7 +628,7 @@ static int uio_open(const char *uri, const void *backend_cfg, void **bctx_out)
         ctx->cores[0].map_base    = m;
         ctx->cores[0].map_len     = mlen;
         ctx->cores[0].csr_ptr     = (uint8_t *)m;
-        ctx->cores[0].has_uio_irq = S_ISCHR(st.st_mode);
+        ctx->cores[0].has_uio_irq = have_stat && S_ISCHR(st.st_mode);
         ctx->num_cores            = 1u;
     } else {
         typedef struct {
@@ -1188,6 +1189,25 @@ static int uio_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out
     }
 
     if (nfds > 0u) {
+        /* Re-check IRQ/status after arming UIO IRQ so an edge between initial read and arm cannot be missed. */
+        for (c = 0u; c < ctx->num_cores; ++c) {
+            if ((core_mask & (1u << c)) != 0u &&
+                ctx->cores[c].has_uio_irq && ctx->cores[c].fd >= 0) {
+                uint32_t irq = uio_reg_read32(bctx, c, LITENPU_REG_IRQ_STATUS);
+                uint32_t st  = uio_reg_read32(bctx, c, LITENPU_REG_STATUS);
+                if ((irq & LITENPU_IRQ_ALL_MASK) != 0u || (st & LITENPU_STATUS_ERR_MASK) != 0u) {
+                    *ready_mask_out |= (1u << c);
+                }
+            }
+        }
+        if (*ready_mask_out != 0u) {
+            for (nfds_t k = 0u; k < nfds; ++k) {
+                uint32_t cnt = 0u;
+                while (read(pfds[k].fd, &cnt, sizeof(cnt)) > 0) {
+                }
+            }
+            return LITENPU_OK;
+        }
         int to_ms = (timeout_ms > (uint32_t)INT32_MAX) ? INT32_MAX : (int)timeout_ms;
         int prc = poll(pfds, nfds, to_ms);
         if (prc < 0) {

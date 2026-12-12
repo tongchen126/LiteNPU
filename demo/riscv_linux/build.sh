@@ -43,6 +43,8 @@ NPU_DRIVER="npu"
 
 HAS_CSR_CSV=0
 HAS_CSR_JSON=0
+CUSTOM_CSR_CSV=""
+CUSTOM_CSR_JSON=""
 WANT_GATEWARE=1
 SKIP_HOST_SW=0
 SKIP_LINUX_IMAGE=0
@@ -221,19 +223,35 @@ while [[ $# -gt 0 ]]; do
             EXTRA_ARGS+=("$1")
             shift
             ;;
-        --csr-csv|--csr-csv=*)
+        --csr-csv)
+            require_arg "$#" "$1"
             HAS_CSR_CSV=1
+            CUSTOM_CSR_CSV="$2"
+            EXTRA_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --csr-csv=*)
+            HAS_CSR_CSV=1
+            CUSTOM_CSR_CSV="${1#*=}"
             EXTRA_ARGS+=("$1")
             shift
             ;;
-        --csr-json|--csr-json=*)
+        --csr-json)
+            require_arg "$#" "$1"
             HAS_CSR_JSON=1
+            CUSTOM_CSR_JSON="$2"
+            EXTRA_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --csr-json=*)
+            HAS_CSR_JSON=1
+            CUSTOM_CSR_JSON="${1#*=}"
             EXTRA_ARGS+=("$1")
             shift
             ;;
         --no-compile)
             WANT_GATEWARE=0
-            EXTRA_ARGS+=("$1")
+            EXTRA_ARGS+=("--no-compile-gateware")
             shift
             ;;
         --no-compile-gateware)
@@ -361,6 +379,21 @@ else
     fi
     "${CMD[@]}"
 
+    if [[ -n "${CUSTOM_CSR_CSV}" ]]; then
+        if [[ -f "${CUSTOM_CSR_CSV}" ]]; then
+            copy_if_distinct "${CUSTOM_CSR_CSV}" "${OUT_DIR}/csr.csv"
+        elif [[ -f "${OUT_DIR}/${CUSTOM_CSR_CSV}" ]]; then
+            copy_if_distinct "${OUT_DIR}/${CUSTOM_CSR_CSV}" "${OUT_DIR}/csr.csv"
+        fi
+    fi
+    if [[ -n "${CUSTOM_CSR_JSON}" ]]; then
+        if [[ -f "${CUSTOM_CSR_JSON}" ]]; then
+            copy_if_distinct "${CUSTOM_CSR_JSON}" "${OUT_DIR}/soc.json"
+        elif [[ -f "${OUT_DIR}/${CUSTOM_CSR_JSON}" ]]; then
+            copy_if_distinct "${OUT_DIR}/${CUSTOM_CSR_JSON}" "${OUT_DIR}/soc.json"
+        fi
+    fi
+
     if [[ -f "${OUT_DIR}/software/bios/bios.bin" ]]; then
         copy_if_distinct "${OUT_DIR}/software/bios/bios.bin" "${OUT_DIR}/bios.bin"
     fi
@@ -445,8 +478,23 @@ fi
 [[ -f "${OUT_DIR}/csr.csv" ]] || { echo "Error: csr.csv missing in ${OUT_DIR}" >&2; exit 1; }
 [[ -f "${OUT_DIR}/soc.json" ]] || { echo "Error: soc.json missing in ${OUT_DIR}" >&2; exit 1; }
 
+SOC_OPENSBI_ADDRS="$("${PYTHON_BIN}" - "${OUT_DIR}/soc.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+soc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+main_ram_base = int(soc["memories"]["main_ram"]["base"])
+print(f"0x{main_ram_base:08x} 0x{main_ram_base + 0x00ef0000:08x}")
+PY
+)"
+read -r SOC_MAIN_RAM_BASE_HEX SOC_DTB_ADDR_HEX <<< "${SOC_OPENSBI_ADDRS}"
+export PYTHON_BIN
+
 SYS_ENV_FILE="${OUT_DIR}/sys_images.env"
-"${SCRIPT_DIR}/build_system_images.sh" --out-env "${SYS_ENV_FILE}"
+LITENPU_OPENSBI_JUMP_ADDR="${LITENPU_OPENSBI_JUMP_ADDR:-${SOC_MAIN_RAM_BASE_HEX}}" \
+LITENPU_OPENSBI_FDT_ADDR="${LITENPU_OPENSBI_FDT_ADDR:-${SOC_DTB_ADDR_HEX}}" \
+    "${SCRIPT_DIR}/build_system_images.sh" --out-env "${SYS_ENV_FILE}"
 # shellcheck disable=SC1090
 source "${SYS_ENV_FILE}"
 
@@ -509,6 +557,7 @@ mkdir -p \
     "${ROOTFS_DIR}/sys" \
     "${ROOTFS_DIR}/dev" \
     "${ROOTFS_DIR}/dev/pts" \
+    "${ROOTFS_DIR}/root" \
     "${ROOTFS_DIR}/tmp" \
     "${ROOTFS_DIR}/lib" \
     "${ROOTFS_DIR}/lib/modules" \
@@ -560,6 +609,15 @@ if [[ -n "${KERNEL_BUILD_DIR:-}" && -f "${KERNEL_BUILD_DIR}/.config" && -d "${RE
         fi
         copy_if_distinct "${ROOTFS_DIR}/lib/modules/litenpu_npu.ko" "${OUT_DIR}/litenpu_npu.ko"
     fi
+elif [[ -f "${MODULES_DIR}/litenpu_npu.ko" ]]; then
+    cp -f "${MODULES_DIR}/litenpu_npu.ko" "${ROOTFS_DIR}/lib/modules/litenpu_npu.ko"
+    copy_if_distinct "${MODULES_DIR}/litenpu_npu.ko" "${OUT_DIR}/litenpu_npu.ko"
+fi
+
+if [[ "${NPU_DRIVER}" == "npu" && ! -f "${ROOTFS_DIR}/lib/modules/litenpu_npu.ko" ]]; then
+    echo "Error: --npu-driver=npu requires litenpu_npu.ko, which could neither be built (KERNEL_BUILD_DIR='${KERNEL_BUILD_DIR:-}' missing .config) nor found in MODULES_DIR='${MODULES_DIR:-}'." >&2
+    echo "       Provide LITENPU_RISCV_KERNEL_BUILD_DIR, include litenpu_npu.ko in LITENPU_RISCV_MODULES_DIR, or pass --npu-driver uio." >&2
+    exit 1
 fi
 
 cp -f "${TARGET_SW_DIR}/liblitenpu.so" "${ROOTFS_DIR}/usr/lib/liblitenpu.so"
@@ -649,13 +707,15 @@ PY
     --initrd-start "${INITRD_START_HEX}" \
     --initrd-file "${OUT_DIR}/rootfs.cpio.gz"
 
-"${PYTHON_BIN}" - "${OUT_DIR}" "${DMA_POOL_MB}" <<'PY'
+"${PYTHON_BIN}" - "${OUT_DIR}" "${DMA_POOL_MB}" "${OPENSBI_JUMP_ADDR:-0x40000000}" "${OPENSBI_FDT_ADDR:-0x40ef0000}" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 out_dir = Path(sys.argv[1])
 dma_pool_mb = int(sys.argv[2])
+opensbi_jump_addr = int(sys.argv[3], 0)
+opensbi_fdt_addr = int(sys.argv[4], 0)
 
 soc = json.loads((out_dir / "soc.json").read_text(encoding="utf-8"))
 main_ram_base = int(soc["memories"]["main_ram"]["base"])
@@ -665,6 +725,17 @@ image_addr   = main_ram_base + 0x00000000
 dtb_addr     = main_ram_base + 0x00ef0000
 opensbi_addr = main_ram_base + 0x00f00000
 initrd_addr  = main_ram_base + 0x01000000
+
+if opensbi_jump_addr != image_addr:
+    raise SystemExit(
+        f"Error: OpenSBI FW_JUMP_ADDR (0x{opensbi_jump_addr:08x}) != main_ram_base "
+        f"(0x{image_addr:08x}); rebuild OpenSBI with LITENPU_OPENSBI_JUMP_ADDR=0x{image_addr:08x}."
+    )
+if opensbi_fdt_addr != dtb_addr:
+    raise SystemExit(
+        f"Error: OpenSBI FW_JUMP_FDT_ADDR (0x{opensbi_fdt_addr:08x}) != rv32.dtb addr "
+        f"(0x{dtb_addr:08x}); rebuild OpenSBI with LITENPU_OPENSBI_FDT_ADDR=0x{dtb_addr:08x}."
+    )
 
 image_sz   = (out_dir / "Image").stat().st_size
 dtb_sz     = (out_dir / "rv32.dtb").stat().st_size

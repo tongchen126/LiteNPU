@@ -34,8 +34,10 @@ from litenpu.common import (
 )
 from litenpu.compiler import (
     GoldenTileEmulator,
+    build_metadata_dict,
     compile_onnx_to_package,
     evaluate_graph_ir,
+    format_c_header,
     quantize_input_nchw_to_nhwc,
 )
 from litenpu.compiler.frontend_onnx import evaluate_graph_ir_multi
@@ -54,6 +56,7 @@ from test.harness import (
     pack_flags_word,
     pack_quant_word,
     quantize_for_graph,
+    retarget_hw_config,
     run_ir_reference,
 )
 from test.test_core_u4 import make_stream_dma_responder
@@ -823,6 +826,259 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
             b_pd.nodes.append(helper.make_node("Pad", [x_pd, pd_n], ["pd_r"], mode=p_mode))
             m_pd = b_pd.finalize("X", (1, 8, 4, 5), "pd_r", (1, 8, 7, 8))
             _assert_ir_vs_emulator_0ulp(self, m_pd, cfg, rng.uniform(-1.0, 1.0, size=(1, 8, 4, 5)).astype(np.float32), label=f"pad_{p_mode}", c_sw=self.c_sw)
+
+    def test_11_multihead_edge_cases(self):
+        """Verify shared-output fusion guards, aliased/long IO bindings, ArgMax INT32, 3D NCL Split+GN/BN, and hybrid 4D NCHW."""
+        rng = np.random.default_rng(1111)
+        cfg = HardwareConfig(features=HWFeature.VIT)
+
+        def _assert_multi_0ulp(model: onnx.ModelProto, inputs: dict[str, np.ndarray], *, label: str, hw_cfg: HardwareConfig = cfg):
+            comp = compile_onnx_to_package(model, hw_config=hw_cfg)
+            ir_outs, _ = evaluate_graph_ir_multi(comp.graph_ir, inputs, return_intermediates=True)
+            q_in_map = {}
+            for in_t, b_name, in_sh in zip(comp.graph_ir.input_tensors, comp.graph_ir.input_binding_names, comp.graph_ir.input_onnx_shapes):
+                is_ncl = (in_t.orig_nchw_shape is not None and len(in_sh) == 3)
+                is_nchw = (in_t.orig_nchw_shape is not None and not is_ncl)
+                q_in_map[b_name] = quantize_input_nchw_to_nhwc(
+                    inputs[in_t.name],
+                    float(in_t.scale.reshape(-1)[0]),
+                    int(in_t.zero_point),
+                    in_t.dtype,
+                    nchw=is_nchw,
+                    ncl_3d=is_ncl,
+                )
+            emu_outs = GoldenTileEmulator(comp.pkg_bytes, hw_config=hw_cfg).run_multi(q_in_map)
+            self.assertEqual(list(emu_outs.keys()), list(ir_outs.keys()), label)
+            for idx_o, (out_k, out_t) in enumerate(zip(ir_outs.keys(), comp.graph_ir.output_tensors)):
+                is_ncl_o = (out_t.orig_nchw_shape is not None and len(comp.graph_ir.output_onnx_shapes[idx_o]) == 3)
+                is_nchw_o = (out_t.orig_nchw_shape is not None and not is_ncl_o)
+                exp_q = quantize_input_nchw_to_nhwc(
+                    ir_outs[out_k],
+                    float(out_t.scale.reshape(-1)[0]),
+                    int(out_t.zero_point),
+                    out_t.dtype,
+                    nchw=is_nchw_o,
+                    ncl_3d=is_ncl_o,
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(emu_outs[out_k]).reshape(-1),
+                    np.asarray(exp_q).reshape(-1),
+                    err_msg=f"0-ULP mismatch (emu != ir) on {label}:{out_k}",
+                )
+            if getattr(self, "c_sw", None) is not None:
+                c_outs = self.c_sw.run_multi(comp.pkg_bytes, q_in_map, hw_cfg)
+                self.assertEqual(list(c_outs.keys()), list(emu_outs.keys()), f"{label} c_sw keys")
+                for out_k in emu_outs:
+                    self.assertEqual(c_outs[out_k].shape, emu_outs[out_k].shape, f"{label} c_sw shape {out_k}")
+                    np.testing.assert_array_equal(
+                        np.asarray(c_outs[out_k]).reshape(-1),
+                        np.asarray(emu_outs[out_k]).reshape(-1),
+                        err_msg=f"0-ULP mismatch (c_sw != emu) on {label}:{out_k}",
+                    )
+            return comp, ir_outs, emu_outs
+
+        # (1a) Shared graph output before downstream Relu -> must NOT fuse Relu into Conv1.
+        b_sh = OnnxQDQGraphBuilder("shared_head_relu", act_dtype=DType.INT8)
+        x_sh = b_sh.qdq("X", "in", 0.03, -2)
+        c_sh = b_sh.conv2d(rng, x_sh, "c0", 8, 8, kh=1, kw=1, pad=0, act=None)
+        b_sh.nodes.append(helper.make_node("Relu", [c_sh], ["relu_raw"]))
+        y_relu = b_sh.qdq("relu_raw", "relu", 0.03, -128)
+        g_sh = helper.make_graph(
+            b_sh.nodes,
+            "shared_head_relu_g",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 8, 4, 4])],
+            [
+                helper.make_tensor_value_info(c_sh, TensorProto.FLOAT, [1, 8, 4, 4]),
+                helper.make_tensor_value_info(y_relu, TensorProto.FLOAT, [1, 8, 4, 4]),
+            ],
+            initializer=b_sh.inits,
+        )
+        m_sh = helper.make_model(g_sh, opset_imports=[helper.make_opsetid("", 21)])
+        onnx.checker.check_model(m_sh)
+        x_sh_fp = rng.uniform(-1.0, 1.0, size=(1, 8, 4, 4)).astype(np.float32)
+        comp_sh, ir_sh, _ = _assert_multi_0ulp(m_sh, {"X": x_sh_fp}, label="shared_head_relu")
+        self.assertTrue(np.any(np.asarray(ir_sh[comp_sh.graph_ir.output_binding_names[0]]) < 0.0))
+        self.assertTrue(np.all(np.asarray(ir_sh[comp_sh.graph_ir.output_binding_names[1]]) >= -0.05))
+
+        # (1b) Shared Sigmoid output inside SiLU (Sigmoid -> Q -> DQ -> Mul) -> must NOT fuse SiLU.
+        b_si = OnnxQDQGraphBuilder("shared_silu_gate", act_dtype=DType.INT8)
+        x_si = b_si.qdq("X", "in", 0.03, 0)
+        b_si.nodes.append(helper.make_node("Sigmoid", [x_si], ["sig_raw"]))
+        sig_dq = b_si.qdq("sig_raw", "sig", 1.0 / 255.0, -128)
+        b_si.nodes.append(helper.make_node("Mul", [x_si, sig_dq], ["mul_raw"]))
+        mul_dq = b_si.qdq("mul_raw", "mul", 0.03, 0)
+        g_si = helper.make_graph(
+            b_si.nodes,
+            "shared_silu_g",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 8, 4, 4])],
+            [
+                helper.make_tensor_value_info(sig_dq, TensorProto.FLOAT, [1, 8, 4, 4]),
+                helper.make_tensor_value_info(mul_dq, TensorProto.FLOAT, [1, 8, 4, 4]),
+            ],
+            initializer=b_si.inits,
+        )
+        m_si = helper.make_model(g_si, opset_imports=[helper.make_opsetid("", 21)])
+        onnx.checker.check_model(m_si)
+        _assert_multi_0ulp(m_si, {"X": rng.uniform(-1.0, 1.0, size=(1, 8, 4, 4)).astype(np.float32)}, label="shared_silu")
+
+        # (2) Aliased outputs (`Y2 = Identity(Y1)`) & 23-byte name truncation collision disambiguation.
+        b_al = OnnxQDQGraphBuilder("aliased_outputs", act_dtype=DType.INT8)
+        x_al = b_al.qdq("X", "in", 0.03, 0)
+        c_al = b_al.conv2d(rng, x_al, "c0", 8, 8, kh=1, kw=1, pad=0, act="relu")
+        long_out0 = "very_long_output_binding_name_collision_head_alpha"
+        long_out1 = "very_long_output_binding_name_collision_head_beta"
+        b_al.nodes.append(helper.make_node("Identity", [c_al], [long_out0]))
+        b_al.nodes.append(helper.make_node("Identity", [c_al], [long_out1]))
+        sh_al = b_al.const("rsh_shape", np.array([1, 128], dtype=np.int64))
+        b_al.nodes.append(helper.make_node("Reshape", [c_al, sh_al], ["flat_out"]))
+        g_al = helper.make_graph(
+            b_al.nodes,
+            "aliased_outputs_g",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 8, 4, 4])],
+            [
+                helper.make_tensor_value_info(long_out0, TensorProto.FLOAT, [1, 8, 4, 4]),
+                helper.make_tensor_value_info(long_out1, TensorProto.FLOAT, [1, 8, 4, 4]),
+                helper.make_tensor_value_info("flat_out", TensorProto.FLOAT, [1, 128]),
+            ],
+            initializer=b_al.inits,
+        )
+        m_al = helper.make_model(g_al, opset_imports=[helper.make_opsetid("", 21)])
+        onnx.checker.check_model(m_al)
+        comp_al, _, emu_al = _assert_multi_0ulp(
+            m_al, {"X": rng.uniform(-1.0, 1.0, size=(1, 8, 4, 4)).astype(np.float32)}, label="aliased_outputs",
+        )
+        out_bds = [bd for bd in unpack_package_io_bindings(comp_al.pkg_bytes, comp_al.header) if bd.direction == IO_DIR_OUTPUT]
+        self.assertEqual(len(out_bds), 3)
+        self.assertEqual(len({bd.name for bd in out_bds}), 3)
+        for bd in out_bds:
+            self.assertLessEqual(len(bd.name.encode("utf-8")), 23)
+            self.assertEqual(bd.pack()[36 + 23], 0)
+        self.assertEqual(emu_al[out_bds[0].name].shape, (4, 4, 8))
+        self.assertEqual(emu_al[out_bds[1].name].shape, (4, 4, 8))
+        self.assertEqual(emu_al[out_bds[2].name].shape, (1, 1, 128))
+
+        # Check metadata dict & C header multi-IO macros.
+        meta_al = build_metadata_dict(comp_al.header, comp_al.lowered, len(comp_al.pkg_bytes))
+        self.assertEqual(len(meta_al["inputs"]), 1)
+        self.assertEqual(len(meta_al["outputs"]), 3)
+        hdr_c = format_c_header(comp_al.pkg_bytes, comp_al.lowered)
+        self.assertIn("#define LITENPU_MODEL_NUM_OUTPUTS  3u", hdr_c)
+
+        # (3) ArgMax with C=140 > 128 -> INT32 index without clamping at 127.
+        b_am = OnnxQDQGraphBuilder("argmax_140", act_dtype=DType.INT8)
+        x_am = b_am.qdq("X", "in", 0.05, 0)
+        b_am.nodes.append(helper.make_node("ArgMax", [x_am], ["idx_out"], axis=1, keepdims=1))
+        g_am = helper.make_graph(
+            b_am.nodes,
+            "argmax_140_g",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 140, 2, 2])],
+            [helper.make_tensor_value_info("idx_out", TensorProto.INT64, [1, 1, 2, 2])],
+            initializer=b_am.inits,
+        )
+        m_am = helper.make_model(g_am, opset_imports=[helper.make_opsetid("", 21)])
+        onnx.checker.check_model(m_am)
+        x_am_fp = rng.uniform(-1.0, 0.2, size=(1, 140, 2, 2)).astype(np.float32)
+        x_am_fp[0, 135, 0, 0] = 3.0
+        x_am_fp[0, 139, 1, 1] = 3.0
+        x_am_fp[0, 12,  0, 1] = 3.0
+        x_am_fp[0, 129, 1, 0] = 3.0
+        comp_am, ir_q_am, emu_q_am, _ = _assert_ir_vs_emulator_0ulp(
+            self, m_am, cfg, x_am_fp, label="argmax_140", c_sw=getattr(self, "c_sw", None),
+        )
+        self.assertEqual(comp_am.header.output_dtype, int(DType.INT32))
+        self.assertEqual(ir_q_am.dtype, np.int32)
+        self.assertEqual(set(emu_q_am.tolist()), {12, 129, 135, 139})
+
+        # (4) 3D NCL Split + GroupNormalization + BatchNormalization.
+        b_1d = OnnxQDQGraphBuilder("ncl_split_gn_bn", act_dtype=DType.INT8)
+        x_1d = b_1d.qdq("X", "in", 0.03, -2)
+        sp_sz = b_1d.const("sp_sizes", np.array([8, 8], dtype=np.int64))
+        b_1d.nodes.append(helper.make_node("Split", [x_1d, sp_sz], ["sp0", "sp1"], axis=1))
+        b_1d.nodes.append(helper.make_node(
+            "GroupNormalization",
+            [
+                "sp0",
+                b_1d.const("gn_g", rng.uniform(0.5, 1.5, size=(8,)).astype(np.float32)),
+                b_1d.const("gn_b", rng.uniform(-0.2, 0.2, size=(8,)).astype(np.float32)),
+            ],
+            ["gn_r"],
+            num_groups=2,
+            epsilon=1e-5,
+        ))
+        y_gn1d = b_1d.qdq("gn_r", "gn", 0.035, 1)
+        b_1d.nodes.append(helper.make_node(
+            "BatchNormalization",
+            [
+                "sp1",
+                b_1d.const("bn_s", rng.uniform(0.5, 1.5, size=(8,)).astype(np.float32)),
+                b_1d.const("bn_b", rng.uniform(-0.2, 0.2, size=(8,)).astype(np.float32)),
+                b_1d.const("bn_m", rng.uniform(-0.2, 0.2, size=(8,)).astype(np.float32)),
+                b_1d.const("bn_v", rng.uniform(0.2, 1.5, size=(8,)).astype(np.float32)),
+            ],
+            ["bn_r"],
+            epsilon=1e-5,
+        ))
+        y_bn1d = b_1d.qdq("bn_r", "bn", 0.035, -1)
+        g_1d = helper.make_graph(
+            b_1d.nodes,
+            "ncl_split_gn_bn_g",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 16, 12])],
+            [
+                helper.make_tensor_value_info(y_gn1d, TensorProto.FLOAT, [1, 8, 12]),
+                helper.make_tensor_value_info(y_bn1d, TensorProto.FLOAT, [1, 8, 12]),
+            ],
+            initializer=b_1d.inits,
+        )
+        m_1d = helper.make_model(g_1d, opset_imports=[helper.make_opsetid("", 21)])
+        onnx.checker.check_model(m_1d)
+        _assert_multi_0ulp(m_1d, {"X": rng.uniform(-1.0, 1.0, size=(1, 16, 12)).astype(np.float32)}, label="ncl_split_gn_bn")
+
+        # (5) Per-input 2-input hybrid (NCHW image + 4D attention [1, H, S, D]).
+        b_hy = OnnxQDQGraphBuilder("hybrid_nchw_attn", act_dtype=DType.INT8)
+        x_img = b_hy.qdq("X_img", "img", 0.03, 0)
+        x_att = b_hy.qdq("X_attn", "att", 0.03, 0)
+        y_img = b_hy.conv2d(rng, x_img, "c0", 8, 8, kh=3, kw=3, pad=1, act="relu")
+        w_att, _ = b_hy.weight_2d(rng, "watt", 16, 16)
+        b_hy.nodes.append(helper.make_node("MatMul", [x_att, w_att], ["att_r"]))
+        y_att = b_hy.qdq("att_r", "yatt", 0.04, 0)
+        g_hy = helper.make_graph(
+            b_hy.nodes,
+            "hybrid_nchw_attn_g",
+            [
+                helper.make_tensor_value_info("X_img",  TensorProto.FLOAT, [1, 8, 4, 4]),
+                helper.make_tensor_value_info("X_attn", TensorProto.FLOAT, [1, 4, 6, 16]),
+            ],
+            [
+                helper.make_tensor_value_info(y_img, TensorProto.FLOAT, [1, 8, 4, 4]),
+                helper.make_tensor_value_info(y_att, TensorProto.FLOAT, [1, 4, 6, 16]),
+            ],
+            initializer=b_hy.inits,
+        )
+        m_hy = helper.make_model(g_hy, opset_imports=[helper.make_opsetid("", 21)])
+        onnx.checker.check_model(m_hy)
+        comp_hy, _, _ = _assert_multi_0ulp(
+            m_hy,
+            {
+                "X_img":  rng.uniform(-1.0, 1.0, size=(1, 8, 4, 4)).astype(np.float32),
+                "X_attn": rng.uniform(-1.0, 1.0, size=(1, 4, 6, 16)).astype(np.float32),
+            },
+            label="hybrid_nchw_attn",
+        )
+        self.assertEqual(comp_hy.graph_ir.tensors["X_img"].orig_nchw_shape, (1, 8, 4, 4))
+        self.assertIsNone(comp_hy.graph_ir.tensors["X_attn"].orig_nchw_shape)
+
+        # (6) retarget_hw_config preserves non-feature fields.
+        custom_cfg = HardwareConfig(
+            features=HWFeature.FULL, cmdq_fifo_depth=64, max_ring_order=12,
+            phys_addr_width=36, norm_max_row_bytes=8192, resize_max_pixel_bytes=2048,
+        )
+        cloned_cfg = retarget_hw_config(custom_cfg, HWFeature.CNN)
+        self.assertEqual(cloned_cfg.features, HWFeature.CNN)
+        self.assertEqual(cloned_cfg.cmdq_fifo_depth, 64)
+        self.assertEqual(cloned_cfg.max_ring_order, 12)
+        self.assertEqual(cloned_cfg.phys_addr_width, 36)
+        self.assertEqual(cloned_cfg.norm_max_row_bytes, 8192)
+        self.assertEqual(cloned_cfg.resize_max_pixel_bytes, 2048)
 
 
 if __name__ == "__main__":

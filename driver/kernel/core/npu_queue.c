@@ -11,6 +11,8 @@
 #include <linux/errno.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/mm.h>
+#include <linux/mutex.h>
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -58,20 +60,23 @@ int npu_errno_from_litenpu(int rc)
 
 /* Cumulative Core Cycle Tracking & IRQ Handling ------------------------------------------------ */
 
-static void npu_sample_core_cycles(struct npu_dev *nd, u32 core_id,
-				   u64 *total_hw_out, u64 *total_stall_out)
+/*
+ * Fold the current HW cycle counters into the cumulative per-core totals.
+ * Caller holds `nd->irq_lock`; the CSR reads are inside the lock so a concurrent baseline reset
+ * (`npu_prepare_core_cycle_baseline`) can never be interleaved between read and delta update.
+ */
+static void npu_sample_core_cycles_locked(struct npu_dev *nd, u32 core_id,
+					  u64 *total_hw_out, u64 *total_stall_out)
 {
 	struct npu_core_hw *chw = &nd->cores[core_id];
 	u32 cur_perf;
 	u32 cur_stall;
 	u32 delta_perf;
 	u32 delta_stall;
-	unsigned long flags;
 
 	cur_perf  = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_CYCLES);
 	cur_stall = nd->transport->reg_read32(nd, core_id, LITENPU_REG_PERF_STALL_CYCLES);
 
-	spin_lock_irqsave(&nd->irq_lock, flags);
 	delta_perf  = (cur_perf >= chw->last_perf_cyc) ?
 		      (cur_perf - chw->last_perf_cyc) : cur_perf;
 	delta_stall = (cur_stall >= chw->last_stall_cyc) ?
@@ -84,6 +89,15 @@ static void npu_sample_core_cycles(struct npu_dev *nd, u32 core_id,
 		*total_hw_out = chw->total_hw_cycles;
 	if (total_stall_out)
 		*total_stall_out = chw->total_stall_cycles;
+}
+
+static void npu_sample_core_cycles(struct npu_dev *nd, u32 core_id,
+				   u64 *total_hw_out, u64 *total_stall_out)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&nd->irq_lock, flags);
+	npu_sample_core_cycles_locked(nd, core_id, total_hw_out, total_stall_out);
 	spin_unlock_irqrestore(&nd->irq_lock, flags);
 }
 
@@ -173,6 +187,14 @@ void npu_queue_shutdown(struct npu_dev *nd)
 
 /* Fence Helpers -------------------------------------------------------------------------------- */
 
+/*
+ * Lifetime: `npu_fence_entry_alloc()` returns the *creator* reference. `npu_register_fence_entry()`
+ * adds the *registration* reference (idr + `nf->fence_list`, which also pins `nf`). Every waiter
+ * takes its own reference via `npu_fence_lookup_get()`. Whoever removes the entry from the idr
+ * (`npu_fence_unregister()` == true) owns dropping the registration reference, so concurrent
+ * waiters / release can never double-free or double-`npu_file_put()`.
+ */
+
 static void npu_fence_free_bo_refs(struct npu_fence_entry *fe)
 {
 	u32 i;
@@ -184,31 +206,63 @@ static void npu_fence_free_bo_refs(struct npu_fence_entry *fe)
 		if (fe->bo_refs[i].bo)
 			npu_bo_put(fe->bo_refs[i].bo);
 	}
-	kfree(fe->bo_refs);
+	kvfree(fe->bo_refs);
 	fe->bo_refs     = NULL;
 	fe->num_bo_refs = 0u;
 }
 
-static void npu_fence_entry_free(struct npu_fence_entry *fe)
+static void npu_fence_release(struct kref *ref)
 {
-	struct npu_file *nf;
+	struct npu_fence_entry *fe = container_of(ref, struct npu_fence_entry, refcount);
+	struct npu_file *nf = fe->owner;
 
-	if (!fe)
-		return;
-
-	nf = fe->owner;
 	npu_fence_free_bo_refs(fe);
 	if (fe->hw_fences && fe->hw_fences != &fe->inline_fence)
-		kfree(fe->hw_fences);
+		kvfree(fe->hw_fences);
+	mutex_destroy(&fe->lock);
 	kfree(fe);
 	if (nf)
 		npu_file_put(nf);
 }
 
-static struct npu_fence_entry *npu_fence_lookup_remove(struct npu_file *nf,
-						       u32 fence_id,
-						       bool remove,
-						       int *err_out)
+static void npu_fence_put(struct npu_fence_entry *fe)
+{
+	if (fe)
+		kref_put(&fe->refcount, npu_fence_release);
+}
+
+static struct npu_fence_entry *npu_fence_entry_alloc(struct npu_dev *nd)
+{
+	struct npu_fence_entry *fe;
+
+	fe = kzalloc(sizeof(*fe), GFP_KERNEL);
+	if (!fe)
+		return NULL;
+
+	kref_init(&fe->refcount);
+	mutex_init(&fe->lock);
+	INIT_LIST_HEAD(&fe->file_node);
+	fe->nd = nd;
+	return fe;
+}
+
+/* HW fence item array: inline for a single item, else `kvcalloc` (may exceed KMALLOC_MAX_SIZE). */
+static int npu_fence_alloc_items(struct npu_fence_entry *fe, u32 count)
+{
+	if (count == 1u) {
+		fe->hw_fences = &fe->inline_fence;
+	} else {
+		fe->hw_fences = kvcalloc(count, sizeof(*fe->hw_fences), GFP_KERNEL);
+		if (!fe->hw_fences)
+			return -ENOMEM;
+	}
+	fe->num_hw_fences = count;
+	return 0;
+}
+
+/* Returns a referenced entry (caller must `npu_fence_put()`), or NULL with `*err_out` set. */
+static struct npu_fence_entry *npu_fence_lookup_get(struct npu_file *nf, u32 fence_id,
+						    int *err_out)
 {
 	struct npu_dev *nd = nf->nd;
 	struct npu_fence_entry *fe;
@@ -230,14 +284,48 @@ static struct npu_fence_entry *npu_fence_lookup_remove(struct npu_file *nf,
 		*err_out = -EPERM;
 		return NULL;
 	}
-	if (remove) {
-		idr_remove(&nd->fence_idr, fe->fence_id);
-		list_del_init(&fe->file_node);
-	}
+	/* Registration reference is still held while the entry is in the idr. */
+	kref_get(&fe->refcount);
 	mutex_unlock(&nd->obj_lock);
 
 	*err_out = 0;
 	return fe;
+}
+
+/*
+ * Remove `fe` from the idr / file list. Returns true for exactly one caller, which then owns the
+ * registration reference and must `npu_fence_put()` it.
+ */
+static bool npu_fence_unregister(struct npu_file *nf, struct npu_fence_entry *fe)
+{
+	struct npu_dev *nd = nf->nd;
+	bool removed = false;
+
+	mutex_lock(&nd->obj_lock);
+	if (!list_empty(&fe->file_node)) {
+		idr_remove(&nd->fence_idr, fe->fence_id);
+		list_del_init(&fe->file_node);
+		removed = true;
+	}
+	mutex_unlock(&nd->obj_lock);
+	return removed;
+}
+
+/* Wait for (and consume) every still-pending HW fence so no job can touch `fe`'s BOs afterwards. */
+static void npu_fence_drain_hw(struct npu_dev *nd, struct npu_fence_entry *fe)
+{
+	u32 k;
+
+	mutex_lock(&fe->lock);
+	for (k = 0u; k < fe->num_hw_fences; ++k) {
+		struct npu_hw_fence_item *item = &fe->hw_fences[k];
+
+		if (item->done)
+			continue;
+		(void)litenpu_wait(nd->ldev, item->fence, 5000u);
+		item->done = true;
+	}
+	mutex_unlock(&fe->lock);
 }
 
 /* Progress Watchdog Check (Only resets core if HW truly stalled with active jobs) ------------- */
@@ -585,9 +673,11 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 					refs[i].len, LITENPU_SYNC_TO_DEV);
 				if (err)
 					goto err_refs;
-				/* On shared non-coherent RISC-V, one full D-Cache flush covers all BOs. */
+#ifdef NPU_USE_VEXRISCV_FLUSH
+				/* On shared non-coherent VexRiscv, one full D-Cache flush covers all BOs. */
 				if (!nd->mem_is_device_local && nd->has_reserved_pool)
 					break;
+#endif
 			}
 		}
 	}
@@ -615,18 +705,19 @@ static void npu_prepare_core_cycle_baseline(struct npu_dev *nd,
 	u32 c;
 
 	for (c = 0u; c < nd->num_cores && c < NPU_UAPI_MAX_CORES; ++c) {
-		u32 cmdq_st;
 		unsigned long flags;
+		u32 cmdq_st;
 
-		npu_sample_core_cycles(nd, c, &pre_hw[c], &pre_st[c]);
+		/* Sample + idle-reset under one `irq_lock` hold: serialized vs `npu_sample_core_cycles`. */
+		spin_lock_irqsave(&nd->irq_lock, flags);
+		npu_sample_core_cycles_locked(nd, c, &pre_hw[c], &pre_st[c]);
 		cmdq_st = nd->transport->reg_read32(nd, c, LITENPU_REG_CMDQ_STATUS);
 		if ((cmdq_st & LITENPU_CMDQ_STATUS_IDLE) != 0u) {
 			/* CommandRing resets batch_cycles to 0 on IDLE -> ACTIVE transition. */
-			spin_lock_irqsave(&nd->irq_lock, flags);
 			nd->cores[c].last_perf_cyc  = 0u;
 			nd->cores[c].last_stall_cyc = 0u;
-			spin_unlock_irqrestore(&nd->irq_lock, flags);
 		}
+		spin_unlock_irqrestore(&nd->irq_lock, flags);
 	}
 }
 
@@ -699,8 +790,10 @@ static int npu_register_fence_entry(struct npu_file *nf, struct npu_fence_entry 
 		return id;
 	}
 	fe->fence_id = (u32)id;
+	fe->owner    = nf;
 	list_add_tail(&fe->file_node, &nf->fence_list);
-	kref_get(&nf->refcount);
+	kref_get(&nf->refcount);   /* dropped by `npu_fence_release()` via `fe->owner` */
+	kref_get(&fe->refcount);   /* registration reference */
 	mutex_unlock(&nd->obj_lock);
 	return 0;
 }
@@ -724,51 +817,43 @@ long npu_ioctl_submit(struct npu_file *nf, unsigned long arg)
 	if (rc)
 		return rc;
 
-	fe = kzalloc(sizeof(*fe), GFP_KERNEL);
+	fe = npu_fence_entry_alloc(nd);
 	if (!fe) {
 		rc = -ENOMEM;
 		goto err_unprepare;
 	}
 
-	fe->nd            = nd;
-	fe->owner         = nf;
-	fe->num_bo_refs   = num_refs;
-	fe->bo_refs       = refs;
-	fe->num_hw_fences = repeat;
-	INIT_LIST_HEAD(&fe->file_node);
+	/* From here on `fe` owns the BO references. */
+	fe->num_bo_refs = num_refs;
+	fe->bo_refs     = refs;
+	refs            = NULL;
 
-	if (repeat == 1u) {
-		fe->hw_fences = &fe->inline_fence;
-	} else {
-		fe->hw_fences = kcalloc(repeat, sizeof(*fe->hw_fences), GFP_KERNEL);
-		if (!fe->hw_fences) {
-			kfree(fe);
-			rc = -ENOMEM;
-			goto err_unprepare;
-		}
+	rc = npu_fence_alloc_items(fe, repeat);
+	if (rc) {
+		npu_graph_put(g);
+		npu_fence_put(fe);
+		return rc;
 	}
 
 	rc = npu_submit_graph_repeat(nd, g, &bt, &ioc, repeat, fe->hw_fences);
 	npu_graph_put(g);
 	g = NULL;
 	if (rc) {
-		fe->owner = NULL;
-		npu_fence_entry_free(fe);
+		npu_fence_put(fe);
 		return rc;
 	}
 
 	rc = npu_register_fence_entry(nf, fe);
 	if (rc) {
-		u32 k;
-
-		for (k = 0u; k < fe->num_hw_fences; ++k)
-			(void)litenpu_wait(nd->ldev, fe->hw_fences[k].fence, 5000u);
-		fe->owner = NULL;
-		npu_fence_entry_free(fe);
+		/* Jobs are live: consume them before the BO references are dropped. */
+		npu_fence_drain_hw(nd, fe);
+		npu_fence_put(fe);
 		return rc;
 	}
 
+	/* We still hold the creator reference, so `fe` cannot vanish under concurrent waiters. */
 	ioc.fence_id = fe->fence_id;
+	npu_fence_put(fe);
 	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc)))
 		return -EFAULT;
 
@@ -782,7 +867,7 @@ err_unprepare:
 			if (refs[i].bo)
 				npu_bo_put(refs[i].bo);
 		}
-		kfree(refs);
+		kvfree(refs);
 	}
 	if (g)
 		npu_graph_put(g);
@@ -797,10 +882,12 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 	u32 *fences_out = NULL;
 	struct npu_fence_entry *group_fe = NULL;
 	struct npu_fence_entry **sub_fes = NULL;
-	struct npu_hw_fence_item *group_items = NULL;
-	struct npu_fence_bo_ref *group_refs = NULL;
 	u32 total_hw_fences = 0u;
 	u32 total_bo_refs = 0u;
+	u32 num_sub_registered = 0u;
+	bool group_registered = false;
+	bool want_sub;
+	bool want_group;
 	u32 i;
 	int rc = 0;
 
@@ -812,6 +899,11 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 	if ((ioc.flags & ~NPU_BATCH_FLAG_MASK) != 0u || ioc.submits_ptr == 0ULL)
 		return -EINVAL;
 
+	/* Per-submit fences only when userspace gave an output array; the group fence is built only
+	 * on request (or as the sole handle when no per-submit array exists). */
+	want_sub   = (ioc.fences_out_ptr != 0ULL);
+	want_group = !want_sub || (ioc.flags & NPU_BATCH_GROUP_FENCE) != 0u;
+
 	subs = kcalloc(ioc.num_submits, sizeof(*subs), GFP_KERNEL);
 	if (!subs)
 		return -ENOMEM;
@@ -822,7 +914,7 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 		return -EFAULT;
 	}
 
-	if (ioc.fences_out_ptr != 0ULL) {
+	if (want_sub) {
 		fences_out = kcalloc(ioc.num_submits, sizeof(u32), GFP_KERNEL);
 		if (!fences_out) {
 			kfree(subs);
@@ -847,46 +939,35 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 
 		rc = npu_prepare_one_submit(nf, &subs[i], &g, &bt, &refs, &num_refs, &repeat);
 		if (rc)
-			goto err_batch;
+			goto err_unwind;
 
-		fe = kzalloc(sizeof(*fe), GFP_KERNEL);
+		fe = npu_fence_entry_alloc(nd);
 		if (!fe) {
 			u32 j;
 
 			for (j = 0u; j < num_refs; ++j)
 				npu_bo_put(refs[j].bo);
-			kfree(refs);
+			kvfree(refs);
 			npu_graph_put(g);
 			rc = -ENOMEM;
-			goto err_batch;
+			goto err_unwind;
 		}
 
-		fe->nd            = nd;
-		fe->owner         = nf;
-		fe->num_bo_refs   = num_refs;
-		fe->bo_refs       = refs;
-		fe->num_hw_fences = repeat;
-		INIT_LIST_HEAD(&fe->file_node);
+		fe->num_bo_refs = num_refs;
+		fe->bo_refs     = refs;
 
-		if (repeat == 1u) {
-			fe->hw_fences = &fe->inline_fence;
-		} else {
-			fe->hw_fences = kcalloc(repeat, sizeof(*fe->hw_fences), GFP_KERNEL);
-			if (!fe->hw_fences) {
-				npu_graph_put(g);
-				fe->owner = NULL;
-				npu_fence_entry_free(fe);
-				rc = -ENOMEM;
-				goto err_batch;
-			}
+		rc = npu_fence_alloc_items(fe, repeat);
+		if (rc) {
+			npu_graph_put(g);
+			npu_fence_put(fe);
+			goto err_unwind;
 		}
 
 		rc = npu_submit_graph_repeat(nd, g, &bt, &subs[i], repeat, fe->hw_fences);
 		npu_graph_put(g);
 		if (rc) {
-			fe->owner = NULL;
-			npu_fence_entry_free(fe);
-			goto err_batch;
+			npu_fence_put(fe);
+			goto err_unwind;
 		}
 
 		sub_fes[i]       = fe;
@@ -894,46 +975,29 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 		total_bo_refs   += num_refs;
 	}
 
-	group_fe = kzalloc(sizeof(*group_fe), GFP_KERNEL);
-	if (!group_fe) {
-		rc = -ENOMEM;
-		goto err_batch;
-	}
-	group_fe->nd            = nd;
-	group_fe->owner         = nf;
-	group_fe->num_hw_fences = total_hw_fences;
-	INIT_LIST_HEAD(&group_fe->file_node);
-
-	if (total_hw_fences == 1u) {
-		group_fe->hw_fences = &group_fe->inline_fence;
-	} else {
-		group_items = kcalloc(total_hw_fences, sizeof(*group_items), GFP_KERNEL);
-		if (!group_items) {
-			kfree(group_fe);
-			group_fe = NULL;
-			rc = -ENOMEM;
-			goto err_batch;
-		}
-		group_fe->hw_fences = group_items;
-	}
-
-	if (total_bo_refs > 0u) {
-		group_refs = kcalloc(total_bo_refs, sizeof(*group_refs), GFP_KERNEL);
-		if (!group_refs) {
-			if (group_fe->hw_fences != &group_fe->inline_fence)
-				kfree(group_fe->hw_fences);
-			kfree(group_fe);
-			group_fe = NULL;
-			rc = -ENOMEM;
-			goto err_batch;
-		}
-		group_fe->bo_refs     = group_refs;
-		group_fe->num_bo_refs = total_bo_refs;
-	}
-
-	{
+	if (want_group) {
 		u32 hf_pos = 0u;
 		u32 bo_pos = 0u;
+
+		group_fe = npu_fence_entry_alloc(nd);
+		if (!group_fe) {
+			rc = -ENOMEM;
+			goto err_unwind;
+		}
+		/* Group-wide item array can exceed KMALLOC_MAX_SIZE (up to 1024*4096 items). */
+		rc = npu_fence_alloc_items(group_fe, total_hw_fences);
+		if (rc)
+			goto err_unwind;
+
+		if (total_bo_refs > 0u) {
+			group_fe->bo_refs = kvcalloc(total_bo_refs, sizeof(*group_fe->bo_refs),
+						     GFP_KERNEL);
+			if (!group_fe->bo_refs) {
+				rc = -ENOMEM;
+				goto err_unwind;
+			}
+			group_fe->num_bo_refs = total_bo_refs;
+		}
 
 		for (i = 0u; i < ioc.num_submits; ++i) {
 			struct npu_fence_entry *fe = sub_fes[i];
@@ -941,74 +1005,73 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 
 			for (k = 0u; k < fe->num_hw_fences; ++k)
 				group_fe->hw_fences[hf_pos++] = fe->hw_fences[k];
-
-			if (ioc.fences_out_ptr != 0ULL) {
-				for (k = 0u; k < fe->num_bo_refs; ++k) {
-					group_fe->bo_refs[bo_pos] = fe->bo_refs[k];
-					npu_bo_get(group_fe->bo_refs[bo_pos].bo);
-					bo_pos++;
-				}
-				rc = npu_register_fence_entry(nf, fe);
-				if (rc)
-					goto err_batch_reg;
-				fences_out[i] = fe->fence_id;
-			} else {
-				for (k = 0u; k < fe->num_bo_refs; ++k)
-					group_fe->bo_refs[bo_pos++] = fe->bo_refs[k];
-				kfree(fe->bo_refs);
-				fe->bo_refs     = NULL;
-				fe->num_bo_refs = 0u;
-				fe->owner       = NULL;
-				npu_fence_entry_free(fe);
-				sub_fes[i] = NULL;
+			/* The group fence keeps its own BO references alive until it is waited. */
+			for (k = 0u; k < fe->num_bo_refs; ++k) {
+				group_fe->bo_refs[bo_pos] = fe->bo_refs[k];
+				npu_bo_get(group_fe->bo_refs[bo_pos].bo);
+				bo_pos++;
 			}
 		}
 	}
 
-	rc = npu_register_fence_entry(nf, group_fe);
-	if (rc)
-		goto err_batch_reg;
+	if (want_sub) {
+		for (i = 0u; i < ioc.num_submits; ++i) {
+			rc = npu_register_fence_entry(nf, sub_fes[i]);
+			if (rc)
+				goto err_unwind;
+			num_sub_registered++;
+			fences_out[i] = sub_fes[i]->fence_id;
+		}
+	}
+
+	if (want_group) {
+		rc = npu_register_fence_entry(nf, group_fe);
+		if (rc)
+			goto err_unwind;
+		group_registered = true;
+		ioc.group_fence = group_fe->fence_id;
+	} else {
+		ioc.group_fence = 0u;
+	}
 
 	if (fences_out) {
 		if (copy_to_user((void __user *)(uintptr_t)ioc.fences_out_ptr,
 				 fences_out, (size_t)ioc.num_submits * sizeof(u32))) {
 			rc = -EFAULT;
-			goto out_free_tmp;
+			goto err_unwind;
 		}
 	}
 
-	ioc.group_fence = group_fe->fence_id;
-	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc)))
+	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc))) {
 		rc = -EFAULT;
-
-out_free_tmp:
-	kfree(sub_fes);
-	kfree(fences_out);
-	kfree(subs);
-	return rc;
-
-err_batch_reg:
-	if (group_fe) {
-		group_fe->owner = NULL;
-		npu_fence_entry_free(group_fe);
+		goto err_unwind;
 	}
-err_batch:
+
+	rc = 0;
+	goto out_free;
+
+err_unwind:
+	/*
+	 * 1. Make every partially registered fence unreachable so userspace never sees stale ids.
+	 * 2. Wait for / consume ALL submitted HW fences (they all live in `sub_fes[]`).
+	 * 3. Only then drop the BO references (done by the final `npu_fence_put()`s in `out_free`).
+	 */
+	for (i = 0u; i < num_sub_registered; ++i) {
+		if (npu_fence_unregister(nf, sub_fes[i]))
+			npu_fence_put(sub_fes[i]);
+	}
+	if (group_registered && npu_fence_unregister(nf, group_fe))
+		npu_fence_put(group_fe);
+
 	for (i = 0u; i < ioc.num_submits; ++i) {
-		if (sub_fes[i]) {
-			u32 k;
-
-			for (k = 0u; k < sub_fes[i]->num_hw_fences; ++k) {
-				if (!sub_fes[i]->hw_fences[k].done) {
-					(void)litenpu_wait(nd->ldev,
-							   sub_fes[i]->hw_fences[k].fence, 5000u);
-				}
-			}
-			if (sub_fes[i]->fence_id == 0u) {
-				sub_fes[i]->owner = NULL;
-				npu_fence_entry_free(sub_fes[i]);
-			}
-		}
+		if (sub_fes[i])
+			npu_fence_drain_hw(nd, sub_fes[i]);
 	}
+
+out_free:
+	for (i = 0u; i < ioc.num_submits; ++i)
+		npu_fence_put(sub_fes[i]);
+	npu_fence_put(group_fe);
 	kfree(sub_fes);
 	kfree(fences_out);
 	kfree(subs);
@@ -1017,10 +1080,13 @@ err_batch:
 
 /* Fence Wait (`NPU_IOC_WAIT`) & `poll()` ------------------------------------------------------- */
 
+/* Caller holds `fe->lock`. */
 static void npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry *fe)
 {
 	u32 i;
-	bool did_riscv_flush = false;
+#ifdef NPU_USE_VEXRISCV_FLUSH
+	bool did_flush = false;
+#endif
 
 	if (!nd->transport->finish_for_cpu)
 		return;
@@ -1032,11 +1098,16 @@ static void npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry
 			continue;
 		if ((r->bind_flags & (NPU_BIND_READ | NPU_BIND_WRITE)) == 0u ||
 		    (r->bind_flags & NPU_BIND_WRITE)) {
-			if (!nd->mem_is_device_local && nd->has_reserved_pool && did_riscv_flush)
+#ifdef NPU_USE_VEXRISCV_FLUSH
+			/* One full VexRiscv D-Cache flush already covered every BO. */
+			if (!nd->mem_is_device_local && nd->has_reserved_pool && did_flush)
 				continue;
+#endif
 			(void)nd->transport->finish_for_cpu(nd, r->bo, r->offset,
 							    r->len, LITENPU_SYNC_FROM_DEV);
-			did_riscv_flush = true;
+#ifdef NPU_USE_VEXRISCV_FLUSH
+			did_flush = true;
+#endif
 		}
 	}
 }
@@ -1054,12 +1125,14 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 	u64 stall_cyc = 0ULL;
 	int first_err = 0;
 	int err = 0;
+	long ret;
 	bool done;
 
 	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
 		return -EFAULT;
 
-	fe = npu_fence_lookup_remove(nf, ioc.fence_id, false, &err);
+	/* Takes a waiter reference: `fe` stays valid however many threads wait on this id. */
+	fe = npu_fence_lookup_get(nf, ioc.fence_id, &err);
 	if (!fe)
 		return err;
 
@@ -1075,7 +1148,15 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 	for (;;) {
 		int seq = atomic_read(&nd->irq_seq);
 
+		if (READ_ONCE(nd->unregistered)) {
+			ret = -ENODEV;
+			goto out_put;
+		}
+
+		/* Polling mutates the shared per-item `done`/cycle state: serialize waiters. */
+		mutex_lock(&fe->lock);
 		done = npu_poll_fence_entry(nd, fe, &core_mask, &hw_cyc, &stall_cyc, &first_err);
+		mutex_unlock(&fe->lock);
 		if (done)
 			break;
 
@@ -1084,9 +1165,9 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 			ioc.core_mask    = core_mask;
 			ioc.hw_cycles    = hw_cyc;
 			ioc.stall_cycles = stall_cyc;
-			if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc)))
-				return -EFAULT;
-			return -ETIMEDOUT;
+			ret = copy_to_user((void __user *)arg, &ioc, sizeof(ioc)) ?
+			      -EFAULT : -ETIMEDOUT;
+			goto out_put;
 		}
 
 		{
@@ -1100,10 +1181,13 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 
 			wrc = wait_event_interruptible_timeout(
 				nd->irq_wq,
-				atomic_read(&nd->irq_seq) != seq,
+				atomic_read(&nd->irq_seq) != seq ||
+				READ_ONCE(nd->unregistered),
 				wait_j);
-			if (wrc < 0)
-				return -ERESTARTSYS;
+			if (wrc < 0) {
+				ret = -ERESTARTSYS;
+				goto out_put;
+			}
 
 			for (c = 0u; c < nd->num_cores; ++c) {
 				if ((core_mask & (1u << c)) != 0u)
@@ -1112,19 +1196,28 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 		}
 	}
 
-	(void)npu_fence_lookup_remove(nf, ioc.fence_id, true, &err);
-	npu_finish_fence_cpu_sync(nd, fe);
-	npu_fence_entry_free(fe);
+	/* CPU cache sync exactly once, before *any* waiter reports completion. */
+	mutex_lock(&fe->lock);
+	if (!fe->cpu_synced) {
+		npu_finish_fence_cpu_sync(nd, fe);
+		fe->cpu_synced = true;
+	}
+	mutex_unlock(&fe->lock);
+
+	/* Exactly one waiter wins the unregister and drops the registration reference. */
+	if (npu_fence_unregister(nf, fe))
+		npu_fence_put(fe);
 
 	ioc.status       = first_err;
 	ioc.core_mask    = core_mask;
 	ioc.hw_cycles    = hw_cyc;
 	ioc.stall_cycles = stall_cyc;
 
-	if (copy_to_user((void __user *)arg, &ioc, sizeof(ioc)))
-		return -EFAULT;
+	ret = copy_to_user((void __user *)arg, &ioc, sizeof(ioc)) ? -EFAULT : first_err;
 
-	return first_err;
+out_put:
+	npu_fence_put(fe);
+	return ret;
 }
 
 __poll_t npu_queue_poll(struct file *filp, struct poll_table_struct *wait)
@@ -1204,10 +1297,34 @@ void npu_queue_release_file(struct npu_file *nf)
 	litenpu_device_t *ldev = nd->ldev;
 	struct npu_fence_entry *fe;
 	u32 dirty_core_mask = 0u;
+	bool live;
+	int idx = 0;
 	u32 c;
+
+	/* After unbind the HW scheduler is gone: skip straight to freeing the bookkeeping. */
+	live = (npu_dev_enter(nd, &idx) == 0);
+	ldev = live ? nd->ldev : NULL;
 
 	/* Note: `nf->closing` is already true, so no concurrent thread can mutate `nf->fence_list`. */
 	if (ldev) {
+		/*
+		 * Refresh completion first: a job that already finished still has a PENDING slot until
+		 * somebody polls it, and treating it as in-flight would reset the core (killing other
+		 * clients' jobs). `litenpu_poll()` retires finished slots; it takes the device lock itself.
+		 */
+		list_for_each_entry(fe, &nf->fence_list, file_node) {
+			u32 i;
+
+			for (i = 0u; i < fe->num_hw_fences; ++i) {
+				struct npu_hw_fence_item *item = &fe->hw_fences[i];
+
+				if (item->done || item->fence.core_id >= ldev->num_cores)
+					continue;
+				if (litenpu_poll(ldev, item->fence) != LITENPU_POLL_PENDING)
+					item->done = true;
+			}
+		}
+
 		litenpu_dev_lock(ldev);
 
 		list_for_each_entry(fe, &nf->fence_list, file_node) {
@@ -1270,6 +1387,8 @@ void npu_queue_release_file(struct npu_file *nf)
 		if (dirty_core_mask != 0u)
 			wake_up_interruptible_all(&nd->irq_wq);
 	}
+	if (live)
+		npu_dev_exit(nd, idx);
 
 	for (;;) {
 		mutex_lock(&nd->obj_lock);
@@ -1282,6 +1401,7 @@ void npu_queue_release_file(struct npu_file *nf)
 		idr_remove(&nd->fence_idr, fe->fence_id);
 		mutex_unlock(&nd->obj_lock);
 
-		npu_fence_entry_free(fe);
+		/* Drop the registration reference (no waiter can exist: the file is being released). */
+		npu_fence_put(fe);
 	}
 }

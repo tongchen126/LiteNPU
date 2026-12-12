@@ -17,6 +17,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 import zlib
 
@@ -24,20 +25,18 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from litenpu.common import get_build_dir, get_tool_env  # noqa: E402
+
 _RISCV_LINUX_DIR = _REPO_ROOT / "demo" / "riscv_linux"
 _DRIVER_DIR      = _REPO_ROOT / "driver"
 _APP_COMMON_DIR  = _REPO_ROOT / "demo" / "app_common"
 
 
-def _resolve_work_root() -> Path:
-    raw = os.environ.get("LITENPU_BUILD_DIR", "build")
-    p = Path(raw)
-    if not p.is_absolute():
-        p = _REPO_ROOT / p
-    return p / "verify_step3_riscv_linux"
-
-
-_WORK_ROOT = _resolve_work_root()
+def _find_compiler(env_var: str = "CC", default_bin: str = "gcc") -> str | None:
+    cand = os.environ.get(env_var, "").strip()
+    if cand:
+        return shutil.which(cand) or cand
+    return shutil.which(default_bin)
 
 
 def _has_module(name: str) -> bool:
@@ -47,9 +46,10 @@ def _has_module(name: str) -> bool:
         return False
 
 
+_TOOL_ENV       = get_tool_env(include_vivado=False)
 _HAS_ONNX_NUMPY = _has_module("onnx") and _has_module("numpy")
 _HAS_LITEX_DTS  = _has_module("litex.tools.litex_json2dts_linux")
-_HAS_DTC        = shutil.which("dtc") is not None
+_HAS_DTC        = shutil.which("dtc", path=_TOOL_ENV.get("PATH")) is not None
 
 
 def _load_gen_dts():
@@ -188,7 +188,7 @@ def _build_stdlib_gemm_pkg_and_samples(out_dir: Path, num_samples: int = 4) -> t
 
     # PackageHeader (64B)
     magic = 0x4E4E584C  # "LXNN"
-    abi_version = 3
+    abi_version = 4     # LITENPU_PKG_ABI_VERSION (v4)
     flags = 0x0001  # CORE_BASE (bit 0)
     num_layers = 1
     in_bytes = 16 * 16
@@ -260,7 +260,7 @@ def _build_stdlib_gemm_pkg_and_samples(out_dir: Path, num_samples: int = 4) -> t
 
 
 def _sanitizer_env(extra: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+    env = get_tool_env(include_vivado=False)
     env["ASAN_OPTIONS"] = "detect_leaks=1:abort_on_error=1"
     env["UBSAN_OPTIONS"] = "print_stacktrace=1:halt_on_error=1"
     if extra:
@@ -269,6 +269,18 @@ def _sanitizer_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 class TestStep3RISCVLinux(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        base_dir = get_build_dir("verify_step3_riscv_linux")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        cls._tmp_dir   = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="run_")
+        cls._work_root = Path(cls._tmp_dir.name)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        if hasattr(cls, "_tmp_dir"):
+            cls._tmp_dir.cleanup()
+
     def test_01_gen_dts_1core_and_2core(self) -> None:
         gen_dts = _load_gen_dts()
         base_dts = _sample_base_dts()
@@ -360,7 +372,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
 
         # Full soc.json -> DTB -> decompile check when litex & dtc are available
         if _HAS_LITEX_DTS and _HAS_DTC:
-            out_dir = _WORK_ROOT / "dts_compile"
+            out_dir = self._work_root / "dts_compile"
             out_dir.mkdir(parents=True, exist_ok=True)
             soc_json = out_dir / "soc_2c.json"
             soc_json.write_text(json.dumps(_sample_soc_dict(2), indent=2), encoding="utf-8")
@@ -368,6 +380,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
             # Compile & decompile default `npu` mode (2-core)
             dts_npu_out = out_dir / "rv32_2c_npu.dts"
             dtb_npu_out = out_dir / "rv32_2c_npu.dtb"
+            dtc_bin = shutil.which("dtc", path=get_tool_env(include_vivado=False).get("PATH")) or "dtc"
             gen_dts.generate_litenpu_dts(
                 soc_json_path=soc_json,
                 out_dts_path=dts_npu_out,
@@ -380,7 +393,8 @@ class TestStep3RISCVLinux(unittest.TestCase):
             )
             self.assertTrue(dtb_npu_out.is_file() and dtb_npu_out.stat().st_size > 0)
             decompiled_npu = subprocess.run(
-                ["dtc", "-I", "dtb", "-O", "dts", str(dtb_npu_out)],
+                [dtc_bin, "-I", "dtb", "-O", "dts", str(dtb_npu_out)],
+                env=get_tool_env(include_vivado=False),
                 capture_output=True,
                 text=True,
                 check=True,
@@ -407,7 +421,8 @@ class TestStep3RISCVLinux(unittest.TestCase):
             )
             self.assertTrue(dtb_uio_out.is_file() and dtb_uio_out.stat().st_size > 0)
             decompiled_uio = subprocess.run(
-                ["dtc", "-I", "dtb", "-O", "dts", str(dtb_uio_out)],
+                [dtc_bin, "-I", "dtb", "-O", "dts", str(dtb_uio_out)],
+                env=get_tool_env(include_vivado=False),
                 capture_output=True,
                 text=True,
                 check=True,
@@ -422,7 +437,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         from litenpu.compiler.emulator import GoldenTileEmulator
 
         prep = _load_prepare_model_bundle()
-        work = _WORK_ROOT / "model_bundles"
+        work = self._work_root / "model_bundles"
         work.mkdir(parents=True, exist_ok=True)
 
         def _write_csr(path: Path, features_mask: int) -> None:
@@ -479,10 +494,11 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertGreaterEqual(len(emu.layers), 1)
 
     def test_03_host_asan_ubsan_demo_post_diag_and_riscv_linux_mock(self) -> None:
-        cc = shutil.which("gcc")
-        self.assertIsNotNone(cc, "gcc is required for host ASAN+UBSAN verification")
+        cc = _find_compiler("CC", "gcc")
+        self.assertIsNotNone(cc, "CC / gcc is required for host ASAN+UBSAN verification")
+        tool_env = get_tool_env(include_vivado=False)
 
-        sw_dir = _WORK_ROOT / "asan_sw"
+        sw_dir = self._work_root / "asan_sw"
         sw_dir.mkdir(parents=True, exist_ok=True)
 
         san_cflags = "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined"
@@ -500,6 +516,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 "clean",
                 "all",
             ],
+            env=tool_env,
             check=True,
             capture_output=True,
             text=True,
@@ -545,47 +562,12 @@ class TestStep3RISCVLinux(unittest.TestCase):
             text=True,
             check=True,
         )
+        map_text = (_DRIVER_DIR / "liblitenpu.map").read_text(encoding="utf-8")
         allowed_public_syms = {
-            "litenpu_strerror",
-            "litenpu_linux_init",
-            "litenpu_device_cfg_init_default",
-            "litenpu_open",
-            "litenpu_open_uri",
-            "litenpu_close",
-            "litenpu_get_device_info",
-            "litenpu_get_device_stats",
-            "litenpu_get_num_cores",
-            "litenpu_bo_alloc",
-            "litenpu_bo_free",
-            "litenpu_bo_host_ptr",
-            "litenpu_bo_size",
-            "litenpu_bo_sync",
-            "litenpu_bo_sync_range",
-            "litenpu_model_cfg_init_default",
-            "litenpu_model_load_buffer",
-            "litenpu_model_load_file",
-            "litenpu_model_destroy",
-            "litenpu_model_num_inputs",
-            "litenpu_model_num_outputs",
-            "litenpu_model_get_input_info",
-            "litenpu_model_get_output_info",
-            "litenpu_model_get_info",
-            "litenpu_session_cfg_init_default",
-            "litenpu_session_create",
-            "litenpu_session_destroy",
-            "litenpu_session_last_error",
-            "litenpu_session_run",
-            "litenpu_session_run_async",
-            "litenpu_session_poll",
-            "litenpu_session_wait",
-            "litenpu_session_run_batch",
-            "litenpu_delegate_init",
-            "litenpu_delegate_execute",
-            "litenpu_delegate_destroy",
-            "litenpu_delegate_last_error",
-            "litenpu_delegate_num_inputs",
-            "litenpu_delegate_num_outputs",
+            m.group(1)
+            for m in re.finditer(r"\b(litenpu_[A-Za-z0-9_]+)\s*;", map_text)
         }
+        self.assertGreaterEqual(len(allowed_public_syms), 30)
         forbidden_prefixes = (
             "litenpu_reg_",
             "litenpu_sched_",
@@ -665,9 +647,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         env = _sanitizer_env()
 
         # Generate POST package directory via prepare_post_packages.py (or stdlib fallback if no onnx/numpy)
-        post_dir = _WORK_ROOT / "asan_post_pkgs"
-        if post_dir.exists():
-            shutil.rmtree(post_dir)
+        post_dir = self._work_root / "asan_post_pkgs"
         if _HAS_ONNX_NUMPY:
             prep_post = _load_prepare_post_packages()
             post_entries = prep_post.prepare_post_packages(post_dir, num_samples=3)
@@ -731,7 +711,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertIn("[MEMTEST] PASS:", diag_proc.stdout)
 
         # Run demo_riscv_linux on stdlib GEMM bundle (--zero-copy, --user-buf, --batch, --async)
-        pkg_path, samples_path = _build_stdlib_gemm_pkg_and_samples(_WORK_ROOT / "stdlib_bundle", num_samples=4)
+        pkg_path, samples_path = _build_stdlib_gemm_pkg_and_samples(self._work_root / "stdlib_bundle", num_samples=4)
         demo_bin = sw_dir / "demo_riscv_linux"
         for extra_args, extra_tokens in [
             (["--uri", "mock://", "--zero-copy"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
@@ -768,7 +748,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         # Also run demo_riscv_linux against prepare_model_bundle CNN package if onnx/numpy installed
         if _HAS_ONNX_NUMPY:
             prep = _load_prepare_model_bundle()
-            cnn_dir = _WORK_ROOT / "asan_cnn_bundle"
+            cnn_dir = self._work_root / "asan_cnn_bundle"
             cnn_dir.mkdir(parents=True, exist_ok=True)
             (cnn_dir / "csr.csv").write_text(
                 "constant,litenpu_tile_m,16,,\n"
@@ -801,10 +781,10 @@ class TestStep3RISCVLinux(unittest.TestCase):
             self.assertIn("RESULT: PASS (0-ULP)", cproc.stdout)
 
     def test_04_backend_linux_uio_map0_offset_and_w1c_irq(self) -> None:
-        cc = shutil.which("gcc")
+        cc = _find_compiler("CC", "gcc")
         self.assertIsNotNone(cc)
 
-        work = _WORK_ROOT / "uio_unit"
+        work = self._work_root / "uio_unit"
         work.mkdir(parents=True, exist_ok=True)
         harness_c = work / "test_uio_unit.c"
         bin_path = work / "test_uio_unit"
@@ -847,6 +827,7 @@ static const char *g_sys_payload = NULL;
 static size_t      g_sys_len     = 0u;
 static size_t      g_sys_pos     = 0u;
 static uint32_t    g_irq_pending = 1u;
+static uint32_t    g_hw_irq_status = 0u;
 static uint32_t    g_irq_enable_writes = 0u;
 static uint32_t    g_irq_read_count = 0u;
 
@@ -928,7 +909,8 @@ static ssize_t mock_write(int fd, const void *buf, size_t count)
         if (en == 1u) {
             g_irq_enable_writes += 1u;
             /* Simulate IRQ arriving right after re-arm */
-            *(volatile uint32_t *)(g_csr_page + 0x800u + LITENPU_REG_IRQ_STATUS) = LITENPU_IRQ_FENCE_DONE;
+            g_hw_irq_status |= LITENPU_IRQ_FENCE_DONE;
+            *(volatile uint32_t *)(g_csr_page + 0x800u + LITENPU_REG_IRQ_STATUS) = g_hw_irq_status;
             g_irq_pending = 1u;
         }
         return (ssize_t)count;
@@ -988,6 +970,16 @@ static void write_csr32(uint8_t *base, uint32_t off, uint32_t val)
     memcpy(base + off, &val, sizeof(val));
 }
 
+static void sim_w1c_reg_write_irq(const litenpu_backend_ops_t *ops, void *bctx, uint32_t core_id, uint32_t val)
+{
+    volatile uint32_t *mmio_reg = (volatile uint32_t *)(g_csr_page + 0x800u + LITENPU_REG_IRQ_STATUS);
+    ops->reg_write32(bctx, core_id, LITENPU_REG_IRQ_STATUS, val);
+    /* Verify backend_linux_uio wrote `val` to map0/offset 0x800 + IRQ_STATUS, then model LiteX W1C clear. */
+    assert(*mmio_reg == val);
+    g_hw_irq_status &= ~val;
+    *mmio_reg = g_hw_irq_status;
+}
+
 int main(void)
 {
     const litenpu_backend_ops_t *ops = litenpu_backend_linux_uio_ops();
@@ -1038,9 +1030,14 @@ int main(void)
 
     uint32_t irq_st = ops->reg_read32(bctx, 0u, LITENPU_REG_IRQ_STATUS);
     assert((irq_st & LITENPU_IRQ_FENCE_DONE) != 0u);
-    /* Simulate W1C clear semantics on the CSR register */
-    uint32_t after_w1c = irq_st & ~LITENPU_IRQ_FENCE_DONE;
-    ops->reg_write32(bctx, 0u, LITENPU_REG_IRQ_STATUS, after_w1c);
+    /* Model actual LiteX W1C hardware: writing 0 clears nothing; writing 1-bit clears only that bit. */
+    g_hw_irq_status |= LITENPU_IRQ_ERR_HALT;
+    write_csr32(csr, LITENPU_REG_IRQ_STATUS, g_hw_irq_status);
+    sim_w1c_reg_write_irq(ops, bctx, 0u, 0u);
+    assert(ops->reg_read32(bctx, 0u, LITENPU_REG_IRQ_STATUS) == (LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT));
+    sim_w1c_reg_write_irq(ops, bctx, 0u, LITENPU_IRQ_FENCE_DONE);
+    assert(ops->reg_read32(bctx, 0u, LITENPU_REG_IRQ_STATUS) == LITENPU_IRQ_ERR_HALT);
+    sim_w1c_reg_write_irq(ops, bctx, 0u, LITENPU_IRQ_ERR_HALT);
     assert(ops->reg_read32(bctx, 0u, LITENPU_REG_IRQ_STATUS) == 0u);
 
     ops->mem_free64(bctx, dev_addr, host_ptr, 4096ULL);
@@ -1102,9 +1099,11 @@ int main(void)
             "demo/riscv_linux/rootfs_overlay/init must be +x",
         )
 
+        tool_env = get_tool_env(include_vivado=False)
         for sh in (build_sh, sys_sh):
             help_proc = subprocess.run(
                 ["bash", str(sh), "--help"],
+                env=tool_env,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1113,8 +1112,8 @@ int main(void)
             self.assertNotIn("command not found", help_proc.stderr)
 
         # Smoke test build.sh --skip-linux-image --no-compile-gateware using a staged soc dir
-        soc_dir = _WORK_ROOT / "smoke_soc"
-        out_dir = _WORK_ROOT / "smoke_out"
+        soc_dir = self._work_root / "smoke_soc"
+        out_dir = self._work_root / "smoke_out"
         soc_dir.mkdir(parents=True, exist_ok=True)
         (soc_dir / "soc.json").write_text(json.dumps(_sample_soc_dict(1), indent=2), encoding="utf-8")
         (soc_dir / "csr.csv").write_text(
@@ -1141,6 +1140,7 @@ int main(void)
                 "--no-compile-gateware",
             ],
             cwd=str(_REPO_ROOT),
+            env=tool_env,
             capture_output=True,
             text=True,
             check=False,
@@ -1168,6 +1168,7 @@ int main(void)
             _RISCV_LINUX_DIR / "prepare_model_bundle.py",
             _RISCV_LINUX_DIR / "prepare_post_packages.py",
             _RISCV_LINUX_DIR / "post_linux_main.c",
+            _RISCV_LINUX_DIR / "demo_riscv_linux.c",
             _RISCV_LINUX_DIR / "Makefile",
             _RISCV_LINUX_DIR / "README.md",
             _RISCV_LINUX_DIR / "configs" / "linux_rv32_litex.config",

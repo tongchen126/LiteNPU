@@ -252,13 +252,6 @@ def _pack_dilations_byte(dilations: tuple[int, int]) -> int:
     return 0 if (dh, dw) == (1, 1) else (((dh & 0xF) << 4) | (dw & 0xF))
 
 
-def _require_pointwise(cond: bool, label: str, layer: LayerIR, hw_config: HardwareConfig) -> HWFeature:
-    """Return `HWFeature.POINTWISE` only when `cond` holds and `POINTWISE` is enabled."""
-    if not cond or HWFeature.POINTWISE not in hw_config.features:
-        return HWFeature.CORE_BASE
-    return HWFeature.POINTWISE
-
-
 def _build_layer_desc(
     layer: LayerIR,
     *,
@@ -1732,7 +1725,7 @@ def lower_graph_ir(
             f"which exceeds target HardwareConfig features {hw_config.features_expr!r}."
         )
 
-    def _make_io_binding(direction: int, tname: str) -> PackageIOBinding:
+    def _make_io_binding(direction: int, tname: str, bname: str) -> PackageIOBinding:
         t     = tensors_eff[tname]
         alloc = arena_plan[tname]
         lshape = (
@@ -1740,8 +1733,9 @@ def lower_graph_ir(
             if t.logical_shape is not None
             else (t.orig_nchw_shape if t.orig_nchw_shape is not None else (1, t.shape_nhwc[2], t.shape_nhwc[0], t.shape_nhwc[1]))
         )
-        ndim  = max(1, min(4, len(lshape)))
-        s_pad = [int(d) for d in lshape[:4]] + [1] * (4 - min(4, len(lshape)))
+        ndim       = max(1, min(4, len(lshape)))
+        s_pad      = [int(d) for d in lshape[:4]] + [1] * (4 - min(4, len(lshape)))
+        elem_bytes = max(1, int(t.dtype.bitwidth) // 8)
         return PackageIOBinding(
             direction        = direction,
             dtype            = int(t.dtype),
@@ -1749,18 +1743,20 @@ def lower_graph_ir(
             ndim             = ndim,
             arena_offset     = int(alloc.offset),
             byte_size        = int(t.nbytes),
-            row_stride_bytes = int(t.shape_nhwc[2]),
+            row_stride_bytes = int(t.shape_nhwc[2]) * elem_bytes,
             scale            = float(t.scale.reshape(-1)[0]),
             shape0           = s_pad[0],
             shape1           = s_pad[1],
             shape2           = s_pad[2],
             shape3           = s_pad[3],
-            name             = str(tname)[:24],
+            name             = bname,
         )
 
+    in_b_names  = graph_ir.input_binding_names
+    out_b_names = graph_ir.output_binding_names
     io_bindings = tuple(
-        [_make_io_binding(IO_DIR_INPUT, n) for n in graph_ir.input_names] +
-        [_make_io_binding(IO_DIR_OUTPUT, n) for n in graph_ir.output_names]
+        [_make_io_binding(IO_DIR_INPUT, tn_i, bn_i) for tn_i, bn_i in zip(graph_ir.input_names, in_b_names)] +
+        [_make_io_binding(IO_DIR_OUTPUT, tn_o, bn_o) for tn_o, bn_o in zip(graph_ir.output_names, out_b_names)]
     )
 
     return LoweredProgram(

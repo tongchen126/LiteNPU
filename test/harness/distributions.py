@@ -66,13 +66,14 @@ def quantize_for_graph(
         return q_arr
 
     in_is_nchw = graph_ir.input_tensor.orig_nchw_shape is not None
+    is_ncl_3d  = (in_is_nchw and len(in_shp) == 3)
     return quantize_input_nchw_to_nhwc(
         x_fp32,
         graph_ir.input_scale,
         graph_ir.input_zp,
         in_dt,
-        nchw=in_is_nchw,
-        ncl_3d=(in_is_nchw and len(in_shp) == 3),
+        nchw=(in_is_nchw and not is_ncl_3d),
+        ncl_3d=is_ncl_3d,
     )
 
 
@@ -196,12 +197,16 @@ def _quantized_hw_to_fp32_onnx(
     target_shape: tuple[int, ...],
     in_scale: float,
     in_zp: int,
+    ncl_3d: bool = False,
 ) -> np.ndarray:
     """Reconstruct ONNX-layout float32 input from a quantized hardware-layout tensor."""
     deq = (q_hw.astype(np.float32) - float(in_zp)) * float(in_scale)
     if len(target_shape) == 4:
         b, c, h, w = target_shape
         return np.ascontiguousarray(deq.reshape(b, h, w, c).transpose(0, 3, 1, 2), dtype=np.float32)
+    if ncl_3d and len(target_shape) == 3:
+        b, c, l = target_shape
+        return np.ascontiguousarray(deq.reshape(b, l, c).transpose(0, 2, 1), dtype=np.float32)
     return np.ascontiguousarray(deq.reshape(target_shape), dtype=np.float32)
 
 
@@ -214,7 +219,6 @@ def _adapt_fp32_sample_to_shape(sample_fp32: np.ndarray, target_shape: tuple[int
     if len(target_shape) == 4 and arr.ndim == 4:
         b, c_out, h_out, w_out = target_shape
         src = arr[:1]
-        y_idx = (np.arange(h_out) * src.shape[2]) // max(1, src.shape[2] if h_out == src.shape[2] else h_out)
         y_idx = np.clip((np.arange(h_out) * src.shape[2]) // max(1, h_out), 0, src.shape[2] - 1)
         x_idx = np.clip((np.arange(w_out) * src.shape[3]) // max(1, w_out), 0, src.shape[3] - 1)
         resized = src[:, :, y_idx[:, None], x_idx[None, :]]
@@ -242,6 +246,7 @@ def inject_external_samples(
     max_samples: int = 4,
     name_prefix: str = "external",
     allow_adapt: bool = False,
+    ncl_3d: bool = False,
 ) -> list[InputSample]:
     """Convert user-supplied NumPy arrays or `.npy`/`.npz`/`.bin` files into `InputSample` records."""
     labels: np.ndarray | None = None
@@ -262,6 +267,7 @@ def inject_external_samples(
                     max_samples  = 1,
                     name_prefix  = f"{name_prefix}_{idx}",
                     allow_adapt  = allow_adapt,
+                    ncl_3d       = ncl_3d,
                 )
             )
         return out
@@ -311,7 +317,7 @@ def inject_external_samples(
         results: list[InputSample] = []
         for idx, q_vec in enumerate(batches_q):
             q_c = np.ascontiguousarray(q_vec, dtype=np_q_dt)
-            fp  = _quantized_hw_to_fp32_onnx(q_c, target_shape, in_scale, in_zp)
+            fp  = _quantized_hw_to_fp32_onnx(q_c, target_shape, in_scale, in_zp, ncl_3d=ncl_3d)
             lbl = int(labels[idx]) if (labels is not None and idx < labels.size) else None
             tag = name_prefix if len(batches_q) == 1 else f"{name_prefix}_{idx}"
             results.append(InputSample(name=tag, x_fp32=fp, q_override=q_c, label=lbl))

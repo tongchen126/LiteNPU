@@ -324,8 +324,13 @@ static int load_samples_bundle(const char *path, lnsm_bundle_t *out)
                 path, strerror(errno));
         return -1;
     }
-    if (fseek(fp, 0, SEEK_END) != 0 || (fsz_l = ftell(fp)) < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+    if (fseek(fp, 0, SEEK_END) != 0 || (fsz_l = ftell(fp)) <= 0 || fseek(fp, 0, SEEK_SET) != 0) {
         fprintf(stderr, "[POST] ERROR: failed to stat samples '%s'\n", path);
+        fclose(fp);
+        return -1;
+    }
+    if ((uint64_t)fsz_l > (uint64_t)SIZE_MAX) {
+        fprintf(stderr, "[POST] ERROR: samples file too large: '%s'\n", path);
         fclose(fp);
         return -1;
     }
@@ -361,11 +366,21 @@ static int load_samples_bundle(const char *path, lnsm_bundle_t *out)
         return -1;
     }
 
-    desc_bytes = ((size_t)out->hdr.num_inputs + (size_t)out->hdr.num_outputs) * sizeof(lnsm_io_desc_t);
-    if (fsz < sizeof(lnsm_header_t) + desc_bytes) {
-        fprintf(stderr, "[POST] ERROR: truncated IO descriptors in '%s'\n", path);
-        free(blob);
-        return -1;
+    {
+        uint64_t total_ios = (uint64_t)out->hdr.num_inputs + (uint64_t)out->hdr.num_outputs;
+        uint64_t desc_bytes_u64;
+        if (total_ios > ((uint64_t)SIZE_MAX - (uint64_t)sizeof(lnsm_header_t)) / (uint64_t)sizeof(lnsm_io_desc_t)) {
+            fprintf(stderr, "[POST] ERROR: IO descriptor table overflow in '%s'\n", path);
+            free(blob);
+            return -1;
+        }
+        desc_bytes_u64 = total_ios * (uint64_t)sizeof(lnsm_io_desc_t);
+        desc_bytes = (size_t)desc_bytes_u64;
+        if ((uint64_t)fsz < (uint64_t)sizeof(lnsm_header_t) + desc_bytes_u64) {
+            fprintf(stderr, "[POST] ERROR: truncated IO descriptors in '%s'\n", path);
+            free(blob);
+            return -1;
+        }
     }
 
     out->in_descs  = (const lnsm_io_desc_t *)(blob + sizeof(lnsm_header_t));
@@ -373,12 +388,45 @@ static int load_samples_bundle(const char *path, lnsm_bundle_t *out)
     out->payload   = blob + sizeof(lnsm_header_t) + desc_bytes;
 
     for (j = 0u; j < out->hdr.num_inputs; ++j) {
-        sample_stride += align_up_64((size_t)out->in_descs[j].byte_size);
+        uint64_t bsz = (uint64_t)out->in_descs[j].byte_size;
+        uint64_t padded;
+        if (bsz > (uint64_t)SIZE_MAX - 63ULL) {
+            fprintf(stderr, "[POST] ERROR: input[%u] byte_size overflow in '%s'\n", j, path);
+            free(blob);
+            return -1;
+        }
+        padded = (bsz + 63ULL) & ~63ULL;
+        if ((uint64_t)sample_stride > (uint64_t)SIZE_MAX - padded) {
+            fprintf(stderr, "[POST] ERROR: sample_stride overflow in '%s'\n", path);
+            free(blob);
+            return -1;
+        }
+        sample_stride += (size_t)padded;
     }
     for (j = 0u; j < out->hdr.num_outputs; ++j) {
-        sample_stride += align_up_64((size_t)out->out_descs[j].byte_size);
+        uint64_t bsz = (uint64_t)out->out_descs[j].byte_size;
+        uint64_t padded;
+        if (bsz > (uint64_t)SIZE_MAX - 63ULL) {
+            fprintf(stderr, "[POST] ERROR: output[%u] byte_size overflow in '%s'\n", j, path);
+            free(blob);
+            return -1;
+        }
+        padded = (bsz + 63ULL) & ~63ULL;
+        if ((uint64_t)sample_stride > (uint64_t)SIZE_MAX - padded) {
+            fprintf(stderr, "[POST] ERROR: sample_stride overflow in '%s'\n", path);
+            free(blob);
+            return -1;
+        }
+        sample_stride += (size_t)padded;
     }
-    need_bytes = sizeof(lnsm_header_t) + desc_bytes + (size_t)out->hdr.num_samples * sample_stride;
+    if (sample_stride > 0u &&
+        (uint64_t)out->hdr.num_samples >
+        (((uint64_t)SIZE_MAX - (uint64_t)sizeof(lnsm_header_t) - (uint64_t)desc_bytes) / (uint64_t)sample_stride)) {
+        fprintf(stderr, "[POST] ERROR: sample payload size overflow in '%s'\n", path);
+        free(blob);
+        return -1;
+    }
+    need_bytes = sizeof(lnsm_header_t) + desc_bytes + (size_t)((uint64_t)out->hdr.num_samples * (uint64_t)sample_stride);
     if (fsz < need_bytes) {
         fprintf(stderr, "[POST] ERROR: truncated samples payload in '%s'\n", path);
         free(blob);
@@ -654,6 +702,11 @@ static int alloc_io_set(
             return -1;
         }
         io_out->in_ptrs[j] = litenpu_bo_host_ptr(io_out->in_bos[j]);
+        if (io_out->in_ptrs[j] == NULL) {
+            fprintf(stderr, "[POST] ERROR: litenpu_bo_host_ptr(in[%u]) returned NULL\n", j);
+            free_io_set(io_out);
+            return -1;
+        }
         litenpu_tensor_view_init(&io_out->in_views[j]);
         io_out->in_views[j].bo        = io_out->in_bos[j];
         io_out->in_views[j].bo_offset = 0ULL;
@@ -672,6 +725,11 @@ static int alloc_io_set(
             return -1;
         }
         io_out->out_ptrs[j] = litenpu_bo_host_ptr(io_out->out_bos[j]);
+        if (io_out->out_ptrs[j] == NULL) {
+            fprintf(stderr, "[POST] ERROR: litenpu_bo_host_ptr(out[%u]) returned NULL\n", j);
+            free_io_set(io_out);
+            return -1;
+        }
         litenpu_tensor_view_init(&io_out->out_views[j]);
         io_out->out_views[j].bo        = io_out->out_bos[j];
         io_out->out_views[j].bo_offset = 0ULL;
@@ -902,16 +960,20 @@ static int run_post_multiprocess(
 }
 
 static int run_post_kill9(
-    litenpu_device_t            *dev,
     const char                  *uri,
     bool                         enable_irqs,
     const post_manifest_entry_t *child_ent,
-    const post_manifest_entry_t *parent_ent)
+    const post_manifest_entry_t *parent_ent,
+    litenpu_device_t           **dev_out)
 {
+    litenpu_device_cfg_t dcfg;
+    litenpu_device_t *dev = NULL;
     litenpu_device_info_t info_before;
     litenpu_device_info_t info_after;
     post_loaded_model_t pm;
     post_io_set_t io;
+    int start_pipe[2] = { -1, -1 };
+    int ready_pipe[2] = { -1, -1 };
     pid_t pid;
     int rc;
     int kill_rc = -1;
@@ -920,12 +982,14 @@ static int run_post_kill9(
     uint32_t parent_max_ulp = 0u;
     bool parent_ok = true;
     bool mem_ok = false;
+    char tok = '\0';
+    ssize_t nread;
 
-    memset(&info_before, 0, sizeof(info_before));
-    rc = litenpu_get_device_info(dev, &info_before);
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "[POST-KILL9] FAIL: litenpu_get_device_info(before) failed: %s\n",
-                litenpu_strerror(rc));
+    *dev_out = NULL;
+    if (pipe(start_pipe) != 0 || pipe(ready_pipe) != 0) {
+        if (start_pipe[0] >= 0) { close(start_pipe[0]); close(start_pipe[1]); }
+        if (ready_pipe[0] >= 0) { close(ready_pipe[0]); close(ready_pipe[1]); }
+        fprintf(stderr, "[POST-KILL9] FAIL: pipe() failed: %s\n", strerror(errno));
         return -1;
     }
 
@@ -933,31 +997,59 @@ static int run_post_kill9(
     fflush(stderr);
     pid = fork();
     if (pid < 0) {
+        close(start_pipe[0]); close(start_pipe[1]);
+        close(ready_pipe[0]); close(ready_pipe[1]);
         fprintf(stderr, "[POST-KILL9] FAIL: fork() failed: %s\n", strerror(errno));
         return -1;
     }
 
     if (pid == 0) {
-        litenpu_device_cfg_t dcfg;
+        litenpu_device_cfg_t cdcfg;
         litenpu_device_t *cdev = NULL;
         post_loaded_model_t cpm;
         post_io_set_t cio;
         uint32_t iter = 0u;
+        char go = '\0';
+        char ready = 'R';
+        ssize_t n;
 
-        litenpu_device_cfg_init_default(&dcfg);
-        dcfg.enable_irqs = enable_irqs;
-        if (litenpu_open_uri(uri, &dcfg, &cdev) != LITENPU_OK || cdev == NULL) {
+        close(start_pipe[1]);
+        close(ready_pipe[0]);
+
+        do {
+            n = read(start_pipe[0], &go, 1u);
+        } while (n < 0 && errno == EINTR);
+        close(start_pipe[0]);
+        if (n != 1) {
+            close(ready_pipe[1]);
+            _exit(1);
+        }
+
+        litenpu_device_cfg_init_default(&cdcfg);
+        cdcfg.enable_irqs = enable_irqs;
+        if (litenpu_open_uri(uri, &cdcfg, &cdev) != LITENPU_OK || cdev == NULL) {
+            close(ready_pipe[1]);
             _exit(2);
         }
         if (load_post_model(cdev, child_ent, &cpm) != 0) {
             litenpu_close(cdev);
+            close(ready_pipe[1]);
             _exit(3);
         }
         if (alloc_io_set(cdev, &cpm, &cio) != 0) {
             unload_post_model(&cpm);
             litenpu_close(cdev);
+            close(ready_pipe[1]);
             _exit(4);
         }
+        {
+            ssize_t nw;
+            do {
+                nw = write(ready_pipe[1], &ready, 1u);
+            } while (nw < 0 && errno == EINTR);
+        }
+        close(ready_pipe[1]);
+
         for (;;) {
             litenpu_run_stats_t stats;
             uint32_t sidx = iter % cpm.bundle.hdr.num_samples;
@@ -974,13 +1066,70 @@ static int run_post_kill9(
         _exit(0);
     }
 
-    /* Let child open the device and run continuous inferences before SIGKILL. */
-    sleep_ms(20u);
+    close(start_pipe[0]);
+    close(ready_pipe[1]);
+
+    litenpu_device_cfg_init_default(&dcfg);
+    dcfg.enable_irqs = enable_irqs;
+    rc = litenpu_open_uri(uri, &dcfg, &dev);
+    if (rc != LITENPU_OK || dev == NULL) {
+        close(start_pipe[1]);
+        close(ready_pipe[0]);
+        (void)kill(pid, SIGKILL);
+        (void)waitpid(pid, &status, 0);
+        fprintf(stderr, "[POST-KILL9] FAIL: parent litenpu_open_uri('%s') failed: %s\n",
+                uri, litenpu_strerror(rc));
+        return -1;
+    }
+
+    memset(&info_before, 0, sizeof(info_before));
+    rc = litenpu_get_device_info(dev, &info_before);
+    if (rc != LITENPU_OK) {
+        close(start_pipe[1]);
+        close(ready_pipe[0]);
+        (void)kill(pid, SIGKILL);
+        (void)waitpid(pid, &status, 0);
+        litenpu_close(dev);
+        fprintf(stderr, "[POST-KILL9] FAIL: litenpu_get_device_info(before) failed: %s\n",
+                litenpu_strerror(rc));
+        return -1;
+    }
+
+    /* Let child open device and allocate BOs only after info_before was captured, then wait for ready pipe. */
+    {
+        char go = 'G';
+        ssize_t nw;
+        do {
+            nw = write(start_pipe[1], &go, 1u);
+        } while (nw < 0 && errno == EINTR);
+        close(start_pipe[1]);
+        if (nw != 1) {
+            close(ready_pipe[0]);
+            (void)kill(pid, SIGKILL);
+            (void)waitpid(pid, &status, 0);
+            litenpu_close(dev);
+            fprintf(stderr, "[POST-KILL9] FAIL: start pipe write failed\n");
+            return -1;
+        }
+    }
+
+    do {
+        nread = read(ready_pipe[0], &tok, 1u);
+    } while (nread < 0 && errno == EINTR);
+    close(ready_pipe[0]);
+    if (nread != 1 || tok != 'R') {
+        (void)kill(pid, SIGKILL);
+        (void)waitpid(pid, &status, 0);
+        litenpu_close(dev);
+        fprintf(stderr, "[POST-KILL9] FAIL: child exited before ready sync\n");
+        return -1;
+    }
 
     if (load_post_model(dev, parent_ent, &pm) != 0 || alloc_io_set(dev, &pm, &io) != 0) {
         (void)kill(pid, SIGKILL);
         (void)waitpid(pid, &status, 0);
         unload_post_model(&pm);
+        litenpu_close(dev);
         fprintf(stderr, "[POST-KILL9] FAIL: parent failed to load/alloc '%s'\n", parent_ent->name);
         return -1;
     }
@@ -1019,6 +1168,7 @@ static int run_post_kill9(
 
     memset(&info_after, 0, sizeof(info_after));
     rc = litenpu_get_device_info(dev, &info_after);
+    *dev_out = dev;
     if (rc != LITENPU_OK) {
         fprintf(stderr, "[POST-KILL9] FAIL: litenpu_get_device_info(after) failed: %s\n",
                 litenpu_strerror(rc));
@@ -1049,11 +1199,12 @@ static int run_post_perf(
     post_loaded_model_t pm;
     post_io_set_t *io_sets = NULL;
     litenpu_batch_item_t *items = NULL;
+    litenpu_model_info_t minfo;
     litenpu_device_stats_t dstats_before;
     litenpu_device_stats_t dstats_after;
     litenpu_run_stats_t bstats;
     uint32_t b, it;
-    uint64_t t0, t1, wall_us;
+    uint64_t wall_us = 0ULL;
     uint64_t tot_logical_ops = 0ULL;
     uint64_t tot_padded_ops  = 0ULL;
     uint64_t tot_hw_cycles   = 0ULL;
@@ -1071,8 +1222,11 @@ static int run_post_perf(
     int rc;
 
     if (hz_env != NULL && hz_env[0] != '\0') {
-        double parsed = strtod(hz_env, NULL);
-        if (parsed > 0.0) {
+        char *end = NULL;
+        double parsed;
+        errno = 0;
+        parsed = strtod(hz_env, &end);
+        if (errno == 0 && end != hz_env && *end == '\0' && parsed > 0.0 && parsed < 1.0e13) {
             npu_hz = parsed;
         }
     }
@@ -1080,6 +1234,8 @@ static int run_post_perf(
     if (load_post_model(dev, ent, &pm) != 0) {
         return -1;
     }
+    memset(&minfo, 0, sizeof(minfo));
+    (void)litenpu_model_get_info(pm.model, &minfo);
 
     io_sets = (post_io_set_t *)calloc(batch, sizeof(*io_sets));
     items   = (litenpu_batch_item_t *)calloc(batch, sizeof(*items));
@@ -1128,8 +1284,8 @@ static int run_post_perf(
     memset(&dstats_before, 0, sizeof(dstats_before));
     (void)litenpu_get_device_stats(dev, &dstats_before);
 
-    t0 = now_monotonic_us();
     for (it = 0u; it < iters; ++it) {
+        uint64_t t_a, t_b;
         for (b = 0u; b < batch; ++b) {
             uint32_t j;
             for (j = 0u; j < pm.num_out; ++j) {
@@ -1137,11 +1293,13 @@ static int run_post_perf(
             }
         }
         memset(&bstats, 0, sizeof(bstats));
+        t_a = now_monotonic_us();
         rc = litenpu_session_run_batch(
             pm.sess, items, batch,
             LITENPU_BATCH_FLAG_SPREAD | LITENPU_BATCH_FLAG_GROUP_WAIT,
             &bstats
         );
+        t_b = now_monotonic_us();
         if (rc != LITENPU_OK) {
             fprintf(stderr, "[POST-PERF] iter %u batch failed: %s (%s)\n",
                     it, litenpu_strerror(rc), litenpu_session_last_error(pm.sess));
@@ -1151,6 +1309,7 @@ static int run_post_perf(
             unload_post_model(&pm);
             return -1;
         }
+        wall_us         += (t_b >= t_a) ? (t_b - t_a) : 0ULL;
         tot_logical_ops += bstats.logical_ops;
         tot_padded_ops  += bstats.padded_ops;
         tot_hw_cycles   += bstats.hw_cycles;
@@ -1165,8 +1324,9 @@ static int run_post_perf(
             }
         }
     }
-    t1 = now_monotonic_us();
-    wall_us = (t1 > t0) ? (t1 - t0) : 1ULL;
+    if (wall_us == 0ULL) {
+        wall_us = 1ULL;
+    }
 
     memset(&dstats_after, 0, sizeof(dstats_after));
     (void)litenpu_get_device_stats(dev, &dstats_after);
@@ -1185,7 +1345,9 @@ static int run_post_perf(
         ? ((double)tot_logical_ops / (busy_us * 1000.0))
         : 0.0;
     if (tot_hw_cycles > 0ULL && dinfo->simd_k > 0u && dinfo->lanes_n > 0u) {
-        double peak_macs = (double)tot_hw_cycles * (double)dinfo->simd_k * (double)dinfo->lanes_n;
+        double mac_mult = ((((ent->req_feat | minfo.required_features) & LITENPU_FEAT_LOWBIT) != 0u) &&
+                           ((dinfo->feature_mask_any & LITENPU_FEAT_LOWBIT) != 0u)) ? 2.0 : 1.0;
+        double peak_macs = (double)tot_hw_cycles * (double)dinfo->simd_k * (double)dinfo->lanes_n * mac_mult;
         mac_util = 100.0 * (((double)tot_logical_ops / 2.0) / peak_macs);
     } else {
         mac_util = 0.0;
@@ -1479,44 +1641,78 @@ int main(int argc, char **argv)
         primary_perf = primary_func;
     }
 
-    /* 2. [POST-MP] Optional multi-process concurrent 0-ULP stress */
-    if (mp_procs > 1u) {
-        if (primary_func == NULL) {
-            fprintf(stderr, "[POST-MP] FAIL: no compatible functional workload in manifest\n");
-            mp_ok = false;
-        } else {
-            uint32_t mp_iters = iters_set ? iters : 20u;
-            if (mp_iters == 0u) {
-                mp_iters = 20u;
-            }
-            if (run_post_multiprocess(resolved_uri, !no_irq, primary_func, mp_procs, mp_iters, quiet) != 0) {
+    {
+        bool is_uio = (strncmp(resolved_uri, "uio://", 6) == 0 ||
+                       strcmp(dinfo.name, "linux_uio") == 0);
+
+        /* Close parent device BEFORE any fork() so child/parent never share open fd across fork. */
+        if ((mp_procs > 1u || test_kill9) && !is_uio) {
+            litenpu_close(dev);
+            dev = NULL;
+        }
+
+        /* 2. [POST-MP] Optional multi-process concurrent 0-ULP stress */
+        if (mp_procs > 1u) {
+            if (is_uio) {
+                if (!quiet) {
+                    printf("[POST-MP] SKIP (uio:// has no kernel multi-process arbitration)\n");
+                    fflush(stdout);
+                }
+            } else if (primary_func == NULL) {
+                fprintf(stderr, "[POST-MP] FAIL: no compatible functional workload in manifest\n");
                 mp_ok = false;
+            } else {
+                uint32_t mp_iters = iters_set ? iters : 20u;
+                if (mp_iters == 0u) {
+                    mp_iters = 20u;
+                }
+                if (run_post_multiprocess(resolved_uri, !no_irq, primary_func, mp_procs, mp_iters, quiet) != 0) {
+                    mp_ok = false;
+                }
+            }
+        }
+
+        /* 3. [POST-KILL9] Optional SIGKILL cleanup & concurrent 0-ULP verification */
+        if (test_kill9) {
+            if (is_uio) {
+                if (!quiet) {
+                    printf("[POST-KILL9] SKIP (uio:// has no kernel multi-process arbitration)\n");
+                    fflush(stdout);
+                }
+            } else if (primary_func == NULL || primary_perf == NULL) {
+                fprintf(stderr, "[POST-KILL9] FAIL: no compatible workload in manifest\n");
+                kill9_ok = false;
+            } else if (run_post_kill9(resolved_uri, !no_irq, primary_perf, primary_func, &dev) != 0) {
+                kill9_ok = false;
+            }
+        }
+
+        /* 4. [POST-PERF] Batched sustained throughput & telemetry */
+        if (strcmp(perf_mode, "off") != 0 && iters > 0u) {
+            if (dev == NULL) {
+                rc = litenpu_open_uri(resolved_uri, &dcfg, &dev);
+                if (rc != LITENPU_OK || dev == NULL) {
+                    fprintf(stderr, "[POST-PERF] FAIL: reopen '%s' failed: %s\n",
+                            resolved_uri, litenpu_strerror(rc));
+                    perf_ok = false;
+                    dev = NULL;
+                }
+            }
+            if (dev != NULL) {
+                if (primary_perf == NULL) {
+                    fprintf(stderr, "[POST-PERF] FAIL: no compatible workload for POST-PERF\n");
+                    perf_ok = false;
+                } else if (run_post_perf(dev, &dinfo, primary_perf, iters, batch) != 0) {
+                    perf_ok = false;
+                }
             }
         }
     }
 
-    /* 3. [POST-KILL9] Optional SIGKILL cleanup & concurrent 0-ULP verification */
-    if (test_kill9) {
-        if (primary_func == NULL || primary_perf == NULL) {
-            fprintf(stderr, "[POST-KILL9] FAIL: no compatible workload in manifest\n");
-            kill9_ok = false;
-        } else if (run_post_kill9(dev, resolved_uri, !no_irq, primary_perf, primary_func) != 0) {
-            kill9_ok = false;
-        }
+    if (dev != NULL) {
+        litenpu_close(dev);
+        dev = NULL;
     }
-
-    /* 4. [POST-PERF] Batched sustained throughput & telemetry */
-    if (strcmp(perf_mode, "off") != 0 && iters > 0u) {
-        if (primary_perf == NULL) {
-            fprintf(stderr, "[POST-PERF] FAIL: no compatible workload for POST-PERF\n");
-            perf_ok = false;
-        } else if (run_post_perf(dev, &dinfo, primary_perf, iters, batch) != 0) {
-            perf_ok = false;
-        }
-    }
-
-    litenpu_close(dev);
-    dev = NULL;
 
     all_passed = (func_failed == 0u &&
                   func_passed > 0u &&

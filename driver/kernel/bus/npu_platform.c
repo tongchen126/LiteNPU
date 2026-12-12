@@ -23,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/version.h>
 
 #include "npu_drv.h"
 
@@ -83,8 +84,18 @@ static int npu_plat_bo_mmap(struct npu_dev *nd, struct npu_bo *bo,
 	unsigned long map_len = vma->vm_end - vma->vm_start;
 
 	if (!nd->has_reserved_pool) {
-		return dma_mmap_coherent(nd->dev, vma, bo->kvaddr,
-					 bo->dma_handle, map_len);
+		unsigned long saved_pgoff = vma->vm_pgoff;
+		int rc;
+
+		/*
+		 * `npu_bo_mmap()` encodes the BO handle in `vm_pgoff`; `dma_mmap_coherent()` treats
+		 * it as a page offset into the allocation and fails with -ENXIO for handle > 0.
+		 */
+		vma->vm_pgoff = 0;
+		rc = dma_mmap_coherent(nd->dev, vma, bo->kvaddr,
+				       bo->dma_handle, map_len);
+		vma->vm_pgoff = saved_pgoff;
+		return rc;
 	}
 
 	/*
@@ -99,7 +110,14 @@ static int npu_plat_bo_mmap(struct npu_dev *nd, struct npu_bo *bo,
 
 /* Cache Coherency Synchronization ---------------------------------------------------------------- */
 
-#ifdef __riscv
+/*
+ * The VexRiscv custom D-Cache flush opcode (`.word 0x0000500f`, MISC-MEM funct3=5) is reserved
+ * on every other RISC-V core and traps there. Only use it on non-coherent RISC-V kernels that
+ * do not provide the standard Zicbom/T-Head non-coherent DMA ops (`CONFIG_RISCV_DMA_NONCOHERENT`)
+ * and whose DT does not declare the device `dma-coherent`. (`NPU_USE_VEXRISCV_FLUSH` is defined
+ * in `npu_drv.h`.)
+ */
+#ifdef NPU_USE_VEXRISCV_FLUSH
 static void npu_vexriscv_dcache_flush_cpu(void *info)
 {
 	(void)info;
@@ -120,15 +138,16 @@ static int npu_plat_prep_for_device(struct npu_dev *nd, struct npu_bo *bo,
 				    u64 off, u64 len, u32 dir)
 {
 	(void)dir;
-#ifdef __riscv
-	(void)nd;
+#ifdef NPU_USE_VEXRISCV_FLUSH
 	(void)bo;
 	(void)off;
 	(void)len;
-	npu_riscv_dcache_flush();
+	if (!nd->dma_coherent)
+		npu_riscv_dcache_flush();
 	return 0;
 #else
-	if (!nd->dma_coherent && bo && len > 0ULL) {
+	/* `dma_alloc_coherent()` buffers never need (and must not get) streaming syncs. */
+	if (nd->has_reserved_pool && !nd->dma_coherent && bo && len > 0ULL) {
 		dma_addr_t daddr = (dma_addr_t)(bo->dev_addr + off);
 
 		dma_sync_single_for_device(nd->dev, daddr, (size_t)len, DMA_TO_DEVICE);
@@ -141,15 +160,15 @@ static int npu_plat_finish_for_cpu(struct npu_dev *nd, struct npu_bo *bo,
 				   u64 off, u64 len, u32 dir)
 {
 	(void)dir;
-#ifdef __riscv
-	(void)nd;
+#ifdef NPU_USE_VEXRISCV_FLUSH
 	(void)bo;
 	(void)off;
 	(void)len;
-	npu_riscv_dcache_flush();
+	if (!nd->dma_coherent)
+		npu_riscv_dcache_flush();
 	return 0;
 #else
-	if (!nd->dma_coherent && bo && len > 0ULL) {
+	if (nd->has_reserved_pool && !nd->dma_coherent && bo && len > 0ULL) {
 		dma_addr_t daddr = (dma_addr_t)(bo->dev_addr + off);
 
 		dma_sync_single_for_cpu(nd->dev, daddr, (size_t)len, DMA_FROM_DEVICE);
@@ -253,11 +272,14 @@ static int npu_plat_probe(struct platform_device *pdev)
 	u32 i;
 	int rc;
 
-	nd = devm_kzalloc(dev, sizeof(*nd), GFP_KERNEL);
+	/*
+	 * Not devm: open files / VMAs may outlive `remove()`; the object is refcounted and freed
+	 * on the last `npu_dev_put()` (see `npu_core_unregister()`).
+	 */
+	nd = npu_dev_alloc(dev);
 	if (!nd)
 		return -ENOMEM;
 
-	nd->dev       = dev;
 	nd->transport = &npu_plat_transport_ops;
 	spin_lock_init(&nd->irq_lock);
 	init_waitqueue_head(&nd->irq_wq);
@@ -275,8 +297,10 @@ static int npu_plat_probe(struct platform_device *pdev)
 			break;
 
 		base = devm_ioremap_resource(dev, res);
-		if (IS_ERR(base))
-			return PTR_ERR(base);
+		if (IS_ERR(base)) {
+			rc = PTR_ERR(base);
+			goto err_irqs;
+		}
 
 		nd->cores[i].csr_base = base;
 		nd->cores[i].nd       = nd;
@@ -292,7 +316,8 @@ static int npu_plat_probe(struct platform_device *pdev)
 
 	if (nd->num_cores == 0u) {
 		dev_err(dev, "no CSR register banks found in device tree\n");
-		return -ENODEV;
+		rc = -ENODEV;
+		goto err_irqs;
 	}
 
 	rmem_np = of_parse_phandle(dev->of_node, "memory-region", 0);
@@ -301,7 +326,8 @@ static int npu_plat_probe(struct platform_device *pdev)
 		of_node_put(rmem_np);
 		if (!rmem) {
 			dev_err(dev, "of_reserved_mem_lookup failed\n");
-			return -ENODEV;
+			rc = -ENODEV;
+			goto err_irqs;
 		}
 		nd->has_reserved_pool = true;
 		nd->pool_phys_base    = (u64)rmem->base;
@@ -310,11 +336,13 @@ static int npu_plat_probe(struct platform_device *pdev)
 		if (!nd->pool_vaddr) {
 			dev_err(dev, "memremap(%pa, %pa) failed\n",
 				&rmem->base, &rmem->size);
-			return -ENOMEM;
+			rc = -ENOMEM;
+			goto err_irqs;
 		}
 	} else if (!of_device_is_compatible(dev->of_node, "litex,npu-axi")) {
 		dev_err(dev, "missing memory-region property\n");
-		return -ENODEV;
+		rc = -ENODEV;
+		goto err_irqs;
 	}
 
 	nd->dma_phys_offset = npu_parse_dma_phys_offset(dev);
@@ -363,17 +391,29 @@ err_irqs:
 		memunmap(nd->pool_vaddr);
 		nd->pool_vaddr = NULL;
 	}
+	platform_set_drvdata(pdev, NULL);
+	npu_dev_put(nd);
 	return rc;
 }
 
+/* `platform_driver::remove` returns `void` from v6.11 on. */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+static void npu_plat_remove(struct platform_device *pdev)
+#else
 static int npu_plat_remove(struct platform_device *pdev)
+#endif
 {
 	struct npu_dev *nd = platform_get_drvdata(pdev);
 	u32 i;
 
 	if (!nd)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
+		return;
+#else
 		return 0;
+#endif
 
+	/* Fail new/in-flight user entry points with -ENODEV before the HW goes away. */
 	npu_core_unregister(nd);
 
 	for (i = 0u; i < nd->num_cores; ++i) {
@@ -386,7 +426,12 @@ static int npu_plat_remove(struct platform_device *pdev)
 		memunmap(nd->pool_vaddr);
 		nd->pool_vaddr = NULL;
 	}
+	platform_set_drvdata(pdev, NULL);
+	/* Drop the platform reference; open files keep `nd` alive until their last close. */
+	npu_dev_put(nd);
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 0)
 	return 0;
+#endif
 }
 
 static const struct of_device_id npu_of_match[] = {

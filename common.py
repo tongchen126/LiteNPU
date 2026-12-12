@@ -25,6 +25,9 @@ import numpy as np
 
 _ENV_ASSIGN_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
 _ENV_DEFAULT_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*):-(.*)\}$")
+_ENV_ALT_RE = re.compile(
+    r"\$\{([A-Za-z_][A-Za-z0-9_]*):\+((?:[^{}]|\$\{[A-Za-z_][A-Za-z0-9_]*\})*)\}"
+)
 _ENV_REF_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -56,13 +59,32 @@ def load_local_env(env_path: Path | str | None = None) -> dict[str, str]:
             existing = os.environ.get(ref_key)
             val = existing if existing else default_val
         else:
-            val = rhs
+            val = _ENV_ALT_RE.sub(
+                lambda m: m.group(2) if os.environ.get(m.group(1), resolved.get(m.group(1), "")) else "",
+                rhs,
+            )
 
         val = _ENV_REF_RE.sub(
             lambda m: os.environ.get(m.group(1), resolved.get(m.group(1), "")),
             val,
         )
-        resolved[key] = os.environ.setdefault(key, val)
+        if key == "PATH":
+            cur_parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+            merged: list[str] = []
+            seen: set[str] = set()
+            for p in cur_parts:
+                if p not in seen:
+                    merged.append(p)
+                    seen.add(p)
+            for p in val.split(os.pathsep):
+                if p and p not in seen:
+                    merged.append(p)
+                    seen.add(p)
+            merged_val = os.pathsep.join(merged)
+            os.environ["PATH"] = merged_val
+            resolved[key] = merged_val
+        else:
+            resolved[key] = os.environ.setdefault(key, val)
 
     return resolved
 
@@ -135,7 +157,13 @@ def get_build_dir(*parts: str | os.PathLike[str]) -> Path:
 # ABI Constants ------------------------------------------------------------------------------------
 
 LITENPU_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".
-LITENPU_ABI_VERSION     = 3           # v4 ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
+# Two independent ABI versions (never conflate them):
+#   HW ABI  (`CAPS0[31:24]`, fixed by RTL)  : tile engine / CSR / HWTileDesc layout.
+#   PKG ABI (`PackageHeader.abi_version`)   : binary model package layout (v4: `reserved_u8` = num_io_bindings,
+#                                             `flags[15:8]` = simd_k, unified trailer rule).
+LITENPU_HW_ABI_VERSION  = 3           # HW ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
+LITENPU_ABI_VERSION     = LITENPU_HW_ABI_VERSION  # Legacy alias: CSR / hw-caps checks ONLY (== HW ABI).
+LITENPU_PKG_ABI_VERSION = 4           # Model package ABI (`PackageHeader.abi_version`).
 LITENPU_ALIGN_BYTES     = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
 PHYS_ADDR_BITS          = 48          # Default physical DMA byte address width (`256 TiB`).
 LITENPU_PHYS_ADDR_BITS  = PHYS_ADDR_BITS
@@ -157,9 +185,10 @@ LITENPU_SERIAL_NAK      = 0x15
 class DType(IntEnum):
     """Explicit element data types shared across compiler IR, binary ABI, C runtime, and HW_CAPS.
 
-    Tier-1 hardware implements INT8 inputs/weights with INT32 bias/accumulation. Additional types
-    are reserved in the ABI from day one so extending to UINT8, INT4 (W4A8), INT16, or FP16/BF16
-    does not break binary compatibility or schedule format.
+    Implemented today: INT8 / UINT8 activations (HW + CPU), INT32 (accumulator / argmax / multi-IO
+    tensors, CPU only), INT4 / UINT4 (packed W4A8 weights, `LOWBIT`). INT16 / FP16 / BF16 / FP32 are
+    reserved codes (not executed by the Tile Engine or the C runtime) so adding them later does not
+    break the binary ABI or schedule format.
     """
     INT8   = 0x01
     UINT8  = 0x02
@@ -203,7 +232,7 @@ class QuantScheme(IntEnum):
     PER_TENSOR_AFFINE = 1  # Single scale + zero-point for the whole tensor.
     PER_TENSOR_SYM    = 2  # Single scale, zero_point == 0.
     PER_CHANNEL_SYM   = 3  # Per-output-channel scale[n], zero_point == 0 (standard ONNX QDQ weights).
-    GROUP_SYM         = 4  # Group-wise scale (reserved for INT4 / W4A8).
+    GROUP_SYM         = 4  # Group-wise symmetric scale along K (INT4 / UINT4 W4A8, `LayerFlags.GROUP_QUANT`).
 
 
 class OpType(IntEnum):
@@ -686,6 +715,7 @@ class JobFlags(IntFlag):
     NONE        = 0
     AUTO_FREE   = 1 << 0
     NO_CMD_RING = 1 << 1  # Force single-tile CSR dispatch (disables hardware CommandRing for A/B profiling).
+    MULTI_IO    = 1 << 2  # Job uses multi-input / multi-output pointer tables (`PackageIOBinding` trailer).
 
 
 class SchedDebugLevel(IntEnum):
@@ -1053,6 +1083,16 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
         if ("mem_is_device_local" in m_cfg and m_cfg["mem_is_device_local"] is not None) else
         _get_int("mem_is_device_local", "litenpu_mem_is_device_local", int(d_cfg.mem_is_device_local))
     )
+    w4_dsp_lanes_val = (
+        m_cfg["w4_dsp_lanes"]
+        if ("w4_dsp_lanes" in m_cfg and m_cfg["w4_dsp_lanes"] is not None) else
+        d_cfg.w4_dsp_lanes
+    )
+    small_ram_style_val = (
+        str(m_cfg["small_ram_style"])
+        if ("small_ram_style" in m_cfg and m_cfg["small_ram_style"] is not None) else
+        d_cfg.small_ram_style
+    )
 
     cfg = HardwareConfig(
         abi_version         = _get_int("abi_version",      "litenpu_hw_abi_version",   d_cfg.abi_version),
@@ -1074,6 +1114,8 @@ def load_hw_config_from_dir(soc_or_hw_or_bundle_dir: Path | str) -> HardwareConf
         dma_phys_offset     = dma_phys_offset_val,
         cmdq_fifo_depth        = _get_int("cmdq_fifo_depth",        "litenpu_cmdq_depth",             d_cfg.cmdq_fifo_depth),
         max_ring_order         = _get_int("max_ring_order",         "litenpu_max_ring_order",         d_cfg.max_ring_order),
+        w4_dsp_lanes           = w4_dsp_lanes_val,
+        small_ram_style        = small_ram_style_val,
         norm_max_row_bytes     = _get_int("norm_max_row_bytes",     "litenpu_norm_max_row_bytes",     d_cfg.norm_max_row_bytes),
         resize_max_pixel_bytes = _get_int("resize_max_pixel_bytes", "litenpu_resize_max_pixel_bytes", d_cfg.resize_max_pixel_bytes),
     )
@@ -1173,14 +1215,40 @@ def requantize_int32(
 
 # Binary Model Package ABI (64-byte Header + 64-byte Layer Descriptors) ----------------------------
 
+# `PackageHeader.flags` bit layout.
+PKG_FLAGS_FEATURES_MASK   = 0xFF    # [7:0]   required HWFeature mask
+PKG_FLAGS_SIMD_K_SHIFT    = 8       # [15:8]  simd_k (0 = wildcard, 1..127)
+PKG_FLAGS_ONCHIP_KB_SHIFT = 16      # [31:16] required_onchip_kb
+PKG_MAX_IO_BINDINGS       = 127
+
+
+def pack_package_flags(required_features: int = 0, simd_k: int = 0, required_onchip_kb: int = 0) -> int:
+    """Build `PackageHeader.flags` = `[7:0]` features | `[15:8]` simd_k | `[31:16]` onchip KiB."""
+    feats = int(required_features)
+    if feats < 0 or feats > PKG_FLAGS_FEATURES_MASK:
+        raise ValueError(f"required_features 0x{feats:x} does not fit in flags[7:0].")
+    sk = int(simd_k)
+    if sk < 0 or sk > 127:
+        raise ValueError(f"simd_k {sk} must be in 0..127 (0 = unspecified).")
+    kb = int(required_onchip_kb)
+    if kb < 0 or kb > 0xFFFF:
+        raise ValueError(f"required_onchip_kb {kb} must fit in 16 bits.")
+    return feats | (sk << PKG_FLAGS_SIMD_K_SHIFT) | (kb << PKG_FLAGS_ONCHIP_KB_SHIFT)
+
 @dataclass
 class PackageHeader:
-    """64-byte little-endian header at offset 0 of `litenpu_pkg.bin`."""
-    STRUCT_FMT = "<IIIIIIIIIbbbbBBBBIIIII"
+    """64-byte little-endian header at offset 0 of `litenpu_pkg.bin` (package ABI v4).
+
+    `flags` layout: `[7:0]` = required `HWFeature` mask, `[15:8]` = `simd_k` the weights were packed for
+    (`0` = unspecified / wildcard, `1..127`), `[31:16]` = `required_onchip_kb`.
+    `reserved_u8` (byte offset 39) = `num_io_bindings` (`0` = legacy 1-in/1-out, no trailer; `<= 127`).
+    Canonical layout: see `package_trailer_offset()` / `package_expected_bytes()`.
+    """
+    STRUCT_FMT = "<IIIIIIIIIbbbBBBBBIIIII"
     SIZE_BYTES = 64
 
     magic:            int = LITENPU_PKG_MAGIC
-    abi_version:      int = LITENPU_ABI_VERSION
+    abi_version:      int = LITENPU_PKG_ABI_VERSION
     flags:            int = 0
     num_layers:       int = 0
     arena_bytes:      int = 0  # Required DDR activation + im2col scratch arena size in bytes.
@@ -1191,7 +1259,7 @@ class PackageHeader:
     tile_m:           int = 16
     tile_n:           int = 16
     tile_k:           int = 16
-    reserved_u8:      int = 0
+    reserved_u8:      int = 0  # num_io_bindings (`PackageIOBinding` trailer records), uint8, <= 127.
     input_dtype:      int = int(DType.INT8)
     output_dtype:     int = int(DType.INT8)
     input_zp:         int = 0  # Encoded as 1 byte (int8 for INT8, uint8 mod 256 for UINT8).
@@ -1208,7 +1276,16 @@ class PackageHeader:
 
     @property
     def required_features(self) -> HWFeature:
-        return HWFeature.parse(self.flags & 0xFFFF)
+        return HWFeature.parse(int(self.flags) & PKG_FLAGS_FEATURES_MASK)
+
+    @property
+    def simd_k(self) -> int:
+        """`simd_k` the weight blob was packed for (`flags[15:8]`); `0` = unspecified / wildcard."""
+        return (int(self.flags) >> PKG_FLAGS_SIMD_K_SHIFT) & 0xFF
+
+    @property
+    def num_io_bindings(self) -> int:
+        return int(self.reserved_u8) & 0xFF
 
     @property
     def required_onchip_kb(self) -> int:
@@ -1234,7 +1311,7 @@ class PackageHeader:
             self.tile_m,
             self.tile_n,
             self.tile_k,
-            self.reserved_u8,
+            int(self.reserved_u8) & 0xFF,
             self.input_dtype & 0xFF,
             self.output_dtype & 0xFF,
             self.input_zp & 0xFF,
@@ -1261,9 +1338,10 @@ class PackageHeader:
         hdr = cls(*fields)
         if hdr.magic != LITENPU_PKG_MAGIC:
             raise ValueError(f"Invalid LiteNPU package magic: 0x{hdr.magic:08x}.")
-        if hdr.abi_version != LITENPU_ABI_VERSION:
+        if hdr.abi_version != LITENPU_PKG_ABI_VERSION:
             raise ValueError(
-                f"Unsupported LiteNPU ABI version {hdr.abi_version} (expected {LITENPU_ABI_VERSION})."
+                f"Unsupported LiteNPU package ABI version {hdr.abi_version} "
+                f"(expected {LITENPU_PKG_ABI_VERSION})."
             )
         return hdr
 
@@ -1290,7 +1368,7 @@ class LayerDesc:
     in_dtype:         int = int(DType.INT8)
     w_dtype:          int = int(DType.INT8)
 
-    out_dtype:        int = int(DType.INT8)     # uint16 (low byte DType, high byte QuantScheme).
+    out_dtype:        int = int(DType.INT8)     # uint16: [7:0]=DType, [10:8]=QuantScheme, [13]=in_onchip, [14]=in2_onchip, [15]=out_onchip.
     flags:            int = int(LayerFlags.HW_ACCELERATED)
     in_h:             int = 1
     in_w:             int = 1
@@ -1314,10 +1392,10 @@ class LayerDesc:
     clamp_max:        int = 127
     in_zp:            int = 0
     out_zp:           int = 0
-    reserved0:        int = 0                   # dilation_packed / pool_needs_requant / pre_lut_dtype
+    reserved0:        int = 0                   # dilation_packed / pool_needs_requant / pre_lut_dtype; REDUCE_OP: reduce_mode (`REDUCE_MODE_*`); WHERE_SELECT: bit0 = x/y are epilogue constants (reserved5 bits 0/1 = 256B LUT each), bit2 = INT32 cond; GATHER/SOFTMAX/TRANSPOSE: sub-mode bits
     reserved1:        int = 0                   # param_u8 (spatial: [7:4]=MSB bit 4 of kh,kw,sh,sw; resize/prelu/lut: param_u8, pre_lut_zp, etc.)
     reserved2:        int = 0                   # in2_zp / pad_val_byte
-    reserved3:        int = 0                   # aux_u16 low byte (group, concat/slice c_offset)
+    reserved3:        int = 0                   # aux_u16 low byte (group, concat/slice c_offset; GROUPNORM: num_groups; WHERE_SELECT: broadcast mask cond[1:0]/x[3:2]/y[5:4])
     reserved4:        int = 0                   # aux_u16 high byte
     reserved5:        int = 0                   # sub_flags (SUBFLAG_IN2_UINT8, SUBFLAG_STRIDED_IN2)
 
@@ -1500,9 +1578,9 @@ IO_DIR_STATE_INOUT = 2
 class PackageIOBinding:
     """64-byte little-endian I/O tensor binding descriptor stored in the optional package trailer.
 
-    `PackageHeader.reserved_u8` stores `num_io_bindings` (`0` for standard 1-in/1-out packages so
-    legacy packages remain byte-identical; `> 0` places `num_io_bindings` 64-byte records at
-    `align_up(hdr.epilogue_offset + hdr.epilogue_bytes, LITENPU_ALIGN_BYTES)` inside CRC32).
+    `PackageHeader.reserved_u8` stores `num_io_bindings` (`0` for standard 1-in/1-out packages; `1..127` places
+    that many 64-byte records at `trailer_off = align_up(max(64 + num_layers*64, weights_offset + weights_bytes,
+    epilogue_offset + epilogue_bytes), 64)` (see `package_trailer_layout`), inside the CRC32 range.
     """
     STRUCT_FMT = "<BBBBIIIfIIII24s4x"
     SIZE_BYTES = 64
@@ -1560,13 +1638,47 @@ def pack_package_io_bindings(bindings: list[PackageIOBinding] | tuple[PackageIOB
     return b"".join(b.pack() for b in bindings)
 
 
+def package_trailer_layout(hdr: PackageHeader) -> tuple[int, int, int]:
+    """Canonical package layout rule shared by common / packer / emulator / C runtime / C driver.
+
+    Returns `(trailer_off, io_cnt, expected_bytes)` where
+        base_end    = max(64 + num_layers*64, weights_offset + weights_bytes, epilogue_offset + epilogue_bytes)
+        trailer_off = align_up(base_end, 64)
+        io_cnt      = hdr.reserved_u8 & 0xFF  (must be <= 127)
+        expected    = trailer_off + io_cnt * 64      (payload CRC32 covers `[64, expected)`)
+    Raises `ValueError` for >127 bindings, 32-bit overflow, or blobs overlapping the layer table.
+    """
+    layers_end = PackageHeader.SIZE_BYTES + int(hdr.num_layers) * LayerDesc.SIZE_BYTES
+    w_off, w_bytes = int(hdr.weights_offset), int(hdr.weights_bytes)
+    e_off, e_bytes = int(hdr.epilogue_offset), int(hdr.epilogue_bytes)
+    if (w_bytes != 0 and w_off < layers_end) or (e_bytes != 0 and e_off < layers_end):
+        raise ValueError("Package weights/epilogue blob overlaps the layer descriptor table.")
+    base_end = max(layers_end, w_off + w_bytes, e_off + e_bytes)
+    trailer_off = align_up(base_end, LITENPU_ALIGN_BYTES)
+    io_cnt = int(hdr.reserved_u8) & 0xFF
+    if io_cnt > PKG_MAX_IO_BINDINGS:
+        raise ValueError(f"Package declares {io_cnt} I/O bindings (max {PKG_MAX_IO_BINDINGS}).")
+    expected = trailer_off + io_cnt * PackageIOBinding.SIZE_BYTES
+    if expected > 0xFFFFFFFF:
+        raise ValueError("Package size exceeds 32-bit limit.")
+    return trailer_off, io_cnt, expected
+
+
+def package_trailer_offset(hdr: PackageHeader) -> int:
+    """Byte offset of the `PackageIOBinding` trailer (canonical rule, see `package_trailer_layout`)."""
+    return package_trailer_layout(hdr)[0]
+
+
+def package_expected_bytes(hdr: PackageHeader) -> int:
+    """Total package bytes (header + payload + trailer) covered by `[64, n)` CRC32."""
+    return package_trailer_layout(hdr)[2]
+
+
 def unpack_package_io_bindings(pkg_bytes: bytes, hdr: PackageHeader) -> list[PackageIOBinding]:
     """Decode `hdr.reserved_u8` 64-byte `PackageIOBinding` records from a package buffer."""
-    count = int(hdr.reserved_u8) & 0xFF
+    trailer_off, count, need_bytes = package_trailer_layout(hdr)
     if count == 0:
         return []
-    trailer_off = align_up(int(hdr.epilogue_offset) + int(hdr.epilogue_bytes), LITENPU_ALIGN_BYTES)
-    need_bytes = trailer_off + (count * PackageIOBinding.SIZE_BYTES)
     if len(pkg_bytes) < need_bytes:
         raise ValueError(
             f"Package buffer too short for {count} PackageIOBinding records ({len(pkg_bytes)} < {need_bytes})."

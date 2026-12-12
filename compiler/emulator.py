@@ -15,6 +15,7 @@ from litenpu.common import (
     GATHER_R0_WEIGHT_TABLE,
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
     LOWBIT_GROUP_SIZES,
     PAD_MODE_EDGE,
@@ -65,14 +66,6 @@ from litenpu.compiler.onnx_frontend.utils import (
 from litenpu.compiler.packer import parse_package
 
 # Low-Level Kernel Unpack & NHWC Lowering Helpers --------------------------------------------------
-
-def _unpack_kernel(kernel_packed: int) -> tuple[int, int, int, int]:
-    kh = (kernel_packed >> 12) & 0xF
-    kw = (kernel_packed >> 8) & 0xF
-    sh = (kernel_packed >> 4) & 0xF
-    sw = kernel_packed & 0xF
-    return kh, kw, sh, sw
-
 
 def _unpack_pads(pads_packed: int) -> tuple[int, int, int, int]:
     pad_t = (pads_packed >> 24) & 0xFF
@@ -174,16 +167,31 @@ def _read_rows_2d(
     row_stride: int,
     np_dt: np.dtype,
 ) -> np.ndarray:
+    dt = np.dtype(np_dt)
     if num_rows == 0 or logical_cols == 0:
-        return np.empty((num_rows, logical_cols), dtype=np_dt)
+        return np.empty((num_rows, logical_cols), dtype=dt)
     buf, base_off = _resolve_mem(arena, offset)
-    span = (num_rows - 1) * row_stride + logical_cols
-    raw = np.frombuffer(buf, dtype=np_dt, count=span, offset=base_off)
+    elem_b = int(dt.itemsize)
+    row_bytes = int(logical_cols) * elem_b
+    stride_bytes = int(row_stride) * elem_b
     if row_stride == logical_cols:
-        return raw.reshape(num_rows, logical_cols).copy()
-    out = np.empty((num_rows, logical_cols), dtype=np_dt)
+        end_off = base_off + num_rows * row_bytes
+        if end_off > len(buf):
+            raise ValueError(
+                f"Arena read out of bounds: off=0x{base_off:x}, len={num_rows * row_bytes}, cap={len(buf)}."
+            )
+        return np.frombuffer(buf, dtype=dt, count=num_rows * logical_cols, offset=base_off).reshape(
+            num_rows, logical_cols
+        ).copy()
+    span_bytes = (num_rows - 1) * stride_bytes + row_bytes
+    if base_off + span_bytes > len(buf):
+        raise ValueError(
+            f"Arena read out of bounds: off=0x{base_off:x}, len={span_bytes}, cap={len(buf)}."
+        )
+    out = np.empty((num_rows, logical_cols), dtype=dt)
     for r in range(num_rows):
-        out[r] = raw[r * row_stride:r * row_stride + logical_cols]
+        roff = base_off + r * stride_bytes
+        out[r] = np.frombuffer(buf, dtype=dt, count=logical_cols, offset=roff)
     return out
 
 
@@ -194,14 +202,66 @@ def _write_rows_2d(
     row_stride: int,
 ) -> None:
     num_rows, cols = mat_2d.shape
-    raw_bytes = mat_2d.view(np.uint8)
+    if num_rows == 0 or cols == 0:
+        return
+    elem_b = int(mat_2d.dtype.itemsize)
+    row_bytes = int(cols) * elem_b
+    stride_bytes = int(row_stride) * elem_b
+    raw_bytes = np.ascontiguousarray(mat_2d).view(np.uint8).reshape(num_rows, row_bytes)
     buf, base_off = _resolve_mem(arena, offset)
     if row_stride == cols:
-        buf[base_off:base_off + num_rows * cols] = raw_bytes.tobytes()
+        end_off = base_off + num_rows * row_bytes
+        if end_off > len(buf):
+            raise ValueError(
+                f"Arena write out of bounds: off=0x{base_off:x}, len={num_rows * row_bytes}, cap={len(buf)}."
+            )
+        buf[base_off:end_off] = raw_bytes.tobytes()
         return
+    span_bytes = (num_rows - 1) * stride_bytes + row_bytes
+    if base_off + span_bytes > len(buf):
+        raise ValueError(
+            f"Arena write out of bounds: off=0x{base_off:x}, len={span_bytes}, cap={len(buf)}."
+        )
     for r in range(num_rows):
-        roff = base_off + r * row_stride
-        buf[roff:roff + cols] = raw_bytes[r].tobytes()
+        roff = base_off + r * stride_bytes
+        buf[roff:roff + row_bytes] = raw_bytes[r].tobytes()
+
+
+def _nhwc_shape_from_io_binding(ob: PackageIOBinding, elem_bytes: int) -> tuple[int, ...] | None:
+    """Derive canonical NHWC `(H, W, C)` shape from a `PackageIOBinding` when producer metadata is absent/aliased."""
+    if elem_bytes <= 0 or int(ob.byte_size) <= 0 or (int(ob.byte_size) % elem_bytes) != 0:
+        return None
+    n_elem = int(ob.byte_size) // elem_bytes
+    rs_b   = int(ob.row_stride_bytes)
+    c      = (rs_b // elem_bytes) if (rs_b >= elem_bytes and (rs_b % elem_bytes) == 0) else 0
+    ndim   = max(0, min(4, int(ob.ndim)))
+    shp    = (int(ob.shape0), int(ob.shape1), int(ob.shape2), int(ob.shape3))[:ndim]
+    if c > 0 and (n_elem % c) == 0:
+        m_rows = n_elem // c
+        if len(shp) == 4:
+            if shp[0] == 1 and shp[1] == c and (shp[2] * shp[3]) == m_rows and shp[3] != c:
+                return (shp[2], shp[3], c)
+            if shp[3] == c and (shp[0] * shp[1] * shp[2]) == m_rows:
+                return (shp[0] * shp[1], shp[2], c)
+            if shp[0] == 1 and shp[1] == c and (shp[2] * shp[3]) == m_rows:
+                return (shp[2], shp[3], c)
+            return (1, m_rows, c)
+        if len(shp) == 3:
+            if shp[0] == 1 and shp[1] == c and shp[2] == m_rows and shp[2] != c:
+                return (1, shp[2], c)
+            if shp[2] == c and (shp[0] * shp[1]) == m_rows:
+                return (shp[0], shp[1], c)
+            if shp[0] == 1 and shp[1] == c and shp[2] == m_rows:
+                return (1, shp[2], c)
+            return (1, m_rows, c)
+        if len(shp) == 2:
+            if shp[1] == c and shp[0] == m_rows and shp[0] > 1:
+                return (shp[0], 1, c)
+            return (1, m_rows, c)
+        return (1, m_rows, c)
+    if ndim > 0 and int(np.prod(shp)) == n_elem:
+        return shp
+    return None
 
 
 def _read_gemm_act_tile(
@@ -547,19 +607,18 @@ class GoldenTileEmulator:
         self.tile_m = int(self.header.tile_m)
         self.tile_n = int(self.header.tile_n)
         self.tile_k = int(self.header.tile_k)
-        cnt_u8 = int(self.header.reserved_u8) & 0xFF
-        trailer_off = align_up(
-            int(self.header.epilogue_offset) + int(self.header.epilogue_bytes),
-            LITENPU_ALIGN_BYTES,
-        )
-        if cnt_u8 > 0 and len(self.pkg_bytes) >= trailer_off + cnt_u8 * PackageIOBinding.SIZE_BYTES:
-            self.io_bindings = unpack_package_io_bindings(self.pkg_bytes, self.header)
-            default_sk = min(8, self.tile_k) if self.tile_k < 8 else 8
-            self.simd_k = hw_config.simd_k if hw_config is not None else default_sk
+        # Canonical trailer rule (common.package_trailer_layout); `parse_package` already validated the length.
+        self.io_bindings = unpack_package_io_bindings(self.pkg_bytes, self.header)
+        # `simd_k` comes from the package header (`flags[15:8]`); 0 = unspecified -> target config, else 8.
+        hdr_sk = int(self.header.simd_k)
+        if hw_config is not None:
+            if hdr_sk != 0 and hdr_sk != int(hw_config.simd_k):
+                raise ValueError(
+                    f"Package was packed for simd_k={hdr_sk}, but target hw_config.simd_k={hw_config.simd_k}."
+                )
+            self.simd_k = int(hw_config.simd_k)
         else:
-            self.io_bindings = []
-            default_sk = min(8, self.tile_k) if self.tile_k < 8 else 8
-            self.simd_k = hw_config.simd_k if hw_config is not None else (cnt_u8 if cnt_u8 > 0 else default_sk)
+            self.simd_k = hdr_sk if hdr_sk != 0 else 8
         self.hw_config = hw_config
         self.max_k_chunk = max(0, int(max_k_chunk))
         self.last_hw_cycles: int = 0
@@ -567,11 +626,11 @@ class GoldenTileEmulator:
         self.last_onchip_arena: bytearray = bytearray()
 
         if hw_config is not None:
-            req = int(self.header.flags) & 0xFFFF
+            req = int(self.header.flags) & 0xFF
             if (req & ~hw_config.feature_mask) != 0:
                 raise ValueError(
                     f"Package requires HWFeature {HWFeature.format_expr(req)!r} "
-                    f"(0x{req:04x}), missing in target {hw_config.features_expr!r} "
+                    f"(0x{req:02x}), missing in target {hw_config.features_expr!r} "
                     f"(0x{hw_config.feature_mask:04x})."
                 )
             if self.header.required_onchip_bytes > hw_config.onchip_arena_bytes:
@@ -687,9 +746,15 @@ class GoldenTileEmulator:
             count=self.header.output_bytes // out_np_dt.itemsize,
             offset=self.header.output_offset,
         ).copy()
-        last = self.layers[-1]
-        if (last.out_h * last.out_w * last.out_c * out_np_dt.itemsize) == self.header.output_bytes:
-            out_shaped = out_buf.reshape(last.out_h, last.out_w, last.out_c)
+        prod_layer = next(
+            (
+                ly for ly in reversed(self.layers)
+                if not ly.out_onchip and ly.op_type != int(OpType.NOP) and int(ly.out_arena_off) == int(self.header.output_offset)
+            ),
+            self.layers[-1] if self.layers else None,
+        )
+        if prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * out_np_dt.itemsize) == self.header.output_bytes:
+            out_shaped = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
         else:
             out_shaped = out_buf
 
@@ -719,8 +784,8 @@ class GoldenTileEmulator:
                 return {"output": out_arr}, ddr_buf
             return {"output": res}
 
-        in_bindings  = [b for b in self.io_bindings if b.direction == IO_DIR_INPUT]
-        out_bindings = [b for b in self.io_bindings if b.direction == IO_DIR_OUTPUT]
+        in_bindings  = [b for b in self.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+        out_bindings = [b for b in self.io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
         if isinstance(inputs, dict):
             in_map = inputs
         else:
@@ -735,9 +800,13 @@ class GoldenTileEmulator:
         )
         dual_arena = _DualArena(self.header.arena_bytes, eff_onchip_bytes)
         for b in in_bindings:
-            if b.name not in in_map:
+            if b.name in in_map:
+                arr_in = in_map[b.name]
+            elif len(in_bindings) == 1 and len(in_map) == 1:
+                arr_in = next(iter(in_map.values()))
+            else:
                 raise KeyError(f"Missing required input '{b.name}' for package.")
-            in_raw = np.ascontiguousarray(in_map[b.name]).view(np.uint8).reshape(-1)
+            in_raw = np.ascontiguousarray(arr_in).view(np.uint8).reshape(-1)
             if in_raw.nbytes != b.byte_size:
                 raise ValueError(
                     f"Input '{b.name}' byte length mismatch: expected {b.byte_size}, got {in_raw.nbytes}."
@@ -758,23 +827,50 @@ class GoldenTileEmulator:
             self.max_k_chunk = prev_k_chunk
 
         self.last_onchip_arena = dual_arena.onchip
-        outputs: dict[str, np.ndarray] = {}
+        alias_counts: dict[int, int] = {}
         for ob in out_bindings:
+            off = int(ob.arena_offset)
+            alias_counts[off] = alias_counts.get(off, 0) + 1
+
+        outputs: dict[str, np.ndarray] = {}
+        for idx, ob in enumerate(out_bindings):
             out_np_dt = _np_dt(ob.dtype)
+            elem_b    = int(out_np_dt.itemsize)
             out_buf = np.frombuffer(
                 dual_arena.ddr,
                 dtype=out_np_dt,
-                count=ob.byte_size // out_np_dt.itemsize,
+                count=ob.byte_size // elem_b,
                 offset=ob.arena_offset,
             ).copy()
+            c_hint = (int(ob.row_stride_bytes) // elem_b) if (
+                int(ob.row_stride_bytes) >= elem_b and (int(ob.row_stride_bytes) % elem_b) == 0
+            ) else 0
             prod_layer = next(
-                (ly for ly in reversed(self.layers) if int(ly.out_arena_off) == int(ob.arena_offset)),
+                (
+                    ly for ly in reversed(self.layers)
+                    if (not ly.out_onchip) and
+                    ly.op_type != int(OpType.NOP) and
+                    int(ly.out_arena_off) == int(ob.arena_offset) and
+                    (c_hint == 0 or int(ly.out_c) == c_hint)
+                ),
                 None,
             )
-            if prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * out_np_dt.itemsize) == ob.byte_size:
-                outputs[ob.name] = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+            if (
+                alias_counts.get(int(ob.arena_offset), 0) <= 1 and
+                prod_layer is not None and
+                (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * elem_b) == ob.byte_size
+            ):
+                out_arr = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
             else:
-                outputs[ob.name] = out_buf
+                ob_shp = _nhwc_shape_from_io_binding(ob, elem_b)
+                if ob_shp is not None:
+                    out_arr = out_buf.reshape(ob_shp)
+                elif prod_layer is not None and (prod_layer.out_h * prod_layer.out_w * prod_layer.out_c * elem_b) == ob.byte_size:
+                    out_arr = out_buf.reshape(prod_layer.out_h, prod_layer.out_w, prod_layer.out_c)
+                else:
+                    out_arr = out_buf
+            out_key = ob.name if ob.name else (f"output_{idx}" if len(out_bindings) > 1 else "output")
+            outputs[out_key] = out_arr
 
         if return_arena:
             return outputs, dual_arena.ddr
@@ -2276,10 +2372,16 @@ class GoldenTileEmulator:
             _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
 
         elif op == OpType.ARGMAX:
-            m_rows = layer.in_h * layer.in_w
+            m_rows   = layer.in_h * layer.in_w
             in_np_dt = _np_dt(layer.in_dtype)
-            x_2d = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, layer.in_c, s1_str, in_np_dt)
-            out = np.minimum(x_2d.argmax(axis=1), 127).astype(np.int8)
+            x_2d     = _read_rows_2d(in_mem, layer.in_arena_off, m_rows, layer.in_c, s1_str, in_np_dt)
+            am_idx   = x_2d.argmax(axis=1)
+            if layer.out_dtype_code == int(DType.INT32):
+                out = am_idx.astype("<i4")
+            elif layer.out_dtype_code == int(DType.UINT8):
+                out = np.minimum(am_idx, 255).astype(np.uint8)
+            else:
+                out = np.minimum(am_idx, 127).astype(np.int8)
             _write_blob(out_mem, layer.out_arena_off, out.tobytes())
 
         elif op == OpType.NOP:
@@ -2297,9 +2399,10 @@ def export_golden_tile_vectors(
     layer_idx: int = 0,
     m_tile: int = 0,
     n_tile: int = 0,
+    hw_config: HardwareConfig | None = None,
 ) -> dict:
     """Export exact bit-true stimulus & golden outputs for a single `[TM, TN]` tile of `layer_idx`."""
-    emu = GoldenTileEmulator(pkg_bytes_or_path)
+    emu = GoldenTileEmulator(pkg_bytes_or_path, hw_config=hw_config)
     if not (0 <= layer_idx < len(emu.layers)):
         raise ValueError(f"layer_idx {layer_idx} out of range [0, {len(emu.layers) - 1}].")
 

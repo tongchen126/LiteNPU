@@ -117,7 +117,7 @@ class OnnxFrontendContext:
                 self.consumed_nodes.add(id(node))
 
         for node in self.nodes:
-            if id(node) in self.consumed_nodes or not node.output or node.output[0] in self.graph_out_names:
+            if id(node) in self.consumed_nodes or not node.output or any(o in self.graph_out_names for o in node.output if o):
                 continue
             op_m = node.op_type
             out0 = node.output[0]
@@ -216,8 +216,6 @@ class OnnxFrontendContext:
             "Resize", "Upsample", "DepthToSpace", "SpaceToDepth",
             "BatchNormalization", "GroupNormalization", "InstanceNormalization",
         }
-        if any(n.op_type in spatial_ops for n in self.nodes):
-            return True
         seq_entry_ops = {"MatMul", "QLinearMatMul", "LayerNormalization", "SimplifiedLayerNormalization", "RMSNormalization"}
         frontier      = [in_name]
         seen_t: set[str] = set()
@@ -232,6 +230,22 @@ class OnnxFrontendContext:
                     frontier.extend(o for o in cn.output if o)
                 else:
                     first_compute.append(cn)
+
+        reach_frontier = [in_name]
+        reach_seen_t: set[str] = set()
+        reach_nodes: list[onnx.NodeProto] = []
+        while reach_frontier:
+            cur_t = reach_frontier.pop()
+            if cur_t in reach_seen_t:
+                continue
+            reach_seen_t.add(cur_t)
+            for cn in self.consumers.get(cur_t, []):
+                reach_nodes.append(cn)
+                if cn.op_type not in ("Reshape", "Flatten", "Squeeze", "Unsqueeze"):
+                    reach_frontier.extend(o for o in cn.output if o)
+
+        if any(n.op_type in spatial_ops for n in reach_nodes):
+            return True
         if first_compute and all(
             (cn.op_type in seq_entry_ops) or
             (cn.op_type == "Softmax" and int(_get_attr(cn, "axis", -1 if self.opset_version >= 13 else 1)) in (-1, 3)) or
@@ -239,6 +253,8 @@ class OnnxFrontendContext:
             (cn.op_type in ("ReduceMean", "Pow"))
             for cn in first_compute
         ):
+            return False
+        if any(n.op_type in seq_entry_ops for n in reach_nodes):
             return False
         return True
 
@@ -1242,7 +1258,12 @@ class OnnxFrontendContext:
         cur_name                                   = raw_out_name
         cons                                       = self.consumers.get(cur_name, [])
 
-        if len(cons) == 1 and cons[0].op_type in _NONLINEAR_OPS:
+        if (
+            raw_out_name not in self.graph_out_names and
+            len(cons) == 1 and
+            cons[0].op_type in _NONLINEAR_OPS and
+            cons[0].output[0] not in self.graph_out_names
+        ):
             nl_node  = cons[0]
             after_nl = self.consumers.get(nl_node.output[0], [])
             if len(after_nl) == 1 and after_nl[0].op_type == "QuantizeLinear":
@@ -1262,7 +1283,12 @@ class OnnxFrontendContext:
                 self.tensors[synth_name] = t_synth
                 return t_synth, ActType.NONE, None, (nl_node, after_nl[0])
 
-        if len(cons) == 1 and cons[0].op_type in ("Relu", "Clip"):
+        if (
+            raw_out_name not in self.graph_out_names and
+            len(cons) == 1 and
+            cons[0].op_type in ("Relu", "Clip") and
+            cons[0].output[0] not in self.graph_out_names
+        ):
             act_node  = cons[0]
             after_act = self.consumers.get(act_node.output[0], [])
             if len(after_act) == 1 and after_act[0].op_type == "QuantizeLinear":
@@ -1290,9 +1316,19 @@ class OnnxFrontendContext:
             self.consumed_nodes.add(id(dqn))
         dq_out = dq_nodes[0].output[0] if dq_nodes else None
 
-        if act_type == ActType.NONE and len(dq_nodes) == 1 and len(self.consumers.get(q_out, [])) == 1:
+        if (
+            act_type == ActType.NONE and
+            len(dq_nodes) == 1 and
+            len(self.consumers.get(q_out, [])) == 1 and
+            q_out not in self.graph_out_names and
+            dq_out not in self.graph_out_names
+        ):
             dq_cons = self.consumers.get(dq_out, [])
-            if len(dq_cons) == 1 and dq_cons[0].op_type in ("Relu", "Clip"):
+            if (
+                len(dq_cons) == 1 and
+                dq_cons[0].op_type in ("Relu", "Clip") and
+                dq_cons[0].output[0] not in self.graph_out_names
+            ):
                 act_node  = dq_cons[0]
                 after_act = self.consumers.get(act_node.output[0], [])
                 q2_nodes  = [n for n in after_act if n.op_type == "QuantizeLinear"]
@@ -1400,7 +1436,10 @@ class OnnxFrontendContext:
     ) -> tuple[TensorIR, ActType, tuple[float, float] | None]:
         out_cons = self.consumers.get(raw_out, [])
         if any(c.op_type == "QuantizeLinear" for c in out_cons) or (
-            len(out_cons) == 1 and out_cons[0].op_type in ("Relu", "Clip")
+            raw_out not in self.graph_out_names and
+            len(out_cons) == 1 and
+            out_cons[0].op_type in ("Relu", "Clip") and
+            out_cons[0].output[0] not in self.graph_out_names
         ):
             t_out, act_type, clip_fp, direct_nl = self.consume_output_qdq_and_activation(
                 raw_out,
@@ -2000,6 +2039,7 @@ class OnnxFrontendContext:
             raise ValueError("Expected >= 1 primary graph output, got 0.")
 
         ir_out_names:    list[str]             = []
+        onnx_out_names:  list[str]             = []
         out_onnx_shapes: list[tuple[int, ...]] = []
         out_is_floats:   list[bool]            = []
         for out_vi in self.graph.output:
@@ -2011,6 +2051,7 @@ class OnnxFrontendContext:
             out_elem_type  = self.elem_types.get(onnx_out_name, TensorProto.FLOAT)
             out_shape_i    = self.shapes.get(onnx_out_name, (1, t_out_i.num_elements))
             ir_out_names.append(ir_out_name)
+            onnx_out_names.append(onnx_out_name)
             out_onnx_shapes.append(out_shape_i)
             out_is_floats.append(out_elem_type == TensorProto.FLOAT)
 
@@ -2018,20 +2059,23 @@ class OnnxFrontendContext:
         t_final        = self.tensors[ir_out_name]
         out_onnx_shape = out_onnx_shapes[0]
 
+        for in_n in self.input_names:
+            t_in_i = self.tensors[in_n]
+            if t_in_i.dtype == DType.INT32:
+                in_aliases = {in_n}
+                for ly in self.layers:
+                    if ly.op_type == OpType.FLATTEN_RESHAPE and ly.inputs and ly.inputs[0] in in_aliases:
+                        in_aliases.add(ly.output)
+                vocab_bounds = [
+                    int(ly.vocab_rows)
+                    for ly in self.layers
+                    if ly.op_type == OpType.GATHER and ly.vocab_rows > 0 and any(inp in in_aliases for inp in ly.inputs)
+                ]
+                if vocab_bounds:
+                    t_in_i.scale = np.array(float(min(vocab_bounds)), dtype=np.float32)
+
         t_in_ir      = self.tensors[self.primary_in_name]
         in_scale_out = float(t_in_ir.scale.reshape(-1)[0])
-        if t_in_ir.dtype == DType.INT32:
-            in_aliases = {self.primary_in_name}
-            for ly in self.layers:
-                if ly.op_type == OpType.FLATTEN_RESHAPE and ly.inputs and ly.inputs[0] in in_aliases:
-                    in_aliases.add(ly.output)
-            vocab_bounds = [
-                int(ly.vocab_rows)
-                for ly in self.layers
-                if ly.op_type == OpType.GATHER and ly.vocab_rows > 0 and any(inp in in_aliases for inp in ly.inputs)
-            ]
-            if vocab_bounds:
-                in_scale_out = float(min(vocab_bounds))
 
         return GraphIR(
             name               = self.graph.name or "litenpu_model",
@@ -2051,6 +2095,8 @@ class OnnxFrontendContext:
             output_is_float    = out_is_floats[0],
             input_names        = list(self.input_names),
             output_names       = ir_out_names,
+            onnx_input_names   = list(self.input_names),
+            onnx_output_names  = onnx_out_names,
             input_onnx_shapes  = list(self.input_onnx_shapes),
             output_onnx_shapes = out_onnx_shapes,
             input_is_floats    = list(self.input_is_floats),

@@ -214,8 +214,13 @@ def _evaluate_graph_ir_env(
 ) -> dict[str, np.ndarray]:
     """Execute `GraphIR` over named inputs and return the full tensor environment."""
     env: dict[str, np.ndarray] = {}
+    in_b_names = graph_ir.input_binding_names
     for idx, in_name in enumerate(graph_ir.input_names):
-        if in_name not in raw_inputs:
+        if in_name in raw_inputs:
+            in_val = raw_inputs[in_name]
+        elif idx < len(in_b_names) and in_b_names[idx] in raw_inputs:
+            in_val = raw_inputs[in_b_names[idx]]
+        else:
             raise KeyError(f"Missing required graph input '{in_name}'.")
         t_in       = graph_ir.tensors[in_name]
         if isinstance(graph_ir.input_onnx_shapes, dict):
@@ -227,7 +232,7 @@ def _evaluate_graph_ir_env(
         is_ncl_3d  = (t_in.orig_nchw_shape is not None and len(in_shape) == 3)
         is_nchw_4d = (t_in.orig_nchw_shape is not None and not is_ncl_3d)
         q_in       = quantize_input_nchw_to_nhwc(
-            raw_inputs[in_name],
+            in_val,
             float(t_in.scale.reshape(-1)[0]),
             int(t_in.zero_point),
             t_in.dtype,
@@ -804,8 +809,15 @@ def _evaluate_graph_ir_env(
             env[layer.output] = y_sm.reshape(layer.out_h, layer.out_w, layer.out_c)
 
         elif layer.op_type == OpType.ARGMAX:
-            x_2d = x.view(_np_dtype_for(layer.in_dtype)).reshape(layer.in_h * layer.in_w, layer.in_c)
-            env[layer.output] = np.minimum(x_2d.argmax(axis=1), 127).astype(np.int8).reshape(layer.out_h, layer.out_w, 1)
+            x_2d   = x.view(_np_dtype_for(layer.in_dtype)).reshape(layer.in_h * layer.in_w, layer.in_c)
+            am_idx = x_2d.argmax(axis=1)
+            if layer.out_dtype == DType.INT32:
+                out_am = am_idx.astype(np.int32)
+            elif layer.out_dtype == DType.UINT8:
+                out_am = np.minimum(am_idx, 255).astype(np.uint8)
+            else:
+                out_am = np.minimum(am_idx, 127).astype(np.int8)
+            env[layer.output] = out_am.reshape(layer.out_h, layer.out_w, 1)
 
         else:
             raise ValueError(f"Unsupported LayerIR op_type={layer.op_type}.")
@@ -846,9 +858,10 @@ def evaluate_graph_ir_multi(
             )
         in_map = {n: arr for n, arr in zip(graph_ir.input_names, inputs)}
 
-    env     = _evaluate_graph_ir_env(graph_ir, in_map)
-    outputs = {}
-    for idx, out_n in enumerate(graph_ir.output_names):
+    env        = _evaluate_graph_ir_env(graph_ir, in_map)
+    out_keys   = graph_ir.output_binding_names
+    outputs    = {}
+    for idx, (out_n, out_key) in enumerate(zip(graph_ir.output_names, out_keys)):
         t_out = graph_ir.tensors[out_n]
         if isinstance(graph_ir.output_onnx_shapes, dict):
             o_shape = graph_ir.output_onnx_shapes.get(out_n, t_out.logical_shape or t_out.shape_nhwc)
@@ -862,7 +875,7 @@ def evaluate_graph_ir_multi(
             o_flt = graph_ir.output_is_floats[idx]
         else:
             o_flt = graph_ir.output_is_float
-        outputs[out_n] = _format_ir_output(env[out_n], t_out, o_shape, o_flt)
+        outputs[out_key] = _format_ir_output(env[out_n], t_out, o_shape, o_flt)
     if return_intermediates:
         return outputs, env
     return outputs

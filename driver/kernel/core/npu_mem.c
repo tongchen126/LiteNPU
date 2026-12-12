@@ -10,6 +10,7 @@
 
 #include <linux/errno.h>
 #include <linux/mm.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
 
@@ -145,6 +146,37 @@ int npu_pool_alloc_region(struct npu_dev *nd, u64 size, u64 align,
 			      ((u8 *)nd->pool_vaddr + (size_t)aligned_off) : NULL;
 
 		mutex_unlock(&nd->pool_lock);
+
+		/*
+		 * Recycled pool memory still holds the previous owner's data: scrub it before handing
+		 * it out (the block is already marked `used`, so nobody else can claim it), then push
+		 * the zeros to DRAM so a non-coherent NPU DMA read cannot observe stale bytes either.
+		 */
+		if (*kvaddr_out) {
+			size_t zeroed = 0;
+
+			/* Chunked so multi-GiB BOs do not hog the CPU (process context, no locks held). */
+			while (zeroed < (size_t)eff_size) {
+				size_t chunk = min_t(size_t, (size_t)eff_size - zeroed, 1UL << 20);
+
+				memset((u8 *)*kvaddr_out + zeroed, 0, chunk);
+				zeroed += chunk;
+				cond_resched();
+			}
+			if (nd->transport && nd->transport->prep_for_device) {
+				struct npu_bo scrub_bo;
+
+				memset(&scrub_bo, 0, sizeof(scrub_bo));
+				scrub_bo.nd        = nd;
+				scrub_bo.dev_addr  = *dev_out;
+				scrub_bo.phys_addr = *phys_out;
+				scrub_bo.kvaddr    = *kvaddr_out;
+				scrub_bo.size      = eff_size;
+				scrub_bo.alloc_size = eff_size;
+				(void)nd->transport->prep_for_device(nd, &scrub_bo, 0ULL, eff_size,
+								     LITENPU_SYNC_TO_DEV);
+			}
+		}
 		return 0;
 	}
 	mutex_unlock(&nd->pool_lock);

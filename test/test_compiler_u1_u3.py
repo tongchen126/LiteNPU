@@ -230,7 +230,7 @@ class TestCompilerU1ToU3(unittest.TestCase):
         ort_dumps = _run_ort_with_q_intermediates(onnx_path, x_sample, ["y_q"])
         ort_yq = ort_dumps["y_q"][0, 0]
 
-        emu = GoldenTileEmulator(compiled.pkg_bytes)
+        emu = GoldenTileEmulator(compiled.pkg_bytes, hw_config=compiled.lowered.hw_config)
         q_in = quantize_input_nchw_to_nhwc(x_sample, compiled.graph_ir.input_scale, compiled.graph_ir.input_zp)
         emu_yq = emu.run(q_in).reshape(-1)
         max_ulp = int(np.max(np.abs(emu_yq.astype(np.int32) - ort_yq.astype(np.int32))))
@@ -375,7 +375,7 @@ class TestCompilerU1ToU3(unittest.TestCase):
                 pkg_only_bytes = bytes(compiled.pkg_bytes)
 
                 # Instantiate GoldenTileEmulator strictly from `pkg_bytes` (zero ONNX/GraphIR access).
-                emu = GoldenTileEmulator(pkg_only_bytes)
+                emu = GoldenTileEmulator(pkg_only_bytes, hw_config=compiled.lowered.hw_config)
 
                 golden = np.load(rep["golden_npz_path"])
                 inputs_fp32 = golden["inputs_fp32"]

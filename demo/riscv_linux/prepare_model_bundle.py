@@ -49,7 +49,7 @@ from litenpu.common import (
     load_hw_config_from_dir,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.compiler.packer import compile_onnx_to_package
+from litenpu.compiler.packer import compile_onnx_to_package, parse_package
 
 LNSM_MAGIC   = 0x4D534E4C  # "LNSM" little-endian
 LNSM_VERSION = 1
@@ -249,7 +249,7 @@ def _gen_deterministic_tensor(rng: np.random.Generator, byte_size: int, dtype: i
     if dt == DType.INT16:
         return rng.integers(-256, 256, size=(byte_size // 2,), dtype=np.int16)
     if dt == DType.INT32:
-        return rng.integers(-256, 256, size=(byte_size // 4,), dtype=np.int32)
+        return rng.integers(0, 16, size=(byte_size // 4,), dtype=np.int32)
     if dt == DType.FP32:
         return rng.uniform(-1.0, 1.0, size=(byte_size // 4,)).astype(np.float32)
     if dt in (DType.INT4, DType.UINT4):
@@ -317,6 +317,28 @@ def prepare_model_bundle(
             raise FileNotFoundError(f"Model file not found: {src}")
         model_name = src.stem
         if src.name.endswith(".pkg.bin") or src.suffix.lower() == ".bin":
+            raw_pkg = src.read_bytes()
+            hdr, _, _, _ = parse_package(raw_pkg)
+            if (hdr.tile_m, hdr.tile_n, hdr.tile_k) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
+                raise ValueError(
+                    f"Pre-compiled package tile ({hdr.tile_m}, {hdr.tile_n}, {hdr.tile_k}) != "
+                    f"target hardware tile ({hw_cfg.tile_m}, {hw_cfg.tile_n}, {hw_cfg.tile_k})."
+                )
+            if hdr.simd_k != 0 and hdr.simd_k != hw_cfg.simd_k:
+                raise ValueError(
+                    f"Pre-compiled package simd_k={hdr.simd_k} != target hardware simd_k={hw_cfg.simd_k}."
+                )
+            missing_feats = int(hdr.required_features) & ~int(hw_cfg.features)
+            if missing_feats != 0:
+                raise ValueError(
+                    f"Pre-compiled package requires features 0x{int(hdr.required_features):02x}, "
+                    f"missing 0x{missing_feats:02x} on target (0x{int(hw_cfg.features):02x})."
+                )
+            if int(hdr.required_onchip_kb) * 1024 > int(hw_cfg.onchip_arena_bytes):
+                raise ValueError(
+                    f"Pre-compiled package requires {int(hdr.required_onchip_kb)} KiB on-chip arena, "
+                    f"exceeding target {int(hw_cfg.onchip_arena_bytes) // 1024} KiB."
+                )
             if src != pkg_out.resolve():
                 shutil.copyfile(src, pkg_out)
             pkg_bytes = pkg_out.read_bytes()
@@ -375,7 +397,7 @@ def prepare_model_bundle(
     info = {
         "model_name":        model_name,
         "features":          hw_cfg.features_expr,
-        "required_features": HWFeature.format_expr(int(emu.header.flags) & 0xFFFF),
+        "required_features": HWFeature.format_expr(int(emu.header.flags) & 0xFF),
         "num_samples":       int(num_samples),
         "num_inputs":        int(num_in),
         "num_outputs":       int(num_out),
