@@ -24,13 +24,21 @@ override BUILDINC_DIRECTORY := $(BUILD_DIR)/software/include
 DEMO_INCLUDES := \
 	-I$(OUT_DIR) \
 	-I$(REPO_ROOT)/driver/include \
+	-I$(REPO_ROOT)/driver/include/internal \
 	-I$(REPO_ROOT)/driver/common \
 	-I$(REPO_ROOT)/demo/app_common
+
+ifeq ($(findstring LITENPU_PROFILE_BAREMETAL,$(EXTRA_CFLAGS)),)
+  PROFILE_CFLAGS := -DLITENPU_PROFILE_BAREMETAL=1
+else
+  PROFILE_CFLAGS :=
+endif
 
 DEMO_CFLAGS := \
 	$(filter-out -Os -O0 -O1 -O3,$(CFLAGS)) \
 	-std=gnu99 -O2 -Wall -Wextra -Werror \
 	-ffunction-sections -fdata-sections \
+	$(PROFILE_CFLAGS) \
 	$(DEMO_INCLUDES) \
 	$(EXTRA_CFLAGS)
 

@@ -53,6 +53,7 @@ from migen import Cat, Constant, FSM, If, Module, Mux, NextState, NextValue, Sig
 from litex.gen import LiteXModule
 from litex.soc.interconnect import wishbone
 from litex.soc.interconnect.csr import AutoCSR, CSRStatus, CSRStorage
+from litex.soc.interconnect.csr_eventmanager import EventManager, EventSourcePulse
 
 # Repo Bootstrap (for `--sim` standalone execution) ------------------------------------------------
 
@@ -100,7 +101,8 @@ class NPUBatchBridgeCSR(LiteXModule):
             reset=0,
             description=(
                 "Service control: bit 0 = ready (firmware sets 1 after POST/model init), "
-                "bit 1 = pause, bit 2 = soft_reset (returns feeder FSM to IDLE)."
+                "bit 1 = pause, bit 2 = soft_reset (returns feeder FSM to IDLE), "
+                "bit 3 = pingpong_en (double-buffered Slot 0/1 alternating mode)."
             ),
         )
         self.in_buf_addr = CSRStorage(
@@ -178,6 +180,80 @@ class NPUBatchBridgeCSR(LiteXModule):
             description="First 32-bit output word of sample 0 read back over Wishbone.",
         )
 
+        # v2 CSRs (appended after all v1 CSRs so v1 CSR offsets never shift)
+        self.in_buf_addr1 = CSRStorage(
+            32,
+            reset=0,
+            description="Shared-RAM CPU physical Wishbone byte address for ping-pong Slot 1 batch inputs.",
+        )
+        self.out_buf_addr1 = CSRStorage(
+            32,
+            reset=0,
+            description="Shared-RAM CPU physical Wishbone byte address for ping-pong Slot 1 batch outputs.",
+        )
+        self.done_irq_ack = CSRStorage(
+            32,
+            reset=0,
+            description="W1C acknowledge clearing outgoing done_irq.",
+        )
+        self.slot_status = CSRStatus(
+            32,
+            description="Bit 0: active_slot (0/1), Bit 1: done_irq, Bits[9:8]: slot0_state/busy, Bits[11:10]: slot1_state/busy.",
+        )
+
+        # Incoming VexRiscv IRQ (CSR `ev_*` appended after v1 CSRs)
+        self.submodules.ev = EventManager()
+        self.ev.doorbell = EventSourcePulse(
+            description="Triggered when `doorbell_seq` CSR is written over Wishbone."
+        )
+        self.ev.finalize()
+
+        # Outgoing hardware signals for external FPGA IP
+        self.done_irq   = Signal()
+        self.done_pulse = Signal()
+
+        # Internal feeder <-> bridge wires (remain 0 if bridge is instantiated standalone)
+        self.feeder_done_ack    = Signal()
+        self.feeder_active_slot = Signal()
+        self.feeder_slot0_state = Signal(2)
+        self.feeder_slot1_state = Signal(2)
+
+        # # #
+
+        soft_reset        = self.svc_ctrl.storage[2]
+        done_seq_set      = Signal()
+        done_irq_ack_trig = Signal()
+        done_irq_reg      = Signal(reset=0)
+
+        self.comb += [
+            self.ev.doorbell.trigger.eq(self.doorbell_seq.re),
+            done_seq_set.eq(self.done_seq.re & (self.done_seq.storage != 0)),
+            done_irq_ack_trig.eq(self.done_irq_ack.re & (self.done_irq_ack.storage != 0)),
+            self.done_irq.eq(done_irq_reg),
+            self.slot_status.status.eq(
+                Cat(
+                    self.feeder_active_slot,
+                    self.done_irq,
+                    Constant(0, 6),
+                    self.feeder_slot0_state,
+                    self.feeder_slot1_state,
+                    Constant(0, 20),
+                )
+            ),
+        ]
+
+        # Same-cycle precedence: soft_reset > new non-zero done_seq write > W1C/feeder ack.
+        self.sync += [
+            self.done_pulse.eq(self.done_seq.re),
+            If(soft_reset,
+                done_irq_reg.eq(0),
+            ).Elif(done_seq_set,
+                done_irq_reg.eq(1),
+            ).Elif(done_irq_ack_trig | self.feeder_done_ack,
+                done_irq_reg.eq(0),
+            ),
+        ]
+
 
 # External FPGA Wishbone Master IP (`FPGAImageBatchFeeder`) ----------------------------------------
 
@@ -218,9 +294,15 @@ class FPGAImageBatchFeeder(LiteXModule):
         soft_reset_latched = Signal(reset=0)
         soft_reset_req     = Signal()
 
-        ready      = bridge.svc_ctrl.storage[0]
-        pause      = bridge.svc_ctrl.storage[1]
-        soft_reset = bridge.svc_ctrl.storage[2]
+        ready       = bridge.svc_ctrl.storage[0]
+        pause       = bridge.svc_ctrl.storage[1]
+        soft_reset  = bridge.svc_ctrl.storage[2]
+        pingpong_en = bridge.svc_ctrl.storage[3]
+
+        active_slot          = Signal(reset=0)
+        slot_phase           = Signal(2, reset=0)
+        feeder_done_ack_next = Signal()
+        feeder_done_ack_reg  = Signal(reset=0)
 
         # Precompute word counts (`((batch_size * sample_bytes) + 3) >> 2`) using bounded widths
         # so synthesis infers a single DSP/adder path with plenty of timing margin at 100+ MHz.
@@ -240,9 +322,14 @@ class FPGAImageBatchFeeder(LiteXModule):
         rot_h     = Cat(checksum[27:32], checksum[0:27])
         next_hash = ((rot_h ^ self.wb.dat_r) + Constant(0x9E3779B9, 32))[:32]
 
-        in_word_adr  = (bridge.in_buf_addr.storage[2:] + word_idx)[:bus_addr_width]
-        out_word_adr = (bridge.out_buf_addr.storage[2:] + word_idx)[:bus_addr_width]
-        db_word_adr  = bridge.doorbell_wb_addr.storage[2:][:bus_addr_width]
+        in_base_word  = Mux(active_slot, bridge.in_buf_addr1.storage[2:], bridge.in_buf_addr.storage[2:])
+        out_base_word = Mux(active_slot, bridge.out_buf_addr1.storage[2:], bridge.out_buf_addr.storage[2:])
+        in_word_adr   = (in_base_word + word_idx)[:bus_addr_width]
+        out_word_adr  = (out_base_word + word_idx)[:bus_addr_width]
+        db_word_adr   = bridge.doorbell_wb_addr.storage[2:][:bus_addr_width]
+
+        slot0_state = Mux(active_slot, Constant(0, 2), slot_phase)
+        slot1_state = Mux(active_slot, slot_phase, Constant(0, 2))
 
         self.comb += [
             next_seq.eq((cur_seq + Constant(1, 32))[:32]),
@@ -252,7 +339,13 @@ class FPGAImageBatchFeeder(LiteXModule):
             bridge.last_batch_lat_cycles.status.eq(last_lat),
             bridge.last_result_checksum.status.eq(last_crc),
             bridge.last_sample0_word0.status.eq(last_w0),
+            bridge.feeder_done_ack.eq(feeder_done_ack_reg),
+            bridge.feeder_active_slot.eq(active_slot),
+            bridge.feeder_slot0_state.eq(slot0_state),
+            bridge.feeder_slot1_state.eq(slot1_state),
         ]
+
+        self.sync += feeder_done_ack_reg.eq(Mux(soft_reset_req, 0, feeder_done_ack_next))
 
         def _reset_actions(to_idle: bool = False):
             acts = [
@@ -269,6 +362,7 @@ class FPGAImageBatchFeeder(LiteXModule):
                 NextValue(last_crc, 0),
                 NextValue(last_w0, 0),
                 NextValue(soft_reset_latched, 0),
+                NextValue(active_slot, 0),
             ]
             if to_idle:
                 acts.append(NextState("IDLE"))
@@ -277,9 +371,11 @@ class FPGAImageBatchFeeder(LiteXModule):
         self.submodules.fsm = fsm = FSM(reset_state="IDLE")
         fsm.act("IDLE",
             state_code.eq(self.STATE_IDLE),
+            slot_phase.eq(0),
             If(soft_reset_req,
                 *_reset_actions(to_idle=False),
             ).Elif(ready & ~pause & (bridge.batch_size.storage != 0) & (bridge.sample_in_bytes.storage != 0),
+                NextValue(active_slot, Mux(pingpong_en, batches_done[0], 0)),
                 NextValue(word_idx, 0),
                 NextValue(total_in_words, calc_in_words),
                 NextValue(total_out_words, calc_out_words),
@@ -288,6 +384,7 @@ class FPGAImageBatchFeeder(LiteXModule):
         )
         fsm.act("WRITE_IN",
             state_code.eq(self.STATE_WRITE_IN),
+            slot_phase.eq(1),
             self.wb.cyc.eq(1),
             self.wb.stb.eq(1),
             self.wb.we.eq(1),
@@ -310,6 +407,7 @@ class FPGAImageBatchFeeder(LiteXModule):
         )
         fsm.act("RING_CSR",
             state_code.eq(self.STATE_RING_CSR),
+            slot_phase.eq(1),
             self.wb.cyc.eq(1),
             self.wb.stb.eq(1),
             self.wb.we.eq(1),
@@ -329,9 +427,11 @@ class FPGAImageBatchFeeder(LiteXModule):
         )
         fsm.act("WAIT_DONE",
             state_code.eq(self.STATE_WAIT_DONE),
+            slot_phase.eq(2),
             If(soft_reset_req,
                 *_reset_actions(to_idle=True),
             ).Elif(bridge.done_seq.storage == cur_seq,
+                feeder_done_ack_next.eq(1),
                 NextValue(last_lat, lat_cnt),
                 If(total_out_words == 0,
                     NextValue(batches_done, (batches_done + Constant(1, 32))[:32]),
@@ -348,6 +448,7 @@ class FPGAImageBatchFeeder(LiteXModule):
         )
         fsm.act("READ_OUT",
             state_code.eq(self.STATE_READ_OUT),
+            slot_phase.eq(3),
             self.wb.cyc.eq(1),
             self.wb.stb.eq(1),
             self.wb.we.eq(0),
@@ -377,6 +478,7 @@ class FPGAImageBatchFeeder(LiteXModule):
         )
         fsm.act("WAIT_INTERVAL",
             state_code.eq(self.STATE_WAIT_5S),
+            slot_phase.eq(0),
             If(soft_reset_req,
                 *_reset_actions(to_idle=True),
             ).Elif(wait_cnt >= bridge.period_cycles.storage,
@@ -423,6 +525,12 @@ def add_fpga_img_batch_feeder(
         soc.submodules += wishbone.Converter(feeder.wb, wb_bus)
         soc.bus.add_master(name="fpga_img_feeder", master=wb_bus)
 
+    # In CPU-equipped SoCs with `soc.irq.enabled`, register `npu_bridge` so
+    # `SoCCore.finalize()` wires `npu_bridge.ev.irq` automatically (reusing
+    # `soc.interrupt_map["npu_bridge"]` if declared, or allocating a free IRQ).
+    if getattr(getattr(soc, "irq", None), "enabled", False):
+        soc.irq.add("npu_bridge", use_loc_if_exists=True)
+
     soc.add_constant("LITENPU_WB_FEEDER_BATCH_SIZE", int(batch_size))
     soc.add_constant("LITENPU_WB_FEEDER_INTERVAL_MS", int(interval_ms))
     return bridge, feeder
@@ -455,7 +563,12 @@ def _run_inject_target(target_py: Path, batch_size: int, interval_ms: int, targe
 
 # Self-Contained CPU-less Migen RTL Simulation (`--sim`) -------------------------------------------
 
-def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: int = 4) -> dict[str, int]:
+def run_feeder_sim(
+    num_batches: int = 3,
+    period_cycles: int = 40,
+    batch_size: int = 4,
+    pingpong: bool = False,
+) -> dict[str, int]:
     """Simulate `FPGAImageBatchFeeder` + `LiteNPUCore` (`CommandRing v2`) for `num_batches` loops."""
     _ensure_litenpu_imported()
 
@@ -595,6 +708,8 @@ def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: in
     EPI_OFF  = 0x0C00
     IN_OFF   = 0x1000
     OUT_OFF  = 0x1400
+    IN1_OFF  = 0x1800
+    OUT1_OFF = 0x1C00
 
     # CSR offsets within `LiteNPUCore` (32-bit CSRs)
     CSR_CMDQ_STATUS       = litenpu_base + 0xBC
@@ -675,6 +790,9 @@ def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: in
 
     observed_intervals: list[int] = []
     observed_latencies: list[int] = []
+    observed_irq_events = [0]
+    observed_done_irqs  = [0]
+    observed_slots: list[int] = []
 
     def sim_tb():
         # Stage static weights, epilogue, and CommandRing config.
@@ -684,22 +802,58 @@ def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: in
         yield from wb_write(CSR_CMDQ_RING_BASE_HI, 0)
         yield from wb_write(CSR_CMDQ_RING_ORDER, 5)
 
-        # Configure NPUBatchBridgeCSR and enable `ready = 1`.
+        # Configure NPUBatchBridgeCSR and enable `ready = 1` (+ `pingpong_en` if enabled).
         yield from wb_write(bridge_csrs["in_buf_addr"], ram_base + IN_OFF)
         yield from wb_write(bridge_csrs["out_buf_addr"], ram_base + OUT_OFF)
+        if pingpong:
+            yield from wb_write(bridge_csrs["in_buf_addr1"], ram_base + IN1_OFF)
+            yield from wb_write(bridge_csrs["out_buf_addr1"], ram_base + OUT1_OFF)
         yield from wb_write(bridge_csrs["doorbell_wb_addr"], bridge_csrs["doorbell_seq"])
         yield from wb_write(bridge_csrs["sample_in_bytes"], 64)
         yield from wb_write(bridge_csrs["sample_out_bytes"], 64)
         yield from wb_write(bridge_csrs["batch_size"], batch_size)
         yield from wb_write(bridge_csrs["period_cycles"], period_cycles)
         yield from wb_write(bridge_csrs["done_seq"], 0)
-        yield from wb_write(bridge_csrs["svc_ctrl"], 1)
+
+        if pingpong:
+            # Verify v1 CSR offsets are strictly preserved and v2 CSRs sit immediately after.
+            assert bridge_csrs["svc_ctrl"] == bridge_base + 0x00
+            assert bridge_csrs["last_sample0_word0"] == bridge_base + 0x38
+            assert bridge_csrs["in_buf_addr1"] == bridge_base + 0x3C
+            assert bridge_csrs["out_buf_addr1"] == bridge_base + 0x40
+            assert bridge_csrs["done_irq_ack"] == bridge_base + 0x44
+            assert bridge_csrs["slot_status"] == bridge_base + 0x48
+
+            # Enable incoming VexRiscv IRQ from `doorbell_seq` write.
+            yield from wb_write(bridge_csrs["ev_enable"], 1)
+
+            # Verify standalone outgoing `done_pulse`, level-high `done_irq`, and `done_irq_ack` W1C.
+            yield from wb_write(bridge_csrs["done_seq"], 0xA5)
+            assert int((yield soc.npu_bridge.done_pulse)) == 1, "done_pulse should assert for 1 cycle on done_seq write"
+            assert int((yield soc.npu_bridge.done_irq)) == 1, "done_irq should assert on non-zero done_seq write"
+            st_pre = yield from wb_read(bridge_csrs["slot_status"])
+            assert ((st_pre >> 1) & 1) == 1, f"slot_status[1] should reflect done_irq=1 (got 0x{st_pre:08x})"
+            assert int((yield soc.npu_bridge.done_pulse)) == 0, "done_pulse should return to 0 after 1 cycle"
+            assert int((yield soc.npu_bridge.done_irq)) == 1, "done_irq must stay latched until acknowledged"
+            yield from wb_write(bridge_csrs["done_irq_ack"], 1)
+            assert int((yield soc.npu_bridge.done_irq)) == 0, "done_irq should clear on done_irq_ack W1C"
+            yield from wb_write(bridge_csrs["done_seq"], 0)
+            assert int((yield soc.npu_bridge.done_irq)) == 0, "writing done_seq=0 must not assert done_irq"
+
+        svc_val = ((1 << 0) | (1 << 3)) if pingpong else 1
+        yield from wb_write(bridge_csrs["svc_ctrl"], svc_val)
 
         wptr = 0
         prev_wait_start_cyc = None
         max_total_cycles = num_batches * (period_cycles + 2000)
 
         for b in range(1, num_batches + 1):
+            cur_slot    = ((b - 1) & 1) if pingpong else 0
+            cur_in_off  = IN1_OFF if cur_slot == 1 else IN_OFF
+            cur_out_off = OUT1_OFF if cur_slot == 1 else OUT_OFF
+            if pingpong:
+                observed_slots.append(cur_slot)
+
             # 1) Wait for feeder to write `WRITE_IN` and ring `doorbell_seq == b`.
             write_in_start_cyc = None
             while True:
@@ -722,16 +876,43 @@ def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: in
                         f"Inter-batch wait too short before batch {b}: {delta} < {period_cycles} cycles"
                     )
 
+            if pingpong:
+                # `EventSourcePulse` latches `pending` 1 cycle after `doorbell_seq.re`.
+                for _ in range(3):
+                    if int((yield soc.npu_bridge.ev.irq)) == 1:
+                        break
+                    yield from step_cycle()
+                if int((yield soc.npu_bridge.ev.irq)) != 1:
+                    raise AssertionError(f"Batch {b}: bridge.ev.irq did not assert on doorbell_seq")
+                observed_irq_events[0] += 1
+
+                slot_st = yield from wb_read(bridge_csrs["slot_status"])
+                got_slot = slot_st & 0x1
+                if got_slot != cur_slot:
+                    raise AssertionError(
+                        f"Batch {b}: active_slot mismatch got={got_slot} exp={cur_slot} (slot_status=0x{slot_st:08x})"
+                    )
+                active_busy = (slot_st >> (8 + 2 * cur_slot)) & 0x3
+                other_busy  = (slot_st >> (8 + 2 * (1 - cur_slot))) & 0x3
+                if active_busy == 0 or other_busy != 0:
+                    raise AssertionError(
+                        f"Batch {b}: unexpected slot busy states in slot_status=0x{slot_st:08x}"
+                    )
+
+                yield from wb_write(bridge_csrs["ev_pending"], 1)
+                if int((yield soc.npu_bridge.ev.irq)) != 0:
+                    raise AssertionError(f"Batch {b}: bridge.ev.irq did not clear after ev_pending W1C")
+
             # 2) Verify synthetic Wishbone-written batch input and run each frame on RTL TileEngine.
             in_words_per_sample = 64 // 4
             total_in_words = batch_size * in_words_per_sample
             in_bytes_all = bytearray()
             for wi in range(total_in_words):
-                got_w = int((yield soc.main_ram.mem[IN_OFF // 4 + wi]))
+                got_w = int((yield soc.main_ram.mem[cur_in_off // 4 + wi]))
                 exp_w = synthetic_image_word(b, wi)
                 if got_w != exp_w:
                     raise AssertionError(
-                        f"Batch {b} word {wi} mismatch: got=0x{got_w:08x}, exp=0x{exp_w:08x}"
+                        f"Batch {b} (slot {cur_slot}) word {wi} mismatch: got=0x{got_w:08x}, exp=0x{exp_w:08x}"
                     )
                 in_bytes_all.extend(got_w.to_bytes(4, "little"))
 
@@ -751,10 +932,10 @@ def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: in
                 descs.append(
                     HWTileDesc(
                         flags=pack_flags_gemm(m),
-                        in_base=IN_OFF + f * 64,
+                        in_base=cur_in_off + f * 64,
                         weight_base=W_OFF,
                         epi_base=EPI_OFF,
-                        out_base=OUT_OFF + f * 64,
+                        out_base=cur_out_off + f * 64,
                         in_row_stride=8,
                         out_row_stride=8,
                         k_len=8,
@@ -787,17 +968,29 @@ def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: in
                 golden_out = emu.run(frame_in).view(np.uint8).tobytes()
                 got_frame = bytearray()
                 for wi in range(16):
-                    w = int((yield soc.main_ram.mem[(OUT_OFF + f * 64) // 4 + wi]))
+                    w = int((yield soc.main_ram.mem[(cur_out_off + f * 64) // 4 + wi]))
                     out_words_all.append(w)
                     got_frame.extend(w.to_bytes(4, "little"))
                 if bytes(got_frame) != golden_out:
                     raise AssertionError(
-                        f"Batch {b} frame {f} 0-ULP mismatch against GoldenTileEmulator! "
+                        f"Batch {b} (slot {cur_slot}) frame {f} 0-ULP mismatch against GoldenTileEmulator! "
                         f"got={bytes(got_frame[:16]).hex()} exp={golden_out[:16].hex()}"
                     )
 
             # 3) Write `done_seq = b` and wait for feeder to finish `READ_OUT`.
             yield from wb_write(bridge_csrs["done_seq"], b)
+            if pingpong:
+                if int((yield soc.npu_bridge.done_irq)) != 1:
+                    raise AssertionError(f"Batch {b}: bridge.done_irq did not assert on done_seq={b}")
+                if int((yield soc.npu_bridge.done_pulse)) != 1:
+                    raise AssertionError(f"Batch {b}: bridge.done_pulse did not pulse on done_seq={b}")
+                observed_done_irqs[0] += 1
+                yield from step_cycle()
+                if int((yield soc.npu_bridge.done_pulse)) != 0:
+                    raise AssertionError(f"Batch {b}: bridge.done_pulse stayed high >1 cycle")
+                if int((yield soc.npu_bridge.done_irq)) != 0:
+                    raise AssertionError(f"Batch {b}: bridge.done_irq did not clear on feeder_done_ack")
+
             while True:
                 if cyc_counter[0] > max_total_cycles:
                     raise TimeoutError(f"Timeout waiting for batches_completed={b}")
@@ -806,6 +999,9 @@ def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: in
                     prev_wait_start_cyc = cyc_counter[0]
                     break
                 yield from step_cycle()
+
+            if pingpong and int((yield soc.npu_bridge.done_irq)) != 0:
+                raise AssertionError(f"Batch {b}: bridge.done_irq non-zero after READ_OUT")
 
             rtl_crc = yield from wb_read(bridge_csrs["last_result_checksum"])
             rtl_w0  = yield from wb_read(bridge_csrs["last_sample0_word0"])
@@ -828,6 +1024,10 @@ def run_feeder_sim(num_batches: int = 3, period_cycles: int = 40, batch_size: in
         "min_interval": min(observed_intervals) if observed_intervals else period_cycles,
         "max_lat": max(observed_latencies) if observed_latencies else 0,
         "total_cycles": cyc_counter[0],
+        "pingpong": int(bool(pingpong)),
+        "irq_events": observed_irq_events[0],
+        "done_irqs": observed_done_irqs[0],
+        "slots": observed_slots,
     }
 
 
@@ -874,6 +1074,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Inter-batch wait cycles in `--sim` mode (default: 40).",
     )
     parser.add_argument(
+        "--pingpong",
+        action="store_true",
+        help="Enable v2 bidirectional IRQ + Slot 0/1 Ping-Pong double-buffering verification in `--sim` mode.",
+    )
+    parser.add_argument(
         "target_args",
         nargs=argparse.REMAINDER,
         help="Arguments forwarded to `--inject-target` after `--`.",
@@ -893,12 +1098,18 @@ def main(argv: list[str] | None = None) -> int:
             num_batches=args.batches,
             period_cycles=args.period_cycles,
             batch_size=args.batch_size,
+            pingpong=args.pingpong,
         )
         print(
             f"[WB-FEEDER-SIM] PASS: batches={res['batches']} batch_size={args.batch_size} "
             f"min_interval={res['min_interval']} (>={res['period_cycles']} cyc) "
             f"max_wb_lat_cyc={res['max_lat']} total_cyc={res['total_cycles']} (0-ULP + RTL CRC exact)"
         )
+        if args.pingpong:
+            print(
+                f"[WB-FEEDER-SIM-V2] PASS: pingpong=1 irq_events={res['irq_events']} "
+                f"done_irqs={res['done_irqs']} slots={res['slots']}"
+            )
         return 0
 
     parser.print_help()

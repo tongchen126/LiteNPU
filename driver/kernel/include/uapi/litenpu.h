@@ -1,0 +1,228 @@
+/* SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0 */
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ *
+ * Pure UAPI header for the LiteNPU resident Linux kernel driver (`/dev/npu`).
+ * All ioctl structures are fixed-size, 8-byte aligned, and carry explicit ABI
+ * versioning without exposing hardware CSRs, physical addresses, or core IDs.
+ */
+
+#ifndef _UAPI_LITENPU_H
+#define _UAPI_LITENPU_H
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+#include <linux/ioctl.h>
+#else
+#include <stdint.h>
+#include <sys/ioctl.h>
+#endif
+
+#define NPU_IOC_MAGIC           'N'
+#define NPU_UAPI_ABI_VERSION    1u
+#define NPU_UAPI_MAX_CORES      8u
+#define NPU_UAPI_MAX_BINDINGS   8u
+#define NPU_UAPI_MAX_DESCS      65536u
+#define NPU_UAPI_MAX_RELOCS     4096u
+#define NPU_UAPI_MAX_BATCH      1024u
+#define NPU_UAPI_MAX_REPEAT     4096u
+
+/* Logical address spaces bindable via `npu_space_binding` (1..6; 0=RAW, 7=ONCHIP) */
+#define NPU_SPACE_WEIGHTS       1u
+#define NPU_SPACE_ARENA         2u
+#define NPU_SPACE_INPUT         3u
+#define NPU_SPACE_OUTPUT        4u
+#define NPU_SPACE_AUX_KV        5u
+#define NPU_SPACE_LUT           6u
+
+/* BO creation flags */
+#define NPU_BO_FLAG_HOST_RW     (1u << 0)
+#define NPU_BO_FLAG_DEVICE_ONLY (1u << 1)
+#define NPU_BO_FLAG_RING_HINT   (1u << 2)
+#define NPU_BO_FLAG_MASK        (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_DEVICE_ONLY | NPU_BO_FLAG_RING_HINT)
+
+/* BO cache/DMA sync directions */
+#define NPU_BO_SYNC_TO_DEVICE   (1u << 0)
+#define NPU_BO_SYNC_FROM_DEVICE (1u << 1)
+
+/* Binding sync & access flags */
+#define NPU_BIND_READ           (1u << 0)
+#define NPU_BIND_WRITE          (1u << 1)
+#define NPU_BIND_NO_SYNC        (1u << 2)
+#define NPU_BIND_FLAG_MASK      (NPU_BIND_READ | NPU_BIND_WRITE | NPU_BIND_NO_SYNC)
+
+/* Submission priorities */
+#define NPU_PRIO_LOW            0u
+#define NPU_PRIO_NORMAL         1u
+#define NPU_PRIO_HIGH           2u
+
+/* Submission flags */
+#define NPU_SUBMIT_FLAG_NONE        0u
+#define NPU_SUBMIT_FLAG_SINGLE_TILE (1u << 0)
+#define NPU_SUBMIT_FLAG_KEEP_BASES  (1u << 1)
+#define NPU_SUBMIT_FLAG_MASK        (NPU_SUBMIT_FLAG_SINGLE_TILE | NPU_SUBMIT_FLAG_KEEP_BASES)
+
+/* Batch submission flags */
+#define NPU_BATCH_SPREAD        (1u << 0)
+#define NPU_BATCH_GROUP_FENCE   (1u << 1)
+#define NPU_BATCH_FLAG_MASK     (NPU_BATCH_SPREAD | NPU_BATCH_GROUP_FENCE)
+
+/* Device & Telemetry Structures ---------------------------------------------------------------- */
+
+struct npu_ioc_device_info {
+	uint32_t abi_version;         /* OUT: NPU_UAPI_ABI_VERSION */
+	uint32_t drv_version;         /* OUT: driver version */
+	uint32_t hw_abi_version;      /* OUT: hardware CAPS0 ABI version */
+	uint32_t num_cores;           /* OUT: active NPU core count */
+	uint32_t tile_m;              /* OUT: Tile M */
+	uint32_t tile_n;              /* OUT: Tile N */
+	uint32_t tile_k;              /* OUT: Tile K */
+	uint32_t simd_k;              /* OUT: SIMD K */
+	uint32_t lanes_n;             /* OUT: Lanes N */
+	uint32_t dma_bytes;           /* OUT: DMA bus width in bytes */
+	uint32_t feature_mask;        /* OUT: common intersection of core feature_masks */
+	uint32_t feature_mask_any;    /* OUT: union of core feature_masks */
+	uint32_t dtype_mask;          /* OUT: common intersection of dtype_masks */
+	uint8_t  mem_is_device_local; /* OUT: 1 = discrete VRAM, 0 = shared DRAM */
+	uint8_t  phys_addr_bits;      /* OUT: physical DMA address bits */
+	uint8_t  reserved0[10];
+	uint64_t mem_total_bytes;     /* OUT: total managed device memory pool */
+	uint64_t mem_free_bytes;      /* OUT: currently free device memory pool */
+	uint64_t onchip_total_bytes;  /* OUT: total on-chip BRAM across cores */
+	char     name[32];            /* OUT: driver / transport name */
+};
+
+struct npu_ioc_device_stats {
+	uint32_t num_cores;
+	uint32_t watchdog_resets;
+	uint32_t active_jobs;
+	uint32_t peak_qdepth;
+	uint64_t submitted_jobs;
+	uint64_t completed_jobs;
+	uint64_t failed_jobs;
+	uint64_t total_hw_cycles;
+	uint64_t total_stall_cycles;
+	uint64_t per_core_completed[NPU_UAPI_MAX_CORES];
+};
+
+/* Buffer Object (BO) Structures ---------------------------------------------------------------- */
+
+struct npu_ioc_bo_create {
+	uint64_t size;       /* IN: requested byte size */
+	uint64_t align;      /* IN: requested alignment (0 -> 64B / page) */
+	uint32_t flags;      /* IN: NPU_BO_FLAG_* */
+	uint32_t space_hint; /* IN: logical AddrSpaceID hint (0..6) */
+	uint32_t handle;     /* OUT: per-device BO handle owned by this fd */
+	uint32_t reserved;
+};
+
+struct npu_ioc_bo_destroy {
+	uint32_t handle;     /* IN: BO handle */
+	uint32_t reserved;
+};
+
+struct npu_ioc_bo_map {
+	uint32_t handle;      /* IN: BO handle */
+	uint32_t reserved;
+	uint64_t mmap_offset; /* OUT: byte offset for mmap(fd, ...) */
+	uint64_t size;        /* OUT: mappable byte size */
+};
+
+struct npu_ioc_bo_sync {
+	uint64_t offset; /* IN: byte offset within BO */
+	uint64_t size;   /* IN: byte length (0 = full remaining/BO) */
+	uint32_t handle; /* IN: BO handle */
+	uint32_t dir;    /* IN: NPU_BO_SYNC_TO_DEVICE | NPU_BO_SYNC_FROM_DEVICE */
+};
+
+struct npu_ioc_bo_dmabuf {
+	uint32_t handle;
+	int32_t  dmabuf_fd;
+	uint32_t flags;
+	uint32_t reserved;
+};
+
+/* Immutable Graph & Job Submission Structures -------------------------------------------------- */
+
+struct npu_graph_reloc {
+	uint32_t desc_index;
+	uint8_t  space_id;
+	uint8_t  irq_fence;
+	uint16_t reserved;
+	uint64_t base_delta;
+};
+
+struct npu_ioc_graph_create {
+	uint64_t descs_ptr;         /* IN: user ptr to num_descs * 64B descriptors */
+	uint64_t relocs_ptr;        /* IN: user ptr to num_relocs * npu_graph_reloc */
+	uint32_t num_descs;         /* IN: descriptor count (> 0) */
+	uint32_t num_relocs;        /* IN: relocation fixup count */
+	uint32_t required_features; /* IN: required LITENPU_FEAT_* mask */
+	uint32_t flags;             /* IN: reserved (must be 0) */
+	uint32_t graph_handle;      /* OUT: immutable kernel graph handle */
+	uint32_t used_space_mask;   /* OUT: bitmask of bindable spaces 1..6 */
+};
+
+struct npu_ioc_graph_destroy {
+	uint32_t graph_handle; /* IN: graph handle */
+	uint32_t reserved;
+};
+
+struct npu_space_binding {
+	uint32_t space_id;  /* IN: NPU_SPACE_* (1..6) */
+	uint32_t bo_handle; /* IN: BO handle owned by this fd */
+	uint64_t offset;    /* IN: 64B-aligned byte offset within BO */
+	uint32_t flags;     /* IN: NPU_BIND_* */
+	uint32_t reserved;
+};
+
+struct npu_ioc_submit {
+	uint64_t bindings_ptr; /* IN: user ptr to num_bindings * npu_space_binding */
+	uint32_t graph_handle; /* IN: graph handle owned by this fd */
+	uint32_t num_bindings; /* IN: number of space bindings */
+	uint32_t priority;     /* IN: NPU_PRIO_* */
+	uint32_t flags;        /* IN: NPU_SUBMIT_FLAG_* */
+	uint32_t repeat;       /* IN: repeat count (0/1 = once) */
+	uint32_t fence_id;     /* OUT: fence handle (last fence if repeat > 1) */
+};
+
+struct npu_ioc_submit_batch {
+	uint64_t submits_ptr;    /* IN: user ptr to num_submits * npu_ioc_submit */
+	uint64_t fences_out_ptr; /* IN/OUT: optional user ptr to num_submits * uint32_t */
+	uint32_t num_submits;    /* IN: number of submits */
+	uint32_t flags;          /* IN: NPU_BATCH_* */
+	uint32_t group_fence;    /* OUT: fence covering all submits in batch */
+	uint32_t reserved;
+};
+
+struct npu_ioc_wait {
+	uint32_t fence_id;     /* IN: fence handle */
+	uint32_t timeout_ms;   /* IN: timeout in ms (0 -> default) */
+	int32_t  status;       /* OUT: 0 on completion, -errno on error/timeout */
+	uint32_t core_mask;    /* OUT: bitmask of cores executed on */
+	uint64_t hw_cycles;    /* OUT: hardware execution cycles */
+	uint64_t stall_cycles; /* OUT: hardware DMA stall cycles */
+};
+
+/* IOCTL Command Numbers ------------------------------------------------------------------------ */
+
+#define NPU_IOC_QUERY_DEVICE     _IOR(NPU_IOC_MAGIC, 0x00, struct npu_ioc_device_info)
+#define NPU_IOC_QUERY_STATS      _IOR(NPU_IOC_MAGIC, 0x01, struct npu_ioc_device_stats)
+
+#define NPU_IOC_BO_CREATE        _IOWR(NPU_IOC_MAGIC, 0x10, struct npu_ioc_bo_create)
+#define NPU_IOC_BO_DESTROY       _IOW(NPU_IOC_MAGIC,  0x11, struct npu_ioc_bo_destroy)
+#define NPU_IOC_BO_MAP           _IOWR(NPU_IOC_MAGIC, 0x12, struct npu_ioc_bo_map)
+#define NPU_IOC_BO_SYNC          _IOW(NPU_IOC_MAGIC,  0x13, struct npu_ioc_bo_sync)
+#define NPU_IOC_BO_IMPORT_DMABUF _IOWR(NPU_IOC_MAGIC, 0x14, struct npu_ioc_bo_dmabuf)
+#define NPU_IOC_BO_EXPORT_DMABUF _IOWR(NPU_IOC_MAGIC, 0x15, struct npu_ioc_bo_dmabuf)
+
+#define NPU_IOC_GRAPH_CREATE     _IOWR(NPU_IOC_MAGIC, 0x20, struct npu_ioc_graph_create)
+#define NPU_IOC_GRAPH_DESTROY    _IOW(NPU_IOC_MAGIC,  0x21, struct npu_ioc_graph_destroy)
+
+#define NPU_IOC_SUBMIT           _IOWR(NPU_IOC_MAGIC, 0x30, struct npu_ioc_submit)
+#define NPU_IOC_SUBMIT_BATCH     _IOWR(NPU_IOC_MAGIC, 0x31, struct npu_ioc_submit_batch)
+#define NPU_IOC_WAIT             _IOWR(NPU_IOC_MAGIC, 0x32, struct npu_ioc_wait)
+
+#endif /* _UAPI_LITENPU_H */

@@ -12,9 +12,7 @@
 #ifndef LITENPU_DRV_RUNNER_H
 #define LITENPU_DRV_RUNNER_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_cmd_builder.h"
 #include "litenpu_driver.h"
@@ -85,6 +83,27 @@ typedef struct litenpu_runner litenpu_runner_t;
 
 typedef litenpu_op_t litenpu_op_type_t;
 
+#define LITENPU_RUNNER_MAX_ARENA_SLOTS      8u
+#define LITENPU_RUNNER_FLAG_DMA_COHERENT_IO (1u << 0)
+#define LITENPU_BATCH_FLAG_DMA_COHERENT_IO  LITENPU_RUNNER_FLAG_DMA_COHERENT_IO
+#define LITENPU_BATCH_FLAG_SPREAD           (1u << 1)
+#define LITENPU_BATCH_FLAG_GROUP_WAIT       (1u << 2)
+
+typedef struct {
+    uint32_t        slot_idx;
+    uint32_t        core_id;
+    uint64_t        t0_us;
+    litenpu_fence_t fence;
+    bool            active;
+    bool            sync_direct_out;
+    litenpu_bo_t   *direct_out_bo;
+    void           *direct_out_data;
+    uint32_t        direct_out_bytes;
+    uint32_t        out_copy_mask;
+    litenpu_cmd_graph_t    *prepared_graph;
+    litenpu_binding_table_t prepared_bindings;
+} litenpu_runner_async_t;
+
 /* Runner Lifecycle, Introspection, Execution & Hardware Feasibility APIs ----------------------- */
 
 void     litenpu_runner_cfg_init_default(litenpu_runner_cfg_t *cfg);
@@ -134,6 +153,55 @@ int      litenpu_runner_run(
     size_t               in_bytes,
     void                *out_data,
     size_t               out_bytes,
+    litenpu_run_stats_t *stats_out);
+
+uint32_t litenpu_runner_num_arena_slots(const litenpu_runner_t *runner);
+bool     litenpu_runner_is_pure_hw_single_seg(const litenpu_runner_t *runner);
+
+int      litenpu_runner_prepare_async(
+    litenpu_runner_t          *runner,
+    uint32_t                   slot_idx,
+    const litenpu_runner_in_t *inputs,
+    uint32_t                   num_inputs,
+    litenpu_runner_out_t      *outputs,
+    uint32_t                   num_outputs,
+    uint32_t                   flags,
+    litenpu_runner_async_t    *req_out);
+
+int      litenpu_runner_finish_async(
+    litenpu_runner_t       *runner,
+    litenpu_runner_async_t *req,
+    uint64_t                hw_cyc,
+    uint64_t                stl_cyc,
+    litenpu_run_stats_t    *stats_out);
+
+int      litenpu_runner_submit_async(
+    litenpu_runner_t          *runner,
+    uint32_t                   slot_idx,
+    const litenpu_runner_in_t *inputs,
+    uint32_t                   num_inputs,
+    litenpu_runner_out_t      *outputs,
+    uint32_t                   num_outputs,
+    uint32_t                   flags,
+    litenpu_runner_async_t    *req_out);
+
+int      litenpu_runner_poll_async(
+    litenpu_runner_t       *runner,
+    litenpu_runner_async_t *req);
+
+int      litenpu_runner_wait_async(
+    litenpu_runner_t       *runner,
+    litenpu_runner_async_t *req,
+    litenpu_run_stats_t    *stats_out);
+
+int      litenpu_runner_run_batch_bo(
+    litenpu_runner_t    *runner,
+    litenpu_bo_t        *in_bo,
+    uint32_t             in_frame_stride,
+    litenpu_bo_t        *out_bo,
+    uint32_t             out_frame_stride,
+    uint32_t             batch_size,
+    uint32_t             flags,
     litenpu_run_stats_t *stats_out);
 
 bool     litenpu_runner_can_accel_layer(

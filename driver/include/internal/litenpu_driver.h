@@ -11,15 +11,17 @@
 #ifndef LITENPU_DRV_DRIVER_H
 #define LITENPU_DRV_DRIVER_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_backend.h"
 #include "litenpu_hw_regs.h"
 
 #ifdef __cplusplus
 extern "C" {
+#endif
+
+#ifndef LITENPU_DRV_VERSION
+#define LITENPU_DRV_VERSION 0x00040000u
 #endif
 
 /* Opaque Device Handle & Alignment / Anti-Conflict Helpers ------------------------------------- */
@@ -85,21 +87,63 @@ typedef struct litenpu_bo {
 /* Device Open Configuration (`litenpu_device_cfg_t`) ------------------------------------------- */
 
 typedef struct {
-    uint8_t                  cmdq_ring_order;      /* `0` = `LITENPU_CMDQ_DEFAULT_RING_ORDER` (`10` -> 1024 descs) */
-    bool                     enable_irqs;          /* Enable `IRQ_FENCE_DONE | IRQ_ERR_HALT` & `ops->wait_irq` */
-    bool                     override_dma_timeout; /* When true, program `REG_DMA_TIMEOUT_CYCLES` to `dma_timeout_cycles` */
-    uint32_t                 dma_timeout_cycles;   /* Custom DMA stall watchdog cycles (`0` = disable hardware watchdog) */
-    uint32_t                 default_timeout_ms;   /* Default scheduler/fence wait timeout in milliseconds (`0` = 5000 ms) */
-    const void              *backend_cfg;          /* Optional backend-specific open parameters passed to `ops->open` */
-    litenpu_pool_cfg_t       pools;                /* Optional static zero-malloc metadata & ring pools */
-    litenpu_platform_hooks_t platform_hooks;       /* Optional OS allocator/mutex hooks (auto-populated on Linux) */
+    uint8_t                  cmdq_ring_order;        /* `0` = `LITENPU_CMDQ_DEFAULT_RING_ORDER` (`10` -> 1024 descs) */
+    bool                     enable_irqs;            /* Enable `IRQ_FENCE_DONE | IRQ_ERR_HALT` & `ops->wait_irq` */
+    bool                     override_dma_timeout;   /* When true, program `REG_DMA_TIMEOUT_CYCLES` to `dma_timeout_cycles` */
+    uint32_t                 dma_timeout_cycles;     /* Custom DMA stall watchdog cycles (`0` = disable hardware watchdog) */
+    uint32_t                 default_timeout_ms;     /* Default scheduler/fence wait timeout in milliseconds (`0` = 5000 ms) */
+    uint32_t                 watchdog_stall_ms;      /* Progress-based watchdog stall threshold ms (`0` = use wait timeout_ms) */
+    uint32_t                 max_inflight_dma_cores; /* Bandwidth cap: max concurrent active DMA cores (`0` = unlimited) */
+    const void              *backend_cfg;            /* Optional backend-specific open parameters passed to `ops->open` */
+    litenpu_pool_cfg_t       pools;                  /* Optional static zero-malloc metadata & ring pools */
+    litenpu_platform_hooks_t platform_hooks;         /* Optional OS allocator/mutex hooks (auto-populated on Linux) */
 } litenpu_device_cfg_t;
 
-void litenpu_device_cfg_init_default(litenpu_device_cfg_t *cfg);
+typedef struct {
+    uint32_t abi_version;
+    uint32_t drv_version;
+    uint32_t num_cores;
+    uint32_t tile_m;
+    uint32_t tile_n;
+    uint32_t tile_k;
+    uint32_t simd_k;
+    uint32_t lanes_n;
+    uint32_t dma_bytes;
+    uint32_t feature_mask;
+    uint32_t feature_mask_any;
+    uint32_t dtype_mask;
+    uint8_t  mem_is_device_local;
+    uint8_t  phys_addr_bits;
+    uint8_t  reserved[6];
+    uint64_t mem_total_bytes;
+    uint64_t mem_free_bytes;
+    uint64_t onchip_total_bytes;
+    char     name[32];
+} litenpu_device_info_t;
+
+typedef struct {
+    uint32_t num_cores;
+    uint32_t watchdog_resets;
+    uint64_t submitted_jobs;
+    uint64_t completed_jobs;
+    uint64_t failed_jobs;
+    uint32_t active_jobs;
+    uint32_t peak_qdepth;
+    uint64_t total_hw_cycles;
+    uint64_t total_stall_cycles;
+    uint64_t per_core_completed[LITENPU_MAX_CORES];
+} litenpu_device_stats_t;
+
+LITENPU_API void litenpu_device_cfg_init_default(litenpu_device_cfg_t *cfg);
 
 /* Unified Device Open / Close / Core Discovery & Soft Reset ------------------------------------ */
 
-int  litenpu_open_uri(
+LITENPU_API int  litenpu_open(
+    const char                 *uri,
+    const litenpu_device_cfg_t *cfg,
+    litenpu_device_t          **dev_out);
+
+LITENPU_API int  litenpu_open_uri(
     const char                 *uri,
     const litenpu_device_cfg_t *cfg,
     litenpu_device_t          **dev_out);
@@ -111,9 +155,9 @@ int  litenpu_open_with_backend(
     const litenpu_device_cfg_t  *cfg,
     litenpu_device_t           **dev_out);
 
-void litenpu_close(litenpu_device_t *dev);
+LITENPU_API void litenpu_close(litenpu_device_t *dev);
 
-uint32_t litenpu_get_num_cores(const litenpu_device_t *dev);
+LITENPU_API uint32_t litenpu_get_num_cores(const litenpu_device_t *dev);
 
 int  litenpu_get_core_caps(
     const litenpu_device_t *dev,
@@ -122,9 +166,13 @@ int  litenpu_get_core_caps(
 
 int  litenpu_soft_reset_core(litenpu_device_t *dev, uint32_t core_id);
 
+LITENPU_API int  litenpu_get_device_info(litenpu_device_t *dev, litenpu_device_info_t *info_out);
+LITENPU_API int  litenpu_get_device_stats(litenpu_device_t *dev, litenpu_device_stats_t *stats_out);
+int  litenpu_device_reset(litenpu_device_t *dev);
+
 /* 64-Bit Buffer Object (`litenpu_bo_t`) Allocation, Subview Slicing & Sync API ----------------- */
 
-int  litenpu_bo_alloc(
+LITENPU_API int  litenpu_bo_alloc(
     litenpu_device_t      *dev,
     litenpu_bo_partition_t partition,
     uint64_t               size_bytes,
@@ -160,33 +208,27 @@ int  litenpu_bo_import_external(
     uint64_t               size_bytes,
     litenpu_bo_t         **bo_out);
 
-const char *litenpu_strerror(int err_code);
+LITENPU_API const char *litenpu_strerror(int err_code);
 
-int  litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo);
+LITENPU_API int  litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo);
 
-int  litenpu_bo_sync(litenpu_device_t *dev, litenpu_bo_t *bo, uint32_t dir);
+LITENPU_API int  litenpu_bo_sync(litenpu_device_t *dev, litenpu_bo_t *bo, uint32_t dir);
 
-int  litenpu_bo_sync_range(
+LITENPU_API int  litenpu_bo_sync_range(
     litenpu_device_t *dev,
     litenpu_bo_t     *bo,
     uint64_t          offset_bytes,
     uint64_t          size_bytes,
     uint32_t          dir);
 
-static inline void *litenpu_bo_host_ptr(const litenpu_bo_t *bo)
-{
-    return (bo != NULL) ? bo->host_ptr : NULL;
-}
+LITENPU_API void    *litenpu_bo_host_ptr(const litenpu_bo_t *bo);
 
 static inline litenpu_dev_addr_t litenpu_bo_dev_addr(const litenpu_bo_t *bo)
 {
     return (bo != NULL) ? bo->dev_addr : LITENPU_DEV_ADDR_INVALID;
 }
 
-static inline uint64_t litenpu_bo_size(const litenpu_bo_t *bo)
-{
-    return (bo != NULL) ? bo->size_bytes : 0ULL;
-}
+LITENPU_API uint64_t litenpu_bo_size(const litenpu_bo_t *bo);
 
 static inline uint64_t litenpu_bo_sub_offset(const litenpu_bo_t *bo)
 {

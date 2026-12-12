@@ -35,6 +35,7 @@ BACKEND_SRCS := \
 	$(HERE)/backends/linux_platform.c \
 	$(HERE)/backends/linux_backends_init.c \
 	$(HERE)/backends/linux_file_io.c \
+	$(HERE)/backends/backend_npu_dev.c \
 	$(HERE)/backends/backend_linux_uio.c \
 	$(HERE)/backends/backend_pcie.c \
 	$(HERE)/backends/backend_mock.c \
@@ -44,9 +45,10 @@ COMMON_OBJS  := $(patsubst $(HERE)/common/%.c,$(OBJ_DIR)/common_%.o,$(COMMON_SRC
 BACKEND_OBJS := $(patsubst $(HERE)/backends/%.c,$(OBJ_DIR)/backend_%.o,$(BACKEND_SRCS))
 LIB_OBJS     := $(COMMON_OBJS) $(BACKEND_OBJS)
 
-COMMON_CFLAGS  := -std=c99 -D_FILE_OFFSET_BITS=64 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/common $(EXTRA_CFLAGS)
-BACKEND_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/common -I$(HERE)/backends $(EXTRA_CFLAGS)
+COMMON_CFLAGS  := -std=c99 -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common $(EXTRA_CFLAGS)
+BACKEND_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common -I$(HERE)/backends -I$(HERE)/kernel/include $(EXTRA_CFLAGS)
 TOOL_CFLAGS    := -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -Wall -Wextra -Werror -I$(HERE)/include $(EXTRA_CFLAGS)
+ADAPTER_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include $(EXTRA_CFLAGS)
 ADAPTER_CXXFLAGS := -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(REPO_ROOT)/adapters/executorch $(EXTRA_CXXFLAGS)
 LDFLAGS_SHARED := -shared -fPIC -pthread -lm $(EXTRA_LDFLAGS)
 
@@ -89,17 +91,17 @@ $(OBJ_DIR)/backend_%.o: $(HERE)/backends/%.c | $(OBJ_DIR)
 $(LIB_STATIC): $(LIB_OBJS) | $(OUT_DIR)
 	$(AR) rcs $@ $(LIB_OBJS)
 
-$(LIB_SHARED): $(LIB_OBJS) | $(OUT_DIR)
-	$(CC) -shared -Wl,-soname,liblitenpu.so -o $@ $(LIB_OBJS) -pthread -lm $(EXTRA_LDFLAGS)
+$(LIB_SHARED): $(LIB_OBJS) $(HERE)/liblitenpu.map | $(OUT_DIR)
+	$(CC) -shared -Wl,-soname,liblitenpu.so -Wl,--version-script=$(HERE)/liblitenpu.map -o $@ $(LIB_OBJS) -pthread -lm $(EXTRA_LDFLAGS)
 
 $(DIAG_OBJ): $(DIAG_SRC) | $(OBJ_DIR)
 	$(CC) $(TOOL_CFLAGS) -c $< -o $@
 
-$(DIAG_BIN): $(DIAG_OBJ) $(LIB_STATIC) | $(OUT_DIR)
-	$(CC) -O2 -o $@ $(DIAG_OBJ) $(LIB_STATIC) -pthread -lm $(EXTRA_LDFLAGS)
+$(DIAG_BIN): $(DIAG_OBJ) $(LIB_SHARED) | $(OUT_DIR)
+	$(CC) -O2 -o $@ $(DIAG_OBJ) -L$(OUT_DIR) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib' -llitenpu -pthread -lm $(EXTRA_LDFLAGS)
 
 $(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) | $(OBJ_DIR)
-	$(CC) $(BACKEND_CFLAGS) -I$(REPO_ROOT)/adapters/onnxruntime -c $< -o $@
+	$(CC) $(ADAPTER_CFLAGS) -I$(REPO_ROOT)/adapters/onnxruntime -c $< -o $@
 
 $(ORT_PLUGIN_SO): $(ORT_PLUGIN_OBJ) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) $(LDFLAGS_SHARED) -Wl,-rpath,'$$ORIGIN' -o $@ $(ORT_PLUGIN_OBJ) -L$(OUT_DIR) -llitenpu

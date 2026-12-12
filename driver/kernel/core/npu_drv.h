@@ -1,0 +1,289 @@
+/* SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0 */
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ *
+ * Internal header for the LiteNPU resident Linux kernel driver (`/dev/npu`).
+ */
+
+#ifndef _NPU_DRV_H
+#define _NPU_DRV_H
+
+#include <linux/atomic.h>
+#include <linux/cdev.h>
+#include <linux/device.h>
+#include <linux/dma-mapping.h>
+#include <linux/fs.h>
+#include <linux/idr.h>
+#include <linux/kref.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+#include <linux/wait.h>
+
+#include "uapi/litenpu.h"
+#include "litenpu_driver.h"
+#include "litenpu_hw_regs.h"
+#include "litenpu_scheduler.h"
+
+#ifdef CONFIG_DEBUG_FS
+#include <linux/dentry.h>
+#endif
+
+#define NPU_MAX_DEVICES 16
+
+struct npu_dev;
+struct npu_file;
+struct npu_bo;
+
+struct npu_transport_ops {
+	const char *name;
+
+	u32  (*reg_read32)(struct npu_dev *nd, u32 core_id, u32 offset);
+	void (*reg_write32)(struct npu_dev *nd, u32 core_id, u32 offset, u32 val);
+
+	int  (*bo_alloc)(struct npu_dev *nd, struct npu_bo *bo);
+	void (*bo_free)(struct npu_dev *nd, struct npu_bo *bo);
+	int  (*bo_mmap)(struct npu_dev *nd, struct npu_bo *bo, struct vm_area_struct *vma);
+
+	int  (*prep_for_device)(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, u32 dir);
+	int  (*finish_for_cpu)(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, u32 dir);
+
+	int  (*async_h2c)(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, void **token);
+	int  (*async_c2h)(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, void **token);
+	int  (*wait_dma)(struct npu_dev *nd, void *token, u32 timeout_ms);
+
+	u64  (*get_dma_phys_offset)(struct npu_dev *nd, u32 core_id);
+};
+
+struct npu_core_hw {
+	void __iomem   *csr_base;
+	int             irq;
+	bool            irq_requested;
+	struct npu_dev *nd;
+	u32             core_id;
+	u32             last_perf_cyc;
+	u32             last_stall_cyc;
+	u64             total_hw_cycles;
+	u64             total_stall_cycles;
+};
+
+struct npu_mem_block {
+	struct list_head list;
+	u64              offset;
+	u64              size;
+	bool             used;
+};
+
+struct npu_kmem_alloc {
+	struct list_head list;
+	u64              dev_addr;
+	u64              phys_addr;
+	u64              size;
+	void            *kvaddr;
+};
+
+struct npu_dev {
+	struct device                  *dev;
+	struct device                  *chrdev;
+	struct cdev                     cdev;
+	dev_t                           devt;
+	int                             dev_index;
+	bool                            cdev_added;
+	bool                            chrdev_created;
+
+	const struct npu_transport_ops *transport;
+	void                           *bus_priv;
+
+	u32                             num_cores;
+	u32                             num_irqs;
+	struct npu_core_hw              cores[LITENPU_MAX_CORES];
+
+	u64                             dma_phys_offset;
+	bool                            dma_coherent;
+	u8                              mem_is_device_local;
+	u8                              phys_addr_bits;
+
+	u64                             pool_phys_base;
+	u64                             pool_size;
+	void                           *pool_vaddr;
+	bool                            has_reserved_pool;
+	struct mutex                    pool_lock;
+	struct list_head                pool_blocks;
+	struct list_head                kmem_allocs;
+	u64                             mem_total_bytes;
+	u64                             mem_free_bytes;
+	u64                             per_fd_quota_bytes;
+
+	u32                             hw_abi_version;
+	u32                             tile_m;
+	u32                             tile_n;
+	u32                             tile_k;
+	u32                             simd_k;
+	u32                             lanes_n;
+	u32                             dma_bytes;
+	u32                             feature_mask;
+	u32                             feature_mask_any;
+	u32                             dtype_mask;
+	u64                             onchip_per_core_bytes;
+	u64                             onchip_total_bytes;
+
+	litenpu_device_t               *ldev;
+	litenpu_backend_ops_t           backend_ops;
+
+	struct mutex                    obj_lock;
+	struct idr                      bo_idr;
+	struct idr                      graph_idr;
+	struct idr                      fence_idr;
+
+	spinlock_t                      irq_lock;
+	wait_queue_head_t               irq_wq;
+	atomic_t                        irq_seq;
+	atomic_t                        irq_pending_mask;
+
+#ifdef CONFIG_DEBUG_FS
+	struct dentry                  *debugfs_dir;
+#endif
+};
+
+struct npu_file {
+	struct kref      refcount;
+	struct npu_dev  *nd;
+	struct list_head bo_list;
+	struct list_head graph_list;
+	struct list_head fence_list;
+	u64              mem_bytes;
+	bool             closing;
+};
+
+struct npu_bo {
+	struct kref      refcount;
+	struct npu_dev  *nd;
+	struct npu_file *owner;
+	struct list_head file_node;
+	u32              handle;
+	u32              flags;
+	u32              space_hint;
+	u64              size;
+	u64              alloc_size;
+	u64              phys_addr;
+	u64              dev_addr;
+	void            *kvaddr;
+	u64              pool_off;
+	dma_addr_t       dma_handle;
+	bool             is_dma_alloc;
+};
+
+struct npu_graph {
+	struct kref             refcount;
+	struct npu_dev         *nd;
+	struct npu_file        *owner;
+	struct list_head        file_node;
+	u32                     handle;
+	u32                     num_descs;
+	u32                     num_relocs;
+	u32                     required_features;
+	u32                     used_space_mask;
+	u64                     min_space_bytes[LITENPU_NUM_BINDABLE_SPACES];
+	litenpu_hw_tile_desc_t *descs;
+	litenpu_graph_reloc_t  *relocs;
+	litenpu_cmd_graph_t     cmd_graph;
+};
+
+struct npu_fence_bo_ref {
+	struct npu_bo *bo;
+	u64            offset;
+	u64            len;
+	u32            bind_flags;
+};
+
+struct npu_hw_fence_item {
+	litenpu_fence_t fence;
+	u64             start_hw_cycles;
+	u64             start_stall_cycles;
+	u64             end_hw_cycles;
+	u64             end_stall_cycles;
+	u64             hw_cycles;
+	u64             stall_cycles;
+	int             status;
+	bool            done;
+};
+
+struct npu_fence_entry {
+	struct npu_dev           *nd;
+	struct npu_file          *owner;
+	struct list_head          file_node;
+	u32                       fence_id;
+	u32                       num_hw_fences;
+	struct npu_hw_fence_item *hw_fences;
+	struct npu_hw_fence_item  inline_fence;
+	u32                       num_bo_refs;
+	struct npu_fence_bo_ref  *bo_refs;
+};
+
+/* Core lifecycle & shared entry points --------------------------------------------------------- */
+
+int  npu_core_register(struct npu_dev *nd);
+void npu_core_unregister(struct npu_dev *nd);
+void npu_file_put(struct npu_file *nf);
+
+/* Memory pool & BO management (npu_mem.c) ------------------------------------------------------ */
+
+int  npu_pool_init(struct npu_dev *nd);
+void npu_pool_destroy(struct npu_dev *nd);
+int  npu_pool_alloc_region(struct npu_dev *nd, u64 size, u64 align,
+			   u64 *off_out, u64 *phys_out, u64 *dev_out, void **kvaddr_out);
+void npu_pool_free_region(struct npu_dev *nd, u64 off);
+
+int  npu_kmem_alloc(struct npu_dev *nd, u64 size, u64 align,
+		    litenpu_dev_addr_t *dev_addr_out, void **host_ptr_out);
+void npu_kmem_free(struct npu_dev *nd, litenpu_dev_addr_t dev_addr,
+		   void *host_ptr, u64 size);
+
+void npu_bo_get(struct npu_bo *bo);
+void npu_bo_put(struct npu_bo *bo);
+struct npu_bo *npu_bo_lookup_get(struct npu_file *nf, u32 handle, int *err_out);
+
+long npu_ioctl_bo_create(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_bo_destroy(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_bo_map(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long arg);
+int  npu_bo_mmap(struct file *filp, struct vm_area_struct *vma);
+void npu_mem_release_file(struct npu_file *nf);
+
+/* Graph creation & validation (npu_graph.c) ---------------------------------------------------- */
+
+void npu_graph_get(struct npu_graph *g);
+void npu_graph_put(struct npu_graph *g);
+struct npu_graph *npu_graph_lookup_get(struct npu_file *nf, u32 handle, int *err_out);
+
+long npu_ioctl_graph_create(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_graph_destroy(struct npu_file *nf, unsigned long arg);
+void npu_graph_release_file(struct npu_file *nf);
+
+/* Queue, scheduler glue, IRQ & wait (npu_queue.c / npu_ops.c) ---------------------------------- */
+
+void npu_init_backend_ops(struct npu_dev *nd);
+void npu_init_platform_hooks(litenpu_platform_hooks_t *hooks);
+
+int  npu_queue_init(struct npu_dev *nd);
+void npu_queue_shutdown(struct npu_dev *nd);
+void npu_core_handle_irq(struct npu_dev *nd, u32 core_id);
+
+long npu_ioctl_query_device(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_submit(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_wait(struct npu_file *nf, unsigned long arg);
+__poll_t npu_queue_poll(struct file *filp, struct poll_table_struct *wait);
+void npu_queue_release_file(struct npu_file *nf);
+
+int  npu_errno_from_litenpu(int rc);
+
+/* Platform bus driver exported to module init (npu_platform.c) --------------------------------- */
+
+extern struct platform_driver npu_platform_driver;
+
+#endif /* _NPU_DRV_H */

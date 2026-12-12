@@ -12,9 +12,7 @@
 #ifndef LITENPU_DRV_CMD_BUILDER_H
 #define LITENPU_DRV_CMD_BUILDER_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_backend.h"
 #include "litenpu_driver.h"
@@ -26,10 +24,12 @@ extern "C" {
 
 /* Fixed-Point Requantization & Weight / Epilogue Table Packing APIs ---------------------------- */
 
+#ifndef __KERNEL__
 int litenpu_quantize_multiplier_f32(
     float    real_multiplier,
     int32_t *mult_out,
     uint8_t *rshift_out);
+#endif
 
 uint64_t litenpu_packed_weights_i8_bytes(
     const litenpu_core_caps_t *caps,
@@ -210,6 +210,7 @@ typedef struct {
     uint32_t                required_features; /* Accumulated `LITENPU_FEAT_*` mask */
     uint32_t                used_space_mask;   /* Bitmask of `AddrSpaceID`s referenced (`bits 0..7`) */
     bool                    finalized;         /* True after `litenpu_cmd_graph_finalize` succeeds */
+    uint32_t                kernel_graph_handle; /* Non-zero handle when cached by `/dev/npu` kernel driver */
 } litenpu_cmd_graph_t;
 
 int  litenpu_cmd_graph_init(
@@ -593,6 +594,7 @@ int litenpu_emit_dma_2d(litenpu_cmd_builder_t *b, const litenpu_dma_2d_params_t 
 
 /* Freestanding Bit-Exact CPU Quantization & Operator Fallback Helpers -------------------------- */
 
+#ifndef __KERNEL__
 int litenpu_cpu_quantize_f32(
     const float    *src_f32,
     void           *dst_q,
@@ -608,6 +610,7 @@ int litenpu_cpu_dequantize_f32(
     float           scale,
     int32_t         zero_point,
     litenpu_dtype_t src_dtype);
+#endif
 
 typedef struct {
     litenpu_op_t               op_type;

@@ -9,6 +9,7 @@
 
 #include "litenpu_et_backend.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -57,7 +58,6 @@ bool to_c_tensor_view(const TensorView &src, litenpu_tensor_view_t *dst) noexcep
         return false;
     }
     dst->data       = src.data;
-    dst->phys_addr  = src.phys_addr;
     dst->dtype      = mapped_dt;
     dst->ndim       = src.ndim;
     dst->scale      = src.scale;
@@ -85,6 +85,7 @@ litenpu_fallback_policy_t parse_fallback_policy(const std::string &val) noexcept
 bool LiteNPUBackend::is_available() const noexcept
 {
     static const char *const kProbeUris[] = {
+        "npu://",
         "uio://",
         "pcie://",
         "baremetal://",
@@ -132,7 +133,12 @@ int LiteNPUBackend::init(
             cfg.fallback_policy = parse_fallback_policy(spec.value);
             has_explicit_policy = true;
         } else if (spec.key == "preferred_core") {
-            cfg.preferred_core = static_cast<uint32_t>(std::strtoul(spec.value.c_str(), nullptr, 0));
+            static bool s_warned_preferred_core = false;
+            if (!s_warned_preferred_core) {
+                s_warned_preferred_core = true;
+                std::fprintf(stderr,
+                             "[LiteNPU ExecuTorch] Warning: CompileSpec 'preferred_core' is deprecated and ignored.\n");
+            }
         } else if (spec.key == "timeout_ms") {
             cfg.timeout_ms = static_cast<uint32_t>(std::strtoul(spec.value.c_str(), nullptr, 0));
         } else if (spec.key == "enable_hw_baking") {
@@ -356,7 +362,6 @@ bool LiteNPUETBackend::is_available() const
     for (size_t i = 0; i < total; ++i) {
         const auto &t = args[i]->toTensor();
         views[i].data      = t.mutable_data_ptr();
-        views[i].phys_addr = LITENPU_DEV_ADDR_INVALID;
         views[i].dtype     = map_et_scalar_type(t.scalar_type());
         views[i].ndim      = static_cast<uint32_t>(t.dim());
         const size_t elem_b = static_cast<size_t>(t.element_size());

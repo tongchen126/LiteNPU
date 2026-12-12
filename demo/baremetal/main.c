@@ -68,6 +68,70 @@ typedef struct {
 
 int main(void);
 
+#ifdef CONFIG_CPU_HAS_INTERRUPT
+#if defined(NPU_BRIDGE_INTERRUPT) && defined(CSR_NPU_BRIDGE_EV_PENDING_ADDR)
+static volatile uint32_t g_bridge_doorbell_irq_seen = 0u;
+static void demo_bridge_isr(void)
+{
+    uint32_t pend = npu_bridge_ev_pending_read();
+    g_bridge_doorbell_irq_seen = 1u;
+    if (pend != 0u) {
+        npu_bridge_ev_pending_write(pend);
+    }
+}
+#endif
+
+#if defined(CSR_TIMER0_BASE) && defined(TIMER0_INTERRUPT) && defined(CSR_TIMER0_EV_PENDING_ADDR)
+static void demo_timer0_isr(void)
+{
+    uint32_t tp = timer0_ev_pending_read();
+    if (tp != 0u) {
+        timer0_ev_pending_write(tp);
+    }
+}
+#endif
+
+#if defined(LITENPU_INTERRUPT)  || defined(LITENPU1_INTERRUPT) || \
+    defined(LITENPU2_INTERRUPT) || defined(LITENPU3_INTERRUPT) || \
+    defined(LITENPU4_INTERRUPT) || defined(LITENPU5_INTERRUPT) || \
+    defined(LITENPU6_INTERRUPT) || defined(LITENPU7_INTERRUPT)
+static void demo_litenpu_handle_core_irq(uint32_t core_id, uint32_t base)
+{
+    uint32_t st = csr_read_simple((unsigned long)(base + LITENPU_REG_IRQ_STATUS));
+    if ((st & LITENPU_IRQ_ALL_MASK) != 0u) {
+        csr_write_simple(st & LITENPU_IRQ_ALL_MASK,
+                         (unsigned long)(base + LITENPU_REG_IRQ_STATUS));
+    }
+    litenpu_bm_notify_irq(1u << core_id);
+}
+#endif
+
+#if defined(LITENPU_INTERRUPT) && defined(CSR_LITENPU_BASE)
+static void demo_litenpu0_isr(void) { demo_litenpu_handle_core_irq(0u, (uint32_t)CSR_LITENPU_BASE); }
+#endif
+#if defined(LITENPU1_INTERRUPT) && defined(CSR_LITENPU1_BASE)
+static void demo_litenpu1_isr(void) { demo_litenpu_handle_core_irq(1u, (uint32_t)CSR_LITENPU1_BASE); }
+#endif
+#if defined(LITENPU2_INTERRUPT) && defined(CSR_LITENPU2_BASE)
+static void demo_litenpu2_isr(void) { demo_litenpu_handle_core_irq(2u, (uint32_t)CSR_LITENPU2_BASE); }
+#endif
+#if defined(LITENPU3_INTERRUPT) && defined(CSR_LITENPU3_BASE)
+static void demo_litenpu3_isr(void) { demo_litenpu_handle_core_irq(3u, (uint32_t)CSR_LITENPU3_BASE); }
+#endif
+#if defined(LITENPU4_INTERRUPT) && defined(CSR_LITENPU4_BASE)
+static void demo_litenpu4_isr(void) { demo_litenpu_handle_core_irq(4u, (uint32_t)CSR_LITENPU4_BASE); }
+#endif
+#if defined(LITENPU5_INTERRUPT) && defined(CSR_LITENPU5_BASE)
+static void demo_litenpu5_isr(void) { demo_litenpu_handle_core_irq(5u, (uint32_t)CSR_LITENPU5_BASE); }
+#endif
+#if defined(LITENPU6_INTERRUPT) && defined(CSR_LITENPU6_BASE)
+static void demo_litenpu6_isr(void) { demo_litenpu_handle_core_irq(6u, (uint32_t)CSR_LITENPU6_BASE); }
+#endif
+#if defined(LITENPU7_INTERRUPT) && defined(CSR_LITENPU7_BASE)
+static void demo_litenpu7_isr(void) { demo_litenpu_handle_core_irq(7u, (uint32_t)CSR_LITENPU7_BASE); }
+#endif
+#endif /* CONFIG_CPU_HAS_INTERRUPT */
+
 /* Zero-Heap UART String & Integer Formatting Helpers ------------------------------------------- */
 
 static void demo_uart_putc(char c)
@@ -374,8 +438,76 @@ int main(void)
     uint32_t                i;
 
 #ifdef CONFIG_CPU_HAS_INTERRUPT
-    irq_setmask(0u);
-    irq_setie(1u);
+    {
+        unsigned int irq_mask = 0u;
+        if (irq_attach) {
+#if defined(CSR_TIMER0_BASE) && defined(TIMER0_INTERRUPT) && defined(CSR_TIMER0_EV_PENDING_ADDR)
+            (void)irq_attach(TIMER0_INTERRUPT, demo_timer0_isr);
+#endif
+#if defined(LITENPU_INTERRUPT) && defined(CSR_LITENPU_BASE)
+            (void)irq_attach(LITENPU_INTERRUPT, demo_litenpu0_isr);
+#endif
+#if defined(LITENPU1_INTERRUPT) && defined(CSR_LITENPU1_BASE)
+            (void)irq_attach(LITENPU1_INTERRUPT, demo_litenpu1_isr);
+#endif
+#if defined(LITENPU2_INTERRUPT) && defined(CSR_LITENPU2_BASE)
+            (void)irq_attach(LITENPU2_INTERRUPT, demo_litenpu2_isr);
+#endif
+#if defined(LITENPU3_INTERRUPT) && defined(CSR_LITENPU3_BASE)
+            (void)irq_attach(LITENPU3_INTERRUPT, demo_litenpu3_isr);
+#endif
+#if defined(LITENPU4_INTERRUPT) && defined(CSR_LITENPU4_BASE)
+            (void)irq_attach(LITENPU4_INTERRUPT, demo_litenpu4_isr);
+#endif
+#if defined(LITENPU5_INTERRUPT) && defined(CSR_LITENPU5_BASE)
+            (void)irq_attach(LITENPU5_INTERRUPT, demo_litenpu5_isr);
+#endif
+#if defined(LITENPU6_INTERRUPT) && defined(CSR_LITENPU6_BASE)
+            (void)irq_attach(LITENPU6_INTERRUPT, demo_litenpu6_isr);
+#endif
+#if defined(LITENPU7_INTERRUPT) && defined(CSR_LITENPU7_BASE)
+            (void)irq_attach(LITENPU7_INTERRUPT, demo_litenpu7_isr);
+#endif
+#if defined(NPU_BRIDGE_INTERRUPT) && defined(CSR_NPU_BRIDGE_EV_PENDING_ADDR)
+            (void)irq_attach(NPU_BRIDGE_INTERRUPT, demo_bridge_isr);
+#endif
+        }
+#ifdef UART_INTERRUPT
+        irq_mask |= (1u << UART_INTERRUPT);
+#endif
+#ifdef TIMER0_INTERRUPT
+        irq_mask |= (1u << TIMER0_INTERRUPT);
+#endif
+#ifdef LITENPU_INTERRUPT
+        irq_mask |= (1u << LITENPU_INTERRUPT);
+#endif
+#ifdef LITENPU1_INTERRUPT
+        irq_mask |= (1u << LITENPU1_INTERRUPT);
+#endif
+#ifdef LITENPU2_INTERRUPT
+        irq_mask |= (1u << LITENPU2_INTERRUPT);
+#endif
+#ifdef LITENPU3_INTERRUPT
+        irq_mask |= (1u << LITENPU3_INTERRUPT);
+#endif
+#ifdef LITENPU4_INTERRUPT
+        irq_mask |= (1u << LITENPU4_INTERRUPT);
+#endif
+#ifdef LITENPU5_INTERRUPT
+        irq_mask |= (1u << LITENPU5_INTERRUPT);
+#endif
+#ifdef LITENPU6_INTERRUPT
+        irq_mask |= (1u << LITENPU6_INTERRUPT);
+#endif
+#ifdef LITENPU7_INTERRUPT
+        irq_mask |= (1u << LITENPU7_INTERRUPT);
+#endif
+#ifdef NPU_BRIDGE_INTERRUPT
+        irq_mask |= (1u << NPU_BRIDGE_INTERRUPT);
+#endif
+        irq_setmask(irq_mask);
+        irq_setie(1u);
+    }
 #endif
 #ifdef CSR_UART_BASE
     uart_init();
@@ -395,6 +527,9 @@ int main(void)
 
     litenpu_device_cfg_init_default(&dev_cfg);
     dev_cfg.backend_cfg = &bm_cfg;
+#if defined(CONFIG_CPU_HAS_INTERRUPT) && defined(LITENPU_INTERRUPT)
+    dev_cfg.enable_irqs = true;
+#endif
 
     rc = litenpu_open_uri("baremetal://0", &dev_cfg, &dev);
     if (rc != LITENPU_OK || dev == NULL) {
@@ -631,25 +766,37 @@ int main(void)
 
     /* Phase 3: Continuous External FPGA Wishbone Component Service Loop ------------------------ */
 #ifdef CSR_NPU_BRIDGE_BASE
+#ifdef CSR_NPU_BRIDGE_IN_BUF_ADDR1_ADDR
+#  define DEMO_BM_BRIDGE_SLOTS 2u
+#else
+#  define DEMO_BM_BRIDGE_SLOTS 1u
+#endif
     if (litenpu_runner_num_inputs(runner) == 1u &&
         litenpu_runner_num_outputs(runner) == 1u &&
         in_info.byte_size > 0u &&
         out_info.byte_size > 0u) {
-        uint32_t      batch_size       = npu_bridge_batch_size_read();
-        uint32_t      sample_in_bytes  = in_info.byte_size;
-        uint32_t      sample_out_bytes = out_info.byte_size;
+        uint32_t      batch_size         = npu_bridge_batch_size_read();
+        uint32_t      sample_in_bytes    = in_info.byte_size;
+        uint32_t      sample_out_bytes   = out_info.byte_size;
         uint32_t      in_total_bytes;
         uint32_t      out_total_bytes;
         uint32_t      total_out_words;
         uint32_t      in_alloc_bytes;
         uint32_t      out_alloc_bytes;
-        litenpu_bo_t *in_bo            = NULL;
-        litenpu_bo_t *out_bo           = NULL;
+        litenpu_bo_t *in_bo[DEMO_BM_BRIDGE_SLOTS];
+        litenpu_bo_t *out_bo[DEMO_BM_BRIDGE_SLOTS];
+        bool          zero_copy_coherent;
         uint32_t      period_cyc;
         uint32_t      clock_hz;
         uint32_t      interval_s;
-        uint32_t      last_seq         = 0u;
-        uint32_t      batch_num        = 0u;
+        uint32_t      last_seq           = 0u;
+        uint32_t      batch_num          = 0u;
+        uint32_t      s;
+
+        for (s = 0u; s < DEMO_BM_BRIDGE_SLOTS; ++s) {
+            in_bo[s]  = NULL;
+            out_bo[s] = NULL;
+        }
 
         if (batch_size == 0u) {
             batch_size = 4u;
@@ -684,20 +831,25 @@ int main(void)
             out_alloc_bytes = 64u;
         }
 
-        rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)in_alloc_bytes, &in_bo);
-        if (rc == LITENPU_OK) {
-            rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)out_alloc_bytes, &out_bo);
+        rc = LITENPU_OK;
+        for (s = 0u; s < DEMO_BM_BRIDGE_SLOTS && rc == LITENPU_OK; ++s) {
+            rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)in_alloc_bytes, &in_bo[s]);
+            if (rc == LITENPU_OK) {
+                rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)out_alloc_bytes, &out_bo[s]);
+            }
         }
-        if (rc != LITENPU_OK || in_bo == NULL || out_bo == NULL) {
+        if (rc != LITENPU_OK) {
             demo_uart_puts("[WB-BRIDGE] FAIL BO alloc rc=");
             demo_uart_put_i32((int32_t)rc);
             demo_uart_putc('\n');
             demo_uart_sync();
-            if (in_bo != NULL) {
-                (void)litenpu_bo_free(dev, in_bo);
-            }
-            if (out_bo != NULL) {
-                (void)litenpu_bo_free(dev, out_bo);
+            for (s = 0u; s < DEMO_BM_BRIDGE_SLOTS; ++s) {
+                if (in_bo[s] != NULL) {
+                    (void)litenpu_bo_free(dev, in_bo[s]);
+                }
+                if (out_bo[s] != NULL) {
+                    (void)litenpu_bo_free(dev, out_bo[s]);
+                }
             }
             litenpu_runner_destroy(runner);
             litenpu_close(dev);
@@ -705,25 +857,46 @@ int main(void)
             }
         }
 
-        {
-            uint8_t *ob = (uint8_t *)litenpu_bo_host_ptr(out_bo);
+        for (s = 0u; s < DEMO_BM_BRIDGE_SLOTS; ++s) {
+            uint8_t *ob = (uint8_t *)litenpu_bo_host_ptr(out_bo[s]);
             for (i = 0u; i < out_alloc_bytes; ++i) {
                 ob[i] = 0u;
             }
-            (void)litenpu_bo_sync(dev, out_bo, LITENPU_SYNC_TO_DEV);
+            (void)litenpu_bo_sync(dev, out_bo[s], LITENPU_SYNC_TO_DEV);
         }
+
+        zero_copy_coherent = litenpu_runner_is_pure_hw_single_seg(runner) &&
+                             ((sample_in_bytes & 63u) == 0u) &&
+                             ((sample_out_bytes & 63u) == 0u);
 
         /* Reset feeder state cleanly in case firmware was reloaded over an active FPGA bitstream. */
         npu_bridge_svc_ctrl_write(4u);
         npu_bridge_svc_ctrl_write(0u);
         npu_bridge_done_seq_write(0u);
         npu_bridge_doorbell_seq_write(0u);
-        npu_bridge_in_buf_addr_write((uint32_t)(uintptr_t)litenpu_bo_host_ptr(in_bo));
-        npu_bridge_out_buf_addr_write((uint32_t)(uintptr_t)litenpu_bo_host_ptr(out_bo));
+        npu_bridge_in_buf_addr_write((uint32_t)(uintptr_t)litenpu_bo_host_ptr(in_bo[0]));
+        npu_bridge_out_buf_addr_write((uint32_t)(uintptr_t)litenpu_bo_host_ptr(out_bo[0]));
+#ifdef CSR_NPU_BRIDGE_IN_BUF_ADDR1_ADDR
+        npu_bridge_in_buf_addr1_write((uint32_t)(uintptr_t)litenpu_bo_host_ptr(in_bo[1]));
+#endif
+#ifdef CSR_NPU_BRIDGE_OUT_BUF_ADDR1_ADDR
+        npu_bridge_out_buf_addr1_write((uint32_t)(uintptr_t)litenpu_bo_host_ptr(out_bo[1]));
+#endif
         npu_bridge_doorbell_wb_addr_write((uint32_t)CSR_NPU_BRIDGE_DOORBELL_SEQ_ADDR);
         npu_bridge_sample_in_bytes_write(sample_in_bytes);
         npu_bridge_sample_out_bytes_write(sample_out_bytes);
         npu_bridge_batch_size_write(batch_size);
+#ifdef CSR_NPU_BRIDGE_EV_PENDING_ADDR
+        {
+            uint32_t pend = npu_bridge_ev_pending_read();
+            if (pend != 0u) {
+                npu_bridge_ev_pending_write(pend);
+            }
+        }
+#endif
+#ifdef CSR_NPU_BRIDGE_EV_ENABLE_ADDR
+        npu_bridge_ev_enable_write(1u);
+#endif
 
         period_cyc = npu_bridge_period_cycles_read();
 #ifdef CONFIG_CLOCK_FREQUENCY
@@ -736,136 +909,232 @@ int main(void)
         demo_uart_puts("[WB-BRIDGE] ready batch_size=");
         demo_uart_put_u32(batch_size);
         demo_uart_puts(" in_addr=");
-        demo_uart_put_hex32((uint32_t)(uintptr_t)litenpu_bo_host_ptr(in_bo));
+        demo_uart_put_hex32((uint32_t)(uintptr_t)litenpu_bo_host_ptr(in_bo[0]));
         demo_uart_puts(" out_addr=");
-        demo_uart_put_hex32((uint32_t)(uintptr_t)litenpu_bo_host_ptr(out_bo));
+        demo_uart_put_hex32((uint32_t)(uintptr_t)litenpu_bo_host_ptr(out_bo[0]));
         demo_uart_puts(" doorbell_wb=");
         demo_uart_put_hex32((uint32_t)CSR_NPU_BRIDGE_DOORBELL_SEQ_ADDR);
         demo_uart_puts(" period_cycles=");
         demo_uart_put_u32(period_cyc);
+        demo_uart_puts(" pingpong=");
+        demo_uart_put_u32((DEMO_BM_BRIDGE_SLOTS > 1u) ? 1u : 0u);
+        demo_uart_puts(" zero_copy=");
+        demo_uart_put_u32(zero_copy_coherent ? 1u : 0u);
         demo_uart_putc('\n');
         demo_uart_sync();
 
-        /* Assert `ready` (bit 0) so `FPGAImageBatchFeeder` begins sending batches over Wishbone. */
+        /* Assert `ready` (bit 0) and `pingpong_en` (bit 3) when Slot 1 CSRs are present. */
+#ifdef CSR_NPU_BRIDGE_IN_BUF_ADDR1_ADDR
+        npu_bridge_svc_ctrl_write(0x9u);
+#else
         npu_bridge_svc_ctrl_write(1u);
+#endif
 
         {
             const uint32_t max_batches = (uint32_t)DEMO_MAX_BATCHES;
             while (max_batches == 0u || batch_num < max_batches) {
-            uint32_t       cur_seq;
-            const uint8_t *in_base  = (const uint8_t *)litenpu_bo_host_ptr(in_bo);
-            uint8_t       *out_base = (uint8_t *)litenpu_bo_host_ptr(out_bo);
-            uint64_t       sum_us   = 0ULL;
-            uint64_t       sum_ops  = 0ULL;
-            uint32_t       hw_ly    = 0u;
-            uint32_t       fb_ly    = 0u;
-            uint32_t       sw_crc;
-            uint32_t       rtl_crc;
-            uint32_t       rtl_lat;
-            uint64_t       g100;
-            uint32_t       f;
+                uint32_t               cur_seq;
+                uint32_t               slot_idx;
+                litenpu_bo_t          *active_in_bo;
+                litenpu_bo_t          *active_out_bo;
+                uint8_t               *out_base;
+                litenpu_run_stats_t    batch_stats;
+                litenpu_device_stats_t dstats;
+                uint32_t               sw_crc;
+                uint32_t               rtl_crc;
+                uint32_t               rtl_lat;
+                uint64_t               npu_hz;
+                uint64_t               npu_mhz10;
+                uint64_t               g_busy;
+                uint64_t               duty_x10;
 
-            /* 1) Wait for Wishbone Master doorbell from `FPGAImageBatchFeeder`. */
-            do {
-                cur_seq = npu_bridge_doorbell_seq_read();
-            } while (cur_seq == last_seq);
-
-            /* 2) Invalidate CPU D-Cache so CPU/runner sees the fresh Wishbone-written DDR batch. */
-            (void)litenpu_bo_sync(dev, in_bo, LITENPU_SYNC_FROM_DEV);
-
-            /* 3) Execute all `batch_size` frames via `litenpu_runner_run`. */
-            for (f = 0u; f < batch_size; ++f) {
-                litenpu_run_stats_t fstats;
-                rc = litenpu_runner_run(
-                    runner,
-                    in_base + ((size_t)f * (size_t)sample_in_bytes),
-                    (size_t)sample_in_bytes,
-                    out_base + ((size_t)f * (size_t)sample_out_bytes),
-                    (size_t)sample_out_bytes,
-                    &fstats);
-                if (rc != LITENPU_OK) {
-                    demo_uart_puts("[WB-BATCH #");
-                    demo_uart_put_u32(cur_seq);
-                    demo_uart_puts("] FAIL run rc=");
-                    demo_uart_put_i32((int32_t)rc);
-                    demo_uart_putc('\n');
-                    demo_uart_sync();
-                    break;
+                /* 1) Wait for Wishbone Master doorbell from `FPGAImageBatchFeeder`. */
+#if defined(CONFIG_CPU_HAS_INTERRUPT) && defined(NPU_BRIDGE_INTERRUPT) && defined(CSR_NPU_BRIDGE_EV_PENDING_ADDR)
+                for (;;) {
+                    irq_setie(0u);
+                    cur_seq = npu_bridge_doorbell_seq_read();
+                    if (cur_seq != last_seq) {
+                        g_bridge_doorbell_irq_seen = 0u;
+                        irq_setie(1u);
+                        break;
+                    }
+                    if (g_bridge_doorbell_irq_seen != 0u) {
+                        g_bridge_doorbell_irq_seen = 0u;
+                        irq_setie(1u);
+                        continue;
+                    }
+                    __asm__ __volatile__("wfi");
+                    irq_setie(1u);
                 }
-                sum_us  += fstats.elapsed_us;
-                sum_ops += fstats.logical_ops;
-                hw_ly    = fstats.hw_layers;
-                fb_ly    = fstats.cpu_fallback_layers;
-            }
+#else
+                do {
+                    cur_seq = npu_bridge_doorbell_seq_read();
+                } while (cur_seq == last_seq);
+#endif
 
-            /* Zero-pad trailing `<4B` bytes and compute software's exact RTL rolling hash. */
-            for (i = out_total_bytes; i < total_out_words * 4u; ++i) {
-                out_base[i] = 0u;
-            }
-            sw_crc = demo_compute_wb_checksum(out_base, total_out_words);
+                slot_idx      = (DEMO_BM_BRIDGE_SLOTS > 1u) ? (((cur_seq & 1u) != 0u) ? 0u : 1u) : 0u;
+                active_in_bo  = in_bo[slot_idx];
+                active_out_bo = out_bo[slot_idx];
+                out_base      = (uint8_t *)litenpu_bo_host_ptr(active_out_bo);
 
-            /* 4) Flush CPU D-Cache so DDR2 has fresh output words for `FPGAImageBatchFeeder`. */
-            (void)litenpu_bo_sync(dev, out_bo, LITENPU_SYNC_TO_DEV);
+                for (i = 0u; i < (uint32_t)sizeof(batch_stats); ++i) {
+                    ((uint8_t *)&batch_stats)[i] = 0u;
+                }
+                for (i = 0u; i < (uint32_t)sizeof(dstats); ++i) {
+                    ((uint8_t *)&dstats)[i] = 0u;
+                }
+                litenpu_reset_sched_stats(dev);
 
-            /* 5) Acknowledge completion and wait for RTL Wishbone readback + checksum latch. */
-            npu_bridge_done_seq_write(cur_seq);
-            {
-                uint32_t wait_spins = 0u;
-                const uint32_t max_wait_spins = 50000000u;
-                while (npu_bridge_batches_completed_read() < cur_seq) {
-                    if (++wait_spins >= max_wait_spins) {
+                /* 2 & 3) Execute batch burst inference (zero-copy coherent IO vs staged arena). */
+                if (zero_copy_coherent) {
+                    rc = litenpu_runner_run_batch_bo(
+                        runner,
+                        active_in_bo,
+                        sample_in_bytes,
+                        active_out_bo,
+                        sample_out_bytes,
+                        batch_size,
+                        LITENPU_RUNNER_FLAG_DMA_COHERENT_IO,
+                        &batch_stats);
+                    if (rc != LITENPU_OK) {
+                        demo_uart_puts("[WB-BATCH #");
+                        demo_uart_put_u32(cur_seq);
+                        demo_uart_puts("] FAIL run rc=");
+                        demo_uart_put_i32((int32_t)rc);
+                        demo_uart_putc('\n');
+                        demo_uart_sync();
+                        break;
+                    }
+                    /* Invalidate CPU D-cache AFTER timing ends so SW can compute RTL CRC check. */
+                    (void)litenpu_bo_sync(dev, active_out_bo, LITENPU_SYNC_FROM_DEV);
+                    if (out_total_bytes < total_out_words * 4u) {
+                        for (i = out_total_bytes; i < total_out_words * 4u; ++i) {
+                            out_base[i] = 0u;
+                        }
+                        sw_crc = demo_compute_wb_checksum(out_base, total_out_words);
+                        (void)litenpu_bo_sync(dev, active_out_bo, LITENPU_SYNC_TO_DEV);
+                    } else {
+                        sw_crc = demo_compute_wb_checksum(out_base, total_out_words);
+                    }
+                } else {
+                    /* Invalidate CPU D-Cache so CPU/runner sees fresh Wishbone-written DDR batch. */
+                    (void)litenpu_bo_sync(dev, active_in_bo, LITENPU_SYNC_FROM_DEV);
+
+                    rc = litenpu_runner_run_batch_bo(
+                        runner,
+                        active_in_bo,
+                        sample_in_bytes,
+                        active_out_bo,
+                        sample_out_bytes,
+                        batch_size,
+                        0u,
+                        &batch_stats);
+                    if (rc != LITENPU_OK) {
+                        demo_uart_puts("[WB-BATCH #");
+                        demo_uart_put_u32(cur_seq);
+                        demo_uart_puts("] FAIL run rc=");
+                        demo_uart_put_i32((int32_t)rc);
+                        demo_uart_putc('\n');
+                        demo_uart_sync();
+                        break;
+                    }
+
+                    /* Zero-pad trailing `<4B` bytes and compute software's exact RTL rolling hash. */
+                    for (i = out_total_bytes; i < total_out_words * 4u; ++i) {
+                        out_base[i] = 0u;
+                    }
+                    sw_crc = demo_compute_wb_checksum(out_base, total_out_words);
+
+                    /* 4) Flush CPU D-Cache so DDR2 has fresh output words for `FPGAImageBatchFeeder`. */
+                    (void)litenpu_bo_sync(dev, active_out_bo, LITENPU_SYNC_TO_DEV);
+                }
+
+                /* 5) Acknowledge completion and wait for RTL Wishbone readback + checksum latch. */
+                npu_bridge_done_seq_write(cur_seq);
+                {
+                    uint32_t wait_spins = 0u;
+                    const uint32_t max_wait_spins = 50000000u;
+                    while (npu_bridge_batches_completed_read() < cur_seq) {
+                        if (++wait_spins >= max_wait_spins) {
+                            break;
+                        }
+                    }
+                    if (npu_bridge_batches_completed_read() < cur_seq) {
+                        demo_uart_puts("[WB-BATCH #");
+                        demo_uart_put_u32(cur_seq);
+                        demo_uart_puts("] FAIL timeout waiting for batches_completed (got=");
+                        demo_uart_put_u32(npu_bridge_batches_completed_read());
+                        demo_uart_puts(")\n");
+                        demo_uart_sync();
                         break;
                     }
                 }
-                if (npu_bridge_batches_completed_read() < cur_seq) {
-                    demo_uart_puts("[WB-BATCH #");
-                    demo_uart_put_u32(cur_seq);
-                    demo_uart_puts("] FAIL timeout waiting for batches_completed (got=");
-                    demo_uart_put_u32(npu_bridge_batches_completed_read());
-                    demo_uart_puts(")\n");
-                    demo_uart_sync();
-                    break;
+
+                rtl_crc = npu_bridge_last_result_checksum_read();
+                rtl_lat = npu_bridge_last_batch_lat_cycles_read();
+
+                (void)litenpu_get_device_stats(dev, &dstats);
+#ifdef LITENPU_NPU_CLK_FREQ
+                npu_hz = (uint64_t)LITENPU_NPU_CLK_FREQ;
+#else
+                npu_hz = (uint64_t)clock_hz;
+#endif
+                npu_mhz10 = (npu_hz > 0ULL) ? demo_udiv64(npu_hz, 100000ULL) : 0ULL;
+                g_busy    = (batch_stats.hw_cycles > 0ULL && batch_stats.logical_ops > 0ULL && npu_mhz10 > 0ULL)
+                    ? demo_udiv64(batch_stats.logical_ops * npu_mhz10, batch_stats.hw_cycles * 100ULL)
+                    : 0ULL;
+                duty_x10  = 0ULL;
+                if (batch_stats.hw_cycles > 0ULL && batch_stats.elapsed_us > 0ULL && npu_hz > 0ULL) {
+                    uint64_t busy_us_x10 = demo_udiv64(batch_stats.hw_cycles * 10000000ULL, npu_hz);
+                    duty_x10 = demo_udiv64(busy_us_x10 * 100ULL, batch_stats.elapsed_us);
                 }
-            }
 
-            rtl_crc = npu_bridge_last_result_checksum_read();
-            rtl_lat = npu_bridge_last_batch_lat_cycles_read();
-            g100    = (sum_us > 0ULL && sum_ops > 0ULL)
-                ? demo_udiv64(sum_ops, sum_us * 10ULL)
-                : 0ULL;
+                demo_uart_puts("[WB-BATCH #");
+                demo_uart_put_u32(cur_seq);
+                demo_uart_puts("] batch=");
+                demo_uart_put_u32(batch_size);
+                demo_uart_puts(" lat_us=");
+                demo_uart_put_u64(batch_stats.elapsed_us);
+                demo_uart_puts(" wb_lat_cyc=");
+                demo_uart_put_u32(rtl_lat);
+                demo_uart_puts(" gops=");
+                demo_uart_put_fixed_x100(batch_stats.gops_x100);
+                demo_uart_puts(" hw=");
+                demo_uart_put_u32(batch_stats.hw_layers);
+                demo_uart_puts(" cpu_fb=");
+                demo_uart_put_u32(batch_stats.cpu_fallback_layers);
+                demo_uart_puts(" sw_crc=");
+                demo_uart_put_hex32(sw_crc);
+                demo_uart_puts(" rtl_crc=");
+                demo_uart_put_hex32(rtl_crc);
+                demo_uart_puts(" wb_crc_match=");
+                demo_uart_puts((rtl_crc == sw_crc) ? "PASS" : "FAIL");
+                demo_uart_puts(" (next FPGA batch in ");
+                demo_uart_put_u32(interval_s);
+                demo_uart_puts("s)\n");
 
-            demo_uart_puts("[WB-BATCH #");
-            demo_uart_put_u32(cur_seq);
-            demo_uart_puts("] batch=");
-            demo_uart_put_u32(batch_size);
-            demo_uart_puts(" lat_us=");
-            demo_uart_put_u64(sum_us);
-            demo_uart_puts(" wb_lat_cyc=");
-            demo_uart_put_u32(rtl_lat);
-            demo_uart_puts(" gops=");
-            demo_uart_put_fixed_x100((uint32_t)g100);
-            demo_uart_puts(" hw=");
-            demo_uart_put_u32(hw_ly);
-            demo_uart_puts(" cpu_fb=");
-            demo_uart_put_u32(fb_ly);
-            demo_uart_puts(" sw_crc=");
-            demo_uart_put_hex32(sw_crc);
-            demo_uart_puts(" rtl_crc=");
-            demo_uart_put_hex32(rtl_crc);
-            demo_uart_puts(" wb_crc_match=");
-            demo_uart_puts((rtl_crc == sw_crc) ? "PASS" : "FAIL");
-            demo_uart_puts(" (next FPGA batch in ");
-            demo_uart_put_u32(interval_s);
-            demo_uart_puts("s)\n");
-            demo_uart_sync();
+                demo_uart_puts("[NPU-PERF] batch=");
+                demo_uart_put_u32(cur_seq);
+                demo_uart_puts(" GOPS_wall=");
+                demo_uart_put_fixed_x100(batch_stats.gops_x100);
+                demo_uart_puts(" GOPS_busy=");
+                demo_uart_put_fixed_x100((g_busy > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)g_busy);
+                demo_uart_puts(" duty=");
+                demo_uart_put_fixed_x10((duty_x10 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)duty_x10);
+                demo_uart_puts("% qdepth=");
+                demo_uart_put_u32(dstats.peak_qdepth);
+                demo_uart_putc('\n');
+                demo_uart_sync();
 
-            last_seq   = cur_seq;
-            batch_num += 1u;
+                last_seq   = cur_seq;
+                batch_num += 1u;
             }
         }
 
-        (void)litenpu_bo_free(dev, out_bo);
-        (void)litenpu_bo_free(dev, in_bo);
+        for (s = 0u; s < DEMO_BM_BRIDGE_SLOTS; ++s) {
+            (void)litenpu_bo_free(dev, out_bo[s]);
+            (void)litenpu_bo_free(dev, in_bo[s]);
+        }
     } else {
         demo_uart_puts("[WB-BRIDGE] SKIP (requires 1-IO model)\n");
     }

@@ -9,9 +9,7 @@
  * `OP_SET_BASE` window sliding and relocation fixup recording.
  */
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_cmd_builder.h"
 
@@ -428,16 +426,17 @@ int litenpu_cmd_graph_init(
         return LITENPU_ERR_NULL_PTR;
     }
 
-    graph->descs             = desc_buf;
-    graph->desc_bo           = NULL;
-    graph->num_descs         = 0u;
-    graph->max_descs         = max_descs;
-    graph->relocs            = reloc_buf;
-    graph->num_relocs        = 0u;
-    graph->max_relocs        = max_relocs;
-    graph->required_features = 0u;
-    graph->used_space_mask   = 0u;
-    graph->finalized         = false;
+    graph->descs               = desc_buf;
+    graph->desc_bo             = NULL;
+    graph->num_descs           = 0u;
+    graph->max_descs           = max_descs;
+    graph->relocs              = reloc_buf;
+    graph->num_relocs          = 0u;
+    graph->max_relocs          = max_relocs;
+    graph->required_features   = 0u;
+    graph->used_space_mask     = 0u;
+    graph->finalized           = false;
+    graph->kernel_graph_handle = 0u;
     return LITENPU_OK;
 }
 
@@ -463,16 +462,17 @@ int litenpu_cmd_graph_init_bo(
         return LITENPU_ERR_BOUNDS;
     }
 
-    graph->descs             = (litenpu_hw_tile_desc_t *)desc_bo->host_ptr;
-    graph->desc_bo           = desc_bo;
-    graph->num_descs         = 0u;
-    graph->max_descs         = max_descs;
-    graph->relocs            = reloc_buf;
-    graph->num_relocs        = 0u;
-    graph->max_relocs        = max_relocs;
-    graph->required_features = 0u;
-    graph->used_space_mask   = 0u;
-    graph->finalized         = false;
+    graph->descs               = (litenpu_hw_tile_desc_t *)desc_bo->host_ptr;
+    graph->desc_bo             = desc_bo;
+    graph->num_descs           = 0u;
+    graph->max_descs           = max_descs;
+    graph->relocs              = reloc_buf;
+    graph->num_relocs          = 0u;
+    graph->max_relocs          = max_relocs;
+    graph->required_features   = 0u;
+    graph->used_space_mask     = 0u;
+    graph->finalized           = false;
+    graph->kernel_graph_handle = 0u;
     return LITENPU_OK;
 }
 
@@ -481,11 +481,12 @@ void litenpu_cmd_graph_reset(litenpu_cmd_graph_t *graph)
     if (graph == NULL) {
         return;
     }
-    graph->num_descs         = 0u;
-    graph->num_relocs        = 0u;
-    graph->required_features = 0u;
-    graph->used_space_mask   = 0u;
-    graph->finalized         = false;
+    graph->num_descs           = 0u;
+    graph->num_relocs          = 0u;
+    graph->required_features   = 0u;
+    graph->used_space_mask     = 0u;
+    graph->finalized           = false;
+    graph->kernel_graph_handle = 0u;
 }
 
 int litenpu_cmd_graph_finalize(litenpu_cmd_graph_t *graph, bool append_irq_fence)

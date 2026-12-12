@@ -49,6 +49,9 @@ typedef struct {
     uint32_t measured_gops_x100;    /* Fixed-point `logical GOPS * 100` (`logical_ops / (elapsed_us * 10)`) */
     uint32_t padded_gops_x100;      /* Fixed-point `padded GOPS * 100` (`padded_ops / (elapsed_us * 10)`) */
     uint32_t stall_pct_x10;         /* Fixed-point `stall % * 10` (`stall_cycles * 1000 / hw_cycles`) */
+    uint32_t busy_gops_x100;        /* Fixed-point `logical GOPS * 100` over active hardware cycles */
+    uint32_t duty_pct_x10;          /* Fixed-point `NPU duty % * 10` (`busy_us * 1000 / elapsed_us`) */
+    uint32_t peak_qdepth;           /* Peak observed hardware `CommandRing` queue depth */
 } litenpu_demo_summary_t;
 
 /*

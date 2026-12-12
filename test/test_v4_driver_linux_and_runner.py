@@ -12,6 +12,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -42,6 +43,7 @@ from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
     get_driver_include_dir,
+    get_driver_internal_include_dir,
 )
 from adapters.executorch.aot_partitioner import (
     ETLT_MAGIC,
@@ -91,6 +93,7 @@ def _compile_host_c_binary(
         raise RuntimeError("Host gcc not found on PATH")
 
     inc_dir = Path(get_driver_include_dir())
+    int_dir = Path(get_driver_internal_include_dir())
     com_dir = Path(get_driver_common_dir())
     bak_dir = Path(get_driver_backends_dir())
 
@@ -124,6 +127,7 @@ def _compile_host_c_binary(
             *sanitizer_flags,
             *(extra_c_flags or []),
             f"-I{inc_dir}",
+            f"-I{int_dir}",
             f"-I{com_dir}",
             f"-I{bak_dir}",
             "-c",
@@ -1364,13 +1368,11 @@ int main(int argc, char **argv)
 
     litenpu::executorch::TensorView args[2];
     args[0].data      = in_q.data();
-    args[0].phys_addr = LITENPU_DEV_ADDR_INVALID;
     args[0].dtype     = litenpu::executorch::ScalarType::Char;
     args[0].ndim      = 1u;
     args[0].shape[0]  = static_cast<int64_t>(in_q.size());
 
     args[1].data      = out_q.data();
-    args[1].phys_addr = LITENPU_DEV_ADDR_INVALID;
     args[1].dtype     = litenpu::executorch::ScalarType::Char;
     args[1].ndim      = 1u;
     args[1].shape[0]  = static_cast<int64_t>(out_q.size());
@@ -2131,6 +2133,681 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
         )
         self.assertIn("PASS ExecuTorch", et_run.stdout)
         self.assertIn("0-ULP", et_run.stdout)
+
+    def test_public_header_abi_and_so_symbol_hiding(self) -> None:
+        """Stage 4: audit liblitenpu.so symbol hiding, public-only C11 ABI & struct layout 1:1 parity."""
+        work = _WORK_ROOT / "t5_public_abi_and_so"
+        work.mkdir(parents=True, exist_ok=True)
+        so_out = work / "drv_so"
+
+        mk_proc = subprocess.run(
+            [
+                "make",
+                "-C",
+                str(_REPO_ROOT / "driver"),
+                "clean",
+                "all",
+                f"OUT_DIR={so_out}",
+                f"-j{os.cpu_count() or 4}",
+            ],
+            cwd=str(_REPO_ROOT),
+            env=_tool_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            mk_proc.returncode,
+            0,
+            f"driver/Makefile liblitenpu.so build failed:\nSTDOUT:\n{mk_proc.stdout}\nSTDERR:\n{mk_proc.stderr}",
+        )
+
+        lib_so = so_out / "liblitenpu.so"
+        self.assertTrue(lib_so.is_file(), f"Missing {lib_so}")
+
+        # 1. Audit `nm -D --defined-only` against `driver/liblitenpu.map` & forbidden internal symbols.
+        map_text = (_REPO_ROOT / "driver" / "liblitenpu.map").read_text(encoding="utf-8")
+        expected_syms = {
+            m.group(1)
+            for m in re.finditer(r"\b(litenpu_[A-Za-z0-9_]+)\s*;", map_text)
+        }
+        self.assertGreaterEqual(len(expected_syms), 30)
+
+        nm_bin = shutil.which("nm")
+        self.assertIsNotNone(nm_bin, "nm tool not found on PATH")
+        nm_proc = subprocess.run(
+            [nm_bin, "-D", "--defined-only", str(lib_so)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(nm_proc.returncode, 0, f"nm failed:\n{nm_proc.stderr}")
+
+        forbidden_re = re.compile(
+            r"(tile|desc|cmd_builder|emit_|pack_|sched|csr|reg_|dev_addr|phys_addr|"
+            r"subview|import_external|onchip|soft_reset|core_caps|diag_core|preferred_core)",
+            re.IGNORECASE,
+        )
+        exported_syms: set[str] = set()
+        for raw_line in nm_proc.stdout.splitlines():
+            parts = raw_line.strip().split()
+            if not parts:
+                continue
+            sym_type = parts[-2] if len(parts) >= 2 else ""
+            sym_name = parts[-1]
+            if sym_type == "A" and sym_name == "LITENPU_1.0":
+                continue
+            self.assertTrue(
+                sym_name.endswith("@@LITENPU_1.0"),
+                f"Unexpected unversioned/foreign symbol exported in liblitenpu.so: {raw_line}",
+            )
+            base_sym = sym_name[: -len("@@LITENPU_1.0")]
+            self.assertIsNone(
+                forbidden_re.search(base_sym),
+                f"Forbidden internal symbol leaked in liblitenpu.so: {base_sym}",
+            )
+            exported_syms.add(base_sym)
+
+        self.assertEqual(
+            exported_syms,
+            expected_syms,
+            f"Exported symbols mismatch liblitenpu.map.\n"
+            f"Extra: {sorted(exported_syms - expected_syms)}\n"
+            f"Missing: {sorted(expected_syms - exported_syms)}",
+        )
+
+        # 2. Standalone C11 test with ONLY `-I driver/include` (NO `internal/`) linked to `liblitenpu.so`.
+        model = build_parametric_gemm_onnx(
+            m_rows=8, k_cols=16, n_cols=16, hidden_dim=16,
+            act_dtype=DType.INT8, act="relu", seed=123,
+        )
+        cfg_full = HardwareConfig(features="FULL")
+        compiled = compile_onnx_to_package(model, hw_config=cfg_full)
+        rng = np.random.default_rng(1234)
+        batch_n = 4
+        q_ins: list[np.ndarray] = []
+        q_refs: list[np.ndarray] = []
+        emu = GoldenTileEmulator(compiled.pkg_bytes, hw_config=cfg_full)
+        for _ in range(batch_n):
+            x_fp = rng.uniform(-1.0, 1.0, size=(1, 8, 16)).astype(np.float32)
+            qi = np.ascontiguousarray(quantize_for_graph(compiled.graph_ir, x_fp)).astype(np.int8)
+            qo = np.ascontiguousarray(emu.run(qi)).astype(np.int8).reshape(-1)
+            q_ins.append(qi.reshape(-1))
+            q_refs.append(qo)
+
+        pkg_p = work / "pub_gemm.pkg.bin"
+        in_p = work / "pub_batch_in.bin"
+        ref_p = work / "pub_batch_ref.bin"
+        pkg_p.write_bytes(compiled.pkg_bytes)
+        in_p.write_bytes(np.concatenate(q_ins).tobytes())
+        ref_p.write_bytes(np.concatenate(q_refs).tobytes())
+
+        pub_c = work / "public_api_c11_test.c"
+        pub_bin = work / "public_api_c11_test"
+        pub_c.write_text(
+            r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "litenpu.h"
+
+static uint8_t *read_bin(const char *path, size_t *sz_out)
+{
+    FILE *fp = fopen(path, "rb");
+    long sz;
+    uint8_t *buf;
+    *sz_out = 0u;
+    if (!fp) return NULL;
+    if (fseek(fp, 0L, SEEK_END) != 0) { fclose(fp); return NULL; }
+    sz = ftell(fp);
+    if (sz < 0L) { fclose(fp); return NULL; }
+    rewind(fp);
+    buf = (uint8_t *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    if (sz > 0L && fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) {
+        free(buf); fclose(fp); return NULL;
+    }
+    fclose(fp);
+    *sz_out = (size_t)sz;
+    return buf;
+}
+
+int main(int argc, char **argv)
+{
+    size_t pkg_sz = 0u, in_sz = 0u, ref_sz = 0u;
+    uint8_t *pkg = NULL, *in_all = NULL, *ref_all = NULL;
+    litenpu_device_t *dev = NULL;
+    litenpu_device_info_t dinfo;
+    litenpu_model_cfg_t mcfg;
+    litenpu_model_t *model = NULL;
+    litenpu_model_info_t minfo;
+    litenpu_io_info_t in_info, out_info;
+    litenpu_session_cfg_t scfg;
+    litenpu_session_t *sess = NULL;
+    litenpu_bo_t *in_bos[4] = {NULL, NULL, NULL, NULL};
+    litenpu_bo_t *out_bos[4] = {NULL, NULL, NULL, NULL};
+    litenpu_tensor_view_t in_views[4];
+    litenpu_tensor_view_t out_views[4];
+    litenpu_batch_item_t items[4];
+    litenpu_run_stats_t stats;
+    uint32_t i;
+    int rc = 1;
+
+    if (argc != 4) return 2;
+    pkg = read_bin(argv[1], &pkg_sz);
+    in_all = read_bin(argv[2], &in_sz);
+    ref_all = read_bin(argv[3], &ref_sz);
+    if (!pkg || !in_all || !ref_all) goto done;
+
+    if (litenpu_open("mock://", NULL, &dev) != LITENPU_OK || !dev) {
+        fprintf(stderr, "FAIL: litenpu_open(mock://)\n");
+        goto done;
+    }
+    memset(&dinfo, 0, sizeof(dinfo));
+    if (litenpu_get_device_info(dev, &dinfo) != LITENPU_OK || dinfo.num_cores == 0u) {
+        fprintf(stderr, "FAIL: litenpu_get_device_info\n");
+        goto done;
+    }
+
+    litenpu_model_cfg_init_default(&mcfg);
+    mcfg.fallback_policy = LITENPU_FALLBACK_DISABLED;
+    if (litenpu_model_load_buffer(dev, pkg, pkg_sz, &mcfg, &model) != LITENPU_OK || !model) {
+        fprintf(stderr, "FAIL: litenpu_model_load_buffer\n");
+        goto done;
+    }
+    memset(&minfo, 0, sizeof(minfo));
+    if (litenpu_model_get_info(model, &minfo) != LITENPU_OK ||
+        minfo.num_layers == 0u || minfo.num_inputs != 1u || minfo.num_outputs != 1u) {
+        fprintf(stderr, "FAIL: litenpu_model_get_info\n");
+        goto done;
+    }
+    if (litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK ||
+        litenpu_model_get_output_info(model, 0u, &out_info) != LITENPU_OK) {
+        fprintf(stderr, "FAIL: model get_input/output_info\n");
+        goto done;
+    }
+    if (in_sz != 4u * (size_t)in_info.byte_size || ref_sz != 4u * (size_t)out_info.byte_size) {
+        fprintf(stderr, "FAIL: batch size mismatch\n");
+        goto done;
+    }
+
+    litenpu_session_cfg_init_default(&scfg);
+    if (litenpu_session_create(model, &scfg, &sess) != LITENPU_OK || !sess) {
+        fprintf(stderr, "FAIL: litenpu_session_create\n");
+        goto done;
+    }
+
+    for (i = 0u; i < 4u; ++i) {
+        if (litenpu_bo_alloc(dev, LITENPU_BO_INPUT, in_info.byte_size, &in_bos[i]) != LITENPU_OK ||
+            litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, out_info.byte_size, &out_bos[i]) != LITENPU_OK) {
+            fprintf(stderr, "FAIL: litenpu_bo_alloc\n");
+            goto done;
+        }
+        if (litenpu_bo_size(in_bos[i]) != in_info.byte_size ||
+            litenpu_bo_size(out_bos[i]) != out_info.byte_size ||
+            litenpu_bo_host_ptr(in_bos[i]) == NULL ||
+            litenpu_bo_host_ptr(out_bos[i]) == NULL) {
+            fprintf(stderr, "FAIL: litenpu_bo_size/host_ptr\n");
+            goto done;
+        }
+        memcpy(litenpu_bo_host_ptr(in_bos[i]), in_all + (size_t)i * in_info.byte_size, in_info.byte_size);
+        if (litenpu_bo_sync(dev, in_bos[i], LITENPU_SYNC_TO_DEV) != LITENPU_OK) {
+            fprintf(stderr, "FAIL: litenpu_bo_sync TO_DEV\n");
+            goto done;
+        }
+
+        litenpu_tensor_view_init(&in_views[i]);
+        in_views[i].data     = litenpu_bo_host_ptr(in_bos[i]);
+        in_views[i].bo       = in_bos[i];
+        in_views[i].dtype    = in_info.dtype;
+        in_views[i].ndim     = 1u;
+        in_views[i].shape[0] = (int64_t)in_info.byte_size;
+
+        litenpu_tensor_view_init(&out_views[i]);
+        out_views[i].data     = litenpu_bo_host_ptr(out_bos[i]);
+        out_views[i].bo       = out_bos[i];
+        out_views[i].dtype    = out_info.dtype;
+        out_views[i].ndim     = 1u;
+        out_views[i].shape[0] = (int64_t)out_info.byte_size;
+
+        items[i].inputs  = &in_views[i];
+        items[i].num_in  = 1u;
+        items[i].outputs = &out_views[i];
+        items[i].num_out = 1u;
+    }
+
+    memset(&stats, 0, sizeof(stats));
+    if (litenpu_session_run_batch(sess, items, 4u, 0u, &stats) != LITENPU_OK) {
+        fprintf(stderr, "FAIL: litenpu_session_run_batch (%s)\n", litenpu_session_last_error(sess));
+        goto done;
+    }
+
+    for (i = 0u; i < 4u; ++i) {
+        const uint8_t *got = (const uint8_t *)litenpu_bo_host_ptr(out_bos[i]);
+        const uint8_t *ref = ref_all + (size_t)i * out_info.byte_size;
+        if (memcmp(got, ref, out_info.byte_size) != 0) {
+            fprintf(stderr, "FAIL: 0-ULP mismatch at batch item %u\n", i);
+            goto done;
+        }
+    }
+
+    printf("PASS PUBLIC_C11_ABI batch=4 layers=%u 0-ULP\n", minfo.num_layers);
+    rc = 0;
+
+done:
+    for (i = 0u; i < 4u; ++i) {
+        if (in_bos[i]) (void)litenpu_bo_free(dev, in_bos[i]);
+        if (out_bos[i]) (void)litenpu_bo_free(dev, out_bos[i]);
+    }
+    if (sess) litenpu_session_destroy(sess);
+    if (model) litenpu_model_destroy(model);
+    if (dev) litenpu_close(dev);
+    free(pkg);
+    free(in_all);
+    free(ref_all);
+    return rc;
+}
+""",
+            encoding="utf-8",
+        )
+
+        cc = shutil.which("gcc")
+        self.assertIsNotNone(cc)
+        inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
+
+        pub_compile = subprocess.run(
+            [
+                cc,
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{inc_dir}",
+                str(pub_c),
+                f"-L{so_out}",
+                f"-Wl,-rpath,{so_out}",
+                "-llitenpu",
+                "-o",
+                str(pub_bin),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(
+            pub_compile.returncode,
+            0,
+            f"Public C11 compile failed:\n{pub_compile.stderr}",
+        )
+
+        pub_run = subprocess.run(
+            [str(pub_bin), str(pkg_p), str(in_p), str(ref_p)],
+            env=_tool_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            pub_run.returncode,
+            0,
+            f"Public C11 test failed (rc={pub_run.returncode}):\n"
+            f"STDOUT:\n{pub_run.stdout}\nSTDERR:\n{pub_run.stderr}",
+        )
+        self.assertIn("PASS PUBLIC_C11_ABI batch=4", pub_run.stdout)
+        self.assertIn("0-ULP", pub_run.stdout)
+
+        # 3. Verify 1:1 `sizeof` and key field `offsetof` parity between `litenpu.h` and `internal/*.h`.
+        abi_hdr = work / "abi_layout_check.h"
+        abi_pub_c = work / "abi_pub.c"
+        abi_int_c = work / "abi_int.c"
+        abi_main_c = work / "abi_main.c"
+        abi_bin = work / "abi_parity"
+
+        abi_hdr.write_text(
+            r"""
+#ifndef ABI_LAYOUT_CHECK_H
+#define ABI_LAYOUT_CHECK_H
+#include <stddef.h>
+typedef struct {
+    size_t sz_dev_cfg, off_dcfg_irqs, off_dcfg_tmo, off_dcfg_wd, off_dcfg_bcfg, off_dcfg_pools, off_dcfg_hooks;
+    size_t sz_pools, sz_hooks;
+    size_t sz_dev_info, off_di_abi, off_di_cores, off_di_feat, off_di_local, off_di_abits, off_di_memtot, off_di_onchip, off_di_name;
+    size_t sz_dev_stats, off_ds_wd, off_ds_sub, off_ds_cyc, off_ds_percore;
+    size_t sz_model_cfg, off_mc_pol, off_mc_core, off_mc_tmo, off_mc_bake, off_mc_copy;
+    size_t sz_io_info, off_io_dir, off_io_off, off_io_scale, off_io_shape, off_io_name;
+    size_t sz_model_info, off_mi_layers, off_mi_feat, off_mi_arena, off_mi_onchip, off_mi_nin, off_mi_nout;
+    size_t sz_sess_cfg, off_sc_ovr, off_sc_pol, off_sc_core, off_sc_tmo, off_sc_ts, off_sc_cache, off_sc_arena, off_sc_stg;
+    size_t sz_tview, off_tv_data, off_tv_hw0, off_tv_bo, off_tv_booff, off_tv_dt, off_tv_ndim, off_tv_shape, off_tv_str, off_tv_scale, off_tv_zp;
+    size_t sz_async, off_ah_id;
+    size_t sz_batch_item, off_bi_ins, off_bi_nin, off_bi_outs, off_bi_nout;
+    size_t sz_run_stats, off_rs_us, off_rs_hw, off_rs_stl, off_rs_log, off_rs_pad, off_rs_tot, off_rs_hwl, off_rs_cpu, off_rs_gops;
+    int enum_bo_raw, enum_bo_weights, enum_bo_scratch, enum_bo_input, enum_bo_output;
+    int enum_fb_auto, enum_fb_disabled, enum_fb_force;
+} abi_layout_t;
+void collect_pub_abi(abi_layout_t *out);
+void collect_int_abi(abi_layout_t *out);
+#endif
+""",
+            encoding="utf-8",
+        )
+
+        abi_pub_c.write_text(
+            r"""
+#include "abi_layout_check.h"
+#include "litenpu.h"
+
+void collect_pub_abi(abi_layout_t *o)
+{
+    o->sz_dev_cfg     = sizeof(litenpu_device_cfg_t);
+    o->off_dcfg_irqs  = offsetof(litenpu_device_cfg_t, enable_irqs);
+    o->off_dcfg_tmo   = offsetof(litenpu_device_cfg_t, default_timeout_ms);
+    o->off_dcfg_wd    = offsetof(litenpu_device_cfg_t, watchdog_stall_ms);
+    o->off_dcfg_bcfg  = offsetof(litenpu_device_cfg_t, backend_cfg);
+    o->off_dcfg_pools = offsetof(litenpu_device_cfg_t, _reserved_pools);
+    o->off_dcfg_hooks = offsetof(litenpu_device_cfg_t, _reserved_hooks);
+    o->sz_pools       = sizeof(litenpu_device_pool_reserved_t);
+    o->sz_hooks       = sizeof(litenpu_device_hooks_reserved_t);
+
+    o->sz_dev_info    = sizeof(litenpu_device_info_t);
+    o->off_di_abi     = offsetof(litenpu_device_info_t, abi_version);
+    o->off_di_cores   = offsetof(litenpu_device_info_t, num_cores);
+    o->off_di_feat    = offsetof(litenpu_device_info_t, feature_mask);
+    o->off_di_local   = offsetof(litenpu_device_info_t, mem_is_device_local);
+    o->off_di_abits   = offsetof(litenpu_device_info_t, address_bits);
+    o->off_di_memtot  = offsetof(litenpu_device_info_t, mem_total_bytes);
+    o->off_di_onchip  = offsetof(litenpu_device_info_t, onchip_total_bytes);
+    o->off_di_name    = offsetof(litenpu_device_info_t, name);
+
+    o->sz_dev_stats   = sizeof(litenpu_device_stats_t);
+    o->off_ds_wd      = offsetof(litenpu_device_stats_t, watchdog_resets);
+    o->off_ds_sub     = offsetof(litenpu_device_stats_t, submitted_jobs);
+    o->off_ds_cyc     = offsetof(litenpu_device_stats_t, total_hw_cycles);
+    o->off_ds_percore = offsetof(litenpu_device_stats_t, per_core_completed);
+
+    o->sz_model_cfg   = sizeof(litenpu_model_cfg_t);
+    o->off_mc_pol     = offsetof(litenpu_model_cfg_t, fallback_policy);
+    o->off_mc_core    = offsetof(litenpu_model_cfg_t, _reserved_core);
+    o->off_mc_tmo     = offsetof(litenpu_model_cfg_t, timeout_ms);
+    o->off_mc_bake    = offsetof(litenpu_model_cfg_t, enable_hw_baking);
+    o->off_mc_copy    = offsetof(litenpu_model_cfg_t, copy_pkg_blob);
+
+    o->sz_io_info     = sizeof(litenpu_io_info_t);
+    o->off_io_dir     = offsetof(litenpu_io_info_t, direction);
+    o->off_io_off     = offsetof(litenpu_io_info_t, arena_offset);
+    o->off_io_scale   = offsetof(litenpu_io_info_t, scale);
+    o->off_io_shape   = offsetof(litenpu_io_info_t, shape);
+    o->off_io_name    = offsetof(litenpu_io_info_t, name);
+
+    o->sz_model_info  = sizeof(litenpu_model_info_t);
+    o->off_mi_layers  = offsetof(litenpu_model_info_t, num_layers);
+    o->off_mi_feat    = offsetof(litenpu_model_info_t, required_features);
+    o->off_mi_arena   = offsetof(litenpu_model_info_t, total_arena_bytes);
+    o->off_mi_onchip  = offsetof(litenpu_model_info_t, onchip_arena_bytes);
+    o->off_mi_nin     = offsetof(litenpu_model_info_t, num_inputs);
+    o->off_mi_nout    = offsetof(litenpu_model_info_t, num_outputs);
+
+    o->sz_sess_cfg    = sizeof(litenpu_session_cfg_t);
+    o->off_sc_ovr     = offsetof(litenpu_session_cfg_t, override_runner_cfg);
+    o->off_sc_pol     = offsetof(litenpu_session_cfg_t, fallback_policy);
+    o->off_sc_core    = offsetof(litenpu_session_cfg_t, _reserved_core);
+    o->off_sc_tmo     = offsetof(litenpu_session_cfg_t, timeout_ms);
+    o->off_sc_ts      = offsetof(litenpu_session_cfg_t, thread_safe);
+    o->off_sc_cache   = offsetof(litenpu_session_cfg_t, enable_shape_cache);
+    o->off_sc_arena   = offsetof(litenpu_session_cfg_t, _reserved_arena_buf);
+    o->off_sc_stg     = offsetof(litenpu_session_cfg_t, _reserved_staging_bytes);
+
+    o->sz_tview       = sizeof(litenpu_tensor_view_t);
+    o->off_tv_data    = offsetof(litenpu_tensor_view_t, data);
+    o->off_tv_hw0     = offsetof(litenpu_tensor_view_t, _reserved_hw0);
+    o->off_tv_bo      = offsetof(litenpu_tensor_view_t, bo);
+    o->off_tv_booff   = offsetof(litenpu_tensor_view_t, bo_offset);
+    o->off_tv_dt      = offsetof(litenpu_tensor_view_t, dtype);
+    o->off_tv_ndim    = offsetof(litenpu_tensor_view_t, ndim);
+    o->off_tv_shape   = offsetof(litenpu_tensor_view_t, shape);
+    o->off_tv_str     = offsetof(litenpu_tensor_view_t, byte_strides);
+    o->off_tv_scale   = offsetof(litenpu_tensor_view_t, scale);
+    o->off_tv_zp      = offsetof(litenpu_tensor_view_t, zero_point);
+
+    o->sz_async       = sizeof(litenpu_async_handle_t);
+    o->off_ah_id      = offsetof(litenpu_async_handle_t, handle_id);
+
+    o->sz_batch_item  = sizeof(litenpu_batch_item_t);
+    o->off_bi_ins     = offsetof(litenpu_batch_item_t, inputs);
+    o->off_bi_nin     = offsetof(litenpu_batch_item_t, num_in);
+    o->off_bi_outs    = offsetof(litenpu_batch_item_t, outputs);
+    o->off_bi_nout    = offsetof(litenpu_batch_item_t, num_out);
+
+    o->sz_run_stats   = sizeof(litenpu_run_stats_t);
+    o->off_rs_us      = offsetof(litenpu_run_stats_t, elapsed_us);
+    o->off_rs_hw      = offsetof(litenpu_run_stats_t, hw_cycles);
+    o->off_rs_stl     = offsetof(litenpu_run_stats_t, stall_cycles);
+    o->off_rs_log     = offsetof(litenpu_run_stats_t, logical_ops);
+    o->off_rs_pad     = offsetof(litenpu_run_stats_t, padded_ops);
+    o->off_rs_tot     = offsetof(litenpu_run_stats_t, total_layers);
+    o->off_rs_hwl     = offsetof(litenpu_run_stats_t, hw_layers);
+    o->off_rs_cpu     = offsetof(litenpu_run_stats_t, cpu_fallback_layers);
+    o->off_rs_gops    = offsetof(litenpu_run_stats_t, gops_x100);
+
+    o->enum_bo_raw     = (int)LITENPU_BO_RAW;
+    o->enum_bo_weights = (int)LITENPU_BO_WEIGHTS;
+    o->enum_bo_scratch = (int)LITENPU_BO_SCRATCH;
+    o->enum_bo_input   = (int)LITENPU_BO_INPUT;
+    o->enum_bo_output  = (int)LITENPU_BO_OUTPUT;
+    o->enum_fb_auto    = (int)LITENPU_FALLBACK_AUTO_CPU;
+    o->enum_fb_disabled = (int)LITENPU_FALLBACK_DISABLED;
+    o->enum_fb_force   = (int)LITENPU_FALLBACK_FORCE_CPU;
+}
+""",
+            encoding="utf-8",
+        )
+
+        abi_int_c.write_text(
+            r"""
+#include "abi_layout_check.h"
+#include "litenpu_session.h"
+
+void collect_int_abi(abi_layout_t *o)
+{
+    o->sz_dev_cfg     = sizeof(litenpu_device_cfg_t);
+    o->off_dcfg_irqs  = offsetof(litenpu_device_cfg_t, enable_irqs);
+    o->off_dcfg_tmo   = offsetof(litenpu_device_cfg_t, default_timeout_ms);
+    o->off_dcfg_wd    = offsetof(litenpu_device_cfg_t, watchdog_stall_ms);
+    o->off_dcfg_bcfg  = offsetof(litenpu_device_cfg_t, backend_cfg);
+    o->off_dcfg_pools = offsetof(litenpu_device_cfg_t, pools);
+    o->off_dcfg_hooks = offsetof(litenpu_device_cfg_t, platform_hooks);
+    o->sz_pools       = sizeof(litenpu_pool_cfg_t);
+    o->sz_hooks       = sizeof(litenpu_platform_hooks_t);
+
+    o->sz_dev_info    = sizeof(litenpu_device_info_t);
+    o->off_di_abi     = offsetof(litenpu_device_info_t, abi_version);
+    o->off_di_cores   = offsetof(litenpu_device_info_t, num_cores);
+    o->off_di_feat    = offsetof(litenpu_device_info_t, feature_mask);
+    o->off_di_local   = offsetof(litenpu_device_info_t, mem_is_device_local);
+    o->off_di_abits   = offsetof(litenpu_device_info_t, phys_addr_bits);
+    o->off_di_memtot  = offsetof(litenpu_device_info_t, mem_total_bytes);
+    o->off_di_onchip  = offsetof(litenpu_device_info_t, onchip_total_bytes);
+    o->off_di_name    = offsetof(litenpu_device_info_t, name);
+
+    o->sz_dev_stats   = sizeof(litenpu_device_stats_t);
+    o->off_ds_wd      = offsetof(litenpu_device_stats_t, watchdog_resets);
+    o->off_ds_sub     = offsetof(litenpu_device_stats_t, submitted_jobs);
+    o->off_ds_cyc     = offsetof(litenpu_device_stats_t, total_hw_cycles);
+    o->off_ds_percore = offsetof(litenpu_device_stats_t, per_core_completed);
+
+    o->sz_model_cfg   = sizeof(litenpu_model_cfg_t);
+    o->off_mc_pol     = offsetof(litenpu_model_cfg_t, fallback_policy);
+    o->off_mc_core    = offsetof(litenpu_model_cfg_t, preferred_core);
+    o->off_mc_tmo     = offsetof(litenpu_model_cfg_t, timeout_ms);
+    o->off_mc_bake    = offsetof(litenpu_model_cfg_t, enable_hw_baking);
+    o->off_mc_copy    = offsetof(litenpu_model_cfg_t, copy_pkg_blob);
+
+    o->sz_io_info     = sizeof(litenpu_io_info_t);
+    o->off_io_dir     = offsetof(litenpu_io_info_t, direction);
+    o->off_io_off     = offsetof(litenpu_io_info_t, arena_offset);
+    o->off_io_scale   = offsetof(litenpu_io_info_t, scale);
+    o->off_io_shape   = offsetof(litenpu_io_info_t, shape);
+    o->off_io_name    = offsetof(litenpu_io_info_t, name);
+
+    o->sz_model_info  = sizeof(litenpu_model_info_t);
+    o->off_mi_layers  = offsetof(litenpu_model_info_t, num_layers);
+    o->off_mi_feat    = offsetof(litenpu_model_info_t, required_features);
+    o->off_mi_arena   = offsetof(litenpu_model_info_t, total_arena_bytes);
+    o->off_mi_onchip  = offsetof(litenpu_model_info_t, onchip_arena_bytes);
+    o->off_mi_nin     = offsetof(litenpu_model_info_t, num_inputs);
+    o->off_mi_nout    = offsetof(litenpu_model_info_t, num_outputs);
+
+    o->sz_sess_cfg    = sizeof(litenpu_session_cfg_t);
+    o->off_sc_ovr     = offsetof(litenpu_session_cfg_t, override_runner_cfg);
+    o->off_sc_pol     = offsetof(litenpu_session_cfg_t, fallback_policy);
+    o->off_sc_core    = offsetof(litenpu_session_cfg_t, preferred_core);
+    o->off_sc_tmo     = offsetof(litenpu_session_cfg_t, timeout_ms);
+    o->off_sc_ts      = offsetof(litenpu_session_cfg_t, thread_safe);
+    o->off_sc_cache   = offsetof(litenpu_session_cfg_t, enable_shape_cache);
+    o->off_sc_arena   = offsetof(litenpu_session_cfg_t, static_arena_buf);
+    o->off_sc_stg     = offsetof(litenpu_session_cfg_t, static_staging_bytes);
+
+    o->sz_tview       = sizeof(litenpu_tensor_view_t);
+    o->off_tv_data    = offsetof(litenpu_tensor_view_t, data);
+    o->off_tv_hw0     = offsetof(litenpu_tensor_view_t, phys_addr);
+    o->off_tv_bo      = offsetof(litenpu_tensor_view_t, bo);
+    o->off_tv_booff   = offsetof(litenpu_tensor_view_t, bo_offset);
+    o->off_tv_dt      = offsetof(litenpu_tensor_view_t, dtype);
+    o->off_tv_ndim    = offsetof(litenpu_tensor_view_t, ndim);
+    o->off_tv_shape   = offsetof(litenpu_tensor_view_t, shape);
+    o->off_tv_str     = offsetof(litenpu_tensor_view_t, byte_strides);
+    o->off_tv_scale   = offsetof(litenpu_tensor_view_t, scale);
+    o->off_tv_zp      = offsetof(litenpu_tensor_view_t, zero_point);
+
+    o->sz_async       = sizeof(litenpu_async_handle_t);
+    o->off_ah_id      = offsetof(litenpu_async_handle_t, handle_id);
+
+    o->sz_batch_item  = sizeof(litenpu_batch_item_t);
+    o->off_bi_ins     = offsetof(litenpu_batch_item_t, inputs);
+    o->off_bi_nin     = offsetof(litenpu_batch_item_t, num_in);
+    o->off_bi_outs    = offsetof(litenpu_batch_item_t, outputs);
+    o->off_bi_nout    = offsetof(litenpu_batch_item_t, num_out);
+
+    o->sz_run_stats   = sizeof(litenpu_run_stats_t);
+    o->off_rs_us      = offsetof(litenpu_run_stats_t, elapsed_us);
+    o->off_rs_hw      = offsetof(litenpu_run_stats_t, hw_cycles);
+    o->off_rs_stl     = offsetof(litenpu_run_stats_t, stall_cycles);
+    o->off_rs_log     = offsetof(litenpu_run_stats_t, logical_ops);
+    o->off_rs_pad     = offsetof(litenpu_run_stats_t, padded_ops);
+    o->off_rs_tot     = offsetof(litenpu_run_stats_t, total_layers);
+    o->off_rs_hwl     = offsetof(litenpu_run_stats_t, hw_layers);
+    o->off_rs_cpu     = offsetof(litenpu_run_stats_t, cpu_fallback_layers);
+    o->off_rs_gops    = offsetof(litenpu_run_stats_t, gops_x100);
+
+    o->enum_bo_raw     = (int)LITENPU_BO_RAW;
+    o->enum_bo_weights = (int)LITENPU_BO_WEIGHTS;
+    o->enum_bo_scratch = (int)LITENPU_BO_ARENA;
+    o->enum_bo_input   = (int)LITENPU_BO_INPUT;
+    o->enum_bo_output  = (int)LITENPU_BO_OUTPUT;
+    o->enum_fb_auto    = (int)LITENPU_FALLBACK_AUTO_CPU;
+    o->enum_fb_disabled = (int)LITENPU_FALLBACK_DISABLED;
+    o->enum_fb_force   = (int)LITENPU_FALLBACK_FORCE_CPU;
+}
+""",
+            encoding="utf-8",
+        )
+
+        abi_main_c.write_text(
+            r"""
+#include <stdio.h>
+#include <string.h>
+#include "abi_layout_check.h"
+
+int main(void)
+{
+    abi_layout_t pub_l, int_l;
+    memset(&pub_l, 0xAA, sizeof(pub_l));
+    memset(&int_l, 0x55, sizeof(int_l));
+    collect_pub_abi(&pub_l);
+    collect_int_abi(&int_l);
+    if (memcmp(&pub_l, &int_l, sizeof(abi_layout_t)) != 0) {
+        fprintf(stderr, "FAIL: ABI layout mismatch between public litenpu.h and internal/*.h\n");
+        return 1;
+    }
+    printf("PASS ABI_PARITY bytes=%zu\n", sizeof(abi_layout_t));
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+
+        abi_compile = subprocess.run(
+            [
+                cc,
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{work}",
+                f"-I{inc_dir}",
+                "-c",
+                str(abi_pub_c),
+                "-o",
+                str(work / "abi_pub.o"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(abi_compile.returncode, 0, f"abi_pub.c compile failed:\n{abi_compile.stderr}")
+
+        abi_int_compile = subprocess.run(
+            [
+                cc,
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{work}",
+                f"-I{int_dir}",
+                "-c",
+                str(abi_int_c),
+                "-o",
+                str(work / "abi_int.o"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(abi_int_compile.returncode, 0, f"abi_int.c compile failed:\n{abi_int_compile.stderr}")
+
+        abi_link = subprocess.run(
+            [
+                cc,
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{work}",
+                str(abi_main_c),
+                str(work / "abi_pub.o"),
+                str(work / "abi_int.o"),
+                "-o",
+                str(abi_bin),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(abi_link.returncode, 0, f"abi_main link failed:\n{abi_link.stderr}")
+
+        abi_run = subprocess.run([str(abi_bin)], capture_output=True, text=True, timeout=15, check=False)
+        self.assertEqual(abi_run.returncode, 0, f"ABI parity check failed:\n{abi_run.stderr}")
+        self.assertIn("PASS ABI_PARITY", abi_run.stdout)
 
 
 if __name__ == "__main__":

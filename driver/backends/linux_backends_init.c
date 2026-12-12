@@ -21,6 +21,8 @@ int litenpu_linux_init(void)
         const char *scheme;
         const litenpu_backend_ops_t *(*ops_fn)(void);
     } k_linux_backends[] = {
+        { "npu",        litenpu_backend_npu_dev_ops },
+        { "npu_dev",    litenpu_backend_npu_dev_ops },
         { "uio",        litenpu_backend_linux_uio_ops },
         { "linux_uio",  litenpu_backend_linux_uio_ops },
         { "devmem",     litenpu_backend_linux_uio_ops },

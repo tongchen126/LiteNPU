@@ -326,6 +326,164 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
         assert match is not None
         self.assertLess(int(match.group(1)), 600)
 
+    def test_04_wb_feeder_v2_bidirectional_irq_and_pingpong_rtl_sim(self) -> None:
+        """Verify v2 bidirectional IRQ + Slot 0/1 Ping-Pong double-buffering 0-ULP & RTL CRC."""
+        feeder_py = _REPO_ROOT / "demo" / "baremetal" / "fpga_img_batch_feeder.py"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(feeder_py),
+                "--sim",
+                "--pingpong",
+                "--batches",
+                "4",
+                "--batch-size",
+                "2",
+                "--period-cycles",
+                "20",
+            ],
+            cwd=str(_REPO_ROOT),
+            env=_tool_env(),
+            capture_output=True,
+            text=True,
+            timeout=900,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"fpga_img_batch_feeder.py --sim --pingpong failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        m_v1 = re.search(
+            r"\[WB-FEEDER-SIM\]\s+PASS:\s+batches=(\d+)\s+batch_size=(\d+)\s+"
+            r"min_interval=(\d+)\s+\(>=20 cyc\)\s+max_wb_lat_cyc=(\d+)\s+total_cyc=(\d+)\s+"
+            r"\(0-ULP \+ RTL CRC exact\)",
+            proc.stdout,
+        )
+        self.assertIsNotNone(
+            m_v1,
+            f"Expected `[WB-FEEDER-SIM] PASS` summary line in stdout:\n{proc.stdout}",
+        )
+        assert m_v1 is not None
+        self.assertEqual(int(m_v1.group(1)), 4)
+        self.assertEqual(int(m_v1.group(2)), 2)
+        self.assertGreaterEqual(int(m_v1.group(3)), 20)
+
+        m_v2 = re.search(
+            r"\[WB-FEEDER-SIM-V2\]\s+PASS:\s+pingpong=1\s+irq_events=(\d+)\s+"
+            r"done_irqs=(\d+)\s+slots=\[0,\s*1,\s*0,\s*1\]",
+            proc.stdout,
+        )
+        self.assertIsNotNone(
+            m_v2,
+            f"Expected `[WB-FEEDER-SIM-V2] PASS` summary line in stdout:\n{proc.stdout}",
+        )
+        assert m_v2 is not None
+        self.assertEqual(int(m_v2.group(1)), 4)
+        self.assertEqual(int(m_v2.group(2)), 4)
+
+    def test_05_npu_bridge_v2_csr_offsets_irq_and_precedence(self) -> None:
+        """Verify v1 CSR offsets stay fixed, v2 CSRs append cleanly, and IRQ/ack precedence holds."""
+        from migen import ClockDomain, run_simulation
+        from litex.build.generic_platform import GenericPlatform
+        from litex.soc.integration.soc_core import SoCCore
+        from demo.baremetal.fpga_img_batch_feeder import NPUBatchBridgeCSR, add_fpga_img_batch_feeder
+
+        # 1) Verify v1 CSR layout stability & appended v2 CSRs.
+        bridge = NPUBatchBridgeCSR(default_batch_size=4, default_period_cycles=100)
+        csr_names = [c.name for c in bridge.get_csrs()]
+        expected_v1 = [
+            "svc_ctrl",
+            "in_buf_addr",
+            "out_buf_addr",
+            "doorbell_wb_addr",
+            "sample_in_bytes",
+            "sample_out_bytes",
+            "batch_size",
+            "period_cycles",
+            "done_seq",
+            "doorbell_seq",
+            "feeder_state",
+            "batches_completed",
+            "last_batch_lat_cycles",
+            "last_result_checksum",
+            "last_sample0_word0",
+        ]
+        self.assertEqual(csr_names[:len(expected_v1)], expected_v1)
+        self.assertEqual(
+            csr_names[len(expected_v1):],
+            [
+                "in_buf_addr1",
+                "out_buf_addr1",
+                "done_irq_ack",
+                "slot_status",
+                "ev_status",
+                "ev_pending",
+                "ev_enable",
+            ],
+        )
+
+        # 2) Verify `soft_reset` & same-cycle `done_seq` vs `done_irq_ack` precedence + `ev.irq`.
+        def tb_precedence():
+            yield bridge.ev.enable.storage.eq(1)
+            yield
+            # Same-cycle done_seq=1 + done_irq_ack=1 -> new completion wins (done_irq=1).
+            yield bridge.done_seq.storage.eq(1)
+            yield bridge.done_seq.re.eq(1)
+            yield bridge.done_irq_ack.storage.eq(1)
+            yield bridge.done_irq_ack.re.eq(1)
+            yield
+            yield bridge.done_seq.re.eq(0)
+            yield bridge.done_irq_ack.re.eq(0)
+            yield
+            self.assertEqual(int((yield bridge.done_pulse)), 1)
+            self.assertEqual(int((yield bridge.done_irq)), 1)
+            yield
+            self.assertEqual(int((yield bridge.done_pulse)), 0)
+            self.assertEqual(int((yield bridge.done_irq)), 1)
+
+            # Same-cycle soft_reset=1 + done_seq=2 -> soft_reset clears done_irq.
+            yield bridge.svc_ctrl.storage.eq(1 << 2)
+            yield bridge.done_seq.storage.eq(2)
+            yield bridge.done_seq.re.eq(1)
+            yield
+            yield bridge.done_seq.re.eq(0)
+            yield bridge.svc_ctrl.storage.eq(0)
+            yield
+            self.assertEqual(int((yield bridge.done_irq)), 0)
+
+            # Incoming doorbell pulse latches bridge.ev.doorbell.pending cleanly.
+            yield bridge.doorbell_seq.storage.eq(1)
+            yield bridge.doorbell_seq.re.eq(1)
+            yield
+            yield bridge.doorbell_seq.re.eq(0)
+            yield
+            self.assertEqual(int((yield bridge.ev.doorbell.pending)), 1)
+
+        run_simulation(bridge, tb_precedence())
+
+        # 3) Verify `add_fpga_img_batch_feeder` registers `npu_bridge` IRQ when `soc.irq.enabled`.
+        class _DummyIrqSoC(SoCCore):
+            def __init__(self) -> None:
+                self.cd_sys = ClockDomain()
+                SoCCore.__init__(
+                    self,
+                    GenericPlatform("sim", [], []),
+                    clk_freq=int(100e6),
+                    cpu_type=None,
+                    csr_data_width=32,
+                    integrated_main_ram_size=0x1000,
+                    with_uart=False,
+                    with_timer=False,
+                )
+                self.irq.enable()
+                add_fpga_img_batch_feeder(self, batch_size=2, period_cycles=20)
+
+        irq_soc = _DummyIrqSoC()
+        irq_soc.finalize()
+        self.assertIn("npu_bridge", irq_soc.irq.locs)
+
 
 if __name__ == "__main__":
     unittest.main()

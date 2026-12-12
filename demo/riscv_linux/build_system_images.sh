@@ -502,25 +502,24 @@ fi
 
 KERNEL_IMAGE="${LITENPU_RISCV_KERNEL_IMAGE:-${CACHE_DIR}/artifacts/Image}"
 MODULES_DIR="${LITENPU_RISCV_MODULES_DIR:-${CACHE_DIR}/artifacts/modules}"
+KERNEL_BUILD_DIR="${LITENPU_RISCV_KERNEL_BUILD_DIR:-${CACHE_DIR}/build/linux-${LINUX_VER}}"
 
 if [[ -n "${LITENPU_RISCV_KERNEL_IMAGE:-}" && -n "${LITENPU_RISCV_MODULES_DIR:-}" ]]; then
     [[ -f "${KERNEL_IMAGE}" ]] || die "LITENPU_RISCV_KERNEL_IMAGE not found: ${KERNEL_IMAGE}"
     [[ -d "${MODULES_DIR}" ]] || die "LITENPU_RISCV_MODULES_DIR not found: ${MODULES_DIR}"
     log "Using prebuilt KERNEL_IMAGE=${KERNEL_IMAGE} and MODULES_DIR=${MODULES_DIR}"
 else
-    if [[ ! -f "${CACHE_DIR}/markers/linux.done" || \
+    if [[ ! -f "${CACHE_DIR}/markers/linux_strict_devmem_v1.done" || \
           ! -f "${KERNEL_IMAGE}" || \
           ! -f "${MODULES_DIR}/uio.ko" || \
           ! -f "${MODULES_DIR}/uio_pdrv_genirq.ko" ]]; then
         LINUX_SRC="$(ensure_source "${LINUX_URL}" "linux-${LINUX_VER}.tar.xz" "linux-${LINUX_VER}")"
-        KBUILD="${CACHE_DIR}/build/linux-${LINUX_VER}"
+        KBUILD="${KERNEL_BUILD_DIR}"
         KCONFIG_FRAG="${SCRIPT_DIR}/configs/linux_rv32_litex.config"
         [[ -f "${KCONFIG_FRAG}" ]] || die "Kernel config fragment not found: ${KCONFIG_FRAG}"
 
         resolve_elf_linker_for_kernel
-        mkdir -p "${KBUILD}" "${MODULES_DIR}"
-        rm -f "${KBUILD}/include/generated/vdso-offsets.h"
-        rm -rf "${KBUILD}/arch/riscv/kernel/vdso"
+        mkdir -p "${MODULES_DIR}"
         if [[ -e "${LINUX_SRC}/.config" || \
               -d "${LINUX_SRC}/include/config" || \
               -d "${LINUX_SRC}/include/generated" || \
@@ -528,13 +527,23 @@ else
             log "Cleaning leftover in-tree generated files in ${LINUX_SRC} (mrproper)"
             make -C "${LINUX_SRC}" ARCH=riscv mrproper >&2
         fi
-        log "Configuring Linux ${LINUX_VER} (allnoconfig + linux_rv32_litex.config)"
-        make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
-            CC="${ELF_CC}" LD="${ELF_LD}" allnoconfig >&2
-        "${LINUX_SRC}/scripts/kconfig/merge_config.sh" -m -O "${KBUILD}" \
-            "${KBUILD}/.config" "${KCONFIG_FRAG}" >&2
-        make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
-            CC="${ELF_CC}" LD="${ELF_LD}" olddefconfig >&2
+        if [[ -f "${KBUILD}/.config" ]]; then
+            log "Incrementally updating Linux ${LINUX_VER} .config (linux_rv32_litex.config + olddefconfig)"
+            "${LINUX_SRC}/scripts/kconfig/merge_config.sh" -m -O "${KBUILD}" \
+                "${KBUILD}/.config" "${KCONFIG_FRAG}" >&2
+            make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
+                CC="${ELF_CC}" LD="${ELF_LD}" olddefconfig >&2
+        else
+            rm -rf "${KBUILD}"
+            mkdir -p "${KBUILD}"
+            log "Configuring Linux ${LINUX_VER} (allnoconfig + linux_rv32_litex.config)"
+            make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
+                CC="${ELF_CC}" LD="${ELF_LD}" allnoconfig >&2
+            "${LINUX_SRC}/scripts/kconfig/merge_config.sh" -m -O "${KBUILD}" \
+                "${KBUILD}/.config" "${KCONFIG_FRAG}" >&2
+            make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
+                CC="${ELF_CC}" LD="${ELF_LD}" olddefconfig >&2
+        fi
 
         grep -q '^CONFIG_32BIT=y$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_32BIT=y"
         if grep -q '^CONFIG_RISCV_ISA_C=y$' "${KBUILD}/.config"; then
@@ -544,6 +553,7 @@ else
             die "Kernel .config unexpectedly enabled CONFIG_FPU=y (VexRiscv has no FPU)."
         fi
         grep -q '^CONFIG_SERIAL_LITEUART_CONSOLE=y$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_SERIAL_LITEUART_CONSOLE=y"
+        grep -q '^CONFIG_STRICT_DEVMEM=y$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_STRICT_DEVMEM=y"
         grep -q '^CONFIG_UIO=m$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_UIO=m"
         grep -q '^CONFIG_UIO_PDRV_GENIRQ=m$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_UIO_PDRV_GENIRQ=m"
 
@@ -559,7 +569,7 @@ else
             cp -f "${ko_src}" "${MODULES_DIR}/${ko}"
             "${BAREMETAL_CROSS}strip" --strip-unneeded "${MODULES_DIR}/${ko}"
         done
-        touch "${CACHE_DIR}/markers/linux.done"
+        touch "${CACHE_DIR}/markers/linux_strict_devmem_v1.done"
     fi
 fi
 
@@ -704,6 +714,10 @@ fi
 
 # 6. Export Resolved Environment -------------------------------------------------------------------
 
+if [[ -n "${BAREMETAL_CC:-}" ]]; then
+    resolve_elf_linker_for_kernel
+fi
+
 emit_env() {
     cat <<EOF
 export RV32_CC=$(printf '%q' "${RV32_CC}")
@@ -715,6 +729,10 @@ export RV32_SYSROOT=$(printf '%q' "${RV32_SYSROOT}")
 export OPENSBI_BIN=$(printf '%q' "${OPENSBI_BIN}")
 export KERNEL_IMAGE=$(printf '%q' "${KERNEL_IMAGE}")
 export MODULES_DIR=$(printf '%q' "${MODULES_DIR}")
+export KERNEL_BUILD_DIR=$(printf '%q' "${KERNEL_BUILD_DIR}")
+export KERNEL_CROSS_COMPILE=$(printf '%q' "${BAREMETAL_CROSS}")
+export KERNEL_CC=$(printf '%q' "${ELF_CC}")
+export KERNEL_LD=$(printf '%q' "${ELF_LD}")
 export BUSYBOX_ROOT=$(printf '%q' "${BUSYBOX_ROOT}")
 EOF
 }

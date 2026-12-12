@@ -11,9 +11,7 @@
 #ifndef LITENPU_DRV_INTERNAL_H
 #define LITENPU_DRV_INTERNAL_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_backend.h"
 #include "litenpu_cmd_builder.h"
@@ -26,6 +24,24 @@ extern "C" {
 #endif
 
 /* Built-In Zero-Malloc Static Fallback Pool Capacities ----------------------------------------- */
+
+#if defined(LITENPU_PROFILE_BAREMETAL) && (LITENPU_PROFILE_BAREMETAL > 0)
+#ifndef LITENPU_DEFAULT_MAX_DEVICES
+#define LITENPU_DEFAULT_MAX_DEVICES   1u
+#endif
+#ifndef LITENPU_DEFAULT_BO_SLOTS
+#define LITENPU_DEFAULT_BO_SLOTS      64u
+#endif
+#ifndef LITENPU_DEFAULT_JOB_SLOTS
+#define LITENPU_DEFAULT_JOB_SLOTS     32u
+#endif
+#ifndef LITENPU_DEFERRED_QUEUE_CAP
+#define LITENPU_DEFERRED_QUEUE_CAP    4u
+#endif
+#ifndef LITENPU_DEFERRED_DESC_CAP
+#define LITENPU_DEFERRED_DESC_CAP     0u
+#endif
+#endif
 
 #ifndef LITENPU_DEFAULT_MAX_DEVICES
 #define LITENPU_DEFAULT_MAX_DEVICES   4u
@@ -194,7 +210,11 @@ typedef struct {
     uint32_t                      next_fence_seq;
     uint32_t                      hw_completed_seq;
     uint32_t                      queued_descs;
+    uint32_t                      active_jobs;
     uint32_t                      reset_epoch;
+    uint32_t                      wd_last_rptr;
+    uint32_t                      wd_last_perf_cyc;
+    uint64_t                      wd_last_progress_us;
     litenpu_dev_addr_t            cached_base_addrs[LITENPU_NUM_BINDABLE_SPACES];
     uint8_t                       cached_base_valid_mask;
     bool                          stream_active;
@@ -226,6 +246,8 @@ struct litenpu_device {
     bool                         override_dma_timeout;
     uint32_t                     dma_timeout_cycles;
     uint32_t                     default_timeout_ms;
+    uint32_t                     watchdog_stall_ms;
+    uint32_t                     max_inflight_dma_cores;
     uint8_t                      requested_ring_order;
 
     litenpu_platform_hooks_t     hooks;
@@ -248,6 +270,9 @@ struct litenpu_device {
     uint32_t                     rr_cursor;
     uint64_t                     next_job_id;
     uint32_t                     job_alloc_cursor;
+    int32_t                      free_job_head;
+    int32_t                      retired_job_head;
+    int32_t                      retired_job_tail;
 
     uint32_t                     total_watchdog_resets;
     uint64_t                     total_submitted_jobs;
@@ -292,12 +317,28 @@ static inline void litenpu_dev_unlock(litenpu_device_t *dev)
     }
 }
 
+static inline int32_t litenpu_job_slot_get_next(const litenpu_sched_job_slot_t *slot)
+{
+    int32_t next_idx = -1;
+    litenpu_drv_memcpy(&next_idx, &slot->reserved[2], sizeof(next_idx));
+    return next_idx;
+}
+
+static inline void litenpu_job_slot_set_next(litenpu_sched_job_slot_t *slot, int32_t next_idx)
+{
+    litenpu_drv_memcpy(&slot->reserved[2], &next_idx, sizeof(next_idx));
+}
+
 /* Cross-Unit Internal Driver / Scheduler Hooks ------------------------------------------------- */
 
 int  litenpu_register_backend(const char *scheme, const litenpu_backend_ops_t *ops);
 
 int  litenpu_sched_init_device(litenpu_device_t *dev, const litenpu_device_cfg_t *cfg);
 void litenpu_sched_shutdown_device(litenpu_device_t *dev);
+int  litenpu_sched_ensure_kernel_graph(
+    litenpu_device_t          *dev,
+    const litenpu_cmd_graph_t *graph,
+    uint32_t                  *handle_out);
 int  litenpu_sched_reset_core_locked(
     litenpu_device_t *dev,
     uint32_t          core_id,

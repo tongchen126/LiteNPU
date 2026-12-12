@@ -11,9 +11,7 @@
 #ifndef LITENPU_DRV_SESSION_H
 #define LITENPU_DRV_SESSION_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
@@ -41,9 +39,18 @@ typedef struct {
     bool                      copy_pkg_blob;
 } litenpu_model_cfg_t;
 
-void litenpu_model_cfg_init_default(litenpu_model_cfg_t *cfg);
+typedef struct {
+    uint32_t num_layers;
+    uint32_t required_features;
+    uint64_t total_arena_bytes;
+    uint64_t onchip_arena_bytes;
+    uint32_t num_inputs;
+    uint32_t num_outputs;
+} litenpu_model_info_t;
 
-int  litenpu_model_load_buffer(
+LITENPU_API void litenpu_model_cfg_init_default(litenpu_model_cfg_t *cfg);
+
+LITENPU_API int  litenpu_model_load_buffer(
     litenpu_device_t          *dev,
     const void                *pkg_blob,
     size_t                     pkg_bytes,
@@ -51,27 +58,31 @@ int  litenpu_model_load_buffer(
     litenpu_model_t          **model_out);
 
 #ifndef LITENPU_FREESTANDING
-int  litenpu_model_load_file(
+LITENPU_API int  litenpu_model_load_file(
     litenpu_device_t          *dev,
     const char                *path,
     const litenpu_model_cfg_t *cfg,
     litenpu_model_t          **model_out);
 #endif
 
-void litenpu_model_destroy(litenpu_model_t *model);
+LITENPU_API void litenpu_model_destroy(litenpu_model_t *model);
 
-uint32_t litenpu_model_num_inputs(const litenpu_model_t *model);
-uint32_t litenpu_model_num_outputs(const litenpu_model_t *model);
+LITENPU_API uint32_t litenpu_model_num_inputs(const litenpu_model_t *model);
+LITENPU_API uint32_t litenpu_model_num_outputs(const litenpu_model_t *model);
 
-int  litenpu_model_get_input_info(
+LITENPU_API int  litenpu_model_get_input_info(
     const litenpu_model_t *model,
     uint32_t               idx,
     litenpu_io_info_t     *info_out);
 
-int  litenpu_model_get_output_info(
+LITENPU_API int  litenpu_model_get_output_info(
     const litenpu_model_t *model,
     uint32_t               idx,
     litenpu_io_info_t     *info_out);
+
+LITENPU_API int  litenpu_model_get_info(
+    const litenpu_model_t *model,
+    litenpu_model_info_t  *info_out);
 
 int  litenpu_model_get_header(
     const litenpu_model_t *model,
@@ -97,22 +108,24 @@ typedef struct {
     size_t                    static_staging_bytes;
 } litenpu_session_cfg_t;
 
-void litenpu_session_cfg_init_default(litenpu_session_cfg_t *cfg);
+LITENPU_API void litenpu_session_cfg_init_default(litenpu_session_cfg_t *cfg);
 
-int  litenpu_session_create(
+LITENPU_API int  litenpu_session_create(
     const litenpu_model_t       *model,
     const litenpu_session_cfg_t *cfg,
     litenpu_session_t          **sess_out);
 
-void litenpu_session_destroy(litenpu_session_t *sess);
+LITENPU_API void litenpu_session_destroy(litenpu_session_t *sess);
 
-const char *litenpu_session_last_error(const litenpu_session_t *sess);
+LITENPU_API const char *litenpu_session_last_error(const litenpu_session_t *sess);
 
 /* Framework Tensor Binding (`litenpu_tensor_view_t`) --------------------------------------------- */
 
 typedef struct {
     void              *data;
     litenpu_dev_addr_t phys_addr;       /* `LITENPU_DEV_ADDR_INVALID` if unknown */
+    litenpu_bo_t      *bo;              /* Optional Device Buffer Object (`NULL` if unused) */
+    uint64_t           bo_offset;       /* Byte offset inside `bo` (must be 64B-aligned) */
     uint8_t            dtype;           /* `litenpu_dtype_t` */
     uint32_t           ndim;            /* `1 .. LITENPU_TENSOR_MAX_DIMS` */
     int64_t            shape[6];
@@ -129,6 +142,8 @@ static inline void litenpu_tensor_view_init(litenpu_tensor_view_t *view)
     }
     view->data       = NULL;
     view->phys_addr  = LITENPU_DEV_ADDR_INVALID;
+    view->bo         = NULL;
+    view->bo_offset  = 0ULL;
     view->dtype      = (uint8_t)LITENPU_DTYPE_INT8;
     view->ndim       = 0u;
     view->scale      = 0.0f;
@@ -139,13 +154,50 @@ static inline void litenpu_tensor_view_init(litenpu_tensor_view_t *view)
     }
 }
 
-int litenpu_session_run(
+typedef struct {
+    uint64_t handle_id;
+    uint64_t reserved[3];
+} litenpu_async_handle_t;
+
+typedef struct {
+    const litenpu_tensor_view_t *inputs;
+    uint32_t                     num_in;
+    litenpu_tensor_view_t       *outputs;
+    uint32_t                     num_out;
+} litenpu_batch_item_t;
+
+LITENPU_API int litenpu_session_run(
     litenpu_session_t           *sess,
     const litenpu_tensor_view_t *inputs,
     uint32_t                     num_in,
     litenpu_tensor_view_t       *outputs,
     uint32_t                     num_out,
     litenpu_run_stats_t         *stats_out);
+
+LITENPU_API int litenpu_session_run_async(
+    litenpu_session_t           *sess,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_async_handle_t      *handle_out);
+
+LITENPU_API int litenpu_session_poll(
+    litenpu_session_t      *sess,
+    litenpu_async_handle_t  handle);
+
+LITENPU_API int litenpu_session_wait(
+    litenpu_session_t      *sess,
+    litenpu_async_handle_t  handle,
+    uint32_t                timeout_ms,
+    litenpu_run_stats_t    *stats_out);
+
+LITENPU_API int litenpu_session_run_batch(
+    litenpu_session_t          *sess,
+    const litenpu_batch_item_t *items,
+    uint32_t                    num_items,
+    uint32_t                    flags,
+    litenpu_run_stats_t        *stats_out);
 
 /* Baremetal Batch Convenience API -------------------------------------------------------------- */
 
@@ -162,14 +214,14 @@ int litenpu_bm_model_run_batch(
 
 typedef struct litenpu_delegate litenpu_delegate_t;
 
-int  litenpu_delegate_init(
+LITENPU_API int  litenpu_delegate_init(
     const char                *device_uri,
     const void                *blob,
     size_t                     blob_bytes,
     const litenpu_model_cfg_t *cfg,
     litenpu_delegate_t       **out);
 
-int  litenpu_delegate_execute(
+LITENPU_API int  litenpu_delegate_execute(
     litenpu_delegate_t          *dlg,
     const litenpu_tensor_view_t *inputs,
     uint32_t                     num_in,
@@ -177,11 +229,11 @@ int  litenpu_delegate_execute(
     uint32_t                     num_out,
     litenpu_run_stats_t         *stats_out);
 
-void litenpu_delegate_destroy(litenpu_delegate_t *dlg);
+LITENPU_API void litenpu_delegate_destroy(litenpu_delegate_t *dlg);
 
-const char *litenpu_delegate_last_error(const litenpu_delegate_t *dlg);
-uint32_t    litenpu_delegate_num_inputs(const litenpu_delegate_t *dlg);
-uint32_t    litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
+LITENPU_API const char *litenpu_delegate_last_error(const litenpu_delegate_t *dlg);
+LITENPU_API uint32_t    litenpu_delegate_num_inputs(const litenpu_delegate_t *dlg);
+LITENPU_API uint32_t    litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
 
 #ifdef __cplusplus
 }

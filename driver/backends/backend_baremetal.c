@@ -32,6 +32,9 @@
 #  include <generated/soc.h>
 #  include <generated/csr.h>
 #  include <system.h>
+#  ifdef CONFIG_CPU_HAS_INTERRUPT
+#    include <irq.h>
+#  endif
 #  ifdef LITENPU_BM_UNDEF_ASM
 #    undef asm
 #    undef LITENPU_BM_UNDEF_ASM
@@ -96,6 +99,12 @@ typedef struct {
 } litenpu_bm_ctx_t;
 
 static litenpu_bm_ctx_t g_bm_ctx;
+static volatile uint32_t g_bm_irq_events = 0u;
+
+void litenpu_bm_notify_irq(uint32_t core_mask)
+{
+    g_bm_irq_events |= core_mask;
+}
 
 static inline void bm_memory_fence(void)
 {
@@ -170,6 +179,7 @@ static int bm_open(const char *uri, const void *backend_cfg, void **bctx_out)
     ctx->timer_last32    = 0u;
     ctx->timer_acc_cyc   = 0ULL;
     ctx->sw_tick         = 0ULL;
+    g_bm_irq_events      = 0u;
     ctx->clock_hz        = (uint32_t)CONFIG_CLOCK_FREQUENCY;
     ctx->dma_phys_offset = bm_default_dma_offset();
     ctx->num_cores       = bm_discover_cores(ctx->csr_bases);
@@ -501,14 +511,24 @@ static uint64_t bm_now_us(void *bctx)
     sec = bm_udivmod64_32(cyc, hz, &rem);
     return sec * 1000000ULL + bm_udivmod64_32((uint64_t)rem * 1000000ULL, hz, NULL);
 #elif defined(__riscv)
-    uint32_t hi0, lo, hi1, rem = 0u;
-    uint64_t cyc, sec;
-    do {
-        __asm__ __volatile__("rdcycleh %0" : "=r"(hi0));
-        __asm__ __volatile__("rdcycle  %0" : "=r"(lo));
-        __asm__ __volatile__("rdcycleh %0" : "=r"(hi1));
-    } while (hi0 != hi1);
-    cyc = (((uint64_t)hi0) << 32) | (uint64_t)lo;
+    uint32_t rem = 0u;
+    uint64_t cyc;
+    uint64_t sec;
+#  if defined(__riscv_xlen) && (__riscv_xlen >= 64)
+    __asm__ __volatile__("rdcycle %0" : "=r"(cyc));
+#  else
+    /* Standard RV32 VexRiscv provides `rdcycle` (0xC00) without `rdcycleh` (0xC80). */
+    uint32_t lo;
+    __asm__ __volatile__("rdcycle %0" : "=r"(lo));
+    if (ctx != NULL) {
+        uint32_t delta32    = (uint32_t)(lo - ctx->timer_last32);
+        ctx->timer_last32   = lo;
+        ctx->timer_acc_cyc += (uint64_t)delta32;
+        cyc                 = ctx->timer_acc_cyc;
+    } else {
+        cyc = (uint64_t)lo;
+    }
+#  endif
     sec = bm_udivmod64_32(cyc, hz, &rem);
     return sec * 1000000ULL + bm_udivmod64_32((uint64_t)rem * 1000000ULL, hz, NULL);
 #else
@@ -521,11 +541,78 @@ static uint64_t bm_now_us(void *bctx)
 #endif
 }
 
+#ifndef LITENPU_BM_IRQ_SPIN_ITERS
+#define LITENPU_BM_IRQ_SPIN_ITERS 64u
+#endif
+
+static uint32_t bm_check_ready_cores(void *bctx, const litenpu_bm_ctx_t *ctx, uint32_t core_mask)
+{
+    uint32_t ready = (g_bm_irq_events & core_mask);
+    uint32_t c;
+
+    for (c = 0u; c < ctx->num_cores; ++c) {
+        uint32_t bit = (1u << c);
+        if ((core_mask & bit) != 0u && (ready & bit) == 0u) {
+            uint32_t irq = bm_reg_read32(bctx, c, LITENPU_REG_IRQ_STATUS);
+            uint32_t st  = bm_reg_read32(bctx, c, LITENPU_REG_STATUS);
+            if (irq != 0u || (st & LITENPU_STATUS_ERR_MASK) != 0u) {
+                ready |= bit;
+            }
+        }
+    }
+    if (ready != 0u) {
+#if defined(__riscv) && defined(LITENPU_HAS_GENERATED_CSR) && defined(CONFIG_CPU_HAS_INTERRUPT)
+        unsigned int prev_ie = irq_getie();
+        irq_setie(0u);
+        g_bm_irq_events &= ~ready;
+        irq_setie(prev_ie);
+#else
+        g_bm_irq_events &= ~ready;
+#endif
+    }
+    return ready;
+}
+
+#if defined(__riscv) && defined(LITENPU_HAS_GENERATED_CSR) && defined(CONFIG_CPU_HAS_INTERRUPT) && \
+    (defined(LITENPU_INTERRUPT) || (defined(LITENPU_BAREMETAL_USE_WFI) && (LITENPU_BAREMETAL_USE_WFI > 0)))
+static uint32_t bm_irq_mask_for_cores(uint32_t core_mask)
+{
+    uint32_t pic_mask = 0u;
+#ifdef LITENPU_INTERRUPT
+    if ((core_mask & (1u << 0)) != 0u) { pic_mask |= (1u << LITENPU_INTERRUPT); }
+#endif
+#ifdef LITENPU1_INTERRUPT
+    if ((core_mask & (1u << 1)) != 0u) { pic_mask |= (1u << LITENPU1_INTERRUPT); }
+#endif
+#ifdef LITENPU2_INTERRUPT
+    if ((core_mask & (1u << 2)) != 0u) { pic_mask |= (1u << LITENPU2_INTERRUPT); }
+#endif
+#ifdef LITENPU3_INTERRUPT
+    if ((core_mask & (1u << 3)) != 0u) { pic_mask |= (1u << LITENPU3_INTERRUPT); }
+#endif
+#ifdef LITENPU4_INTERRUPT
+    if ((core_mask & (1u << 4)) != 0u) { pic_mask |= (1u << LITENPU4_INTERRUPT); }
+#endif
+#ifdef LITENPU5_INTERRUPT
+    if ((core_mask & (1u << 5)) != 0u) { pic_mask |= (1u << LITENPU5_INTERRUPT); }
+#endif
+#ifdef LITENPU6_INTERRUPT
+    if ((core_mask & (1u << 6)) != 0u) { pic_mask |= (1u << LITENPU6_INTERRUPT); }
+#endif
+#ifdef LITENPU7_INTERRUPT
+    if ((core_mask & (1u << 7)) != 0u) { pic_mask |= (1u << LITENPU7_INTERRUPT); }
+#endif
+    (void)core_mask;
+    return pic_mask;
+}
+#endif
+
 static int bm_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out, uint32_t timeout_ms)
 {
     litenpu_bm_ctx_t *ctx = (litenpu_bm_ctx_t *)bctx;
     uint64_t start_us;
     uint64_t timeout_us;
+    uint32_t ready;
 
     if (ctx == NULL || ready_mask_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -534,19 +621,57 @@ static int bm_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out,
     start_us   = bm_now_us(bctx);
     timeout_us = (uint64_t)timeout_ms * 1000ULL;
 
-    for (;;) {
-        uint32_t ready = 0u;
-        uint32_t c;
+#if defined(__riscv) && defined(LITENPU_HAS_GENERATED_CSR) && defined(CONFIG_CPU_HAS_INTERRUPT) && \
+    (defined(LITENPU_INTERRUPT) || (defined(LITENPU_BAREMETAL_USE_WFI) && (LITENPU_BAREMETAL_USE_WFI > 0)))
+    {
+        uint32_t spin;
+        uint32_t pic_mask = bm_irq_mask_for_cores(core_mask);
 
-        for (c = 0u; c < ctx->num_cores; ++c) {
-            if ((core_mask & (1u << c)) != 0u) {
-                uint32_t irq = bm_reg_read32(bctx, c, LITENPU_REG_IRQ_STATUS);
-                uint32_t st  = bm_reg_read32(bctx, c, LITENPU_REG_STATUS);
-                if (irq != 0u || (st & LITENPU_STATUS_ERR_MASK) != 0u) {
-                    ready |= (1u << c);
-                }
+        for (spin = 0u; spin < LITENPU_BM_IRQ_SPIN_ITERS; ++spin) {
+            ready = bm_check_ready_cores(bctx, ctx, core_mask);
+            if (ready != 0u) {
+                *ready_mask_out = ready;
+                return LITENPU_OK;
+            }
+            if (timeout_ms == 0u || (bm_now_us(bctx) - start_us) >= timeout_us) {
+                *ready_mask_out = 0u;
+                return LITENPU_ERR_HAL_TIMEOUT;
             }
         }
+
+        for (;;) {
+            if (pic_mask != 0u && irq_getie() != 0u && (irq_getmask() & pic_mask) != 0u) {
+                irq_setie(0u);
+                ready = bm_check_ready_cores(bctx, ctx, core_mask);
+                if (ready != 0u) {
+                    irq_setie(1u);
+                    *ready_mask_out = ready;
+                    return LITENPU_OK;
+                }
+                if (timeout_ms == 0u || (bm_now_us(bctx) - start_us) >= timeout_us) {
+                    irq_setie(1u);
+                    *ready_mask_out = 0u;
+                    return LITENPU_ERR_HAL_TIMEOUT;
+                }
+                __asm__ __volatile__("wfi");
+                irq_setie(1u);
+            } else {
+                ready = bm_check_ready_cores(bctx, ctx, core_mask);
+                if (ready != 0u) {
+                    *ready_mask_out = ready;
+                    return LITENPU_OK;
+                }
+                if (timeout_ms == 0u || (bm_now_us(bctx) - start_us) >= timeout_us) {
+                    *ready_mask_out = 0u;
+                    return LITENPU_ERR_HAL_TIMEOUT;
+                }
+                __asm__ __volatile__("nop");
+            }
+        }
+    }
+#else
+    for (;;) {
+        ready = bm_check_ready_cores(bctx, ctx, core_mask);
         if (ready != 0u) {
             *ready_mask_out = ready;
             return LITENPU_OK;
@@ -555,13 +680,11 @@ static int bm_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out,
             *ready_mask_out = 0u;
             return LITENPU_ERR_HAL_TIMEOUT;
         }
-#if defined(__riscv) && defined(LITENPU_BAREMETAL_USE_WFI) && (LITENPU_BAREMETAL_USE_WFI > 0) && \
-    defined(CONFIG_CPU_HAS_INTERRUPT) && defined(LITENPU_INTERRUPT)
-        __asm__ __volatile__("wfi");
-#elif defined(__riscv)
+#if defined(__riscv)
         __asm__ __volatile__("nop");
 #endif
     }
+#endif
 }
 
 static const litenpu_backend_ops_t g_bm_backend_ops = {

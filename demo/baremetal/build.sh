@@ -44,6 +44,7 @@ SYS_CLK_FREQ=""
 BATCH_SIZE="4"
 INTERVAL_MS="5000"
 WITH_WB_FEEDER=1
+WITH_LITENPU_IRQ=1
 
 HAS_CSR_CSV=0
 HAS_CSR_JSON=0
@@ -85,6 +86,8 @@ LiteNPU Tile Engine & Feature Options (forwarded to --target):
   --norm-max-row-bytes <BYTES> NormReduceEngine max row buffer bytes (default: 4096)
   --npu-clk-freq <HZ>          Optional independent TileEngine clock frequency in Hz
   --sys-clk-freq <HZ>          Optional system clock frequency in Hz
+  --without-litenpu-irq        Disable LiteNPU completion IRQ on fresh gateware builds
+                               (default: forwards --with-litenpu-irq)
 
 Model & External Wishbone Component Options:
   --onnx <PATH>                OPTIONAL: Compile any quantized .onnx (or stage .pkg.bin)
@@ -292,6 +295,14 @@ while [[ $# -gt 0 ]]; do
             WITH_WB_FEEDER=0
             shift
             ;;
+        --with-litenpu-irq)
+            WITH_LITENPU_IRQ=1
+            shift
+            ;;
+        --without-litenpu-irq)
+            WITH_LITENPU_IRQ=0
+            shift
+            ;;
         --csr-csv|--csr-csv=*)
             HAS_CSR_CSV=1
             EXTRA_ARGS+=("$1")
@@ -387,6 +398,9 @@ else
     fi
     if [[ "${HAS_CSR_JSON}" -eq 0 ]]; then
         SOC_ARGS+=(--csr-json "${SOC_BUILD_DIR}/soc.json")
+    fi
+    if [[ "${WITH_LITENPU_IRQ}" -eq 1 ]]; then
+        SOC_ARGS+=(--with-litenpu-irq)
     fi
     if [[ ${#TARGET_ARGS[@]} -gt 0 ]]; then
         SOC_ARGS+=("${TARGET_ARGS[@]}")

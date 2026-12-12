@@ -271,12 +271,14 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
         mkdir -p "${OUT_DIR}/obj_post"
         "${BUILD_CC}" -std=c99 -O2 -Wall -Wextra -Werror \
             -I"${REPO_ROOT}/driver/include" \
+            -I"${REPO_ROOT}/driver/include/internal" \
             -I"${REPO_ROOT}/driver/common" \
             -I"${REPO_ROOT}/demo/app_common" \
             -c "${REPO_ROOT}/demo/app_common/litenpu_demo_suite.c" \
             -o "${OUT_DIR}/obj_post/litenpu_demo_suite.o"
         "${BUILD_CC}" -std=c11 -O2 -Wall -Wextra -Werror \
             -I"${REPO_ROOT}/driver/include" \
+            -I"${REPO_ROOT}/driver/include/internal" \
             -I"${REPO_ROOT}/driver/common" \
             -I"${REPO_ROOT}/demo/app_common" \
             -c "${REPO_ROOT}/demo/app_common/post_host_main.c" \

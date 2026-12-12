@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "litenpu_session.h"
+#include "litenpu.h"
 
 #ifdef __cplusplus
 extern "C" {

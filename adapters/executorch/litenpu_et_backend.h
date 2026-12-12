@@ -18,7 +18,7 @@
 #include <string>
 #include <vector>
 
-#include "litenpu_session.h"
+#include "litenpu.h"
 
 #ifdef EXECUTORCH_HEADER_AVAILABLE
 #include <executorch/runtime/backend/interface.h>
@@ -42,7 +42,6 @@ enum class ScalarType : uint8_t {
 
 struct TensorView {
     void              *data{nullptr};
-    litenpu_dev_addr_t phys_addr{LITENPU_DEV_ADDR_INVALID};
     ScalarType         dtype{ScalarType::Char};
     uint32_t           ndim{0};
     int64_t            shape[LITENPU_TENSOR_MAX_DIMS]{0};

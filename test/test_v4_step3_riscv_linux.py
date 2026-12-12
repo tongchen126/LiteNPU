@@ -70,6 +70,16 @@ def _load_prepare_model_bundle():
     return mod
 
 
+def _load_prepare_post_packages():
+    spec = importlib.util.spec_from_file_location(
+        "prepare_post_packages_mod", _RISCV_LINUX_DIR / "prepare_post_packages.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _sample_base_dts() -> str:
     return """
 /dts-v1/;
@@ -263,8 +273,8 @@ class TestStep3RISCVLinux(unittest.TestCase):
         gen_dts = _load_gen_dts()
         base_dts = _sample_base_dts()
 
-        # 1-core DTS patching
-        dts_1c = gen_dts.patch_dts(
+        # 1) Default npu mode (1-core): single `npu` node with `litex,npu`, NO `generic-uio`
+        dts_npu_1c = gen_dts.patch_dts(
             base_dts,
             _sample_soc_dict(1),
             dma_pool_mb=64,
@@ -272,22 +282,26 @@ class TestStep3RISCVLinux(unittest.TestCase):
             initrd_start=0x41000000,
             initrd_size=0x00400000,
         )
-        self.assertIn("litenpu0: litenpu@f0003000", dts_1c)
-        self.assertNotIn("litenpu1:", dts_1c)
-        self.assertIn('compatible = "litex,litenpu", "generic-uio";', dts_1c)
-        self.assertIn("interrupt-parent = <&intc0>;", dts_1c)
-        self.assertIn("interrupts = <2>;", dts_1c)
-        self.assertIn("dma-ranges = <0x00000000 0x40000000 0x10000000>;", dts_1c)
-        self.assertIn("litenpu_dma: buffer@4c000000", dts_1c)
-        self.assertIn('compatible = "litex,litenpu-dma";', dts_1c)
-        self.assertIn("no-map;", dts_1c)
-        self.assertIn("linux,initrd-start = <0x41000000>;", dts_1c)
-        self.assertIn("linux,initrd-end = <0x41400000>;", dts_1c)
-        self.assertIn("console=liteuart", dts_1c)
-        self.assertIn("uio_pdrv_genirq.of_id=generic-uio", dts_1c)
+        self.assertIn("npu: npu@f0003000", dts_npu_1c)
+        self.assertIn('compatible = "litex,npu";', dts_npu_1c)
+        self.assertNotIn("generic-uio", dts_npu_1c)
+        self.assertNotIn("litenpu0:", dts_npu_1c)
+        self.assertIn("reg = <0xf0003000 0x00000800>;", dts_npu_1c)
+        self.assertIn("interrupt-parent = <&intc0>;", dts_npu_1c)
+        self.assertIn("interrupts = <2>;", dts_npu_1c)
+        self.assertIn("memory-region = <&litenpu_dma>;", dts_npu_1c)
+        self.assertIn("litex,dma-phys-offset = <0x0 0x40000000>;", dts_npu_1c)
+        self.assertIn("dma-ranges = <0x00000000 0x40000000 0x10000000>;", dts_npu_1c)
+        self.assertIn("litenpu_dma: buffer@4c000000", dts_npu_1c)
+        self.assertIn('compatible = "litex,litenpu-dma";', dts_npu_1c)
+        self.assertIn("no-map;", dts_npu_1c)
+        self.assertIn("linux,initrd-start = <0x41000000>;", dts_npu_1c)
+        self.assertIn("linux,initrd-end = <0x41400000>;", dts_npu_1c)
+        self.assertIn("console=liteuart", dts_npu_1c)
+        self.assertNotIn("uio_pdrv_genirq.of_id=generic-uio", dts_npu_1c)
 
-        # 2-core DTS patching
-        dts_2c = gen_dts.patch_dts(
+        # 2) Default npu mode (2-core): single `npu` node with combined `reg` & `interrupts`
+        dts_npu_2c = gen_dts.patch_dts(
             base_dts,
             _sample_soc_dict(2),
             dma_pool_mb=64,
@@ -295,9 +309,44 @@ class TestStep3RISCVLinux(unittest.TestCase):
             initrd_start=0x41000000,
             initrd_size=0x00400000,
         )
-        self.assertIn("litenpu0: litenpu@f0003000", dts_2c)
-        self.assertIn("litenpu1: litenpu@f0003800", dts_2c)
-        self.assertIn("interrupts = <3>;", dts_2c)
+        self.assertIn("npu: npu@f0003000", dts_npu_2c)
+        self.assertNotIn("litenpu0:", dts_npu_2c)
+        self.assertNotIn("litenpu1:", dts_npu_2c)
+        self.assertNotIn("generic-uio", dts_npu_2c)
+        self.assertIn("reg = <0xf0003000 0x00000800 0xf0003800 0x00000800>;", dts_npu_2c)
+        self.assertIn("interrupts = <2 3>;", dts_npu_2c)
+        self.assertIn("memory-region = <&litenpu_dma>;", dts_npu_2c)
+        self.assertIn("litex,dma-phys-offset = <0x0 0x40000000>;", dts_npu_2c)
+
+        # 3) Explicit legacy `npu_driver="uio"` mode (1-core and 2-core)
+        dts_uio_1c = gen_dts.patch_dts(
+            base_dts,
+            _sample_soc_dict(1),
+            dma_pool_mb=64,
+            baudrate=115200,
+            initrd_start=0x41000000,
+            initrd_size=0x00400000,
+            npu_driver="uio",
+        )
+        self.assertIn("litenpu0: litenpu@f0003000", dts_uio_1c)
+        self.assertNotIn("litenpu1:", dts_uio_1c)
+        self.assertIn('compatible = "litex,litenpu", "generic-uio";', dts_uio_1c)
+        self.assertIn("interrupts = <2>;", dts_uio_1c)
+        self.assertIn("uio_pdrv_genirq.of_id=generic-uio", dts_uio_1c)
+
+        dts_uio_2c = gen_dts.patch_dts(
+            base_dts,
+            _sample_soc_dict(2),
+            dma_pool_mb=64,
+            baudrate=115200,
+            initrd_start=0x41000000,
+            initrd_size=0x00400000,
+            npu_driver="uio",
+        )
+        self.assertIn("litenpu0: litenpu@f0003000", dts_uio_2c)
+        self.assertIn("litenpu1: litenpu@f0003800", dts_uio_2c)
+        self.assertIn("interrupts = <3>;", dts_uio_2c)
+        self.assertIn("uio_pdrv_genirq.of_id=generic-uio", dts_uio_2c)
 
         # Overlap guard: initrd colliding with reserved-memory DMA pool must raise ValueError
         with self.assertRaises(ValueError):
@@ -315,27 +364,57 @@ class TestStep3RISCVLinux(unittest.TestCase):
             out_dir.mkdir(parents=True, exist_ok=True)
             soc_json = out_dir / "soc_2c.json"
             soc_json.write_text(json.dumps(_sample_soc_dict(2), indent=2), encoding="utf-8")
-            dts_out = out_dir / "rv32_2c.dts"
-            dtb_out = out_dir / "rv32_2c.dtb"
+
+            # Compile & decompile default `npu` mode (2-core)
+            dts_npu_out = out_dir / "rv32_2c_npu.dts"
+            dtb_npu_out = out_dir / "rv32_2c_npu.dtb"
             gen_dts.generate_litenpu_dts(
                 soc_json_path=soc_json,
-                out_dts_path=dts_out,
-                out_dtb_path=dtb_out,
+                out_dts_path=dts_npu_out,
+                out_dtb_path=dtb_npu_out,
                 dma_pool_mb=64,
                 baudrate=115200,
                 initrd_start=0x41000000,
                 initrd_size=0x00400000,
+                npu_driver="npu",
             )
-            self.assertTrue(dtb_out.is_file() and dtb_out.stat().st_size > 0)
-            decompiled = subprocess.run(
-                ["dtc", "-I", "dtb", "-O", "dts", str(dtb_out)],
+            self.assertTrue(dtb_npu_out.is_file() and dtb_npu_out.stat().st_size > 0)
+            decompiled_npu = subprocess.run(
+                ["dtc", "-I", "dtb", "-O", "dts", str(dtb_npu_out)],
                 capture_output=True,
                 text=True,
                 check=True,
             ).stdout
-            self.assertIn("generic-uio", decompiled)
-            self.assertIn("dma-ranges", decompiled)
-            self.assertIn("litenpu@f0003800", decompiled)
+            self.assertIn("litex,npu", decompiled_npu)
+            self.assertNotIn("generic-uio", decompiled_npu)
+            self.assertIn("dma-ranges", decompiled_npu)
+            self.assertIn("npu@f0003000", decompiled_npu)
+            self.assertIn("memory-region", decompiled_npu)
+            self.assertIn("litex,dma-phys-offset", decompiled_npu)
+
+            # Compile & decompile legacy `uio` mode (2-core)
+            dts_uio_out = out_dir / "rv32_2c_uio.dts"
+            dtb_uio_out = out_dir / "rv32_2c_uio.dtb"
+            gen_dts.generate_litenpu_dts(
+                soc_json_path=soc_json,
+                out_dts_path=dts_uio_out,
+                out_dtb_path=dtb_uio_out,
+                dma_pool_mb=64,
+                baudrate=115200,
+                initrd_start=0x41000000,
+                initrd_size=0x00400000,
+                npu_driver="uio",
+            )
+            self.assertTrue(dtb_uio_out.is_file() and dtb_uio_out.stat().st_size > 0)
+            decompiled_uio = subprocess.run(
+                ["dtc", "-I", "dtb", "-O", "dts", str(dtb_uio_out)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            self.assertIn("generic-uio", decompiled_uio)
+            self.assertIn("dma-ranges", decompiled_uio)
+            self.assertIn("litenpu@f0003800", decompiled_uio)
 
     @unittest.skipUnless(_HAS_ONNX_NUMPY, "onnx/numpy not installed in current Python environment")
     def test_02_prepare_model_bundle_default_and_custom_onnx(self) -> None:
@@ -426,64 +505,24 @@ class TestStep3RISCVLinux(unittest.TestCase):
             text=True,
         )
 
-        # Build demo_post dynamically against liblitenpu.so
-        obj_post = sw_dir / "obj_post"
-        obj_post.mkdir(parents=True, exist_ok=True)
-        subprocess.run(
-            [
-                cc,
-                "-std=c99",
-                "-O1",
-                "-g",
-                "-fno-omit-frame-pointer",
-                "-fsanitize=address,undefined",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                f"-I{_DRIVER_DIR / 'include'}",
-                f"-I{_DRIVER_DIR / 'common'}",
-                f"-I{_APP_COMMON_DIR}",
-                "-c",
-                str(_APP_COMMON_DIR / "litenpu_demo_suite.c"),
-                "-o",
-                str(obj_post / "litenpu_demo_suite.o"),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(
-            [
-                cc,
-                "-std=c11",
-                "-O1",
-                "-g",
-                "-fno-omit-frame-pointer",
-                "-fsanitize=address,undefined",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                f"-I{_DRIVER_DIR / 'include'}",
-                f"-I{_DRIVER_DIR / 'common'}",
-                f"-I{_APP_COMMON_DIR}",
-                "-c",
-                str(_APP_COMMON_DIR / "post_host_main.c"),
-                "-o",
-                str(obj_post / "post_host_main.o"),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        # Build demo_post from demo/riscv_linux/post_linux_main.c using ONLY -I driver/include + -llitenpu
         demo_post_bin = sw_dir / "demo_post"
         subprocess.run(
             [
                 cc,
+                "-std=c11",
+                "-D_DEFAULT_SOURCE",
+                "-D_POSIX_C_SOURCE=200809L",
+                "-D_FILE_OFFSET_BITS=64",
                 "-O1",
                 "-g",
+                "-fno-omit-frame-pointer",
                 "-fsanitize=address,undefined",
-                str(obj_post / "post_host_main.o"),
-                str(obj_post / "litenpu_demo_suite.o"),
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{_DRIVER_DIR / 'include'}",
+                str(_RISCV_LINUX_DIR / "post_linux_main.c"),
                 f"-L{sw_dir}",
                 "-Wl,-rpath,$ORIGIN",
                 "-llitenpu",
@@ -496,6 +535,113 @@ class TestStep3RISCVLinux(unittest.TestCase):
             capture_output=True,
             text=True,
         )
+
+        # Audit liblitenpu.so exported symbols: ONLY public APIs, zero leaked low-level symbols
+        nm_bin = shutil.which("nm")
+        self.assertIsNotNone(nm_bin, "nm is required to audit liblitenpu.so dynamic symbols")
+        nm_proc = subprocess.run(
+            [nm_bin, "-D", "--defined-only", str(sw_dir / "liblitenpu.so")],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        allowed_public_syms = {
+            "litenpu_strerror",
+            "litenpu_linux_init",
+            "litenpu_device_cfg_init_default",
+            "litenpu_open",
+            "litenpu_open_uri",
+            "litenpu_close",
+            "litenpu_get_device_info",
+            "litenpu_get_device_stats",
+            "litenpu_get_num_cores",
+            "litenpu_bo_alloc",
+            "litenpu_bo_free",
+            "litenpu_bo_host_ptr",
+            "litenpu_bo_size",
+            "litenpu_bo_sync",
+            "litenpu_bo_sync_range",
+            "litenpu_model_cfg_init_default",
+            "litenpu_model_load_buffer",
+            "litenpu_model_load_file",
+            "litenpu_model_destroy",
+            "litenpu_model_num_inputs",
+            "litenpu_model_num_outputs",
+            "litenpu_model_get_input_info",
+            "litenpu_model_get_output_info",
+            "litenpu_model_get_info",
+            "litenpu_session_cfg_init_default",
+            "litenpu_session_create",
+            "litenpu_session_destroy",
+            "litenpu_session_last_error",
+            "litenpu_session_run",
+            "litenpu_session_run_async",
+            "litenpu_session_poll",
+            "litenpu_session_wait",
+            "litenpu_session_run_batch",
+            "litenpu_delegate_init",
+            "litenpu_delegate_execute",
+            "litenpu_delegate_destroy",
+            "litenpu_delegate_last_error",
+            "litenpu_delegate_num_inputs",
+            "litenpu_delegate_num_outputs",
+        }
+        forbidden_prefixes = (
+            "litenpu_reg_",
+            "litenpu_sched_",
+            "litenpu_runner_",
+            "litenpu_cmd_",
+            "litenpu_backend_",
+            "litenpu_mock_",
+            "litenpu_bo_dev_addr",
+            "litenpu_get_core_caps",
+            "litenpu_get_sched_stats",
+            "litenpu_device_reset",
+            "litenpu_core_reset",
+            "litenpu_open_with_backend",
+            "litenpu_register_backend",
+        )
+        exported_syms: set[str] = set()
+        for line in nm_proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] in ("T", "D", "R", "B"):
+                sym = parts[2].split("@@", 1)[0]
+                for pref in forbidden_prefixes:
+                    self.assertFalse(
+                        sym.startswith(pref),
+                        f"Leaked internal symbol '{sym}' in liblitenpu.so",
+                    )
+                if sym.startswith("litenpu_"):
+                    self.assertIn(
+                        sym,
+                        allowed_public_syms,
+                        f"Unexpected exported symbol '{sym}' in liblitenpu.so",
+                    )
+                    exported_syms.add(sym)
+        self.assertTrue(
+            allowed_public_syms.issubset(exported_syms),
+            f"Missing public symbols in liblitenpu.so: {allowed_public_syms - exported_syms}",
+        )
+
+        # Assert litenpu_diag and demo_post are dynamically linked against liblitenpu.so
+        readelf_bin = shutil.which("readelf")
+        if readelf_bin is not None:
+            for bin_check in (sw_dir / "litenpu_diag", demo_post_bin):
+                rd_proc = subprocess.run(
+                    [readelf_bin, "-d", str(bin_check)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("liblitenpu.so", rd_proc.stdout, f"{bin_check.name} must link liblitenpu.so")
+        else:
+            ldd_proc = subprocess.run(
+                ["ldd", str(sw_dir / "litenpu_diag")],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("liblitenpu.so", ldd_proc.stdout)
 
         # Build demo_riscv_linux dynamically against liblitenpu.so
         subprocess.run(
@@ -518,19 +664,57 @@ class TestStep3RISCVLinux(unittest.TestCase):
 
         env = _sanitizer_env()
 
-        # Run demo_post on 1-core and 2-core mock://
-        for uri, expected in [
-            ("mock://", ["RESULT: PASS (0-ULP)", "core0="]),
-            ("mock://?cores=2", ["RESULT: PASS (0-ULP)", "core0=", "core1="]),
+        # Generate POST package directory via prepare_post_packages.py (or stdlib fallback if no onnx/numpy)
+        post_dir = _WORK_ROOT / "asan_post_pkgs"
+        if post_dir.exists():
+            shutil.rmtree(post_dir)
+        if _HAS_ONNX_NUMPY:
+            prep_post = _load_prepare_post_packages()
+            post_entries = prep_post.prepare_post_packages(post_dir, num_samples=3)
+            self.assertGreaterEqual(len(post_entries), 5)
+            self.assertTrue((post_dir / "manifest.txt").is_file())
+        else:
+            spkg, ssmp = _build_stdlib_gemm_pkg_and_samples(post_dir, num_samples=3)
+            (post_dir / "manifest.txt").write_text(
+                f"core_base_gemm both 0x00 {spkg.name} {ssmp.name}\n",
+                encoding="utf-8",
+            )
+
+        # Run demo_post on 1-core and 2-core mock:// + multiprocess/kill9 check
+        for post_args, expected in [
+            (
+                ["--uri", "mock://", "--post-dir", str(post_dir), "--perf", "short", "--iters", "4"],
+                ["POST-FUNC", "[NPU-PERF]", "PASS", "RESULT: PASS (0-ULP)"],
+            ),
+            (
+                ["--uri", "mock://?cores=2", "--post-dir", str(post_dir), "--perf", "short", "--iters", "4"],
+                ["POST-FUNC", "[NPU-PERF]", "PASS", "RESULT: PASS (0-ULP)"],
+            ),
+            (
+                [
+                    "--uri",
+                    "mock://?cores=2",
+                    "--post-dir",
+                    str(post_dir),
+                    "--perf",
+                    "off",
+                    "--multiprocess",
+                    "2",
+                    "--iters",
+                    "4",
+                    "--test-kill9",
+                ],
+                ["POST-FUNC", "[POST-MP]", "[POST-KILL9]", "PASS", "RESULT: PASS (0-ULP)"],
+            ),
         ]:
             proc = subprocess.run(
-                [str(demo_post_bin), "--uri", uri],
+                [str(demo_post_bin), *post_args],
                 env=env,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, f"demo_post ({uri}) failed:\n{proc.stdout}\n{proc.stderr}")
+            self.assertEqual(proc.returncode, 0, f"demo_post {post_args} failed:\n{proc.stdout}\n{proc.stderr}")
             for tok in expected:
                 self.assertIn(tok, proc.stdout)
 
@@ -546,13 +730,18 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertIn("cores=2", diag_proc.stdout)
         self.assertIn("[MEMTEST] PASS:", diag_proc.stdout)
 
-        # Run demo_riscv_linux on stdlib GEMM bundle (--zero-copy, --user-buf, 2-core --no-irq)
-        pkg_path, samples_path = _build_stdlib_gemm_pkg_and_samples(_WORK_ROOT / "stdlib_bundle", num_samples=3)
+        # Run demo_riscv_linux on stdlib GEMM bundle (--zero-copy, --user-buf, --batch, --async)
+        pkg_path, samples_path = _build_stdlib_gemm_pkg_and_samples(_WORK_ROOT / "stdlib_bundle", num_samples=4)
         demo_bin = sw_dir / "demo_riscv_linux"
-        for extra_args in [
-            ["--uri", "mock://", "--zero-copy"],
-            ["--uri", "mock://", "--user-buf"],
-            ["--uri", "mock://?cores=2", "--no-irq"],
+        for extra_args, extra_tokens in [
+            (["--uri", "mock://", "--zero-copy"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
+            (["--uri", "mock://", "--user-buf"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
+            (["--uri", "mock://?cores=2", "--no-irq"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
+            (
+                ["--uri", "mock://?cores=2", "--batch", "4", "--iters", "4", "--warmup", "1", "--group-wait"],
+                ["RESULT: PASS (0-ULP)", "[NPU-PERF]"],
+            ),
+            (["--uri", "mock://", "--async"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
         ]:
             dproc = subprocess.run(
                 [
@@ -573,8 +762,8 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 0,
                 f"demo_riscv_linux {extra_args} failed:\n{dproc.stdout}\n{dproc.stderr}",
             )
-            self.assertIn("RESULT: PASS (0-ULP)", dproc.stdout)
-            self.assertIn("max_ulp=0", dproc.stdout)
+            for tok in extra_tokens:
+                self.assertIn(tok, dproc.stdout)
 
         # Also run demo_riscv_linux against prepare_model_bundle CNN package if onnx/numpy installed
         if _HAS_ONNX_NUMPY:
@@ -875,6 +1064,7 @@ int main(void)
                 "-Wextra",
                 "-Werror",
                 f"-I{_DRIVER_DIR / 'include'}",
+                f"-I{_DRIVER_DIR / 'include' / 'internal'}",
                 f"-I{_DRIVER_DIR / 'common'}",
                 f"-I{_DRIVER_DIR / 'backends'}",
                 str(harness_c),
@@ -903,6 +1093,10 @@ int main(void)
         sys_sh   = _RISCV_LINUX_DIR / "build_system_images.sh"
         self.assertTrue(os.access(build_sh, os.X_OK), "demo/riscv_linux/build.sh must be +x")
         self.assertTrue(os.access(sys_sh, os.X_OK), "demo/riscv_linux/build_system_images.sh must be +x")
+        self.assertTrue(
+            os.access(_RISCV_LINUX_DIR / "prepare_post_packages.py", os.X_OK),
+            "demo/riscv_linux/prepare_post_packages.py must be +x",
+        )
         self.assertTrue(
             os.access(_RISCV_LINUX_DIR / "rootfs_overlay" / "init", os.X_OK),
             "demo/riscv_linux/rootfs_overlay/init must be +x",
@@ -958,6 +1152,13 @@ int main(void)
         )
         for name in ("liblitenpu.so", "liblitenpu.a", "litenpu_diag", "demo_post", "demo_riscv_linux"):
             self.assertTrue((out_dir / name).is_file(), f"Missing {name} in {out_dir}")
+        if _HAS_ONNX_NUMPY:
+            self.assertTrue((out_dir / "post" / "manifest.txt").is_file(), f"Missing post/manifest.txt in {out_dir}")
+
+        # Verify build.sh installs only public litenpu.h into rootfs /usr/include/litenpu/
+        build_sh_text = build_sh.read_text(encoding="utf-8")
+        self.assertIn('cp -f "${REPO_ROOT}/driver/include/litenpu.h" "${ROOTFS_DIR}/usr/include/litenpu/"', build_sh_text)
+        self.assertIn("${ROOTFS_DIR}/usr/share/litenpu/post", build_sh_text)
 
         # Zero hardcoded host paths across demo/riscv_linux/
         host_files = [
@@ -965,6 +1166,8 @@ int main(void)
             _RISCV_LINUX_DIR / "build_system_images.sh",
             _RISCV_LINUX_DIR / "gen_dts.py",
             _RISCV_LINUX_DIR / "prepare_model_bundle.py",
+            _RISCV_LINUX_DIR / "prepare_post_packages.py",
+            _RISCV_LINUX_DIR / "post_linux_main.c",
             _RISCV_LINUX_DIR / "Makefile",
             _RISCV_LINUX_DIR / "README.md",
             _RISCV_LINUX_DIR / "configs" / "linux_rv32_litex.config",

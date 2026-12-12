@@ -12,9 +12,7 @@
 #ifndef LITENPU_DRV_SCHEDULER_H
 #define LITENPU_DRV_SCHEDULER_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_backend.h"
 #include "litenpu_cmd_builder.h"
@@ -185,6 +183,14 @@ int litenpu_poll(litenpu_device_t *dev, litenpu_fence_t fence);
  */
 int litenpu_wait(litenpu_device_t *dev, litenpu_fence_t fence, uint32_t timeout_ms);
 
+/* Wait for `fence` and return per-job HW busy & stall cycle telemetry (`*out` optional). */
+int litenpu_wait_with_stats(
+    litenpu_device_t *dev,
+    litenpu_fence_t   fence,
+    uint32_t          timeout_ms,
+    uint64_t         *hw_cycles_out,
+    uint64_t         *stall_cycles_out);
+
 /* Wait for `core_id` (or `LITENPU_CORE_ANY` = all cores) to drain all in-flight descriptors. */
 int litenpu_wait_idle(litenpu_device_t *dev, uint32_t core_id, uint32_t timeout_ms);
 
@@ -198,6 +204,8 @@ typedef struct {
     uint64_t irq_wakeups;
     uint64_t poll_checks;
     uint32_t in_flight_descs;
+    uint32_t peak_in_flight_descs;
+    uint32_t peak_active_jobs;
     uint32_t watchdog_resets;   /* Count of automatic `soft_reset` recoveries on this core */
     uint32_t dma_err_count;
     uint32_t cfg_err_count;

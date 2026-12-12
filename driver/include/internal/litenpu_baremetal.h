@@ -10,8 +10,7 @@
 #ifndef LITENPU_DRV_BAREMETAL_H
 #define LITENPU_DRV_BAREMETAL_H
 
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_backend.h"
 
@@ -30,6 +29,10 @@ typedef struct {
 } litenpu_baremetal_cfg_t;
 
 const litenpu_backend_ops_t *litenpu_backend_baremetal_ops(void);
+
+/* Notify the bare-metal backend from an interrupt service routine that cores in `core_mask`
+ * signaled completion or error (`LITENPU_REG_IRQ_STATUS`). */
+void litenpu_bm_notify_irq(uint32_t core_mask);
 
 #ifdef __cplusplus
 }

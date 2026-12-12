@@ -36,3 +36,13 @@ test/stage/
 # Local environment overrides
 .env.local
 
+# Kernel module build artifacts
+*.ko
+*.mod
+*.mod.c
+*.mod.o
+modules.order
+Module.symvers
+.*.cmd
+*.o.d
+

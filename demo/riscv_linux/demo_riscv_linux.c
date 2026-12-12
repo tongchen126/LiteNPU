@@ -4,19 +4,10 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Tutorial-quality C11 user-space inference demo for LiteNPU on RISC-V Linux
- * (VexRiscvSMP + generic-uio + reserved-memory DMA pool, or `mock://` on host).
+ * Portable C11 user-space inference and performance demo for LiteNPU on RISC-V
+ * Linux (`/dev/npu` via `npu://`, `uio://` fallback, or `mock://` on host).
  *
- * Demonstrates the public `liblitenpu.so` runtime workflow:
- *   1. Initialize Linux backends and open a device URI (`uio://` or `mock://`).
- *   2. Query and print discovered cores and `litenpu_core_caps_t` capabilities.
- *   3. Load a compiled `.pkg.bin` model (`LITENPU_FALLBACK_AUTO_CPU` or `--strict-hw`).
- *   4. Inspect model input/output tensor descriptors.
- *   5. Create a `litenpu_session_t` inference session.
- *   6. Load `samples.bin` (`"LNSM"` v1), bind `litenpu_tensor_view_t` via either
- *      zero-copy `litenpu_bo_alloc` buffers (`--zero-copy`, default) or host
- *      `malloc()` buffers (`--user-buf`), execute `litenpu_session_run()`, and
- *      verify 0-ULP bit-exactness against golden outputs with cycle/GOPS telemetry.
+ * Built strictly against the public `litenpu.h` API and `liblitenpu.so`.
  */
 
 #include <errno.h>
@@ -26,11 +17,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-#include "litenpu_driver.h"
-#include "litenpu_linux.h"
-#include "litenpu_runner.h"
-#include "litenpu_session.h"
+#include "litenpu.h"
 
 /* `"LNSM"` Sample Bundle Format (`samples.bin`, version 1) ------------------------------------- */
 
@@ -54,13 +43,13 @@ typedef struct {
 } lnsm_io_desc_t;
 
 typedef struct {
-    uint8_t       *blob;
-    size_t         blob_bytes;
-    lnsm_header_t  hdr;
+    uint8_t              *blob;
+    size_t                blob_bytes;
+    lnsm_header_t         hdr;
     const lnsm_io_desc_t *in_descs;
     const lnsm_io_desc_t *out_descs;
-    const uint8_t *payload;
-    size_t         sample_stride;
+    const uint8_t        *payload;
+    size_t                sample_stride;
 } lnsm_bundle_t;
 
 /* Helpers -------------------------------------------------------------------------------------- */
@@ -70,20 +59,83 @@ static void print_usage(const char *prog)
     printf(
         "Usage: %s [OPTIONS...]\n"
         "\n"
-        "Run LiteNPU inference on RISC-V Linux (`uio://`) or host (`mock://`)\n"
-        "using `liblitenpu.so` public Session/BO APIs and verify 0-ULP accuracy.\n"
+        "Run LiteNPU inference on RISC-V Linux (`npu://` -> `uio://`) or host (`mock://`)\n"
+        "using `liblitenpu.so` public Session/BO APIs with 0-ULP verification and `[NPU-PERF]`\n"
+        "throughput reporting.\n"
         "\n"
         "Options:\n"
-        "  --uri <URI>       Device URI (default: uio://)\n"
+        "  --uri <URI>       Device URI (default: auto-probe npu:// then uio://)\n"
         "  --pkg <PATH>      Compiled .pkg.bin path (default: /usr/share/litenpu/model.pkg.bin)\n"
         "  --samples <PATH>  Golden samples.bin path (default: /usr/share/litenpu/samples.bin)\n"
-        "  --limit <N>       Maximum number of samples to execute (default: all)\n"
+        "  --limit <N>       Maximum number of samples from samples.bin (default: all)\n"
+        "  --batch <N>       Batch size per iteration (default: 1)\n"
+        "  --iters <N>       Timed iterations reusing samples round-robin (default: 0 = sweep once)\n"
+        "  --warmup <M>      Warmup iterations before timing (default: 0, or 1 if --iters > 0)\n"
+        "  --async           Use `litenpu_session_run_async` + `litenpu_session_wait` pipelining\n"
+        "  --group-wait      Use `LITENPU_BATCH_FLAG_SPREAD | LITENPU_BATCH_FLAG_GROUP_WAIT`\n"
+        "  --verify-only     Skip warmup/perf loop and verify all samples 0-ULP\n"
+        "  --perf-only       Pre-fill inputs once before timed loop and skip ULP checks\n"
         "  --strict-hw       Reject models requiring CPU fallback (`LITENPU_FALLBACK_DISABLED`)\n"
         "  --no-irq          Disable interrupt waiting (`enable_irqs = false`)\n"
         "  --zero-copy       Use `litenpu_bo_alloc` zero-copy DMA buffers (default)\n"
-        "  --user-buf        Use `malloc` user-space buffers instead of BOs\n"
+        "  --user-buf        Use `calloc` user-space buffers instead of BOs\n"
         "  -h, --help        Show this help message and exit\n",
         (prog != NULL) ? prog : "demo_riscv_linux");
+}
+
+static uint64_t monotonic_now_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static bool parse_u32_arg(const char *s, uint32_t *out)
+{
+    char *end = NULL;
+    unsigned long val;
+    if (s == NULL || *s == '\0') {
+        return false;
+    }
+    errno = 0;
+    val = strtoul(s, &end, 0);
+    if (errno != 0 || end == s || *end != '\0' || val > 0xFFFFFFFFUL) {
+        return false;
+    }
+    *out = (uint32_t)val;
+    return true;
+}
+
+static double read_npu_mhz_env(void)
+{
+    const char *env = getenv("LITENPU_NPU_HZ");
+    char *end = NULL;
+    double hz;
+
+    if (env == NULL || *env == '\0') {
+        return 100.0;
+    }
+    errno = 0;
+    hz = strtod(env, &end);
+    if (errno != 0 || end == env || *end != '\0' || hz <= 0.0) {
+        return 100.0;
+    }
+    return hz / 1.0e6;
+}
+
+static int cmp_u64(const void *a, const void *b)
+{
+    uint64_t va = *(const uint64_t *)a;
+    uint64_t vb = *(const uint64_t *)b;
+    if (va < vb) {
+        return -1;
+    }
+    if (va > vb) {
+        return 1;
+    }
+    return 0;
 }
 
 static size_t align_up_64(size_t n)
@@ -363,52 +415,229 @@ static int load_samples_bundle(const char *path, lnsm_bundle_t *out)
     return 0;
 }
 
+static void fill_slot_inputs(
+    const lnsm_bundle_t     *bundle,
+    uint32_t                 sample_idx,
+    const litenpu_io_info_t *in_infos,
+    uint32_t                 num_in,
+    void                   **slot_in_ptrs)
+{
+    const uint8_t *cursor = bundle->payload + ((size_t)sample_idx * bundle->sample_stride);
+    uint32_t j;
+
+    for (j = 0u; j < num_in; ++j) {
+        memcpy(slot_in_ptrs[j], cursor, in_infos[j].byte_size);
+        cursor += align_up_64((size_t)in_infos[j].byte_size);
+    }
+}
+
+static void zero_slot_outputs(
+    const litenpu_io_info_t *out_infos,
+    uint32_t                 num_out,
+    void                   **slot_out_ptrs)
+{
+    uint32_t j;
+    for (j = 0u; j < num_out; ++j) {
+        memset(slot_out_ptrs[j], 0, out_infos[j].byte_size);
+    }
+}
+
+static uint32_t check_slot_outputs_ulp(
+    const lnsm_bundle_t     *bundle,
+    uint32_t                 sample_idx,
+    const litenpu_io_info_t *in_infos,
+    uint32_t                 num_in,
+    const litenpu_io_info_t *out_infos,
+    uint32_t                 num_out,
+    void *const             *slot_out_ptrs,
+    uint64_t                *checked_bytes_inout)
+{
+    const uint8_t *cursor = bundle->payload + ((size_t)sample_idx * bundle->sample_stride);
+    uint32_t max_ulp = 0u;
+    uint32_t j;
+
+    for (j = 0u; j < num_in; ++j) {
+        cursor += align_up_64((size_t)in_infos[j].byte_size);
+    }
+    for (j = 0u; j < num_out; ++j) {
+        uint32_t u = compute_buffer_max_ulp(
+            slot_out_ptrs[j],
+            cursor,
+            out_infos[j].byte_size,
+            out_infos[j].dtype
+        );
+        if (u > max_ulp) {
+            max_ulp = u;
+        }
+        *checked_bytes_inout += (uint64_t)out_infos[j].byte_size;
+        cursor += align_up_64((size_t)out_infos[j].byte_size);
+    }
+    return max_ulp;
+}
+
+static int run_one_batch_exec(
+    litenpu_session_t          *sess,
+    bool                        use_async,
+    bool                        group_wait,
+    uint32_t                    chunk_n,
+    uint32_t                    num_in,
+    uint32_t                    num_out,
+    const litenpu_tensor_view_t *in_views,
+    litenpu_tensor_view_t       *out_views,
+    const litenpu_batch_item_t  *batch_items,
+    litenpu_async_handle_t      *handles,
+    litenpu_run_stats_t         *stats_out)
+{
+    int rc = LITENPU_OK;
+
+    memset(stats_out, 0, sizeof(*stats_out));
+
+    if (use_async) {
+        uint32_t head = 0u;
+        uint32_t tail = 0u;
+        uint32_t in_flight = 0u;
+        uint32_t k;
+
+        for (k = 0u; k < chunk_n; ++k) {
+            const litenpu_tensor_view_t *iv = in_views + ((size_t)k * num_in);
+            litenpu_tensor_view_t *ov = out_views + ((size_t)k * num_out);
+
+            for (;;) {
+                rc = litenpu_session_run_async(
+                    sess, iv, num_in, ov, num_out, &handles[tail]);
+                if ((rc == LITENPU_ERR_BUSY || rc == LITENPU_ERR_POOL_EXHAUSTED) && in_flight > 0u) {
+                    litenpu_run_stats_t fstats;
+                    int wrc;
+                    memset(&fstats, 0, sizeof(fstats));
+                    wrc = litenpu_session_wait(sess, handles[head], 0u, &fstats);
+                    head = (head + 1u) % chunk_n;
+                    in_flight -= 1u;
+                    if (wrc != LITENPU_OK) {
+                        rc = wrc;
+                        goto drain_async;
+                    }
+                    stats_out->hw_cycles          += fstats.hw_cycles;
+                    stats_out->stall_cycles       += fstats.stall_cycles;
+                    stats_out->logical_ops        += fstats.logical_ops;
+                    stats_out->padded_ops         += fstats.padded_ops;
+                    stats_out->total_layers        = fstats.total_layers;
+                    stats_out->hw_layers           = fstats.hw_layers;
+                    stats_out->cpu_fallback_layers = fstats.cpu_fallback_layers;
+                    continue;
+                }
+                break;
+            }
+            if (rc != LITENPU_OK) {
+                goto drain_async;
+            }
+            tail = (tail + 1u) % chunk_n;
+            in_flight += 1u;
+        }
+
+drain_async:
+        while (in_flight > 0u) {
+            litenpu_run_stats_t fstats;
+            int wrc;
+            memset(&fstats, 0, sizeof(fstats));
+            wrc = litenpu_session_wait(sess, handles[head], 0u, &fstats);
+            head = (head + 1u) % chunk_n;
+            in_flight -= 1u;
+            if (rc == LITENPU_OK && wrc != LITENPU_OK) {
+                rc = wrc;
+            } else if (wrc == LITENPU_OK) {
+                stats_out->hw_cycles          += fstats.hw_cycles;
+                stats_out->stall_cycles       += fstats.stall_cycles;
+                stats_out->logical_ops        += fstats.logical_ops;
+                stats_out->padded_ops         += fstats.padded_ops;
+                stats_out->total_layers        = fstats.total_layers;
+                stats_out->hw_layers           = fstats.hw_layers;
+                stats_out->cpu_fallback_layers = fstats.cpu_fallback_layers;
+            }
+        }
+        return rc;
+    }
+
+    if (group_wait || chunk_n > 1u) {
+        uint32_t flags = group_wait
+            ? (LITENPU_BATCH_FLAG_SPREAD | LITENPU_BATCH_FLAG_GROUP_WAIT)
+            : 0u;
+        return litenpu_session_run_batch(sess, batch_items, chunk_n, flags, stats_out);
+    }
+
+    return litenpu_session_run(sess, in_views, num_in, out_views, num_out, stats_out);
+}
+
 /* Main ----------------------------------------------------------------------------------------- */
 
 int main(int argc, char **argv)
 {
-    const char *uri          = "uio://";
+    static const char *const k_probe_uris[] = { "npu://", "uio://" };
+    const char *uri          = NULL;
+    const char *opened_uri   = NULL;
     const char *pkg_path     = "/usr/share/litenpu/model.pkg.bin";
     const char *samples_path = "/usr/share/litenpu/samples.bin";
     uint32_t    limit        = 0u;
+    uint32_t    batch        = 1u;
+    uint32_t    iters        = 0u;
+    uint32_t    warmup       = 0u;
+    bool        warmup_set   = false;
+    bool        use_async    = false;
+    bool        group_wait   = false;
+    bool        verify_only  = false;
+    bool        perf_only    = false;
     bool        strict_hw    = false;
     bool        no_irq       = false;
     bool        zero_copy    = true;
     int         i;
 
-    litenpu_device_cfg_t  dcfg;
-    litenpu_device_t     *dev   = NULL;
-    litenpu_model_cfg_t   mcfg;
-    litenpu_model_t      *model = NULL;
-    litenpu_session_cfg_t scfg;
-    litenpu_session_t    *sess  = NULL;
-    lnsm_bundle_t         bundle;
-    bool                  bundle_loaded = false;
+    litenpu_device_cfg_t   dcfg;
+    litenpu_device_t      *dev   = NULL;
+    litenpu_device_info_t  dinfo;
+    litenpu_device_stats_t st_before;
+    litenpu_device_stats_t st_after;
+    litenpu_model_cfg_t    mcfg;
+    litenpu_model_t       *model = NULL;
+    litenpu_model_info_t   minfo;
+    litenpu_session_cfg_t  scfg;
+    litenpu_session_t     *sess  = NULL;
+    lnsm_bundle_t          bundle;
+    bool                   bundle_loaded = false;
 
-    uint32_t              num_cores = 0u;
-    uint32_t              num_in    = 0u;
-    uint32_t              num_out   = 0u;
-    litenpu_io_info_t    *in_infos  = NULL;
-    litenpu_io_info_t    *out_infos = NULL;
-    litenpu_bo_t        **in_bos    = NULL;
-    litenpu_bo_t        **out_bos   = NULL;
-    void                **in_ptrs   = NULL;
-    void                **out_ptrs  = NULL;
+    uint32_t               num_cores = 0u;
+    uint32_t               num_in    = 0u;
+    uint32_t               num_out   = 0u;
+    litenpu_io_info_t     *in_infos  = NULL;
+    litenpu_io_info_t     *out_infos = NULL;
+    litenpu_bo_t         **in_bos    = NULL;
+    litenpu_bo_t         **out_bos   = NULL;
+    void                 **in_ptrs   = NULL;
+    void                 **out_ptrs  = NULL;
     litenpu_tensor_view_t *in_views  = NULL;
     litenpu_tensor_view_t *out_views = NULL;
+    litenpu_batch_item_t  *batch_items = NULL;
+    litenpu_async_handle_t *async_handles = NULL;
+    uint64_t              *iter_lats_us   = NULL;
 
-    uint32_t eff_samples    = 0u;
-    uint32_t global_max_ulp = 0u;
+    uint32_t eff_samples         = 0u;
+    uint32_t num_timed_iters     = 0u;
+    uint32_t global_max_ulp      = 0u;
     uint64_t total_checked_bytes = 0ULL;
-    uint64_t total_lat_us        = 0ULL;
+    uint64_t total_timed_ns      = 0ULL;
     uint64_t total_logical_ops   = 0ULL;
-    uint64_t total_irq_wakeups   = 0ULL;
+    uint64_t total_padded_ops    = 0ULL;
+    uint64_t total_hw_cycles     = 0ULL;
+    uint64_t total_stall_cycles  = 0ULL;
+    uint64_t total_jobs_timed    = 0ULL;
     bool     all_ok              = true;
     int      exit_code           = 1;
     int      rc;
-    uint32_t c, j, s;
+    uint32_t b, j;
 
     memset(&bundle, 0, sizeof(bundle));
+    memset(&dinfo, 0, sizeof(dinfo));
+    memset(&st_before, 0, sizeof(st_before));
+    memset(&st_after, 0, sizeof(st_after));
+    memset(&minfo, 0, sizeof(minfo));
 
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
@@ -440,13 +669,61 @@ int main(int argc, char **argv)
         } else if (strncmp(argv[i], "--samples=", 10) == 0) {
             samples_path = argv[i] + 10;
         } else if (strcmp(argv[i], "--limit") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: --limit requires an argument.\n");
+            if (i + 1 >= argc || !parse_u32_arg(argv[i + 1], &limit)) {
+                fprintf(stderr, "Error: --limit requires a valid integer argument.\n");
                 return 1;
             }
-            limit = (uint32_t)strtoul(argv[++i], NULL, 0);
+            ++i;
         } else if (strncmp(argv[i], "--limit=", 8) == 0) {
-            limit = (uint32_t)strtoul(argv[i] + 8, NULL, 0);
+            if (!parse_u32_arg(argv[i] + 8, &limit)) {
+                fprintf(stderr, "Error: invalid --limit value.\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--batch") == 0) {
+            if (i + 1 >= argc || !parse_u32_arg(argv[i + 1], &batch) || batch == 0u) {
+                fprintf(stderr, "Error: --batch requires an integer >= 1.\n");
+                return 1;
+            }
+            ++i;
+        } else if (strncmp(argv[i], "--batch=", 8) == 0) {
+            if (!parse_u32_arg(argv[i] + 8, &batch) || batch == 0u) {
+                fprintf(stderr, "Error: --batch requires an integer >= 1.\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--iters") == 0) {
+            if (i + 1 >= argc || !parse_u32_arg(argv[i + 1], &iters)) {
+                fprintf(stderr, "Error: --iters requires a valid integer argument.\n");
+                return 1;
+            }
+            ++i;
+        } else if (strncmp(argv[i], "--iters=", 8) == 0) {
+            if (!parse_u32_arg(argv[i] + 8, &iters)) {
+                fprintf(stderr, "Error: invalid --iters value.\n");
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--warmup") == 0) {
+            if (i + 1 >= argc || !parse_u32_arg(argv[i + 1], &warmup)) {
+                fprintf(stderr, "Error: --warmup requires a valid integer argument.\n");
+                return 1;
+            }
+            warmup_set = true;
+            ++i;
+        } else if (strncmp(argv[i], "--warmup=", 9) == 0) {
+            if (!parse_u32_arg(argv[i] + 9, &warmup)) {
+                fprintf(stderr, "Error: invalid --warmup value.\n");
+                return 1;
+            }
+            warmup_set = true;
+        } else if (strcmp(argv[i], "--async") == 0) {
+            use_async = true;
+        } else if (strcmp(argv[i], "--group-wait") == 0) {
+            group_wait = true;
+        } else if (strcmp(argv[i], "--verify-only") == 0) {
+            verify_only = true;
+            perf_only = false;
+        } else if (strcmp(argv[i], "--perf-only") == 0) {
+            perf_only = true;
+            verify_only = false;
         } else if (strcmp(argv[i], "--strict-hw") == 0) {
             strict_hw = true;
         } else if (strcmp(argv[i], "--no-irq") == 0) {
@@ -461,7 +738,14 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 1. Initialize Linux backends & open the device URI (`uio://`, `mock://`, etc.). */
+    if (verify_only) {
+        iters = 0u;
+        warmup = 0u;
+    } else if (!warmup_set) {
+        warmup = (iters > 0u) ? 1u : 0u;
+    }
+
+    /* 1. Initialize Linux backends & open device URI (`npu://` -> `uio://`, or explicit URI). */
     rc = litenpu_linux_init();
     if (rc != LITENPU_OK) {
         fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_linux_init() failed: %s\n",
@@ -472,39 +756,62 @@ int main(int argc, char **argv)
     litenpu_device_cfg_init_default(&dcfg);
     dcfg.enable_irqs = !no_irq;
 
-    printf("[RISCV-LINUX-DEMO] Opening uri=%s irq=%s buffer_mode=%s strict_hw=%s\n",
-           uri,
-           dcfg.enable_irqs ? "on" : "off",
-           zero_copy ? "zero-copy" : "user-buf",
-           strict_hw ? "on" : "off");
-
-    rc = litenpu_open_uri(uri, &dcfg, &dev);
-    if (rc != LITENPU_OK || dev == NULL) {
-        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_open_uri('%s') failed: %s\n",
-                uri, litenpu_strerror(rc));
-        goto cleanup;
-    }
-
-    /* 2. Query & print discovered hardware cores and capabilities. */
-    num_cores = litenpu_get_num_cores(dev);
-    printf("[RISCV-LINUX-DEMO] Discovered %u LiteNPU core(s)\n", num_cores);
-    for (c = 0u; c < num_cores; ++c) {
-        litenpu_core_caps_t caps;
-        char feat_str[128];
-        rc = litenpu_get_core_caps(dev, c, &caps);
-        if (rc != LITENPU_OK) {
-            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_get_core_caps(%u) failed: %s\n",
-                    c, litenpu_strerror(rc));
+    if (uri != NULL) {
+        rc = litenpu_open_uri(uri, &dcfg, &dev);
+        if (rc != LITENPU_OK || dev == NULL) {
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_open_uri('%s') failed: %s\n",
+                    uri, litenpu_strerror(rc));
             goto cleanup;
         }
-        format_feature_mask(caps.feature_mask, feat_str, sizeof(feat_str));
-        printf("[RISCV-LINUX-DEMO]   core%u: abi=v%u tile=%ux%ux%u simd_k=%u lanes_n=%u "
-               "dma_bytes=%u onchip=%uKiB local_mem=%u dma_off=0x%" PRIx64 " features=%s\n",
-               caps.core_id, caps.abi_version,
-               caps.tile_m, caps.tile_n, caps.tile_k,
-               caps.simd_k, caps.lanes_n, caps.dma_bytes,
-               caps.onchip_kb, caps.mem_is_device_local,
-               (uint64_t)caps.dma_phys_offset, feat_str);
+        opened_uri = uri;
+    } else {
+        size_t p;
+        for (p = 0u; p < sizeof(k_probe_uris) / sizeof(k_probe_uris[0]); ++p) {
+            rc = litenpu_open_uri(k_probe_uris[p], &dcfg, &dev);
+            if (rc == LITENPU_OK && dev != NULL) {
+                opened_uri = k_probe_uris[p];
+                break;
+            }
+        }
+        if (dev == NULL) {
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: failed to auto-open npu:// or uio://\n");
+            goto cleanup;
+        }
+    }
+
+    printf("[RISCV-LINUX-DEMO] Opened uri=%s irq=%s buffer_mode=%s strict_hw=%s batch=%u iters=%u warmup=%u\n",
+           opened_uri,
+           dcfg.enable_irqs ? "on" : "off",
+           zero_copy ? "zero-copy" : "user-buf",
+           strict_hw ? "on" : "off",
+           batch,
+           iters,
+           warmup);
+
+    /* 2. Query & print device capabilities via public `litenpu_get_device_info()`. */
+    rc = litenpu_get_device_info(dev, &dinfo);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_get_device_info() failed: %s\n",
+                litenpu_strerror(rc));
+        goto cleanup;
+    }
+    num_cores = (dinfo.num_cores > 0u) ? dinfo.num_cores : litenpu_get_num_cores(dev);
+    if (num_cores == 0u) {
+        num_cores = 1u;
+    }
+    {
+        char feat_str[128];
+        format_feature_mask(dinfo.feature_mask, feat_str, sizeof(feat_str));
+        printf("[RISCV-LINUX-DEMO] Device '%s': cores=%u abi=v%u tile=%ux%ux%u pe=%ux%u "
+               "dma_bytes=%u onchip=%" PRIu64 "KiB local_mem=%u mem=%" PRIu64 "MiB features=%s\n",
+               dinfo.name[0] != '\0' ? dinfo.name : "npu",
+               num_cores, dinfo.abi_version,
+               dinfo.tile_m, dinfo.tile_n, dinfo.tile_k,
+               dinfo.simd_k, dinfo.lanes_n, dinfo.dma_bytes,
+               dinfo.onchip_total_bytes >> 10,
+               (unsigned)dinfo.mem_is_device_local,
+               dinfo.mem_total_bytes >> 20,
+               feat_str);
     }
 
     /* 3. Load compiled `.pkg.bin` model. */
@@ -518,6 +825,13 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
+    rc = litenpu_model_get_info(model, &minfo);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_model_get_info() failed: %s\n",
+                litenpu_strerror(rc));
+        goto cleanup;
+    }
+
     /* 4. Inspect & print model inputs/outputs. */
     num_in  = litenpu_model_num_inputs(model);
     num_out = litenpu_model_num_outputs(model);
@@ -527,22 +841,26 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    in_infos  = (litenpu_io_info_t *)calloc(num_in, sizeof(*in_infos));
-    out_infos = (litenpu_io_info_t *)calloc(num_out, sizeof(*out_infos));
-    in_bos    = (litenpu_bo_t **)calloc(num_in, sizeof(*in_bos));
-    out_bos   = (litenpu_bo_t **)calloc(num_out, sizeof(*out_bos));
-    in_ptrs   = (void **)calloc(num_in, sizeof(*in_ptrs));
-    out_ptrs  = (void **)calloc(num_out, sizeof(*out_ptrs));
-    in_views  = (litenpu_tensor_view_t *)calloc(num_in, sizeof(*in_views));
-    out_views = (litenpu_tensor_view_t *)calloc(num_out, sizeof(*out_views));
+    in_infos      = (litenpu_io_info_t *)calloc(num_in, sizeof(*in_infos));
+    out_infos     = (litenpu_io_info_t *)calloc(num_out, sizeof(*out_infos));
+    in_bos        = (litenpu_bo_t **)calloc((size_t)batch * num_in, sizeof(*in_bos));
+    out_bos       = (litenpu_bo_t **)calloc((size_t)batch * num_out, sizeof(*out_bos));
+    in_ptrs       = (void **)calloc((size_t)batch * num_in, sizeof(*in_ptrs));
+    out_ptrs      = (void **)calloc((size_t)batch * num_out, sizeof(*out_ptrs));
+    in_views      = (litenpu_tensor_view_t *)calloc((size_t)batch * num_in, sizeof(*in_views));
+    out_views     = (litenpu_tensor_view_t *)calloc((size_t)batch * num_out, sizeof(*out_views));
+    batch_items   = (litenpu_batch_item_t *)calloc(batch, sizeof(*batch_items));
+    async_handles = (litenpu_async_handle_t *)calloc(batch, sizeof(*async_handles));
     if (in_infos == NULL || out_infos == NULL || in_bos == NULL || out_bos == NULL ||
-        in_ptrs == NULL || out_ptrs == NULL || in_views == NULL || out_views == NULL) {
-        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: host allocation failed for IO tables\n");
+        in_ptrs == NULL || out_ptrs == NULL || in_views == NULL || out_views == NULL ||
+        batch_items == NULL || async_handles == NULL) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: host allocation failed for batch=%u IO tables\n",
+                batch);
         goto cleanup;
     }
 
-    printf("[RISCV-LINUX-DEMO] Model '%s': %u input(s), %u output(s)\n",
-           pkg_path, num_in, num_out);
+    printf("[RISCV-LINUX-DEMO] Model '%s': layers=%u req_feat=0x%04X arena=%" PRIu64 "B %u input(s), %u output(s)\n",
+           pkg_path, minfo.num_layers, minfo.required_features, minfo.total_arena_bytes, num_in, num_out);
     for (j = 0u; j < num_in; ++j) {
         rc = litenpu_model_get_input_info(model, j, &in_infos[j]);
         if (rc != LITENPU_OK) {
@@ -575,7 +893,7 @@ int main(int argc, char **argv)
         goto cleanup;
     }
 
-    /* 6. Load golden samples (`samples.bin`), allocate IO buffers, run & verify 0-ULP. */
+    /* 6. Load golden samples (`samples.bin`), allocate all `batch` IO buffers ONCE outside timing. */
     if (load_samples_bundle(samples_path, &bundle) != 0) {
         goto cleanup;
     }
@@ -604,145 +922,423 @@ int main(int argc, char **argv)
         }
     }
 
-    for (j = 0u; j < num_in; ++j) {
-        size_t alloc_sz = align_up_64((size_t)in_infos[j].byte_size);
-        if (alloc_sz == 0u) alloc_sz = 64u;
-        if (zero_copy) {
-            rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)alloc_sz, &in_bos[j]);
-            if (rc != LITENPU_OK || in_bos[j] == NULL) {
-                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_bo_alloc(in[%u]) failed: %s\n",
-                        j, litenpu_strerror(rc));
-                goto cleanup;
+    for (b = 0u; b < batch; ++b) {
+        for (j = 0u; j < num_in; ++j) {
+            size_t idx = (size_t)b * num_in + j;
+            size_t alloc_sz = align_up_64((size_t)in_infos[j].byte_size);
+            if (alloc_sz == 0u) alloc_sz = 64u;
+            if (zero_copy) {
+                rc = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)alloc_sz, &in_bos[idx]);
+                if (rc != LITENPU_OK || in_bos[idx] == NULL) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_bo_alloc(in[%u][%u]) failed: %s\n",
+                            b, j, litenpu_strerror(rc));
+                    goto cleanup;
+                }
+                in_ptrs[idx] = litenpu_bo_host_ptr(in_bos[idx]);
+            } else {
+                in_ptrs[idx] = calloc(1u, alloc_sz);
+                if (in_ptrs[idx] == NULL) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: calloc(in[%u][%u]) failed\n", b, j);
+                    goto cleanup;
+                }
             }
-            in_ptrs[j] = litenpu_bo_host_ptr(in_bos[j]);
-        } else {
-            in_ptrs[j] = calloc(1u, alloc_sz);
-            if (in_ptrs[j] == NULL) {
-                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: malloc(in[%u]) failed\n", j);
-                goto cleanup;
-            }
+            litenpu_tensor_view_init(&in_views[idx]);
+            in_views[idx].bo        = zero_copy ? in_bos[idx] : NULL;
+            in_views[idx].bo_offset = 0ULL;
+            in_views[idx].data      = in_ptrs[idx];
+            populate_tensor_view_shape(&in_views[idx], &in_infos[j]);
         }
-    }
-    for (j = 0u; j < num_out; ++j) {
-        size_t alloc_sz = align_up_64((size_t)out_infos[j].byte_size);
-        if (alloc_sz == 0u) alloc_sz = 64u;
-        if (zero_copy) {
-            rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)alloc_sz, &out_bos[j]);
-            if (rc != LITENPU_OK || out_bos[j] == NULL) {
-                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_bo_alloc(out[%u]) failed: %s\n",
-                        j, litenpu_strerror(rc));
-                goto cleanup;
+
+        for (j = 0u; j < num_out; ++j) {
+            size_t idx = (size_t)b * num_out + j;
+            size_t alloc_sz = align_up_64((size_t)out_infos[j].byte_size);
+            if (alloc_sz == 0u) alloc_sz = 64u;
+            if (zero_copy) {
+                rc = litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)alloc_sz, &out_bos[idx]);
+                if (rc != LITENPU_OK || out_bos[idx] == NULL) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_bo_alloc(out[%u][%u]) failed: %s\n",
+                            b, j, litenpu_strerror(rc));
+                    goto cleanup;
+                }
+                out_ptrs[idx] = litenpu_bo_host_ptr(out_bos[idx]);
+            } else {
+                out_ptrs[idx] = calloc(1u, alloc_sz);
+                if (out_ptrs[idx] == NULL) {
+                    fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: calloc(out[%u][%u]) failed\n", b, j);
+                    goto cleanup;
+                }
             }
-            out_ptrs[j] = litenpu_bo_host_ptr(out_bos[j]);
-        } else {
-            out_ptrs[j] = calloc(1u, alloc_sz);
-            if (out_ptrs[j] == NULL) {
-                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: malloc(out[%u]) failed\n", j);
-                goto cleanup;
-            }
+            litenpu_tensor_view_init(&out_views[idx]);
+            out_views[idx].bo        = zero_copy ? out_bos[idx] : NULL;
+            out_views[idx].bo_offset = 0ULL;
+            out_views[idx].data      = out_ptrs[idx];
+            populate_tensor_view_shape(&out_views[idx], &out_infos[j]);
         }
+
+        batch_items[b].inputs  = &in_views[(size_t)b * num_in];
+        batch_items[b].num_in  = num_in;
+        batch_items[b].outputs = &out_views[(size_t)b * num_out];
+        batch_items[b].num_out = num_out;
     }
 
     eff_samples = bundle.hdr.num_samples;
     if (limit > 0u && limit < eff_samples) {
         eff_samples = limit;
     }
+    if (eff_samples == 0u) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: no samples selected\n");
+        goto cleanup;
+    }
 
-    for (s = 0u; s < eff_samples; ++s) {
-        const uint8_t *sample_ptr = bundle.payload + ((size_t)s * bundle.sample_stride);
-        const uint8_t *cursor = sample_ptr;
-        litenpu_run_stats_t stats;
-        uint32_t sample_max_ulp = 0u;
+    num_timed_iters = (iters > 0u)
+        ? iters
+        : ((eff_samples + batch - 1u) / batch);
+    iter_lats_us = (uint64_t *)calloc(num_timed_iters, sizeof(*iter_lats_us));
+    if (iter_lats_us == NULL) {
+        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: host allocation failed for iter_lats\n");
+        goto cleanup;
+    }
 
-        for (j = 0u; j < num_in; ++j) {
-            memcpy(in_ptrs[j], cursor, in_infos[j].byte_size);
-            cursor += align_up_64((size_t)in_infos[j].byte_size);
+    /* Pre-fill inputs once outside warmup & timed loops. */
+    for (b = 0u; b < batch; ++b) {
+        fill_slot_inputs(&bundle, b % eff_samples, in_infos, num_in, &in_ptrs[(size_t)b * num_in]);
+        zero_slot_outputs(out_infos, num_out, &out_ptrs[(size_t)b * num_out]);
+    }
 
-            litenpu_tensor_view_init(&in_views[j]);
-            in_views[j].data      = in_ptrs[j];
-            in_views[j].phys_addr = zero_copy ? litenpu_bo_dev_addr(in_bos[j]) : LITENPU_DEV_ADDR_INVALID;
-            populate_tensor_view_shape(&in_views[j], &in_infos[j]);
-        }
-        for (j = 0u; j < num_out; ++j) {
-            memset(out_ptrs[j], 0, out_infos[j].byte_size);
-
-            litenpu_tensor_view_init(&out_views[j]);
-            out_views[j].data      = out_ptrs[j];
-            out_views[j].phys_addr = zero_copy ? litenpu_bo_dev_addr(out_bos[j]) : LITENPU_DEV_ADDR_INVALID;
-            populate_tensor_view_shape(&out_views[j], &out_infos[j]);
-        }
-
-        memset(&stats, 0, sizeof(stats));
-        rc = litenpu_session_run(sess, in_views, num_in, out_views, num_out, &stats);
+    /* Warmup iterations (completely excluded from timing & device stats delta). */
+    for (b = 0u; b < warmup; ++b) {
+        litenpu_run_stats_t wstats;
+        rc = run_one_batch_exec(
+            sess, use_async, group_wait, batch, num_in, num_out,
+            in_views, out_views, batch_items, async_handles, &wstats);
         if (rc != LITENPU_OK) {
-            fprintf(stderr,
-                    "[RISCV-LINUX-DEMO] ERROR: sample %u litenpu_session_run() failed: %s (%s)\n",
-                    s, litenpu_strerror(rc), litenpu_session_last_error(sess));
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: warmup iter %u failed: %s (%s)\n",
+                    b, litenpu_strerror(rc), litenpu_session_last_error(sess));
             all_ok = false;
-            break;
-        }
-
-        for (j = 0u; j < num_out; ++j) {
-            uint32_t u = compute_buffer_max_ulp(
-                out_ptrs[j],
-                cursor,
-                out_infos[j].byte_size,
-                out_infos[j].dtype
-            );
-            if (u > sample_max_ulp) {
-                sample_max_ulp = u;
-            }
-            total_checked_bytes += (uint64_t)out_infos[j].byte_size;
-            cursor += align_up_64((size_t)out_infos[j].byte_size);
-        }
-
-        if (sample_max_ulp > global_max_ulp) {
-            global_max_ulp = sample_max_ulp;
-        }
-        total_lat_us      += stats.elapsed_us;
-        total_logical_ops += stats.logical_ops;
-
-        printf("[RISCV-LINUX-DEMO] sample=%u lat_us=%" PRIu64 " hw_cyc=%" PRIu64
-               " stall_cyc=%" PRIu64 " hw_layers=%u cpu_fb=%u gops=%u.%02u max_ulp=%u\n",
-               s,
-               stats.elapsed_us,
-               stats.hw_cycles,
-               stats.stall_cycles,
-               stats.hw_layers,
-               stats.cpu_fallback_layers,
-               stats.gops_x100 / 100u,
-               stats.gops_x100 % 100u,
-               sample_max_ulp);
-    }
-
-    {
-        litenpu_sched_stats_t sstats;
-        memset(&sstats, 0, sizeof(sstats));
-        if (litenpu_get_sched_stats(dev, &sstats) == LITENPU_OK) {
-            for (c = 0u; c < sstats.num_cores && c < LITENPU_MAX_CORES; ++c) {
-                total_irq_wakeups += sstats.cores[c].irq_wakeups;
-            }
+            goto report;
         }
     }
 
+    /* Snapshot device stats before timed window. */
+    (void)litenpu_get_device_stats(dev, &st_before);
+
+    if (iters > 0u && perf_only) {
+        uint64_t t_loop0 = monotonic_now_ns();
+        uint32_t it;
+        for (it = 0u; it < iters; ++it) {
+            litenpu_run_stats_t rstats;
+            uint64_t t_a = monotonic_now_ns();
+            rc = run_one_batch_exec(
+                sess, use_async, group_wait, batch, num_in, num_out,
+                in_views, out_views, batch_items, async_handles, &rstats);
+            uint64_t t_b = monotonic_now_ns();
+            if (rc != LITENPU_OK) {
+                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: iter %u failed: %s (%s)\n",
+                        it, litenpu_strerror(rc), litenpu_session_last_error(sess));
+                all_ok = false;
+                break;
+            }
+            iter_lats_us[it]   = (t_b >= t_a) ? ((t_b - t_a) / 1000ULL) : 0ULL;
+            total_logical_ops += rstats.logical_ops;
+            total_padded_ops  += rstats.padded_ops;
+            total_hw_cycles   += rstats.hw_cycles;
+            total_stall_cycles += rstats.stall_cycles;
+            total_jobs_timed  += (uint64_t)batch;
+        }
+        {
+            uint64_t t_loop1 = monotonic_now_ns();
+            total_timed_ns = (t_loop1 >= t_loop0) ? (t_loop1 - t_loop0) : 0ULL;
+        }
+    } else if (iters > 0u) {
+        uint32_t it;
+        for (it = 0u; it < iters; ++it) {
+            litenpu_run_stats_t rstats;
+            uint64_t t_a;
+            uint64_t t_b;
+            uint32_t batch_max_ulp = 0u;
+
+            for (b = 0u; b < batch; ++b) {
+                uint32_t s_idx = (it * batch + b) % eff_samples;
+                fill_slot_inputs(&bundle, s_idx, in_infos, num_in, &in_ptrs[(size_t)b * num_in]);
+                zero_slot_outputs(out_infos, num_out, &out_ptrs[(size_t)b * num_out]);
+            }
+
+            t_a = monotonic_now_ns();
+            rc = run_one_batch_exec(
+                sess, use_async, group_wait, batch, num_in, num_out,
+                in_views, out_views, batch_items, async_handles, &rstats);
+            t_b = monotonic_now_ns();
+            if (rc != LITENPU_OK) {
+                fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: iter %u failed: %s (%s)\n",
+                        it, litenpu_strerror(rc), litenpu_session_last_error(sess));
+                all_ok = false;
+                break;
+            }
+
+            {
+                uint64_t dt_ns = (t_b >= t_a) ? (t_b - t_a) : 0ULL;
+                total_timed_ns    += dt_ns;
+                iter_lats_us[it]   = dt_ns / 1000ULL;
+            }
+            total_logical_ops  += rstats.logical_ops;
+            total_padded_ops   += rstats.padded_ops;
+            total_hw_cycles    += rstats.hw_cycles;
+            total_stall_cycles += rstats.stall_cycles;
+            total_jobs_timed   += (uint64_t)batch;
+
+            for (b = 0u; b < batch; ++b) {
+                uint32_t s_idx = (it * batch + b) % eff_samples;
+                uint32_t u = check_slot_outputs_ulp(
+                    &bundle, s_idx, in_infos, num_in, out_infos, num_out,
+                    &out_ptrs[(size_t)b * num_out], &total_checked_bytes);
+                if (u > batch_max_ulp) {
+                    batch_max_ulp = u;
+                }
+            }
+            if (batch_max_ulp > global_max_ulp) {
+                global_max_ulp = batch_max_ulp;
+            }
+        }
+    } else {
+        uint32_t s_base = 0u;
+        uint32_t chunk_idx = 0u;
+        while (s_base < eff_samples) {
+            uint32_t chunk_n = eff_samples - s_base;
+            litenpu_run_stats_t rstats;
+            uint64_t t_a;
+            uint64_t t_b;
+            uint64_t dt_us;
+            uint32_t chunk_max_ulp = 0u;
+
+            if (chunk_n > batch) {
+                chunk_n = batch;
+            }
+
+            for (b = 0u; b < chunk_n; ++b) {
+                fill_slot_inputs(&bundle, s_base + b, in_infos, num_in, &in_ptrs[(size_t)b * num_in]);
+                zero_slot_outputs(out_infos, num_out, &out_ptrs[(size_t)b * num_out]);
+            }
+
+            t_a = monotonic_now_ns();
+            rc = run_one_batch_exec(
+                sess, use_async, group_wait, chunk_n, num_in, num_out,
+                in_views, out_views, batch_items, async_handles, &rstats);
+            t_b = monotonic_now_ns();
+            if (rc != LITENPU_OK) {
+                fprintf(stderr,
+                        "[RISCV-LINUX-DEMO] ERROR: sample %u run failed: %s (%s)\n",
+                        s_base, litenpu_strerror(rc), litenpu_session_last_error(sess));
+                all_ok = false;
+                break;
+            }
+
+            {
+                uint64_t dt_ns = (t_b >= t_a) ? (t_b - t_a) : 0ULL;
+                total_timed_ns += dt_ns;
+                dt_us = dt_ns / 1000ULL;
+                if (chunk_idx < num_timed_iters) {
+                    iter_lats_us[chunk_idx] = dt_us;
+                }
+            }
+            total_logical_ops  += rstats.logical_ops;
+            total_padded_ops   += rstats.padded_ops;
+            total_hw_cycles    += rstats.hw_cycles;
+            total_stall_cycles += rstats.stall_cycles;
+            total_jobs_timed   += (uint64_t)chunk_n;
+
+            if (!perf_only) {
+                for (b = 0u; b < chunk_n; ++b) {
+                    uint32_t u = check_slot_outputs_ulp(
+                        &bundle, s_base + b, in_infos, num_in, out_infos, num_out,
+                        &out_ptrs[(size_t)b * num_out], &total_checked_bytes);
+                    if (u > chunk_max_ulp) {
+                        chunk_max_ulp = u;
+                    }
+                }
+                if (chunk_max_ulp > global_max_ulp) {
+                    global_max_ulp = chunk_max_ulp;
+                }
+            }
+
+            {
+                double chunk_gops = (dt_us > 0ULL)
+                    ? ((double)rstats.logical_ops / ((double)dt_us * 1000.0))
+                    : 0.0;
+                printf("[RISCV-LINUX-DEMO] sample=%u count=%u lat_us=%" PRIu64 " hw_cyc=%" PRIu64
+                       " stall_cyc=%" PRIu64 " hw_layers=%u cpu_fb=%u gops=%.2f max_ulp=%u\n",
+                       s_base,
+                       chunk_n,
+                       dt_us,
+                       rstats.hw_cycles,
+                       rstats.stall_cycles,
+                       rstats.hw_layers,
+                       rstats.cpu_fallback_layers,
+                       chunk_gops,
+                       chunk_max_ulp);
+            }
+
+            s_base    += chunk_n;
+            chunk_idx += 1u;
+        }
+    }
+
+report:
+    (void)litenpu_get_device_stats(dev, &st_after);
+
     {
-        uint64_t avg_lat_us = (eff_samples > 0u) ? (total_lat_us / (uint64_t)eff_samples) : 0ULL;
-        double measured_gops = (total_lat_us > 0ULL)
-            ? ((double)total_logical_ops / ((double)total_lat_us * 1000.0))
+        double f_mhz = read_npu_mhz_env();
+        uint64_t elapsed_us = total_timed_ns / 1000ULL;
+        double elapsed_us_f = (total_timed_ns > 0ULL) ? ((double)total_timed_ns / 1000.0) : 0.0;
+        uint64_t avg_lat_us = (num_timed_iters > 0u) ? (elapsed_us / (uint64_t)num_timed_iters) : 0ULL;
+        uint64_t p50_lat_us = 0ULL;
+        uint64_t min_lat_us = 0ULL;
+        uint64_t max_lat_us = 0ULL;
+
+        uint64_t delta_completed = (st_after.completed_jobs >= st_before.completed_jobs)
+            ? (st_after.completed_jobs - st_before.completed_jobs) : 0ULL;
+        uint64_t jobs_for_metrics = (delta_completed > 0ULL) ? delta_completed : total_jobs_timed;
+        uint64_t per_core_delta[LITENPU_MAX_CORES];
+        uint64_t sum_core_jobs = 0ULL;
+        uint64_t min_core_jobs = 0ULL;
+        uint64_t max_core_jobs = 0ULL;
+        uint32_t c;
+
+        double t_core_us = (f_mhz > 0.0) ? ((double)total_hw_cycles / f_mhz) : 0.0;
+        double t_span_us = t_core_us;
+        double gops_wall = (elapsed_us_f > 0.0)
+            ? ((double)total_logical_ops / (elapsed_us_f * 1000.0)) : 0.0;
+        double gops_busy = (t_core_us > 0.0)
+            ? ((double)total_logical_ops / (t_core_us * 1000.0)) : 0.0;
+        double gops_padded = (elapsed_us_f > 0.0)
+            ? ((double)total_padded_ops / (elapsed_us_f * 1000.0)) : 0.0;
+        double pe_macs = (double)dinfo.lanes_n * (double)dinfo.simd_k;
+        double mac_util = (t_core_us > 0.0 && f_mhz > 0.0 && pe_macs > 0.0)
+            ? (100.0 * ((double)total_logical_ops / 2.0) / (t_core_us * f_mhz * pe_macs))
             : 0.0;
-        bool passed = (all_ok && eff_samples > 0u && global_max_ulp == 0u);
+        double duty_avg = (elapsed_us_f > 0.0 && num_cores > 0u)
+            ? (100.0 * t_core_us / ((double)num_cores * elapsed_us_f))
+            : 0.0;
+        double parallel = (elapsed_us_f > 0.0) ? (t_core_us / elapsed_us_f) : 0.0;
+        double stall_pct = (total_hw_cycles > 0ULL)
+            ? (100.0 * (double)total_stall_cycles / (double)total_hw_cycles)
+            : 0.0;
+        double overhead_us_per_job = 0.0;
+        double balance = 100.0;
+        uint32_t qdepth = st_after.peak_qdepth;
+        bool passed = all_ok && (total_jobs_timed > 0ULL) && (perf_only || global_max_ulp == 0u);
+        const char *result_str = passed
+            ? (perf_only ? "PASS (PERF-ONLY)" : "PASS (0-ULP)")
+            : "FAIL";
+        const char *verdict_str = "NOMINAL";
+        const char *mode_str = group_wait
+            ? "group-wait"
+            : (use_async ? "async" : ((batch > 1u) ? "batch" : "sync"));
 
-        printf("[RISCV-LINUX-DEMO] SUMMARY model=%s samples=%u checked_bytes=%" PRIu64
-               " max_ulp=%u avg_lat_us=%" PRIu64 " measured=%.2f GOPS"
-               " irq_wakeups=%" PRIu64 " RESULT: %s\n",
+        if (num_timed_iters > 0u && iter_lats_us != NULL) {
+            qsort(iter_lats_us, num_timed_iters, sizeof(*iter_lats_us), cmp_u64);
+            min_lat_us = iter_lats_us[0];
+            p50_lat_us = iter_lats_us[num_timed_iters / 2u];
+            max_lat_us = iter_lats_us[num_timed_iters - 1u];
+        }
+
+        memset(per_core_delta, 0, sizeof(per_core_delta));
+        for (c = 0u; c < num_cores && c < LITENPU_MAX_CORES; ++c) {
+            uint64_t dc = (st_after.per_core_completed[c] >= st_before.per_core_completed[c])
+                ? (st_after.per_core_completed[c] - st_before.per_core_completed[c])
+                : 0ULL;
+            per_core_delta[c] = dc;
+            sum_core_jobs += dc;
+            if (c == 0u || dc < min_core_jobs) {
+                min_core_jobs = dc;
+            }
+            if (dc > max_core_jobs) {
+                max_core_jobs = dc;
+            }
+        }
+        if (num_cores > 1u) {
+            if (sum_core_jobs > 0ULL) {
+                t_span_us = t_core_us * ((double)max_core_jobs / (double)sum_core_jobs);
+            } else {
+                t_span_us = t_core_us / (double)num_cores;
+            }
+            balance = (max_core_jobs > 0ULL)
+                ? (100.0 * (double)min_core_jobs / (double)max_core_jobs)
+                : 0.0;
+        }
+        if (jobs_for_metrics > 0ULL && elapsed_us_f > t_span_us) {
+            overhead_us_per_job = (elapsed_us_f - t_span_us) / (double)jobs_for_metrics;
+        }
+
+        if (!passed) {
+            verdict_str = "FAIL";
+        } else if (st_after.failed_jobs > st_before.failed_jobs ||
+                   st_after.watchdog_resets > st_before.watchdog_resets) {
+            verdict_str = "DEGRADED";
+        } else if (total_hw_cycles == 0ULL) {
+            verdict_str = "CPU_FALLBACK";
+        } else if (batch >= 4u && qdepth < 2u) {
+            verdict_str = "LOW_QDEPTH";
+        }
+
+        printf("[RISCV-LINUX-DEMO] SUMMARY model=%s samples=%" PRIu64 " checked_bytes=%" PRIu64
+               " max_ulp=%u avg_lat_us=%" PRIu64 " measured=%.2f GOPS RESULT: %s\n",
                pkg_path,
-               eff_samples,
+               total_jobs_timed,
                total_checked_bytes,
                global_max_ulp,
                avg_lat_us,
-               measured_gops,
-               total_irq_wakeups,
-               passed ? "PASS (0-ULP)" : "FAIL");
+               gops_wall,
+               result_str);
+
+        printf("[NPU-PERF] dev=%s cores=%u tile=%ux%ux%u pe=%ux%u f=%.1fMHz"
+               " feature=0x%08X model_layers=%u req_feat=0x%04X"
+               " mode=%s batch=%u iters=%u warmup=%u jobs=%" PRIu64
+               " elapsed_us=%" PRIu64 " lat_us(p50=%" PRIu64 ",min=%" PRIu64 ",max=%" PRIu64 ")\n",
+               dinfo.name[0] != '\0' ? dinfo.name : "npu",
+               num_cores,
+               dinfo.tile_m, dinfo.tile_n, dinfo.tile_k,
+               dinfo.simd_k, dinfo.lanes_n,
+               f_mhz,
+               dinfo.feature_mask,
+               minfo.num_layers,
+               minfo.required_features,
+               mode_str,
+               batch,
+               iters,
+               warmup,
+               jobs_for_metrics,
+               elapsed_us,
+               p50_lat_us,
+               min_lat_us,
+               max_lat_us);
+
+        printf("[NPU-PERF] per_core_jobs=[");
+        for (c = 0u; c < num_cores && c < LITENPU_MAX_CORES; ++c) {
+            printf("%s%" PRIu64, (c > 0u) ? "," : "", per_core_delta[c]);
+        }
+        printf("] hw_cyc=%" PRIu64 " stall_cyc=%" PRIu64 " T_core_us=%.1f T_span_us=%.1f\n",
+               total_hw_cycles,
+               total_stall_cycles,
+               t_core_us,
+               t_span_us);
+
+        printf("[NPU-PERF] GOPS_wall=%.2f GOPS_busy=%.2f GOPS_padded=%.2f"
+               " mac_util=%.1f%% duty_avg=%.1f%% parallel=%.2fx stall_pct=%.1f%%"
+               " overhead_us_per_job=%.1f qdepth=%u balance=%.1f%%"
+               " RESULT=%s VERDICT=%s\n",
+               gops_wall,
+               gops_busy,
+               gops_padded,
+               mac_util,
+               duty_avg,
+               parallel,
+               stall_pct,
+               overhead_us_per_job,
+               qdepth,
+               balance,
+               result_str,
+               verdict_str);
+
         exit_code = passed ? 0 : 1;
     }
 
@@ -751,27 +1347,36 @@ cleanup:
         free(bundle.blob);
     }
     if (in_ptrs != NULL || in_bos != NULL) {
-        for (j = 0u; j < num_in; ++j) {
-            if (zero_copy) {
-                if (in_bos != NULL && in_bos[j] != NULL && dev != NULL) {
-                    (void)litenpu_bo_free(dev, in_bos[j]);
+        for (b = 0u; b < batch; ++b) {
+            for (j = 0u; j < num_in; ++j) {
+                size_t idx = (size_t)b * num_in + j;
+                if (zero_copy) {
+                    if (in_bos != NULL && in_bos[idx] != NULL && dev != NULL) {
+                        (void)litenpu_bo_free(dev, in_bos[idx]);
+                    }
+                } else if (in_ptrs != NULL) {
+                    free(in_ptrs[idx]);
                 }
-            } else if (in_ptrs != NULL) {
-                free(in_ptrs[j]);
             }
         }
     }
     if (out_ptrs != NULL || out_bos != NULL) {
-        for (j = 0u; j < num_out; ++j) {
-            if (zero_copy) {
-                if (out_bos != NULL && out_bos[j] != NULL && dev != NULL) {
-                    (void)litenpu_bo_free(dev, out_bos[j]);
+        for (b = 0u; b < batch; ++b) {
+            for (j = 0u; j < num_out; ++j) {
+                size_t idx = (size_t)b * num_out + j;
+                if (zero_copy) {
+                    if (out_bos != NULL && out_bos[idx] != NULL && dev != NULL) {
+                        (void)litenpu_bo_free(dev, out_bos[idx]);
+                    }
+                } else if (out_ptrs != NULL) {
+                    free(out_ptrs[idx]);
                 }
-            } else if (out_ptrs != NULL) {
-                free(out_ptrs[j]);
             }
         }
     }
+    free(iter_lats_us);
+    free(async_handles);
+    free(batch_items);
     free(in_infos);
     free(out_infos);
     free(in_bos);

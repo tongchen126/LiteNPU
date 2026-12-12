@@ -39,6 +39,7 @@ ONNX_PATH=""
 SAMPLES_N="4"
 DMA_POOL_MB="64"
 BAUDRATE="115200"
+NPU_DRIVER="npu"
 
 HAS_CSR_CSV=0
 HAS_CSR_JSON=0
@@ -84,6 +85,9 @@ Model & Linux Bundle Options:
                                size in MiB (default: 64).
   --baudrate <N>               LiteUART serial console baudrate in DT bootargs
                                (default: 115200).
+  --npu-driver <npu|uio>       NPU Linux driver binding mode (default: npu).
+                               'npu' emits litex,npu (/dev/npu); 'uio' emits
+                               legacy generic-uio (/dev/uio*).
 
 LiteNPU Hardware Architecture Flags (forwarded to <TARGET_PY> --build):
   --features <EXPR>            HWFeature capability bitmask preset or expression
@@ -193,6 +197,15 @@ while [[ $# -gt 0 ]]; do
             BAUDRATE="${1#*=}"
             shift
             ;;
+        --npu-driver)
+            require_arg "$#" "$1"
+            NPU_DRIVER="$2"
+            shift 2
+            ;;
+        --npu-driver=*)
+            NPU_DRIVER="${1#*=}"
+            shift
+            ;;
         --skip-linux-image)
             SKIP_LINUX_IMAGE=1
             shift
@@ -261,6 +274,14 @@ if [[ -n "${ONNX_PATH}" && ! -f "${ONNX_PATH}" ]]; then
     exit 1
 fi
 
+case "${NPU_DRIVER}" in
+    npu|uio) ;;
+    *)
+        echo "Error: --npu-driver must be 'npu' or 'uio' (got '${NPU_DRIVER}')" >&2
+        exit 1
+        ;;
+esac
+
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
 
@@ -287,21 +308,13 @@ build_demo_post() {
     local rpath_arg="$5"
 
     mkdir -p "${obj_dir}"
-    "${cc_bin}" -std=c99 -O2 -Wall -Wextra -Werror \
+    "${cc_bin}" -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 \
+        -O2 -Wall -Wextra -Werror \
         -I"${REPO_ROOT}/driver/include" \
-        -I"${REPO_ROOT}/driver/common" \
-        -I"${REPO_ROOT}/demo/app_common" \
-        -c "${REPO_ROOT}/demo/app_common/litenpu_demo_suite.c" \
-        -o "${obj_dir}/litenpu_demo_suite.o"
-    "${cc_bin}" -std=c11 -O2 -Wall -Wextra -Werror \
-        -I"${REPO_ROOT}/driver/include" \
-        -I"${REPO_ROOT}/driver/common" \
-        -I"${REPO_ROOT}/demo/app_common" \
-        -c "${REPO_ROOT}/demo/app_common/post_host_main.c" \
-        -o "${obj_dir}/post_host_main.o"
+        -c "${SCRIPT_DIR}/post_linux_main.c" \
+        -o "${obj_dir}/post_linux_main.o"
     "${cc_bin}" -O2 \
-        "${obj_dir}/post_host_main.o" \
-        "${obj_dir}/litenpu_demo_suite.o" \
+        "${obj_dir}/post_linux_main.o" \
         -L"${lib_dir}" "-Wl,-rpath,${rpath_arg}" -llitenpu \
         -pthread -lm \
         -o "${out_bin}"
@@ -397,6 +410,15 @@ if [[ "${SKIP_LINUX_IMAGE}" -eq 1 ]]; then
             MODEL_CMD+=(--onnx "${ONNX_PATH}")
         fi
         "${MODEL_CMD[@]}"
+        "${PYTHON_BIN}" "${SCRIPT_DIR}/prepare_post_packages.py" \
+            --csr-csv "${OUT_DIR}/csr.csv" \
+            --out-dir "${OUT_DIR}/post" \
+            --num-samples "${SAMPLES_N}"
+    elif [[ -f "${OUT_DIR}/soc.json" ]] && "${PYTHON_BIN}" -c "import numpy, onnx" >/dev/null 2>&1; then
+        "${PYTHON_BIN}" "${SCRIPT_DIR}/prepare_post_packages.py" \
+            --soc-json "${OUT_DIR}/soc.json" \
+            --out-dir "${OUT_DIR}/post" \
+            --num-samples "${SAMPLES_N}"
     fi
 
     if [[ -f "${OUT_DIR}/soc.json" ]] && "${PYTHON_BIN}" -c "import litex.tools.litex_json2dts_linux" >/dev/null 2>&1; then
@@ -406,6 +428,7 @@ if [[ "${SKIP_LINUX_IMAGE}" -eq 1 ]]; then
             --out-dts "${OUT_DIR}/rv32.dts"
             --dma-pool-mb "${DMA_POOL_MB}"
             --baudrate "${BAUDRATE}"
+            --npu-driver "${NPU_DRIVER}"
         )
         if command -v dtc >/dev/null 2>&1; then
             DTS_CMD+=(--out-dtb "${OUT_DIR}/rv32.dtb")
@@ -466,6 +489,11 @@ if [[ -n "${ONNX_PATH}" ]]; then
 fi
 "${MODEL_CMD[@]}"
 
+"${PYTHON_BIN}" "${SCRIPT_DIR}/prepare_post_packages.py" \
+    --csr-csv "${OUT_DIR}/csr.csv" \
+    --out-dir "${OUT_DIR}/post" \
+    --num-samples "${SAMPLES_N}"
+
 # 6. Assemble Rootfs & Pack rootfs.cpio.gz ---------------------------------------------------------
 
 ROOTFS_DIR="${OUT_DIR}/rootfs"
@@ -487,7 +515,8 @@ mkdir -p \
     "${ROOTFS_DIR}/usr/bin" \
     "${ROOTFS_DIR}/usr/lib" \
     "${ROOTFS_DIR}/usr/include/litenpu" \
-    "${ROOTFS_DIR}/usr/share/litenpu"
+    "${ROOTFS_DIR}/usr/share/litenpu" \
+    "${ROOTFS_DIR}/usr/share/litenpu/post"
 
 cp -f "${SCRIPT_DIR}/rootfs_overlay/init" "${ROOTFS_DIR}/init"
 chmod 0755 "${ROOTFS_DIR}/init"
@@ -506,12 +535,36 @@ ln -sf libc.so "${ROOTFS_DIR}/lib/ld-musl-riscv32-sf.so.1"
 ln -sf ../../lib/libc.so "${ROOTFS_DIR}/usr/lib/libc.so"
 printf '/usr/lib\n/lib\n' > "${ROOTFS_DIR}/etc/ld-musl-riscv32-sf.path"
 
-cp -f "${MODULES_DIR}/uio.ko" "${ROOTFS_DIR}/lib/modules/uio.ko"
-cp -f "${MODULES_DIR}/uio_pdrv_genirq.ko" "${ROOTFS_DIR}/lib/modules/uio_pdrv_genirq.ko"
+if [[ -f "${MODULES_DIR}/uio.ko" ]]; then
+    cp -f "${MODULES_DIR}/uio.ko" "${ROOTFS_DIR}/lib/modules/uio.ko"
+fi
+if [[ -f "${MODULES_DIR}/uio_pdrv_genirq.ko" ]]; then
+    cp -f "${MODULES_DIR}/uio_pdrv_genirq.ko" "${ROOTFS_DIR}/lib/modules/uio_pdrv_genirq.ko"
+fi
+
+if [[ -n "${KERNEL_BUILD_DIR:-}" && -f "${KERNEL_BUILD_DIR}/.config" && -d "${REPO_ROOT}/driver/kernel" ]]; then
+    echo "[build.sh] Building kernel module litenpu_npu.ko"
+    mkdir -p "${OUT_DIR}/kernel_npu"
+    make -C "${REPO_ROOT}/driver/kernel" \
+        KDIR="${KERNEL_BUILD_DIR}" \
+        ARCH=riscv \
+        CROSS_COMPILE="${KERNEL_CROSS_COMPILE}" \
+        KERNEL_CC="${KERNEL_CC:-}" \
+        KERNEL_LD="${KERNEL_LD:-}" \
+        OUT_DIR="${OUT_DIR}/kernel_npu" \
+        clean modules
+    if [[ -f "${OUT_DIR}/kernel_npu/litenpu_npu.ko" ]]; then
+        cp -f "${OUT_DIR}/kernel_npu/litenpu_npu.ko" "${ROOTFS_DIR}/lib/modules/litenpu_npu.ko"
+        if command -v "${KERNEL_CROSS_COMPILE}strip" >/dev/null 2>&1; then
+            "${KERNEL_CROSS_COMPILE}strip" --strip-unneeded "${ROOTFS_DIR}/lib/modules/litenpu_npu.ko"
+        fi
+        copy_if_distinct "${ROOTFS_DIR}/lib/modules/litenpu_npu.ko" "${OUT_DIR}/litenpu_npu.ko"
+    fi
+fi
 
 cp -f "${TARGET_SW_DIR}/liblitenpu.so" "${ROOTFS_DIR}/usr/lib/liblitenpu.so"
 cp -f "${TARGET_SW_DIR}/liblitenpu.a" "${ROOTFS_DIR}/usr/lib/liblitenpu.a"
-cp -f "${REPO_ROOT}/driver/include/"*.h "${ROOTFS_DIR}/usr/include/litenpu/"
+cp -f "${REPO_ROOT}/driver/include/litenpu.h" "${ROOTFS_DIR}/usr/include/litenpu/"
 
 for bin_name in demo_post litenpu_diag demo_riscv_linux; do
     cp -f "${TARGET_SW_DIR}/${bin_name}" "${ROOTFS_DIR}/usr/bin/${bin_name}"
@@ -532,6 +585,9 @@ for mf in model.onnx model.pkg.bin samples.bin model_info.json; do
         cp -f "${OUT_DIR}/${mf}" "${ROOTFS_DIR}/usr/share/litenpu/${mf}"
     fi
 done
+if [[ -d "${OUT_DIR}/post" ]]; then
+    cp -rf "${OUT_DIR}/post/." "${ROOTFS_DIR}/usr/share/litenpu/post/"
+fi
 
 cat > "${ROOTFS_DIR}/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/bin/sh
@@ -560,8 +616,12 @@ mknod -m 666 "${ROOTFS_DIR}/dev/zero" c 1 5 2>/dev/null || true
 
 copy_if_distinct "${OPENSBI_BIN}" "${OUT_DIR}/opensbi.bin"
 copy_if_distinct "${KERNEL_IMAGE}" "${OUT_DIR}/Image"
-copy_if_distinct "${MODULES_DIR}/uio.ko" "${OUT_DIR}/uio.ko"
-copy_if_distinct "${MODULES_DIR}/uio_pdrv_genirq.ko" "${OUT_DIR}/uio_pdrv_genirq.ko"
+if [[ -f "${MODULES_DIR}/uio.ko" ]]; then
+    copy_if_distinct "${MODULES_DIR}/uio.ko" "${OUT_DIR}/uio.ko"
+fi
+if [[ -f "${MODULES_DIR}/uio_pdrv_genirq.ko" ]]; then
+    copy_if_distinct "${MODULES_DIR}/uio_pdrv_genirq.ko" "${OUT_DIR}/uio_pdrv_genirq.ko"
+fi
 for art in liblitenpu.so liblitenpu.a demo_post litenpu_diag demo_riscv_linux; do
     copy_if_distinct "${TARGET_SW_DIR}/${art}" "${OUT_DIR}/${art}"
 done
@@ -585,6 +645,7 @@ PY
     --out-dtb "${OUT_DIR}/rv32.dtb" \
     --dma-pool-mb "${DMA_POOL_MB}" \
     --baudrate "${BAUDRATE}" \
+    --npu-driver "${NPU_DRIVER}" \
     --initrd-start "${INITRD_START_HEX}" \
     --initrd-file "${OUT_DIR}/rootfs.cpio.gz"
 

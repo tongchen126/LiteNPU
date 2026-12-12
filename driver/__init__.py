@@ -8,10 +8,11 @@
 
 import os
 
-_DRIVER_DIR   = os.path.dirname(os.path.abspath(__file__))
-_INCLUDE_DIR  = os.path.join(_DRIVER_DIR, "include")
-_COMMON_DIR   = os.path.join(_DRIVER_DIR, "common")
-_BACKENDS_DIR = os.path.join(_DRIVER_DIR, "backends")
+_DRIVER_DIR           = os.path.dirname(os.path.abspath(__file__))
+_INCLUDE_DIR          = os.path.join(_DRIVER_DIR, "include")
+_INTERNAL_INCLUDE_DIR = os.path.join(_INCLUDE_DIR, "internal")
+_COMMON_DIR           = os.path.join(_DRIVER_DIR, "common")
+_BACKENDS_DIR         = os.path.join(_DRIVER_DIR, "backends")
 
 
 def get_driver_dir() -> str:
@@ -20,8 +21,13 @@ def get_driver_dir() -> str:
 
 
 def get_driver_include_dir() -> str:
-    """Return absolute path to the freestanding C99 `driver/include` header directory."""
+    """Return absolute path to the public `driver/include` header directory (`litenpu.h`)."""
     return _INCLUDE_DIR
+
+
+def get_driver_internal_include_dir() -> str:
+    """Return absolute path to internal low-level headers (`driver/include/internal`)."""
+    return _INTERNAL_INCLUDE_DIR
 
 
 def get_driver_common_dir() -> str:
@@ -37,6 +43,7 @@ def get_driver_backends_dir() -> str:
 __all__ = [
     "get_driver_dir",
     "get_driver_include_dir",
+    "get_driver_internal_include_dir",
     "get_driver_common_dir",
     "get_driver_backends_dir",
 ]

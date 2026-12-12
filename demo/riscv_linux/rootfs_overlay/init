@@ -28,48 +28,77 @@ echo "========================================================================"
 echo "LiteNPU RISC-V Soft-Core Linux (VexRiscv-SMP Sv32) Booting..."
 echo "========================================================================"
 
-if [ ! -d /sys/module/uio ] && [ -f /lib/modules/uio.ko ]; then
-    echo "[init] Loading /lib/modules/uio.ko"
-    insmod /lib/modules/uio.ko || echo "[init] Warning: insmod uio.ko failed"
+if [ ! -d /sys/module/litenpu_npu ] && [ -f /lib/modules/litenpu_npu.ko ]; then
+    echo "[init] Loading /lib/modules/litenpu_npu.ko"
+    insmod /lib/modules/litenpu_npu.ko || echo "[init] Warning: insmod litenpu_npu.ko failed"
 fi
 
-if [ ! -d /sys/module/uio_pdrv_genirq ] && [ -f /lib/modules/uio_pdrv_genirq.ko ]; then
-    echo "[init] Loading /lib/modules/uio_pdrv_genirq.ko of_id=generic-uio"
-    insmod /lib/modules/uio_pdrv_genirq.ko of_id=generic-uio || \
-        echo "[init] Warning: insmod uio_pdrv_genirq.ko failed"
+if [ -e /dev/npu ] || [ -d /sys/class/npu/npu ]; then
+    DEFAULT_URI="npu://"
+    echo "[init] Discovered NPU device: /dev/npu"
+    ls -l /dev/npu 2>/dev/null || true
+    for attr in num_cores feature_mask mem_total_bytes onchip_bytes; do
+        if [ -r "/sys/class/npu/npu/${attr}" ]; then
+            val="$(cat "/sys/class/npu/npu/${attr}" 2>/dev/null || echo unknown)"
+            echo "  /sys/class/npu/npu/${attr} = ${val}"
+        fi
+    done
+else
+    DEFAULT_URI="uio://"
+    if [ ! -d /sys/module/uio ] && [ -f /lib/modules/uio.ko ]; then
+        echo "[init] Loading /lib/modules/uio.ko"
+        insmod /lib/modules/uio.ko || echo "[init] Warning: insmod uio.ko failed"
+    fi
+
+    if [ ! -d /sys/module/uio_pdrv_genirq ] && [ -f /lib/modules/uio_pdrv_genirq.ko ]; then
+        echo "[init] Loading /lib/modules/uio_pdrv_genirq.ko of_id=generic-uio"
+        insmod /lib/modules/uio_pdrv_genirq.ko of_id=generic-uio || \
+            echo "[init] Warning: insmod uio_pdrv_genirq.ko failed"
+    fi
+
+    if [ ! -e /sys/class/uio/uio0 ] && [ -d /sys/bus/platform/drivers/uio_pdrv_genirq ]; then
+        for pdev in /sys/bus/platform/devices/*.litenpu*; do
+            [ -e "${pdev}" ] || continue
+            [ -e "${pdev}/driver" ] && continue
+            pdev_name="${pdev##*/}"
+            echo uio_pdrv_genirq > "${pdev}/driver_override" 2>/dev/null || true
+            echo "${pdev_name}" > /sys/bus/platform/drivers/uio_pdrv_genirq/bind 2>/dev/null || true
+        done
+    fi
+
+    echo "[init] Discovered UIO devices:"
+    found_uio=0
+    for uio_dir in /sys/class/uio/uio*; do
+        [ -e "${uio_dir}" ] || continue
+        found_uio=1
+        uio_dev="${uio_dir##*/}"
+        uio_name="$(cat "${uio_dir}/name" 2>/dev/null || echo unknown)"
+        echo "  /dev/${uio_dev} -> ${uio_name}"
+    done
+    if [ "${found_uio}" -eq 0 ]; then
+        echo "  (no /sys/class/uio/uio* entries found)"
+    fi
+    ls -l /dev/uio* 2>/dev/null || echo "  (no /dev/uio* device nodes found)"
 fi
 
-if [ ! -e /sys/class/uio/uio0 ] && [ -d /sys/bus/platform/drivers/uio_pdrv_genirq ]; then
-    for pdev in /sys/bus/platform/devices/*.litenpu*; do
-        [ -e "${pdev}" ] || continue
-        [ -e "${pdev}/driver" ] && continue
-        pdev_name="${pdev##*/}"
-        echo uio_pdrv_genirq > "${pdev}/driver_override" 2>/dev/null || true
-        echo "${pdev_name}" > /sys/bus/platform/drivers/uio_pdrv_genirq/bind 2>/dev/null || true
+POST_PERF_MODE="short"
+if [ -r /proc/cmdline ]; then
+    for tok in $(cat /proc/cmdline 2>/dev/null); do
+        case "${tok}" in
+            litenpu.perf=off|litenpu.perf=short|litenpu.perf=full)
+                POST_PERF_MODE="${tok#litenpu.perf=}"
+                ;;
+        esac
     done
 fi
 
-echo "[init] Discovered UIO devices:"
-found_uio=0
-for uio_dir in /sys/class/uio/uio*; do
-    [ -e "${uio_dir}" ] || continue
-    found_uio=1
-    uio_dev="${uio_dir##*/}"
-    uio_name="$(cat "${uio_dir}/name" 2>/dev/null || echo unknown)"
-    echo "  /dev/${uio_dev} -> ${uio_name}"
-done
-if [ "${found_uio}" -eq 0 ]; then
-    echo "  (no /sys/class/uio/uio* entries found)"
-fi
-ls -l /dev/uio* 2>/dev/null || echo "  (no /dev/uio* device nodes found)"
-
 echo "------------------------------------------------------------------------"
-echo "[init] Running BIOS-style Hardware POST (/usr/bin/demo_post --uri uio://)"
+echo "[init] Running BIOS-style Hardware POST (/usr/bin/demo_post --uri ${DEFAULT_URI} --perf ${POST_PERF_MODE})"
 echo "------------------------------------------------------------------------"
 if grep -q "litenpu.skip_post=1" /proc/cmdline 2>/dev/null; then
     echo "[init] Skipping boot-time demo_post (litenpu.skip_post=1)"
 elif [ -x /usr/bin/demo_post ]; then
-    /usr/bin/demo_post --uri uio://
+    /usr/bin/demo_post --uri "${DEFAULT_URI}" --perf "${POST_PERF_MODE}"
     post_rc=$?
     echo "[init] demo_post finished with exit code ${post_rc}"
 else
@@ -85,9 +114,9 @@ if [ -f /usr/share/litenpu/model_info.json ]; then
 fi
 echo ""
 echo "Interactive Commands:"
-echo "  demo_riscv_linux --uri uio://"
-echo "  litenpu_diag --uri uio://"
-echo "  demo_post --uri uio://"
+echo "  demo_riscv_linux --uri ${DEFAULT_URI}"
+echo "  litenpu_diag --uri ${DEFAULT_URI}"
+echo "  demo_post --uri ${DEFAULT_URI}"
 echo "========================================================================"
 
 if command -v setsid >/dev/null 2>&1 && command -v cttyhack >/dev/null 2>&1; then

@@ -13,9 +13,7 @@
 #ifndef LITENPU_DRV_HW_REGS_H
 #define LITENPU_DRV_HW_REGS_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -584,7 +582,11 @@ typedef struct {
     uint32_t arena_offset;
     uint32_t byte_size;
     uint32_t row_stride_bytes;
+#ifdef __KERNEL__
+    uint32_t scale_bits;
+#else
     float    scale;
+#endif
     uint32_t shape[4];
     char     name[24];
     uint8_t  reserved[4];

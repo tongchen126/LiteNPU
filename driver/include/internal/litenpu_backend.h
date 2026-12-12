@@ -12,9 +12,7 @@
 #ifndef LITENPU_DRV_BACKEND_H
 #define LITENPU_DRV_BACKEND_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_hw_regs.h"
 
@@ -215,6 +213,38 @@ typedef struct litenpu_backend_ops {
     /* Monotonic microsecond clock used for timeouts, polling backoff, and telemetry. */
     uint64_t (*now_us)(void *bctx);
 } litenpu_backend_ops_t;
+
+/* Optional Kernel-Managed Delegation Table (`backend_npu_dev.c`) ------------------------------- */
+
+typedef struct litenpu_kernel_backend_ops {
+    int  (*query_device_info)(void *bctx, void *info_out);
+    int  (*query_device_stats)(void *bctx, void *stats_out);
+    int  (*graph_create)(void *bctx, const void *cmd_graph, uint32_t *handle_out);
+    void (*graph_destroy)(void *bctx, uint32_t handle);
+    int  (*submit_graph_ext)(
+        void       *bctx,
+        uint32_t    graph_handle,
+        const void *bindings,
+        const void *submit_opts,
+        void       *fence_out);
+    int  (*submit_batch_ext)(
+        void              *bctx,
+        const uint32_t    *graph_handles,
+        const void *const *bindings_arr,
+        uint32_t           num_items,
+        uint32_t           flags,
+        void              *group_fence_out);
+    int  (*poll_fence_ext)(void *bctx, const void *fence);
+    int  (*wait_fence_ext)(
+        void       *bctx,
+        const void *fence,
+        uint32_t    timeout_ms,
+        uint64_t   *hw_cycles_out,
+        uint64_t   *stall_cycles_out);
+} litenpu_kernel_backend_ops_t;
+
+const litenpu_kernel_backend_ops_t *litenpu_get_kernel_backend_ops(
+    const litenpu_backend_ops_t *ops);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,440 @@
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Public user-space runtime C11 header for `liblitenpu.so` (`/dev/npu`).
+ * Exposes opaque device/BO/model/session/delegate handles and high-level inference
+ * APIs only (zero hardware register, descriptor, scheduling, or physical address exposure).
+ */
+
+#ifndef LITENPU_H
+#define LITENPU_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Symbol Visibility & ABI Constants ------------------------------------------------------------ */
+
+#ifndef LITENPU_API
+#if defined(__GNUC__) || defined(__clang__)
+#define LITENPU_API __attribute__((visibility("default")))
+#else
+#define LITENPU_API
+#endif
+#endif
+
+#define LITENPU_DRV_VERSION           0x00040000u
+#define LITENPU_MAX_CORES             8u
+#define LITENPU_TENSOR_MAX_DIMS       6u
+
+/* Capability Feature Bits & Presets ------------------------------------------------------------ */
+
+#define LITENPU_FEAT_CORE_BASE        0x00u
+#define LITENPU_FEAT_POINTWISE        (1u << 0)
+#define LITENPU_FEAT_SPATIAL2D        (1u << 1)
+#define LITENPU_FEAT_TRANSFORMER      (1u << 2)
+#define LITENPU_FEAT_LOWBIT           (1u << 3)
+
+#define LITENPU_FEAT_CNN              (LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D)
+#define LITENPU_FEAT_SEQ_TF           (LITENPU_FEAT_POINTWISE | LITENPU_FEAT_TRANSFORMER)
+#define LITENPU_FEAT_VIT              (LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D | LITENPU_FEAT_TRANSFORMER)
+#define LITENPU_FEAT_FULL             (LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D | LITENPU_FEAT_TRANSFORMER | LITENPU_FEAT_LOWBIT)
+
+/* Status & Error Codes ------------------------------------------------------------------------- */
+
+#define LITENPU_OK                    0
+#define LITENPU_ERR_NULL_PTR          (-1)
+#define LITENPU_ERR_ALIGNMENT         (-2)
+#define LITENPU_ERR_BAD_MAGIC         (-3)
+#define LITENPU_ERR_BAD_ABI           (-4)
+#define LITENPU_ERR_PKG_TRUNCATED     (-5)
+#define LITENPU_ERR_CRC_MISMATCH      (-6)
+#define LITENPU_ERR_ARENA_TOO_SMALL   (-7)
+#define LITENPU_ERR_HW_CAPS_MISMATCH  (-8)
+#define LITENPU_ERR_UNSUPPORTED_OP    (-9)
+#define LITENPU_ERR_UNSUPPORTED_DTYPE (-10)
+#define LITENPU_ERR_HAL_DMA           (-11)
+#define LITENPU_ERR_HAL_CFG           (-12)
+#define LITENPU_ERR_HAL_TIMEOUT       (-13)
+#define LITENPU_ERR_BOUNDS            (-14)
+#define LITENPU_ERR_IO                (-15)
+#define LITENPU_ERR_JOB_TABLE_FULL    (-16)
+#define LITENPU_ERR_JOB_NOT_FOUND     (-17)
+#define LITENPU_ERR_JOB_BUSY          (-18)
+#define LITENPU_ERR_INVALID_ARG       (-19)
+#define LITENPU_ERR_NO_MEM            (-20)
+#define LITENPU_ERR_POOL_EXHAUSTED    (-21)
+#define LITENPU_ERR_NOT_FOUND         (-22)
+#define LITENPU_ERR_BUSY              (-23)
+#define LITENPU_ERR_BACKEND           (-24)
+#define LITENPU_ERR_CORE_RESET        (-25)
+
+#define LITENPU_POLL_DONE             1
+#define LITENPU_POLL_PENDING          0
+
+#define LITENPU_CORE_ANY              0xFFFFFFFFu
+
+/* Cache / Transfer Sync Directions & Batch Submission Flags ------------------------------------ */
+
+#define LITENPU_SYNC_TO_DEV               (1u << 0)
+#define LITENPU_SYNC_FROM_DEV             (1u << 1)
+
+#define LITENPU_BATCH_FLAG_DMA_COHERENT_IO (1u << 0)
+#define LITENPU_BATCH_FLAG_SPREAD          (1u << 1)
+#define LITENPU_BATCH_FLAG_GROUP_WAIT      (1u << 2)
+
+/* Public Enumerations -------------------------------------------------------------------------- */
+
+typedef enum {
+    LITENPU_DTYPE_INT8  = 0x01,
+    LITENPU_DTYPE_UINT8 = 0x02,
+    LITENPU_DTYPE_INT16 = 0x03,
+    LITENPU_DTYPE_INT32 = 0x04,
+    LITENPU_DTYPE_INT4  = 0x05,
+    LITENPU_DTYPE_UINT4 = 0x06,
+    LITENPU_DTYPE_FP16  = 0x07,
+    LITENPU_DTYPE_BF16  = 0x08,
+    LITENPU_DTYPE_FP32  = 0x09
+} litenpu_dtype_t;
+
+typedef enum {
+    LITENPU_IO_DIR_INPUT       = 0,
+    LITENPU_IO_DIR_OUTPUT      = 1,
+    LITENPU_IO_DIR_STATE_INOUT = 2
+} litenpu_io_dir_t;
+
+typedef enum {
+    LITENPU_BO_RAW     = 0,
+    LITENPU_BO_WEIGHTS = 1,
+    LITENPU_BO_SCRATCH = 2,
+    LITENPU_BO_INPUT   = 3,
+    LITENPU_BO_OUTPUT  = 4
+} litenpu_bo_usage_t;
+
+typedef enum {
+    LITENPU_FALLBACK_AUTO_CPU  = 0,
+    LITENPU_FALLBACK_DISABLED  = 1,
+    LITENPU_FALLBACK_FORCE_CPU = 2
+} litenpu_fallback_policy_t;
+
+/* Opaque Public Handles ------------------------------------------------------------------------ */
+
+typedef struct litenpu_device   litenpu_device_t;
+typedef struct litenpu_bo       litenpu_bo_t;
+typedef struct litenpu_model    litenpu_model_t;
+typedef struct litenpu_session  litenpu_session_t;
+typedef struct litenpu_delegate litenpu_delegate_t;
+
+/* Device Configuration, Read-Only Capabilities & Telemetry ------------------------------------- */
+
+typedef struct {
+    void    *_reserved_ptr0;
+    size_t   _reserved_sz0;
+    void    *_reserved_ptr1;
+    uint32_t _reserved_u32_0;
+    void    *_reserved_ptr2;
+    uint32_t _reserved_u32_1;
+    void    *_reserved_ptrs[LITENPU_MAX_CORES];
+    uint64_t _reserved_u64s[LITENPU_MAX_CORES];
+    uint8_t  _reserved_u8;
+} litenpu_device_pool_reserved_t;
+
+typedef struct {
+    void  *_reserved_ctx;
+    void (*_reserved_fn0)(void);
+    void (*_reserved_fn1)(void);
+    void (*_reserved_fn2)(void);
+    void (*_reserved_fn3)(void);
+    void (*_reserved_fn4)(void);
+    void (*_reserved_fn5)(void);
+} litenpu_device_hooks_reserved_t;
+
+typedef struct {
+    uint8_t                         _reserved_ring_order;
+    bool                            enable_irqs;
+    bool                            _reserved_override_tmo;
+    uint32_t                        _reserved_tmo_cycles;
+    uint32_t                        default_timeout_ms;
+    uint32_t                        watchdog_stall_ms;
+    uint32_t                        _reserved_max_dma_cores;
+    const void                     *backend_cfg;
+    litenpu_device_pool_reserved_t  _reserved_pools;
+    litenpu_device_hooks_reserved_t _reserved_hooks;
+} litenpu_device_cfg_t;
+
+typedef struct {
+    uint32_t abi_version;
+    uint32_t drv_version;
+    uint32_t num_cores;
+    uint32_t tile_m;
+    uint32_t tile_n;
+    uint32_t tile_k;
+    uint32_t simd_k;
+    uint32_t lanes_n;
+    uint32_t dma_bytes;
+    uint32_t feature_mask;
+    uint32_t feature_mask_any;
+    uint32_t dtype_mask;
+    uint8_t  mem_is_device_local;
+    uint8_t  address_bits;
+    uint8_t  reserved[6];
+    uint64_t mem_total_bytes;
+    uint64_t mem_free_bytes;
+    uint64_t onchip_total_bytes;
+    char     name[32];
+} litenpu_device_info_t;
+
+typedef struct {
+    uint32_t num_cores;
+    uint32_t watchdog_resets;
+    uint64_t submitted_jobs;
+    uint64_t completed_jobs;
+    uint64_t failed_jobs;
+    uint32_t active_jobs;
+    uint32_t peak_qdepth;
+    uint64_t total_hw_cycles;
+    uint64_t total_stall_cycles;
+    uint64_t per_core_completed[LITENPU_MAX_CORES];
+} litenpu_device_stats_t;
+
+/* Model & Session Configuration, Tensor Binding & Execution Stats ------------------------------ */
+
+typedef struct {
+    litenpu_fallback_policy_t fallback_policy;
+    uint32_t                  _reserved_core;
+    uint32_t                  timeout_ms;
+    bool                      enable_hw_baking;
+    bool                      copy_pkg_blob;
+} litenpu_model_cfg_t;
+
+typedef struct {
+    uint8_t  direction;
+    uint8_t  dtype;
+    int8_t   zp;
+    uint8_t  ndim;
+    uint32_t arena_offset;
+    uint32_t byte_size;
+    uint32_t row_stride_bytes;
+    float    scale;
+    uint32_t shape[4];
+    char     name[25];
+} litenpu_io_info_t;
+
+typedef struct {
+    uint32_t num_layers;
+    uint32_t required_features;
+    uint64_t total_arena_bytes;
+    uint64_t onchip_arena_bytes;
+    uint32_t num_inputs;
+    uint32_t num_outputs;
+} litenpu_model_info_t;
+
+typedef struct {
+    bool                      override_runner_cfg;
+    litenpu_fallback_policy_t fallback_policy;
+    uint32_t                  _reserved_core;
+    uint32_t                  timeout_ms;
+    bool                      enable_hw_baking;
+    bool                      thread_safe;
+    bool                      enable_shape_cache;
+    void                     *_reserved_arena_buf;
+    size_t                    _reserved_arena_bytes;
+    void                     *_reserved_buf1;
+    uint32_t                  _reserved_u32;
+    void                     *_reserved_staging_buf;
+    size_t                    _reserved_staging_bytes;
+} litenpu_session_cfg_t;
+
+typedef struct {
+    void         *data;
+    uint64_t      _reserved_hw0;
+    litenpu_bo_t *bo;
+    uint64_t      bo_offset;
+    uint8_t       dtype;
+    uint32_t      ndim;
+    int64_t       shape[6];
+    int64_t       byte_strides[6];
+    float         scale;
+    int32_t       zero_point;
+} litenpu_tensor_view_t;
+
+static inline void litenpu_tensor_view_init(litenpu_tensor_view_t *view)
+{
+    uint32_t i;
+    if (view == NULL) {
+        return;
+    }
+    view->data          = NULL;
+    view->_reserved_hw0 = ~(uint64_t)0ULL;
+    view->bo            = NULL;
+    view->bo_offset     = 0ULL;
+    view->dtype         = (uint8_t)LITENPU_DTYPE_INT8;
+    view->ndim          = 0u;
+    view->scale         = 0.0f;
+    view->zero_point    = 0;
+    for (i = 0u; i < LITENPU_TENSOR_MAX_DIMS; ++i) {
+        view->shape[i]        = 0;
+        view->byte_strides[i] = 0;
+    }
+}
+
+typedef struct {
+    uint64_t handle_id;
+    uint64_t reserved[3];
+} litenpu_async_handle_t;
+
+typedef struct {
+    const litenpu_tensor_view_t *inputs;
+    uint32_t                     num_in;
+    litenpu_tensor_view_t       *outputs;
+    uint32_t                     num_out;
+} litenpu_batch_item_t;
+
+typedef struct {
+    uint64_t elapsed_us;
+    uint64_t hw_cycles;
+    uint64_t stall_cycles;
+    uint64_t logical_ops;
+    uint64_t padded_ops;
+    uint32_t total_layers;
+    uint32_t hw_layers;
+    uint32_t cpu_fallback_layers;
+    uint32_t gops_x100;
+} litenpu_run_stats_t;
+
+/* Runtime & Device Public APIs ----------------------------------------------------------------- */
+
+LITENPU_API const char *litenpu_strerror(int err_code);
+LITENPU_API int         litenpu_linux_init(void);
+
+LITENPU_API void        litenpu_device_cfg_init_default(litenpu_device_cfg_t *cfg);
+LITENPU_API int         litenpu_open(
+    const char                 *uri,
+    const litenpu_device_cfg_t *cfg,
+    litenpu_device_t          **dev_out);
+LITENPU_API int         litenpu_open_uri(
+    const char                 *uri,
+    const litenpu_device_cfg_t *cfg,
+    litenpu_device_t          **dev_out);
+LITENPU_API void        litenpu_close(litenpu_device_t *dev);
+LITENPU_API int         litenpu_get_device_info(litenpu_device_t *dev, litenpu_device_info_t *info_out);
+LITENPU_API int         litenpu_get_device_stats(litenpu_device_t *dev, litenpu_device_stats_t *stats_out);
+LITENPU_API uint32_t    litenpu_get_num_cores(const litenpu_device_t *dev);
+
+/* Opaque Buffer Object Public APIs ------------------------------------------------------------- */
+
+LITENPU_API int      litenpu_bo_alloc(
+    litenpu_device_t   *dev,
+    litenpu_bo_usage_t  usage,
+    uint64_t            size_bytes,
+    litenpu_bo_t      **bo_out);
+LITENPU_API int      litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo);
+LITENPU_API void    *litenpu_bo_host_ptr(const litenpu_bo_t *bo);
+LITENPU_API uint64_t litenpu_bo_size(const litenpu_bo_t *bo);
+LITENPU_API int      litenpu_bo_sync(litenpu_device_t *dev, litenpu_bo_t *bo, uint32_t dir);
+LITENPU_API int      litenpu_bo_sync_range(
+    litenpu_device_t *dev,
+    litenpu_bo_t     *bo,
+    uint64_t          offset_bytes,
+    uint64_t          size_bytes,
+    uint32_t          dir);
+
+/* Immutable Model Public APIs ------------------------------------------------------------------ */
+
+LITENPU_API void     litenpu_model_cfg_init_default(litenpu_model_cfg_t *cfg);
+LITENPU_API int      litenpu_model_load_buffer(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_model_t          **model_out);
+LITENPU_API int      litenpu_model_load_file(
+    litenpu_device_t          *dev,
+    const char                *path,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_model_t          **model_out);
+LITENPU_API void     litenpu_model_destroy(litenpu_model_t *model);
+LITENPU_API uint32_t litenpu_model_num_inputs(const litenpu_model_t *model);
+LITENPU_API uint32_t litenpu_model_num_outputs(const litenpu_model_t *model);
+LITENPU_API int      litenpu_model_get_input_info(
+    const litenpu_model_t *model,
+    uint32_t               idx,
+    litenpu_io_info_t     *info_out);
+LITENPU_API int      litenpu_model_get_output_info(
+    const litenpu_model_t *model,
+    uint32_t               idx,
+    litenpu_io_info_t     *info_out);
+LITENPU_API int      litenpu_model_get_info(
+    const litenpu_model_t *model,
+    litenpu_model_info_t  *info_out);
+
+/* Session Synchronous, Async & Batch Execution Public APIs ------------------------------------- */
+
+LITENPU_API void        litenpu_session_cfg_init_default(litenpu_session_cfg_t *cfg);
+LITENPU_API int         litenpu_session_create(
+    const litenpu_model_t       *model,
+    const litenpu_session_cfg_t *cfg,
+    litenpu_session_t          **sess_out);
+LITENPU_API void        litenpu_session_destroy(litenpu_session_t *sess);
+LITENPU_API const char *litenpu_session_last_error(const litenpu_session_t *sess);
+LITENPU_API int         litenpu_session_run(
+    litenpu_session_t           *sess,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_run_stats_t         *stats_out);
+LITENPU_API int         litenpu_session_run_async(
+    litenpu_session_t           *sess,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_async_handle_t      *handle_out);
+LITENPU_API int         litenpu_session_poll(
+    litenpu_session_t     *sess,
+    litenpu_async_handle_t handle);
+LITENPU_API int         litenpu_session_wait(
+    litenpu_session_t     *sess,
+    litenpu_async_handle_t handle,
+    uint32_t               timeout_ms,
+    litenpu_run_stats_t   *stats_out);
+LITENPU_API int         litenpu_session_run_batch(
+    litenpu_session_t          *sess,
+    const litenpu_batch_item_t *items,
+    uint32_t                    num_items,
+    uint32_t                    flags,
+    litenpu_run_stats_t        *stats_out);
+
+/* High-Level Framework Delegate Public APIs ---------------------------------------------------- */
+
+LITENPU_API int         litenpu_delegate_init(
+    const char                *device_uri,
+    const void                *blob,
+    size_t                     blob_bytes,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_delegate_t       **out);
+LITENPU_API int         litenpu_delegate_execute(
+    litenpu_delegate_t          *dlg,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_run_stats_t         *stats_out);
+LITENPU_API void        litenpu_delegate_destroy(litenpu_delegate_t *dlg);
+LITENPU_API const char *litenpu_delegate_last_error(const litenpu_delegate_t *dlg);
+LITENPU_API uint32_t    litenpu_delegate_num_inputs(const litenpu_delegate_t *dlg);
+LITENPU_API uint32_t    litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LITENPU_H */

@@ -23,6 +23,7 @@ from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
     get_driver_include_dir,
+    get_driver_internal_include_dir,
 )
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -587,10 +588,16 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 
     def test_freestanding_headers_and_zero_malloc_rv32_audit(self) -> None:
         inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
         com_dir = Path(get_driver_common_dir())
         bak_dir = Path(get_driver_backends_dir())
 
-        scan_files = sorted(inc_dir.glob("*.h")) + sorted(com_dir.glob("*.h")) + sorted(com_dir.glob("*.c"))
+        scan_files = (
+            sorted(inc_dir.glob("*.h"))
+            + sorted(int_dir.glob("*.h"))
+            + sorted(com_dir.glob("*.h"))
+            + sorted(com_dir.glob("*.c"))
+        )
         self.assertGreaterEqual(len(scan_files), 10)
 
         sys_inc_re = re.compile(r"^\s*#\s*include\s*<([^>]+)>", re.MULTILINE)
@@ -599,6 +606,13 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         for path in scan_files:
             raw = path.read_text(encoding="utf-8")
             stripped = _strip_c_comments_and_strings(raw)
+            if path.name == "litenpu_types.h":
+                stripped = re.sub(
+                    r"#\s*ifdef\s+__KERNEL__.*?#\s*else\b",
+                    "#else",
+                    stripped,
+                    flags=re.DOTALL,
+                )
 
             for hdr in sys_inc_re.findall(stripped):
                 self.assertIn(
@@ -643,6 +657,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
                 "-Wextra",
                 "-Werror",
                 f"-I{inc_dir}",
+                f"-I{int_dir}",
                 f"-I{com_dir}",
                 "-c",
                 str(src),
@@ -685,6 +700,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         self.assertIsNotNone(host_gcc, "Host gcc must be installed")
 
         inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
         com_dir = Path(get_driver_common_dir())
         bak_dir = Path(get_driver_backends_dir())
         suite_dir = _REPO_ROOT / "demo" / "app_common"
@@ -717,6 +733,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
                 "-Werror",
                 "-pthread",
                 f"-I{inc_dir}",
+                f"-I{int_dir}",
                 f"-I{com_dir}",
                 f"-I{bak_dir}",
                 f"-I{suite_dir}",
@@ -877,6 +894,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         self.assertIsNotNone(host_gcc, "Host gcc must be installed")
 
         inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
         com_dir = Path(get_driver_common_dir())
         bak_dir = Path(get_driver_backends_dir())
 
@@ -911,6 +929,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
                 "-fsanitize=address,undefined",
                 "-pthread",
                 f"-I{inc_dir}",
+                f"-I{int_dir}",
                 f"-I{com_dir}",
                 f"-I{bak_dir}",
                 "-c",
@@ -963,6 +982,413 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
             f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
         )
         self.assertIn("PASS bounds_negative_all", run.stdout)
+
+    def test_stage1a_device_info_stats_watchdog_bw_cap_and_baremetal_profile(self) -> None:
+        host_gcc = shutil.which("gcc")
+        self.assertIsNotNone(host_gcc, "Host gcc must be installed")
+
+        inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
+        com_dir = Path(get_driver_common_dir())
+        bak_dir = Path(get_driver_backends_dir())
+
+        s1a_dir = _WORK_ROOT / "stage1a_harness"
+        s1a_dir.mkdir(parents=True, exist_ok=True)
+        harness_c = s1a_dir / "stage1a_main.c"
+        harness_bin = s1a_dir / "stage1a_main"
+
+        harness_src = r"""
+#include <stdio.h>
+#include <string.h>
+
+#include "litenpu_types.h"
+#include "litenpu_driver.h"
+#include "litenpu_cmd_builder.h"
+#include "litenpu_scheduler.h"
+#include "litenpu_internal.h"
+
+/* Ensure sizeof(litenpu_sched_job_slot_t) == 48 and sizeof(litenpu_pkg_io_binding_t) == 64 */
+LITENPU_STATIC_ASSERT(sizeof(litenpu_sched_job_slot_t) == 48u, job_slot_48);
+LITENPU_STATIC_ASSERT(sizeof(litenpu_pkg_io_binding_t) == 64u, io_binding_64);
+
+/* Custom wrapper backend over mock to test async in-flight jobs, bw cap & progress watchdog. */
+typedef struct {
+    void     *inner_bctx;
+    uint64_t  fake_now_us;
+    uint32_t  hold_mask;          /* Bit c = 1: core c holds rptr/completed_seq (simulates in-flight) */
+    uint32_t  hold_rptr[LITENPU_MAX_CORES];
+    uint32_t  hold_seq[LITENPU_MAX_CORES];
+    uint32_t  prog_perf_mask;     /* Bit c = 1: core c advances PERF_CYCLES on read (progressing) */
+    uint32_t  fake_perf[LITENPU_MAX_CORES];
+} wrap_ctx_t;
+
+static const litenpu_backend_ops_t *g_inner_ops = NULL;
+
+static uint32_t wrap_get_num_cores(void *bctx)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    return g_inner_ops->get_num_cores(w->inner_bctx);
+}
+
+static int wrap_get_core_topology(void *bctx, uint32_t core_id, litenpu_core_caps_t *out)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    return g_inner_ops->get_core_topology(w->inner_bctx, core_id, out);
+}
+
+static uint32_t wrap_reg_read32(void *bctx, uint32_t core_id, uint32_t reg_offset)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    if ((w->hold_mask & (1u << core_id)) != 0u) {
+        if (reg_offset == LITENPU_REG_CMDQ_RPTR) {
+            return w->hold_rptr[core_id];
+        }
+        if (reg_offset == LITENPU_REG_CMDQ_COMPLETED_SEQ) {
+            return w->hold_seq[core_id];
+        }
+        if (reg_offset == LITENPU_REG_PERF_CYCLES) {
+            if ((w->prog_perf_mask & (1u << core_id)) != 0u) {
+                w->fake_perf[core_id] += 10u;
+            }
+            return w->fake_perf[core_id];
+        }
+        if (reg_offset == LITENPU_REG_STATUS) {
+            return LITENPU_STATUS_BUSY;
+        }
+        if (reg_offset == LITENPU_REG_CMDQ_STATUS) {
+            return LITENPU_CMDQ_STATUS_BUSY;
+        }
+    }
+    return g_inner_ops->reg_read32(w->inner_bctx, core_id, reg_offset);
+}
+
+static void wrap_reg_write32(void *bctx, uint32_t core_id, uint32_t reg_offset, uint32_t val)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    if ((w->hold_mask & (1u << core_id)) != 0u && reg_offset == LITENPU_REG_CMDQ_WPTR) {
+        /* Suppress mock synchronous stepping while core is held in-flight. */
+        return;
+    }
+    g_inner_ops->reg_write32(w->inner_bctx, core_id, reg_offset, val);
+}
+
+static int wrap_mem_alloc64(void *bctx, uint64_t size, uint64_t align, litenpu_dev_addr_t *dev_addr_out, void **host_ptr_out)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    return g_inner_ops->mem_alloc64(w->inner_bctx, size, align, dev_addr_out, host_ptr_out);
+}
+
+static void wrap_mem_free64(void *bctx, litenpu_dev_addr_t dev_addr, void *host_ptr, uint64_t size)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    g_inner_ops->mem_free64(w->inner_bctx, dev_addr, host_ptr, size);
+}
+
+static int wrap_mem_sync64(void *bctx, litenpu_dev_addr_t dev_addr, void *host_ptr, uint64_t size, uint32_t dir)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    return g_inner_ops->mem_sync64(w->inner_bctx, dev_addr, host_ptr, size, dir);
+}
+
+static uint64_t wrap_now_us(void *bctx)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    w->fake_now_us += 1000ULL; /* Advance 1ms per check so waits bound deterministically */
+    return w->fake_now_us;
+}
+
+static const litenpu_backend_ops_t g_wrap_ops = {
+    "wrap_mock",
+    NULL,
+    NULL,
+    wrap_get_num_cores,
+    wrap_get_core_topology,
+    wrap_reg_read32,
+    wrap_reg_write32,
+    wrap_mem_alloc64,
+    wrap_mem_free64,
+    wrap_mem_sync64,
+    NULL,
+    wrap_now_us
+};
+
+int main(void)
+{
+    litenpu_device_cfg_t cfg;
+    litenpu_device_t *dev = NULL;
+    litenpu_device_info_t info;
+    litenpu_device_stats_t dstats;
+    litenpu_sched_stats_t sstats;
+    litenpu_bo_t *bo = NULL;
+    litenpu_hw_tile_desc_t descs[4];
+    litenpu_cmd_graph_t graph;
+    litenpu_cmd_builder_t bld;
+    litenpu_core_caps_t caps0;
+    litenpu_submit_opts_t opts;
+    litenpu_fence_t f1, f2;
+    wrap_ctx_t wctx;
+    void *inner_bctx = NULL;
+    uint32_t i;
+    int rc;
+
+    /* Verify LITENPU_PROFILE_BAREMETAL defaults */
+    if (LITENPU_DEFAULT_MAX_DEVICES != 1u || LITENPU_DEFAULT_BO_SLOTS != 64u ||
+        LITENPU_DEFAULT_JOB_SLOTS != 32u || LITENPU_DEFERRED_QUEUE_CAP != 4u ||
+        LITENPU_DEFERRED_DESC_CAP != 0u) {
+        fprintf(stderr, "FAIL: baremetal profile constants mismatch\n");
+        return 1;
+    }
+
+    g_inner_ops = litenpu_backend_mock_ops();
+    rc = g_inner_ops->open("mock://?cores=2&features=0x1f&onchip_kb=64", NULL, &inner_bctx);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: mock open rc=%d\n", rc);
+        return 2;
+    }
+    memset(&wctx, 0, sizeof(wctx));
+    wctx.inner_bctx = inner_bctx;
+
+    litenpu_device_cfg_init_default(&cfg);
+    if (cfg.watchdog_stall_ms != 0u || cfg.max_inflight_dma_cores != 0u) {
+        fprintf(stderr, "FAIL: cfg defaults non-zero\n");
+        g_inner_ops->close(inner_bctx);
+        return 3;
+    }
+    cfg.watchdog_stall_ms      = 25u;
+    cfg.max_inflight_dma_cores = 1u;
+
+    rc = litenpu_open_with_backend(&g_wrap_ops, &wctx, false, &cfg, &dev);
+    if (rc != LITENPU_OK || dev == NULL) {
+        fprintf(stderr, "FAIL: open_with_backend rc=%d\n", rc);
+        g_inner_ops->close(inner_bctx);
+        return 4;
+    }
+
+    /* 1. Test litenpu_get_device_info & mem_free_bytes tracking */
+    rc = litenpu_get_device_info(dev, &info);
+    if (rc != LITENPU_OK || info.abi_version != LITENPU_ABI_VERSION || info.drv_version == 0u ||
+        info.num_cores != 2u || info.tile_m != 16u || info.onchip_total_bytes != 131072ULL ||
+        strcmp(info.name, "wrap_mock") != 0) {
+        fprintf(stderr, "FAIL: get_device_info mismatch rc=%d name=%s\n", rc, info.name);
+        litenpu_close(dev);
+        g_inner_ops->close(inner_bctx);
+        return 5;
+    }
+    {
+        uint64_t free_before = info.mem_free_bytes;
+        rc = litenpu_bo_alloc(dev, LITENPU_BO_ARENA, 4096u, &bo);
+        if (rc != LITENPU_OK) {
+            fprintf(stderr, "FAIL: bo_alloc rc=%d\n", rc);
+            litenpu_close(dev);
+            g_inner_ops->close(inner_bctx);
+            return 6;
+        }
+        (void)litenpu_get_device_info(dev, &info);
+        if (info.mem_free_bytes + 4096ULL != free_before) {
+            fprintf(stderr, "FAIL: mem_free_bytes did not decrease\n");
+            litenpu_bo_free(dev, bo);
+            litenpu_close(dev);
+            g_inner_ops->close(inner_bctx);
+            return 7;
+        }
+        litenpu_bo_free(dev, bo);
+        (void)litenpu_get_device_info(dev, &info);
+        if (info.mem_free_bytes != free_before) {
+            fprintf(stderr, "FAIL: mem_free_bytes did not restore\n");
+            litenpu_close(dev);
+            g_inner_ops->close(inner_bctx);
+            return 8;
+        }
+    }
+
+    /* Build a minimal valid NOP_FENCE graph */
+    (void)litenpu_get_core_caps(dev, 0u, &caps0);
+    (void)litenpu_cmd_graph_init(&graph, descs, 4u, NULL, 0u);
+    (void)litenpu_cmd_builder_init_graph(&bld, &caps0, &graph);
+    (void)litenpu_emit_nop_fence(&bld, true);
+    (void)litenpu_cmd_graph_finalize(&graph, true);
+
+    /* 2. Test O(1) free-list + retired FIFO recycling (>32 jobs on 32-slot pool) */
+    litenpu_submit_opts_init_default(&opts);
+    for (i = 0u; i < 80u; ++i) {
+        rc = litenpu_submit_graph(dev, &graph, NULL, &opts, &f1);
+        if (rc != LITENPU_OK) {
+            fprintf(stderr, "FAIL: submit %u rc=%d\n", i, rc);
+            litenpu_close(dev);
+            g_inner_ops->close(inner_bctx);
+            return 9;
+        }
+        rc = litenpu_wait(dev, f1, 50u);
+        if (rc != LITENPU_OK) {
+            fprintf(stderr, "FAIL: wait %u rc=%d\n", i, rc);
+            litenpu_close(dev);
+            g_inner_ops->close(inner_bctx);
+            return 10;
+        }
+    }
+
+    (void)litenpu_get_device_stats(dev, &dstats);
+    (void)litenpu_get_sched_stats(dev, &sstats);
+    if (dstats.completed_jobs != 80ULL || dstats.active_jobs != 0u ||
+        dstats.peak_qdepth == 0u || sstats.cores[0].peak_active_jobs == 0u) {
+        fprintf(stderr, "FAIL: stats mismatch comp=%llu active=%u pq=%u paj=%u\n",
+                (unsigned long long)dstats.completed_jobs, dstats.active_jobs,
+                dstats.peak_qdepth, sstats.cores[0].peak_active_jobs);
+        litenpu_close(dev);
+        g_inner_ops->close(inner_bctx);
+        return 11;
+    }
+
+    /* 3. Test max_inflight_dma_cores=1: hold both cores at current rptr/seq, submit 2 jobs -> both go to same core! */
+    for (i = 0u; i < 2u; ++i) {
+        wctx.hold_rptr[i] = g_inner_ops->reg_read32(inner_bctx, i, LITENPU_REG_CMDQ_RPTR);
+        wctx.hold_seq[i]  = g_inner_ops->reg_read32(inner_bctx, i, LITENPU_REG_CMDQ_COMPLETED_SEQ);
+    }
+    wctx.hold_mask      = 0x3u;
+    wctx.prog_perf_mask = 0x3u; /* Making progress so wait doesn't reset */
+    litenpu_submit_opts_init_default(&opts);
+    rc = litenpu_submit_graph(dev, &graph, NULL, &opts, &f1);
+    rc |= litenpu_submit_graph(dev, &graph, NULL, &opts, &f2);
+    if (rc != LITENPU_OK || f1.core_id != f2.core_id) {
+        fprintf(stderr, "FAIL: bw cap failed rc=%d c1=%u c2=%u\n", rc, f1.core_id, f2.core_id);
+        litenpu_close(dev);
+        g_inner_ops->close(inner_bctx);
+        return 12;
+    }
+
+    /* 4a. Progress-based watchdog: wait expires while PERF_CYCLES advances -> TIMEOUT, 0 resets! */
+    rc = litenpu_wait(dev, f1, 10u);
+    (void)litenpu_get_device_stats(dev, &dstats);
+    if (rc != LITENPU_ERR_HAL_TIMEOUT || dstats.watchdog_resets != 0u) {
+        fprintf(stderr, "FAIL: progress wait expected TIMEOUT & 0 resets, got rc=%d resets=%u\n",
+                rc, dstats.watchdog_resets);
+        litenpu_close(dev);
+        g_inner_ops->close(inner_bctx);
+        return 13;
+    }
+
+    /* 4b. Progress-based watchdog: stop progress, wait past watchdog_stall_ms (25ms) -> resets core! */
+    wctx.prog_perf_mask = 0u;
+    rc = litenpu_wait(dev, f1, 30u);
+    (void)litenpu_get_device_stats(dev, &dstats);
+    if (rc != LITENPU_ERR_HAL_TIMEOUT || dstats.watchdog_resets != 1u) {
+        fprintf(stderr, "FAIL: stalled wait expected TIMEOUT & 1 reset, got rc=%d resets=%u\n",
+                rc, dstats.watchdog_resets);
+        litenpu_close(dev);
+        g_inner_ops->close(inner_bctx);
+        return 14;
+    }
+
+    /* 5. Test litenpu_device_reset (clears all cores cleanly without incrementing watchdog_resets) */
+    wctx.hold_mask = 0u;
+    rc = litenpu_device_reset(dev);
+    (void)litenpu_get_device_stats(dev, &dstats);
+    if (rc != LITENPU_OK || dstats.watchdog_resets != 1u || dstats.active_jobs != 0u) {
+        fprintf(stderr, "FAIL: device_reset rc=%d resets=%u active=%u\n",
+                rc, dstats.watchdog_resets, dstats.active_jobs);
+        litenpu_close(dev);
+        g_inner_ops->close(inner_bctx);
+        return 15;
+    }
+
+    /* Post-reset job executes cleanly */
+    rc = litenpu_submit_graph(dev, &graph, NULL, &opts, &f1);
+    if (rc == LITENPU_OK) {
+        rc = litenpu_wait(dev, f1, 50u);
+    }
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: post device_reset run rc=%d\n", rc);
+        litenpu_close(dev);
+        g_inner_ops->close(inner_bctx);
+        return 16;
+    }
+
+    printf("PASS stage1a_all\n");
+    litenpu_close(dev);
+    g_inner_ops->close(inner_bctx);
+    return 0;
+}
+"""
+        harness_c.write_text(harness_src, encoding="utf-8")
+
+        sources = (
+            [harness_c]
+            + sorted(com_dir.glob("*.c"))
+            + [
+                bak_dir / "mock_tile_exec.c",
+                bak_dir / "backend_mock.c",
+            ]
+        )
+
+        def _compile_host(src: Path) -> tuple[Path, subprocess.CompletedProcess[str]]:
+            obj = s1a_dir / f"{src.stem}.o"
+            is_backend = src.parent == bak_dir
+            cmd = [
+                host_gcc,
+                "-std=gnu99" if is_backend else "-std=c99",
+                "-D_POSIX_C_SOURCE=200809L",
+                "-DLITENPU_PROFILE_BAREMETAL=1",
+                "-O1",
+                "-g",
+                "-fno-omit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                "-pthread",
+                f"-I{inc_dir}",
+                f"-I{int_dir}",
+                f"-I{com_dir}",
+                f"-I{bak_dir}",
+                "-c",
+                str(src),
+                "-o",
+                str(obj),
+            ]
+            return obj, subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+        host_objs: list[Path] = []
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            for src, (obj, proc) in zip(sources, pool.map(_compile_host, sources)):
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"Stage1A harness compile failed for {src.name}:\n{proc.stderr}",
+                )
+                host_objs.append(obj)
+
+        comp = subprocess.run(
+            [
+                host_gcc,
+                "-fsanitize=address,undefined",
+                "-pthread",
+                *[str(o) for o in host_objs],
+                "-o",
+                str(harness_bin),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(comp.returncode, 0, f"Stage1A harness link failed:\n{comp.stderr}")
+
+        run_env = dict(os.environ)
+        run_env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
+        run_env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
+        run = subprocess.run(
+            [str(harness_bin)],
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(
+            run.returncode,
+            0,
+            f"Stage1A harness failed (rc={run.returncode}):\nSTDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
+        )
+        self.assertIn("PASS stage1a_all", run.stdout)
 
 
 if __name__ == "__main__":

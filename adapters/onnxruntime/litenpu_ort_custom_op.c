@@ -24,12 +24,13 @@ struct litenpu_ort_kernel {
     litenpu_session_t *sess;
     uint32_t           num_inputs;
     uint32_t           num_outputs;
-    char               last_error[LITENPU_SESSION_ERR_CAP];
+    char               last_error[256];
 };
 
 static int open_ort_device(const char *device_uri, litenpu_device_t **dev_out)
 {
     static const char *const k_auto_uris[] = {
+        "npu://",
         "uio://",
         "pcie://",
         "baremetal://",
@@ -245,7 +246,7 @@ static void *ort_create_kernel(
 
     uri = ort_read_attr_bytes(api, info, "device_uri", &uri_len);
     blob = ort_read_attr_bytes(api, info, "litenpu_pkg_blob", &blob_len);
-    if (blob != NULL && blob_len >= sizeof(litenpu_pkg_header_t)) {
+    if (blob != NULL && blob_len > 0u) {
         rc = litenpu_ort_custom_op_create(
             uri,
             blob,
@@ -386,7 +387,6 @@ static int ort_fill_tensor_view(
     }
 
     view->data      = data_ptr;
-    view->phys_addr = LITENPU_DEV_ADDR_INVALID;
     view->dtype     = mapped;
     view->ndim      = (uint32_t)ndim;
     return LITENPU_OK;

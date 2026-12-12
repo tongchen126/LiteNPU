@@ -11,9 +11,7 @@
  * Zero `<stdio.h>` / `snprintf` / 64-bit software division calls.
  */
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_internal.h"
 
@@ -186,7 +184,11 @@ int litenpu_diag_core_snapshot(
     }
 
     bctx = dev->bctx;
-    rd   = dev->ops->reg_read32;
+    rd   = (dev->ops != NULL) ? dev->ops->reg_read32 : NULL;
+    if (rd == NULL) {
+        litenpu_dev_unlock(dev);
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
 
     litenpu_drv_memzero(snap_out, sizeof(*snap_out));
     snap_out->core_id            = core_id;

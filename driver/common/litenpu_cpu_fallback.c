@@ -10,9 +10,7 @@
  * Zero OS/POSIX/libc/<math.h>/<string.h> dependencies and zero `malloc`/`free`.
  */
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "litenpu_types.h"
 
 #include "litenpu_cmd_builder.h"
 
