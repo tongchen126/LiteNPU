@@ -1080,6 +1080,107 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         self.assertEqual(cloned_cfg.norm_max_row_bytes, 8192)
         self.assertEqual(cloned_cfg.resize_max_pixel_bytes, 2048)
 
+    def test_12_groupnorm_opset_scale_bias_validation_0ulp(self):
+        """Verify opset-aware GroupNorm/InstanceNorm scale/bias shape validation & 0-ULP vs ORT/emulator/C-SW."""
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            ort = None
+
+        cfg = HardwareConfig(features=HWFeature.VIT)
+        in_c, num_groups = 16, 4
+
+        def _build_gn_model(
+            opset: int,
+            scale_shape: tuple[int, ...],
+            bias_shape: tuple[int, ...],
+            op_type: str = "GroupNormalization",
+            rng_seed: int = 0,
+        ) -> tuple[onnx.ModelProto, str, np.ndarray]:
+            r = np.random.default_rng(rng_seed)
+            b = OnnxQDQGraphBuilder(f"{op_type.lower()}_{opset}", act_dtype=DType.INT8)
+            x = b.qdq("X", "in", 0.03, -2)
+            g_arr = r.uniform(0.5, 1.5, size=scale_shape).astype(np.float32)
+            b_arr = r.uniform(-0.2, 0.2, size=bias_shape).astype(np.float32)
+            attrs = {"epsilon": 1e-5}
+            if op_type == "GroupNormalization":
+                attrs["num_groups"] = num_groups
+            b.nodes.append(
+                helper.make_node(
+                    op_type,
+                    [x, b.const("scale", g_arr), b.const("bias", b_arr)],
+                    ["gn_r"],
+                    **attrs,
+                )
+            )
+            y = b.qdq("gn_r", "out", 0.035, 1)
+            b.nodes.append(helper.make_node("Identity", [y], ["Y"]))
+            q_out_name = next(
+                n.output[0]
+                for n in b.nodes
+                if n.op_type == "QuantizeLinear" and n.input[0] == "gn_r"
+            )
+            graph = helper.make_graph(
+                b.nodes,
+                f"{op_type.lower()}_{opset}_g",
+                [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, in_c, 4, 4])],
+                [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, in_c, 4, 4])],
+                b.inits,
+            )
+            model = helper.make_model(
+                graph,
+                opset_imports=[helper.make_opsetid("", opset)],
+                ir_version=(9 if opset < 21 else 10),
+            )
+            x_fp = r.uniform(-1.0, 1.0, size=(1, in_c, 4, 4)).astype(np.float32)
+            return model, q_out_name, x_fp
+
+        # 1. Valid opset 18 (G,), opset 21 (C,), and opset 23 (C,) pass IR + Emulator + C-SW + ORT (0-ULP).
+        for opset, param_shape in ((18, (num_groups,)), (21, (in_c,)), (23, (in_c,))):
+            with self.subTest(valid_opset=opset, shape=param_shape):
+                model, q_out_name, x_fp = _build_gn_model(opset, param_shape, param_shape, rng_seed=0)
+                if opset >= 21:
+                    onnx.checker.check_model(model)
+                _comp, _ir_q, emu_q, _q_in = _assert_ir_vs_emulator_0ulp(
+                    self, model, cfg, x_fp, label=f"gn_opset{opset}", c_sw=self.c_sw,
+                )
+                if ort is not None:
+                    m_q = onnx.ModelProto()
+                    m_q.CopyFrom(model)
+                    m_q.graph.output.append(helper.make_tensor_value_info(q_out_name, TensorProto.INT8, None))
+                    so = ort.SessionOptions()
+                    so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                    sess = ort.InferenceSession(
+                        m_q.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"]
+                    )
+                    _, ort_q = sess.run(["Y", q_out_name], {"X": x_fp})
+                    ort_q_nhwc = np.ascontiguousarray(ort_q[0].transpose(1, 2, 0)).reshape(-1)
+                    np.testing.assert_array_equal(
+                        emu_q, ort_q_nhwc,
+                        err_msg=f"GroupNormalization opset {opset} emulator != ORT (0-ULP)",
+                    )
+
+        # 2. Invalid shapes must fail loudly with ValueError.
+        invalid_cases = [
+            (18, "GroupNormalization", (in_c,),       (num_groups,)),
+            (18, "GroupNormalization", (num_groups,), (in_c,)),
+            (18, "GroupNormalization", (),            (num_groups,)),
+            (21, "GroupNormalization", (num_groups,), (in_c,)),
+            (21, "GroupNormalization", (in_c,),       (num_groups,)),
+            (21, "GroupNormalization", (3,),          (in_c,)),
+            (21, "GroupNormalization", (1, in_c),     (in_c,)),
+            (23, "GroupNormalization", (num_groups,), (in_c,)),
+            (23, "GroupNormalization", (in_c,),       (3,)),
+            (23, "GroupNormalization", (in_c,),       (1, in_c)),
+            (23, "InstanceNormalization", (num_groups,), (in_c,)),
+            (23, "InstanceNormalization", (in_c,),       (1, in_c)),
+        ]
+        for opset, op_type, sc_shp, b_shp in invalid_cases:
+            with self.subTest(invalid_opset=opset, op=op_type, sc=sc_shp, b=b_shp):
+                bad_model, _, _ = _build_gn_model(opset, sc_shp, b_shp, op_type=op_type)
+                with self.assertRaises(ValueError):
+                    compile_onnx_to_package(bad_model, hw_config=cfg)
+
 
 if __name__ == "__main__":
     unittest.main()

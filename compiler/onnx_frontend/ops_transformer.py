@@ -442,22 +442,28 @@ def handle_groupnorm_node(ctx: OnnxFrontendContext, node: onnx.NodeProto) -> Non
         if num_groups <= 0 or (in_c % num_groups) != 0:
             raise ValueError(f"GroupNormalization '{node.name}' invalid num_groups={num_groups} for C={in_c}.")
 
-    gamma_raw = ctx.eval_const_fp(node.input[1]).astype(np.float64).reshape(-1) if (len(node.input) > 1 and node.input[1]) else None
-    beta_raw  = ctx.eval_const_fp(node.input[2]).astype(np.float64).reshape(-1) if (len(node.input) > 2 and node.input[2]) else None
-
-    if gamma_raw is not None and gamma_raw.size == num_groups and num_groups != in_c:
-        gamma_c = np.repeat(gamma_raw, in_c // num_groups)
-    elif gamma_raw is not None:
-        gamma_c = np.broadcast_to(gamma_raw, (in_c,)).copy()
+    # ONNX GroupNormalization used 1-D (num_groups,) scale/bias in opset 18-20 and switched
+    # to per-channel 1-D (C,) in opset >= 21; InstanceNormalization always uses 1-D (C,).
+    if op == "GroupNormalization" and ctx.opset_version < 21:
+        exp_shape = (num_groups,)
+        expand_rep = in_c // num_groups
     else:
-        gamma_c = np.ones((in_c,), dtype=np.float64)
+        exp_shape = (in_c,)
+        expand_rep = 1
 
-    if beta_raw is not None and beta_raw.size == num_groups and num_groups != in_c:
-        beta_c = np.repeat(beta_raw, in_c // num_groups)
-    elif beta_raw is not None:
-        beta_c = np.broadcast_to(beta_raw, (in_c,)).copy()
-    else:
-        beta_c = np.zeros((in_c,), dtype=np.float64)
+    def _resolve_gn_param(inp_idx: int, param_label: str, default_fill: float) -> np.ndarray:
+        if len(node.input) <= inp_idx or not node.input[inp_idx]:
+            return np.full((in_c,), default_fill, dtype=np.float64)
+        arr = np.asarray(ctx.eval_const_fp(node.input[inp_idx]), dtype=np.float64)
+        if arr.ndim != 1 or arr.shape != exp_shape:
+            raise ValueError(
+                f"{op} '{node.name}' (opset {ctx.opset_version}) requires 1-D {param_label} "
+                f"with shape {exp_shape}, got shape {arr.shape}."
+            )
+        return np.repeat(arr, expand_rep) if expand_rep > 1 else arr.copy()
+
+    gamma_c = _resolve_gn_param(1, "scale", 1.0)
+    beta_c  = _resolve_gn_param(2, "bias",  0.0)
 
     out_cons = ctx.consumers.get(node.output[0], [])
     if any(c.op_type in ("QuantizeLinear", "Relu", "Clip", *_NONLINEAR_OPS) for c in out_cons):

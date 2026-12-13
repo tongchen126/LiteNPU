@@ -2580,6 +2580,121 @@ class TestRuntimeU6(unittest.TestCase):
         bad_out[41] = int(DType.FP16)
         self.assertEqual(init_pkg(bytes(bad_out)), LITENPU_ERR_UNSUPPORTED_DTYPE)
 
+    def test_12_overlapping_input_staging_memmove_0ulp(self):
+        """Verify 1-IO `litenpu_run` and multi-IO `litenpu_run_multi` handle overlapping `src < dst` input staging."""
+        self.lib.litenpu_hal_sw_reset_default_caps()
+        rng = np.random.default_rng(1212)
+        hw_cfg = HardwareConfig()
+
+        # 1. Single-IO 1-layer HW GEMM (`input_offset=64`, `input_bytes=64`) with `src < dst` and `src > dst` overlap.
+        w_b, e_b, n_pad, k_pad = _build_hw_layer_blobs(rng, 8, 16, -3, hw_cfg)
+        l_gemm = LayerDesc(
+            op_type=int(OpType.GEMM), act_type=int(ActType.NONE),
+            flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
+            in_h=4, in_w=1, in_c=16, out_h=4, out_w=1, out_c=8,
+            m_padded=16, n_padded=n_pad, k_padded=k_pad,
+            in_arena_off=64, out_arena_off=256,
+            weight_pkg_off=0, epilogue_pkg_off=0,
+            clamp_min=-128, clamp_max=127, in_zp=-3, out_zp=2,
+        )
+        pkg_1io = _assemble_pkg(
+            layers=[l_gemm], weights_blob=w_b, epilogue_blob=e_b, arena_bytes=512,
+            input_offset=64, input_bytes=64, output_offset=256, output_bytes=32,
+            input_zp=-3, output_zp=2, hw_cfg=hw_cfg,
+        )
+        emu_1io = GoldenTileEmulator(pkg_1io, hw_config=hw_cfg)
+        pkg_1io_trail = self._pkg_with_bindings(
+            pkg_1io,
+            [
+                PackageIOBinding(direction=IO_DIR_INPUT,  dtype=int(DType.INT8), arena_offset=64,  byte_size=64, name="x"),
+                PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(DType.INT8), arena_offset=256, byte_size=32, name="y"),
+            ],
+        )
+
+        for tag, pkg_bytes in (("raw_1io", pkg_1io), ("trailer_1io", pkg_1io_trail)):
+            pkg_buf = AlignedBuffer(len(pkg_bytes), pkg_bytes)
+            arena_buf = AlignedBuffer(512)
+            ctx = CContext()
+            self.assertEqual(
+                self.lib.litenpu_init(ctypes.byref(ctx), pkg_buf.addr, len(pkg_bytes), arena_buf.addr, 512),
+                LITENPU_OK,
+            )
+            for shift in (-1, -4, -13, 1):
+                x_i8 = rng.integers(-64, 65, size=(4, 1, 16), dtype=np.int8)
+                ref_out = emu_1io.run(x_i8).reshape(-1)
+                ctypes.memset(arena_buf.addr, 0x5A, 512)
+                src_addr = arena_buf.addr + 64 + shift
+                ctypes.memmove(src_addr, x_i8.tobytes(), 64)
+                out_buf = AlignedBuffer(64)
+                rc = self.lib.litenpu_run(ctypes.byref(ctx), src_addr, out_buf.addr)
+                self.assertEqual(rc, LITENPU_OK, f"{tag} shift={shift} failed rc={rc}")
+                got_out = np.frombuffer(out_buf.read_bytes(32), dtype=np.int8)
+                np.testing.assert_array_equal(got_out, ref_out, err_msg=f"{tag} shift={shift} 0-ULP mismatch")
+
+        # 2. Multi-IO (`litenpu_run_multi`) with both inputs staged at `src = arena + offset - k` (`src < dst`).
+        epi_add = b"".join(ChannelEpilogue(0, 1 << 20, 20).pack() for _ in range(16))
+        epi_mul = b"".join(ChannelEpilogue(0, 1 << 20, 20).pack() for _ in range(16))
+        epi_blob = epi_add + epi_mul
+        l_add = LayerDesc(
+            op_type=int(OpType.ELEMWISE_ADD),
+            in_dtype=int(DType.INT8), w_dtype=int(DType.INT8), out_dtype=int(DType.INT8),
+            in_h=1, in_w=4, in_c=16, out_h=1, out_w=4, out_c=16,
+            in_arena_off=64, in2_arena_off=192, out_arena_off=256,
+            epilogue_pkg_off=0, clamp_min=-128, clamp_max=127,
+        )
+        l_mul = LayerDesc(
+            op_type=int(OpType.ELEMWISE_MUL),
+            in_dtype=int(DType.INT8), w_dtype=int(DType.INT8), out_dtype=int(DType.INT8),
+            in_h=1, in_w=4, in_c=16, out_h=1, out_w=4, out_c=16,
+            in_arena_off=64, in2_arena_off=192, out_arena_off=320,
+            epilogue_pkg_off=len(epi_add), clamp_min=-128, clamp_max=127,
+        )
+        bindings = [
+            PackageIOBinding(direction=IO_DIR_INPUT,  dtype=int(DType.INT8), arena_offset=64,  byte_size=64, name="x0"),
+            PackageIOBinding(direction=IO_DIR_INPUT,  dtype=int(DType.INT8), arena_offset=192, byte_size=64, name="x1"),
+            PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(DType.INT8), arena_offset=256, byte_size=64, name="y_add"),
+            PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(DType.INT8), arena_offset=320, byte_size=64, name="y_mul"),
+        ]
+        base_multi = _assemble_pkg(
+            layers=[l_add, l_mul], weights_blob=b"", epilogue_blob=epi_blob, arena_bytes=512,
+            input_offset=64, input_bytes=64, output_offset=256, output_bytes=64, hw_cfg=hw_cfg,
+        )
+        pkg_multi = self._pkg_with_bindings(base_multi, bindings)
+        emu_multi = GoldenTileEmulator(pkg_multi, hw_config=hw_cfg)
+
+        m_pkg_buf = AlignedBuffer(len(pkg_multi), pkg_multi)
+        m_arena_buf = AlignedBuffer(512)
+        m_ctx = CContext()
+        self.assertEqual(
+            self.lib.litenpu_init(ctypes.byref(m_ctx), m_pkg_buf.addr, len(pkg_multi), m_arena_buf.addr, 512),
+            LITENPU_OK,
+        )
+
+        x0 = rng.integers(-10, 11, size=(1, 4, 16), dtype=np.int8)
+        x1 = rng.integers(-10, 11, size=(1, 4, 16), dtype=np.int8)
+        ref_multi = emu_multi.run_multi({"x0": x0, "x1": x1})
+
+        for shift0, shift1 in ((-1, -1), (-3, -4), (-17, 1)):
+            ctypes.memset(m_arena_buf.addr, 0x3C, 512)
+            src0 = m_arena_buf.addr + 64 + shift0
+            src1 = m_arena_buf.addr + 192 + shift1
+            ctypes.memmove(src0, x0.tobytes(), 64)
+            ctypes.memmove(src1, x1.tobytes(), 64)
+            y0_buf = AlignedBuffer(64)
+            y1_buf = AlignedBuffer(64)
+            in_ptrs = (ctypes.c_void_p * 2)(src0, src1)
+            out_ptrs = (ctypes.c_void_p * 2)(y0_buf.addr, y1_buf.addr)
+            rc_m = self.lib.litenpu_run_multi(ctypes.byref(m_ctx), 2, in_ptrs, 2, out_ptrs)
+            self.assertEqual(rc_m, LITENPU_OK, f"multi shift=({shift0},{shift1}) failed rc={rc_m}")
+            np.testing.assert_array_equal(
+                np.frombuffer(y0_buf.read_bytes(64), dtype=np.int8),
+                ref_multi["y_add"].reshape(-1),
+            )
+            np.testing.assert_array_equal(
+                np.frombuffer(y1_buf.read_bytes(64), dtype=np.int8),
+                ref_multi["y_mul"].reshape(-1),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,8 @@ from test.harness import (
     AlignedBuffer,
     CHwTileDesc,
     HostCSWRuntime,
+    VivadoXSimRunner,
+    XSimSnapshotRunner,
     quantize_for_graph,
 )
 from test.harness.backends import CPackageIOBinding, _RTLBridgeLibrary
@@ -1842,6 +1844,39 @@ class TestMultiOutputE2E(unittest.TestCase):
         for rec in exp_recs:
             self.assertTrue(rec["multi_io"])
             self.assertEqual(len(rec["expected_outputs"]), 2)
+
+    def test_08_live_xsim_run_multi_0ulp(self) -> None:
+        """Verify live Vivado `xsim` (`dram_mode='stalled'`) `run_multi()` 0-ULP on Models A & B."""
+        xsim_work = self._work_root / "xsim_live_multi"
+        xsim_work.mkdir(parents=True, exist_ok=True)
+        snap = XSimSnapshotRunner.get_or_build(xsim_work, self.cfg_cnn)
+        if not snap.available:
+            self.skipTest("Vivado xsim (xvlog/xelab/xsim) is not available")
+
+        runner = VivadoXSimRunner(work_dir=xsim_work, dram_mode="stalled")
+        rng = np.random.default_rng(0xF308)
+
+        for mname, cmd_ring_modes in (("model_a", (True, False)), ("model_b", (True,))):
+            comp = self.compiled[mname]
+            emu = GoldenTileEmulator(comp.pkg_bytes, hw_config=self.cfg_cnn)
+            out_bs = [b for b in emu.io_bindings if b.direction == IO_DIR_OUTPUT]
+            _fp_map, q_map = _build_fp_inputs_for_compiled(rng, comp)
+            ref_outs = emu.run_multi(q_map)
+
+            for cmd_ring in cmd_ring_modes:
+                with self.subTest(model=mname, cmd_ring=cmd_ring):
+                    got_outs = runner.run_multi(comp.pkg_bytes, q_map, self.cfg_cnn, cmd_ring=cmd_ring)
+                    self.assertEqual(list(got_outs.keys()), list(ref_outs.keys()))
+                    for ob in out_bs:
+                        r = ref_outs[ob.name]
+                        g = got_outs[ob.name]
+                        self.assertEqual(g.dtype, r.dtype)
+                        self.assertEqual(g.shape, r.shape)
+                        self.assertEqual(
+                            np.ascontiguousarray(g).view(np.uint8).tobytes(),
+                            np.ascontiguousarray(r).view(np.uint8).tobytes(),
+                            f"{mname}[{ob.name}](cmd_ring={cmd_ring}): live xsim 0-ULP mismatch",
+                        )
 
 
 if __name__ == "__main__":

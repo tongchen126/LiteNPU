@@ -3006,7 +3006,7 @@ static int rt_run_internal(
                 if (input_ptrs != NULL && in_idx < num_inputs && input_ptrs[in_idx] != NULL) {
                     if ((uintptr_t)input_ptrs[in_idx] != (uintptr_t)(ctx->arena + b->arena_offset)) {
                         uint32_t t_io = litenpu_hal_read_cycles32();
-                        litenpu_memcpy(ctx->arena + b->arena_offset, input_ptrs[in_idx], (size_t)b->byte_size);
+                        litenpu_memmove(ctx->arena + b->arena_offset, input_ptrs[in_idx], (size_t)b->byte_size);
                         ctx->last_stats.io_copy_cycles += (litenpu_hal_read_cycles32() - t_io);
                     }
                 }
@@ -3023,7 +3023,7 @@ static int rt_run_internal(
     } else if (input_data != NULL && hdr->input_bytes > 0u && !direct_in_cpu && !direct_in_hw) {
         if ((uintptr_t)input_data != (uintptr_t)(ctx->arena + hdr->input_offset)) {
             uint32_t t_io = litenpu_hal_read_cycles32();
-            litenpu_memcpy(ctx->arena + hdr->input_offset, input_data, (size_t)hdr->input_bytes);
+            litenpu_memmove(ctx->arena + hdr->input_offset, input_data, (size_t)hdr->input_bytes);
             ctx->last_stats.io_copy_cycles += (litenpu_hal_read_cycles32() - t_io);
         }
         mark_interval(&ctx->arena_dirty_cpu_lo, &ctx->arena_dirty_cpu_hi, hdr->input_offset, hdr->input_bytes, false);

@@ -1153,8 +1153,21 @@ int main(void)
                              ((sample_out_bytes & 63u) == 0u);
 #endif
 
-        /* Reset feeder state cleanly in case firmware was reloaded over an active FPGA bitstream. */
+        /*
+         * Reset feeder state cleanly in case firmware was reloaded over an active FPGA bitstream:
+         * hold soft_reset=1, ready=0 until an in-flight Wishbone transaction finishes and the FSM
+         * returns to IDLE (state 0) before deasserting reset or modifying CSRs/addresses.
+         */
         npu_bridge_svc_ctrl_write(4u);
+#ifdef CSR_NPU_BRIDGE_FEEDER_STATE_ADDR
+        {
+            uint32_t wait_idle = 0u;
+            while (wait_idle < 1000000u && npu_bridge_feeder_state_read() != 0u) {
+                __asm__ __volatile__("nop");
+                ++wait_idle;
+            }
+        }
+#endif
         npu_bridge_svc_ctrl_write(0u);
         npu_bridge_done_seq_write(0u);
         npu_bridge_doorbell_seq_write(0u);

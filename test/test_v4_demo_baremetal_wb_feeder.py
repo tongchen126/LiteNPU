@@ -492,6 +492,339 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
         irq_soc.finalize()
         self.assertIn("npu_bridge", irq_soc.irq.locs)
 
+    def test_06_feeder_soft_reset_stalled_wb(self) -> None:
+        """Verify `FPGAImageBatchFeeder` soft_reset under WB stalls, edge cases & fixed `main.c` reset sequence."""
+        from migen import Module, run_simulation
+        from demo.baremetal.fpga_img_batch_feeder import (
+            FPGAImageBatchFeeder,
+            NPUBatchBridgeCSR,
+            compute_rtl_batch_checksum,
+            synthetic_image_word,
+        )
+
+        in_base, out_base, db_base = 0x00001000, 0x00002000, 0x0000F000
+        in_w, out_w, db_w = in_base >> 2, out_base >> 2, db_base >> 2
+
+        class _FeederTB(Module):
+            def __init__(self) -> None:
+                self.submodules.bridge = NPUBatchBridgeCSR(default_batch_size=1, default_period_cycles=4)
+                self.submodules.feeder = FPGAImageBatchFeeder(self.bridge, bus_addr_width=30)
+
+        def _snap_wb(dut: _FeederTB) -> tuple[int, ...]:
+            wb = dut.feeder.wb
+            return (
+                int((yield wb.cyc)),
+                int((yield wb.stb)),
+                int((yield wb.we)),
+                int((yield wb.sel)),
+                int((yield wb.adr)),
+                int((yield wb.dat_w)),
+            )
+
+        def _clear_irq(b: NPUBatchBridgeCSR):
+            yield b.ev.pending.wr_data.eq(1)
+            yield b.ev.pending.wr_stb.eq(1)
+            yield
+            yield b.ev.pending.wr_stb.eq(0)
+            yield
+
+        def _init_csrs(dut: _FeederTB):
+            b = dut.bridge
+            yield b.svc_ctrl.storage.eq(0)
+            yield b.in_buf_addr.storage.eq(in_base)
+            yield b.out_buf_addr.storage.eq(out_base)
+            yield b.doorbell_wb_addr.storage.eq(db_base)
+            yield b.sample_in_bytes.storage.eq(8)
+            yield b.sample_out_bytes.storage.eq(8)
+            yield b.batch_size.storage.eq(1)
+            yield b.period_cycles.storage.eq(4)
+            yield b.done_seq.storage.eq(0)
+            yield b.done_seq.re.eq(0)
+            yield b.doorbell_seq.storage.eq(0)
+            yield b.doorbell_seq.re.eq(0)
+            yield b.done_irq_ack.storage.eq(0)
+            yield b.done_irq_ack.re.eq(0)
+            yield b.ev.enable.storage.eq(1)
+            yield b.ev.pending.wr_data.eq(0)
+            yield b.ev.pending.wr_stb.eq(0)
+            yield dut.feeder.wb.ack.eq(0)
+            yield dut.feeder.wb.dat_r.eq(0)
+            yield
+
+        def _wb_step(dut: _FeederTB, mem: dict[int, int], cycles: list[int], db_word: int = db_w):
+            wb, b = dut.feeder.wb, dut.bridge
+            cyc = int((yield wb.cyc))
+            stb = int((yield wb.stb))
+            we  = int((yield wb.we))
+            adr = int((yield wb.adr))
+            dat_w = int((yield wb.dat_w))
+            if cyc and stb:
+                yield wb.ack.eq(1)
+                if we:
+                    if adr == db_word:
+                        yield b.doorbell_seq.storage.eq(dat_w)
+                        yield b.doorbell_seq.re.eq(1)
+                    else:
+                        mem[adr] = dat_w
+                else:
+                    yield wb.dat_r.eq(mem.get(adr, 0))
+                yield
+                yield wb.ack.eq(0)
+                yield b.doorbell_seq.re.eq(0)
+                yield
+                cycles[0] += 2
+            else:
+                yield wb.ack.eq(0)
+                yield b.doorbell_seq.re.eq(0)
+                yield
+                cycles[0] += 1
+
+        def _assert_reset_clean(dut: _FeederTB, tag: str):
+            b, f = dut.bridge, dut.feeder
+            self.assertEqual(int((yield b.feeder_state.status)), f.STATE_IDLE, tag)
+            self.assertEqual(int((yield f.wb.cyc)), 0, tag)
+            self.assertEqual(int((yield f.wb.stb)), 0, tag)
+            self.assertEqual(int((yield b.batches_completed.status)), 0, tag)
+            self.assertEqual(int((yield b.last_batch_lat_cycles.status)), 0, tag)
+            self.assertEqual(int((yield b.last_result_checksum.status)), 0, tag)
+            self.assertEqual(int((yield b.last_sample0_word0.status)), 0, tag)
+            self.assertEqual(int((yield b.feeder_active_slot)), 0, tag)
+            self.assertEqual(int((yield b.done_irq)), 0, tag)
+            self.assertEqual(int((yield b.feeder_done_ack)), 0, tag)
+
+        def _run_batch(
+            dut: _FeederTB,
+            mem: dict[int, int],
+            out_words: list[int],
+            cycles: list[int],
+            in_word_base: int = in_w,
+            out_word_base: int = out_w,
+            db_word: int = db_w,
+            exp_seq: int = 1,
+            exp_completed: int = 1,
+        ):
+            b, f = dut.bridge, dut.feeder
+            for idx, val in enumerate(out_words):
+                mem[out_word_base + idx] = val
+            self.assertEqual(int((yield b.feeder_state.status)), f.STATE_IDLE)
+            yield b.svc_ctrl.storage.eq(1)
+            yield
+            cycles[0] += 1
+            for _ in range(30):
+                if int((yield b.feeder_state.status)) == f.STATE_WAIT_DONE:
+                    break
+                yield from _wb_step(dut, mem, cycles, db_word=db_word)
+            self.assertEqual(int((yield b.feeder_state.status)), f.STATE_WAIT_DONE)
+            self.assertEqual(int((yield b.doorbell_seq.storage)), exp_seq)
+            for idx in range(2):
+                self.assertEqual(mem[in_word_base + idx], synthetic_image_word(exp_seq, idx))
+            yield b.done_seq.storage.eq(exp_seq)
+            yield b.done_seq.re.eq(1)
+            yield
+            yield b.done_seq.re.eq(0)
+            yield b.svc_ctrl.storage.eq(0)
+            yield
+            cycles[0] += 2
+            for _ in range(30):
+                if int((yield b.feeder_state.status)) == f.STATE_IDLE:
+                    break
+                yield from _wb_step(dut, mem, cycles, db_word=db_word)
+            self.assertEqual(int((yield b.feeder_state.status)), f.STATE_IDLE)
+            self.assertEqual(int((yield b.batches_completed.status)), exp_completed)
+            self.assertEqual(int((yield b.last_result_checksum.status)), compute_rtl_batch_checksum(out_words))
+            self.assertEqual(int((yield b.last_sample0_word0.status)), out_words[0])
+
+        def _run_stalled_reset_case(target_name: str, same_cycle_ack: bool) -> None:
+            dut = _FeederTB()
+            b, f = dut.bridge, dut.feeder
+            mem: dict[int, int] = {}
+            cycles = [0]
+            target_code = {
+                "WRITE_IN": f.STATE_WRITE_IN,
+                "RING_CSR": f.STATE_RING_CSR,
+                "READ_OUT": f.STATE_READ_OUT,
+                "WAIT_DONE": f.STATE_WAIT_DONE,
+                "WAIT_INTERVAL": f.STATE_WAIT_5S,
+            }[target_name]
+
+            def tb():
+                yield from _init_csrs(dut)
+                cycles[0] += 1
+                yield from _run_batch(dut, mem, [0xA1A2A3A4, 0xB1B2B3B4], cycles, exp_seq=1, exp_completed=1)
+                yield b.doorbell_seq.storage.eq(0)
+                yield from _clear_irq(b)
+                cycles[0] += 2
+
+                yield b.svc_ctrl.storage.eq(1)
+                yield
+                cycles[0] += 1
+                for _ in range(40):
+                    st = int((yield b.feeder_state.status))
+                    if st == target_code:
+                        break
+                    if st == f.STATE_WAIT_DONE:
+                        yield b.done_seq.storage.eq(2)
+                        yield b.done_seq.re.eq(1)
+                        yield
+                        yield b.done_seq.re.eq(0)
+                        yield
+                        cycles[0] += 2
+                    else:
+                        yield from _wb_step(dut, mem, cycles)
+                self.assertEqual(int((yield b.feeder_state.status)), target_code)
+
+                if target_name in ("WRITE_IN", "RING_CSR", "READ_OUT"):
+                    snap0 = yield from _snap_wb(dut)
+                    self.assertEqual((snap0[0], snap0[1]), (1, 1))
+                    if same_cycle_ack:
+                        yield b.svc_ctrl.storage.eq(4)
+                        if target_name == "RING_CSR":
+                            yield b.doorbell_seq.storage.eq(snap0[5])
+                            yield b.doorbell_seq.re.eq(1)
+                        yield f.wb.ack.eq(1)
+                        yield
+                        yield b.svc_ctrl.storage.eq(0)
+                        yield f.wb.ack.eq(0)
+                        yield b.doorbell_seq.re.eq(0)
+                        yield
+                        cycles[0] += 2
+                    else:
+                        yield b.svc_ctrl.storage.eq(4)
+                        yield f.wb.ack.eq(0)
+                        yield
+                        cycles[0] += 1
+                        self.assertEqual((yield from _snap_wb(dut)), snap0)
+                        self.assertEqual(int((yield b.feeder_state.status)), target_code)
+                        yield b.svc_ctrl.storage.eq(0)
+                        for _ in range(3):
+                            yield
+                            cycles[0] += 1
+                            self.assertEqual((yield from _snap_wb(dut)), snap0)
+                            self.assertEqual(int((yield b.feeder_state.status)), target_code)
+                        yield from _wb_step(dut, mem, cycles)
+                        yield
+                        cycles[0] += 1
+                else:
+                    yield b.svc_ctrl.storage.eq(4)
+                    yield
+                    yield b.svc_ctrl.storage.eq(0)
+                    yield
+                    cycles[0] += 2
+
+                yield from _assert_reset_clean(dut, f"{target_name}_same_ack={same_cycle_ack}")
+                yield b.done_seq.storage.eq(0)
+                yield b.doorbell_seq.storage.eq(0)
+                yield from _clear_irq(b)
+                cycles[0] += 2
+                yield from _run_batch(dut, mem, [0xCAFEBABE, 0xDEADBEEF], cycles, exp_seq=1, exp_completed=1)
+
+            run_simulation(dut, tb())
+            self.assertLess(cycles[0], 200)
+
+        # 1. Stalled wb.ack=0 + same-cycle wb.ack=1 + non-WB immediate resets.
+        for st_name in ("WRITE_IN", "RING_CSR", "READ_OUT", "WAIT_DONE", "WAIT_INTERVAL"):
+            with self.subTest(case=f"{st_name}_stall"):
+                _run_stalled_reset_case(st_name, same_cycle_ack=False)
+        for st_name in ("WRITE_IN", "RING_CSR", "READ_OUT"):
+            with self.subTest(case=f"{st_name}_same_cycle_ack"):
+                _run_stalled_reset_case(st_name, same_cycle_ack=True)
+
+        # 2. Same-cycle done_seq == cur_seq & soft_reset == 1 in WAIT_DONE.
+        with self.subTest(case="WAIT_DONE_same_cycle_done_seq_and_soft_reset"):
+            dut = _FeederTB()
+            b, f = dut.bridge, dut.feeder
+            mem: dict[int, int] = {}
+            cycles = [0]
+
+            def tb_wd():
+                yield from _init_csrs(dut)
+                yield b.svc_ctrl.storage.eq(1)
+                yield
+                cycles[0] += 2
+                for _ in range(30):
+                    if int((yield b.feeder_state.status)) == f.STATE_WAIT_DONE:
+                        break
+                    yield from _wb_step(dut, mem, cycles)
+                self.assertEqual(int((yield b.feeder_state.status)), f.STATE_WAIT_DONE)
+                yield b.done_seq.storage.eq(1)
+                yield b.done_seq.re.eq(1)
+                yield b.svc_ctrl.storage.eq(4)
+                yield
+                yield b.done_seq.re.eq(0)
+                yield b.svc_ctrl.storage.eq(0)
+                yield
+                cycles[0] += 2
+                yield from _assert_reset_clean(dut, "wait_done_same_cycle")
+                yield b.done_seq.storage.eq(0)
+                yield b.doorbell_seq.storage.eq(0)
+                yield from _run_batch(dut, mem, [0x12345678, 0x9ABCDEF0], cycles, exp_seq=1, exp_completed=1)
+
+            run_simulation(dut, tb_wd())
+            self.assertLess(cycles[0], 200)
+
+        # 3. Fixed `demo/baremetal/main.c` reset sequence during stalled RING_CSR and stalled WRITE_IN.
+        for stall_state in ("RING_CSR", "WRITE_IN"):
+            with self.subTest(case=f"main_c_reset_during_{stall_state}"):
+                dut = _FeederTB()
+                b, f = dut.bridge, dut.feeder
+                mem: dict[int, int] = {}
+                cycles = [0]
+                target_code = f.STATE_RING_CSR if stall_state == "RING_CSR" else f.STATE_WRITE_IN
+                new_in, new_out = 0x00004000, 0x00005000
+
+                def tb_main_c():
+                    yield from _init_csrs(dut)
+                    yield b.svc_ctrl.storage.eq(1)
+                    yield
+                    cycles[0] += 2
+                    for _ in range(30):
+                        if int((yield b.feeder_state.status)) == target_code:
+                            break
+                        yield from _wb_step(dut, mem, cycles)
+                    self.assertEqual(int((yield b.feeder_state.status)), target_code)
+                    snap0 = yield from _snap_wb(dut)
+
+                    # Step A (`main.c`): hold svc_ctrl=4 while polling feeder_state != 0.
+                    yield b.svc_ctrl.storage.eq(4)
+                    for _ in range(3):
+                        yield
+                        cycles[0] += 1
+                        self.assertNotEqual(int((yield b.feeder_state.status)), f.STATE_IDLE)
+                        self.assertEqual((yield from _snap_wb(dut)), snap0)
+
+                    # In-flight WB beat acks while soft_reset=1 is still held; no mid-cycle adr mutation.
+                    yield from _wb_step(dut, mem, cycles)
+                    self.assertEqual(int((yield b.feeder_state.status)), f.STATE_IDLE)
+
+                    # Step B (`main.c`): only AFTER feeder_state == 0, deassert svc_ctrl=0, clear seq/pending, reprogram.
+                    yield b.svc_ctrl.storage.eq(0)
+                    yield b.done_seq.storage.eq(0)
+                    yield b.doorbell_seq.storage.eq(0)
+                    yield b.in_buf_addr.storage.eq(new_in)
+                    yield b.out_buf_addr.storage.eq(new_out)
+                    yield b.doorbell_wb_addr.storage.eq(db_base)
+                    yield from _clear_irq(b)
+                    cycles[0] += 2
+
+                    # Idle stability check: zero phantom doorbell / irq / wb activity.
+                    for _ in range(3):
+                        yield
+                        cycles[0] += 1
+                        self.assertEqual(int((yield b.doorbell_seq.storage)), 0)
+                        self.assertEqual(int((yield b.ev.doorbell.pending)), 0)
+                        self.assertEqual(int((yield b.ev.irq)), 0)
+                        yield from _assert_reset_clean(dut, f"post_{stall_state}_idle")
+
+                    # Follow-up batch at newly programmed addresses completes cleanly.
+                    yield from _run_batch(
+                        dut, mem, [0x0BADF00D, 0xFEEDFACE], cycles,
+                        in_word_base=(new_in >> 2), out_word_base=(new_out >> 2),
+                        exp_seq=1, exp_completed=1,
+                    )
+
+                run_simulation(dut, tb_main_c())
+                self.assertLess(cycles[0], 200)
+
 
 if __name__ == "__main__":
     unittest.main()

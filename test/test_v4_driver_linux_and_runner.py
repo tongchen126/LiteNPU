@@ -1537,13 +1537,13 @@ def _build_broad_model_suite() -> list[tuple[str, onnx.ModelProto, dict[str, np.
         m_d2s = b_d2s.finalize("X", (1, 16, 3, 4), "d2s_r", (1, 4, 6, 8))
         cases.append((f"d2s_{mode_s.lower()}", m_d2s, {"X": rng.uniform(-1.0, 1.0, size=(1, 16, 3, 4)).astype(np.float32)}, False))
 
-    # 10. GroupNormalization
+    # 10. GroupNormalization (opset 23 requires per-channel 1-D `(C,)` scale & bias)
     b_gn = OnnxQDQGraphBuilder("groupnorm", act_dtype=DType.INT8)
     xg = b_gn.qdq("X", "in", 0.03, -2)
     b_gn.nodes.append(
         helper.make_node(
             "GroupNormalization",
-            [xg, b_gn.const("g", rng.uniform(0.5, 1.5, size=(4,)).astype(np.float32)), b_gn.const("b", rng.uniform(-0.2, 0.2, size=(4,)).astype(np.float32))],
+            [xg, b_gn.const("g", rng.uniform(0.5, 1.5, size=(16,)).astype(np.float32)), b_gn.const("b", rng.uniform(-0.2, 0.2, size=(16,)).astype(np.float32))],
             ["gn_r"],
             num_groups=4,
             epsilon=1e-5,
@@ -1551,6 +1551,7 @@ def _build_broad_model_suite() -> list[tuple[str, onnx.ModelProto, dict[str, np.
     )
     yg = b_gn.qdq("gn_r", "out", 0.035, 1)
     m_gn = b_gn.finalize("X", (1, 16, 4, 4), yg, (1, 16, 4, 4))
+    onnx.checker.check_model(m_gn)
     cases.append(("groupnorm", m_gn, {"X": rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32)}, False))
 
     # 11. PRelu
