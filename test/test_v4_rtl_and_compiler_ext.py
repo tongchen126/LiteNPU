@@ -19,6 +19,8 @@ from migen import Module, Signal, run_simulation
 from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
+    IO_LAYOUT_NCHW,
+    IO_LAYOUT_RAW,
     DMAOpSubMode,
     DType,
     HWFeature,
@@ -459,10 +461,37 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
                 err_msg=f"0-ULP mismatch (c_sw != ir) on multi-output '{oname}'",
             )
 
-        # Standard 1-in/1-out model must still have PackageHeader.reserved_u8 == 0.
+        # Standard 1-in/1-out model now emits PackageIOBinding trailer (reserved_u8 == 2) by default
+        # with accurate scale, shape, and layout, while include_io_bindings=False preserves legacy opt-out.
         m_single = build_parametric_gemm_onnx(m_rows=4, k_cols=16, n_cols=16, seed=55)
         comp_s   = compile_onnx_to_package(m_single, hw_config=cfg)
-        self.assertEqual(comp_s.header.reserved_u8, 0)
+        self.assertEqual(comp_s.header.reserved_u8, 2)
+        bds_s = unpack_package_io_bindings(comp_s.pkg_bytes, comp_s.header)
+        self.assertEqual([bd.direction for bd in bds_s], [IO_DIR_INPUT, IO_DIR_OUTPUT])
+        self.assertEqual(bds_s[0].layout, IO_LAYOUT_RAW)
+        self.assertEqual(bds_s[1].layout, IO_LAYOUT_RAW)
+        self.assertAlmostEqual(bds_s[0].scale, float(comp_s.lowered.input_scale), places=6)
+        self.assertAlmostEqual(bds_s[1].scale, float(comp_s.lowered.output_scale), places=6)
+        self.assertEqual((bds_s[0].ndim, bds_s[0].shape0, bds_s[0].shape1, bds_s[0].shape2), (3, 1, 4, 16))
+        self.assertEqual((bds_s[1].ndim, bds_s[1].shape0, bds_s[1].shape1, bds_s[1].shape2), (3, 1, 4, 16))
+
+        comp_s_legacy = compile_onnx_to_package(m_single, hw_config=cfg, include_io_bindings=False)
+        self.assertEqual(comp_s_legacy.header.reserved_u8, 0)
+        self.assertEqual(unpack_package_io_bindings(comp_s_legacy.pkg_bytes, comp_s_legacy.header), [])
+
+        # 4D NCHW Conv2D 1-in/1-out package must emit IO_LAYOUT_NCHW and logical [N, C, H, W] shape.
+        rng_c = np.random.default_rng(56)
+        bc = OnnxQDQGraphBuilder("conv_layout_net", act_dtype=DType.INT8)
+        x_c = bc.qdq("X", "in", 0.02, -4)
+        y_c = bc.conv2d(rng_c, x_c, "c1", 8, 16, kh=3, kw=3, stride=1, pad=1, act="relu")
+        m_conv = bc.finalize("X", (1, 8, 4, 4), y_c, (1, 16, 4, 4))
+        comp_c = compile_onnx_to_package(m_conv, hw_config=cfg)
+        self.assertEqual(comp_c.header.reserved_u8, 2)
+        bds_c = unpack_package_io_bindings(comp_c.pkg_bytes, comp_c.header)
+        self.assertEqual(bds_c[0].layout, IO_LAYOUT_NCHW)
+        self.assertEqual((bds_c[0].ndim, bds_c[0].shape0, bds_c[0].shape1, bds_c[0].shape2, bds_c[0].shape3), (4, 1, 8, 4, 4))
+        self.assertEqual(bds_c[1].layout, IO_LAYOUT_NCHW)
+        self.assertEqual((bds_c[1].ndim, bds_c[1].shape0, bds_c[1].shape1, bds_c[1].shape2, bds_c[1].shape3), (4, 1, 16, 4, 4))
 
     def test_06_global_maxpool_cnn_and_core_base(self):
         """Verify GlobalMaxPool is HW_ACCELERATED=1 under CNN and CPU fallback under CORE_BASE with 0-ULP."""

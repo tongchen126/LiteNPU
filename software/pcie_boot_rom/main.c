@@ -83,14 +83,38 @@
 
 #define POLL_LIMIT_CYCLES      20000000UL
 
+#define PCIE_BOOT_MAGIC_BOOTING 0x4C4E4230u /* "LNB0" */
+#define PCIE_BOOT_MAGIC_READY   0x4C4E5052u /* "LNPR" */
+#define PCIE_BOOT_MAGIC_DDR_ERR 0x4C4E4544u /* "LNED" */
+#define PCIE_BOOT_MAGIC_ST_ERR  0x4C4E4553u /* "LNES" */
+
+static inline uint32_t litenpu_rd_at(uintptr_t base, uint32_t off)
+{
+    return *(volatile const uint32_t *)(base + (uintptr_t)off);
+}
+
+static inline void litenpu_wr_at(uintptr_t base, uint32_t off, uint32_t val)
+{
+    *(volatile uint32_t *)(base + (uintptr_t)off) = val;
+}
+
 static inline uint32_t litenpu_rd(uint32_t off)
 {
-    return *(volatile const uint32_t *)((uintptr_t)CSR_LITENPU_BASE + (uintptr_t)off);
+    return litenpu_rd_at((uintptr_t)CSR_LITENPU_BASE, off);
 }
 
 static inline void litenpu_wr(uint32_t off, uint32_t val)
 {
-    *(volatile uint32_t *)((uintptr_t)CSR_LITENPU_BASE + (uintptr_t)off) = val;
+    litenpu_wr_at((uintptr_t)CSR_LITENPU_BASE, off, val);
+}
+
+static inline void set_boot_status_magic(uint32_t magic)
+{
+#ifdef CSR_CTRL_SCRATCH_ADDR
+    ctrl_scratch_write(magic);
+#else
+    (void)magic;
+#endif
 }
 
 static inline volatile uint8_t *vram_cpu_ptr(uint64_t vram_off)
@@ -191,15 +215,15 @@ static void pack_weight_tile(
     }
 }
 
-static void reset_litenpu_for_host(void)
+static void reset_litenpu_core_at(uintptr_t base)
 {
-    litenpu_wr(REG_IRQ_ENABLE_OFF, 0u);
-    litenpu_wr(REG_CMDQ_CTRL_OFF, LITENPU_CMDQ_CTRL_ABORT);
-    litenpu_wr(REG_CTRL_OFF, LITENPU_CTRL_SOFT_RESET);
+    litenpu_wr_at(base, REG_IRQ_ENABLE_OFF, 0u);
+    litenpu_wr_at(base, REG_CMDQ_CTRL_OFF, LITENPU_CMDQ_CTRL_ABORT);
+    litenpu_wr_at(base, REG_CTRL_OFF, LITENPU_CTRL_SOFT_RESET);
 
     for (uint32_t poll = 0u; poll < POLL_LIMIT_CYCLES; ++poll) {
-        uint32_t st  = litenpu_rd(REG_STATUS_OFF);
-        uint32_t qst = litenpu_rd(REG_CMDQ_STATUS_OFF);
+        uint32_t st  = litenpu_rd_at(base, REG_STATUS_OFF);
+        uint32_t qst = litenpu_rd_at(base, REG_CMDQ_STATUS_OFF);
         if (((st & LITENPU_STATUS_BUSY) == 0u) &&
             ((qst & LITENPU_CMDQ_STATUS_BUSY) == 0u) &&
             ((qst & LITENPU_CMDQ_STATUS_IDLE) != 0u)) {
@@ -208,14 +232,42 @@ static void reset_litenpu_for_host(void)
     }
 
     for (uint32_t s = 0u; s < 8u; ++s) {
-        litenpu_wr(REG_BASE_REG0_LO_OFF + (s * 8u),      0u);
-        litenpu_wr(REG_BASE_REG0_LO_OFF + (s * 8u) + 4u, 0u);
+        litenpu_wr_at(base, REG_BASE_REG0_LO_OFF + (s * 8u),      0u);
+        litenpu_wr_at(base, REG_BASE_REG0_LO_OFF + (s * 8u) + 4u, 0u);
     }
-    litenpu_wr(REG_CMDQ_RING_BASE_LO_OFF, 0u);
-    litenpu_wr(REG_CMDQ_RING_BASE_HI_OFF, 0u);
-    litenpu_wr(REG_CMDQ_RING_ORDER_OFF, LITENPU_CMDQ_DEFAULT_RING_ORDER);
-    litenpu_wr(REG_DMA_TIMEOUT_OFF, LITENPU_DMA_TIMEOUT_DEFAULT);
-    litenpu_wr(REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
+    litenpu_wr_at(base, REG_CMDQ_RING_BASE_LO_OFF, 0u);
+    litenpu_wr_at(base, REG_CMDQ_RING_BASE_HI_OFF, 0u);
+    litenpu_wr_at(base, REG_CMDQ_RING_ORDER_OFF, LITENPU_CMDQ_DEFAULT_RING_ORDER);
+    litenpu_wr_at(base, REG_DMA_TIMEOUT_OFF, LITENPU_DMA_TIMEOUT_DEFAULT);
+    litenpu_wr_at(base, REG_IRQ_STATUS_OFF, LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT);
+}
+
+static void reset_litenpu_for_host(void)
+{
+#ifdef CSR_LITENPU_BASE
+    reset_litenpu_core_at((uintptr_t)CSR_LITENPU_BASE);
+#endif
+#ifdef CSR_LITENPU1_BASE
+    reset_litenpu_core_at((uintptr_t)CSR_LITENPU1_BASE);
+#endif
+#ifdef CSR_LITENPU2_BASE
+    reset_litenpu_core_at((uintptr_t)CSR_LITENPU2_BASE);
+#endif
+#ifdef CSR_LITENPU3_BASE
+    reset_litenpu_core_at((uintptr_t)CSR_LITENPU3_BASE);
+#endif
+#ifdef CSR_LITENPU4_BASE
+    reset_litenpu_core_at((uintptr_t)CSR_LITENPU4_BASE);
+#endif
+#ifdef CSR_LITENPU5_BASE
+    reset_litenpu_core_at((uintptr_t)CSR_LITENPU5_BASE);
+#endif
+#ifdef CSR_LITENPU6_BASE
+    reset_litenpu_core_at((uintptr_t)CSR_LITENPU6_BASE);
+#endif
+#ifdef CSR_LITENPU7_BASE
+    reset_litenpu_core_at((uintptr_t)CSR_LITENPU7_BASE);
+#endif
 
 #ifdef CSR_VRAM_DMA_BASE
     vram_dma_h2c_ctrl_write(1u << 1); /* abort/clear H2C */
@@ -226,6 +278,15 @@ static void reset_litenpu_for_host(void)
     vram_dma_c2h_base_lo_write(0u);
     vram_dma_c2h_base_hi_write(0u);
     vram_dma_c2h_length_write(0u);
+#endif
+
+#ifdef CSR_PCIE_DMA0_BASE
+    pcie_dma0_writer_enable_write(0u);
+    pcie_dma0_writer_table_loop_prog_n_write(0u);
+    pcie_dma0_writer_table_reset_write(1u);
+    pcie_dma0_reader_enable_write(0u);
+    pcie_dma0_reader_table_loop_prog_n_write(0u);
+    pcie_dma0_reader_table_reset_write(1u);
 #endif
 
 #ifdef CSR_PCIE_MSI_BASE
@@ -342,8 +403,8 @@ static int verify_csrs_and_run_selftest(void)
         epi1_ref[n].reserved[1]    = 0u;
     }
     for (uint32_t n = 0u; n < tn; ++n) {
-        for (uint32_t k = 0u; k < tk; ++k) {
-            w2_ref[n * tk + k] = (int8_t)((int32_t)((n * 7u + k * 17u + 9u) % 37u) - 18);
+        for (uint32_t k = 0u; k < tn; ++k) {
+            w2_ref[n * tn + k] = (int8_t)((int32_t)((n * 7u + k * 17u + 9u) % 37u) - 18);
         }
         epi2_ref[n].effective_bias = 180 - (int32_t)(n * 29u);
         epi2_ref[n].mult           = 0x48000000 - (int32_t)(n * 0x00400000);
@@ -567,6 +628,7 @@ __attribute__((__used__)) int main(void)
 #ifdef CSR_UART_BASE
     uart_init();
 #endif
+    set_boot_status_magic(PCIE_BOOT_MAGIC_BOOTING);
 
     printf("\n[PCIE-BOOT] LiteNPU XC7K70T PCIe x4 Boot Micro-Core\n");
     print_pcie_phy_status();
@@ -580,7 +642,8 @@ __attribute__((__used__)) int main(void)
     int st_rc = -1;
     if (sdr_ok) {
         st_rc = verify_csrs_and_run_selftest();
-    } else {
+    }
+    if (!sdr_ok || st_rc != 0) {
         reset_litenpu_for_host();
     }
 
@@ -588,12 +651,18 @@ __attribute__((__used__)) int main(void)
     print_pcie_phy_status();
 
     if (sdr_ok && st_rc == 0) {
-        printf("[PCIE-BOOT] SELFTEST: PASS (0-ULP) — READY FOR HOST PCIE\n");
+        set_boot_status_magic(PCIE_BOOT_MAGIC_READY);
+        printf("[PCIE-BOOT] SELFTEST: PASS (0-ULP, magic=0x%08" PRIx32 ") — READY FOR HOST PCIE\n",
+            (uint32_t)PCIE_BOOT_MAGIC_READY);
     } else {
+        set_boot_status_magic((!sdr_ok) ? PCIE_BOOT_MAGIC_DDR_ERR : PCIE_BOOT_MAGIC_ST_ERR);
         printf("[PCIE-BOOT] SELFTEST: FAIL (sdr_ok=%d rc=%d)\n", sdr_ok, st_rc);
     }
 #ifdef CSR_UART_BASE
     uart_sync();
+#endif
+#if defined(CSR_CTRL_RESET_ADDR) && defined(CSR_CTRL_RESET_CPU_RST_OFFSET)
+    ctrl_reset_write(1u << CSR_CTRL_RESET_CPU_RST_OFFSET);
 #endif
 
     for (;;) {

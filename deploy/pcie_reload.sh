@@ -136,25 +136,32 @@ normalize_bdf() {
     fi
 }
 
-detect_xilinx_endpoint_bdf() {
+list_xilinx_endpoints() {
     if ! command -v lspci >/dev/null 2>&1; then
         return 0
     fi
     # Format of `lspci -Dn`: `<domain:bus:dev.fn> <class_hex>: <vendor:device> ...`
     # Filter strictly for vendor `10ee:` AND exclude all Bridge classes (`06xx`, e.g. 0600/0604).
-    # Prefer LitePCIe 7-Series Endpoint IDs (`10ee:702[1248]`) first if multiple endpoints exist.
-    local lines preferred fallback
-    lines="$(lspci -Dn 2>/dev/null | awk '$2 !~ /^06/ && tolower($3) ~ /^10ee:/ { print tolower($1), tolower($3) }')"
+    lspci -Dn 2>/dev/null | awk '$2 !~ /^06/ && tolower($3) ~ /^10ee:/ { print tolower($1), tolower($3) }'
+}
+
+detect_xilinx_endpoint_bdf() {
+    local lines count
+    lines="$(list_xilinx_endpoints)"
     if [[ -z "${lines}" ]]; then
         return 0
     fi
-    preferred="$(awk '$2 ~ /^10ee:702[1248]$/ { print $1; exit }' <<<"${lines}")"
-    if [[ -n "${preferred}" ]]; then
-        printf '%s\n' "${preferred}"
-        return 0
+    count="$(awk 'END { print NR }' <<<"${lines}")"
+    if [[ "${count}" -gt 1 ]]; then
+        {
+            echo "Error: Multiple Xilinx PCIe endpoints detected (${count}); specify --bdf <BDF>:"
+            while IFS= read -r line; do
+                echo "  ${line}"
+            done <<<"${lines}"
+        } >&2
+        return 1
     fi
-    fallback="$(awk 'NR == 1 { print $1; exit }' <<<"${lines}")"
-    printf '%s\n' "${fallback}"
+    awk 'NR == 1 { print $1; exit }' <<<"${lines}"
 }
 
 run_or_echo() {
@@ -213,9 +220,11 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     exit 0
 fi
 
-NEW_BDF="$(detect_xilinx_endpoint_bdf)"
-if [[ -z "${NEW_BDF}" && -n "${TARGET_BDF}" && -e "/sys/bus/pci/devices/${TARGET_BDF}" ]]; then
+NEW_BDF=""
+if [[ -n "${TARGET_BDF}" && -e "/sys/bus/pci/devices/${TARGET_BDF}" ]]; then
     NEW_BDF="${TARGET_BDF}"
+else
+    NEW_BDF="$(detect_xilinx_endpoint_bdf)"
 fi
 
 if command -v lspci >/dev/null 2>&1; then

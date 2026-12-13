@@ -50,7 +50,10 @@ class CompiledPackage:
     meta_json_path:  str | None = None
 
 
-def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
+def serialize_package(
+    lowered: LoweredProgram,
+    include_io_bindings: bool = True,
+) -> tuple[PackageHeader, bytes]:
     """Serialize `LoweredProgram` into a 64B-aligned `litenpu_pkg.bin` byte image + `PackageHeader`."""
     hw = lowered.hw_config
     if max(hw.tile_m, hw.tile_n, hw.tile_k, hw.simd_k) > 127:
@@ -77,8 +80,8 @@ def serialize_package(lowered: LoweredProgram) -> tuple[PackageHeader, bytes]:
 
     n_in = len(lowered.input_names) if lowered.input_names else 1
     n_out = len(lowered.output_names) if lowered.output_names else 1
-    is_multi_io = (n_in != 1 or n_out != 1) and len(lowered.io_bindings) > 0
-    if is_multi_io:
+    emit_io_bindings = (include_io_bindings or n_in != 1 or n_out != 1) and len(lowered.io_bindings) > 0
+    if emit_io_bindings:
         if len(lowered.io_bindings) > 127:
             raise ValueError(
                 f"PackageHeader encodes num_io_bindings as int8 (<= 127); got {len(lowered.io_bindings)}."
@@ -402,11 +405,12 @@ def compile_onnx_to_package(
     output_c_header_path: str | None = None,
     output_meta_json_path: str | None = None,
     c_symbol_name: str = "litenpu_model_pkg",
+    include_io_bindings: bool = True,
 ) -> CompiledPackage:
     """End-to-end compiler entry point: ONNX QDQ -> GraphIR -> LoweredProgram -> `litenpu_pkg.bin`."""
     graph_ir = extract_onnx_qdq_graph(onnx_path)
     lowered = lower_graph_ir(graph_ir, hw_config=hw_config)
-    hdr, pkg_bytes = serialize_package(lowered)
+    hdr, pkg_bytes = serialize_package(lowered, include_io_bindings=include_io_bindings)
 
     if output_pkg_path is not None:
         os.makedirs(os.path.dirname(os.path.abspath(output_pkg_path)), exist_ok=True)

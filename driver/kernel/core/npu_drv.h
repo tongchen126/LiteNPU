@@ -65,6 +65,7 @@ struct npu_transport_ops {
 	int  (*wait_dma)(struct npu_dev *nd, void *token, u32 timeout_ms);
 
 	u64  (*get_dma_phys_offset)(struct npu_dev *nd, u32 core_id);
+	void (*dev_release)(struct npu_dev *nd);
 };
 
 struct npu_core_hw {
@@ -84,14 +85,6 @@ struct npu_mem_block {
 	u64              offset;
 	u64              size;
 	bool             used;
-};
-
-struct npu_kmem_alloc {
-	struct list_head list;
-	u64              dev_addr;
-	u64              phys_addr;
-	u64              size;
-	void            *kvaddr;
 };
 
 struct npu_dev {
@@ -197,6 +190,11 @@ struct npu_bo {
 	bool             is_dma_alloc;
 };
 
+struct npu_kmem_alloc {
+	struct list_head list;
+	struct npu_bo    bo;
+};
+
 struct npu_graph {
 	struct kref             refcount;
 	struct npu_dev         *nd;
@@ -236,6 +234,7 @@ struct npu_fence_entry {
 	struct kref               refcount;   /* 1 = idr/file registration, +1 per in-flight waiter */
 	struct mutex              lock;       /* serializes HW-fence polling / CPU sync among waiters */
 	bool                      cpu_synced; /* protected by `lock` */
+	int                       cpu_sync_err; /* protected by `lock` */
 	struct npu_dev           *nd;
 	struct npu_file          *owner;
 	struct list_head          file_node;
@@ -324,8 +323,13 @@ void npu_queue_release_file(struct npu_file *nf);
 
 int  npu_errno_from_litenpu(int rc);
 
-/* Platform bus driver exported to module init (npu_platform.c) --------------------------------- */
+/* Bus drivers exported to module init (npu_platform.c / npu_pci.c) ----------------------------- */
 
+#ifdef CONFIG_OF
 extern struct platform_driver npu_platform_driver;
+#endif
+#if defined(CONFIG_PCI) && defined(LITENPU_ENABLE_PCI_BUS)
+extern struct pci_driver npu_pci_driver;
+#endif
 
 #endif /* _NPU_DRV_H */

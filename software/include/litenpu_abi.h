@@ -410,10 +410,16 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved[2];
 } litenpu_channel_epilogue_t;
 
-/* Multi-IO package trailer directions & 64-byte I/O binding descriptor */
+/* Multi-IO package trailer directions, layouts & 64-byte I/O binding descriptor */
 #define LITENPU_IO_DIR_INPUT       0u
 #define LITENPU_IO_DIR_OUTPUT      1u
 #define LITENPU_IO_DIR_STATE_INOUT 2u
+
+#ifndef LITENPU_IO_LAYOUT_RAW
+#define LITENPU_IO_LAYOUT_RAW      (0u)
+#define LITENPU_IO_LAYOUT_NCHW     (1u)
+#define LITENPU_IO_LAYOUT_NCL      (2u)
+#endif
 
 typedef struct __attribute__((packed)) {
     uint8_t  direction;
@@ -426,7 +432,7 @@ typedef struct __attribute__((packed)) {
     float    scale;
     uint32_t shape[4];
     char     name[24];
-    uint8_t  reserved[4];
+    uint8_t  reserved[4]; /* reserved[0] = LITENPU_IO_LAYOUT_* */
 } litenpu_pkg_io_binding_t;
 
 /* 64-byte DDR job scheduler table header (matches litenpu.common.JobTableHeader; slots at offset 64) */

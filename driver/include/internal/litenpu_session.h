@@ -127,6 +127,7 @@ typedef struct {
     litenpu_bo_t      *bo;              /* Optional Device Buffer Object (`NULL` if unused) */
     uint64_t           bo_offset;       /* Byte offset inside `bo` (must be 64B-aligned) */
     uint8_t            dtype;           /* `litenpu_dtype_t` */
+    uint8_t            layout;          /* `LITENPU_IO_LAYOUT_*` (default `LITENPU_IO_LAYOUT_RAW`) */
     uint32_t           ndim;            /* `1 .. LITENPU_TENSOR_MAX_DIMS` */
     int64_t            shape[6];
     int64_t            byte_strides[6]; /* All zeros = dense C-contiguous */
@@ -145,6 +146,7 @@ static inline void litenpu_tensor_view_init(litenpu_tensor_view_t *view)
     view->bo         = NULL;
     view->bo_offset  = 0ULL;
     view->dtype      = (uint8_t)LITENPU_DTYPE_INT8;
+    view->layout     = (uint8_t)LITENPU_IO_LAYOUT_RAW;
     view->ndim       = 0u;
     view->scale      = 0.0f;
     view->zero_point = 0;

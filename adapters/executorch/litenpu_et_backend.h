@@ -24,6 +24,7 @@
 #include <executorch/runtime/backend/interface.h>
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/evalue.h>
+#include <executorch/runtime/core/span.h>
 #endif
 
 namespace litenpu {
@@ -43,6 +44,7 @@ enum class ScalarType : uint8_t {
 struct TensorView {
     void              *data{nullptr};
     ScalarType         dtype{ScalarType::Char};
+    uint8_t            layout{LITENPU_IO_LAYOUT_RAW};
     uint32_t           ndim{0};
     int64_t            shape[LITENPU_TENSOR_MAX_DIMS]{0};
     int64_t            byte_strides[LITENPU_TENSOR_MAX_DIMS]{0};
@@ -132,7 +134,7 @@ public:
     ::executorch::runtime::Error execute(
         ::executorch::runtime::BackendExecutionContext &context,
         ::executorch::runtime::DelegateHandle *handle,
-        ::executorch::runtime::EValue **args) const override;
+        ::executorch::runtime::Span<::executorch::runtime::EValue *> args) const override;
 
     void destroy(::executorch::runtime::DelegateHandle *handle) const override;
 
@@ -143,5 +145,9 @@ private:
 
 } // namespace executorch
 } // namespace litenpu
+
+#ifdef EXECUTORCH_HEADER_AVAILABLE
+extern "C" int litenpu_et_register_backend(void);
+#endif
 
 #endif /* LITENPU_ADAPTERS_ET_BACKEND_H */

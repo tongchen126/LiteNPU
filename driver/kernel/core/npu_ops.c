@@ -211,24 +211,44 @@ static int npu_bops_mem_sync64(void *bctx, litenpu_dev_addr_t dev_addr,
 			       void *host_ptr, uint64_t size, uint32_t dir)
 {
 	struct npu_dev *nd = bctx;
-	struct npu_bo tmp_bo;
+	struct npu_kmem_alloc *ka;
+	struct npu_bo bo_snap;
+	u64 off = 0ULL;
+	bool found = false;
 	int rc = 0;
 
+	if (!nd || !nd->transport)
+		return LITENPU_ERR_INVALID_ARG;
 	if (size == 0ULL)
 		return LITENPU_OK;
 
-	memset(&tmp_bo, 0, sizeof(tmp_bo));
-	tmp_bo.nd         = nd;
-	tmp_bo.dev_addr   = dev_addr;
-	tmp_bo.phys_addr  = dev_addr + nd->dma_phys_offset;
-	tmp_bo.kvaddr     = host_ptr;
-	tmp_bo.size       = size;
-	tmp_bo.alloc_size = size;
+	mutex_lock(&nd->pool_lock);
+	list_for_each_entry(ka, &nd->kmem_allocs, list) {
+		if (dev_addr >= ka->bo.dev_addr &&
+		    size <= ka->bo.alloc_size &&
+		    (dev_addr - ka->bo.dev_addr) <= (ka->bo.alloc_size - size)) {
+			bo_snap = ka->bo;
+			off     = dev_addr - ka->bo.dev_addr;
+			found   = true;
+			break;
+		}
+	}
+	mutex_unlock(&nd->pool_lock);
+
+	if (!found) {
+		memset(&bo_snap, 0, sizeof(bo_snap));
+		bo_snap.nd         = nd;
+		bo_snap.dev_addr   = dev_addr;
+		bo_snap.phys_addr  = dev_addr + nd->dma_phys_offset;
+		bo_snap.kvaddr     = host_ptr;
+		bo_snap.size       = size;
+		bo_snap.alloc_size = size;
+	}
 
 	if ((dir & LITENPU_SYNC_TO_DEV) && nd->transport->prep_for_device)
-		rc = nd->transport->prep_for_device(nd, &tmp_bo, 0ULL, size, dir);
+		rc = nd->transport->prep_for_device(nd, &bo_snap, off, size, dir);
 	if (!rc && (dir & LITENPU_SYNC_FROM_DEV) && nd->transport->finish_for_cpu)
-		rc = nd->transport->finish_for_cpu(nd, &tmp_bo, 0ULL, size, dir);
+		rc = nd->transport->finish_for_cpu(nd, &bo_snap, off, size, dir);
 
 	return rc ? LITENPU_ERR_IO : LITENPU_OK;
 }

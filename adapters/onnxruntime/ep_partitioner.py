@@ -13,7 +13,10 @@ from onnx import helper
 
 from litenpu.common import HardwareConfig, LayerFlags, OpType
 from litenpu.compiler.packer import compile_onnx_to_package
-from adapters.executorch.aot_partitioner import can_partition_onnx_node
+try:
+    from litenpu.adapters.executorch.aot_partitioner import can_partition_onnx_node
+except ImportError:
+    from adapters.executorch.aot_partitioner import can_partition_onnx_node
 
 LITENPU_CUSTOM_OP_DOMAIN = "com.litenpu"
 LITENPU_CUSTOM_OP_NAME   = "LiteNPUSubgraph"
@@ -65,7 +68,7 @@ def _build_subgraph_model(
     extra_seen: set[int] = set()
     for n in nodes:
         for inp in n.input:
-            if not inp or inp in idx_set:
+            if not inp:
                 continue
             p_idx = producer_of.get(inp)
             if p_idx is None or p_idx in idx_set or p_idx in extra_seen:
@@ -196,6 +199,7 @@ def partition_onnx_for_litenpu(
     hw_config: HardwareConfig = HardwareConfig(),
     fallback_policy: str = "disabled",
     min_nodes: int = 1,
+    device_uri: str | None = None,
 ) -> onnx.ModelProto:
     """Partition an ONNX model into `com.litenpu::LiteNPUSubgraph` CustomOp nodes + CPU EP nodes."""
     orig = onnx.load(onnx_model) if isinstance(onnx_model, str) else deepcopy(onnx_model)
@@ -231,6 +235,7 @@ def partition_onnx_for_litenpu(
     clusters = _find_convex_clusters(graph, eligible)
     replacements: dict[int, onnx.NodeProto] = {}
     replaced_indices: set[int] = set()
+    preserved_vi_names: set[str] = set()
     sub_count = 0
 
     for cluster in clusters:
@@ -255,7 +260,11 @@ def partition_onnx_for_litenpu(
 
         sub_model, sub_ins, sub_outs = extracted
         try:
-            compiled = compile_onnx_to_package(sub_model, hw_config=hw_config)
+            compiled = compile_onnx_to_package(
+                sub_model,
+                hw_config=hw_config,
+                include_io_bindings=True,
+            )
         except Exception:
             continue
 
@@ -268,19 +277,36 @@ def partition_onnx_for_litenpu(
             if has_cpu_layer:
                 continue
 
+        pkg_tensor_attr = helper.make_tensor(
+            name="litenpu_pkg_tensor",
+            data_type=onnx.TensorProto.UINT8,
+            dims=[len(compiled.pkg_bytes)],
+            vals=compiled.pkg_bytes,
+            raw=True,
+        )
+        node_attrs: dict[str, object] = {
+            "litenpu_pkg_blob": compiled.pkg_bytes,
+            "litenpu_pkg_tensor": pkg_tensor_attr,
+            "fallback_policy": str(fallback_policy),
+            "required_features": int(compiled.header.required_features),
+            "num_layers": int(compiled.header.num_layers),
+            "arena_bytes": int(compiled.header.arena_bytes),
+        }
+        if device_uri is not None and str(device_uri).strip():
+            node_attrs["device_uri"] = str(device_uri).strip()
+
         custom_node = helper.make_node(
             LITENPU_CUSTOM_OP_NAME,
             inputs=sub_ins,
             outputs=sub_outs,
             name=f"LiteNPUSubgraph_{sub_count}",
             domain=LITENPU_CUSTOM_OP_DOMAIN,
-            litenpu_pkg_blob=compiled.pkg_bytes,
-            required_features=int(compiled.header.required_features),
-            num_layers=int(compiled.header.num_layers),
-            arena_bytes=int(compiled.header.arena_bytes),
+            **node_attrs,
         )
         replacements[cluster[-1]] = custom_node
         replaced_indices.update(cluster)
+        preserved_vi_names.update(sub_ins)
+        preserved_vi_names.update(sub_outs)
         sub_count += 1
 
     if sub_count == 0:
@@ -300,9 +326,27 @@ def partition_onnx_for_litenpu(
         for inp in node.input:
             if inp:
                 used_names.add(inp)
+        for out in node.output:
+            if out:
+                used_names.add(out)
     kept_inits = [
         deepcopy(init) for init in graph.initializer if init.name in used_names
     ]
+
+    graph_io_names = {i.name for i in graph.input if i.name} | graph_outputs
+    new_value_info: list[onnx.ValueInfoProto] = []
+    seen_vi: set[str] = set()
+    for vi in graph.value_info:
+        if vi.name and vi.name not in seen_vi and vi.name not in graph_io_names:
+            if vi.name in used_names or vi.name in preserved_vi_names:
+                new_value_info.append(deepcopy(vi))
+                seen_vi.add(vi.name)
+    for name in preserved_vi_names:
+        if name and name not in seen_vi and name not in graph_io_names:
+            vi = vi_map.get(name)
+            if vi is not None:
+                new_value_info.append(deepcopy(vi))
+                seen_vi.add(name)
 
     new_graph = helper.make_graph(
         nodes=new_nodes,
@@ -310,7 +354,7 @@ def partition_onnx_for_litenpu(
         inputs=[deepcopy(i) for i in graph.input],
         outputs=[deepcopy(o) for o in graph.output],
         initializer=kept_inits,
-        value_info=[deepcopy(vi) for vi in graph.value_info],
+        value_info=new_value_info,
     )
     opsets = [deepcopy(op) for op in model.opset_import]
     if not any(op.domain == LITENPU_CUSTOM_OP_DOMAIN for op in opsets):

@@ -1573,16 +1573,21 @@ IO_DIR_INPUT       = 0
 IO_DIR_OUTPUT      = 1
 IO_DIR_STATE_INOUT = 2
 
+IO_LAYOUT_RAW      = 0  # Row-major / NHWC / sequence / flat (no axis permutation)
+IO_LAYOUT_NCHW     = 1  # Logical [N, C, H, W] mapped to internal [N, H, W, C]
+IO_LAYOUT_NCL      = 2  # Logical [N, C, L] mapped to internal [N, L, C]
+
 
 @dataclass
 class PackageIOBinding:
     """64-byte little-endian I/O tensor binding descriptor stored in the optional package trailer.
 
-    `PackageHeader.reserved_u8` stores `num_io_bindings` (`0` for standard 1-in/1-out packages; `1..127` places
-    that many 64-byte records at `trailer_off = align_up(max(64 + num_layers*64, weights_offset + weights_bytes,
-    epilogue_offset + epilogue_bytes), 64)` (see `package_trailer_layout`), inside the CRC32 range.
+    `PackageHeader.reserved_u8` stores `num_io_bindings` (`0` for legacy 1-in/1-out packages without trailer;
+    `1..127` places that many 64-byte records at `trailer_off = align_up(max(64 + num_layers*64,
+    weights_offset + weights_bytes, epilogue_offset + epilogue_bytes), 64)` (see `package_trailer_layout`),
+    inside the CRC32 range. Byte offset 60 (`reserved[0]`) encodes `layout` (`IO_LAYOUT_*`).
     """
-    STRUCT_FMT = "<BBBBIIIfIIII24s4x"
+    STRUCT_FMT = "<BBBBIIIfIIII24sB3x"
     SIZE_BYTES = 64
 
     direction:        int   = IO_DIR_INPUT
@@ -1598,6 +1603,7 @@ class PackageIOBinding:
     shape2:           int   = 1
     shape3:           int   = 1
     name:             str   = ""
+    layout:           int   = IO_LAYOUT_RAW
 
     def pack(self) -> bytes:
         assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
@@ -1619,6 +1625,7 @@ class PackageIOBinding:
             int(self.shape2) & 0xFFFFFFFF,
             int(self.shape3) & 0xFFFFFFFF,
             name_bytes,
+            int(self.layout) & 0xFF,
         )
 
     @classmethod
@@ -1630,6 +1637,7 @@ class PackageIOBinding:
         fields[2] = _from_s8_for_dtype(fields[2], dt)
         raw_name = fields[12]
         fields[12] = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        fields[13] = int(fields[13]) & 0xFF
         return cls(*fields)
 
 

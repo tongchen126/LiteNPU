@@ -110,6 +110,14 @@ typedef enum {
     LITENPU_IO_DIR_STATE_INOUT = 2
 } litenpu_io_dir_t;
 
+#ifndef LITENPU_IO_LAYOUT_RAW
+#define LITENPU_IO_LAYOUT_RAW     (0u)
+#define LITENPU_IO_LAYOUT_NCHW    (1u)
+#define LITENPU_IO_LAYOUT_NCL     (2u)
+#define LITENPU_IO_LAYOUT_NHWC    (3u)
+#define LITENPU_IO_LAYOUT_LOGICAL (4u)
+#endif
+
 typedef enum {
     LITENPU_BO_RAW     = 0,
     LITENPU_BO_WEIGHTS = 1,
@@ -225,6 +233,7 @@ typedef struct {
     float    scale;
     uint32_t shape[4];
     char     name[25];
+    uint8_t  layout;
 } litenpu_io_info_t;
 
 typedef struct {
@@ -258,6 +267,7 @@ typedef struct {
     litenpu_bo_t *bo;
     uint64_t      bo_offset;
     uint8_t       dtype;
+    uint8_t       layout;
     uint32_t      ndim;
     int64_t       shape[6];
     int64_t       byte_strides[6];
@@ -276,6 +286,7 @@ static inline void litenpu_tensor_view_init(litenpu_tensor_view_t *view)
     view->bo            = NULL;
     view->bo_offset     = 0ULL;
     view->dtype         = (uint8_t)LITENPU_DTYPE_INT8;
+    view->layout        = (uint8_t)LITENPU_IO_LAYOUT_RAW;
     view->ndim          = 0u;
     view->scale         = 0.0f;
     view->zero_point    = 0;

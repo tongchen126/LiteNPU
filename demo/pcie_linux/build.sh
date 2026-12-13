@@ -5,8 +5,12 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Host PCIe x86/ARM64 Linux FPGA accelerator & BIOS POST (`demo_post`) build script.
-# Requires `--target <PATH>` (unless `--reuse-soc-dir <DIR>` is specified).
+# Host PCIe x86/ARM64 Linux FPGA accelerator build script:
+#   - Elaborates/synthesizes any LiteX PCIe `--target` (or `--reuse-soc-dir`)
+#   - Builds `liblitenpu.{so,a}`, `litenpu_diag`, `demo_pcie_linux`, `post_linux`,
+#     and optional `litenpu_npu.ko` via `demo/pcie_linux/Makefile`
+#   - Stages capability-filtered POST packages (`post/`) and ONNX/representative
+#     model bundle (`models/`) into `<OUT_DIR>`
 #
 
 set -euo pipefail
@@ -18,14 +22,27 @@ if [[ -f "${REPO_ROOT}/env.sh" ]]; then
     source "${REPO_ROOT}/env.sh"
 fi
 
-DEFAULT_OUT_DIR="${LITENPU_BUILD_DIR:-build}/demo_pcie_linux"
+_RAW_BUILD_DIR="${LITENPU_BUILD_DIR:-build}"
+if [[ "${_RAW_BUILD_DIR}" == /* ]]; then
+    DEFAULT_OUT_DIR="${_RAW_BUILD_DIR}/demo_pcie_linux"
+else
+    DEFAULT_OUT_DIR="${REPO_ROOT}/${_RAW_BUILD_DIR}/demo_pcie_linux"
+fi
 OUT_DIR="${OUTPUT_DIR:-${DEFAULT_OUT_DIR}}"
+
 TARGET_PY=""
 REUSE_SOC_DIR=""
+ONNX_PATH=""
+SAMPLES_N="4"
 HAS_CSR_CSV=0
 HAS_CSR_JSON=0
+CUSTOM_CSR_CSV=""
+CUSTOM_CSR_JSON=""
 WANT_GATEWARE=1
 SKIP_HOST_SW=0
+SKIP_KMOD=0
+SKIP_PACKAGES=0
+WITH_LEGACY_POST=0
 EXTRA_ARGS=()
 
 usage() {
@@ -33,27 +50,33 @@ usage() {
 Usage: $(basename "$0") --target <PATH> [OPTIONS...] [EXTRA_TARGET_ARGS...]
        $(basename "$0") --reuse-soc-dir <DIR> [OPTIONS...]
 
-Build a LiteNPU PCIe Linux FPGA accelerator target (exporting csr.csv,
-soc.json, and gateware) and compile liblitenpu.a + demo_post (BIOS-style
-0-ULP + GOPS Power-On Self-Test) into <OUT_DIR>.
+Build a LiteNPU PCIe Linux FPGA accelerator bundle (csr.csv, soc.json, optional
+fpga.bit, liblitenpu.{so,a}, litenpu_diag, demo_pcie_linux, post_linux, optional
+litenpu_npu.ko, and staged post/ + models/ packages) into <OUT_DIR>.
 
 Board-Swapping & Target Selection:
   --target <PATH>              LiteX PCIe SoC target Python script
                                (REQUIRED unless --reuse-soc-dir is specified).
-                               Swap boards cleanly by pointing --target to any
-                               board-compatible LiteX PCIe target script without
-                               modifying build.sh or runtime code.
                                Example: --target targets/xc7k70t_litenpu_pcie.py
   --reuse-soc-dir <DIR>        Skip target elaboration/synthesis and reuse an
                                existing LiteX PCIe build directory (copies
                                csr.csv, soc.json, fpga.bit if present, then
-                               builds liblitenpu.a + demo_post).
+                               builds the PCIe Linux software/package bundle).
   --output-dir <DIR>           Build output directory
                                (default: ${DEFAULT_OUT_DIR}, or \$OUTPUT_DIR).
   --no-compile-gateware        Elaborate PCIe SoC Verilog + csr.csv + soc.json
-                               only; skip Vivado bitstream synthesis/PnR (still
-                               builds liblitenpu.a + demo_post).
-  --skip-host-build            Skip building liblitenpu.a and demo_post.
+                               only; skip Vivado bitstream synthesis/PnR.
+  --no-compile                 Alias for --no-compile-gateware.
+  --skip-host-build            Skip building driver, apps, kmod, and packages.
+  --skip-kmod                  Skip building kernel module litenpu_npu.ko.
+  --skip-packages              Skip generating post/ and models/ packages.
+  --with-legacy-post           Also build legacy static demo_post binary.
+
+Model & Package Options:
+  --onnx <PATH>                Optional quantized .onnx or precompiled .pkg.bin
+                               to stage into <OUT_DIR>/models/model.pkg.bin
+                               (default: auto-builds hardware-matched QDQ ONNX).
+  --samples <N>                Number of golden samples in samples.bin (default: 4).
 
 LiteNPU Hardware Architecture Flags (forwarded to <TARGET_PY> --build):
   --features <EXPR>            HWFeature capability bitmask preset or expression
@@ -82,20 +105,22 @@ LiteNPU Hardware Architecture Flags (forwarded to <TARGET_PY> --build):
                                LayerNorm/RMSNorm/Softmax (default: 4096).
                                Affects BRAM allocation when TRANSFORMER is enabled.
   --npu-clk-freq <HZ>          Async TileEngine clock frequency in Hz (default:
-                               133333333.0 on xc7k70t_litenpu_pcie.py; 0 = sync).
+                               125000000.0 on xc7k70t_litenpu_pcie.py; 0 = sync).
                                Decouples NPU Fmax from PCIe/sys_clk via CDC.
   --sys-clk-freq <HZ>          SoC system/DDR2/AXI clock frequency in Hz
                                (default: 100e6). Affects DDR2/PCIe bridge timing.
   -h, --help                   Show this help message and exit.
 
 Software Build Environment Variables:
-  CROSS_CC / CC                C compiler for liblitenpu.a + demo_post (default:
+  CROSS_CC / CC                C compiler for driver and apps (default:
                                \${CC:-gcc}; e.g. CROSS_CC=aarch64-linux-gnu-gcc).
   CROSS_AR / AR                Archiver tool (default: derived or \${AR:-ar}).
+  KDIR                         Kernel headers/build dir for kmod (default:
+                               /lib/modules/\$(uname -r)/build).
 
 Examples:
-  $(basename "$0") --target targets/xc7k70t_litenpu_pcie.py --features FULL --nlanes 4 --no-compile-gateware
-  $(basename "$0") --reuse-soc-dir build/pcie_soc --output-dir build/pcie_bundle
+  $(basename "$0") --target targets/xc7k70t_litenpu_pcie.py --features CNN --no-compile-gateware
+  $(basename "$0") --reuse-soc-dir build/pcie_prod_cnn_125m --output-dir build/demo_pcie_linux
 EOF
 }
 
@@ -139,6 +164,24 @@ while [[ $# -gt 0 ]]; do
             OUT_DIR="${1#*=}"
             shift
             ;;
+        --onnx)
+            require_arg "$#" "$1"
+            ONNX_PATH="$2"
+            shift 2
+            ;;
+        --onnx=*)
+            ONNX_PATH="${1#*=}"
+            shift
+            ;;
+        --samples)
+            require_arg "$#" "$1"
+            SAMPLES_N="$2"
+            shift 2
+            ;;
+        --samples=*)
+            SAMPLES_N="${1#*=}"
+            shift
+            ;;
         --features|--num-cores|--tile-m|--tile-n|--tile-k|--simd-k|--lanes-n|\
         --onchip-arena-kb|--norm-max-row-bytes|--npu-clk-freq|--sys-clk-freq)
             require_arg "$#" "$1"
@@ -150,19 +193,35 @@ while [[ $# -gt 0 ]]; do
             EXTRA_ARGS+=("$1")
             shift
             ;;
-        --csr-csv|--csr-csv=*)
+        --csr-csv)
+            require_arg "$#" "$1"
             HAS_CSR_CSV=1
+            CUSTOM_CSR_CSV="$2"
+            EXTRA_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --csr-csv=*)
+            HAS_CSR_CSV=1
+            CUSTOM_CSR_CSV="${1#*=}"
             EXTRA_ARGS+=("$1")
             shift
             ;;
-        --csr-json|--csr-json=*)
+        --csr-json)
+            require_arg "$#" "$1"
             HAS_CSR_JSON=1
+            CUSTOM_CSR_JSON="$2"
+            EXTRA_ARGS+=("$1" "$2")
+            shift 2
+            ;;
+        --csr-json=*)
+            HAS_CSR_JSON=1
+            CUSTOM_CSR_JSON="${1#*=}"
             EXTRA_ARGS+=("$1")
             shift
             ;;
         --no-compile)
             WANT_GATEWARE=0
-            EXTRA_ARGS+=("$1")
+            EXTRA_ARGS+=("--no-compile-gateware")
             shift
             ;;
         --no-compile-gateware)
@@ -172,6 +231,18 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-host-build)
             SKIP_HOST_SW=1
+            shift
+            ;;
+        --skip-kmod)
+            SKIP_KMOD=1
+            shift
+            ;;
+        --skip-packages)
+            SKIP_PACKAGES=1
+            shift
+            ;;
+        --with-legacy-post)
+            WITH_LEGACY_POST=1
             shift
             ;;
         *)
@@ -196,6 +267,11 @@ if [[ -z "${REUSE_SOC_DIR}" ]]; then
         echo "Error: PCIe target script not found: ${TARGET_PY}" >&2
         exit 1
     fi
+fi
+
+if [[ -n "${ONNX_PATH}" && ! -f "${ONNX_PATH}" ]]; then
+    echo "Error: --onnx model file not found: ${ONNX_PATH}" >&2
+    exit 1
 fi
 
 mkdir -p "${OUT_DIR}"
@@ -244,8 +320,25 @@ else
     if [[ "${HAS_CSR_JSON}" -eq 0 ]]; then
         CMD+=(--csr-json "${OUT_DIR}/soc.json")
     fi
-    CMD+=("${EXTRA_ARGS[@]}")
+    if [[ "${#EXTRA_ARGS[@]}" -gt 0 ]]; then
+        CMD+=("${EXTRA_ARGS[@]}")
+    fi
     "${CMD[@]}"
+
+    if [[ -n "${CUSTOM_CSR_CSV}" ]]; then
+        if [[ -f "${CUSTOM_CSR_CSV}" ]]; then
+            copy_if_distinct "${CUSTOM_CSR_CSV}" "${OUT_DIR}/csr.csv"
+        elif [[ -f "${OUT_DIR}/${CUSTOM_CSR_CSV}" ]]; then
+            copy_if_distinct "${OUT_DIR}/${CUSTOM_CSR_CSV}" "${OUT_DIR}/csr.csv"
+        fi
+    fi
+    if [[ -n "${CUSTOM_CSR_JSON}" ]]; then
+        if [[ -f "${CUSTOM_CSR_JSON}" ]]; then
+            copy_if_distinct "${CUSTOM_CSR_JSON}" "${OUT_DIR}/soc.json"
+        elif [[ -f "${OUT_DIR}/${CUSTOM_CSR_JSON}" ]]; then
+            copy_if_distinct "${OUT_DIR}/${CUSTOM_CSR_JSON}" "${OUT_DIR}/soc.json"
+        fi
+    fi
 
     if [[ -d "${OUT_DIR}/gateware" ]]; then
         BIT_CAND="$(find "${OUT_DIR}/gateware" -maxdepth 1 -type f -name '*.bit' | sort | head -n 1 || true)"
@@ -266,31 +359,75 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
     fi
 
     if command -v "${BUILD_CC}" >/dev/null 2>&1; then
-        echo "[build.sh] Building liblitenpu.a and demo_post with CC=${BUILD_CC}"
-        make -C "${REPO_ROOT}/driver" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" all
-        mkdir -p "${OUT_DIR}/obj_post"
-        "${BUILD_CC}" -std=c99 -O2 -Wall -Wextra -Werror \
-            -I"${REPO_ROOT}/driver/include" \
-            -I"${REPO_ROOT}/driver/include/internal" \
-            -I"${REPO_ROOT}/driver/common" \
-            -I"${REPO_ROOT}/demo/app_common" \
-            -c "${REPO_ROOT}/demo/app_common/litenpu_demo_suite.c" \
-            -o "${OUT_DIR}/obj_post/litenpu_demo_suite.o"
-        "${BUILD_CC}" -std=c11 -O2 -Wall -Wextra -Werror \
-            -I"${REPO_ROOT}/driver/include" \
-            -I"${REPO_ROOT}/driver/include/internal" \
-            -I"${REPO_ROOT}/driver/common" \
-            -I"${REPO_ROOT}/demo/app_common" \
-            -c "${REPO_ROOT}/demo/app_common/post_host_main.c" \
-            -o "${OUT_DIR}/obj_post/post_host_main.o"
-        "${BUILD_CC}" -O2 \
-            "${OUT_DIR}/obj_post/post_host_main.o" \
-            "${OUT_DIR}/obj_post/litenpu_demo_suite.o" \
-            "${OUT_DIR}/liblitenpu.a" \
-            -pthread -lm \
-            -o "${OUT_DIR}/demo_post"
+        echo "[build.sh] Building liblitenpu.{so,a}, litenpu_diag, demo_pcie_linux, post_linux with CC=${BUILD_CC}"
+        make -C "${SCRIPT_DIR}" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" driver apps
+
+        KDIR_PATH="${KDIR:-/lib/modules/$(uname -r)/build}"
+        if [[ "${SKIP_KMOD}" -eq 0 ]]; then
+            if [[ -d "${KDIR_PATH}" ]]; then
+                echo "[build.sh] Building kernel module litenpu_npu.ko (KDIR=${KDIR_PATH})"
+                make -C "${SCRIPT_DIR}" OUT_DIR="${OUT_DIR}" KDIR="${KDIR_PATH}" kmod
+            else
+                echo "[build.sh] Notice: KDIR='${KDIR_PATH}' not found; skipping litenpu_npu.ko."
+            fi
+        fi
+
+        if [[ "${WITH_LEGACY_POST}" -eq 1 ]]; then
+            echo "[build.sh] Building legacy static demo_post"
+            mkdir -p "${OUT_DIR}/obj_post"
+            "${BUILD_CC}" -std=c99 -O2 -Wall -Wextra -Werror \
+                -I"${REPO_ROOT}/driver/include" \
+                -I"${REPO_ROOT}/driver/include/internal" \
+                -I"${REPO_ROOT}/driver/common" \
+                -I"${REPO_ROOT}/demo/app_common" \
+                -c "${REPO_ROOT}/demo/app_common/litenpu_demo_suite.c" \
+                -o "${OUT_DIR}/obj_post/litenpu_demo_suite.o"
+            "${BUILD_CC}" -std=c11 -O2 -Wall -Wextra -Werror \
+                -I"${REPO_ROOT}/driver/include" \
+                -I"${REPO_ROOT}/driver/include/internal" \
+                -I"${REPO_ROOT}/driver/common" \
+                -I"${REPO_ROOT}/demo/app_common" \
+                -c "${REPO_ROOT}/demo/app_common/post_host_main.c" \
+                -o "${OUT_DIR}/obj_post/post_host_main.o"
+            "${BUILD_CC}" -O2 \
+                "${OUT_DIR}/obj_post/post_host_main.o" \
+                "${OUT_DIR}/obj_post/litenpu_demo_suite.o" \
+                "${OUT_DIR}/liblitenpu.a" \
+                -pthread -lm \
+                -o "${OUT_DIR}/demo_post"
+        fi
     else
-        echo "[build.sh] Warning: compiler '${BUILD_CC}' not found on PATH; skipping demo_post build." >&2
+        echo "[build.sh] Warning: compiler '${BUILD_CC}' not found on PATH; skipping host software build." >&2
+    fi
+
+    if [[ "${SKIP_PACKAGES}" -eq 0 ]]; then
+        RV_SCRIPT_DIR="${REPO_ROOT}/demo/riscv_linux"
+        PY_PATH_ARG="${REPO_ROOT}/..${PYTHONPATH:+:${PYTHONPATH}}"
+        if [[ -f "${OUT_DIR}/csr.csv" ]] && PYTHONPATH="${PY_PATH_ARG}" "${PYTHON_BIN}" -c "import numpy, onnx, litenpu" >/dev/null 2>&1; then
+            echo "[build.sh] Preparing POST packages in ${OUT_DIR}/post"
+            PYTHONPATH="${PY_PATH_ARG}" "${PYTHON_BIN}" "${RV_SCRIPT_DIR}/prepare_post_packages.py" \
+                --csr-csv "${OUT_DIR}/csr.csv" \
+                --out-dir "${OUT_DIR}/post" \
+                --num-samples "${SAMPLES_N}"
+
+            echo "[build.sh] Preparing model bundle in ${OUT_DIR}/models"
+            MODEL_CMD=(
+                "${PYTHON_BIN}" "${RV_SCRIPT_DIR}/prepare_model_bundle.py"
+                --csr-csv "${OUT_DIR}/csr.csv"
+                --out-dir "${OUT_DIR}/models"
+                --num-samples "${SAMPLES_N}"
+            )
+            if [[ -n "${ONNX_PATH}" ]]; then
+                MODEL_CMD+=(--onnx "${ONNX_PATH}")
+            fi
+            PYTHONPATH="${PY_PATH_ARG}" "${MODEL_CMD[@]}"
+        elif [[ -f "${OUT_DIR}/soc.json" ]] && PYTHONPATH="${PY_PATH_ARG}" "${PYTHON_BIN}" -c "import numpy, onnx, litenpu" >/dev/null 2>&1; then
+            echo "[build.sh] Preparing POST packages in ${OUT_DIR}/post from soc.json"
+            PYTHONPATH="${PY_PATH_ARG}" "${PYTHON_BIN}" "${RV_SCRIPT_DIR}/prepare_post_packages.py" \
+                --soc-json "${OUT_DIR}/soc.json" \
+                --out-dir "${OUT_DIR}/post" \
+                --num-samples "${SAMPLES_N}"
+        fi
     fi
 fi
 

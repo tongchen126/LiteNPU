@@ -11,7 +11,7 @@
 #
 # Architecture:
 #   - Offline-Safe Clocking (`_CRG`): Drives `cd_sys` (100 MHz), DDR2 (`cd_sys2x`, `cd_sys2x_dqs`,
-#     `cd_idelay` 200 MHz), and asynchronous `cd_npu` (default 133.33 MHz) from onboard `clk200`
+#     `cd_idelay` 200 MHz), and asynchronous `cd_npu` (default 125.0 MHz) from onboard `clk200`
 #     (`S7MMCM(speedgrade=-1)`), so the board boots, calibrates 32-bit DDR2-800 (256 MiB), and
 #     passes its onboard 0-ULP `CommandRing v2` self-test even before PCIe slot enumeration.
 #   - Minimal Cacheless Boot Micro-Core (`VexRiscv_Min`, `l2_size=0`, J7 UART 115200): Executes
@@ -121,17 +121,44 @@ class _CRG(LiteXModule):
 # LiteNPUPCIeSoC -----------------------------------------------------------------------------------
 
 class LiteNPUPCIeSoC(SoCCore):
+    csr_map = {
+        "ctrl":           0,   # 0x0000
+        "ddrphy":         1,   # 0x0800
+        "identifier_mem": 2,   # 0x1000
+        "leds":           3,   # 0x1800
+        "litenpu":        4,   # 0x2000
+        "pcie_dma0":      5,   # 0x2800
+        "pcie_msi":       6,   # 0x3000
+        "pcie_phy":       7,   # 0x3800
+        "sdram":          8,   # 0x4000
+        "timer0":         9,   # 0x4800
+        "uart":           10,  # 0x5000
+        "vram_dma":       11,  # 0x5800
+        "xadc":           12,  # 0x6000
+        "dna":            13,  # 0x6800
+        "switches":       14,  # 0x7000
+        "spiflash":       15,  # 0x7800
+        "litenpu1":       16,  # 0x8000
+        "litenpu2":       17,  # 0x8800
+        "litenpu3":       18,  # 0x9000
+        "litenpu4":       19,  # 0x9800
+        "litenpu5":       20,  # 0xA000
+        "litenpu6":       21,  # 0xA800
+        "litenpu7":       22,  # 0xB000
+    }
+
     def __init__(
         self,
         toolchain            = "vivado",
         sys_clk_freq         = 100e6,
-        npu_clk_freq         = 133333333.0,
+        npu_clk_freq         = 125e6,
         ddram_width          = 32,
         nlanes               = 4,
         pcie_dma_addr_width  = 64,
         dma_buffering_depth  = 1024,
-        max_pending_requests = 4,
+        max_pending_requests = 8,
         msi_rearm_cycles     = 100000,
+        num_cores            = 1,
         features             = "CNN",
         tile_m               = 16,
         tile_n               = 16,
@@ -159,8 +186,18 @@ class LiteNPUPCIeSoC(SoCCore):
             raise ValueError(f"Unsupported PCIe nlanes={nlanes}; expected 1, 2, or 4.")
         if pcie_dma_addr_width not in (32, 64):
             raise ValueError(f"Unsupported pcie_dma_addr_width={pcie_dma_addr_width}; expected 32 or 64.")
+        if isinstance(num_cores, bool) or not (1 <= int(num_cores) <= 8):
+            raise ValueError(f"Unsupported num_cores={num_cores}; expected integer in 1..8.")
+        num_cores = int(num_cores)
 
         platform           = xc7k70t_hyvision_pcie_opt01.Platform(toolchain=toolchain)
+        if toolchain == "vivado":
+            platform.toolchain.bitstream_commands = [
+                "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]",
+                "set_property BITSTREAM.CONFIG.SPI_BUSWIDTH 2 [current_design]",
+                "set_property BITSTREAM.CONFIG.CONFIGRATE 66 [current_design]",
+                "set_property BITSTREAM.CONFIG.SPI_FALL_EDGE YES [current_design]",
+            ]
         self.with_std_bios = bool(with_standard_bios)
 
         # CRG (Offline-Safe Onboard `clk200` MMCM) -------------------------------------------------
@@ -177,6 +214,7 @@ class LiteNPUPCIeSoC(SoCCore):
         kwargs.setdefault("l2_size",              0)
         kwargs.setdefault("integrated_rom_size",  0x8000)
         kwargs.setdefault("integrated_sram_size", 0x2000)
+        kwargs.setdefault("bus_arbiter",          "transaction")
         npu_tag = f" NPU-{eff_npu_freq/1e6:.1f}MHz" if self.crg.has_npu_cd else ""
         kwargs.setdefault(
             "ident",
@@ -291,37 +329,43 @@ class LiteNPUPCIeSoC(SoCCore):
                     o_DATAOUT               = pad,
                 )
 
-        # LiteNPU Hardware Tile Engine + Strided TensorDMA + On-Chip Scratchpad --------------------
-        add_litenpu(
-            self,
-            name                = "litenpu",
-            mode                = "native",
-            mem_is_device_local = True,
-            vram_bytes          = vram_bytes,
-            features            = features,
-            tile_m              = tile_m,
-            tile_n              = tile_n,
-            tile_k              = tile_k,
-            simd_k              = simd_k,
-            lanes_n             = lanes_n,
-            fifo_depth          = dma_fifo_depth,
-            onchip_arena_kb     = onchip_arena_kb,
-            phys_addr_width     = phys_addr_width,
-            clock_domain        = npu_cd,
-            npu_clk_freq        = eff_npu_freq,
-            with_irq            = False,
-            w4_dsp_lanes           = w4_dsp_lanes,
-            small_ram_style        = small_ram_style,
-            norm_max_row_bytes     = norm_max_row_bytes,
-            resize_max_pixel_bytes = resize_max_pixel_bytes,
-        )
+        # LiteNPU Hardware Tile Engine(s) + Strided TensorDMA + On-Chip Scratchpad -----------------
+        msis = {}
+        for core_idx in range(num_cores):
+            core_name = "litenpu" if core_idx == 0 else f"litenpu{core_idx}"
+            msi_name  = "litenpu_msi" if core_idx == 0 else f"litenpu_msi{core_idx}"
+            core = add_litenpu(
+                self,
+                name                = core_name,
+                mode                = "native",
+                mem_is_device_local = True,
+                vram_bytes          = vram_bytes,
+                features            = features,
+                tile_m              = tile_m,
+                tile_n              = tile_n,
+                tile_k              = tile_k,
+                simd_k              = simd_k,
+                lanes_n             = lanes_n,
+                fifo_depth          = dma_fifo_depth,
+                onchip_arena_kb     = onchip_arena_kb,
+                phys_addr_width     = phys_addr_width,
+                clock_domain        = npu_cd,
+                npu_clk_freq        = eff_npu_freq,
+                with_irq            = False,
+                w4_dsp_lanes           = w4_dsp_lanes,
+                small_ram_style        = small_ram_style,
+                norm_max_row_bytes     = norm_max_row_bytes,
+                resize_max_pixel_bytes = resize_max_pixel_bytes,
+            )
 
-        # Level-to-MSI Pulse Re-Arm Adapter (`LiteNPUCore.irq -> LitePCIeMSI`) ---------------------
-        self.litenpu_msi = MSIPulseRearmAdapter(
-            level_irq            = self.litenpu.irq,
-            w1c_ack_stb          = self.litenpu.engine.irq_status,
-            rearm_timeout_cycles = msi_rearm_cycles,
-        )
+            # Level-to-MSI Pulse Re-Arm Adapter (`LiteNPUCore.irq -> LitePCIeMSI`) -----------------
+            adapter = MSIPulseRearmAdapter(
+                level_irq            = core.irq,
+                w1c_ack_stb          = core.engine.irq_status,
+                rearm_timeout_cycles = msi_rearm_cycles,
+            )
+            setattr(self, msi_name, adapter)
+            msis[core_name.upper()] = adapter.msi_pulse
 
         # PCIe Gen2 Endpoint (`S7PCIEPHY` 128-bit, 1 MiB BAR0 CSR MMIO + 128-bit `LitePCIeDMA`) ----
         self.pcie_phy = S7PCIEPHY(
@@ -341,7 +385,7 @@ class LiteNPUPCIeSoC(SoCCore):
             dma_buffering_depth  = dma_buffering_depth,
             with_dma_loopback    = False,
             with_msi             = True,
-            msis                 = {"LITENPU": self.litenpu_msi.msi_pulse},
+            msis                 = msis,
         )
         # Note: `SoCCore.add_pcie()` adds false-path constraints between `cd_sys` and `cd_pcie`;
         # also isolate `cd_npu` from `cd_pcie` when asynchronous `cd_npu` is synthesized.
@@ -360,6 +404,7 @@ class LiteNPUPCIeSoC(SoCCore):
         )
         self.add_constant("LITENPU_PCIE_LANES",      nlanes)
         self.add_constant("LITENPU_PCIE_BAR0_BYTES", 0x10_0000)
+        self.add_constant("LITENPU_NUM_CORES",       num_cores)
 
         # SPI Flash --------------------------------------------------------------------------------
         if with_spi_flash:
@@ -423,13 +468,14 @@ def main():
     from litex.build.parser import LiteXArgumentParser
     parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency in Hz.")
-    parser.add_target_argument("--npu-clk-freq",           default=133333333.0, type=float,                             help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
+    parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                             help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")
     parser.add_target_argument("--nlanes",                 default=4, type=int, choices=[1, 2, 4],                      help="PCIe Gen2 lane count (1, 2, or 4).")
     parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64).")
     parser.add_target_argument("--dma-buffering-depth",    default=1024, type=int,                                      help="LitePCIeDMA stream buffering FIFO size in bytes.")
-    parser.add_target_argument("--max-pending-requests",   default=4, type=int,                                         help="Maximum in-flight PCIe non-posted read requests.")
+    parser.add_target_argument("--max-pending-requests",   default=8, type=int,                                         help="Maximum in-flight PCIe non-posted read requests.")
     parser.add_target_argument("--msi-rearm-cycles",       default=100000, type=int,                                    help="MSIPulseRearmAdapter fallback re-arm timeout in sys_clk cycles.")
+    parser.add_target_argument("--num-cores",              default=1, type=int,                                         help="Number of independent LiteNPU cores (1..8).")
     parser.add_target_argument("--features",               default="CNN", type=str,                                     help="LiteNPU HWFeature expression (e.g. CNN, CORE_BASE, FULL).")
     parser.add_target_argument("--tile-m",                 default=16, type=int,                                        help="TileEngine output-stationary M tile height.")
     parser.add_target_argument("--tile-n",                 default=16, type=int,                                        help="TileEngine output-stationary N tile width.")
@@ -460,6 +506,7 @@ def main():
         l2_size                              = 0,
         integrated_rom_size                  = 0x8000,
         integrated_sram_size                 = 0x2000,
+        bus_arbiter                          = "transaction",
         vivado_opt_directive                 = "Explore",
         vivado_place_directive               = "Explore",
         vivado_post_place_phys_opt_directive = "Explore",
@@ -478,6 +525,7 @@ def main():
         dma_buffering_depth    = args.dma_buffering_depth,
         max_pending_requests   = args.max_pending_requests,
         msi_rearm_cycles       = args.msi_rearm_cycles,
+        num_cores              = args.num_cores,
         features               = args.features,
         tile_m                 = args.tile_m,
         tile_n                 = args.tile_n,

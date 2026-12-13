@@ -223,48 +223,45 @@ int npu_kmem_alloc(struct npu_dev *nd, u64 size, u64 align,
 		   litenpu_dev_addr_t *dev_addr_out, void **host_ptr_out)
 {
 	struct npu_kmem_alloc *ka;
-	struct npu_bo tmp_bo;
+	u64 eff_align;
+	u64 alloc_sz;
 	int rc;
 
 	if (!nd || !dev_addr_out || !host_ptr_out || size == 0)
+		return -EINVAL;
+	if (!nd->transport || !nd->transport->bo_alloc)
+		return -ENODEV;
+
+	eff_align = max_t(u64, align, LITENPU_ALIGN_BYTES);
+	if ((eff_align & (eff_align - 1ULL)) != 0ULL)
+		return -EINVAL;
+
+	alloc_sz = ALIGN(size, eff_align);
+	if (alloc_sz < size)
 		return -EINVAL;
 
 	ka = kzalloc(sizeof(*ka), GFP_KERNEL);
 	if (!ka)
 		return -ENOMEM;
 
-	memset(&tmp_bo, 0, sizeof(tmp_bo));
-	tmp_bo.nd         = nd;
-	tmp_bo.size       = size;
-	tmp_bo.alloc_size = ALIGN(size, max_t(u64, align, LITENPU_ALIGN_BYTES));
-	tmp_bo.flags      = NPU_BO_FLAG_DEVICE_ONLY;
+	ka->bo.nd         = nd;
+	ka->bo.size       = size;
+	ka->bo.alloc_size = alloc_sz;
+	ka->bo.pool_off   = eff_align;
+	ka->bo.flags      = NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT;
 
-	if (nd->has_reserved_pool) {
-		rc = npu_pool_alloc_region(nd, tmp_bo.alloc_size, align,
-					   &tmp_bo.pool_off, &tmp_bo.phys_addr,
-					   &tmp_bo.dev_addr, &tmp_bo.kvaddr);
-	} else if (nd->transport->bo_alloc) {
-		rc = nd->transport->bo_alloc(nd, &tmp_bo);
-	} else {
-		rc = -ENODEV;
-	}
-
+	rc = nd->transport->bo_alloc(nd, &ka->bo);
 	if (rc) {
 		kfree(ka);
 		return rc;
 	}
 
-	ka->dev_addr  = tmp_bo.dev_addr;
-	ka->phys_addr = tmp_bo.phys_addr;
-	ka->size      = tmp_bo.alloc_size;
-	ka->kvaddr    = tmp_bo.kvaddr;
-
 	mutex_lock(&nd->pool_lock);
 	list_add(&ka->list, &nd->kmem_allocs);
 	mutex_unlock(&nd->pool_lock);
 
-	*dev_addr_out = tmp_bo.dev_addr;
-	*host_ptr_out = tmp_bo.kvaddr;
+	*dev_addr_out = ka->bo.dev_addr;
+	*host_ptr_out = ka->bo.kvaddr;
 	return 0;
 }
 
@@ -272,15 +269,16 @@ void npu_kmem_free(struct npu_dev *nd, litenpu_dev_addr_t dev_addr,
 		   void *host_ptr, u64 size)
 {
 	struct npu_kmem_alloc *ka, *tmp;
-	u64 pool_off;
 	bool found = false;
 
+	(void)host_ptr;
+	(void)size;
 	if (!nd || dev_addr == LITENPU_DEV_ADDR_INVALID)
 		return;
 
 	mutex_lock(&nd->pool_lock);
 	list_for_each_entry_safe(ka, tmp, &nd->kmem_allocs, list) {
-		if (ka->dev_addr == dev_addr) {
+		if (ka->bo.dev_addr == dev_addr) {
 			list_del(&ka->list);
 			found = true;
 			break;
@@ -291,24 +289,8 @@ void npu_kmem_free(struct npu_dev *nd, litenpu_dev_addr_t dev_addr,
 	if (!found)
 		return;
 
-	if (nd->has_reserved_pool) {
-		if (ka->phys_addr >= nd->pool_phys_base) {
-			pool_off = ka->phys_addr - nd->pool_phys_base;
-			npu_pool_free_region(nd, pool_off);
-		}
-	} else if (nd->transport->bo_free) {
-		struct npu_bo tmp_bo;
-
-		memset(&tmp_bo, 0, sizeof(tmp_bo));
-		tmp_bo.nd         = nd;
-		tmp_bo.dev_addr   = ka->dev_addr;
-		tmp_bo.phys_addr  = ka->phys_addr;
-		tmp_bo.alloc_size = ka->size;
-		tmp_bo.kvaddr     = ka->kvaddr;
-		tmp_bo.dma_handle = (dma_addr_t)ka->dev_addr;
-		tmp_bo.is_dma_alloc = true;
-		nd->transport->bo_free(nd, &tmp_bo);
-	}
+	if (nd->transport && nd->transport->bo_free)
+		nd->transport->bo_free(nd, &ka->bo);
 
 	kfree(ka);
 }

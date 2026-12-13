@@ -52,6 +52,14 @@ ADAPTER_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE
 ADAPTER_CXXFLAGS := -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(REPO_ROOT)/adapters/executorch $(EXTRA_CXXFLAGS)
 LDFLAGS_SHARED := -shared -fPIC -pthread -lm $(EXTRA_LDFLAGS)
 
+ORT_INCLUDE_DIR ?=
+ifneq ($(strip $(ORT_INCLUDE_DIR)),)
+  ORT_POISON_FLAG := $(shell $(CC) -Werror -Wpoison-system-directories -E -x c /dev/null -o /dev/null >/dev/null 2>&1 && echo -Wno-poison-system-directories)
+  ORT_CFLAGS := -I$(ORT_INCLUDE_DIR) $(ORT_POISON_FLAG)
+else
+  ORT_CFLAGS := $(shell pkg-config --cflags-only-I libonnxruntime 2>/dev/null)
+endif
+
 LIB_STATIC := $(OUT_DIR)/liblitenpu.a
 LIB_SHARED := $(OUT_DIR)/liblitenpu.so
 
@@ -100,8 +108,8 @@ $(DIAG_OBJ): $(DIAG_SRC) | $(OBJ_DIR)
 $(DIAG_BIN): $(DIAG_OBJ) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) -O2 -o $@ $(DIAG_OBJ) -L$(OUT_DIR) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../lib' -llitenpu -pthread -lm $(EXTRA_LDFLAGS)
 
-$(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) | $(OBJ_DIR)
-	$(CC) $(ADAPTER_CFLAGS) -I$(REPO_ROOT)/adapters/onnxruntime -c $< -o $@
+$(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) $(REPO_ROOT)/adapters/onnxruntime/litenpu_ort_custom_op.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
+	$(CC) $(ADAPTER_CFLAGS) $(ORT_CFLAGS) -I$(REPO_ROOT)/adapters/onnxruntime -c $< -o $@
 
 $(ORT_PLUGIN_SO): $(ORT_PLUGIN_OBJ) $(LIB_SHARED) | $(OUT_DIR)
 	$(CC) $(LDFLAGS_SHARED) -Wl,-rpath,'$$ORIGIN' -o $@ $(ORT_PLUGIN_OBJ) -L$(OUT_DIR) -llitenpu

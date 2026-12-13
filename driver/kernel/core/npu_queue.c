@@ -104,6 +104,7 @@ static void npu_sample_core_cycles(struct npu_dev *nd, u32 core_id,
 void npu_core_handle_irq(struct npu_dev *nd, u32 core_id)
 {
 	u32 status;
+	u32 iter;
 	bool handled = false;
 	unsigned long flags;
 
@@ -112,9 +113,9 @@ void npu_core_handle_irq(struct npu_dev *nd, u32 core_id)
 
 	/* Loop reading & W1C-writing IRQ_STATUS until 0 for edge-triggered PLIC safety. */
 	spin_lock_irqsave(&nd->irq_lock, flags);
-	for (;;) {
+	for (iter = 0u; iter < 16u; ++iter) {
 		status = nd->transport->reg_read32(nd, core_id, LITENPU_REG_IRQ_STATUS);
-		if ((status & LITENPU_IRQ_ALL_MASK) == 0u)
+		if (status == 0xFFFFFFFFu || (status & LITENPU_IRQ_ALL_MASK) == 0u)
 			break;
 		nd->transport->reg_write32(nd, core_id, LITENPU_REG_IRQ_STATUS,
 					   status & LITENPU_IRQ_ALL_MASK);
@@ -1081,18 +1082,20 @@ out_free:
 /* Fence Wait (`NPU_IOC_WAIT`) & `poll()` ------------------------------------------------------- */
 
 /* Caller holds `fe->lock`. */
-static void npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry *fe)
+static int npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry *fe)
 {
 	u32 i;
+	int first_err = 0;
 #ifdef NPU_USE_VEXRISCV_FLUSH
 	bool did_flush = false;
 #endif
 
 	if (!nd->transport->finish_for_cpu)
-		return;
+		return 0;
 
 	for (i = 0u; i < fe->num_bo_refs; ++i) {
 		struct npu_fence_bo_ref *r = &fe->bo_refs[i];
+		int rc;
 
 		if (r->bind_flags & NPU_BIND_NO_SYNC)
 			continue;
@@ -1103,13 +1106,17 @@ static void npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry
 			if (!nd->mem_is_device_local && nd->has_reserved_pool && did_flush)
 				continue;
 #endif
-			(void)nd->transport->finish_for_cpu(nd, r->bo, r->offset,
-							    r->len, LITENPU_SYNC_FROM_DEV);
+			rc = nd->transport->finish_for_cpu(nd, r->bo, r->offset,
+							   r->len, LITENPU_SYNC_FROM_DEV);
+			if (rc != 0 && first_err == 0)
+				first_err = rc;
 #ifdef NPU_USE_VEXRISCV_FLUSH
 			did_flush = true;
 #endif
 		}
 	}
+
+	return first_err;
 }
 
 long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
@@ -1198,10 +1205,12 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 
 	/* CPU cache sync exactly once, before *any* waiter reports completion. */
 	mutex_lock(&fe->lock);
-	if (!fe->cpu_synced) {
-		npu_finish_fence_cpu_sync(nd, fe);
-		fe->cpu_synced = true;
+	if (!fe->cpu_synced && first_err == 0) {
+		fe->cpu_sync_err = npu_finish_fence_cpu_sync(nd, fe);
+		fe->cpu_synced   = true;
 	}
+	if (first_err == 0)
+		first_err = fe->cpu_sync_err;
 	mutex_unlock(&fe->lock);
 
 	/* Exactly one waiter wins the unregister and drops the registration reference. */

@@ -198,3 +198,89 @@ linked dynamically against `liblitenpu.so` (`Makefile`):
    executes `litenpu_session_run()`, measures per-sample latency / `hw_cycles` /
    `stall_cycles` / `GOPS` + PLIC `irq_wakeups`, and asserts `max_ulp == 0`
    element-by-element against the `GoldenTileEmulator` outputs.
+
+---
+
+## `/dev/npu` Driver, Multi-Card Addressing, Layout Semantics & Framework Adapters
+
+### 1. Unified `litenpu_npu.ko` (`/dev/npu`) & Multi-Device URI Addressing
+
+- **`--npu-driver npu` (default)**: `demo/riscv_linux/build.sh` defaults to `--npu-driver npu`, emitting `litex,npu` Device-Tree bindings and compiling `litenpu_npu.ko` (`driver/kernel/bus/npu_platform.c` + shared `driver/kernel/core/`). Pass `--npu-driver uio` only for legacy `uio://` (`/dev/uio*`) bring-up.
+- **Multi-device / URI addressing**: `litenpu_diag --list` enumerates active `/dev/npu*` character devices and `/sys/class/npu/npu*/device`. Applications and adapters accept `npu://`, `npu://0`, `npu://1`, `npu:///dev/npu0`, or `LITENPU_DEVICE_URI`. Explicit absent indices (e.g., `npu://1` on a single-core/single-device SoC) strictly return `LITENPU_ERR_NOT_FOUND` without silent fallback.
+- **Shared kernel arbitration**: `litenpu_npu.ko` enforces per-fd BO isolation, runtime-tunable `per_fd_quota_bytes` via sysfs, multi-process concurrency (`--multiprocess`), and deterministic resource cleanup on `SIGKILL` (`--test-kill9`).
+
+### 2. Transparent `litenpu_tensor_view_t.layout` (`RAW` vs. `LOGICAL`)
+
+- `litenpu_tensor_view_init()` defaults `view.layout` to `LITENPU_IO_LAYOUT_RAW` (`0`), preserving **zero-copy raw NHWC/native** quantized buffer semantics for `demo_riscv_linux`, `post_linux`, and `demo_post`.
+- Framework adapters (`liblitenpu_ort.so` and `liblitenpu_et.a`) set `view.layout = LITENPU_IO_LAYOUT_LOGICAL` (`4`), enabling `litenpu_session` to perform transparent FP32 quantization/dequantization and `NCHW <-> NHWC` (4D) or `NCL <-> NLC` (3D) layout transposes driven by each `.pkg.bin` package's 64-byte `PackageIOBinding` metadata.
+
+### 3. ONNX Runtime Adapter (`liblitenpu_ort.so` & `ort_plugin_runner_c`) on RV32IMA
+
+Cross-compile `liblitenpu.so`, `liblitenpu_ort.so`, and the pure C99 `ort_plugin_runner_c` (`dlopen`s `liblitenpu_ort.so` and invokes `RegisterCustomOps` over a real-ABI `OrtApiBase`/`OrtApi` table without external ORT headers) using the cached `rv32ima-linux-musl-gcc` toolchain:
+
+```sh
+source env.sh
+make -C driver OUT_DIR=build/rv32_drv \
+    CC=build/riscv_linux_cache/bin/rv32ima-linux-musl-gcc \
+    AR=build/riscv_linux_cache/bin/rv32ima-linux-musl-ar \
+    all ort_plugin
+
+make -C adapters/onnxruntime OUT_DIR=build/rv32_ort DRV_DIR=build/rv32_drv \
+    CC=build/riscv_linux_cache/bin/rv32ima-linux-musl-gcc \
+    AR=build/riscv_linux_cache/bin/rv32ima-linux-musl-ar \
+    runner_c
+```
+
+Run under host `qemu-riscv32` (`mock://`) or inside FPGA RISC-V Linux (`npu://` after staging `liblitenpu.so`, `liblitenpu_ort.so`, `ort_plugin_runner_c`, and test vectors):
+
+```sh
+# Host qemu-riscv32 emulation check
+LD_LIBRARY_PATH=build/rv32_drv qemu-riscv32 -L build/riscv_linux_cache/sysroot \
+    build/rv32_ort/ort_plugin_runner_c \
+    --plugin build/rv32_drv/liblitenpu_ort.so \
+    --pkg build/rv32_ort/sub.pkg.bin \
+    --in build/rv32_ort/in_fp32.bin \
+    --ref build/rv32_ort/ref_fp32.bin \
+    --uri mock:// --tol 0.0
+
+# On-board FPGA RISC-V Linux execution
+LITENPU_DEVICE_URI=npu:// ./ort_plugin_runner_c \
+    --plugin ./liblitenpu_ort.so \
+    --pkg model.pkg.bin \
+    --in in_fp32.bin --ref ref_fp32.bin --tol 0.0
+```
+
+### 4. ExecuTorch Adapter (`liblitenpu_et.a` & `et_runner_rv32`) on RV32IMA
+
+Export `.pte` models on the host using `adapters/executorch/aot_partitioner.py` (`LiteNPUPartitioner` / `export_to_litenpu_pte` inside an isolated `${LITENPU_BUILD_DIR:-build}/et_venv`), then cross-compile ExecuTorch portable kernels, `liblitenpu_et.a`, and zero-RVC pure RV32IMA `et_runner_rv32` (backed by `adapters/executorch/rv32_cxx_abi.cpp` + `musl-rv32ima.specs` + pure `rv32ia` `libgcc.a`):
+
+```sh
+source env.sh
+./adapters/executorch/build_et_runtime.sh \
+    --arch rv32ima \
+    --driver-dir build/rv32_drv \
+    --output-dir build/rv32_et \
+    --rv32-cache-dir build/riscv_linux_cache \
+    --executorch-src build/executorch_src \
+    --python build/et_venv/bin/python
+```
+
+*(Requires the `build_system_images.sh` `rv32ima` sysroot/wrappers, `riscv64-unknown-elf-gcc`, and `riscv32-amd-linux-gnu-g++` via `LITEX_ENV_VIVADO` / `litenpu_source_vivado`.)*
+
+Run under host `qemu-riscv32` or on-board FPGA RISC-V Linux:
+
+```sh
+# Host qemu-riscv32 emulation check
+LITENPU_ALLOW_MOCK_FALLBACK=1 qemu-riscv32 -L build/riscv_linux_cache/sysroot \
+    build/rv32_et/et_runner_rv32 \
+    --pte build/rv32_et/model.pte \
+    --in build/rv32_et/in_0.bin \
+    --ref build/rv32_et/ref_0.bin \
+    --tol 0.0
+
+# On-board FPGA RISC-V Linux execution
+LITENPU_DEVICE_URI=npu:// ./et_runner_rv32 \
+    --pte model.pte --in in_0.bin --ref ref_0.bin --tol 0.0
+```
+
+- **Transcendental CPU fallback `libm` tolerance**: Delegated LiteNPU subgraphs remain strictly `0-ULP` across x86_64 and RV32IMA. On hybrid graphs whose ExecuTorch portable CPU fallback nodes invoke transcendental `libm` routines (such as `tanhf` for `aten::tanh.out`), RV32IMA `musl` `libm` and x86_64 `glibc` `libm` can differ by up to `1 ULP` (`~1e-7` float32) — pass `--tol 1e-6` when verifying against x86_64-generated FP32 golden references.

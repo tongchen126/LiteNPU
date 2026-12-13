@@ -2682,6 +2682,7 @@ static void runner_fill_io_info_from_binding(
         out->name[i] = b->name[i];
     }
     out->name[24] = '\0';
+    out->layout   = b->reserved[0];
 }
 
 /* Package Runner Creation & Plan Baking -------------------------------------------------------- */
@@ -4136,6 +4137,7 @@ int litenpu_runner_create(
         in0->scale            = 1.0f;
         in0->shape[0]         = hdr.input_bytes;
         litenpu_drv_memcpy(in0->name, "input", 6u);
+        in0->layout           = (uint8_t)LITENPU_IO_LAYOUT_RAW;
 
         out0->direction        = (uint8_t)LITENPU_IO_DIR_OUTPUT;
         out0->dtype            = hdr.output_dtype;
@@ -4147,6 +4149,7 @@ int litenpu_runner_create(
         out0->scale            = 1.0f;
         out0->shape[0]         = hdr.output_bytes;
         litenpu_drv_memcpy(out0->name, "output", 7u);
+        out0->layout           = (uint8_t)LITENPU_IO_LAYOUT_RAW;
     }
 
     /* Copy layer descriptors and evaluate per-layer HW feasibility */

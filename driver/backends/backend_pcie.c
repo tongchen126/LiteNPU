@@ -14,6 +14,7 @@
  *   - Waits for completion via eventfd/MSI or adaptive `nanosleep` polling + `CLOCK_MONOTONIC`.
  */
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -30,10 +31,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "linux_bdf.h"
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
 #include "litenpu_linux.h"
 
+#ifndef PCIE_SYSFS_PCI_DEVICES_DIR
+#define PCIE_SYSFS_PCI_DEVICES_DIR    "/sys/bus/pci/devices"
+#endif
 #define PCIE_XILINX_VENDOR_ID         0x10EEu
 #define PCIE_DEFAULT_BAR0_BYTES       0x00100000u
 #define PCIE_DEFAULT_CSR_STRIDE       0x00000800u
@@ -206,50 +211,100 @@ static void pcie_parse_uri(const char *uri, pcie_uri_opts_t *opts)
     }
 }
 
+static bool pcie_read_sysfs_u64(const char *path, uint64_t *val_out)
+{
+    int fd;
+    ssize_t n;
+    char buf[32];
+
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) {
+        return false;
+    }
+    buf[(size_t)n] = '\0';
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) {
+        buf[--n] = '\0';
+    }
+    return pcie_parse_u64(buf, val_out);
+}
+
+static int pcie_cmp_bdf_name(const void *a, const void *b)
+{
+    const char *sa = (const char *)a;
+    const char *sb = (const char *)b;
+    return strcmp(sa, sb);
+}
+
 static bool pcie_find_xilinx_sysfs_resource0(uint32_t target_idx, char *path_out, size_t cap)
 {
-    DIR *d = opendir("/sys/bus/pci/devices");
+    DIR *d = opendir(PCIE_SYSFS_PCI_DEVICES_DIR);
     struct dirent *ent;
-    uint32_t found_idx = 0u;
+    char (*bdfs)[64] = NULL;
+    size_t count = 0u;
+    size_t bdf_cap = 0u;
+    bool ok = false;
 
-    if (d == NULL) {
+    if (d == NULL || path_out == NULL || cap == 0u) {
+        if (d != NULL) {
+            closedir(d);
+        }
         return false;
     }
     while ((ent = readdir(d)) != NULL) {
-        char vpath[320], vbuf[32];
-        int fd;
-        ssize_t n;
+        char sys_path[512];
         uint64_t vendor = 0ULL;
+        uint64_t pci_class = 0ULL;
+        size_t nlen;
+        int sn;
 
         if (ent->d_name[0] == '.') {
             continue;
         }
-        snprintf(vpath, sizeof(vpath), "/sys/bus/pci/devices/%s/vendor", ent->d_name);
-        fd = open(vpath, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
+        nlen = strlen(ent->d_name);
+        if (nlen == 0u || nlen >= 64u) {
             continue;
         }
-        n = read(fd, vbuf, sizeof(vbuf) - 1u);
-        close(fd);
-        if (n <= 0) {
+        sn = snprintf(sys_path, sizeof(sys_path), "%s/%s/vendor", PCIE_SYSFS_PCI_DEVICES_DIR, ent->d_name);
+        if (sn < 0 || (size_t)sn >= sizeof(sys_path) ||
+            !pcie_read_sysfs_u64(sys_path, &vendor) ||
+            vendor != (uint64_t)PCIE_XILINX_VENDOR_ID) {
             continue;
         }
-        vbuf[(size_t)n] = '\0';
-        while (n > 0 && (vbuf[n - 1] == '\n' || vbuf[n - 1] == '\r')) {
-            vbuf[--n] = '\0';
-        }
-        if (!pcie_parse_u64(vbuf, &vendor) || vendor != (uint64_t)PCIE_XILINX_VENDOR_ID) {
+        sn = snprintf(sys_path, sizeof(sys_path), "%s/%s/class", PCIE_SYSFS_PCI_DEVICES_DIR, ent->d_name);
+        if (sn < 0 || (size_t)sn >= sizeof(sys_path) ||
+            !pcie_read_sysfs_u64(sys_path, &pci_class) ||
+            ((pci_class >> 16) & 0xFFULL) == 0x06ULL) {
             continue;
         }
-        if (found_idx == target_idx) {
-            snprintf(path_out, cap, "/sys/bus/pci/devices/%s/resource0", ent->d_name);
-            closedir(d);
-            return true;
+        if (count >= bdf_cap) {
+            size_t new_cap = (bdf_cap == 0u) ? 16u : (bdf_cap * 2u);
+            char (*nb)[64] = (char (*)[64])realloc(bdfs, new_cap * sizeof(*bdfs));
+            if (nb == NULL) {
+                free(bdfs);
+                closedir(d);
+                return false;
+            }
+            bdfs = nb;
+            bdf_cap = new_cap;
         }
-        found_idx += 1u;
+        memcpy(bdfs[count], ent->d_name, nlen + 1u);
+        count += 1u;
     }
     closedir(d);
-    return false;
+
+    if (count > 0u && (size_t)target_idx < count) {
+        int sn;
+        qsort(bdfs, count, sizeof(bdfs[0]), pcie_cmp_bdf_name);
+        sn = snprintf(path_out, cap, "%s/%s/resource0", PCIE_SYSFS_PCI_DEVICES_DIR, bdfs[target_idx]);
+        ok = (sn > 0 && (size_t)sn < cap);
+    }
+    free(bdfs);
+    return ok;
 }
 
 static bool pcie_bank_looks_like_litenpu(const volatile uint8_t *bank)
@@ -363,12 +418,23 @@ static int pcie_open(const char *uri, const void *backend_cfg, void **bctx_out)
     } else if (opts.target[0] == '/') {
         snprintf(resolved_bar0, sizeof(resolved_bar0), "%s", opts.target);
     } else if (strchr(opts.target, ':') != NULL || strchr(opts.target, '.') != NULL) {
-        snprintf(resolved_bar0, sizeof(resolved_bar0),
-                 "/sys/bus/pci/devices/%s/resource0", opts.target);
+        char norm_bdf[32];
+        int sn;
+        if (!litenpu_linux_normalize_bdf(opts.target, strlen(opts.target), norm_bdf, sizeof(norm_bdf))) {
+            pcie_close(ctx);
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        sn = snprintf(resolved_bar0, sizeof(resolved_bar0),
+                      "%s/%s/resource0", PCIE_SYSFS_PCI_DEVICES_DIR, norm_bdf);
+        if (sn < 0 || (size_t)sn >= sizeof(resolved_bar0)) {
+            pcie_close(ctx);
+            return LITENPU_ERR_INVALID_ARG;
+        }
     } else {
         uint64_t idx = 0ULL;
-        if (opts.target[0] != '\0') {
-            (void)pcie_parse_u64(opts.target, &idx);
+        if (opts.target[0] != '\0' && !pcie_parse_u64(opts.target, &idx)) {
+            pcie_close(ctx);
+            return LITENPU_ERR_INVALID_ARG;
         }
         snprintf(resolved_bar0, sizeof(resolved_bar0), "/dev/litenpu_pcie%llu", (unsigned long long)idx);
         if (access(resolved_bar0, R_OK | W_OK) != 0) {
@@ -384,7 +450,11 @@ static int pcie_open(const char *uri, const void *backend_cfg, void **bctx_out)
 
     ctx->bar0_fd = open(resolved_bar0, O_RDWR | O_CLOEXEC);
     if (ctx->bar0_fd < 0) {
+        int err = errno;
         pcie_close(ctx);
+        if (err == ENOENT || err == ENXIO || err == ENODEV) {
+            return LITENPU_ERR_NOT_FOUND;
+        }
         return LITENPU_ERR_IO;
     }
 
@@ -420,6 +490,14 @@ static int pcie_open(const char *uri, const void *backend_cfg, void **bctx_out)
     } else {
         uint32_t scan_limit = (ctx->bar0_size > 0x40000u) ? 0x40000u : (uint32_t)ctx->bar0_size;
         uint32_t off;
+        if (ctx->bar0_size >= 8u) {
+            uint32_t probe0 = *(volatile const uint32_t *)(ctx->bar0_map + 0x0000u);
+            uint32_t probe1 = *(volatile const uint32_t *)(ctx->bar0_map + 0x0004u);
+            if (probe0 == 0xFFFFFFFFu && probe1 == 0xFFFFFFFFu) {
+                pcie_close(ctx);
+                return LITENPU_ERR_IO;
+            }
+        }
         for (off = 0u;
              (off + LITENPU_REG_BANK_BYTES) <= scan_limit && ctx->num_cores < max_cores;
              off += opts.csr_stride) {

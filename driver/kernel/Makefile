@@ -40,6 +40,7 @@ endif
 
 CORE_SRCS    := $(sort $(wildcard $(HERE)/core/*.c $(HERE)/core/*.h))
 BUS_SRCS     := $(sort $(wildcard $(HERE)/bus/*.c))
+HAS_PCI_BUS  := $(if $(wildcard $(HERE)/bus/npu_pci.c),1,0)
 UAPI_SRCS    := $(HERE)/include/uapi/litenpu.h
 DRV_INC_SRCS := $(sort $(wildcard $(REPO_ROOT)/driver/include/internal/*.h))
 COMMON_SRCS  := \
@@ -64,7 +65,7 @@ $(STAGE_DIR)/.staged: $(ALL_INPUTS)
 		$(STAGE_DIR)/common
 	@cp -f $(HERE)/include/uapi/litenpu.h $(STAGE_DIR)/include/uapi/
 	@cp -f $(HERE)/core/*.h $(HERE)/core/*.c $(STAGE_DIR)/core/
-	@cp -f $(HERE)/bus/npu_platform.c $(STAGE_DIR)/bus/
+	@if [ -n "$(strip $(BUS_SRCS))" ]; then cp -f $(BUS_SRCS) $(STAGE_DIR)/bus/; fi
 	@cp -f $(REPO_ROOT)/driver/include/internal/*.h $(STAGE_DIR)/drv_include/
 	@cp -f $(REPO_ROOT)/driver/common/litenpu_internal.h $(STAGE_DIR)/common/
 	@cp -f $(REPO_ROOT)/driver/common/litenpu_bo.c $(STAGE_DIR)/common/
@@ -77,11 +78,17 @@ $(STAGE_DIR)/.staged: $(ALL_INPUTS)
 		printf '%s\n' '	core/npu_graph.o \'; \
 		printf '%s\n' '	core/npu_queue.o \'; \
 		printf '%s\n' '	core/npu_ops.o \'; \
-		printf '%s\n' '	bus/npu_platform.o \'; \
 		printf '%s\n' '	common/litenpu_bo.o \'; \
 		printf '%s\n' '	common/litenpu_scheduler.o'; \
+		printf '%s\n' 'litenpu_npu-$$(CONFIG_OF) += bus/npu_platform.o'; \
+		if [ "$(HAS_PCI_BUS)" = "1" ]; then \
+			printf '%s\n' 'litenpu_npu-$$(CONFIG_PCI) += bus/npu_pci.o'; \
+		fi; \
 		printf '%s\n' ''; \
 		printf '%s\n' 'ccflags-y := -DLITENPU_FREESTANDING=1 -D__KERNEL__ \'; \
+		if [ "$(HAS_PCI_BUS)" = "1" ]; then \
+			printf '%s\n' '	-DLITENPU_ENABLE_PCI_BUS=1 \'; \
+		fi; \
 		printf '%s\n' '	-DLITENPU_DEFAULT_MAX_DEVICES=1 \'; \
 		printf '%s\n' '	-DLITENPU_DEFAULT_BO_SLOTS=4 \'; \
 		printf '%s\n' '	-DLITENPU_DEFAULT_JOB_SLOTS=4 \'; \

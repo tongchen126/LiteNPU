@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "litenpu.h"
@@ -28,13 +29,14 @@
 static void diag_print_usage(const char *prog)
 {
     printf(
-        "Usage: %s [--uri <URI>] [--memtest-kb <KB>] [--no-irq] [-h|--help]\n"
+        "Usage: %s [--list] [--uri <URI>] [--memtest-kb <KB>] [--no-irq] [-h|--help]\n"
         "\n"
         "Inspect LiteNPU device capabilities, runtime telemetry, optional sysfs/XADC\n"
         "attributes, and run a Buffer Object sync round-trip memory test.\n"
         "\n"
         "Options:\n"
-        "  --uri <URI>          Device URI (e.g. npu://, uio://, pcie://, mock://)\n"
+        "  --list               Enumerate all installed LiteNPU cards (/dev/npu* + PCI BDF)\n"
+        "  --uri <URI>          Device URI (e.g. npu://, npu://0, npu://1f:00.0, uio://, pcie://, mock://)\n"
         "                       If omitted, auto-probes: npu:// -> uio:// -> pcie:// -> mock://\n"
         "  --memtest-kb <KB>    BO sync round-trip test size in KiB (default: 64, 0=skip)\n"
         "  --no-irq             Disable interrupt-driven wait on open\n"
@@ -430,6 +432,206 @@ static int diag_run_memtest(
     return LITENPU_OK;
 }
 
+/* Multi-Card Enumeration (`--list`) -------------------------------------------------------------- */
+
+typedef struct {
+    char dev_path[280];
+    char sys_name[256];
+} diag_card_cand_t;
+
+static bool diag_rdev_seen(const dev_t *seen, size_t count, dev_t rdev)
+{
+    size_t i;
+    for (i = 0u; i < count; ++i) {
+        if (seen[i] == rdev) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool diag_try_add_card_cand(
+    const char       *sys_name,
+    diag_card_cand_t *cands,
+    size_t           *cand_count,
+    size_t            cand_cap,
+    dev_t            *seen_rdevs,
+    size_t           *seen_count,
+    size_t            seen_cap)
+{
+    char dev_path[280];
+    struct stat st;
+    int sn;
+
+    if (sys_name == NULL || *cand_count >= cand_cap) {
+        return false;
+    }
+    sn = snprintf(dev_path, sizeof(dev_path), "/dev/%s", sys_name);
+    if (sn < 0 || (size_t)sn >= sizeof(dev_path)) {
+        return false;
+    }
+    if (stat(dev_path, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        return false;
+    }
+    if (diag_rdev_seen(seen_rdevs, *seen_count, st.st_rdev)) {
+        return false;
+    }
+    if (*seen_count < seen_cap) {
+        seen_rdevs[*seen_count] = st.st_rdev;
+        *seen_count += 1u;
+    }
+    snprintf(cands[*cand_count].dev_path, sizeof(cands[*cand_count].dev_path), "%s", dev_path);
+    snprintf(cands[*cand_count].sys_name, sizeof(cands[*cand_count].sys_name), "%s", sys_name);
+    *cand_count += 1u;
+    return true;
+}
+
+static void diag_resolve_sysfs_bdf(const char *sys_name, char *bdf_out, size_t cap)
+{
+    static const char *const k_class_root = "/sys/class/npu";
+    const char *try_names[2] = { sys_name, NULL };
+    size_t t;
+
+    if (bdf_out == NULL || cap == 0u) {
+        return;
+    }
+    snprintf(bdf_out, cap, "platform");
+
+    if (strcmp(sys_name, "npu0") == 0) {
+        try_names[1] = "npu";
+    } else if (strcmp(sys_name, "npu") == 0) {
+        try_names[1] = "npu0";
+    }
+
+    for (t = 0u; t < 2u && try_names[t] != NULL; ++t) {
+        char dev_link[512];
+        char sub_link[540];
+        char *dev_real;
+        char *sub_real;
+        const char *base;
+        bool is_pci = false;
+        int sn;
+
+        sn = snprintf(dev_link, sizeof(dev_link), "%s/%s/device", k_class_root, try_names[t]);
+        if (sn < 0 || (size_t)sn >= sizeof(dev_link)) {
+            continue;
+        }
+        dev_real = realpath(dev_link, NULL);
+        if (dev_real == NULL) {
+            continue;
+        }
+        base = strrchr(dev_real, '/');
+        base = (base != NULL) ? (base + 1) : dev_real;
+
+        sn = snprintf(sub_link, sizeof(sub_link), "%s/%s/device/subsystem", k_class_root, try_names[t]);
+        if (sn > 0 && (size_t)sn < sizeof(sub_link)) {
+            sub_real = realpath(sub_link, NULL);
+            if (sub_real != NULL) {
+                const char *sbase = strrchr(sub_real, '/');
+                sbase = (sbase != NULL) ? (sbase + 1) : sub_real;
+                if (strcmp(sbase, "pci") == 0) {
+                    is_pci = true;
+                }
+                free(sub_real);
+            }
+        }
+        if (!is_pci && strchr(base, ':') != NULL && strchr(base, '.') != NULL) {
+            is_pci = true;
+        }
+        if (is_pci && base[0] != '\0') {
+            snprintf(bdf_out, cap, "%s", base);
+        }
+        free(dev_real);
+        return;
+    }
+}
+
+static int diag_list_cards(bool enable_irqs)
+{
+    diag_card_cand_t cands[64];
+    dev_t seen_rdevs[64];
+    size_t cand_count = 0u;
+    size_t seen_count = 0u;
+    DIR *d;
+    size_t k;
+    litenpu_device_cfg_t cfg;
+    uint32_t idx;
+
+    (void)diag_try_add_card_cand(
+        "npu", cands, &cand_count, 64u, seen_rdevs, &seen_count, 64u);
+    for (idx = 0u; idx < 16u; ++idx) {
+        char name[16];
+        snprintf(name, sizeof(name), "npu%u", idx);
+        (void)diag_try_add_card_cand(
+            name, cands, &cand_count, 64u, seen_rdevs, &seen_count, 64u);
+    }
+
+    d = opendir("/sys/class/npu");
+    if (d != NULL) {
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (ent->d_name[0] == '.') {
+                continue;
+            }
+            (void)diag_try_add_card_cand(
+                ent->d_name, cands, &cand_count, 64u, seen_rdevs, &seen_count, 64u);
+        }
+        closedir(d);
+    }
+
+    if (cand_count == 0u) {
+        printf("[DIAG] No LiteNPU devices found (/dev/npu*).\n");
+        return 0;
+    }
+
+    litenpu_device_cfg_init_default(&cfg);
+    cfg.enable_irqs = enable_irqs;
+
+    for (k = 0u; k < cand_count; ++k) {
+        char uri_buf[320];
+        char bdf_buf[64];
+        litenpu_device_t *dev = NULL;
+        litenpu_device_info_t info;
+        litenpu_device_stats_t stats;
+        int rc;
+
+        diag_resolve_sysfs_bdf(cands[k].sys_name, bdf_buf, sizeof(bdf_buf));
+        snprintf(uri_buf, sizeof(uri_buf), "npu://%s", cands[k].dev_path);
+        rc = litenpu_open_uri(uri_buf, &cfg, &dev);
+        if (rc != LITENPU_OK || dev == NULL) {
+            printf("[DIAG] CARD dev=%s bdf=%s open_failed rc=%d (%s)\n",
+                   cands[k].dev_path, bdf_buf, rc, litenpu_strerror(rc));
+            continue;
+        }
+
+        memset(&info, 0, sizeof(info));
+        memset(&stats, 0, sizeof(stats));
+        if (litenpu_get_device_info(dev, &info) != LITENPU_OK) {
+            printf("[DIAG] CARD dev=%s bdf=%s info_failed\n", cands[k].dev_path, bdf_buf);
+            litenpu_close(dev);
+            continue;
+        }
+        (void)litenpu_get_device_stats(dev, &stats);
+
+        printf("[DIAG] CARD dev=%s bdf=%s name=%s cores=%u tile=%ux%ux%u"
+               " feat=0x%08X mem_total=%" PRIu64 " mem_free=%" PRIu64 " completed=%" PRIu64 "\n",
+               cands[k].dev_path,
+               bdf_buf,
+               (info.name[0] != '\0') ? info.name : "litenpu",
+               info.num_cores,
+               info.tile_m,
+               info.tile_n,
+               info.tile_k,
+               info.feature_mask,
+               info.mem_total_bytes,
+               info.mem_free_bytes,
+               stats.completed_jobs);
+        litenpu_close(dev);
+    }
+
+    return 0;
+}
+
 /* Main Entrypoint ------------------------------------------------------------------------------ */
 
 int main(int argc, char **argv)
@@ -439,6 +641,7 @@ int main(int argc, char **argv)
     const char *opened_uri = NULL;
     uint64_t memtest_kb = 64ULL;
     bool enable_irqs = true;
+    bool list_only = false;
     int i;
     int rc;
     litenpu_device_cfg_t cfg;
@@ -451,6 +654,10 @@ int main(int argc, char **argv)
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             diag_print_usage(argv[0]);
             return 0;
+        }
+        if (strcmp(argv[i], "--list") == 0) {
+            list_only = true;
+            continue;
         }
         if (strcmp(argv[i], "--no-irq") == 0) {
             enable_irqs = false;
@@ -492,6 +699,10 @@ int main(int argc, char **argv)
         fprintf(stderr, "[DIAG] FAIL: litenpu_linux_init() rc=%d (%s)\n",
                 rc, litenpu_strerror(rc));
         return 1;
+    }
+
+    if (list_only) {
+        return diag_list_cards(enable_irqs);
     }
 
     litenpu_device_cfg_init_default(&cfg);

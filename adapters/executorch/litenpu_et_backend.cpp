@@ -59,6 +59,7 @@ bool to_c_tensor_view(const TensorView &src, litenpu_tensor_view_t *dst) noexcep
     }
     dst->data       = src.data;
     dst->dtype      = mapped_dt;
+    dst->layout     = src.layout;
     dst->ndim       = src.ndim;
     dst->scale      = src.scale;
     dst->zero_point = src.zero_point;
@@ -80,26 +81,44 @@ litenpu_fallback_policy_t parse_fallback_policy(const std::string &val) noexcept
     return LITENPU_FALLBACK_DISABLED;
 }
 
+bool probe_uri_available(const char *uri) noexcept
+{
+    if (uri == nullptr || uri[0] == '\0') {
+        return false;
+    }
+    litenpu_device_t *dev = nullptr;
+    if (litenpu_open_uri(uri, nullptr, &dev) == LITENPU_OK && dev != nullptr) {
+        const uint32_t ncores = litenpu_get_num_cores(dev);
+        litenpu_close(dev);
+        return ncores > 0u;
+    }
+    return false;
+}
+
 } // namespace
 
 bool LiteNPUBackend::is_available() const noexcept
 {
-    static const char *const kProbeUris[] = {
+    const char *env_uri = std::getenv("LITENPU_DEVICE_URI");
+    if (env_uri != nullptr && env_uri[0] != '\0') {
+        return probe_uri_available(env_uri);
+    }
+
+    static const char *const kHwUris[] = {
         "npu://",
         "uio://",
         "pcie://",
         "baremetal://",
-        "mock://"
     };
-    for (const char *uri : kProbeUris) {
-        litenpu_device_t *dev = nullptr;
-        if (litenpu_open_uri(uri, nullptr, &dev) == LITENPU_OK && dev != nullptr) {
-            const uint32_t ncores = litenpu_get_num_cores(dev);
-            litenpu_close(dev);
-            if (ncores > 0u) {
-                return true;
-            }
+    for (const char *uri : kHwUris) {
+        if (probe_uri_available(uri)) {
+            return true;
         }
+    }
+
+    const char *allow_mock = std::getenv("LITENPU_ALLOW_MOCK_FALLBACK");
+    if (allow_mock != nullptr && std::strcmp(allow_mock, "1") == 0) {
+        return probe_uri_available("mock://");
     }
     return false;
 }
@@ -315,7 +334,34 @@ ScalarType map_et_scalar_type(::executorch::aten::ScalarType st) noexcept
     default:                                       return ScalarType::Unknown;
     }
 }
+
+LiteNPUETBackend g_litenpu_et_backend;
 } // namespace
+
+namespace detail {
+int register_litenpu_et_backend_once() noexcept
+{
+    static bool s_done = false;
+    static int  s_rc   = 0;
+    if (!s_done) {
+        s_done = true;
+        if (::executorch::runtime::get_backend_class("LiteNPUBackend") == nullptr) {
+            const auto err = ::executorch::runtime::register_backend(
+                ::executorch::runtime::Backend{"LiteNPUBackend", &g_litenpu_et_backend});
+            if (err != ::executorch::runtime::Error::Ok &&
+                err != ::executorch::runtime::Error::InvalidArgument) {
+                s_rc = -1;
+            }
+        }
+        if (::executorch::runtime::get_backend_class("LiteNPUBackend") == nullptr) {
+            s_rc = -1;
+        }
+    }
+    return s_rc;
+}
+
+[[maybe_unused]] const int g_litenpu_et_auto_reg = register_litenpu_et_backend_once();
+} // namespace detail
 
 bool LiteNPUETBackend::is_available() const
 {
@@ -328,19 +374,38 @@ bool LiteNPUETBackend::is_available() const
     ::executorch::runtime::ArrayRef<::executorch::runtime::CompileSpec> compile_specs) const
 {
     (void)context;
+    if (processed == nullptr) {
+        return ::executorch::runtime::Error::InvalidArgument;
+    }
+
     std::vector<CompileSpec> specs;
     specs.reserve(compile_specs.size());
     for (const auto &cs : compile_specs) {
-        std::string val(
-            static_cast<const char *>(cs.value.buffer),
-            cs.value.nbytes
-        );
+        if (cs.key == nullptr) {
+            continue;
+        }
+        std::string val;
+        if (cs.value.buffer != nullptr && cs.value.nbytes > 0u) {
+            const auto *raw = static_cast<const char *>(cs.value.buffer);
+            size_t len = cs.value.nbytes;
+            while (len > 0u && raw[len - 1u] == '\0') {
+                --len;
+            }
+            val.assign(raw, len);
+        }
         specs.push_back(CompileSpec{cs.key, std::move(val)});
     }
+
     ProcessedBlob pb{processed->data(), processed->size()};
     BackendHandle *handle = nullptr;
     const int rc = impl_.init(pb, specs, &handle);
+    processed->Free();
     if (rc != LITENPU_OK) {
+        if (rc == LITENPU_ERR_HW_CAPS_MISMATCH ||
+            rc == LITENPU_ERR_BAD_ABI ||
+            rc == LITENPU_ERR_BAD_MAGIC) {
+            return ::executorch::runtime::Error::DelegateInvalidCompatibility;
+        }
         return ::executorch::runtime::Error::InvalidProgram;
     }
     return static_cast<::executorch::runtime::DelegateHandle *>(handle);
@@ -349,7 +414,7 @@ bool LiteNPUETBackend::is_available() const
 ::executorch::runtime::Error LiteNPUETBackend::execute(
     ::executorch::runtime::BackendExecutionContext &context,
     ::executorch::runtime::DelegateHandle *handle,
-    ::executorch::runtime::EValue **args) const
+    ::executorch::runtime::Span<::executorch::runtime::EValue *> args) const
 {
     (void)context;
     auto *bh = static_cast<BackendHandle *>(handle);
@@ -358,16 +423,32 @@ bool LiteNPUETBackend::is_available() const
     }
     const size_t total = static_cast<size_t>(bh->num_inputs) +
                          static_cast<size_t>(bh->num_outputs);
+    if (args.size() != total) {
+        return ::executorch::runtime::Error::InvalidArgument;
+    }
+
     std::vector<TensorView> views(total);
     for (size_t i = 0; i < total; ++i) {
+        if (args[i] == nullptr || !args[i]->isTensor()) {
+            return ::executorch::runtime::Error::InvalidArgument;
+        }
         const auto &t = args[i]->toTensor();
-        views[i].data      = t.mutable_data_ptr();
-        views[i].dtype     = map_et_scalar_type(t.scalar_type());
-        views[i].ndim      = static_cast<uint32_t>(t.dim());
-        const size_t elem_b = static_cast<size_t>(t.element_size());
-        for (uint32_t d = 0; d < views[i].ndim && d < LITENPU_TENSOR_MAX_DIMS; ++d) {
-            views[i].shape[d]        = t.size(d);
-            views[i].byte_strides[d] = t.stride(d) * static_cast<int64_t>(elem_b);
+        views[i].data = (i < static_cast<size_t>(bh->num_inputs))
+                            ? const_cast<void *>(t.const_data_ptr())
+                            : t.mutable_data_ptr();
+        views[i].dtype  = map_et_scalar_type(t.scalar_type());
+        views[i].layout = LITENPU_IO_LAYOUT_LOGICAL;
+        const ssize_t ndim = t.dim();
+        if (ndim < 0 || static_cast<uint32_t>(ndim) > LITENPU_TENSOR_MAX_DIMS) {
+            return ::executorch::runtime::Error::InvalidArgument;
+        }
+        views[i].ndim = static_cast<uint32_t>(ndim);
+        const int64_t elem_b = static_cast<int64_t>(t.element_size());
+        const auto sizes = t.sizes();
+        const auto strides = t.strides();
+        for (uint32_t d = 0u; d < views[i].ndim; ++d) {
+            views[i].shape[d]        = static_cast<int64_t>(sizes[d]);
+            views[i].byte_strides[d] = static_cast<int64_t>(strides[d]) * elem_b;
         }
     }
     EValueSpan span{views.data(), views.size()};
@@ -384,3 +465,10 @@ void LiteNPUETBackend::destroy(::executorch::runtime::DelegateHandle *handle) co
 
 } // namespace executorch
 } // namespace litenpu
+
+#ifdef EXECUTORCH_HEADER_AVAILABLE
+extern "C" int litenpu_et_register_backend(void)
+{
+    return litenpu::executorch::detail::register_litenpu_et_backend_once();
+}
+#endif

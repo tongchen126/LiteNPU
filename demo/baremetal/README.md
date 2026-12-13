@@ -178,3 +178,10 @@ Expected serial output:
 3. Use `add_fpga_img_batch_feeder(soc)` directly inside your board target, or
    keep using `fpga_img_batch_feeder.py --inject-target <your_target.py>` to
    attach the Wishbone bridge to any LiteX SoC without modifying `targets/`.
+
+---
+
+## Package I/O Bindings & Raw NHWC Layout Invariant
+
+- **1-IO `PackageIOBinding` trailer by default**: `compiler/packer.py` (`compile_onnx_to_package` / `serialize_package`) defaults to `include_io_bindings=True`, appending the 64-byte `litenpu_pkg_io_binding_t` trailer (`byte_size`, `dtype`, `zp`, `scale`, `shape`, and `IO_LAYOUT_*` metadata) even for 1-input/1-output `.pkg.bin` bundles. Pass `include_io_bindings=False` in Python only if a legacy bare-metal consumer requires the header-only format without an I/O trailer.
+- **Zero-copy raw NHWC/native DMA preserved**: `demo/baremetal/main.c` passes raw quantized DDR buffers directly to `litenpu_runner_run()` / `litenpu_runner_run_multi()` / `litenpu_runner_run_batch_bo()` with zero host-side layout transposition (and in the unified `litenpu.h` session API, `litenpu_tensor_view_init()` likewise defaults `layout` to `LITENPU_IO_LAYOUT_RAW`). External FPGA producers writing to `in_buf_addr` should continue supplying native hardware-packed NHWC/row-major tensors matching the compiled `.pkg.bin`.

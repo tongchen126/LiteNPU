@@ -10,12 +10,15 @@
 
 #include "litenpu_ort_custom_op.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define LITENPU_ORT_STACK_IO 16u
 
 struct litenpu_ort_kernel {
     const OrtApi      *ort_api;
@@ -27,28 +30,72 @@ struct litenpu_ort_kernel {
     char               last_error[256];
 };
 
+typedef struct ort_domain_entry {
+    OrtCustomOpDomain              *domain;
+    void             (ORT_API_CALL *release_fn)(OrtCustomOpDomain *);
+    struct ort_domain_entry        *next;
+} ort_domain_entry_t;
+
+static pthread_mutex_t    g_ort_domain_mu   = PTHREAD_MUTEX_INITIALIZER;
+static ort_domain_entry_t *g_ort_domain_list = NULL;
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+#endif
+static void ort_release_registered_domains(void)
+{
+    ort_domain_entry_t *cur;
+
+    pthread_mutex_lock(&g_ort_domain_mu);
+    cur = g_ort_domain_list;
+    g_ort_domain_list = NULL;
+    pthread_mutex_unlock(&g_ort_domain_mu);
+
+    while (cur != NULL) {
+        ort_domain_entry_t *nxt = cur->next;
+        if (cur->domain != NULL && cur->release_fn != NULL) {
+            cur->release_fn(cur->domain);
+        }
+        free(cur);
+        cur = nxt;
+    }
+}
+
 static int open_ort_device(const char *device_uri, litenpu_device_t **dev_out)
 {
-    static const char *const k_auto_uris[] = {
+    static const char *const k_hw_uris[] = {
         "npu://",
         "uio://",
         "pcie://",
-        "baremetal://",
-        "mock://"
+        "baremetal://"
     };
+    const char *env_uri;
+    const char *allow_mock;
     size_t i;
     int rc = LITENPU_ERR_NOT_FOUND;
 
     if (device_uri != NULL && device_uri[0] != '\0') {
         return litenpu_open_uri(device_uri, NULL, dev_out);
     }
-    for (i = 0u; i < (sizeof(k_auto_uris) / sizeof(k_auto_uris[0])); ++i) {
-        rc = litenpu_open_uri(k_auto_uris[i], NULL, dev_out);
+
+    env_uri = getenv("LITENPU_DEVICE_URI");
+    if (env_uri != NULL && env_uri[0] != '\0') {
+        return litenpu_open_uri(env_uri, NULL, dev_out);
+    }
+
+    for (i = 0u; i < (sizeof(k_hw_uris) / sizeof(k_hw_uris[0])); ++i) {
+        rc = litenpu_open_uri(k_hw_uris[i], NULL, dev_out);
         if (rc == LITENPU_OK) {
             return LITENPU_OK;
         }
     }
-    return rc;
+
+    allow_mock = getenv("LITENPU_ALLOW_MOCK_FALLBACK");
+    if (allow_mock != NULL && strcmp(allow_mock, "1") == 0) {
+        return litenpu_open_uri("mock://", NULL, dev_out);
+    }
+
+    return (rc != LITENPU_OK) ? rc : LITENPU_ERR_NOT_FOUND;
 }
 
 static uint8_t map_onnx_elem_type(ONNXTensorElementDataType et)
@@ -62,6 +109,21 @@ static uint8_t map_onnx_elem_type(ONNXTensorElementDataType et)
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16: return (uint8_t)LITENPU_DTYPE_BF16;
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT:    return (uint8_t)LITENPU_DTYPE_FP32;
     default:                                     return 0u;
+    }
+}
+
+static OrtStatus *ort_make_status(const OrtApi *api, OrtErrorCode code, const char *msg)
+{
+    if (api == NULL || api->CreateStatus == NULL) {
+        return NULL;
+    }
+    return api->CreateStatus(code, (msg != NULL && msg[0] != '\0') ? msg : "LiteNPU ORT error");
+}
+
+static void ort_release_status(const OrtApi *api, OrtStatus *st)
+{
+    if (st != NULL && api != NULL && api->ReleaseStatus != NULL) {
+        api->ReleaseStatus(st);
     }
 }
 
@@ -202,9 +264,7 @@ static char *ort_read_attr_bytes(
     }
     st = api->KernelInfoGetAttribute_string(info, attr_name, NULL, &len);
     if (st != NULL) {
-        if (api->ReleaseStatus != NULL) {
-            api->ReleaseStatus(st);
-        }
+        ort_release_status(api, st);
         return NULL;
     }
     if (len == 0u) {
@@ -216,9 +276,7 @@ static char *ort_read_attr_bytes(
     }
     st = api->KernelInfoGetAttribute_string(info, attr_name, buf, &len);
     if (st != NULL) {
-        if (api->ReleaseStatus != NULL) {
-            api->ReleaseStatus(st);
-        }
+        ort_release_status(api, st);
         free(buf);
         return NULL;
     }
@@ -227,85 +285,275 @@ static char *ort_read_attr_bytes(
     return buf;
 }
 
-static void *ort_create_kernel(
-    const OrtCustomOp   *op,
+static char *ort_read_attr_cstr(
     const OrtApi        *api,
-    const OrtKernelInfo *info)
+    const OrtKernelInfo *info,
+    const char          *attr_name)
 {
-    size_t blob_len = 0u;
-    size_t uri_len = 0u;
-    char *blob = NULL;
-    char *uri = NULL;
-    litenpu_ort_kernel_t *k = NULL;
+    size_t len = 0u;
+    char *s = ort_read_attr_bytes(api, info, attr_name, &len);
+
+    if (s == NULL) {
+        return NULL;
+    }
+    while (len > 0u && s[len - 1u] == '\0') {
+        len -= 1u;
+    }
+    s[len] = '\0';
+    if (len == 0u) {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+
+static int ort_parse_fallback_policy(
+    const char                *val,
+    litenpu_fallback_policy_t *policy_out)
+{
+    if (val == NULL || val[0] == '\0' ||
+        strcmp(val, "disabled") == 0 || strcmp(val, "DISABLED") == 0) {
+        *policy_out = LITENPU_FALLBACK_DISABLED;
+        return 0;
+    }
+    if (strcmp(val, "auto_cpu") == 0 || strcmp(val, "auto") == 0 ||
+        strcmp(val, "AUTO_CPU") == 0) {
+        *policy_out = LITENPU_FALLBACK_AUTO_CPU;
+        return 0;
+    }
+    if (strcmp(val, "force_cpu") == 0 || strcmp(val, "FORCE_CPU") == 0) {
+        *policy_out = LITENPU_FALLBACK_FORCE_CPU;
+        return 0;
+    }
+    return -1;
+}
+
+static OrtStatus *ort_try_create_from_tensor_attr(
+    const OrtApi              *api,
+    const OrtKernelInfo       *info,
+    const char                *uri,
+    litenpu_fallback_policy_t  policy,
+    litenpu_ort_kernel_t     **kernel_out,
+    bool                      *attr_found_out)
+{
+    OrtAllocator *alloc = NULL;
+    OrtValue *tval = NULL;
+    OrtTensorTypeAndShapeInfo *tsi = NULL;
+    ONNXTensorElementDataType et = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+    size_t elem_count = 0u;
+    void *data_ptr = NULL;
+    OrtStatus *st;
     int rc;
 
-    (void)op;
-    if (api == NULL || info == NULL) {
+    *attr_found_out = false;
+    if (api->GetAllocatorWithDefaultOptions == NULL ||
+        api->KernelInfoGetAttribute_tensor == NULL ||
+        api->GetTensorTypeAndShape == NULL ||
+        api->GetTensorElementType == NULL ||
+        api->GetTensorShapeElementCount == NULL ||
+        api->GetTensorMutableData == NULL ||
+        api->ReleaseTensorTypeAndShapeInfo == NULL ||
+        api->ReleaseValue == NULL) {
         return NULL;
     }
 
-    uri = ort_read_attr_bytes(api, info, "device_uri", &uri_len);
-    blob = ort_read_attr_bytes(api, info, "litenpu_pkg_blob", &blob_len);
-    if (blob != NULL && blob_len > 0u) {
-        rc = litenpu_ort_custom_op_create(
-            uri,
-            blob,
-            blob_len,
-            LITENPU_FALLBACK_DISABLED,
-            &k
-        );
-        free(blob);
-        free(uri);
-        if (rc != LITENPU_OK) {
-            return NULL;
-        }
-        k->ort_api = api;
-        return k;
+    st = api->GetAllocatorWithDefaultOptions(&alloc);
+    if (st != NULL) {
+        return st;
     }
-    free(blob);
-    free(uri);
+    if (alloc == NULL) {
+        return NULL;
+    }
+
+    st = api->KernelInfoGetAttribute_tensor(info, "litenpu_pkg_tensor", alloc, &tval);
+    if (st != NULL) {
+        ort_release_status(api, st);
+        return NULL;
+    }
+    if (tval == NULL) {
+        return NULL;
+    }
+
+    *attr_found_out = true;
+    st = api->GetTensorTypeAndShape(tval, &tsi);
+    if (st != NULL) {
+        api->ReleaseValue(tval);
+        return st;
+    }
+
+    st = api->GetTensorElementType(tsi, &et);
+    if (st == NULL) {
+        st = api->GetTensorShapeElementCount(tsi, &elem_count);
+    }
+    api->ReleaseTensorTypeAndShapeInfo(tsi);
+    if (st != NULL) {
+        api->ReleaseValue(tval);
+        return st;
+    }
+
+    if (et != ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 || elem_count == 0u) {
+        api->ReleaseValue(tval);
+        return ort_make_status(
+            api,
+            ORT_INVALID_ARGUMENT,
+            "LiteNPUSubgraph litenpu_pkg_tensor must be a non-empty UINT8 tensor"
+        );
+    }
+
+    st = api->GetTensorMutableData(tval, &data_ptr);
+    if (st != NULL) {
+        api->ReleaseValue(tval);
+        return st;
+    }
+    if (data_ptr == NULL) {
+        api->ReleaseValue(tval);
+        return ort_make_status(api, ORT_FAIL, "LiteNPUSubgraph litenpu_pkg_tensor data is NULL");
+    }
+
+    rc = litenpu_ort_custom_op_create(uri, data_ptr, elem_count, policy, kernel_out);
+    api->ReleaseValue(tval);
+    if (rc != LITENPU_OK) {
+        char msg[256];
+        snprintf(
+            msg,
+            sizeof(msg),
+            "LiteNPUSubgraph kernel init failed (uri=%s, rc=%d: %s)",
+            (uri != NULL && uri[0] != '\0') ? uri : "<auto>",
+            rc,
+            litenpu_strerror(rc)
+        );
+        return ort_make_status(api, ORT_FAIL, msg);
+    }
     return NULL;
 }
 
-static const char *ort_get_name(const OrtCustomOp *op)
+static OrtStatus *ORT_API_CALL ort_create_kernel_v2(
+    const OrtCustomOp   *op,
+    const OrtApi        *api,
+    const OrtKernelInfo *info,
+    void               **kernel_out)
+{
+    char *uri = NULL;
+    char *policy_str = NULL;
+    char *blob = NULL;
+    size_t blob_len = 0u;
+    litenpu_fallback_policy_t policy = LITENPU_FALLBACK_DISABLED;
+    litenpu_ort_kernel_t *k = NULL;
+    bool tensor_attr_found = false;
+    OrtStatus *st = NULL;
+    int rc;
+
+    (void)op;
+    if (api == NULL || info == NULL || kernel_out == NULL) {
+        return ort_make_status(api, ORT_INVALID_ARGUMENT, "Invalid ORT kernel creation arguments");
+    }
+    *kernel_out = NULL;
+
+    uri = ort_read_attr_cstr(api, info, "device_uri");
+    policy_str = ort_read_attr_cstr(api, info, "fallback_policy");
+    if (ort_parse_fallback_policy(policy_str, &policy) != 0) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Unsupported LiteNPUSubgraph fallback_policy: '%s'", policy_str);
+        free(policy_str);
+        free(uri);
+        return ort_make_status(api, ORT_INVALID_ARGUMENT, msg);
+    }
+    free(policy_str);
+
+    st = ort_try_create_from_tensor_attr(
+        api, info, uri, policy, &k, &tensor_attr_found);
+    if (st != NULL) {
+        free(uri);
+        return st;
+    }
+    if (tensor_attr_found) {
+        free(uri);
+        k->ort_api = api;
+        *kernel_out = k;
+        return NULL;
+    }
+
+    blob = ort_read_attr_bytes(api, info, "litenpu_pkg_blob", &blob_len);
+    if (blob == NULL || blob_len == 0u) {
+        free(blob);
+        free(uri);
+        return ort_make_status(
+            api,
+            ORT_FAIL,
+            "Missing LiteNPUSubgraph package attribute (litenpu_pkg_tensor / litenpu_pkg_blob)"
+        );
+    }
+
+    /* Real ORT KernelInfoGetAttribute_string appends a trailing NUL byte to size. */
+    if (blob_len > 1u && blob[blob_len - 1u] == '\0') {
+        rc = litenpu_ort_custom_op_create(uri, blob, blob_len - 1u, policy, &k);
+        if (rc == LITENPU_ERR_PKG_TRUNCATED) {
+            rc = litenpu_ort_custom_op_create(uri, blob, blob_len, policy, &k);
+        }
+    } else {
+        rc = litenpu_ort_custom_op_create(uri, blob, blob_len, policy, &k);
+    }
+
+    free(blob);
+    if (rc != LITENPU_OK) {
+        char msg[256];
+        snprintf(
+            msg,
+            sizeof(msg),
+            "LiteNPUSubgraph kernel init failed (uri=%s, rc=%d: %s)",
+            (uri != NULL && uri[0] != '\0') ? uri : "<auto>",
+            rc,
+            litenpu_strerror(rc)
+        );
+        free(uri);
+        return ort_make_status(api, ORT_FAIL, msg);
+    }
+
+    free(uri);
+    k->ort_api = api;
+    *kernel_out = k;
+    return NULL;
+}
+
+static const char *ORT_API_CALL ort_get_name(const OrtCustomOp *op)
 {
     (void)op;
     return LITENPU_ORT_OP_NAME;
 }
 
-static const char *ort_get_ep_type(const OrtCustomOp *op)
+static const char *ORT_API_CALL ort_get_ep_type(const OrtCustomOp *op)
 {
     (void)op;
     return "CPUExecutionProvider";
 }
 
-static ONNXTensorElementDataType ort_get_input_type(const OrtCustomOp *op, size_t index)
+static ONNXTensorElementDataType ORT_API_CALL ort_get_input_type(const OrtCustomOp *op, size_t index)
 {
     (void)op;
     (void)index;
     return ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
 }
 
-static size_t ort_get_input_type_count(const OrtCustomOp *op)
+static size_t ORT_API_CALL ort_get_input_type_count(const OrtCustomOp *op)
 {
     (void)op;
     return 1u;
 }
 
-static ONNXTensorElementDataType ort_get_output_type(const OrtCustomOp *op, size_t index)
+static ONNXTensorElementDataType ORT_API_CALL ort_get_output_type(const OrtCustomOp *op, size_t index)
 {
     (void)op;
     (void)index;
     return ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
 }
 
-static size_t ort_get_output_type_count(const OrtCustomOp *op)
+static size_t ORT_API_CALL ort_get_output_type_count(const OrtCustomOp *op)
 {
     (void)op;
     return 1u;
 }
 
-static OrtCustomOpInputOutputCharacteristic ort_get_io_characteristic(
+static OrtCustomOpInputOutputCharacteristic ORT_API_CALL ort_get_io_characteristic(
     const OrtCustomOp *op,
     size_t             index)
 {
@@ -314,28 +562,28 @@ static OrtCustomOpInputOutputCharacteristic ort_get_io_characteristic(
     return INPUT_OUTPUT_VARIADIC;
 }
 
-static OrtMemType ort_get_input_mem_type(const OrtCustomOp *op, size_t index)
+static OrtMemType ORT_API_CALL ort_get_input_mem_type(const OrtCustomOp *op, size_t index)
 {
     (void)op;
     (void)index;
     return OrtMemTypeDefault;
 }
 
-static int ort_get_variadic_min_arity(const OrtCustomOp *op)
+static int ORT_API_CALL ort_get_variadic_min_arity(const OrtCustomOp *op)
 {
     (void)op;
     return 1;
 }
 
-static int ort_get_variadic_homogeneity(const OrtCustomOp *op)
+static int ORT_API_CALL ort_get_variadic_homogeneity(const OrtCustomOp *op)
 {
     (void)op;
     return 0; /* Heterogeneous dtypes allowed across inputs and outputs */
 }
 
-static int ort_fill_tensor_view(
+static OrtStatus *ort_fill_tensor_view(
     const OrtApi          *api,
-    OrtValue              *val,
+    const OrtValue        *val,
     litenpu_tensor_view_t *view)
 {
     OrtTensorTypeAndShapeInfo *tsi = NULL;
@@ -348,104 +596,127 @@ static int ort_fill_tensor_view(
     litenpu_tensor_view_init(view);
     st = api->GetTensorTypeAndShape(val, &tsi);
     if (st != NULL) {
-        api->ReleaseStatus(st);
-        return LITENPU_ERR_BACKEND;
+        return st;
     }
 
     st = api->GetTensorElementType(tsi, &et);
     if (st != NULL) {
-        api->ReleaseStatus(st);
         api->ReleaseTensorTypeAndShapeInfo(tsi);
-        return LITENPU_ERR_BACKEND;
+        return st;
     }
     mapped = map_onnx_elem_type(et);
     if (mapped == 0u) {
         api->ReleaseTensorTypeAndShapeInfo(tsi);
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
+        return ort_make_status(
+            api,
+            ORT_INVALID_ARGUMENT,
+            "Unsupported ORT tensor element type for LiteNPUSubgraph"
+        );
     }
 
     st = api->GetDimensionsCount(tsi, &ndim);
-    if (st != NULL || ndim == 0u || ndim > LITENPU_TENSOR_MAX_DIMS) {
-        if (st != NULL) {
-            api->ReleaseStatus(st);
-        }
+    if (st != NULL) {
         api->ReleaseTensorTypeAndShapeInfo(tsi);
-        return LITENPU_ERR_INVALID_ARG;
+        return st;
+    }
+    if (ndim == 0u || ndim > LITENPU_TENSOR_MAX_DIMS) {
+        api->ReleaseTensorTypeAndShapeInfo(tsi);
+        return ort_make_status(
+            api,
+            ORT_INVALID_ARGUMENT,
+            "LiteNPUSubgraph tensor rank must be between 1 and 6"
+        );
     }
 
     st = api->GetDimensions(tsi, view->shape, ndim);
     api->ReleaseTensorTypeAndShapeInfo(tsi);
     if (st != NULL) {
-        api->ReleaseStatus(st);
-        return LITENPU_ERR_BACKEND;
+        return st;
     }
 
-    st = api->GetTensorMutableData(val, &data_ptr);
+    st = api->GetTensorMutableData((OrtValue *)(uintptr_t)val, &data_ptr);
     if (st != NULL) {
-        api->ReleaseStatus(st);
-        return LITENPU_ERR_BACKEND;
+        return st;
     }
 
-    view->data      = data_ptr;
-    view->dtype     = mapped;
-    view->ndim      = (uint32_t)ndim;
-    return LITENPU_OK;
+    view->data   = data_ptr;
+    view->dtype  = mapped;
+    view->layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    view->ndim   = (uint32_t)ndim;
+    return NULL;
 }
 
-static void ort_kernel_compute(void *op_kernel, OrtKernelContext *context)
+static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
+    void             *op_kernel,
+    OrtKernelContext *context)
 {
     litenpu_ort_kernel_t *k = (litenpu_ort_kernel_t *)op_kernel;
     const OrtApi *api;
     size_t num_in = 0u;
     size_t num_out = 0u;
-    litenpu_tensor_view_t *in_views = NULL;
-    litenpu_tensor_view_t *out_views = NULL;
-    OrtStatus *st;
+    litenpu_tensor_view_t stack_in[LITENPU_ORT_STACK_IO];
+    litenpu_tensor_view_t stack_out[LITENPU_ORT_STACK_IO];
+    litenpu_tensor_view_t *in_views = stack_in;
+    litenpu_tensor_view_t *out_views = stack_out;
+    bool heap_io = false;
+    OrtStatus *st = NULL;
     size_t i;
+    int rc;
 
     if (k == NULL || k->ort_api == NULL || context == NULL) {
-        return;
+        return NULL;
     }
     api = k->ort_api;
 
     st = api->KernelContext_GetInputCount(context, &num_in);
     if (st != NULL) {
-        api->ReleaseStatus(st);
-        return;
+        return st;
     }
     if (api->KernelContext_GetOutputCount != NULL) {
         st = api->KernelContext_GetOutputCount(context, &num_out);
         if (st != NULL) {
-            api->ReleaseStatus(st);
-            return;
+            return st;
         }
     } else {
         num_out = k->num_outputs;
     }
 
     if (num_in != k->num_inputs || num_out != k->num_outputs) {
-        snprintf(k->last_error, sizeof(k->last_error), "ORT kernel input/output count mismatch");
-        return;
+        snprintf(
+            k->last_error,
+            sizeof(k->last_error),
+            "ORT kernel IO count mismatch: got (%zu, %zu), expected (%u, %u)",
+            num_in,
+            num_out,
+            k->num_inputs,
+            k->num_outputs
+        );
+        return ort_make_status(api, ORT_INVALID_ARGUMENT, k->last_error);
     }
 
-    in_views  = (litenpu_tensor_view_t *)calloc(num_in > 0u ? num_in : 1u, sizeof(*in_views));
-    out_views = (litenpu_tensor_view_t *)calloc(num_out > 0u ? num_out : 1u, sizeof(*out_views));
-    if (in_views == NULL || out_views == NULL) {
-        free(in_views);
-        free(out_views);
-        return;
+    if (num_in > LITENPU_ORT_STACK_IO || num_out > LITENPU_ORT_STACK_IO) {
+        in_views  = (litenpu_tensor_view_t *)calloc(num_in > 0u ? num_in : 1u, sizeof(*in_views));
+        out_views = (litenpu_tensor_view_t *)calloc(num_out > 0u ? num_out : 1u, sizeof(*out_views));
+        if (in_views == NULL || out_views == NULL) {
+            free(in_views);
+            free(out_views);
+            return ort_make_status(api, ORT_FAIL, "Out of memory allocating ORT tensor views");
+        }
+        heap_io = true;
     }
 
     for (i = 0u; i < num_in; ++i) {
         const OrtValue *in_val = NULL;
         st = api->KernelContext_GetInput(context, i, &in_val);
-        if (st != NULL || in_val == NULL) {
-            if (st != NULL) {
-                api->ReleaseStatus(st);
-            }
+        if (st != NULL) {
             goto cleanup;
         }
-        if (ort_fill_tensor_view(api, (OrtValue *)(uintptr_t)in_val, &in_views[i]) != LITENPU_OK) {
+        if (in_val == NULL) {
+            st = ort_make_status(api, ORT_INVALID_ARGUMENT, "Missing required input tensor");
+            goto cleanup;
+        }
+        st = ort_fill_tensor_view(api, in_val, &in_views[i]);
+        if (st != NULL) {
             goto cleanup;
         }
     }
@@ -457,7 +728,9 @@ static void ort_kernel_compute(void *op_kernel, OrtKernelContext *context)
         size_t d;
         OrtValue *out_val = NULL;
 
-        if (litenpu_model_get_output_info(k->model, (uint32_t)i, &info) != LITENPU_OK) {
+        rc = litenpu_model_get_output_info(k->model, (uint32_t)i, &info);
+        if (rc != LITENPU_OK) {
+            st = ort_make_status(api, ORT_FAIL, litenpu_strerror(rc));
             goto cleanup;
         }
         ndim = (info.ndim >= 1u && info.ndim <= 4u) ? (size_t)info.ndim : 1u;
@@ -465,18 +738,20 @@ static void ort_kernel_compute(void *op_kernel, OrtKernelContext *context)
             dims[d] = (int64_t)info.shape[d];
         }
         st = api->KernelContext_GetOutput(context, i, dims, ndim, &out_val);
-        if (st != NULL || out_val == NULL) {
-            if (st != NULL) {
-                api->ReleaseStatus(st);
-            }
+        if (st != NULL) {
             goto cleanup;
         }
-        if (ort_fill_tensor_view(api, out_val, &out_views[i]) != LITENPU_OK) {
+        if (out_val == NULL) {
+            st = ort_make_status(api, ORT_FAIL, "KernelContext_GetOutput returned NULL");
+            goto cleanup;
+        }
+        st = ort_fill_tensor_view(api, out_val, &out_views[i]);
+        if (st != NULL) {
             goto cleanup;
         }
     }
 
-    (void)litenpu_ort_custom_op_compute(
+    rc = litenpu_ort_custom_op_compute(
         k,
         in_views,
         (uint32_t)num_in,
@@ -484,35 +759,54 @@ static void ort_kernel_compute(void *op_kernel, OrtKernelContext *context)
         (uint32_t)num_out,
         NULL
     );
+    if (rc != LITENPU_OK) {
+        st = ort_make_status(
+            api,
+            ORT_FAIL,
+            (k->last_error[0] != '\0') ? k->last_error : litenpu_strerror(rc)
+        );
+    }
 
 cleanup:
-    free(in_views);
-    free(out_views);
+    if (heap_io) {
+        free(in_views);
+        free(out_views);
+    }
+    return st;
 }
 
-static void ort_kernel_destroy(void *op_kernel)
+static void ORT_API_CALL ort_kernel_destroy(void *op_kernel)
 {
     litenpu_ort_custom_op_destroy((litenpu_ort_kernel_t *)op_kernel);
 }
 
 static const OrtCustomOp g_litenpu_ort_custom_op = {
-    ORT_API_VERSION,
-    ort_create_kernel,
-    ort_get_name,
-    ort_get_ep_type,
-    ort_get_input_type,
-    ort_get_input_type_count,
-    ort_get_output_type,
-    ort_get_output_type_count,
-    ort_kernel_compute,
-    ort_kernel_destroy,
-    ort_get_io_characteristic,
-    ort_get_io_characteristic,
-    ort_get_input_mem_type,
-    ort_get_variadic_min_arity,
-    ort_get_variadic_homogeneity,
-    ort_get_variadic_min_arity,
-    ort_get_variadic_homogeneity
+    .version                      = LITENPU_ORT_API_VERSION,
+    .CreateKernel                 = NULL,
+    .GetName                      = ort_get_name,
+    .GetExecutionProviderType     = ort_get_ep_type,
+    .GetInputType                 = ort_get_input_type,
+    .GetInputTypeCount            = ort_get_input_type_count,
+    .GetOutputType                = ort_get_output_type,
+    .GetOutputTypeCount           = ort_get_output_type_count,
+    .KernelCompute                = NULL,
+    .KernelDestroy                = ort_kernel_destroy,
+    .GetInputCharacteristic       = ort_get_io_characteristic,
+    .GetOutputCharacteristic      = ort_get_io_characteristic,
+    .GetInputMemoryType           = ort_get_input_mem_type,
+    .GetVariadicInputMinArity     = ort_get_variadic_min_arity,
+    .GetVariadicInputHomogeneity  = ort_get_variadic_homogeneity,
+    .GetVariadicOutputMinArity    = ort_get_variadic_min_arity,
+    .GetVariadicOutputHomogeneity = ort_get_variadic_homogeneity,
+    .CreateKernelV2               = ort_create_kernel_v2,
+    .KernelComputeV2              = ort_kernel_compute_v2,
+    .InferOutputShapeFn           = NULL,
+    .GetStartVersion              = NULL,
+    .GetEndVersion                = NULL,
+    .GetMayInplace                = NULL,
+    .ReleaseMayInplace            = NULL,
+    .GetAliasMap                  = NULL,
+    .ReleaseAliasMap              = NULL
 };
 
 const OrtCustomOp *litenpu_ort_get_custom_op_descriptor(void)
@@ -520,17 +814,24 @@ const OrtCustomOp *litenpu_ort_get_custom_op_descriptor(void)
     return &g_litenpu_ort_custom_op;
 }
 
-OrtStatus *RegisterCustomOps(OrtSessionOptions *options, const OrtApiBase *api_base)
+OrtStatus *ORT_API_CALL RegisterCustomOps(
+    OrtSessionOptions *options,
+    const OrtApiBase  *api_base)
 {
     const OrtApi *api;
     OrtCustomOpDomain *domain = NULL;
     OrtStatus *st;
+    ort_domain_entry_t *entry;
 
     if (options == NULL || api_base == NULL || api_base->GetApi == NULL) {
         return NULL;
     }
-    api = api_base->GetApi(ORT_API_VERSION);
+    api = api_base->GetApi(LITENPU_ORT_API_VERSION);
     if (api == NULL) {
+        api = api_base->GetApi(ORT_API_VERSION);
+    }
+    if (api == NULL || api->CreateCustomOpDomain == NULL ||
+        api->CustomOpDomain_Add == NULL || api->AddCustomOpDomain == NULL) {
         return NULL;
     }
 
@@ -548,5 +849,21 @@ OrtStatus *RegisterCustomOps(OrtSessionOptions *options, const OrtApiBase *api_b
     }
 
     st = api->AddCustomOpDomain(options, domain);
-    return st;
+    if (st != NULL) {
+        if (api->ReleaseCustomOpDomain != NULL) {
+            api->ReleaseCustomOpDomain(domain);
+        }
+        return st;
+    }
+
+    entry = (ort_domain_entry_t *)malloc(sizeof(*entry));
+    if (entry != NULL) {
+        entry->domain     = domain;
+        entry->release_fn = api->ReleaseCustomOpDomain;
+        pthread_mutex_lock(&g_ort_domain_mu);
+        entry->next       = g_ort_domain_list;
+        g_ort_domain_list = entry;
+        pthread_mutex_unlock(&g_ort_domain_mu);
+    }
+    return NULL;
 }

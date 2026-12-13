@@ -515,6 +515,14 @@ typedef struct {
     uint8_t reserved[2];
 } litenpu_channel_epilogue_t;
 
+#ifndef LITENPU_IO_LAYOUT_RAW
+#define LITENPU_IO_LAYOUT_RAW     (0u)
+#define LITENPU_IO_LAYOUT_NCHW    (1u)
+#define LITENPU_IO_LAYOUT_NCL     (2u)
+#define LITENPU_IO_LAYOUT_NHWC    (3u)
+#define LITENPU_IO_LAYOUT_LOGICAL (4u)
+#endif
+
 #ifndef LITENPU_PKG_ABI_STRUCTS_DEFINED
 #define LITENPU_PKG_ABI_STRUCTS_DEFINED
 
@@ -596,7 +604,7 @@ typedef struct {
 #endif
     uint32_t shape[4];
     char     name[24];
-    uint8_t  reserved[4];
+    uint8_t  reserved[4]; /* reserved[0] = LITENPU_IO_LAYOUT_* */
 } litenpu_pkg_io_binding_t;
 
 LITENPU_STATIC_ASSERT(sizeof(litenpu_pkg_header_t)     == 64u, pkg_header_must_be_64_bytes);

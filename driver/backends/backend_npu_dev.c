@@ -11,9 +11,15 @@
  * DMA addresses.
  */
 
+#if !defined(_XOPEN_SOURCE) && !defined(_DEFAULT_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -28,6 +34,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "linux_bdf.h"
 #include "litenpu_backend.h"
 #include "litenpu_cmd_builder.h"
 #include "litenpu_driver.h"
@@ -37,7 +44,11 @@
 #include "litenpu_scheduler.h"
 #include "uapi/litenpu.h"
 
+#ifndef NPU_DEV_SYS_CLASS_DIR
+#define NPU_DEV_SYS_CLASS_DIR      "/sys/class/npu"
+#endif
 #define NPU_DEV_MAX_DEFAULT_PATH   "/dev/npu"
+#define NPU_DEV_MAX_DEVICES        16u
 #define NPU_DEV_TOKEN_OFFSET_BITS  36u
 #define NPU_DEV_TOKEN_OFFSET_MASK  ((1ULL << NPU_DEV_TOKEN_OFFSET_BITS) - 1ULL)
 
@@ -114,44 +125,257 @@ static uint64_t npu_dev_token_offset(uint64_t token)
     return token & NPU_DEV_TOKEN_OFFSET_MASK;
 }
 
-/* URI Parser (`npu://` or `npu:///dev/npu0`) --------------------------------------------------- */
+/* URI Parser (`npu://`, `npu://0`, `npu://1`, `npu://0000:1f:00.0`, `npu:///dev/npu0`) -------- */
 
-static int npu_dev_parse_uri(const char *uri, char *dev_path_out, size_t cap)
+static bool npu_dev_is_class_entry(const char *name)
+{
+    size_t i;
+
+    if (name == NULL) {
+        return false;
+    }
+    if (strcmp(name, "npu") == 0) {
+        return true;
+    }
+    if (strncmp(name, "npu", 3u) != 0 || name[3] == '\0') {
+        return false;
+    }
+    for (i = 3u; name[i] != '\0'; ++i) {
+        if (!isdigit((unsigned char)name[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool npu_dev_find_query_param(
+    const char  *query,
+    const char  *key,
+    const char **val_out,
+    size_t      *val_len_out)
+{
+    const char *cur = query;
+    size_t key_len;
+
+    if (query == NULL || key == NULL) {
+        return false;
+    }
+    key_len = strlen(key);
+    while (*cur != '\0') {
+        const char *amp = strchr(cur, '&');
+        size_t pair_len = (amp != NULL) ? (size_t)(amp - cur) : strlen(cur);
+        const char *eq  = (const char *)memchr(cur, '=', pair_len);
+        if (eq != NULL) {
+            size_t klen = (size_t)(eq - cur);
+            if (klen == key_len && strncmp(cur, key, key_len) == 0) {
+                *val_out     = eq + 1;
+                *val_len_out = pair_len - klen - 1u;
+                return true;
+            }
+        }
+        if (amp == NULL) {
+            break;
+        }
+        cur = amp + 1;
+    }
+    return false;
+}
+
+static int npu_dev_resolve_bdf_to_dev_path(const char *norm_bdf, char *dev_path_out, size_t cap)
+{
+    DIR *d;
+    struct dirent *ent;
+    size_t bdf_len;
+    int rc = LITENPU_ERR_NOT_FOUND;
+    char matched_name[256];
+    bool matched = false;
+
+    if (norm_bdf == NULL || dev_path_out == NULL || cap == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    bdf_len = strlen(norm_bdf);
+
+    d = opendir(NPU_DEV_SYS_CLASS_DIR);
+    if (d == NULL) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
+
+    matched_name[0] = '\0';
+    while ((ent = readdir(d)) != NULL) {
+        char sysfs_dev_path[1024];
+        char *resolved;
+        size_t rlen;
+        int sn;
+
+        if (!npu_dev_is_class_entry(ent->d_name)) {
+            continue;
+        }
+        sn = snprintf(sysfs_dev_path, sizeof(sysfs_dev_path),
+                      "%s/%s/device", NPU_DEV_SYS_CLASS_DIR, ent->d_name);
+        if (sn < 0 || (size_t)sn >= sizeof(sysfs_dev_path)) {
+            continue;
+        }
+        resolved = realpath(sysfs_dev_path, NULL);
+        if (resolved == NULL) {
+            continue;
+        }
+        rlen = strlen(resolved);
+        if (rlen > bdf_len &&
+            resolved[rlen - bdf_len - 1u] == '/' &&
+            strcmp(resolved + rlen - bdf_len, norm_bdf) == 0) {
+            /* Pick lexicographically smallest entry if multiple names somehow match. */
+            if (!matched || strcmp(ent->d_name, matched_name) < 0) {
+                snprintf(matched_name, sizeof(matched_name), "%s", ent->d_name);
+                matched = true;
+            }
+        }
+        free(resolved);
+    }
+    closedir(d);
+
+    if (matched) {
+        int dn = snprintf(dev_path_out, cap, "/dev/%s", matched_name);
+        if (dn < 0 || (size_t)dn >= cap) {
+            rc = LITENPU_ERR_INVALID_ARG;
+        } else {
+            rc = LITENPU_OK;
+        }
+    }
+    return rc;
+}
+
+static bool npu_dev_parse_u32_idx(const char *s, size_t len, unsigned long *idx_out)
+{
+    char num_buf[32];
+    char *endp = NULL;
+    unsigned long idx;
+    size_t i;
+
+    if (s == NULL || len == 0u || len >= sizeof(num_buf)) {
+        return false;
+    }
+    for (i = 0u; i < len; ++i) {
+        if (!isdigit((unsigned char)s[i])) {
+            return false;
+        }
+    }
+    memcpy(num_buf, s, len);
+    num_buf[len] = '\0';
+    errno = 0;
+    idx = strtoul(num_buf, &endp, 10);
+    if (errno != 0 || endp == num_buf || *endp != '\0' || idx >= (unsigned long)NPU_DEV_MAX_DEVICES) {
+        return false;
+    }
+    *idx_out = idx;
+    return true;
+}
+
+static int npu_dev_parse_uri_ex(
+    const char *uri,
+    char       *dev_path_out,
+    size_t      cap,
+    bool       *is_bare_default_out)
 {
     const char *p;
     const char *q;
+    const char *query;
+    const char *bdf_val = NULL;
+    size_t bdf_val_len = 0u;
     size_t len;
+    unsigned long idx = 0ul;
 
+    if (is_bare_default_out != NULL) {
+        *is_bare_default_out = false;
+    }
     if (uri == NULL || dev_path_out == NULL || cap == 0u) {
         return LITENPU_ERR_INVALID_ARG;
     }
 
     p = strstr(uri, "://");
     p = (p != NULL) ? (p + 3) : uri;
-    if (*p == '\0' || *p == '?') {
-        snprintf(dev_path_out, cap, "%s", NPU_DEV_MAX_DEFAULT_PATH);
+    q = strchr(p, '?');
+    len = (q != NULL) ? (size_t)(q - p) : strlen(p);
+    query = (q != NULL) ? (q + 1) : NULL;
+
+    if (npu_dev_find_query_param(query, "bdf", &bdf_val, &bdf_val_len)) {
+        char norm_bdf[32];
+        if (len != 0u || bdf_val_len == 0u ||
+            !litenpu_linux_normalize_bdf(bdf_val, bdf_val_len, norm_bdf, sizeof(norm_bdf))) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        return npu_dev_resolve_bdf_to_dev_path(norm_bdf, dev_path_out, cap);
+    }
+
+    if (len == 0u) {
+        int n = snprintf(dev_path_out, cap, "%s", NPU_DEV_MAX_DEFAULT_PATH);
+        if (n < 0 || (size_t)n >= cap) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (is_bare_default_out != NULL) {
+            *is_bare_default_out = true;
+        }
         return LITENPU_OK;
     }
 
-    q = strchr(p, '?');
-    len = (q != NULL) ? (size_t)(q - p) : strlen(p);
-    if (len == 0u) {
-        snprintf(dev_path_out, cap, "%s", NPU_DEV_MAX_DEFAULT_PATH);
+    if (p[0] == '/') {
+        if (len >= cap) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        memcpy(dev_path_out, p, len);
+        dev_path_out[len] = '\0';
         return LITENPU_OK;
     }
-    if (len >= cap) {
-        return LITENPU_ERR_INVALID_ARG;
+
+    if (len >= 4u && strncasecmp(p, "bdf=", 4u) == 0) {
+        char norm_bdf[32];
+        if (!litenpu_linux_normalize_bdf(p + 4, len - 4u, norm_bdf, sizeof(norm_bdf))) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        return npu_dev_resolve_bdf_to_dev_path(norm_bdf, dev_path_out, cap);
     }
-    memcpy(dev_path_out, p, len);
-    dev_path_out[len] = '\0';
-    return LITENPU_OK;
+
+    if (npu_dev_parse_u32_idx(p, len, &idx)) {
+        int n;
+        if (idx == 0ul) {
+            n = snprintf(dev_path_out, cap, "%s", NPU_DEV_MAX_DEFAULT_PATH);
+        } else {
+            n = snprintf(dev_path_out, cap, "/dev/npu%lu", idx);
+        }
+        return (n < 0 || (size_t)n >= cap) ? LITENPU_ERR_INVALID_ARG : LITENPU_OK;
+    }
+
+    if (len == 3u && strncmp(p, "npu", 3u) == 0) {
+        int n = snprintf(dev_path_out, cap, "%s", NPU_DEV_MAX_DEFAULT_PATH);
+        return (n < 0 || (size_t)n >= cap) ? LITENPU_ERR_INVALID_ARG : LITENPU_OK;
+    }
+
+    if (len > 3u && strncmp(p, "npu", 3u) == 0 && npu_dev_parse_u32_idx(p + 3, len - 3u, &idx)) {
+        int n = snprintf(dev_path_out, cap, "/dev/npu%lu", idx);
+        return (n < 0 || (size_t)n >= cap) ? LITENPU_ERR_INVALID_ARG : LITENPU_OK;
+    }
+
+    if (memchr(p, ':', len) != NULL && memchr(p, '.', len) != NULL) {
+        char norm_bdf[32];
+        if (!litenpu_linux_normalize_bdf(p, len, norm_bdf, sizeof(norm_bdf))) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        return npu_dev_resolve_bdf_to_dev_path(norm_bdf, dev_path_out, cap);
+    }
+
+    return LITENPU_ERR_INVALID_ARG;
+}
+
+static inline int npu_dev_parse_uri(const char *uri, char *dev_path_out, size_t cap)
+{
+    return npu_dev_parse_uri_ex(uri, dev_path_out, cap, NULL);
 }
 
 /* Backend Lifecycle & Topology Ops ------------------------------------------------------------- */
 
 static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_out)
 {
-    char dev_path[256];
+    char dev_path[512];
+    bool is_bare_default = false;
     int fd;
     npu_dev_ctx_t *ctx;
     int rc;
@@ -162,12 +386,34 @@ static int npu_dev_open(const char *uri, const void *backend_cfg, void **bctx_ou
     }
     *bctx_out = NULL;
 
-    rc = npu_dev_parse_uri(uri, dev_path, sizeof(dev_path));
+    rc = npu_dev_parse_uri_ex(uri, dev_path, sizeof(dev_path), &is_bare_default);
     if (rc != LITENPU_OK) {
         return rc;
     }
 
     fd = open(dev_path, O_RDWR | O_CLOEXEC);
+    if (fd < 0 && is_bare_default) {
+        if (errno == ENOENT || errno == ENXIO || errno == ENODEV) {
+            fd = open("/dev/npu0", O_RDWR | O_CLOEXEC);
+        }
+        if (fd < 0 && (errno == ENOENT || errno == ENXIO || errno == ENODEV)) {
+            uint32_t idx;
+            for (idx = 1u; idx < NPU_DEV_MAX_DEVICES; ++idx) {
+                char cand[32];
+                snprintf(cand, sizeof(cand), "/dev/npu%u", idx);
+                fd = open(cand, O_RDWR | O_CLOEXEC);
+                if (fd >= 0 || (errno != ENOENT && errno != ENXIO && errno != ENODEV)) {
+                    break;
+                }
+            }
+        }
+    } else if (fd < 0 && errno == ENOENT) {
+        if (strcmp(dev_path, NPU_DEV_MAX_DEFAULT_PATH) == 0) {
+            fd = open("/dev/npu0", O_RDWR | O_CLOEXEC);
+        } else if (strcmp(dev_path, "/dev/npu0") == 0) {
+            fd = open(NPU_DEV_MAX_DEFAULT_PATH, O_RDWR | O_CLOEXEC);
+        }
+    }
     if (fd < 0) {
         if (errno == ENOENT || errno == ENXIO || errno == ENODEV) {
             return LITENPU_ERR_NOT_FOUND;
@@ -696,6 +942,9 @@ static uint32_t npu_dev_pack_bindings(
             bflags = NPU_BIND_READ | NPU_BIND_WRITE;
         } else {
             bflags = NPU_BIND_READ;
+        }
+        if (ctx->dev_info.mem_is_device_local != 0u) {
+            bflags |= NPU_BIND_NO_SYNC;
         }
 
         if (count >= NPU_UAPI_MAX_BINDINGS) {

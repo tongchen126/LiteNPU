@@ -78,7 +78,7 @@ UAPI_IOCTLS = {
 
 # Shim-visible `linux/<name>.h` headers (all alias the single `kshim.h`).
 SHIM_HEADERS = (
-    "slab sched mm uaccess mutex version poll platform_device overflow module ktime idr fs "
+    "slab sched mm uaccess mutex version poll platform_device pci overflow module ktime idr fs "
     "dma-mapping debugfs atomic wait srcu spinlock smp seq_file of_reserved_mem of_irq of "
     "of_address list kref jiffies io interrupt device cdev bitops"
 ).split()
@@ -375,6 +375,9 @@ struct platform_driver {
 };
 extern int platform_driver_register(struct platform_driver *);
 extern void platform_driver_unregister(struct platform_driver *);
+struct pci_driver { const char *name; };
+extern int pci_register_driver(struct pci_driver *);
+extern void pci_unregister_driver(struct pci_driver *);
 extern void *platform_get_drvdata(const struct platform_device *);
 extern void platform_set_drvdata(struct platform_device *, void *);
 extern struct resource *platform_get_resource(struct platform_device *, unsigned, unsigned);
@@ -645,8 +648,9 @@ int litenpu_submit_graph(litenpu_device_t *d, const litenpu_cmd_graph_t *g, cons
 	ev(EV_SUBMIT);
 	return LITENPU_OK;
 }
+static int g_poll_rc = LITENPU_POLL_DONE;
 int litenpu_wait(litenpu_device_t *d, litenpu_fence_t f, uint32_t t) { (void)d; (void)f; (void)t; g_waits++; ev(EV_WAIT); return LITENPU_OK; }
-int litenpu_poll(litenpu_device_t *d, litenpu_fence_t f) { (void)d; (void)f; return LITENPU_POLL_DONE; }
+int litenpu_poll(litenpu_device_t *d, litenpu_fence_t f) { (void)d; (void)f; return g_poll_rc; }
 
 /* Any other external symbol npu_queue.c references is satisfied below if the linker asks. */
 void npu_init_backend_ops(struct npu_dev *nd) { (void)nd; }
@@ -660,9 +664,43 @@ int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (
 int litenpu_sched_reset_core_locked(litenpu_device_t *d, uint32_t c, bool w, int32_t e, uint32_t f, bool h)
 { (void)d; (void)c; (void)w; (void)e; (void)f; (void)h; return 0; }
 
-static u32 reg_read(struct npu_dev *nd, u32 c, u32 o) { (void)nd; (void)c; (void)o; return 0; }
-static void reg_write(struct npu_dev *nd, u32 c, u32 o, u32 v) { (void)nd; (void)c; (void)o; (void)v; }
-static const struct npu_transport_ops g_tr = { .name = "t", .reg_read32 = reg_read, .reg_write32 = reg_write };
+static int g_irq_surprise_ff;
+static int g_irq_always_pending;
+static int g_irq_reg_reads;
+static int g_irq_reg_writes;
+static int g_finish_cpu_calls;
+static int g_finish_cpu_err;
+
+static u32 reg_read(struct npu_dev *nd, u32 c, u32 o)
+{
+	(void)nd; (void)c;
+	if (o == LITENPU_REG_IRQ_STATUS) {
+		g_irq_reg_reads++;
+		if (g_irq_surprise_ff)
+			return 0xFFFFFFFFu;
+		if (g_irq_always_pending)
+			return LITENPU_IRQ_FENCE_DONE;
+	}
+	return 0;
+}
+static void reg_write(struct npu_dev *nd, u32 c, u32 o, u32 v)
+{
+	(void)nd; (void)c; (void)v;
+	if (o == LITENPU_REG_IRQ_STATUS)
+		g_irq_reg_writes++;
+}
+static int mock_finish_for_cpu(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, u32 dir)
+{
+	(void)nd; (void)bo; (void)off; (void)len; (void)dir;
+	g_finish_cpu_calls++;
+	return g_finish_cpu_err;
+}
+static const struct npu_transport_ops g_tr = {
+	.name           = "t",
+	.reg_read32     = reg_read,
+	.reg_write32    = reg_write,
+	.finish_for_cpu = mock_finish_for_cpu,
+};
 
 static struct npu_dev *mk_nd(struct npu_file **nf_out)
 {
@@ -823,10 +861,364 @@ int main(void)
 		rc = npu_ioctl_wait(nf, (unsigned long)&w);
 		CHECK("wait_second_enoent", rc == -ENOENT);
 	}
+	/* 8. Surprise-removal guard in npu_core_handle_irq() (0xFFFFFFFF + 16-iter bound). */
+	{
+		int seq_before = atomic_read(&nd->irq_seq);
+
+		atomic_set(&nd->irq_pending_mask, 0);
+		g_irq_surprise_ff = 1;
+		g_irq_always_pending = 0;
+		g_irq_reg_reads = 0;
+		g_irq_reg_writes = 0;
+		npu_core_handle_irq(nd, 0u);
+		CHECK("irq_surprise_ff_immediate_bailout",
+		      g_irq_reg_reads == 1 && g_irq_reg_writes == 0 &&
+		      atomic_read(&nd->irq_pending_mask) == 0 &&
+		      atomic_read(&nd->irq_seq) == seq_before);
+
+		g_irq_surprise_ff = 0;
+		g_irq_always_pending = 1;
+		g_irq_reg_reads = 0;
+		g_irq_reg_writes = 0;
+		npu_core_handle_irq(nd, 0u);
+		CHECK("irq_bounded_16_iters",
+		      g_irq_reg_reads == 16 && g_irq_reg_writes == 16 &&
+		      atomic_read(&nd->irq_pending_mask) == 1 &&
+		      atomic_read(&nd->irq_seq) == seq_before + 1);
+		g_irq_always_pending = 0;
+	}
+
+	/* 9. C2H finish_for_cpu error propagation and skip-on-HW-error in npu_ioctl_wait(). */
+	{
+		struct npu_ioc_wait w;
+		struct npu_ioc_submit sub[1];
+		struct npu_ioc_submit_batch ioc;
+		struct npu_fence_entry *fe_a;
+		struct npu_fence_entry *fe_b;
+		int err = 0;
+		u32 fid;
+
+		mk_batch(sub, 1);
+		sub[0].repeat = 1;
+		memset(&ioc, 0, sizeof(ioc));
+		ioc.submits_ptr = (uintptr_t)sub; ioc.num_submits = 1;
+		g_submit_budget = 10;
+		g_poll_rc = LITENPU_POLL_DONE;
+		rc = npu_ioctl_submit_batch(nf, (unsigned long)&ioc);
+		fid = ioc.group_fence;
+		CHECK("c2h_err_setup", rc == 0 && fid != 0);
+
+		/* Hold extra waiter ref so second waiter still finds fe before unregister. */
+		fe_a = npu_fence_lookup_get(nf, fid, &err);
+		fe_b = npu_fence_lookup_get(nf, fid, &err);
+		CHECK("c2h_err_two_waiters_lookup", fe_a && fe_a == fe_b);
+
+		g_finish_cpu_calls = 0;
+		g_finish_cpu_err = -EIO;
+		memset(&w, 0, sizeof(w)); w.fence_id = fid; w.timeout_ms = 10;
+		rc = npu_ioctl_wait(nf, (unsigned long)&w);
+		CHECK("c2h_err_propagated_waiter_a",
+		      rc == -EIO && w.status == -EIO && g_finish_cpu_calls == 1);
+
+		/* Re-insert fe_b into idr/file_list (without double-taking nf->ref) to test second waiter. */
+		{
+			int rid;
+			mutex_lock(&nd->obj_lock);
+			rid = idr_alloc_cyclic(&nd->fence_idr, fe_b, 1, INT_MAX, GFP_KERNEL);
+			if (rid > 0) {
+				fe_b->fence_id = (u32)rid;
+				list_add_tail(&fe_b->file_node, &nf->fence_list);
+				kref_get(&fe_b->refcount);
+			}
+			mutex_unlock(&nd->obj_lock);
+			CHECK("c2h_err_reregister_waiter_b", rid > 0);
+		}
+		g_finish_cpu_err = 0;
+		memset(&w, 0, sizeof(w)); w.fence_id = fe_b->fence_id; w.timeout_ms = 10;
+		rc = npu_ioctl_wait(nf, (unsigned long)&w);
+		CHECK("c2h_err_second_waiter_sees_cached_err",
+		      rc == -EIO && w.status == -EIO && g_finish_cpu_calls == 1);
+		npu_fence_put(fe_a);
+		npu_fence_put(fe_b);
+
+		/* HW poll failure must skip finish_for_cpu and report HW error. */
+		g_submit_budget = 10;
+		rc = npu_ioctl_submit_batch(nf, (unsigned long)&ioc);
+		fid = ioc.group_fence;
+		g_poll_rc = LITENPU_ERR_HAL_TIMEOUT;
+		g_finish_cpu_calls = 0;
+		g_finish_cpu_err = -EIO;
+		memset(&w, 0, sizeof(w)); w.fence_id = fid; w.timeout_ms = 10;
+		rc = npu_ioctl_wait(nf, (unsigned long)&w);
+		CHECK("c2h_skipped_on_hw_error",
+		      rc == -ETIMEDOUT && w.status == -ETIMEDOUT && g_finish_cpu_calls == 0);
+		g_poll_rc = LITENPU_POLL_DONE;
+		g_finish_cpu_err = 0;
+	}
+
 	CHECK("final_bo_balance", g_bo_live == 0);
 	CHECK("final_file_ref_balance", nf->refcount.refcount == 1);
 
 	free(nd->ldev); free(nd); free(nf);
+	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
+	return g_fail ? 1 : 0;
+}
+'''
+
+KMEM_OPS_HARNESS_C = r'''/* Host harness: npu_kmem_alloc/free + npu_bops_mem_sync64 + dev_release under ASAN+UBSAN. */
+#include "npu_mem.c"
+#include "npu_ops.c"
+
+unsigned long jiffies;
+void npu_file_put(struct npu_file *nf) { (void)nf; }
+int remap_pfn_range(struct vm_area_struct *v, unsigned long a, unsigned long p, unsigned long s, unsigned long prot)
+{ (void)v; (void)a; (void)p; (void)s; (void)prot; return -EOPNOTSUPP; }
+
+/* Stubs required by npu_ops.c (common scheduler/bo symbols not exercised here). */
+void litenpu_device_cfg_init_default(litenpu_device_cfg_t *c) { memset(c, 0, sizeof(*c)); }
+int litenpu_open_with_backend(const litenpu_backend_ops_t *o, void *b, bool t, const litenpu_device_cfg_t *c, litenpu_device_t **d)
+{ (void)o; (void)b; (void)t; (void)c; (void)d; return LITENPU_ERR_BACKEND; }
+void litenpu_close(litenpu_device_t *d) { (void)d; }
+int litenpu_get_device_info(litenpu_device_t *d, litenpu_device_info_t *i) { (void)d; (void)i; return LITENPU_ERR_BACKEND; }
+int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
+
+static int g_fail;
+#define CHECK(name, cond) do { \
+	if (cond) printf("PASS %s\n", name); \
+	else { printf("FAIL %s\n", name); g_fail++; } } while (0)
+
+static u8 g_ring_staging[8192];
+static int g_bo_alloc_calls;
+static int g_bo_free_calls;
+static int g_prep_calls;
+static int g_finish_calls;
+static u32 g_last_alloc_flags;
+static u64 g_last_alloc_pool_off;
+static struct npu_bo g_last_sync_bo;
+static u64 g_last_sync_off;
+static u64 g_last_sync_len;
+static u32 g_last_sync_dir;
+static struct npu_bo g_last_free_bo;
+
+static int mock_pcie_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
+{
+	(void)nd;
+	g_bo_alloc_calls++;
+	g_last_alloc_flags = bo->flags;
+	g_last_alloc_pool_off = bo->pool_off;
+	bo->dev_addr     = 0xDEAD0000ULL;
+	bo->phys_addr    = 0xDEAD0000ULL;
+	bo->kvaddr       = g_ring_staging;
+	bo->dma_handle   = (dma_addr_t)0xABCD1234ULL;
+	bo->is_dma_alloc = true;
+	return 0;
+}
+
+static void mock_pcie_bo_free(struct npu_dev *nd, struct npu_bo *bo)
+{
+	(void)nd;
+	g_bo_free_calls++;
+	g_last_free_bo = *bo;
+}
+
+static int mock_pcie_prep(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, u32 dir)
+{
+	(void)nd;
+	g_prep_calls++;
+	g_last_sync_bo  = *bo;
+	g_last_sync_off = off;
+	g_last_sync_len = len;
+	g_last_sync_dir = dir;
+	return 0;
+}
+
+static int mock_pcie_finish(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len, u32 dir)
+{
+	(void)nd;
+	g_finish_calls++;
+	g_last_sync_bo  = *bo;
+	g_last_sync_off = off;
+	g_last_sync_len = len;
+	g_last_sync_dir = dir;
+	return 0;
+}
+
+static const struct npu_transport_ops g_pcie_tr = {
+	.name            = "mock-pcie",
+	.bo_alloc        = mock_pcie_bo_alloc,
+	.bo_free         = mock_pcie_bo_free,
+	.prep_for_device = mock_pcie_prep,
+	.finish_for_cpu  = mock_pcie_finish,
+};
+
+int main(void)
+{
+	struct npu_dev *nd = calloc(1, sizeof(*nd));
+	litenpu_dev_addr_t daddr = LITENPU_DEV_ADDR_INVALID;
+	void *hptr = NULL;
+	u8 fallback_buf[64];
+	int rc;
+
+	/* Simulate discrete PCIe VRAM: has_reserved_pool=true, pool_vaddr=NULL, mem_is_device_local=1 */
+	nd->has_reserved_pool   = true;
+	nd->pool_phys_base      = 0x10000000ULL;
+	nd->pool_size           = 0x00100000ULL;
+	nd->pool_vaddr          = NULL;
+	nd->mem_is_device_local = 1u;
+	nd->transport           = &g_pcie_tr;
+
+	CHECK("pool_init_ok", npu_pool_init(nd) == 0);
+	npu_init_backend_ops(nd);
+
+	/* 1. mem_alloc64 -> npu_kmem_alloc must call transport->bo_alloc with NPU_BO_FLAG_RING_HINT */
+	rc = nd->backend_ops.mem_alloc64(nd, 4096ULL, 64ULL, &daddr, &hptr);
+	CHECK("kmem_alloc_calls_bo_alloc",
+	      rc == LITENPU_OK && g_bo_alloc_calls == 1 &&
+	      g_last_alloc_flags == (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT) &&
+	      g_last_alloc_pool_off == 64ULL &&
+	      daddr == 0xDEAD0000ULL && hptr == g_ring_staging);
+
+	/* 2. Sub-range TO_DEV sync must pass the real enclosing BO snapshot + offset */
+	rc = nd->backend_ops.mem_sync64(nd, daddr + 256ULL, g_ring_staging + 256,
+					512ULL, LITENPU_SYNC_TO_DEV);
+	CHECK("kmem_subrange_sync_to_dev_passes_real_bo_and_off",
+	      rc == LITENPU_OK && g_prep_calls == 1 &&
+	      g_last_sync_bo.dev_addr == 0xDEAD0000ULL &&
+	      g_last_sync_bo.kvaddr == g_ring_staging &&
+	      g_last_sync_bo.dma_handle == (dma_addr_t)0xABCD1234ULL &&
+	      g_last_sync_bo.flags == (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT) &&
+	      g_last_sync_off == 256ULL && g_last_sync_len == 512ULL);
+
+	/* 3. Sub-range FROM_DEV sync must also pass the real enclosing BO + offset */
+	rc = nd->backend_ops.mem_sync64(nd, daddr + 512ULL, g_ring_staging + 512,
+					128ULL, LITENPU_SYNC_FROM_DEV);
+	CHECK("kmem_subrange_sync_from_dev_passes_real_bo_and_off",
+	      rc == LITENPU_OK && g_finish_calls == 1 &&
+	      g_last_sync_bo.dev_addr == 0xDEAD0000ULL &&
+	      g_last_sync_bo.dma_handle == (dma_addr_t)0xABCD1234ULL &&
+	      g_last_sync_off == 512ULL && g_last_sync_len == 128ULL);
+
+	/* 4. Untracked address falls back cleanly to tmp_bo with off = 0 */
+	rc = nd->backend_ops.mem_sync64(nd, 0xCAFE0000ULL, fallback_buf,
+					64ULL, LITENPU_SYNC_TO_DEV);
+	CHECK("kmem_untracked_fallback_off0",
+	      rc == LITENPU_OK && g_prep_calls == 2 &&
+	      g_last_sync_bo.dev_addr == 0xCAFE0000ULL &&
+	      g_last_sync_bo.kvaddr == fallback_buf &&
+	      g_last_sync_off == 0ULL && g_last_sync_len == 64ULL);
+
+	/* 5. mem_free64 -> npu_kmem_free must call transport->bo_free with real BO */
+	nd->backend_ops.mem_free64(nd, daddr, hptr, 4096ULL);
+	CHECK("kmem_free_calls_bo_free",
+	      g_bo_free_calls == 1 &&
+	      g_last_free_bo.dev_addr == 0xDEAD0000ULL &&
+	      g_last_free_bo.dma_handle == (dma_addr_t)0xABCD1234ULL &&
+	      g_last_free_bo.flags == (NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT));
+
+	npu_pool_destroy(nd);
+	free(nd);
+	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
+	return g_fail ? 1 : 0;
+}
+'''
+
+MAIN_RELEASE_HARNESS_C = r'''/* Host harness: npu_dev_release invokes transport->dev_release on final npu_dev_put. */
+#include "npu_main.c"
+
+unsigned long jiffies;
+static int g_fail;
+#define CHECK(name, cond) do { \
+	if (cond) printf("PASS %s\n", name); \
+	else { printf("FAIL %s\n", name); g_fail++; } } while (0)
+
+/* Kernel API & sibling-unit stubs needed by npu_main.c */
+struct class *class_create(const char *n) { (void)n; return NULL; }
+void class_destroy(struct class *c) { (void)c; }
+struct device *device_create(struct class *c, struct device *p, dev_t d, void *drv, const char *fmt, ...)
+{ (void)c; (void)p; (void)d; (void)drv; (void)fmt; return NULL; }
+void device_destroy(struct class *c, dev_t d) { (void)c; (void)d; }
+static int g_put_device_calls;
+struct device *get_device(struct device *d) { return d; }
+void put_device(struct device *d) { (void)d; g_put_device_calls++; }
+int dev_info_k(struct device *d, const char *f, ...) { (void)d; (void)f; return 0; }
+int kstrtou64(const char *s, unsigned int b, u64 *r) { (void)s; (void)b; *r = 0; return 0; }
+struct cdev *cdev_alloc(void) { return NULL; }
+int cdev_add(struct cdev *c, dev_t d, unsigned n) { (void)c; (void)d; (void)n; return 0; }
+void cdev_del(struct cdev *c) { (void)c; }
+void kobject_put(struct kobject *k) { (void)k; }
+int alloc_chrdev_region(dev_t *d, unsigned f, unsigned c, const char *n) { (void)d; (void)f; (void)c; (void)n; return 0; }
+void unregister_chrdev_region(dev_t d, unsigned c) { (void)d; (void)c; }
+loff_t noop_llseek(struct file *f, loff_t o, int w) { (void)f; (void)o; (void)w; return 0; }
+long compat_ptr_ioctl(struct file *f, unsigned int c, unsigned long a) { (void)f; (void)c; (void)a; return 0; }
+int seq_printf(struct seq_file *m, const char *f, ...) { (void)m; (void)f; return 0; }
+struct dentry *debugfs_create_dir(const char *n, struct dentry *p) { (void)n; (void)p; return NULL; }
+void debugfs_remove_recursive(struct dentry *d) { (void)d; }
+struct dentry *debugfs_create_file(const char *n, unsigned short m, struct dentry *p, void *d, const struct file_operations *f)
+{ (void)n; (void)m; (void)p; (void)d; (void)f; return NULL; }
+
+int npu_pool_init(struct npu_dev *nd) { (void)nd; return 0; }
+static int g_pool_destroy_calls;
+void npu_pool_destroy(struct npu_dev *nd) { (void)nd; g_pool_destroy_calls++; }
+long npu_ioctl_bo_create(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_bo_destroy(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_bo_map(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+int npu_bo_mmap(struct file *f, struct vm_area_struct *v) { (void)f; (void)v; return 0; }
+void npu_mem_release_file(struct npu_file *nf) { (void)nf; }
+long npu_ioctl_graph_create(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_graph_destroy(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+void npu_graph_release_file(struct npu_file *nf) { (void)nf; }
+int npu_queue_init(struct npu_dev *nd) { (void)nd; return 0; }
+void npu_queue_shutdown(struct npu_dev *nd) { (void)nd; }
+long npu_ioctl_query_device(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_query_stats(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_submit(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_wait(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+__poll_t npu_queue_poll(struct file *f, struct poll_table_struct *w) { (void)f; (void)w; return 0; }
+void npu_queue_release_file(struct npu_file *nf) { (void)nf; }
+int litenpu_get_device_stats(litenpu_device_t *d, litenpu_device_stats_t *s) { (void)d; (void)s; return LITENPU_ERR_BACKEND; }
+
+static int g_dev_release_calls;
+static void *g_released_bus_priv;
+static void mock_dev_release(struct npu_dev *nd)
+{
+	g_dev_release_calls++;
+	g_released_bus_priv = nd->bus_priv;
+	/* Must run BEFORE put_device() and AFTER npu_pool_destroy() when core_inited was true. */
+	CHECK("dev_release_ordering", g_pool_destroy_calls == 1 && g_put_device_calls == 0);
+	free(nd->bus_priv);
+	nd->bus_priv = NULL;
+}
+
+static const struct npu_transport_ops g_rel_tr = {
+	.name        = "mock-rel",
+	.dev_release = mock_dev_release,
+};
+
+int main(void)
+{
+	struct device parent_dev;
+	struct npu_dev *nd;
+	void *priv;
+
+	memset(&parent_dev, 0, sizeof(parent_dev));
+	nd = npu_dev_alloc(&parent_dev);
+	CHECK("dev_alloc_ok", nd != NULL);
+
+	priv = malloc(64);
+	nd->transport   = &g_rel_tr;
+	nd->bus_priv    = priv;
+	nd->core_inited = true;
+	mutex_init(&nd->obj_lock);
+	idr_init(&nd->bo_idr);
+	idr_init(&nd->graph_idr);
+	idr_init(&nd->fence_idr);
+
+	npu_dev_put(nd);
+	CHECK("dev_release_invoked_once",
+	      g_dev_release_calls == 1 && g_released_bus_priv == priv && g_put_device_calls == 1);
+
 	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
 	return g_fail ? 1 : 0;
 }
@@ -1006,8 +1398,27 @@ class TestQueueFenceLifecycle(KernelHostTestBase):
         out = self._build_run("queue_harness", QUEUE_HARNESS_C)
         for name in ("waiter_B_unregister_returns_false",
                      "batch_group_reg_failure_wait_before_bo_put",
-                     "batch_sub_only_ok", "wait_second_enoent"):
+                     "batch_sub_only_ok", "wait_second_enoent",
+                     "irq_surprise_ff_immediate_bailout", "irq_bounded_16_iters",
+                     "c2h_err_propagated_waiter_a",
+                     "c2h_err_second_waiter_sees_cached_err",
+                     "c2h_skipped_on_hw_error"):
             self.assertIn(f"PASS {name}", out)
+
+
+class TestKernelKmemAndDevLifecycle(KernelHostTestBase):
+    def test_kmem_alloc_sync_and_dev_release_asan(self) -> None:
+        out_kmem = self._build_run("kmem_ops_harness", KMEM_OPS_HARNESS_C)
+        for name in ("pool_init_ok", "kmem_alloc_calls_bo_alloc",
+                     "kmem_subrange_sync_to_dev_passes_real_bo_and_off",
+                     "kmem_subrange_sync_from_dev_passes_real_bo_and_off",
+                     "kmem_untracked_fallback_off0",
+                     "kmem_free_calls_bo_free"):
+            self.assertIn(f"PASS {name}", out_kmem)
+
+        out_rel = self._build_run("main_release_harness", MAIN_RELEASE_HARNESS_C)
+        for name in ("dev_alloc_ok", "dev_release_ordering", "dev_release_invoked_once"):
+            self.assertIn(f"PASS {name}", out_rel)
 
 
 class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):
@@ -1035,6 +1446,12 @@ class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):
             for src in ("bus/npu_platform.c", "core/npu_queue.c"):
                 with self.subTest(src=src, extra=extra):
                     self._syntax(src, extra)
+
+        # CONFIG_OF / CONFIG_PCI bus gating combinations in core/npu_main.c must compile warning-free.
+        for extra in ([], ["-DCONFIG_OF"], ["-DCONFIG_PCI", "-DLITENPU_ENABLE_PCI_BUS=1"],
+                      ["-DCONFIG_OF", "-DCONFIG_PCI", "-DLITENPU_ENABLE_PCI_BUS=1"]):
+            with self.subTest(src="core/npu_main.c", extra=extra):
+                self._syntax("core/npu_main.c", extra)
 
     def test_rv32_kernel_sources_no_64bit_div_helpers(self) -> None:
         """RV32 Linux kernel modules cannot link libgcc `__udivdi3`/`__umoddi3`/`__divdi3`/`__moddi3`."""

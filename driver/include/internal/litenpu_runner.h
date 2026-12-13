@@ -53,7 +53,10 @@ typedef struct {
     float    scale;
     uint32_t shape[4];
     char     name[25];
+    uint8_t  layout;            /* LITENPU_IO_LAYOUT_RAW / NCHW / NCL */
 } litenpu_io_info_t;
+
+LITENPU_STATIC_ASSERT(sizeof(litenpu_io_info_t) == 64u, io_info_must_be_64_bytes);
 
 typedef struct {
     const void   *data;

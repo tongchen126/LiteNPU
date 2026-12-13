@@ -14,7 +14,12 @@
 #include <linux/fs.h>
 #include <linux/idr.h>
 #include <linux/module.h>
+#ifdef CONFIG_OF
 #include <linux/platform_device.h>
+#endif
+#if defined(CONFIG_PCI) && defined(LITENPU_ENABLE_PCI_BUS)
+#include <linux/pci.h>
+#endif
 #include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -71,6 +76,8 @@ static void npu_dev_release(struct kref *ref)
 		mutex_destroy(&nd->obj_lock);
 		nd->core_inited = false;
 	}
+	if (nd->transport && nd->transport->dev_release)
+		nd->transport->dev_release(nd);
 	cleanup_srcu_struct(&nd->unplug_srcu);
 	put_device(nd->dev);
 	kfree(nd);
@@ -619,22 +626,47 @@ static int __init npu_module_init(void)
 	npu_debugfs_root = debugfs_create_dir("litenpu", NULL);
 #endif
 
+#ifdef CONFIG_OF
 	rc = platform_driver_register(&npu_platform_driver);
-	if (rc) {
-#ifdef CONFIG_DEBUG_FS
-		debugfs_remove_recursive(npu_debugfs_root);
+	if (rc)
+		goto err_debugfs;
 #endif
-		class_destroy(npu_class);
-		unregister_chrdev_region(npu_devt_base, NPU_MAX_DEVICES);
-		return rc;
-	}
+
+#if defined(CONFIG_PCI) && defined(LITENPU_ENABLE_PCI_BUS)
+	rc = pci_register_driver(&npu_pci_driver);
+	if (rc)
+		goto err_platform;
+#endif
 
 	return 0;
+
+#if defined(CONFIG_PCI) && defined(LITENPU_ENABLE_PCI_BUS)
+err_platform:
+#ifdef CONFIG_OF
+	platform_driver_unregister(&npu_platform_driver);
+#endif
+#endif
+#ifdef CONFIG_OF
+err_debugfs:
+#endif
+#if defined(CONFIG_OF) || (defined(CONFIG_PCI) && defined(LITENPU_ENABLE_PCI_BUS))
+#ifdef CONFIG_DEBUG_FS
+	debugfs_remove_recursive(npu_debugfs_root);
+#endif
+	class_destroy(npu_class);
+	unregister_chrdev_region(npu_devt_base, NPU_MAX_DEVICES);
+	return rc;
+#endif
 }
 
 static void __exit npu_module_exit(void)
 {
+#if defined(CONFIG_PCI) && defined(LITENPU_ENABLE_PCI_BUS)
+	pci_unregister_driver(&npu_pci_driver);
+#endif
+#ifdef CONFIG_OF
 	platform_driver_unregister(&npu_platform_driver);
+#endif
 #ifdef CONFIG_DEBUG_FS
 	debugfs_remove_recursive(npu_debugfs_root);
 #endif

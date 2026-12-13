@@ -1191,7 +1191,7 @@ int main(void)
                     f"Hardcoded {label} path '{m.group(0) if m else ''}' found in {fpath.relative_to(_REPO_ROOT)}",
                 )
         # Ensure README does not leak other platforms' non-requested docs
-        self.assertFalse((_REPO_ROOT / "demo" / "pcie_linux" / "README.md").exists())
+        self.assertTrue((_REPO_ROOT / "demo" / "pcie_linux" / "README.md").exists())
         self.assertFalse((_REPO_ROOT / "demo" / "zynq_linux" / "README.md").exists())
 
 

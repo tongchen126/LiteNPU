@@ -17,6 +17,9 @@ from litenpu.common import (
     GATHER_R0_WEIGHT_TABLE,
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
+    IO_LAYOUT_NCL,
+    IO_LAYOUT_NCHW,
+    IO_LAYOUT_RAW,
     LAYER_SPACE_IN_ONCHIP,
     LAYER_SPACE_IN2_ONCHIP,
     LAYER_SPACE_OUT_ONCHIP,
@@ -1733,6 +1736,15 @@ def lower_graph_ir(
             if t.logical_shape is not None
             else (t.orig_nchw_shape if t.orig_nchw_shape is not None else (1, t.shape_nhwc[2], t.shape_nhwc[0], t.shape_nhwc[1]))
         )
+        if t.orig_nchw_shape is not None:
+            if len(lshape) == 3:
+                io_layout = IO_LAYOUT_NCL
+            elif len(lshape) == 4:
+                io_layout = IO_LAYOUT_NCHW
+            else:
+                io_layout = IO_LAYOUT_RAW
+        else:
+            io_layout = IO_LAYOUT_RAW
         ndim       = max(1, min(4, len(lshape)))
         s_pad      = [int(d) for d in lshape[:4]] + [1] * (4 - min(4, len(lshape)))
         elem_bytes = max(1, int(t.dtype.bitwidth) // 8)
@@ -1750,6 +1762,7 @@ def lower_graph_ir(
             shape2           = s_pad[2],
             shape3           = s_pad[3],
             name             = bname,
+            layout           = io_layout,
         )
 
     in_b_names  = graph_ir.input_binding_names

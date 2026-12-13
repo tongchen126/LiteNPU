@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+
+#
+# This file is part of LiteNPU.
+#
+# Copyright (c) 2026 LiteNPU Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+#
+# Compile a quantized ONNX model (or built-in MNIST INT8 QDQ CNN) and golden
+# `"LNSM"` verification vectors, then run `demo_pcie_linux` against the target
+# device (`npu://`, `pcie://`, or `mock://`).
+#
+
+from __future__ import annotations
+
+import argparse
+import csv
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+
+import numpy as np
+
+_SCRIPT_DIR   = Path(__file__).resolve().parent
+_LITENPU_ROOT = _SCRIPT_DIR.parents[1]
+_LITEX_PARENT = _LITENPU_ROOT.parent
+
+if str(_LITEX_PARENT) not in sys.path:
+    sys.path.insert(0, str(_LITEX_PARENT))
+if importlib.util.find_spec("litenpu") is None:
+    _spec = importlib.util.spec_from_file_location(
+        "litenpu",
+        str(_LITENPU_ROOT / "__init__.py"),
+        submodule_search_locations=[str(_LITENPU_ROOT)],
+    )
+    if _spec is not None and _spec.loader is not None:
+        _mod = importlib.util.module_from_spec(_spec)
+        sys.modules["litenpu"] = _mod
+        _spec.loader.exec_module(_mod)
+
+from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
+from litenpu.common import (
+    HWFeature,
+    HardwareConfig,
+    get_build_dir,
+    load_hw_config_from_dir,
+)
+from litenpu.compiler.emulator import GoldenTileEmulator
+from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
+from litenpu.compiler.packer import compile_onnx_to_package, parse_package
+from litenpu.demo.riscv_linux.prepare_model_bundle import (
+    LNSM_MAGIC,
+    LNSM_VERSION,
+    _gen_deterministic_tensor,
+    _pad64,
+    _resolve_io_descs,
+)
+
+DEFAULT_NPU_CLK_HZ = 125_000_000.0
+
+
+# Hardware Config & Clock Discovery ----------------------------------------------------------------
+
+def _find_csr_csv(path: Path) -> Path | None:
+    if path.is_file() and path.name.lower().endswith(".csv"):
+        return path
+    if path.is_dir():
+        for cand in (path / "csr.csv", path / "soc" / "csr.csv"):
+            if cand.is_file():
+                return cand
+    return None
+
+
+def _read_npu_clk_freq_from_csr(path: Path | None) -> float:
+    if path is None:
+        return DEFAULT_NPU_CLK_HZ
+    csr_path = _find_csr_csv(path)
+    if csr_path is None:
+        return DEFAULT_NPU_CLK_HZ
+
+    constants: dict[str, str] = {}
+    with csr_path.open("r", encoding="utf-8") as f:
+        reader = csv.reader(line for line in f if line.strip() and not line.startswith("#"))
+        for row in reader:
+            if len(row) >= 3 and row[0].strip() == "constant":
+                constants[row[1].strip().lower()] = row[2].strip()
+
+    for key in ("litenpu_npu_clk_freq", "config_clock_frequency"):
+        raw = constants.get(key)
+        if raw is not None:
+            try:
+                hz = float(int(raw, 0))
+            except ValueError:
+                try:
+                    hz = float(raw)
+                except ValueError:
+                    continue
+            if hz > 0.0:
+                return hz
+    return DEFAULT_NPU_CLK_HZ
+
+
+def _resolve_hw_and_freq(csr_arg: Path | None) -> tuple[HardwareConfig, float, str]:
+    if csr_arg is not None:
+        if not csr_arg.exists():
+            raise FileNotFoundError(f"--csr-csv path does not exist: {csr_arg}")
+        hw_cfg = load_hw_config_from_dir(csr_arg)
+        npu_hz = _read_npu_clk_freq_from_csr(csr_arg)
+        return hw_cfg, npu_hz, f"explicit:{csr_arg}"
+
+    candidates = (
+        get_build_dir("demo_pcie_linux", "csr.csv"),
+        get_build_dir("pcie_prod_cnn_125m", "csr.csv"),
+    )
+    for cand in candidates:
+        if cand.is_file():
+            hw_cfg = load_hw_config_from_dir(cand)
+            npu_hz = _read_npu_clk_freq_from_csr(cand)
+            return hw_cfg, npu_hz, f"auto:{cand}"
+
+    hw_cfg = HardwareConfig(features=HWFeature.CNN, onchip_arena_bytes=65536)
+    return hw_cfg, DEFAULT_NPU_CLK_HZ, "fallback:CNN(onchip=64KiB,125MHz)"
+
+
+# Model Compilation & Golden Sample Bundling -------------------------------------------------------
+
+def _ensure_default_mnist(cache_dir: Path, num_samples: int) -> tuple[Path, Path]:
+    qdq_onnx   = cache_dir / "mnist_cnn_int8_qdq.onnx"
+    golden_npz = cache_dir / "mnist_cnn_golden.npz"
+
+    need_export = not (qdq_onnx.is_file() and golden_npz.is_file())
+    if not need_export:
+        with np.load(golden_npz) as gz:
+            if int(gz["inputs_fp32"].shape[0]) < num_samples:
+                need_export = True
+
+    if need_export:
+        rep = build_and_export_mnist_demo(
+            output_dir           = str(cache_dir),
+            arch                 = "cnn",
+            n_train              = 600,
+            n_test               = max(100, num_samples * 2),
+            epochs               = 4,
+            calib_samples        = 64,
+            activation_symmetric = False,
+            per_channel          = True,
+            golden_samples       = max(32, num_samples),
+            seed                 = 42,
+        )
+        qdq_onnx   = Path(rep["int8_qdq_onnx_path"])
+        golden_npz = Path(rep["golden_npz_path"])
+
+    return qdq_onnx, golden_npz
+
+
+def _validate_precompiled_pkg(raw_pkg: bytes, hw_cfg: HardwareConfig) -> None:
+    hdr, _, _, _ = parse_package(raw_pkg)
+    if (hdr.tile_m, hdr.tile_n, hdr.tile_k) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
+        raise ValueError(
+            f"Pre-compiled package tile ({hdr.tile_m}, {hdr.tile_n}, {hdr.tile_k}) != "
+            f"target hardware tile ({hw_cfg.tile_m}, {hw_cfg.tile_n}, {hw_cfg.tile_k})."
+        )
+    if hdr.simd_k != 0 and hdr.simd_k != hw_cfg.simd_k:
+        raise ValueError(
+            f"Pre-compiled package simd_k={hdr.simd_k} != target hardware simd_k={hw_cfg.simd_k}."
+        )
+    missing_feats = int(hdr.required_features) & ~int(hw_cfg.features)
+    if missing_feats != 0:
+        raise ValueError(
+            f"Pre-compiled package requires features 0x{int(hdr.required_features):02x}, "
+            f"missing 0x{missing_feats:02x} on target (0x{int(hw_cfg.features):02x})."
+        )
+    if int(hdr.required_onchip_kb) * 1024 > int(hw_cfg.onchip_arena_bytes):
+        raise ValueError(
+            f"Pre-compiled package requires {int(hdr.required_onchip_kb)} KiB on-chip arena, "
+            f"exceeding target {int(hw_cfg.onchip_arena_bytes) // 1024} KiB."
+        )
+
+
+def _prepare_pkg_and_samples(
+    hw_cfg: HardwareConfig,
+    work_dir: Path,
+    model_path: Path,
+    num_samples: int,
+    *,
+    golden_npz_path: Path | None = None,
+) -> tuple[Path, Path, dict]:
+    if num_samples <= 0:
+        raise ValueError(f"--samples must be > 0, got {num_samples}.")
+
+    src = model_path.resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Model file not found: {src}")
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    pkg_out     = work_dir / "model.pkg.bin"
+    onnx_out    = work_dir / "model.onnx"
+    samples_out = work_dir / "samples.bin"
+    info_out    = work_dir / "model_info.json"
+
+    compiled = None
+    if src.name.endswith(".pkg.bin") or src.suffix.lower() == ".bin":
+        pkg_bytes = src.read_bytes()
+        _validate_precompiled_pkg(pkg_bytes, hw_cfg)
+        if src != pkg_out.resolve():
+            shutil.copyfile(src, pkg_out)
+    else:
+        if src != onnx_out.resolve():
+            shutil.copyfile(src, onnx_out)
+        compiled = compile_onnx_to_package(
+            str(onnx_out),
+            hw_config=hw_cfg,
+            output_pkg_path=str(pkg_out),
+        )
+        pkg_bytes = compiled.pkg_bytes
+
+    emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
+    in_descs, out_descs = _resolve_io_descs(emu)
+    num_in  = len(in_descs)
+    num_out = len(out_descs)
+
+    golden_x_fp32 = None
+    if (
+        golden_npz_path is not None
+        and compiled is not None
+        and num_in == 1
+        and hasattr(compiled, "lowered")
+    ):
+        with np.load(golden_npz_path) as gz:
+            x_fp32 = gz["inputs_fp32"]
+        sample_q = quantize_input_nchw_to_nhwc(
+            x_fp32[0:1],
+            compiled.lowered.input_scale,
+            compiled.lowered.input_zp,
+            input_dtype=in_descs[0][1],
+        ).reshape(-1)
+        if int(sample_q.nbytes) == int(in_descs[0][0]):
+            golden_x_fp32 = x_fp32
+
+    buf = bytearray()
+    buf += struct.pack(
+        "<16I",
+        LNSM_MAGIC,
+        LNSM_VERSION,
+        int(num_samples),
+        num_in,
+        num_out,
+        *([0] * 11),
+    )
+    for bsz, dt, zp, _name in in_descs + out_descs:
+        buf += struct.pack("<IIiI", int(bsz), int(dt), int(zp), 0)
+
+    for s_idx in range(num_samples):
+        if golden_x_fp32 is not None and compiled is not None:
+            g_idx = s_idx % int(golden_x_fp32.shape[0])
+            q_arr = quantize_input_nchw_to_nhwc(
+                golden_x_fp32[g_idx : g_idx + 1],
+                compiled.lowered.input_scale,
+                compiled.lowered.input_zp,
+                input_dtype=in_descs[0][1],
+            ).reshape(-1)
+            in_arrays = [np.ascontiguousarray(q_arr)]
+        else:
+            rng = np.random.default_rng(100 + s_idx)
+            in_arrays = [
+                _gen_deterministic_tensor(rng, bsz, dt)
+                for bsz, dt, _zp, _name in in_descs
+            ]
+
+        if emu.io_bindings:
+            in_map = {name: arr for (_, _, _, name), arr in zip(in_descs, in_arrays)}
+            out_map = emu.run_multi(in_map)
+            out_arrays = [out_map[name] for _, _, _, name in out_descs]
+        else:
+            out_arrays = [emu.run(in_arrays[0])]
+
+        for arr in in_arrays:
+            buf += _pad64(np.ascontiguousarray(arr).view(np.uint8).tobytes())
+        for arr in out_arrays:
+            buf += _pad64(np.ascontiguousarray(arr).view(np.uint8).tobytes())
+
+    samples_out.write_bytes(bytes(buf))
+
+    info = {
+        "model_name":        src.stem,
+        "features":          hw_cfg.features_expr,
+        "required_features": HWFeature.format_expr(int(emu.header.flags) & 0xFF),
+        "num_samples":       int(num_samples),
+        "num_inputs":        int(num_in),
+        "num_outputs":       int(num_out),
+        "num_layers":        int(len(emu.layers)),
+        "pkg_bytes":         int(len(pkg_bytes)),
+        "samples_bytes":     int(len(buf)),
+        "arena_bytes":       int(emu.header.arena_bytes),
+    }
+    info_out.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    return pkg_out, samples_out, info
+
+
+# CLI Entrypoint -----------------------------------------------------------------------------------
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compile an ONNX QDQ model (or default MNIST CNN) and run 0-ULP + GOPS "
+            "verification via `demo_pcie_linux`."
+        )
+    )
+    src_group = parser.add_mutually_exclusive_group()
+    src_group.add_argument(
+        "--onnx",
+        type=Path,
+        default=None,
+        help="Input quantized .onnx model or precompiled .pkg.bin.",
+    )
+    src_group.add_argument(
+        "--default-mnist",
+        action="store_true",
+        help="Compile and run the built-in quantized MNIST CNN (default if --onnx is omitted).",
+    )
+    parser.add_argument(
+        "--csr-csv",
+        type=Path,
+        default=None,
+        help=(
+            "LiteX csr.csv (or SoC build dir). Auto-detects build/demo_pcie_linux/csr.csv, "
+            "then build/pcie_prod_cnn_125m/csr.csv, else falls back to CNN(64KiB, 125MHz)."
+        ),
+    )
+    parser.add_argument("--uri", default="npu://", help="LiteNPU device URI (default: npu://).")
+    parser.add_argument("--samples", type=int, default=4, help="Number of golden samples (default: 4).")
+    parser.add_argument("--batch", type=int, default=None, help="Batch size forwarded to demo_pcie_linux.")
+    parser.add_argument("--iters", type=int, default=None, help="Timed iterations forwarded to demo_pcie_linux.")
+    parser.add_argument("--warmup", type=int, default=None, help="Warmup iterations forwarded to demo_pcie_linux.")
+    parser.add_argument("--async", dest="use_async", action="store_true", help="Enable async pipelining.")
+    parser.add_argument("--group-wait", action="store_true", help="Enable group-wait batch execution.")
+    parser.add_argument("--user-buf", action="store_true", help="Use user-space buffers instead of zero-copy BOs.")
+    parser.add_argument("--verify-only", action="store_true", help="Verify all samples 0-ULP and skip perf loop.")
+    parser.add_argument("--perf-only", action="store_true", help="Skip per-iter ULP checks in timed loop.")
+    parser.add_argument("--no-irq", action="store_true", help="Disable interrupt waiting (polling fallback).")
+    parser.add_argument("--strict-hw", action="store_true", help="Reject models requiring CPU fallback.")
+    parser.add_argument(
+        "--bin-dir",
+        type=Path,
+        default=get_build_dir("demo_pcie_linux"),
+        help="Directory containing `demo_pcie_linux` (default: build/demo_pcie_linux).",
+    )
+    parser.add_argument(
+        "--work-dir",
+        type=Path,
+        default=get_build_dir("pcie_run_onnx"),
+        help="Working directory for compiled model.pkg.bin & samples.bin (default: build/pcie_run_onnx).",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+
+    if args.samples <= 0:
+        print(f"Error: --samples must be > 0, got {args.samples}.", file=sys.stderr)
+        return 2
+
+    demo_bin = args.bin_dir / "demo_pcie_linux"
+    if not demo_bin.is_file():
+        print(
+            f"Error: '{demo_bin}' not found. Build it with:\n"
+            f"  make -C demo/pcie_linux driver apps",
+            file=sys.stderr,
+        )
+        return 1
+
+    hw_cfg, npu_hz, cfg_src = _resolve_hw_and_freq(args.csr_csv)
+
+    golden_npz: Path | None = None
+    if args.onnx is not None:
+        model_path = args.onnx
+    else:
+        model_path, golden_npz = _ensure_default_mnist(
+            args.work_dir / "_cached_mnist_cnn",
+            args.samples,
+        )
+
+    pkg_out, samples_out, info = _prepare_pkg_and_samples(
+        hw_cfg,
+        args.work_dir,
+        model_path,
+        args.samples,
+        golden_npz_path=golden_npz,
+    )
+
+    print(
+        f"[run_onnx] cfg={cfg_src} tile={hw_cfg.tile_m}x{hw_cfg.tile_n}x{hw_cfg.tile_k} "
+        f"features={hw_cfg.features_expr} npu_hz={int(round(npu_hz))} "
+        f"model={info['model_name']} layers={info['num_layers']} pkg_bytes={info['pkg_bytes']} "
+        f"samples={info['num_samples']} uri={args.uri}",
+        flush=True,
+    )
+
+    cmd = [
+        str(demo_bin),
+        "--uri",
+        args.uri,
+        "--pkg",
+        str(pkg_out),
+        "--samples",
+        str(samples_out),
+    ]
+    if args.batch is not None:
+        cmd.extend(["--batch", str(args.batch)])
+    if args.iters is not None:
+        cmd.extend(["--iters", str(args.iters)])
+    if args.warmup is not None:
+        cmd.extend(["--warmup", str(args.warmup)])
+    if args.use_async:
+        cmd.append("--async")
+    if args.group_wait:
+        cmd.append("--group-wait")
+    if args.user_buf:
+        cmd.append("--user-buf")
+    if args.verify_only:
+        cmd.append("--verify-only")
+    if args.perf_only:
+        cmd.append("--perf-only")
+    if args.no_irq:
+        cmd.append("--no-irq")
+    if args.strict_hw:
+        cmd.append("--strict-hw")
+
+    env = os.environ.copy()
+    env["LITENPU_NPU_HZ"] = str(int(round(npu_hz)))
+
+    proc = subprocess.run(cmd, env=env, check=False)
+    return int(proc.returncode)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
