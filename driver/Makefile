@@ -28,6 +28,12 @@ ifeq ($(filter /%,$(LITENPU_BUILD_DIR)),)
 else
   OUT_DIR ?= $(LITENPU_BUILD_DIR)/driver
 endif
+# Resolve relative OUT_DIR against REPO_ROOT (matching LITENPU_BUILD_DIR) so `make -C driver` stays repo-relative.
+ifeq ($(filter /%,$(OUT_DIR)),)
+  override OUT_DIR := $(abspath $(REPO_ROOT)/$(OUT_DIR))
+else
+  override OUT_DIR := $(abspath $(OUT_DIR))
+endif
 OBJ_DIR := $(OUT_DIR)/obj
 
 COMMON_SRCS := $(sort $(wildcard $(HERE)/common/*.c))
@@ -52,12 +58,21 @@ ADAPTER_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE
 ADAPTER_CXXFLAGS := -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(REPO_ROOT)/adapters/executorch $(EXTRA_CXXFLAGS)
 LDFLAGS_SHARED := -shared -fPIC -pthread -lm $(EXTRA_LDFLAGS)
 
+HOST_ARCH       := $(shell uname -m)
+CC_TARGET_ARCH  := $(firstword $(subst -, ,$(shell $(CC) -dumpmachine 2>/dev/null)))
+PKG_CFG_SYSROOT := $(strip $(PKG_CONFIG_LIBDIR)$(PKG_CONFIG_SYSROOT_DIR))
+ORT_POISON_FLAG := $(shell $(CC) -Werror -Wpoison-system-directories -E -x c /dev/null -o /dev/null >/dev/null 2>&1 && echo -Wno-poison-system-directories)
+
 ORT_INCLUDE_DIR ?=
 ifneq ($(strip $(ORT_INCLUDE_DIR)),)
-  ORT_POISON_FLAG := $(shell $(CC) -Werror -Wpoison-system-directories -E -x c /dev/null -o /dev/null >/dev/null 2>&1 && echo -Wno-poison-system-directories)
-  ORT_CFLAGS := -I$(ORT_INCLUDE_DIR) $(ORT_POISON_FLAG)
-else
+  ORT_CFLAGS := -I$(ORT_INCLUDE_DIR)
+else ifeq ($(if $(PKG_CFG_SYSROOT),,$(filter-out $(HOST_ARCH),$(CC_TARGET_ARCH))),)
   ORT_CFLAGS := $(shell pkg-config --cflags-only-I libonnxruntime 2>/dev/null)
+else
+  ORT_CFLAGS :=
+endif
+ifneq ($(strip $(ORT_CFLAGS)),)
+  ORT_CFLAGS += $(ORT_POISON_FLAG)
 endif
 
 LIB_STATIC := $(OUT_DIR)/liblitenpu.a

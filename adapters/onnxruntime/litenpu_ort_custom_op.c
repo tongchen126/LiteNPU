@@ -27,12 +27,16 @@ struct litenpu_ort_kernel {
     litenpu_session_t *sess;
     uint32_t           num_inputs;
     uint32_t           num_outputs;
+    pthread_mutex_t    mu;
+    bool               mu_init;
     char               last_error[256];
 };
 
 typedef struct ort_domain_entry {
+    const OrtApi                   *api;
     OrtCustomOpDomain              *domain;
     void             (ORT_API_CALL *release_fn)(OrtCustomOpDomain *);
+    char                            domain_name[64];
     struct ort_domain_entry        *next;
 } ort_domain_entry_t;
 
@@ -149,9 +153,15 @@ int litenpu_ort_custom_op_create(
     if (k == NULL) {
         return LITENPU_ERR_NO_MEM;
     }
+    if (pthread_mutex_init(&k->mu, NULL) != 0) {
+        free(k);
+        return LITENPU_ERR_NO_MEM;
+    }
+    k->mu_init = true;
 
     rc = open_ort_device(device_uri, &k->dev);
     if (rc != LITENPU_OK) {
+        pthread_mutex_destroy(&k->mu);
         free(k);
         return rc;
     }
@@ -163,6 +173,7 @@ int litenpu_ort_custom_op_create(
     rc = litenpu_model_load_buffer(k->dev, pkg_blob, pkg_bytes, &mcfg, &k->model);
     if (rc != LITENPU_OK) {
         litenpu_close(k->dev);
+        pthread_mutex_destroy(&k->mu);
         free(k);
         return rc;
     }
@@ -171,6 +182,7 @@ int litenpu_ort_custom_op_create(
     if (rc != LITENPU_OK) {
         litenpu_model_destroy(k->model);
         litenpu_close(k->dev);
+        pthread_mutex_destroy(&k->mu);
         free(k);
         return rc;
     }
@@ -181,18 +193,26 @@ int litenpu_ort_custom_op_create(
     return LITENPU_OK;
 }
 
-int litenpu_ort_custom_op_compute(
+static int ort_compute_locked(
     litenpu_ort_kernel_t        *kernel,
     const litenpu_tensor_view_t *inputs,
     uint32_t                     num_in,
     litenpu_tensor_view_t       *outputs,
     uint32_t                     num_out,
-    litenpu_run_stats_t         *stats_out)
+    litenpu_run_stats_t         *stats_out,
+    char                        *err_copy,
+    size_t                       err_copy_cap)
 {
     int rc;
+
+    if (err_copy != NULL && err_copy_cap > 0u) {
+        err_copy[0] = '\0';
+    }
     if (kernel == NULL || kernel->sess == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+
+    pthread_mutex_lock(&kernel->mu);
     rc = litenpu_session_run(kernel->sess, inputs, num_in, outputs, num_out, stats_out);
     if (rc != LITENPU_OK) {
         const char *err = litenpu_session_last_error(kernel->sess);
@@ -202,10 +222,25 @@ int litenpu_ort_custom_op_compute(
             "%s",
             (err != NULL && err[0] != '\0') ? err : litenpu_strerror(rc)
         );
+        if (err_copy != NULL && err_copy_cap > 0u) {
+            snprintf(err_copy, err_copy_cap, "%s", kernel->last_error);
+        }
     } else {
         kernel->last_error[0] = '\0';
     }
+    pthread_mutex_unlock(&kernel->mu);
     return rc;
+}
+
+int litenpu_ort_custom_op_compute(
+    litenpu_ort_kernel_t        *kernel,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_run_stats_t         *stats_out)
+{
+    return ort_compute_locked(kernel, inputs, num_in, outputs, num_out, stats_out, NULL, 0u);
 }
 
 void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel)
@@ -224,6 +259,10 @@ void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel)
     if (kernel->dev != NULL) {
         litenpu_close(kernel->dev);
         kernel->dev = NULL;
+    }
+    if (kernel->mu_init) {
+        pthread_mutex_destroy(&kernel->mu);
+        kernel->mu_init = false;
     }
     free(kernel);
 }
@@ -468,6 +507,9 @@ static OrtStatus *ORT_API_CALL ort_create_kernel_v2(
     }
     if (tensor_attr_found) {
         free(uri);
+        if (k == NULL) {
+            return ort_make_status(api, ORT_FAIL, "LiteNPUSubgraph kernel init failed");
+        }
         k->ort_api = api;
         *kernel_out = k;
         return NULL;
@@ -510,6 +552,9 @@ static OrtStatus *ORT_API_CALL ort_create_kernel_v2(
     }
 
     free(uri);
+    if (k == NULL) {
+        return ort_make_status(api, ORT_FAIL, "LiteNPUSubgraph kernel init failed");
+    }
     k->ort_api = api;
     *kernel_out = k;
     return NULL;
@@ -663,10 +708,13 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
     size_t i;
     int rc;
 
-    if (k == NULL || k->ort_api == NULL || context == NULL) {
+    if (k == NULL || k->ort_api == NULL) {
         return NULL;
     }
     api = k->ort_api;
+    if (context == NULL) {
+        return ort_make_status(api, ORT_INVALID_ARGUMENT, "NULL OrtKernelContext");
+    }
 
     st = api->KernelContext_GetInputCount(context, &num_in);
     if (st != NULL) {
@@ -682,16 +730,20 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
     }
 
     if (num_in != k->num_inputs || num_out != k->num_outputs) {
+        char msg[256];
         snprintf(
-            k->last_error,
-            sizeof(k->last_error),
+            msg,
+            sizeof(msg),
             "ORT kernel IO count mismatch: got (%zu, %zu), expected (%u, %u)",
             num_in,
             num_out,
             k->num_inputs,
             k->num_outputs
         );
-        return ort_make_status(api, ORT_INVALID_ARGUMENT, k->last_error);
+        pthread_mutex_lock(&k->mu);
+        snprintf(k->last_error, sizeof(k->last_error), "%s", msg);
+        pthread_mutex_unlock(&k->mu);
+        return ort_make_status(api, ORT_INVALID_ARGUMENT, msg);
     }
 
     if (num_in > LITENPU_ORT_STACK_IO || num_out > LITENPU_ORT_STACK_IO) {
@@ -751,20 +803,25 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
         }
     }
 
-    rc = litenpu_ort_custom_op_compute(
-        k,
-        in_views,
-        (uint32_t)num_in,
-        out_views,
-        (uint32_t)num_out,
-        NULL
-    );
-    if (rc != LITENPU_OK) {
-        st = ort_make_status(
-            api,
-            ORT_FAIL,
-            (k->last_error[0] != '\0') ? k->last_error : litenpu_strerror(rc)
+    {
+        char err_msg[256];
+        rc = ort_compute_locked(
+            k,
+            in_views,
+            (uint32_t)num_in,
+            out_views,
+            (uint32_t)num_out,
+            NULL,
+            err_msg,
+            sizeof(err_msg)
         );
+        if (rc != LITENPU_OK) {
+            st = ort_make_status(
+                api,
+                ORT_FAIL,
+                (err_msg[0] != '\0') ? err_msg : litenpu_strerror(rc)
+            );
+        }
     }
 
 cleanup:
@@ -820,50 +877,83 @@ OrtStatus *ORT_API_CALL RegisterCustomOps(
 {
     const OrtApi *api;
     OrtCustomOpDomain *domain = NULL;
-    OrtStatus *st;
+    OrtStatus *st = NULL;
     ort_domain_entry_t *entry;
 
-    if (options == NULL || api_base == NULL || api_base->GetApi == NULL) {
+    if (api_base == NULL || api_base->GetApi == NULL) {
         return NULL;
     }
     api = api_base->GetApi(LITENPU_ORT_API_VERSION);
     if (api == NULL) {
         api = api_base->GetApi(ORT_API_VERSION);
     }
-    if (api == NULL || api->CreateCustomOpDomain == NULL ||
-        api->CustomOpDomain_Add == NULL || api->AddCustomOpDomain == NULL) {
+    if (api == NULL) {
+        api = api_base->GetApi(1u);
+        if (api != NULL) {
+            return ort_make_status(api, ORT_FAIL, "Unsupported ONNX Runtime C API version");
+        }
         return NULL;
     }
-
-    st = api->CreateCustomOpDomain(LITENPU_ORT_OP_DOMAIN, &domain);
-    if (st != NULL) {
-        return st;
+    if (options == NULL) {
+        return ort_make_status(api, ORT_INVALID_ARGUMENT, "NULL OrtSessionOptions in RegisterCustomOps");
+    }
+    if (api->CreateCustomOpDomain == NULL ||
+        api->CustomOpDomain_Add == NULL ||
+        api->AddCustomOpDomain == NULL) {
+        return ort_make_status(api, ORT_FAIL, "Required ORT CustomOp domain APIs are missing");
     }
 
-    st = api->CustomOpDomain_Add(domain, &g_litenpu_ort_custom_op);
-    if (st != NULL) {
-        if (api->ReleaseCustomOpDomain != NULL) {
-            api->ReleaseCustomOpDomain(domain);
+    pthread_mutex_lock(&g_ort_domain_mu);
+    for (entry = g_ort_domain_list; entry != NULL; entry = entry->next) {
+        if (entry->api == api &&
+            entry->release_fn == api->ReleaseCustomOpDomain &&
+            strcmp(entry->domain_name, LITENPU_ORT_OP_DOMAIN) == 0) {
+            domain = entry->domain;
+            break;
         }
-        return st;
     }
-
-    st = api->AddCustomOpDomain(options, domain);
-    if (st != NULL) {
-        if (api->ReleaseCustomOpDomain != NULL) {
-            api->ReleaseCustomOpDomain(domain);
+    if (domain == NULL) {
+        st = api->CreateCustomOpDomain(LITENPU_ORT_OP_DOMAIN, &domain);
+        if (st != NULL) {
+            pthread_mutex_unlock(&g_ort_domain_mu);
+            return st;
         }
-        return st;
-    }
+        if (domain == NULL) {
+            pthread_mutex_unlock(&g_ort_domain_mu);
+            return ort_make_status(api, ORT_FAIL, "CreateCustomOpDomain returned NULL");
+        }
 
-    entry = (ort_domain_entry_t *)malloc(sizeof(*entry));
-    if (entry != NULL) {
-        entry->domain     = domain;
-        entry->release_fn = api->ReleaseCustomOpDomain;
-        pthread_mutex_lock(&g_ort_domain_mu);
-        entry->next       = g_ort_domain_list;
-        g_ort_domain_list = entry;
+        st = api->CustomOpDomain_Add(domain, &g_litenpu_ort_custom_op);
+        if (st != NULL) {
+            if (api->ReleaseCustomOpDomain != NULL) {
+                api->ReleaseCustomOpDomain(domain);
+            }
+            pthread_mutex_unlock(&g_ort_domain_mu);
+            return st;
+        }
+
+        st = api->AddCustomOpDomain(options, domain);
+        if (st != NULL) {
+            if (api->ReleaseCustomOpDomain != NULL) {
+                api->ReleaseCustomOpDomain(domain);
+            }
+            pthread_mutex_unlock(&g_ort_domain_mu);
+            return st;
+        }
+
+        entry = (ort_domain_entry_t *)calloc(1u, sizeof(*entry));
+        if (entry != NULL) {
+            entry->api        = api;
+            entry->domain     = domain;
+            entry->release_fn = api->ReleaseCustomOpDomain;
+            snprintf(entry->domain_name, sizeof(entry->domain_name), "%s", LITENPU_ORT_OP_DOMAIN);
+            entry->next       = g_ort_domain_list;
+            g_ort_domain_list = entry;
+        }
         pthread_mutex_unlock(&g_ort_domain_mu);
+        return NULL;
     }
-    return NULL;
+    pthread_mutex_unlock(&g_ort_domain_mu);
+
+    return api->AddCustomOpDomain(options, domain);
 }

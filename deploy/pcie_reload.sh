@@ -127,6 +127,11 @@ if [[ "${DRY_RUN}" -eq 0 && ! -f "${BITSTREAM}" ]]; then
     exit 1
 fi
 
+if [[ ! "${SETTLE_SEC}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    echo "Error: --settle-sec must be a non-negative number (got '${SETTLE_SEC}')." >&2
+    exit 1
+fi
+
 normalize_bdf() {
     local raw="$1"
     if [[ "${raw}" =~ ^[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$ ]]; then
@@ -175,6 +180,10 @@ run_or_echo() {
 
 if [[ -n "${BDF}" ]]; then
     TARGET_BDF="$(normalize_bdf "${BDF}")"
+    if [[ ! "${TARGET_BDF}" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
+        echo "Error: Invalid --bdf '${BDF}' (expected 0000:xx:xx.x or xx:xx.x)." >&2
+        exit 1
+    fi
 else
     TARGET_BDF="$(detect_xilinx_endpoint_bdf)"
 fi
@@ -221,20 +230,30 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
 fi
 
 NEW_BDF=""
-if [[ -n "${TARGET_BDF}" && -e "/sys/bus/pci/devices/${TARGET_BDF}" ]]; then
-    NEW_BDF="${TARGET_BDF}"
+if [[ -n "${TARGET_BDF}" ]]; then
+    if [[ -e "/sys/bus/pci/devices/${TARGET_BDF}" ]]; then
+        NEW_BDF="${TARGET_BDF}"
+    else
+        echo "Error: Target PCIe Endpoint ${TARGET_BDF} did not re-enumerate at /sys/bus/pci/devices/${TARGET_BDF} after rescan." >&2
+        if command -v lspci >/dev/null 2>&1; then
+            lspci -nn -d 10ee: >&2 || true
+        fi
+        exit 1
+    fi
 else
     NEW_BDF="$(detect_xilinx_endpoint_bdf)"
 fi
 
-if command -v lspci >/dev/null 2>&1; then
-    if [[ -n "${NEW_BDF}" ]]; then
-        echo "[PCIE-RELOAD] Re-enumerated Endpoint: ${NEW_BDF}"
-        lspci -nn -s "${NEW_BDF}"
-        lspci -vv -s "${NEW_BDF}" 2>/dev/null | grep -E "LnkCap:|LnkSta:|Region 0:" || true
-    else
-        echo "[PCIE-RELOAD] Warning: No 10ee:* PCIe Endpoint detected after rescan." >&2
-        lspci -nn -d 10ee: || true
-        exit 1
+if [[ -z "${NEW_BDF}" ]]; then
+    echo "[PCIE-RELOAD] Warning: No 10ee:* PCIe Endpoint detected after rescan." >&2
+    if command -v lspci >/dev/null 2>&1; then
+        lspci -nn -d 10ee: >&2 || true
     fi
+    exit 1
+fi
+
+if command -v lspci >/dev/null 2>&1; then
+    echo "[PCIE-RELOAD] Re-enumerated Endpoint: ${NEW_BDF}"
+    lspci -nn -s "${NEW_BDF}"
+    lspci -vv -s "${NEW_BDF}" 2>/dev/null | grep -E "LnkCap:|LnkSta:|Region 0:" || true
 fi

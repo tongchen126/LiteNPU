@@ -23,6 +23,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/errno.h>
+#include <linux/highmem.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
@@ -39,6 +40,13 @@
 #include <linux/xarray.h>
 
 #include "npu_drv.h"
+
+/* Module Parameters ---------------------------------------------------------------------------- */
+
+static unsigned int dma_addr_bits = 64u;
+module_param(dma_addr_bits, uint, 0444);
+MODULE_PARM_DESC(dma_addr_bits,
+		 "PCIe endpoint host DMA physical address width in bits (32 or 64, default 64)");
 
 /* PCI IDs & Pinned BAR0 CSR Map (strictly < 64 KiB) ------------------------------------------- */
 
@@ -66,6 +74,9 @@
 #define NPU_PCI_DMA0_OFF_LOOP_STATUS   0x14u
 #define NPU_PCI_DMA0_OFF_TABLE_LEVEL   0x18u
 #define NPU_PCI_DMA0_OFF_TABLE_RESET   0x1Cu
+
+#define NPU_PCI_DMA0_ENABLE_EN         BIT(0)
+#define NPU_PCI_DMA0_ENABLE_IDLE       BIT(1)
 
 #define NPU_PCI_DMA0_WRITER_ENABLE     (NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_ENABLE)
 #define NPU_PCI_DMA0_WRITER_LEVEL      (NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_TABLE_LEVEL)
@@ -106,7 +117,10 @@
 #define NPU_PCI_BOOT_POLL_MS           20u
 #define NPU_PCI_DMA_MAX_CHUNKS         128u
 #define NPU_PCI_DMA_TIMEOUT_MS         2000u
-#define NPU_PCI_VDMA_POLL_US           500000u
+#define NPU_PCI_VDMA_TIMEOUT_MS        500u
+#define NPU_PCI_DMA0_IDLE_POLL_US      50000u
+#define NPU_PCI_ZERO_BUF_SIZE          65536u
+#define NPU_PCI_BOUNCE_BUF_SIZE        PAGE_SIZE
 #define NPU_PCI_MSI_ISR_MAX_ITERS      8u
 
 struct npu_pci_dma_chunk {
@@ -130,6 +144,12 @@ struct npu_pci_priv {
 	bool                      msi_allocated;
 	bool                      irq_requested;
 	u32                       msi_enable_mask;
+	u32                       dma_addr_bits;
+	void                     *bounce_cpu;
+	dma_addr_t                bounce_dma;
+	void                     *zero_cpu;
+	dma_addr_t                zero_dma;
+	struct mutex              bo_lock;
 	struct xarray             bo_xa;
 	struct mutex              h2c_lock;
 	struct mutex              c2h_lock;
@@ -181,6 +201,9 @@ static u64 npu_pci_get_dma_phys_offset(struct npu_dev *nd, u32 core_id)
 
 /* Buffer Object Lifecycle & mmap --------------------------------------------------------------- */
 
+static int npu_pci_scrub_vram(struct npu_dev *nd, struct npu_pci_priv *priv,
+			      u64 vram_addr, u64 total_bytes);
+
 static unsigned long npu_pci_bo_key(const struct npu_bo *bo)
 {
 	return (unsigned long)(bo->dev_addr >> 6);
@@ -226,7 +249,7 @@ static int npu_pci_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
 	void *xret;
 	int rc;
 
-	if (!priv)
+	if (!priv || READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev))
 		return -ENODEV;
 
 	rc = npu_pool_alloc_region(nd, bo->alloc_size, req_align,
@@ -236,6 +259,12 @@ static int npu_pci_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
 		return rc;
 
 	bo->is_dma_alloc = false;
+
+	/* Scrub newly claimed device-local VRAM before exposing it to any process/FD. */
+	rc = npu_pci_scrub_vram(nd, priv, bo->dev_addr,
+				ALIGN(bo->alloc_size, LITENPU_ALIGN_BYTES));
+	if (rc)
+		goto err_pool;
 
 	if (bo->flags & NPU_BO_FLAG_DEVICE_ONLY) {
 		bo->kvaddr = NULL;
@@ -270,10 +299,12 @@ static int npu_pci_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
 		ext->n_pages = i + 1u;
 	}
 
-	ext->kvaddr = vmap(ext->pages, ext->n_pages, VM_MAP, PAGE_KERNEL);
-	if (!ext->kvaddr) {
-		rc = -ENOMEM;
-		goto err_ext;
+	if (bo->flags & NPU_BO_FLAG_RING_HINT) {
+		ext->kvaddr = vmap(ext->pages, ext->n_pages, VM_MAP, PAGE_KERNEL);
+		if (!ext->kvaddr) {
+			rc = -ENOMEM;
+			goto err_ext;
+		}
 	}
 
 	rc = sg_alloc_table_from_pages(&ext->sgt, ext->pages, ext->n_pages,
@@ -287,7 +318,17 @@ static int npu_pci_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
 		goto err_ext;
 	ext->dma_mapped = true;
 
+	/* Hand CPU ownership back after initial mapping so subsequent CPU/mmap writes are valid. */
+	dma_sync_sgtable_for_cpu(nd->dev, &ext->sgt, DMA_BIDIRECTIONAL);
+
+	mutex_lock(&priv->bo_lock);
+	if (READ_ONCE(nd->unregistered)) {
+		mutex_unlock(&priv->bo_lock);
+		rc = -ENODEV;
+		goto err_ext;
+	}
 	xret = xa_store(&priv->bo_xa, npu_pci_bo_key(bo), ext, GFP_KERNEL);
+	mutex_unlock(&priv->bo_lock);
 	if (xa_is_err(xret)) {
 		rc = xa_err(xret);
 		goto err_ext;
@@ -310,7 +351,15 @@ static void npu_pci_bo_free(struct npu_dev *nd, struct npu_bo *bo)
 
 	if (priv && !(bo->flags & NPU_BO_FLAG_DEVICE_ONLY) &&
 	    bo->dev_addr != LITENPU_DEV_ADDR_INVALID) {
-		struct npu_pci_bo_ext *ext = xa_erase(&priv->bo_xa, npu_pci_bo_key(bo));
+		struct npu_pci_bo_ext *ext;
+
+		mutex_lock(&priv->bo_lock);
+		ext = xa_erase(&priv->bo_xa, npu_pci_bo_key(bo));
+		if (ext && ext->dma_mapped) {
+			dma_unmap_sgtable(nd->dev, &ext->sgt, DMA_BIDIRECTIONAL, 0);
+			ext->dma_mapped = false;
+		}
+		mutex_unlock(&priv->bo_lock);
 
 		npu_pci_bo_ext_free(nd, ext);
 		bo->kvaddr = NULL;
@@ -330,9 +379,13 @@ static int npu_pci_bo_mmap(struct npu_dev *nd, struct npu_bo *bo,
 	if (!priv || (bo->flags & NPU_BO_FLAG_DEVICE_ONLY))
 		return -EINVAL;
 
+	mutex_lock(&priv->bo_lock);
 	ext = xa_load(&priv->bo_xa, npu_pci_bo_key(bo));
-	if (!ext || !ext->pages || ext->n_pages == 0u)
+	if (!ext || !ext->pages || ext->n_pages == 0u) {
+		mutex_unlock(&priv->bo_lock);
 		return -EINVAL;
+	}
+	mutex_unlock(&priv->bo_lock);
 
 	/* `npu_bo_mmap()` encodes the BO handle in `vm_pgoff`; map starting at BO page 0. */
 	saved_pgoff = vma->vm_pgoff;
@@ -350,6 +403,7 @@ static void npu_pci_dev_release(struct npu_dev *nd)
 		return;
 
 	xa_destroy(&priv->bo_xa);
+	mutex_destroy(&priv->bo_lock);
 	mutex_destroy(&priv->c2h_lock);
 	mutex_destroy(&priv->h2c_lock);
 	kfree(priv);
@@ -383,6 +437,7 @@ static int npu_pci_collect_sg_batch(struct scatterlist **sg_cur,
 				    unsigned int sg_nents,
 				    u64 *sg_off,
 				    u64 *rem,
+				    bool enforce_32bit,
 				    struct npu_pci_dma_chunk *chunks,
 				    u32 *n_chunks_out,
 				    u64 *batch_bytes_out)
@@ -416,6 +471,10 @@ static int npu_pci_collect_sg_batch(struct scatterlist **sg_cur,
 
 		if (chunk == 0ULL || ((daddr | chunk) & 15ULL) != 0ULL)
 			return -EINVAL;
+		if (enforce_32bit &&
+		    (upper_32_bits(daddr) != 0u ||
+		     upper_32_bits(daddr + chunk - 1ULL) != 0u))
+			return -EOVERFLOW;
 
 		chunks[n_chunks].dma_addr = daddr;
 		chunks[n_chunks].len      = (u32)chunk;
@@ -459,12 +518,34 @@ static void npu_pci_dma0_push_table(struct npu_pci_priv *priv, u32 dma_base,
 	}
 }
 
-static int npu_pci_vdma_wait_done(struct npu_pci_priv *priv, u32 status_reg, const char *dir)
+static void npu_pci_dma0_wait_idle(struct npu_pci_priv *priv, u32 dma_base, const char *tag)
 {
 	u32 poll;
+	u32 val = 0u;
+
+	if (!pci_device_is_present(priv->pdev))
+		return;
+
+	npu_pci_wr(priv, dma_base + NPU_PCI_DMA0_OFF_ENABLE, 0u);
+	for (poll = 0u; poll < NPU_PCI_DMA0_IDLE_POLL_US; ++poll) {
+		if (!pci_device_is_present(priv->pdev))
+			return;
+		val = npu_pci_rd(priv, dma_base + NPU_PCI_DMA0_OFF_ENABLE);
+		if (val == 0xFFFFFFFFu || (val & NPU_PCI_DMA0_ENABLE_IDLE) != 0u)
+			return;
+		udelay(1);
+	}
+
+	dev_warn(&priv->pdev->dev, "%s dma0 idle drain timeout enable=0x%x\n", tag, val);
+}
+
+static int npu_pci_vdma_wait_done(struct npu_pci_priv *priv, u32 status_reg, const char *dir)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(NPU_PCI_VDMA_TIMEOUT_MS);
+	u32 iter = 0u;
 	u32 st = 0u;
 
-	for (poll = 0u; poll < NPU_PCI_VDMA_POLL_US; ++poll) {
+	for (;;) {
 		if (!pci_device_is_present(priv->pdev))
 			return -ENODEV;
 		st = npu_pci_rd(priv, status_reg);
@@ -477,7 +558,14 @@ static int npu_pci_vdma_wait_done(struct npu_pci_priv *priv, u32 status_reg, con
 		if ((st & NPU_PCI_VDMA_ST_BUSY) == 0u &&
 		    (st & NPU_PCI_VDMA_ST_DONE) != 0u)
 			return 0;
-		udelay(1);
+		if (time_after_eq(jiffies, deadline))
+			break;
+		if (iter < 50u) {
+			udelay(1);
+			iter++;
+		} else {
+			usleep_range(10, 50);
+		}
 	}
 
 	dev_err(&priv->pdev->dev, "%s vram_dma drain timeout status=0x%x\n", dir, st);
@@ -533,7 +621,7 @@ static int npu_pci_xfer_h2c_batch(struct npu_pci_priv *priv, u64 vram_addr,
 
 	npu_pci_dma0_push_table(priv, NPU_PCI_DMA0_READER_BASE, chunks, n_chunks);
 	wmb();
-	npu_pci_wr(priv, NPU_PCI_DMA0_READER_ENABLE, 1u);
+	npu_pci_wr(priv, NPU_PCI_DMA0_READER_ENABLE, NPU_PCI_DMA0_ENABLE_EN);
 
 	tmo = wait_for_completion_timeout(&priv->h2c_done,
 					  msecs_to_jiffies(NPU_PCI_DMA_TIMEOUT_MS));
@@ -554,13 +642,13 @@ static int npu_pci_xfer_h2c_batch(struct npu_pci_priv *priv, u64 vram_addr,
 	if (rc)
 		goto err_abort;
 
-	npu_pci_wr(priv, NPU_PCI_DMA0_READER_ENABLE, 0u);
-	(void)npu_pci_rd(priv, NPU_PCI_DMA0_READER_ENABLE);
+	npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "H2C");
 	return 0;
 
 err_abort:
 	if (pci_device_is_present(priv->pdev)) {
-		npu_pci_wr(priv, NPU_PCI_DMA0_READER_ENABLE, 0u);
+		/* Wait for LitePCIe DMAReader to drain all in-flight PCIe MRd completions first. */
+		npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "H2C-abort");
 		npu_pci_wr(priv, NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET, 1u);
 		npu_pci_vdma_abort_drain(priv, NPU_PCI_VDMA_H2C_CTRL, NPU_PCI_VDMA_H2C_STATUS);
 	}
@@ -583,7 +671,7 @@ static int npu_pci_xfer_c2h_batch(struct npu_pci_priv *priv, u64 vram_addr,
 	/* Arm PCIe writer BEFORE starting `vram_dma` C2H so no stream beats drop in reset. */
 	npu_pci_dma0_push_table(priv, NPU_PCI_DMA0_WRITER_BASE, chunks, n_chunks);
 	wmb();
-	npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_ENABLE, 1u);
+	npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_ENABLE, NPU_PCI_DMA0_ENABLE_EN);
 	(void)npu_pci_rd(priv, NPU_PCI_DMA0_WRITER_ENABLE);
 
 	npu_pci_wr(priv, NPU_PCI_VDMA_C2H_BASE_LO, lower_32_bits(vram_addr));
@@ -624,25 +712,127 @@ static int npu_pci_xfer_c2h_batch(struct npu_pci_priv *priv, u64 vram_addr,
 	if (rc)
 		goto err_abort;
 
-	npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_ENABLE, 0u);
-	(void)npu_pci_rd(priv, NPU_PCI_DMA0_WRITER_ENABLE);
+	npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "C2H");
 	return 0;
 
 err_abort:
 	if (pci_device_is_present(priv->pdev)) {
 		npu_pci_vdma_abort_drain(priv, NPU_PCI_VDMA_C2H_CTRL, NPU_PCI_VDMA_C2H_STATUS);
-		npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_ENABLE, 0u);
+		/* Drain any in-flight MWr TLP and flush posted writes with a non-posted MMIO read. */
+		npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "C2H-abort");
+		(void)npu_pci_rd(priv, NPU_PCI_DMA0_WRITER_ENABLE);
 		npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET, 1u);
 	}
 	return rc;
 }
 
-static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len,
-			   bool is_h2c)
+static int npu_pci_scrub_vram(struct npu_dev *nd, struct npu_pci_priv *priv,
+			      u64 vram_addr, u64 total_bytes)
 {
-	struct npu_pci_priv *priv = nd->bus_priv;
-	struct npu_pci_bo_ext *ext;
+	u64 rem = ALIGN(total_bytes, 16ULL);
+	u64 vpos = vram_addr;
+	int rc = 0;
+
+	if (rem == 0ULL)
+		return 0;
+	if (!priv->zero_cpu)
+		return -ENODEV;
+	if (priv->dma_addr_bits == 32u &&
+	    (upper_32_bits((u64)priv->zero_dma) != 0u ||
+	     upper_32_bits((u64)priv->zero_dma + NPU_PCI_ZERO_BUF_SIZE - 1ULL) != 0u))
+		return -EOVERFLOW;
+
+	mutex_lock(&priv->h2c_lock);
+	while (rem > 0ULL) {
+		u64 batch = min_t(u64, rem, (u64)NPU_PCI_ZERO_BUF_SIZE);
+		u64 boff = 0ULL;
+		u32 n_chunks = 0u;
+
+		if (READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev)) {
+			rc = -ENODEV;
+			break;
+		}
+		while (boff < batch) {
+			u64 daddr = (u64)priv->zero_dma + boff;
+			u64 to_4k = 4096ULL - (daddr & 4095ULL);
+			u64 clen  = min_t(u64, batch - boff, to_4k);
+
+			if (n_chunks >= NPU_PCI_DMA_MAX_CHUNKS || ((daddr | clen) & 15ULL) != 0ULL) {
+				rc = -EINVAL;
+				break;
+			}
+			priv->h2c_chunks[n_chunks].dma_addr = daddr;
+			priv->h2c_chunks[n_chunks].len      = (u32)clen;
+			n_chunks++;
+			boff += clen;
+		}
+		if (rc)
+			break;
+
+		rc = npu_pci_xfer_h2c_batch(priv, vpos, priv->h2c_chunks, n_chunks, batch);
+		if (rc)
+			break;
+
+		vpos += batch;
+		rem  -= batch;
+	}
+	mutex_unlock(&priv->h2c_lock);
+	return rc;
+}
+
+static void npu_pci_find_sg_subrange(struct sg_table *sgt, u64 off, u64 len,
+				     struct scatterlist **sub_sg_out,
+				     unsigned int *sub_nents_out)
+{
 	struct scatterlist *sg;
+	struct scatterlist *sub_sg = NULL;
+	unsigned int sub_nents = 0u;
+	unsigned int i;
+	u64 cur = 0ULL;
+	u64 end = off + len;
+
+	/*
+	 * When an IOMMU coalesces SG entries (`nents < orig_nents`), `sg[k]` DMA segments no
+	 * longer correspond 1:1 to `sg[k]` CPU pages (`sg_phys`), so `dma_sync_sg_for_*` must
+	 * span the full `orig_nents` table just as `dma_sync_sgtable_for_*` does.
+	 */
+	if (!sgt || !sgt->sgl || len == 0ULL || sgt->nents != sgt->orig_nents) {
+		*sub_sg_out    = sgt ? sgt->sgl : NULL;
+		*sub_nents_out = sgt ? sgt->orig_nents : 0u;
+		return;
+	}
+
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		u64 slen = (u64)sg_dma_len(sg);
+		u64 send = cur + slen;
+
+		if (send > off && cur < end) {
+			if (!sub_sg)
+				sub_sg = sg;
+			sub_nents++;
+		} else if (cur >= end) {
+			break;
+		}
+		cur = send;
+	}
+
+	if (!sub_sg || sub_nents == 0u) {
+		*sub_sg_out    = sgt->sgl;
+		*sub_nents_out = sgt->orig_nents;
+		return;
+	}
+
+	*sub_sg_out    = sub_sg;
+	*sub_nents_out = sub_nents;
+}
+
+static int npu_pci_run_dma_aligned_sg(struct npu_dev *nd, struct npu_pci_priv *priv,
+				      struct npu_bo *bo, struct npu_pci_bo_ext *ext,
+				      u64 off, u64 len, bool is_h2c)
+{
+	struct scatterlist *sg;
+	struct scatterlist *sub_sg = NULL;
+	unsigned int sub_nents = 0u;
 	unsigned int sg_idx = 0u;
 	u64 aligned_off = 0ULL;
 	u64 aligned_len = 0ULL;
@@ -651,14 +841,8 @@ static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 l
 	u64 vram_pos;
 	struct mutex *lock;
 	struct npu_pci_dma_chunk *chunks;
-	int rc;
-
-	if (!bo || len == 0ULL)
-		return 0;
-	if (bo->flags & NPU_BO_FLAG_DEVICE_ONLY)
-		return 0;
-	if (!priv || READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev))
-		return -ENODEV;
+	bool enforce_32bit = (priv->dma_addr_bits == 32u);
+	int rc = 0;
 
 	rc = npu_pci_dma_align_bounds(bo, off, len, &aligned_off, &aligned_len);
 	if (rc)
@@ -666,12 +850,14 @@ static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 l
 	if (aligned_len == 0ULL)
 		return 0;
 
-	ext = xa_load(&priv->bo_xa, npu_pci_bo_key(bo));
-	if (!ext || !ext->dma_mapped || !ext->sgt.sgl)
-		return -EINVAL;
+	npu_pci_find_sg_subrange(&ext->sgt, aligned_off, aligned_len, &sub_sg, &sub_nents);
 
-	if (is_h2c)
-		dma_sync_sgtable_for_device(nd->dev, &ext->sgt, DMA_TO_DEVICE);
+	/*
+	 * Pre-C2H sync uses `DMA_BIDIRECTIONAL` so dirty CPU cache lines and neighboring bytes
+	 * inside a multi-byte SG/SWIOTLB segment are flushed/preserved before device writes.
+	 */
+	dma_sync_sg_for_device(nd->dev, sub_sg, sub_nents,
+			       is_h2c ? DMA_TO_DEVICE : DMA_BIDIRECTIONAL);
 
 	sg       = ext->sgt.sgl;
 	sg_off   = aligned_off;
@@ -697,8 +883,8 @@ static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 l
 		}
 
 		rc = npu_pci_collect_sg_batch(&sg, &sg_idx, ext->sgt.nents,
-					      &sg_off, &rem, chunks,
-					      &n_chunks, &batch_bytes);
+					      &sg_off, &rem, enforce_32bit,
+					      chunks, &n_chunks, &batch_bytes);
 		if (rc)
 			break;
 
@@ -715,10 +901,174 @@ static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 l
 	}
 	mutex_unlock(lock);
 
-	if (!is_h2c && rc == 0)
-		dma_sync_sgtable_for_cpu(nd->dev, &ext->sgt, DMA_FROM_DEVICE);
+	/* Always return DMA ownership to CPU, even after H2C or a failed C2H transfer. */
+	dma_sync_sg_for_cpu(nd->dev, sub_sg, sub_nents,
+			    is_h2c ? DMA_TO_DEVICE : DMA_FROM_DEVICE);
 
 	return rc;
+}
+
+static int npu_pci_rw_page_slice(struct npu_pci_bo_ext *ext, u64 bo_off,
+				 void *buf, u32 len, bool to_pages)
+{
+	unsigned int page_idx = (unsigned int)(bo_off >> PAGE_SHIFT);
+	unsigned int page_off = (unsigned int)(bo_off & (PAGE_SIZE - 1ULL));
+	u8 *kaddr;
+
+	if (!ext || !ext->pages || page_idx >= ext->n_pages ||
+	    page_off + len > PAGE_SIZE)
+		return -EINVAL;
+
+	kaddr = kmap_local_page(ext->pages[page_idx]);
+	if (to_pages)
+		memcpy(kaddr + page_off, buf, len);
+	else
+		memcpy(buf, kaddr + page_off, len);
+	kunmap_local(kaddr);
+	if (to_pages)
+		flush_dcache_page(ext->pages[page_idx]);
+	return 0;
+}
+
+static int npu_pci_xfer_partial_beat(struct npu_dev *nd, struct npu_pci_priv *priv,
+				     struct npu_bo *bo, struct npu_pci_bo_ext *ext,
+				     u64 beat_base, u32 in_beat_off, u32 slice_len,
+				     bool is_h2c)
+{
+	struct npu_pci_dma_chunk chunk;
+	u8 tmp[16];
+	u64 vram_beat;
+	int rc;
+
+	if (!priv->bounce_cpu)
+		return -ENODEV;
+	if (slice_len == 0u || in_beat_off >= 16u || slice_len > (16u - in_beat_off))
+		return -EINVAL;
+	if (beat_base + 16ULL > bo->alloc_size)
+		return -EINVAL;
+	if (priv->dma_addr_bits == 32u &&
+	    (upper_32_bits((u64)priv->bounce_dma) != 0u ||
+	     upper_32_bits((u64)priv->bounce_dma + 15ULL) != 0u))
+		return -EOVERFLOW;
+
+	chunk.dma_addr = (u64)priv->bounce_dma;
+	chunk.len      = 16u;
+	vram_beat      = bo->dev_addr + beat_base;
+
+	if (!is_h2c) {
+		mutex_lock(&priv->c2h_lock);
+		if (READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev)) {
+			mutex_unlock(&priv->c2h_lock);
+			return -ENODEV;
+		}
+		rc = npu_pci_xfer_c2h_batch(priv, vram_beat, &chunk, 1u, 16ULL);
+		if (rc == 0) {
+			dma_rmb();
+			memcpy(tmp, (const u8 *)priv->bounce_cpu + in_beat_off, slice_len);
+		}
+		mutex_unlock(&priv->c2h_lock);
+		if (rc)
+			return rc;
+		return npu_pci_rw_page_slice(ext, beat_base + in_beat_off, tmp, slice_len, true);
+	}
+
+	rc = npu_pci_rw_page_slice(ext, beat_base + in_beat_off, tmp, slice_len, false);
+	if (rc)
+		return rc;
+
+	/* Strict lock order: `h2c_lock` before `c2h_lock` across the entire driver. */
+	mutex_lock(&priv->h2c_lock);
+	mutex_lock(&priv->c2h_lock);
+	if (READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev)) {
+		rc = -ENODEV;
+		goto out_unlock;
+	}
+	rc = npu_pci_xfer_c2h_batch(priv, vram_beat, &chunk, 1u, 16ULL);
+	if (rc == 0) {
+		dma_rmb();
+		memcpy((u8 *)priv->bounce_cpu + in_beat_off, tmp, slice_len);
+		dma_wmb();
+		rc = npu_pci_xfer_h2c_batch(priv, vram_beat, &chunk, 1u, 16ULL);
+	}
+out_unlock:
+	mutex_unlock(&priv->c2h_lock);
+	mutex_unlock(&priv->h2c_lock);
+	return rc;
+}
+
+static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len,
+			   bool is_h2c)
+{
+	struct npu_pci_priv *priv = nd->bus_priv;
+	struct npu_pci_bo_ext *ext;
+	u64 end;
+	u64 cur;
+	u64 rem;
+	int rc = 0;
+
+	if (!bo || len == 0ULL)
+		return 0;
+	if (bo->flags & NPU_BO_FLAG_DEVICE_ONLY)
+		return 0;
+	if (!priv || READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev))
+		return -ENODEV;
+
+	if (check_add_overflow(off, len, &end) || end > bo->alloc_size)
+		return -EINVAL;
+
+	mutex_lock(&priv->bo_lock);
+	ext = xa_load(&priv->bo_xa, npu_pci_bo_key(bo));
+	if (!ext || !ext->dma_mapped || !ext->sgt.sgl) {
+		mutex_unlock(&priv->bo_lock);
+		return -EINVAL;
+	}
+	mutex_unlock(&priv->bo_lock);
+
+	cur = off;
+	rem = len;
+
+	/* Unaligned interior head beat (1..15B): preserve preceding bytes in enclosing 16B beat. */
+	if ((cur & 15ULL) != 0ULL) {
+		u64 beat_base   = cur & ~15ULL;
+		u32 in_beat_off = (u32)(cur & 15ULL);
+		u32 slice_len   = (u32)min_t(u64, rem, 16ULL - in_beat_off);
+
+		rc = npu_pci_xfer_partial_beat(nd, priv, bo, ext, beat_base,
+					       in_beat_off, slice_len, is_h2c);
+		if (rc)
+			return rc;
+		cur += slice_len;
+		rem -= slice_len;
+	}
+
+	/* 16B-aligned middle span (preserving intentional tail rounding when `end >= bo->size`). */
+	if (rem > 0ULL) {
+		u64 mid_len;
+
+		if (((cur + rem) & 15ULL) == 0ULL || (cur + rem) >= bo->size)
+			mid_len = rem;
+		else
+			mid_len = rem & ~15ULL;
+
+		if (mid_len > 0ULL) {
+			rc = npu_pci_run_dma_aligned_sg(nd, priv, bo, ext,
+							cur, mid_len, is_h2c);
+			if (rc)
+				return rc;
+			cur += mid_len;
+			rem -= mid_len;
+		}
+	}
+
+	/* Unaligned interior tail beat (1..15B strictly < bo->size): preserve trailing bytes. */
+	if (rem > 0ULL) {
+		rc = npu_pci_xfer_partial_beat(nd, priv, bo, ext, cur,
+					       0u, (u32)rem, is_h2c);
+		if (rc)
+			return rc;
+	}
+
+	return 0;
 }
 
 static int npu_pci_prep_for_device(struct npu_dev *nd, struct npu_bo *bo,
@@ -906,15 +1256,31 @@ static void npu_pci_reset_hw(struct npu_dev *nd, struct npu_pci_priv *priv)
 	npu_pci_wr(priv, NPU_PCI_VDMA_C2H_BASE_HI, 0u);
 	npu_pci_wr(priv, NPU_PCI_VDMA_C2H_LEN, 0u);
 
-	npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_ENABLE, 0u);
+	npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "reset-C2H");
 	npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_LOOP_PROG_N, 0u);
 	npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET, 1u);
 
-	npu_pci_wr(priv, NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_ENABLE, 0u);
+	npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "reset-H2C");
 	npu_pci_wr(priv, NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_LOOP_PROG_N, 0u);
 	npu_pci_wr(priv, NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET, 1u);
 
 	npu_pci_wr(priv, NPU_PCI_MSI_CLEAR, 0xFFFFFFFFu);
+}
+
+static void npu_pci_free_dma_bufs(struct device *dev, struct npu_pci_priv *priv)
+{
+	if (!priv)
+		return;
+	if (priv->zero_cpu) {
+		dma_free_coherent(dev, NPU_PCI_ZERO_BUF_SIZE, priv->zero_cpu, priv->zero_dma);
+		priv->zero_cpu = NULL;
+		priv->zero_dma = 0;
+	}
+	if (priv->bounce_cpu) {
+		dma_free_coherent(dev, NPU_PCI_BOUNCE_BUF_SIZE, priv->bounce_cpu, priv->bounce_dma);
+		priv->bounce_cpu = NULL;
+		priv->bounce_dma = 0;
+	}
 }
 
 static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
@@ -931,6 +1297,11 @@ static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	int rc;
 
 	(void)ent;
+
+	if (dma_addr_bits != 32u && dma_addr_bits != 64u) {
+		dev_err(dev, "invalid dma_addr_bits=%u (must be 32 or 64)\n", dma_addr_bits);
+		return -EINVAL;
+	}
 
 	rc = pci_enable_device(pdev);
 	if (rc) {
@@ -953,12 +1324,20 @@ static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_disable;
 	}
 
-	rc = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
-	if (rc) {
+	if (dma_addr_bits == 32u) {
 		rc = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 		if (rc) {
-			dev_err(dev, "dma_set_mask_and_coherent failed: %d\n", rc);
+			dev_err(dev, "dma_set_mask_and_coherent(32) failed: %d\n", rc);
 			goto err_region;
+		}
+	} else {
+		rc = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+		if (rc) {
+			rc = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+			if (rc) {
+				dev_err(dev, "dma_set_mask_and_coherent failed: %d\n", rc);
+				goto err_region;
+			}
 		}
 	}
 
@@ -969,8 +1348,10 @@ static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		rc = -ENOMEM;
 		goto err_region;
 	}
-	priv->pdev = pdev;
+	priv->pdev          = pdev;
+	priv->dma_addr_bits = dma_addr_bits;
 	xa_init(&priv->bo_xa);
+	mutex_init(&priv->bo_lock);
 	mutex_init(&priv->h2c_lock);
 	mutex_init(&priv->c2h_lock);
 	init_completion(&priv->h2c_done);
@@ -1052,12 +1433,38 @@ static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (nd->phys_addr_bits == 0u)
 		nd->phys_addr_bits = (u8)LITENPU_PHYS_ADDR_BITS;
 
+	priv->bounce_cpu = dma_alloc_coherent(dev, NPU_PCI_BOUNCE_BUF_SIZE,
+					      &priv->bounce_dma, GFP_KERNEL);
+	if (!priv->bounce_cpu) {
+		rc = -ENOMEM;
+		goto err_put_nd;
+	}
+	priv->zero_cpu = dma_alloc_coherent(dev, NPU_PCI_ZERO_BUF_SIZE,
+					    &priv->zero_dma, GFP_KERNEL);
+	if (!priv->zero_cpu) {
+		rc = -ENOMEM;
+		goto err_free_dma;
+	}
+	memset(priv->bounce_cpu, 0, NPU_PCI_BOUNCE_BUF_SIZE);
+	memset(priv->zero_cpu, 0, NPU_PCI_ZERO_BUF_SIZE);
+	dma_wmb();
+
+	if (priv->dma_addr_bits == 32u &&
+	    (upper_32_bits((u64)priv->bounce_dma) != 0u ||
+	     upper_32_bits((u64)priv->bounce_dma + NPU_PCI_BOUNCE_BUF_SIZE - 1ULL) != 0u ||
+	     upper_32_bits((u64)priv->zero_dma) != 0u ||
+	     upper_32_bits((u64)priv->zero_dma + NPU_PCI_ZERO_BUF_SIZE - 1ULL) != 0u)) {
+		dev_err(dev, "coherent DMA bounce/zero buffer exceeds 32-bit PCIe DMA mask\n");
+		rc = -EOVERFLOW;
+		goto err_free_dma;
+	}
+
 	npu_pci_reset_hw(nd, priv);
 
 	rc = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
 	if (rc < 0) {
 		dev_err(dev, "pci_alloc_irq_vectors(MSI) failed: %d\n", rc);
-		goto err_put_nd;
+		goto err_free_dma;
 	}
 	priv->msi_allocated = true;
 	priv->irq = pci_irq_vector(pdev, 0);
@@ -1090,6 +1497,8 @@ err_irq_disable:
 err_irq_vec:
 	pci_free_irq_vectors(pdev);
 	priv->msi_allocated = false;
+err_free_dma:
+	npu_pci_free_dma_bufs(dev, priv);
 err_put_nd:
 	pci_iounmap(pdev, priv->bar0);
 	priv->bar0 = NULL;
@@ -1104,6 +1513,7 @@ err_iounmap:
 	priv->bar0 = NULL;
 err_free_priv:
 	xa_destroy(&priv->bo_xa);
+	mutex_destroy(&priv->bo_lock);
 	mutex_destroy(&priv->c2h_lock);
 	mutex_destroy(&priv->h2c_lock);
 	kfree(priv);
@@ -1128,6 +1538,9 @@ static void npu_pci_remove(struct pci_dev *pdev)
 	npu_core_unregister(nd);
 
 	if (priv) {
+		struct npu_pci_bo_ext *ext;
+		unsigned long idx;
+
 		if (pci_device_is_present(pdev) && priv->bar0)
 			npu_pci_reset_hw(nd, priv);
 
@@ -1139,6 +1552,22 @@ static void npu_pci_remove(struct pci_dev *pdev)
 			pci_free_irq_vectors(pdev);
 			priv->msi_allocated = false;
 		}
+
+		/*
+		 * Unmap any live user BOs before `pci_disable_device()` detaches `pdev` from
+		 * its IOMMU domain; late fd/VMA closes still free pages/sgt in `bo_free()`.
+		 */
+		mutex_lock(&priv->bo_lock);
+		xa_for_each(&priv->bo_xa, idx, ext) {
+			if (ext && ext->dma_mapped) {
+				dma_unmap_sgtable(nd->dev, &ext->sgt, DMA_BIDIRECTIONAL, 0);
+				ext->dma_mapped = false;
+			}
+		}
+		mutex_unlock(&priv->bo_lock);
+
+		npu_pci_free_dma_bufs(&pdev->dev, priv);
+
 		if (priv->bar0) {
 			pci_iounmap(pdev, priv->bar0);
 			priv->bar0 = NULL;
@@ -1149,6 +1578,31 @@ static void npu_pci_remove(struct pci_dev *pdev)
 	pci_disable_device(pdev);
 	pci_set_drvdata(pdev, NULL);
 	npu_dev_put(nd);
+}
+
+static void npu_pci_shutdown(struct pci_dev *pdev)
+{
+	struct npu_dev *nd = pci_get_drvdata(pdev);
+	struct npu_pci_priv *priv;
+
+	if (!nd)
+		return;
+
+	priv = nd->bus_priv;
+	WRITE_ONCE(nd->unregistered, true);
+	if (priv) {
+		if (pci_device_is_present(pdev) && priv->bar0)
+			npu_pci_reset_hw(nd, priv);
+		if (priv->irq_requested) {
+			free_irq(priv->irq, nd);
+			priv->irq_requested = false;
+		}
+		if (priv->msi_allocated) {
+			pci_free_irq_vectors(pdev);
+			priv->msi_allocated = false;
+		}
+	}
+	pci_clear_master(pdev);
 }
 
 static const struct pci_device_id npu_pci_ids[] = {
@@ -1164,4 +1618,5 @@ struct pci_driver npu_pci_driver = {
 	.id_table = npu_pci_ids,
 	.probe    = npu_pci_probe,
 	.remove   = npu_pci_remove,
+	.shutdown = npu_pci_shutdown,
 };

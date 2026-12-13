@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -135,6 +136,46 @@ size_t elem_size_for_onnx_type(ONNXTensorElementDataType dt)
     }
 }
 
+template <typename T>
+double max_abs_diff_int(const void *got_raw, const void *ref_raw, size_t elems)
+{
+    const auto *got = static_cast<const T *>(got_raw);
+    const auto *ref = static_cast<const T *>(ref_raw);
+    double max_d = 0.0;
+    for (size_t j = 0; j < elems; ++j) {
+        const double d = std::fabs(static_cast<double>(got[j]) - static_cast<double>(ref[j]));
+        if (d > max_d) {
+            max_d = d;
+        }
+    }
+    return max_d;
+}
+
+template <typename T>
+bool max_abs_diff_float(
+    const void *got_raw,
+    const void *ref_raw,
+    size_t elems,
+    double *max_d_out,
+    size_t *nan_idx_out)
+{
+    const auto *got = static_cast<const T *>(got_raw);
+    const auto *ref = static_cast<const T *>(ref_raw);
+    double max_d = 0.0;
+    for (size_t j = 0; j < elems; ++j) {
+        if (std::isnan(got[j]) || std::isnan(ref[j])) {
+            *nan_idx_out = j;
+            return false;
+        }
+        const double d = std::fabs(static_cast<double>(got[j]) - static_cast<double>(ref[j]));
+        if (d > max_d) {
+            max_d = d;
+        }
+    }
+    *max_d_out = max_d;
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -167,7 +208,12 @@ int main(int argc, char **argv)
         } else if (arg == "--output" && i + 1 < argc) {
             out_path = argv[++i];
         } else if (arg == "--tol" && i + 1 < argc) {
-            tol = std::strtod(argv[++i], nullptr);
+            char *tol_end = nullptr;
+            tol = std::strtod(argv[++i], &tol_end);
+            if (tol_end == argv[i] || *tol_end != '\0' || std::isnan(tol) || tol < 0.0) {
+                std::fprintf(stderr, "Error: invalid --tol value '%s'\n", argv[i]);
+                return 2;
+            }
         } else if (arg == "--uri" && i + 1 < argc) {
             device_uri = argv[++i];
         } else if (arg == "--iters" && i + 1 < argc) {
@@ -235,7 +281,16 @@ int main(int argc, char **argv)
             }
             size_t elems = 1u;
             for (int64_t d : shape) {
-                elems *= static_cast<size_t>(d);
+                const auto ud = static_cast<size_t>(d);
+                if (ud > std::numeric_limits<size_t>::max() / elems) {
+                    std::fprintf(stderr, "FAIL: input[%zu] element count overflow\n", i);
+                    return 4;
+                }
+                elems *= ud;
+            }
+            if (elems > std::numeric_limits<size_t>::max() / esz) {
+                std::fprintf(stderr, "FAIL: input[%zu] byte size overflow\n", i);
+                return 4;
             }
             const size_t need_bytes = elems * esz;
             if (i < input_paths.size()) {
@@ -300,14 +355,27 @@ int main(int argc, char **argv)
         const double total_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         const double avg_ms = total_ms / static_cast<double>(iters);
 
+        if (outputs.empty()) {
+            std::fprintf(stderr, "FAIL: ORT Run returned 0 outputs\n");
+            return 6;
+        }
         auto out_tsi = outputs[0].GetTensorTypeAndShapeInfo();
         const size_t out_elems = out_tsi.GetElementCount();
         const ONNXTensorElementDataType out_et = out_tsi.GetElementType();
         const size_t out_esz = elem_size_for_onnx_type(out_et);
+        if (out_esz == 0u) {
+            std::fprintf(stderr, "FAIL: unsupported output[0] element type %d\n", static_cast<int>(out_et));
+            return 4;
+        }
+        if (out_elems > std::numeric_limits<size_t>::max() / out_esz) {
+            std::fprintf(stderr, "FAIL: output[0] byte size overflow\n");
+            return 6;
+        }
+        const size_t out_bytes = out_elems * out_esz;
         const void *out_raw = outputs[0].GetTensorRawData();
 
         if (!out_path.empty()) {
-            if (!write_file_bytes(out_path, out_raw, out_elems * out_esz)) {
+            if (!write_file_bytes(out_path, out_raw, out_bytes)) {
                 std::fprintf(stderr, "FAIL: cannot write output %s\n", out_path.c_str());
                 return 6;
             }
@@ -331,32 +399,43 @@ int main(int argc, char **argv)
                 std::fprintf(stderr, "FAIL: cannot read ref file %s\n", ref_path.c_str());
                 return 7;
             }
-            if (ref_bytes.size() != out_elems * out_esz) {
+            if (ref_bytes.size() != out_bytes) {
                 std::fprintf(
                     stderr,
                     "FAIL: ref byte size %zu != output byte size %zu\n",
                     ref_bytes.size(),
-                    out_elems * out_esz
+                    out_bytes
                 );
                 return 7;
             }
             if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
-                const auto *got_fp = static_cast<const float *>(out_raw);
-                const auto *ref_fp = reinterpret_cast<const float *>(ref_bytes.data());
-                for (size_t j = 0; j < out_elems; ++j) {
-                    const double d = std::fabs(static_cast<double>(got_fp[j]) - static_cast<double>(ref_fp[j]));
-                    if (d > max_abs_diff) {
-                        max_abs_diff = d;
-                    }
+                size_t nan_idx = 0u;
+                if (!max_abs_diff_float<float>(out_raw, ref_bytes.data(), out_elems, &max_abs_diff, &nan_idx)) {
+                    std::fprintf(stderr, "FAIL: NaN detected at output element %zu\n", nan_idx);
+                    return 8;
                 }
+            } else if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE) {
+                size_t nan_idx = 0u;
+                if (!max_abs_diff_float<double>(out_raw, ref_bytes.data(), out_elems, &max_abs_diff, &nan_idx)) {
+                    std::fprintf(stderr, "FAIL: NaN detected at output element %zu\n", nan_idx);
+                    return 8;
+                }
+            } else if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8) {
+                max_abs_diff = max_abs_diff_int<int8_t>(out_raw, ref_bytes.data(), out_elems);
+            } else if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16) {
+                max_abs_diff = max_abs_diff_int<int16_t>(out_raw, ref_bytes.data(), out_elems);
+            } else if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16) {
+                max_abs_diff = max_abs_diff_int<uint16_t>(out_raw, ref_bytes.data(), out_elems);
+            } else if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
+                max_abs_diff = max_abs_diff_int<int32_t>(out_raw, ref_bytes.data(), out_elems);
+            } else if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32) {
+                max_abs_diff = max_abs_diff_int<uint32_t>(out_raw, ref_bytes.data(), out_elems);
+            } else if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) {
+                max_abs_diff = max_abs_diff_int<int64_t>(out_raw, ref_bytes.data(), out_elems);
+            } else if (out_et == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64) {
+                max_abs_diff = max_abs_diff_int<uint64_t>(out_raw, ref_bytes.data(), out_elems);
             } else {
-                const auto *got_u8 = static_cast<const uint8_t *>(out_raw);
-                for (size_t j = 0; j < ref_bytes.size(); ++j) {
-                    const double d = std::fabs(static_cast<double>(got_u8[j]) - static_cast<double>(ref_bytes[j]));
-                    if (d > max_abs_diff) {
-                        max_abs_diff = d;
-                    }
-                }
+                max_abs_diff = max_abs_diff_int<uint8_t>(out_raw, ref_bytes.data(), out_bytes);
             }
             if (!(max_abs_diff <= tol)) {
                 std::fprintf(

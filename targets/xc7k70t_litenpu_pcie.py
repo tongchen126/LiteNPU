@@ -471,7 +471,7 @@ def main():
     parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                             help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")
     parser.add_target_argument("--nlanes",                 default=4, type=int, choices=[1, 2, 4],                      help="PCIe Gen2 lane count (1, 2, or 4).")
-    parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64).")
+    parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64; 32 requires loading litenpu_npu.ko with dma_addr_bits=32).")
     parser.add_target_argument("--dma-buffering-depth",    default=1024, type=int,                                      help="LitePCIeDMA stream buffering FIFO size in bytes.")
     parser.add_target_argument("--max-pending-requests",   default=8, type=int,                                         help="Maximum in-flight PCIe non-posted read requests.")
     parser.add_target_argument("--msi-rearm-cycles",       default=100000, type=int,                                    help="MSIPulseRearmAdapter fallback re-arm timeout in sys_clk cycles.")

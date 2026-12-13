@@ -22,6 +22,7 @@
 #include <executorch/runtime/core/error.h>
 #include <executorch/runtime/core/evalue.h>
 #include <executorch/runtime/core/exec_aten/exec_aten.h>
+#include <executorch/runtime/core/exec_aten/util/dim_order_util.h>
 #include <executorch/runtime/core/hierarchical_allocator.h>
 #include <executorch/runtime/core/memory_allocator.h>
 #include <executorch/runtime/core/span.h>
@@ -127,6 +128,32 @@ void print_usage(const char *prog)
         prog);
 }
 
+template <typename T>
+void compare_int_elements(
+    const void *got_ptr,
+    const uint8_t *ref_ptr,
+    size_t nbytes,
+    double *max_abs_diff_out,
+    uint64_t *mismatches_out)
+{
+    const size_t elem_sz = sizeof(T);
+    const size_t n_elem  = nbytes / elem_sz;
+    const auto *got_b    = static_cast<const uint8_t *>(got_ptr);
+    for (size_t i = 0u; i < n_elem; ++i) {
+        T g_val{};
+        T r_val{};
+        std::memcpy(&g_val, got_b + i * elem_sz, elem_sz);
+        std::memcpy(&r_val, ref_ptr + i * elem_sz, elem_sz);
+        if (g_val != r_val) {
+            ++(*mismatches_out);
+        }
+        const double diff = std::fabs(static_cast<double>(g_val) - static_cast<double>(r_val));
+        if (diff > *max_abs_diff_out) {
+            *max_abs_diff_out = diff;
+        }
+    }
+}
+
 struct InputTensorStorage {
     std::vector<uint8_t>                  bytes;
     std::vector<TensorImpl::SizesType>    sizes;
@@ -229,7 +256,13 @@ int main(int argc, char **argv)
     planned_storage.reserve(num_planned);
     planned_spans.reserve(num_planned);
     for (size_t id = 0; id < num_planned; ++id) {
-        const int64_t bsz_raw = meta.memory_planned_buffer_size(id).get();
+        const auto bsz_res = meta.memory_planned_buffer_size(id);
+        if (!bsz_res.ok()) {
+            std::fprintf(stderr, "FAIL: memory_planned_buffer_size(%zu) err=0x%x\n",
+                         id, static_cast<unsigned>(bsz_res.error()));
+            return 8;
+        }
+        const int64_t bsz_raw = bsz_res.get();
         const size_t  bsz     = (bsz_raw > 0) ? static_cast<size_t>(bsz_raw) : 1u;
         planned_storage.emplace_back(new (std::nothrow) uint8_t[bsz]());
         if (!planned_storage.back()) {
@@ -290,11 +323,20 @@ int main(int argc, char **argv)
         const auto do_span = info.dim_order();
         st.sizes.assign(sz_span.begin(), sz_span.end());
         st.dim_order.assign(do_span.begin(), do_span.end());
+        if (!st.sizes.empty() && st.dim_order.size() != st.sizes.size()) {
+            st.dim_order.resize(st.sizes.size());
+            for (size_t d = 0u; d < st.sizes.size(); ++d) {
+                st.dim_order[d] = static_cast<TensorImpl::DimOrderType>(d);
+            }
+        }
         st.strides.resize(st.sizes.size(), 1);
         if (!st.sizes.empty()) {
-            st.strides.back() = 1;
-            for (size_t d = st.sizes.size() - 1u; d > 0u; --d) {
-                st.strides[d - 1u] = st.strides[d] * st.sizes[d];
+            const Error str_rc = executorch::runtime::dim_order_to_stride(
+                st.sizes.data(), st.dim_order.data(), st.sizes.size(), st.strides.data());
+            if (str_rc != Error::Ok) {
+                std::fprintf(stderr, "FAIL: dim_order_to_stride(%zu) err=0x%x\n",
+                             i, static_cast<unsigned>(str_rc));
+                return 12;
             }
         }
         st.impl.reset(new (std::nothrow) TensorImpl(
@@ -390,19 +432,32 @@ int main(int argc, char **argv)
                 return 17;
             }
         } else {
-            const auto *got_b = static_cast<const uint8_t *>(out_ptr);
-            for (size_t i = 0u; i < out_nbytes; ++i) {
-                const int d = std::abs(static_cast<int>(got_b[i]) - static_cast<int>(ref_bytes[i]));
-                if (static_cast<double>(d) > max_abs_diff) {
-                    max_abs_diff = static_cast<double>(d);
-                }
-                if (got_b[i] != ref_bytes[i]) {
-                    ++ulp_mismatches;
+            const ScalarType out_st = out_t.scalar_type();
+            if (out_st == ScalarType::Char && (out_nbytes % sizeof(int8_t)) == 0u) {
+                compare_int_elements<int8_t>(out_ptr, ref_bytes.data(), out_nbytes, &max_abs_diff, &ulp_mismatches);
+            } else if (out_st == ScalarType::Byte && (out_nbytes % sizeof(uint8_t)) == 0u) {
+                compare_int_elements<uint8_t>(out_ptr, ref_bytes.data(), out_nbytes, &max_abs_diff, &ulp_mismatches);
+            } else if (out_st == ScalarType::Short && (out_nbytes % sizeof(int16_t)) == 0u) {
+                compare_int_elements<int16_t>(out_ptr, ref_bytes.data(), out_nbytes, &max_abs_diff, &ulp_mismatches);
+            } else if (out_st == ScalarType::Int && (out_nbytes % sizeof(int32_t)) == 0u) {
+                compare_int_elements<int32_t>(out_ptr, ref_bytes.data(), out_nbytes, &max_abs_diff, &ulp_mismatches);
+            } else if (out_st == ScalarType::Long && (out_nbytes % sizeof(int64_t)) == 0u) {
+                compare_int_elements<int64_t>(out_ptr, ref_bytes.data(), out_nbytes, &max_abs_diff, &ulp_mismatches);
+            } else {
+                const auto *got_b = static_cast<const uint8_t *>(out_ptr);
+                for (size_t i = 0u; i < out_nbytes; ++i) {
+                    const int d = std::abs(static_cast<int>(got_b[i]) - static_cast<int>(ref_bytes[i]));
+                    if (static_cast<double>(d) > max_abs_diff) {
+                        max_abs_diff = static_cast<double>(d);
+                    }
+                    if (got_b[i] != ref_bytes[i]) {
+                        ++ulp_mismatches;
+                    }
                 }
             }
             if (max_abs_diff > tol) {
                 std::fprintf(stderr,
-                             "FAIL: raw mismatch max_abs_diff=%.9g > tol=%.9g (byte_mismatches=%llu)\n",
+                             "FAIL: raw mismatch max_abs_diff=%.9g > tol=%.9g (element_mismatches=%llu)\n",
                              max_abs_diff, tol, static_cast<unsigned long long>(ulp_mismatches));
                 return 17;
             }

@@ -19,7 +19,7 @@ import sys
 
 import numpy as np
 import onnx
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -49,6 +49,9 @@ from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
+    IO_DIR_STATE_INOUT,
     get_build_dir,
     load_hw_config_from_dir,
     unpack_package_io_bindings,
@@ -150,15 +153,70 @@ def _extract_pkg_bytes(node: onnx.NodeProto) -> bytes:
     raise ValueError(f"Missing package attribute on node {node.name}")
 
 
+_LITENPU_TO_NP_DTYPE: dict[DType, type[np.generic]] = {
+    DType.INT8:  np.int8,
+    DType.UINT8: np.uint8,
+    DType.INT16: np.int16,
+    DType.INT32: np.int32,
+    DType.FP32:  np.float32,
+}
+
+_ONNX_TO_NP_DTYPE: dict[int, type[np.generic]] = {
+    int(TensorProto.INT8):   np.int8,
+    int(TensorProto.UINT8):  np.uint8,
+    int(TensorProto.INT16):  np.int16,
+    int(TensorProto.UINT16): np.uint16,
+    int(TensorProto.INT32):  np.int32,
+    int(TensorProto.INT64):  np.int64,
+    int(TensorProto.FLOAT):  np.float32,
+    int(TensorProto.DOUBLE): np.float64,
+    int(TensorProto.BOOL):   np.bool_,
+}
+
+_NP_TO_ONNX_DTYPE: dict[np.dtype, int] = {
+    np.dtype(v): k for k, v in _ONNX_TO_NP_DTYPE.items()
+}
+
+
+def _max_abs_diff_checked(got: np.ndarray, ref: np.ndarray) -> float:
+    g = np.asarray(got)
+    r = np.asarray(ref)
+    if g.shape != r.shape:
+        raise ValueError(f"Output shape mismatch: got={g.shape}, ref={r.shape}")
+    if np.issubdtype(g.dtype, np.floating) and np.isnan(g).any():
+        raise ValueError("NaN detected in actual output")
+    if np.issubdtype(r.dtype, np.floating) and np.isnan(r).any():
+        raise ValueError("NaN detected in reference output")
+    if g.size == 0:
+        return 0.0
+    diff = np.abs(g.astype(np.float64) - r.astype(np.float64))
+    if np.isnan(diff).any():
+        raise ValueError("NaN detected in output diff")
+    return float(np.max(diff))
+
+
 def _emulate_subgraph_fp32(
     pkg_bytes: bytes,
     in_arrays: list[np.ndarray],
     hw_cfg: HardwareConfig,
+    output_dtypes: list[int] | None = None,
 ) -> list[np.ndarray]:
     hdr, _, _, _ = parse_package(pkg_bytes)
     bindings = unpack_package_io_bindings(pkg_bytes, hdr)
-    in_bindings = [b for b in bindings if b.direction == 0]
-    out_bindings = [b for b in bindings if b.direction == 1]
+    in_bindings = [b for b in bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
+    out_bindings = [b for b in bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
+
+    def _convert_output(arr_q: np.ndarray, zp: int, scale: float, exp_dt: int) -> np.ndarray:
+        if exp_dt in (
+            int(TensorProto.INT8),
+            int(TensorProto.UINT8),
+            int(TensorProto.INT16),
+            int(TensorProto.UINT16),
+            int(TensorProto.INT32),
+        ):
+            return np.ascontiguousarray(arr_q.astype(_ONNX_TO_NP_DTYPE[exp_dt]))
+        fp = ((arr_q.astype(np.int32) - np.int32(zp)).astype(np.float32) * np.float32(scale)).astype(np.float32)
+        return np.ascontiguousarray(fp)
 
     emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
     if in_bindings:
@@ -167,38 +225,66 @@ def _emulate_subgraph_fp32(
             dt = DType(int(bd.dtype))
             nchw = int(bd.layout) == 1
             ncl_3d = int(bd.layout) == 2
-            q_arr = quantize_input_nchw_to_nhwc(
-                arr,
-                float(bd.scale),
-                int(bd.zp),
-                dt,
-                nchw=nchw,
-                ncl_3d=ncl_3d,
-            )
+            arr_np = np.asarray(arr)
+            target_np = _LITENPU_TO_NP_DTYPE.get(dt)
+            if target_np is not None and np.issubdtype(arr_np.dtype, np.integer) and arr_np.dtype == target_np:
+                # Input is already quantized to the package dtype; only transpose layout if needed.
+                if nchw and arr_np.ndim == 4:
+                    q_arr = np.ascontiguousarray(arr_np.transpose(0, 2, 3, 1))
+                elif ncl_3d and arr_np.ndim == 3:
+                    q_arr = np.ascontiguousarray(arr_np.transpose(0, 2, 1))
+                else:
+                    q_arr = np.ascontiguousarray(arr_np)
+            else:
+                q_arr = quantize_input_nchw_to_nhwc(
+                    arr_np,
+                    float(bd.scale),
+                    int(bd.zp),
+                    dt,
+                    nchw=nchw,
+                    ncl_3d=ncl_3d,
+                )
             q_in_map[bd.name] = q_arr
         emu_outs = emu.run_multi(q_in_map)
-        out_fp32: list[np.ndarray] = []
-        for bd in out_bindings:
+        out_arrays: list[np.ndarray] = []
+        for idx, bd in enumerate(out_bindings):
             q_out = np.asarray(emu_outs[bd.name])
-            if int(bd.layout) == 1 and q_out.ndim == 4:
-                q_out = q_out.transpose(0, 3, 1, 2)
-            elif int(bd.layout) == 2 and q_out.ndim == 3:
-                q_out = q_out.transpose(0, 2, 1)
-            fp = ((q_out.astype(np.int32) - int(bd.zp)) * np.float32(bd.scale)).astype(np.float32)
             ndim = max(1, min(4, int(bd.ndim)))
             shape = (int(bd.shape0), int(bd.shape1), int(bd.shape2), int(bd.shape3))[:ndim]
-            out_fp32.append(np.ascontiguousarray(fp.reshape(shape)))
-        return out_fp32
+            layout = int(bd.layout)
+            # `run_multi()` returns 3D NHWC `(H, W, C)` tensors; reshape to logical batch before transposing.
+            if layout == 1 and ndim == 4:
+                n, c, h, w = shape
+                q_logical = np.ascontiguousarray(q_out.reshape(n, h, w, c).transpose(0, 3, 1, 2))
+            elif layout == 2 and ndim == 3:
+                n, c, l = shape
+                q_logical = np.ascontiguousarray(q_out.reshape(n, l, c).transpose(0, 2, 1))
+            else:
+                q_logical = np.ascontiguousarray(q_out.reshape(shape))
+            exp_dt = (
+                int(output_dtypes[idx])
+                if (output_dtypes is not None and idx < len(output_dtypes))
+                else int(TensorProto.FLOAT)
+            )
+            out_arrays.append(_convert_output(q_logical, int(bd.zp), float(bd.scale), exp_dt))
+        return out_arrays
 
-    q_in = quantize_input_nchw_to_nhwc(
-        in_arrays[0],
-        1.0,
-        int(hdr.input_zp),
-        DType(int(hdr.input_dtype)),
-        nchw=False,
-    )
+    in0 = np.asarray(in_arrays[0])
+    in_dt = DType(int(hdr.input_dtype))
+    target_in_np = _LITENPU_TO_NP_DTYPE.get(in_dt)
+    if target_in_np is not None and np.issubdtype(in0.dtype, np.integer) and in0.dtype == target_in_np:
+        q_in = np.ascontiguousarray(in0)
+    else:
+        q_in = quantize_input_nchw_to_nhwc(
+            in0,
+            1.0,
+            int(hdr.input_zp),
+            in_dt,
+            nchw=False,
+        )
     q_out = np.asarray(emu.run(q_in))
-    return [((q_out.astype(np.int32) - int(hdr.output_zp)) * np.float32(1.0)).astype(np.float32)]
+    exp_dt = int(output_dtypes[0]) if (output_dtypes is not None and len(output_dtypes) > 0) else int(TensorProto.FLOAT)
+    return [_convert_output(q_out, int(hdr.output_zp), 1.0, exp_dt)]
 
 
 def _emulate_partitioned_model_reference(
@@ -207,18 +293,6 @@ def _emulate_partitioned_model_reference(
     hw_cfg: HardwareConfig,
 ) -> list[np.ndarray]:
     """Compute exact 0-ULP reference by emulating `LiteNPUSubgraph` nodes + ORT CPU EP for remaining nodes."""
-    custom_nodes = [
-        n
-        for n in part_model.graph.node
-        if n.domain == LITENPU_CUSTOM_OP_DOMAIN and n.op_type == LITENPU_CUSTOM_OP_NAME
-    ]
-    if len(part_model.graph.node) == 1 and len(custom_nodes) == 1:
-        cn = custom_nodes[0]
-        pkg_bytes = _extract_pkg_bytes(cn)
-        return _emulate_subgraph_fp32(pkg_bytes, [feeds[name] for name in cn.input], hw_cfg)
-
-    # Mixed graph: support single or sequential LiteNPUSubgraph + CPU EP nodes by executing
-    # prefix up to LiteNPUSubgraph, emulating LiteNPUSubgraph, and evaluating CPU tail in ORT.
     vi_map = {
         vi.name: deepcopy(vi)
         for vi in (
@@ -231,8 +305,45 @@ def _emulate_partitioned_model_reference(
     init_map = {init.name: init for init in part_model.graph.initializer}
     env_tensors: dict[str, np.ndarray] = {k: np.array(v, copy=True) for k, v in feeds.items()}
 
+    def _vi_elem_type(name: str) -> int:
+        vi = vi_map.get(name)
+        if (
+            vi is not None
+            and vi.HasField("type")
+            and vi.type.HasField("tensor_type")
+            and vi.type.tensor_type.elem_type != TensorProto.UNDEFINED
+        ):
+            return int(vi.type.tensor_type.elem_type)
+        return int(TensorProto.FLOAT)
+
+    def _ensure_vi(name: str, arr: np.ndarray) -> None:
+        if name not in vi_map:
+            et = _NP_TO_ONNX_DTYPE.get(np.dtype(arr.dtype), int(TensorProto.FLOAT))
+            vi_map[name] = helper.make_tensor_value_info(name, et, list(arr.shape))
+
+    custom_nodes = [
+        n
+        for n in part_model.graph.node
+        if n.domain == LITENPU_CUSTOM_OP_DOMAIN and n.op_type == LITENPU_CUSTOM_OP_NAME
+    ]
+    if len(part_model.graph.node) == 1 and len(custom_nodes) == 1:
+        cn = custom_nodes[0]
+        pkg_bytes = _extract_pkg_bytes(cn)
+        cn_inputs = [
+            env_tensors[name] if name in env_tensors else numpy_helper.to_array(init_map[name])
+            for name in cn.input
+        ]
+        out_dtypes = [_vi_elem_type(o) for o in cn.output]
+        outs = _emulate_subgraph_fp32(pkg_bytes, cn_inputs, hw_cfg, output_dtypes=out_dtypes)
+        for oname, arr in zip(cn.output, outs):
+            env_tensors[oname] = arr
+        return [env_tensors[o.name] for o in part_model.graph.output]
+
+    graph_outputs = [o.name for o in part_model.graph.output if o.name]
+    graph_output_set = set(graph_outputs)
+
     def _run_cpu_chunk(nodes_chunk: list[onnx.NodeProto], out_names: list[str]) -> None:
-        if not nodes_chunk:
+        if not nodes_chunk or not out_names:
             return
         produced = {o for nd in nodes_chunk for o in nd.output if o}
         in_names: list[str] = []
@@ -250,42 +361,83 @@ def _emulate_partitioned_model_reference(
                 elif inp not in seen_i:
                     seen_i.add(inp)
                     in_names.append(inp)
+
+        in_vis: list[onnx.ValueInfoProto] = []
+        for n in in_names:
+            _ensure_vi(n, env_tensors[n])
+            in_vis.append(deepcopy(vi_map[n]))
+
+        out_vis: list[onnx.ValueInfoProto] = []
+        need_infer = False
+        for n in out_names:
+            if n in vi_map and vi_map[n].HasField("type") and vi_map[n].type.HasField("tensor_type"):
+                out_vis.append(deepcopy(vi_map[n]))
+            else:
+                out_vis.append(onnx.ValueInfoProto(name=n))
+                need_infer = True
+
         g = helper.make_graph(
             [deepcopy(nd) for nd in nodes_chunk],
             "cpu_chunk",
-            [deepcopy(vi_map[n]) for n in in_names],
-            [deepcopy(vi_map[n]) for n in out_names],
+            in_vis,
+            out_vis,
             initializer=used_inits,
         )
         opsets = [deepcopy(o) for o in part_model.opset_import if o.domain != LITENPU_CUSTOM_OP_DOMAIN]
         m = helper.make_model(g, opset_imports=opsets)
         m.ir_version = part_model.ir_version
+        if need_infer:
+            m = onnx.shape_inference.infer_shapes(m)
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
         sess = ort.InferenceSession(m.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
         outs = sess.run(out_names, {n: env_tensors[n] for n in in_names})
         for name, val in zip(out_names, outs):
-            env_tensors[name] = np.asarray(val)
+            arr = np.asarray(val)
+            env_tensors[name] = arr
+            _ensure_vi(name, arr)
 
+    def _chunk_needed_outputs(nodes_chunk: list[onnx.NodeProto], remaining_nodes: list[onnx.NodeProto]) -> list[str]:
+        needed = set(graph_output_set)
+        for nd in remaining_nodes:
+            for inp in nd.input:
+                if inp:
+                    needed.add(inp)
+        chunk_outs: list[str] = []
+        seen_o: set[str] = set()
+        for nd in nodes_chunk:
+            for out in nd.output:
+                if out and out in needed and out not in seen_o:
+                    seen_o.add(out)
+                    chunk_outs.append(out)
+        return chunk_outs
+
+    nodes = list(part_model.graph.node)
     pending_cpu: list[onnx.NodeProto] = []
-    for node in part_model.graph.node:
+    for idx, node in enumerate(nodes):
         if node.domain == LITENPU_CUSTOM_OP_DOMAIN and node.op_type == LITENPU_CUSTOM_OP_NAME:
             if pending_cpu:
-                chunk_outs = list(node.input)
+                chunk_outs = _chunk_needed_outputs(pending_cpu, nodes[idx:])
                 _run_cpu_chunk(pending_cpu, chunk_outs)
                 pending_cpu = []
             pkg_bytes = _extract_pkg_bytes(node)
-            sub_outs = _emulate_subgraph_fp32(pkg_bytes, [env_tensors[n] for n in node.input], hw_cfg)
+            in_arrs = [
+                env_tensors[n] if n in env_tensors else numpy_helper.to_array(init_map[n])
+                for n in node.input
+            ]
+            out_dtypes = [_vi_elem_type(o) for o in node.output]
+            sub_outs = _emulate_subgraph_fp32(pkg_bytes, in_arrs, hw_cfg, output_dtypes=out_dtypes)
             for oname, arr in zip(node.output, sub_outs):
                 env_tensors[oname] = arr
+                _ensure_vi(oname, arr)
         else:
             pending_cpu.append(node)
 
     if pending_cpu:
-        final_outs = [o.name for o in part_model.graph.output]
-        _run_cpu_chunk(pending_cpu, final_outs)
+        chunk_outs = _chunk_needed_outputs(pending_cpu, [])
+        _run_cpu_chunk(pending_cpu, chunk_outs)
 
-    return [env_tensors[o.name] for o in part_model.graph.output]
+    return [env_tensors[o] for o in graph_outputs]
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -296,7 +448,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     src.add_argument("--mixed", action="store_true", help="Run built-in mixed Conv+Relu+Flatten+Gemm + CPU PRelu model.")
     src.add_argument("--default-mnist", action="store_true", help="Run built-in MNIST INT8 QDQ CNN.")
     src.add_argument("--model", type=Path, default=None, help="Path to user ONNX QDQ model.")
-    p.add_argument("--uri", default="npu://", help="LiteNPU device URI (default: npu://).")
+    p.add_argument(
+        "--uri",
+        default=None,
+        help="LiteNPU device URI (default: auto-probe hardware or LITENPU_DEVICE_URI).",
+    )
     p.add_argument(
         "--fallback-policy",
         choices=("disabled", "auto_cpu", "force_cpu"),
@@ -353,8 +509,11 @@ def main(argv: list[str] | None = None) -> int:
         args.save_partitioned.parent.mkdir(parents=True, exist_ok=True)
         onnx.save(part_model, str(args.save_partitioned))
 
-    os.environ["LITENPU_DEVICE_URI"] = args.uri
+    if args.uri is not None:
+        os.environ["LITENPU_DEVICE_URI"] = args.uri
+    uri_label = args.uri or os.environ.get("LITENPU_DEVICE_URI") or "auto"
     sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
     sess_opts.register_custom_ops_library(str(plugin_path))
     sess = ort.InferenceSession(
         part_model.SerializeToString(),
@@ -376,7 +535,11 @@ def main(argv: list[str] | None = None) -> int:
             x_one = np.ascontiguousarray(xs[idx : idx + 1], dtype=np.float32)
             got = np.asarray(sess.run([out_name], {in_name: x_one})[0], dtype=np.float32)
             ref = _emulate_partitioned_model_reference(part_model, {in_name: x_one}, hw_cfg)[0]
-            diff = float(np.max(np.abs(got - ref)))
+            try:
+                diff = _max_abs_diff_checked(got, ref)
+            except ValueError as exc:
+                print(f"[run_ort_litenpu] FAIL sample={idx}: {exc}", file=sys.stderr)
+                return 2
             max_diff = max(max_diff, diff)
             pred = int(np.argmax(got, axis=1)[0])
             if pred == int(ys_lbl[idx]):
@@ -388,7 +551,7 @@ def main(argv: list[str] | None = None) -> int:
                 (args.save_io_dir / "in_0.bin").write_bytes(x_one.tobytes())
                 (args.save_io_dir / "ref_0.bin").write_bytes(np.ascontiguousarray(ref, dtype=np.float32).tobytes())
         print(
-            f"[run_ort_litenpu] mode=mnist uri={args.uri} samples={xs.shape[0]} "
+            f"[run_ort_litenpu] mode=mnist uri={uri_label} samples={xs.shape[0]} "
             f"acc={correct}/{xs.shape[0]} qdq_agree={agree_qdq}/{xs.shape[0]} "
             f"max_abs_diff={max_diff:.9g}"
         )
@@ -406,6 +569,16 @@ def main(argv: list[str] | None = None) -> int:
                 feeds[vi.name] = rng.integers(-64, 64, size=dims, dtype=np.int8)
             elif et == TensorProto.UINT8:
                 feeds[vi.name] = rng.integers(0, 128, size=dims, dtype=np.uint8)
+            elif et == TensorProto.INT16:
+                feeds[vi.name] = rng.integers(-64, 64, size=dims, dtype=np.int16)
+            elif et == TensorProto.UINT16:
+                feeds[vi.name] = rng.integers(0, 128, size=dims, dtype=np.uint16)
+            elif et == TensorProto.INT32:
+                feeds[vi.name] = rng.integers(0, 16, size=dims, dtype=np.int32)
+            elif et == TensorProto.INT64:
+                feeds[vi.name] = rng.integers(0, 16, size=dims, dtype=np.int64)
+            elif et == TensorProto.BOOL:
+                feeds[vi.name] = rng.integers(0, 2, size=dims, dtype=np.bool_)
             else:
                 feeds[vi.name] = rng.uniform(-1.0, 1.0, size=dims).astype(np.float32)
 
@@ -414,8 +587,12 @@ def main(argv: list[str] | None = None) -> int:
     ref_list = _emulate_partitioned_model_reference(part_model, feeds, hw_cfg)
 
     max_diff = 0.0
-    for got, ref in zip(got_list, ref_list):
-        diff = float(np.max(np.abs(np.asarray(got, dtype=np.float32) - np.asarray(ref, dtype=np.float32))))
+    for out_idx, (got, ref) in enumerate(zip(got_list, ref_list)):
+        try:
+            diff = _max_abs_diff_checked(got, ref)
+        except ValueError as exc:
+            print(f"[run_ort_litenpu] FAIL output[{out_idx}]: {exc}", file=sys.stderr)
+            return 2
         max_diff = max(max_diff, diff)
 
     if args.save_io_dir is not None:
@@ -427,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cpu_nodes = [n.op_type for n in part_model.graph.node if n.domain != LITENPU_CUSTOM_OP_DOMAIN]
     print(
-        f"[run_ort_litenpu] mode={mode} uri={args.uri} custom_ops={len(custom_nodes)} "
+        f"[run_ort_litenpu] mode={mode} uri={uri_label} custom_ops={len(custom_nodes)} "
         f"cpu_ops={cpu_nodes} max_abs_diff={max_diff:.9g}"
     )
     return 0 if max_diff == 0.0 else 2

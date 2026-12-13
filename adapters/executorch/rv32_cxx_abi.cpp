@@ -31,13 +31,7 @@ void __cxa_deleted_virtual(void)
     std::abort();
 }
 
-int __cxa_atexit(void (*func)(void *), void *arg, void *dso_handle)
-{
-    (void)func;
-    (void)arg;
-    (void)dso_handle;
-    return 0;
-}
+/* Note: musl libc.a provides full __cxa_atexit; do not shadow it with a no-op stub. */
 
 int __cxa_guard_acquire(int64_t *guard_object)
 {

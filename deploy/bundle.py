@@ -43,6 +43,9 @@ from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
     IO_DIR_STATE_INOUT,
+    IO_LAYOUT_NCL,
+    IO_LAYOUT_NCHW,
+    IO_LAYOUT_RAW,
     LITENPU_PKG_ABI_VERSION,
     DType,
     HWFeature,
@@ -94,6 +97,14 @@ def _parse_named_arg(raw: str, default_stem: bool = True) -> tuple[str | None, P
     return stem, p
 
 
+_IO_LAYOUT_NAMES = {
+    IO_LAYOUT_RAW:  "RAW",
+    IO_LAYOUT_NCHW: "NCHW",
+    IO_LAYOUT_NCL:  "NCL",
+}
+_IO_LAYOUT_CODES = {name: code for code, name in _IO_LAYOUT_NAMES.items()}
+
+
 def _extract_io_meta_list(
     pkg_bytes: bytes,
     hdr: PackageHeader,
@@ -105,7 +116,8 @@ def _extract_io_meta_list(
         bindings = unpack_package_io_bindings(pkg_bytes, hdr)
         items = []
         for b in bindings:
-            ndim = max(1, min(4, int(b.ndim)))
+            ndim        = max(1, min(4, int(b.ndim)))
+            layout_code = int(b.layout)
             items.append({
                 "name":             b.name,
                 "direction":        int(b.direction),
@@ -115,6 +127,8 @@ def _extract_io_meta_list(
                 "scale":            float(b.scale),
                 "ndim":             ndim,
                 "shape":            [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim],
+                "layout":           _IO_LAYOUT_NAMES.get(layout_code, "RAW"),
+                "layout_code":      layout_code,
                 "arena_offset":     int(b.arena_offset),
                 "byte_size":        int(b.byte_size),
                 "row_stride_bytes": int(b.row_stride_bytes),
@@ -142,6 +156,8 @@ def _extract_io_meta_list(
         "scale":            float(in_scale) if in_scale is not None else 1.0,
         "ndim":             len(in_shape) if in_shape else 4,
         "shape":            in_shape,
+        "layout":           "RAW",
+        "layout_code":      int(IO_LAYOUT_RAW),
         "arena_offset":     int(hdr.input_offset),
         "byte_size":        int(hdr.input_bytes),
         "row_stride_bytes": int(hdr.input_bytes),
@@ -155,6 +171,8 @@ def _extract_io_meta_list(
         "scale":            float(out_scale) if out_scale is not None else 1.0,
         "ndim":             len(out_shape) if out_shape else 4,
         "shape":            out_shape,
+        "layout":           "RAW",
+        "layout_code":      int(IO_LAYOUT_RAW),
         "arena_offset":     int(hdr.output_offset),
         "byte_size":        int(hdr.output_bytes),
         "row_stride_bytes": int(hdr.output_bytes),
@@ -325,8 +343,51 @@ def _coerce_single_input_bytes(raw_input, io_meta: dict) -> bytes:
         in_zp    = io_meta.get("zp", io_meta.get("input_zp", 0))
         if in_scale is None:
             raise ValueError("Floating-point input tensor requires `input_scale` in model metadata.")
-        in_shape = io_meta.get("shape", io_meta.get("input_nchw_shape"))
-        if in_shape and len(in_shape) in (2, 3):
+        in_shape    = io_meta.get("shape", io_meta.get("input_nchw_shape"))
+        layout_code = io_meta.get("layout_code")
+        layout_name = io_meta.get("layout")
+        if layout_code is None and layout_name is None:
+            inputs_list = io_meta.get("inputs")
+            if isinstance(inputs_list, list) and len(inputs_list) == 1 and isinstance(inputs_list[0], dict):
+                layout_code = inputs_list[0].get("layout_code")
+                layout_name = inputs_list[0].get("layout")
+                if in_shape is None or inputs_list[0].get("shape"):
+                    in_shape = inputs_list[0].get("shape") or in_shape
+        if layout_code is None and layout_name is not None:
+            if isinstance(layout_name, str):
+                key = layout_name.strip().upper()
+                if key not in _IO_LAYOUT_CODES:
+                    raise ValueError(f"Unsupported input layout {layout_name!r} in model metadata.")
+                layout_code = _IO_LAYOUT_CODES[key]
+            else:
+                layout_code = int(layout_name)
+
+        if layout_code is not None:
+            lc = int(layout_code)
+            if lc == IO_LAYOUT_NCHW:
+                sample = arr if arr.ndim == 4 else arr[np.newaxis, ...]
+                b = quantize_input_nchw_to_nhwc(
+                    sample[:1], float(in_scale), int(in_zp), in_dt,
+                    nchw=True, ncl_3d=False,
+                ).reshape(-1).tobytes()
+            elif lc == IO_LAYOUT_NCL:
+                sample = arr[:1] if arr.ndim == 3 else (arr[np.newaxis, ...] if arr.ndim == 2 else arr)
+                b = quantize_input_nchw_to_nhwc(
+                    sample, float(in_scale), int(in_zp), in_dt,
+                    nchw=False, ncl_3d=True,
+                ).reshape(-1).tobytes()
+            elif lc == IO_LAYOUT_RAW:
+                seq_in = (
+                    arr[:1]
+                    if (in_shape and arr.ndim == len(in_shape) and arr.shape[0] > 1 and int(in_shape[0]) == 1)
+                    else arr
+                )
+                b = quantize_input_sequence(
+                    seq_in, float(in_scale), int(in_zp), in_dt
+                ).reshape(-1).tobytes()
+            else:
+                raise ValueError(f"Unsupported input layout_code {lc!r} in model metadata.")
+        elif in_shape and len(in_shape) in (2, 3):
             seq_in = (
                 arr[:1]
                 if (arr.ndim == len(in_shape) and arr.shape[0] > 1 and int(in_shape[0]) == 1)
@@ -384,7 +445,8 @@ def _coerce_input_blobs(raw_input, model_meta: dict) -> list[bytes]:
             val = raw_input[0]
         else:
             val = raw_input
-        return [_coerce_single_input_bytes(val, model_meta)]
+        merged_meta = {**model_meta, **{k: v for k, v in b0.items() if v is not None}}
+        return [_coerce_single_input_bytes(val, merged_meta)]
 
     if isinstance(raw_input, (str, os.PathLike)):
         p = Path(raw_input).resolve()

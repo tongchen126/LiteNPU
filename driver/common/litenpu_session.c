@@ -58,7 +58,7 @@
 
 #define LITENPU_SESSION_MAX_ASYNC_SLOTS LITENPU_RUNNER_MAX_ARENA_SLOTS
 
-#if defined(__linux__) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
+#if defined(__linux__) && !defined(LITENPU_FREESTANDING) && !(defined(LITENPU_PROFILE_BAREMETAL) && (LITENPU_PROFILE_BAREMETAL > 0))
 extern char *getenv(const char *name);
 #endif
 
@@ -1211,6 +1211,10 @@ static int sess_analyze_view(
     if (view == NULL || info == NULL) {
         *err_msg_out = "NULL tensor view or IO info";
         return LITENPU_ERR_NULL_PTR;
+    }
+    if (view->layout > (uint8_t)LITENPU_IO_LAYOUT_LOGICAL) {
+        *err_msg_out = "Unsupported tensor view layout";
+        return LITENPU_ERR_INVALID_ARG;
     }
     *layout_xform_out = (uint8_t)SESS_LAYOUT_XFORM_NONE;
     if (view->bo != NULL) {
@@ -3277,7 +3281,7 @@ int litenpu_bm_model_run_batch(
 
 /* ExecuTorch-Ready 3-Function C Delegate API (`litenpu_delegate_t`) ---------------------------- */
 
-#if defined(__linux__) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
+#if defined(__linux__) && !defined(LITENPU_FREESTANDING) && !(defined(LITENPU_PROFILE_BAREMETAL) && (LITENPU_PROFILE_BAREMETAL > 0))
 static bool sess_str_eq(const char *a, const char *b)
 {
     size_t i = 0u;
@@ -3308,7 +3312,7 @@ static int sess_open_delegate_device(const char *device_uri, litenpu_device_t **
     if (device_uri != NULL && device_uri[0] != '\0') {
         return litenpu_open_uri(device_uri, NULL, dev_out);
     }
-#if defined(__linux__) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
+#if defined(__linux__) && !defined(LITENPU_FREESTANDING) && !(defined(LITENPU_PROFILE_BAREMETAL) && (LITENPU_PROFILE_BAREMETAL > 0))
     {
         const char *env_uri = getenv("LITENPU_DEVICE_URI");
         if (env_uri != NULL && env_uri[0] != '\0') {
@@ -3322,7 +3326,7 @@ static int sess_open_delegate_device(const char *device_uri, litenpu_device_t **
             return LITENPU_OK;
         }
     }
-#if defined(__linux__) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
+#if defined(__linux__) && !defined(LITENPU_FREESTANDING) && !(defined(LITENPU_PROFILE_BAREMETAL) && (LITENPU_PROFILE_BAREMETAL > 0))
     {
         const char *allow_mock = getenv("LITENPU_ALLOW_MOCK_FALLBACK");
         if (sess_str_eq(allow_mock, "1")) {

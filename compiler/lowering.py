@@ -56,7 +56,7 @@ from litenpu.common import (
     pack_weights_w4_to_tiles,
     quantize_multiplier,
 )
-from litenpu.compiler.ir import GraphIR, LayerIR
+from litenpu.compiler.ir import GraphIR, LayerIR, TensorIR
 from litenpu.compiler.lowering_passes import (
     ArenaAllocation,
     _bmm_can_hw,
@@ -1728,6 +1728,67 @@ def lower_graph_ir(
             f"which exceeds target HardwareConfig features {hw_config.features_expr!r}."
         )
 
+    def _is_nchw_4d_tensor(t_obj: TensorIR) -> bool:
+        return t_obj.orig_nchw_shape is not None and (
+            t_obj.logical_shape is None or len(t_obj.logical_shape) == 4
+        )
+
+    def _is_ncl_3d_tensor(t_obj: TensorIR) -> bool:
+        if t_obj.nchw_flattened_cs:
+            return t_obj.logical_shape is not None and len(t_obj.logical_shape) == 3
+        return (
+            t_obj.orig_nchw_shape is not None and
+            t_obj.logical_shape is not None and
+            len(t_obj.logical_shape) == 3
+        )
+
+    # Track 3D tensors whose DDR storage stays [1, L, C] (`NLC`) while `logical_shape` is
+    # `[1, C, L]` (`NCL`), without misclassifying genuine 3D sequence tensors `[B, S, C]`.
+    ncl_3d_tensors: set[str] = {
+        tn for tn, tobj in tensors_eff.items() if _is_ncl_3d_tensor(tobj)
+    }
+    for layer in layers_eff:
+        if not layer.inputs or layer.output not in tensors_eff:
+            continue
+        t_out = tensors_eff[layer.output]
+        if _is_ncl_3d_tensor(t_out):
+            ncl_3d_tensors.add(layer.output)
+            continue
+        if (
+            t_out.orig_nchw_shape is not None or
+            t_out.logical_shape is None or
+            len(t_out.logical_shape) != 3
+        ):
+            continue
+        t_in = tensors_eff.get(layer.inputs[0])
+        if t_in is None:
+            continue
+        lshape_out = t_out.logical_shape
+        if not (
+            lshape_out[0] == 1 and
+            lshape_out[1] == layer.out_c and
+            lshape_out[2] == (layer.out_h * layer.out_w)
+        ):
+            continue
+        in_is_nchw_4d = _is_nchw_4d_tensor(t_in)
+        in_is_ncl_3d  = layer.inputs[0] in ncl_3d_tensors
+        if layer.op_type == OpType.REDUCE_OP and in_is_nchw_4d:
+            # Dropping H (mask=1) or W (mask=2) from 4D NCHW keeps DDR in NLC while
+            # logical_shape is [1, C, W]/[1, C, H]; reducing C (mask=4) stays RAW.
+            if layer.reduce_axis_mask in (1, 2):
+                ncl_3d_tensors.add(layer.output)
+        elif layer.op_type == OpType.SLICE and in_is_nchw_4d:
+            # Scalar Gather dropping H or W preserves out_c == in_c and keeps DDR in NLC.
+            if layer.out_c == layer.in_c and (layer.out_h == 1 or layer.out_w == 1):
+                ncl_3d_tensors.add(layer.output)
+        elif in_is_ncl_3d and layer.op_type in (
+            OpType.LUT_ACT,
+            OpType.ELEMWISE_ADD,
+            OpType.ELEMWISE_MUL,
+            OpType.PRELU,
+        ):
+            ncl_3d_tensors.add(layer.output)
+
     def _make_io_binding(direction: int, tname: str, bname: str) -> PackageIOBinding:
         t     = tensors_eff[tname]
         alloc = arena_plan[tname]
@@ -1736,10 +1797,10 @@ def lower_graph_ir(
             if t.logical_shape is not None
             else (t.orig_nchw_shape if t.orig_nchw_shape is not None else (1, t.shape_nhwc[2], t.shape_nhwc[0], t.shape_nhwc[1]))
         )
-        if t.orig_nchw_shape is not None:
-            if len(lshape) == 3:
-                io_layout = IO_LAYOUT_NCL
-            elif len(lshape) == 4:
+        if tname in ncl_3d_tensors or (t.orig_nchw_shape is not None and len(lshape) == 3):
+            io_layout = IO_LAYOUT_NCL
+        elif t.orig_nchw_shape is not None:
+            if len(lshape) == 4:
                 io_layout = IO_LAYOUT_NCHW
             else:
                 io_layout = IO_LAYOUT_RAW

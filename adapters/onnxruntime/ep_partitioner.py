@@ -7,6 +7,7 @@
 """ONNX Runtime Execution-Provider / CustomOp graph partitioner for LiteNPU."""
 
 from copy import deepcopy
+import heapq
 
 import onnx
 from onnx import helper
@@ -39,6 +40,50 @@ _BOUNDARY_PASS_OPS = frozenset({
     int(OpType.QUANTIZE_INPUT),
     int(OpType.DEQUANTIZE_OUTPUT),
 })
+
+
+def _is_const_dq_node(node: onnx.NodeProto, init_map: dict[str, onnx.TensorProto]) -> bool:
+    """Return True if `node` is a constant-weight/constant DequantizeLinear fed solely by initializers."""
+    return node.op_type == "DequantizeLinear" and all(
+        (not x) or (x in init_map) for x in node.input
+    )
+
+
+def _toposort_onnx_nodes(nodes: list[onnx.NodeProto]) -> list[onnx.NodeProto]:
+    """Topologically sort `nodes` using Kahn's algorithm with stable original-order tie-breaking."""
+    n = len(nodes)
+    if n <= 1:
+        return list(nodes)
+    prod_of: dict[str, int] = {}
+    for idx, nd in enumerate(nodes):
+        for out in nd.output:
+            if out:
+                prod_of[out] = idx
+    adj: list[list[int]] = [[] for _ in range(n)]
+    indeg = [0] * n
+    for idx, nd in enumerate(nodes):
+        seen_deps: set[int] = set()
+        for inp in nd.input:
+            if not inp:
+                continue
+            p = prod_of.get(inp)
+            if p is not None and p != idx and p not in seen_deps:
+                seen_deps.add(p)
+                adj[p].append(idx)
+                indeg[idx] += 1
+    heap: list[int] = [i for i in range(n) if indeg[i] == 0]
+    heapq.heapify(heap)
+    ordered: list[onnx.NodeProto] = []
+    while heap:
+        u = heapq.heappop(heap)
+        ordered.append(nodes[u])
+        for v in adj[u]:
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                heapq.heappush(heap, v)
+    if len(ordered) != n:
+        raise ValueError("Cycle detected while topologically sorting partitioned ONNX graph.")
+    return ordered
 
 
 def _clone_value_info_map(model: onnx.ModelProto) -> dict[str, onnx.ValueInfoProto]:
@@ -74,9 +119,7 @@ def _build_subgraph_model(
             if p_idx is None or p_idx in idx_set or p_idx in extra_seen:
                 continue
             p_node = base_model.graph.node[p_idx]
-            if p_node.op_type == "DequantizeLinear" and all(
-                (not x) or (x in init_map) for x in p_node.input
-            ):
+            if _is_const_dq_node(p_node, init_map):
                 extra_seen.add(p_idx)
                 extra_const_nodes.append(deepcopy(p_node))
 
@@ -202,6 +245,15 @@ def partition_onnx_for_litenpu(
     device_uri: str | None = None,
 ) -> onnx.ModelProto:
     """Partition an ONNX model into `com.litenpu::LiteNPUSubgraph` CustomOp nodes + CPU EP nodes."""
+    pol_norm = str(fallback_policy).strip().lower()
+    if pol_norm == "auto":
+        pol_norm = "auto_cpu"
+    if pol_norm not in ("disabled", "auto_cpu", "force_cpu"):
+        raise ValueError(
+            f"Unsupported fallback_policy={fallback_policy!r}; "
+            "expected 'disabled', 'auto_cpu', or 'force_cpu'."
+        )
+
     orig = onnx.load(onnx_model) if isinstance(onnx_model, str) else deepcopy(onnx_model)
     try:
         model = onnx.shape_inference.infer_shapes(orig)
@@ -228,7 +280,8 @@ def partition_onnx_for_litenpu(
                 consumers_of.setdefault(inp, []).append(idx)
 
     eligible = [
-        can_partition_onnx_node(node, hw_config=hw_config, fallback_policy=fallback_policy)
+        (not _is_const_dq_node(node, init_map))
+        and can_partition_onnx_node(node, hw_config=hw_config, fallback_policy=pol_norm)
         for node in graph.node
     ]
 
@@ -268,7 +321,7 @@ def partition_onnx_for_litenpu(
         except Exception:
             continue
 
-        if str(fallback_policy).strip().lower() == "disabled":
+        if pol_norm == "disabled":
             has_cpu_layer = any(
                 not (d.flags & int(LayerFlags.HW_ACCELERATED))
                 and int(d.op_type) not in _BOUNDARY_PASS_OPS
@@ -287,7 +340,7 @@ def partition_onnx_for_litenpu(
         node_attrs: dict[str, object] = {
             "litenpu_pkg_blob": compiled.pkg_bytes,
             "litenpu_pkg_tensor": pkg_tensor_attr,
-            "fallback_policy": str(fallback_policy),
+            "fallback_policy": pol_norm,
             "required_features": int(compiled.header.required_features),
             "num_layers": int(compiled.header.num_layers),
             "arena_bytes": int(compiled.header.arena_bytes),
@@ -319,6 +372,21 @@ def partition_onnx_for_litenpu(
                 new_nodes.append(replacements[idx])
         else:
             new_nodes.append(deepcopy(node))
+
+    # Drop dead constant DequantizeLinear nodes whose outputs were only used inside extracted clusters.
+    live_consumers: set[str] = set(graph_outputs)
+    for node in new_nodes:
+        if not _is_const_dq_node(node, init_map):
+            for inp in node.input:
+                if inp:
+                    live_consumers.add(inp)
+    new_nodes = [
+        node
+        for node in new_nodes
+        if (not _is_const_dq_node(node, init_map))
+        or any(out in live_consumers for out in node.output if out)
+    ]
+    new_nodes = _toposort_onnx_nodes(new_nodes)
 
     # Keep only initializers still referenced by remaining CPU/CustomOp nodes or graph outputs.
     used_names: set[str] = set(graph_outputs)

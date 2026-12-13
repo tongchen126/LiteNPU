@@ -19,6 +19,7 @@ from migen import Module, Signal, run_simulation
 from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
+    IO_LAYOUT_NCL,
     IO_LAYOUT_NCHW,
     IO_LAYOUT_RAW,
     DMAOpSubMode,
@@ -1209,6 +1210,127 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
                 bad_model, _, _ = _build_gn_model(opset, sc_shp, b_shp, op_type=op_type)
                 with self.assertRaises(ValueError):
                     compile_onnx_to_package(bad_model, hw_config=cfg)
+
+    def test_13_ncl_layout_lowering_edge_cases(self):
+        """Verify IO_LAYOUT_NCL lowering for nchw_flattened_cs and spatial-drop Reduce/Gather vs 3D RAW."""
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            ort = None
+
+        cfg = HardwareConfig(features=HWFeature.FULL)
+        rng = np.random.default_rng(1301)
+
+        def _run_ort_q_out(model: onnx.ModelProto, q_name: str, x_fp: np.ndarray) -> np.ndarray | None:
+            if ort is None:
+                return None
+            m_q = onnx.ModelProto()
+            m_q.CopyFrom(model)
+            m_q.graph.output.append(helper.make_tensor_value_info(q_name, TensorProto.INT8, None))
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+            sess = ort.InferenceSession(m_q.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+            _, q_ort = sess.run(["Y", q_name], {"X": x_fp})
+            return np.asarray(q_ort)
+
+        # Case A: 4D NCHW (1, C=8, H=2, W=4) -> Reshape -> 3D (1, 8, 8) (`nchw_flattened_cs=True`) graph output.
+        b_res = OnnxQDQGraphBuilder("nchw_flat_3d_out", act_dtype=DType.INT8)
+        x_a = b_res.qdq("X", "in", 0.03, -4)
+        c_a = b_res.conv2d(rng, x_a, "c0", 4, 8, kh=3, kw=3, pad=1, act="relu")
+        b_res.nodes.append(
+            helper.make_node("Reshape", [c_a, b_res.const("r_shp", np.array([1, 8, 8], dtype=np.int64))], ["r_out"])
+        )
+        y_a = b_res.qdq("r_out", "out", 0.03, -4)
+        m_a = b_res.finalize("X", (1, 4, 2, 4), y_a, (1, 8, 8))
+        comp_a = compile_onnx_to_package(m_a, hw_config=cfg)
+        bds_a  = unpack_package_io_bindings(comp_a.pkg_bytes, comp_a.header)
+        self.assertEqual(bds_a[0].layout, IO_LAYOUT_NCHW)
+        self.assertEqual(bds_a[1].layout, IO_LAYOUT_NCL)
+        self.assertEqual((bds_a[1].ndim, bds_a[1].shape0, bds_a[1].shape1, bds_a[1].shape2), (3, 1, 8, 8))
+
+        x_a_fp = rng.uniform(-1.0, 1.0, size=(1, 4, 2, 4)).astype(np.float32)
+        q_a_in = quantize_input_nchw_to_nhwc(x_a_fp, comp_a.lowered.input_scale, comp_a.lowered.input_zp, DType.INT8, nchw=True)
+        emu_a_raw = GoldenTileEmulator(comp_a.pkg_bytes, cfg).run(q_a_in)
+        c_a_raw, _ = self.c_sw.run_package(comp_a.pkg_bytes, q_a_in, cfg)
+        np.testing.assert_array_equal(np.asarray(c_a_raw, dtype=np.int8).reshape(-1), emu_a_raw.reshape(-1))
+        emu_a  = emu_a_raw.reshape(1, 8, 8).transpose(0, 2, 1)
+        q_a_ort = _run_ort_q_out(m_a, f"{y_a[:-3]}_q" if y_a.endswith("_dq") else y_a, x_a_fp)
+        if q_a_ort is not None:
+            self.assertLessEqual(int(np.max(np.abs(emu_a.astype(np.int32) - q_a_ort.astype(np.int32)))), 1)
+            self.assertFalse(np.array_equal(emu_a_raw.reshape(1, 8, 8), q_a_ort))
+
+        # Case B1: 4D NCHW (1, C=8, H=4, W=8) -> ReduceMean(axis=2, keepdims=0) -> 3D (1, 8, 8) (`IO_LAYOUT_NCL`).
+        b_red = OnnxQDQGraphBuilder("nchw_reduce_h_3d_out", act_dtype=DType.INT8)
+        x_b = b_red.qdq("X", "in", 0.03, -4)
+        c_b = b_red.conv2d(rng, x_b, "c0", 4, 8, kh=3, kw=3, pad=1, act="relu")
+        b_red.nodes.append(
+            helper.make_node("ReduceMean", [c_b, b_red.const("axes", np.array([2], dtype=np.int64))], ["rm_out"], keepdims=0)
+        )
+        y_b = b_red.qdq("rm_out", "out", 0.03, -4)
+        m_b = b_red.finalize("X", (1, 4, 4, 8), y_b, (1, 8, 8))
+        comp_b = compile_onnx_to_package(m_b, hw_config=cfg)
+        bds_b  = unpack_package_io_bindings(comp_b.pkg_bytes, comp_b.header)
+        self.assertEqual(bds_b[1].layout, IO_LAYOUT_NCL)
+        self.assertEqual((bds_b[1].ndim, bds_b[1].shape0, bds_b[1].shape1, bds_b[1].shape2), (3, 1, 8, 8))
+
+        x_b_fp = rng.uniform(-1.0, 1.0, size=(1, 4, 4, 8)).astype(np.float32)
+        q_b_in = quantize_input_nchw_to_nhwc(x_b_fp, comp_b.lowered.input_scale, comp_b.lowered.input_zp, DType.INT8, nchw=True)
+        emu_b_raw = GoldenTileEmulator(comp_b.pkg_bytes, cfg).run(q_b_in)
+        c_b_raw, _ = self.c_sw.run_package(comp_b.pkg_bytes, q_b_in, cfg)
+        np.testing.assert_array_equal(np.asarray(c_b_raw, dtype=np.int8).reshape(-1), emu_b_raw.reshape(-1))
+        emu_b  = emu_b_raw.reshape(1, 8, 8).transpose(0, 2, 1)
+        q_b_ort = _run_ort_q_out(m_b, f"{y_b[:-3]}_q", x_b_fp)
+        if q_b_ort is not None:
+            self.assertLessEqual(int(np.max(np.abs(emu_b.astype(np.int32) - q_b_ort.astype(np.int32)))), 1)
+            self.assertFalse(np.array_equal(emu_b_raw.reshape(1, 8, 8), q_b_ort))
+
+        # Case B2: 4D NCHW (1, C=8, H=4, W=6) -> scalar Gather(axis=2, idx=1) -> 3D (1, 8, 6) (`IO_LAYOUT_NCL`).
+        b_gat = OnnxQDQGraphBuilder("nchw_gather_h_3d_out", act_dtype=DType.INT8)
+        x_g = b_gat.qdq("X", "in", 0.03, -4)
+        c_g = b_gat.conv2d(rng, x_g, "c0", 4, 8, kh=3, kw=3, pad=1, act="relu")
+        b_gat.nodes.append(
+            helper.make_node("Gather", [c_g, b_gat.const("idx", np.array(1, dtype=np.int64))], ["g_out"], axis=2)
+        )
+        y_g = b_gat.qdq("g_out", "out", 0.03, -4)
+        m_g = b_gat.finalize("X", (1, 4, 4, 6), y_g, (1, 8, 6))
+        comp_g = compile_onnx_to_package(m_g, hw_config=cfg)
+        bds_g  = unpack_package_io_bindings(comp_g.pkg_bytes, comp_g.header)
+        self.assertEqual(bds_g[1].layout, IO_LAYOUT_NCL)
+        self.assertEqual((bds_g[1].ndim, bds_g[1].shape0, bds_g[1].shape1, bds_g[1].shape2), (3, 1, 8, 6))
+
+        x_g_fp = rng.uniform(-1.0, 1.0, size=(1, 4, 4, 6)).astype(np.float32)
+        q_g_in = quantize_input_nchw_to_nhwc(x_g_fp, comp_g.lowered.input_scale, comp_g.lowered.input_zp, DType.INT8, nchw=True)
+        emu_g_raw = GoldenTileEmulator(comp_g.pkg_bytes, cfg).run(q_g_in)
+        c_g_raw, _ = self.c_sw.run_package(comp_g.pkg_bytes, q_g_in, cfg)
+        np.testing.assert_array_equal(np.asarray(c_g_raw, dtype=np.int8).reshape(-1), emu_g_raw.reshape(-1))
+        emu_g  = emu_g_raw.reshape(1, 6, 8).transpose(0, 2, 1)
+        q_g_ort = _run_ort_q_out(m_g, f"{y_g[:-3]}_q", x_g_fp)
+        if q_g_ort is not None:
+            self.assertLessEqual(int(np.max(np.abs(emu_g.astype(np.int32) - q_g_ort.astype(np.int32)))), 1)
+            self.assertFalse(np.array_equal(emu_g_raw.reshape(1, 8, 6), q_g_ort))
+
+        # Case C: Channel-axis ReduceMean(axis=1, keepdims=0) stays RAW ((1, H, W) row-major), and
+        # genuine 3D sequence [1, S=8, C=8] (even with S==C) stays IO_LAYOUT_RAW.
+        b_ch = OnnxQDQGraphBuilder("nchw_reduce_c_raw", act_dtype=DType.INT8)
+        x_rc = b_ch.qdq("X", "in", 0.03, -4)
+        c_rc = b_ch.conv2d(rng, x_rc, "c0", 4, 8, kh=3, kw=3, pad=1, act="relu")
+        b_ch.nodes.append(
+            helper.make_node("ReduceMean", [c_rc, b_ch.const("axes", np.array([1], dtype=np.int64))], ["rmc_out"], keepdims=0)
+        )
+        y_rc = b_ch.qdq("rmc_out", "out", 0.03, -4)
+        m_rc = b_ch.finalize("X", (1, 4, 4, 6), y_rc, (1, 4, 6))
+        comp_rc = compile_onnx_to_package(m_rc, hw_config=cfg)
+        bds_rc  = unpack_package_io_bindings(comp_rc.pkg_bytes, comp_rc.header)
+        self.assertEqual(bds_rc[1].layout, IO_LAYOUT_RAW)
+
+        b_seq = OnnxQDQGraphBuilder("seq_3d_sym_raw", act_dtype=DType.INT8)
+        x_sq = b_seq.qdq("X", "in", 0.03, 0)
+        y_sq = b_seq.linear(rng, x_sq, "fc", 8, 8, act="relu")
+        m_sq = b_seq.finalize("X", (1, 8, 8), y_sq, (1, 8, 8))
+        comp_sq = compile_onnx_to_package(m_sq, hw_config=cfg)
+        bds_sq  = unpack_package_io_bindings(comp_sq.pkg_bytes, comp_sq.header)
+        self.assertEqual(bds_sq[0].layout, IO_LAYOUT_RAW)
+        self.assertEqual(bds_sq[1].layout, IO_LAYOUT_RAW)
 
 
 if __name__ == "__main__":

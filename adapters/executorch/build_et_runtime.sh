@@ -49,17 +49,24 @@ Usage: $(basename "$0") [options]
 EOF
 }
 
+require_arg() {
+    if [[ "$1" -lt 2 ]]; then
+        echo "Error: $2 requires an argument." >&2
+        exit 2
+    fi
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --executorch-src) EXECUTORCH_SRC="$2"; shift 2 ;;
-        --arch)           ARCH="$2"; shift 2 ;;
-        --driver-dir)     DRIVER_DIR="$2"; shift 2 ;;
-        --output-dir)     OUTPUT_DIR="$2"; shift 2 ;;
-        --rv32-cache-dir) RV32_CACHE_DIR="$2"; shift 2 ;;
-        --python)         PYTHON_BIN="$2"; shift 2 ;;
-        --flatc)          FLATC_BIN="$2"; shift 2 ;;
-        --select-ops)     SELECT_OPS="$2"; shift 2 ;;
-        -j|--jobs)        JOBS="$2"; shift 2 ;;
+        --executorch-src) require_arg "$#" "$1"; EXECUTORCH_SRC="$2"; shift 2 ;;
+        --arch)           require_arg "$#" "$1"; ARCH="$2"; shift 2 ;;
+        --driver-dir)     require_arg "$#" "$1"; DRIVER_DIR="$2"; shift 2 ;;
+        --output-dir)     require_arg "$#" "$1"; OUTPUT_DIR="$2"; shift 2 ;;
+        --rv32-cache-dir) require_arg "$#" "$1"; RV32_CACHE_DIR="$2"; shift 2 ;;
+        --python)         require_arg "$#" "$1"; PYTHON_BIN="$2"; shift 2 ;;
+        --flatc)          require_arg "$#" "$1"; FLATC_BIN="$2"; shift 2 ;;
+        --select-ops)     require_arg "$#" "$1"; SELECT_OPS="$2"; shift 2 ;;
+        -j|--jobs)        require_arg "$#" "$1"; JOBS="$2"; shift 2 ;;
         -h|--help)        usage; exit 0 ;;
         *)                echo "Unknown argument: $1" >&2; usage; exit 2 ;;
     esac
@@ -79,7 +86,7 @@ if [[ -z "${DRIVER_DIR}" ]]; then
     if [[ "${ARCH}" == "x86_64" ]]; then
         DRIVER_DIR="${BUILD_BASE}/driver"
     else
-        DRIVER_DIR="${BUILD_BASE}/stage3c_drv_rv32/driver"
+        DRIVER_DIR="${BUILD_BASE}/driver_rv32"
     fi
 elif [[ "${DRIVER_DIR}" != /* ]]; then
     DRIVER_DIR="${REPO_ROOT}/${DRIVER_DIR}"
@@ -148,6 +155,7 @@ CMAKE_ARGS=(
     -DEXECUTORCH_BUILD_EXTENSION_EVALUE_UTIL=OFF
     -DEXECUTORCH_BUILD_EXTENSION_RUNNER_UTIL=OFF
     -DEXECUTORCH_BUILD_PORTABLE_OPS=ON
+    -DEXECUTORCH_BUILD_KERNELS_QUANTIZED=ON
     -DEXECUTORCH_BUILD_PTHREADPOOL=OFF
     -DEXECUTORCH_BUILD_CPUINFO=OFF
     -DEXECUTORCH_BUILD_XNNPACK=OFF
@@ -162,7 +170,9 @@ CMAKE_ARGS=(
 )
 
 if [[ -n "${SELECT_OPS}" && "${SELECT_OPS}" != "all" ]]; then
-    CMAKE_ARGS+=("-DEXECUTORCH_SELECT_OPS_LIST=${SELECT_OPS}")
+    # Pin MAX_KERNEL_NUM so quantized_ops_lib registrations do not overflow
+    # gen_selected_max_kernel_num's selective portable-only table size.
+    CMAKE_ARGS+=("-DEXECUTORCH_SELECT_OPS_LIST=${SELECT_OPS}" "-DMAX_KERNEL_NUM=256")
     OPS_TARGET="executorch_selected_kernels"
 else
     OPS_TARGET="portable_ops_lib"
@@ -202,7 +212,7 @@ if [[ "${ARCH}" == "x86_64" ]]; then
     )
     cmake "${CMAKE_ARGS[@]}"
     cmake --build "${CMAKE_BUILD_DIR}" -j"${JOBS}" \
-        --target executorch_core executorch extension_data_loader "${OPS_TARGET}"
+        --target executorch_core executorch extension_data_loader "${OPS_TARGET}" quantized_ops_lib
 
     "${CXX_BIN}" "${ADAPTER_CXXFLAGS_COMMON[@]}" -fPIC "${ET_INC_FLAGS[@]}" \
         -c "${SCRIPT_DIR}/litenpu_et_backend.cpp" \
@@ -218,9 +228,11 @@ if [[ "${ARCH}" == "x86_64" ]]; then
         "${OUTPUT_DIR}/liblitenpu_et.a" \
         -Wl,--whole-archive \
             "${CMAKE_BUILD_DIR}/lib${OPS_TARGET}.a" \
+            "${CMAKE_BUILD_DIR}/kernels/quantized/libquantized_ops_lib.a" \
             "${CMAKE_BUILD_DIR}/libexecutorch.a" \
             "${DRIVER_DIR}/liblitenpu.a" \
         -Wl,--no-whole-archive \
+        "${CMAKE_BUILD_DIR}/kernels/quantized/libquantized_kernels.a" \
         "${CMAKE_BUILD_DIR}/kernels/portable/libportable_kernels.a" \
         "${CMAKE_BUILD_DIR}/kernels/portable/cpu/util/libkernels_util_all_deps.a" \
         "${CMAKE_BUILD_DIR}/extension/data_loader/libextension_data_loader.a" \
@@ -386,15 +398,15 @@ set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
 EOF
 
     CMAKE_ARGS+=("-DCMAKE_TOOLCHAIN_FILE=${TOOLCHAIN_CMAKE}")
-    CMAKE_ARGS+=(
-        "-DCMAKE_C_FLAGS=-I${SRC_LINK_PARENT}"
-        "-DCMAKE_CXX_FLAGS=-I${SRC_LINK_PARENT}"
-    )
+    # Do not pass -DCMAKE_C_FLAGS/-DCMAKE_CXX_FLAGS here so rv32ima_toolchain.cmake
+    # CMAKE_*_FLAGS_INIT (-fno-threadsafe-statics, -D_GLIBCXX_EXTERN_TEMPLATE=0, etc.) stay intact.
     cmake "${CMAKE_ARGS[@]}"
     cmake --build "${CMAKE_BUILD_DIR}" -j"${JOBS}" \
-        --target executorch_core executorch extension_data_loader "${OPS_TARGET}"
+        --target executorch_core executorch extension_data_loader "${OPS_TARGET}" quantized_ops_lib
 
     RV32_EXTRA_CXXFLAGS=(
+        -ffunction-sections
+        -fdata-sections
         -fno-threadsafe-statics
         -D_GLIBCXX_EXTERN_TEMPLATE=0
         -Wno-poison-system-directories
@@ -419,9 +431,11 @@ EOF
         "${OUTPUT_DIR}/liblitenpu_et.a" \
         -Wl,--whole-archive \
             "${CMAKE_BUILD_DIR}/lib${OPS_TARGET}.a" \
+            "${CMAKE_BUILD_DIR}/kernels/quantized/libquantized_ops_lib.a" \
             "${CMAKE_BUILD_DIR}/libexecutorch.a" \
             "${DRIVER_DIR}/liblitenpu.a" \
         -Wl,--no-whole-archive \
+        "${CMAKE_BUILD_DIR}/kernels/quantized/libquantized_kernels.a" \
         "${CMAKE_BUILD_DIR}/kernels/portable/libportable_kernels.a" \
         "${CMAKE_BUILD_DIR}/kernels/portable/cpu/util/libkernels_util_all_deps.a" \
         "${CMAKE_BUILD_DIR}/extension/data_loader/libextension_data_loader.a" \

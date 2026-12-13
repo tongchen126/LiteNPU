@@ -72,7 +72,7 @@ bool to_c_tensor_view(const TensorView &src, litenpu_tensor_view_t *dst) noexcep
 
 litenpu_fallback_policy_t parse_fallback_policy(const std::string &val) noexcept
 {
-    if (val == "auto" || val == "auto_cpu" || val == "AUTO_CPU") {
+    if (val == "auto" || val == "AUTO" || val == "auto_cpu" || val == "AUTO_CPU") {
         return LITENPU_FALLBACK_AUTO_CPU;
     }
     if (val == "force_cpu" || val == "FORCE_CPU") {
@@ -80,6 +80,23 @@ litenpu_fallback_policy_t parse_fallback_policy(const std::string &val) noexcept
     }
     return LITENPU_FALLBACK_DISABLED;
 }
+
+class MutexGuard {
+public:
+    explicit MutexGuard(pthread_mutex_t &mu) noexcept : mu_(&mu)
+    {
+        pthread_mutex_lock(mu_);
+    }
+    ~MutexGuard() noexcept
+    {
+        pthread_mutex_unlock(mu_);
+    }
+    MutexGuard(const MutexGuard &) = delete;
+    MutexGuard &operator=(const MutexGuard &) = delete;
+
+private:
+    pthread_mutex_t *mu_;
+};
 
 bool probe_uri_available(const char *uri) noexcept
 {
@@ -142,6 +159,8 @@ int LiteNPUBackend::init(
     litenpu_model_cfg_t cfg;
     litenpu_model_cfg_init_default(&cfg);
     cfg.fallback_policy = LITENPU_FALLBACK_DISABLED;
+    /* Retain a private copy so ExecuTorch may free `processed` immediately after init(). */
+    cfg.copy_pkg_blob   = true;
     bool has_explicit_policy = false;
 
     for (const CompileSpec &spec : compile_specs) {
@@ -228,6 +247,7 @@ int LiteNPUBackend::execute(
     const size_t expected = static_cast<size_t>(handle->num_inputs) +
                             static_cast<size_t>(handle->num_outputs);
     if (args.size() != expected) {
+        MutexGuard lock(handle->mu);
         handle->last_error = "ExecuTorch args span length mismatch";
         return LITENPU_ERR_INVALID_ARG;
     }
@@ -245,6 +265,7 @@ int LiteNPUBackend::execute(
     if (handle == nullptr || handle->delegate == nullptr) {
         return LITENPU_ERR_NULL_PTR;
     }
+    MutexGuard lock(handle->mu);
     if (inputs.size() != handle->num_inputs || outputs.size() != handle->num_outputs) {
         handle->last_error = "Input/output tensor count mismatch";
         return LITENPU_ERR_INVALID_ARG;
@@ -306,6 +327,7 @@ const char *LiteNPUBackend::last_error(const BackendHandle *handle) noexcept
     if (handle == nullptr) {
         return "NULL BackendHandle";
     }
+    MutexGuard lock(handle->mu);
     return handle->last_error.c_str();
 }
 
@@ -445,10 +467,26 @@ bool LiteNPUETBackend::is_available() const
         views[i].ndim = static_cast<uint32_t>(ndim);
         const int64_t elem_b = static_cast<int64_t>(t.element_size());
         const auto sizes = t.sizes();
-        const auto strides = t.strides();
+        if (views[i].ndim > 0u && sizes.data() == nullptr) {
+            return ::executorch::runtime::Error::InvalidArgument;
+        }
         for (uint32_t d = 0u; d < views[i].ndim; ++d) {
-            views[i].shape[d]        = static_cast<int64_t>(sizes[d]);
-            views[i].byte_strides[d] = static_cast<int64_t>(strides[d]) * elem_b;
+            views[i].shape[d] = (d < sizes.size()) ? static_cast<int64_t>(sizes[d]) : 0;
+        }
+#ifndef USE_ATEN_LIB
+        /* Guard ArrayRef::ET_DCHECK(Data != nullptr) when TensorImpl omits layout metadata. */
+        const bool can_read_strides =
+            (t.unsafeGetTensorImpl() != nullptr) && t.unsafeGetTensorImpl()->has_layout_metadata();
+#else
+        const bool can_read_strides = true;
+#endif
+        if (can_read_strides) {
+            const auto strides = t.strides();
+            if (strides.data() != nullptr) {
+                for (uint32_t d = 0u; d < views[i].ndim && d < strides.size(); ++d) {
+                    views[i].byte_strides[d] = static_cast<int64_t>(strides[d]) * elem_b;
+                }
+            }
         }
     }
     EValueSpan span{views.data(), views.size()};

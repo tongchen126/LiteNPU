@@ -345,6 +345,22 @@ extern "C" {
 
 /* Enumerations Matching `common.py` & `litenpu_abi.h` 1:1 -------------------------------------- */
 
+#ifndef LITENPU_IO_LAYOUT_RAW
+#define LITENPU_IO_LAYOUT_RAW     (0u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NCHW
+#define LITENPU_IO_LAYOUT_NCHW    (1u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NCL
+#define LITENPU_IO_LAYOUT_NCL     (2u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NHWC
+#define LITENPU_IO_LAYOUT_NHWC    (3u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_LOGICAL
+#define LITENPU_IO_LAYOUT_LOGICAL (4u)
+#endif
+
 #ifndef LITENPU_ABI_H
 
 /* 3-bit logical address space identifier (`0..7`) in `HWTileDesc.addr_space_cfg` */
@@ -367,6 +383,8 @@ typedef enum {
 } litenpu_desc_opcode_t;
 
 /* Element data types (matches `litenpu.common.DType`) */
+#ifndef LITENPU_DTYPE_DEFINED
+#define LITENPU_DTYPE_DEFINED
 typedef enum {
     LITENPU_DTYPE_INT8  = 0x01,
     LITENPU_DTYPE_UINT8 = 0x02,
@@ -378,6 +396,7 @@ typedef enum {
     LITENPU_DTYPE_BF16  = 0x08,
     LITENPU_DTYPE_FP32  = 0x09
 } litenpu_dtype_t;
+#endif
 
 /* Topological operator codes (matches `litenpu.common.OpType`) */
 typedef enum {
@@ -442,7 +461,7 @@ typedef enum {
 #define LITENPU_D2S_FLAG_S2D               2u
 #endif
 
-#ifndef LITENPU_IO_DIR_INPUT
+#if !defined(LITENPU_IO_DIR_DEFINED) && !defined(LITENPU_IO_DIR_INPUT)
 #define LITENPU_IO_DIR_INPUT               0u
 #define LITENPU_IO_DIR_OUTPUT              1u
 #define LITENPU_IO_DIR_STATE_INOUT         2u
@@ -514,14 +533,6 @@ typedef struct {
     int8_t  w_zp;
     uint8_t reserved[2];
 } litenpu_channel_epilogue_t;
-
-#ifndef LITENPU_IO_LAYOUT_RAW
-#define LITENPU_IO_LAYOUT_RAW     (0u)
-#define LITENPU_IO_LAYOUT_NCHW    (1u)
-#define LITENPU_IO_LAYOUT_NCL     (2u)
-#define LITENPU_IO_LAYOUT_NHWC    (3u)
-#define LITENPU_IO_LAYOUT_LOGICAL (4u)
-#endif
 
 #ifndef LITENPU_PKG_ABI_STRUCTS_DEFINED
 #define LITENPU_PKG_ABI_STRUCTS_DEFINED

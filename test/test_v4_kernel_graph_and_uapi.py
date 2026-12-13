@@ -80,7 +80,8 @@ UAPI_IOCTLS = {
 SHIM_HEADERS = (
     "slab sched mm uaccess mutex version poll platform_device pci overflow module ktime idr fs "
     "dma-mapping debugfs atomic wait srcu spinlock smp seq_file of_reserved_mem of_irq of "
-    "of_address list kref jiffies io interrupt device cdev bitops"
+    "of_address list kref jiffies io interrupt device cdev bitops "
+    "completion delay highmem kernel scatterlist vmalloc xarray"
 ).split()
 
 KSHIM_H = r'''/* Host-side shim of the tiny subset of the Linux kernel API used by driver/kernel/. */
@@ -124,8 +125,10 @@ typedef uint32_t __be32;
 #define U32_MAX UINT32_MAX
 #define INT_MAX_K INT_MAX
 #define GFP_KERNEL 0u
+#define __GFP_ZERO 1u
 #define IS_ENABLED(x) 0
 #define BUILD_BUG_ON(x) ((void)sizeof(char[1 - 2 * !!(x)]))
+#define WARN_ON_ONCE(x) (!!(x))
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
@@ -136,6 +139,9 @@ typedef uint32_t __be32;
 #define PAGE_SHIFT 12
 #define PAGE_SIZE (1UL << PAGE_SHIFT)
 #define PAGE_ALIGN(x) ALIGN(x, PAGE_SIZE)
+#define lower_32_bits(n) ((u32)(n))
+#define upper_32_bits(n) ((u32)(((n) >> 16) >> 16))
+#define is_power_of_2(n) ((n) != 0 && (((n) & ((n) - 1)) == 0))
 #define check_add_overflow(a, b, d) __builtin_add_overflow(a, b, d)
 #define check_mul_overflow(a, b, d) __builtin_mul_overflow(a, b, d)
 #define IS_ERR_VALUE(x) ((unsigned long)(void *)(x) >= (unsigned long)-4095)
@@ -289,6 +295,7 @@ extern void put_device(struct device *);
 static inline void *dev_get_drvdata(const struct device *d) { return d->drvdata; }
 extern int dev_info_k(struct device *, const char *, ...);
 #define dev_info(d, ...) dev_info_k(d, __VA_ARGS__)
+#define dev_warn(d, ...) dev_info_k(d, __VA_ARGS__)
 #define dev_err(d, ...) dev_info_k(d, __VA_ARGS__)
 #define dev_name(d) ((d)->name)
 #define sysfs_emit(buf, ...) snprintf(buf, 4096, __VA_ARGS__)
@@ -339,7 +346,89 @@ extern void debugfs_remove_recursive(struct dentry *);
 extern struct dentry *debugfs_create_file(const char *, unsigned short, struct dentry *, void *, const struct file_operations *);
 #define DEFINE_SHOW_ATTRIBUTE(n) static const struct file_operations n##_fops = { 0 }
 
-/* dma / io / OF / platform -------------------------------------------------------------------- */
+/* dma / io / OF / platform / pci / scatterlist / xarray / pages -------------------------------- */
+#define VM_MAP 0u
+#define PAGE_KERNEL 0u
+struct page { u8 data[PAGE_SIZE]; };
+extern struct page *alloc_page(gfp_t);
+extern void __free_page(struct page *);
+extern void *kmap_local_page(struct page *);
+extern void kunmap_local(const void *);
+extern void flush_dcache_page(struct page *);
+extern void *vmap(struct page **, unsigned int, unsigned long, unsigned long);
+extern void vunmap(const void *);
+extern int vm_map_pages(struct vm_area_struct *, struct page **, unsigned long);
+
+struct scatterlist {
+	struct page  *page_link;
+	unsigned int  offset;
+	unsigned int  length;
+	dma_addr_t    dma_address;
+	unsigned int  dma_length;
+	int           end;
+};
+struct sg_table {
+	struct scatterlist *sgl;
+	unsigned int        nents;
+	unsigned int        orig_nents;
+};
+#define sg_dma_address(sg) ((sg)->dma_address)
+#define sg_dma_len(sg)     ((sg)->dma_length)
+static inline struct scatterlist *sg_next(struct scatterlist *sg)
+{
+	return (!sg || sg->end) ? NULL : (sg + 1);
+}
+#define for_each_sg(sglist, sg, nr, __i) \
+	for (__i = 0, sg = (sglist); __i < (nr) && sg; __i++, sg = sg_next(sg))
+#define for_each_sgtable_dma_sg(sgt, sg, i) \
+	for_each_sg((sgt)->sgl, sg, (sgt)->nents, i)
+extern int sg_alloc_table_from_pages(struct sg_table *, struct page **, unsigned int,
+				     unsigned int, unsigned long, gfp_t);
+extern void sg_free_table(struct sg_table *);
+
+struct xarray { void *slots[4096]; };
+static inline void xa_init(struct xarray *xa) { memset(xa, 0, sizeof(*xa)); }
+static inline void xa_destroy(struct xarray *xa) { (void)xa; }
+static inline void *xa_store(struct xarray *xa, unsigned long idx, void *entry, gfp_t gfp)
+{
+	(void)gfp;
+	if (idx >= 4096)
+		return ERR_PTR(-ENOMEM);
+	void *old = xa->slots[idx];
+	xa->slots[idx] = entry;
+	return old;
+}
+static inline void *xa_load(struct xarray *xa, unsigned long idx)
+{
+	return (idx < 4096) ? xa->slots[idx] : NULL;
+}
+static inline void *xa_erase(struct xarray *xa, unsigned long idx)
+{
+	if (idx >= 4096)
+		return NULL;
+	void *old = xa->slots[idx];
+	xa->slots[idx] = NULL;
+	return old;
+}
+static inline bool xa_is_err(const void *p) { return IS_ERR(p); }
+static inline int xa_err(const void *p) { return IS_ERR(p) ? (int)PTR_ERR(p) : 0; }
+#define xa_for_each(xa, idx, entry) \
+	for ((idx) = 0; (idx) < 4096; ++(idx)) \
+		if (((entry) = (xa)->slots[idx]) != NULL)
+
+struct completion { unsigned int done; };
+static inline void init_completion(struct completion *c) { c->done = 0; }
+static inline void reinit_completion(struct completion *c) { c->done = 0; }
+static inline void complete(struct completion *c) { c->done++; }
+extern unsigned long wait_for_completion_timeout(struct completion *, unsigned long);
+
+#define wmb() do { __asm__ __volatile__("" ::: "memory"); } while (0)
+#define dma_rmb() do { __asm__ __volatile__("" ::: "memory"); } while (0)
+#define dma_wmb() do { __asm__ __volatile__("" ::: "memory"); } while (0)
+static inline void udelay(unsigned long us) { (void)us; }
+static inline void msleep(unsigned int ms) { (void)ms; }
+static inline void usleep_range(unsigned long min, unsigned long max) { (void)min; (void)max; }
+
 enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
 #define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1))
 extern void *dma_alloc_coherent(struct device *, size_t, dma_addr_t *, gfp_t);
@@ -347,13 +436,24 @@ extern void dma_free_coherent(struct device *, size_t, void *, dma_addr_t);
 extern int dma_mmap_coherent(struct device *, struct vm_area_struct *, void *, dma_addr_t, size_t);
 extern void dma_sync_single_for_device(struct device *, dma_addr_t, size_t, enum dma_data_direction);
 extern void dma_sync_single_for_cpu(struct device *, dma_addr_t, size_t, enum dma_data_direction);
+extern void dma_sync_sg_for_device(struct device *, struct scatterlist *, int, enum dma_data_direction);
+extern void dma_sync_sg_for_cpu(struct device *, struct scatterlist *, int, enum dma_data_direction);
+extern int dma_map_sgtable(struct device *, struct sg_table *, enum dma_data_direction, unsigned long);
+extern void dma_unmap_sgtable(struct device *, struct sg_table *, enum dma_data_direction, unsigned long);
+static inline void dma_sync_sgtable_for_cpu(struct device *dev, struct sg_table *sgt, enum dma_data_direction dir)
+{ dma_sync_sg_for_cpu(dev, sgt->sgl, (int)sgt->orig_nents, dir); }
+static inline void dma_sync_sgtable_for_device(struct device *dev, struct sg_table *sgt, enum dma_data_direction dir)
+{ dma_sync_sg_for_device(dev, sgt->sgl, (int)sgt->orig_nents, dir); }
 extern int dma_set_mask_and_coherent(struct device *, u64);
 extern u32 readl(const void __iomem *);
 extern void writel(u32, void __iomem *);
+extern u32 ioread32(const void __iomem *);
+extern void iowrite32(u32, void __iomem *);
 extern void *memremap(phys_addr_t, size_t, unsigned long);
 extern void memunmap(void *);
 #define MEMREMAP_WB 1
 typedef int irqreturn_t;
+#define IRQ_NONE 0
 #define IRQ_HANDLED 1
 extern int request_irq(unsigned int, irqreturn_t (*)(int, void *), unsigned long, const char *, void *);
 extern void free_irq(unsigned int, void *);
@@ -375,7 +475,35 @@ struct platform_driver {
 };
 extern int platform_driver_register(struct platform_driver *);
 extern void platform_driver_unregister(struct platform_driver *);
-struct pci_driver { const char *name; };
+#define PCI_VENDOR_ID_XILINX 0x10eeu
+#define PCI_IRQ_MSI 2u
+#define PCI_DEVICE(v, d) .vendor = (v), .device = (d)
+struct pci_device_id { u32 vendor, device, subvendor, subdevice, class, class_mask; unsigned long driver_data; };
+struct pci_dev { struct device dev; u16 vendor, device; };
+struct pci_driver {
+	const char *name;
+	const struct pci_device_id *id_table;
+	int (*probe)(struct pci_dev *, const struct pci_device_id *);
+	void (*remove)(struct pci_dev *);
+	void (*shutdown)(struct pci_dev *);
+};
+extern int pci_enable_device(struct pci_dev *);
+extern void pci_disable_device(struct pci_dev *);
+extern unsigned long pci_resource_flags(struct pci_dev *, int);
+extern resource_size_t pci_resource_len(struct pci_dev *, int);
+extern int pci_request_region(struct pci_dev *, int, const char *);
+extern void pci_release_region(struct pci_dev *, int);
+extern void pci_set_master(struct pci_dev *);
+extern void pci_clear_master(struct pci_dev *);
+extern void __iomem *pci_iomap(struct pci_dev *, int, unsigned long);
+extern void pci_iounmap(struct pci_dev *, void __iomem *);
+extern void pci_set_drvdata(struct pci_dev *, void *);
+extern void *pci_get_drvdata(struct pci_dev *);
+extern const char *pci_name(const struct pci_dev *);
+extern int pci_device_is_present(struct pci_dev *);
+extern int pci_alloc_irq_vectors(struct pci_dev *, unsigned int, unsigned int, unsigned int);
+extern void pci_free_irq_vectors(struct pci_dev *);
+extern int pci_irq_vector(struct pci_dev *, unsigned int);
 extern int pci_register_driver(struct pci_driver *);
 extern void pci_unregister_driver(struct pci_driver *);
 extern void *platform_get_drvdata(const struct platform_device *);
@@ -1252,6 +1380,713 @@ int main(void)
 }
 '''
 
+PCI_HARNESS_C = r'''/* Host harness: exercises bus/npu_pci.c under ASAN+UBSAN with simulated BAR0/VRAM/IOMMU. */
+#include "bus/npu_pci.c"
+
+unsigned long jiffies;
+static int g_fail;
+#define CHECK(name, cond) do { \
+	if (cond) printf("PASS %s\n", name); \
+	else { printf("FAIL %s\n", name); g_fail++; } } while (0)
+
+/* ---- Simulated PCIe BAR0, VRAM (256 KiB), DMA/IOMMU, and page memory ------------------------- */
+#define SIM_VRAM_BYTES (256u * 1024u)
+static u8  g_vram[SIM_VRAM_BYTES];
+static u32 g_bar0_words[NPU_PCI_BAR0_MAP_SIZE / 4u];
+
+static u64 g_pool_next_off;
+static u64 g_last_mask_set[4];
+static int g_mask_calls;
+static int g_fail_mask64;
+static int g_iommu_detached;
+static int g_unmap_calls;
+static int g_unmap_after_detach;
+static int g_vmap_calls;
+static int g_pci_clear_master_calls;
+static int g_pci_present = 1;
+
+static u64 g_force_coherent_dma_hi;
+static u64 g_force_sg_dma_hi;
+static int g_simulate_iommu_coalesce;
+static int g_fail_h2c_tmo;
+static int g_fail_c2h_tmo;
+static int g_idle_delay_polls;
+
+/* Sync event tracking */
+struct sync_log_ent {
+	bool               is_dev;
+	struct scatterlist *sg;
+	int                nents;
+	enum dma_data_direction dir;
+};
+static struct sync_log_ent g_sync_log[64];
+static int g_nsync_log;
+
+/* Coherent + SG address translation table (avoids needing >=4GiB real RAM for >4GiB DMA tests) */
+struct dma_region_map {
+	u64   dma_base;
+	u8   *cpu;
+	u64   len;
+	bool  used;
+};
+static struct dma_region_map g_dma_maps[64];
+static u64 g_next_dma_va = 0x20000000ULL;
+
+static void dma_map_register(u64 dma_base, void *cpu, u64 len)
+{
+	for (int i = 0; i < 64; ++i) {
+		if (!g_dma_maps[i].used) {
+			g_dma_maps[i].dma_base = dma_base;
+			g_dma_maps[i].cpu      = (u8 *)cpu;
+			g_dma_maps[i].len      = len;
+			g_dma_maps[i].used     = true;
+			return;
+		}
+	}
+}
+
+static void dma_map_unregister(u64 dma_base)
+{
+	for (int i = 0; i < 64; ++i) {
+		if (g_dma_maps[i].used && g_dma_maps[i].dma_base == dma_base) {
+			g_dma_maps[i].used = false;
+			return;
+		}
+	}
+}
+
+static u8 *dma_to_cpu(u64 daddr, u64 len)
+{
+	for (int i = 0; i < 64; ++i) {
+		if (!g_dma_maps[i].used) continue;
+		if (daddr >= g_dma_maps[i].dma_base &&
+		    (daddr - g_dma_maps[i].dma_base) + len <= g_dma_maps[i].len)
+			return g_dma_maps[i].cpu + (daddr - g_dma_maps[i].dma_base);
+	}
+	return NULL;
+}
+
+/* Descriptor tables for simulated LitePCIe reader/writer */
+struct sim_desc { u64 addr; u32 len; };
+static struct sim_desc g_rd_tbl[NPU_PCI_DMA_MAX_CHUNKS];
+static u32 g_rd_tbl_n;
+static struct sim_desc g_wr_tbl[NPU_PCI_DMA_MAX_CHUNKS];
+static u32 g_wr_tbl_n;
+static u64 g_h2c_vram_addr, g_c2h_vram_addr;
+static u32 g_h2c_len, g_c2h_len;
+static irqreturn_t (*g_isr)(int, void *);
+static void *g_isr_dev;
+static struct npu_dev *g_probe_nd;
+
+static void sim_run_h2c(void)
+{
+	u64 vpos = g_h2c_vram_addr;
+	u32 rem  = g_h2c_len;
+	for (u32 i = 0; i < g_rd_tbl_n && rem > 0; ++i) {
+		u32 n = min_t(u32, rem, g_rd_tbl[i].len);
+		u8 *src = dma_to_cpu(g_rd_tbl[i].addr, n);
+		if (src && vpos + n <= SIM_VRAM_BYTES)
+			memcpy(g_vram + vpos, src, n);
+		vpos += n;
+		rem  -= n;
+	}
+	g_bar0_words[NPU_PCI_VDMA_H2C_STATUS / 4u] = NPU_PCI_VDMA_ST_DONE;
+	g_bar0_words[NPU_PCI_MSI_VECTOR / 4u] |= (1u << 1);
+	if (g_isr) g_isr(1, g_isr_dev);
+}
+
+static void sim_run_c2h(void)
+{
+	u64 vpos = g_c2h_vram_addr;
+	u32 rem  = g_c2h_len;
+	for (u32 i = 0; i < g_wr_tbl_n && rem > 0; ++i) {
+		u32 n = min_t(u32, rem, g_wr_tbl[i].len);
+		u8 *dst = dma_to_cpu(g_wr_tbl[i].addr, n);
+		if (dst && vpos + n <= SIM_VRAM_BYTES)
+			memcpy(dst, g_vram + vpos, n);
+		vpos += n;
+		rem  -= n;
+	}
+	g_bar0_words[NPU_PCI_VDMA_C2H_STATUS / 4u] = NPU_PCI_VDMA_ST_DONE;
+	g_bar0_words[NPU_PCI_MSI_VECTOR / 4u] |= (1u << 2);
+	if (g_isr) g_isr(1, g_isr_dev);
+}
+
+/* Kernel / PCI / DMA shim functions */
+int dev_info_k(struct device *d, const char *f, ...) { (void)d; (void)f; return 0; }
+u32 readl(const void __iomem *a) { return *(const volatile u32 *)a; }
+void writel(u32 v, void __iomem *a) { *(volatile u32 *)a = v; }
+
+u32 ioread32(const void __iomem *a)
+{
+	u32 off = (u32)((const u8 *)a - (const u8 *)g_bar0_words);
+	if (off == NPU_PCI_DMA0_READER_ENABLE || off == NPU_PCI_DMA0_WRITER_ENABLE) {
+		u32 v = g_bar0_words[off / 4u];
+		if ((v & NPU_PCI_DMA0_ENABLE_EN) == 0u) {
+			if (g_idle_delay_polls > 0) {
+				g_idle_delay_polls--;
+				return 0u;
+			}
+			return NPU_PCI_DMA0_ENABLE_IDLE;
+		}
+		return v;
+	}
+	return g_bar0_words[off / 4u];
+}
+
+void iowrite32(u32 v, void __iomem *a)
+{
+	u32 off = (u32)((const u8 *)a - (const u8 *)g_bar0_words);
+	g_bar0_words[off / 4u] = v;
+
+	if (off == NPU_PCI_MSI_CLEAR)
+		g_bar0_words[NPU_PCI_MSI_VECTOR / 4u] &= ~v;
+	else if (off == (NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET) && (v & 1u))
+		g_rd_tbl_n = 0;
+	else if (off == (NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET) && (v & 1u))
+		g_wr_tbl_n = 0;
+	else if (off == (NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_TABLE_WE)) {
+		if (g_rd_tbl_n < NPU_PCI_DMA_MAX_CHUNKS) {
+			u32 lo = g_bar0_words[(NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_VALUE_LO) / 4u];
+			u32 hi = g_bar0_words[(NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_VALUE_HI) / 4u];
+			g_rd_tbl[g_rd_tbl_n].addr = ((u64)v << 32) | (u64)lo;
+			g_rd_tbl[g_rd_tbl_n].len  = hi & 0x00FFFFFFu;
+			g_rd_tbl_n++;
+		}
+	} else if (off == (NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_TABLE_WE)) {
+		if (g_wr_tbl_n < NPU_PCI_DMA_MAX_CHUNKS) {
+			u32 lo = g_bar0_words[(NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_VALUE_LO) / 4u];
+			u32 hi = g_bar0_words[(NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_VALUE_HI) / 4u];
+			g_wr_tbl[g_wr_tbl_n].addr = ((u64)v << 32) | (u64)lo;
+			g_wr_tbl[g_wr_tbl_n].len  = hi & 0x00FFFFFFu;
+			g_wr_tbl_n++;
+		}
+	} else if (off == NPU_PCI_VDMA_H2C_CTRL && (v & NPU_PCI_VDMA_CTRL_START)) {
+		g_h2c_vram_addr = ((u64)g_bar0_words[NPU_PCI_VDMA_H2C_BASE_HI / 4u] << 32) |
+				  (u64)g_bar0_words[NPU_PCI_VDMA_H2C_BASE_LO / 4u];
+		g_h2c_len = g_bar0_words[NPU_PCI_VDMA_H2C_LEN / 4u];
+		g_bar0_words[NPU_PCI_VDMA_H2C_STATUS / 4u] = NPU_PCI_VDMA_ST_BUSY;
+	} else if (off == NPU_PCI_VDMA_H2C_CTRL && (v & NPU_PCI_VDMA_CTRL_ABORT)) {
+		g_bar0_words[NPU_PCI_VDMA_H2C_STATUS / 4u] = 0u;
+	} else if (off == NPU_PCI_DMA0_READER_ENABLE && (v & NPU_PCI_DMA0_ENABLE_EN)) {
+		if (!g_fail_h2c_tmo) sim_run_h2c();
+	} else if (off == NPU_PCI_VDMA_C2H_CTRL && (v & NPU_PCI_VDMA_CTRL_START)) {
+		g_c2h_vram_addr = ((u64)g_bar0_words[NPU_PCI_VDMA_C2H_BASE_HI / 4u] << 32) |
+				  (u64)g_bar0_words[NPU_PCI_VDMA_C2H_BASE_LO / 4u];
+		g_c2h_len = g_bar0_words[NPU_PCI_VDMA_C2H_LEN / 4u];
+		g_bar0_words[NPU_PCI_VDMA_C2H_STATUS / 4u] = NPU_PCI_VDMA_ST_BUSY;
+		if (!g_fail_c2h_tmo) sim_run_c2h();
+	} else if (off == NPU_PCI_VDMA_C2H_CTRL && (v & NPU_PCI_VDMA_CTRL_ABORT)) {
+		g_bar0_words[NPU_PCI_VDMA_C2H_STATUS / 4u] = 0u;
+	}
+}
+
+unsigned long wait_for_completion_timeout(struct completion *c, unsigned long t)
+{
+	(void)t;
+	return c->done ? 1UL : 0UL;
+}
+
+struct page *alloc_page(gfp_t gfp)
+{
+	(void)gfp;
+	return (struct page *)calloc(1, sizeof(struct page));
+}
+void __free_page(struct page *p) { free(p); }
+void *kmap_local_page(struct page *p) { return p->data; }
+void kunmap_local(const void *a) { (void)a; }
+void flush_dcache_page(struct page *p) { (void)p; }
+
+void *vmap(struct page **pages, unsigned int n, unsigned long f, unsigned long prot)
+{
+	void *buf;
+	(void)f; (void)prot;
+	g_vmap_calls++;
+	buf = malloc((size_t)n * PAGE_SIZE);
+	if (buf) {
+		for (unsigned int i = 0; i < n; ++i)
+			memcpy((u8 *)buf + (size_t)i * PAGE_SIZE, pages[i]->data, PAGE_SIZE);
+	}
+	return buf;
+}
+void vunmap(const void *a) { free((void *)a); }
+int vm_map_pages(struct vm_area_struct *v, struct page **p, unsigned long n)
+{ (void)v; (void)p; (void)n; return 0; }
+
+int sg_alloc_table_from_pages(struct sg_table *sgt, struct page **pages, unsigned int n,
+			      unsigned int off, unsigned long size, gfp_t gfp)
+{
+	struct scatterlist *sgl;
+	(void)off; (void)size; (void)gfp;
+	sgl = (struct scatterlist *)calloc(n, sizeof(*sgl));
+	if (!sgl) return -ENOMEM;
+	for (unsigned int i = 0; i < n; ++i) {
+		sgl[i].page_link = pages[i];
+		sgl[i].offset    = 0;
+		sgl[i].length    = PAGE_SIZE;
+		sgl[i].end       = (i + 1u == n) ? 1 : 0;
+	}
+	sgt->sgl        = sgl;
+	sgt->orig_nents = n;
+	sgt->nents      = n;
+	return 0;
+}
+void sg_free_table(struct sg_table *sgt) { free(sgt->sgl); sgt->sgl = NULL; }
+
+int dma_map_sgtable(struct device *d, struct sg_table *sgt, enum dma_data_direction dir, unsigned long a)
+{
+	(void)d; (void)dir; (void)a;
+	if (g_simulate_iommu_coalesce && sgt->orig_nents > 1u) {
+		u64 base = g_force_sg_dma_hi ? g_force_sg_dma_hi : g_next_dma_va;
+		u32 total = sgt->orig_nents * (u32)PAGE_SIZE;
+		g_next_dma_va += total;
+		for (unsigned int i = 0; i < sgt->orig_nents; ++i) {
+			dma_map_register(base + (u64)i * PAGE_SIZE, sgt->sgl[i].page_link->data, PAGE_SIZE);
+			sgt->sgl[i].dma_address = (i == 0u) ? (dma_addr_t)base : 0;
+			sgt->sgl[i].dma_length  = (i == 0u) ? total : 0u;
+		}
+		sgt->nents = 1u;
+		return 0;
+	}
+	for (unsigned int i = 0; i < sgt->orig_nents; ++i) {
+		u64 base = g_force_sg_dma_hi ? (g_force_sg_dma_hi + (u64)i * PAGE_SIZE) : g_next_dma_va;
+		if (!g_force_sg_dma_hi) g_next_dma_va += PAGE_SIZE;
+		dma_map_register(base, sgt->sgl[i].page_link->data, PAGE_SIZE);
+		sgt->sgl[i].dma_address = (dma_addr_t)base;
+		sgt->sgl[i].dma_length  = PAGE_SIZE;
+	}
+	sgt->nents = sgt->orig_nents;
+	return 0;
+}
+
+void dma_unmap_sgtable(struct device *d, struct sg_table *sgt, enum dma_data_direction dir, unsigned long a)
+{
+	(void)d; (void)dir; (void)a;
+	g_unmap_calls++;
+	if (g_iommu_detached)
+		g_unmap_after_detach++;
+	for (unsigned int i = 0; i < sgt->orig_nents; ++i) {
+		if (sgt->sgl[i].dma_address)
+			dma_map_unregister((u64)sgt->sgl[i].dma_address);
+	}
+}
+
+void dma_sync_sg_for_device(struct device *d, struct scatterlist *sg, int nents, enum dma_data_direction dir)
+{
+	(void)d;
+	if (g_nsync_log < 64)
+		g_sync_log[g_nsync_log++] = (struct sync_log_ent){ true, sg, nents, dir };
+}
+
+void dma_sync_sg_for_cpu(struct device *d, struct scatterlist *sg, int nents, enum dma_data_direction dir)
+{
+	(void)d;
+	if (g_nsync_log < 64)
+		g_sync_log[g_nsync_log++] = (struct sync_log_ent){ false, sg, nents, dir };
+}
+
+void *dma_alloc_coherent(struct device *d, size_t sz, dma_addr_t *da, gfp_t g)
+{
+	void *p;
+	u64 daddr;
+	(void)d; (void)g;
+	p = calloc(1, sz ? sz : 1);
+	if (!p) return NULL;
+	if (g_force_coherent_dma_hi) {
+		daddr = g_force_coherent_dma_hi;
+	} else {
+		daddr = g_next_dma_va;
+		g_next_dma_va += PAGE_ALIGN(sz);
+	}
+	dma_map_register(daddr, p, sz);
+	*da = (dma_addr_t)daddr;
+	return p;
+}
+
+void dma_free_coherent(struct device *d, size_t sz, void *p, dma_addr_t da)
+{
+	(void)d; (void)sz;
+	dma_map_unregister((u64)da);
+	free(p);
+}
+
+int dma_mmap_coherent(struct device *d, struct vm_area_struct *v, void *c, dma_addr_t da, size_t s)
+{ (void)d; (void)v; (void)c; (void)da; (void)s; return 0; }
+void dma_sync_single_for_device(struct device *d, dma_addr_t a, size_t s, enum dma_data_direction dir)
+{ (void)d; (void)a; (void)s; (void)dir; }
+void dma_sync_single_for_cpu(struct device *d, dma_addr_t a, size_t s, enum dma_data_direction dir)
+{ (void)d; (void)a; (void)s; (void)dir; }
+
+int dma_set_mask_and_coherent(struct device *d, u64 m)
+{
+	(void)d;
+	if (g_mask_calls < 4) g_last_mask_set[g_mask_calls] = m;
+	g_mask_calls++;
+	if (g_fail_mask64 && m == DMA_BIT_MASK(64))
+		return -EIO;
+	return 0;
+}
+
+int pci_enable_device(struct pci_dev *p) { (void)p; return 0; }
+void pci_disable_device(struct pci_dev *p) { (void)p; g_iommu_detached = 1; }
+unsigned long pci_resource_flags(struct pci_dev *p, int b) { (void)p; (void)b; return IORESOURCE_MEM; }
+resource_size_t pci_resource_len(struct pci_dev *p, int b) { (void)p; (void)b; return NPU_PCI_BAR0_MAP_SIZE; }
+int pci_request_region(struct pci_dev *p, int b, const char *n) { (void)p; (void)b; (void)n; return 0; }
+void pci_release_region(struct pci_dev *p, int b) { (void)p; (void)b; }
+void pci_set_master(struct pci_dev *p) { (void)p; }
+void pci_clear_master(struct pci_dev *p) { (void)p; g_pci_clear_master_calls++; }
+void __iomem *pci_iomap(struct pci_dev *p, int b, unsigned long m) { (void)p; (void)b; (void)m; return (void __iomem *)g_bar0_words; }
+void pci_iounmap(struct pci_dev *p, void __iomem *a) { (void)p; (void)a; }
+void pci_set_drvdata(struct pci_dev *p, void *d) { p->dev.drvdata = d; }
+void *pci_get_drvdata(struct pci_dev *p) { return p->dev.drvdata; }
+const char *pci_name(const struct pci_dev *p) { (void)p; return "0000:1f:00.0"; }
+int pci_device_is_present(struct pci_dev *p) { (void)p; return g_pci_present; }
+int pci_alloc_irq_vectors(struct pci_dev *p, unsigned int a, unsigned int b, unsigned int f) { (void)p; (void)a; (void)b; (void)f; return 1; }
+void pci_free_irq_vectors(struct pci_dev *p) { (void)p; }
+int pci_irq_vector(struct pci_dev *p, unsigned int n) { (void)p; (void)n; return 42; }
+int request_irq(unsigned int irq, irqreturn_t (*h)(int, void *), unsigned long f, const char *n, void *d)
+{ (void)irq; (void)f; (void)n; g_isr = h; g_isr_dev = d; return 0; }
+void free_irq(unsigned int irq, void *d) { (void)irq; (void)d; g_isr = NULL; }
+
+struct npu_dev *npu_dev_alloc(struct device *dev)
+{
+	struct npu_dev *nd = calloc(1, sizeof(*nd));
+	nd->dev = dev;
+	kref_init(&nd->refcount);
+	return nd;
+}
+void npu_dev_put(struct npu_dev *nd)
+{
+	if (!nd) return;
+	if (--nd->refcount.refcount == 0) {
+		if (nd->transport && nd->transport->dev_release)
+			nd->transport->dev_release(nd);
+		free(nd);
+	}
+}
+int npu_core_register(struct npu_dev *nd)
+{
+	nd->core_inited = true;
+	g_probe_nd = nd;
+	return 0;
+}
+void npu_core_unregister(struct npu_dev *nd)
+{
+	WRITE_ONCE(nd->unregistered, true);
+}
+void npu_core_handle_irq(struct npu_dev *nd, u32 c) { (void)nd; (void)c; }
+
+int npu_pool_alloc_region(struct npu_dev *nd, u64 size, u64 align,
+			  u64 *off_out, u64 *phys_out, u64 *dev_out, void **kvaddr_out)
+{
+	u64 eff_align = max_t(u64, align, LITENPU_ALIGN_BYTES);
+	u64 eff_size  = ALIGN(size, LITENPU_ALIGN_BYTES);
+	u64 off       = ALIGN(g_pool_next_off, eff_align);
+	if (off + eff_size > nd->pool_size) return -ENOMEM;
+	g_pool_next_off = off + eff_size;
+	*off_out  = off;
+	*phys_out = off;
+	*dev_out  = off;
+	*kvaddr_out = NULL;
+	return 0;
+}
+void npu_pool_free_region(struct npu_dev *nd, u64 off) { (void)nd; (void)off; }
+
+static void reset_sim_bar0(void)
+{
+	memset(g_bar0_words, 0, sizeof(g_bar0_words));
+	g_bar0_words[NPU_PCI_CTRL_SCRATCH / 4u] = NPU_PCI_BOOT_MAGIC_READY;
+	g_bar0_words[(NPU_PCI_CORE0_BASE + LITENPU_REG_CAPS0) / 4u] =
+		(LITENPU_ABI_VERSION << LITENPU_CAPS0_ABI_VERSION_SHIFT) |
+		(8u << LITENPU_CAPS0_SIMD_K_SHIFT) |
+		(8u << LITENPU_CAPS0_LANES_N_SHIFT) |
+		(16u << LITENPU_CAPS0_DMA_BYTES_SHIFT);
+	g_bar0_words[(NPU_PCI_CORE0_BASE + LITENPU_REG_CAPS1) / 4u] =
+		(16u << LITENPU_CAPS1_TILE_M_SHIFT) |
+		(16u << LITENPU_CAPS1_TILE_N_SHIFT) |
+		(16u << LITENPU_CAPS1_TILE_K_SHIFT);
+	g_bar0_words[(NPU_PCI_CORE0_BASE + LITENPU_REG_TOPOLOGY_INFO) / 4u] =
+		LITENPU_TOPOLOGY_MEM_LOCAL_BIT | (48u << LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT);
+	g_bar0_words[(NPU_PCI_CORE0_BASE + LITENPU_REG_VRAM_BYTES_LO) / 4u] = SIM_VRAM_BYTES;
+	g_bar0_words[(NPU_PCI_CORE0_BASE + LITENPU_REG_CMDQ_STATUS) / 4u]   = LITENPU_CMDQ_STATUS_IDLE;
+
+	g_pool_next_off = 0ULL;
+	g_mask_calls = 0;
+	g_fail_mask64 = 0;
+	g_iommu_detached = 0;
+	g_unmap_calls = 0;
+	g_unmap_after_detach = 0;
+	g_vmap_calls = 0;
+	g_pci_clear_master_calls = 0;
+	g_pci_present = 1;
+	g_force_coherent_dma_hi = 0ULL;
+	g_force_sg_dma_hi = 0ULL;
+	g_simulate_iommu_coalesce = 0;
+	g_fail_h2c_tmo = 0;
+	g_fail_c2h_tmo = 0;
+	g_idle_delay_polls = 0;
+	g_nsync_log = 0;
+	g_rd_tbl_n = 0;
+	g_wr_tbl_n = 0;
+	g_probe_nd = NULL;
+	memset(g_dma_maps, 0, sizeof(g_dma_maps));
+}
+
+int main(void)
+{
+	struct pci_dev pdev;
+	const struct pci_device_id id = { PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_GEN2_X4) };
+	struct npu_dev *nd;
+	struct npu_pci_priv *priv;
+	int rc;
+
+	memset(&pdev, 0, sizeof(pdev));
+
+	/* 1. Invalid dma_addr_bits rejected (-EINVAL) */
+	reset_sim_bar0();
+	dma_addr_bits = 48u;
+	CHECK("dma_addr_bits_48_rejected", npu_pci_probe(&pdev, &id) == -EINVAL);
+
+	/* 2. dma_addr_bits=32 coherent >4GiB rejected cleanly (-EOVERFLOW) */
+	reset_sim_bar0();
+	dma_addr_bits = 32u;
+	g_force_coherent_dma_hi = 0x100000000ULL;
+	rc = npu_pci_probe(&pdev, &id);
+	CHECK("dma_addr_bits_32_mask_only", g_mask_calls == 1 && g_last_mask_set[0] == DMA_BIT_MASK(32));
+	CHECK("dma_addr_bits_32_coherent_overflow", rc == -EOVERFLOW);
+
+	/* 3. dma_addr_bits=32 valid probe + SG >4GiB rejected (-EOVERFLOW) */
+	reset_sim_bar0();
+	dma_addr_bits = 32u;
+	rc = npu_pci_probe(&pdev, &id);
+	nd = g_probe_nd;
+	CHECK("dma_addr_bits_32_probe_ok", rc == 0 && nd != NULL);
+	{
+		struct npu_bo bo;
+		memset(&bo, 0, sizeof(bo));
+		bo.nd = nd; bo.size = 4096; bo.alloc_size = 4096; bo.flags = NPU_BO_FLAG_HOST_RW;
+		g_force_sg_dma_hi = 0x100000000ULL;
+		CHECK("bo_alloc_32_ok", npu_pci_bo_alloc(nd, &bo) == 0);
+		g_force_sg_dma_hi = 0ULL;
+		rc = npu_pci_run_dma(nd, &bo, 0, 4096, true);
+		CHECK("sg_above_4g_rejected_eoverflow", rc == -EOVERFLOW);
+		npu_pci_bo_free(nd, &bo);
+	}
+	npu_pci_remove(&pdev);
+
+	/* 4. Normal 64-bit probe + VRAM scrub + RING_HINT-only vmap + subrange sync + interior RMW */
+	reset_sim_bar0();
+	dma_addr_bits = 64u;
+	g_fail_mask64 = 1; /* also exercises 64->32 fallback */
+	memset(g_vram, 0xA5, sizeof(g_vram));
+	rc = npu_pci_probe(&pdev, &id);
+	nd = g_probe_nd;
+	priv = nd ? (struct npu_pci_priv *)nd->bus_priv : NULL;
+	CHECK("probe_64_fallback_32_ok", rc == 0 && nd != NULL && g_mask_calls == 2);
+
+	/* 4a. DEVICE_ONLY BO VRAM scrubbing */
+	{
+		struct npu_bo dev_bo;
+		int nonzero = 0;
+		memset(&dev_bo, 0, sizeof(dev_bo));
+		dev_bo.nd = nd; dev_bo.size = 4096; dev_bo.alloc_size = 4096;
+		dev_bo.flags = NPU_BO_FLAG_DEVICE_ONLY;
+		CHECK("dev_only_bo_alloc_ok", npu_pci_bo_alloc(nd, &dev_bo) == 0 && dev_bo.kvaddr == NULL);
+		for (u32 i = 0; i < 4096; ++i) if (g_vram[dev_bo.dev_addr + i] != 0u) nonzero++;
+		CHECK("dev_only_vram_scrubbed", nonzero == 0);
+		npu_pci_bo_free(nd, &dev_bo);
+	}
+
+	/* 4b. User BO: no vmap, scrubbed VRAM, post-map for_cpu, subrange SG sync, C2H for_device & err sync */
+	{
+		struct npu_bo ubo;
+		struct npu_pci_bo_ext *ext;
+		struct vm_area_struct vma;
+		int nonzero = 0;
+		memset(&ubo, 0, sizeof(ubo));
+		memset(&vma, 0, sizeof(vma));
+		ubo.nd = nd; ubo.size = 3u * PAGE_SIZE; ubo.alloc_size = 3u * PAGE_SIZE;
+		ubo.flags = NPU_BO_FLAG_HOST_RW;
+		g_nsync_log = 0;
+		CHECK("user_bo_alloc_ok", npu_pci_bo_alloc(nd, &ubo) == 0 && ubo.kvaddr == NULL && g_vmap_calls == 0);
+		CHECK("user_bo_mmap_ok", npu_pci_bo_mmap(nd, &ubo, &vma) == 0);
+		for (u32 i = 0; i < 3u * PAGE_SIZE; ++i) if (g_vram[ubo.dev_addr + i] != 0u) nonzero++;
+		CHECK("user_bo_vram_scrubbed", nonzero == 0);
+		CHECK("bo_alloc_sync_for_cpu", g_nsync_log == 1 && !g_sync_log[0].is_dev && g_sync_log[0].dir == DMA_BIDIRECTIONAL);
+
+		ext = (struct npu_pci_bo_ext *)xa_load(&priv->bo_xa, npu_pci_bo_key(&ubo));
+		CHECK("ext_present_in_xa", ext != NULL);
+		if (!ext) return 1;
+
+		/* Subrange [4096, 8192) -> only sg[1] synced (nents=1), not entire table */
+		g_nsync_log = 0;
+		CHECK("subrange_c2h_ok", npu_pci_run_dma(nd, &ubo, 4096, 4096, false) == 0);
+		CHECK("subrange_c2h_syncs_only_sg1_bidir_then_from",
+		      g_nsync_log == 2 &&
+		      g_sync_log[0].is_dev && g_sync_log[0].sg == &ext->sgt.sgl[1] &&
+		      g_sync_log[0].nents == 1 && g_sync_log[0].dir == DMA_BIDIRECTIONAL &&
+		      !g_sync_log[1].is_dev && g_sync_log[1].sg == &ext->sgt.sgl[1] &&
+		      g_sync_log[1].nents == 1 && g_sync_log[1].dir == DMA_FROM_DEVICE);
+
+		/* Failed C2H still returns ownership via for_cpu + drains idle */
+		g_nsync_log = 0;
+		g_fail_c2h_tmo = 1;
+		g_idle_delay_polls = 3;
+		CHECK("c2h_timeout_returns_etimedout", npu_pci_run_dma(nd, &ubo, 4096, 4096, false) == -ETIMEDOUT);
+		CHECK("c2h_timeout_drained_and_synced_for_cpu",
+		      g_idle_delay_polls == 0 && g_nsync_log == 2 &&
+		      !g_sync_log[1].is_dev && g_sync_log[1].dir == DMA_FROM_DEVICE);
+		g_fail_c2h_tmo = 0;
+
+		/* Failed H2C drains reader idle + returns ownership via for_cpu */
+		g_nsync_log = 0;
+		g_fail_h2c_tmo = 1;
+		g_idle_delay_polls = 3;
+		CHECK("h2c_timeout_returns_etimedout", npu_pci_run_dma(nd, &ubo, 0, 4096, true) == -ETIMEDOUT);
+		CHECK("h2c_timeout_drained_and_synced_for_cpu",
+		      g_idle_delay_polls == 0 && g_nsync_log == 2 &&
+		      !g_sync_log[1].is_dev && g_sync_log[1].dir == DMA_TO_DEVICE);
+		g_fail_h2c_tmo = 0;
+
+		/* Interior unaligned RMW preservation: [5, 35) out of 4096B */
+		for (u32 i = 0; i < 64u; ++i) {
+			g_vram[ubo.dev_addr + i] = (u8)(0x80u + i);
+			ext->pages[0]->data[i]   = (u8)(0x10u + i);
+		}
+		CHECK("interior_unaligned_h2c_ok", npu_pci_run_dma(nd, &ubo, 5, 30, true) == 0);
+		{
+			int bad = 0;
+			for (u32 i = 0; i < 64u; ++i) {
+				u8 exp = (i >= 5u && i < 35u) ? (u8)(0x10u + i) : (u8)(0x80u + i);
+				if (g_vram[ubo.dev_addr + i] != exp) bad++;
+			}
+			CHECK("interior_unaligned_h2c_preserves_neighbors", bad == 0);
+		}
+		/* Poison host [5, 35) then C2H [5, 35) and check host [0..5) and [35..64) untouched */
+		for (u32 i = 5u; i < 35u; ++i) ext->pages[0]->data[i] = 0x5Au;
+		for (u32 i = 5u; i < 35u; ++i) g_vram[ubo.dev_addr + i] = (u8)(0xC0u + i);
+		CHECK("interior_unaligned_c2h_ok", npu_pci_run_dma(nd, &ubo, 5, 30, false) == 0);
+		{
+			int bad = 0;
+			for (u32 i = 0; i < 64u; ++i) {
+				u8 exp = (i >= 5u && i < 35u) ? (u8)(0xC0u + i) : (u8)(0x10u + i);
+				if (ext->pages[0]->data[i] != exp) bad++;
+			}
+			CHECK("interior_unaligned_c2h_preserves_neighbors", bad == 0);
+		}
+
+		npu_pci_bo_free(nd, &ubo);
+	}
+
+	/* 4c. Tail rounding (bo->size=10, alloc_size=4096) uses fast SG path + single-beat edge */
+	{
+		struct npu_bo tbo;
+		struct npu_pci_bo_ext *ext;
+		memset(&tbo, 0, sizeof(tbo));
+		tbo.nd = nd; tbo.size = 10; tbo.alloc_size = PAGE_SIZE; tbo.flags = NPU_BO_FLAG_HOST_RW;
+		CHECK("tail_bo_alloc_ok", npu_pci_bo_alloc(nd, &tbo) == 0);
+		ext = (struct npu_pci_bo_ext *)xa_load(&priv->bo_xa, npu_pci_bo_key(&tbo));
+		if (!ext) return 1;
+		for (u32 i = 0; i < 10u; ++i) ext->pages[0]->data[i] = (u8)(0x30u + i);
+		g_nsync_log = 0;
+		CHECK("tail_rounding_fast_sg_h2c_ok", npu_pci_run_dma(nd, &tbo, 0, 10, true) == 0);
+		CHECK("tail_rounding_used_sg_not_bounce", g_nsync_log == 2);
+		for (u32 i = 0; i < 10u; ++i) CHECK("tail_rounding_vram_exact", g_vram[tbo.dev_addr + i] == (u8)(0x30u + i));
+		npu_pci_bo_free(nd, &tbo);
+	}
+
+	/* 4c2. Single-beat interior edge at end of small BO (size=20, off=18, len=2) preserves [16..18) */
+	{
+		struct npu_bo sbo;
+		struct npu_pci_bo_ext *ext;
+		memset(&sbo, 0, sizeof(sbo));
+		sbo.nd = nd; sbo.size = 20; sbo.alloc_size = PAGE_SIZE; sbo.flags = NPU_BO_FLAG_HOST_RW;
+		CHECK("single_beat_bo_alloc_ok", npu_pci_bo_alloc(nd, &sbo) == 0);
+		ext = (struct npu_pci_bo_ext *)xa_load(&priv->bo_xa, npu_pci_bo_key(&sbo));
+		if (!ext) return 1;
+		g_vram[sbo.dev_addr + 16u] = 0xAAu;
+		g_vram[sbo.dev_addr + 17u] = 0xBBu;
+		ext->pages[0]->data[16] = 0x11u;
+		ext->pages[0]->data[17] = 0x22u;
+		ext->pages[0]->data[18] = 0x77u;
+		ext->pages[0]->data[19] = 0x88u;
+		CHECK("single_beat_edge_h2c_ok", npu_pci_run_dma(nd, &sbo, 18, 2, true) == 0);
+		CHECK("single_beat_edge_h2c_preserves_16_17",
+		      g_vram[sbo.dev_addr + 16u] == 0xAAu && g_vram[sbo.dev_addr + 17u] == 0xBBu &&
+		      g_vram[sbo.dev_addr + 18u] == 0x77u && g_vram[sbo.dev_addr + 19u] == 0x88u);
+		ext->pages[0]->data[18] = 0x00u;
+		ext->pages[0]->data[19] = 0x00u;
+		CHECK("single_beat_edge_c2h_ok", npu_pci_run_dma(nd, &sbo, 18, 2, false) == 0);
+		CHECK("single_beat_edge_c2h_preserves_16_17",
+		      ext->pages[0]->data[16] == 0x11u && ext->pages[0]->data[17] == 0x22u &&
+		      ext->pages[0]->data[18] == 0x77u && ext->pages[0]->data[19] == 0x88u);
+		npu_pci_bo_free(nd, &sbo);
+	}
+
+	/* 4d. IOMMU coalesced SG table (nents=1 < orig_nents=3) falls back to orig_nents sync */
+	{
+		struct npu_bo ibo;
+		struct npu_pci_bo_ext *ext;
+		memset(&ibo, 0, sizeof(ibo));
+		ibo.nd = nd; ibo.size = 3u * PAGE_SIZE; ibo.alloc_size = 3u * PAGE_SIZE;
+		ibo.flags = NPU_BO_FLAG_HOST_RW;
+		g_simulate_iommu_coalesce = 1;
+		CHECK("iommu_coalesced_bo_alloc_ok", npu_pci_bo_alloc(nd, &ibo) == 0);
+		g_simulate_iommu_coalesce = 0;
+		ext = (struct npu_pci_bo_ext *)xa_load(&priv->bo_xa, npu_pci_bo_key(&ibo));
+		if (!ext) return 1;
+		g_nsync_log = 0;
+		CHECK("iommu_coalesced_subrange_ok", npu_pci_run_dma(nd, &ibo, 4096, 4096, false) == 0);
+		CHECK("iommu_coalesced_syncs_orig_nents",
+		      g_nsync_log == 2 && g_sync_log[0].sg == ext->sgt.sgl && g_sync_log[0].nents == 3);
+		npu_pci_bo_free(nd, &ibo);
+	}
+
+	/* 4e. RING_HINT BO gets vmap() */
+	{
+		struct npu_bo rbo;
+		memset(&rbo, 0, sizeof(rbo));
+		rbo.nd = nd; rbo.size = 4096; rbo.alloc_size = 4096;
+		rbo.flags = NPU_BO_FLAG_HOST_RW | NPU_BO_FLAG_RING_HINT;
+		g_vmap_calls = 0;
+		CHECK("ring_hint_bo_alloc_vmaps", npu_pci_bo_alloc(nd, &rbo) == 0 && g_vmap_calls == 1 && rbo.kvaddr != NULL);
+		npu_pci_bo_free(nd, &rbo);
+	}
+
+	/* 4f. Live user BO unmapped in npu_pci_remove() BEFORE IOMMU detach; late bo_free safe */
+	{
+		struct npu_bo live_bo;
+		memset(&live_bo, 0, sizeof(live_bo));
+		live_bo.nd = nd; live_bo.size = 4096; live_bo.alloc_size = 4096;
+		live_bo.flags = NPU_BO_FLAG_HOST_RW;
+		CHECK("live_bo_alloc_ok", npu_pci_bo_alloc(nd, &live_bo) == 0);
+		g_unmap_calls = 0;
+		g_unmap_after_detach = 0;
+		kref_get(&nd->refcount); /* simulate open npu_file holding nd */
+		npu_pci_remove(&pdev);
+		CHECK("remove_unmapped_before_iommu_detach", g_unmap_calls == 1 && g_unmap_after_detach == 0 && g_iommu_detached == 1);
+		npu_pci_bo_free(nd, &live_bo);
+		CHECK("late_bo_free_no_unmap_after_detach", g_unmap_after_detach == 0);
+		npu_dev_put(nd);
+	}
+
+	/* 5. shutdown() resets HW, disables MSI, clears bus master */
+	reset_sim_bar0();
+	dma_addr_bits = 64u;
+	CHECK("probe_for_shutdown_ok", npu_pci_probe(&pdev, &id) == 0);
+	nd = g_probe_nd;
+	npu_pci_driver.shutdown(&pdev);
+	CHECK("shutdown_clears_msi_and_master",
+	      g_bar0_words[NPU_PCI_MSI_ENABLE / 4u] == 0u &&
+	      g_pci_clear_master_calls == 1 &&
+	      READ_ONCE(nd->unregistered) == true);
+	npu_pci_remove(&pdev);
+
+	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
+	return g_fail ? 1 : 0;
+}
+'''
+
 def _cc_argv() -> list[str]:
     """`$CC` (may carry flags) else `gcc` from PATH; empty list when unavailable."""
     cc = os.environ.get("CC", "").strip()
@@ -1293,7 +2128,7 @@ class KernelHostTestBase(unittest.TestCase):
 
         cls.kflags = [
             "-D__KERNEL__", "-DLITENPU_FREESTANDING=1", "-DLITENPU_DEFAULT_MAX_DEVICES=1",
-            f"-I{cls.shim}", f"-I{KDIR / 'include'}", f"-I{KDIR / 'core'}",
+            f"-I{cls.shim}", f"-I{KDIR}", f"-I{KDIR / 'include'}", f"-I{KDIR / 'core'}",
             f"-I{REPO_ROOT / 'driver' / 'include' / 'internal'}",
             f"-I{REPO_ROOT / 'driver' / 'common'}",
         ]
@@ -1421,10 +2256,39 @@ class TestKernelKmemAndDevLifecycle(KernelHostTestBase):
             self.assertIn(f"PASS {name}", out_rel)
 
 
+class TestPciBusDriver(KernelHostTestBase):
+    def test_pci_dma_scrub_subrange_rmw_and_unplug_asan(self) -> None:
+        out = self._build_run("pci_harness", PCI_HARNESS_C)
+        for name in (
+            "dma_addr_bits_48_rejected",
+            "dma_addr_bits_32_mask_only",
+            "dma_addr_bits_32_coherent_overflow",
+            "sg_above_4g_rejected_eoverflow",
+            "dev_only_vram_scrubbed",
+            "user_bo_vram_scrubbed",
+            "bo_alloc_sync_for_cpu",
+            "subrange_c2h_syncs_only_sg1_bidir_then_from",
+            "c2h_timeout_drained_and_synced_for_cpu",
+            "h2c_timeout_drained_and_synced_for_cpu",
+            "interior_unaligned_h2c_preserves_neighbors",
+            "interior_unaligned_c2h_preserves_neighbors",
+            "tail_rounding_used_sg_not_bounce",
+            "single_beat_edge_h2c_preserves_16_17",
+            "single_beat_edge_c2h_preserves_16_17",
+            "iommu_coalesced_syncs_orig_nents",
+            "ring_hint_bo_alloc_vmaps",
+            "remove_unmapped_before_iommu_detach",
+            "late_bo_free_no_unmap_after_detach",
+            "shutdown_clears_msi_and_master",
+        ):
+            self.assertIn(f"PASS {name}", out)
+
+
 class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):
     SOURCES = [
         "core/npu_main.c", "core/npu_mem.c", "core/npu_graph.c",
         "core/npu_queue.c", "core/npu_ops.c", "bus/npu_platform.c",
+        "bus/npu_pci.c",
     ]
 
     def _syntax(self, src: str, extra: list[str]) -> None:
@@ -1480,7 +2344,7 @@ class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):
             "#define EPERM 1\n#define ENOENT 2\n#define EIO 5\n#define ENXIO 6\n"
             "#define EBADF 9\n#define ENOMEM 12\n#define EACCES 13\n#define EFAULT 14\n"
             "#define EBUSY 16\n#define ENODEV 19\n#define EINVAL 22\n#define ENOTTY 25\n"
-            "#define ENOSPC 28\n#define EPROTO 71\n#define EOPNOTSUPP 95\n#define ETIMEDOUT 110\n"
+            "#define ENOSPC 28\n#define EPROTO 71\n#define EOVERFLOW 75\n#define EOPNOTSUPP 95\n#define ETIMEDOUT 110\n"
         )
         (rv_shim / "sys" / "types.h").write_text("typedef long ssize_t;\ntypedef long long loff_t;\ntypedef unsigned int dev_t;\n")
         (rv_shim / "stdio.h").write_text("int snprintf(char *, __SIZE_TYPE__, const char *, ...);\n")

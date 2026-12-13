@@ -9,6 +9,7 @@
  * Built strictly against the public `litenpu.h` API and `liblitenpu.so`.
  */
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,10 +20,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "litenpu.h"
+
+#ifndef DIAG_SYS_CLASS_NPU_DIR
+#define DIAG_SYS_CLASS_NPU_DIR "/sys/class/npu"
+#endif
+#ifndef DIAG_DEBUGFS_ROOT
+#define DIAG_DEBUGFS_ROOT      "/sys/kernel/debug/litenpu"
+#endif
 
 /* CLI & Formatting Helpers --------------------------------------------------------------------- */
 
@@ -158,9 +167,269 @@ static bool diag_read_sysfs_f64(const char *path, double *out)
     return true;
 }
 
-static void diag_probe_npu_sysfs(void)
+static bool diag_is_npu_class_entry(const char *name)
 {
-    static const char *const k_sysfs_root = "/sys/class/npu/npu";
+    size_t i;
+
+    if (name == NULL) {
+        return false;
+    }
+    if (strcmp(name, "npu") == 0) {
+        return true;
+    }
+    if (strncmp(name, "npu", 3u) != 0 || name[3] == '\0') {
+        return false;
+    }
+    for (i = 3u; name[i] != '\0'; ++i) {
+        if (!isdigit((unsigned char)name[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool diag_normalize_bdf(const char *s, size_t len, char *out, size_t cap)
+{
+    size_t i;
+
+    if (s == NULL || out == NULL || cap < 13u) {
+        return false;
+    }
+    if (len == 7u &&
+        isxdigit((unsigned char)s[0]) && isxdigit((unsigned char)s[1]) &&
+        s[2] == ':' &&
+        isxdigit((unsigned char)s[3]) && isxdigit((unsigned char)s[4]) &&
+        s[5] == '.' && s[6] >= '0' && s[6] <= '7') {
+        snprintf(out, cap, "0000:%c%c:%c%c.%c",
+                 (char)tolower((unsigned char)s[0]), (char)tolower((unsigned char)s[1]),
+                 (char)tolower((unsigned char)s[3]), (char)tolower((unsigned char)s[4]),
+                 s[6]);
+        return true;
+    }
+    if (len == 12u &&
+        isxdigit((unsigned char)s[0]) && isxdigit((unsigned char)s[1]) &&
+        isxdigit((unsigned char)s[2]) && isxdigit((unsigned char)s[3]) &&
+        s[4] == ':' &&
+        isxdigit((unsigned char)s[5]) && isxdigit((unsigned char)s[6]) &&
+        s[7] == ':' &&
+        isxdigit((unsigned char)s[8]) && isxdigit((unsigned char)s[9]) &&
+        s[10] == '.' && s[11] >= '0' && s[11] <= '7') {
+        for (i = 0u; i < 12u; ++i) {
+            out[i] = (char)tolower((unsigned char)s[i]);
+        }
+        out[12] = '\0';
+        return true;
+    }
+    return false;
+}
+
+static bool diag_sysfs_node_exists(const char *node_name)
+{
+    char path[320];
+    struct stat st;
+    int sn;
+
+    if (node_name == NULL || node_name[0] == '\0') {
+        return false;
+    }
+    sn = snprintf(path, sizeof(path), "%s/%s", DIAG_SYS_CLASS_NPU_DIR, node_name);
+    if (sn < 0 || (size_t)sn >= sizeof(path)) {
+        return false;
+    }
+    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
+static bool diag_resolve_bdf_to_node_name(const char *norm_bdf, char *node_out, size_t cap)
+{
+    DIR *d = opendir(DIAG_SYS_CLASS_NPU_DIR);
+    struct dirent *ent;
+    size_t bdf_len;
+    char matched[256];
+    bool found = false;
+
+    if (d == NULL || norm_bdf == NULL || node_out == NULL || cap == 0u) {
+        if (d != NULL) {
+            closedir(d);
+        }
+        return false;
+    }
+    bdf_len = strlen(norm_bdf);
+    matched[0] = '\0';
+
+    while ((ent = readdir(d)) != NULL) {
+        char link_path[512];
+        char *resolved;
+        size_t rlen;
+        size_t nlen;
+        int sn;
+
+        if (!diag_is_npu_class_entry(ent->d_name)) {
+            continue;
+        }
+        nlen = strlen(ent->d_name);
+        if (nlen >= sizeof(matched)) {
+            continue;
+        }
+        sn = snprintf(link_path, sizeof(link_path), "%s/%s/device",
+                      DIAG_SYS_CLASS_NPU_DIR, ent->d_name);
+        if (sn < 0 || (size_t)sn >= sizeof(link_path)) {
+            continue;
+        }
+        resolved = realpath(link_path, NULL);
+        if (resolved == NULL) {
+            continue;
+        }
+        rlen = strlen(resolved);
+        if (rlen > bdf_len &&
+            resolved[rlen - bdf_len - 1u] == '/' &&
+            strcmp(resolved + rlen - bdf_len, norm_bdf) == 0) {
+            if (!found || strcmp(ent->d_name, matched) < 0) {
+                memcpy(matched, ent->d_name, nlen + 1u);
+                found = true;
+            }
+        }
+        free(resolved);
+    }
+    closedir(d);
+
+    if (!found) {
+        return false;
+    }
+    return snprintf(node_out, cap, "%s", matched) < (int)cap;
+}
+
+static bool diag_resolve_npu_node_name(const char *uri, char *node_out, size_t cap)
+{
+    const char *p = NULL;
+    const char *q = NULL;
+    const char *query = NULL;
+    size_t len = 0u;
+    const char *bdf_q = NULL;
+    size_t bdf_qlen = 0u;
+    unsigned long idx = 0ul;
+
+    if (uri == NULL || node_out == NULL || cap == 0u) {
+        return false;
+    }
+    if (strncmp(uri, "npu://", 6u) == 0) {
+        p = uri + 6u;
+    } else if (strncmp(uri, "npu_dev://", 10u) == 0) {
+        p = uri + 10u;
+    } else {
+        return false;
+    }
+
+    q = strchr(p, '?');
+    len = (q != NULL) ? (size_t)(q - p) : strlen(p);
+    query = (q != NULL) ? (q + 1) : NULL;
+
+    /* Check `?bdf=...` query parameter if present. */
+    if (query != NULL) {
+        const char *cur = query;
+        while (*cur != '\0') {
+            const char *amp = strchr(cur, '&');
+            size_t plen = (amp != NULL) ? (size_t)(amp - cur) : strlen(cur);
+            const char *eq = (const char *)memchr(cur, '=', plen);
+            if (eq != NULL && (size_t)(eq - cur) == 3u && strncmp(cur, "bdf", 3u) == 0) {
+                bdf_q    = eq + 1;
+                bdf_qlen = plen - 4u;
+                break;
+            }
+            if (amp == NULL) {
+                break;
+            }
+            cur = amp + 1;
+        }
+    }
+
+    if (bdf_q != NULL && bdf_qlen > 0u) {
+        char norm_bdf[32];
+        return diag_normalize_bdf(bdf_q, bdf_qlen, norm_bdf, sizeof(norm_bdf)) &&
+               diag_resolve_bdf_to_node_name(norm_bdf, node_out, cap);
+    }
+
+    if (len == 0u) {
+        uint32_t i;
+        if (diag_sysfs_node_exists("npu")) {
+            return snprintf(node_out, cap, "npu") < (int)cap;
+        }
+        for (i = 0u; i < 16u; ++i) {
+            char cand[16];
+            snprintf(cand, sizeof(cand), "npu%u", i);
+            if (diag_sysfs_node_exists(cand)) {
+                return snprintf(node_out, cap, "%s", cand) < (int)cap;
+            }
+        }
+        return false;
+    }
+
+    if (len >= 4u && strncasecmp(p, "bdf=", 4u) == 0) {
+        char norm_bdf[32];
+        return diag_normalize_bdf(p + 4u, len - 4u, norm_bdf, sizeof(norm_bdf)) &&
+               diag_resolve_bdf_to_node_name(norm_bdf, node_out, cap);
+    }
+
+    if (memchr(p, ':', len) != NULL && memchr(p, '.', len) != NULL) {
+        char norm_bdf[32];
+        return diag_normalize_bdf(p, len, norm_bdf, sizeof(norm_bdf)) &&
+               diag_resolve_bdf_to_node_name(norm_bdf, node_out, cap);
+    }
+
+    if (p[0] == '/') {
+        const char *slash = NULL;
+        size_t i;
+        for (i = 0u; i < len; ++i) {
+            if (p[i] == '/') {
+                slash = p + i;
+            }
+        }
+        if (slash != NULL) {
+            len -= (size_t)((slash + 1) - p);
+            p    = slash + 1;
+        }
+    }
+
+    if (len == 3u && strncmp(p, "npu", 3u) == 0) {
+        const char *chosen = diag_sysfs_node_exists("npu") ? "npu"
+                           : (diag_sysfs_node_exists("npu0") ? "npu0" : "npu");
+        return snprintf(node_out, cap, "%s", chosen) < (int)cap;
+    }
+
+    if (len > 3u && strncmp(p, "npu", 3u) == 0) {
+        p   += 3u;
+        len -= 3u;
+    }
+
+    {
+        char num_buf[32];
+        char *endp = NULL;
+        size_t i;
+        if (len == 0u || len >= sizeof(num_buf)) {
+            return false;
+        }
+        for (i = 0u; i < len; ++i) {
+            if (!isdigit((unsigned char)p[i])) {
+                return false;
+            }
+        }
+        memcpy(num_buf, p, len);
+        num_buf[len] = '\0';
+        errno = 0;
+        idx = strtoul(num_buf, &endp, 10);
+        if (errno != 0 || endp == num_buf || *endp != '\0' || idx >= 16ul) {
+            return false;
+        }
+        if (idx == 0ul) {
+            const char *chosen = diag_sysfs_node_exists("npu") ? "npu"
+                               : (diag_sysfs_node_exists("npu0") ? "npu0" : "npu");
+            return snprintf(node_out, cap, "%s", chosen) < (int)cap;
+        }
+        return snprintf(node_out, cap, "npu%lu", idx) < (int)cap;
+    }
+}
+
+static void diag_probe_npu_sysfs(const char *node_name)
+{
     static const char *const k_attrs[] = {
         "num_cores",
         "feature_mask",
@@ -172,19 +441,28 @@ static void diag_probe_npu_sysfs(void)
         "completed_jobs",
         "watchdog_resets"
     };
-    DIR *d = opendir(k_sysfs_root);
+    char sysfs_root[320];
+    DIR *d;
     size_t i;
 
+    if (node_name == NULL || node_name[0] == '\0') {
+        return;
+    }
+    if (snprintf(sysfs_root, sizeof(sysfs_root), "%s/%s",
+                 DIAG_SYS_CLASS_NPU_DIR, node_name) >= (int)sizeof(sysfs_root)) {
+        return;
+    }
+    d = opendir(sysfs_root);
     if (d == NULL) {
         return;
     }
     closedir(d);
 
-    printf("[SYSFS] %s:", k_sysfs_root);
+    printf("[SYSFS] %s:", sysfs_root);
     for (i = 0u; i < sizeof(k_attrs) / sizeof(k_attrs[0]); ++i) {
-        char path[256];
+        char path[384];
         char val[128];
-        if (snprintf(path, sizeof(path), "%s/%s", k_sysfs_root, k_attrs[i]) < (int)sizeof(path) &&
+        if (snprintf(path, sizeof(path), "%s/%s", sysfs_root, k_attrs[i]) < (int)sizeof(path) &&
             diag_read_sysfs_line(path, val, sizeof(val))) {
             printf(" %s=%s", k_attrs[i], val);
         }
@@ -212,28 +490,39 @@ static void diag_print_debugfs_file(const char *tag, const char *path)
     fclose(fp);
 }
 
-static void diag_probe_debugfs(uint32_t num_cores)
+static void diag_probe_debugfs(const char *node_name, uint32_t num_cores)
 {
-    static const char *const k_dbg_root = "/sys/kernel/debug/litenpu";
-    DIR *d = opendir(k_dbg_root);
+    DIR *d;
     uint32_t c;
     uint32_t limit;
+    char info_tag[80];
+    char info_path[320];
 
+    if (node_name == NULL || node_name[0] == '\0') {
+        return;
+    }
+    d = opendir(DIAG_DEBUGFS_ROOT);
     if (d == NULL) {
         return;
     }
     closedir(d);
 
-    diag_print_debugfs_file("npu/info", "/sys/kernel/debug/litenpu/npu/info");
+    snprintf(info_tag, sizeof(info_tag), "%s/info", node_name);
+    if (snprintf(info_path, sizeof(info_path), "%s/%s/info",
+                 DIAG_DEBUGFS_ROOT, node_name) < (int)sizeof(info_path)) {
+        diag_print_debugfs_file(info_tag, info_path);
+    }
     limit = (num_cores > 0u && num_cores <= LITENPU_MAX_CORES) ? num_cores : LITENPU_MAX_CORES;
     for (c = 0u; c < limit; ++c) {
         char tag[32];
-        char path[256];
+        char path[320];
         (void)snprintf(tag, sizeof(tag), "core%u", c);
-        if (snprintf(path, sizeof(path), "%s/core%u", k_dbg_root, c) < (int)sizeof(path)) {
+        if ((strcmp(node_name, "npu") == 0 || strcmp(node_name, "npu0") == 0) &&
+            snprintf(path, sizeof(path), "%s/core%u", DIAG_DEBUGFS_ROOT, c) < (int)sizeof(path)) {
             diag_print_debugfs_file(tag, path);
         }
-        if (snprintf(path, sizeof(path), "%s/npu/core%u", k_dbg_root, c) < (int)sizeof(path)) {
+        if (snprintf(path, sizeof(path), "%s/%s/core%u",
+                     DIAG_DEBUGFS_ROOT, node_name, c) < (int)sizeof(path)) {
             diag_print_debugfs_file(tag, path);
         }
     }
@@ -805,9 +1094,14 @@ int main(int argc, char **argv)
         printf("]\n");
     }
 
-    diag_probe_npu_sysfs();
+    {
+        char node_name[64];
+        if (diag_resolve_npu_node_name(opened_uri, node_name, sizeof(node_name))) {
+            diag_probe_npu_sysfs(node_name);
+            diag_probe_debugfs(node_name, info.num_cores);
+        }
+    }
     diag_probe_xadc();
-    diag_probe_debugfs(info.num_cores);
 
     rc = diag_run_memtest(dev, &info, memtest_kb);
     litenpu_close(dev);

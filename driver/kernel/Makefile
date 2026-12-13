@@ -21,6 +21,13 @@ else
   OUT_DIR ?= $(LITENPU_BUILD_DIR)/kernel_npu
 endif
 
+# Resolve relative OUT_DIR against REPO_ROOT so Kbuild `M=$(STAGE_DIR)` always gets an absolute path.
+ifeq ($(filter /%,$(OUT_DIR)),)
+  override OUT_DIR := $(abspath $(REPO_ROOT)/$(OUT_DIR))
+else
+  override OUT_DIR := $(abspath $(OUT_DIR))
+endif
+
 STAGE_DIR := $(OUT_DIR)/_stage
 KDIR      ?= /lib/modules/$(shell uname -r)/build
 

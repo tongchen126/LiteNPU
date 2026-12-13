@@ -16,11 +16,13 @@
 
 #include "litenpu.h"
 
-#if !defined(ORT_API_VERSION) && defined(__has_include)
-#  if __has_include(<onnxruntime_c_api.h>)
-#    include <onnxruntime_c_api.h>
-#  elif __has_include(<onnxruntime/onnxruntime_c_api.h>)
-#    include <onnxruntime/onnxruntime_c_api.h>
+#if !defined(LITENPU_ORT_FORCE_FALLBACK_ABI)
+#  if !defined(ORT_API_VERSION) && defined(__has_include)
+#    if __has_include(<onnxruntime_c_api.h>)
+#      include <onnxruntime_c_api.h>
+#    elif __has_include(<onnxruntime/onnxruntime_c_api.h>)
+#      include <onnxruntime/onnxruntime_c_api.h>
+#    endif
 #  endif
 #endif
 
@@ -98,38 +100,125 @@ struct OrtApiBase {
     const char   *(ORT_API_CALL *GetVersionString)(void);
 };
 
+/*
+ * Fallback `struct OrtApi` matching ONNX Runtime C API v17+ ABI slot offsets
+ * (0..236) when `<onnxruntime_c_api.h>` is absent at compile time.
+ */
+#define LITENPU_ORT_PAD(n) void (ORT_API_CALL *_ort_reserved_##n)(void)
+
 struct OrtApi {
+    /* Slot 0..2: Status accessors */
     OrtStatus   *(ORT_API_CALL *CreateStatus)(OrtErrorCode code, const char *msg);
     OrtErrorCode (ORT_API_CALL *GetErrorCode)(const OrtStatus *status);
     const char  *(ORT_API_CALL *GetErrorMessage)(const OrtStatus *status);
-    void         (ORT_API_CALL *ReleaseStatus)(OrtStatus *status);
+    /* Slots 3..25 */
+    LITENPU_ORT_PAD(003); LITENPU_ORT_PAD(004); LITENPU_ORT_PAD(005); LITENPU_ORT_PAD(006);
+    LITENPU_ORT_PAD(007); LITENPU_ORT_PAD(008); LITENPU_ORT_PAD(009); LITENPU_ORT_PAD(010);
+    LITENPU_ORT_PAD(011); LITENPU_ORT_PAD(012); LITENPU_ORT_PAD(013); LITENPU_ORT_PAD(014);
+    LITENPU_ORT_PAD(015); LITENPU_ORT_PAD(016); LITENPU_ORT_PAD(017); LITENPU_ORT_PAD(018);
+    LITENPU_ORT_PAD(019); LITENPU_ORT_PAD(020); LITENPU_ORT_PAD(021); LITENPU_ORT_PAD(022);
+    LITENPU_ORT_PAD(023); LITENPU_ORT_PAD(024); LITENPU_ORT_PAD(025);
+    /* Slots 26..28: CustomOpDomain registration */
     OrtStatus   *(ORT_API_CALL *CreateCustomOpDomain)(const char *domain, OrtCustomOpDomain **out);
-    void         (ORT_API_CALL *ReleaseCustomOpDomain)(OrtCustomOpDomain *domain);
     OrtStatus   *(ORT_API_CALL *CustomOpDomain_Add)(OrtCustomOpDomain *domain, const OrtCustomOp *op);
     OrtStatus   *(ORT_API_CALL *AddCustomOpDomain)(OrtSessionOptions *options, OrtCustomOpDomain *domain);
+    /* Slots 29..50 */
+    LITENPU_ORT_PAD(029); LITENPU_ORT_PAD(030); LITENPU_ORT_PAD(031); LITENPU_ORT_PAD(032);
+    LITENPU_ORT_PAD(033); LITENPU_ORT_PAD(034); LITENPU_ORT_PAD(035); LITENPU_ORT_PAD(036);
+    LITENPU_ORT_PAD(037); LITENPU_ORT_PAD(038); LITENPU_ORT_PAD(039); LITENPU_ORT_PAD(040);
+    LITENPU_ORT_PAD(041); LITENPU_ORT_PAD(042); LITENPU_ORT_PAD(043); LITENPU_ORT_PAD(044);
+    LITENPU_ORT_PAD(045); LITENPU_ORT_PAD(046); LITENPU_ORT_PAD(047); LITENPU_ORT_PAD(048);
+    LITENPU_ORT_PAD(049); LITENPU_ORT_PAD(050);
+    /* Slot 51 */
+    OrtStatus   *(ORT_API_CALL *GetTensorMutableData)(OrtValue *value, void **out);
+    /* Slots 52..59 */
+    LITENPU_ORT_PAD(052); LITENPU_ORT_PAD(053); LITENPU_ORT_PAD(054); LITENPU_ORT_PAD(055);
+    LITENPU_ORT_PAD(056); LITENPU_ORT_PAD(057); LITENPU_ORT_PAD(058); LITENPU_ORT_PAD(059);
+    /* Slots 60..65: TensorTypeAndShapeInfo queries */
+    OrtStatus   *(ORT_API_CALL *GetTensorElementType)(
+        const OrtTensorTypeAndShapeInfo *info, ONNXTensorElementDataType *out);
+    OrtStatus   *(ORT_API_CALL *GetDimensionsCount)(const OrtTensorTypeAndShapeInfo *info, size_t *out);
+    OrtStatus   *(ORT_API_CALL *GetDimensions)(
+        const OrtTensorTypeAndShapeInfo *info, int64_t *dim_values, size_t dim_values_length);
+    LITENPU_ORT_PAD(063);
+    OrtStatus   *(ORT_API_CALL *GetTensorShapeElementCount)(
+        const OrtTensorTypeAndShapeInfo *info, size_t *out);
+    OrtStatus   *(ORT_API_CALL *GetTensorTypeAndShape)(const OrtValue *value, OrtTensorTypeAndShapeInfo **out);
+    /* Slots 66..77 */
+    LITENPU_ORT_PAD(066); LITENPU_ORT_PAD(067); LITENPU_ORT_PAD(068); LITENPU_ORT_PAD(069);
+    LITENPU_ORT_PAD(070); LITENPU_ORT_PAD(071); LITENPU_ORT_PAD(072); LITENPU_ORT_PAD(073);
+    LITENPU_ORT_PAD(074); LITENPU_ORT_PAD(075); LITENPU_ORT_PAD(076); LITENPU_ORT_PAD(077);
+    /* Slot 78 */
     OrtStatus   *(ORT_API_CALL *GetAllocatorWithDefaultOptions)(OrtAllocator **out);
-    void         (ORT_API_CALL *ReleaseValue)(OrtValue *value);
+    /* Slots 79..86 */
+    LITENPU_ORT_PAD(079); LITENPU_ORT_PAD(080); LITENPU_ORT_PAD(081); LITENPU_ORT_PAD(082);
+    LITENPU_ORT_PAD(083); LITENPU_ORT_PAD(084); LITENPU_ORT_PAD(085); LITENPU_ORT_PAD(086);
+    /* Slots 87..91: KernelInfo string attr & KernelContext I/O */
     OrtStatus   *(ORT_API_CALL *KernelInfoGetAttribute_string)(
         const OrtKernelInfo *info, const char *name, char *out, size_t *size);
-    OrtStatus   *(ORT_API_CALL *KernelInfoGetAttribute_tensor)(
-        const OrtKernelInfo *info, const char *name, OrtAllocator *allocator, OrtValue **out);
     OrtStatus   *(ORT_API_CALL *KernelContext_GetInputCount)(const OrtKernelContext *context, size_t *out);
     OrtStatus   *(ORT_API_CALL *KernelContext_GetOutputCount)(const OrtKernelContext *context, size_t *out);
     OrtStatus   *(ORT_API_CALL *KernelContext_GetInput)(
         const OrtKernelContext *context, size_t index, const OrtValue **out);
     OrtStatus   *(ORT_API_CALL *KernelContext_GetOutput)(
         OrtKernelContext *context, size_t index, const int64_t *dim_values, size_t dim_count, OrtValue **out);
-    OrtStatus   *(ORT_API_CALL *GetTensorTypeAndShape)(const OrtValue *value, OrtTensorTypeAndShapeInfo **out);
+    /* Slot 92 */
+    LITENPU_ORT_PAD(092);
+    /* Slot 93 */
+    void         (ORT_API_CALL *ReleaseStatus)(OrtStatus *status);
+    /* Slots 94..95 */
+    LITENPU_ORT_PAD(094); LITENPU_ORT_PAD(095);
+    /* Slot 96 */
+    void         (ORT_API_CALL *ReleaseValue)(OrtValue *value);
+    /* Slots 97..98 */
+    LITENPU_ORT_PAD(097); LITENPU_ORT_PAD(098);
+    /* Slot 99 */
     void         (ORT_API_CALL *ReleaseTensorTypeAndShapeInfo)(OrtTensorTypeAndShapeInfo *info);
-    OrtStatus   *(ORT_API_CALL *GetTensorElementType)(
-        const OrtTensorTypeAndShapeInfo *info, ONNXTensorElementDataType *out);
-    OrtStatus   *(ORT_API_CALL *GetDimensionsCount)(const OrtTensorTypeAndShapeInfo *info, size_t *out);
-    OrtStatus   *(ORT_API_CALL *GetDimensions)(
-        const OrtTensorTypeAndShapeInfo *info, int64_t *dim_values, size_t dim_values_length);
-    OrtStatus   *(ORT_API_CALL *GetTensorShapeElementCount)(
-        const OrtTensorTypeAndShapeInfo *info, size_t *out);
-    OrtStatus   *(ORT_API_CALL *GetTensorMutableData)(OrtValue *value, void **out);
+    /* Slot 100 */
+    LITENPU_ORT_PAD(100);
+    /* Slot 101 */
+    void         (ORT_API_CALL *ReleaseCustomOpDomain)(OrtCustomOpDomain *domain);
+    /* Slots 102..235 */
+    LITENPU_ORT_PAD(102); LITENPU_ORT_PAD(103); LITENPU_ORT_PAD(104); LITENPU_ORT_PAD(105);
+    LITENPU_ORT_PAD(106); LITENPU_ORT_PAD(107); LITENPU_ORT_PAD(108); LITENPU_ORT_PAD(109);
+    LITENPU_ORT_PAD(110); LITENPU_ORT_PAD(111); LITENPU_ORT_PAD(112); LITENPU_ORT_PAD(113);
+    LITENPU_ORT_PAD(114); LITENPU_ORT_PAD(115); LITENPU_ORT_PAD(116); LITENPU_ORT_PAD(117);
+    LITENPU_ORT_PAD(118); LITENPU_ORT_PAD(119); LITENPU_ORT_PAD(120); LITENPU_ORT_PAD(121);
+    LITENPU_ORT_PAD(122); LITENPU_ORT_PAD(123); LITENPU_ORT_PAD(124); LITENPU_ORT_PAD(125);
+    LITENPU_ORT_PAD(126); LITENPU_ORT_PAD(127); LITENPU_ORT_PAD(128); LITENPU_ORT_PAD(129);
+    LITENPU_ORT_PAD(130); LITENPU_ORT_PAD(131); LITENPU_ORT_PAD(132); LITENPU_ORT_PAD(133);
+    LITENPU_ORT_PAD(134); LITENPU_ORT_PAD(135); LITENPU_ORT_PAD(136); LITENPU_ORT_PAD(137);
+    LITENPU_ORT_PAD(138); LITENPU_ORT_PAD(139); LITENPU_ORT_PAD(140); LITENPU_ORT_PAD(141);
+    LITENPU_ORT_PAD(142); LITENPU_ORT_PAD(143); LITENPU_ORT_PAD(144); LITENPU_ORT_PAD(145);
+    LITENPU_ORT_PAD(146); LITENPU_ORT_PAD(147); LITENPU_ORT_PAD(148); LITENPU_ORT_PAD(149);
+    LITENPU_ORT_PAD(150); LITENPU_ORT_PAD(151); LITENPU_ORT_PAD(152); LITENPU_ORT_PAD(153);
+    LITENPU_ORT_PAD(154); LITENPU_ORT_PAD(155); LITENPU_ORT_PAD(156); LITENPU_ORT_PAD(157);
+    LITENPU_ORT_PAD(158); LITENPU_ORT_PAD(159); LITENPU_ORT_PAD(160); LITENPU_ORT_PAD(161);
+    LITENPU_ORT_PAD(162); LITENPU_ORT_PAD(163); LITENPU_ORT_PAD(164); LITENPU_ORT_PAD(165);
+    LITENPU_ORT_PAD(166); LITENPU_ORT_PAD(167); LITENPU_ORT_PAD(168); LITENPU_ORT_PAD(169);
+    LITENPU_ORT_PAD(170); LITENPU_ORT_PAD(171); LITENPU_ORT_PAD(172); LITENPU_ORT_PAD(173);
+    LITENPU_ORT_PAD(174); LITENPU_ORT_PAD(175); LITENPU_ORT_PAD(176); LITENPU_ORT_PAD(177);
+    LITENPU_ORT_PAD(178); LITENPU_ORT_PAD(179); LITENPU_ORT_PAD(180); LITENPU_ORT_PAD(181);
+    LITENPU_ORT_PAD(182); LITENPU_ORT_PAD(183); LITENPU_ORT_PAD(184); LITENPU_ORT_PAD(185);
+    LITENPU_ORT_PAD(186); LITENPU_ORT_PAD(187); LITENPU_ORT_PAD(188); LITENPU_ORT_PAD(189);
+    LITENPU_ORT_PAD(190); LITENPU_ORT_PAD(191); LITENPU_ORT_PAD(192); LITENPU_ORT_PAD(193);
+    LITENPU_ORT_PAD(194); LITENPU_ORT_PAD(195); LITENPU_ORT_PAD(196); LITENPU_ORT_PAD(197);
+    LITENPU_ORT_PAD(198); LITENPU_ORT_PAD(199); LITENPU_ORT_PAD(200); LITENPU_ORT_PAD(201);
+    LITENPU_ORT_PAD(202); LITENPU_ORT_PAD(203); LITENPU_ORT_PAD(204); LITENPU_ORT_PAD(205);
+    LITENPU_ORT_PAD(206); LITENPU_ORT_PAD(207); LITENPU_ORT_PAD(208); LITENPU_ORT_PAD(209);
+    LITENPU_ORT_PAD(210); LITENPU_ORT_PAD(211); LITENPU_ORT_PAD(212); LITENPU_ORT_PAD(213);
+    LITENPU_ORT_PAD(214); LITENPU_ORT_PAD(215); LITENPU_ORT_PAD(216); LITENPU_ORT_PAD(217);
+    LITENPU_ORT_PAD(218); LITENPU_ORT_PAD(219); LITENPU_ORT_PAD(220); LITENPU_ORT_PAD(221);
+    LITENPU_ORT_PAD(222); LITENPU_ORT_PAD(223); LITENPU_ORT_PAD(224); LITENPU_ORT_PAD(225);
+    LITENPU_ORT_PAD(226); LITENPU_ORT_PAD(227); LITENPU_ORT_PAD(228); LITENPU_ORT_PAD(229);
+    LITENPU_ORT_PAD(230); LITENPU_ORT_PAD(231); LITENPU_ORT_PAD(232); LITENPU_ORT_PAD(233);
+    LITENPU_ORT_PAD(234); LITENPU_ORT_PAD(235);
+    /* Slot 236 */
+    OrtStatus   *(ORT_API_CALL *KernelInfoGetAttribute_tensor)(
+        const OrtKernelInfo *info, const char *name, OrtAllocator *allocator, OrtValue **out);
 };
+
+#undef LITENPU_ORT_PAD
 
 struct OrtCustomOp {
     uint32_t version;

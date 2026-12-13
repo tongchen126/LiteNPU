@@ -126,6 +126,8 @@ static inline uint32_t litenpu_pack_addr_space_cfg(
 #define LITENPU_JOB_ABI_VERSION 2u
 
 /* Explicit data types (matches litenpu.common.DType) */
+#ifndef LITENPU_DTYPE_DEFINED
+#define LITENPU_DTYPE_DEFINED
 typedef enum {
     LITENPU_DTYPE_INT8  = 0x01,
     LITENPU_DTYPE_UINT8 = 0x02,
@@ -137,6 +139,7 @@ typedef enum {
     LITENPU_DTYPE_BF16  = 0x08,
     LITENPU_DTYPE_FP32  = 0x09
 } litenpu_dtype_t;
+#endif
 
 /* Operator codes (matches litenpu.common.OpType) */
 typedef enum {
@@ -411,14 +414,26 @@ typedef struct __attribute__((packed)) {
 } litenpu_channel_epilogue_t;
 
 /* Multi-IO package trailer directions, layouts & 64-byte I/O binding descriptor */
+#if !defined(LITENPU_IO_DIR_DEFINED) && !defined(LITENPU_IO_DIR_INPUT)
 #define LITENPU_IO_DIR_INPUT       0u
 #define LITENPU_IO_DIR_OUTPUT      1u
 #define LITENPU_IO_DIR_STATE_INOUT 2u
+#endif
 
 #ifndef LITENPU_IO_LAYOUT_RAW
 #define LITENPU_IO_LAYOUT_RAW      (0u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NCHW
 #define LITENPU_IO_LAYOUT_NCHW     (1u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NCL
 #define LITENPU_IO_LAYOUT_NCL      (2u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NHWC
+#define LITENPU_IO_LAYOUT_NHWC     (3u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_LOGICAL
+#define LITENPU_IO_LAYOUT_LOGICAL  (4u)
 #endif
 
 typedef struct __attribute__((packed)) {

@@ -36,6 +36,13 @@ _FALLBACK_POLICY_CODES: dict[str, int] = {
     "force_cpu": 2,
 }
 
+_FALLBACK_POLICY_NAMES: dict[str, str] = {
+    "auto_cpu":  "auto_cpu",
+    "auto":      "auto_cpu",
+    "disabled":  "disabled",
+    "force_cpu": "force_cpu",
+}
+
 _ZERO_COST_OPS = frozenset({
     "Flatten",
     "Reshape",
@@ -340,6 +347,33 @@ if _HAS_EXECUTORCH:
             raise ValueError(f"Unsupported tensor dtype {val.dtype} on FX node '{node.name}'.")
         return _TORCH_TO_ONNX_DTYPE[val.dtype]
 
+    def _is_static_int(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool)
+
+    def _is_static_num(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    def _safe_node_shape(node: torch.fx.Node) -> tuple[int, ...] | None:
+        val = _node_val(node)
+        if val is None or not hasattr(val, "shape"):
+            return None
+        dims: list[int] = []
+        for d in val.shape:
+            if not _is_static_int(d):
+                try:
+                    d = int(d)
+                except (TypeError, ValueError):
+                    return None
+            dims.append(int(d))
+        return tuple(dims)
+
+    def _node_val_dtype(node: torch.fx.Node) -> Any:
+        val = _node_val(node)
+        return getattr(val, "dtype", None) if val is not None else None
+
+    def _is_int_or_bool_torch_dtype(dt: Any) -> bool:
+        return dt in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64, torch.bool)
+
     def _is_const_like_node(node: torch.fx.Node, ep: ExportedProgram) -> bool:
         if node.op != "placeholder":
             return False
@@ -348,36 +382,186 @@ if _HAS_EXECUTORCH:
                 return spec.kind != InputKind.USER_INPUT
         return False
 
+    def _is_const_expr_fx(arg: Any, ep: ExportedProgram) -> bool:
+        if _is_static_num(arg):
+            return True
+        if not isinstance(arg, torch.fx.Node):
+            return False
+        if arg.op == "placeholder":
+            return _is_const_like_node(arg, ep)
+        if arg.op != "call_function":
+            return False
+        tname = _edge_target_name(arg.target)
+        if tname in (
+            "quantized_decomposed.dequantize_per_channel.default",
+            "quantized_decomposed.dequantize_per_tensor.default",
+            "quantized_decomposed.dequantize_per_tensor.tensor",
+        ):
+            return len(arg.args) >= 1 and _is_const_expr_fx(arg.args[0], ep)
+        if tname in (
+            "aten.permute_copy.default",
+            "aten.view_copy.default",
+            "aten._unsafe_view.default",
+            "aten.reshape.default",
+            "aten.squeeze_copy.dims",
+            "aten.squeeze_copy.dim",
+            "aten.squeeze_copy.default",
+            "aten.unsqueeze_copy.default",
+        ):
+            return len(arg.args) >= 1 and _is_const_expr_fx(arg.args[0], ep)
+        return False
+
+    def _is_scalar_const_arg(arg: Any, ep: ExportedProgram) -> bool:
+        if _is_static_num(arg):
+            return True
+        if isinstance(arg, torch.fx.Node) and _is_const_expr_fx(arg, ep):
+            sh = _safe_node_shape(arg)
+            if sh is None:
+                return False
+            prod = 1
+            for d in sh:
+                prod *= int(d)
+            return prod == 1
+        return False
+
     def _is_weight_permute_node(node: torch.fx.Node, ep: ExportedProgram) -> bool:
         if _edge_target_name(node.target) != "aten.permute_copy.default":
             return False
-        if len(node.args) < 2 or list(node.args[1]) != [1, 0]:
+        if len(node.args) < 2 or not isinstance(node.args[1], (list, tuple)):
+            return False
+        if not all(_is_static_int(d) for d in node.args[1]) or [int(d) for d in node.args[1]] != [1, 0]:
             return False
         src = node.args[0]
-        if not isinstance(src, torch.fx.Node):
+        if not isinstance(src, torch.fx.Node) or not _is_const_expr_fx(src, ep):
             return False
-        src_t = _edge_target_name(src.target)
-        return (
-            _is_const_like_node(src, ep)
-            or src_t in (
-                "quantized_decomposed.dequantize_per_channel.default",
-                "quantized_decomposed.dequantize_per_tensor.default",
-            )
-        )
+        if not node.users:
+            return False
+        for u in node.users:
+            ut = _edge_target_name(u.target)
+            if ut == "aten.addmm.default":
+                if not (len(u.args) >= 3 and u.args[2] is node and u.args[0] is not node and u.args[1] is not node):
+                    return False
+            elif ut == "aten.mm.default":
+                if not (len(u.args) >= 2 and u.args[1] is node and u.args[0] is not node):
+                    return False
+            else:
+                return False
+        return True
+
+    def _is_valid_qdq_node(tname: str, node: torch.fx.Node, ep: ExportedProgram) -> bool:
+        if _safe_node_shape(node) is None:
+            return False
+        if tname in (
+            "quantized_decomposed.quantize_per_tensor.default",
+            "quantized_decomposed.quantize_per_tensor.tensor",
+        ):
+            if len(node.args) < 6 or not isinstance(node.args[0], torch.fx.Node):
+                return False
+            sc_arg, zp_arg, qmin, qmax, qdtype = node.args[1:6]
+            if not _is_static_int(qmin) or not _is_static_int(qmax):
+                return False
+            if not (_is_static_num(sc_arg) or (isinstance(sc_arg, torch.fx.Node) and _is_const_like_node(sc_arg, ep))):
+                return False
+            if not (_is_static_int(zp_arg) or (isinstance(zp_arg, torch.fx.Node) and _is_const_like_node(zp_arg, ep))):
+                return False
+            if qdtype == torch.int8:
+                return int(qmin) == -128 and int(qmax) == 127
+            if qdtype == torch.uint8:
+                return int(qmin) == 0 and int(qmax) == 255
+            return False
+
+        if tname in (
+            "quantized_decomposed.dequantize_per_tensor.default",
+            "quantized_decomposed.dequantize_per_tensor.tensor",
+        ):
+            if len(node.args) < 6 or not isinstance(node.args[0], torch.fx.Node):
+                return False
+            sc_arg, zp_arg, qmin, qmax, qdtype = node.args[1:6]
+            if not _is_static_int(qmin) or not _is_static_int(qmax) or int(qmin) > int(qmax):
+                return False
+            if not (_is_static_num(sc_arg) or (isinstance(sc_arg, torch.fx.Node) and _is_const_like_node(sc_arg, ep))):
+                return False
+            if not (_is_static_int(zp_arg) or (isinstance(zp_arg, torch.fx.Node) and _is_const_like_node(zp_arg, ep))):
+                return False
+            if qdtype == torch.int8:
+                return int(qmin) >= -128 and int(qmax) <= 127
+            if qdtype == torch.uint8:
+                return int(qmin) >= 0 and int(qmax) <= 255
+            if qdtype == torch.int32:
+                return int(qmin) >= -2147483648 and int(qmax) <= 2147483647
+            return False
+
+        if tname == "quantized_decomposed.dequantize_per_channel.default":
+            if len(node.args) < 7 or not isinstance(node.args[0], torch.fx.Node):
+                return False
+            sc_node, zp_node, axis, qmin, qmax, qdtype = node.args[1:7]
+            if not _is_static_int(axis) or not _is_static_int(qmin) or not _is_static_int(qmax) or int(qmin) > int(qmax):
+                return False
+            if not isinstance(sc_node, torch.fx.Node) or not _is_const_like_node(sc_node, ep):
+                return False
+            if zp_node is not None and (not isinstance(zp_node, torch.fx.Node) or not _is_const_like_node(zp_node, ep)):
+                return False
+            if qdtype == torch.int8:
+                return int(qmin) >= -128 and int(qmax) <= 127
+            if qdtype == torch.uint8:
+                return int(qmin) >= 0 and int(qmax) <= 255
+            if qdtype == torch.int32:
+                return int(qmin) >= -2147483648 and int(qmax) <= 2147483647
+            return False
+
+        return False
 
     def _parse_compile_specs(compile_specs: list[CompileSpec]) -> tuple[HardwareConfig, str]:
+        defaults = HardwareConfig()
         features: str = "CNN"
         fallback_policy: str = "disabled"
-        onchip_kb: int = 0
+        onchip_kb: int = int(defaults.onchip_arena_bytes // 1024)
+        tile_m: int = defaults.tile_m
+        tile_n: int = defaults.tile_n
+        tile_k: int = defaults.tile_k
+        simd_k: int = defaults.simd_k
+        lanes_n: int = defaults.lanes_n
+        dma_bus_width: int = defaults.dma_bus_width
+        norm_max_row_bytes: int = defaults.norm_max_row_bytes
+        resize_max_pixel_bytes: int = defaults.resize_max_pixel_bytes
         for cs in compile_specs:
             raw = cs.value.decode("utf-8", errors="replace").rstrip("\x00").strip()
-            if cs.key == "features" and raw:
+            if not raw:
+                continue
+            if cs.key == "features":
                 features = raw
-            elif cs.key == "fallback_policy" and raw:
-                fallback_policy = raw
-            elif cs.key == "onchip_kb" and raw:
+            elif cs.key == "fallback_policy":
+                fallback_policy = _FALLBACK_POLICY_NAMES.get(raw.lower(), raw.lower())
+            elif cs.key == "onchip_kb":
                 onchip_kb = int(raw, 0)
-        hw_cfg = HardwareConfig(features=features, onchip_arena_bytes=onchip_kb * 1024)
+            elif cs.key == "tile_m":
+                tile_m = int(raw, 0)
+            elif cs.key == "tile_n":
+                tile_n = int(raw, 0)
+            elif cs.key == "tile_k":
+                tile_k = int(raw, 0)
+            elif cs.key == "simd_k":
+                simd_k = int(raw, 0)
+            elif cs.key == "lanes_n":
+                lanes_n = int(raw, 0)
+            elif cs.key == "dma_bus_width":
+                dma_bus_width = int(raw, 0)
+            elif cs.key == "norm_max_row_bytes":
+                norm_max_row_bytes = int(raw, 0)
+            elif cs.key == "resize_max_pixel_bytes":
+                resize_max_pixel_bytes = int(raw, 0)
+        hw_cfg = HardwareConfig(
+            features=features,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            tile_k=tile_k,
+            simd_k=simd_k,
+            lanes_n=lanes_n,
+            dma_bus_width=dma_bus_width,
+            onchip_arena_bytes=onchip_kb * 1024,
+            norm_max_row_bytes=norm_max_row_bytes,
+            resize_max_pixel_bytes=resize_max_pixel_bytes,
+        )
         return hw_cfg, fallback_policy
 
     def _lookup_placeholder_array(ep: ExportedProgram, node: torch.fx.Node) -> np.ndarray | None:
@@ -406,25 +590,42 @@ if _HAS_EXECUTORCH:
             return [seq[0], seq[0]]
         return seq[:2]
 
+    _EDGE_REQUIRES_Q_SINK_OPS = frozenset({
+        "aten.convolution.default",
+        "aten.addmm.default",
+        "aten.mm.default",
+        "aten.linear.default",
+        "aten.bmm.default",
+        "aten.add.Tensor",
+        "aten.mul.Tensor",
+        "aten.sub.Tensor",
+        "aten.div.Tensor",
+        "aten.sigmoid.default",
+        "aten.leaky_relu.default",
+        "aten.gelu.default",
+    })
+
     class _LiteNPUOperatorSupport(OperatorSupportBase):
-        """Edge-dialect FX operator support predicate matching LiteNPU `HWFeature`."""
+        """Edge-dialect FX operator support predicate matching LiteNPU `HWFeature` & QDQ rules."""
 
         def __init__(self, ep: ExportedProgram, hw_config: HardwareConfig):
             super().__init__()
             self.ep = ep
             self.hw_config = hw_config
+            self._supported_nodes = self._compute_supported_nodes()
 
-        def is_node_supported(self, submodules: Any, node: torch.fx.Node) -> bool:
+        def _is_structurally_supported(self, node: torch.fx.Node, q_tensor_nodes: set[torch.fx.Node]) -> bool:
             if node.op != "call_function":
                 return False
             tname = _edge_target_name(node.target)
             feats = self.hw_config.features
+            ep = self.ep
 
             if tname == "operator.getitem":
                 if len(node.args) != 2 or node.args[1] != 0:
                     return False
                 parent = node.args[0]
-                return isinstance(parent, torch.fx.Node) and self.is_node_supported(submodules, parent)
+                return isinstance(parent, torch.fx.Node) and parent in q_tensor_nodes
 
             if tname in (
                 "quantized_decomposed.quantize_per_tensor.default",
@@ -433,22 +634,94 @@ if _HAS_EXECUTORCH:
                 "quantized_decomposed.dequantize_per_tensor.tensor",
                 "quantized_decomposed.dequantize_per_channel.default",
             ):
-                return True
+                return _is_valid_qdq_node(tname, node, ep)
+
+            if _safe_node_shape(node) is None:
+                return False
 
             if tname == "aten.convolution.default":
+                if len(node.args) < 2:
+                    return False
                 if len(node.args) >= 7 and bool(node.args[6]):
                     return False
-                w_node = node.args[1]
-                if isinstance(w_node, torch.fx.Node):
-                    w_val = _node_val(w_node)
-                    if w_val is not None and len(w_val.shape) not in (3, 4):
+                x_node, w_node = node.args[0], node.args[1]
+                b_node = node.args[2] if len(node.args) > 2 else None
+                if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes or _is_const_expr_fx(x_node, ep):
+                    return False
+                if not isinstance(w_node, torch.fx.Node) or w_node not in q_tensor_nodes or not _is_const_expr_fx(w_node, ep):
+                    return False
+                if b_node is not None and not _is_const_expr_fx(b_node, ep):
+                    return False
+                w_sh = _safe_node_shape(w_node)
+                x_sh = _safe_node_shape(x_node)
+                if w_sh is None or x_sh is None or len(w_sh) not in (3, 4) or len(x_sh) != len(w_sh):
+                    return False
+                if len(x_sh) == 4 and x_sh[0] != 1:
+                    return False
+                for idx_seq in (3, 4, 5):
+                    if len(node.args) > idx_seq:
+                        seq = node.args[idx_seq]
+                        if not isinstance(seq, (list, tuple)) or not all(_is_static_int(v) for v in seq):
+                            return False
+                        if idx_seq == 5 and any(int(v) < 1 or int(v) > 15 for v in seq):
+                            return False
+                groups_arg = node.args[8] if len(node.args) > 8 else 1
+                if not _is_static_int(groups_arg) or int(groups_arg) <= 0:
+                    return False
+                groups = int(groups_arg)
+                out_c, w_ic = int(w_sh[0]), int(w_sh[1])
+                in_c = w_ic * groups
+                if groups > 1 and groups == in_c and out_c == in_c:
+                    if HWFeature.SPATIAL2D not in feats:
                         return False
                 return True
 
+            if tname == "aten.addmm.default":
+                if len(node.args) < 3:
+                    return False
+                b_node, mat1_node, mat2_node = node.args[0], node.args[1], node.args[2]
+                alpha = node.kwargs.get("alpha", 1.0)
+                beta = node.kwargs.get("beta", 1.0)
+                if not _is_static_num(alpha) or not _is_static_num(beta) or float(alpha) <= 0.0:
+                    return False
+                if not _is_const_expr_fx(b_node, ep):
+                    return False
+                if not isinstance(mat1_node, torch.fx.Node) or mat1_node not in q_tensor_nodes or _is_const_expr_fx(mat1_node, ep):
+                    return False
+                if not isinstance(mat2_node, torch.fx.Node) or mat2_node not in q_tensor_nodes:
+                    return False
+                # Dynamic mat2 drops bias/beta in ops_gemm_lowbit.py, so require static RHS on addmm.
+                return _is_const_expr_fx(mat2_node, ep) or _is_weight_permute_node(mat2_node, ep)
+
+            if tname == "aten.mm.default":
+                if len(node.args) < 2:
+                    return False
+                mat1_node, mat2_node = node.args[0], node.args[1]
+                if not isinstance(mat1_node, torch.fx.Node) or mat1_node not in q_tensor_nodes or _is_const_expr_fx(mat1_node, ep):
+                    return False
+                if not isinstance(mat2_node, torch.fx.Node) or mat2_node not in q_tensor_nodes:
+                    return False
+                if _is_const_expr_fx(mat2_node, ep) or _is_weight_permute_node(mat2_node, ep):
+                    return True
+                return HWFeature.TRANSFORMER in feats
+
+            if tname == "aten.linear.default":
+                if len(node.args) < 2:
+                    return False
+                x_node, w_node = node.args[0], node.args[1]
+                b_node = node.args[2] if len(node.args) > 2 else None
+                if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes or _is_const_expr_fx(x_node, ep):
+                    return False
+                if not isinstance(w_node, torch.fx.Node) or w_node not in q_tensor_nodes or not _is_const_expr_fx(w_node, ep):
+                    return False
+                return b_node is None or _is_const_expr_fx(b_node, ep)
+
+            if tname == "aten.bmm.default":
+                if HWFeature.TRANSFORMER not in feats or len(node.args) < 2:
+                    return False
+                return all(isinstance(a, torch.fx.Node) and a in q_tensor_nodes for a in node.args[:2])
+
             if tname in (
-                "aten.addmm.default",
-                "aten.mm.default",
-                "aten.linear.default",
                 "aten.relu.default",
                 "aten.hardtanh.default",
                 "aten.clamp.default",
@@ -456,64 +729,277 @@ if _HAS_EXECUTORCH:
                 "aten._unsafe_view.default",
                 "aten.reshape.default",
                 "aten.flatten.default",
+                "aten.flatten.using_ints",
                 "aten.squeeze_copy.dims",
+                "aten.squeeze_copy.dim",
                 "aten.squeeze_copy.default",
                 "aten.unsqueeze_copy.default",
             ):
+                if len(node.args) < 1 or not isinstance(node.args[0], torch.fx.Node) or node.args[0] not in q_tensor_nodes:
+                    return False
+                if tname in ("aten.hardtanh.default", "aten.clamp.default"):
+                    for b_arg in node.args[1:3]:
+                        if b_arg is not None and not _is_static_num(b_arg):
+                            return False
                 return True
 
             if tname == "aten.permute_copy.default":
-                if _is_weight_permute_node(node, self.ep):
+                if len(node.args) < 2 or not isinstance(node.args[0], torch.fx.Node) or node.args[0] not in q_tensor_nodes:
+                    return False
+                if not isinstance(node.args[1], (list, tuple)) or not all(_is_static_int(d) for d in node.args[1]):
+                    return False
+                if _is_weight_permute_node(node, ep):
                     return True
                 return HWFeature.TRANSFORMER in feats
 
-            if tname in (
-                "aten.max_pool2d.default",
-                "aten.max_pool2d_with_indices.default",
-                "aten.avg_pool2d.default",
-            ):
-                if len(node.args) >= 6 and bool(node.args[5]):
+            if tname in ("aten.max_pool2d.default", "aten.max_pool2d_with_indices.default"):
+                if HWFeature.SPATIAL2D not in feats or len(node.args) < 2:
                     return False
-                return HWFeature.SPATIAL2D in feats
+                if not isinstance(node.args[0], torch.fx.Node) or node.args[0] not in q_tensor_nodes:
+                    return False
+                ceil_mode = node.kwargs.get("ceil_mode", node.args[5] if len(node.args) > 5 else False)
+                if bool(ceil_mode):
+                    return False
+                if tname == "aten.max_pool2d_with_indices.default":
+                    for u in node.users:
+                        if _edge_target_name(u.target) != "operator.getitem":
+                            return False
+                        if len(u.args) < 2 or u.args[0] is not node or u.args[1] != 0:
+                            return False
+                return True
+
+            if tname == "aten.avg_pool2d.default":
+                if HWFeature.SPATIAL2D not in feats or len(node.args) < 2:
+                    return False
+                if not isinstance(node.args[0], torch.fx.Node) or node.args[0] not in q_tensor_nodes:
+                    return False
+                ceil_mode = node.kwargs.get("ceil_mode", node.args[4] if len(node.args) > 4 else False)
+                if bool(ceil_mode):
+                    return False
+                divisor_override = node.kwargs.get("divisor_override", node.args[6] if len(node.args) > 6 else None)
+                if divisor_override is not None:
+                    return False
+                return True
 
             if tname == "aten.adaptive_avg_pool2d.default":
-                if HWFeature.SPATIAL2D not in feats:
+                if HWFeature.SPATIAL2D not in feats or len(node.args) < 1:
                     return False
-                out_sz = list(node.args[1]) if len(node.args) > 1 else [1, 1]
-                return all(int(v) == 1 for v in out_sz)
+                x_node = node.args[0]
+                if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
+                    return False
+                x_sh = _safe_node_shape(x_node)
+                if x_sh is None or len(x_sh) != 4 or x_sh[0] != 1:
+                    return False
+                raw_out_sz = node.args[1] if len(node.args) > 1 else [1, 1]
+                if _is_static_int(raw_out_sz):
+                    return int(raw_out_sz) == 1
+                if not isinstance(raw_out_sz, (list, tuple)) or len(raw_out_sz) not in (1, 2):
+                    return False
+                if any(v is None or not _is_static_int(v) for v in raw_out_sz):
+                    return False
+                return all(int(v) == 1 for v in raw_out_sz)
 
             if tname == "aten.mean.dim":
-                if HWFeature.SPATIAL2D not in feats:
+                if HWFeature.SPATIAL2D not in feats or len(node.args) < 2:
                     return False
-                if len(node.args) < 3 or not bool(node.args[2]):
+                if node.kwargs.get("dtype") is not None:
                     return False
-                x_val = _node_val(node.args[0]) if isinstance(node.args[0], torch.fx.Node) else None
-                dims = [int(d) for d in node.args[1]] if node.args[1] is not None else []
-                if x_val is None or len(x_val.shape) != 4:
+                keepdim = bool(node.kwargs.get("keepdim", node.args[2] if len(node.args) > 2 else False))
+                if not keepdim:
                     return False
-                norm_dims = sorted(d + 4 if d < 0 else d for d in dims)
+                x_node = node.args[0]
+                if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
+                    return False
+                x_sh = _safe_node_shape(x_node)
+                if x_sh is None or len(x_sh) != 4 or x_sh[0] != 1:
+                    return False
+                dims_arg = node.args[1]
+                if dims_arg is None or not isinstance(dims_arg, (list, tuple)) or not all(_is_static_int(d) for d in dims_arg):
+                    return False
+                norm_dims = sorted(int(d) + 4 if int(d) < 0 else int(d) for d in dims_arg)
                 return norm_dims == [2, 3]
 
-            if tname in (
-                "aten.add.Tensor",
-                "aten.mul.Tensor",
-                "aten.sub.Tensor",
-                "aten.div.Tensor",
-                "aten.cat.default",
-                "aten.slice_copy.Tensor",
-                "aten.constant_pad_nd.default",
-                "aten.upsample_nearest2d.vec",
-                "aten.upsample_nearest2d.default",
-                "aten.sigmoid.default",
-                "aten.leaky_relu.default",
-                "aten.gelu.default",
-            ):
-                return HWFeature.POINTWISE in feats
+            if tname in ("aten.add.Tensor", "aten.mul.Tensor", "aten.sub.Tensor", "aten.div.Tensor"):
+                if HWFeature.POINTWISE not in feats or len(node.args) < 2:
+                    return False
+                if tname in ("aten.add.Tensor", "aten.sub.Tensor"):
+                    alpha = node.kwargs.get("alpha", 1)
+                    if not _is_static_num(alpha) or float(alpha) != 1.0:
+                        return False
+                a0, a1 = node.args[0], node.args[1]
+                has_dyn_q = False
+                for a in (a0, a1):
+                    if isinstance(a, torch.fx.Node):
+                        if a in q_tensor_nodes and not _is_const_expr_fx(a, ep):
+                            has_dyn_q = True
+                        elif not _is_const_expr_fx(a, ep):
+                            return False
+                    elif not _is_static_num(a):
+                        return False
+                if not has_dyn_q:
+                    return False
+                if tname == "aten.div.Tensor":
+                    if not (_is_scalar_const_arg(a0, ep) ^ _is_scalar_const_arg(a1, ep)):
+                        return False
+                    if _is_static_num(a1) and float(a1) == 0.0:
+                        return False
+                return True
 
-            if tname == "aten.bmm.default":
-                return HWFeature.TRANSFORMER in feats
+            if tname == "aten.cat.default":
+                if HWFeature.POINTWISE not in feats or len(node.args) < 1:
+                    return False
+                t_seq = node.args[0]
+                if not isinstance(t_seq, (list, tuple)) or not t_seq:
+                    return False
+                has_dyn_q = False
+                for item in t_seq:
+                    if not isinstance(item, torch.fx.Node):
+                        return False
+                    if item in q_tensor_nodes and not _is_const_expr_fx(item, ep):
+                        has_dyn_q = True
+                    elif not _is_const_expr_fx(item, ep):
+                        return False
+                return has_dyn_q
+
+            if tname == "aten.slice_copy.Tensor":
+                if HWFeature.POINTWISE not in feats or len(node.args) < 1:
+                    return False
+                x_node = node.args[0]
+                if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
+                    return False
+                x_sh = _safe_node_shape(x_node)
+                if x_sh is None or len(x_sh) < 2:
+                    return False
+                dim_raw = node.args[1] if len(node.args) > 1 else 0
+                if not _is_static_int(dim_raw):
+                    return False
+                dim = int(dim_raw) + len(x_sh) if int(dim_raw) < 0 else int(dim_raw)
+                if dim < 0 or dim >= len(x_sh):
+                    return False
+                start = node.args[2] if len(node.args) > 2 else None
+                end = node.args[3] if len(node.args) > 3 else None
+                step = node.args[4] if len(node.args) > 4 and node.args[4] is not None else 1
+                if not _is_static_int(step) or int(step) != 1:
+                    return False
+                if (start is not None and not _is_static_int(start)) or (end is not None and not _is_static_int(end)):
+                    return False
+                dlen = x_sh[dim]
+                st = (int(start) + dlen if int(start) < 0 else int(start)) if start is not None else 0
+                en = (int(end) + dlen if int(end) < 0 else int(end)) if end is not None else dlen
+                st = max(0, min(st, dlen))
+                en = max(0, min(en, dlen))
+                if len(x_sh) == 4 and dim == 0 and (x_sh[0] != 1 or st != 0 or en != x_sh[0]):
+                    return False
+                return True
+
+            if tname == "aten.constant_pad_nd.default":
+                if HWFeature.POINTWISE not in feats or len(node.args) < 2:
+                    return False
+                x_node = node.args[0]
+                if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
+                    return False
+                x_sh = _safe_node_shape(x_node)
+                if x_sh is None or len(x_sh) not in (3, 4):
+                    return False
+                if len(x_sh) == 4 and x_sh[0] != 1:
+                    return False
+                pad_arg = node.args[1]
+                if not isinstance(pad_arg, (list, tuple)) or (len(pad_arg) % 2) != 0 or len(pad_arg) > 2 * len(x_sh):
+                    return False
+                if not all(_is_static_int(v) and 0 <= int(v) <= 255 for v in pad_arg):
+                    return False
+                # HW Pad requires zero channel/batch padding (`pc0 == pc1 == 0`).
+                if len(x_sh) == 4 and any(int(v) != 0 for v in pad_arg[4:]):
+                    return False
+                if len(x_sh) == 3 and any(int(v) != 0 for v in pad_arg[2:]):
+                    return False
+                if len(node.args) > 2 and node.args[2] is not None and not _is_static_num(node.args[2]):
+                    return False
+                return True
+
+            if tname in ("aten.upsample_nearest2d.vec", "aten.upsample_nearest2d.default"):
+                if HWFeature.POINTWISE not in feats or len(node.args) < 1:
+                    return False
+                x_node = node.args[0]
+                if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
+                    return False
+                in_sh = _safe_node_shape(x_node)
+                out_sh = _safe_node_shape(node)
+                if in_sh is None or out_sh is None or len(in_sh) != 4 or len(out_sh) != 4:
+                    return False
+                if in_sh[0] != 1 or out_sh[0] != 1 or in_sh[1] != out_sh[1] or in_sh[2] <= 0 or in_sh[3] <= 0:
+                    return False
+                if out_sh[2] < in_sh[2] or out_sh[3] < in_sh[3]:
+                    return False
+                if (out_sh[2] % in_sh[2]) != 0 or (out_sh[3] % in_sh[3]) != 0:
+                    return False
+                sh, sw = out_sh[2] // in_sh[2], out_sh[3] // in_sh[3]
+                return 1 <= sh <= 15 and 1 <= sw <= 15
+
+            if tname in ("aten.sigmoid.default", "aten.leaky_relu.default", "aten.gelu.default"):
+                if HWFeature.POINTWISE not in feats or len(node.args) < 1:
+                    return False
+                x_node = node.args[0]
+                if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
+                    return False
+                if tname == "aten.leaky_relu.default" and len(node.args) > 1 and not _is_static_num(node.args[1]):
+                    return False
+                if tname == "aten.gelu.default":
+                    approx = str(node.kwargs.get("approximate", "none")).lower()
+                    if approx not in ("none", "tanh"):
+                        return False
+                return True
 
             return False
+
+        def _compute_supported_nodes(self) -> set[torch.fx.Node]:
+            nodes = list(self.ep.graph_module.graph.nodes)
+            q_tensor_nodes: set[torch.fx.Node] = set()
+            struct_ok: set[torch.fx.Node] = set()
+
+            for node in nodes:
+                if node.op == "placeholder":
+                    if _is_int_or_bool_torch_dtype(_node_val_dtype(node)):
+                        q_tensor_nodes.add(node)
+                    continue
+                if node.op == "call_function" and self._is_structurally_supported(node, q_tensor_nodes):
+                    struct_ok.add(node)
+                    q_tensor_nodes.add(node)
+
+            # Backward Q-sink pass: FP32-producing ops that require a trailing QuantizeLinear in
+            # `OnnxFrontendContext.consume_output_qdq_and_activation` must reach a quantize_per_tensor node.
+            q_sink_nodes: set[torch.fx.Node] = set()
+            for node in reversed(nodes):
+                if node not in struct_ok:
+                    continue
+                tname = _edge_target_name(node.target)
+                if tname in (
+                    "quantized_decomposed.quantize_per_tensor.default",
+                    "quantized_decomposed.quantize_per_tensor.tensor",
+                ) or _is_int_or_bool_torch_dtype(_node_val_dtype(node)):
+                    q_sink_nodes.add(node)
+                elif tname not in (
+                    "quantized_decomposed.dequantize_per_tensor.default",
+                    "quantized_decomposed.dequantize_per_tensor.tensor",
+                    "quantized_decomposed.dequantize_per_channel.default",
+                ):
+                    if any(u in q_sink_nodes for u in node.users):
+                        q_sink_nodes.add(node)
+
+            supported: set[torch.fx.Node] = set()
+            for node in struct_ok:
+                tname = _edge_target_name(node.target)
+                if (
+                    tname in _EDGE_REQUIRES_Q_SINK_OPS
+                    and not _is_int_or_bool_torch_dtype(_node_val_dtype(node))
+                    and node not in q_sink_nodes
+                ):
+                    continue
+                supported.add(node)
+            return supported
+
+        def is_node_supported(self, submodules: Any, node: torch.fx.Node) -> bool:
+            return node in self._supported_nodes
 
     def _edge_program_to_qdq_onnx(edge_program: ExportedProgram) -> onnx.ModelProto:
         """Translate a delegated Edge-Dialect `ExportedProgram` into an equivalent QDQ ONNX model."""
@@ -595,12 +1081,23 @@ if _HAS_EXECUTORCH:
             if node.op == "output":
                 out_arg = node.args[0]
                 out_nodes = list(out_arg) if isinstance(out_arg, (tuple, list)) else [out_arg]
+                graph_in_names = {gi.name for gi in graph_inputs}
+                seen_out_names: set[str] = set()
                 for idx_o, onode in enumerate(out_nodes):
                     if not isinstance(onode, torch.fx.Node):
-                        continue
+                        raise ValueError(
+                            f"Unsupported non-Node graph output at index {idx_o}: {onode!r}."
+                        )
                     oname = _tensor_ref(onode)
                     sh = _node_shape(onode)
                     dt = _node_onnx_dtype(onode)
+                    if oname in seen_out_names or oname in graph_in_names or oname in init_names:
+                        id_name = _fresh_name(f"out_ident_{idx_o}")
+                        onnx_nodes.append(
+                            helper.make_node("Identity", inputs=[oname], outputs=[id_name], name=id_name)
+                        )
+                        oname = id_name
+                    seen_out_names.add(oname)
                     graph_outputs.append(helper.make_tensor_value_info(oname, dt, list(sh)))
                 continue
 
@@ -618,8 +1115,10 @@ if _HAS_EXECUTORCH:
                 w_node, sc_node, zp_node, axis, _qmin, _qmax, qdtype = node.args[:7]
                 np_qdt = _torch_qdtype_to_np(qdtype)
                 w_ref = _tensor_ref(w_node, force_dtype=np_qdt)
-                sc_ref = _add_init(_fresh_name("w_scale"), _scalar_or_array(sc_node, np.float32))
-                zp_ref = _add_init(_fresh_name("w_zp"), _scalar_or_array(zp_node, np_qdt))
+                scales_arr = _scalar_or_array(sc_node, np.float32)
+                zp_arr = np.zeros(scales_arr.shape, dtype=np_qdt) if zp_node is None else _scalar_or_array(zp_node, np_qdt)
+                sc_ref = _add_init(_fresh_name("w_scale"), scales_arr)
+                zp_ref = _add_init(_fresh_name("w_zp"), zp_arr)
                 onnx_nodes.append(
                     helper.make_node(
                         "DequantizeLinear",
@@ -639,7 +1138,11 @@ if _HAS_EXECUTORCH:
             ):
                 x_node, sc_arg, zp_arg, _qmin, _qmax, qdtype = node.args[:6]
                 np_qdt = _torch_qdtype_to_np(qdtype)
-                onnx_qdt = TensorProto.UINT8 if np_qdt == np.uint8 else TensorProto.INT8
+                onnx_qdt = {
+                    np.uint8: TensorProto.UINT8,
+                    np.int8:  TensorProto.INT8,
+                    np.int32: TensorProto.INT32,
+                }[np.dtype(np_qdt).type]
                 x_ref = _tensor_ref(x_node)
                 sc_ref = _add_init(_fresh_name("act_scale"), _scalar_or_array(sc_arg, np.float32))
                 zp_ref = _add_init(_fresh_name("act_zp"), _scalar_or_array(zp_arg, np_qdt))
@@ -679,17 +1182,7 @@ if _HAS_EXECUTORCH:
             if tname == "aten.permute_copy.default":
                 src_node = node.args[0]
                 perm = [int(d) for d in node.args[1]]
-                if (
-                    isinstance(src_node, torch.fx.Node)
-                    and perm == [1, 0]
-                    and _is_weight_permute_node(node, edge_program)
-                    and all(
-                        _edge_target_name(u.target) in ("aten.addmm.default", "aten.mm.default")
-                        and len(u.args) >= 2
-                        and u.args[-1] is node
-                        for u in node.users
-                    )
-                ):
+                if isinstance(src_node, torch.fx.Node) and _is_weight_permute_node(node, edge_program):
                     unwrapped_permute_src[node] = src_node
                     continue
                 onnx_nodes.append(
@@ -883,7 +1376,7 @@ if _HAS_EXECUTORCH:
                 s_raw = node.args[2] if len(node.args) > 2 and node.args[2] else k_pair
                 s_pair = _pair_pad2d(s_raw)
                 p_pair = _pair_pad2d(node.args[3]) if len(node.args) > 3 else [0, 0]
-                count_inc = int(bool(node.args[5])) if len(node.args) > 5 else 1
+                count_inc = int(bool(node.kwargs.get("count_include_pad", node.args[5] if len(node.args) > 5 else True)))
                 onnx_nodes.append(
                     helper.make_node(
                         "AveragePool",
@@ -919,13 +1412,15 @@ if _HAS_EXECUTORCH:
                 "aten._unsafe_view.default",
                 "aten.reshape.default",
                 "aten.flatten.default",
+                "aten.flatten.using_ints",
                 "aten.squeeze_copy.dims",
+                "aten.squeeze_copy.dim",
                 "aten.squeeze_copy.default",
                 "aten.unsqueeze_copy.default",
             ):
                 x_node = node.args[0]
                 out_sh = _node_shape(node)
-                if tname == "aten.flatten.default":
+                if tname in ("aten.flatten.default", "aten.flatten.using_ints"):
                     start_dim = int(node.args[1]) if len(node.args) > 1 else 0
                     end_dim = int(node.args[2]) if len(node.args) > 2 else -1
                     in_rk = len(_node_shape(x_node))
@@ -990,10 +1485,16 @@ if _HAS_EXECUTORCH:
                 dim = int(node.args[1]) if len(node.args) > 1 else 0
                 if dim < 0:
                     dim += len(in_sh)
+                dlen = in_sh[dim]
                 start = int(node.args[2]) if len(node.args) > 2 and node.args[2] is not None else 0
-                end = int(node.args[3]) if len(node.args) > 3 and node.args[3] is not None else in_sh[dim]
+                end = int(node.args[3]) if len(node.args) > 3 and node.args[3] is not None else dlen
                 step = int(node.args[4]) if len(node.args) > 4 and node.args[4] is not None else 1
-                end = min(end, in_sh[dim])
+                if start < 0:
+                    start += dlen
+                if end < 0:
+                    end += dlen
+                start = max(0, min(start, dlen))
+                end = max(0, min(end, dlen))
                 s_ref = _add_init(_fresh_name("sl_starts"), np.array([start], dtype=np.int64))
                 e_ref = _add_init(_fresh_name("sl_ends"), np.array([end], dtype=np.int64))
                 a_ref = _add_init(_fresh_name("sl_axes"), np.array([dim], dtype=np.int64))
@@ -1014,7 +1515,7 @@ if _HAS_EXECUTORCH:
                 x_node = node.args[0]
                 in_rk = len(_node_shape(x_node))
                 pad_pt = [int(v) for v in node.args[1]]
-                pad_val = float(node.args[2]) if len(node.args) > 2 else 0.0
+                pad_val = float(node.args[2]) if len(node.args) > 2 and node.args[2] is not None else 0.0
                 begins = [0] * in_rk
                 ends = [0] * in_rk
                 for idx_p in range(len(pad_pt) // 2):
@@ -1022,7 +1523,16 @@ if _HAS_EXECUTORCH:
                     begins[ax] = pad_pt[2 * idx_p]
                     ends[ax] = pad_pt[2 * idx_p + 1]
                 pads_ref = _add_init(_fresh_name("pads"), np.array(begins + ends, dtype=np.int64))
-                val_ref = _add_init(_fresh_name("pad_val"), np.array(pad_val, dtype=np.float32))
+                x_onnx_dt = _node_onnx_dtype(x_node)
+                if x_onnx_dt == TensorProto.INT8:
+                    pad_arr = np.array(int(np.clip(round(pad_val), -128, 127)), dtype=np.int8)
+                elif x_onnx_dt == TensorProto.UINT8:
+                    pad_arr = np.array(int(np.clip(round(pad_val), 0, 255)), dtype=np.uint8)
+                elif x_onnx_dt == TensorProto.INT32:
+                    pad_arr = np.array(int(np.clip(round(pad_val), -2147483648, 2147483647)), dtype=np.int32)
+                else:
+                    pad_arr = np.array(pad_val, dtype=np.float32)
+                val_ref = _add_init(_fresh_name("pad_val"), pad_arr)
                 onnx_nodes.append(
                     helper.make_node(
                         "Pad",
@@ -1040,14 +1550,15 @@ if _HAS_EXECUTORCH:
                 x_node = node.args[0]
                 out_sh = _node_shape(node)
                 roi_ref = _add_init(_fresh_name("roi"), np.array([], dtype=np.float32))
-                sc_empty = _add_init(_fresh_name("sc_empty"), np.array([], dtype=np.float32))
                 sz_ref = _add_init(_fresh_name("out_sizes"), np.array(out_sh, dtype=np.int64))
                 onnx_nodes.append(
                     helper.make_node(
                         "Resize",
-                        inputs=[_tensor_ref(x_node), roi_ref, sc_empty, sz_ref],
+                        inputs=[_tensor_ref(x_node), roi_ref, "", sz_ref],
                         outputs=[out_name],
                         mode="nearest",
+                        coordinate_transformation_mode="asymmetric",
+                        nearest_mode="floor",
                         name=out_name,
                     )
                 )
@@ -1079,8 +1590,15 @@ if _HAS_EXECUTORCH:
                 continue
 
             if tname == "aten.gelu.default":
+                approx = str(node.kwargs.get("approximate", "none")).lower()
                 onnx_nodes.append(
-                    helper.make_node("Gelu", inputs=[_tensor_ref(node.args[0])], outputs=[out_name], name=out_name)
+                    helper.make_node(
+                        "Gelu",
+                        inputs=[_tensor_ref(node.args[0])],
+                        outputs=[out_name],
+                        approximate=approx,
+                        name=out_name,
+                    )
                 )
                 _add_vi(out_name, _node_onnx_dtype(node), _node_shape(node))
                 node_onnx_name[node] = out_name
@@ -1135,11 +1653,20 @@ if _HAS_EXECUTORCH:
                     f"Unsupported fallback_policy={fallback_policy!r}; "
                     "expected 'disabled', 'auto_cpu', or 'force_cpu'."
                 )
+            pol = _FALLBACK_POLICY_NAMES[pol]
             self.hw_config = hw_config
             self.fallback_policy = pol
             specs: list[CompileSpec] = [
                 CompileSpec("features", hw_config.features_expr.encode("utf-8")),
                 CompileSpec("fallback_policy", pol.encode("utf-8")),
+                CompileSpec("tile_m", str(int(hw_config.tile_m)).encode("utf-8")),
+                CompileSpec("tile_n", str(int(hw_config.tile_n)).encode("utf-8")),
+                CompileSpec("tile_k", str(int(hw_config.tile_k)).encode("utf-8")),
+                CompileSpec("simd_k", str(int(hw_config.simd_k)).encode("utf-8")),
+                CompileSpec("lanes_n", str(int(hw_config.lanes_n)).encode("utf-8")),
+                CompileSpec("dma_bus_width", str(int(hw_config.dma_bus_width)).encode("utf-8")),
+                CompileSpec("norm_max_row_bytes", str(int(hw_config.norm_max_row_bytes)).encode("utf-8")),
+                CompileSpec("resize_max_pixel_bytes", str(int(hw_config.resize_max_pixel_bytes)).encode("utf-8")),
             ]
             onchip_kb = int(hw_config.onchip_arena_bytes // 1024)
             if onchip_kb > 0:

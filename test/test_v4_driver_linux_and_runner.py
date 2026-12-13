@@ -1327,6 +1327,390 @@ int main(int argc, char **argv)
 }
 """
 
+_ORT_ABI_REAL_TU_C = r"""
+#include <stddef.h>
+#if defined(__has_include)
+#  if __has_include(<onnxruntime_c_api.h>)
+#    include <onnxruntime_c_api.h>
+#  elif __has_include(<onnxruntime/onnxruntime_c_api.h>)
+#    include <onnxruntime/onnxruntime_c_api.h>
+#  endif
+#endif
+
+size_t litenpu_test_real_ort_offset(int idx)
+{
+    switch (idx) {
+    case 0:  return offsetof(OrtApi, CreateStatus);
+    case 1:  return offsetof(OrtApi, GetErrorCode);
+    case 2:  return offsetof(OrtApi, GetErrorMessage);
+    case 3:  return offsetof(OrtApi, ReleaseStatus);
+    case 4:  return offsetof(OrtApi, CreateCustomOpDomain);
+    case 5:  return offsetof(OrtApi, ReleaseCustomOpDomain);
+    case 6:  return offsetof(OrtApi, CustomOpDomain_Add);
+    case 7:  return offsetof(OrtApi, AddCustomOpDomain);
+    case 8:  return offsetof(OrtApi, GetAllocatorWithDefaultOptions);
+    case 9:  return offsetof(OrtApi, ReleaseValue);
+    case 10: return offsetof(OrtApi, KernelInfoGetAttribute_string);
+    case 11: return offsetof(OrtApi, KernelInfoGetAttribute_tensor);
+    case 12: return offsetof(OrtApi, KernelContext_GetInputCount);
+    case 13: return offsetof(OrtApi, KernelContext_GetOutputCount);
+    case 14: return offsetof(OrtApi, KernelContext_GetInput);
+    case 15: return offsetof(OrtApi, KernelContext_GetOutput);
+    case 16: return offsetof(OrtApi, GetTensorTypeAndShape);
+    case 17: return offsetof(OrtApi, ReleaseTensorTypeAndShapeInfo);
+    case 18: return offsetof(OrtApi, GetTensorElementType);
+    case 19: return offsetof(OrtApi, GetDimensionsCount);
+    case 20: return offsetof(OrtApi, GetDimensions);
+    case 21: return offsetof(OrtApi, GetTensorShapeElementCount);
+    case 22: return offsetof(OrtApi, GetTensorMutableData);
+    case 23: return sizeof(OrtCustomOp);
+    case 24: return offsetof(OrtCustomOp, CreateKernelV2);
+    case 25: return offsetof(OrtCustomOp, KernelComputeV2);
+    case 26: return offsetof(OrtCustomOp, ReleaseAliasMap);
+    case 27: return sizeof(OrtAllocator);
+    case 28: return sizeof(OrtApiBase);
+    default: return (size_t)-1;
+    }
+}
+"""
+
+_ORT_ABI_FB_MAIN_C = r"""
+#define LITENPU_ORT_FORCE_FALLBACK_ABI 1
+#include <stddef.h>
+#include <stdio.h>
+#include "litenpu_ort_custom_op.h"
+
+size_t litenpu_test_real_ort_offset(int idx);
+
+int main(void)
+{
+    const size_t fb[] = {
+        offsetof(OrtApi, CreateStatus),
+        offsetof(OrtApi, GetErrorCode),
+        offsetof(OrtApi, GetErrorMessage),
+        offsetof(OrtApi, ReleaseStatus),
+        offsetof(OrtApi, CreateCustomOpDomain),
+        offsetof(OrtApi, ReleaseCustomOpDomain),
+        offsetof(OrtApi, CustomOpDomain_Add),
+        offsetof(OrtApi, AddCustomOpDomain),
+        offsetof(OrtApi, GetAllocatorWithDefaultOptions),
+        offsetof(OrtApi, ReleaseValue),
+        offsetof(OrtApi, KernelInfoGetAttribute_string),
+        offsetof(OrtApi, KernelInfoGetAttribute_tensor),
+        offsetof(OrtApi, KernelContext_GetInputCount),
+        offsetof(OrtApi, KernelContext_GetOutputCount),
+        offsetof(OrtApi, KernelContext_GetInput),
+        offsetof(OrtApi, KernelContext_GetOutput),
+        offsetof(OrtApi, GetTensorTypeAndShape),
+        offsetof(OrtApi, ReleaseTensorTypeAndShapeInfo),
+        offsetof(OrtApi, GetTensorElementType),
+        offsetof(OrtApi, GetDimensionsCount),
+        offsetof(OrtApi, GetDimensions),
+        offsetof(OrtApi, GetTensorShapeElementCount),
+        offsetof(OrtApi, GetTensorMutableData),
+        sizeof(OrtCustomOp),
+        offsetof(OrtCustomOp, CreateKernelV2),
+        offsetof(OrtCustomOp, KernelComputeV2),
+        offsetof(OrtCustomOp, ReleaseAliasMap),
+        sizeof(OrtAllocator),
+        sizeof(OrtApiBase),
+    };
+    size_t i;
+    for (i = 0u; i < sizeof(fb) / sizeof(fb[0]); ++i) {
+        size_t real_off = litenpu_test_real_ort_offset((int)i);
+        if (fb[i] != real_off) {
+            fprintf(stderr, "FAIL ABI offset idx=%zu fallback=%zu real=%zu\n", i, fb[i], real_off);
+            return 1;
+        }
+    }
+    printf("PASS ORT_FALLBACK_ABI_PARITY count=%zu\n", sizeof(fb) / sizeof(fb[0]));
+    return 0;
+}
+"""
+
+_ORT_PLUGIN_SAFETY_C = r"""
+#define LITENPU_ORT_FORCE_FALLBACK_ABI 1
+#include <assert.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "litenpu_ort_custom_op.h"
+
+struct OrtStatus {
+    OrtErrorCode code;
+    char msg[256];
+};
+struct OrtSessionOptions {
+    OrtCustomOpDomain *domains[8];
+    size_t num_domains;
+};
+struct OrtCustomOpDomain {
+    char name[64];
+    const OrtCustomOp *ops[4];
+    size_t num_ops;
+};
+struct OrtTensorTypeAndShapeInfo {
+    ONNXTensorElementDataType dtype;
+    size_t ndim;
+    int64_t dims[4];
+};
+struct OrtValue {
+    struct OrtTensorTypeAndShapeInfo tsi;
+    void *data;
+    bool owns_data;
+};
+struct OrtKernelInfo {
+    const uint8_t *pkg;
+    size_t pkg_len;
+};
+struct OrtKernelContext {
+    size_t num_in;
+    size_t num_out;
+    OrtValue *ins[2];
+    OrtValue *outs[2];
+};
+
+static size_t g_domains_created = 0u;
+
+static OrtStatus *ORT_API_CALL s_create_status(OrtErrorCode code, const char *msg)
+{
+    OrtStatus *st = (OrtStatus *)calloc(1u, sizeof(*st));
+    if (st != NULL) {
+        st->code = code;
+        snprintf(st->msg, sizeof(st->msg), "%s", (msg != NULL) ? msg : "");
+    }
+    return st;
+}
+static OrtErrorCode ORT_API_CALL s_err_code(const OrtStatus *s) { return s ? s->code : ORT_OK; }
+static const char *ORT_API_CALL s_err_msg(const OrtStatus *s) { return s ? s->msg : ""; }
+static void ORT_API_CALL s_rel_status(OrtStatus *s) { free(s); }
+static OrtStatus *ORT_API_CALL s_create_dom(const char *name, OrtCustomOpDomain **out)
+{
+    OrtCustomOpDomain *d = (OrtCustomOpDomain *)calloc(1u, sizeof(*d));
+    snprintf(d->name, sizeof(d->name), "%s", name);
+    *out = d;
+    g_domains_created += 1u;
+    return NULL;
+}
+static void ORT_API_CALL s_rel_dom(OrtCustomOpDomain *d) { free(d); }
+static OrtStatus *ORT_API_CALL s_dom_add(OrtCustomOpDomain *d, const OrtCustomOp *op)
+{
+    d->ops[d->num_ops++] = op;
+    return NULL;
+}
+static OrtStatus *ORT_API_CALL s_add_dom(OrtSessionOptions *opts, OrtCustomOpDomain *d)
+{
+    opts->domains[opts->num_domains++] = d;
+    return NULL;
+}
+static OrtStatus *ORT_API_CALL s_get_attr_str(const OrtKernelInfo *info, const char *name, char *out, size_t *sz)
+{
+    if (strcmp(name, "device_uri") == 0) {
+        const char *u = "mock://?features=0x3&onchip_kb=64";
+        size_t n = strlen(u) + 1u;
+        if (out == NULL) { *sz = n; return NULL; }
+        memcpy(out, u, n); *sz = n; return NULL;
+    }
+    if (strcmp(name, "litenpu_pkg_blob") == 0) {
+        size_t n = info->pkg_len + 1u;
+        if (out == NULL) { *sz = n; return NULL; }
+        memcpy(out, info->pkg, info->pkg_len);
+        out[info->pkg_len] = '\0';
+        *sz = n;
+        return NULL;
+    }
+    return s_create_status(ORT_FAIL, "missing");
+}
+static OrtStatus *ORT_API_CALL s_in_cnt(const OrtKernelContext *c, size_t *o) { *o = c->num_in; return NULL; }
+static OrtStatus *ORT_API_CALL s_out_cnt(const OrtKernelContext *c, size_t *o) { *o = c->num_out; return NULL; }
+static OrtStatus *ORT_API_CALL s_get_in(const OrtKernelContext *c, size_t i, const OrtValue **o) { *o = c->ins[i]; return NULL; }
+static OrtStatus *ORT_API_CALL s_get_out(OrtKernelContext *c, size_t i, const int64_t *dims, size_t nd, OrtValue **o)
+{
+    OrtValue *v = (OrtValue *)calloc(1u, sizeof(*v));
+    size_t elems = 1u, d;
+    v->tsi.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    v->tsi.ndim = nd;
+    for (d = 0u; d < nd; ++d) { v->tsi.dims[d] = dims[d]; elems *= (size_t)dims[d]; }
+    v->data = calloc(elems, sizeof(float));
+    v->owns_data = true;
+    c->outs[i] = v;
+    *o = v;
+    return NULL;
+}
+static OrtStatus *ORT_API_CALL s_get_tsi(const OrtValue *v, OrtTensorTypeAndShapeInfo **o)
+{
+    OrtTensorTypeAndShapeInfo *t = (OrtTensorTypeAndShapeInfo *)malloc(sizeof(*t));
+    *t = v->tsi;
+    *o = t;
+    return NULL;
+}
+static void ORT_API_CALL s_rel_tsi(OrtTensorTypeAndShapeInfo *t) { free(t); }
+static OrtStatus *ORT_API_CALL s_get_et(const OrtTensorTypeAndShapeInfo *t, ONNXTensorElementDataType *o) { *o = t->dtype; return NULL; }
+static OrtStatus *ORT_API_CALL s_get_dc(const OrtTensorTypeAndShapeInfo *t, size_t *o) { *o = t->ndim; return NULL; }
+static OrtStatus *ORT_API_CALL s_get_dims(const OrtTensorTypeAndShapeInfo *t, int64_t *d, size_t n)
+{
+    memcpy(d, t->dims, n * sizeof(int64_t));
+    return NULL;
+}
+static OrtStatus *ORT_API_CALL s_get_cnt(const OrtTensorTypeAndShapeInfo *t, size_t *o)
+{
+    size_t i, tot = 1u;
+    for (i = 0u; i < t->ndim; ++i) tot *= (size_t)t->dims[i];
+    *o = tot;
+    return NULL;
+}
+static OrtStatus *ORT_API_CALL s_get_data(OrtValue *v, void **o) { *o = v->data; return NULL; }
+
+static const OrtApi g_s_api = {
+    .CreateStatus                   = s_create_status,
+    .GetErrorCode                   = s_err_code,
+    .GetErrorMessage                = s_err_msg,
+    .ReleaseStatus                  = s_rel_status,
+    .CreateCustomOpDomain           = s_create_dom,
+    .ReleaseCustomOpDomain          = s_rel_dom,
+    .CustomOpDomain_Add             = s_dom_add,
+    .AddCustomOpDomain              = s_add_dom,
+    .KernelInfoGetAttribute_string  = s_get_attr_str,
+    .KernelContext_GetInputCount    = s_in_cnt,
+    .KernelContext_GetOutputCount   = s_out_cnt,
+    .KernelContext_GetInput         = s_get_in,
+    .KernelContext_GetOutput        = s_get_out,
+    .GetTensorTypeAndShape          = s_get_tsi,
+    .ReleaseTensorTypeAndShapeInfo  = s_rel_tsi,
+    .GetTensorElementType           = s_get_et,
+    .GetDimensionsCount             = s_get_dc,
+    .GetDimensions                  = s_get_dims,
+    .GetTensorShapeElementCount     = s_get_cnt,
+    .GetTensorMutableData           = s_get_data,
+};
+static const OrtApiBase g_s_base = {
+    .GetApi = (const OrtApi *(ORT_API_CALL *)(uint32_t))(void *)((uintptr_t)&s_create_status), /* overridden below */
+    .GetVersionString = NULL
+};
+static const OrtApi *ORT_API_CALL s_get_api(uint32_t v) { (void)v; return &g_s_api; }
+
+typedef struct {
+    const OrtCustomOp *op;
+    void *kernel;
+    const float *in_fp;
+    const float *ref_fp;
+    size_t elems;
+    size_t in_bytes;
+} thread_ctx_t;
+
+static void *worker_run(void *arg)
+{
+    thread_ctx_t *tc = (thread_ctx_t *)arg;
+    int iter;
+    for (iter = 0; iter < 8; ++iter) {
+        struct OrtValue inv;
+        struct OrtKernelContext ctx;
+        OrtStatus *st;
+        memset(&inv, 0, sizeof(inv));
+        inv.tsi.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        inv.tsi.ndim = 4u;
+        inv.tsi.dims[0] = 1; inv.tsi.dims[1] = 16; inv.tsi.dims[2] = 4; inv.tsi.dims[3] = 4;
+        inv.data = (void *)(uintptr_t)tc->in_fp;
+
+        memset(&ctx, 0, sizeof(ctx));
+        if ((iter & 1) == 0) {
+            ctx.num_in = 1u;
+            ctx.num_out = 1u;
+            ctx.ins[0] = &inv;
+            st = tc->op->KernelComputeV2(tc->kernel, &ctx);
+            assert(st == NULL && ctx.outs[0] != NULL);
+            assert(memcmp(ctx.outs[0]->data, tc->ref_fp, tc->elems * sizeof(float)) == 0);
+            free(ctx.outs[0]->data);
+            free(ctx.outs[0]);
+        } else {
+            ctx.num_in = 0u;
+            ctx.num_out = 1u;
+            st = tc->op->KernelComputeV2(tc->kernel, &ctx);
+            assert(st != NULL);
+            assert(s_err_code(st) != ORT_OK);
+            s_rel_status(st);
+        }
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    void *dl;
+    OrtStatus *(ORT_API_CALL *reg)(OrtSessionOptions *, const OrtApiBase *);
+    OrtApiBase base;
+    OrtSessionOptions opts[6];
+    OrtStatus *st;
+    const OrtCustomOp *op = NULL;
+    struct OrtKernelInfo kinfo;
+    void *kernel = NULL;
+    FILE *fp;
+    long pkg_sz, in_sz, ref_sz;
+    uint8_t *pkg;
+    float *in_fp, *ref_fp;
+    pthread_t th[4];
+    thread_ctx_t tc;
+    int i;
+
+    if (argc != 5) return 2;
+    dl = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    assert(dl != NULL);
+    *(void **)(&reg) = dlsym(dl, "RegisterCustomOps");
+    assert(reg != NULL);
+
+    base = g_s_base;
+    base.GetApi = s_get_api;
+
+    /* P3: RegisterCustomOps(NULL, ...) must return an error status, not NULL */
+    st = reg(NULL, &base);
+    assert(st != NULL && s_err_code(st) != ORT_OK);
+    s_rel_status(st);
+
+    /* P3: Repeated RegisterCustomOps reuses cached domain (only 1 created) */
+    for (i = 0; i < 6; ++i) {
+        memset(&opts[i], 0, sizeof(opts[i]));
+        st = reg(&opts[i], &base);
+        assert(st == NULL);
+    }
+    assert(g_domains_created == 1u);
+    assert(opts[0].domains[0] == opts[5].domains[0]);
+    op = opts[0].domains[0]->ops[0];
+
+    fp = fopen(argv[2], "rb"); assert(fp); fseek(fp, 0, SEEK_END); pkg_sz = ftell(fp); rewind(fp);
+    pkg = (uint8_t *)malloc((size_t)pkg_sz); assert(fread(pkg, 1u, (size_t)pkg_sz, fp) == (size_t)pkg_sz); fclose(fp);
+    fp = fopen(argv[3], "rb"); assert(fp); fseek(fp, 0, SEEK_END); in_sz = ftell(fp); rewind(fp);
+    in_fp = (float *)malloc((size_t)in_sz); assert(fread(in_fp, 1u, (size_t)in_sz, fp) == (size_t)in_sz); fclose(fp);
+    fp = fopen(argv[4], "rb"); assert(fp); fseek(fp, 0, SEEK_END); ref_sz = ftell(fp); rewind(fp);
+    ref_fp = (float *)malloc((size_t)ref_sz); assert(fread(ref_fp, 1u, (size_t)ref_sz, fp) == (size_t)ref_sz); fclose(fp);
+
+    kinfo.pkg = pkg;
+    kinfo.pkg_len = (size_t)pkg_sz;
+    st = op->CreateKernelV2(op, &g_s_api, &kinfo, &kernel);
+    assert(st == NULL && kernel != NULL);
+
+    /* P3: KernelComputeV2(kernel, NULL) must return an error status, not NULL */
+    st = op->KernelComputeV2(kernel, NULL);
+    assert(st != NULL && s_err_code(st) != ORT_OK);
+    s_rel_status(st);
+
+    tc.op = op; tc.kernel = kernel; tc.in_fp = in_fp; tc.ref_fp = ref_fp;
+    tc.elems = (size_t)ref_sz / sizeof(float); tc.in_bytes = (size_t)in_sz;
+    for (i = 0; i < 4; ++i) assert(pthread_create(&th[i], NULL, worker_run, &tc) == 0);
+    for (i = 0; i < 4; ++i) assert(pthread_join(th[i], NULL) == 0);
+
+    op->KernelDestroy(kernel);
+    dlclose(dl);
+    free(pkg); free(in_fp); free(ref_fp);
+    printf("PASS ORT_PLUGIN_SAFETY_AND_THREADS\n");
+    return 0;
+}
+"""
+
 
 # 4b. ExecuTorch C++17 Backend Test Harness (links liblitenpu_et.a + liblitenpu.a) -----------------
 
@@ -2125,6 +2509,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 cc,
                 "-std=c99",
                 "-D_POSIX_C_SOURCE=200809L",
+                "-DLITENPU_ORT_FORCE_FALLBACK_ABI=1",
                 "-O1",
                 "-g",
                 "-fsanitize=address,undefined",
@@ -2185,6 +2570,220 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             self.assertIn("PASS ORT_PLUGIN_RUNNER_C", rc_run.stdout)
             self.assertIn("0-ULP", rc_run.stdout)
 
+        # (A2b) ASAN+UBSAN negative early-error paths (uninit kctx check), overflow pkg, NaN & signed INT8 diff
+        for label, extra_args in [
+            (
+                "absent_uri",
+                [
+                    "--plugin", str(drv_out / "liblitenpu_ort.so"),
+                    "--pkg", str(ort_pkg_p),
+                    "--in", str(ort_fp_in_p),
+                    "--uri", "npu://15",
+                ],
+            ),
+            (
+                "missing_pkg",
+                [
+                    "--plugin", str(drv_out / "liblitenpu_ort.so"),
+                    "--pkg", str(work / "does_not_exist.pkg.bin"),
+                    "--in", str(ort_fp_in_p),
+                    "--uri", "mock://?features=0x3&onchip_kb=64",
+                ],
+            ),
+        ]:
+            neg_proc = subprocess.run(
+                [str(ort_runner_c_bin), *extra_args],
+                env=_sanitizer_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertNotEqual(neg_proc.returncode, 0, f"Expected failure on {label}, got 0")
+            self.assertNotIn("AddressSanitizer", neg_proc.stderr)
+            self.assertNotIn("UndefinedBehaviorSanitizer", neg_proc.stderr)
+
+        # Malformed package with 32-bit wrap-around offsets must fail cleanly without OOB read
+        bad_pkg_hdr = bytearray(ort_pkg_bytes[:64])
+        struct.pack_into("<IIII", bad_pkg_hdr, 44, 0xFFFFFFF0, 0x100, 0, 0)
+        bad_pkg_p = work / "bad_overflow.pkg.bin"
+        bad_pkg_p.write_bytes(bytes(bad_pkg_hdr) + ort_pkg_bytes[64:])
+        bad_proc = subprocess.run(
+            [
+                str(ort_runner_c_bin),
+                "--plugin", str(drv_out / "liblitenpu_ort.so"),
+                "--pkg", str(bad_pkg_p),
+                "--in", str(ort_fp_in_p),
+                "--uri", "mock://?features=0x3&onchip_kb=64",
+            ],
+            env=_sanitizer_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(bad_proc.returncode, 0)
+        self.assertNotIn("AddressSanitizer", bad_proc.stderr)
+
+        # NaN reference must fail even when --tol > 0.0
+        nan_ref = sub_out_fp.copy().reshape(-1)
+        nan_ref[0] = np.float32(np.nan)
+        nan_ref_p = work / "ort_ref_nan.bin"
+        nan_ref_p.write_bytes(nan_ref.tobytes())
+        nan_proc = subprocess.run(
+            [
+                str(ort_runner_c_bin),
+                "--plugin", str(drv_out / "liblitenpu_ort.so"),
+                "--pkg", str(ort_pkg_p),
+                "--in", str(ort_fp_in_p),
+                "--ref", str(nan_ref_p),
+                "--uri", "mock://?features=0x3&onchip_kb=64",
+                "--tol", "1.0",
+            ],
+            env=_sanitizer_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(nan_proc.returncode, 0, f"NaN ref unexpectedly passed:\n{nan_proc.stdout}")
+        self.assertIn("NaN", nan_proc.stderr)
+
+        # Signed INT8 tolerance: -1 vs 0 (or negative vs 0) must use signed diff <= tol, not uint8 255
+        got_i8 = ort_ref_q.view(np.int8).copy()
+        neg_idx = next((idx for idx, val in enumerate(got_i8) if -100 <= int(val) < 0), None)
+        if neg_idx is not None:
+            q_in_nchw_i8 = np.ascontiguousarray(q_in.transpose(2, 0, 1)[None, ...], dtype=np.int8)
+            ort_in_i8_nchw_p = work / "ort_in_i8_nchw.bin"
+            ort_in_i8_nchw_p.write_bytes(q_in_nchw_i8.tobytes())
+            ref_i8_tol = got_i8.copy()
+            ref_i8_tol[neg_idx] = 0
+            tol_val = abs(int(got_i8[neg_idx]))
+            ref_i8_tol_p = work / "ort_ref_i8_tol.bin"
+            ref_i8_tol_p.write_bytes(ref_i8_tol.view(np.uint8).tobytes())
+            i8_tol_proc = subprocess.run(
+                [
+                    str(ort_runner_c_bin),
+                    "--plugin", str(drv_out / "liblitenpu_ort.so"),
+                    "--pkg", str(ort_pkg_p),
+                    "--in", str(ort_in_i8_nchw_p),
+                    "--ref", str(ref_i8_tol_p),
+                    "--in-dtype", "int8",
+                    "--out-dtype", "int8",
+                    "--uri", "mock://?features=0x3&onchip_kb=64",
+                    "--tol", str(tol_val),
+                ],
+                env=_sanitizer_env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            self.assertEqual(
+                i8_tol_proc.returncode,
+                0,
+                f"Signed INT8 --tol failed (rc={i8_tol_proc.returncode}):\n{i8_tol_proc.stdout}\n{i8_tol_proc.stderr}",
+            )
+
+        # (A2c) Thread-safety, NULL-context/NULL-options error status, and domain caching under ASAN+UBSAN
+        safety_c = work / "ort_plugin_safety.c"
+        safety_bin = work / "ort_plugin_safety"
+        safety_c.write_text(_ORT_PLUGIN_SAFETY_C, encoding="utf-8")
+        safety_comp = subprocess.run(
+            [
+                cc,
+                "-std=c99",
+                "-D_POSIX_C_SOURCE=200809L",
+                "-O1",
+                "-g",
+                "-fsanitize=address,undefined",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{inc_dir}",
+                f"-I{ort_inc}",
+                str(safety_c),
+                "-ldl",
+                "-pthread",
+                "-lm",
+                "-o",
+                str(safety_bin),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(safety_comp.returncode, 0, f"safety compile failed:\n{safety_comp.stderr}")
+        safety_proc = subprocess.run(
+            [
+                str(safety_bin),
+                str(drv_out / "liblitenpu_ort.so"),
+                str(ort_pkg_p),
+                str(ort_fp_in_p),
+                str(ort_fp_ref_p),
+            ],
+            env=_sanitizer_env(),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            safety_proc.returncode,
+            0,
+            f"ORT plugin safety/thread test failed:\n{safety_proc.stdout}\n{safety_proc.stderr}",
+        )
+        self.assertIn("PASS ORT_PLUGIN_SAFETY_AND_THREADS", safety_proc.stdout)
+
+        # (A2d) Compile-time offsetof parity check of fallback struct OrtApi vs real ORT C header (when present)
+        has_real_ort_hdr = subprocess.run(
+            [
+                cc,
+                "-E",
+                "-x",
+                "c",
+                "-",
+                "-o",
+                "/dev/null",
+            ],
+            input=(
+                "#if defined(__has_include) && "
+                "(__has_include(<onnxruntime_c_api.h>) || __has_include(<onnxruntime/onnxruntime_c_api.h>))\n"
+                "int ok;\n#else\n#error missing\n#endif\n"
+            ),
+            capture_output=True,
+            text=True,
+            check=False,
+        ).returncode == 0
+        if has_real_ort_hdr:
+            abi_real_c = work / "ort_abi_real.c"
+            abi_fb_c = work / "ort_abi_fb.c"
+            abi_chk_bin = work / "ort_abi_chk"
+            abi_real_c.write_text(_ORT_ABI_REAL_TU_C, encoding="utf-8")
+            abi_fb_c.write_text(_ORT_ABI_FB_MAIN_C, encoding="utf-8")
+            abi_comp = subprocess.run(
+                [
+                    cc,
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    f"-I{inc_dir}",
+                    f"-I{ort_inc}",
+                    str(abi_real_c),
+                    str(abi_fb_c),
+                    "-o",
+                    str(abi_chk_bin),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(abi_comp.returncode, 0, f"ORT fallback ABI check compile failed:\n{abi_comp.stderr}")
+            abi_run = subprocess.run([str(abi_chk_bin)], capture_output=True, text=True, check=False)
+            self.assertEqual(abi_run.returncode, 0, f"ORT fallback ABI mismatch:\n{abi_run.stdout}\n{abi_run.stderr}")
+            self.assertIn("PASS ORT_FALLBACK_ABI_PARITY", abi_run.stdout)
+
         # --- (A3) Real onnxruntime.InferenceSession E2E (when onnxruntime is installed) ---
         try:
             import onnxruntime as _ort  # noqa: F401
@@ -2215,18 +2814,294 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             noasan_plugin = work / "drv_noasan" / "driver" / "liblitenpu_ort.so"
             self.assertTrue(noasan_plugin.is_file())
 
-            from adapters.onnxruntime.run_ort_litenpu import _emulate_partitioned_model_reference
-
-            sess_opts0 = _ort.SessionOptions()
-            sess_opts0.register_custom_ops_library(str(noasan_plugin))
-            sess0 = _ort.InferenceSession(
-                part_model.SerializeToString(),
-                sess_options=sess_opts0,
-                providers=["CPUExecutionProvider"],
+            # Also build fallback-ABI plugin (LITENPU_ORT_FORCE_FALLBACK_ABI=1) and verify real ORT compatibility!
+            drv_fb_rel = os.path.relpath(work / "drv_fb_abi", _REPO_ROOT)
+            mk_fb = subprocess.run(
+                [
+                    "make",
+                    "-C",
+                    str(_REPO_ROOT / "driver"),
+                    "all",
+                    "ort_plugin",
+                    f"CC={cc}",
+                    f"LITENPU_BUILD_DIR={drv_fb_rel}",
+                    "EXTRA_CFLAGS=-DLITENPU_ORT_FORCE_FALLBACK_ABI=1",
+                    f"-j{os.cpu_count() or 4}",
+                ],
+                cwd=str(_REPO_ROOT),
+                env=_tool_env(),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
             )
-            ref_mixed = _emulate_partitioned_model_reference(part_model, {"X": x_fp}, cfg_cnn)[0]
-            got_mixed = np.asarray(sess0.run(["Y"], {"X": x_fp})[0], dtype=np.float32)
-            self.assertEqual(float(np.max(np.abs(got_mixed - ref_mixed))), 0.0)
+            self.assertEqual(mk_fb.returncode, 0, f"fallback-ABI ort_plugin build failed:\n{mk_fb.stderr}")
+            fb_plugin = work / "drv_fb_abi" / "driver" / "liblitenpu_ort.so"
+            self.assertTrue(fb_plugin.is_file())
+
+            from adapters.onnxruntime.run_ort_litenpu import (
+                _emulate_partitioned_model_reference,
+                _max_abs_diff_checked,
+            )
+
+            for plugin_so in (noasan_plugin, fb_plugin):
+                sess_opts0 = _ort.SessionOptions()
+                sess_opts0.graph_optimization_level = _ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                sess_opts0.register_custom_ops_library(str(plugin_so))
+                sess0 = _ort.InferenceSession(
+                    part_model.SerializeToString(),
+                    sess_options=sess_opts0,
+                    providers=["CPUExecutionProvider"],
+                )
+                ref_mixed = _emulate_partitioned_model_reference(part_model, {"X": x_fp}, cfg_cnn)[0]
+                got_mixed = np.asarray(sess0.run(["Y"], {"X": x_fp})[0], dtype=np.float32)
+                self.assertEqual(float(np.max(np.abs(got_mixed - ref_mixed))), 0.0)
+
+            # Verify _max_abs_diff_checked rejects NaN cleanly
+            with self.assertRaises(ValueError):
+                _max_abs_diff_checked(np.array([np.nan], dtype=np.float32), np.array([0.0], dtype=np.float32))
+
+            # (A3b) Multi-segment QDQ (top-placed weight DQs), branching graph toposort, 4D-NCHW & INT8-output 0-ULP
+            rng_p3 = np.random.default_rng(77)
+
+            # 1. Multi-segment Conv0 -> PRelu -> Conv1 with weight DQs hoisted to front of graph.node
+            bm = OnnxQDQGraphBuilder("multi_seg_qdq", act_dtype=DType.INT8)
+            xm_dq = bm.qdq("X", "in", 0.03, -4)
+            cm0 = bm.conv2d(rng_p3, xm_dq, "c0", 16, 16, kh=3, kw=3, pad=1, act="relu")
+            slm = bm.const("sl", rng_p3.uniform(0.1, 0.3, size=(16, 1, 1)).astype(np.float32))
+            bm.nodes.append(helper.make_node("PRelu", [cm0, slm], ["pr"], name="cpu_prelu"))
+            prm_dq = bm.qdq("pr", "mid", 0.035, -3)
+            cm1 = bm.conv2d(rng_p3, prm_dq, "c1", 16, 16, kh=3, kw=3, pad=1, act="relu")
+            m_multi = bm.finalize("X", (1, 16, 4, 4), cm1, (1, 16, 4, 4))
+            init_set_m = {i.name for i in m_multi.graph.initializer}
+            cdqs = [
+                n for n in m_multi.graph.node
+                if n.op_type == "DequantizeLinear" and all((not x) or (x in init_set_m) for x in n.input)
+            ]
+            non_cdqs = [n for n in m_multi.graph.node if n not in cdqs]
+            del m_multi.graph.node[:]
+            m_multi.graph.node.extend(cdqs + non_cdqs)
+            part_multi = partition_onnx_for_litenpu(
+                m_multi,
+                hw_config=cfg_cnn,
+                fallback_policy="disabled",
+                device_uri="mock://?features=0x3&onchip_kb=64",
+            )
+            onnx.checker.check_model(part_multi)
+            multi_custom = [
+                n for n in part_multi.graph.node
+                if n.domain == LITENPU_CUSTOM_OP_DOMAIN and n.op_type == LITENPU_CUSTOM_OP_NAME
+            ]
+            self.assertEqual(len(multi_custom), 2, f"Expected 2 subgraphs, got {len(multi_custom)}")
+
+            # Also check policy normalization (" AUTO " -> "auto_cpu")
+            part_pol = partition_onnx_for_litenpu(
+                m_multi,
+                hw_config=cfg_cnn,
+                fallback_policy=" AUTO ",
+                device_uri="mock://?features=0x3&onchip_kb=64",
+            )
+            pol_norm_attr = next(a.s.decode("utf-8") for a in part_pol.graph.node[0].attribute if a.name == "fallback_policy")
+            self.assertEqual(pol_norm_attr, "auto_cpu")
+
+            # 2. Branching DAG where Conv1 is placed after PRelu in source graph (must be toposorted cleanly)
+            bb = OnnxQDQGraphBuilder("branching_qdq", act_dtype=DType.INT8)
+            xb_dq = bb.qdq("X", "in", 0.03, -4)
+            b0 = bb.conv2d(rng_p3, xb_dq, "b0", 16, 16, kh=3, kw=3, pad=1, act="relu")
+            slb = bb.const("slb", rng_p3.uniform(0.1, 0.3, size=(16, 1, 1)).astype(np.float32))
+            bb.nodes.append(helper.make_node("PRelu", [b0, slb], ["b0_pr"], name="cpu_prelu"))
+            b1 = bb.conv2d(rng_p3, xb_dq, "b1", 16, 16, kh=3, kw=3, pad=1, act="relu")
+            b0_pr_dq = bb.qdq("b0_pr", "b0_pr_q", 0.035, -3)
+            b1_dq = bb.qdq(b1, "b1_q", 0.035, -3)
+            bb.nodes.append(helper.make_node("Add", [b0_pr_dq, b1_dq], ["sum_fp"], name="merge_add"))
+            yb = bb.qdq("sum_fp", "out", 0.04, -2)
+            m_branch = bb.finalize("X", (1, 16, 4, 4), yb, (1, 16, 4, 4))
+            part_branch = partition_onnx_for_litenpu(
+                m_branch,
+                hw_config=cfg_cnn,
+                fallback_policy="disabled",
+                device_uri="mock://?features=0x3&onchip_kb=64",
+            )
+            onnx.checker.check_model(part_branch)
+
+            # 3. Quantized INT8 4D-NCHW input & output subgraph
+            bq = OnnxQDQGraphBuilder("quant_nchw_i8", act_dtype=DType.INT8)
+            bq_si = bq.const("si", np.float32(0.03))
+            bq_zi = bq.const("zi", np.int8(-4))
+            bq.nodes.append(helper.make_node("DequantizeLinear", ["X", bq_si, bq_zi], ["xq_dq"], name="in_dql"))
+            cq = bq.conv2d(rng_p3, "xq_dq", "cq", 16, 16, kh=3, kw=3, pad=1, act="relu")
+            bq_so = bq.const("so", np.float32(0.04))
+            bq_zo = bq.const("zo", np.int8(-5))
+            bq.nodes.append(helper.make_node("QuantizeLinear", [cq, bq_so, bq_zo], ["Y"], name="out_ql"))
+            gq = helper.make_graph(
+                bq.nodes,
+                "quant_nchw_i8",
+                [helper.make_tensor_value_info("X", TensorProto.INT8, [1, 16, 4, 4])],
+                [helper.make_tensor_value_info("Y", TensorProto.INT8, [1, 16, 4, 4])],
+                initializer=bq.inits,
+            )
+            mq = helper.make_model(gq, opset_imports=[helper.make_opsetid("", 21)])
+            mq.ir_version = 10
+            part_q = partition_onnx_for_litenpu(
+                mq,
+                hw_config=cfg_cnn,
+                fallback_policy="disabled",
+                device_uri="mock://?features=0x3&onchip_kb=64",
+            )
+            onnx.checker.check_model(part_q)
+
+            x4_fp_test = rng_p3.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32)
+            x4_i8_test = rng_p3.integers(-60, 60, size=(1, 16, 4, 4), dtype=np.int8)
+            for pm_label, pm, feed_dict in [
+                ("multi_seg_4d", part_multi, {"X": x4_fp_test}),
+                ("branching_4d", part_branch, {"X": x4_fp_test}),
+                ("quant_i8_4d", part_q, {"X": x4_i8_test}),
+            ]:
+                so_p3 = _ort.SessionOptions()
+                so_p3.graph_optimization_level = _ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+                so_p3.register_custom_ops_library(str(fb_plugin))
+                sess_p3 = _ort.InferenceSession(
+                    pm.SerializeToString(),
+                    sess_options=so_p3,
+                    providers=["CPUExecutionProvider"],
+                )
+                got_p3 = np.asarray(sess_p3.run(["Y"], feed_dict)[0])
+                ref_p3 = np.asarray(_emulate_partitioned_model_reference(pm, feed_dict, cfg_cnn)[0])
+                self.assertEqual(got_p3.dtype, ref_p3.dtype, f"{pm_label} dtype mismatch")
+                self.assertEqual(got_p3.shape, ref_p3.shape, f"{pm_label} shape mismatch")
+                self.assertEqual(
+                    _max_abs_diff_checked(got_p3, ref_p3),
+                    0.0,
+                    f"{pm_label} 0-ULP mismatch",
+                )
+
+            # (A3c) adapters/onnxruntime/Makefile repo-relative OUT_DIR == DRV_DIR + C++17 ort_runner NaN/INT8 checks
+            ort_mk_dir = work / "ort_mk_rel"
+            ort_mk_rel = os.path.relpath(ort_mk_dir, _REPO_ROOT)
+            mk_ort = subprocess.run(
+                [
+                    "make",
+                    "-C",
+                    str(_REPO_ROOT / "adapters" / "onnxruntime"),
+                    f"OUT_DIR={ort_mk_rel}",
+                    f"CC={cc}",
+                    f"CXX={cxx}",
+                    "all",
+                    f"-j{os.cpu_count() or 4}",
+                ],
+                cwd=str(_REPO_ROOT),
+                env=_tool_env(),
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(mk_ort.returncode, 0, f"adapters/onnxruntime/Makefile failed:\n{mk_ort.stderr}")
+            self.assertTrue((ort_mk_dir / "liblitenpu_ort.so").is_file())
+            self.assertTrue((ort_mk_dir / "ort_plugin_runner_c").is_file())
+
+            ort_cpp_bin = ort_mk_dir / "ort_runner"
+            if ort_cpp_bin.is_file():
+                pm_onnx = work / "ort_cpp_multi.onnx"
+                pm_in = work / "ort_cpp_multi_in.bin"
+                pm_ref = work / "ort_cpp_multi_ref.bin"
+                pm_nan = work / "ort_cpp_multi_nan.bin"
+                onnx.save(part_multi, str(pm_onnx))
+                # Clamp default ONNX opset/ir_version for older system C++ libonnxruntime.so (e.g. 1.21 <= opset 22)
+                pm_compat = onnx.ModelProto()
+                pm_compat.CopyFrom(part_multi)
+                for _op in pm_compat.opset_import:
+                    if _op.domain in ("", "ai.onnx") and _op.version > 21:
+                        _op.version = 21
+                pm_compat.ir_version = min(int(pm_compat.ir_version), 10)
+                onnx.save(pm_compat, str(pm_onnx))
+                pm_in.write_bytes(np.ascontiguousarray(x4_fp_test, dtype=np.float32).tobytes())
+                ref_multi_fp = np.ascontiguousarray(
+                    _emulate_partitioned_model_reference(part_multi, {"X": x4_fp_test}, cfg_cnn)[0],
+                    dtype=np.float32,
+                )
+                pm_ref.write_bytes(ref_multi_fp.tobytes())
+                nan_arr = ref_multi_fp.copy().reshape(-1)
+                nan_arr[0] = np.float32(np.nan)
+                pm_nan.write_bytes(nan_arr.tobytes())
+
+                cpp_ok = subprocess.run(
+                    [
+                        str(ort_cpp_bin),
+                        "--model", str(pm_onnx),
+                        "--plugin", str(ort_mk_dir / "liblitenpu_ort.so"),
+                        "--input", str(pm_in),
+                        "--ref", str(pm_ref),
+                        "--disable-fusion",
+                        "--tol", "0.0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(cpp_ok.returncode, 0, f"ort_runner failed:\n{cpp_ok.stdout}\n{cpp_ok.stderr}")
+                self.assertIn("PASS ORT_RUNNER", cpp_ok.stdout)
+
+                cpp_nan = subprocess.run(
+                    [
+                        str(ort_cpp_bin),
+                        "--model", str(pm_onnx),
+                        "--plugin", str(ort_mk_dir / "liblitenpu_ort.so"),
+                        "--input", str(pm_in),
+                        "--ref", str(pm_nan),
+                        "--disable-fusion",
+                        "--tol", "1.0",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertNotEqual(cpp_nan.returncode, 0, f"ort_runner NaN unexpectedly passed:\n{cpp_nan.stdout}")
+                self.assertIn("NaN", cpp_nan.stderr)
+
+                pq_onnx = work / "ort_cpp_quant.onnx"
+                pq_in = work / "ort_cpp_quant_in.bin"
+                pq_ref = work / "ort_cpp_quant_ref.bin"
+                pq_compat = onnx.ModelProto()
+                pq_compat.CopyFrom(part_q)
+                for _op in pq_compat.opset_import:
+                    if _op.domain in ("", "ai.onnx") and _op.version > 21:
+                        _op.version = 21
+                pq_compat.ir_version = min(int(pq_compat.ir_version), 10)
+                onnx.save(pq_compat, str(pq_onnx))
+                pq_in.write_bytes(np.ascontiguousarray(x4_i8_test, dtype=np.int8).tobytes())
+                ref_q_i8 = np.ascontiguousarray(
+                    _emulate_partitioned_model_reference(part_q, {"X": x4_i8_test}, cfg_cnn)[0],
+                    dtype=np.int8,
+                ).reshape(-1)
+                neg_q_idx = next((idx for idx, val in enumerate(ref_q_i8) if -100 <= int(val) < 0), None)
+                if neg_q_idx is not None:
+                    tol_q = abs(int(ref_q_i8[neg_q_idx]))
+                    ref_q_tol = ref_q_i8.copy()
+                    ref_q_tol[neg_q_idx] = 0
+                    pq_ref.write_bytes(ref_q_tol.tobytes())
+                    cpp_i8 = subprocess.run(
+                        [
+                            str(ort_cpp_bin),
+                            "--model", str(pq_onnx),
+                            "--plugin", str(ort_mk_dir / "liblitenpu_ort.so"),
+                            "--input", str(pq_in),
+                            "--ref", str(pq_ref),
+                            "--disable-fusion",
+                            "--tol", str(tol_q),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        cpp_i8.returncode,
+                        0,
+                        f"ort_runner signed INT8 --tol failed:\n{cpp_i8.stdout}\n{cpp_i8.stderr}",
+                    )
 
             # Strict non-fallback on absent card URI (must NOT fall back to mock://)
             part_abs = partition_onnx_for_litenpu(

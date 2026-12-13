@@ -16,6 +16,9 @@ from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
     IO_DIR_STATE_INOUT,
+    IO_LAYOUT_NCL,
+    IO_LAYOUT_NCHW,
+    IO_LAYOUT_RAW,
     LITENPU_PKG_ABI_VERSION,
     LITENPU_ALIGN_BYTES,
     LITENPU_PKG_MAGIC,
@@ -332,13 +335,21 @@ def compute_layer_ops(layer_descs: list[LayerDesc], tile_m: int = 16) -> dict:
     }
 
 
+_IO_LAYOUT_NAMES = {
+    IO_LAYOUT_RAW:  "RAW",
+    IO_LAYOUT_NCHW: "NCHW",
+    IO_LAYOUT_NCL:  "NCL",
+}
+
+
 def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len: int) -> dict:
     """Build JSON-serializable compilation metadata dictionary."""
     req_f = header.required_features
 
     def _io_meta(b) -> dict:
-        ndim = max(1, min(4, int(b.ndim)))
-        shape = [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim]
+        ndim        = max(1, min(4, int(b.ndim)))
+        shape       = [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim]
+        layout_code = int(b.layout)
         return {
             "name":             b.name,
             "direction":        int(b.direction),
@@ -348,6 +359,8 @@ def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len:
             "scale":            float(b.scale),
             "ndim":             ndim,
             "shape":            shape,
+            "layout":           _IO_LAYOUT_NAMES.get(layout_code, "RAW"),
+            "layout_code":      layout_code,
             "arena_offset":     int(b.arena_offset),
             "byte_size":        int(b.byte_size),
             "row_stride_bytes": int(b.row_stride_bytes),

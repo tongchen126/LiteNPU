@@ -13,6 +13,9 @@ import subprocess
 import numpy as np
 
 from litenpu.common import (
+    IO_LAYOUT_NCL,
+    IO_LAYOUT_NCHW,
+    IO_LAYOUT_RAW,
     LITENPU_ABI_VERSION,
     LITENPU_HW_ABI_VERSION,
     LITENPU_JOB_ABI_VERSION,
@@ -300,6 +303,50 @@ class TestCommonABI(unittest.TestCase):
             obj = os.path.join(tmp, "abi_check.o")
             subprocess.run([gcc, "-std=c11", "-Wall", "-Werror", f"-I{inc_dir}", "-c", src, "-o", obj], check=True)
             self.assertTrue(os.path.exists(obj))
+
+    def test_header_include_order_io_layout_macros(self):
+        """Verify LITENPU_IO_LAYOUT_* macros compile and match across include orders (M-M1)."""
+        from litenpu.driver import get_driver_include_dir, get_driver_internal_include_dir
+
+        gcc = os.environ.get("CC") or shutil.which("gcc") or shutil.which("riscv64-unknown-elf-gcc")
+        if gcc is None:
+            self.skipTest("No C compiler available.")
+
+        test_dir = os.path.dirname(os.path.abspath(__file__))
+        sw_inc   = os.path.abspath(os.path.join(test_dir, "..", "software", "include"))
+        drv_inc  = get_driver_include_dir()
+        int_inc  = get_driver_internal_include_dir()
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+
+        assert_block = (
+            f'_Static_assert(LITENPU_IO_LAYOUT_RAW     == {IO_LAYOUT_RAW}u, "io layout raw");\n'
+            f'_Static_assert(LITENPU_IO_LAYOUT_NCHW    == {IO_LAYOUT_NCHW}u, "io layout nchw");\n'
+            f'_Static_assert(LITENPU_IO_LAYOUT_NCL     == {IO_LAYOUT_NCL}u, "io layout ncl");\n'
+            '_Static_assert(LITENPU_IO_LAYOUT_NHWC    == 3u, "io layout nhwc");\n'
+            '_Static_assert(LITENPU_IO_LAYOUT_LOGICAL == 4u, "io layout logical");\n'
+        )
+        pairs = [
+            ("abi_then_pub", ("litenpu_abi.h", "litenpu.h"), [f"-I{sw_inc}", f"-I{drv_inc}"]),
+            ("pub_then_abi", ("litenpu.h", "litenpu_abi.h"), [f"-I{sw_inc}", f"-I{drv_inc}"]),
+            ("abi_then_hwregs", ("litenpu_abi.h", "litenpu_hw_regs.h"), [f"-I{sw_inc}", f"-I{int_inc}"]),
+        ]
+        with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
+            for tag, (hdr_a, hdr_b), inc_flags in pairs:
+                src = os.path.join(tmp, f"{tag}.c")
+                obj = os.path.join(tmp, f"{tag}.o")
+                with open(src, "w", encoding="utf-8") as f:
+                    f.write(
+                        "#include <stddef.h>\n"
+                        f'#include "{hdr_a}"\n'
+                        f'#include "{hdr_b}"\n'
+                        f"{assert_block}"
+                    )
+                subprocess.run(
+                    [gcc, "-std=c11", "-Wall", "-Wextra", "-Werror", *inc_flags, "-c", src, "-o", obj],
+                    check=True,
+                )
+                self.assertTrue(os.path.exists(obj))
 
     def test_fixed_point_requantization_matches_float_reference(self):
         rng = np.random.default_rng(123)

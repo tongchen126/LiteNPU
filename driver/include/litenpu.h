@@ -92,6 +92,8 @@ extern "C" {
 
 /* Public Enumerations -------------------------------------------------------------------------- */
 
+#ifndef LITENPU_DTYPE_DEFINED
+#define LITENPU_DTYPE_DEFINED
 typedef enum {
     LITENPU_DTYPE_INT8  = 0x01,
     LITENPU_DTYPE_UINT8 = 0x02,
@@ -103,18 +105,44 @@ typedef enum {
     LITENPU_DTYPE_BF16  = 0x08,
     LITENPU_DTYPE_FP32  = 0x09
 } litenpu_dtype_t;
+#endif
 
+#ifndef LITENPU_IO_DIR_DEFINED
+#define LITENPU_IO_DIR_DEFINED
+#ifdef LITENPU_IO_DIR_INPUT
+typedef unsigned int litenpu_io_dir_t;
+#else
 typedef enum {
     LITENPU_IO_DIR_INPUT       = 0,
     LITENPU_IO_DIR_OUTPUT      = 1,
     LITENPU_IO_DIR_STATE_INOUT = 2
 } litenpu_io_dir_t;
+#endif
+#endif
 
+/*
+ * Tensor view memory layout hints (`litenpu_tensor_view_t.layout`):
+ *   - `LITENPU_IO_LAYOUT_RAW`: native hardware NHWC / NLC / sequence buffer for quantized views;
+ *     when paired with FP32 (`needs_quant`) and `view->shape == info->shape` on an `NCHW`/`NCL`
+ *     model binding, the session auto-transposes for legacy FP32 caller compatibility.
+ *   - Callers passing FP32 NHWC/NLC buffers (especially with symmetric shapes such as
+ *     `[1, 4, 4, 4]`) MUST explicitly set `view->layout = LITENPU_IO_LAYOUT_NHWC` to bypass
+ *     auto-transposition.
+ *   - `LITENPU_IO_LAYOUT_LOGICAL`: always match the model's ONNX logical layout (`NCHW` / `NCL` / `RAW`).
+ */
 #ifndef LITENPU_IO_LAYOUT_RAW
 #define LITENPU_IO_LAYOUT_RAW     (0u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NCHW
 #define LITENPU_IO_LAYOUT_NCHW    (1u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NCL
 #define LITENPU_IO_LAYOUT_NCL     (2u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_NHWC
 #define LITENPU_IO_LAYOUT_NHWC    (3u)
+#endif
+#ifndef LITENPU_IO_LAYOUT_LOGICAL
 #define LITENPU_IO_LAYOUT_LOGICAL (4u)
 #endif
 
@@ -267,7 +295,7 @@ typedef struct {
     litenpu_bo_t *bo;
     uint64_t      bo_offset;
     uint8_t       dtype;
-    uint8_t       layout;
+    uint8_t       layout;       /* LITENPU_IO_LAYOUT_* (RAW=0; set NHWC for FP32 symmetric NHWC buffers) */
     uint32_t      ndim;
     int64_t       shape[6];
     int64_t       byte_strides[6];

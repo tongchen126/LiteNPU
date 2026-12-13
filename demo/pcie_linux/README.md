@@ -14,7 +14,7 @@
 |                 ExecuTorch (`liblitenpu_et.a`, `et_runner`)                 |
 |   - Runtime   : `liblitenpu.so` (`driver/include/litenpu.h`)                |
 |       * Default `npu://` (`backend_npu_dev.c` ioctl/mmap/poll on `/dev/npu*`)
-|       * Debug fallback `pcie://` (`backend_pcie.c` via sysfs `resource0`)   |
+|       * Debug fallback `pcie://` (`backend_pcie.c` via sysfs `resource0`; BAR0 CSR inspection only — BO/DMA memtest & inference require `npu://`)   |
 |       * Offline emulation `mock://` (`backend_mock.c`)                      |
 +------------------------------------+----------------------------------------+
                                      |  ioctl / mmap / poll (`/dev/npu*`)
@@ -523,6 +523,6 @@ Expected output: `PASS ET_RUNNER pte=... delegated=1 ... max_abs_diff=0 ulp_mism
    ```
    After `post_linux --test-kill9` or normal app exit, `mem_free_bytes` must equal `mem_total_bytes` (`268435456` for 256 MiB DDR2).
 6. **Direct `pcie://` Debug Fallback**:
-   If testing without `litenpu_npu.ko`, `litenpu_diag --uri pcie://0` accesses `/sys/bus/pci/devices/<BDF>/resource0` directly (`backend_pcie.c`, requires root/CAP_SYS_RAWIO).
+   If testing without `litenpu_npu.ko`, `litenpu_diag --uri pcie://0 --memtest-kb 0` accesses `/sys/bus/pci/devices/<BDF>/resource0` directly (`backend_pcie.c`, requires root/CAP_SYS_RAWIO) for BAR0 CSR inspection only; BO/DMA memtest (`--memtest-kb > 0`) and inference require `litenpu_npu.ko` (`npu://0`).
 7. **Perf GOPS Scaling**:
    When running `demo_pcie_linux` or `post_linux` directly against a 125 MHz bitstream, export `LITENPU_NPU_HZ=125000000` (otherwise perf reporting defaults to `100.0 MHz`).

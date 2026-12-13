@@ -561,7 +561,8 @@ static bool parse_pkg_primary_input_shape(
     uint32_t num_layers;
     uint32_t io_cnt;
     uint32_t w_off, w_bytes, e_off, e_bytes;
-    size_t layers_end, base_end, trailer_off, i;
+    uint64_t layers_end, w_end, e_end, base_end, trailer_off, total_bytes;
+    uint32_t i;
 
     if (pkg == NULL || pkg_len < 64u) {
         return false;
@@ -570,26 +571,36 @@ static bool parse_pkg_primary_input_shape(
         return false;
     }
     num_layers = read_le32(pkg + 12u);
-    io_cnt     = pkg[39];
+    io_cnt     = (uint32_t)pkg[39];
     w_off      = read_le32(pkg + 44u);
     w_bytes    = read_le32(pkg + 48u);
     e_off      = read_le32(pkg + 52u);
     e_bytes    = read_le32(pkg + 56u);
 
-    layers_end = 64u + (size_t)num_layers * 64u;
-    base_end   = layers_end;
-    if ((size_t)w_off + (size_t)w_bytes > base_end) {
-        base_end = (size_t)w_off + (size_t)w_bytes;
-    }
-    if ((size_t)e_off + (size_t)e_bytes > base_end) {
-        base_end = (size_t)e_off + (size_t)e_bytes;
-    }
-    trailer_off = (base_end + 63u) & ~(size_t)63u;
-    if (io_cnt == 0u || trailer_off + (size_t)io_cnt * 64u > pkg_len) {
+    layers_end = 64ULL + ((uint64_t)num_layers * 64ULL);
+    if ((w_bytes != 0u && (uint64_t)w_off < layers_end) ||
+        (e_bytes != 0u && (uint64_t)e_off < layers_end)) {
         return false;
     }
-    for (i = 0u; i < (size_t)io_cnt; ++i) {
-        const uint8_t *rec = pkg + trailer_off + i * 64u;
+    w_end    = (uint64_t)w_off + (uint64_t)w_bytes;
+    e_end    = (uint64_t)e_off + (uint64_t)e_bytes;
+    base_end = layers_end;
+    if (w_end > base_end) {
+        base_end = w_end;
+    }
+    if (e_end > base_end) {
+        base_end = e_end;
+    }
+    trailer_off = (base_end + 63ULL) & ~63ULL;
+    if (io_cnt == 0u || io_cnt > 127u) {
+        return false;
+    }
+    total_bytes = trailer_off + ((uint64_t)io_cnt * 64ULL);
+    if (total_bytes > 0xFFFFFFFFULL || total_bytes > (uint64_t)pkg_len) {
+        return false;
+    }
+    for (i = 0u; i < io_cnt; ++i) {
+        const uint8_t *rec = pkg + (size_t)trailer_off + (size_t)i * 64u;
         if (rec[0] == 0u) { /* IO_DIR_INPUT */
             uint32_t nd = rec[3];
             uint32_t d;
@@ -597,7 +608,11 @@ static bool parse_pkg_primary_input_shape(
                 return false;
             }
             for (d = 0u; d < nd; ++d) {
-                dims_out[d] = (int64_t)read_le32(rec + 20u + d * 4u);
+                uint32_t dim_u = read_le32(rec + 20u + d * 4u);
+                if (dim_u == 0u) {
+                    return false;
+                }
+                dims_out[d] = (int64_t)dim_u;
             }
             *ndim_out = (size_t)nd;
             return true;
@@ -651,6 +666,15 @@ static ONNXTensorElementDataType parse_dtype_flag(const char *s)
     if (strcmp(s, "uint8") == 0) {
         return ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
     }
+    if (strcmp(s, "int16") == 0) {
+        return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16;
+    }
+    if (strcmp(s, "uint16") == 0) {
+        return ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16;
+    }
+    if (strcmp(s, "int32") == 0) {
+        return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+    }
     return ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
 }
 
@@ -686,8 +710,8 @@ static void print_usage(const char *prog)
         "  --out <out.bin>                Write output 0 bytes to file\n"
         "  --uri <device_uri>             LiteNPU device URI attribute\n"
         "  --policy <disabled|auto_cpu|force_cpu>  Fallback policy attribute (default: disabled)\n"
-        "  --in-dtype <fp32|int8|uint8>   Input dtype (default: fp32)\n"
-        "  --out-dtype <fp32|int8|uint8>  Output dtype (default: fp32)\n"
+        "  --in-dtype <fp32|int8|uint8|int16|uint16|int32>   Input dtype (default: fp32)\n"
+        "  --out-dtype <fp32|int8|uint8|int16|uint16|int32>  Output dtype (default: fp32)\n"
         "  --in-shape <d0,d1,...>         Override input shape (auto-detected from .pkg.bin if omitted)\n"
         "  --attr-mode <both|tensor|blob> Package attribute mode (default: both)\n"
         "  --tol <float>                  Max allowed abs diff vs --ref (default: 0.0)\n",
@@ -733,6 +757,12 @@ int main(int argc, char **argv)
     int i;
     int exit_code = 1;
 
+    /* Zero-initialize stack ORT structs before any error path can jump to `cleanup:`. */
+    memset(&sess_opts, 0, sizeof(sess_opts));
+    memset(&kinfo, 0, sizeof(kinfo));
+    memset(&in_val, 0, sizeof(in_val));
+    memset(&kctx, 0, sizeof(kctx));
+
     resolve_default_plugin((argc > 0) ? argv[0] : NULL, default_plugin, sizeof(default_plugin));
     plugin_path = default_plugin;
 
@@ -770,7 +800,12 @@ int main(int argc, char **argv)
                 attr_mode = ATTR_MODE_BOTH;
             }
         } else if (strcmp(argv[i], "--tol") == 0 && i + 1 < argc) {
-            tol = strtod(argv[++i], NULL);
+            char *tol_end = NULL;
+            tol = strtod(argv[++i], &tol_end);
+            if (tol_end == argv[i] || *tol_end != '\0' || isnan(tol) || tol < 0.0) {
+                fprintf(stderr, "Error: invalid --tol value '%s'\n", argv[i]);
+                return 2;
+            }
         } else {
             fprintf(stderr, "Error: unknown or incomplete option '%s'\n", argv[i]);
             return 2;
@@ -804,7 +839,12 @@ int main(int argc, char **argv)
 
     expected_in_bytes = dtype_byte_width(in_dtype);
     for (d = 0u; d < in_ndim; ++d) {
-        expected_in_bytes *= (size_t)in_dims[d];
+        size_t dim_sz = (in_dims[d] > 0) ? (size_t)in_dims[d] : 0u;
+        if (dim_sz == 0u || expected_in_bytes > (SIZE_MAX / dim_sz)) {
+            fprintf(stderr, "FAIL: input shape element count overflow or zero\n");
+            goto cleanup;
+        }
+        expected_in_bytes *= dim_sz;
     }
     if (expected_in_bytes != in_len) {
         fprintf(
@@ -925,7 +965,54 @@ int main(int argc, char **argv)
             size_t elems = ref_len / sizeof(float);
             size_t idx;
             for (idx = 0u; idx < elems; ++idx) {
+                if (isnan(got_fp[idx]) || isnan(ref_fp[idx])) {
+                    fprintf(stderr, "FAIL: NaN detected at output element %zu\n", idx);
+                    goto cleanup;
+                }
                 double diff = fabs((double)got_fp[idx] - (double)ref_fp[idx]);
+                if (diff > max_abs_diff) {
+                    max_abs_diff = diff;
+                }
+            }
+        } else if (out_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8) {
+            const int8_t *got_i8 = (const int8_t *)kctx.outs[0]->data;
+            const int8_t *ref_i8 = (const int8_t *)ref_buf;
+            size_t idx;
+            for (idx = 0u; idx < ref_len; ++idx) {
+                double diff = fabs((double)got_i8[idx] - (double)ref_i8[idx]);
+                if (diff > max_abs_diff) {
+                    max_abs_diff = diff;
+                }
+            }
+        } else if (out_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16) {
+            const int16_t *got_i16 = (const int16_t *)kctx.outs[0]->data;
+            const int16_t *ref_i16 = (const int16_t *)ref_buf;
+            size_t elems = ref_len / sizeof(int16_t);
+            size_t idx;
+            for (idx = 0u; idx < elems; ++idx) {
+                double diff = fabs((double)got_i16[idx] - (double)ref_i16[idx]);
+                if (diff > max_abs_diff) {
+                    max_abs_diff = diff;
+                }
+            }
+        } else if (out_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16) {
+            const uint16_t *got_u16 = (const uint16_t *)kctx.outs[0]->data;
+            const uint16_t *ref_u16 = (const uint16_t *)ref_buf;
+            size_t elems = ref_len / sizeof(uint16_t);
+            size_t idx;
+            for (idx = 0u; idx < elems; ++idx) {
+                double diff = fabs((double)got_u16[idx] - (double)ref_u16[idx]);
+                if (diff > max_abs_diff) {
+                    max_abs_diff = diff;
+                }
+            }
+        } else if (out_dtype == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) {
+            const int32_t *got_i32 = (const int32_t *)kctx.outs[0]->data;
+            const int32_t *ref_i32 = (const int32_t *)ref_buf;
+            size_t elems = ref_len / sizeof(int32_t);
+            size_t idx;
+            for (idx = 0u; idx < elems; ++idx) {
+                double diff = fabs((double)got_i32[idx] - (double)ref_i32[idx]);
                 if (diff > max_abs_diff) {
                     max_abs_diff = diff;
                 }

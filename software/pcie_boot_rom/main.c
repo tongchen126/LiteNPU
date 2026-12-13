@@ -650,17 +650,20 @@ __attribute__((__used__)) int main(void)
     print_xadc_telemetry();
     print_pcie_phy_status();
 
+    uint32_t final_magic = PCIE_BOOT_MAGIC_ST_ERR;
     if (sdr_ok && st_rc == 0) {
-        set_boot_status_magic(PCIE_BOOT_MAGIC_READY);
+        final_magic = PCIE_BOOT_MAGIC_READY;
         printf("[PCIE-BOOT] SELFTEST: PASS (0-ULP, magic=0x%08" PRIx32 ") — READY FOR HOST PCIE\n",
-            (uint32_t)PCIE_BOOT_MAGIC_READY);
+            final_magic);
     } else {
-        set_boot_status_magic((!sdr_ok) ? PCIE_BOOT_MAGIC_DDR_ERR : PCIE_BOOT_MAGIC_ST_ERR);
+        final_magic = (!sdr_ok) ? PCIE_BOOT_MAGIC_DDR_ERR : PCIE_BOOT_MAGIC_ST_ERR;
         printf("[PCIE-BOOT] SELFTEST: FAIL (sdr_ok=%d rc=%d)\n", sdr_ok, st_rc);
     }
 #ifdef CSR_UART_BASE
     uart_sync();
 #endif
+    /* Publish final status magic only after UART flush, right before cpu_rst self-park. */
+    set_boot_status_magic(final_magic);
 #if defined(CSR_CTRL_RESET_ADDR) && defined(CSR_CTRL_RESET_CPU_RST_OFFSET)
     ctrl_reset_write(1u << CSR_CTRL_RESET_CPU_RST_OFFSET);
 #endif

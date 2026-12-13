@@ -364,7 +364,9 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
 
         KDIR_PATH="${KDIR:-/lib/modules/$(uname -r)/build}"
         if [[ "${SKIP_KMOD}" -eq 0 ]]; then
-            if [[ -d "${KDIR_PATH}" ]]; then
+            if [[ -n "${CROSS_CC:-}" && -z "${KDIR:-}" && -z "${ARCH:-}" && -z "${CROSS_COMPILE:-}" ]]; then
+                echo "[build.sh] Notice: CROSS_CC='${CROSS_CC}' is set without cross-kernel KDIR/ARCH/CROSS_COMPILE; skipping host-arch litenpu_npu.ko."
+            elif [[ -d "${KDIR_PATH}" ]]; then
                 echo "[build.sh] Building kernel module litenpu_npu.ko (KDIR=${KDIR_PATH})"
                 make -C "${SCRIPT_DIR}" OUT_DIR="${OUT_DIR}" KDIR="${KDIR_PATH}" kmod
             else

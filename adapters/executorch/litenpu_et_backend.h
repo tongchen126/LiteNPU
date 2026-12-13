@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <pthread.h>
 #include <string>
 #include <vector>
 
@@ -82,6 +83,24 @@ struct BackendHandle {
     uint32_t            num_outputs{0};
     litenpu_run_stats_t last_stats{};
     std::string         last_error;
+    /* Use pthread_mutex_t directly so RV32IMA musl builds stay libstdc++-free. */
+    mutable pthread_mutex_t mu{};
+
+    BackendHandle() noexcept
+    {
+        pthread_mutex_init(&mu, nullptr);
+        last_error.reserve(256u);
+    }
+
+    ~BackendHandle() noexcept
+    {
+        pthread_mutex_destroy(&mu);
+    }
+
+    BackendHandle(const BackendHandle &) = delete;
+    BackendHandle &operator=(const BackendHandle &) = delete;
+    BackendHandle(BackendHandle &&) = delete;
+    BackendHandle &operator=(BackendHandle &&) = delete;
 };
 
 class LiteNPUBackend {

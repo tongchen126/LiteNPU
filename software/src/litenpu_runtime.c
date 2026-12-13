@@ -3556,6 +3556,50 @@ static int rt_run_internal(
     return LITENPU_OK;
 }
 
+static bool rt_can_use_single_io_direct_path(const litenpu_context_t *ctx)
+{
+    if (ctx == NULL || ctx->hdr == NULL) {
+        return false;
+    }
+    const litenpu_pkg_header_t *hdr    = ctx->hdr;
+    uint32_t                    io_cnt = (uint32_t)(uint8_t)hdr->reserved_u8;
+    if (io_cnt == 0u) {
+        return true;
+    }
+    if (io_cnt != 2u) {
+        return false;
+    }
+    const litenpu_pkg_io_binding_t *bindings = rt_pkg_io_bindings(hdr);
+    if (bindings == NULL) {
+        return false;
+    }
+    const litenpu_pkg_io_binding_t *in_b  = NULL;
+    const litenpu_pkg_io_binding_t *out_b = NULL;
+    for (uint32_t i = 0u; i < io_cnt; ++i) {
+        const litenpu_pkg_io_binding_t *b = &bindings[i];
+        if (b->direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
+            if (in_b != NULL) {
+                return false;
+            }
+            in_b = b;
+        } else if (b->direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+            if (out_b != NULL) {
+                return false;
+            }
+            out_b = b;
+        } else {
+            return false;
+        }
+    }
+    if (in_b == NULL || out_b == NULL) {
+        return false;
+    }
+    return (in_b->arena_offset  == hdr->input_offset  &&
+            in_b->byte_size     == hdr->input_bytes   &&
+            out_b->arena_offset == hdr->output_offset &&
+            out_b->byte_size    == hdr->output_bytes);
+}
+
 int litenpu_run(
     litenpu_context_t *ctx,
     const void        *input_data,
@@ -3572,6 +3616,10 @@ int litenpu_run(
                 return LITENPU_ERR_INVALID_ARG;
             }
             return rt_run_internal(ctx, NULL, NULL, true, 0u, NULL, 0u, NULL);
+        }
+        /* Restore direct-I/O fast path when default single-I/O trailer matches legacy header spans. */
+        if (rt_can_use_single_io_direct_path(ctx)) {
+            return rt_run_internal(ctx, input_data, output_data, false, 0u, NULL, 0u, NULL);
         }
         const void *in_arr[1]  = { input_data };
         void       *out_arr[1] = { output_data };
@@ -3599,7 +3647,8 @@ int litenpu_run_multi(
     if (num_inputs != n_in || num_outputs != n_out) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    if ((uint8_t)ctx->hdr->reserved_u8 == 0u) {
+    if ((uint8_t)ctx->hdr->reserved_u8 == 0u ||
+        (num_inputs == 1u && num_outputs == 1u && rt_can_use_single_io_direct_path(ctx))) {
         return rt_run_internal(ctx, input_ptrs[0], output_ptrs[0], false, 0u, NULL, 0u, NULL);
     }
     return rt_run_internal(ctx, NULL, NULL, true, num_inputs, input_ptrs, num_outputs, output_ptrs);

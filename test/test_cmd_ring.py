@@ -544,9 +544,10 @@ class TestCommandRingP03(unittest.TestCase):
         """Verify 0-ULP across consecutive `direct_in_hw`/`direct_out_hw` transitions & leading `IN_PLACE_ALIAS`."""
         from litenpu.common import OpType
 
-        def build_3layer_gemm_net(leading_flatten: bool, seed: int) -> object:
+        def build_3layer_gemm_net(leading_flatten: bool, seed: int, dims: tuple[int, int, int, int] = (32, 32, 32, 16)) -> object:
             rng = np.random.default_rng(seed)
             ns, ins = [], []
+            d0, d1, d2, d3 = dims
 
             def qdq(src: str, tag: str, sc: float, zp: int = 0) -> str:
                 ins.extend([
@@ -575,13 +576,13 @@ class TestCommandRingP03(unittest.TestCase):
             if leading_flatten:
                 ns.append(helper.make_node("Flatten", [cur], ["flat0"], axis=1))
                 cur = "flat0"
-            cur = matmul_layer(cur, "fc0", 32, 32, 0.06)
-            cur = matmul_layer(cur, "fc1", 32, 32, 0.07)
-            cur = matmul_layer(cur, "fc2", 32, 16, 0.08)
+            cur = matmul_layer(cur, "fc0", d0, d1, 0.06)
+            cur = matmul_layer(cur, "fc1", d1, d2, 0.07)
+            cur = matmul_layer(cur, "fc2", d2, d3, 0.08)
             ns.append(helper.make_node("Identity", [cur], ["Y"]))
 
-            in_shape  = [16, 2, 16] if leading_flatten else [16, 32]
-            out_shape = [16, 16]
+            in_shape  = [16, 2, d0 // 2] if leading_flatten else [16, d0]
+            out_shape = [16, d3]
             return helper.make_model(
                 helper.make_graph(
                     ns,
@@ -617,7 +618,7 @@ class TestCommandRingP03(unittest.TestCase):
         inputs_a = [rng.integers(-128, 128, size=(hdr_a.input_bytes,), dtype=np.int8) for _ in range(4)]
         exps_a   = [run_golden_emulator(comp_a.pkg_bytes, x, cfg) for x in inputs_a]
 
-        # Run 0: `(in0, NULL)`
+        # Run 0: `(in0, NULL)` (ping-pong arena reuses input_offset/output_offset in comp_a -> copies)
         in0_buf = AlignedBuffer(hdr_a.input_bytes, inputs_a[0].tobytes())
         self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_a), in0_buf.addr, None)), LITENPU_OK)
         got0 = np.frombuffer(arn_a.read_bytes(hdr_a.output_bytes, hdr_a.output_offset), dtype=np.int8)
@@ -638,14 +639,133 @@ class TestCommandRingP03(unittest.TestCase):
             int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_a), in2_raw.addr + 3, out2_raw.addr + 5)),
             LITENPU_OK,
         )
+        self.assertGreater(int(ctx_a.last_stats.io_copy_cycles), 0)
         got2 = np.frombuffer(out2_raw.read_bytes(hdr_a.output_bytes, 5), dtype=np.int8)
         np.testing.assert_array_equal(got2, exps_a[2])
 
         # Run 3: `(NULL, NULL)` (stage `inputs_a[3]` directly in `ctx_a.arena + input_offset`)
         ctypes.memmove(arn_a.addr + hdr_a.input_offset, inputs_a[3].tobytes(), hdr_a.input_bytes)
         self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_a), None, None)), LITENPU_OK)
+        self.assertEqual(int(ctx_a.last_stats.io_copy_cycles), 0)
         got3 = np.frombuffer(arn_a.read_bytes(hdr_a.output_bytes, hdr_a.output_offset), dtype=np.int8)
         np.testing.assert_array_equal(got3, exps_a[3])
+
+        # Case 1b: Non-aliased 3-GEMM graph (`16->32->48->64`) verifying direct_in_hw / direct_out_hw fast path
+        # (`io_copy_cycles == 0` with default `reserved_u8 == 2` trailer!) across all 4 I/O modes + `litenpu_run_multi`.
+        from dataclasses import replace as dc_replace
+        from litenpu.common import (
+            IO_DIR_STATE_INOUT,
+            compute_crc32,
+            pack_package_io_bindings,
+            package_trailer_offset,
+            unpack_package_io_bindings,
+        )
+        comp_d = compile_onnx_to_package(build_3layer_gemm_net(leading_flatten=False, seed=503, dims=(16, 32, 48, 64)), hw_config=cfg)
+        hdr_d  = comp_d.header
+        self.assertEqual(hdr_d.reserved_u8, 2)
+        pkg_d  = AlignedBuffer(len(comp_d.pkg_bytes), comp_d.pkg_bytes)
+        arn_d  = AlignedBuffer(max(64, hdr_d.arena_bytes + 4096))
+        ctx_d  = CContext()
+        self.assertEqual(
+            int(self.c_sw.lib.litenpu_init(ctypes.byref(ctx_d), pkg_d.addr, len(comp_d.pkg_bytes), arn_d.addr, arn_d.size)),
+            LITENPU_OK,
+        )
+        inputs_d = [rng.integers(-128, 128, size=(hdr_d.input_bytes,), dtype=np.int8) for _ in range(4)]
+        exps_d   = [run_golden_emulator(comp_d.pkg_bytes, x, cfg) for x in inputs_d]
+
+        # Run 0: `(in0_aligned, NULL)` -> direct_in_hw=True, direct_out_hw=False (`io_copy_cycles == 0`)
+        in_d0 = AlignedBuffer(hdr_d.input_bytes, inputs_d[0].tobytes())
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_d), in_d0.addr, None)), LITENPU_OK)
+        self.assertEqual(int(ctx_d.last_stats.io_copy_cycles), 0)
+        np.testing.assert_array_equal(np.frombuffer(arn_d.read_bytes(hdr_d.output_bytes, hdr_d.output_offset), dtype=np.int8), exps_d[0])
+
+        # Run 1: `(in1_16b_aligned, out1_16b_aligned)` -> direct_in_hw=True, direct_out_hw=True (`io_copy_cycles == 0`)
+        in_d1  = AlignedBuffer(hdr_d.input_bytes, inputs_d[1].tobytes())
+        out_d1 = AlignedBuffer(hdr_d.output_bytes, b"\x5a" * hdr_d.output_bytes)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_d), in_d1.addr, out_d1.addr)), LITENPU_OK)
+        self.assertEqual(int(ctx_d.last_stats.io_copy_cycles), 0)
+        np.testing.assert_array_equal(np.frombuffer(out_d1.read_bytes(hdr_d.output_bytes, 0), dtype=np.int8), exps_d[1])
+
+        # Run 1b: `litenpu_run_multi` on 1-in/1-out default-trailer package also takes direct-I/O fast path
+        out_dm   = AlignedBuffer(hdr_d.output_bytes, b"\x5b" * hdr_d.output_bytes)
+        in_ptrs  = (ctypes.c_void_p * 1)(in_d1.addr)
+        out_ptrs = (ctypes.c_void_p * 1)(out_dm.addr)
+        self.assertEqual(
+            int(self.c_sw.lib.litenpu_run_multi(ctypes.byref(ctx_d), 1, in_ptrs, 1, out_ptrs)),
+            LITENPU_OK,
+        )
+        self.assertEqual(int(ctx_d.last_stats.io_copy_cycles), 0)
+        np.testing.assert_array_equal(np.frombuffer(out_dm.read_bytes(hdr_d.output_bytes, 0), dtype=np.int8), exps_d[1])
+
+        # Run 2: `(in2_unaligned, out2_unaligned)` -> arena copy fallback (`io_copy_cycles > 0`)
+        in_d2_raw  = AlignedBuffer(hdr_d.input_bytes + 64)
+        out_d2_raw = AlignedBuffer(hdr_d.output_bytes + 64, b"\xa5" * (hdr_d.output_bytes + 64))
+        ctypes.memmove(in_d2_raw.addr + 3, inputs_d[2].tobytes(), hdr_d.input_bytes)
+        self.assertEqual(
+            int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_d), in_d2_raw.addr + 3, out_d2_raw.addr + 5)),
+            LITENPU_OK,
+        )
+        self.assertGreater(int(ctx_d.last_stats.io_copy_cycles), 0)
+        np.testing.assert_array_equal(np.frombuffer(out_d2_raw.read_bytes(hdr_d.output_bytes, 5), dtype=np.int8), exps_d[2])
+
+        # Run 3: `(NULL, NULL)` -> in-place arena I/O (`io_copy_cycles == 0`)
+        ctypes.memmove(arn_d.addr + hdr_d.input_offset, inputs_d[3].tobytes(), hdr_d.input_bytes)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_d), None, None)), LITENPU_OK)
+        self.assertEqual(int(ctx_d.last_stats.io_copy_cycles), 0)
+        np.testing.assert_array_equal(np.frombuffer(arn_d.read_bytes(hdr_d.output_bytes, hdr_d.output_offset), dtype=np.int8), exps_d[3])
+
+        # Run 4: Reordered `[OUTPUT, INPUT]` trailer bindings still preserve direct-I/O (`io_copy_cycles == 0`).
+        bds_d      = unpack_package_io_bindings(comp_d.pkg_bytes, hdr_d)
+        tr_off     = package_trailer_offset(hdr_d)
+        swapped_tr = pack_package_io_bindings([bds_d[1], bds_d[0]])
+        sw_payload = comp_d.pkg_bytes[64:tr_off] + swapped_tr
+        hdr_sw     = dc_replace(hdr_d, payload_crc32=compute_crc32(sw_payload))
+        pkg_sw_b   = hdr_sw.pack() + sw_payload
+        pkg_sw     = AlignedBuffer(len(pkg_sw_b), pkg_sw_b)
+        ctx_sw     = CContext()
+        self.assertEqual(
+            int(self.c_sw.lib.litenpu_init(ctypes.byref(ctx_sw), pkg_sw.addr, len(pkg_sw_b), arn_d.addr, arn_d.size)),
+            LITENPU_OK,
+        )
+        out_d_sw = AlignedBuffer(hdr_d.output_bytes, b"\x5c" * hdr_d.output_bytes)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_sw), in_d1.addr, out_d_sw.addr)), LITENPU_OK)
+        self.assertEqual(int(ctx_sw.last_stats.io_copy_cycles), 0)
+        np.testing.assert_array_equal(np.frombuffer(out_d_sw.read_bytes(hdr_d.output_bytes, 0), dtype=np.int8), exps_d[1])
+
+        # Run 5: Non-matching trailer (output binding arena_offset != hdr.output_offset) disables direct bypass safely.
+        mismatch_tr      = pack_package_io_bindings([bds_d[0], dc_replace(bds_d[1], arena_offset=bds_d[1].arena_offset - 64)])
+        mismatch_payload = comp_d.pkg_bytes[64:tr_off] + mismatch_tr
+        hdr_mm           = dc_replace(hdr_d, payload_crc32=compute_crc32(mismatch_payload))
+        pkg_mm_b         = hdr_mm.pack() + mismatch_payload
+        pkg_mm           = AlignedBuffer(len(pkg_mm_b), pkg_mm_b)
+        arn_mm           = AlignedBuffer(max(64, hdr_d.arena_bytes + 4096))
+        ctx_mm           = CContext()
+        self.assertEqual(
+            int(self.c_sw.lib.litenpu_init(ctypes.byref(ctx_mm), pkg_mm.addr, len(pkg_mm_b), arn_mm.addr, arn_mm.size)),
+            LITENPU_OK,
+        )
+        out_mm = AlignedBuffer(hdr_d.output_bytes, b"\x5d" * hdr_d.output_bytes)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_mm), in_d1.addr, out_mm.addr)), LITENPU_OK)
+        self.assertGreater(int(ctx_mm.last_stats.io_copy_cycles), 0)
+
+        # Case 1c: Non-aliased leading `Flatten` (`IN_PLACE_ALIAS` at layer 0 -> `first_idx == 1`) direct-I/O check (`io_copy_cycles == 0`).
+        comp_dl = compile_onnx_to_package(build_3layer_gemm_net(leading_flatten=True, seed=504, dims=(16, 32, 48, 64)), hw_config=cfg)
+        self.assertEqual(comp_dl.lowered.layer_descs[0].op_type, int(OpType.FLATTEN_RESHAPE))
+        hdr_dl  = comp_dl.header
+        pkg_dl  = AlignedBuffer(len(comp_dl.pkg_bytes), comp_dl.pkg_bytes)
+        arn_dl  = AlignedBuffer(max(64, hdr_dl.arena_bytes + 4096))
+        ctx_dl  = CContext()
+        self.assertEqual(
+            int(self.c_sw.lib.litenpu_init(ctypes.byref(ctx_dl), pkg_dl.addr, len(comp_dl.pkg_bytes), arn_dl.addr, arn_dl.size)),
+            LITENPU_OK,
+        )
+        in_dl    = rng.integers(-128, 128, size=(hdr_dl.input_bytes,), dtype=np.int8)
+        exp_dl   = run_golden_emulator(comp_dl.pkg_bytes, in_dl, cfg)
+        in_dl_b  = AlignedBuffer(hdr_dl.input_bytes, in_dl.tobytes())
+        out_dl_b = AlignedBuffer(hdr_dl.output_bytes, b"\x34" * hdr_dl.output_bytes)
+        self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_dl), in_dl_b.addr, out_dl_b.addr)), LITENPU_OK)
+        self.assertEqual(int(ctx_dl.last_stats.io_copy_cycles), 0)
+        np.testing.assert_array_equal(np.frombuffer(out_dl_b.read_bytes(hdr_dl.output_bytes, 0), dtype=np.int8), exp_dl)
 
         # Case 2: Leading `Flatten` (`IN_PLACE_ALIAS` at layer 0 -> `first_idx == 1`) across `(NULL, NULL)` -> `(in1, out1)`:
         comp_b = compile_onnx_to_package(build_3layer_gemm_net(leading_flatten=True, seed=502), hw_config=cfg)
@@ -667,6 +787,7 @@ class TestCommandRingP03(unittest.TestCase):
         # Run 0: `(NULL, NULL)`
         ctypes.memmove(arn_b.addr + hdr_b.input_offset, in_b0.tobytes(), hdr_b.input_bytes)
         self.assertEqual(int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx_b), None, None)), LITENPU_OK)
+        self.assertEqual(int(ctx_b.last_stats.io_copy_cycles), 0)
         got_b0 = np.frombuffer(arn_b.read_bytes(hdr_b.output_bytes, hdr_b.output_offset), dtype=np.int8)
         np.testing.assert_array_equal(got_b0, exp_b0)
 
