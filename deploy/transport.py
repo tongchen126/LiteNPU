@@ -768,20 +768,27 @@ def convert_xadc_raw_sample(
     *,
     temp_divisor: int = 4096,
     voltage_divisor: int = 4096,
+    temp_scale: float = 503.975,
+    temp_offset: float = 273.15,
+    voltage_scale: float = 3.0,
 ) -> dict[str, float | int]:
-    """Convert raw 12-bit Xilinx 7-Series `S7SystemMonitor` codes into Celsius & Volts."""
+    """Convert raw Xilinx System Monitor codes into Celsius & Volts.
+
+    Defaults match the 12-bit 7-Series `S7SystemMonitor`; for UltraScale+ `SYSMONE4` (10-bit) pass
+    `temp_divisor=voltage_divisor=1024, temp_scale=507.592, temp_offset=279.427`.
+    """
     t_mask = max(1, int(temp_divisor)) - 1
     v_mask = max(1, int(voltage_divisor)) - 1
     t_code = int(raw_temp) & t_mask
     out: dict[str, float | int] = {
         "raw_temperature": t_code,
-        "temp_c":          round((float(t_code) * 503.975 / float(temp_divisor)) - 273.15, 2),
+        "temp_c":          round((float(t_code) * float(temp_scale) / float(temp_divisor)) - float(temp_offset), 2),
     }
     for key, val in (("vccint", raw_vccint), ("vccaux", raw_vccaux), ("vccbram", raw_vccbram)):
         if val is not None:
             v_code = int(val) & v_mask
             out[f"raw_{key}"] = v_code
-            out[f"{key}_v"]   = round((float(v_code) * 3.0) / float(voltage_divisor), 4)
+            out[f"{key}_v"]   = round((float(v_code) * float(voltage_scale)) / float(voltage_divisor), 4)
     return out
 
 
@@ -836,6 +843,9 @@ def read_xadc_telemetry(client: LXSLClient, csr_or_dir: Path | str) -> dict[str,
         vals.get("xadc_vccbram"),
         temp_divisor    = t_div,
         voltage_divisor = v_div,
+        temp_scale      = float(consts.get("xadc_hwmon_temp_scale", 503975)) / 1000.0,
+        temp_offset     = float(consts.get("xadc_hwmon_temp_offset", 273150)) / 1000.0,
+        voltage_scale   = float(consts.get("xadc_hwmon_voltage_scale", 3000)) / 1000.0,
     )
 
 

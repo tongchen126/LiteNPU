@@ -4,8 +4,8 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Freestanding RISC-V Onboard DDR2 Calibration & CommandRing v2 0-ULP Self-Test Boot ROM
-# for `targets/xc7k70t_litenpu_pcie.py`.
+# Freestanding RISC-V Onboard DDR Calibration & CommandRing v2 0-ULP Self-Test Boot ROM
+# for `targets/xc7k70t_litenpu_pcie.py` and `targets/rk_xcku5p_litenpu_pcie.py`.
 #
 
 ROM_DIR     := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))

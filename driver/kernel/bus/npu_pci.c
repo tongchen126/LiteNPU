@@ -53,6 +53,9 @@ MODULE_PARM_DESC(dma_addr_bits,
 #define NPU_PCI_DEV_GEN2_X4            0x7024u
 #define NPU_PCI_DEV_GEN2_X2            0x7022u
 #define NPU_PCI_DEV_GEN2_X1            0x7021u
+/* UltraScale+ `USPPCIEPHY` (e.g. RK-XCKU5P): 0x9020/0x9030 + lane count. */
+#define NPU_PCI_DEV_USP_GEN2_X4        0x9024u
+#define NPU_PCI_DEV_USP_GEN3_X4        0x9034u
 
 #define NPU_PCI_BAR0_MAP_SIZE          0x10000UL
 
@@ -1609,6 +1612,8 @@ static const struct pci_device_id npu_pci_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_GEN2_X4) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_GEN2_X2) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_GEN2_X1) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN2_X4) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN3_X4) },
 	{ 0, }
 };
 MODULE_DEVICE_TABLE(pci, npu_pci_ids);

@@ -5,9 +5,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Auto-Running Onboard Boot Micro-Core ROM (`pcie_boot_rom.bin`) for
- * `targets/xc7k70t_litenpu_pcie.py` (XC7K70T PCIe x4 Accelerator):
- *   1. Initializes J7 UART (`115200 8N1`) and prints boot banner;
- *   2. Runs `sdram_init()` (`liblitedram`) to calibrate 32-bit DDR2-800 Read-Leveling;
+ * `targets/xc7k70t_litenpu_pcie.py` (XC7K70T PCIe Gen2 x4 Accelerator, DDR2) and
+ * `targets/rk_xcku5p_litenpu_pcie.py` (RK-XCKU5P PCIe Gen3 x4 Accelerator, DDR4):
+ *   1. Initializes the board UART (`115200 8N1`) and prints boot banner;
+ *   2. Runs `sdram_init()` (`liblitedram`) to calibrate the 32-bit DDR2/DDR4 interface;
  *   3. Verifies `LiteNPUCore` ABI v3, feature mask, `HW_TOPOLOGY` (`mem_is_device_local == 1`,
  *      `phys_addr_bits == 48`), and synthesized `vram_bytes`;
  *   4. Executes an onboard `CommandRing v2` 0-ULP self-test in DDR2 exercising 64-bit
@@ -82,6 +83,17 @@
 #define TEST_ONCHIP_REL_OFF    0x0100u
 
 #define POLL_LIMIT_CYCLES      20000000UL
+
+/* Die-temperature / voltage conversion (defaults: 7-Series XADC; overridden by the SoC target). */
+#ifndef LITENPU_XADC_TEMP_SCALE
+#define LITENPU_XADC_TEMP_SCALE  503975
+#endif
+#ifndef LITENPU_XADC_TEMP_OFFSET
+#define LITENPU_XADC_TEMP_OFFSET 273150
+#endif
+#ifndef LITENPU_XADC_ADC_DIVISOR
+#define LITENPU_XADC_ADC_DIVISOR 4096
+#endif
 
 #define PCIE_BOOT_MAGIC_BOOTING 0x4C4E4230u /* "LNB0" */
 #define PCIE_BOOT_MAGIC_READY   0x4C4E5052u /* "LNPR" */
@@ -300,13 +312,15 @@ static void reset_litenpu_for_host(void)
 static void print_xadc_telemetry(void)
 {
 #ifdef CSR_XADC_BASE
-    uint32_t temp_raw   = xadc_temperature_read() & 0xFFFu;
-    uint32_t vccint_raw = xadc_vccint_read() & 0xFFFu;
-    int32_t  temp_mc    = (int32_t)(((int64_t)temp_raw * 503975LL) / 4096LL) - 273150;
+    /* Raw code width and scaling come from the target (7-Series XADC: 12-bit, UltraScale+ SYSMONE4: 10-bit). */
+    uint32_t temp_raw   = xadc_temperature_read() & (LITENPU_XADC_ADC_DIVISOR - 1u);
+    uint32_t vccint_raw = xadc_vccint_read() & (LITENPU_XADC_ADC_DIVISOR - 1u);
+    int32_t  temp_mc    = (int32_t)(((int64_t)temp_raw * LITENPU_XADC_TEMP_SCALE) / (int64_t)LITENPU_XADC_ADC_DIVISOR) -
+                          (int32_t)LITENPU_XADC_TEMP_OFFSET;
     int32_t  temp_abs   = (temp_mc < 0) ? -temp_mc : temp_mc;
     int32_t  temp_c     = temp_mc / 1000;
     int32_t  temp_d1    = (temp_abs % 1000) / 100;
-    uint32_t vccint_mv  = (vccint_raw * 3000u) / 4096u;
+    uint32_t vccint_mv  = (vccint_raw * 3000u) / LITENPU_XADC_ADC_DIVISOR;
 
     printf("[PCIE-BOOT] XADC: TEMP=%s%" PRId32 ".%" PRId32 "C VCCINT=%" PRIu32 ".%03" PRIu32 "V\n",
         (temp_mc < 0 && temp_c == 0) ? "-" : "",
@@ -320,14 +334,26 @@ static void print_xadc_telemetry(void)
 static void print_pcie_phy_status(void)
 {
 #ifdef CSR_PCIE_PHY_LINK_STATUS_ADDR
-    uint32_t lnk   = pcie_phy_link_status_read();
+    uint32_t lnk = pcie_phy_link_status_read();
+#if defined(CSR_PCIE_PHY_LINK_STATUS_STATUS_OFFSET) && defined(CSR_PCIE_PHY_LINK_STATUS_RATE_OFFSET) && \
+    defined(CSR_PCIE_PHY_LINK_STATUS_WIDTH_OFFSET)  && defined(CSR_PCIE_PHY_LINK_STATUS_LTSSM_OFFSET)
+    /* Field layout differs between PHYs (7-Series: 1-bit rate/2-bit width; UltraScale+: 2/3 bits). */
+    #define LNK_FIELD(name) \
+        ((lnk >> CSR_PCIE_PHY_LINK_STATUS_##name##_OFFSET) & ((1u << CSR_PCIE_PHY_LINK_STATUS_##name##_SIZE) - 1u))
+    uint32_t up    = LNK_FIELD(STATUS);
+    uint32_t rate  = LNK_FIELD(RATE);
+    uint32_t width = 1u << LNK_FIELD(WIDTH);
+    uint32_t ltssm = LNK_FIELD(LTSSM);
+    #undef LNK_FIELD
+#else
     uint32_t up    = lnk & 0x1u;
     uint32_t rate  = (lnk >> 1) & 0x1u;
     uint32_t width = 1u << ((lnk >> 2) & 0x3u);
     uint32_t ltssm = (lnk >> 4) & 0x3Fu;
+#endif
     printf("[PCIE-BOOT] PCIE_LINK: %s (Gen%u x%u, LTSSM=0x%02" PRIx32 ")\n",
         up ? "UP" : "DOWN/OFFLINE",
-        (unsigned)(rate ? 2u : 1u),
+        (unsigned)(rate + 1u),
         (unsigned)width,
         ltssm);
 #endif
@@ -630,14 +656,14 @@ __attribute__((__used__)) int main(void)
 #endif
     set_boot_status_magic(PCIE_BOOT_MAGIC_BOOTING);
 
-    printf("\n[PCIE-BOOT] LiteNPU XC7K70T PCIe x4 Boot Micro-Core\n");
+    printf("\n[PCIE-BOOT] LiteNPU PCIe Boot Micro-Core\n");
     print_pcie_phy_status();
 
     int sdr_ok = 1;
 #ifdef CSR_SDRAM_BASE
     sdr_ok = sdram_init();
 #endif
-    printf("[PCIE-BOOT] DDR2_INIT: %s\n", sdr_ok ? "PASS" : "FAIL");
+    printf("[PCIE-BOOT] SDRAM_INIT: %s\n", sdr_ok ? "PASS" : "FAIL");
 
     int st_rc = -1;
     if (sdr_ok) {
