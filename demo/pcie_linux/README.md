@@ -1,6 +1,6 @@
 # LiteNPU PCIe Linux Accelerator Demo (`demo/pcie_linux`)
 
-This demo builds the Linux PCIe kernel driver, C runtime, diagnostics, hardware self-test, and inference examples for LiteNPU PCIe endpoints. Every host app also supports `mock://` so you can develop and test without an FPGA plugged in. Check [`targets/README.md`](../../targets/README.md) for the reference PCIe board targets and dependencies.
+This demo turns a host Linux machine (`x86_64` or `ARM64`) and a LiteNPU PCIe FPGA endpoint into a complete accelerator stack: it builds the PCIe bitstream, kernel driver, C runtime, diagnostics, hardware self-test, and native/framework inference runners. Every host app also supports `mock://`, so development and testing work without an FPGA plugged in. See [`targets/README.md`](../../targets/README.md) for supported PCIe board targets and dependencies.
 
 ## Architecture Overview
 
@@ -9,7 +9,7 @@ Any custom PCIe target needs to match the kernel driver's PCI IDs, register map,
 ```text
 +-----------------------------------------------------------------------------+
 |  Host User Space (x86_64 / ARM64 Linux)                                     |
-|   - Apps      : `litenpu_diag`, `post_linux`, `demo_pcie_linux`, `run_onnx.py`
+|   - Apps      : `litenpu_diag`, `post_linux`, `demo_pcie_linux`, `run_onnx.py` |
 |   - Frameworks: ONNX Runtime (`liblitenpu_ort.so`, `ort_runner`)            |
 |                 ExecuTorch (`liblitenpu_et.a`, `et_runner`)                 |
 |   - Runtime   : `liblitenpu.so` (`driver/include/litenpu.h`)                |
@@ -65,7 +65,7 @@ You'll also want:
 
 ## `build.sh` Reference
 
-`./demo/pcie_linux/build.sh` is the main entry point: it builds the PCIe bitstream (or reuses an existing SoC build), builds the host driver/apps/kernel module, and stages the model/POST bundles. Outputs default to `${LITENPU_BUILD_DIR:-build}/demo_pcie_linux` (or pass `OUTPUT_DIR=...`).
+`./demo/pcie_linux/build.sh` is the main entry point. It builds the PCIe bitstream (or reuses an existing SoC build), compiles the host driver/apps/kernel module, and stages the model and POST bundles. By default, outputs go to `${LITENPU_BUILD_DIR:-build}/demo_pcie_linux`.
 
 | Option | Default | Description |
 |---|---|---|
@@ -88,7 +88,7 @@ You'll also want:
 | `--npu-clk-freq <HZ>` | Target default | Accelerator clock frequency |
 | `--sys-clk-freq <HZ>` | Target default | System clock frequency |
 
-Unknown flags (for example `--csr-csv` / `--csr-json` or other target-specific options) are forwarded to `<TARGET_PY>`. Host build variables: `CROSS_CC` / `CC`, `CROSS_AR` / `AR`, `KDIR` (default `/lib/modules/$(uname -r)/build`), `ARCH`, `CROSS_COMPILE`, `OUTPUT_DIR`, and `PYTHON_BIN`. When the selected compiler does not target the build host, `litenpu_npu.ko` is built only if `KDIR` plus `ARCH` or `CROSS_COMPILE` are set; otherwise it is skipped.
+Unrecognized flags (such as `--csr-csv`, `--csr-json`, or extra target-specific options) are forwarded to `<TARGET_PY>`. Host build environment variables: `CROSS_CC` / `CC`, `CROSS_AR` / `AR`, `KDIR` (default `/lib/modules/$(uname -r)/build`), `ARCH`, `CROSS_COMPILE`, `OUTPUT_DIR`, and `PYTHON_BIN`. When the selected compiler does not target the build host, `litenpu_npu.ko` is built only if `KDIR` plus `ARCH` or `CROSS_COMPILE` are set; otherwise it is skipped so a host-arch module is never staged beside cross-built userspace.
 
 Staged artifacts in `build/demo_pcie_linux/`:
 - `liblitenpu.so`, `liblitenpu.a`, `litenpu_diag`, `demo_pcie_linux`, `post_linux`
@@ -101,7 +101,7 @@ Staged artifacts in `build/demo_pcie_linux/`:
 
 ### 1. Build the Bitstream + Host Bundle
 
-Set `TARGET` to your PCIe target script (see [`targets/README.md`](../../targets/README.md)):
+Set `TARGET` to your PCIe target script (check `python3 "$TARGET" --help` for clock, link, and memory flags; see [`targets/README.md`](../../targets/README.md) for examples):
 
 ```sh
 source env.sh
@@ -110,7 +110,7 @@ source env.sh
     --features CNN
 ```
 
-To swap in a custom `.onnx` model or iterate on host software/driver without re-running FPGA synthesis:
+To swap in a custom `.onnx` model or rebuild host software without running FPGA synthesis, reuse the existing SoC build:
 
 ```sh
 ./demo/pcie_linux/build.sh \
@@ -119,7 +119,7 @@ To swap in a custom `.onnx` model or iterate on host software/driver without re-
     --samples 8
 ```
 
-For a quick metadata + host software smoke test without building a bitstream:
+For a fast metadata + host software smoke test without synthesis:
 
 ```sh
 ./demo/pcie_linux/build.sh \
@@ -127,33 +127,9 @@ For a quick metadata + host software smoke test without building a bitstream:
     --no-compile-gateware
 ```
 
-### 2. Program the FPGA & Load the Driver
+### 2. Program the FPGA
 
-Follow [Stage A](#stage-a--build-the-bitstream--program-the-fpga) to load `build/demo_pcie_linux/fpga.bit` (via `deploy/pcie_reload.sh` or boot flash), then load the kernel driver from [Stage B](#stage-b--kernel-driver--userspace-build).
-
-### 3. Run Diagnostics, POST & Inference
-
-See [Stage C](#stage-c--multi-card-addressing-npu0-npu1-pcie-bdf), [Stage D](#stage-d--diagnostics-hardware-post--onnx-apps), [Stage E](#stage-e--onnx-runtime-integration-liblitenpuortso), and [Stage F](#stage-f--executorch-integration-liblitenpueta--pte) for the prebuilt apps and framework adapters.
-
-## Stage A — Build the Bitstream & Program the FPGA
-
-### 1. Build a bitstream manually (gateware only)
-
-`./demo/pcie_linux/build.sh --target "$TARGET"` is the normal all-in-one path. If you only want the bitstream/CSR metadata, run the target directly (check `python3 "$TARGET" --help` for clock, link, and memory flags):
-
-```sh
-source env.sh
-python3 "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk_xcku5p_litenpu_pcie.py}" \
-    --build --features CNN \
-    --output-dir build/pcie_soc \
-    --csr-csv build/pcie_soc/csr.csv --csr-json build/pcie_soc/soc.json
-```
-
-Then pass the build directory to `./demo/pcie_linux/build.sh --reuse-soc-dir build/pcie_soc` to build the host stack.
-
-### 2. Hot-reload volatile SRAM without rebooting (`deploy/pcie_reload.sh`)
-
-For Xilinx `10ee:*` endpoints using the LitePCIe reload flow, `deploy/pcie_reload.sh` lets you reprogram the FPGA over JTAG without rebooting the host. It finds the endpoint (or uses `--bdf`), unbinds the driver and removes the PCIe device, loads the bitstream via `openFPGALoader`, waits `--settle-sec` seconds for DDR init and link training, and triggers `/sys/bus/pci/rescan`:
+The build stages `build/demo_pcie_linux/fpga.bit`. For Xilinx `10ee:*` endpoints using the LitePCIe reload flow, `deploy/pcie_reload.sh` reprograms the FPGA over JTAG without rebooting the host: it finds the endpoint (or uses `--bdf`), unbinds the driver and removes the PCIe device, loads the bitstream via `openFPGALoader`, waits `--settle-sec` seconds for DDR init and link training, and triggers `/sys/bus/pci/rescan`.
 
 ```sh
 # Dry run first to preview what will happen
@@ -172,39 +148,9 @@ sudo bash deploy/pcie_reload.sh \
 
 > **Multi-card safety:** If the host has more than one `10ee:*` endpoint, `pcie_reload.sh` refuses to guess and requires an explicit `--bdf` (`0000:1f:00.0` or `1f:00.0`).
 
-### 3. Cold-boot enumeration
+`pcie_reload.sh` only loads volatile SRAM. For cold-boot enumeration by the host BIOS/UEFI, program the bitstream into your board's boot flash/storage so link training completes before POST.
 
-If you want the host BIOS/UEFI to enumerate the card at power-on, program the bitstream into your board's boot flash/storage so link training completes before POST. `pcie_reload.sh` only loads volatile SRAM.
-
-## Stage B — Kernel Driver & Userspace Build
-
-### 1. Build with `build.sh`
-
-Rebuild the host stack against an existing SoC build (or skip gateware synthesis):
-
-```sh
-source env.sh
-./demo/pcie_linux/build.sh --reuse-soc-dir build/pcie_soc
-```
-
-See [`build.sh` Reference](#buildsh-reference) for all flags and staged outputs.
-
-### 2. Fast C/driver iteration with `Makefile`
-
-When tweaking the driver or C apps without re-running Python packaging:
-
-```sh
-source env.sh
-make -C demo/pcie_linux all       # driver + apps + kmod_if_avail
-make -C demo/pcie_linux driver    # liblitenpu.{so,a} and litenpu_diag
-make -C demo/pcie_linux apps      # demo_pcie_linux and post_linux
-make -C demo/pcie_linux kmod      # litenpu_npu.ko (requires KDIR)
-make -C demo/pcie_linux clean
-```
-
-Supported Make variables: `OUT_DIR`, `KDIR` (default `/lib/modules/$(uname -r)/build`), `SKIP_KMOD=1`, `CC` / `CROSS_CC`, `AR` / `CROSS_AR`, `ARCH`, `CROSS_COMPILE`, `KERNEL_CC`, `KERNEL_LD`.
-
-### 3. Load and check `litenpu_npu.ko`
+### 3. Load the Kernel Driver
 
 ```sh
 sudo rmmod litenpu_npu 2>/dev/null || true
@@ -223,7 +169,64 @@ Healthy probe markers:
 
 *(If `/dev/npu*` is `root`-owned, add a udev rule or run with appropriate permissions.)*
 
-## Stage C — Multi-Card Addressing (`npu0`, `npu1`, PCIe BDF)
+### 4. Run Diagnostics, POST & Inference
+
+```sh
+# Capabilities, VRAM totals, and 64 KiB H2C/C2H DMA round-trip
+./build/demo_pcie_linux/litenpu_diag --uri npu://0
+
+# Capability-filtered bit-exact functional POST
+./build/demo_pcie_linux/post_linux \
+    --uri npu://0 \
+    --post-dir build/demo_pcie_linux/post
+
+# Direct model runner (zero-copy BOs)
+./build/demo_pcie_linux/demo_pcie_linux \
+    --uri npu://0 \
+    --pkg build/demo_pcie_linux/models/model.pkg.bin \
+    --samples build/demo_pcie_linux/models/samples.bin \
+    --zero-copy
+
+# Built-in MNIST INT8 QDQ CNN (or --onnx <PATH>; mock:// works offline)
+python3 demo/pcie_linux/run_onnx.py --default-mnist --uri npu://0
+```
+
+If you invoke `post_linux` or `demo_pcie_linux` directly, export `LITENPU_NPU_HZ` from `csr.csv` (`LITENPU_NPU_CLK_FREQ`) so GOPS telemetry is scaled to your actual clock (`run_onnx.py` does this automatically).
+
+## Building Gateware Directly
+
+`./demo/pcie_linux/build.sh --target "$TARGET"` is the normal all-in-one path. If you only need the bitstream and CSR metadata, run the target script directly:
+
+```sh
+source env.sh
+python3 "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk_xcku5p_litenpu_pcie.py}" \
+    --build --features CNN \
+    --output-dir build/pcie_soc \
+    --csr-csv build/pcie_soc/csr.csv --csr-json build/pcie_soc/soc.json
+```
+
+Then hand the build directory to `build.sh` to build the host stack:
+
+```sh
+./demo/pcie_linux/build.sh --reuse-soc-dir build/pcie_soc
+```
+
+## Fast C/Driver Iteration with `Makefile`
+
+When tweaking the driver or C apps without re-running Python packaging:
+
+```sh
+source env.sh
+make -C demo/pcie_linux all       # driver + apps + kmod_if_avail
+make -C demo/pcie_linux driver    # liblitenpu.{so,a} and litenpu_diag
+make -C demo/pcie_linux apps      # demo_pcie_linux and post_linux
+make -C demo/pcie_linux kmod      # litenpu_npu.ko (requires KDIR)
+make -C demo/pcie_linux clean
+```
+
+Supported Make variables: `OUT_DIR`, `KDIR` (default `/lib/modules/$(uname -r)/build`), `SKIP_KMOD=1`, `CC` / `CROSS_CC`, `AR` / `CROSS_AR`, `ARCH`, `CROSS_COMPILE`, `KERNEL_CC`, `KERNEL_LD`.
+
+## Multi-Card Addressing (`npu0`, `npu1`, PCIe BDF)
 
 `litenpu_npu.ko` supports up to 16 cards (`/dev/npu` and `/dev/npu1`..`/dev/npu15`), each with its own VRAM pool, job queue, `/sys/class/npu/npu*/`, and MSI vector.
 
@@ -241,11 +244,9 @@ Healthy probe markers:
 
 Explicit missing indices (`npu://1` on a 1-card box) or missing BDFs always return `LITENPU_ERR_NOT_FOUND` (`-22`)—never silent fallback. Multiple processes or threads can share cards safely with per-fd BO quotas (`per_fd_quota_bytes`) and automatic cleanup on exit or `SIGKILL`.
 
-## Stage D — Diagnostics, Hardware POST & ONNX Apps
+## Diagnostics, Hardware POST & Native Apps
 
-If you call `post_linux` or `demo_pcie_linux` directly, export `LITENPU_NPU_HZ` from `csr.csv` (`LITENPU_NPU_CLK_FREQ`) so GOPS telemetry is scaled to your actual clock (`run_onnx.py` does this automatically).
-
-### 1. Diagnostics (`litenpu_diag`)
+### Diagnostics (`litenpu_diag`)
 
 Prints capabilities, VRAM totals, runs a 64 KiB H2C + C2H VRAM DMA round-trip test, and checks device stats:
 
@@ -255,7 +256,7 @@ Prints capabilities, VRAM totals, runs a 64 KiB H2C + C2H VRAM DMA round-trip te
 ./build/demo_pcie_linux/litenpu_diag --uri npu://0 --memtest-kb 0 --no-irq
 ```
 
-### 2. Hardware POST (`post_linux`)
+### Hardware POST (`post_linux`)
 
 ```sh
 # Capability-filtered bit-exact functional POST + short batched perf sweep
@@ -270,7 +271,7 @@ Prints capabilities, VRAM totals, runs a 64 KiB H2C + C2H VRAM DMA round-trip te
     --perf short --batch 4 --iters 20 --multiprocess 4 --test-kill9
 ```
 
-### 3. Direct Model Runner (`demo_pcie_linux`)
+### Direct Model Runner (`demo_pcie_linux`)
 
 ```sh
 # Zero-copy BOs (recommended)
@@ -295,7 +296,7 @@ Prints capabilities, VRAM totals, runs a 64 KiB H2C + C2H VRAM DMA round-trip te
     --async --group-wait --batch 4 --iters 50 --warmup 5
 ```
 
-### 4. One-Command ONNX Runner (`demo/pcie_linux/run_onnx.py`)
+### One-Command ONNX Runner (`demo/pcie_linux/run_onnx.py`)
 
 Compiles a quantized ONNX model against `csr.csv`, generates golden `"LNSM"` vectors with `GoldenTileEmulator`, sets `LITENPU_NPU_HZ`, and runs `demo_pcie_linux`:
 
@@ -314,7 +315,7 @@ python3 demo/pcie_linux/run_onnx.py \
 python3 demo/pcie_linux/run_onnx.py --default-mnist --uri mock:// --verify-only
 ```
 
-## Stage E — ONNX Runtime Integration (`liblitenpu_ort.so`)
+## ONNX Runtime Integration (`liblitenpu_ort.so`)
 
 The ORT adapter partitions supported subgraphs into `com.litenpu::LiteNPUSubgraph` custom ops while leaving unsupported ops (like `PRelu`) on ORT's `CPUExecutionProvider`.
 
@@ -381,15 +382,15 @@ LITENPU_DEVICE_URI=npu://0 ./build/pcie_ort/ort_runner \
 
 *(You can also pass `--uri npu://0` directly instead of `LITENPU_DEVICE_URI`.)*
 
-### 4. Runtime notes
+### 4. Runtime Notes
 
 - **`LITENPU_DEVICE_URI`**: Picks the card (`npu://0`, `npu://1`, `npu://0000:1f:00.0`, etc.) when `device_uri` isn't embedded via `--embed-uri`.
 - **No silent `mock://` fallback**: `liblitenpu_ort.so` probes `npu://` -> `uio://` -> `pcie://` -> `baremetal://` and errors out if no hardware is present. Set `LITENPU_ALLOW_MOCK_FALLBACK=1` only when intentionally testing on the emulator.
 - **Automatic quant & layout handling (`LITENPU_IO_LAYOUT_LOGICAL`)**: `litenpu_session` handles FP32 quant/dequant and `NCHW <-> NHWC` (4D) / `NCL <-> NLC` (3D) transposes from each `.pkg.bin`'s 64-byte `PackageIOBinding` trailer.
 
-## Stage F — ExecuTorch Integration (`liblitenpu_et.a` + `.pte`)
+## ExecuTorch Integration (`liblitenpu_et.a` + `.pte`)
 
-### 1. Isolated ExecuTorch environment
+### 1. Isolated ExecuTorch Environment
 
 Keep PyTorch and ExecuTorch inside `${LITENPU_BUILD_DIR:-build}/et_venv` and `${LITENPU_BUILD_DIR:-build}/executorch_src` so your base venv stays clean:
 
@@ -402,7 +403,7 @@ build/et_venv/bin/pip install --upgrade pip
 
 Make sure `build/et_venv/bin/python` can import `torch`, `torchao`, `executorch`, and `yaml`.
 
-### 2. Export a `.pte` model (`LiteNPUPartitioner` / `export_to_litenpu_pte`)
+### 2. Export a `.pte` Model (`LiteNPUPartitioner` / `export_to_litenpu_pte`)
 
 `adapters/executorch/aot_partitioner.py` quantizes via PT2E, delegates supported subgraphs to `LiteNPUBackend` (`ETLT`-framed `.pkg.bin`), and leaves unsupported ops on portable CPU kernels:
 
@@ -482,7 +483,7 @@ LITENPU_DEVICE_URI=npu://0 ./build/pcie_et/et_runner \
 
 Expected output: `PASS ET_RUNNER pte=... delegated=1 ... max_abs_diff=0 ulp_mismatches=0 ... 0-ULP`. Like the ORT plugin, `LiteNPUETBackend` uses `LITENPU_IO_LAYOUT_LOGICAL` and won't fall back to `mock://` unless `LITENPU_ALLOW_MOCK_FALLBACK=1` is set.
 
-## Stage G — Troubleshooting & Quick Checks
+## Troubleshooting & Quick Checks
 
 1. **Boot ROM `0x4c4e5052` (`"LNPR"`) handshake** — check `dmesg | grep -iE "litenpu|LNPR|Boot ROM"`:
    - `0x4c4e5052` (`LNPR`): Memory init and Boot ROM self-test passed.
