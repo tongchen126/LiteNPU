@@ -1151,6 +1151,49 @@ static bool sess_mul_u64(uint64_t a, uint64_t b, uint64_t *out)
     return true;
 }
 
+/*
+ * Explicit `NCHW` / `NCL` / `LOGICAL` views promise the model's logical layout, so a shape that differs from
+ * the (non-trivially transposed) NCHW / NCL model IO shape must be rejected instead of silently running as
+ * an untransposed NHWC / NLC buffer. `RAW` and `NHWC` views keep their legacy (shape-agnostic) handling.
+ * Returns the offending model layout (`NCHW` / `NCL`), or `LITENPU_IO_LAYOUT_RAW` when the view is accepted.
+ */
+static uint8_t sess_explicit_layout_shape_mismatch(
+    const litenpu_tensor_view_t *view,
+    const litenpu_io_info_t     *info)
+{
+    uint32_t d;
+    bool     explicit_nchw;
+    bool     explicit_ncl;
+
+    explicit_nchw = (view->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW) ||
+                    (view->layout == (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
+    explicit_ncl  = (view->layout == (uint8_t)LITENPU_IO_LAYOUT_NCL) ||
+                    (view->layout == (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
+
+    if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && explicit_nchw &&
+        info->shape[1] > 1u &&
+        ((uint64_t)info->shape[2] * (uint64_t)info->shape[3]) > 1ULL) {
+        bool match = (view->ndim == 4u);
+        for (d = 0u; match && d < 4u; ++d) {
+            match = (view->shape[d] == (int64_t)info->shape[d]);
+        }
+        if (!match) {
+            return (uint8_t)LITENPU_IO_LAYOUT_NCHW;
+        }
+    }
+    if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCL && explicit_ncl &&
+        info->shape[1] > 1u && info->shape[2] > 1u) {
+        bool match = (view->ndim == 3u);
+        for (d = 0u; match && d < 3u; ++d) {
+            match = (view->shape[d] == (int64_t)info->shape[d]);
+        }
+        if (!match) {
+            return (uint8_t)LITENPU_IO_LAYOUT_NCL;
+        }
+    }
+    return (uint8_t)LITENPU_IO_LAYOUT_RAW;
+}
+
 static uint8_t sess_detect_layout_xform(
     const litenpu_tensor_view_t *view,
     const litenpu_io_info_t     *info,
@@ -1320,6 +1363,17 @@ static int sess_analyze_view(
     if ((count * (uint64_t)model_elem_bytes) != (uint64_t)info->byte_size) {
         *err_msg_out = "Tensor element count does not match model IO byte_size";
         return LITENPU_ERR_BOUNDS;
+    }
+
+    switch (sess_explicit_layout_shape_mismatch(view, info)) {
+    case (uint8_t)LITENPU_IO_LAYOUT_NCHW:
+        *err_msg_out = "Explicit NCHW/LOGICAL view shape does not match model IO shape";
+        return LITENPU_ERR_INVALID_ARG;
+    case (uint8_t)LITENPU_IO_LAYOUT_NCL:
+        *err_msg_out = "Explicit NCL/LOGICAL view shape does not match model IO shape";
+        return LITENPU_ERR_INVALID_ARG;
+    default:
+        break;
     }
 
     layout_xform = sess_detect_layout_xform(view, info, *needs_quant_out);

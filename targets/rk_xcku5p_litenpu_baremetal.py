@@ -50,7 +50,7 @@ from litex.soc.cores.xadc import USPSystemMonitor
 from litedram.modules import MT40A512M16
 from litedram.phy import usddrphy
 
-from litenpu.soc import add_litenpu
+from litenpu.soc import add_litenpu, add_litenpu_jtag_cable, add_litenpu_sysmon_constants
 
 # Constants ----------------------------------------------------------------------------------------
 
@@ -58,10 +58,8 @@ from litenpu.soc import add_litenpu
 # 2 GiB of DDR4 which the PCIe target exposes completely as device-local VRAM.
 _MAIN_RAM_SIZE = 0x4000_0000
 
-# UltraScale+ SYSMONE4 conversion constants (identical to `litex.soc.cores.xadc.USPSystemMonitor`).
-_SYSMON_TEMP_SCALE  = 507592
-_SYSMON_TEMP_OFFSET = 279427
-_SYSMON_ADC_DIVISOR = 1024
+# `openFPGALoader` cable of the onboard FT2232 JTAG (exported as `LITENPU_JTAG_CABLE`).
+_JTAG_CABLE = "ft2232"
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -156,9 +154,7 @@ def _add_ddr4(soc, platform, sys_clk_freq, l2_size=0):
 def _add_sysmon(soc):
     """Add UltraScale+ SYSMONE4 as `xadc` (die temperature + VCCINT/VCCAUX/VCCBRAM telemetry)."""
     soc.xadc = USPSystemMonitor()
-    soc.add_constant("LITENPU_XADC_TEMP_SCALE",  _SYSMON_TEMP_SCALE)
-    soc.add_constant("LITENPU_XADC_TEMP_OFFSET", _SYSMON_TEMP_OFFSET)
-    soc.add_constant("LITENPU_XADC_ADC_DIVISOR", _SYSMON_ADC_DIVISOR)
+    add_litenpu_sysmon_constants(soc)
 
 def _add_spi_flash(soc, sys_clk_freq):
     """Add the memory-mapped configuration SPI flash (MX25U51245G, clock/data via STARTUPE3)."""
@@ -247,6 +243,7 @@ class LiteNPUSoC(SoCCore):
             sys_clk_freq,
             **kwargs,
         )
+        add_litenpu_jtag_cable(self, _JTAG_CABLE)
 
         # SYSMONE4 (Enabled by default for live die temperature & VCCINT telemetry over LXSL) ------
         if with_xadc:

@@ -788,6 +788,55 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
             f"Forbidden heap/libc/64-bit-div undefined symbols in RV32 freestanding objects: {bad_syms}",
         )
 
+    def test_baremetal_high_dram_arena_rv32_signed_litex_main_ram_no_overflow(self) -> None:
+        """LiteX `generated/mem.h` emits `MAIN_RAM_BASE 0x40000000L` / `MAIN_RAM_SIZE 0x40000000` (signed).
+
+        On RV32 the high-DRAM arena address must not be computed in signed `long` arithmetic
+        (`0x40000000L + 0x40000000` overflows and trips GCC `-Werror=overflow`).
+        """
+        rv_gcc = shutil.which("riscv64-unknown-elf-gcc")
+        if rv_gcc is None:
+            self.skipTest("riscv64-unknown-elf-gcc not found on PATH")
+
+        inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
+        com_dir = Path(get_driver_common_dir())
+        src = Path(get_driver_backends_dir()) / "backend_baremetal.c"
+
+        obj_dir = self._work_root / "rv32_signed_main_ram_objs"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+
+        # `MAIN_RAM_BASE` / `MAIN_RAM_SIZE` spelled exactly like LiteX-generated `mem.h` (signed `long` / `int`).
+        for ram_size in ("0x40000000", "0x20000000"):
+            with self.subTest(main_ram_size=ram_size):
+                obj = obj_dir / f"backend_baremetal_{ram_size}.o"
+                cmd = [
+                    rv_gcc,
+                    "-std=c99",
+                    "-ffreestanding",
+                    "-march=rv32im",
+                    "-mabi=ilp32",
+                    "-O1",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DMAIN_RAM_BASE=0x40000000L",
+                    f"-DMAIN_RAM_SIZE={ram_size}",
+                    f"-I{inc_dir}",
+                    f"-I{int_dir}",
+                    f"-I{com_dir}",
+                    "-c",
+                    str(src),
+                    "-o",
+                    str(obj),
+                ]
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"RV32 compile with signed LiteX MAIN_RAM_SIZE={ram_size} failed:\n{proc.stderr}",
+                )
+
     def test_mock_multicore_4gb_and_demo_suite_0ulp(self) -> None:
         host_gcc = _find_compiler("CC", "gcc")
         self.assertIsNotNone(host_gcc, "Host C compiler (CC / gcc) must be installed")

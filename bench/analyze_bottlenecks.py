@@ -379,7 +379,7 @@ def execute_dual_pass_batch_on_board(
     reps_info: int = 2,
     reps_prof: int = 2,
     load_bitstream: bool = False,
-    cable: str = "digilent_hs2",
+    cable: str | None = None,
     echo_uart: bool = False,
     idle_timeout: float = 240.0,
     batch_label: str = "",
@@ -803,7 +803,7 @@ def run_step10_silicon_suite(
     work_dir: Path,
     port: str = "/dev/ttyUSB0",
     baud: int = 115200,
-    cable: str = "digilent_hs2",
+    cable: str | None = None,
     echo_uart: bool = False,
 ) -> dict[str, Any]:
     """Execute Experiments A, B, C & D sequentially across the 6 pre-built `XC7K70T` bitstreams."""
@@ -1196,7 +1196,7 @@ def run_step10_silicon_suite(
         "sys_clk_hz":          sys_clk,
         "sys_clk_mhz":         100.0,
         "dma_mode":            "native (128-bit LiteDRAMNativePort, 32-bit DDR2-800, 1.41 GB/s measured)",
-        "jtag_mode":           f"volatile_sram_only (openFPGALoader -c {cable}, 6 MHz default)",
+        "jtag_mode":           f"volatile_sram_only (openFPGALoader -c {cable or '<from build metadata>'}, 6 MHz default)",
         "total_checked_bytes": total_checked,
         "total_mismatches":    total_mis,
         "zero_ulp_verified":   (total_mis == 0),
@@ -1709,7 +1709,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--out-md",        default=None, type=Path, help="Optional explicit Markdown report output path.")
     p.add_argument("--port",          default="/dev/ttyUSB0", help="Serial UART port.")
     p.add_argument("--baud",          default=115200, type=int, help="Serial UART baudrate.")
-    p.add_argument("--cable",         default="digilent_hs2", help="openFPGALoader cable name (volatile SRAM only).")
+    p.add_argument("--cable",         default=None, help="openFPGALoader cable name, volatile SRAM only (default: from the build's hw_manifest.json / csr.csv).")
     p.add_argument("--load",          action="store_true", help="Reload FPGA SRAM bitstream via JTAG before `--suite legacy`.")
     p.add_argument("--echo-uart",     action="store_true", help="Echo raw `[SCHED]` serial logs during execution.")
     return p

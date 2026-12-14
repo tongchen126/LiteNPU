@@ -488,7 +488,7 @@ static int pcie_open(const char *uri, const void *backend_cfg, void **bctx_out)
             ctx->core_offsets[ctx->num_cores++] = off;
         }
     } else {
-        /* XC7K70T PCIe CSR decode window is strictly 64 KiB (`0x0000..0xFFFF`). */
+        /* LiteX PCIe CSR window (BAR0 CSR map) spans 64 KiB (`0x0000..0xFFFF`); never scan beyond it. */
         uint32_t scan_limit = (ctx->bar0_size > 0x10000u) ? 0x10000u : (uint32_t)ctx->bar0_size;
         uint32_t off;
         if (ctx->bar0_size >= 8u) {

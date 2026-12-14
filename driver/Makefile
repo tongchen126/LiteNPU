@@ -126,8 +126,10 @@ $(DIAG_BIN): $(DIAG_OBJ) $(LIB_SHARED) | $(OUT_DIR)
 $(ORT_PLUGIN_OBJ): $(ORT_PLUGIN_SRC) $(REPO_ROOT)/adapters/onnxruntime/litenpu_ort_custom_op.h $(HERE)/include/litenpu.h | $(OBJ_DIR)
 	$(CC) $(ADAPTER_CFLAGS) $(ORT_CFLAGS) -I$(REPO_ROOT)/adapters/onnxruntime -c $< -o $@
 
+# `-z nodelete`: the plugin hands ORT pointers into its own `.data`/`.text` (`OrtCustomOp` descriptor, kernel
+# callbacks), so a host `dlclose()` must never unmap it while ORT (or its sessions) may still call back.
 $(ORT_PLUGIN_SO): $(ORT_PLUGIN_OBJ) $(LIB_SHARED) | $(OUT_DIR)
-	$(CC) $(LDFLAGS_SHARED) -Wl,-rpath,'$$ORIGIN' -o $@ $(ORT_PLUGIN_OBJ) -L$(OUT_DIR) -llitenpu
+	$(CC) $(LDFLAGS_SHARED) -Wl,-z,nodelete -Wl,-rpath,'$$ORIGIN' -o $@ $(ORT_PLUGIN_OBJ) -L$(OUT_DIR) -llitenpu
 
 $(ET_BACKEND_OBJ): $(ET_BACKEND_SRC) | $(OBJ_DIR)
 	$(CXX) $(ADAPTER_CXXFLAGS) -c $< -o $@

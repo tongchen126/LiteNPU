@@ -1704,6 +1704,13 @@ int main(int argc, char **argv)
     for (i = 0; i < 4; ++i) assert(pthread_join(th[i], NULL) == 0);
 
     op->KernelDestroy(kernel);
+    {
+        /* Plugin destructor never calls back into ORT: release cached mock domains explicitly (leak-clean). */
+        void (*release_domains)(void) = NULL;
+        *(void **)(&release_domains) = dlsym(dl, "litenpu_ort_custom_op_release_domains");
+        assert(release_domains != NULL);
+        release_domains();
+    }
     dlclose(dl);
     free(pkg); free(in_fp); free(ref_fp);
     printf("PASS ORT_PLUGIN_SAFETY_AND_THREADS\n");
@@ -5512,9 +5519,12 @@ int main(int argc, char **argv)
         bash_chk = subprocess.run(["bash", "-n", str(reload_sh)], capture_output=True, text=True, check=False)
         self.assertEqual(bash_chk.returncode, 0, bash_chk.stderr)
 
+        # Use the fixture sysfs (Xilinx endpoints) so the explicit-BDF vendor/class guard never reads the host.
+        env_rl = _tool_env()
+        env_rl["LITENPU_SYSFS_PCI_ROOT"] = str(sys_pci)
         dry_bdf = subprocess.run(
             ["bash", str(reload_sh), "--dry-run", "--bdf", "0000:1f:00.0"],
-            capture_output=True, text=True, check=False,
+            env=env_rl, capture_output=True, text=True, check=False,
         )
         self.assertEqual(dry_bdf.returncode, 0, f"{dry_bdf.stdout}\n{dry_bdf.stderr}")
         self.assertIn("Target BDF: 0000:1f:00.0", dry_bdf.stdout)
@@ -5532,7 +5542,7 @@ int main(int argc, char **argv)
             encoding="utf-8",
         )
         mock_lspci.chmod(0o755)
-        env_mc = _tool_env()
+        env_mc = dict(env_rl)
         env_mc["PATH"] = f"{mock_bin}:{env_mc.get('PATH', '')}"
 
         ambig = subprocess.run(

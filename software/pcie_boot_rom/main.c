@@ -5,18 +5,19 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Auto-Running Onboard Boot Micro-Core ROM (`pcie_boot_rom.bin`) for
- * `targets/xc7k70t_litenpu_pcie.py` (XC7K70T PCIe Gen2 x4 Accelerator, DDR2) and
- * `targets/rk_xcku5p_litenpu_pcie.py` (RK-XCKU5P PCIe Gen3 x4 Accelerator, DDR4):
+ * `targets/xc7k70t_litenpu_pcie.py` (XC7K70T PCIe Gen2 x4 Accelerator) and
+ * `targets/rk_xcku5p_litenpu_pcie.py` (RK-XCKU5P PCIe Gen3 x4 Accelerator); the DRAM technology is
+ * whatever the target's `liblitedram` calibrates:
  *   1. Initializes the board UART (`115200 8N1`) and prints boot banner;
- *   2. Runs `sdram_init()` (`liblitedram`) to calibrate the 32-bit DDR2/DDR4 interface;
+ *   2. Runs `sdram_init()` (`liblitedram`) to calibrate the board's DDR interface;
  *   3. Verifies `LiteNPUCore` ABI v3, feature mask, `HW_TOPOLOGY` (`mem_is_device_local == 1`,
  *      `phys_addr_bits == 48`), and synthesized `vram_bytes`;
- *   4. Executes an onboard `CommandRing v2` 0-ULP self-test in DDR2 exercising 64-bit
+ *   4. Executes an onboard `CommandRing v2` 0-ULP self-test in DDR VRAM exercising 64-bit
  *      `OP_SET_BASE` relocation registers, `SpaceID=7` On-Chip BRAM Scratchpad write+read,
  *      `INT8 GEMM` tile execution + 64-bit `RequantEpilogue`, `IRQ_FENCE=1`, `completed_seq`,
  *      and `W1C` `irq_status` clear;
  *   5. Resets/clears `LiteNPUCore` + `VRAMDMABridge` + `LitePCIeMSI` cleanly for Host PCIe
- *      takeover, reports XADC die temperature & VCCINT, and idles passively.
+ *      takeover, reports System Monitor die temperature & VCCINT, and idles passively.
  */
 
 #include <inttypes.h>
@@ -64,7 +65,7 @@
 #define REG_CMDQ_COMPLETED_SEQ_OFF 0xD4u
 #define REG_CMDQ_ERR_IDX_OFF       0xD8u
 
-/* Self-test VRAM scratch layout (at +1 MiB in DDR2, scrubbed after self-test) */
+/* Self-test VRAM scratch layout (at +1 MiB in DDR VRAM, scrubbed after self-test) */
 #define TEST_RING_ORDER        5u /* 32 descriptors = 2 KiB */
 #define TEST_VRAM_SCRATCH_BASE 0x00100000ULL
 #define TEST_VRAM_SCRATCH_SPAN 0x00060000UL
@@ -84,15 +85,15 @@
 
 #define POLL_LIMIT_CYCLES      20000000UL
 
-/* Die-temperature / voltage conversion (defaults: 7-Series XADC; overridden by the SoC target). */
-#ifndef LITENPU_XADC_TEMP_SCALE
-#define LITENPU_XADC_TEMP_SCALE  503975
+/* System Monitor raw-code conversion: no board defaults. Every target with a System Monitor
+ * (7-Series XADC: 12-bit, UltraScale(+) SYSMONE1/4: 10-bit) must export these into `generated/soc.h`
+ * (copied from the upstream `xadc_hwmon_*` constants via the `soc/` System Monitor helper). */
+#ifdef CSR_XADC_BASE
+#if !defined(LITENPU_XADC_TEMP_SCALE)   || !defined(LITENPU_XADC_TEMP_OFFSET)     || \
+    !defined(LITENPU_XADC_ADC_DIVISOR)  || !defined(LITENPU_XADC_VOLTAGE_SCALE)   || \
+    !defined(LITENPU_XADC_VOLTAGE_DIVISOR)
+#error "CSR_XADC_BASE is defined but generated/soc.h lacks LITENPU_XADC_{TEMP_SCALE,TEMP_OFFSET,ADC_DIVISOR,VOLTAGE_SCALE,VOLTAGE_DIVISOR}; export them from the board target via the soc/ System Monitor helper (copied from xadc_hwmon_*)."
 #endif
-#ifndef LITENPU_XADC_TEMP_OFFSET
-#define LITENPU_XADC_TEMP_OFFSET 273150
-#endif
-#ifndef LITENPU_XADC_ADC_DIVISOR
-#define LITENPU_XADC_ADC_DIVISOR 4096
 #endif
 
 #define PCIE_BOOT_MAGIC_BOOTING 0x4C4E4230u /* "LNB0" */
@@ -312,15 +313,17 @@ static void reset_litenpu_for_host(void)
 static void print_xadc_telemetry(void)
 {
 #ifdef CSR_XADC_BASE
-    /* Raw code width and scaling come from the target (7-Series XADC: 12-bit, UltraScale+ SYSMONE4: 10-bit). */
-    uint32_t temp_raw   = xadc_temperature_read() & (LITENPU_XADC_ADC_DIVISOR - 1u);
-    uint32_t vccint_raw = xadc_vccint_read() & (LITENPU_XADC_ADC_DIVISOR - 1u);
-    int32_t  temp_mc    = (int32_t)(((int64_t)temp_raw * LITENPU_XADC_TEMP_SCALE) / (int64_t)LITENPU_XADC_ADC_DIVISOR) -
+    /* Raw code width and scaling come from the target (7-Series XADC: 12-bit, UltraScale(+) SYSMON: 10-bit). */
+    uint32_t temp_raw   = xadc_temperature_read() & ((uint32_t)LITENPU_XADC_ADC_DIVISOR - 1u);
+    uint32_t vccint_raw = xadc_vccint_read()      & ((uint32_t)LITENPU_XADC_VOLTAGE_DIVISOR - 1u);
+    int32_t  temp_mc    = (int32_t)(((int64_t)temp_raw * (int64_t)LITENPU_XADC_TEMP_SCALE) /
+                                    (int64_t)LITENPU_XADC_ADC_DIVISOR) -
                           (int32_t)LITENPU_XADC_TEMP_OFFSET;
     int32_t  temp_abs   = (temp_mc < 0) ? -temp_mc : temp_mc;
     int32_t  temp_c     = temp_mc / 1000;
     int32_t  temp_d1    = (temp_abs % 1000) / 100;
-    uint32_t vccint_mv  = (vccint_raw * 3000u) / LITENPU_XADC_ADC_DIVISOR;
+    uint32_t vccint_mv  = (uint32_t)(((uint64_t)vccint_raw * (uint64_t)LITENPU_XADC_VOLTAGE_SCALE) /
+                                     (uint64_t)LITENPU_XADC_VOLTAGE_DIVISOR);
 
     printf("[PCIE-BOOT] XADC: TEMP=%s%" PRId32 ".%" PRId32 "C VCCINT=%" PRIu32 ".%03" PRIu32 "V\n",
         (temp_mc < 0 && temp_c == 0) ? "-" : "",
@@ -335,9 +338,13 @@ static void print_pcie_phy_status(void)
 {
 #ifdef CSR_PCIE_PHY_LINK_STATUS_ADDR
     uint32_t lnk = pcie_phy_link_status_read();
-#if defined(CSR_PCIE_PHY_LINK_STATUS_STATUS_OFFSET) && defined(CSR_PCIE_PHY_LINK_STATUS_RATE_OFFSET) && \
-    defined(CSR_PCIE_PHY_LINK_STATUS_WIDTH_OFFSET)  && defined(CSR_PCIE_PHY_LINK_STATUS_LTSSM_OFFSET)
-    /* Field layout differs between PHYs (7-Series: 1-bit rate/2-bit width; UltraScale+: 2/3 bits). */
+#if !defined(CSR_PCIE_PHY_LINK_STATUS_STATUS_OFFSET) || !defined(CSR_PCIE_PHY_LINK_STATUS_STATUS_SIZE) || \
+    !defined(CSR_PCIE_PHY_LINK_STATUS_RATE_OFFSET)   || !defined(CSR_PCIE_PHY_LINK_STATUS_RATE_SIZE)   || \
+    !defined(CSR_PCIE_PHY_LINK_STATUS_WIDTH_OFFSET)  || !defined(CSR_PCIE_PHY_LINK_STATUS_WIDTH_SIZE)  || \
+    !defined(CSR_PCIE_PHY_LINK_STATUS_LTSSM_OFFSET)  || !defined(CSR_PCIE_PHY_LINK_STATUS_LTSSM_SIZE)
+#error "pcie_phy_link_status is present but generated/csr.h lacks CSR_PCIE_PHY_LINK_STATUS_{STATUS,RATE,WIDTH,LTSSM}_{OFFSET,SIZE}; the field layout differs per PHY (7-Series vs UltraScale+) and has no board default."
+#endif
+    /* Field layout is taken from the generated CSR header (7-Series: 1-bit rate/2-bit width; UltraScale+: 2/3 bits). */
     #define LNK_FIELD(name) \
         ((lnk >> CSR_PCIE_PHY_LINK_STATUS_##name##_OFFSET) & ((1u << CSR_PCIE_PHY_LINK_STATUS_##name##_SIZE) - 1u))
     uint32_t up    = LNK_FIELD(STATUS);
@@ -345,12 +352,6 @@ static void print_pcie_phy_status(void)
     uint32_t width = 1u << LNK_FIELD(WIDTH);
     uint32_t ltssm = LNK_FIELD(LTSSM);
     #undef LNK_FIELD
-#else
-    uint32_t up    = lnk & 0x1u;
-    uint32_t rate  = (lnk >> 1) & 0x1u;
-    uint32_t width = 1u << ((lnk >> 2) & 0x3u);
-    uint32_t ltssm = (lnk >> 4) & 0x3Fu;
-#endif
     printf("[PCIE-BOOT] PCIE_LINK: %s (Gen%u x%u, LTSSM=0x%02" PRIx32 ")\n",
         up ? "UP" : "DOWN/OFFLINE",
         (unsigned)(rate + 1u),
@@ -405,7 +406,7 @@ static int verify_csrs_and_run_selftest(void)
     reset_litenpu_for_host();
     litenpu_memset((void *)vram_cpu_ptr(TEST_VRAM_SCRATCH_BASE), 0, TEST_VRAM_SCRATCH_SPAN);
 
-    /* Reference buffers in calibrated DDR2 scratch (`TEST_REF_VRAM_BASE`, max 64x64 = 4 KiB each) */
+    /* Reference buffers in calibrated DDR scratch (`TEST_REF_VRAM_BASE`, max 64x64 = 4 KiB each) */
     int8_t                     *x_ref    = (int8_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x00000ULL);
     int8_t                     *w1_ref   = (int8_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x01000ULL);
     int8_t                     *w2_ref   = (int8_t *)vram_cpu_ptr(TEST_REF_VRAM_BASE + 0x02000ULL);
@@ -449,14 +450,14 @@ static int verify_csrs_and_run_selftest(void)
     const int    use_sc  = (onchip_kb > 0u) && ((TEST_ONCHIP_REL_OFF + (tm * tn)) <= (onchip_kb * 1024u));
 
     if (use_sc) {
-        /* Two-tile pipeline: DDR2 (`SpaceID=3`) -> OnChip BRAM (`SpaceID=7`) -> DDR2 (`SpaceID=4`). */
+        /* Two-tile pipeline: DDR VRAM (`SpaceID=3`) -> OnChip BRAM (`SpaceID=7`) -> DDR VRAM (`SpaceID=4`). */
         ref_gemm_tile(x_ref, w1_ref, epi1_ref, h_ref, tm, tn, tk, h_zp, h_cmin, h_cmax);
         ref_gemm_tile(h_ref, w2_ref, epi2_ref, y_ref, tm, tn, tn, y_zp, y_cmin, y_cmax);
     } else {
         ref_gemm_tile(x_ref, w1_ref, epi1_ref, y_ref, tm, tn, tk, y_zp, y_cmin, y_cmax);
     }
 
-    /* Stage inputs, packed weights, epilogue tables, and sentinel output buffer in DDR2 VRAM */
+    /* Stage inputs, packed weights, epilogue tables, and sentinel output buffer in DDR VRAM */
     litenpu_memcpy((void *)vram_cpu_ptr(TEST_IN_SPACE_BASE + TEST_IN_REL_OFF), x_ref, tm * tk);
     pack_weight_tile(w1_ref, (volatile int8_t *)vram_cpu_ptr(TEST_W_SPACE_BASE + TEST_W1_REL_OFF), tn, tk, simd_k);
     litenpu_memcpy((void *)vram_cpu_ptr(TEST_W_SPACE_BASE + TEST_EPI1_REL_OFF), epi1_ref, tn * sizeof(litenpu_channel_epilogue_t));
@@ -466,7 +467,7 @@ static int verify_csrs_and_run_selftest(void)
     }
     litenpu_memset((void *)vram_cpu_ptr(TEST_OUT_SPACE_BASE + TEST_OUT_REL_OFF), 0xA5, tm * tn);
 
-    /* Build `CommandRing v2` descriptors in DDR2 VRAM */
+    /* Build `CommandRing v2` descriptors in DDR VRAM */
     litenpu_hw_tile_desc_t *ring = (litenpu_hw_tile_desc_t *)vram_cpu_ptr(TEST_RING_VRAM_BASE);
     uint32_t                wptr = 0u;
 
@@ -614,7 +615,7 @@ static int verify_csrs_and_run_selftest(void)
         return -5;
     }
 
-    /* Verify 0-ULP output tensor bytes in DDR2 VRAM */
+    /* Verify 0-ULP output tensor bytes in DDR VRAM */
     sync_caches_before_cpu_read();
     const volatile int8_t *y_hw = (const volatile int8_t *)vram_cpu_ptr(TEST_OUT_SPACE_BASE + TEST_OUT_REL_OFF);
     uint32_t               mism = 0u;
@@ -630,7 +631,7 @@ static int verify_csrs_and_run_selftest(void)
         }
     }
 
-    /* Scrub self-test DDR2 region and restore pristine hardware state for Host PCIe takeover */
+    /* Scrub self-test DDR VRAM region and restore pristine hardware state for Host PCIe takeover */
     litenpu_memset((void *)vram_cpu_ptr(TEST_VRAM_SCRATCH_BASE), 0, TEST_VRAM_SCRATCH_SPAN);
     sync_caches_after_cpu_write();
     reset_litenpu_for_host();

@@ -16,6 +16,9 @@ temp dir under `get_build_dir()`):
   * `npu_graph.c` descriptor validator: ASAN+UBSAN host harness (`#include "npu_graph.c"`) that
     checks im2col stride, RTL-aligned epilogue / gather / norm spans and `k_len` overflow.
   * `npu_queue.c` fence lifetime (concurrent-waiter refcounting) and batch-submit error unwinding.
+  * `bus/npu_pci.c` PCIe transport: ASAN+UBSAN harness with simulated BAR0 / VRAM / IOMMU / SWIOTLB
+    (RMW beats, sub-range syncs, stuck-engine fencing, remove()/probe-error teardown order, per-BO
+    sync serialization with a second thread, and the PCI ID table vs. the LitePCIe PHY device IDs).
   * `-fsyntax-only` of every kernel source (incl. `npu_platform.c`) against the shim.
 
 Approach taken: shim `npu_graph.c` / `npu_queue.c` directly (no `npu_graph_checks.h` extraction).
@@ -203,12 +206,30 @@ static inline void kref_init(struct kref *k) { k->refcount = 1; }
 static inline void kref_get(struct kref *k) { k->refcount++; }
 static inline int kref_put(struct kref *k, void (*rel)(struct kref *))
 { if (--k->refcount == 0) { rel(k); return 1; } return 0; }
+#ifdef KSHIM_REAL_MUTEX
+/* Opt-in (`-DKSHIM_REAL_MUTEX` before including a driver .c): real blocking mutex for threaded harnesses. */
+#include <pthread.h>
+struct mutex { pthread_mutex_t m; };
+static volatile int kshim_mutex_contended; /* # of mutex_lock() calls that had to block */
+static inline void mutex_init(struct mutex *m) { pthread_mutex_init(&m->m, NULL); }
+static inline void mutex_lock(struct mutex *m)
+{
+	if (pthread_mutex_trylock(&m->m) != 0) {
+		__atomic_add_fetch(&kshim_mutex_contended, 1, __ATOMIC_SEQ_CST);
+		pthread_mutex_lock(&m->m);
+	}
+}
+static inline void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->m); }
+static inline void mutex_destroy(struct mutex *m) { pthread_mutex_destroy(&m->m); }
+#else
 struct mutex { int locked; };
-#define DEFINE_MUTEX(n) struct mutex n
 static inline void mutex_init(struct mutex *m) { m->locked = 0; }
 static inline void mutex_lock(struct mutex *m) { m->locked++; }
 static inline void mutex_unlock(struct mutex *m) { m->locked--; }
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
+#endif
+#define DEFINE_MUTEX(n) struct mutex n
+#define lockdep_assert_held(l) do { (void)(l); } while (0)
 typedef struct { int dummy; } spinlock_t;
 static inline void spin_lock_init(spinlock_t *l) { (void)l; }
 #define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
@@ -430,6 +451,7 @@ static inline void msleep(unsigned int ms) { (void)ms; }
 static inline void usleep_range(unsigned long min, unsigned long max) { (void)min; (void)max; }
 
 enum dma_data_direction { DMA_BIDIRECTIONAL, DMA_TO_DEVICE, DMA_FROM_DEVICE };
+#define DMA_ATTR_SKIP_CPU_SYNC (1UL << 5)
 #define DMA_BIT_MASK(n) (((n) == 64) ? ~0ULL : ((1ULL << (n)) - 1))
 extern void *dma_alloc_coherent(struct device *, size_t, dma_addr_t *, gfp_t);
 extern void dma_free_coherent(struct device *, size_t, void *, dma_addr_t);
@@ -477,6 +499,7 @@ extern int platform_driver_register(struct platform_driver *);
 extern void platform_driver_unregister(struct platform_driver *);
 #define PCI_VENDOR_ID_XILINX 0x10eeu
 #define PCI_IRQ_MSI 2u
+#define PCI_COMMAND 0x04
 #define PCI_DEVICE(v, d) .vendor = (v), .device = (d)
 struct pci_device_id { u32 vendor, device, subvendor, subdevice, class, class_mask; unsigned long driver_data; };
 struct pci_dev { struct device dev; u16 vendor, device; };
@@ -495,6 +518,7 @@ extern int pci_request_region(struct pci_dev *, int, const char *);
 extern void pci_release_region(struct pci_dev *, int);
 extern void pci_set_master(struct pci_dev *);
 extern void pci_clear_master(struct pci_dev *);
+extern int pci_read_config_word(const struct pci_dev *, int, u16 *);
 extern void __iomem *pci_iomap(struct pci_dev *, int, unsigned long);
 extern void pci_iounmap(struct pci_dev *, void __iomem *);
 extern void pci_set_drvdata(struct pci_dev *, void *);
@@ -1380,7 +1404,11 @@ int main(void)
 }
 '''
 
-PCI_HARNESS_C = r'''/* Host harness: exercises bus/npu_pci.c under ASAN+UBSAN with simulated BAR0/VRAM/IOMMU. */
+PCI_HARNESS_C = r'''/* Host harness: exercises bus/npu_pci.c under ASAN+UBSAN with simulated BAR0/VRAM/IOMMU/SWIOTLB. */
+#include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
+#define KSHIM_REAL_MUTEX 1 /* real blocking mutexes: the SWIOTLB race test runs a second thread */
 #include "bus/npu_pci.c"
 
 unsigned long jiffies;
@@ -1404,6 +1432,23 @@ static int g_unmap_after_detach;
 static int g_vmap_calls;
 static int g_pci_clear_master_calls;
 static int g_pci_present = 1;
+static int g_swiotlb_sim;          /* dma_map_sgtable() bounces every SG entry through a private copy */
+static unsigned long g_last_unmap_attrs;
+static int g_fail_core_register;
+
+/* Monotonic event sequence: lets tests assert "A happened before B" across driver teardown paths. */
+static int g_seq;
+static int g_seq_clear_master_first;
+static int g_seq_cfg_read_first;     /* first config read AFTER pci_clear_master() */
+static int g_seq_unmap_first;
+static int g_seq_free_coherent_first;
+static void seq_mark(int *slot) { if (!*slot) *slot = ++g_seq; }
+static void seq_reset(void)
+{
+	g_seq = 0;
+	g_seq_clear_master_first = g_seq_cfg_read_first = 0;
+	g_seq_unmap_first = g_seq_free_coherent_first = 0;
+}
 
 static u64 g_force_coherent_dma_hi;
 static u64 g_force_sg_dma_hi;
@@ -1411,6 +1456,7 @@ static int g_simulate_iommu_coalesce;
 static int g_fail_h2c_tmo;
 static int g_fail_c2h_tmo;
 static int g_idle_delay_polls;
+static void (*g_c2h_done_hook)(void); /* one-shot: runs after C2H data landed, before completion IRQ */
 
 /* Sync event tracking */
 struct sync_log_ent {
@@ -1421,6 +1467,14 @@ struct sync_log_ent {
 };
 static struct sync_log_ent g_sync_log[64];
 static int g_nsync_log;
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static void sync_log_add(bool is_dev, struct scatterlist *sg, int nents, enum dma_data_direction dir)
+{
+	pthread_mutex_lock(&g_log_mu);
+	if (g_nsync_log < 64)
+		g_sync_log[g_nsync_log++] = (struct sync_log_ent){ is_dev, sg, nents, dir };
+	pthread_mutex_unlock(&g_log_mu);
+}
 
 /* Coherent + SG address translation table (avoids needing >=4GiB real RAM for >4GiB DMA tests) */
 struct dma_region_map {
@@ -1428,21 +1482,37 @@ struct dma_region_map {
 	u8   *cpu;
 	u64   len;
 	bool  used;
+	bool  bounce;   /* SWIOTLB-style private copy of one SG page (not the page itself) */
 };
 static struct dma_region_map g_dma_maps[64];
 static u64 g_next_dma_va = 0x20000000ULL;
 
-static void dma_map_register(u64 dma_base, void *cpu, u64 len)
+static void dma_map_register_ex(u64 dma_base, void *cpu, u64 len, bool bounce)
 {
 	for (int i = 0; i < 64; ++i) {
 		if (!g_dma_maps[i].used) {
 			g_dma_maps[i].dma_base = dma_base;
 			g_dma_maps[i].cpu      = (u8 *)cpu;
 			g_dma_maps[i].len      = len;
+			g_dma_maps[i].bounce   = bounce;
 			g_dma_maps[i].used     = true;
 			return;
 		}
 	}
+}
+
+static void dma_map_register(u64 dma_base, void *cpu, u64 len)
+{
+	dma_map_register_ex(dma_base, cpu, len, false);
+}
+
+static struct dma_region_map *dma_map_lookup(u64 dma_base)
+{
+	for (int i = 0; i < 64; ++i) {
+		if (g_dma_maps[i].used && g_dma_maps[i].dma_base == dma_base)
+			return &g_dma_maps[i];
+	}
+	return NULL;
 }
 
 static void dma_map_unregister(u64 dma_base)
@@ -1506,6 +1576,12 @@ static void sim_run_c2h(void)
 			memcpy(dst, g_vram + vpos, n);
 		vpos += n;
 		rem  -= n;
+	}
+	if (g_c2h_done_hook) {
+		void (*hook)(void) = g_c2h_done_hook;
+
+		g_c2h_done_hook = NULL;
+		hook();
 	}
 	g_bar0_words[NPU_PCI_VDMA_C2H_STATUS / 4u] = NPU_PCI_VDMA_ST_DONE;
 	g_bar0_words[NPU_PCI_MSI_VECTOR / 4u] |= (1u << 2);
@@ -1636,6 +1712,21 @@ void sg_free_table(struct sg_table *sgt) { free(sgt->sgl); sgt->sgl = NULL; }
 int dma_map_sgtable(struct device *d, struct sg_table *sgt, enum dma_data_direction dir, unsigned long a)
 {
 	(void)d; (void)dir; (void)a;
+	if (g_swiotlb_sim) {
+		/* SWIOTLB: every SG entry is DMA'd through a private bounce copy of its page. */
+		for (unsigned int i = 0; i < sgt->orig_nents; ++i) {
+			u64 base = g_next_dma_va;
+			u8 *bounce = (u8 *)calloc(1, PAGE_SIZE);
+
+			g_next_dma_va += PAGE_SIZE;
+			memcpy(bounce, sgt->sgl[i].page_link->data, PAGE_SIZE);
+			dma_map_register_ex(base, bounce, PAGE_SIZE, true);
+			sgt->sgl[i].dma_address = (dma_addr_t)base;
+			sgt->sgl[i].dma_length  = PAGE_SIZE;
+		}
+		sgt->nents = sgt->orig_nents;
+		return 0;
+	}
 	if (g_simulate_iommu_coalesce && sgt->orig_nents > 1u) {
 		u64 base = g_force_sg_dma_hi ? g_force_sg_dma_hi : g_next_dma_va;
 		u32 total = sgt->orig_nents * (u32)PAGE_SIZE;
@@ -1661,28 +1752,56 @@ int dma_map_sgtable(struct device *d, struct sg_table *sgt, enum dma_data_direct
 
 void dma_unmap_sgtable(struct device *d, struct sg_table *sgt, enum dma_data_direction dir, unsigned long a)
 {
-	(void)d; (void)dir; (void)a;
+	(void)d;
 	g_unmap_calls++;
+	g_last_unmap_attrs = a;
+	seq_mark(&g_seq_unmap_first);
 	if (g_iommu_detached)
 		g_unmap_after_detach++;
 	for (unsigned int i = 0; i < sgt->orig_nents; ++i) {
+		struct dma_region_map *m = sgt->sgl[i].dma_address ?
+					   dma_map_lookup((u64)sgt->sgl[i].dma_address) : NULL;
+
+		if (m && m->bounce) {
+			/* Real SWIOTLB unmap copies bounce -> page unless DMA_ATTR_SKIP_CPU_SYNC. */
+			if (!(a & DMA_ATTR_SKIP_CPU_SYNC) && dir != DMA_TO_DEVICE)
+				memcpy(sgt->sgl[i].page_link->data, m->cpu, PAGE_SIZE);
+			free(m->cpu);
+		}
 		if (sgt->sgl[i].dma_address)
 			dma_map_unregister((u64)sgt->sgl[i].dma_address);
+	}
+}
+
+/* SWIOTLB sync: whole SG entries are copied (never just the touched sub-range). */
+static void swiotlb_sync_entries(struct scatterlist *sg, int nents, bool to_bounce)
+{
+	for (int i = 0; i < nents && sg; ++i, sg = sg_next(sg)) {
+		struct dma_region_map *m = sg->dma_address ? dma_map_lookup((u64)sg->dma_address) : NULL;
+
+		if (!m || !m->bounce)
+			continue;
+		if (to_bounce)
+			memcpy(m->cpu, sg->page_link->data, PAGE_SIZE);
+		else
+			memcpy(sg->page_link->data, m->cpu, PAGE_SIZE);
 	}
 }
 
 void dma_sync_sg_for_device(struct device *d, struct scatterlist *sg, int nents, enum dma_data_direction dir)
 {
 	(void)d;
-	if (g_nsync_log < 64)
-		g_sync_log[g_nsync_log++] = (struct sync_log_ent){ true, sg, nents, dir };
+	sync_log_add(true, sg, nents, dir);
+	if (dir == DMA_TO_DEVICE || dir == DMA_BIDIRECTIONAL)
+		swiotlb_sync_entries(sg, nents, true);
 }
 
 void dma_sync_sg_for_cpu(struct device *d, struct scatterlist *sg, int nents, enum dma_data_direction dir)
 {
 	(void)d;
-	if (g_nsync_log < 64)
-		g_sync_log[g_nsync_log++] = (struct sync_log_ent){ false, sg, nents, dir };
+	sync_log_add(false, sg, nents, dir);
+	if (dir == DMA_FROM_DEVICE || dir == DMA_BIDIRECTIONAL)
+		swiotlb_sync_entries(sg, nents, false);
 }
 
 void *dma_alloc_coherent(struct device *d, size_t sz, dma_addr_t *da, gfp_t g)
@@ -1706,6 +1825,7 @@ void *dma_alloc_coherent(struct device *d, size_t sz, dma_addr_t *da, gfp_t g)
 void dma_free_coherent(struct device *d, size_t sz, void *p, dma_addr_t da)
 {
 	(void)d; (void)sz;
+	seq_mark(&g_seq_free_coherent_first);
 	dma_map_unregister((u64)da);
 	free(p);
 }
@@ -1734,7 +1854,20 @@ resource_size_t pci_resource_len(struct pci_dev *p, int b) { (void)p; (void)b; r
 int pci_request_region(struct pci_dev *p, int b, const char *n) { (void)p; (void)b; (void)n; return 0; }
 void pci_release_region(struct pci_dev *p, int b) { (void)p; (void)b; }
 void pci_set_master(struct pci_dev *p) { (void)p; }
-void pci_clear_master(struct pci_dev *p) { (void)p; g_pci_clear_master_calls++; }
+void pci_clear_master(struct pci_dev *p)
+{
+	(void)p;
+	g_pci_clear_master_calls++;
+	seq_mark(&g_seq_clear_master_first);
+}
+int pci_read_config_word(const struct pci_dev *p, int where, u16 *val)
+{
+	(void)p; (void)where;
+	*val = 0x0006u;
+	if (g_seq_clear_master_first)
+		seq_mark(&g_seq_cfg_read_first);
+	return 0;
+}
 void __iomem *pci_iomap(struct pci_dev *p, int b, unsigned long m) { (void)p; (void)b; (void)m; return (void __iomem *)g_bar0_words; }
 void pci_iounmap(struct pci_dev *p, void __iomem *a) { (void)p; (void)a; }
 void pci_set_drvdata(struct pci_dev *p, void *d) { p->dev.drvdata = d; }
@@ -1766,6 +1899,8 @@ void npu_dev_put(struct npu_dev *nd)
 }
 int npu_core_register(struct npu_dev *nd)
 {
+	if (g_fail_core_register)
+		return -EIO;
 	nd->core_inited = true;
 	g_probe_nd = nd;
 	return 0;
@@ -1829,13 +1964,126 @@ static void reset_sim_bar0(void)
 	g_rd_tbl_n = 0;
 	g_wr_tbl_n = 0;
 	g_probe_nd = NULL;
+	g_swiotlb_sim = 0;
+	g_last_unmap_attrs = 0;
+	g_fail_core_register = 0;
+	g_c2h_done_hook = NULL;
+	seq_reset();
 	memset(g_dma_maps, 0, sizeof(g_dma_maps));
+}
+
+/* ---- SWIOTLB race harness: a second op is launched from op1's C2H completion hook ------------- */
+struct race_ctx {
+	struct npu_dev *nd;
+	struct npu_bo  *bo;
+	u64             off, len;
+	bool            is_h2c;
+	int             rc;
+	int             done;
+	int             done_at_hook_exit;
+	int             started;
+	pthread_t       thr;
+};
+static struct race_ctx g_race;
+
+static void *race_thread(void *arg)
+{
+	(void)arg;
+	g_race.rc = npu_pci_run_dma(g_race.nd, g_race.bo, g_race.off, g_race.len, g_race.is_h2c);
+	__atomic_store_n(&g_race.done, 1, __ATOMIC_SEQ_CST);
+	return NULL;
+}
+
+/* Starts op2, then waits until it either finished or blocked on a driver mutex (never longer than ~5 s). */
+static void race_hook(void)
+{
+	int base = __atomic_load_n(&kshim_mutex_contended, __ATOMIC_SEQ_CST);
+
+	g_race.started = (pthread_create(&g_race.thr, NULL, race_thread, NULL) == 0);
+	for (int i = 0; g_race.started && i < 100000; ++i) {
+		if (__atomic_load_n(&g_race.done, __ATOMIC_SEQ_CST))
+			break;
+		if (__atomic_load_n(&kshim_mutex_contended, __ATOMIC_SEQ_CST) != base)
+			break;
+		usleep(50);
+	}
+	g_race.done_at_hook_exit = __atomic_load_n(&g_race.done, __ATOMIC_SEQ_CST);
+}
+
+/*
+ * One 4 KiB SWIOTLB-bounced BO (a single SG entry). op1 = C2H of the low half; from its completion
+ * hook op2 (C2H or H2C) runs on the disjoint high half of the SAME entry. SWIOTLB syncs copy the whole
+ * entry, so unless op1's pre-sync -> transfer -> post-sync is atomic w.r.t. op2's syncs, op2's
+ * `for_device` overwrites op1's freshly DMA'd bounce data and op1's `for_cpu` publishes stale bytes.
+ */
+static void run_swiotlb_race(struct npu_dev *nd, bool op2_h2c, const char *tag)
+{
+	struct npu_bo rbo;
+	struct npu_pci_priv *priv = (struct npu_pci_priv *)nd->bus_priv;
+	struct npu_pci_bo_ext *ext;
+	char nm[96];
+	int rc1;
+	int bad_lo = 0;
+	int bad_hi = 0;
+	const u32 half = PAGE_SIZE / 2u;
+
+	memset(&rbo, 0, sizeof(rbo));
+	rbo.nd = nd; rbo.size = PAGE_SIZE; rbo.alloc_size = PAGE_SIZE; rbo.flags = NPU_BO_FLAG_HOST_RW;
+	g_swiotlb_sim = 1;
+	snprintf(nm, sizeof(nm), "race_%s_bo_alloc_ok", tag);
+	CHECK(nm, npu_pci_bo_alloc(nd, &rbo) == 0);
+	g_swiotlb_sim = 0;
+	ext = (struct npu_pci_bo_ext *)xa_load(&priv->bo_xa, npu_pci_bo_key(&rbo));
+	if (!ext) { g_fail++; return; }
+
+	/* Host: stale 0x11 in the low half, upload payload 0x5C^i in the high half (H2C case). */
+	memset(ext->pages[0]->data, 0x11, half);
+	for (u32 i = 0; i < half; ++i)
+		ext->pages[0]->data[half + i] = (u8)(0x5Cu ^ i);
+	/* VRAM: C2H payload for both halves. */
+	for (u32 i = 0; i < PAGE_SIZE; ++i)
+		g_vram[rbo.dev_addr + i] = (u8)((i < half ? 0xA0u : 0xB0u) + (i & 0x3Fu));
+
+	memset(&g_race, 0, sizeof(g_race));
+	g_race.nd = nd; g_race.bo = &rbo; g_race.off = half; g_race.len = half; g_race.is_h2c = op2_h2c;
+	g_nsync_log = 0;
+	g_c2h_done_hook = race_hook;
+	rc1 = npu_pci_run_dma(nd, &rbo, 0, half, false);
+	g_c2h_done_hook = NULL;
+	if (g_race.started)
+		pthread_join(g_race.thr, NULL);
+
+	snprintf(nm, sizeof(nm), "race_%s_both_ops_ok", tag);
+	CHECK(nm, rc1 == 0 && g_race.rc == 0 && g_race.done == 1);
+	snprintf(nm, sizeof(nm), "race_%s_op2_blocked_until_op1_done", tag);
+	CHECK(nm, g_race.done_at_hook_exit == 0);
+	snprintf(nm, sizeof(nm), "race_%s_sync_order_dev_cpu_dev_cpu", tag);
+	CHECK(nm, g_nsync_log == 4 && g_sync_log[0].is_dev && !g_sync_log[1].is_dev &&
+		  g_sync_log[2].is_dev && !g_sync_log[3].is_dev);
+
+	for (u32 i = 0; i < half; ++i)
+		if (ext->pages[0]->data[i] != (u8)(0xA0u + (i & 0x3Fu))) bad_lo++;
+	if (op2_h2c) {
+		for (u32 i = 0; i < half; ++i) {
+			if (ext->pages[0]->data[half + i] != (u8)(0x5Cu ^ i)) bad_hi++;
+			if (g_vram[rbo.dev_addr + half + i] != (u8)(0x5Cu ^ i)) bad_hi++;
+		}
+	} else {
+		for (u32 i = 0; i < half; ++i)
+			if (ext->pages[0]->data[half + i] != (u8)(0xB0u + ((half + i) & 0x3Fu))) bad_hi++;
+	}
+	snprintf(nm, sizeof(nm), "race_%s_op1_data_not_clobbered", tag);
+	CHECK(nm, bad_lo == 0);
+	snprintf(nm, sizeof(nm), "race_%s_op2_data_intact", tag);
+	CHECK(nm, bad_hi == 0);
+
+	npu_pci_bo_free(nd, &rbo);
 }
 
 int main(void)
 {
 	struct pci_dev pdev;
-	const struct pci_device_id id = { PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_GEN2_X4) };
+	const struct pci_device_id id = { PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_S7_GEN2_X4) };
 	struct npu_dev *nd;
 	struct npu_pci_priv *priv;
 	int rc;
@@ -2082,6 +2330,151 @@ int main(void)
 	      READ_ONCE(nd->unregistered) == true);
 	npu_pci_remove(&pdev);
 
+	/* 6. Probe-time reset: an engine that never drains fails probe (and fences the device). */
+	reset_sim_bar0();
+	dma_addr_bits = 64u;
+	g_idle_delay_polls = 0x7fffffff;
+	rc = npu_pci_probe(&pdev, &id);
+	CHECK("probe_fails_when_engine_never_idles", rc == -ETIMEDOUT && g_probe_nd == NULL);
+	CHECK("probe_never_idle_clears_master_before_free",
+	      g_pci_clear_master_calls >= 1 && g_seq_clear_master_first != 0 &&
+	      g_seq_clear_master_first < g_seq_free_coherent_first);
+
+	/* 7. A DMA engine that never reaches idle fails run_dma, fences bus mastering, wedges the device. */
+	reset_sim_bar0();
+	dma_addr_bits = 64u;
+	CHECK("wedge_probe_ok", npu_pci_probe(&pdev, &id) == 0);
+	nd = g_probe_nd;
+	priv = (struct npu_pci_priv *)nd->bus_priv;
+	{
+		struct npu_bo wbo, nbo;
+		int cm0;
+
+		memset(&wbo, 0, sizeof(wbo));
+		wbo.nd = nd; wbo.size = 2u * PAGE_SIZE; wbo.alloc_size = 2u * PAGE_SIZE;
+		wbo.flags = NPU_BO_FLAG_HOST_RW;
+		CHECK("wedge_bo_alloc_ok", npu_pci_bo_alloc(nd, &wbo) == 0);
+
+		g_nsync_log = 0;
+		g_idle_delay_polls = 0x7fffffff;
+		cm0 = g_pci_clear_master_calls;
+		rc = npu_pci_run_dma(nd, &wbo, 0, PAGE_SIZE, false);
+		CHECK("c2h_never_idle_fails", rc == -ETIMEDOUT);
+		CHECK("c2h_never_idle_clears_master", g_pci_clear_master_calls == cm0 + 1 && priv->hw_wedged);
+		CHECK("c2h_never_idle_still_returns_cpu_ownership",
+		      g_nsync_log == 2 && !g_sync_log[1].is_dev && g_sync_log[1].dir == DMA_FROM_DEVICE);
+
+		g_idle_delay_polls = 0;
+		cm0 = g_pci_clear_master_calls;
+		CHECK("run_dma_c2h_after_wedge_eio", npu_pci_run_dma(nd, &wbo, 0, PAGE_SIZE, false) == -EIO);
+		CHECK("run_dma_h2c_after_wedge_eio", npu_pci_run_dma(nd, &wbo, 0, PAGE_SIZE, true) == -EIO);
+		CHECK("run_dma_partial_after_wedge_eio", npu_pci_run_dma(nd, &wbo, 5, 7, true) == -EIO);
+		memset(&nbo, 0, sizeof(nbo));
+		nbo.nd = nd; nbo.size = PAGE_SIZE; nbo.alloc_size = PAGE_SIZE; nbo.flags = NPU_BO_FLAG_HOST_RW;
+		CHECK("bo_alloc_after_wedge_eio", npu_pci_bo_alloc(nd, &nbo) == -EIO);
+		nbo.flags = NPU_BO_FLAG_DEVICE_ONLY;
+		CHECK("bo_alloc_device_only_after_wedge_eio", npu_pci_bo_alloc(nd, &nbo) == -EIO);
+
+		/* H2C path (aligned span) with a never-idle reader. */
+		priv->hw_wedged = false;
+		g_nsync_log = 0;
+		g_idle_delay_polls = 0x7fffffff;
+		cm0 = g_pci_clear_master_calls;
+		rc = npu_pci_run_dma(nd, &wbo, 0, PAGE_SIZE, true);
+		CHECK("h2c_never_idle_fails", rc == -ETIMEDOUT);
+		CHECK("h2c_never_idle_clears_master", g_pci_clear_master_calls == cm0 + 1 && priv->hw_wedged);
+		CHECK("h2c_never_idle_still_returns_cpu_ownership",
+		      g_nsync_log == 2 && !g_sync_log[1].is_dev && g_sync_log[1].dir == DMA_TO_DEVICE);
+
+		/* Unaligned (partial-beat) path fails the same way instead of reporting success. */
+		priv->hw_wedged = false;
+		g_idle_delay_polls = 0x7fffffff;
+		cm0 = g_pci_clear_master_calls;
+		rc = npu_pci_run_dma(nd, &wbo, 5, 7, false);
+		CHECK("partial_beat_never_idle_fails", rc == -ETIMEDOUT && g_pci_clear_master_calls == cm0 + 1);
+
+		g_idle_delay_polls = 0;
+		priv->hw_wedged = false;
+		CHECK("healthy_after_manual_unwedge_ok", npu_pci_run_dma(nd, &wbo, 0, PAGE_SIZE, false) == 0);
+		npu_pci_bo_free(nd, &wbo);
+	}
+	npu_pci_remove(&pdev);
+
+	/* 8. remove(): bus mastering stops (and the write is flushed) BEFORE any unmap / free; SKIP_CPU_SYNC. */
+	reset_sim_bar0();
+	dma_addr_bits = 64u;
+	CHECK("remove_order_probe_ok", npu_pci_probe(&pdev, &id) == 0);
+	nd = g_probe_nd;
+	priv = (struct npu_pci_priv *)nd->bus_priv;
+	{
+		struct npu_bo lbo;
+		struct npu_pci_bo_ext *ext;
+		int stale = 0;
+
+		memset(&lbo, 0, sizeof(lbo));
+		lbo.nd = nd; lbo.size = PAGE_SIZE; lbo.alloc_size = PAGE_SIZE; lbo.flags = NPU_BO_FLAG_HOST_RW;
+		g_swiotlb_sim = 1;
+		CHECK("remove_order_bo_alloc_ok", npu_pci_bo_alloc(nd, &lbo) == 0);
+		g_swiotlb_sim = 0;
+		ext = (struct npu_pci_bo_ext *)xa_load(&priv->bo_xa, npu_pci_bo_key(&lbo));
+		if (!ext) return 1;
+		/* User-visible (mmap) CPU writes the stale zeroed bounce copy must NOT overwrite on unmap. */
+		memset(ext->pages[0]->data, 0x77, 64);
+
+		seq_reset();
+		g_unmap_calls = 0;
+		kref_get(&nd->refcount); /* simulate an open npu_file keeping nd alive past remove() */
+		npu_pci_remove(&pdev);
+		CHECK("remove_clear_master_before_first_unmap",
+		      g_seq_clear_master_first != 0 && g_seq_unmap_first != 0 &&
+		      g_seq_clear_master_first < g_seq_unmap_first);
+		CHECK("remove_config_read_flushes_before_unmap",
+		      g_seq_cfg_read_first > g_seq_clear_master_first &&
+		      g_seq_cfg_read_first < g_seq_unmap_first);
+		CHECK("remove_clear_master_before_free_coherent",
+		      g_seq_cfg_read_first != 0 && g_seq_free_coherent_first != 0 &&
+		      g_seq_cfg_read_first < g_seq_free_coherent_first);
+		CHECK("remove_unmap_uses_skip_cpu_sync",
+		      g_unmap_calls == 1 && (g_last_unmap_attrs & DMA_ATTR_SKIP_CPU_SYNC) != 0);
+		for (u32 i = 0; i < 64u; ++i) if (ext->pages[0]->data[i] != 0x77u) stale++;
+		CHECK("remove_unmap_keeps_user_visible_pages", stale == 0);
+		npu_pci_bo_free(nd, &lbo);
+		npu_dev_put(nd);
+	}
+
+	/* 9. Probe error path (core registration fails) also fences the device before freeing DMA buffers. */
+	reset_sim_bar0();
+	dma_addr_bits = 64u;
+	g_fail_core_register = 1;
+	rc = npu_pci_probe(&pdev, &id);
+	CHECK("probe_error_returns_core_register_rc", rc == -EIO);
+	CHECK("probe_error_clear_master_before_free_coherent",
+	      g_seq_clear_master_first != 0 && g_seq_cfg_read_first > g_seq_clear_master_first &&
+	      g_seq_free_coherent_first != 0 && g_seq_cfg_read_first < g_seq_free_coherent_first);
+
+	/* 10. SWIOTLB: concurrent ops on disjoint ranges of one SG entry are serialized per BO. */
+	reset_sim_bar0();
+	dma_addr_bits = 64u;
+	CHECK("race_probe_ok", npu_pci_probe(&pdev, &id) == 0);
+	nd = g_probe_nd;
+	run_swiotlb_race(nd, false, "c2h_c2h");
+	run_swiotlb_race(nd, true, "c2h_h2c");
+	npu_pci_remove(&pdev);
+
+	/* 11. PCI ID table: dump every ID for the Python side to compare against the LitePCIe PHY set. */
+	{
+		int bad = 0;
+		int n = 0;
+
+		for (const struct pci_device_id *e = npu_pci_ids; e->vendor != 0u || e->device != 0u; ++e) {
+			printf("PCIID 0x%04x\n", e->device);
+			if (e->vendor != PCI_VENDOR_ID_XILINX) bad++;
+			n++;
+		}
+		CHECK("pci_id_table_all_xilinx_vendor", bad == 0 && n > 0);
+		CHECK("pci_id_table_registered_with_driver", npu_pci_driver.id_table == npu_pci_ids);
+	}
+
 	printf(g_fail ? "RESULT FAIL %d\n" : "RESULT OK\n", g_fail);
 	return g_fail ? 1 : 0;
 }
@@ -2144,14 +2537,14 @@ class KernelHostTestBase(unittest.TestCase):
         return flags
 
     def _build_run(self, name: str, source: str, args: list[str] | None = None,
-                   sanitize: bool = True) -> str:
+                   sanitize: bool = True, extra_flags: list[str] | None = None) -> str:
         src = self.work / f"{name}.c"
         src.write_text(source)
         exe = self.work / name
         san = self._sanitizer_flags() if sanitize else []
         cmd = (self.cc + ["-g", "-O1", "-Wall", "-Wextra", "-Wno-unused-function",
-                          "-Wno-unused-parameter", "-Wno-format"] + san + self.kflags +
-               [str(src), "-o", str(exe)])
+                          "-Wno-unused-parameter", "-Wno-format"] + san + (extra_flags or []) +
+               self.kflags + [str(src), "-o", str(exe)])
         r = _run(cmd)
         self.assertEqual(r.returncode, 0, f"compile {name} failed:\n{r.stderr}")
         r = _run([str(exe)] + (args or []))
@@ -2256,10 +2649,36 @@ class TestKernelKmemAndDevLifecycle(KernelHostTestBase):
             self.assertIn(f"PASS {name}", out_rel)
 
 
+# Every Xilinx PCI device ID the upstream LitePCIe PHYs can emit (`S7PCIEPHY` / `USPCIEPHY` /
+# `USPPCIEPHY`: `<family base> + nlanes` computed in decimal, then read by Vivado as hex digits).
+LITEPCIE_XILINX_DEVICE_IDS = frozenset({
+    0x7021, 0x7022, 0x7024, 0x7028,                              # 7-Series Gen2 x1/x2/x4/x8
+    0x8021, 0x8022, 0x8024, 0x8028,                              # UltraScale Gen2 x1/x2/x4/x8
+    0x8031, 0x8032, 0x8034, 0x8038,                              # UltraScale Gen3 x1/x2/x4/x8
+    0x9021, 0x9022, 0x9024, 0x9028, 0x9036,                      # UltraScale+ Gen2 x1/x2/x4/x8/x16
+    0x9031, 0x9032, 0x9034, 0x9038, 0x9046,                      # UltraScale+ Gen3 x1/x2/x4/x8/x16
+    0x9041, 0x9042, 0x9044, 0x9048, 0x9056,                      # UltraScale+ Gen4 x1/x2/x4/x8/x16
+})
+
+
 class TestPciBusDriver(KernelHostTestBase):
+    _pci_out: str | None = None
+
+    def _pci_harness_out(self) -> str:
+        """Compile + run the PCI harness once per class (ASAN+UBSAN, `-pthread` for the race test)."""
+        cls = type(self)
+        if cls._pci_out is None:
+            cls._pci_out = self._build_run("pci_harness", PCI_HARNESS_C, extra_flags=["-pthread"])
+        return cls._pci_out
+
+    def _assert_pass(self, names) -> None:
+        out = self._pci_harness_out()
+        for name in names:
+            with self.subTest(check=name):
+                self.assertIn(f"PASS {name}", out)
+
     def test_pci_dma_scrub_subrange_rmw_and_unplug_asan(self) -> None:
-        out = self._build_run("pci_harness", PCI_HARNESS_C)
-        for name in (
+        self._assert_pass((
             "dma_addr_bits_48_rejected",
             "dma_addr_bits_32_mask_only",
             "dma_addr_bits_32_coherent_overflow",
@@ -2280,8 +2699,79 @@ class TestPciBusDriver(KernelHostTestBase):
             "remove_unmapped_before_iommu_detach",
             "late_bo_free_no_unmap_after_detach",
             "shutdown_clears_msi_and_master",
-        ):
-            self.assertIn(f"PASS {name}", out)
+        ))
+
+    def test_pci_stuck_dma_engine_fails_transfer_and_fences_device(self) -> None:
+        """A drain timeout must fail `run_dma`, clear bus mastering and wedge further DMA (`-EIO`)."""
+        self._assert_pass((
+            "probe_fails_when_engine_never_idles",
+            "probe_never_idle_clears_master_before_free",
+            "wedge_probe_ok",
+            "c2h_never_idle_fails",
+            "c2h_never_idle_clears_master",
+            "c2h_never_idle_still_returns_cpu_ownership",
+            "run_dma_c2h_after_wedge_eio",
+            "run_dma_h2c_after_wedge_eio",
+            "run_dma_partial_after_wedge_eio",
+            "bo_alloc_after_wedge_eio",
+            "bo_alloc_device_only_after_wedge_eio",
+            "h2c_never_idle_fails",
+            "h2c_never_idle_clears_master",
+            "h2c_never_idle_still_returns_cpu_ownership",
+            "partial_beat_never_idle_fails",
+            "healthy_after_manual_unwedge_ok",
+        ))
+
+    def test_pci_remove_and_probe_error_quiesce_bus_master_before_unmap_free(self) -> None:
+        self._assert_pass((
+            "remove_clear_master_before_first_unmap",
+            "remove_config_read_flushes_before_unmap",
+            "remove_clear_master_before_free_coherent",
+            "remove_unmap_uses_skip_cpu_sync",
+            "remove_unmap_keeps_user_visible_pages",
+            "probe_error_returns_core_register_rc",
+            "probe_error_clear_master_before_free_coherent",
+        ))
+
+    def test_pci_swiotlb_sync_sequence_is_serialized_per_bo(self) -> None:
+        """Whole-SG-entry SWIOTLB syncs of two ops on disjoint ranges of one entry must not interleave."""
+        names = []
+        for tag in ("c2h_c2h", "c2h_h2c"):
+            names += [f"race_{tag}_{leaf}" for leaf in (
+                "bo_alloc_ok", "both_ops_ok", "op2_blocked_until_op1_done",
+                "sync_order_dev_cpu_dev_cpu", "op1_data_not_clobbered", "op2_data_intact")]
+        self._assert_pass(["race_probe_ok"] + names)
+
+    def test_pci_id_table_covers_every_litepcie_xilinx_phy(self) -> None:
+        out = self._pci_harness_out()
+        self._assert_pass(("pci_id_table_all_xilinx_vendor", "pci_id_table_registered_with_driver"))
+        ids = [int(line.split()[1], 16) for line in out.splitlines() if line.startswith("PCIID ")]
+        self.assertEqual(len(ids), len(set(ids)), f"duplicate PCI IDs in npu_pci_ids[]: {sorted(ids)}")
+        self.assertEqual(set(ids), LITEPCIE_XILINX_DEVICE_IDS,
+                         f"missing={sorted(LITEPCIE_XILINX_DEVICE_IDS - set(ids))} "
+                         f"extra={sorted(set(ids) - LITEPCIE_XILINX_DEVICE_IDS)}")
+        # IDs the previous hand-picked table already matched must stay.
+        for keep in (0x7021, 0x7022, 0x7024, 0x9024, 0x9034):
+            self.assertIn(keep, ids)
+
+    def test_pci_id_table_matches_installed_litepcie_kernel_config(self) -> None:
+        """Cross-check against upstream `litepcie/software/kernel/config.h` when LitePCIe is installed."""
+        import importlib.util
+        import re
+
+        spec = importlib.util.find_spec("litepcie")
+        if spec is None or not spec.submodule_search_locations:
+            self.skipTest("litepcie not installed")
+        cfg = Path(next(iter(spec.submodule_search_locations))) / "software" / "kernel" / "config.h"
+        if not cfg.is_file():
+            self.skipTest("litepcie kernel config.h not found")
+        upstream = {int(m.group(1), 16)
+                    for m in re.finditer(r"#define\s+PCIE_XILINX_DEVICE_ID_\w+\s+(0x[0-9a-fA-F]+)",
+                                         cfg.read_text())}
+        self.assertTrue(upstream, "no PCIE_XILINX_DEVICE_ID_* found upstream")
+        out = self._pci_harness_out()
+        ids = {int(line.split()[1], 16) for line in out.splitlines() if line.startswith("PCIID ")}
+        self.assertEqual(upstream - ids, set(), "npu_pci_ids[] misses IDs the LitePCIe PHYs can emit")
 
 
 class TestKernelSourcesCompileAgainstShim(KernelHostTestBase):

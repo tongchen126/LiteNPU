@@ -49,6 +49,52 @@ def _is_const_dq_node(node: onnx.NodeProto, init_map: dict[str, onnx.TensorProto
     )
 
 
+def _graph_free_names(graph: onnx.GraphProto) -> list[str]:
+    """Return names used inside `graph` (recursively) that it neither defines nor receives as inputs."""
+    defined: set[str] = {vi.name for vi in graph.input if vi.name}
+    defined.update(init.name for init in graph.initializer if init.name)
+    defined.update(si.values.name for si in graph.sparse_initializer if si.values.name)
+    for nd in graph.node:
+        defined.update(out for out in nd.output if out)
+
+    free: list[str] = []
+    seen: set[str] = set()
+    for nd in graph.node:
+        for name in _node_all_inputs(nd):
+            if name not in defined and name not in seen:
+                seen.add(name)
+                free.append(name)
+    return free
+
+
+def _node_all_inputs(node: onnx.NodeProto) -> list[str]:
+    """Return non-empty `node.input` names plus outer-scope names captured by GRAPH/GRAPHS attributes.
+
+    `If`/`Loop`/`Scan` bodies may reference tensors of the enclosing graph without listing them in
+    `node.input`; such free variables are real data dependencies for clustering, toposort, liveness
+    and initializer retention. Order is first-seen and names are de-duplicated.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for inp in node.input:
+        if inp and inp not in seen:
+            seen.add(inp)
+            names.append(inp)
+    for attr in node.attribute:
+        if attr.type == onnx.AttributeProto.GRAPH:
+            subgraphs = [attr.g]
+        elif attr.type == onnx.AttributeProto.GRAPHS:
+            subgraphs = list(attr.graphs)
+        else:
+            continue
+        for sg in subgraphs:
+            for name in _graph_free_names(sg):
+                if name not in seen:
+                    seen.add(name)
+                    names.append(name)
+    return names
+
+
 def _toposort_onnx_nodes(nodes: list[onnx.NodeProto]) -> list[onnx.NodeProto]:
     """Topologically sort `nodes` using Kahn's algorithm with stable original-order tie-breaking."""
     n = len(nodes)
@@ -63,9 +109,7 @@ def _toposort_onnx_nodes(nodes: list[onnx.NodeProto]) -> list[onnx.NodeProto]:
     indeg = [0] * n
     for idx, nd in enumerate(nodes):
         seen_deps: set[int] = set()
-        for inp in nd.input:
-            if not inp:
-                continue
+        for inp in _node_all_inputs(nd):
             p = prod_of.get(inp)
             if p is not None and p != idx and p not in seen_deps:
                 seen_deps.add(p)
@@ -112,9 +156,7 @@ def _build_subgraph_model(
     extra_const_nodes: list[onnx.NodeProto] = []
     extra_seen: set[int] = set()
     for n in nodes:
-        for inp in n.input:
-            if not inp:
-                continue
+        for inp in _node_all_inputs(n):
             p_idx = producer_of.get(inp)
             if p_idx is None or p_idx in idx_set or p_idx in extra_seen:
                 continue
@@ -136,8 +178,8 @@ def _build_subgraph_model(
     sub_init_seen: set[str] = set()
 
     for n in all_nodes:
-        for inp in n.input:
-            if not inp or inp in produced_inside:
+        for inp in _node_all_inputs(n):
+            if inp in produced_inside:
                 continue
             if inp in init_map:
                 if inp not in sub_init_seen:
@@ -217,12 +259,9 @@ def _find_convex_clusters(
         tainted = set()
 
     for idx, node in enumerate(graph.node):
-        preds_tainted = any(
-            (producer_of.get(inp) in tainted) for inp in node.input if inp
-        )
-        preds_in_cur = any(
-            (producer_of.get(inp) in cur_set) for inp in node.input if inp
-        )
+        node_inputs = _node_all_inputs(node)
+        preds_tainted = any((producer_of.get(inp) in tainted) for inp in node_inputs)
+        preds_in_cur = any((producer_of.get(inp) in cur_set) for inp in node_inputs)
         if eligible[idx]:
             if preds_tainted:
                 # Adding `idx` to `cur_cluster` would create a cycle through an external node.
@@ -275,9 +314,8 @@ def partition_onnx_for_litenpu(
         for out in node.output:
             if out:
                 producer_of[out] = idx
-        for inp in node.input:
-            if inp:
-                consumers_of.setdefault(inp, []).append(idx)
+        for inp in _node_all_inputs(node):
+            consumers_of.setdefault(inp, []).append(idx)
 
     eligible = [
         (not _is_const_dq_node(node, init_map))
@@ -377,9 +415,7 @@ def partition_onnx_for_litenpu(
     live_consumers: set[str] = set(graph_outputs)
     for node in new_nodes:
         if not _is_const_dq_node(node, init_map):
-            for inp in node.input:
-                if inp:
-                    live_consumers.add(inp)
+            live_consumers.update(_node_all_inputs(node))
     new_nodes = [
         node
         for node in new_nodes
@@ -391,9 +427,7 @@ def partition_onnx_for_litenpu(
     # Keep only initializers still referenced by remaining CPU/CustomOp nodes or graph outputs.
     used_names: set[str] = set(graph_outputs)
     for node in new_nodes:
-        for inp in node.input:
-            if inp:
-                used_names.add(inp)
+        used_names.update(_node_all_inputs(node))
         for out in node.output:
             if out:
                 used_names.add(out)

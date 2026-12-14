@@ -42,6 +42,7 @@ if importlib.util.find_spec("litenpu") is None:
 from litenpu.adapters.onnxruntime.ep_partitioner import (
     LITENPU_CUSTOM_OP_DOMAIN,
     LITENPU_CUSTOM_OP_NAME,
+    _node_all_inputs,
     partition_onnx_for_litenpu,
 )
 from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
@@ -321,6 +322,18 @@ def _emulate_partitioned_model_reference(
             et = _NP_TO_ONNX_DTYPE.get(np.dtype(arr.dtype), int(TensorProto.FLOAT))
             vi_map[name] = helper.make_tensor_value_info(name, et, list(arr.shape))
 
+    def _collect_graph_outputs() -> list[np.ndarray]:
+        outs_: list[np.ndarray] = []
+        for o in part_model.graph.output:
+            if o.name in env_tensors:
+                outs_.append(env_tensors[o.name])
+            elif o.name in init_map:
+                # Constant graph output (initializer returned directly) is never produced by a node.
+                outs_.append(np.asarray(numpy_helper.to_array(init_map[o.name])))
+            else:
+                raise KeyError(f"Graph output {o.name!r} is not produced by any node, input, or initializer.")
+        return outs_
+
     custom_nodes = [
         n
         for n in part_model.graph.node
@@ -337,7 +350,7 @@ def _emulate_partitioned_model_reference(
         outs = _emulate_subgraph_fp32(pkg_bytes, cn_inputs, hw_cfg, output_dtypes=out_dtypes)
         for oname, arr in zip(cn.output, outs):
             env_tensors[oname] = arr
-        return [env_tensors[o.name] for o in part_model.graph.output]
+        return _collect_graph_outputs()
 
     graph_outputs = [o.name for o in part_model.graph.output if o.name]
     graph_output_set = set(graph_outputs)
@@ -351,8 +364,9 @@ def _emulate_partitioned_model_reference(
         seen_i: set[str] = set()
         seen_init: set[str] = set()
         for nd in nodes_chunk:
-            for inp in nd.input:
-                if not inp or inp in produced:
+            # Include outer-scope names captured by `If`/`Loop`/`Scan` subgraph attributes.
+            for inp in _node_all_inputs(nd):
+                if inp in produced:
                     continue
                 if inp in init_map:
                     if inp not in seen_init:
@@ -400,9 +414,7 @@ def _emulate_partitioned_model_reference(
     def _chunk_needed_outputs(nodes_chunk: list[onnx.NodeProto], remaining_nodes: list[onnx.NodeProto]) -> list[str]:
         needed = set(graph_output_set)
         for nd in remaining_nodes:
-            for inp in nd.input:
-                if inp:
-                    needed.add(inp)
+            needed.update(_node_all_inputs(nd))
         chunk_outs: list[str] = []
         seen_o: set[str] = set()
         for nd in nodes_chunk:
@@ -437,7 +449,7 @@ def _emulate_partitioned_model_reference(
         chunk_outs = _chunk_needed_outputs(pending_cpu, [])
         _run_cpu_chunk(pending_cpu, chunk_outs)
 
-    return [env_tensors[o] for o in graph_outputs]
+    return _collect_graph_outputs()
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

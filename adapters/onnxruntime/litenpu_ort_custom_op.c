@@ -43,10 +43,17 @@ typedef struct ort_domain_entry {
 static pthread_mutex_t    g_ort_domain_mu   = PTHREAD_MUTEX_INITIALIZER;
 static ort_domain_entry_t *g_ort_domain_list = NULL;
 
-#if defined(__GNUC__) || defined(__clang__)
-__attribute__((destructor))
-#endif
-static void ort_release_registered_domains(void)
+/*
+ * Plugin-owned bookkeeping teardown.
+ *
+ * The process-exit destructor must NEVER call into ONNX Runtime: hosts commonly `dlclose()` / unload
+ * `libonnxruntime` before this plugin (or ORT's own static destructors have already run), so any call
+ * through the saved `OrtApi::ReleaseCustomOpDomain` would jump into unmapped text. It therefore frees only
+ * the plugin's own list nodes and intentionally leaks the (tiny) `OrtCustomOpDomain` objects.
+ * Hosts that want the domains released cleanly call `litenpu_ort_custom_op_release_domains()` while ORT is
+ * still loaded and no session / `OrtSessionOptions` that references the domain is alive.
+ */
+static ort_domain_entry_t *ort_detach_domain_list(void)
 {
     ort_domain_entry_t *cur;
 
@@ -54,6 +61,26 @@ static void ort_release_registered_domains(void)
     cur = g_ort_domain_list;
     g_ort_domain_list = NULL;
     pthread_mutex_unlock(&g_ort_domain_mu);
+    return cur;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((destructor))
+#endif
+static void ort_free_domain_bookkeeping(void)
+{
+    ort_domain_entry_t *cur = ort_detach_domain_list();
+
+    while (cur != NULL) {
+        ort_domain_entry_t *nxt = cur->next;
+        free(cur);
+        cur = nxt;
+    }
+}
+
+void litenpu_ort_custom_op_release_domains(void)
+{
+    ort_domain_entry_t *cur = ort_detach_domain_list();
 
     while (cur != NULL) {
         ort_domain_entry_t *nxt = cur->next;

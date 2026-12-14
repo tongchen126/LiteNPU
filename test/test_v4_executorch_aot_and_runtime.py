@@ -657,6 +657,36 @@ class TestV4ExecuTorchAotAndRuntime(unittest.TestCase):
         _build_qdq_pair(g_upb, t, up_bad, "out", (1, 16, 6, 6))
         self.assertFalse(mod._LiteNPUOperatorSupport(_FakeExportedProgram(g_upb, s_upb, constants=c_upb), cfg_cnn).is_node_supported({}, up_bad))
 
+        # 2b. Explicit scales: the converter emits `Resize(sizes=out_shape)` and drops the scale, so a
+        # non-integer scale that happens to give an integer-multiple shape (3x3 * 3.2 -> floor 9x9) must be rejected.
+        def _up_node(op_name: str, args: tuple[Any, ...], in_shape: tuple[int, ...], out_shape: tuple[int, ...]) -> tuple[Any, Any]:
+            g_s, s_s, c_s, x_s = self._make_base_ep(in_shape)
+            n_s = g_s.add(_FakeNode("call_function", "up_s", _FakeTarget(op_name), args=(x_s, *args), shape=out_shape, dtype=t.float32))
+            _build_qdq_pair(g_s, t, n_s, "out", out_shape)
+            return mod._LiteNPUOperatorSupport(_FakeExportedProgram(g_s, s_s, constants=c_s), cfg_cnn), n_s
+
+        in_s, out_s = (1, 16, 3, 3), (1, 16, 9, 9)
+        # .vec(input, output_size, scale_factors)
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.vec", (None, [3.2, 3.2]), in_s, out_s)
+        self.assertFalse(sup_s.is_node_supported({}, n_s))
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.vec", (None, [3.0, 3.0]), in_s, out_s)
+        self.assertTrue(sup_s.is_node_supported({}, n_s))
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.vec", (None, [3.0, 3.2]), in_s, out_s)  # only one axis non-integer
+        self.assertFalse(sup_s.is_node_supported({}, n_s))
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.vec", (None, [2.0, 2.0]), in_s, out_s)  # integer but != out/in
+        self.assertFalse(sup_s.is_node_supported({}, n_s))
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.vec", ([9, 9], None), in_s, out_s)  # `size=` form stays delegated
+        self.assertTrue(sup_s.is_node_supported({}, n_s))
+        # .default(self, output_size, scales_h=None, scales_w=None)
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.default", ([9, 9], 3.2, 3.2), in_s, out_s)
+        self.assertFalse(sup_s.is_node_supported({}, n_s))
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.default", ([9, 9], 3.0, 3.0), in_s, out_s)
+        self.assertTrue(sup_s.is_node_supported({}, n_s))
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.default", ([9, 9], None, 3.2), in_s, out_s)
+        self.assertFalse(sup_s.is_node_supported({}, n_s))
+        sup_s, n_s = _up_node("aten.upsample_nearest2d.default", ([9, 9],), in_s, out_s)  # no scales
+        self.assertTrue(sup_s.is_node_supported({}, n_s))
+
         # 3. Activation dequantize -> permute_copy([1,0]) is NOT treated as weight permute
         g_actp, s_ap, c_ap, x_ap = self._make_base_ep((1, 16, 4, 4))
         act_2d = g_actp.add(_FakeNode("call_function", "v2d", _FakeTarget("aten.view_copy.default"), args=(x_ap, [64, 16]), shape=(64, 16), dtype=t.float32))
@@ -1288,6 +1318,82 @@ print("EXPORT_OK")
             for ln in cxa_atexit_lines:
                 self.assertIn("UND", ln, f"__cxa_atexit must remain UND (musl), found local stub: {ln}")
             self.assertNotIn("__cxa_guard_acquire", sym.stdout)
+
+    def test_09_real_et_venv_cpu_between_qdq_export_registers_quantized_out_variants(self) -> None:
+        """`export_to_litenpu_pte` must succeed when ops stay on CPU between Q/DQ pairs (needs quantized out variants)."""
+        et_py = get_build_dir("et_venv", "bin", "python")
+        if not et_py.is_file():
+            self.skipTest("build/et_venv not installed")
+
+        work = self._work_root / "real_et_cpu_qdq"
+        work.mkdir(parents=True, exist_ok=True)
+        script = work / "run_export_cpu_qdq.py"
+        script.write_text(
+            r"""
+import sys
+import torch
+import torch.nn as nn
+from adapters.executorch.aot_partitioner import export_to_litenpu_pte
+from litenpu.common import HardwareConfig
+
+
+class ConvMean(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(16, 16, 3, padding=1)
+
+    def forward(self, x):
+        return self.conv(x).mean((2, 3))
+
+
+class ConvAddAlpha(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.conv = nn.Conv2d(16, 16, 3, padding=1)
+
+    def forward(self, x):
+        y = self.conv(x)
+        return torch.add(y, x, alpha=2)
+
+
+torch.manual_seed(3)
+cfg = HardwareConfig(features="CNN", onchip_arena_bytes=65536)
+for i, cls in enumerate((ConvMean, ConvAddAlpha)):
+    pte = export_to_litenpu_pte(
+        cls().eval(),
+        (torch.randn(1, 16, 8, 8),),
+        output_path=sys.argv[1 + i],
+        hw_config=cfg,
+        fallback_policy="auto_cpu",
+        quantize=True,
+    )
+    assert isinstance(pte, bytes) and len(pte) > 0
+    # Q/DQ pairs left on CPU between delegated partitions must be lowered to executable out variants.
+    assert pte[4:8] == b"ET12", pte[:8]
+    assert b"quantize_per_tensor" in pte, f"{cls.__name__}: expected CPU Q/DQ ops in the program"
+    assert b"LiteNPU" in pte, f"{cls.__name__}: expected a LiteNPU delegate"
+print("EXPORT_OK")
+""",
+            encoding="utf-8",
+        )
+
+        outs = [work / "conv_mean.pte", work / "conv_add_alpha.pte"]
+        for o in outs:
+            o.unlink(missing_ok=True)
+        env = {**get_tool_env(), "PYTHONPATH": str(_REPO_ROOT)}
+        proc = subprocess.run(
+            [str(et_py), str(script), *(str(o) for o in outs)],
+            cwd=str(_REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"et_venv CPU-between-QDQ export failed:\n{proc.stdout}\n{proc.stderr}")
+        self.assertIn("EXPORT_OK", proc.stdout)
+        for o in outs:
+            self.assertGreater(o.stat().st_size, 0, f"{o.name} is empty")
 
 
 if __name__ == "__main__":

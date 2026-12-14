@@ -211,7 +211,9 @@ static int bm_open(const char *uri, const void *backend_cfg, void **bctx_out)
         ctx->arena_bytes = (cfg->arena_bytes > trim) ? (cfg->arena_bytes - trim) : 0u;
     } else {
 #if LITENPU_BM_USE_HIGH_DRAM_ARENA
-        ctx->arena_base  = (uint8_t *)(uintptr_t)(MAIN_RAM_BASE + MAIN_RAM_SIZE - 0x00400000UL);
+        /* LiteX `mem.h` spells MAIN_RAM_BASE/SIZE as signed `long`/`int`; sum in `uintptr_t` to avoid
+         * signed overflow when RAM top reaches 0x80000000 (e.g. 1 GiB @ 0x40000000 on RV32). */
+        ctx->arena_base  = (uint8_t *)((uintptr_t)MAIN_RAM_BASE + (uintptr_t)MAIN_RAM_SIZE - (uintptr_t)0x00400000UL);
         ctx->arena_bytes = 0x00300000UL; /* 3 MiB below top-1 MiB HAL descriptor scratch */
 #else
         ctx->arena_base  = g_bm_default_arena;

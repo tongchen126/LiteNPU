@@ -327,7 +327,10 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         self.assertEqual(anti_conflict_row_stride(640),  640)
 
         # 7-Series XADC raw 12-bit code conversion (`2457 * 503.975 / 4096 - 273.15 = 29.20 C`).
-        xa = convert_xadc_raw_sample(2457, raw_vccint=1365, raw_vccaux=2458, raw_vccbram=1365)
+        xa = convert_xadc_raw_sample(
+            2457, raw_vccint=1365, raw_vccaux=2458, raw_vccbram=1365,
+            temp_divisor=4096, voltage_divisor=4096, temp_scale=503.975, temp_offset=273.15, voltage_scale=3.0,
+        )
         self.assertAlmostEqual(float(xa["temp_c"]),   29.20, delta=0.05)
         self.assertAlmostEqual(float(xa["vccint_v"]), 1.000, delta=0.002)
         self.assertAlmostEqual(float(xa["vccaux_v"]), 1.800, delta=0.002)

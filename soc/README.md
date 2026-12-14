@@ -82,4 +82,14 @@ The compiler, deployment bundle generator, driver initialization, and tests read
 
 `LiteNPUCore` wraps the `TileEngine`, DMA adapter, CSR bank and optional engine-clock bridge. `MSIPulseRearmAdapter` and `VRAMDMABridge` in `pcie_bridge.py` are reusable PCIe-related integration helpers. The repository's PCIe and Zynq target scripts demonstrate example host-to-device memory, interrupt, AXI-Lite CSR, and AXI DMA wiring; their board and processor assumptions belong to those target examples, not to `add_litenpu()` itself.
 
+## Board contract helpers
+
+`board.py` holds the small helpers every board target calls so that shared firmware, drivers and host tools never hardcode a device family or board:
+
+- `add_litenpu_sysmon_constants(soc, name="xadc")` copies the System Monitor conversion constants that LiteX exposes (`hwmon_*`, 7-Series XADC or UltraScale(+) SYSMON) into `soc.h` as `LITENPU_XADC_{TEMP_SCALE,TEMP_OFFSET,ADC_DIVISOR,VOLTAGE_SCALE,VOLTAGE_DIVISOR}`. The PCIe boot ROM refuses to build without them when an `xadc` bank exists.
+- `add_litenpu_jtag_cable(soc, cable)` exports `LITENPU_JTAG_CABLE`; `deploy/build_hw.py` copies it into `hw_manifest.json` as `jtag_cable`, and every loader resolves the cable from there unless `--cable` is given.
+- `litenpu_pcie_csr_map(board_gpio="switches")` returns the shared BAR0 CSR map pinned by `driver/kernel/bus/npu_pci.c`; only slot 14 (board GPIO) is named per board.
+
+`test/test_targets_contract.py` checks every target against this contract.
+
 See [`../targets/README.md`](../targets/README.md) for reference target selection and [`../core/README.md`](../core/README.md) for the compute datapath.

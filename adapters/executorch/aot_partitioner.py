@@ -934,7 +934,30 @@ if _HAS_EXECUTORCH:
                 if (out_sh[2] % in_sh[2]) != 0 or (out_sh[3] % in_sh[3]) != 0:
                     return False
                 sh, sw = out_sh[2] // in_sh[2], out_sh[3] // in_sh[3]
-                return 1 <= sh <= 15 and 1 <= sw <= 15
+                if not (1 <= sh <= 15 and 1 <= sw <= 15):
+                    return False
+                # The converter emits `Resize(sizes=out_shape)` and drops explicit scales, so a
+                # non-integer (or shape-inconsistent) scale (e.g. `scale_factor=3.2` on 3x3 -> 9x9)
+                # would silently change the PyTorch nearest index mapping. Reject it from delegation.
+                if tname == "aten.upsample_nearest2d.vec":
+                    scales_raw = node.args[2] if len(node.args) > 2 else node.kwargs.get("scale_factors")
+                    if scales_raw is None:
+                        scales: list[Any] = []
+                    elif isinstance(scales_raw, (list, tuple)) and len(scales_raw) == 2:
+                        scales = list(scales_raw)
+                    else:
+                        return False
+                else:
+                    scales = [
+                        node.args[2] if len(node.args) > 2 else node.kwargs.get("scales_h"),
+                        node.args[3] if len(node.args) > 3 else node.kwargs.get("scales_w"),
+                    ]
+                for scale, expect in zip(scales, (sh, sw)):
+                    if scale is None:
+                        continue
+                    if not _is_static_num(scale) or abs(float(scale) - expect) > 1e-6:
+                        return False
+                return True
 
             if tname in ("aten.sigmoid.default", "aten.leaky_relu.default", "aten.gelu.default"):
                 if HWFeature.POINTWISE not in feats or len(node.args) < 1:
@@ -1726,6 +1749,13 @@ if _HAS_EXECUTORCH:
     ) -> bytes:
         """Export a PyTorch `nn.Module` (optionally quantized via PT2E) into a LiteNPU `.pte` flatbuffer."""
         import executorch.exir as exir
+
+        # Registers the `quantized_decomposed::{quantize,dequantize}_per_tensor` out variants that
+        # `to_executorch()` needs for Q/DQ pairs left on CPU between delegated partitions.
+        try:
+            import executorch.kernels.quantized  # noqa: F401
+        except ImportError:
+            pass
 
         model_eval = model.eval()
         if quantize:

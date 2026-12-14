@@ -80,7 +80,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--port", default="/dev/ttyUSB0", help="Serial UART device for FPGA mode.")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baudrate (default: 115200).")
-    parser.add_argument("--cable", default="digilent_hs2", help="openFPGALoader cable for --load.")
+    parser.add_argument("--cable", default=None, help="openFPGALoader cable for --load (default: from the build's hw_manifest.json / csr.csv).")
     parser.add_argument("--load", action="store_true", help="Load bitstream into volatile SRAM before running.")
     parser.add_argument("--echo-uart", action="store_true", help="Echo FPGA serial log to stdout.")
 

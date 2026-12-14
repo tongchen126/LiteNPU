@@ -10,6 +10,7 @@ import ast
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,6 +58,58 @@ _SCRIPTS_DIR = (
     if _LITEX_BOARDS_SPEC and _LITEX_BOARDS_SPEC.origin
     else None
 )
+
+
+def _target_module_stems() -> set[str]:
+    """Module names of all board target scripts (`targets/*.py` without `__init__`)."""
+    return {p.stem for p in (_LITENPU_DIR / "targets").glob("*.py") if p.name != "__init__.py"}
+
+
+def _strings_in(node: ast.AST) -> list[str]:
+    """All string constants below `node` (including f-string literal parts)."""
+    return [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def _refers_to_target(token: str, stems: set[str]) -> bool:
+    """True if a dotted module path / file path names the `targets` package or a target module."""
+    for part in re.split(r"[./\\\s]+", token):
+        if part == "targets" or (part in stems):
+            return True
+    return False
+
+
+def _find_targets_coupling(source: str, stems: set[str], filename: str = "<string>") -> list[str]:
+    """Return all Python-level couplings of `source` to board targets (`targets/`).
+
+    Flags every `import` / `from ... import` whose module path has a `targets` component, whose last
+    component is the stem of a target script (absolute or relative form), or which imports such a name
+    from a package, plus string constants passed to `importlib.import_module`, `__import__` or
+    `spec_from_file_location` that reference `targets` or a target module. Running target scripts
+    by path in a `subprocess` is not an import and is not flagged.
+    """
+    found: list[str] = []
+    for node in ast.walk(ast.parse(source, filename=filename)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if _refers_to_target(alias.name, stems):
+                    found.append(f"line {node.lineno}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            if _refers_to_target(module, stems):
+                found.append(f"line {node.lineno}: from {'.' * node.level}{module} import ...")
+            else:
+                for alias in node.names:
+                    if alias.name == "targets" or alias.name in stems:
+                        found.append(f"line {node.lineno}: from {'.' * node.level}{module} import {alias.name}")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name in ("import_module", "__import__", "spec_from_file_location"):
+                for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                    for text in _strings_in(arg):
+                        if _refers_to_target(text, stems):
+                            found.append(f"line {node.lineno}: {name}(... {text!r} ...)")
+    return found
 
 
 class _SimPlatform(GenericPlatform):
@@ -171,28 +224,59 @@ class TestSoCU7(unittest.TestCase):
             self.assertEqual(issues, [], f"{script_name} reported issues: {issues}")
 
         # Enforce zero Python `import` coupling to `targets/` across all library/deploy/bench/test modules.
-        scan_dirs = ("compiler", "core", "frontend", "soc", "software", "driver", "demo", "deploy", "bench", "test")
-        forbidden = (
-            "litenpu.targets",
-            "targets.xc7k70t_litenpu",
-            "xc7k70t_litenpu",
-            "targets.zynq_litenpu_axi",
-            "zynq_litenpu_axi",
-        )
+        scan_dirs   = ("adapters", "compiler", "core", "frontend", "soc", "software", "driver", "demo", "deploy", "bench", "test")
+        target_stems = _target_module_stems()
+        self.assertIn("xc7k70t_litenpu_baremetal", target_stems)
+        self.assertIn("rk_xcku5p_litenpu_baremetal", target_stems)
+        py_files = [_LITENPU_DIR / "common.py", _LITENPU_DIR / "__init__.py"]
         for sub in scan_dirs:
             sub_dir = _LITENPU_DIR / sub
-            if not sub_dir.is_dir():
+            if sub_dir.is_dir():
+                py_files.extend(sub_dir.rglob("*.py"))
+        for py_file in py_files:
+            if not py_file.is_file():
                 continue
-            for py_file in sub_dir.rglob("*.py"):
-                tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-                for node in ast.walk(tree):
-                    if isinstance(node, ast.Import):
-                        for alias in node.names:
-                            for bad in forbidden:
-                                self.assertNotIn(bad, alias.name, f"{py_file} imports {alias.name}")
-                    elif isinstance(node, ast.ImportFrom) and node.module:
-                        for bad in forbidden:
-                            self.assertNotIn(bad, node.module, f"{py_file} imports from {node.module}")
+            violations = _find_targets_coupling(py_file.read_text(encoding="utf-8"), target_stems, str(py_file))
+            self.assertEqual(violations, [], f"{py_file} couples to board targets: {violations}")
+
+    def test_00b_decoupling_guard_detects_all_coupling_forms(self):
+        """Self-test of the `targets/` decoupling guard (every import / dynamic-import form must be caught)."""
+        stems = {"xc7k70t_litenpu_baremetal", "rk_xcku5p_litenpu_pcie", "zynq_litenpu_axi"}
+        bad_sources = (
+            "from litenpu.targets.rk_xcku5p_litenpu_pcie import LiteNPUPCIeSoC",
+            "from targets.rk_xcku5p_litenpu_pcie import LiteNPUPCIeSoC",
+            "from litenpu.targets import xc7k70t_litenpu_baremetal",
+            "from litenpu import targets",
+            "import litenpu.targets.xc7k70t_litenpu_baremetal as t",
+            "import targets",
+            "import rk_xcku5p_litenpu_pcie",
+            "import zynq_litenpu_axi as z",
+            "from rk_xcku5p_litenpu_pcie import LiteNPUPCIeSoC",
+            "from . import zynq_litenpu_axi",
+            "from .xc7k70t_litenpu_baremetal import LiteNPUSoC",
+            "from ..targets import something",
+            "import importlib\nimportlib.import_module('litenpu.targets.rk_xcku5p_litenpu_pcie')",
+            "import importlib\nimportlib.import_module('rk_xcku5p_litenpu_pcie')",
+            "import importlib.util\nimportlib.util.spec_from_file_location('t', 'targets/zynq_litenpu_axi.py')",
+            "import importlib.util, os\nimportlib.util.spec_from_file_location('t', os.path.join(root, 'targets', 'x.py'))",
+            "from importlib import import_module\nimport_module(f'litenpu.targets.{name}')",
+            "__import__('litenpu.targets.xc7k70t_litenpu_baremetal')",
+        )
+        for src in bad_sources:
+            with self.subTest(src=src):
+                self.assertNotEqual(_find_targets_coupling(src, stems), [], f"guard missed: {src!r}")
+        good_sources = (
+            "from litenpu.soc import add_litenpu",
+            "from litex_boards.platforms import aliexpress_rk_xcku5p",
+            "import subprocess\nsubprocess.run(['python3', 'targets/xc7k70t_litenpu_baremetal.py'])",
+            "import importlib.util\nimportlib.util.spec_from_file_location('litenpu', root / '__init__.py')",
+            "import importlib\nimportlib.import_module('litenpu.soc.board')",
+            "from litenpu.soc import board",
+            "from . import board",
+        )
+        for src in good_sources:
+            with self.subTest(src=src):
+                self.assertEqual(_find_targets_coupling(src, stems), [], f"guard false positive: {src!r}")
 
     def test_01_wishbone_soc_auto_mode_and_migen_sim_bit_exact(self):
         """Verify `add_litenpu(mode='auto')` self-describing constants + Wishbone simulation."""
@@ -361,6 +445,7 @@ class TestSoCU7(unittest.TestCase):
             self.assertEqual(hw_manifest["hw_config"]["dma_bus_width"], 128)
             self.assertEqual(hw_manifest["hw_config"]["tile_m"], 16)
             self.assertEqual(hw_manifest["dma_mode"], "native")
+            self.assertEqual(hw_manifest["jtag_cable"], "digilent_hs2")  # `LITENPU_JTAG_CABLE` of the target.
             self.assertEqual(hw_manifest["sched_debug"], int(SchedDebugLevel.INFO))
             self.assertEqual(hw_manifest["sched_debug_macro"], "LITENPU_SCHED_DEBUG_INFO")
 

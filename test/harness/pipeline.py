@@ -374,7 +374,7 @@ class VerificationPipeline:
         load_bitstream: bool = False,
         port: str = "/dev/ttyUSB0",
         baud: int = 115200,
-        cable: str = "digilent_hs2",
+        cable: str | None = None,
         rebuild_firmware: bool | None = None,
         idle_timeout: float | None = None,
         external_samples: np.ndarray | str | os.PathLike | list[InputSample] | None = None,

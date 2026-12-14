@@ -296,6 +296,17 @@ LITENPU_API OrtStatus *ORT_API_CALL RegisterCustomOps(
     OrtSessionOptions *options,
     const OrtApiBase  *api_base);
 
+/*
+ * Explicitly release the `OrtCustomOpDomain` objects cached by `RegisterCustomOps()`.
+ *
+ * The plugin's unload / process-exit destructor deliberately does NOT call back into ONNX Runtime
+ * (the host may already have unloaded `libonnxruntime`), so the cached domains are leaked unless the host
+ * calls this function. Call it only while ONNX Runtime is still loaded and after every `OrtSession` /
+ * `OrtSessionOptions` that registered the plugin has been released. A later `RegisterCustomOps()` simply
+ * creates a fresh domain. Safe to call multiple times and when nothing was registered.
+ */
+LITENPU_API void litenpu_ort_custom_op_release_domains(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -61,6 +61,7 @@ from litenpu.common import (
     get_build_dir,
     load_hw_config_from_dir,
     pack_job_table,
+    resolve_jtag_cable,
     unpack_package_io_bindings,
 )
 from litenpu.compiler.frontend_onnx import (
@@ -158,6 +159,7 @@ def _extract_io_meta_list(
         "shape":            in_shape,
         "layout":           "RAW",
         "layout_code":      int(IO_LAYOUT_RAW),
+        "layout_synthesized": True,  # No trailer / per-binding metadata: layout is NOT declared by the package.
         "arena_offset":     int(hdr.input_offset),
         "byte_size":        int(hdr.input_bytes),
         "row_stride_bytes": int(hdr.input_bytes),
@@ -173,6 +175,7 @@ def _extract_io_meta_list(
         "shape":            out_shape,
         "layout":           "RAW",
         "layout_code":      int(IO_LAYOUT_RAW),
+        "layout_synthesized": True,
         "arena_offset":     int(hdr.output_offset),
         "byte_size":        int(hdr.output_bytes),
         "row_stride_bytes": int(hdr.output_bytes),
@@ -297,6 +300,18 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
     return name, pkg_bytes, meta_dict
 
 
+def _declared_layout(io_meta: dict) -> tuple:
+    """Return `(layout_code, layout_name)` declared by `io_meta`, or `(None, None)` when undeclared.
+
+    A synthesized legacy binding (`layout_synthesized`, built when the package has no IO-binding trailer
+    and the sidecar has no per-binding metadata) carries a placeholder `RAW` layout that must be treated as
+    undeclared so the legacy rank / `input_nchw_shape` heuristic (NCHW -> NHWC transpose) still applies.
+    """
+    if io_meta.get("layout_synthesized"):
+        return None, None
+    return io_meta.get("layout_code"), io_meta.get("layout")
+
+
 def _coerce_single_input_bytes(raw_input, io_meta: dict) -> bytes:
     expected_len = int(io_meta.get("byte_size", io_meta.get("input_bytes", 0)))
     in_dt_raw    = io_meta.get("dtype", io_meta.get("input_dtype", "INT8"))
@@ -344,13 +359,11 @@ def _coerce_single_input_bytes(raw_input, io_meta: dict) -> bytes:
         if in_scale is None:
             raise ValueError("Floating-point input tensor requires `input_scale` in model metadata.")
         in_shape    = io_meta.get("shape", io_meta.get("input_nchw_shape"))
-        layout_code = io_meta.get("layout_code")
-        layout_name = io_meta.get("layout")
+        layout_code, layout_name = _declared_layout(io_meta)
         if layout_code is None and layout_name is None:
             inputs_list = io_meta.get("inputs")
             if isinstance(inputs_list, list) and len(inputs_list) == 1 and isinstance(inputs_list[0], dict):
-                layout_code = inputs_list[0].get("layout_code")
-                layout_name = inputs_list[0].get("layout")
+                layout_code, layout_name = _declared_layout(inputs_list[0])
                 if in_shape is None or inputs_list[0].get("shape"):
                     in_shape = inputs_list[0].get("shape") or in_shape
         if layout_code is None and layout_name is not None:
@@ -491,6 +504,35 @@ def _coerce_input_blobs(raw_input, model_meta: dict) -> list[bytes]:
 
 # Deployment Bundle Generator ----------------------------------------------------------------------
 
+def _resolve_bundle_jtag_cable(
+    cable: str | None,
+    sources: list,
+    *,
+    required: bool,
+) -> str | None:
+    """Return the JTAG cable: explicit `cable`, else the first `sources` entry carrying `jtag_cable` metadata.
+
+    When nothing resolves, raise `ValueError` if the bundle ships a bitstream (`required`), else return `None`
+    (the cable is only used to program `fpga.bit`).
+    """
+    if cable:
+        return str(cable)
+    candidates = [s for s in sources if s is not None]
+    for src in candidates:
+        try:
+            return resolve_jtag_cable(None, src)
+        except ValueError:
+            continue
+    if not required:
+        return None
+    searched = ", ".join(str(c) for c in candidates) or "<no hw-dir / csr.csv / bitstream given>"
+    raise ValueError(
+        "Cannot determine the JTAG cable for this bundle (no `jtag_cable` in hw_manifest.json / "
+        f"bundle_manifest.json and no `litenpu_jtag_cable` constant in csr.csv; searched: {searched}). "
+        "Pass --cable <openFPGALoader cable> explicitly (or rebuild the hardware with a current target)."
+    )
+
+
 def create_deployment_bundle(
     *,
     output_dir: Path | str,
@@ -508,10 +550,16 @@ def create_deployment_bundle(
     table_capacity: int | None = None,
     port: str | None = None,
     baud: int = 115200,
-    cable: str = "digilent_hs2",
+    cable: str | None = None,
     print_hints: bool = True,
 ) -> dict:
-    """Assemble a complete, directly loadable FPGA deployment bundle directory."""
+    """Assemble a complete, directly loadable FPGA deployment bundle directory.
+
+    `cable` is the `openFPGALoader` cable. When `None` it is taken from the board build's `jtag_cable`
+    (`hw_manifest.json` / `csr.csv` constant `litenpu_jtag_cable` in `hw_dir`, or next to `csr_csv_path` /
+    `bitstream_path`) and recorded as `jtag_cable` in `bundle_manifest.json`. There is no board default: a
+    bundle that ships a bitstream but has no resolvable cable raises `ValueError` (pass `cable` / `--cable`).
+    """
     if port is None:
         port = "/dev/ttyUSB0"
     out_dir = Path(output_dir).resolve()
@@ -524,6 +572,13 @@ def create_deployment_bundle(
     resolved_spi  = soc_meta.get("spi_bitstream_path")
     resolved_bios = str(Path(bios_path).resolve()) if bios_path else soc_meta.get("bios_bin_path")
     resolved_fw   = str(Path(firmware_path).resolve()) if firmware_path else soc_meta.get("scheduler_fw_path")
+
+    # Fail fast (before compiling models) when a bundle that ships a bitstream has no known JTAG cable.
+    jtag_cable = _resolve_bundle_jtag_cable(
+        cable,
+        [hw_dir, csr_csv_path, bitstream_path],
+        required=bool(resolved_bit and Path(resolved_bit).is_file()),
+    )
 
     if hw_config is not None:
         resolved_cfg = hw_config
@@ -876,6 +931,7 @@ def create_deployment_bundle(
         "dma_mode":            soc_meta.get("dma_mode", "native"),
         "sched_debug":         int(resolved_sched_debug),
         "sched_debug_macro":   resolved_sched_debug.c_macro_name,
+        "jtag_cable":          jtag_cable,
         "main_ram_base":       stager.main_ram_base,
         "table_addr":          stager.table_addr,
         "table_bytes":         len(table_bytes),
@@ -915,7 +971,7 @@ def create_deployment_bundle(
         "defaults": {
             "port":  port,
             "baud":  baud,
-            "cable": cable,
+            "cable": jtag_cable,
         },
         "files": {
             "boot_json":     "boot.json",
@@ -952,7 +1008,7 @@ def create_deployment_bundle(
                 out_dir,
                 port          = port,
                 baud          = baud,
-                cable         = cable,
+                cable         = jtag_cable or "<jtag-cable>",
                 has_bitstream = has_bit,
                 is_bundle     = True,
             )
@@ -1157,7 +1213,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--dma-bus-width",  default=None, type=int)
     p.add_argument("--port",           default="/dev/ttyUSB0",                                 help="Default UART port shown in helper commands.")
     p.add_argument("--baud",           default=115200, type=int, help="Default UART baudrate shown in helper commands.")
-    p.add_argument("--cable",          default="digilent_hs2",   help="Default openFPGALoader cable shown in helper commands.")
+    p.add_argument("--cable",          default=None,             help="openFPGALoader cable shown in helper commands (default: `jtag_cable` from the board build's hw_manifest.json / csr.csv).")
     p.add_argument("--quiet",          action="store_true",      help="Suppress summary & helper commands on stdout.")
     return p
 

@@ -546,7 +546,8 @@ static void diag_probe_xadc(void)
         double raw = 0.0;
         double offset = 0.0;
         double scale = 0.0;
-        double temp_c;
+        double temp_c = 0.0;
+        bool has_temp = false;
         bool has_offset;
         bool has_scale;
 
@@ -571,19 +572,27 @@ static void diag_probe_xadc(void)
         has_scale  = (snprintf(path, sizeof(path), "%s/%s/in_temp0_scale", k_iio_root, ent->d_name) < (int)sizeof(path)) &&
                      diag_read_sysfs_f64(path, &scale);
 
+        /* No board/ADC-specific guessing: convert only with kernel-provided IIO scale (+ optional offset). */
         if (has_offset && has_scale) {
-            temp_c = ((raw + offset) * scale) / 1000.0;
+            temp_c   = ((raw + offset) * scale) / 1000.0;
+            has_temp = true;
         } else if (has_scale) {
-            temp_c = (raw * scale) / 1000.0;
-        } else {
-            temp_c = (raw * 503.975 / 4096.0) - 273.15;
+            temp_c   = (raw * scale) / 1000.0;
+            has_temp = true;
         }
 
-        printf("[XADC] dev=%s(%s) die_temp=%.2f C (raw=%.0f)\n",
-               ent->d_name,
-               (name_buf[0] != '\0') ? name_buf : "iio",
-               temp_c,
-               raw);
+        if (has_temp) {
+            printf("[XADC] dev=%s(%s) die_temp=%.2f C (raw=%.0f)\n",
+                   ent->d_name,
+                   (name_buf[0] != '\0') ? name_buf : "iio",
+                   temp_c,
+                   raw);
+        } else {
+            printf("[XADC] dev=%s(%s) die_temp=n/a (raw=%.0f, no IIO scale/offset)\n",
+                   ent->d_name,
+                   (name_buf[0] != '\0') ? name_buf : "iio",
+                   raw);
+        }
 
         /* Print any available voltage rails (`in_voltage*_raw`). */
         {

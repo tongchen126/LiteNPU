@@ -91,7 +91,7 @@ python3 test/verify_harness.py \
 
 ### Tier C — Physical FPGA Verification
 
-Use artifacts for a LiteNPU target that supports UART serial boot and the `LXSL` scheduler. Set `UART_PORT` and `UART_BAUD` for the target. This example uses `--load` with `openFPGALoader`; set `JTAG_CABLE` for your programmer or omit `--load` and `--cable` if you have already programmed the FPGA.
+Use artifacts for a LiteNPU target that supports UART serial boot and the `LXSL` scheduler. Set `UART_PORT` and `UART_BAUD` for the target. This example uses `--load` with `openFPGALoader`; `--cable` optionally overrides the programmer (default: `jtag_cable` from the target's `hw_manifest.json` / `csr.csv`); omit `--load` if you have already programmed the FPGA.
 
 > Run verification serially when sharing the same programmer and UART. `--load` programs volatile SRAM.
 > Note: When `--hw-dir` contains `soc/software/include/generated/csr.h` and `software/` or `test/baremetal_lxsl/firmware/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
@@ -103,7 +103,6 @@ python3 test/verify_harness.py \
   --hw-dir build/hw_builds/full \
   --load \
   --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}" \
-  --cable "${JTAG_CABLE:?Set JTAG_CABLE}" \
   --scales micro,medium,large \
   --distributions uniform,boundary,sparse,sinusoidal_ramp \
   --work-dir build/harness/fpga \

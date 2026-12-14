@@ -15,6 +15,49 @@
 
 set -euo pipefail
 
+# Normalize architecture spellings so `uname -m` and compiler triples compare equal.
+normalize_arch() {
+    case "$1" in
+        arm64|aarch64*) echo "aarch64" ;;
+        amd64|x86_64|x86-64) echo "x86_64" ;;
+        i[3-6]86) echo "i386" ;;
+        *) echo "$1" ;;
+    esac
+}
+
+# Decide how to treat the kernel module from the *compiler* target (not just CROSS_CC), because
+# `CC=<cross-gcc>` is also honoured and a host-arch litenpu_npu.ko must never be staged next to a
+# cross-built userspace. Prints one of:
+#   native      compiler targets the build host: build against KDIR (default: running kernel headers)
+#   cross-build cross compiler with an explicit cross-kernel setup (KDIR and ARCH/CROSS_COMPILE)
+#   cross-skip  cross compiler without a cross-kernel setup: skip the module
+kmod_build_decision() {
+    local cc="$1" cc_arch host_arch
+    cc_arch="$("${cc}" -dumpmachine 2>/dev/null | cut -d- -f1 || true)"
+    if [[ -z "${cc_arch}" ]]; then
+        # Target undeterminable: keep the historical rule (explicit CROSS_CC implies cross build).
+        if [[ -n "${CROSS_CC:-}" ]]; then
+            cc_arch="unknown"
+        else
+            echo "native"
+            return 0
+        fi
+    fi
+    host_arch="$(normalize_arch "$(uname -m)")"
+    if [[ "$(normalize_arch "${cc_arch}")" == "${host_arch}" ]]; then
+        echo "native"
+    elif [[ -n "${KDIR:-}" && ( -n "${ARCH:-}" || -n "${CROSS_COMPILE:-}" ) ]]; then
+        echo "cross-build"
+    else
+        echo "cross-skip"
+    fi
+}
+
+# Sourcing this file (tests) only defines the helpers above.
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+    return 0
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 if [[ -f "${REPO_ROOT}/env.sh" ]]; then
@@ -117,6 +160,10 @@ Software Build Environment Variables:
   CROSS_AR / AR                Archiver tool (default: derived or \${AR:-ar}).
   KDIR                         Kernel headers/build dir for kmod (default:
                                /lib/modules/\$(uname -r)/build).
+  ARCH / CROSS_COMPILE         Kernel cross-build settings. When the C compiler
+                               (CROSS_CC / CC) does not target this host, the kernel
+                               module is built only if KDIR and (ARCH or CROSS_COMPILE)
+                               are set; otherwise it is skipped (never host-arch).
 
 Examples:
   $(basename "$0") --target targets/xc7k70t_litenpu_pcie.py --features CNN --no-compile-gateware
@@ -364,10 +411,11 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
 
         KDIR_PATH="${KDIR:-/lib/modules/$(uname -r)/build}"
         if [[ "${SKIP_KMOD}" -eq 0 ]]; then
-            if [[ -n "${CROSS_CC:-}" && -z "${KDIR:-}" && -z "${ARCH:-}" && -z "${CROSS_COMPILE:-}" ]]; then
-                echo "[build.sh] Notice: CROSS_CC='${CROSS_CC}' is set without cross-kernel KDIR/ARCH/CROSS_COMPILE; skipping host-arch litenpu_npu.ko."
+            KMOD_DECISION="$(kmod_build_decision "${BUILD_CC}")"
+            if [[ "${KMOD_DECISION}" == "cross-skip" ]]; then
+                echo "[build.sh] Notice: compiler '${BUILD_CC}' does not target this host without cross-kernel KDIR plus ARCH/CROSS_COMPILE; skipping host-arch litenpu_npu.ko."
             elif [[ -d "${KDIR_PATH}" ]]; then
-                echo "[build.sh] Building kernel module litenpu_npu.ko (KDIR=${KDIR_PATH})"
+                echo "[build.sh] Building kernel module litenpu_npu.ko (KDIR=${KDIR_PATH}, ${KMOD_DECISION})"
                 make -C "${SCRIPT_DIR}" OUT_DIR="${OUT_DIR}" KDIR="${KDIR_PATH}" kmod
             else
                 echo "[build.sh] Notice: KDIR='${KDIR_PATH}' not found; skipping litenpu_npu.ko."

@@ -9,6 +9,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -41,6 +44,8 @@ from litenpu.driver import (
     get_driver_internal_include_dir,
 )
 from deploy.bundle import (
+    create_deployment_bundle,
+    main as bundle_main,
     _coerce_input_blobs,
     _coerce_input_bytes,
     _coerce_single_input_bytes,
@@ -178,6 +183,39 @@ class TestV4SessionLayoutAndBundle(unittest.TestCase):
         }
         self.assertEqual(_coerce_single_input_bytes(x4_fp, legacy_no_layout_meta), exp4)
 
+        # 5. A synthesized legacy binding (no trailer, no per-binding sidecar metadata) must be treated as an
+        #    UNDECLARED layout: a handwritten legacy sidecar with `input_nchw_shape` keeps the NCHW -> NHWC transpose
+        #    instead of silently taking the RAW branch (`quantize_input_sequence`, no transpose).
+        self.assertTrue(leg_in[0]["layout_synthesized"])
+        self.assertTrue(leg_out[0]["layout_synthesized"])
+        self.assertFalse(in4_m[0].get("layout_synthesized", False))
+        self.assertEqual(
+            _coerce_input_blobs(x4_fp, {
+                "inputs":           leg_in,
+                "outputs":          leg_out,
+                "input_nchw_shape": [1, 4, 4, 4],
+                "input_scale":      c4_leg.lowered.input_scale,
+                "input_zp":         c4_leg.header.input_zp,
+                "input_dtype":      "INT8",
+                "input_bytes":      c4_leg.header.input_bytes,
+            }),
+            [exp4],
+        )
+        # ... whereas a *declared* RAW binding (trailer / explicit sidecar) still takes the RAW branch.
+        declared_raw = [{**leg_in[0], "layout_synthesized": False}]
+        self.assertNotEqual(
+            _coerce_input_blobs(x4_fp, {
+                "inputs":           declared_raw,
+                "outputs":          leg_out,
+                "input_nchw_shape": [1, 4, 4, 4],
+                "input_scale":      c4_leg.lowered.input_scale,
+                "input_zp":         c4_leg.header.input_zp,
+                "input_dtype":      "INT8",
+                "input_bytes":      c4_leg.header.input_bytes,
+            }),
+            [exp4],
+        )
+
     def test_02_session_invalid_layout_and_baremetal_zero_flag_asan_ubsan(self) -> None:
         cc = _find_cc()
         self.assertIsNotNone(cc, "Host C compiler (CC / gcc) required")
@@ -304,6 +342,74 @@ int main(int argc, char **argv)
     rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
     assert(rc == LITENPU_OK);
 
+    /* 4. Explicit NCHW / LOGICAL views whose shape differs from the NCHW model IO shape ([1,4,4,4], C=4, H*W=16)
+     *    must be rejected instead of silently running untransposed (element count alone matches: 64). */
+    {
+        static const uint8_t k_explicit[2] = {
+            (uint8_t)LITENPU_IO_LAYOUT_NCHW,
+            (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
+        };
+        size_t li;
+        for (li = 0u; li < 2u; ++li) {
+            /* 4a. Same ndim, different dims: INT8 [1,2,8,4] */
+            litenpu_tensor_view_init(&inv);
+            inv.data     = q_in;
+            inv.dtype    = LITENPU_DTYPE_INT8;
+            inv.layout   = k_explicit[li];
+            inv.ndim     = 4u;
+            inv.shape[0] = 1; inv.shape[1] = 2; inv.shape[2] = 8; inv.shape[3] = 4;
+            litenpu_tensor_view_init(&outv);
+            outv.data     = q_out;
+            outv.dtype    = LITENPU_DTYPE_INT8;
+            outv.layout   = LITENPU_IO_LAYOUT_RAW;
+            outv.ndim     = 4u;
+            outv.shape[0] = 1; outv.shape[1] = 4; outv.shape[2] = 4; outv.shape[3] = 4;
+            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
+            assert(rc == LITENPU_ERR_INVALID_ARG);
+            assert(strstr(litenpu_session_last_error(sess), "does not match model IO shape") != NULL);
+
+            /* 4b. ndim mismatch: INT8 [1,4,16] */
+            inv.ndim     = 3u;
+            inv.shape[0] = 1; inv.shape[1] = 4; inv.shape[2] = 16; inv.shape[3] = 0;
+            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
+            assert(rc == LITENPU_ERR_INVALID_ARG);
+
+            /* 4c. Mismatching explicit OUTPUT view is rejected as well */
+            litenpu_tensor_view_init(&inv);
+            inv.data     = q_in;
+            inv.dtype    = LITENPU_DTYPE_INT8;
+            inv.layout   = LITENPU_IO_LAYOUT_RAW;
+            inv.ndim     = 4u;
+            inv.shape[0] = 1; inv.shape[1] = 4; inv.shape[2] = 4; inv.shape[3] = 4;
+            outv.layout   = k_explicit[li];
+            outv.shape[0] = 1; outv.shape[1] = 2; outv.shape[2] = 8; outv.shape[3] = 4;
+            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
+            assert(rc == LITENPU_ERR_INVALID_ARG);
+
+            /* 4d. Exact-match explicit views keep working */
+            inv.layout    = k_explicit[li];
+            outv.shape[0] = 1; outv.shape[1] = 4; outv.shape[2] = 4; outv.shape[3] = 4;
+            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
+            assert(rc == LITENPU_OK);
+        }
+
+        /* 4e. RAW FP32 [1,2,8,4] keeps the legacy rank/shape heuristic (no transpose, no error) */
+        litenpu_tensor_view_init(&inv);
+        inv.data     = fp_in;
+        inv.dtype    = LITENPU_DTYPE_FP32;
+        inv.layout   = LITENPU_IO_LAYOUT_RAW;
+        inv.ndim     = 4u;
+        inv.shape[0] = 1; inv.shape[1] = 2; inv.shape[2] = 8; inv.shape[3] = 4;
+        litenpu_tensor_view_init(&outv);
+        outv.data     = fp_out;
+        outv.dtype    = LITENPU_DTYPE_FP32;
+        outv.layout   = LITENPU_IO_LAYOUT_RAW;
+        outv.ndim     = 4u;
+        outv.shape[0] = 1; outv.shape[1] = 2; outv.shape[2] = 8; outv.shape[3] = 4;
+        rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
+        assert(rc == LITENPU_OK);
+    }
+
     litenpu_session_destroy(sess);
     litenpu_model_destroy(model);
     litenpu_close(dev);
@@ -381,6 +487,103 @@ int main(int argc, char **argv)
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
         self.assertIn("PASS SESSION_LAYOUT_VALIDATION_AND_BM0", proc.stdout)
+
+    def test_03_bundle_jtag_cable_from_board_build_metadata(self) -> None:
+        """`create_deployment_bundle` / `bundle.py` take the JTAG cable from the board build (no hardcoded default)."""
+        cfg = HardwareConfig(features=HWFeature.CORE_BASE)
+        work = self._work_root / "bundle_jtag_cable"
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True)
+
+        def make_hw_dir(name: str, *, cable_csr: str | None = None, cable_manifest: str | None = None,
+                        bitstream: bool = True) -> Path:
+            d = work / name
+            d.mkdir()
+            rows = [
+                f"constant,litenpu_tile_m,{cfg.tile_m},,",
+                f"constant,litenpu_tile_n,{cfg.tile_n},,",
+                f"constant,litenpu_tile_k,{cfg.tile_k},,",
+                f"constant,litenpu_simd_k,{cfg.simd_k},,",
+                f"constant,litenpu_lanes_n,{cfg.lanes_n},,",
+                f"constant,litenpu_dma_bus_width,{cfg.dma_bus_width},,",
+                f"constant,litenpu_feature_mask,{int(cfg.feature_mask)},,",
+                f"constant,litenpu_features_expr,{cfg.features_expr},,",
+                f"constant,litenpu_onchip_arena_bytes,{int(cfg.onchip_arena_bytes)},,",
+            ]
+            if cable_csr is not None:
+                rows.append(f"constant,litenpu_jtag_cable,{cable_csr},,")
+            (d / "csr.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+            (d / "litenpu_scheduler_fw.bin").write_bytes(b"\x13\x00\x00\x00" * 16)
+            if bitstream:
+                (d / "fpga.bit").write_bytes(b"\x00" * 64)
+            if cable_manifest is not None:
+                (d / "hw_manifest.json").write_text(json.dumps({"jtag_cable": cable_manifest}), encoding="utf-8")
+            return d
+
+        def build(hw: Path, out: str, **kw) -> tuple[dict, str]:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                man = create_deployment_bundle(
+                    output_dir=work / out, hw_dir=hw, hw_config=cfg, print_hints=True, **kw,
+                )
+            return man, buf.getvalue()
+
+        # 1. `csr.csv` constant `litenpu_jtag_cable` -> manifest `jtag_cable`, `defaults.cable`, helper commands.
+        man, out = build(make_hw_dir("hw_csr", cable_csr="ft2232"), "b_csr")
+        self.assertEqual(man["jtag_cable"], "ft2232")
+        self.assertEqual(man["defaults"]["cable"], "ft2232")
+        on_disk = json.loads((work / "b_csr" / "bundle_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(on_disk["jtag_cable"], "ft2232")
+        self.assertIn("openFPGALoader -c ft2232 ", out)
+        self.assertIn("--load-bitstream --cable ft2232", out)
+        self.assertNotIn("digilent_hs2", out)
+
+        # 2. `hw_manifest.json` `jtag_cable` (copied there by `deploy/build_hw.py`).
+        man, out = build(make_hw_dir("hw_manifest", cable_manifest="usb_blaster"), "b_man")
+        self.assertEqual(man["jtag_cable"], "usb_blaster")
+        self.assertIn("openFPGALoader -c usb_blaster ", out)
+
+        # 3. Explicit `cable` wins over board metadata.
+        man, out = build(make_hw_dir("hw_explicit", cable_csr="ft2232"), "b_explicit", cable="digilent_hs2")
+        self.assertEqual(man["jtag_cable"], "digilent_hs2")
+        self.assertEqual(man["defaults"]["cable"], "digilent_hs2")
+        self.assertIn("openFPGALoader -c digilent_hs2 ", out)
+
+        # 4. Bitstream shipped but no metadata (old build dir) and no `--cable`: clear error naming `--cable`.
+        hw_old = make_hw_dir("hw_old")
+        with self.assertRaises(ValueError) as cm:
+            build(hw_old, "b_old")
+        self.assertIn("--cable", str(cm.exception))
+        self.assertIn("jtag_cable", str(cm.exception))
+        with self.assertRaises(ValueError) as cm:
+            bundle_main(["--hw-dir", str(hw_old), "--output-dir", str(work / "b_old_cli"), "--quiet"])
+        self.assertIn("--cable", str(cm.exception))
+        # ... but `--cable` makes the same old build dir usable.
+        rc = bundle_main([
+            "--hw-dir", str(hw_old), "--output-dir", str(work / "b_old_cli_ok"), "--cable", "ft2232", "--quiet",
+        ])
+        self.assertEqual(rc, 0)
+        cli_man = json.loads((work / "b_old_cli_ok" / "bundle_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(cli_man["jtag_cable"], "ft2232")
+
+        # 5. CLI picks the cable up from board metadata without `--cable`.
+        rc = bundle_main([
+            "--hw-dir", str(make_hw_dir("hw_cli", cable_csr="ft2232")),
+            "--output-dir", str(work / "b_cli_meta"), "--quiet",
+        ])
+        self.assertEqual(rc, 0)
+        cli_man = json.loads((work / "b_cli_meta" / "bundle_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(cli_man["jtag_cable"], "ft2232")
+
+        # 6. The cable is only needed to program `fpga.bit`: a bitstream-less bundle needs no cable metadata.
+        man, _out = build(make_hw_dir("hw_nobit", bitstream=False), "b_nobit")
+        self.assertIsNone(man["jtag_cable"])
+        self.assertIsNone(man["files"]["bitstream"])
+
+        # 7. A bundle directory itself (carrying `jtag_cable`) can be reused as `--hw-dir`.
+        man, _out = build(work / "b_csr", "b_reuse", firmware_path=work / "b_csr" / "boot.bin")
+        self.assertEqual(man["jtag_cable"], "ft2232")
 
 
 if __name__ == "__main__":

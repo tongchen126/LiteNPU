@@ -110,7 +110,13 @@ class TestRKXCKU5PTargets(unittest.TestCase):
         self.assertEqual(consts["litenpu_mem_is_device_local"], "0")
         self.assertEqual(regions["main_ram"], (0x40000000, 0x40000000))
         self.assertIn("config_cpu_variant_standard", consts)
+        # SYSMONE4 constants come from `USPSystemMonitor` (`add_litenpu_sysmon_constants`).
         self.assertEqual(consts["litenpu_xadc_temp_scale"], "507592")
+        self.assertEqual(consts["litenpu_xadc_temp_offset"], "279427")
+        self.assertEqual(consts["litenpu_xadc_adc_divisor"], "1024")
+        self.assertEqual(consts["litenpu_xadc_voltage_scale"], "3000")
+        self.assertEqual(consts["litenpu_xadc_voltage_divisor"], "1024")
+        self.assertEqual(consts["litenpu_jtag_cable"], "ft2232")
         self.assertIn("xadc", bases)
         gw = (out / "gateware" / "aliexpress_rk_xcku5p.v").read_text(encoding="utf-8")
         self.assertIn("SYSMONE4", gw)
@@ -153,16 +159,28 @@ class TestRKXCKU5PTargets(unittest.TestCase):
         self.assertEqual(consts["litenpu_vram_bytes_hi"], "0")
         self.assertEqual(consts["litenpu_npu_clk_freq"], "125000000")
         self.assertEqual(consts["litenpu_pcie_lanes"], "4")
+        self.assertEqual(consts["litenpu_xadc_temp_scale"], "507592")
+        self.assertEqual(consts["litenpu_jtag_cable"], "ft2232")
         self.assertIn("config_cpu_variant_minimal", consts)
         self.assertTrue((out / "driver").is_dir())
 
     def test_05_pcie_sync_gen2_two_cores(self) -> None:
         out = self._elaborate(
             "pcie_gen2_two", _PCIE, "--npu-clk-freq", "0", "--pcie-speed", "gen2", "--num-cores", "2",
+            "--with-buttons",
         )
         consts, bases, _ = _parse_csr(out / "csr.csv")
         self.assertEqual(consts["litenpu_npu_clk_freq"], "100000000")
         self.assertEqual(bases.get("litenpu1"), 0xF0008000)
+        # Board GPIO slot 14 of the shared PCIe CSR map (`switches` on XC7K70T, `buttons` here).
+        self.assertEqual(bases.get("buttons"), 0xF0007000)
+
+    def test_06_without_xadc_exports_no_sysmon_constants(self) -> None:
+        out = self._elaborate("bm_without_xadc", _BAREMETAL, "--without-xadc")
+        consts, bases, _ = _parse_csr(out / "csr.csv")
+        self.assertNotIn("xadc", bases)
+        self.assertFalse([k for k in consts if k.startswith(("litenpu_xadc_", "xadc_hwmon_"))])
+        self.assertEqual(consts["litenpu_jtag_cable"], "ft2232")
 
 
 if __name__ == "__main__":

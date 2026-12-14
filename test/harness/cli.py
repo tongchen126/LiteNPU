@@ -104,7 +104,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--port",  default="/dev/ttyUSB0",  help="Serial UART device for 'fpga' tier.")
     p.add_argument("--baud",  default=115200, type=int, help="Serial UART baudrate.")
-    p.add_argument("--cable", default="digilent_hs2",  help="openFPGALoader cable name when --load is set.")
+    p.add_argument("--cable", default=None,  help="openFPGALoader cable name when --load is set (default: from the build's hw_manifest.json / csr.csv).")
     p.add_argument(
         "--rebuild-fw",
         action="store_true",

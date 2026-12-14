@@ -1062,6 +1062,12 @@ cleanup:
         op->KernelDestroy(kernel);
     }
     if (dl_handle != NULL) {
+        /* The plugin destructor never calls back into ORT; release cached mock domains while the mock API is alive. */
+        void (*release_domains_fn)(void) = NULL;
+        *(void **)(&release_domains_fn) = dlsym(dl_handle, "litenpu_ort_custom_op_release_domains");
+        if (release_domains_fn != NULL) {
+            release_domains_fn();
+        }
         dlclose(dl_handle);
     }
     free(ref_buf);

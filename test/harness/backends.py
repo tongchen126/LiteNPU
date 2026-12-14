@@ -2500,7 +2500,7 @@ def run_onboard_fpga_batch(
     models_inputs: list[dict[str, Any]],
     port: str = "/dev/ttyUSB0",
     baud: int = 115200,
-    cable: str = "digilent_hs2",
+    cable: str | None = None,
     load_bitstream: bool = False,
     rebuild_firmware: bool | None = None,
     idle_timeout: float | None = None,

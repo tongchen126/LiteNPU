@@ -46,6 +46,8 @@ from litenpu.common import (
     align_up,
     compute_crc32,
     load_hw_config_from_dir,
+    read_board_constant,
+    resolve_jtag_cable,
 )
 
 # LiteX BIOS SerialBoot (SFL) Constants & CRC16-CCITT ---------------------------------------------
@@ -338,8 +340,13 @@ def parse_soc_metadata(soc_or_hw_dir: Path | str) -> dict:
     }
 
 
-def load_sram_bitstream(bit_or_dir: Path | str, cable: str = "digilent_hs2") -> Path:
-    """Load an FPGA `.bit` file (given directly or inside a bundle/build directory) into SRAM."""
+def load_sram_bitstream(bit_or_dir: Path | str, cable: str | None = None) -> Path:
+    """Load an FPGA `.bit` file (given directly or inside a bundle/build directory) into SRAM.
+
+    `cable=None` resolves the `openFPGALoader` cable from the target's exported `jtag_cable`
+    (`hw_manifest.json` / `bundle_manifest.json` / `csr.csv` `litenpu_jtag_cable`) next to the bitstream;
+    builds without that metadata require an explicit `cable`.
+    """
     target = Path(bit_or_dir).resolve()
     if target.is_file():
         bit_path = target
@@ -356,6 +363,15 @@ def load_sram_bitstream(bit_or_dir: Path | str, cable: str = "digilent_hs2") -> 
     else:
         raise FileNotFoundError(f"Bitstream path not found: {target}")
 
+    if not cable:
+        # Metadata lives beside `fpga.bit` (bundle / hw dir), or one level above a raw `gateware/<top>.bit`.
+        hw_dirs = list(dict.fromkeys([target if target.is_dir() else target.parent, bit_path.parent, bit_path.parent.parent]))
+        for hw_dir in hw_dirs:
+            if read_board_constant(hw_dir, "jtag_cable") or read_board_constant(hw_dir, "litenpu_jtag_cable"):
+                cable = resolve_jtag_cable(None, hw_dir)
+                break
+        else:
+            cable = resolve_jtag_cable(None, hw_dirs[0])  # Raises the "pass --cable explicitly" error.
     loader_bin = shutil.which("openFPGALoader") or "openFPGALoader"
     print(f"[LOAD] Programming FPGA volatile SRAM via openFPGALoader ({cable}): {bit_path}")
     subprocess.run([loader_bin, "-c", cable, str(bit_path)], check=True)
@@ -758,7 +774,7 @@ class LXSLClient:
         self.send_command(SerialCmd.REBOOT, b"", expect_reply=False)
 
 
-# 7-Series XADC Live Telemetry Helper (`CSR_XADC_*` over `LXSLClient.read_mem`) --------------------
+# System Monitor Live Telemetry Helper (7-Series XADC / UltraScale(+) SYSMON via `LXSLClient.read_mem`) ---
 
 def convert_xadc_raw_sample(
     raw_temp: int,
@@ -766,19 +782,24 @@ def convert_xadc_raw_sample(
     raw_vccaux: int | None = None,
     raw_vccbram: int | None = None,
     *,
-    temp_divisor: int = 4096,
-    voltage_divisor: int = 4096,
-    temp_scale: float = 503.975,
-    temp_offset: float = 273.15,
-    voltage_scale: float = 3.0,
+    temp_divisor: int,
+    voltage_divisor: int,
+    temp_scale: float,
+    temp_offset: float,
+    voltage_scale: float,
 ) -> dict[str, float | int]:
     """Convert raw Xilinx System Monitor codes into Celsius & Volts.
 
-    Defaults match the 12-bit 7-Series `S7SystemMonitor`; for UltraScale+ `SYSMONE4` (10-bit) pass
-    `temp_divisor=voltage_divisor=1024, temp_scale=507.592, temp_offset=279.427`.
+    There are intentionally no board defaults: pass the target's `xadc_hwmon_*` values (`csr.csv`),
+    scaled to degrees C / volts (`temp_scale = xadc_hwmon_temp_scale / 1000`, `temp_offset =
+    xadc_hwmon_temp_offset / 1000`, `voltage_scale = xadc_hwmon_voltage_scale / 1000`). For reference,
+    the 12-bit 7-Series `S7SystemMonitor` uses `4096, 4096, 503.975, 273.15, 3.0` and the 10-bit
+    UltraScale+ `SYSMONE4` uses `1024, 1024, 507.592, 279.427, 3.0`.
     """
-    t_mask = max(1, int(temp_divisor)) - 1
-    v_mask = max(1, int(voltage_divisor)) - 1
+    if int(temp_divisor) < 1 or int(voltage_divisor) < 1:
+        raise ValueError(f"System Monitor divisors must be >= 1 (got temp={temp_divisor}, voltage={voltage_divisor}).")
+    t_mask = int(temp_divisor) - 1
+    v_mask = int(voltage_divisor) - 1
     t_code = int(raw_temp) & t_mask
     out: dict[str, float | int] = {
         "raw_temperature": t_code,
@@ -807,8 +828,29 @@ def read_xadc_telemetry(client: LXSLClient, csr_or_dir: Path | str) -> dict[str,
     if "xadc_temperature" not in csrs:
         raise KeyError(f"`xadc_temperature` CSR not present in {csr_path}; build SoC with XADC enabled.")
 
-    t_div = int(consts.get("xadc_hwmon_temp_divisor", 4096))
-    v_div = int(consts.get("xadc_hwmon_voltage_divisor", 4096))
+    # No 7-Series fallbacks: the target must export every `xadc_hwmon_*` constant (written by LiteX for
+    # each 7-Series / UltraScale(+) System Monitor).
+    hwmon_keys = (
+        "xadc_hwmon_temp_scale",
+        "xadc_hwmon_temp_divisor",
+        "xadc_hwmon_temp_offset",
+        "xadc_hwmon_voltage_scale",
+        "xadc_hwmon_voltage_divisor",
+    )
+    missing = [k for k in hwmon_keys if k not in consts]
+    if missing:
+        raise KeyError(
+            f"{csr_path} lacks System Monitor conversion constants {missing}; rebuild the SoC with a "
+            "System Monitor (`XilinxSystemMonitor.expose_hwmon()` / `add_xadc`) enabled."
+        )
+    try:
+        t_div    = int(consts["xadc_hwmon_temp_divisor"])
+        v_div    = int(consts["xadc_hwmon_voltage_divisor"])
+        t_scale  = float(consts["xadc_hwmon_temp_scale"])    / 1000.0
+        t_offset = float(consts["xadc_hwmon_temp_offset"])   / 1000.0
+        v_scale  = float(consts["xadc_hwmon_voltage_scale"]) / 1000.0
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Non-numeric System Monitor `xadc_hwmon_*` constant in {csr_path}: {exc}") from exc
 
     # Single burst `read_mem` across `[min_addr .. max_addr + 4)` when XADC CSRs are contiguous!
     reg_names = [n for n in ("xadc_temperature", "xadc_vccint", "xadc_vccaux", "xadc_vccbram") if n in csrs]
@@ -843,9 +885,9 @@ def read_xadc_telemetry(client: LXSLClient, csr_or_dir: Path | str) -> dict[str,
         vals.get("xadc_vccbram"),
         temp_divisor    = t_div,
         voltage_divisor = v_div,
-        temp_scale      = float(consts.get("xadc_hwmon_temp_scale", 503975)) / 1000.0,
-        temp_offset     = float(consts.get("xadc_hwmon_temp_offset", 273150)) / 1000.0,
-        voltage_scale   = float(consts.get("xadc_hwmon_voltage_scale", 3000)) / 1000.0,
+        temp_scale      = t_scale,
+        temp_offset     = t_offset,
+        voltage_scale   = v_scale,
     )
 
 
@@ -856,11 +898,15 @@ def format_debug_commands(
     *,
     port: str | None = None,
     baud: int = 115200,
-    cable: str = "digilent_hs2",
+    cable: str | None = None,
     has_bitstream: bool = True,
     is_bundle: bool = True,
 ) -> str:
-    """Return copy-pasteable manual bring-up, UART terminal, and debug helper commands."""
+    """Return copy-pasteable manual bring-up, UART terminal, and debug helper commands.
+
+    `cable=None` resolves the `openFPGALoader` cable from the target's exported `jtag_cable` in
+    `bundle_or_hw_dir`; if the build carries no such metadata, a `<CABLE>` placeholder is printed.
+    """
     if port is None:
         port = "/dev/ttyUSB0"
     d     = Path(bundle_or_hw_dir).resolve()
@@ -868,6 +914,11 @@ def format_debug_commands(
     lines: list[str] = []
 
     if has_bitstream:
+        # Display-only helper: never fail a build/bundle summary over missing cable metadata.
+        try:
+            cable = resolve_jtag_cable(cable, d)
+        except ValueError:
+            cable = "<CABLE>"
         lines.extend([
             "  1) Load FPGA bitstream into volatile SRAM (JTAG):",
             f"     openFPGALoader -c {cable} {bit_p}",
@@ -915,7 +966,7 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_load = sub.add_parser("load", help="Upload a deployment bundle over BIOS serialboot and boot scheduler.")
     p_load.add_argument("--bundle",         required=True, type=Path, help="Deployment bundle directory containing `boot.json`.")
     p_load.add_argument("--load-bitstream", action="store_true",      help="Program `<bundle>/fpga.bit` into SRAM via openFPGALoader first.")
-    p_load.add_argument("--cable",          default="digilent_hs2",   help="openFPGALoader cable name.")
+    p_load.add_argument("--cable",          default=None,             help="openFPGALoader cable name (default: the bundle's exported `jtag_cable`).")
     p_load.add_argument("--port",           default=default_port,     help="Serial UART device.")
     p_load.add_argument("--baud",           default=115200, type=int, help="Serial UART baudrate.")
 
@@ -938,9 +989,9 @@ def build_ctl_parser() -> argparse.ArgumentParser:
     p_cmd.add_argument("--dir",   required=True, type=Path, help="Deployment bundle or hardware build directory.")
     p_cmd.add_argument("--port",  default=default_port)
     p_cmd.add_argument("--baud",  default=115200, type=int)
-    p_cmd.add_argument("--cable", default="digilent_hs2")
+    p_cmd.add_argument("--cable", default=None, help="openFPGALoader cable name (default: the directory's exported `jtag_cable`).")
 
-    p_xa = sub.add_parser("xadc", help="Read live 7-Series XADC die temperature & VCCINT/VCCAUX/VCCBRAM over LXSL.")
+    p_xa = sub.add_parser("xadc", help="Read live System Monitor (7-Series XADC / UltraScale(+) SYSMON) die temperature & VCCINT/VCCAUX/VCCBRAM over LXSL.")
     p_xa.add_argument("--dir",  required=True, type=Path, help="Hardware/SoC/bundle directory or `csr.csv` path.")
     p_xa.add_argument("--port", default=default_port,     help="Serial UART device.")
     p_xa.add_argument("--baud", default=115200, type=int, help="Serial UART baudrate.")

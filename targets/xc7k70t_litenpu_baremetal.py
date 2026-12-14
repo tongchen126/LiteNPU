@@ -49,7 +49,12 @@ from litedram.core.controller import ControllerSettings
 from litedram.modules import K4T1G164QGBCE7
 from litedram.phy import s7ddrphy
 
-from litenpu.soc import add_litenpu
+from litenpu.soc import add_litenpu, add_litenpu_jtag_cable, add_litenpu_sysmon_constants
+
+# Constants ----------------------------------------------------------------------------------------
+
+# `openFPGALoader` cable of the external Digilent-compatible JTAG probe (exported as `LITENPU_JTAG_CABLE`).
+_JTAG_CABLE = "digilent_hs2"
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -161,10 +166,12 @@ class LiteNPUSoC(SoCCore):
             sys_clk_freq,
             **kwargs,
         )
+        add_litenpu_jtag_cable(self, _JTAG_CABLE)
 
         # XADC (Enabled by default for live die temperature & VCCINT telemetry over LXSL) ----------
         if with_xadc:
             self.xadc = S7SystemMonitor()
+            add_litenpu_sysmon_constants(self)
 
         # DNA --------------------------------------------------------------------------------------
         if with_dna:

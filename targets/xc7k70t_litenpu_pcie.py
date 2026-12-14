@@ -63,7 +63,19 @@ from litedram.phy import s7ddrphy
 from litepcie.phy.s7pciephy import S7PCIEPHY
 from litepcie.software import generate_litepcie_software
 
-from litenpu.soc import MSIPulseRearmAdapter, VRAMDMABridge, add_litenpu
+from litenpu.soc import (
+    MSIPulseRearmAdapter,
+    VRAMDMABridge,
+    add_litenpu,
+    add_litenpu_jtag_cable,
+    add_litenpu_sysmon_constants,
+    litenpu_pcie_csr_map,
+)
+
+# Constants ----------------------------------------------------------------------------------------
+
+# `openFPGALoader` cable of the external Digilent-compatible JTAG probe (exported as `LITENPU_JTAG_CABLE`).
+_JTAG_CABLE = "digilent_hs2"
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -121,31 +133,9 @@ class _CRG(LiteXModule):
 # LiteNPUPCIeSoC -----------------------------------------------------------------------------------
 
 class LiteNPUPCIeSoC(SoCCore):
-    csr_map = {
-        "ctrl":           0,   # 0x0000
-        "ddrphy":         1,   # 0x0800
-        "identifier_mem": 2,   # 0x1000
-        "leds":           3,   # 0x1800
-        "litenpu":        4,   # 0x2000
-        "pcie_dma0":      5,   # 0x2800
-        "pcie_msi":       6,   # 0x3000
-        "pcie_phy":       7,   # 0x3800
-        "sdram":          8,   # 0x4000
-        "timer0":         9,   # 0x4800
-        "uart":           10,  # 0x5000
-        "vram_dma":       11,  # 0x5800
-        "xadc":           12,  # 0x6000
-        "dna":            13,  # 0x6800
-        "switches":       14,  # 0x7000
-        "spiflash":       15,  # 0x7800
-        "litenpu1":       16,  # 0x8000
-        "litenpu2":       17,  # 0x8800
-        "litenpu3":       18,  # 0x9000
-        "litenpu4":       19,  # 0x9800
-        "litenpu5":       20,  # 0xA000
-        "litenpu6":       21,  # 0xA800
-        "litenpu7":       22,  # 0xB000
-    }
+    # BAR0 CSR map pinned by `driver/kernel/bus/npu_pci.c` (one map shared by all PCIe targets; only
+    # slot 14, the board GPIO bank, is board specific).
+    csr_map = litenpu_pcie_csr_map(board_gpio="switches")
 
     def __init__(
         self,
@@ -226,10 +216,12 @@ class LiteNPUPCIeSoC(SoCCore):
             sys_clk_freq,
             **kwargs,
         )
+        add_litenpu_jtag_cable(self, _JTAG_CABLE)
 
         # XADC (Enabled by default for live die temperature & VCCINT telemetry) --------------------
         if with_xadc:
             self.xadc = S7SystemMonitor()
+            add_litenpu_sysmon_constants(self)
 
         # DNA --------------------------------------------------------------------------------------
         if with_dna:
@@ -468,7 +460,7 @@ def main():
     from litex.build.parser import LiteXArgumentParser
     parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency in Hz.")
-    parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                             help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
+    parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                                   help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")
     parser.add_target_argument("--nlanes",                 default=4, type=int, choices=[1, 2, 4],                      help="PCIe Gen2 lane count (1, 2, or 4).")
     parser.add_target_argument("--pcie-dma-addr-width",    default=64, type=int, choices=[32, 64],                      help="PCIe Host DMA physical address width in bits (32 or 64; 32 requires loading litenpu_npu.ko with dma_addr_bits=32).")

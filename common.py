@@ -154,6 +154,65 @@ def get_build_dir(*parts: str | os.PathLike[str]) -> Path:
     return build_base.joinpath(*parts)
 
 
+# Board-Specific Build Metadata --------------------------------------------------------------------
+
+def read_board_constant(hw_dir: Path | str | None, name: str) -> int | str | None:
+    """Look up a board constant exported by a LiteX target from a build / bundle directory.
+
+    Searches (in order) `hw_manifest.json` / `bundle_manifest.json` (key `name`, lower-case) and the
+    `csr.csv` constant `name` (lower-case) in `hw_dir`, `hw_dir/soc`, and — when `hw_dir` is a file
+    such as `fpga.bit` / `csr.csv` — its parent directory. Returns `None` when absent.
+    """
+    if hw_dir is None:
+        return None
+    target = Path(hw_dir).expanduser()
+    if target.is_file():
+        target = target.parent
+    if not target.is_dir():
+        return None
+    key = name.lower()
+    for d in (target, target / "soc"):
+        for mname in ("hw_manifest.json", "bundle_manifest.json"):
+            p = d / mname
+            if p.is_file():
+                try:
+                    val = json.loads(p.read_text(encoding="utf-8")).get(key)
+                except (OSError, ValueError):
+                    val = None
+                if val not in (None, ""):
+                    return val
+        p = d / "csr.csv"
+        if p.is_file():
+            with open(p, "r", encoding="utf-8") as f:
+                for row in csv.reader(line for line in f if line.strip() and not line.startswith("#")):
+                    if len(row) >= 3 and row[0] == "constant" and row[1].lower() == key:
+                        try:
+                            return int(row[2], 0)
+                        except ValueError:
+                            return row[2]
+    return None
+
+
+def resolve_jtag_cable(cable: str | None, hw_dir: Path | str | None = None) -> str:
+    """Resolve the `openFPGALoader` cable: explicit `cable` wins, else the target's `jtag_cable`.
+
+    Board targets export `LITENPU_JTAG_CABLE` (`csr.csv` constant `litenpu_jtag_cable`, copied into
+    `hw_manifest.json` / `bundle_manifest.json` as `jtag_cable`). There is intentionally no board
+    default: a build without that metadata must be given `--cable` explicitly.
+    """
+    if cable:
+        return str(cable)
+    for key in ("jtag_cable", "litenpu_jtag_cable"):
+        val = read_board_constant(hw_dir, key)
+        if val not in (None, ""):
+            return str(val)
+    raise ValueError(
+        f"Cannot determine the JTAG cable for {hw_dir!s}: no `jtag_cable` in hw_manifest.json / "
+        "bundle_manifest.json and no `litenpu_jtag_cable` constant in csr.csv. Rebuild with a current "
+        "target or pass --cable explicitly."
+    )
+
+
 # ABI Constants ------------------------------------------------------------------------------------
 
 LITENPU_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".

@@ -52,9 +52,16 @@ from litex.soc.integration.soc_core import SoCCore
 from litepcie.phy.usppciephy import USPPCIEPHY
 from litepcie.software import generate_litepcie_software
 
-from litenpu.soc import MSIPulseRearmAdapter, VRAMDMABridge, add_litenpu
+from litenpu.soc import (
+    MSIPulseRearmAdapter,
+    VRAMDMABridge,
+    add_litenpu,
+    add_litenpu_jtag_cable,
+    litenpu_pcie_csr_map,
+)
 from litenpu.targets.rk_xcku5p_litenpu_baremetal import (
     _CRG,
+    _JTAG_CABLE,
     _add_board_io,
     _add_ddr4,
     _add_spi_flash,
@@ -66,32 +73,9 @@ from litex.soc.cores.dna import USDNA
 # LiteNPUPCIeSoC -----------------------------------------------------------------------------------
 
 class LiteNPUPCIeSoC(SoCCore):
-    # BAR0 CSR map pinned by `driver/kernel/bus/npu_pci.c` (identical to `xc7k70t_litenpu_pcie.py`).
-    csr_map = {
-        "ctrl":           0,   # 0x0000
-        "ddrphy":         1,   # 0x0800
-        "identifier_mem": 2,   # 0x1000
-        "leds":           3,   # 0x1800
-        "litenpu":        4,   # 0x2000
-        "pcie_dma0":      5,   # 0x2800
-        "pcie_msi":       6,   # 0x3000
-        "pcie_phy":       7,   # 0x3800
-        "sdram":          8,   # 0x4000
-        "timer0":         9,   # 0x4800
-        "uart":           10,  # 0x5000
-        "vram_dma":       11,  # 0x5800
-        "xadc":           12,  # 0x6000
-        "dna":            13,  # 0x6800
-        "buttons":        14,  # 0x7000
-        "spiflash":       15,  # 0x7800
-        "litenpu1":       16,  # 0x8000
-        "litenpu2":       17,  # 0x8800
-        "litenpu3":       18,  # 0x9000
-        "litenpu4":       19,  # 0x9800
-        "litenpu5":       20,  # 0xA000
-        "litenpu6":       21,  # 0xA800
-        "litenpu7":       22,  # 0xB000
-    }
+    # BAR0 CSR map pinned by `driver/kernel/bus/npu_pci.c` (one map shared by all PCIe targets; only
+    # slot 14, the board GPIO bank, is board specific).
+    csr_map = litenpu_pcie_csr_map(board_gpio="buttons")
 
     def __init__(
         self,
@@ -162,6 +146,7 @@ class LiteNPUPCIeSoC(SoCCore):
             sys_clk_freq,
             **kwargs,
         )
+        add_litenpu_jtag_cable(self, _JTAG_CABLE)
 
         # SYSMONE4 (Enabled by default for live die temperature & VCCINT telemetry) ---------------
         if with_xadc:

@@ -87,7 +87,7 @@ def build_mnist_benchmark_bundle(
     seed: int = 42,
     port: str = "/dev/ttyUSB0",
     baud: int = 115200,
-    cable: str = "digilent_hs2",
+    cable: str | None = None,
     print_hints: bool = False,
 ) -> dict:
     """Train/export MNIST MLP + CNN INT8 QDQ models and package them via `create_deployment_bundle`."""
@@ -216,7 +216,7 @@ def build_onnx_benchmark_bundle(
     seed: int = 42,
     port: str = "/dev/ttyUSB0",
     baud: int = 115200,
-    cable: str = "digilent_hs2",
+    cable: str | None = None,
     print_hints: bool = False,
 ) -> dict:
     """Compile an arbitrary QDQ ONNX model (single- or multi-IO) and package it for FPGA testing."""
@@ -794,7 +794,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--work-dir",      default=get_build_dir("hw_test_work"), type=Path, help="Scratch directory for generated MNIST models, bundle & JSON report.")
     p.add_argument("--port",          default="/dev/ttyUSB0", help="Serial UART device.")
     p.add_argument("--baud",          default=115200, type=int, help="Serial UART baudrate.")
-    p.add_argument("--cable",         default="digilent_hs2", help="openFPGALoader JTAG cable name when `--load` is set.")
+    p.add_argument("--cable",         default=None, help="openFPGALoader JTAG cable name when `--load` is set (default: from the build's hw_manifest.json / csr.csv).")
     p.add_argument("--load",          action="store_true", help="Load bitstream into volatile FPGA SRAM before running.")
     p.add_argument("--bundle-only", "--build-fw-only", dest="bundle_only", action="store_true",
                    help="Generate the benchmark deployment bundle without opening UART.")
@@ -1011,7 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
                 bundle_dir,
                 port          = args.port,
                 baud          = args.baud,
-                cable         = args.cable,
+                cable         = args.cable or manifest.get("defaults", {}).get("cable") or "<jtag-cable>",
                 has_bitstream = bool(manifest["files"].get("bitstream")),
                 is_bundle     = True,
             )

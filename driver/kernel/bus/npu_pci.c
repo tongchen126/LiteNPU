@@ -4,8 +4,9 @@
  *
  * Copyright (c) 2026 LiteNPU Contributors
  *
- * PCIe Gen2/Gen3 Endpoint bus transport plugin for LiteNPU (`XC7K70T` /
- * `LitePCIeDMA` + 64-bit `VRAMDMABridge` + `LitePCIeMSI`).
+ * PCIe Endpoint bus transport plugin for LiteNPU (board-agnostic: any LitePCIe
+ * 7-Series / UltraScale / UltraScale+ PHY exposing `LitePCIeDMA` + 64-bit
+ * `VRAMDMABridge` + `LitePCIeMSI` behind the pinned 64 KiB BAR0 map).
  *
  * Manages:
  *   - Strictly 64 KiB BAR0 MMIO window (`0x0000..0xFFFF`) covering Boot ROM
@@ -50,12 +51,41 @@ MODULE_PARM_DESC(dma_addr_bits,
 
 /* PCI IDs & Pinned BAR0 CSR Map (strictly < 64 KiB) ------------------------------------------- */
 
-#define NPU_PCI_DEV_GEN2_X4            0x7024u
-#define NPU_PCI_DEV_GEN2_X2            0x7022u
-#define NPU_PCI_DEV_GEN2_X1            0x7021u
-/* UltraScale+ `USPPCIEPHY` (e.g. RK-XCKU5P): 0x9020/0x9030 + lane count. */
+/*
+ * Every Xilinx device ID the upstream LitePCIe PHYs can generate (mirrors the `PCIE_XILINX_DEVICE_ID_*`
+ * table of `litepcie/software/kernel/config.h`). The PHYs compute `<family base> + nlanes` as a
+ * *decimal* number (e.g. `9030 + 4`) that Vivado then interprets as hex digits, so Gen3 x4 is `0x9034`
+ * and x16 is `0x9046`. Gen2 UltraScale+ x16 is `0x9036` for the same reason.
+ */
+#define NPU_PCI_DEV_S7_GEN2_X1         0x7021u
+#define NPU_PCI_DEV_S7_GEN2_X2         0x7022u
+#define NPU_PCI_DEV_S7_GEN2_X4         0x7024u
+#define NPU_PCI_DEV_S7_GEN2_X8         0x7028u
+
+#define NPU_PCI_DEV_US_GEN2_X1         0x8021u
+#define NPU_PCI_DEV_US_GEN2_X2         0x8022u
+#define NPU_PCI_DEV_US_GEN2_X4         0x8024u
+#define NPU_PCI_DEV_US_GEN2_X8         0x8028u
+#define NPU_PCI_DEV_US_GEN3_X1         0x8031u
+#define NPU_PCI_DEV_US_GEN3_X2         0x8032u
+#define NPU_PCI_DEV_US_GEN3_X4         0x8034u
+#define NPU_PCI_DEV_US_GEN3_X8         0x8038u
+
+#define NPU_PCI_DEV_USP_GEN2_X1        0x9021u
+#define NPU_PCI_DEV_USP_GEN2_X2        0x9022u
 #define NPU_PCI_DEV_USP_GEN2_X4        0x9024u
+#define NPU_PCI_DEV_USP_GEN2_X8        0x9028u
+#define NPU_PCI_DEV_USP_GEN2_X16       0x9036u
+#define NPU_PCI_DEV_USP_GEN3_X1        0x9031u
+#define NPU_PCI_DEV_USP_GEN3_X2        0x9032u
 #define NPU_PCI_DEV_USP_GEN3_X4        0x9034u
+#define NPU_PCI_DEV_USP_GEN3_X8        0x9038u
+#define NPU_PCI_DEV_USP_GEN3_X16       0x9046u
+#define NPU_PCI_DEV_USP_GEN4_X1        0x9041u
+#define NPU_PCI_DEV_USP_GEN4_X2        0x9042u
+#define NPU_PCI_DEV_USP_GEN4_X4        0x9044u
+#define NPU_PCI_DEV_USP_GEN4_X8        0x9048u
+#define NPU_PCI_DEV_USP_GEN4_X16       0x9056u
 
 #define NPU_PCI_BAR0_MAP_SIZE          0x10000UL
 
@@ -92,7 +122,8 @@ MODULE_PARM_DESC(dma_addr_bits,
 
 #define NPU_PCI_PHY_LINK_STATUS        0x3800u
 #define NPU_PCI_PHY_MSI_ENABLE         0x3804u
-#define NPU_PCI_PHY_BUS_MASTER_ENABLE  0x380Cu
+/* `bus_master_enable` follows PHY-specific registers (0x380C on S7PCIEPHY, 0x3808 on USPPCIEPHY);
+ * read it from csr.csv rather than pinning an offset here. */
 
 #define NPU_PCI_VDMA_H2C_BASE_LO       0x5800u
 #define NPU_PCI_VDMA_H2C_BASE_HI       0x5804u
@@ -137,6 +168,13 @@ struct npu_pci_bo_ext {
 	void            *kvaddr;
 	struct sg_table  sgt;
 	bool             dma_mapped;
+	/*
+	 * Serializes every CPU<->device ownership hand-off on this BO: pre-sync, transfer and
+	 * post-sync of one op form a single critical section (`sync_lock` is taken BEFORE
+	 * `h2c_lock`/`c2h_lock`). SWIOTLB / non-coherent syncs copy or flush whole SG entries, so
+	 * two ops on disjoint ranges of one entry must not interleave their syncs.
+	 */
+	struct mutex     sync_lock;
 };
 
 struct npu_pci_priv {
@@ -152,6 +190,7 @@ struct npu_pci_priv {
 	dma_addr_t                bounce_dma;
 	void                     *zero_cpu;
 	dma_addr_t                zero_dma;
+	bool                      hw_wedged;
 	struct mutex              bo_lock;
 	struct xarray             bo_xa;
 	struct mutex              h2c_lock;
@@ -237,6 +276,7 @@ static void npu_pci_bo_ext_free(struct npu_dev *nd, struct npu_pci_bo_ext *ext)
 		kvfree(ext->pages);
 		ext->pages = NULL;
 	}
+	mutex_destroy(&ext->sync_lock);
 	kfree(ext);
 }
 
@@ -254,6 +294,8 @@ static int npu_pci_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
 
 	if (!priv || READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev))
 		return -ENODEV;
+	if (READ_ONCE(priv->hw_wedged))
+		return -EIO;
 
 	rc = npu_pool_alloc_region(nd, bo->alloc_size, req_align,
 				   &bo->pool_off, &bo->phys_addr,
@@ -286,6 +328,7 @@ static int npu_pci_bo_alloc(struct npu_dev *nd, struct npu_bo *bo)
 		rc = -ENOMEM;
 		goto err_pool;
 	}
+	mutex_init(&ext->sync_lock);
 
 	ext->pages = kvcalloc(n_pages, sizeof(*ext->pages), GFP_KERNEL);
 	if (!ext->pages) {
@@ -521,25 +564,55 @@ static void npu_pci_dma0_push_table(struct npu_pci_priv *priv, u32 dma_base,
 	}
 }
 
-static void npu_pci_dma0_wait_idle(struct npu_pci_priv *priv, u32 dma_base, const char *tag)
+/*
+ * Stop all PCIe bus-master activity. The config-space read is non-posted, so it also flushes the posted
+ * `PCI_COMMAND` write and guarantees no further endpoint-initiated TLP is accepted by the root complex
+ * once this returns (callers may then unmap / free host DMA buffers).
+ */
+static void npu_pci_stop_bus_master(struct pci_dev *pdev)
+{
+	u16 cmd;
+
+	pci_clear_master(pdev);
+	(void)pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+}
+
+/*
+ * A LitePCIe DMA engine that never reaches idle may still own host buffers (in-flight MRd/MWr). Fence the
+ * device off from host memory (bus mastering off) and refuse further DMA until unbind / reload.
+ */
+static void npu_pci_hw_wedge(struct npu_pci_priv *priv, const char *tag)
+{
+	if (!READ_ONCE(priv->hw_wedged))
+		dev_err(&priv->pdev->dev,
+			"%s: DMA engine stuck, bus mastering disabled until unbind/reload\n", tag);
+	WRITE_ONCE(priv->hw_wedged, true);
+	npu_pci_stop_bus_master(priv->pdev);
+}
+
+static int npu_pci_dma0_wait_idle(struct npu_pci_priv *priv, u32 dma_base, const char *tag)
 {
 	u32 poll;
 	u32 val = 0u;
 
 	if (!pci_device_is_present(priv->pdev))
-		return;
+		return -ENODEV;
 
 	npu_pci_wr(priv, dma_base + NPU_PCI_DMA0_OFF_ENABLE, 0u);
 	for (poll = 0u; poll < NPU_PCI_DMA0_IDLE_POLL_US; ++poll) {
 		if (!pci_device_is_present(priv->pdev))
-			return;
+			return -ENODEV;
 		val = npu_pci_rd(priv, dma_base + NPU_PCI_DMA0_OFF_ENABLE);
-		if (val == 0xFFFFFFFFu || (val & NPU_PCI_DMA0_ENABLE_IDLE) != 0u)
-			return;
+		if (val == 0xFFFFFFFFu)
+			return -ENODEV;
+		if ((val & NPU_PCI_DMA0_ENABLE_IDLE) != 0u)
+			return 0;
 		udelay(1);
 	}
 
-	dev_warn(&priv->pdev->dev, "%s dma0 idle drain timeout enable=0x%x\n", tag, val);
+	dev_err(&priv->pdev->dev, "%s dma0 idle drain timeout enable=0x%x\n", tag, val);
+	npu_pci_hw_wedge(priv, tag);
+	return -ETIMEDOUT;
 }
 
 static int npu_pci_vdma_wait_done(struct npu_pci_priv *priv, u32 status_reg, const char *dir)
@@ -600,6 +673,8 @@ static int npu_pci_xfer_h2c_batch(struct npu_pci_priv *priv, u64 vram_addr,
 	u32 st;
 	int rc;
 
+	if (READ_ONCE(priv->hw_wedged))
+		return -EIO;
 	if (!pci_device_is_present(priv->pdev))
 		return -ENODEV;
 
@@ -645,13 +720,13 @@ static int npu_pci_xfer_h2c_batch(struct npu_pci_priv *priv, u64 vram_addr,
 	if (rc)
 		goto err_abort;
 
-	npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "H2C");
-	return 0;
+	/* A reader that never drains is wedged (`npu_pci_dma0_wait_idle()` already fenced the device). */
+	return npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "H2C");
 
 err_abort:
 	if (pci_device_is_present(priv->pdev)) {
 		/* Wait for LitePCIe DMAReader to drain all in-flight PCIe MRd completions first. */
-		npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "H2C-abort");
+		(void)npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "H2C-abort");
 		npu_pci_wr(priv, NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET, 1u);
 		npu_pci_vdma_abort_drain(priv, NPU_PCI_VDMA_H2C_CTRL, NPU_PCI_VDMA_H2C_STATUS);
 	}
@@ -666,6 +741,8 @@ static int npu_pci_xfer_c2h_batch(struct npu_pci_priv *priv, u64 vram_addr,
 	u32 st;
 	int rc;
 
+	if (READ_ONCE(priv->hw_wedged))
+		return -EIO;
 	if (!pci_device_is_present(priv->pdev))
 		return -ENODEV;
 
@@ -715,14 +792,14 @@ static int npu_pci_xfer_c2h_batch(struct npu_pci_priv *priv, u64 vram_addr,
 	if (rc)
 		goto err_abort;
 
-	npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "C2H");
-	return 0;
+	/* A writer that never drains may still own host buffers: fail the transfer (device already fenced). */
+	return npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "C2H");
 
 err_abort:
 	if (pci_device_is_present(priv->pdev)) {
 		npu_pci_vdma_abort_drain(priv, NPU_PCI_VDMA_C2H_CTRL, NPU_PCI_VDMA_C2H_STATUS);
 		/* Drain any in-flight MWr TLP and flush posted writes with a non-posted MMIO read. */
-		npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "C2H-abort");
+		(void)npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "C2H-abort");
 		(void)npu_pci_rd(priv, NPU_PCI_DMA0_WRITER_ENABLE);
 		npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET, 1u);
 	}
@@ -829,6 +906,7 @@ static void npu_pci_find_sg_subrange(struct sg_table *sgt, u64 off, u64 len,
 	*sub_nents_out = sub_nents;
 }
 
+/* Caller holds `ext->sync_lock` for the whole pre-sync -> transfer -> post-sync sequence. */
 static int npu_pci_run_dma_aligned_sg(struct npu_dev *nd, struct npu_pci_priv *priv,
 				      struct npu_bo *bo, struct npu_pci_bo_ext *ext,
 				      u64 off, u64 len, bool is_h2c)
@@ -846,6 +924,8 @@ static int npu_pci_run_dma_aligned_sg(struct npu_dev *nd, struct npu_pci_priv *p
 	struct npu_pci_dma_chunk *chunks;
 	bool enforce_32bit = (priv->dma_addr_bits == 32u);
 	int rc = 0;
+
+	lockdep_assert_held(&ext->sync_lock);
 
 	rc = npu_pci_dma_align_bounds(bo, off, len, &aligned_off, &aligned_len);
 	if (rc)
@@ -943,6 +1023,12 @@ static int npu_pci_xfer_partial_beat(struct npu_dev *nd, struct npu_pci_priv *pr
 	u64 vram_beat;
 	int rc;
 
+	/*
+	 * CPU page reads/writes below race with SWIOTLB bounce<->page copies of the same SG entry done by
+	 * a concurrent `npu_pci_run_dma_aligned_sg()` on this BO, so `ext->sync_lock` must be held.
+	 */
+	lockdep_assert_held(&ext->sync_lock);
+
 	if (!priv->bounce_cpu)
 		return -ENODEV;
 	if (slice_len == 0u || in_beat_off >= 16u || slice_len > (16u - in_beat_off))
@@ -999,33 +1085,22 @@ out_unlock:
 	return rc;
 }
 
-static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len,
-			   bool is_h2c)
+/* Caller holds `ext->sync_lock` (serializes every CPU<->device ownership hand-off on this BO). */
+static int npu_pci_run_dma_locked(struct npu_dev *nd, struct npu_pci_priv *priv,
+				  struct npu_bo *bo, struct npu_pci_bo_ext *ext,
+				  u64 off, u64 len, bool is_h2c)
 {
-	struct npu_pci_priv *priv = nd->bus_priv;
-	struct npu_pci_bo_ext *ext;
-	u64 end;
 	u64 cur;
 	u64 rem;
 	int rc = 0;
 
-	if (!bo || len == 0ULL)
-		return 0;
-	if (bo->flags & NPU_BO_FLAG_DEVICE_ONLY)
-		return 0;
-	if (!priv || READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev))
+	lockdep_assert_held(&ext->sync_lock);
+
+	/* `npu_pci_remove()` may have unmapped this BO, or another op may have wedged the engine, meanwhile. */
+	if (!ext->dma_mapped)
 		return -ENODEV;
-
-	if (check_add_overflow(off, len, &end) || end > bo->alloc_size)
-		return -EINVAL;
-
-	mutex_lock(&priv->bo_lock);
-	ext = xa_load(&priv->bo_xa, npu_pci_bo_key(bo));
-	if (!ext || !ext->dma_mapped || !ext->sgt.sgl) {
-		mutex_unlock(&priv->bo_lock);
-		return -EINVAL;
-	}
-	mutex_unlock(&priv->bo_lock);
+	if (READ_ONCE(priv->hw_wedged))
+		return -EIO;
 
 	cur = off;
 	rem = len;
@@ -1072,6 +1147,45 @@ static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 l
 	}
 
 	return 0;
+}
+
+static int npu_pci_run_dma(struct npu_dev *nd, struct npu_bo *bo, u64 off, u64 len,
+			   bool is_h2c)
+{
+	struct npu_pci_priv *priv = nd->bus_priv;
+	struct npu_pci_bo_ext *ext;
+	u64 end;
+	int rc;
+
+	if (!bo || len == 0ULL)
+		return 0;
+	if (bo->flags & NPU_BO_FLAG_DEVICE_ONLY)
+		return 0;
+	if (!priv || READ_ONCE(nd->unregistered) || !pci_device_is_present(priv->pdev))
+		return -ENODEV;
+	if (READ_ONCE(priv->hw_wedged))
+		return -EIO;
+
+	if (check_add_overflow(off, len, &end) || end > bo->alloc_size)
+		return -EINVAL;
+
+	mutex_lock(&priv->bo_lock);
+	ext = xa_load(&priv->bo_xa, npu_pci_bo_key(bo));
+	if (!ext || !ext->dma_mapped || !ext->sgt.sgl) {
+		mutex_unlock(&priv->bo_lock);
+		return -EINVAL;
+	}
+	mutex_unlock(&priv->bo_lock);
+
+	/*
+	 * Lock order: `sync_lock` (per BO) -> `h2c_lock` -> `c2h_lock`. `bo_lock` is never held while
+	 * waiting for `sync_lock` here (only `npu_pci_remove()` nests `bo_lock` -> `sync_lock`, and no
+	 * `sync_lock` holder ever takes `bo_lock`).
+	 */
+	mutex_lock(&ext->sync_lock);
+	rc = npu_pci_run_dma_locked(nd, priv, bo, ext, off, len, is_h2c);
+	mutex_unlock(&ext->sync_lock);
+	return rc;
 }
 
 static int npu_pci_prep_for_device(struct npu_dev *nd, struct npu_bo *bo,
@@ -1219,12 +1333,15 @@ static int npu_pci_wait_boot_rom(struct npu_pci_priv *priv)
 	return 0;
 }
 
-static void npu_pci_reset_hw(struct npu_dev *nd, struct npu_pci_priv *priv)
+/* Returns `-ETIMEDOUT` when a LitePCIe DMA engine never drains (device then fenced via `hw_wedged`). */
+static int npu_pci_reset_hw(struct npu_dev *nd, struct npu_pci_priv *priv)
 {
+	int rc = 0;
+	int ret;
 	u32 c;
 
 	if (!pci_device_is_present(priv->pdev))
-		return;
+		return 0;
 
 	npu_pci_wr(priv, NPU_PCI_MSI_ENABLE, 0u);
 	npu_pci_wr(priv, NPU_PCI_MSI_CLEAR, 0xFFFFFFFFu);
@@ -1259,15 +1376,20 @@ static void npu_pci_reset_hw(struct npu_dev *nd, struct npu_pci_priv *priv)
 	npu_pci_wr(priv, NPU_PCI_VDMA_C2H_BASE_HI, 0u);
 	npu_pci_wr(priv, NPU_PCI_VDMA_C2H_LEN, 0u);
 
-	npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "reset-C2H");
+	ret = npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_WRITER_BASE, "reset-C2H");
+	if (ret == -ETIMEDOUT)
+		rc = ret;
 	npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_LOOP_PROG_N, 0u);
 	npu_pci_wr(priv, NPU_PCI_DMA0_WRITER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET, 1u);
 
-	npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "reset-H2C");
+	ret = npu_pci_dma0_wait_idle(priv, NPU_PCI_DMA0_READER_BASE, "reset-H2C");
+	if (ret == -ETIMEDOUT)
+		rc = ret;
 	npu_pci_wr(priv, NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_LOOP_PROG_N, 0u);
 	npu_pci_wr(priv, NPU_PCI_DMA0_READER_BASE + NPU_PCI_DMA0_OFF_TABLE_RESET, 1u);
 
 	npu_pci_wr(priv, NPU_PCI_MSI_CLEAR, 0xFFFFFFFFu);
+	return rc;
 }
 
 static void npu_pci_free_dma_bufs(struct device *dev, struct npu_pci_priv *priv)
@@ -1462,7 +1584,11 @@ static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 		goto err_free_dma;
 	}
 
-	npu_pci_reset_hw(nd, priv);
+	rc = npu_pci_reset_hw(nd, priv);
+	if (rc) {
+		dev_err(dev, "DMA engines did not drain on probe reset: %d\n", rc);
+		goto err_free_dma;
+	}
 
 	rc = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI);
 	if (rc < 0) {
@@ -1494,13 +1620,17 @@ static int npu_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent)
 	return 0;
 
 err_irq_disable:
-	npu_pci_reset_hw(nd, priv);
+	(void)npu_pci_reset_hw(nd, priv);
+	/* Fence the endpoint off from host memory BEFORE the bounce/zero buffers are freed. */
+	npu_pci_stop_bus_master(pdev);
 	free_irq(priv->irq, nd);
 	priv->irq_requested = false;
 err_irq_vec:
 	pci_free_irq_vectors(pdev);
 	priv->msi_allocated = false;
 err_free_dma:
+	/* Idempotent: also covers error paths that reach here without passing `err_irq_disable`. */
+	npu_pci_stop_bus_master(pdev);
 	npu_pci_free_dma_bufs(dev, priv);
 err_put_nd:
 	pci_iounmap(pdev, priv->bar0);
@@ -1545,7 +1675,13 @@ static void npu_pci_remove(struct pci_dev *pdev)
 		unsigned long idx;
 
 		if (pci_device_is_present(pdev) && priv->bar0)
-			npu_pci_reset_hw(nd, priv);
+			(void)npu_pci_reset_hw(nd, priv);
+
+		/*
+		 * Stop all bus-master DMA before any host DMA buffer is unmapped or freed: a stuck engine
+		 * must not keep reading/writing pages after they return to the allocator / IOMMU.
+		 */
+		npu_pci_stop_bus_master(pdev);
 
 		if (priv->irq_requested) {
 			free_irq(priv->irq, nd);
@@ -1559,13 +1695,20 @@ static void npu_pci_remove(struct pci_dev *pdev)
 		/*
 		 * Unmap any live user BOs before `pci_disable_device()` detaches `pdev` from
 		 * its IOMMU domain; late fd/VMA closes still free pages/sgt in `bo_free()`.
+		 * The device is gone, so skip the CPU sync: with SWIOTLB it would copy stale bounce data
+		 * over pages that user space may still have mmapped.
 		 */
 		mutex_lock(&priv->bo_lock);
 		xa_for_each(&priv->bo_xa, idx, ext) {
-			if (ext && ext->dma_mapped) {
-				dma_unmap_sgtable(nd->dev, &ext->sgt, DMA_BIDIRECTIONAL, 0);
+			if (!ext)
+				continue;
+			mutex_lock(&ext->sync_lock);
+			if (ext->dma_mapped) {
+				dma_unmap_sgtable(nd->dev, &ext->sgt, DMA_BIDIRECTIONAL,
+						  DMA_ATTR_SKIP_CPU_SYNC);
 				ext->dma_mapped = false;
 			}
+			mutex_unlock(&ext->sync_lock);
 		}
 		mutex_unlock(&priv->bo_lock);
 
@@ -1595,7 +1738,7 @@ static void npu_pci_shutdown(struct pci_dev *pdev)
 	WRITE_ONCE(nd->unregistered, true);
 	if (priv) {
 		if (pci_device_is_present(pdev) && priv->bar0)
-			npu_pci_reset_hw(nd, priv);
+			(void)npu_pci_reset_hw(nd, priv);
 		if (priv->irq_requested) {
 			free_irq(priv->irq, nd);
 			priv->irq_requested = false;
@@ -1605,15 +1748,42 @@ static void npu_pci_shutdown(struct pci_dev *pdev)
 			priv->msi_allocated = false;
 		}
 	}
-	pci_clear_master(pdev);
+	npu_pci_stop_bus_master(pdev);
 }
 
 static const struct pci_device_id npu_pci_ids[] = {
-	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_GEN2_X4) },
-	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_GEN2_X2) },
-	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_GEN2_X1) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_S7_GEN2_X1) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_S7_GEN2_X2) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_S7_GEN2_X4) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_S7_GEN2_X8) },
+
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_US_GEN2_X1) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_US_GEN2_X2) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_US_GEN2_X4) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_US_GEN2_X8) },
+
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_US_GEN3_X1) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_US_GEN3_X2) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_US_GEN3_X4) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_US_GEN3_X8) },
+
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN2_X1) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN2_X2) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN2_X4) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN2_X8) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN2_X16) },
+
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN3_X1) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN3_X2) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN3_X4) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN3_X8) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN3_X16) },
+
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN4_X1) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN4_X2) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN4_X4) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN4_X8) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_XILINX, NPU_PCI_DEV_USP_GEN4_X16) },
 	{ 0, }
 };
 MODULE_DEVICE_TABLE(pci, npu_pci_ids);

@@ -558,7 +558,7 @@ def run_benchmark_suite(
     compare_cmd_ring: bool = False,
     port: str = "/dev/ttyUSB0",
     baud: int = 115200,
-    cable: str = "digilent_hs2",
+    cable: str | None = None,
     load_bitstream: bool = False,
     echo_uart: bool = False,
 ) -> dict[str, Any]:

@@ -34,8 +34,8 @@ The board runs `sys` at 100 MHz by default. The fixed 32-bit DDR4 interface give
 * **Bare-metal and Linux** map 1 GiB at `0x40000000`. Both support `--with-sdcard` or `--with-spi-sdcard`. Linux uses the prebuilt single-core Wishbone-memory VexRiscvSMP variant (`..._Ood_Wm`, `l2_size=0`; the 256-bit DDR4 port would otherwise need a non-prebuilt `Ldw256` netlist); LiteNPU accesses DDR4 directly. Its completion IRQ is enabled by default.
 * **PCIe** uses the onboard oscillator for startup, a 125 MHz engine clock (`--npu-clk-freq 0` for synchronous operation), and a 1 MiB BAR0. `--pcie-speed gen3` (default, `10ee:9034`) or `gen2` (`10ee:9024`) selects the x4 link speed; both IDs are matched by `driver/kernel`. The BAR0 CSR map is identical to the XC7K70T PCIe target, so the same kernel driver and userspace backend apply. The host DMA path stays 128-bit (16-byte aligned) and `VRAMDMABridge` reaches the full 2 GiB of device DDR4 through a 128-to-256-bit LiteDRAM port converter. `--driver` additionally generates LitePCIe software. The boot ROM calibrates DDR4 and runs the CommandRing self-test before handoff. `--with-standard-bios` selects the interactive BIOS instead.
 * **Board options** (all three targets): `--with-buttons` (user buttons as GPIO), `--with-spi-flash` (memory-mapped MX25U51245G), `--with-dna`. The fan is always driven on. Ethernet/Etherbone, QSFP and MIPI are not wired up.
-* **Telemetry:** UltraScale+ SYSMONE4 is exposed as the `xadc` CSR bank (10-bit codes). `deploy/transport.py` and the boot ROM read the `xadc_hwmon_*`/`LITENPU_XADC_*` scale constants, so temperature and voltage conversion is correct for both 7-Series and UltraScale+.
-* **Programming:** the board's JTAG is an FT2232: pass `--cable ft2232` to `bench/run_hw_test.py` and `deploy/transport.py load` (the default `digilent_hs2` is for the XC7K70T board).
+* **Telemetry:** UltraScale+ SYSMONE4 is exposed as the `xadc` CSR bank (10-bit codes). `deploy/transport.py` reads the `xadc_hwmon_*` constants of `csr.csv` and the boot ROM reads the `LITENPU_XADC_*` constants of `soc.h`; both come from the LiteX `USPSystemMonitor` (7-Series: `S7SystemMonitor`) via `add_litenpu_sysmon_constants()`, so temperature and voltage conversion is correct for both families.
+* **Programming:** the board's JTAG is an FT2232; the target exports `LITENPU_JTAG_CABLE = "ft2232"` (`csr.csv` `litenpu_jtag_cable`, copied to `hw_manifest.json` `jtag_cable` by `deploy/build_hw.py`), so the tools pick the cable from the build directory. Pass `--cable` only to override it.
 
 ### XC7K70T and Zynq
 
@@ -112,12 +112,32 @@ python3 deploy/build_hw.py --soc-dir build/target_baremetal \
 
 `--features` also appears as a mask in hardware readback. Package loading verifies that its required bits are present in the programmed target. A different board, clock, DMA width, or memory map can therefore produce a different hardware config and a differently lowered package while using the same compiler/runtime interface.
 
+## Adding a new board
+
+Everything the tools, firmware and kernel driver need to know about a board travels through the target's LiteX output directory; none of it is re-typed in `compiler/`, `deploy/`, `bench/`, `software/` or `driver/`. A new `targets/<board>_litenpu_*.py` honours this contract (enforced for **every** `targets/*.py` by `test/test_targets_contract.py`, which elaborates each target with `--no-compile` and checks the generated files):
+
+| Contract item | What the target does | Checked in the build output |
+|---|---|---|
+| System Monitor | After `soc.xadc = S7SystemMonitor()` / `USPSystemMonitor()`, call `add_litenpu_sysmon_constants(soc)` (`litenpu.soc`). It copies the LiteX `xadc_hwmon_*` values into `LITENPU_XADC_{TEMP_SCALE,TEMP_OFFSET,ADC_DIVISOR,VOLTAGE_SCALE,VOLTAGE_DIVISOR}`. Never hand-copy conversion factors. | All five constants in `soc.h`, equal to `csr.csv` `xadc_hwmon_*`, whenever an `xadc` bank exists. |
+| JTAG cable | `add_litenpu_jtag_cable(soc, "<openFPGALoader cable>")` (`LITENPU_JTAG_CABLE`). Currently `digilent_hs2` (XC7K70T) and `ft2232` (RK-XCKU5P). Targets that are never loaded over JTAG (the Zynq AXI IP exporter) are listed explicitly in `_JTAG_CABLE_EXEMPT` of the contract test. | `csr.csv` `litenpu_jtag_cable` and `soc.h`; `deploy/build_hw.py` writes `jtag_cable` to `hw_manifest.json`. |
+| PCIe BAR0 CSR map | PCIe targets use `csr_map = litenpu_pcie_csr_map(board_gpio="<bank>")` (`litenpu.soc`), the one map pinned by `driver/kernel/bus/npu_pci.c`: core0 `0x2000`, `pcie_dma0` `0x2800`, `pcie_msi` `0x3000`, `pcie_phy` `0x3800`, `vram_dma` `0x5800`, `litenpu1..7` from `0x8000` in `0x800` steps. Only slot 14 (`0x7000`, `switches`/`buttons`) is board specific. | Bank and register offsets in `csr.csv` equal the shared map and the `NPU_PCI_*` defines in `npu_pci.c`. |
+| PCIe device ID | Chosen by the PHY (`S7PCIEPHY`: `0x7020 + lanes`; `USPPCIEPHY`: `0x9020/0x9030/0x9040 + lanes`). Enumeration precedes any CSR access, so the ID must be listed in `npu_pci_ids[]` of the kernel driver. | The `CONFIG.Device_ID` / `CONFIG.PF0_DEVICE_ID` of the generated IP tcl is in `npu_pci_ids[]`. |
+| Parser style | `LiteXArgumentParser`, `choices=` before `help=`, aligned `help=` columns. | `check_target_parser_style.py` / `check_target_parser_alignment.py` from `litex-boards`. |
+| Decoupling | Downstream code never imports a target (`test_soc_u7` guards `import`, `from ... import`, `importlib.import_module` and `spec_from_file_location`); targets may import each other. | Static AST scan of all non-target Python files. |
+
+Run the contract test after adding or changing a target (a few seconds per target, no Vivado):
+
+```sh
+source env.sh
+python3 -m unittest test.test_targets_contract -v
+```
+
 ## Porting to another LiteX board
 
 1. Start with that board's LiteX platform and SoC target; initialize clock/reset, CPU (if used), CSR bus, and memory.
 2. Call `add_litenpu(self, mode="auto", ...)` after the relevant SoC buses/memory are ready. For SDRAM, NativePort is generally preferred for tensor traffic; provide a real memory interface for AXI systems.
 3. Decide how host software will access CSRs, DMA memory, interrupts and cache maintenance. Export the needed device-tree or userspace metadata for Linux.
-4. Build to a clean output directory and preserve `csr.csv`/`soc.json`/manifest artifacts.
+4. Build to a clean output directory and preserve `csr.csv`/`soc.json`/manifest artifacts. Satisfy the contract in [Adding a new board](#adding-a-new-board) (System Monitor constants, JTAG cable, and, for PCIe, the shared CSR map and a driver-matched device ID).
 5. Compile a supported quantized model against that output directory, verify with the emulator/C runtime, then test the exact board path.
 
 Treat the XC7K70T and Zynq target files as implementation examples: physical address offsets, cache policy, DMA address width, clocks, reset sequencing, and interrupt semantics must be set for the target system.

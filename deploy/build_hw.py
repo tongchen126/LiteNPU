@@ -34,7 +34,7 @@ if importlib.util.find_spec("litenpu") is None:
     sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from litenpu.common import HWFeature, SchedDebugLevel, get_tool_env, load_hw_config_from_dir
+from litenpu.common import HWFeature, SchedDebugLevel, get_tool_env, load_hw_config_from_dir, read_board_constant
 from litenpu.deploy.transport import format_debug_commands, parse_soc_metadata
 from litenpu.software import build_scheduler_firmware
 
@@ -138,6 +138,9 @@ def build_board_hardware(
     if (soc_build_dir / "build_info.json").is_file():
         _copy_if_different(soc_build_dir / "build_info.json", out_dir / "build_info.json")
 
+    # Board-exported `openFPGALoader` cable (`LITENPU_JTAG_CABLE` -> `csr.csv` `litenpu_jtag_cable`).
+    jtag_cable = read_board_constant(soc_build_dir, "litenpu_jtag_cable")
+
     hw_manifest = {
         "version":            1,
         "output_dir":         str(out_dir),
@@ -150,6 +153,7 @@ def build_board_hardware(
         "dma_mode":           meta["dma_mode"],
         "main_ram_base":      meta["main_ram_base"],
         "main_ram_size":      meta["main_ram_size"],
+        "jtag_cable":         str(jtag_cable) if jtag_cable not in (None, "") else None,
         "hw_config": {
             "abi_version":            hw_cfg.abi_version,
             "tile_m":                 hw_cfg.tile_m,
@@ -206,6 +210,7 @@ def build_board_hardware(
             f"NPU Clock: {hw_manifest['npu_clk_freq'] / 1e6:.2f} MHz ({hw_manifest['clock_domain']})  |  "
             f"DMA: {hw_manifest['dma_mode']} ({hw_cfg.dma_bus_width}-bit)  |  OnChip: {hw_cfg.onchip_arena_kb} KiB"
         )
+        print(f"  JTAG Cable    : {hw_manifest['jtag_cable'] or '(not exported; pass --cable explicitly)'}")
         print(f"  Tile Config   : TM={hw_cfg.tile_m}, TN={hw_cfg.tile_n}, TK={hw_cfg.tile_k}, SIMD_K={hw_cfg.simd_k}, LANES_N={hw_cfg.lanes_n} | Features={hw_cfg.features_expr} (0x{hw_cfg.feature_mask:02x})")
         print(f"  Bitstream     : {bit_dst or '(not compiled; --no-compile-gateware)'}")
         print(f"  ROM BIOS      : {bios_dst or '(none)'}")

@@ -62,7 +62,7 @@ python3 bench/runners/cli.py \
 
 ### Hardware Evaluation (`emulator` + `c_sw` + `fpga`)
 
-Use an artifact directory from a target that supports UART serial boot and the `LXSL` scheduler. In this example, `HW_DIR` points to that directory, `UART_PORT` and `UART_BAUD` match the target, and `JTAG_CABLE` names the `openFPGALoader` programmer. Omit `--load` and `--cable` if you have already programmed the FPGA.
+Use an artifact directory from a target that supports UART serial boot and the `LXSL` scheduler. In this example, `HW_DIR` points to that directory, `UART_PORT` and `UART_BAUD` match the target, and `--cable` optionally overrides the `openFPGALoader` programmer (default: `jtag_cable` from the target's `hw_manifest.json` / `csr.csv`). Omit `--load` if you have already programmed the FPGA.
 
 ```sh
 python3 bench/runners/cli.py \
@@ -70,7 +70,6 @@ python3 bench/runners/cli.py \
   --levels 1,2,3 \
   --hw-dir "${HW_DIR:?Set HW_DIR to the hardware artifact directory}" \
   --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}" \
-  --cable "${JTAG_CABLE:?Set JTAG_CABLE}" \
   --compare-cmd-ring \
   --load \
   --output-dir build/bench_fpga_report
