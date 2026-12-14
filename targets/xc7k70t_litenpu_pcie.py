@@ -44,7 +44,7 @@ from migen import *
 
 from litex.gen import *
 
-from litex.build.generic_platform import Pins, IOStandard, Subsignal
+from litex.build.generic_platform import Pins, IOStandard, Subsignal, Misc
 
 from litex_boards.platforms import hyvision_pcie_opt01_revf
 
@@ -183,11 +183,25 @@ class LiteNPUPCIeSoC(SoCCore):
         num_cores = int(num_cores)
 
         platform           = hyvision_pcie_opt01_revf.Platform(toolchain=toolchain)
-        # J7 pins 37/38 (DTX/DRX) double as a 3.3 V, 115200 8N1 console.
+        # Board resources not present in upstream `litex-boards` platform:
+        # - J7 pins 37/38 (DTX/DRX) double as a 3.3 V, 115200 8N1 console.
+        # - Second DDR2 chip CS#/ODT (AB12/AA12) for 256 MiB 32-bit mode (upstream only wires chip 0).
+        # - Single-bit SPI flash for `--with-spi-flash` (upstream only exposes `spiflash2x`).
         platform.add_extension([
             ("serial", 0,
                 Subsignal("tx", Pins("T19"), IOStandard("LVCMOS33")),
                 Subsignal("rx", Pins("U19"), IOStandard("LVCMOS33")),
+            ),
+            ("ddram_chip1", 0,
+                Subsignal("cs_n", Pins("AB12"), IOStandard("SSTL18_II")),
+                Subsignal("odt",  Pins("AA12"), IOStandard("SSTL18_II")),
+                Misc("SLEW=FAST"),
+            ),
+            ("spiflash", 0,
+                Subsignal("cs_n", Pins("C23")),
+                Subsignal("mosi", Pins("B24")),
+                Subsignal("miso", Pins("A25")),
+                IOStandard("LVCMOS33"),
             ),
         ])
         if toolchain == "vivado":

@@ -71,7 +71,7 @@ Set `TARGET` to your PCIe target script (check `python3 "$TARGET" --help` for cl
 
 ```sh
 source env.sh
-python3 "${TARGET:?Set TARGET to your PCIe target script}" \
+python3 "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk_xcku5p_litenpu_pcie.py}" \
     --build --features CNN \
     --output-dir build/pcie_soc \
     --csr-csv build/pcie_soc/csr.csv --csr-json build/pcie_soc/soc.json
@@ -88,13 +88,13 @@ For Xilinx `10ee:*` endpoints using the LitePCIe reload flow, `deploy/pcie_reloa
 bash deploy/pcie_reload.sh \
     --dry-run \
     --bitstream build/demo_pcie_linux/fpga.bit \
-    --bdf "${PCI_BDF:?Set PCI_BDF to the LiteNPU endpoint}"
+    --bdf "${PCI_BDF:?Set PCI_BDF to the LiteNPU endpoint, for example 0000:1f:00.0}"
 
 # Reload SRAM and re-enumerate PCIe
 sudo bash deploy/pcie_reload.sh \
     --bitstream build/demo_pcie_linux/fpga.bit \
     --bdf "$PCI_BDF" \
-    --cable "${JTAG_CABLE:?Set JTAG_CABLE}" \
+    --cable "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" \
     --settle-sec 3
 ```
 
@@ -120,7 +120,7 @@ Or run everything end-to-end:
 ```sh
 source env.sh
 ./demo/pcie_linux/build.sh \
-    --target "${TARGET:?Set TARGET to your PCIe target script}" \
+    --target "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk_xcku5p_litenpu_pcie.py}" \
     --features CNN
 ```
 

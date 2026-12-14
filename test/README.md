@@ -102,7 +102,7 @@ python3 test/verify_harness.py \
   --tiers ir,emulator,c_sw,fpga \
   --hw-dir build/hw_bundle \
   --load \
-  --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}" \
+  --port "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --baud "${UART_BAUD:-115200}" \
   --scales micro,medium,large \
   --distributions uniform,boundary,sparse,sinusoidal_ramp \
   --work-dir build/harness/fpga \
@@ -166,7 +166,7 @@ records, fb_cnt, caps_cnt = pipe.verify_compiled_model(
 ```
 
 ### 4.2 Injecting External Real-Sample Tensors (`.npy` / `.npz` / NumPy Arrays)
-- **CLI**: Pass `--external-input "${SAMPLES_NPZ:?Set SAMPLES_NPZ}"` (or a `.npy` / `.bin` path) to `python3 test/verify_harness.py`.
+- **CLI**: Pass `--external-input "${SAMPLES_NPZ:?Set SAMPLES_NPZ to your .npz sample file, for example build/samples.npz}"` (or a `.npy` / `.bin` path) to `python3 test/verify_harness.py`.
 - **Python**: Call `inject_external_samples(array_or_path, target_shape, in_scale, in_zp, in_dtype, allow_adapt=True)` or `load_mnist_samples(...)` and pass the returned `list[InputSample]` to `pipe.verify_compiled_model(...)` or `pipe.verify_model_specs(..., external_samples=...)`. Both float32 tensors and pre-quantized `int8`/`uint8` hardware-layout overrides (`q_override`) maintain exact 0-ULP alignment with `evaluate_graph_ir`.
 
 ### 4.3 Adding New Phase-Specific `ModelSpec`s or Hardware Config Parameters

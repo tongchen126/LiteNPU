@@ -99,7 +99,7 @@ Point `TARGET` to your bare-metal target script (see [`targets/README.md`](../..
 ```sh
 source env.sh
 ./demo/baremetal/build.sh \
-    --target "${TARGET:?Set TARGET to your bare-metal target script}" \
+    --target "${TARGET:?Set TARGET to your bare-metal target script, for example targets/rk_xcku5p_litenpu_baremetal.py}" \
     --features CNN \
     --num-cores 1 \
     --batch-size 4 \
@@ -115,7 +115,7 @@ Pass `--onnx` with any quantized INT8/UINT8 QDQ/QLinear `.onnx` (or precompiled 
 ```sh
 source env.sh
 ./demo/baremetal/build.sh \
-    --target "${TARGET:?Set TARGET to your bare-metal target script}" \
+    --target "${TARGET:?Set TARGET to your bare-metal target script, for example targets/rk_xcku5p_litenpu_baremetal.py}" \
     --onnx path/to/model_int8_qdq.onnx \
     --features CNN \
     --batch-size 4 \
@@ -127,8 +127,8 @@ Already have a bitstream? Swap `--target ...` for `--reuse-soc-dir build/demo_ba
 ### 4. Load the Bitstream & Boot Over Serial
 
 ```sh
-openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE}" build/demo_baremetal/fpga.bit
-litex_term "${UART_PORT:?Set UART_PORT}" --speed "${UART_BAUD:?Set UART_BAUD}" \
+openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" build/demo_baremetal/fpga.bit
+litex_term "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --speed "${UART_BAUD:-115200}" \
     --serial-boot --images build/demo_baremetal/boot.json
 ```
 

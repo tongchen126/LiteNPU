@@ -895,10 +895,10 @@ Build (firmware is produced by the demo target wrapper, which compiles `driver/c
 `driver/backends/backend_baremetal.c` with the LiteX `generated/` headers):
 
 ```sh
-./demo/baremetal/build.sh --target "${TARGET:?set your bare-metal target}" \
+./demo/baremetal/build.sh --target "${TARGET:?Set TARGET to your bare-metal target script, for example targets/rk_xcku5p_litenpu_baremetal.py}" \
     --features CNN --onnx path/to/model_int8_qdq.onnx
-openFPGALoader -c "${JTAG_CABLE:?}" "${LITENPU_BUILD_DIR:-build}/demo_baremetal/fpga.bit"
-litex_term "${UART_PORT:?}" --speed "${UART_BAUD:?}" \
+openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" "${LITENPU_BUILD_DIR:-build}/demo_baremetal/fpga.bit"
+litex_term "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --speed "${UART_BAUD:-115200}" \
     --serial-boot --images "${LITENPU_BUILD_DIR:-build}/demo_baremetal/boot.json"
 ```
 
@@ -911,10 +911,10 @@ The demo firmware (`demo/baremetal/main.c`) additionally uses the internal, allo
 ### 6.2 RISC-V Linux (`npu://` or `uio://`)
 
 ```sh
-./demo/riscv_linux/build.sh --target "${TARGET:?set your RISC-V Linux target}" \
+./demo/riscv_linux/build.sh --target "${TARGET:?Set TARGET to your RISC-V Linux target script, for example targets/rk_xcku5p_litenpu_riscv_linux.py}" \
     --features CNN --num-cores 1 --onnx path/to/model_int8_qdq.onnx
-openFPGALoader -c "${JTAG_CABLE:?}" "${LITENPU_BUILD_DIR:-build}/demo_riscv_linux/fpga.bit"
-litex_term "${UART_PORT:?}" --speed "${UART_BAUD:?}" \
+openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" "${LITENPU_BUILD_DIR:-build}/demo_riscv_linux/fpga.bit"
+litex_term "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --speed "${UART_BAUD:-115200}" \
     --serial-boot --images "${LITENPU_BUILD_DIR:-build}/demo_riscv_linux/boot.json"
 ```
 
@@ -944,14 +944,15 @@ Cross-building the library for the board (illustrative variables, no fixed paths
 
 ```sh
 make -C driver OUT_DIR="${LITENPU_BUILD_DIR:-build}/rv32_drv" \
-     CC="${CROSS_CC:?}" AR="${CROSS_AR:?}" all ort_plugin
+     CC="${CROSS_CC:?Set CROSS_CC to your cross compiler, for example riscv64-unknown-elf-gcc}" \
+     AR="${CROSS_AR:?Set CROSS_AR to your cross archiver, for example riscv64-unknown-elf-ar}" all ort_plugin
 ```
 
 ### 6.3 PCIe Linux host
 
 ```sh
 # 1. Gateware (skip if you already have a SoC directory)
-python3 "${TARGET:?set your PCIe target}" --build \
+python3 "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk_xcku5p_litenpu_pcie.py}" --build \
     --output-dir "${LITENPU_BUILD_DIR:-build}/pcie_soc"
 
 # 2. Kernel module + userspace

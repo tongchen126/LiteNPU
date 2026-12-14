@@ -20,7 +20,7 @@ Each stage only talks to the next through the LiteX output directory (`csr.csv`,
 - Your vendor FPGA toolchain on `PATH` (or configured via its env vars) for bitstream synthesis, or use `--no-compile-gateware` to elaborate only.
 - A RISC-V GCC toolchain on `PATH` for building the BIOS and firmware.
 
-*(Substitute `$TARGET`, `$UART_PORT`, and `$JTAG_CABLE` for your board below.)*
+*(Substitute `$TARGET`, `$UART_PORT`, and `$JTAG_CABLE` for your board below, for example `TARGET=targets/rk_xcku5p_litenpu_baremetal.py`, `UART_PORT=/dev/ttyUSB0`, and `JTAG_CABLE=ft2232`.)*
 
 ---
 

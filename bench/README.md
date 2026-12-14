@@ -68,8 +68,8 @@ Use an artifact directory from a target that supports UART serial boot and the `
 python3 bench/runners/cli.py \
   --backends emulator,c_sw,fpga \
   --levels 1,2,3 \
-  --hw-dir "${HW_DIR:?Set HW_DIR to the hardware artifact directory}" \
-  --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}" \
+  --hw-dir "${HW_DIR:?Set HW_DIR to the hardware artifact directory, for example build/hw_bundle}" \
+  --port "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --baud "${UART_BAUD:-115200}" \
   --compare-cmd-ring \
   --load \
   --output-dir build/bench_fpga_report
@@ -81,5 +81,5 @@ python3 bench/analyze_bottlenecks.py \
   --suite step10 \
   --hw-builds-dir build/hw_builds \
   --work-dir build/perf_analysis \
-  --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}"
+  --port "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --baud "${UART_BAUD:-115200}"
 ```

@@ -129,7 +129,7 @@ Set `TARGET` to a compatible RISC-V Linux target (see [`targets/README.md`](../.
 ```sh
 source env.sh
 ./demo/riscv_linux/build.sh \
-    --target "${TARGET:?Set TARGET to your RISC-V Linux target script}" \
+    --target "${TARGET:?Set TARGET to your RISC-V Linux target script, for example targets/rk_xcku5p_litenpu_riscv_linux.py}" \
     --features CNN \
     --num-cores 1
 ```
@@ -147,7 +147,7 @@ For a quick host-side software + DTS smoke test without building Linux or a bits
 
 ```sh
 ./demo/riscv_linux/build.sh \
-    --target "${TARGET:?Set TARGET to your RISC-V Linux target script}" \
+    --target "${TARGET:?Set TARGET to your RISC-V Linux target script, for example targets/rk_xcku5p_litenpu_riscv_linux.py}" \
     --no-compile-gateware \
     --skip-linux-image
 ```
@@ -155,8 +155,8 @@ For a quick host-side software + DTS smoke test without building Linux or a bits
 ### 2. Load the Bitstream & Boot Linux Over Serial
 
 ```sh
-openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE}" build/demo_riscv_linux/fpga.bit
-litex_term "${UART_PORT:?Set UART_PORT}" --speed "${UART_BAUD:?Set UART_BAUD}" \
+openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" build/demo_riscv_linux/fpga.bit
+litex_term "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --speed "${UART_BAUD:-115200}" \
     --serial-boot --images build/demo_riscv_linux/boot.json
 ```
 
