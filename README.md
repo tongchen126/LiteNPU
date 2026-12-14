@@ -11,7 +11,7 @@ Instead of re-synthesizing a new FPGA bitstream every time you tweak a model or 
 - **Bring LiteNPU up on your board:** [Porting to a new board](#porting-to-a-new-board)
 - **Check supported models & verified ops:** [`docs/feature_compatibility_matrix.md`](docs/feature_compatibility_matrix.md)
 - **Integrate LiteNPU into your existing FPGA design:** [`docs/api_fpga.md`](docs/api_fpga.md)
-- **Call LiteNPU directly from Linux (without ONNX Runtime or ExecuTorch):** [`docs/api_software.md`](docs/api_software.md)
+- **Call LiteNPU directly from Linux (if you prefer this rather than ONNX Runtime or ExecuTorch):** [`docs/api_software.md`](docs/api_software.md)
 
 ## Architecture
 
