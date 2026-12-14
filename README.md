@@ -1,17 +1,17 @@
-# LiteNPU
+# <img src="docs/icon.jpeg" width="44" height="44" alt="LiteNPU icon" align="absmiddle"> LiteNPU
 
 **A configurable, quantized neural-network accelerator and deployment stack for LiteX FPGA systems.**
 
 LiteNPU gives you a reusable Migen/LiteX tile engine, an ONNX model compiler, a C inference runtime, and ready-to-run integrations for bare-metal, RISC-V Linux, PCIe, and AXI-based designs.
 
-Instead of re-synthesizing a new FPGA bitstream every time you tweak a model or retrain weights, you build the hardware once for a chosen tile size and feature set. From there, deploying a different network just means compiling a new `litenpu_pkg.bin` package and loading it at runtime—with automatic CPU fallbacks for any supported graph ops left out of your bitstream.
+Instead of re-synthesizing a new FPGA bitstream every time you tweak a model or retrain weights, you build the hardware once for a chosen tile size and feature set. From there, deploying a different network means compiling a new LiteNPU package image (standalone `.pkg.bin`, or package bytes embedded by a framework adapter) and loading it at runtime—with automatic CPU fallbacks for any supported graph ops left out of your bitstream.
 
 ## Why LiteNPU
 
-- **Build the bitstream once, swap models in seconds.** The compiler packs the execution schedule and weights into a verified `litenpu_pkg.bin`. When the package loads, the runtime checks it against the bitstream's recorded hardware capabilities so incompatible combinations fail fast.
+- **Build the bitstream once, swap models in seconds.** The compiler packs the execution schedule, weights, IO metadata, and hardware capability requirements into a verified package image (`litenpu_pkg.bin` when written as a standalone file). Bare-metal/Linux runtimes load that package directly, while the ONNX Runtime and ExecuTorch adapters compile and embed a package per supported/delegated subgraph. When a package loads, the runtime checks it against the bitstream's recorded hardware capabilities so incompatible combinations fail fast.
 - **Fits naturally into LiteX.** `add_litenpu(soc, ...)` wires the engine into your SoC over LiteDRAM NativePort, Wishbone, or AXI. Porting to a new board mostly comes down to a target script and memory/interrupt wiring.
 - **Pay only for the logic you need.** Use `--features` to toggle pointwise, spatial 2D, transformer, and low-bit blocks, and tune tile dimensions, SIMD width, output lanes, scratchpad size, and clock frequency to fit your FPGA.
-- **Works with real ML frameworks.** Feed it quantized ONNX graphs directly, call the C library from Linux, or use the ONNX Runtime and ExecuTorch adapters to offload supported subgraphs while keeping the rest on the CPU.
+- **Works with real ML frameworks.** Compile quantized ONNX graphs with the standalone compiler, call the C library from bare-metal or Linux, or use the ONNX Runtime and ExecuTorch adapters to offload supported subgraphs while keeping the rest on the CPU.
 - **Deploy anywhere—or test without a board.** Reference setups cover bare-metal soft-core SoCs, RISC-V Linux, PCIe-attached accelerators, and standalone AXI IP export, plus a `mock://` backend for host-side development.
 - **Bit-exact across the whole stack.** Results match bit-for-bit from the Python `GoldenTileEmulator` through the C runtime, RTL simulations, and real hardware.
 
@@ -19,64 +19,85 @@ Instead of re-synthesizing a new FPGA bitstream every time you tweak a model or 
 
 ## Architecture
 
+![LiteNPU architecture overview](docs/arch.jpeg)
+
 ```mermaid
-flowchart TB
-    subgraph HOST[Host or model development]
-      ONNX[Quantized ONNX graph]
-      COMP["Python compiler<br/>parse → IR → lower → pack"]
-      PKG["litenpu_pkg.bin<br/>schedule + packed weights + IO metadata"]
-      ORT["ONNX Runtime adapter"]
-      ET["ExecuTorch AOT partitioner / backend"]
-      ONNX --> COMP --> PKG
-      ORT --> PKG
-      ET --> PKG
+flowchart LR
+    subgraph COMPILE["1. Compile"]
+        direction TB
+        ONNX["Quantized ONNX<br/>INT8 · UINT8 · W4A8"]
+        COMP["LiteNPU Compiler<br/>IR · Tiling · Packing"]
+        PKG(["Compiled package image<br/>Schedule · Weights · IO · HW Caps"])
+        ONNX --> COMP --> PKG
     end
 
-    subgraph SOC[LiteX SoC software]
-      APP["Application / Linux userspace"]
-      LIB["liblitenpu C runtime and driver"]
-      SCHED["C99 runtime or persistent scheduler"]
-      APP --> LIB --> SCHED
-      PKG --> SCHED
+    subgraph PACKAGE["2. Integration & packaging"]
+        direction TB
+        FILE["Standalone .pkg.bin<br/>or linked / payload image"]
+        ORT["Partitioned ONNX<br/>LiteNPUSubgraph node(s) with<br/>embedded package bytes"]
+        ET["ExecuTorch .pte / blob<br/>ETLT-framed package bytes"]
+        PKG --> FILE
+        PKG -->|"per supported subgraph"| ORT
+        PKG -->|"per delegated subgraph"| ET
     end
 
-    subgraph FPGA[FPGA fabric: configured tile engine]
-      DMA["Strided burst TensorDMA"]
-      RING["CommandRing and CSR control"]
-      CORE["Output-stationary tile<br/>SIMD MAC → INT32 accumulator → requantize"]
-      PW["POINTWISE<br/>LUT, elementwise, 2D DMA ops"]
-      SP["SPATIAL2D<br/>sliding window, Conv, Pool"]
-      TF["TRANSFORMER<br/>transpose, BMM, norm, softmax"]
-      LB["LOWBIT<br/>INT4/UINT4 unpack and group scale"]
-      DMA <--> CORE
-      RING --> CORE
-      CORE --- PW
-      CORE --- SP
-      CORE --- TF
-      CORE --- LB
+    subgraph RUNTIME["3. Runtime"]
+        direction TB
+        BM["Bare-Metal SoC<br/>C99 Runtime · Optional RTL Feeder"]
+        LINUX["Linux (liblitenpu)<br/>RISC-V SoC · PCIe Host · Zynq/AXI"]
+        ORTRT["ONNX Runtime +<br/>liblitenpu_ort.so"]
+        ETRT["ExecuTorch Runtime +<br/>LiteNPU Backend"]
+        MOCK["No FPGA<br/>mock:// Golden Emulator"]
     end
 
-    MEM[(DDR / PS memory / SRAM)]
-    SCHED --> RING
-    DMA <--> MEM
-    CORE --> DMA
+    subgraph HARDWARE["4. FPGA Tile Engine (LiteX SoC)"]
+        direction TB
+        CTRL["Control & Dispatch<br/>CSRs · CommandRing"]
+        PIPE["Compute Pipeline<br/>Unpack → SIMD MAC → INT32 → Requant"]
+        OPT["Optional (--features)<br/>Pointwise · Spatial 2D · Transformer · Low-Bit"]
+        MEM[("2D TensorDMA<br/>On-Chip Arena · DDR / AXI RAM")]
+        CTRL --> PIPE
+        OPT -.-> PIPE
+        PIPE <--> MEM
+    end
+
+    FILE --> BM
+    FILE --> LINUX
+    FILE -.-> MOCK
+    ORT --> ORTRT
+    ET --> ETRT
+
+    BM <-->|"CSR · NativePort"| CTRL
+    LINUX <-->|"Driver · UIO · PCIe · AXI"| CTRL
+    ORTRT -.->|"supported subgraphs via liblitenpu"| CTRL
+    ETRT -.->|"delegated subgraphs via liblitenpu"| CTRL
+
+    classDef compile fill:#eef2ff,stroke:#6366f1,stroke-width:1.5px,color:#1e1b4b
+    classDef pkg fill:#fff1f2,stroke:#e11d48,stroke-width:2px,color:#881337
+    classDef bm fill:#fffbeb,stroke:#d97706,stroke-width:1.5px,color:#451a03
+    classDef linux fill:#ecfdf5,stroke:#059669,stroke-width:1.5px,color:#064e3b
+    classDef mock fill:#f3f4f6,stroke:#6b7280,stroke-width:1.5px,color:#1f2937
+    classDef hw fill:#ecfeff,stroke:#0891b2,stroke-width:1.5px,color:#164e63
+    classDef opt fill:#f5f3ff,stroke:#7c3aed,stroke-width:1.5px,color:#3b0764
+
+    class ONNX,COMP compile
+    class PKG pkg
+    class BM bm
+    class LINUX linux
+    class MOCK mock
+    class CTRL,PIPE,MEM hw
+    class OPT opt
+
+    style COMPILE fill:#f8fafc,stroke:#cbd5e1,stroke-width:1px,color:#334155
+    style PACKAGE fill:#f8fafc,stroke:#cbd5e1,stroke-width:1px,color:#334155
+    style RUNTIME fill:#f8fafc,stroke:#cbd5e1,stroke-width:1px,color:#334155
+    style HARDWARE fill:#f8fafc,stroke:#cbd5e1,stroke-width:1px,color:#334155
 ```
 
-The core datapath is output-stationary: activation and weight tiles stream into a SIMD MAC array, partial sums stay in an INT32 accumulator, and a requantize/activation epilogue writes results back over burst DMA. Optional engines plug into the same streaming and DMA fabric. In short: the soft CPU handles graph control, package validation, tile scheduling, cache sync, and CPU fallbacks, while the FPGA handles the tensor math.
-
-### From board target to running model
-
-```text
-board target → LiteX build artifacts (csr.csv, soc.json, bitstream)
-                                      ↓
-                    compiler / deploy bundle builder
-                                      ↓
-             package + scheduler firmware + boot artifacts
-                                      ↓
-             UART / SD card / Linux driver / PCIe transport
-```
-
-The compiler reads `csr.csv` or the hardware manifest so every generated package matches your bitstream's tile geometry and feature mask. `deploy/build_hw.py`, `deploy/bundle.py`, and `deploy/transport.py` keep hardware builds, model bundling, and board transport cleanly separated.
+1. **Compile:** The compiler lowers a quantized ONNX graph into a package image containing the execution schedule, packed weights, I/O metadata, and required hardware capability mask. For the direct runtimes this is a standalone `.pkg.bin` (or an embedded byte array/payload in bare-metal firmware); for framework adapters, eligible subgraphs are compiled individually and the package bytes are embedded in the partitioned ONNX model or ExecuTorch `.pte`/blob.
+2. **Package and deliver:** Standalone packages are loaded directly by the C runtime; partitioned ONNX models carry package bytes on `LiteNPUSubgraph` nodes for `liblitenpu_ort.so`; ExecuTorch delegate blobs carry `ETLT`-framed package bytes. Unsupported operators remain on the framework CPU path.
+3. **Choose your runtime:** Run the **Bare-Metal** C99 runtime directly on the SoC (with optional RTL Wishbone feeder), use **Linux** (`liblitenpu` over `litenpu_npu.ko`/UIO, PCIe, or AXI) with optional CPU fallback, run ONNX Runtime or ExecuTorch with the LiteNPU adapter, or develop locally without an FPGA using `mock://`.
+4. **Reuse one bitstream:** The LiteNPU tile engine streams tensors between DDR/AXI RAM (or the on-chip scratchpad) and its SIMD compute pipeline via `CommandRing`, with modular `--features` blocks synthesized only when needed.
 
 ## Pick your deployment style
 
@@ -87,7 +108,7 @@ Each demo includes a `build.sh` that runs the full flow—bitstream, model packa
 | **Bare-metal FPGA SoC** | [`demo/baremetal`](demo/baremetal/README.md) | Your FPGA logic (camera/ISP/DMA) feeds the NPU directly with no host OS in the loop. | `FPGAImageBatchFeeder` streams frames into DDR, rings `NPUBatchBridgeCSR` (`npu_bridge`), and checks results via an RTL rolling checksum. Firmware runs a 0-ULP POST across all cores and services the doorbell with D-cache sync. |
 | **RISC-V Linux on FPGA** | [`demo/riscv_linux`](demo/riscv_linux/README.md) | Linux runs on the FPGA's RISC-V soft core and userspace apps call the NPU. | VexRiscv-SMP booting Linux 6.6 via OpenSBI, `liteuart`/PLIC, device tree with `litenpu0..N-1` and a `no-map` DMA pool, `litenpu_npu.ko` or UIO, plus `liblitenpu.so` and a boot POST in rootfs. |
 | **Linux host over PCIe** | [`demo/pcie_linux`](demo/pcie_linux/README.md) | A host x86/ARM machine drives the FPGA board over PCIe. | LitePCIe DMA + MSI with `VRAMDMABridge` to LiteDRAM NativePort, a cacheless boot ROM (`0x4c4e5052` handshake), and a host driver mapping the 64 KiB BAR0 window, device BOs, and `/dev/npu*`. |
-| **Standalone AXI4 IP** | [`demo/zynq_linux/build.sh`](demo/zynq_linux/build.sh) | You want to drop the NPU into an existing Vivado/Zynq block design. | Exports [`zynq_litenpu_axi.v`](targets/zynq_litenpu_axi.py) as an AXI4 IP block. |
+| **Standalone AXI4 IP** | [`demo/zynq_linux/build.sh`](demo/zynq_linux/build.sh) | You are integrating LiteNPU into a Zynq or custom SoC design. | Exports AXI RTL and hardware metadata, with a portable C library and POST example; your SoC design supplies the processor and memory integration. |
 | **No FPGA yet** | [`bench/`](bench/README.md) | You're developing software or checking accuracy on your host machine. | `mock://` backend runs compiled packages locally and compares outputs against the golden emulator. |
 
 See [`demo/README.md`](demo/README.md) for a map of drivers, HALs, and framework adapters, [`docs/deployment_workflow.md`](docs/deployment_workflow.md) for flags like `--no-compile-gateware` and `--uart-name`, and [`targets/README.md`](targets/README.md) (or `python3 "$TARGET" --help`) for board-specific clock, memory, and UART options.
@@ -202,6 +223,22 @@ Full per-preset tables, GOPS conventions (1 MAC = 2 ops), and throughput/FPS mod
 
 - **SoC integration:** `litenpu.soc.add_litenpu(soc, ...)` attaches the engine to a LiteX SoC and returns `LiteNPUCore` (`mode="auto"` picks AXI, LiteDRAM NativePort, or Wishbone). Details on CSRs, `CommandRing`, clock domains, and `csr.csv` constants are in [`docs/api_fpga.md`](docs/api_fpga.md) and [`soc/README.md`](soc/README.md).
 - **Linux C runtime:** Building the driver produces `liblitenpu.so` and `liblitenpu.a` behind [`driver/include/litenpu.h`](driver/include/litenpu.h). The flow is straightforward: open a device URI (`npu://`, `uio://`, `pcie://`, `mock://`), load a `.pkg.bin`, create a session, bind tensor views or BOs, run (sync, async, or batched), and destroy. Full API docs and recipes are in [`docs/api_software.md`](docs/api_software.md) and [`driver/README.md`](driver/README.md).
+
+## Porting to a new board
+
+Board-specific SoCs live in [`targets/`](targets/README.md). To bring up a new board, copy the closest reference target (`xc7k70t_*` or `rk_xcku5p_*`) for your deployment style:
+
+- **Bare-metal (`targets/<board>_litenpu_baremetal.py`):** Initialize your LiteX platform, clocks, UART, and DDR/SDRAM, then call `add_litenpu(self, mode="auto", ...)` (preferring `LiteDRAMNativePort` for tensor DMA). Export board metadata with `add_litenpu_jtag_cable()` and (if using XADC/SYSMON) `add_litenpu_sysmon_constants()`.
+- **RISC-V Linux (`targets/<board>_litenpu_riscv_linux.py`):** Start from a Linux-capable `VexRiscv-SMP` SoC with PLIC interrupts, LiteUART, and DDR, attach LiteNPU with completion IRQ enabled, and export `soc.json` for device-tree generation (`litenpu0..N-1` and `no-map` DMA pool).
+- **PCIe (`targets/<board>_litenpu_pcie.py`):** Use `csr_map = litenpu_pcie_csr_map(...)` so BAR0 offsets match `driver/kernel/bus/npu_pci.c`, connect `VRAMDMABridge` to LiteDRAM NativePort, and ensure your PHY's PCIe Device ID is listed in `npu_pci_ids[]`.
+
+Validate your new target against the repository contract (elaborates with `--no-compile`, no Vivado required):
+
+```sh
+python3 -m unittest test.test_targets_contract -v
+```
+
+See [`targets/README.md`](targets/README.md#adding-a-new-board) for the full board-porting checklist.
 
 ## Repository layout
 
