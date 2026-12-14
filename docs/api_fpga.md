@@ -700,6 +700,15 @@ Throughput convention: one MAC = two integer operations. The reference array (`S
 stalls, padding and CPU fallback. One separately timed `FULL` build on the reference board closed at
 133.33 MHz with 206 DSP48E1 (≈34.13 GOPS W4A8 peak) — again a reference result, not a prediction.
 
+Approximate `CORE_BASE` → preset deltas for the same builds are +9,576 LUTs / +41 DSPs (`CNN`),
++12,252 / +55 (`SEQ_TF`), +15,925 / +73 (`VIT`), +16,173 / +79 (`CNN+LOWBIT`) and +21,729 / +111
+(`FULL`). Optional-engine costs are not strictly additive because they share the DMA, epilogue and
+control fabric; treat these as configuration-specific differences, not reusable per-block costs. As
+a first-order whole-SoC area ratio (array peak ÷ SoC LUTs/DSPs, not a measured efficiency), the
+builds range from 0.44 to 0.96 GOPS/k LUT and 0.068 to 0.131 GOPS/DSP. The analytical throughput
+model, tile-padding utilisation and measured end-to-end speedups are in
+[`performance_estimation.md`](performance_estimation.md).
+
 ---
 
 ## 9. Pitfalls and constraints

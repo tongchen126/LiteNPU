@@ -3,8 +3,9 @@
 This note documents the first-order performance model used by
 [`test/model_matrix/fps.py`](../test/model_matrix/fps.py) and printed by
 `python3 test/model_matrix/run_matrix.py --throughput`. It exists so model owners can compare
-feature sets and model families on a common, transparent basis. **These are engineering
-estimates, not benchmark results.**
+feature sets and model families on a common, transparent basis. Sections 1–4 are **engineering
+estimates, not benchmark results**; section 5 records separately measured reference-silicon results,
+and section 6 shows how to reproduce them.
 
 ---
 
@@ -136,7 +137,54 @@ scheduling, or quantization accuracy.
 
 ---
 
-## 4. How to reproduce
+## 4. Tile-padding efficiency
+
+Tile utilisation is the fraction of **tile-padded** MAC slots that perform useful model work. For a
+single GEMM layer lowered onto a `TM × TN × TK` tile:
+
+```text
+useful MACs / padded MAC slots
+= (M × N × K) / (ceil(M/TM)·TM × ceil(N/TN)·TN × ceil(K/TK)·TK)
+```
+
+One `13×10×11` GEMM (`1430` MACs) on a `16×16×16` tile (`4096` slots) therefore reaches
+`1430 / 4096 ≈ 34.9 %` useful slots, before any memory, dispatch or sub-tile effect; layers whose
+`M`, `N` and `K` align to the tile approach 100 %. Small batch sizes, odd channel counts and
+depthwise/SE patterns are the main reason the per-family `efficiency` factors above sit well below
+the array peak. The compiler summary and the hardware runners report logical and tile-padded
+operation counts separately — compare against the padded count, not the ideal one.
+
+For the reference array the array peak itself is `SIMD_K × LANES_N` MACs/cycle. At `SIMD_K=8`,
+`LANES_N=8`, 100 MHz this is 64 MAC/cycle (`12.8 GOPS` INT8), and the `LOWBIT` W4A8 path reaches
+128 MAC/cycle (`25.6 GOPS`) with half-size weights. Measured silicon ran at 85–91 % (W8A8) and
+54–56 % (W4A8) of those array peaks.
+
+---
+
+## 5. Measured reference results (XC7K70T)
+
+These are **end-to-end measurements** on the reference XC7K70T SoC at 100 MHz, each workload built
+once with `CORE_BASE` only and once with the feature set that maps its operators into hardware:
+
+| Workload | `CORE_BASE` | Mapped feature set | Measured E2E | Speedup |
+|---|---:|---|---:|---:|
+| ResNet backbone | 30.46 ms | `CNN` | 5.56 ms | 5.47× |
+| MobileNetV3-SE | 32.21 ms | `CNN` | 4.20 ms | 7.67× |
+| YOLOv8 SPPF head | 13.03 ms | `CNN+LOWBIT` | 4.54 ms | 2.87× |
+| 2-layer BERT (`S=37`) | 153.12 ms | `SEQ_TF` | 11.40 ms | 13.44× |
+| 2-layer LLaMA (`UINT8`) | 135.02 ms | `SEQ_TF` | 11.93 ms | 11.32× |
+| ViT-Tiny (`S=50`) | 98.89 ms | `VIT` | 10.79 ms | 9.16× |
+
+The `CORE_BASE` column still executes the graph, so it is not a "no accelerator" baseline: the
+speedup measures the value of the optional feature blocks for that workload. One board, one
+bitstream per feature set, one benchmark workload each — these are examples, not a prediction for a
+different ONNX export, board, clock, memory configuration or driver. Full-SoC area, timing and
+array-peak figures for the same builds are in
+[`api_fpga.md`](api_fpga.md#8-reference-resource--throughput).
+
+---
+
+## 6. How to reproduce
 
 ```sh
 source env.sh

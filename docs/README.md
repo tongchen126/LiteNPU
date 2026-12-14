@@ -12,7 +12,7 @@ organized by *what a user is trying to do*.
 | [`api_software.md`](api_software.md) | Bare-metal, RISC-V Linux and PCIe host application developers | How to build/link `liblitenpu`, open a device URI, load a package, create sessions, bind tensors/buffers, run synchronously/async/batched, and use the soft-core runtime/scheduler APIs. |
 | [`feature_compatibility_matrix.md`](feature_compatibility_matrix.md) | Model deployers, hardware planners | What `HWFeature` means, which minimum feature mask each common model family needs, what was actually verified in simulation, and what is known to need new hardware. |
 | [`operator_support.md`](operator_support.md) | Model deployers, compiler users | Operator-by-operator mapping to hardware/CPU, required feature bits, and shape/alignment constraints. |
-| [`performance_estimation.md`](performance_estimation.md) | Performance / product engineers | The transparent 16×16 @ 133 MHz throughput model, the estimated FPS table, and the assumptions/caveats behind it. |
+| [`performance_estimation.md`](performance_estimation.md) | Performance / product engineers | The transparent 16×16 @ 133 MHz throughput model, the estimated FPS table, tile-padding efficiency, measured reference end-to-end speedups, and the assumptions/caveats behind them. |
 | [`verification_guide.md`](verification_guide.md) | Contributors, verification engineers | The tiered verification strategy (`ir` → `emulator` → `c_sw` → `xsim` → silicon), the new model-matrix suite, and how to reproduce evidence without using slow Python `migen.sim`. |
 | [`deployment_workflow.md`](deployment_workflow.md) | Application / system integrators | End-to-end build → compile → bundle → program → verify flow, with artifact contracts and troubleshooting. |
 
@@ -37,7 +37,8 @@ assume that environment is active.
 
 ## Related subsystem guides
 
-- [`README.md`](../README.md) — project overview, architecture, resource/throughput examples.
+- [`README.md`](../README.md) — project overview, architecture, and pointers to the hardware-feature,
+  resource and integration references.
 - [`soc/README.md`](../soc/README.md) — LiteX integration notes.
 - [`core/README.md`](../core/README.md) — tile datapath and sub-engines.
 - [`driver/README.md`](../driver/README.md) — public C library and backends.
