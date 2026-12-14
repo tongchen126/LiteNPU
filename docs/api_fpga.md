@@ -1,0 +1,740 @@
+# LiteNPU FPGA / Hardware Integration API
+
+Reference for integrating the LiteNPU accelerator into a LiteX SoC: the `add_litenpu()` helper, the
+`LiteNPUCore` wrapper, hardware capability selection (`HWFeature`), the validated `HardwareConfig`,
+the CSR / `CommandRing v2` programming model, and the build artifacts that connect a bitstream to the
+compiler and runtime.
+
+**Audience:** SoC / board-target integrators who own clocks, memory, buses and pins, and who need to
+know exactly what the core exposes and what must be connected. Model compilation, the C runtime and
+host tooling are covered by the [SoC guide](../soc/README.md), the [targets guide](../targets/README.md)
+and the [core guide](../core/README.md).
+
+Everything here is board-independent. A target never imports the compiler, runtime or benchmarks, and
+they never import a target; the only interface between the two halves is the LiteX output directory
+(`csr.csv`, `soc.json`, `hw_manifest.json`).
+
+---
+
+## 1. Architecture contract
+
+LiteNPU is an **overlay**: a fixed, parameterised tile engine in the FPGA fabric plus a dynamic model
+package in memory. Model topology, layer sizes and weights live in `litenpu_pkg.bin`, so re-targeting
+a different network regenerates the package only — never the bitstream.
+
+| Lives in hardware (bitstream) | Lives in the soft-core (firmware) |
+|---|---|
+| Tile geometry, SIMD width, lanes, DMA width (`HardwareConfig`) | Layer graph, tile iteration order, address arithmetic |
+| Optional feature blocks selected by `HWFeature` | Dtype/quantisation dispatch, CPU fallback for unsupported ops |
+| `TensorDMA` engine (2D strided bursts, on-chip arena routing) | Package load, CRC32 and `HW_CAPS` verification |
+| Descriptor ring fetch/dispatch (`CommandRing v2`) | Descriptor ring construction and doorbell updates |
+| Requantise / clamp / LUT epilogue, accumulator | Cache maintenance and ownership hand-off |
+| 32-bit CSR slave, W1C interrupt register | Interrupt enable policy, job scheduling |
+
+Two consequences shape everything below:
+
+1. **`--features` is bitstream-time.** It selects which optional datapath blocks are synthesized into
+   this bitstream (`HWFeature`, `common.py:599`). It is *not* a runtime switch — changing it requires a
+   new synthesis run and a new `.bit`.
+2. **Capabilities are self-describing.** The synthesized configuration is readable at runtime
+   (`caps0`/`caps1`/`dtype_mask`/`feature_mask`/`topology_info`) and is also written to `csr.csv`, so
+   the compiler can lower a model for exactly one bitstream and the loader can refuse to run a package
+   built for a different one.
+
+---
+
+## 2. `add_litenpu()` reference
+
+`soc/integration.py:1164`. Call it after the CSR bus and memory controller exist (so `mode="auto"` can
+see `soc.sdram`) and before the build step.
+
+```python
+def add_litenpu(
+    soc,
+    name: str = "litenpu",
+    mode: str = "auto",
+    tile_m: int = 16,
+    tile_n: int = 16,
+    tile_k: int = 16,
+    simd_k: int = 8,
+    lanes_n: int = 8,
+    fifo_depth: int = 32,
+    features: HWFeature | str | int = HWFeature.CNN,
+    supported_dtypes: tuple[DType, ...] | None = None,
+    onchip_arena_kb: int = 0,
+    clock_domain: str = "sys",
+    npu_clk_freq: int | float | None = None,
+    with_irq: bool = False,
+    vram_bytes: int | None = None,
+    mem_is_device_local: bool = False,
+    dma_phys_offset: int | None = None,
+    phys_addr_width: int = PHYS_ADDR_BITS,      # 48
+    w4_dsp_lanes: int | str = "auto",
+    small_ram_style: str = "auto",
+    m_axi = None,
+    dma_bus_width: int | None = None,
+    axi_id_width: int = 1,
+    norm_max_row_bytes: int = 4096,
+    resize_max_pixel_bytes: int = 1024,
+) -> LiteNPUCore
+```
+
+### 2.1 Parameters
+
+| Parameter | Type | Default | Meaning | Constraints |
+|---|---|---|---|---|
+| `soc` | `SoCCore`/`SoCMini` | — | Host SoC. Needs `soc.bus` (Wishbone mode) or `soc.sdram` (native mode); CSR data width must be 32. | Non-32-bit CSR data width raises `ValueError` (`integration.py:1193`) |
+| `name` | `str` | `"litenpu"` | Module name and CSR bank prefix (`<NAME>_engine_*`, `<NAME>_cmdq_*`). | Unique in the SoC; second core is conventionally `litenpu1` … `litenpu7` |
+| `mode` | `str` | `"auto"` | DMA backend: `auto`, `native`, `wishbone`, `axi`. | Any other value raises `ValueError` |
+| `tile_m` | `int` | `16` | Output tile rows (M). | `> 0`; package ABI packs tile/simd fields as int8, so `≤ 127` (`compiler/packer.py:62`); C fallback buffers cap at 64 |
+| `tile_n` | `int` | `16` | Output tile columns/channels (N). | Multiple of `lanes_n`; also multiple of DMA bytes (`core/engine.py:103`) |
+| `tile_k` | `int` | `16` | Reduction depth sub-tile (K). | Multiple of `simd_k`; multiple of DMA bytes; even when `LOWBIT` |
+| `simd_k` | `int` | `8` | INT8 SIMD dot-product width per PE lane. | Clamped to `dma_bus_width // 8`; `simd_k * 8 ≤ dma_bus_width` |
+| `lanes_n` | `int` | `8` | Parallel output-channel PE lanes. | `tile_n % lanes_n == 0` |
+| `fifo_depth` | `int` | `32` | `TensorDMA` read/write stream FIFO depth. | `None` falls back to the DMA default (`32` AXI/native, `16` Wishbone) |
+| `features` | `HWFeature`/`str`/`int` | `HWFeature.CNN` | Feature mask or expression (see §3). | Parsed by `HWFeature.parse()`; out-of-range masks raise |
+| `supported_dtypes` | `tuple[DType, ...]`/`None` | derived | Explicit dtype override; `None` derives from `features`. | Derivation: INT8 always, `+UINT8` with `POINTWISE`, `+INT4/UINT4` with `LOWBIT` |
+| `onchip_arena_kb` | `int` | `0` | On-chip Block-RAM activation scratchpad in KiB. | `≥ 0`; `0` disables; size must be 64B-aligned and ≤ `0xFFFF` KiB |
+| `clock_domain` | `str` | `"sys"` | Clock domain the engine + DMA run in. | Non-`sys` requires AXI or NativePort, never Wishbone |
+| `npu_clk_freq` | `int`/`float`/`None` | `soc.sys_clk_freq` | Engine clock **reported** to tools (constant `<NAME>_NPU_CLK_FREQ`). | Clock generation stays the target's job |
+| `with_irq` | `bool` | `False` | Connect `core.irq` to `soc.irq` (only if `soc.irq.enabled`). | W1C `irq_status`/`irq_enable` CSRs always exist |
+| `vram_bytes` | `int`/`None` | inferred | Physical DRAM capacity in bytes, exported as lo/hi constants. | `≥ 0`; `0` = unbounded |
+| `mem_is_device_local` | `bool` | `False` | `False`: engine memory is the host/CPU-visible RAM (apply `dma_phys_offset`). `True`: device-local memory (PCIe card DDR). | Affects `dma_phys_offset` inference and the `topology_info` bit 0 |
+| `dma_phys_offset` | `int`/`None` | inferred | `cpu_phys_addr = dma_addr + dma_phys_offset`. | `[0 .. 2^64-1]` |
+| `phys_addr_width` | `int` | `48` | Physical DMA byte-address width. | `[32..64]` |
+| `w4_dsp_lanes` | `int`/`str` | `"auto"` | W4A8 high-half DSP lane mapping. | `"auto"` or `[0..lanes_n]` |
+| `small_ram_style` | `str` | `"auto"` | `ram_style` for small ≤2-port sync RAMs. | `auto`, `block`, `distributed` |
+| `m_axi` | `AXIInterface`/`None` | `None` | AXI4 master for DMA. | Must be an `AXIInterface`; supplying it forces `mode="axi"` |
+| `dma_bus_width` | `int`/`None` | `128` for AXI | DMA data width. Ignored/clamped in native and Wishbone modes. | `32`, `64`, `128`, `256` |
+| `axi_id_width` | `int` | `1` | AXI ID width when the interface is created internally. | — |
+| `norm_max_row_bytes` | `int` | `4096` | Row buffer size for LayerNorm/RMSNorm/Softmax. | `[256..16384]`, multiple of DMA bytes |
+| `resize_max_pixel_bytes` | `int` | `1024` | Pixel buffer for `RESIZE_NN`. | `[256..4096]`, multiple of DMA bytes |
+
+### 2.2 Mode resolution
+
+`auto` picks the fastest available path (`integration.py:1203`):
+
+| Condition | Resolved mode | DMA interface created |
+|---|---|---|
+| `m_axi is not None` | `axi` | Uses the given `AXIInterface`, or builds one (`data_width=dma_bus_width or 128`, `address_width=phys_addr_width`, `version="axi4"`) |
+| `hasattr(soc, "sdram")` | `native` | One `mode="read"` + one `mode="write"` port from `soc.sdram.crossbar` |
+| otherwise | `wishbone` | Two `wishbone.Interface` masters on `soc.bus` (`<name>_rd`, `<name>_wr`) |
+
+Mode-specific effects worth knowing before choosing:
+
+- **`native`** takes `dma_bus_width` from the crossbar port, not from the argument, and requests
+  `clock_domain="sys"` ports. With `clock_domain != "sys"` it instead creates ports in that domain plus
+  `LiteDRAMNativePortCDC` bridges (`cmd_depth=16`, `wdata_depth=32`, `rdata_depth=32`) registered as
+  submodules `<name>_rd_cdc` / `<name>_wr_cdc`, and a `_NativeWriteCDCDrainTracker` so `wr_done` waits
+  for the write FIFO to drain into `cd_sys` (`integration.py:1277`).
+- **`axi`** sets `dma_bus_width` from `m_axi.data_width` and `phys_addr_width` from
+  `m_axi.address_width` when a pre-built interface is supplied. `vram_bytes` defaults to `0`
+  (unbounded) in this mode.
+- **`wishbone`** uses `soc.bus.data_width` — typically 32 bits — which clamps `simd_k` to `4` and caps
+  throughput far below the DRAM path. It refuses `clock_domain != "sys"` outright.
+- In every mode `simd_k` is **silently clamped** to `dma_bus_width // 8`. Since weight packing depends
+  on `simd_k`, the compiler must be fed this target's `csr.csv`, not a default config.
+
+### 2.3 What you get back
+
+`LiteNPUCore` (`integration.py:976`) is a `LiteXModule` with `AutoCSR`; its two CSR sub-banks are laid
+out as `engine` (offsets `0x00..0xB4`) and `cmdq` (`0xB8..0xD8`).
+
+| Attribute | Type | Purpose |
+|---|---|---|
+| `cfg` | `HardwareConfig` | Resolved (post-clamp/validation) configuration |
+| `clock_domain` | `str` | Effective engine clock domain |
+| `engine` | `TileEngine` or `_EngineCDCBridge` | CSR bank + status/IRQ; the bridge mirrors all CSRs into `cd_npu` when asynchronous |
+| `npu_engine` | `TileEngine` | The datapath instance itself (renamed into `cd_npu` when asynchronous) |
+| `dma` | `TensorDMA` | Memory-side DMA engine; expose `.m_axi` for AXI, ports are already wired otherwise |
+| `m_axi` | `AXIInterface`/`None` | Master to wire to pads/interconnect (AXI mode only) |
+| `irq` | `Signal` | `= (engine.irq_status & engine.irq_enable) != 0`; level, W1C-cleared |
+
+Constants added to `soc` (visible in `csr.csv` as lowercase `constant` rows) are listed in §6.
+
+### 2.4 Minimal target
+
+```python
+# $TARGET (e.g. targets/<board>_litenpu_baremetal.py) — relative layout only.
+from litex.soc.cores.xadc import S7SystemMonitor        # board-dependent monitor core
+from litex.soc.integration.soc_core import SoCCore
+
+from litenpu.common import HWFeature
+from litenpu.soc import add_litenpu, add_litenpu_jtag_cable, add_litenpu_sysmon_constants
+
+
+class MySoC(SoCCore):
+    def __init__(self, platform, sys_clk_freq=100e6, **kwargs):
+        kwargs.setdefault("uart_name", "serial")
+        SoCCore.__init__(self, platform, sys_clk_freq,
+                         ident="LiteNPU SoC", **kwargs)
+
+        add_litenpu_jtag_cable(self, "digilent_hs2")       # -> LITENPU_JTAG_CABLE
+
+        # Memory MUST exist before add_litenpu() for mode="auto" to select NativePort.
+        self.add_sdram("sdram", phy=..., module=..., l2_cache_size=0)
+
+        self.xadc = S7SystemMonitor()
+        add_litenpu_sysmon_constants(self)                 # -> LITENPU_XADC_*
+
+        self.litenpu = add_litenpu(
+            self,
+            name            = "litenpu",
+            mode            = "auto",
+            features        = HWFeature.parse("CNN+LOWBIT"),
+            tile_m=16, tile_n=16, tile_k=16,
+            simd_k=8, lanes_n=8,
+            onchip_arena_kb = 64,
+            with_irq        = True,
+        )
+```
+
+---
+
+## 3. `HWFeature` reference
+
+`common.py:599`, an `IntFlag`. Bit 0..3 are orthogonal datapath blocks; presets are simply OR-ed
+combinations living in the same namespace.
+
+| Name | Value | Synthesizes | Principal operators |
+|---|---:|---|---|
+| `CORE_BASE` | `0x00` | PE array, accumulator, epilogue, ping-pong buffers, `CommandRing`, tile FSM | INT8 GEMM/linear, symmetric weights |
+| `POINTWISE` | `0x01` | `PointwiseEngine`, `LutTableBuffer`, `DMA2DOpEngine`, stream mux | UINT8/asymmetric quant, Add/Mul, 256B LUT activation, 2D copy/fill/resize/gather |
+| `SPATIAL2D` | `0x02` | `Spatial2DUnit` + line buffers | On-the-fly im2col / dilated Conv2D, depthwise Conv2D, Max/Avg/GlobalAvgPool |
+| `TRANSFORMER` | `0x04` | `TileTransposeUnit`, `NormReduceEngine` | Dynamic activation BMM, transpose, LayerNorm, RMSNorm, row Softmax |
+| `LOWBIT` | `0x08` | `WeightUnpacker` | W4A8 INT4/UINT4, per-channel and group quant |
+
+| Preset | Value | Composition |
+|---|---:|---|
+| `CORE_BASE` | `0x00` | — (base datapath only) |
+| `CNN` *(default)* | `0x03` | `POINTWISE \| SPATIAL2D` |
+| `SEQ_TF` | `0x05` | `POINTWISE \| TRANSFORMER` |
+| `VIT` | `0x07` | `POINTWISE \| SPATIAL2D \| TRANSFORMER` |
+| `FULL` | `0x0F` | `POINTWISE \| SPATIAL2D \| TRANSFORMER \| LOWBIT` |
+
+### 3.1 Expression grammar
+
+`HWFeature.parse()` (`common.py:613`) accepts an `HWFeature`, an `int`, a hex/numeric string, a preset
+name, or a `+`/`-` expression. `|` and `,` are aliases for `+`. Names are case-insensitive and tolerate
+the prefixes `litenpu_feat_`, `hwfeature.` and `feat_`.
+
+| Input | Result | Note |
+|---|---|---|
+| `"CNN"` | `0x03` | Preset |
+| `"CNN+LOWBIT"` | `0x0B` | Preset plus one block |
+| `"FULL-TRANSFORMER"` | `0x0B` | Subtraction: `0x0F & ~0x04` |
+| `"POINTWISE\|SPATIAL2D"` | `0x03` | `\|` alias |
+| `"pointwise"` | `0x01` | Case-insensitive |
+| `"0x0F"`, `"15"` | `0x0F` | Numeric form |
+| `"none"`, `"base"`, `"0"` | `0x00` | `CORE_BASE` aliases |
+
+Invalid tokens, empty strings and masks outside `0x00..0x0F` raise `ValueError`.
+`HWFeature.format_expr()` produces the canonical form used in `csr.csv`
+(`<NAME>_FEATURES_EXPR`) and in `hw_manifest.json` (`hw_config.features`): a preset name when the mask
+matches one exactly, otherwise `+`-joined atomic block names. Note the round trip is not always the
+input string — `"CNN+LOWBIT"` and `"FULL-TRANSFORMER"` both normalize to
+`"POINTWISE+SPATIAL2D+LOWBIT"` (`0x0B`), which is not itself a preset. Compare masks, not strings.
+
+### 3.2 How required features are recorded and checked
+
+1. **Compiler** stamps the mask into `PackageHeader.flags[7:0]`
+   (`required_features`, `common.py:1298`), along with `flags[15:8]` = `simd_k` the weights were packed
+   for (`0` = wildcard) and `flags[31:16]` = `required_onchip_kb`.
+2. **Hardware** reports its synthesized mask in `engine.feature_mask` (`0x40`).
+3. **Loader** rejects the package with `LITENPU_ERR_HW_CAPS_MISMATCH` when
+   `(required_features & ~hw_caps.feature_mask) != 0`, when `required_onchip_kb * 1024 >
+   hw_caps.onchip_arena_bytes`, when `pkg_simd_k` disagrees, or when tile geometry differs
+   (`software/src/litenpu_runtime.c:1716`).
+4. **Per-layer** checks repeat the same gate, and unsupported layers fall back to CPU rather than
+   failing the graph.
+
+So a `CNN` bitstream cannot run a package compiled for `FULL`, and lowering with `--features` that
+differ from the target's `csr.csv` produces a package that the loader refuses at load time (not at the
+first wrong tile).
+
+---
+
+## 4. `HardwareConfig`
+
+`common.py:852`, frozen dataclass — the single source of truth for one engine instance. It is built
+inside `add_litenpu()`, exported to `csr.csv`/`hw_manifest.json`, and reconstructed by
+`load_hw_config_from_dir()` (`common.py:1042`).
+
+| Field | Type | Default | Meaning |
+|---|---|---:|---|
+| `abi_version` | `int` | `3` | HW ABI (CSR + `HWTileDesc` layout), exposed in `CAPS0[31:24]`. Distinct from the package ABI (`4`) |
+| `tile_m` | `int` | `16` | Output tile rows |
+| `tile_n` | `int` | `16` | Output tile columns |
+| `tile_k` | `int` | `16` | Reduction sub-tile depth |
+| `simd_k` | `int` | `8` | SIMD dot-product width |
+| `lanes_n` | `int` | `8` | Parallel output lanes |
+| `dma_bus_width` | `int` | `128` | DMA data width in bits |
+| `num_engines` | `int` | `1` | Engines described by this config (`≥ 1`) |
+| `features` | `HWFeature` | `CNN` | Feature mask (parsed in `__post_init__`) |
+| `supported_dtypes` | `tuple[DType, ...]` | derived | Derived from `features` unless overridden |
+| `sp_linebuf_bytes` | `int` | `16384` | `Spatial2DUnit` line-buffer budget; `0` or a DMA-multiple |
+| `pw_chunk_bytes` | `int` | `1024` | Pointwise streaming chunk |
+| `onchip_arena_bytes` | `int` | `0` | On-chip scratchpad capacity |
+| `phys_addr_width` | `int` | `48` | Physical DMA byte-address width |
+| `mem_is_device_local` | `bool` | `False` | Device-local memory (PCIe card DDR) |
+| `vram_bytes` | `int` | `0` | Physical memory capacity (`0` = unbounded) |
+| `dma_phys_offset` | `int` | `0` | CPU→DMA address offset |
+| `cmdq_fifo_depth` | `int` | `32` | Descriptor prefetch FIFO |
+| `max_ring_order` | `int` | `16` | Largest accepted `ring_order` |
+| `w4_dsp_lanes` | `int`/`"auto"` | `"auto"` | W4A8 DSP lane mapping |
+| `small_ram_style` | `str` | `"auto"` | `ram_style` for small sync RAMs |
+| `norm_max_row_bytes` | `int` | `4096` | Norm/Softmax row buffer |
+| `resize_max_pixel_bytes` | `int` | `1024` | `RESIZE_NN` pixel buffer |
+
+Derived properties used throughout the ABI: `onchip_arena_kb`, `vram_bytes_lo/hi`,
+`dma_phys_offset_lo/hi`, `feature_mask`, `features_expr`, `dtype_mask`, `topology_info_word`,
+`hw_caps_word0` / `hw_caps_word1`.
+
+### 4.1 Validation rules (`HardwareConfig.validate()`, `common.py:911`)
+
+| Rule | Failure |
+|---|---|
+| `tile_m`, `tile_n`, `tile_k` positive; `num_engines ≥ 1` | `ValueError` |
+| `tile_k % simd_k == 0` | `ValueError` |
+| `tile_n % lanes_n == 0` | `ValueError` |
+| `dma_bus_width ∈ {32, 64, 128, 256}` **and** `≥ simd_k * 8` | `ValueError` |
+| `LOWBIT` ⇒ `tile_k` even | `ValueError` |
+| `sp_linebuf_bytes == 0` or a positive multiple of `dma_bus_width // 8` | `ValueError` |
+| `pw_chunk_bytes` positive multiple of DMA bytes | `ValueError` |
+| `onchip_arena_bytes == 0` or a multiple of `max(dma_bytes, 64)`, and `≤ 0xFFFF KiB` | `ValueError` |
+| `phys_addr_width ∈ [32..64]` | `ValueError` |
+| `vram_bytes ≥ 0`; `dma_phys_offset ∈ [0..2^64-1]` | `ValueError` |
+| `cmdq_fifo_depth` a power of two in `[2..128]` | `ValueError` |
+| `max_ring_order ∈ [5..31]` | `ValueError` |
+| `w4_dsp_lanes == "auto"` or `∈ [0..lanes_n]` | `ValueError` |
+| `small_ram_style ∈ {auto, block, distributed}` | `ValueError` |
+| `norm_max_row_bytes ∈ [256..16384]` **and** a multiple of DMA bytes | `ValueError` |
+| `resize_max_pixel_bytes ∈ [256..4096]` **and** a multiple of DMA bytes | `ValueError` |
+
+> The **package ABI** additionally encodes `tile_m/tile_n/tile_k/simd_k` as `int8` in
+> `PackageHeader`, so `max(tile_m, tile_n, tile_k, simd_k) ≤ 127` at compile time
+> (`compiler/packer.py`). `HardwareConfig.validate()` itself does not enforce this upper bound.
+
+`TileEngine` adds four more geometry checks at construction (`core/engine.py:88`):
+`dma_bus_width % (simd_k * 8) == 0`, `tile_k % dma_bytes == 0`, `tile_n % dma_bytes == 0`, and the
+weight-step width `lanes_n * simd_k * 8` must be an integer multiple of (or divide) `dma_bus_width`.
+
+Practical defaults that satisfy all of the above: `tile_m=16, tile_n=16, tile_k=16, simd_k=8,
+lanes_n=8, dma_bus_width=128`. With `--dma-bus-width 256` prefer `tile_n`/`tile_k` multiples of `32`
+(the RK-XCKU5P reference targets use `16/32/32`).
+
+---
+
+## 5. CSR programming model
+
+### 5.1 Bank layout
+
+One `LiteNPUCore` contributes exactly two 32-bit CSR banks:
+
+| Bank | CSR prefix | Offsets | Contents |
+|---|---|---|---|
+| `engine` | `<name>_engine_*` | `0x00 .. 0xB4` | Capabilities, single-tile config, telemetry, `BASE_REG[0..7]`, watchdog, W1C IRQ, topology |
+| `cmdq` | `<name>_cmdq_*` | `0xB8 .. 0xD8` | `CommandRing v2` ring base/order, `wptr` doorbell, `rptr`, fence sequence, error index |
+
+The engine bank is declared once in `core/csr_defs.py:62` (`attach_engine_csrs`) and used by both the
+synchronous `TileEngine` and the asynchronous `_EngineCDCBridge`, so names, resets and offsets are
+identical in both cases (`core/csr_defs.py:204` attaches the queue ports).
+
+### 5.2 Engine bank (`0x00 .. 0xB4`)
+
+| Offset | Register | R/W | Content |
+|---:|---|---|---|
+| `0x00` | `caps0` | ro | `[31:24]` abi, `[23:16]` `simd_k`, `[15:8]` `lanes_n`, `[7:0]` DMA bytes |
+| `0x04` | `caps1` | ro | `[31:24]` `tile_m`, `[23:16]` `tile_n`, `[15:8]` `tile_k`, `[7:0]` `num_engines` |
+| `0x08` | `dtype_mask` | ro | bit `d` = `DType d` supported |
+| `0x0C` | `ctrl` | rw | `[0]` `start` (pulse), `[1]` `soft_reset` (pulse) |
+| `0x10` | `status` | ro | `[0]` `busy`, `[1]` `done`, `[2]` `dma_err`, `[3]` `cfg_err`, `[4]` `dma_timeout` |
+| `0x14` | `flags` | rw | tile flags, see below |
+| `0x18` | `in_base` | rw | Primary input byte base (or `AddrSpaceID`-relative offset) |
+| `0x1C` | `weight_base` | rw | Packed weight tile base |
+| `0x20` | `epi_base` | rw | Channel epilogue table (`12 * TN` bytes) base |
+| `0x24` | `out_base` | rw | Output base |
+| `0x28` | `in_row_stride` | rw | Input row byte stride |
+| `0x2C` | `out_row_stride` | rw | Output row byte stride |
+| `0x30` | `k_len` | rw | Reduction depth `K`, or `row_bytes` / `pixel_bytes` for pointwise/DMA ops |
+| `0x34` | `quant_cfg` | rw | requant/clamp/residency flags, see below |
+| `0x38` | `perf_cycles` | ro | NPU cycles of the last execution (whole ring batch if the ring ran, else the last single tile) |
+| `0x3C` | `perf_stall_cycles` | ro | DMA stall cycles for the last execution |
+| `0x40` | `feature_mask` | ro | Synthesized `HWFeature` mask |
+| `0x44` | `in2_base` | rw | Secondary input base (`ADD`/`MUL`, `BMM`, spatial `c_blocks`) |
+| `0x48` | `in2_stride` | rw | Secondary input row stride, or 256B `lut_base` for GEMM/`SPATIAL2D`/`LUT_ACT` |
+| `0x4C` | `spatial_cfg` | rw | `[31:16]` `in_h`, `[15:0]` `in_w` or streaming `num_rows` |
+| `0x50` | `window_cfg` | rw | `[31:28]` kh, `[27:24]` kw, `[23:20]` sh, `[19:16]` sw, `[15:12]` dh, `[11:8]` dw, `[7:0]` aux mode |
+| `0x54` | `pad_zp_cfg` | rw | `[31:24]` pad_t, `[23:16]` pad_l, `[15:8]` in2_zp, `[7:0]` in_zp |
+| `0x58` | `tile_coord` | rw | `[31:16]` `out_w`, `[15:0]` `oh_start` |
+| `0x5C` | `addr_space_cfg` | rw | single-tile `w15` word: `[2:0]` in, `[5:3]` w, `[8:6]` epi, `[11:9]` out, `[14:12]` in2, `[17:15]` lut |
+| `0x60`+`8k` / `0x64`+`8k` | `base_reg{k}_lo` / `_hi` | rw | 64-bit physical base for `AddrSpaceID k`, `k = 0..7` |
+| `0xA0` | `dma_timeout_cycles` | rw | Watchdog threshold in NPU cycles (`0` = disabled; reset `0x00100000`) |
+| `0xA4` | `irq_status` | rw (W1C) | `[0]` `fence_done`, `[1]` `err_halt` |
+| `0xA8` | `irq_enable` | rw | `[0]` enable `fence_done`, `[1]` enable `err_halt` |
+| `0xAC` | `topology_info` | ro | `[0]` device-local, `[7:1]` `phys_addr_bits`, `[15:8]` `cmdq_fifo_depth`, `[20:16]` `max_ring_order`, `[31:21]` `onchip_kb` |
+| `0xB0`/`0xB4` | `vram_bytes_lo` / `_hi` | ro | 64-bit physical memory capacity |
+
+`flags` (`0x14`) bitfields:
+
+| Bits | Field | Meaning |
+|---:|---|---|
+| `0` | `accum_init` | Overwrite accumulator on the first K step (reset `1`) |
+| `1` | `accum_out` | Run epilogue and write the output tile (reset `1`) |
+| `2` | `per_channel` | Index epilogue record `n` instead of broadcasting record `0` (reset `1`) |
+| `7:3` | `op_mode` | `HWOpMode`: 0 GEMM, 1 DW_CONV, 2 MAXPOOL, 3 AVGPOOL, 4 ADD, 5 MUL, 6 LUT_ACT, 7 DMA_2D_OP, 8 TRANSPOSE_2D, 9 BMM_DYN, 10 LAYERNORM, 11 RMSNORM, 12 ROW_SOFTMAX |
+| `11:8` | `in_dtype` | Input 1 `DType` code |
+| `15:12` | `w_dtype` | Weight / input 2 `DType` code |
+| `23:16` | `m_valid` | Active rows `[1..tile_m]`; `0` = full tile |
+| `27:24` | `out_dtype` | Output `DType` code |
+| `28` | `fused_lut` | Pass epilogue bytes through the 256B LUT |
+| `29` | `asym_w_zp` | Apply `- w_zp * row_sum_x` compensation |
+| `30` | `modifier_flag` | `BROADCAST_IN2`, `TRANSPOSE_B`, or `GROUP_QUANT` |
+| `31` | `spatial_im2col` | On-the-fly spatial sliding window |
+
+`quant_cfg` (`0x34`) bitfields: `[7:0]` `out_zp`, `[15:8]` `clamp_min` (reset `0x80`), `[23:16]`
+`clamp_max` (reset `0x7F`), `[24]` `reuse_epi`, `[25]` `sp_cache_reset`, `[26]` `tile_blocked_in`,
+`[27]` `reuse_lut`, `[28..31]` 5th bits of `sw`/`sh`/`kw`/`kh`.
+
+### 5.3 Command queue bank (`0xB8 .. 0xD8`)
+
+| Offset | Register | R/W | Content |
+|---:|---|---|---|
+| `0xB8` | `ctrl` | rw | `[0]` `abort` (pulse): drain in-flight DMA, reset `wptr`/`rptr`/`completed_seq`/errors |
+| `0xBC` | `status` | ro | `[0]` `busy`, `[1]` `idle`, `[2]` `err`, `[3]` `dma_err`, `[4]` `cfg_err`, `[5]` `dma_timeout`, `[15:8]` `fifo_depth`, `[31:16]` `onchip_kb` |
+| `0xC0`/`0xC4` | `ring_base_lo` / `_hi` | rw | 64B-aligned physical base of the descriptor ring |
+| `0xC8` | `ring_order` | rw | `log2(descriptors)`, valid `[5..16]`, reset `10` (`1024` × 64B = 64 KiB) |
+| `0xCC` | `wptr` | rw | Monotonic producer pointer; **writing it is the doorbell** |
+| `0xD0` | `rptr` | ro | Monotonic consumer/retire pointer |
+| `0xD4` | `completed_seq` | ro | Count of completed `IRQ_FENCE` descriptors |
+| `0xD8` | `err_idx` | ro | Faulting `rptr`; slot = `err_idx & ((1 << ring_order) - 1)` |
+
+`wptr` is a device-readback register: reads return the last value written by the CPU (or `0` after an
+abort/soft reset), while `rptr`/`completed_seq` are hardware status. A ring is "caught up" when
+`wptr == rptr` and `status.idle == 1`; more than `2^ring_order` outstanding descriptors raises
+`cfg_err` and halts.
+
+### 5.4 Single-tile flow (`ctrl.start`)
+
+Used by `litenpu_hal_run_tile()` (`software/src/litenpu_hal_litex.c:780`) for one descriptor at a time
+and by debug tooling. Program every config register first, then pulse `start`; the engine latches the
+whole configuration atomically at tile start.
+
+```python
+# One tile, one engine. `eng` is a little accessor over the <name>_engine_* bank.
+eng.write_flags(        op_mode=HWOpMode.GEMM, in_dtype=DType.INT8, w_dtype=DType.INT8,
+                        out_dtype=DType.INT8, m_valid=m_valid)
+eng.write_quant(        out_zp=out_zp, clamp_min=clamp_min, clamp_max=clamp_max)
+eng.write_addr(         in_base=in_off, weight_base=w_off, epi_base=epi_off,
+                        out_base=out_off, in_row_stride=in_stride, out_row_stride=out_stride)
+eng.write(word_off=0x30, k_len=k_len)
+eng.write(word_off=0x5C, addr_space_cfg)      # AddrSpaceID nibbles; 0 = raw BASE_REG[0]
+eng.write(word_off=0x0C, 1 << 0)              # ctrl.start
+
+while True:
+    st = eng.read(word_off=0x10)               # status
+    if st & (1 << 3): raise ConfigError(st)    # cfg_err
+    if st & (1 << 4): raise TimeoutError(st)   # dma_timeout
+    if st & (1 << 2): raise DmaError(st)       # dma_err
+    if st & (1 << 1): break                    # done (writes already drained)
+cyc, stall = eng.read(0x38), eng.read(0x3C)
+```
+
+Notes:
+- `ctrl.start` is a pulse; a second `start` while `busy` is ignored, so poll `done` before reprogramming.
+- `done` is asserted only after the write path has drained, so a following CPU read needs only cache
+  maintenance (`sync_for_cpu`), not a separate fence.
+- `perf_cycles`/`perf_stall_cycles` are per-execution and reset at `start`/`soft_reset`.
+
+### 5.5 `CommandRing v2` flow
+
+Hardware prefetches 64B descriptors (`HWTileDesc`, `common.py:1879`: `16 × uint32`) from a circular ring
+and dispatches them back-to-back with a two-cycle inter-tile gap — including while earlier tiles are
+still executing. Descriptor word 15 carries `addr_space_cfg`, including the 4-bit opcode
+(`DescOpcode`, `common.py:405`):
+
+| Opcode | Name | Behaviour |
+|---:|---|---|
+| `0x0` | `TILE` | Execute a standard operator descriptor |
+| `0x1` | `OP_SET_BASE` | `BASE_REG[w15[27:25]] = {w2, w1}` in one cycle + cache invalidate; `cfg_err` for space `7` |
+| `0x2` | `OP_NOP_FENCE` | No-op barrier: advance `rptr`, honour `IRQ_FENCE` |
+| `0x3..0xF` | — | Halt with `cfg_err` |
+
+`w15[24]` (`IRQ_FENCE`) makes completion of that descriptor increment `completed_seq` and set
+`irq_status.fence_done`, but only after `wr_done` (writes drained, across `cd_npu → cd_sys` when
+asynchronous).
+
+```python
+# Pseudocode over the cmdq bank; `tile_desc(...)` stands for a fully populated HWTileDesc.
+ring = alloc_aligned(64 * (1 << ring_order), align=64)   # 64B-aligned, DMA-visible
+descs = [
+    HWTileDesc.make_set_base(AddrSpaceID.WEIGHTS, weights_pa),
+    HWTileDesc.make_set_base(AddrSpaceID.INPUT,   input_pa),
+    tile_desc(..., irq_fence=0),
+    tile_desc(..., irq_fence=0),
+    HWTileDesc.make_nop_fence(irq_fence=1),              # fence at the end of the batch
+]
+write_ring(ring, descs)
+sync_for_device(ring, len(descs) * 64)                   # flush D$ (+ L2) before the doorbell
+
+cmdq.write(0xC0, ring_pa & 0xFFFFFFFF)                    # ring_base_lo
+cmdq.write(0xC4, ring_pa >> 32)                           # ring_base_hi
+cmdq.write(0xC8, ring_order)                              # 5..16
+cmdq.write(0xCC, len(descs))                              # wptr doorbell (monotonic)
+
+while cmdq.read(0xD4) < target_fence_seq:                 # completed_seq
+    if cmdq.read(0xBC) & (1 << 2):
+        raise RingHalt(cmdq.read(0xD8))                   # err + err_idx
+```
+
+Operational rules:
+- Advance `wptr` monotonically; never rewrite it backwards. `rptr` is hardware-owned.
+- Keep `wptr - rptr ≤ 2^ring_order`, otherwise the ring halts with `cfg_err`.
+- Prefer one fence descriptor per batch over per-tile fences: each fence waits for write drain and
+  therefore serialises.
+- `cmdq.ctrl.abort` is the recovery path: it drains in-flight DMA reads, zeroes the pointers and clears
+  latched errors; `engine.ctrl.soft_reset` does the same plus engine counters/caches.
+
+### 5.6 Interrupts (W1C)
+
+`core.irq = (irq_status & irq_enable) != 0` — a level, so it works with `LitePCIeMSI`, the VexRiscv CSR
+IRQ controller and Linux `generic-uio`. `irq_status` is write-1-to-clear, and hardware set wins over a
+simultaneous software clear, so no event is lost (`build_w1c_irq_logic`, `core/csr_defs.py:276`).
+
+- Clear by writing the observed bit back: `write(0xA4, 1 << 0)` for fence, `1 << 1` for error halt.
+- On error, read `status`/`cmdq.status`, then `err_idx`, then clear.
+- The registers exist in every build; `with_irq=True` only connects the signal to `soc.irq`. PCIe targets
+  additionally insert `MSIPulseRearmAdapter` (`soc/pcie_bridge.py`) to convert the level into an MSI
+  pulse and re-arm it.
+
+### 5.7 `BASE_REG` and address spaces
+
+The eight 64-bit `BASE_REG[0..7]` registers map logical `AddrSpaceID`s (`common.py:393`) to physical
+bases, so descriptors carry 32-bit offsets instead of 48-bit addresses:
+
+| ID | Space | Typical use |
+|---:|---|---|
+| `0` | `RAW` | Raw physical offsets; resets to `0` (backwards-compatible) |
+| `1` | `WEIGHTS` | Resident weights and parameter tables |
+| `2` | `ARENA` | Dynamic activation scratch arena |
+| `3` | `INPUT` | Primary input buffer |
+| `4` | `OUTPUT` | Primary output buffer |
+| `5` | `AUX_KV` | Persistent auxiliary / KV state |
+| `6` | `LUT` | Lookup tables / auxiliary parameters |
+| `7` | `ONCHIP` | On-chip Block RAM scratchpad (bypasses DRAM) |
+
+Spaces are selected per operand in `addr_space_cfg` (CSR `0x5C` for single-tile, `w15` for ring
+descriptors). `OP_SET_BASE` descriptors can update spaces `0..6` inline; space `7` is rejected with
+`cfg_err` because the on-chip arena has no physical base.
+
+### 5.8 On-chip arena
+
+`--onchip-arena-kb N` (or `onchip_arena_kb=`) instantiates a synchronous Block-RAM
+`OnChipArenaScratchpad` next to `TensorDMA`:
+
+- `N = 0` synthesizes no BRAM; any descriptor targeting space `7` then fails with `dma_err`.
+- Size is reported in `cmdq.status[31:16]` (`onchip_kb`) and `topology_info[31:21]`.
+- The compiler packs the highest-traffic pure-HW tensors into the arena while capacity allows
+  (`compiler/lowering_passes.py` static arena planner), marking them `AddrSpaceID.ONCHIP`; everything
+  else stays in DRAM.
+- A package that requires more on-chip capacity than synthesized is rejected at load with
+  `LITENPU_ERR_HW_CAPS_MISMATCH` (`required_onchip_kb`).
+- On the software side the arena is a distinct pointer tag (`LITENPU_ONCHIP_VIRT_BASE` in
+  `software/include/litenpu_hal.h`), translated to `(space_id = 7, 32-bit offset)` in `w15`. No DMA
+  address word ever carries an "on-chip" address bit.
+
+---
+
+## 6. Build artifacts contract
+
+`add_litenpu()` writes SoC constants, LiteX writes them into `<soc-dir>/csr.csv`, and
+`deploy/build_hw.py` copies them into `hw_manifest.json`. Downstream code reads those files only.
+
+### 6.1 `csr.csv` constants
+
+| Constant (lowercase in `csr.csv`) | Source | Meaning |
+|---|---|---|
+| `<name>_dma_axi` / `_dma_native` / `_dma_wishbone` | `integration.py:1276` | Selected backend marker (value `None`) |
+| `<name>_hw_abi_version` | `cfg.abi_version` | HW ABI (`3`) |
+| `<name>_tile_m` / `_tile_n` / `_tile_k` | `cfg` | Tile geometry |
+| `<name>_simd_k` / `_lanes_n` | `cfg` | Array shape |
+| `<name>_dma_bus_width` | `cfg` | DMA width in bits |
+| `<name>_num_engines` | `cfg` | Engines per config |
+| `<name>_dtype_mask` / `_feature_mask` | `cfg` | Capability masks |
+| `<name>_features_expr` | `cfg.features_expr` | Canonical expression (`"VIT"`, `"POINTWISE+SPATIAL2D+LOWBIT"`) |
+| `<name>_cmdq_depth` / `_max_ring_order` | engine / config | Prefetch depth, max ring order |
+| `<name>_sp_linebuf_bytes` / `_pw_chunk_bytes` | `cfg` | Sub-engine buffer budgets |
+| `<name>_norm_max_row_bytes` / `_resize_max_pixel_bytes` | `cfg` | Norm / resize buffers |
+| `<name>_onchip_arena_bytes` / `_onchip_arena_kb` | `cfg` | On-chip arena size |
+| `<name>_phys_addr_bits` | `cfg.phys_addr_width` | DMA address width |
+| `<name>_mem_is_device_local` | `cfg` | `0`/`1` |
+| `<name>_vram_bytes_lo` / `_hi` | `cfg` | Physical memory capacity |
+| `<name>_dma_phys_offset_lo` / `_hi` | `cfg` | CPU→DMA offset |
+| `<name>_clock_domain` / `_npu_clk_freq` | `add_litenpu()` | Engine domain and reported frequency |
+| `litenpu_num_cores` | target | Number of instantiated cores (target-owned) |
+| `litenpu_jtag_cable` | `add_litenpu_jtag_cable()` | `openFPGALoader` cable name |
+
+### 6.2 `hw_manifest.json`
+
+Written by `deploy/build_hw.py:144`. Top level: `version`, `output_dir`, `soc_dir`, `platform_name`,
+`device`, `sys_clk_freq`, `npu_clk_freq`, `clock_domain`, `dma_mode`, `main_ram_base`, `main_ram_size`,
+`jtag_cable`, `scheduler_fw_bytes`, `sched_debug`, `sched_debug_macro`, plus:
+
+- `hw_config`: the full `HardwareConfig` (`abi_version`, `tile_m/n/k`, `simd_k`, `lanes_n`,
+  `dma_bus_width`, `num_engines`, `features`, `feature_mask`, `dtype_mask`, `sp_linebuf_bytes`,
+  `pw_chunk_bytes`, `onchip_arena_bytes`, `onchip_arena_kb`, `phys_addr_width`,
+  `mem_is_device_local`, `vram_bytes`, `dma_phys_offset`, `cmdq_fifo_depth`, `max_ring_order`,
+  `w4_dsp_lanes`, `small_ram_style`, `norm_max_row_bytes`, `resize_max_pixel_bytes`).
+- `files`: `csr_csv`, `bitstream`, `spi_bitstream`, `bios_bin`, `scheduler_fw_bin`, `scheduler_fw_elf`.
+
+### 6.3 Consumers
+
+| Consumer | Reads | Entry point |
+|---|---|---|
+| Compiler | `csr.csv` / `hw_manifest.json` | `compiler/cli.py --hw-dir <dir>` → `load_hw_config_from_dir()` |
+| Scheduler firmware | generated `soc.h` (`LITENPU_*` macros) | `software/` build helper |
+| Board hardware builder | target `--output-dir`, then `csr.csv` + `build_info.json` | `deploy/build_hw.py --target`/`--soc-dir` |
+| Bundle generator | `hw_manifest.json` + package | `deploy/bundle.py` |
+| Bench / transport | `hw_manifest.json`, `csr.csv` constants (`jtag_cable`, `xadc_hwmon_*`) | `bench/run_hw_test.py`, `deploy/transport.py` |
+| Kernel driver | BAR0 map + `csr.csv` offsets | `driver/kernel/bus/npu_pci.c` |
+
+> **Hard rule:** `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `driver/`, `demo/`, `deploy/`,
+> `bench/` and `test/` never import a `targets/` module. Targets may import each other and
+> `litenpu.soc`. `test/test_soc_u7.py` statically enforces this for `import`,
+> `from … import`, `importlib.import_module` and `spec_from_file_location`.
+
+```sh
+source env.sh          # Python env, toolchain paths, optional .env.local
+# Vivado is either on PATH already or exported via LITEX_ENV_VIVADO:
+#   . "${LITEX_ENV_VIVADO}/settings64.sh"
+
+# 1) Bitstream + BIOS + scheduler firmware + hw_manifest.json
+python3 deploy/build_hw.py --target "${TARGET:-targets/xc7k70t_litenpu_baremetal.py}" \
+  --features CNN --output-dir build/hw_bundle
+
+# 2) Compile a model for exactly that bitstream
+python3 compiler/cli.py --model build/model_int8_qdq.onnx \
+  --hw-dir build/hw_bundle --output build/model.pkg.bin
+
+# 3) Package bitstream + firmware + model into a loadable bundle
+python3 deploy/bundle.py --hw-dir build/hw_bundle \
+  --model build/model.pkg.bin --output-dir build/deploy_bundle
+```
+
+---
+
+## 7. Bus paths, multi-core and asynchronous `cd_npu`
+
+### 7.1 Choosing a DMA path
+
+| Path | When | Wiring the target still owns |
+|---|---|---|
+| **LiteDRAM NativePort** (`native`) | Any SoC with `soc.sdram`; the recommended production path (128-bit @ 100 MHz ≈ 1.35 GiB/s measured on the reference XC7K70T build) | Nothing for DMA — ports are requested internally. Cache policy: NativePort bypasses the CPU D-Cache and the Wishbone L2; flush at graph boundaries |
+| **AXI4** (`axi`) | Zynq PS DDR, PL DDR via MIG, or any AXI interconnect | `core.m_axi` → pads/interconnect, address width, cache/`AxPROT` policy, coherency (`mem_is_device_local`), `vram_bytes` |
+| **Wishbone** (`wishbone`) | Small demos, no DRAM controller | Nothing for DMA (two masters added); expect tens of MiB/s and a clamped `simd_k` |
+| **PCIe** | Host-controlled card: `native` DMA inside the device plus `VRAMDMABridge` for host↔device copies | `LitePCIe` endpoint, MSI mapping (`MSIPulseRearmAdapter`), BAR0 CSR map (`litenpu_pcie_csr_map()`), host-side cache/IOMMU policy |
+
+Never route tensor traffic only through the 32-bit CSR/Wishbone fabric: the CSR slave is a control path
+(single-beat writes), not a bulk data path.
+
+### 7.2 Multi-core
+
+`add_litenpu()` has no core-count argument; a target instantiates N cores and publishes the count:
+
+```python
+self.litenpu_cores = []
+for idx in range(num_cores):                       # 1..8 in the reference targets
+    core_name = "litenpu" if idx == 0 else f"litenpu{idx}"
+    core = add_litenpu(self, name=core_name, mode=litenpu_mode, features=features, ...)
+    self.litenpu_cores.append(core)
+self.litenpu = self.litenpu_cores[0]
+self.add_constant("LITENPU_NUM_CORES", num_cores)
+```
+
+- Each core is fully independent: its own CSR banks, ring, DMA ports and interrupt.
+- Register the CSR banks so offsets stay predictable. PCIe targets use
+  `litenpu_pcie_csr_map(board_gpio=...)` (`soc/board.py:114`), which pins core 0 at slot 4
+  (`0x2000`) and cores 1..7 from slot 16 (`0x8000`) with a `0x800` stride.
+- AXI targets export one `m_axi_dmaN` port and one IRQ per core.
+- Area and memory bandwidth scale with core count; a shared DRAM path becomes the limit quickly.
+
+### 7.3 Asynchronous engine clock (`cd_npu`)
+
+Pass `clock_domain="npu"` (or any name) plus `npu_clk_freq=...` and let `add_litenpu()` build the
+bridge:
+
+- The engine + DMA are renamed into that domain; `LiteNPUCore.engine` becomes `_EngineCDCBridge`
+  (`integration.py:151`) with a byte-identical CSR map at `0x00..0xD8`.
+- `wptr`, ring base/order, `BASE_REG`, timeout and tile config are forwarded tear-free in one
+  handshake (hold registers + toggle synchroniser) and may be updated **while** descriptors execute.
+- `rptr`, `completed_seq`, `err_idx`, queue status and telemetry come back the same way, with
+  `fence_done`/`err_halt` pulsed on the exact `cd_sys` edge that updates the status counters.
+- `soft_reset`/`abort` wait for in-flight NativePort reads (and write-FIFO drain) before releasing
+  `busy`, so you cannot observe a half-drained ring.
+- The target must generate the clock and a CDC-safe reset, and add false-path constraints between
+  `cd_sys` and `cd_npu` (see the `_CRG` in the reference targets). Wishbone mode is rejected for
+  asynchronous operation; AXI and NativePort are accepted.
+
+---
+
+## 8. Reference resource / throughput
+
+**Reference example results only** — one full-SoC XC7K70T build at 100 MHz with a 16×16×16 tile,
+`SIMD_K=8`, `LANES_N=8`, external DDR. Counts include CPU, DDR controller/PHY and other SoC logic, and
+are percentages of that device's 41,000 LUTs / 240 DSP48E1s. They show the cost of adding feature
+coverage to one complete system; they are not reusable per-block costs and will differ on another
+board, tile geometry, FPGA family or tool version.
+
+| Preset (`--features`) | Mask | Slice LUTs | DSP48E1 | FFs | BRAM36 / 18 | Peak array rate @100 MHz |
+|---|---:|---:|---:|---:|---:|---:|
+| `CORE_BASE` | `0x00` | 13,325 (32.5%) | 116 (48.3%) | 7,143 | 11 / 8 | 12.8 GOPS INT8 |
+| `CNN` (default) | `0x03` | 22,901 (55.9%) | 157 (65.4%) | 10,650 | 11 / 8 | 12.8 GOPS INT8 |
+| `SEQ_TF` | `0x05` | 25,577 (62.4%) | 171 (71.3%) | 11,140 | 15 / 9 | 12.8 GOPS INT8 |
+| `VIT` | `0x07` | 29,250 (71.3%) | 189 (78.8%) | 12,801 | 15 / 9 | 12.8 GOPS INT8 |
+| `CNN+LOWBIT` | `0x0B` | 29,498 (72.0%) | 195 (81.3%) | 13,002 | 11 / 8 | up to 25.6 GOPS W4A8 |
+| `FULL` | `0x0F` | 35,054 (85.5%) | 227 (94.6%) | 14,598 | 15 / 9 | up to 25.6 GOPS W4A8 |
+
+Throughput convention: one MAC = two integer operations. The reference array (`SIMD_K=8`,
+`LANES_N=8`) does 64 MAC/cycle → **12.8 GOPS INT8 at 100 MHz**; the `LOWBIT` W4A8 path does
+128 MAC/cycle → **25.6 GOPS** theoretical. These are compute-array peaks excluding dispatch, DMA
+stalls, padding and CPU fallback. One separately timed `FULL` build on the reference board closed at
+133.33 MHz with 206 DSP48E1 (≈34.13 GOPS W4A8 peak) — again a reference result, not a prediction.
+
+---
+
+## 9. Pitfalls and constraints
+
+1. **32-bit CSR is mandatory.** `add_litenpu()` raises if `soc.csr.data_width != 32`, because the
+   `cmdq.wptr` doorbell and every config word must be written atomically; 8-bit subword writes could
+   tear a pointer.
+2. **Use dedicated DRAM ports for tensor DMA.** NativePort read + write ports are requested for you;
+   do not additionally route tensors over the 32-bit CSR/Wishbone fabric (~tens of MiB/s).
+3. **Cache maintenance happens at graph boundaries only.** The HAL exposes
+   `litenpu_hal_sync_for_device()` (flush D$, then L2 when `CONFIG_L2_SIZE` is set) and
+   `litenpu_hal_sync_for_cpu()`. Never flush inside a tile loop, and never assume the DMA is coherent
+   with CPU caches. Reference targets build DLL/DDR SoCs with `l2_size=0` precisely to avoid flush cost.
+4. **`m_axi` wiring is the target's job.** `add_litenpu(mode="axi")` creates or accepts the interface
+   and stops there: pads/interconnect, `AxPROT`/cache policy, IOMMU or cache-coherent HP ports, and the
+   `vram_bytes`/`mem_is_device_local` mapping are target decisions.
+5. **`simd_k` is silently clamped** to `dma_bus_width // 8`. A 32-bit Wishbone bus gives `simd_k=4`, and
+   weight packing depends on `simd_k`, so always compile against this target's `csr.csv`.
+6. **Never edit generated files.** Change Python targets and re-elaborate; `csr.csv`, `soc.json`,
+   `*.v`, `*.xdc`, `csr.h` are outputs.
+7. **`--features` must match at compile time.** Compiling with `--features FULL` and programming a
+   `CNN` bitstream produces a package rejected at load (`LITENPU_ERR_HW_CAPS_MISMATCH`), not a partial
+   run.
+8. **Keep tile dimensions small.** `CAPS1` carries 8-bit tile fields, and CPU fallback/software-HAL
+   buffers are sized by `LITENPU_MAX_TILE_DIM` (64). Treat 64 as the practical ceiling.
+9. **Respect ring discipline.** Monotonic `wptr`, `wptr - rptr ≤ 2^ring_order`, fences only at batch
+   ends. Overflow or a bad `ring_order` halts with `cfg_err` and requires `abort`.
+10. **Alignment.** Tensors, weights, epilogue tables and ring descriptors are 64B-aligned
+    (`LITENPU_ALIGN_BYTES`); packages and arenas must be 64B-aligned or `litenpu_pkg_load` returns
+    `LITENPU_ERR_ALIGNMENT`.
+11. **On-chip arena is not an address bit.** Select space `7` via `addr_space_cfg`/`w15`; the C runtime
+    tags such pointers with `LITENPU_ONCHIP_VIRT_BASE`. Space `7` is rejected in `OP_SET_BASE`.
+12. **Interrupts are level + W1C.** Clear the bit you serviced; do not disable `irq_enable` as a
+    substitute for clearing, or the next event is lost.
+13. **Board contract helpers are not optional.** Call `add_litenpu_jtag_cable()` and, when a System
+    Monitor exists, `add_litenpu_sysmon_constants()`; PCIe targets must also use
+    `litenpu_pcie_csr_map()`. `test/test_targets_contract.py` elaborates every target and checks the
+    resulting artifacts.
