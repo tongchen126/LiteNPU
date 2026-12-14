@@ -63,11 +63,83 @@ You'll also want:
 - **Optional C++ ONNX Runtime SDK:** `libonnxruntime-dev` via `pkg-config libonnxruntime` (or `ORT_INCLUDE_DIR` + `ORT_LIB_DIR`) for `ort_runner`. *(Building `liblitenpu_ort.so` and the C99 `ort_plugin_runner_c` needs no external ORT headers.)*
 - **Optional ExecuTorch `.pte` stack:** Keep PyTorch + ExecuTorch isolated in `${LITENPU_BUILD_DIR:-build}/et_venv` and `${LITENPU_BUILD_DIR:-build}/executorch_src`.
 
+## `build.sh` Reference
+
+`./demo/pcie_linux/build.sh` is the main entry point: it builds the PCIe bitstream (or reuses an existing SoC build), builds the host driver/apps/kernel module, and stages the model/POST bundles. Outputs default to `${LITENPU_BUILD_DIR:-build}/demo_pcie_linux` (or pass `OUTPUT_DIR=...`).
+
+| Option | Default | Description |
+|---|---|---|
+| `--target <PATH>` | *(required unless `--reuse-soc-dir`)* | Compatible LiteX PCIe SoC target script |
+| `--reuse-soc-dir <DIR>` | — | Copy `csr.csv`, `soc.json`, `fpga.bit` from existing SoC build dir and skip gateware build |
+| `--output-dir <DIR>` | `${LITENPU_BUILD_DIR:-build}/demo_pcie_linux` | Output staging directory (or `OUTPUT_DIR=...`) |
+| `--no-compile-gateware` / `--no-compile` | off | Elaborate RTL and metadata without FPGA synthesis or place-and-route |
+| `--skip-host-build` | off | Skip building userspace driver, apps, `litenpu_npu.ko`, and packages |
+| `--skip-kmod` | off | Skip building `litenpu_npu.ko` |
+| `--skip-packages` | off | Skip generating `post/` and `models/` packages |
+| `--with-legacy-post` | off | Also build legacy static `demo_post` binary |
+| `--onnx <PATH>` | *(auto QDQ model)* | Quantized `.onnx` or precompiled `.pkg.bin` staged in `models/model.pkg.bin` |
+| `--samples <N>` | `4` | Number of golden samples generated in `samples.bin` |
+| `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
+| `--num-cores <N>` | `1` | Parallel `TileEngine` instances (`1..8`) forwarded to `<TARGET_PY>` |
+| `--tile-m` / `--tile-n` / `--tile-k` | target-defined | Output-stationary tile dimensions (target-specific defaults) |
+| `--simd-k` / `--lanes-n` | `8` | Inner SIMD width and parallel PE lanes |
+| `--onchip-arena-kb <KB>` | `64` | On-chip BRAM activation scratchpad in KiB (`0` disables) |
+| `--norm-max-row-bytes <BYTES>` | `4096` | `NormReduceEngine` max row buffer width in bytes |
+| `--npu-clk-freq <HZ>` | Target default | Accelerator clock frequency |
+| `--sys-clk-freq <HZ>` | Target default | System clock frequency |
+
+Unknown flags (for example `--csr-csv` / `--csr-json` or other target-specific options) are forwarded to `<TARGET_PY>`. Host build variables: `CROSS_CC` / `CC`, `CROSS_AR` / `AR`, `KDIR` (default `/lib/modules/$(uname -r)/build`), `ARCH`, `CROSS_COMPILE`, `OUTPUT_DIR`, and `PYTHON_BIN`. When the selected compiler does not target the build host, `litenpu_npu.ko` is built only if `KDIR` plus `ARCH` or `CROSS_COMPILE` are set; otherwise it is skipped.
+
+Staged artifacts in `build/demo_pcie_linux/`:
+- `liblitenpu.so`, `liblitenpu.a`, `litenpu_diag`, `demo_pcie_linux`, `post_linux`
+- `litenpu_npu.ko` (when `KDIR` is present and `--skip-kmod` is unset)
+- `models/` (`model.pkg.bin`, `samples.bin`, `model_info.json`)
+- `post/` (`manifest.txt`, capability-filtered `.pkg.bin` + `.samples.bin` suites)
+- `csr.csv`, `soc.json`, `fpga.bit`
+
+## Quickstart
+
+### 1. Build the Bitstream + Host Bundle
+
+Set `TARGET` to your PCIe target script (see [`targets/README.md`](../../targets/README.md)):
+
+```sh
+source env.sh
+./demo/pcie_linux/build.sh \
+    --target "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk_xcku5p_litenpu_pcie.py}" \
+    --features CNN
+```
+
+To swap in a custom `.onnx` model or iterate on host software/driver without re-running FPGA synthesis:
+
+```sh
+./demo/pcie_linux/build.sh \
+    --reuse-soc-dir build/demo_pcie_linux \
+    --onnx path/to/model_int8_qdq.onnx \
+    --samples 8
+```
+
+For a quick metadata + host software smoke test without building a bitstream:
+
+```sh
+./demo/pcie_linux/build.sh \
+    --target "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk_xcku5p_litenpu_pcie.py}" \
+    --no-compile-gateware
+```
+
+### 2. Program the FPGA & Load the Driver
+
+Follow [Stage A](#stage-a--build-the-bitstream--program-the-fpga) to load `build/demo_pcie_linux/fpga.bit` (via `deploy/pcie_reload.sh` or boot flash), then load the kernel driver from [Stage B](#stage-b--kernel-driver--userspace-build).
+
+### 3. Run Diagnostics, POST & Inference
+
+See [Stage C](#stage-c--multi-card-addressing-npu0-npu1-pcie-bdf), [Stage D](#stage-d--diagnostics-hardware-post--onnx-apps), [Stage E](#stage-e--onnx-runtime-integration-liblitenpuortso), and [Stage F](#stage-f--executorch-integration-liblitenpueta--pte) for the prebuilt apps and framework adapters.
+
 ## Stage A — Build the Bitstream & Program the FPGA
 
-### 1. Build a PCIe bitstream
+### 1. Build a bitstream manually (gateware only)
 
-Set `TARGET` to your PCIe target script (check `python3 "$TARGET" --help` for clock, link, and memory flags):
+`./demo/pcie_linux/build.sh --target "$TARGET"` is the normal all-in-one path. If you only want the bitstream/CSR metadata, run the target directly (check `python3 "$TARGET" --help` for clock, link, and memory flags):
 
 ```sh
 source env.sh
@@ -77,7 +149,7 @@ python3 "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk
     --csr-csv build/pcie_soc/csr.csv --csr-json build/pcie_soc/soc.json
 ```
 
-Or run `./demo/pcie_linux/build.sh --target "$TARGET"` to build gateware and host software in one go (add `--no-compile-gateware` to skip synthesis).
+Then pass the build directory to `./demo/pcie_linux/build.sh --reuse-soc-dir build/pcie_soc` to build the host stack.
 
 ### 2. Hot-reload volatile SRAM without rebooting (`deploy/pcie_reload.sh`)
 
@@ -108,54 +180,14 @@ If you want the host BIOS/UEFI to enumerate the card at power-on, program the bi
 
 ### 1. Build with `build.sh`
 
-If you already built the SoC in Stage A:
+Rebuild the host stack against an existing SoC build (or skip gateware synthesis):
 
 ```sh
 source env.sh
 ./demo/pcie_linux/build.sh --reuse-soc-dir build/pcie_soc
 ```
 
-Or run everything end-to-end:
-
-```sh
-source env.sh
-./demo/pcie_linux/build.sh \
-    --target "${TARGET:?Set TARGET to your PCIe target script, for example targets/rk_xcku5p_litenpu_pcie.py}" \
-    --features CNN
-```
-
-<details>
-<summary>All <code>demo/pcie_linux/build.sh</code> options and staged outputs</summary>
-
-| Option | Default | Description |
-|---|---|---|
-| `--target <PATH>` | *(required unless `--reuse-soc-dir`)* | Compatible LiteX PCIe SoC target script |
-| `--reuse-soc-dir <DIR>` | — | Copy `csr.csv`, `soc.json`, `fpga.bit` from existing SoC build dir and skip gateware build |
-| `--output-dir <DIR>` | `${LITENPU_BUILD_DIR:-build}/demo_pcie_linux` | Output staging directory (or `OUTPUT_DIR=...`) |
-| `--no-compile-gateware` / `--no-compile` | off | Elaborate RTL and metadata without FPGA synthesis or place-and-route |
-| `--skip-host-build` | off | Skip building userspace driver, apps, `litenpu_npu.ko`, and packages |
-| `--skip-kmod` | off | Skip building `litenpu_npu.ko` |
-| `--skip-packages` | off | Skip generating `post/` and `models/` packages |
-| `--with-legacy-post` | off | Also build legacy static `demo_post` binary |
-| `--onnx <PATH>` | *(auto QDQ model)* | Quantized `.onnx` or precompiled `.pkg.bin` staged in `models/model.pkg.bin` |
-| `--samples <N>` | `4` | Number of golden samples generated in `samples.bin` |
-| `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
-| `--num-cores <N>` | `1` | Parallel `TileEngine` instances (`1..8`) forwarded to `<TARGET_PY>` |
-| `--tile-m` / `--tile-n` / `--tile-k` | target-defined | Output-stationary tile dimensions (target-specific defaults) |
-| `--simd-k` / `--lanes-n` | `8` | Inner SIMD width and parallel PE lanes |
-| `--onchip-arena-kb <KB>` | `64` | On-chip BRAM activation scratchpad in KiB (`0` disables) |
-| `--norm-max-row-bytes <BYTES>` | `4096` | `NormReduceEngine` max row buffer width in bytes |
-| `--npu-clk-freq <HZ>` | Target default | Accelerator clock frequency |
-| `--sys-clk-freq <HZ>` | Target default | System clock frequency |
-
-Staged artifacts in `build/demo_pcie_linux/`:
-- `liblitenpu.so`, `liblitenpu.a`, `litenpu_diag`, `demo_pcie_linux`, `post_linux`
-- `litenpu_npu.ko` (when `KDIR` is present and `--skip-kmod` is unset)
-- `models/` (`model.pkg.bin`, `samples.bin`, `model_info.json`)
-- `post/` (`manifest.txt`, capability-filtered `.pkg.bin` + `.samples.bin` suites)
-- `csr.csv`, `soc.json`, `fpga.bit`
-
-</details>
+See [`build.sh` Reference](#buildsh-reference) for all flags and staged outputs.
 
 ### 2. Fast C/driver iteration with `Makefile`
 
