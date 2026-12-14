@@ -1,20 +1,10 @@
 # Feature Compatibility Matrix
 
-This document answers two questions:
+Use this guide to pick the smallest `--features` mask for a model family, see which architectures are verified bit-exact in simulation, and check expected throughput on the reference `16×16 @ 133 MHz` array.
 
-1. **Which hardware feature set does a given model family need?**
-2. **What was actually verified on that feature set — and how fast is it expected to run on the
-   reference 16×16 array at 133 MHz?**
+Every supported row below has a compact ONNX proxy in [`test/model_matrix/`](../test/model_matrix/README.md) compiled for that mask and checked bit-for-bit across software and RTL simulation (extending the architecture study in local `doc/20261211_edge_model_feature_matrix.md`, which isn't shipped in public checkouts).
 
-It extends the architecture-level study in the local design note
-`doc/20261211_edge_model_feature_matrix.md` (design notes under `doc/` are not shipped in a public
-checkout) with an executable catalog: every supported row below has a compact ONNX proxy in
-[`test/model_matrix/`](../test/model_matrix/README.md) that is compiled for the declared mask and
-simulated with **0-ULP byte-exact** checks.
-
-> Accuracy of a real INT8/W4 checkpoint is a separate question. A row marked verified means the
-> architecture's operator/feature profile maps to hardware and runs bit-exactly; it does not mean
-> every export or quantization recipe achieves acceptable task accuracy.
+> **Note on model accuracy:** A verified row means the architecture's ops map to hardware and run bit-exact—not that every INT8/W4 checkpoint or quantization recipe will meet your task accuracy target.
 
 ---
 
@@ -109,11 +99,7 @@ python3 test/model_matrix/run_matrix.py \
 
 ## 3. Verified model matrix
 
-Legend: **Mask** = minimum feature preset; **Verified** lists the simulation tiers that passed
-0-ULP for the proxy; **Est.** is the first-order **16×16 @ 133 MHz** estimate (FPS for CNN rows,
-inferences/s otherwise; LLM decode tok/s is in
-[`performance_estimation.md`](performance_estimation.md)). Reference row numbers point to
-`doc/20261211_edge_model_feature_matrix.md`.
+Legend: **Mask** = minimum feature preset; **Verified** lists the simulation tiers that passed bit-exact checks for the proxy; **Est.** is the first-order **16×16 @ 133 MHz** estimate (FPS for CNN rows, inferences/s otherwise; LLM decode tok/s is in [`performance_estimation.md`](performance_estimation.md)). Reference row numbers point to `doc/20261211_edge_model_feature_matrix.md`.
 
 | # | Family | Representative models | Mask | Proxy graph | Verified | Est. @16×16/133 MHz | Notes |
 |---:|---|---|---|---|---|---:|---|
@@ -220,7 +206,7 @@ Verified on 2026-12-14 with the **verification** geometry: reference `16×16×16
 [`performance_estimation.md`](performance_estimation.md)); the two must not be conflated.
 
 - **Software tiers** (`ir`, `emulator`, `c_sw`): **41/41 rows pass**, 74,808 checked output bytes
-  at 0 ULP, with minimality and capability-gating proofs enabled.
+  bit-exact (0 ULP), with minimality and capability-gating proofs enabled.
   Command: `python3 test/model_matrix/run_matrix.py --tiers ir,emulator,c_sw` (artifacts under
   `$LITENPU_BUILD_DIR/model_matrix_final_sw2`, default `build/`).
 - **RTL tier** (`xsim`): **41/41 rows pass** with compiled Vivado RTL in addition to the software

@@ -1,11 +1,6 @@
 # Throughput Estimation on the 16×16 @ 133 MHz Reference Array
 
-This note documents the first-order performance model used by
-[`test/model_matrix/fps.py`](../test/model_matrix/fps.py) and printed by
-`python3 test/model_matrix/run_matrix.py --throughput`. It exists so model owners can compare
-feature sets and model families on a common, transparent basis. Sections 1–4 are **engineering
-estimates, not benchmark results**; section 5 records separately measured reference-silicon results,
-and section 6 shows how to reproduce them.
+This is the first-order performance model behind [`test/model_matrix/fps.py`](../test/model_matrix/fps.py) and `python3 test/model_matrix/run_matrix.py --throughput`. Sections 1–4 are **analytical estimates, not benchmarks**, so you can compare feature sets and model families on common ground; Section 5 lists measured silicon numbers, and Section 6 shows how to reproduce the estimates.
 
 ---
 
@@ -26,13 +21,7 @@ The array peak is the compute ceiling. Whole-model throughput is lower because o
 small/irregular layers, depthwise under-utilization, DMA stalls, CPU dispatch, cache maintenance,
 and I/O.
 
-> **Estimation geometry ≠ verification geometry.** Every number in this note is computed for a
-> single **16×16 @ 133 MHz** array. The 0-ULP simulation evidence in
-> [`feature_compatibility_matrix.md`](feature_compatibility_matrix.md) was produced earlier on the
-> **8×8 @ 100 MHz** configuration (`SIMD_K=8`, `LANES_N=8`, same 16×16×16 tile) and was not re-run;
-> only the analytical throughput model was rescaled. Per-family efficiency factors are unchanged,
-> because they describe tile padding, depthwise/SE under-utilization and attention bubbles rather
-> than array width.
+> **Estimation geometry ≠ verification geometry.** Every number here is for a single **16×16 @ 133 MHz** array. The bit-exact simulation results in [`feature_compatibility_matrix.md`](feature_compatibility_matrix.md) were run earlier on **8×8 @ 100 MHz** (`SIMD_K=8`, `LANES_N=8`, same 16×16×16 tile) and weren't re-run; only the analytical model was rescaled. Per-family efficiency factors stay the same since they capture tile padding, depthwise/SE under-utilization, and attention bubbles rather than array width.
 
 ---
 

@@ -1,16 +1,10 @@
 # Operator Support Reference
 
-This table describes how quantized ONNX operators are mapped by the compiler. "Hardware" means
-the compiler emits a `HW_ACCELERATED` layer; "CPU" means the layer still executes on the soft core
-(VexRiscv or the host-side runtime) and must be counted as fallback.
+How quantized ONNX operators map in the compiler: **Hardware** means the compiler emits a `HW_ACCELERATED` layer; **CPU** means it runs on the soft core (or host runtime) as a fallback.
 
-Feature requirements below are **incremental**: a layer only needs the listed optional bit on top
-of `CORE_BASE`. Missing bits do not necessarily fail compilation — the default policy falls back
-to the CPU — but the matrix suite's compatibility claims require zero feature-gated fallback.
+Feature requirements below are incremental on top of `CORE_BASE`. Missing a feature bit doesn't necessarily fail compilation—the default policy falls back to CPU—but full hardware acceleration requires every listed bit.
 
-Source of truth: [`compiler/onnx_frontend/`](../compiler/onnx_frontend/) and
-[`compiler/lowering.py`](../compiler/lowering.py). This document is a map, not a second
-implementation; if it disagrees with source, source wins.
+Source of truth: [`compiler/onnx_frontend/`](../compiler/onnx_frontend/) and [`compiler/lowering.py`](../compiler/lowering.py).
 
 ---
 
@@ -19,8 +13,8 @@ implementation; if it disagrees with source, source wins.
 | ONNX op(s) | Hardware path | Required feature | Notes / constraints |
 |---|---|---|---|
 | `Conv` (regular, grouped, dilated) | `CONV2D` via on-the-fly im2col or tiled im2col | `SPATIAL2D` for k>1 / stride / padding / dilation; `CORE_BASE` for 1×1 | `groups` must divide `in_c`/`out_c`; dilation ≤ 15; `UINT8`/asymmetric-ZP/fused LUT adds `POINTWISE` |
-| `Conv` with `group == in_c == out_c` | `DEPTHWISE_CONV2D` | `SPATIAL2D` | Only for 8-bit weights; 4-bit depthwise lowers to grouped `CONV2D` + `LOWBIT` |
-| `ConvTranspose` / `QLinearConvTranspose` | Rewritten to `CONV2D` + sub-pixel interleave (`SUBFLAG_DECONV_INTERLEAVE`) when `dilation=1`, `group=1`, stride ≤ 15, sub-kernel ≤ 31 | Same as `CONV2D` (usually `SPATIAL2D`) | Non-eligible forms have **no hardware path** and fall back to CPU |
+| `Conv` with `group == in_c == out_c` | `DEPTHWISE_CONV2D` | `SPATIAL2D` | 8-bit weights only; 4-bit depthwise lowers to grouped `CONV2D` + `LOWBIT` |
+| `ConvTranspose` / `QLinearConvTranspose` | Rewritten to `CONV2D` + sub-pixel interleave (`SUBFLAG_DECONV_INTERLEAVE`) when `dilation=1`, `group=1`, stride ≤ 15, sub-kernel ≤ 31 | Same as `CONV2D` (usually `SPATIAL2D`) | Other forms have **no hardware path** and fall back to CPU |
 | `Gemm` / `MatMul` with static RHS | `GEMM` (1×1 conv/linear) | `CORE_BASE` | `transA=0`, `alpha>0`; 2D weight; `transB` supported |
 | `MatMul` with dynamic activation RHS, `QLinearMatMul` | `BATCHED_MATMUL` (BMM) | `TRANSFORMER` | Batched broadcast rules; KV-head repeat (`batch_a % batch_b == 0`) supported |
 | `MatMulNBits` (`com.microsoft`) | `GEMM` with group scales | `LOWBIT` | `bits=4`; `block_size ∈ {16,32,64,128}`; static packed B/scales/ZP |
@@ -36,8 +30,8 @@ implementation; if it disagrees with source, source wins.
 | `Slice` / `Split` | `SLICE` | `POINTWISE` | Constant starts/ends/steps; negative step rejected; same 16-byte alignment rule |
 | `Pad` | `PAD` | `POINTWISE` | Constant mode, no channel padding, row stride 16-byte aligned |
 | `Resize` / `Upsample` (nearest, integer scale) | `RESIZE_NEAREST` | `POINTWISE` | Scale 1..15 per axis; input extent ≤ 65535; row stride ≤ `resize_max_pixel_bytes` (default 1024) |
-| `Resize` (linear/bilinear) | — | none | **Always CPU**; a common cause of "everything the model needs is present but FPS is low" |
-| `DepthToSpace` / `SpaceToDepth` | — | none | **Always CPU** (sub-pixel scatter not a DMA primitive) |
+| `Resize` (linear/bilinear) | — | none | **Always CPU** — a frequent culprit when everything seems supported but FPS is low |
+| `DepthToSpace` / `SpaceToDepth` | — | none | **Always CPU** (sub-pixel scatter isn't a DMA primitive) |
 | `Gather` (embedding / row gather) | `GATHER` (`GATHER_ROWS`) | `POINTWISE` | INT32/INT64 index; axis-0 static table or leading-row dynamic gather |
 | `Expand` / `Tile` | `FLATTEN_RESHAPE` + repeated `CONCAT` | `POINTWISE` | Constant repeats; 1→N broadcast only |
 | `Transpose` | `TRANSPOSE_2D` (`MAT2D`) or `SWAP_MID` | `TRANSFORMER` for 2D matrix transpose; `POINTWISE` for NCHW↔NHWC-style mid-swap | Some transposes fold into GEMM RHS; identity is an alias |
@@ -69,22 +63,15 @@ implementation; if it disagrees with source, source wins.
 
 ---
 
-## 5. Practical rules
+## 5. Rules of thumb
 
-1. **ReLU is free.** It fuses into the requant epilogue; don't add `POINTWISE` just for ReLU.
-2. **Any non-ReLU activation needs `POINTWISE`.** GELU/SiLU/HardSwish/Mish/Tanh are LUTs.
-3. **Residual Add, SE, Concat, Slice, Pad, nearest Resize, Gather need `POINTWISE`.**
-4. **Concatenation/alignment:** keep channel counts and offsets 16-byte aligned for the selected
-   DMA width; unaligned `Concat`/`Slice`/`Resize`/pooling rows lose hardware acceleration even
-   with the right feature mask.
-5. **Any k>1 convolution/pool needs `SPATIAL2D`.** A single 1×1/linear stack does not.
-6. **Attention/norm/softmax need `TRANSFORMER`**, and practical sequence models also need
-   `POINTWISE` (GELU/Add), hence `SEQ_TF`/`VIT`.
-7. **W4 weights need `LOWBIT`** in addition to whichever compute bits the graph uses.
-8. **Bilinear resize, DepthToSpace, GroupNorm, non-decomposed ConvTranspose, Where, ArgMax,
-   per-channel PReLU and general reductions are CPU-only.** Check the per-layer HW flags after
-   compiling; if these dominate the graph, rewrite the export or plan a new primitive.
+1. **ReLU is free.** It fuses into the requant epilogue, so you don't need `POINTWISE` just for ReLU.
+2. **Non-ReLU activations need `POINTWISE`.** GELU, SiLU, HardSwish, Mish, and Tanh all run through the 256-byte LUT.
+3. **Residual Add, SE, Concat, Slice, Pad, nearest Resize, and Gather need `POINTWISE`.**
+4. **Watch 16-byte alignment.** Keep channel counts and offsets 16-byte aligned for `Concat`/`Slice`/`Resize`/pooling—unaligned rows silently fall back to CPU even when `POINTWISE` is enabled.
+5. **Any k>1 convolution or pooling needs `SPATIAL2D`.** Pure 1×1/linear models don't.
+6. **Attention/norm/softmax need `TRANSFORMER`** (plus `POINTWISE` for GELU/Add in practice, i.e., `SEQ_TF` or `VIT`).
+7. **W4 weights need `LOWBIT`** on top of the model's compute bits.
+8. **CPU-only ops:** Bilinear resize, `DepthToSpace`, `GroupNorm`, non-decomposed `ConvTranspose`, `Where`, `ArgMax`, per-channel `PRelu`, and general reductions always run on CPU. Check the compiler's per-layer HW flags after compiling.
 
-See [`feature_compatibility_matrix.md`](feature_compatibility_matrix.md) for model-level
-consequences and [`verification_guide.md`](verification_guide.md) for how to prove the mapping on
-your exact ONNX file.
+See [`feature_compatibility_matrix.md`](feature_compatibility_matrix.md) for model-level masks and [`verification_guide.md`](verification_guide.md) to verify your ONNX file.

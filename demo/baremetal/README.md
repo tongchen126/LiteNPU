@@ -1,29 +1,14 @@
-# LiteNPU Bare-Metal Platform Demo & External FPGA Wishbone Integration
+# LiteNPU Bare-Metal & External Wishbone Integration (`demo/baremetal`)
 
-`demo/baremetal` is the standalone reference integration for deploying LiteNPU
-inside **non-Linux FPGA systems** (for example, camera / ISP / industrial vision
-boards) where custom FPGA RTL peripherals share a **32-bit Wishbone bus** and
-DDR/SRAM with a VexRiscv soft-core and 1..N LiteNPU `TileEngine` cores.
+If you're building a **non-Linux FPGA system** (like a camera, ISP, or industrial vision pipeline) where custom RTL peripherals share a **32-bit Wishbone bus** and DDR/SRAM with a VexRiscv soft core and 1..N `TileEngine` cores, this is the reference setup to start from.
 
-Unlike the standalone `LXSL` UART scheduler, this demo pairs:
+Instead of the standalone `LXSL` UART scheduler, this demo puts three stages together:
 
-1. **BIOS-style Hardware POST (`Phase 1`)** — Runs `litenpu_demo_run_all()`
-   across all synthesized `LiteNPUCore` instances, printing 0-ULP verification
-   results, per-core job distribution, and measured `GOPS`.
-2. **Model Load & Golden Self-Test (`Phase 2`)** — Loads either a user-supplied
-   quantized `--onnx` / `.pkg.bin` model staged in DDR (`model_payload.bin`) or
-   the compact built-in model (`generated_default_pkg.h`), and verifies 0-ULP
-   against `GoldenTileEmulator`.
-3. **Continuous External FPGA Wishbone Service Loop (`Phase 3`)** — Enables
-   `FPGAImageBatchFeeder` (`demo/baremetal/fpga_img_batch_feeder.py`), a clean
-   synthesizable Migen Wishbone Master IP that continuously writes batches of
-   frames into shared DDR/SRAM, rings a CSR doorbell over the Wishbone bus,
-   waits for LiteNPU inference completion, reads back results over Wishbone,
-   verifies a 32-bit RTL checksum, waits 5 seconds (`period_cycles`), and loops.
+1. **Hardware POST (`Phase 1`)** — Runs `litenpu_demo_run_all()` across every synthesized `LiteNPUCore`, printing bit-exact verification results, per-core job splits, and measured `GOPS`.
+2. **Model Load & Self-Test (`Phase 2`)** — Loads either your quantized `--onnx` / `.pkg.bin` model from DDR (`model_payload.bin`) or the built-in default model (`generated_default_pkg.h`), and checks its output bit-for-bit against `GoldenTileEmulator`.
+3. **Continuous Wishbone Batch Loop (`Phase 3`)** — Enables `FPGAImageBatchFeeder` (`demo/baremetal/fpga_img_batch_feeder.py`), a synthesizable Migen Wishbone master that streams frame batches into shared DDR/SRAM, rings a CSR doorbell, waits for inference to finish, reads the outputs back, checks a 32-bit RTL checksum, waits 5 seconds (`period_cycles`), and repeats.
 
----
-
-## Architecture & Wishbone Handshake Protocol
+## Architecture & Wishbone Handshake
 
 ```text
 +----------------------------------+        32-bit Wishbone Bus (`soc.bus`)
@@ -47,95 +32,69 @@ Unlike the standalone `LXSL` UART scheduler, this demo pairs:
 +----------------------------------+
 ```
 
-### Step-by-Step Handshake
+### How each batch runs
 
-1. **Initialization (Firmware)**: Firmware allocates 64B-aligned `in_bo` and
-   `out_bo` in DDR, programs `in_buf_addr`, `out_buf_addr`,
-   `doorbell_wb_addr = CSR_NPU_BRIDGE_DOORBELL_SEQ_ADDR`, `sample_in_bytes`,
-   `sample_out_bytes`, `batch_size`, clears `done_seq = 0`, and sets
-   `svc_ctrl = 1` (`ready`).
-2. **Input Burst (`WRITE_IN`)**: `FPGAImageBatchFeeder` writes
-   `total_in_words = ((batch_size * sample_in_bytes) + 3) >> 2` deterministic
-   32-bit words over Wishbone to `in_buf_addr`.
-3. **Wishbone Doorbell (`RING_CSR`)**: `FPGAImageBatchFeeder` performs a 32-bit
-   Wishbone write of `cur_seq` to `doorbell_wb_addr` (`npu_bridge.doorbell_seq`).
-4. **Coherent Inference (NPU Subsystem)**: Firmware detects `doorbell_seq != last_seq`,
-   calls `litenpu_bo_sync(in_bo, LITENPU_SYNC_FROM_DEV)` (invalidating VexRiscv
-   D-Cache), executes all `batch_size` frames with `litenpu_runner_run()`,
-   zero-pads any trailing `< 4B` tail, computes `sw_crc`, calls
-   `litenpu_bo_sync(out_bo, LITENPU_SYNC_TO_DEV)` (flushing VexRiscv D-Cache),
-   and writes `done_seq = cur_seq`.
-5. **Output Readback & RTL Checksum (`READ_OUT`)**: `FPGAImageBatchFeeder` reads
-   all `total_out_words = ((batch_size * sample_out_bytes) + 3) >> 2` words from
-   `out_buf_addr`, computes the 1-cycle-per-word rolling hash:
+1. **Setup (Firmware)**: Allocates 64B-aligned `in_bo` and `out_bo` in DDR, programs `in_buf_addr`, `out_buf_addr`, `doorbell_wb_addr = CSR_NPU_BRIDGE_DOORBELL_SEQ_ADDR`, `sample_in_bytes`, `sample_out_bytes`, `batch_size`, clears `done_seq = 0`, and sets `svc_ctrl = 1` (`ready`).
+2. **Input Burst (`WRITE_IN`)**: `FPGAImageBatchFeeder` writes `total_in_words = ((batch_size * sample_in_bytes) + 3) >> 2` 32-bit words over Wishbone to `in_buf_addr`.
+3. **Doorbell (`RING_CSR`)**: `FPGAImageBatchFeeder` writes `cur_seq` to `doorbell_wb_addr` (`npu_bridge.doorbell_seq`).
+4. **Inference (Firmware + NPU)**: Firmware sees `doorbell_seq != last_seq`, invalidates the VexRiscv D-Cache via `litenpu_bo_sync(in_bo, LITENPU_SYNC_FROM_DEV)`, runs all `batch_size` frames with `litenpu_runner_run()`, zero-pads any trailing `< 4B` tail, computes `sw_crc`, flushes the D-Cache with `litenpu_bo_sync(out_bo, LITENPU_SYNC_TO_DEV)`, and writes `done_seq = cur_seq`.
+5. **Readback & Checksum (`READ_OUT`)**: `FPGAImageBatchFeeder` reads `total_out_words = ((batch_size * sample_out_bytes) + 3) >> 2` words from `out_buf_addr`, computes a 1-cycle-per-word rolling hash:
    ```text
    h_0 = 0x811C9DC5
    h_{i+1} = (rotl32(h_i, 5) ^ word_i) + 0x9E3779B9   (mod 2^32)
    ```
-   and latches `last_result_checksum`, `last_sample0_word0`,
-   `last_batch_lat_cycles`, and `batches_completed`. Firmware asserts
-   `rtl_crc == sw_crc` (`wb_crc_match=PASS`).
-6. **Continuous Interval Wait (`WAIT_5S`)**: `FPGAImageBatchFeeder` waits
-   `period_cycles` `sys_clk` cycles (default `500,000,000` cycles = 5.0 s at
-   100 MHz) and loops continuously to the next batch.
-
----
+   and latches `last_result_checksum`, `last_sample0_word0`, `last_batch_lat_cycles`, and `batches_completed`. Firmware checks `rtl_crc == sw_crc` (`wb_crc_match=PASS`).
+6. **Wait (`WAIT_5S`)**: `FPGAImageBatchFeeder` waits `period_cycles` `sys_clk` cycles (`500,000,000` by default = 5.0 s at 100 MHz) and loops to the next batch.
 
 ## Prerequisites
 
-Complete the repository [environment bootstrap](../../README.md#1-prepare-the-environment), then verify the following in the same activated virtual environment:
+Make sure you've completed the [Getting started](../../README.md#getting-started) setup and have the virtual environment activated:
 
-- The LiteX ecosystem (LiteX, LiteDRAM, and the platform package required by the target) and matching `pythondata-*` packages such as the VexRiscv CPU are installed.
-- `riscv64-unknown-elf-gcc` is on `PATH` for the LiteX BIOS and bare-metal firmware.
-- `litex_term` is available from the virtual environment for serial boot.
-- `openFPGALoader` is optional; install it only if you program volatile SRAM over JTAG with that tool. A bitstream still requires a vendor FPGA toolchain (see the [target guide](../../targets/README.md)).
+- LiteX ecosystem (LiteX, LiteDRAM, your board's platform package, and `pythondata-*` packages like VexRiscv).
+- `riscv64-unknown-elf-gcc` on `PATH` for the LiteX BIOS and bare-metal firmware.
+- `litex_term` in the virtual environment for serial boot.
+- `openFPGALoader` (optional, for JTAG SRAM loading) and your vendor FPGA toolchain for bitstream builds (see [`targets/README.md`](../../targets/README.md)).
 
-## `build.sh` Parameter Reference
+## `build.sh` Reference
 
-All artifacts default under `${LITENPU_BUILD_DIR:-build}/demo_baremetal`
-(controlled by `env.sh` and `--output-dir`). Relative `LITENPU_BUILD_DIR` values are resolved against the repository root, not against the current working directory. `--output-dir` and `--reuse-soc-dir` are resolved by the shell, so their relative values depend on where you run the script; the `build/...` examples below assume the repository root.
+By default, outputs go to `${LITENPU_BUILD_DIR:-build}/demo_baremetal` (run from the repo root so relative paths like `build/...` line up cleanly).
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--target <PATH>` | *(required)* | Compatible LiteX bare-metal target script, unless `--reuse-soc-dir` is given |
-| `--output-dir <DIR>` | `${LITENPU_BUILD_DIR:-build}/demo_baremetal` | Output bundle directory (`fpga.bit`, `bios.bin`, `demo_baremetal.{elf,bin}`, `boot.json`, `csr.csv`) |
-| `--reuse-soc-dir <DIR>` | — | Reuse an existing LiteX SoC build dir (skips target elaboration/synthesis) |
-| `--no-compile-gateware` | off | Elaborate RTL, build the BIOS, and build the demo firmware/`boot.json`; skip bitstream generation |
-| `--no-compile` | off | Gateware elaboration only. Sets both `WANT_GATEWARE=0` and `SKIP_SOFTWARE=1` and forwards `--no-compile-gateware --no-compile-software`; when building from `--target`, it exits after staging `csr.csv`/`soc.json` without building the BIOS/firmware or writing `boot.bin`/`boot.json` |
-| `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
-| `--num-cores <N>` | `1` | Parallel `TileEngine` core count (`1..8`) |
-| `--tile-m / --tile-n / --tile-k` | target-defined | TileEngine `M`, `N`, `K` tile dimensions; the wrapper only forwards them, and each target chooses its own defaults (not universally `16`) |
+| `--target <PATH>` | *(required)* | Bare-metal LiteX target script (unless `--reuse-soc-dir` is given) |
+| `--output-dir <DIR>` | `${LITENPU_BUILD_DIR:-build}/demo_baremetal` | Output directory (`fpga.bit`, `bios.bin`, `demo_baremetal.{elf,bin}`, `boot.json`, `csr.csv`) |
+| `--reuse-soc-dir <DIR>` | — | Reuse an existing LiteX SoC build dir and skip RTL elaboration/synthesis |
+| `--no-compile-gateware` | off | Elaborate RTL and build BIOS + firmware + `boot.json`, skipping bitstream synthesis |
+| `--no-compile` | off | Elaborate RTL/metadata only (`WANT_GATEWARE=0`, `SKIP_SOFTWARE=1`; stops after staging `csr.csv`/`soc.json` without building BIOS/firmware) |
+| `--features <EXPR>` | `CNN` | `HWFeature` preset or expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
+| `--num-cores <N>` | `1` | Number of parallel `TileEngine` cores (`1..8`) |
+| `--tile-m / --tile-n / --tile-k` | target-defined | Tile `M`, `N`, `K` dimensions (defaults depend on the target's DMA width; check `python3 "${TARGET}" --help` or `csr.csv`) |
 | `--simd-k / --lanes-n` | `8` | Inner SIMD dot-product width and parallel output lanes |
-| `--onchip-arena-kb <KB>` | `64` | On-chip BRAM activation scratchpad size in KiB |
+| `--onchip-arena-kb <KB>` | `64` | On-chip BRAM scratchpad size in KiB |
 | `--norm-max-row-bytes <B>` | `4096` | `NormReduceEngine` row buffer capacity in bytes |
-| `--npu-clk-freq <HZ>` | — | Optional asynchronous `cd_npu` frequency in Hz |
+| `--npu-clk-freq <HZ>` | — | Optional async `cd_npu` clock frequency in Hz |
 | `--sys-clk-freq <HZ>` | — | Optional system clock frequency in Hz |
-| `--onnx <PATH>` | — | Compile a supported quantized `.onnx` or stage a `.pkg.bin` as `model_payload.bin`. `boot.json` records the load address for the target's memory layout. |
+| `--onnx <PATH>` | — | Compile a quantized `.onnx` or stage a `.pkg.bin` as `model_payload.bin` (`boot.json` sets the load address) |
 | `--batch-size <N>` | `4` | Frames per batch sent by `FPGAImageBatchFeeder` |
-| `--interval-ms <MS>` | `5000` | Inter-batch wait interval in milliseconds (`5000` = 5 s) |
-| `--without-wb-feeder` | off | Disable `fpga_img_batch_feeder.py` injection (POST + self-test only) |
+| `--interval-ms <MS>` | `5000` | Wait time between batches in milliseconds |
+| `--without-wb-feeder` | off | Skip `fpga_img_batch_feeder.py` injection (POST + self-test only) |
 
-`--no-compile` is not an alias for `--no-compile-gateware` in this wrapper. Use `--no-compile-gateware` to elaborate the SoC and still build the BIOS plus the bare-metal firmware, including `demo_baremetal.bin`, `boot.bin`, and `boot.json`. Use `--no-compile` only for a gateware/metadata-only elaboration pass.
+> **Tip:** `--no-compile-gateware` still builds the BIOS and `demo_baremetal.bin`/`boot.bin`/`boot.json`, whereas `--no-compile` only elaborates gateware metadata.
 
-The tile geometry defaults come from the selected target, not from this wrapper. Run `python3 "${TARGET}" --help` and inspect the resulting `csr.csv` rather than assuming `--tile-m/--tile-n/--tile-k` are `16`; see the [target guide](../../targets/README.md) for how geometry depends on the target's DMA width and memory path.
+## Quickstart
 
----
+### 1. Run the Migen RTL Simulation (No FPGA needed)
 
-## Quickstart Commands
-
-### 1. Fast Migen RTL Simulation (No FPGA Required)
-
-Verify `FPGAImageBatchFeeder` + `NPUBatchBridgeCSR` + `LiteNPUCore` (`CommandRing v2`)
-end-to-end across 3 consecutive batches with 0-ULP output and exact RTL checksums:
+Test `FPGAImageBatchFeeder` + `NPUBatchBridgeCSR` + `LiteNPUCore` (`CommandRing v2`) end-to-end across 3 batches and verify exact RTL checksums:
 
 ```sh
 source env.sh
 python3 demo/baremetal/fpga_img_batch_feeder.py --sim --batches 3 --period-cycles 200
 ```
 
-### 2. Build Bitstream + Bare-Metal Firmware (Default Model)
+### 2. Build Bitstream + Firmware (Default Model)
 
-Set `TARGET` to a compatible bare-metal target script. A target either builds on a platform provided by `litex-boards` or supplies its own platform; the [target guide](../../targets/README.md) lists the reference examples and their dependencies.
+Point `TARGET` to your bare-metal target script (see [`targets/README.md`](../../targets/README.md)):
 
 ```sh
 source env.sh
@@ -147,13 +106,11 @@ source env.sh
     --interval-ms 5000
 ```
 
-To test firmware compilation without running FPGA synthesis, add `--no-compile-gateware`.
+Add `--no-compile-gateware` if you just want to test firmware compilation without running FPGA synthesis.
 
-### 3. Build with a Custom Quantized ONNX Model (`--onnx`)
+### 3. Build with a Custom Quantized ONNX Model
 
-Any quantized INT8/UINT8 QDQ/QLinear `.onnx` model (or `.pkg.bin`) is compiled
-against the generated `csr.csv` (unsupported ops automatically fall back to CPU
-via `LITENPU_FALLBACK_AUTO_CPU`) and staged in DDR before `demo_baremetal.bin`:
+Pass `--onnx` with any quantized INT8/UINT8 QDQ/QLinear `.onnx` (or precompiled `.pkg.bin`). It compiles against `csr.csv` (unsupported ops fall back to CPU via `LITENPU_FALLBACK_AUTO_CPU`) and gets staged in DDR alongside `demo_baremetal.bin`:
 
 ```sh
 source env.sh
@@ -165,12 +122,9 @@ source env.sh
     --interval-ms 5000
 ```
 
-If you already built the bitstream, swap `--target ...` for `--reuse-soc-dir build/demo_baremetal/soc`
-to recompile only `model_payload.bin` + `demo_baremetal.bin` in seconds. Run this from the repository root: `--reuse-soc-dir` is resolved relative to the current working directory, while a relative `LITENPU_BUILD_DIR` is rooted at the repository.
+Already have a bitstream? Swap `--target ...` for `--reuse-soc-dir build/demo_baremetal/soc` to rebuild only `model_payload.bin` and `demo_baremetal.bin` in a few seconds.
 
-### 4. Load Volatile SRAM Bitstream & Boot Over Serial
-
-Program the bitstream into volatile SRAM with the programmer for your target. For example, if your target uses `openFPGALoader`, set `JTAG_CABLE` to its cable name. Set `UART_PORT` to the host serial device and `UART_BAUD` to the target's console rate:
+### 4. Load the Bitstream & Boot Over Serial
 
 ```sh
 openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE}" build/demo_baremetal/fpga.bit
@@ -178,29 +132,21 @@ litex_term "${UART_PORT:?Set UART_PORT}" --speed "${UART_BAUD:?Set UART_BAUD}" \
     --serial-boot --images build/demo_baremetal/boot.json
 ```
 
-Expected serial output:
+You should see:
 - `[BAREMETAL-DEMO] SUMMARY ...` / `PER_CORE_JOBS ...` / `GOPS ...` / `RESULT: PASS (0-ULP)`
 - `[MODEL-LOAD] ...` and `[MODEL-SELFTEST] PASS (0-ULP) ...`
 - `[WB-BRIDGE] ready ...`
-- `[WB-BATCH #1] batch=4 ... wb_crc_match=PASS (next FPGA batch in 5s)` repeating every 5 seconds.
+- `[WB-BATCH #1] batch=4 ... wb_crc_match=PASS (next FPGA batch in 5s)` every 5 seconds.
 
----
+## Plugging in Your Own FPGA Logic
 
-## Adapting `fpga_img_batch_feeder.py` to Your Own FPGA IP
+To swap `fpga_img_batch_feeder.py` for your real RTL producer:
 
-1. Replace the `synth_word` generator in `FPGAImageBatchFeeder`'s `WRITE_IN` state
-   with your camera / AXI-Stream / ISP DMA burst producer writing frames into
-   `bridge.in_buf_addr.storage`.
-2. Keep the `RING_CSR` write (`wb.adr = bridge.doorbell_wb_addr.storage >> 2`,
-   `wb.dat_w = cur_seq`), wait for `bridge.done_seq.storage == cur_seq`, and
-   read results from `bridge.out_buf_addr.storage`.
-3. Use `add_fpga_img_batch_feeder(soc)` directly inside your board target, or
-   keep using `fpga_img_batch_feeder.py --inject-target <your_target.py>` to
-   attach the Wishbone bridge to any LiteX SoC without modifying `targets/`.
+1. Replace the `synth_word` generator in `FPGAImageBatchFeeder`'s `WRITE_IN` state with your camera / AXI-Stream / ISP DMA writer targeting `bridge.in_buf_addr.storage`.
+2. Keep the `RING_CSR` doorbell write (`wb.adr = bridge.doorbell_wb_addr.storage >> 2`, `wb.dat_w = cur_seq`), poll `bridge.done_seq.storage == cur_seq`, and read results from `bridge.out_buf_addr.storage`.
+3. Call `add_fpga_img_batch_feeder(soc)` inside your target, or use `fpga_img_batch_feeder.py --inject-target <your_target.py>` to attach the bridge without touching `targets/`.
 
----
+## Package I/O Bindings & Raw NHWC Layout
 
-## Package I/O Bindings & Raw NHWC Layout Invariant
-
-- **1-IO `PackageIOBinding` trailer by default**: `compiler/packer.py` (`compile_onnx_to_package` / `serialize_package`) defaults to `include_io_bindings=True`, appending the 64-byte `litenpu_pkg_io_binding_t` trailer (`byte_size`, `dtype`, `zp`, `scale`, `shape`, and `IO_LAYOUT_*` metadata) even for 1-input/1-output `.pkg.bin` bundles. Pass `include_io_bindings=False` in Python only if a legacy bare-metal consumer requires the header-only format without an I/O trailer.
-- **Zero-copy raw NHWC/native DMA preserved**: `demo/baremetal/main.c` passes raw quantized DDR buffers directly to `litenpu_runner_run()` / `litenpu_runner_run_multi()` / `litenpu_runner_run_batch_bo()` with zero host-side layout transposition (and in the unified `litenpu.h` session API, `litenpu_tensor_view_init()` likewise defaults `layout` to `LITENPU_IO_LAYOUT_RAW`). External FPGA producers writing to `in_buf_addr` should continue supplying native hardware-packed NHWC/row-major tensors matching the compiled `.pkg.bin`.
+- **`PackageIOBinding` trailer:** `compiler/packer.py` (`compile_onnx_to_package` / `serialize_package`) defaults to `include_io_bindings=True`, appending the 64-byte `litenpu_pkg_io_binding_t` trailer even for 1-in/1-out `.pkg.bin` files. Pass `include_io_bindings=False` only if a legacy bare-metal consumer expects header-only format.
+- **Zero-copy raw NHWC:** `demo/baremetal/main.c` passes raw quantized DDR buffers straight to `litenpu_runner_run()` / `litenpu_runner_run_multi()` / `litenpu_runner_run_batch_bo()` without host-side transposes (and `litenpu_tensor_view_init()` defaults `layout` to `LITENPU_IO_LAYOUT_RAW`). External FPGA producers writing to `in_buf_addr` should output native hardware-packed NHWC/row-major tensors matching the compiled `.pkg.bin`.

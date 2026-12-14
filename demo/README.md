@@ -1,30 +1,26 @@
 # LiteNPU Deployment Demos (`demo/`)
 
-Before running any demo, prepare the Python/LiteX environment as described in [Prepare the environment](../README.md#1-prepare-the-environment).
+Before jumping into any demo, make sure your Python/LiteX environment is set up by following [Getting started](../README.md#getting-started).
 
-These demos show LiteNPU deployment over PCIe, on RISC-V Linux, in a bare-metal Wishbone system, and as standalone AXI IP. Select a compatible target with `--target` or reuse an existing build with `--reuse-soc-dir`. The [target guide](../targets/README.md) lists concrete hardware examples and their dependencies. Linux demos use the [`liblitenpu`](../driver/include/litenpu.h) C ABI and can use the shared [`litenpu_npu.ko`](../driver/kernel/Makefile) driver where the target supports it.
-
----
+These demos walk through four ways to run LiteNPU: over PCIe from a Linux host, inside RISC-V Linux on the FPGA, in a bare-metal Wishbone system, or exported as standalone AXI IP. Pass `--target` for your board (or `--reuse-soc-dir` if you already have a build), and check the [target guide](../targets/README.md) for supported hardware examples and dependencies. All Linux demos share the [`liblitenpu`](../driver/include/litenpu.h) C ABI and the [`litenpu_npu.ko`](../driver/kernel/Makefile) kernel driver where supported.
 
 ## Platform Matrix
 
 | Demo | System | Driver / HAL | Build entry point | Model integration |
 |---|---|---|---|---|
-| [PCIe Linux](pcie_linux/README.md) | Linux host and compatible PCIe FPGA endpoint | `litenpu_npu.ko` (`npu://`); `pcie://` for CSR diagnostics | [`build.sh`](pcie_linux/build.sh), [`Makefile`](pcie_linux/Makefile) | Native C, ONNX Runtime, ExecuTorch |
+| [PCIe Linux](pcie_linux/README.md) | Linux host + PCIe FPGA endpoint | `litenpu_npu.ko` (`npu://`); `pcie://` for CSR debug | [`build.sh`](pcie_linux/build.sh), [`Makefile`](pcie_linux/Makefile) | Native C, ONNX Runtime, ExecuTorch |
 | [RISC-V Linux](riscv_linux/README.md) | LiteX SoC running Linux on a RISC-V soft core | `litenpu_npu.ko` (`npu://`) or UIO (`uio://`) | [`build.sh`](riscv_linux/build.sh), [`Makefile`](riscv_linux/Makefile) | Native C, ONNX Runtime custom-op runner, ExecuTorch |
-| [Bare metal](baremetal/README.md) | LiteX soft core with an optional Wishbone batch feeder | Freestanding `backend_baremetal.c` | [`build.sh`](baremetal/build.sh), [`Makefile`](baremetal/Makefile) | Compile quantized ONNX to a model payload with `--onnx` |
-| [AXI export example](../targets/README.md#build-examples) | Standalone AXI4 RTL for integration into a processor/FPGA system, such as Zynq | AXI-Lite control, AXI4 DMA, and Linux userspace library | [`build.sh`](zynq_linux/build.sh) | Cross-compile userspace for the selected processor |
+| [Bare metal](baremetal/README.md) | LiteX soft core + optional Wishbone batch feeder | Freestanding `backend_baremetal.c` | [`build.sh`](baremetal/build.sh), [`Makefile`](baremetal/Makefile) | Compile quantized ONNX to a payload via `--onnx` |
+| [AXI export](zynq_linux/build.sh) | Standalone AXI4 RTL for Zynq or custom SoCs | AXI-Lite control, AXI4 DMA, Linux userspace lib | [`build.sh`](zynq_linux/build.sh) | Cross-compile userspace for your processor |
 
----
-
-## Shared Userspace ABI, Device Addressing & Framework Adapters
+## Shared Userspace ABI, Device URIs & Framework Adapters
 
 - **Device URIs (`litenpu_open_uri`)**:
-  - `npu://`, `npu://0`, `npu://1`, ..., `npu:///dev/npu0`: Resident kernel driver (`litenpu_npu.ko`) via `/dev/npu*` ioctl/mmap/poll. Explicit indices (`npu://1`) and PCIe BDFs (`npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://?bdf=...`) are **strict** and return `LITENPU_ERR_NOT_FOUND` rather than falling back.
-  - `uio://`: Legacy UIO + `/dev/mem` backend (`backend_linux_uio.c`) for OpenFirmware platform targets.
+  - `npu://`, `npu://0`, `npu://1`, ..., `npu:///dev/npu0`: Connects to the kernel driver (`litenpu_npu.ko`) via `/dev/npu*`. Explicit card indices (`npu://1`) and PCIe BDFs (`npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://?bdf=...`) are strict—if the device isn't there, they return `LITENPU_ERR_NOT_FOUND` instead of silently falling back.
+  - `uio://`: Legacy UIO + `/dev/mem` backend (`backend_linux_uio.c`) for OpenFirmware targets.
   - `pcie://`: Direct sysfs `resource0` BAR0 debug fallback (`backend_pcie.c`).
-  - `mock://`: Host software tile emulator (`backend_mock.c`) for offline verification without FPGA hardware.
-- **Tensor Layout Semantics (`litenpu_tensor_view_t.layout`)**:
-  - `litenpu_tensor_view_init()` defaults `layout` to `LITENPU_IO_LAYOUT_RAW`, preserving zero-copy raw NHWC/native buffers in `demo_pcie_linux`, `demo_riscv_linux`, `post_linux`, and bare-metal firmware.
-  - The ONNX Runtime (`adapters/onnxruntime/`) and ExecuTorch (`adapters/executorch/`) adapters set `LITENPU_IO_LAYOUT_LOGICAL`, causing `litenpu_session` to perform transparent quantization/dequantization and `NCHW <-> NHWC` / `NCL <-> NLC` transposes using each `.pkg.bin` package's 64-byte `PackageIOBinding` metadata.
-- **Shared Build Hygiene**: Always `source env.sh` from the repository root so outputs default under `${LITENPU_BUILD_DIR:-build}/`.
+  - `mock://`: Host-side software tile emulator (`backend_mock.c`) for developing and testing without FPGA hardware.
+- **Tensor layouts (`litenpu_tensor_view_t.layout`)**:
+  - `litenpu_tensor_view_init()` defaults to `LITENPU_IO_LAYOUT_RAW`, keeping raw NHWC/native buffers zero-copy in `demo_pcie_linux`, `demo_riscv_linux`, `post_linux`, and bare-metal firmware.
+  - The ONNX Runtime (`adapters/onnxruntime/`) and ExecuTorch (`adapters/executorch/`) adapters set `LITENPU_IO_LAYOUT_LOGICAL`, so `litenpu_session` handles quantization/dequantization and `NCHW <-> NHWC` / `NCL <-> NLC` transposes automatically from each `.pkg.bin`'s 64-byte `PackageIOBinding` metadata.
+- **Keep the repo clean**: Always `source env.sh` from the repository root so build outputs go under `${LITENPU_BUILD_DIR:-build}/`.
