@@ -1,4 +1,4 @@
-# <img src="docs/icon.jpeg" width="44" height="44" alt="LiteNPU icon" align="absmiddle"> LiteNPU
+# <img src="docs/icon.jpeg" width="100" height="100" alt="LiteNPU icon" align="absmiddle"> LiteNPU
 
 **A configurable, quantized neural-network accelerator and deployment stack for LiteX FPGA systems.**
 
