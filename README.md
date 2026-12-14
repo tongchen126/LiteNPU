@@ -6,20 +6,7 @@ LiteNPU gives you a reusable Migen/LiteX tile engine, an ONNX model compiler, a 
 
 Instead of re-synthesizing a new FPGA bitstream every time you tweak a model or retrain weights, you build the hardware once for a chosen tile size and feature set. From there, deploying a different network means compiling a new LiteNPU package image (standalone `.pkg.bin`, or package bytes embedded by a framework adapter) and loading it at runtime—with automatic CPU fallbacks for any supported graph ops left out of your bitstream.
 
-## Why LiteNPU
-
-- **Build the bitstream once, swap models in seconds.** The compiler packs the execution schedule, weights, IO metadata, and hardware capability requirements into a verified package image (`litenpu_pkg.bin` when written as a standalone file). Bare-metal/Linux runtimes load that package directly, while the ONNX Runtime and ExecuTorch adapters compile and embed a package per supported/delegated subgraph. When a package loads, the runtime checks it against the bitstream's recorded hardware capabilities so incompatible combinations fail fast.
-- **Fits naturally into LiteX.** `add_litenpu(soc, ...)` wires the engine into your SoC over LiteDRAM NativePort, Wishbone, or AXI. Porting to a new board mostly comes down to a target script and memory/interrupt wiring.
-- **Pay only for the logic you need.** Use `--features` to toggle pointwise, spatial 2D, transformer, and low-bit blocks, and tune tile dimensions, SIMD width, output lanes, scratchpad size, and clock frequency to fit your FPGA.
-- **Works with real ML frameworks.** Compile quantized ONNX graphs with the standalone compiler, call the C library from bare-metal or Linux, or use the ONNX Runtime and ExecuTorch adapters to offload supported subgraphs while keeping the rest on the CPU.
-- **Deploy anywhere—or test without a board.** Reference setups cover bare-metal soft-core SoCs, RISC-V Linux, PCIe-attached accelerators, and standalone AXI IP export, plus a `mock://` backend for host-side development.
-- **Bit-exact across the whole stack.** Results match bit-for-bit from the Python `GoldenTileEmulator` through the C runtime, RTL simulations, and real hardware.
-
-> **Integer-only dataflow:** LiteNPU targets statically quantized ONNX graphs—specifically INT8/UINT8 (QDQ and QLinear) and W4A8 INT4/UINT4 weight patterns like `MatMulNBits`. The tile engine executes INT8/UINT8 activations with INT8 or packed INT4/UINT4 weights, not general FP32/FP16. `INT32` outputs are supported for selected ops, and framework adapters handle any boundary quantization/conversion based on the package metadata. Check the [feature compatibility matrix](docs/feature_compatibility_matrix.md) and test your exact ONNX export early.
-
 ## Architecture
-
-![LiteNPU architecture overview](docs/arch.jpeg)
 
 ```mermaid
 flowchart LR
@@ -98,6 +85,18 @@ flowchart LR
 2. **Package and deliver:** Standalone packages are loaded directly by the C runtime; partitioned ONNX models carry package bytes on `LiteNPUSubgraph` nodes for `liblitenpu_ort.so`; ExecuTorch delegate blobs carry `ETLT`-framed package bytes. Unsupported operators remain on the framework CPU path.
 3. **Choose your runtime:** Run the **Bare-Metal** C99 runtime directly on the SoC (with optional RTL Wishbone feeder), use **Linux** (`liblitenpu` over `litenpu_npu.ko`/UIO, PCIe, or AXI) with optional CPU fallback, run ONNX Runtime or ExecuTorch with the LiteNPU adapter, or develop locally without an FPGA using `mock://`.
 4. **Reuse one bitstream:** The LiteNPU tile engine streams tensors between DDR/AXI RAM (or the on-chip scratchpad) and its SIMD compute pipeline via `CommandRing`, with modular `--features` blocks synthesized only when needed.
+
+
+## Why LiteNPU
+
+- **Build the bitstream once, swap models in seconds.** The compiler packs the execution schedule, weights, IO metadata, and hardware capability requirements into a verified package image (`litenpu_pkg.bin` when written as a standalone file). Bare-metal/Linux runtimes load that package directly, while the ONNX Runtime and ExecuTorch adapters compile and embed a package per supported/delegated subgraph. When a package loads, the runtime checks it against the bitstream's recorded hardware capabilities so incompatible combinations fail fast.
+- **Fits naturally into LiteX.** `add_litenpu(soc, ...)` wires the engine into your SoC over LiteDRAM NativePort, Wishbone, or AXI. Porting to a new board mostly comes down to a target script and memory/interrupt wiring.
+- **Pay only for the logic you need.** Use `--features` to toggle pointwise, spatial 2D, transformer, and low-bit blocks, and tune tile dimensions, SIMD width, output lanes, scratchpad size, and clock frequency to fit your FPGA.
+- **Works with real ML frameworks.** Compile quantized ONNX graphs with the standalone compiler, call the C library from bare-metal or Linux, or use the ONNX Runtime and ExecuTorch adapters to offload supported subgraphs while keeping the rest on the CPU.
+- **Deploy anywhere—or test without a board.** Reference setups cover bare-metal soft-core SoCs, RISC-V Linux, PCIe-attached accelerators, and standalone AXI IP export, plus a `mock://` backend for host-side development.
+- **Bit-exact across the whole stack.** Results match bit-for-bit from the Python `GoldenTileEmulator` through the C runtime, RTL simulations, and real hardware.
+
+> **Integer-only dataflow:** LiteNPU targets statically quantized ONNX graphs—specifically INT8/UINT8 (QDQ and QLinear) and W4A8 INT4/UINT4 weight patterns like `MatMulNBits`. The tile engine executes INT8/UINT8 activations with INT8 or packed INT4/UINT4 weights, not general FP32/FP16. `INT32` outputs are supported for selected ops, and framework adapters handle any boundary quantization/conversion based on the package metadata. Check the [feature compatibility matrix](docs/feature_compatibility_matrix.md) and test your exact ONNX export early.
 
 ## Pick your deployment style
 
