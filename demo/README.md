@@ -1,17 +1,17 @@
 # LiteNPU Deployment Demos (`demo/`)
 
-This directory contains the reference platform deployments for **LiteNPU**, spanning PCIe host-accelerated Linux, soft-core RISC-V Linux, bare-metal RTL Wishbone integration, and Zynq PS/PL AXI4 IP export. All Linux platforms share the unified [`litenpu_npu.ko`](../driver/kernel/Makefile) kernel driver (`/dev/npu*`), the [`liblitenpu.so`](../driver/include/litenpu.h) userspace C11 ABI, and the [`adapters/`](../adapters/__init__.py) framework integrations.
+These demos show LiteNPU deployment over PCIe, on RISC-V Linux, in a bare-metal Wishbone system, and as standalone AXI IP. Select a compatible target with `--target` or reuse an existing build with `--reuse-soc-dir`. The [target guide](../targets/README.md) lists concrete hardware examples and their dependencies. Linux demos use the [`liblitenpu`](../driver/include/litenpu.h) C ABI and can use the shared [`litenpu_npu.ko`](../driver/kernel/Makefile) driver where the target supports it.
 
 ---
 
 ## Platform Matrix
 
-| Demo | Reference SoC Target | Host / CPU | Kernel Driver / HAL | Build Entrypoint | ONNX Runtime & ExecuTorch | Guide |
-|---|---|---|---|---|---|---|
-| [`demo/pcie_linux`](pcie_linux/README.md) | [`targets/xc7k70t_litenpu_pcie.py`](../targets/xc7k70t_litenpu_pcie.py) | Linux host (`x86_64` / `aarch64`) + cacheless VexRiscv Boot ROM | `litenpu_npu.ko` (`/dev/npu*`, `npu://` default; `pcie://` fallback) | [`demo/pcie_linux/build.sh`](pcie_linux/build.sh) & [`Makefile`](pcie_linux/Makefile) | Full: `liblitenpu_ort.so`, `ort_runner`, `run_ort_litenpu.py`, `liblitenpu_et.a`, `et_runner` | [pcie_linux/README.md](pcie_linux/README.md) |
-| [`demo/riscv_linux`](riscv_linux/README.md) | [`targets/xc7k70t_litenpu_riscv_linux.py`](../targets/xc7k70t_litenpu_riscv_linux.py) | On-chip `VexRiscv-SMP` (`rv32ima` + Sv32 MMU, Linux 6.6 LTS) | `litenpu_npu.ko` (`--npu-driver npu`, `npu://` default) or `uio_pdrv_genirq.ko` (`uio://`) | [`demo/riscv_linux/build.sh`](riscv_linux/build.sh) & [`Makefile`](riscv_linux/Makefile) | Full: `liblitenpu_ort.so`, `ort_plugin_runner_c`, `liblitenpu_et.a`, `et_runner_rv32` | [riscv_linux/README.md](riscv_linux/README.md) |
-| [`demo/baremetal`](baremetal/README.md) | [`targets/xc7k70t_litenpu_baremetal.py`](../targets/xc7k70t_litenpu_baremetal.py) | On-chip bare-metal `VexRiscv` + `FPGAImageBatchFeeder` Wishbone master | Freestanding `backend_baremetal.c` + `litenpu_runner` (no OS) | [`demo/baremetal/build.sh`](baremetal/build.sh) & [`Makefile`](baremetal/Makefile) | Offline compile only: `.onnx` -> `.pkg.bin` / `model_payload.bin` (`--onnx`) | [baremetal/README.md](baremetal/README.md) |
-| `demo/zynq_linux` | [`targets/zynq_litenpu_axi.py`](../targets/zynq_litenpu_axi.py) | Zynq-7000 / ZynqMP ARM PS (`S_AXI_HP` / `S_AXI_HPC` + `IRQ_F2P`) | Standalone AXI4 Verilog IP + `liblitenpu.a` (`npu://` via `npu_platform.c`, `uio://`, `mock://`) | [`demo/zynq_linux/build.sh`](zynq_linux/build.sh) | Cross-compile `driver/` & `adapters/` via `CROSS_CC=aarch64-linux-gnu-gcc` or `arm-linux-gnueabihf-gcc` | See [`demo/zynq_linux/build.sh`](zynq_linux/build.sh) & [`targets/zynq_litenpu_axi.py`](../targets/zynq_litenpu_axi.py) |
+| Demo | System | Driver / HAL | Build entry point | Model integration |
+|---|---|---|---|---|
+| [PCIe Linux](pcie_linux/README.md) | Linux host and compatible PCIe FPGA endpoint | `litenpu_npu.ko` (`npu://`); `pcie://` for CSR diagnostics | [`build.sh`](pcie_linux/build.sh), [`Makefile`](pcie_linux/Makefile) | Native C, ONNX Runtime, ExecuTorch |
+| [RISC-V Linux](riscv_linux/README.md) | LiteX SoC running Linux on a RISC-V soft core | `litenpu_npu.ko` (`npu://`) or UIO (`uio://`) | [`build.sh`](riscv_linux/build.sh), [`Makefile`](riscv_linux/Makefile) | Native C, ONNX Runtime custom-op runner, ExecuTorch |
+| [Bare metal](baremetal/README.md) | LiteX soft core with an optional Wishbone batch feeder | Freestanding `backend_baremetal.c` | [`build.sh`](baremetal/build.sh), [`Makefile`](baremetal/Makefile) | Compile quantized ONNX to a model payload with `--onnx` |
+| [AXI export example](../targets/README.md#build-examples) | Standalone AXI4 RTL for integration into a processor/FPGA system, such as Zynq | AXI-Lite control, AXI4 DMA, and Linux userspace library | [`build.sh`](zynq_linux/build.sh) | Cross-compile userspace for the selected processor |
 
 ---
 

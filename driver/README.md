@@ -107,4 +107,4 @@ The adapters do not make every framework operator available on the tile. Their p
 
 ## Driver integration references
 
-The PCIe Linux demo shows host DMA, MSI, kernel attachment, multi-card selection and userspace sessions. The RISC-V Linux demo shows platform driver/UIO, reserved memory and cache maintenance. The Zynq demo builds a static library for an AXI IP integration. Start at [`../demo/README.md`](../demo/README.md) and consult the specific platform guide before deploying.
+The PCIe Linux reference demo shows host DMA, MSI, kernel attachment, multi-card selection and userspace sessions. The RISC-V Linux reference demo shows platform driver/UIO, reserved memory and cache maintenance. The AXI reference demo builds a static library for processor/FPGA integration. These guides show particular integration examples; adapt their memory, interrupt, and platform configuration to the target system. Start at [`../demo/README.md`](../demo/README.md).

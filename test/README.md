@@ -89,8 +89,11 @@ python3 test/verify_harness.py \
   --out-json build/harness_xsim/report.json
 ```
 
-### Tier C — On-Board Physical FPGA Verification (`XC7K70T` Volatile SRAM `--load`)
-> **Hardware Mutex Rule**: Physical FPGA JTAG (`openFPGALoader`) and UART (`/dev/ttyUSB0`) access MUST run strictly serially in a single process — never invoke `--tiers ...,fpga` concurrently across parallel subagents, and never use `--flash`.
+### Tier C — Physical FPGA Verification
+
+Use artifacts for a LiteNPU target that supports UART serial boot and the `LXSL` scheduler. Set `UART_PORT` and `UART_BAUD` for the target. This example uses `--load` with `openFPGALoader`; set `JTAG_CABLE` for your programmer or omit `--load` and `--cable` if you have already programmed the FPGA.
+
+> Run verification serially when sharing the same programmer and UART. `--load` programs volatile SRAM.
 > Note: When `--hw-dir` contains `soc/software/include/generated/csr.h` and `software/` or `test/baremetal_lxsl/firmware/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
 
 ```sh
@@ -99,7 +102,8 @@ python3 test/verify_harness.py \
   --tiers ir,emulator,c_sw,fpga \
   --hw-dir build/hw_builds/full \
   --load \
-  --port /dev/ttyUSB0 \
+  --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}" \
+  --cable "${JTAG_CABLE:?Set JTAG_CABLE}" \
   --scales micro,medium,large \
   --distributions uniform,boundary,sparse,sinusoidal_ramp \
   --work-dir build/harness/fpga \

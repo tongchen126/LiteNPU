@@ -66,9 +66,9 @@ Refer to the function signature and validation in `integration.py` for the full 
 
 ## DMA and memory addressing
 
-- **NativePort:** `soc.sdram.crossbar.get_port(mode="read"/"write")` gives dedicated memory paths. NativePort addresses are byte offsets into DRAM; a CPU physical address may have a non-zero `dma_phys_offset` (for the common LiteX DDR map, CPU `0x40000000` corresponds to NativePort offset zero).
+- **NativePort:** Request dedicated `mode="read"` and `mode="write"` ports from the LiteDRAM crossbar. The DMA uses byte offsets into DRAM. Convert CPU physical addresses using the target's exported `dma_phys_offset`: `dma_addr = cpu_phys_addr - dma_phys_offset`.
 - **Wishbone:** useful for simple systems and small demonstrations. Its throughput is constrained by the Wishbone fabric and memory path.
-- **AXI:** used for standalone Zynq PS/PL integration. Connect `m_axi_dma_*` to a memory port and account for address width, device-local versus shared memory, and cache maintenance in the host software.
+- **AXI:** connect `m_axi_dma_*` to a memory port. Choose the address width, shared or device-local memory, and cache policy for the target. The [AXI export example](../targets/zynq_litenpu_axi.py) shows the interface wiring.
 - **CDC:** a separate engine clock requires a corresponding generated clock and CDC-safe system reset. `add_litenpu()` adds the memory NativePort CDC path for native mode; the target must provide the clock domain.
 - **Coherency:** DMA that bypasses CPU caches requires explicit synchronization at ownership boundaries. The C runtime/HAL provides cache and buffer sync hooks; do not assume arbitrary CPU caches are coherent with the tile DMA.
 
@@ -80,6 +80,6 @@ The compiler, deployment bundle generator, driver initialization, and tests read
 
 ## Related SoC helpers
 
-`LiteNPUCore` wraps the `TileEngine`, DMA adapter, CSR bank and optional engine-clock bridge. `MSIPulseRearmAdapter` and `VRAMDMABridge` in `pcie_bridge.py` support the PCIe endpoint target's MSI and host-to-device DDR traffic. `targets/zynq_litenpu_axi.py` demonstrates a CPU-less AXI-Lite CSR container with an AXI4 DMA master.
+`LiteNPUCore` wraps the `TileEngine`, DMA adapter, CSR bank and optional engine-clock bridge. `MSIPulseRearmAdapter` and `VRAMDMABridge` in `pcie_bridge.py` are reusable PCIe-related integration helpers. The repository's PCIe and Zynq target scripts demonstrate example host-to-device memory, interrupt, AXI-Lite CSR, and AXI DMA wiring; their board and processor assumptions belong to those target examples, not to `add_litenpu()` itself.
 
 See [`../targets/README.md`](../targets/README.md) for reference target selection and [`../core/README.md`](../core/README.md) for the compute datapath.

@@ -1,10 +1,12 @@
 # LiteNPU PCIe Linux Accelerator Demo (`demo/pcie_linux`)
 
-`demo/pcie_linux` builds and runs the production host Linux PCIe kernel driver, userspace C11 runtime, diagnostics, Hardware POST, ONNX runner, ONNX Runtime CustomOp plugin, and ExecuTorch delegate stack against LiteNPU PCIe FPGA accelerator cards (`targets/xc7k70t_litenpu_pcie.py`).
+`demo/pcie_linux` builds the Linux PCIe driver, C runtime, diagnostics, hardware self-test, and inference examples for compatible LiteNPU PCIe endpoints. The host applications also support `mock://` for development without an FPGA. See the [target guide](../../targets/README.md) for the supplied hardware example and its platform dependencies.
 
 ---
 
 ## Architecture Overview
+
+The diagram shows the repository's reference PCIe architecture. A port must match the kernel driver's PCI IDs, register layout, DMA, and interrupt interfaces. Link width, memory capacity, clocks, and FPGA configuration are target settings.
 
 ```text
 +-----------------------------------------------------------------------------+
@@ -20,28 +22,28 @@
                                      |  ioctl / mmap / poll (`/dev/npu*`)
 +------------------------------------v----------------------------------------+
 |  Unified Kernel Driver (`litenpu_npu.ko` -> `driver/kernel/bus/npu_pci.c`)  |
-|   - Binds Xilinx PCIe Gen2 Endpoints (`0x10ee:7024/7022/7021`)             |
+|   - Binds endpoints listed in the driver's PCI device ID table            |
 |   - Exposes `/dev/npu` (card 0) .. `/dev/npu15` + `/sys/class/npu/npu*/`    |
 |   - Pins 64 KiB BAR0 MMIO (`0x0000..0xFFFF`) covering Boot ROM handoff,      |
 |     Core0..7 CSRs, `pcie_dma0`, `pcie_msi`, `pcie_phy`, and `vram_dma`      |
-|   - Allocates 256 MiB device-local DDR2 VRAM + page-backed host BOs (`vmap`) |
+|   - Allocates device-local memory and page-backed host buffers             |
 |   - Drives 64-bit batched H2C/C2H DMA + PCIe MSI (`litenpu-<BDF>`)          |
 +------------------------------------+----------------------------------------+
-                                     |  PCIe Gen2 x4 (BAR0 MMIO + DMA + MSI)
+                                     |  PCIe (BAR0 MMIO + DMA + MSI)
 +------------------------------------v----------------------------------------+
-|  FPGA Endpoint (`XC7K70T-FBG676-1`, HyVision `HVS PCIe-OPT01 REV.F`)        |
-|   - `S7PCIEPHY` (128-bit, 1 MiB BAR0) + `LitePCIeDMA` (`pcie_dma0`) + MSI   |
-|   - 64-bit `VRAMDMABridge` <-> 128-bit `LiteDRAMNativePort` (256 MiB DDR2)  |
-|   - `LiteNPUCore` 1..8 `TileEngine` (`CommandRing v2`, async `cd_npu` 125 MHz)
+|  Reference FPGA endpoint                                                   |
+|   - PCIe PHY + `LitePCIeDMA` (`pcie_dma0`) + MSI                            |
+|   - `VRAMDMABridge` <-> `LiteDRAMNativePort` and device-local memory        |
+|   - One or more `LiteNPUCore` instances with `CommandRing v2`               |
 |   - Minimal cacheless VexRiscv Boot ROM (`software/pcie_boot_rom/`)         |
-|       * Calibrates DDR2, runs 0-ULP `CommandRing v2` self-test, scrubs VRAM |
+|       * Initializes memory and runs the `CommandRing v2` self-test         |
 |       * Writes `ctrl_scratch = 0x4c4e5052` ("LNPR") & self-parks (`cpu_rst`)
 |       * SoC Wishbone uses `bus_arbiter="transaction"` for clean host takeover |
 +-----------------------------------------------------------------------------+
 ```
 
 Key hardware/driver invariants:
-- **Boot ROM Self-Park & Handshake (`magic=0x4c4e5052`)**: At power-on or volatile SRAM JTAG load, the minimal cacheless VexRiscv Boot ROM calibrates 32-bit DDR2-800, runs an onboard `CommandRing v2` 0-ULP self-test, resets `LiteNPUCore` / `VRAMDMABridge` / `LitePCIeMSI`, writes `0x4c4e5052` (`"LNPR"`) to `ctrl_scratch`, and asserts `cpu_rst` to self-park passively. `litenpu_npu.ko` polls `ctrl_scratch` on `probe()` before registering `/dev/npu*`.
+- **Boot ROM handshake (`magic=0x4c4e5052`)**: The reference Boot ROM initializes device memory, runs the onboard `CommandRing v2` self-test, resets the accelerator and PCIe DMA/MSI state, writes `0x4c4e5052` (`"LNPR"`) to `ctrl_scratch`, and parks the CPU. The driver checks for this handshake before registering `/dev/npu*`.
 - **Transaction-Level Bus Arbitration (`bus_arbiter="transaction"`)**: Ensures Host PCIe BAR0 MMIO accesses never collide mid-burst with onboard Boot ROM transactions.
 - **Pinned 64 KiB BAR0 Window**: `npu_pci.c` maps strictly `0x10000` (64 KiB) of BAR0 (`0x0000` `ctrl`, `0x2000` `litenpu`, `0x2800` `pcie_dma0`, `0x3000` `pcie_msi`, `0x3800` `pcie_phy`, `0x5800` `vram_dma`, `0x8000+` multi-core banks).
 - **Zero Source Duplication**: `demo_pcie_linux` and `post_linux` compile directly from `demo/riscv_linux/{demo_riscv_linux.c,post_linux_main.c}` against `driver/include/litenpu.h` and `liblitenpu.so`.
@@ -60,9 +62,7 @@ source env.sh
 - **Linux kernel headers** (required for `litenpu_npu.ko`):
   - Verify `/lib/modules/$(uname -r)/build` exists (or pass `KDIR=<path>` to `make` / `build.sh`, or `--skip-kmod` when building userspace only).
 - **FPGA JTAG & PCIe utilities**: `openFPGALoader` and `lspci` (`pciutils`).
-- **Gateware / Boot ROM toolchain** *(only needed when building gateware from `targets/xc7k70t_litenpu_pcie.py`, skipped with `--reuse-soc-dir`)*:
-  - `riscv64-unknown-elf-gcc` on `PATH` (for `software/pcie_boot_rom/`).
-  - Vivado via `vivado` on `PATH` or `LITEX_ENV_VIVADO` in `.env.local` (sourced automatically via `litenpu_source_vivado` inside `build.sh`).
+- **Gateware / Boot ROM toolchain** *(when building the target; skipped with `--reuse-soc-dir`)*: Use the selected target's FPGA toolchain and firmware compiler. For example, the supplied LitePCIe target uses Vivado (`LITEX_ENV_VIVADO` in `.env.local` or `vivado` on `PATH`) and `riscv64-unknown-elf-gcc` for `software/pcie_boot_rom/`.
 - **Python 3.10+ ML stack**: `numpy`, `onnx`, and `onnxruntime` (required for `run_onnx.py`, package generation, and Python `run_ort_litenpu.py`).
 - **Optional C++ ONNX Runtime SDK**: `libonnxruntime-dev` discoverable via `pkg-config libonnxruntime`, or set `ORT_INCLUDE_DIR` + `ORT_LIB_DIR` when building `ort_runner`. *(Note: building `liblitenpu_ort.so` and the C99 runner `ort_plugin_runner_c` does **not** require external ORT headers.)*
 - **Optional ExecuTorch `.pte` environment**: Isolate PyTorch + ExecuTorch inside `${LITENPU_BUILD_DIR:-build}/et_venv` and checkout ExecuTorch under `${LITENPU_BUILD_DIR:-build}/executorch_src` so the base environment remains untouched.
@@ -71,53 +71,54 @@ Keep all temporary, cache, and build outputs under `${LITENPU_BUILD_DIR:-build}`
 
 ---
 
-## Stage A — Bitstream Build, Volatile SRAM Hot-Reload & SPI Flash Cold Boot
+## Stage A — Bitstream Build and FPGA Configuration
 
-### 1. Build the 125 MHz CNN PCIe Bitstream
+### 1. Build a PCIe Bitstream
 
-`targets/xc7k70t_litenpu_pcie.py` defaults to `--features CNN`, `--npu-clk-freq 125e6`, `--sys-clk-freq 100e6`, `--nlanes 4`, and `--ddram-width 32` (256 MiB DDR2 VRAM):
+Set `TARGET` to a compatible PCIe target. For example, `targets/xc7k70t_litenpu_pcie.py` builds the reference Gen2 endpoint when its companion board platform is available. Check `python3 "$TARGET" --help` for supported clock, link, and memory settings.
 
 ```sh
 source env.sh
-python3 targets/xc7k70t_litenpu_pcie.py \
-    --build \
-    --features CNN \
-    --npu-clk-freq 125000000 \
-    --output-dir build/pcie_prod_cnn_125m
+python3 "${TARGET:?Set TARGET to your PCIe target script}" \
+    --build --features CNN \
+    --output-dir build/pcie_soc \
+    --csr-csv build/pcie_soc/csr.csv --csr-json build/pcie_soc/soc.json
 ```
 
-*(Alternatively, `deploy/build_hw.py --target targets/xc7k70t_litenpu_pcie.py --features CNN --npu-clk-freq 125000000 --output-dir build/pcie_hw` or `./demo/pcie_linux/build.sh --target targets/xc7k70t_litenpu_pcie.py` drives the target build directly. Pass `--no-compile-gateware` to elaborate RTL + `csr.csv` + `soc.json` without running Vivado PnR.)*
+Alternatively, use `./demo/pcie_linux/build.sh --target "$TARGET"` to build gateware and userspace together. Pass `--no-compile-gateware` to elaborate without generating a bitstream.
 
 ### 2. Volatile SRAM Hot-Reload Without Host Reboot (`deploy/pcie_reload.sh`)
 
-Never write SPI flash during normal development. `deploy/pcie_reload.sh` safely hot-reloads the FPGA over JTAG into **volatile SRAM** (`openFPGALoader` without `-f/--flash`) while keeping the host OS running:
+When your endpoint uses the reference LitePCIe reload flow, `deploy/pcie_reload.sh` reprograms volatile SRAM over JTAG while the host OS is running. Its automatic discovery is limited to Xilinx `10ee:*` non-bridge endpoints. For other platforms, follow the target's programming and PCIe enumeration procedure.
 
 1. Finds the Xilinx PCIe endpoint (`10ee:*`, strictly excluding `06xx` bridges) or uses `--bdf <BDF>`.
 2. Unbinds any attached driver (such as `litenpu`) and removes the PCIe device via `/sys/bus/pci/devices/<BDF>/remove`.
 3. Programs volatile SRAM via `openFPGALoader -c <cable> <bitstream>`.
-4. Sleeps `--settle-sec` seconds (use `3` so DDR2 calibration, Boot ROM 0-ULP self-test, and PCIe link training finish before rescan).
+4. Waits `--settle-sec` seconds for memory initialization, self-test, and link training before rescanning.
 5. Triggers `/sys/bus/pci/rescan` and verifies link speed/BAR0 with `lspci`.
+
+Set `PCI_BDF` to the endpoint reported by `lspci` and `JTAG_CABLE` to the programmer's cable name. The delay below is an example; use a value appropriate for the target.
 
 ```sh
 # Preview planned unbind / SRAM load / rescan steps without touching hardware
 bash deploy/pcie_reload.sh \
     --dry-run \
     --bitstream build/demo_pcie_linux/fpga.bit \
-    --bdf 0000:1f:00.0
+    --bdf "${PCI_BDF:?Set PCI_BDF to the LiteNPU endpoint}"
 
 # Hot-reload FPGA volatile SRAM and re-enumerate PCIe endpoint
 sudo bash deploy/pcie_reload.sh \
     --bitstream build/demo_pcie_linux/fpga.bit \
-    --bdf 0000:1f:00.0 \
-    --cable digilent_hs2 \
+    --bdf "$PCI_BDF" \
+    --cable "${JTAG_CABLE:?Set JTAG_CABLE}" \
     --settle-sec 3
 ```
 
 **Multi-card safety guard**: If more than one `10ee:*` PCIe endpoint is present on the host, `deploy/pcie_reload.sh` intentionally aborts unless `--bdf <BDF>` (canonical `0000:1f:00.0` or short `1f:00.0`) is specified explicitly.
 
-### 3. SPI Flash Cold-Boot Note
+### 3. Cold-Boot Enumeration
 
-`targets/xc7k70t_litenpu_pcie.py` configures x2 SPI bitstream properties (`SPI_BUSWIDTH 2`, `CONFIGRATE 66`, `SPI_FALL_EDGE YES`). For cold power-on enumeration during host BIOS/UEFI POST (before Linux boots), a board must already have a valid gateware image in SPI flash. Keep `deploy/pcie_reload.sh` strictly for volatile SRAM iteration; flash only intentionally outside automated workflows.
+For enumeration during host BIOS/UEFI POST, the FPGA must load a valid endpoint image in time for link training. Use the target's boot configuration and storage. The reload script only programs volatile SRAM.
 
 ---
 
@@ -129,7 +130,7 @@ Reuse an existing synthesized SoC directory (`csr.csv`, `soc.json`, `fpga.bit`):
 
 ```sh
 source env.sh
-./demo/pcie_linux/build.sh --reuse-soc-dir build/pcie_prod_cnn_125m
+./demo/pcie_linux/build.sh --reuse-soc-dir build/pcie_soc
 ```
 
 Or run the full SoC + software + package pipeline in one invocation:
@@ -137,19 +138,18 @@ Or run the full SoC + software + package pipeline in one invocation:
 ```sh
 source env.sh
 ./demo/pcie_linux/build.sh \
-    --target targets/xc7k70t_litenpu_pcie.py \
-    --features CNN \
-    --npu-clk-freq 125000000
+    --target "${TARGET:?Set TARGET to your PCIe target script}" \
+    --features CNN
 ```
 
 #### `demo/pcie_linux/build.sh` Options
 
 | Option | Default | Description |
 |---|---|---|
-| `--target <PATH>` | *(required unless `--reuse-soc-dir`)* | LiteX PCIe SoC target script (e.g., `targets/xc7k70t_litenpu_pcie.py`) |
+| `--target <PATH>` | *(required unless `--reuse-soc-dir`)* | Compatible LiteX PCIe SoC target script |
 | `--reuse-soc-dir <DIR>` | — | Copy `csr.csv`, `soc.json`, `fpga.bit` from existing SoC build dir and skip gateware build |
 | `--output-dir <DIR>` | `${LITENPU_BUILD_DIR:-build}/demo_pcie_linux` | Output staging directory (or `OUTPUT_DIR=...`) |
-| `--no-compile-gateware` / `--no-compile` | off | Elaborate Verilog + `csr.csv` + `soc.json` only; skip Vivado synthesis/PnR |
+| `--no-compile-gateware` / `--no-compile` | off | Elaborate RTL and metadata without FPGA synthesis or place-and-route |
 | `--skip-host-build` | off | Skip building userspace driver, apps, `litenpu_npu.ko`, and packages |
 | `--skip-kmod` | off | Skip building `litenpu_npu.ko` |
 | `--skip-packages` | off | Skip generating `post/` and `models/` packages |
@@ -162,8 +162,8 @@ source env.sh
 | `--simd-k` / `--lanes-n` | `8` | Inner SIMD width and parallel PE lanes forwarded to `<TARGET_PY>` |
 | `--onchip-arena-kb <KB>` | `64` | On-chip BRAM activation scratchpad in KiB (`0` disables) |
 | `--norm-max-row-bytes <BYTES>` | `4096` | `NormReduceEngine` max row buffer width in bytes |
-| `--npu-clk-freq <HZ>` | `125000000.0` | Async `TileEngine` clock domain frequency (`0` = synchronous) |
-| `--sys-clk-freq <HZ>` | `100e6` | System / DDR2 / AXI clock domain frequency |
+| `--npu-clk-freq <HZ>` | Target default | Accelerator clock frequency; supported values depend on the target |
+| `--sys-clk-freq <HZ>` | Target default | System clock frequency |
 
 Staged artifacts in `build/demo_pcie_linux/`:
 - `liblitenpu.so`, `liblitenpu.a`, `litenpu_diag`, `demo_pcie_linux`, `post_linux`
@@ -201,7 +201,7 @@ dmesg | grep -iE "litenpu|LNPR|Boot ROM" | tail -n 20
 
 Expected kernel log markers on healthy probe:
 - `Boot ROM ready magic=0x4c4e5052`
-- `registered /dev/npu (1 cores, feat=..., tile=16x16x16, pool=268435456B)`
+- `registered /dev/npu ...` with the target's detected core count, tile geometry, and memory pool size.
 - `/proc/interrupts` shows an MSI IRQ named `litenpu-<BDF>` (e.g., `litenpu-0000:1f:00.0`).
 
 *(If `/dev/npu*` is owned by `root`, configure a udev rule or run inference commands with appropriate device permissions.)*
@@ -234,7 +234,7 @@ Supported `npu://` (and `npu_dev://`) URIs in `liblitenpu.so` (`backend_npu_dev.
 
 ## Stage D — Diagnostics, Hardware POST & ONNX Applications
 
-Always pass `LITENPU_NPU_HZ=125000000` (matching `--npu-clk-freq`) when invoking `post_linux` or `demo_pcie_linux` directly so `[NPU-PERF]` GOPS telemetry uses the synthesized `cd_npu` frequency (`run_onnx.py` reads `csr.csv` and sets `LITENPU_NPU_HZ` automatically).
+Before invoking `post_linux` or `demo_pcie_linux` directly, export `LITENPU_NPU_HZ` with the actual NPU frequency in Hz from your build's `csr.csv` (`LITENPU_NPU_CLK_FREQ`). The commands below use that value for GOPS telemetry. `run_onnx.py` reads the build metadata and sets it automatically.
 
 ### 1. Diagnostics (`litenpu_diag`)
 
@@ -251,12 +251,12 @@ Always pass `LITENPU_NPU_HZ=125000000` (matching `--npu-clk-freq`) when invoking
 
 ```sh
 # Capability-filtered 0-ULP functional POST + short batched perf sweep
-LITENPU_NPU_HZ=125000000 ./build/demo_pcie_linux/post_linux \
+./build/demo_pcie_linux/post_linux \
     --uri npu://0 \
     --post-dir build/demo_pcie_linux/post
 
 # Multi-process concurrency (4 workers) + SIGKILL resource-reclamation resilience test
-LITENPU_NPU_HZ=125000000 ./build/demo_pcie_linux/post_linux \
+./build/demo_pcie_linux/post_linux \
     --uri npu://0 \
     --post-dir build/demo_pcie_linux/post \
     --perf short \
@@ -270,21 +270,21 @@ LITENPU_NPU_HZ=125000000 ./build/demo_pcie_linux/post_linux \
 
 ```sh
 # Default zero-copy BOs (recommended)
-LITENPU_NPU_HZ=125000000 ./build/demo_pcie_linux/demo_pcie_linux \
+./build/demo_pcie_linux/demo_pcie_linux \
     --uri npu://0 \
     --pkg build/demo_pcie_linux/models/model.pkg.bin \
     --samples build/demo_pcie_linux/models/samples.bin \
     --zero-copy
 
 # User-space calloc buffer path (--user-buf)
-LITENPU_NPU_HZ=125000000 ./build/demo_pcie_linux/demo_pcie_linux \
+./build/demo_pcie_linux/demo_pcie_linux \
     --uri npu://0 \
     --pkg build/demo_pcie_linux/models/model.pkg.bin \
     --samples build/demo_pcie_linux/models/samples.bin \
     --user-buf
 
 # Async pipelining + group-wait batched throughput benchmark
-LITENPU_NPU_HZ=125000000 ./build/demo_pcie_linux/demo_pcie_linux \
+./build/demo_pcie_linux/demo_pcie_linux \
     --uri npu://0 \
     --pkg build/demo_pcie_linux/models/model.pkg.bin \
     --samples build/demo_pcie_linux/models/samples.bin \
@@ -297,7 +297,7 @@ LITENPU_NPU_HZ=125000000 ./build/demo_pcie_linux/demo_pcie_linux \
 
 ### 4. One-Command ONNX Runner (`demo/pcie_linux/run_onnx.py`)
 
-`run_onnx.py` compiles quantized ONNX models against `csr.csv` (auto-detecting `build/demo_pcie_linux/csr.csv` or `build/pcie_prod_cnn_125m/csr.csv`), generates deterministic golden `"LNSM"` vectors (`GoldenTileEmulator`), sets `LITENPU_NPU_HZ`, and runs `demo_pcie_linux`:
+`run_onnx.py` compiles quantized ONNX against the selected build's `csr.csv`, generates golden `"LNSM"` vectors with `GoldenTileEmulator`, sets `LITENPU_NPU_HZ`, and runs `demo_pcie_linux`. Pass `--csr-csv` explicitly when using a build outside the default demo output:
 
 ```sh
 # Built-in MNIST INT8 QDQ CNN on card 0
@@ -497,9 +497,9 @@ Expected output: `PASS ET_RUNNER pte=... delegated=1 ... max_abs_diff=0 ulp_mism
 
 1. **Boot ROM `0x4c4e5052` (`"LNPR"`) Ready Magic**:
    - Check `dmesg | grep -iE "litenpu|LNPR|Boot ROM"`:
-     - `0x4c4e5052` (`LNPR`): DDR2 calibrated and Boot ROM 0-ULP self-test passed.
+     - `0x4c4e5052` (`LNPR`): Device memory initialized and Boot ROM self-test passed.
      - `0x4c4e4230` (`LNB0` timeout): Boot ROM is still running or hung.
-     - `0x4c4e4544` (`LNED`) / `0x4c4e4553` (`LNES`): DDR2 calibration or onboard self-test failed.
+     - `0x4c4e4544` (`LNED`) / `0x4c4e4553` (`LNES`): Device memory initialization or onboard self-test failed.
      - `0xffffffff`: PCIe BAR0 MMIO link down — run `sudo bash deploy/pcie_reload.sh --bitstream build/demo_pcie_linux/fpga.bit --bdf <BDF> --settle-sec 3` and reload `litenpu_npu.ko`.
 2. **PCIe Link & BAR0 Check**:
    ```sh
@@ -521,8 +521,8 @@ Expected output: `PASS ET_RUNNER pte=... delegated=1 ... max_abs_diff=0 ulp_mism
    cat /sys/class/npu/npu/mem_total_bytes
    cat /sys/class/npu/npu/mem_free_bytes
    ```
-   After `post_linux --test-kill9` or normal app exit, `mem_free_bytes` must equal `mem_total_bytes` (`268435456` for 256 MiB DDR2).
+   Compare `mem_free_bytes` against its value before the run, with no other applications using the device. The memory capacity depends on the target.
 6. **Direct `pcie://` Debug Fallback**:
    If testing without `litenpu_npu.ko`, `litenpu_diag --uri pcie://0 --memtest-kb 0` accesses `/sys/bus/pci/devices/<BDF>/resource0` directly (`backend_pcie.c`, requires root/CAP_SYS_RAWIO) for BAR0 CSR inspection only; BO/DMA memtest (`--memtest-kb > 0`) and inference require `litenpu_npu.ko` (`npu://0`).
 7. **Perf GOPS Scaling**:
-   When running `demo_pcie_linux` or `post_linux` directly against a 125 MHz bitstream, export `LITENPU_NPU_HZ=125000000` (otherwise perf reporting defaults to `100.0 MHz`).
+   For direct runner invocations, check that `LITENPU_NPU_HZ` matches the clock in the target's build metadata.

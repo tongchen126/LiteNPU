@@ -41,7 +41,7 @@ Unlike the standalone `LXSL` UART scheduler, this demo pairs:
 |   - svc_ctrl (bit0=ready)        |      (`demo/baremetal/main.c`)         |
 |   - in_buf_addr / out_buf_addr   |       3. D-Cache invalidation          |
 |   - doorbell_wb_addr             |       4. `litenpu_runner_run()` -------+--> LiteNPU 1..N `TileEngine`
-|   - doorbell_seq / done_seq      |          (+ CPU fallback if needed)         (128-bit NativePort DMA)
+|   - doorbell_seq / done_seq      |          (+ CPU fallback if needed)         (target DMA interface)
 |   - batches_completed            |       5. D-Cache flush & `done_seq`
 |   - last_result_checksum         |
 +----------------------------------+
@@ -88,10 +88,10 @@ All artifacts default under `${LITENPU_BUILD_DIR:-build}/demo_baremetal`
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--target <PATH>` | *(required)* | LiteX board target script (e.g. `targets/xc7k70t_litenpu_baremetal.py`), unless `--reuse-soc-dir` is given |
+| `--target <PATH>` | *(required)* | Compatible LiteX bare-metal target script, unless `--reuse-soc-dir` is given |
 | `--output-dir <DIR>` | `${LITENPU_BUILD_DIR:-build}/demo_baremetal` | Output bundle directory (`fpga.bit`, `bios.bin`, `demo_baremetal.{elf,bin}`, `boot.json`, `csr.csv`) |
 | `--reuse-soc-dir <DIR>` | — | Reuse an existing LiteX SoC build dir (skips target elaboration/synthesis) |
-| `--no-compile-gateware` | off | Elaborate RTL & BIOS without running Vivado bitstream generation |
+| `--no-compile-gateware` | off | Elaborate RTL and build the BIOS without generating a bitstream |
 | `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
 | `--num-cores <N>` | `1` | Parallel `TileEngine` core count (`1..8`) |
 | `--tile-m / --tile-n / --tile-k` | `16` | TileEngine `M`, `N`, `K` tile dimensions |
@@ -100,7 +100,7 @@ All artifacts default under `${LITENPU_BUILD_DIR:-build}/demo_baremetal`
 | `--norm-max-row-bytes <B>` | `4096` | `NormReduceEngine` row buffer capacity in bytes |
 | `--npu-clk-freq <HZ>` | — | Optional asynchronous `cd_npu` frequency in Hz |
 | `--sys-clk-freq <HZ>` | — | Optional system clock frequency in Hz |
-| `--onnx <PATH>` | — | Compile any quantized `.onnx` (or stage `.pkg.bin`) into `model_payload.bin` and load at `MAIN_RAM_BASE+0x00800000` via `boot.json` |
+| `--onnx <PATH>` | — | Compile a supported quantized `.onnx` or stage a `.pkg.bin` as `model_payload.bin`. `boot.json` records the load address for the target's memory layout. |
 | `--batch-size <N>` | `4` | Frames per batch sent by `FPGAImageBatchFeeder` |
 | `--interval-ms <MS>` | `5000` | Inter-batch wait interval in milliseconds (`5000` = 5 s) |
 | `--without-wb-feeder` | off | Disable `fpga_img_batch_feeder.py` injection (POST + self-test only) |
@@ -121,17 +121,19 @@ python3 demo/baremetal/fpga_img_batch_feeder.py --sim --batches 3 --period-cycle
 
 ### 2. Build Bitstream + Bare-Metal Firmware (Default Model)
 
+Set `TARGET` to a compatible board target. For example, use `targets/xc7k70t_litenpu_baremetal.py` if you have the companion board platform described in the [target guide](../../targets/README.md).
+
 ```sh
 source env.sh
 ./demo/baremetal/build.sh \
-    --target targets/xc7k70t_litenpu_baremetal.py \
+    --target "${TARGET:?Set TARGET to your bare-metal target script}" \
     --features CNN \
     --num-cores 1 \
     --batch-size 4 \
     --interval-ms 5000
 ```
 
-To test firmware compilation quickly without running Vivado synthesis, add `--no-compile-gateware`.
+To test firmware compilation without running FPGA synthesis, add `--no-compile-gateware`.
 
 ### 3. Build with a Custom Quantized ONNX Model (`--onnx`)
 
@@ -142,7 +144,7 @@ via `LITENPU_FALLBACK_AUTO_CPU`) and staged in DDR before `demo_baremetal.bin`:
 ```sh
 source env.sh
 ./demo/baremetal/build.sh \
-    --target targets/xc7k70t_litenpu_baremetal.py \
+    --target "${TARGET:?Set TARGET to your bare-metal target script}" \
     --onnx path/to/model_int8_qdq.onnx \
     --features CNN \
     --batch-size 4 \
@@ -154,9 +156,12 @@ to recompile only `model_payload.bin` + `demo_baremetal.bin` in seconds.
 
 ### 4. Load Volatile SRAM Bitstream & Boot Over Serial
 
+Program the bitstream into volatile SRAM with the programmer for your target. For example, if your target uses `openFPGALoader`, set `JTAG_CABLE` to its cable name. Set `UART_PORT` to the host serial device and `UART_BAUD` to the target's console rate:
+
 ```sh
-openFPGALoader -c digilent_hs2 build/demo_baremetal/fpga.bit
-litex_term /dev/ttyUSB0 --speed 115200 --serial-boot --images build/demo_baremetal/boot.json
+openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE}" build/demo_baremetal/fpga.bit
+litex_term "${UART_PORT:?Set UART_PORT}" --speed "${UART_BAUD:?Set UART_BAUD}" \
+    --serial-boot --images build/demo_baremetal/boot.json
 ```
 
 Expected serial output:

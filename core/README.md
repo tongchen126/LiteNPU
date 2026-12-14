@@ -73,7 +73,7 @@ The geometry must satisfy the validation rules in `HardwareConfig`: positive dim
 
 For the reference `SIMD_K=8`, `LANES_N=8` design, the W8A8 datapath performs 64 MAC/cycle (12.8 GOPS array peak at 100 MHz, counting a MAC as two operations). W4A8 with `LOWBIT` can perform 128 MAC/cycle (25.6 GOPS peak at 100 MHz). These figures exclude dispatch, memory stalls, padding and CPU fallback.
 
-One XC7K70T full-SoC comparison (including CPU, DDR controller/PHY, and other system logic) reported these Slice LUT and DSP48E1 totals:
+One **XC7K70T reference-target example** full-SoC comparison (including CPU, DDR controller/PHY, and other system logic) reported these Slice LUT and DSP48E1 totals. It is included as a concrete area example; the `TileEngine` itself is platform-independent:
 
 | Configuration | Slice LUTs (% of 41k device) | DSP48E1 (% of 240 device) | Increment from `CORE_BASE` |
 |---|---:|---:|---:|
@@ -84,7 +84,7 @@ One XC7K70T full-SoC comparison (including CPU, DDR controller/PHY, and other sy
 | `CNN+LOWBIT` | 29,498 (72.0%) | 195 (81.3%) | +16,173 LUT / +79 DSP |
 | `FULL` | 35,054 (85.5%) | 227 (94.6%) | +21,729 LUT / +111 DSP |
 
-These are synthesis-report figures for one 100 MHz XC7K70T build configuration. They show the cost of adding feature coverage to a complete system but do not isolate the core alone. The feature deltas are approximate for this configuration; synthesized logic is not guaranteed to be additive across another target, tile geometry, or tool version.
+These are synthesis-report figures for one 100 MHz XC7K70T reference build configuration. They show the cost of adding feature coverage to that complete example system but do not isolate the core alone. The feature deltas are approximate for this configuration; synthesized logic is not guaranteed to be additive across another target, tile geometry, FPGA family, or tool version.
 
 For a workload, report tile-only and end-to-end throughput separately. `bench/analyze_bottlenecks.py` and `bench/run_hw_test.py` report cycles, stalls, logical/padded operation rates, and relevant execution breakdowns.
 
@@ -96,4 +96,4 @@ For a workload, report tile-only and end-to-end throughput separately. `bench/an
 4. Connect it in `TileEngine` and implement matching runtime dispatch and emulator behavior.
 5. Verify the block in Migen simulation, C/emulator parity and (when available) Vivado `xsim`/hardware; include synthesis and timing data for area-affecting changes.
 
-See [`../soc/README.md`](../soc/README.md) for bus integration and [`../README.public.md`](../README.public.md) for the user-facing architecture, feature/model matrix, tile-utilization formula, and benchmark examples.
+See the [SoC integration guide](../soc/README.md) for bus integration and the [project README](../README.md) for the feature matrix, tile-utilization formula, and benchmark examples.

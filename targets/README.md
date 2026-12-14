@@ -1,21 +1,42 @@
 # LiteNPU Targets
 
-`targets/` contains LiteX SoC definitions and a generic AXI IP exporter. A target owns board and SoC choices such as CPU, clocks, DDR, PCIe, UART and interrupts. Reusable compiler, runtime, bundle, and benchmark tools consume its LiteX output artifacts (`csr.csv`, `soc.json`, manifests, firmware, and bitstream) instead of importing target modules.
+`targets/` contains **reference LiteX SoC definitions and an AXI IP export example**. A target owns system choices such as CPU, clocks, memory, host links, UART, and interrupts. Reusable compiler, runtime, bundle, and benchmark tools consume its LiteX output artifacts (`csr.csv`, `soc.json`, manifests, firmware, and bitstream) instead of importing target modules. The targets listed here are examples for the named hardware platforms; they are not generic board-independent targets. For another board, use its LiteX platform and create/adapt a target following the porting notes below.
 
 ## Target catalog
 
-| Target | System | Memory/control path | Intended use |
+| Reference target example | Example system | Example memory/control path | Intended use |
 |---|---|---|---|
 | `xc7k70t_litenpu_baremetal.py` | HyVision HVS PCIe-OPT01 REV.F, XC7K70T; VexRiscv bare-metal | DDR2 with LiteDRAM NativePort; optional Wishbone mode; UART | Embedded inference and external FPGA peripheral integration. |
 | `xc7k70t_litenpu_riscv_linux.py` | Same board; Linux-capable VexRiscv-SMP | DDR2 NativePort, PLIC interrupt, LiteUART | On-FPGA Linux applications, kernel/platform driver, UIO and framework runtime. |
 | `xc7k70t_litenpu_pcie.py` | Same board; PCIe Gen2 endpoint and boot ROM | Host PCIe MMIO/DMA/MSI plus device DDR2 | Linux host-controlled accelerator card. |
+| `rk_xcku5p_litenpu_baremetal.py` | AliExpress RK-XCKU5P; VexRiscv | DDR4 NativePort, serial UART, optional SD | Embedded inference and scheduler firmware. |
+| `rk_xcku5p_litenpu_riscv_linux.py` | RK-XCKU5P; Linux-capable VexRiscvSMP | DDR4 NativePort, PLIC, LiteUART | Linux on the FPGA with `soc.json` for device-tree generation. |
+| `rk_xcku5p_litenpu_pcie.py` | RK-XCKU5P; Gen3 x4 endpoint and self-test ROM | Host MMIO/DMA/MSI and 2 GiB device DDR4 | Linux host-controlled accelerator card. |
 | `zynq_litenpu_axi.py` | Generic Zynq-7000 / Zynq UltraScale+ AXI IP exporter | AXI-Lite CSRs and AXI4 DMA master | Export `zynq_litenpu_axi.v` for Vivado block design or RTL integration. |
 
-The three XC7K70T targets use the board platform supplied by the parent LiteX workspace. The generic Zynq target exports a board-independent module; clock/reset, AXI interconnect, PS DDR or PL memory, interrupts and device tree must be connected for the actual board. The repository has a Zynq-oriented Linux build helper, but a turnkey block design/device-tree package is board-specific.
+The three XC7K70T examples use a companion board platform supplied by the parent LiteX workspace, which is not bundled here. The AXI IP exporter is generic at the RTL interface, but its included SoC wrapper demonstrates a Zynq-style integration. Clock/reset, AXI interconnect, processor-visible memory, interrupts, and device tree must be connected for the actual system. The repository has a processor/FPGA Linux build helper, but a turnkey block design/device-tree package for a particular board is not provided.
 
 ## Build examples
 
-Elaborate and build the bare-metal XC7K70T target:
+### RK-XCKU5P
+
+Use a `litex-boards` installation that includes `aliexpress_rk_xcku5p`, matching LiteX, LiteDRAM and LitePCIe, and the RISC-V cross compiler. These commands generate RTL, constraints and firmware. Remove `--no-compile-gateware` to run Vivado and produce a bitstream.
+
+```sh
+source env.sh
+python3 targets/rk_xcku5p_litenpu_baremetal.py --build --no-compile-gateware --output-dir build/rk_baremetal
+python3 targets/rk_xcku5p_litenpu_riscv_linux.py --build --no-compile-gateware --output-dir build/rk_linux
+python3 targets/rk_xcku5p_litenpu_pcie.py --build --no-compile-gateware --driver --output-dir build/rk_pcie
+```
+
+The board runs `sys` at 100 MHz by default. The fixed 32-bit DDR4 interface gives each engine 256-bit native ports. Use multiples of 32 for `--tile-n` and `--tile-k` (default M/N/K: 16/32/32). Compile packages against the corresponding `csr.csv`.
+
+* **Bare-metal and Linux** map 1 GiB at `0x40000000`. Both support `--with-sdcard` or `--with-spi-sdcard`. Linux uses the prebuilt single-core Wishbone-memory VexRiscvSMP variant; LiteNPU accesses DDR4 directly. Its completion IRQ is enabled by default.
+* **PCIe** uses the onboard oscillator for startup, a 125 MHz engine clock (`--npu-clk-freq 0` for synchronous operation), and a 1 MiB BAR0. The Linux host sees `10ee:9034`; use `driver/kernel` for LiteNPU. `--driver` additionally generates LitePCIe software. The boot ROM calibrates DDR4 and runs the CommandRing self-test before handoff. `--with-standard-bios` selects the interactive BIOS instead.
+
+### XC7K70T and Zynq
+
+**Example only:** elaborate and build the bare-metal XC7K70T reference target, when its companion platform is available:
 
 ```sh
 source env.sh
@@ -27,7 +48,7 @@ python3 targets/xc7k70t_litenpu_baremetal.py \
   --build --output-dir build/target_baremetal
 ```
 
-Build the RISC-V Linux SoC with a larger feature set:
+**Example only:** build the RISC-V Linux reference SoC with a larger feature set:
 
 ```sh
 python3 targets/xc7k70t_litenpu_riscv_linux.py \
@@ -36,7 +57,7 @@ python3 targets/xc7k70t_litenpu_riscv_linux.py \
   --build --output-dir build/target_riscv_linux
 ```
 
-Export the Zynq AXI accelerator RTL and metadata without running board synthesis:
+**Example only:** export the Zynq-style AXI accelerator RTL and metadata without running board synthesis:
 
 ```sh
 python3 targets/zynq_litenpu_axi.py \
@@ -46,7 +67,7 @@ python3 targets/zynq_litenpu_axi.py \
   --build --output-dir build/target_zynq_ip
 ```
 
-Build the PCIe reference SoC (requires its platform dependencies and the appropriate FPGA toolchain):
+**Example only:** build the PCIe reference SoC (requires its companion platform and the appropriate FPGA toolchain):
 
 ```sh
 python3 targets/xc7k70t_litenpu_pcie.py \
@@ -66,9 +87,9 @@ Use `--no-compile`/`--no-compile-gateware` where available for faster elaboratio
 | `--num-cores` | Instantiate multiple independent engines where supported (target implementations allow 1–8). Area and memory bandwidth scale with core count. |
 | `--onchip-arena-kb` | Allocate per-engine activation scratchpad BRAM. |
 | `--npu-clk-freq` | Request an engine clock separate from `sys`; the target must generate a valid clock and use a supported CDC path. |
-| `--litenpu-mode` | Choose `auto`, `native`, or `wishbone` for the XC7K70T targets. AXI exporter configures an AXI master directly. |
-| `--ddram-width` | Select the XC7K70T DDR2 width/capacity where exposed by the target. |
-| `--dma-bus-width`, `--phys-addr-width` | Configure AXI DMA width and physical byte-address width in the Zynq exporter. |
+| `--litenpu-mode` | Choose `auto`, `native`, or `wishbone` on targets that expose these modes. The AXI example connects an AXI master. |
+| `--ddram-width` | Example-target option for selecting that platform's DDR width/capacity. |
+| `--dma-bus-width`, `--phys-addr-width` | Configure AXI DMA width and physical byte-address width in the AXI IP exporter example. |
 
 The valid geometry depends on DMA width, tile alignment, and optional features. Use a matching target `csr.csv` as compiler input rather than assuming build defaults.
 
@@ -96,6 +117,6 @@ python3 deploy/build_hw.py --soc-dir build/target_baremetal \
 4. Build to a clean output directory and preserve `csr.csv`/`soc.json`/manifest artifacts.
 5. Compile a supported quantized model against that output directory, verify with the emulator/C runtime, then test the exact board path.
 
-Do not copy board assumptions from the XC7K70T targets blindly: physical address offsets, cache policy, DMA address width, clocks, reset sequencing, and interrupt semantics are board/SoC-specific.
+Treat the XC7K70T and Zynq target files as implementation examples: physical address offsets, cache policy, DMA address width, clocks, reset sequencing, and interrupt semantics must be set for the target system.
 
 For SoC API details see [`../soc/README.md`](../soc/README.md); for deployment guides see [`../demo/README.md`](../demo/README.md).

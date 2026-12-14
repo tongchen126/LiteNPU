@@ -9,6 +9,8 @@ SoC alongside 1..8 parallel `LiteNPUCore` (`CommandRing v2`) engines.
 
 ## Architecture Overview
 
+This diagram shows the optional UIO path. The default `--npu-driver npu` build uses `/dev/npu*` instead. Both paths use the memory map exported by the selected LiteX target.
+
 ```text
 +-----------------------------------------------------------------------------+
 |  User Space (RV32IMA musl-1.2.5 + BusyBox)                                  |
@@ -16,35 +18,35 @@ SoC alongside 1..8 parallel `LiteNPUCore` (`CommandRing v2`) engines.
 |   - Interactive  : `demo_riscv_linux --uri uio://`, `litenpu_diag --uri uio://`
 |   - Runtime lib  : `/usr/lib/liblitenpu.so` (`backend_linux_uio.c`)         |
 |       * Discovers `/dev/uio*` & `/proc/device-tree/reserved-memory`         |
-|       * Translates `dma-ranges` (`phys_addr - 0x40000000` NativePort offset)|
+|       * Uses device-tree `dma-ranges` to translate DMA addresses          |
 |       * VexRiscv D-Cache flush (`.word 0x0000500f; fence iorw, iorw`)       |
 |       * `poll()` + `read()`/`write(1)` interrupt waiting via UIO            |
 +------------------------------------+----------------------------------------+
                                      |  mmap(/dev/uioX, /dev/mem) + PLIC IRQ
 +------------------------------------v----------------------------------------+
-|  Linux 6.6 LTS Kernel (Sv32, OpenSBI FW_JUMP @ 0x40f00000)                  |
+|  Linux 6.6 LTS Kernel (Sv32, booted via OpenSBI FW_JUMP)                    |
 |   - `liteuart` (`ttyLXU0`), `litex_soc_controller`, `sifive_plic`           |
 |   - Loadable modules: `uio.ko` + `uio_pdrv_genirq.ko of_id=generic-uio`     |
 |   - Device Tree (`rv32.dtb`): `litenpu0..N-1`, `dma-ranges`, `no-map` pool  |
 +------------------------------------+----------------------------------------+
-                                     |  32-bit CSRs + 128-bit LiteDRAM NativePort
+                                     |  32-bit CSRs + target DMA interface
 +------------------------------------v----------------------------------------+
-|  FPGA SoC (`targets/xc7k70t_litenpu_riscv_linux.py` or any board target)    |
-|   - `VexRiscvSMP` (`Cc1_..._Ldw128_Ood`) + DDR2/DDR3 + 1..8 `LiteNPUCore`   |
+|  FPGA SoC selected by `--target`                                          |
+|   - VexRiscv-SMP, system memory, and one or more `LiteNPUCore` instances    |
 +-----------------------------------------------------------------------------+
 ```
 
 ### Boot & Execution Flow
 
-1. **LiteX BIOS** initializes DDR2, receives `boot.json` artifacts over serial
-   (or SDCard), and jumps to **OpenSBI** at `0x40f00000`.
+1. **LiteX BIOS** initializes memory, loads the artifacts listed in `boot.json`
+   via serial boot (or SD card if supported by the target), and jumps to **OpenSBI**.
 2. **OpenSBI (`FW_JUMP`)** installs SBI runtime services and jumps to the Linux
-   6.6 `Image` at `0x40000000` with `rv32.dtb` at `0x40ef0000`.
+   kernel `Image` with the generated `rv32.dtb`. The build derives the load
+   addresses from `main_ram` in `soc.json`.
 3. **PID 1 (`/init` in `rootfs_overlay/init`)**:
    - Mounts `/proc`, `/sys`, `/dev` (`devtmpfs`), `/tmp`, and `/dev/pts`.
-   - Inserts `/lib/modules/uio.ko` and `/lib/modules/uio_pdrv_genirq.ko of_id=generic-uio`.
-   - Lists discovered `/dev/uio*` and `/sys/class/uio/uio*/name`.
-   - Automatically runs `/usr/bin/demo_post --uri uio://` (BIOS-style Power-On
+   - Loads the NPU or UIO driver selected by the build and lists the device nodes.
+   - Automatically runs `/usr/bin/demo_post` against the selected driver (Power-On
      Self-Test verifying 0-ULP + GOPS across all synthesized cores).
    - Prints the staged model paths (`/usr/share/litenpu/model.pkg.bin`,
      `/usr/share/litenpu/samples.bin`) and interactive commands, then drops to
@@ -54,8 +56,8 @@ SoC alongside 1..8 parallel `LiteNPUCore` (`CommandRing v2`) engines.
 
 ## Memory Map (`boot.json` & `reserved-memory`)
 
-For a 256 MiB DDR2 target (`MAIN_RAM_BASE = 0x40000000`, `size = 0x10000000`)
-with default `--dma-pool-mb 64`:
+The build uses the target's `main_ram` region and reserves the DMA pool at its
+upper end. **Example:** for 256 MiB of RAM at `0x40000000` with a 64 MiB DMA pool:
 
 | Physical Address Range | Artifact / Region | Notes |
 |---|---|---|
@@ -65,11 +67,10 @@ with default `--dma-pool-mb 64`:
 | `0x41000000 .. 0x4bffffff` | `rootfs.cpio.gz` | Initramfs (`BusyBox` + `musl` + `liblitenpu.so` + model) |
 | `0x4c000000 .. 0x4fffffff` | `litenpu_dma` (`no-map`) | Zero-copy `reserved-memory` DMA pool (`64 MiB`) |
 
-`gen_dts.py` injects `dma-ranges = <0x00000000 0x40000000 0x10000000>;` into
-`soc { ... }` so `backend_linux_uio.c` automatically converts CPU physical
-addresses in `0x4c000000..` into 128-bit `LiteDRAMNativePort` DMA offsets
-(`0x0c000000..`), and issues VexRiscv `.word 0x0000500f` D-Cache writeback /
-invalidate instructions at DMA boundaries.
+`gen_dts.py` sets `dma-ranges` from the exported memory and DMA configuration.
+For example, if NativePort DMA addresses start at zero in the layout above,
+CPU physical address `0x4c000000` maps to DMA address `0x0c000000`. The UIO
+backend uses this mapping and handles cache maintenance at DMA boundaries.
 
 ---
 
@@ -81,10 +82,10 @@ and BusyBox artifacts live under `${LITENPU_RISCV_CACHE_DIR:-${LITENPU_BUILD_DIR
 
 | Flag | Default | Description |
 |---|---|---|
-| `--target <PATH>` | *(required)* | LiteX RISC-V Linux SoC target script (e.g. `targets/xc7k70t_litenpu_riscv_linux.py`), unless `--reuse-soc-dir` is given |
+| `--target <PATH>` | *(required)* | Compatible LiteX RISC-V Linux target script, unless `--reuse-soc-dir` is given |
 | `--reuse-soc-dir <DIR>` | — | Reuse an existing LiteX build directory (`csr.csv`, `soc.json`, `bios.bin`, `fpga.bit`) |
 | `--output-dir <DIR>` | `${LITENPU_BUILD_DIR:-build}/demo_riscv_linux` | Output bundle directory |
-| `--no-compile-gateware` | off | Elaborate SoC Verilog + `csr.csv` + `soc.json` + BIOS only; skip Vivado PnR |
+| `--no-compile-gateware` | off | Elaborate RTL and build the BIOS without generating a bitstream |
 | `--no-compile` | off | Alias for `--no-compile-gateware` |
 | `--skip-host-build` | off | Skip software compilation in `--skip-linux-image` mode |
 | `--skip-linux-image` | off | Skip OpenSBI/Linux/rootfs assembly; build SoC + userspace SW + `rv32.dts`/`.dtb` + model bundle only |
@@ -125,16 +126,20 @@ Used by `build_system_images.sh` and `build.sh`:
 
 ### 1. Build Full FPGA Bitstream + Linux Bundle
 
+Set `TARGET` to a compatible LiteX RISC-V Linux target. For example,
+`targets/xc7k70t_litenpu_riscv_linux.py` uses the companion board platform
+described in the [target guide](../../targets/README.md).
+
 ```sh
 source env.sh
 ./demo/riscv_linux/build.sh \
-    --target targets/xc7k70t_litenpu_riscv_linux.py \
+    --target "${TARGET:?Set TARGET to your RISC-V Linux target script}" \
     --features CNN \
     --num-cores 1
 ```
 
 To iterate rapidly on a custom `.onnx` model or `demo_riscv_linux.c` without
-re-running Vivado synthesis, reuse the elaborated/synthesized SoC directory:
+re-running FPGA synthesis, reuse the SoC build directory:
 
 ```sh
 ./demo/riscv_linux/build.sh \
@@ -147,28 +152,34 @@ For fast host-side software + DTS smoke builds without downloading/building Linu
 
 ```sh
 ./demo/riscv_linux/build.sh \
-    --target targets/xc7k70t_litenpu_riscv_linux.py \
+    --target "${TARGET:?Set TARGET to your RISC-V Linux target script}" \
     --no-compile-gateware \
     --skip-linux-image
 ```
 
 ### 2. Load Bitstream & Boot Linux Over Serial
 
+Use the programmer for your target. This example assumes `openFPGALoader` and
+LiteX serial boot. Set `JTAG_CABLE` to the programmer's cable name, `UART_PORT`
+to the host serial device, and `UART_BAUD` to the target's console rate.
+
 ```sh
-openFPGALoader -c digilent_hs2 build/demo_riscv_linux/fpga.bit
-litex_term /dev/ttyUSB0 --speed 115200 --serial-boot --images build/demo_riscv_linux/boot.json
+openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE}" build/demo_riscv_linux/fpga.bit
+litex_term "${UART_PORT:?Set UART_PORT}" --speed "${UART_BAUD:?Set UART_BAUD}" \
+    --serial-boot --images build/demo_riscv_linux/boot.json
 ```
 
 ### 3. Interactive Commands Inside FPGA Linux Shell
 
-After `/init` finishes loading UIO modules and running `demo_post --uri uio://`:
+After `/init` finishes the power-on self-test, use `npu://` for the default
+build or `uio://` if you built with `--npu-driver uio`. For the default build:
 
 ```sh
-demo_riscv_linux --uri uio://
-demo_riscv_linux --uri uio:// --user-buf
-demo_riscv_linux --uri uio:// --no-irq
-litenpu_diag --uri uio://
-demo_post --uri uio://
+demo_riscv_linux --uri npu://
+demo_riscv_linux --uri npu:// --user-buf
+demo_riscv_linux --uri npu:// --no-irq
+litenpu_diag --uri npu://
+demo_post --uri npu://
 ```
 
 ---
@@ -179,8 +190,8 @@ demo_post --uri uio://
 linked dynamically against `liblitenpu.so` (`Makefile`):
 
 1. **Backend Initialization & Device Open**: Calls `litenpu_linux_init()` and
-   `litenpu_open_uri(uri, &dev_cfg, &dev)` (default `uio://`; also supports
-   `mock://` on host) with `enable_irqs = true` unless `--no-irq` is passed.
+   `litenpu_open_uri(uri, &dev_cfg, &dev)` (`npu://`, `uio://`, or `mock://`
+   on a host) with `enable_irqs = true` unless `--no-irq` is passed.
 2. **Hardware Capability Discovery**: Queries `litenpu_get_num_cores(dev)` and
    `litenpu_get_core_caps(dev, core, &caps)` to inspect `tile_m/n/k`,
    `simd_k x lanes_n`, `feature_mask`, `onchip_arena_bytes`, and `dma_phys_offset`.

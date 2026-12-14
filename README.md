@@ -1,6 +1,6 @@
 # LiteNPU
 
-**LiteNPU is a configurable, quantized neural-network accelerator and deployment stack for LiteX FPGA systems.** It combines an ONNX model compiler, a reusable Migen/LiteX tile engine, a C inference runtime, and reference integrations for bare-metal, Linux, PCIe, and Zynq-class systems.
+**LiteNPU is a configurable, quantized neural-network accelerator and deployment stack for LiteX FPGA systems.** It combines an ONNX model compiler, a reusable Migen/LiteX tile engine, a C inference runtime, and reference integrations for bare-metal, Linux, PCIe, and AXI-based systems.
 
 The hardware is built once for a selected tile geometry and feature set. Changing model topology, parameters, or weights normally means compiling a new `litenpu_pkg.bin` package; it does not require synthesizing a model-specific accelerator. The fixed hardware executes a model schedule loaded at runtime, and can fall back to CPU implementations for supported graph operations that are not accelerated by the selected bitstream.
 
@@ -10,7 +10,7 @@ The hardware is built once for a selected tile geometry and feature set. Changin
 - **Model and bitstream separation.** The compiler emits a checked package with a schedule and packed weights. Hardware capabilities are recorded in SoC build artifacts and checked when the package is loaded.
 - **Configurable area and operator coverage.** `--features` selects optional pointwise, spatial, transformer, and low-bit blocks. Tile dimensions, SIMD width, output lanes, scratchpad size, and clocks are also configurable.
 - **Framework entry points.** The compiler consumes quantized ONNX graphs. The Linux C API can be used directly, and adapters are provided for ONNX Runtime and ExecuTorch to delegate supported graph regions while leaving other regions to the framework's CPU path.
-- **Multiple deployment styles.** Examples cover a bare-metal VexRiscv SoC, a RISC-V Linux SoC, a PCIe-attached accelerator, and a Zynq AXI IP export. A mock backend supports host-side software development without an FPGA.
+- **Multiple deployment styles.** Examples cover a bare-metal soft-core SoC, a RISC-V Linux SoC, a PCIe-attached accelerator, and standalone AXI IP export. A mock backend supports host-side software development without an FPGA.
 - **Bit-exact reference path.** The Python `GoldenTileEmulator`, C runtime, RTL simulations, and hardware tests provide accuracy comparisons for supported operators and configurations.
 
 LiteNPU is an integer dataflow engine. The compiler targets statically quantized ONNX graphs, including INT8/UINT8 QDQ and QLinear forms and W4A8 INT4/UINT4 weight patterns such as supported `MatMulNBits` models. The tile compute path targets INT8/UINT8 activations and INT8 or packed INT4/UINT4 weights, not general FP32/FP16 execution. Actual model compatibility depends on quantization, static shape and the operators present in the exported graph. Consult the feature matrix below and test the exact ONNX file you intend to deploy.
@@ -82,10 +82,10 @@ The compiler can read `csr.csv` or a hardware manifest so generated packages mat
 
 | Scenario | Reference | What it is for | Status in this repository |
 |---|---|---|---|
-| Bare-metal FPGA SoC | [`demo/baremetal`](demo/baremetal/README.md), [`targets/xc7k70t_litenpu_baremetal.py`](targets/xc7k70t_litenpu_baremetal.py) | Small, deterministic embedded inference; VexRiscv runtime; external Wishbone masters can feed batches through the demo bridge. | Reference build and demo are present. |
-| RISC-V Linux on FPGA | [`demo/riscv_linux`](demo/riscv_linux/README.md), [`targets/xc7k70t_litenpu_riscv_linux.py`](targets/xc7k70t_litenpu_riscv_linux.py) | Self-contained Linux userspace, C library, UIO or platform driver, model sessions, and framework adapters. | Linux image and demo build flows are present. |
-| Linux host over PCIe | [`demo/pcie_linux`](demo/pcie_linux/README.md), [`targets/xc7k70t_litenpu_pcie.py`](targets/xc7k70t_litenpu_pcie.py) | Host-controlled FPGA card, kernel driver, DMA buffer objects, multi-session inference, ONNX Runtime and ExecuTorch integrations. | Reference XC7K70T target and host stack are present; board/host PCIe setup is platform dependent. |
-| Zynq PS/PL | [`demo/zynq_linux/build.sh`](demo/zynq_linux/build.sh), [`targets/zynq_litenpu_axi.py`](targets/zynq_litenpu_axi.py) | Export a standalone AXI4 accelerator IP for integration with Zynq PS DDR or PL-local DDR. | Generic IP exporter is present; Vivado block design, device tree, and board validation depend on the chosen Zynq board. |
+| Bare-metal FPGA SoC | [`demo/baremetal`](demo/baremetal/README.md) | Small, deterministic embedded inference; external Wishbone masters can feed batches through the demo bridge. | Firmware build, hardware self-test, and batch-feeder demo. |
+| RISC-V Linux on FPGA | [`demo/riscv_linux`](demo/riscv_linux/README.md) | Linux userspace, C library, UIO or platform driver, model sessions, and framework adapters. | Linux image and demo build flow. |
+| Linux host over PCIe | [`demo/pcie_linux`](demo/pcie_linux/README.md) | Host-controlled accelerator, DMA buffer objects, multi-session inference, ONNX Runtime and ExecuTorch integrations. | Reference endpoint, kernel driver, and host applications. |
+| Processor/FPGA AXI integration | [AXI export demo](demo/zynq_linux/build.sh) | Export standalone AXI4 accelerator IP for integration with a processor memory system. | RTL exporter; the platform integration supplies clocks, memory, interrupt wiring, and device tree. |
 | Host development | `driver/backends/backend_mock.c`, `bench/` | Compile packages, exercise the runtime API, and compare outputs without programming hardware. | Mock backend and software verification tools are present. |
 
 All platform walkthroughs and feature-specific demo options are collected in [`demo/README.md`](demo/README.md).
@@ -94,7 +94,7 @@ All platform walkthroughs and feature-specific demo options are collected in [`d
 
 ### 1. Prepare the environment
 
-LiteNPU is a Python package in a flat repository layout (`import litenpu`). The compiler needs Python 3.10+, LiteX/Migen, NumPy, ONNX, and ONNX Runtime. FPGA builds additionally need the selected vendor toolchain and the relevant LiteX board/platform dependencies. The three XC7K70T targets in this repository import the companion `boards.platforms.xc7k70t_hyvision_pcie_opt01` platform, which is maintained in the parent workspace and is not included here; provide that platform or adapt the targets to a board available in your LiteX installation. BIOS builds also need RISC-V GCC. Linux driver builds need a C toolchain and, for the kernel module, matching Linux kernel headers.
+LiteNPU is a Python package in a flat repository layout (`import litenpu`). The compiler needs Python 3.10+, LiteX/Migen, NumPy, ONNX, and ONNX Runtime. FPGA builds additionally need a LiteX platform/target for the selected system and its vendor toolchain. The target scripts in this repository are concrete reference examples, not prerequisites for using the compiler, runtime, or SoC integration API on another LiteX platform. Some example targets depend on companion platform files maintained outside this repository. BIOS builds also need a RISC-V GCC toolchain. Linux driver builds need a C toolchain and, for the kernel module, matching Linux kernel headers.
 
 ```sh
 git clone https://github.com/tongchen126/LiteNPU.git
@@ -107,17 +107,17 @@ For optional FPGA synthesis, make the vendor tools available on `PATH` or config
 
 ### 2. Build a LiteX target
 
-Choose the target that matches the system you are building. This example elaborates/builds the bare-metal XC7K70T SoC with the default CNN feature preset and a 16×16×16 tile:
+Choose a target for your system from the [reference examples](targets/README.md), or integrate `add_litenpu()` into your own LiteX target. Set `TARGET` to the path of that target script. This command illustrates a target that exposes LiteNPU's tile geometry options:
 
 ```sh
-python3 targets/xc7k70t_litenpu_baremetal.py \
+python3 "${TARGET:?Set TARGET to your LiteX target script}" \
   --features CNN \
   --tile-m 16 --tile-n 16 --tile-k 16 \
   --simd-k 8 --lanes-n 8 \
-  --build --output-dir build/soc_xc7k70t
+  --build --output-dir build/soc --csr-csv build/soc/csr.csv
 ```
 
-For a quick elaboration without running the vendor synthesis flow, use LiteX's `--no-compile` option as supported by the target. Board-specific clock, DDR, UART, PCIe, and programmer settings belong to the selected target script. Inspect `python3 targets/<target>.py --help` for the exact options.
+For a quick elaboration, use LiteX's `--no-compile` option where supported. Run `python3 "$TARGET" --help` for the target's memory, clock, host interface, and programming options.
 
 ### 3. Compile an ONNX model
 
@@ -126,7 +126,7 @@ The source model should be a quantized ONNX graph supported by the frontend (com
 ```sh
 python3 compiler/cli.py \
   --model path/to/model_int8_qdq.onnx \
-  --hw-dir build/soc_xc7k70t \
+  --hw-dir build/soc \
   --output build/model.pkg.bin \
   --meta-json build/model.meta.json
 ```
@@ -140,48 +140,15 @@ python3 demo/pcie_linux/run_onnx.py --default-mnist --uri mock:// --verify-only
 
 ### 4. Run on an FPGA
 
-For the Linux PCIe reference flow, build the target and userspace stack, load the bitstream into volatile FPGA SRAM, bind the kernel module, then run the example model. Exact PCIe device and kernel-module steps are in the [PCIe demo guide](demo/pcie_linux/README.md).
-
-```sh
-./demo/pcie_linux/build.sh \
-  --target targets/xc7k70t_litenpu_pcie.py \
-  --features CNN
-
-# Reload the bitstream into volatile SRAM, selecting the endpoint BDF shown by lspci:
-PCI_BDF="0000:01:00.0" # replace with the LiteNPU endpoint from lspci
-sudo bash deploy/pcie_reload.sh \
-  --bitstream build/demo_pcie_linux/fpga.bit \
-  --bdf "${PCI_BDF}"
-sudo insmod build/demo_pcie_linux/litenpu_npu.ko
-python3 demo/pcie_linux/run_onnx.py --default-mnist --uri npu://0
-```
-
-For a bare-metal workflow (no Linux host driver), build with the demo script and load using LiteX serial boot:
+Pass the target script to the wrapper for your deployment scenario. For example, with `TARGET` set to a compatible bare-metal target:
 
 ```sh
 ./demo/baremetal/build.sh \
-  --target targets/xc7k70t_litenpu_baremetal.py \
+  --target "${TARGET:?Set TARGET to your bare-metal target script}" \
   --features CNN
-
-openFPGALoader -c digilent_hs2 build/demo_baremetal/fpga.bit
-litex_term /dev/ttyUSB0 --speed 115200 --serial-boot \
-  --images build/demo_baremetal/boot.json
 ```
 
-The build script's actual output directory and required board arguments can be changed with `--output-dir` and target options. See [`demo/baremetal/README.md`](demo/baremetal/README.md) before adapting its UART and memory assumptions.
-
-### Selecting or adding a target
-
-Use `--target <path/to/target.py>` with deployment/demo build scripts, or directly invoke the selected target. The repository targets are:
-
-| Target file | System form | Key options |
-|---|---|---|
-| `targets/xc7k70t_litenpu_baremetal.py` | XC7K70T, bare-metal VexRiscv, DDR2 NativePort | `--ddram-width`, `--features`, tile geometry, `--num-cores`, `--npu-clk-freq` |
-| `targets/xc7k70t_litenpu_riscv_linux.py` | XC7K70T, VexRiscv-SMP/Linux, DDR2 NativePort | Same accelerator settings plus Linux CPU/interrupt configuration |
-| `targets/xc7k70t_litenpu_pcie.py` | XC7K70T, PCIe Gen2 host endpoint and DDR2 | `--nlanes`, `--features`, `--num-cores`, `--npu-clk-freq` |
-| `targets/zynq_litenpu_axi.py` | Generic Zynq/ZynqMP AXI4 IP export | `--dma-bus-width`, `--mem-is-device-local`, `--features`, tile geometry |
-
-To port to another LiteX SoC, call `add_litenpu()` from its target, connect the suitable memory/DMA path, and build into an output directory. The compiler, package format, runtime, and bundler consume the generated build metadata; they do not need to import the board target.
+Program the FPGA and use the generated `boot.json` with LiteX serial boot as described in the [bare-metal guide](demo/baremetal/README.md). For Linux, follow the [RISC-V Linux](demo/riscv_linux/README.md) or [PCIe Linux](demo/pcie_linux/README.md) guide for the corresponding boot and inference commands. See the [target guide](targets/README.md) for platform dependencies and porting details.
 
 ## Hardware feature and model mapping
 
@@ -194,8 +161,6 @@ To port to another LiteX SoC, call `add_litenpu()` from its target, connect the 
 | `SPATIAL2D` / `0x02` | On-the-fly 2D sliding-window and line-buffer engine | Spatial and dilated Conv2D, depthwise Conv2D, MaxPool, AvgPool and GlobalAvgPool | LeNet-like pooled CNNs, MobileNetV1-style depthwise graphs; pair with `POINTWISE` for common residual/activation CNNs |
 | `TRANSFORMER` / `0x04` | Tile transpose/BMM and row reduction engine | Dynamic activation BMM, 2D transpose, LayerNorm, RMSNorm, row Softmax | Transformer primitives; practical sequence models normally use `SEQ_TF`, and vision-attention models normally use `VIT` |
 | `LOWBIT` / `0x08` | Online packed-weight unpacker and group-wise scaling | W4A8 GEMM/Conv with INT4 or UINT4 weights, per-channel or supported group quantization | W4A8 MLP/CNN/Transformer blocks; combine with the other flags required by each model |
-
-The rows below are commonly used presets. Resource counts are from a **full LiteX XC7K70T-FBG676 SoC build at 100 MHz** with DDR2 and the reference tile/PE configuration. Counts include the SoC, memory controller/PHY, CPU, and enabled logic; they are not portable per-feature costs and will change with tool version, target, clocks, scratchpad, and tile geometry. Percentages use that XC7K70T device's 41,000 Slice LUT and 240 DSP48E1 budgets.
 
 Representative trained/exported or benchmarked model families and their minimum feature sets are shown below. “Hardware accelerated” means the operators accepted by the compiler for the stated feature configuration; it does not imply every layer in every export runs in the tile. Exact graph patterns, static shapes, quantization, and any CPU fallback must be checked for the ONNX file being deployed.
 
@@ -212,6 +177,10 @@ Representative trained/exported or benchmarked model families and their minimum 
 | W4A8 BERT/LLaMA block or W4A8 CNN | `SEQ_TF+LOWBIT` (`0x0D`) or `CNN+LOWBIT` (`0x0B`) | Same respective graph operations with packed INT4/UINT4 weights on eligible layers. |
 
 The model examples are compatibility guides, not a claim that every checkpoint or export in that family is fully hardware-executed. For instance, bilinear resize, dynamic shapes, unsupported normalizations, some multi-output graphs, and out-of-range row/window sizes can require graph changes or CPU work. Check each graph against the supported ONNX operator extractors under `compiler/onnx_frontend/`, then inspect the compiler's per-layer hardware flags and runtime fallback counts.
+
+### Resource and throughput example: XC7K70T
+
+These full-SoC measurements use an XC7K70T reference build at 100 MHz with a 16×16×16 tile, `SIMD_K=8`, `LANES_N=8`, and external DDR. Counts include the CPU, memory controller/PHY, and other SoC logic. Percentages are relative to the example device's 41,000 LUTs and 240 DSP48E1s; area and achievable clock depend on the selected platform, tile configuration, and toolchain.
 
 | Preset (`--features`) | Mask | Typical models with hardware-accelerated supported layers | Slice LUTs (util.) | DSP48E1 (util.) | FFs | BRAM36 / BRAM18 | Peak array rate at 100 MHz | Array peak / SoC area (GOPS/k LUT, GOPS/DSP) |
 |---|---:|---|---:|---:|---:|---:|---:|---:|
@@ -235,22 +204,11 @@ useful MACs / padded MAC slots
 
 For example, one `13×10×11` GEMM on a `16×16×16` tile has `34.9%` useful MAC slots before accounting for memory, dispatch, or any additional sub-tile effects. Larger batches and matrix dimensions aligned to the tile generally improve this ratio. The compiler summary and hardware runner distinguish logical and padded operation counts.
 
-For the XC7K70T `SIMD_K=8`, `LANES_N=8` array at 100 MHz, the INT8 peak is 12.8 GOPS. The project reports 10.93–11.68 GOPS on W8A8 hardware workloads (85–91% of that peak), and 13.71–14.43 GOPS on W4A8 workloads (54–56% of the 25.6 GOPS array peak). W4A8 exceeds the W8A8 absolute throughput while reducing weight storage/traffic. These are measured hardware workload rates, not whole-model throughput; each range depends on matrix shape and memory behavior.
+For the reference `SIMD_K=8`, `LANES_N=8` array at 100 MHz, the INT8 peak is 12.8 GOPS. A measured hardware example reports 10.93–11.68 GOPS on W8A8 workloads (85–91% of that peak), and 13.71–14.43 GOPS on W4A8 workloads (54–56% of the 25.6 GOPS array peak). W4A8 exceeds the W8A8 absolute throughput while reducing weight storage/traffic. These are workload measurements on the reference implementation, not whole-model predictions for another platform.
 
-For physical-area context, the full-SoC synthesis counts correspond to the following share of the XC7K70T's 41,000 Slice LUT and 240 DSP48E1 budgets:
+The example builds had positive timing slack at the 100 MHz constraint. The `FULL` preset used 227 of 240 DSP48E1s on this device. Synthesize and time your target to check available resources and clock headroom.
 
-| Feature set | Full SoC Slice LUTs (% device) | DSP48E1 (% device) |
-|---|---:|---:|
-| `CORE_BASE` | 13,325 (32.5%) | 116 (48.3%) |
-| `CNN` | 22,901 (55.9%) | 157 (65.4%) |
-| `SEQ_TF` | 25,577 (62.4%) | 171 (71.3%) |
-| `VIT` | 29,250 (71.3%) | 189 (78.8%) |
-| `CNN+LOWBIT` | 29,498 (72.0%) | 195 (81.3%) |
-| `FULL` | 35,054 (85.5%) | 227 (94.6%) |
-
-The same build set used the FF and BRAM counts shown above, with positive timing slack at the 100 MHz constraint. The `FULL` case used 227 of 240 DSP48E1s, leaving little DSP headroom. These numbers represent the reference full-SoC builds; synthesize and time the exact target to determine fit.
-
-Representative end-to-end measurements on the XC7K70T at 100 MHz show the effect of selecting hardware blocks that match a workload:
+Representative end-to-end measurements from the reference implementation at 100 MHz show the effect of selecting hardware blocks that match a workload. These are explicitly example-board results:
 
 | Workload | `CORE_BASE` | Mapped feature set | Measured E2E | Speedup |
 |---|---:|---|---:|---:|
@@ -263,7 +221,7 @@ Representative end-to-end measurements on the XC7K70T at 100 MHz show the effect
 
 These E2E figures use the reference benchmark workloads and baseline configuration; they are examples, not a prediction for a different ONNX export, board, clock, memory, or driver.
 
-For the reference array (`SIMD_K=8`, `LANES_N=8`), INT8 performs 64 MACs/cycle, or 128 integer operations/cycle when multiply and add count as two operations: **12.8 GOPS at 100 MHz**. The LOWBIT W4A8 path can process 128 MACs/cycle, giving a theoretical **25.6 GOPS at 100 MHz** and half-size weight storage versus 8-bit weights. These are compute-array peaks, not end-to-end network throughput. DMA bandwidth, tile padding, dispatch, and CPU work reduce application rates. On XC7K70T, a separate `FULL` 133.33 MHz implementation was reported with 206 DSP48E1 and 34.13 GOPS W4A8 array peak; reproduce results for your exact build before using them as a design budget.
+For the reference array (`SIMD_K=8`, `LANES_N=8`), INT8 performs 64 MACs/cycle, or 128 integer operations/cycle when multiply and add count as two operations: **12.8 GOPS at 100 MHz**. The LOWBIT W4A8 path can process 128 MACs/cycle, giving a theoretical **25.6 GOPS at 100 MHz** and half-size weight storage versus 8-bit weights. These are compute-array peaks, not end-to-end network throughput. DMA bandwidth, tile padding, dispatch, and CPU work reduce application rates. One separately timed `FULL` implementation on the reference XC7K70T example closed at 133.33 MHz with 206 DSP48E1 and 34.13 GOPS W4A8 peak; this is a reference result, not a requirement or prediction for other boards.
 
 ### Choosing a preset
 
@@ -410,14 +368,14 @@ Replace the zero-filled input with data in the input dtype/layout described by t
 | Directory | Contents |
 |---|---|
 | `compiler/` | ONNX frontend, graph IR, feature-aware lowering, package writer, emulator, and compiler CLI. |
-| `core/` | Migen/LiteX tile datapath, optional compute engines, command ring, and CSR definitions. |
+| [`core/`](core/README.md) | Migen/LiteX tile datapath, optional compute engines, command ring, and CSR definitions. |
 | `frontend/` | Strided TensorDMA interfaces and bus adapters. |
-| `soc/` | LiteX integration helper, accelerator wrapper, and PCIe memory/interrupt bridges. |
-| `targets/` | Board/system-specific LiteX SoC scripts; outputs form the build contract for other tools. |
+| [`soc/`](soc/README.md) | LiteX integration helper, accelerator wrapper, and PCIe memory/interrupt bridges. |
+| [`targets/`](targets/README.md) | Example LiteX SoC scripts, AXI export, and porting guide. |
 | `software/` | Portable C runtime and scheduler sources, HALs, and PCIe boot ROM. |
-| `driver/` | Public C library, Linux backends, kernel driver, diagnostics, and driver build files. |
+| [`driver/`](driver/README.md) | Public C library, Linux backends, kernel driver, diagnostics, and driver build files. |
 | `adapters/` | ONNX Runtime custom-op/partitioning and ExecuTorch AOT/runtime integrations. |
-| `demo/` | End-to-end bare-metal, RISC-V Linux, PCIe Linux, and Zynq-oriented examples. |
+| `demo/` | End-to-end bare-metal, RISC-V Linux, PCIe Linux, and AXI integration examples. |
 | `deploy/` | Hardware artifact collection, model bundling, UART transport, and PCIe reload helper. |
 | `bench/` | Model/workload fixtures, cross-backend runners, hardware tests, and profiler. |
 | `test/` | Unit/regression tests, multi-tier verification harness, and scheduler firmware source. |

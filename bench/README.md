@@ -60,15 +60,17 @@ python3 bench/runners/cli.py \
   --output-dir build/bench_sw_report
 ```
 
-### Real-Silicon Evaluation on Any LiteNPU Board (`emulator` + `c_sw` + `fpga`, SRAM `--load`)
+### Hardware Evaluation (`emulator` + `c_sw` + `fpga`)
+
+Use an artifact directory from a target that supports UART serial boot and the `LXSL` scheduler. In this example, `HW_DIR` points to that directory, `UART_PORT` and `UART_BAUD` match the target, and `JTAG_CABLE` names the `openFPGALoader` programmer. Omit `--load` and `--cable` if you have already programmed the FPGA.
+
 ```sh
 python3 bench/runners/cli.py \
   --backends emulator,c_sw,fpga \
   --levels 1,2,3 \
-  --hw-dir build/hw_full \
-  --port /dev/ttyUSB0 \
-  --baud 115200 \
-  --cable digilent_hs2 \
+  --hw-dir "${HW_DIR:?Set HW_DIR to the hardware artifact directory}" \
+  --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}" \
+  --cable "${JTAG_CABLE:?Set JTAG_CABLE}" \
   --compare-cmd-ring \
   --load \
   --output-dir build/bench_fpga_report
@@ -80,5 +82,5 @@ python3 bench/analyze_bottlenecks.py \
   --suite step10 \
   --hw-builds-dir build/hw_builds \
   --work-dir build/perf_analysis \
-  --port /dev/ttyUSB0
+  --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}"
 ```
