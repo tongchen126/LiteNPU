@@ -6,6 +6,13 @@ LiteNPU gives you a reusable Migen/LiteX tile engine, an ONNX model compiler, a 
 
 Instead of re-synthesizing a new FPGA bitstream every time you tweak a model or retrain weights, you build the hardware once for a chosen tile size and feature set. From there, deploying a different network means compiling a new LiteNPU package image (standalone `.pkg.bin`, or package bytes embedded by a framework adapter) and loading it at runtime—with automatic CPU fallbacks for any supported graph ops left out of your bitstream.
 
+**Where to start:**
+- **Pick a demo for your setup:** [Pick your deployment style](#pick-your-deployment-style)
+- **Bring LiteNPU up on your board:** [Porting to a new board](#porting-to-a-new-board)
+- **Check supported models & verified ops:** [`docs/feature_compatibility_matrix.md`](docs/feature_compatibility_matrix.md)
+- **Integrate LiteNPU into your existing FPGA design:** [`docs/api_fpga.md`](docs/api_fpga.md)
+- **Call LiteNPU directly from Linux (without ONNX Runtime or ExecuTorch):** [`docs/api_software.md`](docs/api_software.md)
+
 ## Architecture
 
 ```mermaid
