@@ -99,7 +99,7 @@ python3 test/model_matrix/run_matrix.py \
 
 ## 3. Verified model matrix
 
-Legend: **Mask** = minimum feature preset; **Verified** lists the simulation tiers that passed bit-exact checks for the proxy; **Est.** is the first-order **16×16 @ 133 MHz** estimate (FPS for CNN rows, inferences/s otherwise; LLM decode tok/s is in [`performance_estimation.md`](performance_estimation.md)). Reference row numbers point to `doc/20261211_edge_model_feature_matrix.md`.
+Legend: **Mask** = minimum feature preset; **Verified** lists the simulation tiers that passed bit-exact checks for the proxy; **Est.** is the first-order **16×16 @ 133 MHz** estimate (FPS for CNN rows, inferences/s otherwise; LLM decode tok/s is in [`performance_estimation.md`](performance_estimation.md)). Reference row numbers point to `doc/20261211_edge_model_feature_matrix.md`. **The speed is only an estimate, as actual performance is limited by both the hardware and software stacks.**
 
 | # | Family | Representative models | Mask | Proxy graph | Verified | Est. @16×16/133 MHz | Notes |
 |---:|---|---|---|---|---|---:|---|
