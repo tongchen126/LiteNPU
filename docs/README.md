@@ -16,6 +16,13 @@ organized by *what a user is trying to do*.
 | [`verification_guide.md`](verification_guide.md) | Contributors, verification engineers | The tiered verification strategy (`ir` → `emulator` → `c_sw` → `xsim` → silicon), the new model-matrix suite, and how to reproduce evidence without using slow Python `migen.sim`. |
 | [`deployment_workflow.md`](deployment_workflow.md) | Application / system integrators | End-to-end build → compile → bundle → program → verify flow, with artifact contracts and troubleshooting. |
 
+## Before you start
+
+Set up the Python environment and toolchains first. [Prepare the environment](../README.md#1-prepare-the-environment)
+in the root README covers the virtual environment (PEP 668), the LiteX ecosystem packages, the
+required `pythondata-*` packages, and the RISC-V/host toolchains. The commands in this directory
+assume that environment is active.
+
 ## Conventions
 
 - Commands assume the Python environment is active (`source env.sh`) and that optional toolchains

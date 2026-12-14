@@ -14,7 +14,7 @@
 | `rk_xcku5p_litenpu_pcie.py` | RK-XCKU5P; Gen3 x4 endpoint and self-test ROM | Host MMIO/DMA/MSI and 2 GiB device DDR4 | Linux host-controlled accelerator card. |
 | `zynq_litenpu_axi.py` | Generic Zynq-7000 / Zynq UltraScale+ AXI IP exporter | AXI-Lite CSRs and AXI4 DMA master | Export `zynq_litenpu_axi.v` for Vivado block design or RTL integration. |
 
-The three XC7K70T examples use a companion board platform supplied by the parent LiteX workspace, which is not bundled here. The AXI IP exporter is generic at the RTL interface, but its included SoC wrapper demonstrates a Zynq-style integration. Clock/reset, AXI interconnect, processor-visible memory, interrupts, and device tree must be connected for the actual system. The repository has a processor/FPGA Linux build helper, but a turnkey block design/device-tree package for a particular board is not provided.
+Reference targets import platforms from `litex-boards` where available. If a target needs a platform that is not upstream, the target itself documents the dependency; do not assume a parent workspace layout. The AXI IP exporter is generic at the RTL interface, but its included SoC wrapper demonstrates a Zynq-style integration. Clock/reset, AXI interconnect, processor-visible memory, interrupts, and device tree must be connected for the actual system. The repository has a processor/FPGA Linux build helper, but a turnkey block design/device-tree package for a particular board is not provided.
 
 ## Build examples
 
@@ -39,7 +39,9 @@ The board runs `sys` at 100 MHz by default. The fixed 32-bit DDR4 interface give
 
 ### XC7K70T and Zynq
 
-**Example only:** elaborate and build the bare-metal XC7K70T reference target, when its companion platform is available:
+Reference board targets depend on the platform modules their target files import (see each module header); they are not generic board-independent targets. Install a matching `litex-boards` revision when the platform is available upstream. The Zynq exporter below is self-contained and only emits RTL.
+
+**Example only:** elaborate and build the bare-metal XC7K70T reference target once its platform module is importable:
 
 ```sh
 source env.sh
@@ -70,7 +72,7 @@ python3 targets/zynq_litenpu_axi.py \
   --build --output-dir build/target_zynq_ip
 ```
 
-**Example only:** build the PCIe reference SoC (requires its companion platform and the appropriate FPGA toolchain):
+**Example only:** build the PCIe reference SoC (requires the platform its target imports and the appropriate FPGA toolchain):
 
 ```sh
 python3 targets/xc7k70t_litenpu_pcie.py \
@@ -98,7 +100,7 @@ The valid geometry depends on DMA width, tile alignment, and optional features. 
 
 ## Target output is the interface
 
-LiteX output directories typically include `csr.csv`, `soc.json`, `gateware/`, and BIOS/software artifacts. `add_litenpu()` adds LiteNPU constants including tile geometry, SIMD width, DMA bus width, feature mask, dtype mask, engine count, arena size, and memory address information. Keep those files with the bitstream and model package.
+LiteX output directories typically include `csr.csv`, a CSR JSON (`csr.json` by default, or `soc.json` when the target/wrapper passes `--csr-json`), `gateware/`, and BIOS/software artifacts. `add_litenpu()` adds LiteNPU constants including tile geometry, SIMD width, DMA bus width, feature mask, dtype mask, engine count, arena size, and memory address information. Keep those files with the bitstream and model package.
 
 The later stages can then use the directory without importing the target:
 
@@ -114,12 +116,12 @@ python3 deploy/build_hw.py --soc-dir build/target_baremetal \
 
 ## Adding a new board
 
-Everything the tools, firmware and kernel driver need to know about a board travels through the target's LiteX output directory; none of it is re-typed in `compiler/`, `deploy/`, `bench/`, `software/` or `driver/`. A new `targets/<board>_litenpu_*.py` honours this contract (enforced for **every** `targets/*.py` by `test/test_targets_contract.py`, which elaborates each target with `--no-compile` and checks the generated files):
+Everything the tools, firmware and kernel driver need to know about a board travels through the target's LiteX output directory; none of it is re-typed in `compiler/`, `deploy/`, `bench/`, `software/` or `driver/`. A new `targets/<board>_litenpu_*.py` honours this contract (enforced for **every** `targets/*.py` by `test/test_targets_contract.py`, which elaborates each available target with `--no-compile`, skipping targets whose platform is not installed, and checks the generated files):
 
 | Contract item | What the target does | Checked in the build output |
 |---|---|---|
 | System Monitor | After `soc.xadc = S7SystemMonitor()` / `USPSystemMonitor()`, call `add_litenpu_sysmon_constants(soc)` (`litenpu.soc`). It copies the LiteX `xadc_hwmon_*` values into `LITENPU_XADC_{TEMP_SCALE,TEMP_OFFSET,ADC_DIVISOR,VOLTAGE_SCALE,VOLTAGE_DIVISOR}`. Never hand-copy conversion factors. | All five constants in `soc.h`, equal to `csr.csv` `xadc_hwmon_*`, whenever an `xadc` bank exists. |
-| JTAG cable | `add_litenpu_jtag_cable(soc, "<openFPGALoader cable>")` (`LITENPU_JTAG_CABLE`). Currently `digilent_hs2` (XC7K70T) and `ft2232` (RK-XCKU5P). Targets that are never loaded over JTAG (the Zynq AXI IP exporter) are listed explicitly in `_JTAG_CABLE_EXEMPT` of the contract test. | `csr.csv` `litenpu_jtag_cable` and `soc.h`; `deploy/build_hw.py` writes `jtag_cable` to `hw_manifest.json`. |
+| JTAG cable | `add_litenpu_jtag_cable(soc, "<openFPGALoader cable>")` (`LITENPU_JTAG_CABLE`): the cable is a property of the board target, not of the downstream tools. Targets that are never loaded over JTAG (the Zynq AXI IP exporter) are listed explicitly in `_JTAG_CABLE_EXEMPT` of the contract test. | `csr.csv` `litenpu_jtag_cable` and `soc.h`; `deploy/build_hw.py` writes `jtag_cable` to `hw_manifest.json`. |
 | PCIe BAR0 CSR map | PCIe targets use `csr_map = litenpu_pcie_csr_map(board_gpio="<bank>")` (`litenpu.soc`), the one map pinned by `driver/kernel/bus/npu_pci.c`: core0 `0x2000`, `pcie_dma0` `0x2800`, `pcie_msi` `0x3000`, `pcie_phy` `0x3800`, `vram_dma` `0x5800`, `litenpu1..7` from `0x8000` in `0x800` steps. Only slot 14 (`0x7000`, `switches`/`buttons`) is board specific. | Bank and register offsets in `csr.csv` equal the shared map and the `NPU_PCI_*` defines in `npu_pci.c`. |
 | PCIe device ID | Chosen by the PHY (`S7PCIEPHY`: `0x7020 + lanes`; `USPPCIEPHY`: `0x9020/0x9030/0x9040 + lanes`). Enumeration precedes any CSR access, so the ID must be listed in `npu_pci_ids[]` of the kernel driver. | The `CONFIG.Device_ID` / `CONFIG.PF0_DEVICE_ID` of the generated IP tcl is in `npu_pci_ids[]`. |
 | Parser style | `LiteXArgumentParser`, `choices=` before `help=`, aligned `help=` columns. | `check_target_parser_style.py` / `check_target_parser_alignment.py` from `litex-boards`. |
@@ -137,7 +139,7 @@ python3 -m unittest test.test_targets_contract -v
 1. Start with that board's LiteX platform and SoC target; initialize clock/reset, CPU (if used), CSR bus, and memory.
 2. Call `add_litenpu(self, mode="auto", ...)` after the relevant SoC buses/memory are ready. For SDRAM, NativePort is generally preferred for tensor traffic; provide a real memory interface for AXI systems.
 3. Decide how host software will access CSRs, DMA memory, interrupts and cache maintenance. Export the needed device-tree or userspace metadata for Linux.
-4. Build to a clean output directory and preserve `csr.csv`/`soc.json`/manifest artifacts. Satisfy the contract in [Adding a new board](#adding-a-new-board) (System Monitor constants, JTAG cable, and, for PCIe, the shared CSR map and a driver-matched device ID).
+4. Build to a clean output directory and preserve `csr.csv`, the CSR JSON (`csr.json`/`soc.json`), and manifest artifacts. Satisfy the contract in [Adding a new board](#adding-a-new-board) (System Monitor constants, JTAG cable, and, for PCIe, the shared CSR map and a driver-matched device ID).
 5. Compile a supported quantized model against that output directory, verify with the emulator/C runtime, then test the exact board path.
 
 Treat the XC7K70T and Zynq target files as implementation examples: physical address offsets, cache policy, DMA address width, clocks, reset sequencing, and interrupt semantics must be set for the target system.

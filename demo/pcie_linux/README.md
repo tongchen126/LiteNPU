@@ -52,18 +52,19 @@ Key hardware/driver invariants:
 
 ## Prerequisites & Environment
 
-Always start by sourcing `env.sh` from the repository root (loads optional `.env.local`, defaults `LITENPU_BUILD_DIR=build`, and defines `litenpu_source_vivado`):
+Prepare the Python/LiteX environment once as described in [Prepare the environment](../../README.md#1-prepare-the-environment), then source `env.sh` from the repository root (loads optional `.env.local`, defaults `LITENPU_BUILD_DIR=build`, and defines `litenpu_source_vivado`):
 
 ```sh
 source env.sh
 ```
 
+- **Python/LiteX environment**: the virtual environment from the repository bootstrap, containing LiteX, the platform package used by the target (`litex-boards` or a target-supplied platform), and matching `pythondata-*` packages.
 - **Host C/C++ toolchain**: `gcc`, `g++`, `make`, `ar`, `cmake`, `pkg-config`.
 - **Linux kernel headers** (required for `litenpu_npu.ko`):
   - Verify `/lib/modules/$(uname -r)/build` exists (or pass `KDIR=<path>` to `make` / `build.sh`, or `--skip-kmod` when building userspace only).
 - **FPGA JTAG & PCIe utilities**: `openFPGALoader` and `lspci` (`pciutils`).
-- **Gateware / Boot ROM toolchain** *(when building the target; skipped with `--reuse-soc-dir`)*: Use the selected target's FPGA toolchain and firmware compiler. For example, the supplied LitePCIe target uses Vivado (`LITEX_ENV_VIVADO` in `.env.local` or `vivado` on `PATH`) and `riscv64-unknown-elf-gcc` for `software/pcie_boot_rom/`.
-- **Python 3.10+ ML stack**: `numpy`, `onnx`, and `onnxruntime` (required for `run_onnx.py`, package generation, and Python `run_ort_litenpu.py`).
+- **Gateware / Boot ROM toolchain** *(when building the target; skipped with `--reuse-soc-dir`)*: Use the selected target's vendor FPGA toolchain (make it available on `PATH` or through `LITEX_ENV_VIVADO`) and `riscv64-unknown-elf-gcc` for `software/pcie_boot_rom/`. Tool names and versions depend on the target.
+- **Python 3.10+ ML stack**: `numpy`, `onnx`, and `onnxruntime` in the same environment (required for `run_onnx.py`, package generation, and Python `run_ort_litenpu.py`).
 - **Optional C++ ONNX Runtime SDK**: `libonnxruntime-dev` discoverable via `pkg-config libonnxruntime`, or set `ORT_INCLUDE_DIR` + `ORT_LIB_DIR` when building `ort_runner`. *(Note: building `liblitenpu_ort.so` and the C99 runner `ort_plugin_runner_c` does **not** require external ORT headers.)*
 - **Optional ExecuTorch `.pte` environment**: Isolate PyTorch + ExecuTorch inside `${LITENPU_BUILD_DIR:-build}/et_venv` and checkout ExecuTorch under `${LITENPU_BUILD_DIR:-build}/executorch_src` so the base environment remains untouched.
 
@@ -75,7 +76,7 @@ Keep all temporary, cache, and build outputs under `${LITENPU_BUILD_DIR:-build}`
 
 ### 1. Build a PCIe Bitstream
 
-Set `TARGET` to a compatible PCIe target. For example, `targets/xc7k70t_litenpu_pcie.py` builds the reference Gen2 endpoint when its companion board platform is available. Check `python3 "$TARGET" --help` for supported clock, link, and memory settings.
+Set `TARGET` to a compatible PCIe target. A target either uses a platform provided by `litex-boards` or supplies its own platform; the [target guide](../../targets/README.md) lists the reference examples and their dependencies. Check `python3 "$TARGET" --help` for supported clock, link, and memory settings.
 
 ```sh
 source env.sh
@@ -158,7 +159,7 @@ source env.sh
 | `--samples <N>` | `4` | Number of golden samples generated in `samples.bin` |
 | `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
 | `--num-cores <N>` | `1` | Parallel `TileEngine` instances (`1..8`) forwarded to `<TARGET_PY>` |
-| `--tile-m` / `--tile-n` / `--tile-k` | `16` | Output-stationary tile dimensions forwarded to `<TARGET_PY>` |
+| `--tile-m` / `--tile-n` / `--tile-k` | target-defined | Output-stationary tile dimensions forwarded to `<TARGET_PY>`; each target chooses its own defaults (not universally `16`) |
 | `--simd-k` / `--lanes-n` | `8` | Inner SIMD width and parallel PE lanes forwarded to `<TARGET_PY>` |
 | `--onchip-arena-kb <KB>` | `64` | On-chip BRAM activation scratchpad in KiB (`0` disables) |
 | `--norm-max-row-bytes <BYTES>` | `4096` | `NormReduceEngine` max row buffer width in bytes |

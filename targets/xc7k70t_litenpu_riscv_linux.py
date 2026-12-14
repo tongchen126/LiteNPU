@@ -32,7 +32,7 @@ if importlib.util.find_spec("litenpu") is None:
     sys.modules["litenpu"] = _mod
     _spec.loader.exec_module(_mod)
 
-from boards.platforms import xc7k70t_hyvision_pcie_opt01
+from litex_boards.platforms import hyvision_pcie_opt01_revf
 
 from litex.soc.cores.cpu.vexriscv_smp import VexRiscvSMP
 from litex.soc.integration.builder import Builder
@@ -80,7 +80,7 @@ LiteNPUSoC = LiteNPURISCVLinuxSoC
 
 def main():
     from litex.build.parser import LiteXArgumentParser
-    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU RISC-V Linux (VexRiscvSMP) SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
+    parser = LiteXArgumentParser(platform=hyvision_pcie_opt01_revf.Platform, description="LiteNPU RISC-V Linux (VexRiscvSMP) SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",           default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz.")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MB, 32=256MB).")

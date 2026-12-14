@@ -33,7 +33,9 @@ from migen import *
 
 from litex.gen import *
 
-from boards.platforms import xc7k70t_hyvision_pcie_opt01
+from litex.build.generic_platform import Pins, IOStandard, Subsignal
+
+from litex_boards.platforms import hyvision_pcie_opt01_revf
 
 from litex.soc.integration.soc import *
 from litex.soc.integration.builder import *
@@ -146,7 +148,14 @@ class LiteNPUSoC(SoCCore):
             raise ValueError(f"Unsupported num_cores={num_cores}; expected 1..8.")
         num_cores = int(num_cores)
 
-        platform     = xc7k70t_hyvision_pcie_opt01.Platform(toolchain=toolchain)
+        platform     = hyvision_pcie_opt01_revf.Platform(toolchain=toolchain)
+        # J7 pins 37/38 (DTX/DRX) double as a 3.3 V, 115200 8N1 console.
+        platform.add_extension([
+            ("serial", 0,
+                Subsignal("tx", Pins("T19"), IOStandard("LVCMOS33")),
+                Subsignal("rx", Pins("U19"), IOStandard("LVCMOS33")),
+            ),
+        ])
         eff_npu_freq = float(npu_clk_freq) if npu_clk_freq is not None else float(sys_clk_freq)
 
         # CRG --------------------------------------------------------------------------------------
@@ -322,7 +331,7 @@ class LiteNPUSoC(SoCCore):
 
 def main():
     from litex.build.parser import LiteXArgumentParser
-    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU Bare-Metal SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
+    parser = LiteXArgumentParser(platform=hyvision_pcie_opt01_revf.Platform, description="LiteNPU Bare-Metal SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency.")
     parser.add_target_argument("--npu-clk-freq",           default=None, type=float,                                    help="Optional independent TileEngine clock frequency in Hz.")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MB, 32=256MB).")

@@ -15,6 +15,20 @@ quantized ONNX ──►  litenpu_pkg.bin         (schedule + packed weights + I
 No stage imports another stage's Python modules. The contract is the LiteX build directory
 (`csr.csv`, `soc.json`) and `hw_manifest.json`.
 
+## Prerequisites
+
+- An active Python virtual environment with the LiteX ecosystem installed (`litex`, `litedram`,
+  `litex-boards`, and the required `pythondata-*` packages). See
+  [Prepare the environment](../README.md#1-prepare-the-environment).
+- `source env.sh` from the repository root so build outputs default under
+  `${LITENPU_BUILD_DIR:-build}`.
+- The vendor FPGA toolchain on `PATH` (or configured through its standard environment variables)
+  for gateware synthesis. Without it, use `--no-compile-gateware` to elaborate only.
+- A RISC-V GCC toolchain on `PATH` to build the BIOS and firmware.
+
+Commands below use `$TARGET`, `$UART_PORT`, and similar variables as placeholders; substitute
+values for your system.
+
 ---
 
 ## 1. Choose the hardware capability

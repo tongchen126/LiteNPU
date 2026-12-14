@@ -1,5 +1,7 @@
 # LiteNPU Deployment Demos (`demo/`)
 
+Before running any demo, prepare the Python/LiteX environment as described in [Prepare the environment](../README.md#1-prepare-the-environment).
+
 These demos show LiteNPU deployment over PCIe, on RISC-V Linux, in a bare-metal Wishbone system, and as standalone AXI IP. Select a compatible target with `--target` or reuse an existing build with `--reuse-soc-dir`. The [target guide](../targets/README.md) lists concrete hardware examples and their dependencies. Linux demos use the [`liblitenpu`](../driver/include/litenpu.h) C ABI and can use the shared [`litenpu_npu.ko`](../driver/kernel/Makefile) driver where the target supports it.
 
 ---

@@ -94,16 +94,96 @@ All platform walkthroughs and feature-specific demo options are collected in [`d
 
 ### 1. Prepare the environment
 
-LiteNPU is a Python package in a flat repository layout (`import litenpu`). The compiler needs Python 3.10+, LiteX/Migen, NumPy, ONNX, and ONNX Runtime. FPGA builds additionally need a LiteX platform/target for the selected system and its vendor toolchain. The target scripts in this repository are concrete reference examples, not prerequisites for using the compiler, runtime, or SoC integration API on another LiteX platform. Some example targets depend on companion platform files maintained outside this repository. BIOS builds also need a RISC-V GCC toolchain. Linux driver builds need a C toolchain and, for the kernel module, matching Linux kernel headers.
+LiteNPU is a Python package in a flat repository layout (`import litenpu`). The compiler needs Python 3.10+, LiteX/Migen, NumPy, ONNX, and ONNX Runtime. FPGA builds additionally need a LiteX platform/target for the selected system and its vendor toolchain. Targets use platforms from `litex-boards` where available; a target that needs an extra platform says so in [`targets/README.md`](targets/README.md). BIOS and firmware builds also need a RISC-V GCC toolchain. Linux driver builds need a C toolchain and, for the kernel module, matching Linux kernel headers.
+
+#### System packages (Debian/Ubuntu)
+
+```sh
+sudo apt-get update
+sudo apt-get install -y \
+  build-essential git python3-venv python3-dev pkg-config \
+  libssl-dev libffi-dev libreadline-dev libgmp-dev libmpfr-dev libmpc-dev \
+  zlib1g-dev libelf-dev libncurses-dev device-tree-compiler bison flex bc \
+  cpio rsync unzip curl wget xz-utils \
+  gcc-riscv64-unknown-elf gcc-riscv64-linux-gnu g++-riscv64-linux-gnu \
+  qemu-user-static
+```
+
+Package names differ on other distributions; install the equivalents. `device-tree-compiler` provides `dtc` for Linux device trees, and `qemu-user-static` runs RISC-V userspace binaries on the host.
+
+#### Python environment
+
+Debian/Ubuntu mark the system Python as externally managed (PEP 668), so `python3 -m pip install -e .` fails with `externally-managed-environment`. Use a virtual environment:
 
 ```sh
 git clone https://github.com/tongchen126/LiteNPU.git
 cd LiteNPU
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install --upgrade pip
 source env.sh
-python3 -m pip install -e .
 ```
 
+If the repository is private, substitute your authenticated clone URL for the `https://` URL above.
+
+#### LiteNPU and the LiteX ecosystem
+
+`setup.py` declares the compiler/runtime baseline (`migen`, `litex`, `numpy`, `onnx`, `onnxruntime`). The FPGA targets need a newer LiteX ecosystem than the PyPI releases provide: some required packages (`litedsp`, `pythondata-cpu-vexriscv-smp`) have no PyPI release, and PyPI `litex-boards` does not contain every platform. Install the ecosystem from git checkouts:
+
+```sh
+mkdir -p third_party
+git -C third_party clone --depth 1 https://github.com/enjoy-digital/litex.git
+git -C third_party clone --depth 1 https://github.com/enjoy-digital/litedram.git
+git -C third_party clone --depth 1 https://github.com/enjoy-digital/litepcie.git
+git -C third_party clone --depth 1 https://github.com/enjoy-digital/liteeth.git
+git -C third_party clone --depth 1 https://github.com/enjoy-digital/liteiclink.git
+git -C third_party clone --depth 1 https://github.com/litex-hub/litespi.git
+git -C third_party clone --depth 1 https://github.com/enjoy-digital/litesdcard.git
+git -C third_party clone --depth 1 https://github.com/enjoy-digital/litescope.git
+git -C third_party clone --depth 1 https://github.com/enjoy-digital/litedsp.git
+git -C third_party clone --depth 1 https://github.com/litex-hub/litex-boards.git
+git -C third_party clone --depth 1 --recursive https://github.com/litex-hub/pythondata-cpu-vexriscv.git
+git -C third_party clone --depth 1 --recursive https://github.com/litex-hub/pythondata-cpu-vexriscv-smp.git
+git -C third_party clone --depth 1 --recursive https://github.com/litex-hub/pythondata-software-picolibc.git
+git -C third_party clone --depth 1 https://github.com/litex-hub/pythondata-software-compiler_rt.git
+```
+
+Install the ecosystem before the LiteNPU package so `pip` does not pull the older PyPI releases:
+
+```sh
+python3 -m pip install "migen==0.10.0" \
+  pyyaml pyelftools requests packaging pyserial
+for pkg in litex litedram litepcie liteeth liteiclink litespi litesdcard litescope litedsp litex-boards; do
+  python3 -m pip install -e "third_party/${pkg}"
+done
+python3 -m pip install -e .
+for pkg in pythondata-cpu-vexriscv pythondata-cpu-vexriscv-smp \
+           pythondata-software-picolibc pythondata-software-compiler_rt; do
+  python3 -m pip install -e "third_party/${pkg}"
+done
+python3 -m pip install meson ninja
+```
+
+`litex-boards` supplies the board platforms used by the targets; choose a revision that contains your board's platform. If a target needs a platform maintained outside `litex-boards`, install that package the same way and follow the dependency note in the target file. `pythondata-software-picolibc` carries its payload as a git submodule; the `--recursive` clone above initializes it (or run `git -C third_party/pythondata-software-picolibc submodule update --init --recursive`). The VexRiscv pythondata checkouts are cloned recursively as well because non-default cluster configurations may need their submodules.
+
+`meson` and `ninja` build the LiteX BIOS; LiteX also needs `dtc` and a RISC-V GCC for BIOS/firmware builds.
+
+#### Known-good versions
+
+`migen==0.10.0` from PyPI is the recommended pin for this tree. Migen `master` can break the canonical tests with `AttributeError: 'NoneType' object has no attribute 'eq'` in `migen/fhdl/simplify.py`. The reference environment was validated with the LiteX ecosystem at `2026.8` (editable git checkouts) plus `migen==0.10.0`; there is no single LiteX version that is correct for every target, so pin a mutually compatible set: keep `litex`, `litedram`, `litex-boards`, `litepcie`, `liteeth`, `liteiclink`, and the `pythondata-*` packages from the same release wave (or record the commit of every editable checkout) instead of mixing dates.
+
 For optional FPGA synthesis, make the vendor tools available on `PATH` or configure the environment as described in `env.sh`. Keep generated models and build products under `build/` (or set `LITENPU_BUILD_DIR`).
+
+#### Troubleshooting the environment
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `error: externally-managed-environment` | PEP 668 system Python | Create and activate a virtual environment as shown above. |
+| Missing `pythondata_cpu_*` / libc data during a BIOS build | A `pythondata-*` package is absent, or its git submodule is empty | Install the package; for a git checkout run `git submodule update --init --recursive`. |
+| `meson: command not found` / `ninja: command not found` | BIOS build tools missing | `python3 -m pip install meson ninja`. |
+| `dtc: command not found` | Device-tree compiler missing | Install `device-tree-compiler`. |
+| `riscv64-unknown-elf-gcc: command not found` | RISC-V toolchain missing | Install `gcc-riscv64-unknown-elf` (plus the Linux cross compiler for userspace). |
+| UART not found / no console output | The host selected a UART the design does not expose | Use the UART exposed by your target/platform; pass `--uart-name` where supported and the matching host serial device. |
 
 ### 2. Build a LiteX target
 
@@ -117,7 +197,12 @@ python3 "${TARGET:?Set TARGET to your LiteX target script}" \
   --build --output-dir build/soc --csr-csv build/soc/csr.csv
 ```
 
-For a quick elaboration, use LiteX's `--no-compile` option where supported. Run `python3 "$TARGET" --help` for the target's memory, clock, host interface, and programming options.
+For elaboration only (RTL, `csr.csv`, and the CSR JSON `csr.json`/`soc.json` selected by the target or `--csr-json`, without a bitstream), use `--no-compile-gateware`. `--no-compile` is **not** a universal quick-elaboration flag; its meaning depends on the demo wrapper:
+
+- Bare-metal `build.sh`: `--no-compile` expands to `--no-compile-gateware --no-compile-software`, so software/`boot.json` generation is skipped as well.
+- RISC-V Linux and PCIe Linux `build.sh`: `--no-compile` is an alias for `--no-compile-gateware`.
+
+See the per-wrapper flag tables in [bare-metal](demo/baremetal/README.md#buildsh-parameter-reference), [RISC-V Linux](demo/riscv_linux/README.md#buildsh-parameter-reference), and [PCIe Linux](demo/pcie_linux/README.md). Run `python3 "$TARGET" --help` for the target's memory, clock, host interface, UART, and programming options.
 
 ### 3. Compile an ONNX model
 
@@ -148,7 +233,7 @@ Pass the target script to the wrapper for your deployment scenario. For example,
   --features CNN
 ```
 
-Program the FPGA and use the generated `boot.json` with LiteX serial boot as described in the [bare-metal guide](demo/baremetal/README.md). For Linux, follow the [RISC-V Linux](demo/riscv_linux/README.md) or [PCIe Linux](demo/pcie_linux/README.md) guide for the corresponding boot and inference commands. See the [target guide](targets/README.md) for platform dependencies and porting details.
+Program the FPGA with the method your target exposes, then use the generated `boot.json` with LiteX serial boot. Choose the UART that your target/platform actually exposes; pass its name through `--uart-name` where the target supports that option, and use the matching host serial device. Generic builders such as `deploy/bundle.py` accept the port and baud rate as placeholders (`--port <device>` / `--baud <rate>`). The [target guide](targets/README.md) and `python3 "$TARGET" --help` list the UART and programming options for each target. For Linux, follow the [RISC-V Linux](demo/riscv_linux/README.md) or [PCIe Linux](demo/pcie_linux/README.md) guide for the corresponding boot and inference commands. See the [target guide](targets/README.md) for platform dependencies and porting details.
 
 ## Hardware feature and model mapping
 
@@ -379,7 +464,7 @@ Replace the zero-filled input with data in the input dtype/layout described by t
 | `deploy/` | Hardware artifact collection, model bundling, UART transport, and PCIe reload helper. |
 | `bench/` | Model/workload fixtures, cross-backend runners, hardware tests, and profiler. |
 | `test/` | Unit/regression tests, multi-tier verification harness, and scheduler firmware source. |
-| `doc/` | Optional local design notes/reports; this directory is gitignored and its contents are not included in a repository checkout. Public usage and API documentation lives in this README and the subsystem guides. |
+| `docs/` | User-facing guides: FPGA/software APIs, deployment workflow, feature/operator matrices, performance estimation, and verification strategy. Optional local notes under `doc/` are gitignored and are not part of a checkout. |
 
 ## Validation and performance evaluation
 

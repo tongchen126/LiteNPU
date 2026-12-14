@@ -74,6 +74,26 @@ backend uses this mapping and handles cache maintenance at DMA boundaries.
 
 ---
 
+## Prerequisites
+
+Complete the repository [environment bootstrap](../../README.md#1-prepare-the-environment) and `source env.sh` in every shell. The active virtual environment must contain LiteX, the platform package used by your target (`litex-boards` or a target-supplied platform), and matching `pythondata-*` packages.
+
+A full build needs **two different RISC-V compilers**:
+
+- `riscv64-unknown-elf-gcc` builds the LiteX BIOS, OpenSBI, the Linux kernel, and bare-metal firmware; `build_system_images.sh` also uses its pure rv32ia `libgcc.a` when assembling the musl toolchain. Debian/Ubuntu package: `gcc-riscv64-unknown-elf` (plus `binutils-riscv64-unknown-elf`).
+- `riscv64-linux-gnu-gcc` is the host RISC-V Linux compiler used to build the musl sysroot/toolchain wrapper and the userspace stack. Debian/Ubuntu package: `gcc-riscv64-linux-gnu` (plus `binutils-riscv64-linux-gnu`). `build_system_images.sh` also accepts `riscv32-linux-gnu-gcc`, `riscv32-amd-linux-gnu-gcc`, or `riscv64-unknown-linux-gnu-gcc`.
+
+`build_system_images.sh` downloads and builds OpenSBI, Linux, musl, and BusyBox on the first full build, so also install the host build dependencies (Debian/Ubuntu names):
+
+```sh
+sudo apt install gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf \
+    gcc-riscv64-linux-gnu binutils-riscv64-linux-gnu \
+    build-essential bison flex bc libssl-dev libelf-dev libncurses-dev \
+    device-tree-compiler cpio curl xz-utils gzip
+```
+
+The `device-tree-compiler` package provides `dtc`, which compiles `rv32.dtb`; `cpio` packs `rootfs.cpio.gz`. Network access to the pinned source URLs is required unless you pre-populate the cache or use the prebuilt-artifact variables below.
+
 ## `build.sh` Parameter Reference
 
 All outputs default under `${LITENPU_BUILD_DIR:-build}/demo_riscv_linux`
@@ -88,19 +108,29 @@ and BusyBox artifacts live under `${LITENPU_RISCV_CACHE_DIR:-${LITENPU_BUILD_DIR
 | `--no-compile-gateware` | off | Elaborate RTL and build the BIOS without generating a bitstream |
 | `--no-compile` | off | Alias for `--no-compile-gateware` |
 | `--skip-host-build` | off | Skip software compilation in `--skip-linux-image` mode |
-| `--skip-linux-image` | off | Skip OpenSBI/Linux/rootfs assembly; build SoC + userspace SW + `rv32.dts`/`.dtb` + model bundle only |
+| `--skip-linux-image` | off | Skip OpenSBI/Linux/rootfs assembly; build SoC + userspace SW + optional `rv32.dts`/`.dtb` + model bundle (see conditions below) |
 | `--onnx <PATH>` | *(auto CNN/MLP)* | Custom quantized `.onnx` or `.pkg.bin` staged into `/usr/share/litenpu/model.pkg.bin` |
 | `--samples <N>` | `4` | Number of deterministic golden samples generated into `samples.bin` |
 | `--dma-pool-mb <MB>` | `64` | Device-Tree `reserved-memory` zero-copy NPU DMA pool size in MiB |
-| `--baudrate <N>` | `115200` | LiteUART console baud rate injected into DT `bootargs` |
+| `--baudrate <N>` | `115200` | LiteUART console baud rate written into the DT `bootargs` only; not forwarded as the target's `--uart-baudrate` |
 | `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
 | `--num-cores <N>` | `1` | Parallel `LiteNPUCore` instances (`1..8`) |
-| `--tile-m / --tile-n / --tile-k` | `16` | TileEngine `M`, `N`, `K` tile dimensions |
+| `--tile-m / --tile-n / --tile-k` | target-defined | TileEngine `M`, `N`, `K` tile dimensions; each target chooses its own defaults (not universally `16`) |
 | `--simd-k / --lanes-n` | `8` | Inner SIMD width and output-channel lanes |
 | `--onchip-arena-kb <KB>` | `64` | Per-core synchronous BRAM scratchpad in KiB (`AddrSpaceID=7`) |
 | `--norm-max-row-bytes <B>` | `4096` | `NormReduceEngine` maximum row buffer width in bytes |
 | `--npu-clk-freq <HZ>` | — | Optional async `TileEngine` clock frequency in Hz |
 | `--sys-clk-freq <HZ>` | `100e6` | System / Wishbone clock frequency in Hz |
+
+`--skip-linux-image` is a partial build. It emits artifacts conditionally instead of failing when a dependency is absent:
+
+- Model artifacts require a `csr.csv` plus a Python environment that can `import numpy, onnx`; post packages require `csr.csv` or `soc.json` plus the same imports.
+- `rv32.dts` requires `soc.json` and an importable `litex.tools.litex_json2dts_linux`.
+- `rv32.dtb` is compiled only when `dtc` is also on `PATH`.
+
+The script still exits successfully when one of these is missing, so inspect the output directory rather than assuming a complete partial bundle.
+
+`--baudrate` only writes the console speed into the device-tree `bootargs`. It is **not** forwarded to the target's `--uart-baudrate`. When changing the console speed, pass both in the same command, for example `--baudrate 57600 --uart-baudrate 57600` (the latter is forwarded verbatim to `$TARGET`).
 
 ---
 
@@ -110,15 +140,30 @@ Used by `build_system_images.sh` and `build.sh`:
 
 | Variable | Effect |
 |---|---|
-| `LITENPU_BUILD_DIR` | Base relative build directory (default: `build`, configured via `env.sh`) |
+| `LITENPU_BUILD_DIR` | Base build directory (default: `build`, configured via `env.sh`); relative values are resolved against the repository root |
 | `LITENPU_RISCV_CACHE_DIR` | Override cache directory for downloaded sources & prebuilt system images |
+| `LITENPU_LINUX_URL` | Override the Linux source tarball URL; must be version-exact and extract to the pinned `linux-${LINUX_VER}` directory (see below) |
 | `LITENPU_RISCV_OPENSBI_BIN` | Use a prebuilt `opensbi.bin` instead of building OpenSBI |
 | `LITENPU_RISCV_KERNEL_IMAGE` | Use a prebuilt Linux `Image` (pair with `LITENPU_RISCV_MODULES_DIR`) |
-| `LITENPU_RISCV_MODULES_DIR` | Directory containing prebuilt `uio.ko` and `uio_pdrv_genirq.ko` |
+| `LITENPU_RISCV_MODULES_DIR` | Directory containing prebuilt `uio.ko`, `uio_pdrv_genirq.ko`, and optionally `litenpu_npu.ko` |
+| `LITENPU_RISCV_KERNEL_BUILD_DIR` | Kernel build directory (with `.config` and generated headers) used to build `litenpu_npu.ko`; defaults to the cache's `build/linux-${LINUX_VER}` |
 | `LITENPU_RISCV_SYSROOT` | Prebuilt RV32IMA `musl` sysroot directory |
 | `LITENPU_RISCV_BUSYBOX_ROOT` | Prebuilt BusyBox rootfs base directory |
 | `RISCV_LINUX_CROSS_COMPILE` | Prebuilt userspace cross-compiler prefix (skips `musl` toolchain wrapper build) |
 | `CROSS_CC` / `CC`, `CROSS_AR` / `AR` | Compiler/archiver override when `--skip-linux-image` is set |
+
+### Linux source URL and cache
+
+`build_system_images.sh` pins `LINUX_VER=6.6.63` (unless overridden with `LITENPU_LINUX_VER`) and derives the default download URL from that version. If you use a mirror or an internal archive, set `LITENPU_LINUX_URL` to a **version-exact** tarball whose top-level directory is `linux-6.6.63`:
+
+```sh
+LITENPU_LINUX_URL=https://example.invalid/linux-6.6.63.tar.xz \
+    ./demo/riscv_linux/build.sh --target "$TARGET" ...
+```
+
+The script extracts into `${LITENPU_RISCV_CACHE_DIR}/src/linux-6.6.63` and requires that directory to exist. A series alias such as `linux-6.6.tar.xz` extracts to `linux-6.6` and fails with `Expected extracted directory not found`. The archive is cached in the cache directory as `dl/linux-6.6.63.tar.xz`; after correcting the URL, remove that cached archive (and any stale `src/linux-6.6*` directory), because a valid-but-wrong archive is reused and the same error repeats.
+
+When reusing a prebuilt kernel module, put `litenpu_npu.ko` in `LITENPU_RISCV_MODULES_DIR`. To build the module instead, point `LITENPU_RISCV_KERNEL_BUILD_DIR` at a matching configured kernel tree; when supplying a prebuilt kernel `Image`, also provide `LITENPU_RISCV_MODULES_DIR` with the matching `uio.ko`/`uio_pdrv_genirq.ko`. With the default `--npu-driver npu`, the full build fails if no `litenpu_npu.ko` can be built or found.
 
 ---
 
@@ -126,9 +171,7 @@ Used by `build_system_images.sh` and `build.sh`:
 
 ### 1. Build Full FPGA Bitstream + Linux Bundle
 
-Set `TARGET` to a compatible LiteX RISC-V Linux target. For example,
-`targets/xc7k70t_litenpu_riscv_linux.py` uses the companion board platform
-described in the [target guide](../../targets/README.md).
+Set `TARGET` to a compatible LiteX RISC-V Linux target. A target either uses a platform provided by `litex-boards` or supplies its own platform; the [target guide](../../targets/README.md) lists the reference examples and their dependencies.
 
 ```sh
 source env.sh
@@ -147,6 +190,8 @@ re-running FPGA synthesis, reuse the SoC build directory:
     --onnx path/to/model_int8_qdq.onnx \
     --samples 8
 ```
+
+Run the command from the repository root: `--reuse-soc-dir` is resolved relative to the current working directory. A relative `LITENPU_BUILD_DIR` is resolved against the repository root.
 
 For fast host-side software + DTS smoke builds without downloading/building Linux:
 

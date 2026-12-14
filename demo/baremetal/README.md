@@ -81,20 +81,30 @@ Unlike the standalone `LXSL` UART scheduler, this demo pairs:
 
 ---
 
+## Prerequisites
+
+Complete the repository [environment bootstrap](../../README.md#1-prepare-the-environment), then verify the following in the same activated virtual environment:
+
+- The LiteX ecosystem (LiteX, LiteDRAM, and the platform package required by the target) and matching `pythondata-*` packages such as the VexRiscv CPU are installed.
+- `riscv64-unknown-elf-gcc` is on `PATH` for the LiteX BIOS and bare-metal firmware.
+- `litex_term` is available from the virtual environment for serial boot.
+- `openFPGALoader` is optional; install it only if you program volatile SRAM over JTAG with that tool. A bitstream still requires a vendor FPGA toolchain (see the [target guide](../../targets/README.md)).
+
 ## `build.sh` Parameter Reference
 
 All artifacts default under `${LITENPU_BUILD_DIR:-build}/demo_baremetal`
-(controlled by `env.sh` and `--output-dir`).
+(controlled by `env.sh` and `--output-dir`). Relative `LITENPU_BUILD_DIR` values are resolved against the repository root, not against the current working directory. `--output-dir` and `--reuse-soc-dir` are resolved by the shell, so their relative values depend on where you run the script; the `build/...` examples below assume the repository root.
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--target <PATH>` | *(required)* | Compatible LiteX bare-metal target script, unless `--reuse-soc-dir` is given |
 | `--output-dir <DIR>` | `${LITENPU_BUILD_DIR:-build}/demo_baremetal` | Output bundle directory (`fpga.bit`, `bios.bin`, `demo_baremetal.{elf,bin}`, `boot.json`, `csr.csv`) |
 | `--reuse-soc-dir <DIR>` | — | Reuse an existing LiteX SoC build dir (skips target elaboration/synthesis) |
-| `--no-compile-gateware` | off | Elaborate RTL and build the BIOS without generating a bitstream |
+| `--no-compile-gateware` | off | Elaborate RTL, build the BIOS, and build the demo firmware/`boot.json`; skip bitstream generation |
+| `--no-compile` | off | Gateware elaboration only. Sets both `WANT_GATEWARE=0` and `SKIP_SOFTWARE=1` and forwards `--no-compile-gateware --no-compile-software`; when building from `--target`, it exits after staging `csr.csv`/`soc.json` without building the BIOS/firmware or writing `boot.bin`/`boot.json` |
 | `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
 | `--num-cores <N>` | `1` | Parallel `TileEngine` core count (`1..8`) |
-| `--tile-m / --tile-n / --tile-k` | `16` | TileEngine `M`, `N`, `K` tile dimensions |
+| `--tile-m / --tile-n / --tile-k` | target-defined | TileEngine `M`, `N`, `K` tile dimensions; the wrapper only forwards them, and each target chooses its own defaults (not universally `16`) |
 | `--simd-k / --lanes-n` | `8` | Inner SIMD dot-product width and parallel output lanes |
 | `--onchip-arena-kb <KB>` | `64` | On-chip BRAM activation scratchpad size in KiB |
 | `--norm-max-row-bytes <B>` | `4096` | `NormReduceEngine` row buffer capacity in bytes |
@@ -104,6 +114,10 @@ All artifacts default under `${LITENPU_BUILD_DIR:-build}/demo_baremetal`
 | `--batch-size <N>` | `4` | Frames per batch sent by `FPGAImageBatchFeeder` |
 | `--interval-ms <MS>` | `5000` | Inter-batch wait interval in milliseconds (`5000` = 5 s) |
 | `--without-wb-feeder` | off | Disable `fpga_img_batch_feeder.py` injection (POST + self-test only) |
+
+`--no-compile` is not an alias for `--no-compile-gateware` in this wrapper. Use `--no-compile-gateware` to elaborate the SoC and still build the BIOS plus the bare-metal firmware, including `demo_baremetal.bin`, `boot.bin`, and `boot.json`. Use `--no-compile` only for a gateware/metadata-only elaboration pass.
+
+The tile geometry defaults come from the selected target, not from this wrapper. Run `python3 "${TARGET}" --help` and inspect the resulting `csr.csv` rather than assuming `--tile-m/--tile-n/--tile-k` are `16`; see the [target guide](../../targets/README.md) for how geometry depends on the target's DMA width and memory path.
 
 ---
 
@@ -121,7 +135,7 @@ python3 demo/baremetal/fpga_img_batch_feeder.py --sim --batches 3 --period-cycle
 
 ### 2. Build Bitstream + Bare-Metal Firmware (Default Model)
 
-Set `TARGET` to a compatible board target. For example, use `targets/xc7k70t_litenpu_baremetal.py` if you have the companion board platform described in the [target guide](../../targets/README.md).
+Set `TARGET` to a compatible bare-metal target script. A target either builds on a platform provided by `litex-boards` or supplies its own platform; the [target guide](../../targets/README.md) lists the reference examples and their dependencies.
 
 ```sh
 source env.sh
@@ -152,7 +166,7 @@ source env.sh
 ```
 
 If you already built the bitstream, swap `--target ...` for `--reuse-soc-dir build/demo_baremetal/soc`
-to recompile only `model_payload.bin` + `demo_baremetal.bin` in seconds.
+to recompile only `model_payload.bin` + `demo_baremetal.bin` in seconds. Run this from the repository root: `--reuse-soc-dir` is resolved relative to the current working directory, while a relative `LITENPU_BUILD_DIR` is rooted at the repository.
 
 ### 4. Load Volatile SRAM Bitstream & Boot Over Serial
 

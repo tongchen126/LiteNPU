@@ -44,7 +44,9 @@ from migen import *
 
 from litex.gen import *
 
-from boards.platforms import xc7k70t_hyvision_pcie_opt01
+from litex.build.generic_platform import Pins, IOStandard, Subsignal
+
+from litex_boards.platforms import hyvision_pcie_opt01_revf
 
 from litex.soc.integration.soc import *
 from litex.soc.integration.builder import *
@@ -180,7 +182,14 @@ class LiteNPUPCIeSoC(SoCCore):
             raise ValueError(f"Unsupported num_cores={num_cores}; expected integer in 1..8.")
         num_cores = int(num_cores)
 
-        platform           = xc7k70t_hyvision_pcie_opt01.Platform(toolchain=toolchain)
+        platform           = hyvision_pcie_opt01_revf.Platform(toolchain=toolchain)
+        # J7 pins 37/38 (DTX/DRX) double as a 3.3 V, 115200 8N1 console.
+        platform.add_extension([
+            ("serial", 0,
+                Subsignal("tx", Pins("T19"), IOStandard("LVCMOS33")),
+                Subsignal("rx", Pins("U19"), IOStandard("LVCMOS33")),
+            ),
+        ])
         if toolchain == "vivado":
             platform.toolchain.bitstream_commands = [
                 "set_property BITSTREAM.GENERAL.COMPRESS TRUE [current_design]",
@@ -458,7 +467,7 @@ class LiteNPUPCIeSoC(SoCCore):
 
 def main():
     from litex.build.parser import LiteXArgumentParser
-    parser = LiteXArgumentParser(platform=xc7k70t_hyvision_pcie_opt01.Platform, description="LiteNPU PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
+    parser = LiteXArgumentParser(platform=hyvision_pcie_opt01_revf.Platform, description="LiteNPU PCIe Gen2 Accelerator SoC on XC7K70T (HyVision PCIe-OPT01 REV.F).")
     parser.add_target_argument("--sys-clk-freq",           default=100e6, type=float,                                   help="System clock frequency in Hz.")
     parser.add_target_argument("--npu-clk-freq",           default=125e6, type=float,                                   help="TileEngine NPU clock frequency in Hz (0 or sys-clk-freq = synchronous).")
     parser.add_target_argument("--ddram-width",            default=32, type=int, choices=[16, 32],                      help="DDR2 data width in bits (16=128MiB, 32=256MiB).")

@@ -66,7 +66,7 @@ source env.sh
 # Run the full canonical test suite (ABI, Compiler, Core RTL, DMA, C99 Runtime, SoC, E2E Matrix)
 python3 -m unittest discover -s test -v
 
-# List all 20 parameterized micro / medium / large ModelSpecs in the harness catalog
+# List all parameterized micro / medium / large `ModelSpec`s in the harness catalog
 python3 test/verify_harness.py --list
 
 # Fast software 3-tier sweep (`IR Reference == GoldenTileEmulator == Host C99 SW-HAL`) across all scales & 6 distributions
@@ -91,16 +91,16 @@ python3 test/verify_harness.py \
 
 ### Tier C — Physical FPGA Verification
 
-Use artifacts for a LiteNPU target that supports UART serial boot and the `LXSL` scheduler. Set `UART_PORT` and `UART_BAUD` for the target. This example uses `--load` with `openFPGALoader`; `--cable` optionally overrides the programmer (default: `jtag_cable` from the target's `hw_manifest.json` / `csr.csv`); omit `--load` if you have already programmed the FPGA.
+Use artifacts for a LiteNPU target that supports UART serial boot and the `LXSL` scheduler. `--hw-dir` is the hardware artifact directory produced by `deploy/build_hw.py` (for example `build/hw_bundle`, see [`../targets/README.md`](../targets/README.md)). Set `UART_PORT` and `UART_BAUD` for the target. This example uses `--load` with `openFPGALoader`, which requires a bundle that actually contains `fpga.bit`; `--cable` optionally overrides the programmer (default: `jtag_cable` from the target's `hw_manifest.json` / `csr.csv`); omit `--load` if you have already programmed the FPGA.
 
 > Run verification serially when sharing the same programmer and UART. `--load` programs volatile SRAM.
-> Note: When `--hw-dir` contains `soc/software/include/generated/csr.h` and `software/` or `test/baremetal_lxsl/firmware/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
+> Note: When the SoC build under `--hw-dir` (or its `soc/` subdirectory) contains `software/include/generated/csr.h` and `software/` or `test/baremetal_lxsl/firmware/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
 
 ```sh
 # Batch-compile, upload via SFL, execute on physical FPGA silicon, and assert 0-ULP vs Emulator/IR/C
 python3 test/verify_harness.py \
   --tiers ir,emulator,c_sw,fpga \
-  --hw-dir build/hw_builds/full \
+  --hw-dir build/hw_bundle \
   --load \
   --port "${UART_PORT:?Set UART_PORT}" --baud "${UART_BAUD:?Set UART_BAUD}" \
   --scales micro,medium,large \
@@ -166,10 +166,10 @@ records, fb_cnt, caps_cnt = pipe.verify_compiled_model(
 ```
 
 ### 4.2 Injecting External Real-Sample Tensors (`.npy` / `.npz` / NumPy Arrays)
-- **CLI**: Pass `--external-input /path/to/samples.npz` (or `.npy` / `.bin`) to `python3 test/verify_harness.py`.
+- **CLI**: Pass `--external-input "${SAMPLES_NPZ:?Set SAMPLES_NPZ}"` (or a `.npy` / `.bin` path) to `python3 test/verify_harness.py`.
 - **Python**: Call `inject_external_samples(array_or_path, target_shape, in_scale, in_zp, in_dtype, allow_adapt=True)` or `load_mnist_samples(...)` and pass the returned `list[InputSample]` to `pipe.verify_compiled_model(...)` or `pipe.verify_model_specs(..., external_samples=...)`. Both float32 tensors and pre-quantized `int8`/`uint8` hardware-layout overrides (`q_override`) maintain exact 0-ULP alignment with `evaluate_graph_ir`.
 
 ### 4.3 Adding New Phase-Specific `ModelSpec`s or Hardware Config Parameters
 When verifying a new v3 capability (e.g. `P0-2` synchronous BRAM latency, `P0-3` hardware Command Ring, `P1-2` `Spatial2DUnit` line buffer, `P2-1` on-chip Arena scratchpad, or `P3-1` `cd_npu`):
-1. Construct a `ModelSpec(...)` (or call `select_model_specs(...)` on the existing 20-model catalog) and pass a customized `hw_config_override=HardwareConfig(...)` or `--hw-dir build/...` into `pipe.verify_model_specs(...)`.
+1. Construct a `ModelSpec(...)` (or call `select_model_specs(...)` on the existing catalog) and pass a customized `hw_config_override=HardwareConfig(...)` or `--hw-dir build/...` into `pipe.verify_model_specs(...)`.
 2. Fan out stateless software / `xsim` checks across parallel subagents if needed (giving each subagent its own isolated `--work-dir` under `build/`), then run the physical `--tiers ...,fpga --load` pass **strictly serially** in a single process.
