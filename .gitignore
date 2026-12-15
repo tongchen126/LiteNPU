@@ -28,10 +28,21 @@ xsim.dir/
 *.jou
 *.log
 
-# Local design docs, archived stage tests & scratchpad
-doc/
+# Local design docs (authoritative docs selectively tracked below)
+doc/*
+!doc/ARCHITECTURE.md
+!doc/COMPATIBILITY.md
+!doc/PRODUCTION_INVENTORY.md
+!doc/adr/
+!doc/adr/**
+!doc/20261216_litenpu_software_refactor_execution_plan.md
+
+# Local scratchpad, helper scripts & untracked generated reports
 Prompt.txt
+/opencode1.json
+/build.sh
 test/stage/
+test/profiling/reports/
 
 # Local environment overrides
 .env.local

@@ -36,7 +36,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--tiers",
         default="ir,emulator,c_sw",
-        help=f"Comma-separated tiers from {','.join(ALL_TIERS)} or 'all' (default: ir,emulator,c_sw).",
+        help=(
+            f"Comma-separated tiers from {','.join(ALL_TIERS)} (default: ir,emulator,c_sw). "
+            "'all' is rejected because it includes slow migen_sim; specify explicit tiers."
+        ),
+    )
+    p.add_argument(
+        "--allow-migen-sim",
+        action="store_true",
+        help=(
+            "Explicit opt-in for Python migen_sim; required for medium/large or multi-sample requests "
+            "(or set LITENPU_HARNESS_ALLOW_MIGEN_SIM=1)."
+        ),
     )
     p.add_argument(
         "--scales",
@@ -156,6 +167,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
+    try:
+        VerificationPipeline.normalize_tiers(args.tiers)
+    except ValueError as exc:
+        print(f"[HARNESS ERROR] {exc}", file=sys.stderr)
+        return 2
+
     hw_override: HardwareConfig | None = None
     compat_feat: HWFeature | None      = None
 
@@ -189,24 +206,29 @@ def main(argv: list[str] | None = None) -> int:
     dists = list(CANONICAL_DISTRIBUTIONS) if "all" in [d.lower() for d in raw_dists] else raw_dists
 
     pipeline = VerificationPipeline(work_dir=args.work_dir)
-    report   = pipeline.verify_model_specs(
-        specs              = specs,
-        tiers              = args.tiers,
-        distributions      = dists,
-        mnist_samples      = args.mnist_samples,
-        onchip_arena_kb    = args.onchip_arena_kb,
-        hw_config_override = hw_override,
-        hw_dir             = args.hw_dir,
-        load_bitstream     = args.load,
-        port               = args.port,
-        baud               = args.baud,
-        cable              = args.cable,
-        rebuild_firmware   = args.rebuild_fw,
-        idle_timeout       = args.idle_timeout,
-        external_samples   = args.external_input,
-        check_fallbacks    = not args.no_fallbacks,
-        seed               = args.seed,
-    )
+    try:
+        report = pipeline.verify_model_specs(
+            specs              = specs,
+            tiers              = args.tiers,
+            distributions      = dists,
+            mnist_samples      = args.mnist_samples,
+            onchip_arena_kb    = args.onchip_arena_kb,
+            hw_config_override = hw_override,
+            hw_dir             = args.hw_dir,
+            load_bitstream     = args.load,
+            port               = args.port,
+            baud               = args.baud,
+            cable              = args.cable,
+            rebuild_firmware   = args.rebuild_fw,
+            idle_timeout       = args.idle_timeout,
+            external_samples   = args.external_input,
+            check_fallbacks    = not args.no_fallbacks,
+            seed               = args.seed,
+            allow_migen_sim    = args.allow_migen_sim,
+        )
+    except ValueError as exc:
+        print(f"[HARNESS ERROR] {exc}", file=sys.stderr)
+        return 2
 
     print(
         f"[HARNESS PASS] models={report.total_models} samples={report.total_samples} "

@@ -70,15 +70,19 @@ from test.harness.models import (
 )
 from test.harness.pipeline import (
     ALL_TIERS,
+    MIGEN_SIM_OPT_IN_ENV,
     SampleVerificationRecord,
     TierMismatchError,
     VerificationPipeline,
     VerificationReport,
     assert_0ulp_byte_exact,
+    guard_migen_sim_request,
+    migen_sim_opt_in_enabled,
 )
 
 __all__ = [
     "ALL_TIERS",
+    "MIGEN_SIM_OPT_IN_ENV",
     "CANONICAL_DISTRIBUTIONS",
     "VIVADO_BIN",
     "LITENPU_OK",
@@ -107,6 +111,8 @@ __all__ = [
     "VerificationPipeline",
     "TierMismatchError",
     "assert_0ulp_byte_exact",
+    "guard_migen_sim_request",
+    "migen_sim_opt_in_enabled",
     "hw_caps_from_config",
     "is_vivado_xsim_available",
     "make_axi_stream_protocol_monitor",

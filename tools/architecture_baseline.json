@@ -1,0 +1,885 @@
+{
+  "_comment": "Architecture boundary baseline exceptions for tools/check_layers.py. Each entry is deliberately narrow: matched by rule + repo-relative path + exact symbol/token (no line numbers, no whole-directory ignores). New violations must fail the gate. Absolute path symbols omit the leading slash so this baseline file contains no absolute path literals.",
+  "_todo": "Phase 1+: migrate legacy LXSL/source lists to a single source manifest, decouple production adapters/demo from test helpers, remove getenv()/weak-symbol/platform-macro leaks from driver/common into platform/backend configuration, remove the driver/kernel/core litenpu_internal.h include leak, and replace existing fixed device/module defaults with environment variables or explicit arguments; then delete corresponding baseline entries.",
+  "rule_notes": {
+    "absolute_path": {
+      "reason": "Existing fixed device/sysfs/tool defaults, policy path templates, test literals, and documentation examples predating the generalized slash-prefixed path guard.",
+      "todo": "Replace fixed device/sysfs/module defaults with UART_PORT/LITENPU_SYSFS_PCI_ROOT/env args; keep only explicit test fixtures where required."
+    },
+    "driver_common_forbidden_api": {
+      "reason": "Existing Linux-only getenv() fallback in driver/common/litenpu_session.c (guarded by __linux__).",
+      "todo": "Move environment lookup into platform/backend configuration (Phase 2/4)."
+    },
+    "production_test_import": {
+      "reason": "Existing adapter/demo helper scripts importing test harness/fixtures.",
+      "todo": "Move shared graph builders/fixtures to a non-test helper or adapter-local module (Phase 4/6)."
+    },
+    "source_list_duplicate": {
+      "reason": "Existing hardcoded driver/legacy source lists in Makefiles, setup.py package_data, and test/profiling scripts.",
+      "todo": "Unify builds/tests onto the single source manifest (Phase 1) and remove duplicate lists."
+    },
+    "driver_common_weak_symbol": {
+      "reason": "Existing weak-symbol backend/platform hook declarations in driver/common/litenpu_bo.c.",
+      "todo": "Replace with explicit versioned link-time backend registry/vtable (Phase 2) and remove weak declarations (Phase 4)."
+    },
+    "driver_common_platform_macro": {
+      "reason": "Existing LITENPU_LINK_LINUX_BACKENDS/LITENPU_PROFILE_BAREMETAL/__linux__ guards in driver/common.",
+      "todo": "Move platform/profile configuration out of driver/common business logic (Phase 2/4)."
+    },
+    "kernel_core_userspace_include": {
+      "reason": "Existing kernel core npu_queue.c include of user-space driver/common/litenpu_internal.h.",
+      "todo": "Replace with kernel-local error/UAPI contract header (Phase 2/6)."
+    },
+    "production_legacy_lxsl_reference": {
+      "reason": "Existing production LXSL/scheduler-firmware surfaces in common.py, setup.py, software package/headers, deploy/bench, and target comments.",
+      "todo": "Isolate/deprecate legacy LXSL surfaces and remove production references (Phase 1); keep only explicit --legacy-lxsl transitions until parity."
+    }
+  },
+  "exceptions": [
+    {
+      "rule": "driver_common_forbidden_api",
+      "path": "driver/common/litenpu_session.c",
+      "match": "getenv"
+    },
+    {
+      "rule": "production_test_import",
+      "path": "adapters/onnxruntime/run_ort_litenpu.py",
+      "match": "litenpu.test.harness"
+    },
+    {
+      "rule": "production_test_import",
+      "path": "demo/baremetal/hw_wishbone_doorbell_demo.py",
+      "match": "litenpu.test.harness"
+    },
+    {
+      "rule": "production_test_import",
+      "path": "demo/baremetal/hw_wishbone_doorbell_demo.py",
+      "match": "litenpu.test.test_runtime_u6"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "demo/baremetal/Makefile",
+      "match": "backend_baremetal.c,litenpu_bo.c,litenpu_cmd_builder.c,litenpu_cpu_fallback.c,litenpu_diag_core.c,litenpu_runner.c,litenpu_scheduler.c,litenpu_session.c,litenpu_weight_pack.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "driver/Makefile",
+      "match": "backend_linux_uio.c,backend_mock.c,backend_npu_dev.c,backend_pcie.c,linux_backends_init.c,linux_file_io.c,linux_platform.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "driver/kernel/Makefile",
+      "match": "litenpu_bo.c,litenpu_scheduler.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "setup.py",
+      "match": "backends/*.c,common/*.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "software/__init__.py",
+      "match": "litenpu_hw_dispatch.c,litenpu_loader.c,litenpu_ops_cpu.c,litenpu_runtime.c,litenpu_scheduler.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/baremetal_lxsl/firmware/Makefile",
+      "match": "litenpu_hal_litex.c,litenpu_hw_dispatch.c,litenpu_loader.c,litenpu_ops_cpu.c,litenpu_runtime.c,litenpu_scheduler.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/profiling/baremetal_analysis.py",
+      "match": "backend_linux_uio.c,backend_npu_dev.c,backend_pcie.c,linux_file_io.c,linux_platform.c,litenpu_bo.c,litenpu_cmd_builder.c,litenpu_cpu_fallback.c,litenpu_diag_core.c,litenpu_runner.c,litenpu_scheduler.c,litenpu_session.c,litenpu_weight_pack.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/profiling/baremetal_runner_probe.py",
+      "match": "backend_mock.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/profiling/driver_probe.py",
+      "match": "backend_mock.c,linux_file_io.c,linux_platform.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/test_v4_driver_linux_and_runner.py",
+      "match": "backend_linux_uio.c,backend_mock.c,backend_npu_dev.c,backend_pcie.c,linux_backends_init.c,linux_file_io.c,linux_platform.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/test_v4_mf01_runner_baking.py",
+      "match": "backend_mock.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/test_v4_mf02_input_prepack.py",
+      "match": "backend_mock.c,linux_file_io.c,linux_platform.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/test_v4_phase1_sched_and_multislot.py",
+      "match": "backend_mock.c,linux_file_io.c,linux_platform.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/test_v4_session_layout_and_bundle.py",
+      "match": "backend_mock.c,linux_file_io.c,linux_platform.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "source_list_duplicate",
+      "path": "test/test_v4_step2_driver_baremetal.py",
+      "match": "backend_mock.c,mock_tile_exec.c"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "AGENTS.md",
+      "matches": [
+        "dev/ttyUSB0",
+        "root/...",
+        "tmp/...",
+        "usr/bin/..."
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "README.md",
+      "matches": [
+        "dev/npu*"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "adapters/executorch/build_et_runtime.sh",
+      "matches": [
+        "lib/musl-rv32ima.specs"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "bench/README.md",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "bench/analyze_bottlenecks.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "bench/run_hw_test.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "bench/runners/cli.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "bench/runners/runner.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "common.py",
+      "matches": [
+        "usr/lib/x86_64-linux-gnu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/README.md",
+      "matches": [
+        "dev/mem",
+        "dev/npu*"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/baremetal/README.md",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/pcie_linux/Makefile",
+      "matches": [
+        "lib/modules/"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/pcie_linux/README.md",
+      "matches": [
+        "dev/npu",
+        "dev/npu*",
+        "dev/npu0",
+        "dev/npu1",
+        "dev/npu15",
+        "lib/modules/",
+        "proc/interrupts",
+        "sys/bus/pci/devices/",
+        "sys/bus/pci/rescan",
+        "sys/class/npu/npu*/",
+        "sys/class/npu/npu*/device",
+        "sys/class/npu/npu/device",
+        "sys/class/npu/npu/mem_free_bytes",
+        "sys/class/npu/npu/mem_total_bytes"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/pcie_linux/build.sh",
+      "matches": [
+        "lib/modules/"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/riscv_linux/README.md",
+      "matches": [
+        "dev/mem",
+        "dev/npu",
+        "dev/npu*",
+        "dev/pts",
+        "dev/ttyUSB0",
+        "dev/uio*",
+        "dev/uioX",
+        "proc/device-tree/reserved-memory",
+        "usr/bin/demo_post",
+        "usr/lib/liblitenpu.so",
+        "usr/share/litenpu/model.pkg.bin",
+        "usr/share/litenpu/samples.bin"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/riscv_linux/build.sh",
+      "matches": [
+        "dev/console",
+        "dev/npu",
+        "dev/pts",
+        "dev/uio*",
+        "dev/zero",
+        "etc/group",
+        "etc/hostname",
+        "etc/inittab",
+        "etc/ld-musl-riscv32-sf.path",
+        "etc/passwd",
+        "lib/ld-musl-riscv32-sf.so.1",
+        "lib/libc.so",
+        "lib/modules",
+        "lib/modules/litenpu_npu.ko",
+        "lib/modules/uio.ko",
+        "lib/modules/uio_pdrv_genirq.ko",
+        "usr/bin",
+        "usr/bin/",
+        "usr/bin/demo_post",
+        "usr/bin/demo_riscv_linux",
+        "usr/bin/litenpu_diag",
+        "usr/include/litenpu",
+        "usr/include/litenpu/",
+        "usr/lib",
+        "usr/lib/libc.so",
+        "usr/lib/liblitenpu.a",
+        "usr/lib/liblitenpu.so",
+        "usr/share/litenpu",
+        "usr/share/litenpu/",
+        "usr/share/litenpu/model.pkg.bin",
+        "usr/share/litenpu/post",
+        "usr/share/litenpu/post/"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/riscv_linux/build_system_images.sh",
+      "matches": [
+        "lib/ld-musl-riscv32-sf.so.1",
+        "lib/libc.so",
+        "lib/musl-rv32ima.specs",
+        "usr/include",
+        "usr/include/linux/version.h",
+        "usr/lib",
+        "usr/lib/Scrt1.o",
+        "usr/lib/crt1.o",
+        "usr/lib/crtbegin.o",
+        "usr/lib/crtbeginS.o",
+        "usr/lib/crtend.o",
+        "usr/lib/crtendS.o",
+        "usr/lib/crti.o",
+        "usr/lib/crtn.o",
+        "usr/lib/libc.so",
+        "usr/lib/rcrt1.o"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/riscv_linux/demo_riscv_linux.c",
+      "matches": [
+        "dev/npu",
+        "usr/share/litenpu/model.pkg.bin",
+        "usr/share/litenpu/samples.bin"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/riscv_linux/gen_dts.py",
+      "matches": [
+        "dev/npu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/riscv_linux/post_linux_main.c",
+      "matches": [
+        "usr/share/litenpu/post"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "deploy/bundle.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "deploy/pcie_reload.sh",
+      "matches": [
+        "sys/bus/pci",
+        "sys/bus/pci/devices",
+        "sys/bus/pci/rescan"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "deploy/transport.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "docs/api_software.md",
+      "matches": [
+        "dev/litenpu_pcie",
+        "dev/litepcie",
+        "dev/mem",
+        "dev/npu",
+        "dev/npu*",
+        "dev/npu0",
+        "dev/npu1..15",
+        "dev/npuN",
+        "dev/ttyUSB0",
+        "dev/uioN",
+        "lib/modules/",
+        "sys/class/npu/npu*/device"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "docs/deployment_workflow.md",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/README.md",
+      "matches": [
+        "dev/npu*",
+        "lib/modules/"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "matches": [
+        "dev/mem",
+        "dev/uio",
+        "dev/uio0..N-1",
+        "dev/uioX",
+        "proc/device-tree",
+        "proc/device-tree/compatible",
+        "proc/device-tree/cpus/cpu",
+        "proc/device-tree/reserved-memory",
+        "sys/class/uio/uio",
+        "sys/firmware/devicetree/base",
+        "sys/firmware/devicetree/base/compatible",
+        "sys/firmware/devicetree/base/cpus/cpu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_npu_dev.c",
+      "matches": [
+        "dev/npu",
+        "dev/npu0",
+        "sys/class/npu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_pcie.c",
+      "matches": [
+        "dev/litenpu_pcie",
+        "dev/litenpu_pcieN",
+        "dev/litepcie",
+        "sys/bus/pci/devices",
+        "sys/bus/pci/devices/"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/include/internal/litenpu_cmd_builder.h",
+      "matches": [
+        "dev/npu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/include/internal/litenpu_linux.h",
+      "matches": [
+        "dev/mem",
+        "dev/npu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/include/litenpu.h",
+      "matches": [
+        "dev/npu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/kernel/Makefile",
+      "matches": [
+        "dev/npu",
+        "lib/modules/"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/kernel/core/npu_drv.h",
+      "matches": [
+        "dev/npu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/kernel/core/npu_main.c",
+      "matches": [
+        "dev/npu",
+        "sys/class/npu/npu/",
+        "sys/class/npu/npu/..."
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/kernel/include/uapi/litenpu.h",
+      "matches": [
+        "dev/npu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/tools/litenpu_diag.c",
+      "matches": [
+        "dev/npu*",
+        "sys/bus/iio/devices",
+        "sys/class/npu",
+        "sys/kernel/debug/litenpu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "targets/AGENTS.md",
+      "matches": [
+        "root/...",
+        "tmp/..."
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/README.md",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/harness/backends.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/harness/cli.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/harness/pipeline.py",
+      "matches": [
+        "dev/ttyUSB0"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/onnx_models/download_models.py",
+      "matches": [
+        "tmp/opencode/onnx_models_test"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/test_deploy_scripts.py",
+      "matches": [
+        "sys/bus/pci/devices/"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/test_ort_partitioner_capture.py",
+      "matches": [
+        "proc/self/maps"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/test_v4_driver_linux_and_runner.py",
+      "matches": [
+        "dev/npu",
+        "dev/npu0",
+        "dev/npu1",
+        "dev/npu12",
+        "dev/npu15",
+        "dev/npu3",
+        "sys/class/npu"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "test/test_v4_step3_riscv_linux.py",
+      "matches": [
+        "dev/uio0",
+        "sys/class/uio/uio0/maps/map0/addr",
+        "sys/class/uio/uio0/maps/map0/offset",
+        "sys/class/uio/uio0/maps/map0/size",
+        "sys/class/uio/uio0/maps/map1/addr",
+        "sys/class/uio/uio0/maps/map1/offset",
+        "sys/class/uio/uio0/maps/map1/size",
+        "sys/class/uio/uio0/name",
+        "usr/bin/",
+        "usr/include/litenpu/",
+        "usr/share/litenpu/post"
+      ]
+    },
+    {
+      "rule": "absolute_path",
+      "path": "bench/fixtures/mnist/README.md",
+      "match": "path/to/mnist"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "demo/riscv_linux/README.md",
+      "match": "bin/sh"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "docs/api_software.md",
+      "match": "path/to/resource0"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "dev/uio%u"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "proc/device-tree/cpus/cpu@0/compatible"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "sys/class/uio/uio%u/maps/map0/addr"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "sys/class/uio/uio%u/maps/map0/offset"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "sys/class/uio/uio%u/maps/map0/size"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "sys/class/uio/uio%u/maps/map1/addr"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "sys/class/uio/uio%u/maps/map1/offset"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "sys/class/uio/uio%u/maps/map1/size"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "sys/class/uio/uio%u/name"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_linux_uio.c",
+      "match": "sys/firmware/devicetree/base/cpus/cpu@0/compatible"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_npu_dev.c",
+      "match": "dev/%s"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_npu_dev.c",
+      "match": "dev/npu%lu"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_npu_dev.c",
+      "match": "dev/npu%u"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_pcie.c",
+      "match": "dev/litenpu_pcie%llu"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/backends/backend_pcie.c",
+      "match": "dev/litepcie%llu"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/kernel/core/npu_main.c",
+      "match": "dev/%s"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "driver/tools/litenpu_diag.c",
+      "match": "dev/%s"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "env.example.sh",
+      "match": "path/to/your/env/bin"
+    },
+    {
+      "rule": "absolute_path",
+      "path": "env.example.sh",
+      "match": "tools/Xilinx/Vivado/2026.1"
+    },
+    {
+      "rule": "driver_common_platform_macro",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "LITENPU_LINK_LINUX_BACKENDS"
+    },
+    {
+      "rule": "driver_common_platform_macro",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "LITENPU_PROFILE_BAREMETAL"
+    },
+    {
+      "rule": "driver_common_platform_macro",
+      "path": "driver/common/litenpu_internal.h",
+      "match": "LITENPU_PROFILE_BAREMETAL"
+    },
+    {
+      "rule": "driver_common_platform_macro",
+      "path": "driver/common/litenpu_runner.c",
+      "match": "LITENPU_PROFILE_BAREMETAL"
+    },
+    {
+      "rule": "driver_common_platform_macro",
+      "path": "driver/common/litenpu_session.c",
+      "match": "LITENPU_PROFILE_BAREMETAL"
+    },
+    {
+      "rule": "driver_common_platform_macro",
+      "path": "driver/common/litenpu_session.c",
+      "match": "__linux__"
+    },
+    {
+      "rule": "driver_common_weak_symbol",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "litenpu_backend_baremetal_ops"
+    },
+    {
+      "rule": "driver_common_weak_symbol",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "litenpu_backend_linux_uio_ops"
+    },
+    {
+      "rule": "driver_common_weak_symbol",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "litenpu_backend_mock_ops"
+    },
+    {
+      "rule": "driver_common_weak_symbol",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "litenpu_backend_npu_dev_ops"
+    },
+    {
+      "rule": "driver_common_weak_symbol",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "litenpu_backend_pcie_ops"
+    },
+    {
+      "rule": "driver_common_weak_symbol",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "litenpu_get_default_platform_hooks"
+    },
+    {
+      "rule": "driver_common_weak_symbol",
+      "path": "driver/common/litenpu_bo.c",
+      "match": "litenpu_npu_dev_match_kernel_ops"
+    },
+    {
+      "rule": "kernel_core_userspace_include",
+      "path": "driver/kernel/core/npu_queue.c",
+      "match": "litenpu_internal.h"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "bench/analyze_bottlenecks.py",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "bench/analyze_bottlenecks.py",
+      "match": "LXSLClient"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "bench/analyze_bottlenecks.py",
+      "match": "lxsl_interactive_115200_ms"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "bench/run_hw_test.py",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "bench/run_hw_test.py",
+      "match": "LXSLClient"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "bench/runners/runner.py",
+      "match": "LXSLClient"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "common.py",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "deploy/__init__.py",
+      "match": "LXSLClient"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "deploy/__init__.py",
+      "match": "encode_lxsl_frame"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "deploy/transport.py",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "deploy/transport.py",
+      "match": "LXSLClient"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "deploy/transport.py",
+      "match": "encode_lxsl_frame"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "setup.py",
+      "match": "baremetal_lxsl"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "software/__init__.py",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "software/__init__.py",
+      "match": "baremetal_lxsl"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "software/__init__.py",
+      "match": "software/src"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "software/__init__.py",
+      "match": "test/baremetal_lxsl"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "software/include/litenpu_abi.h",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "software/include/litenpu_runtime.h",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "software/include/litenpu_scheduler.h",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "targets/rk_xcku5p_litenpu_baremetal.py",
+      "match": "LXSL"
+    },
+    {
+      "rule": "production_legacy_lxsl_reference",
+      "path": "targets/xc7k70t_litenpu_baremetal.py",
+      "match": "LXSL"
+    }
+  ]
+}

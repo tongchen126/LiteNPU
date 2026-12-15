@@ -1,0 +1,843 @@
+{
+  "description": "Locally verified compact ONNX proxy models grouped by minimum HWFeature requirement.",
+  "source_doc": "docs/feature_compatibility_matrix.md",
+  "source_catalog": "test/model_matrix/models.json",
+  "note": "Categories use normalized directory names (CNN_LOWBIT = CNN+LOWBIT, SEQ_TF_LOWBIT = SEQ_TF+LOWBIT).",
+  "total_models": 41,
+  "categories": {
+    "CNN": {
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "count": 18,
+      "models": [
+        "citrinet",
+        "densenet121",
+        "efficientnet_b0",
+        "fastdepth",
+        "mobilenetv2",
+        "mobilenetv3_small",
+        "movenet",
+        "ppocr_det",
+        "resnet18",
+        "retinanet_r50",
+        "shufflenetv2",
+        "squeezenet",
+        "ssdlite",
+        "unet_nearest",
+        "yolov5n",
+        "yolov8n",
+        "yolox_nano",
+        "zero_dce"
+      ]
+    },
+    "CNN_LOWBIT": {
+      "feature_requirement": "CNN+LOWBIT",
+      "feature_mask": 11,
+      "count": 2,
+      "models": [
+        "resnet18_w4",
+        "yolov8n_w4"
+      ]
+    },
+    "CORE_BASE": {
+      "feature_requirement": "CORE_BASE",
+      "feature_mask": 0,
+      "count": 1,
+      "models": [
+        "dlinear_mlp"
+      ]
+    },
+    "FULL": {
+      "feature_requirement": "FULL",
+      "feature_mask": 15,
+      "count": 1,
+      "models": [
+        "vit_w4"
+      ]
+    },
+    "POINTWISE": {
+      "feature_requirement": "POINTWISE",
+      "feature_mask": 1,
+      "count": 1,
+      "models": [
+        "dlrm_recommender"
+      ]
+    },
+    "SEQ_TF": {
+      "feature_requirement": "SEQ_TF",
+      "feature_mask": 5,
+      "count": 5,
+      "models": [
+        "bert_base",
+        "gpt2_small",
+        "llama_1b",
+        "patchtst",
+        "t5_small"
+      ]
+    },
+    "SEQ_TF_LOWBIT": {
+      "feature_requirement": "SEQ_TF+LOWBIT",
+      "feature_mask": 13,
+      "count": 1,
+      "models": [
+        "smollm2_w4"
+      ]
+    },
+    "SPATIAL2D": {
+      "feature_requirement": "SPATIAL2D",
+      "feature_mask": 2,
+      "count": 4,
+      "models": [
+        "ds_cnn_kws",
+        "lenet5_mnist",
+        "mobilenetv1",
+        "vgg16"
+      ]
+    },
+    "VIT": {
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "count": 8,
+      "models": [
+        "clip_vit_b32",
+        "conformer",
+        "convnext_tiny",
+        "detr_r50",
+        "ppocr_rec",
+        "vit_b16",
+        "wav2vec2_base",
+        "whisper_tiny"
+      ]
+    }
+  },
+  "models": [
+    {
+      "name": "dlinear_mlp",
+      "category": "CORE_BASE",
+      "file": "CORE_BASE/dlinear_mlp.onnx",
+      "feature_requirement": "CORE_BASE",
+      "feature_mask": 0,
+      "family": "mlp",
+      "reference": "DLinear / N-BEATS / linear MLP",
+      "input_shape": [
+        1,
+        16,
+        64
+      ],
+      "proxy_builder": "builders.build_dlinear_mlp",
+      "doc_row": "88",
+      "notes": "Pure Linear/MLP forecaster; GEMM + ReLU only."
+    },
+    {
+      "name": "dlrm_recommender",
+      "category": "POINTWISE",
+      "file": "POINTWISE/dlrm_recommender.onnx",
+      "feature_requirement": "POINTWISE",
+      "feature_mask": 1,
+      "family": "recommender",
+      "reference": "DLRM / Wide&Deep",
+      "input_shape": [
+        1,
+        7
+      ],
+      "proxy_builder": "builders.build_dlrm_recommender",
+      "doc_row": "94",
+      "notes": "Embedding Gather + position Add + MLP; gather is POINTWISE."
+    },
+    {
+      "name": "lenet5_mnist",
+      "category": "SPATIAL2D",
+      "file": "SPATIAL2D/lenet5_mnist.onnx",
+      "feature_requirement": "SPATIAL2D",
+      "feature_mask": 2,
+      "family": "classification",
+      "reference": "LeNet-5 / MNIST-8",
+      "input_shape": [
+        1,
+        1,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_lenet5",
+      "doc_row": "1",
+      "notes": "Conv/ReLU + MaxPool + FC; canonical 32x32 LeNet MACs."
+    },
+    {
+      "name": "mobilenetv1",
+      "category": "SPATIAL2D",
+      "file": "SPATIAL2D/mobilenetv1.onnx",
+      "feature_requirement": "SPATIAL2D",
+      "feature_mask": 2,
+      "family": "classification",
+      "reference": "MobileNetV1",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_mobilenetv1",
+      "doc_row": "4",
+      "notes": "Depthwise/pointwise stack, ReLU only, no residual."
+    },
+    {
+      "name": "ds_cnn_kws",
+      "category": "SPATIAL2D",
+      "file": "SPATIAL2D/ds_cnn_kws.onnx",
+      "feature_requirement": "SPATIAL2D",
+      "feature_mask": 2,
+      "family": "speech_kws",
+      "reference": "DS-CNN (KWS)",
+      "input_shape": [
+        1,
+        1,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_ds_cnn_kws",
+      "doc_row": "65",
+      "notes": "Depthwise separable KWS CNN + pooling + FC."
+    },
+    {
+      "name": "vgg16",
+      "category": "SPATIAL2D",
+      "file": "SPATIAL2D/vgg16.onnx",
+      "feature_requirement": "SPATIAL2D",
+      "feature_mask": 2,
+      "family": "classification",
+      "reference": "VGG16 / VGG19",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_vgg16",
+      "doc_row": "2",
+      "notes": "3x3 Conv/ReLU stacks + MaxPool + FC; no pointwise ops required."
+    },
+    {
+      "name": "resnet18",
+      "category": "CNN",
+      "file": "CNN/resnet18.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "classification",
+      "reference": "ResNet-18 / 34 / 50",
+      "input_shape": [
+        1,
+        3,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_resnet18_proxy",
+      "doc_row": "3",
+      "notes": "Residual Add + GAP; the canonical CNN preset workload."
+    },
+    {
+      "name": "mobilenetv2",
+      "category": "CNN",
+      "file": "CNN/mobilenetv2.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "classification",
+      "reference": "MobileNetV2",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_mobilenetv2_proxy",
+      "doc_row": "5",
+      "notes": "Inverted residuals: DWConv + residual Add + ReLU6."
+    },
+    {
+      "name": "mobilenetv3_small",
+      "category": "CNN",
+      "file": "CNN/mobilenetv3_small.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "classification",
+      "reference": "MobileNetV3-Small / Large",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_mobilenetv3_proxy",
+      "doc_row": "6",
+      "notes": "SE + HardSwish LUT + residual Add."
+    },
+    {
+      "name": "efficientnet_b0",
+      "category": "CNN",
+      "file": "CNN/efficientnet_b0.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "classification",
+      "reference": "EfficientNet-B0..B4",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_efficientnet_b0_proxy",
+      "doc_row": "8",
+      "notes": "MBConv + SE + Swish LUT + residual."
+    },
+    {
+      "name": "shufflenetv2",
+      "category": "CNN",
+      "file": "CNN/shufflenetv2.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "classification",
+      "reference": "ShuffleNetV2 x0.5 / x1.0",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_shufflenetv2_proxy",
+      "doc_row": "9",
+      "notes": "Split/identity branches, DWConv and Slice/Concat channel shuffle."
+    },
+    {
+      "name": "densenet121",
+      "category": "CNN",
+      "file": "CNN/densenet121.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "classification",
+      "reference": "DenseNet-121",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_densenet121_proxy",
+      "doc_row": "11",
+      "notes": "Dense Concat blocks + transition Conv/AvgPool."
+    },
+    {
+      "name": "squeezenet",
+      "category": "CNN",
+      "file": "CNN/squeezenet.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "classification",
+      "reference": "SqueezeNet1.1",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_squeezenet_proxy",
+      "doc_row": "10",
+      "notes": "Fire modules: 1x1 squeeze + 1x1/3x3 expand + multi-way Concat."
+    },
+    {
+      "name": "yolov5n",
+      "category": "CNN",
+      "file": "CNN/yolov5n.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "detection",
+      "reference": "YOLOv5n / YOLOv5s",
+      "input_shape": [
+        1,
+        16,
+        12,
+        12
+      ],
+      "proxy_builder": "builders.build_yolov5n_proxy",
+      "doc_row": "21",
+      "notes": "SiLU + Concat + nearest 2x Resize + SPPF; MACs at 640x640."
+    },
+    {
+      "name": "yolov8n",
+      "category": "CNN",
+      "file": "CNN/yolov8n.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "detection",
+      "reference": "YOLOv8n / s / m",
+      "input_shape": [
+        1,
+        16,
+        12,
+        12
+      ],
+      "proxy_builder": "builders.build_yolov8n_proxy",
+      "doc_row": "22",
+      "notes": "Same neck/SPPF primitives as YOLOv5 with anchor-free head; 640x640."
+    },
+    {
+      "name": "yolox_nano",
+      "category": "CNN",
+      "file": "CNN/yolox_nano.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "detection",
+      "reference": "YOLOX-Nano / Tiny",
+      "input_shape": [
+        1,
+        64,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_yolox_nano_proxy",
+      "doc_row": "24",
+      "notes": "Focus (Slice+Concat) + SiLU + SPP MaxPool cascade; 416x416."
+    },
+    {
+      "name": "ssdlite",
+      "category": "CNN",
+      "file": "CNN/ssdlite.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "detection",
+      "reference": "SSDLite-MobileNetV3",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_ssdlite_proxy",
+      "doc_row": "26",
+      "notes": "DW backbone + stride-preserving multi-scale heads; 320x320."
+    },
+    {
+      "name": "retinanet_r50",
+      "category": "CNN",
+      "file": "CNN/retinanet_r50.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "detection",
+      "reference": "RetinaNet-R50 / FCOS-R50",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_retinanet_proxy",
+      "doc_row": "27",
+      "notes": "ResNet-style backbone + nearest FPN lateral Concat; 800x800 MACs."
+    },
+    {
+      "name": "movenet",
+      "category": "CNN",
+      "file": "CNN/movenet.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "pose",
+      "reference": "MoveNet / BlazePose / BlazeFace",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_movenet_proxy",
+      "doc_row": "33",
+      "notes": "Two-scale DW backbone + nearest fusion + 17-keypoint head."
+    },
+    {
+      "name": "unet_nearest",
+      "category": "CNN",
+      "file": "CNN/unet_nearest.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "segmentation",
+      "reference": "U-Net (nearest / conv upsampling)",
+      "input_shape": [
+        1,
+        3,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_unet_proxy",
+      "doc_row": "38",
+      "notes": "Encoder/decoder, nearest Resize + skip Concat; 256x256."
+    },
+    {
+      "name": "fastdepth",
+      "category": "CNN",
+      "file": "CNN/fastdepth.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "depth",
+      "reference": "FastDepth",
+      "input_shape": [
+        1,
+        3,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_fastdepth_proxy",
+      "doc_row": "99",
+      "notes": "MobileNet encoder + nearest/conv decoder; 224x224."
+    },
+    {
+      "name": "zero_dce",
+      "category": "CNN",
+      "file": "CNN/zero_dce.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "enhancement",
+      "reference": "Zero-DCE / Zero-DCE++",
+      "input_shape": [
+        1,
+        3,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_zero_dce_proxy",
+      "doc_row": "48",
+      "notes": "Pure CNN with long skip connections; 256x256."
+    },
+    {
+      "name": "citrinet",
+      "category": "CNN",
+      "file": "CNN/citrinet.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "speech_asr",
+      "reference": "Citrinet (TDS + SE)",
+      "input_shape": [
+        1,
+        1,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_citrinet_proxy",
+      "doc_row": "64",
+      "notes": "Convolutional TDS + SE; approximate MACs for a 30 s utterance."
+    },
+    {
+      "name": "ppocr_det",
+      "category": "CNN",
+      "file": "CNN/ppocr_det.onnx",
+      "feature_requirement": "CNN",
+      "feature_mask": 3,
+      "family": "ocr",
+      "reference": "PP-OCRv4 det (DBNet)",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_ppocr_det_proxy",
+      "doc_row": "54",
+      "notes": "Conv encoder + nearest FPN decoder + 1-channel probability head; 640x640."
+    },
+    {
+      "name": "bert_base",
+      "category": "SEQ_TF",
+      "file": "SEQ_TF/bert_base.onnx",
+      "feature_requirement": "SEQ_TF",
+      "feature_mask": 5,
+      "family": "nlp",
+      "reference": "BERT-base/large / RoBERTa / ALBERT",
+      "input_shape": [
+        1,
+        29,
+        32
+      ],
+      "proxy_builder": "builders.build_bert_base_proxy",
+      "doc_row": "70",
+      "notes": "LayerNorm + MHSA + GELU FFN; S=128 canonical MACs."
+    },
+    {
+      "name": "gpt2_small",
+      "category": "SEQ_TF",
+      "file": "SEQ_TF/gpt2_small.onnx",
+      "feature_requirement": "SEQ_TF",
+      "feature_mask": 5,
+      "family": "nlp",
+      "reference": "GPT-2 small",
+      "input_shape": [
+        1,
+        29,
+        32
+      ],
+      "proxy_builder": "builders.build_gpt2_proxy",
+      "doc_row": "75",
+      "notes": "Learned positions + LayerNorm + causal MHSA + GELU; S=128."
+    },
+    {
+      "name": "t5_small",
+      "category": "SEQ_TF",
+      "file": "SEQ_TF/t5_small.onnx",
+      "feature_requirement": "SEQ_TF",
+      "feature_mask": 5,
+      "family": "nlp",
+      "reference": "T5-small / FLAN-T5 / BART-base",
+      "input_shape": [
+        1,
+        29,
+        32
+      ],
+      "proxy_builder": "builders.build_t5_proxy",
+      "doc_row": "76",
+      "notes": "Additive relative-position bias + encoder/decoder attention; S=128."
+    },
+    {
+      "name": "llama_1b",
+      "category": "SEQ_TF",
+      "file": "SEQ_TF/llama_1b.onnx",
+      "feature_requirement": "SEQ_TF",
+      "feature_mask": 5,
+      "family": "llm",
+      "reference": "Llama-3.2-1B / TinyLlama / Qwen2.5-0.5B",
+      "input_shape": [
+        1,
+        29,
+        32
+      ],
+      "proxy_builder": "builders.build_llama_1b_proxy",
+      "doc_row": "78",
+      "notes": "RMSNorm + causal MHSA + SwiGLU; UINT8; prefill S=32."
+    },
+    {
+      "name": "smollm2_w4",
+      "category": "SEQ_TF_LOWBIT",
+      "file": "SEQ_TF_LOWBIT/smollm2_w4.onnx",
+      "feature_requirement": "SEQ_TF+LOWBIT",
+      "feature_mask": 13,
+      "family": "llm",
+      "reference": "SmolLM2-135M / 360M (W4)",
+      "input_shape": [
+        1,
+        19
+      ],
+      "proxy_builder": "builders.build_smollm2_w4_proxy",
+      "doc_row": "77",
+      "notes": "W4A8 RMSNorm causal decoder with group quant; prefill S=32."
+    },
+    {
+      "name": "vit_b16",
+      "category": "VIT",
+      "file": "VIT/vit_b16.onnx",
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "family": "vision_transformer",
+      "reference": "ViT-B/16 / DeiT-Small",
+      "input_shape": [
+        1,
+        3,
+        14,
+        14
+      ],
+      "proxy_builder": "builders.build_vit_b16_proxy",
+      "doc_row": "16",
+      "notes": "Patch Conv + CLS token + MHSA/MLP; S=197 canonical MACs."
+    },
+    {
+      "name": "convnext_tiny",
+      "category": "VIT",
+      "file": "VIT/convnext_tiny.onnx",
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "family": "classification",
+      "reference": "ConvNeXt-Tiny / Small",
+      "input_shape": [
+        1,
+        3,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_convnext_proxy",
+      "doc_row": "15",
+      "notes": "7x7 DWConv + LayerNorm (TRANSFORMER) + GELU; 224x224."
+    },
+    {
+      "name": "detr_r50",
+      "category": "VIT",
+      "file": "VIT/detr_r50.onnx",
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "family": "detection",
+      "reference": "DETR-R50",
+      "input_shape": [
+        1,
+        3,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_detr_r50_proxy",
+      "doc_row": "29",
+      "notes": "ResNet backbone + transformer encoder; standard (non-deformable) attention."
+    },
+    {
+      "name": "whisper_tiny",
+      "category": "VIT",
+      "file": "VIT/whisper_tiny.onnx",
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "family": "speech_asr",
+      "reference": "Whisper-tiny / base / small",
+      "input_shape": [
+        1,
+        1,
+        1,
+        64
+      ],
+      "proxy_builder": "builders.build_whisper_proxy",
+      "doc_row": "61",
+      "notes": "Conv1d front-end + MHSA encoder/decoder (KV cache path)."
+    },
+    {
+      "name": "wav2vec2_base",
+      "category": "VIT",
+      "file": "VIT/wav2vec2_base.onnx",
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "family": "speech",
+      "reference": "wav2vec2 / HuBERT / WavLM-base",
+      "input_shape": [
+        1,
+        1,
+        1,
+        400
+      ],
+      "proxy_builder": "builders.build_wav2vec2_proxy",
+      "doc_row": "62",
+      "notes": "Conv feature extractor (k=10, s=5) + transformer encoder."
+    },
+    {
+      "name": "clip_vit_b32",
+      "category": "VIT",
+      "file": "VIT/clip_vit_b32.onnx",
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "family": "multimodal",
+      "reference": "CLIP ViT-B/32 (vision tower)",
+      "input_shape": [
+        1,
+        3,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_clip_vit_proxy",
+      "doc_row": "85",
+      "notes": "Coarse patch Conv + CLS token attention + projection."
+    },
+    {
+      "name": "ppocr_rec",
+      "category": "VIT",
+      "file": "VIT/ppocr_rec.onnx",
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "family": "ocr",
+      "reference": "PP-OCRv4 rec (SVTR-LCNet)",
+      "input_shape": [
+        1,
+        1,
+        32,
+        64
+      ],
+      "proxy_builder": "builders.build_ppocr_rec_proxy",
+      "doc_row": "55",
+      "notes": "LCNet conv stem + SVTR transformer blocks + CTC-style per-token head."
+    },
+    {
+      "name": "conformer",
+      "category": "VIT",
+      "file": "VIT/conformer.onnx",
+      "feature_requirement": "VIT",
+      "feature_mask": 7,
+      "family": "speech_asr",
+      "reference": "Conformer (WeNet)",
+      "input_shape": [
+        1,
+        1,
+        32,
+        32
+      ],
+      "proxy_builder": "builders.build_conformer_proxy",
+      "doc_row": "63",
+      "notes": "Conv subsampling + transformer encoder; approximate 30 s MACs."
+    },
+    {
+      "name": "patchtst",
+      "category": "SEQ_TF",
+      "file": "SEQ_TF/patchtst.onnx",
+      "feature_requirement": "SEQ_TF",
+      "feature_mask": 5,
+      "family": "time_series",
+      "reference": "PatchTST",
+      "input_shape": [
+        1,
+        7,
+        64
+      ],
+      "proxy_builder": "builders.build_patchtst_proxy",
+      "doc_row": "89",
+      "notes": "Channel tokens + series patches + LayerNorm/MHSA; the reference study lists VIT, but this graph needs only SEQ_TF."
+    },
+    {
+      "name": "resnet18_w4",
+      "category": "CNN_LOWBIT",
+      "file": "CNN_LOWBIT/resnet18_w4.onnx",
+      "feature_requirement": "CNN+LOWBIT",
+      "feature_mask": 11,
+      "family": "classification",
+      "reference": "ResNet-18 W4A8",
+      "input_shape": [
+        1,
+        3,
+        16,
+        16
+      ],
+      "proxy_builder": "builders.build_resnet18_w4_proxy",
+      "doc_row": "3 + W4",
+      "notes": "Residual CNN with packed INT4 weights (per-channel/group quant)."
+    },
+    {
+      "name": "yolov8n_w4",
+      "category": "CNN_LOWBIT",
+      "file": "CNN_LOWBIT/yolov8n_w4.onnx",
+      "feature_requirement": "CNN+LOWBIT",
+      "feature_mask": 11,
+      "family": "detection",
+      "reference": "YOLOv8n W4A8",
+      "input_shape": [
+        1,
+        16,
+        12,
+        12
+      ],
+      "proxy_builder": "builders.build_yolov8n_w4_proxy",
+      "doc_row": "22 + W4",
+      "notes": "SPPF/nearest neck with W4A8 convolution."
+    },
+    {
+      "name": "vit_w4",
+      "category": "FULL",
+      "file": "FULL/vit_w4.onnx",
+      "feature_requirement": "FULL",
+      "feature_mask": 15,
+      "family": "vision_transformer",
+      "reference": "Hybrid ViT + W4A8 attention/MLP",
+      "input_shape": [
+        1,
+        3,
+        14,
+        14
+      ],
+      "proxy_builder": "builders.build_vit_w4_proxy",
+      "doc_row": "16 + W4",
+      "notes": "Mixed W8A8/W4A8 ViT exercising FULL = 0x0F."
+    }
+  ]
+}

@@ -54,6 +54,49 @@ from test.harness.models import ModelSpec
 # Constants & Diagnostics --------------------------------------------------------------------------
 
 ALL_TIERS: tuple[str, ...] = ("ir", "emulator", "c_sw", "migen_sim", "xsim", "fpga")
+MIGEN_SIM_OPT_IN_ENV = "LITENPU_HARNESS_ALLOW_MIGEN_SIM"
+_MIGEN_SIM_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def migen_sim_opt_in_enabled(allow_flag: bool = False) -> bool:
+    """Return True when explicit opt-in for Python `migen_sim` is active."""
+    if allow_flag:
+        return True
+    return os.environ.get(MIGEN_SIM_OPT_IN_ENV, "").strip().lower() in _MIGEN_SIM_TRUE_VALUES
+
+
+def guard_migen_sim_request(
+    tiers: list[str] | tuple[str, ...] | str,
+    *,
+    scales: tuple[str, ...] | list[str] = (),
+    sample_count: int | None = None,
+    model_count: int | None = None,
+    allow_migen_sim: bool = False,
+) -> None:
+    """Reject medium/large/multi-sample `migen_sim` sweeps unless explicitly opted in."""
+    raw = [t.strip().lower() for t in (tiers.split(",") if isinstance(tiers, str) else tiers) if t.strip()]
+    if "migen_sim" not in raw:
+        return
+    if migen_sim_opt_in_enabled(allow_migen_sim):
+        return
+
+    heavy_scales = sorted({str(s).lower() for s in scales if str(s).lower() in ("medium", "large")})
+    reasons: list[str] = []
+    if heavy_scales:
+        reasons.append(f"scale(s)={','.join(heavy_scales)}")
+    if model_count is not None and model_count > 1:
+        reasons.append(f"models={model_count}")
+    if sample_count is not None and sample_count > 1:
+        reasons.append(f"samples={sample_count}")
+    if reasons:
+        raise ValueError(
+            "Refusing Python migen.sim (tier 'migen_sim') for "
+            + ", ".join(reasons)
+            + ": medium/large/multi-sample migen.sim sweeps are forbidden. "
+            "Use explicit fast tiers such as 'ir,emulator,c_sw' or single-sample directed Vivado xsim; "
+            f"pass --allow-migen-sim or set {MIGEN_SIM_OPT_IN_ENV}=1 only for an intentional small "
+            "Migen run."
+        )
 
 
 class TierMismatchError(AssertionError):
@@ -201,7 +244,11 @@ class VerificationPipeline:
     def normalize_tiers(tiers: list[str] | tuple[str, ...] | str) -> list[str]:
         raw = [t.strip().lower() for t in (tiers.split(",") if isinstance(tiers, str) else tiers) if t.strip()]
         if "all" in raw:
-            return list(ALL_TIERS)
+            raise ValueError(
+                "Tier 'all' is forbidden because it expands to slow Python migen.sim (tier 'migen_sim') "
+                "and every hardware tier. Specify explicit tiers instead, e.g. 'ir,emulator,c_sw' "
+                "(fast software) or 'ir,emulator,c_sw,xsim' (single-sample directed RTL)."
+            )
         unknown = [t for t in raw if t not in ALL_TIERS]
         if unknown:
             raise ValueError(f"Unsupported verification tier(s) {unknown}; valid tiers: {ALL_TIERS}.")
@@ -232,9 +279,17 @@ class VerificationPipeline:
         fallback_features: tuple[HWFeature, ...] = (),
         incompatible_features: tuple[HWFeature, ...] = (),
         expected_hw_ops: tuple[OpType, ...] = (),
+        allow_migen_sim: bool = False,
     ) -> tuple[list[SampleVerificationRecord], int, int]:
         """Verify one compiled model across software/simulation tiers + optional fallback & caps gates."""
         norm_tiers = [t for t in self.normalize_tiers(tiers) if t != "fpga"]
+        guard_migen_sim_request(
+            norm_tiers,
+            scales=(scale,),
+            sample_count=len(samples),
+            model_count=1,
+            allow_migen_sim=allow_migen_sim,
+        )
 
         if expected_hw_ops:
             hw_op_types = {
@@ -380,6 +435,7 @@ class VerificationPipeline:
         external_samples: np.ndarray | str | os.PathLike | list[InputSample] | None = None,
         check_fallbacks: bool = True,
         seed: int = 1234,
+        allow_migen_sim: bool = False,
     ) -> VerificationReport:
         """Compile and verify a list of `ModelSpec`s across all requested software, RTL, and FPGA tiers."""
         t0_wall    = time.perf_counter()
@@ -387,6 +443,18 @@ class VerificationPipeline:
         want_fpga  = "fpga" in norm_tiers
         if want_fpga and hw_dir is None:
             raise ValueError("`--hw-dir` is required when `fpga` is included in `tiers`.")
+        if "migen_sim" in norm_tiers:
+            base_samples = len(distributions) if distributions else len(CANONICAL_DISTRIBUTIONS[:3])
+            est_samples = max(1, base_samples) * max(1, len(specs)) + max(0, int(mnist_samples))
+            if external_samples is not None:
+                est_samples = max(est_samples, 2)
+            guard_migen_sim_request(
+                norm_tiers,
+                scales=tuple(s.scale for s in specs),
+                sample_count=est_samples,
+                model_count=len(specs),
+                allow_migen_sim=allow_migen_sim,
+            )
 
         default_oc_bytes = max(0, int(onchip_arena_kb)) * 1024 if onchip_arena_kb is not None else 0
         base_hw = (
@@ -472,6 +540,7 @@ class VerificationPipeline:
                 fallback_features     = spec.fallback_features if (check_fallbacks and use_primary_contracts) else (),
                 incompatible_features = spec.incompatible_features if (check_fallbacks and use_primary_contracts) else (),
                 expected_hw_ops       = spec.expected_hw_ops if use_primary_contracts else (),
+                allow_migen_sim       = allow_migen_sim,
             )
             all_records.extend(recs)
             tot_fb   += fb_n

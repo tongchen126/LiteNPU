@@ -2,6 +2,11 @@
 
 This directory contains the automated unit test suites, ABI/RTL contract checks, and the **reusable parameterized multi-tier 0-ULP verification harness (`test/harness/`)** used across `LiteNPU` development and every v3 roadmap Phase (`P0-0` through `Final-Verify`).
 
+> **Slow-simulation guardrail (`migen_sim`)**:
+> - `--tiers all` is **forbidden** and rejected with a clear error because it expands to include Python `migen.sim` (`migen_sim`) plus every hardware tier. Always pass explicit tier lists such as `--tiers ir,emulator,c_sw` or a directed `--tiers ir,emulator,c_sw,xsim` request.
+> - Running `migen_sim` on **medium/large models or multi-sample/multi-distribution sweeps is forbidden**. Such requests are rejected by `VerificationPipeline`/the CLI unless the caller explicitly opts in with `--allow-migen-sim` or `LITENPU_HARNESS_ALLOW_MIGEN_SIM=1`; use fast software tiers (`ir,emulator,c_sw`) for broad sweeps and single-sample directed Vivado `xsim`/FPGA for RTL evidence.
+> - There is **no `mock` harness tier**. `mock` is a host-only C backend used by unit/host tests, not a verification tier; do not add or expect `--tiers mock`.
+
 ---
 
 ## 1. Responsibility Boundary: `test/` vs `bench/`

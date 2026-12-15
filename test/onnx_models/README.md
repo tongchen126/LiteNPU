@@ -22,4 +22,5 @@ Notes:
 - Directory names use `_` instead of `+`: `CNN_LOWBIT` = `CNN+LOWBIT`, `SEQ_TF_LOWBIT` = `SEQ_TF+LOWBIT`.
 - The models are compact architecture proxies, not full pretrained checkpoints.
 - Regenerate this directory with `python3 test/onnx_models/download_models.py`.
+- `manifest.json` is repository-tracked baseline metadata (not ignored; repo-relative paths only) and is the default catalog input for `test/profiling/`.
 - `*.onnx` is ignored by the repo `.gitignore`; these files are local working copies.
