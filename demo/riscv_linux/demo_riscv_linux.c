@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Portable C11 user-space inference and performance demo for LiteNPU on RISC-V
- * Linux (`/dev/npu` via `npu://`, `uio://` fallback, or `mock://` on host).
+ * Linux (NPU character-device kernel driver via `npu://`, or `mock://` in opt-in host test builds).
  *
  * Built strictly against the public `litenpu.h` API and `liblitenpu.so`.
  */
@@ -59,12 +59,12 @@ static void print_usage(const char *prog)
     printf(
         "Usage: %s [OPTIONS...]\n"
         "\n"
-        "Run LiteNPU inference on RISC-V Linux (`npu://` -> `uio://`) or host (`mock://`)\n"
+        "Run LiteNPU inference on RISC-V Linux (`npu://`; opt-in host test builds may use `mock://`)\n"
         "using `liblitenpu.so` public Session/BO APIs with 0-ULP verification and `[NPU-PERF]`\n"
         "throughput reporting.\n"
         "\n"
         "Options:\n"
-        "  --uri <URI>       Device URI (default: auto-probe npu:// then uio://)\n"
+        "  --uri <URI>       Device URI (default: auto-probe npu://)\n"
         "  --pkg <PATH>      Compiled .pkg.bin path (default: /usr/share/litenpu/model.pkg.bin)\n"
         "  --samples <PATH>  Golden samples.bin path (default: /usr/share/litenpu/samples.bin)\n"
         "  --limit <N>       Maximum number of samples from samples.bin (default: all)\n"
@@ -627,7 +627,7 @@ drain_async:
 
 int main(int argc, char **argv)
 {
-    static const char *const k_probe_uris[] = { "npu://", "uio://" };
+    static const char *const k_probe_uris[] = { "npu://" };
     const char *uri          = NULL;
     const char *opened_uri   = NULL;
     const char *pkg_path     = "/usr/share/litenpu/model.pkg.bin";
@@ -802,7 +802,7 @@ int main(int argc, char **argv)
         warmup = (iters > 0u) ? 1u : 0u;
     }
 
-    /* 1. Initialize Linux backends & open device URI (`npu://` -> `uio://`, or explicit URI). */
+    /* 1. Initialize Linux backends & open device URI (auto-probe `npu://`, or explicit URI). */
     rc = litenpu_linux_init();
     if (rc != LITENPU_OK) {
         fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_linux_init() failed: %s\n",
@@ -831,7 +831,7 @@ int main(int argc, char **argv)
             }
         }
         if (dev == NULL) {
-            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: failed to auto-open npu:// or uio://\n");
+            fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: failed to auto-open npu://\n");
             goto cleanup;
         }
     }

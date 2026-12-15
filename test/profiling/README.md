@@ -265,7 +265,7 @@ Top-level keys:
 - **Kernel driver (`driver/kernel/`)**: Linux-only ioctl/submit/fence/BO/queue/IRQ wait
   path; never attributed to bare-metal.
 - **Linux-specific library**: `driver/backends/backend_npu_dev.c`,
-  `backend_linux_uio.c`, `backend_pcie.c`, `linux_platform.c`, `linux_file_io.c`.
+  `linux_backends_init.c`, `linux_platform.c`, `linux_file_io.c`.
 - **Shared common library (`driver/common/`)**: `litenpu_bo.c`, `litenpu_session.c`,
   `litenpu_runner.c`, `litenpu_scheduler.c`, `litenpu_cmd_builder.c`,
   `litenpu_cpu_fallback.c`, `litenpu_weight_pack.c`, `litenpu_diag_core.c`; compiled into

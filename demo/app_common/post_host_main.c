@@ -6,8 +6,8 @@
  *
  * Portable C11 Linux CLI entrypoint for the BIOS-style Hardware Power-On
  * Self-Test (0-ULP verification + measured GOPS telemetry) via
- * `litenpu_demo_run_all()` against any device URI (`uio://0`, `pcie://0`,
- * `mock://`, etc.).
+ * `litenpu_demo_run_all()` against any device URI (`npu://0`, `baremetal://`,
+ * `mock://` in opt-in test builds, etc.).
  */
 
 #include <inttypes.h>
@@ -29,8 +29,9 @@ static void post_print_usage(const char *prog)
         "Run the LiteNPU BIOS-style Hardware Power-On Self-Test (0-ULP + GOPS).\n"
         "\n"
         "Options:\n"
-        "  --uri <URI>   Device URI (examples: uio://0, pcie://0, devmem://0x..., mock://)\n"
-        "                (default: mock://)\n"
+        "  --uri <URI>   Device URI (examples: npu://0, baremetal://)\n"
+        "                (default: npu://; mock:// requires an explicit --uri mock:// and\n"
+        "                an opt-in LITENPU_ENABLE_MOCK_BACKEND=1 library build)\n"
         "  --quiet       Suppress per-workload log lines (still prints final BIOS POST summary)\n"
         "  --no-irq      Disable interrupt-driven wait_irq and use polling fallback\n"
         "  -h, --help    Show this help message and exit\n",
@@ -52,7 +53,7 @@ static void post_log_cb(void *ctx, const char *msg)
 
 int main(int argc, char **argv)
 {
-    const char *uri = "mock://";
+    const char *uri = "npu://";
     bool quiet = false;
     bool enable_irqs = true;
     int i;

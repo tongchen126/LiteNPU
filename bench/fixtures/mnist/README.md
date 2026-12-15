@@ -20,7 +20,7 @@ python3 bench/fixtures/mnist/train_export.py \
 
 # Optional: Train on standard LeCun IDX MNIST files if present locally
 python3 bench/fixtures/mnist/train_export.py \
-  --arch cnn --mnist-dir /path/to/mnist --output-dir build/mnist_idx
+  --arch cnn --mnist-dir <mnist-dir> --output-dir build/mnist_idx
 ```
 
 ## Exported Files

@@ -13,6 +13,10 @@
 # (`fpga.bit`, `bios.bin`, `litenpu_scheduler_fw.bin`, `csr.csv`, `hw_manifest.json`) used across
 # all LiteNPU deployments on that board.
 #
+# NOTE: The legacy scheduler firmware build path (`litenpu.deploy.legacy_lxsl`) is LEGACY/DEPRECATED
+# and kept only as a transitional compatibility path until the unified driver/common firmware
+# flow replaces it.
+#
 
 import argparse
 import importlib.util
@@ -35,8 +39,8 @@ if importlib.util.find_spec("litenpu") is None:
     _spec.loader.exec_module(_mod)
 
 from litenpu.common import HWFeature, SchedDebugLevel, get_tool_env, load_hw_config_from_dir, read_board_constant
+from litenpu.deploy.legacy_lxsl import build_scheduler_firmware  # LEGACY/DEPRECATED transitional helper
 from litenpu.deploy.transport import format_debug_commands, parse_soc_metadata
-from litenpu.software import build_scheduler_firmware
 
 
 def _copy_if_different(src: str | Path | None, dst: Path) -> str | None:
@@ -67,7 +71,10 @@ def build_board_hardware(
     extra_cflags: str = "",
     print_hints: bool = True,
 ) -> dict:
-    """Build or collect board bitstream, LiteX BIOS, and `litenpu_scheduler_fw.bin` into `output_dir`."""
+    """Build or collect board bitstream, LiteX BIOS, and legacy `litenpu_scheduler_fw.bin` into `output_dir`.
+
+    The persistent legacy scheduler firmware artifact (`litenpu.deploy.legacy_lxsl`) is retained transitionally (deprecated).
+    """
     dbg_level    = SchedDebugLevel.parse(sched_debug)
     parsed_feats = HWFeature.parse(features) if features is not None else None
     out_dir      = Path(output_dir).resolve()
@@ -119,6 +126,7 @@ def build_board_hardware(
             ]
             subprocess.run(cmd, env=env, check=True)
 
+    # LEGACY/DEPRECATED legacy scheduler firmware build (`litenpu.deploy.legacy_lxsl` transitional path).
     fw_res = build_scheduler_firmware(
         soc_build_dir = soc_build_dir,
         output_dir    = out_dir / "firmware",

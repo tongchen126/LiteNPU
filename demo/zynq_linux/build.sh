@@ -92,8 +92,11 @@ Software Build Environment Variables:
   CROSS_CC / CC                C compiler for liblitenpu.a + demo_post (e.g.
                                CROSS_CC=aarch64-linux-gnu-gcc or
                                CROSS_CC=arm-linux-gnueabihf-gcc; default:
-                               \${CC:-gcc} for host-buildable mock/debug mode).
+                               \${CC:-gcc}).
   CROSS_AR / AR                Archiver tool (default: derived or \${AR:-ar}).
+  LITENPU_ENABLE_MOCK_BACKEND  Set to 1 for an opt-in host/test mock library build
+                               (`mock://`); default 0 builds the production
+                               library exposing only `npu://`.
 
 Examples:
   $(basename "$0") --target targets/zynq_litenpu_axi.py --features FULL --dma-bus-width 128 --no-compile-gateware
@@ -268,8 +271,9 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
     fi
 
     if command -v "${BUILD_CC}" >/dev/null 2>&1; then
-        echo "[build.sh] Building liblitenpu.a and demo_post with CC=${BUILD_CC}"
-        make -C "${REPO_ROOT}/driver" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" all
+        echo "[build.sh] Building liblitenpu.a and demo_post with CC=${BUILD_CC} (mock backend: ${LITENPU_ENABLE_MOCK_BACKEND:-0})"
+        make -C "${REPO_ROOT}/driver" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" \
+            LITENPU_ENABLE_MOCK_BACKEND="${LITENPU_ENABLE_MOCK_BACKEND:-0}" all
         mkdir -p "${OUT_DIR}/obj_post"
         "${BUILD_CC}" -std=c99 -O2 -Wall -Wextra -Werror \
             -I"${REPO_ROOT}/driver/include" \

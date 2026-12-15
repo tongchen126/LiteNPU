@@ -70,9 +70,11 @@ from litenpu.deploy.transport import (
     wait_scheduler_ready,
 )
 from litenpu.frontend import TensorDMA
-from litenpu.software import (
+from litenpu.deploy.legacy_lxsl import (
     build_scheduler_firmware,
     get_firmware_dir,
+)
+from litenpu.software import (
     get_host_sources,
     get_include_dir,
     get_src_dir,
@@ -2434,7 +2436,7 @@ def _wait_client_idle_resilient(
 
 
 def _latest_software_source_mtime() -> float:
-    """Return latest mtime across `software/include`, `software/src`, and `test/baremetal_lxsl/firmware`."""
+    """Return latest mtime across `software/include`, `software/src`, and legacy `firmware/legacy_lxsl/firmware`."""
     latest = 0.0
     for root_dir in (Path(get_include_dir()), Path(get_src_dir()), Path(get_firmware_dir())):
         if not root_dir.is_dir():
@@ -2452,9 +2454,11 @@ def resolve_or_rebuild_scheduler_firmware(
     sched_debug: SchedDebugLevel | int | str | None = None,
     rebuild_firmware: bool | None = None,
 ) -> Path | None:
-    """Return an up-to-date `litenpu_scheduler_fw.bin`, rebuilding out-of-tree into `work_dir` if stale.
+    """Return an up-to-date legacy `litenpu_scheduler_fw.bin`, rebuilding out-of-tree into `work_dir` if stale.
 
-    Never modifies `hw_path` (preserving read-only baseline `--hw-dir` directories).
+    Uses the deprecated LXSL firmware builder (`litenpu.deploy.legacy_lxsl`) and the isolated
+    `firmware/legacy_lxsl/firmware/` directory. Never modifies `hw_path` (preserving read-only
+    baseline `--hw-dir` directories).
     """
     soc_meta = parse_soc_metadata(hw_path)
     dbg_lvl  = SchedDebugLevel.parse(

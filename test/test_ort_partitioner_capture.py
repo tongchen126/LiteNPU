@@ -301,6 +301,7 @@ class TestOrtPartitionerCapture(unittest.TestCase):
             [
                 "make", "-C", str(_REPO_ROOT / "driver"), "all", "ort_plugin",
                 f"CC={cc}", f"LITENPU_BUILD_DIR={os.path.relpath(work, _REPO_ROOT)}",
+                "LITENPU_ENABLE_MOCK_BACKEND=1",
                 f"-j{os.cpu_count() or 4}",
             ],
             cwd=str(_REPO_ROOT), env=get_tool_env(include_vivado=False),

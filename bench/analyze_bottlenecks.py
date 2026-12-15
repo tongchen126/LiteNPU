@@ -19,6 +19,9 @@
 #   2. `--suite legacy`:
 #      Original 4-part single-bitstream (`--soc-dir`) bottleneck suite.
 #
+# NOTE: Both suites use the LEGACY/DEPRECATED LXSL scheduler firmware/transport path
+# (`litenpu.deploy.legacy_lxsl` + `firmware/legacy_lxsl/firmware/`), retained transitionally.
+#
 
 from __future__ import annotations
 
@@ -95,7 +98,7 @@ from litenpu.deploy.transport import (
     upload_segments_and_boot_sfl,
     wait_scheduler_ready,
 )
-from litenpu.software import build_scheduler_firmware
+from litenpu.deploy.legacy_lxsl import build_scheduler_firmware  # LEGACY/DEPRECATED LXSL transition
 
 _SCHED_IDLE_LINE_RE = re.compile(r"\[SCHED\]\s+stage=IDLE\s+completed=(\d+)/(\d+)\b[^\n]*\r?\n")
 

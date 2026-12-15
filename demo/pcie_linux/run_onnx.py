@@ -8,7 +8,7 @@
 #
 # Compile a quantized ONNX model (or built-in MNIST INT8 QDQ CNN) and golden
 # `"LNSM"` verification vectors, then run `demo_pcie_linux` against the target
-# device (`npu://`, `pcie://`, or `mock://`).
+# device (`npu://`, or opt-in host `mock://`).
 #
 
 from __future__ import annotations

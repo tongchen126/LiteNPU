@@ -34,7 +34,6 @@ test/
 │   ├── backends.py                     # Unified runners: `ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`
 │   ├── pipeline.py                     # Multi-tier 0-ULP comparator (`TierMismatchError`), fallback & caps verifier
 │   └── cli.py                          # CLI parser & batch runner (`python3 -m test.harness.cli ...`)
-├── baremetal_lxsl/                     # Standalone bare-metal `LXSL` UART scheduler firmware (`firmware/` -> `litenpu_scheduler_fw.bin`)
 ├── pkg_compiler/                       # Thin compatibility re-export shim of `litenpu.compiler` for v4 package test harnesses
 ├── c_fixtures/                         # Compile-time C11 `sizeof`/`offsetof` ABI checks & mock LiteX CSR headers
 ├── stage/                              # Local untracked archive of historical `test_phase1..4_*.py` (NO `__init__.py`)
@@ -55,6 +54,8 @@ test/
 ```
 
 > **Note on `test/stage/`**: Historical one-off scripts (`test_phase1_* ~ test_phase4_*`) are archived locally in `test/stage/` (listed in `.gitignore` and untracked by Git) **without** an `__init__.py`, ensuring `python3 -m unittest discover -s test -v` never scans `test/stage/`.
+
+> **Note on legacy LXSL firmware**: The standalone bare-metal `LXSL` UART scheduler firmware was moved out of `test/` to [`../firmware/legacy_lxsl/firmware/`](../firmware/legacy_lxsl/firmware/) and is accessed transitionally via the deprecated helper `litenpu.deploy.legacy_lxsl`. It is isolated from production packaging.
 
 ---
 
@@ -99,7 +100,7 @@ python3 test/verify_harness.py \
 Use artifacts for a LiteNPU target that supports UART serial boot and the `LXSL` scheduler. `--hw-dir` is the hardware artifact directory produced by `deploy/build_hw.py` (for example `build/hw_bundle`, see [`../targets/README.md`](../targets/README.md)). Set `UART_PORT` and `UART_BAUD` for the target. This example uses `--load` with `openFPGALoader`, which requires a bundle that actually contains `fpga.bit`; `--cable` optionally overrides the programmer (default: `jtag_cable` from the target's `hw_manifest.json` / `csr.csv`); omit `--load` if you have already programmed the FPGA.
 
 > Run verification serially when sharing the same programmer and UART. `--load` programs volatile SRAM.
-> Note: When the SoC build under `--hw-dir` (or its `soc/` subdirectory) contains `software/include/generated/csr.h` and `software/` or `test/baremetal_lxsl/firmware/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
+> Note: When the SoC build under `--hw-dir` (or its `soc/` subdirectory) contains `software/include/generated/csr.h` and `software/` or legacy `firmware/legacy_lxsl/firmware/` sources are newer than `litenpu_scheduler_fw.bin`, the harness automatically compiles a fresh (deprecated LXSL) scheduler firmware out-of-tree into `--work-dir/rebuilt_fw/` without mutating `--hw-dir`, and passively drains `[SCHED] stage=IDLE` before polling `LXSL`.
 
 ```sh
 # Batch-compile, upload via SFL, execute on physical FPGA silicon, and assert 0-ULP vs Emulator/IR/C
@@ -107,7 +108,7 @@ python3 test/verify_harness.py \
   --tiers ir,emulator,c_sw,fpga \
   --hw-dir build/hw_bundle \
   --load \
-  --port "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --baud "${UART_BAUD:-115200}" \
+  --port "${UART_PORT:?Set UART_PORT to your serial device path}" --baud "${UART_BAUD:-115200}" \
   --scales micro,medium,large \
   --distributions uniform,boundary,sparse,sinusoidal_ramp \
   --work-dir build/harness/fpga \

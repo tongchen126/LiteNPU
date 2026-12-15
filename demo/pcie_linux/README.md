@@ -1,6 +1,6 @@
 # LiteNPU PCIe Linux Accelerator Demo (`demo/pcie_linux`)
 
-This demo turns a host Linux machine (`x86_64` or `ARM64`) and a LiteNPU PCIe FPGA endpoint into a complete accelerator stack: it builds the PCIe bitstream, kernel driver, C runtime, diagnostics, hardware self-test, and native/framework inference runners. Every host app also supports `mock://`, so development and testing work without an FPGA plugged in. See [`targets/README.md`](../../targets/README.md) for supported PCIe board targets and dependencies.
+This demo turns a host Linux machine (`x86_64` or `ARM64`) and a LiteNPU PCIe FPGA endpoint into a complete accelerator stack: it builds the PCIe bitstream, kernel driver, C runtime, diagnostics, hardware self-test, and native/framework inference runners. Host apps also support opt-in `mock://` test builds for development without an FPGA plugged in. See [`targets/README.md`](../../targets/README.md) for supported PCIe board targets and dependencies.
 
 ## Architecture Overview
 
@@ -13,15 +13,14 @@ Any custom PCIe target needs to match the kernel driver's PCI IDs, register map,
 |   - Frameworks: ONNX Runtime (`liblitenpu_ort.so`, `ort_runner`)            |
 |                 ExecuTorch (`liblitenpu_et.a`, `et_runner`)                 |
 |   - Runtime   : `liblitenpu.so` (`driver/include/litenpu.h`)                |
-|       * Default `npu://` (`backend_npu_dev.c` ioctl/mmap/poll on `/dev/npu*`)
-|       * Debug fallback `pcie://` (`backend_pcie.c` via sysfs `resource0`; BAR0 CSR inspection only — BO/DMA memtest & inference require `npu://`)
-|       * Offline emulation `mock://` (`backend_mock.c`)                      |
+|       * Production `npu://`/`npu_dev://` (`backend_npu_dev.c` ioctl/mmap/poll on NPU character devices)
+|       * Opt-in host/test emulation `mock://` (`backend_mock.c`, `LITENPU_ENABLE_MOCK_BACKEND=1`) |
 +------------------------------------+----------------------------------------+
-                                     |  ioctl / mmap / poll (`/dev/npu*`)
+                                     |  ioctl / mmap / poll (NPU character device)
 +------------------------------------v----------------------------------------+
 |  Unified Kernel Driver (`litenpu_npu.ko` -> `driver/kernel/bus/npu_pci.c`)  |
 |   - Binds endpoints listed in the driver's PCI device ID table            |
-|   - Exposes `/dev/npu` (card 0) .. `/dev/npu15` + `/sys/class/npu/npu*/`    |
+|   - Exposes NPU character devices (card 0..15) + sysfs class entries       |
 |   - Pins 64 KiB BAR0 MMIO (`0x0000..0xFFFF`) covering Boot ROM handoff,      |
 |     Core0..7 CSRs, `pcie_dma0`, `pcie_msi`, `pcie_phy`, and `vram_dma`      |
 |   - Allocates device-local memory and page-backed host buffers             |
@@ -41,7 +40,7 @@ Any custom PCIe target needs to match the kernel driver's PCI IDs, register map,
 ```
 
 A few important design invariants:
-- **Boot ROM handshake (`0x4c4e5052` / `"LNPR"`):** On power-up/reload, the tiny cacheless Boot ROM initializes device memory, runs an onboard `CommandRing v2` self-test, resets the accelerator and PCIe DMA/MSI state, writes `0x4c4e5052` to `ctrl_scratch`, and parks the soft CPU. The kernel driver waits for this handshake before registering `/dev/npu*`.
+- **Boot ROM handshake (`0x4c4e5052` / `"LNPR"`):** On power-up/reload, the tiny cacheless Boot ROM initializes device memory, runs an onboard `CommandRing v2` self-test, resets the accelerator and PCIe DMA/MSI state, writes `0x4c4e5052` to `ctrl_scratch`, and parks the soft CPU. The kernel driver waits for this handshake before registering NPU character-device nodes.
 - **Transaction-level Wishbone arbitration (`bus_arbiter="transaction"`):** Keeps host BAR0 MMIO accesses from colliding mid-burst with Boot ROM transactions.
 - **Pinned 64 KiB BAR0 window:** `npu_pci.c` maps `0x10000` (64 KiB) of BAR0 (`0x0000` `ctrl`, `0x2000` `litenpu`, `0x2800` `pcie_dma0`, `0x3000` `pcie_msi`, `0x3800` `pcie_phy`, `0x5800` `vram_dma`, `0x8000+` multi-core banks).
 - **Shared app sources:** `demo_pcie_linux` and `post_linux` compile straight from `demo/riscv_linux/{demo_riscv_linux.c,post_linux_main.c}` against `liblitenpu.so`.
@@ -56,7 +55,7 @@ source env.sh
 
 You'll also want:
 - **Host C/C++ toolchain:** `gcc`, `g++`, `make`, `ar`, `cmake`, `pkg-config`.
-- **Kernel headers** (for `litenpu_npu.ko`): `/lib/modules/$(uname -r)/build` (or pass `KDIR=<path>`, or `--skip-kmod` for userspace only).
+- **Kernel headers** (for `litenpu_npu.ko`): the running kernel's module build directory (or pass `KDIR=<path>`, or `--skip-kmod` for userspace only).
 - **JTAG & PCIe tools:** `openFPGALoader` and `lspci` (`pciutils`).
 - **Gateware / Boot ROM tools** *(skip if using `--reuse-soc-dir`)*: your target's vendor FPGA toolchain on `PATH` (or via `LITEX_ENV_VIVADO`) plus `riscv64-unknown-elf-gcc` for `software/pcie_boot_rom/`.
 - **Python 3.10+ ML stack:** `numpy`, `onnx`, and `onnxruntime` in the same venv (for `run_onnx.py` and `run_ort_litenpu.py`).
@@ -76,7 +75,7 @@ You'll also want:
 | `--skip-host-build` | off | Skip building userspace driver, apps, `litenpu_npu.ko`, and packages |
 | `--skip-kmod` | off | Skip building `litenpu_npu.ko` |
 | `--skip-packages` | off | Skip generating `post/` and `models/` packages |
-| `--with-legacy-post` | off | Also build legacy static `demo_post` binary |
+| `--with-legacy-post` | off | Also build legacy static `demo_post` binary (defaults to `--uri npu://`; build with `LITENPU_ENABLE_MOCK_BACKEND=1` and pass `--uri mock://` for mock runs) |
 | `--onnx <PATH>` | *(auto QDQ model)* | Quantized `.onnx` or precompiled `.pkg.bin` staged in `models/model.pkg.bin` |
 | `--samples <N>` | `4` | Number of golden samples generated in `samples.bin` |
 | `--features <EXPR>` | `CNN` | `HWFeature` preset/expression (`CORE_BASE`, `CNN`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`) |
@@ -88,7 +87,7 @@ You'll also want:
 | `--npu-clk-freq <HZ>` | Target default | Accelerator clock frequency |
 | `--sys-clk-freq <HZ>` | Target default | System clock frequency |
 
-Unrecognized flags (such as `--csr-csv`, `--csr-json`, or extra target-specific options) are forwarded to `<TARGET_PY>`. Host build environment variables: `CROSS_CC` / `CC`, `CROSS_AR` / `AR`, `KDIR` (default `/lib/modules/$(uname -r)/build`), `ARCH`, `CROSS_COMPILE`, `OUTPUT_DIR`, and `PYTHON_BIN`. When the selected compiler does not target the build host, `litenpu_npu.ko` is built only if `KDIR` plus `ARCH` or `CROSS_COMPILE` are set; otherwise it is skipped so a host-arch module is never staged beside cross-built userspace.
+Unrecognized flags (such as `--csr-csv`, `--csr-json`, or extra target-specific options) are forwarded to `<TARGET_PY>`. Host build environment variables: `CROSS_CC` / `CC`, `CROSS_AR` / `AR`, `KDIR` (default: running kernel's module build directory), `ARCH`, `CROSS_COMPILE`, `OUTPUT_DIR`, and `PYTHON_BIN`. When the selected compiler does not target the build host, `litenpu_npu.ko` is built only if `KDIR` plus `ARCH` or `CROSS_COMPILE` are set; otherwise it is skipped so a host-arch module is never staged beside cross-built userspace.
 
 Staged artifacts in `build/demo_pcie_linux/`:
 - `liblitenpu.so`, `liblitenpu.a`, `litenpu_diag`, `demo_pcie_linux`, `post_linux`
@@ -129,7 +128,7 @@ For a fast metadata + host software smoke test without synthesis:
 
 ### 2. Program the FPGA
 
-The build stages `build/demo_pcie_linux/fpga.bit`. For Xilinx `10ee:*` endpoints using the LitePCIe reload flow, `deploy/pcie_reload.sh` reprograms the FPGA over JTAG without rebooting the host: it finds the endpoint (or uses `--bdf`), unbinds the driver and removes the PCIe device, loads the bitstream via `openFPGALoader`, waits `--settle-sec` seconds for DDR init and link training, and triggers `/sys/bus/pci/rescan`.
+The build stages `build/demo_pcie_linux/fpga.bit`. For Xilinx `10ee:*` endpoints using the LitePCIe reload flow, `deploy/pcie_reload.sh` reprograms the FPGA over JTAG without rebooting the host: it finds the endpoint (or uses `--bdf`), unbinds the driver and removes the PCIe device, loads the bitstream via `openFPGALoader`, waits `--settle-sec` seconds for DDR init and link training, and triggers a PCI bus rescan through sysfs.
 
 ```sh
 # Dry run first to preview what will happen
@@ -156,18 +155,17 @@ sudo bash deploy/pcie_reload.sh \
 sudo rmmod litenpu_npu 2>/dev/null || true
 sudo insmod build/demo_pcie_linux/litenpu_npu.ko
 
-ls -l /dev/npu*
-readlink -f /sys/class/npu/npu/device
-cat /proc/interrupts | grep litenpu
 dmesg | grep -iE "litenpu|LNPR|Boot ROM" | tail -n 20
 ```
 
+Inspect the NPU sysfs class entries (including the `device` symlink to the PCI BDF) and the kernel interrupt table for `litenpu` entries. The kernel driver creates the NPU character-device nodes in the host device directory; inspect them with `ls -l` alongside the class entries.
+
 Healthy probe markers:
 - `Boot ROM ready magic=0x4c4e5052`
-- `registered /dev/npu ...` showing core count, tile geometry, and memory pool size
-- An MSI IRQ named `litenpu-<BDF>` (e.g., `litenpu-0000:1f:00.0`) in `/proc/interrupts`
+- `registered NPU device ...` showing core count, tile geometry, and memory pool size
+- An MSI IRQ named `litenpu-<BDF>` (e.g., `litenpu-0000:1f:00.0`) in the kernel interrupt table
 
-*(If `/dev/npu*` is `root`-owned, add a udev rule or run with appropriate permissions.)*
+*(If the NPU character-device nodes are `root`-owned, add a udev rule or run with appropriate permissions.)*
 
 ### 4. Run Diagnostics, POST & Inference
 
@@ -187,7 +185,8 @@ Healthy probe markers:
     --samples build/demo_pcie_linux/models/samples.bin \
     --zero-copy
 
-# Built-in MNIST INT8 QDQ CNN (or --onnx <PATH>; mock:// works offline)
+# Built-in MNIST INT8 QDQ CNN (or --onnx <PATH>; mock:// works offline with an
+# opt-in LITENPU_ENABLE_MOCK_BACKEND=1 library build and explicit --uri mock://)
 python3 demo/pcie_linux/run_onnx.py --default-mnist --uri npu://0
 ```
 
@@ -224,11 +223,11 @@ make -C demo/pcie_linux kmod      # litenpu_npu.ko (requires KDIR)
 make -C demo/pcie_linux clean
 ```
 
-Supported Make variables: `OUT_DIR`, `KDIR` (default `/lib/modules/$(uname -r)/build`), `SKIP_KMOD=1`, `CC` / `CROSS_CC`, `AR` / `CROSS_AR`, `ARCH`, `CROSS_COMPILE`, `KERNEL_CC`, `KERNEL_LD`.
+Supported Make variables: `OUT_DIR`, `KDIR` (default: kernel build directory for the running kernel), `SKIP_KMOD=1`, `LITENPU_ENABLE_MOCK_BACKEND=1` (opt-in host/test mock library build; default production library exposes only `npu://`), `CC` / `CROSS_CC`, `AR` / `CROSS_AR`, `ARCH`, `CROSS_COMPILE`, `KERNEL_CC`, `KERNEL_LD`.
 
 ## Multi-Card Addressing (`npu0`, `npu1`, PCIe BDF)
 
-`litenpu_npu.ko` supports up to 16 cards (`/dev/npu` and `/dev/npu1`..`/dev/npu15`), each with its own VRAM pool, job queue, `/sys/class/npu/npu*/`, and MSI vector.
+`litenpu_npu.ko` supports up to 16 cards (default card 0 plus indexed cards 1..15), each with its own VRAM pool, job queue, sysfs class entries, and MSI vector.
 
 ```sh
 ./build/demo_pcie_linux/litenpu_diag --list
@@ -236,10 +235,10 @@ Supported Make variables: `OUT_DIR`, `KDIR` (default `/lib/modules/$(uname -r)/b
 
 | URI Form | Resolution Behavior |
 |---|---|
-| `npu://` | Default: opens `/dev/npu` (falling back across `/dev/npu0`..`/dev/npu15` only for bare `npu://`) |
-| `npu://0`, `npu://npu`, `npu://npu0`, `npu:///dev/npu0` | Opens card 0 (`/dev/npu` or `/dev/npu0`) |
-| `npu://1`, `npu://npu1`, `npu:///dev/npu1` | Opens card 1 (`/dev/npu1`, up to `15`) |
-| `npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://?bdf=0000:1f:00.0`, `npu://bdf=1f:00.0` | Matches `/sys/class/npu/npu*/device` to the canonical lowercase PCIe BDF |
+| `npu://` | Default: opens the default NPU character device (falling back across indexed device nodes 0..15 only for bare `npu://`) |
+| `npu://0`, `npu://npu`, `npu://npu0` (or explicit device-node suffix) | Opens card 0 (default or indexed NPU character device) |
+| `npu://1`, `npu://npu1` (or explicit device-node suffix) | Opens card 1 (indexed NPU character device, up to `15`) |
+| `npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://?bdf=0000:1f:00.0`, `npu://bdf=1f:00.0` | Matches the kernel NPU sysfs class device symlink to the canonical lowercase PCIe BDF |
 | `LITENPU_DEVICE_URI=<uri>` | Env override used by ORT & ExecuTorch adapters when no URI is embedded in the model |
 
 Explicit missing indices (`npu://1` on a 1-card box) or missing BDFs always return `LITENPU_ERR_NOT_FOUND` (`-22`)—never silent fallback. Multiple processes or threads can share cards safely with per-fd BO quotas (`per_fd_quota_bytes`) and automatic cleanup on exit or `SIGKILL`.
@@ -311,7 +310,7 @@ python3 demo/pcie_linux/run_onnx.py \
     --uri npu://0 \
     --samples 4 --batch 4 --iters 20 --warmup 2 --async --group-wait
 
-# Offline check without FPGA hardware
+# Offline check without FPGA hardware (requires an opt-in mock-enabled library build)
 python3 demo/pcie_linux/run_onnx.py --default-mnist --uri mock:// --verify-only
 ```
 
@@ -385,7 +384,7 @@ LITENPU_DEVICE_URI=npu://0 ./build/pcie_ort/ort_runner \
 ### 4. Runtime Notes
 
 - **`LITENPU_DEVICE_URI`**: Picks the card (`npu://0`, `npu://1`, `npu://0000:1f:00.0`, etc.) when `device_uri` isn't embedded via `--embed-uri`.
-- **No silent `mock://` fallback**: `liblitenpu_ort.so` probes `npu://` -> `uio://` -> `pcie://` -> `baremetal://` and errors out if no hardware is present. Set `LITENPU_ALLOW_MOCK_FALLBACK=1` only when intentionally testing on the emulator.
+- **No silent `mock://` fallback**: `liblitenpu_ort.so` probes `npu://` -> `baremetal://` and errors out if no hardware is present. Set `LITENPU_ALLOW_MOCK_FALLBACK=1` only when intentionally testing with an opt-in `LITENPU_ENABLE_MOCK_BACKEND=1` build on the emulator.
 - **Automatic quant & layout handling (`LITENPU_IO_LAYOUT_LOGICAL`)**: `litenpu_session` handles FP32 quant/dequant and `NCHW <-> NHWC` (4D) / `NCL <-> NLC` (3D) transposes from each `.pkg.bin`'s 64-byte `PackageIOBinding` trailer.
 
 ## ExecuTorch Integration (`liblitenpu_et.a` + `.pte`)
@@ -496,20 +495,12 @@ Expected output: `PASS ET_RUNNER pte=... delegated=1 ... max_abs_diff=0 ulp_mism
    lspci -vv -s 0000:1f:00.0 | grep -E "LnkCap:|LnkSta:|Region 0:"
    ```
 3. **MSI interrupts:**
-   ```sh
-   cat /proc/interrupts | grep litenpu
-   ```
-   Confirm the `litenpu-<BDF>` count increments after running `litenpu_diag`, `post_linux`, or `demo_pcie_linux`.
+   Inspect the kernel interrupt table for the `litenpu` entry and confirm the `litenpu-<BDF>` count increments after running `litenpu_diag`, `post_linux`, or `demo_pcie_linux`.
 4. **Strict absent-card check:**
    ```sh
    ./build/demo_pcie_linux/litenpu_diag --uri npu://15
    ```
    Should fail immediately with `rc=-22 (Not found)` rather than opening card 0 or `mock://`.
 5. **VRAM leak check:**
-   ```sh
-   cat /sys/class/npu/npu/mem_total_bytes
-   cat /sys/class/npu/npu/mem_free_bytes
-   ```
-   Verify `mem_free_bytes` returns to its pre-run value when nothing else is using the card.
-6. **Direct `pcie://` debug fallback:** `litenpu_diag --uri pcie://0 --memtest-kb 0` reads `/sys/bus/pci/devices/<BDF>/resource0` directly (requires root/`CAP_SYS_RAWIO`) for BAR0 CSR inspection; BO/DMA memtest and inference require `litenpu_npu.ko` (`npu://0`).
-7. **GOPS scaling:** When invoking runners directly, make sure `LITENPU_NPU_HZ` matches your target's build metadata.
+   Read the card's `mem_total_bytes` and `mem_free_bytes` sysfs attributes and verify `mem_free_bytes` returns to its pre-run value when nothing else is using the card.
+6. **GOPS scaling:** When invoking runners directly, make sure `LITENPU_NPU_HZ` matches your target's build metadata.

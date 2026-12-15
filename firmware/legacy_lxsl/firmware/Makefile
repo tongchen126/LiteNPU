@@ -4,7 +4,8 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Out-of-tree Makefile for the standalone persistent LiteNPU scheduler firmware.
+# LEGACY / DEPRECATED: out-of-tree Makefile for the standalone persistent LXSL scheduler firmware.
+# Retained only as an explicit transitional verification/bring-up path (`deploy/legacy_lxsl.py`).
 #
 
 FW_DIR      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))

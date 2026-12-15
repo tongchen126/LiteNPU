@@ -16,7 +16,7 @@
 | Vivado & `xsim` | `vivado` on `PATH` / `LITEX_ENV_VIVADO` | Upstream LiteX standard `LITEX_ENV_VIVADO` or `vivado` on `PATH` (`litenpu_source_vivado` in `env.sh`); synthesis, implementation, bitstream gen, and `xvlog`/`xelab`/`xsim` RTL simulation |
 | RISC-V GCC | `riscv64-unknown-elf-gcc` (via `PATH`) | Compiles LiteX BIOS and bare-metal `litenpu` C99 runtime |
 | Host GCC | `gcc` (via `PATH` / `CC`) | Compiles C99 runtime with software-emulated Tile HAL for fast native bit-exact verification |
-| JTAG & Serial | `openFPGALoader` (via `PATH`), USB-UART (e.g. `/dev/ttyUSB0`) | `openFPGALoader -c digilent_hs2` (default 6 MHz) for `--load`; external USB-UART (`--uart-name=serial`, 115200) or `jtag_uart` (`openocd_xc7_ft232.cfg`) |
+| JTAG & Serial | `openFPGALoader` (via `PATH`), USB-UART (e.g. `<serial-device>` / `$UART_PORT`) | `openFPGALoader -c digilent_hs2` (default 6 MHz) for `--load`; external USB-UART (`--uart-name=serial`, 115200) or `jtag_uart` (`openocd_xc7_ft232.cfg`) |
 | Primary FPGA board | HyVision `HVS PCIe-OPT01 REV.F` (`XC7K70T-FBG676-1`) | 240 DSP48E1, 135 BRAM36 (4.86 Mb), 256 MiB 32-bit DDR2 (`128-bit` NativePort @ 100 MHz = 1.41 GB/s measured), 8 MiB SPI Flash, JTAG + J7 UART. **No onboard SD card slot.** |
 | Secondary FPGA board | ColorLight `i9+` + Baseboard v1.0 (`XC7A50T-FGG484-1`) | 120 DSP48E1, 75 BRAM36, 8 MiB SDRAM, 16 MiB SPI Flash, CH340 USB-C UART, **MicroSD (`sdcard`/`spisdcard`)**, Dual GbE |
 | Third FPGA board | AliExpress RK-XCKU5P (`XCKU5P-FFVB676-2-I`) | 1824 DSP48E2, 480 BRAM36 + 64 URAM, 2 GiB 32-bit DDR4 (256-bit NativePort), 64 MiB SPI Flash (MX25U51245G), microSD, RGMII GbE, PCIe Gen3 x4, FT2232 JTAG (`openFPGALoader -c ft2232`), serial UART; platform from litex-boards `aliexpress_rk_xcku5p` |
@@ -87,11 +87,13 @@ LiteNPU/                                    # Package root (`import litenpu`)
 ├── frontend/                               # [U5] `litenpu.frontend`: 2D strided `TensorDMA`
 │   ├── __init__.py
 │   └── dma.py
-├── software/                               # [U6] `litenpu.software`: VexRiscv bare-metal C99 runtime, scheduler & boot ROM
+├── software/                               # [U6] `litenpu.software`: deprecated legacy reference C runtime & production PCIe boot ROM
 │   ├── __init__.py
 │   ├── include/
-│   ├── src/                                # `litenpu_runtime.c`, `litenpu_hw_dispatch.c`, CPU ops, loader & HALs
-│   └── pcie_boot_rom/                      # Freestanding RV32 PCIe DDR2 calibration & CommandRing v2 self-test ROM
+│   ├── src/                                # DEPRECATED legacy (`litenpu_runtime.c`, `litenpu_hw_dispatch.c`, CPU ops, loader & HALs; Phase 4 migration)
+│   └── pcie_boot_rom/                      # Freestanding RV32 PCIe DDR2 calibration & CommandRing v2 self-test ROM (production)
+├── firmware/                               # Isolated legacy assets (not part of production packaging)
+│   └── legacy_lxsl/firmware/               # LEGACY/DEPRECATED LXSL scheduler firmware (`litenpu_scheduler_fw.bin`; transitional only)
 ├── driver/                                 # `litenpu.driver`: Unified C driver & hardware backends
 ├── demo/                                   # `litenpu.demo`: Multi-platform demos & `litenpu_demo_suite`
 ├── soc/                                    # [U7] `litenpu.soc`: `LiteNPUCore` & `add_litenpu(soc)`
@@ -109,9 +111,10 @@ LiteNPU/                                    # Package root (`import litenpu`)
 │   └── zynq_litenpu_axi.py                 # Zynq PS/PL AXI integration target
 ├── deploy/                                 # [U7] Core FPGA build, deployment bundler & host transport scripts
 │   ├── __init__.py
-│   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`: bitstream + BIOS + scheduler FW builder
+│   ├── build_hw.py                         # [File 1] `python3 deploy/build_hw.py`: bitstream + BIOS + legacy scheduler FW builder
 │   ├── bundle.py                           # [File 2] `python3 deploy/bundle.py`: ready-to-load FPGA deployment bundle builder
-│   └── transport.py                        # `python3 deploy/transport.py`: SFL/JTAG/UART/`LXSL` transport & manual debug helpers
+│   ├── legacy_lxsl.py                      # LEGACY/DEPRECATED LXSL scheduler firmware build helper (`firmware/legacy_lxsl/firmware/`)
+│   └── transport.py                        # `python3 deploy/transport.py`: SFL/JTAG/UART/legacy `LXSL` debug transport & manual helpers
 ├── bench/                                  # [U7] Modular benchmark, profiler & Level 1–3 model suite (`bench/README.md`)
 │   ├── __init__.py
 │   ├── README.md                           # `bench/` subpackage guide, Level 1–3 model zoo & CLI commands
@@ -131,7 +134,6 @@ LiteNPU/                                    # Package root (`import litenpu`)
     ├── README.md                           # `test/` vs `bench/` boundary, file map, tiered commands & Stage B cookbook
     ├── verify_harness.py                   # Parameterized multi-tier CLI (`python3 test/verify_harness.py`)
     ├── harness/                            # Reusable `ir`/`emulator`/`c_sw`/`migen_sim`/`xsim`/`fpga` 0-ULP harness
-    ├── baremetal_lxsl/firmware/            # Model-agnostic persistent RV32 `LXSL` scheduler firmware (`litenpu_scheduler_fw.bin`)
     ├── pkg_compiler/                       # Compatibility re-export shim of `litenpu.compiler` for v4 package test harnesses
     ├── c_fixtures/                         # C11 ABI layout checks & mock LiteX headers
     └── test_*.py                           # Canonical ABI, Compiler, Core RTL, DMA, Runtime, SoC, v4 & E2E Matrix suites
@@ -156,4 +158,4 @@ LiteNPU/                                    # Package root (`import litenpu`)
    ```
 4. **Workspace Hygiene**: Never commit generated `.onnx`, `.bin`, `build/`, or Vivado logs; write all test, cache, and build artifacts under relative `build/` (gitignored, via `LITENPU_BUILD_DIR` / `common.get_build_dir()`).
 5. **Hardware Safety**: Never modify external LiteX ecosystem repos or parent `boards/`; never write SPI flash (`--flash`) unless explicitly requested — always use volatile SRAM `--load`.
-6. **No Hardcoded Absolute Paths**: Never hardcode `/root/...`, `/tmp/...`, or `/usr/bin/...` in Python, shell scripts, tests, or docs; define environment defaults in `env.sh` (sourced in shell or loaded via `common.py` helpers / `shutil.which` / `sys.executable`), and use relative `build/` for all work, cache, and test directories.
+6. **No Hardcoded Absolute Paths**: Never hardcode absolute home/workspace, temporary, or system-binary paths in Python, shell scripts, tests, or docs; define environment defaults in `env.sh` (sourced in shell or loaded via `common.py` helpers / `shutil.which` / `sys.executable`), and use relative `build/` (or `$LITENPU_BUILD_DIR`) for all work, cache, and test directories.

@@ -96,8 +96,6 @@ static int open_ort_device(const char *device_uri, litenpu_device_t **dev_out)
 {
     static const char *const k_hw_uris[] = {
         "npu://",
-        "uio://",
-        "pcie://",
         "baremetal://"
     };
     const char *env_uri;

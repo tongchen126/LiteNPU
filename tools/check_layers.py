@@ -24,8 +24,11 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
   - `driver/kernel/core/` and `driver/kernel/bus/` do not include user-space
     backend/common runner/session/compiler/adapter code (shared minimal BO/scheduler
     contract allowed).
-  - production sources/build files do not reference legacy `test/baremetal_lxsl` /
-    `software/src` / LXSL surfaces (existing exceptions baselined until Phase 1).
+  - production sources/build files do not reference legacy LXSL scheduler/transport surfaces
+    or `software/src`; references to the documented Phase 1 transitional helper
+    (`litenpu.deploy.legacy_lxsl` / `deploy/legacy_lxsl.py` / `firmware/legacy_lxsl/`) are
+    allowed directly by rule logic, while other/arbitrary LXSL tokens remain flagged
+    (remaining non-transitional exceptions narrowly baselined for later phases).
   - `core/` RTL Python does not reference ONNX/model file paths.
 * Informational source-list duplication report for hardcoded `driver/common/*.c`,
   `driver/backends/*.c`, and legacy `software/src/*.c` lists in build scripts.
@@ -56,6 +59,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BASELINE_REL = Path("tools/architecture_baseline.json")
 SELF_REL = "tools/check_layers.py"
 BASELINE_REL_POSIX = BASELINE_REL.as_posix()
+# Canonical shared build source manifest; excluded from source-list duplication reporting.
+CANONICAL_SOURCE_MANIFEST_RELS = frozenset({"driver/sources.mk"})
 
 TOP_LEVEL_PACKAGES = frozenset({
     "compiler", "core", "soc", "software", "driver", "frontend", "adapters",
@@ -198,9 +203,20 @@ KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
 })
 
 _LEGACY_LXSL_REF_RE = re.compile(
-    r"test/baremetal_lxsl|software/src|[A-Za-z0-9_]*lxsl[A-Za-z0-9_]*",
+    r"software/src|[A-Za-z0-9_]*lxsl[A-Za-z0-9_]*",
     re.IGNORECASE,
 )
+# Phase 1 transitional compatibility allowance: the deprecated LXSL scheduler firmware helper
+# is isolated to `deploy/legacy_lxsl.py` and `firmware/legacy_lxsl/` and imported as
+# `litenpu.deploy.legacy_lxsl`. Only the exact `legacy_lxsl` token on a line that names one
+# of those transitional locations is exempt; all other LXSL tokens (`LXSL`, `LXSLClient`,
+# `encode_lxsl_frame`, arbitrary `*lxsl*` identifiers) remain strictly flagged.
+_LEGACY_LXSL_TRANSITIONAL_PATH_RE = re.compile(
+    r"(?:litenpu\.deploy\.legacy_lxsl\b|"
+    r"from\s+litenpu\.deploy\s+import\s+legacy_lxsl\b|"
+    r"(?:deploy|firmware)/legacy_lxsl\b)"
+)
+_LEGACY_LXSL_TRANSITIONAL_ALLOWED_SYMBOLS = frozenset({"legacy_lxsl"})
 _LEGACY_LXSL_SCAN_PREFIXES = (
     "compiler/", "core/", "soc/", "software/", "driver/", "frontend/",
     "adapters/", "targets/", "deploy/", "bench/", "demo/",
@@ -208,6 +224,8 @@ _LEGACY_LXSL_SCAN_PREFIXES = (
 _LEGACY_LXSL_ROOT_FILES = frozenset({"common.py", "setup.py", "__init__.py"})
 _LEGACY_LXSL_EXCLUDED_PREFIXES = (
     "software/src/",
+    "firmware/",
+    "deploy/legacy_lxsl.py",
     "test/",
     "doc/",
     "docs/",
@@ -842,7 +860,7 @@ def scan_kernel_core_source(rel_path: str, text: str) -> list[Violation]:
             or "common" in parts
             or any(seg in inc for seg in (
                 "driver/backends/", "driver/adapters/", "driver/compiler/", "../common/",
-                "software/src/", "test/baremetal_lxsl/",
+                "software/src/", "firmware/legacy_lxsl/",
             ))
         )
         bad_header = (
@@ -907,8 +925,14 @@ def scan_kernel_bus_source(rel_path: str, text: str) -> list[Violation]:
 def scan_legacy_lxsl_references(rel_path: str, text: str) -> list[Violation]:
     findings: list[Violation] = []
     for lineno, line in enumerate(text.splitlines(), 1):
+        has_transitional_path = bool(_LEGACY_LXSL_TRANSITIONAL_PATH_RE.search(line))
         symbols = {m.group(0) for m in _LEGACY_LXSL_REF_RE.finditer(line)}
         for symbol in sorted(symbols):
+            if (
+                has_transitional_path
+                and symbol in _LEGACY_LXSL_TRANSITIONAL_ALLOWED_SYMBOLS
+            ):
+                continue
             findings.append(Violation(
                 rule="production_legacy_lxsl_reference",
                 path=rel_path,
@@ -1125,6 +1149,8 @@ def scan_source_lists_in_source(
     *,
     tree: ast.AST | None = None,
 ) -> list[Violation]:
+    if rel_path in CANONICAL_SOURCE_MANIFEST_RELS:
+        return []
     p = Path(rel_path)
     if p.suffix == ".py" or p.name == "setup.py":
         return scan_source_list_python(rel_path, text, source_names, tree=tree)
@@ -1372,7 +1398,7 @@ def main(argv: list[str] | None = None) -> int:
         if source_lists:
             print(
                 f"[check_layers] Source-list duplication report "
-                f"({len(source_lists)} hardcoded list(s); baselined until Phase 1 manifest):"
+                f"({len(source_lists)} hardcoded list(s); remaining lists baselined for later migration):"
             )
             for v in source_lists:
                 status = "baselined" if v in result.baselined else "NEW"

@@ -4,7 +4,11 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Reusable parameterized multi-scale, multi-distribution, multi-tier verification harness (`test.harness`)."""
+"""Reusable parameterized multi-scale, multi-distribution, multi-tier verification harness (`test.harness`).
+
+`resolve_or_rebuild_scheduler_firmware` is a transitional helper for the deprecated legacy LXSL
+scheduler firmware isolated under `firmware/legacy_lxsl/firmware/` (`litenpu.deploy.legacy_lxsl`).
+"""
 
 from test.harness.backends import (
     LITENPU_ERR_ALIGNMENT,

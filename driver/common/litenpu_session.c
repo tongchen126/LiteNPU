@@ -3643,8 +3643,6 @@ static int sess_open_delegate_device(const char *device_uri, litenpu_device_t **
 {
     static const char *const k_hw_uris[] = {
         "npu://",
-        "uio://",
-        "pcie://",
         "baremetal://"
     };
     size_t i;

@@ -8,13 +8,12 @@
 |---|---|
 | `include/litenpu.h` | Public C ABI for device discovery, buffer objects, model loading, sessions, async/batch runs, delegates, and statistics. |
 | `common/` | Shared C model/runtime, package validation, scheduler, CPU fallback, command generation, and ABI support. |
-| `backends/backend_baremetal.c` | Bare-metal HAL/backend used by the soft-core demo. |
-| `backends/backend_npu_dev.c` | Linux character-device backend for `/dev/npu*`. |
-| `backends/backend_linux_uio.c` | UIO and reserved-memory backend for platform SoCs. |
-| `backends/backend_pcie.c` | Direct PCI BAR access/debug backend. |
-| `backends/backend_mock.c` | Host software backend for tests and development without an FPGA. |
+| `backends/backend_baremetal.c` | Bare-metal HAL/backend used by the soft-core demo (`baremetal://`, with deprecated `soc://`/`litex://` aliases). |
+| `backends/backend_npu_dev.c` | Sole Linux production backend: NPU character-device backend (`npu://`, `npu_dev://`). |
+| `backends/backend_mock.c` | Optional host software backend for tests and development without an FPGA (`mock://`); excluded from the default production library. |
 | `kernel/` | `litenpu_npu.ko`, shared device/BO/job management, PCI and platform bus glue, UAPI. |
 | `tools/litenpu_diag.c` | Device enumeration, capability display, and diagnostic/memory checks. |
+| `sources.mk` | Unified source manifest shared by driver, kernel, bare-metal, and test/bench builds. |
 | `Makefile` | Builds static/shared libraries, diagnostic tool, and available adapter artifacts. |
 
 ## Build
@@ -26,12 +25,12 @@ source env.sh
 make -C driver all
 ```
 
-Outputs go under `${LITENPU_BUILD_DIR:-build}/driver` by default. Use `OUT_DIR=...`, `CC=...`, and `AR=...` to choose a cross compiler/output directory.
+Outputs go under `${LITENPU_BUILD_DIR:-build}/driver` by default. Use `OUT_DIR=...`, `CC=...`, and `AR=...` to choose a cross compiler/output directory. The default production library contains only the Linux NPU character-device backend; opt into the host/test `mock://` backend explicitly with `make -C driver LITENPU_ENABLE_MOCK_BACKEND=1 all`. Backend mode toggles in the same `OUT_DIR` without `clean` use per-mode object directories and relink `liblitenpu.a`/`liblitenpu.so` for the selected mode.
 
 Build the Linux kernel module against the running kernel headers:
 
 ```sh
-make -C driver/kernel KDIR="/lib/modules/$(uname -r)/build" \
+make -C driver/kernel KDIR="<kernel-build-dir>" \
   OUT_DIR="${LITENPU_BUILD_DIR:-build}/kernel_npu"
 ```
 
@@ -82,14 +81,13 @@ See `demo/riscv_linux/demo_riscv_linux.c` and `demo/app_common/` for complete bu
 
 | URI | Backend |
 |---|---|
-| `npu://`, `npu://0`, `npu://1`, `npu:///dev/npu0` | Kernel-managed Linux device. Explicit indices select a device and return not-found when absent. |
+| `npu://`, `npu_dev://` | Kernel-managed Linux NPU character device (`backend_npu_dev.c`). Bare `npu://` selects the default NPU character device with first-available fallback; `npu_dev://` is an identical alias. |
+| `npu://0`, `npu://1` | Kernel-managed Linux device by explicit index (or an explicit device-node URI suffix). Explicit indices return not-found when absent. |
 | `npu://0000:1f:00.0` | Linux kernel device selected by PCI bus/device/function address. |
-| `uio://` | Linux UIO mapping and platform DMA memory path. |
-| `pcie://` | Direct PCI BAR access for bring-up/debugging; normal Linux deployment should use the kernel device backend. |
-| `baremetal://0` | Bare-metal LiteX HAL/device. |
-| `mock://` | Host software emulator backend. |
+| `baremetal://`, `baremetal://0` | Bare-metal LiteX HAL/device (canonical scheme). `soc://` and `litex://` are deprecated aliases that resolve to the same bare-metal backend. |
+| `mock://` | Optional host software emulator backend (`backend_mock.c`), built only with `LITENPU_ENABLE_MOCK_BACKEND=1` for tests/development; not present in the default production library. |
 
-`LITENPU_DEVICE_URI` can select a device for the framework adapters. Linux `/dev/npu*` creation depends on the kernel module and matching PCI/device-tree binding.
+`LITENPU_DEVICE_URI` can select a device for the framework adapters. Linux NPU character-device node creation depends on the kernel module and matching PCI/device-tree binding. Linux production builds expose only `npu://`/`npu_dev://`; `baremetal://` is linked only by bare-metal builds.
 
 ## Buffers, layout, and fallback
 
@@ -107,4 +105,4 @@ The adapters do not make every framework operator available on the tile. Their p
 
 ## Driver integration references
 
-The PCIe Linux reference demo shows host DMA, MSI, kernel attachment, multi-card selection and userspace sessions. The RISC-V Linux reference demo shows platform driver/UIO, reserved memory and cache maintenance. The AXI reference demo builds a static library for processor/FPGA integration. These guides show particular integration examples; adapt their memory, interrupt, and platform configuration to the target system. Start at [`../demo/README.md`](../demo/README.md).
+The PCIe Linux reference demo shows host DMA, MSI, kernel attachment, multi-card selection and userspace sessions. The RISC-V Linux reference demo shows platform driver binding, reserved memory and cache maintenance. The AXI reference demo builds a static library for processor/FPGA integration. These guides show particular integration examples; adapt their memory, interrupt, and platform configuration to the target system. Start at [`../demo/README.md`](../demo/README.md).

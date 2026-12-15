@@ -113,7 +113,9 @@ Board-Swapping & Target Selection:
   --skip-host-build            Skip building driver, apps, kmod, and packages.
   --skip-kmod                  Skip building kernel module litenpu_npu.ko.
   --skip-packages              Skip generating post/ and models/ packages.
-  --with-legacy-post           Also build legacy static demo_post binary.
+  --with-legacy-post           Also build legacy static demo_post binary (defaults
+                               to `--uri npu://`; use an opt-in mock library build
+                               for `--uri mock://`).
 
 Model & Package Options:
   --onnx <PATH>                Optional quantized .onnx or precompiled .pkg.bin
@@ -164,6 +166,10 @@ Software Build Environment Variables:
                                (CROSS_CC / CC) does not target this host, the kernel
                                module is built only if KDIR and (ARCH or CROSS_COMPILE)
                                are set; otherwise it is skipped (never host-arch).
+  LITENPU_ENABLE_MOCK_BACKEND  Set to 1 to build the opt-in host/test mock backend
+                               (`mock://`) into liblitenpu.{a,so} and legacy
+                               demo_post; default 0 builds the production library
+                               exposing only `npu://`.
 
 Examples:
   $(basename "$0") --target targets/xc7k70t_litenpu_pcie.py --features CNN --no-compile-gateware
@@ -406,8 +412,9 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
     fi
 
     if command -v "${BUILD_CC}" >/dev/null 2>&1; then
-        echo "[build.sh] Building liblitenpu.{so,a}, litenpu_diag, demo_pcie_linux, post_linux with CC=${BUILD_CC}"
-        make -C "${SCRIPT_DIR}" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" driver apps
+        echo "[build.sh] Building liblitenpu.{so,a}, litenpu_diag, demo_pcie_linux, post_linux with CC=${BUILD_CC} (mock backend: ${LITENPU_ENABLE_MOCK_BACKEND:-0})"
+        make -C "${SCRIPT_DIR}" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" \
+            LITENPU_ENABLE_MOCK_BACKEND="${LITENPU_ENABLE_MOCK_BACKEND:-0}" driver apps
 
         KDIR_PATH="${KDIR:-/lib/modules/$(uname -r)/build}"
         if [[ "${SKIP_KMOD}" -eq 0 ]]; then

@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Linux host / RISC-V Linux platform hooks (`posix_memalign` / `pthread_mutex_t`)
- * and backend factories (`linux_uio`, `pcie`).
+ * and the production NPU character-device kernel-driver backend factory.
  */
 
 #ifndef LITENPU_DRV_LINUX_H
@@ -19,7 +19,10 @@
 extern "C" {
 #endif
 
-/* Register all Linux backends (`npu`, `uio`, `linux_uio`, `devmem`, `pcie`, `pcie_linux`, `mock`). */
+/*
+ * Register Linux production backends (`npu`, `npu_dev`), plus `mock` when the
+ * library is built with `-DLITENPU_ENABLE_MOCK_BACKEND=1`.
+ */
 LITENPU_API int litenpu_linux_init(void);
 
 /* Populate `out` with Linux allocator and `pthread_mutex_t` platform hooks. */
@@ -28,16 +31,10 @@ int litenpu_linux_get_platform_hooks(litenpu_platform_hooks_t *out);
 /* Weak-linked default platform hook provider resolved automatically when `linux_platform.c` is linked. */
 int litenpu_get_default_platform_hooks(litenpu_platform_hooks_t *out);
 
-/* Linux resident `/dev/npu` ioctl backend (`npu://`, `npu_dev://`). */
+/* Linux resident NPU character-device ioctl backend (`npu://`, `npu_dev://`). */
 const litenpu_backend_ops_t        *litenpu_backend_npu_dev_ops(void);
 const litenpu_kernel_backend_ops_t *litenpu_npu_dev_match_kernel_ops(
     const litenpu_backend_ops_t *ops);
-
-/* Linux UIO / `/dev/mem` SoC backend (`uio://`, `linux_uio://`, `devmem://`). */
-const litenpu_backend_ops_t *litenpu_backend_linux_uio_ops(void);
-
-/* Linux PCIe BAR0 MMIO + `VRAMDMABridge` backend (`pcie://`, `pcie_linux://`). */
-const litenpu_backend_ops_t *litenpu_backend_pcie_ops(void);
 
 #ifdef __cplusplus
 }

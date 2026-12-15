@@ -33,8 +33,9 @@ Compiler, runtime, scheduler firmware, deploy tools, benchmarks and the kernel d
    hand-copying values: `add_litenpu_sysmon_constants()`, `add_litenpu_jtag_cable()`,
    `litenpu_pcie_csr_map()`.
 5. **CSR data width must be 32** (`csr_data_width=32`); `add_litenpu()` rejects anything else.
-6. **No hardcoded workspace paths** in targets (no `/root/...`, `/tmp/...`); resolve `litex-boards`
-   platforms via Python imports, and keep generated artifacts under `build/`.
+6. **No hardcoded workspace paths** in targets (no absolute home/workspace or temporary paths);
+   resolve `litex-boards` platforms via Python imports, and keep generated artifacts under
+   `build/` (or `$LITENPU_BUILD_DIR`).
 
 ---
 

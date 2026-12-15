@@ -210,7 +210,7 @@ typedef struct {
     uint32_t                required_features; /* Accumulated `LITENPU_FEAT_*` mask */
     uint32_t                used_space_mask;   /* Bitmask of `AddrSpaceID`s referenced (`bits 0..7`) */
     bool                    finalized;         /* True after `litenpu_cmd_graph_finalize` succeeds */
-    uint32_t                kernel_graph_handle; /* Non-zero handle when cached by `/dev/npu` kernel driver */
+    uint32_t                kernel_graph_handle; /* Non-zero handle when cached by the NPU kernel driver */
 } litenpu_cmd_graph_t;
 
 int  litenpu_cmd_graph_init(

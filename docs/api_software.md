@@ -32,8 +32,8 @@ cache-maintenance path differ.
 | Mode | Process context | Library / headers | Backends available | Typical URI |
 |---|---|---|---|---|
 | **Bare-metal** | Freestanding `rv32` firmware in the LiteX SoC (no MMU, no `malloc` in the default configuration) | `liblitenpu.a` built from `driver/`, or the soft-core runtime from `software/` | `baremetal://` (and `mock://` for host pre-verification) | `baremetal://0` |
-| **RISC-V Linux** | RV32IMA Linux user space (musl), `liblitenpu.so` | `driver/include/litenpu.h` | `npu://` (`litenpu_npu.ko`), `uio://` (legacy UIO/`/dev/mem`), `mock://` | `npu://` or `uio://` |
-| **PCIe host** | x86_64/ARM64 Linux user space, `liblitenpu.so` | `driver/include/litenpu.h` *(identical header)* | `npu://` (kernel driver), `pcie://` (BAR0 bring-up), `mock://` | `npu://0`, `npu://0000:1f:00.0` |
+| **RISC-V Linux** | RV32IMA Linux user space (musl), `liblitenpu.so` | `driver/include/litenpu.h` | `npu://` (`litenpu_npu.ko`, the sole Linux production backend), test-only opt-in `mock://` | `npu://` |
+| **PCIe host** | x86_64/ARM64 Linux user space, `liblitenpu.so` | `driver/include/litenpu.h` *(identical header)* | `npu://` (kernel driver, the sole Linux production backend), test-only opt-in `mock://` | `npu://0`, `npu://0000:1f:00.0` |
 
 What is shared across the three modes:
 
@@ -100,12 +100,12 @@ Include paths by API layer:
 ### 2.2 Kernel module
 
 ```sh
-make -C driver/kernel KDIR="/lib/modules/$(uname -r)/build" \
+make -C driver/kernel KDIR="<kernel-build-dir>" \
      OUT_DIR="${LITENPU_BUILD_DIR:-build}/kernel_npu"
 ```
 
-Produces `litenpu_npu.ko` (device `/dev/npu`, `/dev/npu1..15`). PCI and platform/device-tree
-attachment are both supported by the same module (`driver/README.md:31-38`).
+Produces `litenpu_npu.ko` (NPU character-device interface for card 0 plus indexed cards 1..15).
+PCI and platform/device-tree attachment are both supported by the same module (`driver/README.md:31-38`).
 
 ### 2.3 Framework adapters
 
@@ -261,7 +261,7 @@ the identical slots (`driver/common/litenpu_internal.h`), and defaults come from
 | Public field | Internal name | Default | Effect |
 |---|---|---|---|
 | `_reserved_ring_order` | `cmdq_ring_order` | `10` (`2^10` = 1024 × 64 B = 64 KiB) | `CommandRing v2` ring order. The default is clamped into `[5, max_ring_order]`; an explicitly configured out-of-range value fails device open with `LITENPU_ERR_INVALID_ARG` (`driver/common/litenpu_scheduler.c:1296-1316`). |
-| `enable_irqs` | — | `false` | Use interrupt completion where the backend supports it (kernel MSI, UIO IRQ, bare-metal PLIC). |
+| `enable_irqs` | — | `false` | Use interrupt completion where the backend supports it (kernel MSI, bare-metal PLIC). |
 | `_reserved_override_tmo` | `override_dma_timeout` | `false` | Push an explicit hardware DMA timeout. |
 | `_reserved_tmo_cycles` | `dma_timeout_cycles` | `0x00100000` (`LITENPU_DMA_TIMEOUT_DEFAULT`) | Hardware DMA timeout in `cd_sys` cycles. |
 | `default_timeout_ms` | — | `5000` (`LITENPU_DEFAULT_WAIT_TIMEOUT_MS`) | Fence wait timeout used when a call passes `timeout_ms == 0`. |
@@ -354,10 +354,11 @@ const char *litenpu_strerror(int err_code);            /* litenpu.h:353 */
 int         litenpu_linux_init(void);                  /* litenpu.h:354 */
 ```
 
-`litenpu_linux_init()` registers the Linux backends (`npu`, `npu_dev`, `uio`, `linux_uio`, `devmem`,
-`pcie`, `pcie_linux`, `mock`) in the URI registry (`driver/backends/linux_backends_init.c:18-50`). It
-also runs from a library constructor on glibc-style toolchains, and `litenpu_open_uri()` calls it
-lazily, so an explicit call is optional but recommended for deterministic start-up order.
+`litenpu_linux_init()` registers the Linux production backends (`npu`, `npu_dev`) in the URI
+registry (`driver/backends/linux_backends_init.c`); `mock` is also registered only when the library
+is built with `LITENPU_ENABLE_MOCK_BACKEND=1`. It also runs from a library constructor on
+glibc-style toolchains, and `litenpu_open_uri()` calls it lazily, so an explicit call is optional
+but recommended for deterministic start-up order.
 
 #### 3.4.2 Device open / close / info / stats
 
@@ -543,8 +544,8 @@ uint32_t litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);           
    it is unwrapped; a bad version returns `LITENPU_ERR_BAD_ABI`, a bad length
    `LITENPU_ERR_PKG_TRUNCATED` (`driver/common/litenpu_session.c:3415-3430`).
 2. Device selection: explicit `device_uri` → `LITENPU_DEVICE_URI` → probe order
-   `npu://`, `uio://`, `pcie://`, `baremetal://` → `mock://` only when
-   `LITENPU_ALLOW_MOCK_FALLBACK=1` (`:3355-3392`).
+   `npu://`, `baremetal://` → `mock://` only when `LITENPU_ALLOW_MOCK_FALLBACK=1` and the
+   library was built with `LITENPU_ENABLE_MOCK_BACKEND=1`.
 3. Load + session create with default session config, then store device/model/session in the delegate.
 
 ---
@@ -556,55 +557,36 @@ Scheme matching is case-insensitive and happens before backend open
 
 | Scheme (aliases) | Backend file | Path/transport | DMA + inference | Notes |
 |---|---|---|---|---|
-| `npu://` (`npu_dev://`) | `driver/backends/backend_npu_dev.c` | `/dev/npu*` via `litenpu_npu.ko` ioctl + mmap + poll | **Yes** — the supported Linux deployment path | Kernel-arbitrated BOs, MSI completion, multi-process isolation. |
-| `uio://` (`linux_uio://`, `devmem://`) | `driver/backends/backend_linux_uio.c` | `/dev/uioN` + `reserved-memory` pool, or `/dev/mem` | **Yes** (legacy bring-up path) | Needs a device tree with a `no-map` reserved pool and matching `dma-ranges`. |
-| `pcie://` (`pcie_linux://`) | `driver/backends/backend_pcie.c` | sysfs `resource0` (BAR0), optional VRAM BAR | Register-level BO/CSR access (needs root/`CAP_SYS_RAWIO`); H2C/C2H needs the VRAM options | Bring-up/debug path. The vtable does implement `mem_alloc64/sync64`; project demos position `npu://` as the supported deployment path (see [§10](#10-documentation-drift-verified-against-source) item 2). |
-| `mock://` | `driver/backends/backend_mock.c` (+`mock_tile_exec.c`) | Host memory, bit-exact tile emulation | Yes (software) | Deterministic offline verification; supports fault injection via internal API. |
-| `baremetal://` (`soc://`, `litex://`) | `driver/backends/backend_baremetal.c` | `<generated/csr.h>` MMIO | Yes | Authority part of the URI is ignored; configure via `backend_cfg` (`litenpu_baremetal_cfg_t`). |
+| `npu://` (`npu_dev://`) | `driver/backends/backend_npu_dev.c` | NPU character devices via `litenpu_npu.ko` ioctl + mmap + poll | **Yes** — the sole Linux production deployment path | Kernel-arbitrated BOs, MSI completion, multi-process isolation. |
+| `mock://` | `driver/backends/backend_mock.c` (+`mock_tile_exec.c`) | Host memory, bit-exact tile emulation | Yes (software) | Host test/benchmark-only and build-time opt-in via `LITENPU_ENABLE_MOCK_BACKEND=1` (excluded from the default production library); supports fault injection via internal API. |
+| `baremetal://` (`soc://`, `litex://`) | `driver/backends/backend_baremetal.c` | `<generated/csr.h>` MMIO | Yes | Canonical bare-metal scheme; authority part of the URI is ignored; configure via `backend_cfg` (`litenpu_baremetal_cfg_t`). |
 
 ### 4.1 `npu://`
 
 | URI | Resolution |
 |---|---|
-| `npu://`, `npu://npu`, `npu://0` | `/dev/npu`, then `/dev/npu0`, then `/dev/npu1..15` (bare-default fallback only) |
-| `npu://N` (`npu://npuN`) | `/dev/npuN`, `N` in `0..15`; **no** fallback → `LITENPU_ERR_NOT_FOUND` |
-| `npu:///dev/npu0` | explicit device node path |
-| `npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://bdf=1f:00.0`, `npu://?bdf=0000:1f:00.0` | matched against `/sys/class/npu/npu*/device` symlinks |
+| `npu://`, `npu://npu`, `npu://0` | default NPU character device, then indexed device nodes `0..15` (bare-default fallback only) |
+| `npu://N` (`npu://npuN`) | indexed NPU character device `N`, `N` in `0..15`; **no** fallback → `LITENPU_ERR_NOT_FOUND` |
+| `npu://` with explicit device-node URI suffix | explicit device node path |
+| `npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://bdf=1f:00.0`, `npu://?bdf=0000:1f:00.0` | matched against the kernel NPU sysfs class device symlinks |
 
 Query/authority parsing: `driver/backends/backend_npu_dev.c:273-366`; `bdf` normalisation uses
 `litenpu_linux_normalize_bdf()`. Multiple class entries for the same BDF resolve to the
 lexicographically smallest name (`:236-243`).
 
-### 4.2 `uio://` and `devmem://`
+### 4.2 Removed legacy Linux bring-up schemes
 
-Authority: `uio://<index>` or `uio:///dev/uioN`; `uio://` alone auto-discovers a UIO node whose name
-or device-tree `compatible` contains `litenpu`/`npu`. `devmem://<hex phys base>` maps CSRs directly
-(`driver/backends/backend_linux_uio.c:255-302`).
+The former legacy Linux bring-up backends and their source files were removed in Phase 1
+(ADR-0004): `uio://` / `linux_uio://` / `devmem://` and `pcie://` / `pcie_linux://` are no longer
+registered or linked into `liblitenpu`, and `litenpu_open_uri()` resolves them cleanly to
+`LITENPU_ERR_NOT_FOUND`. Use `npu://` over `litenpu_npu.ko` for both RISC-V Linux and PCIe-host
+deployments.
 
-Query knobs (`:304-353`): `cores`, `uio_base`, `mem_base`, `mem_size`, `dma_offset`, `csr_base`
-(default `0xF0008000`), `csr_stride` (default `0x800`), `device_local`, `cached`,
-`cache_sync=auto|fence|vexriscv`.
+### 4.3 `mock://`
 
-Cache maintenance (`:863-882, 1111-1134`): `cache_sync=vexriscv` forces the VexRiscv D-Cache flush
-encoding (`.word 0x0000500f; fence iorw, iorw`), `auto` enables it when the device-tree `compatible`
-string of the CPU contains `vexriscv`/`litex`, and `fence` never uses it. The resulting
-`uio_mem_sync64()` is a barrier plus (optional) whole-cache flush only — no byte-range invalidation —
-so it is only safe because the reserved pool is a coherent, unmapped (`no-map`) region.
-
-### 4.3 `pcie://`
-
-Authority: `/path/to/resource0`, a PCI BDF, or a numeric index resolved as `/dev/litenpu_pcie<N>` →
-`/dev/litepcie<N>` → the Nth Xilinx `10ee:*` endpoint's `resource0`
-(`driver/backends/backend_pcie.c:414-446`). Without an explicit `csr_base`, BAR0 is scanned in
-`csr_stride` steps up to 64 KiB for `LiteNPUCore` banks (`:476-505`).
-
-Query knobs (`:167-211`): `bar0_path`, `vram_bar_path`, `cores`, `vram_size`, `vram_base`,
-`csr_base`, `csr_stride` (default `PCIE_DEFAULT_CSR_STRIDE`), `vram_dma_off`, `host_dma_phys`.
-Mapping failures (`0xFFFFFFFF` probe) return `LITENPU_ERR_IO`; no core bank found returns
-`LITENPU_ERR_NOT_FOUND`.
-
-### 4.4 `mock://`
-
+`mock://` is a host test/benchmark-only opt-in backend: its sources are compiled only when
+`driver/Makefile` is invoked with `LITENPU_ENABLE_MOCK_BACKEND=1` (or tests compile
+`backend_mock.c`/`mock_tile_exec.c` directly). It is not part of the default production library.
 `mock://` or `mock://N` (`N` = 1..8 cores). Query knobs (`driver/backends/backend_mock.c:166-293`):
 `cores`, `base` (device base address), `vram`, `onchip_kb`, `device_local`/`mem_local`, `features`,
 `dtypes`, `dma_phys_offset`, `phys_addr_bits`. Unknown keys or malformed values return
@@ -614,7 +596,7 @@ Defaults (`driver/common/litenpu_internal.h:379-403`): 1 core, base `0x1000_0000
 on-chip, `feature_mask = LITENPU_FEAT_FULL`, `tile = 16×16×16`, `simd_k = lanes_n = 8`, `dma_bytes = 16`,
 48 address bits.
 
-### 4.5 `baremetal://`
+### 4.4 `baremetal://`
 
 The URI authority is ignored (`driver/backends/backend_baremetal.c:164-171`); everything is
 configured through `litenpu_device_cfg_t.backend_cfg` = `litenpu_baremetal_cfg_t`
@@ -910,7 +892,7 @@ Build (firmware is produced by the demo target wrapper, which compiles `driver/c
 ./demo/baremetal/build.sh --target "${TARGET:?Set TARGET to your bare-metal target script, for example targets/rk_xcku5p_litenpu_baremetal.py}" \
     --features CNN --onnx path/to/model_int8_qdq.onnx
 openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" "${LITENPU_BUILD_DIR:-build}/demo_baremetal/fpga.bit"
-litex_term "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --speed "${UART_BAUD:-115200}" \
+litex_term "${UART_PORT:?Set UART_PORT to your serial device path}" --speed "${UART_BAUD:-115200}" \
     --serial-boot --images "${LITENPU_BUILD_DIR:-build}/demo_baremetal/boot.json"
 ```
 
@@ -920,13 +902,13 @@ The demo firmware (`demo/baremetal/main.c`) additionally uses the internal, allo
 (`driver/include/internal/litenpu_runner.h:116-207`). Those symbols exist only in
 `liblitenpu.a`/firmware builds, never in `liblitenpu.so`.
 
-### 6.2 RISC-V Linux (`npu://` or `uio://`)
+### 6.2 RISC-V Linux (`npu://`)
 
 ```sh
 ./demo/riscv_linux/build.sh --target "${TARGET:?Set TARGET to your RISC-V Linux target script, for example targets/rk_xcku5p_litenpu_riscv_linux.py}" \
     --features CNN --num-cores 1 --onnx path/to/model_int8_qdq.onnx
 openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" "${LITENPU_BUILD_DIR:-build}/demo_riscv_linux/fpga.bit"
-litex_term "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --speed "${UART_BAUD:-115200}" \
+litex_term "${UART_PORT:?Set UART_PORT to your serial device path}" --speed "${UART_BAUD:-115200}" \
     --serial-boot --images "${LITENPU_BUILD_DIR:-build}/demo_riscv_linux/boot.json"
 ```
 
@@ -1014,7 +996,8 @@ quantisation and `NCHW↔NHWC` / `NCL↔NLC` transposition inside the session.
 | Domain lifetime | `litenpu_ort_custom_op_release_domains()`; the plugin is linked `-z nodelete` |
 
 Device resolution order inside the plugin: explicit `device_uri` → `LITENPU_DEVICE_URI` →
-`npu://`, `uio://`, `pcie://`, `baremetal://` → `mock://` only with `LITENPU_ALLOW_MOCK_FALLBACK=1`
+`npu://`, `baremetal://` → `mock://` only with `LITENPU_ALLOW_MOCK_FALLBACK=1` in a test build
+compiled with `LITENPU_ENABLE_MOCK_BACKEND=1`
 (`adapters/onnxruntime/litenpu_ort_custom_op.c:95-130`). Unsupported operators are left as ordinary
 ORT nodes on the CPU execution provider.
 
@@ -1107,7 +1090,7 @@ the slot and returns `LITENPU_ERR_HAL_TIMEOUT` with `litenpu_session_last_error(
 | `LITENPU_ERR_UNSUPPORTED_DTYPE` (-10) | View dtype is neither the model dtype nor FP32 (for INT8/UINT8 models). |
 | `LITENPU_ERR_POOL_EXHAUSTED` (-21) | Static pool full (no host allocator): too many models/sessions/delegates, or too many layers/IO for static arrays. |
 | `LITENPU_ERR_BUSY` (-23) | All async arena slots busy, `litenpu_bo_free()` on a BO with `ref_count > 1`, or double-wait on a handle. |
-| `LITENPU_ERR_IO` (-15) on `pcie://` | BAR0 probe read all-ones (link down) or mmap denied (needs root/`CAP_SYS_RAWIO`). |
+| `LITENPU_ERR_NOT_FOUND` (-22) on `uio://`, `linux_uio://`, `devmem://`, `pcie://`, `pcie_linux://` | These legacy Linux bring-up schemes were removed per ADR-0004; migrate to `npu://` over `litenpu_npu.ko`. |
 | Non-zero `cpu_fallback_layers` | Working as configured, but the layer was not accelerated; check feature bits, op coverage, and dtype (UINT8 needs `POINTWISE`). |
 
 ---
@@ -1150,14 +1133,10 @@ They are listed here so readers of this document are not misled; no existing fil
    and never calls `litenpu_get_core_caps()` — only the internally-linked
    `demo/app_common/litenpu_demo_suite.c` does.
 
-2. **`demo/pcie_linux/README.md` ("BAR0 CSR inspection only — BO/DMA memtest & inference require
-   `npu://`") is stricter than the code.**
-   `backend_pcie.c` implements the full register-level vtable including `mem_alloc64`, `mem_free64`
-   and `mem_sync64` (`driver/backends/backend_pcie.c:700-760,990-1001`), and derives VRAM capacity from
-   `VRAM_BYTES` registers or the `vram_size`/`vram_bar_path` knobs. Nothing in the backend rejects a
-   BO allocation because the URI is `pcie://`; the practical limits are root/`CAP_SYS_RAWIO` and
-   having a VRAM window + `vram_dma_off`/`host_dma_phys` for H2C/C2H. Treat "debug only" as a
-   *supported-path* statement, not an enforced restriction.
+2. **Legacy Linux bring-up URI wording is obsolete after ADR-0004.**
+   The former `backend_pcie.c` and `backend_linux_uio.c` sources were deleted in Phase 1; any
+   historical note describing BAR0/VRAM vtable support for `pcie://` or UIO mapping details for
+   `uio://` no longer applies. `npu://` over `litenpu_npu.ko` is the sole Linux production backend.
 
 3. **`LITENPU_BATCH_FLAG_SPREAD` / `LITENPU_BATCH_FLAG_GROUP_WAIT` are accepted but inert in the
    session layer.** `litenpu_session_run_batch()` validates all three flags but forwards only

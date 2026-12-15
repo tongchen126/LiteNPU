@@ -23,8 +23,8 @@ preset (from `docs/feature_compatibility_matrix.md`):
 
 Usage:
     python3 test/onnx_models/download_models.py
-    python3 test/onnx_models/download_models.py --output-dir /tmp/opencode/onnx_models_test
-    python3 test/onnx_models/download_models.py --output-dir /tmp/opencode/onnx_models_test --force
+    python3 test/onnx_models/download_models.py --output-dir "${LITENPU_BUILD_DIR:-build}/onnx_models_test"
+    python3 test/onnx_models/download_models.py --output-dir "${LITENPU_BUILD_DIR:-build}/onnx_models_test" --force
 """
 
 from __future__ import annotations

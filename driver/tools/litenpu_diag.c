@@ -44,9 +44,10 @@ static void diag_print_usage(const char *prog)
         "attributes, and run a Buffer Object sync round-trip memory test.\n"
         "\n"
         "Options:\n"
-        "  --list               Enumerate all installed LiteNPU cards (/dev/npu* + PCI BDF)\n"
-        "  --uri <URI>          Device URI (e.g. npu://, npu://0, npu://1f:00.0, uio://, pcie://, mock://)\n"
-        "                       If omitted, auto-probes: npu:// -> uio:// -> pcie:// -> mock://\n"
+        "  --list               Enumerate all installed LiteNPU cards (NPU devices + PCI BDF)\n"
+        "  --uri <URI>          Device URI (e.g. npu://, npu://0, npu://1f:00.0, baremetal://, mock://)\n"
+        "                       If omitted, auto-probes: npu:// -> baremetal:// -> mock://\n"
+        "                       (mock:// is available only in opt-in test builds)\n"
         "  --memtest-kb <KB>    BO sync round-trip test size in KiB (default: 64, 0=skip)\n"
         "  --no-irq             Disable interrupt-driven wait on open\n"
         "  -h, --help           Show this help message and exit\n",
@@ -878,7 +879,7 @@ static int diag_list_cards(bool enable_irqs)
     }
 
     if (cand_count == 0u) {
-        printf("[DIAG] No LiteNPU devices found (/dev/npu*).\n");
+        printf("[DIAG] No LiteNPU devices found.\n");
         return 0;
     }
 
@@ -934,7 +935,7 @@ static int diag_list_cards(bool enable_irqs)
 
 int main(int argc, char **argv)
 {
-    static const char *const k_probe_uris[] = { "npu://", "uio://", "pcie://", "mock://" };
+    static const char *const k_probe_uris[] = { "npu://", "baremetal://", "mock://" };
     const char *uri = NULL;
     const char *opened_uri = NULL;
     uint64_t memtest_kb = 64ULL;
@@ -1024,7 +1025,7 @@ int main(int argc, char **argv)
             }
         }
         if (dev == NULL) {
-            fprintf(stderr, "[DIAG] FAIL: auto-probe failed for npu://, uio://, pcie://, mock://\n");
+            fprintf(stderr, "[DIAG] FAIL: auto-probe failed for npu://, baremetal://, mock://\n");
             return 1;
         }
     }

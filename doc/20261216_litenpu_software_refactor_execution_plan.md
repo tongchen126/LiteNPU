@@ -8,7 +8,7 @@
   - `doc/20261215_litenpu_software_stack_topology.md`
   - `doc/20261215_multifamily-software-bottleneck-final-report.md`
   - `test/profiling/`、`test/model_matrix/`
-- **说明**: `.gitignore` 已改为 scoped 规则：`doc/*` 仍忽略本地日期草稿，但显式反忽略 `doc/ARCHITECTURE.md`、`doc/COMPATIBILITY.md`、`doc/PRODUCTION_INVENTORY.md`、`doc/adr/**` 与本文档；这些权威文档当前已 unignore、待 Phase 0 提交纳入 Git，旧日期报告继续本地忽略。
+- **说明**: `.gitignore` 已改为 scoped 规则：`doc/*` 仍忽略本地日期草稿，但显式反忽略 `doc/ARCHITECTURE.md`、`doc/COMPATIBILITY.md`、`doc/PRODUCTION_INVENTORY.md`、`doc/adr/**` 与本文档。其中 `doc/ARCHITECTURE.md`、`doc/PRODUCTION_INVENTORY.md`、本文档与 ADR `0000`–`0003` 已在提交 `899b0ec` 纳入 Git 跟踪；`doc/COMPATIBILITY.md` 与 `doc/adr/0004-backend-uri-policy.md` 是 Phase 1 新增文档，将在 Phase 1 提交中纳入跟踪；旧日期报告继续本地忽略。
 
 ---
 
@@ -44,7 +44,7 @@
 3. **公开 API / 打包 / 头文件边界**
    - `driver/include/litenpu.h` 已基本为高层 API，但包含 `litenpu_linux_init()` 等平台入口以及 `_reserved_hooks/_reserved_pools` 字段；Phase 2 应移出/隔离平台入口并明确版本策略。
    - `driver/include/internal/` 缺少计划中的独立 `litenpu_package.h`、`litenpu_bo.h`、`litenpu_profile.h`；package ABI 结构与 helpers 目前在 `litenpu_hw_regs.h`，BO/device API 在 `litenpu_driver.h`。
-   - `setup.py` 硬编码 packages/package_data，仍包含 `litenpu.compiler.onnx_frontend`、`litenpu.test.baremetal_lxsl`、`driver/common/*.c`、`backends/*.c` 等。任何目录搬迁/legacy 隔离必须同步更新并增加离线安装/导入检查。
+   - `setup.py` 硬编码 packages/package_data，基线时仍包含 `litenpu.compiler.onnx_frontend`、`litenpu.test.baremetal_lxsl`、`driver/common/*.c`、`backends/*.c` 等；**Phase 1 已移除 `litenpu.test.baremetal_lxsl` 包及固件 package_data，并在 `litenpu.driver` package_data 中补齐 `sources.mk`**（由 `test/test_phase1_guardrails.py` 护栏测试校验）。`litenpu.deploy` 会安装 `legacy_lxsl.py` helper Python 文件，但 `firmware/legacy_lxsl/firmware/` 固件源不会打包。后续目录搬迁/legacy 隔离仍须同步更新并增加离线安装/导入检查。
 
 4. **“纯 freestanding driver/common”存在实际边界泄漏**
    - `litenpu_session.c` 有 `#if defined(__linux__)` 下的 `getenv()`（读取 `LITENPU_DEVICE_URI`、`LITENPU_ALLOW_MOCK_FALLBACK`）。
@@ -57,10 +57,10 @@
 
 6. **Source list 重复位置修正**
    - `demo/pcie_linux/Makefile` 与 `demo/riscv_linux/Makefile` 不直接编译 common sources，它们委派 `driver/Makefile`。
-   - 实际重复/硬编码列表：`driver/Makefile` 的 backend 列表、`demo/baremetal/Makefile`、`driver/kernel/Makefile`、`test/test_v4_*.py` 与 `test/profiling/*.py` 的 C 构建列表、`software/__init__.py` 源码列表、`test/baremetal_lxsl/firmware/Makefile`、`software/pcie_boot_rom/Makefile`、`setup.py`。
+   - 基线实际重复/硬编码列表：`driver/Makefile` 的 backend 列表、`demo/baremetal/Makefile`、`driver/kernel/Makefile`、`test/test_v4_*.py` 与 `test/profiling/*.py` 的 C 构建列表、`software/__init__.py` 源码列表、`test/baremetal_lxsl/firmware/Makefile`、`software/pcie_boot_rom/Makefile`、`setup.py`。**Phase 1 更新**：已新增 `driver/sources.mk` 并接入 `driver/Makefile`/`demo/baremetal/Makefile`/`driver/kernel/Makefile`，并加入 `setup.py` `litenpu.driver` package_data；legacy firmware Makefile 移至 `firmware/legacy_lxsl/firmware/Makefile`；helper 移至 `deploy/legacy_lxsl.py`；test/profiling 显式 test-only 列表仍保留待后续阶段迁移。
 
 7. **Legacy LXSL 依赖比参考计划描述更深**
-   - `software/__init__.py` 在生产包内硬编码 `test/baremetal_lxsl/firmware` 并导出旧源码列表；`setup.py` 将 `litenpu.test.baremetal_lxsl` 打包。
+   - 基线时 `software/__init__.py` 在生产包内硬编码 `test/baremetal_lxsl/firmware` 并导出旧源码列表，`setup.py` 将 `litenpu.test.baremetal_lxsl` 打包；**Phase 1 已解除该生产包依赖**：固件迁移至 `firmware/legacy_lxsl/firmware/`，helper 移至 `deploy/legacy_lxsl.py`（`setup.py` 打包 `litenpu.deploy` 会安装该 helper Python 文件，但 `firmware/legacy_lxsl/firmware/` 固件源不打包），`setup.py` 不再打包 legacy test/firmware，`software/src` 标记 deprecated（保留至 Phase 4）。
    - `deploy/build_hw.py` 无条件 import/构建 scheduler firmware；`deploy/bundle.py` 自动构建或要求固件；`deploy/transport.py`、`bench/run_hw_test.py`、`bench/analyze_bottlenecks.py`、`bench/runners/runner.py`、`test/harness/backends.py`、`test/harness/cli.py` 均依赖 LXSL client/firmware。
    - `c_sw` 不仅依赖 `software/src` 的 `runtime.c`/`ops_cpu.c`/`loader.c`/`scheduler.c`/`hw_dispatch.c`/`litenpu_hal_sw.c`，`migen_sim`/`xsim` harness 与 `bench/runners/runner.py` 也编译 `software/src`（含 `litenpu_hal_litex.c`）。
    - `software/pcie_boot_rom` 依赖 `software/include/litenpu_abi.h` 与 `litenpu_hal.h`；这些头又重复 package ABI v5/LXSL 协议/`litenpu_hw_tile_desc_t`；`litenpu_hal_litex.c` 与 `pcie_boot_rom/main.c` 重复 CSR offsets。
@@ -77,8 +77,8 @@
    - 旧 `test/profiling/families/*.py` 与 `test/profiling/reports/` 仍引用 MF-01 之前的旧行号/旧 `desc_buf` hybrid 结论，不作为已验证基线；Phase 0 基线由 `python3 tools/capture_baseline.py` 生成到 `build/refactor/baseline/baseline.json` 与 `build/refactor/baseline/structural_baseline.json`（compile-only 结构/家族指标，无 `migen.sim`）。
 
 10. **硬件验证与路径卫生**
-    - 当前硬件验证 `deploy/build_hw.py`/`bundle.py`/`bench/run_hw_test.py`/`verify_harness.py --tiers ...,fpga` 强依赖 LXSL scheduler firmware 与 SFL 流程。Phase 1 清理 legacy 时必须保持过渡期硬件验证链路可用（显式 `--legacy-lxsl` 或先建立替代路径），最终硬件验收必须覆盖重构后的生产路径。
-    - 未发现工作区绝对路径，但存在固定默认设备/系统路径（串口默认设备、sysfs PCI 根、工具库目录）；新代码/脚本/测试/文档禁止引入绝对路径，已有默认值应在 Phase 1/6/7 改为环境变量或显式参数。`.env.local` 属本地忽略文件，不进入版本控制，也不作为脚本/文档依赖。
+    - 基线时硬件验证 `deploy/build_hw.py`/`bundle.py`/`bench/run_hw_test.py`/`verify_harness.py --tiers ...,fpga` 强依赖 LXSL scheduler firmware 与 SFL 流程。**Phase 1 隔离结果**：legacy firmware 移至 `firmware/legacy_lxsl/firmware/`，helper 移至 `deploy/legacy_lxsl.py`，deploy/bench/harness 引用已显式标注 LEGACY/DEPRECATED 并保持过渡链路可用（见 `doc/COMPATIBILITY.md` 第 4 节）；后续需以重构后的生产路径替换最终硬件验收链路。
+    - 未发现工作区绝对路径，但存在固定默认设备/系统路径（串口默认设备、sysfs PCI 根、工具库目录）；新代码/脚本/测试/文档禁止引入绝对路径。**Phase 1 已清理文档/帮助/注释与测试中的设备节点路径字面量并裁剪对应基线例外**；剩余固定运行时默认值在 Phase 6/7 改为环境变量或显式参数。`.env.local` 属本地忽略文件，不进入版本控制，也不作为脚本/文档依赖。
     - 所有构建/仿真产物写入相对 `build/`（建议 `build/refactor/...`）；禁止提交生成文件。
 
 ### 1.3 必须在 Phase 2 冻结、作为拆文件前置的契约
@@ -167,16 +167,23 @@
 
 **目标**: 降低生产代码/构建面，先解耦依赖再隔离旧栈，保持过渡期硬件验证可用。
 
-| Agent | 任务 | 交付物 |
+**结构实现结果（已落地，按当前仓库状态核对）**:
+- Backend 策略（ADR-0004）: Linux 生产仅保留 `driver/backends/backend_npu_dev.c`（`npu://`、`npu_dev://`、`npu://<index/BDF>`）；`driver/backends/backend_linux_uio.c`（`uio://`/`linux_uio://`/`devmem://`）与 `driver/backends/backend_pcie.c`（`pcie://`/`pcie_linux://`）已**直接删除**（非可选开关），其注册/工厂声明/weak hooks/自动探测项/帮助文案同步移除；裸机 `backend_baremetal.c` 保留，规范 URI `baremetal://`，`soc://`/`litex://` 作为别名在 `driver/common/litenpu_bo.c` 汇聚到同一 ops 表；`backend_mock.c` + `mock_tile_exec.c` 仅测试/bench 通过 `LITENPU_ENABLE_MOCK_BACKEND=1` 显式编译并注册，默认生产库不包含、不注册 `mock://`。
+- Source manifest: `driver/sources.mk` 已新增并作为 common/backend/kernel shared 源列表的唯一 manifest；`driver/Makefile`、`demo/baremetal/Makefile`、`driver/kernel/Makefile` 已 include 消费；`demo/pcie_linux/Makefile` 将其列为 driver 依赖并继续委派 `driver/Makefile`；`setup.py` 的 `litenpu.driver` package_data 已包含 `sources.mk` 并有护栏测试。`driver/Makefile` 已使用按模式分离的对象目录（`obj`/`obj_mock`）与模式 stamp，保证同一 `OUT_DIR` 不 `clean` 切换 `LITENPU_ENABLE_MOCK_BACKEND` 时 `.a/.so` 与 `linux_backends_init.o` 均匹配当前模式。test/profiling C 构建列表仍保留显式 test-only 列表，待后续迁移。
+- Legacy LXSL 隔离: 固件从 `test/baremetal_lxsl/firmware/` 迁移到 `firmware/legacy_lxsl/firmware/`（旧 `test/baremetal_lxsl/` 已移除）；构建 helper 从 `software/__init__.py` 迁移到 `deploy/legacy_lxsl.py`（`setup.py` 打包 `litenpu.deploy`，helper Python 文件随包安装，但 `firmware/legacy_lxsl/firmware/` 固件源不打包），`firmware/legacy_lxsl/__init__.py` 为过渡 shim；`software/__init__.py` 不再导出 firmware builder/dir，`setup.py` 不再打包 `litenpu.test.baremetal_lxsl` 及其固件；`software/src` 已标记 deprecated，保留至 Phase 4 迁移完成；`deploy/build_hw.py`、`deploy/bundle.py`、`deploy/transport.py`、`bench/analyze_bottlenecks.py`、`test/harness/backends.py`、`test/harness/cli.py`、`test/harness/__init__.py`、`test/README.md` 已更新引用/LEGACY 标注，deploy/bench/harness 过渡路径记录于 `doc/COMPATIBILITY.md` 第 4 节；`software/pcie_boot_rom/` 及其依赖的 `software/include/` 头保留。
+- 文档与打包: 新增 `doc/adr/0004-backend-uri-policy.md`、`doc/COMPATIBILITY.md`；更新 `doc/ARCHITECTURE.md`、`doc/PRODUCTION_INVENTORY.md` 与本节。`docs/api_software.md`、顶层 `README.md`、test/profiling 与 driver/demo 文档/帮助文案中已删除 backend/旧 URI 的遗留引用，Phase 1 测试/文档清理已收口；DTS 文档已统一为单个合并 `litex,npu` 节点；权威文档无绝对路径。
+- Adapter/示例: `adapters/onnxruntime/litenpu_ort_custom_op.c`、`adapters/executorch/litenpu_et_backend.cpp`、`driver/tools/litenpu_diag.c`、`driver/common/litenpu_session.c`、`demo/README.md`、`demo/pcie_linux/*`、`demo/riscv_linux/*` 自动探测/帮助文案已更新为 `npu://`/`baremetal://`，mock 标注为 opt-in 测试构建；host POST `demo/app_common/post_host_main.c` 默认 URI 已改为生产安全的 `npu://`（帮助明确 `mock://` 需显式 `--uri mock://` 与 mock-enabled library）；`demo/zynq_linux/build.sh`/`demo/pcie_linux/build.sh` 已透传 `LITENPU_ENABLE_MOCK_BACKEND`；行为保持兼容。
+
+| Agent | 任务（Phase 1 更新） | 交付物 |
 |---|---|---|
-| `IMP-BUILD` | 解除 `software/__init__.py` 和 `setup.py` 对 `test/baremetal_lxsl/firmware` 的生产包依赖；盘点并更新 `deploy/build_hw.py`、`deploy/bundle.py`、`deploy/transport.py`、`bench/`、`test/harness/backends.py`、`test/harness/cli.py` 引用；将 `test/baremetal_lxsl` 移到 `test/legacy_lxsl`（或保留路径 + 显式 `--legacy-lxsl` 开关），标注 deprecated；标记 `software/src` deprecated（本阶段不直接删）；为 `c_sw`/`migen_sim`/`xsim`/`bench/runners` 制定替换方案（mock/driver-common 或 `test/reference_runtime/`）；保留 `software/pcie_boot_rom` 与其依赖的 `software/include` 头，制定目录决策 ADR；新增统一 source manifest 覆盖 `driver/Makefile`、`demo/baremetal/Makefile`、`driver/kernel/Makefile`、test/profiling 构建列表、`software/__init__.py`、firmware Makefile、`setup.py`；归档旧文档/一次性脚本 | legacy 解耦与隔离 PR、source manifest、打包/文档更新 |
-| `IMP-PLAT` | 默认 Linux 构建仅含生产 backend `backend_npu_dev.c`；将 `backend_linux_uio.c`、`backend_pcie.c` 设为 legacy/可选编译开关；`backend_mock.c` 仅测试/bench 可见；先把现有 backend 注册集中化（完整 versioned registry 留 Phase 2，行为不变） | 精简默认构建与显式可选 backend |
-| `IMP-ADP` | 更新 adapter/demo/test 对 legacy 路径、构建变体、文件位置的引用；行为不变 | 调用点更新 |
-| `IMP-TEST` | 新增 source-list 一致性检查、legacy 引用检查、构建变体测试；更新 harness/bench/deploy 测试与 `test/README.md` 文件地图/tier 警告；保留并验证过渡期硬件验证路径 | 测试与文档更新 |
+| `IMP-BUILD` | 已解除 `software/__init__.py` 和 `setup.py` 对 `test/baremetal_lxsl/firmware` 的生产包依赖；固件隔离至 `firmware/legacy_lxsl/firmware/`，helper 移至 `deploy/legacy_lxsl.py`（`litenpu.deploy` 安装 helper Python 文件，但固件源不打包）；更新 deploy/bench/harness 引用并标注 LEGACY；标记 `software/src` deprecated（保留至 Phase 4）；保留 `software/pcie_boot_rom` 与 `software/include`；新增 `driver/sources.mk` 覆盖 driver/kernel/bare-metal 共享源列表并加入 `setup.py` `litenpu.driver` package_data；`driver/Makefile` 模式切换构建正确且由护栏测试覆盖；`setup.py`/`test/README.md`/权威文档/`docs/api_software.md`/`README.md` 已更新，遗留引用清理完成 | legacy 解耦与隔离、source manifest、打包/文档更新（已完成） |
+| `IMP-PLAT` | 已使默认 Linux 构建仅含 `backend_npu_dev.c` + Linux platform glue；按 ADR-0004 删除 `backend_linux_uio.c`/`backend_pcie.c` 及注册/头声明/weak hooks；`backend_mock.c` 仅 `LITENPU_ENABLE_MOCK_BACKEND=1` 测试/bench 可见；裸机 `baremetal://` + `soc://`/`litex://` 别名汇聚同一 ops；注册集中在 `linux_backends_init.c`（完整 versioned registry 留 Phase 2） | 精简默认构建与显式 opt-in mock / 删除 legacy backend |
+| `IMP-ADP` | 已更新 adapter/demo/driver/common 对自动探测列表、legacy URI 与 opt-in mock 的引用（行为不变）；host POST 默认 URI 改为生产安全 `npu://`；driver/help 设备节点路径文案清理完成 | 调用点更新 |
+| `IMP-TEST` | 更新 harness/bench/deploy 引用与 `test/README.md` 文件地图/tier 说明；新增/完成 source-list 一致性检查、legacy 引用检查、构建变体/模式切换/打包资源护栏测试；已清理已删除 legacy backend/`test/baremetal_lxsl` 的旧测试引用；保留并验证过渡期硬件验证路径 | 测试与文档更新（清理完成） |
 | `V-STATIC-P1` | 生产代码无 LXSL/旧调度器引用；`pcie_boot_rom` 保留且头依赖清晰；source manifest 唯一且与 Makefile/setup.py 一致；无绝对路径；无 RTL 修改 | 静态验收报告 |
 | `V-SIM-P1` | 构建矩阵：默认/可选 Linux 用户态库、host mock/test 构建、bare-metal RV32 交叉编译检查、受影响 compiler/emulator/c_sw 0-ULP；记录 skip；不使用大图 `migen.sim` | 仿真验收报告 |
 
-**出口条件**: 默认生产构建不含 LXSL/重复 scheduler/legacy backend；旧路径仅显式测试/legacy 开关使用；硬件验证过渡路径仍可用；所有目标可编译；文档明确 production/test/legacy 边界。
+**出口条件**: 默认生产构建不含 LXSL/重复 scheduler/legacy backend；旧路径仅显式测试/legacy 开关使用；硬件验证过渡路径仍可用；所有目标可编译；文档明确 production/test/legacy 边界。上述测试/文档清理项已在本阶段清零。
 
 ---
 
@@ -396,7 +403,7 @@ python3 test/verify_harness.py --tiers ir,emulator,c_sw,fpga \
 ```
 
 - 目标平台可切换为 `targets/rk_xcku5p_litenpu_baremetal.py` 或 PCIe/Linux 目标；PCIe 流程先用 `deploy/pcie_reload.sh --bitstream build/refactor/hw/fpga.bit --dry-run` 预检，再执行易失加载。
-- 注意：Phase 1 清理 legacy 前，上述硬件流程依赖 LXSL scheduler firmware；必须保持显式 legacy 硬件验证路径可用，或在 Phase 6/7 前完成新 bare-metal/driver 板级链路替换并验证 parity。最终 `V-HW-FINAL` 必须验证重构后的生产路径。
+- 注意：上述过渡期硬件流程依赖 `firmware/legacy_lxsl/firmware/` + `deploy/legacy_lxsl.py` 的 legacy LXSL scheduler firmware（`deploy/build_hw.py`/`bundle.py`/`test/harness` 已显式标注 LEGACY/DEPRECATED）；必须保持该过渡路径可用，或在 Phase 6/7 前完成新 bare-metal/driver 板级链路替换并验证 parity。最终 `V-HW-FINAL` 必须验证重构后的生产路径。
 
 ### 5.6 产物与验收报告规则
 

@@ -922,7 +922,9 @@ int main(int argc, char **argv)
 class TestV4MF02InputPrepack(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls._tmp = tempfile.TemporaryDirectory(dir=str(get_build_dir("test_tmp")))
+        base_tmp = get_build_dir("test_tmp")
+        base_tmp.mkdir(parents=True, exist_ok=True)
+        cls._tmp = tempfile.TemporaryDirectory(dir=str(base_tmp))
         cls.work = Path(cls._tmp.name)
         cls.c_sw = HostCSWRuntime(cls.work / "c_sw")
         cls.harness = _compile_driver_harness(cls.work, _HARNESS_C)

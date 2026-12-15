@@ -4,25 +4,26 @@ This demo puts together the full **Mode 4** stack for running **Linux 6.6 LTS** 
 
 ## Architecture Overview
 
-The diagram below shows the optional UIO path; the default `--npu-driver npu` build uses `/dev/npu*` instead. Both paths use the memory map exported by your LiteX target.
+The diagram below shows the `npu://` runtime path through `litenpu_npu.ko` using the memory map exported by your LiteX target.
 
 ```text
 +-----------------------------------------------------------------------------+
 |  User Space (RV32IMA musl-1.2.5 + BusyBox)                                  |
-|   - Boot-time POST: `/usr/bin/demo_post --uri uio://`                       |
-|   - Interactive  : `demo_riscv_linux --uri uio://`, `litenpu_diag --uri uio://`
-|   - Runtime lib  : `/usr/lib/liblitenpu.so` (`backend_linux_uio.c`)         |
-|       * Discovers `/dev/uio*` & `/proc/device-tree/reserved-memory`         |
+|   - Boot-time POST: `demo_post --uri npu://`                                |
+|   - Interactive  : `demo_riscv_linux --uri npu://`, `litenpu_diag --uri npu://`
+|   - Runtime lib  : `liblitenpu.so` (`backend_npu_dev.c`)                    |
+|       * Opens NPU character devices through the versioned kernel UAPI     |
 |       * Uses device-tree `dma-ranges` to translate DMA addresses          |
 |       * VexRiscv D-Cache flush (`.word 0x0000500f; fence iorw, iorw`)       |
-|       * `poll()` + `read()`/`write(1)` interrupt waiting via UIO            |
+|       * `poll()` + kernel IRQ/fence waiting via NPU character devices      |
 +------------------------------------+----------------------------------------+
-                                     |  mmap(/dev/uioX, /dev/mem) + PLIC IRQ
+                                     |  ioctl / mmap / poll (NPU device)
 +------------------------------------v----------------------------------------+
 |  Linux 6.6 LTS Kernel (Sv32, booted via OpenSBI FW_JUMP)                    |
 |   - `liteuart` (`ttyLXU0`), `litex_soc_controller`, `sifive_plic`           |
-|   - Loadable modules: `uio.ko` + `uio_pdrv_genirq.ko of_id=generic-uio`     |
-|   - Device Tree (`rv32.dtb`): `litenpu0..N-1`, `dma-ranges`, `no-map` pool  |
+|   - Loadable module: `litenpu_npu.ko` (`litex,npu` platform binding)        |
+|   - Device Tree (`rv32.dtb`): single `npu` node (`litex,npu`), `dma-ranges`,|
+|     `no-map` pool                                                           |
 +------------------------------------+----------------------------------------+
                                      |  32-bit CSRs + target DMA interface
 +------------------------------------v----------------------------------------+
@@ -36,10 +37,10 @@ The diagram below shows the optional UIO path; the default `--npu-driver npu` bu
 1. **LiteX BIOS** initializes memory, loads the images in `boot.json` over serial (or SD card if supported), and jumps to **OpenSBI**.
 2. **OpenSBI (`FW_JUMP`)** sets up SBI runtime services and boots the Linux `Image` with `rv32.dtb` (load addresses are derived from `main_ram` in `soc.json`).
 3. **PID 1 (`/init` in `rootfs_overlay/init`)**:
-   - Mounts `/proc`, `/sys`, `/dev` (`devtmpfs`), `/tmp`, and `/dev/pts`.
-   - Loads the NPU or UIO driver and lists the device nodes.
-   - Runs `/usr/bin/demo_post` for a power-on self-test (checking bit-exact results and GOPS across all cores).
-   - Prints the staged model paths (`/usr/share/litenpu/model.pkg.bin`, `/usr/share/litenpu/samples.bin`) and example commands, then drops you into a `/bin/sh` prompt.
+   - Mounts procfs, sysfs, devtmpfs, tmpfs, and devpts.
+   - Loads `litenpu_npu.ko` and lists NPU character-device nodes.
+   - Runs `demo_post` for a power-on self-test (checking bit-exact results and GOPS across all cores).
+   - Prints the staged model/sample bundle paths in the userspace share directory and example commands, then drops you into an interactive shell prompt.
 
 ## Memory Map (`boot.json` & `reserved-memory`)
 
@@ -85,7 +86,7 @@ Outputs default to `${LITENPU_BUILD_DIR:-build}/demo_riscv_linux`, and downloade
 | `--no-compile` | off | Alias for `--no-compile-gateware` |
 | `--skip-host-build` | off | Skip userspace compilation in `--skip-linux-image` mode |
 | `--skip-linux-image` | off | Skip OpenSBI/Linux/rootfs build; emit SoC + userspace + optional DTS/DTB + model bundle |
-| `--onnx <PATH>` | *(auto CNN/MLP)* | Custom quantized `.onnx` or `.pkg.bin` staged at `/usr/share/litenpu/model.pkg.bin` |
+| `--onnx <PATH>` | *(auto CNN/MLP)* | Custom quantized `.onnx` or `.pkg.bin` staged as the rootfs `model.pkg.bin` |
 | `--samples <N>` | `4` | Number of golden samples written to `samples.bin` |
 | `--dma-pool-mb <MB>` | `64` | `reserved-memory` zero-copy DMA pool size in MiB |
 | `--baudrate <N>` | `115200` | Console baud rate written to DT `bootargs` only (pass `--uart-baudrate` too if changing target UART speed) |
@@ -111,14 +112,14 @@ Used by `build_system_images.sh` and `build.sh` (handy for offline/mirrored buil
 | `LITENPU_LINUX_URL` | Override Linux tarball URL (must be version-exact for `LINUX_VER=6.6.63` and extract to `linux-6.6.63`) |
 | `LITENPU_RISCV_OPENSBI_BIN` | Use a prebuilt `opensbi.bin` |
 | `LITENPU_RISCV_KERNEL_IMAGE` | Use a prebuilt Linux `Image` (pair with `LITENPU_RISCV_MODULES_DIR`) |
-| `LITENPU_RISCV_MODULES_DIR` | Directory containing prebuilt `uio.ko`, `uio_pdrv_genirq.ko`, and optionally `litenpu_npu.ko` |
+| `LITENPU_RISCV_MODULES_DIR` | Directory containing prebuilt `litenpu_npu.ko` |
 | `LITENPU_RISCV_KERNEL_BUILD_DIR` | Configured kernel build dir used to compile `litenpu_npu.ko` (defaults to cache `build/linux-${LINUX_VER}`) |
 | `LITENPU_RISCV_SYSROOT` | Prebuilt RV32IMA `musl` sysroot directory |
 | `LITENPU_RISCV_BUSYBOX_ROOT` | Prebuilt BusyBox rootfs base directory |
 | `RISCV_LINUX_CROSS_COMPILE` | Prebuilt userspace cross-compiler prefix (skips building the `musl` wrapper) |
 | `CROSS_CC` / `CC`, `CROSS_AR` / `AR` | Compiler/archiver overrides when `--skip-linux-image` is set |
 
-> **Linux tarball cache tip:** `build_system_images.sh` expects the tarball to extract to `${LITENPU_RISCV_CACHE_DIR}/src/linux-6.6.63`. Don't use a series alias like `linux-6.6.tar.xz`—and if a wrong archive was already cached as `dl/linux-6.6.63.tar.xz`, delete both that file and any `src/linux-6.6*` directory before retrying. Also, with the default `--npu-driver npu`, make sure `litenpu_npu.ko` is either buildable from `LITENPU_RISCV_KERNEL_BUILD_DIR` or provided in `LITENPU_RISCV_MODULES_DIR`.
+> **Linux tarball cache tip:** `build_system_images.sh` expects the tarball to extract to `${LITENPU_RISCV_CACHE_DIR}/src/linux-6.6.63`. Don't use a series alias like `linux-6.6.tar.xz`—and if a wrong archive was already cached as `dl/linux-6.6.63.tar.xz`, delete both that file and any `src/linux-6.6*` directory before retrying. Make sure `litenpu_npu.ko` is either buildable from `LITENPU_RISCV_KERNEL_BUILD_DIR` or provided in `LITENPU_RISCV_MODULES_DIR`.
 
 ## Quickstart
 
@@ -156,13 +157,13 @@ For a quick host-side software + DTS smoke test without building Linux or a bits
 
 ```sh
 openFPGALoader -c "${JTAG_CABLE:?Set JTAG_CABLE to your openFPGALoader cable, for example ft2232}" build/demo_riscv_linux/fpga.bit
-litex_term "${UART_PORT:?Set UART_PORT to your serial port, for example /dev/ttyUSB0}" --speed "${UART_BAUD:-115200}" \
+litex_term "${UART_PORT:?Set UART_PORT to your serial device path}" --speed "${UART_BAUD:-115200}" \
     --serial-boot --images build/demo_riscv_linux/boot.json
 ```
 
 ### 3. Run Apps in the FPGA Linux Shell
 
-Once `/init` finishes POST, use `npu://` (or `uio://` if you built with `--npu-driver uio`):
+Once `/init` finishes POST, use `npu://`:
 
 ```sh
 demo_riscv_linux --uri npu://
@@ -175,19 +176,19 @@ demo_post --uri npu://
 ## Inside `demo_riscv_linux.c`
 
 `demo_riscv_linux.c` is a concise C11 example linked against `liblitenpu.so` showing the standard lifecycle:
-1. **Open device:** `litenpu_linux_init()` + `litenpu_open_uri(uri, &dev_cfg, &dev)` (`npu://`, `uio://`, or `mock://`).
+1. **Open device:** `litenpu_linux_init()` + `litenpu_open_uri(uri, &dev_cfg, &dev)` (`npu://`, or `mock://` in opt-in host test builds).
 2. **Inspect hardware:** `litenpu_get_num_cores()` and `litenpu_get_core_caps()` read `tile_m/n/k`, `simd_k x lanes_n`, `feature_mask`, `onchip_arena_bytes`, and `dma_phys_offset`.
-3. **Load model & create session:** `litenpu_model_load_file()` loads `/usr/share/litenpu/model.pkg.bin` (`LITENPU_FALLBACK_AUTO_CPU`, or `LITENPU_FALLBACK_DISABLED` with `--strict-hw`) and inspects `litenpu_io_info_t`.
+3. **Load model & create session:** `litenpu_model_load_file()` loads the staged rootfs `model.pkg.bin` (`LITENPU_FALLBACK_AUTO_CPU`, or `LITENPU_FALLBACK_DISABLED` with `--strict-hw`) and inspects `litenpu_io_info_t`.
 4. **Bind buffers:** `--zero-copy` (default) allocates 64B-aligned BOs via `litenpu_bo_alloc()` from `reserved-memory`; `--user-buf` uses plain `calloc` buffers (`phys_addr = LITENPU_DEV_ADDR_INVALID`) and lets the runtime stage/sync them.
 5. **Run & verify:** Reads `samples.bin` (`"LNSM"` v1), runs `litenpu_session_run()`, logs latency / `hw_cycles` / `stall_cycles` / `GOPS` + PLIC `irq_wakeups`, and checks `max_ulp == 0` against `GoldenTileEmulator`.
 
 ## Driver, Layouts & Framework Adapters on RV32IMA
 
-### 1. `/dev/npu` (`litenpu_npu.ko`) & URI Addressing
+### 1. NPU Character Device (`litenpu_npu.ko`) & URI Addressing
 
-`build.sh` defaults to `--npu-driver npu` (emitting `litex,npu` DT nodes and compiling `litenpu_npu.ko` from `driver/kernel/bus/npu_platform.c`). Pass `--npu-driver uio` only for legacy `/dev/uio*` bring-up.
+`build.sh` emits a single combined `litex,npu` DT node and builds `litenpu_npu.ko` from `driver/kernel/bus/npu_platform.c`, which is the supported Linux runtime path.
 
-`litenpu_diag --list` lists active `/dev/npu*` nodes. Apps accept `npu://`, `npu://0`, `npu://1`, `npu:///dev/npu0`, or `LITENPU_DEVICE_URI`, and explicit missing indices return `LITENPU_ERR_NOT_FOUND` rather than falling back. The kernel module handles per-fd BO quotas (`per_fd_quota_bytes`), multi-process access (`--multiprocess`), and cleanup on `SIGKILL` (`--test-kill9`).
+`litenpu_diag --list` lists active NPU character devices. Apps accept `npu://`, `npu://0`, `npu://1`, an explicit device-node URI suffix, or `LITENPU_DEVICE_URI`, and explicit missing indices return `LITENPU_ERR_NOT_FOUND` rather than falling back. The kernel module handles per-fd BO quotas (`per_fd_quota_bytes`), multi-process access (`--multiprocess`), and cleanup on `SIGKILL` (`--test-kill9`).
 
 ### 2. Tensor Layouts (`RAW` vs. `LOGICAL`)
 
@@ -202,6 +203,7 @@ source env.sh
 make -C driver OUT_DIR=build/rv32_drv \
     CC=build/riscv_linux_cache/bin/rv32ima-linux-musl-gcc \
     AR=build/riscv_linux_cache/bin/rv32ima-linux-musl-ar \
+    LITENPU_ENABLE_MOCK_BACKEND=1 \
     all ort_plugin
 
 make -C adapters/onnxruntime OUT_DIR=build/rv32_ort DRV_DIR=build/rv32_drv \
@@ -210,10 +212,14 @@ make -C adapters/onnxruntime OUT_DIR=build/rv32_ort DRV_DIR=build/rv32_drv \
     runner_c
 ```
 
+> **Mock backend is opt-in:** `mock://` is excluded from the default production library
+> (`LITENPU_ENABLE_MOCK_BACKEND=0`). Pass `LITENPU_ENABLE_MOCK_BACKEND=1` only for host/test and
+> `qemu-riscv32` mock runs as shown above; omit it for on-board `npu://` builds.
+
 Test on the host with `qemu-riscv32` (`mock://`) or on the FPGA (`npu://`):
 
 ```sh
-# Host qemu-riscv32 emulation check
+# Host qemu-riscv32 emulation check (requires the LITENPU_ENABLE_MOCK_BACKEND=1 build above)
 LD_LIBRARY_PATH=build/rv32_drv qemu-riscv32 -L build/riscv_linux_cache/sysroot \
     build/rv32_ort/ort_plugin_runner_c \
     --plugin build/rv32_drv/liblitenpu_ort.so \

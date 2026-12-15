@@ -19,7 +19,7 @@ Instead of re-synthesizing a new FPGA bitstream every time you tweak a model or 
 
 1. **Compile:** The compiler lowers a quantized ONNX graph into a package image containing the execution schedule, packed weights, I/O metadata, and required hardware capability mask. For the direct runtimes this is a standalone `.pkg.bin` (or an embedded byte array/payload in bare-metal firmware); for framework adapters, eligible subgraphs are compiled individually and the package bytes are embedded in the partitioned ONNX model or ExecuTorch `.pte`/blob.
 2. **Package and deliver:** Standalone packages are loaded directly by the C runtime; partitioned ONNX models carry package bytes on `LiteNPUSubgraph` nodes for `liblitenpu_ort.so`; ExecuTorch delegate blobs carry `ETLT`-framed package bytes. Unsupported operators remain on the framework CPU path.
-3. **Choose your runtime:** Run the **Bare-Metal** C99 runtime directly on the SoC (with optional RTL Wishbone feeder), use **Linux** (`liblitenpu` over `litenpu_npu.ko`/UIO, PCIe, or AXI) with optional CPU fallback, run ONNX Runtime or ExecuTorch with the LiteNPU adapter, or develop locally without an FPGA using `mock://`.
+3. **Choose your runtime:** Run the **Bare-Metal** C99 runtime directly on the SoC (with optional RTL Wishbone feeder), use **Linux** (`liblitenpu` over `litenpu_npu.ko` on RISC-V Linux or PCIe host systems) with optional CPU fallback, run ONNX Runtime or ExecuTorch with the LiteNPU adapter, or develop locally without an FPGA using the test-only opt-in `mock://` backend (`LITENPU_ENABLE_MOCK_BACKEND=1`).
 4. **Reuse one bitstream:** The LiteNPU tile engine streams tensors between DDR/AXI RAM (or the on-chip scratchpad) and its SIMD compute pipeline via `CommandRing`, with modular `--features` blocks synthesized only when needed.
 
 
@@ -29,7 +29,7 @@ Instead of re-synthesizing a new FPGA bitstream every time you tweak a model or 
 - **Fits naturally into LiteX.** `add_litenpu(soc, ...)` wires the engine into your SoC over LiteDRAM NativePort, Wishbone, or AXI. Porting to a new board mostly comes down to a target script and memory/interrupt wiring.
 - **Pay only for the logic you need.** Use `--features` to toggle pointwise, spatial 2D, transformer, and low-bit blocks, and tune tile dimensions, SIMD width, output lanes, scratchpad size, and clock frequency to fit your FPGA.
 - **Works with real ML frameworks.** Compile quantized ONNX graphs with the standalone compiler, call the C library from bare-metal or Linux, or use the ONNX Runtime and ExecuTorch adapters to offload supported subgraphs while keeping the rest on the CPU.
-- **Deploy anywhere—or test without a board.** Reference setups cover bare-metal soft-core SoCs, RISC-V Linux, PCIe-attached accelerators, and standalone AXI IP export, plus a `mock://` backend for host-side development.
+- **Deploy anywhere—or test without a board.** Reference setups cover bare-metal soft-core SoCs, RISC-V Linux, PCIe-attached accelerators, and standalone AXI IP export, plus a test-only opt-in `mock://` backend (`LITENPU_ENABLE_MOCK_BACKEND=1`) for host-side development.
 - **Bit-exact across the whole stack.** Results match bit-for-bit from the Python `GoldenTileEmulator` through the C runtime, RTL simulations, and real hardware.
 
 > **Integer-only dataflow:** LiteNPU targets statically quantized ONNX graphs—specifically INT8/UINT8 (QDQ and QLinear) and W4A8 INT4/UINT4 weight patterns like `MatMulNBits`. The tile engine executes INT8/UINT8 activations with INT8 or packed INT4/UINT4 weights, not general FP32/FP16. `INT32` outputs are supported for selected ops, and framework adapters handle any boundary quantization/conversion based on the package metadata. Check the [feature compatibility matrix](docs/feature_compatibility_matrix.md) and test your exact ONNX export early.
@@ -41,10 +41,10 @@ Each demo includes a `build.sh` that runs the full flow—bitstream, model packa
 | Scenario | Demo | Best when... | What's inside |
 |---|---|---|---|
 | **Bare-metal FPGA SoC** | [`demo/baremetal`](demo/baremetal/README.md) | Your FPGA logic (camera/ISP/DMA) feeds the NPU directly with no host OS in the loop. | `FPGAImageBatchFeeder` streams frames into DDR, rings `NPUBatchBridgeCSR` (`npu_bridge`), and checks results via an RTL rolling checksum. Firmware runs a 0-ULP POST across all cores and services the doorbell with D-cache sync. |
-| **RISC-V Linux on FPGA** | [`demo/riscv_linux`](demo/riscv_linux/README.md) | Linux runs on the FPGA's RISC-V soft core and userspace apps call the NPU. | VexRiscv-SMP booting Linux 6.6 via OpenSBI, `liteuart`/PLIC, device tree with `litenpu0..N-1` and a `no-map` DMA pool, `litenpu_npu.ko` or UIO, plus `liblitenpu.so` and a boot POST in rootfs. |
-| **Linux host over PCIe** | [`demo/pcie_linux`](demo/pcie_linux/README.md) | A host x86/ARM machine drives the FPGA board over PCIe. | LitePCIe DMA + MSI with `VRAMDMABridge` to LiteDRAM NativePort, a cacheless boot ROM (`0x4c4e5052` handshake), and a host driver mapping the 64 KiB BAR0 window, device BOs, and `/dev/npu*`. |
+| **RISC-V Linux on FPGA** | [`demo/riscv_linux`](demo/riscv_linux/README.md) | Linux runs on the FPGA's RISC-V soft core and userspace apps call the NPU. | VexRiscv-SMP booting Linux 6.6 via OpenSBI, `liteuart`/PLIC, device tree with a `litex,npu` node and a `no-map` DMA pool, `litenpu_npu.ko`, plus `liblitenpu.so` and a boot POST in rootfs. |
+| **Linux host over PCIe** | [`demo/pcie_linux`](demo/pcie_linux/README.md) | A host x86/ARM machine drives the FPGA board over PCIe. | LitePCIe DMA + MSI with `VRAMDMABridge` to LiteDRAM NativePort, a cacheless boot ROM (`0x4c4e5052` handshake), and a host driver mapping the 64 KiB BAR0 window, device BOs, and NPU character-device nodes. |
 | **Zynq w/o PL RAM(TBD)** | [`demo/zynq_linux/build.sh`](demo/zynq_linux/build.sh) | TBD | TBD |
-| **No FPGA yet** | [`bench/`](bench/README.md) | You're developing software or checking accuracy on your host machine. | `mock://` backend runs compiled packages locally and compares outputs against the golden emulator. |
+| **No FPGA yet** | [`bench/`](bench/README.md) | You're developing software or checking accuracy on your host machine. | Test-only opt-in `mock://` backend (`LITENPU_ENABLE_MOCK_BACKEND=1`) runs compiled packages locally and compares outputs against the golden emulator. |
 
 See [`demo/README.md`](demo/README.md) for a map of drivers, HALs, and framework adapters, [`docs/deployment_workflow.md`](docs/deployment_workflow.md) for flags like `--no-compile-gateware` and `--uart-name`, and [`targets/README.md`](targets/README.md) (or `python3 "$TARGET" --help`) for board-specific clock, memory, and UART options.
 
@@ -157,14 +157,14 @@ Full per-preset tables, GOPS conventions (1 MAC = 2 ops), and throughput/FPS mod
 ## Integration APIs
 
 - **SoC integration:** `litenpu.soc.add_litenpu(soc, ...)` attaches the engine to a LiteX SoC and returns `LiteNPUCore` (`mode="auto"` picks AXI, LiteDRAM NativePort, or Wishbone). Details on CSRs, `CommandRing`, clock domains, and `csr.csv` constants are in [`docs/api_fpga.md`](docs/api_fpga.md) and [`soc/README.md`](soc/README.md).
-- **Linux C runtime:** Building the driver produces `liblitenpu.so` and `liblitenpu.a` behind [`driver/include/litenpu.h`](driver/include/litenpu.h). The flow is straightforward: open a device URI (`npu://`, `uio://`, `pcie://`, `mock://`), load a `.pkg.bin`, create a session, bind tensor views or BOs, run (sync, async, or batched), and destroy. Full API docs and recipes are in [`docs/api_software.md`](docs/api_software.md) and [`driver/README.md`](driver/README.md).
+- **Linux C runtime:** Building the driver produces `liblitenpu.so` and `liblitenpu.a` behind [`driver/include/litenpu.h`](driver/include/litenpu.h). The flow is straightforward: open a device URI (`npu://`, with `baremetal://` for freestanding firmware, and test-only opt-in `mock://` builds enabled with `LITENPU_ENABLE_MOCK_BACKEND=1`), load a `.pkg.bin`, create a session, bind tensor views or BOs, run (sync, async, or batched), and destroy. Full API docs and recipes are in [`docs/api_software.md`](docs/api_software.md) and [`driver/README.md`](driver/README.md).
 
 ## Porting to a new board
 
 Board-specific SoCs live in [`targets/`](targets/README.md). To bring up a new board, copy the closest reference target (`xc7k70t_*` or `rk_xcku5p_*`) for your deployment style:
 
 - **Bare-metal (`targets/<board>_litenpu_baremetal.py`):** Initialize your LiteX platform, clocks, UART, and DDR/SDRAM, then call `add_litenpu(self, mode="auto", ...)` (preferring `LiteDRAMNativePort` for tensor DMA). Export board metadata with `add_litenpu_jtag_cable()` and (if using XADC/SYSMON) `add_litenpu_sysmon_constants()`.
-- **RISC-V Linux (`targets/<board>_litenpu_riscv_linux.py`):** Start from a Linux-capable `VexRiscv-SMP` SoC with PLIC interrupts, LiteUART, and DDR, attach LiteNPU with completion IRQ enabled, and export `soc.json` for device-tree generation (`litenpu0..N-1` and `no-map` DMA pool).
+- **RISC-V Linux (`targets/<board>_litenpu_riscv_linux.py`):** Start from a Linux-capable `VexRiscv-SMP` SoC with PLIC interrupts, LiteUART, and DDR, attach LiteNPU with completion IRQ enabled, and export `soc.json` for device-tree generation (a single combined `litex,npu` node plus `no-map` DMA pool).
 - **PCIe (`targets/<board>_litenpu_pcie.py`):** Use `csr_map = litenpu_pcie_csr_map(...)` so BAR0 offsets match `driver/kernel/bus/npu_pci.c`, connect `VRAMDMABridge` to LiteDRAM NativePort, and ensure your PHY's PCIe Device ID is listed in `npu_pci_ids[]`.
 
 Validate your new target against the repository contract (elaborates with `--no-compile`, no Vivado required):
@@ -195,7 +195,7 @@ See [`targets/README.md`](targets/README.md#adding-a-new-board) for the full boa
 
 ## Verification & benchmarking
 
-The easiest way to isolate bugs is to step through the stack in order: Python compiler/emulator → native C runtime (`mock://`) → Migen sim → Vivado `xsim` → FPGA board.
+The easiest way to isolate bugs is to step through the stack in order: Python compiler/emulator → native C runtime (test-only opt-in `mock://` via `LITENPU_ENABLE_MOCK_BACKEND=1`) → Migen sim → Vivado `xsim` → FPGA board.
 
 ```sh
 # Offline Python unit + simulation suite

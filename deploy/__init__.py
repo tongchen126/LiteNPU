@@ -4,7 +4,12 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Core FPGA hardware build (`build_hw`), deployment bundle (`bundle`), and board transport (`transport`) APIs."""
+"""Core FPGA hardware build (`build_hw`), deployment bundle (`bundle`), and board transport (`transport`) APIs.
+
+Legacy/deprecated transitional serial client helpers (`LXSLClient`, `encode_lxsl_frame`) remain
+exported from `deploy.transport` as a debug path for existing tests/bring-up flows; new code should
+use the production runtime/driver APIs instead of legacy framed serial control.
+"""
 
 from litenpu.deploy.build_hw import build_board_hardware
 from litenpu.deploy.bundle import create_deployment_bundle

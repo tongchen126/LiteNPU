@@ -756,7 +756,12 @@ class TestV4ExecuTorchAotAndRuntime(unittest.TestCase):
             # Build driver on the fly into test work_root if verify_p4_drv_x86 hasn't been created yet.
             drv_x86 = self._work_root / "drv_x86"
             mk = subprocess.run(
-                ["make", "-C", str(_REPO_ROOT / "driver"), "all", f"OUT_DIR={drv_x86}", f"-j{os.cpu_count() or 4}"],
+                [
+                    "make", "-C", str(_REPO_ROOT / "driver"), "all",
+                    f"OUT_DIR={drv_x86}",
+                    "LITENPU_ENABLE_MOCK_BACKEND=1",
+                    f"-j{os.cpu_count() or 4}",
+                ],
                 env=get_tool_env(),
                 capture_output=True,
                 text=True,

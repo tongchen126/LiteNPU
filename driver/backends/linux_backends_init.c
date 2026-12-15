@@ -4,9 +4,12 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Linux backend auto-registration (`litenpu_linux_init`) pulling all Linux
- * backends (`uio://`, `pcie://`, `mock://`) into `liblitenpu.so` and static
- * `liblitenpu.a` executables without exposing `litenpu_internal.h`.
+ * Linux production backend auto-registration (`litenpu_linux_init`) pulling the
+ * NPU character-device kernel-driver backend (`npu://`, `npu_dev://`) into
+ * `liblitenpu.so` and static `liblitenpu.a` executables without exposing
+ * `litenpu_internal.h`.
+ * `mock://` is registered only in opt-in host/test builds compiled with
+ * `-DLITENPU_ENABLE_MOCK_BACKEND=1`.
  */
 
 #include <stddef.h>
@@ -23,12 +26,9 @@ int litenpu_linux_init(void)
     } k_linux_backends[] = {
         { "npu",        litenpu_backend_npu_dev_ops },
         { "npu_dev",    litenpu_backend_npu_dev_ops },
-        { "uio",        litenpu_backend_linux_uio_ops },
-        { "linux_uio",  litenpu_backend_linux_uio_ops },
-        { "devmem",     litenpu_backend_linux_uio_ops },
-        { "pcie",       litenpu_backend_pcie_ops },
-        { "pcie_linux", litenpu_backend_pcie_ops },
+#if defined(LITENPU_ENABLE_MOCK_BACKEND) && (LITENPU_ENABLE_MOCK_BACKEND)
         { "mock",       litenpu_backend_mock_ops }
+#endif
     };
     size_t i;
     int first_err = LITENPU_OK;

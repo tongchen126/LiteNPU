@@ -2384,6 +2384,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             f"CC={cc}",
             f"CXX={cxx}",
             f"LITENPU_BUILD_DIR={drv_asan_rel}",
+            "LITENPU_ENABLE_MOCK_BACKEND=1",
             "EXTRA_CFLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1",
             "EXTRA_CXXFLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1",
             "EXTRA_LDFLAGS=-fsanitize=address,undefined",
@@ -2808,6 +2809,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     "ort_plugin",
                     f"CC={cc}",
                     f"LITENPU_BUILD_DIR={drv_noasan_rel}",
+                    "LITENPU_ENABLE_MOCK_BACKEND=1",
                     f"-j{os.cpu_count() or 4}",
                 ],
                 cwd=str(_REPO_ROOT),
@@ -2832,6 +2834,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     "ort_plugin",
                     f"CC={cc}",
                     f"LITENPU_BUILD_DIR={drv_fb_rel}",
+                    "LITENPU_ENABLE_MOCK_BACKEND=1",
                     "EXTRA_CFLAGS=-DLITENPU_ORT_FORCE_FALLBACK_ABI=1",
                     f"-j{os.cpu_count() or 4}",
                 ],
@@ -2993,6 +2996,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     f"OUT_DIR={ort_mk_rel}",
                     f"CC={cc}",
                     f"CXX={cxx}",
+                    "LITENPU_ENABLE_MOCK_BACKEND=1",
                     "all",
                     f"-j{os.cpu_count() or 4}",
                 ],
@@ -3213,6 +3217,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 "all",
                 f"CC={cc}",
                 f"OUT_DIR={so_out}",
+                "LITENPU_ENABLE_MOCK_BACKEND=1",
                 f"-j{os.cpu_count() or 4}",
             ],
             cwd=str(_REPO_ROOT),
@@ -5006,7 +5011,7 @@ int main(int argc, char **argv)
         work = self._work_root / "t7_multicard_3m"
         work.mkdir(parents=True, exist_ok=True)
 
-        # 1. Mocked sysfs + mocked open() unit checks for `backend_npu_dev.c` and `backend_pcie.c`
+        # 1. Mocked sysfs + mocked open() unit checks for `backend_npu_dev.c`
         sys_npu = work / "sys_class_npu"
         sys_pci = work / "sys_pci_devices"
         pci_dev0 = work / "sys_devices" / "pci0000:00" / "0000:00:03.1" / "0000:1f:00.0"
@@ -5238,60 +5243,7 @@ int main(void)
         self.assertEqual(proc.returncode, 0, f"npu_dev_multicard failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("PASS NPU_DEV_MULTICARD_UNIT", proc.stdout)
 
-        # 2. Mocked PCI sysfs checks for `backend_pcie.c` (bridge filtering, qsort ordering, short BDF normalization)
-        pcie_mc_c = work / "test_pcie_multicard.c"
-        pcie_mc_bin = work / "test_pcie_multicard"
-        pcie_mc_c.write_text(
-            r"""
-#define _DEFAULT_SOURCE
-#define _POSIX_C_SOURCE 200809L
-#include <assert.h>
-#include <stdio.h>
-#include <string.h>
-
-#include "backend_pcie.c"
-
-int main(void)
-{
-    char res0[512];
-    const litenpu_backend_ops_t *ops = litenpu_backend_pcie_ops();
-    void *bctx = NULL;
-
-    /* Bridges (06xx) skipped; endpoints sorted lexicographically: 0000:1f:00.0 then 0000:20:00.0 */
-    assert(pcie_find_xilinx_sysfs_resource0(0u, res0, sizeof(res0)));
-    assert(strstr(res0, "/0000:1f:00.0/resource0") != NULL);
-    assert(pcie_find_xilinx_sysfs_resource0(1u, res0, sizeof(res0)));
-    assert(strstr(res0, "/0000:20:00.0/resource0") != NULL);
-    assert(!pcie_find_xilinx_sysfs_resource0(2u, res0, sizeof(res0)));
-
-    /* Short BDF normalized (fails with NOT_FOUND on missing resource0); invalid strings -> INVALID_ARG */
-    assert(ops->open("pcie://1F:00.0", NULL, &bctx) == LITENPU_ERR_NOT_FOUND && bctx == NULL);
-    assert(ops->open("pcie://not-a-bdf", NULL, &bctx) == LITENPU_ERR_INVALID_ARG && bctx == NULL);
-    assert(ops->open("pcie://1f:00.9", NULL, &bctx) == LITENPU_ERR_INVALID_ARG && bctx == NULL);
-
-    printf("PASS PCIE_MULTICARD_UNIT\n");
-    return 0;
-}
-""",
-            encoding="utf-8",
-        )
-        proc = subprocess.run(
-            [
-                cc, "-std=gnu99", "-O1", "-g", "-fno-omit-frame-pointer",
-                "-fsanitize=address,undefined", "-Wall", "-Wextra", "-Werror",
-                f'-DPCIE_SYSFS_PCI_DEVICES_DIR="{sys_pci}"',
-                f"-I{drv_dir / 'include'}", f"-I{drv_dir / 'include' / 'internal'}",
-                f"-I{drv_dir / 'common'}", f"-I{drv_dir / 'backends'}",
-                str(pcie_mc_c), "-pthread", "-o", str(pcie_mc_bin),
-            ],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 0, f"compile pcie_multicard failed:\n{proc.stderr}")
-        proc = subprocess.run([str(pcie_mc_bin)], env=_sanitizer_env(), capture_output=True, text=True, check=False)
-        self.assertEqual(proc.returncode, 0, f"pcie_multicard failed:\n{proc.stdout}\n{proc.stderr}")
-        self.assertIn("PASS PCIE_MULTICARD_UNIT", proc.stdout)
-
-        # 3. Full `liblitenpu` ASAN+UBSAN check: `litenpu_open_uri` strict non-fallback + 2 concurrent pthreads
+        # 2. Full `liblitenpu` ASAN+UBSAN check: `litenpu_open_uri` strict non-fallback + 2 concurrent pthreads
         rng = np.random.default_rng(7711)
         b = OnnxQDQGraphBuilder("conv2d_mc", act_dtype=DType.INT8)
         x_dq = b.qdq("X", "in", 0.03, -5)
@@ -5433,6 +5385,12 @@ int main(int argc, char **argv)
     assert(litenpu_open_uri("npu://99", NULL, &dev) == LITENPU_ERR_INVALID_ARG && dev == NULL);
     assert(litenpu_open_uri("npu://not-a-bdf", NULL, &dev) == LITENPU_ERR_INVALID_ARG && dev == NULL);
     assert(litenpu_open_uri("npu://0000:ff:1f.7", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
+    /* Removed legacy Linux bring-up schemes resolve cleanly to NOT_FOUND. */
+    assert(litenpu_open_uri("uio://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
+    assert(litenpu_open_uri("linux_uio://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
+    assert(litenpu_open_uri("devmem://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
+    assert(litenpu_open_uri("pcie://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
+    assert(litenpu_open_uri("pcie_linux://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
 
     pkg  = read_bin(argv[1], &pkg_sz);
     in0  = read_bin(argv[2], &in0_sz);
@@ -5465,8 +5423,6 @@ int main(int argc, char **argv)
             bak_dir / "linux_backends_init.c",
             bak_dir / "linux_file_io.c",
             bak_dir / "backend_npu_dev.c",
-            bak_dir / "backend_linux_uio.c",
-            bak_dir / "backend_pcie.c",
             bak_dir / "backend_mock.c",
             bak_dir / "mock_tile_exec.c",
         ]
@@ -5490,6 +5446,7 @@ int main(int argc, char **argv)
                 "-Wextra",
                 "-Werror",
                 "-fsanitize=address,undefined",
+                "-DLITENPU_ENABLE_MOCK_BACKEND=1",
                 f"-I{inc_dir}",
                 f"-I{int_dir}",
                 f"-I{com_dir}",

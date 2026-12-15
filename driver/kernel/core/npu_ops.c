@@ -121,16 +121,6 @@ const litenpu_backend_ops_t *litenpu_backend_baremetal_ops(void)
 	return NULL;
 }
 
-const litenpu_backend_ops_t *litenpu_backend_linux_uio_ops(void)
-{
-	return NULL;
-}
-
-const litenpu_backend_ops_t *litenpu_backend_pcie_ops(void)
-{
-	return NULL;
-}
-
 /* Kernel `litenpu_backend_ops_t` Implementation ------------------------------------------------ */
 
 static uint32_t npu_bops_get_num_cores(void *bctx)

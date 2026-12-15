@@ -5,6 +5,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Freestanding C99 Bare-Metal LiteX SoC Backend (`litenpu_backend_ops_t`):
+ *   - Canonical URI `baremetal://`; deprecated `soc://`/`litex://` aliases
+ *     converge on the same ops table at scheme dispatch (`litenpu_bo.c`).
  *   - Auto-discovers 1..8 LiteNPUCore CSR banks from <generated/csr.h>.
  *   - Translates CPU physical addresses via 64-bit dma_phys_offset.
  *   - Zero-malloc 64B-aligned coalescing block allocator over static DDR/BSS arena.

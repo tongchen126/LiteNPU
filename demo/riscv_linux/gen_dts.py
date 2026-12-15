@@ -245,9 +245,9 @@ def patch_dts(
     bootargs_extra: str = "",
     npu_driver: str = "npu",
 ) -> str:
-    """Patch a LiteX VexRiscv-SMP base DTS with LiteNPU kernel driver or UIO nodes, reserved DMA pool & dma-ranges."""
-    if npu_driver not in ("npu", "uio"):
-        raise ValueError(f"Unsupported npu_driver '{npu_driver}' (expected 'npu' or 'uio').")
+    """Patch a LiteX VexRiscv-SMP base DTS with LiteNPU kernel driver nodes, reserved DMA pool & dma-ranges."""
+    if npu_driver != "npu":
+        raise ValueError(f"Unsupported npu_driver '{npu_driver}' (only 'npu' / litex,npu is supported).")
     memories  = soc_dict.get("memories", {})
     csr_bases = soc_dict.get("csr_bases", {})
     constants = soc_dict.get("constants", {})
@@ -310,19 +310,11 @@ def patch_dts(
     child_indent_c = indent_c + "\t"
     extra = bootargs_extra.strip()
     extra_sfx = f" {extra}" if extra else ""
-    if npu_driver == "uio":
-        bootargs_str = (
-            f"console=liteuart,{int(baudrate)} "
-            f"earlycon=liteuart,0x{uart_base:x} "
-            f"rdinit=/init rootwait "
-            f"uio_pdrv_genirq.of_id=generic-uio{extra_sfx}"
-        )
-    else:
-        bootargs_str = (
-            f"console=liteuart,{int(baudrate)} "
-            f"earlycon=liteuart,0x{uart_base:x} "
-            f"rdinit=/init rootwait{extra_sfx}"
-        )
+    bootargs_str = (
+        f"console=liteuart,{int(baudrate)} "
+        f"earlycon=liteuart,0x{uart_base:x} "
+        f"rdinit=/init rootwait{extra_sfx}"
+    )
     chosen_body = _set_or_insert_prop(
         chosen_body, child_indent_c, "bootargs", f'bootargs = "{bootargs_str}";'
     )
@@ -381,7 +373,7 @@ def patch_dts(
     rm_body = rm_body.rstrip() + "\n" + dma_node + indent_r
     dts = dts[: open_r + 1] + rm_body + dts[close_r:]
 
-    # 3. Inject `dma-ranges` and `npu` / `litenpu0..N-1` nodes inside `soc { ... }` (idempotent).
+    # 3. Inject `dma-ranges` and the combined `npu` (`litex,npu`) node inside `soc { ... }` (idempotent).
     open_s, close_s, indent_s = _find_node_span(dts, "soc")
     soc_body = dts[open_s + 1 : close_s]
     soc_ac = _read_cells(soc_body, "#address-cells", default=1)
@@ -427,36 +419,24 @@ def patch_dts(
         soc_body = f"\n{child_indent_s}{dma_ranges_line}" + soc_body
 
     core_blocks: list[str] = []
-    if npu_driver == "npu":
-        first_csr = litenpu_cores[0][0]
-        reg_entries = " ".join(
-            f"{_format_cells(csr_base, soc_ac)} {_format_cells(0x800, soc_sc)}"
-            for csr_base, _key, _irq_num in litenpu_cores
-        )
-        irq_entries = " ".join(str(irq_num) for _csr_base, _key, irq_num in litenpu_cores)
-        dma_off_cells = f"0x{(dma_phys_offset >> 32) & 0xFFFFFFFF:x} 0x{dma_phys_offset & 0xFFFFFFFF:x}"
-        core_blocks.append(
-            f"{child_indent_s}npu: npu@{first_csr:x} {{\n"
-            f'{child_indent_s}\tcompatible = "litex,npu";\n'
-            f"{child_indent_s}\treg = <{reg_entries}>;\n"
-            f"{child_indent_s}\tinterrupt-parent = <&intc0>;\n"
-            f"{child_indent_s}\tinterrupts = <{irq_entries}>;\n"
-            f"{child_indent_s}\tmemory-region = <&litenpu_dma>;\n"
-            f"{child_indent_s}\tlitex,dma-phys-offset = <{dma_off_cells}>;\n"
-            f'{child_indent_s}\tstatus = "okay";\n'
-            f"{child_indent_s}}};"
-        )
-    else:
-        for idx, (csr_base, _key, irq_num) in enumerate(litenpu_cores):
-            core_blocks.append(
-                f"{child_indent_s}litenpu{idx}: litenpu@{csr_base:x} {{\n"
-                f'{child_indent_s}\tcompatible = "litex,litenpu", "generic-uio";\n'
-                f"{child_indent_s}\treg = <{_format_cells(csr_base, soc_ac)} {_format_cells(0x800, soc_sc)}>;\n"
-                f"{child_indent_s}\tinterrupt-parent = <&intc0>;\n"
-                f"{child_indent_s}\tinterrupts = <{irq_num}>;\n"
-                f'{child_indent_s}\tstatus = "okay";\n'
-                f"{child_indent_s}}};"
-            )
+    first_csr = litenpu_cores[0][0]
+    reg_entries = " ".join(
+        f"{_format_cells(csr_base, soc_ac)} {_format_cells(0x800, soc_sc)}"
+        for csr_base, _key, _irq_num in litenpu_cores
+    )
+    irq_entries = " ".join(str(irq_num) for _csr_base, _key, irq_num in litenpu_cores)
+    dma_off_cells = f"0x{(dma_phys_offset >> 32) & 0xFFFFFFFF:x} 0x{dma_phys_offset & 0xFFFFFFFF:x}"
+    core_blocks.append(
+        f"{child_indent_s}npu: npu@{first_csr:x} {{\n"
+        f'{child_indent_s}\tcompatible = "litex,npu";\n'
+        f"{child_indent_s}\treg = <{reg_entries}>;\n"
+        f"{child_indent_s}\tinterrupt-parent = <&intc0>;\n"
+        f"{child_indent_s}\tinterrupts = <{irq_entries}>;\n"
+        f"{child_indent_s}\tmemory-region = <&litenpu_dma>;\n"
+        f"{child_indent_s}\tlitex,dma-phys-offset = <{dma_off_cells}>;\n"
+        f'{child_indent_s}\tstatus = "okay";\n'
+        f"{child_indent_s}}};"
+    )
 
     soc_body = soc_body.rstrip() + "\n\n" + "\n\n".join(core_blocks) + "\n" + indent_s
     dts = dts[: open_s + 1] + soc_body + dts[close_s:]
@@ -477,6 +457,8 @@ def generate_litenpu_dts(
     npu_driver: str = "npu",
 ) -> str:
     """Read `soc.json`, generate and patch DTS, write `.dts`, and optionally compile `.dtb`."""
+    if npu_driver != "npu":
+        raise ValueError(f"Unsupported npu_driver '{npu_driver}' (only 'npu' / litex,npu is supported).")
     if _litex_generate_dts is None:
         raise RuntimeError(
             "litex.tools.litex_json2dts_linux could not be imported; ensure LiteX is in PYTHONPATH/PATH."
@@ -535,12 +517,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--initrd-size", default=None, type=_parse_int_arg, help="Initrd size in bytes (hex/dec).")
     parser.add_argument("--initrd-file", default=None, type=Path, help="Initrd file path (used to derive size if --initrd-size omitted).")
     parser.add_argument("--bootargs-extra", default="", type=str, help="Extra kernel command line arguments.")
-    parser.add_argument(
-        "--npu-driver",
-        default="npu",
-        choices=("npu", "uio"),
-        help="NPU kernel binding mode: 'npu' (litex,npu /dev/npu, default) or 'uio' (legacy generic-uio).",
-    )
     args = parser.parse_args(argv)
 
     generate_litenpu_dts(
@@ -553,7 +529,6 @@ def main(argv: list[str] | None = None) -> int:
         initrd_size=args.initrd_size,
         initrd_file=args.initrd_file,
         bootargs_extra=args.bootargs_extra,
-        npu_driver=args.npu_driver,
     )
     return 0
 

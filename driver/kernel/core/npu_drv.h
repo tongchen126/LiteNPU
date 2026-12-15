@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 LiteNPU Contributors
  *
- * Internal header for the LiteNPU resident Linux kernel driver (`/dev/npu`).
+ * Internal header for the LiteNPU resident Linux NPU character-device driver.
  */
 
 #ifndef _NPU_DRV_H

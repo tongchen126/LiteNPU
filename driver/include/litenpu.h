@@ -4,7 +4,7 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Public user-space runtime C11 header for `liblitenpu.so` (`/dev/npu`).
+ * Public user-space runtime C11 header for `liblitenpu.so` (NPU kernel driver).
  * Exposes opaque device/BO/model/session/delegate handles and high-level inference
  * APIs only (zero hardware register, descriptor, scheduling, or physical address exposure).
  */

@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 #
-# Out-of-tree Kbuild Makefile for `litenpu_npu.ko` (`/dev/npu`).
+# Out-of-tree Kbuild Makefile for `litenpu_npu.ko` (NPU character-device driver).
 # Stages all kernel + freestanding shared `driver/common/` sources into
 # `$(OUT_DIR)/_stage` so zero Kbuild artifacts are left in `driver/kernel/`
 # or `driver/common/`. Supports `KDIR`, `ARCH`, `CROSS_COMPILE`, `KERNEL_CC`,
@@ -13,6 +13,8 @@
 
 HERE      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(HERE)/../..)
+
+include $(HERE)/../sources.mk
 
 LITENPU_BUILD_DIR ?= build
 ifeq ($(filter /%,$(LITENPU_BUILD_DIR)),)
@@ -50,12 +52,9 @@ BUS_SRCS     := $(sort $(wildcard $(HERE)/bus/*.c))
 HAS_PCI_BUS  := $(if $(wildcard $(HERE)/bus/npu_pci.c),1,0)
 UAPI_SRCS    := $(HERE)/include/uapi/litenpu.h
 DRV_INC_SRCS := $(sort $(wildcard $(REPO_ROOT)/driver/include/internal/*.h))
-COMMON_SRCS  := \
-	$(REPO_ROOT)/driver/common/litenpu_internal.h \
-	$(REPO_ROOT)/driver/common/litenpu_bo.c \
-	$(REPO_ROOT)/driver/common/litenpu_scheduler.c
+COMMON_SRCS  := $(LITENPU_DRIVER_KERNEL_SHARED_HDRS) $(LITENPU_DRIVER_KERNEL_SHARED_SRCS)
 
-ALL_INPUTS := $(CORE_SRCS) $(BUS_SRCS) $(UAPI_SRCS) $(DRV_INC_SRCS) $(COMMON_SRCS) $(HERE)/Makefile
+ALL_INPUTS := $(CORE_SRCS) $(BUS_SRCS) $(UAPI_SRCS) $(DRV_INC_SRCS) $(COMMON_SRCS) $(HERE)/Makefile $(REPO_ROOT)/driver/sources.mk
 
 .PHONY: all stage modules clean
 
@@ -74,9 +73,8 @@ $(STAGE_DIR)/.staged: $(ALL_INPUTS)
 	@cp -f $(HERE)/core/*.h $(HERE)/core/*.c $(STAGE_DIR)/core/
 	@if [ -n "$(strip $(BUS_SRCS))" ]; then cp -f $(BUS_SRCS) $(STAGE_DIR)/bus/; fi
 	@cp -f $(REPO_ROOT)/driver/include/internal/*.h $(STAGE_DIR)/drv_include/
-	@cp -f $(REPO_ROOT)/driver/common/litenpu_internal.h $(STAGE_DIR)/common/
-	@cp -f $(REPO_ROOT)/driver/common/litenpu_bo.c $(STAGE_DIR)/common/
-	@cp -f $(REPO_ROOT)/driver/common/litenpu_scheduler.c $(STAGE_DIR)/common/
+	@cp -f $(LITENPU_DRIVER_KERNEL_SHARED_HDRS) $(STAGE_DIR)/common/
+	@cp -f $(LITENPU_DRIVER_KERNEL_SHARED_SRCS) $(STAGE_DIR)/common/
 	@{ \
 		printf '%s\n' 'obj-m += litenpu_npu.o'; \
 		printf '%s\n' 'litenpu_npu-y := \'; \

@@ -52,13 +52,13 @@ setup(
         "litenpu.demo",
         "litenpu.test",
         "litenpu.test.harness",
-        "litenpu.test.baremetal_lxsl",
         "litenpu.test.pkg_compiler",
     ],
     include_package_data          = True,
     package_data                  = {
         "litenpu.driver": [
             "Makefile",
+            "sources.mk",
             "liblitenpu.map",
             "include/*.h",
             "include/internal/*.h",
@@ -101,7 +101,6 @@ setup(
             "riscv_linux/rootfs_overlay/*",
             "zynq_linux/*.sh",
         ],
-        "litenpu.test.baremetal_lxsl": ["firmware/*"],
         "litenpu.test": ["c_fixtures/*.c", "c_fixtures/mock_litex/*.h", "c_fixtures/mock_litex/generated/*.h"],
     },
     keywords                      = "ONNX FPGA LiteX neural-network quantization INT8",

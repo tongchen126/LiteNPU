@@ -14,6 +14,9 @@
 # (via `litex_term --serial-boot --images boot.json`, `python3 deploy/transport.py load`, FAT32
 # SDCard, or `python3 bench/run_hw_test.py --bundle`).
 #
+# NOTE: The legacy scheduler firmware path (explicit `--firmware` or auto-build via
+# `litenpu.deploy.legacy_lxsl`) is LEGACY/DEPRECATED and retained transitionally only.
+#
 
 import argparse
 import dataclasses
@@ -90,7 +93,7 @@ from litenpu.deploy.transport import (
     parse_csr_regions,
     parse_soc_metadata,
 )
-from litenpu.software import build_scheduler_firmware
+from litenpu.deploy.legacy_lxsl import build_scheduler_firmware  # LEGACY/DEPRECATED transitional helper
 
 
 # Input & Model Normalization Helpers --------------------------------------------------------------
@@ -650,7 +653,7 @@ def create_deployment_bundle(
         sched_debug if sched_debug is not None else soc_meta.get("sched_debug", SchedDebugLevel.INFO)
     )
 
-    # Auto-build scheduler firmware if `--hw-dir` points to a raw LiteX SoC build directory.
+    # LEGACY/DEPRECATED: auto-build legacy scheduler firmware via `litenpu.deploy.legacy_lxsl` if `--hw-dir` points to a raw LiteX SoC build directory.
     if resolved_fw is None and hw_dir is not None:
         hw_root = Path(hw_dir).resolve()
         var_mak = hw_root / "software" / "include" / "generated" / "variables.mak"

@@ -1535,6 +1535,7 @@ class TestMultiOutputE2E(unittest.TestCase):
                 "make", "-C", str(_DRIVER_DIR),
                 f"OUT_DIR={out_dir}",
                 f"CC={cc}",
+                "LITENPU_ENABLE_MOCK_BACKEND=1",
                 f"EXTRA_CFLAGS={san_cflags}",
                 f"EXTRA_LDFLAGS={san_ldflags}",
                 f"-j{os.cpu_count() or 4}",

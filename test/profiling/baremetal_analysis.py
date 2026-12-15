@@ -186,8 +186,7 @@ def baremetal_topology() -> dict[str, Any]:
             "kernel_driver_only": ["driver/kernel"],
             "linux_specific_library": [
                 "driver/backends/backend_npu_dev.c",
-                "driver/backends/backend_linux_uio.c",
-                "driver/backends/backend_pcie.c",
+                "driver/backends/linux_backends_init.c",
                 "driver/backends/linux_platform.c",
                 "driver/backends/linux_file_io.c",
             ],
@@ -968,7 +967,7 @@ def analyze_baremetal(
 
     path_comparison = {
         "linux_path": {
-            "uri": "npu:// / uio:// / pcie://",
+            "uri": "npu:// / npu_dev://",
             "requires_kernel_driver": True,
             "requires_framework_adapter": True,
             "uses_driver_common_session_runner": True,

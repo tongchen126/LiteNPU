@@ -107,7 +107,7 @@ static void print_usage(const char *prog)
         "Run LiteNPU Linux Power-On Self-Test (POST) using `liblitenpu.so`.\n"
         "\n"
         "Options:\n"
-        "  --uri <URI>          Device URI (default: auto-probe npu:// -> uio:// -> mock://)\n"
+        "  --uri <URI>          Device URI (default: auto-probe npu://)\n"
         "  --post-dir <DIR>     Directory with manifest.txt & POST packages\n"
         "                       (default: /usr/share/litenpu/post)\n"
         "  --perf off|short|full\n"
@@ -1551,10 +1551,10 @@ int main(int argc, char **argv)
         rc = litenpu_open_uri(uri_arg, &dcfg, &dev);
         resolved_uri = uri_arg;
     } else {
-        static const char *const k_probe_uris[3] = { "npu://", "uio://", "mock://" };
+        static const char *const k_probe_uris[1] = { "npu://" };
         size_t k;
         rc = LITENPU_ERR_NOT_FOUND;
-        for (k = 0u; k < 3u; ++k) {
+        for (k = 0u; k < 1u; ++k) {
             rc = litenpu_open(k_probe_uris[k], &dcfg, &dev);
             if (rc == LITENPU_OK && dev != NULL) {
                 resolved_uri = k_probe_uris[k];
@@ -1642,23 +1642,15 @@ int main(int argc, char **argv)
     }
 
     {
-        bool is_uio = (strncmp(resolved_uri, "uio://", 6) == 0 ||
-                       strcmp(dinfo.name, "linux_uio") == 0);
-
         /* Close parent device BEFORE any fork() so child/parent never share open fd across fork. */
-        if ((mp_procs > 1u || test_kill9) && !is_uio) {
+        if (mp_procs > 1u || test_kill9) {
             litenpu_close(dev);
             dev = NULL;
         }
 
         /* 2. [POST-MP] Optional multi-process concurrent 0-ULP stress */
         if (mp_procs > 1u) {
-            if (is_uio) {
-                if (!quiet) {
-                    printf("[POST-MP] SKIP (uio:// has no kernel multi-process arbitration)\n");
-                    fflush(stdout);
-                }
-            } else if (primary_func == NULL) {
+            if (primary_func == NULL) {
                 fprintf(stderr, "[POST-MP] FAIL: no compatible functional workload in manifest\n");
                 mp_ok = false;
             } else {
@@ -1674,12 +1666,7 @@ int main(int argc, char **argv)
 
         /* 3. [POST-KILL9] Optional SIGKILL cleanup & concurrent 0-ULP verification */
         if (test_kill9) {
-            if (is_uio) {
-                if (!quiet) {
-                    printf("[POST-KILL9] SKIP (uio:// has no kernel multi-process arbitration)\n");
-                    fflush(stdout);
-                }
-            } else if (primary_func == NULL || primary_perf == NULL) {
+            if (primary_func == NULL || primary_perf == NULL) {
                 fprintf(stderr, "[POST-KILL9] FAIL: no compatible workload in manifest\n");
                 kill9_ok = false;
             } else if (run_post_kill9(resolved_uri, !no_irq, primary_perf, primary_func, &dev) != 0) {

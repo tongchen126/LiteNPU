@@ -10,6 +10,8 @@
 HERE      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(HERE)/../..)
 
+include $(REPO_ROOT)/driver/sources.mk
+
 LITENPU_BUILD_DIR ?= build
 ifeq ($(filter /%,$(LITENPU_BUILD_DIR)),)
   BUILD_DIR ?= $(REPO_ROOT)/$(LITENPU_BUILD_DIR)
@@ -47,17 +49,8 @@ DEMO_CFLAGS := \
 	$(DEMO_INCLUDES) \
 	$(EXTRA_CFLAGS)
 
-DRV_COMMON_SRCS := \
-	$(REPO_ROOT)/driver/common/litenpu_bo.c \
-	$(REPO_ROOT)/driver/common/litenpu_weight_pack.c \
-	$(REPO_ROOT)/driver/common/litenpu_cmd_builder.c \
-	$(REPO_ROOT)/driver/common/litenpu_scheduler.c \
-	$(REPO_ROOT)/driver/common/litenpu_cpu_fallback.c \
-	$(REPO_ROOT)/driver/common/litenpu_diag_core.c \
-	$(REPO_ROOT)/driver/common/litenpu_runner.c \
-	$(REPO_ROOT)/driver/common/litenpu_session.c
-
-BACKEND_SRC := $(REPO_ROOT)/driver/backends/backend_baremetal.c
+DRV_COMMON_SRCS := $(LITENPU_DRIVER_COMMON_SRCS)
+BACKEND_SRC     := $(LITENPU_DRIVER_BACKEND_BAREMETAL_SRCS)
 SUITE_SRC   := $(REPO_ROOT)/demo/app_common/litenpu_demo_suite.c
 MAIN_SRC    := $(HERE)/main.c
 

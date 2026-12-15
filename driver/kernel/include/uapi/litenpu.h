@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 LiteNPU Contributors
  *
- * Pure UAPI header for the LiteNPU resident Linux kernel driver (`/dev/npu`).
+ * Pure UAPI header for the LiteNPU resident Linux NPU character-device driver.
  * All ioctl structures are fixed-size, 8-byte aligned, and carry explicit ABI
  * versioning without exposing hardware CSRs, physical addresses, or core IDs.
  */

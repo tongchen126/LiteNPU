@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Stage 3 verification: RISC-V Linux DTS, model bundle, ASAN/UBSAN C apps, UIO map0/offset & W1C IRQ, and build.sh smoke tests."""
+"""Stage 3 verification: RISC-V Linux DTS, model bundle, ASAN/UBSAN C apps, and build.sh smoke tests."""
 
 from __future__ import annotations
 
@@ -330,35 +330,15 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertIn("memory-region = <&litenpu_dma>;", dts_npu_2c)
         self.assertIn("litex,dma-phys-offset = <0x0 0x40000000>;", dts_npu_2c)
 
-        # 3) Explicit legacy `npu_driver="uio"` mode (1-core and 2-core)
-        dts_uio_1c = gen_dts.patch_dts(
-            base_dts,
-            _sample_soc_dict(1),
-            dma_pool_mb=64,
-            baudrate=115200,
-            initrd_start=0x41000000,
-            initrd_size=0x00400000,
-            npu_driver="uio",
-        )
-        self.assertIn("litenpu0: litenpu@f0003000", dts_uio_1c)
-        self.assertNotIn("litenpu1:", dts_uio_1c)
-        self.assertIn('compatible = "litex,litenpu", "generic-uio";', dts_uio_1c)
-        self.assertIn("interrupts = <2>;", dts_uio_1c)
-        self.assertIn("uio_pdrv_genirq.of_id=generic-uio", dts_uio_1c)
-
-        dts_uio_2c = gen_dts.patch_dts(
-            base_dts,
-            _sample_soc_dict(2),
-            dma_pool_mb=64,
-            baudrate=115200,
-            initrd_start=0x41000000,
-            initrd_size=0x00400000,
-            npu_driver="uio",
-        )
-        self.assertIn("litenpu0: litenpu@f0003000", dts_uio_2c)
-        self.assertIn("litenpu1: litenpu@f0003800", dts_uio_2c)
-        self.assertIn("interrupts = <3>;", dts_uio_2c)
-        self.assertIn("uio_pdrv_genirq.of_id=generic-uio", dts_uio_2c)
+        # Legacy `npu_driver="uio"` mode was removed; only the `npu` kernel binding mode remains.
+        with self.assertRaises(ValueError):
+            gen_dts.patch_dts(
+                base_dts,
+                _sample_soc_dict(1),
+                dma_pool_mb=64,
+                baudrate=115200,
+                npu_driver="uio",
+            )
 
         # Overlap guard: initrd colliding with reserved-memory DMA pool must raise ValueError
         with self.assertRaises(ValueError):
@@ -405,31 +385,6 @@ class TestStep3RISCVLinux(unittest.TestCase):
             self.assertIn("npu@f0003000", decompiled_npu)
             self.assertIn("memory-region", decompiled_npu)
             self.assertIn("litex,dma-phys-offset", decompiled_npu)
-
-            # Compile & decompile legacy `uio` mode (2-core)
-            dts_uio_out = out_dir / "rv32_2c_uio.dts"
-            dtb_uio_out = out_dir / "rv32_2c_uio.dtb"
-            gen_dts.generate_litenpu_dts(
-                soc_json_path=soc_json,
-                out_dts_path=dts_uio_out,
-                out_dtb_path=dtb_uio_out,
-                dma_pool_mb=64,
-                baudrate=115200,
-                initrd_start=0x41000000,
-                initrd_size=0x00400000,
-                npu_driver="uio",
-            )
-            self.assertTrue(dtb_uio_out.is_file() and dtb_uio_out.stat().st_size > 0)
-            decompiled_uio = subprocess.run(
-                [dtc_bin, "-I", "dtb", "-O", "dts", str(dtb_uio_out)],
-                env=get_tool_env(include_vivado=False),
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-            self.assertIn("generic-uio", decompiled_uio)
-            self.assertIn("dma-ranges", decompiled_uio)
-            self.assertIn("litenpu@f0003800", decompiled_uio)
 
     @unittest.skipUnless(_HAS_ONNX_NUMPY, "onnx/numpy not installed in current Python environment")
     def test_02_prepare_model_bundle_default_and_custom_onnx(self) -> None:
@@ -511,6 +466,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 str(_DRIVER_DIR),
                 f"OUT_DIR={sw_dir}",
                 f"CC={cc}",
+                "LITENPU_ENABLE_MOCK_BACKEND=1",
                 f"EXTRA_CFLAGS={san_cflags}",
                 f"EXTRA_LDFLAGS={san_ldflags}",
                 "clean",
@@ -779,311 +735,6 @@ class TestStep3RISCVLinux(unittest.TestCase):
             )
             self.assertEqual(cproc.returncode, 0, f"CNN demo_riscv_linux failed:\n{cproc.stdout}\n{cproc.stderr}")
             self.assertIn("RESULT: PASS (0-ULP)", cproc.stdout)
-
-    def test_04_backend_linux_uio_map0_offset_and_w1c_irq(self) -> None:
-        cc = _find_compiler("CC", "gcc")
-        self.assertIsNotNone(cc)
-
-        work = self._work_root / "uio_unit"
-        work.mkdir(parents=True, exist_ok=True)
-        harness_c = work / "test_uio_unit.c"
-        bin_path = work / "test_uio_unit"
-
-        harness_c.write_text(
-            r"""
-#define _POSIX_C_SOURCE 200809L
-#include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <poll.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
-#include "litenpu_driver.h"
-#include "litenpu_hw_regs.h"
-#include "litenpu_internal.h"
-
-static uint8_t g_csr_page[4096];
-static uint8_t g_dma_pool[65536];
-
-enum {
-    FD_UIO_DEV = 900,
-    FD_SYS_NAME,
-    FD_SYS_M0_ADDR,
-    FD_SYS_M0_OFF,
-    FD_SYS_M0_SIZE,
-    FD_SYS_M1_ADDR,
-    FD_SYS_M1_OFF,
-    FD_SYS_M1_SIZE
-};
-
-static const char *g_sys_payload = NULL;
-static size_t      g_sys_len     = 0u;
-static size_t      g_sys_pos     = 0u;
-static uint32_t    g_irq_pending = 1u;
-static uint32_t    g_hw_irq_status = 0u;
-static uint32_t    g_irq_enable_writes = 0u;
-static uint32_t    g_irq_read_count = 0u;
-
-static int mock_open(const char *path, int flags, ...)
-{
-    (void)flags;
-    if (strcmp(path, "/dev/uio0") == 0) {
-        return FD_UIO_DEV;
-    }
-    if (strcmp(path, "/sys/class/uio/uio0/name") == 0) {
-        g_sys_payload = "litenpu0\n"; g_sys_len = strlen(g_sys_payload); g_sys_pos = 0u;
-        return FD_SYS_NAME;
-    }
-    if (strcmp(path, "/sys/class/uio/uio0/maps/map0/addr") == 0) {
-        g_sys_payload = "0xf0003000\n"; g_sys_len = strlen(g_sys_payload); g_sys_pos = 0u;
-        return FD_SYS_M0_ADDR;
-    }
-    if (strcmp(path, "/sys/class/uio/uio0/maps/map0/offset") == 0) {
-        g_sys_payload = "0x800\n"; g_sys_len = strlen(g_sys_payload); g_sys_pos = 0u;
-        return FD_SYS_M0_OFF;
-    }
-    if (strcmp(path, "/sys/class/uio/uio0/maps/map0/size") == 0) {
-        g_sys_payload = "0x800\n"; g_sys_len = strlen(g_sys_payload); g_sys_pos = 0u;
-        return FD_SYS_M0_SIZE;
-    }
-    if (strcmp(path, "/sys/class/uio/uio0/maps/map1/addr") == 0) {
-        g_sys_payload = "0x4c000000\n"; g_sys_len = strlen(g_sys_payload); g_sys_pos = 0u;
-        return FD_SYS_M1_ADDR;
-    }
-    if (strcmp(path, "/sys/class/uio/uio0/maps/map1/offset") == 0) {
-        g_sys_payload = "0x0\n"; g_sys_len = strlen(g_sys_payload); g_sys_pos = 0u;
-        return FD_SYS_M1_OFF;
-    }
-    if (strcmp(path, "/sys/class/uio/uio0/maps/map1/size") == 0) {
-        g_sys_payload = "0x10000\n"; g_sys_len = strlen(g_sys_payload); g_sys_pos = 0u;
-        return FD_SYS_M1_SIZE;
-    }
-    errno = ENOENT;
-    return -1;
-}
-
-static int mock_close(int fd)
-{
-    (void)fd;
-    return 0;
-}
-
-static ssize_t mock_read(int fd, void *buf, size_t count)
-{
-    if (fd >= FD_SYS_NAME && fd <= FD_SYS_M1_SIZE) {
-        size_t rem = (g_sys_pos < g_sys_len) ? (g_sys_len - g_sys_pos) : 0u;
-        size_t n = (rem < count) ? rem : count;
-        if (n > 0u) {
-            memcpy(buf, g_sys_payload + g_sys_pos, n);
-            g_sys_pos += n;
-        }
-        return (ssize_t)n;
-    }
-    if (fd == FD_UIO_DEV) {
-        if (g_irq_pending > 0u && count >= sizeof(uint32_t)) {
-            uint32_t val = g_irq_pending;
-            memcpy(buf, &val, sizeof(val));
-            g_irq_pending = 0u;
-            g_irq_read_count += 1u;
-            return (ssize_t)sizeof(val);
-        }
-        errno = EAGAIN;
-        return -1;
-    }
-    errno = EBADF;
-    return -1;
-}
-
-static ssize_t mock_write(int fd, const void *buf, size_t count)
-{
-    if (fd == FD_UIO_DEV && count == sizeof(uint32_t)) {
-        uint32_t en = 0u;
-        memcpy(&en, buf, sizeof(en));
-        if (en == 1u) {
-            g_irq_enable_writes += 1u;
-            /* Simulate IRQ arriving right after re-arm */
-            g_hw_irq_status |= LITENPU_IRQ_FENCE_DONE;
-            *(volatile uint32_t *)(g_csr_page + 0x800u + LITENPU_REG_IRQ_STATUS) = g_hw_irq_status;
-            g_irq_pending = 1u;
-        }
-        return (ssize_t)count;
-    }
-    errno = EBADF;
-    return -1;
-}
-
-static int mock_poll(struct pollfd *fds, nfds_t nfds, int timeout)
-{
-    (void)timeout;
-    if (nfds == 1u && fds[0].fd == FD_UIO_DEV && g_irq_pending > 0u) {
-        fds[0].revents = POLLIN;
-        return 1;
-    }
-    return 0;
-}
-
-static void *mock_mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
-{
-    (void)addr; (void)length; (void)prot; (void)flags;
-    if (fd == FD_UIO_DEV && offset == 0) {
-        return g_csr_page;
-    }
-    if (fd == FD_UIO_DEV && offset > 0) {
-        return g_dma_pool;
-    }
-    return MAP_FAILED;
-}
-
-static int mock_munmap(void *addr, size_t length)
-{
-    (void)addr; (void)length;
-    return 0;
-}
-
-#define open   mock_open
-#define close  mock_close
-#define read   mock_read
-#define write  mock_write
-#define poll   mock_poll
-#define mmap   mock_mmap
-#define munmap mock_munmap
-
-#include "backend_linux_uio.c"
-
-#undef open
-#undef close
-#undef read
-#undef write
-#undef poll
-#undef mmap
-#undef munmap
-
-static void write_csr32(uint8_t *base, uint32_t off, uint32_t val)
-{
-    memcpy(base + off, &val, sizeof(val));
-}
-
-static void sim_w1c_reg_write_irq(const litenpu_backend_ops_t *ops, void *bctx, uint32_t core_id, uint32_t val)
-{
-    volatile uint32_t *mmio_reg = (volatile uint32_t *)(g_csr_page + 0x800u + LITENPU_REG_IRQ_STATUS);
-    ops->reg_write32(bctx, core_id, LITENPU_REG_IRQ_STATUS, val);
-    /* Verify backend_linux_uio wrote `val` to map0/offset 0x800 + IRQ_STATUS, then model LiteX W1C clear. */
-    assert(*mmio_reg == val);
-    g_hw_irq_status &= ~val;
-    *mmio_reg = g_hw_irq_status;
-}
-
-int main(void)
-{
-    const litenpu_backend_ops_t *ops = litenpu_backend_linux_uio_ops();
-    void *bctx = NULL;
-    litenpu_core_caps_t caps;
-    litenpu_dev_addr_t dev_addr = 0ULL;
-    void *host_ptr = NULL;
-    uint32_t ready_mask = 0u;
-    int rc;
-
-    memset(g_csr_page, 0, sizeof(g_csr_page));
-    memset(g_dma_pool, 0, sizeof(g_dma_pool));
-
-    /* Populate CSR bank ONLY at map0/offset = 0x800 (offset 0 remains zeros!) */
-    uint8_t *csr = g_csr_page + 0x800u;
-    write_csr32(csr, LITENPU_REG_CAPS0,
-                (LITENPU_ABI_VERSION << 24) | (8u << 16) | (8u << 8) | 16u);
-    write_csr32(csr, LITENPU_REG_CAPS1,
-                (16u << 24) | (16u << 16) | (16u << 8) | 1u);
-    write_csr32(csr, LITENPU_REG_DTYPE_MASK, 0x00000076u);
-    write_csr32(csr, LITENPU_REG_FEATURE_MASK, LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D);
-    write_csr32(csr, LITENPU_REG_TOPOLOGY_INFO, 0x00010000u);
-    write_csr32(csr, LITENPU_REG_CMDQ_STATUS, (16u << 16) | (32u << 8) | 0u);
-    write_csr32(csr, LITENPU_REG_VRAM_BYTES_LO, 0x10000u);
-
-    rc = ops->open("uio://", NULL, &bctx);
-    assert(rc == LITENPU_OK && bctx != NULL);
-    assert(ops->get_num_cores(bctx) == 1u);
-
-    memset(&caps, 0, sizeof(caps));
-    rc = ops->get_core_topology(bctx, 0u, &caps);
-    assert(rc == LITENPU_OK);
-    assert(caps.tile_m == 16u && caps.tile_n == 16u && caps.tile_k == 16u);
-    assert(caps.dma_phys_offset == 0x40000000ULL);
-    assert((caps.feature_mask & LITENPU_FEAT_SPATIAL2D) != 0u);
-
-    rc = ops->mem_alloc64(bctx, 4096ULL, 64ULL, &dev_addr, &host_ptr);
-    assert(rc == LITENPU_OK);
-    assert(dev_addr == 0x0C000000ULL);
-    assert(host_ptr == g_dma_pool);
-
-    /* Exercise UIO poll() + write(1) + read() + W1C IRQ status clear */
-    rc = ops->wait_irq(bctx, 0x1u, &ready_mask, 100u);
-    assert(rc == LITENPU_OK);
-    assert(ready_mask == 0x1u);
-    assert(g_irq_enable_writes == 1u);
-    assert(g_irq_read_count >= 1u);
-
-    uint32_t irq_st = ops->reg_read32(bctx, 0u, LITENPU_REG_IRQ_STATUS);
-    assert((irq_st & LITENPU_IRQ_FENCE_DONE) != 0u);
-    /* Model actual LiteX W1C hardware: writing 0 clears nothing; writing 1-bit clears only that bit. */
-    g_hw_irq_status |= LITENPU_IRQ_ERR_HALT;
-    write_csr32(csr, LITENPU_REG_IRQ_STATUS, g_hw_irq_status);
-    sim_w1c_reg_write_irq(ops, bctx, 0u, 0u);
-    assert(ops->reg_read32(bctx, 0u, LITENPU_REG_IRQ_STATUS) == (LITENPU_IRQ_FENCE_DONE | LITENPU_IRQ_ERR_HALT));
-    sim_w1c_reg_write_irq(ops, bctx, 0u, LITENPU_IRQ_FENCE_DONE);
-    assert(ops->reg_read32(bctx, 0u, LITENPU_REG_IRQ_STATUS) == LITENPU_IRQ_ERR_HALT);
-    sim_w1c_reg_write_irq(ops, bctx, 0u, LITENPU_IRQ_ERR_HALT);
-    assert(ops->reg_read32(bctx, 0u, LITENPU_REG_IRQ_STATUS) == 0u);
-
-    ops->mem_free64(bctx, dev_addr, host_ptr, 4096ULL);
-    ops->close(bctx);
-    printf("UIO_MAP0_OFFSET_AND_W1C_PASS\n");
-    return 0;
-}
-""",
-            encoding="utf-8",
-        )
-
-        subprocess.run(
-            [
-                cc,
-                "-std=gnu99",
-                "-O1",
-                "-g",
-                "-fno-omit-frame-pointer",
-                "-fsanitize=address,undefined",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                f"-I{_DRIVER_DIR / 'include'}",
-                f"-I{_DRIVER_DIR / 'include' / 'internal'}",
-                f"-I{_DRIVER_DIR / 'common'}",
-                f"-I{_DRIVER_DIR / 'backends'}",
-                str(harness_c),
-                str(_DRIVER_DIR / "common" / "litenpu_diag_core.c"),
-                "-pthread",
-                "-o",
-                str(bin_path),
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-
-        proc = subprocess.run(
-            [str(bin_path)],
-            env=_sanitizer_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, f"test_uio_unit failed:\n{proc.stdout}\n{proc.stderr}")
-        self.assertIn("UIO_MAP0_OFFSET_AND_W1C_PASS", proc.stdout)
 
     def test_05_build_sh_help_skip_linux_smoke_and_no_hardcoded_paths(self) -> None:
         build_sh = _RISCV_LINUX_DIR / "build.sh"

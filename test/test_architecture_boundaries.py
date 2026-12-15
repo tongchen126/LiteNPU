@@ -257,6 +257,61 @@ class TestArchitectureBoundaries(unittest.TestCase):
         clean_core = cl.scan_core_rtl_source("core/ok.py", "from migen import Module\n")
         self.assertEqual(clean_core, [])
 
+    def test_02b_legacy_lxsl_transitional_allowance_and_strict_detection(self):
+        for rel_path, source in (
+            (
+                "deploy/build_hw.py",
+                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
+            ),
+            (
+                "deploy/bundle.py",
+                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
+            ),
+            (
+                "bench/analyze_bottlenecks.py",
+                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware\n",
+            ),
+            ("deploy/fake.py", "from litenpu.deploy import legacy_lxsl\n"),
+            (
+                "software/__init__.py",
+                "Helper: `litenpu.deploy.legacy_lxsl` (`firmware/legacy_lxsl/firmware/`).\n",
+            ),
+            (
+                "deploy/fake.py",
+                '"""Transitional helper files: deploy/legacy_lxsl.py and firmware/legacy_lxsl/."""\n',
+            ),
+        ):
+            with self.subTest(rel_path=rel_path, source=source):
+                self.assertEqual(cl.scan_legacy_lxsl_references(rel_path, source), [])
+
+        negative_cases = (
+            ("deploy/fake.py", "from litenpu.deploy.transport import LXSLClient\n", "LXSLClient"),
+            (
+                "deploy/fake.py",
+                "from litenpu.deploy.legacy_lxsl import build_scheduler_firmware  # LXSLClient\n",
+                "LXSLClient",
+            ),
+            ("deploy/fake.py", "LEGACY_LXSL = True\n", "LEGACY_LXSL"),
+            (
+                "software/fake.py",
+                'path = "software/src/litenpu_runtime.c"\n',
+                "software/src",
+            ),
+            (
+                "deploy/fake.py",
+                'path = "firmware/new_lxsl_scheduler"\n',
+                "new_lxsl_scheduler",
+            ),
+        )
+        for rel_path, source, expected_symbol in negative_cases:
+            with self.subTest(rel_path=rel_path, source=source):
+                hits = cl.scan_legacy_lxsl_references(rel_path, source)
+                self.assertIn(expected_symbol, {v.symbol for v in hits})
+                self.assertTrue(
+                    all(v.rule == "production_legacy_lxsl_reference" for v in hits),
+                    hits,
+                )
+
     def test_03_source_list_duplication_detected(self):
         names = cl._discover_source_basenames(cl.REPO_ROOT)
         all_names = names[0] | names[1]
@@ -285,6 +340,16 @@ class TestArchitectureBoundaries(unittest.TestCase):
         wildcard_makefile = "COMMON_SRCS := $(wildcard $(HERE)/common/*.c)\n"
         hits = cl.scan_source_lists_in_source("driver/Makefile", wildcard_makefile, all_names)
         self.assertEqual(hits, [])
+
+        # `driver/sources.mk` is the canonical shared manifest and is not a duplicate list.
+        manifest_text = (
+            "LITENPU_DRIVER_BACKEND_PROD_SRCS := \\\n"
+            "\t$(LITENPU_DRIVER_DIR)/backends/linux_platform.c \\\n"
+            "\t$(LITENPU_DRIVER_DIR)/backends/backend_npu_dev.c\n"
+        )
+        hits = cl.scan_source_lists_in_source("driver/sources.mk", manifest_text, all_names)
+        self.assertEqual(hits, [])
+        self.assertIn("driver/sources.mk", cl.CANONICAL_SOURCE_MANIFEST_RELS)
 
     def test_04_absolute_path_scanner_and_baseline_filter(self):
         abs_dev = "/" + "dev" + "/" + "ttyUSB0"
@@ -403,6 +468,36 @@ class TestArchitectureBoundaries(unittest.TestCase):
                 expected.issubset(rules),
                 f"missing synthetic detections: {sorted(expected - rules)}; got={sorted(rules)}",
             )
+
+    def test_07_baseline_contains_no_unused_entries(self):
+        baseline = cl.load_baseline(cl.REPO_ROOT)
+        result = cl.run_check(cl.REPO_ROOT, baseline=baseline, use_git=None)
+        findings = result.findings
+        unused: list[str] = []
+        for entry in baseline.get("exceptions", []):
+            if not isinstance(entry, dict):
+                continue
+            rule = entry.get("rule")
+            path = entry.get("path")
+            symbols: list[str] = []
+            if "match" in entry:
+                symbols.append(str(entry["match"]))
+            matches = entry.get("matches")
+            if isinstance(matches, list):
+                symbols.extend(str(m) for m in matches)
+            live_symbols = {
+                v.symbol for v in findings
+                if v.rule == rule and v.path == path
+            }
+            stale = [s for s in symbols if s not in live_symbols]
+            if not symbols or stale:
+                unused.append(f"{rule} {path}: {stale or '<no match tokens>'}")
+        self.assertEqual(
+            unused,
+            [],
+            f"Found {len(unused)} unused architecture baseline entry token(s):\n"
+            + "\n".join(unused),
+        )
 
     def test_06_new_tool_files_contain_no_absolute_paths(self):
         for rel in (

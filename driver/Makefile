@@ -12,6 +12,8 @@
 HERE      := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(HERE)/..)
 
+include $(HERE)/sources.mk
+
 ifeq ($(origin CC),default)
   CC := gcc
 endif
@@ -34,25 +36,28 @@ ifeq ($(filter /%,$(OUT_DIR)),)
 else
   override OUT_DIR := $(abspath $(OUT_DIR))
 endif
-OBJ_DIR := $(OUT_DIR)/obj
+MODE_STAMP := $(OUT_DIR)/.backend_mode
 
-COMMON_SRCS := $(sort $(wildcard $(HERE)/common/*.c))
-BACKEND_SRCS := \
-	$(HERE)/backends/linux_platform.c \
-	$(HERE)/backends/linux_backends_init.c \
-	$(HERE)/backends/linux_file_io.c \
-	$(HERE)/backends/backend_npu_dev.c \
-	$(HERE)/backends/backend_linux_uio.c \
-	$(HERE)/backends/backend_pcie.c \
-	$(HERE)/backends/backend_mock.c \
-	$(HERE)/backends/mock_tile_exec.c
+COMMON_SRCS := $(LITENPU_DRIVER_COMMON_SRCS)
+BACKEND_SRCS := $(LITENPU_DRIVER_BACKEND_PROD_SRCS)
+ifeq ($(LITENPU_ENABLE_MOCK_BACKEND),1)
+  BACKEND_SRCS += $(LITENPU_DRIVER_BACKEND_MOCK_SRCS)
+  MOCK_BACKEND_CFLAGS := -DLITENPU_ENABLE_MOCK_BACKEND=1
+  BACKEND_MODE := mock
+  OBJ_DIR := $(OUT_DIR)/obj_mock
+else
+  MOCK_BACKEND_CFLAGS :=
+  BACKEND_MODE := prod
+  OBJ_DIR := $(OUT_DIR)/obj
+endif
+ALL_OBJ_DIRS := $(OUT_DIR)/obj $(OUT_DIR)/obj_mock
 
 COMMON_OBJS  := $(patsubst $(HERE)/common/%.c,$(OBJ_DIR)/common_%.o,$(COMMON_SRCS))
 BACKEND_OBJS := $(patsubst $(HERE)/backends/%.c,$(OBJ_DIR)/backend_%.o,$(BACKEND_SRCS))
 LIB_OBJS     := $(COMMON_OBJS) $(BACKEND_OBJS)
 
-COMMON_CFLAGS  := -std=c99 -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -DLITENPU_LINK_LINUX_BACKENDS -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common $(EXTRA_CFLAGS)
-BACKEND_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common -I$(HERE)/backends -I$(HERE)/kernel/include $(EXTRA_CFLAGS)
+COMMON_CFLAGS  := -std=c99 -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -DLITENPU_LINK_LINUX_BACKENDS $(MOCK_BACKEND_CFLAGS) -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common $(EXTRA_CFLAGS)
+BACKEND_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror $(MOCK_BACKEND_CFLAGS) -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common -I$(HERE)/backends -I$(HERE)/kernel/include $(EXTRA_CFLAGS)
 TOOL_CFLAGS    := -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -Wall -Wextra -Werror -I$(HERE)/include $(EXTRA_CFLAGS)
 ADAPTER_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include $(EXTRA_CFLAGS)
 ADAPTER_CXXFLAGS := -std=c++17 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include -I$(REPO_ROOT)/adapters/executorch $(EXTRA_CXXFLAGS)
@@ -90,7 +95,7 @@ ET_BACKEND_SRC := $(REPO_ROOT)/adapters/executorch/litenpu_et_backend.cpp
 ET_BACKEND_OBJ := $(OBJ_DIR)/adapter_litenpu_et_backend.o
 ET_BACKEND_LIB := $(OUT_DIR)/liblitenpu_et.a
 
-.PHONY: all tools ort_plugin et_backend adapters clean
+.PHONY: all tools ort_plugin et_backend adapters clean FORCE
 
 all: $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN)
 
@@ -105,16 +110,27 @@ adapters: ort_plugin et_backend
 $(OBJ_DIR) $(OUT_DIR):
 	@mkdir -p $@
 
+FORCE:
+
+# Force a relink when the backend mode toggles in an existing OUT_DIR without `clean`.
+# The stamp only changes mtime when the mode string actually differs.
+$(MODE_STAMP): FORCE | $(OUT_DIR)
+	@if [ ! -f "$@" ] || [ "$$(cat "$@")" != "$(BACKEND_MODE)" ]; then \
+		printf '%s\n' "$(BACKEND_MODE)" > "$@"; \
+	fi
+
 $(OBJ_DIR)/common_%.o: $(HERE)/common/%.c | $(OBJ_DIR)
 	$(CC) $(COMMON_CFLAGS) -c $< -o $@
 
 $(OBJ_DIR)/backend_%.o: $(HERE)/backends/%.c | $(OBJ_DIR)
 	$(CC) $(BACKEND_CFLAGS) -c $< -o $@
 
-$(LIB_STATIC): $(LIB_OBJS) | $(OUT_DIR)
+$(LIB_STATIC): $(LIB_OBJS) $(MODE_STAMP) | $(OUT_DIR)
+	$(RM) $@
 	$(AR) rcs $@ $(LIB_OBJS)
 
-$(LIB_SHARED): $(LIB_OBJS) $(HERE)/liblitenpu.map | $(OUT_DIR)
+$(LIB_SHARED): $(LIB_OBJS) $(MODE_STAMP) $(HERE)/liblitenpu.map | $(OUT_DIR)
+	$(RM) $@
 	$(CC) -shared -Wl,-soname,liblitenpu.so -Wl,--version-script=$(HERE)/liblitenpu.map -o $@ $(LIB_OBJS) -pthread -lm $(EXTRA_LDFLAGS)
 
 $(DIAG_OBJ): $(DIAG_SRC) | $(OBJ_DIR)
@@ -138,4 +154,4 @@ $(ET_BACKEND_LIB): $(ET_BACKEND_OBJ) | $(OUT_DIR)
 	$(AR) rcs $@ $(ET_BACKEND_OBJ)
 
 clean:
-	$(RM) -rf $(OBJ_DIR) $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN) $(ORT_PLUGIN_SO) $(ET_BACKEND_LIB)
+	$(RM) -rf $(ALL_OBJ_DIRS) $(MODE_STAMP) $(LIB_STATIC) $(LIB_SHARED) $(DIAG_BIN) $(ORT_PLUGIN_SO) $(ET_BACKEND_LIB)

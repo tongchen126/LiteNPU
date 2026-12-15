@@ -29,6 +29,9 @@ endif
 
 KDIR      ?= /lib/modules/$(shell uname -r)/build
 SKIP_KMOD ?= 0
+LITENPU_ENABLE_MOCK_BACKEND ?= 0
+DRIVER_BACKEND_MODE := $(if $(filter 1,$(LITENPU_ENABLE_MOCK_BACKEND)),mock,prod)
+DRIVER_MODE_STAMP   := $(OUT_DIR)/.driver_mode
 
 CFLAGS  := -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 \
            -O2 -Wall -Wextra -Werror -I$(REPO_ROOT)/driver/include $(EXTRA_CFLAGS)
@@ -46,6 +49,7 @@ KMOD_OUT   := $(OUT_DIR)/litenpu_npu.ko
 
 DRIVER_INPUTS := $(sort $(wildcard \
 	$(REPO_ROOT)/driver/Makefile \
+	$(REPO_ROOT)/driver/sources.mk \
 	$(REPO_ROOT)/driver/liblitenpu.map \
 	$(REPO_ROOT)/driver/include/*.h \
 	$(REPO_ROOT)/driver/include/internal/*.h \
@@ -68,20 +72,27 @@ ifneq ($(strip $(KERNEL_LD)),)
   KMOD_ARGS += KERNEL_LD="$(KERNEL_LD)"
 endif
 
-.PHONY: all driver apps kmod kmod_if_avail clean
+.PHONY: all driver apps kmod kmod_if_avail clean FORCE
 
 all: driver apps kmod_if_avail
 
 $(OUT_DIR):
 	@mkdir -p $@
 
+FORCE:
+
+$(DRIVER_MODE_STAMP): FORCE | $(OUT_DIR)
+	@if [ ! -f "$@" ] || [ "$$(cat "$@")" != "$(DRIVER_BACKEND_MODE)" ]; then \
+		printf '%s\n' "$(DRIVER_BACKEND_MODE)" > "$@"; \
+	fi
+
 driver: $(LIB_SHARED) $(LIB_STATIC) $(DIAG_BIN)
 
-$(LIB_SHARED): $(DRIVER_INPUTS) | $(OUT_DIR)
-	$(MAKE) -C $(REPO_ROOT)/driver OUT_DIR=$(OUT_DIR) CC=$(CC) AR=$(AR) all
+$(LIB_SHARED): $(DRIVER_INPUTS) $(DRIVER_MODE_STAMP) | $(OUT_DIR)
+	$(MAKE) -C $(REPO_ROOT)/driver OUT_DIR=$(OUT_DIR) CC=$(CC) AR=$(AR) LITENPU_ENABLE_MOCK_BACKEND=$(LITENPU_ENABLE_MOCK_BACKEND) all
 
 $(LIB_STATIC) $(DIAG_BIN): $(LIB_SHARED)
-	@test -f $@ || $(MAKE) -C $(REPO_ROOT)/driver OUT_DIR=$(OUT_DIR) CC=$(CC) AR=$(AR) all
+	@test -f $@ || $(MAKE) -C $(REPO_ROOT)/driver OUT_DIR=$(OUT_DIR) CC=$(CC) AR=$(AR) LITENPU_ENABLE_MOCK_BACKEND=$(LITENPU_ENABLE_MOCK_BACKEND) all
 
 apps: $(APP_DEMO) $(APP_POST)
 
@@ -113,7 +124,7 @@ else
 endif
 
 clean:
-	$(RM) -f $(APP_DEMO) $(APP_POST) $(KMOD_OUT)
+	$(RM) -f $(APP_DEMO) $(APP_POST) $(KMOD_OUT) $(DRIVER_MODE_STAMP)
 	$(MAKE) -C $(REPO_ROOT)/driver OUT_DIR=$(OUT_DIR) clean
 	@if [ -d "$(OUT_DIR)/kernel_npu" ]; then \
 		$(MAKE) -C $(REPO_ROOT)/driver/kernel $(KMOD_ARGS) clean || true; \

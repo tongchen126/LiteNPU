@@ -960,7 +960,7 @@ def _build_findings_ready(
             "layer_notes": {
                 "kernel_driver": "Linux kernel driver ONLY (driver/kernel); bare-metal has no kernel driver; path_relevance=linux",
                 "shared_common_library": "Shared driver/common (session/runner/BO/cmd/scheduler/CPU fallback) + c_sw_host_runtime host software-tier harness only (path_relevance=shared or host_c_sw)",
-                "linux_specific_library": "Linux backends/platform/file-IO: backend_npu_dev.c, backend_linux_uio.c, backend_pcie.c, linux_platform.c, linux_file_io.c (path_relevance=linux)",
+                "linux_specific_library": "Linux backends/platform/file-IO: backend_npu_dev.c, linux_backends_init.c, linux_platform.c, linux_file_io.c (path_relevance=linux)",
                 "baremetal_specific_code": "Current bare-metal main (demo/baremetal/main.c), backend_baremetal.c, baremetal_hal (path_relevance=baremetal_main)",
                 "runtime_adapter_code": "ORT/ExecuTorch host framework adapters (Linux path; path_relevance=linux)",
                 "demo": "low-priority demo/feeder helpers (path_relevance=shared)",

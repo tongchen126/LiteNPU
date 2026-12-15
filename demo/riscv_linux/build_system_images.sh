@@ -10,7 +10,7 @@
 #   - Userspace `rv32ima-linux-musl-gcc` wrapper + `musl-1.2.5` sysroot + pure
 #     `rv32ima` PIC `crtbeginS.o`/`crtendS.o`
 #   - OpenSBI v1.5.1 (configurable `FW_JUMP_ADDR`, `FW_JUMP_FDT_ADDR`)
-#   - Linux 6.6.63 LTS `Image` + `uio.ko` & `uio_pdrv_genirq.ko`
+#   - Linux 6.6.63 LTS `Image`
 #   - Minimal dynamically linked BusyBox v1.36.1 rootfs base
 #
 
@@ -54,7 +54,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS...]
 
-Build & cache RV32IMA musl toolchain, OpenSBI, Linux 6.6 LTS + UIO modules,
+Build & cache RV32IMA musl toolchain, OpenSBI, Linux 6.6 LTS kernel,
 and BusyBox rootfs base under \${LITENPU_RISCV_CACHE_DIR:-\${LITENPU_BUILD_DIR:-build}/riscv_linux_cache}.
 
 Options:
@@ -69,7 +69,7 @@ Environment Overrides:
   LITENPU_OPENSBI_JUMP_ADDR    OpenSBI FW_JUMP_ADDR (default: 0x40000000)
   LITENPU_OPENSBI_FDT_ADDR     OpenSBI FW_JUMP_FDT_ADDR fallback (default: 0x40ef0000)
   LITENPU_RISCV_KERNEL_IMAGE   Prebuilt Linux Image (requires LITENPU_RISCV_MODULES_DIR too)
-  LITENPU_RISCV_MODULES_DIR    Prebuilt directory containing uio.ko & uio_pdrv_genirq.ko
+  LITENPU_RISCV_MODULES_DIR    Prebuilt directory containing litenpu_npu.ko
   LITENPU_RISCV_SYSROOT        Prebuilt RV32IMA sysroot path
   LITENPU_RISCV_BUSYBOX_ROOT   Prebuilt BusyBox rootfs base directory
   RISCV_LINUX_CROSS_COMPILE    Prebuilt userspace toolchain prefix (skips musl build)
@@ -519,7 +519,7 @@ PY
     fi
 fi
 
-# 4. Linux 6.6 LTS Kernel + UIO Modules ------------------------------------------------------------
+# 4. Linux 6.6 LTS Kernel --------------------------------------------------------------------------
 
 KERNEL_IMAGE="${LITENPU_RISCV_KERNEL_IMAGE:-${CACHE_DIR}/artifacts/Image}"
 MODULES_DIR="${LITENPU_RISCV_MODULES_DIR:-${CACHE_DIR}/artifacts/modules}"
@@ -533,16 +533,13 @@ elif [[ -n "${LITENPU_RISCV_KERNEL_IMAGE:-}" || -n "${LITENPU_RISCV_MODULES_DIR:
     die "Both LITENPU_RISCV_KERNEL_IMAGE and LITENPU_RISCV_MODULES_DIR must be set together for prebuilt kernel artifacts (got LITENPU_RISCV_KERNEL_IMAGE='${LITENPU_RISCV_KERNEL_IMAGE:-}', LITENPU_RISCV_MODULES_DIR='${LITENPU_RISCV_MODULES_DIR:-}'). Set both (plus LITENPU_RISCV_KERNEL_BUILD_DIR if building out-of-tree modules) or unset both to build from source."
 else
     if [[ ! -f "${CACHE_DIR}/markers/linux_strict_devmem_v1.done" || \
-          ! -f "${KERNEL_IMAGE}" || \
-          ! -f "${MODULES_DIR}/uio.ko" || \
-          ! -f "${MODULES_DIR}/uio_pdrv_genirq.ko" ]]; then
+          ! -f "${KERNEL_IMAGE}" ]]; then
         LINUX_SRC="$(ensure_source "${LINUX_URL}" "linux-${LINUX_VER}.tar.xz" "linux-${LINUX_VER}")"
         KBUILD="${KERNEL_BUILD_DIR}"
         KCONFIG_FRAG="${SCRIPT_DIR}/configs/linux_rv32_litex.config"
         [[ -f "${KCONFIG_FRAG}" ]] || die "Kernel config fragment not found: ${KCONFIG_FRAG}"
 
         resolve_elf_linker_for_kernel
-        mkdir -p "${MODULES_DIR}"
         if [[ -e "${LINUX_SRC}/.config" || \
               -d "${LINUX_SRC}/include/config" || \
               -d "${LINUX_SRC}/include/generated" || \
@@ -577,21 +574,13 @@ else
         fi
         grep -q '^CONFIG_SERIAL_LITEUART_CONSOLE=y$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_SERIAL_LITEUART_CONSOLE=y"
         grep -q '^CONFIG_STRICT_DEVMEM=y$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_STRICT_DEVMEM=y"
-        grep -q '^CONFIG_UIO=m$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_UIO=m"
-        grep -q '^CONFIG_UIO_PDRV_GENIRQ=m$' "${KBUILD}/.config" || die "Kernel .config missing CONFIG_UIO_PDRV_GENIRQ=m"
 
-        log "Building Linux ${LINUX_VER} Image and UIO modules"
+        log "Building Linux ${LINUX_VER} Image"
         make -C "${LINUX_SRC}" O="${KBUILD}" ARCH=riscv CROSS_COMPILE="${BAREMETAL_CROSS}" \
             CC="${ELF_CC}" LD="${ELF_LD}" -j"${JOBS}" Image modules >&2
 
         cp -f "${KBUILD}/arch/riscv/boot/Image" "${KERNEL_IMAGE}"
         cp -f "${KBUILD}/vmlinux" "${CACHE_DIR}/artifacts/vmlinux"
-        for ko in uio.ko uio_pdrv_genirq.ko; do
-            ko_src="$(find "${KBUILD}/drivers/uio" -name "${ko}" | head -n 1 || true)"
-            [[ -n "${ko_src}" && -f "${ko_src}" ]] || die "Built kernel module not found: ${ko}"
-            cp -f "${ko_src}" "${MODULES_DIR}/${ko}"
-            "${BAREMETAL_CROSS}strip" --strip-unneeded "${MODULES_DIR}/${ko}"
-        done
         touch "${CACHE_DIR}/markers/linux_strict_devmem_v1.done"
     fi
 fi

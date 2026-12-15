@@ -43,10 +43,14 @@ typedef struct {
 static litenpu_backend_reg_entry_t g_backend_registry[LITENPU_MAX_BACKEND_SCHEMES];
 
 #if defined(__GNUC__) || defined(__clang__)
+/*
+ * Optional backend hooks resolved only when the corresponding backend source is
+ * linked: `mock://` for host/test builds and `baremetal://` for bare-metal builds.
+ * The default Linux production library links neither; removed legacy Linux
+ * bring-up schemes have no hooks and resolve to LITENPU_ERR_NOT_FOUND.
+ */
 __attribute__((weak)) const litenpu_backend_ops_t *litenpu_backend_mock_ops(void);
 __attribute__((weak)) const litenpu_backend_ops_t *litenpu_backend_baremetal_ops(void);
-__attribute__((weak)) const litenpu_backend_ops_t *litenpu_backend_linux_uio_ops(void);
-__attribute__((weak)) const litenpu_backend_ops_t *litenpu_backend_pcie_ops(void);
 __attribute__((weak)) int litenpu_get_default_platform_hooks(litenpu_platform_hooks_t *out);
 #if !defined(__KERNEL__)
 __attribute__((weak)) const litenpu_backend_ops_t *litenpu_backend_npu_dev_ops(void);
@@ -165,6 +169,11 @@ static const litenpu_backend_ops_t *litenpu_resolve_uri_backend(const char *uri,
     if (litenpu_drv_scheme_eq(uri, slen, "mock") && litenpu_backend_mock_ops != NULL) {
         return litenpu_backend_mock_ops();
     }
+    /*
+     * Canonical bare-metal scheme is `baremetal://`; legacy `soc://` and
+     * `litex://` are deprecated aliases that converge on the same bare-metal
+     * backend ops table.
+     */
     if ((litenpu_drv_scheme_eq(uri, slen, "baremetal") ||
          litenpu_drv_scheme_eq(uri, slen, "soc") ||
          litenpu_drv_scheme_eq(uri, slen, "litex")) &&
@@ -178,17 +187,6 @@ static const litenpu_backend_ops_t *litenpu_resolve_uri_backend(const char *uri,
         return litenpu_backend_npu_dev_ops();
     }
 #endif
-    if ((litenpu_drv_scheme_eq(uri, slen, "uio") ||
-         litenpu_drv_scheme_eq(uri, slen, "linux_uio") ||
-         litenpu_drv_scheme_eq(uri, slen, "devmem")) &&
-        litenpu_backend_linux_uio_ops != NULL) {
-        return litenpu_backend_linux_uio_ops();
-    }
-    if ((litenpu_drv_scheme_eq(uri, slen, "pcie") ||
-         litenpu_drv_scheme_eq(uri, slen, "pcie_linux")) &&
-        litenpu_backend_pcie_ops != NULL) {
-        return litenpu_backend_pcie_ops();
-    }
 #endif
 
     return NULL;

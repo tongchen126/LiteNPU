@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Shared PCIe BDF validation and normalization helpers (`1f:00.0` -> `0000:1f:00.0`)
- * for Linux userspace backends (`backend_npu_dev.c`, `backend_pcie.c`).
+ * for the Linux NPU character-device backend (`backend_npu_dev.c`).
  */
 
 #ifndef LITENPU_LINUX_BDF_H

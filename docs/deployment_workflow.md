@@ -20,7 +20,7 @@ Each stage only talks to the next through the LiteX output directory (`csr.csv`,
 - Your vendor FPGA toolchain on `PATH` (or configured via its env vars) for bitstream synthesis, or use `--no-compile-gateware` to elaborate only.
 - A RISC-V GCC toolchain on `PATH` for building the BIOS and firmware.
 
-*(Substitute `$TARGET`, `$UART_PORT`, and `$JTAG_CABLE` for your board below, for example `TARGET=targets/rk_xcku5p_litenpu_baremetal.py`, `UART_PORT=/dev/ttyUSB0`, and `JTAG_CABLE=ft2232`.)*
+*(Substitute `$TARGET`, `$UART_PORT`, and `$JTAG_CABLE` for your board below, for example `TARGET=targets/rk_xcku5p_litenpu_baremetal.py`, `UART_PORT=<serial-device>`, and `JTAG_CABLE=ft2232`.)*
 
 ---
 
@@ -143,7 +143,7 @@ Copy `boot.json`, `boot.bin`, and the model files to a FAT32 SD card—or run `b
 
 ### 5.3 RISC-V Linux
 
-Build the Linux image and use `liblitenpu` (`npu://` or `uio://`) — see [`api_software.md`](api_software.md) and [`demo/riscv_linux/README.md`](../demo/riscv_linux/README.md).
+Build the Linux image and use `liblitenpu` (`npu://`, the sole Linux production backend; test-only `mock://` is opt-in with `LITENPU_ENABLE_MOCK_BACKEND=1`) — see [`api_software.md`](api_software.md) and [`demo/riscv_linux/README.md`](../demo/riscv_linux/README.md).
 
 ### 5.4 PCIe host
 

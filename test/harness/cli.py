@@ -120,13 +120,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--rebuild-fw",
         action="store_true",
         default=None,
-        help="Force out-of-tree rebuild of litenpu_scheduler_fw.bin into --work-dir (default: auto-detect stale FW).",
+        help=(
+            "Force out-of-tree rebuild of the legacy/deprecated LXSL litenpu_scheduler_fw.bin "
+            "from firmware/legacy_lxsl/firmware into --work-dir (default: auto-detect stale FW)."
+        ),
     )
     p.add_argument(
         "--no-rebuild-fw",
         dest="rebuild_fw",
         action="store_false",
-        help="Reuse existing litenpu_scheduler_fw.bin from --hw-dir without staleness rebuild.",
+        help="Reuse existing legacy litenpu_scheduler_fw.bin from --hw-dir without staleness rebuild.",
     )
     p.add_argument(
         "--idle-timeout",

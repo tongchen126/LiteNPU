@@ -6,7 +6,12 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Host-side SoC metadata parser, DDR memory stager, SFL/SDCard/JTAG loaders, LXSL client & debug CLI."""
+"""Host-side SoC metadata parser, DDR memory stager, SFL/SDCard/JTAG loaders, legacy LXSL client & debug CLI.
+
+NOTE: The framed `LXSL` serial client/helpers (`LXSLClient`, `encode_lxsl_frame`,
+`parse_scheduler_serial_log`, etc.) are a LEGACY/DEPRECATED debug path retained only for
+transitional verification and board bring-up; do not build new production flows on them.
+"""
 
 import argparse
 import csv
@@ -124,7 +129,7 @@ def encode_sfl_frame(cmd: int, payload: bytes) -> bytes:
 
 
 def encode_lxsl_frame(cmd: int, payload: bytes = b"", seq: int = 0) -> bytes:
-    """Encode a framed runtime 'LXSL' packet with IEEE CRC32."""
+    """Encode a legacy/deprecated framed runtime 'LXSL' packet with IEEE CRC32."""
     hdr = struct.pack(
         "<IBHII",
         LITENPU_SERIAL_SYNC,
@@ -614,10 +619,10 @@ def wait_scheduler_ready(
     )
 
 
-# Framed "LXSL" Runtime Scheduler Client -----------------------------------------------------------
+# Framed "LXSL" Runtime Scheduler Client (LEGACY / DEPRECATED debug path) --------------------------
 
 class LXSLClient:
-    """Host serial client for interacting with the persistent soft-core LiteNPU scheduler."""
+    """Legacy/deprecated host serial client for the persistent soft-core LiteNPU scheduler."""
 
     def __init__(self, ser, cmd_timeout: float = 3.0, echo_console: bool = False):
         self.ser          = ser

@@ -4,11 +4,11 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Userspace backend for the resident `/dev/npu` Linux kernel driver (`npu://`,
- * `npu_dev://`). Delegates BO allocation, descriptor graph validation,
+ * Userspace backend for the resident Linux NPU character-device kernel driver
+ * (`npu://`, `npu_dev://`). Delegates BO allocation, descriptor graph validation,
  * CommandRing submission/batching, cache maintenance, and PLIC/MSI IRQ waiting
- * to `/dev/npu` ioctls without mmap'ing hardware CSRs or exposing physical
- * DMA addresses.
+ * to kernel ioctls without mmap'ing hardware CSRs or exposing physical DMA
+ * addresses.
  */
 
 #if !defined(_XOPEN_SOURCE) && !defined(_DEFAULT_SOURCE)
@@ -125,7 +125,7 @@ static uint64_t npu_dev_token_offset(uint64_t token)
     return token & NPU_DEV_TOKEN_OFFSET_MASK;
 }
 
-/* URI Parser (`npu://`, `npu://0`, `npu://1`, `npu://0000:1f:00.0`, `npu:///dev/npu0`) -------- */
+/* URI Parser (`npu://`, `npu://0`, `npu://1`, `npu://0000:1f:00.0`, explicit device-node suffix) */
 
 static bool npu_dev_is_class_entry(const char *name)
 {

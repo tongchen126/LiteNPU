@@ -123,8 +123,6 @@ bool LiteNPUBackend::is_available() const noexcept
 
     static const char *const kHwUris[] = {
         "npu://",
-        "uio://",
-        "pcie://",
         "baremetal://",
     };
     for (const char *uri : kHwUris) {

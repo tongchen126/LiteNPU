@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 LiteNPU Contributors
  *
- * Character device (`/dev/npu`), sysfs attributes (`/sys/class/npu/npu/`),
+ * NPU character device, sysfs attributes,
  * optional debugfs hooks, and module lifecycle management.
  */
 
@@ -131,7 +131,7 @@ static int npu_debugfs_info_show(struct seq_file *m, void *v)
 DEFINE_SHOW_ATTRIBUTE(npu_debugfs_info);
 #endif /* CONFIG_DEBUG_FS */
 
-/* Sysfs Attributes (`/sys/class/npu/npu/...`) ------------------------------------------------- */
+/* Sysfs Attributes ----------------------------------------------------------------------------- */
 
 static ssize_t num_cores_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -528,7 +528,7 @@ int npu_core_register(struct npu_dev *nd)
 
 	nd->core_inited = true;
 	dev_info(nd->dev,
-		 "registered /dev/%s (%u cores, feat=0x%x/0x%x, tile=%ux%ux%u, pool=%lluB)\n",
+		 "registered NPU device %s (%u cores, feat=0x%x/0x%x, tile=%ux%ux%u, pool=%lluB)\n",
 		 name,
 		 nd->num_cores, nd->feature_mask, nd->feature_mask_any,
 		 nd->tile_m, nd->tile_n, nd->tile_k, nd->pool_size);
@@ -679,4 +679,4 @@ module_exit(npu_module_exit);
 
 MODULE_LICENSE("Dual BSD/GPL");
 MODULE_AUTHOR("LiteNPU Contributors");
-MODULE_DESCRIPTION("LiteNPU Resident Kernel Driver (/dev/npu)");
+MODULE_DESCRIPTION("LiteNPU Resident NPU Character-Device Kernel Driver");

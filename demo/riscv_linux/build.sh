@@ -7,7 +7,7 @@
 #
 # Full self-contained RISC-V Soft-Core Linux (VexRiscvSMP) builder:
 #   - Elaborates/synthesizes any LiteX RISC-V Linux `--target` (or `--reuse-soc-dir`)
-#   - Builds/reuses cached RV32IMA musl toolchain, OpenSBI, Linux 6.6 + UIO `.ko`,
+#   - Builds/reuses cached RV32IMA musl toolchain, OpenSBI, Linux 6.6 kernel,
 #     and BusyBox via `build_system_images.sh`
 #   - Cross-compiles `liblitenpu.so`, `liblitenpu.a`, `litenpu_diag`, `demo_post`,
 #     and `demo_riscv_linux`
@@ -39,7 +39,6 @@ ONNX_PATH=""
 SAMPLES_N="4"
 DMA_POOL_MB="64"
 BAUDRATE="115200"
-NPU_DRIVER="npu"
 
 HAS_CSR_CSV=0
 HAS_CSR_JSON=0
@@ -87,9 +86,6 @@ Model & Linux Bundle Options:
                                size in MiB (default: 64).
   --baudrate <N>               LiteUART serial console baudrate in DT bootargs
                                (default: 115200).
-  --npu-driver <npu|uio>       NPU Linux driver binding mode (default: npu).
-                               'npu' emits litex,npu (/dev/npu); 'uio' emits
-                               legacy generic-uio (/dev/uio*).
 
 LiteNPU Hardware Architecture Flags (forwarded to <TARGET_PY> --build):
   --features <EXPR>            HWFeature capability bitmask preset or expression
@@ -114,6 +110,8 @@ Software Build Environment Variables:
   CROSS_CC / CC                Compiler used when --skip-linux-image is set
                                (default: \${CC:-gcc}).
   CROSS_AR / AR                Archiver used when --skip-linux-image is set.
+  LITENPU_ENABLE_MOCK_BACKEND  Set to 1 for an opt-in host/test mock backend build
+                               (default: 0; excluded from the production library).
   LITENPU_RISCV_*              System image cache overrides (see build_system_images.sh).
 
 Examples:
@@ -199,15 +197,6 @@ while [[ $# -gt 0 ]]; do
             BAUDRATE="${1#*=}"
             shift
             ;;
-        --npu-driver)
-            require_arg "$#" "$1"
-            NPU_DRIVER="$2"
-            shift 2
-            ;;
-        --npu-driver=*)
-            NPU_DRIVER="${1#*=}"
-            shift
-            ;;
         --skip-linux-image)
             SKIP_LINUX_IMAGE=1
             shift
@@ -291,14 +280,6 @@ if [[ -n "${ONNX_PATH}" && ! -f "${ONNX_PATH}" ]]; then
     echo "Error: --onnx model file not found: ${ONNX_PATH}" >&2
     exit 1
 fi
-
-case "${NPU_DRIVER}" in
-    npu|uio) ;;
-    *)
-        echo "Error: --npu-driver must be 'npu' or 'uio' (got '${NPU_DRIVER}')" >&2
-        exit 1
-        ;;
-esac
 
 mkdir -p "${OUT_DIR}"
 OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
@@ -419,8 +400,9 @@ if [[ "${SKIP_LINUX_IMAGE}" -eq 1 ]]; then
         fi
 
         if command -v "${BUILD_CC}" >/dev/null 2>&1; then
-            echo "[build.sh] Building liblitenpu.{a,so}, litenpu_diag, demo_post, demo_riscv_linux with CC=${BUILD_CC}"
-            make -C "${REPO_ROOT}/driver" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" all
+            echo "[build.sh] Building liblitenpu.{a,so}, litenpu_diag, demo_post, demo_riscv_linux with CC=${BUILD_CC} (mock backend: ${LITENPU_ENABLE_MOCK_BACKEND:-0})"
+            make -C "${REPO_ROOT}/driver" OUT_DIR="${OUT_DIR}" CC="${BUILD_CC}" AR="${BUILD_AR}" \
+                LITENPU_ENABLE_MOCK_BACKEND="${LITENPU_ENABLE_MOCK_BACKEND:-0}" all
             build_demo_post "${BUILD_CC}" "${OUT_DIR}/obj_post" "${OUT_DIR}" "${OUT_DIR}/demo_post" '$ORIGIN'
             make -C "${REPO_ROOT}/demo/riscv_linux" \
                 CC="${BUILD_CC}" \
@@ -461,7 +443,6 @@ if [[ "${SKIP_LINUX_IMAGE}" -eq 1 ]]; then
             --out-dts "${OUT_DIR}/rv32.dts"
             --dma-pool-mb "${DMA_POOL_MB}"
             --baudrate "${BAUDRATE}"
-            --npu-driver "${NPU_DRIVER}"
         )
         if command -v dtc >/dev/null 2>&1; then
             DTS_CMD+=(--out-dtb "${OUT_DIR}/rv32.dtb")
@@ -503,11 +484,12 @@ source "${SYS_ENV_FILE}"
 TARGET_SW_DIR="${OUT_DIR}/target_sw"
 mkdir -p "${TARGET_SW_DIR}"
 
-echo "[build.sh] Cross-compiling liblitenpu, litenpu_diag, demo_post, demo_riscv_linux (RV32IMA musl)"
+echo "[build.sh] Cross-compiling liblitenpu, litenpu_diag, demo_post, demo_riscv_linux (RV32IMA musl, mock backend: ${LITENPU_ENABLE_MOCK_BACKEND:-0})"
 make -C "${REPO_ROOT}/driver" \
     OUT_DIR="${TARGET_SW_DIR}" \
     CC="${RV32_CC}" \
     AR="${RV32_AR}" \
+    LITENPU_ENABLE_MOCK_BACKEND="${LITENPU_ENABLE_MOCK_BACKEND:-0}" \
     clean all
 
 build_demo_post \
@@ -584,13 +566,6 @@ ln -sf libc.so "${ROOTFS_DIR}/lib/ld-musl-riscv32-sf.so.1"
 ln -sf ../../lib/libc.so "${ROOTFS_DIR}/usr/lib/libc.so"
 printf '/usr/lib\n/lib\n' > "${ROOTFS_DIR}/etc/ld-musl-riscv32-sf.path"
 
-if [[ -f "${MODULES_DIR}/uio.ko" ]]; then
-    cp -f "${MODULES_DIR}/uio.ko" "${ROOTFS_DIR}/lib/modules/uio.ko"
-fi
-if [[ -f "${MODULES_DIR}/uio_pdrv_genirq.ko" ]]; then
-    cp -f "${MODULES_DIR}/uio_pdrv_genirq.ko" "${ROOTFS_DIR}/lib/modules/uio_pdrv_genirq.ko"
-fi
-
 if [[ -n "${KERNEL_BUILD_DIR:-}" && -f "${KERNEL_BUILD_DIR}/.config" && -d "${REPO_ROOT}/driver/kernel" ]]; then
     echo "[build.sh] Building kernel module litenpu_npu.ko"
     mkdir -p "${OUT_DIR}/kernel_npu"
@@ -614,9 +589,9 @@ elif [[ -f "${MODULES_DIR}/litenpu_npu.ko" ]]; then
     copy_if_distinct "${MODULES_DIR}/litenpu_npu.ko" "${OUT_DIR}/litenpu_npu.ko"
 fi
 
-if [[ "${NPU_DRIVER}" == "npu" && ! -f "${ROOTFS_DIR}/lib/modules/litenpu_npu.ko" ]]; then
-    echo "Error: --npu-driver=npu requires litenpu_npu.ko, which could neither be built (KERNEL_BUILD_DIR='${KERNEL_BUILD_DIR:-}' missing .config) nor found in MODULES_DIR='${MODULES_DIR:-}'." >&2
-    echo "       Provide LITENPU_RISCV_KERNEL_BUILD_DIR, include litenpu_npu.ko in LITENPU_RISCV_MODULES_DIR, or pass --npu-driver uio." >&2
+if [[ ! -f "${ROOTFS_DIR}/lib/modules/litenpu_npu.ko" ]]; then
+    echo "Error: litenpu_npu.ko is required by the NPU character-device backend, which could neither be built (KERNEL_BUILD_DIR='${KERNEL_BUILD_DIR:-}' missing .config) nor found in MODULES_DIR='${MODULES_DIR:-}'." >&2
+    echo "       Provide LITENPU_RISCV_KERNEL_BUILD_DIR or include litenpu_npu.ko in LITENPU_RISCV_MODULES_DIR." >&2
     exit 1
 fi
 
@@ -674,12 +649,6 @@ mknod -m 666 "${ROOTFS_DIR}/dev/zero" c 1 5 2>/dev/null || true
 
 copy_if_distinct "${OPENSBI_BIN}" "${OUT_DIR}/opensbi.bin"
 copy_if_distinct "${KERNEL_IMAGE}" "${OUT_DIR}/Image"
-if [[ -f "${MODULES_DIR}/uio.ko" ]]; then
-    copy_if_distinct "${MODULES_DIR}/uio.ko" "${OUT_DIR}/uio.ko"
-fi
-if [[ -f "${MODULES_DIR}/uio_pdrv_genirq.ko" ]]; then
-    copy_if_distinct "${MODULES_DIR}/uio_pdrv_genirq.ko" "${OUT_DIR}/uio_pdrv_genirq.ko"
-fi
 for art in liblitenpu.so liblitenpu.a demo_post litenpu_diag demo_riscv_linux; do
     copy_if_distinct "${TARGET_SW_DIR}/${art}" "${OUT_DIR}/${art}"
 done
@@ -703,7 +672,6 @@ PY
     --out-dtb "${OUT_DIR}/rv32.dtb" \
     --dma-pool-mb "${DMA_POOL_MB}" \
     --baudrate "${BAUDRATE}" \
-    --npu-driver "${NPU_DRIVER}" \
     --initrd-start "${INITRD_START_HEX}" \
     --initrd-file "${OUT_DIR}/rootfs.cpio.gz"
 
