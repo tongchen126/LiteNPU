@@ -16,11 +16,14 @@ from litenpu.common import (
     IO_LAYOUT_NCL,
     IO_LAYOUT_NCHW,
     IO_LAYOUT_RAW,
+    IO_PREPACK_CH_PAD_NHWC,
+    IO_PREPACK_NONE,
     LITENPU_ABI_VERSION,
     LITENPU_HW_ABI_VERSION,
     LITENPU_JOB_ABI_VERSION,
     LITENPU_JOB_MAGIC,
     LITENPU_PKG_ABI_VERSION,
+    LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
     LITENPU_PKG_MAGIC,
     PKG_FLAGS_SIMD_K_SHIFT,
     ActType,
@@ -41,6 +44,11 @@ from litenpu.common import (
     pack_job_table,
     pack_package_flags,
     pack_package_io_bindings,
+    prepack_io_bytes,
+    io_binding_logical_channels,
+    io_binding_logical_rows,
+    io_binding_requires_prepack,
+    io_binding_storage_bytes,
     package_expected_bytes,
     package_trailer_layout,
     package_trailer_offset,
@@ -114,13 +122,18 @@ class TestCommonABI(unittest.TestCase):
     def test_pkg_abi_is_decoupled_from_hw_abi(self):
         self.assertEqual(LITENPU_HW_ABI_VERSION, 3)
         self.assertEqual(LITENPU_ABI_VERSION, LITENPU_HW_ABI_VERSION)  # legacy alias for CSR / hw-caps checks
-        self.assertEqual(LITENPU_PKG_ABI_VERSION, 4)
+        self.assertEqual(LITENPU_PKG_ABI_VERSION, 5)
+        self.assertEqual(LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED, 4)
         self.assertEqual(PackageHeader().abi_version, LITENPU_PKG_ABI_VERSION)
         self.assertEqual(HardwareConfig().abi_version, LITENPU_HW_ABI_VERSION)
-        legacy = bytearray(PackageHeader().pack())
-        legacy[4:8] = (3).to_bytes(4, "little")
+        # Previous package ABI v4 remains accepted for old-package fallback.
+        legacy_v4 = bytearray(PackageHeader().pack())
+        legacy_v4[4:8] = (4).to_bytes(4, "little")
+        self.assertEqual(PackageHeader.unpack(bytes(legacy_v4)).abi_version, 4)
+        legacy_v3 = bytearray(PackageHeader().pack())
+        legacy_v3[4:8] = (3).to_bytes(4, "little")
         with self.assertRaises(ValueError):
-            PackageHeader.unpack(bytes(legacy))
+            PackageHeader.unpack(bytes(legacy_v3))
 
     def test_package_header_field_offsets_and_flags_helpers(self):
         raw = PackageHeader(tile_m=16, tile_n=32, tile_k=64, reserved_u8=5).pack()
@@ -182,6 +195,40 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual([b.name for b in got], ["a", "b"])
         with self.assertRaises(ValueError):
             unpack_package_io_bindings(blob[:192 + 64], h2)
+
+    def test_io_binding_prepack_contract_roundtrip_and_legacy_decode(self):
+        b = PackageIOBinding(
+            direction=0, dtype=int(DType.INT8), zp=-4, ndim=4,
+            arena_offset=0, byte_size=12, row_stride_bytes=4, scale=0.25,
+            shape0=1, shape1=3, shape2=2, shape3=2, name="x", layout=IO_LAYOUT_NCHW,
+            prepack_kind=IO_PREPACK_CH_PAD_NHWC, prepack_pad_value=252, prepack_flags=0,
+        )
+        raw = b.pack()
+        self.assertEqual(len(raw), 64)
+        self.assertEqual((raw[60], raw[61], raw[62], raw[63]), (IO_LAYOUT_NCHW, IO_PREPACK_CH_PAD_NHWC, 252, 0))
+        got = PackageIOBinding.unpack(raw)
+        self.assertEqual(got, b)
+        self.assertTrue(io_binding_requires_prepack(got))
+        self.assertEqual(io_binding_logical_channels(got), 3)
+        self.assertEqual(io_binding_logical_rows(got), 4)
+        self.assertEqual(io_binding_storage_bytes(got), 16)
+        logical = bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+        prepped = prepack_io_bytes(got, logical)
+        self.assertEqual(prepped, bytes([
+            1, 2, 3, 252,
+            4, 5, 6, 252,
+            7, 8, 9, 252,
+            10, 11, 12, 252,
+        ]))
+        # Legacy ABI v4 binding record (reserved[1..3] zero) decodes as no-prepack.
+        legacy_raw = bytearray(raw)
+        legacy_raw[61:64] = b"\x00\x00\x00"
+        legacy = PackageIOBinding.unpack(bytes(legacy_raw))
+        self.assertEqual(legacy.layout, IO_LAYOUT_NCHW)
+        self.assertEqual(legacy.prepack_kind, IO_PREPACK_NONE)
+        self.assertFalse(io_binding_requires_prepack(legacy))
+        self.assertEqual(io_binding_storage_bytes(legacy), 12)
+        self.assertEqual(prepack_io_bytes(legacy, logical), logical)
 
     def test_trailer_rule_agrees_between_common_packer_and_emulator(self):
         from types import SimpleNamespace

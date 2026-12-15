@@ -731,7 +731,11 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
         # 3) Stage B Reproducer B: `VivadoXSimRunner` `cmd_ring=True` on `medium_vit_cls_s50` with
         #    `onchip_arena_bytes = 4096` (multi-batch execution persisting `onchip_scratchpad_mem` across `xsim` invocations!).
-        cfg_vit_4k = HardwareConfig(features=HWFeature.VIT, onchip_arena_bytes=4096)
+        #    MF-02 removed the entry CPU PAD, so a full `HWFeature.VIT` (with SPATIAL2D) config compiles this
+        #    model as one pure-HW command batch (`flush_batches=1`). Use `SEQ_TF` (POINTWISE|TRANSFORMER)
+        #    so the patch conv/reshape entries remain hybrid CPU-prepass steps separated by 2 HW segments,
+        #    preserving >=2 xsim batch flushes and on-chip scratchpad persistence coverage.
+        cfg_vit_4k = HardwareConfig(features=HWFeature.SEQ_TF, onchip_arena_bytes=4096)
         vit_model  = build_parametric_vit_onnx(
             in_c=3, img_h=14, img_w=14, patch=2, d_model=32, num_heads=2, mlp_dim=64, num_classes=10, seed=205
         )

@@ -219,10 +219,12 @@ LITENPU_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".
 # Two independent ABI versions (never conflate them):
 #   HW ABI  (`CAPS0[31:24]`, fixed by RTL)  : tile engine / CSR / HWTileDesc layout.
 #   PKG ABI (`PackageHeader.abi_version`)   : binary model package layout (v4: `reserved_u8` = num_io_bindings,
-#                                             `flags[15:8]` = simd_k, unified trailer rule).
+#                                             `flags[15:8]` = simd_k, unified trailer rule; v5: adds
+#                                             input-prepack fields in `PackageIOBinding.reserved[1..3]`).
 LITENPU_HW_ABI_VERSION  = 3           # HW ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
 LITENPU_ABI_VERSION     = LITENPU_HW_ABI_VERSION  # Legacy alias: CSR / hw-caps checks ONLY (== HW ABI).
-LITENPU_PKG_ABI_VERSION = 4           # Model package ABI (`PackageHeader.abi_version`).
+LITENPU_PKG_ABI_VERSION = 5           # Model package ABI (`PackageHeader.abi_version`).
+LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED = 4  # New runtime/tools still accept v4 packages (CPU PAD fallback).
 LITENPU_ALIGN_BYTES     = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
 PHYS_ADDR_BITS          = 48          # Default physical DMA byte address width (`256 TiB`).
 LITENPU_PHYS_ADDR_BITS  = PHYS_ADDR_BITS
@@ -1296,7 +1298,7 @@ def pack_package_flags(required_features: int = 0, simd_k: int = 0, required_onc
 
 @dataclass
 class PackageHeader:
-    """64-byte little-endian header at offset 0 of `litenpu_pkg.bin` (package ABI v4).
+    """64-byte little-endian header at offset 0 of `litenpu_pkg.bin` (package ABI v5; v4 accepted).
 
     `flags` layout: `[7:0]` = required `HWFeature` mask, `[15:8]` = `simd_k` the weights were packed for
     (`0` = unspecified / wildcard, `1..127`), `[31:16]` = `required_onchip_kb`.
@@ -1397,10 +1399,10 @@ class PackageHeader:
         hdr = cls(*fields)
         if hdr.magic != LITENPU_PKG_MAGIC:
             raise ValueError(f"Invalid LiteNPU package magic: 0x{hdr.magic:08x}.")
-        if hdr.abi_version != LITENPU_PKG_ABI_VERSION:
+        if not (LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED <= int(hdr.abi_version) <= LITENPU_PKG_ABI_VERSION):
             raise ValueError(
                 f"Unsupported LiteNPU package ABI version {hdr.abi_version} "
-                f"(expected {LITENPU_PKG_ABI_VERSION})."
+                f"(expected {LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED}..{LITENPU_PKG_ABI_VERSION})."
             )
         return hdr
 
@@ -1636,6 +1638,128 @@ IO_LAYOUT_RAW      = 0  # Row-major / NHWC / sequence / flat (no axis permutatio
 IO_LAYOUT_NCHW     = 1  # Logical [N, C, H, W] mapped to internal [N, H, W, C]
 IO_LAYOUT_NCL      = 2  # Logical [N, C, L] mapped to internal [N, L, C]
 
+# Package ABI v5 input-prepack kinds (`PackageIOBinding.prepack_kind`, reserved[1]).
+IO_PREPACK_NONE             = 0  # No prepack: caller supplies internal-native bytes (legacy v4 behavior).
+IO_PREPACK_CH_PAD_NHWC      = 1  # Source rows `[rows, C]` (native NHWC/NLC logical layout) -> internal
+                                 # `[rows, row_stride_bytes]` rows, trailing channels filled with
+                                 # `prepack_pad_value` (raw input zero-point byte).
+IO_PREPACK_KIND_NAMES = {
+    IO_PREPACK_NONE:        "NONE",
+    IO_PREPACK_CH_PAD_NHWC: "CH_PAD_NHWC",
+}
+
+
+def dtype_element_bytes(dtype: int | DType) -> int:
+    """Return unpacked element byte size for IO dtype codes (`INT4/UINT4` packed -> 1)."""
+    try:
+        dt = DType(int(dtype))
+    except (TypeError, ValueError):
+        return 0
+    if dt in (DType.INT4, DType.UINT4):
+        return 1
+    return max(1, (int(dt.bitwidth) + 7) // 8)
+
+
+def io_binding_requires_prepack(b: "PackageIOBinding") -> bool:
+    return int(getattr(b, "prepack_kind", IO_PREPACK_NONE)) != IO_PREPACK_NONE
+
+
+def io_binding_logical_channels(b: "PackageIOBinding") -> int:
+    """Return logical channel count for a binding using its declared layout/shape."""
+    ndim  = max(1, min(4, int(b.ndim)))
+    shape = [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim]
+    layout = int(b.layout)
+    if layout in (IO_LAYOUT_NCHW, IO_LAYOUT_NCL) and ndim >= 2:
+        return max(0, shape[1])
+    return max(0, shape[-1])
+
+
+def io_binding_logical_rows(b: "PackageIOBinding") -> int:
+    """Return logical row count (`N*H*W` / `N*L` / flattened rows) for a binding."""
+    ndim  = max(1, min(4, int(b.ndim)))
+    shape = [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim]
+    layout = int(b.layout)
+    if layout == IO_LAYOUT_NCHW and ndim >= 4:
+        return max(0, shape[0] * shape[2] * shape[3])
+    if layout == IO_LAYOUT_NCHW and ndim == 3:
+        return max(0, shape[0] * shape[2])
+    if layout == IO_LAYOUT_NCL and ndim >= 3:
+        return max(0, shape[0] * shape[2])
+    prod = 1
+    for v in shape:
+        if v <= 0:
+            return 0
+        prod *= v
+    ch = io_binding_logical_channels(b)
+    if ch <= 0 or (prod % ch) != 0:
+        return 0
+    return max(0, prod // ch)
+
+
+def io_binding_storage_bytes(b: "PackageIOBinding") -> int:
+    """Return bytes occupied by this binding inside the internal arena/staging buffer.
+
+    For legacy/no-prepack bindings this equals `byte_size` (logical bytes). For channel-prepack
+    bindings it is `rows * row_stride_bytes` (padded channel rows).
+    """
+    if not io_binding_requires_prepack(b):
+        return int(b.byte_size)
+    if int(b.prepack_kind) != IO_PREPACK_CH_PAD_NHWC:
+        raise ValueError(f"Unsupported IO prepack kind {int(b.prepack_kind)}.")
+    if int(b.dtype) not in (int(DType.INT8), int(DType.UINT8)):
+        raise ValueError(f"CH_PAD_NHWC prepack requires INT8/UINT8 dtype, got {int(b.dtype)}.")
+    elem = dtype_element_bytes(int(b.dtype))
+    if elem != 1:
+        raise ValueError(f"CH_PAD_NHWC prepack requires 8-bit IO dtype, got {int(b.dtype)}.")
+    rows = io_binding_logical_rows(b)
+    ch   = io_binding_logical_channels(b)
+    rs   = int(b.row_stride_bytes)
+    if rows <= 0 or ch <= 0 or rs < ch * elem or rs > 0xFFFFFFFF:
+        raise ValueError(
+            f"Invalid prepack geometry rows={rows}, logical_ch={ch}, row_stride_bytes={rs}."
+        )
+    logical_bytes = rows * ch * elem
+    if int(b.byte_size) != logical_bytes:
+        raise ValueError(
+            f"Prepack binding byte_size={int(b.byte_size)} != logical {rows}*{ch}*{elem}={logical_bytes}."
+        )
+    storage_bytes = rows * rs
+    if storage_bytes > 0xFFFFFFFF:
+        raise ValueError(f"Prepack storage bytes {storage_bytes} exceeds 32-bit limit.")
+    return storage_bytes
+
+
+def prepack_io_bytes(b: "PackageIOBinding", data: bytes | bytearray | memoryview | np.ndarray) -> bytes:
+    """Apply the package ABI v5 input-prepack contract to logical native-layout bytes.
+
+    Returns internal arena bytes (logical bytes for no-prepack bindings; `[rows, row_stride_bytes]`
+    with trailing channels filled from `prepack_pad_value` for `CH_PAD_NHWC`).
+    """
+    raw = np.ascontiguousarray(data).view(np.uint8).reshape(-1).tobytes() if isinstance(data, np.ndarray) else bytes(data)
+    if not io_binding_requires_prepack(b):
+        return raw
+    if len(raw) != int(b.byte_size):
+        raise ValueError(f"Prepack input length {len(raw)} != logical byte_size {int(b.byte_size)}.")
+    if int(b.prepack_kind) != IO_PREPACK_CH_PAD_NHWC:
+        raise ValueError(f"Unsupported IO prepack kind {int(b.prepack_kind)}.")
+    if int(b.dtype) not in (int(DType.INT8), int(DType.UINT8)):
+        raise ValueError(f"CH_PAD_NHWC prepack requires INT8/UINT8 dtype, got {int(b.dtype)}.")
+    elem = dtype_element_bytes(int(b.dtype))
+    if elem != 1:
+        raise ValueError(f"CH_PAD_NHWC prepack requires 8-bit IO dtype, got {int(b.dtype)}.")
+    rows = io_binding_logical_rows(b)
+    ch   = io_binding_logical_channels(b)
+    rs   = int(b.row_stride_bytes)
+    storage_bytes = io_binding_storage_bytes(b)
+    pad_b = int(b.prepack_pad_value) & 0xFF
+    out = bytearray([pad_b] * storage_bytes)
+    logical_row_bytes = ch * elem
+    for r in range(rows):
+        src_off = r * logical_row_bytes
+        dst_off = r * rs
+        out[dst_off:dst_off + logical_row_bytes] = raw[src_off:src_off + logical_row_bytes]
+    return bytes(out)
+
 
 @dataclass
 class PackageIOBinding:
@@ -1644,9 +1768,11 @@ class PackageIOBinding:
     `PackageHeader.reserved_u8` stores `num_io_bindings` (`0` for legacy 1-in/1-out packages without trailer;
     `1..127` places that many 64-byte records at `trailer_off = align_up(max(64 + num_layers*64,
     weights_offset + weights_bytes, epilogue_offset + epilogue_bytes), 64)` (see `package_trailer_layout`),
-    inside the CRC32 range. Byte offset 60 (`reserved[0]`) encodes `layout` (`IO_LAYOUT_*`).
+    inside the CRC32 range. Byte offset 60..63 (`reserved[0..3]`) encode `layout` (`IO_LAYOUT_*`),
+    `prepack_kind` (`IO_PREPACK_*`), `prepack_pad_value` (raw fill byte), and `prepack_flags`.
+    Package ABI v4 records leave reserved[1..3] zero, which decodes as `IO_PREPACK_NONE`.
     """
-    STRUCT_FMT = "<BBBBIIIfIIII24sB3x"
+    STRUCT_FMT = "<BBBBIIIfIIII24sBBBB"
     SIZE_BYTES = 64
 
     direction:        int   = IO_DIR_INPUT
@@ -1663,6 +1789,9 @@ class PackageIOBinding:
     shape3:           int   = 1
     name:             str   = ""
     layout:           int   = IO_LAYOUT_RAW
+    prepack_kind:     int   = IO_PREPACK_NONE
+    prepack_pad_value: int  = 0
+    prepack_flags:    int   = 0
 
     def pack(self) -> bytes:
         assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
@@ -1685,6 +1814,9 @@ class PackageIOBinding:
             int(self.shape3) & 0xFFFFFFFF,
             name_bytes,
             int(self.layout) & 0xFF,
+            int(self.prepack_kind) & 0xFF,
+            int(self.prepack_pad_value) & 0xFF,
+            int(self.prepack_flags) & 0xFF,
         )
 
     @classmethod
@@ -1697,6 +1829,9 @@ class PackageIOBinding:
         raw_name = fields[12]
         fields[12] = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
         fields[13] = int(fields[13]) & 0xFF
+        fields[14] = int(fields[14]) & 0xFF
+        fields[15] = int(fields[15]) & 0xFF
+        fields[16] = int(fields[16]) & 0xFF
         return cls(*fields)
 
 

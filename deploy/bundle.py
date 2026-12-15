@@ -47,6 +47,14 @@ from litenpu.common import (
     IO_LAYOUT_NCHW,
     IO_LAYOUT_RAW,
     LITENPU_PKG_ABI_VERSION,
+    LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
+    IO_PREPACK_NONE,
+    IO_PREPACK_KIND_NAMES,
+    dtype_element_bytes,
+    io_binding_requires_prepack,
+    io_binding_storage_bytes,
+    io_binding_logical_channels,
+    io_binding_logical_rows,
     DType,
     HWFeature,
     HardwareConfig,
@@ -119,6 +127,8 @@ def _extract_io_meta_list(
         for b in bindings:
             ndim        = max(1, min(4, int(b.ndim)))
             layout_code = int(b.layout)
+            prepack_kind = int(getattr(b, "prepack_kind", IO_PREPACK_NONE))
+            storage_bytes = io_binding_storage_bytes(b) if io_binding_requires_prepack(b) else int(b.byte_size)
             items.append({
                 "name":             b.name,
                 "direction":        int(b.direction),
@@ -133,6 +143,19 @@ def _extract_io_meta_list(
                 "arena_offset":     int(b.arena_offset),
                 "byte_size":        int(b.byte_size),
                 "row_stride_bytes": int(b.row_stride_bytes),
+                "prepack_kind":     prepack_kind,
+                "prepack_kind_name": IO_PREPACK_KIND_NAMES.get(prepack_kind, f"PREPACK_{prepack_kind}"),
+                "prepack_pad_value": int(getattr(b, "prepack_pad_value", 0)) & 0xFF,
+                "prepack_flags":    int(getattr(b, "prepack_flags", 0)) & 0xFF,
+                "storage_bytes":    int(storage_bytes),
+                "logical_channels": int(io_binding_logical_channels(b)),
+                "logical_rows":     int(io_binding_logical_rows(b)),
+                "padded_channels":  int(int(b.row_stride_bytes) // max(1, dtype_element_bytes(int(b.dtype)))),
+                "channel_expansion": (
+                    round(float(int(b.row_stride_bytes) // max(1, dtype_element_bytes(int(b.dtype)))) /
+                          float(io_binding_logical_channels(b)), 6)
+                    if io_binding_logical_channels(b) > 0 else None
+                ),
             })
         in_meta  = [m for m in items if m["direction"] in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
         out_meta = [m for m in items if m["direction"] in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
@@ -163,6 +186,11 @@ def _extract_io_meta_list(
         "arena_offset":     int(hdr.input_offset),
         "byte_size":        int(hdr.input_bytes),
         "row_stride_bytes": int(hdr.input_bytes),
+        "prepack_kind":     int(IO_PREPACK_NONE),
+        "prepack_kind_name": IO_PREPACK_KIND_NAMES.get(int(IO_PREPACK_NONE)),
+        "prepack_pad_value": 0,
+        "prepack_flags":    0,
+        "storage_bytes":    int(hdr.input_bytes),
     }]
     out_meta = [{
         "name":             out_names[0] if out_names else "output",
@@ -223,9 +251,10 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
         meta_in   = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.is_file() else {}
 
     hdr, layers, _w_mv, _e_mv = parse_package(pkg_bytes)
-    if hdr.abi_version != LITENPU_PKG_ABI_VERSION:
+    if not (LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED <= int(hdr.abi_version) <= LITENPU_PKG_ABI_VERSION):
         raise ValueError(
-            f"Model '{name}' package ABI version {hdr.abi_version} != expected {LITENPU_PKG_ABI_VERSION}."
+            f"Model '{name}' package ABI version {hdr.abi_version} is outside supported "
+            f"range {LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED}..{LITENPU_PKG_ABI_VERSION}."
         )
     if (hdr.tile_m, hdr.tile_n, hdr.tile_k) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
         raise ValueError(

@@ -103,6 +103,9 @@ def _build_phases(
             "cycles": staging_phase.get("cycles"),
             "pct_total": staging_phase.get("pct_total"),
             "runtime_input_bytes": comp.get("input_bytes"),
+            "runtime_input_storage_bytes": comp.get("input_storage_bytes"),
+            "input_prepack_required": comp.get("input_prepack_required"),
+            "input_prepack": comp.get("input_prepack"),
             "runtime_output_bytes": comp.get("output_bytes"),
             "adapter_copy_pass_count": boundary.get("estimated_copy_pass_count"),
             "adapter_copy_bytes_total": boundary.get("estimated_copy_bytes_total"),
@@ -429,6 +432,8 @@ def _build_findings_ready(
         "compile.padded_ratio": comp.get("padded_ratio"),
         "compile.boundary_ops_count": len(comp.get("boundary_ops", []) or []),
         "compile.arena_bytes": comp.get("arena_bytes"),
+        "compile.input_prepack_required": comp.get("input_prepack_required"),
+        "compile.input_storage_bytes": comp.get("input_storage_bytes"),
         "compile.weights_bytes": comp.get("weights_bytes"),
         "compile.epilogue_bytes": comp.get("epilogue_bytes"),
         "compile.pkg_bytes": comp.get("pkg_bytes"),
@@ -828,7 +833,8 @@ def _build_findings_ready(
                     criticality="critical",
                     summary=(
                         "Shared driver/common runner path on host mock backend (LITENPU_PROFILE_BAREMETAL=1 "
-                        "static pools, enable_hw_baking=false) did not match GoldenTileEmulator 0-ULP."
+                        "static pools, production default enable_hw_baking=true) did not match "
+                        "GoldenTileEmulator 0-ULP."
                     ),
                     evidence=[
                         f"runner_run gold_check={bm_probe_run.get('gold_check')}",
@@ -841,8 +847,8 @@ def _build_findings_ready(
                         "enable_hw_baking": bm_probe.get("enable_hw_baking"),
                     },
                     recommendation=(
-                        "Reproduce on the raw runner path with enable_hw_baking=false and inspect the "
-                        "static pool/mock tile execution path before relying on baked graphs in bare-metal builds."
+                        "Reproduce on the runner path with production default enable_hw_baking=true and inspect "
+                        "the static pool/mock tile execution path before relying on baked graphs in bare-metal builds."
                     ),
                     tags=["baremetal", "current-baremetal-main", "host-mock", "0ulp", "auto_hint"],
                 )
@@ -865,11 +871,10 @@ def _build_findings_ready(
                 summary=(
                     "Shared driver/common/litenpu_runner.c stores baked HW graph descriptors in "
                     "runner->desc_buf (static g_static_runner_descs, caller static buffer, or heap "
-                    "r->heap_descs on Linux/host) while hybrid/stream emission reuses the same "
-                    "runner->desc_buf. Hybrid layers or repeated runs can overwrite baked graph "
-                    "descriptors when default enable_hw_baking=true on both static bare-metal and "
-                    "heap/Linux paths; the host mock runner probe disables baking to measure the "
-                    "raw runner path deterministically."
+                    "r->heap_descs on Linux/host) while runtime/hybrid streaming must use disjoint "
+                    "scratch (runner->stream_desc_buf). If stream emission reuses runner->desc_buf, "
+                    "hybrid layers or repeated runs overwrite baked graph descriptors when default "
+                    "enable_hw_baking=true on static bare-metal and heap/Linux paths."
                 ),
                 evidence=[
                     f"hybrid_layers={bm_pools.get('hybrid_layers')}",
@@ -890,8 +895,8 @@ def _build_findings_ready(
                     "descriptor_buffer_aliasing_paths": bm_shared_static.get("descriptor_buffer_aliasing_paths"),
                 },
                 recommendation=(
-                    "Reserve separate static descriptor scratch for stream/hybrid emission or disable "
-                    "baking for static profile builds with hybrid layers; add repeated-run 0-ULP coverage."
+                    "Keep baked graph descriptors and stream/hybrid emission scratch in disjoint buffers "
+                    "on both static and heap paths; add repeated-run/batch 0-ULP coverage with baking enabled."
                 ),
                 tags=["baremetal", "current-baremetal-main", "driver-common", "descriptor-buffer", "auto_hint"],
             )

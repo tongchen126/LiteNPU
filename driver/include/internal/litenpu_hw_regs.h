@@ -40,7 +40,10 @@ extern "C" {
 #define LITENPU_ABI_VERSION             LITENPU_HW_ABI_VERSION /* Alias: CSR / hw-caps checks only */
 #endif
 #ifndef LITENPU_PKG_ABI_VERSION
-#define LITENPU_PKG_ABI_VERSION         4u          /* `litenpu_pkg_header_t.abi_version` (package layout v4) */
+#define LITENPU_PKG_ABI_VERSION         5u          /* `litenpu_pkg_header_t.abi_version` (package layout v5) */
+#endif
+#ifndef LITENPU_PKG_ABI_VERSION_MIN
+#define LITENPU_PKG_ABI_VERSION_MIN     4u          /* v4 packages still supported (graph CPU PAD fallback) */
 #endif
 #ifndef LITENPU_ALIGN_BYTES
 #define LITENPU_ALIGN_BYTES             64u         /* 64-byte cache-line & burst DMA alignment */
@@ -615,7 +618,7 @@ typedef struct {
 #endif
     uint32_t shape[4];
     char     name[24];
-    uint8_t  reserved[4]; /* reserved[0] = LITENPU_IO_LAYOUT_* */
+    uint8_t  reserved[4]; /* [0]=LITENPU_IO_LAYOUT_*, [1]=prepack_kind, [2]=prepack_pad_value, [3]=prepack_flags */
 } litenpu_pkg_io_binding_t;
 
 LITENPU_STATIC_ASSERT(sizeof(litenpu_pkg_header_t)     == 64u, pkg_header_must_be_64_bytes);
@@ -623,9 +626,152 @@ LITENPU_STATIC_ASSERT(sizeof(litenpu_layer_desc_t)     == 64u, layer_desc_must_b
 LITENPU_STATIC_ASSERT(sizeof(litenpu_pkg_io_binding_t) == 64u, pkg_io_binding_must_be_64_bytes);
 
 #endif /* !LITENPU_PKG_ABI_STRUCTS_DEFINED */
+/* Package ABI v5 IO-Binding Prepack Helpers (kept in lockstep with `software/include/litenpu_abi.h`) */
+#ifndef LITENPU_IO_RESERVED_LAYOUT
+#define LITENPU_IO_RESERVED_LAYOUT        0u
+#define LITENPU_IO_RESERVED_PREPACK_KIND  1u
+#define LITENPU_IO_RESERVED_PREPACK_PAD   2u
+#define LITENPU_IO_RESERVED_PREPACK_FLAGS 3u
+#define LITENPU_IO_PREPACK_NONE           0u
+#define LITENPU_IO_PREPACK_CH_PAD_NHWC    1u
+#endif
+
+#ifndef LITENPU_PKG_IO_HELPERS_DEFINED
+#define LITENPU_PKG_IO_HELPERS_DEFINED
+
+static inline int litenpu_pkg_abi_supported(uint32_t abi_version)
+{
+    return (abi_version >= LITENPU_PKG_ABI_VERSION_MIN &&
+            abi_version <= LITENPU_PKG_ABI_VERSION) ? 1 : 0;
+}
+
+static inline uint32_t litenpu_io_dtype_bytes(uint8_t dtype)
+{
+    switch (dtype) {
+    case 1u: case 2u: case 5u: case 6u:
+        return 1u;
+    case 3u: case 7u: case 8u:
+        return 2u;
+    case 4u: case 9u:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+static inline uint8_t litenpu_io_binding_prepack_kind(const litenpu_pkg_io_binding_t *b)
+{
+    return (b != 0) ? (uint8_t)b->reserved[LITENPU_IO_RESERVED_PREPACK_KIND] : (uint8_t)0u;
+}
+
+static inline uint8_t litenpu_io_binding_prepack_pad(const litenpu_pkg_io_binding_t *b)
+{
+    return (b != 0) ? (uint8_t)b->reserved[LITENPU_IO_RESERVED_PREPACK_PAD] : (uint8_t)0u;
+}
+
+static inline uint32_t litenpu_io_binding_logical_channels(const litenpu_pkg_io_binding_t *b)
+{
+    uint32_t layout;
+    if (b == 0 || b->ndim == 0u || b->ndim > 4u) {
+        return 0u;
+    }
+    layout = (uint32_t)b->reserved[LITENPU_IO_RESERVED_LAYOUT];
+    if ((layout == (uint32_t)LITENPU_IO_LAYOUT_NCHW ||
+         layout == (uint32_t)LITENPU_IO_LAYOUT_NCL) && b->ndim >= 2u) {
+        return b->shape[1];
+    }
+    return b->shape[(uint32_t)b->ndim - 1u];
+}
+
+static inline int litenpu_io_binding_logical_rows(const litenpu_pkg_io_binding_t *b, uint32_t *rows_out)
+{
+    uint32_t layout;
+    uint64_t rows = 1ULL;
+    uint32_t i;
+    if (b == 0 || rows_out == 0 || b->ndim == 0u || b->ndim > 4u) {
+        return -1;
+    }
+    layout = (uint32_t)b->reserved[LITENPU_IO_RESERVED_LAYOUT];
+    if (layout == (uint32_t)LITENPU_IO_LAYOUT_NCHW && b->ndim >= 4u) {
+        rows = (uint64_t)b->shape[0] * (uint64_t)b->shape[2] * (uint64_t)b->shape[3];
+    } else if (layout == (uint32_t)LITENPU_IO_LAYOUT_NCHW && b->ndim == 3u) {
+        rows = (uint64_t)b->shape[0] * (uint64_t)b->shape[2];
+    } else if (layout == (uint32_t)LITENPU_IO_LAYOUT_NCL && b->ndim >= 3u) {
+        rows = (uint64_t)b->shape[0] * (uint64_t)b->shape[2];
+    } else {
+        uint32_t ch = litenpu_io_binding_logical_channels(b);
+        if (ch == 0u) {
+            return -1;
+        }
+        for (i = 0u; i < (uint32_t)b->ndim; ++i) {
+            rows *= (uint64_t)b->shape[i];
+        }
+        if ((rows % (uint64_t)ch) != 0ULL) {
+            return -1;
+        }
+        rows /= (uint64_t)ch;
+    }
+    if (rows == 0ULL || rows > 0xFFFFFFFFULL) {
+        return -1;
+    }
+    *rows_out = (uint32_t)rows;
+    return 0;
+}
+
+static inline int litenpu_io_binding_storage_bytes(const litenpu_pkg_io_binding_t *b, uint32_t *out_bytes)
+{
+    uint8_t kind;
+    uint32_t rows = 0u;
+    uint32_t ch;
+    uint32_t elem;
+    uint32_t rs;
+    uint64_t storage;
+    uint64_t logical;
+    if (b == 0 || out_bytes == 0) {
+        return -1;
+    }
+    kind = litenpu_io_binding_prepack_kind(b);
+    if (kind == (uint8_t)LITENPU_IO_PREPACK_NONE) {
+        *out_bytes = b->byte_size;
+        return 0;
+    }
+    if (kind != (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC) {
+        return -1;
+    }
+    if (b->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+        b->dtype != (uint8_t)LITENPU_DTYPE_UINT8) {
+        return -1;
+    }
+    elem = litenpu_io_dtype_bytes(b->dtype);
+    if (elem != 1u) {
+        return -1;
+    }
+    if (litenpu_io_binding_logical_rows(b, &rows) != 0) {
+        return -1;
+    }
+    ch = litenpu_io_binding_logical_channels(b);
+    rs = b->row_stride_bytes;
+    if (ch == 0u || rs < (ch * elem) || rows == 0u) {
+        return -1;
+    }
+    logical = (uint64_t)rows * (uint64_t)ch * (uint64_t)elem;
+    if ((uint64_t)b->byte_size != logical) {
+        return -1;
+    }
+    storage = (uint64_t)rows * (uint64_t)rs;
+    if (storage > 0xFFFFFFFFULL) {
+        return -1;
+    }
+    *out_bytes = (uint32_t)storage;
+    return 0;
+}
+
+#endif /* !LITENPU_PKG_IO_HELPERS_DEFINED */
+
+
 
 /*
- * `litenpu_pkg_header_t.flags` layout (package ABI v4): [7:0]=required_features, [15:8]=simd_k
+ * `litenpu_pkg_header_t.flags` layout (package ABI v4/v5): [7:0]=required_features, [15:8]=simd_k
  * (0 = unspecified / wildcard, 1..127), [31:16]=required_onchip_kb.
  */
 #ifndef LITENPU_PKG_FLAGS_FEATURES_MASK

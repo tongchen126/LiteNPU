@@ -209,7 +209,7 @@ When evaluating a model, check both **correctness** (including CPU fallback coun
 ## Contributing & conventions
 
 - **Keep board code out of core layers:** Board wiring and clocks belong in `targets/` and platforms. Compiler, driver, runtime, bundler, and benchmark code should only consume build metadata (`csr.csv` / manifests).
-- **Versioning:** `setup.py` is currently at package version `0.2.0`, `common.py` defines hardware ABI v3, and the package header uses package ABI v4. Keep Python, C, and RTL in sync when touching ABIs.
+- **Versioning:** `setup.py` is currently at package version `0.2.0`, `common.py` defines hardware ABI v3, and the package header uses package ABI v5 (v4 packages remain accepted for legacy CPU-PAD fallback; v5 adds input-prepack metadata in `PackageIOBinding.reserved[1..3]`). Keep Python, C, and RTL in sync when touching ABIs.
 - **Keep the tree clean:** Put all generated `.onnx`, `.bin`, logs, and bitstreams under `build/`.
 - **PRs and issues:** Please include your target, `--features` mask, tile geometry, toolchain version, whether fallback was enabled, and synthesis/timing results for hardware changes.
 

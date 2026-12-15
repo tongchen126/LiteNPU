@@ -262,7 +262,7 @@ inside `add_litenpu()`, exported to `csr.csv`/`hw_manifest.json`, and reconstruc
 
 | Field | Type | Default | Meaning |
 |---|---|---:|---|
-| `abi_version` | `int` | `3` | HW ABI (CSR + `HWTileDesc` layout), exposed in `CAPS0[31:24]`. Distinct from the package ABI (`4`) |
+| `abi_version` | `int` | `3` | HW ABI (CSR + `HWTileDesc` layout), exposed in `CAPS0[31:24]`. Distinct from the package ABI (`5`; v4 also accepted) |
 | `tile_m` | `int` | `16` | Output tile rows |
 | `tile_n` | `int` | `16` | Output tile columns |
 | `tile_k` | `int` | `16` | Reduction sub-tile depth |

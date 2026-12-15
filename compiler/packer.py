@@ -19,6 +19,13 @@ from litenpu.common import (
     IO_LAYOUT_NCL,
     IO_LAYOUT_NCHW,
     IO_LAYOUT_RAW,
+    IO_PREPACK_NONE,
+    IO_PREPACK_KIND_NAMES,
+    dtype_element_bytes,
+    io_binding_requires_prepack,
+    io_binding_storage_bytes,
+    io_binding_logical_channels,
+    io_binding_logical_rows,
     LITENPU_PKG_ABI_VERSION,
     LITENPU_ALIGN_BYTES,
     LITENPU_PKG_MAGIC,
@@ -83,7 +90,8 @@ def serialize_package(
 
     n_in = len(lowered.input_names) if lowered.input_names else 1
     n_out = len(lowered.output_names) if lowered.output_names else 1
-    emit_io_bindings = (include_io_bindings or n_in != 1 or n_out != 1) and len(lowered.io_bindings) > 0
+    has_prepack = any(io_binding_requires_prepack(b) for b in lowered.io_bindings)
+    emit_io_bindings = (include_io_bindings or n_in != 1 or n_out != 1 or has_prepack) and len(lowered.io_bindings) > 0
     if emit_io_bindings:
         if len(lowered.io_bindings) > 127:
             raise ValueError(
@@ -350,6 +358,8 @@ def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len:
         ndim        = max(1, min(4, int(b.ndim)))
         shape       = [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim]
         layout_code = int(b.layout)
+        prepack_kind = int(getattr(b, "prepack_kind", IO_PREPACK_NONE))
+        storage_bytes = io_binding_storage_bytes(b) if io_binding_requires_prepack(b) else int(b.byte_size)
         return {
             "name":             b.name,
             "direction":        int(b.direction),
@@ -364,6 +374,19 @@ def build_metadata_dict(header: PackageHeader, lowered: LoweredProgram, pkg_len:
             "arena_offset":     int(b.arena_offset),
             "byte_size":        int(b.byte_size),
             "row_stride_bytes": int(b.row_stride_bytes),
+            "prepack_kind":     prepack_kind,
+            "prepack_kind_name": IO_PREPACK_KIND_NAMES.get(prepack_kind, f"PREPACK_{prepack_kind}"),
+            "prepack_pad_value": int(getattr(b, "prepack_pad_value", 0)) & 0xFF,
+            "prepack_flags":    int(getattr(b, "prepack_flags", 0)) & 0xFF,
+            "storage_bytes":    int(storage_bytes),
+            "logical_channels": int(io_binding_logical_channels(b)),
+            "logical_rows":     int(io_binding_logical_rows(b)),
+            "padded_channels":  int(int(b.row_stride_bytes) // max(1, dtype_element_bytes(int(b.dtype)))),
+            "channel_expansion": (
+                round(float(int(b.row_stride_bytes) // max(1, dtype_element_bytes(int(b.dtype)))) /
+                      float(io_binding_logical_channels(b)), 6)
+                if io_binding_logical_channels(b) > 0 else None
+            ),
         }
 
     in_meta  = [_io_meta(b) for b in lowered.io_bindings if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]

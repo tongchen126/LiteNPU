@@ -108,6 +108,12 @@ void litenpu_set_layer_prof_buffer(
     litenpu_layer_prof_t *prof_buf,
     uint32_t              prof_capacity);
 
+/*
+ * Single-I/O execution. For package ABI v5 prepack bindings, `input_data` holds logical native-layout
+ * input bytes (`PackageIOBinding.byte_size`) and is prepacked into padded arena rows (trailing channels
+ * filled with the input zero-point byte). Passing `input_data == NULL` executes on pre-populated arena
+ * bytes (internal padded layout when prepack is required). Legacy v4 packages keep graph CPU PAD fallback.
+ */
 int  litenpu_run(
     litenpu_context_t *ctx,
     const void        *input_data,

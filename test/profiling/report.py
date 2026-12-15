@@ -121,6 +121,9 @@ def compact_profile_summary(profile: dict[str, Any]) -> dict[str, Any]:
         "padded_ratio": comp.get("padded_ratio"),
         "pkg_bytes": comp.get("pkg_bytes"),
         "arena_bytes": comp.get("arena_bytes"),
+        "input_bytes": comp.get("input_bytes"),
+        "input_storage_bytes": comp.get("input_storage_bytes"),
+        "input_prepack_required": comp.get("input_prepack_required"),
         "weights_bytes": comp.get("weights_bytes"),
         "boundary_ops_count": len(comp.get("boundary_ops", []) or []),
         "c_sw_available": bool(c_sw.get("available")),
@@ -239,6 +242,11 @@ def render_model_markdown(profile: dict[str, Any]) -> str:
             ("Required features", f"`{comp.get('required_features')}` (0x{int(comp.get('required_feature_mask', 0)):x})"),
             ("Input / output", f"{comp.get('input_dtype')} {comp.get('input_nchw_shape')} -> "
              f"{comp.get('output_dtype')} {comp.get('output_shape')}"),
+            ("Input prepack (ABI v5)", (
+                f"{comp.get('input_prepack')}"
+                if comp.get("input_prepack_required") else "none"
+            )),
+            ("Input logical/storage bytes", f"{comp.get('input_bytes')} / {comp.get('input_storage_bytes')}"),
             ("Compile wall time", f"{_fmt((comp.get('elapsed_s') or 0) * 1000.0, 2)} ms (host Python)"),
             ("CPU fallback reasons", json.dumps(comp.get("cpu_fallback_reasons", {}), sort_keys=True)),
             ("Hybrid reasons", json.dumps(comp.get("hybrid_reasons", {}), sort_keys=True)),
@@ -492,6 +500,15 @@ def render_model_markdown(profile: dict[str, Any]) -> str:
             f"({lt.get('output_elements_total')} elems); FP32 boundary quantize inputs="
             f"{fb.get('quantize_inputs')}, dequantize outputs={fb.get('dequantize_outputs')}"
         )
+        ip = boundary.get("input_prepack", {}) if isinstance(boundary.get("input_prepack"), dict) else {}
+        if ip:
+            lines.append(
+                f"- Input prepack (ABI v5): required={_fmt(ip.get('required'))}, "
+                f"inputs={ip.get('input_count')}, logical/storage bytes="
+                f"{ip.get('logical_bytes_total')}/{ip.get('storage_bytes_total')}, "
+                f"fused layout={ip.get('fused_with_layout_count')}, fused fp32 quant="
+                f"{ip.get('fused_with_fp32_quant_count')}"
+            )
         lines.append(
             f"- Estimated host copy passes: {boundary.get('estimated_copy_pass_count')} "
             f"(claimed bytes total={boundary.get('estimated_copy_bytes_total')})"

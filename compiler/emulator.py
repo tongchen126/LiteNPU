@@ -17,6 +17,8 @@ from litenpu.common import (
     IO_DIR_OUTPUT,
     IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
+    prepack_io_bytes,
+    io_binding_requires_prepack,
     LOWBIT_GROUP_SIZES,
     PAD_MODE_EDGE,
     PAD_MODE_REFLECT,
@@ -704,6 +706,28 @@ class GoldenTileEmulator:
             features = HWFeature.FULL,
         )
 
+    def _primary_input_binding(self) -> PackageIOBinding | None:
+        return next(
+            (b for b in self.io_bindings if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)),
+            None,
+        )
+
+    def _prepack_primary_input(self, input_q: np.ndarray) -> tuple[bytes, int]:
+        """Return `(arena_bytes, arena_offset)` applying package ABI v5 input-prepack metadata."""
+        in_raw = np.ascontiguousarray(input_q).view(np.uint8).reshape(-1)
+        b = self._primary_input_binding()
+        if b is not None and io_binding_requires_prepack(b):
+            if in_raw.nbytes != int(b.byte_size):
+                raise ValueError(
+                    f"Input byte length mismatch: expected logical {int(b.byte_size)}, got {in_raw.nbytes}."
+                )
+            return prepack_io_bytes(b, in_raw), int(b.arena_offset)
+        if in_raw.nbytes != self.header.input_bytes:
+            raise ValueError(
+                f"Input byte length mismatch: expected {self.header.input_bytes}, got {in_raw.nbytes}."
+            )
+        return in_raw.tobytes(), int(self.header.input_offset)
+
     def run(
         self,
         input_q: np.ndarray,
@@ -711,11 +735,7 @@ class GoldenTileEmulator:
         max_k_chunk: int | None = None,
     ) -> np.ndarray | tuple[np.ndarray, bytearray]:
         """Execute all layers in topological order inside a simulated physical DDR arena."""
-        in_raw = np.ascontiguousarray(input_q).view(np.uint8).reshape(-1)
-        if in_raw.nbytes != self.header.input_bytes:
-            raise ValueError(
-                f"Input byte length mismatch: expected {self.header.input_bytes}, got {in_raw.nbytes}."
-            )
+        in_arena, in_off = self._prepack_primary_input(input_q)
 
         eff_onchip_bytes = (
             self.hw_config.onchip_arena_bytes
@@ -723,7 +743,7 @@ class GoldenTileEmulator:
             else max(self.header.required_onchip_bytes, 0)
         )
         dual_arena = _DualArena(self.header.arena_bytes, eff_onchip_bytes)
-        _write_blob(dual_arena, self.header.input_offset, in_raw.tobytes())
+        _write_blob(dual_arena, in_off, in_arena)
 
         prev_k_chunk = self.max_k_chunk
         if max_k_chunk is not None:
@@ -811,7 +831,11 @@ class GoldenTileEmulator:
                 raise ValueError(
                     f"Input '{b.name}' byte length mismatch: expected {b.byte_size}, got {in_raw.nbytes}."
                 )
-            _write_blob(dual_arena, b.arena_offset, in_raw.tobytes())
+            if io_binding_requires_prepack(b):
+                in_arena = prepack_io_bytes(b, in_raw)
+            else:
+                in_arena = in_raw.tobytes()
+            _write_blob(dual_arena, b.arena_offset, in_arena)
 
         prev_k_chunk = self.max_k_chunk
         if max_k_chunk is not None:
@@ -2406,9 +2430,9 @@ def export_golden_tile_vectors(
     if not (0 <= layer_idx < len(emu.layers)):
         raise ValueError(f"layer_idx {layer_idx} out of range [0, {len(emu.layers) - 1}].")
 
-    in_flat = np.ascontiguousarray(input_i8).view(np.uint8).reshape(-1)
+    in_arena, in_off = emu._prepack_primary_input(input_i8)
     arena = _DualArena(emu.header.arena_bytes, max(emu.header.required_onchip_bytes, 0))
-    _write_blob(arena, emu.header.input_offset, in_flat.tobytes())
+    _write_blob(arena, in_off, in_arena)
 
     for idx in range(layer_idx):
         emu._execute_layer(arena, emu.layers[idx])

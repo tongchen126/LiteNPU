@@ -376,6 +376,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     # --- Shared driver/common static pool contract ---------------------------------------------
     internal_h = _read_text(root / "driver/common/litenpu_internal.h")
     runner_c = _read_text(root / "driver/common/litenpu_runner.c")
+    runner_code_compact = re.sub(r"\s+", "", _strip_c_comments_and_strings(runner_c))
     session_c = _read_text(root / "driver/common/litenpu_session.c")
     bo_c = _read_text(root / "driver/common/litenpu_bo.c")
     cmd_c = _read_text(root / "driver/common/litenpu_cmd_builder.c")
@@ -437,54 +438,58 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
             )
         ),
         "descriptor_buf_baked_paths": {
-            "static_baremetal": "r->desc_buf = g_static_runner_descs" in runner_c,
-            "heap_linux_host": "r->desc_buf  = (litenpu_hw_tile_desc_t *)r->heap_descs" in runner_c,
-            "caller_static_desc": "r->desc_buf = eff_cfg.static_desc_buf" in runner_c,
+            "static_baremetal": "r->desc_buf=g_static_runner_descs" in runner_code_compact,
+            "heap_linux_host": "r->desc_buf=(litenpu_hw_tile_desc_t*)r->heap_descs" in runner_code_compact,
+            "caller_static_desc": "r->desc_buf=eff_cfg.static_desc_buf" in runner_code_compact,
         },
         "descriptor_buf_stream_uses_runner_desc_buf": (
-            "runner->desc_buf, runner->desc_cap" in runner_c
+            "runner->desc_buf,runner->desc_cap" in runner_code_compact
+        ),
+        "descriptor_buf_stream_uses_runner_stream_buf": (
+            "runner->stream_desc_buf,runner->stream_desc_cap" in runner_code_compact
         ),
         "descriptor_buf_baked_uses_runner_desc_buf_offset": (
-            "&r->desc_buf[desc_used]" in runner_c
+            "&r->desc_buf[desc_used]" in runner_code_compact
         ),
         "static_profile_descriptor_buffer_aliasing_risk": (
-            "r->desc_buf = g_static_runner_descs" in runner_c and
-            "&r->desc_buf[desc_used]" in runner_c and
-            "runner->desc_buf, runner->desc_cap" in runner_c
+            "r->desc_buf=g_static_runner_descs" in runner_code_compact and
+            "&r->desc_buf[desc_used]" in runner_code_compact and
+            "runner->desc_buf,runner->desc_cap" in runner_code_compact
         ),
         "heap_path_descriptor_buffer_aliasing_risk": (
-            "r->desc_buf  = (litenpu_hw_tile_desc_t *)r->heap_descs" in runner_c and
-            "&r->desc_buf[desc_used]" in runner_c and
-            "runner->desc_buf, runner->desc_cap" in runner_c
+            "r->desc_buf=(litenpu_hw_tile_desc_t*)r->heap_descs" in runner_code_compact and
+            "&r->desc_buf[desc_used]" in runner_code_compact and
+            "runner->desc_buf,runner->desc_cap" in runner_code_compact
         ),
         "descriptor_buffer_aliasing_paths": {
             "static_baremetal": (
-                "r->desc_buf = g_static_runner_descs" in runner_c and
-                "&r->desc_buf[desc_used]" in runner_c and
-                "runner->desc_buf, runner->desc_cap" in runner_c
+                "r->desc_buf=g_static_runner_descs" in runner_code_compact and
+                "&r->desc_buf[desc_used]" in runner_code_compact and
+                "runner->desc_buf,runner->desc_cap" in runner_code_compact
             ),
             "heap_linux_host": (
-                "r->desc_buf  = (litenpu_hw_tile_desc_t *)r->heap_descs" in runner_c and
-                "&r->desc_buf[desc_used]" in runner_c and
-                "runner->desc_buf, runner->desc_cap" in runner_c
+                "r->desc_buf=(litenpu_hw_tile_desc_t*)r->heap_descs" in runner_code_compact and
+                "&r->desc_buf[desc_used]" in runner_code_compact and
+                "runner->desc_buf,runner->desc_cap" in runner_code_compact
             ),
             "caller_static_desc": (
-                "r->desc_buf = eff_cfg.static_desc_buf" in runner_c and
-                "&r->desc_buf[desc_used]" in runner_c and
-                "runner->desc_buf, runner->desc_cap" in runner_c
+                "r->desc_buf=eff_cfg.static_desc_buf" in runner_code_compact and
+                "&r->desc_buf[desc_used]" in runner_code_compact and
+                "runner->desc_buf,runner->desc_cap" in runner_code_compact
             ),
         },
         "descriptor_buffer_aliasing_risk": (
-            "&r->desc_buf[desc_used]" in runner_c and
-            "runner->desc_buf, runner->desc_cap" in runner_c
+            "&r->desc_buf[desc_used]" in runner_code_compact and
+            "runner->desc_buf,runner->desc_cap" in runner_code_compact
         ),
         "descriptor_buffer_aliasing_note": (
-            "Shared driver/common/litenpu_runner.c stores baked HW graph descriptors in "
+            "Shared driver/common/litenpu_runner.c keeps baked HW graph descriptors in "
             "`runner->desc_buf` (static `g_static_runner_descs`, caller static desc buffer, "
-            "or heap `r->heap_descs` on Linux/host) while hybrid/stream emissions reuse the "
-            "same `runner->desc_buf`; hybrid layers or repeated runs can overwrite baked graph "
-            "descriptors whenever default `enable_hw_baking=true` (the host mock runner probe "
-            "disables baking for deterministic raw-runner measurement)."
+            "or heap `r->heap_descs` on Linux/host) and runtime/hybrid streaming scratch in "
+            "a disjoint `runner->stream_desc_buf` (per-runner `static_stream_descs` on "
+            "static builds and heap `heap_stream_descs` on host/Linux). Risk is active only "
+            "if streaming emission reuses `runner->desc_buf, runner->desc_cap`; the host mock "
+            "runner probe now exercises production default `enable_hw_baking=true`."
         ),
         "static_pool_limits_note": (
             "Current bare-metal main builds shared `driver/common` with "
@@ -826,6 +831,8 @@ def analyze_baremetal(
         ),
         "package_bytes": pkg_bytes,
         "input_bytes": int(hdr.input_bytes),
+        "input_storage_bytes": int(comp.get("input_storage_bytes") or hdr.input_bytes),
+        "input_prepack_required": bool(comp.get("input_prepack_required", False)),
         "output_bytes": int(hdr.output_bytes),
     }
 
@@ -910,11 +917,10 @@ def analyze_baremetal(
             _b(
                 "baremetal_main_static_descriptor_buffer_aliasing",
                 "baremetal_only", "driver/common/litenpu_runner.c",
-                "Baked HW graph descriptors and hybrid/stream descriptor emission share runner->desc_buf "
-                "on static bare-metal (`g_static_runner_descs`), caller-static-desc, and heap/Linux/host "
-                "(`r->heap_descs`) paths; models with hybrid pre/post passes can overwrite baked graph "
-                "descriptors when default enable_hw_baking=true. Host mock runner probe disables baking "
-                "for deterministic raw-runner measurement and records this risk statically.",
+                "Baked HW graph descriptors (`runner->desc_buf`) and runtime/hybrid streaming scratch "
+                "(`runner->stream_desc_buf`) use disjoint storage on static bare-metal, caller-static-desc, "
+                "and heap/Linux/host paths; active only if source static audit detects stream emission reusing "
+                "`runner->desc_buf`. Host mock runner probe exercises production default enable_hw_baking=true.",
                 active=bool(alias_risk and hybrid_layers > 0),
             ),
             _b(
@@ -929,9 +935,21 @@ def analyze_baremetal(
             _b(
                 "shared_compiler_cpu_hybrid_boundary_layers",
                 "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c",
-                "Compiler-inserted CPU/hybrid boundaries (entry channel PAD, GAP/GEMM IM2COL_NEEDED, non-pure-HW "
-                "plan) affect Linux session/runner and current bare-metal runner paths.",
+                "Compiler-inserted CPU/hybrid boundaries (legacy/fallback channel PAD, GAP/GEMM IM2COL_NEEDED, "
+                "non-pure-HW plan) affect Linux session/runner and current bare-metal runner paths. Package ABI v5 "
+                "removes the entry channel PAD CPU layer via runtime/session input prepack.",
                 active=(not pure or cpu_layers > 0 or hybrid_layers > 0),
+            ),
+            _b(
+                "shared_input_prepack_runtime_boundary",
+                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c, driver/common/litenpu_session.c, software/src/litenpu_runtime.c",
+                (
+                    "Package ABI v5 input prepack contract: runtime/session/emulator prepack logical input rows "
+                    "into padded internal rows (trailing channels filled with input zero-point) with fused "
+                    "layout/FP32-quantize where applicable; no CPU fallback graph layer. Runner direct-in zero-copy "
+                    "from a caller BO requires prepacked storage layout (`storage_bytes`)."
+                ),
+                active=bool(comp.get("input_prepack_required", False)),
             ),
             _b(
                 "shared_tile_padding_and_weight_quant",
@@ -969,6 +987,10 @@ def analyze_baremetal(
             "static_pools_profile_baremetal": True,
             "raw_quantized_io_expected": True,
             "layout_transpose_required": False,
+            "input_prepack_required": bool(comp.get("input_prepack_required", False)),
+            "input_prepack": comp.get("input_prepack"),
+            "input_storage_bytes": int(comp.get("input_storage_bytes") or hdr.input_bytes),
+            "runner_prepack_required_for_logical_frames": bool(comp.get("input_prepack_required", False)),
             "batch_fastpath_eligible_pure_hw_single_seg": pure,
             "num_steps": int(comp.get("num_steps") or 0),
             "hybrid_layers": hybrid_layers,
@@ -1011,6 +1033,11 @@ def analyze_baremetal(
             "num_layers": num_layers,
             "num_inputs": num_in,
             "num_outputs": num_out,
+            "input_bytes": int(hdr.input_bytes),
+            "input_storage_bytes": int(comp.get("input_storage_bytes") or hdr.input_bytes),
+            "input_prepack_required": bool(comp.get("input_prepack_required", False)),
+            "input_prepack": comp.get("input_prepack"),
+            "output_bytes": int(hdr.output_bytes),
             "required_feature_mask": req_feats,
             "required_features": HWFeature.format_expr(HWFeature(req_feats)) if req_feats <= 0xF else str(req_feats),
             "tile_m": int(hw_config.tile_m),

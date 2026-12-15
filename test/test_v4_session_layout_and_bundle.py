@@ -157,16 +157,33 @@ class TestV4SessionLayoutAndBundle(unittest.TestCase):
         self.assertEqual(_coerce_input_bytes(xr_fp, meta_r4), exp_r4)
         self.assertEqual(_coerce_input_blobs(xr_fp, meta_r4), [exp_r4])
 
-        # 4. Legacy package without trailer falls back to "RAW"/0 in _extract_io_meta_list and rank heuristic in coerce.
-        c4_leg = compile_onnx_to_package(m4, hw_config=cfg, include_io_bindings=False)
+        # 4. Prepack packages require the ABI v5 trailer even when include_io_bindings=False.
+        self.assertTrue(bool(in4_m[0]["prepack_kind"]))
+        self.assertEqual(in4_m[0]["prepack_kind_name"], "CH_PAD_NHWC")
+        self.assertEqual(in4_m[0]["logical_channels"], 4)
+        self.assertEqual(in4_m[0]["padded_channels"], 16)
+        self.assertEqual(in4_m[0]["byte_size"], 4 * 4 * 4)
+        self.assertEqual(in4_m[0]["storage_bytes"], 4 * 4 * 16)
+        self.assertEqual(in4_m[0]["prepack_pad_value"], 0xFC)  # input zp = -4
+        c4_force = compile_onnx_to_package(m4, hw_config=cfg, include_io_bindings=False)
+        self.assertGreater(c4_force.header.num_io_bindings, 0)
+
+        # 5. Legacy package without trailer (aligned 16-ch entry, no prepack) falls back to "RAW"/0 in
+        #    `_extract_io_meta_list` and the rank heuristic in coerce.
+        b16 = OnnxQDQGraphBuilder("m16_nchw", act_dtype=DType.INT8)
+        x16 = b16.qdq("X", "in", 0.03, -4)
+        y16 = b16.conv2d(rng, x16, "c16", 16, 8, kh=3, kw=3, pad=1, act="relu")
+        m16 = b16.finalize("X", (1, 16, 4, 4), y16, (1, 8, 4, 4))
+        c16_leg = compile_onnx_to_package(m16, hw_config=cfg, include_io_bindings=False)
+        self.assertEqual(c16_leg.header.num_io_bindings, 0)
         leg_in, leg_out, leg_n = _extract_io_meta_list(
-            c4_leg.pkg_bytes,
-            c4_leg.header,
+            c16_leg.pkg_bytes,
+            c16_leg.header,
             {
-                "input_nchw_shape": [1, 4, 4, 4],
+                "input_nchw_shape": [1, 16, 4, 4],
                 "output_shape":     [1, 8, 4, 4],
-                "input_scale":      c4_leg.lowered.input_scale,
-                "output_scale":     c4_leg.lowered.output_scale,
+                "input_scale":      c16_leg.lowered.input_scale,
+                "output_scale":     c16_leg.lowered.output_scale,
             },
         )
         self.assertEqual(leg_n, 0)
@@ -174,46 +191,51 @@ class TestV4SessionLayoutAndBundle(unittest.TestCase):
         self.assertEqual(leg_in[0]["layout_code"], IO_LAYOUT_RAW)
         self.assertEqual(leg_out[0]["layout"], "RAW")
         self.assertEqual(leg_out[0]["layout_code"], IO_LAYOUT_RAW)
+        x16_fp = rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32)
+        exp16 = quantize_input_nchw_to_nhwc(
+            x16_fp, c16_leg.lowered.input_scale, c16_leg.lowered.input_zp, DType.INT8,
+            nchw=True, ncl_3d=False,
+        ).reshape(-1).tobytes()
         legacy_no_layout_meta = {
-            "byte_size": c4_leg.header.input_bytes,
+            "byte_size": c16_leg.header.input_bytes,
             "dtype":     "INT8",
-            "zp":        c4_leg.header.input_zp,
-            "scale":     c4_leg.lowered.input_scale,
-            "shape":     [1, 4, 4, 4],
+            "zp":        c16_leg.header.input_zp,
+            "scale":     c16_leg.lowered.input_scale,
+            "shape":     [1, 16, 4, 4],
         }
-        self.assertEqual(_coerce_single_input_bytes(x4_fp, legacy_no_layout_meta), exp4)
+        self.assertEqual(_coerce_single_input_bytes(x16_fp, legacy_no_layout_meta), exp16)
 
-        # 5. A synthesized legacy binding (no trailer, no per-binding sidecar metadata) must be treated as an
+        # 6. A synthesized legacy binding (no trailer, no per-binding sidecar metadata) must be treated as an
         #    UNDECLARED layout: a handwritten legacy sidecar with `input_nchw_shape` keeps the NCHW -> NHWC transpose
         #    instead of silently taking the RAW branch (`quantize_input_sequence`, no transpose).
         self.assertTrue(leg_in[0]["layout_synthesized"])
         self.assertTrue(leg_out[0]["layout_synthesized"])
         self.assertFalse(in4_m[0].get("layout_synthesized", False))
         self.assertEqual(
-            _coerce_input_blobs(x4_fp, {
+            _coerce_input_blobs(x16_fp, {
                 "inputs":           leg_in,
                 "outputs":          leg_out,
-                "input_nchw_shape": [1, 4, 4, 4],
-                "input_scale":      c4_leg.lowered.input_scale,
-                "input_zp":         c4_leg.header.input_zp,
+                "input_nchw_shape": [1, 16, 4, 4],
+                "input_scale":      c16_leg.lowered.input_scale,
+                "input_zp":         c16_leg.header.input_zp,
                 "input_dtype":      "INT8",
-                "input_bytes":      c4_leg.header.input_bytes,
+                "input_bytes":      c16_leg.header.input_bytes,
             }),
-            [exp4],
+            [exp16],
         )
         # ... whereas a *declared* RAW binding (trailer / explicit sidecar) still takes the RAW branch.
         declared_raw = [{**leg_in[0], "layout_synthesized": False}]
         self.assertNotEqual(
-            _coerce_input_blobs(x4_fp, {
+            _coerce_input_blobs(x16_fp, {
                 "inputs":           declared_raw,
                 "outputs":          leg_out,
-                "input_nchw_shape": [1, 4, 4, 4],
-                "input_scale":      c4_leg.lowered.input_scale,
-                "input_zp":         c4_leg.header.input_zp,
+                "input_nchw_shape": [1, 16, 4, 4],
+                "input_scale":      c16_leg.lowered.input_scale,
+                "input_zp":         c16_leg.header.input_zp,
                 "input_dtype":      "INT8",
-                "input_bytes":      c4_leg.header.input_bytes,
+                "input_bytes":      c16_leg.header.input_bytes,
             }),
-            [exp4],
+            [exp16],
         )
 
     def test_02_session_invalid_layout_and_baremetal_zero_flag_asan_ubsan(self) -> None:

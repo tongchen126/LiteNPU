@@ -25,6 +25,7 @@ extern "C" {
  *   LITENPU_PKG_ABI_VERSION = `litenpu_pkg_header_t.abi_version` (model package binary layout).
  *                             v4: `reserved_u8` = num_io_bindings, `flags[15:8]` = simd_k,
  *                             unified trailer rule (see `litenpu_pkg_header_t`).
+ *                             v5: adds input-prepack metadata in `litenpu_pkg_io_binding_t.reserved[1..3]`.
  */
 #ifndef LITENPU_HW_ABI_VERSION
 #define LITENPU_HW_ABI_VERSION      3u
@@ -32,7 +33,8 @@ extern "C" {
 #ifndef LITENPU_ABI_VERSION
 #define LITENPU_ABI_VERSION         LITENPU_HW_ABI_VERSION
 #endif
-#define LITENPU_PKG_ABI_VERSION     4u
+#define LITENPU_PKG_ABI_VERSION     5u
+#define LITENPU_PKG_ABI_VERSION_MIN 4u /* v4 packages still supported (graph CPU PAD fallback) */
 #define LITENPU_ALIGN_BYTES         64u
 #ifndef LITENPU_PHYS_ADDR_BITS
 #define LITENPU_PHYS_ADDR_BITS      48u
@@ -436,19 +438,178 @@ typedef struct __attribute__((packed)) {
 #define LITENPU_IO_LAYOUT_LOGICAL  (4u)
 #endif
 
+/* ABI v5 `PackageIOBinding.reserved[0..3]` byte assignments */
+#ifndef LITENPU_IO_RESERVED_LAYOUT
+#define LITENPU_IO_RESERVED_LAYOUT        0u
+#define LITENPU_IO_RESERVED_PREPACK_KIND  1u
+#define LITENPU_IO_RESERVED_PREPACK_PAD   2u
+#define LITENPU_IO_RESERVED_PREPACK_FLAGS 3u
+#endif
+
+/* ABI v5 input-prepack kinds (`reserved[1]`; v4 records decode as 0 = NONE) */
+#ifndef LITENPU_IO_PREPACK_NONE
+#define LITENPU_IO_PREPACK_NONE        0u
+#define LITENPU_IO_PREPACK_CH_PAD_NHWC 1u /* logical rows [rows, C] -> padded rows [rows, row_stride_bytes], pad byte */
+#endif
+
 typedef struct __attribute__((packed)) {
     uint8_t  direction;
     uint8_t  dtype;
     int8_t   zp;
     uint8_t  ndim;
     uint32_t arena_offset;
-    uint32_t byte_size;
-    uint32_t row_stride_bytes;
+    uint32_t byte_size;         /* logical external tensor bytes (v5; padded input storage is derived) */
+    uint32_t row_stride_bytes;  /* internal row stride bytes (padded channel stride when prepack_kind != NONE) */
     float    scale;
     uint32_t shape[4];
     char     name[24];
-    uint8_t  reserved[4]; /* reserved[0] = LITENPU_IO_LAYOUT_* */
+    uint8_t  reserved[4]; /* [0]=layout, [1]=prepack_kind, [2]=prepack_pad_value, [3]=prepack_flags */
 } litenpu_pkg_io_binding_t;
+
+#ifndef LITENPU_PKG_IO_HELPERS_DEFINED
+#define LITENPU_PKG_IO_HELPERS_DEFINED
+
+/* Package ABI / IO-Binding Prepack Helpers ----------------------------------------------------- */
+
+static inline int litenpu_pkg_abi_supported(uint32_t abi_version)
+{
+    return (abi_version >= LITENPU_PKG_ABI_VERSION_MIN &&
+            abi_version <= LITENPU_PKG_ABI_VERSION) ? 1 : 0;
+}
+
+static inline uint32_t litenpu_io_dtype_bytes(uint8_t dtype)
+{
+    switch (dtype) {
+    case 1u: /* INT8 */
+    case 2u: /* UINT8 */
+    case 5u: /* INT4 (packed, 1 byte per 2 elems; not prepack target) */
+    case 6u: /* UINT4 */
+        return 1u;
+    case 3u: /* INT16 */
+    case 7u: /* FP16 */
+    case 8u: /* BF16 */
+        return 2u;
+    case 4u: /* INT32 */
+    case 9u: /* FP32 */
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+static inline uint8_t litenpu_io_binding_prepack_kind(const litenpu_pkg_io_binding_t *b)
+{
+    return (b != 0) ? (uint8_t)b->reserved[LITENPU_IO_RESERVED_PREPACK_KIND] : (uint8_t)0u;
+}
+
+static inline uint8_t litenpu_io_binding_prepack_pad(const litenpu_pkg_io_binding_t *b)
+{
+    return (b != 0) ? (uint8_t)b->reserved[LITENPU_IO_RESERVED_PREPACK_PAD] : (uint8_t)0u;
+}
+
+static inline uint32_t litenpu_io_binding_logical_channels(const litenpu_pkg_io_binding_t *b)
+{
+    uint32_t layout;
+    if (b == 0 || b->ndim == 0u || b->ndim > 4u) {
+        return 0u;
+    }
+    layout = (uint32_t)b->reserved[LITENPU_IO_RESERVED_LAYOUT];
+    if ((layout == (uint32_t)LITENPU_IO_LAYOUT_NCHW ||
+         layout == (uint32_t)LITENPU_IO_LAYOUT_NCL) && b->ndim >= 2u) {
+        return b->shape[1];
+    }
+    return b->shape[(uint32_t)b->ndim - 1u];
+}
+
+/* Returns 0 on success and writes logical row count to `rows_out`. */
+static inline int litenpu_io_binding_logical_rows(const litenpu_pkg_io_binding_t *b, uint32_t *rows_out)
+{
+    uint32_t layout;
+    uint64_t rows = 1ULL;
+    uint32_t i;
+    if (b == 0 || rows_out == 0 || b->ndim == 0u || b->ndim > 4u) {
+        return -1;
+    }
+    layout = (uint32_t)b->reserved[LITENPU_IO_RESERVED_LAYOUT];
+    if (layout == (uint32_t)LITENPU_IO_LAYOUT_NCHW && b->ndim >= 4u) {
+        rows = (uint64_t)b->shape[0] * (uint64_t)b->shape[2] * (uint64_t)b->shape[3];
+    } else if (layout == (uint32_t)LITENPU_IO_LAYOUT_NCHW && b->ndim == 3u) {
+        rows = (uint64_t)b->shape[0] * (uint64_t)b->shape[2];
+    } else if (layout == (uint32_t)LITENPU_IO_LAYOUT_NCL && b->ndim >= 3u) {
+        rows = (uint64_t)b->shape[0] * (uint64_t)b->shape[2];
+    } else {
+        uint32_t ch = litenpu_io_binding_logical_channels(b);
+        if (ch == 0u) {
+            return -1;
+        }
+        for (i = 0u; i < (uint32_t)b->ndim; ++i) {
+            rows *= (uint64_t)b->shape[i];
+        }
+        if ((rows % (uint64_t)ch) != 0ULL) {
+            return -1;
+        }
+        rows /= (uint64_t)ch;
+    }
+    if (rows == 0ULL || rows > 0xFFFFFFFFULL) {
+        return -1;
+    }
+    *rows_out = (uint32_t)rows;
+    return 0;
+}
+
+/*
+ * Return bytes occupied by a binding in the internal arena/staging buffer (0 = ok).
+ * No-prepack: equals logical `byte_size`; CH_PAD_NHWC: `rows * row_stride_bytes`.
+ */
+static inline int litenpu_io_binding_storage_bytes(const litenpu_pkg_io_binding_t *b, uint32_t *out_bytes)
+{
+    uint8_t kind;
+    uint32_t rows = 0u;
+    uint32_t ch;
+    uint32_t elem;
+    uint32_t rs;
+    uint64_t storage;
+    uint64_t logical;
+    if (b == 0 || out_bytes == 0) {
+        return -1;
+    }
+    kind = litenpu_io_binding_prepack_kind(b);
+    if (kind == (uint8_t)LITENPU_IO_PREPACK_NONE) {
+        *out_bytes = b->byte_size;
+        return 0;
+    }
+    if (kind != (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC) {
+        return -1;
+    }
+    if (b->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+        b->dtype != (uint8_t)LITENPU_DTYPE_UINT8) {
+        return -1;
+    }
+    elem = litenpu_io_dtype_bytes(b->dtype);
+    if (elem != 1u) {
+        return -1;
+    }
+    if (litenpu_io_binding_logical_rows(b, &rows) != 0) {
+        return -1;
+    }
+    ch = litenpu_io_binding_logical_channels(b);
+    rs = b->row_stride_bytes;
+    if (ch == 0u || rs < (ch * elem) || rows == 0u) {
+        return -1;
+    }
+    logical = (uint64_t)rows * (uint64_t)ch * (uint64_t)elem;
+    if ((uint64_t)b->byte_size != logical) {
+        return -1;
+    }
+    storage = (uint64_t)rows * (uint64_t)rs;
+    if (storage > 0xFFFFFFFFULL) {
+        return -1;
+    }
+    *out_bytes = (uint32_t)storage;
+    return 0;
+}
+
+#endif /* !LITENPU_PKG_IO_HELPERS_DEFINED */
 
 /* 64-byte DDR job scheduler table header (matches litenpu.common.JobTableHeader; slots at offset 64) */
 typedef struct __attribute__((packed)) {

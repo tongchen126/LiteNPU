@@ -46,6 +46,12 @@ from litenpu.common import (
     OpType,
     PackageHeader,
     TRANSPOSE_SUBOP_MAT2D,
+    IO_PREPACK_NONE,
+    IO_PREPACK_KIND_NAMES,
+    dtype_element_bytes,
+    io_binding_logical_channels,
+    io_binding_requires_prepack,
+    io_binding_storage_bytes,
 )
 from litenpu.compiler import CompiledPackage
 from litenpu.adapters.onnxruntime.ep_partitioner import (
@@ -429,12 +435,50 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
         quant_dtype = dtype_code in (int(DType.INT8), int(DType.UINT8))
         needs_quant = bool(direction == "input" and is_float_boundary and quant_dtype)
         needs_dequant = bool(direction == "output" and is_float_boundary and quant_dtype)
-        staging_required = bool(layout_xform is not None or needs_quant or needs_dequant)
+        prepack_kind = int(getattr(binding, "prepack_kind", IO_PREPACK_NONE))
+        prepack_req = io_binding_requires_prepack(binding)
+        storage_bytes = io_binding_storage_bytes(binding) if prepack_req else int(binding.byte_size)
+        elem_b = dtype_element_bytes(dtype_code)
+        logical_ch = int(io_binding_logical_channels(binding))
+        padded_ch = int(getattr(binding, "row_stride_bytes", 0) // elem_b) if elem_b > 0 else 0
+        staging_required = bool(layout_xform is not None or needs_quant or needs_dequant or prepack_req)
         fp32_bytes = int(elem_count * 4)
         q_bytes = int(binding.byte_size)
 
         if direction == "input":
-            if layout_xform and needs_quant:
+            if prepack_req:
+                if needs_quant:
+                    copy_passes.append({
+                        "stage": "input_prepack_fused_quant" + ("_layout" if layout_xform else ""),
+                        "direction": "input",
+                        "io_name": binding.name,
+                        "bytes": storage_bytes,
+                        "bytes_read": fp32_bytes,
+                        "note": (
+                            "fused input FP32 quantize" +
+                            (" + layout transpose" if layout_xform else "") +
+                            " + channel pad/zero-fill into padded staging rows"
+                        ),
+                    })
+                elif layout_xform:
+                    copy_passes.append({
+                        "stage": "input_prepack_fused_layout",
+                        "direction": "input",
+                        "io_name": binding.name,
+                        "bytes": storage_bytes,
+                        "bytes_read": q_bytes,
+                        "note": "fused layout transpose + channel pad/zero-fill into padded staging rows",
+                    })
+                else:
+                    copy_passes.append({
+                        "stage": "input_channel_prepack",
+                        "direction": "input",
+                        "io_name": binding.name,
+                        "bytes": storage_bytes,
+                        "bytes_read": q_bytes,
+                        "note": "row copy + trailing-channel zero-point fill into padded staging rows",
+                    })
+            elif layout_xform and needs_quant:
                 copy_passes.append({
                     "stage": "framework_layout_transpose_fp32",
                     "direction": "input",
@@ -442,7 +486,7 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                     "bytes": fp32_bytes,
                     "note": "sess_pack_layout_to_nhwc into FP32 temp (staging_host + q_aligned)",
                 })
-            if needs_quant:
+            if not prepack_req and needs_quant:
                 copy_passes.append({
                     "stage": "fp32_quantize_to_session_staging",
                     "direction": "input",
@@ -451,7 +495,7 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                     "bytes_read": fp32_bytes,
                     "note": "litenpu_cpu_quantize_f32 with fixed-point rounding",
                 })
-            elif layout_xform:
+            elif not prepack_req and layout_xform:
                 copy_passes.append({
                     "stage": "framework_layout_transpose_quantized",
                     "direction": "input",
@@ -460,13 +504,16 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                     "note": "sess_pack_layout_to_nhwc into quantized staging",
                 })
             if staging_required or True:
-                # Adapters pass LOGICAL host views without a BO -> runner copies host data to arena.
+                # Adapters pass LOGICAL host views without a BO -> runner copies host/staged data to arena.
                 copy_passes.append({
                     "stage": "session_staging_to_runner_arena",
                     "direction": "input",
                     "io_name": binding.name,
-                    "bytes": q_bytes,
-                    "note": "runner_prepare_bindings_and_inputs memcpy; adapter path does not pass a BO",
+                    "bytes": int(storage_bytes),
+                    "note": (
+                        "runner_prepare_bindings_and_inputs memcpy/copy of prepacked storage bytes; "
+                        "adapter path does not pass a BO"
+                    ),
                 })
         else:
             # Adapter output views are host LOGICAL pointers without BO -> runner copies arena to staging.
@@ -507,6 +554,16 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
             "shape": shape,
             "byte_size": int(binding.byte_size),
             "row_stride_bytes": int(binding.row_stride_bytes),
+            "prepack_kind": prepack_kind,
+            "prepack_kind_name": IO_PREPACK_KIND_NAMES.get(prepack_kind, f"PREPACK_{prepack_kind}"),
+            "prepack_pad_value": int(getattr(binding, "prepack_pad_value", 0)) & 0xFF,
+            "prepack_required": prepack_req,
+            "storage_bytes": int(storage_bytes),
+            "logical_channels": logical_ch,
+            "padded_channels": padded_ch,
+            "channel_expansion": round(float(padded_ch) / float(logical_ch), 6) if (logical_ch > 0 and padded_ch) else None,
+            "prepack_fused_with_layout": bool(prepack_req and layout_xform is not None),
+            "prepack_fused_with_fp32_quant": bool(prepack_req and needs_quant),
             "element_count": int(elem_count),
             "layout_xform": layout_xform,
             "layout_transpose_required_logical_view": layout_xform is not None,
@@ -553,6 +610,32 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
             "dequantize_outputs": dequant_outputs,
             "any_required": bool(quant_inputs or dequant_outputs),
         },
+        "input_prepack": {
+            "required": bool(any(r["prepack_required"] for r in io_records)),
+            "input_count": int(sum(1 for r in io_records if r["direction"] == "input" and r["prepack_required"])),
+            "fused_with_layout_count": int(sum(1 for r in io_records if r["prepack_fused_with_layout"])),
+            "fused_with_fp32_quant_count": int(sum(1 for r in io_records if r["prepack_fused_with_fp32_quant"])),
+            "logical_bytes_total": int(sum(r["byte_size"] for r in io_records if r["direction"] == "input" and r["prepack_required"])),
+            "storage_bytes_total": int(sum(r["storage_bytes"] for r in io_records if r["direction"] == "input" and r["prepack_required"])),
+            "bindings": [
+                {
+                    "name": r["name"],
+                    "prepack_kind": r["prepack_kind"],
+                    "prepack_kind_name": r["prepack_kind_name"],
+                    "prepack_pad_value": r["prepack_pad_value"],
+                    "logical_channels": r["logical_channels"],
+                    "padded_channels": r["padded_channels"],
+                    "channel_expansion": r["channel_expansion"],
+                    "logical_bytes": r["byte_size"],
+                    "storage_bytes": r["storage_bytes"],
+                    "row_stride_bytes": r["row_stride_bytes"],
+                    "fused_with_layout": r["prepack_fused_with_layout"],
+                    "fused_with_fp32_quant": r["prepack_fused_with_fp32_quant"],
+                }
+                for r in io_records if r["direction"] == "input" and r["prepack_required"]
+            ],
+            "note": "Session/emulator/runtime prepack input rows into padded internal layout; no graph CPU PAD layer.",
+        },
         "estimated_copy_passes": copy_passes,
         "estimated_copy_pass_count": total_passes,
         "estimated_copy_bytes_total": total_bytes,
@@ -593,22 +676,25 @@ def _direct_in_eligible(compiled: CompiledPackage, hw_config: HardwareConfig, ki
         in_onchip = bool(int(lk.out_dtype) & (1 << 13))
         if (not in_onchip) and int(lk.in_arena_off) == int(in_bindings[0].arena_offset):
             return False, f"later layer L{li} also reads input arena offset"
+    in_storage_b = int(io_binding_storage_bytes(in_bindings[0])) if io_binding_requires_prepack(in_bindings[0]) else int(in_bindings[0].byte_size)
     if int(d.op_type) in (int(OpType.GEMM), int(OpType.CONV2D)):
         if int(d.flags) & int(LayerFlags.SPATIAL_IM2COL):
             frame_b = int(d.in_h) * int(d.in_w) * int(d.in_c)
             dma_bytes = max(int(hw_config.dma_bus_width // 8), 1)
             if not ((int(d.in_c) == int(hw_config.tile_k) or (int(d.in_c) % dma_bytes) == 0) and
-                    frame_b <= int(in_bindings[0].byte_size)):
+                    frame_b <= in_storage_b):
                 return False, "spatial_im2col direct-in alignment/frame constraint not met"
         else:
             m_log = int(d.out_h) * int(d.out_w)
             if m_log == 0 or m_log > int(d.m_padded):
                 m_log = int(d.m_padded)
             if not (int(d.k_padded) == int(d.in_c) and
-                    m_log * int(d.k_padded) <= int(in_bindings[0].byte_size)):
+                    m_log * int(d.k_padded) <= in_storage_b):
                 return False, "GEMM/CONV direct-in requires k_padded==in_c and input span enough"
     else:
         return False, "first op not GEMM/CONV2D"
+    if io_binding_requires_prepack(in_bindings[0]):
+        return True, "static runner direct-in eligibility met (requires prepacked caller BO of storage_bytes for zero-copy)"
     return True, "static runner direct-in eligibility met (requires caller BO for zero-copy)"
 
 
@@ -710,6 +796,9 @@ def analyze_driver_static(
             "weights_bytes": int(comp["weights_bytes"]),
             "epilogue_bytes": int(comp["epilogue_bytes"]),
             "input_bytes": int(comp["input_bytes"]),
+            "input_storage_bytes": int(comp.get("input_storage_bytes", comp["input_bytes"])),
+            "input_prepack_required": bool(comp.get("input_prepack_required", False)),
+            "input_prepack": comp.get("input_prepack"),
             "output_bytes": int(comp["output_bytes"]),
         },
     }

@@ -54,12 +54,114 @@ typedef struct {
     uint32_t shape[4];
     char     name[25];
     uint8_t  layout;            /* LITENPU_IO_LAYOUT_RAW / NCHW / NCL */
+    uint8_t  prepack_kind;      /* LITENPU_IO_PREPACK_* (package ABI v5) */
+    uint8_t  prepack_pad_value; /* Raw trailing-channel fill byte */
 } litenpu_io_info_t;
 
 LITENPU_STATIC_ASSERT(sizeof(litenpu_io_info_t) == 64u, io_info_must_be_64_bytes);
 
+/* IO Info Prepack / Storage Geometry Helpers --------------------------------------------------- */
+
+static inline bool litenpu_io_requires_prepack(const litenpu_io_info_t *info)
+{
+    return (info != 0) && (info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE);
+}
+
+static inline uint32_t litenpu_io_logical_channels(const litenpu_io_info_t *info)
+{
+    if (info == 0 || info->ndim == 0u || info->ndim > 4u) {
+        return 0u;
+    }
+    if ((info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
+         info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCL) && info->ndim >= 2u) {
+        return info->shape[1];
+    }
+    return info->shape[(uint32_t)info->ndim - 1u];
+}
+
+static inline int litenpu_io_logical_rows(const litenpu_io_info_t *info, uint32_t *rows_out)
+{
+    uint64_t rows = 1ULL;
+    uint32_t i;
+    if (info == 0 || rows_out == 0 || info->ndim == 0u || info->ndim > 4u) {
+        return -1;
+    }
+    if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && info->ndim >= 4u) {
+        rows = (uint64_t)info->shape[0] * (uint64_t)info->shape[2] * (uint64_t)info->shape[3];
+    } else if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && info->ndim == 3u) {
+        rows = (uint64_t)info->shape[0] * (uint64_t)info->shape[2];
+    } else if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCL && info->ndim >= 3u) {
+        rows = (uint64_t)info->shape[0] * (uint64_t)info->shape[2];
+    } else {
+        uint32_t ch = litenpu_io_logical_channels(info);
+        if (ch == 0u) {
+            return -1;
+        }
+        for (i = 0u; i < (uint32_t)info->ndim; ++i) {
+            rows *= (uint64_t)info->shape[i];
+        }
+        if ((rows % (uint64_t)ch) != 0ULL) {
+            return -1;
+        }
+        rows /= (uint64_t)ch;
+    }
+    if (rows == 0ULL || rows > 0xFFFFFFFFULL) {
+        return -1;
+    }
+    *rows_out = (uint32_t)rows;
+    return 0;
+}
+
+/* Return 0 on success and write internal storage bytes to `out_bytes`. */
+static inline int litenpu_io_storage_bytes(const litenpu_io_info_t *info, uint32_t *out_bytes)
+{
+    uint32_t rows = 0u;
+    uint32_t ch;
+    uint32_t elem;
+    uint64_t storage;
+    uint64_t logical;
+    if (info == 0 || out_bytes == 0) {
+        return -1;
+    }
+    if (!litenpu_io_requires_prepack(info)) {
+        *out_bytes = info->byte_size;
+        return 0;
+    }
+    if (info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC) {
+        return -1;
+    }
+    if (info->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+        info->dtype != (uint8_t)LITENPU_DTYPE_UINT8) {
+        return -1;
+    }
+    elem = litenpu_io_dtype_bytes(info->dtype);
+    if (elem != 1u) {
+        return -1;
+    }
+    if (litenpu_io_logical_rows(info, &rows) != 0) {
+        return -1;
+    }
+    ch = litenpu_io_logical_channels(info);
+    if (ch == 0u || info->row_stride_bytes < (ch * elem) || rows == 0u) {
+        return -1;
+    }
+    logical = (uint64_t)rows * (uint64_t)ch * (uint64_t)elem;
+    if ((uint64_t)info->byte_size != logical) {
+        return -1;
+    }
+    storage = (uint64_t)rows * (uint64_t)info->row_stride_bytes;
+    if (storage > 0xFFFFFFFFULL) {
+        return -1;
+    }
+    *out_bytes = (uint32_t)storage;
+    return 0;
+}
+
 typedef struct {
     const void   *data;
+    /* Package ABI v5 prepack input bindings accept either the logical external byte_size (runner
+     * prepacks logical rows into the padded arena layout) or the internal storage_bytes (caller
+     * already prepacked rows; enables direct-in zero-copy when bo_opt is provided/aligned). */
     uint32_t      byte_size;
     litenpu_bo_t *bo_opt; /* Optional zero-copy BO; if non-NULL & aligned, used directly */
 } litenpu_runner_in_t;
@@ -160,6 +262,15 @@ int      litenpu_runner_run(
 
 uint32_t litenpu_runner_num_arena_slots(const litenpu_runner_t *runner);
 bool     litenpu_runner_is_pure_hw_single_seg(const litenpu_runner_t *runner);
+
+/* Package ABI v5 input-prepack row copy helper (`rows` logical rows -> padded `row_stride` rows). */
+void     litenpu_drv_prepack_rows_u8(
+    const uint8_t *src,
+    uint8_t       *dst,
+    uint32_t       rows,
+    uint32_t       logical_ch,
+    uint32_t       row_stride,
+    uint8_t        pad_value);
 
 int      litenpu_runner_prepare_async(
     litenpu_runner_t          *runner,

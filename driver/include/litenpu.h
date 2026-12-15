@@ -146,6 +146,12 @@ typedef enum {
 #define LITENPU_IO_LAYOUT_LOGICAL (4u)
 #endif
 
+/* Package ABI v5 input-prepack contract (`litenpu_io_info_t.prepack_kind`) */
+#ifndef LITENPU_IO_PREPACK_NONE
+#define LITENPU_IO_PREPACK_NONE        (0u)
+#define LITENPU_IO_PREPACK_CH_PAD_NHWC (1u)
+#endif
+
 typedef enum {
     LITENPU_BO_RAW     = 0,
     LITENPU_BO_WEIGHTS = 1,
@@ -262,6 +268,8 @@ typedef struct {
     uint32_t shape[4];
     char     name[25];
     uint8_t  layout;
+    uint8_t  prepack_kind;      /* LITENPU_IO_PREPACK_* (0 = legacy/no prepack; v5 CH_PAD_NHWC) */
+    uint8_t  prepack_pad_value; /* Raw fill byte for trailing prepacked channels (input zp byte) */
 } litenpu_io_info_t;
 
 typedef struct {

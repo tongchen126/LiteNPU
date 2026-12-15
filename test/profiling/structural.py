@@ -40,6 +40,15 @@ from litenpu.common import (
     LayerFlags,
     OpType,
     QuantScheme,
+    IO_DIR_INPUT,
+    IO_DIR_STATE_INOUT,
+    IO_PREPACK_NONE,
+    IO_PREPACK_KIND_NAMES,
+    dtype_element_bytes,
+    io_binding_logical_channels,
+    io_binding_logical_rows,
+    io_binding_requires_prepack,
+    io_binding_storage_bytes,
     SUBFLAG_IN2_UINT8,
     SUBFLAG_PRE_LUT_UINT8,
     TRANSPOSE_SUBOP_MAT2D,
@@ -958,10 +967,17 @@ def profile_structure(
     padding_ratio = (padded_ops / logical_ops) if logical_ops > 0 else None
 
     io_bindings_dicts: list[dict[str, Any]] = []
+    input_prepack_bindings: list[dict[str, Any]] = []
     for b in lowered.io_bindings:
         ndim = max(1, min(4, int(b.ndim)))
         shape = [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim]
-        io_bindings_dicts.append({
+        prepack_kind = int(getattr(b, "prepack_kind", IO_PREPACK_NONE))
+        prepack_req = io_binding_requires_prepack(b)
+        storage_b = io_binding_storage_bytes(b) if prepack_req else int(b.byte_size)
+        elem_b = dtype_element_bytes(int(b.dtype))
+        logical_ch = int(io_binding_logical_channels(b))
+        padded_ch = int(getattr(b, "row_stride_bytes", 0) // elem_b) if elem_b > 0 else 0
+        rec = {
             "name": b.name,
             "direction": int(b.direction),
             "dtype": _dtype_name(b.dtype),
@@ -975,7 +991,49 @@ def profile_structure(
             "arena_offset": int(b.arena_offset),
             "byte_size": int(b.byte_size),
             "row_stride_bytes": int(b.row_stride_bytes),
-        })
+            "prepack_kind": prepack_kind,
+            "prepack_kind_name": IO_PREPACK_KIND_NAMES.get(prepack_kind, f"PREPACK_{prepack_kind}"),
+            "prepack_pad_value": int(getattr(b, "prepack_pad_value", 0)) & 0xFF,
+            "prepack_flags": int(getattr(b, "prepack_flags", 0)) & 0xFF,
+            "storage_bytes": int(storage_b),
+            "logical_channels": logical_ch,
+            "logical_rows": int(io_binding_logical_rows(b)),
+            "padded_channels": padded_ch,
+            "channel_expansion": round(float(padded_ch) / float(logical_ch), 6) if logical_ch > 0 and padded_ch else None,
+        }
+        io_bindings_dicts.append(rec)
+        if int(b.direction) in (int(IO_DIR_INPUT), int(IO_DIR_STATE_INOUT)) and prepack_req:
+            input_prepack_bindings.append({
+                "name": b.name,
+                "prepack_kind": prepack_kind,
+                "prepack_kind_name": IO_PREPACK_KIND_NAMES.get(prepack_kind, f"PREPACK_{prepack_kind}"),
+                "prepack_pad_value": rec["prepack_pad_value"],
+                "logical_channels": logical_ch,
+                "padded_channels": padded_ch,
+                "channel_expansion": rec["channel_expansion"],
+                "logical_bytes": int(b.byte_size),
+                "storage_bytes": int(storage_b),
+                "row_stride_bytes": int(b.row_stride_bytes),
+                "logical_shape": shape,
+                "layout": rec["layout"],
+                "logical_rows": rec["logical_rows"],
+            })
+
+    primary_in_rec = next(
+        (r for r in io_bindings_dicts if r["direction"] in (int(IO_DIR_INPUT), int(IO_DIR_STATE_INOUT))),
+        None,
+    )
+    input_storage_bytes = int(primary_in_rec["storage_bytes"]) if primary_in_rec else int(hdr.input_bytes)
+    input_prepack_summary = {
+        "required": bool(input_prepack_bindings),
+        "bindings": input_prepack_bindings,
+        "input_storage_bytes": input_storage_bytes,
+        "input_logical_bytes": int(primary_in_rec["byte_size"]) if primary_in_rec else int(hdr.input_bytes),
+        "note": (
+            "Package ABI v5 input prepack: runtime/session/emulator prepack logical input rows into "
+            "padded internal arena rows (trailing channels filled with input zero-point). No graph CPU PAD layer."
+        ) if input_prepack_bindings else "No input prepack required (logical bytes == internal storage).",
+    }
 
     inserted_layers = [n for n in names if n not in ir_names]
     removed_ir_layers = [ly.name for ly in graph_ir.layers if ly.name not in lowered_names]
@@ -1004,6 +1062,7 @@ def profile_structure(
         "num_inputs": sum(1 for b in lowered.io_bindings if int(b.direction) in (0, 2)),
         "num_outputs": sum(1 for b in lowered.io_bindings if int(b.direction) in (1, 2)),
         "io_bindings": io_bindings_dicts,
+        "input_prepack": input_prepack_summary,
     }
 
     compile_summary: dict[str, Any] = {
@@ -1039,6 +1098,9 @@ def profile_structure(
         "weights_bytes": int(hdr.weights_bytes),
         "epilogue_bytes": int(hdr.epilogue_bytes),
         "input_bytes": int(hdr.input_bytes),
+        "input_storage_bytes": int(input_storage_bytes),
+        "input_prepack_required": bool(input_prepack_bindings),
+        "input_prepack": input_prepack_summary,
         "output_bytes": int(hdr.output_bytes),
         "input_offset": int(hdr.input_offset),
         "output_offset": int(hdr.output_offset),

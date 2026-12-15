@@ -230,14 +230,29 @@ Top-level keys:
   `linux_platform.c`/`linux_file_io.c` and with `-DLITENPU_PROFILE_BAREMETAL=1`, so the
   shared driver/common static pools and `litenpu_runner_run` / `litenpu_runner_run_batch_bo`
   raw quantized flow match the current bare-metal main architecture (mock tile executor
-  replaces `backend_baremetal.c`; MMIO/cache/IRQ costs are not included). It disables
-  `enable_hw_baking` because shared `driver/common/litenpu_runner.c` stores baked HW
-  graph descriptors in `runner->desc_buf` while hybrid/stream emission reuses the same
-  buffer — an aliasing risk on **both** static bare-metal (`g_static_runner_descs`) and
-  heap/Linux/host (`r->heap_descs`) / caller-static-desc paths; the static audit reports
-  `descriptor_buffer_aliasing_paths` and model risk separately in `baremetal_analysis`.
-- Raw `c_sw` covers only runtime arena copies; adapter LOGICAL layout/FP32 boundary costs
+  replaces `backend_baremetal.c`; MMIO/cache/IRQ costs are not included). It exercises
+  the production default `enable_hw_baking=true`; shared `driver/common/litenpu_runner.c`
+  keeps baked HW graph descriptors in `runner->desc_buf` and runtime/hybrid streaming
+  scratch in a disjoint `runner->stream_desc_buf` on static bare-metal
+  (`g_static_runner_descs` + per-runner `static_stream_descs`), caller-static-desc, and
+  heap/Linux/host (`r->heap_descs` + `r->heap_stream_descs`) paths. The static audit
+  reports `descriptor_buffer_aliasing_paths` and model risk separately in
+  `baremetal_analysis` (false when the disjoint stream buffer is present).
+- Raw `c_sw` covers runtime arena copies; adapter LOGICAL layout/FP32 boundary costs
   come from static IO analysis and optional host `driver_probe`.
+- **Package ABI v5 input prepack contract (MF-02)**: unaligned spatial entry channels are no
+  longer compiled as a graph CPU `entry_ch_align_pad` PAD layer. The compiler emits
+  `PackageIOBinding` prepack metadata (`prepack_kind=CH_PAD_NHWC`, `prepack_pad_value`,
+  logical `byte_size`, padded `row_stride_bytes`/storage bytes). Emulator, C runtime, runner and
+  session prepack logical rows into padded internal rows (trailing channels zero-filled with the
+  input zero-point byte) and fuse NCHW/NCL layout conversion and FP32 quantization where applicable.
+  Profiles report `compile.input_prepack*`, `compile.input_storage_bytes`, per-binding prepack
+  fields, and adapter `boundary_io.input_prepack` / fused copy-pass stages. Legacy ABI v4 packages
+  (including old graph CPU PAD fallback) remain accepted and classified accordingly. Runner
+  direct-in zero-copy for a prepack binding requires a prepacked caller BO of `storage_bytes`;
+  logical raw frames are prepacked by the runner. `litenpu_runner_run_batch_bo` disables its
+  zero-copy batch fastpath for all prepack bindings (even prepacked frames use staging), and the
+  bare-metal bridge coherence gate likewise requires no input prepack.
 
 ---
 
@@ -300,8 +315,10 @@ Each profile's `baremetal_analysis.blockers` lists:
   bridge/double-buffer service path; baked-graph vs hybrid/stream descriptor-buffer
   aliasing risk with hybrid layers (reported for static, caller-static-desc and heap/Linux
   paths); demo feeder/doorbell low priority.
-- `shared`: compiler CPU/hybrid boundary layers; tile padding / W4A8 / quant metadata;
-  zero-malloc freestanding static-pool constraints in shared driver/common.
+- `shared`: compiler CPU/hybrid boundary layers (legacy/fallback channel PAD included);
+  package ABI v5 input-prepack runtime boundary (active only when `input_prepack_required`);
+  tile padding / W4A8 / quant metadata; zero-malloc freestanding static-pool constraints in
+  shared driver/common.
 
 ---
 
@@ -468,13 +485,14 @@ Known limitations / expected failures:
 - ORT/ExecuTorch analysis is host-side ONNX node/partitioner level; real ExecuTorch Edge
   dialect / ORT plugin execution requires optional `torch`/`executorch`/ORT SDK
   (availability reported).
-- Shared `driver/common/litenpu_runner.c` shares `runner->desc_buf` between baked HW
-  graph descriptors and hybrid/stream descriptor emission on static bare-metal
-  (`g_static_runner_descs`), caller static desc, and heap/Linux/host (`r->heap_descs`)
-  paths; default `enable_hw_baking=true` can corrupt output on models with hybrid layers
-  or repeated runs. The host mock runner probe disables baking for deterministic
-  raw-runner 0-ULP measurement; `descriptor_buffer_aliasing_paths` and findings report
-  both path classes explicitly.
+- Shared `driver/common/litenpu_runner.c` keeps baked HW graph descriptors
+  (`runner->desc_buf`: static `g_static_runner_descs`, caller static desc, or heap
+  `r->heap_descs`) disjoint from runtime/hybrid streaming scratch
+  (`runner->stream_desc_buf`: per-runner `static_stream_descs` or heap
+  `r->heap_stream_descs`), so default `enable_hw_baking=true` safe on repeated runs and
+  batches with hybrid layers. The host mock runner probe exercises that production
+  baked path; `descriptor_buffer_aliasing_paths` and findings report both path classes
+  explicitly if stream emission ever reuses `runner->desc_buf`.
 - `c_sw` is a coarse host software-HAL model: small CPU fallback/prepass/compact/cache-sync
   counters are ~1 cycle per runtime call, GEMM cycles use logical `eff_m` rather than
   padded `tile_m`, and alias layers are separated from actual CPU fallback; do not compare

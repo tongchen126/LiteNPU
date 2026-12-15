@@ -446,7 +446,7 @@ int      litenpu_model_get_info(const litenpu_model_t *model,
 3. Effective config: `cfg == NULL` ⇒ defaults with `copy_pkg_blob = (host_alloc != NULL)`.
 4. `copy_pkg_blob` without a host allocator → `LITENPU_ERR_NO_MEM`.
 5. `magic == 0x4E4E584C` (`"LXNN"`) → else `LITENPU_ERR_BAD_MAGIC`.
-6. `abi_version == 4` (`LITENPU_PKG_ABI_VERSION`) → else `LITENPU_ERR_BAD_ABI`.
+6. `abi_version` in `4..5` (`LITENPU_PKG_ABI_VERSION_MIN..LITENPU_PKG_ABI_VERSION`) → else `LITENPU_ERR_BAD_ABI`.
 7. Canonical layout rule (`litenpu_pkg_layout()`): trailer offset, I/O count, total size →
    `LITENPU_ERR_BOUNDS` / `LITENPU_ERR_PKG_TRUNCATED`.
 8. `pkg_bytes < expected_total` → `LITENPU_ERR_PKG_TRUNCATED`.
@@ -466,7 +466,7 @@ Hardware/feature validation happens later, at `litenpu_session_create()` → `li
 5. `caps.abi_version == LITENPU_HW_ABI_VERSION` (3) → else `LITENPU_ERR_HW_CAPS_MISMATCH`.
 6. Geometry gate: `simd_k != 0`, `lanes_n != 0`, `tile_k % simd_k == 0`, `tile_n % lanes_n == 0`.
 7. Package `simd_k` (`flags[15:8]`, `0` = wildcard) must equal the core's `simd_k`.
-8. I/O trailer bounds (`arena_offset + byte_size <= arena_bytes`) → `LITENPU_ERR_BOUNDS`.
+8. I/O trailer bounds (`arena_offset + storage_bytes <= arena_bytes`, where `storage_bytes = byte_size` for legacy/no-prepack bindings and `rows * row_stride_bytes` for ABI v5 channel-prepack input bindings) → `LITENPU_ERR_BOUNDS`.
 9. Per-layer feasibility (`litenpu_can_accel_op`-style feature-bit + tile checks). With
    `LITENPU_FALLBACK_DISABLED`, any infeasible layer or non-matching tile aborts with
    `LITENPU_ERR_HW_CAPS_MISMATCH`; with `AUTO_CPU` the layer is executed on the CPU.
@@ -662,13 +662,13 @@ epilogue, arena, optional profiling buffer, and the last run's stats. `litenpu_i
 
 1. non-NULL arguments, then 64-byte alignment of `pkg_addr` and `arena_addr` → `LITENPU_ERR_ALIGNMENT`.
 2. `pkg_max_bytes >= 64` (an unbounded length is rejected) → `LITENPU_ERR_PKG_TRUNCATED`.
-3. `magic == "LXNN"` → `LITENPU_ERR_BAD_MAGIC`; `abi_version == 4` → `LITENPU_ERR_BAD_ABI`.
+3. `magic == "LXNN"` → `LITENPU_ERR_BAD_MAGIC`; `abi_version` outside `4..5` → `LITENPU_ERR_BAD_ABI`.
 4. canonical layout rule (`litenpu_pkg_layout()`) and total size ≤ `pkg_max_bytes`.
 5. payload CRC32 → `LITENPU_ERR_CRC_MISMATCH`.
 6. `arena_capacity >= hdr->arena_bytes` → `LITENPU_ERR_ARENA_TOO_SMALL`; I/O binding offsets inside
    the arena → `LITENPU_ERR_BOUNDS`.
 7. I/O trailer sanity: direction ≤ `STATE_INOUT`, dtype in `{INT8, UINT8, INT32}`,
-   `arena_offset + byte_size <= arena_bytes`.
+   prepack fields valid (input bindings only), `arena_offset + storage_bytes <= arena_bytes`.
 8. `litenpu_hal_read_caps()`, then the hardware ABI/geometry gates.
 9. `feature_mask` must contain `required_features`, and `required_onchip_kb*1024` must fit the
    synthesized scratchpad → `LITENPU_ERR_HW_CAPS_MISMATCH`.
@@ -807,7 +807,7 @@ Header (`software/include/litenpu_abi.h:346-369`), 64 bytes, packed, `_Static_as
 | Field | Meaning |
 |---|---|
 | `magic` | `0x4E4E584C` `"LXNN"` |
-| `abi_version` | `LITENPU_PKG_ABI_VERSION` = **4** |
+| `abi_version` | `LITENPU_PKG_ABI_VERSION` = **5** (`4` accepted for old-package fallback) |
 | `flags` | `[7:0]` required feature bits, `[15:8]` packed `simd_k` (0 = wildcard), `[31:16]` required on-chip KiB |
 | `num_layers` | 64-byte `litenpu_layer_desc_t` records start at offset 64 |
 | `arena_bytes` | activation arena size |
@@ -827,11 +827,23 @@ io_cnt      = (uint8_t)reserved_u8        # <= 127
 total_bytes = trailer_off + io_cnt * 64
 ```
 
+Package ABI v5 input-prepack contract (`litenpu_pkg_io_binding_t.reserved[0..3]`):
+
+- `reserved[0]` = logical IO layout (`LITENPU_IO_LAYOUT_*`).
+- `reserved[1]` = prepack kind: `0 = NONE`, `1 = CH_PAD_NHWC` (source logical rows `[rows, C]` →
+  internal padded rows `[rows, row_stride_bytes]`, trailing channels filled with `reserved[2]`).
+- `reserved[2]` = raw pad/fill byte (normally the input zero-point byte); `reserved[3]` = flags (0).
+- For prepack bindings the external logical `byte_size` stays `rows * C * elem_bytes` while
+  internal storage is `rows * row_stride_bytes`; `row_stride_bytes` is the padded channel stride.
+  Runtime/session/emulator prepack logical input rows into the arena/staging with fused layout
+  transpose and FP32 quantization where applicable; no graph CPU `PAD` layer is emitted. Legacy v4
+  packages decode `reserved[1..3] == 0` as no-prepack and keep their graph CPU PAD fallback.
+
 Two independent version numbers must not be confused (`litenpu_abi.h:21-35`):
 
 | Constant | Value | Applies to |
 |---|---|---|
-| `LITENPU_PKG_ABI_VERSION` | 4 | `.pkg.bin` layout (`litenpu_pkg_header_t.abi_version`) |
+| `LITENPU_PKG_ABI_VERSION` | 5 | `.pkg.bin` layout (`litenpu_pkg_header_t.abi_version`); minimum accepted `4` |
 | `LITENPU_HW_ABI_VERSION` | 3 | Hardware `CAPS0[31:24]` (CSR + `HWTileDesc` layout) |
 
 Other fixed ABI guarantees: `LITENPU_ALIGN_BYTES` = 64 (packages, arenas, BOs, ring entries),
@@ -1087,7 +1099,7 @@ the slot and returns `LITENPU_ERR_HAL_TIMEOUT` with `litenpu_session_last_error(
 | `LITENPU_ERR_NOT_FOUND` (-22) on `npu://1` or a BDF | Strict by design: the card/BDF is absent. `litenpu_diag --list` to enumerate. |
 | `LITENPU_ERR_HW_CAPS_MISMATCH` (-8) at `session_create` | Package `simd_k`/tile geometry differs from the bitstream, a required feature bit is missing, or `FALLBACK_DISABLED` was requested for a model with non-accelerable layers. Compare `litenpu_get_device_info()` with the `.pkg.bin` header. |
 | `LITENPU_ERR_BAD_ABI` (-4) at `open` | Bitstream hardware ABI ≠ 3; re-flash a matching bitstream. |
-| `LITENPU_ERR_BAD_ABI` (-4) at `model_load` | `.pkg.bin` built for ABI ≠ 4 (older compiler). |
+| `LITENPU_ERR_BAD_ABI` at `model_load` | `.pkg.bin` built for an unsupported package ABI (outside `4..5`). |
 | `LITENPU_ERR_CRC_MISMATCH` (-6) | Truncated/partially uploaded package, or text-mode transfer corruption. Re-upload and compare sizes. |
 | `LITENPU_ERR_ARENA_TOO_SMALL` (-7) | Bare-metal arena smaller than `hdr->arena_bytes`. |
 | `LITENPU_ERR_ALIGNMENT` (-2) | `bo_offset` not 64-byte aligned, or bare-metal package/arena not 64-byte aligned. |

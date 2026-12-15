@@ -23,11 +23,11 @@ Limitations: the mock backend replaces ``backend_baremetal.c`` (no MMIO, IRQ/WFI
 CSR timebase, or real D-Cache/L2 flush cost), and host timings are wall-clock only.
 Static pool limits (``LITENPU_PROFILE_BAREMETAL`` macros, ``sizeof(device)+BO+job``
 pool budget, single static runner slot enforcement) are compiled and checked.
-The probe disables ``enable_hw_baking`` because the static profile shares
-``g_static_runner_descs`` between baked graphs and hybrid streaming emissions; this
-is recorded in the probe JSON as a deterministic-measurement note.  It also checks
-``litenpu_model_load_buffer(..., copy_pkg_blob=false)`` against the shared driver/common
-static model pool.
+The probe exercises the production default ``enable_hw_baking=true`` path with baked
+graph descriptors and runtime/hybrid streaming scratch in disjoint buffers (so
+``pure_hw_single_seg`` and repeated-run/batch baked metrics are not masked).  It also
+checks ``litenpu_model_load_buffer(..., copy_pkg_blob=false)`` against the shared
+driver/common static model pool.
 """
 
 from __future__ import annotations

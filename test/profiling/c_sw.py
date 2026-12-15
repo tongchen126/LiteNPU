@@ -49,6 +49,12 @@ from litenpu.common import (
     LayerFlags,
     OpType,
     PackageHeader,
+    IO_DIR_INPUT,
+    IO_DIR_STATE_INOUT,
+    IO_PREPACK_NONE,
+    IO_PREPACK_KIND_NAMES,
+    io_binding_requires_prepack,
+    io_binding_storage_bytes,
     get_build_dir,
 )
 from litenpu.compiler import CompiledPackage, GoldenTileEmulator
@@ -305,6 +311,14 @@ def profile_c_sw(
             "host_model_estimated": True,
             "cycle_model": "host_sw_hal_deterministic_model",
         }
+        primary_in_b = next(
+            (b for b in (compiled.lowered.io_bindings or ()) if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)),
+            None,
+        )
+        input_prepack_required = bool(primary_in_b is not None and io_binding_requires_prepack(primary_in_b))
+        input_prepack_kind = int(getattr(primary_in_b, "prepack_kind", IO_PREPACK_NONE)) if input_prepack_required else int(IO_PREPACK_NONE)
+        input_storage_bytes = int(io_binding_storage_bytes(primary_in_b)) if input_prepack_required else int(hdr.input_bytes)
+
         phase_cycles = {
             "hw_dispatch": {
                 "cycles": hw_wall,
@@ -346,8 +360,15 @@ def profile_c_sw(
                 "cycles": int(stats.io_copy_cycles),
                 "pct_total": _pct(int(stats.io_copy_cycles), total_for_pct),
                 "input_bytes": int(hdr.input_bytes),
+                "input_storage_bytes": input_storage_bytes,
+                "input_prepack_required": bool(input_prepack_required),
+                "input_prepack_kind": input_prepack_kind,
+                "input_prepack_kind_name": IO_PREPACK_KIND_NAMES.get(input_prepack_kind, f"PREPACK_{input_prepack_kind}"),
                 "output_bytes": int(hdr.output_bytes),
-                "note": "raw litenpu_runtime.c input/output arena memcpy cycles",
+                "note": (
+                    "raw litenpu_runtime.c input/output arena copy cycles (package ABI v5 input prepack "
+                    "row copy + zero-fill is included in io_copy_cycles when required)"
+                ),
             },
             "other_runtime_control": {
                 "cycles": other,
@@ -446,6 +467,13 @@ def profile_c_sw(
             "init_wall_ns": init_wall_ns,
             "run_wall_ns": run_wall_ns,
             "arena_bytes": int(hdr.arena_bytes),
+            "input_prepack": {
+                "required": input_prepack_required,
+                "kind": input_prepack_kind,
+                "kind_name": IO_PREPACK_KIND_NAMES.get(input_prepack_kind, f"PREPACK_{input_prepack_kind}"),
+                "logical_bytes": int(hdr.input_bytes),
+                "storage_bytes": input_storage_bytes,
+            },
             "package_bytes": int(len(compiled.pkg_bytes)),
             "output_preview": {
                 "shape": [int(v) for v in out_arr.shape],

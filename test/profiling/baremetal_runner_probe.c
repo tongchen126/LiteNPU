@@ -176,6 +176,7 @@ int main(int argc, char **argv)
     bool run_attempted = false;
     bool batch_attempted = false;
     uint32_t in_bytes = 0u, out_bytes = 0u;
+    uint32_t in_storage_bytes = 0u;
     uint32_t in_alloc = 0u, out_alloc = 0u;
     size_t sched_pool_bytes = 0u;
     bool scheduler_pool_macros_ok = false;
@@ -243,9 +244,8 @@ int main(int argc, char **argv)
         litenpu_runner_cfg_init_default(&rcfg);
         rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
         rcfg.preferred_core  = LITENPU_CORE_ANY;
-        /* Static profile shares g_static_runner_descs between baked graphs and hybrid
-         * streaming emissions; disable baking for deterministic repeated run/batch probes. */
-        rcfg.enable_hw_baking = false;
+        /* Exercise the production default enable_hw_baking=true path; baked graphs use
+         * dedicated storage disjoint from runtime/hybrid streaming scratch. */
         uint64_t t0 = bp_now_ns();
         runner_rc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner);
         runner_ns = bp_now_ns() - t0;
@@ -271,6 +271,8 @@ int main(int argc, char **argv)
             (void)litenpu_runner_get_output_info(runner, 0u, &out_info);
             in_bytes  = in_info.byte_size;
             out_bytes = out_info.byte_size;
+            in_storage_bytes = in_bytes;
+            (void)litenpu_io_storage_bytes(&in_info, &in_storage_bytes);
             in_alloc  = (uint32_t)((in_bytes + 63u) & ~63u);
             out_alloc = (uint32_t)((out_bytes + 63u) & ~63u);
             if (in_alloc < 64u) in_alloc = 64u;
@@ -410,8 +412,9 @@ int main(int argc, char **argv)
            "\"simd_k\":%u,\"lanes_n\":%u,\"dma_bytes\":%u,\"batch_size\":%u},",
            features_u32, tile_m, tile_n, tile_k, simd_k, lanes_n, dma_bytes, batch_size);
     printf("\"path\":\"host_mock_baremetal_static_profile\",");
-    printf("\"path_class\":\"current_baremetal_main\",\"enable_hw_baking\":false,");
-    printf("\"hw_baking_note\":\"Static profile shares g_static_runner_descs between baked graphs and hybrid streaming; probe disables baking for deterministic repeated run/batch verification.\",");
+    printf("\"path_class\":\"current_baremetal_main\",\"enable_hw_baking\":%s,",
+           rcfg.enable_hw_baking ? "true" : "false");
+    printf("\"hw_baking_note\":\"Exercises production default enable_hw_baking=true with baked graph descriptors and runtime/hybrid streaming scratch in separate buffers on static and heap paths.\",");
     printf("\"shared_model_buffer_load\":{\"rc\":%d,\"copy_pkg_blob\":false,\"ok\":%s},",
            model_load_rc, (model_load_rc == LITENPU_OK) ? "true" : "false");
     printf("\"static_profile\":{\"macro_LITENPU_PROFILE_BAREMETAL\":%d,"
@@ -440,10 +443,14 @@ int main(int argc, char **argv)
            (unsigned long long)bo_alloc_ns, (unsigned long long)bo_sync_ns,
            (unsigned long long)run_ns, (unsigned long long)batch_ns);
     printf("\"model\":{\"num_layers\":%u,\"hw_layers\":%u,\"cpu_fallback_layers\":%u,"
-           "\"arena_bytes\":%u,\"input_bytes\":%u,\"output_bytes\":%u,"
+           "\"arena_bytes\":%u,\"input_bytes\":%u,\"input_storage_bytes\":%u,"
+           "\"input_prepack_kind\":%u,\"input_prepack_pad_value\":%u,"
+           "\"output_bytes\":%u,"
            "\"input_dtype\":%u,\"output_dtype\":%u,"
            "\"pure_hw_single_seg\":%s},",
-           num_layers, hw_layers, cpu_layers, arena_bytes, in_bytes, out_bytes,
+           num_layers, hw_layers, cpu_layers, arena_bytes, in_bytes, in_storage_bytes,
+           (unsigned)in_info.prepack_kind, (unsigned)in_info.prepack_pad_value,
+           out_bytes,
            (unsigned)in_info.dtype, (unsigned)out_info.dtype,
            pure_hw_1seg ? "true" : "false");
     printf("\"runner_run\":{\"rc\":%d,\"bo_rc\":%d,\"bo_sync_rc\":%d,\"stats\":",

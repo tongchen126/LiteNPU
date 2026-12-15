@@ -20,6 +20,9 @@ from litenpu.common import (
     IO_LAYOUT_NCL,
     IO_LAYOUT_NCHW,
     IO_LAYOUT_RAW,
+    IO_PREPACK_CH_PAD_NHWC,
+    IO_PREPACK_NONE,
+    dtype_element_bytes,
     LAYER_SPACE_IN_ONCHIP,
     LAYER_SPACE_IN2_ONCHIP,
     LAYER_SPACE_OUT_ONCHIP,
@@ -493,7 +496,7 @@ def lower_graph_ir(
         if has_pointwise else list(graph_ir.layers)
     )
     layers_eff, tensors_eff = _decompose_conv_transpose_layers(layers_eff, graph_ir.tensors)
-    layers_eff, tensors_eff = _insert_spatial2d_entry_pad_if_needed(
+    layers_eff, tensors_eff, entry_prepack_specs = _insert_spatial2d_entry_pad_if_needed(
         layers_eff, tensors_eff, graph_ir.input_names, hw_config
     )
     layers_eff, tensors_eff = _insert_transformer_entry_stride_pad_if_needed(
@@ -1808,22 +1811,36 @@ def lower_graph_ir(
             io_layout = IO_LAYOUT_RAW
         ndim       = max(1, min(4, len(lshape)))
         s_pad      = [int(d) for d in lshape[:4]] + [1] * (4 - min(4, len(lshape)))
-        elem_bytes = max(1, int(t.dtype.bitwidth) // 8)
+        elem_bytes = dtype_element_bytes(int(t.dtype))
+        prepack       = entry_prepack_specs.get(tname) if direction == IO_DIR_INPUT else None
+        if prepack is not None:
+            bind_byte_size = int(prepack.logical_bytes)
+            bind_row_stride = int(prepack.row_stride_bytes)
+            prepack_kind = IO_PREPACK_CH_PAD_NHWC
+            prepack_pad_value = int(prepack.pad_value)
+        else:
+            bind_byte_size = int(t.nbytes)
+            bind_row_stride = int(t.shape_nhwc[2]) * elem_bytes
+            prepack_kind = IO_PREPACK_NONE
+            prepack_pad_value = 0
         return PackageIOBinding(
-            direction        = direction,
-            dtype            = int(t.dtype),
-            zp               = int(t.zero_point),
-            ndim             = ndim,
-            arena_offset     = int(alloc.offset),
-            byte_size        = int(t.nbytes),
-            row_stride_bytes = int(t.shape_nhwc[2]) * elem_bytes,
-            scale            = float(t.scale.reshape(-1)[0]),
-            shape0           = s_pad[0],
-            shape1           = s_pad[1],
-            shape2           = s_pad[2],
-            shape3           = s_pad[3],
-            name             = bname,
-            layout           = io_layout,
+            direction         = direction,
+            dtype             = int(t.dtype),
+            zp                = int(t.zero_point),
+            ndim              = ndim,
+            arena_offset      = int(alloc.offset),
+            byte_size         = bind_byte_size,
+            row_stride_bytes  = bind_row_stride,
+            scale             = float(t.scale.reshape(-1)[0]),
+            shape0            = s_pad[0],
+            shape1            = s_pad[1],
+            shape2            = s_pad[2],
+            shape3            = s_pad[3],
+            name              = bname,
+            layout            = io_layout,
+            prepack_kind      = prepack_kind,
+            prepack_pad_value = prepack_pad_value,
+            prepack_flags     = 0,
         )
 
     in_b_names  = graph_ir.input_binding_names

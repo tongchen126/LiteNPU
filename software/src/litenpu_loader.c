@@ -83,7 +83,7 @@ int litenpu_load_from_memory(
     if (hdr.magic != LITENPU_PKG_MAGIC) {
         return LITENPU_ERR_BAD_MAGIC;
     }
-    if (hdr.abi_version != LITENPU_PKG_ABI_VERSION) {
+    if (!litenpu_pkg_abi_supported(hdr.abi_version)) {
         return LITENPU_ERR_BAD_ABI;
     }
 

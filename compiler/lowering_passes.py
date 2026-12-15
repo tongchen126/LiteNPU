@@ -42,6 +42,16 @@ class ArenaAllocation:
     space_id:   int  = int(AddrSpaceID.ARENA)
 
 
+@dataclass(frozen=True)
+class EntryPrepackSpec:
+    """Package ABI v5 input-prepack contract metadata for a padded spatial entry tensor."""
+    logical_channels:  int
+    padded_channels:   int
+    pad_value:         int   # Raw byte fill for trailing channels (input zero-point).
+    logical_bytes:     int
+    row_stride_bytes:  int
+
+
 # Fused LUT & Pre-Lowering Graph Transforms --------------------------------------------------------
 
 _FUSABLE_PRE_OPS = (
@@ -404,15 +414,26 @@ def _insert_spatial2d_entry_pad_if_needed(
     tensors: dict[str, TensorIR],
     input_name: str | list[str] | tuple[str, ...],
     hw_config: HardwareConfig,
-) -> tuple[list[LayerIR], dict[str, TensorIR]]:
-    """Insert a fast 16B channel-align `PAD` on unaligned entry tensors consumed by `SPATIAL2D` ops."""
+) -> tuple[list[LayerIR], dict[str, TensorIR], dict[str, EntryPrepackSpec]]:
+    """Align unaligned entry tensors consumed by `SPATIAL2D` ops.
+
+    Package ABI v5: when every consumer of the entry tensor is a matching spatial `CONV2D`, the
+    input tensor itself is declared with padded channel rows and the first conv weights are
+    zero-point-extended. No CPU `PAD` layer is inserted; instead an :class:`EntryPrepackSpec`
+    is returned so the packer/runtime/session/emulator prepack logical input rows into the
+    padded internal arena layout (trailing channels filled with the input zero-point byte).
+
+    If the entry tensor also has other consumers that require the unpadded layout, fall back to
+    the legacy graph-inserted channel `PAD` layer (old CPU fallback behavior) for correctness.
+    """
     if HWFeature.SPATIAL2D not in hw_config.features:
-        return layers, tensors
+        return layers, tensors, {}
 
     dma_bytes = hw_config.dma_bus_width // 8
     tk, tn    = hw_config.tile_k, hw_config.tile_n
     cur_layers  = layers
     cur_tensors = dict(tensors)
+    prepack_specs: dict[str, EntryPrepackSpec] = {}
 
     for in_name in _as_name_tuple(input_name):
         t_in             = cur_tensors[in_name]
@@ -448,9 +469,101 @@ def _insert_spatial2d_entry_pad_if_needed(
                 )
             return False
 
-        if not any(_wants_spatial2d_on_entry(ly) for ly in cur_layers):
+        def _can_consume_padded_gemm(ly: LayerIR, _in_n: str = in_name) -> bool:
+            """Single-row constant/GEMM consumers can read the padded entry rows with zero-point weights."""
+            if not ly.inputs or len(ly.inputs) != 1 or ly.inputs[0] != _in_n:
+                return False
+            if ly.op_type != OpType.GEMM or ly.group_size != 0:
+                return False
+            if ly.weights_nhwc_i8 is None or ly.weights_nhwc_i8.ndim != 2:
+                return False
+            if ly.in_h != 1 or ly.in_w != 1 or ly.out_h != 1 or ly.out_w != 1:
+                return False
+            return ly.w_dtype in (DType.INT8, DType.UINT8, DType.INT4, DType.UINT4)
+
+        entry_consumers = [ly for ly in cur_layers if in_name in ly.inputs]
+        matching_convs  = [ly for ly in entry_consumers if _wants_spatial2d_on_entry(ly)]
+        if not matching_convs:
+            continue
+        matching_entries = [
+            ly for ly in entry_consumers
+            if (_wants_spatial2d_on_entry(ly) and ly.op_type == OpType.CONV2D and ly.group == 1 and ly.inputs[0] == in_name)
+            or _can_consume_padded_gemm(ly)
+        ]
+
+        # New v5 prepack path is only sound when every consumer reads the padded entry layout directly
+        # and the activation dtype is an 8-bit code the prepack ABI supports.
+        can_prepack = (
+            len(matching_entries) == len(entry_consumers) and
+            len(matching_entries) > 0 and
+            t_in.dtype in (DType.INT8, DType.UINT8)
+        )
+
+        if can_prepack:
+            elem_bytes = max(1, (int(t_in.dtype.bitwidth) + 7) // 8)
+            pad_value  = int(t_in.zero_point) & 0xFF
+            logical_bytes    = int(in_h) * int(in_w) * int(in_c) * elem_bytes
+            row_stride_bytes = int(c_aligned) * elem_bytes
+            prepack_specs[in_name] = EntryPrepackSpec(
+                logical_channels = int(in_c),
+                padded_channels  = int(c_aligned),
+                pad_value        = int(pad_value),
+                logical_bytes    = int(logical_bytes),
+                row_stride_bytes = int(row_stride_bytes),
+            )
+            cur_tensors[in_name] = replace(
+                t_in,
+                shape_nhwc = (in_h, in_w, c_aligned),
+            )
+
+            def _zp_col_for_layer(ly: LayerIR) -> np.ndarray | None:
+                if ly.w_dtype == DType.INT4:
+                    if ly.w_zp_s8 is not None:
+                        return np.broadcast_to(ly.w_zp_s8, (ly.out_c,)).astype(np.int8)
+                    return None
+                if ly.w_dtype == DType.UINT4:
+                    if ly.w_zp_raw is not None:
+                        return np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).astype(np.int8)
+                    return np.full((ly.out_c,), 8, dtype=np.int8)
+                if ly.w_zp_raw is not None:
+                    return np.broadcast_to(ly.w_zp_raw, (ly.out_c,)).view(np.int8)
+                if ly.w_dtype == DType.UINT8:
+                    return np.full((ly.out_c,), np.uint8(128).view(np.int8), dtype=np.int8)
+                return None
+
+            new_layers: list[LayerIR] = []
+            for ly in cur_layers:
+                if _wants_spatial2d_on_entry(ly) and ly.op_type == OpType.CONV2D and ly.group == 1:
+                    kh, kw = ly.kernel_shape
+                    w_4d   = ly.weights_nhwc_i8.reshape(ly.out_c, kh, kw, in_c)
+                    w_ext  = np.zeros((ly.out_c, kh, kw, c_aligned), dtype=np.int8)
+                    zp_c   = _zp_col_for_layer(ly)
+                    if zp_c is not None:
+                        w_ext[:, :, :, in_c:] = zp_c[:, None, None, None]
+                    w_ext[:, :, :, :in_c] = w_4d
+                    new_layers.append(replace(
+                        ly,
+                        in_c            = c_aligned,
+                        weights_nhwc_i8 = np.ascontiguousarray(w_ext.reshape(ly.out_c, kh * kw * c_aligned)),
+                    ))
+                elif _can_consume_padded_gemm(ly):
+                    w_2d  = np.asarray(ly.weights_nhwc_i8, dtype=np.int8).reshape(ly.out_c, in_c)
+                    w_ext = np.zeros((ly.out_c, c_aligned), dtype=np.int8)
+                    zp_c  = _zp_col_for_layer(ly)
+                    if zp_c is not None:
+                        w_ext[:, in_c:] = zp_c[:, None]
+                    w_ext[:, :in_c] = w_2d
+                    new_layers.append(replace(
+                        ly,
+                        in_c            = c_aligned,
+                        weights_nhwc_i8 = np.ascontiguousarray(w_ext),
+                    ))
+                else:
+                    new_layers.append(ly)
+            cur_layers = new_layers
             continue
 
+        # Legacy fallback: graph-inserted channel PAD layer (CPU fallback) for multi-consumer entries.
         pad_name = f"{in_name}__ch_pad16"
         cur_tensors[pad_name] = TensorIR(
             name            = pad_name,
@@ -518,7 +631,7 @@ def _insert_spatial2d_entry_pad_if_needed(
                 new_layers.append(ly)
         cur_layers = new_layers
 
-    return cur_layers, cur_tensors
+    return cur_layers, cur_tensors, prepack_specs
 
 
 def _insert_transformer_entry_stride_pad_if_needed(

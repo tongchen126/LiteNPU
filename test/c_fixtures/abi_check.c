@@ -115,7 +115,14 @@ _Static_assert(offsetof(litenpu_job_desc_t, hw_stall_cycles)     == 56, "job hw_
 /* Hardware CommandRing 64-byte tile descriptor binary layout (ABI v3) */
 _Static_assert(LITENPU_ABI_VERSION               == 3u,        "abi v3 (legacy alias of the HW ABI)");
 _Static_assert(LITENPU_HW_ABI_VERSION            == 3u,        "hw abi v3 (CAPS0[31:24])");
-_Static_assert(LITENPU_PKG_ABI_VERSION           == 4u,        "package abi v4");
+_Static_assert(LITENPU_PKG_ABI_VERSION           == 5u,        "package abi v5");
+_Static_assert(LITENPU_PKG_ABI_VERSION_MIN       == 4u,        "package abi min v4");
+_Static_assert(LITENPU_IO_RESERVED_LAYOUT        == 0u,        "io reserved layout byte");
+_Static_assert(LITENPU_IO_RESERVED_PREPACK_KIND  == 1u,        "io reserved prepack kind byte");
+_Static_assert(LITENPU_IO_RESERVED_PREPACK_PAD   == 2u,        "io reserved prepack pad byte");
+_Static_assert(LITENPU_IO_RESERVED_PREPACK_FLAGS == 3u,        "io reserved prepack flags byte");
+_Static_assert(LITENPU_IO_PREPACK_NONE           == 0u,        "io prepack none");
+_Static_assert(LITENPU_IO_PREPACK_CH_PAD_NHWC    == 1u,        "io prepack ch pad");
 _Static_assert(offsetof(litenpu_pkg_header_t, tile_m)            == 36, "pkg tile_m");
 _Static_assert(offsetof(litenpu_pkg_header_t, reserved_u8)       == 39, "pkg reserved_u8 (num_io_bindings)");
 _Static_assert(offsetof(litenpu_pkg_header_t, input_dtype)       == 40, "pkg input_dtype");

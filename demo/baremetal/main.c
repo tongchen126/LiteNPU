@@ -1149,6 +1149,7 @@ int main(void)
         zero_copy_coherent = false;
 #else
         zero_copy_coherent = litenpu_runner_is_pure_hw_single_seg(runner) &&
+                             !litenpu_io_requires_prepack(&in_info) &&
                              ((sample_in_bytes & 63u) == 0u) &&
                              ((sample_out_bytes & 63u) == 0u);
 #endif

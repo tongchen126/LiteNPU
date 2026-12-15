@@ -188,7 +188,7 @@ def _build_stdlib_gemm_pkg_and_samples(out_dir: Path, num_samples: int = 4) -> t
 
     # PackageHeader (64B)
     magic = 0x4E4E584C  # "LXNN"
-    abi_version = 4     # LITENPU_PKG_ABI_VERSION (v4)
+    abi_version = 4     # legacy v4 package ABI (still accepted; current is v5)
     flags = 0x0001  # CORE_BASE (bit 0)
     num_layers = 1
     in_bytes = 16 * 16

@@ -327,19 +327,23 @@ def _bind_multi_io_symbols(lib: ctypes.CDLL) -> None:
 def _c_binding_to_pkg_io(ob: CPackageIOBinding) -> PackageIOBinding:
     b_name = bytes(ob.name).split(b"\x00", 1)[0].decode("utf-8", errors="replace")
     return PackageIOBinding(
-        direction        = int(ob.direction),
-        dtype            = int(ob.dtype),
-        zp               = int(ob.zp),
-        ndim             = int(ob.ndim),
-        arena_offset     = int(ob.arena_offset),
-        byte_size        = int(ob.byte_size),
-        row_stride_bytes = int(ob.row_stride_bytes),
-        scale            = float(ob.scale),
-        shape0           = int(ob.shape[0]),
-        shape1           = int(ob.shape[1]),
-        shape2           = int(ob.shape[2]),
-        shape3           = int(ob.shape[3]),
-        name             = b_name,
+        direction         = int(ob.direction),
+        dtype             = int(ob.dtype),
+        zp                = int(ob.zp),
+        ndim              = int(ob.ndim),
+        arena_offset      = int(ob.arena_offset),
+        byte_size         = int(ob.byte_size),
+        row_stride_bytes  = int(ob.row_stride_bytes),
+        scale             = float(ob.scale),
+        shape0            = int(ob.shape[0]),
+        shape1            = int(ob.shape[1]),
+        shape2            = int(ob.shape[2]),
+        shape3            = int(ob.shape[3]),
+        name              = b_name,
+        layout            = int(ob.reserved[0]),
+        prepack_kind      = int(ob.reserved[1]),
+        prepack_pad_value = int(ob.reserved[2]),
+        prepack_flags     = int(ob.reserved[3]),
     )
 
 

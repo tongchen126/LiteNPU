@@ -1187,7 +1187,7 @@ np.ascontiguousarray(xsel.numpy(), dtype=np.float32).tofile(sys.argv[9])
 # 2. quantize=True with DMA-aligned entry (in_ch=16) delegates cleanly under fallback_policy='disabled'
 export_quant(m16, x16, "disabled", sys.argv[1], sys.argv[3], sys.argv[4])
 
-# 3. quantize=True with 3-ch RGB entry (in_ch=3) compiles entry_ch_align_pad cleanly under fallback_policy='auto_cpu'
+# 3. quantize=True with 3-ch RGB entry (in_ch=3) compiles v5 input prepack cleanly under fallback_policy='auto_cpu'
 m3 = RichCNN(3).eval()
 x3 = torch.randn(1, 3, 8, 8)
 export_quant(m3, x3, "auto_cpu", sys.argv[5], sys.argv[6], sys.argv[7])
