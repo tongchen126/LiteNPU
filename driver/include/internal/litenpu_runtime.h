@@ -1,0 +1,358 @@
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Phase 5 runtime model/workspace foundation.
+ *
+ * This internal header owns:
+ *   - `litenpu_rt_model_t`: validated v6 package view (from the Phase 4
+ *     zero-allocation loader), LCP2 constants metadata, IO metadata, selected
+ *     core capabilities, structured load diagnostics, and immutable shared
+ *     model-owned BOs for the canonical compiler buffer-slot convention:
+ *       slot 0 owner INPUT    -> context workspace (INPUT space 3)
+ *       slot 1 owner WEIGHTS  -> model BO (WEIGHTS space 1, CONSTANTS weights region)
+ *       slot 2 owner CONSTANT -> model BO (LUT space 6, CONSTANTS epilogue region)
+ *       slot 3 owner CONSTANT -> model BO (AUX_KV space 5, full CONSTANTS blob)
+ *       slot 4 owner ARENA    -> context workspace (ARENA space 2, or ONCHIP space 7 when
+ *                                plan tensor descriptors declare `layout_kind == ONCHIP`)
+ *       slot 5 owner OUTPUT   -> context workspace (OUTPUT space 4)
+ *   - `litenpu_rt_workspace_t`: per-context mutable BOs for non-model-owned
+ *     slots, scratch/template host buffer, core affinity/on-chip admission,
+ *     cumulative per-core on-chip reservation diagnostics, slot binding
+ *     extraction, scheduler binding table construction (including ONCHIP space 7),
+ *     and relocated template preparation (with ONCHIP operand-space binding).
+ *
+ * Freestanding C99 discipline: no OS/libc allocation, no POSIX I/O, no dynamic
+ * hooks, no mutable global state, and no 64-bit `/` or `%`.
+ *
+ * Slot-table capacity: the zero-allocation static path supports up to
+ * `LITENPU_RT_MAX_SLOTS` (16) buffer slots, which includes the canonical 6-slot
+ * compiler layout. Packages with more slots are supported only when the device
+ * supplies `host_alloc`/`host_free`; otherwise initialization fails
+ * deterministically with `LITENPU_ERR_POOL_EXHAUSTED` and a structured
+ * diagnostic (`expected = LITENPU_RT_MAX_SLOTS`, `actual = buffer_count`).
+ */
+
+#ifndef LITENPU_DRV_RUNTIME_H
+#define LITENPU_DRV_RUNTIME_H
+
+#include "litenpu_types.h"
+
+#include "litenpu_internal.h"
+#include "litenpu_plan_loader.h"
+#include "litenpu_bo.h"
+#include "litenpu_scheduler.h"
+#include "litenpu_runner.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Static Bounded Runtime Capacities ------------------------------------------------------------ */
+
+#ifndef LITENPU_RT_MAX_SLOTS
+#define LITENPU_RT_MAX_SLOTS 16u
+#endif
+
+#ifndef LITENPU_RT_MAX_STATIC_IO
+#define LITENPU_RT_MAX_STATIC_IO 16u
+#endif
+
+/* Per-Slot Runtime Metadata & BO Ownership ----------------------------------------------------- */
+
+typedef struct {
+    uint8_t       owner_class;     /* `lp_buffer_owner_t` */
+    uint8_t       space_id;        /* Resolved logical `AddrSpaceID` 0..7 (ONCHIP for layout_kind ONCHIP) */
+    uint8_t       layout_onchip;   /* 1 when plan tensor descriptors map this slot to `SPACE_ONCHIP` */
+    uint8_t       reserved1;
+    uint16_t      slot;            /* Canonical buffer slot index == array index */
+    uint16_t      reserved2;
+    uint32_t      copies;          /* Plan-declared workspace copies (>= 1) */
+    uint32_t      bo_generation;   /* `bo->generation` captured for workspace-owned BO validity */
+    uint64_t      plan_size_bytes; /* Raw `lp_buffer_slot_t.size` */
+    uint64_t      size_bytes;      /* Effective per-copy size used for the BO */
+    uint64_t      bo_size_bytes;   /* Effective total BO request (size * copies / expansion) */
+    uint64_t      alloc_bytes;     /* 64B-aligned resident charge (`LITENPU_PAD64`) */
+    litenpu_bo_t *bo;              /* Model-owned or workspace-owned BO, NULL if absent */
+} litenpu_rt_slot_t;
+
+/* Runtime Model Metadata (mirrors public `litenpu_model_info_t`) -------------------------------- */
+
+typedef struct {
+    uint32_t num_layers;
+    uint32_t required_features;
+    uint64_t total_arena_bytes;
+    uint64_t onchip_arena_bytes;
+    uint32_t num_inputs;
+    uint32_t num_outputs;
+} litenpu_rt_model_info_t;
+
+/* Runtime Model Configuration ------------------------------------------------------------------ */
+
+typedef struct {
+    uint32_t preferred_core; /* `LITENPU_CORE_ANY` or explicit core id */
+    bool     copy_pkg_blob;  /* true: copy blob via host_alloc; false: borrow caller blob */
+} litenpu_rt_model_cfg_t;
+
+/*
+ * Validated immutable runtime model. All resources are released by
+ * `litenpu_rt_model_fini()` / `litenpu_rt_model_destroy()`.
+ *
+ * The structure must be initialized in its final storage location (it stores
+ * internal pointers into its own static IO/slot arrays).
+ */
+typedef struct litenpu_rt_model {
+    litenpu_device_t              *dev;
+    lp_loaded_package_t            loaded;
+    litenpu_v6_constants_header_t  constants_meta;
+    const uint8_t                 *pkg_blob;       /* Owned copy or borrowed caller blob */
+    uint8_t                       *owned_blob;     /* Non-NULL only when copy_pkg_blob */
+    size_t                         pkg_bytes;
+    litenpu_core_caps_t            caps;           /* Selected matching core capabilities */
+    uint32_t                       core_id;        /* Selected core index */
+    uint32_t                       preferred_core;  /* Model-config preference (`CORE_ANY` allowed) */
+    lp_load_diag_t                 load_diag;      /* Last load/admission diagnostic (success or failure) */
+    uint32_t                       num_inputs;
+    uint32_t                       num_outputs;
+    litenpu_io_info_t             *inputs;
+    litenpu_io_info_t             *outputs;
+    litenpu_io_info_t              static_inputs[LITENPU_RT_MAX_STATIC_IO];
+    litenpu_io_info_t              static_outputs[LITENPU_RT_MAX_STATIC_IO];
+    bool                           io_heap_allocated;
+    uint32_t                       slot_count;     /* All plan buffer slots (model + workspace) */
+    uint64_t                       onchip_required_bytes;
+    uint64_t                       model_bo_required_bytes; /* Sum of aligned model BOs */
+    litenpu_rt_slot_t              slots_static[LITENPU_RT_MAX_SLOTS];
+    litenpu_rt_slot_t             *slots_dyn;
+    bool                           slots_heap_allocated;
+    bool                           initialized;
+} litenpu_rt_model_t;
+
+/* Runtime Workspace Configuration & Context-Owned Workspace ------------------------------------ */
+
+typedef struct {
+    uint32_t preferred_core;       /* `LITENPU_CORE_ANY` -> derive from model preference/selection */
+    uint64_t scratch_bytes;        /* 0 -> model templates_bytes */
+    void    *static_scratch_buf;   /* Optional caller-owned template/scratch storage */
+    size_t   static_scratch_bytes; /* Capacity of `static_scratch_buf` */
+    lp_load_diag_t *diag_out;      /* Optional diagnostic copy on create/init */
+} litenpu_rt_workspace_cfg_t;
+
+typedef struct litenpu_rt_workspace {
+    litenpu_device_t   *dev;
+    litenpu_rt_model_t *model;
+    uint32_t            preferred_core;
+    uint32_t            core_id;            /* Affinity-bound selected core */
+    litenpu_core_caps_t caps;               /* Selected core capabilities */
+    uint32_t            slot_count;         /* Mirrors `model->slot_count` */
+    uint64_t            required_bytes;     /* Sum of aligned workspace-owned BOs (device + on-chip) */
+    uint64_t            available_bytes;    /* Device `mem_free_bytes` at admission */
+    uint64_t            onchip_required_bytes;  /* Per-context per-core ONCHIP requirement */
+    uint64_t            onchip_available_bytes; /* Selected-core ONCHIP bytes free before admission */
+    uint64_t            device_required_bytes;  /* Aligned non-ONCHIP workspace BO bytes charged to device */
+    uint64_t            onchip_reserved_bytes;  /* Actual 64B-aligned ONCHIP bytes allocated on core */
+    uint64_t            onchip_remaining_bytes; /* Selected-core ONCHIP bytes free after admission */
+    litenpu_bo_t       *onchip_extra_bo;    /* Optional reservation BO when requirement has no mapped slot */
+    uint32_t            onchip_extra_generation; /* `onchip_extra_bo->generation` captured at admission */
+    uint8_t            *scratch;            /* Host template-copy/scratch buffer */
+    size_t              scratch_bytes;      /* Scratch capacity */
+    size_t              scratch_required_bytes;
+    bool                scratch_heap_allocated;
+    lp_load_diag_t      diag;               /* Last admission/operation diagnostic */
+    litenpu_rt_slot_t   slots_static[LITENPU_RT_MAX_SLOTS];
+    litenpu_rt_slot_t  *slots_dyn;
+    bool                slots_heap_allocated;
+    bool                initialized;
+} litenpu_rt_workspace_t;
+
+/* Model Load / Destroy / Metadata -------------------------------------------------------------- */
+
+void litenpu_rt_model_cfg_init_default(litenpu_rt_model_cfg_t *cfg);
+
+/*
+ * Load/validate a v6 model into caller-owned `rt` storage:
+ *   - validates package/geometry/features and selects a matching core
+ *     (`litenpu_drv_v6_validate_for_device()`);
+ *   - parses LCP2 CONSTANTS metadata and V6IoRecord IO arrays;
+ *   - optionally copies the package blob;
+ *   - under the per-device admission lock, re-checks immutable model memory
+ *     admission, allocates/fills model-owned BOs for WEIGHTS/CONSTANT slots,
+ *     and syncs them `LITENPU_SYNC_TO_DEV`;
+ *   - atomically rolls back every partial allocation/BO on failure and keeps
+ *     the last `lp_load_diag_t` available via `litenpu_rt_model_get_diag()`.
+ * Concurrent model loads/workspace admissions on one device are serialized so
+ * the admission check, all BO allocations, and failure rollback are atomic.
+ * Host allocations/callbacks execute outside the admission lock.
+ * `cfg == NULL` uses `preferred_core = LITENPU_CORE_ANY` and
+ * `copy_pkg_blob = (dev->hooks.host_alloc != NULL)`.
+ */
+int  litenpu_rt_model_init(
+    litenpu_rt_model_t             *rt,
+    litenpu_device_t               *dev,
+    const void                     *pkg_blob,
+    size_t                          pkg_bytes,
+    const litenpu_rt_model_cfg_t   *cfg);
+
+/*
+ * Convenience heap-backed model wrapper using `dev->hooks.host_alloc`.
+ * Fails with `LITENPU_ERR_NO_MEM` when no host allocator is configured.
+ */
+int  litenpu_rt_model_create(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    uint32_t                   preferred_core,
+    bool                       copy_pkg_blob,
+    litenpu_rt_model_t       **model_out);
+
+void litenpu_rt_model_fini(litenpu_rt_model_t *rt);
+void litenpu_rt_model_destroy(litenpu_rt_model_t *rt);
+
+const lp_load_diag_t   *litenpu_rt_model_get_diag(const litenpu_rt_model_t *rt);
+const lp_loaded_package_t *litenpu_rt_model_get_loaded(const litenpu_rt_model_t *rt);
+int  litenpu_rt_model_get_header(const litenpu_rt_model_t *rt, lp_pkg_v6_header_t *hdr_out);
+uint32_t litenpu_rt_model_num_inputs(const litenpu_rt_model_t *rt);
+uint32_t litenpu_rt_model_num_outputs(const litenpu_rt_model_t *rt);
+int  litenpu_rt_model_get_input_info(
+    const litenpu_rt_model_t *rt,
+    uint32_t                  idx,
+    litenpu_io_info_t        *info_out);
+int  litenpu_rt_model_get_output_info(
+    const litenpu_rt_model_t *rt,
+    uint32_t                  idx,
+    litenpu_io_info_t        *info_out);
+int  litenpu_rt_model_get_info(
+    const litenpu_rt_model_t *rt,
+    litenpu_rt_model_info_t  *info_out);
+
+/* Slot metadata / ownership helpers ------------------------------------------------------------- */
+
+/* Canonical 6-slot space map; extra slots map deterministically by owner class. */
+uint8_t litenpu_rt_slot_space_id(uint32_t slot, uint8_t owner_class);
+/* Layout-aware slot mapping: ONCHIP-layout slots resolve to `SPACE_ONCHIP`, else canonical map. */
+uint8_t litenpu_rt_slot_effective_space_id(
+    uint32_t slot,
+    uint8_t  owner_class,
+    bool     layout_onchip);
+bool    litenpu_rt_owner_is_model_owned(uint8_t owner_class);
+uint32_t litenpu_rt_model_slot_count(const litenpu_rt_model_t *rt);
+const litenpu_rt_slot_t *litenpu_rt_model_get_slot(
+    const litenpu_rt_model_t *rt,
+    uint32_t                  slot);
+
+/* Workspace Init/Create/Destroy & Admission ----------------------------------------------------- */
+
+void litenpu_rt_workspace_cfg_init_default(litenpu_rt_workspace_cfg_t *cfg);
+
+/*
+ * Initialize workspace in caller-owned storage. Selects/validates the context
+ * core against model geometry/features and per-core cumulative ONCHIP budget
+ * (explicit `preferred_core` is a hard affinity; `CORE_ANY` chooses a compatible
+ * core deterministically with fallback across compatible cores for ONCHIP plans),
+ * checks workspace device memory admission (`NO_MEM` with required/available) and
+ * allocates non-model-owned slot BOs under the per-device admission lock (DDR via
+ * `litenpu_bo_alloc`, ONCHIP layouts via per-core `litenpu_onchip_alloc`), plus host
+ * scratch outside the lock (caller static buffer or `host_alloc`). ONCHIP failure
+ * returns deterministic `ARENA_TOO_SMALL` with required/available on-chip bytes;
+ * all partial allocations are rolled back. Diagnostic is stored in `ws->diag` /
+ * optional `cfg->diag_out`.
+ */
+int  litenpu_rt_workspace_init(
+    litenpu_rt_workspace_t              *ws,
+    litenpu_device_t                    *dev,
+    litenpu_rt_model_t                  *model,
+    const litenpu_rt_workspace_cfg_t    *cfg);
+
+int  litenpu_rt_workspace_create(
+    litenpu_device_t                    *dev,
+    litenpu_rt_model_t                  *model,
+    const litenpu_rt_workspace_cfg_t    *cfg,
+    litenpu_rt_workspace_t             **ws_out);
+
+int  litenpu_rt_workspace_create_ex(
+    litenpu_device_t                    *dev,
+    litenpu_rt_model_t                  *model,
+    const litenpu_rt_workspace_cfg_t    *cfg,
+    litenpu_rt_workspace_t             **ws_out,
+    lp_load_diag_t                      *diag_out);
+
+void litenpu_rt_workspace_fini(litenpu_rt_workspace_t *ws);
+void litenpu_rt_workspace_destroy(litenpu_rt_workspace_t *ws);
+
+const lp_load_diag_t *litenpu_rt_workspace_get_diag(const litenpu_rt_workspace_t *ws);
+uint64_t litenpu_rt_workspace_required_bytes(const litenpu_rt_workspace_t *ws);
+const litenpu_rt_slot_t *litenpu_rt_workspace_get_slot(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot);
+
+/* Unified slot BO/host/address lookup across model and workspace ownership. */
+litenpu_bo_t *litenpu_rt_slot_bo(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot);
+void *litenpu_rt_workspace_slot_host_ptr(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot);
+litenpu_dev_addr_t litenpu_rt_workspace_slot_dev_addr(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot);
+
+/* Slot Binding Extraction, Binding Table, Relocated Templates ----------------------------------- */
+
+int litenpu_rt_workspace_get_slot_binding(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot,
+    lp_slot_binding_t            *out);
+
+/*
+ * Build `model->slot_count` per-slot bindings in canonical slot order:
+ *   valid = (slot BO != NULL), space_id = mapped slot space,
+ *   base_addr64 = BO dev_addr, window_offset = 0.
+ * Capacity must be >= `model->slot_count` (`LITENPU_ERR_BOUNDS` otherwise).
+ */
+int litenpu_rt_workspace_get_slot_bindings(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    lp_slot_binding_t            *out_bindings,
+    uint32_t                      binding_capacity,
+    uint32_t                     *binding_count_out);
+
+/*
+ * Build scheduler `litenpu_binding_table_t` from valid slot BOs via
+ * `litenpu_binding_set_bo()` (BO-backed binding) for each bindable space 0..6.
+ */
+int litenpu_rt_workspace_build_binding_table(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_binding_table_t      *bt_out);
+
+/*
+ * Copy `model->loaded.templates_raw` into `out_bytes` (or workspace scratch when
+ * `out_bytes == NULL`) and patch all relocations via `lp_binding_apply_relocs()`
+ * using the per-slot bindings.
+ *
+ * `out_len`: when `out_bytes != NULL`, required non-NULL in/out pointer; on entry
+ * a non-zero value is treated as buffer capacity (too small -> `LITENPU_ERR_BOUNDS`)
+ * and zero is accepted as "caller buffer sized to model templates"; on return
+ * `*out_len` is always the template byte length. When `out_bytes == NULL`,
+ * `out_len` is optional and receives the template byte length.
+ */
+int litenpu_rt_workspace_prepare_templates(
+    const litenpu_rt_model_t     *model,
+    litenpu_rt_workspace_t       *ws,
+    uint8_t                      *out_bytes,
+    uint32_t                     *out_len);
+
+/* Session Bridge (defined in `litenpu_session.c`) ---------------------------------------------- */
+
+struct litenpu_model;
+litenpu_rt_model_t *litenpu_model_get_rt_model(const struct litenpu_model *model);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LITENPU_DRV_RUNTIME_H */

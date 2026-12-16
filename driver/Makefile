@@ -56,7 +56,7 @@ COMMON_OBJS  := $(patsubst $(HERE)/common/%.c,$(OBJ_DIR)/common_%.o,$(COMMON_SRC
 BACKEND_OBJS := $(patsubst $(HERE)/backends/%.c,$(OBJ_DIR)/backend_%.o,$(BACKEND_SRCS))
 LIB_OBJS     := $(COMMON_OBJS) $(BACKEND_OBJS)
 
-COMMON_CFLAGS  := -std=c99 -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -DLITENPU_LINK_LINUX_BACKENDS $(MOCK_BACKEND_CFLAGS) -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common $(EXTRA_CFLAGS)
+COMMON_CFLAGS  := -std=c99 -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror -DLITENPU_BUILD_LINUX_LIBRARY=1 $(MOCK_BACKEND_CFLAGS) -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common $(EXTRA_CFLAGS)
 BACKEND_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -fvisibility=hidden -Wall -Wextra -Werror $(MOCK_BACKEND_CFLAGS) -I$(HERE)/include -I$(HERE)/include/internal -I$(HERE)/common -I$(HERE)/backends -I$(HERE)/kernel/include $(EXTRA_CFLAGS)
 TOOL_CFLAGS    := -std=c11 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -Wall -Wextra -Werror -I$(HERE)/include $(EXTRA_CFLAGS)
 ADAPTER_CFLAGS := -std=gnu99 -D_DEFAULT_SOURCE -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -O2 -fPIC -Wall -Wextra -Werror -I$(HERE)/include $(EXTRA_CFLAGS)

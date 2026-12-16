@@ -40,14 +40,19 @@ typedef enum {
 #define LITENPU_SUBMIT_FLAG_SINGLE_TILE  (1u << 0) /* Force CSR single-tile dispatch (A/B debug) */
 #define LITENPU_SUBMIT_FLAG_KEEP_BASES   (1u << 1) /* Elide `OP_SET_BASE` when `BASE_REG[s]` already matches */
 
-/* 64-Bit Logical Address Space Binding Table (`AddrSpaceID 0..6`) ------------------------------ */
+/* 64-Bit Logical Address Space Binding Table (`AddrSpaceID 0..7`, incl. per-core ONCHIP) ------- */
 
-#define LITENPU_NUM_BINDABLE_SPACES      7u /* `SPACE_RAW (0)` .. `SPACE_LUT (6)`; `7` is internal `ONCHIP` */
+/* Binding table slots `0..6` map to hardware `BASE_REG[0..6]`/`OP_SET_BASE`; slot `7` is the
+ * per-core ONCHIP arena (`SPACE_ONCHIP`) and never emits `OP_SET_BASE` (raw on-chip offsets). */
+#define LITENPU_NUM_BINDABLE_SPACES      8u /* `SPACE_RAW (0)` .. `SPACE_ONCHIP (7)` */
+#define LITENPU_NUM_BASE_REG_SPACES      7u /* `OP_SET_BASE`/`BASE_REG` spaces `0..6` */
 
 typedef struct {
-    litenpu_dev_addr_t base_addrs[LITENPU_NUM_BINDABLE_SPACES]; /* 64-bit DMA physical base per `AddrSpaceID 0..6` */
-    uint8_t            valid_mask;                              /* Bit `s` = 1 when `base_addrs[s]` is bound */
-    uint8_t            reserved[7];
+    litenpu_dev_addr_t base_addrs[LITENPU_NUM_BASE_REG_SPACES]; /* 64-bit DMA physical base per `AddrSpaceID 0..6` */
+    litenpu_bo_t      *bo_refs[LITENPU_NUM_BINDABLE_SPACES];    /* Optional BO refs (`0..6` plus `7` ONCHIP) for in-flight pinning */
+    uint8_t            valid_mask;                              /* Bit `s` = 1 when space `s` is bound (incl. bit `7` ONCHIP) */
+    uint8_t            reserved[3];                             /* `[0..1]` deferred submit flags; `[2]` reserved */
+    uint32_t           onchip_generation;                       /* `bo->generation` captured for bound space-7 ONCHIP BO */
 } litenpu_binding_table_t;
 
 static inline void litenpu_binding_init(litenpu_binding_table_t *bt)
@@ -56,13 +61,17 @@ static inline void litenpu_binding_init(litenpu_binding_table_t *bt)
     if (bt == NULL) {
         return;
     }
-    for (i = 0u; i < LITENPU_NUM_BINDABLE_SPACES; ++i) {
+    for (i = 0u; i < LITENPU_NUM_BASE_REG_SPACES; ++i) {
         bt->base_addrs[i] = 0ULL;
     }
+    for (i = 0u; i < LITENPU_NUM_BINDABLE_SPACES; ++i) {
+        bt->bo_refs[i] = NULL;
+    }
     bt->valid_mask = 0u;
-    for (i = 0u; i < 7u; ++i) {
+    for (i = 0u; i < 3u; ++i) {
         bt->reserved[i] = 0u;
     }
+    bt->onchip_generation = 0u;
 }
 
 static inline int litenpu_binding_set_addr(
@@ -73,10 +82,11 @@ static inline int litenpu_binding_set_addr(
     if (bt == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (space_id >= LITENPU_NUM_BINDABLE_SPACES) {
+    if (space_id >= LITENPU_NUM_BASE_REG_SPACES) {
         return LITENPU_ERR_INVALID_ARG;
     }
     bt->base_addrs[space_id] = base_addr;
+    bt->bo_refs[space_id]    = NULL; /* Raw address binding takes no in-flight BO pin. */
     bt->valid_mask           = (uint8_t)(bt->valid_mask | (uint8_t)(1u << space_id));
     return LITENPU_OK;
 }
@@ -86,14 +96,46 @@ static inline int litenpu_binding_set_bo(
     uint8_t                  space_id,
     const litenpu_bo_t      *bo)
 {
+    int rc;
+
     if (bt == NULL || bo == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP || space_id >= LITENPU_NUM_BINDABLE_SPACES) {
+    if (space_id >= LITENPU_NUM_BINDABLE_SPACES) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    return litenpu_binding_set_addr(bt, space_id, bo->dev_addr);
+    if (bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        /* ONCHIP BOs are per-core: only space 7 binding is valid; ownership is checked at submit.
+         * The raw on-chip offset lives in `bo->dev_addr`; no `BASE_REG` slot is consumed. */
+        if (space_id != (uint8_t)LITENPU_SPACE_ONCHIP ||
+            bo->partition != (uint8_t)LITENPU_BO_ONCHIP) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        bt->bo_refs[space_id]  = (litenpu_bo_t *)bo;
+        bt->valid_mask         = (uint8_t)(bt->valid_mask | (uint8_t)(1u << space_id));
+        bt->onchip_generation  = bo->generation;
+        return LITENPU_OK;
+    }
+    if (space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    rc = litenpu_binding_set_addr(bt, space_id, bo->dev_addr);
+    if (rc == LITENPU_OK) {
+        bt->bo_refs[space_id] = (litenpu_bo_t *)bo;
+    }
+    return rc;
 }
+
+/*
+ * Deferred priority fairness / anti-starvation policy (ADR-0013 §3.3):
+ *   - Direct ring submissions are strictly FIFO in `CommandRing v2` order; no preemption.
+ *   - Deferred jobs select `HIGH > NORMAL > LOW`, equal priority FIFO by admission `job_id`.
+ *   - Bounded aging: each skipped queued job counts selections of a different job on the same
+ *     core; once the oldest queued job reaches `LITENPU_SCHED_DEFERRED_AGING_THRESHOLD` skipped
+ *     selections it is promoted/selected next regardless of priority. Counters saturate at the
+ *     threshold so bounded wait is deterministic and cannot overflow.
+ */
+#define LITENPU_SCHED_DEFERRED_AGING_THRESHOLD 8u
 
 /* Completion Fence, Static Job Tracking Slot & Submission Options ------------------------------ */
 
@@ -120,7 +162,7 @@ struct litenpu_sched_job_slot {
     int32_t  status_rc;   /* `LITENPU_POLL_PENDING`, `LITENPU_POLL_DONE`, or `< 0` `LITENPU_ERR_*` */
     uint8_t  priority;    /* `litenpu_sched_prio_t` */
     uint8_t  in_use;
-    uint8_t  reserved[6];
+    uint8_t  reserved[6]; /* `[0]` dispatch state; `[1]` retired outcome observed/reusable; `[2..5]` free/retired next OR active pin-set id */
 };
 
 #ifndef LITENPU_SCHED_JOB_SLOT_T_DEFINED
@@ -151,6 +193,12 @@ static inline void litenpu_submit_opts_init_default(litenpu_submit_opts_t *opts)
  * core matching `graph->required_features`). Automatically prepends `OP_SET_BASE` descriptors for
  * `bindings`, patches any `>4GB` `graph->relocs`, appends an `IRQ_FENCE` completion barrier if
  * needed, advances `cmdq.wptr`, and returns `fence_out`.
+ *
+ * Placement respects `dev->max_inflight_dma_cores`: when the active-core cap is reached, work is
+ * placed only on an already-active compatible core (or an active `preferred_core`). If the cap
+ * would require activating a new core (explicit inactive `preferred_core`, or no active core
+ * supports the required features), submission fails deterministically with `LITENPU_ERR_BUSY`
+ * before mutating slots/pins/ring state; callers may retry after in-flight work retires.
  */
 int litenpu_submit_graph(
     litenpu_device_t              *dev,
@@ -178,6 +226,8 @@ int litenpu_submit_descs(
  *   - Returns `LITENPU_POLL_PENDING` (`0`) while still in-flight without error.
  *   - Returns `< 0` (`LITENPU_ERR_HAL_DMA`, `LITENPU_ERR_HAL_CFG`, `LITENPU_ERR_HAL_TIMEOUT`,
  *     or `LITENPU_ERR_CORE_RESET`) if the core faulted or underwent watchdog recovery.
+ *   - Returns `LITENPU_ERR_JOB_NOT_FOUND` for unknown/stale fences after their retired outcome
+ *     was observed and the job slot was reused; stale fences never report `DONE`/OK.
  */
 int litenpu_poll(litenpu_device_t *dev, litenpu_fence_t fence);
 
@@ -198,6 +248,18 @@ int litenpu_wait_with_stats(
 
 /* Wait for `core_id` (or `LITENPU_CORE_ANY` = all cores) to drain all in-flight descriptors. */
 int litenpu_wait_idle(litenpu_device_t *dev, uint32_t core_id, uint32_t timeout_ms);
+
+/*
+ * Cancel a deferred/not-yet-ring-committed job (`fence` returned at submit):
+ *   - Queued in the deferred software queue (`LITENPU_JOB_SLOT_QUEUED`): removes queue/descriptor
+ *     storage accounting, retires the job slot/pins with deterministic cancelled error
+ *     `LITENPU_ERR_BUSY` (subsequent poll/wait returns that non-success promptly), returns `LITENPU_OK`.
+ *   - Already ring-committed, dispatched, streaming, or in-flight: returns `LITENPU_ERR_BUSY`
+ *     without altering the job; core reset is required to abort it (ADR-0013 §3.4).
+ *   - Unknown, already retired, or mismatched handle: `LITENPU_ERR_JOB_NOT_FOUND`; invalid
+ *     arguments: `LITENPU_ERR_NULL_PTR` / `LITENPU_ERR_INVALID_ARG`.
+ */
+int litenpu_sched_cancel(litenpu_device_t *dev, litenpu_fence_t fence);
 
 /* Scheduler Throughput & Per-Core Watchdog Recovery Telemetry ---------------------------------- */
 

@@ -14,23 +14,40 @@ Everything here is board-independent. A target never imports the compiler, runti
 they never import a target; the only interface between the two halves is the LiteX output directory
 (`csr.csv`, `soc.json`, `hw_manifest.json`).
 
-> **Phase 4 implementation status (working tree; 2026-12-16; independently verified PASS; ready for the Phase 4 commit — no commit hash claimed):** Phase 0/1/2/3A/3B are committed
-> (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`). Phase 4 v6-only compiler/loader implementation
-> is complete and independently verified: `V-STATIC-P4` PASS zero remaining defects
-> (`build/refactor/verify/P4/static/report_r2.md`, original `report.md`; static gates
-> `git diff --check`, `gen_contracts --check`, `check_layers` 138/138/0, strict C99/key py_compile,
-> no RTL/target changes all PASS) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md`
-> and `report_r3.md`, original `report.md`; final emulator-flags delta fresh 19/19 tests 0 skips,
-> manifest SHA matches emulator, frozen `.bin` unchanged; prior fresh reused per policy: core gate
-> 238 pass + one documented opt-in `LITENPU_MATRIX_SIM` skip, R1/R2-SIM 3-tier 0-ULP 2 samples/24B,
-> required-5/full-41 matrix 3-tier 0-ULP 41/41, C mock CommandRing 0-ULP, plan budget, build matrix
-> prod/mock/kernel/RV32/boot ROM syntax; no board tests/no large `migen.sim`). Full 41/41 3-tier
-> sweep passes, required-5/W4 proxies pass, 63 test files, one documented opt-in skip. Package ABI
-> is v6-only: v4/v5/unknown versions reject before payload parsing with `LITENPU_ERR_BAD_ABI`. In
-> the Phase 4 tree the C runtime provides v6 package load/validation/info/IO/capability/admission
-> and zero-allocation binding/reloc patching; production inference execution, contexts, scheduler,
-> and BO ownership are deferred to Phase 5 (execution APIs return deterministic `-9
-> LITENPU_ERR_UNSUPPORTED_OP`).
+> **Phase 5 implementation status (implementation complete and independently verified PASS — `V-STATIC-P5`
+> `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`;
+> ready for the Phase 5 commit — commit hash not claimed in docs; implementation and static-verification fixes plus
+> final layout LOC splits/consolidation, doc/metric truthfulness, and latest compiler mixed-ONCHIP/DDR slot fallback + demo ONCHIP binding fixes applied in the working tree):** Phase 0/1/2/3A/3B are committed (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`).
+> Phase 4 v6-only compiler/loader/oracle/harness baseline remains in tree; historical Phase 4
+> independent verification (`V-STATIC-P4`/`V-SIM-P4`, reports under `build/refactor/verify/P4/`;
+> full 41/41 3-tier sweep, required-5/W4 proxies, 63 test files at that exit, one documented opt-in
+> skip) applies to the Phase 4 tree only. Phase 5 implements the production v6 runtime execution
+> path in the working tree (serial ExecutionPlan executor/runner, public `litenpu_context_*` API,
+> model-owned shared immutable BOs, workspace admission/isolation with public load diagnostics,
+> BO pin/free `BUSY` lifecycle and safe destroy lifetime, scheduler deferred priority/aging/cancel/
+> timeout/watchdog/core-reset/ONCHIP affinity/reservation/binding/reclaim with BO metadata
+> generation + binding `onchip_generation` reset isolation, explicit pool/config/registry
+> interfaces (`litenpu_pool.c`, `litenpu_runtime_config.h`), public load diagnostics
+> (`litenpu_load_diag_t`), exact `DMA_COHERENT_IO` external-output publish-sync skip
+> semantics, MF-16 exact range sync, MF-17 fused input/output staging, MF-26 C packer parity,
+> FALLBACK_CLASSIFY layout-only fallback separation; approved pure layout modules
+> `litenpu_layout.c`/`litenpu_layout_f32.c`/`litenpu_layout_runtime.c` + `litenpu_layout_view.c`
+> helper and `litenpu_session_io.c` boundary, legacy `litenpu_cmd_builder*.c` excluded until Phase 6
+> removal, §5.7 raw grep 22/31 modules informational only; 31 common C modules all <=2500 lines;
+> local reports/logs under `build/refactor/P5/FIX_*/`). Package ABI is v6-only: v4/v5/unknown versions reject before payload
+> parsing with `LITENPU_ERR_BAD_ABI`. Production execution APIs execute through the Phase 5
+> runtime/session/context/executor paths; `-9 LITENPU_ERR_UNSUPPORTED_OP` remains only for genuine
+> unsupported capability/contract gates (for example active `tile_loop.pipe_depth > 0`,
+> `LITENPU_BATCH_FLAG_SPREAD`, and unsupported op/dtype/layout combinations), not a general Phase 4
+> deferral. The tree has 79 root `test/test_*.py` files including the Phase 5 suites
+> (`test_context_concurrency.py`, `test_runtime_scheduler.py`, `test_model_residency.py`,
+> `test_bo_pin_lifecycle.py`, `test_weight_pack_parity.py`, `test_layout_rows_copy.py`,
+> `test_runtime_capabilities.py`, `test_runtime_direct_io.py`, `test_runtime_pool_config.py`,
+> `test_onchip_reservation.py`, `test_runner_destroy_dma_coherent.py`,
+> `test_kernel_profile_consistency.py`, `test_runner_row_resolution.py`,
+> `test_executor_boundary_sync.py`, `test_layout_runtime_residuals.py`, `test_mixed_onchip_slot_fallback.py`, extended
+> `test_plan_executor_serial.py`). Phase 5 is independently verified PASS (`V-STATIC-P5`
+> `build/refactor/verify/P5/static/report.md`; `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`).
 
 ---
 
@@ -282,11 +299,23 @@ So a `CNN` bitstream cannot run a package compiled for `FULL`, and lowering with
 differ from the target's `csr.csv` produces a package that the loader refuses at load time (not at the
 first wrong tile).
 
-In the Phase 4 working tree the C runtime supports v6 load, model/IO metadata, capability/geometry/
-admission validation, and zero-allocation binding/reloc patching. Production inference execution,
-context/scheduler/BO ownership, and baking are Phase 5 work; until then production execution APIs
-return deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP` (the C mock backend/default `CommandRing`
-minimal real-`HWTileDesc` 0-ULP probe is `test/test_plan_executor_serial.py`). See
+In the current Phase 5 working tree the C runtime supports v6 load, model/IO metadata,
+capability/geometry/admission validation (including public `litenpu_load_diag_t` required/available
+diagnostics and cumulative per-core ONCHIP admission/affinity/binding/reclaim), zero-allocation
+binding/reloc patching, and production inference execution through the mechanical serial
+ExecutionPlan executor/runner/context paths, including context scheduler/BO ownership, coalesced
+exact-range sync, and fused input/output staging. `-9 LITENPU_ERR_UNSUPPORTED_OP` remains only for
+genuinely unsupported capability/contract gates (for example active `tile_loop.pipe_depth > 0`,
+`LITENPU_BATCH_FLAG_SPREAD`, and unsupported op/dtype/layout combinations), not blanket execution
+deferral. The C mock backend/default `CommandRing` minimal real-`HWTileDesc` 0-ULP probe
+(`test/test_plan_executor_serial.py`) is retained and extended by Phase 5 production executor/runner
+coverage. Static fixes plus final layout LOC splits/consolidation and doc/metric truthfulness fixes
+are applied in the working tree; non-legacy runtime layout/stride/tail/weight/tile/group geometry
+is consolidated in approved `lp_layout_*` modules (`litenpu_layout.c`/`litenpu_layout_f32.c`/
+`litenpu_layout_runtime.c` + `litenpu_layout_view.c` helper) with `litenpu_session_io.c` boundary
+and legacy `litenpu_cmd_builder*.c` explicitly excluded until Phase 6 removal (§5.7 raw
+grep 22/31 informational only); Phase 5 is independently verified PASS (`V-STATIC-P5`
+`build/refactor/verify/P5/static/report.md`; `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`). See
 [`api_software.md`](api_software.md#5-package-binary-abi-guarantees) for the full package ABI.
 
 ---
@@ -575,13 +604,29 @@ descriptors). `OP_SET_BASE` descriptors can update spaces `0..6` inline; space `
 - Size is reported in `cmdq.status[31:16]` (`onchip_kb`) and `topology_info[31:21]`.
 - The compiler packs the highest-traffic pure-HW tensors into the arena while capacity allows
   (`compiler/passes/arena_plan.py` static arena planner), marking them `AddrSpaceID.ONCHIP`;
-  everything else stays in DRAM.
+  everything else stays in DRAM. Because v6 buffer slot 4 (`ARENA`) maps to a single runtime
+  binding space, ONCHIP allocations are emitted only when slot 4 can be exclusively ONCHIP (all
+  slot-4 intermediate roots eligible, pure-HW, and non-`TILE_BLOCKED`); otherwise the planner
+  deterministically falls back to all-DDR allocations (`total_onchip_bytes = 0`), preserving pure
+  all-ONCHIP plans. `compiler/layout_normalize.py` final-plan validation rejects any plan mixing
+  ONCHIP and non-ONCHIP layouts in one slot or using multiple ONCHIP slots
+  (`test/test_mixed_onchip_slot_fallback.py`).
 - A package whose v6 header `hw_geometry.onchip_arena_bytes` does not match the synthesized arena
   is rejected with `LITENPU_ERR_HW_CAPS_MISMATCH`; admission also rejects a plan whose
   `total_onchip_bytes` exceeds synthesized capacity with `LITENPU_ERR_ARENA_TOO_SMALL`.
 - On the software side the arena is a distinct pointer tag (`LITENPU_ONCHIP_VIRT_BASE` in
   `software/include/litenpu_hal.h`, retained production ABI/HAL header), translated to
   `(space_id = 7, 32-bit offset)` in `w15`. No DMA address word ever carries an "on-chip" address bit.
+- Phase 5 runtime ONCHIP handling maps single all-ONCHIP slots to `SPACE_ONCHIP (7)` and
+  allocates them per core through the cumulative ONCHIP bump arena with per-context affinity,
+  space-7 binding/pinning (no `BASE_REG`/`OP_SET_BASE`), and core-reset/workspace-destroy reclaim.
+  This is the runtime B-06 single-slot-space invariant: mixed ONCHIP+DDR slots, multiple ONCHIP
+  slots, and model-owned ONCHIP slots are rejected deterministically at model load
+  (`LITENPU_ERR_UNSUPPORTED_OP`); slots accessed by non-`COMPUTE_HW` CPU/layout steps are demoted
+  to canonical host-accessible DDR space; hole reuse is high-water only (non-LIFO). The demo
+  `mlp_gemm_chain` binds its ONCHIP intermediate BO to space 7 (`LITENPU_SPACE_ONCHIP`) and checks
+  every `litenpu_binding_set_bo` result. Kernel ONCHIP space-7 binding/UAPI remains Phase 7 work. See
+  [`api_software.md`](api_software.md#811-bare-metal-static-capacity-formula-and-worst-case-worksheet-phase-5).
 
 ---
 
@@ -640,9 +685,9 @@ Written by `deploy/build_hw.py:144`. Top level: `version`, `output_dir`, `soc_di
 | Kernel driver | BAR0 map + `csr.csv` offsets | `driver/kernel/bus/npu_pci.c` |
 | Production PCIe boot ROM | generated CSR/memory headers | `software/pcie_boot_rom/` (archived as `pcie_boot_rom.bin`) |
 
-> **Clean-build note (Phase 3B/Phase 4):** bitstreams and `.pkg.bin` packages built before Phase 3B
-> are not compatible with this tree; rebuild them from the current source. In the Phase 4 working
-> tree packages are v6-only: v4/v5/unknown ABI versions reject before payload parsing with
+> **Clean-build note (Phase 3B/Phase 4; retained in Phase 5 working tree):** bitstreams and
+> `.pkg.bin` packages built before Phase 3B are not compatible with this tree; rebuild them from the
+> current source. In the current tree packages are v6-only: v4/v5/unknown ABI versions reject before payload parsing with
 > `LITENPU_ERR_BAD_ABI` (no legacy v5 header/reader acceptance). Retained production
 > `software/` assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and
 > `software/pcie_boot_rom/`; the `litenpu.software` package exposes only `get_include_dir()` and

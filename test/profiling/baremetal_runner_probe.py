@@ -10,8 +10,8 @@ Compiles ``test/profiling/baremetal_runner_probe.c`` with
 ``-DLITENPU_PROFILE_BAREMETAL=1`` and **without** ``linux_platform.c`` /
 ``linux_file_io.c`` / ``backend_baremetal.c`` so that:
 
-* ``dev->hooks.host_alloc == NULL`` (weak platform hook resolves to NULL), forcing
-  shared ``driver/common`` (BO/scheduler/runner) onto its static bare-metal pools,
+* ``dev->hooks.host_alloc == NULL`` (no host platform-hooks provider registered),
+  forcing shared ``driver/common`` (BO/scheduler/runner) onto its static bare-metal pools,
 * the in-tree ``backend_mock.c`` + ``mock_tile_exec.c`` backend executes the tile
   work on the host (no MMIO, CSR, kernel, or FPGA needed),
 * the probe runs the same runner-centric flow as ``demo/baremetal/main.c``:

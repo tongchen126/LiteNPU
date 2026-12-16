@@ -15,6 +15,7 @@ import importlib.util
 import operator
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -26,9 +27,23 @@ import numpy as np
 
 from litenpu.common import HWFeature, HardwareConfig, get_build_dir, get_tool_env
 from litenpu.compiler import compile_onnx_to_package
+from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.driver import get_driver_include_dir
+from test.harness.distributions import quantize_for_graph
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# ExecuTorch AOT/runtime test constants (host-side expected outputs + ET runner args).
+_ET_MOCK_URI = "mock://?features=0x3&onchip_kb=64"
+_ET_IN_CH = 16
+_ET_OUT_CH = 16
+_ET_REF_PATTERN_COUNT = 7
+_ET_THREAD_COUNT = 4
+_ET_ITER_COUNT = 20
+_ET_INPUT_SCALE = 0.05
+_ET_RUNNER_Q_TOL = 0.25
+_ET_RUNNER_FP_TOL = 1e-4
+_ET_RUNNER_FAIL_EXIT = 17
 
 
 # Lightweight Mock FX / ExecuTorch Loader (runs without torch installed) --------------------------
@@ -311,8 +326,120 @@ class TestV4ExecuTorchAotAndRuntime(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls._mod, cls._torch = _load_mocked_aot_partitioner()
-        cls._work_root = get_build_dir("test_v4_et_aot_runtime")
+        cls._work_root = get_build_dir("refactor", "P5", "MIGRATE_ET", "work")
         cls._work_root.mkdir(parents=True, exist_ok=True)
+
+    def _build_mock_driver_lib(self) -> Path:
+        """Build the current-tree host driver with the opt-in mock backend."""
+        drv_x86 = self._work_root / "drv_x86"
+        mk = subprocess.run(
+            [
+                "make", "-C", str(_REPO_ROOT / "driver"), "all",
+                f"OUT_DIR={drv_x86}",
+                "LITENPU_ENABLE_MOCK_BACKEND=1",
+                f"-j{os.cpu_count() or 4}",
+            ],
+            env=get_tool_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(mk.returncode, 0, f"mock driver build failed:\n{mk.stdout}\n{mk.stderr}")
+        lib = drv_x86 / "liblitenpu.a"
+        self.assertTrue(lib.is_file(), f"mock driver archive missing: {lib}")
+        return lib
+
+    def _build_x86_et_runner(self) -> Path:
+        """Link a fresh x86 ExecuTorch runner using the current adapter + mock driver archive."""
+        drv_lib = self._build_mock_driver_lib()
+        cxx = shutil.which(os.environ.get("CXX", "g++"))
+        self.assertIsNotNone(cxx)
+        inc_dir = Path(get_driver_include_dir())
+        et_dir = _REPO_ROOT / "adapters" / "executorch"
+        et_src = get_build_dir("executorch_src")
+        et_x86 = get_build_dir("verify_p4_et_x86")
+        cmake_build = et_x86 / "cmake_build"
+        et_src_link = et_x86 / "_et_src_link"
+        required = (
+            et_src_link,
+            cmake_build / "include",
+            cmake_build / "libexecutorch.a",
+            cmake_build / "libexecutorch_core.a",
+            cmake_build / "libexecutorch_selected_kernels.a",
+            cmake_build / "kernels" / "quantized" / "libquantized_ops_lib.a",
+            cmake_build / "kernels" / "quantized" / "libquantized_kernels.a",
+            cmake_build / "kernels" / "portable" / "libportable_kernels.a",
+            cmake_build / "kernels" / "portable" / "cpu" / "util" / "libkernels_util_all_deps.a",
+            cmake_build / "extension" / "data_loader" / "libextension_data_loader.a",
+        )
+        self.assertTrue(
+            all(p.exists() for p in required),
+            "ExecuTorch x86 runtime build artifacts are required for et_runner (no silent skip)",
+        )
+        out_dir = self._work_root / "et_x86_runner"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        adapter_obj = out_dir / "litenpu_et_backend.o"
+        runner_obj = out_dir / "et_runner.o"
+        runner_bin = out_dir / "et_runner"
+        common = [
+            cxx,
+            "-std=c++17",
+            "-O2",
+            "-fno-exceptions",
+            "-fno-rtti",
+            "-DEXECUTORCH_HEADER_AVAILABLE",
+            "-DC10_USING_CUSTOM_GENERATED_MACROS",
+            "-DET_LOG_ENABLED=0",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{inc_dir}",
+            f"-I{et_dir}",
+            "-isystem", str(et_src_link),
+            "-isystem", str(et_src / "runtime" / "core" / "portable_type" / "c10"),
+            "-isystem", str(cmake_build / "include"),
+        ]
+        for src, obj in (
+            (et_dir / "litenpu_et_backend.cpp", adapter_obj),
+            (et_dir / "et_runner.cpp", runner_obj),
+        ):
+            comp = subprocess.run(
+                [*common, "-c", str(src), "-o", str(obj)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(comp.returncode, 0, f"ET x86 runner compile failed:\n{comp.stderr}")
+        link = subprocess.run(
+            [
+                cxx,
+                "-O2",
+                "-Wl,--gc-sections",
+                str(runner_obj),
+                str(adapter_obj),
+                "-Wl,--whole-archive",
+                str(cmake_build / "libexecutorch_selected_kernels.a"),
+                str(cmake_build / "kernels" / "quantized" / "libquantized_ops_lib.a"),
+                str(cmake_build / "libexecutorch.a"),
+                str(drv_lib),
+                "-Wl,--no-whole-archive",
+                str(cmake_build / "kernels" / "quantized" / "libquantized_kernels.a"),
+                str(cmake_build / "kernels" / "portable" / "libportable_kernels.a"),
+                str(cmake_build / "kernels" / "portable" / "cpu" / "util" / "libkernels_util_all_deps.a"),
+                str(cmake_build / "extension" / "data_loader" / "libextension_data_loader.a"),
+                str(cmake_build / "libexecutorch_core.a"),
+                "-pthread",
+                "-lm",
+                "-o",
+                str(runner_bin),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(link.returncode, 0, f"ET x86 runner link failed:\n{link.stderr}")
+        self.assertTrue(runner_bin.is_file(), "fresh x86 et_runner binary missing")
+        return runner_bin
 
     def _make_base_ep(
         self,
@@ -748,25 +875,12 @@ class TestV4ExecuTorchAotAndRuntime(unittest.TestCase):
         self.assertEqual(parsed_cfg.resize_max_pixel_bytes, 512)
 
     def test_06_cpp_null_strides_auto_policy_and_thread_safety(self) -> None:
-        """Verify LiteNPUETBackend::execute() NULL-stride TensorImpl, AUTO policy, and TSAN/ASAN thread safety."""
+        """Verify LiteNPUETBackend::execute() real mock execution, NULL-stride TensorImpl, and thread safety."""
         et_src = get_build_dir("executorch_src")
         et_x86 = get_build_dir("verify_p4_et_x86")
         # Always build the driver into this test's work dir so stale pre-built archives cannot mask
         # the v6-only runtime behavior currently under test.
-        drv_x86 = self._work_root / "drv_x86"
-        mk = subprocess.run(
-            [
-                "make", "-C", str(_REPO_ROOT / "driver"), "all",
-                f"OUT_DIR={drv_x86}",
-                "LITENPU_ENABLE_MOCK_BACKEND=1",
-                f"-j{os.cpu_count() or 4}",
-            ],
-            env=get_tool_env(),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(mk.returncode, 0, mk.stderr)
+        drv_lib = self._build_mock_driver_lib()
 
         cxx = shutil.which(os.environ.get("CXX", "g++"))
         self.assertIsNotNone(cxx)
@@ -777,7 +891,7 @@ class TestV4ExecuTorchAotAndRuntime(unittest.TestCase):
         import onnx
         from onnx import TensorProto, helper, numpy_helper
         rng = np.random.default_rng(11)
-        w = rng.integers(-20, 20, size=(16, 16), dtype=np.int8)
+        w = rng.integers(-20, 20, size=(_ET_OUT_CH, _ET_IN_CH), dtype=np.int8)
         g = helper.make_graph(
             [
                 helper.make_node("QuantizeLinear", ["X", "sx", "zx"], ["xq"]),
@@ -788,8 +902,8 @@ class TestV4ExecuTorchAotAndRuntime(unittest.TestCase):
                 helper.make_node("DequantizeLinear", ["yq", "sy", "zy"], ["Y"]),
             ],
             "gemm_et",
-            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 16])],
-            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 16])],
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, _ET_IN_CH])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, _ET_OUT_CH])],
             initializer=[
                 numpy_helper.from_array(np.array(0.05, dtype=np.float32), "sx"),
                 numpy_helper.from_array(np.array(0, dtype=np.int8), "zx"),
@@ -807,11 +921,49 @@ class TestV4ExecuTorchAotAndRuntime(unittest.TestCase):
         blob_path = self._work_root / "gemm.etlt"
         blob_path.write_bytes(etlt_blob)
 
+        # Build expected FP32 output bytes directly from the compiled package + independent emulator
+        # oracle (`GoldenTileEmulator`) for all 7 deterministic input patterns used by the thread test.
+        compiled = compile_onnx_to_package(m, hw_config=cfg_et)
+        et_ver, _et_flags, et_pkg_bytes = self._mod.unpack_delegate_blob(etlt_blob)
+        self.assertEqual(et_ver, 1)
+        self.assertEqual(et_pkg_bytes, compiled.pkg_bytes, "ETLT payload must embed the compiled v6 package")
+        emu = GoldenTileEmulator(et_pkg_bytes, hw_config=cfg_et)
+        ref_rows = np.zeros((_ET_REF_PATTERN_COUNT, _ET_OUT_CH), dtype=np.float32)
+        scale_f32 = np.float32(_ET_INPUT_SCALE)
+        for pat in range(_ET_REF_PATTERN_COUNT):
+            x_row = np.array(
+                [[scale_f32 * np.float32((pat + k) % 7 - 3) for k in range(_ET_IN_CH)]],
+                dtype=np.float32,
+            )
+            q_in = quantize_for_graph(compiled.graph_ir, x_row)
+            out_q = np.asarray(emu.run(q_in))
+            out_f32 = (
+                (out_q.reshape(-1).astype(np.float32) - np.float32(compiled.header.output_zp))
+                * np.float32(compiled.header.output_scale)
+            ).astype(np.float32)
+            ref_rows[pat] = out_f32
+        ref_path = self._work_root / "gemm_ref7.bin"
+        ref_path.write_bytes(np.ascontiguousarray(ref_rows, dtype=np.float32).tobytes())
+
+        # Expected FP32 output bytes for the NULL-stride test input `0.05f * (i - 8)`.
+        x_ns = np.array(
+            [[scale_f32 * np.float32(i - 8) for i in range(_ET_IN_CH)]],
+            dtype=np.float32,
+        )
+        q_ns = quantize_for_graph(compiled.graph_ir, x_ns)
+        out_ns = (
+            (np.asarray(emu.run(q_ns)).reshape(-1).astype(np.float32) - np.float32(compiled.header.output_zp))
+            * np.float32(compiled.header.output_scale)
+        ).astype(np.float32)
+        ref_ns_path = self._work_root / "gemm_ref_null_strides.bin"
+        ref_ns_path.write_bytes(np.ascontiguousarray(out_ns, dtype=np.float32).tobytes())
+
         # 2. Standalone C++17 concurrent execution + AUTO policy test (ASAN+UBSAN)
         cpp_thr = self._work_root / "test_et_threads.cpp"
         bin_thr = self._work_root / "test_et_threads"
         cpp_thr.write_text(
             r"""
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -820,15 +972,90 @@ class TestV4ExecuTorchAotAndRuntime(unittest.TestCase):
 #include <vector>
 #include "litenpu_et_backend.h"
 
+#define ET_THREAD_COUNT 4
+#define ET_ITER_COUNT 20
+#define ET_IO_ELEM_COUNT 16
+#define ET_INPUT_SCALE 0.05f
+#define ET_PATTERN_MOD 7
+#define ET_PATTERN_BIAS 3
+#define ET_REF_PATTERN_COUNT 7
+#define ET_TENSOR_RANK 2
+#define ET_TENSOR_DIM0 1
+#define ET_TENSOR_DIM1 16
+#define ET_TOTAL_LAYERS 1
+#define ET_HW_LAYERS 1
+#define ET_CPU_LAYERS 0
+#define ET_TMP_BLOB_FILL 0xAAu
+#define ET_MOCK_URI "mock://?features=0x3&onchip_kb=64"
+#define ET_MISMATCH_GEOM_URI "mock://?features=0x3&onchip_kb=32"
+#define ET_FALLBACK_AUTO "AUTO"
+#define ET_BAD_ARGS_COUNT 1
+#define ET_BAD_DTYPE_ELEMS 1
+#define ET_EXIT_OK 0
+#define ET_EXIT_USAGE 2
+#define ET_EXIT_READ_BLOB 3
+#define ET_EXIT_READ_REF 4
+#define ET_EXIT_INIT 5
+#define ET_EXIT_THREADS 6
+#define ET_EXIT_LAST_ERROR 7
+#define ET_EXIT_BAD_ARGS 8
+#define ET_EXIT_BAD_DTYPE 9
+#define ET_EXIT_DISABLED_POLICY 10
+#define ET_EXIT_MISMATCH_INIT 11
+
+namespace {
+
+bool read_file(const char *path, std::vector<uint8_t> *out)
+{
+    if (path == nullptr || out == nullptr) {
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        return false;
+    }
+    const std::streamoff end = ifs.tellg();
+    if (end < 0) {
+        return false;
+    }
+    const size_t sz = static_cast<size_t>(end);
+    ifs.seekg(0, std::ios::beg);
+    out->resize(sz);
+    if (sz > 0u) {
+        ifs.read(reinterpret_cast<char *>(out->data()), static_cast<std::streamsize>(sz));
+    }
+    return static_cast<bool>(ifs) || ifs.eof();
+}
+
+void fill_tensor_view(
+    litenpu::executorch::TensorView *view,
+    void *data,
+    litenpu::executorch::ScalarType dtype)
+{
+    view->data        = data;
+    view->dtype       = dtype;
+    view->layout      = LITENPU_IO_LAYOUT_RAW;
+    view->ndim        = ET_TENSOR_RANK;
+    view->shape[0]    = ET_TENSOR_DIM0;
+    view->shape[1]    = ET_TENSOR_DIM1;
+    view->byte_strides[0] = 0;
+    view->byte_strides[1] = 0;
+}
+
+} // namespace
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 2;
-    std::ifstream ifs(argv[1], std::ios::binary | std::ios::ate);
-    if (!ifs) return 3;
-    const size_t sz = static_cast<size_t>(ifs.tellg());
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> blob(sz);
-    ifs.read(reinterpret_cast<char *>(blob.data()), static_cast<std::streamsize>(sz));
+    if (argc != 3) return ET_EXIT_USAGE;
+    std::vector<uint8_t> blob;
+    if (!read_file(argv[1], &blob) || blob.empty()) return ET_EXIT_READ_BLOB;
+    std::vector<uint8_t> ref_bytes;
+    const size_t expected_ref_bytes =
+        static_cast<size_t>(ET_REF_PATTERN_COUNT) * ET_IO_ELEM_COUNT * sizeof(float);
+    if (!read_file(argv[2], &ref_bytes) || ref_bytes.size() != expected_ref_bytes) {
+        return ET_EXIT_READ_REF;
+    }
+    const uint8_t *ref_rows = ref_bytes.data();
 
     litenpu::executorch::LiteNPUBackend backend;
     litenpu::executorch::BackendHandle *handle = nullptr;
@@ -836,69 +1063,143 @@ int main(int argc, char **argv)
         std::vector<uint8_t> tmp_blob = blob;
         litenpu::executorch::ProcessedBlob pb{tmp_blob.data(), tmp_blob.size()};
         std::vector<litenpu::executorch::CompileSpec> specs{
-            {"device_uri", "mock://?features=0x3&onchip_kb=64"},
-            {"fallback_policy", "AUTO"},
+            {"device_uri", ET_MOCK_URI},
+            {"fallback_policy", ET_FALLBACK_AUTO},
         };
         if (backend.init(pb, specs, &handle) != LITENPU_OK || handle == nullptr) {
-            return 4;
+            return ET_EXIT_INIT;
         }
-        std::memset(tmp_blob.data(), 0xAA, tmp_blob.size());
+        std::memset(tmp_blob.data(), ET_TMP_BLOB_FILL, tmp_blob.size());
     }
 
+    std::atomic<int> err_cnt{0};
     std::vector<std::thread> threads;
-    int err_cnt = 0;
-    for (int t = 0; t < 4; ++t) {
+    threads.reserve(ET_THREAD_COUNT);
+    for (int t = 0; t < ET_THREAD_COUNT; ++t) {
         threads.emplace_back([&, t]() {
-            for (int it = 0; it < 20; ++it) {
-                float in_buf[16];
-                float out_buf[16]{};
-                for (int k = 0; k < 16; ++k) {
-                    in_buf[k] = 0.05f * static_cast<float>((t + it + k) % 7 - 3);
+            for (int it = 0; it < ET_ITER_COUNT; ++it) {
+                const int pattern = (t + it) % ET_PATTERN_MOD;
+                float in_buf[ET_IO_ELEM_COUNT];
+                float out_buf[ET_IO_ELEM_COUNT]{};
+                for (int k = 0; k < ET_IO_ELEM_COUNT; ++k) {
+                    in_buf[k] = ET_INPUT_SCALE *
+                        static_cast<float>((t + it + k) % ET_PATTERN_MOD - ET_PATTERN_BIAS);
                 }
                 litenpu::executorch::TensorView ins[1];
                 litenpu::executorch::TensorView outs[1];
-                ins[0].data = in_buf;
-                ins[0].dtype = litenpu::executorch::ScalarType::Float;
-                ins[0].ndim = 2;
-                ins[0].shape[0] = 1;
-                ins[0].shape[1] = 16;
-                outs[0].data = out_buf;
-                outs[0].dtype = litenpu::executorch::ScalarType::Float;
-                outs[0].ndim = 2;
-                outs[0].shape[0] = 1;
-                outs[0].shape[1] = 16;
+                fill_tensor_view(&ins[0], in_buf, litenpu::executorch::ScalarType::Float);
+                fill_tensor_view(&outs[0], out_buf, litenpu::executorch::ScalarType::Float);
                 litenpu::executorch::EValueSpan in_sp{ins, 1};
                 litenpu::executorch::EValueSpan out_sp{outs, 1};
-                /* Phase 4 production v6 execution is deferred to Phase 5: every valid execute
-                 * call must deterministically report LITENPU_ERR_UNSUPPORTED_OP (-9). */
-                if (backend.execute(handle, in_sp, out_sp) != LITENPU_ERR_UNSUPPORTED_OP) {
-                    ++err_cnt;
-                }
-                const char *err = litenpu::executorch::LiteNPUBackend::last_error(handle);
-                if (err == nullptr || std::strstr(err, "Phase 5") == nullptr) {
-                    ++err_cnt;
+                litenpu_run_stats_t stats{};
+                const int rc = backend.execute(handle, in_sp, out_sp, &stats);
+                const uint8_t *ref_row =
+                    ref_rows + static_cast<size_t>(pattern) * ET_IO_ELEM_COUNT * sizeof(float);
+                const bool bytes_match =
+                    std::memcmp(out_buf, ref_row, sizeof(out_buf)) == 0;
+                if (rc != LITENPU_OK ||
+                    stats.total_layers != ET_TOTAL_LAYERS ||
+                    stats.hw_layers != ET_HW_LAYERS ||
+                    stats.cpu_fallback_layers != ET_CPU_LAYERS ||
+                    !bytes_match) {
+                    err_cnt.fetch_add(1);
                 }
             }
         });
     }
     for (auto &th : threads) th.join();
-
-    /* Also exercise error path and verify last_error is populated cleanly. */
-    litenpu::executorch::TensorView bad_args[1];
-    litenpu::executorch::EValueSpan bad_sp{bad_args, 1};
-    if (backend.execute(handle, bad_sp) == LITENPU_OK) {
+    if (err_cnt.load() != 0) {
         backend.destroy(handle);
-        return 5;
+        return ET_EXIT_THREADS;
     }
-    if (std::strlen(litenpu::executorch::LiteNPUBackend::last_error(handle)) == 0u) {
+    const char *err_ok = litenpu::executorch::LiteNPUBackend::last_error(handle);
+    if (err_ok == nullptr || err_ok[0] != '\0') {
         backend.destroy(handle);
-        return 6;
+        return ET_EXIT_LAST_ERROR;
+    }
+
+    /* Error propagation: wrong arg span count -> deterministic INVALID_ARG + padded last_error. */
+    litenpu::executorch::TensorView bad_args[ET_BAD_ARGS_COUNT];
+    litenpu::executorch::EValueSpan bad_sp{bad_args, ET_BAD_ARGS_COUNT};
+    if (backend.execute(handle, bad_sp) != LITENPU_ERR_INVALID_ARG) {
+        backend.destroy(handle);
+        return ET_EXIT_BAD_ARGS;
+    }
+    const char *bad_err = litenpu::executorch::LiteNPUBackend::last_error(handle);
+    if (bad_err == nullptr || std::strstr(bad_err, "mismatch") == nullptr) {
+        backend.destroy(handle);
+        return ET_EXIT_BAD_ARGS;
+    }
+
+    /* Error propagation: unsupported tensor dtype -> deterministic UNSUPPORTED_DTYPE. */
+    float valid_in[ET_IO_ELEM_COUNT]{};
+    float valid_out[ET_IO_ELEM_COUNT]{};
+    litenpu::executorch::TensorView bad_dtype_args[2];
+    fill_tensor_view(&bad_dtype_args[0], valid_in, litenpu::executorch::ScalarType::Unknown);
+    fill_tensor_view(&bad_dtype_args[1], valid_out, litenpu::executorch::ScalarType::Float);
+    litenpu::executorch::EValueSpan bad_dtype_sp{bad_dtype_args, 2};
+    if (backend.execute(handle, bad_dtype_sp) != LITENPU_ERR_UNSUPPORTED_DTYPE) {
+        backend.destroy(handle);
+        return ET_EXIT_BAD_DTYPE;
+    }
+    const char *dtype_err = litenpu::executorch::LiteNPUBackend::last_error(handle);
+    if (dtype_err == nullptr || dtype_err[0] == '\0') {
+        backend.destroy(handle);
+        return ET_EXIT_BAD_DTYPE;
+    }
+
+    /* Negative init: mismatched device geometry must fail deterministically. */
+    {
+        litenpu::executorch::BackendHandle *bad_handle = nullptr;
+        litenpu::executorch::ProcessedBlob pb{blob.data(), blob.size()};
+        std::vector<litenpu::executorch::CompileSpec> bad_specs{
+            {"device_uri", ET_MISMATCH_GEOM_URI},
+            {"fallback_policy", ET_FALLBACK_AUTO},
+        };
+        if (backend.init(pb, bad_specs, &bad_handle) != LITENPU_ERR_HW_CAPS_MISMATCH ||
+            bad_handle != nullptr) {
+            backend.destroy(handle);
+            return ET_EXIT_MISMATCH_INIT;
+        }
+    }
+
+    /* Positive ETLT-embedded fallback_policy=disabled path on a pure-HW single-step package. */
+    {
+        litenpu::executorch::LiteNPUBackend disabled_backend;
+        litenpu::executorch::BackendHandle *disabled_handle = nullptr;
+        litenpu::executorch::ProcessedBlob pb{blob.data(), blob.size()};
+        std::vector<litenpu::executorch::CompileSpec> specs{
+            {"device_uri", ET_MOCK_URI},
+        };
+        if (disabled_backend.init(pb, specs, &disabled_handle) != LITENPU_OK ||
+            disabled_handle == nullptr) {
+            backend.destroy(handle);
+            return ET_EXIT_DISABLED_POLICY;
+        }
+        float in_buf[ET_IO_ELEM_COUNT];
+        float out_buf[ET_IO_ELEM_COUNT]{};
+        for (int k = 0; k < ET_IO_ELEM_COUNT; ++k) {
+            in_buf[k] = ET_INPUT_SCALE *
+                static_cast<float>((k % ET_PATTERN_MOD) - ET_PATTERN_BIAS);
+        }
+        litenpu::executorch::TensorView ins[1];
+        litenpu::executorch::TensorView outs[1];
+        fill_tensor_view(&ins[0], in_buf, litenpu::executorch::ScalarType::Float);
+        fill_tensor_view(&outs[0], out_buf, litenpu::executorch::ScalarType::Float);
+        litenpu::executorch::EValueSpan in_sp{ins, 1};
+        litenpu::executorch::EValueSpan out_sp{outs, 1};
+        const int drc = disabled_backend.execute(disabled_handle, in_sp, out_sp);
+        const bool dmatch = std::memcmp(out_buf, ref_rows, sizeof(out_buf)) == 0;
+        disabled_backend.destroy(disabled_handle);
+        if (drc != LITENPU_OK || !dmatch) {
+            backend.destroy(handle);
+            return ET_EXIT_DISABLED_POLICY;
+        }
     }
 
     backend.destroy(handle);
-    if (err_cnt != 0) return 7;
-    std::printf("PASS ET_CPP_THREADS_AND_COPY phase5_rc=%d\n", LITENPU_ERR_UNSUPPORTED_OP);
-    return 0;
+    std::printf("PASS ET_CPP_THREADS_AND_COPY rc=%d\n", LITENPU_OK);
+    return ET_EXIT_OK;
 }
 """,
             encoding="utf-8",
@@ -918,7 +1219,7 @@ int main(int argc, char **argv)
                 str(cpp_thr),
                 str(et_dir / "litenpu_et_backend.cpp"),
                 "-Wl,--whole-archive",
-                str(drv_x86 / "liblitenpu.a"),
+                str(drv_lib),
                 "-Wl,--no-whole-archive",
                 "-pthread",
                 "-lm",
@@ -931,24 +1232,35 @@ int main(int argc, char **argv)
         )
         self.assertEqual(comp.returncode, 0, f"Thread test compile failed:\n{comp.stderr}")
         run_thr = subprocess.run(
-            [str(bin_thr), str(blob_path)],
+            [str(bin_thr), str(blob_path), str(ref_path)],
             env={**get_tool_env(), "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1"},
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
             check=False,
         )
         self.assertEqual(run_thr.returncode, 0, f"Thread test failed:\n{run_thr.stdout}\n{run_thr.stderr}")
         self.assertIn("PASS ET_CPP_THREADS_AND_COPY", run_thr.stdout)
+        self.assertIn("rc=0", run_thr.stdout)
 
-        # 3. If ExecuTorch headers + x86 build exist, verify LiteNPUETBackend::execute() with strides==nullptr!
-        if (et_src / "runtime" / "core" / "portable_type" / "tensor_impl.h").is_file() and (
-            et_x86 / "cmake_build" / "libexecutorch_core.a"
-        ).is_file():
-            cpp_ns = self._work_root / "test_et_null_strides.cpp"
-            bin_ns = self._work_root / "test_et_null_strides"
-            cpp_ns.write_text(
-                r"""
+        # 3. Verify LiteNPUETBackend::execute() real execution with strides==nullptr (no silent skip).
+        et_headers = et_src / "runtime" / "core" / "portable_type" / "tensor_impl.h"
+        et_src_link = et_x86 / "_et_src_link"
+        et_exec_lib = et_x86 / "cmake_build" / "libexecutorch.a"
+        et_core_lib = et_x86 / "cmake_build" / "libexecutorch_core.a"
+        et_cmake_include = et_x86 / "cmake_build" / "include"
+        self.assertTrue(
+            et_headers.is_file()
+            and et_src_link.is_dir()
+            and et_exec_lib.is_file()
+            and et_core_lib.is_file()
+            and et_cmake_include.is_dir(),
+            "ExecuTorch x86 build artifacts are required for null-stride wrapper test (no silent skip)",
+        )
+        cpp_ns = self._work_root / "test_et_null_strides.cpp"
+        bin_ns = self._work_root / "test_et_null_strides"
+        cpp_ns.write_text(
+            r"""
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -959,48 +1271,99 @@ int main(int argc, char **argv)
 #include <executorch/runtime/platform/runtime.h>
 #include "litenpu_et_backend.h"
 
+#define ET_ARENA_BYTES 4096
+#define ET_IO_ELEM_COUNT 16
+#define ET_TENSOR_RANK 2
+#define ET_TENSOR_DIM0 1
+#define ET_TENSOR_DIM1 16
+#define ET_INPUT_SCALE 0.05f
+#define ET_INPUT_OFFSET 8
+#define ET_FILL_BYTE 0x55u
+#define ET_MOCK_URI "mock://?features=0x3&onchip_kb=64"
+#define ET_BAD_ARGS_COUNT 1
+#define ET_EXIT_OK 0
+#define ET_EXIT_USAGE 2
+#define ET_EXIT_READ_FILES 3
+#define ET_EXIT_INIT 4
+#define ET_EXIT_EXEC 5
+#define ET_EXIT_BYTES 6
+#define ET_EXIT_NEGATIVE 7
+
+namespace {
+
+bool read_bytes(const char *path, std::vector<uint8_t> *out)
+{
+    if (path == nullptr || out == nullptr) {
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        return false;
+    }
+    const std::streamoff end = ifs.tellg();
+    if (end < 0) {
+        return false;
+    }
+    const size_t sz = static_cast<size_t>(end);
+    ifs.seekg(0, std::ios::beg);
+    out->resize(sz);
+    if (sz > 0u) {
+        ifs.read(reinterpret_cast<char *>(out->data()), static_cast<std::streamsize>(sz));
+    }
+    return static_cast<bool>(ifs) || ifs.eof();
+}
+
+} // namespace
+
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 2;
+    if (argc != 3) return ET_EXIT_USAGE;
     executorch::runtime::runtime_init();
 
-    std::ifstream ifs(argv[1], std::ios::binary | std::ios::ate);
-    if (!ifs) return 3;
-    const size_t sz = static_cast<size_t>(ifs.tellg());
-    ifs.seekg(0, std::ios::beg);
-    std::vector<uint8_t> blob(sz);
-    ifs.read(reinterpret_cast<char *>(blob.data()), static_cast<std::streamsize>(sz));
+    std::vector<uint8_t> blob;
+    std::vector<uint8_t> ref_bytes;
+    const size_t ref_nbytes = static_cast<size_t>(ET_IO_ELEM_COUNT) * sizeof(float);
+    if (!read_bytes(argv[1], &blob) || blob.empty() ||
+        !read_bytes(argv[2], &ref_bytes) || ref_bytes.size() != ref_nbytes) {
+        return ET_EXIT_READ_FILES;
+    }
 
-    uint8_t arena[4096];
+    uint8_t arena[ET_ARENA_BYTES];
     executorch::runtime::MemoryAllocator alloc(sizeof(arena), arena);
     executorch::runtime::BackendInitContext init_ctx(&alloc);
 
     auto free_cb = [](void *ctx, void *data, size_t size) {
         auto *vec = static_cast<std::vector<uint8_t> *>(ctx);
         if (data != nullptr && size > 0u) {
-            std::memset(data, 0x55, size);
+            std::memset(data, ET_FILL_BYTE, size);
         }
         if (vec != nullptr) {
             vec->clear();
         }
     };
     executorch::runtime::FreeableBuffer fb(blob.data(), blob.size(), free_cb, &blob);
-    const char *uri = "mock://?features=0x3&onchip_kb=64";
+    const char *uri = ET_MOCK_URI;
     executorch::runtime::CompileSpec specs[1] = {
         {"device_uri", {const_cast<char *>(uri), std::strlen(uri)}}
     };
 
     litenpu::executorch::LiteNPUETBackend et_be;
     auto res = et_be.init(init_ctx, &fb, {specs, 1});
-    if (!res.ok()) return 4;
+    if (!res.ok()) return ET_EXIT_INIT;
 
-    float in_buf[16]{};
-    float out_buf[16]{};
-    for (int i = 0; i < 16; ++i) in_buf[i] = 0.05f * static_cast<float>(i - 8);
-    executorch::aten::TensorImpl::SizesType sizes[2] = {1, 16};
-    /* Explicitly omit dim_order and strides (nullptr) to verify M-H5 NULL-stride safety! */
-    executorch::aten::TensorImpl in_impl(executorch::aten::ScalarType::Float, 2, sizes, in_buf, nullptr, nullptr);
-    executorch::aten::TensorImpl out_impl(executorch::aten::ScalarType::Float, 2, sizes, out_buf, nullptr, nullptr);
+    float in_buf[ET_IO_ELEM_COUNT]{};
+    float out_buf[ET_IO_ELEM_COUNT]{};
+    for (int i = 0; i < ET_IO_ELEM_COUNT; ++i) {
+        in_buf[i] = ET_INPUT_SCALE * static_cast<float>(i - ET_INPUT_OFFSET);
+    }
+    executorch::aten::TensorImpl::SizesType sizes[ET_TENSOR_RANK] = {
+        ET_TENSOR_DIM0, ET_TENSOR_DIM1
+    };
+    /* Explicitly omit dim_order and strides (nullptr) to verify NULL-stride safety. */
+    executorch::aten::TensorImpl in_impl(
+        executorch::aten::ScalarType::Float, ET_TENSOR_RANK, sizes, in_buf, nullptr, nullptr);
+    executorch::aten::TensorImpl out_impl(
+        executorch::aten::ScalarType::Float, ET_TENSOR_RANK, sizes, out_buf, nullptr, nullptr);
     executorch::aten::Tensor in_t(&in_impl);
     executorch::aten::Tensor out_t(&out_impl);
     executorch::runtime::EValue ev_in(in_t);
@@ -1008,67 +1371,80 @@ int main(int argc, char **argv)
     executorch::runtime::EValue *args[2] = {&ev_in, &ev_out};
     executorch::runtime::BackendExecutionContext exec_ctx;
     const auto rc = et_be.execute(exec_ctx, res.get(), {args, 2});
+    if (rc != executorch::runtime::Error::Ok) {
+        et_be.destroy(res.get());
+        return ET_EXIT_EXEC;
+    }
+    if (std::memcmp(out_buf, ref_bytes.data(), sizeof(out_buf)) != 0) {
+        et_be.destroy(res.get());
+        return ET_EXIT_BYTES;
+    }
+    const auto bad_rc = et_be.execute(exec_ctx, res.get(), {args, ET_BAD_ARGS_COUNT});
     et_be.destroy(res.get());
-    /* Phase 4 runtime returns LITENPU_ERR_UNSUPPORTED_OP (-9), which the ET wrapper maps to
-     * Error::Internal after safely converting the NULL-stride TensorImpl arguments. */
-    if (rc != executorch::runtime::Error::Internal) return 5;
-    std::printf("PASS ET_NULL_STRIDES phase5_deferred\n");
-    return 0;
+    if (bad_rc != executorch::runtime::Error::InvalidArgument) {
+        return ET_EXIT_NEGATIVE;
+    }
+    std::printf("PASS ET_NULL_STRIDES rc=%d\n", static_cast<int>(rc));
+    return ET_EXIT_OK;
 }
 """,
-                encoding="utf-8",
-            )
-            comp_ns = subprocess.run(
-                [
-                    cxx,
-                    "-std=c++17",
-                    "-O2",
-                    "-fno-exceptions",
-                    "-fno-rtti",
-                    "-DEXECUTORCH_HEADER_AVAILABLE",
-                    "-DC10_USING_CUSTOM_GENERATED_MACROS",
-                    "-DET_LOG_ENABLED=0",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    f"-I{inc_dir}",
-                    f"-I{et_dir}",
-                    "-isystem", str(et_x86 / "_et_src_link"),
-                    "-isystem", str(et_src / "runtime" / "core" / "portable_type" / "c10"),
-                    "-isystem", str(et_x86 / "cmake_build" / "include"),
-                    str(cpp_ns),
-                    str(et_x86 / "liblitenpu_et.a"),
-                    "-Wl,--whole-archive",
-                    str(et_x86 / "cmake_build" / "libexecutorch.a"),
-                    str(drv_x86 / "liblitenpu.a"),
-                    "-Wl,--no-whole-archive",
-                    str(et_x86 / "cmake_build" / "libexecutorch_core.a"),
-                    "-pthread",
-                    "-lm",
-                    "-o",
-                    str(bin_ns),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(comp_ns.returncode, 0, f"Null-stride test compile failed:\n{comp_ns.stderr}")
-            run_ns = subprocess.run(
-                [str(bin_ns), str(blob_path)],
-                env=get_tool_env(),
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            self.assertEqual(run_ns.returncode, 0, f"Null-stride test failed:\n{run_ns.stdout}\n{run_ns.stderr}")
-            self.assertIn("PASS ET_NULL_STRIDES", run_ns.stdout)
+            encoding="utf-8",
+        )
+        comp_ns = subprocess.run(
+            [
+                cxx,
+                "-std=c++17",
+                "-O2",
+                "-fno-exceptions",
+                "-fno-rtti",
+                "-DEXECUTORCH_HEADER_AVAILABLE",
+                "-DC10_USING_CUSTOM_GENERATED_MACROS",
+                "-DET_LOG_ENABLED=0",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                f"-I{inc_dir}",
+                f"-I{et_dir}",
+                "-isystem", str(et_src_link),
+                "-isystem", str(et_src / "runtime" / "core" / "portable_type" / "c10"),
+                "-isystem", str(et_cmake_include),
+                str(cpp_ns),
+                str(et_dir / "litenpu_et_backend.cpp"),
+                "-Wl,--whole-archive",
+                str(et_exec_lib),
+                str(drv_lib),
+                "-Wl,--no-whole-archive",
+                str(et_core_lib),
+                "-pthread",
+                "-lm",
+                "-o",
+                str(bin_ns),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(comp_ns.returncode, 0, f"Null-stride test compile failed:\n{comp_ns.stderr}")
+        run_ns = subprocess.run(
+            [str(bin_ns), str(blob_path), str(ref_ns_path)],
+            env=get_tool_env(),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(run_ns.returncode, 0, f"Null-stride test failed:\n{run_ns.stdout}\n{run_ns.stderr}")
+        self.assertIn("PASS ET_NULL_STRIDES", run_ns.stdout)
 
     def test_07_real_et_venv_export_and_runner_0ulp(self) -> None:
-        """Exercise real PyTorch/ExecuTorch PT2E export + ETLT/v6 delegate embedding (`quantize=True/False`).
+        """Exercise real PyTorch/ExecuTorch PT2E export + fresh x86 `et_runner` execution.
 
-        Phase 4 validates exported PTE/ETLT structure and delegation; positive `et_runner` 0-ULP
-        execution is deferred to Phase 5.
+        Phase 5 verifies positive delegated quantized execution for both `q_pte`
+        (`fallback_policy='disabled'`, RichCNN with a layout-only `Flatten`/`COPY_STRIDED`
+        step accepted by the layout/CPU-fallback classification fix) and `q_auto_pte`
+        (RichCNN(3) `auto_cpu`), honest-tolerance comparison for both, selective CPU-only
+        FP32 execution, plus deterministic tolerance-mismatch, NaN-reference and absent-URI
+        negative checks.
         """
         et_py = get_build_dir("et_venv", "bin", "python")
         self.assertTrue(et_py.is_file(), "build/et_venv real export environment is required (no silent skip)")
@@ -1229,9 +1605,6 @@ print("EXPORT_OK")
         self.assertEqual(proc.returncode, 0, f"et_venv export failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn("EXPORT_OK", proc.stdout)
 
-        # Phase 4 adapter verification covers real ExecuTorch PT2E export + ETLT/v6 package
-        # embedding. Positive et_runner 0-ULP delegated/selective-FP32 execution, NaN/tolerance and
-        # absent-URI runner execution checks are deferred to Phase 5 (production v6 executor).
         for pte_p in (q_pte, q_auto_pte, fp_pte, fp_sel_pte):
             self.assertTrue(pte_p.is_file() and pte_p.stat().st_size > 0, f"{pte_p.name} missing/empty")
             raw = pte_p.read_bytes()
@@ -1240,6 +1613,160 @@ print("EXPORT_OK")
             raw = delegated_pte.read_bytes()
             self.assertIn(b"LiteNPU", raw, f"{delegated_pte.name} missing LiteNPU delegate")
             self.assertIn(b"ETLT", raw, f"{delegated_pte.name} missing ETLT delegate payload")
+
+        # Fresh x86 ExecuTorch runner linked against the current adapter + current mock driver.
+        et_x86_runner = self._build_x86_et_runner()
+        runner_env = {**env, "LITENPU_ALLOW_MOCK_FALLBACK": "1"}
+
+        # 1. Delegated quantized RichCNN(3, auto_cpu) PTE executes on the mock backend.
+        r_q_auto = subprocess.run(
+            [
+                str(et_x86_runner),
+                "--pte", str(q_auto_pte),
+                "--in", str(in3_bin),
+                "--ref", str(ref3_bin),
+                "--tol", str(_ET_RUNNER_Q_TOL),
+            ],
+            env=runner_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            r_q_auto.returncode,
+            0,
+            f"x86 et_runner delegated run failed:\n{r_q_auto.stdout}\n{r_q_auto.stderr}",
+        )
+        self.assertIn("PASS ET_RUNNER", r_q_auto.stdout)
+        self.assertIn("delegated=1", r_q_auto.stdout)
+        self.assertNotIn("NaN", r_q_auto.stdout + r_q_auto.stderr)
+        q_auto_diff = re.search(r"max_abs_diff=([0-9.eE+-]+)", r_q_auto.stdout)
+        self.assertIsNotNone(q_auto_diff, r_q_auto.stdout)
+        self.assertLessEqual(float(q_auto_diff.group(1)), _ET_RUNNER_Q_TOL)
+
+        # 1b. Delegated quantized RichCNN(16) with fallback_policy='disabled' + layout-only
+        #     Flatten/COPY_STRIDED step executes on the mock backend (DISABLED layout fix).
+        r_q_disabled = subprocess.run(
+            [
+                str(et_x86_runner),
+                "--pte", str(q_pte),
+                "--in", str(in_bin),
+                "--ref", str(ref_bin),
+                "--tol", str(_ET_RUNNER_Q_TOL),
+            ],
+            env=runner_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            r_q_disabled.returncode,
+            0,
+            f"x86 et_runner disabled-layout delegated run failed:\n"
+            f"{r_q_disabled.stdout}\n{r_q_disabled.stderr}",
+        )
+        self.assertIn("PASS ET_RUNNER", r_q_disabled.stdout)
+        self.assertIn("delegated=1", r_q_disabled.stdout)
+        self.assertNotIn("NaN", r_q_disabled.stdout + r_q_disabled.stderr)
+        q_disabled_diff = re.search(r"max_abs_diff=([0-9.eE+-]+)", r_q_disabled.stdout)
+        self.assertIsNotNone(q_disabled_diff, r_q_disabled.stdout)
+        self.assertLessEqual(float(q_disabled_diff.group(1)), _ET_RUNNER_Q_TOL)
+
+        # 2. Selective-ops FP32 CPU-only PTE executes without NPU/mock fallback.
+        r_fp_sel = subprocess.run(
+            [
+                str(et_x86_runner),
+                "--pte", str(fp_sel_pte),
+                "--in", str(fp_sel_in),
+                "--ref", str(fp_sel_ref),
+                "--tol", str(_ET_RUNNER_FP_TOL),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            r_fp_sel.returncode,
+            0,
+            f"x86 et_runner selective FP32 run failed:\n{r_fp_sel.stdout}\n{r_fp_sel.stderr}",
+        )
+        self.assertIn("PASS ET_RUNNER", r_fp_sel.stdout)
+        self.assertIn("delegated=0", r_fp_sel.stdout)
+        fp_sel_diff = re.search(r"max_abs_diff=([0-9.eE+-]+)", r_fp_sel.stdout)
+        self.assertIsNotNone(fp_sel_diff, r_fp_sel.stdout)
+        self.assertLessEqual(float(fp_sel_diff.group(1)), _ET_RUNNER_FP_TOL)
+
+        # 3. Negative tolerance check: exact-zero tolerance must deterministically reject the
+        #    4-ULP delegated mismatch instead of silently passing.
+        r_tol = subprocess.run(
+            [
+                str(et_x86_runner),
+                "--pte", str(q_auto_pte),
+                "--in", str(in3_bin),
+                "--ref", str(ref3_bin),
+                "--tol", "0.0",
+            ],
+            env=runner_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(r_tol.returncode, _ET_RUNNER_FAIL_EXIT, r_tol.stdout + r_tol.stderr)
+        self.assertNotIn("PASS ET_RUNNER", r_tol.stdout)
+        self.assertIn("FP32 mismatch", r_tol.stderr)
+        self.assertIn("tol=0", r_tol.stderr)
+
+        # 4. Negative NaN-reference check: NaN reference output must fail deterministically.
+        ref3_raw = bytearray(ref3_bin.read_bytes())
+        self.assertGreaterEqual(len(ref3_raw), 4)
+        ref3_raw[0:4] = np.float32(np.nan).tobytes()
+        nan_ref_path = work / "ops_ref3_nan.bin"
+        nan_ref_path.write_bytes(bytes(ref3_raw))
+        r_nan = subprocess.run(
+            [
+                str(et_x86_runner),
+                "--pte", str(q_auto_pte),
+                "--in", str(in3_bin),
+                "--ref", str(nan_ref_path),
+                "--tol", str(_ET_RUNNER_Q_TOL),
+            ],
+            env=runner_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(r_nan.returncode, _ET_RUNNER_FAIL_EXIT, r_nan.stdout + r_nan.stderr)
+        self.assertNotIn("PASS ET_RUNNER", r_nan.stdout)
+        self.assertIn("NaN at output[0]", r_nan.stderr)
+
+        # 5. Negative absent-device URI check: without mock fallback, a missing NPU URI must fail
+        #    cleanly (nonzero exit, no crash/signal) instead of falling back silently.
+        neg_env = {k: v for k, v in env.items() if k != "LITENPU_ALLOW_MOCK_FALLBACK"}
+        neg_env["LITENPU_DEVICE_URI"] = "npu://99"
+        r_neg = subprocess.run(
+            [
+                str(et_x86_runner),
+                "--pte", str(q_auto_pte),
+                "--in", str(in3_bin),
+                "--ref", str(ref3_bin),
+                "--tol", str(_ET_RUNNER_Q_TOL),
+            ],
+            env=neg_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertNotEqual(r_neg.returncode, 0, "absent device URI unexpectedly succeeded")
+        self.assertGreater(r_neg.returncode, 0, f"et_runner terminated by signal {-r_neg.returncode}")
+        self.assertIn("FAIL:", r_neg.stderr)
+        self.assertNotIn("PASS ET_RUNNER", r_neg.stdout)
 
     def test_08_rv32_abi_flags_and_no_cxa_atexit_stub(self) -> None:
         """Verify RV32 CMake flags retain -fno-threadsafe-statics and musl provides __cxa_atexit."""
@@ -1260,20 +1787,23 @@ print("EXPORT_OK")
             shutil.which("rv32ima-linux-musl-readelf", path=env.get("PATH"))
             or str(get_build_dir("riscv_linux_cache", "bin", "rv32ima-linux-musl-readelf"))
         )
-        if Path(readelf).is_file() or shutil.which(readelf, path=env.get("PATH")):
-            sym = subprocess.run(
-                [readelf, "-sW", str(runner_elf)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=True,
-            )
-            cxa_atexit_lines = [ln for ln in sym.stdout.splitlines() if "__cxa_atexit" in ln]
-            self.assertTrue(cxa_atexit_lines, "Expected __cxa_atexit symbol in et_runner_rv32")
-            for ln in cxa_atexit_lines:
-                self.assertIn("UND", ln, f"__cxa_atexit must remain UND (musl), found local stub: {ln}")
-            self.assertNotIn("__cxa_guard_acquire", sym.stdout)
+        self.assertTrue(
+            Path(readelf).is_file() or shutil.which(readelf, path=env.get("PATH")),
+            "rv32ima-linux-musl-readelf is required for RV32 symbol check (no silent skip)",
+        )
+        sym = subprocess.run(
+            [readelf, "-sW", str(runner_elf)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        cxa_atexit_lines = [ln for ln in sym.stdout.splitlines() if "__cxa_atexit" in ln]
+        self.assertTrue(cxa_atexit_lines, "Expected __cxa_atexit symbol in et_runner_rv32")
+        for ln in cxa_atexit_lines:
+            self.assertIn("UND", ln, f"__cxa_atexit must remain UND (musl), found local stub: {ln}")
+        self.assertNotIn("__cxa_guard_acquire", sym.stdout)
 
     def test_09_real_et_venv_cpu_between_qdq_export_registers_quantized_out_variants(self) -> None:
         """`export_to_litenpu_pte` must succeed when ops stay on CPU between Q/DQ pairs (needs quantized out variants)."""

@@ -270,11 +270,14 @@ class _PackageBlobBuilder:
         raw: bytes,
         layer: LayerIR | None = None,
         lut_align: int = LITENPU_ALIGN_BYTES,
+        min_bytes: int = 0,
     ) -> int:
         if layer is not None and layer.fused_lut:
             assert layer.lut_bytes is not None and len(layer.lut_bytes) == 256
             epi_pad = align_up(len(raw), lut_align) - len(raw)
             raw     = raw + (b"\x00" * epi_pad) + layer.lut_bytes
+        if len(raw) < int(min_bytes):
+            raw = raw + (b"\x00" * (int(min_bytes) - len(raw)))
         off     = self.epilogue_cursor
         pad_len = align_up(len(raw), LITENPU_ALIGN_BYTES) - len(raw)
         self.epilogue_chunks.append(raw + b"\x00" * pad_len)
@@ -920,7 +923,19 @@ def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram
             else:
                 kp_u16, k_hi = LayerDesc.pack_kernel_ext(kh, kw, sh, sw)
 
-            epi_pkg_off = blobs.append_epilogue(raw_epi, layer) if (raw_epi or layer.fused_lut) else 0
+            # Hardware `EpilogueParamBuffer` bursts one full `tile_n`-record bank
+            # (`tile_n * 12 B`, zero-padded to 64 B alignment) for non-per-channel pool tiles even
+            # though only record 0 is broadcast. Reserve that span so pool epilogue BOs never
+            # under-allocate versus the DMA burst; fused-LUT pools keep their existing 64 B LUT
+            # offset contract with `plan_emitter._emit_pool` / `litenpu_cpu_step.c`.
+            pool_epi_min = (
+                int(tn) * int(ChannelEpilogue.SIZE_BYTES)
+                if (can_hw and (raw_epi or layer.fused_lut)) else 0
+            )
+            epi_pkg_off = (
+                blobs.append_epilogue(raw_epi, layer, min_bytes=pool_epi_min)
+                if (raw_epi or layer.fused_lut) else 0
+            )
             desc        = _build_layer_desc(
                 layer,
                 out_dtype_field  = out_dtype_field,

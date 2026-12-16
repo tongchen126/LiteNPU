@@ -712,3 +712,10 @@ const litenpu_backend_ops_t *litenpu_backend_baremetal_ops(void)
 {
     return &g_bm_backend_ops;
 }
+
+static const litenpu_backend_registration_t g_litenpu_baremetal_backend_registration
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_REG_SECTION) = {
+        "baremetal",
+        litenpu_backend_baremetal_ops,
+        NULL
+    };

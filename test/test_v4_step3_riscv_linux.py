@@ -4,7 +4,11 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Stage 3 verification: RISC-V Linux DTS, model bundle, ASAN/UBSAN C apps, and build.sh smoke tests."""
+"""Stage 3 verification: RISC-V Linux DTS, model bundle, ASAN/UBSAN C apps, and build.sh smoke tests.
+
+Phase 5 runs the host ``mock://`` applications end-to-end with 0-ULP verification against the
+generated LNSM golden samples, while retaining clean-reject checks for incompatible packages.
+"""
 
 from __future__ import annotations
 
@@ -208,6 +212,38 @@ def _sanitizer_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     if extra:
         env.update(extra)
     return env
+
+
+_LNSM_MAGIC       = 0x4D534E4C
+_LNSM_VERSION     = 1
+_LNSM_HEADER_SIZE = 16 * 4
+_LNSM_DESC_SIZE   = 16
+
+
+def _lnsm_io_bytes(samples_path: Path) -> tuple[int, int, int, int, int]:
+    """Return ``(num_samples, num_inputs, num_outputs, input_bytes, output_bytes)`` per sample."""
+    raw = samples_path.read_bytes()
+    if len(raw) < _LNSM_HEADER_SIZE:
+        raise AssertionError(f"truncated LNSM header: {samples_path}")
+    magic, version, num_samples, num_inputs, num_outputs = struct.unpack_from("<5I", raw, 0)
+    if magic != _LNSM_MAGIC or version != _LNSM_VERSION:
+        raise AssertionError(
+            f"invalid LNSM header in {samples_path}: magic=0x{magic:08X} version={version}"
+        )
+    desc_end = _LNSM_HEADER_SIZE + (num_inputs + num_outputs) * _LNSM_DESC_SIZE
+    if len(raw) < desc_end:
+        raise AssertionError(f"truncated LNSM descriptors in {samples_path}")
+    in_bytes = 0
+    out_bytes = 0
+    for idx in range(num_inputs + num_outputs):
+        byte_size, _dtype, _zp, _reserved = struct.unpack_from(
+            "<IIiI", raw, _LNSM_HEADER_SIZE + idx * _LNSM_DESC_SIZE
+        )
+        if idx < num_inputs:
+            in_bytes += int(byte_size)
+        else:
+            out_bytes += int(byte_size)
+    return int(num_samples), int(num_inputs), int(num_outputs), in_bytes, out_bytes
 
 
 class TestStep3RISCVLinux(unittest.TestCase):
@@ -562,25 +598,61 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertGreaterEqual(len(post_entries), 5)
         self.assertTrue((post_dir / "manifest.txt").is_file())
 
-        # Phase 4 runtime validates v6 packages and loads metadata/IO, while execution returns the
-        # deterministic Phase 5 placeholder (-9). demo_post must fail cleanly without crashes.
-        for post_args in (
-            ["--uri", "mock://", "--post-dir", str(post_dir), "--perf", "off"],
-            ["--uri", "mock://?cores=2", "--post-dir", str(post_dir), "--perf", "off"],
-        ):
+        # Phase 5 executes the v6 POST workloads on the mock backend: every functional workload
+        # must pass 0-ULP against its LNSM golden samples, with exact checked-byte accounting.
+        func_entries = [ent for ent in post_entries if ent["role"] in ("func", "both")]
+        self.assertGreaterEqual(len(func_entries), 5)
+        expected_post_checked = 0
+        per_workload_checked: dict[str, int] = {}
+        for ent in func_entries:
+            meta = _lnsm_io_bytes(post_dir / ent["samples_file"])
+            num_samples, _num_in, _num_out, _in_bytes, out_bytes = meta
+            self.assertEqual(num_samples, 3, f"{ent['name']} sample count mismatch")
+            checked = num_samples * out_bytes
+            per_workload_checked[ent["name"]] = checked
+            expected_post_checked += checked
+
+        for uri, expected_cores in (("mock://", 1), ("mock://?cores=2", 2)):
             proc = subprocess.run(
-                [str(demo_post_bin), *post_args],
+                [str(demo_post_bin), "--uri", uri, "--post-dir", str(post_dir), "--perf", "off"],
                 env=env,
                 capture_output=True,
                 text=True,
                 timeout=120,
                 check=False,
             )
-            self.assertNotEqual(proc.returncode, 0, f"demo_post {post_args} unexpectedly returned 0:\n{proc.stdout}")
-            for tok in ("[POST] device", "[POST-FUNC]", "Phase 5", "RESULT: FAIL"):
-                self.assertIn(tok, proc.stdout + proc.stderr, f"demo_post {post_args} missing {tok!r}")
-            self.assertNotIn("AddressSanitizer", proc.stderr)
-            self.assertNotIn("UndefinedBehaviorSanitizer", proc.stderr)
+            combined = proc.stdout + "\n" + proc.stderr
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"demo_post uri={uri} failed (rc={proc.returncode}):\n{combined}",
+            )
+            self.assertIn(f"[POST] device mock uri={uri} cores={expected_cores}", combined)
+            for name, expected_checked in per_workload_checked.items():
+                match = re.search(
+                    rf"\[POST-FUNC\] {re.escape(name)}: PASS \(samples=3 layers=\d+ "
+                    rf"hw_layers=\d+ cpu_fb=\d+ max_ulp=0 checked=(\d+)B\)",
+                    combined,
+                )
+                self.assertIsNotNone(
+                    match,
+                    f"demo_post uri={uri} missing 0-ULP PASS line for {name}:\n{combined}",
+                )
+                assert match is not None
+                self.assertEqual(
+                    int(match.group(1)),
+                    expected_checked,
+                    f"demo_post uri={uri} checked bytes mismatch for {name}",
+                )
+            self.assertIn(
+                f"[POST] summary passed={len(func_entries)} skipped=0 failed=0 "
+                f"checked_bytes={expected_post_checked} max_ulp=0 RESULT: PASS (0-ULP)",
+                combined,
+            )
+            self.assertIn("[POST] PASS (0-ULP)", combined)
+            self.assertNotIn("Phase 5", combined)
+            self.assertNotIn("AddressSanitizer", combined)
+            self.assertNotIn("UndefinedBehaviorSanitizer", combined)
 
         # Run litenpu_diag on 2-core mock:// (driver-level, no model execution)
         diag_proc = subprocess.run(
@@ -599,12 +671,65 @@ class TestStep3RISCVLinux(unittest.TestCase):
             self._work_root / "v6_demo_bundle", num_samples=4
         )
         demo_bin = sw_dir / "demo_riscv_linux"
-        for extra_args in (
-            ["--uri", "mock://", "--zero-copy"],
-            ["--uri", "mock://", "--user-buf"],
-            ["--uri", "mock://?cores=2", "--no-irq"],
-            ["--uri", "mock://?cores=2", "--batch", "4", "--iters", "4", "--warmup", "1", "--group-wait"],
-            ["--uri", "mock://", "--async"],
+        gemm_num_samples, _g_in, _g_out, _g_in_bytes, gemm_out_bytes = _lnsm_io_bytes(samples_path)
+        batch_n = 4
+        iters_n = 4
+
+        def _assert_demo_pass(
+            proc: subprocess.CompletedProcess[str],
+            label: str,
+            expected_samples: int,
+            expected_checked_bytes: int,
+        ) -> None:
+            combined = proc.stdout + "\n" + proc.stderr
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"{label} failed (rc={proc.returncode}):\n{combined}",
+            )
+            self.assertIn("[RISCV-LINUX-DEMO] Model", combined, f"{label} missing Model line")
+            summary = re.search(
+                r"\[RISCV-LINUX-DEMO\] SUMMARY[^\n]*\bsamples=(\d+)\s+checked_bytes=(\d+)\s+"
+                r"max_ulp=(\d+)\b[^\n]*\bRESULT: ([^\n]+)",
+                combined,
+            )
+            self.assertIsNotNone(summary, f"{label} missing SUMMARY line:\n{combined}")
+            assert summary is not None
+            self.assertEqual(int(summary.group(1)), expected_samples, f"{label} sample count mismatch")
+            self.assertEqual(
+                int(summary.group(2)),
+                expected_checked_bytes,
+                f"{label} checked-byte count mismatch",
+            )
+            self.assertEqual(int(summary.group(3)), 0, f"{label} max_ulp must be 0")
+            self.assertEqual(summary.group(4).strip(), "PASS (0-ULP)", f"{label} result mismatch")
+            hw_match = re.search(r"\[NPU-PERF\][^\n]*\bhw_cyc=(\d+)", combined)
+            self.assertIsNotNone(hw_match, f"{label} missing hw_cyc telemetry:\n{combined}")
+            assert hw_match is not None
+            self.assertGreater(int(hw_match.group(1)), 0, f"{label} must execute on mock HW path")
+            self.assertIn("RESULT=PASS (0-ULP)", combined)
+            self.assertNotIn("Phase 5", combined)
+            self.assertNotIn("AddressSanitizer", combined)
+            self.assertNotIn("UndefinedBehaviorSanitizer", combined)
+
+        for extra_args, expected_samples in (
+            (["--uri", "mock://", "--zero-copy"], gemm_num_samples),
+            (["--uri", "mock://", "--user-buf"], gemm_num_samples),
+            (["--uri", "mock://?cores=2", "--no-irq"], gemm_num_samples),
+            (
+                [
+                    "--uri",
+                    "mock://?cores=2",
+                    "--batch",
+                    str(batch_n),
+                    "--iters",
+                    str(iters_n),
+                    "--warmup",
+                    "1",
+                ],
+                batch_n * iters_n,
+            ),
+            (["--uri", "mock://", "--async"], gemm_num_samples),
         ):
             dproc = subprocess.run(
                 [
@@ -621,15 +746,12 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 timeout=120,
                 check=False,
             )
-            self.assertNotEqual(
-                dproc.returncode,
-                0,
-                f"demo_riscv_linux {extra_args} unexpectedly returned 0:\n{dproc.stdout}",
+            _assert_demo_pass(
+                dproc,
+                f"demo_riscv_linux {' '.join(extra_args)}",
+                expected_samples,
+                expected_samples * gemm_out_bytes,
             )
-            for tok in ("[RISCV-LINUX-DEMO] Model", "Phase 5", "RESULT: FAIL"):
-                self.assertIn(tok, dproc.stdout + dproc.stderr, f"{extra_args} missing {tok!r}")
-            self.assertNotIn("AddressSanitizer", dproc.stderr)
-            self.assertNotIn("UndefinedBehaviorSanitizer", dproc.stderr)
 
         # Also run demo_riscv_linux against a prepare_model_bundle CNN v6 package.
         prep = _load_prepare_model_bundle()
@@ -638,6 +760,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         _write_target_csr(cnn_dir / "csr.csv", 0x07)
         prep.prepare_model_bundle(cnn_dir / "csr.csv", cnn_dir, num_samples=2)
         from litenpu.compiler import parse_package
+        from litenpu.compiler import plan_schema as ps
         parsed_cnn = parse_package(
             (cnn_dir / "model.pkg.bin").read_bytes(),
             hw_config=__import__("litenpu.common", fromlist=["load_hw_config_from_dir"]).load_hw_config_from_dir(
@@ -645,6 +768,9 @@ class TestStep3RISCVLinux(unittest.TestCase):
             ),
         )
         self.assertEqual(parsed_cnn.header.abi_version, 6)
+        cnn_num_samples, _c_in, _c_out, _c_in_bytes, cnn_out_bytes = _lnsm_io_bytes(
+            cnn_dir / "samples.bin"
+        )
         cproc = subprocess.run(
             [
                 str(demo_bin),
@@ -661,11 +787,42 @@ class TestStep3RISCVLinux(unittest.TestCase):
             timeout=120,
             check=False,
         )
-        self.assertNotEqual(cproc.returncode, 0, f"CNN demo_riscv_linux unexpectedly returned 0:\n{cproc.stdout}")
-        for tok in ("[RISCV-LINUX-DEMO] Model", "Phase 5", "RESULT: FAIL"):
-            self.assertIn(tok, cproc.stdout + cproc.stderr)
-        self.assertNotIn("AddressSanitizer", cproc.stderr)
-        self.assertNotIn("UndefinedBehaviorSanitizer", cproc.stderr)
+        _assert_demo_pass(
+            cproc,
+            "CNN demo_riscv_linux",
+            cnn_num_samples,
+            cnn_num_samples * cnn_out_bytes,
+        )
+
+        # Negative validation: an incompatible ABI package must be rejected cleanly (non-zero,
+        # deterministic error, no sanitizer report), never treated as Phase 5 deferral.
+        bad_pkg = self._work_root / "v6_demo_bundle" / "bad_abi_v5.pkg.bin"
+        raw_pkg = bytearray(pkg_path.read_bytes())
+        struct.pack_into("<I", raw_pkg, int(ps.LP_PKG_V6_HEADER_OFFSET_ABI_VERSION), 5)
+        bad_pkg.write_bytes(bytes(raw_pkg))
+        reject_proc = subprocess.run(
+            [
+                str(demo_bin),
+                "--uri",
+                "mock://",
+                "--pkg",
+                str(bad_pkg),
+                "--samples",
+                str(samples_path),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        reject_out = reject_proc.stdout + "\n" + reject_proc.stderr
+        self.assertNotEqual(reject_proc.returncode, 0, "bad ABI package unexpectedly succeeded")
+        self.assertIn("litenpu_model_load_file", reject_out)
+        self.assertIn("Incompatible ABI version", reject_out)
+        self.assertNotIn("Phase 5", reject_out)
+        self.assertNotIn("AddressSanitizer", reject_out)
+        self.assertNotIn("UndefinedBehaviorSanitizer", reject_out)
 
     def test_05_build_sh_help_skip_linux_smoke_and_no_hardcoded_paths(self) -> None:
         build_sh = _RISCV_LINUX_DIR / "build.sh"

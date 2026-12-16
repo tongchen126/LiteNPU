@@ -48,6 +48,12 @@ LITENPU_API int litenpu_linux_init(void)
     return first_err;
 }
 
+/* Explicit link-time init hook referenced by `driver/common` when building the Linux library. */
+int litenpu_platform_register_defaults(void)
+{
+    return litenpu_linux_init();
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 __attribute__((constructor))
 static void litenpu_linux_auto_init(void)

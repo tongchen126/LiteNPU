@@ -924,12 +924,26 @@ static DEMO_NOINLINE int demo_run_mlp_gemm_chain(
     }
 
     litenpu_binding_init(&bt);
-    (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_INPUT, bo_in);
-    (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_OUTPUT, bo_out);
-    (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_WEIGHTS, bo_w_root);
-    (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_AUX_KV, bo_e_root);
-    if (!use_onchip) {
-        (void)litenpu_binding_set_bo(&bt, LITENPU_SPACE_ARENA, bo_mid);
+    rc = litenpu_binding_set_bo(&bt, LITENPU_SPACE_INPUT, bo_in);
+    if (rc == LITENPU_OK) {
+        rc = litenpu_binding_set_bo(&bt, LITENPU_SPACE_OUTPUT, bo_out);
+    }
+    if (rc == LITENPU_OK) {
+        rc = litenpu_binding_set_bo(&bt, LITENPU_SPACE_WEIGHTS, bo_w_root);
+    }
+    if (rc == LITENPU_OK) {
+        rc = litenpu_binding_set_bo(&bt, LITENPU_SPACE_AUX_KV, bo_e_root);
+    }
+    if (rc == LITENPU_OK) {
+        if (use_onchip) {
+            rc = litenpu_binding_set_bo(&bt, LITENPU_SPACE_ONCHIP, bo_mid);
+        } else {
+            rc = litenpu_binding_set_bo(&bt, LITENPU_SPACE_ARENA, bo_mid);
+        }
+    }
+    if (rc != LITENPU_OK) {
+        demo_log_rc(log_fn, log_ctx, "mlp_gemm_chain bind failed", rc);
+        goto cleanup;
     }
 
     litenpu_submit_opts_init_default(&opts);

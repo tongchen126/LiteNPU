@@ -9,7 +9,7 @@
  *
  * This binary is compiled WITHOUT `driver/backends/linux_platform.c` or
  * `linux_file_io.c` and with `-DLITENPU_PROFILE_BAREMETAL=1`, so:
- *   - `litenpu_get_default_platform_hooks` resolves to NULL (weak symbol),
+ *   - no host platform-hooks provider is linked (explicit link-time registry),
  *   - `dev->hooks.host_alloc == NULL` -> shared driver/common uses its static
  *     pools exactly like the bare-metal build (device/BO/job/runner/session
  *     slots; zero heap allocation inside driver/common),

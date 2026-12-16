@@ -412,7 +412,7 @@ int litenpu_pack_weights_u8(
     uint32_t k_pad;
     uint32_t n_tiles;
     uint32_t k_steps;
-    int8_t   zp_s8;
+    int8_t   zp_raw_s8;
     int8_t  *dst;
     uint32_t nt;
 
@@ -427,15 +427,15 @@ int litenpu_pack_weights_u8(
         return LITENPU_ERR_BOUNDS;
     }
 
-    tn      = (uint32_t)caps->tile_n;
-    tk      = (uint32_t)caps->tile_k;
-    sk      = (uint32_t)caps->simd_k;
-    n_pad   = (uint32_t)wp_align_up64((uint64_t)n_channels, tn);
-    k_pad   = (uint32_t)wp_align_up64((uint64_t)k_depth,    tk);
-    n_tiles = n_pad / tn;
-    k_steps = k_pad / sk;
-    zp_s8   = (int8_t)(uint8_t)(w_zp_u8 ^ 0x80u);
-    dst     = (int8_t *)dst_packed;
+    tn        = (uint32_t)caps->tile_n;
+    tk        = (uint32_t)caps->tile_k;
+    sk        = (uint32_t)caps->simd_k;
+    n_pad     = (uint32_t)wp_align_up64((uint64_t)n_channels, tn);
+    k_pad     = (uint32_t)wp_align_up64((uint64_t)k_depth,    tk);
+    n_tiles   = n_pad / tn;
+    k_steps   = k_pad / sk;
+    zp_raw_s8 = (int8_t)(uint8_t)w_zp_u8;
+    dst       = (int8_t *)dst_packed;
 
     wp_memzero(dst, (size_t)need);
 
@@ -452,10 +452,15 @@ int litenpu_pack_weights_u8(
                     for (s = 0u; s < sk; ++s) {
                         uint32_t k = ks * sk + s;
                         if (k < k_depth) {
-                            dst[dst_base + (size_t)s] = (int8_t)(uint8_t)(w_nk[src_row + (size_t)k] ^ 0x80u);
+                            /*
+                             * Compiler/hardware contract for UINT8 weights: tile payload stores raw
+                             * UINT8 bytes unshifted; `WeightPingPongBuffer`, the CPU fallback, and
+                             * the emulator apply the `^ 0x80` signed shift when consuming weights.
+                             */
+                            dst[dst_base + (size_t)s] = (int8_t)(uint8_t)w_nk[src_row + (size_t)k];
                         } else {
-                            /* Pad tail K columns with shifted weight ZP so `(w_s8 - z'_w) == 0`. */
-                            dst[dst_base + (size_t)s] = zp_s8;
+                            /* Pad tail K columns with the raw UINT8 weight ZP byte. */
+                            dst[dst_base + (size_t)s] = zp_raw_s8;
                         }
                     }
                 }
@@ -514,6 +519,13 @@ int litenpu_pack_weights_w4(
     size_t   cursor;
     uint32_t nt;
 
+    /*
+     * `group_params_ng` carries `[n_channels, num_k_groups]` packed 16-bit group headers when
+     * `group_size > 0`. When `group_size == 0`, a non-NULL `group_params_ng` is interpreted as an
+     * optional `[n_channels]` uint16 per-channel raw W4 zero-point array used for K-tail padding
+     * (matching compiler `pack_weights_w4_to_tiles(..., w_zp_raw=...)`); NULL keeps neutral-nibble
+     * padding.
+     */
     if (caps == NULL || w_src == NULL || dst_packed == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
@@ -628,6 +640,15 @@ int litenpu_pack_weights_w4(
                         int32_t  gz     = (r6 >= 32u) ? ((int32_t)r6 - 64) : (int32_t)r6;
                         int32_t  raw_zp = is_uint4 ? (gz + 8) : gz;
                         nib = (uint8_t)((uint32_t)raw_zp & 0x0Fu);
+                    } else if (group_params_ng != NULL) {
+                        /*
+                         * Optional non-group per-channel raw ZP tail padding: when `group_size == 0`
+                         * and `group_params_ng != NULL`, treat it as `[n_channels]` per-channel raw
+                         * weight zero-point nibbles (matching compiler `w_zp_raw` K-tail padding so
+                         * padded K columns contribute `(w_s4 - wzp) == 0`).
+                         */
+                        uint16_t zp_word = group_params_ng[(size_t)n];
+                        nib = (uint8_t)((uint32_t)zp_word & 0x0Fu);
                     } else {
                         nib = neutral_nib;
                     }

@@ -1,0 +1,2465 @@
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Phase 5 freestanding C99 runtime model/workspace/BO foundation.
+ *
+ * Owns validated v6 runtime models, model-owned immutable shared BOs for the
+ * canonical compiler slots (weights / epilogue / full CONSTANTS), per-context
+ * mutable workspace BOs, slot binding extraction, scheduler binding-table
+ * construction, and relocated template copies.
+ *
+ * Zero OS/POSIX/libc headers, zero dynamic allocation outside injected host
+ * hooks, no mutable global state, and no 64-bit `/` or `%`.
+ */
+
+#include "litenpu_runtime.h"
+
+/* Small Freestanding Helpers ------------------------------------------------------------------- */
+
+static uint32_t rt_clamp_u32(uint64_t v)
+{
+    return (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)v;
+}
+
+static bool rt_add_u64_safe(uint64_t a, uint64_t b, uint64_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    if (a > (UINT64_MAX - b)) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+/* Overflow-safe multiplication without 64-bit `/` or `%`. */
+static bool rt_mul_u64_safe(uint64_t a, uint64_t b, uint64_t *out)
+{
+    uint64_t res = 0ULL;
+
+    if (out == NULL) {
+        return false;
+    }
+    while (b != 0ULL) {
+        if ((b & 1ULL) != 0ULL) {
+            if (res > (UINT64_MAX - a)) {
+                return false;
+            }
+            res += a;
+        }
+        b >>= 1;
+        if (b != 0ULL) {
+            if (a > (UINT64_MAX >> 1)) {
+                return false;
+            }
+            a <<= 1;
+        }
+    }
+    *out = res;
+    return true;
+}
+
+static bool rt_pad64_safe(uint64_t bytes, uint64_t *out)
+{
+    uint64_t padded;
+
+    if (out == NULL) {
+        return false;
+    }
+    if (bytes > (UINT64_MAX - ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL))) {
+        return false;
+    }
+    padded = LITENPU_PAD64(bytes);
+    if (padded < bytes) {
+        return false;
+    }
+    *out = padded;
+    return true;
+}
+
+static int rt_size_from_u64(uint64_t v, size_t *out)
+{
+    if (out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (sizeof(size_t) < 8u && v > (uint64_t)(~(size_t)0u)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    *out = (size_t)v;
+    return LITENPU_OK;
+}
+
+static void rt_diag_reset(lp_load_diag_t *diag)
+{
+    if (diag != NULL) {
+        litenpu_drv_memzero(diag, sizeof(*diag));
+    }
+}
+
+static void rt_diag_admission_fail(
+    lp_load_diag_t *diag,
+    int             rc,
+    uint64_t        required,
+    uint64_t        available)
+{
+    if (diag == NULL) {
+        return;
+    }
+    rt_diag_reset(diag);
+    diag->code            = rc;
+    diag->section_id      = LP_SECTION_ID_BUFFERS;
+    diag->expected        = required;
+    diag->actual          = available;
+    diag->required_bytes  = required;
+    diag->available_bytes = available;
+}
+
+static void rt_diag_onchip_fail(
+    lp_load_diag_t *diag,
+    int             rc,
+    uint64_t        required,
+    uint64_t        available)
+{
+    if (diag == NULL) {
+        return;
+    }
+    rt_diag_reset(diag);
+    diag->code                    = rc;
+    diag->section_id              = LP_SECTION_ID_EXEC_PLAN;
+    diag->expected                = required;
+    diag->actual                  = available;
+    diag->required_bytes          = required;
+    diag->available_bytes         = available;
+    diag->required_onchip_bytes   = rt_clamp_u32(required);
+    diag->available_onchip_bytes  = rt_clamp_u32(available);
+}
+
+static uint32_t rt_rd32_le(const uint8_t *p)
+{
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void rt_wr32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+/* Canonical Compiler Slot Convention ------------------------------------------------------------ */
+
+uint8_t litenpu_rt_slot_space_id(uint32_t slot, uint8_t owner_class)
+{
+    static const uint8_t canonical[6] = { 3u, 1u, 6u, 5u, 2u, 4u };
+
+    if (slot < 6u) {
+        return canonical[slot];
+    }
+    switch ((lp_buffer_owner_t)owner_class) {
+    case LP_BUF_OWNER_WEIGHTS:
+        return (uint8_t)LITENPU_SPACE_WEIGHTS;
+    case LP_BUF_OWNER_ARENA:
+        return (uint8_t)LITENPU_SPACE_ARENA;
+    case LP_BUF_OWNER_INPUT:
+        return (uint8_t)LITENPU_SPACE_INPUT;
+    case LP_BUF_OWNER_OUTPUT:
+        return (uint8_t)LITENPU_SPACE_OUTPUT;
+    case LP_BUF_OWNER_CONSTANT:
+        return (uint8_t)LITENPU_SPACE_AUX_KV;
+    case LP_BUF_OWNER_SCRATCH:
+    case LP_BUF_OWNER_UNSPECIFIED:
+    default:
+        return (uint8_t)LITENPU_SPACE_RAW;
+    }
+}
+
+uint8_t litenpu_rt_slot_effective_space_id(
+    uint32_t slot,
+    uint8_t  owner_class,
+    bool     layout_onchip)
+{
+    if (layout_onchip) {
+        return (uint8_t)LITENPU_SPACE_ONCHIP;
+    }
+    return litenpu_rt_slot_space_id(slot, owner_class);
+}
+
+/*
+ * Resolve plan tensor `layout_kind` ONCHIP membership per buffer slot.
+ * A slot mapped to ONCHIP must be exclusively used by ONCHIP tensors (one shared per-core BRAM
+ * arena); mixed ONCHIP + DDR-layout spans in one slot or multiple ONCHIP slots cannot be
+ * represented by the runtime's single space-7 binding and are rejected deterministically.
+ * Slots touched by CPU/layout steps cannot use the host-pointer-less ONCHIP BO and are kept in
+ * their canonical DDR arena space.
+ */
+static int rt_model_map_layout_slots(
+    litenpu_rt_model_t *rt,
+    litenpu_rt_slot_t  *slots,
+    uint64_t           *onchip_span_end_out,
+    lp_load_diag_t     *diag)
+{
+    uint32_t i;
+    uint32_t onchip_slots = 0u;
+    uint64_t onchip_span_end = 0ULL;
+
+    for (i = 0u; i < rt->loaded.tensor_count; ++i) {
+        lp_tensor_desc_t t;
+        bool             is_onchip;
+        uint32_t         sp;
+        int              rc;
+
+        litenpu_drv_memzero(&t, sizeof(t));
+        rc = lp_load_read_tensor(&rt->loaded, i, &t);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(diag);
+            diag->code = rc;
+            return rc;
+        }
+        if (t.layout_kind > (uint8_t)LP_LAYOUT_ONCHIP) {
+            rt_diag_reset(diag);
+            diag->code = LITENPU_ERR_BAD_PLAN;
+            diag->section_id = LP_SECTION_ID_TENSORS;
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        is_onchip = (t.layout_kind == (uint8_t)LP_LAYOUT_ONCHIP);
+        for (sp = 0u; sp < (uint32_t)t.span_count; ++sp) {
+            uint32_t slot_idx = (uint32_t)t.spans[sp].buffer_slot;
+            if (slot_idx >= rt->slot_count) {
+                rt_diag_reset(diag);
+                diag->code = LITENPU_ERR_BAD_PLAN;
+                diag->section_id = LP_SECTION_ID_TENSORS;
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if (is_onchip) {
+                uint64_t end = (uint64_t)t.spans[sp].byte_offset +
+                               (uint64_t)t.spans[sp].byte_len;
+                slots[slot_idx].layout_onchip = 1u;
+                if (end > onchip_span_end) {
+                    onchip_span_end = end;
+                }
+            } else {
+                slots[slot_idx].reserved1 = 1u;
+            }
+        }
+    }
+
+    for (i = 0u; i < rt->slot_count; ++i) {
+        if (slots[i].layout_onchip != 0u && slots[i].reserved1 != 0u) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_UNSUPPORTED_OP;
+            diag->section_id = LP_SECTION_ID_EXEC_PLAN;
+            diag->expected   = (uint64_t)i;
+            diag->actual     = (uint64_t)LP_LAYOUT_ONCHIP;
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (slots[i].layout_onchip != 0u) {
+            onchip_slots += 1u;
+        }
+    }
+    if (onchip_slots > 1u) {
+        rt_diag_reset(diag);
+        diag->code       = LITENPU_ERR_UNSUPPORTED_OP;
+        diag->section_id = LP_SECTION_ID_EXEC_PLAN;
+        diag->expected   = 1ULL;
+        diag->actual     = (uint64_t)onchip_slots;
+        return LITENPU_ERR_UNSUPPORTED_OP;
+    }
+
+    /*
+     * ONCHIP workspace BOs are device-local (space 7) and have no host pointer,
+     * while every non-COMPUTE_HW step executes on the host CPU through slot
+     * host pointers. If the plan marks a host-touched slot (for example an
+     * in-place FLATTEN_RESHAPE alias step) as ONCHIP in its tensor metadata,
+     * keep that slot in its canonical host-accessible DDR arena space so the
+     * CPU step and the HW templates address one shared physical buffer.
+     */
+    for (i = 0u; i < rt->loaded.step_count; ++i) {
+        lp_step_t step;
+        uint32_t  a;
+        int       rc;
+
+        litenpu_drv_memzero(&step, sizeof(step));
+        rc = lp_load_read_step(&rt->loaded, i, &step);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(diag);
+            diag->code = rc;
+            return rc;
+        }
+        if (step.kind == (uint8_t)LP_STEP_COMPUTE_HW) {
+            continue;
+        }
+        for (a = 0u; a < step.access_count; ++a) {
+            lp_access_t acc;
+            uint32_t    slot_idx;
+
+            litenpu_drv_memzero(&acc, sizeof(acc));
+            rc = lp_load_read_access(&rt->loaded, step.access_offset + a, &acc);
+            if (rc != LITENPU_OK) {
+                rt_diag_reset(diag);
+                diag->code = rc;
+                return rc;
+            }
+            slot_idx = (uint32_t)acc.buffer_slot;
+            if (slot_idx >= rt->slot_count) {
+                rt_diag_reset(diag);
+                diag->code       = LITENPU_ERR_BOUNDS;
+                diag->section_id = LP_SECTION_ID_EXEC_PLAN;
+                return LITENPU_ERR_BOUNDS;
+            }
+            if (slots[slot_idx].owner_class == (uint8_t)LP_BUF_OWNER_WEIGHTS ||
+                slots[slot_idx].owner_class == (uint8_t)LP_BUF_OWNER_CONSTANT) {
+                continue;
+            }
+            slots[slot_idx].layout_onchip = 0u;
+        }
+    }
+
+    /* Recompute the remaining ONCHIP span after any host-access demotion. */
+    onchip_span_end = 0ULL;
+    for (i = 0u; i < rt->loaded.tensor_count; ++i) {
+        lp_tensor_desc_t t;
+        uint32_t         sp;
+        int              rc;
+
+        litenpu_drv_memzero(&t, sizeof(t));
+        rc = lp_load_read_tensor(&rt->loaded, i, &t);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(diag);
+            diag->code = rc;
+            return rc;
+        }
+        if (t.layout_kind != (uint8_t)LP_LAYOUT_ONCHIP) {
+            continue;
+        }
+        for (sp = 0u; sp < (uint32_t)t.span_count; ++sp) {
+            uint32_t slot_idx = (uint32_t)t.spans[sp].buffer_slot;
+            uint64_t end;
+
+            if (slot_idx >= rt->slot_count ||
+                slots[slot_idx].layout_onchip == 0u) {
+                continue;
+            }
+            end = (uint64_t)t.spans[sp].byte_offset +
+                  (uint64_t)t.spans[sp].byte_len;
+            if (end > onchip_span_end) {
+                onchip_span_end = end;
+            }
+        }
+    }
+
+    for (i = 0u; i < rt->slot_count; ++i) {
+        bool onchip = (slots[i].layout_onchip != 0u);
+        slots[i].space_id      = litenpu_rt_slot_effective_space_id(i, slots[i].owner_class, onchip);
+        slots[i].layout_onchip = onchip ? 1u : 0u;
+        slots[i].reserved1     = 0u;
+    }
+    if (onchip_span_end_out != NULL) {
+        *onchip_span_end_out = onchip_span_end;
+    }
+    return LITENPU_OK;
+}
+
+bool litenpu_rt_owner_is_model_owned(uint8_t owner_class)
+{
+    return (owner_class == (uint8_t)LP_BUF_OWNER_WEIGHTS ||
+            owner_class == (uint8_t)LP_BUF_OWNER_CONSTANT);
+}
+
+static litenpu_rt_slot_t *rt_model_slots_mut(litenpu_rt_model_t *rt)
+{
+    return (rt->slots_dyn != NULL) ? rt->slots_dyn : rt->slots_static;
+}
+
+static const litenpu_rt_slot_t *rt_model_slots_const(const litenpu_rt_model_t *rt)
+{
+    return (rt->slots_dyn != NULL) ? rt->slots_dyn : rt->slots_static;
+}
+
+static litenpu_rt_slot_t *rt_ws_slots_mut(litenpu_rt_workspace_t *ws)
+{
+    return (ws->slots_dyn != NULL) ? ws->slots_dyn : ws->slots_static;
+}
+
+static const litenpu_rt_slot_t *rt_ws_slots_const(const litenpu_rt_workspace_t *ws)
+{
+    return (ws->slots_dyn != NULL) ? ws->slots_dyn : ws->slots_static;
+}
+
+/*
+ * BO incarnation validation: `litenpu_bo_t.generation` survives metadata zeroing/free/reset
+ * and is incremented on every metadata-slot allocation. Workspace-owned slots capture the
+ * generation at admission so a reset-reclaimed (and possibly reused) BO can never satisfy
+ * a stale workspace lookup/binding/free. Model-owned BOs are immutable for model lifetime.
+ */
+static bool rt_bo_generation_matches(const litenpu_bo_t *bo, uint32_t expected_gen)
+{
+    return (bo != NULL && bo->in_use != 0u && expected_gen != 0u &&
+            bo->generation == expected_gen);
+}
+
+static litenpu_bo_t *rt_ws_slot_bo_live(const litenpu_rt_slot_t *slot)
+{
+    litenpu_bo_t *bo;
+
+    if (slot == NULL) {
+        return NULL;
+    }
+    bo = slot->bo;
+    if (!rt_bo_generation_matches(bo, slot->bo_generation)) {
+        return NULL;
+    }
+    if (bo->space_id != slot->space_id) {
+        return NULL;
+    }
+    return bo;
+}
+
+static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
+{
+    const litenpu_rt_slot_t *slots;
+    uint32_t i;
+
+    if (ws == NULL) {
+        return false;
+    }
+    slots = rt_ws_slots_const(ws);
+    if (slots != NULL) {
+        for (i = 0u; i < ws->slot_count; ++i) {
+            if (litenpu_rt_owner_is_model_owned(slots[i].owner_class)) {
+                continue;
+            }
+            if (slots[i].bo != NULL && rt_ws_slot_bo_live(&slots[i]) == NULL) {
+                return true;
+            }
+        }
+    }
+    if (ws->onchip_extra_bo != NULL) {
+        if (!rt_bo_generation_matches(ws->onchip_extra_bo,
+                                      ws->onchip_extra_generation) ||
+            ws->onchip_extra_bo->space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* IO Record Conversion -------------------------------------------------------------------------- */
+
+static void rt_io_info_from_v6(
+    const litenpu_v6_io_record_t *rec,
+    litenpu_io_info_t            *out)
+{
+    uint32_t i;
+
+    litenpu_drv_memzero(out, sizeof(*out));
+    out->direction        = rec->direction;
+    out->dtype            = rec->dtype;
+    out->zp               = rec->zp;
+    out->ndim             = rec->ndim;
+    out->arena_offset     = rec->arena_offset;
+    out->byte_size        = rec->byte_size;
+    out->row_stride_bytes = rec->row_stride_bytes;
+    out->scale            = rec->scale;
+    for (i = 0u; i < 4u; ++i) {
+        out->shape[i] = rec->shape[i];
+    }
+    for (i = 0u; i < 24u && rec->name[i] != '\0'; ++i) {
+        out->name[i] = rec->name[i];
+    }
+    out->name[24]          = '\0';
+    out->layout            = rec->layout;
+    out->prepack_kind      = rec->prepack_kind;
+    out->prepack_pad_value = rec->prepack_pad_value;
+}
+
+/* Runtime Model Lifecycle ----------------------------------------------------------------------- */
+
+void litenpu_rt_model_cfg_init_default(litenpu_rt_model_cfg_t *cfg)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    litenpu_drv_memzero(cfg, sizeof(*cfg));
+    cfg->preferred_core = LITENPU_CORE_ANY;
+    cfg->copy_pkg_blob  = false;
+}
+
+static void rt_model_release_resources(litenpu_rt_model_t *rt)
+{
+    litenpu_device_t *dev = rt->dev;
+    litenpu_rt_slot_t *slots;
+    uint32_t i;
+
+    slots = rt_model_slots_mut(rt);
+    if (dev != NULL && slots != NULL && rt->slot_count > 0u) {
+        for (i = 0u; i < rt->slot_count; ++i) {
+            if (slots[i].bo != NULL) {
+                (void)litenpu_bo_free(dev, slots[i].bo);
+                slots[i].bo = NULL;
+            }
+        }
+    }
+    if (dev != NULL && dev->hooks.host_free != NULL) {
+        if (rt->io_heap_allocated) {
+            if (rt->inputs != NULL) {
+                dev->hooks.host_free(dev->hooks.user_ctx, rt->inputs);
+            }
+            if (rt->outputs != NULL) {
+                dev->hooks.host_free(dev->hooks.user_ctx, rt->outputs);
+            }
+        }
+        if (rt->slots_heap_allocated && rt->slots_dyn != NULL) {
+            dev->hooks.host_free(dev->hooks.user_ctx, rt->slots_dyn);
+        }
+        if (rt->owned_blob != NULL) {
+            dev->hooks.host_free(dev->hooks.user_ctx, rt->owned_blob);
+        }
+    }
+}
+
+static void rt_model_cleanup(litenpu_rt_model_t *rt, bool keep_diag)
+{
+    lp_load_diag_t saved_diag;
+
+    litenpu_drv_memzero(&saved_diag, sizeof(saved_diag));
+    if (rt == NULL) {
+        return;
+    }
+    if (keep_diag) {
+        saved_diag = rt->load_diag;
+    }
+    rt_model_release_resources(rt);
+    litenpu_drv_memzero(rt, sizeof(*rt));
+    if (keep_diag) {
+        rt->load_diag = saved_diag;
+    }
+}
+
+static void rt_model_free_slot_bos(litenpu_rt_model_t *rt, litenpu_rt_slot_t *slots)
+{
+    uint32_t i;
+
+    for (i = 0u; i < rt->slot_count; ++i) {
+        if (slots[i].bo != NULL) {
+            (void)litenpu_bo_free(rt->dev, slots[i].bo);
+            slots[i].bo = NULL;
+        }
+    }
+}
+
+static int rt_model_setup_slots(litenpu_rt_model_t *rt)
+{
+    lp_load_diag_t diag;
+    litenpu_device_info_t dinfo;
+    litenpu_rt_slot_t *slots;
+    lp_buffer_slot_t b;
+    uint64_t required = 0ULL;
+    uint32_t count;
+    uint32_t i;
+    int rc;
+
+    diag = rt->load_diag;
+    count = rt->loaded.buffer_count;
+    if (count > (uint32_t)LP_MAX_BUFFERS) {
+        rt_diag_admission_fail(&diag, LITENPU_ERR_BAD_PLAN,
+                               (uint64_t)LP_MAX_BUFFERS, (uint64_t)count);
+        rt->load_diag = diag;
+        return LITENPU_ERR_BAD_PLAN;
+    }
+    if (count <= LITENPU_RT_MAX_SLOTS) {
+        slots = rt->slots_static;
+        litenpu_drv_memzero(slots, (size_t)LITENPU_RT_MAX_SLOTS * sizeof(*slots));
+    } else if (rt->dev->hooks.host_alloc != NULL &&
+               rt->dev->hooks.host_free != NULL) {
+        uint64_t bytes64 = 0ULL;
+        size_t bytes;
+        void *mem;
+        if (!rt_mul_u64_safe((uint64_t)count, (uint64_t)sizeof(*slots), &bytes64)) {
+            rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, bytes64, 0ULL);
+            rt->load_diag = diag;
+            return LITENPU_ERR_NO_MEM;
+        }
+        rc = rt_size_from_u64(bytes64, &bytes);
+        if (rc != LITENPU_OK) {
+            rt_diag_admission_fail(&diag, rc, bytes64, 0ULL);
+            rt->load_diag = diag;
+            return rc;
+        }
+        mem = rt->dev->hooks.host_alloc(rt->dev->hooks.user_ctx, bytes, 64u);
+        if (mem == NULL) {
+            rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, bytes64, 0ULL);
+            rt->load_diag = diag;
+            return LITENPU_ERR_NO_MEM;
+        }
+        rt->slots_dyn = (litenpu_rt_slot_t *)mem;
+        rt->slots_heap_allocated = true;
+        slots = rt->slots_dyn;
+        litenpu_drv_memzero(slots, bytes);
+    } else {
+        rt_diag_reset(&diag);
+        diag.code     = LITENPU_ERR_POOL_EXHAUSTED;
+        diag.section_id = LP_SECTION_ID_BUFFERS;
+        diag.expected = (uint64_t)LITENPU_RT_MAX_SLOTS;
+        diag.actual   = (uint64_t)count;
+        rt->load_diag = diag;
+        return LITENPU_ERR_POOL_EXHAUSTED;
+    }
+    rt->slot_count = count;
+
+    for (i = 0u; i < count; ++i) {
+        litenpu_rt_slot_t *slot = &slots[i];
+        uint64_t per_copy;
+        uint64_t total;
+        uint64_t aligned;
+
+        litenpu_drv_memzero(&b, sizeof(b));
+        rc = lp_load_read_buffer(&rt->loaded, i, &b);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(&diag);
+            diag.code = rc;
+            rt->load_diag = diag;
+            return rc;
+        }
+        slot->slot            = (uint16_t)i;
+        slot->owner_class     = b.owner_class;
+        slot->space_id        = litenpu_rt_slot_space_id(i, b.owner_class);
+        slot->layout_onchip   = 0u;
+        slot->reserved1       = 0u;
+        slot->copies          = b.copies;
+        slot->plan_size_bytes = b.size;
+        slot->size_bytes      = b.size;
+        slot->bo_size_bytes   = 0ULL;
+        slot->alloc_bytes     = 0ULL;
+        slot->bo              = NULL;
+
+        if (!litenpu_rt_owner_is_model_owned(b.owner_class)) {
+            continue;
+        }
+        per_copy = b.size;
+        if (i == 1u && (uint64_t)rt->constants_meta.weights_size > per_copy) {
+            per_copy = (uint64_t)rt->constants_meta.weights_size;
+        }
+        if (i == 2u && (uint64_t)rt->constants_meta.epilogue_size > per_copy) {
+            per_copy = (uint64_t)rt->constants_meta.epilogue_size;
+        }
+        if (i == 3u && (uint64_t)rt->loaded.constants_bytes > per_copy) {
+            per_copy = (uint64_t)rt->loaded.constants_bytes;
+        }
+        slot->size_bytes = per_copy;
+        if (per_copy == 0ULL) {
+            continue;
+        }
+        if (!rt_mul_u64_safe(per_copy, (uint64_t)b.copies, &total)) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_NO_MEM;
+            diag.section_id = LP_SECTION_ID_BUFFERS;
+            diag.expected = UINT64_MAX;
+            diag.actual = per_copy;
+            rt->load_diag = diag;
+            return LITENPU_ERR_NO_MEM;
+        }
+        if (!rt_pad64_safe(total, &aligned)) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_NO_MEM;
+            diag.section_id = LP_SECTION_ID_BUFFERS;
+            diag.required_bytes = total;
+            rt->load_diag = diag;
+            return LITENPU_ERR_NO_MEM;
+        }
+        slot->bo_size_bytes = total;
+        slot->alloc_bytes   = aligned;
+        if (!rt_add_u64_safe(required, aligned, &required)) {
+            rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, UINT64_MAX, 0ULL);
+            rt->load_diag = diag;
+            return LITENPU_ERR_NO_MEM;
+        }
+    }
+    {
+        uint64_t onchip_span_end = 0ULL;
+        rc = rt_model_map_layout_slots(rt, slots, &onchip_span_end, &diag);
+        if (rc != LITENPU_OK) {
+            rt->load_diag = diag;
+            return rc;
+        }
+        if (onchip_span_end > rt->onchip_required_bytes) {
+            rt->onchip_required_bytes = onchip_span_end;
+        }
+        for (i = 0u; i < count; ++i) {
+            if (litenpu_rt_owner_is_model_owned(slots[i].owner_class) &&
+                slots[i].layout_onchip != 0u && slots[i].bo_size_bytes > 0ULL) {
+                rt_diag_reset(&diag);
+                diag.code       = LITENPU_ERR_UNSUPPORTED_OP;
+                diag.section_id = LP_SECTION_ID_BUFFERS;
+                diag.field_offset = i;
+                rt->load_diag = diag;
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
+        }
+    }
+    rt->model_bo_required_bytes = required;
+    rt->load_diag = diag;
+
+    /*
+     * Serialize the complete device-memory transaction: admission check, all
+     * model-owned BO allocations/copies/syncs, and rollback on failure. Host
+     * allocations above happen before acquiring the admission lock and host
+     * cleanup happens after it is released.
+     */
+    litenpu_dev_admission_lock(rt->dev);
+    rc = litenpu_drv_v6_admit_for_device(rt->dev, &rt->loaded, &rt->caps, &diag);
+    if (rc != LITENPU_OK) {
+        rt->load_diag = diag;
+        litenpu_dev_admission_unlock(rt->dev);
+        return rc;
+    }
+    if (rt->onchip_required_bytes > rt->caps.onchip_bytes) {
+        rt_diag_onchip_fail(&diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                            rt->onchip_required_bytes, rt->caps.onchip_bytes);
+        rt->load_diag = diag;
+        litenpu_dev_admission_unlock(rt->dev);
+        return LITENPU_ERR_ARENA_TOO_SMALL;
+    }
+    if (required == 0ULL) {
+        rt->load_diag = diag;
+        litenpu_dev_admission_unlock(rt->dev);
+        return LITENPU_OK;
+    }
+    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+    rc = litenpu_get_device_info(rt->dev, &dinfo);
+    if (rc != LITENPU_OK) {
+        rt_diag_reset(&diag);
+        diag.code = rc;
+        rt->load_diag = diag;
+        litenpu_dev_admission_unlock(rt->dev);
+        return rc;
+    }
+    if (required > dinfo.mem_total_bytes) {
+        rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, required, dinfo.mem_total_bytes);
+        rt->load_diag = diag;
+        litenpu_dev_admission_unlock(rt->dev);
+        return LITENPU_ERR_NO_MEM;
+    }
+    if (required > dinfo.mem_free_bytes) {
+        rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, required, dinfo.mem_free_bytes);
+        rt->load_diag = diag;
+        litenpu_dev_admission_unlock(rt->dev);
+        return LITENPU_ERR_NO_MEM;
+    }
+
+    for (i = 0u; i < count; ++i) {
+        litenpu_rt_slot_t *slot = &slots[i];
+        uint64_t data_off = 0ULL;
+        uint64_t data_len = 0ULL;
+        size_t bo_size;
+        uint8_t *host;
+
+        if (!litenpu_rt_owner_is_model_owned(slot->owner_class) ||
+            slot->bo_size_bytes == 0ULL) {
+            continue;
+        }
+        rc = litenpu_bo_alloc(rt->dev,
+                              (litenpu_bo_partition_t)slot->space_id,
+                              slot->bo_size_bytes,
+                              &slot->bo);
+        if (rc != LITENPU_OK) {
+            litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+            rt_diag_admission_fail(&diag, rc, required,
+                                   (litenpu_get_device_info(rt->dev, &dinfo) == LITENPU_OK)
+                                       ? dinfo.mem_free_bytes
+                                       : 0ULL);
+            goto fail_slots;
+        }
+        host = (uint8_t *)slot->bo->host_ptr;
+        if (host == NULL) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_BACKEND;
+            diag.section_id = LP_SECTION_ID_BUFFERS;
+            diag.field_offset = i;
+            rc = LITENPU_ERR_BACKEND;
+            goto fail_slots;
+        }
+        rc = rt_size_from_u64(slot->bo_size_bytes, &bo_size);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(&diag);
+            diag.code = rc;
+            goto fail_slots;
+        }
+        litenpu_drv_memzero(host, bo_size);
+
+        if (i == 1u) {
+            data_off = (uint64_t)rt->constants_meta.weights_offset;
+            data_len = (uint64_t)rt->constants_meta.weights_size;
+        } else if (i == 2u) {
+            data_off = (uint64_t)rt->constants_meta.epilogue_offset;
+            data_len = (uint64_t)rt->constants_meta.epilogue_size;
+        } else if (i == 3u) {
+            data_off = 0ULL;
+            data_len = (uint64_t)rt->loaded.constants_bytes;
+        }
+        if (data_len > 0ULL) {
+            size_t copy_bytes;
+            if (rt->loaded.constants_raw == NULL ||
+                data_off > (uint64_t)rt->loaded.constants_bytes ||
+                data_len > ((uint64_t)rt->loaded.constants_bytes - data_off)) {
+                rt_diag_reset(&diag);
+                diag.code = LITENPU_ERR_BAD_PACKAGE;
+                diag.section_id = LP_SECTION_ID_CONSTANTS;
+                rc = LITENPU_ERR_BAD_PACKAGE;
+                goto fail_slots;
+            }
+            if (data_len > slot->bo_size_bytes) {
+                data_len = slot->bo_size_bytes;
+            }
+            rc = rt_size_from_u64(data_len, &copy_bytes);
+            if (rc != LITENPU_OK) {
+                rt_diag_reset(&diag);
+                diag.code = rc;
+                goto fail_slots;
+            }
+            litenpu_drv_memcpy(host,
+                               rt->loaded.constants_raw + (uint32_t)data_off,
+                               copy_bytes);
+        }
+        rc = litenpu_bo_sync(rt->dev, slot->bo, LITENPU_SYNC_TO_DEV);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(&diag);
+            diag.code = rc;
+            diag.section_id = LP_SECTION_ID_BUFFERS;
+            diag.field_offset = i;
+            goto fail_slots;
+        }
+    }
+    rt->load_diag = diag;
+    litenpu_dev_admission_unlock(rt->dev);
+    return LITENPU_OK;
+
+fail_slots:
+    rt_model_free_slot_bos(rt, slots);
+    rt->load_diag = diag;
+    litenpu_dev_admission_unlock(rt->dev);
+    return rc;
+}
+
+int litenpu_rt_model_init(
+    litenpu_rt_model_t           *rt,
+    litenpu_device_t             *dev,
+    const void                   *pkg_blob,
+    size_t                        pkg_bytes,
+    const litenpu_rt_model_cfg_t *cfg)
+{
+    litenpu_rt_model_cfg_t eff_cfg;
+    lp_loaded_package_t loaded;
+    litenpu_v6_constants_header_t cmeta;
+    lp_load_diag_t diag;
+    litenpu_core_caps_t caps;
+    litenpu_v6_io_record_t rec;
+    uint32_t core_id = 0u;
+    uint32_t io_cnt;
+    uint32_t n_in = 0u;
+    uint32_t n_out = 0u;
+    uint32_t i;
+    int rc;
+
+    if (rt == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(rt, sizeof(*rt));
+    if (dev == NULL || pkg_blob == NULL) {
+        rt->load_diag.code = LITENPU_ERR_NULL_PTR;
+        return LITENPU_ERR_NULL_PTR;
+    }
+    rt->dev = dev;
+    rt->load_diag.code = LITENPU_OK;
+
+#if defined(__SIZEOF_SIZE_T__) && (__SIZEOF_SIZE_T__ > 4)
+    if (pkg_bytes > (size_t)0xFFFFFFFFu) {
+        rt->load_diag.code = LITENPU_ERR_BOUNDS;
+        return LITENPU_ERR_BOUNDS;
+    }
+#endif
+    rt_diag_reset(&diag);
+    litenpu_drv_memzero(&loaded, sizeof(loaded));
+    litenpu_drv_memzero(&cmeta, sizeof(cmeta));
+    litenpu_drv_memzero(&caps, sizeof(caps));
+
+    if (cfg != NULL) {
+        litenpu_drv_memcpy(&eff_cfg, cfg, sizeof(eff_cfg));
+    } else {
+        litenpu_rt_model_cfg_init_default(&eff_cfg);
+        eff_cfg.copy_pkg_blob = (dev->hooks.host_alloc != NULL);
+    }
+    rt->preferred_core = eff_cfg.preferred_core;
+
+    rc = litenpu_drv_v6_validate_for_device(
+        dev, pkg_blob, pkg_bytes, eff_cfg.preferred_core,
+        &loaded, &caps, &core_id, &diag);
+    if (rc != LITENPU_OK) {
+        if (diag.code == LITENPU_OK) {
+            diag.code = rc;
+        }
+        rt->load_diag = diag;
+        return rc;
+    }
+    if (eff_cfg.copy_pkg_blob &&
+        (dev->hooks.host_alloc == NULL || dev->hooks.host_free == NULL)) {
+        rt_diag_reset(&diag);
+        diag.code = LITENPU_ERR_NO_MEM;
+        diag.required_bytes = (uint64_t)pkg_bytes;
+        rt->load_diag = diag;
+        return LITENPU_ERR_NO_MEM;
+    }
+
+    rc = litenpu_v6_parse_constants_header(&loaded, &cmeta);
+    if (rc != LITENPU_OK) {
+        rt_diag_reset(&diag);
+        diag.code = rc;
+        rt->load_diag = diag;
+        goto fail_cleanup;
+    }
+    io_cnt = cmeta.io_records_size / LITENPU_V6_IO_RECORD_BYTES;
+    for (i = 0u; i < io_cnt; ++i) {
+        rc = litenpu_v6_read_io_record(&loaded, &cmeta, i, &rec);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(&diag);
+            diag.code = rc;
+            rt->load_diag = diag;
+            goto fail_cleanup;
+        }
+        if (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
+            ++n_in;
+        } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+            ++n_out;
+        } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            ++n_in;
+            ++n_out;
+        }
+    }
+    if (io_cnt == 0u) {
+        if (loaded.plan.num_inputs != 0u || loaded.plan.num_outputs != 0u) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_BAD_PACKAGE;
+            rc = LITENPU_ERR_BAD_PACKAGE;
+            rt->load_diag = diag;
+            goto fail_cleanup;
+        }
+    } else if (n_in != loaded.plan.num_inputs || n_out != loaded.plan.num_outputs) {
+        rt_diag_reset(&diag);
+        diag.code = LITENPU_ERR_BAD_PACKAGE;
+        rc = LITENPU_ERR_BAD_PACKAGE;
+        rt->load_diag = diag;
+        goto fail_cleanup;
+    }
+
+    if (eff_cfg.copy_pkg_blob) {
+        void *copy = dev->hooks.host_alloc(dev->hooks.user_ctx,
+                                           pkg_bytes,
+                                           (size_t)LITENPU_ALIGN_BYTES);
+        if (copy == NULL) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_NO_MEM;
+            diag.required_bytes = (uint64_t)pkg_bytes;
+            rc = LITENPU_ERR_NO_MEM;
+            rt->load_diag = diag;
+            goto fail_cleanup;
+        }
+        litenpu_drv_memcpy(copy, pkg_blob, pkg_bytes);
+        rt->owned_blob = (uint8_t *)copy;
+        litenpu_v6_rebase_views(&loaded, rt->owned_blob);
+        rt->pkg_blob = rt->owned_blob;
+    } else {
+        rt->pkg_blob = (const uint8_t *)pkg_blob;
+    }
+    rt->pkg_bytes = (size_t)loaded.pkg_bytes;
+    rt->loaded = loaded;
+    rt->constants_meta = cmeta;
+    rt->caps = caps;
+    rt->core_id = core_id;
+    rt->onchip_required_bytes = loaded.onchip_required_bytes;
+    rt->num_inputs = n_in;
+    rt->num_outputs = n_out;
+    rt->load_diag = diag;
+
+    if (n_in <= LITENPU_RT_MAX_STATIC_IO &&
+        n_out <= LITENPU_RT_MAX_STATIC_IO) {
+        rt->inputs = rt->static_inputs;
+        rt->outputs = rt->static_outputs;
+        rt->io_heap_allocated = false;
+    } else if (dev->hooks.host_alloc != NULL && dev->hooks.host_free != NULL) {
+        uint64_t in_cap = (n_in > 0u) ? (uint64_t)n_in : 1ULL;
+        uint64_t out_cap = (n_out > 0u) ? (uint64_t)n_out : 1ULL;
+        uint64_t in_bytes64;
+        uint64_t out_bytes64;
+        size_t in_bytes;
+        size_t out_bytes;
+        void *in_mem = NULL;
+        void *out_mem = NULL;
+
+        if (!rt_mul_u64_safe(in_cap, (uint64_t)sizeof(litenpu_io_info_t), &in_bytes64) ||
+            !rt_mul_u64_safe(out_cap, (uint64_t)sizeof(litenpu_io_info_t), &out_bytes64) ||
+            rt_size_from_u64(in_bytes64, &in_bytes) != LITENPU_OK ||
+            rt_size_from_u64(out_bytes64, &out_bytes) != LITENPU_OK) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_NO_MEM;
+            rc = LITENPU_ERR_NO_MEM;
+            rt->load_diag = diag;
+            goto fail_cleanup;
+        }
+        in_mem = dev->hooks.host_alloc(dev->hooks.user_ctx, in_bytes, 16u);
+        out_mem = dev->hooks.host_alloc(dev->hooks.user_ctx, out_bytes, 16u);
+        rt->inputs = (litenpu_io_info_t *)in_mem;
+        rt->outputs = (litenpu_io_info_t *)out_mem;
+        rt->io_heap_allocated = true;
+        if (rt->inputs == NULL || rt->outputs == NULL) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_NO_MEM;
+            diag.required_bytes = in_bytes64 + out_bytes64;
+            rc = LITENPU_ERR_NO_MEM;
+            rt->load_diag = diag;
+            goto fail_cleanup;
+        }
+    } else {
+        rt_diag_reset(&diag);
+        diag.code = LITENPU_ERR_POOL_EXHAUSTED;
+        diag.expected = (uint64_t)LITENPU_RT_MAX_STATIC_IO;
+        diag.actual = (uint64_t)((n_in > n_out) ? n_in : n_out);
+        rc = LITENPU_ERR_POOL_EXHAUSTED;
+        rt->load_diag = diag;
+        goto fail_cleanup;
+    }
+
+    if (io_cnt > 0u) {
+        uint32_t in_idx = 0u;
+        uint32_t out_idx = 0u;
+        for (i = 0u; i < io_cnt; ++i) {
+            litenpu_drv_memzero(&rec, sizeof(rec));
+            rc = litenpu_v6_read_io_record(&rt->loaded, &rt->constants_meta, i, &rec);
+            if (rc != LITENPU_OK) {
+                rt_diag_reset(&diag);
+                diag.code = rc;
+                rt->load_diag = diag;
+                goto fail_cleanup;
+            }
+            if (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
+                rt_io_info_from_v6(&rec, &rt->inputs[in_idx++]);
+            } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+                rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
+            } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+                rt_io_info_from_v6(&rec, &rt->inputs[in_idx++]);
+                rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
+            }
+        }
+    }
+
+    rc = rt_model_setup_slots(rt);
+    if (rc != LITENPU_OK) {
+        goto fail_cleanup;
+    }
+    rt->initialized = true;
+    return LITENPU_OK;
+
+fail_cleanup:
+    rt_model_cleanup(rt, true);
+    return rc;
+}
+
+int litenpu_rt_model_create(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    uint32_t                   preferred_core,
+    bool                       copy_pkg_blob,
+    litenpu_rt_model_t       **model_out)
+{
+    litenpu_rt_model_cfg_t cfg;
+    litenpu_rt_model_t *rt;
+    int rc;
+
+    if (model_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *model_out = NULL;
+    if (dev == NULL || pkg_blob == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (dev->hooks.host_alloc == NULL || dev->hooks.host_free == NULL) {
+        return LITENPU_ERR_NO_MEM;
+    }
+    rt = (litenpu_rt_model_t *)dev->hooks.host_alloc(
+        dev->hooks.user_ctx, sizeof(*rt), 64u);
+    if (rt == NULL) {
+        return LITENPU_ERR_NO_MEM;
+    }
+    litenpu_drv_memzero(rt, sizeof(*rt));
+    litenpu_rt_model_cfg_init_default(&cfg);
+    cfg.preferred_core = preferred_core;
+    cfg.copy_pkg_blob  = copy_pkg_blob;
+    rc = litenpu_rt_model_init(rt, dev, pkg_blob, pkg_bytes, &cfg);
+    if (rc != LITENPU_OK) {
+        dev->hooks.host_free(dev->hooks.user_ctx, rt);
+        return rc;
+    }
+    *model_out = rt;
+    return LITENPU_OK;
+}
+
+void litenpu_rt_model_fini(litenpu_rt_model_t *rt)
+{
+    if (rt == NULL) {
+        return;
+    }
+    rt_model_cleanup(rt, false);
+}
+
+void litenpu_rt_model_destroy(litenpu_rt_model_t *rt)
+{
+    litenpu_device_t *dev;
+
+    if (rt == NULL) {
+        return;
+    }
+    dev = rt->dev;
+    rt_model_cleanup(rt, false);
+    if (dev != NULL && dev->hooks.host_free != NULL) {
+        dev->hooks.host_free(dev->hooks.user_ctx, rt);
+    }
+}
+
+const lp_load_diag_t *litenpu_rt_model_get_diag(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? &rt->load_diag : NULL;
+}
+
+const lp_loaded_package_t *litenpu_rt_model_get_loaded(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? &rt->loaded : NULL;
+}
+
+int litenpu_rt_model_get_header(
+    const litenpu_rt_model_t *rt,
+    lp_pkg_v6_header_t       *hdr_out)
+{
+    if (rt == NULL || hdr_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memcpy(hdr_out, &rt->loaded.header, sizeof(*hdr_out));
+    return LITENPU_OK;
+}
+
+uint32_t litenpu_rt_model_num_inputs(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->num_inputs : 0u;
+}
+
+uint32_t litenpu_rt_model_num_outputs(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->num_outputs : 0u;
+}
+
+int litenpu_rt_model_get_input_info(
+    const litenpu_rt_model_t *rt,
+    uint32_t                  idx,
+    litenpu_io_info_t        *info_out)
+{
+    if (rt == NULL || info_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (idx >= rt->num_inputs) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    litenpu_drv_memcpy(info_out, &rt->inputs[idx], sizeof(*info_out));
+    return LITENPU_OK;
+}
+
+int litenpu_rt_model_get_output_info(
+    const litenpu_rt_model_t *rt,
+    uint32_t                  idx,
+    litenpu_io_info_t        *info_out)
+{
+    if (rt == NULL || info_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (idx >= rt->num_outputs) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    litenpu_drv_memcpy(info_out, &rt->outputs[idx], sizeof(*info_out));
+    return LITENPU_OK;
+}
+
+int litenpu_rt_model_get_info(
+    const litenpu_rt_model_t *rt,
+    litenpu_rt_model_info_t  *info_out)
+{
+    if (rt == NULL || info_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(info_out, sizeof(*info_out));
+    info_out->num_layers         = rt->loaded.plan.step_count;
+    info_out->required_features  = rt->loaded.header.required_features;
+    info_out->total_arena_bytes  = rt->loaded.plan.total_arena_bytes;
+    info_out->onchip_arena_bytes = rt->loaded.plan.total_onchip_bytes;
+    info_out->num_inputs         = rt->num_inputs;
+    info_out->num_outputs        = rt->num_outputs;
+    return LITENPU_OK;
+}
+
+uint32_t litenpu_rt_model_slot_count(const litenpu_rt_model_t *rt)
+{
+    return (rt != NULL) ? rt->slot_count : 0u;
+}
+
+const litenpu_rt_slot_t *litenpu_rt_model_get_slot(
+    const litenpu_rt_model_t *rt,
+    uint32_t                  slot)
+{
+    const litenpu_rt_slot_t *slots;
+    if (rt == NULL || slot >= rt->slot_count) {
+        return NULL;
+    }
+    slots = rt_model_slots_const(rt);
+    return (slots != NULL) ? &slots[slot] : NULL;
+}
+
+/* Runtime Workspace ----------------------------------------------------------------------------- */
+
+void litenpu_rt_workspace_cfg_init_default(litenpu_rt_workspace_cfg_t *cfg)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    litenpu_drv_memzero(cfg, sizeof(*cfg));
+    cfg->preferred_core   = LITENPU_CORE_ANY;
+    cfg->scratch_bytes    = 0ULL;
+    cfg->static_scratch_buf = NULL;
+    cfg->static_scratch_bytes = 0u;
+    cfg->diag_out         = NULL;
+}
+
+static void rt_workspace_free_slot_bo(litenpu_device_t      *dev,
+                                      litenpu_rt_slot_t     *slot)
+{
+    if (slot == NULL) {
+        return;
+    }
+    if (dev != NULL && slot->bo != NULL && rt_ws_slot_bo_live(slot) != NULL) {
+        (void)litenpu_bo_free(dev, slot->bo);
+    }
+    slot->bo = NULL;
+    slot->bo_generation = 0u;
+}
+
+static void rt_workspace_free_extra_bo(litenpu_rt_workspace_t *ws)
+{
+    if (ws == NULL) {
+        return;
+    }
+    if (ws->dev != NULL && ws->onchip_extra_bo != NULL &&
+        rt_bo_generation_matches(ws->onchip_extra_bo,
+                                 ws->onchip_extra_generation) &&
+        ws->onchip_extra_bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        (void)litenpu_bo_free(ws->dev, ws->onchip_extra_bo);
+    }
+    ws->onchip_extra_bo = NULL;
+    ws->onchip_extra_generation = 0u;
+}
+
+static void rt_workspace_release_resources(litenpu_rt_workspace_t *ws)
+{
+    litenpu_device_t *dev = ws->dev;
+    litenpu_rt_slot_t *slots;
+    uint32_t i;
+
+    slots = rt_ws_slots_mut(ws);
+    if (slots != NULL && ws->slot_count > 0u) {
+        for (i = 0u; i < ws->slot_count; ++i) {
+            rt_workspace_free_slot_bo(dev, &slots[i]);
+        }
+    }
+    rt_workspace_free_extra_bo(ws);
+    if (dev != NULL && dev->hooks.host_free != NULL) {
+        if (ws->scratch_heap_allocated && ws->scratch != NULL) {
+            dev->hooks.host_free(dev->hooks.user_ctx, ws->scratch);
+        }
+        if (ws->slots_heap_allocated && ws->slots_dyn != NULL) {
+            dev->hooks.host_free(dev->hooks.user_ctx, ws->slots_dyn);
+        }
+    }
+}
+
+static void rt_workspace_cleanup(litenpu_rt_workspace_t *ws, bool keep_diag)
+{
+    lp_load_diag_t saved_diag;
+
+    litenpu_drv_memzero(&saved_diag, sizeof(saved_diag));
+    if (ws == NULL) {
+        return;
+    }
+    if (keep_diag) {
+        saved_diag = ws->diag;
+    }
+    rt_workspace_release_resources(ws);
+    litenpu_drv_memzero(ws, sizeof(*ws));
+    if (keep_diag) {
+        ws->diag = saved_diag;
+    }
+}
+
+static void rt_workspace_free_slot_bos(litenpu_rt_workspace_t *ws,
+                                       litenpu_rt_slot_t        *slots)
+{
+    uint32_t i;
+
+    for (i = 0u; i < ws->slot_count; ++i) {
+        rt_workspace_free_slot_bo(ws->dev, &slots[i]);
+    }
+    rt_workspace_free_extra_bo(ws);
+}
+
+static bool rt_geometry_matches(const lp_hw_geometry_t *model_geom,
+                                const lp_hw_geometry_t *core_geom)
+{
+    return (model_geom->tile_m == core_geom->tile_m &&
+            model_geom->tile_n == core_geom->tile_n &&
+            model_geom->tile_k == core_geom->tile_k &&
+            model_geom->simd_k == core_geom->simd_k &&
+            model_geom->lanes_n == core_geom->lanes_n &&
+            model_geom->dma_bus_width == core_geom->dma_bus_width &&
+            model_geom->onchip_arena_bytes == core_geom->onchip_arena_bytes);
+}
+
+static int rt_workspace_eval_core(
+    litenpu_device_t         *dev,
+    const litenpu_rt_model_t *model,
+    const litenpu_device_info_t *dinfo,
+    uint32_t                  core,
+    litenpu_core_caps_t      *caps,
+    lp_hw_geometry_t         *geom,
+    uint64_t                 *avail_onchip,
+    lp_load_diag_t           *diag)
+{
+    uint64_t avail_features;
+    int      rc;
+
+    litenpu_drv_memzero(caps, sizeof(*caps));
+    rc = litenpu_get_core_caps(dev, core, caps);
+    if (rc != LITENPU_OK) {
+        rt_diag_reset(diag);
+        diag->code = rc;
+        return rc;
+    }
+    litenpu_drv_memzero(geom, sizeof(*geom));
+    rc = litenpu_v6_geometry_from_caps(caps, geom);
+    if (rc != LITENPU_OK) {
+        rt_diag_reset(diag);
+        diag->code = rc;
+        return rc;
+    }
+    avail_features = (uint64_t)(caps->feature_mask & dinfo->feature_mask);
+    if (((uint64_t)model->loaded.header.required_features & ~avail_features) != 0ULL) {
+        rt_diag_reset(diag);
+        diag->code = LITENPU_ERR_HW_CAPS_MISMATCH;
+        diag->expected = (uint64_t)model->loaded.header.required_features;
+        diag->actual = avail_features;
+        return LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+    if (!rt_geometry_matches(&model->loaded.header.hw_geometry, geom)) {
+        rt_diag_reset(diag);
+        diag->code = LITENPU_ERR_HW_CAPS_MISMATCH;
+        diag->expected = model->loaded.header.hw_geometry.hash;
+        diag->actual = geom->hash;
+        return LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+    if (avail_onchip != NULL) {
+        *avail_onchip = litenpu_onchip_avail_bytes(dev, core);
+    }
+    return LITENPU_OK;
+}
+
+/*
+ * Deterministic core affinity selection:
+ *   - explicit context `preferred_core` is a hard affinity (no migration/fallback);
+ *   - `CORE_ANY` uses model preference/chosen core as start; for ONCHIP plans it scans all
+ *     compatible cores deterministically (start, start+1, ... wrap) and picks the first with
+ *     enough per-core ONCHIP capacity; explicit-core capacity exhaustion fails with
+ *     deterministic `ARENA_TOO_SMALL` required/available bytes.
+ */
+static int rt_workspace_select_core(
+    litenpu_device_t            *dev,
+    const litenpu_rt_model_t    *model,
+    const litenpu_device_info_t *dinfo,
+    uint32_t                     preferred_core,
+    uint64_t                     want_onchip,
+    uint32_t                    *core_out,
+    litenpu_core_caps_t         *caps_out,
+    uint64_t                    *avail_out,
+    lp_load_diag_t              *diag)
+{
+    litenpu_core_caps_t caps;
+    lp_hw_geometry_t    geom;
+    uint64_t            avail = 0ULL;
+    uint32_t            num_cores = litenpu_get_num_cores(dev);
+    uint32_t            start;
+    bool                explicit_core = (preferred_core != LITENPU_CORE_ANY);
+    int                 rc;
+
+    if (num_cores == 0u) {
+        rt_diag_reset(diag);
+        diag->code = LITENPU_ERR_INVALID_ARG;
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (explicit_core) {
+        start = preferred_core;
+    } else if (model->preferred_core != LITENPU_CORE_ANY) {
+        start = model->preferred_core;
+    } else {
+        start = model->core_id;
+    }
+    if (start >= num_cores) {
+        rt_diag_reset(diag);
+        diag->code = LITENPU_ERR_INVALID_ARG;
+        return LITENPU_ERR_INVALID_ARG;
+    }
+
+    if (explicit_core || want_onchip == 0ULL) {
+        lp_load_diag_t local_diag;
+        rt_diag_reset(&local_diag);
+        rc = rt_workspace_eval_core(dev, model, dinfo, start, &caps, &geom,
+                                    &avail, &local_diag);
+        if (rc != LITENPU_OK) {
+            if (diag != NULL) {
+                *diag = local_diag;
+            }
+            return rc;
+        }
+        if (want_onchip > avail) {
+            rt_diag_onchip_fail(diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                                want_onchip, avail);
+            return LITENPU_ERR_ARENA_TOO_SMALL;
+        }
+        if (core_out != NULL) {
+            *core_out = start;
+        }
+        if (caps_out != NULL) {
+            *caps_out = caps;
+        }
+        if (avail_out != NULL) {
+            *avail_out = avail;
+        }
+        return LITENPU_OK;
+    }
+
+    {
+        bool          compatible = false;
+        bool          have_first_err = false;
+        int           first_rc = LITENPU_ERR_HW_CAPS_MISMATCH;
+        lp_load_diag_t first_diag;
+        uint64_t      max_avail = 0ULL;
+        uint32_t      offset;
+
+        rt_diag_reset(&first_diag);
+        for (offset = 0u; offset < num_cores; ++offset) {
+            uint32_t core = start + offset;
+            lp_load_diag_t local_diag;
+            if (core >= num_cores) {
+                core -= num_cores;
+            }
+            rt_diag_reset(&local_diag);
+            rc = rt_workspace_eval_core(dev, model, dinfo, core, &caps, &geom,
+                                        &avail, &local_diag);
+            if (rc != LITENPU_OK) {
+                if (!have_first_err) {
+                    first_rc = rc;
+                    first_diag = local_diag;
+                    have_first_err = true;
+                }
+                continue;
+            }
+            compatible = true;
+            if (avail > max_avail) {
+                max_avail = avail;
+            }
+            if (avail >= want_onchip) {
+                if (core_out != NULL) {
+                    *core_out = core;
+                }
+                if (caps_out != NULL) {
+                    *caps_out = caps;
+                }
+                if (avail_out != NULL) {
+                    *avail_out = avail;
+                }
+                return LITENPU_OK;
+            }
+        }
+        if (compatible) {
+            rt_diag_onchip_fail(diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                                want_onchip, max_avail);
+            return LITENPU_ERR_ARENA_TOO_SMALL;
+        }
+        if (diag != NULL) {
+            *diag = first_diag;
+        }
+        return have_first_err ? first_rc : LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+}
+
+int litenpu_rt_workspace_init(
+    litenpu_rt_workspace_t           *ws,
+    litenpu_device_t                 *dev,
+    litenpu_rt_model_t               *model,
+    const litenpu_rt_workspace_cfg_t *cfg)
+{
+    litenpu_rt_workspace_cfg_t eff_cfg;
+    lp_load_diag_t diag;
+    litenpu_device_info_t dinfo;
+    litenpu_core_caps_t caps;
+    litenpu_rt_slot_t *slots;
+    uint64_t required = 0ULL;
+    uint64_t device_required = 0ULL;
+    uint64_t available_snapshot = 0ULL;
+    uint64_t want_onchip = 0ULL;
+    uint64_t onchip_slot_total = 0ULL;
+    uint64_t onchip_reserved = 0ULL;
+    uint64_t avail_before = 0ULL;
+    uint64_t avail_after = 0ULL;
+    uint32_t chosen_core = 0u;
+    uint32_t count;
+    uint32_t i;
+    bool have_onchip_slot = false;
+    bool need_onchip_extra = false;
+    size_t scratch_need = 0u;
+    int rc;
+
+    if (ws == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(ws, sizeof(*ws));
+    rt_diag_reset(&diag);
+    if (dev == NULL || model == NULL) {
+        rt_diag_reset(&diag);
+        diag.code = LITENPU_ERR_NULL_PTR;
+        ws->diag = diag;
+        return LITENPU_ERR_NULL_PTR;
+    }
+    ws->dev = dev;
+    ws->model = model;
+    if (cfg != NULL) {
+        litenpu_drv_memcpy(&eff_cfg, cfg, sizeof(eff_cfg));
+    } else {
+        litenpu_rt_workspace_cfg_init_default(&eff_cfg);
+    }
+    if (!model->initialized || model->dev != dev || model->loaded.pkg == NULL) {
+        rt_diag_reset(&diag);
+        diag.code = LITENPU_ERR_INVALID_ARG;
+        ws->diag = diag;
+        goto fail_cleanup;
+    }
+    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+    rc = litenpu_get_device_info(dev, &dinfo);
+    if (rc != LITENPU_OK) {
+        rt_diag_reset(&diag);
+        diag.code = rc;
+        ws->diag = diag;
+        goto fail_cleanup;
+    }
+
+    count = model->slot_count;
+    if (count <= LITENPU_RT_MAX_SLOTS) {
+        slots = ws->slots_static;
+        litenpu_drv_memzero(slots, (size_t)LITENPU_RT_MAX_SLOTS * sizeof(*slots));
+    } else if (dev->hooks.host_alloc != NULL && dev->hooks.host_free != NULL) {
+        uint64_t bytes64 = 0ULL;
+        size_t bytes;
+        void *mem;
+        if (!rt_mul_u64_safe((uint64_t)count, (uint64_t)sizeof(*slots), &bytes64)) {
+            rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, bytes64, 0ULL);
+            ws->diag = diag;
+            goto fail_cleanup;
+        }
+        rc = rt_size_from_u64(bytes64, &bytes);
+        if (rc != LITENPU_OK) {
+            rt_diag_admission_fail(&diag, rc, bytes64, 0ULL);
+            ws->diag = diag;
+            goto fail_cleanup;
+        }
+        mem = dev->hooks.host_alloc(dev->hooks.user_ctx, bytes, 64u);
+        if (mem == NULL) {
+            rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, bytes64, 0ULL);
+            ws->diag = diag;
+            goto fail_cleanup;
+        }
+        ws->slots_dyn = (litenpu_rt_slot_t *)mem;
+        ws->slots_heap_allocated = true;
+        slots = ws->slots_dyn;
+        litenpu_drv_memzero(slots, bytes);
+    } else {
+        rt_diag_reset(&diag);
+        diag.code = LITENPU_ERR_POOL_EXHAUSTED;
+        diag.section_id = LP_SECTION_ID_BUFFERS;
+        diag.expected = (uint64_t)LITENPU_RT_MAX_SLOTS;
+        diag.actual = (uint64_t)count;
+        ws->diag = diag;
+        goto fail_cleanup;
+    }
+    ws->slot_count = count;
+
+    for (i = 0u; i < count; ++i) {
+        const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(model, i);
+        litenpu_rt_slot_t *slot = &slots[i];
+        uint64_t total = 0ULL;
+        uint64_t aligned = 0ULL;
+
+        if (ms == NULL) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_BAD_PACKAGE;
+            ws->diag = diag;
+            goto fail_cleanup;
+        }
+        slot->slot            = ms->slot;
+        slot->owner_class     = ms->owner_class;
+        slot->space_id        = ms->space_id;
+        slot->layout_onchip   = ms->layout_onchip;
+        slot->reserved1       = 0u;
+        slot->copies          = ms->copies;
+        slot->bo_generation   = 0u;
+        slot->plan_size_bytes = ms->plan_size_bytes;
+        slot->size_bytes      = ms->plan_size_bytes;
+        slot->bo_size_bytes   = 0ULL;
+        slot->alloc_bytes     = 0ULL;
+        slot->bo              = NULL;
+
+        if (litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+            continue;
+        }
+        if (!rt_mul_u64_safe(ms->plan_size_bytes, (uint64_t)ms->copies, &total)) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_NO_MEM;
+            diag.section_id = LP_SECTION_ID_BUFFERS;
+            diag.expected = UINT64_MAX;
+            diag.actual = ms->plan_size_bytes;
+            ws->diag = diag;
+            goto fail_cleanup;
+        }
+        if (total == 0ULL) {
+            continue;
+        }
+        if (!rt_pad64_safe(total, &aligned)) {
+            rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, total, 0ULL);
+            ws->diag = diag;
+            goto fail_cleanup;
+        }
+        slot->bo_size_bytes = total;
+        slot->alloc_bytes   = aligned;
+        if (slot->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+            have_onchip_slot = true;
+            if (!rt_add_u64_safe(onchip_slot_total, aligned, &onchip_slot_total)) {
+                rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, UINT64_MAX, 0ULL);
+                ws->diag = diag;
+                goto fail_cleanup;
+            }
+        } else {
+            if (!rt_add_u64_safe(device_required, aligned, &device_required)) {
+                rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, UINT64_MAX, 0ULL);
+                ws->diag = diag;
+                goto fail_cleanup;
+            }
+        }
+    }
+
+    want_onchip = model->onchip_required_bytes;
+    if (have_onchip_slot) {
+        if (onchip_slot_total > want_onchip) {
+            want_onchip = onchip_slot_total;
+        }
+        if (want_onchip > onchip_slot_total) {
+            /* Single ONCHIP slot BO must cover the full plan-declared per-core reservation. */
+            for (i = 0u; i < count; ++i) {
+                if (litenpu_rt_owner_is_model_owned(slots[i].owner_class) ||
+                    slots[i].space_id != (uint8_t)LITENPU_SPACE_ONCHIP ||
+                    slots[i].bo_size_bytes == 0ULL) {
+                    continue;
+                }
+                slots[i].bo_size_bytes = want_onchip;
+                if (!rt_pad64_safe(want_onchip, &slots[i].alloc_bytes)) {
+                    rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, want_onchip, 0ULL);
+                    ws->diag = diag;
+                    goto fail_cleanup;
+                }
+                break;
+            }
+            onchip_slot_total = 0ULL;
+            for (i = 0u; i < count; ++i) {
+                if (!litenpu_rt_owner_is_model_owned(slots[i].owner_class) &&
+                    slots[i].space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+                    if (!rt_add_u64_safe(onchip_slot_total, slots[i].alloc_bytes,
+                                         &onchip_slot_total)) {
+                        rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, UINT64_MAX, 0ULL);
+                        ws->diag = diag;
+                        goto fail_cleanup;
+                    }
+                }
+            }
+            if (onchip_slot_total > want_onchip) {
+                want_onchip = onchip_slot_total;
+            }
+        }
+        required = device_required;
+        if (!rt_add_u64_safe(required, onchip_slot_total, &required)) {
+            rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, UINT64_MAX, 0ULL);
+            ws->diag = diag;
+            goto fail_cleanup;
+        }
+    } else {
+        uint64_t extra_alloc = 0ULL;
+        need_onchip_extra = (want_onchip > 0ULL);
+        required = device_required;
+        if (need_onchip_extra) {
+            if (!rt_pad64_safe(want_onchip, &extra_alloc)) {
+                rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, want_onchip, 0ULL);
+                ws->diag = diag;
+                goto fail_cleanup;
+            }
+            if (!rt_add_u64_safe(required, extra_alloc, &required)) {
+                rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, UINT64_MAX, 0ULL);
+                ws->diag = diag;
+                goto fail_cleanup;
+            }
+        }
+    }
+
+    if (device_required > dinfo.mem_total_bytes) {
+        rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, device_required, dinfo.mem_total_bytes);
+        ws->diag = diag;
+        goto fail_cleanup;
+    }
+
+    {
+        uint64_t scratch_need64 = eff_cfg.scratch_bytes;
+        if (scratch_need64 == 0ULL) {
+            scratch_need64 = (uint64_t)model->loaded.templates_bytes;
+        }
+        rc = rt_size_from_u64(scratch_need64, &scratch_need);
+        if (rc != LITENPU_OK) {
+            rt_diag_reset(&diag);
+            diag.code = rc;
+            diag.required_bytes = scratch_need64;
+            ws->diag = diag;
+            goto fail_cleanup;
+        }
+        if (eff_cfg.static_scratch_buf != NULL) {
+            if (eff_cfg.static_scratch_bytes < scratch_need) {
+                rt_diag_reset(&diag);
+                diag.code = LITENPU_ERR_ARENA_TOO_SMALL;
+                diag.required_bytes = (uint64_t)scratch_need;
+                diag.available_bytes = (uint64_t)eff_cfg.static_scratch_bytes;
+                ws->diag = diag;
+                goto fail_cleanup;
+            }
+            ws->scratch = (uint8_t *)eff_cfg.static_scratch_buf;
+            ws->scratch_bytes = eff_cfg.static_scratch_bytes;
+            ws->scratch_required_bytes = scratch_need;
+            ws->scratch_heap_allocated = false;
+        } else if (scratch_need > 0u) {
+            if (dev->hooks.host_alloc == NULL || dev->hooks.host_free == NULL) {
+                rt_diag_reset(&diag);
+                diag.code = LITENPU_ERR_NO_MEM;
+                diag.required_bytes = (uint64_t)scratch_need;
+                ws->diag = diag;
+                goto fail_cleanup;
+            }
+            ws->scratch = (uint8_t *)dev->hooks.host_alloc(
+                dev->hooks.user_ctx, scratch_need, 64u);
+            if (ws->scratch == NULL) {
+                rt_diag_reset(&diag);
+                diag.code = LITENPU_ERR_NO_MEM;
+                diag.required_bytes = (uint64_t)scratch_need;
+                ws->diag = diag;
+                goto fail_cleanup;
+            }
+            ws->scratch_bytes = scratch_need;
+            ws->scratch_required_bytes = scratch_need;
+            ws->scratch_heap_allocated = true;
+        }
+    }
+
+    /*
+     * Serialize the complete device-memory transaction: current-capacity
+     * admission check, all workspace BO allocations, and rollback on failure.
+     * Host scratch/slots allocations above happen before acquiring the lock;
+     * host cleanup runs in `fail_cleanup` after the lock is released.
+     */
+    litenpu_dev_admission_lock(dev);
+    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+    rc = litenpu_get_device_info(dev, &dinfo);
+    if (rc != LITENPU_OK) {
+        rt_diag_reset(&diag);
+        diag.code = rc;
+        litenpu_dev_admission_unlock(dev);
+        goto fail_cleanup;
+    }
+    litenpu_drv_memzero(&caps, sizeof(caps));
+    rc = rt_workspace_select_core(dev, model, &dinfo, eff_cfg.preferred_core,
+                                  want_onchip, &chosen_core, &caps, &avail_before,
+                                  &diag);
+    if (rc != LITENPU_OK) {
+        litenpu_dev_admission_unlock(dev);
+        goto fail_cleanup;
+    }
+    ws->preferred_core = eff_cfg.preferred_core;
+    ws->core_id = chosen_core;
+    ws->caps = caps;
+    ws->onchip_required_bytes = want_onchip;
+    ws->onchip_available_bytes = (want_onchip > 0ULL) ? avail_before : caps.onchip_bytes;
+    ws->onchip_reserved_bytes = 0ULL;
+    ws->onchip_remaining_bytes = avail_before;
+
+    if (device_required > dinfo.mem_total_bytes) {
+        rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, device_required, dinfo.mem_total_bytes);
+        litenpu_dev_admission_unlock(dev);
+        goto fail_cleanup;
+    }
+    if (device_required > dinfo.mem_free_bytes) {
+        rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, device_required, dinfo.mem_free_bytes);
+        litenpu_dev_admission_unlock(dev);
+        goto fail_cleanup;
+    }
+    available_snapshot = dinfo.mem_free_bytes;
+
+    for (i = 0u; i < count; ++i) {
+        litenpu_rt_slot_t *slot = &slots[i];
+        if (litenpu_rt_owner_is_model_owned(slot->owner_class) ||
+            slot->bo_size_bytes == 0ULL) {
+            continue;
+        }
+        if (slot->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+            uint64_t avail_cur = litenpu_onchip_avail_bytes(dev, chosen_core);
+            rc = litenpu_onchip_alloc(dev, chosen_core, slot->bo_size_bytes, &slot->bo);
+            if (rc != LITENPU_OK) {
+                if (rc == LITENPU_ERR_NO_MEM) {
+                    rt_diag_onchip_fail(&diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                                        want_onchip, avail_cur);
+                } else {
+                    rt_diag_reset(&diag);
+                    diag.code = rc;
+                    diag.section_id = LP_SECTION_ID_EXEC_PLAN;
+                    diag.expected = slot->bo_size_bytes;
+                    diag.actual = avail_cur;
+                    diag.required_bytes = slot->bo_size_bytes;
+                    diag.available_bytes = avail_cur;
+                    diag.required_onchip_bytes = rt_clamp_u32(slot->bo_size_bytes);
+                    diag.available_onchip_bytes = rt_clamp_u32(avail_cur);
+                }
+                rt_workspace_free_slot_bos(ws, slots);
+                litenpu_dev_admission_unlock(dev);
+                goto fail_cleanup;
+            }
+            if (slot->bo == NULL) {
+                rt_diag_reset(&diag);
+                diag.code = LITENPU_ERR_INVALID_ARG;
+                rt_workspace_free_slot_bos(ws, slots);
+                litenpu_dev_admission_unlock(dev);
+                goto fail_cleanup;
+            }
+            slot->bo_generation = slot->bo->generation;
+            onchip_reserved += slot->bo->alloc_bytes;
+        } else {
+            rc = litenpu_bo_alloc(dev,
+                                  (litenpu_bo_partition_t)slot->space_id,
+                                  slot->bo_size_bytes,
+                                  &slot->bo);
+            if (rc != LITENPU_OK) {
+                litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+                rt_diag_admission_fail(&diag, rc, device_required,
+                                       (litenpu_get_device_info(dev, &dinfo) == LITENPU_OK)
+                                           ? dinfo.mem_free_bytes
+                                           : 0ULL);
+                rt_workspace_free_slot_bos(ws, slots);
+                litenpu_dev_admission_unlock(dev);
+                goto fail_cleanup;
+            }
+            slot->bo_generation = slot->bo->generation;
+        }
+    }
+    if (need_onchip_extra) {
+        uint64_t avail_cur = litenpu_onchip_avail_bytes(dev, chosen_core);
+        rc = litenpu_onchip_alloc(dev, chosen_core, want_onchip, &ws->onchip_extra_bo);
+        if (rc != LITENPU_OK) {
+            if (rc == LITENPU_ERR_NO_MEM) {
+                rt_diag_onchip_fail(&diag, LITENPU_ERR_ARENA_TOO_SMALL,
+                                    want_onchip, avail_cur);
+            } else {
+                rt_diag_reset(&diag);
+                diag.code = rc;
+                diag.section_id = LP_SECTION_ID_EXEC_PLAN;
+                diag.expected = want_onchip;
+                diag.actual = avail_cur;
+                diag.required_bytes = want_onchip;
+                diag.available_bytes = avail_cur;
+                diag.required_onchip_bytes = rt_clamp_u32(want_onchip);
+                diag.available_onchip_bytes = rt_clamp_u32(avail_cur);
+            }
+            rt_workspace_free_slot_bos(ws, slots);
+            litenpu_dev_admission_unlock(dev);
+            goto fail_cleanup;
+        }
+        ws->onchip_extra_generation = ws->onchip_extra_bo->generation;
+        onchip_reserved += ws->onchip_extra_bo->alloc_bytes;
+    }
+    avail_after = litenpu_onchip_avail_bytes(dev, chosen_core);
+    litenpu_dev_admission_unlock(dev);
+    ws->required_bytes = device_required;
+    ws->device_required_bytes = device_required;
+    ws->available_bytes = available_snapshot;
+    ws->onchip_reserved_bytes = onchip_reserved;
+    ws->onchip_remaining_bytes = avail_after;
+    rt_diag_reset(&diag);
+    ws->diag = diag;
+    ws->initialized = true;
+    if (eff_cfg.diag_out != NULL) {
+        *eff_cfg.diag_out = diag;
+    }
+    return LITENPU_OK;
+fail_cleanup:
+    ws->diag = diag;
+    ws->required_bytes = device_required;
+    rt_workspace_cleanup(ws, true);
+    if (eff_cfg.diag_out != NULL) {
+        *eff_cfg.diag_out = diag;
+    }
+    return (diag.code != LITENPU_OK) ? diag.code : LITENPU_ERR_NO_MEM;
+}
+
+int litenpu_rt_workspace_create_ex(
+    litenpu_device_t                 *dev,
+    litenpu_rt_model_t               *model,
+    const litenpu_rt_workspace_cfg_t *cfg,
+    litenpu_rt_workspace_t          **ws_out,
+    lp_load_diag_t                   *diag_out)
+{
+    litenpu_rt_workspace_t *ws;
+    lp_load_diag_t local_diag;
+    int rc;
+
+    if (ws_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *ws_out = NULL;
+    rt_diag_reset(&local_diag);
+    if (diag_out != NULL) {
+        *diag_out = local_diag;
+    }
+    if (dev == NULL || model == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (dev->hooks.host_alloc == NULL || dev->hooks.host_free == NULL) {
+        local_diag.code = LITENPU_ERR_NO_MEM;
+        if (diag_out != NULL) {
+            *diag_out = local_diag;
+        }
+        return LITENPU_ERR_NO_MEM;
+    }
+    ws = (litenpu_rt_workspace_t *)dev->hooks.host_alloc(
+        dev->hooks.user_ctx, sizeof(*ws), 64u);
+    if (ws == NULL) {
+        local_diag.code = LITENPU_ERR_NO_MEM;
+        if (diag_out != NULL) {
+            *diag_out = local_diag;
+        }
+        return LITENPU_ERR_NO_MEM;
+    }
+    litenpu_drv_memzero(ws, sizeof(*ws));
+    rc = litenpu_rt_workspace_init(ws, dev, model, cfg);
+    if (rc != LITENPU_OK) {
+        local_diag = ws->diag;
+        if (diag_out != NULL) {
+            *diag_out = local_diag;
+        }
+        dev->hooks.host_free(dev->hooks.user_ctx, ws);
+        return rc;
+    }
+    if (diag_out != NULL) {
+        *diag_out = ws->diag;
+    }
+    *ws_out = ws;
+    return LITENPU_OK;
+}
+
+int litenpu_rt_workspace_create(
+    litenpu_device_t                 *dev,
+    litenpu_rt_model_t               *model,
+    const litenpu_rt_workspace_cfg_t *cfg,
+    litenpu_rt_workspace_t          **ws_out)
+{
+    return litenpu_rt_workspace_create_ex(dev, model, cfg, ws_out, NULL);
+}
+
+void litenpu_rt_workspace_fini(litenpu_rt_workspace_t *ws)
+{
+    if (ws == NULL) {
+        return;
+    }
+    rt_workspace_cleanup(ws, false);
+}
+
+void litenpu_rt_workspace_destroy(litenpu_rt_workspace_t *ws)
+{
+    litenpu_device_t *dev;
+
+    if (ws == NULL) {
+        return;
+    }
+    dev = ws->dev;
+    rt_workspace_cleanup(ws, false);
+    if (dev != NULL && dev->hooks.host_free != NULL) {
+        dev->hooks.host_free(dev->hooks.user_ctx, ws);
+    }
+}
+
+const lp_load_diag_t *litenpu_rt_workspace_get_diag(const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? &ws->diag : NULL;
+}
+
+uint64_t litenpu_rt_workspace_required_bytes(const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->required_bytes : 0ULL;
+}
+
+const litenpu_rt_slot_t *litenpu_rt_workspace_get_slot(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot)
+{
+    const litenpu_rt_slot_t *slots;
+
+    if (ws == NULL || slot >= ws->slot_count) {
+        return NULL;
+    }
+    slots = rt_ws_slots_const(ws);
+    return (slots != NULL) ? &slots[slot] : NULL;
+}
+
+/* Slot Lookup, Bindings, Binding Table & Template Preparation ----------------------------------- */
+
+litenpu_bo_t *litenpu_rt_slot_bo(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot)
+{
+    const litenpu_rt_slot_t *ms;
+    const litenpu_rt_slot_t *wss;
+
+    if (model == NULL || slot >= model->slot_count) {
+        return NULL;
+    }
+    ms = litenpu_rt_model_get_slot(model, slot);
+    if (ms == NULL) {
+        return NULL;
+    }
+    if (litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+        return ms->bo;
+    }
+    if (ws == NULL || ws->model != model || slot >= ws->slot_count) {
+        return NULL;
+    }
+    if (rt_workspace_is_stale(ws)) {
+        return NULL;
+    }
+    wss = litenpu_rt_workspace_get_slot(ws, slot);
+    return (wss != NULL) ? rt_ws_slot_bo_live(wss) : NULL;
+}
+
+void *litenpu_rt_workspace_slot_host_ptr(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot)
+{
+    litenpu_bo_t *bo;
+
+    if (ws == NULL || ws->model == NULL) {
+        return NULL;
+    }
+    bo = litenpu_rt_slot_bo(ws->model, ws, slot);
+    return (bo != NULL) ? bo->host_ptr : NULL;
+}
+
+litenpu_dev_addr_t litenpu_rt_workspace_slot_dev_addr(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot)
+{
+    litenpu_bo_t *bo;
+
+    if (ws == NULL || ws->model == NULL) {
+        return LITENPU_DEV_ADDR_INVALID;
+    }
+    bo = litenpu_rt_slot_bo(ws->model, ws, slot);
+    return (bo != NULL) ? bo->dev_addr : LITENPU_DEV_ADDR_INVALID;
+}
+
+int litenpu_rt_workspace_get_slot_binding(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot,
+    lp_slot_binding_t            *out)
+{
+    const litenpu_rt_slot_t *ms;
+    litenpu_bo_t *bo;
+
+    if (model == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    if (slot >= model->slot_count) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    ms = litenpu_rt_model_get_slot(model, slot);
+    if (ms == NULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (ws != NULL && ws->model == model && rt_workspace_is_stale(ws)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    bo = litenpu_rt_slot_bo(model, ws, slot);
+    out->valid         = (bo != NULL) ? 1u : 0u;
+    out->space_id      = ms->space_id;
+    out->reserved      = 0u;
+    out->base_addr64   = (bo != NULL) ? bo->dev_addr : 0ULL;
+    /* ONCHIP uses raw space-7 offsets (no BASE_REG/OP_SET_BASE): the BO offset is the base. */
+    out->window_offset = (bo != NULL && bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP)
+                             ? bo->dev_addr
+                             : 0ULL;
+    return LITENPU_OK;
+}
+
+int litenpu_rt_workspace_get_slot_bindings(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    lp_slot_binding_t            *out_bindings,
+    uint32_t                      binding_capacity,
+    uint32_t                     *binding_count_out)
+{
+    uint32_t i;
+    int rc;
+
+    if (model == NULL || out_bindings == NULL || binding_count_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (binding_capacity < model->slot_count) {
+        *binding_count_out = model->slot_count;
+        return LITENPU_ERR_BOUNDS;
+    }
+    for (i = 0u; i < model->slot_count; ++i) {
+        rc = litenpu_rt_workspace_get_slot_binding(model, ws, i, &out_bindings[i]);
+        if (rc != LITENPU_OK) {
+            *binding_count_out = 0u;
+            return rc;
+        }
+    }
+    *binding_count_out = model->slot_count;
+    return LITENPU_OK;
+}
+
+int litenpu_rt_workspace_build_binding_table(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_binding_table_t      *bt_out)
+{
+    uint32_t i;
+    int rc;
+
+    if (model == NULL || bt_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (ws != NULL && ws->model == model && rt_workspace_is_stale(ws)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    litenpu_binding_init(bt_out);
+    for (i = 0u; i < model->slot_count; ++i) {
+        const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(model, i);
+        litenpu_bo_t *bo;
+        uint8_t space;
+        uint8_t mask;
+
+        if (ms == NULL) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        bo = litenpu_rt_slot_bo(model, ws, i);
+        if (bo == NULL) {
+            continue;
+        }
+        space = ms->space_id;
+        if (space >= (uint8_t)LITENPU_NUM_BINDABLE_SPACES) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (space == (uint8_t)LITENPU_SPACE_ONCHIP &&
+            bo->space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if (space != (uint8_t)LITENPU_SPACE_ONCHIP &&
+            bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        mask = (uint8_t)(1u << space);
+        if ((bt_out->valid_mask & mask) != 0u) {
+            if (space == (uint8_t)LITENPU_SPACE_ONCHIP) {
+                if (bt_out->bo_refs[space] != bo) {
+                    return LITENPU_ERR_INVALID_ARG;
+                }
+                continue;
+            }
+            if (bt_out->base_addrs[space] != bo->dev_addr) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            continue;
+        }
+        rc = litenpu_binding_set_bo(bt_out, space, bo);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+    }
+    return LITENPU_OK;
+}
+
+static int rt_reloc32_operand_shift(uint32_t intra, uint32_t *shift_out)
+{
+    if (shift_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    switch (intra) {
+    case LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET:
+        *shift_out = 0u;
+        return LITENPU_OK;
+    case LP_HW_TILE_DESC_RELOC32_WEIGHT_BASE_OFFSET:
+        *shift_out = 3u;
+        return LITENPU_OK;
+    case LP_HW_TILE_DESC_RELOC32_EPI_BASE_OFFSET:
+        *shift_out = 6u;
+        return LITENPU_OK;
+    case LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET:
+        *shift_out = 9u;
+        return LITENPU_OK;
+    case LP_HW_TILE_DESC_RELOC32_IN2_BASE_OFFSET:
+        *shift_out = 12u;
+        return LITENPU_OK;
+    case LP_HW_TILE_DESC_RELOC32_IN2_STRIDE_OFFSET:
+        *shift_out = 15u;
+        return LITENPU_OK;
+    default:
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+}
+
+/*
+ * Binding-resolution mapping for compiler `layout_kind == ONCHIP` slots:
+ * compiler plans currently encode ONCHIP intermediate tensors in the canonical arena slot but
+ * leave `HWTileDesc.addr_space_cfg` operand space fields at the legacy slot space (ARENA/2).
+ * Rewrite only the relocated operand-space fields belonging to ONCHIP-bound slots to
+ * `SPACE_ONCHIP (7)` so raw on-chip offsets execute against the selected core's BRAM. The
+ * subsequent `lp_binding_apply_relocs()` call validates every rewritten field/reloc against the
+ * ONCHIP slot binding (`space_id == 7`, `window_offset == BO on-chip offset`). No other
+ * descriptor field is modified. OP_SET_BASE/width64 relocations on ONCHIP slots are rejected
+ * deterministically (hardware forbids `OP_SET_BASE` for space 7).
+ */
+static int rt_rewrite_onchip_template_spaces(
+    const litenpu_rt_model_t *model,
+    uint8_t                  *template_copy,
+    uint32_t                  template_size,
+    const lp_slot_binding_t  *bindings,
+    uint32_t                  binding_count,
+    lp_load_diag_t           *diag)
+{
+    uint32_t template_count = template_size >> 6; /* / LP_HW_TILE_DESC_BYTES (64) */
+    uint32_t r;
+    int      rc;
+
+    for (r = 0u; r < model->loaded.reloc_count; ++r) {
+        lp_reloc_t rel;
+        uint32_t   slot_idx;
+        uint32_t   desc_index;
+        uint32_t   intra;
+        uint32_t   shift;
+        uint32_t   w15;
+        uint8_t    cur_space;
+        uint8_t    legacy_space;
+        const litenpu_rt_slot_t *ms;
+        uint8_t   *w15_ptr;
+
+        litenpu_drv_memzero(&rel, sizeof(rel));
+        rc = lp_load_read_reloc(&model->loaded, r, &rel);
+        if (rc != LITENPU_OK) {
+            if (diag != NULL) {
+                rt_diag_reset(diag);
+                diag->code = rc;
+                diag->section_id = LP_SECTION_ID_RELOCS;
+            }
+            return rc;
+        }
+        slot_idx = (uint32_t)rel.bo_slot;
+        if (bindings == NULL || slot_idx >= binding_count ||
+            bindings[slot_idx].valid == 0u ||
+            bindings[slot_idx].space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
+            continue;
+        }
+        if (rel.width != (uint8_t)LP_RELOC_WIDTH_32) {
+            if (diag != NULL) {
+                rt_diag_reset(diag);
+                diag->code = LITENPU_ERR_BAD_PACKAGE;
+                diag->section_id = LP_SECTION_ID_RELOCS;
+                diag->expected = (uint64_t)LP_RELOC_WIDTH_32;
+                diag->actual = (uint64_t)rel.width;
+            }
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        if (template_size == 0u || (template_size & 63u) != 0u) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        desc_index = rel.template_byte_offset >> 6;
+        intra = rel.template_byte_offset & 63u;
+        if (desc_index >= template_count) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        rc = rt_reloc32_operand_shift(intra, &shift);
+        if (rc != LITENPU_OK) {
+            if (diag != NULL) {
+                rt_diag_reset(diag);
+                diag->code = LITENPU_ERR_BAD_PACKAGE;
+                diag->section_id = LP_SECTION_ID_RELOCS;
+            }
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        ms = litenpu_rt_model_get_slot(model, slot_idx);
+        if (ms == NULL) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        legacy_space = litenpu_rt_slot_space_id(slot_idx, ms->owner_class);
+        w15_ptr = template_copy + ((size_t)desc_index * 64u) +
+                  LP_HW_TILE_DESC_W15_OFFSET;
+        w15 = rt_rd32_le(w15_ptr);
+        cur_space = (uint8_t)((w15 >> shift) & LP_HW_TILE_DESC_OP_SPACE_ID_MASK);
+        if (cur_space != (uint8_t)LITENPU_SPACE_ONCHIP &&
+            cur_space != legacy_space) {
+            if (diag != NULL) {
+                rt_diag_reset(diag);
+                diag->code = LITENPU_ERR_BAD_PACKAGE;
+                diag->section_id = LP_SECTION_ID_RELOCS;
+                diag->expected = (uint64_t)legacy_space;
+                diag->actual = (uint64_t)cur_space;
+            }
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        if (cur_space != (uint8_t)LITENPU_SPACE_ONCHIP) {
+            w15 = (w15 & ~(LP_HW_TILE_DESC_OP_SPACE_ID_MASK << shift)) |
+                  (((uint32_t)LITENPU_SPACE_ONCHIP & LP_HW_TILE_DESC_OP_SPACE_ID_MASK) << shift);
+            rt_wr32_le(w15_ptr, w15);
+        }
+    }
+    return LITENPU_OK;
+}
+
+int litenpu_rt_workspace_prepare_templates(
+    const litenpu_rt_model_t     *model,
+    litenpu_rt_workspace_t       *ws,
+    uint8_t                      *out_bytes,
+    uint32_t                     *out_len)
+{
+    lp_slot_binding_t local_bindings[LITENPU_RT_MAX_SLOTS];
+    lp_slot_binding_t *bindings = local_bindings;
+    bool bindings_heap = false;
+    lp_load_diag_t diag;
+    uint32_t tsize;
+    uint32_t count = 0u;
+    int rc;
+
+    if (model == NULL || ws == NULL || ws->model != model) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (rt_workspace_is_stale(ws)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (out_bytes != NULL && out_len == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    tsize = model->loaded.templates_bytes;
+    if (out_len != NULL && out_bytes != NULL &&
+        *out_len != 0u && *out_len < tsize) {
+        *out_len = tsize;
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (tsize == 0u) {
+        if (out_len != NULL) {
+            *out_len = 0u;
+        }
+        return LITENPU_OK;
+    }
+    if (model->loaded.templates_raw == NULL) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    if (out_bytes == NULL) {
+        if (ws->scratch == NULL ||
+            ws->scratch_bytes < (size_t)tsize ||
+            rt_size_from_u64((uint64_t)tsize, &ws->scratch_required_bytes) != LITENPU_OK) {
+            return LITENPU_ERR_ARENA_TOO_SMALL;
+        }
+        out_bytes = ws->scratch;
+    }
+
+    if (model->slot_count > LITENPU_RT_MAX_SLOTS) {
+        uint64_t bytes64 = 0ULL;
+        size_t bytes;
+        void *mem;
+        if (model->dev == NULL ||
+            model->dev->hooks.host_alloc == NULL ||
+            model->dev->hooks.host_free == NULL) {
+            return LITENPU_ERR_POOL_EXHAUSTED;
+        }
+        if (!rt_mul_u64_safe((uint64_t)model->slot_count,
+                             (uint64_t)sizeof(lp_slot_binding_t), &bytes64) ||
+            rt_size_from_u64(bytes64, &bytes) != LITENPU_OK) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        mem = model->dev->hooks.host_alloc(model->dev->hooks.user_ctx, bytes, 16u);
+        if (mem == NULL) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        bindings = (lp_slot_binding_t *)mem;
+        bindings_heap = true;
+    }
+    rc = litenpu_rt_workspace_get_slot_bindings(
+        model, ws, bindings, model->slot_count, &count);
+    if (rc != LITENPU_OK) {
+        if (bindings_heap) {
+            model->dev->hooks.host_free(model->dev->hooks.user_ctx, bindings);
+        }
+        return rc;
+    }
+
+    litenpu_drv_memcpy(out_bytes, model->loaded.templates_raw, (size_t)tsize);
+    rt_diag_reset(&diag);
+    rc = rt_rewrite_onchip_template_spaces(
+        model, out_bytes, tsize, bindings, count, &diag);
+    if (rc == LITENPU_OK) {
+        lp_loaded_package_t pkg_view = model->loaded;
+        pkg_view.templates_raw = out_bytes;
+        rc = lp_binding_apply_relocs(
+            out_bytes, tsize, &pkg_view, bindings, count, &diag);
+    }
+    if (bindings_heap) {
+        model->dev->hooks.host_free(model->dev->hooks.user_ctx, bindings);
+    }
+    if (rc != LITENPU_OK) {
+        if (diag.code == LITENPU_OK) {
+            diag.code = rc;
+        }
+        ws->diag = diag;
+        return rc;
+    }
+    if (out_len != NULL) {
+        *out_len = tsize;
+    }
+    return LITENPU_OK;
+}

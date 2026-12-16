@@ -23,7 +23,9 @@ Covers:
     load/bind/patch through the strict C99 loader probe;
   * `vit_b16` step 7 (`const_load_7`) emits `COMPUTE_HW` with 100 templates
     (6400 bytes) and no CPU template fallback;
-  * compiler-emitted `ONCHIP` tensor descriptor loads through the C loader.
+  * compiler-emitted `ONCHIP` tensor descriptor loads through the C loader for
+    pure all-ONCHIP models, while mixed-root proxy models deterministically fall
+    back to all-DDR without mixed ONCHIP/non-ONCHIP buffer slots.
 """
 
 from __future__ import annotations
@@ -690,8 +692,9 @@ class TestRealModelLoaderParity(_LoaderProbeMixin, unittest.TestCase):
 
     def test_03_compiler_emitted_onchip_layout_loads_c_loader(self) -> None:
         # Compile the inline micro model and all required proxies with a non-zero
-        # on-chip arena budget so compiler-emitted ONCHIP descriptors are exercised
-        # through the C loader probe.
+        # on-chip arena budget.  Pure all-ONCHIP models must emit ONCHIP descriptors
+        # that load through the C loader probe; mixed-root proxies deterministically
+        # fall back to all-DDR (slot 4 must never mix ONCHIP and non-ONCHIP layouts).
         compiled = [("micro_inline", _build_qdq_gemm_onnx(), HWFeature.CORE_BASE)]
         for name in _ALL_MODELS:
             compiled.append((
@@ -699,14 +702,65 @@ class TestRealModelLoaderParity(_LoaderProbeMixin, unittest.TestCase):
                 self.proxies[name],
                 HWFeature(int(self.configs[name].feature_mask)),
             ))
+        pure_onchip_models = {"micro_inline", "micro_gemm_odd_m1"}
         for name, proto, features in compiled:
             with self.subTest(model=name):
                 cfg = _mini_config(features, onchip_arena_bytes=1024)
                 res = pb.compile_onnx_to_v6_package(proto, hw_config=cfg)
                 parsed = res.parsed
                 layouts = [int(t.layout_kind) for t in parsed.tensors]
-                self.assertIn(int(ps.LayoutKind.ONCHIP), layouts)
-                self.assertGreater(int(parsed.plan_header.total_onchip_bytes), 0)
+                has_onchip = int(ps.LayoutKind.ONCHIP) in layouts
+                total_onchip_bytes = int(parsed.plan_header.total_onchip_bytes)
+
+                # Compiler/runtime invariant: no slot mixes ONCHIP and non-ONCHIP
+                # tensor layouts and at most one slot may carry ONCHIP tensors.
+                slot_has_onchip: set[int] = set()
+                slot_has_non_onchip: set[int] = set()
+                onchip_tensor_slots: set[int] = set()
+                for tensor in parsed.tensors:
+                    is_onchip = int(tensor.layout_kind) == int(ps.LayoutKind.ONCHIP)
+                    for span in tensor.spans:
+                        slot = int(span.buffer_slot)
+                        if is_onchip:
+                            slot_has_onchip.add(slot)
+                            onchip_tensor_slots.add(slot)
+                        else:
+                            slot_has_non_onchip.add(slot)
+                self.assertEqual(
+                    slot_has_onchip & slot_has_non_onchip,
+                    set(),
+                    "buffer slot mixes ONCHIP and non-ONCHIP tensor layouts",
+                )
+                self.assertLessEqual(
+                    len(slot_has_onchip),
+                    1,
+                    f"multiple ONCHIP buffer slots: {sorted(slot_has_onchip)}",
+                )
+
+                if has_onchip:
+                    self.assertGreater(total_onchip_bytes, 0)
+                    self.assertEqual(len(slot_has_onchip), 1)
+                    self.assertEqual(onchip_tensor_slots, slot_has_onchip)
+                    arena_slots = {
+                        int(b.slot)
+                        for b in parsed.buffers
+                        if int(b.owner_class) == int(ps.BufferOwner.ARENA)
+                    }
+                    self.assertEqual(len(arena_slots), 1)
+                    self.assertEqual(slot_has_onchip, arena_slots)
+                else:
+                    self.assertEqual(total_onchip_bytes, 0)
+                    self.assertEqual(slot_has_onchip, set())
+                    self.assertEqual(onchip_tensor_slots, set())
+
+                if name in pure_onchip_models:
+                    self.assertTrue(has_onchip, f"{name} must retain ONCHIP layout")
+                    self.assertGreater(total_onchip_bytes, 0)
+                elif name in _REQUIRED_MODELS:
+                    # Mixed-root proxies deterministically fall back to all-DDR.
+                    self.assertFalse(has_onchip, f"{name} must fall back to all-DDR")
+                    self.assertEqual(total_onchip_bytes, 0)
+
                 ps.parse_v6_package(
                     res.pkg_bytes,
                     expected_hw_geometry=res.hw_geometry,
@@ -721,7 +775,7 @@ class TestRealModelLoaderParity(_LoaderProbeMixin, unittest.TestCase):
                 )
                 self.assertEqual(fields["load_rc"], "0")
                 views = self._views(fields)
-                self.assertEqual(views[15], int(parsed.plan_header.total_onchip_bytes))
+                self.assertEqual(views[15], total_onchip_bytes)
 
 
 if __name__ == "__main__":

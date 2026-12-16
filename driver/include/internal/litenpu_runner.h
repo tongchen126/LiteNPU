@@ -6,11 +6,12 @@
  *
  * Freestanding C99 L3 v6 package Runner metadata/introspection surface.
  *
- * Phase 4 loads/validates v6-only packages through the RT1 loader
- * (`lp_pkg_load_and_validate` + `lp_pkg_check_admission`) and exposes v6-derived
- * model/IO metadata. Production v6 plan execution/context/BO ownership/scheduling
- * belongs to Phase 5; execution entry points return `LITENPU_ERR_UNSUPPORTED_OP`
- * deterministically until then.
+ * Phase 5 production v6 plan runner built on the RT1 runtime model/workspace
+ * (`litenpu_rt_model_t` / `litenpu_rt_workspace_t`) and the mechanical serial
+ * execution-plan executor (`litenpu_exec_run_sync`). It owns/borrows validated
+ * runtime models, per-runner workspace BOs, prepared relocated template copies
+ * (baked or per-run stream), scheduler binding tables, synchronous execution,
+ * pure-HW single-segment async submission, and static-offset batch BO execution.
  */
 
 #ifndef LITENPU_DRV_RUNNER_H
@@ -31,7 +32,8 @@ extern "C" {
 
 typedef enum {
     LITENPU_FALLBACK_AUTO_CPU  = 0, /* Baremetal default: dynamically fall back to CPU per layer */
-    LITENPU_FALLBACK_DISABLED  = 1, /* Linux EP/Delegate default: reject any non-HW layer at init */
+    LITENPU_FALLBACK_DISABLED  = 1, /* Linux EP/Delegate default: reject CPU operator fallback at init
+                                     * (frozen layout-only steps are allowed) */
     LITENPU_FALLBACK_FORCE_CPU = 2  /* Diagnostic: execute every layer on CPU */
 } litenpu_fallback_policy_t;
 
@@ -64,102 +66,14 @@ typedef struct {
 
 LITENPU_STATIC_ASSERT(sizeof(litenpu_io_info_t) == 64u, io_info_must_be_64_bytes);
 
-/* IO Info Prepack / Storage Geometry Helpers --------------------------------------------------- */
-
-static inline bool litenpu_io_requires_prepack(const litenpu_io_info_t *info)
-{
-    return (info != 0) && (info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE);
-}
-
-static inline uint32_t litenpu_io_logical_channels(const litenpu_io_info_t *info)
-{
-    if (info == 0 || info->ndim == 0u || info->ndim > 4u) {
-        return 0u;
-    }
-    if ((info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
-         info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCL) && info->ndim >= 2u) {
-        return info->shape[1];
-    }
-    return info->shape[(uint32_t)info->ndim - 1u];
-}
-
-static inline int litenpu_io_logical_rows(const litenpu_io_info_t *info, uint32_t *rows_out)
-{
-    uint64_t rows = 1ULL;
-    uint32_t i;
-    if (info == 0 || rows_out == 0 || info->ndim == 0u || info->ndim > 4u) {
-        return -1;
-    }
-    if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && info->ndim >= 4u) {
-        rows = (uint64_t)info->shape[0] * (uint64_t)info->shape[2] * (uint64_t)info->shape[3];
-    } else if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && info->ndim == 3u) {
-        rows = (uint64_t)info->shape[0] * (uint64_t)info->shape[2];
-    } else if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCL && info->ndim >= 3u) {
-        rows = (uint64_t)info->shape[0] * (uint64_t)info->shape[2];
-    } else {
-        uint32_t ch = litenpu_io_logical_channels(info);
-        if (ch == 0u) {
-            return -1;
-        }
-        for (i = 0u; i < (uint32_t)info->ndim; ++i) {
-            rows *= (uint64_t)info->shape[i];
-        }
-        if ((rows % (uint64_t)ch) != 0ULL) {
-            return -1;
-        }
-        rows /= (uint64_t)ch;
-    }
-    if (rows == 0ULL || rows > 0xFFFFFFFFULL) {
-        return -1;
-    }
-    *rows_out = (uint32_t)rows;
-    return 0;
-}
+/* IO Info Prepack / Storage Geometry Helpers (declaration-only; implementation
+ * delegates to approved pure `lp_layout_io_*` primitives). */
+bool     litenpu_io_requires_prepack(const litenpu_io_info_t *info);
+uint32_t litenpu_io_logical_channels(const litenpu_io_info_t *info);
+int      litenpu_io_logical_rows(const litenpu_io_info_t *info, uint32_t *rows_out);
 
 /* Return 0 on success and write internal storage bytes to `out_bytes`. */
-static inline int litenpu_io_storage_bytes(const litenpu_io_info_t *info, uint32_t *out_bytes)
-{
-    uint32_t rows = 0u;
-    uint32_t ch;
-    uint32_t elem;
-    uint64_t storage;
-    uint64_t logical;
-    if (info == 0 || out_bytes == 0) {
-        return -1;
-    }
-    if (!litenpu_io_requires_prepack(info)) {
-        *out_bytes = info->byte_size;
-        return 0;
-    }
-    if (info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC) {
-        return -1;
-    }
-    if (info->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
-        info->dtype != (uint8_t)LITENPU_DTYPE_UINT8) {
-        return -1;
-    }
-    elem = litenpu_io_dtype_bytes(info->dtype);
-    if (elem != 1u) {
-        return -1;
-    }
-    if (litenpu_io_logical_rows(info, &rows) != 0) {
-        return -1;
-    }
-    ch = litenpu_io_logical_channels(info);
-    if (ch == 0u || info->row_stride_bytes < (ch * elem) || rows == 0u) {
-        return -1;
-    }
-    logical = (uint64_t)rows * (uint64_t)ch * (uint64_t)elem;
-    if ((uint64_t)info->byte_size != logical) {
-        return -1;
-    }
-    storage = (uint64_t)rows * (uint64_t)info->row_stride_bytes;
-    if (storage > 0xFFFFFFFFULL) {
-        return -1;
-    }
-    *out_bytes = (uint32_t)storage;
-    return 0;
-}
+int      litenpu_io_storage_bytes(const litenpu_io_info_t *info, uint32_t *out_bytes);
 
 typedef struct {
     const void   *data;
@@ -207,7 +121,7 @@ typedef struct {
     uint64_t        t0_us;
     litenpu_fence_t fence;
     bool            active;
-    bool            sync_direct_out;
+    bool            sync_direct_out; /* !DMA_COHERENT_IO: sync external output-BO publish on completion */
     litenpu_bo_t   *direct_out_bo;
     void           *direct_out_data;
     uint32_t        direct_out_bytes;
@@ -226,6 +140,18 @@ int      litenpu_runner_create(
     litenpu_device_t           *dev,
     const void                 *pkg_blob,
     size_t                      pkg_bytes,
+    const litenpu_runner_cfg_t *cfg,
+    litenpu_runner_t          **runner_out);
+
+/*
+ * Create a runner bound to an immutable model's shared runtime model
+ * (`litenpu_model_get_rt_model(model)`), sharing model-owned weights/epilogue/
+ * constants BOs without duplication. `model` must outlive the runner.
+ */
+struct litenpu_model;
+int      litenpu_runner_create_from_model(
+    litenpu_device_t           *dev,
+    const struct litenpu_model *model,
     const litenpu_runner_cfg_t *cfg,
     litenpu_runner_t          **runner_out);
 
@@ -257,6 +183,25 @@ int      litenpu_runner_run_multi(
     uint32_t                   num_inputs,
     litenpu_runner_out_t      *outputs,
     uint32_t                   num_outputs,
+    litenpu_run_stats_t       *stats_out);
+
+/*
+ * Internal flags variant of `litenpu_runner_run_multi()` used by session sync
+ * and synchronous-fallback paths (`sess_run_locked`). Accepts
+ * `LITENPU_RUNNER_FLAG_DMA_COHERENT_IO` (skip per-frame external output-BO
+ * publish sync while preserving required internal workspace staging/boundary
+ * sync) and `LITENPU_RUNNER_FLAG_GROUP_WAIT` (serial sync wait); rejects
+ * `SPREAD` with `LITENPU_ERR_UNSUPPORTED_OP` and unknown bits with
+ * `LITENPU_ERR_INVALID_ARG` before any mutation. `stats_out` is zeroed on
+ * entry/failure.
+ */
+int      litenpu_runner_run_multi_flags(
+    litenpu_runner_t          *runner,
+    const litenpu_runner_in_t *inputs,
+    uint32_t                   num_inputs,
+    litenpu_runner_out_t      *outputs,
+    uint32_t                   num_outputs,
+    uint32_t                   flags,
     litenpu_run_stats_t       *stats_out);
 
 int      litenpu_runner_run(

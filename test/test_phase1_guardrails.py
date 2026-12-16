@@ -159,7 +159,7 @@ class TestPhase1Guardrails(unittest.TestCase):
             (
                 "LITENPU_DRIVER_KERNEL_SHARED_SRCS",
                 "common",
-                "litenpu_bo.c,litenpu_scheduler.c",
+                "litenpu_bo.c,litenpu_scheduler.c,litenpu_scheduler_wait.c",
             ),
             (
                 "LITENPU_DRIVER_KERNEL_SHARED_HDRS",

@@ -5,7 +5,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Strictly Freestanding C99 bit-exact CPU quantization, dequantization, and
- * operator fallback implementations (`litenpu_cpu_fallback.c`).
+ * operator fallback implementations (`litenpu_cpu_fallback.c`; secondary
+ * layout/shape/reduction operators live in `litenpu_cpu_fallback_ops.c`).
  *
  * Zero OS/POSIX/libc/<math.h>/<string.h> dependencies and zero `malloc`/`free`.
  */
@@ -13,13 +14,14 @@
 #include "litenpu_types.h"
 
 #include "litenpu_cmd_builder.h"
+#include "litenpu_cpu_fallback_ops.h"
 
 /* Internal Freestanding Byte, Bit & Fixed-Point Helpers ---------------------------------------- */
 
 /* CPU fallback transpose sub-op id (matches compiler `TRANSPOSE_SUBOP_SWAP_MID`). */
 #define CF_TRANSPOSE_SUBOP_SWAP_MID 1u
 
-static void cf_memcpy(void *dst, const void *src, size_t n)
+void cf_memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t       *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
@@ -39,7 +41,7 @@ static void cf_memcpy(void *dst, const void *src, size_t n)
     }
 }
 
-static void cf_memset(void *dst, uint8_t val, size_t n)
+void cf_memset(void *dst, uint8_t val, size_t n)
 {
     uint8_t *d = (uint8_t *)dst;
     size_t   i;
@@ -104,7 +106,7 @@ static int32_t cf_round_f32_to_i32(float x)
     return t;
 }
 
-static uint32_t cf_load_le32(const uint8_t *p)
+uint32_t cf_load_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] |
            ((uint32_t)p[1] << 8) |
@@ -117,7 +119,7 @@ static uint16_t cf_load_le16(const uint8_t *p)
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-static void cf_store_le32(uint8_t *p, uint32_t v)
+void cf_store_le32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
@@ -126,7 +128,7 @@ static void cf_store_le32(uint8_t *p, uint32_t v)
 }
 
 /* Freestanding binary long division (avoids `__udivdi3`/`__umoddi3`/`__divdi3` on RV32IM) */
-static inline uint64_t cf_udiv64(uint64_t num, uint64_t den, uint64_t *rem_out)
+uint64_t cf_udiv64(uint64_t num, uint64_t den, uint64_t *rem_out)
 {
     uint64_t q = 0u;
     uint64_t r = 0u;
@@ -170,7 +172,7 @@ static inline int64_t cf_sdiv64(int64_t num, int64_t den)
     return (neg_n != neg_d) ? -(int64_t)uq : (int64_t)uq;
 }
 
-static litenpu_channel_epilogue_t cf_load_epilogue(const void *ptr)
+litenpu_channel_epilogue_t cf_load_epilogue(const void *ptr)
 {
     litenpu_channel_epilogue_t rec;
     const uint8_t             *p = (const uint8_t *)ptr;
@@ -184,12 +186,12 @@ static litenpu_channel_epilogue_t cf_load_epilogue(const void *ptr)
     return rec;
 }
 
-static int32_t cf_decode_elem(uint8_t raw_byte, bool is_u8)
+int32_t cf_decode_elem(uint8_t raw_byte, bool is_u8)
 {
     return is_u8 ? (int32_t)raw_byte : (int32_t)(int8_t)raw_byte;
 }
 
-static int8_t cf_requantize_scalar(
+int8_t cf_requantize_scalar(
     int32_t acc_i32,
     int32_t effective_bias,
     int32_t mult,
@@ -213,7 +215,7 @@ static int8_t cf_requantize_scalar(
     return (int8_t)(int32_t)scaled;
 }
 
-static uint8_t cf_requantize_to_byte(
+uint8_t cf_requantize_to_byte(
     int32_t acc_i32,
     int32_t effective_bias,
     int32_t mult,
@@ -237,7 +239,7 @@ static uint8_t cf_requantize_to_byte(
     return (uint8_t)(int32_t)scaled;
 }
 
-static uint64_t cf_isqrt_u64(uint64_t n)
+uint64_t cf_isqrt_u64(uint64_t n)
 {
     uint64_t x   = n;
     uint64_t res = 0u;
@@ -258,146 +260,21 @@ static uint64_t cf_isqrt_u64(uint64_t n)
     return res;
 }
 
-/* Deterministic Q16 exp(-i / 32.0) LUT for i = 1..377 (i = 0 -> 65536, i >= 378 -> 0) */
-static const uint16_t k_cf_softmax_exp_lut_tail[377] = {
-    63520u, 61565u, 59671u, 57835u, 56056u, 54331u, 52660u, 51039u, 49469u, 47947u, 46472u, 45042u,
-    43656u, 42313u, 41011u, 39750u, 38527u, 37341u, 36192u, 35079u, 34000u, 32954u, 31940u, 30957u,
-    30005u, 29081u, 28187u, 27319u, 26479u, 25664u, 24875u, 24109u, 23368u, 22649u, 21952u, 21276u,
-    20622u, 19987u, 19372u, 18776u, 18199u, 17639u, 17096u, 16570u, 16060u, 15566u, 15087u, 14623u,
-    14173u, 13737u, 13314u, 12905u, 12508u, 12123u, 11750u, 11388u, 11038u, 10698u, 10369u, 10050u,
-     9741u,  9441u,  9151u,  8869u,  8596u,  8332u,  8076u,  7827u,  7586u,  7353u,  7127u,  6907u,
-     6695u,  6489u,  6289u,  6096u,  5908u,  5726u,  5550u,  5380u,  5214u,  5054u,  4898u,  4747u,
-     4601u,  4460u,  4323u,  4190u,  4061u,  3936u,  3815u,  3697u,  3584u,  3473u,  3366u,  3263u,
-     3162u,  3065u,  2971u,  2879u,  2791u,  2705u,  2622u,  2541u,  2463u,  2387u,  2314u,  2243u,
-     2174u,  2107u,  2042u,  1979u,  1918u,  1859u,  1802u,  1746u,  1693u,  1641u,  1590u,  1541u,
-     1494u,  1448u,  1403u,  1360u,  1318u,  1278u,  1238u,  1200u,  1163u,  1128u,  1093u,  1059u,
-     1027u,   995u,   964u,   935u,   906u,   878u,   851u,   825u,   800u,   775u,   751u,   728u,
-      706u,   684u,   663u,   642u,   623u,   604u,   585u,   567u,   550u,   533u,   516u,   500u,
-      485u,   470u,   456u,   442u,   428u,   415u,   402u,   390u,   378u,   366u,   355u,   344u,
-      333u,   323u,   313u,   303u,   294u,   285u,   276u,   268u,   260u,   252u,   244u,   236u,
-      229u,   222u,   215u,   209u,   202u,   196u,   190u,   184u,   178u,   173u,   168u,   162u,
-      157u,   153u,   148u,   143u,   139u,   135u,   131u,   127u,   123u,   119u,   115u,   112u,
-      108u,   105u,   102u,    99u,    95u,    93u,    90u,    87u,    84u,    82u,    79u,    77u,
-       74u,    72u,    70u,    68u,    66u,    64u,    62u,    60u,    58u,    56u,    54u,    53u,
-       51u,    50u,    48u,    47u,    45u,    44u,    42u,    41u,    40u,    39u,    37u,    36u,
-       35u,    34u,    33u,    32u,    31u,    30u,    29u,    28u,    27u,    27u,    26u,    25u,
-       24u,    23u,    23u,    22u,    21u,    21u,    20u,    19u,    19u,    18u,    18u,    17u,
-       17u,    16u,    16u,    15u,    15u,    14u,    14u,    13u,    13u,    13u,    12u,    12u,
-       11u,    11u,    11u,    10u,    10u,    10u,     9u,     9u,     9u,     9u,     8u,     8u,
-        8u,     8u,     7u,     7u,     7u,     7u,     6u,     6u,     6u,     6u,     6u,     6u,
-        5u,     5u,     5u,     5u,     5u,     5u,     4u,     4u,     4u,     4u,     4u,     4u,
-        4u,     4u,     3u,     3u,     3u,     3u,     3u,     3u,     3u,     3u,     3u,     3u,
-        3u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,     2u,
-        2u,     2u,     2u,     2u,     2u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
-        1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
-        1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,     1u,
-        1u,     1u,     1u,     1u,     1u
-};
-
-static uint32_t cf_softmax_exp_q16(int64_t idx)
-{
-    if (idx <= 0) {
-        return 65536u;
-    }
-    if (idx >= 378) {
-        return 0u;
-    }
-    return (uint32_t)k_cf_softmax_exp_lut_tail[(size_t)(idx - 1)];
-}
-
 /* W4A8 & Tile-Packed Weight Helpers ------------------------------------------------------------ */
 
-static void cf_resolve_caps(
-    const litenpu_core_caps_t *caps,
-    uint32_t                  *tm,
-    uint32_t                  *tn,
-    uint32_t                  *tk,
-    uint32_t                  *simd_k,
-    uint32_t                  *lanes_n,
-    uint32_t                  *dma_bytes)
-{
-    *tm        = (caps != NULL && caps->tile_m > 0u)    ? (uint32_t)caps->tile_m    : 16u;
-    *tn        = (caps != NULL && caps->tile_n > 0u)    ? (uint32_t)caps->tile_n    : 16u;
-    *tk        = (caps != NULL && caps->tile_k > 0u)    ? (uint32_t)caps->tile_k    : 16u;
-    *simd_k    = (caps != NULL && caps->simd_k > 0u)    ? (uint32_t)caps->simd_k    : 8u;
-    *lanes_n   = (caps != NULL && caps->lanes_n > 0u)   ? (uint32_t)caps->lanes_n   : 8u;
-    *dma_bytes = (caps != NULL && caps->dma_bytes > 0u) ? (uint32_t)caps->dma_bytes : 16u;
-}
-
-static bool cf_w4_is_double_k(uint32_t tk, uint32_t sk, uint32_t ln, uint32_t dma_bytes)
-{
-    if (sk == 0u || dma_bytes == 0u) {
-        return false;
-    }
-    return (((tk / sk) % 2u) == 0u) &&
-           ((dma_bytes / sk) >= 2u) &&
-           ((ln * sk) >= dma_bytes);
-}
-
-static int32_t cf_decode_nibble_s4(uint8_t nib_u4, bool is_u4)
+int32_t cf_decode_nibble_s4(uint8_t nib_u4, bool is_u4)
 {
     uint8_t x = (uint8_t)((nib_u4 & 0x0Fu) ^ (is_u4 ? 0x08u : 0x00u));
     return (x >= 8u) ? ((int32_t)x - 16) : (int32_t)x;
 }
 
-static void cf_decode_group_param_u16(const uint8_t *p, uint32_t *g_mult_out, int32_t *g_wzp_out)
+void cf_decode_group_param_u16(const uint8_t *p, uint32_t *g_mult_out, int32_t *g_wzp_out)
 {
     uint16_t w16 = cf_load_le16(p);
     uint16_t r6  = (uint16_t)((w16 >> 10) & 0x3Fu);
 
     *g_mult_out = (uint32_t)(w16 & 0x03FFu);
     *g_wzp_out  = (r6 >= 32u) ? ((int32_t)r6 - 64) : (int32_t)r6;
-}
-
-static int32_t cf_read_packed_w4_elem(
-    const uint8_t *ktile_bytes,
-    uint32_t       tn,
-    uint32_t       simd_k,
-    uint32_t       lanes_n,
-    bool           double_k,
-    bool           is_u4,
-    uint32_t       nl,
-    uint32_t       kl)
-{
-    uint32_t n_groups   = tn / lanes_n;
-    uint32_t ng         = nl / lanes_n;
-    uint32_t lane       = nl % lanes_n;
-    uint32_t ks         = kl / simd_k;
-    uint32_t s          = kl % simd_k;
-    uint32_t nibble_idx = double_k
-        ? ((((((ks >> 1) * n_groups + ng) * lanes_n + lane) * 2u + (ks & 1u)) * simd_k) + s)
-        : ((((ks * n_groups + ng) * lanes_n + lane) * simd_k) + s);
-    uint8_t raw_b = ktile_bytes[nibble_idx >> 1];
-    uint8_t nib   = ((nibble_idx & 1u) != 0u) ? (uint8_t)(raw_b >> 4) : (uint8_t)(raw_b & 0x0Fu);
-
-    return cf_decode_nibble_s4(nib, is_u4);
-}
-
-static size_t cf_gemm_ntile_bytes(
-    uint32_t tn,
-    uint32_t tk,
-    uint32_t dma_bytes,
-    uint32_t k_padded,
-    bool     w_is_4b,
-    bool     grp_quant,
-    uint32_t group_size)
-{
-    size_t num_kt;
-    size_t ktile_b;
-    size_t num_grps;
-    size_t hdr_b;
-
-    if (!w_is_4b) {
-        return (size_t)k_padded * (size_t)tn;
-    }
-    num_kt  = (size_t)(k_padded / tk);
-    ktile_b = (size_t)((tn * tk) / 2u);
-    if (!grp_quant) {
-        return num_kt * ktile_b;
-    }
-    num_grps = (size_t)((k_padded + group_size - 1u) / group_size);
-    hdr_b    = (size_t)((((2u * tn) + dma_bytes - 1u) / dma_bytes) * dma_bytes);
-    return (num_grps * hdr_b) + (num_kt * ktile_b);
 }
 
 static int32_t cf_read_packed_w_diff_and_mult(
@@ -418,54 +295,39 @@ static int32_t cf_read_packed_w_diff_and_mult(
     uint32_t       k_idx,
     uint32_t      *g_mult_out)
 {
-    uint32_t kt;
-    uint32_t kl;
-    size_t   ktile_b;
-    uint32_t kt_per_grp;
-    uint32_t g_idx;
-    uint32_t sub_kt;
-    size_t   hdr_b;
-    size_t   grp_stride;
-    const uint8_t *hdr_ptr;
-    const uint8_t *kt_ptr;
-    uint32_t g_mult;
-    int32_t  g_wzp;
-    int32_t  w_s4;
+    lp_layout_weight_loc_t loc;
+    uint8_t                raw_b;
+    int32_t                ws;
+    uint32_t               g_mult = 1u;
+    int32_t                g_wzp = 0;
+    int                    rc;
 
-    if (!w_is_4b) {
-        uint32_t ks  = k_idx / simd_k;
-        uint32_t s   = k_idx % simd_k;
-        uint8_t  raw = w_nt_base[((((size_t)ks * tn) + nl) * simd_k) + s];
-        int32_t  ws8 = (int32_t)(int8_t)(w_is_u8 ? (uint8_t)(raw ^ 0x80u) : raw);
-        *g_mult_out  = 1u;
-        return ws8 - per_ch_wzp;
-    }
-
-    kt      = k_idx / tk;
-    kl      = k_idx % tk;
-    ktile_b = (size_t)((tn * tk) / 2u);
-
-    if (!grp_quant) {
-        kt_ptr      = w_nt_base + ((size_t)kt * ktile_b);
-        w_s4        = cf_read_packed_w4_elem(kt_ptr, tn, simd_k, lanes_n, double_k, w_is_u4, nl, kl);
+    rc = lp_layout_packed_weight_locate(
+        tn, tk, simd_k, lanes_n, dma_bytes, double_k ? 1 : 0,
+        w_is_4b ? 1 : 0, grp_quant ? 1 : 0, group_size, nl, k_idx, &loc);
+    if (rc != LITENPU_OK || loc.valid == 0u) {
         *g_mult_out = 1u;
-        return w_s4 - per_ch_wzp;
+        return 0;
     }
-
-    kt_per_grp = group_size / tk;
-    g_idx      = kt / kt_per_grp;
-    sub_kt     = kt % kt_per_grp;
-    hdr_b      = (size_t)((((2u * tn) + dma_bytes - 1u) / dma_bytes) * dma_bytes);
-    grp_stride = hdr_b + ((size_t)kt_per_grp * ktile_b);
-    hdr_ptr    = w_nt_base + ((size_t)g_idx * grp_stride);
-    g_mult     = 0u;
-    g_wzp      = 0;
-    cf_decode_group_param_u16(hdr_ptr + ((size_t)nl * 2u), &g_mult, &g_wzp);
-
-    kt_ptr      = hdr_ptr + hdr_b + ((size_t)sub_kt * ktile_b);
-    w_s4        = cf_read_packed_w4_elem(kt_ptr, tn, simd_k, lanes_n, double_k, w_is_u4, nl, kl);
+    raw_b = w_nt_base[(size_t)loc.elem_byte_offset];
+    if (!w_is_4b) {
+        ws = (int32_t)(int8_t)(w_is_u8 ? (uint8_t)(raw_b ^ 0x80u) : raw_b);
+        *g_mult_out = 1u;
+        return ws - per_ch_wzp;
+    }
+    {
+        uint8_t nib = (loc.high_nibble != 0u)
+            ? (uint8_t)(raw_b >> 4) : (uint8_t)(raw_b & 0x0Fu);
+        ws = cf_decode_nibble_s4(nib, w_is_u4);
+    }
+    if (!grp_quant) {
+        *g_mult_out = 1u;
+        return ws - per_ch_wzp;
+    }
+    cf_decode_group_param_u16(w_nt_base + (size_t)loc.group_param_offset,
+                              &g_mult, &g_wzp);
     *g_mult_out = g_mult;
-    return w_s4 - g_wzp;
+    return ws - g_wzp;
 }
 
 static int32_t cf_read_raw_w_diff(
@@ -484,12 +346,7 @@ static int32_t cf_read_raw_w_diff(
     return (int32_t)(int8_t)(w_is_u8 ? (uint8_t)(raw ^ 0x80u) : raw) - wzp;
 }
 
-static litenpu_dtype_t cf_effective_pre_dt(const litenpu_cpu_op_desc_t *op)
-{
-    return (op->pre_lut_dtype != (litenpu_dtype_t)0) ? op->pre_lut_dtype : op->out_dtype;
-}
-
-static void cf_setup_out_quant(
+void cf_setup_out_quant(
     const litenpu_cpu_op_desc_t *op,
     bool                        *out_is_u8,
     int8_t                      *zp_s8,
@@ -536,62 +393,13 @@ static void cf_setup_out_quant(
     }
 }
 
-static uint8_t cf_strided_out_tail_byte(const litenpu_cpu_op_desc_t *op)
+uint8_t cf_out_tail_byte(const litenpu_cpu_op_desc_t *op)
 {
     uint8_t z = (uint8_t)op->out_zp;
     return (op->lut256 != NULL) ? op->lut256[z] : z;
 }
 
-static void cf_fill_strided_out_tail(
-    const litenpu_cpu_op_desc_t *op,
-    uint8_t                     *row_ptr,
-    uint32_t                     valid_cols,
-    uint32_t                     d_str)
-{
-    if (op->strided_out_pad_zp && d_str > valid_cols) {
-        cf_memset(row_ptr + valid_cols, cf_strided_out_tail_byte(op), (size_t)(d_str - valid_cols));
-    }
-}
-
-static uint32_t cf_align_up_u32(uint32_t v, uint32_t align)
-{
-    return (align > 1u) ? (((v + align - 1u) / align) * align) : v;
-}
-
-static uint8_t cf_read_tile_blocked_elem(
-    const uint8_t *base,
-    uint32_t       m_idx,
-    uint32_t       k_idx,
-    uint32_t       k_tiles,
-    uint32_t       tm,
-    uint32_t       tk)
-{
-    uint32_t mt = m_idx / tm;
-    uint32_t ml = m_idx % tm;
-    uint32_t kt = k_idx / tk;
-    uint32_t kl = k_idx % tk;
-    size_t   off = (((size_t)mt * k_tiles + kt) * ((size_t)tm * tk)) + ((size_t)ml * tk) + kl;
-    return base[off];
-}
-
-static void cf_write_tile_blocked_elem(
-    uint8_t *base,
-    uint32_t m_idx,
-    uint32_t n_idx,
-    uint32_t n_tiles,
-    uint32_t tm,
-    uint32_t tn,
-    uint8_t  val)
-{
-    uint32_t mt = m_idx / tm;
-    uint32_t ml = m_idx % tm;
-    uint32_t nt = n_idx / tn;
-    uint32_t nl = n_idx % tn;
-    size_t   off = (((size_t)mt * n_tiles + nt) * ((size_t)tm * tn)) + ((size_t)ml * tn) + nl;
-    base[off] = val;
-}
-
-static litenpu_channel_epilogue_t cf_get_epi(const litenpu_cpu_op_desc_t *op, uint32_t idx)
+litenpu_channel_epilogue_t cf_get_epi(const litenpu_cpu_op_desc_t *op, uint32_t idx)
 {
     litenpu_channel_epilogue_t def_epi = { 0, 1, 0u, 0, { 0u, 0u } };
     const uint8_t             *eb;
@@ -603,17 +411,17 @@ static litenpu_channel_epilogue_t cf_get_epi(const litenpu_cpu_op_desc_t *op, ui
     return cf_load_epilogue(eb + ((size_t)(op->per_channel ? idx : 0u) * LITENPU_CHANNEL_EPILOGUE_BYTES));
 }
 
-static bool cf_is_w4_dtype(litenpu_dtype_t dt)
+bool cf_is_w4_dtype(litenpu_dtype_t dt)
 {
     return (dt == LITENPU_DTYPE_INT4 || dt == LITENPU_DTYPE_UINT4);
 }
 
-static bool cf_is_valid_act_dtype(litenpu_dtype_t dt)
+bool cf_is_valid_act_dtype(litenpu_dtype_t dt)
 {
     return (dt == LITENPU_DTYPE_INT8 || dt == LITENPU_DTYPE_UINT8);
 }
 
-static bool cf_is_valid_w_dtype(litenpu_dtype_t dt)
+bool cf_is_valid_w_dtype(litenpu_dtype_t dt)
 {
     return (dt == LITENPU_DTYPE_INT8 || dt == LITENPU_DTYPE_UINT8 ||
             dt == LITENPU_DTYPE_INT4 || dt == LITENPU_DTYPE_UINT4);
@@ -703,7 +511,9 @@ int litenpu_cpu_dequantize_f32(
 
 /* Individual Operator Fallbacks ---------------------------------------------------------------- */
 
-static int cf_exec_gemm(const litenpu_cpu_op_desc_t *op)
+static int cf_exec_gemm(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay)
 {
     uint32_t b;
     uint32_t oh;
@@ -711,27 +521,27 @@ static int cf_exec_gemm(const litenpu_cpu_op_desc_t *op)
     uint32_t m_rows;
     uint32_t k_cols;
     uint32_t n_cols;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t tm;
     uint32_t tn;
     uint32_t tk;
     uint32_t simd_k;
     uint32_t lanes_n;
     uint32_t dma_bytes;
     uint32_t k_padded;
+    uint32_t nt_id;
+    uint32_t nl;
     bool     in_is_u8;
     bool     w_is_u8;
     bool     w_is_4b;
     bool     w_is_u4;
     bool     grp_quant;
     bool     double_k;
-    size_t   nt_bytes;
+    uint64_t nt_bytes;
     bool     out_is_u8;
     int8_t   zp_s8;
     int16_t  cmin_s;
     int16_t  cmax_s;
     uint32_t m;
+    int      rc;
 
     if (op->in1 == NULL || op->weights == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -740,10 +550,16 @@ static int cf_exec_gemm(const litenpu_cpu_op_desc_t *op)
         !cf_is_valid_w_dtype(op->w_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
+    if (op->batch == 0u || op->out_h == 0u || op->out_w == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
-    b      = (op->batch > 0u) ? op->batch : 1u;
-    oh     = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow     = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
+    b      = op->batch;
+    oh     = op->out_h;
+    ow     = op->out_w;
+    if ((uint64_t)b * (uint64_t)oh * (uint64_t)ow > 0xFFFFFFFFULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
     m_rows = b * oh * ow;
     k_cols = op->in_c;
     n_cols = op->out_c;
@@ -751,18 +567,18 @@ static int cf_exec_gemm(const litenpu_cpu_op_desc_t *op)
         return LITENPU_ERR_BOUNDS;
     }
 
-    s_str = (op->in1_row_stride == 0u) ? k_cols : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? n_cols : op->out_row_stride;
-    if (!op->tile_blocked_in && s_str < k_cols) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    if (!op->tile_blocked_out && d_str < n_cols) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    cf_resolve_caps(op->caps, &tm, &tn, &tk, &simd_k, &lanes_n, &dma_bytes);
-    if ((tk % simd_k) != 0u || (tn % lanes_n) != 0u) {
-        return LITENPU_ERR_INVALID_ARG;
+    tn        = lay->tile_n;
+    tk        = lay->tile_k;
+    simd_k    = lay->simd_k;
+    lanes_n   = lay->lanes_n;
+    dma_bytes = lay->dma_bytes;
+    if (op->weights_packed) {
+        int tile_ok = 0;
+        (void)lp_layout_packed_weight_tile_ok(tn, tk, simd_k, lanes_n,
+                                              dma_bytes, &tile_ok);
+        if (tile_ok == 0) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
     }
 
     in_is_u8  = (op->in1_dtype == LITENPU_DTYPE_UINT8);
@@ -771,55 +587,77 @@ static int cf_exec_gemm(const litenpu_cpu_op_desc_t *op)
     w_is_u4   = (op->w_dtype == LITENPU_DTYPE_UINT4);
     grp_quant = (op->group_size > 0u);
     if (grp_quant) {
-        if (!op->weights_packed || !w_is_4b ||
-            (op->group_size != 16u && op->group_size != 32u &&
-             op->group_size != 64u && op->group_size != 128u) ||
-            (op->group_size < tk) || ((op->group_size % tk) != 0u)) {
+        int group_ok = 0;
+        (void)lp_layout_packed_weight_group_ok(tk, op->group_size,
+                                                &group_ok);
+        if (!op->weights_packed || !w_is_4b || group_ok == 0) {
             return LITENPU_ERR_INVALID_ARG;
         }
     }
 
-    k_padded = (op->k_padded_override > 0u) ? op->k_padded_override : (((k_cols + tk - 1u) / tk) * tk);
-    double_k = cf_w4_is_double_k(tk, simd_k, lanes_n, dma_bytes);
-    nt_bytes = op->weights_packed
-        ? cf_gemm_ntile_bytes(tn, tk, dma_bytes, k_padded, w_is_4b, grp_quant, op->group_size)
-        : 0u;
+    k_padded = lay->k_padded;
+    if (op->weights_packed && k_padded == 0u) {
+        return LITENPU_ERR_BAD_PLAN;
+    }
+    {
+        int dk = 0;
+        (void)lp_layout_w4_is_double_k(tk, simd_k, lanes_n, dma_bytes, &dk);
+        double_k = (dk != 0);
+    }
+    nt_bytes = 0ULL;
+    if (op->weights_packed) {
+        rc = lp_layout_packed_weight_tile_bytes(
+            tn, tk, dma_bytes, k_padded, w_is_4b ? 1 : 0,
+            grp_quant ? 1 : 0, op->group_size, &nt_bytes);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+    }
     cf_setup_out_quant(op, &out_is_u8, &zp_s8, &cmin_s, &cmax_s);
 
     {
-        uint32_t k_tiles_in = k_padded / tk;
-        uint32_t n_padded   = cf_align_up_u32(n_cols, tn);
-        uint32_t n_tiles_o  = n_padded / tn;
-        uint8_t  tail_b     = cf_strided_out_tail_byte(op);
+        uint8_t tail_b = cf_out_tail_byte(op);
 
         for (m = 0u; m < m_rows; ++m) {
-            const uint8_t *srow = op->tile_blocked_in
-                ? (const uint8_t *)op->in1
-                : ((const uint8_t *)op->in1 + ((size_t)m * s_str));
-            uint8_t       *drow = op->tile_blocked_out
-                ? (uint8_t *)op->out
-                : ((uint8_t *)op->out + ((size_t)m * d_str));
-            uint32_t       oc;
+            uint32_t oc;
 
             for (oc = 0u; oc < n_cols; ++oc) {
                 litenpu_channel_epilogue_t epi = cf_get_epi(op, oc);
                 int32_t wzp_ch = (op->asym_w_zp && !grp_quant) ? (int32_t)epi.w_zp : 0;
                 int32_t acc    = 0;
+                uint64_t weight_off = 0ULL;
+                int      has_weight_off = 0;
 
                 if (op->weights_packed) {
-                    uint32_t       nt   = oc / tn;
-                    uint32_t       nl   = oc % tn;
-                    const uint8_t *w_nt = (const uint8_t *)op->weights + ((size_t)nt * nt_bytes);
+                    const uint8_t *w_nt;
+                    uint64_t off_mul;
+                    rc = lp_layout_tile_split(oc, tn, &nt_id, &nl);
+                    if (rc != LITENPU_OK) {
+                        return rc;
+                    }
+                    rc = lp_layout_weight_block_offset(nt_id, nt_bytes,
+                                                       &off_mul);
+                    if (rc != LITENPU_OK) {
+                        return rc;
+                    }
+                    w_nt = (const uint8_t *)op->weights + (size_t)off_mul;
+                    weight_off = off_mul;
+                    has_weight_off = 1;
 
                     if (!grp_quant) {
                         uint32_t k;
                         for (k = 0u; k < k_cols; ++k) {
-                            uint8_t  rx = op->tile_blocked_in
-                                ? cf_read_tile_blocked_elem(srow, m, k, k_tiles_in, tm, tk)
-                                : srow[k];
-                            int32_t  xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(rx ^ 0x80u) : rx);
+                            uint8_t rx = 0u;
+                            int32_t xs;
                             uint32_t gm = 1u;
-                            int32_t  wd = cf_read_packed_w_diff_and_mult(
+                            int32_t  wd;
+                            rc = lp_layout_matrix_read_byte(&lay->in1,
+                                (const uint8_t *)op->in1, m, k, &rx);
+                            if (rc != LITENPU_OK) {
+                                return rc;
+                            }
+                            xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(rx ^ 0x80u) : rx);
+                            wd = cf_read_packed_w_diff_and_mult(
                                 w_nt, tn, tk, simd_k, lanes_n, dma_bytes, double_k,
                                 w_is_4b, w_is_u4, w_is_u8, false, 0u, wzp_ch, nl, k, &gm);
                             acc = (int32_t)((uint32_t)acc + (uint32_t)(xs * wd));
@@ -832,11 +670,16 @@ static int cf_exec_gemm(const litenpu_cpu_op_desc_t *op)
                             uint32_t gm    = 0u;
                             uint32_t k;
                             for (k = g0; k < g_end; ++k) {
-                                uint8_t rx = op->tile_blocked_in
-                                    ? cf_read_tile_blocked_elem(srow, m, k, k_tiles_in, tm, tk)
-                                    : srow[k];
-                                int32_t xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(rx ^ 0x80u) : rx);
-                                int32_t wd = cf_read_packed_w_diff_and_mult(
+                                uint8_t rx = 0u;
+                                int32_t xs;
+                                int32_t wd;
+                                rc = lp_layout_matrix_read_byte(&lay->in1,
+                                    (const uint8_t *)op->in1, m, k, &rx);
+                                if (rc != LITENPU_OK) {
+                                    return rc;
+                                }
+                                xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(rx ^ 0x80u) : rx);
+                                wd = cf_read_packed_w_diff_and_mult(
                                     w_nt, tn, tk, simd_k, lanes_n, dma_bytes, double_k,
                                     w_is_4b, w_is_u4, w_is_u8, true, op->group_size, 0, nl, k, &gm);
                                 dot_g += xs * wd;
@@ -844,15 +687,29 @@ static int cf_exec_gemm(const litenpu_cpu_op_desc_t *op)
                             acc = (int32_t)((uint32_t)acc + (uint32_t)(dot_g * (int32_t)gm));
                         }
                     }
+                    (void)weight_off;
+                    (void)has_weight_off;
                 } else {
-                    const uint8_t *w_row = (const uint8_t *)op->weights + ((size_t)oc * k_cols);
+                    const uint8_t *w_row;
+                    uint64_t       w_row_off = 0ULL;
                     uint32_t       k;
+                    rc = lp_layout_weight_block_offset(oc, (uint64_t)k_cols,
+                                                       &w_row_off);
+                    if (rc != LITENPU_OK) {
+                        return rc;
+                    }
+                    w_row = (const uint8_t *)op->weights + (size_t)w_row_off;
                     for (k = 0u; k < k_cols; ++k) {
-                        uint8_t rx = op->tile_blocked_in
-                            ? cf_read_tile_blocked_elem(srow, m, k, k_tiles_in, tm, tk)
-                            : srow[k];
-                        int32_t xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(rx ^ 0x80u) : rx);
-                        int32_t wd = cf_read_raw_w_diff(w_row, k, w_is_4b, w_is_u4, w_is_u8, wzp_ch);
+                        uint8_t rx = 0u;
+                        int32_t xs;
+                        int32_t wd;
+                        rc = lp_layout_matrix_read_byte(&lay->in1,
+                            (const uint8_t *)op->in1, m, k, &rx);
+                        if (rc != LITENPU_OK) {
+                            return rc;
+                        }
+                        xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(rx ^ 0x80u) : rx);
+                        wd = cf_read_raw_w_diff(w_row, k, w_is_4b, w_is_u4, w_is_u8, wzp_ch);
                         acc = (int32_t)((uint32_t)acc + (uint32_t)(xs * wd));
                     }
                 }
@@ -861,26 +718,26 @@ static int cf_exec_gemm(const litenpu_cpu_op_desc_t *op)
                     int8_t  q_s8  = cf_requantize_scalar(acc, epi.effective_bias, epi.mult, epi.rshift, zp_s8, cmin_s, cmax_s);
                     uint8_t pre_b = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
                     uint8_t out_b = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
-                    if (op->tile_blocked_out) {
-                        cf_write_tile_blocked_elem(drow, m, oc, n_tiles_o, tm, tn, out_b);
-                    } else {
-                        drow[oc] = out_b;
+                    rc = lp_layout_matrix_write_group_byte(
+                        &lay->out, (uint8_t *)op->out, m, 0u, oc, out_b);
+                    if (rc != LITENPU_OK) {
+                        return rc;
                     }
                 }
             }
-            if (op->tile_blocked_out) {
-                for (oc = n_cols; oc < n_padded; ++oc) {
-                    cf_write_tile_blocked_elem(drow, m, oc, n_tiles_o, tm, tn, tail_b);
-                }
-            } else {
-                cf_fill_strided_out_tail(op, drow, n_cols, d_str);
+            rc = lp_layout_matrix_finish_row(
+                &lay->out, (uint8_t *)op->out, m, tail_b);
+            if (rc != LITENPU_OK) {
+                return rc;
             }
         }
     }
     return LITENPU_OK;
 }
 
-static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
+static int cf_exec_conv2d(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay)
 {
     uint32_t batch;
     uint32_t kh;
@@ -897,15 +754,11 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
     uint32_t out_h;
     uint32_t out_w;
     uint32_t out_c;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t tm;
     uint32_t tn;
     uint32_t tk;
     uint32_t simd_k;
     uint32_t lanes_n;
     uint32_t dma_bytes;
-    uint32_t k_total;
     uint32_t k_padded;
     bool     in_is_u8;
     bool     w_is_u8;
@@ -913,13 +766,14 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
     bool     w_is_u4;
     bool     grp_quant;
     bool     double_k;
-    size_t   nt_bytes;
+    uint64_t nt_bytes;
     uint8_t  in_zp_b;
     bool     out_is_u8;
     int8_t   zp_s8;
     int16_t  cmin_s;
     int16_t  cmax_s;
     uint32_t b;
+    int      rc;
 
     if (op->in1 == NULL || op->weights == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -928,14 +782,17 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
         !cf_is_valid_w_dtype(op->w_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
+    if (op->batch == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    kh    = (op->kh > 0u) ? (uint32_t)op->kh : 1u;
-    kw    = (op->kw > 0u) ? (uint32_t)op->kw : 1u;
-    sh    = (op->stride_h > 0u) ? (uint32_t)op->stride_h : 1u;
-    sw    = (op->stride_w > 0u) ? (uint32_t)op->stride_w : 1u;
-    dh    = (op->dilation_h > 0u) ? (uint32_t)op->dilation_h : 1u;
-    dw    = (op->dilation_w > 0u) ? (uint32_t)op->dilation_w : 1u;
+    batch = op->batch;
+    kh    = (uint32_t)op->kh;
+    kw    = (uint32_t)op->kw;
+    sh    = (uint32_t)op->stride_h;
+    sw    = (uint32_t)op->stride_w;
+    dh    = (uint32_t)op->dilation_h;
+    dw    = (uint32_t)op->dilation_w;
     pad_t = (int32_t)op->pad_top;
     pad_l = (int32_t)op->pad_left;
     in_h  = op->in_h;
@@ -944,22 +801,25 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
     out_h = op->out_h;
     out_w = op->out_w;
     out_c = op->out_c;
-    if (in_h == 0u || in_w == 0u || in_c == 0u || out_h == 0u || out_w == 0u || out_c == 0u) {
+    if (kh == 0u || kw == 0u || sh == 0u || sw == 0u ||
+        dh == 0u || dw == 0u ||
+        in_h == 0u || in_w == 0u || in_c == 0u ||
+        out_h == 0u || out_w == 0u || out_c == 0u) {
         return LITENPU_ERR_BOUNDS;
     }
 
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (!op->tile_blocked_in && s_str < in_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    if (!op->tile_blocked_out && d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    cf_resolve_caps(op->caps, &tm, &tn, &tk, &simd_k, &lanes_n, &dma_bytes);
-    if ((tk % simd_k) != 0u || (tn % lanes_n) != 0u) {
-        return LITENPU_ERR_INVALID_ARG;
+    tn        = lay->tile_n;
+    tk        = lay->tile_k;
+    simd_k    = lay->simd_k;
+    lanes_n   = lay->lanes_n;
+    dma_bytes = lay->dma_bytes;
+    if (op->weights_packed) {
+        int tile_ok = 0;
+        (void)lp_layout_packed_weight_tile_ok(tn, tk, simd_k, lanes_n,
+                                              dma_bytes, &tile_ok);
+        if (tile_ok == 0) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
     }
 
     {
@@ -968,21 +828,25 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
         uint32_t c_out_g;
         uint32_t n_pad_g;
         uint32_t n_tiles_g;
-        uint32_t n_tiles_tot;
         uint32_t c_k_step;
         uint32_t k_total_raw;
-        uint32_t k_tiles_in;
         uint8_t  tail_b;
 
-        if ((in_c % groups) != 0u || (out_c % groups) != 0u) {
+        if (lp_layout_group_channels(in_c, out_c, groups,
+                                     &c_in_g, &c_out_g) != LITENPU_OK) {
             return LITENPU_ERR_BOUNDS;
         }
-        c_in_g      = in_c / groups;
-        c_out_g     = out_c / groups;
-        n_pad_g     = cf_align_up_u32(c_out_g, tn);
-        n_tiles_g   = n_pad_g / tn;
-        n_tiles_tot = groups * n_tiles_g;
-        c_k_step    = (op->weights_packed && op->spatial_im2col_packed) ? cf_align_up_u32(c_in_g, tk) : c_in_g;
+        n_pad_g     = lay->group_padded_cols;
+        n_tiles_g   = lay->group_tiles;
+        if (n_pad_g < c_out_g || n_tiles_g == 0u) {
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if (lp_layout_conv_group_k_step(c_in_g, tk,
+                                        op->weights_packed ? 1 : 0,
+                                        op->spatial_im2col_packed ? 1 : 0,
+                                        &c_k_step) != LITENPU_OK) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
 
         in_is_u8  = (op->in1_dtype == LITENPU_DTYPE_UINT8);
         w_is_u8   = (op->w_dtype == LITENPU_DTYPE_UINT8);
@@ -990,57 +854,111 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
         w_is_u4   = (op->w_dtype == LITENPU_DTYPE_UINT4);
         grp_quant = (op->group_size > 0u);
         if (grp_quant) {
-            if (!op->weights_packed || !w_is_4b ||
-                (op->group_size != 16u && op->group_size != 32u &&
-                 op->group_size != 64u && op->group_size != 128u) ||
-                (op->group_size < tk) || ((op->group_size % tk) != 0u)) {
+            int group_ok = 0;
+            (void)lp_layout_packed_weight_group_ok(tk, op->group_size,
+                                                    &group_ok);
+            if (!op->weights_packed || !w_is_4b || group_ok == 0) {
                 return LITENPU_ERR_INVALID_ARG;
             }
         }
 
-        k_total     = kh * kw * c_k_step;
-        k_total_raw = kh * kw * c_in_g;
-        k_padded    = (op->k_padded_override > 0u) ? op->k_padded_override : (((k_total + tk - 1u) / tk) * tk);
-        k_tiles_in  = cf_align_up_u32(in_c, tk) / tk;
-        double_k    = cf_w4_is_double_k(tk, simd_k, lanes_n, dma_bytes);
-        nt_bytes    = op->weights_packed
-            ? cf_gemm_ntile_bytes(tn, tk, dma_bytes, k_padded, w_is_4b, grp_quant, op->group_size)
-            : 0u;
+        if (lp_layout_conv_weight_k_total(kh, kw, c_in_g,
+                                          &k_total_raw) != LITENPU_OK) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        k_padded    = lay->k_padded;
+        if (op->weights_packed && k_padded == 0u) {
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        {
+            int dk = 0;
+            (void)lp_layout_w4_is_double_k(tk, simd_k, lanes_n, dma_bytes,
+                                           &dk);
+            double_k = (dk != 0);
+        }
+        nt_bytes    = 0ULL;
+        if (op->weights_packed) {
+            rc = lp_layout_packed_weight_tile_bytes(
+                tn, tk, dma_bytes, k_padded, w_is_4b ? 1 : 0,
+                grp_quant ? 1 : 0, op->group_size, &nt_bytes);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
         in_zp_b     = (uint8_t)op->in1_zp;
         cf_setup_out_quant(op, &out_is_u8, &zp_s8, &cmin_s, &cmax_s);
-        tail_b      = cf_strided_out_tail_byte(op);
+        tail_b      = cf_out_tail_byte(op);
 
         for (b = 0u; b < batch; ++b) {
-            const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-            uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-            uint32_t       oh_i;
-
+            uint32_t oh_i;
             for (oh_i = 0u; oh_i < out_h; ++oh_i) {
                 uint32_t ow_i;
                 for (ow_i = 0u; ow_i < out_w; ++ow_i) {
                     uint32_t m_pix = (oh_i * out_w) + ow_i;
-                    uint8_t *dpix  = dst_b + ((size_t)m_pix * d_str);
+                    uint32_t out_row = b * (out_h * out_w) + m_pix;
                     uint32_t g;
 
                     for (g = 0u; g < groups; ++g) {
-                        const uint8_t *w_g_base = op->weights_packed
-                            ? ((const uint8_t *)op->weights + ((size_t)g * n_tiles_g * nt_bytes))
-                            : ((const uint8_t *)op->weights + ((size_t)g * c_out_g * k_total_raw));
-                        uint32_t c_in_off = op->spatial_im2col_packed ? (g * c_k_step) : (g * c_in_g);
-                        uint32_t oc_g;
+                        const uint8_t *w_g_base;
+                        uint64_t       w_g_off = 0ULL;
+                        uint64_t       c_in_off64 = 0ULL;
+                        uint32_t       c_in_off;
+                        uint32_t       oc_g;
+                        rc = lp_layout_conv_group_weight_base(
+                            g, c_out_g, k_total_raw, n_tiles_g, nt_bytes,
+                            op->weights_packed ? 1 : 0, &w_g_off);
+                        if (rc != LITENPU_OK) {
+                            return rc;
+                        }
+                        w_g_base = (const uint8_t *)op->weights + (size_t)w_g_off;
+                        rc = lp_layout_weight_block_offset(
+                            g, op->spatial_im2col_packed
+                                ? (uint64_t)c_k_step : (uint64_t)c_in_g,
+                            &c_in_off64);
+                        if (rc != LITENPU_OK || c_in_off64 > 0xFFFFFFFFULL) {
+                            return LITENPU_ERR_BOUNDS;
+                        }
+                        c_in_off = (uint32_t)c_in_off64;
 
                         for (oc_g = 0u; oc_g < c_out_g; ++oc_g) {
-                            uint32_t                   epi_idx = op->epi_group_padded
-                                ? (g * n_pad_g + oc_g)
-                                : (g * c_out_g + oc_g);
-                            litenpu_channel_epilogue_t epi    = cf_get_epi(op, epi_idx);
-                            int32_t                    wzp_ch = (op->asym_w_zp && !grp_quant) ? (int32_t)epi.w_zp : 0;
-                            const uint8_t             *w_nt   = op->weights_packed
-                                ? (w_g_base + ((size_t)(oc_g / tn) * nt_bytes))
-                                : (w_g_base + ((size_t)oc_g * k_total_raw));
-                            uint32_t                   nl     = oc_g % tn;
+                            uint32_t                   epi_idx = 0u;
+                            litenpu_channel_epilogue_t epi;
+                            int32_t                    wzp_ch;
+                            const uint8_t             *w_nt;
+                            uint32_t                   oc_nt = 0u;
+                            uint32_t                   nl     = 0u;
                             int32_t                    acc    = 0;
                             uint32_t                   kh_i;
+
+                            rc = lp_layout_group_channel_index(
+                                g, op->epi_group_padded ? n_pad_g : c_out_g,
+                                oc_g, &epi_idx);
+                            if (rc != LITENPU_OK) {
+                                return rc;
+                            }
+                            epi = cf_get_epi(op, epi_idx);
+                            wzp_ch = (op->asym_w_zp && !grp_quant) ? (int32_t)epi.w_zp : 0;
+                            if (op->weights_packed) {
+                                uint64_t w_nt_off = 0ULL;
+                                rc = lp_layout_tile_split(oc_g, tn, &oc_nt, &nl);
+                                if (rc != LITENPU_OK) {
+                                    return rc;
+                                }
+                                rc = lp_layout_weight_block_offset(oc_nt, nt_bytes,
+                                                                   &w_nt_off);
+                                if (rc != LITENPU_OK) {
+                                    return rc;
+                                }
+                                w_nt = w_g_base + (size_t)w_nt_off;
+                            } else {
+                                uint64_t w_nt_off = 0ULL;
+                                rc = lp_layout_weight_block_offset(
+                                    oc_g, (uint64_t)k_total_raw, &w_nt_off);
+                                if (rc != LITENPU_OK) {
+                                    return rc;
+                                }
+                                w_nt = w_g_base + (size_t)w_nt_off;
+                            }
 
                             for (kh_i = 0u; kh_i < kh; ++kh_i) {
                                 int32_t  ih = (int32_t)(oh_i * sh + kh_i * dh) - pad_t;
@@ -1048,12 +966,15 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
                                 for (kw_i = 0u; kw_i < kw; ++kw_i) {
                                     int32_t        iw    = (int32_t)(ow_i * sw + kw_i * dw) - pad_l;
                                     bool           inb   = (ih >= 0 && ih < (int32_t)in_h && iw >= 0 && iw < (int32_t)in_w);
-                                    uint32_t       k_tap = (kh_i * kw + kw_i) * (op->weights_packed ? c_k_step : c_in_g);
-                                    uint32_t       m_in  = inb ? (((uint32_t)ih * in_w) + (uint32_t)iw) : 0u;
-                                    const uint8_t *spix  = (inb && !op->tile_blocked_in)
-                                        ? (src_b + ((size_t)m_in * s_str) + c_in_off)
-                                        : NULL;
+                                    uint32_t       k_tap = 0u;
+                                    uint32_t       in_row = b * (in_h * in_w) +
+                                        (inb ? (((uint32_t)ih * in_w) + (uint32_t)iw) : 0u);
                                     uint32_t       ic;
+                                    rc = lp_layout_conv_tap_k_index(
+                                        kh_i, kw, kw_i, c_k_step, &k_tap);
+                                    if (rc != LITENPU_OK) {
+                                        return rc;
+                                    }
 
                                     for (ic = 0u; ic < c_in_g; ++ic) {
                                         uint8_t rx;
@@ -1061,12 +982,13 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
                                         int32_t contrib;
                                         if (!inb) {
                                             rx = in_zp_b;
-                                        } else if (op->tile_blocked_in) {
-                                            rx = cf_read_tile_blocked_elem(
-                                                (const uint8_t *)op->in1, m_in, (g * c_in_g) + ic,
-                                                k_tiles_in, tm, tk);
                                         } else {
-                                            rx = spix[ic];
+                                            rc = lp_layout_matrix_read_byte(
+                                                &lay->in1, (const uint8_t *)op->in1,
+                                                in_row, c_in_off + ic, &rx);
+                                            if (rc != LITENPU_OK) {
+                                                return rc;
+                                            }
                                         }
                                         xs = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(rx ^ 0x80u) : rx);
                                         if (op->weights_packed) {
@@ -1090,24 +1012,19 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
                                 int8_t  q_s8  = cf_requantize_scalar(acc, epi.effective_bias, epi.mult, epi.rshift, zp_s8, cmin_s, cmax_s);
                                 uint8_t pre_b = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
                                 uint8_t out_b = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
-                                if (op->tile_blocked_out) {
-                                    cf_write_tile_blocked_elem(
-                                        (uint8_t *)op->out, m_pix, (g * n_pad_g) + oc_g, n_tiles_tot, tm, tn, out_b);
-                                } else {
-                                    dpix[g * c_out_g + oc_g] = out_b;
+                                rc = lp_layout_matrix_write_group_byte(
+                                    &lay->out, (uint8_t *)op->out, out_row,
+                                    g, oc_g, out_b);
+                                if (rc != LITENPU_OK) {
+                                    return rc;
                                 }
                             }
                         }
-                        if (op->tile_blocked_out) {
-                            uint32_t pad_oc;
-                            for (pad_oc = c_out_g; pad_oc < n_pad_g; ++pad_oc) {
-                                cf_write_tile_blocked_elem(
-                                    (uint8_t *)op->out, m_pix, (g * n_pad_g) + pad_oc, n_tiles_tot, tm, tn, tail_b);
-                            }
-                        }
                     }
-                    if (!op->tile_blocked_out) {
-                        cf_fill_strided_out_tail(op, dpix, out_c, d_str);
+                    rc = lp_layout_matrix_finish_row(
+                        &lay->out, (uint8_t *)op->out, out_row, tail_b);
+                    if (rc != LITENPU_OK) {
+                        return rc;
                     }
                 }
             }
@@ -1116,7 +1033,9 @@ static int cf_exec_conv2d(const litenpu_cpu_op_desc_t *op)
     return LITENPU_OK;
 }
 
-static int cf_exec_dwconv2d(const litenpu_cpu_op_desc_t *op)
+static int cf_exec_dwconv2d(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay)
 {
     uint32_t batch;
     uint32_t kh;
@@ -1132,14 +1051,7 @@ static int cf_exec_dwconv2d(const litenpu_cpu_op_desc_t *op)
     uint32_t in_w;
     uint32_t out_h;
     uint32_t out_w;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t tm;
     uint32_t tn;
-    uint32_t tk;
-    uint32_t simd_k;
-    uint32_t lanes_n;
-    uint32_t dma_bytes;
     uint32_t taps;
     bool     in_is_u8;
     bool     w_is_u8;
@@ -1149,6 +1061,7 @@ static int cf_exec_dwconv2d(const litenpu_cpu_op_desc_t *op)
     int16_t  cmin_s;
     int16_t  cmax_s;
     uint32_t b;
+    int      rc;
 
     if (op->in1 == NULL || op->weights == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -1157,14 +1070,17 @@ static int cf_exec_dwconv2d(const litenpu_cpu_op_desc_t *op)
         !cf_is_valid_act_dtype(op->w_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
+    if (op->batch == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    kh    = (op->kh > 0u) ? (uint32_t)op->kh : 1u;
-    kw    = (op->kw > 0u) ? (uint32_t)op->kw : 1u;
-    sh    = (op->stride_h > 0u) ? (uint32_t)op->stride_h : 1u;
-    sw    = (op->stride_w > 0u) ? (uint32_t)op->stride_w : 1u;
-    dh    = (op->dilation_h > 0u) ? (uint32_t)op->dilation_h : 1u;
-    dw    = (op->dilation_w > 0u) ? (uint32_t)op->dilation_w : 1u;
+    batch = op->batch;
+    kh    = (uint32_t)op->kh;
+    kw    = (uint32_t)op->kw;
+    sh    = (uint32_t)op->stride_h;
+    sw    = (uint32_t)op->stride_w;
+    dh    = (uint32_t)op->dilation_h;
+    dw    = (uint32_t)op->dilation_w;
     pad_t = (int32_t)op->pad_top;
     pad_l = (int32_t)op->pad_left;
     ch    = op->in_c;
@@ -1172,17 +1088,17 @@ static int cf_exec_dwconv2d(const litenpu_cpu_op_desc_t *op)
     in_w  = op->in_w;
     out_h = op->out_h;
     out_w = op->out_w;
-    if (ch == 0u || ch != op->out_c || in_h == 0u || in_w == 0u || out_h == 0u || out_w == 0u) {
+    if (kh == 0u || kw == 0u || sh == 0u || sw == 0u ||
+        dh == 0u || dw == 0u ||
+        ch == 0u || ch != op->out_c || in_h == 0u || in_w == 0u ||
+        out_h == 0u || out_w == 0u) {
         return LITENPU_ERR_BOUNDS;
     }
 
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s_str < ch || d_str < ch) {
-        return LITENPU_ERR_BOUNDS;
+    tn       = lay->tile_n;
+    if (op->weights_packed && tn == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
     }
-
-    cf_resolve_caps(op->caps, &tm, &tn, &tk, &simd_k, &lanes_n, &dma_bytes);
     taps     = kh * kw;
     in_is_u8 = (op->in1_dtype == LITENPU_DTYPE_UINT8);
     w_is_u8  = (op->w_dtype == LITENPU_DTYPE_UINT8);
@@ -1190,16 +1106,21 @@ static int cf_exec_dwconv2d(const litenpu_cpu_op_desc_t *op)
     cf_setup_out_quant(op, &out_is_u8, &zp_s8, &cmin_s, &cmax_s);
 
     for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-        uint32_t       c;
-
+        uint32_t c;
         for (c = 0u; c < ch; ++c) {
-            uint32_t nt = c / tn;
-            uint32_t nl = c % tn;
-            litenpu_channel_epilogue_t epi = cf_get_epi(op, c);
-            int32_t  wzp = op->asym_w_zp ? (int32_t)epi.w_zp : 0;
+            uint32_t nt = 0u;
+            uint32_t nl = 0u;
+            litenpu_channel_epilogue_t epi;
+            int32_t  wzp;
             uint32_t oh_i;
+            if (op->weights_packed) {
+                rc = lp_layout_tile_split(c, tn, &nt, &nl);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+            }
+            epi = cf_get_epi(op, c);
+            wzp = op->asym_w_zp ? (int32_t)epi.w_zp : 0;
 
             for (oh_i = 0u; oh_i < out_h; ++oh_i) {
                 uint32_t ow_i;
@@ -1213,14 +1134,26 @@ static int cf_exec_dwconv2d(const litenpu_cpu_op_desc_t *op)
                         uint32_t s;
                         for (s = 0u; s < kw; ++s, ++tap_idx) {
                             int32_t iw    = (int32_t)(ow_i * sw + s * dw) - pad_l;
-                            uint8_t raw_x = (ih < 0 || ih >= (int32_t)in_h || iw < 0 || iw >= (int32_t)in_w)
-                                ? in_zp_b
-                                : src_b[((((size_t)(uint32_t)ih * in_w) + (size_t)(uint32_t)iw) * s_str) + c];
-                            int32_t x_s8  = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(raw_x ^ 0x80u) : raw_x);
-                            uint8_t raw_w = op->weights_packed
+                            uint8_t raw_x = in_zp_b;
+                            int32_t x_s8;
+                            uint8_t raw_w;
+                            int32_t w_s8;
+                            if (ih >= 0 && ih < (int32_t)in_h &&
+                                iw >= 0 && iw < (int32_t)in_w) {
+                                uint32_t in_row = b * (in_h * in_w) +
+                                    ((uint32_t)ih * in_w) + (uint32_t)iw;
+                                rc = lp_layout_matrix_read_byte(
+                                    &lay->in1, (const uint8_t *)op->in1,
+                                    in_row, c, &raw_x);
+                                if (rc != LITENPU_OK) {
+                                    return rc;
+                                }
+                            }
+                            x_s8 = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(raw_x ^ 0x80u) : raw_x);
+                            raw_w = op->weights_packed
                                 ? ((const uint8_t *)op->weights)[((((size_t)nt * taps) + tap_idx) * tn) + nl]
                                 : ((const uint8_t *)op->weights)[((size_t)c * taps) + tap_idx];
-                            int32_t w_s8  = (int32_t)(int8_t)(w_is_u8 ? (uint8_t)(raw_w ^ 0x80u) : raw_w);
+                            w_s8  = (int32_t)(int8_t)(w_is_u8 ? (uint8_t)(raw_w ^ 0x80u) : raw_w);
                             acc += x_s8 * (w_s8 - wzp);
                         }
                     }
@@ -1228,24 +1161,38 @@ static int cf_exec_dwconv2d(const litenpu_cpu_op_desc_t *op)
                     {
                         int8_t  q_s8  = cf_requantize_scalar(acc, epi.effective_bias, epi.mult, epi.rshift, zp_s8, cmin_s, cmax_s);
                         uint8_t pre_b = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
-                        uint8_t *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                        dpix[c] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
+                        uint8_t out_b = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
+                        uint32_t out_row = b * (out_h * out_w) + ((oh_i * out_w) + ow_i);
+                        rc = lp_layout_matrix_write_group_byte(
+                            &lay->out, (uint8_t *)op->out, out_row, 0u, c, out_b);
+                        if (rc != LITENPU_OK) {
+                            return rc;
+                        }
                     }
                 }
             }
         }
-        if (op->strided_out_pad_zp && d_str > ch) {
+        {
             uint32_t m_tot = out_h * out_w;
             uint32_t m_i;
+            uint8_t  tail_b = cf_out_tail_byte(op);
             for (m_i = 0u; m_i < m_tot; ++m_i) {
-                cf_fill_strided_out_tail(op, dst_b + ((size_t)m_i * d_str), ch, d_str);
+                uint32_t out_row = b * m_tot + m_i;
+                rc = lp_layout_matrix_finish_row(
+                    &lay->out, (uint8_t *)op->out, out_row, tail_b);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
             }
         }
     }
     return LITENPU_OK;
 }
 
-static int cf_exec_maxpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
+static int cf_exec_maxpool2d(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay,
+    bool is_global)
 {
     uint32_t batch;
     uint32_t kh;
@@ -1261,14 +1208,14 @@ static int cf_exec_maxpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
     uint32_t in_w;
     uint32_t out_h;
     uint32_t out_w;
-    uint32_t s_str;
-    uint32_t d_str;
     bool     in_is_u8;
     bool     pre_is_u8;
     int32_t  min_init;
     bool     do_rescale;
     litenpu_channel_epilogue_t epi;
     uint32_t b;
+    uint8_t  tail_b;
+    int      rc;
 
     if (op->in1 == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -1276,8 +1223,11 @@ static int cf_exec_maxpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
     if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
+    if (op->batch == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
-    batch = (op->batch > 0u) ? op->batch : 1u;
+    batch = op->batch;
     ch    = op->in_c;
     in_h  = op->in_h;
     in_w  = op->in_w;
@@ -1299,20 +1249,17 @@ static int cf_exec_maxpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
         pad_t = 0;
         pad_l = 0;
     } else {
-        kh    = (op->kh > 0u) ? (uint32_t)op->kh : 1u;
-        kw    = (op->kw > 0u) ? (uint32_t)op->kw : 1u;
-        sh    = (op->stride_h > 0u) ? (uint32_t)op->stride_h : 1u;
-        sw    = (op->stride_w > 0u) ? (uint32_t)op->stride_w : 1u;
-        dh    = (op->dilation_h > 0u) ? (uint32_t)op->dilation_h : 1u;
-        dw    = (op->dilation_w > 0u) ? (uint32_t)op->dilation_w : 1u;
+        kh    = (uint32_t)op->kh;
+        kw    = (uint32_t)op->kw;
+        sh    = (uint32_t)op->stride_h;
+        sw    = (uint32_t)op->stride_w;
+        dh    = (uint32_t)op->dilation_h;
+        dw    = (uint32_t)op->dilation_w;
         pad_t = (int32_t)op->pad_top;
         pad_l = (int32_t)op->pad_left;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s_str < ch || d_str < ch) {
-        return LITENPU_ERR_BOUNDS;
+        if (kh == 0u || kw == 0u || sh == 0u || sw == 0u || dh == 0u || dw == 0u) {
+            return LITENPU_ERR_BOUNDS;
+        }
     }
 
     in_is_u8   = (op->in1_dtype == LITENPU_DTYPE_UINT8);
@@ -1331,22 +1278,19 @@ static int cf_exec_maxpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
             do_rescale = true;
         }
     }
+    tail_b = cf_out_tail_byte(op);
 
     for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-        uint32_t       oh_i;
-
+        uint32_t oh_i;
         for (oh_i = 0u; oh_i < out_h; ++oh_i) {
             uint32_t ow_i;
             for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-                uint8_t *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
+                uint32_t out_row = b * (out_h * out_w) + ((oh_i * out_w) + ow_i);
                 uint32_t c;
 
                 for (c = 0u; c < ch; ++c) {
                     int32_t  max_val = min_init;
                     uint32_t r;
-
                     for (r = 0u; r < kh; ++r) {
                         int32_t  ih = (int32_t)(oh_i * sh + r * dh) - pad_t;
                         uint32_t s;
@@ -1356,7 +1300,15 @@ static int cf_exec_maxpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
                             if (ih < 0 || ih >= (int32_t)in_h || iw < 0 || iw >= (int32_t)in_w) {
                                 v = min_init;
                             } else {
-                                uint8_t raw = src_b[((((size_t)(uint32_t)ih * in_w) + (size_t)(uint32_t)iw) * s_str) + c];
+                                uint8_t raw = 0u;
+                                uint32_t in_row = b * (in_h * in_w) +
+                                    ((uint32_t)ih * in_w) + (uint32_t)iw;
+                                rc = lp_layout_matrix_read_byte(
+                                    &lay->in1, (const uint8_t *)op->in1,
+                                    in_row, c, &raw);
+                                if (rc != LITENPU_OK) {
+                                    return rc;
+                                }
                                 v = cf_decode_elem(raw, in_is_u8);
                             }
                             if (v > max_val) {
@@ -1384,17 +1336,29 @@ static int cf_exec_maxpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
                             }
                             pre_b = (uint8_t)clamped;
                         }
-                        dpix[c] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
+                        rc = lp_layout_matrix_write_group_byte(
+                            &lay->out, (uint8_t *)op->out, out_row, 0u, c,
+                            (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b);
+                        if (rc != LITENPU_OK) {
+                            return rc;
+                        }
                     }
                 }
-                cf_fill_strided_out_tail(op, dpix, ch, d_str);
+                rc = lp_layout_matrix_finish_row(
+                    &lay->out, (uint8_t *)op->out, out_row, tail_b);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
             }
         }
     }
     return LITENPU_OK;
 }
 
-static int cf_exec_avgpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
+static int cf_exec_avgpool2d(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay,
+    bool is_global)
 {
     uint32_t batch;
     uint32_t kh;
@@ -1408,8 +1372,6 @@ static int cf_exec_avgpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
     uint32_t in_w;
     uint32_t out_h;
     uint32_t out_w;
-    uint32_t s_str;
-    uint32_t d_str;
     int32_t  denom;
     bool     in_is_u8;
     bool     out_is_u8;
@@ -1418,6 +1380,8 @@ static int cf_exec_avgpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
     bool     has_epi;
     litenpu_channel_epilogue_t epi;
     uint32_t b;
+    uint8_t  tail_b;
+    int      rc;
 
     if (op->in1 == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -1425,8 +1389,11 @@ static int cf_exec_avgpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
     if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
+    if (op->batch == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
-    batch = (op->batch > 0u) ? op->batch : 1u;
+    batch = op->batch;
     in_h  = op->in_h;
     in_w  = op->in_w;
     ch    = op->in_c;
@@ -1447,18 +1414,15 @@ static int cf_exec_avgpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
         pad_t = 0;
         pad_l = 0;
     } else {
-        kh    = (op->kh > 0u) ? (uint32_t)op->kh : 1u;
-        kw    = (op->kw > 0u) ? (uint32_t)op->kw : 1u;
-        sh    = (op->stride_h > 0u) ? (uint32_t)op->stride_h : 1u;
-        sw    = (op->stride_w > 0u) ? (uint32_t)op->stride_w : 1u;
+        kh    = (uint32_t)op->kh;
+        kw    = (uint32_t)op->kw;
+        sh    = (uint32_t)op->stride_h;
+        sw    = (uint32_t)op->stride_w;
         pad_t = (int32_t)op->pad_top;
         pad_l = (int32_t)op->pad_left;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s_str < ch || d_str < ch) {
-        return LITENPU_ERR_BOUNDS;
+        if (kh == 0u || kw == 0u || sh == 0u || sw == 0u) {
+            return LITENPU_ERR_BOUNDS;
+        }
     }
 
     denom     = (int32_t)(kh * kw);
@@ -1476,16 +1440,14 @@ static int cf_exec_avgpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
     if (has_epi) {
         epi = cf_load_epilogue(op->epilogue);
     }
+    tail_b = cf_out_tail_byte(op);
 
     for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-        uint32_t       oh_i;
-
+        uint32_t oh_i;
         for (oh_i = 0u; oh_i < out_h; ++oh_i) {
             uint32_t ow_i;
             for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-                uint8_t *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
+                uint32_t out_row = b * (out_h * out_w) + ((oh_i * out_w) + ow_i);
                 uint32_t c;
 
                 for (c = 0u; c < ch; ++c) {
@@ -1504,7 +1466,15 @@ static int cf_exec_avgpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
                                     valid_cnt += 1;
                                 }
                             } else {
-                                uint8_t raw = src_b[((((size_t)(uint32_t)ih * in_w) + (size_t)(uint32_t)iw) * s_str) + c];
+                                uint8_t raw = 0u;
+                                uint32_t in_row = b * (in_h * in_w) +
+                                    ((uint32_t)ih * in_w) + (uint32_t)iw;
+                                rc = lp_layout_matrix_read_byte(
+                                    &lay->in1, (const uint8_t *)op->in1,
+                                    in_row, c, &raw);
+                                if (rc != LITENPU_OK) {
+                                    return rc;
+                                }
                                 sum_i32   += cf_decode_elem(raw, in_is_u8);
                                 valid_cnt += 1;
                             }
@@ -1543,26 +1513,35 @@ static int cf_exec_avgpool2d(const litenpu_cpu_op_desc_t *op, bool is_global)
                                 pre_b = (uint8_t)y;
                             }
                         }
-                        dpix[c] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
+                        rc = lp_layout_matrix_write_group_byte(
+                            &lay->out, (uint8_t *)op->out, out_row, 0u, c,
+                            (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b);
+                        if (rc != LITENPU_OK) {
+                            return rc;
+                        }
                     }
                 }
-                cf_fill_strided_out_tail(op, dpix, ch, d_str);
+                rc = lp_layout_matrix_finish_row(
+                    &lay->out, (uint8_t *)op->out, out_row, tail_b);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
             }
         }
     }
     return LITENPU_OK;
 }
 
-static int cf_exec_elemwise(const litenpu_cpu_op_desc_t *op, bool is_mul)
+static int cf_exec_elemwise(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay,
+    bool is_mul)
 {
     uint32_t b;
     uint32_t oh;
     uint32_t ow;
     uint32_t m_rows;
     uint32_t ch;
-    uint32_t s1_str;
-    uint32_t s2_str;
-    uint32_t d_str;
     bool     in1_is_u8;
     bool     in2_is_u8;
     bool     out_is_u8;
@@ -1572,6 +1551,8 @@ static int cf_exec_elemwise(const litenpu_cpu_op_desc_t *op, bool is_mul)
     litenpu_channel_epilogue_t rec0;
     litenpu_channel_epilogue_t rec1;
     uint32_t m;
+    uint8_t  tail_b;
+    int      rc;
 
     if (op->in1 == NULL || op->in2 == NULL || op->out == NULL || op->epilogue == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -1580,20 +1561,16 @@ static int cf_exec_elemwise(const litenpu_cpu_op_desc_t *op, bool is_mul)
         !cf_is_valid_act_dtype(op->out_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
-
-    b      = (op->batch > 0u) ? op->batch : 1u;
-    oh     = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow     = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
-    m_rows = b * oh * ow;
-    ch     = (op->out_c > 0u) ? op->out_c : op->in_c;
-    if (ch == 0u) {
+    if (op->batch == 0u || op->out_h == 0u || op->out_w == 0u) {
         return LITENPU_ERR_BOUNDS;
     }
 
-    s1_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    s2_str = (op->in2_row_stride == 0u) ? ch : op->in2_row_stride;
-    d_str  = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s1_str < ch || s2_str < ch || d_str < ch) {
+    b      = op->batch;
+    oh     = op->out_h;
+    ow     = op->out_w;
+    m_rows = b * oh * ow;
+    ch     = op->out_c;
+    if (ch == 0u) {
         return LITENPU_ERR_BOUNDS;
     }
 
@@ -1603,28 +1580,45 @@ static int cf_exec_elemwise(const litenpu_cpu_op_desc_t *op, bool is_mul)
 
     rec0 = cf_load_epilogue(op->epilogue);
     rec1 = cf_load_epilogue((const uint8_t *)op->epilogue + LITENPU_CHANNEL_EPILOGUE_BYTES);
+    tail_b = cf_out_tail_byte(op);
 
     if (!is_mul) {
         uint8_t r1 = (rec0.rshift > 62u) ? 0u : rec0.rshift;
         uint8_t r2 = (rec1.rshift > 62u) ? 0u : rec1.rshift;
 
         for (m = 0u; m < m_rows; ++m) {
-            const uint8_t *row1 = (const uint8_t *)op->in1 + ((size_t)m * s1_str);
-            const uint8_t *row2 = (const uint8_t *)op->in2 + (op->broadcast_in2 ? 0u : ((size_t)m * s2_str));
-            uint8_t       *drow = (uint8_t *)op->out + ((size_t)m * d_str);
-            uint32_t       c;
-
+            uint32_t c;
+            uint32_t r2_row = op->broadcast_in2 ? 0u : m;
             for (c = 0u; c < ch; ++c) {
-                int8_t  a1  = (int8_t)(in1_is_u8 ? (uint8_t)(row1[c] ^ 0x80u) : row1[c]);
-                int8_t  a2  = (int8_t)(in2_is_u8 ? (uint8_t)(row2[c] ^ 0x80u) : row2[c]);
-                int64_t d1  = (int64_t)a1 + (int64_t)rec0.effective_bias;
-                int64_t d2  = (int64_t)a2 + (int64_t)rec1.effective_bias;
-                int64_t p1  = (rec0.rshift > 62u) ? 0 : (d1 * (int64_t)rec0.mult);
-                int64_t p2  = (rec1.rshift > 62u) ? 0 : (d2 * (int64_t)rec1.mult);
-                int64_t sh1 = (r1 > 0u) ? ((p1 + ((int64_t)1 << (r1 - 1u))) >> r1) : p1;
-                int64_t sh2 = (r2 > 0u) ? ((p2 + ((int64_t)1 << (r2 - 1u))) >> r2) : p2;
-                int64_t y_s = sh1 + sh2 + (int64_t)zp_s8;
+                uint8_t raw1 = 0u;
+                uint8_t raw2 = 0u;
+                int8_t  a1;
+                int8_t  a2;
+                int64_t d1;
+                int64_t d2;
+                int64_t p1;
+                int64_t p2;
+                int64_t sh1;
+                int64_t sh2;
+                int64_t y_s;
                 uint8_t pre_b;
+                rc = lp_layout_matrix_read_byte(&lay->in1, (const uint8_t *)op->in1, m, c, &raw1);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+                rc = lp_layout_matrix_read_byte(&lay->in2, (const uint8_t *)op->in2, r2_row, c, &raw2);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+                a1  = (int8_t)(in1_is_u8 ? (uint8_t)(raw1 ^ 0x80u) : raw1);
+                a2  = (int8_t)(in2_is_u8 ? (uint8_t)(raw2 ^ 0x80u) : raw2);
+                d1  = (int64_t)a1 + (int64_t)rec0.effective_bias;
+                d2  = (int64_t)a2 + (int64_t)rec1.effective_bias;
+                p1  = (rec0.rshift > 62u) ? 0 : (d1 * (int64_t)rec0.mult);
+                p2  = (rec1.rshift > 62u) ? 0 : (d2 * (int64_t)rec1.mult);
+                sh1 = (r1 > 0u) ? ((p1 + ((int64_t)1 << (r1 - 1u))) >> r1) : p1;
+                sh2 = (r2 > 0u) ? ((p2 + ((int64_t)1 << (r2 - 1u))) >> r2) : p2;
+                y_s = sh1 + sh2 + (int64_t)zp_s8;
 
                 if (y_s < (int64_t)cmin_s) {
                     y_s = (int64_t)cmin_s;
@@ -1633,77 +1627,117 @@ static int cf_exec_elemwise(const litenpu_cpu_op_desc_t *op, bool is_mul)
                     y_s = (int64_t)cmax_s;
                 }
                 pre_b   = out_is_u8 ? (uint8_t)((uint8_t)(int8_t)y_s ^ 0x80u) : (uint8_t)(int8_t)y_s;
-                drow[c] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
+                rc = lp_layout_matrix_write_group_byte(
+                    &lay->out, (uint8_t *)op->out, m, 0u, c,
+                    (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
             }
-            cf_fill_strided_out_tail(op, drow, ch, d_str);
+            rc = lp_layout_matrix_finish_row(&lay->out, (uint8_t *)op->out, m, tail_b);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
         }
     } else {
         int32_t zp1_v = in1_is_u8 ? (int32_t)(uint8_t)op->in1_zp : op->in1_zp;
         int32_t zp2_v = in2_is_u8 ? (int32_t)(uint8_t)op->in2_zp : op->in2_zp;
 
         for (m = 0u; m < m_rows; ++m) {
-            const uint8_t *row1 = (const uint8_t *)op->in1 + ((size_t)m * s1_str);
-            const uint8_t *row2 = (const uint8_t *)op->in2 + (op->broadcast_in2 ? 0u : ((size_t)m * s2_str));
-            uint8_t       *drow = (uint8_t *)op->out + ((size_t)m * d_str);
-            uint32_t       c;
-
+            uint32_t c;
+            uint32_t r2_row = op->broadcast_in2 ? 0u : m;
             for (c = 0u; c < ch; ++c) {
-                int32_t x1_v  = cf_decode_elem(row1[c], in1_is_u8);
-                int32_t x2_v  = cf_decode_elem(row2[c], in2_is_u8);
-                int32_t prod  = (x1_v - zp1_v) * (x2_v - zp2_v);
-                int8_t  q_s8  = cf_requantize_scalar(prod, rec0.effective_bias, rec0.mult, rec0.rshift, zp_s8, cmin_s, cmax_s);
-                uint8_t pre_b = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
-                drow[c] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
+                uint8_t raw1 = 0u;
+                uint8_t raw2 = 0u;
+                int32_t x1_v;
+                int32_t x2_v;
+                int32_t prod;
+                int8_t  q_s8;
+                uint8_t pre_b;
+                rc = lp_layout_matrix_read_byte(&lay->in1, (const uint8_t *)op->in1, m, c, &raw1);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+                rc = lp_layout_matrix_read_byte(&lay->in2, (const uint8_t *)op->in2, r2_row, c, &raw2);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
+                x1_v  = cf_decode_elem(raw1, in1_is_u8);
+                x2_v  = cf_decode_elem(raw2, in2_is_u8);
+                prod  = (x1_v - zp1_v) * (x2_v - zp2_v);
+                q_s8  = cf_requantize_scalar(prod, rec0.effective_bias, rec0.mult, rec0.rshift, zp_s8, cmin_s, cmax_s);
+                pre_b = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
+                rc = lp_layout_matrix_write_group_byte(
+                    &lay->out, (uint8_t *)op->out, m, 0u, c,
+                    (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
             }
-            cf_fill_strided_out_tail(op, drow, ch, d_str);
+            rc = lp_layout_matrix_finish_row(&lay->out, (uint8_t *)op->out, m, tail_b);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
         }
     }
     return LITENPU_OK;
 }
 
-static int cf_exec_lut_act(const litenpu_cpu_op_desc_t *op)
+static int cf_exec_lut_act(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay)
 {
     uint32_t b;
     uint32_t oh;
     uint32_t ow;
     uint32_t m_rows;
     uint32_t ch;
-    uint32_t s_str;
-    uint32_t d_str;
     uint32_t m;
+    uint8_t  tail_b;
+    int      rc;
 
     if (op->in1 == NULL || op->lut256 == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    if (op->batch == 0u || op->out_h == 0u || op->out_w == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
-    b      = (op->batch > 0u) ? op->batch : 1u;
-    oh     = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow     = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
+    b      = op->batch;
+    oh     = op->out_h;
+    ow     = op->out_w;
     m_rows = b * oh * ow;
-    ch     = (op->out_c > 0u) ? op->out_c : op->in_c;
+    ch     = op->out_c;
     if (ch == 0u) {
         return LITENPU_ERR_BOUNDS;
     }
-
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s_str < ch || d_str < ch) {
-        return LITENPU_ERR_BOUNDS;
-    }
+    tail_b = cf_out_tail_byte(op);
 
     for (m = 0u; m < m_rows; ++m) {
-        const uint8_t *srow = (const uint8_t *)op->in1 + ((size_t)m * s_str);
-        uint8_t       *drow = (uint8_t *)op->out + ((size_t)m * d_str);
-        uint32_t       c;
+        uint32_t c;
         for (c = 0u; c < ch; ++c) {
-            drow[c] = op->lut256[srow[c]];
+            uint8_t raw = 0u;
+            rc = lp_layout_matrix_read_byte(&lay->in1, (const uint8_t *)op->in1, m, c, &raw);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+            rc = lp_layout_matrix_write_group_byte(
+                &lay->out, (uint8_t *)op->out, m, 0u, c, op->lut256[raw]);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
         }
-        cf_fill_strided_out_tail(op, drow, ch, d_str);
+        rc = lp_layout_matrix_finish_row(&lay->out, (uint8_t *)op->out, m, tail_b);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
     }
     return LITENPU_OK;
 }
 
-static int cf_exec_bmm(const litenpu_cpu_op_desc_t *op)
+static int cf_exec_bmm(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay)
 {
     uint32_t batch;
     uint32_t oh;
@@ -1711,11 +1745,7 @@ static int cf_exec_bmm(const litenpu_cpu_op_desc_t *op)
     uint32_t m_per_batch;
     uint32_t k_cols;
     uint32_t n_cols;
-    uint32_t b_cols;
     uint32_t b_rows;
-    uint32_t s1_str;
-    uint32_t s2_str;
-    uint32_t d_str;
     uint32_t kv_repeat;
     bool     in1_is_u8;
     bool     in2_is_u8;
@@ -1726,6 +1756,8 @@ static int cf_exec_bmm(const litenpu_cpu_op_desc_t *op)
     int16_t  cmin_s;
     int16_t  cmax_s;
     uint32_t b;
+    uint8_t  tail_b;
+    int      rc;
 
     if (op->in1 == NULL || op->in2 == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -1734,10 +1766,13 @@ static int cf_exec_bmm(const litenpu_cpu_op_desc_t *op)
         !cf_is_valid_act_dtype(op->out_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
+    if (op->batch == 0u || op->out_h == 0u || op->out_w == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
-    batch       = (op->batch > 0u) ? op->batch : 1u;
-    oh          = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow          = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
+    batch       = op->batch;
+    oh          = op->out_h;
+    ow          = op->out_w;
     m_per_batch = oh * ow;
     k_cols      = op->in_c;
     n_cols      = op->out_c;
@@ -1745,21 +1780,14 @@ static int cf_exec_bmm(const litenpu_cpu_op_desc_t *op)
         return LITENPU_ERR_BOUNDS;
     }
 
-    b_cols = op->transpose_b ? k_cols : n_cols;
     b_rows = op->transpose_b ? n_cols : k_cols;
-    s1_str = (op->in1_row_stride == 0u) ? k_cols : op->in1_row_stride;
-    s2_str = (op->in2_row_stride == 0u) ? b_cols : op->in2_row_stride;
-    d_str  = (op->out_row_stride == 0u) ? n_cols : op->out_row_stride;
-    if (s1_str < k_cols || s2_str < b_cols || d_str < n_cols) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
     kv_repeat = (op->aux_param > 1u) ? op->aux_param : 1u;
     in1_is_u8 = (op->in1_dtype == LITENPU_DTYPE_UINT8);
     in2_is_u8 = (op->in2_dtype == LITENPU_DTYPE_UINT8);
     zp1_v     = in1_is_u8 ? (int32_t)(uint8_t)op->in1_zp : op->in1_zp;
     zp2_v     = in2_is_u8 ? (int32_t)(uint8_t)op->in2_zp : op->in2_zp;
     cf_setup_out_quant(op, &out_is_u8, &zp_s8, &cmin_s, &cmax_s);
+    tail_b    = cf_out_tail_byte(op);
 
     {
         int32_t zp_bias = 0;
@@ -1771,16 +1799,12 @@ static int cf_exec_bmm(const litenpu_cpu_op_desc_t *op)
         }
 
         for (b = 0u; b < batch; ++b) {
-            uint32_t       b_idx = op->broadcast_in2 ? 0u : (b / kv_repeat);
-            const uint8_t *a_mat = (const uint8_t *)op->in1 + ((size_t)b * m_per_batch * s1_str);
-            const uint8_t *b_mat = (const uint8_t *)op->in2 + ((size_t)b_idx * b_rows * s2_str);
-            uint8_t       *c_mat = (uint8_t *)op->out + ((size_t)b * m_per_batch * d_str);
-            uint32_t       m;
+            uint32_t b_idx = op->broadcast_in2 ? 0u : (b / kv_repeat);
+            uint32_t m;
 
             for (m = 0u; m < m_per_batch; ++m) {
-                const uint8_t *arow = a_mat + ((size_t)m * s1_str);
-                uint8_t       *crow = c_mat + ((size_t)m * d_str);
-                uint32_t       n;
+                uint32_t out_row = b * m_per_batch + m;
+                uint32_t n;
 
                 for (n = 0u; n < n_cols; ++n) {
                     litenpu_channel_epilogue_t epi = cf_get_epi(op, n);
@@ -1788,16 +1812,45 @@ static int cf_exec_bmm(const litenpu_cpu_op_desc_t *op)
                     uint32_t k;
 
                     if (op->transpose_b) {
-                        const uint8_t *brow = b_mat + ((size_t)n * s2_str);
+                        uint32_t brow_row = b_idx * b_rows + n;
                         for (k = 0u; k < k_cols; ++k) {
-                            int32_t av = cf_decode_elem(arow[k], in1_is_u8) - zp1_v;
-                            int32_t bv = cf_decode_elem(brow[k], in2_is_u8) - zp2_v;
+                            uint8_t ra = 0u;
+                            uint8_t rb = 0u;
+                            int32_t av;
+                            int32_t bv;
+                            rc = lp_layout_matrix_read_byte(&lay->in1, (const uint8_t *)op->in1,
+                                                            out_row, k, &ra);
+                            if (rc != LITENPU_OK) {
+                                return rc;
+                            }
+                            rc = lp_layout_matrix_read_byte(&lay->in2, (const uint8_t *)op->in2,
+                                                            brow_row, k, &rb);
+                            if (rc != LITENPU_OK) {
+                                return rc;
+                            }
+                            av = cf_decode_elem(ra, in1_is_u8) - zp1_v;
+                            bv = cf_decode_elem(rb, in2_is_u8) - zp2_v;
                             dot += av * bv;
                         }
                     } else {
                         for (k = 0u; k < k_cols; ++k) {
-                            int32_t av = cf_decode_elem(arow[k], in1_is_u8) - zp1_v;
-                            int32_t bv = cf_decode_elem(b_mat[(size_t)k * s2_str + n], in2_is_u8) - zp2_v;
+                            uint8_t ra = 0u;
+                            uint8_t rb = 0u;
+                            int32_t av;
+                            int32_t bv;
+                            uint32_t brow_row = b_idx * b_rows + k;
+                            rc = lp_layout_matrix_read_byte(&lay->in1, (const uint8_t *)op->in1,
+                                                            out_row, k, &ra);
+                            if (rc != LITENPU_OK) {
+                                return rc;
+                            }
+                            rc = lp_layout_matrix_read_byte(&lay->in2, (const uint8_t *)op->in2,
+                                                            brow_row, n, &rb);
+                            if (rc != LITENPU_OK) {
+                                return rc;
+                            }
+                            av = cf_decode_elem(ra, in1_is_u8) - zp1_v;
+                            bv = cf_decode_elem(rb, in2_is_u8) - zp2_v;
                             dot += av * bv;
                         }
                     }
@@ -1806,57 +1859,75 @@ static int cf_exec_bmm(const litenpu_cpu_op_desc_t *op)
                         int32_t acc_adj = (int32_t)((uint32_t)dot - (uint32_t)zp_bias);
                         int8_t  q_s8    = cf_requantize_scalar(acc_adj, epi.effective_bias, epi.mult, epi.rshift, zp_s8, cmin_s, cmax_s);
                         uint8_t pre_b   = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
-                        crow[n] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
+                        rc = lp_layout_matrix_write_group_byte(
+                            &lay->out, (uint8_t *)op->out, out_row, 0u, n,
+                            (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b);
+                        if (rc != LITENPU_OK) {
+                            return rc;
+                        }
                     }
                 }
-                cf_fill_strided_out_tail(op, crow, n_cols, d_str);
+                rc = lp_layout_matrix_finish_row(
+                    &lay->out, (uint8_t *)op->out, out_row, tail_b);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
             }
         }
     }
     return LITENPU_OK;
 }
 
-static int cf_exec_transpose2d(const litenpu_cpu_op_desc_t *op)
+static int cf_exec_transpose2d(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay)
 {
     uint32_t batch;
-    uint32_t m_rows;
-    uint32_t n_cols;
-    uint32_t s_str;
-    uint32_t d_str;
     uint8_t  fill_b;
-    uint32_t b;
+    int      rc;
 
     if (op->in1 == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-
-    batch  = (op->batch > 0u) ? op->batch : 1u;
+    if (op->batch == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    batch  = op->batch;
     fill_b = (uint8_t)op->in1_zp;
 
     if (op->transpose_subop == (uint8_t)CF_TRANSPOSE_SUBOP_SWAP_MID) {
         uint32_t d1 = op->swap_d1;
         uint32_t d2 = op->swap_d2;
         uint32_t ch = op->in_c;
+        uint32_t b;
         if (d1 == 0u || d2 == 0u || ch == 0u) {
             return LITENPU_ERR_BOUNDS;
         }
-        s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-        d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-        if (s_str < ch || d_str < ch) {
-            return LITENPU_ERR_BOUNDS;
-        }
         for (b = 0u; b < batch; ++b) {
-            const uint8_t *b_src = (const uint8_t *)op->in1 + ((size_t)b * d1 * d2 * s_str);
-            uint8_t       *b_dst = (uint8_t *)op->out + ((size_t)b * d2 * d1 * d_str);
-            uint32_t       i2;
+            uint32_t i2;
             for (i2 = 0u; i2 < d2; ++i2) {
                 uint32_t i1;
                 for (i1 = 0u; i1 < d1; ++i1) {
-                    const uint8_t *srow = b_src + (((size_t)i1 * d2 + i2) * s_str);
-                    uint8_t       *drow = b_dst + (((size_t)i2 * d1 + i1) * d_str);
-                    cf_memcpy(drow, srow, (size_t)ch);
-                    if (op->strided_out_pad_zp && d_str > ch) {
-                        cf_memset(drow + ch, fill_b, (size_t)(d_str - ch));
+                    uint32_t in_row = b * (d1 * d2) + (i1 * d2) + i2;
+                    uint32_t out_row = b * (d2 * d1) + (i2 * d1) + i1;
+                    uint32_t c;
+                    for (c = 0u; c < ch; ++c) {
+                        uint8_t v = 0u;
+                        rc = lp_layout_matrix_read_byte(
+                            &lay->in1, (const uint8_t *)op->in1, in_row, c, &v);
+                        if (rc != LITENPU_OK) {
+                            return rc;
+                        }
+                        rc = lp_layout_matrix_write_group_byte(
+                            &lay->out, (uint8_t *)op->out, out_row, 0u, c, v);
+                        if (rc != LITENPU_OK) {
+                            return rc;
+                        }
+                    }
+                    rc = lp_layout_matrix_finish_row(
+                        &lay->out, (uint8_t *)op->out, out_row, fill_b);
+                    if (rc != LITENPU_OK) {
+                        return rc;
                     }
                 }
             }
@@ -1864,293 +1935,47 @@ static int cf_exec_transpose2d(const litenpu_cpu_op_desc_t *op)
         return LITENPU_OK;
     }
 
-    if (op->in_c > 0u && op->out_c > 0u && op->in_h <= 1u && op->in_w <= 1u) {
-        m_rows = op->out_c;
-        n_cols = op->in_c;
-    } else if (op->in_h > 0u && op->in_c > 0u && op->out_c > 0u && op->in_w <= 1u) {
-        m_rows = op->in_h;
-        n_cols = op->in_c;
-    } else {
-        m_rows = (op->in_h > 0u) ? op->in_h : 1u;
-        n_cols = (op->in_w > 0u) ? op->in_w : 1u;
-    }
-    if (m_rows == 0u || n_cols == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? n_cols : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? m_rows : op->out_row_stride;
-    if (s_str < n_cols || d_str < m_rows) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *b_src = (const uint8_t *)op->in1 + ((size_t)b * m_rows * s_str);
-        uint8_t       *b_dst = (uint8_t *)op->out + ((size_t)b * n_cols * d_str);
-        uint32_t       n;
-
-        for (n = 0u; n < n_cols; ++n) {
-            uint8_t *drow = b_dst + ((size_t)n * d_str);
-            uint32_t m;
-            for (m = 0u; m < m_rows; ++m) {
-                drow[m] = b_src[(size_t)m * s_str + n];
-            }
-            if (op->strided_out_pad_zp && d_str > m_rows) {
-                cf_memset(drow + m_rows, fill_b, (size_t)(d_str - m_rows));
+    if (op->transpose_subop == (uint8_t)0u) {
+        uint32_t m_rows = op->out_c;
+        uint32_t n_cols = op->in_c;
+        uint32_t b;
+        if (m_rows == 0u || n_cols == 0u) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        for (b = 0u; b < batch; ++b) {
+            uint32_t n;
+            for (n = 0u; n < n_cols; ++n) {
+                uint32_t out_row = b * n_cols + n;
+                uint32_t m;
+                for (m = 0u; m < m_rows; ++m) {
+                    uint32_t in_row = b * m_rows + m;
+                    uint8_t v = 0u;
+                    rc = lp_layout_matrix_read_byte(
+                        &lay->in1, (const uint8_t *)op->in1, in_row, n, &v);
+                    if (rc != LITENPU_OK) {
+                        return rc;
+                    }
+                    rc = lp_layout_matrix_write_group_byte(
+                        &lay->out, (uint8_t *)op->out, out_row, 0u, m, v);
+                    if (rc != LITENPU_OK) {
+                        return rc;
+                    }
+                }
+                rc = lp_layout_matrix_finish_row(
+                    &lay->out, (uint8_t *)op->out, out_row, fill_b);
+                if (rc != LITENPU_OK) {
+                    return rc;
+                }
             }
         }
+        return LITENPU_OK;
     }
-    return LITENPU_OK;
+    return LITENPU_ERR_UNSUPPORTED_OP;
 }
 
-static int cf_exec_norm(const litenpu_cpu_op_desc_t *op, bool subtract_mean)
-{
-    uint32_t b;
-    uint32_t oh;
-    uint32_t ow;
-    uint32_t m_rows;
-    uint32_t ch;
-    uint32_t s_str;
-    uint32_t d_str;
-    bool     in_is_u8;
-    bool     out_is_u8;
-    int32_t  in_zp_v;
-    int32_t  out_zp_v;
-    const uint8_t *epi_bytes;
-    litenpu_channel_epilogue_t hdr_rec;
-    litenpu_channel_epilogue_t bcast_aff;
-    uint32_t raw_eps;
-    uint32_t eff_eps;
-    uint32_t m;
-
-    if (op->in1 == NULL || op->out == NULL || op->epilogue == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype)) {
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
-    }
-
-    b      = (op->batch > 0u) ? op->batch : 1u;
-    oh     = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow     = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
-    m_rows = b * oh * ow;
-    ch     = (op->in_c > 0u) ? op->in_c : op->out_c;
-    if (ch == 0u || (op->out_c != 0u && op->out_c != ch)) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s_str < ch || d_str < ch) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    in_is_u8  = (op->in1_dtype == LITENPU_DTYPE_UINT8);
-    out_is_u8 = (cf_effective_pre_dt(op) == LITENPU_DTYPE_UINT8);
-    in_zp_v   = in_is_u8 ? (int32_t)(uint8_t)op->in1_zp : op->in1_zp;
-    out_zp_v  = out_is_u8 ? (int32_t)(uint8_t)op->out_zp : op->out_zp;
-
-    epi_bytes = (const uint8_t *)op->epilogue;
-    hdr_rec   = cf_load_epilogue(epi_bytes);
-    bcast_aff = cf_load_epilogue(epi_bytes + LITENPU_CHANNEL_EPILOGUE_BYTES);
-    raw_eps   = (uint32_t)hdr_rec.effective_bias;
-    eff_eps   = (raw_eps == 0u) ? 1u : raw_eps;
-
-    for (m = 0u; m < m_rows; ++m) {
-        const uint8_t *srow = (const uint8_t *)op->in1 + ((size_t)m * s_str);
-        uint8_t       *drow = (uint8_t *)op->out + ((size_t)m * d_str);
-        int64_t        mean_q8 = 0;
-        uint64_t       sum_sq  = 0u;
-        uint64_t       var_q16;
-        uint64_t       std_q16;
-        uint64_t       inv_std_q20;
-        uint32_t       c;
-
-        if (subtract_mean) {
-            int64_t  sum_d = 0;
-            int64_t  num_m;
-            uint64_t abs_m;
-            uint64_t q_m;
-            uint64_t half_c;
-            for (c = 0u; c < ch; ++c) {
-                sum_d += (int64_t)(cf_decode_elem(srow[c], in_is_u8) - in_zp_v);
-            }
-            num_m  = sum_d * 256LL;
-            half_c = (uint64_t)(ch >> 1);
-            abs_m  = (num_m >= 0) ? (uint64_t)num_m : (uint64_t)(-num_m);
-            q_m    = cf_udiv64(abs_m + half_c, (uint64_t)ch, NULL);
-            mean_q8 = (num_m >= 0) ? (int64_t)q_m : -(int64_t)q_m;
-        }
-
-        for (c = 0u; c < ch; ++c) {
-            int64_t  d_c      = (int64_t)(cf_decode_elem(srow[c], in_is_u8) - in_zp_v);
-            int64_t  diff_q8  = (d_c * 256LL) - mean_q8;
-            uint64_t abs_diff = (diff_q8 < 0) ? (uint64_t)(-diff_q8) : (uint64_t)diff_q8;
-            sum_sq += abs_diff * abs_diff;
-        }
-
-        var_q16 = cf_udiv64(sum_sq + (uint64_t)(ch >> 1), (uint64_t)ch, NULL) + (uint64_t)eff_eps;
-        std_q16 = cf_isqrt_u64(var_q16 << 16);
-        if (std_q16 == 0u) {
-            std_q16 = 1u;
-        }
-        inv_std_q20 = cf_udiv64(((uint64_t)1u << 36) + (std_q16 >> 1), std_q16, NULL);
-
-        for (c = 0u; c < ch; ++c) {
-            litenpu_channel_epilogue_t aff = op->per_channel
-                ? cf_load_epilogue(epi_bytes + ((size_t)(c + 1u) * LITENPU_CHANNEL_EPILOGUE_BYTES))
-                : bcast_aff;
-            int64_t gamma_q16 = (int64_t)aff.mult;
-            int64_t beta_q16  = subtract_mean ? (int64_t)aff.effective_bias : 0;
-            int64_t d_c       = (int64_t)(cf_decode_elem(srow[c], in_is_u8) - in_zp_v);
-            int64_t diff_q8   = (d_c * 256LL) - mean_q8;
-            int64_t prod_norm = diff_q8 * (int64_t)inv_std_q20;
-            int64_t norm_q16  = (prod_norm + (1LL << 11)) >> 12;
-            int64_t acc_q32   = (norm_q16 * gamma_q16) + (beta_q16 * 65536LL);
-            int64_t q_sc      = ((acc_q32 + (1LL << 31)) >> 32) + (int64_t)out_zp_v;
-            uint8_t pre_b;
-
-            if (q_sc < (int64_t)op->clamp_min) {
-                q_sc = (int64_t)op->clamp_min;
-            }
-            if (q_sc > (int64_t)op->clamp_max) {
-                q_sc = (int64_t)op->clamp_max;
-            }
-            pre_b   = (uint8_t)(int32_t)q_sc;
-            drow[c] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
-        }
-        cf_fill_strided_out_tail(op, drow, ch, d_str);
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_softmax(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t oh;
-    uint32_t ow;
-    uint32_t s_q;
-    uint32_t m_rows;
-    uint32_t ch;
-    uint32_t c_base;
-    uint32_t s_str;
-    uint32_t d_str;
-    bool     in_is_u8;
-    bool     out_is_u8;
-    int32_t  out_zp_v;
-    int32_t  mz_s32;
-    uint8_t  masked_b;
-    litenpu_channel_epilogue_t rec;
-    uint64_t inv_out_q16;
-    int64_t  exp_mult;
-    uint8_t  exp_rshift;
-    uint32_t m;
-
-    if (op->in1 == NULL || op->out == NULL || op->epilogue == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype)) {
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
-    }
-
-    batch  = (op->batch > 0u) ? op->batch : 1u;
-    oh     = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow     = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
-    s_q    = (op->softmax_seq_rows_per_head > 0u) ? op->softmax_seq_rows_per_head : (oh * ow);
-    m_rows = batch * (oh * ow);
-    ch     = (op->in_c > 0u) ? op->in_c : op->out_c;
-    if (ch == 0u || (op->out_c != 0u && op->out_c != ch)) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    c_base = (op->aux_param > 0u) ? op->aux_param : 1u;
-    if (op->causal_mask && c_base > ch) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s_str < ch || d_str < ch) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    in_is_u8  = (op->in1_dtype == LITENPU_DTYPE_UINT8);
-    out_is_u8 = (cf_effective_pre_dt(op) == LITENPU_DTYPE_UINT8);
-    out_zp_v  = out_is_u8 ? (int32_t)(uint8_t)op->out_zp : op->out_zp;
-    mz_s32    = (out_zp_v < op->clamp_min)
-        ? op->clamp_min
-        : ((out_zp_v > op->clamp_max) ? op->clamp_max : out_zp_v);
-    masked_b  = (op->lut256 != NULL) ? op->lut256[(uint8_t)mz_s32] : (uint8_t)mz_s32;
-
-    rec         = cf_load_epilogue(op->epilogue);
-    inv_out_q16 = (uint64_t)(uint32_t)rec.effective_bias;
-    exp_mult    = (rec.mult < 0 || rec.rshift > 62u) ? 0 : (int64_t)rec.mult;
-    exp_rshift  = (rec.rshift > 62u) ? 0u : rec.rshift;
-
-    for (m = 0u; m < m_rows; ++m) {
-        const uint8_t *srow  = (const uint8_t *)op->in1 + ((size_t)m * s_str);
-        uint8_t       *drow  = (uint8_t *)op->out + ((size_t)m * d_str);
-        uint32_t       c_lim = op->causal_mask ? (c_base + (m % s_q)) : ch;
-        int32_t        r_max;
-        uint64_t       sum_w;
-        uint64_t       den;
-        uint32_t       c;
-
-        if (c_lim > ch) {
-            c_lim = ch;
-        }
-
-        r_max = cf_decode_elem(srow[0], in_is_u8);
-        for (c = 1u; c < c_lim; ++c) {
-            int32_t v = cf_decode_elem(srow[c], in_is_u8);
-            if (v > r_max) {
-                r_max = v;
-            }
-        }
-
-        sum_w = 0u;
-        for (c = 0u; c < c_lim; ++c) {
-            int64_t diff = (int64_t)(r_max - cf_decode_elem(srow[c], in_is_u8));
-            int64_t prod = diff * exp_mult;
-            int64_t idx  = (exp_rshift > 0u)
-                ? ((prod + ((int64_t)1 << (exp_rshift - 1u))) >> exp_rshift)
-                : prod;
-            sum_w += (uint64_t)cf_softmax_exp_q16(idx);
-        }
-
-        den = (sum_w > 0u) ? (sum_w << 16) : 1ULL;
-        for (c = 0u; c < c_lim; ++c) {
-            int64_t  diff = (int64_t)(r_max - cf_decode_elem(srow[c], in_is_u8));
-            int64_t  prod = diff * exp_mult;
-            int64_t  idx  = (exp_rshift > 0u)
-                ? ((prod + ((int64_t)1 << (exp_rshift - 1u))) >> exp_rshift)
-                : prod;
-            uint64_t w_c  = (uint64_t)cf_softmax_exp_q16(idx);
-            uint64_t num  = w_c * inv_out_q16;
-            int64_t  q_sc = (int64_t)cf_udiv64(num + (den >> 1), den, NULL) + (int64_t)out_zp_v;
-            uint8_t  pre_b;
-
-            if (q_sc < (int64_t)op->clamp_min) {
-                q_sc = (int64_t)op->clamp_min;
-            }
-            if (q_sc > (int64_t)op->clamp_max) {
-                q_sc = (int64_t)op->clamp_max;
-            }
-            pre_b   = (uint8_t)(int32_t)q_sc;
-            drow[c] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
-        }
-        if (c_lim < ch) {
-            cf_memset(drow + c_lim, masked_b, (size_t)(ch - c_lim));
-        }
-        if (op->strided_out_pad_zp && d_str > ch) {
-            uint8_t tail_b = op->causal_mask ? masked_b : cf_strided_out_tail_byte(op);
-            cf_memset(drow + ch, tail_b, (size_t)(d_str - ch));
-        }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_gather(const litenpu_cpu_op_desc_t *op)
+static int cf_exec_gather(
+    const litenpu_cpu_op_desc_t *op,
+    const litenpu_cpu_exec_layout_t *lay)
 {
     uint32_t       b;
     uint32_t       oh;
@@ -2158,1534 +1983,51 @@ static int cf_exec_gather(const litenpu_cpu_op_desc_t *op)
     uint32_t       out_rows;
     uint32_t       out_c;
     uint32_t       vocab_rows;
-    uint32_t       t_str;
-    uint32_t       d_str;
     const uint8_t *ip_b;
     uint32_t       r;
+    uint8_t        tail_b;
+    int            rc;
 
     if (op->in1 == NULL || op->in2 == NULL || op->out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    if (op->batch == 0u || op->out_h == 0u || op->out_w == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
 
-    b          = (op->batch > 0u) ? op->batch : 1u;
-    oh         = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow         = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
+    b          = op->batch;
+    oh         = op->out_h;
+    ow         = op->out_w;
     out_rows   = b * oh * ow;
-    out_c      = (op->out_c > 0u) ? op->out_c : op->in_c;
+    out_c      = op->out_c;
     vocab_rows = op->aux_param;
     if (out_c == 0u) {
         return LITENPU_ERR_BOUNDS;
     }
-
-    t_str = (op->in1_row_stride == 0u) ? out_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (t_str < out_c || d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    ip_b = (const uint8_t *)op->in2;
+    tail_b = cf_out_tail_byte(op);
+    ip_b   = (const uint8_t *)op->in2;
     for (r = 0u; r < out_rows; ++r) {
         uint32_t       idx_u32 = cf_load_le32(ip_b + ((size_t)r * 4u));
-        const uint8_t *srow;
-        uint8_t       *drow;
-
+        uint32_t       c;
         if ((idx_u32 >> 31) != 0u || (vocab_rows != 0u && idx_u32 >= vocab_rows)) {
             return LITENPU_ERR_HAL_DMA;
         }
-        srow = (const uint8_t *)op->in1 + ((size_t)idx_u32 * t_str);
-        drow = (uint8_t *)op->out + ((size_t)r * d_str);
-        cf_memcpy(drow, srow, (size_t)out_c);
-        cf_fill_strided_out_tail(op, drow, out_c, d_str);
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_concat(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t in_h;
-    uint32_t in_w;
-    uint32_t in_c;
-    uint32_t out_h;
-    uint32_t out_w;
-    uint32_t out_c;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t offset;
-    uint32_t b;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-
-    batch  = (op->batch > 0u) ? op->batch : 1u;
-    in_h   = (op->in_h > 0u) ? op->in_h : 1u;
-    in_w   = (op->in_w > 0u) ? op->in_w : 1u;
-    in_c   = op->in_c;
-    out_h  = (op->out_h > 0u) ? op->out_h : in_h;
-    out_w  = (op->out_w > 0u) ? op->out_w : in_w;
-    out_c  = (op->out_c > 0u) ? op->out_c : in_c;
-    offset = op->aux_param;
-    if (in_c == 0u || out_c == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (s_str < in_c || d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * (size_t)in_h * (size_t)in_w * (size_t)s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * (size_t)out_h * (size_t)out_w * (size_t)d_str);
-
-        if (in_h != out_h) {
-            uint64_t m_rows  = (uint64_t)in_h * (uint64_t)in_w;
-            uint64_t row_off = (uint64_t)offset * (uint64_t)out_w;
-            uint64_t m;
-            if (in_w != out_w || in_c != out_c || ((uint64_t)offset + (uint64_t)in_h) > (uint64_t)out_h) {
-                return LITENPU_ERR_BOUNDS;
+        for (c = 0u; c < out_c; ++c) {
+            uint8_t v = 0u;
+            rc = lp_layout_matrix_read_byte(
+                &lay->in1, (const uint8_t *)op->in1, idx_u32, c, &v);
+            if (rc != LITENPU_OK) {
+                return rc;
             }
-            for (m = 0ULL; m < m_rows; ++m) {
-                const uint8_t *srow = src_b + ((size_t)m * (size_t)s_str);
-                uint8_t       *drow = dst_b + ((size_t)(row_off + m) * (size_t)d_str);
-                if (op->lut256 != NULL) {
-                    uint32_t c;
-                    for (c = 0u; c < in_c; ++c) {
-                        drow[c] = op->lut256[srow[c]];
-                    }
-                } else {
-                    cf_memcpy(drow, srow, (size_t)in_c);
-                }
-            }
-        } else if (in_w != out_w) {
-            uint32_t h;
-            if (in_c != out_c || ((uint64_t)offset + (uint64_t)in_w) > (uint64_t)out_w) {
-                return LITENPU_ERR_BOUNDS;
-            }
-            for (h = 0u; h < in_h; ++h) {
-                uint32_t w;
-                for (w = 0u; w < in_w; ++w) {
-                    const uint8_t *srow = src_b + ((((size_t)h * (size_t)in_w) + (size_t)w) * (size_t)s_str);
-                    uint8_t       *drow = dst_b + ((((size_t)h * (size_t)out_w) + (size_t)offset + (size_t)w) * (size_t)d_str);
-                    if (op->lut256 != NULL) {
-                        uint32_t c;
-                        for (c = 0u; c < in_c; ++c) {
-                            drow[c] = op->lut256[srow[c]];
-                        }
-                    } else {
-                        cf_memcpy(drow, srow, (size_t)in_c);
-                    }
-                }
-            }
-        } else {
-            uint64_t m_rows = (uint64_t)out_h * (uint64_t)out_w;
-            uint64_t m;
-            if (((uint64_t)offset + (uint64_t)in_c) > (uint64_t)out_c) {
-                return LITENPU_ERR_BOUNDS;
-            }
-            for (m = 0ULL; m < m_rows; ++m) {
-                const uint8_t *srow = src_b + ((size_t)m * (size_t)s_str);
-                uint8_t       *drow = dst_b + ((size_t)m * (size_t)d_str) + (size_t)offset;
-                if (op->lut256 != NULL) {
-                    uint32_t c;
-                    for (c = 0u; c < in_c; ++c) {
-                        drow[c] = op->lut256[srow[c]];
-                    }
-                } else {
-                    cf_memcpy(drow, srow, (size_t)in_c);
-                }
+            rc = lp_layout_matrix_write_group_byte(
+                &lay->out, (uint8_t *)op->out, r, 0u, c, v);
+            if (rc != LITENPU_OK) {
+                return rc;
             }
         }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_slice(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t in_h;
-    uint32_t in_w;
-    uint32_t in_c;
-    uint32_t out_h;
-    uint32_t out_w;
-    uint32_t out_c;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t start_h;
-    uint32_t start_w;
-    uint32_t start_c;
-    uint32_t step_h;
-    uint32_t step_w;
-    uint32_t step_c;
-    uint32_t b;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    in_h  = (op->in_h > 0u) ? op->in_h : 1u;
-    in_w  = (op->in_w > 0u) ? op->in_w : 1u;
-    in_c  = op->in_c;
-    out_h = (op->out_h > 0u) ? op->out_h : 1u;
-    out_w = (op->out_w > 0u) ? op->out_w : 1u;
-    out_c = op->out_c;
-    if (in_c == 0u || out_c == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (s_str < in_c || d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    start_h = (uint32_t)op->pad_top;
-    start_w = (uint32_t)op->pad_left;
-    start_c = op->aux_param;
-    step_h  = (op->stride_h > 0u) ? (uint32_t)op->stride_h : 1u;
-    step_w  = (op->stride_w > 0u) ? (uint32_t)op->stride_w : 1u;
-    step_c  = (op->dilation_h > 0u) ? (uint32_t)op->dilation_h : 1u;
-    if (((uint64_t)start_h + ((uint64_t)(out_h - 1u) * (uint64_t)step_h)) >= (uint64_t)in_h ||
-        ((uint64_t)start_w + ((uint64_t)(out_w - 1u) * (uint64_t)step_w)) >= (uint64_t)in_w ||
-        ((uint64_t)start_c + ((uint64_t)(out_c - 1u) * (uint64_t)step_c)) >= (uint64_t)in_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-        uint32_t       oh_i;
-
-        for (oh_i = 0u; oh_i < out_h; ++oh_i) {
-            uint32_t ih = start_h + oh_i * step_h;
-            uint32_t ow_i;
-            if (ih >= in_h) {
-                return LITENPU_ERR_BOUNDS;
-            }
-            for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-                uint32_t iw = start_w + ow_i * step_w;
-                const uint8_t *spix;
-                uint8_t       *dpix;
-                if (iw >= in_w) {
-                    return LITENPU_ERR_BOUNDS;
-                }
-                spix = src_b + ((((size_t)ih * in_w) + iw) * s_str);
-                dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                if (step_c == 1u) {
-                    if ((start_c + out_c) > in_c) {
-                        return LITENPU_ERR_BOUNDS;
-                    }
-                    cf_memcpy(dpix, spix + start_c, (size_t)out_c);
-                } else {
-                    uint32_t oc;
-                    for (oc = 0u; oc < out_c; ++oc) {
-                        uint32_t ic = start_c + oc * step_c;
-                        if (ic >= in_c) {
-                            return LITENPU_ERR_BOUNDS;
-                        }
-                        dpix[oc] = spix[ic];
-                    }
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static uint32_t cf_reflect_coord(int32_t idx, uint32_t in_sz)
-{
-    int32_t n = (int32_t)in_sz;
-    if (n <= 1) {
-        return 0u;
-    }
-    while (idx < 0 || idx >= n) {
-        if (idx < 0) {
-            idx = -idx;
-        }
-        if (idx >= n) {
-            idx = (2 * (n - 1)) - idx;
-        }
-    }
-    return (uint32_t)idx;
-}
-
-static int cf_exec_pad(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t in_h;
-    uint32_t in_w;
-    uint32_t in_c;
-    uint32_t out_h;
-    uint32_t out_w;
-    uint32_t out_c;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t pad_t;
-    uint32_t pad_l;
-    uint32_t pad_c0;
-    uint8_t  pad_b8;
-    uint8_t  pad_mode;
-    uint32_t b;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-
-    batch    = (op->batch > 0u) ? op->batch : 1u;
-    in_h     = (op->in_h > 0u) ? op->in_h : 1u;
-    in_w     = (op->in_w > 0u) ? op->in_w : 1u;
-    in_c     = op->in_c;
-    out_h    = (op->out_h > 0u) ? op->out_h : 1u;
-    out_w    = (op->out_w > 0u) ? op->out_w : 1u;
-    out_c    = op->out_c;
-    pad_t    = (uint32_t)op->pad_top;
-    pad_l    = (uint32_t)op->pad_left;
-    pad_c0   = op->aux_param;
-    pad_b8   = (uint8_t)op->in1_zp;
-    pad_mode = op->pad_mode;
-    if (in_c == 0u || out_c == 0u ||
-        pad_mode > (uint8_t)LITENPU_PAD_MODE_REFLECT ||
-        ((uint64_t)pad_c0 + (uint64_t)in_c) > (uint64_t)out_c ||
-        ((uint64_t)pad_t  + (uint64_t)in_h) > (uint64_t)out_h ||
-        ((uint64_t)pad_l  + (uint64_t)in_w) > (uint64_t)out_w) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (s_str < in_c || d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-
-        if (pad_mode == (uint8_t)LITENPU_PAD_MODE_EDGE ||
-            pad_mode == (uint8_t)LITENPU_PAD_MODE_REFLECT) {
-            uint32_t oh_i;
-            for (oh_i = 0u; oh_i < out_h; ++oh_i) {
-                int32_t  rel_h = (int32_t)oh_i - (int32_t)pad_t;
-                uint32_t ih    = (pad_mode == (uint8_t)LITENPU_PAD_MODE_EDGE)
-                    ? (uint32_t)((rel_h < 0) ? 0 : ((rel_h >= (int32_t)in_h) ? ((int32_t)in_h - 1) : rel_h))
-                    : cf_reflect_coord(rel_h, in_h);
-                uint32_t ow_i;
-                for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-                    int32_t  rel_w = (int32_t)ow_i - (int32_t)pad_l;
-                    uint32_t iw    = (pad_mode == (uint8_t)LITENPU_PAD_MODE_EDGE)
-                        ? (uint32_t)((rel_w < 0) ? 0 : ((rel_w >= (int32_t)in_w) ? ((int32_t)in_w - 1) : rel_w))
-                        : cf_reflect_coord(rel_w, in_w);
-                    const uint8_t *spix = src_b + ((((size_t)ih * in_w) + iw) * s_str);
-                    uint8_t       *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                    if (pad_c0 > 0u) {
-                        cf_memset(dpix, pad_b8, (size_t)pad_c0);
-                    }
-                    cf_memcpy(dpix + pad_c0, spix, (size_t)in_c);
-                    if ((pad_c0 + in_c) < out_c) {
-                        cf_memset(dpix + pad_c0 + in_c, pad_b8, (size_t)(out_c - (pad_c0 + in_c)));
-                    }
-                }
-            }
-        } else {
-            uint64_t total_out_rows = (uint64_t)out_h * (uint64_t)out_w;
-            uint64_t m;
-            uint32_t ih;
-
-            for (m = 0ULL; m < total_out_rows; ++m) {
-                cf_memset(dst_b + ((size_t)m * (size_t)d_str), pad_b8, (size_t)out_c);
-            }
-            for (ih = 0u; ih < in_h; ++ih) {
-                uint32_t oh_i = ih + pad_t;
-                uint32_t iw;
-                for (iw = 0u; iw < in_w; ++iw) {
-                    uint32_t       ow_i = iw + pad_l;
-                    const uint8_t *spix = src_b + ((((size_t)ih * in_w) + iw) * s_str);
-                    uint8_t       *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str) + pad_c0;
-                    cf_memcpy(dpix, spix, (size_t)in_c);
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_resize_nearest(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t in_h;
-    uint32_t in_w;
-    uint32_t in_c;
-    uint32_t out_h;
-    uint32_t out_w;
-    uint32_t out_c;
-    uint32_t sh;
-    uint32_t sw;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t b;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    in_h  = op->in_h;
-    in_w  = op->in_w;
-    in_c  = op->in_c;
-    out_h = op->out_h;
-    out_w = op->out_w;
-    out_c = (op->out_c > 0u) ? op->out_c : in_c;
-    if (in_h == 0u || in_w == 0u || in_c == 0u || in_c != out_c || out_h == 0u || out_w == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    sh = (op->stride_h > 0u) ? (uint32_t)op->stride_h : (out_h / in_h);
-    sw = (op->stride_w > 0u) ? (uint32_t)op->stride_w : (out_w / in_w);
-    if (sh == 0u || sw == 0u ||
-        ((uint64_t)in_h * (uint64_t)sh) != (uint64_t)out_h ||
-        ((uint64_t)in_w * (uint64_t)sw) != (uint64_t)out_w) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (s_str < in_c || d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-        uint32_t       ih;
-
-        for (ih = 0u; ih < in_h; ++ih) {
-            uint32_t rh;
-            for (rh = 0u; rh < sh; ++rh) {
-                uint32_t oh_i = ih * sh + rh;
-                uint32_t iw;
-                for (iw = 0u; iw < in_w; ++iw) {
-                    const uint8_t *spix = src_b + ((((size_t)ih * in_w) + iw) * s_str);
-                    uint32_t       rw;
-                    for (rw = 0u; rw < sw; ++rw) {
-                        uint32_t ow_i = iw * sw + rw;
-                        uint8_t *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                        cf_memcpy(dpix, spix, (size_t)out_c);
-                    }
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static uint32_t cf_resize_coord_q16(uint32_t out_i, uint32_t in_sz, uint32_t out_sz, uint8_t coord_mode)
-{
-    uint64_t num;
-    int64_t  q16;
-    int64_t  max_q16;
-
-    if (in_sz <= 1u || out_sz == 0u) {
-        return 0u;
-    }
-    max_q16 = (int64_t)((uint64_t)(in_sz - 1u) << 16);
-    if (coord_mode == (uint8_t)LITENPU_RESIZE_COORD_ALIGN_CORNERS) {
-        if (out_sz <= 1u) {
-            return 0u;
-        }
-        num = (uint64_t)out_i * (uint64_t)(in_sz - 1u) * 65536ULL;
-        q16 = (int64_t)cf_udiv64(num, (uint64_t)(out_sz - 1u), NULL);
-    } else if (coord_mode == (uint8_t)LITENPU_RESIZE_COORD_ASYMMETRIC) {
-        num = (uint64_t)out_i * (uint64_t)in_sz * 65536ULL;
-        q16 = (int64_t)cf_udiv64(num, (uint64_t)out_sz, NULL);
-    } else {
-        num = ((uint64_t)out_i * 2ULL + 1ULL) * (uint64_t)in_sz * 32768ULL;
-        q16 = (int64_t)cf_udiv64(num, (uint64_t)out_sz, NULL) - 32768LL;
-    }
-    if (q16 < 0) {
-        return 0u;
-    }
-    if (q16 > max_q16) {
-        return (uint32_t)max_q16;
-    }
-    return (uint32_t)q16;
-}
-
-static int cf_exec_conv_transpose2d(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t in_h;
-    uint32_t in_w;
-    uint32_t in_c;
-    uint32_t out_h;
-    uint32_t out_w;
-    uint32_t out_c;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t sh;
-    uint32_t sw;
-    uint32_t b;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    in_h  = op->in_h;
-    in_w  = op->in_w;
-    in_c  = op->in_c;
-    out_h = op->out_h;
-    out_w = op->out_w;
-    out_c = op->out_c;
-    if (in_h == 0u || in_w == 0u || in_c == 0u || out_h == 0u || out_w == 0u || out_c == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (s_str < in_c || d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    sh = (op->stride_h > 0u) ? (uint32_t)op->stride_h : 1u;
-    sw = (op->stride_w > 0u) ? (uint32_t)op->stride_w : 1u;
-
-    if (op->deconv_interleave) {
-        uint32_t crop_t = (uint32_t)op->pad_top;
-        uint32_t crop_l = (uint32_t)op->pad_left;
-        uint8_t  zp_b   = (uint8_t)op->out_zp;
-        if (in_c != (sh * sw * out_c)) {
-            return LITENPU_ERR_BOUNDS;
-        }
-        for (b = 0u; b < batch; ++b) {
-            const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-            uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-            uint32_t       m_out = out_h * out_w;
-            uint32_t       m_i;
-            uint32_t       ih;
-
-            for (m_i = 0u; m_i < m_out; ++m_i) {
-                uint8_t *drow = dst_b + ((size_t)m_i * d_str);
-                cf_memset(drow, zp_b, (size_t)out_c);
-                cf_fill_strided_out_tail(op, drow, out_c, d_str);
-            }
-            for (ih = 0u; ih < in_h; ++ih) {
-                uint32_t iw;
-                for (iw = 0u; iw < in_w; ++iw) {
-                    const uint8_t *spix = src_b + ((((size_t)ih * in_w) + iw) * s_str);
-                    uint32_t       rh;
-                    for (rh = 0u; rh < sh; ++rh) {
-                        uint32_t gh = ih * sh + rh;
-                        uint32_t rw;
-                        if (gh < crop_t || (gh - crop_t) >= out_h) {
-                            continue;
-                        }
-                        for (rw = 0u; rw < sw; ++rw) {
-                            uint32_t gw = iw * sw + rw;
-                            if (gw >= crop_l && (gw - crop_l) < out_w) {
-                                uint32_t oh_i = gh - crop_t;
-                                uint32_t ow_i = gw - crop_l;
-                                const uint8_t *sub_s = spix + ((size_t)(rh * sw + rw) * out_c);
-                                uint8_t       *dpix  = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                                cf_memcpy(dpix, sub_s, (size_t)out_c);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return LITENPU_OK;
-    }
-
-    if (op->weights == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype) ||
-        !cf_is_valid_w_dtype(op->w_dtype)) {
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
-    }
-
-    {
-        uint32_t groups   = (op->groups > 0u) ? op->groups : 1u;
-        uint32_t kh       = (op->kh > 0u) ? (uint32_t)op->kh : 1u;
-        uint32_t kw       = (op->kw > 0u) ? (uint32_t)op->kw : 1u;
-        uint32_t dh       = (op->dilation_h > 0u) ? (uint32_t)op->dilation_h : 1u;
-        uint32_t dw       = (op->dilation_w > 0u) ? (uint32_t)op->dilation_w : 1u;
-        int32_t  pad_t    = (int32_t)op->pad_top;
-        int32_t  pad_l    = (int32_t)op->pad_left;
-        uint32_t c_in_g;
-        uint32_t c_out_g;
-        uint32_t k_per_oc;
-        bool     in_is_u8 = (op->in1_dtype == LITENPU_DTYPE_UINT8);
-        bool     w_is_u8  = (op->w_dtype == LITENPU_DTYPE_UINT8);
-        bool     w_is_4b  = cf_is_w4_dtype(op->w_dtype);
-        bool     w_is_u4  = (op->w_dtype == LITENPU_DTYPE_UINT4);
-        bool     grp_q    = (op->group_size > 0u);
-        int32_t  zx_s8    = (int32_t)(int8_t)(in_is_u8 ? ((uint8_t)op->in1_zp ^ 0x80u) : (uint8_t)op->in1_zp);
-        bool     out_is_u8;
-        int8_t   zp_s8;
-        int16_t  cmin_s;
-        int16_t  cmax_s;
-        uint32_t nib_bytes;
-        uint32_t hdr_b;
-        uint32_t oc_stride;
-
-        if ((in_c % groups) != 0u || (out_c % groups) != 0u) {
-            return LITENPU_ERR_BOUNDS;
-        }
-        c_in_g    = in_c / groups;
-        c_out_g   = out_c / groups;
-        k_per_oc  = kh * kw * c_in_g;
-        if (grp_q && !w_is_4b) {
-            return LITENPU_ERR_INVALID_ARG;
-        }
-        nib_bytes = (k_per_oc + 1u) / 2u;
-        hdr_b     = grp_q ? (((k_per_oc + op->group_size - 1u) / op->group_size) * 2u) : 0u;
-        oc_stride = w_is_4b ? (hdr_b + nib_bytes) : k_per_oc;
-        cf_setup_out_quant(op, &out_is_u8, &zp_s8, &cmin_s, &cmax_s);
-
-        for (b = 0u; b < batch; ++b) {
-            const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-            uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-            uint32_t       oh_i;
-
-            for (oh_i = 0u; oh_i < out_h; ++oh_i) {
-                uint32_t ow_i;
-                for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-                    uint8_t *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                    uint32_t g;
-
-                    for (g = 0u; g < groups; ++g) {
-                        uint32_t oc_g;
-                        for (oc_g = 0u; oc_g < c_out_g; ++oc_g) {
-                            uint32_t                   oc     = g * c_out_g + oc_g;
-                            litenpu_channel_epilogue_t epi    = cf_get_epi(op, oc);
-                            int32_t                    wzp_ch = (op->asym_w_zp && !grp_q) ? (int32_t)epi.w_zp : 0;
-                            const uint8_t             *w_oc   = (const uint8_t *)op->weights + ((size_t)oc * oc_stride);
-                            int32_t                    w_sum  = 0;
-                            int32_t                    acc    = 0;
-                            uint32_t                   k_i;
-
-                            for (k_i = 0u; k_i < k_per_oc; ++k_i) {
-                                int32_t w_eff;
-                                if (w_is_4b) {
-                                    uint8_t pb  = w_oc[hdr_b + (k_i >> 1)];
-                                    uint8_t nib = ((k_i & 1u) != 0u) ? (uint8_t)(pb >> 4) : (uint8_t)(pb & 0x0Fu);
-                                    int32_t ws4 = cf_decode_nibble_s4(nib, w_is_u4);
-                                    if (grp_q) {
-                                        uint32_t g_col  = k_i / op->group_size;
-                                        uint32_t gm     = 0u;
-                                        int32_t  gz     = 0;
-                                        cf_decode_group_param_u16(w_oc + ((size_t)g_col * 2u), &gm, &gz);
-                                        w_eff = (ws4 - gz) * (int32_t)gm;
-                                    } else {
-                                        w_eff = ws4 - wzp_ch;
-                                    }
-                                } else {
-                                    uint8_t raw_w = w_oc[k_i];
-                                    int32_t ws8   = (int32_t)(int8_t)(w_is_u8 ? (uint8_t)(raw_w ^ 0x80u) : raw_w);
-                                    w_eff = ws8 - wzp_ch;
-                                }
-                                w_sum += w_eff;
-                            }
-                            acc = (int32_t)((uint32_t)zx_s8 * (uint32_t)w_sum);
-
-                            {
-                                uint32_t kh_i;
-                                for (kh_i = 0u; kh_i < kh; ++kh_i) {
-                                    int32_t th = (int32_t)oh_i + pad_t - (int32_t)(kh_i * dh);
-                                    uint32_t ih;
-                                    uint32_t kw_i;
-                                    if (th < 0 || ((uint32_t)th % sh) != 0u) {
-                                        continue;
-                                    }
-                                    ih = (uint32_t)th / sh;
-                                    if (ih >= in_h) {
-                                        continue;
-                                    }
-                                    for (kw_i = 0u; kw_i < kw; ++kw_i) {
-                                        int32_t tw = (int32_t)ow_i + pad_l - (int32_t)(kw_i * dw);
-                                        uint32_t iw;
-                                        const uint8_t *spix;
-                                        uint32_t k_tap;
-                                        uint32_t ic;
-                                        if (tw < 0 || ((uint32_t)tw % sw) != 0u) {
-                                            continue;
-                                        }
-                                        iw = (uint32_t)tw / sw;
-                                        if (iw >= in_w) {
-                                            continue;
-                                        }
-                                        spix  = src_b + ((((size_t)ih * in_w) + iw) * s_str) + (g * c_in_g);
-                                        k_tap = (kh_i * kw + kw_i) * c_in_g;
-                                        for (ic = 0u; ic < c_in_g; ++ic) {
-                                            uint32_t k_idx = k_tap + ic;
-                                            uint8_t  rx    = spix[ic];
-                                            int32_t  xs    = (int32_t)(int8_t)(in_is_u8 ? (uint8_t)(rx ^ 0x80u) : rx);
-                                            int32_t  x_zc  = xs - zx_s8;
-                                            int32_t  w_eff;
-                                            if (w_is_4b) {
-                                                uint8_t pb  = w_oc[hdr_b + (k_idx >> 1)];
-                                                uint8_t nib = ((k_idx & 1u) != 0u) ? (uint8_t)(pb >> 4) : (uint8_t)(pb & 0x0Fu);
-                                                int32_t ws4 = cf_decode_nibble_s4(nib, w_is_u4);
-                                                if (grp_q) {
-                                                    uint32_t g_col = k_idx / op->group_size;
-                                                    uint32_t gm    = 0u;
-                                                    int32_t  gz    = 0;
-                                                    cf_decode_group_param_u16(w_oc + ((size_t)g_col * 2u), &gm, &gz);
-                                                    w_eff = (ws4 - gz) * (int32_t)gm;
-                                                } else {
-                                                    w_eff = ws4 - wzp_ch;
-                                                }
-                                            } else {
-                                                uint8_t raw_w = w_oc[k_idx];
-                                                int32_t ws8   = (int32_t)(int8_t)(w_is_u8 ? (uint8_t)(raw_w ^ 0x80u) : raw_w);
-                                                w_eff = ws8 - wzp_ch;
-                                            }
-                                            acc = (int32_t)((uint32_t)acc + (uint32_t)(x_zc * w_eff));
-                                        }
-                                    }
-                                }
-                            }
-
-                            {
-                                int8_t  q_s8  = cf_requantize_scalar(acc, epi.effective_bias, epi.mult, epi.rshift, zp_s8, cmin_s, cmax_s);
-                                uint8_t pre_b = out_is_u8 ? (uint8_t)((uint8_t)q_s8 ^ 0x80u) : (uint8_t)q_s8;
-                                dpix[oc] = (op->lut256 != NULL) ? op->lut256[pre_b] : pre_b;
-                            }
-                        }
-                    }
-                    cf_fill_strided_out_tail(op, dpix, out_c, d_str);
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_flatten_reshape(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t oh;
-    uint32_t ow;
-    uint32_t oc;
-    size_t   elem_b;
-    size_t   nbytes;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (op->in1 == op->out) {
-        return LITENPU_OK;
-    }
-    batch  = (op->batch > 0u) ? op->batch : 1u;
-    oh     = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow     = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
-    oc     = (op->out_c > 0u) ? op->out_c : op->in_c;
-    elem_b = (op->in1_dtype == LITENPU_DTYPE_INT32) ? 4u : 1u;
-    nbytes = (size_t)batch * oh * ow * oc * elem_b;
-    cf_memcpy(op->out, op->in1, nbytes);
-    return LITENPU_OK;
-}
-
-static int cf_exec_argmax(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t ih;
-    uint32_t iw;
-    uint32_t m_rows;
-    uint32_t ch;
-    uint32_t s_str;
-    bool     in_is_u8;
-    bool     out_i32;
-    uint32_t m;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (!cf_is_valid_act_dtype(op->in1_dtype)) {
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
-    }
-
-    batch  = (op->batch > 0u) ? op->batch : 1u;
-    ih     = (op->in_h > 0u) ? op->in_h : 1u;
-    iw     = (op->in_w > 0u) ? op->in_w : 1u;
-    m_rows = batch * ih * iw;
-    ch     = op->in_c;
-    if (ch == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    if (s_str < ch) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    in_is_u8 = (op->in1_dtype == LITENPU_DTYPE_UINT8);
-    out_i32  = (op->out_dtype == LITENPU_DTYPE_INT32) || op->argmax_out_i32;
-
-    for (m = 0u; m < m_rows; ++m) {
-        const uint8_t *row      = (const uint8_t *)op->in1 + ((size_t)m * s_str);
-        int32_t        best_val = cf_decode_elem(row[0], in_is_u8);
-        uint32_t       best_idx = 0u;
-        uint32_t       c;
-        for (c = 1u; c < ch; ++c) {
-            int32_t v = cf_decode_elem(row[c], in_is_u8);
-            if (v > best_val) {
-                best_val = v;
-                best_idx = c;
-            }
-        }
-        if (out_i32) {
-            cf_store_le32((uint8_t *)op->out + ((size_t)m * 4u), best_idx);
-        } else {
-            ((int8_t *)op->out)[m] = (int8_t)((best_idx > 127u) ? 127u : best_idx);
-        }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_resize_bilinear(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t in_h;
-    uint32_t in_w;
-    uint32_t ch;
-    uint32_t out_h;
-    uint32_t out_w;
-    uint32_t s_str;
-    uint32_t d_str;
-    bool     is_bilinear;
-    uint8_t  coord_mode;
-    bool     in_is_u8;
-    bool     out_is_u8;
-    int32_t  out_zp_v;
-    bool     do_req;
-    litenpu_channel_epilogue_t epi;
-    uint32_t b;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype)) {
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
-    }
-
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    in_h  = op->in_h;
-    in_w  = op->in_w;
-    ch    = op->in_c;
-    out_h = op->out_h;
-    out_w = op->out_w;
-    if (in_h == 0u || in_w == 0u || ch == 0u || op->out_c == 0u || op->out_c != ch ||
-        out_h == 0u || out_w == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s_str < ch || d_str < ch) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    is_bilinear = ((op->resize_mode & (uint8_t)LITENPU_RESIZE_MODE_BILINEAR) != 0u);
-    coord_mode  = (uint8_t)(op->resize_mode & (uint8_t)~LITENPU_RESIZE_MODE_BILINEAR);
-    in_is_u8    = (op->in1_dtype == LITENPU_DTYPE_UINT8);
-    out_is_u8   = (op->out_dtype == LITENPU_DTYPE_UINT8);
-    out_zp_v    = out_is_u8 ? (int32_t)(uint8_t)op->out_zp : op->out_zp;
-    do_req      = op->resize_requant && (op->epilogue != NULL);
-    epi.effective_bias = -(in_is_u8 ? (int32_t)(uint8_t)op->in1_zp : op->in1_zp);
-    epi.mult           = 1;
-    epi.rshift         = 0u;
-    epi.w_zp           = 0;
-    epi.reserved[0]    = 0u;
-    epi.reserved[1]    = 0u;
-    if (do_req) {
-        epi = cf_load_epilogue(op->epilogue);
-    }
-
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-        uint32_t       oh_i;
-
-        for (oh_i = 0u; oh_i < out_h; ++oh_i) {
-            uint32_t y_q16 = cf_resize_coord_q16(oh_i, in_h, out_h, coord_mode);
-            uint32_t ow_i;
-
-            for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-                uint32_t x_q16 = cf_resize_coord_q16(ow_i, in_w, out_w, coord_mode);
-                uint8_t *dpix  = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-
-                if (is_bilinear) {
-                    uint32_t y0   = y_q16 >> 16;
-                    uint32_t y1   = ((y0 + 1u) < in_h) ? (y0 + 1u) : (in_h - 1u);
-                    int64_t  wy   = (int64_t)(y_q16 & 0xFFFFu);
-                    int64_t  w0_y = 65536LL - wy;
-                    uint32_t x0   = x_q16 >> 16;
-                    uint32_t x1   = ((x0 + 1u) < in_w) ? (x0 + 1u) : (in_w - 1u);
-                    int64_t  wx   = (int64_t)(x_q16 & 0xFFFFu);
-                    int64_t  w0_x = 65536LL - wx;
-                    const uint8_t *p00 = src_b + ((((size_t)y0 * in_w) + x0) * s_str);
-                    const uint8_t *p01 = src_b + ((((size_t)y0 * in_w) + x1) * s_str);
-                    const uint8_t *p10 = src_b + ((((size_t)y1 * in_w) + x0) * s_str);
-                    const uint8_t *p11 = src_b + ((((size_t)y1 * in_w) + x1) * s_str);
-                    uint32_t c;
-
-                    for (c = 0u; c < ch; ++c) {
-                        int64_t v00  = (int64_t)cf_decode_elem(p00[c], in_is_u8);
-                        int64_t v01  = (int64_t)cf_decode_elem(p01[c], in_is_u8);
-                        int64_t v10  = (int64_t)cf_decode_elem(p10[c], in_is_u8);
-                        int64_t v11  = (int64_t)cf_decode_elem(p11[c], in_is_u8);
-                        int64_t row0 = (((v00 * w0_x) + (v01 * wx)) + 32768LL) >> 16;
-                        int64_t row1 = (((v10 * w0_x) + (v11 * wx)) + 32768LL) >> 16;
-                        int64_t outv = (((row0 * w0_y) + (row1 * wy)) + 32768LL) >> 16;
-                        if (do_req) {
-                            dpix[c] = cf_requantize_to_byte(
-                                (int32_t)outv, epi.effective_bias, epi.mult, epi.rshift,
-                                out_zp_v, op->clamp_min, op->clamp_max);
-                        } else {
-                            if (outv < (int64_t)op->clamp_min) {
-                                outv = (int64_t)op->clamp_min;
-                            }
-                            if (outv > (int64_t)op->clamp_max) {
-                                outv = (int64_t)op->clamp_max;
-                            }
-                            dpix[c] = (uint8_t)(int32_t)outv;
-                        }
-                    }
-                } else {
-                    uint32_t yi = (coord_mode == (uint8_t)LITENPU_RESIZE_COORD_ASYMMETRIC)
-                        ? (y_q16 >> 16)
-                        : ((y_q16 + 32768u) >> 16);
-                    uint32_t xi = (coord_mode == (uint8_t)LITENPU_RESIZE_COORD_ASYMMETRIC)
-                        ? (x_q16 >> 16)
-                        : ((x_q16 + 32768u) >> 16);
-                    const uint8_t *spix;
-                    uint32_t c;
-                    if (yi >= in_h) {
-                        yi = in_h - 1u;
-                    }
-                    if (xi >= in_w) {
-                        xi = in_w - 1u;
-                    }
-                    spix = src_b + ((((size_t)yi * in_w) + xi) * s_str);
-                    for (c = 0u; c < ch; ++c) {
-                        int32_t v = cf_decode_elem(spix[c], in_is_u8);
-                        if (do_req) {
-                            dpix[c] = cf_requantize_to_byte(
-                                v, epi.effective_bias, epi.mult, epi.rshift,
-                                out_zp_v, op->clamp_min, op->clamp_max);
-                        } else {
-                            if (v < op->clamp_min) {
-                                v = op->clamp_min;
-                            }
-                            if (v > op->clamp_max) {
-                                v = op->clamp_max;
-                            }
-                            dpix[c] = (uint8_t)v;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_depth_to_space(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t in_h;
-    uint32_t in_w;
-    uint32_t in_c;
-    uint32_t out_h;
-    uint32_t out_w;
-    uint32_t out_c;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint32_t bs;
-    bool     is_crd;
-    bool     is_s2d;
-    uint32_t b;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-
-    batch  = (op->batch > 0u) ? op->batch : 1u;
-    in_h   = op->in_h;
-    in_w   = op->in_w;
-    in_c   = op->in_c;
-    out_h  = op->out_h;
-    out_w  = op->out_w;
-    out_c  = op->out_c;
-    bs     = (op->blocksize > 0u) ? (uint32_t)op->blocksize : ((op->aux_param > 0u) ? op->aux_param : 1u);
-    is_crd = ((op->d2s_flags & (uint8_t)LITENPU_D2S_FLAG_CRD) != 0u);
-    is_s2d = ((op->d2s_flags & (uint8_t)LITENPU_D2S_FLAG_S2D) != 0u);
-    if (in_h == 0u || in_w == 0u || in_c == 0u || out_h == 0u || out_w == 0u || out_c == 0u || bs == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (s_str < in_c || d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    if (is_s2d) {
-        if ((in_h % bs) != 0u || (in_w % bs) != 0u ||
-            out_h != (in_h / bs) || out_w != (in_w / bs) || out_c != (in_c * bs * bs)) {
-            return LITENPU_ERR_BOUNDS;
-        }
-        for (b = 0u; b < batch; ++b) {
-            const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-            uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-            uint32_t       oh_i;
-            for (oh_i = 0u; oh_i < out_h; ++oh_i) {
-                uint32_t ow_i;
-                for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-                    uint8_t *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                    uint32_t rh;
-                    for (rh = 0u; rh < bs; ++rh) {
-                        uint32_t ih = oh_i * bs + rh;
-                        uint32_t rw;
-                        for (rw = 0u; rw < bs; ++rw) {
-                            uint32_t       iw   = ow_i * bs + rw;
-                            const uint8_t *spix = src_b + ((((size_t)ih * in_w) + iw) * s_str);
-                            cf_memcpy(dpix + ((size_t)(rh * bs + rw) * in_c), spix, (size_t)in_c);
-                        }
-                    }
-                }
-            }
-        }
-        return LITENPU_OK;
-    }
-
-    if ((in_c % (bs * bs)) != 0u ||
-        out_h != (in_h * bs) || out_w != (in_w * bs) || out_c != (in_c / (bs * bs))) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-        uint32_t       ih;
-        for (ih = 0u; ih < in_h; ++ih) {
-            uint32_t iw;
-            for (iw = 0u; iw < in_w; ++iw) {
-                const uint8_t *spix = src_b + ((((size_t)ih * in_w) + iw) * s_str);
-                uint32_t       rh;
-                for (rh = 0u; rh < bs; ++rh) {
-                    uint32_t oh_i = ih * bs + rh;
-                    uint32_t rw;
-                    for (rw = 0u; rw < bs; ++rw) {
-                        uint32_t ow_i = iw * bs + rw;
-                        uint8_t *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                        uint32_t c;
-                        for (c = 0u; c < out_c; ++c) {
-                            uint32_t sc = is_crd
-                                ? (((c * bs + rh) * bs) + rw)
-                                : ((((rh * bs + rw) * out_c) + c));
-                            dpix[c] = spix[sc];
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_groupnorm(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t       batch;
-    uint32_t       in_h;
-    uint32_t       in_w;
-    uint32_t       in_c;
-    uint32_t       hw;
-    uint32_t       s_str;
-    uint32_t       d_str;
-    uint32_t       g_cnt;
-    uint32_t       c_per_g;
-    uint64_t       n_elems;
-    bool           in_is_u8;
-    bool           out_is_u8;
-    int32_t        in_zp_v;
-    int32_t        out_zp_v;
-    const uint8_t *p_gn;
-    uint32_t       raw_eps;
-    uint32_t       eff_eps;
-    const uint8_t *gb_base;
-    uint32_t       b;
-
-    p_gn = (const uint8_t *)((op->groupnorm_params != NULL) ? op->groupnorm_params : op->weights);
-    if (op->in1 == NULL || op->out == NULL || p_gn == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype)) {
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
-    }
-
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    in_h  = (op->in_h > 0u) ? op->in_h : 1u;
-    in_w  = (op->in_w > 0u) ? op->in_w : 1u;
-    in_c  = (op->in_c > 0u) ? op->in_c : op->out_c;
-    g_cnt = (op->num_groups > 0u) ? (uint32_t)op->num_groups : ((op->aux_param > 0u) ? op->aux_param : 1u);
-    if (in_c == 0u || (op->out_c != 0u && op->out_c != in_c) || (in_c % g_cnt) != 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    hw      = in_h * in_w;
-    c_per_g = in_c / g_cnt;
-    n_elems = (uint64_t)hw * (uint64_t)c_per_g;
-    if (n_elems == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? in_c : op->out_row_stride;
-    if (s_str < in_c || d_str < in_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    in_is_u8  = (op->in1_dtype == LITENPU_DTYPE_UINT8);
-    out_is_u8 = (op->out_dtype == LITENPU_DTYPE_UINT8);
-    in_zp_v   = in_is_u8  ? (int32_t)(uint8_t)op->in1_zp : op->in1_zp;
-    out_zp_v  = out_is_u8 ? (int32_t)(uint8_t)op->out_zp : op->out_zp;
-    raw_eps   = cf_load_le32(p_gn + 0u);
-    eff_eps   = (raw_eps == 0u) ? 1u : raw_eps;
-    gb_base   = p_gn + 16u;
-
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * hw * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * hw * d_str);
-        uint32_t       g;
-
-        for (g = 0u; g < g_cnt; ++g) {
-            uint32_t c0      = g * c_per_g;
-            uint32_t c1      = c0 + c_per_g;
-            int64_t  sum_d   = 0;
-            int64_t  num_m;
-            uint64_t abs_m;
-            uint64_t q_m;
-            int64_t  mean_q8;
-            uint64_t sum_sq  = 0u;
-            uint64_t var_q16;
-            uint64_t std_q16;
-            uint64_t inv_std_q20;
-            uint32_t p;
-
-            for (p = 0u; p < hw; ++p) {
-                const uint8_t *srow = src_b + ((size_t)p * s_str);
-                uint32_t       c;
-                for (c = c0; c < c1; ++c) {
-                    sum_d += (int64_t)(cf_decode_elem(srow[c], in_is_u8) - in_zp_v);
-                }
-            }
-            num_m   = sum_d * 256LL;
-            abs_m   = (num_m >= 0) ? (uint64_t)num_m : (uint64_t)(-num_m);
-            q_m     = cf_udiv64(abs_m + (n_elems >> 1), n_elems, NULL);
-            mean_q8 = (num_m >= 0) ? (int64_t)q_m : -(int64_t)q_m;
-
-            for (p = 0u; p < hw; ++p) {
-                const uint8_t *srow = src_b + ((size_t)p * s_str);
-                uint32_t       c;
-                for (c = c0; c < c1; ++c) {
-                    int64_t  d_c      = (int64_t)(cf_decode_elem(srow[c], in_is_u8) - in_zp_v);
-                    int64_t  diff_q8  = (d_c * 256LL) - mean_q8;
-                    uint64_t abs_diff = (diff_q8 < 0) ? (uint64_t)(-diff_q8) : (uint64_t)diff_q8;
-                    sum_sq += abs_diff * abs_diff;
-                }
-            }
-
-            var_q16 = cf_udiv64(sum_sq + (n_elems >> 1), n_elems, NULL) + (uint64_t)eff_eps;
-            std_q16 = cf_isqrt_u64(var_q16 << 16);
-            if (std_q16 == 0u) {
-                std_q16 = 1u;
-            }
-            inv_std_q20 = cf_udiv64((1ULL << 36) + (std_q16 >> 1), std_q16, NULL);
-
-            for (p = 0u; p < hw; ++p) {
-                const uint8_t *srow = src_b + ((size_t)p * s_str);
-                uint8_t       *drow = dst_b + ((size_t)p * d_str);
-                uint32_t       c;
-                for (c = c0; c < c1; ++c) {
-                    int64_t gamma_q16 = (int64_t)(int32_t)cf_load_le32(gb_base + ((size_t)c * 8u));
-                    int64_t beta_q16  = (int64_t)(int32_t)cf_load_le32(gb_base + ((size_t)c * 8u) + 4u);
-                    int64_t d_c       = (int64_t)(cf_decode_elem(srow[c], in_is_u8) - in_zp_v);
-                    int64_t diff_q8   = (d_c * 256LL) - mean_q8;
-                    int64_t prod_norm = diff_q8 * (int64_t)inv_std_q20;
-                    int64_t norm_q16  = (prod_norm + (1LL << 11)) >> 12;
-                    int64_t acc_q32   = (norm_q16 * gamma_q16) + (beta_q16 * 65536LL);
-                    int64_t q_sc      = ((acc_q32 + (1LL << 31)) >> 32) + (int64_t)out_zp_v;
-                    if (q_sc < (int64_t)op->clamp_min) {
-                        q_sc = (int64_t)op->clamp_min;
-                    }
-                    if (q_sc > (int64_t)op->clamp_max) {
-                        q_sc = (int64_t)op->clamp_max;
-                    }
-                    drow[c] = (uint8_t)(int32_t)q_sc;
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_reduce_op(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t batch;
-    uint32_t in_h;
-    uint32_t in_w;
-    uint32_t in_c;
-    uint32_t out_h;
-    uint32_t out_w;
-    uint32_t out_c;
-    uint32_t s_str;
-    uint32_t d_str;
-    uint8_t  rmode;
-    uint8_t  amask;
-    bool     ax_h;
-    bool     ax_w;
-    bool     ax_c;
-    bool     in_is_u8;
-    bool     out_is_u8;
-    int32_t  out_zp_v;
-    uint64_t count;
-    litenpu_channel_epilogue_t epi;
-    uint32_t b;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype)) {
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
-    }
-
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    in_h  = (op->in_h > 0u) ? op->in_h : 1u;
-    in_w  = (op->in_w > 0u) ? op->in_w : 1u;
-    in_c  = op->in_c;
-    out_h = (op->out_h > 0u) ? op->out_h : 1u;
-    out_w = (op->out_w > 0u) ? op->out_w : 1u;
-    out_c = op->out_c;
-    if (in_c == 0u || out_c == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? in_c : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? out_c : op->out_row_stride;
-    if (s_str < in_c || d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    rmode = op->reduce_mode;
-    amask = op->reduce_axis_mask;
-    ax_h  = ((amask & 1u) != 0u);
-    ax_w  = ((amask & 2u) != 0u);
-    ax_c  = ((amask & 4u) != 0u);
-    count = (uint64_t)(ax_h ? in_h : 1u) * (uint64_t)(ax_w ? in_w : 1u) * (uint64_t)(ax_c ? in_c : 1u);
-
-    in_is_u8  = (op->in1_dtype == LITENPU_DTYPE_UINT8);
-    out_is_u8 = (op->out_dtype == LITENPU_DTYPE_UINT8);
-    out_zp_v  = out_is_u8 ? (int32_t)(uint8_t)op->out_zp : op->out_zp;
-    if (op->epilogue != NULL) {
-        epi = cf_load_epilogue(op->epilogue);
-    } else {
-        int32_t in_zp_v = in_is_u8 ? (int32_t)(uint8_t)op->in1_zp : op->in1_zp;
-        epi.effective_bias = (rmode == (uint8_t)LITENPU_REDUCE_MODE_MEAN || rmode == (uint8_t)LITENPU_REDUCE_MODE_SUM)
-            ? -(int32_t)((int64_t)count * (int64_t)in_zp_v)
-            : -in_zp_v;
-        epi.mult        = 1;
-        epi.rshift      = 0u;
-        epi.w_zp        = 0;
-        epi.reserved[0] = 0u;
-        epi.reserved[1] = 0u;
-    }
-
-    for (b = 0u; b < batch; ++b) {
-        const uint8_t *src_b = (const uint8_t *)op->in1 + ((size_t)b * in_h * in_w * s_str);
-        uint8_t       *dst_b = (uint8_t *)op->out + ((size_t)b * out_h * out_w * d_str);
-        uint32_t       oh_i;
-
-        for (oh_i = 0u; oh_i < out_h; ++oh_i) {
-            uint32_t h_s = ax_h ? 0u : oh_i;
-            uint32_t h_e = ax_h ? in_h : (oh_i + 1u);
-            uint32_t ow_i;
-
-            for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-                uint32_t w_s  = ax_w ? 0u : ow_i;
-                uint32_t w_e  = ax_w ? in_w : (ow_i + 1u);
-                uint8_t *dpix = dst_b + ((((size_t)oh_i * out_w) + ow_i) * d_str);
-                uint32_t oc_i;
-
-                for (oc_i = 0u; oc_i < out_c; ++oc_i) {
-                    uint32_t c_s   = ax_c ? 0u : oc_i;
-                    uint32_t c_e   = ax_c ? in_c : (oc_i + 1u);
-                    int64_t  val   = (rmode == (uint8_t)LITENPU_REDUCE_MODE_MAX)
-                        ? -2147483647LL
-                        : ((rmode == (uint8_t)LITENPU_REDUCE_MODE_MIN) ? 2147483647LL : 0LL);
-                    uint32_t h_i;
-
-                    for (h_i = h_s; h_i < h_e; ++h_i) {
-                        uint32_t w_i;
-                        for (w_i = w_s; w_i < w_e; ++w_i) {
-                            const uint8_t *spix = src_b + ((((size_t)h_i * in_w) + w_i) * s_str);
-                            uint32_t       c_i;
-                            for (c_i = c_s; c_i < c_e; ++c_i) {
-                                int64_t v = (int64_t)cf_decode_elem(spix[c_i], in_is_u8);
-                                if (rmode == (uint8_t)LITENPU_REDUCE_MODE_MAX) {
-                                    if (v > val) {
-                                        val = v;
-                                    }
-                                } else if (rmode == (uint8_t)LITENPU_REDUCE_MODE_MIN) {
-                                    if (v < val) {
-                                        val = v;
-                                    }
-                                } else {
-                                    val += v;
-                                }
-                            }
-                        }
-                    }
-
-                    {
-                        int64_t acc    = val + (int64_t)epi.effective_bias;
-                        uint8_t sh     = (epi.rshift > 62u) ? 0u : epi.rshift;
-                        int64_t prod   = (epi.rshift > 62u) ? 0 : (acc * (int64_t)epi.mult);
-                        int64_t nudged = (sh > 0u) ? (prod + ((int64_t)1 << (sh - 1u))) : prod;
-                        int64_t scaled = ((sh > 0u) ? (nudged >> sh) : nudged) + (int64_t)out_zp_v;
-                        if (scaled < (int64_t)op->clamp_min) {
-                            scaled = (int64_t)op->clamp_min;
-                        }
-                        if (scaled > (int64_t)op->clamp_max) {
-                            scaled = (int64_t)op->clamp_max;
-                        }
-                        dpix[oc_i] = (uint8_t)(int32_t)scaled;
-                    }
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static size_t cf_where_elem_offset(
-    uint32_t h,
-    uint32_t w,
-    uint32_t c,
-    uint32_t out_w,
-    uint32_t bcode,
-    uint32_t row_str,
-    uint32_t elem_b)
-{
-    if (bcode == 1u) {
-        return (size_t)c * elem_b;
-    }
-    if (bcode == 2u) {
-        return (((size_t)h * out_w) + w) * row_str;
-    }
-    if (bcode == 3u) {
-        return 0u;
-    }
-    return ((((size_t)h * out_w) + w) * row_str) + ((size_t)c * elem_b);
-}
-
-static int cf_exec_where_select(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t       batch;
-    uint32_t       out_h;
-    uint32_t       out_w;
-    uint32_t       out_c;
-    uint8_t        sflags;
-    uint16_t       bmask;
-    uint32_t       cond_bcast;
-    uint32_t       x_bcast;
-    uint32_t       y_bcast;
-    bool           cond_i32;
-    bool           x_scalar;
-    bool           y_scalar;
-    uint32_t       cond_eb;
-    uint32_t       cond_c;
-    uint32_t       c_str;
-    uint32_t       x_c;
-    uint32_t       x_str;
-    uint32_t       y_c;
-    uint32_t       y_str;
-    uint32_t       d_str;
-    const uint8_t *cond_p;
-    const uint8_t *x_p;
-    const uint8_t *y_p;
-    uint32_t       h;
-
-    if (op->in1 == NULL || op->out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    sflags   = op->where_sflags;
-    x_scalar = ((sflags & 1u) != 0u);
-    y_scalar = ((sflags & 2u) != 0u);
-    cond_i32 = ((sflags & 4u) != 0u);
-    if ((!x_scalar && op->in2 == NULL) || (!y_scalar && op->where_y == NULL)) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-
-    batch = (op->batch > 0u) ? op->batch : 1u;
-    out_h = (op->out_h > 0u) ? op->out_h : 1u;
-    out_w = (op->out_w > 0u) ? op->out_w : 1u;
-    out_c = op->out_c;
-    if (out_c == 0u) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    bmask      = op->where_bcast_mask;
-    cond_bcast = (uint32_t)(bmask & 0x3u);
-    x_bcast    = (uint32_t)((bmask >> 2) & 0x3u);
-    y_bcast    = (uint32_t)((bmask >> 4) & 0x3u);
-
-    cond_eb = cond_i32 ? 4u : 1u;
-    cond_c  = (cond_bcast == 2u || cond_bcast == 3u) ? 1u : out_c;
-    c_str   = (op->in1_row_stride > (cond_c * cond_eb)) ? op->in1_row_stride : (cond_c * cond_eb);
-
-    x_c     = (x_bcast == 2u || x_bcast == 3u) ? 1u : out_c;
-    x_str   = (op->in2_row_stride > 0u) ? op->in2_row_stride : x_c;
-    y_c     = (y_bcast == 2u || y_bcast == 3u) ? 1u : out_c;
-    y_str   = (op->where_y_row_stride > 0u) ? op->where_y_row_stride : y_c;
-    d_str   = (op->out_row_stride > 0u) ? op->out_row_stride : out_c;
-    if (d_str < out_c) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    cond_p = (const uint8_t *)op->in1;
-    x_p    = (const uint8_t *)op->in2;
-    y_p    = (const uint8_t *)op->where_y;
-
-    for (h = 0u; h < (batch * out_h); ++h) {
-        uint32_t ow_i;
-        for (ow_i = 0u; ow_i < out_w; ++ow_i) {
-            uint8_t *dpix = (uint8_t *)op->out + ((((size_t)h * out_w) + ow_i) * d_str);
-            uint32_t c;
-            for (c = 0u; c < out_c; ++c) {
-                size_t coff = cf_where_elem_offset(h, ow_i, c, out_w, cond_bcast, c_str, cond_eb);
-                bool   pick_x = cond_i32 ? (cf_load_le32(cond_p + coff) != 0u) : (cond_p[coff] != 0u);
-                if (pick_x) {
-                    uint8_t xv;
-                    if (x_scalar) {
-                        xv = op->where_x_scalar_b;
-                    } else {
-                        size_t xoff = cf_where_elem_offset(h, ow_i, c, out_w, x_bcast, x_str, 1u);
-                        xv = x_p[xoff];
-                        if (op->lut256 != NULL) {
-                            xv = op->lut256[xv];
-                        }
-                    }
-                    dpix[c] = xv;
-                } else {
-                    uint8_t yv;
-                    if (y_scalar) {
-                        yv = op->where_y_scalar_b;
-                    } else {
-                        size_t yoff = cf_where_elem_offset(h, ow_i, c, out_w, y_bcast, y_str, 1u);
-                        yv = y_p[yoff];
-                        if (op->where_y_lut256 != NULL) {
-                            yv = op->where_y_lut256[yv];
-                        }
-                    }
-                    dpix[c] = yv;
-                }
-            }
-        }
-    }
-    return LITENPU_OK;
-}
-
-static int cf_exec_prelu(const litenpu_cpu_op_desc_t *op)
-{
-    uint32_t       batch;
-    uint32_t       oh;
-    uint32_t       ow;
-    uint32_t       m_rows;
-    uint32_t       ch;
-    uint32_t       s_str;
-    uint32_t       d_str;
-    bool           in_is_u8;
-    bool           out_is_u8;
-    int64_t        eff_in_zp;
-    int64_t        out_zp_v;
-    int64_t        pos_mult;
-    uint8_t        pos_rsh;
-    int64_t        rnd_pos;
-    const uint8_t *slopes_raw;
-    uint32_t       m;
-
-    slopes_raw = (const uint8_t *)((op->prelu_slopes_q16 != NULL) ? (const void *)op->prelu_slopes_q16 : op->weights);
-    if (op->in1 == NULL || op->out == NULL || slopes_raw == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (!cf_is_valid_act_dtype(op->in1_dtype) || !cf_is_valid_act_dtype(op->out_dtype)) {
-        return LITENPU_ERR_UNSUPPORTED_DTYPE;
-    }
-
-    batch  = (op->batch > 0u) ? op->batch : 1u;
-    oh     = (op->out_h > 0u) ? op->out_h : ((op->in_h > 0u) ? op->in_h : 1u);
-    ow     = (op->out_w > 0u) ? op->out_w : ((op->in_w > 0u) ? op->in_w : 1u);
-    m_rows = batch * oh * ow;
-    ch     = (op->out_c > 0u) ? op->out_c : op->in_c;
-    if (ch == 0u || (op->in_c != 0u && op->in_c != ch)) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    s_str = (op->in1_row_stride == 0u) ? ch : op->in1_row_stride;
-    d_str = (op->out_row_stride == 0u) ? ch : op->out_row_stride;
-    if (s_str < ch || d_str < ch) {
-        return LITENPU_ERR_BOUNDS;
-    }
-
-    in_is_u8  = (op->in1_dtype == LITENPU_DTYPE_UINT8);
-    out_is_u8 = (op->out_dtype == LITENPU_DTYPE_UINT8);
-    out_zp_v  = (int64_t)(out_is_u8 ? (int32_t)(uint8_t)op->out_zp : op->out_zp);
-    if (op->epilogue != NULL) {
-        litenpu_channel_epilogue_t rec = cf_load_epilogue(op->epilogue);
-        eff_in_zp = -(int64_t)rec.effective_bias;
-        pos_mult  = (int64_t)rec.mult;
-        pos_rsh   = rec.rshift;
-    } else {
-        eff_in_zp = (int64_t)(in_is_u8 ? (int32_t)(uint8_t)op->in1_zp : op->in1_zp);
-        pos_mult  = 1;
-        pos_rsh   = 0u;
-    }
-    rnd_pos = (pos_rsh > 0u) ? ((int64_t)1 << (pos_rsh - 1u)) : 0;
-
-    for (m = 0u; m < m_rows; ++m) {
-        const uint8_t *srow = (const uint8_t *)op->in1 + ((size_t)m * s_str);
-        uint8_t       *drow = (uint8_t *)op->out + ((size_t)m * d_str);
-        uint32_t       c;
-        for (c = 0u; c < ch; ++c) {
-            int64_t d = (int64_t)cf_decode_elem(srow[c], in_is_u8) - eff_in_zp;
-            int64_t q_val;
-            if (d >= 0) {
-                int64_t prod = d * pos_mult;
-                q_val = ((pos_rsh > 0u) ? ((prod + rnd_pos) >> pos_rsh) : prod) + out_zp_v;
-            } else {
-                int64_t sl_q16 = (int64_t)(int32_t)cf_load_le32(slopes_raw + ((size_t)c * 4u));
-                if (pos_rsh <= 46u) {
-                    uint8_t rsh_neg = (uint8_t)(pos_rsh + 16u);
-                    int64_t rnd_neg = (rsh_neg > 0u) ? ((int64_t)1 << (rsh_neg - 1u)) : 0;
-                    int64_t prod    = (d * sl_q16) * pos_mult;
-                    q_val = ((rsh_neg > 0u) ? ((prod + rnd_neg) >> rsh_neg) : prod) + out_zp_v;
-                } else {
-                    int64_t d_sl = ((d * sl_q16) + 32768LL) >> 16;
-                    int64_t prod = d_sl * pos_mult;
-                    q_val = ((pos_rsh > 0u) ? ((prod + rnd_pos) >> pos_rsh) : prod) + out_zp_v;
-                }
-            }
-            if (q_val < (int64_t)op->clamp_min) {
-                q_val = (int64_t)op->clamp_min;
-            }
-            if (q_val > (int64_t)op->clamp_max) {
-                q_val = (int64_t)op->clamp_max;
-            }
-            drow[c] = (uint8_t)(int32_t)q_val;
+        rc = lp_layout_matrix_finish_row(&lay->out, (uint8_t *)op->out, r, tail_b);
+        if (rc != LITENPU_OK) {
+            return rc;
         }
     }
     return LITENPU_OK;
@@ -3703,33 +2045,10 @@ int litenpu_cpu_pad_2d(
     const void *src,
     void       *dst)
 {
-    uint32_t eff_s_str;
-    uint32_t k_tail;
-    uint32_t m;
-
-    if (src == NULL || dst == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    if (m_padded < m_rows || k_padded < k_cols) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    eff_s_str = (src_row_stride == 0u) ? k_cols : src_row_stride;
-    k_tail    = k_padded - k_cols;
-
-    for (m = 0u; m < m_rows; ++m) {
-        const uint8_t *srow = (const uint8_t *)src + ((size_t)m * eff_s_str);
-        uint8_t       *drow = (uint8_t *)dst + ((size_t)m * k_padded);
-        if (k_cols > 0u) {
-            cf_memcpy(drow, srow, (size_t)k_cols);
-        }
-        if (k_tail > 0u) {
-            cf_memset(drow + k_cols, pad_byte, (size_t)k_tail);
-        }
-    }
-    if (m_padded > m_rows && k_padded > 0u) {
-        cf_memset((uint8_t *)dst + ((size_t)m_rows * k_padded), pad_byte, (size_t)(m_padded - m_rows) * k_padded);
-    }
-    return LITENPU_OK;
+    return lp_layout_pad_rows_2d(
+        (const uint8_t *)src, src_row_stride,
+        m_rows, k_cols, (uint8_t *)dst, k_padded,
+        m_padded, k_padded, pad_byte);
 }
 
 void litenpu_cpu_compact_rows_inplace(
@@ -3738,85 +2057,94 @@ void litenpu_cpu_compact_rows_inplace(
     uint32_t valid_cols,
     uint32_t src_row_stride)
 {
-    uint8_t *b = (uint8_t *)buf;
-    uint32_t r;
+    lp_layout_compact_rows_inplace(buf, num_rows, valid_cols,
+                                   src_row_stride);
+}
 
-    if (b == NULL || num_rows <= 1u || valid_cols == 0u || src_row_stride <= valid_cols) {
-        return;
+int cf_exec_op_with_layout(
+    const litenpu_cpu_op_desc_t     *op,
+    const litenpu_cpu_exec_layout_t *lay)
+{
+    if (op == NULL || lay == NULL) {
+        return LITENPU_ERR_NULL_PTR;
     }
-    for (r = 1u; r < num_rows; ++r) {
-        cf_memcpy(b + ((size_t)r * valid_cols), b + ((size_t)r * src_row_stride), (size_t)valid_cols);
+    switch (op->op_type) {
+    case LITENPU_OP_NOP:
+        return LITENPU_OK;
+    case LITENPU_OP_GEMM:
+        return cf_exec_gemm(op, lay);
+    case LITENPU_OP_CONV2D:
+        return cf_exec_conv2d(op, lay);
+    case LITENPU_OP_DEPTHWISE_CONV2D:
+        return cf_exec_dwconv2d(op, lay);
+    case LITENPU_OP_CONV_TRANSPOSE2D:
+        return cf_exec_conv_transpose2d(op, lay);
+    case LITENPU_OP_MAXPOOL2D:
+        return cf_exec_maxpool2d(op, lay, false);
+    case LITENPU_OP_GLOBAL_MAXPOOL2D:
+        return cf_exec_maxpool2d(op, lay, true);
+    case LITENPU_OP_AVGPOOL2D:
+        return cf_exec_avgpool2d(op, lay, false);
+    case LITENPU_OP_GLOBAL_AVGPOOL2D:
+        return cf_exec_avgpool2d(op, lay, true);
+    case LITENPU_OP_FLATTEN_RESHAPE:
+        return cf_exec_flatten_reshape(op, lay);
+    case LITENPU_OP_ELEMWISE_ADD:
+        return cf_exec_elemwise(op, lay, false);
+    case LITENPU_OP_ARGMAX:
+        return cf_exec_argmax(op, lay);
+    case LITENPU_OP_ELEMWISE_MUL:
+        return cf_exec_elemwise(op, lay, true);
+    case LITENPU_OP_LUT_ACT:
+        return cf_exec_lut_act(op, lay);
+    case LITENPU_OP_BATCHED_MATMUL:
+        return cf_exec_bmm(op, lay);
+    case LITENPU_OP_TRANSPOSE_2D:
+        return cf_exec_transpose2d(op, lay);
+    case LITENPU_OP_LAYERNORM:
+        return cf_exec_norm(op, lay, true);
+    case LITENPU_OP_RMSNORM:
+        return cf_exec_norm(op, lay, false);
+    case LITENPU_OP_SOFTMAX:
+        return cf_exec_softmax(op, lay);
+    case LITENPU_OP_GATHER:
+        return cf_exec_gather(op, lay);
+    case LITENPU_OP_CONCAT:
+        return cf_exec_concat(op, lay);
+    case LITENPU_OP_SLICE:
+        return cf_exec_slice(op, lay);
+    case LITENPU_OP_PAD:
+        return cf_exec_pad(op, lay);
+    case LITENPU_OP_RESIZE_NEAREST:
+        return cf_exec_resize_nearest(op, lay);
+    case LITENPU_OP_RESIZE_BILINEAR:
+        return cf_exec_resize_bilinear(op, lay);
+    case LITENPU_OP_DEPTH_TO_SPACE:
+        return cf_exec_depth_to_space(op, lay);
+    case LITENPU_OP_GROUPNORM:
+        return cf_exec_groupnorm(op, lay);
+    case LITENPU_OP_REDUCE_OP:
+        return cf_exec_reduce_op(op, lay);
+    case LITENPU_OP_WHERE_SELECT:
+        return cf_exec_where_select(op, lay);
+    case LITENPU_OP_PRELU:
+        return cf_exec_prelu(op, lay);
+    default:
+        return LITENPU_ERR_UNSUPPORTED_OP;
     }
 }
 
 int litenpu_cpu_exec_op(const litenpu_cpu_op_desc_t *op)
 {
+    litenpu_cpu_exec_layout_t lay;
+    int                       rc;
+
     if (op == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-
-    switch (op->op_type) {
-    case LITENPU_OP_NOP:
-        return LITENPU_OK;
-    case LITENPU_OP_GEMM:
-        return cf_exec_gemm(op);
-    case LITENPU_OP_CONV2D:
-        return cf_exec_conv2d(op);
-    case LITENPU_OP_DEPTHWISE_CONV2D:
-        return cf_exec_dwconv2d(op);
-    case LITENPU_OP_CONV_TRANSPOSE2D:
-        return cf_exec_conv_transpose2d(op);
-    case LITENPU_OP_MAXPOOL2D:
-        return cf_exec_maxpool2d(op, false);
-    case LITENPU_OP_GLOBAL_MAXPOOL2D:
-        return cf_exec_maxpool2d(op, true);
-    case LITENPU_OP_AVGPOOL2D:
-        return cf_exec_avgpool2d(op, false);
-    case LITENPU_OP_GLOBAL_AVGPOOL2D:
-        return cf_exec_avgpool2d(op, true);
-    case LITENPU_OP_FLATTEN_RESHAPE:
-        return cf_exec_flatten_reshape(op);
-    case LITENPU_OP_ELEMWISE_ADD:
-        return cf_exec_elemwise(op, false);
-    case LITENPU_OP_ARGMAX:
-        return cf_exec_argmax(op);
-    case LITENPU_OP_ELEMWISE_MUL:
-        return cf_exec_elemwise(op, true);
-    case LITENPU_OP_LUT_ACT:
-        return cf_exec_lut_act(op);
-    case LITENPU_OP_BATCHED_MATMUL:
-        return cf_exec_bmm(op);
-    case LITENPU_OP_TRANSPOSE_2D:
-        return cf_exec_transpose2d(op);
-    case LITENPU_OP_LAYERNORM:
-        return cf_exec_norm(op, true);
-    case LITENPU_OP_RMSNORM:
-        return cf_exec_norm(op, false);
-    case LITENPU_OP_SOFTMAX:
-        return cf_exec_softmax(op);
-    case LITENPU_OP_GATHER:
-        return cf_exec_gather(op);
-    case LITENPU_OP_CONCAT:
-        return cf_exec_concat(op);
-    case LITENPU_OP_SLICE:
-        return cf_exec_slice(op);
-    case LITENPU_OP_PAD:
-        return cf_exec_pad(op);
-    case LITENPU_OP_RESIZE_NEAREST:
-        return cf_exec_resize_nearest(op);
-    case LITENPU_OP_RESIZE_BILINEAR:
-        return cf_exec_resize_bilinear(op);
-    case LITENPU_OP_DEPTH_TO_SPACE:
-        return cf_exec_depth_to_space(op);
-    case LITENPU_OP_GROUPNORM:
-        return cf_exec_groupnorm(op);
-    case LITENPU_OP_REDUCE_OP:
-        return cf_exec_reduce_op(op);
-    case LITENPU_OP_WHERE_SELECT:
-        return cf_exec_where_select(op);
-    case LITENPU_OP_PRELU:
-        return cf_exec_prelu(op);
-    default:
-        return LITENPU_ERR_UNSUPPORTED_OP;
+    rc = litenpu_cpu_exec_prepare_layout(op, &lay);
+    if (rc != LITENPU_OK) {
+        return rc;
     }
+    return cf_exec_op_with_layout(op, &lay);
 }

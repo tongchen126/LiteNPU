@@ -72,8 +72,10 @@ int litenpu_pack_weights_i8(
     int32_t                   *col_sum_out);
 
 /*
- * Shift `[n_channels, k_depth]` row-major `UINT8` weights (`w_u8 - 128`) into signed `INT8` tile
- * layout (`z'_w = (int32_t)w_zp_u8 - 128`). If `col_sum_shifted_out != NULL`, writes shifted column sums.
+ * Pack `[n_channels, k_depth]` row-major raw `UINT8` weights into `TileEngine` tile layout without
+ * shifting the stored bytes; padded K-tail columns store the raw `w_zp_u8` byte. Hardware, CPU
+ * fallback, and emulator apply the `^ 0x80` signed shift when consuming UINT8 weights. If
+ * `col_sum_shifted_out != NULL`, writes shifted column sums `sum_k (w_u8 - 128)` per channel.
  */
 int litenpu_pack_weights_u8(
     const litenpu_core_caps_t *caps,
@@ -88,7 +90,12 @@ int litenpu_pack_weights_u8(
 /*
  * Pack `W4A8` (`INT4` / `UINT4`) weights into `WeightUnpacker` `1x-K` or `2x-K` (`128 MAC/cycle`)
  * nibble layout, with optional `GROUP_QUANT` (`group_size` in `{0, 16, 32, 64, 128}`) 16-bit LE
- * `(g_mult_u10 | (g_wzp_s6 << 10))` headers (`group_params_ng` in `[n_channels, num_groups]` order).
+ * `(g_mult_u10 | (g_wzp_s6 << 10))` headers.
+ * `group_params_ng` semantics:
+ *   - `group_size > 0`: `[n_channels, num_groups]` packed 16-bit group headers.
+ *   - `group_size == 0 && group_params_ng != NULL`: optional `[n_channels]` `uint16_t` per-channel
+ *     raw weight zero-points (low nibble) for K-tail nibble padding, matching compiler
+ *     `pack_weights_w4_to_tiles(..., w_zp_raw=...)`; `NULL` pads with neutral nibbles.
  * When `input_is_packed_nibbles == true`, `w_src` holds 2 nibbles/byte along K (low nibble = even K);
  * otherwise `w_src` holds 1 element/byte (`int8_t` in `[-8..7]` for INT4 or `uint8_t` in `[0..15]` for UINT4).
  */
@@ -104,6 +111,13 @@ int litenpu_pack_weights_w4(
     void                      *dst_packed,
     uint64_t                   dst_cap);
 
+/*
+ * Pack `[channels, kh, kw]` `INT8` depthwise weights into `TileEngine` tile layout, padding lanes
+ * beyond `channels` with `w_zp_shifted`. Note: the compiler's `pack_depthwise_weights_to_tiles`
+ * ignores `w_zp_raw` and zero-fills padded lanes, so exact packed bytes differ from this C packer;
+ * functional output is unaffected because padded lanes are beyond `out_c` and padded epilogue
+ * records yield `out_zp`.
+ */
 int litenpu_pack_dwconv_weights_i8(
     const litenpu_core_caps_t *caps,
     const int8_t              *w_ckhkw,

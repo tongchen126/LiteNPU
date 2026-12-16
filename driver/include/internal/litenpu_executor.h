@@ -1,0 +1,194 @@
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Phase 5 mechanical serial ExecutionPlan executor.
+ *
+ * Executes the frozen v6 `steps[]` array strictly in declared array order on one
+ * selected core/ring:
+ *   - COMPUTE_HW steps submit their frozen relocated 64-byte `HWTileDesc`
+ *     templates in declared order via `litenpu_submit_graph`; consecutive
+ *     COMPUTE_HW steps with mechanically contiguous template ranges are
+ *     coalesced into one HW segment submission;
+ *   - non-HW steps execute on the host CPU mechanically through
+ *     `litenpu_cpu_step_exec` over decoded `LOP1` OpRecords;
+ *   - `LITENPU_EXEC_FLAG_FORCE_CPU` executes every step (including COMPUTE_HW)
+ *     through the CPU path using the frozen OpRecord mapping.
+ *
+ * The executor never derives geometry/layout, never reorders/merges/splits
+ * steps, never builds dynamic dependency waits, and never invokes hardware
+ * queues/overlap. `engine_id` is classification metadata only.
+ */
+
+#ifndef LITENPU_DRV_EXECUTOR_H
+#define LITENPU_DRV_EXECUTOR_H
+
+#include "litenpu_types.h"
+
+#include "litenpu_runtime.h"
+#include "litenpu_range_sync.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Shared Freestanding Arithmetic Limits -------------------------------------------------------- */
+
+/* Highest bit index of a 64-bit unsigned integer (used by shift-subtract division). */
+#ifndef LITENPU_U64_HIGH_BIT
+#define LITENPU_U64_HIGH_BIT 63u
+#endif
+
+/* Maximum elapsed microseconds whose `* 10` scaling fits uint64_t (compile-time `UINT64_MAX / 10`). */
+#ifndef LITENPU_U64_DIV10_LIMIT
+#define LITENPU_U64_DIV10_LIMIT (UINT64_MAX / 10ULL)
+#endif
+
+/* Execution Flags ------------------------------------------------------------------------------ */
+
+#define LITENPU_EXEC_FLAG_NONE             0u
+#define LITENPU_EXEC_FLAG_FORCE_CPU        (1u << 0) /* Execute every step via mechanical CPU mapping */
+#define LITENPU_EXEC_FLAG_INPUT_PRE_SYNCED (1u << 1) /* Internal runner contract: host INPUT staging was synced TO_DEV */
+
+/* Deterministic Frozen-Plan Summary ------------------------------------------------------------ */
+
+/*
+ * Structural/semantic summary derived mechanically from the frozen v6 plan.
+ * `logical_ops`/`padded_ops` are deterministic operation-count estimates derived
+ * from decoded OpRecord logical/padded dimensions (for example 2*M*N*K for
+ * GEMM/CONV2D, M*N for elementwise/pooling, 3/4*rows*C for norms/softmax); they
+ * are plan statistics, not hardware overlap or throughput claims.
+ */
+typedef struct {
+    uint32_t total_layers;
+    uint32_t hw_layers;
+    /* Genuine operator CPU fallback: only `LP_STEP_COMPUTE_CPU` steps. */
+    uint32_t cpu_fallback_layers;
+    /* Layout/transform/sync-only mechanics carried by the frozen plan (COPY_STRIDED,
+     * PAD_TAIL, TRANSPOSE, QUANTIZE, DEQUANTIZE, SYNC_RANGE). These execute via the
+     * host CPU path in declared order but are not CPU operator fallback layers; they do
+     * not trigger `LITENPU_FALLBACK_DISABLED` gating and still prevent pure-HW async. */
+    uint32_t layout_layers;
+    uint32_t hw_segments;
+    uint64_t logical_ops;
+    uint64_t padded_ops;
+    bool     pure_hw_single_seg;
+    uint32_t first_segment_offset_bytes;
+    uint32_t first_segment_bytes;
+} litenpu_exec_plan_info_t;
+
+/* Validate all frozen steps/OpRecords/GEMM payloads and summarize the plan. */
+int litenpu_exec_inspect_plan(
+    const litenpu_rt_model_t *model,
+    litenpu_exec_plan_info_t *info_out);
+
+/*
+ * Build a finalized `litenpu_cmd_graph_t` for the single pure-HW coalesced
+ * template segment of a pure-HW plan. `relocated_templates` must point at the
+ * full relocated TEMPLATES section (`templates_len == loaded.templates_bytes`).
+ * Returns `LITENPU_ERR_UNSUPPORTED_OP` when the plan is not pure-HW single
+ * segment.
+ */
+int litenpu_exec_build_hw_graph(
+    const litenpu_rt_model_t       *model,
+    const uint8_t                  *relocated_templates,
+    uint32_t                        templates_len,
+    const litenpu_binding_table_t  *bindings,
+    litenpu_cmd_graph_t            *graph_out);
+
+/*
+ * Synchronize host/device boundary workspace ranges derived from the frozen
+ * plan's COMPUTE_HW steps in `[step_begin, step_end)` along `dir`
+ * (`LITENPU_SYNC_TO_DEV` / `LITENPU_SYNC_FROM_DEV`, or both bits).
+ * Range derivation is order/liveness aware across all plan steps, tracking
+ * per-storage (root BO + offset, including subview aliases) host/device
+ * provenance sequentially:
+ *   - TO_DEV covers READ/RW subranges whose latest producer before the HW step
+ *     is a non-HW (CPU/layout) WRITE/RW or, for initial INPUT staging when not
+ *     pre-synced, the host input copy. A later HW WRITE overwrites/consumes
+ *     the host copy and clears stale host-dirty state (no stale host TO_DEV
+ *     overwrite after arena reuse); partial overlaps sync only exact host-dirty
+ *     subranges. Pure WRITE spans are not pre-cleared and device-internal
+ *     intermediate ARENA spans are not synced;
+ *   - FROM_DEV covers WRITE/RW spans consumed at a host boundary: OUTPUT-owner
+ *     writes and subranges whose latest HW write value is read by a following
+ *     non-HW READ/RW before being overwritten by a later CPU or HW write.
+ *     Device-internal intermediate ARENA spans never read by the host are not
+ *     synced; partial overlaps sync exact needed subranges;
+ *   - model-owned immutable slots (weights/epilogue/constants), ONCHIP slots,
+ *     unused/zero-size slots are filtered by `litenpu_range_sync_plan_*`;
+ *   - all access modes are validated deterministically; ranges are coalesced
+ *     by the helper and executed with exact `litenpu_bo_sync_range()` calls
+ *     (no whole-workspace or whole-weights sync).
+ * COMPUTE_HW steps with an empty `access[]` list fall back conservatively to
+ * full INPUT/OUTPUT-owner workspace slots plus prior CPU-written / following
+ * CPU-read spans for compatibility with synthetic plans (prior CPU spans are
+ * still filtered by current host-dirty provenance so stale host bytes are not
+ * copied over newer device data; internal ARENA pre-clears remain avoided).
+ * `metrics_out` (optional) receives coalesced/skip/sync metrics; on failure
+ * the deterministic first error is propagated and recorded.
+ */
+int litenpu_exec_sync_workspace_steps(
+    const litenpu_rt_model_t       *model,
+    const litenpu_rt_workspace_t   *ws,
+    uint32_t                        step_begin,
+    uint32_t                        step_end,
+    uint32_t                        dir,
+    litenpu_range_sync_metrics_t   *metrics_out);
+
+/*
+ * Synchronize host/device boundary workspace ranges across all COMPUTE_HW steps
+ * of the plan. Useful for runner async poll/wait/finish boundaries on
+ * `mem_is_device_local=1` devices (pure-HW plans sync OUTPUT writes only for
+ * FROM_DEV; CPU/layout-crossing plans include corresponding boundary spans).
+ * Preserves the deterministic validation contract and returns the first sync
+ * error.
+ */
+int litenpu_exec_sync_workspace(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      dir);
+
+/*
+ * Execute the complete serial plan synchronously in declared step order.
+ *
+ * `relocated_templates` is the runner-prepared (baked or per-run stream)
+ * writable copy of the TEMPLATES section patched via
+ * `litenpu_rt_workspace_prepare_templates`; `templates_len` is its byte length.
+ * `bindings` is the scheduler binding table built via
+ * `litenpu_rt_workspace_build_binding_table` (BO refs used for scheduler
+ * pinning). `preferred_core` selects the scheduler core (`LITENPU_CORE_ANY`
+ * allowed). `timeout_ms == 0` uses the device/default timeout (`5000 ms`).
+ *
+ * Coherency boundaries:
+ *   - before each HW segment submission, that segment's host-boundary workspace
+ *     ranges (INPUT and latest host-dirty CPU-produced subranges) are synced
+ *     TO_DEV via the coalesced range-sync plan;
+ *   - after each HW segment wait, that segment's host-boundary workspace ranges
+ *     (OUTPUT and latest device-produced subranges consumed by following CPU
+ *     steps) are synced FROM_DEV via the coalesced range-sync plan;
+ *   - `LITENPU_EXEC_FLAG_INPUT_PRE_SYNCED` suppresses the duplicate INPUT
+ *     TO_DEV range after runner staging already synced the input bytes;
+ *   - CPU-only / `FORCE_CPU` plans perform no device sync (host slot pointers
+ *     only).
+ *
+ * `stats_out` (optional) is zeroed on entry and populated only on success.
+ */
+int litenpu_exec_run_sync(
+    litenpu_rt_model_t               *model,
+    litenpu_rt_workspace_t           *ws,
+    const uint8_t                    *relocated_templates,
+    uint32_t                          templates_len,
+    const litenpu_binding_table_t    *bindings,
+    uint32_t                          preferred_core,
+    uint32_t                          flags,
+    uint32_t                          timeout_ms,
+    litenpu_run_stats_t              *stats_out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LITENPU_DRV_EXECUTOR_H */

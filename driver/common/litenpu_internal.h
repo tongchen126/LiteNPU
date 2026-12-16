@@ -13,6 +13,8 @@
 
 #include "litenpu_types.h"
 
+#include "litenpu_runtime_config.h"
+#include "litenpu_pool.h"
 #include "litenpu_backend.h"
 #include "litenpu_cmd_builder.h"
 #include "litenpu_driver.h"
@@ -413,7 +415,7 @@ static inline int litenpu_v6_read_io_record(
  * info + the selected core's on-chip capacity. Phase 5 owns context workspace/BO
  * ownership; this helper charges only immutable model residency at load/create.
  */
-static inline int litenpu_drv_v6_load_for_device(
+static inline int litenpu_drv_v6_load_for_device_impl(
     litenpu_device_t      *dev,
     const void            *pkg_blob,
     size_t                 pkg_bytes,
@@ -421,7 +423,8 @@ static inline int litenpu_drv_v6_load_for_device(
     lp_loaded_package_t   *loaded_out,
     litenpu_core_caps_t   *caps_out,
     uint32_t              *core_out,
-    lp_load_diag_t        *diag_out)
+    lp_load_diag_t        *diag_out,
+    bool                   check_admission)
 {
     litenpu_device_info_t dinfo;
     uint32_t              num_cores;
@@ -491,12 +494,16 @@ static inline int litenpu_drv_v6_load_for_device(
                 &tmp,
                 &diag);
             if (rc == LITENPU_OK) {
-                rc = lp_pkg_check_admission(
-                    &tmp,
-                    dinfo.mem_total_bytes,
-                    dinfo.mem_free_bytes,
-                    cc.onchip_bytes,
-                    &diag);
+                if (check_admission) {
+                    rc = lp_pkg_check_admission(
+                        &tmp,
+                        dinfo.mem_total_bytes,
+                        dinfo.mem_free_bytes,
+                        cc.onchip_bytes,
+                        &diag);
+                } else {
+                    litenpu_drv_memzero(&diag, sizeof(diag));
+                }
                 if (rc == LITENPU_OK) {
                     *loaded_out = tmp;
                     if (caps_out != NULL) {
@@ -535,25 +542,76 @@ static inline int litenpu_drv_v6_load_for_device(
     return first_rc;
 }
 
-/* Built-In Zero-Malloc Static Fallback Pool Capacities ----------------------------------------- */
+/*
+ * Validate/select a device-compatible core without reading mutable device
+ * memory budget (safe to run outside the admission transaction and without
+ * calling host callbacks under the admission lock).
+ */
+static inline int litenpu_drv_v6_validate_for_device(
+    litenpu_device_t      *dev,
+    const void            *pkg_blob,
+    size_t                 pkg_bytes,
+    uint32_t               preferred_core,
+    lp_loaded_package_t   *loaded_out,
+    litenpu_core_caps_t   *caps_out,
+    uint32_t              *core_out,
+    lp_load_diag_t        *diag_out)
+{
+    return litenpu_drv_v6_load_for_device_impl(
+        dev, pkg_blob, pkg_bytes, preferred_core,
+        loaded_out, caps_out, core_out, diag_out, false);
+}
 
-#if defined(LITENPU_PROFILE_BAREMETAL) && (LITENPU_PROFILE_BAREMETAL > 0)
-#ifndef LITENPU_DEFAULT_MAX_DEVICES
-#define LITENPU_DEFAULT_MAX_DEVICES   1u
-#endif
-#ifndef LITENPU_DEFAULT_BO_SLOTS
-#define LITENPU_DEFAULT_BO_SLOTS      64u
-#endif
-#ifndef LITENPU_DEFAULT_JOB_SLOTS
-#define LITENPU_DEFAULT_JOB_SLOTS     32u
-#endif
-#ifndef LITENPU_DEFERRED_QUEUE_CAP
-#define LITENPU_DEFERRED_QUEUE_CAP    4u
-#endif
-#ifndef LITENPU_DEFERRED_DESC_CAP
-#define LITENPU_DEFERRED_DESC_CAP     0u
-#endif
-#endif
+/*
+ * Admission check for an already validated package/core. MUST be called while
+ * holding `litenpu_dev_admission_lock(dev)` when the caller will allocate BOs
+ * before releasing it.
+ */
+static inline int litenpu_drv_v6_admit_for_device(
+    litenpu_device_t         *dev,
+    const lp_loaded_package_t *pkg,
+    const litenpu_core_caps_t *core_caps,
+    lp_load_diag_t           *diag_out)
+{
+    litenpu_device_info_t dinfo;
+    int rc;
+
+    if (dev == NULL || pkg == NULL || core_caps == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+    rc = litenpu_get_device_info(dev, &dinfo);
+    if (rc != LITENPU_OK) {
+        if (diag_out != NULL) {
+            litenpu_drv_memzero(diag_out, sizeof(*diag_out));
+            diag_out->code = rc;
+        }
+        return rc;
+    }
+    return lp_pkg_check_admission(
+        pkg,
+        dinfo.mem_total_bytes,
+        dinfo.mem_free_bytes,
+        core_caps->onchip_bytes,
+        diag_out);
+}
+
+static inline int litenpu_drv_v6_load_for_device(
+    litenpu_device_t      *dev,
+    const void            *pkg_blob,
+    size_t                 pkg_bytes,
+    uint32_t               preferred_core,
+    lp_loaded_package_t   *loaded_out,
+    litenpu_core_caps_t   *caps_out,
+    uint32_t              *core_out,
+    lp_load_diag_t        *diag_out)
+{
+    return litenpu_drv_v6_load_for_device_impl(
+        dev, pkg_blob, pkg_bytes, preferred_core,
+        loaded_out, caps_out, core_out, diag_out, true);
+}
+
+/* Built-In Zero-Malloc Static Fallback Pool Capacities ----------------------------------------- */
 
 #ifndef LITENPU_DEFAULT_MAX_DEVICES
 #define LITENPU_DEFAULT_MAX_DEVICES   4u
@@ -593,6 +651,15 @@ static inline int litenpu_drv_v6_load_for_device(
 
 #ifndef LITENPU_DEFAULT_WAIT_TIMEOUT_MS
 #define LITENPU_DEFAULT_WAIT_TIMEOUT_MS 5000u
+#endif
+
+/*
+ * Fixed per-device scheduler pin-set table capacity. Each set pins up to
+ * `LITENPU_NUM_BINDABLE_SPACES` (7) unique BO refs gathered from a job's binding table.
+ * Configurable; default 64 keeps the bare-metal static device pool within 16 KiB.
+ */
+#ifndef LITENPU_SCHED_PIN_SETS
+#define LITENPU_SCHED_PIN_SETS        64u
 #endif
 
 /* Job Slot Internal Dispatch State (`litenpu_sched_job_slot_t.reserved[0]`) -------------------- */
@@ -703,6 +770,7 @@ typedef struct {
     bool                    has_bindings;
     uint8_t                 priority;     /* `litenpu_sched_prio_t` (`HIGH=2 > NORMAL=1 > LOW=0`) */
     uint8_t                 in_use;       /* `0` = free, `1` = queued, `2` = pinned for streaming */
+    uint8_t                 aging_skips;  /* Saturated skipped-turn counter for bounded aging */
 } litenpu_deferred_job_t;
 
 /* Per-Core Runtime & `CommandRing v2` State ---------------------------------------------------- */
@@ -770,13 +838,16 @@ struct litenpu_device {
     bool                         deferred_dynamic;
     litenpu_bo_chunk_t          *bo_chunks;
 
-    int32_t                      static_dev_slot;
-    int32_t                      static_bo_pool_slot;
-    int32_t                      static_job_pool_slot;
-    int32_t                      static_def_pool_slot;
+    litenpu_pool_t              *pool;
+    int32_t                      pool_dev_slot;
+    int32_t                      pool_bo_slot;
+    int32_t                      pool_job_slot;
+    int32_t                      pool_def_slot;
 
     LITENPU_LOCK_T               lock;
     uint32_t                     spin;
+    /* Per-device model/workspace memory-admission transaction spinlock. */
+    uint32_t                     admission_spin;
 
     uint32_t                     num_cores;
     uint32_t                     rr_cursor;
@@ -793,6 +864,9 @@ struct litenpu_device {
 
     litenpu_bo_t                *bo_slots;
     uint32_t                     bo_slot_cap;
+
+    /* Fixed in-flight BO pin-set table; a set is free when `pin_set_refs[i][0] == NULL`. */
+    litenpu_bo_t                *pin_set_refs[LITENPU_SCHED_PIN_SETS][LITENPU_NUM_BINDABLE_SPACES];
 
     litenpu_sched_job_slot_t    *job_slots;
     uint32_t                     job_slot_cap;
@@ -829,6 +903,22 @@ static inline void litenpu_dev_unlock(litenpu_device_t *dev)
     }
 }
 
+/*
+ * Serialize complete runtime device-memory admission transactions (capacity
+ * check + all owned BO allocations/syncs/rollback) per device. Acquisition
+ * order is always admission lock -> device lock (`litenpu_dev_lock`), never
+ * the reverse, so it cannot deadlock with BO/scheduler APIs.
+ */
+static inline void litenpu_dev_admission_lock(litenpu_device_t *dev)
+{
+    litenpu_drv_spin_lock(&dev->admission_spin);
+}
+
+static inline void litenpu_dev_admission_unlock(litenpu_device_t *dev)
+{
+    litenpu_drv_spin_unlock(&dev->admission_spin);
+}
+
 static inline int32_t litenpu_job_slot_get_next(const litenpu_sched_job_slot_t *slot)
 {
     int32_t next_idx = -1;
@@ -839,6 +929,27 @@ static inline int32_t litenpu_job_slot_get_next(const litenpu_sched_job_slot_t *
 static inline void litenpu_job_slot_set_next(litenpu_sched_job_slot_t *slot, int32_t next_idx)
 {
     litenpu_drv_memcpy(&slot->reserved[2], &next_idx, sizeof(next_idx));
+}
+
+/*
+ * In-use pending job slots reuse `reserved[2..5]` for the pin-set index while free/retired
+ * slots use the same bytes for the free/retired intrusive `next` link. Encoding `0` = no pins
+ * keeps zero-initialized pending slots safe; actual pin-set index `i` encodes as `i + 1`.
+ */
+static inline int32_t litenpu_job_slot_get_pin_set(const litenpu_sched_job_slot_t *slot)
+{
+    uint32_t enc = 0u;
+    litenpu_drv_memcpy(&enc, &slot->reserved[2], sizeof(enc));
+    if (enc == 0u) {
+        return -1;
+    }
+    return (int32_t)(enc - 1u);
+}
+
+static inline void litenpu_job_slot_set_pin_set(litenpu_sched_job_slot_t *slot, int32_t pin_set_idx)
+{
+    uint32_t enc = (pin_set_idx < 0) ? 0u : ((uint32_t)pin_set_idx + 1u);
+    litenpu_drv_memcpy(&slot->reserved[2], &enc, sizeof(enc));
 }
 
 /* Cross-Unit Internal Driver / Scheduler Hooks ------------------------------------------------- */

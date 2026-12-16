@@ -35,6 +35,7 @@ LITENPU_DRIVER_BACKEND_BAREMETAL_SRCS := \
 # Minimal freestanding common subset staged into the Linux kernel module build.
 LITENPU_DRIVER_KERNEL_SHARED_SRCS := \
 	$(LITENPU_DRIVER_DIR)/common/litenpu_bo.c \
-	$(LITENPU_DRIVER_DIR)/common/litenpu_scheduler.c
+	$(LITENPU_DRIVER_DIR)/common/litenpu_scheduler.c \
+	$(LITENPU_DRIVER_DIR)/common/litenpu_scheduler_wait.c
 LITENPU_DRIVER_KERNEL_SHARED_HDRS := \
 	$(LITENPU_DRIVER_DIR)/common/litenpu_internal.h

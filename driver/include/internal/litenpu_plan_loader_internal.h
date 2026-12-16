@@ -1,0 +1,93 @@
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Private cross-file helpers shared between `driver/common/litenpu_plan_loader.c`
+ * and its diagnostic-pass sibling module. Not part of the public driver API.
+ */
+
+#ifndef LITENPU_DRV_PLAN_LOADER_INTERNAL_H
+#define LITENPU_DRV_PLAN_LOADER_INTERNAL_H
+
+#include "litenpu_plan_loader.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Frozen dtype codes from the shared closed `litenpu_dtype_t` contract. */
+enum {
+    LP_LD_DTYPE_INT8  = 0x01,
+    LP_LD_DTYPE_UINT8 = 0x02,
+    LP_LD_DTYPE_INT16 = 0x03,
+    LP_LD_DTYPE_INT32 = 0x04,
+    LP_LD_DTYPE_INT4  = 0x05,
+    LP_LD_DTYPE_UINT4 = 0x06,
+    LP_LD_DTYPE_FP16  = 0x07,
+    LP_LD_DTYPE_BF16  = 0x08,
+    LP_LD_DTYPE_FP32  = 0x09
+};
+
+typedef struct {
+    uint16_t section_id;
+    uint16_t flags;
+    uint32_t offset;
+    uint32_t size;
+    uint32_t alignment;
+    uint32_t crc32;
+    uint32_t reserved;
+    uint64_t hash;
+} lp_ld_section_t;
+
+/* Unaligned little-endian / hash helpers shared with the diagnostic pass. */
+uint16_t lp_ld_rd16(const uint8_t *p);
+uint32_t lp_ld_rd32(const uint8_t *p);
+uint32_t lp_ld_crc32(const uint8_t *data, size_t len);
+uint64_t lp_ld_fnv1a64(const uint8_t *data, size_t len);
+int      lp_ld_validate_utf8(const uint8_t *s, uint32_t len);
+
+/* Shared diagnostics / section / tensor-quant helpers. */
+int lp_ld_fail(
+    lp_load_diag_t *d,
+    int             code,
+    uint16_t        section_id,
+    uint32_t        step_index,
+    uint32_t        tile_index,
+    uint32_t        field_offset,
+    uint64_t        expected,
+    uint64_t        actual);
+
+void lp_ld_unpack_section(const uint8_t *ep, lp_ld_section_t *s);
+
+const uint8_t *lp_ld_locate_section(
+    const uint8_t         *pkg,
+    const lp_ld_section_t *sections,
+    uint32_t               section_count,
+    uint16_t               section_id,
+    uint32_t              *size_out,
+    uint32_t              *offset_out);
+
+uint64_t lp_ld_buffer_size(const uint8_t *buffers_raw, uint32_t slot);
+uint32_t lp_ld_access_copy_index(const lp_access_t *access);
+
+int lp_ld_check_tensor_quant(
+    const lp_tensor_desc_t *t,
+    uint32_t                tp_off,
+    uint32_t                constants_size,
+    lp_load_diag_t         *d);
+
+/* Diagnostic pass mirroring frozen Phase 3A validator order. */
+int lp_ld_diag_pass(
+    const uint8_t          *pkg,
+    uint32_t                pkg_bytes,
+    const lp_hw_geometry_t *expected_geometry,
+    uint32_t                available_features,
+    lp_load_diag_t         *d);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LITENPU_DRV_PLAN_LOADER_INTERNAL_H */

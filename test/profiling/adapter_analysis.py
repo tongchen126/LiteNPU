@@ -16,10 +16,13 @@ No FPGA or proprietary runtime SDK is required:
   (The real ExecuTorch Edge-dialect path needs optional ``torch``/``executorch``;
   availability is reported and ONNX node decisions are used as the host-side proxy.)
 * **Boundary IO / layout / copy model**: mirrors the host-view path in
-  ``driver/common/litenpu_session.c`` (LOGICAL layout detection, FP32 boundary
-  quantize/dequantize, staging allocation, tensor layout transpose) and
-  ``driver/common/litenpu_runner.c`` (staging -> arena input copy and arena ->
-  staging output copy; direct-BO zero-copy is skipped when layout != NONE or no BO).
+  ``driver/common/litenpu_session_io.c`` (the sole user tensor boundary: LOGICAL
+  layout detection, fused single-pass FP32 quantize/dequantize + layout/strided
+  staging without an FP32 temp buffer, staging allocation, tensor layout
+  transpose), ``driver/common/litenpu_session.c`` (staging/cache orchestration),
+  and ``driver/common/litenpu_runner.c`` + ``litenpu_runner_rows.c`` (staging ->
+  arena input copy and arena -> staging output copy; direct-BO zero-copy is
+  skipped when layout != NONE or no BO).
 * **Runner/session boundary metrics**: mirrors static runner plan flags
   (``pure_hw_single_seg``, ``num_steps``, direct-in/out eligibility, batch/async
   fast-path eligibility) without executing hardware.
@@ -88,14 +91,14 @@ _SOURCE_PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("et_per_execute_vector_alloc", "adapters/executorch/litenpu_et_backend.cpp", r"std::vector<litenpu_tensor_view_t>"),
     ("et_handle_mutex_guard", "adapters/executorch/litenpu_et_backend.cpp", r"MutexGuard lock\(handle->mu\)"),
     ("et_default_fallback_disabled", "adapters/executorch/litenpu_et_backend.cpp", r"cfg\.fallback_policy\s*=\s*LITENPU_FALLBACK_DISABLED"),
-    ("session_layout_transpose_scalar_loops", "driver/common/litenpu_session.c", r"static void sess_(?:pack_layout_to_nhwc|unpack_nhwc_to_layout)"),
+    ("session_layout_transpose_scalar_loops", "driver/common/litenpu_session_io.c", r"static void sess_(?:pack_strided|unpack_strided|pack_layout_to_nhwc|unpack_nhwc_to_layout)\("),
     ("session_staging_buffer_cache", "driver/common/litenpu_session.c", r"staging_host"),
-    ("session_fp32_quant_dequant_calls", "driver/common/litenpu_session.c", r"litenpu_cpu_(?:quantize|dequantize)_f32\("),
+    ("session_fp32_quant_dequant_calls", "driver/common/litenpu_session_io.c", r"(?:litenpu_cpu_(?:quantize|dequantize)_f32|lp_layout_(?:quantize|dequantize)_f32_strided)\("),
     ("session_sync_single_sample_api", "driver/common/litenpu_session.c", r"int litenpu_session_run\("),
     ("session_batch_fastpath_guard", "driver/common/litenpu_session.c", r"litenpu_runner_is_pure_hw_single_seg"),
     ("session_shape_cache", "driver/common/litenpu_session.c", r"shape_cache\["),
-    ("runner_input_memcpy_to_arena", "driver/common/litenpu_runner.c", r"litenpu_drv_memcpy\(arena_dst, (?:src_ptr|inputs\[i\]\.data)"),
-    ("runner_output_copy_from_arena", "driver/common/litenpu_runner.c", r"litenpu_drv_memcpy\(out_desc->data, arena_src"),
+    ("runner_input_memcpy_to_arena", "driver/common/litenpu_runner_rows.c", r"int ltr_copy_input_rows\("),
+    ("runner_output_copy_from_arena", "driver/common/litenpu_runner_rows.c", r"int ltr_copy_output_logical\("),
     ("runner_pure_hw_single_seg_check", "driver/common/litenpu_runner.c", r"bool litenpu_runner_is_pure_hw_single_seg"),
     ("runner_async_requires_pure_hw", "driver/common/litenpu_runner.c", r"if \(!litenpu_runner_is_pure_hw_single_seg\(runner\)\)"),
 )
@@ -475,23 +478,30 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                         "bytes_read": q_bytes,
                         "note": "row copy + trailing-channel zero-point fill into padded staging rows",
                     })
-            elif layout_xform and needs_quant:
-                copy_passes.append({
-                    "stage": "framework_layout_transpose_fp32",
-                    "direction": "input",
-                    "io_name": binding.name,
-                    "bytes": fp32_bytes,
-                    "note": "sess_pack_layout_to_nhwc into FP32 temp (staging_host + q_aligned)",
-                })
-            if not prepack_req and needs_quant:
-                copy_passes.append({
-                    "stage": "fp32_quantize_to_session_staging",
-                    "direction": "input",
-                    "io_name": binding.name,
-                    "bytes": q_bytes,
-                    "bytes_read": fp32_bytes,
-                    "note": "litenpu_cpu_quantize_f32 with fixed-point rounding",
-                })
+            elif not prepack_req and needs_quant:
+                if layout_xform:
+                    # MF-17 fused input: lp_layout_quantize_f32_strided writes quantized
+                    # bytes directly into staging_host (no intermediate FP32 temp).
+                    copy_passes.append({
+                        "stage": "input_fp32_quantize_layout_to_session_staging",
+                        "direction": "input",
+                        "io_name": binding.name,
+                        "bytes": q_bytes,
+                        "bytes_read": fp32_bytes,
+                        "note": (
+                            "lp_layout_quantize_f32_strided fused FP32 quantize + layout "
+                            "transpose directly into quantized staging (no FP32 temp)"
+                        ),
+                    })
+                else:
+                    copy_passes.append({
+                        "stage": "fp32_quantize_to_session_staging",
+                        "direction": "input",
+                        "io_name": binding.name,
+                        "bytes": q_bytes,
+                        "bytes_read": fp32_bytes,
+                        "note": "litenpu_cpu_quantize_f32 with fixed-point rounding (no FP32 temp)",
+                    })
             elif not prepack_req and layout_xform:
                 copy_passes.append({
                     "stage": "framework_layout_transpose_quantized",
@@ -508,8 +518,9 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                     "io_name": binding.name,
                     "bytes": int(storage_bytes),
                     "note": (
-                        "runner_prepare_bindings_and_inputs memcpy/copy of prepacked storage bytes; "
-                        "adapter path does not pass a BO"
+                        "runner_copy_inputs_to_workspace / ltr_copy_input_rows memcpy or "
+                        "row-pad copy of staged input bytes into the arena slot; adapter "
+                        "path does not pass a BO"
                     ),
                 })
         else:
@@ -519,23 +530,41 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                 "direction": "output",
                 "io_name": binding.name,
                 "bytes": q_bytes,
-                "note": "runner_copy_out_item memcpy; adapter path does not pass a BO",
+                "note": (
+                    "runner_copy_outputs_from_workspace / ltr_copy_output_logical memcpy "
+                    "or row-compact copy; adapter path does not pass a BO"
+                ),
             })
             if needs_dequant:
+                if layout_xform:
+                    # MF-17 fused output: lp_layout_dequantize_f32_strided writes FP32
+                    # directly into the caller view (no intermediate FP32 temp).
+                    copy_passes.append({
+                        "stage": "output_dequantize_layout_to_view",
+                        "direction": "output",
+                        "io_name": binding.name,
+                        "bytes": fp32_bytes,
+                        "bytes_read": q_bytes,
+                        "note": (
+                            "lp_layout_dequantize_f32_strided fused dequantize + layout "
+                            "unpack directly into caller view (no FP32 temp)"
+                        ),
+                    })
+                else:
+                    copy_passes.append({
+                        "stage": "dequantize_staging_to_fp32",
+                        "direction": "output",
+                        "io_name": binding.name,
+                        "bytes": fp32_bytes,
+                        "bytes_read": q_bytes,
+                        "note": "litenpu_cpu_dequantize_f32 directly into contiguous caller view",
+                    })
+            elif layout_xform:
                 copy_passes.append({
-                    "stage": "dequantize_staging_to_fp32",
+                    "stage": "framework_unpack_layout_quantized",
                     "direction": "output",
                     "io_name": binding.name,
-                    "bytes": fp32_bytes,
-                    "bytes_read": q_bytes,
-                    "note": "litenpu_cpu_dequantize_f32",
-                })
-            if layout_xform:
-                copy_passes.append({
-                    "stage": "framework_unpack_layout_fp32" if needs_dequant else "framework_unpack_layout_quantized",
-                    "direction": "output",
-                    "io_name": binding.name,
-                    "bytes": fp32_bytes if needs_dequant else q_bytes,
+                    "bytes": q_bytes,
                     "note": "sess_unpack_nhwc_to_layout scalar nested loops",
                 })
 
@@ -588,7 +617,9 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
     return {
         "kind": "static_estimate",
         "note": (
-            "Mirrors driver/common/litenpu_session.c LOGICAL-view handling and host runner staging copies. "
+            "Mirrors driver/common/litenpu_session_io.c LOGICAL-view handling (fused single-pass "
+            "FP32 quantize/dequantize + layout staging per MF-17, no trailing FP32 temp) and "
+            "driver/common/litenpu_runner.c + litenpu_runner_rows.c staging/arena copies. "
             "Assumes framework passes FP32 for float QDQ boundaries and LOGICAL layout (ORT/ET adapters). "
             "Actual discrete-device BO_SYNC copies depend on backend; measured host wall timing is in phases.driver_probe."
         ),

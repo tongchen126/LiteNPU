@@ -2,9 +2,9 @@
 
 This directory contains the automated unit test suites, ABI/RTL contract checks, and the **reusable parameterized multi-tier 0-ULP verification harness (`test/harness/`)**.
 
-> **Phase 4 implementation status (working tree; independently verified PASS; ready for the Phase 4 commit — no commit hash claimed):** Phase 0/1/2/3A/3B are committed (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`). Phase 4 v6-only compiler/loader implementation is complete and independently verified: `V-STATIC-P4` PASS zero remaining defects (`build/refactor/verify/P4/static/report_r2.md`, original `report.md`; static gates `git diff --check`, `gen_contracts --check`, `check_layers` 138/138/0, strict C99/key py_compile, no RTL/target changes all PASS) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`, original `report.md`; final emulator-flags delta fresh 19/19 tests 0 skips, manifest SHA matches emulator, frozen `.bin` unchanged; prior fresh reused per policy: core gate 238 pass + one documented opt-in `LITENPU_MATRIX_SIM` skip, R1/R2-SIM 3-tier 0-ULP 2 samples/24B, required-5/full-41 matrix 3-tier 0-ULP 41/41, C mock CommandRing 0-ULP, plan budget, build matrix; no board tests/no large `migen.sim`). 63 root `test/test_*.py` files; full 41/41 3-tier sweep passes, required-5/W4 proxies pass, one documented opt-in skip. The harness supports exactly three canonical tiers: **`ir`**, **`emulator`**, and **`mockplan`** (all v6 package/plan paths). Package ABI is v6-only: v4/v5/unknown package versions are deterministically rejected with `LITENPU_ERR_BAD_ABI` before payload parsing; clean-build bitstreams and `.pkg.bin` packages have no compatibility with pre-3B artifacts. Production device URIs are canonical (`npu://`, `baremetal://`, test-only opt-in `mock://`), and the production PCIe boot ROM source remains under `software/pcie_boot_rom/` (alongside retained `software/include/litenpu_abi.h` / `litenpu_hal.h`; `litenpu.software` exposes only `get_include_dir()` / `get_boot_rom_dir()`).
+> **Phase 5 implementation status (implementation complete and independently verified PASS — `V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`; ready for the Phase 5 commit — commit hash not claimed in docs; static-verification fixes from initial B-01..B-11/M-01..M-03 through post-rerun delta/final layout LOC splits/consolidation, doc/metric truthfulness, and latest compiler mixed-ONCHIP/DDR slot fallback + demo ONCHIP binding fixes applied in the working tree):** Phase 0/1/2/3A/3B are committed (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`). Phase 4 v6-only compiler/loader/oracle/harness and clean-reject baseline remains in tree (historical Phase 4 verification evidence is recorded under `build/refactor/verify/P4/` for the Phase 4 tree; it has not been re-run for the Phase 5 tree). Phase 5 runtime/context/scheduler/executor implementation and the static-verification fix set (initial B-01..B-11/M-01..M-03 plus post-rerun delta fixes; local reports/logs under `build/refactor/P5/FIX_*/`; prior read-only static rerun reports under `build/refactor/verify/P5/static/rerun/` cover earlier snapshots) are present in the current working tree with M5 test migration complete; final layout LOC splits/consolidation (`FIX_LAYOUT_LOC`/`FIX_CPU_FALLBACK_LOC`/`FIX_LAYOUT_RESIDUAL`) and doc/metric truthfulness fixes are also applied; Phase 5 is independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`); ready for the Phase 5 commit — commit hash not claimed in docs. The tree currently has **79 root `test/test_*.py` files**. The harness supports exactly three canonical tiers: **`ir`**, **`emulator`**, and **`mockplan`** (all v6 package/plan paths). Package ABI is v6-only: v4/v5/unknown package versions are deterministically rejected with `LITENPU_ERR_BAD_ABI` before payload parsing; clean-build bitstreams and `.pkg.bin` packages have no compatibility with pre-3B artifacts. Production device URIs are canonical (`npu://`, `baremetal://`, test-only opt-in `mock://`), and the production PCIe boot ROM source remains under `software/pcie_boot_rom/` (alongside retained `software/include/litenpu_abi.h` / `litenpu_hal.h`; `litenpu.software` exposes only `get_include_dir()` / `get_boot_rom_dir()`).
 >
-> **Phase 4 runtime boundary:** The C runtime loads/inspects v6 models and validates v6 IO metadata, capabilities/geometry, and memory admission through the zero-allocation loader/binder. Production execution APIs (`litenpu_session_run*`, `litenpu_runner_run*`, `litenpu_delegate_execute`, adapter execution) deterministically return `-9 LITENPU_ERR_UNSUPPORTED_OP` pending Phase 5; runtime tests assert this clean deferral. `test_plan_executor_serial.py` covers only the Phase 4 minimal loader + real-HWTileDesc C mock backend/default CommandRing 0-ULP proof; the full production serial executor/context/scheduler is Phase 5.
+> **Phase 5 runtime boundary (working tree):** The C runtime executes v6 packages through the production mechanical serial ExecutionPlan executor and runner/context APIs (declared step order only, real 64B `HWTileDesc` templates patched via loader/binder relocations, `engine_id` classification-only resource selection, static `waits_on` validation, mechanical frozen-descriptor CPU step and runner row-layout resolution from frozen descriptors/`OpRecord`, approved pure layout modules `litenpu_layout.c`/`litenpu_layout_f32.c`/`litenpu_layout_runtime.c` + `litenpu_layout_view.c` helper (declarations only in `litenpu_layout.h`/`litenpu_layout_view.h`) owning all non-legacy runtime layout/stride/tail/weight/tile/group transforms and geometry derivation with `litenpu_session_io.c` as sole user-tensor boundary, and order/liveness-aware coalesced exact-range boundary sync). Legacy `litenpu_cmd_builder*.c` descriptor emitter still contains layout/stride arithmetic and is explicitly excluded/frozen for Phase 6 removal; §5.7 raw grep 22/31 modules is informational only. `litenpu_context_*` public API is implemented (N contexts sharing one immutable model, same-context concurrent submit returns `LITENPU_ERR_BUSY`, bound IO, async poll/wait/cancel/timeout, batch flags) alongside additive public `litenpu_load_diag_t` admission diagnostics, model-owned shared immutable weight/epilogue/constants BOs, workspace admission/isolation, per-core ONCHIP mapping/allocation/cumulative reservation/affinity/binding/reclaim with BO metadata generation + binding `onchip_generation` reset isolation (runtime B-06 single-slot-space invariant: compiler emits ONCHIP allocations only when slot 4 can be exclusively ONCHIP, otherwise deterministically falls back to all-DDR with `total_onchip_bytes=0` preserving pure all-ONCHIP plans; `compiler/layout_normalize.py` rejects mixed/multiple ONCHIP slots; demo `mlp_gemm_chain` binds its ONCHIP intermediate BO to space 7 and checks binding errors), explicit pool/config/registry interfaces (`litenpu_pool.c`, `litenpu_runtime_config.h`, link-time registry sections), BO pin/refcount lifecycle (`free`/pin `BUSY` semantics) and safe destroy wait/retire lifetime, scheduler deferred priority/aging/cancel/timeout/watchdog/core-reset/cap-edge/fence-outcome retention, exact `DMA_COHERENT_IO` per-frame external output-BO publish-sync skip semantics (staging/internal workspace sync retained), sole `litenpu_session_io.c` user-tensor boundary, FALLBACK_CLASSIFY layout-only fallback separation, MF-16 exact range sync, MF-17 fused input/output staging, and MF-26 C packer parity fixes (31 common C modules all <=2500 lines; max `litenpu_plan_validator.c` 2,485). `-9 LITENPU_ERR_UNSUPPORTED_OP` remains only for genuinely unsupported capability/contract gates (for example active `tile_loop.pipe_depth > 0`, `LITENPU_BATCH_FLAG_SPREAD`, and unsupported op/dtype/layout combinations), not general production execution. Phase 5 M5 test migration and B-11 coverage suites are complete in the current working tree (local implementation/fix logs under `build/refactor/P5/`): all runtime/executor/quota/probing suites exercise Phase 5 execution/0-ULP behavior, with `-9 LITENPU_ERR_UNSUPPORTED_OP` assertions limited to genuine capability/contract gates; Phase 5 independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`).
 
 > **Harness tier guardrails:**
 > - `--tiers all` is rejected with a clear error; pass explicit canonical tiers such as `--tiers ir,emulator` or `--tiers ir,emulator,mockplan`.
@@ -47,7 +47,7 @@ test/
 │   └── cli.py                          # CLI parser & batch runner (`python3 -m test.harness.cli ...`)
 ├── golden/                             # Frozen v6 numpy-oracle golden corpus (manifest + tiny .bin inputs/outputs + explicit refreeze script)
 ├── model_matrix/                       # v6 model matrix support artifacts (catalog, builders, verifier/runner/tests)
-├── c_fixtures/                         # C11 `sizeof`/`offsetof` ABI checks, mock LiteX CSR headers, Phase 3A plan probe & Phase 4 `v6_loader_probe.c`/`v6_mock_ring_probe.c`
+├── c_fixtures/                         # C11 `sizeof`/`offsetof` ABI checks, mock LiteX CSR headers, Phase 3A plan probe & Phase 4 `v6_loader_probe.c`/`v6_mock_ring_probe.c` (retained in Phase 5)
 ├── profiling/                          # Static structural/catalog/adapter/bare-metal profiling helpers
 ├── stage/                              # Local untracked archive of historical one-off scripts (NO `__init__.py`)
 ├── test_architecture_boundaries.py     # Architecture boundary guard tests backed by `tools/check_layers.py`
@@ -73,7 +73,23 @@ test/
 ├── test_w4_layout_fix.py               # W4 GROUP_SYM/per-channel canonical quant + payload routing
 ├── test_plan_loader.py                 # C v6 loader/view/admission/binding/reloc probe contract tests
 ├── test_schema_loader_parity.py        # Python schema vs C loader/validator parity + real-model C probe
-├── test_plan_executor_serial.py        # Phase 4 minimal loader + real-HWTileDesc C mock CommandRing 0-ULP (Phase 5 extends with full serial executor/context/scheduler)
+├── test_plan_executor_serial.py        # Phase 4 minimal loader + real-HWTileDesc C mock CommandRing 0-ULP; Phase 5 production serial executor/runner 0-ULP, mechanical frozen-descriptor resolution, waits/conflict/hybrid/pipe_depth>0 checks
+├── test_context_concurrency.py         # Phase 5 execution contexts: N-context 0-ULP, same-context BUSY, bind_io, async/poll/wait/cancel/timeout, batch flags, session sugar
+├── test_runtime_scheduler.py           # Phase 5 scheduler/BO: ring/deferred priority+aging, queue/pool backpressure, cancel/reset/watchdog, fence outcome retention/slot reuse, cap edges, ONCHIP binding, static pools
+├── test_model_residency.py             # Phase 5 model/workspace admission, public load diagnostics, shared model BOs, multi-model residency, workspace isolation, cumulative ONCHIP reservation/affinity, baremetal profile
+├── test_bo_pin_lifecycle.py            # Phase 5 BO pin/refcount free->BUSY, scheduler submit/retire/cancel/reset/close cleanup, static pool compile/run
+├── test_weight_pack_parity.py          # Phase 5 MF-26 C weight/epilogue/multiplier packer parity vs compiler packing rules
+├── test_layout_rows_copy.py            # Phase 5 pure layout row-copy/pad overlap and independent reference parity tests
+├── test_layout_runtime_residuals.py    # Phase 5 approved layout ownership/declaration-only header + cross-module static hand-layout guards (legacy cmd_builder excluded until Phase 6)
+├── test_runtime_capabilities.py        # Phase 5 MF-14 runtime capability/diagnostic matrix, context concurrency, placement/fallback gating, layout-only DISABLED acceptance
+├── test_runtime_direct_io.py           # Phase 5 MF-15 def-use/liveness direct-IO eligibility, zero-copy external-BO paths, overlap rejects
+├── test_runtime_pool_config.py         # Phase 5 B-03 explicit pool policy/ops/regions, custom caller pool lifecycle, zero business mutable globals, baremetal budget
+├── test_onchip_reservation.py          # Phase 5 B-06 per-core ONCHIP mapping/alloc/cumulative reservation, affinity/diagnostics, rollback, binding, reset reclaim, 0-ULP execution
+├── test_mixed_onchip_slot_fallback.py  # Phase 5 V-SIM fix: mixed ONCHIP/DDR slot4 deterministic all-DDR fallback 0-ULP + pure all-ONCHIP preservation
+├── test_runner_destroy_dma_coherent.py # Phase 5 B-07/B-10 safe destroy lifetime with in-flight work; exact DMA_COHERENT_IO external-output sync-skip counts and 0-ULP
+├── test_kernel_profile_consistency.py  # Phase 5 B-11 shared host/kernel policy probe + kernel UAPI graph/BO/group-timeout consistency probes
+├── test_runner_row_resolution.py       # Phase 5 B-05 runner frozen-descriptor row-layout resolution (no heuristic ranking or hand row geometry; approved lp_layout_* delegation), Models A/B/C/D 0-ULP + conflict BAD_PLAN
+├── test_executor_boundary_sync.py      # Phase 5 C-BLOCK-1 order/liveness-aware boundary sync (stale host TO_DEV preservation, partial exact ranges, hybrid/pure-HW 0-ULP)
 ├── test_compiler_diagnostics.py        # Diagnostics schema v1, padded-op stats, constraints, capability helpers
 ├── test_strict_hw_cli.py               # Compiler CLI `--strict-hw` and deterministic diagnostics JSON behavior
 ├── test_emulator_v6.py                 # Clean-room v6 oracle parse/execution/export/API tests
@@ -96,7 +112,7 @@ test/
 ├── test_multi_output_e2e.py            # Multi-output & edge-case E2E verification suite (v6 package/IO/clean-reject; no slow `migen.sim`)
 ├── test_e2e_operator_matrix.py         # Canonical multi-scale × 6-distribution × fallback 0-ULP matrix (`ir`/`emulator`)
 ├── test_perf_structures.py             # Fast structural performance/architecture baseline invariants
-├── test_v4_*.py                        # v6-migrated former v4 suites: driver, runner, Linux, kernel UAPI, RTL/compiler extension, demo & bundle
+├── test_v4_*.py                        # v6-migrated former v4 suites: driver, runner, Linux, kernel UAPI, RTL/compiler extension, demo & bundle (Phase 5 execution migration complete)
 └── test_ort_partitioner_capture.py     # ORT partitioner scope capture & plugin unload-order regression tests
 ```
 
@@ -115,11 +131,26 @@ source env.sh
 ### Unit & Contract Regression Gate (No FPGA Board Needed)
 
 ```sh
-# Run the full canonical unit test suite (v6 ABI/compiler/oracle/loader/harness, Core RTL, DMA, Runtime, SoC & E2E Matrix)
-# Current Phase 4 working tree: 63 `test/test_*.py` files, all canonical unittest suites
+# Run the full canonical unit test suite (v6 ABI/compiler/oracle/loader/harness, Phase 5 runtime/context/scheduler/executor suites, Core RTL, DMA, SoC & E2E Matrix)
+# Current Phase 5 working tree: 79 `test/test_*.py` files, all canonical unittest suites
 # (helper-only `test_runtime_u6.py` and `test/pkg_compiler/` were removed); discover collects these
-# plus `test/model_matrix/test_model_matrix.py`. No fresh PASS/test count is claimed by this README.
+# plus `test/model_matrix/test_model_matrix.py`. No full-discovery collected-test count is claimed
+# by this README; Phase 5 independent verification PASS is scoped per
+# build/refactor/verify/P5/static/report.md and build/refactor/verify/P5/sim/report.md.
 python3 -m unittest discover -s test -v
+
+# Phase 5 runtime/context/scheduler/executor targeted suites (local implementation logs exist;
+# Phase 5 independently verified PASS: build/refactor/verify/P5/static/report.md and
+# build/refactor/verify/P5/sim/report.md)
+python3 -m unittest \
+  test.test_context_concurrency test.test_runtime_scheduler test.test_model_residency \
+  test.test_bo_pin_lifecycle test.test_plan_executor_serial test.test_weight_pack_parity \
+  test.test_layout_rows_copy test.test_layout_runtime_residuals \
+  test.test_runtime_capabilities test.test_runtime_direct_io \
+  test.test_runtime_pool_config test.test_onchip_reservation \
+  test.test_mixed_onchip_slot_fallback \
+  test.test_runner_destroy_dma_coherent test.test_kernel_profile_consistency \
+  test.test_runner_row_resolution test.test_executor_boundary_sync -v
 
 # List all parameterized micro / medium / large `ModelSpec`s in the harness catalog
 python3 test/verify_harness.py --list
@@ -151,7 +182,7 @@ python3 -m unittest test.test_oracle_independence test.test_golden_corpus -v
 
 # v6 plan budget (all requested models compiled to exact v6 plans; no estimate-only fallback)
 python3 tools/plan_budget.py --models micro_gemm_odd_m1 \
-  --out-json build/refactor/P4/BENCH/plan_budget.json
+  --out-json build/plan_budget.json
 ```
 
 ### Canonical Tiers & `mockplan` Notes
@@ -167,17 +198,30 @@ python3 tools/plan_budget.py --models micro_gemm_odd_m1 \
   `RESIZE_BILINEAR`, `GROUPNORM`, `WHERE_SELECT`, `PRELU`, and standalone
   `QUANTIZE_INPUT`/`DEQUANTIZE_OUTPUT`; truly unknown/unsupported opcodes fail loudly with
   `MockPlanUnsupportedError` (never a silent skip).
-- Phase 4 coverage status: required proxies (`resnet18`, `mobilenetv3_small`, `bert_base`,
-  `vit_b16`, `yolov8n_w4`), W4 proxies (`vit_w4`, `resnet18_w4`, `smollm2_w4`, `yolov8n_w4`),
-  and `micro_gemm_odd_m1` R1/R2-SIM pass all three tiers 0-ULP in evidence under
-  `build/refactor/P4/WP5C/` and `build/refactor/P4/TESTC/matrix/`. **Full 41-row catalog 3-tier
-  sweep passes 41/41 (failed_models=0, checked_bytes=37404, 0-ULP)** in
-  `build/refactor/P4/WP5C/full/report.json`. Independent Phase 4 verification PASSED:
-  `V-STATIC-P4` zero remaining defects (`build/refactor/verify/P4/static/report_r2.md`, original
-  `report.md`) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`,
-  original `report.md`; final delta 19/19 tests 0 skips, manifest SHA matches emulator, frozen
-  `.bin` unchanged); ready for the Phase 4 commit (no commit hash claimed). One existing documented
-  opt-in `LITENPU_MATRIX_SIM` skip remains for the slow full-sweep unittest. No silent fallback is claimed.
+- Coverage status: historical Phase 4 evidence (on the Phase 4 tree) recorded required proxies
+  (`resnet18`, `mobilenetv3_small`, `bert_base`, `vit_b16`, `yolov8n_w4`), W4 proxies (`vit_w4`,
+  `resnet18_w4`, `smollm2_w4`, `yolov8n_w4`), and `micro_gemm_odd_m1` R1/R2-SIM passing all three
+  tiers 0-ULP in logs under `build/refactor/P4/WP5C/` and `build/refactor/P4/TESTC/matrix/`, plus
+  the full 41-row catalog 3-tier sweep (41/41, `failed_models=0`, `checked_bytes=37404`, 0-ULP in
+  `build/refactor/P4/WP5C/full/report.json`), with independent Phase 4 reports under
+  `build/refactor/verify/P4/`. Those reports apply to the Phase 4 tree, not the Phase 5 working
+  tree. Phase 5 changes and static-verification fixes (initial + post-rerun delta + final layout
+  LOC splits/consolidation and doc/metric truthfulness fixes, plus latest compiler mixed-ONCHIP/DDR slot fallback + demo ONCHIP binding fixes) have local logs
+  under `build/refactor/P5/`; Phase 5 is independently verified PASS (`V-STATIC-P5`
+  `build/refactor/verify/P5/static/report.md`; `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`;
+  ready for the Phase 5 commit — commit hash not claimed in docs). One existing documented opt-in
+  `LITENPU_MATRIX_SIM` skip remains for the slow full-sweep unittest. No silent fallback is
+  claimed. Phase 5 production runtime/context/executor verification is performed by root C
+  mock-backend suites (`test_context_concurrency.py`, `test_runtime_scheduler.py`,
+  `test_model_residency.py`, `test_bo_pin_lifecycle.py`, `test_plan_executor_serial.py`,
+  `test_weight_pack_parity.py`, `test_layout_rows_copy.py`, `test_runtime_capabilities.py`,
+  `test_runtime_direct_io.py`, `test_runtime_pool_config.py`, `test_onchip_reservation.py`, `test_mixed_onchip_slot_fallback.py`,
+  `test_runner_destroy_dma_coherent.py`, `test_kernel_profile_consistency.py`,
+  `test_runner_row_resolution.py`, `test_executor_boundary_sync.py`,
+  `test_layout_runtime_residuals.py`), not by a harness tier; non-legacy runtime layout/stride/tail/
+  weight/tile/group geometry lives in approved `litenpu_layout.c`/`litenpu_layout_f32.c`/
+  `litenpu_layout_runtime.c` + `litenpu_layout_view.c` helper modules with `session_io` boundary
+  (legacy `litenpu_cmd_builder*.c` excluded until Phase 6; §5.7 raw grep 22/31 informational).
 - `TEMPLATES` are real 64-byte hardware `HWTileDesc` records (`<16I`, `addr_space_cfg` opcode
   `TILE`/`OP_SET_BASE`/`OP_NOP_FENCE` and per-slot `AddrSpaceID` bindings: input=INPUT(3),
   weights=WEIGHTS(1), epi=LUT(6), params=AUX_KV(5), arena=ARENA(2), output=OUTPUT(4)). Operand
@@ -198,9 +242,9 @@ python3 tools/plan_budget.py --models micro_gemm_odd_m1 \
 - The frozen numpy-oracle corpus lives in `test/golden/` (`manifest.json` + tiny raw `.bin`
   inputs/outputs only, no ONNX/package blobs). Tests are strictly read-only; an intentional
   oracle/model update requires the separate explicit command
-  `python3 test/golden/freeze_corpus.py --refreeze` in a dedicated commit. Phase 4 explicitly
-  re-froze provenance (`package_abi_version=6`, new oracle source SHA); frozen `.bin` bytes are
-  unchanged.
+  `python3 test/golden/freeze_corpus.py --refreeze` in a dedicated commit. Phase 4 historically
+  re-froze provenance (`package_abi_version=6`, new oracle source SHA); frozen `.bin` bytes
+  remained unchanged.
 - Boundary lint rules live in `tools/check_layers.py`
   (`legacy_hardware_template_marker`, `phase3a_dynamic_hook_dispatch`,
   `layout_primitive_ownership`, `validator_layout_derivation`,
@@ -208,7 +252,18 @@ python3 tools/plan_budget.py --models micro_gemm_odd_m1 \
   `legacy_pkg_abi_version_min`, `legacy_v5_package_surface`, plus Phase 3B removal/URI rules);
   the baseline JSON tracks existing exceptions and new non-baselined findings must remain zero.
   Removed v5 paths are guarded against reintroduction (`test/pkg_compiler/`,
-  `test/test_runtime_u6.py`, `test/c_fixtures/pkg_header_check.c`).
+  `test/test_runtime_u6.py`, `test/c_fixtures/pkg_header_check.c`). Phase 5 added
+  `litenpu_scheduler_wait.c`/`litenpu_scheduler_internal.h` to the kernel-shared common set plus
+  approved layout ownership/header rules for explicit pure primitive modules `litenpu_layout.c`/
+  `litenpu_layout_f32.c`/`litenpu_layout_runtime.c` + helper-only `litenpu_layout_view.c`
+  (declaration-only `litenpu_layout.h`/`litenpu_layout_view.h`; unapproved `litenpu_layout*.c/.h`
+  paths rejected), plus `test/test_layout_runtime_residuals.py` for cross-module hand-layout
+  static guards and wrapper delegation (legacy `litenpu_cmd_builder*.c` excluded until Phase 6);
+  B-01/B-02/B-04 pruned 6 stale source-list entries and
+  removed 12 live `getenv`/weak/platform-macro baseline entries (27 narrow live baseline entries
+  remain). A local working-tree run of `python3 tools/check_layers.py` reports
+  `PASS: findings=103 baselined=103 non_baselined=0` (local check; independent Phase 5 verification
+  PASS: `V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`; §5.7 raw grep 22/31 modules informational only).
 
 ### Hardware Artifact & Bundle Preflight
 
@@ -230,10 +285,10 @@ python3 bench/run_hw_test.py --bundle build/bundles/my_board \
 boot ROM, `csr.csv`, models, payload), checks hardware capability metadata, reconstructs expected
 outputs with `GoldenTileEmulator`, and records preflight/cycle/GOPS telemetry. Add `--load` to
 program `fpga.bit` into volatile SRAM first. Only canonical URIs are accepted (`npu://` on Linux,
-`baremetal://` on bare-metal; test-only `mock://` requires `--allow-mock`). Clean-build Phase 4
+`baremetal://` on bare-metal; test-only `mock://` requires `--allow-mock`). The clean-build tree
 accepts only v6 packages (v4/v5/unknown rejected `LITENPU_ERR_BAD_ABI`) and has no compatibility
 with pre-3B bitstreams or `.pkg.bin` packages; retained production boot ROM assets live in
-`software/pcie_boot_rom/`.
+`software/pcie_boot_rom/`. Board/hardware verification remains deferred to Phase 8 `V-HW-FINAL`.
 
 ---
 

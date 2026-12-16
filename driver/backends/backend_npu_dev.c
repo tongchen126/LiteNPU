@@ -1342,3 +1342,10 @@ const litenpu_kernel_backend_ops_t *litenpu_npu_dev_match_kernel_ops(
 {
     return (ops == &g_npu_dev_ops) ? &g_npu_dev_kernel_ops : NULL;
 }
+
+static const litenpu_backend_registration_t g_litenpu_npu_dev_backend_registration
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_REG_SECTION) = {
+        "npu",
+        litenpu_backend_npu_dev_ops,
+        litenpu_npu_dev_match_kernel_ops
+    };

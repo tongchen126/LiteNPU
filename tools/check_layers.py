@@ -54,11 +54,18 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
   - approved Phase 3A layout/plan Python/C/header modules forbid dynamic
     hook/callback registration, function pointers/weak hooks, eval/exec/dynamic
     imports, and dynamic getattr dispatch on layout/stride/tail/quant names;
-  - `lp_layout_*` C primitives are implemented only in
-    `driver/common/litenpu_layout.c` and declared only in
-    `driver/include/internal/litenpu_layout.h`; `litenpu_layout.c` may only include
-    freestanding layout contract headers, and canonical Python layout helpers live
-    only in `compiler/layout_normalize.py`;
+  - `lp_layout_*` C primitives are implemented only in the approved primitive
+    modules `driver/common/litenpu_layout.c`,
+    `driver/common/litenpu_layout_f32.c`, and
+    `driver/common/litenpu_layout_runtime.c` and declared only in
+    `driver/include/internal/litenpu_layout.h`; private view/helper
+    implementations live only in the approved helper module
+    `driver/common/litenpu_layout_view.c` and are declared only in the
+    declaration-only header `driver/include/internal/litenpu_layout_view.h`;
+    layout headers may not contain logic-bearing function definitions or
+    static-inline bodies; layout modules may only include freestanding layout
+    contract headers, and canonical Python layout helpers live only in
+    `compiler/layout_normalize.py`;
   - `driver/common/litenpu_plan_validator.c` remains pure validation/reloc apply
     (no layout-transform references, layout/stride/tail/quant derivation helpers, or
     compiler/lowering includes);
@@ -234,6 +241,8 @@ KERNEL_SHARED_COMMON_BASENAMES = frozenset({
     "litenpu_bo.h",
     "litenpu_scheduler.c",
     "litenpu_scheduler.h",
+    "litenpu_scheduler_internal.h",
+    "litenpu_scheduler_wait.c",
 })
 KERNEL_CORE_FORBIDDEN_COMMON_BASENAMES = frozenset({
     "litenpu_internal.h",
@@ -451,6 +460,9 @@ PHASE3A_APPROVED_PYTHON_RELS = frozenset({
 })
 PHASE3A_APPROVED_C_RELS = frozenset({
     "driver/common/litenpu_layout.c",
+    "driver/common/litenpu_layout_f32.c",
+    "driver/common/litenpu_layout_runtime.c",
+    "driver/common/litenpu_layout_view.c",
     "driver/common/litenpu_plan_validator.c",
     "driver/common/litenpu_plan_loader.c",
 })
@@ -458,6 +470,7 @@ PHASE3A_APPROVED_HEADER_RELS = frozenset({
     "driver/include/internal/litenpu_plan.h",
     "driver/include/internal/litenpu_reloc.h",
     "driver/include/internal/litenpu_layout.h",
+    "driver/include/internal/litenpu_layout_view.h",
     "driver/include/internal/litenpu_plan_contract_gen.h",
     "driver/include/internal/litenpu_plan_loader.h",
 })
@@ -467,7 +480,26 @@ PHASE3A_APPROVED_LAYOUT_PLAN_RELS = (
     | PHASE3A_APPROVED_HEADER_RELS
 )
 PHASE3A_LAYOUT_C_REL = "driver/common/litenpu_layout.c"
+PHASE3A_LAYOUT_F32_C_REL = "driver/common/litenpu_layout_f32.c"
+PHASE3A_LAYOUT_RUNTIME_C_REL = "driver/common/litenpu_layout_runtime.c"
 PHASE3A_LAYOUT_HEADER_REL = "driver/include/internal/litenpu_layout.h"
+PHASE3A_LAYOUT_HELPER_C_REL = "driver/common/litenpu_layout_view.c"
+PHASE3A_LAYOUT_HELPER_HEADER_REL = "driver/include/internal/litenpu_layout_view.h"
+PHASE3A_LAYOUT_HEADER_RELS = frozenset({
+    PHASE3A_LAYOUT_HEADER_REL,
+    PHASE3A_LAYOUT_HELPER_HEADER_REL,
+})
+PHASE3A_LAYOUT_PRIMITIVE_C_RELS = frozenset({
+    PHASE3A_LAYOUT_C_REL,
+    PHASE3A_LAYOUT_F32_C_REL,
+    PHASE3A_LAYOUT_RUNTIME_C_REL,
+})
+PHASE3A_LAYOUT_C_MODULES = frozenset({
+    PHASE3A_LAYOUT_C_REL,
+    PHASE3A_LAYOUT_F32_C_REL,
+    PHASE3A_LAYOUT_RUNTIME_C_REL,
+    PHASE3A_LAYOUT_HELPER_C_REL,
+})
 PHASE3A_VALIDATOR_C_REL = "driver/common/litenpu_plan_validator.c"
 PHASE4_LOADER_C_REL = "driver/common/litenpu_plan_loader.c"
 PHASE4_LOADER_HEADER_REL = "driver/include/internal/litenpu_plan_loader.h"
@@ -527,6 +559,7 @@ _LAYOUT_C_ALLOWED_INCLUDE_BASENAMES = frozenset({
     "litenpu_plan.h",
     "litenpu_plan_contract_gen.h",
     "litenpu_layout.h",
+    "litenpu_layout_view.h",
 })
 _C_LAYOUT_DEF_RE = re.compile(
     r"\b(lp_layout_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{",
@@ -534,6 +567,22 @@ _C_LAYOUT_DEF_RE = re.compile(
 )
 _C_LAYOUT_DECL_RE = re.compile(
     r"\b(lp_layout_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*;",
+    re.DOTALL,
+)
+_C_LAYOUT_ANY_DEF_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*\{",
+    re.DOTALL,
+)
+_C_LAYOUT_HELPER_DEF_RE = re.compile(
+    r"\b(lp_(?:ld16|ld32|st16|st32|dtype_[A-Za-z0-9_]+|"
+    r"quant_[A-Za-z0-9_]+|desc_[A-Za-z0-9_]+|prod_dims|"
+    r"view_[A-Za-z0-9_]+|fill_row_padding))\s*\([^;{}]*\)\s*\{",
+    re.DOTALL,
+)
+_C_LAYOUT_HELPER_DECL_RE = re.compile(
+    r"\b(lp_(?:ld16|ld32|st16|st32|dtype_[A-Za-z0-9_]+|"
+    r"quant_[A-Za-z0-9_]+|desc_[A-Za-z0-9_]+|prod_dims|"
+    r"view_[A-Za-z0-9_]+|fill_row_padding))\s*\([^;{}]*\)\s*;",
     re.DOTALL,
 )
 _PY_LAYOUT_HELPER_DEF_RE = re.compile(
@@ -1636,45 +1685,135 @@ def scan_phase3a_dynamic_dispatch(
 
 
 def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]:
-    """Enforce pure layout-primitive ownership and boundary rules.
+    """Enforce pure layout-primitive ownership and declaration-only headers.
 
-    C: `lp_layout_*` implementations live only in `driver/common/litenpu_layout.c`,
-    declarations only in `driver/include/internal/litenpu_layout.h`, and layout.c
-    includes only freestanding layout contract headers. Python: canonical layout
-    helpers live only in `compiler/layout_normalize.py`.
+    C: `lp_layout_*` primitive implementations live only in the approved
+    primitive modules `driver/common/litenpu_layout.c`,
+    `driver/common/litenpu_layout_f32.c`, and
+    `driver/common/litenpu_layout_runtime.c` and are declared only in
+    `driver/include/internal/litenpu_layout.h`; unapproved
+    `litenpu_layout_*` source/header files are rejected outright; private
+    view/helper helpers live
+    only in the approved helper module `driver/common/litenpu_layout_view.c` and
+    are declared only in `driver/include/internal/litenpu_layout_view.h`. Both
+    layout headers must be declaration-only (logic-bearing function bodies and
+    `static inline` definitions are rejected). Layout modules may include only
+    freestanding layout contract headers. Python: canonical layout helpers live
+    only in `compiler/layout_normalize.py`.
     """
     findings: list[Violation] = []
     suffix = Path(rel_path).suffix
     if suffix in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
         stripped = _strip_c_comments_and_strings(text)
-        definitions: dict[str, list[int]] = {}
-        for match in _C_LAYOUT_DEF_RE.finditer(stripped):
-            if _c_brace_depth_at(stripped, match.start()) != 0:
-                continue
-            symbol = match.group(1)
-            line = stripped[:match.start()].count("\n") + 1
-            definitions.setdefault(symbol, []).append(line)
-            if rel_path != PHASE3A_LAYOUT_C_REL:
+        is_layout_header = (
+            rel_path in PHASE3A_LAYOUT_HEADER_RELS
+            or (
+                suffix == ".h"
+                and rel_path.startswith("driver/include/internal/litenpu_layout")
+            )
+        )
+        if is_layout_header:
+            for match in _C_LAYOUT_ANY_DEF_RE.finditer(stripped):
+                if _c_brace_depth_at(stripped, match.start()) != 0:
+                    continue
+                symbol = match.group(1)
+                line = stripped[:match.start()].count("\n") + 1
                 findings.append(Violation(
                     rule="layout_primitive_ownership",
                     path=rel_path,
                     line=line,
                     symbol=symbol,
                     message=(
-                        "lp_layout_* primitive implementation must live only in "
-                        f"{PHASE3A_LAYOUT_C_REL} (found definition in {rel_path})"
+                        "layout headers must be declaration-only; logic-bearing "
+                        f"function definition {symbol!r} is forbidden in {rel_path}"
                     ),
                 ))
-        if rel_path == PHASE3A_LAYOUT_C_REL:
-            for symbol, lines in sorted(definitions.items()):
-                for duplicate_line in lines[1:]:
+            if rel_path not in PHASE3A_LAYOUT_HEADER_RELS:
+                findings.append(Violation(
+                    rule="layout_primitive_ownership",
+                    path=rel_path,
+                    line=1,
+                    symbol=Path(rel_path).name,
+                    message=(
+                        "unapproved layout header path; approved declaration headers "
+                        f"are {', '.join(sorted(PHASE3A_LAYOUT_HEADER_RELS))}"
+                    ),
+                ))
+        else:
+            if (
+                Path(rel_path).name.startswith("litenpu_layout")
+                and rel_path not in PHASE3A_LAYOUT_C_MODULES
+            ):
+                findings.append(Violation(
+                    rule="layout_primitive_ownership",
+                    path=rel_path,
+                    line=1,
+                    symbol=Path(rel_path).name,
+                    message=(
+                        "unapproved litenpu_layout_* implementation module; approved "
+                        f"layout modules are {', '.join(sorted(PHASE3A_LAYOUT_C_MODULES))}"
+                    ),
+                ))
+            definitions: dict[str, list[int]] = {}
+            for match in _C_LAYOUT_DEF_RE.finditer(stripped):
+                if _c_brace_depth_at(stripped, match.start()) != 0:
+                    continue
+                symbol = match.group(1)
+                line = stripped[:match.start()].count("\n") + 1
+                definitions.setdefault(symbol, []).append(line)
+                if rel_path not in PHASE3A_LAYOUT_PRIMITIVE_C_RELS:
                     findings.append(Violation(
                         rule="layout_primitive_ownership",
                         path=rel_path,
-                        line=duplicate_line,
+                        line=line,
                         symbol=symbol,
-                        message=f"duplicate lp_layout_* primitive definition {symbol!r}",
+                        message=(
+                            "lp_layout_* primitive implementation must live only in "
+                            "approved layout primitive modules "
+                            f"{', '.join(sorted(PHASE3A_LAYOUT_PRIMITIVE_C_RELS))} "
+                            f"(found definition in {rel_path})"
+                        ),
                     ))
+            if rel_path in PHASE3A_LAYOUT_PRIMITIVE_C_RELS:
+                for symbol, lines in sorted(definitions.items()):
+                    for duplicate_line in lines[1:]:
+                        findings.append(Violation(
+                            rule="layout_primitive_ownership",
+                            path=rel_path,
+                            line=duplicate_line,
+                            symbol=symbol,
+                            message=f"duplicate lp_layout_* primitive definition {symbol!r}",
+                        ))
+            helper_definitions: dict[str, list[int]] = {}
+            for match in _C_LAYOUT_HELPER_DEF_RE.finditer(stripped):
+                if _c_brace_depth_at(stripped, match.start()) != 0:
+                    continue
+                symbol = match.group(1)
+                line = stripped[:match.start()].count("\n") + 1
+                helper_definitions.setdefault(symbol, []).append(line)
+                if rel_path != PHASE3A_LAYOUT_HELPER_C_REL:
+                    findings.append(Violation(
+                        rule="layout_primitive_ownership",
+                        path=rel_path,
+                        line=line,
+                        symbol=symbol,
+                        message=(
+                            "layout view/helper implementation must live only in "
+                            f"{PHASE3A_LAYOUT_HELPER_C_REL} (found definition in {rel_path})"
+                        ),
+                    ))
+            if rel_path == PHASE3A_LAYOUT_HELPER_C_REL:
+                for symbol, lines in sorted(helper_definitions.items()):
+                    for duplicate_line in lines[1:]:
+                        findings.append(Violation(
+                            rule="layout_primitive_ownership",
+                            path=rel_path,
+                            line=duplicate_line,
+                            symbol=symbol,
+                            message=(
+                                f"duplicate layout view/helper definition {symbol!r}"
+                            ),
+                        ))
         for match in _C_LAYOUT_DECL_RE.finditer(stripped):
             if _c_brace_depth_at(stripped, match.start()) != 0:
                 continue
@@ -1692,7 +1831,24 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                     f"{PHASE3A_LAYOUT_HEADER_REL} (found declaration in {rel_path})"
                 ),
             ))
-        if rel_path == PHASE3A_LAYOUT_C_REL:
+        for match in _C_LAYOUT_HELPER_DECL_RE.finditer(stripped):
+            if _c_brace_depth_at(stripped, match.start()) != 0:
+                continue
+            if rel_path == PHASE3A_LAYOUT_HELPER_HEADER_REL:
+                continue
+            symbol = match.group(1)
+            line = stripped[:match.start()].count("\n") + 1
+            findings.append(Violation(
+                rule="layout_primitive_ownership",
+                path=rel_path,
+                line=line,
+                symbol=symbol,
+                message=(
+                    "layout view/helper declarations must live only in "
+                    f"{PHASE3A_LAYOUT_HELPER_HEADER_REL} (found declaration in {rel_path})"
+                ),
+            ))
+        if rel_path in PHASE3A_LAYOUT_C_MODULES:
             for lineno, line in enumerate(text.splitlines(), 1):
                 match = _INCLUDE_RE.match(line)
                 if not match:
@@ -1706,7 +1862,7 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
                         line=lineno,
                         symbol=inc,
                         message=(
-                            "litenpu_layout.c pure layout primitives may only include "
+                            f"{Path(rel_path).name} pure layout module may only include "
                             "freestanding layout contract headers; forbidden include "
                             f"{inc!r}"
                         ),

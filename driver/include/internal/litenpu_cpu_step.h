@@ -1,0 +1,130 @@
+/*
+ * This file is part of LiteNPU.
+ *
+ * Copyright (c) 2026 LiteNPU Contributors
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Phase 5 mechanical OpRecord -> `litenpu_cpu_op_desc_t` mapper and CPU step
+ * executor. Maps frozen operator semantics from the decoded OpRecord and
+ * resolves every operand's slot, row stride and layout mechanically from the
+ * validated v6 plan tensor descriptors and frozen step accesses (no heuristic
+ * candidate ranking and no flag-derived stride reconstruction); missing or
+ * inconsistent frozen descriptors fail deterministically with BAD_PLAN.
+ * Dispatches to the freestanding `litenpu_cpu_exec_op` operator math and to pure
+ * `lp_layout_*` primitives for FLATTEN_RESHAPE/SLICE/QUANTIZE/DEQUANTIZE layout
+ * mechanics.
+ *
+ * Freestanding C99: no allocation, no POSIX/libc I/O, no mutable global state,
+ * no dynamic hooks/callbacks, and no 64-bit `/` or `%` operations.
+ */
+
+#ifndef LITENPU_DRV_CPU_STEP_H
+#define LITENPU_DRV_CPU_STEP_H
+
+#include "litenpu_types.h"
+#include "litenpu_cmd_builder.h"
+#include "litenpu_plan_decode.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Frozen OpRecord layer flag / sub-flag constants (matching `common.py`; guarded). */
+
+#ifndef LITENPU_LAYER_FLAG_HW_ACCEL
+#define LITENPU_LAYER_FLAG_HW_ACCEL        (1u << 0)
+#define LITENPU_LAYER_FLAG_PER_CHANNEL_REQ (1u << 1)
+#define LITENPU_LAYER_FLAG_IM2COL_NEEDED   (1u << 2)
+#define LITENPU_LAYER_FLAG_IN_PLACE_ALIAS  (1u << 3)
+#define LITENPU_LAYER_FLAG_FUSED_LUT       (1u << 4)
+#define LITENPU_LAYER_FLAG_BROADCAST_IN2   (1u << 7)
+#define LITENPU_LAYER_FLAG_ASYM_WEIGHT_ZP  (1u << 8)
+#define LITENPU_LAYER_FLAG_GROUP_QUANT     (1u << 9)
+#define LITENPU_LAYER_FLAG_TRANSPOSE_B     (1u << 10)
+#define LITENPU_LAYER_FLAG_SPATIAL_IM2COL  (1u << 11)
+#define LITENPU_LAYER_FLAG_TILE_BLOCKED_IN  (1u << 14)
+#define LITENPU_LAYER_FLAG_TILE_BLOCKED_OUT (1u << 15)
+#endif
+
+#ifndef LITENPU_LAYER_SPACE_IN_ONCHIP
+#define LITENPU_LAYER_SPACE_IN_ONCHIP      (1u << 13)
+#define LITENPU_LAYER_SPACE_IN2_ONCHIP     (1u << 14)
+#define LITENPU_LAYER_SPACE_OUT_ONCHIP     (1u << 15)
+#endif
+
+#ifndef LITENPU_SUBFLAG_IN2_UINT8
+#define LITENPU_SUBFLAG_IN2_UINT8          (1u << 0)
+#define LITENPU_SUBFLAG_PRE_LUT_UINT8      (1u << 2)
+#define LITENPU_SUBFLAG_POOL_EXCLUDE_PAD   (1u << 3)
+#define LITENPU_SUBFLAG_AXIS_H             (1u << 4)
+#define LITENPU_SUBFLAG_AXIS_W             (1u << 5)
+#define LITENPU_SUBFLAG_FLAT_STREAM        (1u << 6)
+#define LITENPU_SUBFLAG_DECONV_INTERLEAVE  (1u << 7)
+#endif
+
+#ifndef LITENPU_SOFTMAX_R0_CAUSAL_MASK
+#define LITENPU_SOFTMAX_R0_CAUSAL_MASK     (1u << 0)
+#endif
+#ifndef LITENPU_GATHER_R0_WEIGHT_TABLE
+#define LITENPU_GATHER_R0_WEIGHT_TABLE     (1u << 0)
+#define LITENPU_GATHER_R0_CONST_INDICES    (1u << 1)
+#endif
+#ifndef LITENPU_TRANSPOSE_SUBOP_MAT2D
+#define LITENPU_TRANSPOSE_SUBOP_MAT2D      0u
+#define LITENPU_TRANSPOSE_SUBOP_SWAP_MID   1u
+#endif
+
+/* CPU Step Context ----------------------------------------------------------------------------- */
+
+/*
+ * Mechanical execution context for one decoded OpRecord.
+ *   slot_ptrs  : host pointers per plan buffer slot (NULL if unallocated);
+ *                read-only slots (weight/epilogue/constant) are addressed through
+ *                the OpRecord weight_slot/epilogue_slot fields.
+ *   slot_count : number of entries in `slot_ptrs`.
+ *   caps       : optional core caps (tile_m/n/k, simd_k, lanes_n, dma_bytes);
+ *                NULL/zero fields use the frozen CPU defaults (16/16/16/8/8/16).
+ *   loaded     : validated v6 package view used for frozen buffer-slot bounds and
+ *                mechanical operand layout resolution from tensor descriptors.
+ *   step       : optional frozen plan step (when executing a plan) used to verify
+ *                that each resolved operand span is present in the frozen access
+ *                list with the required access mode; when NULL (pure mapping
+ *                inspection), descriptor/access consistency is validated from
+ *                `loaded` alone.
+ */
+typedef struct {
+    const uint8_t *const      *slot_ptrs;
+    uint32_t                   slot_count;
+    const litenpu_core_caps_t *caps;
+    const lp_loaded_package_t *loaded;
+    const lp_step_t           *step;
+} litenpu_cpu_step_ctx_t;
+
+/*
+ * Build the mechanical `litenpu_cpu_op_desc_t` for one decoded OpRecord.
+ * Resolves `in1`/`in2`/`out` pointers and row strides plus `where_y` strictly
+ * from validated frozen plan tensor descriptors/accesses; missing, ambiguous
+ * or inconsistent frozen descriptor data returns `LITENPU_ERR_BAD_PLAN`.
+ */
+int litenpu_cpu_step_build_desc(
+    const lp_op_record_t             *rec,
+    const litenpu_cpu_step_ctx_t     *ctx,
+    litenpu_cpu_op_desc_t            *out_desc);
+
+/*
+ * Execute one decoded OpRecord mechanically over the package buffer slots.
+ * Validates record fields, slot pointers, offsets and operand spans before
+ * dispatching to `litenpu_cpu_exec_op` (or the pure-layout QUANTIZE/DEQUANTIZE,
+ * FLATTEN_RESHAPE, and full-width SLICE paths). Returns LITENPU_OK or a
+ * deterministic negative LITENPU_ERR_*; never dereferences a NULL/unallocated
+ * slot or an out-of-bounds plan span.
+ */
+int litenpu_cpu_step_exec(
+    const lp_op_record_t         *rec,
+    const litenpu_cpu_step_ctx_t *ctx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LITENPU_DRV_CPU_STEP_H */

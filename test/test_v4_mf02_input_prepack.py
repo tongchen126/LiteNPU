@@ -12,9 +12,10 @@ Covers:
     `V6IoRecord`s and OpRecords;
   * canonical prepack behavior for multi-consumer entry graphs (no legacy CPU PAD fallback);
   * emulator + IR 0-ULP parity against GraphIR evaluator (v6 `GoldenTileEmulator`);
-  * Phase 4 runtime v6 load/info/IO/prepack metadata, v4/v5/ABI/corrupt clean rejection and
-    deterministic Phase 5 execution deferral (`LITENPU_ERR_UNSUPPORTED_OP` = -9) via the C
-    driver harness (production prepack execution/staging is Phase 5 work);
+  * Phase 5 runtime v6 load/info/IO/prepack metadata, v4/v5/ABI/corrupt clean rejection, and
+    real mock-backend 0-ULP execution via the C driver harness across runner raw-logical input
+    prepack copy, runner prepacked storage copy, session FP32 LOGICAL and quantized RAW views,
+    session async/wait and batch, and batch BO paths;
   * adapter `disabled` partitioner no longer blocked by entry channel PAD;
   * synthetic constant-GEMM entry consumer weight zero-extension at lowerer level.
 """
@@ -23,6 +24,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -61,6 +64,7 @@ from litenpu.compiler.lowering_passes import _insert_spatial2d_entry_pad_if_need
 from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
+    get_driver_dir,
     get_driver_include_dir,
     get_driver_internal_include_dir,
 )
@@ -194,52 +198,94 @@ def _mutate_io_record(pkg_bytes: bytes, index: int, field_off: int, new_bytes: b
     return _mutate_constants(bytes(out), rec_off, bytes(new_bytes))
 
 
+def _manifest_source_paths(manifest_path: Path, var_name: str) -> list[Path]:
+    """Resolve C source paths listed under ``var_name`` in ``driver/sources.mk``."""
+    if not manifest_path.is_file():
+        raise RuntimeError(f"canonical driver source manifest missing: {manifest_path}")
+    text = manifest_path.read_text(encoding="utf-8").replace("\\\n", " ")
+    match = re.search(rf"(?m)^\s*{re.escape(var_name)}\s*:?=\s*(.+)$", text)
+    if match is None:
+        raise RuntimeError(f"{var_name} missing from canonical driver/sources.mk")
+    rels = re.findall(r"(?:common|backends)/[A-Za-z0-9_]+\.c", match.group(1))
+    if not rels:
+        raise RuntimeError(f"{var_name} lists no C sources in canonical driver/sources.mk")
+    return [manifest_path.parent / rel for rel in rels]
+
+
+def _find_cc() -> list[str]:
+    cc_env = os.environ.get("CC", "").strip()
+    argv = shlex.split(cc_env) if cc_env else []
+    if argv:
+        if shutil.which(argv[0]) is None and not Path(argv[0]).is_file():
+            raise RuntimeError(f"configured CC {argv[0]!r} not found (no silent skip)")
+        return argv
+    gcc = shutil.which("gcc")
+    if not gcc:
+        raise RuntimeError("Host C compiler (CC / gcc) required (no silent skip)")
+    return [gcc]
+
+
 def _compile_driver_harness(work: Path, src_text: str) -> Path:
-    cc = os.environ.get("CC") or shutil.which("gcc")
-    if not cc:
-        raise RuntimeError("Host C compiler (CC / gcc) required")
+    cc_argv = _find_cc()
     inc_dir = Path(get_driver_include_dir())
     int_dir = Path(get_driver_internal_include_dir())
     com_dir = Path(get_driver_common_dir())
     bak_dir = Path(get_driver_backends_dir())
+    kernel_inc = Path(get_driver_dir()) / "kernel" / "include"
+    manifest_path = Path(get_driver_dir()) / "sources.mk"
+    env = get_tool_env(include_vivado=False)
     src = work / "mf02_harness.c"
     src.write_text(src_text, encoding="utf-8")
     obj_dir = work / "objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
-    srcs = [src] + sorted(com_dir.glob("*.c")) + [
-        bak_dir / "linux_platform.c",
-        bak_dir / "linux_file_io.c",
-        bak_dir / "backend_mock.c",
-        bak_dir / "mock_tile_exec.c",
-    ]
+    common_srcs = sorted(com_dir.glob("*.c"))
+    backend_srcs = (
+        _manifest_source_paths(manifest_path, "LITENPU_DRIVER_BACKEND_PROD_SRCS")
+        + _manifest_source_paths(manifest_path, "LITENPU_DRIVER_BACKEND_MOCK_SRCS")
+    )
+    srcs = [src, *common_srcs, *backend_srcs]
+    for s in srcs:
+        if not s.is_file():
+            raise RuntimeError(f"required C source missing: {s}")
     objs = []
+    strict_flags = [
+        "-D_FILE_OFFSET_BITS=64",
+        "-D_DEFAULT_SOURCE", "-D_POSIX_C_SOURCE=200809L",
+        "-DLITENPU_ENABLE_MOCK_BACKEND=1",
+        "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-pthread",
+        f"-I{inc_dir}", f"-I{int_dir}", f"-I{com_dir}", f"-I{bak_dir}",
+        f"-I{kernel_inc}",
+    ]
     for s in srcs:
         obj = obj_dir / (s.parent.name + "_" + s.stem + ".o")
-        is_backend = s.parent == bak_dir
+        is_backend = s.parent.resolve() == bak_dir.resolve()
         cmd = [
-            cc,
+            *cc_argv,
             "-std=gnu99" if is_backend else "-std=c99",
-            "-D_DEFAULT_SOURCE", "-D_POSIX_C_SOURCE=200809L",
-            "-O1", "-g", "-Wall", "-Wextra", "-Werror",
-            f"-I{inc_dir}", f"-I{int_dir}", f"-I{com_dir}", f"-I{bak_dir}",
+            *strict_flags,
             "-c", str(s), "-o", str(obj),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(
+            cmd, cwd=str(Path(__file__).resolve().parent.parent), env=env,
+            capture_output=True, text=True, timeout=120, check=False,
+        )
         if proc.returncode != 0:
-            raise RuntimeError(f"Compile failed for {s.name}:\n{proc.stderr}")
+            raise RuntimeError(
+                f"Compile failed for {s.name}:\n{proc.stdout}{proc.stderr}"
+            )
         objs.append(obj)
     out = work / "mf02_harness"
     proc = subprocess.run(
-        [cc, "-O1", *[str(o) for o in objs], "-pthread", "-lm", "-o", str(out)],
-        capture_output=True, text=True,
+        [*cc_argv, "-O1", "-pthread", *[str(o) for o in objs], "-lm", "-o", str(out)],
+        cwd=str(Path(__file__).resolve().parent.parent), env=env,
+        capture_output=True, text=True, timeout=120, check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"Link failed:\n{proc.stderr}")
+        raise RuntimeError(f"Link failed:\n{proc.stdout}{proc.stderr}")
     return out
 
 
 _HARNESS_C = r"""
-#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -251,39 +297,165 @@ _HARNESS_C = r"""
 #include "litenpu_runner.h"
 #include "litenpu_session.h"
 
-#define EXPECT_PHASE5_RC (-9)
+/* Named harness constants (no raw magic numbers in harness logic). */
+#define HARNESS_OK                       0
+#define HARNESS_FAIL                     1
+#define HARNESS_USAGE                    2
+#define HARNESS_ZERO                     0u
+#define HARNESS_ONE                      1u
+#define HARNESS_TWO                      2u
+#define HARNESS_THREE                    3u
+#define HARNESS_FOUR_NDIM                4u
+#define HARNESS_U64_ZERO                 0ULL
+#define HARNESS_NUM_BASE                 10
+#define HARNESS_MIN_ARGC                 2
+#define HARNESS_PREPACK_ARGC             19
+#define HARNESS_REJECT_ARGC              4
+#define HARNESS_EXPECTED_IO_COUNT        1u
+#define HARNESS_EXPECTED_ARENA_SLOTS     HARNESS_ONE
+#define HARNESS_BATCH_BO_SIZE            HARNESS_THREE
+#define HARNESS_SESSION_BATCH_ITEMS      HARNESS_TWO
+#define HARNESS_GUARD_BYTES              64u
+#define HARNESS_ALIGN_BYTES              64u
+#define HARNESS_ALIGN_MASK               (HARNESS_ALIGN_BYTES - HARNESS_ONE)
+#define HARNESS_SENTINEL                 0xAAu
+#define HARNESS_OUT_SENTINEL             0xA5u
+#define HARNESS_ROWCOPY_PAD              0x7Cu
+#define HARNESS_ROWCOPY_NOISE            0xA5u
+#define HARNESS_ROWCOPY_BUF_BYTES        1024u
+#define HARNESS_ROWCOPY_REF_BYTES        128u
+#define HARNESS_ROWCOPY_DST_OFF          512
+#define HARNESS_ROWCOPY_SEED_MUL         37u
+#define HARNESS_ROWCOPY_SEED_ADD         11u
+#define HARNESS_ROWCOPY_BYTE_MASK        0xFFu
+#define HARNESS_WAIT_TIMEOUT_MS          5000u
+#define HARNESS_ALLOC_EXTRA_BYTES        1u
+#define HARNESS_LONG_ZERO                0L
+#define HARNESS_FP32_BYTES               sizeof(float)
+#define HARNESS_MOCK_URI                 "mock://?features=0xf&onchip_kb=0"
+#define HARNESS_MODE_PREPACK             "prepack"
+#define HARNESS_MODE_REJECT              "reject"
+#define HARNESS_MODE_ROWCOPY             "rowcopy"
 
 static uint8_t *read_bin(const char *path, size_t *sz_out)
 {
-    FILE *fp = fopen(path, "rb");
+    FILE *fp;
     long sz;
     uint8_t *buf;
-    *sz_out = 0u;
-    assert(fp != NULL);
-    assert(fseek(fp, 0L, SEEK_END) == 0);
-    sz = ftell(fp);
-    assert(sz >= 0L);
-    rewind(fp);
-    buf = (uint8_t *)malloc((size_t)sz + 1u);
-    assert(buf != NULL);
-    if (sz > 0L) {
-        assert(fread(buf, 1u, (size_t)sz, fp) == (size_t)sz);
+
+    *sz_out = (size_t)HARNESS_ZERO;
+    fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return NULL;
     }
-    fclose(fp);
+    if (fseek(fp, (long)HARNESS_LONG_ZERO, SEEK_END) != (int)HARNESS_ZERO) {
+        (void)fclose(fp);
+        return NULL;
+    }
+    sz = ftell(fp);
+    if (sz < HARNESS_LONG_ZERO) {
+        (void)fclose(fp);
+        return NULL;
+    }
+    rewind(fp);
+    buf = (uint8_t *)malloc((size_t)sz + (size_t)HARNESS_ALLOC_EXTRA_BYTES);
+    if (buf == NULL) {
+        (void)fclose(fp);
+        return NULL;
+    }
+    if (sz > HARNESS_LONG_ZERO &&
+        fread(buf, (size_t)HARNESS_ONE, (size_t)sz, fp) != (size_t)sz) {
+        free(buf);
+        (void)fclose(fp);
+        return NULL;
+    }
+    (void)fclose(fp);
     *sz_out = (size_t)sz;
     return buf;
 }
 
-static int all_zero(const void *p, size_t n)
+static bool all_zero(const void *p, size_t n)
 {
     const uint8_t *b = (const uint8_t *)p;
     size_t i;
-    for (i = 0u; i < n; ++i) {
-        if (b[i] != 0u) {
-            return 0;
+    for (i = (size_t)HARNESS_ZERO; i < n; ++i) {
+        if (b[i] != (uint8_t)HARNESS_ZERO) {
+            return false;
         }
     }
-    return 1;
+    return true;
+}
+
+static bool bytes_equal(const uint8_t *a, const uint8_t *b, size_t n)
+{
+    size_t i;
+    for (i = (size_t)HARNESS_ZERO; i < n; ++i) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool buffer_sentinel_intact(const uint8_t *buf, size_t n)
+{
+    size_t i;
+    for (i = (size_t)HARNESS_ZERO; i < n; ++i) {
+        if (buf[i] != (uint8_t)HARNESS_OUT_SENTINEL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool check_output_guard(
+    const char    *label,
+    const uint8_t *buf,
+    const uint8_t *expected,
+    size_t         out_b)
+{
+    size_t i;
+    size_t first = out_b;
+    size_t mism = (size_t)HARNESS_ZERO;
+
+    for (i = (size_t)HARNESS_ZERO; i < out_b; ++i) {
+        if (buf[i] != expected[i]) {
+            if (first == out_b) {
+                first = i;
+            }
+            ++mism;
+        }
+    }
+    for (i = out_b; i < out_b + (size_t)HARNESS_GUARD_BYTES; ++i) {
+        if (buf[i] != (uint8_t)HARNESS_OUT_SENTINEL) {
+            fprintf(stderr, "FAIL %s output guard overwritten at %zu\n", label, i);
+            return false;
+        }
+    }
+    if (mism != (size_t)HARNESS_ZERO) {
+        fprintf(stderr, "FAIL %s output mismatch count=%zu first=%zu got=%02x exp=%02x\n",
+                label, mism, first, (unsigned)buf[first], (unsigned)expected[first]);
+        return false;
+    }
+    return true;
+}
+
+static bool check_stats(
+    const char                *label,
+    const litenpu_run_stats_t *stats,
+    uint32_t                   exp_layers)
+{
+    if (stats->total_layers != exp_layers ||
+        stats->hw_layers != exp_layers ||
+        stats->cpu_fallback_layers != HARNESS_ZERO ||
+        stats->logical_ops == HARNESS_U64_ZERO) {
+        fprintf(stderr,
+                "FAIL %s stats layers=%u/%u hw=%u cpu=%u ops=%llu\n",
+                label, stats->total_layers, exp_layers, stats->hw_layers,
+                stats->cpu_fallback_layers, (unsigned long long)stats->logical_ops);
+        return false;
+    }
+    return true;
 }
 
 static void reset_view(litenpu_tensor_view_t *v)
@@ -291,27 +463,72 @@ static void reset_view(litenpu_tensor_view_t *v)
     litenpu_tensor_view_init(v);
 }
 
+static void set_view_4d(
+    litenpu_tensor_view_t *v,
+    void                  *data,
+    uint8_t                dtype,
+    uint8_t                layout,
+    uint32_t               c,
+    uint32_t               h,
+    uint32_t               w)
+{
+    reset_view(v);
+    v->data       = data;
+    v->dtype      = dtype;
+    v->layout     = layout;
+    v->ndim       = HARNESS_FOUR_NDIM;
+    v->shape[0]   = (int64_t)HARNESS_ONE;
+    v->shape[1]   = (int64_t)c;
+    v->shape[2]   = (int64_t)h;
+    v->shape[3]   = (int64_t)w;
+}
+
+static void set_view_raw_1d(
+    litenpu_tensor_view_t *v,
+    void                  *data,
+    uint8_t                dtype,
+    uint32_t               bytes)
+{
+    reset_view(v);
+    v->data     = data;
+    v->dtype    = dtype;
+    v->layout   = (uint8_t)LITENPU_IO_LAYOUT_RAW;
+    v->ndim     = HARNESS_ONE;
+    v->shape[0] = (int64_t)bytes;
+}
+
 static int run_prepack_case(int argc, char **argv)
 {
-    if (argc != 14) {
-        fprintf(stderr, "bad prepack args %d\n", argc);
-        return 2;
-    }
-    const char *pkg_path     = argv[2];
-    uint32_t exp_in_dtype    = (uint32_t)strtoul(argv[3], NULL, 0);
-    int      exp_in_zp       = (int)strtol(argv[4], NULL, 0);
-    uint32_t exp_kind        = (uint32_t)strtoul(argv[5], NULL, 0);
-    uint32_t exp_pad_value   = (uint32_t)strtoul(argv[6], NULL, 0);
-    uint32_t exp_logical_b   = (uint32_t)strtoul(argv[7], NULL, 0);
-    uint32_t exp_storage_b   = (uint32_t)strtoul(argv[8], NULL, 0);
-    uint32_t exp_row_stride  = (uint32_t)strtoul(argv[9], NULL, 0);
-    uint32_t exp_in_ch       = (uint32_t)strtoul(argv[10], NULL, 0);
-    uint32_t exp_out_ch      = (uint32_t)strtoul(argv[11], NULL, 0);
-    uint32_t exp_out_b       = (uint32_t)strtoul(argv[12], NULL, 0);
-    uint32_t exp_layers      = (uint32_t)strtoul(argv[13], NULL, 0);
+    const char *pkg_path;
+    const char *logical_path;
+    const char *packed_path;
+    const char *fp32_path;
+    const char *exp_raw_path;
+    const char *exp_nchw_path;
+    uint32_t exp_in_dtype;
+    int      exp_in_zp;
+    uint32_t exp_kind;
+    uint32_t exp_pad_value;
+    uint32_t exp_logical_b;
+    uint32_t exp_storage_b;
+    uint32_t exp_row_stride;
+    uint32_t exp_in_ch;
+    uint32_t exp_out_ch;
+    uint32_t exp_out_b;
+    uint32_t exp_layers;
 
-    size_t pkg_len = 0u;
-    uint8_t *pkg = read_bin(pkg_path, &pkg_len);
+    size_t pkg_len = (size_t)HARNESS_ZERO;
+    size_t logical_len = (size_t)HARNESS_ZERO;
+    size_t packed_len = (size_t)HARNESS_ZERO;
+    size_t fp32_len = (size_t)HARNESS_ZERO;
+    size_t exp_raw_len = (size_t)HARNESS_ZERO;
+    size_t exp_nchw_len = (size_t)HARNESS_ZERO;
+    uint8_t *pkg = NULL;
+    uint8_t *logical_in = NULL;
+    uint8_t *packed_in = NULL;
+    uint8_t *fp32_in = NULL;
+    uint8_t *exp_raw = NULL;
+    uint8_t *exp_nchw = NULL;
 
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
@@ -325,29 +542,82 @@ static int run_prepack_case(int argc, char **argv)
     litenpu_run_stats_t stats;
     litenpu_bo_t *in_batch_bo = NULL, *out_batch_bo = NULL;
     litenpu_async_handle_t ah;
-    uint8_t *in_fp32 = NULL, *out_buf = NULL, *in_q = NULL, *prepack = NULL;
+    uint8_t *out_buf = NULL;
     uint32_t in_stride, out_stride;
-    uint32_t num_layers = 0u, hw_layers = 0u, cpu_layers = 0u, arena_bytes = 0u;
-    int rc = 1;
+    uint32_t num_layers = HARNESS_ZERO, hw_layers = HARNESS_ZERO;
+    uint32_t cpu_layers = HARNESS_ZERO, arena_bytes = HARNESS_ZERO;
+    uint32_t C, H, W, OC, OH, OW;
+    uint64_t single_ops;
+    uint32_t bad_in_b;
+    int rc = HARNESS_FAIL;
 
-    assert(exp_logical_b > 0u && exp_storage_b >= exp_logical_b && exp_out_b > 0u);
+    if (argc != HARNESS_PREPACK_ARGC) {
+        fprintf(stderr, "bad prepack args %d\n", argc);
+        return HARNESS_USAGE;
+    }
+    pkg_path      = argv[2];
+    logical_path  = argv[3];
+    packed_path   = argv[4];
+    fp32_path     = argv[5];
+    exp_raw_path  = argv[6];
+    exp_nchw_path = argv[7];
+    exp_in_dtype  = (uint32_t)strtoul(argv[8], NULL, HARNESS_NUM_BASE);
+    exp_in_zp     = (int)strtol(argv[9], NULL, HARNESS_NUM_BASE);
+    exp_kind      = (uint32_t)strtoul(argv[10], NULL, HARNESS_NUM_BASE);
+    exp_pad_value = (uint32_t)strtoul(argv[11], NULL, HARNESS_NUM_BASE);
+    exp_logical_b = (uint32_t)strtoul(argv[12], NULL, HARNESS_NUM_BASE);
+    exp_storage_b = (uint32_t)strtoul(argv[13], NULL, HARNESS_NUM_BASE);
+    exp_row_stride = (uint32_t)strtoul(argv[14], NULL, HARNESS_NUM_BASE);
+    exp_in_ch     = (uint32_t)strtoul(argv[15], NULL, HARNESS_NUM_BASE);
+    exp_out_ch    = (uint32_t)strtoul(argv[16], NULL, HARNESS_NUM_BASE);
+    exp_out_b     = (uint32_t)strtoul(argv[17], NULL, HARNESS_NUM_BASE);
+    exp_layers    = (uint32_t)strtoul(argv[18], NULL, HARNESS_NUM_BASE);
 
-    if (litenpu_open_uri("mock://?features=0xf&onchip_kb=0", NULL, &dev) != LITENPU_OK || dev == NULL) {
+    assert(exp_logical_b > HARNESS_ZERO && exp_storage_b >= exp_logical_b &&
+           exp_out_b > HARNESS_ZERO);
+
+    pkg        = read_bin(pkg_path, &pkg_len);
+    logical_in = read_bin(logical_path, &logical_len);
+    packed_in  = read_bin(packed_path, &packed_len);
+    fp32_in    = read_bin(fp32_path, &fp32_len);
+    exp_raw    = read_bin(exp_raw_path, &exp_raw_len);
+    exp_nchw   = read_bin(exp_nchw_path, &exp_nchw_len);
+    if (pkg == NULL || logical_in == NULL || packed_in == NULL ||
+        fp32_in == NULL || exp_raw == NULL || exp_nchw == NULL) {
+        fprintf(stderr, "FAIL read harness fixture files\n");
+        goto done;
+    }
+    if (logical_len != (size_t)exp_logical_b ||
+        packed_len != (size_t)exp_storage_b ||
+        fp32_len != (size_t)exp_logical_b * HARNESS_FP32_BYTES ||
+        exp_raw_len != (size_t)exp_out_b ||
+        exp_nchw_len != (size_t)exp_out_b) {
+        fprintf(stderr,
+                "FAIL fixture lengths logical=%zu/%u packed=%zu/%u fp32=%zu/%zu exp_raw=%zu/%u exp_nchw=%zu/%u\n",
+                logical_len, exp_logical_b, packed_len, exp_storage_b,
+                fp32_len, (size_t)exp_logical_b * HARNESS_FP32_BYTES,
+                exp_raw_len, exp_out_b, exp_nchw_len, exp_out_b);
+        goto done;
+    }
+
+    if (litenpu_open_uri(HARNESS_MOCK_URI, NULL, &dev) != LITENPU_OK || dev == NULL) {
         fprintf(stderr, "FAIL open mock\n");
         goto done;
     }
     litenpu_model_cfg_init_default(&mcfg);
     mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
-    if (litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model) != LITENPU_OK || model == NULL) {
+    if (litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model) != LITENPU_OK ||
+        model == NULL) {
         fprintf(stderr, "FAIL model load\n");
         goto done;
     }
-    if (litenpu_model_num_inputs(model) != 1u || litenpu_model_num_outputs(model) != 1u) {
+    if (litenpu_model_num_inputs(model) != HARNESS_EXPECTED_IO_COUNT ||
+        litenpu_model_num_outputs(model) != HARNESS_EXPECTED_IO_COUNT) {
         fprintf(stderr, "FAIL model IO counts\n");
         goto done;
     }
-    if (litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK ||
-        litenpu_model_get_output_info(model, 0u, &out_info) != LITENPU_OK) {
+    if (litenpu_model_get_input_info(model, HARNESS_ZERO, &in_info) != LITENPU_OK ||
+        litenpu_model_get_output_info(model, HARNESS_ZERO, &out_info) != LITENPU_OK) {
         fprintf(stderr, "FAIL model io info\n");
         goto done;
     }
@@ -361,9 +631,11 @@ static int run_prepack_case(int argc, char **argv)
         (uint32_t)in_info.dtype != exp_in_dtype ||
         (int)in_info.zp != exp_in_zp ||
         in_info.layout != (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
-        in_info.ndim != 4u || out_info.ndim != 4u ||
+        in_info.ndim != HARNESS_FOUR_NDIM ||
+        out_info.ndim != HARNESS_FOUR_NDIM ||
         in_info.name[0] == '\0') {
-        fprintf(stderr, "FAIL v6 IO metadata kind=%u pad=%u bytes=%u rs=%u in_c=%u out_c=%u out_b=%u dt=%u zp=%d layout=%u ndim=%u\n",
+        fprintf(stderr,
+                "FAIL v6 IO metadata kind=%u pad=%u bytes=%u rs=%u in_c=%u out_c=%u out_b=%u dt=%u zp=%d layout=%u ndim=%u\n",
                 (unsigned)in_info.prepack_kind, (unsigned)in_info.prepack_pad_value,
                 (unsigned)in_info.byte_size, (unsigned)in_info.row_stride_bytes,
                 (unsigned)in_info.shape[1], (unsigned)out_info.shape[1],
@@ -372,16 +644,20 @@ static int run_prepack_case(int argc, char **argv)
         goto done;
     }
     {
-        uint32_t sb = 0u;
-        if (litenpu_io_storage_bytes(&in_info, &sb) != 0 || sb != exp_storage_b) {
-            fprintf(stderr, "FAIL storage bytes %u != %u\n", (unsigned)sb, (unsigned)exp_storage_b);
+        uint32_t sb = HARNESS_ZERO;
+        if (litenpu_io_storage_bytes(&in_info, &sb) != LITENPU_OK ||
+            sb != exp_storage_b) {
+            fprintf(stderr, "FAIL storage bytes %u != %u\n",
+                    (unsigned)sb, (unsigned)exp_storage_b);
             goto done;
         }
     }
-    memset(&minfo, 0, sizeof(minfo));
+    memset(&minfo, (int)HARNESS_ZERO, sizeof(minfo));
     if (litenpu_model_get_info(model, &minfo) != LITENPU_OK ||
-        minfo.num_layers != exp_layers || minfo.num_inputs != 1u ||
-        minfo.num_outputs != 1u || minfo.total_arena_bytes == 0ULL) {
+        minfo.num_layers != exp_layers ||
+        minfo.num_inputs != HARNESS_EXPECTED_IO_COUNT ||
+        minfo.num_outputs != HARNESS_EXPECTED_IO_COUNT ||
+        minfo.total_arena_bytes == HARNESS_U64_ZERO) {
         fprintf(stderr, "FAIL model_get_info layers=%u/%u in=%u out=%u arena=%llu\n",
                 minfo.num_layers, exp_layers, minfo.num_inputs, minfo.num_outputs,
                 (unsigned long long)minfo.total_arena_bytes);
@@ -396,204 +672,349 @@ static int run_prepack_case(int argc, char **argv)
 
     litenpu_runner_cfg_init_default(&rcfg);
     rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
-    if (litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner) != LITENPU_OK || runner == NULL) {
+    if (litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner) != LITENPU_OK ||
+        runner == NULL) {
         fprintf(stderr, "FAIL runner create\n");
         goto done;
     }
-    if (litenpu_runner_num_inputs(runner) != 1u || litenpu_runner_num_outputs(runner) != 1u ||
-        litenpu_runner_get_input_info(runner, 0u, &r_in_info) != LITENPU_OK ||
-        litenpu_runner_get_output_info(runner, 0u, &r_out_info) != LITENPU_OK ||
-        memcmp(&in_info, &r_in_info, sizeof(in_info)) != 0 ||
-        memcmp(&out_info, &r_out_info, sizeof(out_info)) != 0) {
+    if (litenpu_runner_num_inputs(runner) != HARNESS_EXPECTED_IO_COUNT ||
+        litenpu_runner_num_outputs(runner) != HARNESS_EXPECTED_IO_COUNT ||
+        litenpu_runner_get_input_info(runner, HARNESS_ZERO, &r_in_info) != LITENPU_OK ||
+        litenpu_runner_get_output_info(runner, HARNESS_ZERO, &r_out_info) != LITENPU_OK ||
+        memcmp(&in_info, &r_in_info, sizeof(in_info)) != (int)HARNESS_ZERO ||
+        memcmp(&out_info, &r_out_info, sizeof(out_info)) != (int)HARNESS_ZERO) {
         fprintf(stderr, "FAIL runner IO metadata parity\n");
         goto done;
     }
     if (litenpu_runner_get_pkg_summary(runner, &num_layers, &hw_layers, &cpu_layers,
                                        &arena_bytes) != LITENPU_OK ||
-        num_layers != exp_layers || (hw_layers + cpu_layers) != num_layers) {
+        num_layers != exp_layers || hw_layers != exp_layers ||
+        cpu_layers != HARNESS_ZERO ||
+        (hw_layers + cpu_layers) != num_layers) {
         fprintf(stderr, "FAIL runner summary layers=%u/%u hw=%u cpu=%u\n",
                 num_layers, exp_layers, hw_layers, cpu_layers);
         goto done;
     }
-    /* Phase 4 defers runtime prepack/executor/baking ownership to Phase 5. */
-    if (litenpu_runner_is_pure_hw_single_seg(runner) ||
-        litenpu_runner_num_arena_slots(runner) != 0u) {
-        fprintf(stderr, "FAIL Phase 4 runner execution metadata must be deferred\n");
+    if (!litenpu_runner_is_pure_hw_single_seg(runner) ||
+        litenpu_runner_num_arena_slots(runner) != HARNESS_EXPECTED_ARENA_SLOTS) {
+        fprintf(stderr, "FAIL Phase 5 runner execution metadata pure=%u slots=%u\n",
+                litenpu_runner_is_pure_hw_single_seg(runner) ? HARNESS_ONE : HARNESS_ZERO,
+                litenpu_runner_num_arena_slots(runner));
         goto done;
     }
 
-    in_fp32 = (uint8_t *)calloc((size_t)exp_logical_b * 4u + 64u, 1u);
-    out_buf = (uint8_t *)calloc((size_t)exp_out_b + 64u, 1u);
-    in_q = (uint8_t *)calloc((size_t)exp_logical_b + 64u, 1u);
-    prepack = (uint8_t *)calloc((size_t)exp_storage_b + 64u, 1u);
-    assert(in_fp32 != NULL && out_buf != NULL && in_q != NULL && prepack != NULL);
+    out_buf = (uint8_t *)calloc((size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES,
+                                (size_t)HARNESS_ONE);
+    assert(out_buf != NULL);
 
-    /* Runner raw logical + prepacked lengths: deterministic Phase 5 unsupported. */
-    memset(&stats, 0xAA, sizeof(stats));
-    if (litenpu_runner_run(runner, in_q, exp_logical_b, out_buf, exp_out_b, &stats) != EXPECT_PHASE5_RC ||
-        !all_zero(&stats, sizeof(stats))) {
-        fprintf(stderr, "FAIL runner_run logical expected -9\n");
+    /* Runner raw logical input path (prepack row copy inside runner). */
+    memset(out_buf, (int)HARNESS_OUT_SENTINEL,
+           (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES);
+    memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+    if (litenpu_runner_run(runner, logical_in, (size_t)exp_logical_b,
+                           out_buf, (size_t)exp_out_b, &stats) != LITENPU_OK ||
+        !check_output_guard("runner_run_logical", out_buf, exp_raw,
+                            (size_t)exp_out_b) ||
+        !check_stats("runner_run_logical", &stats, exp_layers)) {
+        fprintf(stderr, "FAIL runner_run logical path\n");
         goto done;
     }
-    if (litenpu_runner_run(runner, prepack, exp_storage_b, out_buf, exp_out_b, &stats) != EXPECT_PHASE5_RC) {
-        fprintf(stderr, "FAIL runner_run prepacked expected -9\n");
-        goto done;
-    }
-    if (!all_zero(out_buf, (size_t)exp_out_b)) {
-        fprintf(stderr, "FAIL Phase 4 runner wrote output\n");
+    single_ops = stats.logical_ops;
+
+    /* Runner prepacked storage input path (zero-copy row image). */
+    memset(out_buf, (int)HARNESS_OUT_SENTINEL,
+           (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES);
+    memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+    if (litenpu_runner_run(runner, packed_in, (size_t)exp_storage_b,
+                           out_buf, (size_t)exp_out_b, &stats) != LITENPU_OK ||
+        !check_output_guard("runner_run_prepacked", out_buf, exp_raw,
+                            (size_t)exp_out_b) ||
+        !check_stats("runner_run_prepacked", &stats, exp_layers)) {
+        fprintf(stderr, "FAIL runner_run prepacked path\n");
         goto done;
     }
 
-    in_stride  = (uint32_t)((exp_logical_b + 63u) & ~63u);
-    out_stride = (uint32_t)((exp_out_b + 63u) & ~63u);
-    if (in_stride < 64u) in_stride = 64u;
-    if (out_stride < 64u) out_stride = 64u;
-    if (litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)in_stride * 3u, &in_batch_bo) != LITENPU_OK ||
-        litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)out_stride * 3u, &out_batch_bo) != LITENPU_OK) {
-        fprintf(stderr, "FAIL batch BO alloc\n");
+    /* Runner argument/status validation: bad input length and short output. */
+    bad_in_b = exp_logical_b - HARNESS_ONE;
+    memset(out_buf, (int)HARNESS_OUT_SENTINEL,
+           (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES);
+    memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+    if (litenpu_runner_run(runner, logical_in, (size_t)bad_in_b,
+                           out_buf, (size_t)exp_out_b, &stats) !=
+            LITENPU_ERR_INVALID_ARG ||
+        !all_zero(&stats, sizeof(stats)) ||
+        !buffer_sentinel_intact(out_buf,
+                                (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES)) {
+        fprintf(stderr, "FAIL runner_run invalid input length validation\n");
         goto done;
     }
-    if (litenpu_runner_run_batch_bo(runner, in_batch_bo, in_stride, out_batch_bo, out_stride,
-                                    3u, 0u, &stats) != EXPECT_PHASE5_RC ||
-        !all_zero(litenpu_bo_host_ptr(out_batch_bo), (size_t)out_stride * 3u)) {
-        fprintf(stderr, "FAIL runner_run_batch_bo expected -9\n");
+    memset(out_buf, (int)HARNESS_OUT_SENTINEL,
+           (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES);
+    memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+    if (litenpu_runner_run(runner, logical_in, (size_t)exp_logical_b,
+                           out_buf, (size_t)(exp_out_b - HARNESS_ONE), &stats) !=
+            LITENPU_ERR_BOUNDS ||
+        !all_zero(&stats, sizeof(stats)) ||
+        !buffer_sentinel_intact(out_buf,
+                                (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES)) {
+        fprintf(stderr, "FAIL runner_run short output validation\n");
         goto done;
     }
+
+    C  = (uint32_t)in_info.shape[1];
+    H  = (uint32_t)in_info.shape[2];
+    W  = (uint32_t)in_info.shape[3];
+    OC = (uint32_t)out_info.shape[1];
+    OH = (uint32_t)out_info.shape[2];
+    OW = (uint32_t)out_info.shape[3];
 
     {
         litenpu_tensor_view_t inv, outv;
-        uint32_t C = (uint32_t)in_info.shape[1];
-        uint32_t H = (uint32_t)in_info.shape[2];
-        uint32_t W = (uint32_t)in_info.shape[3];
-        uint32_t OC = (uint32_t)out_info.shape[1];
-        uint32_t OH = (uint32_t)out_info.shape[2];
-        uint32_t OW = (uint32_t)out_info.shape[3];
 
-        /* Session FP32 LOGICAL NCHW view */
-        reset_view(&inv);
-        inv.data = in_fp32;
-        inv.dtype = (uint8_t)LITENPU_DTYPE_FP32;
-        inv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-        inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = (int64_t)C; inv.shape[2] = (int64_t)H; inv.shape[3] = (int64_t)W;
-        reset_view(&outv);
-        memset(out_buf, 0, exp_out_b);
-        outv.data = out_buf;
-        outv.dtype = out_info.dtype;
-        outv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-        outv.ndim = 4u;
-        outv.shape[0] = 1; outv.shape[1] = (int64_t)OC; outv.shape[2] = (int64_t)OH; outv.shape[3] = (int64_t)OW;
-        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != EXPECT_PHASE5_RC ||
-            strstr(litenpu_session_last_error(sess), "Phase 5") == NULL ||
-            !all_zero(out_buf, (size_t)exp_out_b)) {
-            fprintf(stderr, "FAIL session_run FP32 expected Phase 5 -9: %s\n",
+        /* Session count validation preserved. */
+        set_view_4d(&inv, fp32_in, (uint8_t)LITENPU_DTYPE_FP32,
+                    (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, C, H, W);
+        set_view_4d(&outv, out_buf, out_info.dtype,
+                    (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, OC, OH, OW);
+        if (litenpu_session_run(sess, &inv, HARNESS_ZERO, &outv, HARNESS_ONE,
+                                &stats) != LITENPU_ERR_INVALID_ARG ||
+            litenpu_session_last_error(sess)[0] == '\0') {
+            fprintf(stderr, "FAIL session_run input count validation\n");
+            goto done;
+        }
+        if (litenpu_session_run(sess, &inv, HARNESS_ONE, &outv, HARNESS_TWO,
+                                &stats) != LITENPU_ERR_INVALID_ARG ||
+            litenpu_session_last_error(sess)[0] == '\0') {
+            fprintf(stderr, "FAIL session_run output count validation\n");
+            goto done;
+        }
+
+        /* Session FP32 LOGICAL NCHW -> quantize + transpose + prepack, output NCHW. */
+        memset(out_buf, (int)HARNESS_OUT_SENTINEL,
+               (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES);
+        memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+        if (litenpu_session_run(sess, &inv, HARNESS_ONE, &outv, HARNESS_ONE,
+                                &stats) != LITENPU_OK ||
+            !check_output_guard("session_fp32_logical", out_buf, exp_nchw,
+                                (size_t)exp_out_b) ||
+            !check_stats("session_fp32_logical", &stats, exp_layers) ||
+            litenpu_session_last_error(sess)[0] != '\0') {
+            fprintf(stderr, "FAIL session_run FP32 logical path: %s\n",
                     litenpu_session_last_error(sess));
             goto done;
         }
 
-        /* Session quantized RAW 1D view */
-        reset_view(&inv);
-        inv.data = in_q;
-        inv.dtype = in_info.dtype;
-        inv.layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
-        inv.ndim = 1u;
-        inv.shape[0] = (int64_t)exp_logical_b;
-        reset_view(&outv);
-        outv.data = out_buf;
-        outv.dtype = out_info.dtype;
-        outv.layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
-        outv.ndim = 1u;
-        outv.shape[0] = (int64_t)exp_out_b;
-        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != EXPECT_PHASE5_RC) {
-            fprintf(stderr, "FAIL session_run RAW expected -9\n");
+        /* Session quantized RAW 1D path. */
+        set_view_raw_1d(&inv, logical_in, in_info.dtype, exp_logical_b);
+        set_view_raw_1d(&outv, out_buf, out_info.dtype, exp_out_b);
+        memset(out_buf, (int)HARNESS_OUT_SENTINEL,
+               (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES);
+        memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+        if (litenpu_session_run(sess, &inv, HARNESS_ONE, &outv, HARNESS_ONE,
+                                &stats) != LITENPU_OK ||
+            !check_output_guard("session_raw", out_buf, exp_raw,
+                                (size_t)exp_out_b) ||
+            !check_stats("session_raw", &stats, exp_layers) ||
+            litenpu_session_last_error(sess)[0] != '\0') {
+            fprintf(stderr, "FAIL session_run RAW path: %s\n",
+                    litenpu_session_last_error(sess));
             goto done;
         }
 
-        /* Session async: deterministic -9, handle zeroed */
-        reset_view(&outv);
-        outv.data = out_buf;
-        outv.dtype = out_info.dtype;
-        outv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-        outv.ndim = 4u;
-        outv.shape[0] = 1; outv.shape[1] = (int64_t)OC; outv.shape[2] = (int64_t)OH; outv.shape[3] = (int64_t)OW;
-        reset_view(&inv);
-        inv.data = in_fp32;
-        inv.dtype = (uint8_t)LITENPU_DTYPE_FP32;
-        inv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-        inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = (int64_t)C; inv.shape[2] = (int64_t)H; inv.shape[3] = (int64_t)W;
-        memset(&ah, 0xAA, sizeof(ah));
-        if (litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ah) != EXPECT_PHASE5_RC ||
-            !all_zero(&ah, sizeof(ah))) {
-            fprintf(stderr, "FAIL session_run_async expected -9\n");
+        /* Session async FP32 LOGICAL NCHW -> wait -> exact NCHW output. */
+        set_view_4d(&inv, fp32_in, (uint8_t)LITENPU_DTYPE_FP32,
+                    (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, C, H, W);
+        set_view_4d(&outv, out_buf, out_info.dtype,
+                    (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, OC, OH, OW);
+        memset(out_buf, (int)HARNESS_OUT_SENTINEL,
+               (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES);
+        memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+        memset(&ah, (int)HARNESS_SENTINEL, sizeof(ah));
+        if (litenpu_session_run_async(sess, &inv, HARNESS_ONE, &outv, HARNESS_ONE,
+                                      &ah) != LITENPU_OK ||
+            ah.handle_id == HARNESS_U64_ZERO) {
+            fprintf(stderr, "FAIL session_run_async submit: %s\n",
+                    litenpu_session_last_error(sess));
+            goto done;
+        }
+        if (litenpu_session_wait(sess, ah, HARNESS_WAIT_TIMEOUT_MS, &stats) !=
+                LITENPU_OK ||
+            !check_output_guard("session_async", out_buf, exp_nchw,
+                                (size_t)exp_out_b) ||
+            !check_stats("session_async", &stats, exp_layers) ||
+            litenpu_session_last_error(sess)[0] != '\0') {
+            fprintf(stderr, "FAIL session_run_async wait: %s\n",
+                    litenpu_session_last_error(sess));
             goto done;
         }
 
-        /* Session batch (2 items) */
+        /* Session batch (2 items) FP32 LOGICAL NCHW -> exact NCHW outputs. */
         {
-            litenpu_tensor_view_t ins[2], outs[2];
-            litenpu_batch_item_t items[2];
+            litenpu_tensor_view_t ins[HARNESS_SESSION_BATCH_ITEMS];
+            litenpu_tensor_view_t outs[HARNESS_SESSION_BATCH_ITEMS];
+            litenpu_batch_item_t items[HARNESS_SESSION_BATCH_ITEMS];
             uint32_t bi;
-            for (bi = 0u; bi < 2u; ++bi) {
-                reset_view(&ins[bi]);
-                ins[bi].data = in_fp32;
-                ins[bi].dtype = (uint8_t)LITENPU_DTYPE_FP32;
-                ins[bi].layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-                ins[bi].ndim = 4u;
-                ins[bi].shape[0] = 1; ins[bi].shape[1] = (int64_t)C;
-                ins[bi].shape[2] = (int64_t)H; ins[bi].shape[3] = (int64_t)W;
-                reset_view(&outs[bi]);
-                outs[bi].data = out_buf;
-                outs[bi].dtype = out_info.dtype;
-                outs[bi].layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-                outs[bi].ndim = 4u;
-                outs[bi].shape[0] = 1; outs[bi].shape[1] = (int64_t)OC;
-                outs[bi].shape[2] = (int64_t)OH; outs[bi].shape[3] = (int64_t)OW;
-                items[bi].inputs = &ins[bi]; items[bi].num_in = 1u;
-                items[bi].outputs = &outs[bi]; items[bi].num_out = 1u;
+            for (bi = HARNESS_ZERO; bi < HARNESS_SESSION_BATCH_ITEMS; ++bi) {
+                set_view_4d(&ins[bi], fp32_in, (uint8_t)LITENPU_DTYPE_FP32,
+                            (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, C, H, W);
+                set_view_4d(&outs[bi], out_buf, out_info.dtype,
+                            (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, OC, OH, OW);
+                items[bi].inputs  = &ins[bi];
+                items[bi].num_in  = HARNESS_ONE;
+                items[bi].outputs = &outs[bi];
+                items[bi].num_out = HARNESS_ONE;
             }
-            if (litenpu_session_run_batch(sess, items, 2u, 0u, &stats) != EXPECT_PHASE5_RC) {
-                fprintf(stderr, "FAIL session_run_batch expected -9\n");
+            memset(out_buf, (int)HARNESS_OUT_SENTINEL,
+                   (size_t)exp_out_b + (size_t)HARNESS_GUARD_BYTES);
+            memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+            if (litenpu_session_run_batch(sess, items, HARNESS_SESSION_BATCH_ITEMS,
+                                          HARNESS_ZERO, &stats) != LITENPU_OK ||
+                !check_output_guard("session_batch", out_buf, exp_nchw,
+                                    (size_t)exp_out_b) ||
+                !check_stats("session_batch", &stats, exp_layers) ||
+                stats.logical_ops != single_ops * (uint64_t)HARNESS_SESSION_BATCH_ITEMS ||
+                litenpu_session_last_error(sess)[0] != '\0') {
+                fprintf(stderr,
+                        "FAIL session_run_batch path ops=%llu single=%llu err=%s\n",
+                        (unsigned long long)stats.logical_ops,
+                        (unsigned long long)single_ops,
+                        litenpu_session_last_error(sess));
                 goto done;
             }
         }
     }
 
-    printf("PASS V6_METADATA kind=%u pad=%u logical=%u storage=%u layers=%u phase5_rc=%d\n",
+    in_stride  = (uint32_t)((exp_logical_b + HARNESS_ALIGN_MASK) & ~HARNESS_ALIGN_MASK);
+    out_stride = (uint32_t)((exp_out_b + HARNESS_ALIGN_MASK) & ~HARNESS_ALIGN_MASK);
+    if (in_stride < HARNESS_ALIGN_BYTES) {
+        in_stride = HARNESS_ALIGN_BYTES;
+    }
+    if (out_stride < HARNESS_ALIGN_BYTES) {
+        out_stride = HARNESS_ALIGN_BYTES;
+    }
+    if (litenpu_bo_alloc(dev, LITENPU_BO_INPUT,
+                         (uint64_t)in_stride * HARNESS_BATCH_BO_SIZE,
+                         &in_batch_bo) != LITENPU_OK ||
+        litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT,
+                         (uint64_t)out_stride * HARNESS_BATCH_BO_SIZE,
+                         &out_batch_bo) != LITENPU_OK) {
+        fprintf(stderr, "FAIL batch BO alloc\n");
+        goto done;
+    }
+    {
+        uint8_t *in_host = (uint8_t *)litenpu_bo_host_ptr(in_batch_bo);
+        uint8_t *out_host = (uint8_t *)litenpu_bo_host_ptr(out_batch_bo);
+        uint32_t f;
+        size_t frame_guard;
+        if (in_host == NULL || out_host == NULL) {
+            fprintf(stderr, "FAIL batch BO host ptr\n");
+            goto done;
+        }
+        memset(in_host, (int)HARNESS_SENTINEL,
+               (size_t)in_stride * HARNESS_BATCH_BO_SIZE);
+        for (f = HARNESS_ZERO; f < HARNESS_BATCH_BO_SIZE; ++f) {
+            memcpy(in_host + (size_t)f * (size_t)in_stride,
+                   logical_in, (size_t)exp_logical_b);
+        }
+        memset(out_host, (int)HARNESS_OUT_SENTINEL,
+               (size_t)out_stride * HARNESS_BATCH_BO_SIZE);
+        memset(&stats, (int)HARNESS_SENTINEL, sizeof(stats));
+        if (litenpu_runner_run_batch_bo(runner, in_batch_bo, in_stride,
+                                        out_batch_bo, out_stride,
+                                        HARNESS_BATCH_BO_SIZE, HARNESS_ZERO,
+                                        &stats) != LITENPU_OK ||
+            !check_stats("runner_run_batch_bo", &stats, exp_layers) ||
+            stats.logical_ops != single_ops * (uint64_t)HARNESS_BATCH_BO_SIZE) {
+            fprintf(stderr,
+                    "FAIL runner_run_batch_bo rc/stats ops=%llu single=%llu\n",
+                    (unsigned long long)stats.logical_ops,
+                    (unsigned long long)single_ops);
+            goto done;
+        }
+        frame_guard = (size_t)out_stride - (size_t)exp_out_b;
+        for (f = HARNESS_ZERO; f < HARNESS_BATCH_BO_SIZE; ++f) {
+            uint8_t *frame = out_host + (size_t)f * (size_t)out_stride;
+            size_t g;
+            if (!bytes_equal(frame, exp_raw, (size_t)exp_out_b)) {
+                fprintf(stderr, "FAIL runner_run_batch_bo frame %u output mismatch\n",
+                        (unsigned)f);
+                goto done;
+            }
+            for (g = (size_t)HARNESS_ZERO; g < frame_guard; ++g) {
+                if (frame[(size_t)exp_out_b + g] !=
+                    (uint8_t)HARNESS_OUT_SENTINEL) {
+                    fprintf(stderr,
+                            "FAIL runner_run_batch_bo frame %u guard overwritten at %zu\n",
+                            (unsigned)f, (size_t)exp_out_b + g);
+                    goto done;
+                }
+            }
+        }
+    }
+
+    printf("PASS V6_METADATA_EXEC kind=%u pad=%u logical=%u storage=%u layers=%u\n",
            (unsigned)exp_kind, (unsigned)exp_pad_value,
            (unsigned)exp_logical_b, (unsigned)exp_storage_b,
-           (unsigned)exp_layers, EXPECT_PHASE5_RC);
-    rc = 0;
+           (unsigned)exp_layers);
+    rc = HARNESS_OK;
 
 done:
-    if (in_batch_bo) (void)litenpu_bo_free(dev, in_batch_bo);
-    if (out_batch_bo) (void)litenpu_bo_free(dev, out_batch_bo);
-    free(in_fp32); free(out_buf); free(in_q); free(prepack);
-    if (runner) litenpu_runner_destroy(runner);
-    if (sess) litenpu_session_destroy(sess);
-    if (model) litenpu_model_destroy(model);
-    if (dev) litenpu_close(dev);
+    if (in_batch_bo) {
+        (void)litenpu_bo_free(dev, in_batch_bo);
+    }
+    if (out_batch_bo) {
+        (void)litenpu_bo_free(dev, out_batch_bo);
+    }
+    free(out_buf);
+    free(exp_nchw);
+    free(exp_raw);
+    free(fp32_in);
+    free(packed_in);
+    free(logical_in);
     free(pkg);
+    if (runner) {
+        litenpu_runner_destroy(runner);
+    }
+    if (sess) {
+        litenpu_session_destroy(sess);
+    }
+    if (model) {
+        litenpu_model_destroy(model);
+    }
+    if (dev) {
+        litenpu_close(dev);
+    }
     return rc;
 }
 
 static int run_reject_case(int argc, char **argv)
 {
-    if (argc != 4) return 2;
-    const char *pkg_path = argv[2];
-    int expected_rc = (int)strtol(argv[3], NULL, 0);
-    size_t pkg_len = 0u;
-    uint8_t *pkg = read_bin(pkg_path, &pkg_len);
+    const char *pkg_path;
+    int expected_rc;
+    size_t pkg_len = (size_t)HARNESS_ZERO;
+    uint8_t *pkg;
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
     litenpu_model_cfg_t mcfg;
     litenpu_runner_t *runner = NULL;
     litenpu_runner_cfg_t rcfg;
     int mrc, rrc;
-    if (litenpu_open_uri("mock://?features=0xf&onchip_kb=0", NULL, &dev) != LITENPU_OK || dev == NULL) {
+
+    if (argc != HARNESS_REJECT_ARGC) {
+        return HARNESS_USAGE;
+    }
+    pkg_path = argv[2];
+    expected_rc = (int)strtol(argv[3], NULL, HARNESS_NUM_BASE);
+    pkg = read_bin(pkg_path, &pkg_len);
+    if (pkg == NULL) {
+        fprintf(stderr, "FAIL REJECT read package\n");
+        return HARNESS_FAIL;
+    }
+    if (litenpu_open_uri(HARNESS_MOCK_URI, NULL, &dev) != LITENPU_OK ||
+        dev == NULL) {
         fprintf(stderr, "FAIL REJECT open\n");
         free(pkg);
-        return 1;
+        return HARNESS_FAIL;
     }
     litenpu_model_cfg_init_default(&mcfg);
     mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
@@ -601,19 +1022,25 @@ static int run_reject_case(int argc, char **argv)
     litenpu_runner_cfg_init_default(&rcfg);
     rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
     rrc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner);
-    if (mrc != expected_rc || rrc != expected_rc || model != NULL || runner != NULL) {
-        fprintf(stderr, "FAIL REJECT model_rc=%d runner_rc=%d expected=%d model=%p runner=%p\n",
+    if (mrc != expected_rc || rrc != expected_rc ||
+        model != NULL || runner != NULL) {
+        fprintf(stderr,
+                "FAIL REJECT model_rc=%d runner_rc=%d expected=%d model=%p runner=%p\n",
                 mrc, rrc, expected_rc, (void *)model, (void *)runner);
-        if (runner) litenpu_runner_destroy(runner);
-        if (model) litenpu_model_destroy(model);
+        if (runner) {
+            litenpu_runner_destroy(runner);
+        }
+        if (model) {
+            litenpu_model_destroy(model);
+        }
         litenpu_close(dev);
         free(pkg);
-        return 1;
+        return HARNESS_FAIL;
     }
     printf("PASS REJECT model_rc=%d runner_rc=%d\n", mrc, rrc);
     litenpu_close(dev);
     free(pkg);
-    return 0;
+    return HARNESS_OK;
 }
 
 static int run_rowcopy_case(void)
@@ -632,53 +1059,71 @@ static int run_rowcopy_case(void)
     static const int shifts[] = {
         -128, -64, -32, -16, -13, -4, -2, -1, 0, 1, 2, 4, 13, 16, 32, 64, 128
     };
-    uint8_t buf[1024];
-    uint8_t ref[128];
-    const int dst_off = 512;
+    uint8_t buf[HARNESS_ROWCOPY_BUF_BYTES];
+    uint8_t ref[HARNESS_ROWCOPY_REF_BYTES];
+    const int dst_off = HARNESS_ROWCOPY_DST_OFF;
     uint32_t ci, si;
-    for (ci = 0u; ci < (uint32_t)(sizeof(cases) / sizeof(cases[0])); ++ci) {
+
+    for (ci = HARNESS_ZERO;
+         ci < (uint32_t)(sizeof(cases) / sizeof(cases[HARNESS_ZERO])); ++ci) {
         uint32_t rows = cases[ci].rows;
         uint32_t lc   = cases[ci].lc;
         uint32_t rs   = cases[ci].rs;
-        for (si = 0u; si < (uint32_t)(sizeof(shifts) / sizeof(shifts[0])); ++si) {
+        for (si = HARNESS_ZERO;
+             si < (uint32_t)(sizeof(shifts) / sizeof(shifts[HARNESS_ZERO])); ++si) {
             int src_off = dst_off + shifts[si];
             uint32_t i, r, k;
-            memset(buf, 0xA5, sizeof(buf));
-            for (i = 0u; i < rows * lc; ++i) {
-                buf[(size_t)src_off + i] = (uint8_t)((i * 37u + 11u) & 0xFFu);
+            memset(buf, (int)HARNESS_ROWCOPY_NOISE, sizeof(buf));
+            for (i = HARNESS_ZERO; i < rows * lc; ++i) {
+                buf[(size_t)src_off + i] =
+                    (uint8_t)((i * HARNESS_ROWCOPY_SEED_MUL +
+                               HARNESS_ROWCOPY_SEED_ADD) &
+                              HARNESS_ROWCOPY_BYTE_MASK);
             }
             memcpy(ref, buf + (size_t)src_off, (size_t)(rows * lc));
             litenpu_drv_prepack_rows_u8(
-                buf + (size_t)src_off, buf + (size_t)dst_off, rows, lc, rs, 0x7Cu);
-            for (r = 0u; r < rows; ++r) {
-                for (k = 0u; k < lc; ++k) {
-                    if (buf[(size_t)dst_off + (size_t)r * rs + k] != ref[(size_t)r * lc + k]) {
+                buf + (size_t)src_off, buf + (size_t)dst_off, rows, lc, rs,
+                (uint8_t)HARNESS_ROWCOPY_PAD);
+            for (r = HARNESS_ZERO; r < rows; ++r) {
+                for (k = HARNESS_ZERO; k < lc; ++k) {
+                    if (buf[(size_t)dst_off + (size_t)r * rs + k] !=
+                        ref[(size_t)r * lc + k]) {
                         fprintf(stderr, "FAIL ROWCOPY case=%u shift=%d row=%u k=%u\n",
                                 ci, shifts[si], (unsigned)r, (unsigned)k);
-                        return 1;
+                        return HARNESS_FAIL;
                     }
                 }
                 for (k = lc; k < rs; ++k) {
-                    if (buf[(size_t)dst_off + (size_t)r * rs + k] != 0x7Cu) {
-                        fprintf(stderr, "FAIL ROWCOPY pad case=%u shift=%d row=%u k=%u\n",
+                    if (buf[(size_t)dst_off + (size_t)r * rs + k] !=
+                        (uint8_t)HARNESS_ROWCOPY_PAD) {
+                        fprintf(stderr,
+                                "FAIL ROWCOPY pad case=%u shift=%d row=%u k=%u\n",
                                 ci, shifts[si], (unsigned)r, (unsigned)k);
-                        return 1;
+                        return HARNESS_FAIL;
                     }
                 }
             }
         }
     }
     printf("PASS ROWCOPY\n");
-    return 0;
+    return HARNESS_OK;
 }
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) return 2;
-    if (strcmp(argv[1], "prepack") == 0) return run_prepack_case(argc, argv);
-    if (strcmp(argv[1], "reject") == 0) return run_reject_case(argc, argv);
-    if (strcmp(argv[1], "rowcopy") == 0) return run_rowcopy_case();
-    return 2;
+    if (argc < HARNESS_MIN_ARGC) {
+        return HARNESS_USAGE;
+    }
+    if (strcmp(argv[1], HARNESS_MODE_PREPACK) == (int)HARNESS_ZERO) {
+        return run_prepack_case(argc, argv);
+    }
+    if (strcmp(argv[1], HARNESS_MODE_REJECT) == (int)HARNESS_ZERO) {
+        return run_reject_case(argc, argv);
+    }
+    if (strcmp(argv[1], HARNESS_MODE_ROWCOPY) == (int)HARNESS_ZERO) {
+        return run_rowcopy_case();
+    }
+    return HARNESS_USAGE;
 }
 """
 
@@ -915,7 +1360,7 @@ class TestV4MF02InputPrepack(unittest.TestCase):
                 ).reshape(-1)
                 np.testing.assert_array_equal(ir_q, emu_q)
 
-    def test_04_session_runner_v6_metadata_clean_reject_and_phase5_deferral(self) -> None:
+    def test_04_session_runner_v6_metadata_clean_reject_and_phase5_execution(self) -> None:
         cfg = HardwareConfig(features=HWFeature.CNN)
         for tag, act_dtype, in_zp in (
             ("int8", DType.INT8, -4),
@@ -927,21 +1372,35 @@ class TestV4MF02InputPrepack(unittest.TestCase):
                 parsed = parse_package(comp.pkg_bytes, hw_config=cfg)
                 self.assertEqual(parsed.header.abi_version, 6)
                 in_b = next(r for r in comp.io_bindings if int(r.direction) == 0)
+                out_b = next(r for r in comp.io_bindings if int(r.direction) == 1)
                 self.assertEqual(int(in_b.prepack_kind), IO_PREPACK_CH_PAD_NHWC)
                 sample, q_in_nhwc = self._sample_quant(comp)
                 prepacked = prepack_io_bytes(in_b, q_in_nhwc)
                 self.assertEqual(len(prepacked), io_binding_storage_bytes(in_b))
-                # Python v6 oracle remains 0-ULP; runtime prepack execution is Phase 5 deferred.
+
+                # Independent v6 oracle expected bytes for all runtime execution paths.
+                out_np_dt = np.int8 if int(comp.header.output_dtype) == int(DType.INT8) else np.uint8
                 out_nhwc = np.asarray(
-                    GoldenTileEmulator(comp.pkg_bytes, hw_config=cfg).run(q_in_nhwc, max_k_chunk=65536)
+                    GoldenTileEmulator(comp.pkg_bytes, hw_config=cfg).run(q_in_nhwc, max_k_chunk=65536),
+                    dtype=out_np_dt,
                 ).reshape(-1)
                 self.assertEqual(out_nhwc.size, int(comp.header.output_bytes))
+                ir_q, _ = run_ir_reference(comp, sample.x_fp32)
+                np.testing.assert_array_equal(ir_q, out_nhwc)
+                out_c, out_h, out_w = int(out_b.shape1), int(out_b.shape2), int(out_b.shape3)
+                out_nchw = out_nhwc.reshape(out_h, out_w, out_c).transpose(2, 0, 1).reshape(-1)
+                self.assertEqual(out_nchw.size, int(comp.header.output_bytes))
 
                 prefix = f"{tag}_"
                 num_layers = len(comp.parsed.steps)
                 args = [
                     "prepack",
                     str(self._write(prefix + "model.pkg.bin", comp.pkg_bytes)),
+                    str(self._write(prefix + "input_logical.bin", q_in_nhwc)),
+                    str(self._write(prefix + "input_prepacked.bin", prepacked)),
+                    str(self._write(prefix + "input_fp32.bin", sample.x_fp32)),
+                    str(self._write(prefix + "expected_raw.bin", out_nhwc)),
+                    str(self._write(prefix + "expected_nchw.bin", out_nchw)),
                     str(int(in_b.dtype)),
                     str(int(in_b.zp)),
                     str(int(in_b.prepack_kind)),
@@ -950,14 +1409,13 @@ class TestV4MF02InputPrepack(unittest.TestCase):
                     str(io_binding_storage_bytes(in_b)),
                     str(int(in_b.row_stride_bytes)),
                     str(int(in_b.shape1)),
-                    str(int(next(r for r in comp.io_bindings if int(r.direction) == 1).shape1)),
+                    str(int(out_b.shape1)),
                     str(int(comp.header.output_bytes)),
                     str(num_layers),
                 ]
                 proc = self._run_harness(args)
                 self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
-                self.assertIn("PASS V6_METADATA", proc.stdout)
-                self.assertIn("phase5_rc=-9", proc.stdout)
+                self.assertIn("PASS V6_METADATA_EXEC", proc.stdout)
 
         # v6-only clean rejects: legacy v4/v5 ABI, bad magic, invalid IO metadata and bounds.
         model = _build_conv_model(act_dtype=DType.INT8, in_zp=-4, in_c=3, out_c=32, seed=750)

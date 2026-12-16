@@ -105,6 +105,14 @@ BUFFER_SPACE_IDS: tuple[int, ...] = tuple(
 )
 BUFFER_ALIGNMENT_BYTES = 64
 
+# `WHERE_SELECT` operand roles and scalar-presence flags (`LayerIR.where_scalar_flags` /
+# `OpRecord.param0` bits).  Scalar X/Y literals are omitted from the lowered input tensor list.
+_WHERE_OPERAND_COND = "cond"
+_WHERE_OPERAND_X = "x"
+_WHERE_OPERAND_Y = "y"
+_WHERE_X_SCALAR_FLAG = 1 << 0
+_WHERE_Y_SCALAR_FLAG = 1 << 1
+
 COMPUTE_PAYLOAD_BYTES = int(ps.LP_COMPUTE_PAYLOAD_BYTES) if hasattr(ps, "LP_COMPUTE_PAYLOAD_BYTES") else 32
 PARAMS_BLOCK_BYTES = align_up(COMPUTE_PAYLOAD_BYTES + pp.GEMM_PARAMS_BYTES, BUFFER_ALIGNMENT_BYTES)
 
@@ -1292,6 +1300,88 @@ def _compute_use_stride(
     return stride_elems * eb
 
 
+def _where_operand_roles(layer: Any, in_names: tuple[str, ...]) -> tuple[str, ...]:
+    """Return canonical `cond`/`x`/`y` roles for lowered WHERE input tensor slots."""
+    scalar_flags = int(getattr(layer, "where_scalar_flags", 0))
+    x_is_scalar = (scalar_flags & _WHERE_X_SCALAR_FLAG) != 0
+    y_is_scalar = (scalar_flags & _WHERE_Y_SCALAR_FLAG) != 0
+    roles: list[str] = [_WHERE_OPERAND_COND]
+    if not x_is_scalar:
+        roles.append(_WHERE_OPERAND_X)
+    if not y_is_scalar:
+        roles.append(_WHERE_OPERAND_Y)
+    if len(in_names) != len(roles):
+        raise LayoutNormalizeError(
+            f"WHERE_SELECT layer '{layer.name}' lowered input tensors {tuple(in_names)!r} do not "
+            f"match scalar_flags=0x{scalar_flags:02X} (expected roles {tuple(roles)!r})."
+        )
+    return tuple(roles)
+
+
+def _where_operand_use(
+    geom: Any,
+    layer: Any,
+    desc: Any,
+    flags: int,
+    role: str,
+    tensor_name: str,
+    tensor: TensorIR | None,
+) -> tuple[int, bool]:
+    """Derive `(row_stride_bytes, tile_blocked)` for one WHERE operand descriptor use.
+
+    WHERE overloads `reserved5` with X/Y LUT-present bits and `reserved0` with scalar flags, so
+    these fields must never be decoded as generic `SUBFLAG_STRIDED_IN2`/`R0_PAD64_IN2`.  The
+    condition keeps genuine `LayerFlags.STRIDED_IN`/`PAD64_IN`; X/Y strides come from the frozen
+    lowering OpRecord fields (`kernel_packed` for X, `weight_pkg_off` for Y) converted using the
+    actual operand tensor dtype element size.
+    """
+    if tensor is None:
+        raise LayoutNormalizeError(
+            f"WHERE_SELECT layer '{layer.name}' operand '{role}' tensor '{tensor_name}' is "
+            "missing from GraphIR.tensors."
+        )
+    cols = max(1, int(tensor.shape_nhwc[2]))
+    dtype_code = _dtype_code_or_fail(
+        int(tensor.dtype),
+        f"WHERE_SELECT layer '{layer.name}' {role} tensor '{tensor_name}'.dtype",
+    )
+    eb = max(1, dtype_element_bytes(dtype_code))
+    if role == _WHERE_OPERAND_COND:
+        tile_blocked = bool(flags & int(LayerFlags.TILE_BLOCKED_IN))
+        stride_bytes = _compute_use_stride(
+            geom,
+            cols,
+            strided=bool(flags & int(LayerFlags.STRIDED_IN)),
+            pad64=bool(flags & int(LayerFlags.PAD64_IN)),
+            tile_blocked=tile_blocked,
+            elem_bytes=eb,
+        )
+        return int(stride_bytes), tile_blocked
+    if role == _WHERE_OPERAND_X:
+        stride_elems = int(desc.kernel_packed)
+        field_name = "kernel_packed"
+    elif role == _WHERE_OPERAND_Y:
+        stride_elems = int(desc.weight_pkg_off)
+        field_name = "weight_pkg_off"
+    else:
+        raise LayoutNormalizeError(
+            f"WHERE_SELECT layer '{layer.name}' has unknown operand role {role!r}."
+        )
+    if stride_elems <= 0:
+        raise LayoutNormalizeError(
+            f"WHERE_SELECT layer '{layer.name}' {role} operand '{tensor_name}' has non-positive "
+            f"{field_name} stride {stride_elems}."
+        )
+    stride_bytes = int(stride_elems) * int(eb)
+    logical_row_bytes = cols * int(eb)
+    if stride_bytes < logical_row_bytes:
+        raise LayoutNormalizeError(
+            f"WHERE_SELECT layer '{layer.name}' {role} operand '{tensor_name}' row stride "
+            f"{stride_bytes} B is smaller than logical row {logical_row_bytes} B."
+        )
+    return int(stride_bytes), False
+
+
 # Hardware Output Physical Layout Helpers ----------------------------------------------------------
 # These helpers mirror the exact traversal/stride formulas of `compiler.plan_emitter` (which in
 # turn mirrors `litenpu_cmd_builder.c` / `mock_tile_exec.c`).  They are used to size canonical
@@ -2095,38 +2185,52 @@ def layout_normalize_full(
         eb_in = max(1, dtype_element_bytes(int(desc.in_dtype)))
         eb_out = max(1, dtype_element_bytes(int(desc.out_dtype) & 0xFF))
         input_use_strides: list[int] = []
+        where_roles = (
+            _where_operand_roles(layer, in_names) if op == OpType.WHERE_SELECT else ()
+        )
         for port, nm in enumerate(in_names):
-            if port == 0:
-                strided = bool(flags & int(LayerFlags.STRIDED_IN))
-                pad64 = bool(flags & int(LayerFlags.PAD64_IN))
-                tile_blocked = bool(flags & int(LayerFlags.TILE_BLOCKED_IN))
-                base_cols = max(1, int(desc.in_c))
-                eb = eb_in
-            elif port == 1:
-                strided = bool(int(desc.reserved5) & int(SUBFLAG_STRIDED_IN2))
-                pad64 = bool(int(desc.reserved0) & int(R0_PAD64_IN2))
-                tile_blocked = False
-                if op == OpType.BATCHED_MATMUL:
-                    t2 = graph_ir.tensors.get(nm)
-                    base_cols = int(t2.shape_nhwc[2]) if t2 is not None else max(1, int(desc.in_c))
-                else:
-                    base_cols = max(1, int(desc.in_c))
-                eb = max(1, dtype_element_bytes(int(getattr(layer, "in2_dtype", layer.in_dtype))))
+            if op == OpType.WHERE_SELECT:
+                stride_bytes, tile_blocked = _where_operand_use(
+                    geom,
+                    layer,
+                    desc,
+                    flags,
+                    where_roles[port],
+                    nm,
+                    graph_ir.tensors.get(nm),
+                )
             else:
-                strided = False
-                pad64 = False
-                tile_blocked = False
-                t_extra = graph_ir.tensors.get(nm)
-                base_cols = int(t_extra.shape_nhwc[2]) if t_extra is not None else max(1, int(desc.in_c))
-                eb = eb_in
-            stride_bytes = _compute_use_stride(
-                geom,
-                base_cols,
-                strided=strided,
-                pad64=pad64,
-                tile_blocked=tile_blocked,
-                elem_bytes=eb,
-            )
+                if port == 0:
+                    strided = bool(flags & int(LayerFlags.STRIDED_IN))
+                    pad64 = bool(flags & int(LayerFlags.PAD64_IN))
+                    tile_blocked = bool(flags & int(LayerFlags.TILE_BLOCKED_IN))
+                    base_cols = max(1, int(desc.in_c))
+                    eb = eb_in
+                elif port == 1:
+                    strided = bool(int(desc.reserved5) & int(SUBFLAG_STRIDED_IN2))
+                    pad64 = bool(int(desc.reserved0) & int(R0_PAD64_IN2))
+                    tile_blocked = False
+                    if op == OpType.BATCHED_MATMUL:
+                        t2 = graph_ir.tensors.get(nm)
+                        base_cols = int(t2.shape_nhwc[2]) if t2 is not None else max(1, int(desc.in_c))
+                    else:
+                        base_cols = max(1, int(desc.in_c))
+                    eb = max(1, dtype_element_bytes(int(getattr(layer, "in2_dtype", layer.in_dtype))))
+                else:
+                    strided = False
+                    pad64 = False
+                    tile_blocked = False
+                    t_extra = graph_ir.tensors.get(nm)
+                    base_cols = int(t_extra.shape_nhwc[2]) if t_extra is not None else max(1, int(desc.in_c))
+                    eb = eb_in
+                stride_bytes = _compute_use_stride(
+                    geom,
+                    base_cols,
+                    strided=strided,
+                    pad64=pad64,
+                    tile_blocked=tile_blocked,
+                    elem_bytes=eb,
+                )
             input_use_strides.append(stride_bytes)
             _add_use(nm, stride_bytes, tile_blocked, "consumer", i)
         out_strided = bool(flags & int(LayerFlags.STRIDED_OUT))
@@ -2494,6 +2598,61 @@ def layout_normalize_full(
             )
             act_index_by_name[out_nm] = len(activation_specs)
             activation_specs.append(spec)
+
+    # Physical-layout consistency for aliased activation specs (e.g. multiple graph
+    # outputs or an in-place alias sharing one buffer span with identical logical
+    # shape/dtype): same physical buffer rows cannot simultaneously have different
+    # canonical row strides/layout kinds. Unify identical-shape aliases to the
+    # physical layout (widest row stride) so runtime mechanical descriptor resolution
+    # never faces ambiguous frozen descriptors.
+    alias_groups: dict[tuple[int, int, int, int, int, int], list[dict[str, Any]]] = {}
+    for spec in activation_specs:
+        key = (
+            int(spec["slot"]),
+            int(spec["offset"]),
+            int(spec["rows"]),
+            int(spec["cols"]),
+            int(spec["dtype"]),
+            int(spec["span_len"]),
+        )
+        alias_groups.setdefault(key, []).append(spec)
+    for group in alias_groups.values():
+        if len(group) < 2:
+            continue
+        if not any(str(spec["role"]) == "output" for spec in group):
+            continue
+        strides = {int(spec["row_stride_bytes"]) for spec in group}
+        layouts = {int(spec["layout_kind"]) for spec in group}
+        if len(strides) <= 1 and len(layouts) <= 1:
+            continue
+        stride = max(strides)
+        rows = int(group[0]["rows"])
+        cols = int(group[0]["cols"])
+        dtype_code = int(group[0]["dtype"])
+        eb = max(1, dtype_element_bytes(dtype_code))
+        packed4 = bool(group[0]["packed4"])
+        logical_row_bytes = ((cols + 1) // 2) if packed4 else cols * eb
+        any_onchip = any(int(spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP) for spec in group)
+        if any_onchip:
+            layout_kind = int(ps.LayoutKind.ONCHIP)
+        elif stride > logical_row_bytes:
+            layout_kind = int(ps.LayoutKind.PADDED_ROW)
+        else:
+            layout_kind = int(ps.LayoutKind.RAW)
+        computed = _span_bytes_for(rows, stride, logical_row_bytes)
+        padded_span = rows * stride if (rows > 1 and stride > logical_row_bytes) else computed
+        for spec in group:
+            spec["row_stride_bytes"] = int(stride)
+            spec["layout_kind"] = int(layout_kind)
+            if packed4:
+                spec["elem_strides"] = (0, 0)
+                spec["byte_strides"] = (0, 0)
+            else:
+                spec["elem_strides"] = (int(cols), 1)
+                spec["byte_strides"] = (int(stride), int(eb))
+            spec["span_len"] = max(
+                int(spec["span_len"]), int(computed), int(padded_span)
+            )
 
     # Layer / weight / epilogue names.
     layer_name_refs: list[int] = []
@@ -3415,7 +3574,9 @@ def layout_normalize_full(
         for slot in range(BUFFER_SLOT_COUNT)
     )
     # Validate tensor spans and accesses against the finalized buffers.
+    slot_layout_kinds: dict[int, set[int]] = {}
     for t_idx, tensor in enumerate(tensors):
+        is_onchip_layout = int(tensor.layout_kind) == int(ps.LayoutKind.ONCHIP)
         for span in tensor.spans:
             slot = int(span.buffer_slot)
             if slot < 0 or slot >= BUFFER_SLOT_COUNT:
@@ -3425,6 +3586,9 @@ def layout_normalize_full(
                     f"tensor[{t_idx}] span [{span.byte_offset},{int(span.byte_offset) + int(span.byte_len)}) "
                     f"exceeds buffer slot {slot} size {buffers[slot].size}."
                 )
+            slot_layout_kinds.setdefault(slot, set()).add(
+                int(ps.LayoutKind.ONCHIP) if is_onchip_layout else int(ps.LayoutKind.RAW)
+            )
         if int(tensor.layout_kind) == int(ps.LayoutKind.TILED_BLOCKED):
             raise LayoutNormalizeError(
                 f"tensor[{t_idx}] emitted TILED_BLOCKED layout, which v6 loader rejects."
@@ -3437,6 +3601,25 @@ def layout_normalize_full(
             source_op_count > 0
         ):
             raise LayoutNormalizeError(f"tensor[{t_idx}] source_op_index out of range.")
+    mixed_slots = sorted(
+        slot
+        for slot, kinds in slot_layout_kinds.items()
+        if int(ps.LayoutKind.ONCHIP) in kinds and len(kinds) > 1
+    )
+    if mixed_slots:
+        raise LayoutNormalizeError(
+            f"Buffer slot(s) {mixed_slots} mix ONCHIP and non-ONCHIP tensor layouts; "
+            "v6 runtime requires any ONCHIP slot to be exclusively ONCHIP."
+        )
+    onchip_slots = sorted(
+        slot
+        for slot, kinds in slot_layout_kinds.items()
+        if int(ps.LayoutKind.ONCHIP) in kinds
+    )
+    if len(onchip_slots) > 1:
+        raise LayoutNormalizeError(
+            f"Multiple ONCHIP buffer slots {onchip_slots} are unsupported by the v6 runtime."
+        )
     for s_idx, step in enumerate(steps_tuple):
         for acc_idx, access in enumerate(step.accesses):
             if int(access.buffer_slot) < 0 or int(access.buffer_slot) >= BUFFER_SLOT_COUNT:

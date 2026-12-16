@@ -108,6 +108,30 @@ def _sanitizer_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
+def _manifest_source_paths(manifest_path: Path, var_name: str) -> list[Path]:
+    """Resolve C source paths listed under `var_name` in canonical `driver/sources.mk`."""
+    if not manifest_path.is_file():
+        raise AssertionError(f"canonical source manifest missing: {manifest_path}")
+    text = manifest_path.read_text(encoding="utf-8").replace("\\\n", " ")
+    match = re.search(rf"(?m)^\s*{re.escape(var_name)}\s*:?=\s*(.+)$", text)
+    if match is None:
+        raise AssertionError(f"{var_name} missing from canonical driver/sources.mk")
+    rels = re.findall(r"(?:common|backends)/[A-Za-z0-9_*]+\.c", match.group(1))
+    if not rels:
+        raise AssertionError(f"{var_name} lists no C sources in canonical driver/sources.mk")
+    paths: list[Path] = []
+    seen: set[Path] = set()
+    for rel in rels:
+        candidates = sorted(manifest_path.parent.glob(rel)) if "*" in rel else [manifest_path.parent / rel]
+        for path in candidates:
+            if path not in seen:
+                seen.add(path)
+                paths.append(path)
+    if not paths:
+        raise AssertionError(f"{var_name} resolved no C sources in canonical driver/sources.mk")
+    return paths
+
+
 def _compile_host_c_binary(
     work_dir: Path,
     bin_name: str,
@@ -115,7 +139,7 @@ def _compile_host_c_binary(
     sanitizer_flags: list[str],
     extra_c_flags: list[str] | None = None,
 ) -> Path:
-    """Compile a standalone host C binary against `driver/common/*.c` + mock/linux backends."""
+    """Compile a standalone host C binary against canonical driver sources + mock/linux backends."""
     cc = _find_compiler("CC", "gcc")
     if cc is None:
         raise RuntimeError("Host C compiler (CC / gcc) not found on PATH")
@@ -124,19 +148,22 @@ def _compile_host_c_binary(
     int_dir = Path(get_driver_internal_include_dir())
     com_dir = Path(get_driver_common_dir())
     bak_dir = Path(get_driver_backends_dir())
+    kernel_inc = com_dir.parent / "kernel" / "include"
+    manifest_path = com_dir.parent / "sources.mk"
 
     obj_dir = work_dir / f"objs_{bin_name}"
     obj_dir.mkdir(parents=True, exist_ok=True)
     bin_path = work_dir / bin_name
 
-    common_srcs = sorted(com_dir.glob("*.c"))
-    backend_srcs = [
-        bak_dir / "linux_platform.c",
-        bak_dir / "linux_file_io.c",
-        bak_dir / "backend_mock.c",
-        bak_dir / "mock_tile_exec.c",
-    ]
+    common_srcs = _manifest_source_paths(manifest_path, "LITENPU_DRIVER_COMMON_SRCS")
+    backend_srcs = (
+        _manifest_source_paths(manifest_path, "LITENPU_DRIVER_BACKEND_PROD_SRCS")
+        + _manifest_source_paths(manifest_path, "LITENPU_DRIVER_BACKEND_MOCK_SRCS")
+    )
     all_srcs = [harness_c] + common_srcs + backend_srcs
+    for src in all_srcs:
+        if not src.is_file():
+            raise RuntimeError(f"required C source missing: {src}")
 
     def _compile_one(src: Path) -> tuple[Path, subprocess.CompletedProcess[str]]:
         obj = obj_dir / f"{src.parent.name}_{src.stem}.o"
@@ -146,6 +173,8 @@ def _compile_host_c_binary(
             "-std=gnu99" if is_backend else "-std=c99",
             "-D_DEFAULT_SOURCE",
             "-D_POSIX_C_SOURCE=200809L",
+            "-D_FILE_OFFSET_BITS=64",
+            "-DLITENPU_ENABLE_MOCK_BACKEND=1",
             "-O1",
             "-g",
             "-fno-omit-frame-pointer",
@@ -158,12 +187,21 @@ def _compile_host_c_binary(
             f"-I{int_dir}",
             f"-I{com_dir}",
             f"-I{bak_dir}",
+            f"-I{kernel_inc}",
             "-c",
             str(src),
             "-o",
             str(obj),
         ]
-        return obj, subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return obj, subprocess.run(
+            cmd,
+            cwd=str(_REPO_ROOT),
+            env=_sanitizer_env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
 
     objs: list[Path] = []
     with ThreadPoolExecutor(max_workers=min(8, len(all_srcs))) as pool:
@@ -542,6 +580,10 @@ _RUNNER_BATCH_HARNESS_C = r"""
 #include "litenpu_runner.h"
 #include "litenpu_session.h"
 
+#define HARNESS_MAX_IO          8u
+#define HARNESS_OUT_SENTINEL    0xA5u
+#define HARNESS_STATS_SENTINEL  0xAAu
+
 static uint8_t *read_entire_file(const char *path, size_t *len_out)
 {
     FILE *fp = fopen(path, "rb");
@@ -583,16 +625,6 @@ static litenpu_fallback_policy_t parse_pol(const char *s)
     return LITENPU_FALLBACK_AUTO_CPU;
 }
 
-static int all_zero(const void *p, size_t n)
-{
-    const uint8_t *b = (const uint8_t *)p;
-    size_t i;
-    for (i = 0u; i < n; ++i) {
-        if (b[i] != 0u) return 0;
-    }
-    return 1;
-}
-
 int main(int argc, char **argv)
 {
     FILE *mf;
@@ -630,9 +662,9 @@ int main(int argc, char **argv)
             if (*p != '\0') *p++ = '\0';
         }
 
-        if (strcmp(toks[0], "LOAD") == 0) {
-            if (ntok != 7) {
-                fprintf(stderr, "FAIL case %d: malformed LOAD\n", case_idx);
+        if (strcmp(toks[0], "RUN") == 0) {
+            if (ntok != 10) {
+                fprintf(stderr, "FAIL case %d: malformed RUN\n", case_idx);
                 failures += 1;
                 case_idx += 1;
                 continue;
@@ -642,9 +674,14 @@ int main(int argc, char **argv)
             const char *pkg_path = toks[3];
             uint32_t num_in = (uint32_t)strtoul(toks[4], NULL, 10);
             uint32_t num_out = (uint32_t)strtoul(toks[5], NULL, 10);
-            (void)toks[6];
-            size_t pkg_len = 0u;
+            const char *in_path = toks[6];
+            const char *ref_path = toks[7];
+            const char *mode = toks[8];
+            const char *tag = toks[9];
+            size_t pkg_len = 0u, in_len = 0u, ref_len = 0u;
             uint8_t *pkg = read_entire_file(pkg_path, &pkg_len);
+            uint8_t *in_data = read_entire_file(in_path, &in_len);
+            uint8_t *ref_data = read_entire_file(ref_path, &ref_len);
             litenpu_device_t *dev = NULL;
             litenpu_model_t *model = NULL;
             litenpu_model_cfg_t mcfg;
@@ -652,21 +689,32 @@ int main(int argc, char **argv)
             litenpu_runner_cfg_t rcfg;
             litenpu_runner_t *runner = NULL;
             litenpu_run_stats_t stats;
+            litenpu_runner_in_t ins[HARNESS_MAX_IO];
+            litenpu_runner_out_t outs[HARNESS_MAX_IO];
+            litenpu_io_info_t out_infos[HARNESS_MAX_IO];
+            uint8_t *out_bufs[HARNESS_MAX_IO];
+            size_t in_off = 0u, out_off = 0u;
             uint32_t nl = 0u, hwl = 0u, cpul = 0u, arenab = 0u;
             uint32_t i;
             int rc;
             int ok = 1;
+            int exact_match = 0;
 
-            if (pkg == NULL) {
-                fprintf(stderr, "FAIL case %d: read %s\n", case_idx, pkg_path);
+            memset(ins, 0, sizeof(ins));
+            memset(outs, 0, sizeof(outs));
+            memset(out_bufs, 0, sizeof(out_bufs));
+            memset(out_infos, 0, sizeof(out_infos));
+            if (pkg == NULL || in_data == NULL || ref_data == NULL) {
+                fprintf(stderr, "FAIL case %d: read fixtures for %s\n", case_idx, tag);
                 failures += 1;
+                free(pkg); free(in_data); free(ref_data);
                 case_idx += 1;
                 continue;
             }
             if (litenpu_open_uri(uri, NULL, &dev) != LITENPU_OK || dev == NULL) {
                 fprintf(stderr, "FAIL case %d: open_uri(%s)\n", case_idx, uri);
                 failures += 1;
-                free(pkg);
+                free(pkg); free(in_data); free(ref_data);
                 case_idx += 1;
                 continue;
             }
@@ -685,6 +733,12 @@ int main(int argc, char **argv)
                 failures += 1;
                 ok = 0;
             }
+            if (ok && (litenpu_runner_num_arena_slots(runner) != 1u)) {
+                fprintf(stderr, "FAIL case %d: runner arena slots=%u expected=1\n",
+                        case_idx, litenpu_runner_num_arena_slots(runner));
+                failures += 1;
+                ok = 0;
+            }
             if (ok) {
                 for (i = 0u; i < num_in; ++i) {
                     litenpu_io_info_t info;
@@ -695,6 +749,22 @@ int main(int argc, char **argv)
                         ok = 0;
                         break;
                     }
+                    if (in_off + info.byte_size > in_len) {
+                        fprintf(stderr, "FAIL case %d: input fixture short for %s[%u]\n",
+                                case_idx, tag, i);
+                        failures += 1;
+                        ok = 0;
+                        break;
+                    }
+                    ins[i].data = in_data + in_off;
+                    ins[i].byte_size = info.byte_size;
+                    in_off += info.byte_size;
+                }
+                if (ok && in_off != in_len) {
+                    fprintf(stderr, "FAIL case %d: input fixture size mismatch for %s\n",
+                            case_idx, tag);
+                    failures += 1;
+                    ok = 0;
                 }
             }
             if (ok) {
@@ -707,18 +777,37 @@ int main(int argc, char **argv)
                         ok = 0;
                         break;
                     }
+                    if (out_off + info.byte_size > ref_len) {
+                        fprintf(stderr, "FAIL case %d: ref fixture short for %s[%u]\n",
+                                case_idx, tag, i);
+                        failures += 1;
+                        ok = 0;
+                        break;
+                    }
+                    out_infos[i] = info;
+                    out_bufs[i] = (uint8_t *)malloc(info.byte_size);
+                    if (out_bufs[i] == NULL) {
+                        fprintf(stderr, "FAIL case %d: output alloc for %s\n", case_idx, tag);
+                        failures += 1;
+                        ok = 0;
+                        break;
+                    }
+                    memset(out_bufs[i], (int)HARNESS_OUT_SENTINEL, info.byte_size);
+                    outs[i].data = out_bufs[i];
+                    outs[i].byte_size = info.byte_size;
+                    out_off += info.byte_size;
+                }
+                if (ok && out_off != ref_len) {
+                    fprintf(stderr, "FAIL case %d: ref fixture size mismatch for %s\n",
+                            case_idx, tag);
+                    failures += 1;
+                    ok = 0;
                 }
             }
-            if (ok && (litenpu_runner_is_pure_hw_single_seg(runner) ||
-                       litenpu_runner_num_arena_slots(runner) != 0u)) {
-                fprintf(stderr, "FAIL case %d: Phase 4 runner execution metadata must be deferred\n", case_idx);
-                failures += 1;
-                ok = 0;
-            }
             if (ok && (litenpu_runner_get_pkg_summary(runner, &nl, &hwl, &cpul, &arenab) != LITENPU_OK ||
-                       nl == 0u || (hwl + cpul) != nl)) {
-                fprintf(stderr, "FAIL case %d: runner summary layers=%u hw=%u cpu=%u\n",
-                        case_idx, nl, hwl, cpul);
+                       nl == 0u || hwl + cpul > nl || arenab == 0u)) {
+                fprintf(stderr, "FAIL case %d: runner summary layers=%u hw=%u cpu=%u arena=%u\n",
+                        case_idx, nl, hwl, cpul, arenab);
                 failures += 1;
                 ok = 0;
             }
@@ -741,32 +830,64 @@ int main(int argc, char **argv)
                 }
             }
             if (ok) {
-                memset(&stats, 0xAA, sizeof(stats));
+                memset(&stats, (int)HARNESS_STATS_SENTINEL, sizeof(stats));
                 if (num_in == 1u && num_out == 1u) {
-                    rc = litenpu_runner_run(runner, NULL, 0u, NULL, 0u, &stats);
+                    rc = litenpu_runner_run(runner, ins[0].data, (size_t)ins[0].byte_size,
+                                            outs[0].data, (size_t)outs[0].byte_size, &stats);
                 } else {
-                    litenpu_runner_in_t ins[8];
-                    litenpu_runner_out_t outs[8];
-                    memset(ins, 0, sizeof(ins));
-                    memset(outs, 0, sizeof(outs));
                     rc = litenpu_runner_run_multi(runner, ins, num_in, outs, num_out, &stats);
                 }
-                if (rc != LITENPU_ERR_UNSUPPORTED_OP || !all_zero(&stats, sizeof(stats))) {
-                    fprintf(stderr, "FAIL case %d: runner execution expected Phase 5 -9 rc=%d\n",
-                            case_idx, rc);
+                if (rc != LITENPU_OK) {
+                    fprintf(stderr, "FAIL case %d (%s): runner run rc=%d expected OK (%s)\n",
+                            case_idx, tag, rc, mode);
                     failures += 1;
                     ok = 0;
+                } else if (stats.total_layers != nl || stats.hw_layers != hwl ||
+                           stats.cpu_fallback_layers != cpul ||
+                           stats.logical_ops == 0ULL || stats.padded_ops == 0ULL) {
+                    fprintf(stderr,
+                            "FAIL case %d (%s): stats total=%u hw=%u cpu=%u logical=%llu padded=%llu\n",
+                            case_idx, tag, stats.total_layers, stats.hw_layers,
+                            stats.cpu_fallback_layers,
+                            (unsigned long long)stats.logical_ops,
+                            (unsigned long long)stats.padded_ops);
+                    failures += 1;
+                    ok = 0;
+                } else {
+                    exact_match = 1;
+                    out_off = 0u;
+                    for (i = 0u; i < num_out && exact_match; ++i) {
+                        if (memcmp(out_bufs[i], ref_data + out_off,
+                                   out_infos[i].byte_size) != 0) {
+                            exact_match = 0;
+                        }
+                        out_off += out_infos[i].byte_size;
+                    }
+                    if (!exact_match) {
+                        fprintf(stderr, "FAIL case %d (%s): 0-ULP output mismatch\n",
+                                case_idx, tag);
+                        failures += 1;
+                        ok = 0;
+                    }
                 }
             }
             if (ok) {
-                printf("CASE %d PASS LOAD uri=%s layers=%u hw=%u cpu=%u phase5_rc=-9\n",
-                       case_idx, uri, nl, hwl, cpul);
+                if (strcmp(mode, "exact") != 0 || !exact_match) {
+                    fprintf(stderr, "FAIL case %d (%s): unexpected run mode/mismatch\n",
+                            case_idx, tag);
+                    failures += 1;
+                    ok = 0;
+                } else {
+                    printf("CASE %d PASS RUN tag=%s uri=%s layers=%u hw=%u cpu=%u exact=1\n",
+                           case_idx, tag, uri, nl, hwl, cpul);
+                }
             }
 
+            for (i = 0u; i < num_out; ++i) free(out_bufs[i]);
             if (runner != NULL) litenpu_runner_destroy(runner);
             if (model != NULL) litenpu_model_destroy(model);
             if (dev != NULL) litenpu_close(dev);
-            free(pkg);
+            free(pkg); free(in_data); free(ref_data);
         } else if (strcmp(toks[0], "EXPECT_RC") == 0) {
             if (ntok != 5) {
                 fprintf(stderr, "FAIL case %d: malformed EXPECT_RC\n", case_idx);
@@ -845,6 +966,16 @@ _MULTITHREAD_SESSION_C = r"""
 #include "litenpu_driver.h"
 #include "litenpu_session.h"
 
+#define MT_ITERATIONS           6
+#define MT_THREAD_COUNT         8
+#define MT_DEVICE_COUNT         6
+#define MT_BO_COUNT             220
+#define MT_EXPECTED_MIN_LAYERS  1u
+#define MT_FP32_ROW_PAD_BYTES   7u
+#define MT_ALIGN_64_BYTES       64u
+#define MT_ALIGN_SLACK_BYTES    128u
+#define MT_STATS_SENTINEL       0xAAu
+
 static uint8_t *read_file_bytes(const char *path, size_t *len_out)
 {
     FILE *fp = fopen(path, "rb");
@@ -901,8 +1032,8 @@ static void *session_worker(void *arg)
     }
 
     if (w->mode == 0) {
-        /* Unaligned FP32 input stride (+7 bytes padding per row) + FP32 output */
-        uint32_t unaligned_row_bytes = w->k_cols * (uint32_t)sizeof(float) + 7u;
+        /* Unaligned FP32 input stride (+uniform padding per row) + FP32/INT8 output */
+        uint32_t unaligned_row_bytes = w->k_cols * (uint32_t)sizeof(float) + MT_FP32_ROW_PAD_BYTES;
         size_t strided_in_bytes = (size_t)w->m_rows * (size_t)unaligned_row_bytes;
         uint8_t *strided_in = (uint8_t *)calloc(strided_in_bytes, 1u);
         float *out_fp32 = (float *)calloc((size_t)w->m_rows * (size_t)w->n_cols, sizeof(float));
@@ -922,7 +1053,7 @@ static void *session_worker(void *arg)
                    (size_t)w->k_cols * sizeof(float));
         }
 
-        for (it = 0; it < 6; ++it) {
+        for (it = 0; it < MT_ITERATIONS; ++it) {
             litenpu_tensor_view_t inv, outv;
             litenpu_run_stats_t stats;
             litenpu_tensor_view_init(&inv);
@@ -958,26 +1089,54 @@ static void *session_worker(void *arg)
             }
 
             {
-                uint32_t zi;
-                memset(out_fp32, 0, (size_t)w->m_rows * w->n_cols * sizeof(float));
-                memset(out_i8, 0, (size_t)w->m_rows * w->n_cols);
-                if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_ERR_UNSUPPORTED_OP ||
-                    strstr(litenpu_session_last_error(sess), "Phase 5") == NULL) {
-                    fprintf(stderr, "FAIL tid=%u it=%d: session_run(fp32) expected Phase 5 -9: %s\n",
+                size_t elem_count = (size_t)w->m_rows * (size_t)w->n_cols;
+                memset(out_fp32, 0, elem_count * sizeof(float));
+                memset(out_i8, 0, elem_count);
+                memset(&stats, (int)MT_STATS_SENTINEL, sizeof(stats));
+                {
+                    int rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
+                    if (rc != LITENPU_OK) {
+                        fprintf(stderr, "FAIL tid=%u it=%d: session_run(fp32) rc=%d: %s\n",
+                                w->tid, it, rc, litenpu_session_last_error(sess));
+                        free(strided_in); free(out_fp32); free(out_i8);
+                        litenpu_session_destroy(sess);
+                        w->rc = 3;
+                        return NULL;
+                    }
+                }
+                if (stats.total_layers < MT_EXPECTED_MIN_LAYERS ||
+                    stats.logical_ops == 0ULL ||
+                    stats.hw_layers + stats.cpu_fallback_layers > stats.total_layers) {
+                    fprintf(stderr, "FAIL tid=%u it=%d: fp32 stats total=%u hw=%u cpu=%u\n",
+                            w->tid, it, stats.total_layers, stats.hw_layers,
+                            stats.cpu_fallback_layers);
+                    free(strided_in); free(out_fp32); free(out_i8);
+                    litenpu_session_destroy(sess);
+                    w->rc = 4;
+                    return NULL;
+                }
+                if (litenpu_session_last_error(sess)[0] != '\0') {
+                    fprintf(stderr, "FAIL tid=%u it=%d: fp32 last_error not cleared: %s\n",
                             w->tid, it, litenpu_session_last_error(sess));
                     free(strided_in); free(out_fp32); free(out_i8);
                     litenpu_session_destroy(sess);
-                    w->rc = 3;
+                    w->rc = 5;
                     return NULL;
                 }
-                for (zi = 0u; zi < w->m_rows * w->n_cols; ++zi) {
-                    if (((const uint8_t *)out_fp32)[zi] != 0u || ((const uint8_t *)out_i8)[zi] != 0u) {
-                        fprintf(stderr, "FAIL tid=%u it=%d: Phase 4 execution wrote output\n", w->tid, it);
+                if ((it & 1) == 0) {
+                    if (memcmp(out_fp32, w->ref_fp32, elem_count * sizeof(float)) != 0) {
+                        fprintf(stderr, "FAIL tid=%u it=%d: fp32 output mismatch\n", w->tid, it);
                         free(strided_in); free(out_fp32); free(out_i8);
                         litenpu_session_destroy(sess);
-                        w->rc = 4;
+                        w->rc = 6;
                         return NULL;
                     }
+                } else if (memcmp(out_i8, w->ref_i8, elem_count) != 0) {
+                    fprintf(stderr, "FAIL tid=%u it=%d: int8 output mismatch\n", w->tid, it);
+                    free(strided_in); free(out_fp32); free(out_i8);
+                    litenpu_session_destroy(sess);
+                    w->rc = 7;
+                    return NULL;
                 }
             }
         }
@@ -992,8 +1151,10 @@ static void *session_worker(void *arg)
         size_t in_bytes = (size_t)w->m_rows * (size_t)w->k_cols;
         size_t out_bytes = (size_t)w->m_rows * (size_t)w->n_cols;
 
-        if (litenpu_bo_alloc(w->dev, LITENPU_BO_INPUT, (uint64_t)in_bytes + 128ULL, &in_bo) != LITENPU_OK ||
-            litenpu_bo_alloc(w->dev, LITENPU_BO_OUTPUT, (uint64_t)out_bytes + 128ULL, &out_bo) != LITENPU_OK) {
+        if (litenpu_bo_alloc(w->dev, LITENPU_BO_INPUT,
+                             (uint64_t)in_bytes + MT_ALIGN_SLACK_BYTES, &in_bo) != LITENPU_OK ||
+            litenpu_bo_alloc(w->dev, LITENPU_BO_OUTPUT,
+                             (uint64_t)out_bytes + MT_ALIGN_SLACK_BYTES, &out_bo) != LITENPU_OK) {
             fprintf(stderr, "FAIL tid=%u: bo_alloc zero-copy\n", w->tid);
             litenpu_session_destroy(sess);
             w->rc = 10;
@@ -1004,8 +1165,8 @@ static void *session_worker(void *arg)
         if (litenpu_bo_import_external(
                 w->dev,
                 LITENPU_BO_INPUT,
-                litenpu_bo_dev_addr(in_bo) + 64ULL,
-                (uint8_t *)litenpu_bo_host_ptr(in_bo) + 64u,
+                litenpu_bo_dev_addr(in_bo) + MT_ALIGN_64_BYTES,
+                (uint8_t *)litenpu_bo_host_ptr(in_bo) + MT_ALIGN_64_BYTES,
                 (uint64_t)in_bytes,
                 &ext_probe) != LITENPU_OK) {
             fprintf(stderr, "FAIL tid=%u: direct bo_import_external\n", w->tid);
@@ -1018,10 +1179,11 @@ static void *session_worker(void *arg)
         memcpy(litenpu_bo_host_ptr(ext_probe), w->in_i8, in_bytes);
         (void)litenpu_bo_sync(w->dev, ext_probe, LITENPU_SYNC_TO_DEV);
 
-        for (it = 0; it < 6; ++it) {
+        for (it = 0; it < MT_ITERATIONS; ++it) {
             litenpu_tensor_view_t inv, outv;
             litenpu_run_stats_t stats;
-            memset(litenpu_bo_host_ptr(out_bo), 0, out_bytes + 128u);
+            int rc;
+            memset(litenpu_bo_host_ptr(out_bo), 0, out_bytes + MT_ALIGN_SLACK_BYTES);
 
             litenpu_tensor_view_init(&inv);
             inv.data = litenpu_bo_host_ptr(ext_probe);
@@ -1033,18 +1195,19 @@ static void *session_worker(void *arg)
             inv.shape[2] = (int64_t)w->k_cols;
 
             litenpu_tensor_view_init(&outv);
-            outv.data = (uint8_t *)litenpu_bo_host_ptr(out_bo) + 64u;
-            outv.phys_addr = litenpu_bo_dev_addr(out_bo) + 64ULL;
+            outv.data = (uint8_t *)litenpu_bo_host_ptr(out_bo) + MT_ALIGN_64_BYTES;
+            outv.phys_addr = litenpu_bo_dev_addr(out_bo) + MT_ALIGN_64_BYTES;
             outv.dtype = LITENPU_DTYPE_INT8;
             outv.ndim = 3u;
             outv.shape[0] = 1;
             outv.shape[1] = (int64_t)w->m_rows;
             outv.shape[2] = (int64_t)w->n_cols;
 
-            if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_ERR_UNSUPPORTED_OP ||
-                strstr(litenpu_session_last_error(sess), "Phase 5") == NULL) {
-                fprintf(stderr, "FAIL tid=%u it=%d: session_run(zero-copy) expected Phase 5 -9: %s\n",
-                        w->tid, it, litenpu_session_last_error(sess));
+            memset(&stats, (int)MT_STATS_SENTINEL, sizeof(stats));
+            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
+            if (rc != LITENPU_OK) {
+                fprintf(stderr, "FAIL tid=%u it=%d: session_run(zero-copy) rc=%d: %s\n",
+                        w->tid, it, rc, litenpu_session_last_error(sess));
                 litenpu_bo_free(w->dev, ext_probe);
                 litenpu_bo_free(w->dev, in_bo);
                 litenpu_bo_free(w->dev, out_bo);
@@ -1052,20 +1215,26 @@ static void *session_worker(void *arg)
                 w->rc = 12;
                 return NULL;
             }
-            {
-                const uint8_t *ob = (const uint8_t *)outv.data;
-                size_t oi;
-                for (oi = 0u; oi < out_bytes; ++oi) {
-                    if (ob[oi] != 0u) {
-                        fprintf(stderr, "FAIL tid=%u it=%d: Phase 4 execution wrote output\n", w->tid, it);
-                        litenpu_bo_free(w->dev, ext_probe);
-                        litenpu_bo_free(w->dev, in_bo);
-                        litenpu_bo_free(w->dev, out_bo);
-                        litenpu_session_destroy(sess);
-                        w->rc = 13;
-                        return NULL;
-                    }
-                }
+            if (stats.total_layers < MT_EXPECTED_MIN_LAYERS ||
+                stats.logical_ops == 0ULL ||
+                stats.hw_layers + stats.cpu_fallback_layers > stats.total_layers ||
+                litenpu_session_last_error(sess)[0] != '\0') {
+                fprintf(stderr, "FAIL tid=%u it=%d: zero-copy stats/error\n", w->tid, it);
+                litenpu_bo_free(w->dev, ext_probe);
+                litenpu_bo_free(w->dev, in_bo);
+                litenpu_bo_free(w->dev, out_bo);
+                litenpu_session_destroy(sess);
+                w->rc = 13;
+                return NULL;
+            }
+            if (memcmp(outv.data, w->ref_i8, out_bytes) != 0) {
+                fprintf(stderr, "FAIL tid=%u it=%d: zero-copy output mismatch\n", w->tid, it);
+                litenpu_bo_free(w->dev, ext_probe);
+                litenpu_bo_free(w->dev, in_bo);
+                litenpu_bo_free(w->dev, out_bo);
+                litenpu_session_destroy(sess);
+                w->rc = 14;
+                return NULL;
             }
         }
 
@@ -1098,8 +1267,8 @@ static int run_mode_threads(
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
     litenpu_model_cfg_t mcfg;
-    pthread_t tids[8];
-    worker_arg_t args[8];
+    pthread_t tids[MT_THREAD_COUNT];
+    worker_arg_t args[MT_THREAD_COUNT];
     int i;
     int rc = 0;
 
@@ -1117,7 +1286,7 @@ static int run_mode_threads(
         return 2;
     }
 
-    for (i = 0; i < 8; ++i) {
+    for (i = 0; i < MT_THREAD_COUNT; ++i) {
         args[i].tid = (uint32_t)i;
         args[i].dev = dev;
         args[i].model = model;
@@ -1140,7 +1309,7 @@ static int run_mode_threads(
             break;
         }
     }
-    for (i = 0; i < 8; ++i) {
+    for (i = 0; i < MT_THREAD_COUNT; ++i) {
         (void)pthread_join(tids[i], NULL);
         if (args[i].rc != 0) {
             rc = args[i].rc;
@@ -1163,8 +1332,8 @@ int main(int argc, char **argv)
     float in_scale, out_scale;
     int32_t in_zp, out_zp;
 
-    litenpu_device_t *devs[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
-    litenpu_bo_t *bos[220];
+    litenpu_device_t *devs[MT_DEVICE_COUNT] = {NULL};
+    litenpu_bo_t *bos[MT_BO_COUNT];
     uint32_t i;
     size_t sz;
     int8_t *in_i8 = NULL, *ref_i8 = NULL;
@@ -1197,7 +1366,7 @@ int main(int argc, char **argv)
     }
 
     /* 1. Open 6 concurrent devices (exceeds old 4-device static limit) */
-    for (i = 0u; i < 6u; ++i) {
+    for (i = 0u; i < (uint32_t)MT_DEVICE_COUNT; ++i) {
         if (litenpu_open_uri("mock://?cores=2&features=0xf", NULL, &devs[i]) != LITENPU_OK ||
             devs[i] == NULL || litenpu_get_num_cores(devs[i]) != 2u) {
             fprintf(stderr, "FAIL: open 6 concurrent devices at idx=%u\n", i);
@@ -1207,14 +1376,14 @@ int main(int argc, char **argv)
 
     /* 2. Allocate 220 concurrent BOs on devs[0] (exceeds old 128-BO static limit) */
     memset(bos, 0, sizeof(bos));
-    for (i = 0u; i < 220u; ++i) {
+    for (i = 0u; i < (uint32_t)MT_BO_COUNT; ++i) {
         if (litenpu_bo_alloc(devs[0], LITENPU_BO_ARENA, 256u, &bos[i]) != LITENPU_OK || bos[i] == NULL) {
             fprintf(stderr, "FAIL: bo_alloc #220 failed at i=%u\n", i);
             return 5;
         }
         ((uint32_t *)litenpu_bo_host_ptr(bos[i]))[0] = 0xA5000000u | i;
     }
-    for (i = 0u; i < 220u; ++i) {
+    for (i = 0u; i < (uint32_t)MT_BO_COUNT; ++i) {
         if (((uint32_t *)litenpu_bo_host_ptr(bos[i]))[0] != (0xA5000000u | i)) {
             fprintf(stderr, "FAIL: BO data mismatch at i=%u\n", i);
             return 6;
@@ -1224,7 +1393,7 @@ int main(int argc, char **argv)
             return 7;
         }
     }
-    for (i = 0u; i < 6u; ++i) {
+    for (i = 0u; i < (uint32_t)MT_DEVICE_COUNT; ++i) {
         litenpu_close(devs[i]);
         devs[i] = NULL;
     }
@@ -1244,7 +1413,7 @@ int main(int argc, char **argv)
     }
 
     free(in_i8); free(ref_i8); free(in_fp32); free(ref_fp32);
-    printf("PASS devices=6 bos=220 threads=8x2 phase5_deferred\n");
+    printf("PASS devices=%d bos=%d threads=%dx2 exec_0ulp\n", MT_DEVICE_COUNT, MT_BO_COUNT, MT_THREAD_COUNT);
     return 0;
 }
 """
@@ -1259,6 +1428,11 @@ _ORT_ADAPTER_TEST_C = r"""
 #include <string.h>
 
 #include "litenpu_ort_custom_op.h"
+
+#define ORT_TEST_EXPECTED_LAYERS      3u
+#define ORT_TEST_EXPECTED_HW_LAYERS   2u
+#define ORT_TEST_EXPECTED_CPU_LAYERS  0u
+#define ORT_TEST_STATS_SENTINEL       0xAAu
 
 static uint8_t *read_file(const char *path, size_t *len_out)
 {
@@ -1333,34 +1507,42 @@ int main(int argc, char **argv)
     outv.ndim = 1u;
     outv.shape[0] = (int64_t)ref_len;
 
-    memset(&stats, 0xAA, sizeof(stats));
+    memset(&stats, (int)ORT_TEST_STATS_SENTINEL, sizeof(stats));
     rc = litenpu_ort_custom_op_compute(kern, &inv, 1u, &outv, 1u, &stats);
-    if (rc != LITENPU_ERR_UNSUPPORTED_OP) {
-        fprintf(stderr, "FAIL: ORT compute expected Phase 5 -9 got rc=%d (%s)\n",
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: ORT compute rc=%d (%s)\n",
                 rc, litenpu_ort_custom_op_last_error(kern));
         litenpu_ort_custom_op_destroy(kern);
         return 7;
     }
-    if (strstr(litenpu_ort_custom_op_last_error(kern), "Phase 5") == NULL) {
-        fprintf(stderr, "FAIL: ORT last_error missing Phase 5: %s\n",
+    if (litenpu_ort_custom_op_last_error(kern)[0] != '\0') {
+        fprintf(stderr, "FAIL: ORT last_error not cleared: %s\n",
                 litenpu_ort_custom_op_last_error(kern));
         litenpu_ort_custom_op_destroy(kern);
         return 8;
     }
-    {
-        size_t zi;
-        for (zi = 0u; zi < ref_len; ++zi) {
-            if (out_q[zi] != 0u) {
-                fprintf(stderr, "FAIL: Phase 4 ORT compute wrote output\n");
-                litenpu_ort_custom_op_destroy(kern);
-                return 9;
-            }
+    if (stats.total_layers != ORT_TEST_EXPECTED_LAYERS ||
+        stats.hw_layers != ORT_TEST_EXPECTED_HW_LAYERS ||
+        stats.cpu_fallback_layers != ORT_TEST_EXPECTED_CPU_LAYERS ||
+        stats.logical_ops == 0ULL || stats.padded_ops == 0ULL) {
+        fprintf(stderr, "FAIL: ORT compute stats total=%u hw=%u cpu=%u\n",
+                stats.total_layers, stats.hw_layers, stats.cpu_fallback_layers);
+        litenpu_ort_custom_op_destroy(kern);
+        return 9;
+    }
+    for (size_t zi = 0u; zi < ref_len; ++zi) {
+        if (out_q[zi] != ref_q[zi]) {
+            fprintf(stderr, "FAIL: ORT 0-ULP mismatch at %zu got=%u ref=%u\n",
+                    zi, (unsigned)out_q[zi], (unsigned)ref_q[zi]);
+            litenpu_ort_custom_op_destroy(kern);
+            return 10;
         }
     }
 
     litenpu_ort_custom_op_destroy(kern);
     free(pkg); free(in_q); free(ref_q); free(out_q);
-    printf("PASS ORT phase5_rc=-9 bytes=%zu\n", ref_len);
+    printf("PASS ORT exec bytes=%zu layers=%u hw=%u cpu=%u\n",
+           ref_len, stats.total_layers, stats.hw_layers, stats.cpu_fallback_layers);
     return 0;
 }
 """
@@ -1478,6 +1660,15 @@ _ORT_PLUGIN_SAFETY_C = r"""
 #include <string.h>
 
 #include "litenpu_ort_custom_op.h"
+
+#define ORT_SAFETY_THREAD_ITERATIONS 8
+#define ORT_SAFETY_THREAD_COUNT      4
+#define ORT_SAFETY_OPTS_COUNT        6
+#define ORT_SAFETY_IN_DIMS           4
+#define ORT_SAFETY_IN_BATCH          1
+#define ORT_SAFETY_IN_CH             16
+#define ORT_SAFETY_IN_H              4
+#define ORT_SAFETY_IN_W              4
 
 struct OrtStatus {
     OrtErrorCode code;
@@ -1645,14 +1836,17 @@ static void *worker_run(void *arg)
 {
     thread_ctx_t *tc = (thread_ctx_t *)arg;
     int iter;
-    for (iter = 0; iter < 8; ++iter) {
+    for (iter = 0; iter < ORT_SAFETY_THREAD_ITERATIONS; ++iter) {
         struct OrtValue inv;
         struct OrtKernelContext ctx;
         OrtStatus *st;
         memset(&inv, 0, sizeof(inv));
         inv.tsi.dtype = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
-        inv.tsi.ndim = 4u;
-        inv.tsi.dims[0] = 1; inv.tsi.dims[1] = 16; inv.tsi.dims[2] = 4; inv.tsi.dims[3] = 4;
+        inv.tsi.ndim = ORT_SAFETY_IN_DIMS;
+        inv.tsi.dims[0] = ORT_SAFETY_IN_BATCH;
+        inv.tsi.dims[1] = ORT_SAFETY_IN_CH;
+        inv.tsi.dims[2] = ORT_SAFETY_IN_H;
+        inv.tsi.dims[3] = ORT_SAFETY_IN_W;
         inv.data = (void *)(uintptr_t)tc->in_fp;
 
         memset(&ctx, 0, sizeof(ctx));
@@ -1661,12 +1855,13 @@ static void *worker_run(void *arg)
             ctx.num_out = 1u;
             ctx.ins[0] = &inv;
             st = tc->op->KernelComputeV2(tc->kernel, &ctx);
-            assert(st != NULL);
-            assert(strstr(s_err_msg(st), "Phase 5") != NULL);
+            assert(st == NULL);
             assert(ctx.outs[0] != NULL);
+            assert(ctx.outs[0]->data != NULL);
+            assert(memcmp(ctx.outs[0]->data, tc->ref_fp,
+                          tc->elems * sizeof(float)) == 0);
             free(ctx.outs[0]->data);
             free(ctx.outs[0]);
-            s_rel_status(st);
         } else {
             ctx.num_in = 0u;
             ctx.num_out = 1u;
@@ -1684,7 +1879,7 @@ int main(int argc, char **argv)
     void *dl;
     OrtStatus *(ORT_API_CALL *reg)(OrtSessionOptions *, const OrtApiBase *);
     OrtApiBase base;
-    OrtSessionOptions opts[6];
+    OrtSessionOptions opts[ORT_SAFETY_OPTS_COUNT];
     OrtStatus *st;
     const OrtCustomOp *op = NULL;
     struct OrtKernelInfo kinfo;
@@ -1693,7 +1888,7 @@ int main(int argc, char **argv)
     long pkg_sz, in_sz, ref_sz;
     uint8_t *pkg;
     float *in_fp, *ref_fp;
-    pthread_t th[4];
+    pthread_t th[ORT_SAFETY_THREAD_COUNT];
     thread_ctx_t tc;
     int i;
 
@@ -1712,13 +1907,13 @@ int main(int argc, char **argv)
     s_rel_status(st);
 
     /* P3: Repeated RegisterCustomOps reuses cached domain (only 1 created) */
-    for (i = 0; i < 6; ++i) {
+    for (i = 0; i < ORT_SAFETY_OPTS_COUNT; ++i) {
         memset(&opts[i], 0, sizeof(opts[i]));
         st = reg(&opts[i], &base);
         assert(st == NULL);
     }
     assert(g_domains_created == 1u);
-    assert(opts[0].domains[0] == opts[5].domains[0]);
+    assert(opts[0].domains[0] == opts[ORT_SAFETY_OPTS_COUNT - 1].domains[0]);
     op = opts[0].domains[0]->ops[0];
 
     fp = fopen(argv[2], "rb"); assert(fp); fseek(fp, 0, SEEK_END); pkg_sz = ftell(fp); rewind(fp);
@@ -1740,8 +1935,8 @@ int main(int argc, char **argv)
 
     tc.op = op; tc.kernel = kernel; tc.in_fp = in_fp; tc.ref_fp = ref_fp;
     tc.elems = (size_t)ref_sz / sizeof(float); tc.in_bytes = (size_t)in_sz;
-    for (i = 0; i < 4; ++i) assert(pthread_create(&th[i], NULL, worker_run, &tc) == 0);
-    for (i = 0; i < 4; ++i) assert(pthread_join(th[i], NULL) == 0);
+    for (i = 0; i < ORT_SAFETY_THREAD_COUNT; ++i) assert(pthread_create(&th[i], NULL, worker_run, &tc) == 0);
+    for (i = 0; i < ORT_SAFETY_THREAD_COUNT; ++i) assert(pthread_join(th[i], NULL) == 0);
 
     op->KernelDestroy(kernel);
     {
@@ -1769,6 +1964,10 @@ _ET_ADAPTER_TEST_CPP = r"""
 #include <vector>
 
 #include "litenpu_et_backend.h"
+
+#define ET_TEST_EXPECTED_LAYERS      3u
+#define ET_TEST_EXPECTED_HW_LAYERS   2u
+#define ET_TEST_EXPECTED_CPU_LAYERS  0u
 
 namespace {
 
@@ -1840,27 +2039,38 @@ int main(int argc, char **argv)
     litenpu::executorch::EValueSpan span{args, 2u};
     litenpu_run_stats_t stats{};
     rc = backend.execute(handle, span, &stats);
-    if (rc != LITENPU_ERR_UNSUPPORTED_OP) {
-        std::fprintf(stderr, "FAIL: LiteNPUBackend::execute expected Phase 5 -9 got rc=%d (%s)\n",
+    if (rc != LITENPU_OK) {
+        std::fprintf(stderr, "FAIL: LiteNPUBackend::execute rc=%d (%s)\n",
                      rc, litenpu::executorch::LiteNPUBackend::last_error(handle));
         backend.destroy(handle);
         return 7;
     }
-    if (std::strstr(litenpu::executorch::LiteNPUBackend::last_error(handle), "Phase 5") == nullptr) {
-        std::fprintf(stderr, "FAIL: ExecuTorch last_error missing Phase 5\n");
+    if (litenpu::executorch::LiteNPUBackend::last_error(handle)[0] != '\0') {
+        std::fprintf(stderr, "FAIL: ExecuTorch last_error not cleared\n");
         backend.destroy(handle);
         return 8;
     }
+    if (stats.total_layers != ET_TEST_EXPECTED_LAYERS ||
+        stats.hw_layers != ET_TEST_EXPECTED_HW_LAYERS ||
+        stats.cpu_fallback_layers != ET_TEST_EXPECTED_CPU_LAYERS ||
+        stats.logical_ops == 0ULL || stats.padded_ops == 0ULL) {
+        std::fprintf(stderr, "FAIL: ExecuTorch stats total=%u hw=%u cpu=%u\n",
+                     stats.total_layers, stats.hw_layers, stats.cpu_fallback_layers);
+        backend.destroy(handle);
+        return 9;
+    }
     for (size_t zi = 0u; zi < out_q.size(); ++zi) {
-        if (out_q[zi] != 0u) {
-            std::fprintf(stderr, "FAIL: Phase 4 ExecuTorch execute wrote output\n");
+        if (out_q[zi] != ref_q[zi]) {
+            std::fprintf(stderr, "FAIL: ExecuTorch 0-ULP mismatch at %zu got=%u ref=%u\n",
+                         zi, (unsigned)out_q[zi], (unsigned)ref_q[zi]);
             backend.destroy(handle);
-            return 9;
+            return 10;
         }
     }
 
     backend.destroy(handle);
-    std::printf("PASS ExecuTorch phase5_rc=-9 bytes=%zu\n", ref_q.size());
+    std::printf("PASS ExecuTorch exec bytes=%zu layers=%u hw=%u cpu=%u\n",
+                ref_q.size(), stats.total_layers, stats.hw_layers, stats.cpu_fallback_layers);
     return 0;
 }
 """
@@ -2155,7 +2365,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
         self.assertIn("max_abs_diff=0", proc.stdout)
 
     def test_02_baremetal_auto_cpu_fallback_broad_models_0ulp(self) -> None:
-        """v6 runtime load/info/IO/feature-gating/geometry-reject/Phase-5-deferral on 18 broad models."""
+        """Phase 5 v6 runtime load/info/IO/feature-gating/geometry-reject + 0-ULP execution on 18 broad models."""
         work = self._work_root / "t2_runner_broad"
         work.mkdir(parents=True, exist_ok=True)
         src = work / "runner_batch.c"
@@ -2196,7 +2406,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             self.assertGreaterEqual(len(in_records), 1)
             self.assertGreaterEqual(len(out_records), 1)
 
-            # Python v6 oracle remains functional for each broad model.
+            # Python v6 oracle fixture bytes (exact package IO order).
             emu = GoldenTileEmulator(compiled.pkg_bytes, hw_config=cfg_full)
             if not is_multi:
                 x_fp = next(iter(inputs_fp.values()))
@@ -2211,8 +2421,11 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     q_in = quantize_for_graph(compiled.graph_ir, x_fp)
                 ref_out = np.ascontiguousarray(emu.run(q_in)).view(np.uint8).reshape(-1)
                 self.assertEqual(ref_out.size, int(out_records[0].byte_size))
+                in_blob = np.ascontiguousarray(q_in).view(np.uint8).reshape(-1).tobytes()
+                out_blob = ref_out.tobytes()
             else:
                 q_in_map: dict[str, np.ndarray] = {}
+                in_parts: list[bytes] = []
                 for bd in in_records:
                     t_ir = compiled.graph_ir.tensors[bd.name]
                     q_arr = quantize_input_nchw_to_nhwc(
@@ -2223,18 +2436,36 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                         nchw=(t_ir.orig_nchw_shape is not None),
                     )
                     q_in_map[bd.name] = q_arr
+                    part = np.ascontiguousarray(q_arr).view(np.uint8).reshape(-1)
+                    self.assertEqual(part.size, int(bd.byte_size))
+                    in_parts.append(part.tobytes())
                 emu_outs = emu.run_multi(q_in_map)
+                out_parts: list[bytes] = []
                 for bd in out_records:
                     got = np.ascontiguousarray(emu_outs[bd.name]).view(np.uint8).reshape(-1)
                     self.assertEqual(got.size, int(bd.byte_size))
+                    out_parts.append(got.tobytes())
+                in_blob = b"".join(in_parts)
+                out_blob = b"".join(out_parts)
+            in_path = case_dir / "in.bin"
+            ref_path = case_dir / "ref.bin"
+            in_path.write_bytes(in_blob)
+            ref_path.write_bytes(out_blob)
 
             for preset_tag, uri, feature_mask in device_presets:
                 missing = req_features & ~feature_mask
                 if missing == 0:
                     manifest_lines.append(
-                        f"LOAD {uri} auto_cpu {pkg_path} {len(in_records)} {len(out_records)} {preset_tag}"
+                        f"RUN {uri} auto_cpu {pkg_path} {len(in_records)} {len(out_records)} "
+                        f"{in_path} {ref_path} exact {name}:{preset_tag}"
                     )
                     expected_loads += 1
+                    if name == "global_maxpool":
+                        manifest_lines.append(
+                            f"RUN {uri} force_cpu {pkg_path} {len(in_records)} {len(out_records)} "
+                            f"{in_path} {ref_path} exact {name}:{preset_tag}:force_cpu"
+                        )
+                        expected_loads += 1
                 else:
                     manifest_lines.append(
                         f"EXPECT_RC {uri} auto_cpu {pkg_path} -8"
@@ -2247,7 +2478,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             )
             expected_rejects += 1
 
-        # Pure-HW CNN subgraph loads with fallback_policy=disabled; execution is Phase 5 deferred.
+        # CNN subgraph with fallback_policy=disabled executes with exact 0-ULP output.
         _, cnn_sub, cnn_x = _build_mixed_cnn_prelu_onnx()
         cnn_comp = compile_onnx_to_package(cnn_sub, hw_config=cfg_cnn)
         self.assertTrue(
@@ -2264,11 +2495,17 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
         cnn_records = list(cnn_comp.io_bindings)
         cnn_in = [r for r in cnn_records if int(r.direction) == 0]
         cnn_out = [r for r in cnn_records if int(r.direction) == 1]
-        # v6 oracle positive (quantize input and run emulator).
         cnn_q_in = quantize_for_graph(cnn_comp.graph_ir, cnn_x)
-        np.ascontiguousarray(GoldenTileEmulator(cnn_comp.pkg_bytes, hw_config=cfg_cnn).run(cnn_q_in))
+        cnn_ref = np.ascontiguousarray(
+            GoldenTileEmulator(cnn_comp.pkg_bytes, hw_config=cfg_cnn).run(cnn_q_in)
+        ).view(np.uint8).reshape(-1)
+        cnn_in_path = cnn_dir / "in.bin"
+        cnn_ref_path = cnn_dir / "ref.bin"
+        cnn_in_path.write_bytes(np.ascontiguousarray(cnn_q_in).view(np.uint8).reshape(-1).tobytes())
+        cnn_ref_path.write_bytes(cnn_ref.tobytes())
         manifest_lines.append(
-            f"LOAD mock://?features=0x3&onchip_kb=0 disabled {cnn_pkg} {len(cnn_in)} {len(cnn_out)} cnn_pure_hw"
+            f"RUN mock://?features=0x3&onchip_kb=0 disabled {cnn_pkg} "
+            f"{len(cnn_in)} {len(cnn_out)} {cnn_in_path} {cnn_ref_path} exact cnn_pure_hw"
         )
         expected_loads += 1
 
@@ -2289,9 +2526,9 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             f"Runner broad model suite failed (rc={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
-        self.assertEqual(proc.stdout.count("PASS LOAD"), expected_loads)
+        self.assertEqual(proc.stdout.count("PASS RUN"), expected_loads)
+        self.assertEqual(proc.stdout.count("exact=1"), expected_loads)
         self.assertEqual(proc.stdout.count("PASS EXPECT_RC"), expected_rejects)
-        self.assertIn("phase5_rc=-9", proc.stdout)
         self.assertIn(f"PASS broad cases={len(manifest_lines)}", proc.stdout)
 
     def test_03_linux_multithreaded_8_sessions_tsan_and_asan(self) -> None:
@@ -2367,7 +2604,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             f"TSAN multi-thread session test failed (rc={tsan_proc.returncode}):\n"
             f"STDOUT:\n{tsan_proc.stdout}\nSTDERR:\n{tsan_proc.stderr}",
         )
-        self.assertIn("PASS devices=6 bos=220 threads=8x2 phase5_deferred", tsan_proc.stdout)
+        self.assertIn("PASS devices=6 bos=220 threads=8x2 exec_0ulp", tsan_proc.stdout)
 
         # Build & run with ASAN+UBSAN
         asan_bin = _compile_host_c_binary(
@@ -2387,10 +2624,10 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             f"ASAN+UBSAN multi-thread session test failed (rc={asan_proc.returncode}):\n"
             f"STDOUT:\n{asan_proc.stdout}\nSTDERR:\n{asan_proc.stderr}",
         )
-        self.assertIn("PASS devices=6 bos=220 threads=8x2 phase5_deferred", asan_proc.stdout)
+        self.assertIn("PASS devices=6 bos=220 threads=8x2 exec_0ulp", asan_proc.stdout)
 
     def test_04_e2e_onnxruntime_and_executorch_adapters_0ulp(self) -> None:
-        """Verify ONNX Runtime/ExecuTorch adapters: v6 package load/metadata, thread/URI safety, Phase 5 deferral."""
+        """Verify ONNX Runtime/ExecuTorch adapters: v6 package load/metadata, thread/URI safety, Phase 5 0-ULP execution."""
         work = self._work_root / "t4_adapters"
         work.mkdir(parents=True, exist_ok=True)
         drv_asan_rel = os.path.relpath(work / "drv_asan", _REPO_ROOT)
@@ -2473,6 +2710,10 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 self.assertIn(sub_out, vi_names, f"Missing preserved value_info for {sub_out}")
 
         sub_comp = compile_onnx_to_package(sub_model, hw_config=cfg_cnn)
+        in_binding = next(r for r in sub_comp.io_bindings if int(r.direction) == 0)
+        in_shape_str = ",".join(
+            str(int(getattr(in_binding, f"shape{d}"))) for d in range(int(in_binding.ndim))
+        )
         q_in = quantize_for_graph(sub_comp.graph_ir, x_fp)
         ort_ref_q = np.ascontiguousarray(GoldenTileEmulator(ort_pkg_bytes, hw_config=cfg_cnn).run(q_in)).view(np.uint8).reshape(-1)
 
@@ -2532,7 +2773,8 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             f"ORT CustomOp execution failed (rc={ort_run.returncode}):\n"
             f"STDOUT:\n{ort_run.stdout}\nSTDERR:\n{ort_run.stderr}",
         )
-        self.assertIn("PASS ORT phase5_rc=-9", ort_run.stdout)
+        self.assertIn("PASS ORT exec", ort_run.stdout)
+        self.assertIn("layers=3 hw=2 cpu=0", ort_run.stdout)
 
         # --- (A2) Real-ABI dlopen C99 runner (ort_plugin_runner_c) under ASAN+UBSAN ---
         ort_runner_c_bin = work / "ort_plugin_runner_c_asan"
@@ -2580,10 +2822,16 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     str(ort_pkg_p),
                     "--in",
                     str(ort_fp_in_p),
+                    "--ref",
+                    str(ort_fp_ref_p),
                     "--uri",
                     "mock://?features=0x3&onchip_kb=64",
+                    "--in-shape",
+                    in_shape_str,
                     "--attr-mode",
                     attr_mode,
+                    "--tol",
+                    "0.0",
                 ],
                 env=_sanitizer_env(),
                 capture_output=True,
@@ -2591,14 +2839,21 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 timeout=30,
                 check=False,
             )
-            # Phase 4 plugin creation/metadata work; KernelComputeV2 deterministically fails with
-            # the Phase 5 deferral status (-9) surfaced through the ORT status message.
-            self.assertNotEqual(rc_run.returncode, 0, f"({attr_mode}) expected Phase 5 failure")
-            self.assertIn("Phase 5", rc_run.stdout + rc_run.stderr, f"({attr_mode}) missing Phase 5 status")
+            # Explicit --in-shape is required because the Phase 5 runner C harness still uses the
+            # legacy package IO-shape fallback parser (reported adapter limitation, no adapter edit).
+            self.assertEqual(
+                rc_run.returncode,
+                0,
+                f"({attr_mode}) ORT runner C execution failed (rc={rc_run.returncode}):\n"
+                f"STDOUT:\n{rc_run.stdout}\nSTDERR:\n{rc_run.stderr}",
+            )
+            self.assertIn("PASS ORT_PLUGIN_RUNNER_C", rc_run.stdout)
+            self.assertIn("0-ULP", rc_run.stdout)
             self.assertNotIn("AddressSanitizer", rc_run.stderr)
             self.assertNotIn("UndefinedBehaviorSanitizer", rc_run.stderr)
 
-        # (A2b) ASAN+UBSAN negative early-error paths (uninit kctx check), overflow pkg, NaN & signed INT8 diff
+        # (A2b) ASAN+UBSAN negative early-error paths: absent URI, missing package,
+        # malformed overflow package, and legacy ABI v4/v5 clean rejects.
         for label, extra_args in [
             (
                 "absent_uri",
@@ -2607,6 +2862,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     "--pkg", str(ort_pkg_p),
                     "--in", str(ort_fp_in_p),
                     "--uri", "npu://15",
+                    "--in-shape", in_shape_str,
                 ],
             ),
             (
@@ -2616,6 +2872,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     "--pkg", str(work / "does_not_exist.pkg.bin"),
                     "--in", str(ort_fp_in_p),
                     "--uri", "mock://?features=0x3&onchip_kb=64",
+                    "--in-shape", in_shape_str,
                 ],
             ),
         ]:
@@ -2643,6 +2900,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 "--pkg", str(bad_pkg_p),
                 "--in", str(ort_fp_in_p),
                 "--uri", "mock://?features=0x3&onchip_kb=64",
+                "--in-shape", in_shape_str,
             ],
             env=_sanitizer_env(),
             capture_output=True,
@@ -2666,6 +2924,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     "--pkg", str(bad_abi_p),
                     "--in", str(ort_fp_in_p),
                     "--uri", "mock://?features=0x3&onchip_kb=64",
+                    "--in-shape", in_shape_str,
                 ],
                 env=_sanitizer_env(),
                 capture_output=True,
@@ -2676,10 +2935,6 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             self.assertNotEqual(abi_proc.returncode, 0, f"v{abi_ver} ABI package unexpectedly accepted")
             self.assertNotIn("AddressSanitizer", abi_proc.stderr)
             self.assertNotIn("UndefinedBehaviorSanitizer", abi_proc.stderr)
-
-        # Phase 5 deferred: runner output tolerance / NaN-reference comparisons require live v6
-        # execution and are covered by adapter reference-emulator/API tests below until Phase 5.
-        # Signed INT8 --tol runner check deferred to Phase 5.
 
         # (A2c) Thread-safety, NULL-context/NULL-options error status, and domain caching under ASAN+UBSAN
         safety_c = work / "ort_plugin_safety.c"
@@ -2856,9 +3111,9 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     dtype=np.float32,
                 )
                 self.assertEqual(ref_mixed.shape, (1, 16))
-                with self.assertRaises(Exception) as cm_run:
-                    sess0.run(["Y"], {"X": x_fp})
-                self.assertIn("Phase 5", str(cm_run.exception))
+                got_mixed = sess0.run(["Y"], {"X": x_fp})[0]
+                self.assertEqual(np.asarray(got_mixed).shape, ref_mixed.shape)
+                self.assertEqual(_max_abs_diff_checked(got_mixed, ref_mixed), 0.0)
 
             # Verify _max_abs_diff_checked rejects NaN cleanly
             with self.assertRaises(ValueError):
@@ -2970,9 +3225,13 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 )
                 ref_p3 = np.asarray(_emulate_partitioned_model_reference(pm, feed_dict, cfg_cnn)[0])
                 self.assertGreater(ref_p3.size, 0, f"{pm_label} reference empty")
-                with self.assertRaises(Exception) as cm_run3:
-                    sess_p3.run(["Y"], feed_dict)
-                self.assertIn("Phase 5", str(cm_run3.exception), f"{pm_label} expected Phase 5 deferral")
+                got_p3 = np.asarray(sess_p3.run(["Y"], feed_dict)[0])
+                self.assertEqual(got_p3.shape, ref_p3.shape, f"{pm_label} shape mismatch")
+                self.assertEqual(
+                    _max_abs_diff_checked(got_p3, ref_p3),
+                    0.0,
+                    f"{pm_label} expected 0-ULP output",
+                )
 
             # (A3c) adapters/onnxruntime/Makefile repo-relative OUT_DIR == DRV_DIR + C++17 ort_runner NaN/INT8 checks
             ort_mk_dir = work / "ort_mk_rel"
@@ -3004,6 +3263,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             if ort_cpp_bin.is_file():
                 pm_onnx = work / "ort_cpp_multi.onnx"
                 pm_in = work / "ort_cpp_multi_in.bin"
+                pm_ref = work / "ort_cpp_multi_ref.bin"
                 pm_compat = onnx.ModelProto()
                 pm_compat.CopyFrom(part_multi)
                 for _op in pm_compat.opset_import:
@@ -3012,14 +3272,18 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                 pm_compat.ir_version = min(int(pm_compat.ir_version), 10)
                 onnx.save(pm_compat, str(pm_onnx))
                 pm_in.write_bytes(np.ascontiguousarray(x4_fp_test, dtype=np.float32).tobytes())
-                # Phase 4 runtime execution is deferred to Phase 5: C++ ort_runner must surface the
-                # deterministic unsupported status without crashing under the runtime environment.
+                pm_ref_bytes = np.ascontiguousarray(
+                    _emulate_partitioned_model_reference(part_multi, {"X": x4_fp_test}, cfg_cnn)[0],
+                    dtype=np.float32,
+                )
+                pm_ref.write_bytes(pm_ref_bytes.tobytes())
                 cpp_run = subprocess.run(
                     [
                         str(ort_cpp_bin),
                         "--model", str(pm_onnx),
                         "--plugin", str(ort_mk_dir / "liblitenpu_ort.so"),
                         "--input", str(pm_in),
+                        "--ref", str(pm_ref),
                         "--disable-fusion",
                         "--tol", "0.0",
                     ],
@@ -3028,8 +3292,14 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
                     timeout=30,
                     check=False,
                 )
-                self.assertNotEqual(cpp_run.returncode, 0, f"ort_runner unexpectedly succeeded:\n{cpp_run.stdout}")
-                self.assertIn("Phase 5", cpp_run.stdout + cpp_run.stderr)
+                self.assertEqual(
+                    cpp_run.returncode,
+                    0,
+                    f"ort_runner execution failed (rc={cpp_run.returncode}):\n"
+                    f"STDOUT:\n{cpp_run.stdout}\nSTDERR:\n{cpp_run.stderr}",
+                )
+                self.assertIn("PASS ORT_RUNNER", cpp_run.stdout)
+                self.assertIn("max_abs_diff=0", cpp_run.stdout)
                 self.assertNotIn("AddressSanitizer", cpp_run.stderr)
                 self.assertNotIn("UndefinedBehaviorSanitizer", cpp_run.stderr)
 
@@ -3117,7 +3387,8 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             f"ExecuTorch C++17 execution failed (rc={et_run.returncode}):\n"
             f"STDOUT:\n{et_run.stdout}\nSTDERR:\n{et_run.stderr}",
         )
-        self.assertIn("PASS ExecuTorch phase5_rc=-9", et_run.stdout)
+        self.assertIn("PASS ExecuTorch exec", et_run.stdout)
+        self.assertIn("layers=3 hw=2 cpu=0", et_run.stdout)
 
     def test_public_header_abi_and_so_symbol_hiding(self) -> None:
         """Stage 4: audit liblitenpu.so symbol hiding, public-only C11 ABI & struct layout 1:1 parity."""
@@ -3244,6 +3515,9 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
 
 #include "litenpu.h"
 
+#define PUB_BATCH_ITEMS 4u
+#define PUB_STATS_SENTINEL 0xAAu
+
 static uint8_t *read_bin(const char *path, size_t *sz_out)
 {
     FILE *fp = fopen(path, "rb");
@@ -3277,11 +3551,11 @@ int main(int argc, char **argv)
     litenpu_io_info_t in_info, out_info;
     litenpu_session_cfg_t scfg;
     litenpu_session_t *sess = NULL;
-    litenpu_bo_t *in_bos[4] = {NULL, NULL, NULL, NULL};
-    litenpu_bo_t *out_bos[4] = {NULL, NULL, NULL, NULL};
-    litenpu_tensor_view_t in_views[4];
-    litenpu_tensor_view_t out_views[4];
-    litenpu_batch_item_t items[4];
+    litenpu_bo_t *in_bos[PUB_BATCH_ITEMS] = {NULL};
+    litenpu_bo_t *out_bos[PUB_BATCH_ITEMS] = {NULL};
+    litenpu_tensor_view_t in_views[PUB_BATCH_ITEMS];
+    litenpu_tensor_view_t out_views[PUB_BATCH_ITEMS];
+    litenpu_batch_item_t items[PUB_BATCH_ITEMS];
     litenpu_run_stats_t stats;
     uint32_t i;
     int rc = 1;
@@ -3319,7 +3593,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "FAIL: model get_input/output_info\n");
         goto done;
     }
-    if (in_sz != 4u * (size_t)in_info.byte_size || ref_sz != 4u * (size_t)out_info.byte_size) {
+    if (in_sz != (size_t)PUB_BATCH_ITEMS * (size_t)in_info.byte_size ||
+        ref_sz != (size_t)PUB_BATCH_ITEMS * (size_t)out_info.byte_size) {
         fprintf(stderr, "FAIL: batch size mismatch\n");
         goto done;
     }
@@ -3330,7 +3605,7 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    for (i = 0u; i < 4u; ++i) {
+    for (i = 0u; i < PUB_BATCH_ITEMS; ++i) {
         if (litenpu_bo_alloc(dev, LITENPU_BO_INPUT, in_info.byte_size, &in_bos[i]) != LITENPU_OK ||
             litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, out_info.byte_size, &out_bos[i]) != LITENPU_OK) {
             fprintf(stderr, "FAIL: litenpu_bo_alloc\n");
@@ -3369,33 +3644,54 @@ int main(int argc, char **argv)
         items[i].num_out = 1u;
     }
 
-    memset(&stats, 0, sizeof(stats));
-    if (litenpu_session_run_batch(sess, items, 4u, 0u, &stats) != LITENPU_ERR_UNSUPPORTED_OP) {
-        fprintf(stderr, "FAIL: session_run_batch expected Phase 5 -9 (%s)\n",
+    memset(&stats, (int)PUB_STATS_SENTINEL, sizeof(stats));
+    rc = litenpu_session_run_batch(sess, items, PUB_BATCH_ITEMS, 0u, &stats);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: session_run_batch rc=%d (%s)\n",
+                rc, litenpu_session_last_error(sess));
+        goto done;
+    }
+    if (litenpu_session_last_error(sess)[0] != '\0') {
+        fprintf(stderr, "FAIL: session_run_batch last_error not cleared (%s)\n",
                 litenpu_session_last_error(sess));
         goto done;
     }
-    if (strstr(litenpu_session_last_error(sess), "Phase 5") == NULL) {
-        fprintf(stderr, "FAIL: session error missing Phase 5 deferral\n");
+    if (stats.total_layers != minfo.num_layers ||
+        stats.hw_layers + stats.cpu_fallback_layers > stats.total_layers ||
+        stats.logical_ops == 0ULL || stats.padded_ops == 0ULL) {
+        fprintf(stderr, "FAIL: session_run_batch stats total=%u hw=%u cpu=%u\n",
+                stats.total_layers, stats.hw_layers, stats.cpu_fallback_layers);
         goto done;
     }
 
-    for (i = 0u; i < 4u; ++i) {
+    for (i = 0u; i < PUB_BATCH_ITEMS; ++i) {
         const uint8_t *got = (const uint8_t *)litenpu_bo_host_ptr(out_bos[i]);
-        uint32_t bi;
-        for (bi = 0u; bi < out_info.byte_size; ++bi) {
-            if (got[bi] != 0u) {
-                fprintf(stderr, "FAIL: batch item %u output written in Phase 4\n", i);
-                goto done;
-            }
+        const uint8_t *ref = ref_all + (size_t)i * (size_t)out_info.byte_size;
+        if (memcmp(got, ref, out_info.byte_size) != 0) {
+            fprintf(stderr, "FAIL: batch item %u output mismatch\n", i);
+            goto done;
         }
     }
 
-    printf("PASS PUBLIC_C11_ABI batch=4 layers=%u phase5_rc=-9\n", minfo.num_layers);
+    memset(&stats, (int)PUB_STATS_SENTINEL, sizeof(stats));
+    if (litenpu_session_run_batch(sess, items, PUB_BATCH_ITEMS,
+                                  LITENPU_BATCH_FLAG_SPREAD, &stats) !=
+            LITENPU_ERR_UNSUPPORTED_OP ||
+        strstr(litenpu_session_last_error(sess), "SPREAD") == NULL) {
+        fprintf(stderr, "FAIL: session_run_batch SPREAD reject not preserved\n");
+        goto done;
+    }
+    if (litenpu_session_run_batch(sess, items, 0u, 0u, &stats) != LITENPU_ERR_INVALID_ARG) {
+        fprintf(stderr, "FAIL: session_run_batch zero-item reject not preserved\n");
+        goto done;
+    }
+
+    printf("PASS PUBLIC_C11_ABI batch=%u layers=%u exec_0ulp\n",
+           PUB_BATCH_ITEMS, minfo.num_layers);
     rc = 0;
 
 done:
-    for (i = 0u; i < 4u; ++i) {
+    for (i = 0u; i < PUB_BATCH_ITEMS; ++i) {
         if (in_bos[i]) (void)litenpu_bo_free(dev, in_bos[i]);
         if (out_bos[i]) (void)litenpu_bo_free(dev, out_bos[i]);
     }
@@ -3456,7 +3752,7 @@ done:
             f"STDOUT:\n{pub_run.stdout}\nSTDERR:\n{pub_run.stderr}",
         )
         self.assertIn("PASS PUBLIC_C11_ABI batch=4", pub_run.stdout)
-        self.assertIn("phase5_rc=-9", pub_run.stdout)
+        self.assertIn("exec_0ulp", pub_run.stdout)
 
         # 2b. Public-header-only static link against `liblitenpu.a` auto-registers backends
         # without any internal header or explicit platform init call.
@@ -4463,7 +4759,7 @@ int main(void)
         self.assertIn("NPU_DEV_URI_AND_NO_SYNC_PASS", run_proc.stdout)
 
     def test_06_session_layout_transpose_and_delegate_uri_policy_asan_ubsan(self) -> None:
-        """Verify v6 NCHW/NCL IO metadata, delegate URI policy and Phase 5 execution deferral."""
+        """Verify v6 NCHW/NCL IO metadata, delegate URI policy and Phase 5 layout/async/delegate 0-ULP execution."""
         work = self._work_root / "t6_layout_and_uri"
         work.mkdir(parents=True, exist_ok=True)
 
@@ -4538,10 +4834,59 @@ int main(void)
         )
         self.assertEqual(q3_out_nlc.shape, (1, 8, 16))
 
+        # Zero-input golden fixture bytes for C session/delegate 0-ULP comparisons.
+        def _dequant_f32(q_arr: np.ndarray, zp: int, scale: float) -> np.ndarray:
+            return (
+                (np.asarray(q_arr).astype(np.int32) - np.int32(zp)).astype(np.float32)
+                * np.float32(scale)
+            ).astype(np.float32)
+
+        emu4 = GoldenTileEmulator(comp_4d.pkg_bytes, hw_config=cfg_full)
+        q4_zero_fp = quantize_input_nchw_to_nhwc(
+            np.zeros((1, 16, 4, 4), dtype=np.float32),
+            float(comp_4d.graph_ir.input_scale), int(comp_4d.graph_ir.input_zp),
+            DType.INT8, nchw=True,
+        )
+        out4_fp_nhwc = np.asarray(emu4.run(q4_zero_fp), dtype=np.int8).reshape(4, 4, 16)
+        out4_fp_nchw = np.ascontiguousarray(out4_fp_nhwc.transpose(2, 0, 1))
+        exp4_fp_logical = _dequant_f32(
+            out4_fp_nchw, int(comp_4d.graph_ir.output_zp), float(comp_4d.graph_ir.output_scale)
+        ).reshape(-1)
+        exp4_fp_nhwc = _dequant_f32(
+            out4_fp_nhwc, int(comp_4d.graph_ir.output_zp), float(comp_4d.graph_ir.output_scale)
+        ).reshape(-1)
+        out4_i8_nhwc = np.asarray(
+            emu4.run(np.zeros((4, 4, 16), dtype=np.int8)), dtype=np.int8
+        ).reshape(4, 4, 16)
+        exp4_i8_raw = np.ascontiguousarray(out4_i8_nhwc).reshape(-1)
+        exp4_i8_nchw = np.ascontiguousarray(out4_i8_nhwc.transpose(2, 0, 1)).reshape(-1)
+
+        emu3 = GoldenTileEmulator(comp_3d.pkg_bytes, hw_config=cfg_full)
+        q3_zero_fp = quantize_input_nchw_to_nhwc(
+            np.zeros((1, 16, 8), dtype=np.float32),
+            float(comp_3d.graph_ir.input_scale), int(comp_3d.graph_ir.input_zp),
+            DType.INT8, nchw=False, ncl_3d=True,
+        )
+        out3_nlc = np.asarray(emu3.run(q3_zero_fp), dtype=np.int8).reshape(1, 8, 16)
+        exp3_fp_ncl = _dequant_f32(
+            np.ascontiguousarray(out3_nlc.transpose(0, 2, 1)).reshape(1, 16, 8),
+            int(comp_3d.graph_ir.output_zp), float(comp_3d.graph_ir.output_scale),
+        ).reshape(-1)
+
         pkg4_p = work / "conv2d_4d.pkg.bin"
         pkg3_p = work / "conv1d_3d.pkg.bin"
+        exp4_fp_logical_p = work / "exp4_fp_logical.bin"
+        exp4_i8_nchw_p = work / "exp4_i8_nchw.bin"
+        exp4_i8_raw_p = work / "exp4_i8_raw.bin"
+        exp4_fp_nhwc_p = work / "exp4_fp_nhwc.bin"
+        exp3_fp_ncl_p = work / "exp3_fp_ncl.bin"
         pkg4_p.write_bytes(comp_4d.pkg_bytes)
         pkg3_p.write_bytes(comp_3d.pkg_bytes)
+        exp4_fp_logical_p.write_bytes(exp4_fp_logical.tobytes())
+        exp4_i8_nchw_p.write_bytes(exp4_i8_nchw.tobytes())
+        exp4_i8_raw_p.write_bytes(exp4_i8_raw.tobytes())
+        exp4_fp_nhwc_p.write_bytes(exp4_fp_nhwc.tobytes())
+        exp3_fp_ncl_p.write_bytes(exp3_fp_ncl.tobytes())
 
         src = work / "test_layout_and_uri.c"
         src.write_text(
@@ -4557,20 +4902,34 @@ int main(void)
 #include "litenpu_driver.h"
 #include "litenpu_session.h"
 
-LITENPU_STATIC_ASSERT(sizeof(litenpu_io_info_t) == 64u, io_info_64b);
-LITENPU_STATIC_ASSERT(offsetof(litenpu_io_info_t, layout) == 61u, io_info_layout_off_61);
+#define LAYOUT_IO_INFO_BYTES        64u
+#define LAYOUT_IO_LAYOUT_OFFSET     61u
+#define LAYOUT_ZERO                 0u
+#define LAYOUT_ONE                  1u
+#define LAYOUT_TWO                  2u
+#define LAYOUT_NDIM4                4u
+#define LAYOUT_NDIM3                3u
+#define LAYOUT_N                    1u
+#define LAYOUT_CH                   16u
+#define LAYOUT_H4                   4u
+#define LAYOUT_W4                   4u
+#define LAYOUT_L3                   8u
+#define LAYOUT_ELEMS4               (LAYOUT_CH * LAYOUT_H4 * LAYOUT_W4)
+#define LAYOUT_ELEMS3               (LAYOUT_CH * LAYOUT_L3)
+#define LAYOUT_FP32_BYTES           4u
+#define LAYOUT_STRIDE_W             7u
+#define LAYOUT_STRIDE_ELEMS         (LAYOUT_CH * LAYOUT_H4 * LAYOUT_STRIDE_W)
+#define LAYOUT_WAIT_TIMEOUT_MS      5000u
+#define LAYOUT_POLL_SPIN_LIMIT      1000000u
+#define LAYOUT_HANDLE_SENTINEL      0xAAu
+#define LAYOUT_STATS_SENTINEL       0xAAu
+#define LAYOUT_RESERVED_WORDS       3u
+#define LAYOUT_EXPECTED_LAYERS      1u
+#define LAYOUT_EXPECTED_HW_LAYERS   1u
+#define LAYOUT_EXPECTED_CPU_LAYERS  0u
 
-static int all_zero(const void *p, size_t n)
-{
-    const uint8_t *b = (const uint8_t *)p;
-    size_t i;
-    for (i = 0u; i < n; ++i) {
-        if (b[i] != 0u) {
-            return 0;
-        }
-    }
-    return 1;
-}
+LITENPU_STATIC_ASSERT(sizeof(litenpu_io_info_t) == LAYOUT_IO_INFO_BYTES, io_info_64b);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_io_info_t, layout) == LAYOUT_IO_LAYOUT_OFFSET, io_info_layout_off_61);
 
 static uint8_t *read_bin(const char *path, size_t *sz_out)
 {
@@ -4593,26 +4952,115 @@ static uint8_t *read_bin(const char *path, size_t *sz_out)
     return buf;
 }
 
-static void check_phase5_session_run(
-    litenpu_session_t *sess,
-    const litenpu_tensor_view_t *inv,
-    litenpu_tensor_view_t *outv,
-    const char *label)
+static void check_stats(const char *label, const litenpu_run_stats_t *stats)
 {
-    litenpu_run_stats_t stats;
-    memset(&stats, 0xAA, sizeof(stats));
-    if (litenpu_session_run(sess, inv, 1u, outv, 1u, &stats) != LITENPU_ERR_UNSUPPORTED_OP) {
-        fprintf(stderr, "FAIL[%s]: session_run expected Phase 5 -9\n", label);
-        exit(1);
-    }
-    if (strstr(litenpu_session_last_error(sess), "Phase 5") == NULL) {
-        fprintf(stderr, "FAIL[%s]: last_error missing Phase 5: %s\n",
-                label, litenpu_session_last_error(sess));
+    if (stats->total_layers != LAYOUT_EXPECTED_LAYERS ||
+        stats->hw_layers != LAYOUT_EXPECTED_HW_LAYERS ||
+        stats->cpu_fallback_layers != LAYOUT_EXPECTED_CPU_LAYERS ||
+        stats->logical_ops == 0ULL || stats->padded_ops == 0ULL) {
+        fprintf(stderr, "FAIL[%s]: stats total=%u hw=%u cpu=%u logical=%llu padded=%llu\n",
+                label, stats->total_layers, stats->hw_layers, stats->cpu_fallback_layers,
+                (unsigned long long)stats->logical_ops,
+                (unsigned long long)stats->padded_ops);
         exit(1);
     }
 }
 
-static void check_4d_nchw_session(const uint8_t *pkg4, size_t pkg4_sz)
+static void check_bytes_exact(
+    const char *label,
+    const void *got,
+    const void *exp,
+    size_t nbytes)
+{
+    const uint8_t *g = (const uint8_t *)got;
+    const uint8_t *e = (const uint8_t *)exp;
+    size_t i;
+    for (i = 0u; i < nbytes; ++i) {
+        if (g[i] != e[i]) {
+            fprintf(stderr, "FAIL[%s]: 0-ULP mismatch byte=%zu got=%u exp=%u\n",
+                    label, i, (unsigned)g[i], (unsigned)e[i]);
+            exit(1);
+        }
+    }
+}
+
+static void init_view4(
+    litenpu_tensor_view_t *v,
+    void *data,
+    uint8_t dtype,
+    uint8_t layout)
+{
+    litenpu_tensor_view_init(v);
+    v->data       = data;
+    v->dtype      = dtype;
+    v->layout     = layout;
+    v->ndim       = LAYOUT_NDIM4;
+    v->shape[0]   = LAYOUT_N;
+    v->shape[1]   = LAYOUT_CH;
+    v->shape[2]   = LAYOUT_H4;
+    v->shape[3]   = LAYOUT_W4;
+}
+
+static void init_view3(
+    litenpu_tensor_view_t *v,
+    void *data,
+    uint8_t dtype,
+    uint8_t layout)
+{
+    litenpu_tensor_view_init(v);
+    v->data       = data;
+    v->dtype      = dtype;
+    v->layout     = layout;
+    v->ndim       = LAYOUT_NDIM3;
+    v->shape[0]   = LAYOUT_N;
+    v->shape[1]   = LAYOUT_CH;
+    v->shape[2]   = LAYOUT_L3;
+}
+
+static void check_async_poll_wait(
+    litenpu_session_t     *sess,
+    litenpu_tensor_view_t *inv,
+    litenpu_tensor_view_t *outv,
+    const uint8_t         *exp,
+    size_t                 exp_bytes,
+    const char            *label)
+{
+    litenpu_async_handle_t ah;
+    litenpu_run_stats_t stats;
+    uint32_t spins = LAYOUT_ZERO;
+    int rc;
+    uint32_t ri;
+
+    memset(&ah, (int)LAYOUT_HANDLE_SENTINEL, sizeof(ah));
+    rc = litenpu_session_run_async(sess, inv, LAYOUT_ONE, outv, LAYOUT_ONE, &ah);
+    assert(rc == LITENPU_OK);
+    assert(ah.handle_id != 0ULL);
+    for (ri = LAYOUT_ZERO; ri < LAYOUT_RESERVED_WORDS; ++ri) {
+        assert(ah.reserved[ri] == 0ULL);
+    }
+    do {
+        rc = litenpu_session_poll(sess, ah);
+        ++spins;
+    } while (rc == LITENPU_POLL_PENDING && spins < LAYOUT_POLL_SPIN_LIMIT);
+    assert(rc == LITENPU_POLL_DONE);
+    memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+    assert(litenpu_session_wait(sess, ah, LAYOUT_WAIT_TIMEOUT_MS, &stats) == LITENPU_OK);
+    check_stats(label, &stats);
+    assert(litenpu_session_last_error(sess)[0] == '\0');
+    check_bytes_exact(label, outv->data, exp, exp_bytes);
+}
+
+static void check_4d_nchw_session(
+    const uint8_t *pkg4,
+    size_t         pkg4_sz,
+    const uint8_t *exp_fp_logical,
+    size_t         exp_fp_logical_sz,
+    const uint8_t *exp_i8_nchw,
+    size_t         exp_i8_nchw_sz,
+    const uint8_t *exp_i8_raw,
+    size_t         exp_i8_raw_sz,
+    const uint8_t *exp_fp_nhwc,
+    size_t         exp_fp_nhwc_sz)
 {
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
@@ -4620,127 +5068,133 @@ static void check_4d_nchw_session(const uint8_t *pkg4, size_t pkg4_sz)
     litenpu_session_t *sess = NULL;
     litenpu_io_info_t in_info, out_info;
     litenpu_tensor_view_t inv, outv;
-    litenpu_async_handle_t ahandle;
-    float in_fp[16 * 4 * 4];
-    float out_fp[16 * 4 * 4];
+    litenpu_run_stats_t stats;
+    float in_fp[LAYOUT_ELEMS4];
+    float out_fp[LAYOUT_ELEMS4];
+
+    assert(exp_fp_logical_sz == (size_t)LAYOUT_ELEMS4 * LAYOUT_FP32_BYTES);
+    assert(exp_fp_nhwc_sz == (size_t)LAYOUT_ELEMS4 * LAYOUT_FP32_BYTES);
+    assert(exp_i8_nchw_sz == (size_t)LAYOUT_ELEMS4);
+    assert(exp_i8_raw_sz == (size_t)LAYOUT_ELEMS4);
 
     assert(litenpu_open_uri("mock://?features=0xf&onchip_kb=64", NULL, &dev) == LITENPU_OK && dev != NULL);
     assert(litenpu_model_load_buffer(dev, pkg4, pkg4_sz, NULL, &model) == LITENPU_OK && model != NULL);
     memset(&minfo, 0, sizeof(minfo));
     assert(litenpu_model_get_info(model, &minfo) == LITENPU_OK);
-    assert(minfo.num_layers >= 1u && minfo.num_inputs == 1u && minfo.num_outputs == 1u);
+    assert(minfo.num_layers >= LAYOUT_ONE && minfo.num_inputs == LAYOUT_ONE &&
+           minfo.num_outputs == LAYOUT_ONE);
     assert(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK);
     assert(litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK);
     assert(in_info.layout == LITENPU_IO_LAYOUT_NCHW);
     assert(out_info.layout == LITENPU_IO_LAYOUT_NCHW);
-    assert(in_info.ndim == 4u && in_info.shape[0] == 1u && in_info.shape[1] == 16u &&
-           in_info.shape[2] == 4u && in_info.shape[3] == 4u);
+    assert(in_info.ndim == LAYOUT_NDIM4 &&
+           in_info.shape[0] == LAYOUT_N && in_info.shape[1] == LAYOUT_CH &&
+           in_info.shape[2] == LAYOUT_H4 && in_info.shape[3] == LAYOUT_W4);
     assert(litenpu_session_create(model, NULL, &sess) == LITENPU_OK && sess != NULL);
 
     memset(in_fp, 0, sizeof(in_fp));
     /* 1a. Contiguous 4D FP32 NCHW logical view. */
     memset(out_fp, 0, sizeof(out_fp));
-    litenpu_tensor_view_init(&inv);
-    inv.data = in_fp; inv.dtype = LITENPU_DTYPE_FP32;
-    inv.layout = LITENPU_IO_LAYOUT_LOGICAL; inv.ndim = 4u;
-    inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 4; inv.shape[3] = 4;
-    litenpu_tensor_view_init(&outv);
-    outv.data = out_fp; outv.dtype = LITENPU_DTYPE_FP32;
-    outv.layout = LITENPU_IO_LAYOUT_LOGICAL; outv.ndim = 4u;
-    outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 4; outv.shape[3] = 4;
-    check_phase5_session_run(sess, &inv, &outv, "4d_fp32_sync");
-    assert(all_zero(out_fp, sizeof(out_fp)));
+    init_view4(&inv, in_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+    init_view4(&outv, out_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+    memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+    assert(litenpu_session_run(sess, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) == LITENPU_OK);
+    check_stats("4d_fp32_sync", &stats);
+    assert(litenpu_session_last_error(sess)[0] == '\0');
+    check_bytes_exact("4d_fp32_sync", out_fp, exp_fp_logical, sizeof(out_fp));
 
     /* 1b. Strided 4D FP32 logical view. */
     {
-        size_t w_stride = 7u;
-        float *str_in = (float *)calloc(16u * 4u * w_stride, sizeof(float));
-        float *str_out = (float *)calloc(16u * 4u * w_stride, sizeof(float));
+        float *str_in = (float *)calloc(LAYOUT_STRIDE_ELEMS, sizeof(float));
+        float *str_out = (float *)calloc(LAYOUT_STRIDE_ELEMS, sizeof(float));
+        const float *exp_f = (const float *)(const void *)exp_fp_logical;
+        uint32_t ch_i, h_i, w_i;
         assert(str_in != NULL && str_out != NULL);
-        litenpu_tensor_view_init(&inv);
-        inv.data = str_in; inv.dtype = LITENPU_DTYPE_FP32;
-        inv.layout = LITENPU_IO_LAYOUT_LOGICAL; inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 4; inv.shape[3] = 4;
-        inv.byte_strides[0] = (int64_t)(16u * 4u * w_stride * sizeof(float));
-        inv.byte_strides[1] = (int64_t)(4u * w_stride * sizeof(float));
-        inv.byte_strides[2] = (int64_t)(w_stride * sizeof(float));
+        init_view4(&inv, str_in, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+        inv.byte_strides[0] = (int64_t)((size_t)LAYOUT_CH * (size_t)LAYOUT_H4 *
+                                        (size_t)LAYOUT_STRIDE_W * sizeof(float));
+        inv.byte_strides[1] = (int64_t)((size_t)LAYOUT_H4 * (size_t)LAYOUT_STRIDE_W * sizeof(float));
+        inv.byte_strides[2] = (int64_t)((size_t)LAYOUT_STRIDE_W * sizeof(float));
         inv.byte_strides[3] = (int64_t)sizeof(float);
-        litenpu_tensor_view_init(&outv);
-        outv.data = str_out; outv.dtype = LITENPU_DTYPE_FP32;
-        outv.layout = LITENPU_IO_LAYOUT_LOGICAL; outv.ndim = 4u;
-        outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 4; outv.shape[3] = 4;
-        outv.byte_strides[0] = (int64_t)(16u * 4u * w_stride * sizeof(float));
-        outv.byte_strides[1] = (int64_t)(4u * w_stride * sizeof(float));
-        outv.byte_strides[2] = (int64_t)(w_stride * sizeof(float));
-        outv.byte_strides[3] = (int64_t)sizeof(float);
-        check_phase5_session_run(sess, &inv, &outv, "4d_fp32_strided");
-        assert(all_zero(str_out, 16u * 4u * w_stride * sizeof(float)));
+        init_view4(&outv, str_out, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+        outv.byte_strides[0] = inv.byte_strides[0];
+        outv.byte_strides[1] = inv.byte_strides[1];
+        outv.byte_strides[2] = inv.byte_strides[2];
+        outv.byte_strides[3] = inv.byte_strides[3];
+        memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+        assert(litenpu_session_run(sess, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) == LITENPU_OK);
+        check_stats("4d_fp32_strided", &stats);
+        assert(litenpu_session_last_error(sess)[0] == '\0');
+        for (ch_i = 0u; ch_i < LAYOUT_CH; ++ch_i) {
+            for (h_i = 0u; h_i < LAYOUT_H4; ++h_i) {
+                for (w_i = 0u; w_i < LAYOUT_STRIDE_W; ++w_i) {
+                    size_t off = ((size_t)ch_i * (size_t)LAYOUT_H4 + (size_t)h_i) *
+                                     (size_t)LAYOUT_STRIDE_W + (size_t)w_i;
+                    if (w_i < LAYOUT_W4) {
+                        size_t exp_off = ((size_t)ch_i * (size_t)LAYOUT_H4 + (size_t)h_i) *
+                                             (size_t)LAYOUT_W4 + (size_t)w_i;
+                        assert(memcmp(&str_out[off], &exp_f[exp_off], sizeof(float)) == 0);
+                    } else {
+                        assert(str_out[off] == 0.0f);
+                    }
+                }
+            }
+        }
         free(str_in);
         free(str_out);
     }
 
-    /* 1c. Async submit + wait API shape is deferred deterministically. */
+    /* 1c. Async submit + poll-to-DONE + wait executes exactly. */
     memset(out_fp, 0, sizeof(out_fp));
-    litenpu_tensor_view_init(&inv);
-    inv.data = in_fp; inv.dtype = LITENPU_DTYPE_FP32;
-    inv.layout = LITENPU_IO_LAYOUT_LOGICAL; inv.ndim = 4u;
-    inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 4; inv.shape[3] = 4;
-    litenpu_tensor_view_init(&outv);
-    outv.data = out_fp; outv.dtype = LITENPU_DTYPE_FP32;
-    outv.layout = LITENPU_IO_LAYOUT_LOGICAL; outv.ndim = 4u;
-    outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 4; outv.shape[3] = 4;
-    memset(&ahandle, 0xAA, sizeof(ahandle));
-    assert(litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ahandle) == LITENPU_ERR_UNSUPPORTED_OP);
-    assert(all_zero(&ahandle, sizeof(ahandle)));
-    assert(strstr(litenpu_session_last_error(sess), "Phase 5") != NULL);
-    assert(all_zero(out_fp, sizeof(out_fp)));
+    init_view4(&inv, in_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+    init_view4(&outv, out_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+    check_async_poll_wait(sess, &inv, &outv, exp_fp_logical, sizeof(out_fp), "4d_fp32_async");
 
-    /* 1d. Explicit NCHW / LOGICAL / RAW / NHWC layouts all stop at Phase 5 placeholder. */
+    /* 1d. Explicit NCHW / LOGICAL INT8, RAW INT8 and NHWC FP32 views. */
     {
-        static const uint8_t k_explicit_layouts[2] = {
+        static const uint8_t k_explicit_layouts[LAYOUT_TWO] = {
             (uint8_t)LITENPU_IO_LAYOUT_NCHW,
             (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
         };
-        int8_t q_in[16 * 4 * 4];
-        int8_t q_out[16 * 4 * 4];
+        int8_t q_in[LAYOUT_ELEMS4];
+        int8_t q_out[LAYOUT_ELEMS4];
         size_t li;
         memset(q_in, 0, sizeof(q_in));
-        for (li = 0u; li < 2u; ++li) {
+        for (li = 0u; li < (size_t)LAYOUT_TWO; ++li) {
             memset(q_out, 0, sizeof(q_out));
-            litenpu_tensor_view_init(&inv);
-            inv.data = q_in; inv.dtype = LITENPU_DTYPE_INT8;
-            inv.layout = k_explicit_layouts[li]; inv.ndim = 4u;
-            inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 4; inv.shape[3] = 4;
-            litenpu_tensor_view_init(&outv);
-            outv.data = q_out; outv.dtype = LITENPU_DTYPE_INT8;
-            outv.layout = k_explicit_layouts[li]; outv.ndim = 4u;
-            outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 4; outv.shape[3] = 4;
-            check_phase5_session_run(sess, &inv, &outv, "4d_i8_explicit_layout");
-            assert(all_zero(q_out, sizeof(q_out)));
+            init_view4(&inv, q_in, LITENPU_DTYPE_INT8, k_explicit_layouts[li]);
+            init_view4(&outv, q_out, LITENPU_DTYPE_INT8, k_explicit_layouts[li]);
+            memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+            assert(litenpu_session_run(sess, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) == LITENPU_OK);
+            check_stats("4d_i8_explicit_layout", &stats);
+            assert(litenpu_session_last_error(sess)[0] == '\0');
+            check_bytes_exact("4d_i8_explicit_layout", q_out, exp_i8_nchw, sizeof(q_out));
         }
         memset(q_out, 0, sizeof(q_out));
         litenpu_tensor_view_init(&inv);
-        inv.data = q_in; inv.dtype = LITENPU_DTYPE_INT8; inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 4; inv.shape[3] = 4;
+        inv.data = q_in; inv.dtype = LITENPU_DTYPE_INT8; inv.ndim = LAYOUT_NDIM4;
+        inv.shape[0] = LAYOUT_N; inv.shape[1] = LAYOUT_CH;
+        inv.shape[2] = LAYOUT_H4; inv.shape[3] = LAYOUT_W4;
         assert(inv.layout == (uint8_t)LITENPU_IO_LAYOUT_RAW);
         litenpu_tensor_view_init(&outv);
-        outv.data = q_out; outv.dtype = LITENPU_DTYPE_INT8; outv.ndim = 4u;
-        outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 4; outv.shape[3] = 4;
-        check_phase5_session_run(sess, &inv, &outv, "4d_i8_raw");
-        assert(all_zero(q_out, sizeof(q_out)));
+        outv.data = q_out; outv.dtype = LITENPU_DTYPE_INT8; outv.ndim = LAYOUT_NDIM4;
+        outv.shape[0] = LAYOUT_N; outv.shape[1] = LAYOUT_CH;
+        outv.shape[2] = LAYOUT_H4; outv.shape[3] = LAYOUT_W4;
+        memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+        assert(litenpu_session_run(sess, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) == LITENPU_OK);
+        check_stats("4d_i8_raw", &stats);
+        assert(litenpu_session_last_error(sess)[0] == '\0');
+        check_bytes_exact("4d_i8_raw", q_out, exp_i8_raw, sizeof(q_out));
     }
     {
         memset(out_fp, 0, sizeof(out_fp));
-        litenpu_tensor_view_init(&inv);
-        inv.data = in_fp; inv.dtype = LITENPU_DTYPE_FP32;
-        inv.layout = LITENPU_IO_LAYOUT_NHWC; inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 4; inv.shape[3] = 4;
-        litenpu_tensor_view_init(&outv);
-        outv.data = out_fp; outv.dtype = LITENPU_DTYPE_FP32;
-        outv.layout = LITENPU_IO_LAYOUT_NHWC; outv.ndim = 4u;
-        outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 4; outv.shape[3] = 4;
-        check_phase5_session_run(sess, &inv, &outv, "4d_fp32_nhwc");
-        assert(all_zero(out_fp, sizeof(out_fp)));
+        init_view4(&inv, in_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_NHWC);
+        init_view4(&outv, out_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_NHWC);
+        memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+        assert(litenpu_session_run(sess, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) == LITENPU_OK);
+        check_stats("4d_fp32_nhwc", &stats);
+        assert(litenpu_session_last_error(sess)[0] == '\0');
+        check_bytes_exact("4d_fp32_nhwc", out_fp, exp_fp_nhwc, sizeof(out_fp));
     }
 
     litenpu_session_destroy(sess);
@@ -4748,59 +5202,67 @@ static void check_4d_nchw_session(const uint8_t *pkg4, size_t pkg4_sz)
     litenpu_close(dev);
 }
 
-static void check_3d_ncl_session(const uint8_t *pkg3, size_t pkg3_sz)
+static void check_3d_ncl_session(
+    const uint8_t *pkg3,
+    size_t         pkg3_sz,
+    const uint8_t *exp3_fp_ncl,
+    size_t         exp3_fp_ncl_sz)
 {
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
     litenpu_session_t *sess = NULL;
     litenpu_io_info_t in_info, out_info;
     litenpu_tensor_view_t inv, outv;
-    litenpu_async_handle_t ahandle;
-    float in_fp[16 * 8];
-    float out_fp[16 * 8];
+    litenpu_run_stats_t stats;
+    float in_fp[LAYOUT_ELEMS3];
+    float out_fp[LAYOUT_ELEMS3];
 
+    assert(exp3_fp_ncl_sz == (size_t)LAYOUT_ELEMS3 * LAYOUT_FP32_BYTES);
     assert(litenpu_open_uri("mock://?features=0xf&onchip_kb=64", NULL, &dev) == LITENPU_OK && dev != NULL);
     assert(litenpu_model_load_buffer(dev, pkg3, pkg3_sz, NULL, &model) == LITENPU_OK && model != NULL);
     assert(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK);
     assert(litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK);
     assert(in_info.layout == LITENPU_IO_LAYOUT_NCL);
     assert(out_info.layout == LITENPU_IO_LAYOUT_NCL);
-    assert(in_info.ndim == 3u && in_info.shape[0] == 1u &&
-           in_info.shape[1] == 16u && in_info.shape[2] == 8u);
+    assert(in_info.ndim == LAYOUT_NDIM3 && in_info.shape[0] == LAYOUT_N &&
+           in_info.shape[1] == LAYOUT_CH && in_info.shape[2] == LAYOUT_L3);
     assert(litenpu_session_create(model, NULL, &sess) == LITENPU_OK && sess != NULL);
 
     memset(in_fp, 0, sizeof(in_fp));
     memset(out_fp, 0, sizeof(out_fp));
-    litenpu_tensor_view_init(&inv);
-    inv.data = in_fp; inv.dtype = LITENPU_DTYPE_FP32;
-    inv.layout = LITENPU_IO_LAYOUT_LOGICAL; inv.ndim = 3u;
-    inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 8;
-    litenpu_tensor_view_init(&outv);
-    outv.data = out_fp; outv.dtype = LITENPU_DTYPE_FP32;
-    outv.layout = LITENPU_IO_LAYOUT_LOGICAL; outv.ndim = 3u;
-    outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 8;
-    check_phase5_session_run(sess, &inv, &outv, "3d_ncl_sync");
-    assert(all_zero(out_fp, sizeof(out_fp)));
+    init_view3(&inv, in_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+    init_view3(&outv, out_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+    memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+    assert(litenpu_session_run(sess, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) == LITENPU_OK);
+    check_stats("3d_ncl_sync", &stats);
+    assert(litenpu_session_last_error(sess)[0] == '\0');
+    check_bytes_exact("3d_ncl_sync", out_fp, exp3_fp_ncl, sizeof(out_fp));
 
-    memset(&ahandle, 0xAA, sizeof(ahandle));
-    assert(litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ahandle) == LITENPU_ERR_UNSUPPORTED_OP);
-    assert(all_zero(&ahandle, sizeof(ahandle)));
+    memset(out_fp, 0, sizeof(out_fp));
+    check_async_poll_wait(sess, &inv, &outv, exp3_fp_ncl, sizeof(out_fp), "3d_ncl_async");
 
     litenpu_session_destroy(sess);
     litenpu_model_destroy(model);
     litenpu_close(dev);
 }
 
-static void check_delegate_uri_policy(const uint8_t *pkg4, size_t pkg4_sz)
+static void check_delegate_uri_policy(
+    const uint8_t *pkg4,
+    size_t         pkg4_sz,
+    const uint8_t *exp_fp_logical,
+    size_t         exp_fp_logical_sz)
 {
     litenpu_delegate_t *dlg = NULL;
     litenpu_tensor_view_t inv, outv;
     litenpu_run_stats_t stats;
-    float in_fp[16 * 4 * 4];
-    float out_fp[16 * 4 * 4];
+    float in_fp[LAYOUT_ELEMS4];
+    float out_fp[LAYOUT_ELEMS4];
     int rc;
 
+    assert(exp_fp_logical_sz == (size_t)LAYOUT_ELEMS4 * LAYOUT_FP32_BYTES);
     memset(in_fp, 0, sizeof(in_fp));
+    init_view4(&inv, in_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
+    init_view4(&outv, out_fp, LITENPU_DTYPE_FP32, LITENPU_IO_LAYOUT_LOGICAL);
 
     /* 1. Neither device_uri, LITENPU_DEVICE_URI, nor LITENPU_ALLOW_MOCK_FALLBACK. */
     unsetenv("LITENPU_DEVICE_URI");
@@ -4812,24 +5274,23 @@ static void check_delegate_uri_policy(const uint8_t *pkg4, size_t pkg4_sz)
     rc = litenpu_delegate_init(NULL, pkg4, pkg4_sz, NULL, &dlg);
     assert(rc != LITENPU_OK && dlg == NULL);
 
-    /* 2. LITENPU_DEVICE_URI overrides auto-probe; delegate metadata loaded, execution deferred. */
+    /* 2. LITENPU_DEVICE_URI overrides auto-probe; delegate metadata + 0-ULP execution. */
     setenv("LITENPU_DEVICE_URI", "mock://?features=0xf&onchip_kb=64", 1);
     rc = litenpu_delegate_init(NULL, pkg4, pkg4_sz, NULL, &dlg);
     assert(rc == LITENPU_OK && dlg != NULL);
-    assert(litenpu_delegate_num_inputs(dlg) == 1u && litenpu_delegate_num_outputs(dlg) == 1u);
+    assert(litenpu_delegate_num_inputs(dlg) == LAYOUT_ONE &&
+           litenpu_delegate_num_outputs(dlg) == LAYOUT_ONE);
 
     memset(out_fp, 0, sizeof(out_fp));
-    litenpu_tensor_view_init(&inv);
-    inv.data = in_fp; inv.dtype = LITENPU_DTYPE_FP32;
-    inv.layout = LITENPU_IO_LAYOUT_LOGICAL; inv.ndim = 4u;
-    inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 4; inv.shape[3] = 4;
-    litenpu_tensor_view_init(&outv);
-    outv.data = out_fp; outv.dtype = LITENPU_DTYPE_FP32;
-    outv.layout = LITENPU_IO_LAYOUT_LOGICAL; outv.ndim = 4u;
-    outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 4; outv.shape[3] = 4;
-    assert(litenpu_delegate_execute(dlg, &inv, 1u, &outv, 1u, &stats) == LITENPU_ERR_UNSUPPORTED_OP);
-    assert(strstr(litenpu_delegate_last_error(dlg), "Phase 5") != NULL);
-    assert(all_zero(out_fp, sizeof(out_fp)));
+    memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+    rc = litenpu_delegate_execute(dlg, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats);
+    assert(rc == LITENPU_OK);
+    assert(litenpu_delegate_last_error(dlg)[0] == '\0');
+    check_stats("delegate_execute", &stats);
+    check_bytes_exact("delegate_execute", out_fp, exp_fp_logical, sizeof(out_fp));
+    assert(litenpu_delegate_execute(dlg, &inv, LAYOUT_ZERO, &outv, LAYOUT_ONE, &stats) ==
+           LITENPU_ERR_INVALID_ARG);
+    assert(litenpu_delegate_last_error(dlg)[0] != '\0');
     litenpu_delegate_destroy(dlg);
     dlg = NULL;
 
@@ -4845,6 +5306,12 @@ static void check_delegate_uri_policy(const uint8_t *pkg4, size_t pkg4_sz)
     setenv("LITENPU_ALLOW_MOCK_FALLBACK", "1", 1);
     rc = litenpu_delegate_init(NULL, pkg4, pkg4_sz, NULL, &dlg);
     assert(rc == LITENPU_OK && dlg != NULL);
+    memset(out_fp, 0, sizeof(out_fp));
+    memset(&stats, (int)LAYOUT_STATS_SENTINEL, sizeof(stats));
+    assert(litenpu_delegate_execute(dlg, &inv, LAYOUT_ONE, &outv, LAYOUT_ONE, &stats) ==
+           LITENPU_OK);
+    check_stats("delegate_fallback", &stats);
+    check_bytes_exact("delegate_fallback", out_fp, exp_fp_logical, sizeof(out_fp));
     litenpu_delegate_destroy(dlg);
     dlg = NULL;
 
@@ -4854,21 +5321,38 @@ static void check_delegate_uri_policy(const uint8_t *pkg4, size_t pkg4_sz)
 int main(int argc, char **argv)
 {
     size_t pkg4_sz = 0u, pkg3_sz = 0u;
+    size_t exp_fp_logical_sz = 0u, exp_i8_nchw_sz = 0u, exp_i8_raw_sz = 0u;
+    size_t exp_fp_nhwc_sz = 0u, exp3_fp_ncl_sz = 0u;
     uint8_t *pkg4, *pkg3;
+    uint8_t *exp_fp_logical, *exp_i8_nchw, *exp_i8_raw, *exp_fp_nhwc, *exp3_fp_ncl;
 
-    if (argc != 3) {
+    if (argc != 8) {
         return 2;
     }
     pkg4 = read_bin(argv[1], &pkg4_sz);
     pkg3 = read_bin(argv[2], &pkg3_sz);
+    exp_fp_logical = read_bin(argv[3], &exp_fp_logical_sz);
+    exp_i8_nchw = read_bin(argv[4], &exp_i8_nchw_sz);
+    exp_i8_raw = read_bin(argv[5], &exp_i8_raw_sz);
+    exp_fp_nhwc = read_bin(argv[6], &exp_fp_nhwc_sz);
+    exp3_fp_ncl = read_bin(argv[7], &exp3_fp_ncl_sz);
 
-    check_4d_nchw_session(pkg4, pkg4_sz);
-    check_3d_ncl_session(pkg3, pkg3_sz);
-    check_delegate_uri_policy(pkg4, pkg4_sz);
+    check_4d_nchw_session(pkg4, pkg4_sz,
+                          exp_fp_logical, exp_fp_logical_sz,
+                          exp_i8_nchw, exp_i8_nchw_sz,
+                          exp_i8_raw, exp_i8_raw_sz,
+                          exp_fp_nhwc, exp_fp_nhwc_sz);
+    check_3d_ncl_session(pkg3, pkg3_sz, exp3_fp_ncl, exp3_fp_ncl_sz);
+    check_delegate_uri_policy(pkg4, pkg4_sz, exp_fp_logical, exp_fp_logical_sz);
 
     free(pkg4);
     free(pkg3);
-    printf("PASS LAYOUT_XFORM_AND_URI_POLICY phase5_deferred\n");
+    free(exp_fp_logical);
+    free(exp_i8_nchw);
+    free(exp_i8_raw);
+    free(exp_fp_nhwc);
+    free(exp3_fp_ncl);
+    printf("PASS LAYOUT_XFORM_AND_URI_POLICY exec_0ulp\n");
     return 0;
 }
 """,
@@ -4886,6 +5370,11 @@ int main(int argc, char **argv)
                 str(bin_path),
                 str(pkg4_p),
                 str(pkg3_p),
+                str(exp4_fp_logical_p),
+                str(exp4_i8_nchw_p),
+                str(exp4_i8_raw_p),
+                str(exp4_fp_nhwc_p),
+                str(exp3_fp_ncl_p),
             ],
             env=_sanitizer_env(),
             capture_output=True,
@@ -4899,7 +5388,7 @@ int main(int argc, char **argv)
             f"Layout transpose / delegate URI test failed (rc={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
-        self.assertIn("PASS LAYOUT_XFORM_AND_URI_POLICY phase5_deferred", proc.stdout)
+        self.assertIn("PASS LAYOUT_XFORM_AND_URI_POLICY exec_0ulp", proc.stdout)
 
     def test_07_multi_card_uri_bdf_concurrent_and_reload_asan_ubsan(self) -> None:
         """Verify Stage 3M multi-card URI/BDF routing, strict non-fallback, parallel pthread sessions, and pcie_reload guard."""
@@ -5165,6 +5654,15 @@ int main(void)
         pkg_p = work / "mc.pkg.bin"
         pkg_p.write_bytes(comp.pkg_bytes)
 
+        conc_in0_p = work / "conc_in0.bin"
+        conc_ref0_p = work / "conc_ref0.bin"
+        conc_in1_p = work / "conc_in1.bin"
+        conc_ref1_p = work / "conc_ref1.bin"
+        conc_in0_p.write_bytes(np.ascontiguousarray(in0_q).view(np.uint8).reshape(-1).tobytes())
+        conc_ref0_p.write_bytes(np.ascontiguousarray(ref0_q).view(np.uint8).reshape(-1).tobytes())
+        conc_in1_p.write_bytes(np.ascontiguousarray(in1_q).view(np.uint8).reshape(-1).tobytes())
+        conc_ref1_p.write_bytes(np.ascontiguousarray(ref1_q).view(np.uint8).reshape(-1).tobytes())
+
         conc_c = work / "test_concurrent_devices_uri.c"
         conc_bin = work / "test_concurrent_devices_uri"
         conc_c.write_text(
@@ -5178,10 +5676,33 @@ int main(void)
 
 #include "litenpu.h"
 
+#define CONC_THREAD_COUNT        2
+#define CONC_ITERATIONS          6
+#define CONC_IO_BYTES            256u
+#define CONC_IO_DIM_N            1u
+#define CONC_IO_DIM_C            16u
+#define CONC_IO_DIM_H            4u
+#define CONC_IO_DIM_W            4u
+#define CONC_IO_NDIM             4u
+#define CONC_ZERO                0u
+#define CONC_ONE                 1u
+#define CONC_TWO_OPS             2u
+#define CONC_WAIT_TIMEOUT_MS     5000u
+#define CONC_POLL_SPIN_LIMIT     1000000u
+#define CONC_HANDLE_SENTINEL     0xAAu
+#define CONC_STATS_SENTINEL      0xAAu
+#define CONC_RESERVED_WORDS      3u
+#define CONC_EXPECTED_MIN_LAYERS 1u
+#define CONC_DIRECT_WAIT_ITER    3
+
 typedef struct {
     int            tid;
     const uint8_t *pkg;
     size_t         pkg_sz;
+    const uint8_t *in_data;
+    size_t         in_len;
+    const uint8_t *ref_data;
+    size_t         ref_len;
 } worker_arg_t;
 
 static uint8_t *read_bin(const char *path, size_t *sz_out)
@@ -5205,14 +5726,16 @@ static uint8_t *read_bin(const char *path, size_t *sz_out)
     return buf;
 }
 
-static int all_zero(const void *p, size_t n)
+static void check_worker_stats(const char *label, const litenpu_run_stats_t *stats)
 {
-    const uint8_t *b = (const uint8_t *)p;
-    size_t i;
-    for (i = 0u; i < n; ++i) {
-        if (b[i] != 0u) return 0;
+    if (stats->total_layers < CONC_EXPECTED_MIN_LAYERS ||
+        stats->logical_ops == 0ULL ||
+        stats->hw_layers + stats->cpu_fallback_layers > stats->total_layers) {
+        fprintf(stderr, "FAIL[%s]: stats total=%u hw=%u cpu=%u\n",
+                label, stats->total_layers, stats->hw_layers,
+                stats->cpu_fallback_layers);
+        exit(1);
     }
-    return 1;
 }
 
 static void *worker_fn(void *arg_raw)
@@ -5221,45 +5744,83 @@ static void *worker_fn(void *arg_raw)
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
     litenpu_session_t *sess = NULL;
+    litenpu_io_info_t in_info, out_info;
     litenpu_tensor_view_t inv, outv;
     litenpu_async_handle_t ahandle;
     litenpu_run_stats_t stats;
-    uint8_t in_buf[16 * 4 * 4];
-    uint8_t out_buf[16 * 4 * 4];
+    uint8_t in_buf[CONC_IO_BYTES];
+    uint8_t out_buf[CONC_IO_BYTES];
     int iter;
     const char *uri = (w->tid == 0)
         ? "mock://?cores=1&features=0xf&onchip_kb=64"
         : "mock://2?features=0xf&onchip_kb=64";
 
-    memset(in_buf, 0, sizeof(in_buf));
+    assert(w->in_len == CONC_IO_BYTES && w->ref_len == CONC_IO_BYTES);
+    memcpy(in_buf, w->in_data, CONC_IO_BYTES);
     memset(out_buf, 0, sizeof(out_buf));
     assert(litenpu_open_uri(uri, NULL, &dev) == LITENPU_OK && dev != NULL);
     assert(litenpu_model_load_buffer(dev, w->pkg, w->pkg_sz, NULL, &model) == LITENPU_OK && model != NULL);
+    assert(litenpu_model_get_input_info(model, CONC_ZERO, &in_info) == LITENPU_OK);
+    assert(litenpu_model_get_output_info(model, CONC_ZERO, &out_info) == LITENPU_OK);
+    assert(in_info.byte_size == CONC_IO_BYTES && out_info.byte_size == CONC_IO_BYTES);
     assert(litenpu_session_create(model, NULL, &sess) == LITENPU_OK && sess != NULL);
 
-    for (iter = 0; iter < 6; ++iter) {
+    for (iter = 0; iter < CONC_ITERATIONS; ++iter) {
         litenpu_tensor_view_init(&inv);
         inv.data = in_buf;
         inv.dtype = LITENPU_DTYPE_INT8;
-        inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = 16; inv.shape[2] = 4; inv.shape[3] = 4;
+        inv.ndim = CONC_IO_NDIM;
+        inv.shape[0] = CONC_IO_DIM_N;
+        inv.shape[1] = CONC_IO_DIM_C;
+        inv.shape[2] = CONC_IO_DIM_H;
+        inv.shape[3] = CONC_IO_DIM_W;
 
         litenpu_tensor_view_init(&outv);
         outv.data = out_buf;
         outv.dtype = LITENPU_DTYPE_INT8;
-        outv.ndim = 4u;
-        outv.shape[0] = 1; outv.shape[1] = 16; outv.shape[2] = 4; outv.shape[3] = 4;
+        outv.ndim = CONC_IO_NDIM;
+        outv.shape[0] = CONC_IO_DIM_N;
+        outv.shape[1] = CONC_IO_DIM_C;
+        outv.shape[2] = CONC_IO_DIM_H;
+        outv.shape[3] = CONC_IO_DIM_W;
 
         memset(out_buf, 0, sizeof(out_buf));
+        memset(&stats, (int)CONC_STATS_SENTINEL, sizeof(stats));
         if ((iter & 1) == 0) {
-            assert(litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) == LITENPU_ERR_UNSUPPORTED_OP);
+            assert(litenpu_session_run(sess, &inv, CONC_ONE, &outv, CONC_ONE, &stats) ==
+                   LITENPU_OK);
+            assert(litenpu_session_last_error(sess)[0] == '\0');
+            check_worker_stats("sync", &stats);
+            assert(memcmp(out_buf, w->ref_data, CONC_IO_BYTES) == 0);
         } else {
-            memset(&ahandle, 0xAA, sizeof(ahandle));
-            assert(litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ahandle) == LITENPU_ERR_UNSUPPORTED_OP);
-            assert(all_zero(&ahandle, sizeof(ahandle)));
+            uint32_t ri;
+            memset(&ahandle, (int)CONC_HANDLE_SENTINEL, sizeof(ahandle));
+            assert(litenpu_session_run_async(sess, &inv, CONC_ONE, &outv, CONC_ONE, &ahandle) ==
+                   LITENPU_OK);
+            assert(ahandle.handle_id != 0ULL);
+            for (ri = CONC_ZERO; ri < CONC_RESERVED_WORDS; ++ri) {
+                assert(ahandle.reserved[ri] == 0ULL);
+            }
+            if (iter == CONC_DIRECT_WAIT_ITER) {
+                memset(&stats, (int)CONC_STATS_SENTINEL, sizeof(stats));
+                assert(litenpu_session_wait(sess, ahandle, CONC_WAIT_TIMEOUT_MS, &stats) ==
+                       LITENPU_OK);
+            } else {
+                uint32_t spins = CONC_ZERO;
+                int prc;
+                do {
+                    prc = litenpu_session_poll(sess, ahandle);
+                    ++spins;
+                } while (prc == LITENPU_POLL_PENDING && spins < CONC_POLL_SPIN_LIMIT);
+                assert(prc == LITENPU_POLL_DONE);
+                memset(&stats, (int)CONC_STATS_SENTINEL, sizeof(stats));
+                assert(litenpu_session_wait(sess, ahandle, CONC_WAIT_TIMEOUT_MS, &stats) ==
+                       LITENPU_OK);
+            }
+            assert(litenpu_session_last_error(sess)[0] == '\0');
+            check_worker_stats("async", &stats);
+            assert(memcmp(out_buf, w->ref_data, CONC_IO_BYTES) == 0);
         }
-        assert(strstr(litenpu_session_last_error(sess), "Phase 5") != NULL);
-        assert(all_zero(out_buf, sizeof(out_buf)));
     }
 
     litenpu_session_destroy(sess);
@@ -5271,12 +5832,13 @@ static void *worker_fn(void *arg_raw)
 int main(int argc, char **argv)
 {
     litenpu_device_t *dev = NULL;
-    size_t pkg_sz = 0u;
-    worker_arg_t w0, w1;
-    pthread_t t0, t1;
-    uint8_t *pkg;
+    size_t pkg_sz = 0u, in0_sz = 0u, ref0_sz = 0u, in1_sz = 0u, ref1_sz = 0u;
+    worker_arg_t w[CONC_THREAD_COUNT];
+    pthread_t tids[CONC_THREAD_COUNT];
+    uint8_t *pkg, *in0, *ref0, *in1, *ref1;
+    int i;
 
-    if (argc != 2) {
+    if (argc != 6) {
         return 2;
     }
 
@@ -5295,16 +5857,27 @@ int main(int argc, char **argv)
     assert(litenpu_open_uri("pcie_linux://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
 
     pkg = read_bin(argv[1], &pkg_sz);
-    w0.tid = 0; w0.pkg = pkg; w0.pkg_sz = pkg_sz;
-    w1.tid = 1; w1.pkg = pkg; w1.pkg_sz = pkg_sz;
+    in0 = read_bin(argv[2], &in0_sz);
+    ref0 = read_bin(argv[3], &ref0_sz);
+    in1 = read_bin(argv[4], &in1_sz);
+    ref1 = read_bin(argv[5], &ref1_sz);
+    memset(w, 0, sizeof(w));
+    w[0].tid = 0; w[0].pkg = pkg; w[0].pkg_sz = pkg_sz;
+    w[0].in_data = in0; w[0].in_len = in0_sz;
+    w[0].ref_data = ref0; w[0].ref_len = ref0_sz;
+    w[1].tid = 1; w[1].pkg = pkg; w[1].pkg_sz = pkg_sz;
+    w[1].in_data = in1; w[1].in_len = in1_sz;
+    w[1].ref_data = ref1; w[1].ref_len = ref1_sz;
 
-    assert(pthread_create(&t0, NULL, worker_fn, &w0) == 0);
-    assert(pthread_create(&t1, NULL, worker_fn, &w1) == 0);
-    assert(pthread_join(t0, NULL) == 0);
-    assert(pthread_join(t1, NULL) == 0);
+    for (i = 0; i < CONC_THREAD_COUNT; ++i) {
+        assert(pthread_create(&tids[i], NULL, worker_fn, &w[i]) == 0);
+    }
+    for (i = 0; i < CONC_THREAD_COUNT; ++i) {
+        assert(pthread_join(tids[i], NULL) == 0);
+    }
 
-    free(pkg);
-    printf("PASS CONCURRENT_DEVICES_AND_NON_FALLBACK phase5_deferred\n");
+    free(pkg); free(in0); free(ref0); free(in1); free(ref1);
+    printf("PASS CONCURRENT_DEVICES_AND_NON_FALLBACK exec_0ulp\n");
     return 0;
 }
 """,
@@ -5315,14 +5888,13 @@ int main(int argc, char **argv)
         inc_dir = Path(get_driver_include_dir())
         int_dir = Path(get_driver_internal_include_dir())
         kinc_dir = drv_dir / "kernel" / "include"
-        all_srcs = [conc_c] + sorted(com_dir.glob("*.c")) + [
-            bak_dir / "linux_platform.c",
-            bak_dir / "linux_backends_init.c",
-            bak_dir / "linux_file_io.c",
-            bak_dir / "backend_npu_dev.c",
-            bak_dir / "backend_mock.c",
-            bak_dir / "mock_tile_exec.c",
-        ]
+        manifest_path = drv_dir / "sources.mk"
+        all_srcs = (
+            [conc_c]
+            + _manifest_source_paths(manifest_path, "LITENPU_DRIVER_COMMON_SRCS")
+            + _manifest_source_paths(manifest_path, "LITENPU_DRIVER_BACKEND_PROD_SRCS")
+            + _manifest_source_paths(manifest_path, "LITENPU_DRIVER_BACKEND_MOCK_SRCS")
+        )
         obj_dir = work / "objs_conc"
         obj_dir.mkdir(parents=True, exist_ok=True)
         objs: list[Path] = []
@@ -5362,11 +5934,12 @@ int main(int argc, char **argv)
         )
         self.assertEqual(lproc.returncode, 0, f"link conc_bin failed:\n{lproc.stderr}")
         rproc = subprocess.run(
-            [str(conc_bin), str(pkg_p)],
+            [str(conc_bin), str(pkg_p), str(conc_in0_p), str(conc_ref0_p),
+             str(conc_in1_p), str(conc_ref1_p)],
             env=_sanitizer_env(), capture_output=True, text=True, check=False,
         )
         self.assertEqual(rproc.returncode, 0, f"conc_bin failed:\n{rproc.stdout}\n{rproc.stderr}")
-        self.assertIn("PASS CONCURRENT_DEVICES_AND_NON_FALLBACK phase5_deferred", rproc.stdout)
+        self.assertIn("PASS CONCURRENT_DEVICES_AND_NON_FALLBACK exec_0ulp", rproc.stdout)
 
         # 4. `deploy/pcie_reload.sh` syntax, --dry-run --bdf, and multi-card ambiguity abort check
         reload_sh = _REPO_ROOT / "deploy" / "pcie_reload.sh"

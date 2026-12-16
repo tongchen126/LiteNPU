@@ -1228,6 +1228,13 @@ const litenpu_backend_ops_t *litenpu_backend_mock_ops(void)
     return &g_litenpu_mock_ops;
 }
 
+static const litenpu_backend_registration_t g_litenpu_mock_backend_registration
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_BACKEND_REG_SECTION) = {
+        "mock",
+        litenpu_backend_mock_ops,
+        NULL
+    };
+
 int litenpu_mock_bctx_inject_error(
     void    *bctx,
     uint32_t core_id,

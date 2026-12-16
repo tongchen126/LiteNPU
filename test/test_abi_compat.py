@@ -14,7 +14,10 @@ Fast host-only tests (no board access):
     /mock driver) and deterministic clean rejects (`BAD_MAGIC`/`BAD_ABI`/`PKG_TRUNCATED`/
     `CRC_MISMATCH`/`PLAN_COUNT`/`BAD_PLAN`) for legacy v4/v5/unknown ABI and corrupted
     v6 fixtures (no v4/v5 acceptance fixtures remain; E-09 clean-build);
-  * A-03 single-source contract generator `--check` and tamper reverse test.
+  * A-03 single-source contract generator `--check` and tamper reverse test;
+  * public load/admission diagnostic ABI snapshot (`litenpu_load_diag_t`
+    layout, `litenpu_model_load_buffer_ex`/`litenpu_model_create_context_ex`/
+    `litenpu_model_get_load_diag` declarations, export map and library symbols).
 """
 
 from __future__ import annotations
@@ -143,6 +146,7 @@ def _compile_v6_loader_probe(work: Path, cc: str, env: dict[str, str]) -> Path:
     inc_dir = _REPO_ROOT / "driver" / "include" / "internal"
     sources = (
         ("litenpu_plan_loader.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
+        ("litenpu_plan_loader_diag.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader_diag.c"),
         ("litenpu_plan_validator.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
         ("v6_loader_probe.o", _REPO_ROOT / "test" / "c_fixtures" / "v6_loader_probe.c"),
     )
@@ -159,7 +163,8 @@ def _compile_v6_loader_probe(work: Path, cc: str, env: dict[str, str]) -> Path:
     probe_bin = build_dir / "v6_loader_probe"
     link = subprocess.run(
         [cc, str(build_dir / "v6_loader_probe.o"), str(build_dir / "litenpu_plan_loader.o"),
-         str(build_dir / "litenpu_plan_validator.o"), "-o", str(probe_bin)],
+         str(build_dir / "litenpu_plan_loader_diag.o"), str(build_dir / "litenpu_plan_validator.o"),
+         "-o", str(probe_bin)],
         cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=120, check=False,
     )
     if link.returncode != 0:
@@ -373,9 +378,13 @@ class TestABICompat(unittest.TestCase):
             "    litenpu_model_t *model = NULL;\n"
             "    litenpu_session_t *sess = NULL;\n"
             "    litenpu_delegate_t *dlg = NULL;\n"
+            "    litenpu_load_diag_t ldiag;\n"
             "    litenpu_tensor_view_init(&view);\n"
+            "    litenpu_load_diag_init(&ldiag);\n"
             "    return (ctx == NULL && dev == NULL && bo == NULL && model == NULL &&\n"
             "            sess == NULL && dlg == NULL && view.ndim == 0u &&\n"
+            "            ldiag.code == LITENPU_OK &&\n"
+            "            ldiag.cause == LITENPU_LOAD_DIAG_CAUSE_NONE &&\n"
             "            (int)LITENPU_DRV_VERSION == 0x00040000) ? 0 : 1;\n"
             "}\n"
         )
@@ -1391,6 +1400,170 @@ int main(int argc, char **argv)
             self.assertIn(f"NPU_CONTRACT_FEAT_{name}", uapi_text)
             self.assertIn(f"LITENPU_FEAT_{name}", public_text)
             self.assertEqual(int(_contract_gen.FEATURE_BITS[name]), int(val))
+
+    # 10. Public load/admission diagnostic ABI snapshot + export/map contract ---------------------
+
+    def test_10_public_load_diag_abi_snapshot_exports_and_map(self) -> None:
+        cc = _find_tool("CC", "gcc", "cc", "clang")
+        if cc is None:
+            self.skipTest("host C compiler unavailable")
+        public_inc = [f"-I{get_driver_include_dir()}"]
+        source = (
+            '#include <stddef.h>\n'
+            '#include "litenpu.h"\n'
+            + _portable_assert_macro()
+            + "P2_SA(sizeof(litenpu_load_diag_t) == 64u, load_diag_size);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, code) == 0u, diag_code);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, cause) == 4u, diag_cause);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, section_id) == 8u, diag_section);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, reserved0) == 10u, diag_reserved0);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, step_index) == 12u, diag_step);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, tile_index) == 16u, diag_tile);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, field_offset) == 20u, diag_field);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, expected) == 24u, diag_expected);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, actual) == 32u, diag_actual);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, required_bytes) == 40u, diag_req);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, available_bytes) == 48u, diag_avail);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, required_onchip_bytes) == 56u, diag_req_oc);\n"
+            + "P2_SA(offsetof(litenpu_load_diag_t, available_onchip_bytes) == 60u, diag_avail_oc);\n"
+            + "P2_SA((int)LITENPU_LOAD_DIAG_CAUSE_NONE == 0, cause_none);\n"
+            + "P2_SA((int)LITENPU_LOAD_DIAG_CAUSE_DEVICE_OOM == 4, cause_dev_oom);\n"
+            + "P2_SA((int)LITENPU_LOAD_DIAG_CAUSE_ONCHIP_OOM == 5, cause_oc_oom);\n"
+            + "P2_SA((int)LITENPU_LOAD_DIAG_CAUSE_POOL_EXHAUSTED == 6, cause_pool);\n"
+            + "P2_SA((int)LITENPU_LOAD_DIAG_CAUSE_ARENA_TOO_SMALL == 7, cause_arena);\n"
+            + "int litenpu_phase5_load_diag_abi_probe(void)\n"
+            + "{\n"
+            + "    void (*init_fn)(litenpu_load_diag_t *) = litenpu_load_diag_init;\n"
+            + "    const char *(*name_fn)(litenpu_load_diag_cause_t) = litenpu_load_diag_cause_name;\n"
+            + "    int (*load_fn)(litenpu_device_t *, const void *, size_t,\n"
+            + "                   const litenpu_model_cfg_t *, litenpu_model_t **,\n"
+            + "                   litenpu_load_diag_t *) = litenpu_model_load_buffer_ex;\n"
+            + "    int (*get_fn)(const litenpu_model_t *, litenpu_load_diag_t *) =\n"
+            + "        litenpu_model_get_load_diag;\n"
+            + "    int (*ctx_fn)(const litenpu_model_t *, const litenpu_context_cfg_t *,\n"
+            + "                  litenpu_context_t **, litenpu_load_diag_t *) =\n"
+            + "        litenpu_model_create_context_ex;\n"
+            + "    litenpu_load_diag_t d;\n"
+            + "    litenpu_load_diag_init(&d);\n"
+            + "    return (init_fn != NULL && name_fn != NULL && load_fn != NULL &&\n"
+            + "            get_fn != NULL && ctx_fn != NULL &&\n"
+            + "            d.code == LITENPU_OK && d.cause == LITENPU_LOAD_DIAG_CAUSE_NONE &&\n"
+            + "            name_fn(LITENPU_LOAD_DIAG_CAUSE_DEVICE_OOM) != NULL) ? 0 : 1;\n"
+            + "}\n"
+        )
+        src = self.work / "public_load_diag_abi_probe.c"
+        obj = self.work / "public_load_diag_abi_probe.o"
+        src.write_text(source, encoding="utf-8")
+        for std in ("c99", "c11"):
+            proc = self._compile(cc, std, "c", src, obj, public_inc)
+            self.assertEqual(
+                proc.returncode, 0,
+                f"public load diag ABI probe ({std}) failed:\n{proc.stdout}\n{proc.stderr}",
+            )
+            self.assertTrue(obj.is_file())
+
+        cxx = _find_tool("CXX", "g++", "c++", "clang++")
+        if cxx is not None:
+            cxx_src = self.work / "public_load_diag_abi_probe.cpp"
+            cxx_obj = self.work / "public_load_diag_abi_probe_cpp17.o"
+            cxx_src.write_text(source, encoding="utf-8")
+            proc = self._compile(cxx, "c++17", "c++", cxx_src, cxx_obj, public_inc)
+            self.assertEqual(
+                proc.returncode, 0,
+                f"public load diag ABI probe (c++17) failed:\n{proc.stdout}\n{proc.stderr}",
+            )
+
+        # Version-script export map snapshot: all new public symbols must be global.
+        new_symbols = (
+            "litenpu_load_diag_init",
+            "litenpu_load_diag_cause_name",
+            "litenpu_model_load_buffer_ex",
+            "litenpu_model_get_load_diag",
+            "litenpu_model_create_context_ex",
+        )
+        map_text = (_REPO_ROOT / "driver" / "liblitenpu.map").read_text(encoding="utf-8")
+        for sym in new_symbols:
+            self.assertRegex(map_text, rf"(?m)^\s*{re.escape(sym)};\s*$",
+                             f"missing {sym} in driver/liblitenpu.map")
+        public_text = (_REPO_ROOT / "driver" / "include" / "litenpu.h").read_text(encoding="utf-8")
+        for sym in new_symbols:
+            self.assertRegex(
+                public_text,
+                rf"LITENPU_API\s+[^;]*\b{re.escape(sym)}\s*\(",
+                f"public litenpu.h missing LITENPU_API declaration for {sym}",
+            )
+
+        # Reject any accidental internal diagnostic type leak in the public header.
+        self.assertNotIn("lp_load_diag_t", public_text)
+        self.assertNotIn("litenpu_runtime_diag_t", public_text)
+
+        # Built prod/mock static + shared libraries must export the new symbols.
+        nm_bin = shutil.which("nm")
+        if nm_bin is None or shutil.which("make") is None:
+            self.skipTest("nm/make unavailable for library export snapshot")
+        assert nm_bin is not None
+        for mode in ("prod", "mock"):
+            with self.subTest(mode=mode):
+                out = self._ensure_driver_build(mode)
+                self.assertIsNotNone(out)
+                assert out is not None
+                nm_a = subprocess.run(
+                    [nm_bin, "-g", "--defined-only", str(out / "liblitenpu.a")],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(nm_a.returncode, 0, nm_a.stderr)
+                nm_so = subprocess.run(
+                    [nm_bin, "-D", "--defined-only", str(out / "liblitenpu.so")],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(nm_so.returncode, 0, nm_so.stderr)
+                for sym in new_symbols:
+                    self.assertIn(sym, nm_a.stdout, f"{sym} missing from {mode} liblitenpu.a")
+                    self.assertRegex(
+                        nm_so.stdout,
+                        rf"\b{re.escape(sym)}(?:@@|@|\b)",
+                        f"{sym} not exported from {mode} liblitenpu.so",
+                    )
+
+        # Public-only compile+link+run against the production static library.
+        out = self._ensure_driver_build("prod")
+        self.assertIsNotNone(out)
+        assert out is not None
+        link_src = self.work / "public_load_diag_link_probe.c"
+        link_bin = self.work / "public_load_diag_link_probe"
+        link_src.write_text(
+            '#include <stdio.h>\n'
+            '#include "litenpu.h"\n'
+            "int main(void)\n"
+            "{\n"
+            "    litenpu_load_diag_t d;\n"
+            "    litenpu_load_diag_init(&d);\n"
+            "    if (d.code != LITENPU_OK || d.cause != LITENPU_LOAD_DIAG_CAUSE_NONE) return 1;\n"
+            "    if (litenpu_load_diag_cause_name(LITENPU_LOAD_DIAG_CAUSE_DEVICE_OOM) == NULL) return 2;\n"
+            "    printf(\"PASS PUBLIC_LOAD_DIAG_LINK\\n\");\n"
+            "    return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        comp = subprocess.run(
+            [
+                cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                *public_inc, str(link_src), str(out / "liblitenpu.a"),
+                "-pthread", "-lm", "-o", str(link_bin),
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        self.assertEqual(
+            comp.returncode, 0,
+            f"public load diag link probe failed:\n{comp.stdout}\n{comp.stderr}",
+        )
+        run = subprocess.run(
+            [str(link_bin)], cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(run.returncode, 0, f"link probe run failed:\n{run.stdout}\n{run.stderr}")
+        self.assertIn("PASS PUBLIC_LOAD_DIAG_LINK", run.stdout)
 
 
 if __name__ == "__main__":

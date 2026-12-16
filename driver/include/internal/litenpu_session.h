@@ -17,6 +17,7 @@
 #include "litenpu_hw_regs.h"
 #include "litenpu_plan.h"
 #include "litenpu_runner.h"
+#include "litenpu_context.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -52,6 +53,8 @@ typedef struct {
     uint32_t num_outputs;
 } litenpu_model_info_t;
 
+LITENPU_API void        litenpu_load_diag_init(litenpu_load_diag_t *diag);
+LITENPU_API const char *litenpu_load_diag_cause_name(litenpu_load_diag_cause_t cause);
 LITENPU_API void litenpu_model_cfg_init_default(litenpu_model_cfg_t *cfg);
 
 LITENPU_API int  litenpu_model_load_buffer(
@@ -60,6 +63,14 @@ LITENPU_API int  litenpu_model_load_buffer(
     size_t                     pkg_bytes,
     const litenpu_model_cfg_t *cfg,
     litenpu_model_t          **model_out);
+
+LITENPU_API int  litenpu_model_load_buffer_ex(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_model_t          **model_out,
+    litenpu_load_diag_t       *diag_out);
 
 #ifndef LITENPU_FREESTANDING
 LITENPU_API int  litenpu_model_load_file(
@@ -88,9 +99,14 @@ LITENPU_API int  litenpu_model_get_info(
     const litenpu_model_t *model,
     litenpu_model_info_t  *info_out);
 
+LITENPU_API int  litenpu_model_get_load_diag(
+    const litenpu_model_t *model,
+    litenpu_load_diag_t   *diag_out);
+
 int  litenpu_model_get_header(
     const litenpu_model_t *model,
     lp_pkg_v6_header_t    *hdr_out);
+litenpu_device_t *litenpu_model_get_device(const litenpu_model_t *model);
 
 /* Per-Thread Execution Session (`litenpu_session_t`) & Configuration ----------------------------- */
 
@@ -141,6 +157,33 @@ typedef struct {
     float              scale;           /* `<= 0.0f` = inherit model IO binding scale */
     int32_t            zero_point;      /* Used with `scale > 0.0f` for boundary FP32 quant/dequant */
 } litenpu_tensor_view_t;
+
+/*
+ * Normalized user-view analysis metadata produced by `litenpu_session_io.c`
+ * (the sole user tensor <-> canonical descriptor boundary). Consumers such as
+ * the liveness analyzer and context validation use this normalized record
+ * instead of inspecting raw `litenpu_tensor_view_t` layout/dtype/stride fields.
+ */
+typedef struct {
+    uint8_t  view_dtype;
+    uint8_t  info_dtype;
+    uint8_t  view_layout;
+    uint8_t  info_layout;
+    uint8_t  layout_xform;
+    bool     dtype_matches_info;
+    bool     fp32_boundary_quant;
+    bool     needs_quant;
+    bool     packed4;
+    bool     is_contiguous;
+    bool     phys_addr_valid;
+    bool     has_bo;
+    uint32_t elem_count;
+    uint32_t elem_bytes;
+    uint32_t model_byte_size;
+    uint64_t bo_offset;
+    uint64_t phys_addr;
+    uint64_t view_span_bytes;
+} litenpu_session_view_info_t;
 
 static inline void litenpu_tensor_view_init(litenpu_tensor_view_t *view)
 {
@@ -207,6 +250,64 @@ LITENPU_API int litenpu_session_run_batch(
     uint32_t                    num_items,
     uint32_t                    flags,
     litenpu_run_stats_t        *stats_out);
+
+/* Internal Session Helpers (Context Wrapper Support) -------------------------------------------- */
+
+void litenpu_session_describe_io_view(
+    const litenpu_io_info_t     *info,
+    const litenpu_tensor_view_t *view,
+    litenpu_session_view_info_t *info_out);
+int  litenpu_session_analyze_io_view(
+    const litenpu_io_info_t     *info,
+    const litenpu_tensor_view_t *view,
+    litenpu_session_view_info_t *analysis_out,
+    const char                 **err_msg_out);
+int  litenpu_session_validate_io_view(
+    const litenpu_io_info_t     *info,
+    const litenpu_tensor_view_t *view,
+    const char                 **err_msg_out);
+int  litenpu_session_cancel_async(
+    litenpu_session_t      *sess,
+    litenpu_async_handle_t  handle);
+
+/* Execution Context API Internal Declarations -------------------------------------------------- */
+
+LITENPU_API int litenpu_context_bind_io(
+    litenpu_context_t           *ctx,
+    const char                  *name,
+    const litenpu_tensor_view_t *view);
+LITENPU_API int litenpu_context_run(
+    litenpu_context_t           *ctx,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_run_stats_t         *stats_out);
+LITENPU_API int litenpu_context_run_async(
+    litenpu_context_t           *ctx,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_async_handle_t      *handle_out);
+LITENPU_API int litenpu_context_poll(
+    litenpu_context_t     *ctx,
+    litenpu_async_handle_t handle);
+LITENPU_API int litenpu_context_wait(
+    litenpu_context_t     *ctx,
+    litenpu_async_handle_t handle,
+    uint32_t               timeout_ms,
+    litenpu_run_stats_t   *stats_out);
+LITENPU_API int litenpu_context_cancel(
+    litenpu_context_t     *ctx,
+    litenpu_async_handle_t handle);
+LITENPU_API int litenpu_context_run_batch(
+    litenpu_context_t          *ctx,
+    const litenpu_batch_item_t *items,
+    uint32_t                    num_items,
+    uint32_t                    flags,
+    litenpu_run_stats_t        *stats_out);
+LITENPU_API const char *litenpu_context_last_error(const litenpu_context_t *ctx);
 
 /* Baremetal Batch Convenience API -------------------------------------------------------------- */
 

@@ -33,6 +33,9 @@ extern "C" {
 #define LITENPU_DRV_VERSION           0x00040000u
 #define LITENPU_MAX_CORES             8u
 #define LITENPU_TENSOR_MAX_DIMS       6u
+#define LITENPU_CONTEXT_DEFAULT_TIMEOUT_MS 5000u
+#define LITENPU_CONTEXT_CFG_RESERVED_PTRS  4u
+#define LITENPU_CONTEXT_CFG_RESERVED_U64S  4u
 
 /* Capability Feature Bits & Presets ------------------------------------------------------------ */
 
@@ -190,13 +193,12 @@ typedef struct litenpu_session  litenpu_session_t;
 typedef struct litenpu_delegate litenpu_delegate_t;
 
 /*
- * Public execution context handle (Phase 2 A-19 API-shape freeze, reserved for Phase 5).
+ * Public execution context handle (Phase 5 context API).
  * Created from an immutable `litenpu_model_t`; owns per-context workspace, BO references,
  * in-flight state, and error state. Contexts are the public concurrency unit: distinct
  * contexts on one model may run concurrently; operations within one context are in-order;
  * concurrent submission on the same context returns `LITENPU_ERR_BUSY`. `litenpu_session_t`
- * remains the stable single-context sugar API. No public context functions or implementation
- * types are declared in this phase.
+ * remains the stable single-context sugar API.
  */
 #ifndef LITENPU_CONTEXT_T_DEFINED
 #define LITENPU_CONTEXT_T_DEFINED
@@ -321,6 +323,53 @@ typedef struct {
 } litenpu_model_info_t;
 
 /*
+ * Public load/admission diagnostics (A-22 / ADR-0008 §4.1 / ADR-0013 §3.7).
+ *
+ * Caller-owned structured diagnostic populated by `litenpu_model_load_buffer_ex()`,
+ * `litenpu_model_create_context_ex()`, and queryable for a loaded model through
+ * `litenpu_model_get_load_diag()`. On failure `code` is the negative
+ * `LITENPU_ERR_*` result, `cause` classifies the failure, and admission failures
+ * carry `required_bytes`/`available_bytes` (and on-chip counterparts) with the
+ * same values as the internal runtime diagnostic path. On success `code` is
+ * `LITENPU_OK` and `cause` is `LITENPU_LOAD_DIAG_CAUSE_NONE`; `required_bytes`
+ * and `available_bytes` then report the admitted requirement and the
+ * pre-admission device free bytes where known. The structure is additive public
+ * ABI (64 bytes, no existing public struct layout changed).
+ */
+#ifndef LITENPU_LOAD_DIAG_T_DEFINED
+#define LITENPU_LOAD_DIAG_T_DEFINED
+typedef enum {
+    LITENPU_LOAD_DIAG_CAUSE_NONE = 0,
+    LITENPU_LOAD_DIAG_CAUSE_INVALID_ARGUMENT = 1,
+    LITENPU_LOAD_DIAG_CAUSE_PACKAGE = 2,
+    LITENPU_LOAD_DIAG_CAUSE_HW_CAPS_MISMATCH = 3,
+    LITENPU_LOAD_DIAG_CAUSE_DEVICE_OOM = 4,
+    LITENPU_LOAD_DIAG_CAUSE_ONCHIP_OOM = 5,
+    LITENPU_LOAD_DIAG_CAUSE_POOL_EXHAUSTED = 6,
+    LITENPU_LOAD_DIAG_CAUSE_ARENA_TOO_SMALL = 7,
+    LITENPU_LOAD_DIAG_CAUSE_HOST_ALLOC = 8,
+    LITENPU_LOAD_DIAG_CAUSE_BACKEND = 9,
+    LITENPU_LOAD_DIAG_CAUSE_OTHER = 10
+} litenpu_load_diag_cause_t;
+
+typedef struct {
+    int32_t                   code;                   /* LITENPU_OK or negative LITENPU_ERR_* */
+    litenpu_load_diag_cause_t cause;                  /* Closed failure cause classification */
+    uint16_t                  section_id;             /* Offending package section id or 0 */
+    uint16_t                  reserved0;              /* Internal ABI-compat padding (zero) */
+    uint32_t                  step_index;             /* Offending step index when applicable */
+    uint32_t                  tile_index;             /* Offending template/tile index when applicable */
+    uint32_t                  field_offset;           /* Package-relative field offset when applicable */
+    uint64_t                  expected;               /* Expected geometry/feature/count value */
+    uint64_t                  actual;                 /* Actual measured geometry/feature/count value */
+    uint64_t                  required_bytes;         /* Required device bytes (model/workspace) */
+    uint64_t                  available_bytes;        /* Available device bytes at admission failure */
+    uint32_t                  required_onchip_bytes;  /* Required per-core on-chip bytes */
+    uint32_t                  available_onchip_bytes; /* Available per-core on-chip bytes */
+} litenpu_load_diag_t;
+#endif
+
+/*
  * Session configuration. Fields prefixed `_reserved_` are internal ABI-compat
  * slots reserved for runtime state; public callers must initialize via
  * `litenpu_session_cfg_init_default()` and must not rely on their values.
@@ -340,6 +389,31 @@ typedef struct {
     void                     *_reserved_staging_buf;   /* Internal reserved compat slot */
     size_t                    _reserved_staging_bytes; /* Internal reserved compat slot */
 } litenpu_session_cfg_t;
+
+/*
+ * Execution context configuration (Phase 5 context API). Callers must initialize
+ * through `litenpu_context_cfg_init_default()` and leave `_reserved_*` fields
+ * untouched; they are frozen ABI-compat storage for additive future options.
+ */
+#ifndef LITENPU_CONTEXT_CFG_T_DEFINED
+#define LITENPU_CONTEXT_CFG_T_DEFINED
+typedef struct {
+    litenpu_fallback_policy_t fallback_policy;
+    uint32_t                  preferred_core;
+    uint32_t                  timeout_ms;
+    bool                      enable_hw_baking;
+    bool                      enable_shape_cache;
+    void                     *static_arena_buf;
+    size_t                    static_arena_bytes;
+    void                     *static_staging_buf;
+    size_t                    static_staging_bytes;
+    void                     *static_desc_buf;
+    uint32_t                  static_desc_cap;
+    uint32_t                  _reserved_u32;
+    void                     *_reserved_ptrs[LITENPU_CONTEXT_CFG_RESERVED_PTRS];
+    uint64_t                  _reserved_u64s[LITENPU_CONTEXT_CFG_RESERVED_U64S];
+} litenpu_context_cfg_t;
+#endif
 
 typedef struct {
     void         *data;
@@ -438,6 +512,8 @@ LITENPU_API int      litenpu_bo_sync_range(
 
 /* Immutable Model Public APIs ------------------------------------------------------------------ */
 
+LITENPU_API void        litenpu_load_diag_init(litenpu_load_diag_t *diag);
+LITENPU_API const char *litenpu_load_diag_cause_name(litenpu_load_diag_cause_t cause);
 LITENPU_API void     litenpu_model_cfg_init_default(litenpu_model_cfg_t *cfg);
 LITENPU_API int      litenpu_model_load_buffer(
     litenpu_device_t          *dev,
@@ -445,6 +521,13 @@ LITENPU_API int      litenpu_model_load_buffer(
     size_t                     pkg_bytes,
     const litenpu_model_cfg_t *cfg,
     litenpu_model_t          **model_out);
+LITENPU_API int      litenpu_model_load_buffer_ex(
+    litenpu_device_t          *dev,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    const litenpu_model_cfg_t *cfg,
+    litenpu_model_t          **model_out,
+    litenpu_load_diag_t       *diag_out);
 LITENPU_API int      litenpu_model_load_file(
     litenpu_device_t          *dev,
     const char                *path,
@@ -464,6 +547,59 @@ LITENPU_API int      litenpu_model_get_output_info(
 LITENPU_API int      litenpu_model_get_info(
     const litenpu_model_t *model,
     litenpu_model_info_t  *info_out);
+LITENPU_API int      litenpu_model_get_load_diag(
+    const litenpu_model_t *model,
+    litenpu_load_diag_t   *diag_out);
+
+/* Execution Context Public APIs ---------------------------------------------------------------- */
+
+LITENPU_API void        litenpu_context_cfg_init_default(litenpu_context_cfg_t *cfg);
+LITENPU_API int         litenpu_model_create_context(
+    const litenpu_model_t      *model,
+    const litenpu_context_cfg_t *cfg,
+    litenpu_context_t         **ctx_out);
+LITENPU_API int         litenpu_model_create_context_ex(
+    const litenpu_model_t      *model,
+    const litenpu_context_cfg_t *cfg,
+    litenpu_context_t         **ctx_out,
+    litenpu_load_diag_t        *diag_out);
+LITENPU_API void        litenpu_context_destroy(litenpu_context_t *ctx);
+LITENPU_API int         litenpu_context_bind_io(
+    litenpu_context_t           *ctx,
+    const char                  *name,
+    const litenpu_tensor_view_t *view);
+LITENPU_API int         litenpu_context_run(
+    litenpu_context_t           *ctx,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_run_stats_t         *stats_out);
+LITENPU_API int         litenpu_context_run_async(
+    litenpu_context_t           *ctx,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_async_handle_t      *handle_out);
+LITENPU_API int         litenpu_context_poll(
+    litenpu_context_t     *ctx,
+    litenpu_async_handle_t handle);
+LITENPU_API int         litenpu_context_wait(
+    litenpu_context_t     *ctx,
+    litenpu_async_handle_t handle,
+    uint32_t               timeout_ms,
+    litenpu_run_stats_t   *stats_out);
+LITENPU_API int         litenpu_context_cancel(
+    litenpu_context_t     *ctx,
+    litenpu_async_handle_t handle);
+LITENPU_API int         litenpu_context_run_batch(
+    litenpu_context_t          *ctx,
+    const litenpu_batch_item_t *items,
+    uint32_t                    num_items,
+    uint32_t                    flags,
+    litenpu_run_stats_t        *stats_out);
+LITENPU_API const char *litenpu_context_last_error(const litenpu_context_t *ctx);
 
 /* Session Synchronous, Async & Batch Execution Public APIs ------------------------------------- */
 

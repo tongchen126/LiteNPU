@@ -16,6 +16,8 @@ REPO_ROOT := $(abspath $(HERE)/../..)
 
 include $(HERE)/../sources.mk
 
+COMMON_KBUILD_OBJS := $(patsubst $(LITENPU_DRIVER_DIR)/common/%.c,common/%.o,$(LITENPU_DRIVER_KERNEL_SHARED_SRCS))
+
 LITENPU_BUILD_DIR ?= build
 ifeq ($(filter /%,$(LITENPU_BUILD_DIR)),)
   OUT_DIR ?= $(REPO_ROOT)/$(LITENPU_BUILD_DIR)/kernel_npu
@@ -83,8 +85,7 @@ $(STAGE_DIR)/.staged: $(ALL_INPUTS)
 		printf '%s\n' '	core/npu_graph.o \'; \
 		printf '%s\n' '	core/npu_queue.o \'; \
 		printf '%s\n' '	core/npu_ops.o \'; \
-		printf '%s\n' '	common/litenpu_bo.o \'; \
-		printf '%s\n' '	common/litenpu_scheduler.o'; \
+		printf '%s\n' '	$(COMMON_KBUILD_OBJS)'; \
 		printf '%s\n' 'litenpu_npu-$$(CONFIG_OF) += bus/npu_platform.o'; \
 		if [ "$(HAS_PCI_BUS)" = "1" ]; then \
 			printf '%s\n' 'litenpu_npu-$$(CONFIG_PCI) += bus/npu_pci.o'; \

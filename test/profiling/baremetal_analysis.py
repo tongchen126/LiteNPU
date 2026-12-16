@@ -381,6 +381,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
 
     # --- Shared driver/common static pool contract ---------------------------------------------
     internal_h = _read_text(root / "driver/common/litenpu_internal.h")
+    runtime_config_h = _read_text(root / "driver/include/internal/litenpu_runtime_config.h")
     runner_c = _read_text(root / "driver/common/litenpu_runner.c")
     runner_code_compact = re.sub(r"\s+", "", _strip_c_comments_and_strings(runner_c))
     session_c = _read_text(root / "driver/common/litenpu_session.c")
@@ -395,11 +396,11 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         return vals[0] if vals else default
 
     bo_macros_profile = {
-        "max_devices": _first(_extract_defines(internal_h, "LITENPU_DEFAULT_MAX_DEVICES"), None),
-        "bo_slots": _first(_extract_defines(internal_h, "LITENPU_DEFAULT_BO_SLOTS"), None),
-        "job_slots": _first(_extract_defines(internal_h, "LITENPU_DEFAULT_JOB_SLOTS"), None),
-        "deferred_queue_cap": _first(_extract_defines(internal_h, "LITENPU_DEFERRED_QUEUE_CAP"), None),
-        "deferred_desc_cap": _first(_extract_defines(internal_h, "LITENPU_DEFERRED_DESC_CAP"), None),
+        "max_devices": _first(_extract_defines(runtime_config_h, "LITENPU_DEFAULT_MAX_DEVICES"), None),
+        "bo_slots": _first(_extract_defines(runtime_config_h, "LITENPU_DEFAULT_BO_SLOTS"), None),
+        "job_slots": _first(_extract_defines(runtime_config_h, "LITENPU_DEFAULT_JOB_SLOTS"), None),
+        "deferred_queue_cap": _first(_extract_defines(runtime_config_h, "LITENPU_DEFERRED_QUEUE_CAP"), None),
+        "deferred_desc_cap": _first(_extract_defines(runtime_config_h, "LITENPU_DEFERRED_DESC_CAP"), None),
     }
     bo_macros_all = {k: _extract_defines(internal_h, n) for k, n in (
         ("max_devices", "LITENPU_DEFAULT_MAX_DEVICES"),
@@ -410,8 +411,9 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     )}
     shared_static = {
         "profile_baremetal_defines_present": (
-            "LITENPU_PROFILE_BAREMETAL" in runner_c and "LITENPU_PROFILE_BAREMETAL" in session_c and
-            "LITENPU_PROFILE_BAREMETAL" in internal_h
+            "LITENPU_PROFILE_BAREMETAL" in runtime_config_h and
+            "LITENPU_CFG_PROFILE_BAREMETAL" in runtime_config_h and
+            "litenpu_runtime_config.h" in internal_h
         ),
         "macros_profile_baremetal": bo_macros_profile,
         "macros_all_variants": bo_macros_all,
@@ -423,18 +425,19 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
             bo_macros_profile["deferred_desc_cap"] == 0
         ),
         "runner_static_max_slots_baremetal_profile": RUNNER_STATIC_SLOTS_BAREMETAL,
-        "runner_static_max_slots_host": 4 if "#define LITENPU_RUNNER_STATIC_MAX_SLOTS  4u" in runner_c else 4,
+        "runner_static_max_slots_host":
+            4 if "#define LITENPU_RUNNER_STATIC_MAX_SLOTS  4u" in runtime_config_h else 4,
         "runner_static_max_layers": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_LAYERS") or RUNNER_STATIC_MAX_LAYERS,
         "runner_static_max_io": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_IO") or RUNNER_STATIC_MAX_IO,
         "runner_static_max_segs": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_SEGS") or 64,
-        "runner_static_desc_cap": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_DESC_CAP") or 1024,
-        "runner_static_stream_cap": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_STREAM_CAP") or 64,
+        "runner_static_desc_cap": _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_DESC_CAP") or 1024,
+        "runner_static_stream_cap": _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_STREAM_CAP") or 1024,
         "runner_default_enable_hw_baking": "cfg->enable_hw_baking = true;" in runner_c,
-        "session_static_models_baremetal_profile": 2 if "LITENPU_SESSION_STATIC_MODELS" in session_c else None,
-        "session_static_sessions_baremetal_profile": 2 if "LITENPU_SESSION_STATIC_SESSIONS" in session_c else None,
-        "session_static_delegates_baremetal_profile": 1 if "LITENPU_SESSION_STATIC_DELEGATES" in session_c else None,
+        "session_static_models_baremetal_profile": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_MODELS"),
+        "session_static_sessions_baremetal_profile": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_SESSIONS"),
+        "session_static_delegates_baremetal_profile": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_DELEGATES"),
         "session_static_io_max": _extract_define(session_c, "LITENPU_SESSION_MAX_STATIC_IO") or 16,
-        "session_async_slots": _extract_define(session_c, "LITENPU_SESSION_STATIC_ASYNC_SLOTS") or 2,
+        "session_async_slots": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_ASYNC_SLOTS") or 2,
         "uses_raw_static_arena_path": "static_arena_buf" in runner_c and "static_arena_buf" in session_c,
         "uses_static_desc_buf_path": "static_desc_buf" in runner_c and "static_desc_buf" in session_c,
         "uses_static_staging_buf_path": "static_staging_buf" in session_c,
@@ -444,7 +447,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
             )
         ),
         "descriptor_buf_baked_paths": {
-            "static_baremetal": "r->desc_buf=g_static_runner_descs" in runner_code_compact,
+            "static_baremetal": "r->desc_buf=(litenpu_hw_tile_desc_t*)pool_block" in runner_code_compact,
             "heap_linux_host": "r->desc_buf=(litenpu_hw_tile_desc_t*)r->heap_descs" in runner_code_compact,
             "caller_static_desc": "r->desc_buf=eff_cfg.static_desc_buf" in runner_code_compact,
         },
@@ -458,7 +461,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
             "&r->desc_buf[desc_used]" in runner_code_compact
         ),
         "static_profile_descriptor_buffer_aliasing_risk": (
-            "r->desc_buf=g_static_runner_descs" in runner_code_compact and
+            "r->desc_buf=(litenpu_hw_tile_desc_t*)pool_block" in runner_code_compact and
             "&r->desc_buf[desc_used]" in runner_code_compact and
             "runner->desc_buf,runner->desc_cap" in runner_code_compact
         ),
@@ -469,7 +472,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         ),
         "descriptor_buffer_aliasing_paths": {
             "static_baremetal": (
-                "r->desc_buf=g_static_runner_descs" in runner_code_compact and
+                "r->desc_buf=(litenpu_hw_tile_desc_t*)pool_block" in runner_code_compact and
                 "&r->desc_buf[desc_used]" in runner_code_compact and
                 "runner->desc_buf,runner->desc_cap" in runner_code_compact
             ),
@@ -490,12 +493,13 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         ),
         "descriptor_buffer_aliasing_note": (
             "Shared driver/common/litenpu_runner.c keeps baked HW graph descriptors in "
-            "`runner->desc_buf` (static `g_static_runner_descs`, caller static desc buffer, "
-            "or heap `r->heap_descs` on Linux/host) and runtime/hybrid streaming scratch in "
-            "a disjoint `runner->stream_desc_buf` (per-runner `static_stream_descs` on "
-            "static builds and heap `heap_stream_descs` on host/Linux). Risk is active only "
-            "if streaming emission reuses `runner->desc_buf, runner->desc_cap`; the host mock "
-            "runner probe now exercises production default `enable_hw_baking=true`."
+            "`runner->desc_buf` (explicit `litenpu_pool` runner-descriptor block, caller "
+            "static desc buffer, or heap `r->heap_descs` on Linux/host) and runtime/hybrid "
+            "streaming scratch in a disjoint `runner->stream_desc_buf` (per-runner explicit "
+            "pool stream block on static builds and heap `heap_stream_descs` on host/Linux). "
+            "Risk is active only if streaming emission reuses `runner->desc_buf,"
+            "runner->desc_cap`; the host mock runner probe now exercises production default "
+            "`enable_hw_baking=true`."
         ),
         "static_pool_limits_note": (
             "Current bare-metal main builds shared `driver/common` with "

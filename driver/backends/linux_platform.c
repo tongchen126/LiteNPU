@@ -4,8 +4,9 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Linux platform hooks (`posix_memalign`/`free` + `pthread_mutex_t`) automatically
- * linked via weak `litenpu_get_default_platform_hooks()`.
+ * Linux platform hooks (`posix_memalign`/`free` + `pthread_mutex_t`) and
+ * environment-backed platform policy, published through the explicit link-time
+ * registry sections consumed by `driver/common`.
  */
 
 #include <pthread.h>
@@ -113,3 +114,32 @@ int litenpu_get_default_platform_hooks(litenpu_platform_hooks_t *out)
 {
     return litenpu_linux_get_platform_hooks(out);
 }
+
+static const char *linux_platform_get_device_uri_env(void)
+{
+    const char *env_uri = getenv("LITENPU_DEVICE_URI");
+    if (env_uri != NULL && env_uri[0] != '\0') {
+        return env_uri;
+    }
+    return NULL;
+}
+
+static int linux_platform_allow_mock_fallback_env(void)
+{
+    const char *allow_mock = getenv("LITENPU_ALLOW_MOCK_FALLBACK");
+    if (allow_mock != NULL && allow_mock[0] == '1' && allow_mock[1] == '\0') {
+        return 1;
+    }
+    return 0;
+}
+
+static const litenpu_platform_hooks_provider_t g_linux_platform_hooks_provider
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_PLATFORM_HOOK_SECTION) = {
+        litenpu_get_default_platform_hooks
+    };
+
+static const litenpu_platform_policy_t g_linux_platform_policy
+    LITENPU_LINK_SECTION_ENTRY(LITENPU_PLATFORM_POLICY_SECTION) = {
+        linux_platform_get_device_uri_env,
+        linux_platform_allow_mock_fallback_env
+    };

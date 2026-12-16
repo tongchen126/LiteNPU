@@ -154,6 +154,29 @@ typedef struct {
     void  (*mutex_destroy)(void *user_ctx, void *mtx);
 } litenpu_platform_hooks_t;
 
+/* Explicit link-time registry sections (no weak-symbol discovery in common). */
+#if defined(__GNUC__) || defined(__clang__)
+#define LITENPU_LINK_SECTION_ENTRY(section_name) \
+    __attribute__((used, aligned(sizeof(void *)), section(section_name)))
+#else
+#define LITENPU_LINK_SECTION_ENTRY(section_name)
+#endif
+
+#define LITENPU_BACKEND_REG_SECTION     "litenpu_reg_backends"
+#define LITENPU_PLATFORM_HOOK_SECTION   "litenpu_reg_platform_hooks"
+#define LITENPU_PLATFORM_POLICY_SECTION "litenpu_reg_platform_policies"
+
+typedef struct litenpu_platform_hooks_provider {
+    int (*get_hooks)(litenpu_platform_hooks_t *out);
+} litenpu_platform_hooks_provider_t;
+
+typedef struct litenpu_platform_policy {
+    const char *(*get_device_uri_env)(void);
+    int        (*allow_mock_fallback_env)(void);
+} litenpu_platform_policy_t;
+
+int litenpu_get_default_platform_hooks(litenpu_platform_hooks_t *out);
+
 /* Thin Multi-Core Backend Virtual Function Table (`litenpu_backend_ops_t`) --------------------- */
 
 /*
@@ -265,6 +288,18 @@ typedef struct litenpu_kernel_backend_ops {
 
 const litenpu_kernel_backend_ops_t *litenpu_get_kernel_backend_ops(
     const litenpu_backend_ops_t *ops);
+
+/* Link-time backend registration table entry (explicit versioned vtable registry). */
+typedef struct litenpu_backend_registration {
+    const char *scheme;
+    const litenpu_backend_ops_t *(*get_ops)(void);
+    const litenpu_kernel_backend_ops_t *(*match_kernel_ops)(
+        const litenpu_backend_ops_t *ops);
+} litenpu_backend_registration_t;
+
+/* Explicit platform-layer hooks: pull/register Linux backend objects and resolve policy. */
+int litenpu_platform_register_defaults(void);
+const litenpu_platform_policy_t *litenpu_get_platform_policy(void);
 
 #ifdef __cplusplus
 }

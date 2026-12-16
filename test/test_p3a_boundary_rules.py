@@ -178,6 +178,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "tools/plan_budget.py",
             "test/harness/mock_plan_runtime.py",
             "driver/include/internal/litenpu_layout.h",
+            "driver/include/internal/litenpu_layout_view.h",
             "tools/Makefile",
             "common.py",
             "setup.py",
@@ -186,6 +187,8 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             with self.subTest(rel=rel):
                 self.assertTrue(cl.is_phase3a_source_scan_target(rel))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_LAYOUT_C_REL))
+        self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_LAYOUT_F32_C_REL))
+        self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_LAYOUT_HELPER_C_REL))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_VALIDATOR_C_REL))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE4_LOADER_C_REL))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE4_LOADER_HEADER_REL))
@@ -195,6 +198,10 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertTrue(
             cl.is_phase3a_approved_layout_plan_module(cl.PHASE4_LOADER_HEADER_REL)
         )
+        self.assertTrue(cl.is_phase3a_approved_layout_plan_module(cl.PHASE3A_LAYOUT_HEADER_REL))
+        self.assertTrue(cl.is_phase3a_approved_layout_plan_module(cl.PHASE3A_LAYOUT_F32_C_REL))
+        self.assertTrue(cl.is_phase3a_approved_layout_plan_module(cl.PHASE3A_LAYOUT_HELPER_C_REL))
+        self.assertTrue(cl.is_phase3a_approved_layout_plan_module(cl.PHASE3A_LAYOUT_HELPER_HEADER_REL))
 
         for rel in (
             "doc/COMPATIBILITY.md",
@@ -554,6 +561,8 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         for other_rel in (
             "driver/include/internal/litenpu_plan.h",
             "driver/common/duplicate_decl.c",
+            cl.PHASE3A_LAYOUT_F32_C_REL,
+            cl.PHASE3A_LAYOUT_HELPER_C_REL,
         ):
             with self.subTest(other_rel=other_rel):
                 decl_hits = cl.scan_layout_primitive_ownership(
@@ -588,6 +597,145 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             {"dlfcn.h", "litenpu_backend.h"},
         )
         self._assert_deterministic(include_hits)
+
+        helper_def = (
+            "int lp_view_build(const void *desc, void *view)\n"
+            "{\n"
+            "    return 0;\n"
+            "}\n"
+        )
+        self.assertEqual(
+            cl.scan_layout_primitive_ownership(
+                cl.PHASE3A_LAYOUT_HELPER_C_REL, helper_def
+            ),
+            [],
+        )
+        wrong_helper_module = cl.scan_layout_primitive_ownership(
+            cl.PHASE3A_LAYOUT_C_REL, helper_def
+        )
+        self.assertTrue(wrong_helper_module)
+        self.assertTrue(
+            all(
+                v.rule == "layout_primitive_ownership"
+                for v in wrong_helper_module
+            ),
+            wrong_helper_module,
+        )
+        self.assertIn("lp_view_build", {v.symbol for v in wrong_helper_module})
+        public_in_helper = cl.scan_layout_primitive_ownership(
+            cl.PHASE3A_LAYOUT_HELPER_C_REL, c_def
+        )
+        self.assertTrue(public_in_helper)
+        self.assertIn("lp_layout_copy_strided", {v.symbol for v in public_in_helper})
+
+        # Approved f32/runtime primitive implementation modules own lp_layout_* only.
+        for approved_prim_rel in (
+            cl.PHASE3A_LAYOUT_F32_C_REL,
+            cl.PHASE3A_LAYOUT_RUNTIME_C_REL,
+        ):
+            with self.subTest(approved_prim_rel=approved_prim_rel):
+                self.assertEqual(
+                    cl.scan_layout_primitive_ownership(
+                        approved_prim_rel, c_def
+                    ),
+                    [],
+                )
+                prim_helper_def = cl.scan_layout_primitive_ownership(
+                    approved_prim_rel, helper_def
+                )
+                self.assertTrue(prim_helper_def)
+                self.assertIn(
+                    "lp_view_build", {v.symbol for v in prim_helper_def}
+                )
+                prim_include_hits = cl.scan_layout_primitive_ownership(
+                    approved_prim_rel, include_text
+                )
+                self.assertEqual(
+                    {
+                        v.symbol
+                        for v in prim_include_hits
+                        if v.rule == "layout_primitive_ownership"
+                    },
+                    {"dlfcn.h", "litenpu_backend.h"},
+                )
+        unapproved_layout = cl.scan_layout_primitive_ownership(
+            "driver/common/litenpu_layout_extra.c", c_def
+        )
+        self.assertTrue(unapproved_layout)
+        self.assertIn(
+            "lp_layout_copy_strided", {v.symbol for v in unapproved_layout}
+        )
+        # Unapproved layout-looking source/header paths are rejected outright.
+        unapproved_path_c = cl.scan_layout_primitive_ownership(
+            "driver/common/litenpu_layout_rogue.c",
+            "int helper(void);\n",
+        )
+        self.assertTrue(unapproved_path_c)
+        self.assertEqual(
+            unapproved_path_c[0].symbol, "litenpu_layout_rogue.c"
+        )
+        unapproved_path_h = cl.scan_layout_primitive_ownership(
+            "driver/include/internal/litenpu_layout_rogue.h",
+            "int helper(void);\n",
+        )
+        self.assertTrue(unapproved_path_h)
+        self.assertEqual(
+            {v.symbol for v in unapproved_path_h},
+            {"litenpu_layout_rogue.h"},
+        )
+
+        header_logic = (
+            "static inline int lp_view_coords_equal(const void *a, const void *b)\n"
+            "{\n"
+            "    return a == b;\n"
+            "}\n"
+            "int lp_view_build(void *view);\n"
+        )
+        for header_rel in sorted(cl.PHASE3A_LAYOUT_HEADER_RELS):
+            with self.subTest(header_logic=header_rel):
+                header_hits = cl.scan_layout_primitive_ownership(
+                    header_rel, header_logic
+                )
+                self.assertTrue(header_hits)
+                self.assertTrue(
+                    all(
+                        v.rule == "layout_primitive_ownership"
+                        for v in header_hits
+                    ),
+                    header_hits,
+                )
+                self.assertIn(
+                    "lp_view_coords_equal",
+                    {v.symbol for v in header_hits},
+                )
+        helper_decl = "int lp_view_build(const void *desc, void *view);\n"
+        self.assertEqual(
+            cl.scan_layout_primitive_ownership(
+                cl.PHASE3A_LAYOUT_HELPER_HEADER_REL, helper_decl
+            ),
+            [],
+        )
+        for wrong_decl_rel in (
+            cl.PHASE3A_LAYOUT_HEADER_REL,
+            "driver/common/duplicate_view_decl.c",
+        ):
+            with self.subTest(helper_decl=wrong_decl_rel):
+                decl_hits = cl.scan_layout_primitive_ownership(
+                    wrong_decl_rel, helper_decl
+                )
+                self.assertTrue(decl_hits)
+                self.assertIn("lp_view_build", {v.symbol for v in decl_hits})
+        helper_include_hits = cl.scan_layout_primitive_ownership(
+            cl.PHASE3A_LAYOUT_HELPER_C_REL, include_text
+        )
+        self.assertEqual(
+            {
+                v.symbol
+                for v in helper_include_hits
+                if v.rule == "layout_primitive_ownership"
+            },
+            {"dlfcn.h", "litenpu_backend.h"},
+        )
 
         comment_text = (
             "/* int lp_layout_fake(void) { return 0; }\n"

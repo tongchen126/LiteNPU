@@ -220,6 +220,92 @@ typedef enum {
     LITENPU_CTX_THREAD_IMMUTABLE         = 2  /* Read-only after creation; safe to share */
 } litenpu_context_thread_safety_t;
 
+/* Context Configuration (Phase 5 ABI-compatible mirror of public definition) -------------------- */
+
+#ifndef LITENPU_CONTEXT_DEFAULT_TIMEOUT_MS
+#define LITENPU_CONTEXT_DEFAULT_TIMEOUT_MS 5000u
+#endif
+#ifndef LITENPU_CONTEXT_CFG_RESERVED_PTRS
+#define LITENPU_CONTEXT_CFG_RESERVED_PTRS  4u
+#endif
+#ifndef LITENPU_CONTEXT_CFG_RESERVED_U64S
+#define LITENPU_CONTEXT_CFG_RESERVED_U64S  4u
+#endif
+
+/*
+ * Exact layout mirror of public `litenpu_context_cfg_t` (`driver/include/litenpu.h`).
+ * The fallback field is `int` internally to keep this internal contract header
+ * standalone; it has the same size/alignment as `litenpu_fallback_policy_t`.
+ */
+#ifndef LITENPU_CONTEXT_CFG_T_DEFINED
+#define LITENPU_CONTEXT_CFG_T_DEFINED
+typedef struct {
+    int      fallback_policy;
+    uint32_t preferred_core;
+    uint32_t timeout_ms;
+    bool     enable_hw_baking;
+    bool     enable_shape_cache;
+    void    *static_arena_buf;
+    size_t   static_arena_bytes;
+    void    *static_staging_buf;
+    size_t   static_staging_bytes;
+    void    *static_desc_buf;
+    uint32_t static_desc_cap;
+    uint32_t _reserved_u32;
+    void    *_reserved_ptrs[LITENPU_CONTEXT_CFG_RESERVED_PTRS];
+    uint64_t _reserved_u64s[LITENPU_CONTEXT_CFG_RESERVED_U64S];
+} litenpu_context_cfg_t;
+#endif
+
+/* Load/Admission Diagnostic (internal mirror of public `litenpu_load_diag_t`) ------------------- */
+
+#ifndef LITENPU_LOAD_DIAG_T_DEFINED
+#define LITENPU_LOAD_DIAG_T_DEFINED
+typedef enum {
+    LITENPU_LOAD_DIAG_CAUSE_NONE = 0,
+    LITENPU_LOAD_DIAG_CAUSE_INVALID_ARGUMENT = 1,
+    LITENPU_LOAD_DIAG_CAUSE_PACKAGE = 2,
+    LITENPU_LOAD_DIAG_CAUSE_HW_CAPS_MISMATCH = 3,
+    LITENPU_LOAD_DIAG_CAUSE_DEVICE_OOM = 4,
+    LITENPU_LOAD_DIAG_CAUSE_ONCHIP_OOM = 5,
+    LITENPU_LOAD_DIAG_CAUSE_POOL_EXHAUSTED = 6,
+    LITENPU_LOAD_DIAG_CAUSE_ARENA_TOO_SMALL = 7,
+    LITENPU_LOAD_DIAG_CAUSE_HOST_ALLOC = 8,
+    LITENPU_LOAD_DIAG_CAUSE_BACKEND = 9,
+    LITENPU_LOAD_DIAG_CAUSE_OTHER = 10
+} litenpu_load_diag_cause_t;
+
+typedef struct {
+    int32_t                   code;
+    litenpu_load_diag_cause_t cause;
+    uint16_t                  section_id;
+    uint16_t                  reserved0;
+    uint32_t                  step_index;
+    uint32_t                  tile_index;
+    uint32_t                  field_offset;
+    uint64_t                  expected;
+    uint64_t                  actual;
+    uint64_t                  required_bytes;
+    uint64_t                  available_bytes;
+    uint32_t                  required_onchip_bytes;
+    uint32_t                  available_onchip_bytes;
+} litenpu_load_diag_t;
+#endif
+
+/* Execution Context Lifecycle & Configuration (internal/public declaration) -------------------- */
+
+LITENPU_API void litenpu_context_cfg_init_default(litenpu_context_cfg_t *cfg);
+LITENPU_API int  litenpu_model_create_context(
+    const litenpu_model_t       *model,
+    const litenpu_context_cfg_t *cfg,
+    litenpu_context_t          **ctx_out);
+LITENPU_API int  litenpu_model_create_context_ex(
+    const litenpu_model_t       *model,
+    const litenpu_context_cfg_t *cfg,
+    litenpu_context_t          **ctx_out,
+    litenpu_load_diag_t         *diag_out);
+LITENPU_API void litenpu_context_destroy(litenpu_context_t *ctx);
+
 #ifdef __cplusplus
 }
 #endif

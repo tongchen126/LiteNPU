@@ -8,13 +8,17 @@
 
 Scope / parity contract
 -----------------------
-These tests compile ``driver/common/litenpu_layout.c`` into a small shared library under
+These tests compile ``driver/common/litenpu_layout.c`` together with its approved
+primitive helper module ``driver/common/litenpu_layout_f32.c`` and
+helper module ``driver/common/litenpu_layout_view.c`` into a small shared library under
 ``build/refactor/P3A/contract_tests_2`` and exercise every exported primitive through
 ``ctypes``.  Expected results are computed by an *independent* pure-Python reference in
 this test file (no compiler emulator/layout module reuse).
 
 Parity scope (matching the documented semantics in
-``driver/include/internal/litenpu_layout.h`` and ``driver/common/litenpu_layout.c``):
+``driver/include/internal/litenpu_layout.h``, declaration-only
+``driver/include/internal/litenpu_layout_view.h``, ``driver/common/litenpu_layout.c``,
+``driver/common/litenpu_layout_f32.c`` and ``driver/common/litenpu_layout_view.c``):
 
 * canonical ``lp_tensor_desc_t`` / ``lp_quant_desc_t`` wire layout (sizes/offsets checked
   against ``spec/plan_contract.json`` and the generated C contract header);
@@ -1066,9 +1070,12 @@ class _LayoutTestBase(unittest.TestCase):
             raise unittest.SkipTest("host C compiler unavailable")
         cls.cc = resolved
         src = _REPO_ROOT / "driver" / "common" / "litenpu_layout.c"
+        f32_src = _REPO_ROOT / "driver" / "common" / "litenpu_layout_f32.c"
+        helper_src = _REPO_ROOT / "driver" / "common" / "litenpu_layout_view.c"
         inc_public = _REPO_ROOT / "driver" / "include"
         inc_internal = inc_public / "internal"
-        for required in (src, inc_internal / "litenpu_layout.h", inc_internal / "litenpu_plan.h",
+        for required in (src, f32_src, helper_src, inc_internal / "litenpu_layout.h",
+                         inc_internal / "litenpu_layout_view.h", inc_internal / "litenpu_plan.h",
                          inc_internal / "litenpu_plan_contract_gen.h"):
             if not required.is_file():
                 raise AssertionError(f"required C layout source/header missing: {required.relative_to(_REPO_ROOT)}")
@@ -1077,7 +1084,7 @@ class _LayoutTestBase(unittest.TestCase):
             cls.cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic",
             "-fPIC", "-shared",
             f"-I{inc_public}", f"-I{inc_internal}",
-            str(src), "-o", str(lib_path),
+            str(src), str(f32_src), str(helper_src), "-o", str(lib_path),
         ]
         proc = subprocess.run(
             cmd,

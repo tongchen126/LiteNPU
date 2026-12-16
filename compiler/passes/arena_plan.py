@@ -936,10 +936,25 @@ def plan_static_arena(
     onchip_allocs: dict[str, ArenaAllocation] = {}
     onchip_bytes_used                 = 0
 
+    # All intermediate activations share buffer slot 4 (`BUFFER_SLOT_ARENA`), whose v6
+    # runtime mapping is one per-core ONCHIP BO (space 7) or a DDR arena BO -- never a
+    # mixture.  Determine the exact roots that layout_normalize will place in slot 4
+    # (layer inputs/outputs excluding graph IO bindings, resolved through flatten/slice
+    # aliases) so ONCHIP allocation is committed only when the whole slot is ONCHIP.
+    io_names = set(in_names) | set(out_names)
+    arena_slot4_roots: set[str] = set()
+    for ly in layers:
+        for nm in (*ly.inputs, ly.output):
+            if nm in io_names:
+                continue
+            arena_slot4_roots.add(resolve_alias_root(alias_parent, nm))
+
     if onchip_cap > 0:
+        # TILE_BLOCKED roots are emitted as RAW descriptors (v6 loader hardening rejects
+        # TILED_BLOCKED), so they can never carry ONCHIP layout in slot 4.
         eligible = [
             r for r in birth
-            if root_pure_hw.get(r, False) and root_size[r] <= onchip_cap
+            if root_pure_hw.get(r, False) and r not in tb_roots and root_size[r] <= onchip_cap
         ]
         # Keep in-place child paired with its parent only when both are pure-HW eligible.
         onchip_inplace = {
@@ -954,7 +969,7 @@ def plan_static_arena(
                 r,
             ),
         )
-        onchip_allocs, raw_onchip_end = pack_liveness_pool(
+        candidate_onchip_allocs, raw_onchip_end = pack_liveness_pool(
             eligible_sorted,
             birth          = birth,
             death          = death,
@@ -963,7 +978,11 @@ def plan_static_arena(
             onchip         = True,
             capacity_limit = onchip_cap,
         )
-        onchip_bytes_used = align_up(raw_onchip_end, LITENPU_ALIGN_BYTES)
+        # Fall back deterministically to all-DDR allocations if slot 4 would mix ONCHIP
+        # and non-ONCHIP roots (or if any candidate root is outside slot 4).
+        if candidate_onchip_allocs and set(candidate_onchip_allocs) == arena_slot4_roots:
+            onchip_allocs = candidate_onchip_allocs
+            onchip_bytes_used = align_up(raw_onchip_end, LITENPU_ALIGN_BYTES)
 
     ddr_roots = [r for r in birth if r not in onchip_allocs]
     ddr_inplace = {

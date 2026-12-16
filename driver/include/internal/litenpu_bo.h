@@ -16,6 +16,7 @@
 
 #include "litenpu_types.h"
 
+#include "litenpu_pool.h"
 #include "litenpu_backend.h"
 #include "litenpu_hw_regs.h"
 
@@ -76,7 +77,9 @@ struct litenpu_bo {
     void              *host_ptr;    /* CPU virtual pointer (shared DRAM or host staging buffer; NULL for remote ONCHIP) */
     struct litenpu_bo *parent;      /* Root BO pointer when `is_subview != 0`, else NULL */
     uint32_t           ref_count;   /* Active subview reference count on root BO (`1` when allocated) */
+    uint32_t           pin_count;   /* In-flight scheduler/context pin count (`0` when unpinned) */
     uint32_t           owner_core;  /* Target `core_id` for `LITENPU_BO_ONCHIP` (`0` for global DRAM/VRAM) */
+    uint32_t           generation;  /* Monotonic reuse incarnation per metadata slot (`0` = never allocated) */
     uint16_t           slot_index;  /* Index in device BO metadata pool */
     uint8_t            partition;   /* `litenpu_bo_partition_t` */
     uint8_t            space_id;    /* Hardware `litenpu_addr_space_id_t` (`0..7`) */
@@ -155,11 +158,25 @@ LITENPU_API int  litenpu_open_uri(
     const litenpu_device_cfg_t *cfg,
     litenpu_device_t          **dev_out);
 
+int  litenpu_open_uri_pool(
+    const char                 *uri,
+    const litenpu_device_cfg_t *cfg,
+    litenpu_pool_t             *pool,
+    litenpu_device_t          **dev_out);
+
 int  litenpu_open_with_backend(
     const litenpu_backend_ops_t *ops,
     void                        *bctx,
     bool                         take_ownership,
     const litenpu_device_cfg_t  *cfg,
+    litenpu_device_t           **dev_out);
+
+int  litenpu_open_with_backend_pool(
+    const litenpu_backend_ops_t *ops,
+    void                        *bctx,
+    bool                         take_ownership,
+    const litenpu_device_cfg_t  *cfg,
+    litenpu_pool_t             *pool,
     litenpu_device_t           **dev_out);
 
 LITENPU_API void litenpu_close(litenpu_device_t *dev);
@@ -215,7 +232,26 @@ int  litenpu_bo_import_external(
     uint64_t               size_bytes,
     litenpu_bo_t         **bo_out);
 
+/*
+ * `litenpu_bo_free()` fails with `LITENPU_ERR_BUSY` while the BO or its root is pinned
+ * (`pin_count > 0`) or while a root still has live subviews (`ref_count > 1`).
+ */
 LITENPU_API int  litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo);
+
+/*
+ * In-flight BO pin/unpin helpers (scheduler job pin sets). `*_locked` require the caller to
+ * hold the device lock. Pinning a subview pins both the subview and its root BO so the root
+ * cannot be freed while the subview is in flight; unpinning mirrors that exactly once.
+ */
+int  litenpu_bo_pin_locked(litenpu_bo_t *bo);
+void litenpu_bo_unpin_locked(litenpu_bo_t *bo);
+int  litenpu_bo_pin(litenpu_device_t *dev, litenpu_bo_t *bo);
+int  litenpu_bo_unpin(litenpu_device_t *dev, litenpu_bo_t *bo);
+
+static inline uint32_t litenpu_bo_pin_count(const litenpu_bo_t *bo)
+{
+    return (bo != NULL) ? bo->pin_count : 0u;
+}
 
 LITENPU_API int  litenpu_bo_sync(litenpu_device_t *dev, litenpu_bo_t *bo, uint32_t dir);
 
