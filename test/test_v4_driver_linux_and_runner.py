@@ -3532,6 +3532,62 @@ done:
         self.assertIn("PASS PUBLIC_C11_ABI batch=4", pub_run.stdout)
         self.assertIn("0-ULP", pub_run.stdout)
 
+        # 2b. Public-header-only static link against `liblitenpu.a` auto-registers backends
+        # without any internal header or explicit platform init call.
+        static_work = work / "pub_static"
+        static_work.mkdir(parents=True, exist_ok=True)
+        static_c = static_work / "public_static_probe.c"
+        static_bin = static_work / "public_static_probe"
+        static_c.write_text(
+            r"""
+#include <stdint.h>
+#include <stdio.h>
+#include "litenpu.h"
+
+int main(void)
+{
+    litenpu_device_t *dev = NULL;
+    if (litenpu_open_uri("npu://99", NULL, &dev) != LITENPU_ERR_INVALID_ARG || dev != NULL) {
+        fprintf(stderr, "FAIL static npu auto-register\n");
+        return 1;
+    }
+    if (litenpu_open("mock://", NULL, &dev) != LITENPU_OK || dev == NULL) {
+        fprintf(stderr, "FAIL static mock auto-register\n");
+        return 2;
+    }
+    if (litenpu_get_num_cores(dev) == 0u) {
+        litenpu_close(dev);
+        return 3;
+    }
+    litenpu_close(dev);
+    printf("PASS PUBLIC_STATIC_AUTO_REG\n");
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        static_compile = subprocess.run(
+            [
+                cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                f"-I{inc_dir}", str(static_c), str(so_out / "liblitenpu.a"),
+                "-pthread", "-lm", "-o", str(static_bin),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(
+            static_compile.returncode, 0,
+            f"Public C11 static-link compile failed:\n{static_compile.stderr}",
+        )
+        static_run = subprocess.run(
+            [str(static_bin)], env=_tool_env(), capture_output=True, text=True,
+            timeout=30, check=False,
+        )
+        self.assertEqual(
+            static_run.returncode, 0,
+            f"Public C11 static-link run failed:\n{static_run.stdout}\n{static_run.stderr}",
+        )
+        self.assertIn("PASS PUBLIC_STATIC_AUTO_REG", static_run.stdout)
+
         # 3. Verify 1:1 `sizeof` and key field `offsetof` parity between `litenpu.h` and `internal/*.h`.
         abi_hdr = work / "abi_layout_check.h"
         abi_pub_c = work / "abi_pub.c"
@@ -5378,11 +5434,11 @@ int main(int argc, char **argv)
     if (argc != 6) {
         return 2;
     }
-    assert(litenpu_linux_init() == LITENPU_OK);
 
-    /* Strict non-fallback via public litenpu_open_uri */
+    /* Strict non-fallback via public litenpu_open_uri; Linux backends auto-register on open. */
     assert(litenpu_open_uri("npu://15", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
     assert(litenpu_open_uri("npu://99", NULL, &dev) == LITENPU_ERR_INVALID_ARG && dev == NULL);
+    assert(litenpu_open("npu://99", NULL, &dev) == LITENPU_ERR_INVALID_ARG && dev == NULL);
     assert(litenpu_open_uri("npu://not-a-bdf", NULL, &dev) == LITENPU_ERR_INVALID_ARG && dev == NULL);
     assert(litenpu_open_uri("npu://0000:ff:1f.7", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
     /* Removed legacy Linux bring-up schemes resolve cleanly to NOT_FOUND. */

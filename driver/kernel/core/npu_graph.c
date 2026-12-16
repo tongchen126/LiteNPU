@@ -97,10 +97,10 @@ static int npu_validate_and_account_desc(struct npu_dev *nd, struct npu_graph *g
 					 const litenpu_hw_tile_desc_t *d,
 					 u32 *feats_out)
 {
-	u32 tm = nd->tile_m ? nd->tile_m : 16u;
-	u32 tn = nd->tile_n ? nd->tile_n : 16u;
-	u32 tk = nd->tile_k ? nd->tile_k : 16u;
-	u32 dma_b = nd->dma_bytes ? nd->dma_bytes : 16u;
+	u32 tm = nd->tile_m ? nd->tile_m : LITENPU_DEFAULT_TILE_M;
+	u32 tn = nd->tile_n ? nd->tile_n : LITENPU_DEFAULT_TILE_N;
+	u32 tk = nd->tile_k ? nd->tile_k : LITENPU_DEFAULT_TILE_K;
+	u32 dma_b = nd->dma_bytes ? nd->dma_bytes : LITENPU_DEFAULT_DMA_BYTES;
 
 	u32 w15 = d->addr_space_cfg;
 	u32 opcode = (w15 >> LITENPU_W15_DESC_OPCODE_SHIFT) & LITENPU_W15_DESC_OPCODE_MASK;

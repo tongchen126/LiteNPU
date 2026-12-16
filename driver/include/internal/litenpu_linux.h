@@ -22,6 +22,10 @@ extern "C" {
 /*
  * Register Linux production backends (`npu`, `npu_dev`), plus `mock` when the
  * library is built with `-DLITENPU_ENABLE_MOCK_BACKEND=1`.
+ *
+ * Internal-only declaration: the exported symbol is retained in the ABI map for
+ * legacy compatibility, but public callers must rely on automatic registration
+ * inside `litenpu_open()` / `litenpu_open_uri()`.
  */
 LITENPU_API int litenpu_linux_init(void);
 

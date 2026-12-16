@@ -1,9 +1,9 @@
 # ADR-0004: Backend URI Policy and Build-Time Visibility
 
 - **Date**: 2026-12-16
-- **Status**: Accepted
-- **Deciders**: Phase 1 software refactor (IMP-ARCH, IMP-PLAT, IMP-BUILD, ORCH)
-- **Related**: `doc/ARCHITECTURE.md`, `doc/COMPATIBILITY.md`, `doc/adr/0002-runtime-build-profiles.md`, `doc/adr/0003-docs-and-legacy-tracking.md`, `doc/20261216_litenpu_software_refactor_execution_plan.md`
+- **Status**: Accepted; **revised by ADR-0012** (2026-12-16): legacy URI aliases `npu_dev://`, `soc://`, `litex://` are deleted in Phase 3B, leaving canonical `npu://` (index/BDF), `baremetal://`, and test-only opt-in `mock://` only.
+- **Deciders**: Phase 1 software refactor (IMP-ARCH, IMP-PLAT, IMP-BUILD, ORCH); alias revision by Phase 2/3 IMP-ARCH/ORCH
+- **Related**: `doc/ARCHITECTURE.md`, `doc/COMPATIBILITY.md`, `doc/adr/0002-runtime-build-profiles.md`, `doc/adr/0003-docs-and-legacy-tracking.md`, `doc/adr/0012-hard-legacy-removal-and-single-package-abi.md`, `doc/20261216_litenpu_software_refactor_execution_plan.md`
 
 ## Context
 
@@ -18,16 +18,16 @@ This leaves the default production library carrying bring-up/debug and host-emul
 - `driver/backends/backend_npu_dev.c` is the **only** Linux production backend. It communicates with the resident kernel driver (`driver/kernel`) through the versioned UAPI and owns BO mapping/sync, descriptor submission, and IRQ/fence waiting.
 - Supported production URIs (all handled by `backend_npu_dev.c`):
   - `npu://` — default device selection (kernel-created NPU device; default device node with existing first-available fallback).
-  - `npu_dev://` — alias for `npu://` with identical parsing and semantics.
   - `npu://<index>` — explicit device index (e.g. `npu://0`, `npu://1`); an explicitly named unavailable index returns `LITENPU_ERR_NOT_FOUND` and must not silently fall back to another device.
   - `npu://<BDF>` — PCI bus/device/function selector (e.g. `npu://0000:1f:00.0`), normalized by the existing BDF helper and resolved through the kernel NPU class/sysfs mapping.
-- Automatic probing in the runtime, adapters, demos, and `driver/tools/litenpu_diag.c` must prefer `npu://` (and the bare-metal backend on bare-metal builds) and must not probe removed schemes.
+  - ~~`npu_dev://` — alias for `npu://` with identical parsing and semantics.~~ **[SUPERSEDED by ADR-0012: accepted in current Phase 2 tree until Phase 3B, then deleted; canonical `npu://` only. No alias remains after Phase 3B.]**
+- Automatic probing in the runtime, adapters, demos, and `driver/tools/litenpu_diag.c` must prefer `npu://` (and the bare-metal backend on bare-metal builds) and must not probe removed schemes or legacy aliases.
 
 ### 2. Bare-metal backend
 
 - Retain `driver/backends/backend_baremetal.c` as the freestanding RV32 LiteX backend used by `demo/baremetal/main.c` and the bare-metal profile.
 - Canonical URI scheme: `baremetal://`.
-- Aliases: `soc://` and `litex://` are accepted and **converge on the same backend implementation** (same ops table, behavior, and error handling). Aliasing is handled at scheme registration/dispatch only; there must not be parallel bare-metal backend implementations or alias-specific behavior.
+- ~~Aliases: `soc://` and `litex://` are accepted and **converge on the same backend implementation** (same ops table, behavior, and error handling). Aliasing is handled at scheme registration/dispatch only; there must not be parallel bare-metal backend implementations or alias-specific behavior.~~ **[SUPERSEDED by ADR-0012: aliases accepted in current Phase 2 tree until Phase 3B, then deleted; canonical `baremetal://` only. There is never a parallel backend implementation.]**
 
 ### 3. Mock backend (test/host-only, opt-in at build time)
 
@@ -44,7 +44,7 @@ This leaves the default production library carrying bring-up/debug and host-emul
 ## Consequences
 
 - The default Linux production library contains one Linux backend (`backend_npu_dev.c`) plus Linux platform glue; source size and link surface shrink, and production builds cannot accidentally expose host emulation or debug MMIO paths.
-- URI semantics become unambiguous: Linux uses `npu://`/`npu_dev://` with index or BDF selection; bare-metal uses `baremetal://` with `soc://`/`litex://` aliases; `mock://` exists only in opt-in test/bench builds.
+- URI semantics become unambiguous: Linux uses canonical `npu://` with index or BDF selection (the `npu_dev://` alias is historical/current-tree only until Phase 3B per ADR-0012); bare-metal uses canonical `baremetal://` (`soc://`/`litex://` aliases are historical/current-tree only until Phase 3B per ADR-0012); `mock://` exists only in opt-in test/bench builds.
 - Documentation, demos, diagnostics, adapters, tests, and help text that referenced `uio://`, `devmem://`, or `pcie://` are updated in the same Phase 1 change set; `docs/api_software.md` and demo READMEs no longer advertise them as selectable backends, and the cleanup is complete.
 - Removing direct BAR/UIO access reduces the feature surface for RISC-V Linux bring-up without `litenpu_npu.ko`; such platforms must use the kernel driver and device-tree/PCI bus binding.
 - Mock-dependent tests and profiling probes must explicitly opt in at build time; a default production build cannot execute `mock://` tests.
@@ -54,11 +54,11 @@ This leaves the default production library carrying bring-up/debug and host-emul
 
 ### Migration
 
-1. Centralize backend registration (behavior-preserving registry update) to register only `npu`/`npu_dev` for Linux production builds, plus `baremetal`/`soc`/`litex` for bare-metal builds, and `mock` only when `LITENPU_ENABLE_MOCK_BACKEND=1` is enabled.
-2. Update auto-probe lists and help text (`driver/common/litenpu_session.c`, `driver/tools/litenpu_diag.c`, `demo/riscv_linux/`, `demo/pcie_linux/`, `adapters/` docs) to drop `uio://`/`pcie://` and `mock://` from production defaults.
+1. Centralize backend registration (behavior-preserving registry update) to register only `npu` (plus the `npu_dev` alias until Phase 3B deletes it per ADR-0012) for Linux production builds, `baremetal` (plus `soc`/`litex` aliases until Phase 3B) for bare-metal builds, and `mock` only when `LITENPU_ENABLE_MOCK_BACKEND=1` is enabled. Phase 3B's target matrix is canonical `npu`/`baremetal`/opt-in `mock` only.
+2. Update auto-probe lists and help text (`driver/common/litenpu_session.c`, `driver/tools/litenpu_diag.c`, `demo/riscv_linux/`, `demo/pcie_linux/`, `adapters/` docs) to drop `uio://`/`pcie://`, legacy aliases after Phase 3B, and `mock://` from production defaults.
 3. Remove `backend_linux_uio.c` and `backend_pcie.c` from the source manifest/Makefiles/headers and delete the files and their tests/docs references.
-4. Update tests so default Linux builds assert removed schemes fail with unsupported/invalid URI errors, while an explicit mock-enabled test build exercises `mock://` and bare-metal builds exercise `baremetal://`/`soc://`/`litex://`.
-5. Keep `deploy/`, `bench/`, and harness hardware paths on the kernel-driver hardware flow; no LXSL coupling is added by this decision.
+4. Update tests so default Linux builds assert removed schemes/aliases fail with unsupported/invalid URI errors after Phase 3B, while an explicit mock-enabled test build exercises `mock://` and bare-metal builds exercise canonical `baremetal://` (aliases exercised only while current tree still accepts them before Phase 3B).
+5. Keep `deploy/`, `bench/`, and harness hardware paths on the kernel-driver hardware flow; no LXSL coupling is added by this decision (LXSL paths are hard-deleted in Phase 3B per ADR-0012; no board tests before Phase 8 per E-01).
 
 ### Rollback
 
@@ -69,8 +69,8 @@ This leaves the default production library carrying bring-up/debug and host-emul
 
 - **Keep `uio://`/`pcie://` as optional compile-time legacy backends (`LITENPU_ENABLE_LEGACY_BACKENDS`)**: rejected for this refactor because it preserves multiple Linux runtime implementations and test/documentation surface without a production consumer; removal is reversible via Git if bring-up needs resurface.
 - **Keep `mock://` in the default library behind an environment variable only**: rejected; environment-gated host emulation still ships code and registration in production artifacts and blurs the test/production boundary.
-- **Give bare-metal separate `soc://`/`litex://` implementations**: rejected; duplicate implementations drift. One backend with canonical `baremetal://` and registration aliases is sufficient.
-- **Replace `npu://` with a new `npu_dev://`-only scheme**: rejected; `npu://` is the deployed production URI and already used by demos, adapters, and scripts; keep both as aliases.
+- **Give bare-metal separate `soc://`/`litex://` implementations**: rejected; duplicate implementations drift. One backend with canonical `baremetal://` is sufficient; ADR-0012 deletes the aliases in Phase 3B.
+- **Replace `npu://` with a new `npu_dev://`-only scheme**: rejected; `npu://` is the deployed production URI and already used by demos, adapters, and scripts; `npu_dev://` was only a temporary alias and is deleted in Phase 3B per ADR-0012.
 
 ## Verification
 
@@ -79,12 +79,12 @@ This leaves the default production library carrying bring-up/debug and host-emul
   - explicit opt-in mock test build compiles `backend_mock.c` + `mock_tile_exec.c` and passes mock-backed tests/probes;
   - bare-metal RV32 build links `backend_baremetal.c` and accepts `baremetal://`, `soc://`, `litex://` through the same ops table;
   - kernel module build remains unchanged and builds only its minimal shared common subset.
-- URI behavior tests: `npu://`, `npu_dev://`, `npu://<index>`, `npu://<BDF>` parse/resolve through `backend_npu_dev.c` (including explicit missing-index not-found); removed schemes are unregistered and rejected; bare-metal aliases behave identically.
+- URI behavior tests: `npu://`, `npu://<index>`, `npu://<BDF>` parse/resolve through `backend_npu_dev.c` (including explicit missing-index not-found); removed schemes are unregistered and rejected; `npu_dev://`/`soc://`/`litex://` are accepted in the current Phase 2 tree only until Phase 3B deletes them (then assert they are rejected cleanly).
 - Static checks:
   - `grep`/architecture lint confirms `driver/backends/backend_linux_uio.c` and `driver/backends/backend_pcie.c` are gone and no production source/build file references `uio://`, `linux_uio://`, `devmem://`, `pcie://`, `pcie_linux://`, `backend_linux_uio`, or `backend_pcie` (historical changelog/docs exceptions, if any, must not present them as supported);
   - no RTL/CSR/descriptor changes;
   - no absolute filesystem paths introduced.
-- Existing compiler/emulator/c_sw 0-ULP regressions and deploy/bundle tests remain green; board-level PCIe/RISC-V checks use `npu://` with the kernel driver.
+- Existing compiler/emulator/c_sw 0-ULP regressions and deploy/bundle tests remain green; board-level PCIe/RISC-V checks use `npu://` with the kernel driver and are performed only in Phase 8 `V-HW-FINAL` per E-01.
 
 ## References
 

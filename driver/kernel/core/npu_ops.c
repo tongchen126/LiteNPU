@@ -31,7 +31,7 @@ static void *npu_hook_alloc(void *user_ctx, size_t size, size_t align)
 	if (size == 0)
 		size = 1;
 	if ((eff_align & (eff_align - 1u)) != 0u)
-		eff_align = 64u;
+		eff_align = LITENPU_ALIGN_BYTES;
 
 	/* `size`/`align` come from firmware-style callers; never let the sum wrap. */
 	if (check_add_overflow(size, eff_align, &total) ||

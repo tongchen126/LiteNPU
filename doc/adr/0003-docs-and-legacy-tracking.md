@@ -1,9 +1,9 @@
 # ADR-0003: Authoritative Documentation Tracking and Legacy LXSL Isolation
 
 - **Date**: 2026-12-16
-- **Status**: Accepted
-- **Deciders**: Phase 0 software refactor (IMP-ARCH, IMP-BUILD, ORCH)
-- **Related**: `doc/ARCHITECTURE.md`, `doc/20261216_litenpu_software_refactor_execution_plan.md`
+- **Status**: Accepted; **revised by ADR-0012** (2026-12-16) for legacy policy (hard deletion replaces frozen/isolated transition) and **revised by ADR-0004** (Phase 1) for removed Linux bring-up backends.
+- **Deciders**: Phase 0 software refactor (IMP-ARCH, IMP-BUILD, ORCH); revised by Phase 2/3 IMP-ARCH/ORCH
+- **Related**: `doc/ARCHITECTURE.md`, `doc/adr/0004-backend-uri-policy.md`, `doc/adr/0012-hard-legacy-removal-and-single-package-abi.md`, `doc/20261216_litenpu_software_refactor_execution_plan.md`
 
 ## Context
 
@@ -13,38 +13,41 @@
 
 ### 1. Docs tracking
 
-- Authoritative documentation lives under `doc/` and is tracked in Git: `doc/ARCHITECTURE.md`, `doc/adr/0000-template.md` and accepted ADRs (`doc/adr/0001-*.md` onwards), and future `doc/COMPATIBILITY.md`.
-- `.gitignore` now scopes `doc/*` with explicit negations for the authoritative paths above so local scratch or unreviewed dated drafts stay ignored while `doc/ARCHITECTURE.md`, `doc/adr/`, `doc/PRODUCTION_INVENTORY.md`, and `doc/COMPATIBILITY.md` are reachable [current]. These docs are unignored and ready for the Phase 0 commit (not yet Git-tracked until that commit lands); no absolute paths in `.gitignore` or docs.
-- Date-stamped reports (`doc/2026*_*.md`) are historical reference/archive material, not normative. New durable decisions (ABI/package, backend registry, ownership, directory moves) require a short ADR under `doc/adr/`. Old reports are archived/indexed under `doc/` [planned: Phase 7].
+- Authoritative documentation lives under `doc/` and is tracked in Git: `doc/ARCHITECTURE.md`, `doc/COMPATIBILITY.md`, `doc/PRODUCTION_INVENTORY.md`, `doc/adr/0000-template.md` and accepted ADRs (`doc/adr/0001-*.md` through `0012-*.md`), and `doc/20261216_litenpu_software_refactor_execution_plan.md`.
+- `.gitignore` scopes `doc/*` with explicit negations for the authoritative paths above so local scratch or unreviewed dated drafts stay ignored while tracked docs remain reachable [current]. Phase 2 has restored the tracked docs and landed ADR 0005–0012; the authoritative docs are Git-tracked and the local harness config `opencode.json` is additionally ignored. No absolute paths in docs or referenced repository paths.
+- Date-stamped reports (`doc/2026*_*.md`) are historical reference/archive material, not normative. New durable decisions (ABI/package, backend registry, ownership, directory moves) require a short ADR under `doc/adr/`. Old reports are archived/indexed under `doc/` [planned: Phase 8].
 - All docs, commands, and scripts use repository-relative paths and environment variables only; no absolute filesystem paths.
 
-### 2. Legacy LXSL isolation (frozen, not deleted until replacement parity)
+### 2. Legacy LXSL policy — **[SUPERSEDED by ADR-0012]**
 
-- LXSL legacy components are frozen and isolated from the production build/default documentation before being removed; they are **not deleted** until replacement parity is implemented and verified:
-  - `test/baremetal_lxsl/` (including its firmware) moves to `test/legacy_lxsl/` or remains selectable only via an explicit `--legacy-lxsl` switch; production packaging (`software/__init__.py`, `setup.py`) must stop exporting/packaging it [Phase 1].
-  - `software/src/` (old scheduler/dispatch/CPU ops/runtime/loader/SW+HW HAL) is marked deprecated [Phase 1], remains available for `c_sw`/`migen_sim`/`xsim`/`bench/runners` until migrated to mock/driver-common or a minimal `test/reference_runtime/` with parity verified, then removed [Phase 4/7].
-  - `software/include/`, particularly `litenpu_abi.h` and `litenpu_hal.h`, must not be deleted with legacy cleanup because `software/pcie_boot_rom/` depends on them; header duplication/consolidation with driver/UAPI contracts is handled separately [Phase 2/6].
-- **Keep `software/pcie_boot_rom/`**: it is the production PCIe boot path, not legacy. Any future relocation to `firmware/pcie_boot_rom/` requires a separate ADR and reference updates.
-- Legacy bring-up backends `driver/backends/backend_linux_uio.c` (`uio://`) and `driver/backends/backend_pcie.c` (`pcie://`) become optional/debug, default off (`LITENPU_ENABLE_LEGACY_BACKENDS` or legacy subdirectory) [Phase 1].
-- `deploy/`, `bench/`, and harness references to LXSL scheduler firmware are decoupled with an explicit transitional path; hardware verification must remain usable during cleanup and final hardware acceptance must exercise the refactored production path [Phase 1/6/7].
-- Legacy code must not flow back into production builds/sources; `tools/check_layers.py` enforces `production_legacy_lxsl_reference` checks across production source/build files (with narrow Phase 0 baseline exceptions in `tools/architecture_baseline.json` for existing surfaces to be removed/isolated in Phase 1) [current].
+> **Revision note (ADR-0012, 2026-12-16C/E-01/E-02)**: The "frozen/isolated, not deleted until parity verified" transition below is historical Phase 0/1 policy and is **superseded**. Phase 3B hard-deletes all legacy LXSL scheduler/firmware/helpers/`software/src`/old runtime+scheduler headers/URI aliases and migrates or removes legacy harness paths, with **no `--legacy-lxsl`**, no transitional shim, and no backward-compatibility obligation. The deletion is gated by R1 + simulation-based production-path smoke (R2-SIM, no board dependency); board-level testing occurs only in Phase 8 `V-HW-FINAL` per accepted decision E-01. `software/pcie_boot_rom/` and the required `software/include/litenpu_abi.h`/`litenpu_hal.h` remain non-legacy production assets. The Phase 1 legacy backends clause below is superseded by ADR-0004 (they were deleted, not made optional). The remaining text is kept for historical context:
+
+- Historical Phase 0/1 isolation intent: LXSL legacy components are frozen and isolated from the production build/default documentation before being removed:
+  - `test/baremetal_lxsl/` firmware moved to `firmware/legacy_lxsl/firmware/` (Phase 1); production packaging (`software/__init__.py`, `setup.py`) stopped exporting/packaging it. **[Superseded: Phase 3B deletes `firmware/legacy_lxsl/` entirely; no `--legacy-lxsl` switch is retained.]**
+  - `software/src/` was marked deprecated [Phase 1] and retained transitionally for `c_sw`/`migen_sim`/`xsim`/`bench/runners`. **[Superseded: Phase 3B deletes `software/src/`, deprecated `software/__init__.py` helpers, `software/include/litenpu_runtime.h`, `software/include/litenpu_scheduler.h`; harness paths migrate to new plan/runtime/mock/emulator or are removed.]**
+  - `software/include/litenpu_abi.h` and `litenpu_hal.h` must not be deleted with legacy cleanup because `software/pcie_boot_rom/` depends on them; header duplication/consolidation with driver/UAPI contracts is handled separately. **[Still current: boot ROM + these two headers are preserved; ABI/CSR alignment is handled in Phase 4/7/8.]**
+- **Keep `software/pcie_boot_rom/`**: it is the production PCIe boot path, not legacy. Any future relocation to `firmware/pcie_boot_rom/` requires a separate ADR and reference updates. **[Still current.]**
+- Legacy bring-up backends `driver/backends/backend_linux_uio.c` (`uio://`) and `driver/backends/backend_pcie.c` (`pcie://`) become optional/debug, default off (`LITENPU_ENABLE_LEGACY_BACKENDS` or legacy subdirectory) [Phase 1]. **[Superseded by ADR-0004: these source files, registrations, and URIs were deleted outright in Phase 1; no optional legacy backend switch exists.]**
+- `deploy/`, `bench/`, and harness references to LXSL scheduler firmware are decoupled with an explicit transitional path; hardware verification must remain usable during cleanup and final hardware acceptance must exercise the refactored production path. **[Superseded by ADR-0012/E-01: transitional LXSL paths are deleted in Phase 3B; no board-level verification is required or permitted before Phase 8 `V-HW-FINAL`; pre-final verification uses simulation/host tests (R1/R2-SIM).]**
+- Legacy code must not flow back into production builds/sources; `tools/check_layers.py` enforces `production_legacy_lxsl_reference` checks across production source/build files (with narrow baseline exceptions in `tools/architecture_baseline.json` for existing surfaces to be removed in Phase 3B) [current]. **[Still current: baseline exceptions are deleted with the legacy surfaces in Phase 3B; zero new legacy references permitted.]**
 
 ## Consequences
 
-- Once the Phase 0 commit lands, contributors see the architecture, ADRs, and compatibility rules in Git instead of untracked local docs (the paths are unignored and ready to add now).
-- Production build surface shrinks in Phase 1 while existing test/hardware workflows keep working through an explicit legacy path.
+- Contributors see the architecture, ADRs (0000–0012), and compatibility rules in Git instead of untracked local docs; the docs gate (ADR 0005–0012 present, tracked docs clean) is part of Phase 2 exit.
+- Legacy policy revised by ADR-0012: single-stack hard cutover in Phase 3B (legacy LXSL/`software/src`/old headers/URI aliases/legacy harness paths deleted) without backward-compat shims; no pre-final board test dependency.
 - `software/pcie_boot_rom/` remains intact; no accidental breakage of PCIe boot from legacy cleanup.
-- Cleanup is staged and reversible with parity evidence before deletion.
+- Cleanup staged with simulation-based replacement evidence (R1 + R2-SIM) before deletion; Phase 3B rollback requires revert + rerun of R1/R2-SIM.
 
 ## Alternatives Considered
 
 - **Continue ignoring `doc/` or rely on manual force-add**: rejected; authoritative architecture docs would remain untracked/fragile for contributors and CI.
-- **Delete LXSL stack immediately in Phase 1**: rejected; breaks `c_sw`/harness/bench and transitional hardware verification before replacement parity exists.
-- **Move/delete `software/pcie_boot_rom/` together with legacy cleanup**: rejected; it is a production boot path with direct header dependencies.
+- **Delete LXSL stack immediately in Phase 1**: rejected at Phase 1 time; superseded by ADR-0012 Phase 3B hard deletion after Phase 3A contract + R1/R2-SIM.
+- **Keep legacy frozen/isolated indefinitely with `--legacy-lxsl`**: rejected by ADR-0012; user approved dropping legacy before end; transitional shims removed in Phase 3B.
+- **Move/delete `software/pcie_boot_rom/` together with legacy cleanup**: rejected; it is a production boot path with direct header dependencies (separate ADR required for relocation).
 
 ## Verification
 
-- Git check after the Phase 0 commit shows `doc/ARCHITECTURE.md`, `doc/PRODUCTION_INVENTORY.md`, `doc/adr/*.md`, and the execution plan tracked; before that commit they are unignored and ready to stage. `.gitignore` has scoped ignore rules and no absolute paths.
-- Phase 0 boundary/legacy lint (`python3 tools/check_layers.py`) passes with narrow baseline exceptions; Phase 1 removal gate requires production code/build references to no LXSL scheduler/`software/src`, and `setup.py`/`software/__init__.py` no longer packaging `test/baremetal_lxsl`.
-- Offline install/import check passes without local machine path dependencies.
-- `software/pcie_boot_rom/` still builds with its required headers; migrated `c_sw`/harness/bench parity and production hardware verification are recorded before `software/src` removal.
+- Git check shows `doc/ARCHITECTURE.md`, `doc/COMPATIBILITY.md`, `doc/PRODUCTION_INVENTORY.md`, `doc/adr/0000`–`0012`, and the execution plan tracked; `.gitignore` has scoped ignore rules and no absolute paths.
+- Phase 2 docs gate: `doc/adr/0005-*.md` … `0012-*.md` exist and tracked docs have no unintended deletions; Phase 0 boundary/legacy lint (`python3 tools/check_layers.py`) passes with narrow baseline exceptions; Phase 3B removal gate requires production code/build/tests/docs to have no legacy LXSL/`software/src`/old-alias references and `setup.py`/`software/__init__.py` no packaging of legacy.
+- Offline install/import check passes without local machine path dependencies (Phase 8).
+- `software/pcie_boot_rom/` still builds with its required headers; migrated harness/production-path simulation (R1/R2-SIM) evidence is recorded before `software/src` removal, and final board verification occurs only in Phase 8 `V-HW-FINAL`.

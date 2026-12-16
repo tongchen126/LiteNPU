@@ -184,7 +184,10 @@ typedef struct {
     uint32_t gops_x100;
 } litenpu_run_stats_t;
 
+#ifndef LITENPU_RUNNER_T_DEFINED
+#define LITENPU_RUNNER_T_DEFINED
 typedef struct litenpu_runner litenpu_runner_t;
+#endif
 
 typedef litenpu_op_t litenpu_op_type_t;
 

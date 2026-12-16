@@ -28,9 +28,7 @@ typedef uint64_t litenpu_dev_addr_t;
 
 /* Multi-Core Cluster Limits & Memory Coherency Direction Flags --------------------------------- */
 
-#ifndef LITENPU_MAX_CORES
-#define LITENPU_MAX_CORES 8u
-#endif
+/* `LITENPU_MAX_CORES` is generated in `litenpu_capability_gen.h` (included via `litenpu_hw_regs.h`). */
 
 #define LITENPU_SYNC_TO_DEV   (1u << 0) /* H2C DMA (discrete VRAM) or CPU D-Cache/L2 clean (shared DRAM) */
 #define LITENPU_SYNC_FROM_DEV (1u << 1) /* C2H DMA (discrete VRAM) or CPU L2/D-Cache invalidate (shared DRAM) */
@@ -158,6 +156,23 @@ typedef struct {
 
 /* Thin Multi-Core Backend Virtual Function Table (`litenpu_backend_ops_t`) --------------------- */
 
+/*
+ * Backend ops vtable ABI contract (`LITENPU_BACKEND_OPS_ABI_VERSION == 1`):
+ *   - `name`, `open`, `close`, `get_num_cores`, `get_core_topology`, `mem_alloc64`,
+ *     `mem_free64`, `mem_sync64`, and `now_us` are always required.
+ *   - `reg_read32`/`reg_write32`/`wait_irq` are required for direct CSRs/IRQs but
+ *     may be NULL for kernel-managed backends whose matching kernel ops table
+ *     supplies graph submission/wait (see `litenpu_get_kernel_backend_ops()`).
+ *   - The struct must remain a fixed-size table of `LITENPU_BACKEND_OPS_PTR_FIELDS`
+ *     pointer slots for this ABI version. Adding/reordering fields or changing
+ *     field semantics requires incrementing `LITENPU_BACKEND_OPS_ABI_VERSION` and
+ *     updating all backend initializers (positional initializers must stay in sync).
+ */
+#ifndef LITENPU_BACKEND_OPS_ABI_VERSION
+#define LITENPU_BACKEND_OPS_ABI_VERSION 1u
+#endif
+#define LITENPU_BACKEND_OPS_PTR_FIELDS  12u
+
 typedef struct litenpu_backend_ops {
     const char *name;
 
@@ -213,6 +228,11 @@ typedef struct litenpu_backend_ops {
     /* Monotonic microsecond clock used for timeouts, polling backoff, and telemetry. */
     uint64_t (*now_us)(void *bctx);
 } litenpu_backend_ops_t;
+
+#define LITENPU_BACKEND_OPS_STRUCT_SIZE ((uint32_t)sizeof(litenpu_backend_ops_t))
+LITENPU_STATIC_ASSERT(sizeof(litenpu_backend_ops_t) ==
+                      (LITENPU_BACKEND_OPS_PTR_FIELDS * sizeof(void *)),
+                      backend_ops_abi_v1_layout);
 
 /* Optional Kernel-Managed Delegation Table (`backend_npu_dev.c`) ------------------------------- */
 

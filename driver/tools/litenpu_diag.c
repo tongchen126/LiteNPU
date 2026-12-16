@@ -993,13 +993,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    rc = litenpu_linux_init();
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "[DIAG] FAIL: litenpu_linux_init() rc=%d (%s)\n",
-                rc, litenpu_strerror(rc));
-        return 1;
-    }
-
     if (list_only) {
         return diag_list_cards(enable_irqs);
     }

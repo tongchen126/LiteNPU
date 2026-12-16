@@ -40,6 +40,7 @@ doc/*
 # Local scratchpad, helper scripts & untracked generated reports
 Prompt.txt
 /opencode1.json
+/opencode.json
 /build.sh
 test/stage/
 test/profiling/reports/

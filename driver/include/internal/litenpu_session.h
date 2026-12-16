@@ -29,7 +29,10 @@ extern "C" {
 
 /* Immutable Model Handle (`litenpu_model_t`) & Configuration ----------------------------------- */
 
+#ifndef LITENPU_MODEL_T_DEFINED
+#define LITENPU_MODEL_T_DEFINED
 typedef struct litenpu_model litenpu_model_t;
+#endif
 
 typedef struct {
     litenpu_fallback_policy_t fallback_policy;
@@ -90,7 +93,10 @@ int  litenpu_model_get_header(
 
 /* Per-Thread Execution Session (`litenpu_session_t`) & Configuration ----------------------------- */
 
+#ifndef LITENPU_SESSION_T_DEFINED
+#define LITENPU_SESSION_T_DEFINED
 typedef struct litenpu_session litenpu_session_t;
+#endif
 
 typedef struct {
     bool                      override_runner_cfg;

@@ -7,6 +7,7 @@
 """Shared data types, binary ABI descriptors, and fixed-point quantization helpers for LiteNPU."""
 
 import csv
+import importlib.util
 import json
 import math
 import os
@@ -20,6 +21,22 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
+
+
+# Generated Contract Constants Loader --------------------------------------------------------------
+
+def _load_contract_gen():
+    """Load generated contract constants directly by path (avoids compiler package import cycle)."""
+    gen_path = Path(__file__).resolve().parent / "compiler" / "_contract_gen.py"
+    spec = importlib.util.spec_from_file_location("_litenpu_contract_gen", gen_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load generated contract module {gen_path.name}.")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_CONTRACT_GEN = _load_contract_gen()
 
 # Environment & Path Helpers -----------------------------------------------------------------------
 
@@ -215,24 +232,24 @@ def resolve_jtag_cable(cable: str | None, hw_dir: Path | str | None = None) -> s
 
 # ABI Constants ------------------------------------------------------------------------------------
 
-LITENPU_PKG_MAGIC       = 0x4E4E584C  # Little-endian ASCII "LXNN".
+LITENPU_PKG_MAGIC       = _CONTRACT_GEN.PKG_MAGIC  # Little-endian ASCII "LXNN".
 # Two independent ABI versions (never conflate them):
 #   HW ABI  (`CAPS0[31:24]`, fixed by RTL)  : tile engine / CSR / HWTileDesc layout.
 #   PKG ABI (`PackageHeader.abi_version`)   : binary model package layout (v4: `reserved_u8` = num_io_bindings,
 #                                             `flags[15:8]` = simd_k, unified trailer rule; v5: adds
 #                                             input-prepack fields in `PackageIOBinding.reserved[1..3]`).
-LITENPU_HW_ABI_VERSION  = 3           # HW ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
+LITENPU_HW_ABI_VERSION  = _CONTRACT_GEN.HW_ABI_VERSION  # HW ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
 LITENPU_ABI_VERSION     = LITENPU_HW_ABI_VERSION  # Legacy alias: CSR / hw-caps checks ONLY (== HW ABI).
-LITENPU_PKG_ABI_VERSION = 5           # Model package ABI (`PackageHeader.abi_version`).
-LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED = 4  # New runtime/tools still accept v4 packages (CPU PAD fallback).
-LITENPU_ALIGN_BYTES     = 64          # Tensor / weight / table byte alignment for cache & burst DMA.
-PHYS_ADDR_BITS          = 48          # Default physical DMA byte address width (`256 TiB`).
+LITENPU_PKG_ABI_VERSION = _CONTRACT_GEN.PKG_ABI_VERSION  # Model package ABI (`PackageHeader.abi_version`).
+LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED = _CONTRACT_GEN.PKG_ABI_VERSION_MIN  # New runtime/tools still accept v4 packages (CPU PAD fallback).
+LITENPU_ALIGN_BYTES     = _CONTRACT_GEN.GEOMETRY_DEFAULT_ALIGN_BYTES  # Tensor / weight / table byte alignment for cache & burst DMA.
+PHYS_ADDR_BITS          = _CONTRACT_GEN.GEOMETRY_DEFAULT_PHYS_ADDR_BITS  # Default physical DMA byte address width (`256 TiB`).
 LITENPU_PHYS_ADDR_BITS  = PHYS_ADDR_BITS
-LITENPU_DMA_TIMEOUT_DEFAULT = 0x0010_0000  # Default DMA stall watchdog threshold in cycles (`0` = disabled).
+LITENPU_DMA_TIMEOUT_DEFAULT = _CONTRACT_GEN.GEOMETRY_DEFAULT_DMA_TIMEOUT  # Default DMA stall watchdog threshold in cycles (`0` = disabled).
 
-LITENPU_PAD64_MIN_STRIDE   = 1024        # Minimum row stride in bytes triggering $2^k$ DDR bank-conflict check.
-LITENPU_PAD64_CONFLICT_MOD = 512         # Same-bank page-conflict row-stride modulus (`512B`, `1024B`, `1536B`, `2048B`...).
-LITENPU_PAD64_EXTRA_BYTES  = 64          # Anti-conflict `+64B` row padding (`align_up(row_bytes, 64) + 64`).
+LITENPU_PAD64_MIN_STRIDE   = _CONTRACT_GEN.GEOMETRY_DEFAULT_PAD64_MIN_STRIDE  # Minimum row stride in bytes triggering $2^k$ DDR bank-conflict check.
+LITENPU_PAD64_CONFLICT_MOD = _CONTRACT_GEN.GEOMETRY_DEFAULT_PAD64_CONFLICT_MOD  # Same-bank page-conflict row-stride modulus (`512B`, `1024B`, `1536B`, `2048B`...).
+LITENPU_PAD64_EXTRA_BYTES  = _CONTRACT_GEN.GEOMETRY_DEFAULT_PAD64_EXTRA_BYTES  # Anti-conflict `+64B` row padding (`align_up(row_bytes, 64) + 64`).
 
 LITENPU_JOB_MAGIC       = 0x424A584C  # Little-endian ASCII "LXJB".
 LITENPU_JOB_ABI_VERSION = 2           # v2 job scheduler ABI.
@@ -412,9 +429,9 @@ class DescOpcode(IntEnum):
 
 
 # `CommandRing v2` ring sizing, `W1C` IRQ & `HW_TOPOLOGY` self-describing CSR bitfields:
-CMDQ_MIN_RING_ORDER     = 5   # Minimum external circular ring order (`2^5  = 32` descriptors = `2 KiB`).
-CMDQ_MAX_RING_ORDER     = 16  # Maximum external circular ring order (`2^16 = 65536` descriptors = `4 MiB`).
-CMDQ_DEFAULT_RING_ORDER = 10  # Default reset circular ring order (`2^10 = 1024` descriptors = `64 KiB`).
+CMDQ_MIN_RING_ORDER     = _CONTRACT_GEN.GEOMETRY_DEFAULT_CMDQ_MIN_RING_ORDER  # Minimum external circular ring order (`2^5  = 32` descriptors = `2 KiB`).
+CMDQ_MAX_RING_ORDER     = _CONTRACT_GEN.GEOMETRY_DEFAULT_CMDQ_MAX_RING_ORDER  # Maximum external circular ring order (`2^16 = 65536` descriptors = `4 MiB`).
+CMDQ_DEFAULT_RING_ORDER = _CONTRACT_GEN.GEOMETRY_DEFAULT_CMDQ_DEFAULT_RING_ORDER  # Default reset circular ring order (`2^10 = 1024` descriptors = `64 KiB`).
 
 IRQ_FENCE_DONE = 1 << 0  # `irq_status[0]` (`W1C`) / `irq_enable[0]`: `IRQ_FENCE` completed & DMA writes drained.
 IRQ_ERR_HALT   = 1 << 1  # `irq_status[1]` (`W1C`) / `irq_enable[1]`: engine or queue halted on error/timeout.
@@ -566,11 +583,11 @@ GATHER_R0_CONST_INDICES  = 1 << 1  # Lookup table in `in_arena_off`; constant `i
 
 # `window_cfg[7:4]` encoding for `W4A8` `GROUP_QUANT` (`flags.modifier_flag == 1` on `GEMM`):
 #   `grp_kt_shift = log2(group_size // tile_k)` in `0..4` (`bits[7:4]`; `bits[3:0]` stay 0 for `SPATIAL2D`).
-LOWBIT_WIN_GRP_KT_SHIFT_OFF  = 4
-LOWBIT_WIN_GRP_KT_SHIFT_MASK = 0x0F
-LOWBIT_GROUP_ENTRY_BYTES     = 2      # 16-bit LE per `(group, channel)`: `[9:0]=g_mult_u10`, `[15:10]=g_wzp_s6`.
-LOWBIT_GROUP_MAX_MULT        = 1023   # 10-bit unsigned group multiplier range `[0 .. 1023]`.
-LOWBIT_GROUP_SIZES           = (16, 32, 64, 128)
+LOWBIT_WIN_GRP_KT_SHIFT_OFF  = _CONTRACT_GEN.GEOMETRY_DEFAULT_LOWBIT_WIN_GRP_KT_SHIFT_OFF
+LOWBIT_WIN_GRP_KT_SHIFT_MASK = _CONTRACT_GEN.GEOMETRY_DEFAULT_LOWBIT_WIN_GRP_KT_SHIFT_MASK
+LOWBIT_GROUP_ENTRY_BYTES     = _CONTRACT_GEN.GEOMETRY_DEFAULT_LOWBIT_GROUP_ENTRY_BYTES  # 16-bit LE per `(group, channel)`: `[9:0]=g_mult_u10`, `[15:10]=g_wzp_s6`.
+LOWBIT_GROUP_MAX_MULT        = _CONTRACT_GEN.GEOMETRY_DEFAULT_LOWBIT_GROUP_MAX_MULT  # 10-bit unsigned group multiplier range `[0 .. 1023]`.
+LOWBIT_GROUP_SIZES           = tuple(_CONTRACT_GEN.LOWBIT_GROUP_SIZES)
 
 
 class HWOpMode(IntEnum):
@@ -600,17 +617,17 @@ class DMAOpSubMode(IntEnum):
 
 class HWFeature(IntFlag):
     """Orthogonal hardware capability bits & composite presets (single source of truth)."""
-    CORE_BASE   = 0x00
-    POINTWISE   = 1 << 0  # 0x01: 256B LUT, UINT8/asym ZP, HW ElemwiseAdd/Mul, 2D DMA ops.
-    SPATIAL2D   = 1 << 1  # 0x02: On-the-fly 2D sliding window (im2col/dilated, DWConv, Pool).
-    TRANSFORMER = 1 << 2  # 0x04: 2D Transpose, dynamic Act*Act BMM, LayerNorm/RMSNorm/Softmax.
-    LOWBIT      = 1 << 3  # 0x08: W4A8 INT4/UINT4 online unpack + group-wise scale.
+    CORE_BASE   = _CONTRACT_GEN.FEATURE_CORE_BASE
+    POINTWISE   = _CONTRACT_GEN.HW_FEATURE_POINTWISE  # 0x01: 256B LUT, UINT8/asym ZP, HW ElemwiseAdd/Mul, 2D DMA ops.
+    SPATIAL2D   = _CONTRACT_GEN.HW_FEATURE_SPATIAL2D  # 0x02: On-the-fly 2D sliding window (im2col/dilated, DWConv, Pool).
+    TRANSFORMER = _CONTRACT_GEN.HW_FEATURE_TRANSFORMER  # 0x04: 2D Transpose, dynamic Act*Act BMM, LayerNorm/RMSNorm/Softmax.
+    LOWBIT      = _CONTRACT_GEN.HW_FEATURE_LOWBIT  # 0x08: W4A8 INT4/UINT4 online unpack + group-wise scale.
 
     # Composite presets in the same namespace:
-    CNN    = POINTWISE | SPATIAL2D                         # 0x03 (Default)
-    SEQ_TF = POINTWISE | TRANSFORMER                       # 0x05
-    VIT    = POINTWISE | SPATIAL2D | TRANSFORMER           # 0x07
-    FULL   = POINTWISE | SPATIAL2D | TRANSFORMER | LOWBIT  # 0x0F
+    CNN    = _CONTRACT_GEN.HW_FEATURE_PRESET_CNN  # 0x03 (Default)
+    SEQ_TF = _CONTRACT_GEN.HW_FEATURE_PRESET_SEQ_TF  # 0x05
+    VIT    = _CONTRACT_GEN.HW_FEATURE_PRESET_VIT  # 0x07
+    FULL   = _CONTRACT_GEN.HW_FEATURE_PRESET_FULL  # 0x0F
 
     @classmethod
     def parse(cls, value: "HWFeature | int | str") -> "HWFeature":
@@ -854,13 +871,13 @@ def _dtypes_from_mask(mask: int) -> tuple[DType, ...]:
 class HardwareConfig:
     """Static parameterization of a synthesized LiteNPU Tile Engine instance."""
     abi_version:         int                        = LITENPU_ABI_VERSION
-    tile_m:              int                        = 16
-    tile_n:              int                        = 16
-    tile_k:              int                        = 16
-    simd_k:              int                        = 8
-    lanes_n:             int                        = 8
-    dma_bus_width:       int                        = 128
-    num_engines:         int                        = 1
+    tile_m:              int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_M
+    tile_n:              int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_N
+    tile_k:              int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_K
+    simd_k:              int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_SIMD_K
+    lanes_n:             int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_LANES_N
+    dma_bus_width:       int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_DMA_BUS_WIDTH
+    num_engines:         int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_NUM_ENGINES
     features:            HWFeature                  = HWFeature.CNN
     supported_dtypes:    tuple[DType, ...] | None   = None
     sp_linebuf_bytes:    int                        = 16384
@@ -874,8 +891,8 @@ class HardwareConfig:
     max_ring_order:      int                        = CMDQ_MAX_RING_ORDER
     w4_dsp_lanes:           int | str | None           = "auto"
     small_ram_style:        str                        = "auto"
-    norm_max_row_bytes:     int                        = 4096
-    resize_max_pixel_bytes: int                        = 1024
+    norm_max_row_bytes:     int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_NORM_MAX_ROW_BYTES
+    resize_max_pixel_bytes: int                        = _CONTRACT_GEN.GEOMETRY_DEFAULT_RESIZE_MAX_PIXEL_BYTES
 
     def __post_init__(self) -> None:
         parsed_feats = HWFeature.parse(self.features)
@@ -919,7 +936,7 @@ class HardwareConfig:
             raise ValueError(f"tile_k ({self.tile_k}) must be a multiple of simd_k ({self.simd_k}).")
         if self.tile_n % self.lanes_n != 0:
             raise ValueError(f"tile_n ({self.tile_n}) must be a multiple of lanes_n ({self.lanes_n}).")
-        if (self.simd_k * 8) > self.dma_bus_width or self.dma_bus_width not in (32, 64, 128, 256):
+        if (self.simd_k * 8) > self.dma_bus_width or self.dma_bus_width not in _CONTRACT_GEN.DMA_BUS_WIDTHS:
             raise ValueError(
                 f"dma_bus_width ({self.dma_bus_width}) must be 32/64/128/256 and >= simd_k*8 ({self.simd_k * 8})."
             )
@@ -937,41 +954,56 @@ class HardwareConfig:
         if (
             self.onchip_arena_bytes < 0 or
             (self.onchip_arena_bytes > 0 and (self.onchip_arena_bytes % max(dma_bytes, LITENPU_ALIGN_BYTES)) != 0) or
-            self.onchip_arena_bytes > (0xFFFF * 1024)
+            self.onchip_arena_bytes > (_CONTRACT_GEN.ONCHIP_ARENA_KB_MAX * 1024)
         ):
             raise ValueError(
-                f"onchip_arena_bytes ({self.onchip_arena_bytes}) must be 0 or a 64B-aligned size <= {0xFFFF * 1024}."
+                f"onchip_arena_bytes ({self.onchip_arena_bytes}) must be 0 or a 64B-aligned size <= {_CONTRACT_GEN.ONCHIP_ARENA_KB_MAX * 1024}."
             )
-        if self.phys_addr_width < 32 or self.phys_addr_width > 64:
-            raise ValueError(f"phys_addr_width ({self.phys_addr_width}) must be in [32..64].")
+        if self.phys_addr_width < _CONTRACT_GEN.PHYS_ADDR_BITS_MIN or self.phys_addr_width > _CONTRACT_GEN.PHYS_ADDR_BITS_MAX:
+            raise ValueError(
+                f"phys_addr_width ({self.phys_addr_width}) must be in "
+                f"[{_CONTRACT_GEN.PHYS_ADDR_BITS_MIN}..{_CONTRACT_GEN.PHYS_ADDR_BITS_MAX}]."
+            )
         if self.vram_bytes < 0:
             raise ValueError(f"vram_bytes ({self.vram_bytes}) must be >= 0.")
         if self.dma_phys_offset < 0 or self.dma_phys_offset > 0xFFFFFFFF_FFFFFFFF:
             raise ValueError(f"dma_phys_offset ({self.dma_phys_offset}) must be in [0..2^64-1].")
-        if self.cmdq_fifo_depth < 2 or (self.cmdq_fifo_depth & (self.cmdq_fifo_depth - 1)) != 0 or self.cmdq_fifo_depth > 128:
-            raise ValueError(f"cmdq_fifo_depth ({self.cmdq_fifo_depth}) must be a power of two in [2..128].")
-        if self.max_ring_order < CMDQ_MIN_RING_ORDER or self.max_ring_order > 31:
-            raise ValueError(f"max_ring_order ({self.max_ring_order}) must be in [{CMDQ_MIN_RING_ORDER}..31].")
+        if (
+            self.cmdq_fifo_depth < _CONTRACT_GEN.CMDQ_FIFO_DEPTH_MIN
+            or (self.cmdq_fifo_depth & (self.cmdq_fifo_depth - 1)) != 0
+            or self.cmdq_fifo_depth > _CONTRACT_GEN.CMDQ_FIFO_DEPTH_MAX
+        ):
+            raise ValueError(
+                f"cmdq_fifo_depth ({self.cmdq_fifo_depth}) must be a power of two in "
+                f"[{_CONTRACT_GEN.CMDQ_FIFO_DEPTH_MIN}..{_CONTRACT_GEN.CMDQ_FIFO_DEPTH_MAX}]."
+            )
+        if self.max_ring_order < CMDQ_MIN_RING_ORDER or self.max_ring_order > _CONTRACT_GEN.CMDQ_MAX_RING_ORDER_LIMIT:
+            raise ValueError(
+                f"max_ring_order ({self.max_ring_order}) must be in "
+                f"[{CMDQ_MIN_RING_ORDER}..{_CONTRACT_GEN.CMDQ_MAX_RING_ORDER_LIMIT}]."
+            )
         if isinstance(self.w4_dsp_lanes, int) and (self.w4_dsp_lanes < 0 or self.w4_dsp_lanes > self.lanes_n):
             raise ValueError(f"w4_dsp_lanes ({self.w4_dsp_lanes}) must be 'auto' or in [0..{self.lanes_n}].")
         if self.small_ram_style not in ("auto", "block", "distributed"):
             raise ValueError(f"small_ram_style ({self.small_ram_style!r}) must be 'auto', 'block', or 'distributed'.")
         if (
-            self.norm_max_row_bytes < 256 or
-            self.norm_max_row_bytes > 16384 or
+            self.norm_max_row_bytes < _CONTRACT_GEN.NORM_MAX_ROW_BYTES_MIN or
+            self.norm_max_row_bytes > _CONTRACT_GEN.NORM_MAX_ROW_BYTES_MAX or
             (self.norm_max_row_bytes % dma_bytes) != 0
         ):
             raise ValueError(
-                f"norm_max_row_bytes ({self.norm_max_row_bytes}) must be in [256..16384] "
+                f"norm_max_row_bytes ({self.norm_max_row_bytes}) must be in "
+                f"[{_CONTRACT_GEN.NORM_MAX_ROW_BYTES_MIN}..{_CONTRACT_GEN.NORM_MAX_ROW_BYTES_MAX}] "
                 f"and a multiple of dma_bytes ({dma_bytes})."
             )
         if (
-            self.resize_max_pixel_bytes < 256 or
-            self.resize_max_pixel_bytes > 4096 or
+            self.resize_max_pixel_bytes < _CONTRACT_GEN.RESIZE_MAX_PIXEL_BYTES_MIN or
+            self.resize_max_pixel_bytes > _CONTRACT_GEN.RESIZE_MAX_PIXEL_BYTES_MAX or
             (self.resize_max_pixel_bytes % dma_bytes) != 0
         ):
             raise ValueError(
-                f"resize_max_pixel_bytes ({self.resize_max_pixel_bytes}) must be in [256..4096] "
+                f"resize_max_pixel_bytes ({self.resize_max_pixel_bytes}) must be in "
+                f"[{_CONTRACT_GEN.RESIZE_MAX_PIXEL_BYTES_MIN}..{_CONTRACT_GEN.RESIZE_MAX_PIXEL_BYTES_MAX}] "
                 f"and a multiple of dma_bytes ({dma_bytes})."
             )
 
@@ -1306,7 +1338,7 @@ class PackageHeader:
     Canonical layout: see `package_trailer_offset()` / `package_expected_bytes()`.
     """
     STRUCT_FMT = "<IIIIIIIIIbbbBBBBBIIIII"
-    SIZE_BYTES = 64
+    SIZE_BYTES = _CONTRACT_GEN.PACKAGE_HEADER_BYTES
 
     magic:            int = LITENPU_PKG_MAGIC
     abi_version:      int = LITENPU_PKG_ABI_VERSION
@@ -1317,9 +1349,9 @@ class PackageHeader:
     input_bytes:      int = 0
     output_offset:    int = 0  # Offset inside activation arena for primary model output tensor.
     output_bytes:     int = 0
-    tile_m:           int = 16
-    tile_n:           int = 16
-    tile_k:           int = 16
+    tile_m:           int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_M
+    tile_n:           int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_N
+    tile_k:           int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_K
     reserved_u8:      int = 0  # num_io_bindings (`PackageIOBinding` trailer records), uint8, <= 127.
     input_dtype:      int = int(DType.INT8)
     output_dtype:     int = int(DType.INT8)
@@ -1422,7 +1454,7 @@ def _from_s8_for_dtype(val: int, dt_code: int) -> int:
 class LayerDesc:
     """64-byte little-endian descriptor per topological layer in `litenpu_pkg.bin`."""
     STRUCT_FMT = "<BBBBHHHHHHHHHHHHIIIIIIhhbbBBBBBB"
-    SIZE_BYTES = 64
+    SIZE_BYTES = _CONTRACT_GEN.LAYER_DESC_BYTES
 
     op_type:          int = int(OpType.GEMM)
     act_type:         int = int(ActType.NONE)
@@ -1437,9 +1469,9 @@ class LayerDesc:
     out_h:            int = 1
     out_w:            int = 1
     out_c:            int = 1                   # Logical output channels / N.
-    m_padded:         int = 16                  # Padded M (multiple of tile_m for HW ops).
-    n_padded:         int = 16                  # Padded N (multiple of tile_n for HW ops).
-    k_padded:         int = 16                  # Padded K (multiple of tile_k for HW ops).
+    m_padded:         int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_M  # Padded M (multiple of tile_m for HW ops).
+    n_padded:         int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_N  # Padded N (multiple of tile_n for HW ops).
+    k_padded:         int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_K  # Padded K (multiple of tile_k for HW ops).
     kernel_packed:    int = 0                   # Low 4b of (kh, kw, sh, sw): [15:12]=kh[3:0], [11:8]=kw[3:0], [7:4]=sh[3:0], [3:0]=sw[3:0]; bit 4 MSB in reserved1[7:4].
 
     in_arena_off:     int = 0                   # Byte offset in activation arena.
@@ -1602,7 +1634,7 @@ class LayerDesc:
 class ChannelEpilogue:
     """12-byte little-endian per-output-channel requantization record in epilogue table."""
     STRUCT_FMT = "<iiBbBB"
-    SIZE_BYTES = 12
+    SIZE_BYTES = _CONTRACT_GEN.CHANNEL_EPILOGUE_BYTES
 
     effective_bias: int = 0
     mult:           int = 0
@@ -1773,7 +1805,7 @@ class PackageIOBinding:
     Package ABI v4 records leave reserved[1..3] zero, which decodes as `IO_PREPACK_NONE`.
     """
     STRUCT_FMT = "<BBBBIIIfIIII24sBBBB"
-    SIZE_BYTES = 64
+    SIZE_BYTES = _CONTRACT_GEN.IO_BINDING_BYTES
 
     direction:        int   = IO_DIR_INPUT
     dtype:            int   = int(DType.INT8)
@@ -2014,7 +2046,7 @@ class JobDesc:
 class HWTileDesc:
     """64-byte (`16 x uint32`, `512-bit`) little-endian hardware `CommandRing` tile descriptor (`litenpu_hw_tile_desc_t`)."""
     STRUCT_FMT = "<16I"
-    SIZE_BYTES = 64
+    SIZE_BYTES = _CONTRACT_GEN.HW_DESC_BYTES
 
     flags:          int = 0
     in_base:        int = 0
@@ -2692,7 +2724,7 @@ def unpack_int4_nibbles(
 def pack_group_quant_header(
     g_mult_tn: np.ndarray,
     g_wzp_tn: np.ndarray | int = 0,
-    dma_bytes: int = 16,
+    dma_bytes: int = _CONTRACT_GEN.GEOMETRY_DEFAULT_DMA_BYTES,
 ) -> bytes:
     """Pack one N-tile group header (`TN` x `uint16`: `[9:0]=g_mult_u10`, `[15:10]=g_wzp_s6`)."""
     gm = np.asarray(g_mult_tn, dtype=np.int32).reshape(-1)
@@ -3073,7 +3105,7 @@ def compute_group_quant_params(
     is_uint4: bool = False,
     n_padded: int | None = None,
     k_padded: int | None = None,
-    tile_k: int = 16,
+    tile_k: int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_K,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Decompose floating-point group scales `w_scales_ng[N, G]` into deterministic integer parameters.
 

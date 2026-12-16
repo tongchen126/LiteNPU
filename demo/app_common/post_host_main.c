@@ -98,14 +98,6 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    rc = litenpu_linux_init();
-    if (rc != LITENPU_OK) {
-        fprintf(stderr,
-                "[LITENPU-POST] FAIL: litenpu_linux_init() returned rc=%d (%s)\n",
-                rc, litenpu_strerror(rc));
-        return 1;
-    }
-
     litenpu_device_cfg_init_default(&dev_cfg);
     dev_cfg.enable_irqs = enable_irqs;
     (void)litenpu_linux_get_platform_hooks(&dev_cfg.platform_hooks);

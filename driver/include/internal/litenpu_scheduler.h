@@ -109,7 +109,7 @@ typedef struct {
  * Static job/fence tracking slot (`litenpu_sched_job_slot_t`).
  * Exposed transparently so bare-metal callers can inject static arrays via `litenpu_pool_cfg_t.job_slots`.
  */
-typedef struct litenpu_sched_job_slot {
+struct litenpu_sched_job_slot {
     uint64_t job_id;
     uint64_t submit_time_us;
     uint32_t core_id;
@@ -121,7 +121,12 @@ typedef struct litenpu_sched_job_slot {
     uint8_t  priority;    /* `litenpu_sched_prio_t` */
     uint8_t  in_use;
     uint8_t  reserved[6];
-} litenpu_sched_job_slot_t;
+};
+
+#ifndef LITENPU_SCHED_JOB_SLOT_T_DEFINED
+#define LITENPU_SCHED_JOB_SLOT_T_DEFINED
+typedef struct litenpu_sched_job_slot litenpu_sched_job_slot_t;
+#endif
 
 typedef struct {
     litenpu_sched_prio_t priority;       /* `LITENPU_PRIO_LOW`, `NORMAL` (default), or `HIGH` */

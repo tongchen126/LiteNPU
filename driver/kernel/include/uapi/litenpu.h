@@ -20,9 +20,11 @@
 #include <sys/ioctl.h>
 #endif
 
+#include "litenpu_contract_gen.h"
+
 #define NPU_IOC_MAGIC           'N'
 #define NPU_UAPI_ABI_VERSION    1u
-#define NPU_UAPI_MAX_CORES      8u
+#define NPU_UAPI_MAX_CORES      NPU_CONTRACT_MAX_CORES
 #define NPU_UAPI_MAX_BINDINGS   8u
 #define NPU_UAPI_MAX_DESCS      65536u
 #define NPU_UAPI_MAX_RELOCS     4096u

@@ -50,7 +50,7 @@ endif
 CORE_SRCS    := $(sort $(wildcard $(HERE)/core/*.c $(HERE)/core/*.h))
 BUS_SRCS     := $(sort $(wildcard $(HERE)/bus/*.c))
 HAS_PCI_BUS  := $(if $(wildcard $(HERE)/bus/npu_pci.c),1,0)
-UAPI_SRCS    := $(HERE)/include/uapi/litenpu.h
+UAPI_SRCS    := $(sort $(wildcard $(HERE)/include/uapi/*.h))
 DRV_INC_SRCS := $(sort $(wildcard $(REPO_ROOT)/driver/include/internal/*.h))
 COMMON_SRCS  := $(LITENPU_DRIVER_KERNEL_SHARED_HDRS) $(LITENPU_DRIVER_KERNEL_SHARED_SRCS)
 
@@ -69,7 +69,7 @@ $(STAGE_DIR)/.staged: $(ALL_INPUTS)
 		$(STAGE_DIR)/bus \
 		$(STAGE_DIR)/drv_include \
 		$(STAGE_DIR)/common
-	@cp -f $(HERE)/include/uapi/litenpu.h $(STAGE_DIR)/include/uapi/
+	@cp -f $(HERE)/include/uapi/*.h $(STAGE_DIR)/include/uapi/
 	@cp -f $(HERE)/core/*.h $(HERE)/core/*.c $(STAGE_DIR)/core/
 	@if [ -n "$(strip $(BUS_SRCS))" ]; then cp -f $(BUS_SRCS) $(STAGE_DIR)/bus/; fi
 	@cp -f $(REPO_ROOT)/driver/include/internal/*.h $(STAGE_DIR)/drv_include/

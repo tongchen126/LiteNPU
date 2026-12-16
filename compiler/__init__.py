@@ -6,6 +6,7 @@
 
 """LiteNPU offline compiler package (Units U1-U3: ONNX QDQ frontend, lowering, packer, golden emulator)."""
 
+from litenpu.compiler import capabilities, diagnostics, geometry
 from litenpu.compiler.ir import GraphIR, LayerIR, TensorIR, TransposeSubOp
 from litenpu.compiler.frontend_onnx import (
     dequantize_output,
@@ -42,6 +43,9 @@ from litenpu.compiler.emulator import (
 )
 
 __all__ = [
+    "geometry",
+    "capabilities",
+    "diagnostics",
     "GraphIR",
     "LayerIR",
     "TensorIR",

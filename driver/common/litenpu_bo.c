@@ -14,6 +14,9 @@
 #include "litenpu_types.h"
 
 #include "litenpu_internal.h"
+#if defined(LITENPU_LINK_LINUX_BACKENDS) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
+#include "litenpu_linux.h"
+#endif
 
 /* Built-In Zero-Malloc Static Fallback Pools --------------------------------------------------- */
 
@@ -60,8 +63,13 @@ __attribute__((weak)) const litenpu_kernel_backend_ops_t *litenpu_npu_dev_match_
 #endif
 
 #if defined(LITENPU_LINK_LINUX_BACKENDS) && !defined(LITENPU_FREESTANDING) && !defined(LITENPU_PROFILE_BAREMETAL)
-LITENPU_API int litenpu_linux_init(void);
-
+/*
+ * Strong reference to `litenpu_linux_init()` (declared in internal `litenpu_linux.h`)
+ * ensures static `liblitenpu.a` links pull `linux_backends_init.o` and its backend
+ * objects (and constructor) whenever `litenpu_open*()` is referenced. Freestanding,
+ * bare-metal, and kernel builds do not define `LITENPU_LINK_LINUX_BACKENDS` and omit
+ * this path entirely.
+ */
 static void litenpu_ensure_linux_backends_linked(void)
 {
     static uint32_t inited = 0u;

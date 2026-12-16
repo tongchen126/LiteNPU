@@ -176,10 +176,10 @@ demo_post --uri npu://
 ## Inside `demo_riscv_linux.c`
 
 `demo_riscv_linux.c` is a concise C11 example linked against `liblitenpu.so` showing the standard lifecycle:
-1. **Open device:** `litenpu_linux_init()` + `litenpu_open_uri(uri, &dev_cfg, &dev)` (`npu://`, or `mock://` in opt-in host test builds).
-2. **Inspect hardware:** `litenpu_get_num_cores()` and `litenpu_get_core_caps()` read `tile_m/n/k`, `simd_k x lanes_n`, `feature_mask`, `onchip_arena_bytes`, and `dma_phys_offset`.
+1. **Open device:** `litenpu_open_uri(uri, &dev_cfg, &dev)` (`npu://`, or `mock://` in opt-in host test builds); Linux backends auto-register on `litenpu_open*` (no public init call; `litenpu_linux_init()` is internal-only).
+2. **Inspect hardware:** `litenpu_get_num_cores()` and public `litenpu_get_device_info()` report `num_cores`, `tile_m/n/k`, `simd_k`/`lanes_n`, `feature_mask`/`dtype_mask`, `dma_bytes`, `onchip_total_bytes`, and memory totals. Per-core detailed caps (`litenpu_get_core_caps()`) are internal/static-link only, not public API.
 3. **Load model & create session:** `litenpu_model_load_file()` loads the staged rootfs `model.pkg.bin` (`LITENPU_FALLBACK_AUTO_CPU`, or `LITENPU_FALLBACK_DISABLED` with `--strict-hw`) and inspects `litenpu_io_info_t`.
-4. **Bind buffers:** `--zero-copy` (default) allocates 64B-aligned BOs via `litenpu_bo_alloc()` from `reserved-memory`; `--user-buf` uses plain `calloc` buffers (`phys_addr = LITENPU_DEV_ADDR_INVALID`) and lets the runtime stage/sync them.
+4. **Bind buffers:** `--zero-copy` (default) allocates 64B-aligned BOs via `litenpu_bo_alloc()` from `reserved-memory`; `--user-buf` uses plain `calloc` buffers (no BO; the runtime stages/syncs them).
 5. **Run & verify:** Reads `samples.bin` (`"LNSM"` v1), runs `litenpu_session_run()`, logs latency / `hw_cycles` / `stall_cycles` / `GOPS` + PLIC `irq_wakeups`, and checks `max_ulp == 0` against `GoldenTileEmulator`.
 
 ## Driver, Layouts & Framework Adapters on RV32IMA

@@ -17,7 +17,9 @@
 extern "C" {
 #endif
 
+#ifndef LITENPU_PKG_MAGIC
 #define LITENPU_PKG_MAGIC           0x4E4E584Cu /* "LXNN" */
+#endif
 /*
  * Two independent ABI versions:
  *   LITENPU_HW_ABI_VERSION  = hardware `CAPS0[31:24]` ABI (tile engine / CSR / HWTileDesc layout). Fixed by RTL (3).
@@ -33,15 +35,25 @@ extern "C" {
 #ifndef LITENPU_ABI_VERSION
 #define LITENPU_ABI_VERSION         LITENPU_HW_ABI_VERSION
 #endif
+#ifndef LITENPU_PKG_ABI_VERSION
 #define LITENPU_PKG_ABI_VERSION     5u
+#endif
+#ifndef LITENPU_PKG_ABI_VERSION_MIN
 #define LITENPU_PKG_ABI_VERSION_MIN 4u /* v4 packages still supported (graph CPU PAD fallback) */
+#endif
+#ifndef LITENPU_ALIGN_BYTES
 #define LITENPU_ALIGN_BYTES         64u
+#endif
 #ifndef LITENPU_PHYS_ADDR_BITS
 #define LITENPU_PHYS_ADDR_BITS      48u
 #endif
+#ifndef LITENPU_DMA_TIMEOUT_DEFAULT
 #define LITENPU_DMA_TIMEOUT_DEFAULT 0x00100000u
+#endif
 
 /* 3-bit logical address space identifier (`0..7`) in `HWTileDesc` `w15` (`addr_space_cfg`) */
+#ifndef LITENPU_ADDR_SPACE_ID_T_DEFINED
+#define LITENPU_ADDR_SPACE_ID_T_DEFINED
 typedef enum {
     LITENPU_SPACE_RAW     = 0, /* `BASE_REG[0]` (default 0, raw physical offset) */
     LITENPU_SPACE_WEIGHTS = 1, /* Resident model weights / parameter tables */
@@ -52,24 +64,33 @@ typedef enum {
     LITENPU_SPACE_LUT     = 6, /* Lookup table / auxiliary parameter space */
     LITENPU_SPACE_ONCHIP  = 7  /* On-Chip synchronous BRAM `OnChipArenaScratchpad` */
 } litenpu_addr_space_id_t;
+#endif
 
 /* 4-bit hardware descriptor opcode in `w15[31:28]` (`HWTileDesc.addr_space_cfg`) */
+#ifndef LITENPU_DESC_OPCODE_T_DEFINED
+#define LITENPU_DESC_OPCODE_T_DEFINED
 typedef enum {
     LITENPU_DESC_OP_TILE      = 0x0, /* Execute standard 64B `TileEngine` operator descriptor */
     LITENPU_DESC_OP_SET_BASE  = 0x1, /* Inline 64-bit `BASE_REG[op_space_id]` update + cache invalidate */
     LITENPU_DESC_OP_NOP_FENCE = 0x2  /* No-op barrier pseudo-descriptor (`rptr++`, optional `IRQ_FENCE`) */
 } litenpu_desc_opcode_t;
+#endif
 
 /* `CommandRing v2` ring order limits & default */
+#ifndef LITENPU_CMDQ_MIN_RING_ORDER
 #define LITENPU_CMDQ_MIN_RING_ORDER     5u  /* 2^5  = 32 descriptors (2 KiB) */
 #define LITENPU_CMDQ_MAX_RING_ORDER     16u /* 2^16 = 65536 descriptors (4 MiB) */
 #define LITENPU_CMDQ_DEFAULT_RING_ORDER 10u /* 2^10 = 1024 descriptors (64 KiB) */
+#endif
 
 /* Standard W1C `irq_status` / `irq_enable` bit definitions */
+#ifndef LITENPU_IRQ_FENCE_DONE
 #define LITENPU_IRQ_FENCE_DONE          (1u << 0)
 #define LITENPU_IRQ_ERR_HALT            (1u << 1)
+#endif
 
 /* `topology_info` (`HW_TOPOLOGY`) read-only self-describing CSR layout */
+#ifndef LITENPU_TOPOLOGY_MEM_LOCAL_BIT
 #define LITENPU_TOPOLOGY_MEM_LOCAL_BIT        (1u << 0)
 #define LITENPU_TOPOLOGY_PHYS_ADDR_BITS_SHIFT 1u
 #define LITENPU_TOPOLOGY_PHYS_ADDR_BITS_MASK  0x7Fu
@@ -79,8 +100,10 @@ typedef enum {
 #define LITENPU_TOPOLOGY_MAX_RING_ORDER_MASK  0x1Fu
 #define LITENPU_TOPOLOGY_ONCHIP_KB_SHIFT      21u
 #define LITENPU_TOPOLOGY_ONCHIP_KB_MASK       0x7FFu
+#endif
 
 /* `HWTileDesc` Word 15 (`addr_space_cfg`) bitfield constants */
+#ifndef LITENPU_W15_IN_SPACE_SHIFT
 #define LITENPU_W15_IN_SPACE_SHIFT     0u
 #define LITENPU_W15_WEIGHT_SPACE_SHIFT 3u
 #define LITENPU_W15_EPI_SPACE_SHIFT    6u
@@ -92,7 +115,10 @@ typedef enum {
 #define LITENPU_W15_OP_SPACE_ID_SHIFT  25u
 #define LITENPU_W15_DESC_OPCODE_SHIFT  28u
 #define LITENPU_W15_DESC_OPCODE_MASK   0xFu
+#endif
 
+#ifndef LITENPU_PACK_ADDR_SPACE_CFG_DEFINED
+#define LITENPU_PACK_ADDR_SPACE_CFG_DEFINED
 static inline uint32_t litenpu_pack_addr_space_cfg(
     uint8_t in_space,
     uint8_t weight_space,
@@ -114,15 +140,20 @@ static inline uint32_t litenpu_pack_addr_space_cfg(
            (((uint32_t)op_space_id  & LITENPU_W15_SPACE_MASK)       << LITENPU_W15_OP_SPACE_ID_SHIFT)  |
            (((uint32_t)desc_opcode  & LITENPU_W15_DESC_OPCODE_MASK) << LITENPU_W15_DESC_OPCODE_SHIFT);
 }
+#endif
 
 /* `litenpu_layer_desc_t.out_dtype` (`uint16`) high bits `[15:13]` selecting `LITENPU_SPACE_ONCHIP` */
+#ifndef LITENPU_LAYER_SPACE_IN_ONCHIP
 #define LITENPU_LAYER_SPACE_IN_ONCHIP  (1u << 13)
 #define LITENPU_LAYER_SPACE_IN2_ONCHIP (1u << 14)
 #define LITENPU_LAYER_SPACE_OUT_ONCHIP (1u << 15)
+#endif
 
+#ifndef LITENPU_PAD64_MIN_STRIDE
 #define LITENPU_PAD64_MIN_STRIDE   1024u
 #define LITENPU_PAD64_CONFLICT_MOD 512u
 #define LITENPU_PAD64_EXTRA_BYTES  64u
+#endif
 
 #define LITENPU_JOB_MAGIC       0x424A584Cu /* "LXJB" */
 #define LITENPU_JOB_ABI_VERSION 2u
@@ -144,6 +175,8 @@ typedef enum {
 #endif
 
 /* Operator codes (matches litenpu.common.OpType) */
+#ifndef LITENPU_OP_T_DEFINED
+#define LITENPU_OP_T_DEFINED
 typedef enum {
     LITENPU_OP_NOP               = 0x00,
     LITENPU_OP_GEMM              = 0x01,
@@ -179,34 +212,47 @@ typedef enum {
     LITENPU_OP_WHERE_SELECT      = 0x28,
     LITENPU_OP_PRELU             = 0x29
 } litenpu_op_t;
+#endif
 
 /* Deterministic operator sub-mode / attribute constants (`0x1D..0x29`) */
+#ifndef LITENPU_REDUCE_MODE_MEAN
 #define LITENPU_REDUCE_MODE_MEAN          0u
 #define LITENPU_REDUCE_MODE_MAX           1u
 #define LITENPU_REDUCE_MODE_MIN           2u
 #define LITENPU_REDUCE_MODE_SUM           3u
+#endif
 
+#ifndef LITENPU_RESIZE_MODE_BILINEAR
 #define LITENPU_RESIZE_MODE_BILINEAR      1u
 #define LITENPU_RESIZE_COORD_HALF_PIXEL   0u
 #define LITENPU_RESIZE_COORD_ALIGN_CORNERS 2u
 #define LITENPU_RESIZE_COORD_ASYMMETRIC   4u
+#endif
 
+#ifndef LITENPU_PAD_MODE_CONSTANT
 #define LITENPU_PAD_MODE_CONSTANT         0u
 #define LITENPU_PAD_MODE_EDGE             1u
 #define LITENPU_PAD_MODE_REFLECT          2u
+#endif
 
+#ifndef LITENPU_D2S_FLAG_CRD
 #define LITENPU_D2S_FLAG_CRD              1u
 #define LITENPU_D2S_FLAG_S2D              2u
+#endif
 
 /* Fused activation / clamp modes (matches litenpu.common.ActType) */
+#ifndef LITENPU_ACT_T_DEFINED
+#define LITENPU_ACT_T_DEFINED
 typedef enum {
     LITENPU_ACT_NONE  = 0,
     LITENPU_ACT_RELU  = 1,
     LITENPU_ACT_RELU6 = 2,
     LITENPU_ACT_CLAMP = 3
 } litenpu_act_t;
+#endif
 
 /* Hardware capability feature bits & composite presets (matches litenpu.common.HWFeature) */
+#ifndef LITENPU_FEAT_CORE_BASE
 #define LITENPU_FEAT_CORE_BASE   0x00u
 #define LITENPU_FEAT_POINTWISE   (1u << 0)
 #define LITENPU_FEAT_SPATIAL2D   (1u << 1)
@@ -217,8 +263,10 @@ typedef enum {
 #define LITENPU_FEAT_SEQ_TF      (LITENPU_FEAT_POINTWISE | LITENPU_FEAT_TRANSFORMER)
 #define LITENPU_FEAT_VIT         (LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D | LITENPU_FEAT_TRANSFORMER)
 #define LITENPU_FEAT_FULL        (LITENPU_FEAT_POINTWISE | LITENPU_FEAT_SPATIAL2D | LITENPU_FEAT_TRANSFORMER | LITENPU_FEAT_LOWBIT)
+#endif
 
 /* Layer flags (matches litenpu.common.LayerFlags) */
+#ifndef LITENPU_LAYER_FLAG_HW_ACCEL
 #define LITENPU_LAYER_FLAG_HW_ACCEL        (1u << 0)
 #define LITENPU_LAYER_FLAG_PER_CHANNEL_REQ (1u << 1)
 #define LITENPU_LAYER_FLAG_IM2COL_NEEDED   (1u << 2)
@@ -235,18 +283,26 @@ typedef enum {
 #define LITENPU_LAYER_FLAG_PAD64_OUT       (1u << 13)
 #define LITENPU_LAYER_FLAG_TILE_BLOCKED_IN  (1u << 14)
 #define LITENPU_LAYER_FLAG_TILE_BLOCKED_OUT (1u << 15)
+#endif
 
 /* `LayerDesc.reserved0` auxiliary bit on `ELEMWISE_ADD / ELEMWISE_MUL / BATCHED_MATMUL` */
+#ifndef LITENPU_R0_PAD64_IN2
 #define LITENPU_R0_PAD64_IN2               (1u << 0)
+#endif
 
 /* `LayerDesc.reserved0` causal mask bit on `LITENPU_OP_SOFTMAX` (`aux_u16` = `c_valid_base`) */
+#ifndef LITENPU_SOFTMAX_R0_CAUSAL_MASK
 #define LITENPU_SOFTMAX_R0_CAUSAL_MASK     (1u << 0)
+#endif
 
 /* `LayerDesc.reserved0` source-location flags on `LITENPU_OP_GATHER` */
+#ifndef LITENPU_GATHER_R0_WEIGHT_TABLE
 #define LITENPU_GATHER_R0_WEIGHT_TABLE     (1u << 0)
 #define LITENPU_GATHER_R0_CONST_INDICES    (1u << 1)
+#endif
 
 /* LayerDesc `reserved5` (`sub_flags`) bits */
+#ifndef LITENPU_SUBFLAG_IN2_UINT8
 #define LITENPU_SUBFLAG_IN2_UINT8         (1u << 0)
 #define LITENPU_SUBFLAG_STRIDED_IN2       (1u << 1)
 #define LITENPU_SUBFLAG_PRE_LUT_UINT8     (1u << 2)
@@ -255,10 +311,13 @@ typedef enum {
 #define LITENPU_SUBFLAG_AXIS_W            (1u << 5)
 #define LITENPU_SUBFLAG_FLAT_STREAM       (1u << 6)
 #define LITENPU_SUBFLAG_DECONV_INTERLEAVE (1u << 7)
+#endif
 
 /* `LayerDesc.reserved0` sub-op codes for `LITENPU_OP_TRANSPOSE_2D` */
+#ifndef LITENPU_TRANSPOSE_SUBOP_MAT2D
 #define LITENPU_TRANSPOSE_SUBOP_MAT2D    0u
 #define LITENPU_TRANSPOSE_SUBOP_SWAP_MID 1u
+#endif
 
 /* Model package loading sources (matches litenpu.common.ModelSource) */
 typedef enum {
@@ -323,6 +382,7 @@ typedef enum {
  *   [15:8]  simd_k the weights were packed for (0 = unspecified / wildcard, 1..127)
  *   [31:16] required_onchip_kb
  */
+#ifndef LITENPU_PKG_FLAGS_FEATURES_MASK
 #define LITENPU_PKG_FLAGS_FEATURES_MASK   0xFFu
 #define LITENPU_PKG_FLAGS_SIMD_K_SHIFT    8u
 #define LITENPU_PKG_FLAGS_SIMD_K_MASK     0xFFu
@@ -331,9 +391,15 @@ typedef enum {
 #define LITENPU_PKG_REQUIRED_FEATURES(flags) ((uint32_t)(flags) & LITENPU_PKG_FLAGS_FEATURES_MASK)
 #define LITENPU_PKG_SIMD_K(flags)            (((uint32_t)(flags) >> LITENPU_PKG_FLAGS_SIMD_K_SHIFT) & LITENPU_PKG_FLAGS_SIMD_K_MASK)
 #define LITENPU_PKG_REQUIRED_ONCHIP_KB(flags) (((uint32_t)(flags) >> LITENPU_PKG_FLAGS_ONCHIP_KB_SHIFT) & LITENPU_PKG_FLAGS_ONCHIP_KB_MASK)
-
-/* Maximum number of `litenpu_pkg_io_binding_t` trailer records (`reserved_u8` must be <= 127). */
 #define LITENPU_PKG_MAX_IO_BINDINGS       127u
+#endif
+
+/*
+ * Include-order compatibility with `driver/include/internal/litenpu_package.h`: all shared
+ * package structs are guarded together by `LITENPU_PKG_ABI_STRUCTS_DEFINED`.
+ */
+#ifndef LITENPU_PKG_ABI_STRUCTS_DEFINED
+#define LITENPU_PKG_ABI_STRUCTS_DEFINED
 
 /*
  * 64-byte package header (matches litenpu.common.PackageHeader; layer table follows at offset 64).
@@ -415,7 +481,24 @@ typedef struct __attribute__((packed)) {
     uint8_t  reserved[2];
 } litenpu_channel_epilogue_t;
 
-/* Multi-IO package trailer directions, layouts & 64-byte I/O binding descriptor */
+/* 64-byte Multi-IO package trailer binding descriptor (matches `litenpu.common.PackageIOBinding`) */
+typedef struct __attribute__((packed)) {
+    uint8_t  direction;
+    uint8_t  dtype;
+    int8_t   zp;
+    uint8_t  ndim;
+    uint32_t arena_offset;
+    uint32_t byte_size;         /* logical external tensor bytes (v5; padded input storage is derived) */
+    uint32_t row_stride_bytes;  /* internal row stride bytes (padded channel stride when prepack_kind != NONE) */
+    float    scale;
+    uint32_t shape[4];
+    char     name[24];
+    uint8_t  reserved[4]; /* [0]=layout, [1]=prepack_kind, [2]=prepack_pad_value, [3]=prepack_flags */
+} litenpu_pkg_io_binding_t;
+
+#endif /* !LITENPU_PKG_ABI_STRUCTS_DEFINED */
+
+/* Multi-IO package trailer directions, layouts & reserved/prepack byte assignments */
 #if !defined(LITENPU_IO_DIR_DEFINED) && !defined(LITENPU_IO_DIR_INPUT)
 #define LITENPU_IO_DIR_INPUT       0u
 #define LITENPU_IO_DIR_OUTPUT      1u
@@ -451,20 +534,6 @@ typedef struct __attribute__((packed)) {
 #define LITENPU_IO_PREPACK_NONE        0u
 #define LITENPU_IO_PREPACK_CH_PAD_NHWC 1u /* logical rows [rows, C] -> padded rows [rows, row_stride_bytes], pad byte */
 #endif
-
-typedef struct __attribute__((packed)) {
-    uint8_t  direction;
-    uint8_t  dtype;
-    int8_t   zp;
-    uint8_t  ndim;
-    uint32_t arena_offset;
-    uint32_t byte_size;         /* logical external tensor bytes (v5; padded input storage is derived) */
-    uint32_t row_stride_bytes;  /* internal row stride bytes (padded channel stride when prepack_kind != NONE) */
-    float    scale;
-    uint32_t shape[4];
-    char     name[24];
-    uint8_t  reserved[4]; /* [0]=layout, [1]=prepack_kind, [2]=prepack_pad_value, [3]=prepack_flags */
-} litenpu_pkg_io_binding_t;
 
 #ifndef LITENPU_PKG_IO_HELPERS_DEFINED
 #define LITENPU_PKG_IO_HELPERS_DEFINED

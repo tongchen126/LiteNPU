@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "features": {
+    "core_base": 0,
+    "bits": {
+      "POINTWISE": 1,
+      "SPATIAL2D": 2,
+      "TRANSFORMER": 4,
+      "LOWBIT": 8
+    },
+    "presets": {
+      "CNN": [
+        "POINTWISE",
+        "SPATIAL2D"
+      ],
+      "SEQ_TF": [
+        "POINTWISE",
+        "TRANSFORMER"
+      ],
+      "VIT": [
+        "POINTWISE",
+        "SPATIAL2D",
+        "TRANSFORMER"
+      ],
+      "FULL": [
+        "POINTWISE",
+        "SPATIAL2D",
+        "TRANSFORMER",
+        "LOWBIT"
+      ]
+    }
+  },
+  "geometry": {
+    "defaults": {
+      "tile_m": 16,
+      "tile_n": 16,
+      "tile_k": 16,
+      "simd_k": 8,
+      "lanes_n": 8,
+      "dma_bus_width": 128,
+      "num_engines": 1,
+      "phys_addr_bits": 48,
+      "align_bytes": 64,
+      "dma_timeout_default": 1048576,
+      "cmdq_min_ring_order": 5,
+      "cmdq_max_ring_order": 16,
+      "cmdq_default_ring_order": 10,
+      "pad64_min_stride": 1024,
+      "pad64_conflict_mod": 512,
+      "pad64_extra_bytes": 64,
+      "lowbit_group_entry_bytes": 2,
+      "lowbit_group_max_mult": 1023,
+      "lowbit_win_grp_kt_shift_off": 4,
+      "lowbit_win_grp_kt_shift_mask": 15,
+      "lowbit_group_sizes": [
+        16,
+        32,
+        64,
+        128
+      ],
+      "default_norm_max_row_bytes": 4096,
+      "default_resize_max_pixel_bytes": 1024
+    },
+    "constraints": {
+      "dma_bus_widths": [
+        32,
+        64,
+        128,
+        256
+      ],
+      "phys_addr_bits_range": [
+        32,
+        64
+      ],
+      "onchip_arena_kb_max": 65535,
+      "cmdq_fifo_depth_range": [
+        2,
+        128
+      ],
+      "cmdq_max_ring_order_limit": 31,
+      "norm_max_row_bytes_range": [
+        256,
+        16384
+      ],
+      "resize_max_pixel_bytes_range": [
+        256,
+        4096
+      ]
+    }
+  },
+  "abi": {
+    "hw_abi_version": 3,
+    "pkg_magic": 1313757260,
+    "pkg_abi_version": 5,
+    "pkg_abi_version_min": 4,
+    "channel_epilogue_bytes": 12,
+    "package_header_bytes": 64,
+    "layer_desc_bytes": 64,
+    "io_binding_bytes": 64,
+    "hw_desc_bytes": 64,
+    "hw_desc_words": 16,
+    "lut_bytes": 256,
+    "max_cores": 8
+  }
+}

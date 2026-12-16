@@ -802,14 +802,7 @@ int main(int argc, char **argv)
         warmup = (iters > 0u) ? 1u : 0u;
     }
 
-    /* 1. Initialize Linux backends & open device URI (auto-probe `npu://`, or explicit URI). */
-    rc = litenpu_linux_init();
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "[RISCV-LINUX-DEMO] ERROR: litenpu_linux_init() failed: %s\n",
-                litenpu_strerror(rc));
-        goto cleanup;
-    }
-
+    /* 1. Open device URI (Linux backends auto-register on `litenpu_open_uri`; auto-probe `npu://`). */
     litenpu_device_cfg_init_default(&dcfg);
     dcfg.enable_irqs = !no_irq;
 

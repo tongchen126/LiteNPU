@@ -168,47 +168,83 @@ typedef enum {
 
 /* Opaque Public Handles ------------------------------------------------------------------------ */
 
+#ifndef LITENPU_DEVICE_T_DEFINED
+#define LITENPU_DEVICE_T_DEFINED
 typedef struct litenpu_device   litenpu_device_t;
+#endif
+#ifndef LITENPU_BO_T_DEFINED
+#define LITENPU_BO_T_DEFINED
 typedef struct litenpu_bo       litenpu_bo_t;
+#endif
+#ifndef LITENPU_MODEL_T_DEFINED
+#define LITENPU_MODEL_T_DEFINED
 typedef struct litenpu_model    litenpu_model_t;
+#endif
+#ifndef LITENPU_SESSION_T_DEFINED
+#define LITENPU_SESSION_T_DEFINED
 typedef struct litenpu_session  litenpu_session_t;
+#endif
 typedef struct litenpu_delegate litenpu_delegate_t;
+
+/*
+ * Public execution context handle (Phase 2 A-19 API-shape freeze, reserved for Phase 5).
+ * Created from an immutable `litenpu_model_t`; owns per-context workspace, BO references,
+ * in-flight state, and error state. Contexts are the public concurrency unit: distinct
+ * contexts on one model may run concurrently; operations within one context are in-order;
+ * concurrent submission on the same context returns `LITENPU_ERR_BUSY`. `litenpu_session_t`
+ * remains the stable single-context sugar API. No public context functions or implementation
+ * types are declared in this phase.
+ */
+#ifndef LITENPU_CONTEXT_T_DEFINED
+#define LITENPU_CONTEXT_T_DEFINED
+typedef struct litenpu_context  litenpu_context_t;
+#endif
 
 /* Device Configuration, Read-Only Capabilities & Telemetry ------------------------------------- */
 
+/*
+ * Internal/reserved ABI compatibility storage. Do not access or depend on these
+ * fields from public callers; layouts are frozen for ABI compatibility and are
+ * initialized through `litenpu_device_cfg_init_default()`.
+ */
 typedef struct {
-    void    *_reserved_ptr0;
-    size_t   _reserved_sz0;
-    void    *_reserved_ptr1;
-    uint32_t _reserved_u32_0;
-    void    *_reserved_ptr2;
-    uint32_t _reserved_u32_1;
-    void    *_reserved_ptrs[LITENPU_MAX_CORES];
-    uint64_t _reserved_u64s[LITENPU_MAX_CORES];
-    uint8_t  _reserved_u8;
+    void    *_reserved_ptr0;              /* Internal reserved compat slot */
+    size_t   _reserved_sz0;               /* Internal reserved compat slot */
+    void    *_reserved_ptr1;              /* Internal reserved compat slot */
+    uint32_t _reserved_u32_0;             /* Internal reserved compat slot */
+    void    *_reserved_ptr2;              /* Internal reserved compat slot */
+    uint32_t _reserved_u32_1;             /* Internal reserved compat slot */
+    void    *_reserved_ptrs[LITENPU_MAX_CORES]; /* Internal reserved compat slots */
+    uint64_t _reserved_u64s[LITENPU_MAX_CORES]; /* Internal reserved compat slots */
+    uint8_t  _reserved_u8;                /* Internal reserved compat slot */
 } litenpu_device_pool_reserved_t;
 
+/*
+ * Internal/reserved platform hook ABI compatibility storage. Public callers must
+ * not populate or inspect these slots; hosted Linux builds inject platform hooks
+ * internally during open.
+ */
 typedef struct {
-    void  *_reserved_ctx;
-    void (*_reserved_fn0)(void);
-    void (*_reserved_fn1)(void);
-    void (*_reserved_fn2)(void);
-    void (*_reserved_fn3)(void);
-    void (*_reserved_fn4)(void);
-    void (*_reserved_fn5)(void);
+    void  *_reserved_ctx;                 /* Internal reserved compat slot */
+    void (*_reserved_fn0)(void);          /* Internal reserved compat slot */
+    void (*_reserved_fn1)(void);          /* Internal reserved compat slot */
+    void (*_reserved_fn2)(void);          /* Internal reserved compat slot */
+    void (*_reserved_fn3)(void);          /* Internal reserved compat slot */
+    void (*_reserved_fn4)(void);          /* Internal reserved compat slot */
+    void (*_reserved_fn5)(void);          /* Internal reserved compat slot */
 } litenpu_device_hooks_reserved_t;
 
 typedef struct {
-    uint8_t                         _reserved_ring_order;
+    uint8_t                         _reserved_ring_order;   /* Internal reserved compat slot */
     bool                            enable_irqs;
-    bool                            _reserved_override_tmo;
-    uint32_t                        _reserved_tmo_cycles;
+    bool                            _reserved_override_tmo; /* Internal reserved compat slot */
+    uint32_t                        _reserved_tmo_cycles;   /* Internal reserved compat slot */
     uint32_t                        default_timeout_ms;
     uint32_t                        watchdog_stall_ms;
-    uint32_t                        _reserved_max_dma_cores;
+    uint32_t                        _reserved_max_dma_cores; /* Internal reserved compat slot */
     const void                     *backend_cfg;
-    litenpu_device_pool_reserved_t  _reserved_pools;
-    litenpu_device_hooks_reserved_t _reserved_hooks;
+    litenpu_device_pool_reserved_t  _reserved_pools;        /* Internal reserved compat slot */
+    litenpu_device_hooks_reserved_t _reserved_hooks;        /* Internal reserved compat slot */
 } litenpu_device_cfg_t;
 
 typedef struct {
@@ -226,7 +262,7 @@ typedef struct {
     uint32_t dtype_mask;
     uint8_t  mem_is_device_local;
     uint8_t  address_bits;
-    uint8_t  reserved[6];
+    uint8_t  reserved[6];              /* Internal ABI-compat padding/reserved */
     uint64_t mem_total_bytes;
     uint64_t mem_free_bytes;
     uint64_t onchip_total_bytes;
@@ -250,7 +286,7 @@ typedef struct {
 
 typedef struct {
     litenpu_fallback_policy_t fallback_policy;
-    uint32_t                  _reserved_core;
+    uint32_t                  _reserved_core; /* Internal reserved compat slot (core affinity) */
     uint32_t                  timeout_ms;
     bool                      enable_hw_baking;
     bool                      copy_pkg_blob;
@@ -281,25 +317,30 @@ typedef struct {
     uint32_t num_outputs;
 } litenpu_model_info_t;
 
+/*
+ * Session configuration. Fields prefixed `_reserved_` are internal ABI-compat
+ * slots reserved for runtime state; public callers must initialize via
+ * `litenpu_session_cfg_init_default()` and must not rely on their values.
+ */
 typedef struct {
     bool                      override_runner_cfg;
     litenpu_fallback_policy_t fallback_policy;
-    uint32_t                  _reserved_core;
+    uint32_t                  _reserved_core;          /* Internal reserved compat slot */
     uint32_t                  timeout_ms;
     bool                      enable_hw_baking;
     bool                      thread_safe;
     bool                      enable_shape_cache;
-    void                     *_reserved_arena_buf;
-    size_t                    _reserved_arena_bytes;
-    void                     *_reserved_buf1;
-    uint32_t                  _reserved_u32;
-    void                     *_reserved_staging_buf;
-    size_t                    _reserved_staging_bytes;
+    void                     *_reserved_arena_buf;     /* Internal reserved compat slot */
+    size_t                    _reserved_arena_bytes;   /* Internal reserved compat slot */
+    void                     *_reserved_buf1;          /* Internal reserved compat slot */
+    uint32_t                  _reserved_u32;           /* Internal reserved compat slot */
+    void                     *_reserved_staging_buf;   /* Internal reserved compat slot */
+    size_t                    _reserved_staging_bytes; /* Internal reserved compat slot */
 } litenpu_session_cfg_t;
 
 typedef struct {
     void         *data;
-    uint64_t      _reserved_hw0;
+    uint64_t      _reserved_hw0; /* Internal reserved compat slot (device address metadata) */
     litenpu_bo_t *bo;
     uint64_t      bo_offset;
     uint8_t       dtype;
@@ -334,7 +375,7 @@ static inline void litenpu_tensor_view_init(litenpu_tensor_view_t *view)
 
 typedef struct {
     uint64_t handle_id;
-    uint64_t reserved[3];
+    uint64_t reserved[3]; /* Internal ABI-compat reserved slots */
 } litenpu_async_handle_t;
 
 typedef struct {
@@ -359,7 +400,6 @@ typedef struct {
 /* Runtime & Device Public APIs ----------------------------------------------------------------- */
 
 LITENPU_API const char *litenpu_strerror(int err_code);
-LITENPU_API int         litenpu_linux_init(void);
 
 LITENPU_API void        litenpu_device_cfg_init_default(litenpu_device_cfg_t *cfg);
 LITENPU_API int         litenpu_open(

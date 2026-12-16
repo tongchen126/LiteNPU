@@ -264,10 +264,9 @@ int main(void)
 {
     litenpu_device_t *dev = NULL;
 
-    if (litenpu_linux_init() != LITENPU_OK) {
-        fprintf(stderr, "FAIL: litenpu_linux_init\n");
-        return 1;
-    }
+    /* Public header exposes no platform init call; production backend auto-registers on open. */
+    if (litenpu_open_uri("npu://99", NULL, &dev) != LITENPU_ERR_INVALID_ARG || dev != NULL) return 1;
+    if (litenpu_open_uri("npu://not-a-bdf", NULL, &dev) != LITENPU_ERR_INVALID_ARG || dev != NULL) return 9;
     if (litenpu_open_uri("uio://", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 2;
     if (litenpu_open_uri("linux_uio://", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 3;
     if (litenpu_open_uri("devmem://", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 4;

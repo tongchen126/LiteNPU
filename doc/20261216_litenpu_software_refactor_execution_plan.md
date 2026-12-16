@@ -4,11 +4,100 @@
 - **Branch / Baseline**: `experimental`（审计基线 `bab8e47` "MF01-MF02 fixed not verified"、`910a8d0` profiling）
 - **Status**: 执行计划文档；本文档本身不修改任何生产代码
 - **参考材料**:
-  - `doc/20261215_litenpu_software_refactor_plan.md`
+  - `doc/20261215_litenpu_software_refactor_plan.md`（历史基线；Phase 映射/legacy 假设已被 ADR-0011/0012 与本执行计划修订取代）
   - `doc/20261215_litenpu_software_stack_topology.md`
   - `doc/20261215_multifamily-software-bottleneck-final-report.md`
   - `test/profiling/`、`test/model_matrix/`
-- **说明**: `.gitignore` 已改为 scoped 规则：`doc/*` 仍忽略本地日期草稿，但显式反忽略 `doc/ARCHITECTURE.md`、`doc/COMPATIBILITY.md`、`doc/PRODUCTION_INVENTORY.md`、`doc/adr/**` 与本文档。其中 `doc/ARCHITECTURE.md`、`doc/PRODUCTION_INVENTORY.md`、本文档与 ADR `0000`–`0003` 已在提交 `899b0ec` 纳入 Git 跟踪；`doc/COMPATIBILITY.md` 与 `doc/adr/0004-backend-uri-policy.md` 是 Phase 1 新增文档，将在 Phase 1 提交中纳入跟踪；旧日期报告继续本地忽略。
+- **说明**: `.gitignore` 已改为 scoped 规则：`doc/*` 仍忽略本地日期草稿，但显式反忽略 `doc/ARCHITECTURE.md`、`doc/COMPATIBILITY.md`、`doc/PRODUCTION_INVENTORY.md`、`doc/adr/**` 与本文档。其中 `doc/ARCHITECTURE.md`、`doc/PRODUCTION_INVENTORY.md`、本文档与 ADR `0000`–`0003` 已在提交 `899b0ec` 纳入 Git 跟踪；`doc/COMPATIBILITY.md` 与 `doc/adr/0004-backend-uri-policy.md` 是 Phase 1 新增文档，将在 Phase 1 提交中纳入跟踪；**Phase 2 文档收口已落盘 ADR `0005`–`0012`**（0005–0010 为 Phase 2 契约 ADR，0011–0012 为 Phase 3 契约 ADR 且已提前落盘供 Phase 3A 冻结/验证），并修订 ADR `0003`/`0004`/`0007`/`0010`/`0012`；旧日期报告继续本地忽略；另已将本地 harness 配置 `opencode.json` 加入忽略（不删除、不提交）。
+- **Phase 修订映射（2026-12-16，ADR-0011/0012）**: 在 Phase 2 与旧 Phase 3 之间新增 **Phase 3 — Tensor/Layout 契约、ExecutionPlan 与 Legacy 硬切换**；旧 Phase 3→4（compiler）、4→5（runtime core）、5→6（adapter）、6→7（kernel/backend/bare-metal）、7→8（observability/最终验收与硬件验收）。所有 `V-STATIC-Pn`/`V-SIM-Pn` 标签、产物路径 `Pn`、阶段交叉引用与验证矩阵同步重编号。已完成 Phase 0/1/2 的状态事实保留，其中旧的 legacy 隔离/过渡与 v4/v5 兼容陈述均明确标注被 Phase 3 硬切换/单版本 v6 决策取代。
+- **〔增补 A-00〕评审增补（2026-12-16B）**: 本文件经 2026-12-16B 架构评审后追加了一批增补，全部以 **〔增补 A-xx〕** 前缀标记（含 `〔增补 A-xx 修订〕`/`〔增补 A-xx 移交〕` 两种变体），索引见 §0.3 与「附录 A」，可用 `grep -n "〔增补 A-"` 定位全部增补。增补只做三件事：**修正顺序缺陷**（Phase 3 → 3A/3B）、**补可判定的度量**（§5.7）、**补独立验证基准与删除门禁**（§2.9–2.12、§5.8）。**未标记的正文与既有事实陈述保持原样。** 新增阻塞项 B1（权威文档在工作树中缺失、ADR `0005`–`0012` 未落盘）见 §0.2，须先处理；**B1 已在 2026-12-16C 文档收口解除（见 E-05）**。
+- **〔执行澄清 E-00〕2026-12-16C 用户裁定与阶段门禁澄清（A-25 允许的阶段任务/出口条件措辞调整；不改变 §1.3 冻结契约语义）**: 以下为 2026-12-16C 用户/ORCH 接受的决定，适用于本文档相关阶段任务、门禁与 §5.5/§5.8 命令标签：
+  - **E-01 板级测试时点**: Phase 8 之前**不做任何板级测试**（仅仿真/主机测试）；板级 smoke/0-ULP 仅在 Phase 8 `V-HW-FINAL` 执行。原 R2 板级前置门禁由**仿真生产路径 smoke（R2-SIM）**取代：R1 最小垂直切片 + fast sim/host 新 runtime 生产路径 0-ULP，无板卡依赖。A-04/A-10/A-11/A-14 中 R2 板级前置措辞按本澄清理解为 R2-SIM；Phase 8 前任何门禁不得要求板卡；Phase 8 无板卡/工具仍为 `BLOCKED`，不得视作 PASS。
+  - **E-02 Legacy 与 v6 分阶段边界**: Phase 3B 删除 legacy LXSL/`software/src`/旧 headers/URI aliases/legacy harness paths（保留 `software/pcie_boot_rom/` 与 `software/include/litenpu_abi.h`/`litenpu_hal.h`）；package ABI v4/v5 接受路径移除 + v6-only parser/emitter 切换移至 **Phase 4**（与完整 v6 compiler+loader 同期落地），Phase 4 出口/测试必须包含 v4/v5 clean-reject 端到端负向测试；Phase 3B **不**删除 v4/v5 接受路径。目标仍为最终 Phase 8 前达成 v6-only（无 v4/v5 兼容接受路径/接受 fixture）。
+  - **E-03 Phase 2 契约交付**: Phase 2 冻结公开 opaque `litenpu_context_t` handle typedef + ADR-0007 完整 API shape/thread-safety matrix（完整行为 Phase 5）；A-03 单一真源 spec 生成器（`spec/` + `tools/gen_contracts.py --check` + tamper 反向测试）为 **Phase 2 出口交付物**。**当前状态（2026-12-16C 核对）**：ADR 0005–0012 已落盘；公开/internal header split 与 `compiler/{geometry,capabilities,diagnostics}.py` 契约模块已存在（含 fused-LUT 与 geometry edge 修复）；`spec/capability_geometry.json` + `tools/gen_contracts.py` + 生成物 `compiler/_contract_gen.py`/`driver/include/internal/litenpu_capability_gen.h`/`driver/kernel/include/uapi/litenpu_contract_gen.h` 已落盘且 `python3 tools/gen_contracts.py --check` 退出码 0；公开 `litenpu_context_t` opaque typedef 已加入 `driver/include/litenpu.h`（无公开 context 函数；完整 context API 声明/行为 Phase 5，shape 由 ADR-0007 冻结）；`compiler/diagnostics.py` 已按 ADR-0010 将派生 ratio 从序列化字典/JSON 去除并在 `from_dict` 拒绝（测试守护回归）。**Phase 2 契约测试已全绿（20 tests）**：`test/test_abi_compat.py`（10/10：public header 自包含 C/C++ 编译、ABI 快照、`litenpu_context_t` typedef、`litenpu_linux_init` 移除/自动注册、符号导出、内部头组合、backend ops/profile 契约、当前 v5/v4 package 接受与损坏拒绝、A-03 `--check`/tamper 反向测试）与 `test/test_capability_matrix.py`（10/10：geometry/capabilities/diagnostics/spec/boundaries，含跨语言常量与 RTL 只读对照）均存在并通过（combined 20/20）。**Phase 2 出口复核仅剩验证/文档门禁**；其余为后续阶段工作（Phase 3A v6 schema/validator + v4/v5 clean-reject 负向测试与 layout/plan 契约/R1；Phase 3B legacy 删除；Phase 4 v6-only compiler+loader 切换及接受路径移除；Phase 5 runtime/context；Phase 6 adapter；Phase 7 kernel/backend/UAPI；Phase 8 最终离线安装/板级验收）。
+  - **E-04 Phase 2 测试口径**: Phase 2 保留当前 v5 baseline/ABI/corruption 测试；v6 schema/validator + v4/v5 clean-reject 负向测试属 Phase 3A；实际 v6-only 切换属 Phase 4；不保留 v4/v5 接受 fixture。
+  - **E-05 B1 阻塞项状态（已解除，保留历史）**: §0.2 B1 记录的文档缺失已处理：Phase 2 文档恢复 `doc/ARCHITECTURE.md`/`doc/COMPATIBILITY.md`/`doc/PRODUCTION_INVENTORY.md`/`doc/adr/0000`–`0004`，并落盘 ADR 0005–0012；Phase 2 出口文档门禁保留（ADR 0005–0012 存在、已跟踪权威文档无 `D` 状态）。初始更新计划备份保留在 `build/refactor/checkpoint/execution_plan_user_update.md`（未覆盖）。
+  - **E-06 当前状态记录**: Phase 2 当前树：公开/internal header split、公开 `litenpu_context_t` typedef（尚无公开 context 函数）、`compiler/{geometry,capabilities,diagnostics}.py` 契约模块（含 fused-LUT/geometry edge 修复）、`spec/capability_geometry.json` + `tools/gen_contracts.py`（`--check` 通过）与生成常量头已存在；diagnostics 派生 ratio 已不序列化且 `from_dict` 拒绝；`test/test_abi_compat.py`（10/10）与 `test/test_capability_matrix.py`（10/10）均存在并通过（20/20）；package ABI 当前 v5（v4/v5 接受至 Phase 4 切换）；legacy LXSL/`software/src`/firmware/旧 aliases 仍在直到 Phase 3B；mock 仅 opt-in；`software/pcie_boot_rom/` 保留；无 RTL 修改。Phase 2 出口仅剩验证/文档门禁复核。
+
+---
+
+## 0. 〔增补 A-00〕2026-12-16B 评审增补
+
+> 本节及全文所有以 **〔增补 A-xx〕** 开头的内容均为 2026-12-16B 架构评审新增。增补不改变 §1.1 已确认的架构主干（canonical tensor/layout 契约、不可变 `ExecutionPlan`、纯 layout primitives、单版本 package ABI、RTL 冻结），也不新增任何 RTL 工作项。
+
+### 0.1 标记约定（A-00）
+
+| 标记 | 含义 |
+|---|---|
+| `〔增补 A-xx〕` | 本次评审新增的段落 / 行 / 表格单元；`xx` 为「附录 A」中的增补 ID |
+| `〔增补 A-xx 修订〕` | 本次评审对原有条款的修改（原条款原文保留可读，修改以插入形式标注） |
+| `〔增补 A-xx 移交〕` | 本次评审把某出口条件 / 任务从原阶段移到另一阶段 |
+
+- 〔增补 A-00〕**统一术语替换**：A-10 把 Phase 3 拆为 3A / 3B 后，全文既有正文中出现的"Phase 3 删除"/"Phase 3 迁移"/"Phase 3 硬删除"/"Phase 3 后"等表述，**一律理解为指 Phase 3B（删除面）**；涉及"契约冻结 / spec / skeleton / 测试 / lint"的表述指 Phase 3A。为避免大范围改写既有正文（违背"未标记正文保持原样"），此处做统一定义，不再逐句标注。
+
+### 0.2 阻塞项 B1：权威文档在工作树中缺失（A-01）
+
+> **状态更新（2026-12-16C，执行澄清 E-05）**: **已解除**——已逐项恢复已跟踪文档（未运行 `git checkout -- doc/` 覆盖更新后的执行计划），ADR `0005`–`0012` 已全部落盘到 `doc/adr/`，且已跟踪权威文档无 `D` 状态；Phase 2 出口文档门禁（第 3 步）继续保留。以下事实与处理动作保留为历史记录。
+
+**事实**（2026-12-16B 在工作树逐项核对）：
+
+- `doc/ARCHITECTURE.md`、`doc/COMPATIBILITY.md`、`doc/PRODUCTION_INVENTORY.md`、`doc/adr/0000-template.md` … `doc/adr/0004-backend-uri-policy.md` 在 `899b0ec` 中为**已跟踪**文件，但当前工作树状态为 `D`（deleted，未提交）：`git status --short` 可见，`git diff --stat` 统计 `26 files changed, 297 insertions(+), 1562 deletions(-)`。
+- `doc/adr/0005`–`0012`（§1.3 与 Phase 2 / Phase 3 反复引为权威的契约 ADR）**在磁盘上不存在**，`doc/adr/` 目录本身也不存在。
+- 已落地代码/工具侧事实〔增补 A-02：本次抽查属实，登记为基线，无需改动〕：`driver/common/*.c` 合计 22705 行（`runner 5996` / `cpu_fallback 4493` / `session 3840` / `scheduler 2922` / `cmd_builder 2804` / `bo 1505` / `weight_pack 757` / `diag_core 388`）；`LITENPU_PKG_ABI_VERSION 5u` 且 `LITENPU_PKG_ABI_VERSION_MIN 4u`（v4 仍被接受，"目标 v6-only"的差距确认存在）；`tools/check_layers.py`、`tools/capture_baseline.py`、`tools/capture_structural_baseline.py`、`test/test_architecture_boundaries.py`、`test/test_perf_structures.py`、`test/test_phase1_guardrails.py`、`driver/sources.mk`、`compiler/{emulator,geometry,capabilities,diagnostics}.py`、`driver/include/internal/litenpu_{package,bo,profile,context}.h` 均存在；`software/src/`、`software/include/litenpu_runtime.h`、`software/include/litenpu_scheduler.h` 仍存在（Phase 3B 待删项）。
+
+**结论**: Phase 2 / Phase 3 的门禁当前**没有可引用的规范文本**，`V-STATIC-P2` / `V-STATIC-P3A` 的"ADR 覆盖 §1.3 全部契约项"无法判定为 PASS。
+
+**B1 处理动作**（必须早于 Phase 2 验收，且早于任何 Phase 3B 提交）：
+
+1. `git checkout -- doc/` 恢复 `ARCHITECTURE.md` / `COMPATIBILITY.md` / `PRODUCTION_INVENTORY.md` / `doc/adr/0000`–`0004`；或确认是有意迁移并提交到新路径。二者取一，**不得留 `D` 状态**。
+2. 把 ADR `0005`–`0012` 真正落盘到 `doc/adr/`（本文档已把它们的内容写成条款，但文件不存在）；或把依赖它们的条款降级为"待写 ADR"。二者取一，**不得以本文档条款代替 ADR 文件**。
+3. Phase 2 出口条件增加机器可判定检查：`doc/adr/0005-*.md` … `0012-*.md` 全部存在，且 `git status --porcelain doc/` 对已跟踪文档为空。
+
+### 0.3 增补总览
+
+| ID | 位置 | 增补内容（一句话） |
+|---|---|---|
+| A-00 | §0 / 全文 | 标记约定与增补索引 |
+| A-01 | §0.2、Phase 2 出口 | 阻塞项 B1：权威文档缺失，Phase 2/3 门禁无规范可引 |
+| A-02 | §0.2 | 已落地代码/工具侧事实登记（LOC、`LITENPU_PKG_ABI_VERSION 5u`/`MIN 4u`、已存在的工具与内部头） |
+| A-03 | §1.3.7 | capability/geometry 单一真源的"或"定案为「spec 生成」 |
+| A-04 | §1.3.13 | legacy 硬删除加入 R1/R2 前置门禁与回滚例外 |
+| A-05 | §2.9 | 独立 oracle 冻结（numpy emulator + 冻结 golden 语料，不得并入共享实现） |
+| A-06 | §2.10 | plan / descriptor 资源预算门禁 |
+| A-07 | §2.11 | 破坏性删除门禁（替代实现必须先跑通） |
+| A-08 | §2.12 | 性能/结构项必须有数值目标，空目标 = 门禁未定义 |
+| A-09 | Phase 2 出口 | partitioner 一致性判定移交 Phase 6 出口 |
+| A-10 | Phase 3 | Phase 3 拆分为 3A（加法）/ 3B（删除），附 R1 最小垂直切片 |
+| A-11 | 新 Phase 3B、Phase 5 | 硬删除阶段、R1/R2 门禁、回滚语义修正 |
+| A-12 | Phase 4 目标 | v6 发射与 oracle 独立性并行；跨阶段合并顺序 |
+| A-13 | §5.7 | 性能/资源目标与度量矩阵（含"执行前必须填定"规则） |
+| A-14 | §5.8 | 增补验证命令（R1 / R2 / oracle / plan 预算） |
+| A-15 | §5.6 | 验收报告字段增补 |
+| A-16 | §0.4 | 文档拆分与任务表加 `task_id`/`status` 的建议（本次不执行） |
+| A-17 | §1.3.14、Phase 3A/4/5、§5.7–5.8 | 重定位契约：address-free descriptor 模板 + `lp_reloc_t`，emitter 归 compiler，runtime 只 patch |
+| A-18 | §1.3.8、Phase 3A/4/5、§5.8 | package 基数定案：v6 恰含 1 个 `ExecutionPlan`，`LITENPU_ERR_PLAN_COUNT`，shape bucket 走未来 `PLAN_DIRECTORY` |
+| A-19 | §1.3.3、Phase 2/5/6、§5.8 | 并发句柄语义：`slot` 公开为 `litenpu_context_t`（execution context），并冻结 context 间/内并发规则与线程安全矩阵 |
+| A-20 | §1.3.12、§2.13–14、Phase 3A/5、§5.7–5.8 | step 并发表达：`engine_id` + 静态 `waits_on[]` 部分序，让 DMA/计算/规约可重叠；禁止动态调度 |
+| A-21 | §1.3.8/12/14、Phase 3A/4、§5.7 | plan 定为 **tile 级**产物（runtime 不推导 geometry）+ package header 增 **HW 几何指纹**绑定校验 |
+| A-22 | §1.3.4/8/12、§2.13、Phase 4、§5.8 | 三个零成本契约：`source_op_index`/name 定位、`lp_step_kind_t` 闭合 + 覆盖率矩阵、model load 设备内存准入 |
+| A-23 | §1.3.12、§2.15、Phase 3A/4、§5.8 | **修正 A-20**：重叠许可改由 `access[]` 区间冲突（RAW/WAR/WAW）推导，validator 复核冲突闭包；`engine_id` 仅表示资源互斥 |
+| A-24 | §1.3.12、§2.15、Phase 3A/5、§5.7–5.8 | tile 循环流水表示 `tile_loop{tile_count, pipe_depth, stages[lag]}`：compiler 声明、runtime 机械执行，不展开进 `steps[]` |
+| A-25 | §0.5 | **§1.3 冻结声明**：此后契约只经 ADR 修订；本文件不再追加契约条文 |
+
+### 0.4 文档治理建议（A-16，本次不执行）
+
+- 现文档同一段叠了三层 `superseded`（例：§1.1 第 7 条、§1.3 的 legacy 条款、Phase 1 "结构实现结果"与 Phase 1 出口条件），新维护者无法判定哪句是**现行要求**，门禁也无法机器化。
+- 建议拆三份：`doc/ARCHITECTURE.md`（只写**现状**规范）、`doc/adr/`（**决策日志**，历史留在各自 ADR 内）、本文件（只写**未完成阶段**任务与可判定出口条件）。已完成 Phase 0/1/2 压缩为"事实 + 指纹（commit hash / 测试名）"，不再在计划正文里继续修订。
+- 阶段任务表建议为每行增加 `task_id` 与 `status`（`DONE` / `TODO` / `BLOCKED`）字段，`ORCH` 可据此做门禁 diff，避免"已完成"与"待做"混排。
+- 以上为本轮评审建议，**未修改本文件既有正文结构**；如需执行另开 PR。
+
+### 0.5 §1.3 冻结声明（A-25）
+
+- 自 A-23 / A-24 落盘起，**§1.3 的 14 条契约视为冻结的 v6 契约基线**，本文件不再直接改写契约条文。
+- 后续任何语义变更只能通过 `doc/adr/` 的正式修订（新增 ADR 或 supersede），并在 §1.3 对应条目上追加 `〔ADR-xxxx 修订〕` 指针；执行计划只记录"阶段任务与出口条件"，不承载契约定义。
+- 允许的例外：笔误与纯措辞澄清（不改变语义）可直接改，但必须在「附录 A」登记一条记录。
+- 目的：终止"计划文档自我审查 → 追加增补 → 再自审"的循环，把变更成本从"改计划正文"转移到"写 ADR + 记录理由与替代方案"。当前文档已有 25 条增补、775+ 行，继续追加的边际收益已低于维护成本（详见 §0.4）。
+- 与 §0.2 阻塞项 B1 的关系：**B1 必须先解决**（ADR `0005`–`0012` 落盘），否则冻结的契约没有权威载体，"冻结"只是一句话。
 
 ---
 
@@ -19,12 +108,13 @@
 参考计划的总体架构**适合作为 LiteNPU 的目标 NPU 软件栈主干**，以下决策保留：
 
 1. 分层边界：`adapter/app -> public API (litenpu.h) -> runtime core -> backend/bus/kernel/bare-metal -> RTL`；compiler/packer 作为独立构建期工具链。
-2. 编译期与运行期分离：compiler 冻结模型语义、layout/padding/weight/arena plan 与结构化 diagnostics；runtime 只执行冻结 plan，不重新推导 geometry。
+2. 编译期与运行期分离：compiler 通过 `layout_normalize` pass 与 plan builder 冻结模型语义、canonical tensor/layout 契约、不可变 `ExecutionPlan`（显式 `tensors[]`/有序 `steps[]`/layout transforms/memory-arena-BO-lifetime plan/diagnostics）、layout/padding/weight/arena plan 与结构化 diagnostics；runtime 只校验并执行冻结 plan，不重新推导 geometry/layout/stride/tail/padding/quant（ADR-0011）。
 3. 唯一稳定 public C API：adapter runtime 只依赖 `litenpu.h`；内部头不对外安装。
-4. 统一 backend ops 与显式状态所有权：`device/model/session/runner/slot` 上下文、baked/stream descriptor 分离、per-slot 状态。
-5. 单一规则来源：ABI/package/capability/geometry/HWFeature/UAPI 契约由 spec 或跨语言 contract tests 保证一致。
-6. 旧栈清理与构建裁剪：**先隔离/标记 deprecated，再迁移依赖，最后删除**；保留 `software/pcie_boot_rom`。
+4. 统一 backend ops 与显式状态所有权：`device/model/session/runner/slot` 上下文、baked/stream descriptor 分离、per-slot 状态〔增补 A-19：`slot` 对外定名 `litenpu_context_t`，见 §1.3 第 3 条〕；`litenpu_backend_ops_t` 仅为版本化平台传输边界（open/caps/alloc/sync/submit/wait/irq/close 等），不承载 model/op/layout 语义（Phase 2 契约修订）。
+5. 单一规则来源：ABI/package/capability/geometry/HWFeature/UAPI 契约由 spec 或跨语言 contract tests 保证一致；layout/stride/tail/padding/quant 规则集中于 canonical tensor/layout 契约与纯 layout primitives 模块，不使用动态 hook/callback 分发（ADR-0011）。
+6. 旧栈硬清理与构建裁剪：Phase 1 的历史隔离已由 **Phase 3 硬切换**取代：Phase 3B 直接删除旧 LXSL scheduler/固件/helper、`software/src`、旧 runtime/scheduler 头、旧别名与 legacy harness paths（不保留过渡/兼容 shim、无 `--legacy-lxsl`）；旧 package v4/v5 接受路径移除与 v6-only parser/emitter 切换在 Phase 4 随完整 v6 compiler+loader 落地（E-02）；保留 production `software/pcie_boot_rom` 及其所需的 `software/include/litenpu_abi.h`/`litenpu_hal.h`（ADR-0012）。目标仍为最终 Phase 8 前仅接受 v6-only package。
 7. 代码不改动 TileEngine/CommandRing/CSR RTL；只通过现有 descriptor/CSR 契约工作。
+8. **〔增补 A-17/A-18/A-19/A-20/A-21/A-23/A-24〕补充的"主流栈对齐"决策**: (a) 产物与地址解耦——compiler 发射 address-free `HWTileDesc` 模板 + `lp_reloc_t`，runtime 只做地址 patch（对齐 TensorRT relocation list / IREE buffer binding）；(b) 静态单 plan 产物——v6 package 恰含 1 个 `ExecutionPlan`，shape/batch 变化换 package（对齐 Vitis AI xmodel / Vela command stream）；(c) 并发单元公开为 execution context——`litenpu_context_t`，context 间并发安全、context 内 in-order（对齐 `IExecutionContext` / `InferRequest`，不引入显式 stream）；(d) **设备侧重叠可表达**——`lp_step_t` 带 `engine_id` + 静态 `waits_on[]` 部分序（对齐 IREE command buffer barrier / XLA async thunk）；(e) **plan 为 tile 级产物**——tile 划分在 compiler 冻结，package header 携带 HW 几何指纹与 bitstream 绑定校验；(f) **重叠的安全性可验证**——依赖由 arena 区间冲突（RAW/WAR/WAW）推导、validator 独立复核闭包（A-23）；**tile 流水由 compiler 声明** `tile_loop{pipe_depth, stages[lag]}`、runtime 机械执行（A-24）。以上七条分别在 §1.3 第 3 / 8 / 12 / 14 条冻结。
 
 ### 1.2 对参考计划的事实性纠偏与增补
 
@@ -34,7 +124,7 @@
    - Phase 0 基线整理后：`build.sh`、`opencode1.json`、`test/profiling/reports/` 已按忽略规则处理；`test/onnx_models/manifest.json` 作为受跟踪的基线元数据在 Phase 0 提交中纳入（不再作为未跟踪生成物）；MF-03 草稿测试已移至 `build/refactor/drafts/test_v4_mf03_const_materialization.py` 移出 canonical discover。
    - MF-01 的 `desc_buf`/`stream_desc_buf` 分离已在 `bab8e47` 实现；`test/test_v4_mf01_runner_baking.py` 已跟踪；Phase 0 重点是独立验证与补边界覆盖。
    - MF-02 输入 prepack 已在 package ABI v5 中实现；`test/test_v4_mf02_input_prepack.py` 已跟踪。
-   - MF-03 尚未实现：当前 package ABI 为 v5；未跟踪的 `test/test_v4_mf03_const_materialization.py`（1055 行）引用 9 个尚不存在的 ABI v6 符号，当前 import 即失败，并且会破坏 `unittest discover`。Phase 0 必须先隔离/移出该文件；Phase 3 按正式 ADR 重写并跟踪。
+   - MF-03 尚未实现：当前 package ABI 为 v5（历史当前树基线；目标为单版本 v6-only，v4/v5 不再接受）；未跟踪的 `test/test_v4_mf03_const_materialization.py`（1055 行）引用 9 个尚不存在的 ABI v6 符号，当前 import 即失败，并且会破坏 `unittest discover`。Phase 0 必须先隔离/移出该文件；Phase 3A 冻结 v6 schema/validator + ExecutionPlan/layout 契约与 v4/v5 clean-reject 负向测试（不保留 v4/v5 接受 fixture），Phase 4 按正式 ADR 实现完整 v6-only compiler+loader、移除 v4/v5 接受路径并重写/跟踪实现测试（E-02/E-04）。
    - kernel 不编译 `litenpu_runner.c`/`litenpu_session.c`；kernel 只共享 `litenpu_bo.c`、`litenpu_scheduler.c`，其用户 descriptor 校验位于 `driver/kernel/core/npu_graph.c` 的独立 UAPI 路径。
 
 2. **单体文件规模确实需要拆分**
@@ -44,12 +134,12 @@
 3. **公开 API / 打包 / 头文件边界**
    - `driver/include/litenpu.h` 已基本为高层 API，但包含 `litenpu_linux_init()` 等平台入口以及 `_reserved_hooks/_reserved_pools` 字段；Phase 2 应移出/隔离平台入口并明确版本策略。
    - `driver/include/internal/` 缺少计划中的独立 `litenpu_package.h`、`litenpu_bo.h`、`litenpu_profile.h`；package ABI 结构与 helpers 目前在 `litenpu_hw_regs.h`，BO/device API 在 `litenpu_driver.h`。
-   - `setup.py` 硬编码 packages/package_data，基线时仍包含 `litenpu.compiler.onnx_frontend`、`litenpu.test.baremetal_lxsl`、`driver/common/*.c`、`backends/*.c` 等；**Phase 1 已移除 `litenpu.test.baremetal_lxsl` 包及固件 package_data，并在 `litenpu.driver` package_data 中补齐 `sources.mk`**（由 `test/test_phase1_guardrails.py` 护栏测试校验）。`litenpu.deploy` 会安装 `legacy_lxsl.py` helper Python 文件，但 `firmware/legacy_lxsl/firmware/` 固件源不会打包。后续目录搬迁/legacy 隔离仍须同步更新并增加离线安装/导入检查。
+   - `setup.py` 硬编码 packages/package_data，基线时仍包含 `litenpu.compiler.onnx_frontend`、`litenpu.test.baremetal_lxsl`、`driver/common/*.c`、`backends/*.c` 等；**Phase 1 已移除 `litenpu.test.baremetal_lxsl` 包及固件 package_data，并在 `litenpu.driver` package_data 中补齐 `sources.mk`**（由 `test/test_phase1_guardrails.py` 护栏测试校验）。`litenpu.deploy` 曾安装 `legacy_lxsl.py` helper Python 文件但 `firmware/legacy_lxsl/firmware/` 固件源未打包；**该历史隔离状态已被 Phase 3 硬切换取代**：`deploy/legacy_lxsl.py`、`firmware/legacy_lxsl/` 与全部 legacy 路径直接删除，不再打包/过渡；Phase 3 同步更新打包并增加离线安装/导入检查。
 
 4. **“纯 freestanding driver/common”存在实际边界泄漏**
    - `litenpu_session.c` 有 `#if defined(__linux__)` 下的 `getenv()`（读取 `LITENPU_DEVICE_URI`、`LITENPU_ALLOW_MOCK_FALLBACK`）。
    - `litenpu_bo.c` 有 `#if defined(LITENPU_LINK_LINUX_BACKENDS)` 弱符号 backend 注册钩子。
-   - `tools/check_layers.py` 已实现 `driver/common` 弱符号/平台宏/`__linux__` 守卫检查并对现有泄漏记录窄基线例外，禁止新增；Phase 2/4 必须将其移入 backend/平台层或配置路径并删除对应基线例外。
+   - `tools/check_layers.py` 已实现 `driver/common` 弱符号/平台宏/`__linux__` 守卫检查并对现有泄漏记录窄基线例外，禁止新增；Phase 2/5 必须将其移入 backend/平台层或配置路径并删除对应基线例外。Phase 3 另加 layout/stride/tail 边界与禁止动态 hook、禁止 legacy 引用规则。
 
 5. **运行时 profile 需明确，不可强制全场景无 malloc/无锁**
    - `driver/common` 目前无 POSIX 头/无 malloc，但 Linux 端需要真实锁、分配器和阻塞等待 hooks。
@@ -59,53 +149,110 @@
    - `demo/pcie_linux/Makefile` 与 `demo/riscv_linux/Makefile` 不直接编译 common sources，它们委派 `driver/Makefile`。
    - 基线实际重复/硬编码列表：`driver/Makefile` 的 backend 列表、`demo/baremetal/Makefile`、`driver/kernel/Makefile`、`test/test_v4_*.py` 与 `test/profiling/*.py` 的 C 构建列表、`software/__init__.py` 源码列表、`test/baremetal_lxsl/firmware/Makefile`、`software/pcie_boot_rom/Makefile`、`setup.py`。**Phase 1 更新**：已新增 `driver/sources.mk` 并接入 `driver/Makefile`/`demo/baremetal/Makefile`/`driver/kernel/Makefile`，并加入 `setup.py` `litenpu.driver` package_data；legacy firmware Makefile 移至 `firmware/legacy_lxsl/firmware/Makefile`；helper 移至 `deploy/legacy_lxsl.py`；test/profiling 显式 test-only 列表仍保留待后续阶段迁移。
 
-7. **Legacy LXSL 依赖比参考计划描述更深**
-   - 基线时 `software/__init__.py` 在生产包内硬编码 `test/baremetal_lxsl/firmware` 并导出旧源码列表，`setup.py` 将 `litenpu.test.baremetal_lxsl` 打包；**Phase 1 已解除该生产包依赖**：固件迁移至 `firmware/legacy_lxsl/firmware/`，helper 移至 `deploy/legacy_lxsl.py`（`setup.py` 打包 `litenpu.deploy` 会安装该 helper Python 文件，但 `firmware/legacy_lxsl/firmware/` 固件源不打包），`setup.py` 不再打包 legacy test/firmware，`software/src` 标记 deprecated（保留至 Phase 4）。
-   - `deploy/build_hw.py` 无条件 import/构建 scheduler firmware；`deploy/bundle.py` 自动构建或要求固件；`deploy/transport.py`、`bench/run_hw_test.py`、`bench/analyze_bottlenecks.py`、`bench/runners/runner.py`、`test/harness/backends.py`、`test/harness/cli.py` 均依赖 LXSL client/firmware。
-   - `c_sw` 不仅依赖 `software/src` 的 `runtime.c`/`ops_cpu.c`/`loader.c`/`scheduler.c`/`hw_dispatch.c`/`litenpu_hal_sw.c`，`migen_sim`/`xsim` harness 与 `bench/runners/runner.py` 也编译 `software/src`（含 `litenpu_hal_litex.c`）。
-   - `software/pcie_boot_rom` 依赖 `software/include/litenpu_abi.h` 与 `litenpu_hal.h`；这些头又重复 package ABI v5/LXSL 协议/`litenpu_hw_tile_desc_t`；`litenpu_hal_litex.c` 与 `pcie_boot_rom/main.c` 重复 CSR offsets。
-   - Phase 1 必须先解除生产包对 `test/baremetal_lxsl` 的依赖，再迁移/隔离 legacy；不能直接删除 `software/src` 或 `software/include`。最终目录（`firmware/pcie_boot_rom` vs 保留 `software/pcie_boot_rom`）需 ADR 决策。
+7. **Legacy LXSL 依赖比参考计划描述更深（Phase 1 隔离历史已被 Phase 3 硬删除取代）**
+   - 基线时 `software/__init__.py` 在生产包内硬编码 `test/baremetal_lxsl/firmware` 并导出旧源码列表，`setup.py` 将 `litenpu.test.baremetal_lxsl` 打包；**Phase 1 历史结果**：解除该生产包依赖，固件迁至 `firmware/legacy_lxsl/firmware/`、helper 移至 `deploy/legacy_lxsl.py`，`software/src` 标记 deprecated。**Phase 3 硬切换修订**：上述 `firmware/legacy_lxsl/`、`deploy/legacy_lxsl.py`、`software/src`、`software/__init__.py` deprecated helpers 与 legacy headers（`software/include/litenpu_runtime.h`、`litenpu_scheduler.h`）全部直接删除，不保留过渡/兼容 shim（ADR-0012）；旧 job scheduler ABI v2 同步移除。
+   - `deploy/build_hw.py` 无条件 import/构建 scheduler firmware；`deploy/bundle.py` 自动构建或要求固件；`deploy/transport.py`、`bench/run_hw_test.py`、`bench/analyze_bottlenecks.py`、`bench/runners/runner.py`、`test/harness/backends.py`、`test/harness/cli.py` 均依赖 LXSL client/firmware。**Phase 3 修订**：这些 LXSL 固件/client/framed serial scheduler parser/transport 路径全部移除；deploy/bench/harness 迁移到生产 `npu://`/`baremetal://` 或新 plan/runtime/mock/emulator，或删除相应 tier。
+   - `c_sw` 不仅依赖 `software/src` 的 `runtime.c`/`ops_cpu.c`/`loader.c`/`scheduler.c`/`hw_dispatch.c`/`litenpu_hal_sw.c`，`migen_sim`/`xsim` harness 与 `bench/runners/runner.py` 也编译 `software/src`（含 `litenpu_hal_litex.c`）。**Phase 3 修订**：依赖旧 runtime/LXSL 的 `c_sw`/`migen_sim`/`xsim`/`fpga` LXSL 路径必须迁移到新 plan/runtime/mock/emulator 或移除，不保留旧 runtime/reference shim。
+   - `software/pcie_boot_rom` 依赖 `software/include/litenpu_abi.h` 与 `litenpu_hal.h`；这些头又重复 package ABI v5/旧协议/`litenpu_hw_tile_desc_t`；`litenpu_hal_litex.c` 与 `pcie_boot_rom/main.c` 重复 CSR offsets。**Phase 3 修订**：仅删除 legacy 头 `software/include/litenpu_runtime.h` 与 `litenpu_scheduler.h`；保留 `software/pcie_boot_rom/` 与所需 `litenpu_abi.h`/`litenpu_hal.h`（非 legacy），ABI/CSR 去重与 v6 对齐在 Phase 4/7 处理。
+   - Phase 1 的历史“先解除生产包依赖、不能直接删除”约束已被 Phase 3 硬切换取代：Phase 3 直接删除全部 legacy（保留 `software/pcie_boot_rom/` 与前述两个必需头），不再等待后续阶段迁移；最终目录（`firmware/pcie_boot_rom` vs 保留 `software/pcie_boot_rom`）仍需 ADR 决策（Phase 8 前）。
 
 8. **Harness tier 与慢速仿真**
-   - `test/harness/pipeline.py` 的 `ALL_TIERS = ir, emulator, c_sw, migen_sim, xsim, fpga`；**没有 `mock` tier**；mock 仅是 C backend（`backend_mock.c` + `mock_tile_exec.c`）与 host C 测试。
+   - `test/harness/pipeline.py` 的 `ALL_TIERS = ir, emulator, c_sw, migen_sim, xsim, fpga`；**没有 `mock` tier**；mock 仅是 C backend（`backend_mock.c` + `mock_tile_exec.c`）与 host C 测试。**Phase 3 硬切换修订**：依赖 `software/src` 的 `c_sw`/`migen_sim`/`xsim` 与依赖 LXSL firmware 的 `fpga` tier 必须迁移到新 plan/runtime/mock/emulator（例如 host/mock runtime tier）或移除，不保留 legacy 过渡路径；最终 `fpga` tier 只走生产 `npu://`/`baremetal://` 路径。
    - `--tiers all` 会展开包含 `migen_sim`，必须禁止用于大图/多样本；使用显式 tier 列表。
    - xsim 在 Vivado 工具缺失时静默 skip；`test_p1_2_pipeline` 无 xsim 时会回退 `migen_sim`；RISC-V GCC、ORT 库、平台模块缺失也会 skip。验收必须审查 skip 报告。
    - `test/model_matrix/run_matrix.py` 已排除 `migen_sim` 并限制 xsim 每行 1 样本，可作为 family smoke 标准入口。
 
 9. **缺失的 helper/test 需新建**
-   - Phase 0 已交付：`tools/check_layers.py`、`test/test_architecture_boundaries.py`、`test/test_perf_structures.py`、`tools/capture_baseline.py`、`tools/capture_structural_baseline.py`；仍在后续阶段规划中：`test/test_abi_compat.py`、`test/test_capability_matrix.py`、`tools/validate_package.py`、`tools/check_abi.py`、`test/profiling/compare_profile.py`（Phase 2/7）。
+   - Phase 0 已交付：`tools/check_layers.py`、`test/test_architecture_boundaries.py`、`test/test_perf_structures.py`、`tools/capture_baseline.py`、`tools/capture_structural_baseline.py`；Phase 2 已交付并全绿：`test/test_abi_compat.py`（10/10）与 `test/test_capability_matrix.py`（10/10）；仍在后续阶段规划中：`tools/validate_package.py`、`tools/check_abi.py`、`test/profiling/compare_profile.py`（Phase 2/8）；Phase 3 新增 layout algebra Python/C/emulator parity property tests、plan schema/validation 与 v4/v5 clean-rejection 测试、layout/legacy boundary lint 规则。〔增补 A-14〕其他交付物：`spec/capability_geometry.json`（capability/geometry 机器可读真源）、`tools/gen_contracts.py`（含 `--check` + tamper 反向测试）已按 E-03 在 Phase 2 交付并全绿（`test_abi_compat.py` 10/10、`test_capability_matrix.py` 10/10）；`tools/plan_budget.py`、`test/test_oracle_independence.py`、`test/test_golden_corpus.py` 归 Phase 3A 后续交付，见 §5.8。〔增补 A-20/A-21/A-22〕再新增后续阶段交付物：`test/test_plan_schedule.py`、`test/test_hw_geometry_fingerprint.py`、`test/test_step_kind_coverage.py`、package header 的 `hw_geometry` 指纹字段与 `NAMES` section schema（Phase 3A）。〔增补 A-23/A-24〕再新增：`lp_step_t.access[]` 区间语义与冲突闭包校验器、`tile_loop`/`pipe_depth`/`stages[].lag` schema、`test/test_tile_pipeline.py`（Phase 3A 冻结 + Phase 5 落地）。
    - 旧 `test/profiling/families/*.py` 与 `test/profiling/reports/` 仍引用 MF-01 之前的旧行号/旧 `desc_buf` hybrid 结论，不作为已验证基线；Phase 0 基线由 `python3 tools/capture_baseline.py` 生成到 `build/refactor/baseline/baseline.json` 与 `build/refactor/baseline/structural_baseline.json`（compile-only 结构/家族指标，无 `migen.sim`）。
 
 10. **硬件验证与路径卫生**
-    - 基线时硬件验证 `deploy/build_hw.py`/`bundle.py`/`bench/run_hw_test.py`/`verify_harness.py --tiers ...,fpga` 强依赖 LXSL scheduler firmware 与 SFL 流程。**Phase 1 隔离结果**：legacy firmware 移至 `firmware/legacy_lxsl/firmware/`，helper 移至 `deploy/legacy_lxsl.py`，deploy/bench/harness 引用已显式标注 LEGACY/DEPRECATED 并保持过渡链路可用（见 `doc/COMPATIBILITY.md` 第 4 节）；后续需以重构后的生产路径替换最终硬件验收链路。
-    - 未发现工作区绝对路径，但存在固定默认设备/系统路径（串口默认设备、sysfs PCI 根、工具库目录）；新代码/脚本/测试/文档禁止引入绝对路径。**Phase 1 已清理文档/帮助/注释与测试中的设备节点路径字面量并裁剪对应基线例外**；剩余固定运行时默认值在 Phase 6/7 改为环境变量或显式参数。`.env.local` 属本地忽略文件，不进入版本控制，也不作为脚本/文档依赖。
+    - 基线时硬件验证 `deploy/build_hw.py`/`bundle.py`/`bench/run_hw_test.py`/`verify_harness.py --tiers ...,fpga` 强依赖 LXSL scheduler firmware 与 SFL 流程。**Phase 1 历史隔离结果**：legacy firmware 移至 `firmware/legacy_lxsl/firmware/`，helper 移至 `deploy/legacy_lxsl.py`，deploy/bench/harness 引用已显式标注 LEGACY/DEPRECATED 并保持过渡链路可用（见 `doc/COMPATIBILITY.md` 第 4 节）。**Phase 3 硬切换修订（取代过渡链路）**：删除 `firmware/legacy_lxsl/`、`deploy/legacy_lxsl.py`、LXSLClient/串口 scheduler parser/transport 与旧 job scheduler ABI v2；无 `--legacy-lxsl`、无过渡 LXSL 硬件路径；deploy/bench/harness 的 FPGA/验证路径迁移到生产 `npu://`/`baremetal://` 或新 plan/runtime/mock/emulator；最终 `V-HW-FINAL` 仅验证生产路径。
+    - 未发现工作区绝对路径，但存在固定默认设备/系统路径（串口默认设备、sysfs PCI 根、工具库目录）；新代码/脚本/测试/文档禁止引入绝对路径。**Phase 1 已清理文档/帮助/注释与测试中的设备节点路径字面量并裁剪对应基线例外**；剩余固定运行时默认值在 Phase 7/8 改为环境变量或显式参数。`.env.local` 属本地忽略文件，不进入版本控制，也不作为脚本/文档依赖。
     - 所有构建/仿真产物写入相对 `build/`（建议 `build/refactor/...`）；禁止提交生成文件。
 
-### 1.3 必须在 Phase 2 冻结、作为拆文件前置的契约
+### 1.3 必须在 Phase 2 冻结、作为拆文件前置的契约（含 Phase 3 硬切换/无兼容修订）
 
 1. Public API 表面与版本策略（包含 async/batch/BO/raw quantized view/BO import/export）；`litenpu_linux_init()` 等平台入口移出公开头。
-2. `litenpu_backend_ops_t` 完整语义：init/open/close、capability、alloc/free/import/export/map/unmap、range sync、submit/wait/fence/poll、cancel/reset、stats/error translation；显式 link-time registry；版本化 vtable/编译期契约。
-3. device/model/session/runner/slot 的 owner、lifetime、线程安全矩阵、并发语义；batch/multi-step/async/slot/fence 的定义、顺序、超时、取消、错误传播、销毁时在途任务处理。
+2. `litenpu_backend_ops_t` 完整语义：init/open/close、capability、alloc/free/import/export/map/unmap、range sync、submit/wait/fence/poll、cancel/reset、stats/error translation；显式 link-time registry；版本化 vtable/编译期契约。**Phase 3 契约边界**：该 vtable 仅为平台传输边界（open/caps/alloc/sync/submit/wait/irq/close 等），不承载 model/op/layout 语义；禁止用动态 hook/callback 扩展 layout/stride/tail/quant/operator 分发（ADR-0011）。
+3. device/model/session/runner/slot 的 owner、lifetime、线程安全矩阵、并发语义；batch/multi-step/async/slot/fence 的定义、顺序、超时、取消、错误传播、销毁时在途任务处理；model 拥有不可变 package/plan/tensor descriptors，runner 为 plan executor，slot 拥有 workspace；layout/primitives 模块归属 `IMP-RT`/`IMP-COMP` 契约。
+   - **〔增补 A-19〕并发句柄语义对齐主流 `execution context`（Phase 2 冻结，ADR-0007 修订）**:
+     - **命名与层级定案**: `model` = 不可变 executable（含 v6 plan + 常量/权重，load 后只读可共享）；`runner` = **内部** plan executor（无用户可见状态，不对外）；`slot` **改名并公开**为 execution context（`litenpu_context_t`，语义等同 `IExecutionContext` / OpenVINO `InferRequest` / VART `Runner` 实例），持有 workspace、BO 引用、在途状态与错误状态。public API 中禁止出现 "slot" 字样（内部头可保留）。
+     - **公开 API 形状（第一参数一律为 context）**: `litenpu_context_cfg_init_default()`、`litenpu_model_create_context(model, cfg, &ctx)`、`litenpu_context_destroy()`、`litenpu_context_bind_io()`（命名 binding + 静态 shape 校验）、`litenpu_context_run[_async]()`、`litenpu_context_poll`/`wait`/`cancel`、`litenpu_context_run_batch()`、`litenpu_context_last_error()`。`device`/`model` 不再出现在执行入口。
+     - **并发规则（可判定）**: 同一 `model` 可创建 N ≥ 1 个 context，**context 之间并发安全**；**同一 context 内 in-order 串行**，并发提交第二个任务返回 `LITENPU_ERR_BUSY`（禁止静默排队、禁止隐式串行锁）。**不引入显式 `stream` 对象**（与 OpenVINO / TFLite 一致：并发单元即 context）；若未来需要 stream，通过 `litenpu_context_cfg_t` 保留字段增量扩展，不改 ABI。
+     - **线程安全矩阵（ADR-0007 必须逐项列出并对应测试名）**: `device` 并发安全（锁在 backend 层）；`model` 并发只读安全；`context` **非**线程安全（每线程各持一个）；`bo` 的 sync 并发安全、内容访问不保证。
+     - **`session` 的归宿**: 现有 `litenpu_session_*` 保留为**公开 API 稳定糖**（内部 = 1 model + 1 隐式 context），**不视为 legacy**，`run_async`/`poll`/`wait` 映射到该隐式 context；adapter/demo 新代码一律用 context。
+     - **验收**: `test_context_concurrency.py`（N context 并发 0-ULP、同 context 并发返回 `BUSY`、销毁时在途任务语义、workspace 隔离）+ public header 自包含编译测试覆盖新句柄。Phase 2 冻结语义、Phase 5 落地实现、Phase 6 adapter 切换。
 4. 三类分配器：runtime metadata pool、device/BO memory（对齐/DMA/cache/大小上限/OOM）、slot workspace suballocator；range sync/coherency 属于 backend 契约。
+   - **〔增补 A-22〕model load 的设备内存准入（多模型驻留）**: 三类分配器之上需要一层**准入检查**——`litenpu_model_load_*` 完成 plan/常量解析后，用 plan 的 memory plan 算出该 model 的常驻需求（权重/常量/元数据，不含 context workspace），与 `litenpu_get_device_info` 报的可用容量比对；不足时**在 load 阶段**返回确定错误（`LITENPU_ERR_OOM` 子类，带需求/可用数值），**不得**推迟到首次 run 才失败。ADR-0008 增"多 model 驻留预算 + 回收/mmap 复用"一节。overlay 架构"换 `pkg.bin` 不换 bitstream"的日常可用性依赖这一层（256 MiB DDR2 上同时驻留两个模型是现实场景）。
 5. Descriptor/BO 生命周期：baked vs stream 分离、in-flight 引用计数/pin、destroy/timeout/cancel/reset 时的 orphan 处理；kernel 对用户 descriptor/BO 句柄/地址范围的校验与信任边界。
 6. Kernel UAPI：版本/查询机制、结构 version/size、固定宽度、保留字段、32/64 位布局断言、用户/内核头一致快照；bus ops 仅 probe/map/irq/dma/transfer/reset/cache/MSI。
 7. Compiler plan/IR/diagnostics schema 与 capability/geometry 单一规则表（机器可读 spec 生成或 regeneration-diff tests），覆盖 `common.py`/C headers/UAPI/packer 与 RTL 常量（RTL 只读对照）。
-8. Package ABI v6 常量设计 ADR：建议带版本号 section 目录/TLV（offset/size/alignment/flags/hash），明确 CRC/越界/重叠校验、旧 reader 拒绝规则、v4/v5/v6 兼容矩阵；区分编译器常量折叠/零权重 GEMM 拒绝与用户合法全零权重。
+   - **〔增补 A-03〕定案（取代上面的"或"）**: 冻结条款里出现二选一等于未冻结。定为——**机器可读 spec 是唯一真源**（`spec/capability_geometry.yaml` 或等价的 `compiler/spec/` 数据文件），由 `tools/gen_contracts.py` 生成 `driver/include/internal/litenpu_capability_gen.h`、`common.py` 的真源常量与 UAPI 常量头；生成物带 `DO NOT EDIT` 头 + CI `regenerate-diff`（生成结果与提交内容不一致即失败）；RTL 侧只做**只读断言**（测试期比对 `core/` 常量与生成值，不改 RTL）；`compiler/geometry.py` / `compiler/capabilities.py` 只做查询与校验，**不得再持有第二份字面量真源**。
+   - 〔增补 A-03〕验收: `python3 tools/gen_contracts.py --check` 退出码 0；故意篡改任一生成物后该检查必须失败（反向测试，防止空壳）。
+8. Package ABI **单版本 v6-only** 设计 ADR（ADR-0010 经 ADR-0012 修订）：带版本号 section 目录/TLV（offset/size/alignment/flags/hash），承载 ExecutionPlan/tensor layout/quant section 与常量 section；明确 CRC/越界/重叠/对齐/哈希校验；编译/运行/emulator 仅接受 v6，**v4/v5 旧包在解析前干净拒绝**（`LITENPU_ERR_BAD_ABI` 等确定错误），不保留旧 reader/旧包 fallback 与 v4/v5 兼容矩阵；区分编译器常量折叠/零权重 GEMM 拒绝与用户合法全零权重（ADR-0010/0011/0012）。
+   - **〔增补 A-18〕package ↔ plan 基数定案（"恰含 1 个 ExecutionPlan"）**:
+     - **定案**: v6 package **恰好包含 1 个 `ExecutionPlan`**；模型 shape/batch 在编译期完全静态；shape/batch 变化 = 重新编译并更换 package（与 Vitis AI xmodel、Vela command stream 的静态产物模型一致，也与 §2 约束 8 的 v6-only 一致）。
+     - **校验与错误**: loader 解析 section directory 后**先校验 plan 基数**；`0` 个或 `>1` 个 plan section 一律在解析前干净拒绝，新增确定错误 `LITENPU_ERR_PLAN_COUNT`；plan 内 `tensors[].dims` 必须与 package 内 tensor descriptor 一致（防篡改），不一致返回 `LITENPU_ERR_BAD_PACKAGE`。
+     - **未来扩展的非破坏路径**: 若将来需要 shape bucket，**不是**在现有 section 里塞多个 plan，而是新增 section id `PLAN_DIRECTORY`（`shape_signature → plan_section_offset`）并给 `litenpu_model_create_context` 增加 shape 选择参数；v6 **预留 section id 号段但不实现**，禁止出现未声明的 plan section。
+     - **验收**: `test_plan_cardinality.py`（0 个 / 2 个 / 损坏 directory → 干净拒绝且错误码确定）+ `litenpu_model_num_inputs`/`num_outputs` 从 plan 读取的回归 + `--strict-hw` 下不支持的 shape/batch 组合给出明确诊断（不得静默降级 CPU）。
+   - **〔增补 A-21〕HW 几何指纹（package ↔ bitstream 绑定校验）**: tile 级 plan 依赖 bitstream 的 `TILE_M/N/K`、`SIMD_K`、`LANES_N`、`DMA_BUS_WIDTH`、`ONCHIP_ARENA_BYTES`。定案：v6 package header 增加 `hw_geometry` 指纹子结构（上述字段显式记录 + 一个覆盖 hash），load 时与 CSR 实测值**逐字段比对**，任一不符返回 `LITENPU_ERR_HW_CAPS_MISMATCH`（复用现有错误语义，不新增码）；`required_features` 校验保持不变并与之**并列**（两者都过才放行）。
+     - 理由：**本条修订前** `grep TILE_M` 在本文档为 0（即契约只校验 `feature_mask`）；用不同 `TILE_M` 重综合的 bitstream 拿旧包会**静默算错**，而不是报错。
+     - 验收：合成"同 `feature_mask`、不同 `TILE_M`/`SIMD_K`"的负向 fixture，必须逐字段拒绝并输出"期望 vs 实测"诊断行；`--strict-hw` 下该诊断不得降级为 warning。
 9. 两个构建 profile（bare-metal static/no-malloc/single-thread；hosted/Linux 可注入 hooks）与头文件依赖规则。
-10. 文档跟踪策略与 `firmware/` vs `software/pcie_boot_rom` 目录决策 ADR。
+10. 文档跟踪策略与 `firmware/` vs `software/pcie_boot_rom` 目录决策 ADR；Phase 3 删除 legacy（保留 `software/pcie_boot_rom` 与 `software/include/litenpu_abi.h`/`litenpu_hal.h`）。
+11. **Canonical tensor/layout 契约（ADR-0011）**：`lp_tensor_desc_t`（addr、dims、byte/element strides、row_stride_bytes、offset、valid_m/n/k tails、dtype、layout_kind、quant_desc、flags）、有限 `lp_layout_kind_t`（RAW/PADDED_ROW/TILED_BLOCKED/ONCHIP）、`lp_quant_desc_t`、显式 memory spans；禁止 runtime 分散组合解释 `STRIDED_*`/`PAD64_*`/`TILE_BLOCKED_*`/IO layout/prepack flags。
+12. **不可变 `ExecutionPlan` 与纯 layout primitives（ADR-0011）**：`tensors[]`、有序 `steps[]`、显式 layout transforms、memory/arena/BO/lifetime plan、diagnostics；闭合 `lp_step_kind_t`（COMPUTE_HW、COMPUTE_CPU、COPY_STRIDED、PAD_TAIL、TRANSPOSE、COMPACT_ROWS、QUANTIZE/DEQUANTIZE、SYNC_RANGE 等）；compiler `layout_normalize` pass + plan builder 冻结全部 layout/stride/tail/padding/prepack/quant 决策，runtime 只加载/校验/执行不推导；纯 layout primitives 模块（`driver/common/layout/` 或等价内部模块）的 typed/deterministic/side-effect-free API（copy_strided、pad_tail、transpose、compact_rows、quantize/dequantize、im2col/pad），由 CPU fallback、host/mock runtime、compiler/emulator parity tests 共享；operator math 与 layout handling 分离；cmd/descriptor emitter 将 plan lower 到 `HWTileDesc`；`session_io` 是唯一 user tensor↔canonical descriptor 边界；**禁止动态 hook/callback**，仅允许闭合 enum/static const table 编译期分发。
+   - **〔增补 A-20〕step 并发表达（设备侧重叠，静止部分序）**: 现状 `steps[]` 为扁平有序 + 仅 `SYNC_RANGE`，**无法表达设备侧重叠**，而硬件具备 `DMAStreamMux` 后的对等子引擎（`DMA2DOpEngine`/`NormReduceEngine`/`PointwiseEngine`/`TileTransposeUnit`）与 `CommandRing` 2-cycle 自动派发。定案：
+     - `lp_step_t` 增加 `engine_id:u8`（闭合枚举：`TILE`/`DMA2D`/`NORM_REDUCE`/`POINTWISE`/`TRANSPOSE`/`CPU`/`SYNC`）与 `waits_on[]`（该 step 依赖的前序 step 索引列表，**静止**、编译期定死）。
+     - 语义：`steps[]` 的**数组顺序 = 提交顺序**；执行器按 `waits_on` 做**静态部分序（DAG）**派发；两个 step 只有在 **不存在传递依赖** 且 **经 A-23 冲突闭包判定无内存冒险** 时才允许重叠（`engine_id` 相同则天然不能重叠——那是资源互斥，不是重叠许可）〔增补 A-23 修订：此处原文为"无 `waits_on` 且 engine 不冲突的 step 允许重叠执行"，**该表述错误且已作废**——引擎互斥只解决资源占用，与内存冒险无关；重叠许可的**唯一**依据是 A-23 的区间冲突闭包〕。`waits_on` 只允许引用**前序**索引、必须无环、被引用 step 必须存在——由 plan validator 校验，违反即 `LITENPU_ERR_BAD_PLAN`。
+     - 约束：**禁止**运行时动态构造依赖或动态调度（保持 v6 单版本、无 JIT、可静态校验）；全部 step 无 `waits_on` 时退化为当前全串行语义（退化形态，不是 ABI 版本变更）。
+     - 理由：MF-16/17 的"去 staging 双拷贝"与 MF-22 的"group batch"本质是重叠；扁平串行 plan 只能省字节、拿不到时间收益。业界对应物：IREE command buffer barrier、XLA async thunk、TensorRT event。
+     - 验收：`test_plan_schedule.py` —— (a) 同一 plan 强制串行与按 `waits_on` 并行派发的**数值结果逐位相等**；(b) 非法 `waits_on`（前向引用/成环/越界/引用缺失）的 plan 干净拒绝；(c) 结构指标"重叠率"见 §5.7；(d) 冲突闭包负向用例（见 A-23）。
+   - **〔增补 A-21〕plan 抽象层次定案（tile 级产物，runtime 不推导 geometry）**: 现文档同时要求"runtime 不推导 geometry"与"emitter 将 plan lower 到 `HWTileDesc`"，二者**不可并存**——lower 出的条数等于 `ceil(M/TILE_M)×ceil(N/TILE_N)×ceil(K/TILE_K)`，那正是 geometry 推导。定案：`ExecutionPlan` 为 **tile 级**——tile 划分在 compiler 侧按 bitstream 的 `TILE_M/N/K`、`SIMD_K`、`LANES_N` 完成并冻结，每条 `COMPUTE_HW` step 携带其所属 tile 的 descriptor 模板与 reloc 区间；runtime **只**做 patch / fire / 校验，不计算 tile 数、tail、stride、padding。连带项：产物与硬件的几何绑定见第 8 条〔增补 A-21〕指纹；包体积与 A-06 预算按 tile 级重算（64B/tile 模板 + reloc 条目，`bert_base` 必须实测后填定上限）。
+   - **〔增补 A-22〕可定位性与枚举闭包**: (a) `tensors[]`/`steps[]` 必须带 `source_op_index:u16` 与可选 name 引用（指向 package 的 `NAMES` section），使 runtime 错误可报"层 / step / tile"三元组——该字段事后加会改 section 布局，故现在定；(b) `lp_step_kind_t` 列表中的"**等**"必须删除并闭合，P4/P5 期间新增 step kind 即该阶段验收失败（§2 约束 13），唯一放行证据是 §5.8 的覆盖率矩阵测试；(c) plan validator 遇到未知 step kind 必须拒绝（`LITENPU_ERR_BAD_PLAN`），**不得**跳过该 step 继续执行。
+   - **〔增补 A-23〕依赖的推导与验证（取代"engine 不冲突即可重叠"）**: 重叠许可必须由**内存区间冲突**决定，而不是由引擎占用决定。定案：
+     - `lp_step_t` 增加 `access[]`：`{ buffer_slot:u16, byte_offset:u32, byte_len:u32, mode:u8 ∈ {READ, WRITE, RW} }`；`buffer_slot` 与 A-17 reloc 的 `bo_slot` **同一编号空间**（access 引用的就是 reloc 能 patch 的那些 BO/arena）。`engine_id` 语义收窄为**资源互斥**（同一引擎的两个 step 不得同时活跃），不再承担正确性。
+     - **compiler 侧**: `waits_on` 由 arena 区间分析**自动推导**（RAW/WAR/WAW 全覆盖）并写入 plan；凡允许重叠的 step 对，其 `access[]` 区间集合必须两两不相交。
+     - **validator 侧**: 独立复核冲突闭包——对任意 step 对 (i, j)，若 j 不在 i 的传递依赖闭包内、且二者允许重叠，则其 `access` 区间不得相交（含 RW 与 READ 的重叠）。违反返回 `LITENPU_ERR_BAD_PLAN` 并报出冲突的 `buffer_slot` 与区间。校验必须**静态、确定性、可在 load 期完成**（interval 排序或 O(n²) 均可，plan 规模有限）。
+     - **禁止**: 只写 `waits_on` 而缺 `access[]`；runtime 自行"补一个等待来保险"（会使重叠率失守且掩盖编译期缺陷）。
+     - 验收：`test_plan_schedule.py` 增加 (d) 构造"WAW/WAR 冲突但无 `waits_on`"的 plan 必须被拒绝并报出具体 `buffer_slot`；(e) 属性测试：随机 plan + 随机区间，断言"validator 拒绝 ⟺ 存在真实冒险"（不重不漏）；(f) 反向证明：把某真实模型 plan 的全部 `waits_on` 清空后，validator 必须**拒绝**（否则说明依赖是写死的串行，而非被推导出来的）。
+   - **〔增补 A-24〕tile 循环内的流水表示（暂存/计算重叠的真正载体）**: A-20 的部分序是 **step 级**，只能表达跨层重叠；主要吞吐来自 **tile 循环内的双缓冲**（DMA 预取 tile i+1 与 compute tile i 重叠），而当前 schema 无任何表示（"双缓冲/预取"只出现在任务描述里）。定案：**compiler 声明、runtime 机械执行**。
+     - `lp_step_t` 中 `kind = COMPUTE_HW` 的 step 可携带 `tile_loop { tile_count:u32, pipe_depth:u8, stages[] }`；`stages[]` 有序，每项 `{ engine_id:u8, lag:u8, access[] }`，`lag` 表示该 stage 作用于 tile `i - lag`（0 = 当前 tile，1 = 上一 tile）。`pipe_depth = 0` 表示不平滑（逐 tile 串行，等价当前语义），典型值 `2`。
+     - **不展开进 `steps[]`**：展开后实例数为 `tile_count × |stages|`，体积不可接受；`tile_loop` 为**声明式**结构，validator 用"单次迭代 + 深度 K"做静态分析（对任意 tile i 检查 stage 间区间冲突与深度相容性）。
+     - runtime 只按 `pipe_depth` 轮转固定 stage、按声明关系推进；**不得**自行决定预取深度、不得重排 stage、不得跨 tile 重新调度（§2 约束 15）。
+     - 预算：`pipe_depth` 决定 tile workspace 需求（≈ K × tile 尺寸），纳入 §5.7 与 A-06 的静态池算式；`pipe_depth` 与 tile buffer 份数不相容（如 K=2 却只分配 1 份）必须由 validator 拒绝。
+     - 验收：`test_tile_pipeline.py` —— (a) 同一模型在 `pipe_depth ∈ {0,1,2}` 下数值**逐位相等**（深度只影响性能）；(b) 深度与 buffer 份数不相容时拒绝；(c) §5.7 的"重叠率"分 **step 级** 与 **tile 级** 两层统计。
+13. **硬切换契约（ADR-0012）**：无 backward compatibility——删除全部 legacy LXSL scheduler/firmware/helper、`LXSLClient`/串口 scheduler parser/transport、旧 job scheduler ABI v2、`software/src`、`software/__init__.py` deprecated helpers（若文件仅剩 legacy helper 则直接删除）、`software/include/litenpu_runtime.h`/`litenpu_scheduler.h`；`setup.py` 不再打包 `software/src`/legacy headers/legacy helper（仅保留生产 `software/pcie_boot_rom/` 及所需 `software/include/litenpu_abi.h`/`litenpu_hal.h`）；无 `--legacy-lxsl`/过渡 LXSL 硬件路径/兼容 shim；legacy URI 别名 `npu_dev://`、`soc://`、`litex://` 在 Phase 3 删除，仅保留 canonical `npu://`（index/BDF 形式）、`baremetal://`、test-only opt-in `mock://`；依赖旧 runtime/LXSL 的 `c_sw`/`migen_sim`/`xsim`/`fpga` harness 路径迁移到新 plan/runtime/mock/emulator 或移除；旧 package v4/v5 不接受、不保留 fallback/fixture，只保留 clean-reject 负向测试。
+   - **〔增补 A-04〕删除时机修订**: 第 13 条的删除动作仍然发生在 Phase 4 之前（Phase 4/5 中"已删除"的引用保持不变），但拆为 **Phase 3A（加法，可独立回滚）** 与 **Phase 3B（删除，受门禁约束）**；Phase 3B 不得早于以下两项通过：**R1**（新 plan/mock runtime 最小垂直切片 0-ULP，不链接 `software/src`）与 **R2**（生产 `baremetal://` / `npu://` 路径板级 smoke）。任一项未通过则**保留旧路径可用**，禁止出现"旧验证路径已删除、新路径未验证"的窗口。详见 Phase 3 目标下的拆分说明与 Phase 3B 章节。**〔执行澄清 E-01/E-02〕**: 原 R2 板级前置门禁由无板卡依赖的仿真生产路径 smoke（R2-SIM：R1 + fast sim/host 生产路径 0-ULP）取代；Phase 8 前不做板级测试，板级验证仅 Phase 8 `V-HW-FINAL`；Phase 3B 仅删除 legacy LXSL/`software/src`/旧 headers/aliases/legacy harness paths，v4/v5 接受路径移除与 v6-only parser/emitter 切换在 Phase 4 随完整 v6 compiler+loader 落地。
+14. **〔增补 A-17〕重定位契约（descriptor 模板 + `lp_reloc_t`，runtime 只做地址绑定）**:
+   - **问题**: `HWTileDesc` 含运行期 BO 地址，编译器无法直接填；若由 runtime 侧的 `cmd/descriptor emitter` 从 plan 语义"lower"出描述符，则 runtime 仍持有 model/op/layout 语义，与 §1.1.4「backend ops 不承载 model/op/layout 语义」及 ADR-0011「runtime 只执行、不推导」冲突。
+   - **定案（对齐 TensorRT relocation list / IREE buffer binding）**: compiler 发射**地址无关**的 `HWTileDesc` 模板（地址字段填占位）＋ `lp_reloc_t` 表：`{ template_byte_offset:u32, bo_slot:u16, bo_byte_offset:u32, width:u8 ∈ {32,64}, kind:u8 ∈ {ABS_BASE, BASE_PLUS_OFFSET}, flags }`。`bo_slot` 索引 plan 的 BO/arena 表；模板与 reloc 表都是 v6 section 的一部分，受 CRC/hash/边界/重叠校验。
+   - **运行期职责**: runtime 只做 (a) **load 期**解析 reloc 为 `(template_offset, bo_handle, offset)` 并校验 `bo_slot` 越界、宽度合法性、目标字节区间是否落在模板内；(b) **submit 期**按当前 BO 基址 patch；(c) 校验"所有 reloc 已解析"（dangling → `LITENPU_ERR_BAD_PACKAGE`）。runtime **不得**从 `tensors[]`/`steps[]` 重新计算 stride/tail/descriptor 字段。
+   - **收益（写入 ADR-0011 的理由）**: package 与设备地址解耦 → 同一 v6 package 可跨进程/跨设备复用，load 后只需重算 reloc；这是 overlay 架构"不重综合 bitstream"在软件侧的对偶。
+   - **归属**: emitter 与 reloc 表发射属 **compiler codegen 层（`IMP-COMP`，Phase 4）**；reloc 应用器与 load 期校验属 **runtime（`IMP-RT`，Phase 4 loader / Phase 5 executor）**。Phase 3A 只冻结头/schema（`litenpu_reloc.h` 或 plan schema 字段）+ property test 骨架。
+   - **〔增补 A-21 交叉引用〕**: 由于 plan 定为 tile 级（第 12 条 A-21），reloc 表按 **tile 组织**（每 tile 一组模板偏移 + reloc 条目），条目数与包体积随 tile 数线性增长；`lp_reloc_t.template_byte_offset` 必须落在所属 tile 的模板区间内，越界校验按 **tile 边界**而非整段模板执行。
+   - **验收**: `test_reloc_contract.py` —— 同一 package 在两个不同 BO 基址下 patch 后执行结果**逐位相等**（地址无关性）；patch 后的描述符与 emulator 参考描述符**逐字节相等**；越界/重复/缺失 reloc 的负向测试全部干净拒绝。
 
 ---
 
 ## 2. 全局硬性约束
 
-1. **禁止慢速 Python `migen.sim` 大图/多样本**：大/中规模、多分布、多样本只用 `ir/emulator/c_sw` 与 C mock backend 测试；RTL 证据用单样本定向 `xsim`；最终板级验证用 FPGA。禁止 `--tiers all`；仅在单测中使用小规模 Migen 仿真。
+1. **禁止慢速 Python `migen.sim` 大图/多样本**：大/中规模、多分布、多样本只用 `ir/emulator` 与 C mock/新 runtime 测试（`c_sw` 若保留，Phase 3 后必须基于新 plan/runtime/mock/emulator 而非 `software/src`）；RTL 证据用单样本定向 `xsim`；最终板级验证用 FPGA 生产路径。禁止 `--tiers all`；仅在单测中使用小规模 Migen 仿真；依赖旧 runtime/LXSL 的 harness tier 在 Phase 3 迁移或移除。
 2. **禁止硬编码绝对路径**：所有新增/修改代码、脚本、测试、文档使用既有环境变量（`LITENPU_BUILD_DIR`、`LITEX_ENV_VIVADO`、`XILINX_VIVADO`、`CC`、`CXX`、`AR`、`PYTHON_BIN`、`LITENPU_SYSFS_PCI_ROOT`、`LITENPU_ORT_LIB`、`LITENPU_ALLOW_MOCK_FALLBACK`、`LITENPU_JTAG_CABLE`、`UART_PORT`、`UART_BAUD` 等）、`env.sh` helpers、`shutil.which` 与相对 `build/`。禁止新增固定设备/系统/工作区路径默认值；已有固定路径默认值在相关 Phase 清理为显式参数或环境变量。
 3. **RTL 冻结**：不修改 `core/`、`soc/integration.py`、TileEngine、CommandRing 描述符布局、CSR 地址/字段。除非用户明确批准，任何触及这些文件的 PR 均验收失败；MF-04/05/06/08/09/10/12/13 仅做软件侧诊断/metadata/handoff。
 4. **所有生成物写入相对 `build/`**（建议 `build/refactor/...`）；不污染源码树，不提交生成 `.onnx`/`.bin`/日志/Vivado 产物。
-5. **一 PR 一类事**：搬迁/拆文件 PR 不改行为；行为/性能修复 PR 不同时大搬家；ABI v6 独立 PR；每 PR 带对应测试与结构指标前后对比。
+5. **一 PR 一类事**：搬迁/拆文件 PR 不改行为；行为/性能修复 PR 不同时大搬家；ABI v6/ExecutionPlan 契约与 legacy 硬删除按 Phase 3 契约/清理 PR、Phase 4/5 行为 PR 分开；每 PR 带对应测试与结构指标前后对比。
 6. **验证 agent 独立**：实现者不得担任同阶段验证者；验证 agent 只读；发现问题必须路由给实现/修复 agent，修复后重新验收直到零错误；不得删测试、放宽断言或静默 skip 关闭缺陷。
 7. **硬件安全**：默认仅易失 SRAM 加载（`--load`），禁止未经明确要求写 SPI flash（`--flash`）；硬件测试严格串行，禁止并发访问同一 JTAG/串口。
-8. **兼容性**：保留旧 package/旧 bitstream fallback 测试；public API/package/UAPI/backend 各自版本化并维护兼容矩阵；opensource 安装可验证（无本地机器路径依赖）。
+8. **单版本与干净拒绝（取代旧“兼容性/旧 package fallback”约束）**：只支持重构后的唯一 package ABI **v6**；compiler 只产出 v6，runtime/emulator/tools 只接受 v6；旧 v4/v5（及未知/未来版本）在解析前干净拒绝（确定错误，如 `LITENPU_ERR_BAD_ABI`），不保留 v4/v5 接受/fallback 路径或接受 fixture，仅保留旧版本拒绝负向测试。禁止 legacy 支持、过渡 LXSL 路径与 `--legacy-lxsl`；canonical URI 仅 `npu://`（index/BDF）、`baremetal://`、test-only opt-in `mock://`，legacy 别名 `npu_dev://`/`soc://`/`litex://` 在 Phase 3 删除（按 A-00 指 Phase 3B）。public API/UAPI/backend vtable 等契约仍各自版本化（独立版本矩阵保留，按各自规则干净拒绝不兼容版本）；opensource 安装可验证（无本地机器路径依赖、无 legacy 模块）。**〔执行澄清 E-02/E-04 实施分界〕**：Phase 2 保留当前 v5 baseline 测试；Phase 3A 交付 v6 schema/validator + v4/v5 clean-reject 负向测试；Phase 3B 删除 legacy/别名（不删 v4/v5 接受路径）；Phase 4 随完整 v6-only compiler+loader 移除 v4/v5 接受路径并完成端到端 clean-reject；目标 Phase 8 前达成 v6-only。
+9. **〔增补 A-05〕独立 oracle 冻结（禁止并入共享实现）**: 0-ULP 的可信度来自**多个独立实现互证**。`compiler/emulator.py`（numpy 实现，2576 行）+ 冻结 golden 语料是 Phase 4/5 的验收基准，必须满足：(a) **不得** import 或复用 Phase 5 的 `driver/common/layout/` primitives、cmd/descriptor emitter；(b) 期望值**不得**由 compiler 共享 layout 代码生成——golden 语料的期望值由 numpy oracle 生成一次并冻结到 `test/golden/`，更新必须走显式 re-freeze PR + 人工复核；(c) Phase 3B 删除 `software/src`（C 参考实现）后，numpy oracle 成为唯一独立实现，`V-SIM-P4` / `V-SIM-P5` 必须保留并报告其对照结论。**禁止**以"runtime 与 emulator 共用 layout 代码所以结果一致"作为通过证据。
+10. **〔增补 A-06〕plan / descriptor 资源预算**: `ExecutionPlan` 的 `tensors[]` / `steps[]` 落在 package 并常驻内存，bare-metal / RV32 静态池场景是**新增**开销。要求：代表性模型（`resnet18` / `mobilenetv3_small` / `bert_base`）的 plan 字节数、descriptor 数、step 数纳入 `tools/capture_structural_baseline.py` 结构基线并设**硬上限**；裸机 profile 必须给出静态池容量算式与最坏用例；超预算视为该阶段验收失败（**不是**"后续优化项"）。
+11. **〔增补 A-07〕破坏性删除门禁**: 任何"删除 + 替代"型 PR，必须同 PR 或前置 PR 提供**可执行的替代路径 + 通过证据**；`ORCH` 在合并删除前确认替代路径的测试在 `experimental` 上为绿。禁止"先删后建"。本条覆盖 Phase 3B 与 Phase 8 的全部清理项。
+12. **〔增补 A-08〕性能/结构项必须有数值目标**: MF-14/15/16/17/22/23/24/25 等性能项，出口条件不得只写"改善"。执行前由 `ORCH` 依据 P0 baseline 填定目标（cycles / GOPS / copy-passes / alloc 次数 / BO 数 / ioctl 次数）；**未填目标 = 门禁未定义 = 该阶段不可 PASS**。目标表与填法见 §5.7。
+13. **〔增补 A-22〕step kind 闭包**: `lp_step_kind_t` 在 Phase 3A 冻结后即为**闭合集合**；P4/P5/P6/P7 期间新增 step kind 视为该阶段验收失败（需重开 ADR 修订并显式记录，不得顺手加）。唯一放行证据是 §5.8 的覆盖率矩阵：`test/model_matrix` 的每个算子必须能表达为既有 step 序列。
+14. **〔增补 A-20〕plan 编写的并发纪律**: 编译器生成的 `steps[]` 必须显式声明 `engine_id` 与 `waits_on`；缺省 `waits_on` 表示"依赖上一个 step"（保守串行），**不表示"可任意并行"**。runtime 侧禁止插入隐式同步或隐式并行（不得"顺手合并"相邻 step，也不得为省事全串行化——后者会使 §5.7 的重叠率目标失守）。
+15. **〔增补 A-23/A-24〕依赖与流水的所有权**: 依赖关系（`waits_on`）、并发许可、tile 循环的 `pipe_depth` 与 stage 结构**全部由 compiler 决定并写入 plan**；runtime 只机械执行与静态校验。禁止 runtime 侧调整深度、重排 stage、补插等待，也禁止在 runtime 里出现任何"为安全起见串行化"的降级开关（如需降级排障，必须是显式的 test-only 编译开关并在报告中标注）。
 
 ---
 
@@ -116,16 +263,16 @@
 | Agent ID | 职责 |
 |---|---|
 | `ORCH` | Orchestrator：拆分/派发任务、冻结候选 commit、汇总验证、路由缺陷、阶段门禁；不直接改代码 |
-| `IMP-BUILD` | 构建、source manifest、`setup.py`/打包、目录/文档/legacy 清理、路径卫生 |
-| `IMP-ARCH` | 架构契约、public/internal 头、ABI/package/UAPI/capability spec、ADR/文档 |
-| `IMP-COMP` | compiler frontend/pass pipeline、geometry/capabilities、diagnostics、packer |
-| `IMP-RT` | `driver/common` runtime core（device/model/session/runner/slot/BO/cmd/fallback/weight pack/profile） |
+| `IMP-BUILD` | 构建、source manifest、`setup.py`/打包、目录/文档/legacy 硬删除与清理、路径卫生 |
+| `IMP-ARCH` | 架构契约、public/internal 头、ABI/package/plan/UAPI/capability spec、ADR/文档 |
+| `IMP-COMP` | compiler frontend/pass pipeline（含 `layout_normalize`/plan builder 契约）、geometry/capabilities、diagnostics、packer |
+| `IMP-RT` | `driver/common` runtime core（device/model/session/runner/slot/BO/cmd/fallback/weight pack/profile、plan validator/executor）与 pure layout primitives 模块（与 `IMP-COMP` 共同契约） |
 | `IMP-ADP` | ONNX Runtime / ExecuTorch runtime adapter 与 partitioner |
-| `IMP-PLAT` | Linux backend、kernel core/bus、UAPI、bare-metal backend/main、firmware 兼容 |
-| `IMP-TEST` | test harness、回归测试、profiling/CI/结构指标工具、测试 fixture |
+| `IMP-PLAT` | Linux backend、kernel core/bus、UAPI、bare-metal backend/main、Boot ROM (`software/pcie_boot_rom`) 集成 |
+| `IMP-TEST` | test harness、回归测试、布局代数/plan 契约测试、profiling/CI/结构指标工具、测试 fixture |
 | `V-STATIC-Pn` | 第 n 阶段静态代码验收 agent（只读，逐 diff/逐文件正确性/有效性/逻辑检查） |
 | `V-SIM-Pn` | 第 n 阶段仿真/主机测试验收 agent（只读，执行快速测试矩阵并审查 skip） |
-| `V-HW-FINAL` | 最终硬件验收 agent（Phase 7 执行板级测试，也负责硬件缺陷复验） |
+| `V-HW-FINAL` | 最终硬件验收 agent（Phase 8 执行板级测试，也负责硬件缺陷复验） |
 
 ### 3.2 每阶段验收协议（强制）
 
@@ -138,13 +285,13 @@
    - 修复者补回归测试并修复；
    - 重新交给验证 agent 复验；循环直到零错误；涉及跨模块修改时静态与仿真验证都需重跑。
 4. 验证 agent 不得自行修改代码；不得通过删减测试/放宽断言/忽略 skip 关闭缺陷。
-5. 阶段报告必须由 `V-STATIC-Pn` 与 `V-SIM-Pn` 同时 PASS 后，`ORCH` 才能进入下一阶段。Phase 7 增加 `V-HW-FINAL`，其结果必须为 PASS（无板卡/无工具时只能 `BLOCKED`，不能视作通过）。
+5. 阶段报告必须由 `V-STATIC-Pn` 与 `V-SIM-Pn` 同时 PASS 后，`ORCH` 才能进入下一阶段。Phase 8 增加 `V-HW-FINAL`，其结果必须为 PASS（无板卡/无工具时只能 `BLOCKED`，不能视作通过）。
 
 ---
 
 ## 4. 分阶段执行计划
 
-> Phase 3 与 Phase 4 可在 Phase 2 契约冻结后并行推进，但 ABI v6/loader 改动作为独立 PR 串行合并。每阶段可独立回滚。
+> **Phase 顺序（重编号后）**: Phase 3（Tensor/Layout 契约、ExecutionPlan 与 hard cutover）是 Phase 2 契约冻结后的强制门禁；Phase 3 完成后，Phase 4（compiler）与 Phase 5（runtime core）可在契约/接口冻结基础上并行推进（ABI v6/plan schema 写入与 loader/runner 行为 PR 需串行合并以免破坏契约）；Phase 6 adapter、Phase 7 kernel/backend/bare-metal 按依赖推进；Phase 8 收尾与最终硬件验收。每阶段可独立回滚〔增补 A-11 修订：**Phase 3B（legacy 硬删除）为例外**——回滚需 `git revert` 删除提交并重跑 R1 + R2-SIM（E-01 取代原 R2 板级门禁）证明旧路径仍可用；Phase 3A 与其余阶段保持可独立回滚〕。另〔增补 A-10；E-01/E-02 修订〕：Phase 3 拆分为 3A（加法）/ 3B（删除），3B 受 R1（新 plan/mock runtime 垂直切片 0-ULP）与 **R2-SIM**（仿真/主机生产路径 smoke，无板卡依赖）门禁约束，未通过时**不得**启动 3B；**Phase 8 前不做任何板级测试**（板级仅 Phase 8 `V-HW-FINAL`）；v4/v5 package 接受路径移除+v6-only parser/emitter 切换在 Phase 4 随完整 v6 compiler+loader 落地（3B 只删 legacy）。
 
 ### Phase 0 — 基线、护栏与 MF-01/02 收口（预计 3–5 天）
 
@@ -165,125 +312,264 @@
 
 ### Phase 1 — Legacy 隔离与 backend/build 裁剪（预计 1–2 周）
 
-**目标**: 降低生产代码/构建面，先解耦依赖再隔离旧栈，保持过渡期硬件验证可用。
+> **Superseded note（Phase 3 硬切换，ADR-0012）**: 本节记录的是已完成的 Phase 1 历史隔离/裁剪结果；其中“legacy 仅隔离并保持过渡链路可用/标记 deprecated 待后续迁移”的陈述已被 Phase 3 硬切换取代。Phase 3 直接删除全部 legacy LXSL/`software/src`/旧 runtime/scheduler 头/helper/旧 job scheduler ABI v2，无 `--legacy-lxsl`/过渡 LXSL 硬件路径；仅保留 production `software/pcie_boot_rom/` 与所需 `software/include/litenpu_abi.h`/`litenpu_hal.h`；legacy URI 别名 `npu_dev://`/`soc://`/`litex://` 在 Phase 3 删除，canonical 仅 `npu://`（index/BDF）、`baremetal://`、test-only opt-in `mock://`。原 Phase 1 的 `V-STATIC-P1`/`V-SIM-P1` 标签与已完成状态不变。
 
-**结构实现结果（已落地，按当前仓库状态核对）**:
-- Backend 策略（ADR-0004）: Linux 生产仅保留 `driver/backends/backend_npu_dev.c`（`npu://`、`npu_dev://`、`npu://<index/BDF>`）；`driver/backends/backend_linux_uio.c`（`uio://`/`linux_uio://`/`devmem://`）与 `driver/backends/backend_pcie.c`（`pcie://`/`pcie_linux://`）已**直接删除**（非可选开关），其注册/工厂声明/weak hooks/自动探测项/帮助文案同步移除；裸机 `backend_baremetal.c` 保留，规范 URI `baremetal://`，`soc://`/`litex://` 作为别名在 `driver/common/litenpu_bo.c` 汇聚到同一 ops 表；`backend_mock.c` + `mock_tile_exec.c` 仅测试/bench 通过 `LITENPU_ENABLE_MOCK_BACKEND=1` 显式编译并注册，默认生产库不包含、不注册 `mock://`。
+**目标**: 降低生产代码/构建面，先解耦依赖再隔离旧栈，保持过渡期硬件验证可用（历史目标；过渡链路保留已被 Phase 3 取代）。
+
+**结构实现结果（已落地，按当前仓库状态核对；legacy 隔离/过渡部分标注见上）**:
+- Backend 策略（ADR-0004；URI 别名部分被 ADR-0012 修订）: Linux 生产仅保留 `driver/backends/backend_npu_dev.c`（`npu://`、`npu_dev://`、`npu://<index/BDF>`；**Phase 3 后续删除 `npu_dev://` 别名，仅 canonical `npu://` index/BDF**）；`driver/backends/backend_linux_uio.c`（`uio://`/`linux_uio://`/`devmem://`）与 `driver/backends/backend_pcie.c`（`pcie://`/`pcie_linux://`）已**直接删除**（非可选开关），其注册/工厂声明/weak hooks/自动探测项/帮助文案同步移除；裸机 `backend_baremetal.c` 保留，规范 URI `baremetal://`，`soc://`/`litex://` 作为历史别名在 `driver/common/litenpu_bo.c` 汇聚到同一 ops 表（**Phase 3 删除这两个别名，仅 canonical `baremetal://`**）；`backend_mock.c` + `mock_tile_exec.c` 仅测试/bench 通过 `LITENPU_ENABLE_MOCK_BACKEND=1` 显式编译并注册，默认生产库不包含、不注册 `mock://`。
 - Source manifest: `driver/sources.mk` 已新增并作为 common/backend/kernel shared 源列表的唯一 manifest；`driver/Makefile`、`demo/baremetal/Makefile`、`driver/kernel/Makefile` 已 include 消费；`demo/pcie_linux/Makefile` 将其列为 driver 依赖并继续委派 `driver/Makefile`；`setup.py` 的 `litenpu.driver` package_data 已包含 `sources.mk` 并有护栏测试。`driver/Makefile` 已使用按模式分离的对象目录（`obj`/`obj_mock`）与模式 stamp，保证同一 `OUT_DIR` 不 `clean` 切换 `LITENPU_ENABLE_MOCK_BACKEND` 时 `.a/.so` 与 `linux_backends_init.o` 均匹配当前模式。test/profiling C 构建列表仍保留显式 test-only 列表，待后续迁移。
-- Legacy LXSL 隔离: 固件从 `test/baremetal_lxsl/firmware/` 迁移到 `firmware/legacy_lxsl/firmware/`（旧 `test/baremetal_lxsl/` 已移除）；构建 helper 从 `software/__init__.py` 迁移到 `deploy/legacy_lxsl.py`（`setup.py` 打包 `litenpu.deploy`，helper Python 文件随包安装，但 `firmware/legacy_lxsl/firmware/` 固件源不打包），`firmware/legacy_lxsl/__init__.py` 为过渡 shim；`software/__init__.py` 不再导出 firmware builder/dir，`setup.py` 不再打包 `litenpu.test.baremetal_lxsl` 及其固件；`software/src` 已标记 deprecated，保留至 Phase 4 迁移完成；`deploy/build_hw.py`、`deploy/bundle.py`、`deploy/transport.py`、`bench/analyze_bottlenecks.py`、`test/harness/backends.py`、`test/harness/cli.py`、`test/harness/__init__.py`、`test/README.md` 已更新引用/LEGACY 标注，deploy/bench/harness 过渡路径记录于 `doc/COMPATIBILITY.md` 第 4 节；`software/pcie_boot_rom/` 及其依赖的 `software/include/` 头保留。
+- Legacy LXSL 隔离（**历史状态，已被 Phase 3 硬删除取代**）: Phase 1 曾将固件从 `test/baremetal_lxsl/firmware/` 迁移到 `firmware/legacy_lxsl/firmware/`（旧 `test/baremetal_lxsl/` 已移除）；构建 helper 从 `software/__init__.py` 迁移到 `deploy/legacy_lxsl.py`；`software/src` 曾标记 deprecated 并保留至 Phase 4 迁移。**Phase 3 硬切换**：直接删除 `firmware/legacy_lxsl/`、`deploy/legacy_lxsl.py`、`software/src`、`software/__init__.py` deprecated helpers、`software/include/litenpu_runtime.h` 与 `litenpu_scheduler.h`，以及 LXSLClient/串口 scheduler parser/transport、旧 job scheduler ABI v2 与 deploy/bench/harness LXSL 路径；无过渡 shim/无 `--legacy-lxsl`。仅保留 production `software/pcie_boot_rom/` 及其依赖的 `software/include/litenpu_abi.h`/`litenpu_hal.h`。`doc/COMPATIBILITY.md` 第 4 节已改写为 Phase 3 hard removal/no transitional 契约。
 - 文档与打包: 新增 `doc/adr/0004-backend-uri-policy.md`、`doc/COMPATIBILITY.md`；更新 `doc/ARCHITECTURE.md`、`doc/PRODUCTION_INVENTORY.md` 与本节。`docs/api_software.md`、顶层 `README.md`、test/profiling 与 driver/demo 文档/帮助文案中已删除 backend/旧 URI 的遗留引用，Phase 1 测试/文档清理已收口；DTS 文档已统一为单个合并 `litex,npu` 节点；权威文档无绝对路径。
 - Adapter/示例: `adapters/onnxruntime/litenpu_ort_custom_op.c`、`adapters/executorch/litenpu_et_backend.cpp`、`driver/tools/litenpu_diag.c`、`driver/common/litenpu_session.c`、`demo/README.md`、`demo/pcie_linux/*`、`demo/riscv_linux/*` 自动探测/帮助文案已更新为 `npu://`/`baremetal://`，mock 标注为 opt-in 测试构建；host POST `demo/app_common/post_host_main.c` 默认 URI 已改为生产安全的 `npu://`（帮助明确 `mock://` 需显式 `--uri mock://` 与 mock-enabled library）；`demo/zynq_linux/build.sh`/`demo/pcie_linux/build.sh` 已透传 `LITENPU_ENABLE_MOCK_BACKEND`；行为保持兼容。
 
 | Agent | 任务（Phase 1 更新） | 交付物 |
 |---|---|---|
-| `IMP-BUILD` | 已解除 `software/__init__.py` 和 `setup.py` 对 `test/baremetal_lxsl/firmware` 的生产包依赖；固件隔离至 `firmware/legacy_lxsl/firmware/`，helper 移至 `deploy/legacy_lxsl.py`（`litenpu.deploy` 安装 helper Python 文件，但固件源不打包）；更新 deploy/bench/harness 引用并标注 LEGACY；标记 `software/src` deprecated（保留至 Phase 4）；保留 `software/pcie_boot_rom` 与 `software/include`；新增 `driver/sources.mk` 覆盖 driver/kernel/bare-metal 共享源列表并加入 `setup.py` `litenpu.driver` package_data；`driver/Makefile` 模式切换构建正确且由护栏测试覆盖；`setup.py`/`test/README.md`/权威文档/`docs/api_software.md`/`README.md` 已更新，遗留引用清理完成 | legacy 解耦与隔离、source manifest、打包/文档更新（已完成） |
-| `IMP-PLAT` | 已使默认 Linux 构建仅含 `backend_npu_dev.c` + Linux platform glue；按 ADR-0004 删除 `backend_linux_uio.c`/`backend_pcie.c` 及注册/头声明/weak hooks；`backend_mock.c` 仅 `LITENPU_ENABLE_MOCK_BACKEND=1` 测试/bench 可见；裸机 `baremetal://` + `soc://`/`litex://` 别名汇聚同一 ops；注册集中在 `linux_backends_init.c`（完整 versioned registry 留 Phase 2） | 精简默认构建与显式 opt-in mock / 删除 legacy backend |
-| `IMP-ADP` | 已更新 adapter/demo/driver/common 对自动探测列表、legacy URI 与 opt-in mock 的引用（行为不变）；host POST 默认 URI 改为生产安全 `npu://`；driver/help 设备节点路径文案清理完成 | 调用点更新 |
-| `IMP-TEST` | 更新 harness/bench/deploy 引用与 `test/README.md` 文件地图/tier 说明；新增/完成 source-list 一致性检查、legacy 引用检查、构建变体/模式切换/打包资源护栏测试；已清理已删除 legacy backend/`test/baremetal_lxsl` 的旧测试引用；保留并验证过渡期硬件验证路径 | 测试与文档更新（清理完成） |
+| `IMP-BUILD` | 已解除 `software/__init__.py` 和 `setup.py` 对 `test/baremetal_lxsl/firmware` 的生产包依赖；历史隔离动作：固件隔离至 `firmware/legacy_lxsl/firmware/`，helper 移至 `deploy/legacy_lxsl.py`，标记 `software/src` deprecated（**Phase 3 硬删除取代该隔离**：上述 legacy 路径/helpers/headers 全部删除，不打包/不保留过渡）；保留 `software/pcie_boot_rom` 与 `software/include/litenpu_abi.h`/`litenpu_hal.h`；新增 `driver/sources.mk` 并加入 `setup.py` `litenpu.driver` package_data；`driver/Makefile` 模式切换构建正确且由护栏测试覆盖；`setup.py`/`test/README.md`/权威文档/`docs/api_software.md`/`README.md` 已更新 | legacy 解耦与历史隔离（已完成；后续删除归 Phase 3）、source manifest、打包/文档更新 |
+| `IMP-PLAT` | 已使默认 Linux 构建仅含 `backend_npu_dev.c` + Linux platform glue；按 ADR-0004 删除 `backend_linux_uio.c`/`backend_pcie.c` 及注册/头声明/weak hooks；`backend_mock.c` 仅 `LITENPU_ENABLE_MOCK_BACKEND=1` 测试/bench 可见；裸机 `baremetal://` + `soc://`/`litex://` 历史别名汇聚同一 ops（**Phase 3 删除别名，canonical 仅 `npu://`/`baremetal://`/opt-in `mock://`，见 ADR-0012**）；注册集中在 `linux_backends_init.c`（完整 versioned registry 留 Phase 2） | 精简默认构建与显式 opt-in mock / 删除 legacy backend |
+| `IMP-ADP` | 已更新 adapter/demo/driver/common 对自动探测列表、legacy URI 与 opt-in mock 的引用（行为不变；legacy 别名在 Phase 3 删除）；host POST 默认 URI 改为生产安全 `npu://`；driver/help 设备节点路径文案清理完成 | 调用点更新 |
+| `IMP-TEST` | 更新 harness/bench/deploy 引用与 `test/README.md` 文件地图/tier 说明；新增/完成 source-list 一致性检查、legacy 引用检查、构建变体/模式切换/打包资源护栏测试；已清理已删除 legacy backend/`test/baremetal_lxsl` 的旧测试引用；Phase 1 曾保留并验证过渡期硬件验证路径（**Phase 3 硬删除其后不再保留过渡路径，迁移/移除旧 harness tier**） | 测试与文档更新（清理完成；过渡路径后续删除） |
 | `V-STATIC-P1` | 生产代码无 LXSL/旧调度器引用；`pcie_boot_rom` 保留且头依赖清晰；source manifest 唯一且与 Makefile/setup.py 一致；无绝对路径；无 RTL 修改 | 静态验收报告 |
 | `V-SIM-P1` | 构建矩阵：默认/可选 Linux 用户态库、host mock/test 构建、bare-metal RV32 交叉编译检查、受影响 compiler/emulator/c_sw 0-ULP；记录 skip；不使用大图 `migen.sim` | 仿真验收报告 |
 
-**出口条件**: 默认生产构建不含 LXSL/重复 scheduler/legacy backend；旧路径仅显式测试/legacy 开关使用；硬件验证过渡路径仍可用；所有目标可编译；文档明确 production/test/legacy 边界。上述测试/文档清理项已在本阶段清零。
+**出口条件（历史 Phase 1 出口；legacy/过渡语句已被 Phase 3 硬切换取代）**: 默认生产构建不含 LXSL/重复 scheduler/legacy backend；Phase 1 完成时旧路径仅显式测试/legacy 开关使用、硬件验证过渡路径可用；所有目标可编译；文档明确 production/test/legacy 边界。**Phase 3 修订后目标状态**：无 legacy 开关/过渡路径，legacy LXSL/`software/src`/旧 headers/别名/legacy harness paths 在 Phase 3B 删除（保留 `software/pcie_boot_rom/` 与 `software/include/litenpu_abi.h`/`litenpu_hal.h`），v4/v5 接受路径在 Phase 4 随 v6-only compiler+loader 切换移除并 clean-reject（E-02）；仅保留生产 `npu://`/`baremetal://` 路径与 test-only opt-in `mock://`。
 
 ---
 
 ### Phase 2 — 契约与状态所有权定稿（预计 1–2 周，拆文件硬前置）
 
-**目标**: 定义边界/接口/语义，避免拆完仍耦合。
+**目标**: 定义边界/接口/语义，避免拆完仍耦合。**Phase 2 修订（ADR-0011/0012 + E-03）**：不冻结 legacy/v4-v5 兼容；Phase 2 契约与新增 Phase 3 tensor/layout/ExecutionPlan/v6-only/hard-cutover 契约一致，旧 §1.3 中 v4/v5/v6 兼容矩阵、legacy 隔离/过渡与旧 ABI 条款均被取代（历史交付文本保留并标注）；**Phase 2 冻结公开 opaque `litenpu_context_t` handle typedef + ADR-0007 完整 API shape/thread-safety matrix（完整行为 Phase 5）**；A-03 spec 生成器（`spec/` + `tools/gen_contracts.py --check` + tamper test）为 Phase 2 出口交付物。
+
+**契约冻结与当前实现状态（Phase 2 文档/ADR 交付，按当前仓库核对；受 ADR-0011/0012 修订的条目见标注）**:
+- **已落地的契约文档**（`doc/`、`doc/adr/` 权威文档；Phase 2 文档收口已完成，不改生产代码/测试）:
+  - `doc/adr/0005-public-api-and-internal-headers.md`: `litenpu.h` 仅稳定高层 API；`litenpu_linux_init()` 声明移入内部 `litenpu_linux.h`、符号保留导出 + 运行时自动注册；内部头按 `types/backend/package/session/runner/bo/cmd/scheduler/profile/context` 组织；仅公开头安装；public struct 布局/保留字段策略；公开 opaque `litenpu_context_t` typedef（Phase 2 出口要求）；自包含 C/C++ 编译测试。
+  - `doc/adr/0006-backend-ops-contract-and-registry.md`: `litenpu_backend_ops_t` 版本化 vtable/编译期契约、完整 ops 语义覆盖（init/open/close/caps/alloc/free/import/export/map/unmap/sync_range/submit/wait/fence/poll/cancel/reset/stats/error）、显式 link-time registry（去除散落 weak 发现为目标的迁移）、独立 backend 错误命名空间 `-1000..-1999`、kernel delegation 信任边界、mock 仅 opt-in；当前树 v1 12-slot 布局/static assert 已落地，完整 ops/registry 行为 Phase 2/5。
+  - `doc/adr/0007-context-ownership-and-threading.md`: `litenpu_context_t` = 公开 execution context（`slot` 仅内部实现名、`runner` 内部 plan executor）；device/model/session/runner/slot 上下文所有权/生命周期、模型 load 后不可变、baked/stream descriptor 分离/引用计数/pin/orphan、async/batch/multi-step/fence 顺序、超时/取消/错误传播/销毁在途语义、每对象线程安全矩阵与目标测试名、context 间并发安全/同 context 并发返回 `LITENPU_ERR_BUSY`/无显式 stream、session 作为 1-context 稳定糖、`copy_pkg_blob` 生命周期区分、隐藏全局（`g_static_*`/`preferred_core`）迁移、bare-metal static vs hosted hooks 两 profile 及 `getenv`/weak hooks 迁移。
+  - `doc/adr/0008-allocator-bo-and-range-sync.md`: runtime metadata pool、device/BO memory allocator（对齐/OOM/容量/map/import/export/cache 属性/DMA）、context/slot workspace arena suballocator、`litenpu_bo_sync_range` 精确范围与 backend coherency 契约、in-flight pinning、model load 设备内存准入（A-22，含多模型驻留预算/回收/mmap 复用）、static vs hosted 容量配置。
+  - `doc/adr/0009-kernel-uapi-validation-and-bus-ops.md`: UAPI version/query/size/reserved/fixed-width/32-64 位布局快照、kernel 对 descriptor/BO handle/地址范围校验的信任边界（不含 model/session/runner/compiler 语义）、最小共享 descriptor/validation 契约、窄 bus ops（probe/map/irq/dma/h2c-c2h/reset/cache/MSI）、user/kernel 头一致。
+  - `doc/adr/0010-package-plan-diagnostics-and-abi-versioning.md`（**已由 ADR-0012 修订为 v6-only/no v4-v5 fallback，并由 ADR-0011 补充 ExecutionPlan/tensor layout/quant 契约**）: 独立版本矩阵（public C API/package ABI **v6-only**（当前树 v5 基线为历史；v4/v5 干净拒绝；实施分界见 E-02：Phase 3A schema/validator + clean-reject 负向测试、Phase 4 实际切换移除接受路径）/plan+`CompileDiagnostics` schema v1/backend vtable/kernel UAPI/HW descriptor+CSR）、compiler/runtime 冻结计划职责划分（runtime 不再推导 geometry/layout）、`common.py` 与 `compiler/geometry.py`/`capabilities.py`/`diagnostics.py` 契约 API、A-03 单一 geometry/capabilities 常量 spec 生成器（Phase 2 出口交付物）、v6 section directory/TLV 承载 ExecutionPlan/tensor layout/quant/reloc + 常量 section 约束（bounds/overlap/hash/CRC、旧 v4/v5 clean reject、区分 constant-fold/zero-weight GEMM 拒绝与合法全零权重）；**`CompileDiagnostics` 派生 ratio（`effective_ratio`/`padded_ratio`/`padding_ratio`/`padded_to_effective_ratio`）为计算属性，不得序列化，`from_dict` 必须拒绝**（当前 `compiler/diagnostics.py` **已对齐**：`to_dict` 不再包含派生 ratio、`from_dict` 明确拒绝；`test_capability_matrix.py` 10/10 通过守护回归）。历史 Phase 2 文本中的 v4/v5 接受/fallback 与旧 reader 兼容要求已作废。
+  - **Phase 3 新增/修订契约 ADR**（已在 Phase 2 文档收口中落盘，供 Phase 3A 冻结/验证）:
+    - `doc/adr/0011-tensor-layout-execution-plan-contract.md`: canonical tensor/layout 契约 `lp_tensor_desc_t`/`lp_layout_kind_t`/`lp_quant_desc_t`/memory spans、不可变 compiler-emitted tile 级 `ExecutionPlan`（`tensors[]`/有序 `steps[]`/closed `lp_step_kind_t`/memory-plan/diagnostics）、address-free `HWTileDesc` 模板 + `lp_reloc_t`、单 plan 基数（`LITENPU_ERR_PLAN_COUNT`/`PLAN_DIRECTORY` 预留）、`engine_id`/`waits_on[]`/`access[]` 冲突闭包、声明式 `tile_loop{tile_count, pipe_depth, stages[]}`、`source_op_index`/`NAMES`、compiler `layout_normalize` pass + plan builder 冻结全部 layout/stride/tail/padding/prepack/quant、纯 layout primitives 模块（`driver/common/layout/`，typed deterministic side-effect-free API）、`session_io` 唯一边界、禁止动态 hook/callback（仅闭合 enum/static const table），v6-only 集成；Phase 3A 仅 skeleton/property/validation/boundary lint，完整行为在 Phase 4/5。
+    - `doc/adr/0012-hard-legacy-removal-and-single-package-abi.md`: hard cutover 无 backward compatibility；单版本 package ABI v6 only（v4/v5 clean reject；E-02：Phase 3B 只做 legacy 硬删除，v4/v5 接受路径移除+v6-only parser/emitter 切换在 Phase 4 随完整 v6 compiler+loader 落地）；Phase 3B 硬删除 legacy LXSL scheduler/固件/helper/LXSLClient/串口 scheduler parser/transport/job scheduler ABI v2/`software/src`/旧 runtime+scheduler headers/旧别名/legacy harness paths，无 `--legacy-lxsl`/过渡硬件路径；仅 canonical URI `npu://`（index/BDF）、`baremetal://`、test-only opt-in `mock://`；保留 `software/pcie_boot_rom/` 与 `software/include/litenpu_abi.h`/`litenpu_hal.h`；Phase 3B 门禁由 R1 + R2-SIM 仿真生产路径 smoke 构成（E-01，无板卡依赖；板级测试仅 Phase 8 `V-HW-FINAL`）。
+  - `doc/adr/0003-docs-and-legacy-tracking.md`、`doc/adr/0004-backend-uri-policy.md`（修订/被取代说明：legacy 隔离→Phase 3B 硬删除；URI 别名 Phase 3B 删除）。
+  - `doc/ARCHITECTURE.md`、`doc/COMPATIBILITY.md`、`doc/PRODUCTION_INVENTORY.md` 已同步更新契约矩阵、版本支持矩阵、header/module 契约、tensor/layout/ExecutionPlan 设计、Phase 3 硬切换契约与重编号后的阶段清单；`docs/api_software.md` 与 `demo/riscv_linux/README.md` 已修复过时头路径/内部 API 表述。
+- **当前树中已核对落地的 Phase 2 文件（属其他实现 agent 的并行工作，非本文档 agent 修改）**:
+  - `compiler/geometry.py`（`GeometryRules`/`geometry_for_hw`/`validate_geometry`、W4 group rules 等，含 geometry edge 修复）、`compiler/capabilities.py`（`FeatureBit`/`OperatorCapability`/`FUSION_REQUIREMENTS`/`required_feature_for_op`/`operator_supported` 等，现有 lowering 谓词惰性包装，含 fused-LUT 规则修复）、`compiler/diagnostics.py`（`SCHEMA_VERSION = 1`、`ExecutionClass`、`LayerDiagnostic`、`CompileDiagnostics`、`summarize_layers`/`summarize_diagnostics`/`validate_diagnostics`；仅契约 scaffolding，不改 CLI/包 metadata 输出）；`compiler/__init__.py` 导出 `geometry`/`capabilities`/`diagnostics`；`test_capability_matrix.py` 10/10 通过验证契约。**当前 `diagnostics.py` 已按 ADR-0010 对齐：派生 ratio 仅在 summary/属性计算，不出现在 `to_dict`，`from_dict` 明确拒绝**（已核对）。
+  - `spec/capability_geometry.json` + `tools/gen_contracts.py` + 生成物 `compiler/_contract_gen.py`、`driver/include/internal/litenpu_capability_gen.h`、`driver/kernel/include/uapi/litenpu_contract_gen.h` 已落盘；`python3 tools/gen_contracts.py --check` 当前退出码 0；`test/test_abi_compat.py::test_09_contract_generator_check_and_tamper_gate` 与 `test/test_capability_matrix.py::test_06_spec_generator_single_source_and_tamper_gate` 均覆盖 tamper 反向测试并通过（`test_abi_compat.py` 10/10、`test_capability_matrix.py` 10/10，combined 20/20 全绿）。
+  - `test/test_abi_compat.py`（10/10 通过）覆盖 public header 自包含 C/C++ 编译、ABI 快照、`litenpu_context_t` typedef、`litenpu_linux_init` 移除/自动注册、符号导出、内部头组合、backend ops/profile 契约、当前 v5/v4 package 接受与损坏拒绝、A-03 `--check`/tamper 反向测试；`test/test_capability_matrix.py`（10/10 通过）覆盖 geometry/capabilities/diagnostics/spec/contract boundaries（含 fused-LUT/geometry edge 与跨语言常量、RTL 只读对照）。
+  - `driver/include/litenpu.h`：移除 `litenpu_linux_init()` 公开声明；保留字段加 ABI 兼容说明注释/布局不变；opaque handle typedef guards；**公开 opaque `litenpu_context_t` typedef 已加入（`litenpu.h`，完整 context API/行为 Phase 5，shape 见 ADR-0007）**；`driver/backends/linux_backends_init.c` 将定义标记 `LITENPU_API`，`driver/include/internal/litenpu_linux.h` 作为内部声明并标注自动注册；`driver/common/litenpu_bo.c` 通过内部头引用（`LITENPU_LINK_LINUX_BACKENDS` 静态链接保留）；`test/c_fixtures/phase2_abi_check.c` 公共 ABI 布局快照已存在。
+  - `driver/include/internal/litenpu_package.h`（package ABI schema/helpers 从 `litenpu_hw_regs.h` 拆出；`hw_regs.h` 保留兼容 include）、`driver/include/internal/litenpu_bo.h`（BO/device 契约从 `litenpu_driver.h` 拆出，driver header 作为兼容 umbrella）、`driver/include/internal/litenpu_profile.h`（默认 no-op profiling hooks/counters schema v1）、`driver/include/internal/litenpu_context.h`（opaque context handles、context roles、descriptor ownership/thread-safety enums 与所有权契约文档；零运行时/ABI 行为变更）。
+  - `driver/include/internal/litenpu_backend.h`：新增 `LITENPU_BACKEND_OPS_ABI_VERSION = 1u`、`LITENPU_BACKEND_OPS_PTR_FIELDS = 12u`、`LITENPU_BACKEND_OPS_STRUCT_SIZE` 及固定 vtable 布局 static assert（完整 ops/registry/错误命名空间属 Phase 5 实现/硬化；Phase 2 已冻结契约）。
+  - 上述变更均为并行实现 agent 正在工作的当前工作树内容；本次文档 agent 仅编辑 `doc/`、`docs/api_software.md`、`demo/riscv_linux/README.md` 与 `.gitignore`，未修改任何代码/测试；`doc/20261216_litenpu_software_refactor_execution_plan.md` 的冻结 §1.3 契约语义未改写，仅追加执行澄清与阶段任务/门禁措辞。
+- **后续阶段尚未完成项（不得据文档视为已完成；Phase 2 契约交付/测试已全绿）**:
+  - **Phase 2 出口必须交付（当前状态核对：已落盘并全绿）**: 公开 opaque `litenpu_context_t` typedef 已加入 `litenpu.h`（ADR-0007 冻结 API shape/线程安全矩阵；尚无公开 context 函数；完整 context API 声明/行为 Phase 5）；A-03 `spec/capability_geometry.json` + `tools/gen_contracts.py --check` + 生成常量头已落盘且 `--check` 通过，tamper 反向测试通过；`compiler/diagnostics.py` 派生 ratio 已不序列化且 `from_dict` 拒绝（测试守护回归）；`test/test_abi_compat.py`（10/10）与 `test/test_capability_matrix.py`（10/10）均存在并通过（combined 20/20），覆盖 public header C/C++/ABI 布局、`litenpu_context_t` typedef、`litenpu_linux_init` 移除/自动注册、符号导出、内部头组合、backend ops/profile、当前 v5/v4 package/corruption、A-03 `--check`/tamper、geometry/capabilities/diagnostics/spec/boundaries 与跨语言/RTL 只读对照。**Phase 2 保留当前 v5 baseline/ABI/corruption 测试**（不改 ABI）；确定性 package fixture **v6 schema/validator + v4/v5 干净拒绝负向 fixture（不保留 v4/v5 接受 fixture）** 与 Phase 3A layout algebra/plan schema/boundary lint 测试归 **Phase 3A**；实际 v6-only 切换归 **Phase 4**；Phase 2 契约测试已全绿，Phase 2 出口只剩验证/文档门禁。
+  - `litenpu_backend_ops_t` 完整 ops 表（init/open/caps/alloc/free/import/export/map/unmap/sync_range/submit/wait/fence/poll/cancel/reset/stats/error）、独立错误命名空间、显式 link-time registry、移除 weak hooks/`getenv`/`g_static_*`/`preferred_core` 及运行时上下文/池/per-slot 行为（完整实现与并发/生命周期测试主要在 Phase 5；Phase 2 当前只有部分契约头/骨架与静态断言）。
+  - `compiler/diagnostics.py` 尚未接入 lowering/packer/CLI/`--strict-hw` 或输出 schema 文件（文档声明契约 v1；集成属 Phase 4）；`geometry.py`/`capabilities.py` 尚未迁移 lowering 本地公式/谓词（属 Phase 4）；ABI v6 包格式实现（仅 v6、拒绝 v4/v5）与 v4/v5 接受路径移除属 Phase 4（Phase 3A 冻结契约/schema/校验规则、交付 clean-reject 负向测试与 R1；Phase 3B 仅 legacy 删除，不改 v4/v5 接受路径，见 E-02）。
+  - kernel UAPI/窄 bus ops 行为硬化与拆分属 Phase 7（Phase 2 仅冻结契约）。
+  - `software/pcie_boot_rom` vs `firmware/` 目录决策 ADR 未在本批 ADR 中给出（如需要搬迁，仍按单独 ADR 在 Phase 8 前待决；该目录为生产资产，不随 Phase 3B legacy 删除）。
+  - 最终清理/安装导入/板级验收属 Phase 8（Phase 8 前不做板级测试，E-01）。
 
 | Agent | 任务 | 交付物 |
 |---|---|---|
-| `IMP-ARCH` | public/internal 头拆分：`litenpu.h` 只保留稳定 API，移出/隔离 `litenpu_linux_init()`；新建/整理内部头 types/backend/package/session/runner/bo/cmd/scheduler/profile；只安装公开头；public header C/C++ 自包含编译测试；定义完整 `litenpu_backend_ops_t`（init/open/caps/alloc/free/import/export/map/unmap/sync_range/submit/wait/fence/cancel/reset/stats/error）与显式 link-time registry/vtable 版本；定义 device/model/session/runner/slot 上下文、所有权/生命周期/线程安全矩阵、descriptor 生命周期、allocator/pool 接口、session 并发语义；定义 kernel UAPI/版本/校验信任边界/bus ops；定义 package/plan/diagnostics schema 与独立版本兼容矩阵；建立单一 capability/geometry spec（machine-readable 或 regeneration-diff test，覆盖 `common.py`/C headers/UAPI/`software/include` boot ROM 头/RTL 常量只读对照）；编写 ADR（含 ABI v6 方向、descriptor ownership、backend registry、目录决策、`doc/` 跟踪） | 契约头/ADR/单一 spec 与测试 |
+| `IMP-ARCH` | public/internal 头拆分：`litenpu.h` 只保留稳定 API，移出/隔离 `litenpu_linux_init()`；新建/整理内部头 types/backend/package/session/runner/bo/cmd/scheduler/profile/context；只安装公开头；public header C/C++ 自包含编译测试（覆盖已落盘的公开 `litenpu_context_t` typedef；ADR-0007 冻结 API shape/线程安全矩阵，完整 API 声明/行为 Phase 5）；定义完整 `litenpu_backend_ops_t`（init/open/caps/alloc/free/import/export/map/unmap/sync_range/submit/wait/fence/poll/cancel/reset/stats/error）与显式 link-time registry/vtable 版本（**Phase 3 修订：仅为平台传输边界，无 model/op/layout 语义**）；定义 device/model/session/runner/context 上下文、所有权/生命周期/线程安全矩阵、descriptor 生命周期、allocator/pool 接口、session 并发语义〔增补 A-19：`slot` 对外定名为 `litenpu_context_t`，并冻结 context 间/内的并发规则、`LITENPU_ERR_BUSY`、线程安全矩阵与 `session` 的稳定糖定位；Phase 2 冻结 typedef/API shape，行为 Phase 5〕；定义 kernel UAPI/版本/校验信任边界/bus ops；定义 package/plan/diagnostics schema 与独立版本矩阵（**Phase 3 修订：package v6-only/no v4-v5 兼容；不冻结 legacy**；诊断派生 ratio 不序列化）；建立单一 capability/geometry spec（A-03：`spec/capability_geometry.json` + `tools/gen_contracts.py --check` + tamper 反向测试，覆盖 `common.py`/C headers/UAPI/`software/include` boot ROM 头/RTL 常量只读对照，**Phase 2 出口交付物；spec/generator/生成头已落盘，tamper 反向测试已加入 `test/test_abi_compat.py` 并通过**）；编写 ADR（含 ABI v6 方向、descriptor ownership、backend registry、目录决策、`doc/` 跟踪；Phase 3 ADR 0011/0012 修订/替代旧兼容条款） | 契约头/ADR/单一 spec 与测试；已交付 ADR 0005–0012、权威文档 Phase 2 更新、header split、公开 `litenpu_context_t` typedef、spec/generator/生成头、diagnostics 对齐、`test/test_abi_compat.py`（10/10 通过）与 `test/test_capability_matrix.py`（10/10 通过，combined 20/20 绿）；Phase 2 出口仅剩验证/文档门禁复核 |
 | `IMP-RT` | 添加 context/backend/pool/profile 接口骨架并保持行为不变；把 `litenpu_session.c` 的 `getenv()` 和 `litenpu_bo.c` 的弱符号注册钩子列入迁移清单；预留 `litenpu_profile.h` no-op 接口 | 行为无变化的接口骨架 |
-| `IMP-COMP` | 暴露 `geometry.py`、`capabilities.py`、`diagnostics.py` 契约 API/schema 初版 | capability/diagnostics 契约 |
-| `IMP-TEST` | 新建 `test_abi_compat.py`、`test_capability_matrix.py`、public header 编译测试、mock backend ops conformance 骨架、确定性 v4/v5/v6 package 兼容 fixture（测试内生成或小字节数组，不提交大 `.pkg.bin`）；更新架构边界检查（含 `getenv`/弱符号/平台宏规则） | 契约测试套件 |
-| `V-STATIC-P2` | 检查公开 API 未泄漏内部结构/平台细节；ops/context 语义完整且无隐藏全局可变状态设计；ABI/capability 谓词一致；kernel 信任边界/UAPI 规则完整；无绝对路径；无 RTL 修改；ADR 覆盖 1.3 全部契约项 | 静态验收报告 |
-| `V-SIM-P2` | 独立编译 public header（C/C++ 严格告警）、ABI/capability/契约测试、骨架构建、现有快速 0-ULP 回归确认行为未变；审查 skip | 仿真验收报告 |
+| `IMP-COMP` | 暴露 `geometry.py`、`capabilities.py`、`diagnostics.py` 契约 API/schema 初版；按 ADR-0010 对齐 `diagnostics.py`（派生 ratio 不再出现在 `to_dict`，`from_dict` 拒绝未知/派生 key——当前已对齐）；配合 A-03 spec 生成器（`spec/`/`tools/gen_contracts.py`，当前已落盘且 `--check` 通过）Phase 2 出口交付 | capability/diagnostics 契约与 single-source spec |
+| `IMP-TEST` | **保持当前 v5 baseline/ABI/corruption 测试全绿**（Phase 2 不改 package ABI）；`test/test_abi_compat.py`（10/10 通过：public header C/C++ 自包含编译/ABI 布局（含 `litenpu_context_t` typedef）、`litenpu_linux_init` 移除/自动注册、符号导出、内部头组合、backend ops/profile、当前 v5/v4 package/corruption、A-03 `--check` + tamper 反向测试）与 `test/test_capability_matrix.py`（10/10 通过：geometry/capabilities/diagnostics/spec/boundaries、跨语言常量与 RTL 只读对照）均存在并通过（combined 20/20）；更新架构边界检查（含 `getenv`/弱符号/平台宏规则）；**v6 schema/validator + v4/v5 clean-reject 负向 fixture（无 v4/v5 接受 fixture）与 layout/plan schema/boundary lint 测试归 Phase 3A** | 契约测试套件（当前 v5 基线 + Phase 2 契约门禁，20/20 全绿） |
+| `V-STATIC-P2` | 检查公开 API 未泄漏内部结构/平台细节；ops/context 语义完整且无隐藏全局可变状态设计；ABI/capability 谓词一致；kernel 信任边界/UAPI 规则完整；无绝对路径；无 RTL 修改；ADR 覆盖 1.3 全部契约项（含 Phase 3 硬切换/无兼容修订，不冻结 legacy/v4-v5 兼容）；**Phase 2 出口检查**：ADR 0005–0012 存在、公开 `litenpu_context_t` typedef 已声明且 ADR-0007 API shape/线程安全矩阵冻结、A-03 `tools/gen_contracts.py --check` + tamper test 通过、diagnostics ratio 对齐、docs 门禁通过 | 静态验收报告 |
+| `V-SIM-P2` | 独立编译 public header（C/C++ 严格告警）、ABI/capability/契约测试、A-03 生成物 `--check`/tamper 反向测试、骨架构建、现有 v5 baseline/ABI/corruption 测试与快速 0-ULP 回归确认行为未变（契约骨架阶段）；审查 skip | 仿真验收报告 |
 
-**出口条件**: 1.3 全部契约有书面 ADR 与测试；public API 稳定；compiler/runtime/partitioner 对同一模型给出相同 capability/plan 判定；实现兼容且行为不变。
+**出口条件**: 1.3 全部契约有书面 ADR 与测试（含 Phase 3 硬切换/单版本 v6-only/tensor-layout-ExecutionPlan 契约修订）；public API 稳定；**Phase 2 出口交付（当前已落盘项须验证）**：公开 opaque `litenpu_context_t` typedef（已加入 `litenpu.h`）+ ADR-0007 完整 API shape/thread-safety matrix（完整行为 Phase 5）并通过 public header 自包含编译/ABI 测试；A-03 `spec/capability_geometry.json` + `tools/gen_contracts.py --check`（已通过）+ tamper 反向测试（`test/test_abi_compat.py::test_09` 与 `test/test_capability_matrix.py::test_06` 通过；`test_abi_compat.py` 10/10 + `test_capability_matrix.py` 10/10，combined 20/20 全绿）通过；`compiler/diagnostics.py` 派生 ratio 不序列化/`from_dict` 拒绝（已对齐，测试守护回归）；**保留当前 v5 baseline/ABI/corruption 测试且全绿**（v6 schema/validator + v4/v5 clean-reject 负向测试在 Phase 3A，实际 v6-only 切换在 Phase 4）；compiler/runtime 对同一模型给出相同 capability/plan 判定〔增补 A-09 移交：partitioner 一致性判定移至 Phase 6 出口，见下〕；不冻结 legacy/v4-v5 兼容；除契约骨架/公开 typedef 外行为不变；**B1 文档门禁通过（E-05：文档已恢复、ADR 0005–0012 存在、已跟踪权威文档无 `D` 状态）**。
 
----
-
-### Phase 3 — Compiler pass pipeline 重构与 compiler 软件 MF 修复（预计 2–3 周）
-
-**目标**: 消除 compiler 边界/padding/常量/诊断隐性逻辑，修复纯软件 compiler MF。
-
-| Agent | 任务 | 交付物 |
-|---|---|---|
-| `IMP-COMP` | 拆分 `lowering_passes.py`/`lowering.py`/`onnx_frontend/context.py` 为显式 pass pipeline（entry binding、layout、pad elimination、concat/slice、transpose、weight plan、arena plan、fallback diagnostics），每 pass 独立 IR 输入输出、`LoweringContext`/`PassDiagnostics`、无全局状态；统一 `geometry.py`/`capabilities.py` 并在编译期拒绝不支持组合；MF-02 prepack metadata/binding 完善；MF-07 strided/M=1/GLOBAL_*POOL planner、K-tail neutral `in_zp`、移除多余 pad_2d/im2col prepass；MF-08 软件侧 strided output contract；MF-11 arena 按实际有效行/stride 规划；MF-04/05/06/09/10/12 仅输出约束/metadata/诊断（不实现 RTL 新功能）；padded-op 统计分逻辑/有效行/N-K 口径；CLI 支持 `--strict-hw` 与 JSON diagnostics | 显式 pass pipeline、capability/geometry、诊断与 compiler MF 修复 |
-| `IMP-RT` | MF-03：评审未跟踪实验测试；按 ADR 实现 ABI v6 常量 section 目录格式与 loader/runner/打包校验（CRC/越界/重叠/旧 reader 拒绝/v4/v5/v6 兼容/静态池统计）；区分编译器常量折叠/零权重 GEMM 拒绝与合法用户全零权重；ABI v6 独立 PR | MF-03/ABI v6 loader/runner、兼容与负向测试 |
-| `IMP-BUILD` | 更新新 compiler 模块/目录的 `setup.py`/打包规则；确保 `litenpu.compiler` 公开 API 可安装导入 | 打包更新 |
-| `IMP-TEST` | pass 单测、diagnostics snapshot、capability matrix、family smoke（`test/model_matrix/run_matrix.py --tiers ir,emulator,c_sw`）、MF-02/03/07/11 模型级 0-ULP、损坏包/ABI 兼容测试、结构指标对比 P0 baseline | 测试与指标报告 |
-| `V-STATIC-P3` | 检查 pass 边界/无全局状态；审核 geometry/planner/arena/footer/CRC/version 逻辑；检查诊断准确性；compiler 不依赖 runtime/adapters/RTL；v4/v5/v6 兼容规则；无绝对路径；无 RTL 修改 | 静态验收报告 |
-| `V-SIM-P3` | 运行 pass 单测、emulator/c_sw 0-ULP、family smoke、v4/v5/v6 及损坏包测试、`--strict-hw` CLI、结构指标 diff；仅当确实触及 HW 描述符契约时做单样本定向 xsim；禁止慢速大图 `migen.sim`；审查 skip | 仿真验收报告 |
-
-**出口条件**: compiler 模块依赖规则通过；MF-02/03/07/11 及软件侧 enabler 诊断测试通过；旧 package/旧 bitstream 兼容通过；快速 0-ULP 全绿。
+- **〔增补 A-09 移交〕**: 原"compiler/runtime/partitioner 对同一模型给出相同 capability/plan 判定"在本阶段**不可能成立**——partitioner（`adapters/` 下的 ORT `ep_partitioner.py` 与 ET `aot_partitioner.py`）的公共规则归一化在 Phase 6。Phase 2 出口改为只要求 **compiler 与 runtime 同判**（capability/geometry 单一真源，A-03 生成物一致、`gen_contracts --check` 绿）；partitioner 同判的判定**显式移至 Phase 6 出口条件**。
+- **〔增补 A-01 门禁〕**: 增加 §0.2 的 B1 检查（ADR `0005`–`0012` 落盘 + `doc/` 已跟踪文档无 `D` 状态），未通过不得 PASS。**状态（E-05）**: 已解除（文档已逐项恢复、ADR 0005–0012 已落盘）；Phase 2 出口仍检查该门禁。
+- **〔增补 A-19〕**: 并发句柄语义已冻结为「`litenpu_context_t` = execution context，context 间并发安全 / context 内 in-order / 同 context 并发返回 `LITENPU_ERR_BUSY`」，ADR-0007 含逐项线程安全矩阵与对应测试名，public header 的自包含编译测试覆盖新句柄（Phase 2 冻结 typedef/API shape，完整行为与 `test_context_concurrency.py` 在 Phase 5）；`session` 的"稳定糖"定位已书面记录。未冻结命名与仲裁规则不得 PASS。
+- **〔增补 A-03/E-03〕**: Phase 2 出口必须交付 `spec/` 单一真源 + `tools/gen_contracts.py --check` 退出码 0 + 篡改生成物后失败的反向测试。**当前状态**：`spec/capability_geometry.json`、`tools/gen_contracts.py` 与生成常量头已落盘，`--check` 通过；tamper 反向测试已加入 `test/test_abi_compat.py`（test_09）与 `test/test_capability_matrix.py`（test_06）并通过（10/10 + 10/10 = 20/20 全绿）；`compiler/geometry.py`/`capabilities.py` 只查询/校验，不持有第二份字面量真源。
+- **〔增补 A-20/A-21/A-22〕**: §1.3 第 8/12/14 条新增的三组契约必须书面冻结且互相自洽——(a) `lp_step_t` 的 `engine_id`/`waits_on` 语义与 validator 规则（无环、仅前序引用）；(b) plan 为 tile 级 + `hw_geometry` 指纹字段表；(c) `source_op_index`/name 引用、`lp_step_kind_t` 闭合声明、model load 内存准入错误码。全部写入 ADR-0008/0010/0011 修订并经 `V-STATIC-P2` 交叉检查（三者不得互相矛盾）。
 
 ---
 
-### Phase 4 — Runtime core 拆分与 runtime 软件 MF 修复（预计 3–4 周）
+### Phase 3 — Tensor/Layout 契约、ExecutionPlan 与 Legacy 硬切换（预计 1–2 周）〔增补 A-10 修订：本阶段拆分为 **3A（本节的加法部分）** 与 **3B（新增的删除阶段，见本节末）**〕
 
-**目标**: 把 `driver/common` 变为上下文清晰、可并发演进的 runtime core，并完成 runtime 性能修复。
+**目标**: 冻结 canonical tensor/layout 契约、不可变 `ExecutionPlan`、纯 layout primitives 与单版本 package ABI v6 方向；并在本阶段硬删除全部 legacy 栈/旧包兼容/旧 URI 别名（ADR-0011/0012），为 Phase 4 compiler 与 Phase 5 runtime 解耦。本阶段只交付契约/头/模块 skeleton、校验测试、边界 lint 与硬删除；完整 compiler/runtime 行为仍在 Phase 4/5，且**不改 RTL**。
+
+> **〔增补 A-10〕Phase 3 拆分为 3A / 3B（修正顺序缺陷）**
+>
+> **评审问题**: 原计划在本阶段一次性删除 `software/src`、LXSL 全栈、`c_sw`/`migen_sim`/`xsim`/`fpga` 四个 harness tier 与 v4/v5 接受路径，而替代物（plan validator/executor、mock/host runtime）是 Phase 4/5 才建，Phase 3 自己的交付物只是"skeleton / 无行为变更"。这产生两处硬矛盾：
+>
+> 1. `V-SIM-P3` 要求跑"迁移后的快速 0-ULP smoke"，但迁移目标在 Phase 3 尚不存在（原文档自相矛盾）。
+> 2. Phase 3 出口到 Phase 8（`V-HW-FINAL`）之间没有任何板级验证路径，最长约 3–4 个月无硬件证据；且"每阶段可独立回滚"对已删掉验证路径的阶段不成立。
+>
+> **拆分方案**:
+>
+> - **Phase 3A（加法，可独立回滚）**: 承载原 Phase 3 的全部"契约 / spec / 头 / skeleton / property test / boundary lint / ADR / 文档"交付物，外加 **R1 最小垂直切片**。**不删除任何现有路径**，旧 oracle 与旧 tier 继续可用。出口条件 = 原 Phase 3 出口条件去掉"无 legacy 引用 / 无 v4-v5 支持"两项（移交 3B）。
+> - **Phase 3B（删除，受门禁）**: 新增独立阶段（见下节），承载原 Phase 3 的全部删除动作（含 `software/src` 移除）。**Phase 4/5 中"已删除"的引用保持不变**（删除仍在 Phase 4 之前完成），只是删除本身要求先有跑得通的替代物。
+> - **R1（Phase 3A 必须交付的最小垂直切片）**: 用**一个** GEMM 模型跑通 编译（`layout_normalize` + plan builder）→ v6-only package → plan validator → mock/host runtime 执行 → 与 numpy emulator 0-ULP 全等，命令见 §5.8。R1 的作用是让契约先被**一次真实执行**验证过、再据此冻结大范围契约，规避"13 条契约 / 10 个 ADR 先冻结、写代码时返工"的风险——本文档在 24 小时内即因 ADR-0011/0012 重写 Phase 1/2 结论，已是该风险的实证。
+> - **R2（Phase 3B 前置，〔执行澄清 E-01 修订〕现为 R2-SIM）**: 原定义为生产路径板级 smoke（真实板卡经 `baremetal://`/`npu://` 0-ULP）已由 2026-12-16C 决定取代——**Phase 8 前不做任何板级测试**；R2-SIM = 仿真/主机生产路径 smoke：R1 最小垂直切片 + fast sim/host 新 plan/runtime 生产路径 0-ULP（不链接 `software/src`、不依赖 LXSL/板卡，对照 numpy oracle / golden 语料）。原"无板卡阻止 3B"条款改为"R2-SIM 未通过则保留旧路径可用，不得删除"；板级 `V-HW-FINAL` 仅在 Phase 8 执行，无板卡记为 `BLOCKED` 且不得以旧 LXSL 流程替代 PASS。原 R2 板级定义保留于此仅作历史记录，不再作为 Phase 8 前任何阶段的门禁。
+
+**设计/切换要点**:
+- **Canonical tensor/layout 契约**: `lp_tensor_desc_t` 携带 addr、dims、byte/element strides、row_stride_bytes、offset、valid_m/n/k tails、dtype、layout_kind、quant_desc、flags 与显式 memory spans；有限闭合 `lp_layout_kind_t`（`RAW`/`PADDED_ROW`/`TILED_BLOCKED`/`ONCHIP`）；`lp_quant_desc_t`；禁止 runtime 组合式分散解释 `STRIDED_*`/`PAD64_*`/`TILE_BLOCKED_*`/IO layout/prepack flags（ADR-0011）。
+- **不可变 compiler-emitted `ExecutionPlan`**: `tensors[]`、有序 `steps[]`、显式 layout transforms、memory/arena/BO/lifetime plan 与 diagnostics；闭合 `lp_step_kind_t`（`COMPUTE_HW`、`COMPUTE_CPU`、`COPY_STRIDED`、`PAD_TAIL`、`TRANSPOSE`、`COMPACT_ROWS`、`QUANTIZE`/`DEQUANTIZE`、`SYNC_RANGE` 等）。compiler `layout_normalize` pass + plan builder 冻结全部 layout/stride/tail/padding/prepack/quant 决策；runtime 只加载/校验/执行 plan，不推导 geometry/layout。
+- **〔增补 A-17〕重定位契约（address-free descriptor 模板 + `lp_reloc_t`）**: compiler 发射地址无关的 `HWTileDesc` 模板与重定位表，runtime 仅在 load 期解析、submit 期 patch 地址，不做任何语义 lowering（详见 §1.3 第 14 条）。Phase 3A 冻结 `litenpu_reloc.h`/plan schema 字段、`bo_slot` 索引语义、越界/重复/缺失校验规则与错误码，并交付 `test_reloc_contract.py` 骨架；**`cmd/descriptor emitter` 的归属从 runtime 改判为 compiler**（Phase 4 `IMP-COMP`），Phase 5 `IMP-RT` 只保留 reloc 应用器。
+- **〔增补 A-18〕package 基数契约**: 冻结"v6 package 恰含 1 个 `ExecutionPlan`"、`LITENPU_ERR_PLAN_COUNT` 错误码、`PLAN_DIRECTORY` 预留 section id 号段（不实现），并交付 `test_plan_cardinality.py`（0 个 / 2 个 / 损坏 directory 全部干净拒绝）。该契约决定 section directory 的形状，**必须在 3A 定死**，不得延后。
+- **〔增补 A-20〕step 并发与静止部分序**: 冻结 `engine_id` 闭合枚举、`waits_on[]` 语义（数组顺序 = 提交顺序；只允许引用前序；无环；缺失即 `LITENPU_ERR_BAD_PLAN`）、以及"runtime 不得隐式合并或隐式全串行"的纪律（§2 约束 14）。Phase 3A 交付 `test_plan_schedule.py` 骨架（串行/并行结果逐位相等 + 非法依赖拒绝）。
+- **〔增补 A-21〕tile 级产物 + HW 几何指纹**: 冻结"`ExecutionPlan` 为 tile 级、runtime 不计算 tile 数/tail/stride"与 `hw_geometry` 字段表 + hash 算法 + 逐字段比对规则；交付 `test_hw_geometry_fingerprint.py` 负向 fixture（同 `feature_mask`、不同 `TILE_M`/`SIMD_K` 必须拒绝）。
+- **〔增补 A-22〕可定位性与枚举闭包**: 冻结 `source_op_index`/`NAMES` section 引用、`lp_step_kind_t` 的**闭合**声明（"等"字删除）、未知 step kind 拒绝路径，以及 model load 内存准入的错误码与诊断字段。
+- **〔增补 A-23〕冲突驱动的依赖闭包**: 冻结 `lp_step_t.access[]` 的字段与 `buffer_slot ↔ bo_slot` 同空间规则、`waits_on` 由区间冲突推导（RAW/WAR/WAW）的算法口径、validator 冲突闭包复核规则与错误诊断（必须报出 `buffer_slot` + 区间），以及"`engine_id` 仅表示资源互斥"的收窄语义。交付 `test_plan_schedule.py` 的冲突负向用例与"拒绝 ⟺ 真实冒险"属性测试。
+- **〔增补 A-24〕tile 流水契约**: 冻结 `tile_loop{tile_count, pipe_depth, stages[]{engine_id, lag, access[]}}` 的 schema 与执行语义（声明式、不展开、runtime 机械轮转）、`pipe_depth` 与 workspace 份数的相容性规则、以及"runtime 不得调整深度/重排 stage"（§2 约束 15）。交付 `test_tile_pipeline.py` 骨架（`pipe_depth ∈ {0,1,2}` 逐位相等 + 不相容拒绝）。
+- **纯 layout primitives 模块**（`driver/common/layout/` 或等价内部模块，`IMP-RT`/`IMP-COMP` 共同契约）: typed、deterministic、side-effect-free API（`copy_strided`、`pad_tail`、`transpose`、`compact_rows`、`quantize`/`dequantize`、`im2col`/`pad`）；由 CPU fallback、host/mock runtime、compiler/emulator parity tests 共享；operator math 与 layout handling 分离；cmd/descriptor emitter 将 plan lower 到 `HWTileDesc`；`session_io` 为唯一 user tensor↔canonical descriptor 边界。
+- **禁止动态 hook/callback** 用于 layout/stride/padding/tail/quant/operator dispatch；允许闭合 enum/static const table 编译期分发。仅保留现有版本化 `litenpu_backend_ops_t` 作为平台传输边界（open/caps/alloc/sync/submit/wait/irq/close 等；无 model/op/layout 语义）。
+- **单版本 package ABI v6 only**: versioned section directory/TLV 承载 ExecutionPlan/tensor layout/quant/reloc section + constant/NAMES section，CRC/bounds/overlap/hash/alignment 校验按修订后的 ADR-0010/0011；完全放弃 v4/v5 兼容与旧包 fallback；v4/v5 旧包在解析前干净拒绝（如 `LITENPU_ERR_BAD_ABI`）；只保留拒绝负向测试，不保留 v4/v5 接受 fixture。**〔执行澄清 E-02/E-04：实施分界〕**：Phase 3A 冻结 v6 schema/validator + 交付 v4/v5 clean-reject 负向测试；Phase 3B 仅执行下条 legacy 硬删除，**不**删除当前 v4/v5 loader/emulator 接受路径；Phase 4 随完整 v6-only compiler+loader 实现实际切换并移除 v4/v5 接受路径，出口要求 v4/v5/未知版本端到端 clean-reject 负向测试；目标仍为 Phase 8 前达成 v6-only。
+- **Legacy 硬删除（无 backward compatibility）**: Phase 3B 删除 `firmware/legacy_lxsl/`、`deploy/legacy_lxsl.py`、`LXSLClient`/framed serial scheduler parser/transport、legacy job scheduler ABI v2、LXSL deploy/bundle/bench/harness FPGA 路径；删除 `software/src/`、`software/__init__.py` deprecated helpers（若文件仅剩 legacy helper 导出则删除该文件/包；`setup.py` 不再打包 `litenpu.software` 的 `src/*`、legacy headers 或 legacy helper，仅保留生产 boot ROM 资源）、`software/include/litenpu_runtime.h`/`litenpu_scheduler.h`；保留 production `software/pcie_boot_rom/` 与所需 `software/include/litenpu_abi.h`/`litenpu_hal.h`。依赖旧 runtime/LXSL 的 `c_sw`/`migen_sim`/`xsim`/`fpga` LXSL tier 迁移到新 plan/runtime/mock/emulator 或移除；无 `--legacy-lxsl`、无过渡 LXSL 硬件路径/兼容 shim；最终硬件验证只用生产 `npu://`/`baremetal://` 路径。legacy URI 别名 `npu_dev://`、`soc://`、`litex://` 删除，仅 canonical `npu://`（canonical index/BDF 形式）、`baremetal://`、test-only opt-in `mock://`；已删除的 UIO/PCIe 后端保持删除。旧 job scheduler ABI v2 随 legacy 删除；旧 package ABI v4/v5 完全放弃（不保留接受/fallback fixture，仅保留 clean-reject 负向测试），但接受路径的实际移除与 v6-only parser/emitter 切换在 Phase 4（E-02）。
 
 | Agent | 任务 | 交付物 |
 |---|---|---|
-| `IMP-RT` | 拆分 `runner/session/cmd_builder/cpu_fallback/bo/scheduler/weight_pack/diag` 为清晰模块与内部头；落地 device/model/session/runner/slot 上下文与所有权；baked/stream descriptor 全路径分离（static/heap/mock/kernel 相关路径分别验证）；静态池改 allocator/pool 接口；移除业务代码 `g_static_*`/`preferred_core` 等隐藏全局状态、`getenv()`、弱符号注册与散落 `#ifdef LITENPU_PROFILE_*`；实现 per-slot arena/BO/step/fence/stats；落地并发/取消/超时/销毁语义；MF-01 最终确认；MF-14 batch/async/multi-step per-slot 与 W>1 安全路径（不支持时显式诊断）；MF-15 def-use/liveness direct IO 判定；MF-16 `litenpu_bo_sync_range` 精确 dirty range 合并、跳过 unused onchip BO、减少 BO 数；MF-17 融合 blocked/vectorized layout+quant、去除 staging 双拷贝（保持混合 dtype INT32 tokens）；MF-11 runtime arena bounds 校验；MF-26 C W4 packer 与 compiler 规则 parity | 拆分后的 runtime core、上下文/池、MF-14/15/16/17/26 修复、profile hooks |
-| `IMP-TEST` | slot/lifetime/concurrency/repeat/batch 0-ULP 测试；抽取/复用现有 sanitizer 构建 helper（ASAN/UBSAN/TSAN）；bare-metal 静态池 RV32 编译与 freestanding 符号检查；结构性能 gate `test_perf_structures.py`；profile phase counter 测试；完成 `c_sw`、`migen_sim`/`xsim` harness 与 `bench/runners/runner.py` 对 `software/src` 的迁移并验证 parity，确认无生产/测试依赖后再移除 deprecated `software/src` | 测试、sanitizer/RV32 检查、结构指标门禁、legacy 迁移 |
+| `IMP-ARCH` | 验证/冻结 ADR-0011/0012（已在 Phase 2 文档收口落盘），修订 ADR-0003/0004/0010〔增补 A-17/A-18/A-19：同时核对 ADR-0007（`litenpu_context_t` 并发与线程安全矩阵）与 ADR-0010（plan 基数 + `LITENPU_ERR_PLAN_COUNT` + `PLAN_DIRECTORY` 预留）、ADR-0011（reloc 契约与 emitter 归属）〕〔增补 A-20/A-21/A-22：另冻结 `engine_id` 闭合枚举与 `waits_on[]` 部分序语义、tile 级 plan 与 `hw_geometry` 指纹字段表与 hash、`source_op_index`/`NAMES` 引用、step kind 闭包与未知 kind 拒绝路径、model load 内存准入错误码〕〔增补 A-23/A-24：另冻结 `access[]` 区间语义与 `buffer_slot ↔ bo_slot` 同空间规则、冲突闭包复核算法与诊断格式、`tile_loop`/`pipe_depth`/`stages[].lag` schema 与执行语义〕；冻结 `lp_tensor_desc_t`/`lp_layout_kind_t`/`lp_quant_desc_t`/memory span/`lp_step_kind_t`/ExecutionPlan schema 与校验规则；冻结 **`lp_reloc_t` 与 address-free descriptor 模板的 schema**；冻结 v6-only section directory/TLV（ExecutionPlan/tensor layout/quant/reloc + constant/NAMES section）与 v4/v5 clean reject 规则（实施分界 E-02：3A 仅 schema/validator + clean-reject 负向测试，接受路径移除+v6-only 切换在 Phase 4）；更新 ARCHITECTURE/COMPATIBILITY/PRODUCTION_INVENTORY/执行计划与文档清单 | ADR/headers/plan/ABI/reloc spec 与权威文档 |
+| `IMP-RT` | 添加内部 tensor/plan/layout 契约头 skeleton（canonical descriptor/plan/layout-kind/step-kind/quant/spans）〔增补 A-17：另加 `litenpu_reloc.h` 与 load 期 reloc 解析/校验 skeleton；明确 runtime 侧**只**做地址 patch，不含语义 lowering〕〔增补 A-20/A-21/A-22：另加静态部分序派发器 API skeleton（`engine_id` → 队列映射、`waits_on` → 屏障/等待位编码）、`hw_geometry` 逐字段校验 skeleton、未知 step kind 拒绝路径；runtime 侧**不出现**任何 tile 数/tail/stride 计算〕〔增补 A-23/A-24：另加 load 期冲突闭包复核与 tile 流水轮转（按 `pipe_depth`/`lag` 机械推进）的 API skeleton；明确 runtime **不**决定深度、**不**重排 stage、**不**补插等待〕；定义 pure layout primitives API skeleton 与 C 侧测试（无全局状态/无 OS/backend 依赖/无动态 hook）；无行为变更（完整 executor/layout ops 在 Phase 5） | 内部头/primitive/reloc API skeleton 与 C 测试 |
+| `IMP-COMP` | 定义 compiler 侧契约表面/spec：`layout_normalize` pass 与 plan builder 的输入输出、canonical descriptor 构造/校验、ExecutionPlan 发射与诊断接口、v6-only package 发射契约（不实现完整 lowering 行为，Phase 4 完成）〔增补 A-17/A-18：并定义 **descriptor 模板 + reloc 表发射契约**（地址无关产物）与 **单 plan 发射契约**（basename/plan 数/`PLAN_DIRECTORY` 预留）〕〔增补 A-20/A-21/A-22：并定义 **tile 级发射契约**（每 tile 的模板/reloc 区间归属）、step 的 `engine_id` 与 `waits_on` 生成规则（含双缓冲/预取的安全重叠判定）、`source_op_index`/`NAMES` 发射、`hw_geometry` 指纹写入规则〕〔增补 A-23/A-24：并定义 **arena 区间冲突分析（RAW/WAR/WAW）→ `waits_on` 推导**的实现契约、`tile_loop` 的 `pipe_depth` 与 stage 生成策略（含双缓冲/预取的深度选择与 workspace 份数联动）〕 | compiler contract surface/spec |
+| `IMP-BUILD`〔增补 A-10/A-11 移交 → Phase 3B〕 | 硬删除全部 legacy 路径/头/helpers/别名与打包引用（含 `deploy/legacy_lxsl.py`、`firmware/legacy_lxsl/`、`software/src/`、legacy headers、LXSL 路径、旧 URI 别名的代码/构建/打包/帮助/测试文档引用）；保留 `software/pcie_boot_rom/` 与 `litenpu_abi.h`/`litenpu_hal.h`；更新 `setup.py`/source manifest/Makefile/install 规则，确保不打包 legacy；清理 legacy baseline 例外与过时工具文档（**本行任务在 Phase 3A 不执行，随 3B 门禁推进**） | 硬删除/构建/打包/文档清理 |
+| `IMP-TEST` | layout algebra Python/C/emulator parity property tests；plan schema/validation tests；**v6 schema/validator 正向 fixture + v4/v5 clean-reject 负向 fixture（无 v4/v5 接受 fixture；Phase 4 升级为端到端并移除接受路径）**；边界 lint 增强（禁止 layout/stride/tail 逻辑出现在批准模块之外、禁止动态 hook/callback、禁止 legacy 引用/旧别名、无 `software/src` 编译）；结构/legacy gate 测试〔增补 A-17/A-18/A-19：另加 `test_reloc_contract.py`（地址无关性/逐字节一致/负向拒绝）、`test_plan_cardinality.py`（0 个与 2 个 plan 干净拒绝）、public header 新句柄自包含编译测试（Phase 2 出口已要求声明）〕〔增补 A-20/A-21/A-22：另加 `test_plan_schedule.py`（串行/并行逐位相等、非法 `waits_on` 拒绝）、`test_hw_geometry_fingerprint.py`（同 feature_mask 不同 TILE_M/SIMD_K 拒绝）、step-kind **覆盖率矩阵**测试（model_matrix 全算子可表达为既有 step）〕〔增补 A-23/A-24：另加 `test_tile_pipeline.py`（`pipe_depth` 三档逐位相等、深度/份数不相容拒绝）、冲突闭包属性测试（拒绝 ⟺ 真实冒险）、以及"清空 `waits_on` 必须被拒绝"的反向证明用例〕 | 属性/契约/负向测试与边界 lint |
+| `V-STATIC-P3A`〔增补 A-10：原 `V-STATIC-P3`，对应拆分后的 3A〕 | 检查 ADR-0011/0012 与执行计划契约完整；确认 v4/v5 **clean-reject 负向测试**存在且非空壳〔增补 A-10：接受路径删除与"全仓无 legacy 引用"检查移交 3B〕；确认 layout/stride/tail 边界 lint 与无动态 hook 规则有效；`gen_contracts --check` 绿（A-03）、oracle 独立性检查绿（A-05）；无绝对路径；无 RTL 修改；`software/pcie_boot_rom` 保留；R1 垂直切片证据可复现 | 静态验收报告 |
+| `V-SIM-P3A`〔增补 A-10：原 `V-SIM-P3`〕 | 运行布局代数/parity 属性测试、plan 校验/旧版本拒绝测试、contract skeleton 构建、边界 lint/结构门禁、**R1 最小垂直切片 0-ULP（§5.8）**、plan 预算（A-06）与既有 `c_sw` 快速 0-ULP（3A 阶段旧路径仍可用，作为并行对照）；审查 skip；禁止慢速大图 `migen.sim` | 仿真验收报告 |
+
+**出口条件（〔增补 A-10〕以下为 Phase 3A 出口条件；删除类条件移入 Phase 3B）**:
+- ADR-0011/0012 生效且文档/契约一致；canonical tensor/layout/quant/ExecutionPlan/v6-only ABI spec 与头/skeleton 就绪；pure layout primitives API/skeleton 与 property tests 通过；plan schema/validation 与 v6 schema/validator + **v4/v5 clean rejection 负向测试**通过（不保留 v4/v5 接受 fixture；E-02/E-04）；边界 lint 新规则生效；`gen_contracts --check` 绿（A-03，Phase 2 出口交付物持续保持绿）。
+- **〔增补 A-10〕R1 最小垂直切片 0-ULP 通过**：编译 → v6 plan → mock/host runtime 执行 → 对照 numpy oracle 全等，且该链路**不链接 `software/src`**、不复用 runtime 的 layout primitives（A-05）。
+- **〔增补 A-17/A-18〕契约就绪**：`lp_reloc_t` 与 address-free descriptor 模板 schema 已冻结且 `test_reloc_contract.py` 骨架可运行（地址无关性、逐字节一致、越界/重复/缺失拒绝）；`test_plan_cardinality.py` 覆盖 0 个/2 个/损坏 directory 的干净拒绝与 `LITENPU_ERR_PLAN_COUNT`。
+- **〔增补 A-20/A-21/A-22〕契约与骨架就绪**: `test_plan_schedule.py` 骨架可运行（串行 vs 部分序结果逐位相等、非法 `waits_on` 拒绝）；`test_hw_geometry_fingerprint.py` 负向 fixture 通过；step-kind 覆盖率矩阵测试已建立且**当前全部通过**（任何"新增 step kind 才能表达某算子"的情况必须在此暴露，不得留到 P4）；`source_op_index`/`NAMES` schema 与 tile 级 plan 的 section 归属已书面冻结。
+- **〔增补 A-23/A-24〕**: `lp_step_t.access[]` 与 `tile_loop` schema 冻结；`test_plan_schedule.py` 的冲突负向用例与"拒绝 ⟺ 真实冒险"属性测试通过；`test_tile_pipeline.py` 骨架可运行（`pipe_depth ∈ {0,1,2}` 逐位相等、深度/份数不相容拒绝）；`waits_on` 被清空后 validator 在至少一个真实模型上**必须拒绝**（证明依赖是推导而非写死串行）。
+- **〔增补 A-10 移交 → Phase 3B〕无 legacy 引用**：`firmware/legacy_lxsl/`、`deploy/legacy_lxsl.py`、`LXSLClient`/串行 scheduler parser/transport、legacy job scheduler ABI v2、`software/src/`、`software/__init__.py` legacy helpers、`software/include/litenpu_runtime.h`/`litenpu_scheduler.h`、legacy URI 别名 `npu_dev://`/`soc://`/`litex://` 与 legacy harness paths 均从仓库/打包/测试/工具中删除；无 `--legacy-lxsl`/过渡 LXSL 路径；`software/pcie_boot_rom/` 与 `software/include/litenpu_abi.h`/`litenpu_hal.h` 保留。
+- **〔增补 A-10 移交 → Phase 3B；执行澄清 E-02 修订〕v6 schema/validator + v4/v5 clean-reject 负向测试已存在**；**无 RTL 修改**；所有门禁通过且缺陷复验为零。**v4/v5 接受路径的实际移除与 v6-only parser/emitter 切换在 Phase 4 随完整 v6 compiler+loader 落地**（Phase 3A 只要求 v6 schema/validator 与 clean-reject 负向测试；Phase 3B 不删除当前 v4/v5 接受路径；Phase 4 出口要求移除接受路径并端到端 clean-reject；目标仍为 Phase 8 前 v6-only）。
+
+---
+
+### Phase 3B — Legacy 硬删除与验证路径迁移（〔增补 A-11〕新增阶段，预计 3–5 天；〔执行澄清 E-01/E-02 修订〕）
+
+**目标**: 在 Phase 3A 契约冻结、R1 垂直切片与 **R2-SIM 仿真/主机生产路径 smoke** 均达成之后，执行 legacy 硬删除与验证路径迁移：删除 legacy LXSL/`software/src`/旧 runtime+scheduler headers/旧 URI 别名/legacy harness paths，使 Phase 4/5 能在"无 legacy 引用、无旧别名"的前提下推进。**Phase 8 之前不做任何板级测试**（E-01）；板级验证仅 Phase 8 `V-HW-FINAL`。**package ABI v4/v5 接受路径移除与 v6-only parser/emitter 切换不在本阶段**，而在 Phase 4 随完整 v6-only compiler+loader 落地（E-02）；目标仍为 Phase 8 前达成 v6-only。
+
+**前置门禁（不满足不得启动）**:
+1. Phase 3A 出口条件全绿（含 `V-STATIC-P3A` / `V-SIM-P3A`）。
+2. **R1 绿**：最小垂直切片 `--tiers ir,emulator,mockplan` 下 0-ULP 全等，且不链接 `software/src`、不复用 runtime layout primitives。
+3. **R2-SIM 绿（E-01 取代原 R2 板级门禁）**：仿真/主机生产路径 smoke 0-ULP（R1 + fast sim/host 新 plan/runtime 生产路径，不依赖 LXSL/`software/src`，无板卡依赖）；未通过则保持旧路径可用并推迟 3B，不得执行删除；本阶段**不要求**板级证据（板级仅 Phase 8 `V-HW-FINAL`）。
+4. 删除 PR 必须携带"删除后仍可跑 R1 + R2-SIM"的复跑日志（§2 约束 11 / A-07）。
+
+**删除清单（〔执行澄清 E-02 修订〕不含 v4/v5 接受路径）**: `firmware/legacy_lxsl/`、`deploy/legacy_lxsl.py`、`LXSLClient` / framed serial scheduler parser / transport、legacy job scheduler ABI v2、`software/src/`、`software/__init__.py` deprecated helpers、`software/include/litenpu_runtime.h`、`software/include/litenpu_scheduler.h`、legacy URI 别名（`npu_dev://` / `soc://` / `litex://`）、legacy harness paths（`c_sw`/`migen_sim`/`xsim`/`fpga` 的 LXSL/`software/src` 依赖迁移或移除）；**保留** `software/pcie_boot_rom/` 与 `software/include/litenpu_abi.h` / `litenpu_hal.h`。**不删除当前 v4/v5 package 接受路径**（driver/common/emulator 的 v4/v5 接受在 Phase 4 随 v6-only compiler+loader 移除；3B 保留 Phase 3A 产出的 v6 schema/validator + clean-reject 负向测试保持绿）。
+
+**回滚语义（〔增补 A-11/E-01〕修正 §4 引言中的"每阶段可独立回滚"）**:
+- Phase 3A 可独立回滚（纯加法）。
+- **Phase 3B 不可独立回滚**：回滚 = `git revert` 删除提交 **且** 重跑 R1 + R2-SIM 证明恢复后的旧路径仍可用（无板级前置；原 R2 板级措辞已由 E-01 取代）。据此，§4 引言的"每阶段可独立回滚"新增这一条例外。
+
+| Agent | 任务 | 交付物 |
+|---|---|---|
+| `IMP-BUILD` | 执行删除清单（不含 v4/v5 接受路径）；更新 `setup.py` / source manifest / Makefile / install 规则 / 帮助文案；清理 legacy baseline 例外与过时工具文档；保留 boot ROM 与两个必需头 | 删除提交 + 打包一致性 |
+| `IMP-TEST` | 删除或迁移受影响的测试与 tier：把 `c_sw`/`migen_sim`/`xsim`/`fpga` 的旧 runtime/LXSL 依赖替换为 `mockplan` / 新 plan/runtime/mock/emulator 或按 §5.3 显式移除并在 `test/README.md` 记录（禁止静默 skip）；保持 Phase 3A v6 schema/validator + v4/v5 clean-reject 负向测试绿（实际接受路径移除/端到端验证在 Phase 4） | 迁移后的 tier 与文档 |
+| `IMP-ARCH` | 更新 `doc/COMPATIBILITY.md`（hard removal 契约）、`doc/PRODUCTION_INVENTORY.md`、`doc/ARCHITECTURE.md`，ADR-0012 保持 Accepted；确认无 legacy/旧别名声明残留（v4/v5 接受路径移除仍按 Phase 4 记录，不虚报已完成）；保留 B1 文档门禁状态 | 文档同步 |
+| `V-STATIC-P3B` | 全仓 grep 无 legacy 引用 / 无旧 URI 别名 / 无 legacy harness paths；`docs/`、`demo/`、`adapters/`、`bench/`、`deploy/` 无 legacy 残留；打包不含 legacy；Phase 3A v6 schema/validator + v4/v5 clean-reject 负向测试存在且有效；**无 v4/v5 接受路径移除声明**（该项归 Phase 4 检查）；**无 RTL 修改** | 静态验收报告 |
+| `V-SIM-P3B` | R1 + R2-SIM 复跑绿；构建矩阵（默认 Linux 用户态 / 裸机 RV32 / host mock）；Phase 3A v6 schema/validator + v4/v5 clean-reject 负向测试仍绿（不要求此时 loader 已拒绝 v4/v5；实际切换在 Phase 4）；skip 审查；无板级测试 | 仿真验收报告 |
+
+**出口条件**: 仓库 / 打包 / 测试 / 工具无 legacy 引用、无旧 URI 别名、无 legacy harness paths；`software/pcie_boot_rom/` 与 `software/include/litenpu_abi.h`/`litenpu_hal.h` 保留；**R1 + R2-SIM 在删除后仍绿**（无板卡依赖）；Phase 3A 的 v6 schema/validator + v4/v5 clean-reject 负向测试仍绿；**package ABI v4/v5 接受路径移除 + v6-only parser/emitter 切换为 Phase 4 硬门禁**（Phase 4 要求完整 v6 compiler+loader + v4/v5 clean-reject 端到端负向测试；目标 Phase 8 前达成 v6-only，见 E-02）；无 `--legacy-lxsl`/过渡硬件路径；**无 RTL 修改**。原 R2 板级 PASS/BLOCKED 出口条款已被 E-01 取代（Phase 8 前不做板级测试）。
+
+---
+
+### Phase 4 — Compiler pass pipeline 重构与 compiler 软件 MF 修复（预计 2–3 周）
+
+**目标**: 基于 Phase 3 的 canonical tensor/layout 契约与不可变 `ExecutionPlan`，消除 compiler 边界/padding/常量/诊断隐性逻辑，实现 v6-only package 输出与 compiler 软件 MF 修复。**〔执行澄清 E-02〕** 本阶段实现完整 v6-only compiler+loader，并**移除当前 package ABI v4/v5 接受路径**（`LITENPU_PKG_ABI_VERSION_MIN`/旧 reader/fallback）；v4/v5/未知版本在解析前端到端 clean-reject（`LITENPU_ERR_BAD_ABI`），出口要求负向测试（无 v4/v5 接受 fixture）；目标在本阶段结束时达成 v6-only（最终 Phase 8 验证确认无 v4/v5 兼容接受路径）。
+
+> **〔增补 A-12〕Phase 4 附加约束**
+> 1. **oracle 独立性与 v6 发射并行要求**: `compiler/emulator.py` 与 `test/golden/` 语料不得复用 Phase 5 的 `driver/common/layout/` primitives 与 cmd/descriptor emitter（§2 约束 9）。`V-STATIC-P4` 必须显式检查 import 方向，`V-SIM-P4` 必须报告 oracle 对照结论。
+> 2. **跨阶段合并顺序固定**: **v6 package 格式 + loader（Phase 4）先合，plan executor 行为（Phase 5）后合**；任何 PR 不得同时修改 ABI 格式与执行语义（§2 约束 5 的跨阶段补充），以免契约破坏点无法二分定位。
+
+| Agent | 任务 | 交付物 |
+|---|---|---|
+| `IMP-COMP` | 拆分 `lowering_passes.py`/`lowering.py`/`onnx_frontend/context.py` 为显式 pass pipeline（entry binding、`layout_normalize`、pad elimination、concat/slice、transpose、weight plan、arena plan、fallback diagnostics），每 pass 独立 IR 输入输出、`LoweringContext`/`PassDiagnostics`、无全局状态；按 ADR-0011 实现 canonical `lp_tensor_desc_t` 构造与 `layout_normalize` + ExecutionPlan plan builder（冻结 layout/stride/tail/padding/prepack/quant、闭合 `lp_step_kind_t` 步骤、memory/arena/BO/lifetime plan 与诊断）；统一 `geometry.py`/`capabilities.py` 并在编译期拒绝不支持组合；MF-02 prepack metadata/binding 完善；MF-07 strided/M=1/GLOBAL_*POOL planner、K-tail neutral `in_zp`、移除多余 pad_2d/im2col prepass；MF-08 软件侧 strided output contract〔增补 A-17：并在此层实现 **`HWTileDesc` descriptor 模板发射器与 `lp_reloc_t` 重定位表发射**（地址无关产物），该职责自 Phase 5 `IMP-RT` 移入；同时落实 A-18 的单 plan 发射与 `PLAN_DIRECTORY` 预留〕〔增补 A-20/A-21/A-22：并交付 **tile 级 plan 发射**（每 tile 的模板/reloc 区间）、step 的 `engine_id`/`waits_on` 生成（含双缓冲与预取的重叠判定）、`hw_geometry` 指纹写入、`source_op_index`/`NAMES` 发射；**step kind 不得新增**（§2 约束 13），覆盖率矩阵必须保持全绿〕〔增补 A-23/A-24：`waits_on` 必须由 arena 区间冲突分析**推导**（附推导统计：依赖边数 / 可重叠 step 对数 / 被消除的伪依赖数），`tile_loop.pipe_depth` 与 stage 结构由 compiler 选定并保证 tile buffer 份数相容〕；MF-11 arena 按实际有效行/stride 规划；MF-04/05/06/09/10/12 仅输出约束/metadata/诊断（不实现 RTL 新功能）；padded-op 统计分逻辑/有效行/N-K 口径；CLI 支持 `--strict-hw` 与 JSON diagnostics；**只发射 package ABI v6，不发射 v4/v5；诊断 JSON 不序列化派生 ratio**（E-02/E-03） | 显式 pass pipeline、layout_normalize/plan builder/ExecutionPlan、capability/geometry、诊断与 compiler MF 修复 |
+| `IMP-RT` | MF-03/ABI v6：评审未跟踪实验测试；按 ADR-0010（经 ADR-0012 修订）与 ADR-0011 实现**单版本 ABI v6** 常量/ExecutionPlan/tensor layout/quant section 目录格式与 loader/runner/打包校验（CRC/越界/重叠/边界/hash/静态池统计）〔增补 A-17/A-18：loader 负责 **reloc 表解析与 patch**、plan 基数校验（`LITENPU_ERR_PLAN_COUNT`）、dangling reloc 拒绝；**不得**从 plan 语义重算 descriptor〕〔增补 A-21/A-22：loader 增 `hw_geometry` 逐字段比对与未知 step kind 拒绝；load 期增设备内存准入检查（A-22c）〕；**仅接受 v6，移除当前 v4/v5 接受路径（`LITENPU_PKG_ABI_VERSION_MIN`/旧 reader/fallback），v4/v5 旧包与未知版本在解析前干净拒绝，不实现 v4/v5 兼容/回退**；区分编译器常量折叠/零权重 GEMM 拒绝与合法用户全零权重；ABI v6 独立 PR | MF-03/ABI v6 loader/runner、v6-only 与 v4/v5 拒绝负向测试 |
+| `IMP-BUILD` | 更新新 compiler 模块/目录的 `setup.py`/打包规则；确保 `litenpu.compiler` 公开 API 可安装导入且无 legacy 模块/路径 | 打包更新 |
+| `IMP-TEST` | pass 单测、diagnostics snapshot、capability matrix、layout/ExecutionPlan parity 与 plan 校验测试、family smoke（`test/model_matrix/run_matrix.py --tiers ir,emulator,c_sw`，c_sw 必须基于新 plan/runtime/mock/emulator 而非旧 `software/src`）、MF-02/03/07/11 模型级 0-ULP、**v6-only 正向 0-ULP 与 v4/v5/未知版本端到端 clean-reject/损坏包测试（不保留 v4/v5 接受 fixture）**、结构指标对比 P0 baseline | 测试与指标报告 |
+| `V-STATIC-P4` | 检查 pass 边界/无全局状态；审核 geometry/planner/arena/footer/CRC/version 逻辑与 ExecutionPlan/canonical tensor/layout 契约一致性；检查诊断准确性；compiler 不依赖 runtime/adapters/RTL；**v6-only 与 v4/v5 clean reject 规则，无 v4/v5 接受路径/兼容/接受 fixture**；无 legacy 引用；无绝对路径；无 RTL 修改 | 静态验收报告 |
+| `V-SIM-P4` | 运行 pass 单测、emulator/c_sw 0-ULP、family smoke、v6 package + v4/v5/未知版本端到端拒绝及损坏包测试、`--strict-hw` CLI、结构指标 diff；仅当确实触及 HW 描述符契约时做单样本定向 xsim；禁止慢速大图 `migen.sim`；审查 skip | 仿真验收报告 |
+
+**出口条件**: compiler 模块依赖规则通过；`layout_normalize`/plan builder/ExecutionPlan 与 canonical tensor/layout 契约一致；MF-02/03/07/11 及软件侧 enabler 诊断测试通过；**单版本 ABI v6 0-ULP 与结构校验通过；当前 v4/v5 接受路径已移除；v4/v5/未知版本端到端 clean rejection 负向测试通过（无 v4/v5 接受/兼容/接受 fixture）**；快速 0-ULP 全绿；无 legacy 引用；目标 v6-only 在本阶段达成（E-02）。
+- **〔增补 A-21〕**: 发射出的 plan 为 tile 级且 `hw_geometry` 指纹写入正确；换 `TILE_M`/`SIMD_K` 的 bitstream 与旧 package 组合被**逐字段拒绝**（不是静默算错）。
+- **〔增补 A-22〕**: step-kind 覆盖率矩阵在**真实模型矩阵**上全绿（不是仅 micro 用例）；`source_op_index`/`NAMES` 可从诊断输出反查到层名；model load 的容量不足在 load 阶段确定性失败并带需求/可用数值。
+- **〔增补 A-20〕**: plan 中至少存在一处 **compute 与 DMA 重叠**（否则 §5.7 的重叠率目标在 P5 无法达成）；`test_plan_schedule.py` 在至少一个真实模型上通过。
+- **〔增补 A-23〕**: 全部 plan 的 `waits_on` 均由区间冲突分析产出（无手写兜底）；冲突闭包校验在**真实模型矩阵**上全绿，且"清空 `waits_on` 必须被拒绝"的反向证明通过——否则说明依赖是写死的串行而非推导的。
+- **〔增补 A-24〕**: `tile_loop` 在真实模型上生效（`pipe_depth ≥ 2` 的模型不少于一个），且 `pipe_depth ∈ {0,1,2}` 数值逐位相等；tile workspace 份数与 $K$ 的相容性由 validator 保证。
+
+---
+
+### Phase 5 — Runtime core 拆分与 runtime 软件 MF 修复（预计 3–4 周）
+
+**目标**: 把 `driver/common` 变为上下文清晰、可并发演进的 runtime core，实现 `ExecutionPlan` validator/executor 与纯 layout ops，并完成 runtime 性能修复。Phase 3B 已删除 `software/src`/legacy LXSL（E-02），本阶段不再有 legacy 迁移项；验证使用新 plan/runtime/mock/emulator，**Phase 8 前不做板级测试**（E-01）。
+
+> **〔增补 A-11；执行澄清 E-01/E-02 修订〕前置状态与偏离处置**: 本阶段开始时 Phase 3B 应已完成（`software/src`/LXSL 已删除，R1 + R2-SIM 仿真生产路径 smoke 绿；无板级前置）。若 3B 因 R1/R2-SIM/3A 门禁未通过而未执行，本阶段的验证链路**必须继续走旧 `software/src` 参考**（严禁"旧新两套都不在"），并在 Phase 5 出口报告中把该偏离显式登记；该偏离须经用户书面批准，且必须在 Phase 8 `V-HW-FINAL` 之前消除。另〔增补 A-05〕：本阶段新建的 `driver/common/layout/` primitives 不得被 numpy oracle 复用，且 `V-STATIC-P5` 必须检查该 import 方向。
+
+| Agent | 任务 | 交付物 |
+|---|---|---|
+| `IMP-RT` | 拆分 `runner/session/cmd_builder/cpu_fallback/bo/scheduler/weight_pack/diag` 为清晰模块与内部头；落地 device/model/session/runner/slot 上下文与所有权（model 拥有不可变 package/ExecutionPlan/tensor descriptors，runner 为 plan executor，slot 拥有 workspace）；落地 **ExecutionPlan validator/executor**：只加载/校验/执行 v6 冻结 plan，不重新推导 geometry/layout；实现 pure layout primitives 模块（`driver/common/layout/`，copy_strided/pad_tail/transpose/compact_rows/quantize/dequantize/im2col/pad）；CPU fallback/operator math 与 layout handling 分离；`session_io` 为唯一 user tensor↔canonical descriptor 边界；cmd/descriptor emitter 将 plan steps lower 到 `HWTileDesc`〔增补 A-17 修订：**该 emitter 已移至 compiler 侧（Phase 4 `IMP-COMP`）**；本阶段只保留 reloc 应用器 + load 期解析校验，禁止在 runtime 内做语义 lowering〕；禁止动态 hook/callback（闭合 enum/static table）；baked/stream descriptor 全路径分离（static/heap/mock/kernel 相关路径分别验证）；静态池改 allocator/pool 接口；移除业务代码 `g_static_*`/`preferred_core` 等隐藏全局状态、`getenv()`、弱符号注册与散落 `#ifdef LITENPU_PROFILE_*`；实现 per-slot arena/BO/step/fence/stats〔增补 A-19：外部统一称 execution context（`litenpu_context_t`），`slot` 仅作内部实现名〕〔增补 A-20：执行器按 `waits_on` 做静态部分序派发——`engine_id` 映射到引擎/队列、`waits_on` 编码为屏障或等待位；**不得**为省事退化为全串行，也不得隐式合并相邻 step（§2 约束 14）〕〔增补 A-23/A-24：并落地 **冲突闭包复核**（load 期，与 compiler 推导独立实现，任一侧不一致即失败）与 **tile 流水轮转执行器**（按 `pipe_depth`/`lag` 机械推进，不决定深度、不重排 stage、不补插等待——§2 约束 15）〕；落地并发/取消/超时/销毁语义；MF-01 最终确认；MF-14 batch/async/multi-step per-slot 与 W>1 安全路径（不支持时显式诊断）；MF-15 def-use/liveness direct IO 判定；MF-16 `litenpu_bo_sync_range` 精确 dirty range 合并、跳过 unused onchip BO、减少 BO 数；MF-17 融合 blocked/vectorized layout+quant、去除 staging 双拷贝（保持混合 dtype INT32 tokens）；MF-11 runtime arena bounds 校验；MF-26 C W4 packer 与 compiler 规则 parity | 拆分后的 runtime core、plan validator/executor、pure layout ops、上下文/池、MF-14/15/16/17/26 修复、profile hooks |
+| `IMP-TEST` | slot/lifetime/concurrency/repeat/batch 0-ULP 测试（基于新 runtime/mock/emulator，无 `software/src`/LXSL 依赖）；layout algebra C/emulator parity 与 plan 执行/校验测试；抽取/复用现有 sanitizer 构建 helper（ASAN/UBSAN/TSAN）；bare-metal 静态池 RV32 编译与 freestanding 符号检查；结构性能 gate `test_perf_structures.py`；profile phase counter 测试；确认 `c_sw`/`bench/runners` 测试链路使用新 plan/runtime/mock/emulator | 测试、sanitizer/RV32 检查、结构指标门禁 |
 | `IMP-PLAT` | 适配 bare-metal/mock backend 的 pool、range-sync、fence/IRQ 接口；不改 RTL | backend 对齐变更 |
-| `V-STATIC-P4` | 检查 runtime core 两 profile 约束（bare-metal 无 POSIX/malloc/平台宏；hosted 允许注入 hooks）；检查无隐藏全局状态、无新增 `getenv`/弱符号；检查 descriptor 所有权全路径无别名/无 orphan、MF-14/15/16/17 逻辑与 bounds、profile 默认无开销、内部头依赖边界；检查无 RTL 修改 | 静态验收报告 |
-| `V-SIM-P4` | 全量快速 0-ULP（emulator/c_sw + host C mock backend tests）；重复/批次/并发/生命周期/负向测试；ASAN/UBSAN（可选 TSAN）主机构建；bare-metal RV32 编译；结构性能 gate 对比 P0 baseline；必要时单样本定向 xsim；审查 skip；禁止慢速大图 `migen.sim` | 仿真验收报告 + 指标对比 |
+| `V-STATIC-P5` | 检查 runtime core 两 profile 约束（bare-metal 无 POSIX/malloc/平台宏；hosted 允许注入 hooks）；检查无隐藏全局状态、无新增 `getenv`/弱符号；检查 descriptor 所有权全路径无别名/无 orphan、MF-14/15/16/17 逻辑与 bounds、profile 默认无开销、内部头依赖边界；检查 plan executor 不推导 geometry/layout、layout 逻辑仅在批准模块、session_io 唯一边界、无动态 hook/callback；检查无 legacy 引用；检查无 RTL 修改 | 静态验收报告 |
+| `V-SIM-P5` | 全量快速 0-ULP（emulator + 新 runtime/mock/emulator 后端测试；不使用旧 `software/src`/LXSL）；重复/批次/并发/生命周期/负向测试；ASAN/UBSAN（可选 TSAN）主机构建；bare-metal RV32 编译；结构性能 gate 对比 P0 baseline；必要时单样本定向 xsim；审查 skip；禁止慢速大图 `migen.sim` | 仿真验收报告 + 指标对比 |
 
-**出口条件**: 巨型文件拆分完成且模块边界清晰；MF-14/15/16/17/26 验证通过；结构指标相对 P0 改善；bare-metal/hosted 均通过；`c_sw` 等测试链路不再隐式依赖旧 LXSL 生产路径。
+**出口条件**: 巨型文件拆分完成且模块边界清晰；ExecutionPlan validator/executor + pure layout ops + session_io 边界实现并验证；MF-14/15/16/17/26 验证通过；结构指标相对 P0 改善；bare-metal/hosted 均通过；所有测试/验证链路使用新 runtime/mock/emulator，无旧 LXSL/`software/src` 依赖（已于 Phase 3B 删除，E-02）。
+- **〔增补 A-17〕**: reloc 应用器在 static/heap/mock 三路径落地；`test_reloc_contract.py` 全绿（不同 BO 基址下逐位相等）；runtime 侧不存在任何 descriptor 语义重算代码（`V-STATIC-P5` 显式 grep 检查）。
+- **〔增补 A-19〕**: `litenpu_context_t` 公开语义落地；`test_context_concurrency.py` 全绿（N context 并发 0-ULP、同 context 并发返回 `LITENPU_ERR_BUSY`、销毁时在途语义、workspace 隔离）；`session` 作为 1-context 稳定糖的行为等价性测试通过。
+- **〔增补 A-20〕**: 静态部分序派发器落地并通过 `test_plan_schedule.py`（串行/并行逐位相等）；§5.7 的"重叠率"与 cycles/GOPS 目标达成；**若重叠率未达目标，不得以"runtime 保持串行更安全"结项**——必须回到 compiler 侧修正 `engine_id`/`waits_on` 生成。
+- **〔增补 A-23〕**: load 期冲突闭包复核与 compiler 侧推导**独立实现**且结果一致；负向用例（人为制造 WAW/WAR）在真实 handler 路径上被拒绝。
+- **〔增补 A-24〕**: tile 流水轮转执行器落地；§5.7 的 **tile 级**重叠率达成；`pipe_depth` 变化只影响 cycles/吞吐，0-ULP 结果不变（mock/host 0-ULP 证据在本阶段；板级证据按 E-01 仅 Phase 8 `V-HW-FINAL`）。
 
 ---
 
-### Phase 5 — Adapter 薄化与 adapter 软件 MF 修复（预计 1–2 周）
+### Phase 6 — Adapter 薄化与 adapter 软件 MF 修复（预计 1–2 周）
 
-**目标**: adapter 只做框架薄适配；IO/layout/quant/fallback 规则归统一 runtime/compiler 契约。
+**目标**: adapter 只做框架薄适配；IO/layout/quant/fallback 规则归统一 runtime/compiler 契约与 canonical descriptor/pure layout primitives。
 
 | Agent | 任务 | 交付物 |
 |---|---|---|
-| `IMP-ADP` | ORT/ET runtime 仅 include `litenpu.h`，移除内部头/CSR/ioctl 依赖；ET view 数组改 handle-owned/栈/线程局部固定缓冲，避免每次 execute 堆分配；按 Phase 2 线程模型减少锁定；对 pure-HW 支持路径使用现有 async/batch API；ORT `ep_partitioner.py` 与 ET `aot_partitioner.py` 统一查询 `compiler/capabilities.py` 公共规则；disabled/auto_cpu 模式下拆分 cluster 或给出明确诊断/策略，禁止静默整图 CPU；CORE_BASE Add/ReLU/Clip fusion predicate 与 compiler 一致；BO-backed/RAW quantized/INT32 透传；与 `IMP-RT` 协作融合 layout transpose + FP32 quant/dequant 到 session_io，减少 staging 双拷贝 | adapter 薄化、共享 capability、adapter MF 修复 |
-| `IMP-RT` | 提供 session_io 融合与 BO view 支持的 runtime 侧接口 | runtime 配套改动 |
+| `IMP-ADP` | ORT/ET runtime 仅 include `litenpu.h`，移除内部头/CSR/ioctl 依赖〔增补 A-19：adapter 的并发单元改为 `litenpu_context_t`——每个框架 infer-request 持一个 context，`model` 共享；禁止每次 execute 新建 `session` 或复用同一 context 并发提交〕；ET view 数组改 handle-owned/栈/线程局部固定缓冲，避免每次 execute 堆分配；按 Phase 2 线程模型减少锁定；对 pure-HW 支持路径使用现有 async/batch API；ORT `ep_partitioner.py` 与 ET `aot_partitioner.py` 统一查询 `compiler/capabilities.py` 公共规则；disabled/auto_cpu 模式下拆分 cluster 或给出明确诊断/策略，禁止静默整图 CPU；CORE_BASE Add/ReLU/Clip fusion predicate 与 compiler 一致；BO-backed/RAW quantized/INT32 透传；与 `IMP-RT` 协作基于 canonical tensor/layout 契约/pure layout primitives 融合 layout transpose + FP32 quant/dequant 到 `session_io`，减少 staging 双拷贝；不引入动态 hook/callback | adapter 薄化、共享 capability、adapter MF 修复 |
+| `IMP-RT` | 提供 session_io 融合与 BO view 支持的 runtime 侧接口（遵循 canonical tensor/layout 与纯 layout primitives） | runtime 配套改动 |
 | `IMP-COMP` | 完成 partitioner 所需 capability 公共 API 与一致性测试 | capability API 更新 |
 | `IMP-TEST` | ORT/ET host mock/partition 测试（disabled/auto_cpu/边界拆分）、adapter 并发/多 session/重复调用、真实/代理模型快速 0-ULP、copy pass/字节数/alloc 结构统计 | 测试与结构指标 |
-| `V-STATIC-P5` | 检查 adapter 仅 public API、无内部头/CSR/UAPI；capability/fusion predicate 与 compiler 单一来源；无重复 layout/quant 逻辑；诊断行为正确；无绝对路径；无 RTL 修改 | 静态验收报告 |
-| `V-SIM-P5` | 运行 adapter mock/partition/并发测试、0-ULP 快速回归、结构 copy/alloc 指标；审查 skip；禁止慢速大图 `migen.sim` | 仿真验收报告 |
+| `V-STATIC-P6` | 检查 adapter 仅 public API、无内部头/CSR/UAPI；capability/fusion predicate 与 compiler 单一来源；无重复 layout/quant 逻辑、无动态 hook/callback；诊断行为正确；无绝对路径；无 RTL 修改 | 静态验收报告 |
+| `V-SIM-P6` | 运行 adapter mock/partition/并发测试、0-ULP 快速回归、结构 copy/alloc 指标；审查 skip；禁止慢速大图 `migen.sim` | 仿真验收报告 |
 
 **出口条件**: adapters runtime 无内部头依赖；MF-18/19/20/21 场景验证通过；无重复 layout/quant 实现；copy passes/alloc 次数下降；现有 ORT/ET 测试与 0-ULP 通过。
+- **〔增补 A-09 移交自 Phase 2〕**: `compiler` / `runtime` / `partitioner` 对同一模型必须给出**相同的 capability 与 plan 判定**（单一真源 A-03 生成物，`gen_contracts --check` 绿 + 一致性测试），任一处不一致即本阶段不可 PASS。
+- **〔增补 A-08〕**: copy passes / alloc 次数的降幅按 §5.7 填定的目标判定，"下降"不再单独构成通过条件。
+- **〔增补 A-19〕**: ORT / ET 的并发单元为 `litenpu_context_t`（每 infer-request 一个 context、`model` 共享），多 session / 多 context 并发测试通过；adapter 内不得出现 `litenpu_session_*` 新调用点（既有调用点保留但登记）。
 
 ---
 
-### Phase 6 — Kernel/backend/bare-metal 软件修复（预计 2–3 周）
+### Phase 7 — Kernel/backend/bare-metal 软件修复（预计 2–3 周）
 
 **目标**: 厘清 kernel/backend/bus 与 bare-metal main 的边界、同步、提交开销并修复软件 MF。
 
 | Agent | 任务 | 交付物 |
 |---|---|---|
-| `IMP-PLAT` | 拆分 `npu_queue.c` 的 submit/wait/irq/watchdog，明确 `npu_graph.c`/`npu_mem.c`/`npu_ops.c` 职责；kernel 仅共享最小 descriptor/校验契约（当前共享 `litenpu_bo.c`/`litenpu_scheduler.c` 需显式模块化/头边界），不引入 session/runner/compiler/adapter 依赖；`bus/npu_platform.c` 与 `bus/npu_pci.c` 只做 probe/map/irq/dma/h2c-c2h/reset/cache；`backend_npu_dev.c` 明确 BO/mmap/BO_SYNC/submit/wait/IRQ；MF-22 减少 per-step submit/wait/fence 分配、range BO_SYNC、group batch/多 step 提交（先测 IRQ/wake，不盲改 10ms fallback，对齐 SPREAD/GROUP_WAIT 语义）；MF-23 减少 per-BO ioctl/alloc/mmap/BO_SYNC、避免线性 binding 查找热路径、移除 per-batch heap alloc、减少 BO 数；MF-24 `backend_baremetal.c` range-aware D-cache/L2 维护、无 cache 时退化 fence、保持 L2>0 正确性；MF-25 `demo/baremetal/main.c` 对齐 batch frame stride/BO 大小、清理宽泛 L2 禁用策略、POST gate 可配置、明确多 IO 范围、保留 staged fallback 与 0-ULP、不引入 LXSL | kernel/backend/bus/bare-metal 修复与契约测试 |
-| `IMP-ARCH` | 更新 kernel UAPI 快照、兼容矩阵、bus ops 契约与 `doc/COMPATIBILITY.md` 条目；明确用户/内核头一致性与 32/64 位布局断言 | UAPI/兼容文档 |
+| `IMP-PLAT` | 拆分 `npu_queue.c` 的 submit/wait/irq/watchdog，明确 `npu_graph.c`/`npu_mem.c`/`npu_ops.c` 职责；kernel 仅共享最小 descriptor/校验契约（当前共享 `litenpu_bo.c`/`litenpu_scheduler.c` 需显式模块化/头边界），不引入 session/runner/compiler/adapter 依赖；`bus/npu_platform.c` 与 `bus/npu_pci.c` 只做 probe/map/irq/dma/h2c-c2h/reset/cache；`backend_npu_dev.c` 明确 BO/mmap/BO_SYNC/submit/wait/IRQ（canonical `npu://` only）；MF-22 减少 per-step submit/wait/fence 分配、range BO_SYNC、group batch/多 step 提交（先测 IRQ/wake，不盲改 10ms fallback，对齐 SPREAD/GROUP_WAIT 语义）；MF-23 减少 per-BO ioctl/alloc/mmap/BO_SYNC、避免线性 binding 查找热路径、移除 per-batch heap alloc、减少 BO 数；MF-24 `backend_baremetal.c` range-aware D-cache/L2 维护、无 cache 时退化 fence、保持 L2>0 正确性（canonical `baremetal://` only）；MF-25 `demo/baremetal/main.c` 对齐 batch frame stride/BO 大小、清理宽泛 L2 禁用策略、POST gate 可配置、明确多 IO 范围、保留 staged fallback 与 0-ULP、无 legacy/LXSL 依赖（Phase 3 已硬删除） | kernel/backend/bus/bare-metal 修复与契约测试 |
+| `IMP-ARCH` | 更新 kernel UAPI 快照、单版本/干净拒绝契约矩阵、bus ops 契约与 `doc/COMPATIBILITY.md` 条目；明确用户/内核头一致性与 32/64 位布局断言；确认无 legacy/v4-v5 兼容语言 | UAPI/兼容文档 |
 | `IMP-TEST` | 扩展 `litenpu_diag`/phase counters；host kernel harness、PCIe mock、range-sync/cache maintenance 测试；RV32 freestanding 编译检查；目标用户态构建检查；为板级 cache/L2/IRQ/DMA 项准备硬件验收脚本/清单 | 测试、诊断与硬件验收准备 |
-| `V-STATIC-P6` | 检查 kernel core/bus/backend 边界与 UAPI 版本/布局；kernel 不依赖用户态 runtime/compiler/adapters；核验 MF-22/23/24/25 逻辑与错误处理；检查 `npu_graph.c` descriptor/BO/地址范围校验；检查 RTL/Tile/CommandRing/CSR 无修改；检查无绝对路径 | 静态验收报告 |
-| `V-SIM-P6` | 运行 host kernel/backend contract 测试、range-sync/cache 单测、RV32 bare-metal 编译、Linux 用户态库与目标构建检查、既有快速 0-ULP；必要时单样本定向 xsim；板级 cache/L2/IRQ/DMA 项明确列入最终硬件验收覆盖；审查 skip；禁止慢速大图 `migen.sim` | 仿真验收报告 |
+| `V-STATIC-P7` | 检查 kernel core/bus/backend 边界与 UAPI 版本/布局；kernel 不依赖用户态 runtime/compiler/adapters；核验 MF-22/23/24/25 逻辑与错误处理；检查 `npu_graph.c` descriptor/BO/地址范围校验；检查 RTL/Tile/CommandRing/CSR 无修改；检查无绝对路径、无 legacy 引用 | 静态验收报告 |
+| `V-SIM-P7` | 运行 host kernel/backend contract 测试、range-sync/cache 单测、RV32 bare-metal 编译、Linux 用户态库与目标构建检查、既有快速 0-ULP；必要时单样本定向 xsim；板级 cache/L2/IRQ/DMA 项明确列入最终硬件验收覆盖；审查 skip；禁止慢速大图 `migen.sim` | 仿真验收报告 |
 
 **出口条件**: kernel core/bus/backend 边界清晰；MF-22/23/24/25 主机与结构测试通过；Linux 用户态、bare-metal、目标构建不回归；板级相关项已列入最终硬件验收清单并可由生产路径验证。
+- **〔增补 A-08〕**: MF-22/23/24/25 的 per-step submit/wait、BO 数、ioctl 数、BO_SYNC 次数四项必须对照 §5.7 的填定目标判定（基线来自 P0 baseline 与 `litenpu_diag`）；未填目标或未达成即不可 PASS。
 
 ---
 
-### Phase 7 — Observability/CI/文档收尾与最终验收（预计 1–2 周）
+### Phase 8 — Observability/CI/文档收尾与最终验收（预计 1–2 周）
 
-**目标**: 防止复杂度回流，完成可复现文档/CI/工具与最终硬件验收。
+**目标**: 防止复杂度回流，完成可复现文档/CI/工具与最终硬件验收（仅生产 `npu://`/`baremetal://` 路径；无 legacy 引用；目标 v6-only 已由 Phase 4 达成，Phase 8 最终确认无 v4/v5 接受路径）。**〔执行澄清 E-01〕**: Phase 8 是唯一执行板级测试的阶段，`V-HW-FINAL` 负责真实板卡 smoke/0-ULP；Phase 8 之前仅仿真/主机测试，R2 板级前置门禁已由 R2-SIM 取代。
 
 | Agent | 任务 | 交付物 |
 |---|---|---|
-| `IMP-TEST` | 整理 `test/profiling/` 为正式可复用工具（文档/schema/family scripts/baseline compare）；对齐 `litenpu_profile.h` phase counters 与 `bench/profiler/` 字段；明确测量口径（c_sw 模拟周期、板级真实耗时、proxy shape）；清理剩余慢速 `migen.sim` 大扫描依赖与 `test/README.md` 文档漂移（补全遗漏测试/目录、Tier C 环境变量说明、禁止 `--tiers all`）；将架构边界、ABI 兼容、capability matrix、family/matrix smoke、结构性能 gate 纳入 canonical 测试/CI；增加可选 sanitizer/fault 测试计划 | 工具链、CI 门禁、基线对比报告 |
-| `IMP-ARCH` | 完成 `doc/ARCHITECTURE.md`、`doc/adr/`、`doc/COMPATIBILITY.md`；归档旧报告并建立索引；更新 README 链接；输出 RTL enabler handoff（MF-04/05/06/08/09/10/12/13）；制定 deprecation/季度清理清单 | 完整文档与 handoff |
-| `IMP-BUILD` | 最终清理 deprecated shim/旧脚本/未使用 Makefile 片段；确认生产树无 LXSL/重复 backend；更新 `setup.py`/`pyproject.toml`/安装规则并增加离线安装+导入检查（输出到相对 `build/`）；清理固定设备/系统路径默认值；确认新增文档被 Git 跟踪；全仓无硬编码绝对路径 | 清理与打包验证 |
-| `V-STATIC-P7` | 全仓静态验收：架构边界全绿无非授权例外、无 adapter 越界 include、无生产 legacy 引用、public header/UAPI/ABI 快照一致、打包/安装规则与目录一致、文档跟踪有效、无绝对路径、无 RTL/Tile/CommandRing/CSR 修改、文档与实际一致 | 最终静态验收报告 |
-| `V-SIM-P7` | 全量快速回归：canonical unittest（审查 skip）、`verify_harness.py` 显式 tier 快速矩阵、`test/model_matrix` SW 矩阵、架构/ABI/capability/结构性能/安装导入/sanitizer/负向测试；单样本定向 xsim 证据；禁止慢速大图 `migen.sim`；日志保存到 `build/refactor/verify/P7/` | 最终仿真验收报告 |
-| `V-HW-FINAL` | 最终硬件验收 agent（负责硬件测试）：按下方流程在真实板卡上验证重构后的生产路径，覆盖代表性纯硬件模型、fallback、重复/批量/多 slot 0-ULP 对照 `GoldenTileEmulator`、phase counters/cycles；覆盖 Phase 6 的 cache/L2/IRQ/DMA/range-sync 板级项；记录 commit、bitstream、hw_manifest、模型/shape、环境变量与结果；无板卡/串口/JTAG/Vivado 时报告 `BLOCKED`，不得视作 PASS；缺陷路由修复后重新静态/仿真/硬件验收 | 最终硬件验收报告 |
+| `IMP-TEST` | 整理 `test/profiling/` 为正式可复用工具（文档/schema/family scripts/baseline compare）；对齐 `litenpu_profile.h` phase counters 与 `bench/profiler/` 字段；明确测量口径（新 runtime/mock/emulator 模拟周期、板级真实耗时、proxy shape）；清理剩余慢速 `migen.sim` 大扫描依赖与 `test/README.md` 文档漂移（补全遗漏测试/目录、Tier C 环境变量说明、禁止 `--tiers all`）；将架构边界、v6-only/旧版本拒绝 ABI 测试、layout/ExecutionPlan 契约测试、capability matrix、family/matrix smoke、结构性能 gate 纳入 canonical 测试/CI；增加可选 sanitizer/fault 测试计划 | 工具链、CI 门禁、基线对比报告 |
+| `IMP-ARCH` | 完成 `doc/ARCHITECTURE.md`、`doc/adr/`（含 ADR-0005–0012）、`doc/COMPATIBILITY.md`；归档旧报告并建立索引；更新 README 链接；输出 RTL enabler handoff（MF-04/05/06/08/09/10/12/13）；确认无 legacy/v4-v5 兼容声明残留；确认 B1 文档门禁/ADR 0005–0012 持续存在 | 完整文档与 handoff |
+| `IMP-BUILD` | 最终核验/清理剩余 deprecated shim/旧脚本/未使用 Makefile 片段（legacy LXSL/software/src 已在 Phase 3B 硬删除）；确认生产/测试/打包树无 LXSL/重复 backend/legacy headers/旧 URI 别名；更新 `setup.py`/`pyproject.toml`/安装规则并增加离线安装+导入检查（输出到相对 `build/`）；清理固定设备/系统路径默认值；确认新增文档被 Git 跟踪；全仓无硬编码绝对路径 | 清理与打包验证 |
+| `V-STATIC-P8` | 全仓静态验收：架构边界全绿无非授权例外、无 adapter 越界 include、无生产/测试/打包 legacy 引用、v6-only 与 v4/v5 clean reject 契约一致、public header/UAPI/ABI 快照一致、layout/ExecutionPlan 边界与无动态 hook 规则通过、打包/安装规则与目录一致、文档跟踪有效（ADR 0005–0012 存在、权威文档无缺失）、无绝对路径、无 RTL/Tile/CommandRing/CSR 修改、文档与实际一致 | 最终静态验收报告 |
+| `V-SIM-P8` | 全量快速回归：canonical unittest（审查 skip）、`verify_harness.py` 显式 tier 快速矩阵（新 runtime/mock/emulator，无 legacy LXSL/software/src）、`test/model_matrix` SW 矩阵、架构/v6-only+旧版本拒绝/layout/ExecutionPlan 契约/capability/结构性能/安装导入/sanitizer/负向测试；单样本定向 xsim 证据；禁止慢速大图 `migen.sim`；日志保存到 `build/refactor/verify/P8/` | 最终仿真验收报告 |
+| `V-HW-FINAL` | 最终硬件验收 agent（**Phase 8 唯一板级阶段**，负责硬件测试）：按下方流程在真实板卡上验证重构后的**生产路径**（`npu://`/`baremetal://`，无 legacy LXSL/过渡路径），覆盖代表性纯硬件模型、fallback、重复/批量/多 context（slot）0-ULP 对照 `GoldenTileEmulator`、phase counters/cycles；覆盖 Phase 7 的 cache/L2/IRQ/DMA/range-sync 板级项；记录 commit、bitstream、hw_manifest、模型/shape、环境变量与结果；无板卡/串口/JTAG/Vivado 时报告 `BLOCKED`，不得视作 PASS；缺陷路由修复后重新静态/仿真/硬件验收 | 最终硬件验收报告 |
 
-**最终出口条件**: `V-STATIC-P7`、`V-SIM-P7`、`V-HW-FINAL` 全部 PASS；canonical 测试、架构边界、结构性能、family/matrix smoke 全绿；生产树无 legacy 残留；开源安装/导入验证通过；新维护者可仅通过 `doc/ARCHITECTURE.md` 理解生产路径、边界与测试方法；RTL Tile/CommandRing 未被修改。
+**最终出口条件**: `V-STATIC-P8`、`V-SIM-P8`、`V-HW-FINAL` 全部 PASS；canonical 测试、架构边界、结构性能、family/matrix smoke 全绿；生产树/测试/打包无 legacy 残留、无 v4/v5 兼容接受路径（仅 v6-only + 旧版本拒绝负向测试）；开源安装/导入验证通过；新维护者可仅通过 `doc/ARCHITECTURE.md` 理解生产路径、边界与测试方法；RTL Tile/CommandRing 未被修改；`software/pcie_boot_rom/` 与所需头保留；文档门禁（ADR 0005–0012 存在、权威文档已恢复/跟踪）维持通过；**板级测试仅在本阶段执行（E-01）**。
 
 ---
 
@@ -328,11 +614,17 @@ python3 -m unittest \
   python3 -m unittest discover -s test -v
   ```
   验证 agent 必须审查 `-v` 输出中的 skip 数量/原因；因缺失 Vivado/RISC-V GCC/ORT 库/平台模块导致的 RTL/交叉编译/适配器证据不得计为通过。
+- **Phase 2 / 3A / 4 契约/负向门禁补充（E-02/E-04）**：**Phase 2 保留当前 v5 baseline/ABI/corruption 测试**（不改 package ABI）；Phase 3A 增加 v6 schema/validator 测试与 **v4/v5 clean-reject 负向测试（无 v4/v5 接受 fixture）**，并新增 layout algebra Python/C/emulator parity property tests、ExecutionPlan schema/validation tests、boundary lint（禁止批准模块外 layout/stride/tail 逻辑、禁止动态 hook/callback、禁止 legacy 引用/旧 URI 别名、禁止 `software/src` 编译）；Phase 3B 仅执行 legacy 硬删除与 harness 路径迁移（不删 v4/v5 接受路径）；Phase 4 实际切换 v6-only compiler+loader、移除 v4/v5 接受路径并将端到端 clean-reject 负向测试纳入 Phase 4 出口。Phase 4/5 起运行新 runtime/mock/emulator 0-ULP；任何 legacy/旧兼容 grep 或 pytest 残留均视为验收失败。
+- **〔增补 A-03；执行澄清 E-03〕契约单一真源门禁（Phase 2 起，Phase 2 出口交付物）**：`python3 tools/gen_contracts.py --check` 必须退出码 0；篡改任一生成物后必须失败。当前 `spec/capability_geometry.json`、`tools/gen_contracts.py` 与生成常量头已落盘且 `--check` 通过；tamper 反向测试在 `test/test_abi_compat.py`（test_09）与 `test/test_capability_matrix.py`（test_06）中通过（combined 20/20 全绿）。
+- **〔增补 A-01；执行澄清 E-05〕文档门禁（Phase 2 起）**：`doc/adr/0005-*.md` … `0012-*.md` 存在，且 `git status --porcelain doc/` 对已跟踪权威文档无 `D` 状态（见 §0.2 阻塞项 B1；B1 已解除，门禁继续保留）。
+- **〔增补 A-22〕step-kind 覆盖率矩阵（Phase 4 起为硬门禁）**：`python3 -m unittest test.test_step_kind_coverage -v` 必须在真实模型矩阵（`resnet18`/`mobilenetv3_small`/`bert_base`/`vit_b16`/`yolov8n_w4`）上全绿；任何"需要新增 step kind"的算子必须在此失败，**不得**在 Phase 4/5 通过扩枚举绕过（§2 约束 13）。
 
 ### 5.3 快速软件 0-ULP 与 matrix smoke（禁止 `migen_sim`）
 
+> Phase 3 硬切换后 `c_sw` 若保留必须运行在**新 plan/runtime/mock/emulator** 实现上，不得编译 `software/src` 或依赖 LXSL/task scheduler；旧 `software/src`/LXSL 路径已删除，无过渡 shim。
+
 ```sh
-# SW 三层快速 sweep（micro/medium）
+# SW 三层快速 sweep（micro/medium；c_sw 为迁移后的新 runtime/mock/emulator 路径）
 python3 test/verify_harness.py --tiers ir,emulator,c_sw --features FULL \
   --scales micro,medium --distributions uniform,boundary,checkerboard \
   --work-dir build/refactor/verify/harness_sw \
@@ -370,12 +662,14 @@ python3 test/model_matrix/run_matrix.py \
 
 ### 5.5 最终硬件验证流程（`V-HW-FINAL`）
 
+> **〔执行澄清 E-01〕执行时点**: 本节流程**仅在 Phase 8 由 `V-HW-FINAL` 执行**；Phase 8 之前**不做任何板级测试**（各阶段门禁只用仿真/主机/单测证据）；原 Phase 3B 前的 R2 板级 smoke 已由无板卡依赖的 R2-SIM 仿真/主机生产路径 smoke 取代（见 §5.8）。Phase 8 无板卡/串口/JTAG/Vivado 时只能报告 `BLOCKED`，不得以 legacy 流程替代 PASS。
+
 ```sh
 # 1) 快速 elaboration/打包检查（不跑 Vivado 综合）；如无现成 bitstream 再做完整构建并记录配置
 python3 deploy/build_hw.py --target targets/xc7k70t_litenpu_baremetal.py \
   --features CNN --output-dir build/refactor/hw --no-compile-gateware
 
-# 2) Bundle 预检（相对路径解析/manifest/模型输入校验）
+# 2) Bundle 预检（相对路径解析/manifest/模型输入校验；production 路径，无 legacy LXSL firmware）
 python3 deploy/bundle.py --hw-dir build/refactor/hw \
   --model <model>=<model_path.onnx> \
   --output-dir build/refactor/bundle --quiet
@@ -392,7 +686,7 @@ python3 bench/run_hw_test.py \
   --load --samples 1 \
   --out-json build/refactor/hw_test/hw_test_results.json
 
-# 4) Harness 多模型板级 0-ULP（严格串行，单进程）
+# 4) Harness 多模型板级 0-ULP（严格串行，单进程；fpga tier 仅生产路径，无 LXSL）
 python3 test/verify_harness.py --tiers ir,emulator,c_sw,fpga \
   --hw-dir build/refactor/hw --load \
   --port "${UART_PORT:?Set UART_PORT}" \
@@ -403,10 +697,147 @@ python3 test/verify_harness.py --tiers ir,emulator,c_sw,fpga \
 ```
 
 - 目标平台可切换为 `targets/rk_xcku5p_litenpu_baremetal.py` 或 PCIe/Linux 目标；PCIe 流程先用 `deploy/pcie_reload.sh --bitstream build/refactor/hw/fpga.bit --dry-run` 预检，再执行易失加载。
-- 注意：上述过渡期硬件流程依赖 `firmware/legacy_lxsl/firmware/` + `deploy/legacy_lxsl.py` 的 legacy LXSL scheduler firmware（`deploy/build_hw.py`/`bundle.py`/`test/harness` 已显式标注 LEGACY/DEPRECATED）；必须保持该过渡路径可用，或在 Phase 6/7 前完成新 bare-metal/driver 板级链路替换并验证 parity。最终 `V-HW-FINAL` 必须验证重构后的生产路径。
+- **最终硬件路径要求（ADR-0012）**: Phase 3B 硬切换后 **不存在** `firmware/legacy_lxsl/`、`deploy/legacy_lxsl.py`、`LXSLClient`/串口 scheduler parser/transport 或 `--legacy-lxsl` 过渡路径；deploy/bundle/bench/harness 必须走重构后的生产 `npu://`/`baremetal://` 路径（及迁移后的新 plan/runtime/mock/emulator 验证链路），不得再构建或依赖 legacy LXSL scheduler firmware。无板卡或生产路径未就绪时 `V-HW-FINAL` 只能报告 `BLOCKED`，不得以 legacy 流程替代 PASS；最终 `V-HW-FINAL` 必须验证重构后的生产路径且仓库无 legacy 引用。本流程仅 Phase 8 执行（E-01；Phase 8 前无板级测试要求）。
+- 上列命令中的 package/模型为 ABI **v6-only**（Phase 4 已完成 v4/v5 接受路径移除，E-02）：不得提供/使用 v4/v5 package acceptance 参数或 fallback；v4/v5/损坏包必须干净拒绝。
 
 ### 5.6 产物与验收报告规则
 
 - 静态/仿真/硬件验收日志与 JSON 均写入 `build/refactor/verify/Pn/<agent>/...`；不提交生成物。
 - 每个阶段报告包含：commit hash、环境变量/工具版本、执行命令、通过/失败/skip 统计、缺陷列表与修复复验记录、结构指标对比（相对 P0 baseline）。
+- **〔增补 A-15；E-01/E-05 修订〕报告必须额外包含**：**(a)** §5.7 对应行次的"基线 → 实测 → 目标 → 达成/未达成"四列；**(b)** plan 资源预算实测值（A-06）；**(c)** oracle 独立性检查结论与 golden 语料版本号（A-05）；**(d)** 若本阶段含删除动作，R1 在删除前后的两次复跑日志（A-07，Phase 3B 同时附 R2-SIM 复跑）；**(e)** 若存在经批准的 `BLOCKED` 偏离：Phase 8 前无板卡不属于偏离/不阻止门禁；仅 Phase 8 `V-HW-FINAL` 无板卡/工具时记录 `BLOCKED` 条目、批准人与消除条件；**(f)** reloc 条目数与 descriptor 模板字节数实测（A-17）；**(g)** plan 基数与 context 并发规则的验证命令与结果摘要（A-18/A-19）；**(h)** 重叠率与 tile 数实测、几何指纹拒绝用例结果、step-kind 覆盖率矩阵状态（A-20/A-21/A-22）；**(i)** 依赖推导统计（边数 / 伪依赖数）、`pipe_depth` 使用情况与 tile workspace 份数（A-23/A-24）。
 - 任何 skip 必须列明原因；RTL 工具缺失、板卡缺失等不得伪装成 PASS。
+
+### 5.7 〔增补 A-13〕性能/资源目标与度量矩阵
+
+> 规则（A-08）：下表"目标"列必须在阶段执行**前**由 `ORCH` 用 P0 baseline 数字填定；**空目标视为门禁未定义，该阶段不可 PASS**。基线来源：`python3 tools/capture_baseline.py`（`build/refactor/baseline/baseline.json`）与 `python3 tools/capture_structural_baseline.py`（`build/refactor/baseline/structural_baseline.json`）。表中已观测到的基线为 2026-12-16B 实测值，其余留 `<TBD>` 待填。
+
+| 指标 | 定义 / 来源 | 已观测基线 | 目标（执行前填定） | 门禁阶段 |
+|---|---|---|---|---|
+| 运行时最大单文件行数 | `wc -l driver/common/*.c` | 5996（`litenpu_runner.c`） | `<TBD>` | P5 |
+| layout/stride/tail 逻辑出现模块数 | `grep -l -e stride -e STRIDED -e PAD64 driver/common/*.c` | **7 / 8 个模块**（`runner` 173 处、`cpu_fallback` 153 处、`session` 74 处） | 目标应为 **1**（仅 `layout/`） | P5 |
+| plan 常驻字节数 | package v6 plan section size | 无（v5 无 plan section） | `<TBD>`（按模型给上限） | P4 / P5 |
+| descriptor 数 / step 数 | plan stats | 无 | `<TBD>` | P4 / P5 |
+| tile 数（descriptor 模板条数）/ 每 step 平均 tile 数 | plan stats（A-21 tile 级产物） | 无（v5 plan 未定层次） | `<TBD>`；`bert_base` 必须实测后填定 | P4 / P5 |
+| 重叠率（可重叠相邻 step 对 / 总相邻 step 对） | plan schedule 静态统计（A-20/A-23） | 无（v5 全串行，视作 0） | `<TBD>`（要求 > 0 且逐阶段提升） | P4 / P5 |
+| tile 级重叠率（流水覆盖的 tile 数 / 总 tile 数） | `tile_loop.pipe_depth` 静态统计（A-24） | 无（视作 0） | `<TBD>`（要求使用 `pipe_depth ≥ 2` 的模型占比 > 0） | P4 / P5 |
+| `pipe_depth` 与 tile workspace 份数 | plan stats + 静态池算式 | 无 | `<TBD>`（裸机需给最大 K 的容量算式） | P5 |
+| 依赖边数 / 被消除的伪依赖数 | compiler 冲突分析统计（A-23） | 无 | `<TBD>`（伪依赖数应为 0，结构指标） | P4 |
+| descriptor 模板字节数 / reloc 条目数 | package v6 plan+reloc section size | 无（v5 无 plan/reloc section） | `<TBD>`（A-17，按模型给上限） | P4 / P5 |
+| context 数 × workspace 上限 | context 配置 + 静态池算式 | 无（v5 为隐式单状态） | `<TBD>`（A-19，裸机需给 N 的硬件上限） | P5 |
+| copy passes / staging 双拷贝次数 | `test_perf_structures.py` 结构统计 | `<TBD>` | `<TBD>` | P6 |
+| heap alloc 次数 / 每 batch | 结构统计 | `<TBD>` | `<TBD>` | P6 |
+| per-step submit / wait / fence 次数 | `litenpu_diag` + 板级 profile | `<TBD>` | `<TBD>` | P7 |
+| BO 数 / BO_SYNC 次数 / ioctl 次数 | `litenpu_diag` + 板级 profile | `<TBD>` | `<TBD>` | P7 |
+| cycles / GOPS（板级） | phase counters + `bench/profiler/` | `<TBD>` | `<TBD>` | P7 / P8 |
+| 冷启动到首个 step 下发 | 板级测量 | `<TBD>` | `<TBD>` | P8 |
+
+- 〔增补 A-13〕未达成项必须列为缺陷并路由修复，**不得**降级为"后续优化"或在下一阶段顺延。
+
+### 5.8 〔增补 A-14；E-01/E-02/E-03 修订〕增补验证命令（R1 / R2-SIM / oracle / plan 预算 / 契约真源）
+
+```sh
+# R1：最小垂直切片（Phase 3A 必须绿；Phase 3B 删除后复跑仍须绿）
+python3 test/verify_harness.py --tiers ir,emulator,mockplan \
+  --models micro_gemm_odd_m1 --distributions uniform,boundary \
+  --work-dir build/refactor/verify/R1 \
+  --out-json build/refactor/verify/R1/report.json
+
+# oracle 独立性检查（禁止 emulator 复用 runtime 的 layout primitives / cmd emitter）
+python3 -m unittest test.test_oracle_independence -v
+
+# 冻结 golden 语料一致性（禁止未走 re-freeze PR 的期望值漂移）
+python3 -m unittest test.test_golden_corpus -v
+
+# plan 资源预算（A-06）
+python3 tools/plan_budget.py --models resnet18,mobilenetv3_small,bert_base \
+  --out-json build/refactor/verify/plan_budget.json
+
+# 契约单一真源一致性（A-03）
+python3 tools/gen_contracts.py --check
+
+# 重定位契约：地址无关性 / patch 后逐字节一致 / 负向拒绝（A-17）
+python3 -m unittest test.test_reloc_contract -v
+
+# plan 基数契约：v6 恰含 1 个 ExecutionPlan；0 个与 2 个必须干净拒绝（A-18）
+python3 -m unittest test.test_plan_cardinality -v
+
+# 并发句柄语义：context 间并发 / context 内 in-order / 同 context 并发返回 BUSY（A-19）
+python3 -m unittest test.test_context_concurrency -v
+
+# step 并发表达：串行 vs 静态部分序结果逐位相等 / 非法 waits_on 拒绝 / 重叠率统计（A-20）
+python3 -m unittest test.test_plan_schedule -v
+
+# 冲突闭包：WAW/WAR 冲突但无 waits_on 必须拒绝；清空 waits_on 后真实模型必须被拒绝（A-23）
+python3 -m unittest test.test_plan_schedule.PlanHazardTest -v
+
+# tile 流水：pipe_depth ∈ {0,1,2} 数值逐位相等 / 深度与 buffer 份数不相容拒绝（A-24）
+python3 -m unittest test.test_tile_pipeline -v
+
+# tile 级 plan 与 HW 几何指纹：同 feature_mask、不同 TILE_M/SIMD_K 必须逐字段拒绝（A-21）
+python3 -m unittest test.test_hw_geometry_fingerprint -v
+
+# step kind 覆盖率矩阵：model_matrix 全算子可表达为既有 step（A-22，P4 起为硬门禁）
+python3 -m unittest test.test_step_kind_coverage -v
+
+# R2-SIM：仿真/主机生产路径 smoke（Phase 3B 前置门禁；〔执行澄清 E-01〕取代原 R2 板级 smoke；无板卡依赖）
+# 原 R2 板级命令已废弃，Phase 8 前不做板级测试；板级验证命令见 §5.5（仅 Phase 8 V-HW-FINAL）。
+# 精确 tier 名由 Phase 3A 在 test/README.md 与 test/harness/pipeline.py 登记（建议 mockplan）；
+# 至少覆盖 R1 最小垂直切片 + host/mock 新 plan/runtime 生产路径 0-ULP，且不链接 software/src、不依赖 LXSL。
+python3 test/verify_harness.py --tiers ir,emulator,mockplan --models micro_gemm_odd_m1 \
+  --distributions uniform,boundary \
+  --work-dir build/refactor/verify/R2_SIM --out-json build/refactor/verify/R2_SIM/report.json
+```
+
+- 〔增补 A-14；E-01 修订〕`mockplan` 为"新 plan + mock/host runtime" tier 的**建议名**（Phase 3A 定义、Phase 3B 迁移 `c_sw` 时启用）。若最终命名不同，必须在 Phase 3A 的 `test/README.md` 与 `test/harness/pipeline.py` 中显式登记；且**不得**复用已删除的 `c_sw` 名称，以免混淆历史证据。原 R2 板级 smoke 命令已由 R2-SIM 取代；**Phase 8 前不做板级测试**（E-01），§5.5 板级命令仅在 Phase 8 `V-HW-FINAL` 执行。
+- 〔增补 A-14；执行澄清 E-03 修订〕`tools/gen_contracts.py` + `spec/capability_geometry.json` 下 capability/geometry 数据文件为 **Phase 2 出口交付物**（`--check` 退出码 0 + tamper 反向测试；已落盘且 `--check` 通过，tamper 反向测试在 `test/test_abi_compat.py`（test_09）与 `test/test_capability_matrix.py`（test_06）中通过；combined 20/20 全绿）；`test/test_oracle_independence.py`、`test/test_golden_corpus.py`、`tools/plan_budget.py` 归 **Phase 3A**（由 `IMP-TEST` / `IMP-COMP` 实现，并纳入 §5.2 canonical 门禁）。
+- 〔增补 A-17/A-18/A-19；E-02/E-03 修订〕`test/test_reloc_contract.py`、`test/test_plan_cardinality.py` 归 Phase 3A（契约骨架 + property/负向测试；v6 schema/validator + v4/v5 clean-reject 负向测试在 3A，实际接受路径移除与端到端 clean-reject 升级在 Phase 4）；`test/test_context_concurrency.py` 归 Phase 5（Phase 2 仅冻结 `litenpu_context_t` typedef/API shape 与 ADR-0007 矩阵并通过 public header 编译测试）。三者均须进入 §5.5 `V-HW-FINAL`（仅 Phase 8）的抽检清单——reloc 地址无关性是"同一 bitstream 跑多模型"成立的前提，context 隔离是 batch/async 正确性的前提。
+- 〔增补 A-20/A-21/A-22〕`test/test_plan_schedule.py`、`test/test_hw_geometry_fingerprint.py`、`test/test_step_kind_coverage.py` 归 Phase 3A（骨架）；`test_plan_schedule.py` 与覆盖率矩阵在 **Phase 4 起升级为硬门禁**（覆盖率矩阵是 §2 约束 13 的唯一放行证据）。三者同样进入 `V-HW-FINAL`（仅 Phase 8，E-01）抽检：板级换 bitstream 的几何指纹拒绝、以及重叠派发在真实硬件上的 0-ULP，都只能在板上验；Phase 8 前只用 mock/host/仿真证据。
+- 〔增补 A-14〕A-06 的裸机静态池容量算式与最坏用例由 `IMP-RT` 在 Phase 5 交付，结论写入本表"plan 常驻字节数"一行的目标说明。
+
+---
+
+## 附录 A. 〔增补 A-00〕评审增补索引（2026-12-16B）
+
+> 检索：`grep -n "〔增补 A-" doc/20261216_litenpu_software_refactor_execution_plan.md`
+
+| ID | 位置 | 类型 | 内容 | 评审依据 |
+|---|---|---|---|---|
+| A-00 | 文首、§0、本附录 | 约定 | 增补标记约定与索引 | 便于区分本次评审增补与既有正文 |
+| A-01 | §0.2、Phase 2 出口、§5.2 | 阻塞项 / 门禁 | 权威文档在工作树被删、ADR `0005`–`0012` 未落盘；Phase 2/3 门禁无规范可引（**已由 E-05 解除，门禁保留**） | `git status` 显示 `doc/` 下 7 个已跟踪文档为 `D`，`doc/adr/` 目录不存在 |
+| A-02 | §0.2 | 事实登记 | 已落地代码/工具侧事实（LOC、`PKG_ABI 5u`/`MIN 4u`、已存在工具与内部头）登记为评审基线与 §5.7 起点 | `wc -l`、`grep LITENPU_PKG_ABI_VERSION`、文件存在性逐项核对 |
+| A-03 | §1.3.7、§5.2 | 定案 | capability/geometry 单一真源由"spec 生成 **或** regeneration-diff"定案为 **spec 生成**；**E-03：`spec/` + `tools/gen_contracts.py --check` + tamper 测试定为 Phase 2 出口交付物** | 冻结条款中出现二选一等于未冻结 |
+| A-04 | §1.3.13 | 修订 | legacy 硬删除保留在 Phase 4 之前，但加入 R1/R2 前置门禁；**E-01：R2 板级前置改为 R2-SIM 仿真生产路径 smoke；板级仅 Phase 8 `V-HW-FINAL`** | 原计划删除早于替代实现 |
+| A-05 | §2.9 | 新约束 | 独立 oracle 冻结：`compiler/emulator.py`（numpy, 2576 行）+ `test/golden/` 不得并入共享 primitives，期望值不得由共享代码生成 | 删除 `software/src` 后仅剩一个独立实现，共享代码会掩盖公共模式错误 |
+| A-06 | §2.10、§5.7 | 新约束 | plan/descriptor 资源预算与裸机静态池容量算式 | `tensors[]`/`steps[]` 为 bare-metal 新增常驻开销，原计划无任何上限 |
+| A-07 | §2.11 | 新约束 | "删除 + 替代"型 PR 必须先有可执行替代路径与通过证据 | 禁止"先删后建" |
+| A-08 | §2.12、Phase 6/7 出口、§5.7 | 新约束 | 性能/结构项必须有填定的数值目标，空目标 = 门禁未定义 | 原出口条件只写"改善"/"下降"，不可判定 |
+| A-09 | Phase 2 出口、Phase 6 出口 | 移交 | partitioner 一致性判定从 Phase 2 移到 Phase 6 | partitioner 归一化在 Phase 6，Phase 2 不可能达成 |
+| A-10 | Phase 3 标题/目标/出口、§4 引言 | 结构性修订 | Phase 3 拆为 3A（加法）/ 3B（删除），新增 **R1 最小垂直切片** | 原 Phase 3 删除替代物未建；`V-SIM-P3` 要求跑不存在的迁移路径 |
+| A-11 | Phase 3B、Phase 5 目标、§4 引言 | 新增阶段 | 硬删除阶段 + R2 板级前置门禁 + 回滚语义例外；**E-01：R2 改为 R2-SIM 无板卡仿真生产路径 smoke，Phase 8 前不做板级测试；E-02：v4/v5 接受路径移除移至 Phase 4** | Phase 3 出口到 Phase 8 约 3–4 个月无硬件证据；"每阶段可独立回滚"对删除阶段不成立 |
+| A-12 | Phase 4 目标 | 附加约束 | v6 发射与 oracle 独立性并行检查；v6 格式/loader 先合、executor 后合 | 单一 PR 同时改 ABI 与执行语义会使契约破坏点无法二分定位 |
+| A-13 | §5.7 | 度量 | 性能/资源目标矩阵（含已观测基线：7/8 模块含 layout 逻辑、`runner.c` 5996 行） | 无度量则 Phase 5/6/7 出口无法判定 |
+| A-14 | §5.8 | 命令 | R1 / R2 / oracle / golden / plan 预算 / 契约真源 的验证命令与交付物归属；**E-01：R2 命令改为 R2-SIM 无板卡仿真生产路径 smoke；E-03：`gen_contracts`/`spec/` Phase 2 出口已交付并全绿，其余 Phase 3A** | 让 A-05/A-06/A-10/A-11 的门禁可执行 |
+| A-15 | §5.6 | 报告 | 阶段报告新增 5 项必填字段；**E-01：Phase 8 前无板卡不算偏离，仅 Phase 8 `V-HW-FINAL` 记录 `BLOCKED`** | 让上述门禁在报告层面可审计 |
+| A-16 | §0.4 | 建议 | 文档三拆 + 任务表加 `task_id`/`status`（本次不执行） | 同一段叠三层 `superseded`，门禁无法机器化 |
+| A-17 | §1.3.14、§1.1 补充、Phase 3A/4/5、§5.7–5.8 | 契约（新增第 14 条） | 地址无关 `HWTileDesc` 模板 + `lp_reloc_t` 重定位表；emitter 归 compiler，runtime 只做 patch 与解析校验 | 主流栈（TensorRT relocation list / IREE buffer binding）均以 reloc 解耦产物与地址；现文档 `grep reloc` 为 0，且 emitter 在 `IMP-RT` 会让 runtime 持有 model/layout 语义 |
+| A-18 | §1.3.8 修订、Phase 3A/4/5、§5.8 | 契约（修订第 8 条） | v6 package 恰含 1 个 `ExecutionPlan`；`LITENPU_ERR_PLAN_COUNT`；shape bucket 走未来 `PLAN_DIRECTORY` | 单/多 plan 决定 section directory 形状，事后改即 ABI 破坏；原文档未定且 MF-14 仅说"不支持时诊断" |
+| A-19 | §1.3.3 修订、Phase 2/5/6、§5.8 | 契约（修订第 3 条） | `slot` 公开为 `litenpu_context_t`（对齐 `IExecutionContext`/`InferRequest`）；context 间并发安全、context 内 in-order、同 context 并发返回 `BUSY`；`session` 降为稳定糖；**E-03：Phase 2 冻结公开 opaque typedef + ADR-0007 完整 API shape/线程安全矩阵（行为 Phase 5）** | 并发单元无公开命名与仲裁规则，adapter 需二次翻译；主流栈以 execution context 为并发单元且无显式 stream |
+| A-20 | §1.3.12、§2.13–14、Phase 3A/5、§5.7–5.8 | 契约（修订第 12 条） | `lp_step_t` 增 `engine_id` 与静态 `waits_on[]`（提交顺序 = 数组顺序，部分序派发，禁动态调度） | `steps[]` 原为扁平有序 + 仅 `SYNC_RANGE`，无 engine/barrier/DAG 概念；硬件有对等子引擎 + CommandRing 自动派发，串行 plan 拿不到 MF-16/17/22 的时间收益 |
+| A-21 | §1.3.8/12/14、§1.1 第 8 条、Phase 3A/4、§5.7 | 契约（修订第 8/12/14 条） | plan 定为 tile 级（runtime 只 patch/fire）；package header 增 `hw_geometry` 指纹与逐字段校验（复用 `HW_CAPS_MISMATCH`） | "runtime 不推导 geometry"与"emitter lower 到 HWTileDesc"不可并存（tile 数是 geometry）；本条修订前 `grep TILE_M` 为 0，换 TILE_M 的 bitstream 会静默算错 |
+| A-22 | §1.3.4/8/12、§2.13、Phase 4/5、§5.8 | 契约（三处小增） | (a) `source_op_index`/name 定位；(b) `lp_step_kind_t` 闭合 + 覆盖率矩阵；(c) model load 设备内存准入 | 事后加字段要改 section 布局；`lp_step_kind_t` 列表以"等"结尾 = 未闭合；多模型驻留无准入检查 |
+| A-23 | §1.3.12 修订、§2.15、Phase 3A/4/5、§5.7–5.8 | **修正 A-20 的错误规则** | `lp_step_t.access[]`（与 `bo_slot` 同空间）；`waits_on` 由 RAW/WAR/WAW 区间冲突**推导**；validator 独立复核冲突闭包；`engine_id` 仅资源互斥 | A-20 原文"engine 不冲突即可重叠"不成立——引擎互斥与内存冒险无关，重叠会静默损坏数据；主流（IREE/XLA）均由 buffer 冲突推导 barrier |
+| A-24 | §1.3.12、§2.15、Phase 3A/4/5、§5.7–5.8 | 契约（修订第 12 条） | `tile_loop{tile_count, pipe_depth, stages[]{engine_id, lag, access[]}}`：声明式不展开，compiler 定深度、runtime 机械轮转 | step 级部分序只能表达跨层重叠；主要吞吐来自 tile 循环内双缓冲，而原 schema 无任何表示（"双缓冲"只出现在任务描述里） |
+| A-25 | §0.5 | 治理 | §1.3 冻结声明：此后契约只经 ADR 修订，本文件不再追加契约条文 | 25 条增补 / 775+ 行已过边际收益点；继续追加的成本高于收益，变更应转入 ADR + 理由记录 |
+
+### A.1 〔执行澄清 E-00〕2026-12-16C 记录（A-25 允许的阶段任务/门禁措辞调整；§1.3 契约语义未改写）
+
+| ID | 位置 | 类型 | 内容 | 关联 ADR/门禁 |
+|---|---|---|---|---|
+| E-01 | Phase 3/3B/5/8、§4 引言、§5.5/§5.6/§5.8、A-04/A-10/A-11/A-14/A-15 | 门禁/时点 | Phase 8 前不做任何板级测试；板级 smoke/0-ULP 仅 Phase 8 `V-HW-FINAL`；原 R2 板级前置门禁由无板卡依赖的 R2-SIM 仿真/主机生产路径 smoke（R1 + fast sim/host 0-ULP）取代；Phase 3B 回滚复跑 R1+R2-SIM；Phase 8 无板卡仍 `BLOCKED` | ADR-0012 revised；Phase 8 `V-HW-FINAL` |
+| E-02 | Phase 2/3/3A/3B/4/5/8、§5.2/§5.8、约束 8 | 阶段边界 | Phase 3B 删除 legacy LXSL/`software/src`/旧 headers/URI aliases/legacy harness paths（保留 boot ROM + `litenpu_abi.h`/`litenpu_hal.h`）；package ABI v4/v5 接受路径移除 + v6-only parser/emitter 切换在 Phase 4 随完整 v6 compiler+loader 落地，Phase 4 出口要求 v4/v5/未知版本端到端 clean-reject 负向测试；Phase 3B 不删除 v4/v5 接受路径；目标 Phase 8 前达成 v6-only | ADR-0010/0011/0012 revised；Phase 4 硬门禁 |
+| E-03 | Phase 2 目标/任务/出口、§5.2/§5.8、A-03/A-19 | Phase 2 出口交付 | Phase 2 冻结公开 opaque `litenpu_context_t` typedef + ADR-0007 完整 API shape/thread-safety matrix（行为 Phase 5；Phase 2 尚无公开 context 函数）；A-03 单一真源 `spec/` + `tools/gen_contracts.py --check` + tamper 反向测试为 Phase 2 出口交付物；`compiler/diagnostics.py` 按 ADR-0010 将派生 ratio 从序列化输出移除并在 `from_dict` 拒绝。**当前状态**：ADR 0005–0012/header split/contract modules（含 fused-LUT/geometry edge 修复）/公开 `litenpu_context_t` typedef/`spec`+generator+生成头（`--check` 通过）/diagnostics ratio 对齐/`test/test_abi_compat.py`（10/10 通过：含 A-03 tamper 反向测试、header/ABI、context typedef、symbol export、v5 package/corruption）/`test/test_capability_matrix.py`（10/10 通过：geometry/capabilities/diagnostics/spec/boundaries）均已落盘并全绿（combined 20/20）；Phase 2 契约测试已全绿，出口仅剩验证/文档门禁复核；v6 schema/validator + v4/v5 clean-reject 负向测试等为 Phase 3A、v6-only 切换为 Phase 4 | ADR-0003/0005/0007/0010；Phase 2 出口 |
+| E-04 | Phase 2/3A/4、§5.2、A-19 | 测试口径 | Phase 2 保留当前 v5 baseline/ABI/corruption 测试；v6 schema/validator + v4/v5 clean-reject 负向测试（无 v4/v5 接受 fixture）属 Phase 3A；实际 v6-only 切换属 Phase 4 | Phase 2/3A/4 门禁 |
+| E-05 | §0.2、Phase 2 出口、§5.2 | 阻塞项状态 | B1 已解除：已逐项恢复已跟踪文档（`doc/ARCHITECTURE.md`/`doc/COMPATIBILITY.md`/`doc/PRODUCTION_INVENTORY.md`/`doc/adr/0000`–`0004`），落盘 ADR 0005–0012，计划文件备份保留未覆盖；Phase 2 出口文档门禁（ADR 0005–0012 存在、已跟踪权威文档无 `D` 状态）保留 | ADR-0003/0012；Phase 2 出口 |
+| E-06 | 全文/Phase 2 状态 | 事实登记 | Phase 2 当前树：公开/internal header split、公开 `litenpu_context_t` typedef、`compiler/{geometry,capabilities,diagnostics}.py` 契约模块（含 fused-LUT/geometry edge 修复）存在；`spec`+generator+生成头与 diagnostics ratio 对齐完成，`test_abi_compat.py` 10/10 + `test_capability_matrix.py` 10/10 全绿（20/20）；package ABI 当前 v5（v4/v5 接受至 Phase 4 切换）；legacy LXSL/`software/src`/firmware/旧 aliases 仍在直到 Phase 3B；mock 仅 opt-in；`software/pcie_boot_rom/` 保留；无 RTL 修改 | 当前状态基线 |
+
+- 〔增补 A-00〕**未纳入本次增补的评审意见**（需另行决策，故未写成条款）：(1) 直接按本文件执行的总工期估计偏重（8 阶段 / 13–20 周 / 双验证 agent，对"single-maintainer-friendly"库偏多），建议在 Phase 3A 的 R1 绿之后重新估一次剩余工期；(2) Phase 2 "13 条契约 / 10 个 ADR 先冻结"的顺序建议整体后移为"R1 先行、契约随后冻结"，A-10 已部分落地该建议，但尚未改动 §1.3 与 Phase 2 的条款顺序。

@@ -18,7 +18,7 @@
 #include "litenpu_internal.h"
 #include "litenpu_linux.h"
 
-int litenpu_linux_init(void)
+LITENPU_API int litenpu_linux_init(void)
 {
     static const struct {
         const char *scheme;
