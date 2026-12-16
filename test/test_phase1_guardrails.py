@@ -4,12 +4,14 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Phase 1 guardrails: removed legacy Linux backends, shared source manifest, and legacy firmware isolation."""
+"""Phase 1/3B guardrails: removed legacy backends/stack, shared source manifest, and production assets only."""
 
 from __future__ import annotations
 
 import ast
 import fnmatch
+import importlib
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -73,8 +75,24 @@ class TestPhase1Guardrails(unittest.TestCase):
             "backend_linux_uio,backend_pcie,"
             "litenpu_backend_linux_uio_ops,litenpu_backend_pcie_ops,"
             "pcie_find_xilinx_sysfs_resource0,"
-            "uio://,linux_uio://,devmem://,pcie://,pcie_linux://"
+            "uio://,linux_uio://,devmem://,pcie://,pcie_linux://,"
+            "npu_dev://,soc://,litex://,"
+            "legacy_lxsl,build_scheduler_firmware,get_firmware_dir,"
+            "get_src_dir,get_host_sources,get_litex_sources,"
+            "litenpu_scheduler_fw,scheduler_fw,"
+            "software/src,software/include/litenpu_runtime.h,"
+            "software/include/litenpu_scheduler.h,"
+            "LXSLClient,encode_lxsl_frame,parse_scheduler_serial_log,wait_scheduler_ready,"
+            "c_sw,migen_sim,HostCSW,LITENPU_SERIAL_,LITENPU_JOB_ABI_VERSION,"
+            "LITENPU_JOB_MAGIC,JobTableHeader,JobDesc,JobState,JobFlags,SerialCmd,"
+            "SchedDebugLevel,LITENPU_SCHED_DEBUG_,litenpu_hal_sw_,litenpu_hal_litex,"
+            "LITENPU_JOB_FLAG_,litenpu_job_table_t,litenpu_job_desc_t,"
+            "litenpu_job_state_t,litenpu_hal_sched_,LITENPU_BAKED_,"
+            "pack_job_table,unpack_job_table,LITENPU_SOURCE_SERIAL_UART"
         ).split(",")
+        # Removed harness `xsim` tier token, while existing RTL docs may name the
+        # Vivado `xsim` simulator tool in backticked tool-discipline prose.
+        xsim_tier_re = re.compile(r"(?<!Vivado `)(?<!in `)\bxsim\b")
 
         scan_files: list[Path] = []
         for rel in root_files:
@@ -103,7 +121,13 @@ class TestPhase1Guardrails(unittest.TestCase):
             for token in forbidden:
                 if token in text:
                     hits.append(f"{rel}: {token}")
-        self.assertEqual(hits, [], f"production references to removed legacy backends: {hits}")
+            if xsim_tier_re.search(text):
+                hits.append(f"{rel}: xsim")
+        self.assertEqual(
+            hits,
+            [],
+            f"production references to removed legacy backends/URIs/stack: {hits}",
+        )
 
     def test_02_shared_source_manifest_and_makefile_consumers(self) -> None:
         manifest_path = _REPO_ROOT / "driver" / "sources.mk"
@@ -209,7 +233,9 @@ class TestPhase1Guardrails(unittest.TestCase):
         if not cc or make_bin is None:
             self.skipTest("host C compiler / make unavailable")
 
-        out_dir = get_build_dir("refactor", "test_phase1_guardrails", "driver_default")
+        out_dir = get_build_dir(
+            "refactor", "P3B", "guard_tests", "test_phase1_guardrails", "driver_default"
+        )
         out_dir.mkdir(parents=True, exist_ok=True)
         out_rel = os.path.relpath(out_dir, _REPO_ROOT)
         env = get_tool_env(include_vivado=False)
@@ -274,6 +300,9 @@ int main(void)
     if (litenpu_open_uri("pcie_linux://", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 6;
     if (litenpu_open_uri("mock://", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 7;
     if (litenpu_open_uri("UIO://", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 8;
+    if (litenpu_open_uri("npu_dev://0", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 10;
+    if (litenpu_open_uri("soc://", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 11;
+    if (litenpu_open_uri("litex://", NULL, &dev) != LITENPU_ERR_NOT_FOUND || dev != NULL) return 12;
 
     printf("PASS PHASE1_URI_POLICY\n");
     return 0;
@@ -317,41 +346,172 @@ int main(void)
         )
         self.assertIn("PASS PHASE1_URI_POLICY", run_proc.stdout)
 
-    def test_04_legacy_firmware_and_deploy_helpers(self) -> None:
-        fw_dir = _REPO_ROOT / "firmware" / "legacy_lxsl" / "firmware"
-        self.assertTrue(fw_dir.is_dir(), "legacy LXSL firmware directory missing")
-        for name in "Makefile,linker.ld,main.c".split(","):
-            self.assertTrue((fw_dir / name).is_file(), f"missing {name} in legacy firmware directory")
-        self.assertFalse(
-            (_REPO_ROOT / "test" / "baremetal_lxsl").exists(),
-            "legacy test/baremetal_lxsl must stay removed",
+    def test_04_legacy_stack_removed_and_production_assets_only(self) -> None:
+        removed_paths = (
+            "firmware/legacy_lxsl",
+            "firmware/legacy_lxsl/firmware",
+            "deploy/legacy_lxsl.py",
+            "software/src",
+            "software/include/litenpu_runtime.h",
+            "software/include/litenpu_scheduler.h",
+            "test/baremetal_lxsl",
+            "test/c_fixtures/embedded_model_smoke.c",
+            "test/profiling/c_sw.py",
+            "test/profiling/driver_probe.c",
+            "test/profiling/driver_probe.py",
+            "test/profiling/families",
+            "test/profiling/findings.py",
+            "test/profiling/pipeline.py",
+            "test/profiling/profile_model.py",
+            "test/profiling/report.py",
+            "test/test_v4_phase1c_causal_softmax.py",
+            "test/test_v4_phase1d1_zynq_axi_xsim.py",
         )
+        for rel in removed_paths:
+            with self.subTest(removed=rel):
+                self.assertFalse(
+                    (_REPO_ROOT / rel).exists(),
+                    f"removed legacy path must stay deleted: {rel}",
+                )
 
+        production_assets = (
+            "software/pcie_boot_rom/main.c",
+            "software/pcie_boot_rom/Makefile",
+            "software/include/litenpu_abi.h",
+            "software/include/litenpu_hal.h",
+        )
+        for rel in production_assets:
+            with self.subTest(production_asset=rel):
+                self.assertTrue(
+                    (_REPO_ROOT / rel).is_file(),
+                    f"missing retained production software asset: {rel}",
+                )
+
+        import litenpu.deploy as deploy
         import litenpu.software as software
 
-        self.assertFalse(hasattr(software, "build_scheduler_firmware"))
-        self.assertFalse(hasattr(software, "get_firmware_dir"))
-        for name in "build_scheduler_firmware,get_firmware_dir".split(","):
-            self.assertNotIn(name, getattr(software, "__all__", []))
+        removed_software_helpers = (
+            "build_scheduler_firmware",
+            "get_firmware_dir",
+            "get_src_dir",
+            "get_host_sources",
+            "get_litex_sources",
+        )
+        self.assertEqual(
+            sorted(software.__all__),
+            ["get_boot_rom_dir", "get_include_dir"],
+        )
+        for name in removed_software_helpers:
+            with self.subTest(software_helper=name):
+                self.assertFalse(
+                    hasattr(software, name),
+                    f"removed legacy software helper still exposed: {name}",
+                )
+                self.assertNotIn(name, software.__all__)
+        self.assertEqual(
+            Path(software.get_include_dir()).resolve(),
+            (_REPO_ROOT / "software" / "include").resolve(),
+        )
         self.assertTrue(Path(software.get_include_dir()).is_dir())
-        self.assertTrue(Path(software.get_src_dir()).is_dir())
-        for path in software.get_host_sources():
-            self.assertTrue(Path(path).is_file(), f"missing legacy host source {path}")
+        self.assertEqual(
+            Path(software.get_boot_rom_dir()).resolve(),
+            (_REPO_ROOT / "software" / "pcie_boot_rom").resolve(),
+        )
+        self.assertTrue(Path(software.get_boot_rom_dir()).is_dir())
 
-        from litenpu.deploy import legacy_lxsl
+        software_src = (_REPO_ROOT / "software" / "__init__.py").read_text(
+            encoding="utf-8"
+        )
+        software_tree = ast.parse(software_src, filename="software/__init__.py")
+        top_level_defs = {
+            node.name
+            for node in software_tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        self.assertEqual(top_level_defs, {"get_include_dir", "get_boot_rom_dir"})
 
-        self.assertTrue(callable(legacy_lxsl.build_scheduler_firmware))
-        self.assertTrue(callable(legacy_lxsl.get_firmware_dir))
-        for name in "build_scheduler_firmware,get_firmware_dir".split(","):
-            self.assertIn(name, getattr(legacy_lxsl, "__all__", []))
-        self.assertEqual(Path(legacy_lxsl.get_firmware_dir()).resolve(), fw_dir.resolve())
+        self.assertIsNone(importlib.util.find_spec("litenpu.deploy.legacy_lxsl"))
+        with self.assertRaises(ModuleNotFoundError):
+            importlib.import_module("litenpu.deploy.legacy_lxsl")
+        self.assertFalse(hasattr(deploy, "legacy_lxsl"))
+        removed_deploy_exports = (
+            "build_scheduler_firmware",
+            "get_firmware_dir",
+            "LXSLClient",
+            "encode_lxsl_frame",
+            "parse_scheduler_serial_log",
+            "wait_scheduler_ready",
+        )
+        for name in removed_deploy_exports:
+            with self.subTest(deploy_export=name):
+                self.assertFalse(
+                    hasattr(deploy, name),
+                    f"removed legacy deploy helper still exposed: {name}",
+                )
+                self.assertNotIn(name, getattr(deploy, "__all__", []))
 
-        legacy_src = (_REPO_ROOT / "deploy" / "legacy_lxsl.py").read_text(encoding="utf-8")
-        self.assertIn("def build_scheduler_firmware(", legacy_src)
-        self.assertIn("def get_firmware_dir(", legacy_src)
-        software_src = (_REPO_ROOT / "software" / "__init__.py").read_text(encoding="utf-8")
-        self.assertNotIn("def build_scheduler_firmware(", software_src)
-        self.assertNotIn("def get_firmware_dir(", software_src)
+        setup_text = (_REPO_ROOT / "setup.py").read_text(encoding="utf-8")
+        setup_tree = ast.parse(setup_text, filename="setup.py")
+        packages = None
+        package_data = None
+        for node in ast.walk(setup_tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (isinstance(func, ast.Name) and func.id == "setup"):
+                continue
+            for kw in node.keywords:
+                if kw.arg == "packages":
+                    packages = ast.literal_eval(kw.value)
+                elif kw.arg == "package_data":
+                    package_data = ast.literal_eval(kw.value)
+        self.assertIsInstance(packages, list)
+        self.assertIn("litenpu.software", packages)
+        self.assertIsInstance(package_data, dict)
+        software_patterns = package_data.get("litenpu.software")
+        self.assertIsInstance(software_patterns, list)
+        self.assertEqual(
+            sorted(software_patterns),
+            [
+                "include/litenpu_abi.h",
+                "include/litenpu_hal.h",
+                "pcie_boot_rom/*",
+            ],
+        )
+        software_dir = _REPO_ROOT / "software"
+        matched_software_files: set[str] = set()
+        for pattern in software_patterns:
+            with self.subTest(software_package_data=pattern):
+                self.assertNotIn("src/", pattern)
+                self.assertNotIn("litenpu_runtime.h", pattern)
+                self.assertNotIn("litenpu_scheduler.h", pattern)
+                matches = [p for p in software_dir.glob(pattern) if p.is_file()]
+                self.assertTrue(
+                    matches,
+                    f"litenpu.software package_data pattern {pattern!r} matches no files",
+                )
+                for match in matches:
+                    matched_software_files.add(
+                        match.relative_to(software_dir).as_posix()
+                    )
+        self.assertTrue(
+            {
+                "include/litenpu_abi.h",
+                "include/litenpu_hal.h",
+                "pcie_boot_rom/main.c",
+                "pcie_boot_rom/Makefile",
+            }.issubset(matched_software_files),
+            matched_software_files,
+        )
+        allowed_software_files = {
+            "include/litenpu_abi.h",
+            "include/litenpu_hal.h",
+        }
+        for rel in matched_software_files:
+            self.assertTrue(
+                rel in allowed_software_files or rel.startswith("pcie_boot_rom/"),
+                f"unexpected legacy file packaged under litenpu.software: {rel}",
+            )
 
     def test_05_backend_mode_switch_without_clean_rebuilds_libraries(self) -> None:
         cc = os.environ.get("CC", "").strip() or shutil.which("gcc")
@@ -360,7 +520,9 @@ int main(void)
         if not cc or make_bin is None or nm_bin is None:
             self.skipTest("host C compiler / make / nm unavailable")
 
-        out_dir = get_build_dir("refactor", "test_phase1_guardrails", "driver_switch")
+        out_dir = get_build_dir(
+            "refactor", "P3B", "guard_tests", "test_phase1_guardrails", "driver_switch"
+        )
         shutil.rmtree(out_dir, ignore_errors=True)
         out_dir.mkdir(parents=True, exist_ok=True)
         out_rel = os.path.relpath(out_dir, _REPO_ROOT)

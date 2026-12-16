@@ -9,11 +9,7 @@
 import ast
 import importlib.util
 import json
-import os
 import re
-import shutil
-import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,25 +25,26 @@ from litex.soc.integration.soc_core import SoCMini
 
 from litenpu.common import (
     LITENPU_ALIGN_BYTES,
+    LITENPU_PKG_ABI_VERSION,
+    LITENPU_PKG_MAGIC,
     ActType,
     ChannelEpilogue,
     DType,
     HardwareConfig,
-    JobDesc,
-    JobState,
     LayerDesc,
     LayerFlags,
     OpType,
-    SchedDebugLevel,
+    PackageHeader,
     align_up,
+    compute_crc32,
     get_build_dir,
     load_hw_config_from_dir,
+    pack_package_flags,
     quantize_multiplier,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
 from litenpu.soc import LiteNPUCore, add_litenpu
-from test.test_runtime_u6 import _assemble_pkg
 
 
 _LITENPU_DIR = Path(__file__).resolve().parent.parent
@@ -144,6 +141,60 @@ class _WishboneSimSoC(SoCMini):
             fifo_depth = 16,
             with_irq   = True,
         )
+
+
+def _assemble_pkg(
+    layers: list[LayerDesc],
+    weights_blob: bytes,
+    epilogue_blob: bytes,
+    arena_bytes: int,
+    input_offset: int,
+    input_bytes: int,
+    output_offset: int,
+    output_bytes: int,
+    input_zp: int = 0,
+    output_zp: int = 0,
+    hw_cfg: HardwareConfig = HardwareConfig(),
+) -> bytes:
+    layers_bytes = b"".join(l.pack() for l in layers)
+    layers_end = PackageHeader.SIZE_BYTES + len(layers_bytes)
+    weights_off = align_up(layers_end, LITENPU_ALIGN_BYTES)
+    pad_l = b"\x00" * (weights_off - layers_end)
+
+    w_padded_len = align_up(len(weights_blob), LITENPU_ALIGN_BYTES)
+    w_pad = b"\x00" * (w_padded_len - len(weights_blob))
+    epi_off = weights_off + w_padded_len
+
+    epi_padded_len = align_up(len(epilogue_blob), LITENPU_ALIGN_BYTES)
+    epi_pad = b"\x00" * (epi_padded_len - len(epilogue_blob))
+
+    payload = layers_bytes + pad_l + weights_blob + w_pad + epilogue_blob + epi_pad
+    crc = compute_crc32(payload)
+    hdr = PackageHeader(
+        magic           = LITENPU_PKG_MAGIC,
+        abi_version     = LITENPU_PKG_ABI_VERSION,
+        flags           = pack_package_flags(0, hw_cfg.simd_k),
+        num_layers      = len(layers),
+        arena_bytes     = align_up(arena_bytes, LITENPU_ALIGN_BYTES),
+        input_offset    = input_offset,
+        input_bytes     = input_bytes,
+        output_offset   = output_offset,
+        output_bytes    = output_bytes,
+        tile_m          = hw_cfg.tile_m,
+        tile_n          = hw_cfg.tile_n,
+        tile_k          = hw_cfg.tile_k,
+        reserved_u8     = 0,
+        input_dtype     = int(DType.INT8),
+        output_dtype    = int(DType.INT8),
+        input_zp        = input_zp,
+        output_zp       = output_zp,
+        weights_offset  = weights_off,
+        weights_bytes   = w_padded_len,
+        epilogue_offset = epi_off,
+        epilogue_bytes  = epi_padded_len,
+        payload_crc32   = crc,
+    )
+    return hdr.pack() + payload
 
 
 def _build_small_gemm_pkg(hw_cfg: HardwareConfig, seed: int = 707) -> tuple[bytes, np.ndarray, np.ndarray]:
@@ -278,7 +329,7 @@ class TestSoCU7(unittest.TestCase):
             with self.subTest(src=src):
                 self.assertEqual(_find_targets_coupling(src, stems), [], f"guard false positive: {src!r}")
 
-    def test_01_wishbone_soc_auto_mode_and_migen_sim_bit_exact(self):
+    def test_01_wishbone_soc_auto_mode_and_bit_exact(self):
         """Verify `add_litenpu(mode='auto')` self-describing constants + Wishbone simulation."""
         soc = _WishboneSimSoC()
         self.assertIsInstance(soc.litenpu, LiteNPUCore)
@@ -413,16 +464,9 @@ class TestSoCU7(unittest.TestCase):
         run_simulation(soc, tb())
 
     def test_02_decoupled_build_hw_bundle_and_bench_pipeline(self):
-        """Verify File 1 (`build_hw.py`) -> File 2 (`bundle.py`) -> File 3 (`run_hw_test.py`) pipeline."""
-        from litenpu.bench.run_hw_test import (
-            build_golden_records_from_bundle,
-            format_perf_summary_table,
-            summarize_batch_results,
-            verify_hw_caps_against_manifest,
-        )
+        """Verify File 1 (`build_hw.py`), File 2 (`bundle.py`), and File 3 bundle preflight helpers."""
         from litenpu.deploy.build_hw import build_board_hardware
         from litenpu.deploy.bundle import create_deployment_bundle
-        from litenpu.deploy.transport import load_boot_json_segments, parse_scheduler_serial_log
 
         base_tmp = get_build_dir("test_tmp")
         base_tmp.mkdir(parents=True, exist_ok=True)
@@ -430,7 +474,7 @@ class TestSoCU7(unittest.TestCase):
             hw_dir     = Path(tmp) / "hw_xc7k70t"
             bundle_dir = Path(tmp) / "bundle_gemm"
 
-            # 1. File 1 (`deploy/build_hw.py`): Elaborate XC7K70T SoC + BIOS + RV32 scheduler FW.
+            # 1. File 1 (`deploy/build_hw.py`): elaborate XC7K70T SoC + LiteX BIOS artifacts.
             hw_manifest = build_board_hardware(
                 output_dir       = hw_dir,
                 target_script    = _TARGET_PATH,
@@ -441,72 +485,32 @@ class TestSoCU7(unittest.TestCase):
             self.assertTrue((hw_dir / "hw_manifest.json").is_file())
             self.assertTrue((hw_dir / "csr.csv").is_file())
             self.assertTrue((hw_dir / "bios.bin").is_file())
-            self.assertTrue((hw_dir / "litenpu_scheduler_fw.bin").is_file())
             self.assertEqual(hw_manifest["hw_config"]["dma_bus_width"], 128)
             self.assertEqual(hw_manifest["hw_config"]["tile_m"], 16)
             self.assertEqual(hw_manifest["dma_mode"], "native")
             self.assertEqual(hw_manifest["jtag_cable"], "digilent_hs2")  # `LITENPU_JTAG_CABLE` of the target.
-            self.assertEqual(hw_manifest["sched_debug"], int(SchedDebugLevel.INFO))
-            self.assertEqual(hw_manifest["sched_debug_macro"], "LITENPU_SCHED_DEBUG_INFO")
+            self.assertNotIn("sched_debug", hw_manifest)
+            self.assertNotIn("sched_debug_macro", hw_manifest)
+            self.assertFalse((hw_dir / "litenpu_scheduler_fw.bin").exists())
 
-            fw_d1_bytes = (hw_dir / "litenpu_scheduler_fw.bin").read_bytes()
-            self.assertIn(b"[LITENPU_SCHED_BOOT]", fw_d1_bytes)
-            self.assertIn(b"[SCHED] stage=", fw_d1_bytes)
-
-            # Verify `--sched-debug 0` / `silent` and `--sched-debug profile` / `2` CLI builds via `--soc-dir`.
+            # Verify `--soc-dir` packaging without deprecated scheduler debug options.
             from litenpu.deploy import build_hw as build_hw_cli
-            hw_dir_d0 = Path(tmp) / "hw_xc7k70t_silent"
-            hw_dir_d2 = Path(tmp) / "hw_xc7k70t_profile"
+            hw_dir_cli = Path(tmp) / "hw_xc7k70t_cli"
             self.assertEqual(
                 build_hw_cli.main([
                     "--soc-dir", str(hw_manifest["soc_dir"]),
-                    "--output-dir", str(hw_dir_d0),
-                    "--sched-debug", "0",
+                    "--output-dir", str(hw_dir_cli),
                     "--quiet",
                 ]),
                 0,
             )
-            self.assertEqual(
-                build_hw_cli.main([
-                    "--soc-dir", str(hw_manifest["soc_dir"]),
-                    "--output-dir", str(hw_dir_d2),
-                    "--sched-debug", "profile",
-                    "--quiet",
-                ]),
-                0,
-            )
-            d0_manifest = json.loads((hw_dir_d0 / "hw_manifest.json").read_text(encoding="utf-8"))
-            d2_manifest = json.loads((hw_dir_d2 / "hw_manifest.json").read_text(encoding="utf-8"))
-            self.assertEqual(d0_manifest["sched_debug"], int(SchedDebugLevel.SILENT))
-            self.assertEqual(d0_manifest["sched_debug_macro"], "LITENPU_SCHED_DEBUG_SILENT")
-            self.assertEqual(d2_manifest["sched_debug"], int(SchedDebugLevel.PROFILE))
-            self.assertEqual(d2_manifest["sched_debug_macro"], "LITENPU_SCHED_DEBUG_PROFILE")
+            cli_manifest = json.loads((hw_dir_cli / "hw_manifest.json").read_text(encoding="utf-8"))
+            self.assertTrue((hw_dir_cli / "csr.csv").is_file())
+            self.assertEqual(cli_manifest["hw_config"]["tile_m"], 16)
+            self.assertNotIn("sched_debug", cli_manifest)
+            self.assertFalse((hw_dir_cli / "litenpu_scheduler_fw.bin").exists())
 
-            fw_d0_bytes = (hw_dir_d0 / "litenpu_scheduler_fw.bin").read_bytes()
-            fw_d2_bytes = (hw_dir_d2 / "litenpu_scheduler_fw.bin").read_bytes()
-            self.assertNotIn(b"[LITENPU_SCHED_BOOT]", fw_d0_bytes)
-            self.assertNotIn(b"[SCHED]", fw_d0_bytes)
-            self.assertLess(len(fw_d0_bytes), len(fw_d1_bytes))
-            self.assertIn(b"layer[%u] op=%s", fw_d2_bytes)
-
-            # Verify g_sched symbol in scheduler ELF sits in main_ram and is 64B-aligned.
-            nm_bin = shutil.which("riscv64-unknown-elf-nm")
-            if not nm_bin:
-                self.skipTest("riscv64-unknown-elf-nm not found in PATH")
-            nm_out = subprocess.check_output(
-                [nm_bin, hw_manifest["files"]["scheduler_fw_elf"]],
-                text=True,
-            )
-            g_sched_addr = None
-            for line in nm_out.splitlines():
-                parts = line.split()
-                if len(parts) == 3 and parts[2] == "g_sched":
-                    g_sched_addr = int(parts[0], 16)
-            self.assertIsNotNone(g_sched_addr)
-            self.assertGreaterEqual(g_sched_addr, 0x40000000)
-            self.assertEqual(g_sched_addr % 64, 0)
-
-            # 2. File 2 (`deploy/bundle.py`): Assemble a board-ready deployment bundle.
+            # 2. File 2 (`deploy/bundle.py`): assemble a board-ready deployment bundle.
             hw_cfg = HardwareConfig(**{
                 k: hw_manifest["hw_config"][k]
                 for k in ("tile_m", "tile_n", "tile_k", "simd_k", "lanes_n", "dma_bus_width", "num_engines")
@@ -522,57 +526,57 @@ class TestSoCU7(unittest.TestCase):
                 ],
                 print_hints = False,
             )
-            self.assertTrue((bundle_dir / "boot.bin").is_file())
             self.assertTrue((bundle_dir / "bios.bin").is_file())
-            self.assertTrue((bundle_dir / "job_table.bin").is_file())
+            self.assertTrue((bundle_dir / "csr.csv").is_file())
             self.assertTrue((bundle_dir / "payload.bin").is_file())
+            self.assertTrue((bundle_dir / "bundle_manifest.json").is_file())
             self.assertTrue((bundle_dir / "models" / "gemm_demo.pkg.bin").is_file())
-
-            boot_json_path = bundle_dir / "boot.json"
-            self.assertLess(boot_json_path.stat().st_size, 1024)
-            boot_json_obj = json.loads(boot_json_path.read_text(encoding="utf-8"))
-            self.assertNotIn("addr", boot_json_obj)
-            self.assertEqual(boot_json_obj["bootargs"]["addr"], "0x40000000")
-            segs, boot_addr = load_boot_json_segments(boot_json_path)
-            self.assertEqual(boot_addr, 0x40000000)
-            self.assertEqual(len(segs), 3)  # job_table.bin, payload.bin, boot.bin
-            # Input deduplication: both jobs share the exact same input_addr in payload.bin!
+            for legacy_name in ("boot.bin", "job_table.bin", "boot.json", "litenpu_scheduler_fw.bin"):
+                self.assertFalse((bundle_dir / legacy_name).exists(), legacy_name)
+            self.assertEqual(bundle_manifest["files"]["payload"], "payload.bin")
+            self.assertEqual(bundle_manifest["files"]["bios"], "bios.bin")
+            self.assertNotIn("firmware", bundle_manifest["files"])
+            self.assertNotIn("job_table", bundle_manifest["files"])
+            self.assertNotIn("boot_json", bundle_manifest["files"])
+            # Input deduplication: both jobs share the exact same input_addr in payload.bin.
             self.assertEqual(bundle_manifest["jobs"][0]["input_addr"], bundle_manifest["jobs"][1]["input_addr"])
             self.assertNotEqual(bundle_manifest["jobs"][0]["output_addr"], bundle_manifest["jobs"][1]["output_addr"])
 
-            # 3. File 3 (`bench/run_hw_test.py`): Verify golden reconstruction, serial log parser & telemetry.
+            # 3. File 3 (`bench/run_hw_test.py`): verify golden reconstruction, caps validation & summary formatting.
+            from litenpu.bench.run_hw_test import (
+                build_golden_records_from_bundle,
+                format_perf_summary_table,
+                verify_hw_caps_against_manifest,
+            )
             models_meta, exp_records = build_golden_records_from_bundle(bundle_dir, bundle_manifest)
             self.assertEqual(len(exp_records), 2)
             np.testing.assert_array_equal(exp_records[0]["expected_i8"], golden_out.reshape(-1))
 
-            fake_serial = (
-                "\x1b[0m[LITENPU_SCHED_BOOT]\r\n"
-                '[HW_CAPS] {"rc":0,"tile_m":16,"tile_n":16,"tile_k":16,"simd_k":8,"lanes_n":8,"dma_bytes":16}\r\n'
-                "[SCHED] stage=ATTACH table=0x40040000 cap=64 pending=2 done=0 fail=0 arena=0x40080000(524288B)\r\n"
-                '[LITENPU_SCHED_READY] {"table_base":"0x40040000","capacity":64,"pending":2,"debug":1}\r\n'
-                "[SCHED] stage=DISPATCH job=1 slot=0 prio=0 seq=0 pkg=0x40100000 pending=2\r\n"
-                "[SCHED] stage=DONE job=1 slot=0 rc=0(OK) done=1/2 (total_ok=1 fail=0 cancel=0 rem=1) | cyc: e2e=1500 hw=1000(66.7%) | bound=HW_COMPUTE\r\n"
-            )
-            parsed = parse_scheduler_serial_log(fake_serial)
-            self.assertTrue(parsed["boot_seen"])
-            self.assertEqual(parsed["sched_stages"], ["ATTACH", "DISPATCH", "DONE"])
-            self.assertEqual(verify_hw_caps_against_manifest(parsed["hw_caps"], bundle_manifest), [])
-
-            fake_slots = [
-                JobDesc(job_id=1, state=int(JobState.DONE), result_rc=0, cpu_cycles=1500, hw_cycles=1000, hw_stall_cycles=120),
-                JobDesc(job_id=2, state=int(JobState.DONE), result_rc=0, cpu_cycles=1700, hw_cycles=1150, hw_stall_cycles=150),
-            ]
-            outputs_by_job = {
-                1: exp_records[0]["expected_i8"].copy(),
-                2: exp_records[1]["expected_i8"].copy(),
+            fake_hw_caps = {
+                "rc": 0,
+                "tile_m": 16, "tile_n": 16, "tile_k": 16,
+                "simd_k": 8, "lanes_n": 8, "dma_bytes": 16,
             }
-            ok, checked, mism, runs = summarize_batch_results(
-                fake_slots, outputs_by_job, exp_records, models_meta, 100_000_000
+            self.assertEqual(verify_hw_caps_against_manifest(fake_hw_caps, bundle_manifest), [])
+            self.assertTrue(
+                verify_hw_caps_against_manifest(dict(fake_hw_caps, tile_m=8), bundle_manifest)
             )
-            self.assertTrue(ok)
-            self.assertEqual(mism, 0)
-            self.assertEqual(checked, 2 * golden_out.size)
-            table_txt = format_perf_summary_table({"sys_clk_hz": 100_000_000, "model_runs": runs})
+            table_txt = format_perf_summary_table({
+                "sys_clk_hz": 100_000_000,
+                "model_runs": {
+                    "gemm_demo": {
+                        "samples": 1,
+                        "mismatches": 0,
+                        "checked_bytes": int(golden_out.size),
+                        "e2e_latency_ms": 0.01,
+                        "hw_tile_time_ms": 0.005,
+                        "cpu_overhead_pct": 10.0,
+                        "hw_stall_pct": 5.0,
+                        "hw_padded_gops": 1.0,
+                        "hw_logical_gops": 0.8,
+                    }
+                },
+            })
             self.assertIn("gemm_demo", table_txt)
 
     def test_03_csr_data_width_guard_and_dma_phys_offset_export(self):

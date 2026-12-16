@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Multi-tier 0-ULP byte-exact consistency pipeline & fallback verifier for `LiteNPU`."""
+"""Canonical-tier (`ir`, `emulator`, `mockplan`) 0-ULP byte-exact verification pipeline for `LiteNPU`."""
 
 from __future__ import annotations
 
@@ -18,7 +18,6 @@ import numpy as np
 import onnx
 
 from litenpu.common import (
-    DType,
     HWFeature,
     HardwareConfig,
     LayerFlags,
@@ -33,13 +32,9 @@ from litenpu.compiler import (
 )
 from test.harness.backends import (
     LITENPU_ERR_HW_CAPS_MISMATCH,
-    HostCSWRuntime,
-    MigenRTLRunner,
-    VivadoXSimRunner,
     retarget_hw_config,
     run_golden_emulator,
     run_ir_reference,
-    run_onboard_fpga_batch,
 )
 from test.harness.distributions import (
     CANONICAL_DISTRIBUTIONS,
@@ -53,50 +48,7 @@ from test.harness.models import ModelSpec
 
 # Constants & Diagnostics --------------------------------------------------------------------------
 
-ALL_TIERS: tuple[str, ...] = ("ir", "emulator", "mockplan", "c_sw", "migen_sim", "xsim", "fpga")
-MIGEN_SIM_OPT_IN_ENV = "LITENPU_HARNESS_ALLOW_MIGEN_SIM"
-_MIGEN_SIM_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
-
-
-def migen_sim_opt_in_enabled(allow_flag: bool = False) -> bool:
-    """Return True when explicit opt-in for Python `migen_sim` is active."""
-    if allow_flag:
-        return True
-    return os.environ.get(MIGEN_SIM_OPT_IN_ENV, "").strip().lower() in _MIGEN_SIM_TRUE_VALUES
-
-
-def guard_migen_sim_request(
-    tiers: list[str] | tuple[str, ...] | str,
-    *,
-    scales: tuple[str, ...] | list[str] = (),
-    sample_count: int | None = None,
-    model_count: int | None = None,
-    allow_migen_sim: bool = False,
-) -> None:
-    """Reject medium/large/multi-sample `migen_sim` sweeps unless explicitly opted in."""
-    raw = [t.strip().lower() for t in (tiers.split(",") if isinstance(tiers, str) else tiers) if t.strip()]
-    if "migen_sim" not in raw:
-        return
-    if migen_sim_opt_in_enabled(allow_migen_sim):
-        return
-
-    heavy_scales = sorted({str(s).lower() for s in scales if str(s).lower() in ("medium", "large")})
-    reasons: list[str] = []
-    if heavy_scales:
-        reasons.append(f"scale(s)={','.join(heavy_scales)}")
-    if model_count is not None and model_count > 1:
-        reasons.append(f"models={model_count}")
-    if sample_count is not None and sample_count > 1:
-        reasons.append(f"samples={sample_count}")
-    if reasons:
-        raise ValueError(
-            "Refusing Python migen.sim (tier 'migen_sim') for "
-            + ", ".join(reasons)
-            + ": medium/large/multi-sample migen.sim sweeps are forbidden. "
-            "Use explicit fast tiers such as 'ir,emulator,c_sw' or single-sample directed Vivado xsim; "
-            f"pass --allow-migen-sim or set {MIGEN_SIM_OPT_IN_ENV}=1 only for an intentional small "
-            "Migen run."
-        )
+ALL_TIERS: tuple[str, ...] = ("ir", "emulator", "mockplan")
 
 
 class TierMismatchError(AssertionError):
@@ -211,47 +163,27 @@ class VerificationReport:
 # Main Multi-Tier Verification Pipeline ------------------------------------------------------------
 
 class VerificationPipeline:
-    """Reusable multi-tier 0-ULP verification engine for `unittest` suites and Phase Stage B runners."""
+    """Reusable canonical-tier 0-ULP verification engine for `unittest` suites and Phase Stage B runners."""
 
     def __init__(self, work_dir: Path | str = get_build_dir("harness", "pipeline")):
         if work_dir is None:
             work_dir = get_build_dir("harness", "pipeline")
         self.work_dir = Path(work_dir).resolve()
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        self._c_sw: HostCSWRuntime | None     = None
-        self._migen: MigenRTLRunner | None    = None
-        self._xsim: VivadoXSimRunner | None   = None
-
-    @property
-    def c_sw(self) -> HostCSWRuntime:
-        if self._c_sw is None:
-            self._c_sw = HostCSWRuntime(self.work_dir)
-        return self._c_sw
-
-    @property
-    def migen_rtl(self) -> MigenRTLRunner:
-        if self._migen is None:
-            self._migen = MigenRTLRunner(self.work_dir)
-        return self._migen
-
-    @property
-    def xsim_rtl(self) -> VivadoXSimRunner:
-        if self._xsim is None:
-            self._xsim = VivadoXSimRunner(self.work_dir)
-        return self._xsim
 
     @staticmethod
     def normalize_tiers(tiers: list[str] | tuple[str, ...] | str) -> list[str]:
         raw = [t.strip().lower() for t in (tiers.split(",") if isinstance(tiers, str) else tiers) if t.strip()]
         if "all" in raw:
             raise ValueError(
-                "Tier 'all' is forbidden because it expands to slow Python migen.sim (tier 'migen_sim') "
-                "and every hardware tier. Specify explicit tiers instead, e.g. 'ir,emulator,c_sw' "
-                "(fast software) or 'ir,emulator,c_sw,xsim' (single-sample directed RTL)."
+                "Tier 'all' is not supported; specify explicit canonical tiers from "
+                f"{ALL_TIERS} (e.g. 'ir,emulator,mockplan')."
             )
         unknown = [t for t in raw if t not in ALL_TIERS]
         if unknown:
-            raise ValueError(f"Unsupported verification tier(s) {unknown}; valid tiers: {ALL_TIERS}.")
+            raise ValueError(
+                f"Unsupported verification tier(s) {unknown}; valid canonical tiers: {ALL_TIERS}."
+            )
         if len(raw) < 2:
             raise ValueError(f"At least 2 tiers are required for 0-ULP comparison, got {raw}.")
         return raw
@@ -271,7 +203,7 @@ class VerificationPipeline:
         compiled: CompiledPackage,
         hw_cfg: HardwareConfig,
         samples: list[InputSample],
-        tiers: list[str] | tuple[str, ...] = ("ir", "emulator", "c_sw"),
+        tiers: list[str] | tuple[str, ...] | str = ("ir", "emulator", "mockplan"),
         scale: str = "custom",
         alignment: str = "custom",
         max_k_chunk: int = 0,
@@ -279,17 +211,9 @@ class VerificationPipeline:
         fallback_features: tuple[HWFeature, ...] = (),
         incompatible_features: tuple[HWFeature, ...] = (),
         expected_hw_ops: tuple[OpType, ...] = (),
-        allow_migen_sim: bool = False,
     ) -> tuple[list[SampleVerificationRecord], int, int]:
-        """Verify one compiled model across software/simulation tiers + optional fallback & caps gates."""
-        norm_tiers = [t for t in self.normalize_tiers(tiers) if t != "fpga"]
-        guard_migen_sim_request(
-            norm_tiers,
-            scales=(scale,),
-            sample_count=len(samples),
-            model_count=1,
-            allow_migen_sim=allow_migen_sim,
-        )
+        """Verify one compiled model across canonical tiers + optional fallback & caps gates."""
+        norm_tiers = self.normalize_tiers(tiers)
 
         if expected_hw_ops:
             hw_op_types = {
@@ -331,12 +255,6 @@ class VerificationPipeline:
                 raise AssertionError(
                     f"[{name}] GoldenTileEmulator failed to reject {hw_cfg.features_expr} pkg on {bad_cfg.features_expr}!"
                 )
-            rc_bad = self.c_sw.check_init(compiled.pkg_bytes, bad_cfg)
-            if rc_bad != LITENPU_ERR_HW_CAPS_MISMATCH:
-                raise AssertionError(
-                    f"[{name}] C litenpu_init returned rc={rc_bad} instead of "
-                    f"LITENPU_ERR_HW_CAPS_MISMATCH ({LITENPU_ERR_HW_CAPS_MISMATCH}) on {bad_cfg.features_expr}!"
-                )
             if mockplan_pkg is not None:
                 from test.harness.mock_plan_runtime import load_v6_package as load_v6_mockplan
 
@@ -366,7 +284,7 @@ class VerificationPipeline:
         records: list[SampleVerificationRecord] = []
         fb_verified = 0
 
-        for s_idx, sample in enumerate(samples):
+        for sample in samples:
             q_in = quantize_for_graph(compiled.graph_ir, sample.x_fp32, sample.q_override)
             outputs_by_tier: dict[str, np.ndarray] = {}
             telemetry: dict[str, Any] = {}
@@ -388,27 +306,6 @@ class VerificationPipeline:
                 outputs_by_tier["mockplan"] = mp_out
                 telemetry["mockplan"] = mp_meta
 
-            if "c_sw" in norm_tiers:
-                c_out, c_meta = self.c_sw.run_package(
-                    compiled.pkg_bytes, q_in, hw_cfg, max_k_chunk=max_k_chunk
-                )
-                outputs_by_tier["c_sw"] = c_out
-                telemetry["c_sw"] = {k: v for k, v in c_meta.items() if k != "layer_profs"}
-
-            if "migen_sim" in norm_tiers:
-                m_out, m_meta = self.migen_rtl.run_package(
-                    compiled.pkg_bytes, q_in, hw_cfg, max_k_chunk=max_k_chunk, seed=(0x1206 + s_idx)
-                )
-                outputs_by_tier["migen_sim"] = m_out
-                telemetry["migen_sim"] = m_meta
-
-            if "xsim" in norm_tiers:
-                x_out, x_meta = self.xsim_rtl.run_package(
-                    compiled.pkg_bytes, q_in, hw_cfg, max_k_chunk=max_k_chunk, seed=(0x5150 + s_idx)
-                )
-                outputs_by_tier["xsim"] = x_out
-                telemetry["xsim"] = x_meta
-
             ref_tier = norm_tiers[0]
             ref_out  = outputs_by_tier[ref_tier]
             checked  = int(ref_out.nbytes)
@@ -425,20 +322,13 @@ class VerificationPipeline:
                     telemetry     = telemetry,
                 )
 
-            # Verify fallback-compiled packages match the primary reference 0-ULP on Emulator & C99 SW-HAL.
+            # Verify fallback-compiled packages match the primary reference 0-ULP on Emulator.
             for fb_cfg, fb_comp in fallback_pkgs:
                 fb_emu = run_golden_emulator(fb_comp.pkg_bytes, q_in, fb_cfg, max_k_chunk=max_k_chunk)
                 assert_0ulp_byte_exact(
                     ref_out, fb_emu,
                     model_name=name, features_expr=f"fallback:{fb_cfg.features_expr}",
                     sample_name=sample.name, ref_tier=ref_tier, got_tier="emulator_fallback",
-                )
-                fb_c, fb_meta = self.c_sw.run_package(fb_comp.pkg_bytes, q_in, fb_cfg, max_k_chunk=max_k_chunk)
-                assert_0ulp_byte_exact(
-                    ref_out, fb_c,
-                    model_name=name, features_expr=f"fallback:{fb_cfg.features_expr}",
-                    sample_name=sample.name, ref_tier=ref_tier, got_tier="c_sw_fallback",
-                    telemetry=fb_meta,
                 )
                 fb_verified += 1
 
@@ -461,41 +351,19 @@ class VerificationPipeline:
         self,
         specs: list[ModelSpec],
         *,
-        tiers: list[str] | tuple[str, ...] | str = ("ir", "emulator", "c_sw"),
+        tiers: list[str] | tuple[str, ...] | str = ("ir", "emulator", "mockplan"),
         distributions: list[str] | tuple[str, ...] = ("uniform", "boundary", "checkerboard"),
         mnist_samples: int = 0,
         onchip_arena_kb: int | None = None,
         hw_config_override: HardwareConfig | None = None,
         hw_dir: Path | str | None = None,
-        load_bitstream: bool = False,
-        port: str = "/dev/ttyUSB0",
-        baud: int = 115200,
-        cable: str | None = None,
-        rebuild_firmware: bool | None = None,
-        idle_timeout: float | None = None,
         external_samples: np.ndarray | str | os.PathLike | list[InputSample] | None = None,
         check_fallbacks: bool = True,
         seed: int = 1234,
-        allow_migen_sim: bool = False,
     ) -> VerificationReport:
-        """Compile and verify a list of `ModelSpec`s across all requested software, RTL, and FPGA tiers."""
+        """Compile and verify a list of `ModelSpec`s across the requested canonical tiers."""
         t0_wall    = time.perf_counter()
         norm_tiers = self.normalize_tiers(tiers)
-        want_fpga  = "fpga" in norm_tiers
-        if want_fpga and hw_dir is None:
-            raise ValueError("`--hw-dir` is required when `fpga` is included in `tiers`.")
-        if "migen_sim" in norm_tiers:
-            base_samples = len(distributions) if distributions else len(CANONICAL_DISTRIBUTIONS[:3])
-            est_samples = max(1, base_samples) * max(1, len(specs)) + max(0, int(mnist_samples))
-            if external_samples is not None:
-                est_samples = max(est_samples, 2)
-            guard_migen_sim_request(
-                norm_tiers,
-                scales=tuple(s.scale for s in specs),
-                sample_count=est_samples,
-                model_count=len(specs),
-                allow_migen_sim=allow_migen_sim,
-            )
 
         default_oc_bytes = max(0, int(onchip_arena_kb)) * 1024 if onchip_arena_kb is not None else 0
         base_hw = (
@@ -508,17 +376,7 @@ class VerificationPipeline:
             )
         )
 
-        # Ensure at least one golden reference tier runs alongside `fpga`.
-        sw_tiers = [t for t in norm_tiers if t != "fpga"]
-        if not sw_tiers:
-            sw_tiers = ["emulator"]
-        elif want_fpga and len(sw_tiers) == 1:
-            # Add `emulator` if only one sw tier was passed so `verify_compiled_model` has >=2 or we compare fpga directly.
-            sw_tiers = list(dict.fromkeys([*sw_tiers, "emulator"]))
-
         all_records: list[SampleVerificationRecord] = []
-        fpga_batch_entries: list[dict[str, Any]]    = []
-        golden_for_fpga: dict[tuple[str, str], tuple[str, np.ndarray, SampleVerificationRecord]] = {}
         tot_fb   = 0
         tot_caps = 0
 
@@ -573,7 +431,7 @@ class VerificationPipeline:
                 compiled              = compiled,
                 hw_cfg                = target_cfg,
                 samples               = samples,
-                tiers                 = sw_tiers,
+                tiers                 = norm_tiers,
                 scale                 = spec.scale,
                 alignment             = spec.alignment,
                 max_k_chunk           = spec.max_k_chunk_override,
@@ -581,61 +439,10 @@ class VerificationPipeline:
                 fallback_features     = spec.fallback_features if (check_fallbacks and use_primary_contracts) else (),
                 incompatible_features = spec.incompatible_features if (check_fallbacks and use_primary_contracts) else (),
                 expected_hw_ops       = spec.expected_hw_ops if use_primary_contracts else (),
-                allow_migen_sim       = allow_migen_sim,
             )
             all_records.extend(recs)
             tot_fb   += fb_n
             tot_caps += caps_n
-
-            if want_fpga:
-                q_pairs: list[tuple[str, np.ndarray]] = []
-                for sample, rec in zip(samples, recs):
-                    q_in = quantize_for_graph(compiled.graph_ir, sample.x_fp32, sample.q_override)
-                    q_pairs.append((sample.name, q_in))
-                    ref_out = run_golden_emulator(
-                        compiled.pkg_bytes, q_in, target_cfg, max_k_chunk=spec.max_k_chunk_override
-                    )
-                    golden_for_fpga[(spec.name, sample.name)] = ("emulator", ref_out, rec)
-                fpga_batch_entries.append({
-                    "name":        spec.name,
-                    "pkg_bytes":   compiled.pkg_bytes,
-                    "compiled":    compiled,
-                    "max_k_chunk": spec.max_k_chunk_override,
-                    "samples":     q_pairs,
-                })
-
-        xadc_telem: dict[str, Any] = {}
-        if want_fpga and fpga_batch_entries:
-            assert hw_dir is not None
-            fpga_outs = run_onboard_fpga_batch(
-                hw_dir           = hw_dir,
-                work_dir         = self.work_dir,
-                models_inputs    = fpga_batch_entries,
-                port             = port,
-                baud             = baud,
-                cable            = cable,
-                load_bitstream   = load_bitstream,
-                rebuild_firmware = rebuild_firmware,
-                idle_timeout     = idle_timeout,
-            )
-            for (m_name, s_name), (fpga_arr, fpga_meta) in fpga_outs.items():
-                if not xadc_telem and isinstance(fpga_meta.get("xadc"), dict):
-                    xadc_telem = dict(fpga_meta["xadc"])
-                ref_tier, ref_arr, rec = golden_for_fpga[(m_name, s_name)]
-                assert_0ulp_byte_exact(
-                    ref_arr,
-                    fpga_arr,
-                    model_name    = m_name,
-                    features_expr = rec.features_expr,
-                    sample_name   = s_name,
-                    ref_tier      = ref_tier,
-                    got_tier      = "fpga",
-                    telemetry     = fpga_meta,
-                )
-                rec.tiers = list(norm_tiers)
-                rec.telemetry["fpga"] = fpga_meta
-            for rec in all_records:
-                rec.tiers = list(norm_tiers)
 
         total_bytes = sum(r.checked_bytes for r in all_records)
         return VerificationReport(
@@ -647,6 +454,6 @@ class VerificationPipeline:
             fallbacks_verified  = tot_fb,
             caps_gates_verified = tot_caps,
             records             = all_records,
-            xadc_telemetry      = xadc_telem,
+            xadc_telemetry      = {},
             elapsed_s           = round(time.perf_counter() - t0_wall, 3),
         )

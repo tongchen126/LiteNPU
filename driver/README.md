@@ -7,9 +7,9 @@
 | Path | Purpose |
 |---|---|
 | `include/litenpu.h` | Public C ABI for device discovery, buffer objects, model loading, sessions, async/batch runs, delegates, and statistics. |
-| `common/` | Shared C model/runtime, package validation, scheduler, CPU fallback, command generation, and ABI support. |
-| `backends/backend_baremetal.c` | Bare-metal HAL/backend used by the soft-core demo (`baremetal://`, with deprecated `soc://`/`litex://` aliases). |
-| `backends/backend_npu_dev.c` | Sole Linux production backend: NPU character-device backend (`npu://`, `npu_dev://`). |
+| `common/` | Shared C model/runtime, package validation, command-ring submission, CPU fallback, command generation, and ABI support. |
+| `backends/backend_baremetal.c` | Bare-metal backend used by the soft-core demo (`baremetal://`). |
+| `backends/backend_npu_dev.c` | Sole Linux production backend: NPU character-device backend (`npu://`). |
 | `backends/backend_mock.c` | Optional host software backend for tests and development without an FPGA (`mock://`); excluded from the default production library. |
 | `kernel/` | `litenpu_npu.ko`, shared device/BO/job management, PCI and platform bus glue, UAPI. |
 | `tools/litenpu_diag.c` | Device enumeration, capability display, and diagnostic/memory checks. |
@@ -81,13 +81,15 @@ See `demo/riscv_linux/demo_riscv_linux.c` and `demo/app_common/` for complete bu
 
 | URI | Backend |
 |---|---|
-| `npu://`, `npu_dev://` | Kernel-managed Linux NPU character device (`backend_npu_dev.c`). Bare `npu://` selects the default NPU character device with first-available fallback; `npu_dev://` is an identical alias. |
+| `npu://` | Kernel-managed Linux NPU character device (`backend_npu_dev.c`). Bare `npu://` selects the default NPU character device with first-available fallback. |
 | `npu://0`, `npu://1` | Kernel-managed Linux device by explicit index (or an explicit device-node URI suffix). Explicit indices return not-found when absent. |
 | `npu://0000:1f:00.0` | Linux kernel device selected by PCI bus/device/function address. |
-| `baremetal://`, `baremetal://0` | Bare-metal LiteX HAL/device (canonical scheme). `soc://` and `litex://` are deprecated aliases that resolve to the same bare-metal backend. |
+| `baremetal://`, `baremetal://0` | Bare-metal LiteX device (`backend_baremetal.c`). |
 | `mock://` | Optional host software emulator backend (`backend_mock.c`), built only with `LITENPU_ENABLE_MOCK_BACKEND=1` for tests/development; not present in the default production library. |
 
-`LITENPU_DEVICE_URI` can select a device for the framework adapters. Linux NPU character-device node creation depends on the kernel module and matching PCI/device-tree binding. Linux production builds expose only `npu://`/`npu_dev://`; `baremetal://` is linked only by bare-metal builds.
+Only the canonical schemes in this table are registered; the Phase 3B clean build removed the former URI aliases. `LITENPU_DEVICE_URI` can select a device for the framework adapters. Linux NPU character-device node creation depends on the kernel module and matching PCI/device-tree binding. Linux production builds expose only `npu://`; `baremetal://` is linked only by bare-metal builds.
+
+> **Clean-build note (Phase 3B):** bitstreams and `.pkg.bin` packages from the pre-3B tree are not compatible with the cleaned tree; rebuild hardware and models from this tree. Production `software/` assets retained are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and `software/pcie_boot_rom/`.
 
 ## Buffers, layout, and fallback
 

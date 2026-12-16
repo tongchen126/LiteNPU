@@ -33,8 +33,6 @@ class TestPerfStructures(unittest.TestCase):
         )
         self.assertEqual(int(common.LITENPU_HW_ABI_VERSION), 3)
         self.assertEqual(int(common.LITENPU_ABI_VERSION), 3)
-        self.assertEqual(int(common.LITENPU_JOB_MAGIC), 0x424A584C)
-        self.assertEqual(int(common.LITENPU_JOB_ABI_VERSION), 2)
         self.assertEqual(int(common.LITENPU_ALIGN_BYTES), 64)
         self.assertEqual(int(common.LITENPU_PHYS_ADDR_BITS), 48)
         self.assertEqual(int(common.HWFeature.CNN), 0x03)

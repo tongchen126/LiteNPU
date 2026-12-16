@@ -1,10 +1,11 @@
 # LiteNPU Software & Runtime API Reference
 
 Reference for software APIs a LiteNPU deployment touches: the public C11 library
-(`liblitenpu`), the internal/static-link runtime API, the Linux kernel UAPI, and the framework
-adapters. Sections §5–§5.6 document the current-tree legacy soft-core runtime / `LXSL` scheduler
-(under `software/`), which is scheduled for hard deletion in Phase 3B per ADR-0012; new code must
-use the public API and the refactored plan/runtime path.
+(`liblitenpu`), the internal/static-link runtime API, the Linux kernel UAPI, the framework
+adapters, and the package binary ABI shared with firmware and the production PCIe boot ROM.
+The production runtime lives in `driver/`; the former soft-core runtime was removed in the
+Phase 3B clean build (Phase 3A committed at `1cbdef5`; Phase 3B in progress until independent
+verification).
 
 Sources of truth used for this document (paths relative to the repository root):
 
@@ -13,10 +14,14 @@ Sources of truth used for this document (paths relative to the repository root):
 | Public user-space C11 ABI | `driver/include/litenpu.h` |
 | Internal (static-link only) API | `driver/include/internal/*.h` (`litenpu_bo.h`, `litenpu_package.h`, `litenpu_context.h`, `litenpu_profile.h`, `litenpu_backend.h`, ...) |
 | Kernel UAPI (ioctl) | `driver/kernel/include/uapi/litenpu.h` |
-| Soft-core runtime (legacy, current tree until Phase 3B) | `software/include/litenpu_runtime.h` |
-| Soft-core HAL (legacy/shared) | `software/include/litenpu_hal.h` |
-| Package / job binary ABI | `driver/include/internal/litenpu_package.h` (runtime schema; `software/include/litenpu_abi.h` mirrors current v5/boot-ROM schema) |
-| `LXSL` scheduler (legacy, current tree until Phase 3B) | `software/include/litenpu_scheduler.h` |
+| Package / I/O binary ABI | `driver/include/internal/litenpu_package.h` (runtime schema; `software/include/litenpu_abi.h` retains the current v5/boot-ROM schema) |
+| Retained production `software/` headers | `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h` |
+| Production PCIe boot ROM | `software/pcie_boot_rom/` (`litenpu.software.get_boot_rom_dir()`) |
+
+`litenpu.software` exposes only `get_include_dir()` (for `software/include`) and
+`get_boot_rom_dir()` (for `software/pcie_boot_rom`). Clean-build Phase 3B artifacts are not
+compatible with pre-3B bitstreams or `.pkg.bin` packages; rebuild both from this tree. Device URIs
+are canonical: `npu://` (Linux), `baremetal://` (bare-metal), and test-only opt-in `mock://`.
 
 Everything in this file is derived from those headers and the implementations that back them.
 Where a demo README and the code disagree, the code wins and the difference is listed in
@@ -26,14 +31,14 @@ Where a demo README and the code disagree, the code wins and the difference is l
 
 ## 1. Scope and the Three Usage Modes
 
-LiteNPU ships one model artifact (`.pkg.bin`, see [§5.7](#57-package-binary-abi-guarantees)) that is
+LiteNPU ships one model artifact (`.pkg.bin`, see [§5](#5-package-binary-abi-guarantees)) that is
 executed by one of three software stacks. The artifact, the tensor-binding semantics, the status
 codes and the package features are identical in all three; only the transport, the allocator and the
 cache-maintenance path differ.
 
 | Mode | Process context | Library / headers | Backends available | Typical URI |
 |---|---|---|---|---|
-| **Bare-metal** | Freestanding `rv32` firmware in the LiteX SoC (no MMU, no `malloc` in the default configuration) | `liblitenpu.a` built from `driver/`, or (current-tree legacy, deleted Phase 3B) the soft-core runtime from `software/` | `baremetal://` (current tree also accepts `soc://`/`litex://` aliases until Phase 3B; `mock://` for opt-in host pre-verification) | `baremetal://0` |
+| **Bare-metal** | Freestanding `rv32` firmware in the LiteX SoC (no MMU, no `malloc` in the default configuration) | `liblitenpu.a` built from `driver/` (public API + `backend_baremetal.c`) | `baremetal://` (canonical; `mock://` for opt-in host pre-verification) | `baremetal://0` |
 | **RISC-V Linux** | RV32IMA Linux user space (musl), `liblitenpu.so` | `driver/include/litenpu.h` | `npu://` (`litenpu_npu.ko`, the sole Linux production backend), test-only opt-in `mock://` | `npu://` |
 | **PCIe host** | x86_64/ARM64 Linux user space, `liblitenpu.so` | `driver/include/litenpu.h` *(identical header)* | `npu://` (kernel driver, the sole Linux production backend), test-only opt-in `mock://` | `npu://0`, `npu://0000:1f:00.0` |
 
@@ -106,7 +111,7 @@ Include paths by API layer:
 |---|---|---|
 | Public API | `-I driver/include` | `-llitenpu` (shared or static) |
 | Internal/driver API (static link only) | `-I driver/include -I driver/include/internal` (add `-I driver/common` only when touching `litenpu_internal.h` internals) | `${LITENPU_BUILD_DIR:-build}/driver/liblitenpu.a` |
-| Soft-core runtime (RV32 firmware) | `-I software/include -I <soc>/software/include -I <soc>/software/include/generated` | compiled into the firmware image |
+| Bare-metal firmware (RV32 demo) | `-I driver/include -I driver/include/internal -I driver/common -I <soc>/software/include -I <soc>/software/include/generated` | `driver/common/*.c` + `driver/backends/backend_baremetal.c` (see `demo/baremetal/Makefile`) |
 | ORT plugin | `-I driver/include -I adapters/onnxruntime` (+ `ORT_INCLUDE_DIR` if headers must be found manually) | `-llitenpu_ort -llitenpu` |
 
 ### 2.2 Kernel module
@@ -175,7 +180,6 @@ Consolidated limits:
 | In-flight async runs per session | 8 | `driver/common/litenpu_session.c:59` |
 | Zero-malloc pools: models / sessions / delegates | 4 / 4 / 4 | `driver/common/litenpu_session.c:39-51` |
 | Static I/O arrays without a host allocator | 16 per model/session | `driver/common/litenpu_session.c:53-55` |
-| `LXSL` multi-I/O per job | 32 | `software/include/litenpu_scheduler.h:32` |
 
 Status codes (`litenpu.h:52-77`; strings from `litenpu_strerror()`, `driver/common/litenpu_bo.c:1230-1261`):
 
@@ -208,8 +212,9 @@ Status codes (`litenpu.h:52-77`; strings from `litenpu_strerror()`, `driver/comm
 | `LITENPU_ERR_BACKEND` | `-24` | Backend error |
 | `LITENPU_ERR_CORE_RESET` | `-25` | Core reset occurred |
 
-The same enumeration is used verbatim by the soft-core runtime (`software/include/litenpu_hal.h:157-179`),
-so a status returned by firmware is directly comparable with `litenpu_strerror()`.
+The same enumeration is mirrored in the retained production headers
+`software/include/litenpu_abi.h` / `software/include/litenpu_hal.h`, so a status returned by
+firmware or the production PCIe boot ROM is directly comparable with `litenpu_strerror()`.
 
 ### 3.2 Enumerations
 
@@ -367,15 +372,13 @@ All declarations below are taken from `driver/include/litenpu.h:400-521` (line a
 const char *litenpu_strerror(int err_code);            /* litenpu.h */
 ```
 
-There is no public platform-initialization call. Linux production backends (`npu`, and the
-current-tree `npu_dev` alias until Phase 3B removes it per ADR-0012) are registered automatically
-by `liblitenpu` startup/constructor logic and lazily on the first `litenpu_open()` /
-`litenpu_open_uri()` call (`driver/backends/linux_backends_init.c`, strong-linked from
-`driver/common/litenpu_bo.c`); `mock` is also registered only when the library is built with
-`LITENPU_ENABLE_MOCK_BACKEND=1`. New callers should open the device directly and must not call
-the internal legacy `litenpu_linux_init()` symbol (declared only in
-`driver/include/internal/litenpu_linux.h` and retained for binary compatibility), nor rely on any
-explicit init sequence.
+There is no public platform-initialization call. The Linux production backend (`npu`) is
+registered automatically by `liblitenpu` startup/constructor logic and lazily on the first
+`litenpu_open()` / `litenpu_open_uri()` call (`driver/backends/linux_backends_init.c`,
+strong-linked from `driver/common/litenpu_bo.c`); `mock` is also registered only when the library
+is built with `LITENPU_ENABLE_MOCK_BACKEND=1`. New callers should open the device directly and must
+not call internal compatibility symbols such as `litenpu_linux_init()` (declared only in
+`driver/include/internal/litenpu_linux.h`), nor rely on any explicit init sequence.
 
 #### 3.4.2 Device open / close / info / stats
 
@@ -490,7 +493,7 @@ Hardware/feature validation happens later, at `litenpu_session_create()` → `li
    `LITENPU_ERR_HW_CAPS_MISMATCH`; with `AUTO_CPU` the layer is executed on the CPU.
 10. Static-pool capacity (layers, I/O count) → `LITENPU_ERR_POOL_EXHAUSTED`.
 
-The soft-core runtime performs its own, stricter check at `litenpu_init()` — see [§5.7](#57-package-binary-abi-guarantees).
+The package ABI and validation contract are shared with firmware and the production PCIe boot ROM — see [§5](#5-package-binary-abi-guarantees).
 
 ### 3.6 Sessions and execution
 
@@ -579,11 +582,13 @@ uint32_t litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
 Scheme matching is case-insensitive and happens before backend open
 (`driver/common/litenpu_bo.c:138-195`).
 
-| Scheme (aliases) | Backend file | Path/transport | DMA + inference | Notes |
+| Scheme | Backend file | Path/transport | DMA + inference | Notes |
 |---|---|---|---|---|
-| `npu://` (`npu_dev://` current-tree alias until Phase 3B) | `driver/backends/backend_npu_dev.c` | NPU character devices via `litenpu_npu.ko` ioctl + mmap + poll | **Yes** — the sole Linux production deployment path | Kernel-arbitrated BOs, MSI completion, multi-process isolation. `npu_dev://` is deleted in Phase 3B per ADR-0012; canonical `npu://` only thereafter. |
+| `npu://` | `driver/backends/backend_npu_dev.c` | NPU character devices via `litenpu_npu.ko` ioctl + mmap + poll | **Yes** — the sole Linux production deployment path | Kernel-arbitrated BOs, MSI completion, multi-process isolation. |
 | `mock://` | `driver/backends/backend_mock.c` (+`mock_tile_exec.c`) | Host memory, bit-exact tile emulation | Yes (software) | Host test/benchmark-only and build-time opt-in via `LITENPU_ENABLE_MOCK_BACKEND=1` (excluded from the default production library); supports fault injection via internal API. |
-| `baremetal://` (`soc://`, `litex://` current-tree aliases until Phase 3B) | `driver/backends/backend_baremetal.c` | `<generated/csr.h>` MMIO | Yes | Canonical bare-metal scheme; authority part of the URI is ignored; configure via `backend_cfg` (`litenpu_baremetal_cfg_t`). `soc://`/`litex://` are deleted in Phase 3B per ADR-0012. |
+| `baremetal://` | `driver/backends/backend_baremetal.c` | `<generated/csr.h>` MMIO | Yes | Canonical bare-metal scheme; authority part of the URI is ignored; configure via `backend_cfg` (`litenpu_baremetal_cfg_t`). |
+
+Only these canonical schemes are registered; the Phase 3B clean build removed the former URI aliases.
 
 ### 4.1 `npu://`
 
@@ -598,13 +603,11 @@ Query/authority parsing: `driver/backends/backend_npu_dev.c:273-366`; `bdf` norm
 `litenpu_linux_normalize_bdf()`. Multiple class entries for the same BDF resolve to the
 lexicographically smallest name (`:236-243`).
 
-### 4.2 Removed legacy Linux bring-up schemes
+### 4.2 Removed Linux bring-up schemes
 
-The former legacy Linux bring-up backends and their source files were removed in Phase 1
-(ADR-0004): `uio://` / `linux_uio://` / `devmem://` and `pcie://` / `pcie_linux://` are no longer
-registered or linked into `liblitenpu`, and `litenpu_open_uri()` resolves them cleanly to
-`LITENPU_ERR_NOT_FOUND`. Use `npu://` over `litenpu_npu.ko` for both RISC-V Linux and PCIe-host
-deployments.
+The former Linux bring-up backends and their source files were removed in Phase 1 (ADR-0004);
+`litenpu_open_uri()` resolves those removed schemes cleanly to `LITENPU_ERR_NOT_FOUND`. Use `npu://`
+over `litenpu_npu.ko` for both RISC-V Linux and PCIe-host deployments.
 
 ### 4.3 `mock://`
 
@@ -640,180 +643,7 @@ coalescing arena (`driver/backends/backend_baremetal.c:1-10,174-230`). Opening t
 
 ---
 
-## 5. Soft-Core Runtime (`software/include`) — legacy, current tree until Phase 3B
-
-> **Legacy notice (ADR-0012)**: This section documents the legacy `software/src`/`software/include`
-> soft-core runtime (`litenpu_context_t` here is the legacy firmware context, distinct from the
-> public `litenpu_context_t` execution context frozen in ADR-0007 under `driver/include/litenpu.h`).
-> The entire legacy runtime/LXSL stack is scheduled for hard deletion in Phase 3B; current
-> `demo/baremetal/Makefile` already links `driver/common/*.c` + `driver/backends/backend_baremetal.c`
-> (public API), not `software/src`. Do not use this legacy API for new code.
-
-This is the freestanding C99 runtime that the VexRiscv soft core executes when it *is* the NPU host
-(no Linux, no `liblitenpu`). Historically compiled straight into firmware; legacy sections remain
-documented only for migration/current-tree reference until Phase 3B deletion.
-
-### 5.1 Lifecycle and execution
-
-```c
-int  litenpu_init(litenpu_context_t *ctx, const void *pkg_addr, size_t pkg_max_bytes,
-                  void *arena_addr, size_t arena_capacity);        /* litenpu_runtime.h:97 */
-void litenpu_set_max_k_chunk(litenpu_context_t *ctx, uint32_t max_k_chunk);  /* :104 */
-void litenpu_set_layer_prof_buffer(litenpu_context_t *ctx,
-                                   litenpu_layer_prof_t *prof_buf, uint32_t cap); /* :106 */
-int  litenpu_run(litenpu_context_t *ctx, const void *input_data, void *output_data); /* :111 */
-int  litenpu_run_multi(litenpu_context_t *ctx, uint32_t num_inputs,
-                       const void *const *input_ptrs, uint32_t num_outputs,
-                       void *const *output_ptrs);                     /* :127 */
-void litenpu_get_last_stats(const litenpu_context_t *ctx,
-                            litenpu_run_stats_t *stats_out);          /* :134 */
-```
-
-`litenpu_context_t` (`litenpu_runtime.h:68-83`) is zero-malloc: header pointer, layer table, weights,
-epilogue, arena, optional profiling buffer, and the last run's stats. `litenpu_init()` (implementation:
-`software/src/litenpu_runtime.c:1615-1779`) validates in this order:
-
-1. non-NULL arguments, then 64-byte alignment of `pkg_addr` and `arena_addr` → `LITENPU_ERR_ALIGNMENT`.
-2. `pkg_max_bytes >= 64` (an unbounded length is rejected) → `LITENPU_ERR_PKG_TRUNCATED`.
-3. `magic == "LXNN"` → `LITENPU_ERR_BAD_MAGIC`; `abi_version` outside `4..5` → `LITENPU_ERR_BAD_ABI`.
-4. canonical layout rule (`litenpu_pkg_layout()`) and total size ≤ `pkg_max_bytes`.
-5. payload CRC32 → `LITENPU_ERR_CRC_MISMATCH`.
-6. `arena_capacity >= hdr->arena_bytes` → `LITENPU_ERR_ARENA_TOO_SMALL`; I/O binding offsets inside
-   the arena → `LITENPU_ERR_BOUNDS`.
-7. I/O trailer sanity: direction ≤ `STATE_INOUT`, dtype in `{INT8, UINT8, INT32}`,
-   prepack fields valid (input bindings only), `arena_offset + storage_bytes <= arena_bytes`.
-8. `litenpu_hal_read_caps()`, then the hardware ABI/geometry gates.
-9. `feature_mask` must contain `required_features`, and `required_onchip_kb*1024` must fit the
-   synthesized scratchpad → `LITENPU_ERR_HW_CAPS_MISMATCH`.
-10. Primary dtype gate (UINT8 input only tolerated for pure CPU-fallback packages).
-11. Per-layer bounds validation (`validate_layer_bounds`).
-12. Cache flush of package + arena, then baked-graph cache invalidation.
-
-`litenpu_run()` (single I/O) and `litenpu_run_multi()` differ deliberately: when the package carries an
-I/O trailer with more than one binding, `litenpu_run()` rejects non-NULL pointers with
-`LITENPU_ERR_INVALID_ARG`; passing `NULL, NULL` runs the arena-resident bindings, and per-I/O pointers
-require `litenpu_run_multi()` (`software/src/litenpu_runtime.c:3603-3629`).
-
-`litenpu_set_max_k_chunk(ctx, 0)` restores `LITENPU_DEFAULT_MAX_K_CHUNK` (65536), the safe K-slice
-bound for the INT32 accumulator (`litenpu_runtime.h:27-30,1784-1790`).
-
-### 5.2 Package inspection and binding lookup
-
-```c
-uint32_t litenpu_get_num_inputs(const litenpu_context_t *ctx);              /* :117 */
-uint32_t litenpu_get_num_outputs(const litenpu_context_t *ctx);             /* :118 */
-int litenpu_get_input_binding(const litenpu_context_t *ctx, uint32_t idx,
-                              litenpu_pkg_io_binding_t *out);               /* :119 */
-int litenpu_get_output_binding(const litenpu_context_t *ctx, uint32_t idx,
-                               litenpu_pkg_io_binding_t *out);              /* :123 */
-```
-
-`litenpu_pkg_io_binding_t` (`litenpu_abi.h:439-451`) is the 64-byte on-wire record:
-`direction`, `dtype`, `zp`, `ndim`, `arena_offset`, `byte_size`, `row_stride_bytes`, `scale`,
-`shape[4]`, `name[24]`, `reserved[4]` where `reserved[0]` is the `LITENPU_IO_LAYOUT_*` hint.
-
-### 5.3 Profiling and stats
-
-| Type | Contents |
-|---|---|
-| `litenpu_run_stats_t` (`litenpu_runtime.h:50-65`) | `hw_cycles`, `hw_stall_cycles`, `total_cycles`, `hw_wall_cycles`, `im2col_cycles`, `compact_cycles`, `cpu_op_cycles`, `cache_sync_cycles`, `io_copy_cycles`, `tile_dispatches`, `cache_sync_count`, `hw_layers`, `cpu_layers`, `profiled_layers` |
-| `litenpu_layer_prof_t` (`:38-47`) | per-layer `total_cycles`, `hw_cycles`, `hw_stall_cycles`, `im2col_cycles`, `compact_cycles`, `cpu_op_cycles`, `cache_sync_cycles`, `tile_dispatches` |
-| `litenpu_hal_perf_t` (`litenpu_hal.h:428-433`) | cumulative HAL `hw_cycles`, `hw_stall_cycles`, `tile_dispatches`, `cache_flushes` |
-
-Per-layer records are written only when `litenpu_set_layer_prof_buffer()` supplied a buffer; capacity
-is capped by `LITENPU_MAX_LAYER_PROF` (64) and `profiled_layers` reports how many were recorded.
-
-### 5.4 CommandRing controls
-
-```c
-void litenpu_set_cmd_ring_enabled(int enabled);                                   /* :137 */
-int  litenpu_get_cmd_ring_enabled(void);                                          /* :138 */
-int  litenpu_set_cmd_ring_buffer(litenpu_hw_tile_desc_t *buf_64b_aligned,
-                                 uint32_t capacity);                              /* :139 */
-void litenpu_invalidate_baked_cache(void);                                        /* :140 */
-```
-
-Implementation: `software/src/litenpu_hw_dispatch.c:73-110`. `litenpu_set_cmd_ring_buffer(NULL, …)`
-reverts to the HAL-provided default ring; a misaligned buffer returns `LITENPU_ERR_ALIGNMENT` and
-`capacity == 0` returns `LITENPU_ERR_BOUNDS`. Both setters invalidate the baked-graph cache, as does
-every successful `litenpu_init()`.
-
-Ring sizing limits (`litenpu_abi.h:62-64`): order `5..16` (32 … 65536 descriptors of 64 B), default
-order 10. Descriptor opcodes (`litenpu_abi.h:55-59`): `TILE`, `SET_BASE`, `NOP_FENCE`.
-
-### 5.5 HAL vtable highlights
-
-The HAL is a flat function namespace with two implementations
-(`software/src/litenpu_hal_litex.c` for silicon, `software/src/litenpu_hal_sw.c` for host emulation).
-
-| Function (`litenpu_hal.h`) | Purpose |
-|---|---|
-| `litenpu_hal_read_caps(litenpu_hw_caps_t *)` (`:436`) | Decode `CAPS0`/`CAPS1`/`DTYPE_MASK`/`FEATURE_MASK` into `abi_version`, `simd_k`, `lanes_n`, `dma_bytes`, `tile_m/n/k`, `num_engines`, `dtype_mask`, `feature_mask`, `onchip_arena_bytes` (`:300-313`). |
-| `litenpu_hal_read_topology(litenpu_hw_topology_t *)` (`:437`) | `TOPOLOGY_INFO` → `mem_is_device_local`, `phys_addr_bits`, `cmdq_fifo_depth`, `max_ring_order`, `onchip_kb`, `vram_bytes` (`:315-323`). |
-| `litenpu_hal_set_base_reg/get_base_reg` (`:438-439`) | Per-engine `BASE_REG[space_id]` programming (64-bit). |
-| `litenpu_hal_ptr_to_dma_addr` / `_dma_loc` (`:443-444`) | Translate a CPU pointer to a DMA address, or to `(offset32, space_id)`. On-chip pointers are synthetic tags (`litenpu_hal.h:212-241`). |
-| `litenpu_hal_run_tile` (`:449`) | Execute one `litenpu_tile_desc_t`, returning cycles/stall cycles. |
-| `litenpu_hal_pack_hw_desc` (`:452`) | Pack a `litenpu_tile_desc_t` into the 64-byte `litenpu_hw_tile_desc_t`. |
-| `litenpu_hal_cmdq_reset/configure_ring/submit_cmd_ring/submit_desc_batch[_ex]` (`:454-471`) | `CommandRing v2` control, W1C error handling, and batched submission. |
-| `litenpu_hal_sync_for_device` / `_for_cpu` (`:472-473`) | Cache maintenance at DMA boundaries. |
-| `litenpu_hal_get_perf` / `_reset_perf` (`:475-476`) | Cumulative telemetry. |
-| `litenpu_hal_sched_get/set/add_pending`, `_get/set_table_base`, `_get/set_status`, `litenpu_hal_read_cycles32` (`:479-486`) | Scheduler CSR glue used by `LXSL` and the persistent daemon. |
-
-Cache rules in silicon (`software/src/litenpu_hal_litex.c:12-14`): CPU→DMA is
-`flush_cpu_dcache()` (+ range `flush_l2_cache()` when `CONFIG_L2_SIZE` is enabled); DMA→CPU is the
-L2 flush followed by `flush_cpu_dcache()`. The soft core calls these only at graph/fallback
-boundaries — never inside a tile loop.
-
-### 5.6 `LXSL` scheduler API
-
-```c
-size_t litenpu_sched_sizeof(void);                                        /* scheduler.h:84 */
-int    litenpu_sched_debug_level(void);                                   /* :87 */
-void   litenpu_sched_set_log_putc(litenpu_scheduler_t *, litenpu_uart_putc_fn); /* :90 */
-void   litenpu_sched_reset(litenpu_scheduler_t *);                        /* :93 */
-int    litenpu_sched_init_table(litenpu_scheduler_t *, void *table_mem, size_t mem_bytes,
-                                uint32_t capacity, uint32_t default_arena_addr,
-                                uint32_t default_arena_bytes);            /* :96 */
-int    litenpu_sched_attach(litenpu_scheduler_t *, void *table_mem, size_t max_bytes); /* :105 */
-void   litenpu_sched_set_addr_base(litenpu_scheduler_t *, uintptr_t);     /* :111 */
-void   litenpu_sched_set_running_hook(litenpu_scheduler_t *, litenpu_sched_hook_fn, void *); /* :114 */
-int    litenpu_sched_add_job(litenpu_scheduler_t *, const litenpu_job_desc_t *spec,
-                             uint32_t *slot_out);                         /* :120 */
-int    litenpu_sched_remove_job(litenpu_scheduler_t *, uint32_t job_id, uint32_t *slot_out); /* :126 */
-int    litenpu_sched_reclaim_finished(litenpu_scheduler_t *);             /* :132 */
-int    litenpu_sched_step(litenpu_scheduler_t *, int *executed_slot_out); /* :135 */
-int    litenpu_sched_run_forever(litenpu_scheduler_t *, litenpu_sched_hook_fn,
-                                 void *user_data);                        /* :138 */
-int    litenpu_sched_service_serial_once(litenpu_scheduler_t *, litenpu_uart_getc_fn,
-                                         litenpu_uart_getc_fn, litenpu_uart_putc_fn); /* :144 */
-int    litenpu_sched_poll_litex_uart(litenpu_scheduler_t *, void *);      /* :151 */
-```
-
-| Property | Value |
-|---|---|
-| Persistent LRU context cache | `LITENPU_SCHED_CTX_CACHE_SLOTS` = 4 (`scheduler.h:29`) — zero-reinit model switching |
-| Max multi-I/O per job | `LITENPU_SCHED_MAX_MULTI_IO` = 32 (`:32`) |
-| `LXSL` scratch | `LITENPU_SCHED_RX_SCRATCH_BYTES` = 1088 (1024-byte `WRITE_MEM` chunks) |
-| Job states | `LITENPU_JOB_FREE/WRITING/PENDING/RUNNING/DONE/ERROR/CANCELLED` (`litenpu_abi.h:288-296`) |
-| Job flags | `AUTO_FREE`, `NO_CMD_RING`, `MULTI_IO` (`litenpu_abi.h:299-302`) |
-| Console verbosity | `LITENPU_SCHED_DEBUG_SILENT/INFO/PROFILE` (`litenpu_abi.h:310-316`) |
-
-Scheduling rules: `litenpu_sched_step()` executes at most one `PENDING` job, ordered by
-`priority` (higher first) with FIFO tie-breaking on `submit_seq` (`litenpu_job_desc_t`,
-`litenpu_abi.h:474-491`). Removing a `RUNNING` job fails with `LITENPU_ERR_JOB_BUSY`; adding to a
-full table fails with `LITENPU_ERR_JOB_TABLE_FULL`.
-
-`LXSL` wire protocol (`litenpu_abi.h:271-285`): sync word `"LXSL"` (`0x4C58534C`), commands
-`PING 0x01`, `LOAD_PKG 0x02`, `LOAD_IN 0x03`, `RUN 0x04`, `ACK 0x06`, `WRITE_MEM 0x10`,
-`READ_MEM 0x11`, `ADD_JOB 0x12`, `REMOVE_JOB 0x13`, `QUERY_STATUS 0x14`, `SET_TABLE 0x15`,
-`REBOOT 0x1F`, replies OR-ed with `0x80`. `NAK` shares the `0x15` code with `SET_TABLE` and is
-distinguished by frame direction only.
-
-Host-side counterpart: `deploy/transport.py` (`LXSLClient` with `ping`, `query_status`, `write_mem`,
-`read_mem`, `add_job`, `remove_job`, `set_table`, `wait_until_idle`, `read_xadc`, `reboot`;
-CLI sub-commands `load`, `status`, `read-mem`, `reboot`, `commands`, `xadc`).
-
-### 5.7 Package binary ABI guarantees
+## 5. Package Binary ABI Guarantees
 
 > **Current tree vs target**: current package ABI is **v5** (`LITENPU_PKG_ABI_VERSION=5`,
 > `LITENPU_PKG_ABI_VERSION_MIN=4`), with v4–v5 accepted as baseline until the Phase 4 v6-only
@@ -821,9 +651,10 @@ CLI sub-commands `load`, `status`, `read-mem`, `reboot`, `commands`, `xadc`).
 > immutable `ExecutionPlan`, versioned section directory/TLV (constants, tensor layout/quant,
 > reloc/templates, NAMES), `hw_geometry` fingerprint, robust bounds/overlap/hash/CRC checks;
 > Phase 3A freezes schema/validator + v4/v5 clean-reject negative tests (no v4/v5 accept fixtures);
-> Phase 3B deletes legacy stack only; **Phase 4 removes v4/v5 accept paths** and requires
-> end-to-end clean reject (`LITENPU_ERR_BAD_ABI`) with no v4/v5 fallback/accept fixtures. This
-> section documents the current v5 baseline schema.
+> Phase 3B clean-build removes the former soft-core stack without changing the v5/v4 package
+> baseline; **Phase 4 removes v4/v5 accept paths** and requires end-to-end clean reject
+> (`LITENPU_ERR_BAD_ABI`) with no v4/v5 fallback/accept fixtures. This section documents the
+> current v5 baseline schema.
 
 Header (`driver/include/internal/litenpu_package.h`; mirrored in `software/include/litenpu_abi.h`),
 64 bytes, `_Static_assert`-checked:
@@ -835,9 +666,9 @@ Header (`driver/include/internal/litenpu_package.h`; mirrored in `software/inclu
 | `flags` | `[7:0]` required feature bits, `[15:8]` packed `simd_k` (0 = wildcard), `[31:16]` required on-chip KiB |
 | `num_layers` | 64-byte `litenpu_layer_desc_t` records start at offset 64 |
 | `arena_bytes` | activation arena size |
-| `input_offset/bytes`, `output_offset/bytes` | legacy 1-in/1-out bindings |
+| `input_offset/bytes`, `output_offset/bytes` | 1-in/1-out bindings |
 | `tile_m/n/k` | int8; must match `CAPS1` |
-| `reserved_u8` | `num_io_bindings` (`0..127`); 0 = legacy, no trailer |
+| `reserved_u8` | `num_io_bindings` (`0..127`); 0 = no trailer |
 | `input_dtype/output_dtype`, `input_zp/output_zp` | primary I/O |
 | `weights_offset/bytes`, `epilogue_offset/bytes` | payload regions |
 | `payload_crc32` | IEEE CRC32 over bytes `[64, total_bytes)` |
@@ -860,7 +691,7 @@ Package ABI v5 input-prepack contract (`litenpu_pkg_io_binding_t.reserved[0..3]`
 - For prepack bindings the external logical `byte_size` stays `rows * C * elem_bytes` while
   internal storage is `rows * row_stride_bytes`; `row_stride_bytes` is the padded channel stride.
   Runtime/session/emulator prepack logical input rows into the arena/staging with fused layout
-  transpose and FP32 quantization where applicable; no graph CPU `PAD` layer is emitted. Legacy v4
+  transpose and FP32 quantization where applicable; no graph CPU `PAD` layer is emitted. Older v4
   packages decode `reserved[1..3] == 0` as no-prepack and keep their graph CPU PAD fallback
   (current tree baseline until Phase 4 removes v4/v5 acceptance; target v6-only has no v4/v5
   fallback/fixtures).
@@ -873,9 +704,10 @@ Two independent version numbers must not be confused (`software/include/litenpu_
 | `LITENPU_HW_ABI_VERSION` | 3 | Hardware `CAPS0[31:24]` (CSR + `HWTileDesc` layout), frozen RTL contract |
 
 Other fixed ABI guarantees: `LITENPU_ALIGN_BYTES` = 64 (packages, arenas, BOs, ring entries),
-`LITENPU_PHYS_ADDR_BITS` = 48 default, `litenpu_hw_tile_desc_t` is exactly 64 bytes
-(`software/include/litenpu_hal.h`), and the legacy job table header/slot are 64 bytes with magic
-`"LXJB"` and job ABI 2 (`software/include/litenpu_abi.h`; legacy deleted Phase 3B).
+`LITENPU_PHYS_ADDR_BITS` = 48 default, and `litenpu_hw_tile_desc_t` is exactly 64 bytes
+(`software/include/litenpu_hal.h`). The retained production PCIe boot ROM sources live under
+`software/pcie_boot_rom/`; the removed job-table/serial wire-format definitions are no longer part
+of the active ABI.
 
 ---
 
@@ -940,7 +772,8 @@ litex_term "${UART_PORT:?Set UART_PORT to your serial device path}" --speed "${U
     --serial-boot --images "${LITENPU_BUILD_DIR:-build}/demo_baremetal/boot.json"
 ```
 
-The demo firmware (`demo/baremetal/main.c`) additionally uses the internal, allocator-free
+The bare-metal demo links only `driver/common` + `driver/backends/backend_baremetal.c` (see
+`demo/baremetal/Makefile`). `demo/baremetal/main.c` additionally uses the internal, allocator-free
 `litenpu_runner_*` API for its zero-copy batch path: `litenpu_runner_create()`,
 `litenpu_runner_run()`, `litenpu_runner_run_multi()`, `litenpu_runner_run_batch_bo()`
 (`driver/include/internal/litenpu_runner.h:221-340`). Those symbols exist only in
@@ -1105,14 +938,14 @@ dequantised and re-laid-out on the way back.
 
 ### 8.4 Cache synchronisation
 
-* Device/library path: sync is done by the backend (`mem_sync64`) — you only call
+* Device/library path: sync is done by the backend (`mem_sync64`) — call
   `litenpu_bo_sync()` / `litenpu_bo_sync_range()` when you hand memory back and forth yourself.
-* Bare-metal with raw pointers (no BO): call `litenpu_hal_sync_for_device()` before a run and
-  `litenpu_hal_sync_for_cpu()` after, exactly at graph boundaries.
+* Bare-metal backend: `bm_mem_sync64()` (`driver/backends/backend_baremetal.c`) flushes the VexRiscv
+  D-Cache and optional L2 at graph boundaries; use BO syncs rather than flushing inside tile loops.
 * Never flush inside a tile loop: the runtime batches placement of syncs and reports
   `cache_sync_count` / `cache_sync_cycles` in the stats.
 * Native-port DMA bypasses both the VexRiscv D-Cache and the LiteX L2, which is why the L2 flush is
-  part of `sync_for_device`/`sync_for_cpu` when `CONFIG_L2_SIZE` exists.
+  part of backend sync when `CONFIG_L2_SIZE` exists.
 
 ### 8.5 Timeouts and watchdog
 
@@ -1143,7 +976,7 @@ the slot and returns `LITENPU_ERR_HAL_TIMEOUT` with `litenpu_session_last_error(
 | `LITENPU_ERR_UNSUPPORTED_DTYPE` (-10) | View dtype is neither the model dtype nor FP32 (for INT8/UINT8 models). |
 | `LITENPU_ERR_POOL_EXHAUSTED` (-21) | Static pool full (no host allocator): too many models/sessions/delegates, or too many layers/IO for static arrays. |
 | `LITENPU_ERR_BUSY` (-23) | All async arena slots busy, `litenpu_bo_free()` on a BO with `ref_count > 1`, or double-wait on a handle. |
-| `LITENPU_ERR_NOT_FOUND` (-22) on `uio://`, `linux_uio://`, `devmem://`, `pcie://`, `pcie_linux://` | These legacy Linux bring-up schemes were removed per ADR-0004; migrate to `npu://` over `litenpu_npu.ko`. |
+| `LITENPU_ERR_NOT_FOUND` (-22) on a removed Linux bring-up scheme | Use canonical `npu://` over `litenpu_npu.ko`; former bring-up schemes were removed per ADR-0004. |
 | Non-zero `cpu_fallback_layers` | Working as configured, but the layer was not accelerated; check feature bits, op coverage, and dtype (UINT8 needs `POINTWISE`). |
 
 ---
@@ -1187,10 +1020,10 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    `litenpu.h` and never calls `litenpu_get_core_caps()` — only the internally-linked
    `demo/app_common/litenpu_demo_suite.c` does.
 
-2. **Legacy Linux bring-up URI wording is obsolete after ADR-0004.**
-   The former `backend_pcie.c` and `backend_linux_uio.c` sources were deleted in Phase 1; any
-   historical note describing BAR0/VRAM vtable support for `pcie://` or UIO mapping details for
-   `uio://` no longer applies. `npu://` over `litenpu_npu.ko` is the sole Linux production backend.
+2. **Former Linux bring-up URI wording is obsolete after ADR-0004.**
+   The former Linux bring-up backend sources were deleted in Phase 1; historical notes describing
+   BAR0/VRAM vtable support or UIO mapping details no longer apply. `npu://` over `litenpu_npu.ko`
+   is the sole Linux production backend.
 
 3. **`LITENPU_BATCH_FLAG_SPREAD` / `LITENPU_BATCH_FLAG_GROUP_WAIT` are accepted but inert in the
    session layer.** `litenpu_session_run_batch()` validates all three flags but forwards only
@@ -1199,16 +1032,16 @@ update (`demo/riscv_linux/README.md` now uses public `litenpu_get_device_info()`
    (`driver/kernel/include/uapi/litenpu.h:68-70`), so the two flag vocabularies are not equivalent
    today even though the names suggest otherwise.
 
-4. **`demo/baremetal/README.md:63,66` shows a stale two-argument `litenpu_bo_sync()`.**
-   The handshake description calls `litenpu_bo_sync(in_bo, LITENPU_SYNC_FROM_DEV)` /
-   `litenpu_bo_sync(out_bo, LITENPU_SYNC_TO_DEV)`, but the current declaration takes the device first:
+4. **`demo/baremetal/README.md` `litenpu_bo_sync()` call (corrected in Phase 3B docs update).**
+   The handshake description now passes the device handle first:
+   `litenpu_bo_sync(dev, in_bo, LITENPU_SYNC_FROM_DEV)` /
+   `litenpu_bo_sync(dev, out_bo, LITENPU_SYNC_TO_DEV)`, matching
    `int litenpu_bo_sync(litenpu_device_t *dev, litenpu_bo_t *bo, uint32_t dir)`
-   (`driver/include/litenpu.h:428`, implementation `driver/common/litenpu_bo.c:1405`). Any code
-   copied from that paragraph will not compile against the current header.
+   (`driver/include/litenpu.h:428`, implementation `driver/common/litenpu_bo.c:1405`).
 
 Items that were checked and found **consistent** (no action needed): the `npu://` URI forms in
-`driver/README.md:85-90` and `demo/README.md` match `backend_npu_dev.c:273-366` exactly (including
-`npu://npuN` and `bdf=` forms); `driver/README.md:29` matches the Makefile's
+`driver/README.md` and `demo/README.md` match `backend_npu_dev.c:273-366` exactly (including
+`npu://npuN` and `bdf=` forms); `driver/README.md` matches the Makefile's
 `${LITENPU_BUILD_DIR:-build}/driver` default; and the `npu://`-only IRQ/MSI claim in
 `demo/pcie_linux/README.md` matches `backend_npu_dev.c` using the kernel ops table
 (`driver/backends/backend_npu_dev.c:1341`).

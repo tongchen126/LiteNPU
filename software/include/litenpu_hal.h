@@ -4,8 +4,8 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Pluggable Hardware Abstraction Layer (HAL) shared between Host SW Emulation
- * (`litenpu_hal_sw.c`) and Bare-Metal LiteX CSR + Cache (`litenpu_hal_litex.c`).
+ * Hardware Abstraction Layer (HAL) contract and shared freestanding helpers for
+ * LiteNPU firmware (including the production PCIe boot ROM) and C APIs.
  */
 
 #ifndef LITENPU_HAL_H
@@ -150,11 +150,11 @@ static inline void *litenpu_memset(void *dst, int val, size_t n)
     return dst;
 }
 
-/* Limits for static software emulation & multi-engine cluster tracking */
+/* Limits for static descriptor scratchpads & multi-engine cluster tracking */
 #define LITENPU_MAX_ENGINES  8u
 #define LITENPU_MAX_TILE_DIM 64u
 
-/* Status / error codes shared across HAL, loader, and runtime */
+/* Status / error codes shared across LiteNPU HAL and C APIs */
 #define LITENPU_OK                     0
 #define LITENPU_ERR_NULL_PTR          (-1)
 #define LITENPU_ERR_ALIGNMENT         (-2)
@@ -219,8 +219,6 @@ static inline void *litenpu_memset(void *dst, int val, size_t n)
 #define LITENPU_HW_DESC_BYTES            64u
 #define LITENPU_HW_DESC_WORDS            16u
 #define LITENPU_CMD_RING_DEFAULT_CAP     2048u
-#define LITENPU_BAKED_CACHE_SLOTS        4u
-#define LITENPU_BAKED_MAX_SEGMENTS       16u
 
 #define LITENPU_CMDQ_CTRL_ABORT          (1u << 0)
 
@@ -237,7 +235,7 @@ static inline void *litenpu_memset(void *dst, int val, size_t n)
 #define LITENPU_CMDQ_STATUS_ONCHIP_KB_MASK  0xFFFFu
 
 /*
- * Architecture-safe C runtime virtual pointer tag for On-Chip Block RAM Scratchpad (`AddrSpaceID=7`):
+ * Architecture-safe virtual pointer tag for On-Chip Block RAM Scratchpad (`AddrSpaceID=7`):
  *   - 32-bit RV32: `0xE0000000 | sc_off` (disjoint from DDR `0x40000000+` & CSRs `0xF0000000+`).
  *   - 64-bit Host: `0x4F4E434880000000ULL | sc_off` (disjoint from canonical user-space `0x00007f..` addresses).
  * Never emitted into hardware DMA address words; translated to `(space_id = 7, pure offset32)` in `w15`.
@@ -459,7 +457,7 @@ typedef struct {
     uint32_t cache_flushes;
 } litenpu_hal_perf_t;
 
-/* Core HAL interface implemented by both litenpu_hal_sw.c and litenpu_hal_litex.c */
+/* Core HAL interface contract for LiteNPU hardware integrations */
 int      litenpu_hal_read_caps(litenpu_hw_caps_t *caps);
 int      litenpu_hal_read_topology(litenpu_hw_topology_t *topo_out);
 int      litenpu_hal_set_base_reg(uint8_t engine_id, uint8_t space_id, uint64_t base_addr);
@@ -501,24 +499,6 @@ void     litenpu_hal_sync_for_cpu(const void *addr, uint32_t bytes);
 
 void litenpu_hal_get_perf(litenpu_hal_perf_t *perf_out);
 void litenpu_hal_reset_perf(void);
-
-/* Scheduler Queue & Status Register HAL (implemented by litenpu_hal_sw.c and litenpu_hal_litex.c) */
-int32_t   litenpu_hal_sched_get_pending(void);
-void      litenpu_hal_sched_set_pending(int32_t count);
-int32_t   litenpu_hal_sched_add_pending(int32_t delta);
-uintptr_t litenpu_hal_sched_get_table_base(void);
-void      litenpu_hal_sched_set_table_base(uintptr_t addr);
-uint32_t  litenpu_hal_sched_get_status(void);
-void      litenpu_hal_sched_set_status(uint32_t status_word);
-uint32_t  litenpu_hal_read_cycles32(void);
-
-/* Host Software Emulation configuration hooks (implemented in litenpu_hal_sw.c) */
-void     litenpu_hal_sw_set_caps(const litenpu_hw_caps_t *caps);
-void     litenpu_hal_sw_reset_default_caps(void);
-void     litenpu_hal_sw_set_cmdq_depth(uint32_t depth);
-void     litenpu_hal_sw_set_dma_base(uintptr_t base);
-void     litenpu_hal_sw_set_base_reg(uint8_t engine_id, uint8_t space_id, uint64_t base_addr);
-uint64_t litenpu_hal_sw_get_base_reg(uint8_t engine_id, uint8_t space_id);
 
 /* Shared bit-exact 64-bit integer requantization helper */
 static inline int8_t litenpu_requantize_scalar(

@@ -28,7 +28,7 @@ LITENPU_DRIVER_BACKEND_MOCK_SRCS := \
 	$(LITENPU_DRIVER_DIR)/backends/backend_mock.c \
 	$(LITENPU_DRIVER_DIR)/backends/mock_tile_exec.c
 
-# Freestanding bare-metal LiteX backend (`baremetal://`, plus `soc://`/`litex://` aliases).
+# Freestanding bare-metal LiteX backend (`baremetal://`).
 LITENPU_DRIVER_BACKEND_BAREMETAL_SRCS := \
 	$(LITENPU_DRIVER_DIR)/backends/backend_baremetal.c
 

@@ -177,20 +177,12 @@ static const litenpu_backend_ops_t *litenpu_resolve_uri_backend(const char *uri,
     if (litenpu_drv_scheme_eq(uri, slen, "mock") && litenpu_backend_mock_ops != NULL) {
         return litenpu_backend_mock_ops();
     }
-    /*
-     * Canonical bare-metal scheme is `baremetal://`; legacy `soc://` and
-     * `litex://` are deprecated aliases that converge on the same bare-metal
-     * backend ops table.
-     */
-    if ((litenpu_drv_scheme_eq(uri, slen, "baremetal") ||
-         litenpu_drv_scheme_eq(uri, slen, "soc") ||
-         litenpu_drv_scheme_eq(uri, slen, "litex")) &&
+    if (litenpu_drv_scheme_eq(uri, slen, "baremetal") &&
         litenpu_backend_baremetal_ops != NULL) {
         return litenpu_backend_baremetal_ops();
     }
 #if !defined(__KERNEL__)
-    if ((litenpu_drv_scheme_eq(uri, slen, "npu") ||
-         litenpu_drv_scheme_eq(uri, slen, "npu_dev")) &&
+    if (litenpu_drv_scheme_eq(uri, slen, "npu") &&
         litenpu_backend_npu_dev_ops != NULL) {
         return litenpu_backend_npu_dev_ops();
     }

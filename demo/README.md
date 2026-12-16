@@ -8,17 +8,18 @@ These demos walk through four ways to run LiteNPU: over PCIe from a Linux host, 
 
 | Demo | System | Driver / HAL | Build entry point | Model integration |
 |---|---|---|---|---|
-| [PCIe Linux](pcie_linux/README.md) | Linux host + PCIe FPGA endpoint | `litenpu_npu.ko` (`npu://`, `npu_dev://`) | [`build.sh`](pcie_linux/build.sh), [`Makefile`](pcie_linux/Makefile) | Native C, ONNX Runtime, ExecuTorch |
-| [RISC-V Linux](riscv_linux/README.md) | LiteX SoC running Linux on a RISC-V soft core | `litenpu_npu.ko` (`npu://`, `npu_dev://`) | [`build.sh`](riscv_linux/build.sh), [`Makefile`](riscv_linux/Makefile) | Native C, ONNX Runtime custom-op runner, ExecuTorch |
+| [PCIe Linux](pcie_linux/README.md) | Linux host + PCIe FPGA endpoint | `litenpu_npu.ko` (`npu://`) | [`build.sh`](pcie_linux/build.sh), [`Makefile`](pcie_linux/Makefile) | Native C, ONNX Runtime, ExecuTorch |
+| [RISC-V Linux](riscv_linux/README.md) | LiteX SoC running Linux on a RISC-V soft core | `litenpu_npu.ko` (`npu://`) | [`build.sh`](riscv_linux/build.sh), [`Makefile`](riscv_linux/Makefile) | Native C, ONNX Runtime custom-op runner, ExecuTorch |
 | [Bare metal](baremetal/README.md) | LiteX soft core + optional Wishbone batch feeder | Freestanding `backend_baremetal.c` | [`build.sh`](baremetal/build.sh), [`Makefile`](baremetal/Makefile) | Compile quantized ONNX to a payload via `--onnx` |
 | [AXI export](zynq_linux/build.sh) | Standalone AXI4 RTL for Zynq or custom SoCs | AXI-Lite control, AXI4 DMA, Linux userspace lib | [`build.sh`](zynq_linux/build.sh) | Cross-compile userspace for your processor |
 
 ## Shared Userspace ABI, Device URIs & Framework Adapters
 
 - **Device URIs (`litenpu_open_uri`)**:
-  - `npu://`, `npu_dev://`, `npu://0`, `npu://1`, ... (optionally with an explicit device-node URI suffix): Connects to the kernel driver (`litenpu_npu.ko`) via NPU character devices (`backend_npu_dev.c`, the sole Linux production backend). Explicit card indices (`npu://1`) and PCIe BDFs (`npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://?bdf=...`) are strict—if the device isn't there, they return `LITENPU_ERR_NOT_FOUND` instead of silently falling back.
-  - `baremetal://`: Canonical bare-metal LiteX backend (`backend_baremetal.c`, used by `demo/baremetal`); `soc://` and `litex://` are deprecated aliases that resolve to the same backend.
+  - `npu://`, `npu://0`, `npu://1`, ... (optionally with an explicit device-node URI suffix): Connects to the kernel driver (`litenpu_npu.ko`) via NPU character devices (`backend_npu_dev.c`, the sole Linux production backend). Explicit card indices (`npu://1`) and PCIe BDFs (`npu://0000:1f:00.0`, `npu://1f:00.0`, `npu://?bdf=...`) are strict—if the device isn't there, they return `LITENPU_ERR_NOT_FOUND` instead of silently falling back.
+  - `baremetal://`: Bare-metal LiteX backend (`backend_baremetal.c`, used by `demo/baremetal`).
   - `mock://`: Opt-in host-side software tile emulator (`backend_mock.c`) for developing and testing without FPGA hardware. It is excluded from the default production library and enabled only with `LITENPU_ENABLE_MOCK_BACKEND=1` in test/bench builds.
+  - Only these canonical schemes are accepted; Phase 3B removed the former URI aliases. Clean-build bitstreams and `.pkg.bin` packages must be rebuilt from the current tree (no pre-3B compatibility). Production boot ROM assets remain under `software/pcie_boot_rom/` (`litenpu.software.get_boot_rom_dir()`).
 - **Tensor layouts (`litenpu_tensor_view_t.layout`)**:
   - `litenpu_tensor_view_init()` defaults to `LITENPU_IO_LAYOUT_RAW`, keeping raw NHWC/native buffers zero-copy in `demo_pcie_linux`, `demo_riscv_linux`, `post_linux`, and bare-metal firmware.
   - The ONNX Runtime (`adapters/onnxruntime/`) and ExecuTorch (`adapters/executorch/`) adapters set `LITENPU_IO_LAYOUT_LOGICAL`, so `litenpu_session` handles quantization/dequantization and `NCHW <-> NHWC` / `NCL <-> NLC` transposes automatically from each `.pkg.bin`'s 64-byte `PackageIOBinding` metadata.

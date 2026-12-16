@@ -149,18 +149,17 @@ class FeatureProbeTest(unittest.TestCase):
                 self.assertEqual(int(mask) & int(model.features), int(mask), model.name)
                 self.assertLess(mask.bit_count(), model.features.bit_count(), model.name)
 
-    def test_matrix_tiers_exclude_python_migensim(self):
-        self.assertIn("xsim", MATRIX_TIERS)
-        self.assertNotIn("migen_sim", MATRIX_TIERS)
-        self.assertNotIn("fpga", MATRIX_TIERS)
+    def test_matrix_tiers_are_canonical_software_tiers(self):
+        self.assertEqual(MATRIX_TIERS, ("ir", "emulator"))
 
-    def test_migensim_is_rejected_by_cli_runner(self):
-        with self.assertRaises(ValueError):
-            run_matrix_verification(
-                select_matrix_models(names=["dlinear_mlp"]),
-                tiers=("ir", "migen_sim"),
-                verbose=False,
-            )
+    def test_unknown_tier_is_rejected_by_cli_runner(self):
+        for tier in ("unknown_tier", "mockplan"):
+            with self.assertRaises(ValueError):
+                run_matrix_verification(
+                    select_matrix_models(names=["dlinear_mlp"]),
+                    tiers=("ir", tier),
+                    verbose=False,
+                )
 
 
 class ProxyCompileTest(unittest.TestCase):
@@ -183,11 +182,11 @@ class ProxyCompileTest(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("LITENPU_MATRIX_SIM") == "1",
                      "set LITENPU_MATRIX_SIM=1 to run the full simulation matrix")
 class MatrixSimulationTest(unittest.TestCase):
-    """Full compile + 0-ULP software-tier sweep (slow; use the CLI for xsim)."""
+    """Full compile + 0-ULP software-tier sweep (slow; opt in via LITENPU_MATRIX_SIM)."""
 
     def test_full_matrix_software_tiers(self):
         report = run_matrix_verification(
-            tiers=("ir", "emulator", "c_sw"),
+            tiers=("ir", "emulator"),
             distributions=("uniform", "boundary"),
             check_minimal=True,
             check_gating=True,

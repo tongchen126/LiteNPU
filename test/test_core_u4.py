@@ -4,18 +4,13 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Unit U4 Verification Suite: SIMDPEArray, TileAccumulator, RequantEpilogue, TileEngine & Vivado xsim."""
+"""Unit U4 Verification Suite: SIMDPEArray, TileAccumulator, RequantEpilogue & TileEngine."""
 
-import os
-import shutil
-import tempfile
 import unittest
-import subprocess
 
 import numpy as np
 
 from migen import *
-from migen.fhdl import verilog
 
 from litenpu.common import (
     ChannelEpilogue,
@@ -23,9 +18,6 @@ from litenpu.common import (
     HWFeature,
     HWOpMode,
     HardwareConfig,
-    get_build_dir,
-    get_tool_env,
-    get_vivado_bin,
     quantize_multiplier,
     requantize_int32,
 )
@@ -835,56 +827,8 @@ class TestCoreU4(unittest.TestCase):
                         )
         self.assertEqual(matched_prefixes, set(bram_prefixes))
 
-    def test_vivado_xsim_requant_epilogue_and_pe_cosim(self):
-        vivado_bin = get_vivado_bin()
-        if vivado_bin is None:
-            self.skipTest("Vivado xsim binaries not found.")
-        xvlog = os.path.join(vivado_bin, "xvlog")
-        xelab = os.path.join(vivado_bin, "xelab")
-        xsim  = os.path.join(vivado_bin, "xsim")
-        if not (os.path.exists(xvlog) and os.path.exists(xelab) and os.path.exists(xsim)):
-            self.skipTest("Vivado xsim binaries not found.")
-
-        dut = RequantEpilogue()
-        ios = {
-            dut.sink.valid,
-            dut.sink.ready,
-            dut.sink.last,
-            dut.sink.acc_i32,
-            dut.sink.bias_i32,
-            dut.sink.mult_i32,
-            dut.sink.rshift_u8,
-            dut.source.valid,
-            dut.source.ready,
-            dut.source.last,
-            dut.source.q_i8,
-            dut.zp_out,
-            dut.clamp_min,
-            dut.clamp_max,
-        }
-
-        rng    = np.random.default_rng(2026)
-        n_vecs = 64
-        acc_v  = rng.integers(-2_000_000, 2_000_000, size=n_vecs, dtype=np.int32)
-        bias_v = rng.integers(-500_000,   500_000,   size=n_vecs, dtype=np.int32)
-        mult_v, shift_v = quantize_multiplier(rng.uniform(1e-5, 0.4, size=n_vecs))
-
-        # Explicit signed-width / truncation stress cases in Verilog RTL:
-        acc_v[0],  bias_v[0],  mult_v[0],  shift_v[0]  = 2147483647,  2147483647,  2147483647, 45
-        acc_v[1],  bias_v[1],  mult_v[1],  shift_v[1]  = -2147483648, -2147483648, 2147483647, 45
-        acc_v[2],  bias_v[2],  mult_v[2],  shift_v[2]  = -100,        25,          2,          0
-        acc_v[3],  bias_v[3],  mult_v[3],  shift_v[3]  = 1,           0,           1073741824, 31
-        acc_v[4],  bias_v[4],  mult_v[4],  shift_v[4]  = -1,          0,           1073741824, 31
-
-        zp_out    = -19
-        clamp_min = -100
-        clamp_max = 115
-        exp_q     = requantize_int32(
-            acc_v, bias_v, mult_v, shift_v,
-            zp_out=zp_out, clamp_min=clamp_min, clamp_max=clamp_max,
-        )
-
-        # Verify `TileEngine` CSR bank auto-collection and full Verilog compilation in `xvlog`.
+    def test_tile_engine_csr_bank_auto_collection(self):
+        """Verify `TileEngine` CSR bank auto-collection order and names."""
         eng     = TileEngine(HardwareConfig(tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8, dma_bus_width=128))
         csr_names = [csr.name for csr in eng.get_csrs()]
         expected_csrs = [
@@ -905,183 +849,6 @@ class TestCoreU4(unittest.TestCase):
             "topology_info", "vram_bytes_lo", "vram_bytes_hi",
         ]
         self.assertEqual(csr_names, expected_csrs)
-
-        base_tmp = get_build_dir("test_tmp")
-        base_tmp.mkdir(parents=True, exist_ok=True)
-        tmp_dir = tempfile.mkdtemp(prefix="xsim_u4_", dir=str(base_tmp))
-        try:
-            eng_v_path = os.path.join(tmp_dir, "litenpu_tile_engine_check.v")
-            dut_v_path = os.path.join(tmp_dir, "requant_epilogue.v")
-            tb_v_path  = os.path.join(tmp_dir, "tb_requant_epilogue.sv")
-            verilog.convert(eng, name="litenpu_tile_engine_check").write(eng_v_path)
-            verilog.convert(dut, ios=ios, name="requant_epilogue").write(dut_v_path)
-
-            # Inspect exact port names emitted by Migen `verilog.convert`.
-            with open(dut_v_path, "r", encoding="utf-8") as f:
-                dut_src = f.read()
-
-            # Build self-checking SystemVerilog testbench with random backpressure.
-            vec_lines = []
-            for i in range(n_vecs):
-                u_acc  = int(acc_v[i]) & 0xFFFFFFFF
-                u_bias = int(bias_v[i]) & 0xFFFFFFFF
-                u_mult = int(mult_v[i]) & 0xFFFFFFFF
-                u_sh   = int(shift_v[i]) & 0xFF
-                u_exp  = int(exp_q[i]) & 0xFF
-                vec_lines.append(
-                    f"        acc_vec[{i}] = 32'h{u_acc:08x}; "
-                    f"bias_vec[{i}] = 32'h{u_bias:08x}; "
-                    f"mult_vec[{i}] = 32'h{u_mult:08x}; "
-                    f"shift_vec[{i}] = 8'h{u_sh:02x}; "
-                    f"exp_vec[{i}] = 8'h{u_exp:02x};"
-                )
-
-            # Locate exact flattened endpoint port names from `requant_epilogue.v`.
-            sink_prefix   = "sink_payload_"   if "sink_payload_acc_i32"   in dut_src else "epilogue_sink_payload_"
-            sink_ctrl     = "sink_"           if "input wire sink_valid"  in dut_src or "input sink_valid" in dut_src else "epilogue_sink_"
-            source_prefix = "source_payload_" if "source_payload_q_i8"    in dut_src else "epilogue_source_payload_"
-            source_ctrl   = "source_"         if "output wire source_valid" in dut_src or "output source_valid" in dut_src else "epilogue_source_"
-
-            tb_sv = f"""`timescale 1ns/1ps
-module tb_requant_epilogue;
-    reg sys_clk = 1'b0;
-    reg sys_rst = 1'b1;
-    always #5 sys_clk = ~sys_clk;
-
-    reg               in_valid  = 1'b0;
-    wire              in_ready;
-    reg               in_last   = 1'b0;
-    reg signed [31:0] in_acc    = 32'sd0;
-    reg signed [31:0] in_bias   = 32'sd0;
-    reg signed [31:0] in_mult   = 32'sd0;
-    reg        [7:0]  in_rshift = 8'd0;
-
-    wire              out_valid;
-    reg               out_ready = 1'b0;
-    wire              out_last;
-    wire signed [7:0] out_q;
-
-    reg signed [15:0] cfg_zp   = -16'sd19;
-    reg signed [15:0] cfg_cmin = -16'sd100;
-    reg signed [15:0] cfg_cmax = 16'sd115;
-
-    requant_epilogue dut (
-        .sys_clk(sys_clk),
-        .sys_rst(sys_rst),
-        .{sink_ctrl}valid(in_valid),
-        .{sink_ctrl}ready(in_ready),
-        .{sink_ctrl}last(in_last),
-        .{sink_prefix}acc_i32(in_acc),
-        .{sink_prefix}bias_i32(in_bias),
-        .{sink_prefix}mult_i32(in_mult),
-        .{sink_prefix}rshift_u8(in_rshift),
-        .{source_ctrl}valid(out_valid),
-        .{source_ctrl}ready(out_ready),
-        .{source_ctrl}last(out_last),
-        .{source_prefix}q_i8(out_q),
-        .zp_out(cfg_zp),
-        .clamp_min(cfg_cmin),
-        .clamp_max(cfg_cmax)
-    );
-
-    reg [31:0] acc_vec   [0:{n_vecs - 1}];
-    reg [31:0] bias_vec  [0:{n_vecs - 1}];
-    reg [31:0] mult_vec  [0:{n_vecs - 1}];
-    reg [7:0]  shift_vec [0:{n_vecs - 1}];
-    reg [7:0]  exp_vec   [0:{n_vecs - 1}];
-
-    integer send_idx = 0;
-    integer recv_idx = 0;
-    integer cyc      = 0;
-    reg [31:0] lfsr  = 32'hACE1_1234;
-
-    initial begin
-{chr(10).join(vec_lines)}
-        repeat (4) @(posedge sys_clk);
-        sys_rst <= 1'b0;
-    end
-
-    always @(posedge sys_clk) begin
-        if (!sys_rst) begin
-            cyc  <= cyc + 1;
-            lfsr <= {{lfsr[30:0], lfsr[31] ^ lfsr[21] ^ lfsr[1] ^ lfsr[0]}};
-
-            if (in_valid && in_ready) begin
-                send_idx <= send_idx + 1;
-            end
-
-            if (out_valid && out_ready) begin
-                if (out_q !== $signed(exp_vec[recv_idx])) begin
-                    $display("FAIL idx=%0d got=%0d exp=%0d", recv_idx, out_q, $signed(exp_vec[recv_idx]));
-                    $fatal(1);
-                end
-                if (out_last !== (recv_idx == {n_vecs - 1})) begin
-                    $display("FAIL last idx=%0d got=%0d", recv_idx, out_last);
-                    $fatal(1);
-                end
-                recv_idx <= recv_idx + 1;
-                if (recv_idx + 1 == {n_vecs}) begin
-                    $display("XSIM_U4_PASS %0d vectors", {n_vecs});
-                    $finish;
-                end
-            end
-
-            if (cyc > 2000) begin
-                $display("FAIL timeout recv_idx=%0d", recv_idx);
-                $fatal(1);
-            end
-        end
-    end
-
-    always @(*) begin
-        if (sys_rst) begin
-            in_valid  = 1'b0;
-            in_last   = 1'b0;
-            in_acc    = 32'sd0;
-            in_bias   = 32'sd0;
-            in_mult   = 32'sd0;
-            in_rshift = 8'd0;
-            out_ready = 1'b0;
-        end else begin
-            out_ready = lfsr[0] | lfsr[2];
-            if ((send_idx < {n_vecs}) && (lfsr[1] | lfsr[3])) begin
-                in_valid  = 1'b1;
-                in_last   = (send_idx == {n_vecs - 1});
-                in_acc    = $signed(acc_vec[send_idx]);
-                in_bias   = $signed(bias_vec[send_idx]);
-                in_mult   = $signed(mult_vec[send_idx]);
-                in_rshift = shift_vec[send_idx];
-            end else begin
-                in_valid  = 1'b0;
-                in_last   = 1'b0;
-                in_acc    = 32'sd0;
-                in_bias   = 32'sd0;
-                in_mult   = 32'sd0;
-                in_rshift = 8'd0;
-            end
-        end
-    end
-endmodule
-"""
-            with open(tb_v_path, "w", encoding="utf-8") as f:
-                f.write(tb_sv)
-
-            env = get_tool_env(include_vivado=True)
-
-            def _run_tool(cmd):
-                proc = subprocess.run(cmd, cwd=tmp_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                if proc.returncode != 0:
-                    self.fail(f"Command {cmd} failed:\n{proc.stdout}")
-                return proc.stdout
-
-            _run_tool([xvlog, eng_v_path])
-            _run_tool([xvlog, dut_v_path])
-            _run_tool([xvlog, "--sv", tb_v_path])
-            _run_tool([xelab, "tb_requant_epilogue", "-s", "sim_u4"])
-            out = _run_tool([xsim, "sim_u4", "-R"])
-            self.assertIn("XSIM_U4_PASS", out)
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

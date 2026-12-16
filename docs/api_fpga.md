@@ -244,7 +244,7 @@ input string — `"CNN+LOWBIT"` and `"FULL-TRANSFORMER"` both normalize to
 3. **Loader** rejects the package with `LITENPU_ERR_HW_CAPS_MISMATCH` when
    `(required_features & ~hw_caps.feature_mask) != 0`, when `required_onchip_kb * 1024 >
    hw_caps.onchip_arena_bytes`, when `pkg_simd_k` disagrees, or when tile geometry differs
-   (`software/src/litenpu_runtime.c:1716`).
+   (`driver/common/litenpu_plan_validator.c:2340-2341`, `driver/common/litenpu_runner.c:4045-4055`).
 4. **Per-layer** checks repeat the same gate, and unsupported layers fall back to CPU rather than
    failing the graph.
 
@@ -416,9 +416,9 @@ abort/soft reset), while `rptr`/`completed_seq` are hardware status. A ring is "
 
 ### 5.4 Single-tile flow (`ctrl.start`)
 
-Used by `litenpu_hal_run_tile()` (`software/src/litenpu_hal_litex.c:780`) for one descriptor at a time
-and by debug tooling. Program every config register first, then pulse `start`; the engine latches the
-whole configuration atomically at tile start.
+Used by the `LITENPU_SUBMIT_FLAG_SINGLE_TILE` debug dispatch path (`driver/common/litenpu_scheduler.c`)
+for one descriptor at a time and by debug tooling. Program every config register first, then pulse
+`start`; the engine latches the whole configuration atomically at tile start.
 
 ```python
 # One tile, one engine. `eng` is a little accessor over the <name>_engine_* bank.
@@ -540,8 +540,8 @@ descriptors). `OP_SET_BASE` descriptors can update spaces `0..6` inline; space `
 - A package that requires more on-chip capacity than synthesized is rejected at load with
   `LITENPU_ERR_HW_CAPS_MISMATCH` (`required_onchip_kb`).
 - On the software side the arena is a distinct pointer tag (`LITENPU_ONCHIP_VIRT_BASE` in
-  `software/include/litenpu_hal.h`), translated to `(space_id = 7, 32-bit offset)` in `w15`. No DMA
-  address word ever carries an "on-chip" address bit.
+  `software/include/litenpu_hal.h`, retained production ABI/HAL header), translated to
+  `(space_id = 7, 32-bit offset)` in `w15`. No DMA address word ever carries an "on-chip" address bit.
 
 ---
 
@@ -578,25 +578,34 @@ descriptors). `OP_SET_BASE` descriptors can update spaces `0..6` inline; space `
 
 Written by `deploy/build_hw.py:144`. Top level: `version`, `output_dir`, `soc_dir`, `platform_name`,
 `device`, `sys_clk_freq`, `npu_clk_freq`, `clock_domain`, `dma_mode`, `main_ram_base`, `main_ram_size`,
-`jtag_cable`, `scheduler_fw_bytes`, `sched_debug`, `sched_debug_macro`, plus:
+`jtag_cable`, plus:
 
 - `hw_config`: the full `HardwareConfig` (`abi_version`, `tile_m/n/k`, `simd_k`, `lanes_n`,
   `dma_bus_width`, `num_engines`, `features`, `feature_mask`, `dtype_mask`, `sp_linebuf_bytes`,
   `pw_chunk_bytes`, `onchip_arena_bytes`, `onchip_arena_kb`, `phys_addr_width`,
   `mem_is_device_local`, `vram_bytes`, `dma_phys_offset`, `cmdq_fifo_depth`, `max_ring_order`,
   `w4_dsp_lanes`, `small_ram_style`, `norm_max_row_bytes`, `resize_max_pixel_bytes`).
-- `files`: `csr_csv`, `bitstream`, `spi_bitstream`, `bios_bin`, `scheduler_fw_bin`, `scheduler_fw_elf`.
+- `files`: `csr_csv`, `bitstream`, `spi_bitstream`, `bios_bin`, `boot_rom_bin` (production PCIe boot
+  ROM when built/present under `software/pcie_boot_rom/`).
 
 ### 6.3 Consumers
 
 | Consumer | Reads | Entry point |
 |---|---|---|
 | Compiler | `csr.csv` / `hw_manifest.json` | `compiler/cli.py --hw-dir <dir>` → `load_hw_config_from_dir()` |
-| Scheduler firmware | generated `soc.h` (`LITENPU_*` macros) | `software/` build helper |
+| Bare-metal demo / firmware | generated `csr.h` / `soc.h` (`LITENPU_*` macros) | `demo/baremetal/` (`driver/` public API over `baremetal://`) |
 | Board hardware builder | target `--output-dir`, then `csr.csv` + `build_info.json` | `deploy/build_hw.py --target`/`--soc-dir` |
 | Bundle generator | `hw_manifest.json` + package | `deploy/bundle.py` |
 | Bench / transport | `hw_manifest.json`, `csr.csv` constants (`jtag_cable`, `xadc_hwmon_*`) | `bench/run_hw_test.py`, `deploy/transport.py` |
 | Kernel driver | BAR0 map + `csr.csv` offsets | `driver/kernel/bus/npu_pci.c` |
+| Production PCIe boot ROM | generated CSR/memory headers | `software/pcie_boot_rom/` (archived as `pcie_boot_rom.bin`) |
+
+> **Clean-build note (Phase 3B):** bitstreams and `.pkg.bin` packages built before Phase 3B are not
+> compatible with this tree; rebuild them from the current source. Retained production `software/`
+> assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and
+> `software/pcie_boot_rom/`; the `litenpu.software` package exposes only `get_include_dir()` and
+> `get_boot_rom_dir()`. Device URIs are canonical: `npu://` (Linux), `baremetal://` (bare-metal),
+> and test-only opt-in `mock://`.
 
 > **Hard rule:** `compiler/`, `core/`, `frontend/`, `soc/`, `software/`, `driver/`, `demo/`, `deploy/`,
 > `bench/` and `test/` never import a `targets/` module. Targets may import each other and
@@ -608,7 +617,7 @@ source env.sh          # Python env, toolchain paths, optional .env.local
 # Vivado is either on PATH already or exported via LITEX_ENV_VIVADO:
 #   . "${LITEX_ENV_VIVADO}/settings64.sh"
 
-# 1) Bitstream + BIOS + scheduler firmware + hw_manifest.json
+# 1) Bitstream + BIOS (+ optional production boot ROM) + hw_manifest.json
 python3 deploy/build_hw.py --target "${TARGET:-targets/xc7k70t_litenpu_baremetal.py}" \
   --features CNN --output-dir build/hw_bundle
 
@@ -616,7 +625,7 @@ python3 deploy/build_hw.py --target "${TARGET:-targets/xc7k70t_litenpu_baremetal
 python3 compiler/cli.py --model build/model_int8_qdq.onnx \
   --hw-dir build/hw_bundle --output build/model.pkg.bin
 
-# 3) Package bitstream + firmware + model into a loadable bundle
+# 3) Package bitstream + metadata + model into a production deployment bundle
 python3 deploy/bundle.py --hw-dir build/hw_bundle \
   --model build/model.pkg.bin --output-dir build/deploy_bundle
 ```
@@ -718,10 +727,12 @@ model, tile-padding utilisation and measured end-to-end speedups are in
    tear a pointer.
 2. **Use dedicated DRAM ports for tensor DMA.** NativePort read + write ports are requested for you;
    do not additionally route tensors over the 32-bit CSR/Wishbone fabric (~tens of MiB/s).
-3. **Cache maintenance happens at graph boundaries only.** The HAL exposes
-   `litenpu_hal_sync_for_device()` (flush D$, then L2 when `CONFIG_L2_SIZE` is set) and
-   `litenpu_hal_sync_for_cpu()`. Never flush inside a tile loop, and never assume the DMA is coherent
-   with CPU caches. Reference targets build DLL/DDR SoCs with `l2_size=0` precisely to avoid flush cost.
+3. **Cache maintenance happens at graph boundaries only.** Use `litenpu_bo_sync()` /
+   `litenpu_bo_sync_range()` when ownership changes between CPU and device. The bare-metal backend
+   flushes the CPU D-Cache and optional L2 (when `CONFIG_L2_SIZE` is set) inside `bm_mem_sync64()`
+   (`driver/backends/backend_baremetal.c`). Never flush inside a tile loop, and never assume the DMA
+   is coherent with CPU caches. Reference targets build DLL/DDR SoCs with `l2_size=0` precisely to
+   avoid flush cost.
 4. **`m_axi` wiring is the target's job.** `add_litenpu(mode="axi")` creates or accepts the interface
    and stops there: pads/interconnect, `AxPROT`/cache policy, IOMMU or cache-coherent HP ports, and the
    `vram_bytes`/`mem_is_device_local` mapping are target decisions.

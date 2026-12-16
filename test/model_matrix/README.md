@@ -8,9 +8,8 @@ byte-exact** checks.
 It deliberately does **not** modify any existing test or library code: it consumes the public
 `test.harness` builders, `litenpu.compiler`, and `litenpu.common`.
 
-**Current baseline (verified on the reference 8x8 configuration):** 41/41 rows pass the
-`ir`/`emulator`/`c_sw` tiers with minimality and capability gating enabled, and 41/41 rows also
-pass compiled Vivado `xsim` (one sample per row). See
+**Current baseline (reference 8x8 configuration):** matrix rows are verified across the
+canonical `ir` / `emulator` software tiers with minimality and capability gating enabled. See
 [`docs/feature_compatibility_matrix.md`](../../docs/feature_compatibility_matrix.md#5-verification-evidence-snapshot)
 for the evidence snapshot.
 
@@ -40,15 +39,13 @@ For every catalog row the runner (`verify.py`):
    count.
 5. **Proves minimality** (optional): every strictly smaller preset mask either fails to compile,
    still requires missing bits, or leaves a feature-gated layer on the CPU.
-6. **Proves capability gating** (optional): loading the same package on a reduced mask raises
-   `LITENPU_ERR_HW_CAPS_MISMATCH` in both `GoldenTileEmulator` and the C runtime.
-7. **Runs simulation tiers** through `test.harness.pipeline.VerificationPipeline`:
-   `ir`, `emulator`, `c_sw`, and optionally compiled Vivado `xsim`; all outputs must be
-   byte-identical (0 ULP) to the IR reference.
+6. **Proves capability gating** (optional): loading the same package on a reduced mask is
+   rejected by `GoldenTileEmulator` (runtime capability gating is verified separately).
+7. **Runs the canonical software tiers** through `test.harness.pipeline.VerificationPipeline`:
+   `ir` and `emulator`; both outputs must be byte-identical (0 ULP) to the IR reference.
 
-> **No Python `migen.sim`.** `migen_sim` is intentionally rejected by this suite: it is far too
-> slow for real graph sizes and multi-sample sweeps. Use `ir`/`emulator`/`c_sw` for fast logic
-> and compiled Vivado `xsim` for RTL evidence. Every `xsim` row runs a **single** sample.
+> **Canonical software tiers only.** This suite supports `ir` and `emulator`; other harness
+> tiers are rejected deterministically with `ValueError`.
 
 ---
 
@@ -65,25 +62,24 @@ python3 test/model_matrix/run_matrix.py --list
 # Print the 16x16 @ 133 MHz throughput table (JSON lines)
 python3 test/model_matrix/run_matrix.py --throughput
 
-# Fast full sweep (compile + ir/emulator/c_sw + minimality + gating)
+# Full sweep (compile + ir/emulator + minimality + gating)
 python3 test/model_matrix/run_matrix.py \
-  --tiers ir,emulator,c_sw \
+  --tiers ir,emulator \
   --work-dir build/model_matrix_sw \
   --out-json build/model_matrix_sw/report.json
 
-# Selective RTL sweep (one sample per model; requires Vivado xsim)
+# Selective sweep
 python3 test/model_matrix/run_matrix.py \
   --models resnet18,mobilenetv3_small,bert_base,vit_b16,yolov8n_w4 \
-  --tiers ir,emulator,c_sw,xsim \
-  --work-dir build/model_matrix_xsim
+  --tiers ir,emulator \
+  --work-dir build/model_matrix_sel
 
 # Only CNN rows
-python3 test/model_matrix/run_matrix.py --cnn-only --tiers ir,emulator,c_sw
+python3 test/model_matrix/run_matrix.py --cnn-only --tiers ir,emulator
 ```
 
 Useful flags: `--models`, `--families`, `--cnn-only`, `--no-minimal-check`, `--no-gating`,
-`--seed`, `--quiet`. `LITEX_ENV_VIVADO` (or `vivado` on `PATH`) selects the xsim installation;
-`LITENPU_BUILD_DIR` redirects all artifacts.
+`--seed`, `--quiet`. `LITENPU_BUILD_DIR` redirects all artifacts.
 
 The fast unit gate (catalog/FPS invariants + representative compiles) is part of the canonical
 suite:
@@ -141,5 +137,5 @@ small proxy shape. Camera-ready MAC counts and bandwidth assumptions are documen
    - `required_features ⊆ declared mask`,
    - no feature-gated CPU fallback,
    - the lower-mask probe reports the declared mask as minimal,
-   - `ir == emulator == c_sw` (and `xsim` when required) at 0 ULP.
+   - `ir == emulator` at 0 ULP.
 4. Update `docs/feature_compatibility_matrix.md` and `docs/performance_estimation.md`.

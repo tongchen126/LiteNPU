@@ -4,11 +4,10 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Modular `[SCHED]` log parser, cycle decomposition & Roofline analyzer subpackage (`litenpu.bench.profiler`)."""
+"""Cycle-share decomposition, Roofline analytics & XADC telemetry helpers (`litenpu.bench.profiler`)."""
 
 from litenpu.bench.profiler.log_parser import (
     decompose_job_cycle_shares,
-    parse_detailed_profile_log,
 )
 from litenpu.bench.profiler.roofline import (
     classify_post_opt_roofline,
@@ -19,11 +18,9 @@ from litenpu.bench.profiler.roofline import (
 )
 from litenpu.deploy.transport import (
     convert_xadc_raw_sample,
-    read_xadc_telemetry,
 )
 
 __all__ = [
-    "parse_detailed_profile_log",
     "decompose_job_cycle_shares",
     "theoretical_tile_fsm_breakdown",
     "fit_linear_ktile_model",
@@ -31,5 +28,4 @@ __all__ = [
     "compute_analytical_roofline",
     "classify_post_opt_roofline",
     "convert_xadc_raw_sample",
-    "read_xadc_telemetry",
 ]

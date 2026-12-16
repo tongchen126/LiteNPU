@@ -2,6 +2,7 @@
 
 - **Date**: 2026-12-16
 - **Status**: Accepted (revises ADR-0003 and ADR-0004; operational gates clarified by execution clarification E-01/E-02 in `doc/20261216_litenpu_software_refactor_execution_plan.md`)
+- **Implementation status (2026-12-16, Phase 3B complete)**: Phase 3B implementation/cleanup is complete and independently verified (`V-STATIC-P3B` PASS zero remaining defects, `build/refactor/verify/P3B/static/report_r2.md`; `V-SIM-P3B` PASS, `build/refactor/verify/P3B/sim/report_r2.md`, prior full PASS `build/refactor/verify/P3B/sim/report.md`, including post-deletion R1/R2-SIM rerun 0-ULP PASS) and is ready for the Phase 3B commit (no commit hash claimed); decision/historical text below is preserved unchanged. v4/v5 package acceptance-path removal remains **Phase 4** (not part of Phase 3B).
 - **Deciders**: Phase 3 software refactor (IMP-ARCH, IMP-BUILD, IMP-TEST, ORCH) with user-approved decisions (2026-12-16C)
 - **Related**: `doc/adr/0003-docs-and-legacy-tracking.md`, `doc/adr/0004-backend-uri-policy.md`, `doc/adr/0010-package-plan-diagnostics-and-abi-versioning.md`, `doc/adr/0011-tensor-layout-execution-plan-contract.md`, `doc/20261216_litenpu_software_refactor_execution_plan.md` (§1.3.13, A-04, A-10/A-11, Phase 3A/3B/4/8)
 

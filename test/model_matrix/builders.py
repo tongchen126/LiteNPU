@@ -8,14 +8,14 @@
 
 Each builder emits a *small* graph that keeps the operator/feature profile of a well-known
 model family while scaling spatial resolution, channel counts and depth down far enough that
-the model can be compiled and simulated (`migen_sim` / Vivado `xsim`) in seconds.  They are
+the model can be compiled and verified (`ir` / `emulator`) in seconds.  They are
 deliberately built from the public :class:`test.harness.models.OnnxQDQGraphBuilder` so that the
 matrix suite stays a consumer of the reusable harness rather than a fork of it.
 
 The proxies are *not* numerically equivalent to the reference checkpoints: they carry random
 (but deterministically seeded) QDQ weights.  What is verified is that the graph structure,
 operator mix and minimum `HWFeature` mask of the family compile, run on the tile engine without
-feature-gated CPU fallback, and produce byte-identical results in all software/RTL tiers.
+feature-gated CPU fallback, and produce byte-identical results across the canonical software tiers.
 """
 
 from __future__ import annotations

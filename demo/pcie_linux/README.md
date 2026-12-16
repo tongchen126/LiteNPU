@@ -13,7 +13,7 @@ Any custom PCIe target needs to match the kernel driver's PCI IDs, register map,
 |   - Frameworks: ONNX Runtime (`liblitenpu_ort.so`, `ort_runner`)            |
 |                 ExecuTorch (`liblitenpu_et.a`, `et_runner`)                 |
 |   - Runtime   : `liblitenpu.so` (`driver/include/litenpu.h`)                |
-|       * Production `npu://`/`npu_dev://` (`backend_npu_dev.c` ioctl/mmap/poll on NPU character devices)
+|       * Production `npu://` (`backend_npu_dev.c` ioctl/mmap/poll on NPU character devices)
 |       * Opt-in host/test emulation `mock://` (`backend_mock.c`, `LITENPU_ENABLE_MOCK_BACKEND=1`) |
 +------------------------------------+----------------------------------------+
                                      |  ioctl / mmap / poll (NPU character device)
@@ -32,7 +32,7 @@ Any custom PCIe target needs to match the kernel driver's PCI IDs, register map,
 |   - PCIe PHY + `LitePCIeDMA` (`pcie_dma0`) + MSI                            |
 |   - `VRAMDMABridge` <-> `LiteDRAMNativePort` and device-local memory        |
 |   - One or more `LiteNPUCore` instances with `CommandRing v2`               |
-|   - Minimal cacheless VexRiscv Boot ROM (`software/pcie_boot_rom/`)         |
+|   - Minimal cacheless VexRiscv production Boot ROM (`software/pcie_boot_rom/`) |
 |       * Initializes memory and runs the `CommandRing v2` self-test         |
 |       * Writes `ctrl_scratch = 0x4c4e5052` ("LNPR") & self-parks (`cpu_rst`)
 |       * SoC Wishbone uses `bus_arbiter="transaction"` for clean host takeover |

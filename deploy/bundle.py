@@ -8,14 +8,10 @@
 #
 # File 2 (`deploy/bundle.py`): Board-Ready FPGA Deployment Bundle Builder.
 #
-# Combines an FPGA bitstream (`fpga.bit`), persistent soft-core scheduler firmware (`boot.bin`),
-# optional LiteX ROM `bios.bin`, and one or more quantized ONNX / `.pkg.bin` models (+ optional
-# pre-queued input tensors) into a self-contained directory ready for direct FPGA deployment
-# (via `litex_term --serial-boot --images boot.json`, `python3 deploy/transport.py load`, FAT32
-# SDCard, or `python3 bench/run_hw_test.py --bundle`).
-#
-# NOTE: The legacy scheduler firmware path (explicit `--firmware` or auto-build via
-# `litenpu.deploy.legacy_lxsl`) is LEGACY/DEPRECATED and retained transitionally only.
+# Combines an FPGA bitstream (`fpga.bit`), optional LiteX ROM BIOS (`bios.bin`), optional production
+# boot ROM (`pcie_boot_rom.bin`), `csr.csv`, and one or more quantized ONNX / `.pkg.bin` models
+# (+ optional initial input tensors staged into a DDR payload) into a self-contained deployment
+# directory ready for direct FPGA deployment and benchmark preflight.
 #
 
 import argparse
@@ -26,7 +22,6 @@ import os
 import shutil
 import struct
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -61,17 +56,10 @@ from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
-    JobDesc,
-    JobFlags,
-    JobState,
-    JobTableHeader,
     PackageHeader,
-    SchedDebugLevel,
     _derive_dtypes_for_features,
     compute_crc32,
-    get_build_dir,
     load_hw_config_from_dir,
-    pack_job_table,
     resolve_jtag_cable,
     unpack_package_io_bindings,
 )
@@ -87,13 +75,11 @@ from litenpu.compiler.packer import (
 )
 from litenpu.deploy.transport import (
     DDRMemoryStager,
-    export_boot_json,
     format_debug_commands,
     parse_csr_csv,
     parse_csr_regions,
     parse_soc_metadata,
 )
-from litenpu.deploy.legacy_lxsl import build_scheduler_firmware  # LEGACY/DEPRECATED transitional helper
 
 
 # Input & Model Normalization Helpers --------------------------------------------------------------
@@ -570,24 +556,24 @@ def create_deployment_bundle(
     output_dir: Path | str,
     hw_dir: Path | str | None = None,
     bitstream_path: Path | str | None = None,
-    firmware_path: Path | str | None = None,
     bios_path: Path | str | None = None,
+    boot_rom_path: Path | str | None = None,
     csr_csv_path: Path | str | None = None,
     hw_config: HardwareConfig | None = None,
     sys_clk_freq: int | None = None,
     main_ram_base: int | None = None,
-    sched_debug: SchedDebugLevel | int | str | None = None,
     models: list[dict] | None = None,
     jobs: list[dict] | None = None,
-    table_capacity: int | None = None,
     port: str | None = None,
     baud: int = 115200,
     cable: str | None = None,
     print_hints: bool = True,
 ) -> dict:
-    """Assemble a complete, directly loadable FPGA deployment bundle directory.
+    """Assemble a board-ready FPGA deployment bundle directory.
 
-    `cable` is the `openFPGALoader` cable. When `None` it is taken from the board build's `jtag_cable`
+    Packages the board bitstream, optional BIOS/boot ROM/CSR metadata, compiled ONNX / `.pkg.bin`
+    models, and optional initial input tensors staged into a DDR payload image. `cable` is the
+    `openFPGALoader` cable. When `None` it is taken from the board build's `jtag_cable`
     (`hw_manifest.json` / `csr.csv` constant `litenpu_jtag_cable` in `hw_dir`, or next to `csr_csv_path` /
     `bitstream_path`) and recorded as `jtag_cable` in `bundle_manifest.json`. There is no board default: a
     bundle that ships a bitstream but has no resolvable cable raises `ValueError` (pass `cable` / `--cable`).
@@ -599,11 +585,11 @@ def create_deployment_bundle(
 
     soc_meta = parse_soc_metadata(hw_dir) if hw_dir is not None else {}
 
-    resolved_csr  = str(Path(csr_csv_path).resolve()) if csr_csv_path else soc_meta.get("csr_csv_path")
-    resolved_bit  = str(Path(bitstream_path).resolve()) if bitstream_path else soc_meta.get("bitstream_path")
-    resolved_spi  = soc_meta.get("spi_bitstream_path")
-    resolved_bios = str(Path(bios_path).resolve()) if bios_path else soc_meta.get("bios_bin_path")
-    resolved_fw   = str(Path(firmware_path).resolve()) if firmware_path else soc_meta.get("scheduler_fw_path")
+    resolved_csr      = str(Path(csr_csv_path).resolve()) if csr_csv_path else soc_meta.get("csr_csv_path")
+    resolved_bit      = str(Path(bitstream_path).resolve()) if bitstream_path else soc_meta.get("bitstream_path")
+    resolved_spi      = soc_meta.get("spi_bitstream_path")
+    resolved_bios     = str(Path(bios_path).resolve()) if bios_path else soc_meta.get("bios_bin_path")
+    resolved_boot_rom = str(Path(boot_rom_path).resolve()) if boot_rom_path else soc_meta.get("boot_rom_path")
 
     # Fail fast (before compiling models) when a bundle that ships a bitstream has no known JTAG cable.
     jtag_cable = _resolve_bundle_jtag_cable(
@@ -649,32 +635,6 @@ def create_deployment_bundle(
 
     resolved_cfg.validate()
 
-    resolved_sched_debug = SchedDebugLevel.parse(
-        sched_debug if sched_debug is not None else soc_meta.get("sched_debug", SchedDebugLevel.INFO)
-    )
-
-    # LEGACY/DEPRECATED: auto-build legacy scheduler firmware via `litenpu.deploy.legacy_lxsl` if `--hw-dir` points to a raw LiteX SoC build directory.
-    if resolved_fw is None and hw_dir is not None:
-        hw_root = Path(hw_dir).resolve()
-        var_mak = hw_root / "software" / "include" / "generated" / "variables.mak"
-        if var_mak.is_file():
-            build_root = get_build_dir()
-            build_root.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=build_root, prefix="fw_auto_") as tmp_fw:
-                fw_info  = build_scheduler_firmware(hw_root, tmp_fw, sched_debug=resolved_sched_debug)
-                fw_bytes = Path(fw_info["bin_path"]).read_bytes()
-        else:
-            raise FileNotFoundError(
-                f"No `litenpu_scheduler_fw.bin` found in {hw_root}; run `python3 deploy/build_hw.py` or pass `--firmware`."
-            )
-    elif resolved_fw is not None:
-        fw_p = Path(resolved_fw)
-        if not fw_p.is_file():
-            raise FileNotFoundError(f"Scheduler firmware binary not found: {fw_p}")
-        fw_bytes = fw_p.read_bytes()
-    else:
-        raise FileNotFoundError("Must provide either `--hw-dir` or `--firmware <litenpu_scheduler_fw.bin>`.")
-
     # Stage models & optional initial jobs into DDR layout.
     max_arena_req = 0x00080000
     models_dir    = out_dir / "models"
@@ -684,24 +644,12 @@ def create_deployment_bundle(
         resolved_models.append((m_name, pkg_bytes, m_meta))
         max_arena_req = max(max_arena_req, int(m_meta["arena_bytes"]))
 
-    table_addr          = main_ram_base + 0x00040000
     default_arena_addr  = main_ram_base + 0x00080000
     default_arena_bytes = max(0x00080000, ((max_arena_req + 0xFFFF) // 0x10000) * 0x10000)
     payload_base        = max(main_ram_base + 0x00100000, default_arena_addr + default_arena_bytes)
 
-    if main_ram_base + len(fw_bytes) > table_addr:
-        raise ValueError(
-            f"Scheduler firmware size ({len(fw_bytes)} B) exceeds space before JobTable "
-            f"(0x{main_ram_base:08x}..0x{table_addr:08x}, max {table_addr - main_ram_base} B)."
-        )
-    if main_ram_size > 0 and (main_ram_base + len(fw_bytes)) > (main_ram_base + main_ram_size):
-        raise ValueError(
-            f"Scheduler firmware ({len(fw_bytes)} B) exceeds main_ram size ({main_ram_size} B)."
-        )
-
     stager = DDRMemoryStager(
         main_ram_base       = main_ram_base,
-        table_addr          = table_addr,
         default_arena_addr  = default_arena_addr,
         default_arena_bytes = default_arena_bytes,
         payload_base        = payload_base,
@@ -747,8 +695,7 @@ def create_deployment_bundle(
         }
 
     input_dedup_cache: dict[tuple[str, int, bytes], int] = {}
-    job_descs: list[JobDesc]                             = []
-    jobs_manifest: list[dict]                            = []
+    jobs_manifest: list[dict] = []
 
     for idx, j_spec in enumerate(jobs or []):
         m_name = str(j_spec["model"])
@@ -760,13 +707,12 @@ def create_deployment_bundle(
 
         job_id      = int(j_spec["job_id"]) if j_spec.get("job_id") is not None else (idx + 1)
         priority    = int(j_spec.get("priority", 0))
-        base_flags  = int(j_spec.get("flags", 0))
         max_k_chunk = int(j_spec.get("max_k_chunk", 0))
         run_name    = str(j_spec.get("run_name") or m_name)
 
         num_inputs  = int(m_info.get("num_inputs", 1))
         num_outputs = int(m_info.get("num_outputs", 1))
-        is_multi_io = (num_inputs != 1 or num_outputs != 1) or bool(base_flags & int(JobFlags.MULTI_IO))
+        is_multi_io = (num_inputs != 1 or num_outputs != 1)
 
         if not is_multi_io:
             in_blob   = in_blobs[0]
@@ -776,22 +722,7 @@ def create_deployment_bundle(
             in_addr   = input_dedup_cache[dedup_key]
             out_len   = int(m_info["output_bytes"])
             out_addr  = stager.alloc_buffer(f"job_{idx}_out", out_len, fill=0x5A)
-            job_flags = base_flags
 
-            job_descs.append(
-                JobDesc(
-                    job_id      = job_id,
-                    state       = int(JobState.PENDING),
-                    priority    = priority,
-                    flags       = job_flags,
-                    submit_seq  = idx,
-                    pkg_addr    = int(m_info["pkg_addr"]),
-                    pkg_bytes   = int(m_info["pkg_bytes"]),
-                    input_addr  = in_addr,
-                    output_addr = out_addr,
-                    max_k_chunk = max_k_chunk,
-                )
-            )
             jobs_manifest.append({
                 "slot_idx":                 idx,
                 "job_id":                   job_id,
@@ -799,7 +730,6 @@ def create_deployment_bundle(
                 "model":                    m_name,
                 "max_k_chunk":              max_k_chunk,
                 "priority":                 priority,
-                "flags":                    job_flags,
                 "pkg_addr":                 int(m_info["pkg_addr"]),
                 "pkg_bytes":                int(m_info["pkg_bytes"]),
                 "input_addr":               in_addr,
@@ -829,30 +759,15 @@ def create_deployment_bundle(
                 for oi, sz in enumerate(out_sizes)
             ]
 
-            in_table_addr  = (
+            in_addr_table  = (
                 stager.stage_bytes(f"job_{idx}_in_tbl", struct.pack(f"<{len(in_addrs)}I", *in_addrs))
                 if in_addrs else 0
             )
-            out_table_addr = (
+            out_addr_table = (
                 stager.stage_bytes(f"job_{idx}_out_tbl", struct.pack(f"<{len(out_addrs)}I", *out_addrs))
                 if out_addrs else 0
             )
-            job_flags = base_flags | int(JobFlags.MULTI_IO)
 
-            job_descs.append(
-                JobDesc(
-                    job_id      = job_id,
-                    state       = int(JobState.PENDING),
-                    priority    = priority,
-                    flags       = job_flags,
-                    submit_seq  = idx,
-                    pkg_addr    = int(m_info["pkg_addr"]),
-                    pkg_bytes   = int(m_info["pkg_bytes"]),
-                    input_addr  = in_table_addr,
-                    output_addr = out_table_addr,
-                    max_k_chunk = max_k_chunk,
-                )
-            )
             jobs_manifest.append({
                 "slot_idx":                  idx,
                 "job_id":                    job_id,
@@ -860,15 +775,14 @@ def create_deployment_bundle(
                 "model":                     m_name,
                 "max_k_chunk":               max_k_chunk,
                 "priority":                  priority,
-                "flags":                     job_flags,
                 "multi_io":                  True,
                 "pkg_addr":                  int(m_info["pkg_addr"]),
                 "pkg_bytes":                 int(m_info["pkg_bytes"]),
-                "input_addr":                in_table_addr,
-                "input_offset_in_payload":   (in_table_addr - stager.payload_base) if in_table_addr else 0,
+                "input_addr":                in_addr_table,
+                "input_offset_in_payload":   (in_addr_table - stager.payload_base) if in_addr_table else 0,
                 "input_bytes":               sum(len(b) for b in in_blobs),
-                "output_addr":               out_table_addr,
-                "output_offset_in_payload":  (out_table_addr - stager.payload_base) if out_table_addr else 0,
+                "output_addr":               out_addr_table,
+                "output_offset_in_payload":  (out_addr_table - stager.payload_base) if out_addr_table else 0,
                 "output_bytes":              sum(out_sizes),
                 "input_addrs":               in_addrs,
                 "input_offsets_in_payload":  [a - stager.payload_base for a in in_addrs],
@@ -876,27 +790,13 @@ def create_deployment_bundle(
                 "output_addrs":              out_addrs,
                 "output_offsets_in_payload": [a - stager.payload_base for a in out_addrs],
                 "output_sizes":              out_sizes,
-                "in_table_addr":             in_table_addr,
-                "out_table_addr":            out_table_addr,
+                "in_addr_table":             in_addr_table,
+                "out_addr_table":            out_addr_table,
                 "label":                     j_spec.get("label"),
             })
 
-    cap = int(table_capacity) if table_capacity is not None else max(64, len(job_descs) + 8)
-    tbl_hdr = JobTableHeader(
-        capacity            = cap,
-        boot_pending        = len(job_descs),
-        default_arena_addr  = stager.default_arena_addr,
-        default_arena_bytes = stager.default_arena_bytes,
-        next_seq            = len(job_descs),
-    )
-    table_bytes                = pack_job_table(tbl_hdr, job_descs, capacity=cap)
     payload_addr, payload_blob = stager.pack_contiguous_payload()
 
-    if stager.table_addr + len(table_bytes) > stager.default_arena_addr:
-        raise ValueError(
-            f"JobTable ({len(table_bytes)} B, capacity={cap}) exceeds region before default_arena "
-            f"(0x{stager.table_addr:08x}..0x{stager.default_arena_addr:08x})."
-        )
     if main_ram_size > 0:
         ram_end = main_ram_base + main_ram_size
         if stager.default_arena_addr + stager.default_arena_bytes > ram_end:
@@ -910,15 +810,8 @@ def create_deployment_bundle(
                 f"exceeds main_ram end 0x{ram_end:08x} ({main_ram_size} B)."
             )
 
-    (out_dir / "boot.bin").write_bytes(fw_bytes)
-    (out_dir / "job_table.bin").write_bytes(table_bytes)
-
-    image_entries: list[tuple[str, int]] = [("job_table.bin", stager.table_addr)]
     if payload_blob:
         (out_dir / "payload.bin").write_bytes(payload_blob)
-        image_entries.append(("payload.bin", payload_addr))
-    image_entries.append(("boot.bin", stager.main_ram_base))
-    export_boot_json(out_dir, image_entries, boot_addr=stager.main_ram_base)
 
     has_bit = False
     if resolved_bit and Path(resolved_bit).is_file():
@@ -941,6 +834,13 @@ def create_deployment_bundle(
             shutil.copy2(resolved_bios, dst_bios)
         has_bios = True
 
+    has_boot_rom = False
+    if resolved_boot_rom and Path(resolved_boot_rom).is_file():
+        dst_boot_rom = out_dir / "pcie_boot_rom.bin"
+        if Path(resolved_boot_rom).resolve() != dst_boot_rom.resolve():
+            shutil.copy2(resolved_boot_rom, dst_boot_rom)
+        has_boot_rom = True
+
     has_csr = False
     if resolved_csr and Path(resolved_csr).is_file():
         dst_csr = out_dir / "csr.csv"
@@ -961,14 +861,8 @@ def create_deployment_bundle(
         "npu_clk_freq":        int(npu_clk_freq),
         "clock_domain":        str(soc_meta.get("clock_domain", "sys")),
         "dma_mode":            soc_meta.get("dma_mode", "native"),
-        "sched_debug":         int(resolved_sched_debug),
-        "sched_debug_macro":   resolved_sched_debug.c_macro_name,
         "jtag_cable":          jtag_cable,
         "main_ram_base":       stager.main_ram_base,
-        "table_addr":          stager.table_addr,
-        "table_bytes":         len(table_bytes),
-        "table_capacity":      cap,
-        "boot_pending":        len(job_descs),
         "default_arena_addr":  stager.default_arena_addr,
         "default_arena_bytes": stager.default_arena_bytes,
         "payload_base":        payload_addr,
@@ -1006,13 +900,11 @@ def create_deployment_bundle(
             "cable": jtag_cable,
         },
         "files": {
-            "boot_json":     "boot.json",
-            "firmware":      "boot.bin",
-            "job_table":     "job_table.bin",
             "payload":       "payload.bin" if payload_blob else None,
             "bitstream":     "fpga.bit" if has_bit else None,
             "spi_bitstream": "fpga.bin" if has_spi else None,
             "bios":          "bios.bin" if has_bios else None,
+            "boot_rom":      "pcie_boot_rom.bin" if has_boot_rom else None,
             "csr_csv":       "csr.csv"  if has_csr else None,
         },
         "models": models_manifest,
@@ -1027,8 +919,6 @@ def create_deployment_bundle(
         print(f"LiteNPU Board-Ready Deployment Bundle: {out_dir}")
         print("=" * 80)
         print("DDR Memory Map:")
-        print(f"  0x{stager.main_ram_base:08x}  boot.bin        ({len(fw_bytes):>9,d} B)  Persistent RV32 Scheduler Firmware")
-        print(f"  0x{stager.table_addr:08x}  job_table.bin   ({len(table_bytes):>9,d} B)  JobTable (capacity={cap}, boot_pending={len(job_descs)})")
         print(f"  0x{stager.default_arena_addr:08x}  [default_arena] ({stager.default_arena_bytes:>9,d} B)  Runtime Tensor Arena")
         if payload_blob:
             m_summary = ", ".join(f"{n} ({m['pkg_bytes']}B)" for n, m in models_manifest.items()) or "buffers"
@@ -1218,24 +1108,19 @@ def resolve_cli_hw_config_override(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description = "Generate a complete board-ready FPGA deployment directory (`boot.json` + bitstream + scheduler FW + models).",
+        description = "Generate a board-ready FPGA deployment directory (bitstream + models + optional staged input payload).",
     )
     p.add_argument("--output-dir",     required=True, type=Path, help="Destination deployment bundle directory.")
     p.add_argument("--hw-dir",         default=None, type=Path,  help="Board hardware directory from `deploy/build_hw.py` (or LiteX SoC build dir).")
     p.add_argument("--bitstream",      default=None, type=Path,  help="Explicit FPGA SRAM `.bit` file path.")
-    p.add_argument("--firmware", "--scheduler-bin", dest="firmware", default=None, type=Path,
-                   help="Explicit `litenpu_scheduler_fw.bin` path.")
     p.add_argument("--bios",           default=None, type=Path,  help="Optional LiteX ROM `bios.bin` path to archive in bundle.")
+    p.add_argument("--boot-rom",       default=None, type=Path,  help="Optional production boot ROM `.bin` path to archive in bundle.")
     p.add_argument("--csr-csv",        default=None, type=Path,  help="Optional LiteX `csr.csv` path for hardware config auto-detection.")
     p.add_argument("--model",          action="append", default=[], help="Model `<[name=]path>` (`.onnx` or `.pkg.bin`, repeatable).")
     p.add_argument("--input",          action="append", default=[], help="Optional initial input tensor `<[model=]path>` (`.npy`/`.npz`/`.bin`, repeatable).")
     p.add_argument("--samples",        default=None, type=int,   help="Max batch samples to stage per `.npy`/`.npz` input.")
-    p.add_argument("--max-k-chunk",    default=0, type=int,      help="Optional `max_k_chunk` override on pre-staged jobs.")
-    p.add_argument("--priority",       default=0, type=int,      help="Priority for pre-staged jobs.")
-    p.add_argument("--table-capacity", default=None, type=int,   help="JobTable slot capacity (default: max(64, jobs + 8)).")
-    p.add_argument("--sched-debug",    default=None, type=SchedDebugLevel.parse,
-                   choices=list(SchedDebugLevel), metavar="{0,1,2,silent,info,profile}",
-                   help="Scheduler debug level if auto-compiling FW from raw SoC `--hw-dir` (silent/0, info/1, profile/2).")
+    p.add_argument("--max-k-chunk",    default=0, type=int,      help="Optional `max_k_chunk` metadata on staged input jobs.")
+    p.add_argument("--priority",       default=0, type=int,      help="Priority metadata for staged input jobs.")
     p.add_argument("--features",       default=None, type=str,   help="Optional `HWFeature` override when `--hw-dir` is omitted.")
     p.add_argument("--tile-m",         default=None, type=int)
     p.add_argument("--tile-n",         default=None, type=int)
@@ -1283,14 +1168,12 @@ def main(argv: list[str] | None = None) -> int:
         output_dir     = args.output_dir,
         hw_dir         = args.hw_dir,
         bitstream_path = args.bitstream,
-        firmware_path  = args.firmware,
         bios_path      = args.bios,
+        boot_rom_path  = args.boot_rom,
         csr_csv_path   = args.csr_csv,
         hw_config      = hw_override,
-        sched_debug    = args.sched_debug,
         models         = models_list,
         jobs           = jobs_list,
-        table_capacity = args.table_capacity,
         port           = args.port,
         baud           = args.baud,
         cable          = args.cable,

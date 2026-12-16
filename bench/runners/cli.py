@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""CLI entrypoint for `litenpu.bench.runners`: Multi-Level Accuracy & Performance Benchmark Suite."""
+"""CLI entrypoint for `litenpu.bench.runners`: Multi-Level Emulator Accuracy & Performance Benchmark Suite."""
 
 from __future__ import annotations
 
@@ -32,11 +32,11 @@ from litenpu.common import get_build_dir
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="LiteNPU Cross-Platform Multi-Level Real Model Accuracy & Performance Runner."
+        description="LiteNPU Multi-Level Real Model Accuracy & Performance Runner (`emulator` backend)."
     )
     parser.add_argument(
-        "--backends", default="emulator,c_sw",
-        help="Comma-separated backends to run: emulator, c_sw, fpga (default: emulator,c_sw).",
+        "--backends", default="emulator",
+        help="Comma-separated backends to run: emulator (default: emulator).",
     )
     parser.add_argument(
         "--levels", default="1,2,3",
@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--hw-dir", default=None,
-        help="Path to LiteNPU board hardware directory (`hw_manifest.json` / `csr.csv`). Required for `fpga`.",
+        help="Optional LiteNPU board hardware directory (`hw_manifest.json` / `csr.csv`) for hardware config.",
     )
     parser.add_argument(
         "--output-dir", default=str(get_build_dir("bench_run")),
@@ -74,15 +74,6 @@ def main(argv: list[str] | None = None) -> int:
         "--mnist-dir", default=None,
         help="Optional directory containing standard IDX MNIST files.",
     )
-    parser.add_argument(
-        "--compare-cmd-ring", action="store_true",
-        help="Run CommandRing ON vs Legacy Single-Tile CSR OFF A/B dispatch comparison.",
-    )
-    parser.add_argument("--port", default="/dev/ttyUSB0", help="Serial UART device for FPGA mode.")
-    parser.add_argument("--baud", type=int, default=115200, help="Serial baudrate (default: 115200).")
-    parser.add_argument("--cable", default=None, help="openFPGALoader cable for --load (default: from the build's hw_manifest.json / csr.csv).")
-    parser.add_argument("--load", action="store_true", help="Load bitstream into volatile SRAM before running.")
-    parser.add_argument("--echo-uart", action="store_true", help="Echo FPGA serial log to stdout.")
 
     args = parser.parse_args(argv)
     levels = [int(x.strip()) for x in args.levels.split(",") if x.strip()]
@@ -105,12 +96,6 @@ def main(argv: list[str] | None = None) -> int:
         features         = args.features,
         cache_dir        = args.cache_dir,
         mnist_dir        = args.mnist_dir,
-        compare_cmd_ring = args.compare_cmd_ring,
-        port             = args.port,
-        baud             = args.baud,
-        cable            = args.cable,
-        load_bitstream   = args.load,
-        echo_uart        = args.echo_uart,
     )
     paths = write_benchmark_reports(report, args.output_dir)
 

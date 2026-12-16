@@ -8,12 +8,7 @@
 
 from __future__ import annotations
 
-import ctypes
-import os
 from pathlib import Path
-import shutil
-import struct
-import subprocess
 import tempfile
 import unittest
 
@@ -27,20 +22,7 @@ from litex.soc.integration.soc_core import SoCMini
 from litedram.common import LiteDRAMNativePort
 from litedram.frontend.adapter import LiteDRAMNativePortCDC
 
-from litenpu.bench.models import (
-    build_or_load_real_model,
-    compile_real_model_for_hw,
-)
-from litenpu.bench.profiler import (
-    compute_analytical_roofline,
-    convert_xadc_raw_sample,
-    decompose_job_cycle_shares,
-)
 from litenpu.common import (
-    LITENPU_HW_ABI_VERSION,
-    LITENPU_PKG_ABI_VERSION,
-    LITENPU_SERIAL_ACK,
-    LITENPU_SERIAL_SYNC,
     AddrSpaceID,
     ChannelEpilogue,
     DType,
@@ -50,22 +32,13 @@ from litenpu.common import (
     HardwareConfig,
     LayerFlags,
     OpType,
-    PackageHeader,
-    SerialCmd,
-    TileFlags,
-    align_up,
-    anti_conflict_row_stride,
-    compute_crc32,
     get_build_dir,
-    needs_anti_conflict_pad64,
     pack_addr_space_cfg,
     quantize_multiplier,
 )
 from litenpu.compiler import (
     CompiledPackage,
-    GoldenTileEmulator,
     emulate_single_tile,
-    export_golden_tile_vectors,
     extract_onnx_qdq_graph,
     lower_graph_ir,
     pack_weights_nhwc_to_tiles,
@@ -73,16 +46,9 @@ from litenpu.compiler import (
 )
 from litenpu.frontend import OnChipArenaScratchpad
 from litenpu.soc import LiteNPUCore, add_litenpu
-from litenpu.software import get_host_sources, get_include_dir
 from test.harness import (
-    LITENPU_ERR_HW_CAPS_MISMATCH,
-    LITENPU_OK,
     EngineDMAHarness,
-    HostCSWRuntime,
-    VivadoXSimRunner,
     assert_0ulp_byte_exact,
-    build_parametric_vit_onnx,
-    is_vivado_xsim_available,
     make_native_dram_sim_model,
     pack_flags_word,
     pack_quant_word,
@@ -90,13 +56,6 @@ from test.harness import (
     run_golden_emulator,
     run_ir_reference,
 )
-
-
-def _find_cc() -> str:
-    cand = os.environ.get("CC", "").strip()
-    if cand:
-        return shutil.which(cand) or cand
-    return shutil.which("gcc") or "gcc"
 
 
 def _check_0ulp(ref_arr: np.ndarray, got_arr: np.ndarray, model_name: str, ref_tier: str, got_tier: str) -> None:
@@ -284,87 +243,18 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        base_dir = get_build_dir("v3", "p2_1_p3_1_fix_smoke")
+        base_dir = get_build_dir("refactor", "P3B", "test_t1a", "p2_1_p3_1")
         base_dir.mkdir(parents=True, exist_ok=True)
-        cls._tmp_dir = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="unit_v2_")
+        cls._tmp_dir = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="unit_")
         cls.work_dir = Path(cls._tmp_dir.name)
-        cls.c_sw = HostCSWRuntime(cls.work_dir / "c_sw")
-        cls.xsim = VivadoXSimRunner(cls.work_dir / "xsim", dram_mode="stalled")
 
     @classmethod
     def tearDownClass(cls) -> None:
         if hasattr(cls, "_tmp_dir"):
             cls._tmp_dir.cleanup()
 
-    def test_01_abi_and_xadc_profiler_helpers(self) -> None:
-        """Verify C11 `abi_check.c`, `+64B` stride math, XADC conversion, and dual-clock `cd_npu` profiler."""
-        abi_so = self.work_dir / "libabi_check_p2_p3.so"
-        abi_c  = Path(__file__).resolve().parent / "c_fixtures" / "abi_check.c"
-        subprocess.run(
-            [
-                _find_cc(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                "-shared", "-fPIC", f"-I{get_include_dir()}",
-                str(abi_c), "-o", str(abi_so),
-            ],
-            check=True,
-        )
-        lib = ctypes.CDLL(str(abi_so))
-        lib.litenpu_abi_ok.restype = ctypes.c_int
-        lib.litenpu_pkg_abi_ok.restype = ctypes.c_int
-        self.assertEqual(int(lib.litenpu_abi_ok()), LITENPU_HW_ABI_VERSION)       # HW ABI (CAPS0[31:24])
-        self.assertEqual(int(lib.litenpu_pkg_abi_ok()), LITENPU_PKG_ABI_VERSION)  # model package ABI
-
-        # $2^k$ / 512B-multiple (>= 1024B) anti-conflict stride helper checks.
-        self.assertFalse(needs_anti_conflict_pad64(512))
-        self.assertFalse(needs_anti_conflict_pad64(768))
-        self.assertFalse(needs_anti_conflict_pad64(1040))
-        self.assertTrue(needs_anti_conflict_pad64(1024))
-        self.assertTrue(needs_anti_conflict_pad64(1536))
-        self.assertTrue(needs_anti_conflict_pad64(2048))
-        self.assertEqual(anti_conflict_row_stride(1024), 1088)
-        self.assertEqual(anti_conflict_row_stride(1536), 1600)
-        self.assertEqual(anti_conflict_row_stride(2048), 2112)
-        self.assertEqual(anti_conflict_row_stride(640),  640)
-
-        # 7-Series XADC raw 12-bit code conversion (`2457 * 503.975 / 4096 - 273.15 = 29.20 C`).
-        xa = convert_xadc_raw_sample(
-            2457, raw_vccint=1365, raw_vccaux=2458, raw_vccbram=1365,
-            temp_divisor=4096, voltage_divisor=4096, temp_scale=503.975, temp_offset=273.15, voltage_scale=3.0,
-        )
-        self.assertAlmostEqual(float(xa["temp_c"]),   29.20, delta=0.05)
-        self.assertAlmostEqual(float(xa["vccint_v"]), 1.000, delta=0.002)
-        self.assertAlmostEqual(float(xa["vccaux_v"]), 1.800, delta=0.002)
-
-        # Dual-clock (`sys=100 MHz`, `npu=150 MHz`) GOPS & cycle-share accounting.
-        cfg_full = HardwareConfig(features=HWFeature.FULL, onchip_arena_bytes=64 * 1024)
-        rf = compute_analytical_roofline(
-            cfg_full,
-            logical_ops  = 38_400_000,
-            padded_ops   = 38_400_000,
-            has_w4_macs  = True,
-            e2e_cycles   = 110_000,  # 1.10 ms @ 100 MHz sys
-            hw_cycles    = 150_000,  # 1.00 ms @ 150 MHz npu (`hw_cycles > e2e_cycles`!)
-            sys_clk_freq = 100_000_000,
-            npu_clk_freq = 150_000_000,
-        )
-        self.assertAlmostEqual(rf["peak_gops"],       38.4, places=2)
-        self.assertAlmostEqual(rf["hw_logical_gops"], 38.4, places=2)
-
-        shares = decompose_job_cycle_shares(
-            e2e_cycles      = 110_000,
-            hw_cycles       = 150_000,
-            hw_stall_cycles = 15_000,
-            tile_dispatches = 100,
-            sys_clk_freq    = 100_000_000,
-            npu_clk_freq    = 150_000_000,
-        )
-        self.assertAlmostEqual(shares["e2e_ms"], 1.10, places=3)
-        self.assertAlmostEqual(shares["hw_ms"],  1.00, places=3)
-        self.assertGreater(shares["mmio_pct_of_e2e"], 8.0)
-
     def test_02_pad64_and_tile_blocked_k1024_aligned_and_odd_0ulp(self) -> None:
-        """Verify `+64B` (`1088B`) padding & `[M/16, K/16, 16, 16]` tile-blocking at `0-ULP` + `xsim` burst drop."""
-        self.assertTrue(is_vivado_xsim_available(), "Vivado xsim must be available in Stage A.")
+        """Verify `+64B` (`1088B`) padding & `[M/16, K/16, 16, 16]` tile-blocking at `0-ULP`."""
         cfg = HardwareConfig(features=HWFeature.FULL, onchip_arena_bytes=0)
         rng = np.random.default_rng(20261207)
 
@@ -396,42 +286,9 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
             for vname, comp in (("base", comp_base), ("pad64", comp_p64), ("tile_blocked", comp_tb)):
                 emu_q            = run_golden_emulator(comp.pkg_bytes, q_in, cfg)
-                c_on_q, _        = self.c_sw.run_package(comp.pkg_bytes, q_in, cfg, cmd_ring=True)
-                c_off_q, _       = self.c_sw.run_package(comp.pkg_bytes, q_in, cfg, cmd_ring=False)
-                c_kchunk_q, _    = self.c_sw.run_package(comp.pkg_bytes, q_in, cfg, max_k_chunk=256, cmd_ring=True)
                 emu_kchunk_q     = run_golden_emulator(comp.pkg_bytes, q_in, cfg, max_k_chunk=256)
-                _check_0ulp(ir_q, emu_q,             f"{vname}_m{m_rows}",       "ir",     "emulator")
-                _check_0ulp(ir_q, c_on_q,            f"{vname}_m{m_rows}",       "ir",     "c_sw_ring")
-                _check_0ulp(ir_q, c_off_q,           f"{vname}_m{m_rows}",       "ir",     "c_sw_csr")
-                _check_0ulp(emu_kchunk_q, c_kchunk_q, f"{vname}_m{m_rows}_kc256", "emu_kc", "c_kc")
-
-            # Run Vivado `xsim` on baseline vs `PAD64` vs `TILE_BLOCKED` (+ `max_k_chunk=256` on odd M=29!).
-            xs_base_q, meta_base = self.xsim.run_package(comp_base.pkg_bytes, q_in, cfg, cmd_ring=True)
-            xs_p64_q,  meta_p64  = self.xsim.run_package(comp_p64.pkg_bytes,  q_in, cfg, cmd_ring=True)
-            xs_tb_q,   meta_tb   = self.xsim.run_package(comp_tb.pkg_bytes,   q_in, cfg, cmd_ring=True)
-            _check_0ulp(ir_q, xs_base_q, f"xsim_base_m{m_rows}", "ir", "xsim")
-            _check_0ulp(ir_q, xs_p64_q,  f"xsim_p64_m{m_rows}",  "ir", "xsim")
-            _check_0ulp(ir_q, xs_tb_q,   f"xsim_tb_m{m_rows}",   "ir", "xsim")
-
-            # Verify dramatic DRAM read-burst consolidation (`eff_m x 16B` strided -> `1 x (eff_m*16B)` contiguous)!
-            n_tiles_l2 = align_up(n_out, 16) // 16
-            k_tiles_l2 = 1024 // 16
-            exp_saved  = (m_rows - align_up(m_rows, 16) // 16) * n_tiles_l2 * k_tiles_l2
-            self.assertGreaterEqual(
-                meta_base["dram_rd_bursts"] - meta_tb["dram_rd_bursts"],
-                exp_saved - 8,
-                f"Expected ~{exp_saved} eliminated DRAM bursts with TILE_BLOCKED "
-                f"(got tb={meta_tb['dram_rd_bursts']} vs base={meta_base['dram_rd_bursts']}, p64={meta_p64['dram_rd_bursts']})",
-            )
-            self.assertLess(
-                meta_tb["dram_rd_bursts"] * 2,
-                meta_base["dram_rd_bursts"],
-            )
-
-            if m_rows == 29:
-                xs_tb_kc_q, _ = self.xsim.run_package(comp_tb.pkg_bytes, q_in, cfg, max_k_chunk=256, cmd_ring=True)
-                emu_kc_q      = run_golden_emulator(comp_tb.pkg_bytes, q_in, cfg, max_k_chunk=256)
-                _check_0ulp(emu_kc_q, xs_tb_kc_q, "xsim_tb_m29_kc256", "emu_kc", "xsim_kc")
+                _check_0ulp(ir_q, emu_q,        f"{vname}_m{m_rows}",       "ir",     "emulator")
+                _check_0ulp(ir_q, emu_kchunk_q, f"{vname}_m{m_rows}_kc256", "ir",     "emulator_kc")
 
         # Also verify non-GEMM consumer (`GEMM -> LayerNorm -> GEMM` at `D=1024`) uses `PAD64` (`1088B`) at 0-ULP!
         ln_model = _build_gemm_layernorm_gemm_k1024_model(m_rows=18, d_model=1024, n_out=32)
@@ -445,11 +302,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         q_ln     = quantize_for_graph(comp_ln.graph_ir, x_ln)
         ir_ln, _ = run_ir_reference(comp_ln, x_ln)
         emu_ln   = run_golden_emulator(comp_ln.pkg_bytes, q_ln, cfg)
-        c_ln, _  = self.c_sw.run_package(comp_ln.pkg_bytes, q_ln, cfg)
-        xs_ln, _ = self.xsim.run_package(comp_ln.pkg_bytes, q_ln, cfg)
         _check_0ulp(ir_ln, emu_ln, "ln_k1024", "ir", "emulator")
-        _check_0ulp(ir_ln, c_ln,   "ln_k1024", "ir", "c_sw")
-        _check_0ulp(ir_ln, xs_ln,  "ln_k1024", "ir", "xsim")
 
     def test_03_onchip_scratchpad_three_modes_residual_and_oob_guard_0ulp(self) -> None:
         """Verify `onchip_arena_kb = 0 / 64 / 4` (pure DDR, full on-chip + in-place residual, partial spill & OOB)."""
@@ -465,11 +318,10 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         comp_64k = _compile_model_variant(model, self.work_dir, "res_oc64k", cfg_64k)
         comp_4k  = _compile_model_variant(model, self.work_dir, "res_oc4k",  cfg_4k)
 
-        # 1) Mode 1 (`0 KiB`): zero on-chip tensors; loading `64 KiB` package on `0 KiB` HW -> `HW_CAPS_MISMATCH`.
+        # 1) Mode 1 (`0 KiB`): zero on-chip tensors.
         self.assertEqual(comp_0k.header.required_onchip_kb, 0)
         for d in comp_0k.lowered.layer_descs:
             self.assertFalse(d.out_onchip)
-        self.assertEqual(self.c_sw.check_init(comp_64k.pkg_bytes, cfg_0k), LITENPU_ERR_HW_CAPS_MISMATCH)
 
         # 2) Mode 2 (`64 KiB` full fit): all 4 intermediate tensors live in On-Chip Scratchpad (`AddrSpaceID.ONCHIP`),
         #    AND `ELEMWISE_ADD` reuses its dying main-branch input offset in-place!
@@ -492,27 +344,14 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
         q_in     = quantize_for_graph(comp_64k.graph_ir, x_fp)
         ir_q, _  = run_ir_reference(comp_64k, x_fp)
-        xs_0_q,  meta_0  = self.xsim.run_package(comp_0k.pkg_bytes,  q_in, cfg_0k)
-        xs_64_q, meta_64 = self.xsim.run_package(comp_64k.pkg_bytes, q_in, cfg_64k)
-        # Note: `comp_4k` (`required_onchip_kb == 4 <= 64`) runs on BOTH `cfg_4k` (`c_sw`/`emu`) AND `cfg_64k` (`xsim`)!
-        xs_4_q,  meta_4  = self.xsim.run_package(comp_4k.pkg_bytes,  q_in, cfg_64k)
 
-        for tag, comp, cfg_cur, xs_q in (
-            ("oc_0k",  comp_0k,  cfg_0k,  xs_0_q),
-            ("oc_64k", comp_64k, cfg_64k, xs_64_q),
-            ("oc_4k",  comp_4k,  cfg_4k,  xs_4_q),
+        for tag, comp, cfg_cur in (
+            ("oc_0k",  comp_0k,  cfg_0k),
+            ("oc_64k", comp_64k, cfg_64k),
+            ("oc_4k",  comp_4k,  cfg_4k),
         ):
-            emu_q      = run_golden_emulator(comp.pkg_bytes, q_in, cfg_cur)
-            c_q, _     = self.c_sw.run_package(comp.pkg_bytes, q_in, cfg_cur, cmd_ring=True)
-            c_csr_q, _ = self.c_sw.run_package(comp.pkg_bytes, q_in, cfg_cur, cmd_ring=False)
-            _check_0ulp(ir_q, emu_q,   tag, "ir", "emulator")
-            _check_0ulp(ir_q, c_q,     tag, "ir", "c_sw_ring")
-            _check_0ulp(ir_q, c_csr_q, tag, "ir", "c_sw_csr")
-            _check_0ulp(ir_q, xs_q,    tag, "ir", "xsim")
-
-        # Full on-chip scratchpad (`64 KiB`) eliminates all intermediate DDR writes (`dram_wr_beats` drops >3x)!
-        self.assertLess(meta_64["dram_wr_beats"], meta_0["dram_wr_beats"] // 3)
-        self.assertLess(meta_4["dram_wr_beats"],  meta_0["dram_wr_beats"])
+            emu_q = run_golden_emulator(comp.pkg_bytes, q_in, cfg_cur)
+            _check_0ulp(ir_q, emu_q, tag, "ir", "emulator")
 
         # 4) Mixed HW + CPU-fallback graph safety (`W4A8` head under `CNN + 64 KiB` scratchpad):
         #    Tensors feeding the CPU-fallback `W4A8` head MUST remain in DDR while pure-HW stem/residual live on-chip!
@@ -527,9 +366,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         q_mix     = quantize_for_graph(comp_mix.graph_ir, x_fp)
         ir_mix, _ = run_ir_reference(comp_mix, x_fp)
         emu_mix   = run_golden_emulator(comp_mix.pkg_bytes, q_mix, cfg_cnn)
-        c_mix, _  = self.c_sw.run_package(comp_mix.pkg_bytes, q_mix, cfg_cnn)
         _check_0ulp(ir_mix, emu_mix, "mix_cpu_fb", "ir", "emulator")
-        _check_0ulp(ir_mix, c_mix,   "mix_cpu_fb", "ir", "c_sw")
 
         # 5) Micro RTL OOB guard check (`< 30` cycles): accessing `0x1000` on `4 KiB` scratchpad asserts `dma_err`!
         sc_dut = OnChipArenaScratchpad(data_width=128, size_bytes=4096)
@@ -691,173 +528,6 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
         y_got = np.frombuffer(mem, dtype=np.int8, count=16 * 32, offset=out_off).reshape(16, 32)
         _check_0ulp(y_ref, y_got, "cd_npu_cdc_4tile", "emulator", "migen_cdc")
-
-    def test_05_stage_b_reproducers_bmm_csw_and_multibatch_vit_xsim(self) -> None:
-        """Verify multi-row zero-DSP OOB guard, L3 `BMM_DYN` `c_sw` `64 KiB`, and multi-batch `medium_vit_cls_s50` `xsim`."""
-        # 1) Multi-row OOB write guard on `4 KiB` scratchpad (`row 0` at `0x0800` valid, `row 1` at `0x1000` OOB!):
-        sc_dut = OnChipArenaScratchpad(data_width=128, size_bytes=4096)
-
-        def multirow_oob_tb():
-            yield sc_dut.wr_cmd.base.eq(0x0800)
-            yield sc_dut.wr_cmd.onchip.eq(1)
-            yield sc_dut.wr_cmd.row_bytes.eq(16)
-            yield sc_dut.wr_cmd.num_rows.eq(2)
-            yield sc_dut.wr_cmd.row_stride.eq(0x0800)
-            yield sc_dut.wr_cmd.valid.eq(1)
-            yield
-            yield sc_dut.wr_cmd.valid.eq(0)
-            # Push Row 0 beat (valid: `0x0800 < 0x1000`), then offer Row 1 beat (`0x1000` OOB -> rejected with `dma_err`!).
-            yield sc_dut.wr_data.data.eq(0x11223344)
-            yield sc_dut.wr_data.valid.eq(1)
-            for _ in range(8):
-                yield
-                if (yield sc_dut.dma_err):
-                    break
-            self.assertEqual((yield sc_dut.dma_err), 1)
-
-        run_simulation(sc_dut, multirow_oob_tb())
-
-        # 2) Stage B Reproducer A: `HostCSWRuntime` `cmd_ring=True` on `l3_tinyllm_w4a8_grp` & `l3_vit_patch_int8`
-        #    with `onchip_arena_bytes = 64 * 1024` (where `BMM_DYN` inputs/outputs live on-chip while `epi_base` is 64-bit!).
-        cfg_64k = HardwareConfig(features=HWFeature.FULL, onchip_arena_bytes=64 * 1024)
-        for mid in ("l3_tinyllm_w4a8_grp", "l3_vit_patch_int8"):
-            art      = build_or_load_real_model(mid, cache_dir=self.work_dir / "bench_cache")
-            comp_res = compile_real_model_for_hw(art, cfg_64k)
-            compiled = comp_res["compiled"]
-            q_in0    = art.quantize_inputs(compiled.lowered.input_scale, compiled.lowered.input_zp, num_samples=1)[0]
-            emu_q    = run_golden_emulator(compiled.pkg_bytes, q_in0, cfg_64k)
-            c_q, _   = self.c_sw.run_package(compiled.pkg_bytes, q_in0, cfg_64k, cmd_ring=True)
-            _check_0ulp(emu_q, c_q, mid, "emulator", "c_sw_ring")
-
-        # 3) Stage B Reproducer B: `VivadoXSimRunner` `cmd_ring=True` on `medium_vit_cls_s50` with
-        #    `onchip_arena_bytes = 4096` (multi-batch execution persisting `onchip_scratchpad_mem` across `xsim` invocations!).
-        #    MF-02 removed the entry CPU PAD, so a full `HWFeature.VIT` (with SPATIAL2D) config compiles this
-        #    model as one pure-HW command batch (`flush_batches=1`). Use `SEQ_TF` (POINTWISE|TRANSFORMER)
-        #    so the patch conv/reshape entries remain hybrid CPU-prepass steps separated by 2 HW segments,
-        #    preserving >=2 xsim batch flushes and on-chip scratchpad persistence coverage.
-        cfg_vit_4k = HardwareConfig(features=HWFeature.SEQ_TF, onchip_arena_bytes=4096)
-        vit_model  = build_parametric_vit_onnx(
-            in_c=3, img_h=14, img_w=14, patch=2, d_model=32, num_heads=2, mlp_dim=64, num_classes=10, seed=205
-        )
-        comp_vit   = _compile_model_variant(vit_model, self.work_dir, "medium_vit_cls_s50_oc4k", cfg_vit_4k)
-        rng        = np.random.default_rng(205)
-        x_vit      = rng.uniform(-1.0, 1.0, size=(1, 3, 14, 14)).astype(np.float32)
-        q_vit      = quantize_for_graph(comp_vit.graph_ir, x_vit)
-        ir_vit, _  = run_ir_reference(comp_vit, x_vit)
-        emu_vit    = run_golden_emulator(comp_vit.pkg_bytes, q_vit, cfg_vit_4k)
-        c_vit, _   = self.c_sw.run_package(comp_vit.pkg_bytes, q_vit, cfg_vit_4k, cmd_ring=True)
-        xs_vit, xm = self.xsim.run_package(comp_vit.pkg_bytes, q_vit, cfg_vit_4k, cmd_ring=True)
-        self.assertGreaterEqual(xm["flush_batches"], 2)
-        _check_0ulp(ir_vit, emu_vit, "medium_vit_cls_s50_oc4k", "ir", "emulator")
-        _check_0ulp(ir_vit, c_vit,   "medium_vit_cls_s50_oc4k", "ir", "c_sw")
-        _check_0ulp(ir_vit, xs_vit,  "medium_vit_cls_s50_oc4k", "ir", "xsim")
-
-        # 4) Stage B Defect 3: `export_golden_tile_vectors` with `_DualArena` (`onchip_arena_bytes > 0`):
-        hw_idx = next(i for i, d in enumerate(comp_vit.lowered.layer_descs) if LayerFlags.HW_ACCELERATED in LayerFlags(d.flags))
-        vec    = export_golden_tile_vectors(comp_vit.pkg_bytes, q_vit, layer_idx=hw_idx, m_tile=0, n_tile=0)
-        self.assertIsInstance(vec["arena_before_layer"], bytes)
-        self.assertIsInstance(vec["arena_after_layer"], bytes)
-
-    def test_06_lxsl_read_mem_live_mmio_toctou_and_atomic_32b_snapshot(self) -> None:
-        """Regression test for `STAGEB-P3-1-XADC-TOCTOU-CRC`: atomic 32-bit snapshot before UART TX & CRC32."""
-        so_path = self.work_dir / "liblitenpu_sched_toctou.so"
-        subprocess.run(
-            [
-                _find_cc(), "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
-                "-shared", "-fPIC", f"-I{get_include_dir()}", *get_host_sources(),
-                "-o", str(so_path),
-            ],
-            check=True,
-        )
-        lib = ctypes.CDLL(str(so_path))
-
-        GETC_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_uint8), ctypes.c_uint32)
-        PUTC_FN = ctypes.CFUNCTYPE(None, ctypes.c_uint8)
-        lib.litenpu_sched_sizeof.argtypes = []
-        lib.litenpu_sched_sizeof.restype  = ctypes.c_size_t
-        lib.litenpu_sched_init_table.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
-            ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
-        ]
-        lib.litenpu_sched_init_table.restype  = ctypes.c_int
-        lib.litenpu_sched_set_addr_base.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        lib.litenpu_sched_set_addr_base.restype  = None
-        lib.litenpu_sched_service_serial_once.argtypes = [ctypes.c_void_p, GETC_FN, GETC_FN, PUTC_FN]
-        lib.litenpu_sched_service_serial_once.restype  = ctypes.c_int
-
-        sched_raw = (ctypes.c_uint8 * (lib.litenpu_sched_sizeof() + 64))()
-        sched_ptr = align_up(ctypes.addressof(sched_raw), 64)
-
-        sim_mem = (ctypes.c_uint8 * (8192 + 64))()
-        mem_base = align_up(ctypes.addressof(sim_mem), 64)
-        self.assertEqual(
-            lib.litenpu_sched_init_table(sched_ptr, mem_base, 2048, 4, 0x1000, 0x800),
-            LITENPU_OK,
-        )
-        lib.litenpu_sched_set_addr_base(sched_ptr, mem_base)
-
-        mmio_off = 0x0C00
-        mmio_u32 = (ctypes.c_uint32 * 4).from_address(mem_base + mmio_off)
-        rx_q = bytearray()
-        tx_q = bytearray()
-
-        @GETC_FN
-        def q_getc(ch_p, _to):
-            if not rx_q:
-                return -15
-            ch_p[0] = rx_q[0]
-            del rx_q[0]
-            return 0
-
-        @PUTC_FN
-        def mutating_putc(b):
-            tx_q.append(int(b))
-            # Mutate all 4 live XADC words across `0x0FF <-> 0x100` carry boundaries on EVERY UART byte!
-            for idx in range(4):
-                mmio_u32[idx] = (int(mmio_u32[idx]) + 0x01010003 + idx) & 0xFFFFFFFF
-
-        def encode_frame(cmd_code: SerialCmd, payload: bytes) -> bytes:
-            hdr = struct.pack("<IBHII", LITENPU_SERIAL_SYNC, int(cmd_code), 1, len(payload), len(payload))
-            crc = struct.pack("<I", compute_crc32(payload))
-            return hdr + payload + crc
-
-        # 1) 32 back-to-back 16B aligned MMIO reads (exact `read_xadc_telemetry()` geometry) under live mutation.
-        for trial in range(32):
-            init_words = (
-                0x000009FF + trial,
-                0x00000500 ^ trial,
-                0x000008FF + (trial * 3),
-                0x000004FF + trial,
-            )
-            for idx, w in enumerate(init_words):
-                mmio_u32[idx] = w
-            expected_snap = struct.pack("<IIII", *init_words)
-
-            tx_q.clear()
-            rx_q.extend(encode_frame(SerialCmd.READ_MEM, struct.pack("<II", mmio_off, 16)))
-            rc = lib.litenpu_sched_service_serial_once(sched_ptr, q_getc, q_getc, mutating_putc)
-            self.assertEqual(rc, LITENPU_OK)
-            self.assertEqual(tx_q[0], LITENPU_SERIAL_ACK)
-            sync, rcmd, _seq, clen, _tlen = struct.unpack("<IBHII", bytes(tx_q[1:16]))
-            self.assertEqual(sync, LITENPU_SERIAL_SYNC)
-            self.assertEqual(rcmd, int(SerialCmd.REPLY))
-            self.assertEqual(clen, 16)
-            body = bytes(tx_q[16 : 16 + clen])
-            (rcrc,) = struct.unpack("<I", bytes(tx_q[16 + clen : 20 + clen]))
-            self.assertEqual(rcrc, compute_crc32(body), f"TOCTOU CRC32 mismatch on trial {trial}!")
-            self.assertEqual(body, expected_snap, f"Torn or post-ACK mutated snapshot on trial {trial}!")
-
-        # 2) Unaligned / odd-length (`mmio_off + 1`, `11` bytes) fallback under live `tx_putc` mutation.
-        for idx, w in enumerate((0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00)):
-            mmio_u32[idx] = w
-        expected_unaligned = struct.pack("<IIII", 0x11223344, 0x55667788, 0x99AABBCC, 0xDDEEFF00)[1:12]
-        tx_q.clear()
-        rx_q.extend(encode_frame(SerialCmd.READ_MEM, struct.pack("<II", mmio_off + 1, 11)))
-        self.assertEqual(lib.litenpu_sched_service_serial_once(sched_ptr, q_getc, q_getc, mutating_putc), LITENPU_OK)
-        body_u = bytes(tx_q[16:27])
-        (rcrc_u,) = struct.unpack("<I", bytes(tx_q[27:31]))
-        self.assertEqual(rcrc_u, compute_crc32(body_u))
-        self.assertEqual(body_u, expected_unaligned)
 
     def test_07_add_litenpu_deep_cd_npu_native_port_cdc_no_starvation_0ulp(self) -> None:
         """Verify `add_litenpu(clock_domain='npu', fifo_depth=64)` deepens `LiteDRAMNativePortCDC` & eliminates stalls."""

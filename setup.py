@@ -82,7 +82,7 @@ setup(
         ],
         "litenpu.adapters.executorch": ["*.h", "*.cpp"],
         "litenpu.adapters.onnxruntime": ["*.c", "*.h"],
-        "litenpu.software": ["include/*.h", "src/*.c", "src/*.h", "pcie_boot_rom/*"],
+        "litenpu.software": ["include/litenpu_abi.h", "include/litenpu_hal.h", "pcie_boot_rom/*"],
         "litenpu.deploy": ["pcie_reload.sh"],
         "litenpu.demo": [
             "app_common/*.c",

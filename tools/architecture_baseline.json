@@ -1,6 +1,6 @@
 {
   "_comment": "Architecture boundary baseline exceptions for tools/check_layers.py. Each entry is deliberately narrow: matched by rule + repo-relative path + exact symbol/token (no line numbers, no whole-directory ignores). New violations must fail the gate. Absolute path symbols omit the leading slash so this baseline file contains no absolute path literals.",
-  "_todo": "Phase 1 pruned stale baseline entries (deleted legacy backends, old driver Makefile source lists, and resolved documentation/env/test absolute-path exceptions) and retained only live narrow exceptions. Remaining work: migrate test/profiling source lists and legacy LXSL/deploy/test surfaces per later phases, remove getenv()/weak-symbol/platform-macro leaks from driver/common into platform/backend configuration, remove the driver/kernel/core litenpu_internal.h include leak, and replace fixed device/module defaults with environment variables or explicit arguments; then delete corresponding baseline entries.",
+  "_todo": "Phase 3B pruned removed legacy LXSL/software/src/firmware surfaces and resolved stale absolute-path/source-list exceptions, retaining only live narrow exceptions. Remaining work: migrate test/profiling source lists, remove getenv()/weak-symbol/platform-macro leaks from driver/common into platform/backend configuration, remove the driver/kernel/core litenpu_internal.h include leak, replace fixed device/module defaults with environment variables or explicit arguments; then delete corresponding baseline entries.",
   "rule_notes": {
     "absolute_path": {
       "reason": "Existing fixed device/sysfs/tool defaults, policy path templates, and test literals predating the generalized slash-prefixed path guard.",
@@ -15,8 +15,8 @@
       "todo": "Move shared graph builders/fixtures to a non-test helper or adapter-local module (Phase 4/6)."
     },
     "source_list_duplicate": {
-      "reason": "Existing hardcoded driver/legacy source lists in Makefiles, setup.py package_data, and test/profiling scripts.",
-      "todo": "Unify builds/tests onto the single source manifest (Phase 1) and remove duplicate lists."
+      "reason": "Existing hardcoded driver source lists in Makefiles, setup.py package_data, and test/profiling scripts.",
+      "todo": "Unify builds/tests onto the single source manifest and remove duplicate lists."
     },
     "driver_common_weak_symbol": {
       "reason": "Existing weak-symbol backend/platform hook declarations in driver/common/litenpu_bo.c.",
@@ -29,10 +29,6 @@
     "kernel_core_userspace_include": {
       "reason": "Existing kernel core npu_queue.c include of user-space driver/common/litenpu_internal.h.",
       "todo": "Replace with kernel-local error/UAPI contract header (Phase 2/6)."
-    },
-    "production_legacy_lxsl_reference": {
-      "reason": "Existing non-transitional production LXSL/transport surfaces (LXSLClient, encode_lxsl_frame, software/src, target comments). The isolated Phase 1 transitional helper (litenpu.deploy.legacy_lxsl / firmware/legacy_lxsl) is allowed directly by rule logic without per-file baseline entries.",
-      "todo": "Isolate/deprecate legacy LXSL surfaces and remove production references (Phase 1); keep only explicit --legacy-lxsl transitions until parity."
     }
   },
   "exceptions": [
@@ -68,16 +64,6 @@
     },
     {
       "rule": "source_list_duplicate",
-      "path": "software/__init__.py",
-      "match": "litenpu_hw_dispatch.c,litenpu_loader.c,litenpu_ops_cpu.c,litenpu_runtime.c,litenpu_scheduler.c"
-    },
-    {
-      "rule": "source_list_duplicate",
-      "path": "firmware/legacy_lxsl/firmware/Makefile",
-      "match": "litenpu_hal_litex.c,litenpu_hw_dispatch.c,litenpu_loader.c,litenpu_ops_cpu.c,litenpu_runtime.c,litenpu_scheduler.c"
-    },
-    {
-      "rule": "source_list_duplicate",
       "path": "test/profiling/baremetal_analysis.py",
       "match": "backend_npu_dev.c,linux_backends_init.c,linux_file_io.c,linux_platform.c,litenpu_bo.c,litenpu_cmd_builder.c,litenpu_cpu_fallback.c,litenpu_diag_core.c,litenpu_runner.c,litenpu_scheduler.c,litenpu_session.c,litenpu_weight_pack.c"
     },
@@ -85,11 +71,6 @@
       "rule": "source_list_duplicate",
       "path": "test/profiling/baremetal_runner_probe.py",
       "match": "backend_mock.c,mock_tile_exec.c"
-    },
-    {
-      "rule": "source_list_duplicate",
-      "path": "test/profiling/driver_probe.py",
-      "match": "backend_mock.c,linux_file_io.c,linux_platform.c,mock_tile_exec.c"
     },
     {
       "rule": "source_list_duplicate",
@@ -123,28 +104,7 @@
     },
     {
       "rule": "absolute_path",
-      "path": "bench/analyze_bottlenecks.py",
-      "matches": [
-        "dev/ttyUSB0"
-      ]
-    },
-    {
-      "rule": "absolute_path",
       "path": "bench/run_hw_test.py",
-      "matches": [
-        "dev/ttyUSB0"
-      ]
-    },
-    {
-      "rule": "absolute_path",
-      "path": "bench/runners/cli.py",
-      "matches": [
-        "dev/ttyUSB0"
-      ]
-    },
-    {
-      "rule": "absolute_path",
-      "path": "bench/runners/runner.py",
       "matches": [
         "dev/ttyUSB0"
       ]
@@ -250,27 +210,6 @@
     },
     {
       "rule": "absolute_path",
-      "path": "test/harness/backends.py",
-      "matches": [
-        "dev/ttyUSB0"
-      ]
-    },
-    {
-      "rule": "absolute_path",
-      "path": "test/harness/cli.py",
-      "matches": [
-        "dev/ttyUSB0"
-      ]
-    },
-    {
-      "rule": "absolute_path",
-      "path": "test/harness/pipeline.py",
-      "matches": [
-        "dev/ttyUSB0"
-      ]
-    },
-    {
-      "rule": "absolute_path",
       "path": "test/test_ort_partitioner_capture.py",
       "matches": [
         "proc/self/maps"
@@ -283,7 +222,6 @@
         "dev/npu",
         "dev/npu0",
         "dev/npu1",
-        "dev/npu12",
         "dev/npu15",
         "dev/npu3",
         "sys/class/npu"
@@ -376,101 +314,6 @@
       "rule": "kernel_core_userspace_include",
       "path": "driver/kernel/core/npu_queue.c",
       "match": "litenpu_internal.h"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "bench/analyze_bottlenecks.py",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "bench/analyze_bottlenecks.py",
-      "match": "LXSLClient"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "bench/analyze_bottlenecks.py",
-      "match": "lxsl_interactive_115200_ms"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "bench/run_hw_test.py",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "bench/run_hw_test.py",
-      "match": "LXSLClient"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "bench/runners/runner.py",
-      "match": "LXSLClient"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "common.py",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "deploy/__init__.py",
-      "match": "LXSLClient"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "deploy/__init__.py",
-      "match": "encode_lxsl_frame"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "deploy/transport.py",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "deploy/transport.py",
-      "match": "LXSLClient"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "deploy/transport.py",
-      "match": "encode_lxsl_frame"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "software/__init__.py",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "software/__init__.py",
-      "match": "software/src"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "software/include/litenpu_abi.h",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "software/include/litenpu_runtime.h",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "software/include/litenpu_scheduler.h",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "targets/rk_xcku5p_litenpu_baremetal.py",
-      "match": "LXSL"
-    },
-    {
-      "rule": "production_legacy_lxsl_reference",
-      "path": "targets/xc7k70t_litenpu_baremetal.py",
-      "match": "LXSL"
     }
   ]
 }

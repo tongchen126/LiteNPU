@@ -314,8 +314,6 @@ static bool diag_resolve_npu_node_name(const char *uri, char *node_out, size_t c
     }
     if (strncmp(uri, "npu://", 6u) == 0) {
         p = uri + 6u;
-    } else if (strncmp(uri, "npu_dev://", 10u) == 0) {
-        p = uri + 10u;
     } else {
         return false;
     }

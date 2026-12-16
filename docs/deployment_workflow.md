@@ -1,24 +1,27 @@
 # Model Deployment Workflow
 
-This guide walks through taking a quantized ONNX model from compilation to a live FPGA run using LiteNPU's three decoupled stages:
+This guide walks through taking a quantized ONNX model from compilation to a board-ready deployment bundle using LiteNPU's decoupled stages:
 
 ```text
-board target  ──►  hardware artifacts        (bitstream, BIOS, scheduler FW, manifests)
+board target  ──►  hardware artifacts   (fpga.bit, fpga.bin, bios.bin,
+                                         pcie_boot_rom.bin, csr.csv, hw_manifest.json)
                          │
-quantized ONNX ──►  litenpu_pkg.bin         (schedule + packed weights + IO metadata)
+quantized ONNX ──►  litenpu_pkg.bin     (schedule + packed weights + IO metadata)
                          │
                          ▼
-              deployment bundle  ──►  board (UART/SD/Linux/PCIe)
+              deployment bundle  ──►  board (Linux/PCIe/bare-metal production flows)
 ```
 
 Each stage only talks to the next through the LiteX output directory (`csr.csv`, `soc.json`) and `hw_manifest.json`—no stage imports another stage's Python modules.
+
+> **Phase 3B clean-build note:** This tree has no backward compatibility with bitstreams or `.pkg.bin` packages produced before Phase 3B; rebuild hardware and models from this tree. Only canonical device URIs are accepted (`npu://` on Linux, `baremetal://` on bare-metal; test-only opt-in `mock://`). Retained production software assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and the PCIe boot ROM source in `software/pcie_boot_rom/` (`litenpu.software.get_include_dir()` / `get_boot_rom_dir()`).
 
 ## Prerequisites
 
 - An active Python venv with the LiteX ecosystem installed (`litex`, `litedram`, `litex-boards`, and `pythondata-*`). See [Getting started](../README.md#getting-started).
 - `source env.sh` from the repo root so outputs land under `${LITENPU_BUILD_DIR:-build}`.
 - Your vendor FPGA toolchain on `PATH` (or configured via its env vars) for bitstream synthesis, or use `--no-compile-gateware` to elaborate only.
-- A RISC-V GCC toolchain on `PATH` for building the BIOS and firmware.
+- A RISC-V GCC toolchain on `PATH` for building the LiteX BIOS, bare-metal demos/firmware, and the PCIe boot ROM.
 
 *(Substitute `$TARGET`, `$UART_PORT`, and `$JTAG_CABLE` for your board below, for example `TARGET=targets/rk_xcku5p_litenpu_baremetal.py`, `UART_PORT=<serial-device>`, and `JTAG_CABLE=ft2232`.)*
 
@@ -39,7 +42,7 @@ Changing `--features` later requires a new bitstream, whereas swapping models do
 
 ## 2. Build hardware artifacts
 
-`deploy/build_hw.py` runs a board target (or packages an existing SoC build) and outputs the bitstream, ROM BIOS, persistent RV32 scheduler firmware, and `hw_manifest.json`:
+`deploy/build_hw.py` runs a board target (or packages an existing SoC build) and outputs the bitstream, ROM BIOS, optional production PCIe boot ROM, CSR metadata, and `hw_manifest.json`:
 
 ```sh
 source env.sh
@@ -54,7 +57,7 @@ python3 deploy/build_hw.py \
 Common variations:
 
 ```sh
-# Elaborate + compile BIOS/scheduler FW without Vivado synthesis (fast sanity check)
+# Elaborate SoC + compile BIOS without Vivado synthesis (fast sanity check)
 python3 deploy/build_hw.py --target "$TARGET" --output-dir build/hw/my_board \
   --features "$FEATURES" --no-compile-gateware
 
@@ -71,9 +74,9 @@ Key outputs:
 | File | Purpose |
 |---|---|
 | `fpga.bit` | Volatile SRAM bitstream |
-| `fpga_spi.bin` | SPI-flash image (only flash when explicitly intended) |
+| `fpga.bin` | SPI-flash image (only flash when explicitly intended) |
 | `bios.bin` | LiteX ROM BIOS |
-| `litenpu_scheduler_fw.bin` | Model-agnostic persistent LXSL scheduler firmware |
+| `pcie_boot_rom.bin` | Production PCIe boot ROM when built/present (`software/pcie_boot_rom/`) |
 | `csr.csv` | CSR map + LiteNPU constants (tile geometry, feature mask, memory map) |
 | `hw_manifest.json` | Machine-readable hardware config and file inventory |
 
@@ -95,11 +98,14 @@ python3 compiler/cli.py \
 
 Check the compiler summary for `required_features`, HW vs. CPU layer counts, arena bytes, and logical/padded MACs. If a package needs features missing from the bitstream, the runtime rejects it at load time.
 
-Quick pre-hardware checks:
+Quick pre-hardware checks using the canonical harness tiers (`ir`, `emulator`, and `mockplan` for Phase 3A R1 GEMM plans):
 
 ```sh
-# Run Python reference / emulator / C runtime check
-python3 test/verify_harness.py --models micro_gemm_aligned --tiers ir,emulator,c_sw
+python3 test/verify_harness.py \
+  --models micro_gemm_odd_m1 \
+  --tiers ir,emulator,mockplan \
+  --distributions uniform,boundary \
+  --work-dir build/harness_mockplan
 ```
 
 For real-checkpoint accuracy (INT8/W4 quantization error), evaluate the same package under `bench/`.
@@ -108,7 +114,7 @@ For real-checkpoint accuracy (INT8/W4 quantization error), evaluate the same pac
 
 ## 4. Build a deployment bundle
 
-`deploy/bundle.py` packs the bitstream, BIOS, scheduler firmware, and one or more models into a board-ready directory with `boot.json` (works for both serial boot and FAT32 SD cards):
+`deploy/bundle.py` packs production artifacts—the bitstream, optional BIOS and production boot ROM, `csr.csv`, one or more models, and optional staged input tensors—into a board-ready directory with `bundle_manifest.json`:
 
 ```sh
 python3 deploy/bundle.py \
@@ -119,51 +125,52 @@ python3 deploy/bundle.py \
   --port "$UART_PORT" --baud 115200
 ```
 
-`--model` and `--input` are repeatable (`--model name=path` stages named models and optional initial jobs; omit `--input` for an empty job table). The bundler also prints ready-to-run `deploy/transport.py` commands.
+`--model` and `--input` are repeatable (`--model name=path` stages named models; `--input` stages optional initial input tensors into `payload.bin`). The bundle contains `fpga.bit`, `fpga.bin` (when available), `bios.bin` (when available), `pcie_boot_rom.bin` (when available), `csr.csv` (when available), `models/*`, optional `payload.bin`, and `bundle_manifest.json`. The bundler also prints manual debug/bring-up commands (`deploy/transport.py commands --dir <bundle>`).
 
 ---
 
 ## 5. Program and run
 
-### 5.1 UART serial boot (bare-metal)
+### 5.1 Load hardware and preflight the bundle
 
 ```sh
 # Volatile SRAM load only; avoid flashing SPI unless you mean to
 openFPGALoader -c "$JTAG_CABLE" build/bundles/my_board/fpga.bit
 
-litex_term "$UART_PORT" --speed 115200 --serial-boot \
-  --images build/bundles/my_board/boot.json
+python3 bench/run_hw_test.py \
+  --bundle build/bundles/my_board \
+  --uri npu:// \
+  --out-json build/bench/my_board_report.json
 ```
 
-Staged jobs start automatically, and the persistent scheduler stays ready for live `LXSL` add/remove/run commands.
+The preflight validates `bundle_manifest.json`, checks hardware capability metadata, reconstructs expected outputs with `GoldenTileEmulator`, and records cycle/GOPS metadata. Add `--load` to program the bundle bitstream before preflight; use `--uri baremetal://` for bare-metal firmware flows. Raw UART console access is available through `litex_term "$UART_PORT" --speed 115200`.
 
-### 5.2 SD card (boards with a card slot)
-
-Copy `boot.json`, `boot.bin`, and the model files to a FAT32 SD card—or run `bench/run_hw_test.py --export-sdcard <dir>` to generate the exact directory layout.
-
-### 5.3 RISC-V Linux
+### 5.2 RISC-V Linux
 
 Build the Linux image and use `liblitenpu` (`npu://`, the sole Linux production backend; test-only `mock://` is opt-in with `LITENPU_ENABLE_MOCK_BACKEND=1`) — see [`api_software.md`](api_software.md) and [`demo/riscv_linux/README.md`](../demo/riscv_linux/README.md).
 
-### 5.4 PCIe host
+### 5.3 PCIe host
 
-Build the PCIe target, load the bitstream, `insmod litenpu_npu.ko`, and open `npu://<bdf>` from host apps — see [`demo/pcie_linux/README.md`](../demo/pcie_linux/README.md).
+Build the PCIe target (which builds the production boot ROM from `software/pcie_boot_rom/`), load the bitstream, `insmod litenpu_npu.ko`, and open `npu://<bdf>` from host apps — see [`demo/pcie_linux/README.md`](../demo/pcie_linux/README.md).
+
+### 5.4 Bare-metal
+
+Use the self-contained bare-metal demo flow in [`demo/baremetal/README.md`](../demo/baremetal/README.md): the demo targets build the bitstream + BIOS + freestanding `driver/` firmware and exercise the public API over `baremetal://`.
 
 ---
 
 ## 6. Verify on hardware
 
-`bench/run_hw_test.py` downloads a bundle, parses the serial log, checks bit-exact results against `GoldenTileEmulator`, exercises live `LXSL` commands, and logs cycle/GOPS telemetry:
+`bench/run_hw_test.py` validates the production bundle and reconstructs golden outputs from `GoldenTileEmulator`; it reports `passed`, bundle issues, capabilities, and performance metadata:
 
 ```sh
 python3 bench/run_hw_test.py \
   --bundle build/bundles/my_board \
-  --port "$UART_PORT" --baud 115200 \
-  --load \
+  --uri npu:// \
   --out-json build/bench/my_board_report.json
 ```
 
-To run the full multi-tier harness (`ir,emulator,c_sw,fpga`), use `test/verify_harness.py --hw-dir build/hw/my_board --load --port ... --baud ...` (serialize board runs if sharing a programmer or UART).
+Use `--hw-dir build/hw/my_board` instead of `--bundle` to assemble and preflight a fresh benchmark bundle from the hardware directory. For host-only checks, use `test/verify_harness.py` with explicit canonical tiers (`ir,emulator` for broad sweeps, or `ir,emulator,mockplan` for Phase 3A R1 GEMM plan replay).
 
 ---
 
@@ -172,7 +179,7 @@ To run the full multi-tier harness (`ir,emulator,c_sw,fpga`), use `test/verify_h
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | `LITENPU_ERR_HW_CAPS_MISMATCH` | Package needs feature bits, tile geometry, or arena not in the bitstream | Recompile against the matching `--hw-dir`, or rebuild hardware with the required features |
-| `LITENPU_ERR_CRC_MISMATCH` / `BAD_MAGIC` / `BAD_ABI` | Truncated/corrupted package or ABI mismatch | Recompile the package and check transfer sizes |
+| `LITENPU_ERR_CRC_MISMATCH` / `BAD_MAGIC` / `BAD_ABI` | Truncated/corrupted package, ABI mismatch, or artifact from an older tree | Rebuild the package and hardware from the current clean tree and check transfer sizes |
 | `LITENPU_ERR_ARENA_TOO_SMALL` | Scratchpad/arena smaller than the package requires | Increase `--onchip-arena-kb` (hardware) or the DDR arena (runtime) |
 | Runs, but slow / low HW layer count | Layers fell back to CPU | Check per-layer HW flags and `cpu_fallback_layers`; 16B-align Concat/Slice/Resize channels; check the matrix mask |
 | DMA error or timeout | Address offset/alignment mismatch, or on-chip arena disabled | Check `dma_phys_offset`/`MAIN_RAM_BASE`, 64-byte alignment, and `onchip_arena_bytes` |

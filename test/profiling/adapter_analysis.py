@@ -99,8 +99,6 @@ _SOURCE_PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("runner_output_copy_from_arena", "driver/common/litenpu_runner.c", r"litenpu_drv_memcpy\(out_desc->data, arena_src"),
     ("runner_pure_hw_single_seg_check", "driver/common/litenpu_runner.c", r"bool litenpu_runner_is_pure_hw_single_seg"),
     ("runner_async_requires_pure_hw", "driver/common/litenpu_runner.c", r"if \(!litenpu_runner_is_pure_hw_single_seg\(runner\)\)"),
-    ("runtime_stats_counters", "software/src/litenpu_runtime.c", r"last_stats\.(?:io_copy_cycles|cpu_op_cycles|cache_sync_cycles|im2col_cycles|compact_cycles|hw_cycles)"),
-    ("runtime_direct_in_out_paths", "software/src/litenpu_runtime.c", r"direct_in_hw|direct_out_hw"),
 )
 
 _SOURCE_AUDIT_CACHE: dict[str, Any] | None = None

@@ -24,14 +24,25 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
   - `driver/kernel/core/` and `driver/kernel/bus/` do not include user-space
     backend/common runner/session/compiler/adapter code (shared minimal BO/scheduler
     contract allowed).
-  - production sources/build files do not reference legacy LXSL scheduler/transport surfaces
-    or `software/src`; references to the documented Phase 1 transitional helper
-    (`litenpu.deploy.legacy_lxsl` / `deploy/legacy_lxsl.py` / `firmware/legacy_lxsl/`) are
-    allowed directly by rule logic, while other/arbitrary LXSL tokens remain flagged
-    (remaining non-transitional exceptions narrowly baselined for later phases).
+  - production/demo/adapters/deploy/bench/tools/compiler/driver/core/targets/software/
+    frontend/soc source, build, and Markdown files (`docs/*.md`, root `README.md`/`AGENTS.md`,
+    package README Markdown, `test/README.md`) must not reference removed legacy LXSL/direct
+    surfaces (`LXSL`, `legacy_lxsl`, `software/src`, `litenpu_scheduler_fw`/`scheduler_fw`,
+    removed legacy runtime/scheduler headers), removed legacy harness/runtime tokens
+    (`c_sw`, `migen_sim`, `xsim`, `HostCSW`, legacy serial/job-scheduler ABI and SW HAL
+    symbols), or removed legacy helper names; no transitional helper exemptions are
+    permitted. Historical `doc/` and test code/fixtures stay outside this scan; legitimate
+    Vivado `xsim` simulator tool-name prose remains allowed.
+  - production/demo/adapters/deploy/bench/tools/compiler/driver source, Markdown docs, and
+    help text must not reference removed legacy URI aliases (`npu_dev://`, `soc://`,
+    `litex://`); canonical schemes are `npu://`, `baremetal://`, and test-only opt-in
+    `mock://`.
+  - removed legacy stack paths (`firmware/legacy_lxsl/`, `deploy/legacy_lxsl.py`,
+    `software/src/`, old runtime/scheduler headers, removed backends, deleted profiling
+    stack/test files) must stay deleted.
   - `core/` RTL Python does not reference ONNX/model file paths.
 * Informational source-list duplication report for hardcoded `driver/common/*.c`,
-  `driver/backends/*.c`, and legacy `software/src/*.c` lists in build scripts.
+  `driver/backends/*.c` lists in build scripts.
 * No-new-hardcoded-absolute-path guard for tracked/working-tree source files using a
   general slash-prefixed POSIX path detector (URLs, shebangs, and explicit benign tokens
   exempted), with narrow per-file baseline exceptions stored in
@@ -220,35 +231,88 @@ KERNEL_BUS_FORBIDDEN_COMMON_BASENAMES = frozenset({
 })
 
 _LEGACY_LXSL_REF_RE = re.compile(
-    r"software/src|[A-Za-z0-9_]*lxsl[A-Za-z0-9_]*",
+    r"software/src|"
+    r"software/include/litenpu_(?:runtime|scheduler)\.h|"
+    r"[A-Za-z0-9_]*(?:lxsl|scheduler_fw)[A-Za-z0-9_]*|"
+    r"\bc_sw(?:_[A-Za-z0-9_]+)?\b|"
+    r"\bmigen_sim(?:_[A-Za-z0-9_]+)?\b|"
+    r"\bxsim(?:_[A-Za-z0-9_]+)?\b|"
+    r"(?-i:\b(?:VivadoXSim|XSim)[A-Za-z0-9_]*\b)|"
+    r"(?-i:\bXSIM_[A-Za-z0-9_]*\b)|"
+    r"\bHostCSW[A-Za-z0-9_]*\b|"
+    r"\bLITENPU_SERIAL(?:_[A-Za-z0-9_]+)?\b|"
+    r"\bLITENPU_JOB_ABI_VERSION\b|"
+    r"\bLITENPU_JOB_MAGIC\b|"
+    r"\bLITENPU_JOB_FLAG(?:_[A-Za-z0-9_]+)?\b|"
+    r"\bLITENPU_JOB_(?:FREE|WRITING|PENDING|RUNNING|DONE|ERROR|CANCELLED)\b|"
+    r"\blitenpu_job_(?:table|desc|state)_t\b|"
+    r"\bparse_scheduler_serial_log\b|"
+    r"\bJobTableHeader\b|\bJobDesc\b|\bJobState\b|\bJobFlags\b|"
+    r"\bSerialCmd\b|\bSchedDebugLevel\b|"
+    r"\bLITENPU_SCHED_DEBUG(?:_[A-Za-z0-9_]+)?\b|"
+    r"\bsched_debug\b|"
+    r"\blitenpu_hal_sw_[A-Za-z0-9_]+\b|"
+    r"\blitenpu_hal_sw\.[ch]\b|"
+    r"\blitenpu_hal_sw\b|"
+    r"\blitenpu_hal_litex\.[ch]\b|"
+    r"\blitenpu_hal_litex\b|"
+    r"\blitenpu_hal_sched_[A-Za-z0-9_]+\b|"
+    r"\blitenpu_hal_read_cycles32\b|"
+    r"\bLITENPU_BAKED_(?:CACHE_SLOTS|MAX_SEGMENTS)\b|"
+    r"\b(?:pack|unpack)_job_table\b|"
+    r"\b(?:build_scheduler_firmware|get_firmware_dir|get_src_dir|"
+    r"get_host_sources|get_litex_sources|wait_scheduler_ready)\b|"
+    r"\b(?:LITENPU_SOURCE_)?SERIAL_UART\b",
     re.IGNORECASE,
 )
-# Phase 1 transitional compatibility allowance: the deprecated LXSL scheduler firmware helper
-# is isolated to `deploy/legacy_lxsl.py` and `firmware/legacy_lxsl/` and imported as
-# `litenpu.deploy.legacy_lxsl`. Only the exact `legacy_lxsl` token on a line that names one
-# of those transitional locations is exempt; all other LXSL tokens (`LXSL`, `LXSLClient`,
-# `encode_lxsl_frame`, arbitrary `*lxsl*` identifiers) remain strictly flagged.
-_LEGACY_LXSL_TRANSITIONAL_PATH_RE = re.compile(
-    r"(?:litenpu\.deploy\.legacy_lxsl\b|"
-    r"from\s+litenpu\.deploy\s+import\s+legacy_lxsl\b|"
-    r"(?:deploy|firmware)/legacy_lxsl\b)"
+_LEGACY_URI_ALIAS_RE = re.compile(
+    r"(?<![A-Za-z0-9_])((?:npu_dev|soc|litex)://)",
+    re.IGNORECASE,
 )
-_LEGACY_LXSL_TRANSITIONAL_ALLOWED_SYMBOLS = frozenset({"legacy_lxsl"})
-_LEGACY_LXSL_SCAN_PREFIXES = (
+_LEGACY_SCAN_PREFIXES = (
     "compiler/", "core/", "soc/", "software/", "driver/", "frontend/",
-    "adapters/", "targets/", "deploy/", "bench/", "demo/",
-)
-_LEGACY_LXSL_ROOT_FILES = frozenset({"common.py", "setup.py", "__init__.py"})
-_LEGACY_LXSL_EXCLUDED_PREFIXES = (
-    "software/src/",
+    "adapters/", "targets/", "deploy/", "bench/", "demo/", "tools/",
     "firmware/",
-    "deploy/legacy_lxsl.py",
+)
+_LEGACY_SCAN_ROOT_FILES = frozenset({
+    "common.py", "setup.py", "__init__.py", "pyproject.toml",
+    "AGENTS.md", "README.md",
+})
+# User-facing test README is scanned while the rest of test/ stays outside the legacy scan.
+_LEGACY_SCAN_MARKDOWN_FILES = frozenset({"test/README.md"})
+_LEGACY_SCAN_EXCLUDED_PREFIXES = (
     "test/",
     "doc/",
     "docs/",
-    "tools/",
     "build/",
 )
+_LEGACY_SCAN_SUFFIXES = frozenset({
+    ".py", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".sh", ".mk", ".ld",
+    ".toml", ".json", ".yaml", ".yml", ".md",
+})
+_REMOVED_LEGACY_PATH_PREFIXES = (
+    "firmware/legacy_lxsl/",
+    "software/src/",
+    "test/baremetal_lxsl/",
+    "test/profiling/families/",
+)
+_REMOVED_LEGACY_PATH_FILES = frozenset({
+    "deploy/legacy_lxsl.py",
+    "software/include/litenpu_runtime.h",
+    "software/include/litenpu_scheduler.h",
+    "driver/backends/backend_linux_uio.c",
+    "driver/backends/backend_pcie.c",
+    "test/c_fixtures/embedded_model_smoke.c",
+    "test/profiling/c_sw.py",
+    "test/profiling/driver_probe.c",
+    "test/profiling/driver_probe.py",
+    "test/profiling/findings.py",
+    "test/profiling/pipeline.py",
+    "test/profiling/profile_model.py",
+    "test/profiling/report.py",
+    "test/test_v4_phase1c_causal_softmax.py",
+    "test/test_v4_phase1d1_zynq_axi_xsim.py",
+})
 
 KERNEL_BUS_FORBIDDEN_HEADERS = frozenset({
     "litenpu_backend.h",
@@ -307,16 +371,6 @@ _KNOWN_BACKEND_SRC = frozenset({
     "linux_platform.c",
     "mock_tile_exec.c",
 })
-_KNOWN_SOFTWARE_SRC = frozenset({
-    "litenpu_hal_litex.c",
-    "litenpu_hal_sw.c",
-    "litenpu_hw_dispatch.c",
-    "litenpu_loader.c",
-    "litenpu_ops_cpu.c",
-    "litenpu_runtime.c",
-    "litenpu_scheduler.c",
-})
-
 _SOURCE_EXTENSIONS = frozenset({
     ".py", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".sh", ".mk",
     ".md", ".json", ".txt", ".ld", ".toml", ".yaml", ".yml", ".S",
@@ -324,7 +378,7 @@ _SOURCE_EXTENSIONS = frozenset({
 _TEXT_NAMES = frozenset({"Makefile", "setup.py", "pyproject.toml"})
 _EXCLUDED_DIRS = frozenset({".git", "build", "__pycache__", ".Xil", "litenpu.egg-info"})
 _EXCLUDED_REL_PREFIXES = ("test/stage/",)
-_SOURCE_LIST_SKIP_PREFIXES = ("test/stage/", "doc/", "docs/", "test/profiling/families/")
+_SOURCE_LIST_SKIP_PREFIXES = ("test/stage/", "doc/", "docs/")
 
 # Phase 3A Layout/Plan Boundary Rules --------------------------------------------------------------
 
@@ -1061,25 +1115,82 @@ def scan_kernel_bus_source(rel_path: str, text: str) -> list[Violation]:
     return findings
 
 
+def _is_benign_vivado_xsim_reference(line: str, match: re.Match[str]) -> bool:
+    """Allow existing RTL-doc prose referring to the Vivado `xsim` simulator tool."""
+    if match.group(0).lower() != "xsim":
+        return False
+    before = line[:match.start()]
+    after = line[match.end():]
+    if before.endswith("Vivado `") and after.startswith("`"):
+        return True
+    return before.endswith("in `") and after.startswith("`.")
+
+
 def scan_legacy_lxsl_references(rel_path: str, text: str) -> list[Violation]:
+    """Forbid all removed legacy LXSL/runtime-tier/software/src references."""
     findings: list[Violation] = []
     for lineno, line in enumerate(text.splitlines(), 1):
-        has_transitional_path = bool(_LEGACY_LXSL_TRANSITIONAL_PATH_RE.search(line))
-        symbols = {m.group(0) for m in _LEGACY_LXSL_REF_RE.finditer(line)}
-        for symbol in sorted(symbols):
-            if (
-                has_transitional_path
-                and symbol in _LEGACY_LXSL_TRANSITIONAL_ALLOWED_SYMBOLS
-            ):
+        symbols: set[str] = set()
+        for match in _LEGACY_LXSL_REF_RE.finditer(line):
+            if _is_benign_vivado_xsim_reference(line, match):
                 continue
+            symbols.add(match.group(0))
+        for symbol in sorted(symbols):
             findings.append(Violation(
                 rule="production_legacy_lxsl_reference",
                 path=rel_path,
                 line=lineno,
                 symbol=symbol,
-                message=f"production source/build references legacy LXSL surface {symbol!r}",
+                message=(
+                    "production source/build/doc references removed legacy LXSL/runtime "
+                    f"surface {symbol!r}"
+                ),
             ))
-    return findings
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_legacy_uri_alias_references(rel_path: str, text: str) -> list[Violation]:
+    """Forbid removed legacy URI aliases in source and user-facing help text."""
+    findings: list[Violation] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        for match in _LEGACY_URI_ALIAS_RE.finditer(line):
+            alias = match.group(1)
+            findings.append(Violation(
+                rule="production_legacy_uri_alias",
+                path=rel_path,
+                line=lineno,
+                symbol=alias,
+                message=(
+                    f"source/help text references removed legacy URI alias {alias!r}; "
+                    "use canonical npu://, baremetal://, or test-only opt-in mock://"
+                ),
+            ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def removed_legacy_path_match(rel_path: str) -> str | None:
+    """Return the removed legacy path token matched by `rel_path`, if any."""
+    posix_rel = Path(rel_path).as_posix()
+    if posix_rel in _REMOVED_LEGACY_PATH_FILES:
+        return posix_rel
+    for prefix in _REMOVED_LEGACY_PATH_PREFIXES:
+        if posix_rel.startswith(prefix):
+            return prefix
+    return None
+
+
+def scan_removed_legacy_path(rel_path: str) -> list[Violation]:
+    """Forbid reintroduction of physical paths removed in Phase 3B."""
+    matched = removed_legacy_path_match(rel_path)
+    if matched is None:
+        return []
+    return [Violation(
+        rule="legacy_path_reintroduced",
+        path=rel_path,
+        line=1,
+        symbol=matched,
+        message=f"removed legacy stack path must stay deleted: {matched!r}",
+    )]
 
 
 def scan_core_rtl_source(rel_path: str, text: str) -> list[Violation]:
@@ -1639,17 +1750,17 @@ def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[V
 # Source-list Duplication Report -------------------------------------------------------------------
 
 def _discover_source_basenames(root: Path) -> tuple[frozenset[str], frozenset[str]]:
-    """Return `(driver_source_basenames, legacy_software_basenames)` for this repo."""
+    """Return `(driver_source_basenames, legacy_software_basenames)` for this repo.
+
+    `software/src` was removed in Phase 3B; the second tuple element stays empty for caller
+    compatibility with the former driver/software split.
+    """
     driver_names = set(_KNOWN_COMMON_SRC) | set(_KNOWN_BACKEND_SRC)
     for sub in (Path("driver") / "common", Path("driver") / "backends"):
         d = Path(root) / sub
         if d.is_dir():
             driver_names.update(p.name for p in d.glob("*.c"))
-    software_names = set(_KNOWN_SOFTWARE_SRC)
-    sw_dir = Path(root) / "software" / "src"
-    if sw_dir.is_dir():
-        software_names.update(p.name for p in sw_dir.glob("*.c"))
-    return frozenset(driver_names), frozenset(software_names)
+    return frozenset(driver_names), frozenset()
 
 
 def _match_source_token(token: str, source_names: frozenset[str]) -> str | None:
@@ -1664,11 +1775,6 @@ def _match_source_token(token: str, source_names: frozenset[str]) -> str | None:
             return c_base
     if re.search(r"(?:^|/)driver/(?:common|backends)/[A-Za-z0-9_]+\.c$", token):
         return base
-    if re.search(r"(?:^|/)software/src/[A-Za-z0-9_]+\.c$", token):
-        return base
-    # Object basename in legacy firmware Makefile (`OBJ_NAMES = litenpu_runtime.o ...`).
-    if base.endswith(".o"):
-        return None
     return None
 
 
@@ -1686,7 +1792,7 @@ def _makefile_source_list_findings(
             canonical = _match_source_token(token, source_names)
             if canonical and canonical not in matched:
                 matched[canonical] = lineno
-        for m in re.finditer(r"[A-Za-z0-9_./$-]+/(?:common|backends|software/src)/[A-Za-z0-9_]+\.c\b", line):
+        for m in re.finditer(r"[A-Za-z0-9_./$-]+/(?:common|backends)/[A-Za-z0-9_]+\.c\b", line):
             token = m.group(0)
             canonical = _match_source_token(token, source_names)
             if canonical and canonical not in matched:
@@ -1715,8 +1821,6 @@ def _string_source_token(value: str, source_names: frozenset[str]) -> str | None
     if re.search(r"(?:^|/)(?:driver/)?(?:common|backends)/\*\.c$", value):
         return value
     if value in ("common/*.c", "backends/*.c"):
-        return value
-    if re.search(r"(?:^|/)software/src/\*\.c$", value):
         return value
     return None
 
@@ -1878,18 +1982,29 @@ def scan_absolute_paths_in_files(
 
 # Full Repository Check ----------------------------------------------------------------------------
 
-def _is_legacy_lxsl_scan_target(rel_path: str) -> bool:
-    """Return True for production code/build files that must not reference legacy LXSL."""
-    if rel_path in _LEGACY_LXSL_ROOT_FILES:
+def is_legacy_source_scan_target(rel_path: str) -> bool:
+    """Return True for Phase 3B source/build/Markdown files under legacy bans."""
+    if rel_path in (SELF_REL, BASELINE_REL_POSIX):
+        return False
+    if rel_path in _LEGACY_SCAN_ROOT_FILES:
         return True
-    if rel_path.startswith(_LEGACY_LXSL_EXCLUDED_PREFIXES):
+    if rel_path in _LEGACY_SCAN_MARKDOWN_FILES:
+        return True
+    if rel_path.startswith("docs/"):
+        return Path(rel_path).suffix.lower() == ".md"
+    if rel_path.startswith(_LEGACY_SCAN_EXCLUDED_PREFIXES):
         return False
-    parts = Path(rel_path).parts
-    top = parts[0] if parts else ""
-    if top not in {p.rstrip("/") for p in _LEGACY_LXSL_SCAN_PREFIXES}:
+    if not rel_path.startswith(_LEGACY_SCAN_PREFIXES):
         return False
-    suffix = Path(rel_path).suffix
-    return suffix in (".py", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".sh", ".mk", ".ld") or Path(rel_path).name == "Makefile"
+    path = Path(rel_path)
+    if path.name == "Makefile":
+        return True
+    return path.suffix.lower() in _LEGACY_SCAN_SUFFIXES
+
+
+def _is_legacy_lxsl_scan_target(rel_path: str) -> bool:
+    """Compatibility alias for `is_legacy_source_scan_target`."""
+    return is_legacy_source_scan_target(rel_path)
 
 
 _IMPORT_SCAN_TOKENS = {
@@ -1932,13 +2047,14 @@ def check_repo(
     source_stems = sorted({Path(name).stem for name in all_source_names})
     source_list_prefilter = re.compile(
         "|".join(re.escape(s) for s in [*sorted(all_source_names), *source_stems])
-        + r"|(?:common|backends|software/src)/\*\.c"
+        + r"|(?:common|backends)/\*\.c"
     )
 
     findings: list[Violation] = []
     for rel in files:
         if rel in (SELF_REL, BASELINE_REL_POSIX):
             continue
+        findings.extend(scan_removed_legacy_path(rel))
         fpath = root / rel
         suffix = Path(rel).suffix
         try:
@@ -1995,8 +2111,9 @@ def check_repo(
         ):
             findings.extend(scan_source_lists_in_source(rel, text, all_source_names))
 
-        if _is_legacy_lxsl_scan_target(rel):
+        if is_legacy_source_scan_target(rel):
             findings.extend(scan_legacy_lxsl_references(rel, text))
+            findings.extend(scan_legacy_uri_alias_references(rel, text))
 
         if _is_text_source_file(rel):
             findings.extend(find_absolute_paths_in_text(text, rel))

@@ -5,8 +5,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Linux production backend auto-registration (`litenpu_linux_init`) pulling the
- * NPU character-device kernel-driver backend (`npu://`, `npu_dev://`) into
- * `liblitenpu.so` and static `liblitenpu.a` executables without exposing
+ * NPU character-device kernel-driver backend (`npu://`) into `liblitenpu.so`
+ * and static `liblitenpu.a` executables without exposing
  * `litenpu_internal.h`.
  * `mock://` is registered only in opt-in host/test builds compiled with
  * `-DLITENPU_ENABLE_MOCK_BACKEND=1`.
@@ -25,7 +25,6 @@ LITENPU_API int litenpu_linux_init(void)
         const litenpu_backend_ops_t *(*ops_fn)(void);
     } k_linux_backends[] = {
         { "npu",        litenpu_backend_npu_dev_ops },
-        { "npu_dev",    litenpu_backend_npu_dev_ops },
 #if defined(LITENPU_ENABLE_MOCK_BACKEND) && (LITENPU_ENABLE_MOCK_BACKEND)
         { "mock",       litenpu_backend_mock_ops }
 #endif

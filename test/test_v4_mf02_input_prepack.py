@@ -10,16 +10,15 @@ Covers:
   * compiler prepack metadata for unaligned spatial entry channels (C=1/3/7, INT8/UINT8/asym/W4,
     baseline+sensitivity) with no `entry_ch_align_pad` CPU fallback layer;
   * legacy fallback PAD only for multi-consumer entry graphs (old-style v4 package compatibility);
-  * emulator + host C99 runtime 0-ULP parity against GraphIR evaluator;
+  * emulator + IR 0-ULP parity against GraphIR evaluator;
   * runner/session ABI (logical vs prepacked input bytes, FP32/quantized/LOGICAL/RAW views,
-    async + batch fastpaths, BO-backed views);
+    async + batch fastpaths, BO-backed views) via the current C driver harness;
   * adapter `disabled` partitioner no longer blocked by entry channel PAD;
   * synthetic constant-GEMM entry consumer weight zero-extension at lowerer level.
 """
 
 from __future__ import annotations
 
-import ctypes
 import dataclasses
 import os
 from pathlib import Path
@@ -33,21 +32,16 @@ import onnx
 from onnx import helper
 
 from litenpu.common import (
-    IO_DIR_OUTPUT,
     IO_LAYOUT_RAW,
     IO_PREPACK_CH_PAD_NHWC,
     IO_PREPACK_NONE,
-    LITENPU_ALIGN_BYTES,
-    LITENPU_PKG_ABI_VERSION,
     LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
     DType,
     HWFeature,
     HardwareConfig,
-    LayerFlags,
     OpType,
     PackageHeader,
     PackageIOBinding,
-    align_up,
     compute_crc32,
     get_build_dir,
     get_tool_env,
@@ -78,8 +72,7 @@ from litenpu.adapters.onnxruntime.ep_partitioner import (
     partition_onnx_for_litenpu,
 )
 from litenpu.adapters.executorch.aot_partitioner import compile_subgraph_to_delegate_blob
-from test.harness import AlignedBuffer, CContext, LITENPU_OK, OnnxQDQGraphBuilder
-from test.harness.backends import HostCSWRuntime, run_ir_reference
+from test.harness import OnnxQDQGraphBuilder, run_ir_reference
 from test.harness.distributions import generate_distribution_sample, quantize_for_graph
 from test.profiling.adapter_analysis import analyze_driver_static
 from test.profiling.structural import profile_structure
@@ -926,7 +919,6 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         base_tmp.mkdir(parents=True, exist_ok=True)
         cls._tmp = tempfile.TemporaryDirectory(dir=str(base_tmp))
         cls.work = Path(cls._tmp.name)
-        cls.c_sw = HostCSWRuntime(cls.work / "c_sw")
         cls.harness = _compile_driver_harness(cls.work, _HARNESS_C)
 
     @classmethod
@@ -1086,7 +1078,7 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         self.assertEqual(specs["X"].padded_channels, 16)
         self.assertEqual(specs["X"].pad_value, 0xFC)
 
-    def test_03_emulator_and_c_runtime_0ulp_across_variants(self) -> None:
+    def test_03_emulator_and_ir_0ulp_across_variants(self) -> None:
         variants = [
             ("int8_c3_base", dict(act_dtype=DType.INT8, in_zp=-4, in_c=3), 16, "baseline"),
             ("int8_c3_sens", dict(act_dtype=DType.INT8, in_zp=-4, in_c=3), 32, "sensitivity"),
@@ -1133,12 +1125,7 @@ class TestV4MF02InputPrepack(unittest.TestCase):
                     GoldenTileEmulator(comp.pkg_bytes, hw_config=cfg).run(q_in, max_k_chunk=65536),
                     dtype=emu_out_dt,
                 ).reshape(-1)
-                cs_q, cs_meta = self.c_sw.run_package(comp.pkg_bytes, q_in, cfg, max_k_chunk=65536)
-                cs_q = np.asarray(cs_q).reshape(-1)
                 np.testing.assert_array_equal(ir_q, emu_q)
-                np.testing.assert_array_equal(emu_q, cs_q)
-                self.assertEqual(cs_meta["hw_layers"], 1)
-                self.assertEqual(cs_meta["cpu_layers"], 0)
 
     def test_04_session_runner_abi_and_legacy_v4_compat(self) -> None:
         for tag, act_dtype, in_zp in (
@@ -1250,128 +1237,10 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         blob = compile_subgraph_to_delegate_blob(model, hw_config=cfg, fallback_policy="disabled")
         self.assertGreater(len(blob), 16)
 
-    def _raw_run_single_bytes(self, pkg: bytes, in_bytes: bytes, cfg: HardwareConfig) -> np.ndarray:
-        self.c_sw.set_caps(cfg)
-        hdr = PackageHeader.unpack(pkg)
-        pkg_buf = AlignedBuffer(len(pkg), pkg)
-        arn_buf = AlignedBuffer(max(64, int(hdr.arena_bytes)))
-        in_buf = AlignedBuffer(max(64, len(in_bytes)), in_bytes)
-        out_buf = AlignedBuffer(max(64, int(hdr.output_bytes)))
-        ctx = CContext()
-        rc = int(self.c_sw.lib.litenpu_init(
-            ctypes.byref(ctx), pkg_buf.addr, len(pkg), arn_buf.addr, arn_buf.size))
-        self.assertEqual(rc, LITENPU_OK)
-        rc = int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx), in_buf.addr, out_buf.addr))
-        self.assertEqual(rc, LITENPU_OK)
-        return np.frombuffer(out_buf.read_bytes(int(hdr.output_bytes)), dtype=np.int8).copy()
-
-    def _raw_run_multi_bytes(
-        self, pkg: bytes, in_bytes: bytes, cfg: HardwareConfig, n_out: int,
-    ) -> np.ndarray:
-        self.c_sw.set_caps(cfg)
-        hdr = PackageHeader.unpack(pkg)
-        pkg_buf = AlignedBuffer(len(pkg), pkg)
-        arn_buf = AlignedBuffer(max(64, int(hdr.arena_bytes)))
-        in_buf = AlignedBuffer(max(64, len(in_bytes)), in_bytes)
-        out_bufs = [
-            AlignedBuffer(max(64, int(hdr.output_bytes) if i == 0 else 64))
-            for i in range(n_out)
-        ]
-        ctx = CContext()
-        rc = int(self.c_sw.lib.litenpu_init(
-            ctypes.byref(ctx), pkg_buf.addr, len(pkg), arn_buf.addr, arn_buf.size))
-        self.assertEqual(rc, LITENPU_OK)
-        in_ptrs = (ctypes.c_void_p * 1)(in_buf.addr)
-        out_ptrs = (ctypes.c_void_p * n_out)(*[b.addr for b in out_bufs])
-        rc = int(self.c_sw.lib.litenpu_run_multi(
-            ctypes.byref(ctx), 1, in_ptrs, n_out, out_ptrs))
-        self.assertEqual(rc, LITENPU_OK)
-        return np.frombuffer(out_bufs[0].read_bytes(int(hdr.output_bytes)), dtype=np.int8).copy()
-
-    def _raw_run_single_staged(
-        self, pkg: bytes, in_bytes: bytes, cfg: HardwareConfig, shift: int,
-    ) -> np.ndarray:
-        self.c_sw.set_caps(cfg)
-        hdr = PackageHeader.unpack(pkg)
-        pkg_buf = AlignedBuffer(len(pkg), pkg)
-        margin = 256
-        backing = AlignedBuffer(max(64, int(hdr.arena_bytes)) + 2 * margin + 64)
-        ctypes.memset(backing.addr, 0x5A, backing.size)
-        arena_addr = backing.addr + margin
-        src_addr = arena_addr + int(hdr.input_offset) + int(shift)
-        ctypes.memmove(src_addr, in_bytes, len(in_bytes))
-        out_buf = AlignedBuffer(max(64, int(hdr.output_bytes)))
-        ctx = CContext()
-        rc = int(self.c_sw.lib.litenpu_init(
-            ctypes.byref(ctx), pkg_buf.addr, len(pkg), arena_addr, int(hdr.arena_bytes)))
-        self.assertEqual(rc, LITENPU_OK)
-        rc = int(self.c_sw.lib.litenpu_run(ctypes.byref(ctx), src_addr, out_buf.addr))
-        self.assertEqual(rc, LITENPU_OK)
-        return np.frombuffer(out_buf.read_bytes(int(hdr.output_bytes)), dtype=np.int8).copy()
-
-    def test_06_runtime_cpu_hybrid_first_layer_prepack_and_multio_0ulp(self) -> None:
-        cfg = HardwareConfig(features=HWFeature.CNN)
-        model = _build_conv_model(in_c=3, out_c=32, act_dtype=DType.INT8, in_zp=-4, seed=1060)
-        comp = compile_onnx_to_package(model, hw_config=cfg)
-        _sample, q_in = self._sample_quant(comp)
-        exp = np.asarray(
-            GoldenTileEmulator(comp.pkg_bytes, hw_config=cfg).run(q_in, max_k_chunk=65536)
-        ).reshape(-1).astype(np.int8)
-        hdr, layers, _w, _e = parse_package(comp.pkg_bytes)
-        bindings = unpack_package_io_bindings(comp.pkg_bytes, hdr)
-        d0 = layers[0]
-        self.assertTrue(int(d0.flags) & int(LayerFlags.SPATIAL_IM2COL))
-
-        cpu_flags = int(d0.flags) & ~int(
-            LayerFlags.HW_ACCELERATED | LayerFlags.SPATIAL_IM2COL | LayerFlags.IM2COL_NEEDED
-        )
-        pkg_cpu = _rebuild_package(comp.pkg_bytes, layer0_flags=cpu_flags)
-
-        hyb_flags = (int(d0.flags) & ~int(LayerFlags.SPATIAL_IM2COL)) | int(LayerFlags.IM2COL_NEEDED)
-        scratch_off = align_up(int(hdr.arena_bytes), 64)
-        scratch_sz = int(d0.m_padded) * int(d0.k_padded)
-        hyb_arena = align_up(scratch_off + scratch_sz, 64)
-        pkg_hyb = _rebuild_package(
-            comp.pkg_bytes, layer0_flags=hyb_flags, layer0_in2_off=scratch_off, arena_bytes=hyb_arena,
-        )
-        extra_out = PackageIOBinding(
-            direction=IO_DIR_OUTPUT, dtype=int(DType.INT8), zp=0, ndim=1,
-            arena_offset=0, byte_size=0, row_stride_bytes=0, scale=1.0,
-            shape0=1, shape1=1, shape2=1, shape3=1, name="dummy_out", layout=IO_LAYOUT_RAW,
-        )
-        in_bytes = np.ascontiguousarray(q_in).tobytes()
-        for tag, pkg in (("cpu", pkg_cpu), ("hybrid", pkg_hyb)):
-            with self.subTest(tag=tag):
-                got_single = self._raw_run_single_bytes(pkg, in_bytes, cfg)
-                np.testing.assert_array_equal(got_single, exp, err_msg=f"{tag} raw litenpu_run 0-ULP")
-                hdr_m, _layers_m, _w_m, _e_m = parse_package(pkg)
-                binds_m = unpack_package_io_bindings(pkg, hdr_m) + [extra_out]
-                pkg_multi = _rebuild_package(pkg, bindings=binds_m)
-                got_multi = self._raw_run_multi_bytes(pkg_multi, in_bytes, cfg, n_out=2)
-                np.testing.assert_array_equal(got_multi, exp, err_msg=f"{tag} raw litenpu_run_multi 0-ULP")
-                for shift in (4, -4):
-                    got_staged = self._raw_run_single_staged(pkg, in_bytes, cfg, shift)
-                    np.testing.assert_array_equal(
-                        got_staged, exp, err_msg=f"{tag} raw staged shift={shift} 0-ULP",
-                    )
-
-    def test_07_prepack_rowcopy_overlap_runtime_and_driver(self) -> None:
+    def test_07_prepack_rowcopy_overlap_driver(self) -> None:
         proc = self._run_harness(["rowcopy"])
         self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
         self.assertIn("PASS ROWCOPY", proc.stdout)
-
-        cfg = HardwareConfig(features=HWFeature.CNN)
-        model = _build_conv_model(in_c=3, out_c=32, act_dtype=DType.INT8, in_zp=-4, seed=1070)
-        comp = compile_onnx_to_package(model, hw_config=cfg)
-        _sample, q_in = self._sample_quant(comp)
-        exp = np.asarray(
-            GoldenTileEmulator(comp.pkg_bytes, hw_config=cfg).run(q_in, max_k_chunk=65536)
-        ).reshape(-1).astype(np.int8)
-        in_bytes = np.ascontiguousarray(q_in).tobytes()
-        for shift in (1, 2, 4, 13, 16, 32, -1, -2, -4, -13, -16, -32):
-            with self.subTest(shift=shift):
-                got = self._raw_run_single_staged(comp.pkg_bytes, in_bytes, cfg, shift)
-                np.testing.assert_array_equal(got, exp, err_msg=f"runtime overlap shift={shift} 0-ULP")
 
     def test_08_session_fp32_extreme_quant_and_validation_parity(self) -> None:
         cfg = HardwareConfig(features=HWFeature.CNN)
@@ -1442,14 +1311,6 @@ class TestV4MF02InputPrepack(unittest.TestCase):
             ])
             self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
             self.assertIn("PASS BADDTYPE", proc.stdout)
-            self.c_sw.set_caps(cfg)
-            bad_hdr = PackageHeader.unpack(pkg_bad)
-            pkg_buf = AlignedBuffer(len(pkg_bad), pkg_bad)
-            arn_buf = AlignedBuffer(max(64, int(bad_hdr.arena_bytes)))
-            ctx = CContext()
-            rc = int(self.c_sw.lib.litenpu_init(
-                ctypes.byref(ctx), pkg_buf.addr, len(pkg_bad), arn_buf.addr, arn_buf.size))
-            self.assertNotEqual(rc, LITENPU_OK)
 
     def test_09_lowerer_uint8_default_wzp_none_prepack_weight_extension(self) -> None:
         hw = HardwareConfig(features=HWFeature.CNN)

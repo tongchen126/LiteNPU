@@ -85,33 +85,6 @@ _Static_assert(LITENPU_LAYER_FLAG_TRANSPOSE_B                    == (1u << 10), 
 _Static_assert(LITENPU_TRANSPOSE_SUBOP_MAT2D                     == 0u, "transpose subop mat2d");
 _Static_assert(LITENPU_TRANSPOSE_SUBOP_SWAP_MID                  == 1u, "transpose subop swap_mid");
 
-/* Job scheduler table header and slot descriptor binary layout */
-_Static_assert(sizeof(litenpu_job_table_t)                       == 64, "job table size");
-_Static_assert(sizeof(litenpu_job_desc_t)                        == 64, "job desc size");
-_Static_assert(offsetof(litenpu_job_table_t, boot_pending)       == 12, "table boot_pending");
-_Static_assert(offsetof(litenpu_job_table_t, default_arena_addr) == 16, "table default_arena_addr");
-_Static_assert(offsetof(litenpu_job_table_t, active_slot)        == 24, "table active_slot");
-_Static_assert(offsetof(litenpu_job_table_t, active_job_id)      == 28, "table active_job_id");
-_Static_assert(offsetof(litenpu_job_table_t, next_seq)           == 32, "table next_seq");
-_Static_assert(offsetof(litenpu_job_table_t, completed_jobs)     == 36, "table completed_jobs");
-_Static_assert(offsetof(litenpu_job_table_t, failed_jobs)        == 40, "table failed_jobs");
-_Static_assert(offsetof(litenpu_job_table_t, cancelled_jobs)     == 44, "table cancelled_jobs");
-
-_Static_assert(offsetof(litenpu_job_desc_t, job_id)              ==  0, "job job_id");
-_Static_assert(offsetof(litenpu_job_desc_t, state)               ==  4, "job state");
-_Static_assert(offsetof(litenpu_job_desc_t, priority)            ==  5, "job priority");
-_Static_assert(offsetof(litenpu_job_desc_t, flags)               ==  6, "job flags");
-_Static_assert(offsetof(litenpu_job_desc_t, submit_seq)          ==  8, "job submit_seq");
-_Static_assert(offsetof(litenpu_job_desc_t, pkg_addr)            == 12, "job pkg_addr");
-_Static_assert(offsetof(litenpu_job_desc_t, input_addr)          == 20, "job input_addr");
-_Static_assert(offsetof(litenpu_job_desc_t, output_addr)         == 24, "job output_addr");
-_Static_assert(offsetof(litenpu_job_desc_t, arena_addr)          == 28, "job arena_addr");
-_Static_assert(offsetof(litenpu_job_desc_t, max_k_chunk)         == 36, "job max_k_chunk");
-_Static_assert(offsetof(litenpu_job_desc_t, result_rc)           == 40, "job result_rc");
-_Static_assert(offsetof(litenpu_job_desc_t, cpu_cycles)          == 44, "job cpu_cycles");
-_Static_assert(offsetof(litenpu_job_desc_t, hw_cycles)           == 48, "job hw_cycles");
-_Static_assert(offsetof(litenpu_job_desc_t, hw_stall_cycles)     == 56, "job hw_stall_cycles");
-
 /* Hardware CommandRing 64-byte tile descriptor binary layout (ABI v3) */
 _Static_assert(LITENPU_ABI_VERSION               == 3u,        "abi v3 (legacy alias of the HW ABI)");
 _Static_assert(LITENPU_HW_ABI_VERSION            == 3u,        "hw abi v3 (CAPS0[31:24])");
@@ -132,7 +105,8 @@ _Static_assert(LITENPU_PKG_SIMD_K(0x00081F0Fu)   == 0x1Fu,     "pkg flags simd_k
 _Static_assert(LITENPU_PKG_REQUIRED_FEATURES(0x00081F0Fu) == 0x0Fu, "pkg flags features extract");
 _Static_assert(LITENPU_PKG_REQUIRED_ONCHIP_KB(0x00081F0Fu) == 8u,   "pkg flags onchip_kb extract");
 _Static_assert(LITENPU_ERR_INVALID_ARG           == -19,       "err invalid_arg");
-_Static_assert(LITENPU_JOB_FLAG_MULTI_IO         == 4u,        "job flag multi_io");
+_Static_assert(LITENPU_SOURCE_EMBEDDED_C_ARRAY   == 0,         "source embedded c array");
+_Static_assert(LITENPU_SOURCE_SDCARD_FAT32       == 3,         "source sdcard fat32");
 _Static_assert(LITENPU_PHYS_ADDR_BITS            == 48u,       "default 48-bit phys dma");
 _Static_assert(sizeof(litenpu_tile_desc_t)       >= 64,        "sw tile desc valid");
 _Static_assert(LITENPU_QUANT_REUSE_EPI           == (1u << 24), "quant reuse_epi bit");

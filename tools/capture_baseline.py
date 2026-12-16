@@ -124,7 +124,6 @@ _SOURCE_LOC_DIRS = (
     "driver/include",
     "driver/kernel",
     "driver/tools",
-    "software/src",
     "software/include",
     "software/pcie_boot_rom",
     "compiler",
@@ -253,8 +252,6 @@ def build_baseline(
         "pkg_abi_version_min_supported": int(common.LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED),
         "hw_abi_version": int(common.LITENPU_HW_ABI_VERSION),
         "legacy_abi_version": int(common.LITENPU_ABI_VERSION),
-        "job_abi_version": int(common.LITENPU_JOB_ABI_VERSION),
-        "job_magic": int(common.LITENPU_JOB_MAGIC),
         "align_bytes": int(common.LITENPU_ALIGN_BYTES),
         "phys_addr_bits": int(common.LITENPU_PHYS_ADDR_BITS),
     }

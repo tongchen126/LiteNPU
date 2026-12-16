@@ -8,24 +8,18 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 from pathlib import Path
-import re
 import shutil
-import struct
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
 
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-from litenpu.bench.run_hw_test import build_golden_records_from_bundle
-from litenpu.bench.runners.runner import BenchHostCSWRunner, run_benchmark_suite
 from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
@@ -38,9 +32,6 @@ from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
-    JobDesc,
-    JobFlags,
-    JobState,
     LayerDesc,
     OpType,
     PackageHeader,
@@ -49,35 +40,18 @@ from litenpu.common import (
     compute_crc32,
     get_build_dir,
     get_tool_env,
-    load_hw_config_from_dir,
     pack_package_flags,
-    unpack_job_table,
-    unpack_package_io_bindings,
 )
 from litenpu.compiler import (
     GoldenTileEmulator,
     compile_onnx_to_package,
     evaluate_graph_ir_multi,
+    quantize_input_nchw_to_nhwc,
 )
-from litenpu.deploy.bundle import create_deployment_bundle, main as bundle_main, resolve_cli_hw_config_override
-from litenpu.driver import get_driver_include_dir
-from test.harness import (
-    LITENPU_OK,
-    AlignedBuffer,
-    CHwTileDesc,
-    HostCSWRuntime,
-    VivadoXSimRunner,
-    XSimSnapshotRunner,
-    quantize_for_graph,
-)
-from test.harness.backends import CPackageIOBinding, _RTLBridgeLibrary
+from litenpu.deploy.bundle import main as bundle_main, resolve_cli_hw_config_override
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DRIVER_DIR = _REPO_ROOT / "driver"
-
-LITENPU_ERR_BOUNDS = -14
-LITENPU_ERR_INVALID_ARG = -19
-
 
 def _find_compiler(env_var: str = "CC", default_bin: str = "gcc") -> str | None:
     cand = os.environ.get(env_var, "").strip()
@@ -404,6 +378,22 @@ def _build_model_d_1in_9out_wide(seed: int = 404) -> onnx.ModelProto:
 
 # Shared Comparison & C Harness Sources ------------------------------------------------------------
 
+def _quantize_for_graph(gir, x_fp32: np.ndarray) -> np.ndarray:
+    """Quantize one ONNX-shaped input into the exact layout expected by `GraphIR`."""
+    in_dt = gir.input_dtype
+    in_is_nchw = gir.input_tensor.orig_nchw_shape is not None
+    in_shp = tuple(gir.input_nchw_shape)
+    is_ncl_3d = in_is_nchw and len(in_shp) == 3
+    return quantize_input_nchw_to_nhwc(
+        x_fp32,
+        gir.input_scale,
+        gir.input_zp,
+        in_dt,
+        nchw=(in_is_nchw and not is_ncl_3d),
+        ncl_3d=is_ncl_3d,
+    )
+
+
 def _build_ir_quant_map(compiled, x_fp_map: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     """Run `evaluate_graph_ir_multi` and extract quantized NHWC arrays keyed by `PackageIOBinding.name`."""
     gir = compiled.graph_ir
@@ -432,7 +422,7 @@ def _build_fp_inputs_for_compiled(rng: np.random.Generator, compiled) -> tuple[d
             q_nhwc = np.clip(q_arr, lo, hi).astype(np_dt).transpose(0, 2, 3, 1)
             q_map[bname] = np.ascontiguousarray(q_nhwc.reshape(t_in.shape_nhwc))
         else:
-            q_map[bname] = np.ascontiguousarray(quantize_for_graph(gir, x_fp))
+            q_map[bname] = np.ascontiguousarray(_quantize_for_graph(gir, x_fp))
     return fp_map, q_map
 
 
@@ -1048,12 +1038,11 @@ class TestMultiOutputE2E(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        base_dir = get_build_dir("multi_output_e2e")
+        base_dir = get_build_dir("refactor", "P3B", "test_t1b", "multi_output_e2e")
         base_dir.mkdir(parents=True, exist_ok=True)
         cls._tmp_dir = tempfile.TemporaryDirectory(dir=str(base_dir), prefix="run_")
         cls._work_root = Path(cls._tmp_dir.name)
         cls.cfg_cnn = HardwareConfig(features="CNN", onchip_arena_bytes=65536)
-        cls.c_sw = HostCSWRuntime(cls._work_root / "c_sw")
 
         cls.models_onnx = {
             "model_a": _build_model_a_1in_2out(),
@@ -1071,8 +1060,8 @@ class TestMultiOutputE2E(unittest.TestCase):
         if hasattr(cls, "_tmp_dir"):
             cls._tmp_dir.cleanup()
 
-    def test_01_ir_emulator_csw_0ulp_and_aliasing_and_fusion_guard(self) -> None:
-        """Coverage 1: `evaluate_graph_ir_multi == GoldenTileEmulator.run_multi == HostCSWRuntime.run_multi` (0-ULP)."""
+    def test_01_ir_emulator_0ulp_and_aliasing_and_fusion_guard(self) -> None:
+        """Coverage 1: `evaluate_graph_ir_multi == GoldenTileEmulator.run_multi` (0-ULP)."""
         rng = np.random.default_rng(0xE2E001)
         for mname, comp in self.compiled.items():
             with self.subTest(model=mname):
@@ -1084,10 +1073,7 @@ class TestMultiOutputE2E(unittest.TestCase):
                     fp_map, q_map = _build_fp_inputs_for_compiled(rng, comp)
                     ir_q = _build_ir_quant_map(comp, fp_map)
                     emu_q = emu.run_multi(q_map)
-                    csw_q = self.c_sw.run_multi(comp.pkg_bytes, q_map, self.cfg_cnn, cmd_ring=True)
-
                     _assert_multi_outputs_0ulp(self, ir_q, emu_q, out_bs, f"{mname}:IR_vs_Emu")
-                    _assert_multi_outputs_0ulp(self, emu_q, csw_q, out_bs, f"{mname}:Emu_vs_CSW")
 
                 for b in in_bs + out_bs:
                     self.assertLessEqual(len(b.name.encode("utf-8")), 23, f"{mname} binding name > 23B: {b.name!r}")
@@ -1115,416 +1101,6 @@ class TestMultiOutputE2E(unittest.TestCase):
             ["shared_long_output_prefix_head_primary_alpha", "shared_long_output_prefix_head_aliased_beta"],
         )
 
-    def test_02_persistent_scheduler_multi_io_0ulp(self) -> None:
-        """Coverage 2: Persistent C scheduler `litenpu_scheduler.c` via `JobFlags.MULTI_IO` (incl. `0` in-arena slots)."""
-        lib = self.c_sw.lib
-        lib.litenpu_sched_sizeof.argtypes = []
-        lib.litenpu_sched_sizeof.restype = ctypes.c_size_t
-        lib.litenpu_sched_reset.argtypes = [ctypes.c_void_p]
-        lib.litenpu_sched_reset.restype = None
-        lib.litenpu_sched_set_addr_base.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
-        lib.litenpu_sched_set_addr_base.restype = None
-        lib.litenpu_sched_init_table.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-        ]
-        lib.litenpu_sched_init_table.restype = ctypes.c_int
-        lib.litenpu_sched_add_job.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-        lib.litenpu_sched_add_job.restype = ctypes.c_int
-        lib.litenpu_sched_step.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-        lib.litenpu_sched_step.restype = ctypes.c_int
-
-        self.c_sw.set_caps(self.cfg_cnn)
-        ddr = AlignedBuffer(2 * 1024 * 1024)
-        sched_buf = AlignedBuffer(int(lib.litenpu_sched_sizeof()) + 64)
-        lib.litenpu_sched_reset(sched_buf.addr)
-        lib.litenpu_sched_set_addr_base(sched_buf.addr, ddr.addr)
-
-        tbl_off = 0x1000
-        arn_off = 0x10000
-        arn_cap = 0x40000
-        self.assertEqual(
-            int(lib.litenpu_sched_init_table(sched_buf.addr, ddr.addr + tbl_off, 8192, 16, arn_off, arn_cap)),
-            LITENPU_OK,
-        )
-
-        rng = np.random.default_rng(0xE2E002)
-        cursor = 0x80000
-
-        def _alloc_ddr(nbytes: int, data: bytes | None = None) -> int:
-            nonlocal cursor
-            cursor = align_up(cursor, 64)
-            off = cursor
-            cursor += align_up(max(64, nbytes), 64)
-            if data is not None:
-                ctypes.memmove(ddr.addr + off, data, len(data))
-            return off
-
-        cases = []
-        for idx, (mname, zero_mode) in enumerate([
-            ("model_a", "explicit"),
-            ("model_b", "explicit"),
-            ("model_c", "mixed_zero"),
-            ("model_c", "all_zero"),
-        ]):
-            comp = self.compiled[mname]
-            emu = GoldenTileEmulator(comp.pkg_bytes, hw_config=self.cfg_cnn)
-            in_bs = [b for b in emu.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
-            out_bs = [b for b in emu.io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
-
-            fp_map, q_map = _build_fp_inputs_for_compiled(rng, comp)
-            ref_map = emu.run_multi(q_map)
-            pkg_off = _alloc_ddr(len(comp.pkg_bytes), comp.pkg_bytes)
-
-            if zero_mode == "explicit":
-                in_offs = [_alloc_ddr(b.byte_size, q_map[b.name].tobytes()) for b in in_bs]
-                out_offs = [_alloc_ddr(b.byte_size) for b in out_bs]
-                in_tbl = _alloc_ddr(len(in_offs) * 4, struct.pack(f"<{len(in_offs)}I", *in_offs))
-                out_tbl = _alloc_ddr(len(out_offs) * 4, struct.pack(f"<{len(out_offs)}I", *out_offs))
-                out_read_locs = out_offs
-            elif zero_mode == "mixed_zero":
-                # Input 0 explicit DDR, Input 1 staged in arena (ptr=0); Output 0 explicit, Output 1 in-arena (ptr=0).
-                in0_off = _alloc_ddr(in_bs[0].byte_size, q_map[in_bs[0].name].tobytes())
-                ctypes.memmove(ddr.addr + arn_off + in_bs[1].arena_offset, q_map[in_bs[1].name].tobytes(), in_bs[1].byte_size)
-                out0_off = _alloc_ddr(out_bs[0].byte_size)
-                in_tbl = _alloc_ddr(8, struct.pack("<2I", in0_off, 0))
-                out_tbl = _alloc_ddr(8, struct.pack("<2I", out0_off, 0))
-                out_read_locs = [out0_off, arn_off + out_bs[1].arena_offset]
-            else:
-                # All inputs & outputs in-arena (`input_addr=0, output_addr=0`).
-                for b in in_bs:
-                    ctypes.memmove(ddr.addr + arn_off + b.arena_offset, q_map[b.name].tobytes(), b.byte_size)
-                in_tbl = 0
-                out_tbl = 0
-                out_read_locs = [arn_off + b.arena_offset for b in out_bs]
-
-            job = JobDesc(
-                job_id=500 + idx,
-                priority=1,
-                flags=int(JobFlags.MULTI_IO),
-                pkg_addr=pkg_off,
-                pkg_bytes=len(comp.pkg_bytes),
-                input_addr=in_tbl,
-                output_addr=out_tbl,
-                arena_addr=arn_off,
-                arena_bytes=arn_cap,
-            )
-            self.assertEqual(int(lib.litenpu_sched_add_job(sched_buf.addr, job.pack(), None)), LITENPU_OK)
-            self.assertEqual(int(lib.litenpu_sched_step(sched_buf.addr, None)), LITENPU_OK)
-            _, slots = unpack_job_table(ddr.read_bytes(64 + 16 * 64, tbl_off))
-            sl = slots[idx]
-            self.assertEqual(sl.state, int(JobState.DONE), f"{mname}/{zero_mode} slot state={sl.state}")
-            self.assertEqual(sl.result_rc, LITENPU_OK, f"{mname}/{zero_mode} rc={sl.result_rc}")
-            for ob, loc in zip(out_bs, out_read_locs):
-                dt = np.int32 if ob.dtype == int(DType.INT32) else (np.uint8 if ob.dtype == int(DType.UINT8) else np.int8)
-                got = np.frombuffer(ddr.read_bytes(ob.byte_size, loc), dtype=dt).copy()
-                ref = np.ascontiguousarray(ref_map[ob.name]).astype(dt).reshape(-1)
-                np.testing.assert_array_equal(got, ref, err_msg=f"sched {mname}/{zero_mode} [{ob.name}] mismatch")
-
-    def test_03_bundle_bench_and_default_model_pkg_multi_io_0ulp(self) -> None:
-        """Coverage 3 & 4: `deploy/bundle.py`, `bench/run_hw_test.py`, `BenchHostCSWRunner`, `run_benchmark_suite`, and `default_model_pkg.py`."""
-        from demo.baremetal import default_model_pkg
-
-        work = self._work_root / "bundle_bench_demo"
-        work.mkdir(parents=True, exist_ok=True)
-        csr_csv = work / "csr.csv"
-        _write_csr_csv(csr_csv, features_expr="CNN", feature_mask=int(HWFeature.CNN), onchip_bytes=65536)
-        fake_fw = work / "fake_fw.bin"
-        fake_fw.write_bytes(b"\x13\x00\x00\x00" * 16)
-
-        rng = np.random.default_rng(0xE2E003)
-        samples_q: dict[str, list[dict[str, np.ndarray]]] = {}
-        ref_outs: dict[str, list[dict[str, np.ndarray]]] = {}
-        for mname in ("model_a", "model_b", "model_c", "model_d"):
-            comp = self.compiled[mname]
-            emu = GoldenTileEmulator(comp.pkg_bytes, hw_config=self.cfg_cnn)
-            samples_q[mname] = []
-            ref_outs[mname] = []
-            for _ in range(2):
-                fp_map, q_map = _build_fp_inputs_for_compiled(rng, comp)
-                samples_q[mname].append(q_map)
-                ref_outs[mname].append(emu.run_multi(q_map))
-
-        # 3a. `create_deployment_bundle` + `build_golden_records_from_bundle` across A/B/C/D.
-        models_spec = [{"name": n, "pkg_bytes": self.compiled[n].pkg_bytes} for n in ("model_a", "model_b", "model_c", "model_d")]
-        jobs_spec = []
-        jid = 1
-        for n in ("model_a", "model_b", "model_c", "model_d"):
-            for s_i in range(2):
-                jobs_spec.append({"job_id": jid, "model": n, "inputs": samples_q[n][s_i]})
-                jid += 1
-
-        bdir = work / "bundle"
-        manifest = create_deployment_bundle(
-            output_dir=bdir,
-            firmware_path=fake_fw,
-            csr_csv_path=csr_csv,
-            hw_config=self.cfg_cnn,
-            models=models_spec,
-            jobs=jobs_spec,
-            print_hints=False,
-        )
-        self.assertEqual(len(manifest["jobs"]), 8)
-        for jb in manifest["jobs"]:
-            self.assertTrue(bool(jb["flags"] & int(JobFlags.MULTI_IO)))
-            self.assertTrue(jb["multi_io"])
-
-        _tbl_hdr, tbl_slots = unpack_job_table((bdir / "job_table.bin").read_bytes())
-        for idx in range(8):
-            self.assertTrue(bool(tbl_slots[idx].flags & int(JobFlags.MULTI_IO)))
-
-        _b_meta, golden_recs = build_golden_records_from_bundle(bdir, manifest)
-        self.assertEqual(len(golden_recs), 8)
-        for rec in golden_recs:
-            mname = rec["arch"]
-            s_i = (rec["job_id"] - 1) % 2
-            self.assertTrue(rec["multi_io"])
-            expected_dict = dict(zip(rec["out_names"], rec["expected_outputs"]))
-            out_bs = [b for b in self.compiled[mname].lowered.io_bindings if b.direction == IO_DIR_OUTPUT]
-            _assert_multi_outputs_0ulp(self, ref_outs[mname][s_i], expected_dict, out_bs, f"bundle:{mname}[{s_i}]")
-            if mname == "model_b":
-                self.assertEqual(rec["out_dtypes"][2], np.dtype(np.int32))
-
-        # 3b. `BenchHostCSWRunner.run_batch` on A/B/C/D (`cmd_ring=True` and `False`).
-        bench_csw = BenchHostCSWRunner(work / "bench_c_build")
-        for mname in ("model_a", "model_b", "model_c", "model_d"):
-            comp = self.compiled[mname]
-            out_bs = [b for b in comp.lowered.io_bindings if b.direction == IO_DIR_OUTPUT]
-            in_keys = list(samples_q[mname][0].keys())
-            batched_in = {k: np.stack([s[k] for s in samples_q[mname]], axis=0) for k in in_keys}
-            for ring_en in (True, False):
-                got_batch, _meta = bench_csw.run_batch(comp.pkg_bytes, batched_in, self.cfg_cnn, cmd_ring=ring_en)
-                self.assertIsInstance(got_batch, dict)
-                for s_i in range(2):
-                    got_s = {k: v[s_i] for k, v in got_batch.items()}
-                    _assert_multi_outputs_0ulp(self, ref_outs[mname][s_i], got_s, out_bs, f"bench_batch:{mname}:ring={ring_en}[{s_i}]")
-
-        # 3c. `run_benchmark_suite` (`emulator` + `c_sw`) -> 0-ULP!
-        suite_report = run_benchmark_suite(
-            work_dir=work / "bench_suite",
-            backends=("emulator", "c_sw"),
-            levels=(1,),
-            model_ids=["l1_mnist_mlp_int8"],
-            num_samples=2,
-            cache_dir=work / "bench_cache",
-        )
-        self.assertEqual(suite_report["total_mismatches"], 0)
-        self.assertEqual(len(suite_report["models"]), 1)
-
-        # 4. `demo/baremetal/default_model_pkg.py` generating multi-IO header + binary payload for Model A.
-        onnx_a = work / "model_a.onnx"
-        onnx.save(self.models_onnx["model_a"], str(onnx_a))
-        out_payload = work / "model_a_payload.bin"
-        out_pkg = work / "model_a_pkg.bin"
-        rc_comp = default_model_pkg.main([
-            "compile-onnx",
-            "--onnx", str(onnx_a),
-            "--csr-csv", str(csr_csv),
-            "--out-payload", str(out_payload),
-            "--out-pkg", str(out_pkg),
-        ])
-        self.assertEqual(rc_comp, 0)
-        pay_bytes = out_payload.read_bytes()
-        magic, ver, pkg_off, pkg_len, in_off, in_len, out_off, out_len, _nm = struct.unpack("<IIIIIIII32s", pay_bytes[:64])
-        self.assertEqual(magic, default_model_pkg.DEMO_ONNX_PAYLOAD_MAGIC)
-        self.assertEqual(ver, 1)
-        pay_pkg = pay_bytes[pkg_off : pkg_off + pkg_len]
-        pay_in = pay_bytes[in_off : in_off + in_len]
-        pay_out = pay_bytes[out_off : out_off + out_len]
-        emu_a = GoldenTileEmulator(pay_pkg, hw_config=self.cfg_cnn)
-        in_bs_a = [b for b in emu_a.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
-        out_bs_a = [b for b in emu_a.io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
-        x_arr = np.frombuffer(pay_in, dtype=np.int8)
-        emu_a_outs = emu_a.run_multi({in_bs_a[0].name: x_arr})
-        csw_a_outs = self.c_sw.run_multi(pay_pkg, {in_bs_a[0].name: x_arr}, self.cfg_cnn)
-        _assert_multi_outputs_0ulp(self, emu_a_outs, csw_a_outs, out_bs_a, "default_model_pkg:LNOX")
-        concat_emu = b"".join(np.ascontiguousarray(emu_a_outs[b.name]).view(np.uint8).tobytes() for b in out_bs_a)
-        self.assertEqual(concat_emu, pay_out)
-
-        # Also exercise `gen-default` multi-IO C header emission with Model A.
-        out_hdr = work / "generated_model_a_pkg.h"
-        with patch.object(default_model_pkg, "_build_default_cnn_onnx", return_value=self.models_onnx["model_a"]):
-            rc_hdr = default_model_pkg.main(["gen-default", "--csr-csv", str(csr_csv), "--out-header", str(out_hdr)])
-        self.assertEqual(rc_hdr, 0)
-        hdr_txt = out_hdr.read_text(encoding="utf-8")
-        self.assertIn("#define DEMO_DEFAULT_NUM_INPUTS       1u", hdr_txt)
-        self.assertIn("#define DEMO_DEFAULT_NUM_OUTPUTS      2u", hdr_txt)
-        self.assertIn("g_demo_model_out_offsets[2]", hdr_txt)
-        self.assertIn("g_demo_model_out_sizes[2]", hdr_txt)
-        m_pkg = re.search(r"static\s+const\s+uint8_t\s+g_default_model_pkg\[(\d+)\][^{]*\{(.*?)\};", hdr_txt, re.DOTALL)
-        m_in = re.search(r"static\s+const\s+uint8_t\s+g_default_golden_in\[(\d+)\][^{]*\{(.*?)\};", hdr_txt, re.DOTALL)
-        m_out = re.search(r"static\s+const\s+uint8_t\s+g_default_golden_out\[(\d+)\][^{]*\{(.*?)\};", hdr_txt, re.DOTALL)
-        self.assertIsNotNone(m_pkg)
-        self.assertIsNotNone(m_in)
-        self.assertIsNotNone(m_out)
-        hdr_pkg_b = bytes(int(t, 16) for t in re.findall(r"0x[0-9a-fA-F]+", m_pkg.group(2)))
-        hdr_in_b = bytes(int(t, 16) for t in re.findall(r"0x[0-9a-fA-F]+", m_in.group(2)))
-        hdr_out_b = bytes(int(t, 16) for t in re.findall(r"0x[0-9a-fA-F]+", m_out.group(2)))
-        self.assertEqual(len(hdr_pkg_b), int(m_pkg.group(1)))
-        self.assertEqual(hdr_in_b, pay_in)
-        self.assertEqual(hdr_out_b, pay_out)
-
-    def test_04_rtl_bridge_execute_multi_and_ring_wrap_no_migen(self) -> None:
-        """Coverage 5: `_RTLBridgeLibrary.execute_multi_with_executor` + CommandRing wrap via pure-Python SW executor."""
-        bridge = _RTLBridgeLibrary(self._work_root / "rtl_bridge")
-        rng = np.random.default_rng(0xE2E004)
-
-        def _make_sw_cmdq_executor(cfg: HardwareConfig):
-            def _cmdq_exec(cur_img: bytes, base_off: int, count: int, flush_idx: int):
-                self.c_sw.set_caps(cfg)
-                mem_buf = AlignedBuffer(len(cur_img), cur_img)
-                if flush_idx == 1:
-                    for sp in range(8):
-                        self.c_sw.lib.litenpu_hal_sw_set_base_reg(0, sp, 0)
-                self.c_sw.lib.litenpu_hal_sw_set_dma_base(mem_buf.addr)
-                descs_ptr = ctypes.cast(mem_buf.addr + base_off, ctypes.POINTER(CHwTileDesc))
-                comp = ctypes.c_uint32(0)
-                eidx = ctypes.c_uint32(0)
-                cyc = ctypes.c_uint32(0)
-                stl = ctypes.c_uint32(0)
-                rc = int(
-                    self.c_sw.lib.litenpu_hal_submit_desc_batch(
-                        0, descs_ptr, int(count),
-                        ctypes.byref(comp), ctypes.byref(eidx), ctypes.byref(cyc), ctypes.byref(stl),
-                    )
-                )
-                self.assertEqual(rc, LITENPU_OK, f"SW cmdq executor failed rc={rc}")
-                st_word = ((int(cfg.cmdq_fifo_depth) & 0xFF) << 8) | (1 << 1)
-                return mem_buf.read_bytes(len(cur_img), 0), int(cyc.value), int(stl.value), st_word, int(comp.value), int(eidx.value)
-
-            def _batch_exec(cur_img: bytes, jobs: list[tuple[int, ...]], flush_idx: int):
-                self.c_sw.set_caps(cfg)
-                mem_buf = AlignedBuffer(len(cur_img), cur_img)
-                if flush_idx == 1:
-                    for sp in range(8):
-                        self.c_sw.lib.litenpu_hal_sw_set_base_reg(0, sp, 0)
-                self.c_sw.lib.litenpu_hal_sw_set_dma_base(mem_buf.addr)
-                arr = (CHwTileDesc * len(jobs))()
-                for ji, words in enumerate(jobs):
-                    raw = struct.pack("<16I", *words)
-                    ctypes.memmove(ctypes.byref(arr[ji]), raw, 64)
-                comp = ctypes.c_uint32(0)
-                eidx = ctypes.c_uint32(0)
-                cyc = ctypes.c_uint32(0)
-                stl = ctypes.c_uint32(0)
-                rc = int(
-                    self.c_sw.lib.litenpu_hal_submit_desc_batch(
-                        0, arr, len(jobs),
-                        ctypes.byref(comp), ctypes.byref(eidx), ctypes.byref(cyc), ctypes.byref(stl),
-                    )
-                )
-                self.assertEqual(rc, LITENPU_OK, f"SW batch executor failed rc={rc}")
-                return mem_buf.read_bytes(len(cur_img), 0), int(cyc.value), int(stl.value)
-
-            return _batch_exec, _cmdq_exec
-
-        batch_ex, cmdq_ex = _make_sw_cmdq_executor(self.cfg_cnn)
-        for mname in ("model_a", "model_b"):
-            comp = self.compiled[mname]
-            emu = GoldenTileEmulator(comp.pkg_bytes, hw_config=self.cfg_cnn)
-            out_bs = [b for b in emu.io_bindings if b.direction == IO_DIR_OUTPUT]
-            _fp_map, q_map = _build_fp_inputs_for_compiled(rng, comp)
-            ref_q = emu.run_multi(q_map)
-
-            got_q, meta = bridge.execute_multi_with_executor(
-                comp.pkg_bytes, q_map, self.cfg_cnn, batch_ex, cmdq_executor=cmdq_ex, cmd_ring=True,
-            )
-            self.assertTrue(meta["cmd_ring"])
-            self.assertGreater(meta["dispatched_tiles"], 0)
-            _assert_multi_outputs_0ulp(self, ref_q, got_q, out_bs, f"rtl_bridge:{mname}")
-
-        # Verify CommandRing wrap splitting (`ring_order=5` -> 32 slots, advancing wptr across 24->48).
-        comp_a = self.compiled["model_a"]
-        hdr_a = PackageHeader.unpack(comp_a.pkg_bytes)
-        ring_slots = 32
-        ring_order = 5
-        pkg_off = 0
-        arena_off = align_up(len(comp_a.pkg_bytes) + 256, 256)
-        ring_off = align_up(arena_off + hdr_a.arena_bytes + 256, 64)
-        out_off = align_up(ring_off + ring_slots * 64 + 64, 64)
-        dram = AlignedBuffer(out_off + 4096)
-        ctypes.memmove(dram.addr + pkg_off, comp_a.pkg_bytes, len(comp_a.pkg_bytes))
-
-        observed_chunks: list[tuple[int, int]] = []
-        fill_flags = (7 << 3)  # HWOpMode.DMA_2D_OP = 7
-        for i in range(ring_slots):
-            slot = i
-            bval = (i * 13 + 7) & 0xFF
-            # HWTileDesc(DMA_2D_OP FILL_CONST) writing 16B to out_off + i*16
-            hd = struct.pack(
-                "<16I",
-                fill_flags, 0, 0, 0, out_off + i * 16,
-                0, 16, 16, 0, 0, 0, 1, 1, bval, 0, 0,
-            )
-            ctypes.memmove(dram.addr + ring_off + slot * 64, hd, 64)
-
-        def _wrap_cmdq_exec(cur_img: bytes, base_off: int, count: int, flush_idx: int):
-            observed_chunks.append((base_off - ring_off, count))
-            return cmdq_ex(cur_img, base_off, count, flush_idx)
-
-        bridge.lib.litenpu_hal_cmdq_configure_ring.argtypes = [ctypes.c_uint8, ctypes.c_void_p, ctypes.c_uint8]
-        bridge.lib.litenpu_hal_cmdq_configure_ring.restype = ctypes.c_int
-        bridge.lib.litenpu_hal_submit_cmd_ring.argtypes = [
-            ctypes.c_uint8, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int,
-            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
-        ]
-        bridge.lib.litenpu_hal_submit_cmd_ring.restype = ctypes.c_int
-
-        def _run_wrap(_ctx, cb_error):
-            self.assertEqual(
-                int(bridge.lib.litenpu_hal_cmdq_configure_ring(0, dram.addr + ring_off, ring_order)),
-                LITENPU_OK,
-            )
-            rptr = ctypes.c_uint32(0)
-            seq = ctypes.c_uint32(0)
-            eidx = ctypes.c_uint32(0)
-            # First submit 24 descriptors (rptr: 0 -> 24).
-            self.assertEqual(
-                int(bridge.lib.litenpu_hal_submit_cmd_ring(0, 24, 0, 1, ctypes.byref(rptr), ctypes.byref(seq), ctypes.byref(eidx))),
-                LITENPU_OK,
-            )
-            # Next submit wraps from slot 24 across 32 to slot 16 (wptr: 24 -> 48).
-            # Rewrite slots 0..15 with values for indices 32..47 before advancing wptr!
-            for i in range(32, 48):
-                slot = i % ring_slots
-                bval = (i * 13 + 7) & 0xFF
-                hd = struct.pack(
-                    "<16I",
-                    fill_flags, 0, 0, 0, out_off + i * 16,
-                    0, 16, 16, 0, 0, 0, 1, 1, bval, 0, 0,
-                )
-                ctypes.memmove(dram.addr + ring_off + slot * 64, hd, 64)
-            self.assertEqual(
-                int(bridge.lib.litenpu_hal_submit_cmd_ring(0, 48, 0, 1, ctypes.byref(rptr), ctypes.byref(seq), ctypes.byref(eidx))),
-                LITENPU_OK,
-            )
-            if cb_error:
-                raise cb_error[0]
-
-        bridge._run_bridged_dram(
-            pkg_bytes=comp_a.pkg_bytes,
-            hdr=hdr_a,
-            dram=dram,
-            pkg_off=pkg_off,
-            arena_off=arena_off,
-            ring_off=ring_off,
-            ring_cap=ring_slots,
-            cfg=self.cfg_cnn,
-            batch_executor=batch_ex,
-            cmdq_executor=_wrap_cmdq_exec,
-            cmd_ring=True,
-            max_k_chunk=0,
-            run_fn=_run_wrap,
-        )
-        self.assertEqual(observed_chunks, [(0, 24), (24 * 64, 8), (0, 16)])
-        for i in range(48):
-            bval = (i * 13 + 7) & 0xFF
-            self.assertEqual(dram.read_bytes(16, out_off + i * 16), bytes([bval]) * 16)
-
     def _build_asan_driver(self, out_dir: Path) -> tuple[str, Path]:
         cc = _find_compiler("CC", "gcc")
         self.assertIsNotNone(cc, "CC / gcc is required")
@@ -1548,7 +1124,7 @@ class TestMultiOutputE2E(unittest.TestCase):
         )
         return str(cc), out_dir
 
-    def test_05_unified_driver_wide_9out_session_async_batch_delegate_asan_ubsan(self) -> None:
+    def test_02_unified_driver_wide_9out_session_async_batch_delegate_asan_ubsan(self) -> None:
         """Model D (1-in / 9-out): session cache on/off, async OOO + ERR_BUSY, batch & delegate under ASan+UBSan."""
         work = self._work_root / "drv_model_d"
         work.mkdir(parents=True, exist_ok=True)
@@ -1612,7 +1188,7 @@ class TestMultiOutputE2E(unittest.TestCase):
         )
         self.assertIn("PASS MODEL_D_9OUT_ALL", proc.stdout)
 
-    def test_06_edge_cases_m2_m3_bounds_and_cli_overrides_asan_ubsan(self) -> None:
+    def test_03_edge_cases_m2_m3_bounds_and_cli_overrides_asan_ubsan(self) -> None:
         """Edge cases: M3 static liblitenpu.a, M2 16B vs 64B, negative bounds, CSR overrides, N-6/N-8/sec5."""
         work = self._work_root / "edge_cases"
         work.mkdir(parents=True, exist_ok=True)
@@ -1631,8 +1207,6 @@ class TestMultiOutputE2E(unittest.TestCase):
         self.assertEqual(preserved.vram_bytes, 0x0100_0000)
         self.assertEqual((preserved.tile_m, preserved.tile_n, preserved.tile_k, preserved.simd_k), (16, 16, 16, 8))
 
-        fake_fw = work / "fw.bin"
-        fake_fw.write_bytes(b"\x13\x00\x00\x00" * 16)
         # Model A requires CNN features; build a CORE_BASE GEMM model for the `--features CORE_BASE` CLI preservation check.
         core_cfg = HardwareConfig(
             features=HWFeature.CORE_BASE, tile_m=16, tile_n=16, tile_k=16, simd_k=8,
@@ -1670,7 +1244,6 @@ class TestMultiOutputE2E(unittest.TestCase):
         rc_b = bundle_main([
             "--output-dir", str(cli_bdir),
             "--csr-csv", str(csr_csv),
-            "--firmware", str(fake_fw),
             "--model", f"core_base={pkg_cb_path}",
             "--features", "CORE_BASE",
             "--quiet",
@@ -1690,7 +1263,6 @@ class TestMultiOutputE2E(unittest.TestCase):
                 str(_REPO_ROOT / "deploy" / "bundle.py"),
                 "--output-dir", str(work / "bad_bundle"),
                 "--csr-csv", str(csr_csv),
-                "--firmware", str(fake_fw),
                 "--simd-k", "4",
                 "--quiet",
             ],
@@ -1748,12 +1320,6 @@ class TestMultiOutputE2E(unittest.TestCase):
         )
         ct_in = rng.integers(-6, 7, size=(2, 2, 4), dtype=np.int8)
         ct_ref = GoldenTileEmulator(convt_pkg, hw_config=self.cfg_cnn).run(ct_in)
-
-        # Verify N-6, N-8, and §5 on HostCSWRuntime (`software/src/litenpu_runtime.c`).
-        self.assertEqual(self.c_sw.check_init(bad_concat_pkg, self.cfg_cnn), LITENPU_ERR_BOUNDS)
-        self.assertEqual(self.c_sw.check_init(bad_resize_pkg, self.cfg_cnn), LITENPU_ERR_BOUNDS)
-        ct_csw, _ = self.c_sw.run_package(convt_pkg, ct_in, self.cfg_cnn)
-        np.testing.assert_array_equal(ct_csw.reshape(-1), ct_ref.reshape(-1))
 
         # 3) Compile & run C edge-case suite linking STATIC `liblitenpu.a` WITHOUT `--whole-archive` under ASan+UBSan!
         comp_d = self.compiled["model_d"]
@@ -1816,68 +1382,6 @@ class TestMultiOutputE2E(unittest.TestCase):
         )
         self.assertIn("PASS EDGE_CASES_M2_M3_BOUNDS_SEC5", proc.stdout)
 
-    def test_07_run_hw_test_onnx_multi_io_bundle_only(self) -> None:
-        """Verify `bench/run_hw_test.py --onnx` compiles 1-in/2-out ONNX and stages MULTI_IO bundle."""
-        from litenpu.bench.run_hw_test import main as run_hw_test_main
-
-        work = self._work_root / "run_hw_test_onnx_multi"
-        work.mkdir(parents=True, exist_ok=True)
-        csr_csv = work / "csr.csv"
-        _write_csr_csv(csr_csv, features_expr="CNN", feature_mask=int(HWFeature.CNN), onchip_bytes=65536)
-        (work / "litenpu_scheduler_fw.bin").write_bytes(b"\x13\x00\x00\x00" * 16)
-        onnx_a = work / "model_a.onnx"
-        onnx.save(self.models_onnx["model_a"], str(onnx_a))
-
-        rc = run_hw_test_main([
-            "--csr-csv", str(csr_csv),
-            "--onnx", str(onnx_a),
-            "--samples", "3",
-            "--work-dir", str(work / "hw_work"),
-            "--bundle-only",
-        ])
-        self.assertEqual(rc, 0)
-        bdir = work / "hw_work" / "bundle"
-        manifest = json.loads((bdir / "bundle_manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(len(manifest["jobs"]), 3)
-        self.assertTrue(all(j["multi_io"] and (j["flags"] & int(JobFlags.MULTI_IO)) for j in manifest["jobs"]))
-        _meta, exp_recs = build_golden_records_from_bundle(bdir, manifest)
-        self.assertEqual(len(exp_recs), 3)
-        for rec in exp_recs:
-            self.assertTrue(rec["multi_io"])
-            self.assertEqual(len(rec["expected_outputs"]), 2)
-
-    def test_08_live_xsim_run_multi_0ulp(self) -> None:
-        """Verify live Vivado `xsim` (`dram_mode='stalled'`) `run_multi()` 0-ULP on Models A & B."""
-        xsim_work = self._work_root / "xsim_live_multi"
-        xsim_work.mkdir(parents=True, exist_ok=True)
-        snap = XSimSnapshotRunner.get_or_build(xsim_work, self.cfg_cnn)
-        if not snap.available:
-            self.skipTest("Vivado xsim (xvlog/xelab/xsim) is not available")
-
-        runner = VivadoXSimRunner(work_dir=xsim_work, dram_mode="stalled")
-        rng = np.random.default_rng(0xF308)
-
-        for mname, cmd_ring_modes in (("model_a", (True, False)), ("model_b", (True,))):
-            comp = self.compiled[mname]
-            emu = GoldenTileEmulator(comp.pkg_bytes, hw_config=self.cfg_cnn)
-            out_bs = [b for b in emu.io_bindings if b.direction == IO_DIR_OUTPUT]
-            _fp_map, q_map = _build_fp_inputs_for_compiled(rng, comp)
-            ref_outs = emu.run_multi(q_map)
-
-            for cmd_ring in cmd_ring_modes:
-                with self.subTest(model=mname, cmd_ring=cmd_ring):
-                    got_outs = runner.run_multi(comp.pkg_bytes, q_map, self.cfg_cnn, cmd_ring=cmd_ring)
-                    self.assertEqual(list(got_outs.keys()), list(ref_outs.keys()))
-                    for ob in out_bs:
-                        r = ref_outs[ob.name]
-                        g = got_outs[ob.name]
-                        self.assertEqual(g.dtype, r.dtype)
-                        self.assertEqual(g.shape, r.shape)
-                        self.assertEqual(
-                            np.ascontiguousarray(g).view(np.uint8).tobytes(),
-                            np.ascontiguousarray(r).view(np.uint8).tobytes(),
-                            f"{mname}[{ob.name}](cmd_ring={cmd_ring}): live xsim 0-ULP mismatch",
-                        )
 
 
 if __name__ == "__main__":

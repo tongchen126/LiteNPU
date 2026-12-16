@@ -26,7 +26,7 @@ from test.harness.pipeline import ALL_TIERS, VerificationPipeline
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="LiteNPU reusable multi-scale, multi-distribution, multi-tier 0-ULP verification harness.",
+        description="LiteNPU reusable canonical-tier 0-ULP verification harness.",
     )
     p.add_argument(
         "--list",
@@ -35,19 +35,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--tiers",
-        default="ir,emulator,c_sw",
-        help=(
-            f"Comma-separated tiers from {','.join(ALL_TIERS)} (default: ir,emulator,c_sw). "
-            "'all' is rejected because it includes slow migen_sim; specify explicit tiers."
-        ),
-    )
-    p.add_argument(
-        "--allow-migen-sim",
-        action="store_true",
-        help=(
-            "Explicit opt-in for Python migen_sim; required for medium/large or multi-sample requests "
-            "(or set LITENPU_HARNESS_ALLOW_MIGEN_SIM=1)."
-        ),
+        default="ir,emulator,mockplan",
+        help=f"Comma-separated canonical tiers from {','.join(ALL_TIERS)} (default: ir,emulator,mockplan).",
     )
     p.add_argument(
         "--scales",
@@ -106,43 +95,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--hw-dir",
         default=None,
         type=Path,
-        help="Hardware build directory (csr.csv / hw_manifest.json); required when 'fpga' is in --tiers.",
-    )
-    p.add_argument(
-        "--load",
-        action="store_true",
-        help="Load fpga.bit into volatile SRAM via openFPGALoader before running 'fpga' tier (never flashes SPI).",
-    )
-    p.add_argument("--port",  default="/dev/ttyUSB0",  help="Serial UART device for 'fpga' tier.")
-    p.add_argument("--baud",  default=115200, type=int, help="Serial UART baudrate.")
-    p.add_argument("--cable", default=None,  help="openFPGALoader cable name when --load is set (default: from the build's hw_manifest.json / csr.csv).")
-    p.add_argument(
-        "--rebuild-fw",
-        action="store_true",
-        default=None,
-        help=(
-            "Force out-of-tree rebuild of the legacy/deprecated LXSL litenpu_scheduler_fw.bin "
-            "from firmware/legacy_lxsl/firmware into --work-dir (default: auto-detect stale FW)."
-        ),
-    )
-    p.add_argument(
-        "--no-rebuild-fw",
-        dest="rebuild_fw",
-        action="store_false",
-        help="Reuse existing legacy litenpu_scheduler_fw.bin from --hw-dir without staleness rebuild.",
-    )
-    p.add_argument(
-        "--idle-timeout",
-        default=None,
-        type=float,
-        help="Optional timeout in seconds while waiting for FPGA scheduler batch completion.",
+        help="Optional hardware build directory (csr.csv / hw_manifest.json) for target HardwareConfig/features.",
     )
     p.add_argument(
         "--work-dir", "--output-dir",
         dest="work_dir",
         default=str(get_build_dir("harness", "cli")),
         type=Path,
-        help="Temporary directory for compiled .onnx/.pkg.bin/.so/xsim/bundle artifacts.",
+        help="Temporary directory for compiled .onnx/.pkg.bin artifacts.",
     )
     p.add_argument("--out-json", default=None, type=Path, help="Optional output path for JSON verification report.")
     p.add_argument("--seed",     default=1234, type=int,  help="Deterministic PRNG seed.")
@@ -218,16 +178,9 @@ def main(argv: list[str] | None = None) -> int:
             onchip_arena_kb    = args.onchip_arena_kb,
             hw_config_override = hw_override,
             hw_dir             = args.hw_dir,
-            load_bitstream     = args.load,
-            port               = args.port,
-            baud               = args.baud,
-            cable              = args.cable,
-            rebuild_firmware   = args.rebuild_fw,
-            idle_timeout       = args.idle_timeout,
             external_samples   = args.external_input,
             check_fallbacks    = not args.no_fallbacks,
             seed               = args.seed,
-            allow_migen_sim    = args.allow_migen_sim,
         )
     except ValueError as exc:
         print(f"[HARNESS ERROR] {exc}", file=sys.stderr)

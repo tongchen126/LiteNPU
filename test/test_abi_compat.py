@@ -4,15 +4,18 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Phase 2 ABI/header/capability/packaging compatibility contract tests.
+"""Phase 2/3B ABI/header/capability/packaging contract tests (Phase 3B clean tree).
 
 Fast host-only tests (no board access, no slow Migen simulations):
   * public `litenpu.h` self-contained strict C99/C++17 compile and ABI snapshot;
   * removed public `litenpu_linux_init()` declaration, internal declaration and
     public-header-only static-link auto-registration;
   * internal header self-containment and include-order compositions;
-  * backend ops v1 vtable contract, profile no-op/enabled semantics;
-  * deterministic current-v5/v4 package acceptance and corruption rejection;
+  * backend ops v1 vtable contract, profile no-op/enabled semantics, and clean-tree
+    rejection of removed legacy URI aliases (`npu_dev://`, `soc://`, `litex://`);
+  * deterministic current-v5/v4 package acceptance and corruption rejection (Phase 2
+    historical baseline retained until the Phase 4 v6-only switch; E-09 clean-build
+    adds no old-version compatibility promise);
   * A-03 single-source contract generator `--check` and tamper reverse test.
 """
 
@@ -217,7 +220,7 @@ def _build_deterministic_package(abi_version: int = LITENPU_PKG_ABI_VERSION) -> 
 class TestABICompat(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.work = get_build_dir("refactor", "P2", "test_abi_compat")
+        cls.work = get_build_dir("refactor", "P3B", "test_t4", "test_abi_compat")
         cls.work.mkdir(parents=True, exist_ok=True)
         cls.env = get_tool_env(include_vivado=False)
         cls._driver_builds: dict[str, Path] = {}
@@ -500,6 +503,21 @@ class TestABICompat(unittest.TestCase):
             "    if (rc != LITENPU_ERR_INVALID_ARG || dev != NULL) {\n"
             "        fprintf(stderr, \"FAIL npu bdf rc=%d\\n\", rc);\n"
             "        return 2;\n"
+            "    }\n"
+            "    rc = litenpu_open_uri(\"npu_dev://0\", NULL, &dev);\n"
+            "    if (rc != LITENPU_ERR_NOT_FOUND || dev != NULL) {\n"
+            "        fprintf(stderr, \"FAIL legacy npu_dev rc=%d\\n\", rc);\n"
+            "        return 6;\n"
+            "    }\n"
+            "    rc = litenpu_open_uri(\"soc://\", NULL, &dev);\n"
+            "    if (rc != LITENPU_ERR_NOT_FOUND || dev != NULL) {\n"
+            "        fprintf(stderr, \"FAIL legacy soc rc=%d\\n\", rc);\n"
+            "        return 7;\n"
+            "    }\n"
+            "    rc = litenpu_open_uri(\"litex://\", NULL, &dev);\n"
+            "    if (rc != LITENPU_ERR_NOT_FOUND || dev != NULL) {\n"
+            "        fprintf(stderr, \"FAIL legacy litex rc=%d\\n\", rc);\n"
+            "        return 8;\n"
             "    }\n"
             "#ifdef LITENPU_PROBE_EXPECT_MOCK\n"
             "    rc = litenpu_open(\"mock://\", NULL, &dev);\n"
@@ -848,7 +866,7 @@ class TestABICompat(unittest.TestCase):
         self.assertEqual(run.returncode, 0, f"enabled profile probe failed:\n{run.stdout}\n{run.stderr}")
         self.assertIn("PASS PROFILE_ENABLED", run.stdout)
 
-    # 8. Deterministic package fixtures (current v5 + baseline v4) and corruption rejection --------
+    # 8. Deterministic package fixtures (historical v5 + baseline v4) and corruption rejection -----
 
     def test_08_package_abi_v5_v4_accept_and_corruption_reject(self) -> None:
         valid5 = _build_deterministic_package(LITENPU_PKG_ABI_VERSION)
@@ -867,7 +885,8 @@ class TestABICompat(unittest.TestCase):
         self.assertEqual([b.name for b in bindings5], ["input", "output"])
         self.assertTrue(all(b.prepack_kind == IO_PREPACK_NONE for b in bindings5))
 
-        # Current baseline accepts v4 (current-v5 parser supports v4..v5); v6 is Phase 3A/4.
+        # Historical Phase 2 baseline: current-v5 parser still accepts v4..v5 until the Phase 4
+        # v6-only switch; v6 clean-reject negative tests live in the Phase 3A plan/package tests.
         valid4 = _build_deterministic_package(LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED)
         self.assertEqual(LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED, 4)
         hdr4, layers4, weights4, epilogue4 = parse_package(valid4)
@@ -1107,7 +1126,7 @@ class TestABICompat(unittest.TestCase):
         )
         self.assertIn("Contract check OK", check.stdout)
 
-        base = get_build_dir("refactor", "P2", "test_abi_compat", "contract_tamper")
+        base = get_build_dir("refactor", "P3B", "test_t4", "test_abi_compat", "contract_tamper")
         shutil.rmtree(base, ignore_errors=True)
         root = base / "root"
         out = base / "out"

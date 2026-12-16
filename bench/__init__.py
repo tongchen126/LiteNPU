@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: BSD-2-Clause
 #
 
-"""LiteNPU hardware verification, serial output analysis, and performance benchmark runners."""
+"""LiteNPU emulator benchmark runners, real-model suites, roofline analytics, and bundle verification helpers."""
 
 from litenpu.bench.profiler import (
     classify_post_opt_roofline,
@@ -13,7 +13,6 @@ from litenpu.bench.profiler import (
     compute_ddr_bandwidth_metrics,
     decompose_job_cycle_shares,
     fit_linear_ktile_model,
-    parse_detailed_profile_log,
     theoretical_tile_fsm_breakdown,
 )
 from litenpu.bench.bottlenecks import (
@@ -32,7 +31,6 @@ from litenpu.bench.models import (
     list_zoo_models,
 )
 from litenpu.bench.runners import (
-    BenchHostCSWRunner,
     format_benchmark_markdown,
     run_benchmark_suite,
     write_benchmark_reports,
@@ -55,7 +53,6 @@ __all__ = [
     "DEFAULT_BENCH_CACHE_DIR",
     "MODEL_ZOO_CATALOG",
     "RealModelArtifact",
-    "BenchHostCSWRunner",
     "BenchWorkload",
     "assemble_custom_pkg",
     "build_conv2d_microbench",
@@ -83,6 +80,5 @@ __all__ = [
     "compute_ddr_bandwidth_metrics",
     "decompose_job_cycle_shares",
     "fit_linear_ktile_model",
-    "parse_detailed_profile_log",
     "theoretical_tile_fsm_breakdown",
 ]

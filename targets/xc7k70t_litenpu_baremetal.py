@@ -191,7 +191,7 @@ class LiteNPUSoC(SoCCore):
         )
         add_litenpu_jtag_cable(self, _JTAG_CABLE)
 
-        # XADC (Enabled by default for live die temperature & VCCINT telemetry over LXSL) ----------
+        # XADC (Enabled by default for live die temperature & VCCINT telemetry) -------------------
         if with_xadc:
             self.xadc = S7SystemMonitor()
             add_litenpu_sysmon_constants(self)

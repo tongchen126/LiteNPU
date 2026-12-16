@@ -32,7 +32,6 @@ from test.harness import (
     build_parametric_pointwise_dma_onnx,
     generate_distribution_sample,
     inject_external_samples,
-    is_vivado_xsim_available,
     load_mnist_samples,
     quantize_for_graph,
     select_model_specs,
@@ -117,14 +116,14 @@ class TestE2EOperatorMatrix(unittest.TestCase):
             assert_0ulp_byte_exact(
                 ref, bad,
                 model_name="unit_probe", features_expr="CNN",
-                sample_name="uniform", ref_tier="ir", got_tier="c_sw",
+                sample_name="uniform", ref_tier="ir", got_tier="emulator",
             )
         self.assertEqual(cm.exception.details["mismatches"], 1)
         self.assertEqual(cm.exception.details["max_abs_diff"], 1)
         self.assertEqual(cm.exception.details["first_diffs"][0]["flat_idx"], 1)
 
     def test_02_lowering_invariants_strided_zero_im2col_and_deconv_interleave(self):
-        """Verify compiler lowering contracts (`STRIDED_OUT/IN`, zero `im2col_cycles`, `ConvTranspose2D` interleave)."""
+        """Verify compiler lowering contracts (`STRIDED_OUT/IN`, zero `IM2COL_NEEDED`, `ConvTranspose2D` interleave)."""
         cfg_cnn = HardwareConfig(features="CNN")
         pw_comp = compile_onnx_to_package(
             build_parametric_pointwise_dma_onnx(in_c=3, in_h=4, in_w=4, mid_c=12, out_classes=6),
@@ -139,13 +138,6 @@ class TestE2EOperatorMatrix(unittest.TestCase):
         self.assertTrue(bool(d1.flags & int(LayerFlags.STRIDED_IN)))
         self.assertFalse(bool(d1.flags & int(LayerFlags.IM2COL_NEEDED)))
 
-        sample = generate_distribution_sample("uniform", (1, 3, 4, 4), pw_comp.graph_ir.input_scale, pw_comp.graph_ir.input_zp)
-        q_in   = quantize_for_graph(pw_comp.graph_ir, sample.x_fp32)
-        _, meta = self.pipeline.c_sw.run_package(pw_comp.pkg_bytes, q_in, cfg_cnn)
-        self.assertEqual(meta["layer_profs"][conv0_idx]["compact_cycles"], 0)
-        self.assertEqual(meta["layer_profs"][conv0_idx]["im2col_cycles"],  0)
-        self.assertEqual(meta["layer_profs"][conv0_idx + 1]["im2col_cycles"], 0)
-
         dc_comp = compile_onnx_to_package(build_parametric_deconv_onnx(), hw_config=cfg_cnn)
         descs   = dc_comp.lowered.layer_descs
         self.assertEqual(sum(1 for d in descs if d.op_type == int(OpType.CONV2D) and (d.flags & int(LayerFlags.SPATIAL_IM2COL))), 3)
@@ -158,7 +150,7 @@ class TestE2EOperatorMatrix(unittest.TestCase):
 
         report = self.pipeline.verify_model_specs(
             specs,
-            tiers           = ("ir", "emulator", "c_sw"),
+            tiers           = ("ir", "emulator"),
             distributions   = CANONICAL_DISTRIBUTIONS,
             check_fallbacks = True,
             seed            = 2026,
@@ -176,7 +168,7 @@ class TestE2EOperatorMatrix(unittest.TestCase):
 
         report = self.pipeline.verify_model_specs(
             specs,
-            tiers           = ("ir", "emulator", "c_sw"),
+            tiers           = ("ir", "emulator"),
             distributions   = ("uniform", "boundary", "sparse", "sinusoidal_ramp"),
             check_fallbacks = True,
             seed            = 3030,
@@ -185,15 +177,13 @@ class TestE2EOperatorMatrix(unittest.TestCase):
         self.assertEqual(report.total_models, 5)
         self.assertGreater(report.total_checked_bytes, 1_500)
 
-    def test_05_vivado_xsim_end_to_end_and_cli_smoke(self):
-        """Verify end-to-end Vivado `xsim` RTL 0-ULP across Pointwise, Spatial2D, Deconv, Transformer, ViT & W4A8 via CLI."""
+    def test_05_cli_smoke_ir_emulator_matrix(self):
+        """Verify end-to-end canonical `ir,emulator` CLI 0-ULP across Pointwise, Spatial2D, Deconv, Transformer, ViT & W4A8."""
         self.assertEqual(harness_cli_main(["--list"]), 0)
-        if not is_vivado_xsim_available():
-            self.skipTest("Vivado xsim binaries not installed.")
 
-        out_json = self.work_dir / "xsim_cli_report.json"
+        out_json = self.work_dir / "cli_report.json"
         rc = harness_cli_main([
-            "--tiers", "ir,emulator,c_sw,xsim",
+            "--tiers", "ir,emulator",
             "--features", "FULL",
             "--models", ",".join([
                 "micro_gemm_odd_m1",
@@ -205,14 +195,14 @@ class TestE2EOperatorMatrix(unittest.TestCase):
                 "large_hybrid_w8_w4_vit_llm",
             ]),
             "--distributions", "uniform,boundary",
-            "--work-dir", str(self.work_dir / "cli_xsim"),
+            "--work-dir", str(self.work_dir / "cli_matrix"),
             "--out-json", str(out_json),
         ])
         self.assertEqual(rc, 0)
         payload = json.loads(out_json.read_text(encoding="utf-8"))
         self.assertTrue(payload["passed"])
         self.assertEqual(payload["total_models"], 7)
-        self.assertEqual(payload["tiers_requested"], ["ir", "emulator", "c_sw", "xsim"])
+        self.assertEqual(payload["tiers_requested"], ["ir", "emulator"])
 
 
 if __name__ == "__main__":

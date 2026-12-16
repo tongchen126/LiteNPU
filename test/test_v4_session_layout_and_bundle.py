@@ -519,7 +519,7 @@ int main(int argc, char **argv)
         work.mkdir(parents=True)
 
         def make_hw_dir(name: str, *, cable_csr: str | None = None, cable_manifest: str | None = None,
-                        bitstream: bool = True) -> Path:
+                        bitstream: bool = True, boot_rom: bool = False) -> Path:
             d = work / name
             d.mkdir()
             rows = [
@@ -536,7 +536,8 @@ int main(int argc, char **argv)
             if cable_csr is not None:
                 rows.append(f"constant,litenpu_jtag_cable,{cable_csr},,")
             (d / "csr.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
-            (d / "litenpu_scheduler_fw.bin").write_bytes(b"\x13\x00\x00\x00" * 16)
+            if boot_rom:
+                (d / "pcie_boot_rom.bin").write_bytes(b"\x05\x00\x00\x00" * 16)
             if bitstream:
                 (d / "fpga.bit").write_bytes(b"\x00" * 64)
             if cable_manifest is not None:
@@ -552,13 +553,26 @@ int main(int argc, char **argv)
             return man, buf.getvalue()
 
         # 1. `csr.csv` constant `litenpu_jtag_cable` -> manifest `jtag_cable`, `defaults.cable`, helper commands.
-        man, out = build(make_hw_dir("hw_csr", cable_csr="ft2232"), "b_csr")
+        man, out = build(make_hw_dir("hw_csr", cable_csr="ft2232", boot_rom=True), "b_csr")
         self.assertEqual(man["jtag_cable"], "ft2232")
         self.assertEqual(man["defaults"]["cable"], "ft2232")
+        self.assertEqual(
+            set(man["files"].keys()),
+            {"payload", "bitstream", "spi_bitstream", "bios", "boot_rom", "csr_csv"},
+        )
+        self.assertEqual(man["files"]["boot_rom"], "pcie_boot_rom.bin")
+        self.assertTrue((work / "b_csr" / "pcie_boot_rom.bin").is_file())
+        for legacy_name in ("boot.bin", "job_table.bin", "boot.json", "litenpu_scheduler_fw.bin"):
+            self.assertFalse(
+                (work / "b_csr" / legacy_name).exists(),
+                f"bundle must not emit legacy file {legacy_name}",
+            )
         on_disk = json.loads((work / "b_csr" / "bundle_manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(on_disk["jtag_cable"], "ft2232")
+        self.assertEqual(on_disk["files"], man["files"])
         self.assertIn("openFPGALoader -c ft2232 ", out)
-        self.assertIn("--load-bitstream --cable ft2232", out)
+        self.assertIn("--load --cable ft2232", out)
+        self.assertNotIn("--load-bitstream", out)
         self.assertNotIn("digilent_hs2", out)
 
         # 2. `hw_manifest.json` `jtag_cable` (copied there by `deploy/build_hw.py`).
@@ -604,8 +618,18 @@ int main(int argc, char **argv)
         self.assertIsNone(man["files"]["bitstream"])
 
         # 7. A bundle directory itself (carrying `jtag_cable`) can be reused as `--hw-dir`.
-        man, _out = build(work / "b_csr", "b_reuse", firmware_path=work / "b_csr" / "boot.bin")
+        man, _out = build(work / "b_csr", "b_reuse")
         self.assertEqual(man["jtag_cable"], "ft2232")
+        self.assertEqual(man["files"]["boot_rom"], "pcie_boot_rom.bin")
+
+        # 8. Explicit `boot_rom_path` archives the production boot ROM as `pcie_boot_rom.bin`.
+        ext_boot_rom = work / "external_boot_rom.bin"
+        ext_boot_rom.write_bytes(b"\xAA" * 128)
+        man, _out = build(
+            make_hw_dir("hw_bootrom_arg", cable_csr="ft2232"), "b_bootrom_arg", boot_rom_path=ext_boot_rom,
+        )
+        self.assertEqual(man["files"]["boot_rom"], "pcie_boot_rom.bin")
+        self.assertEqual((work / "b_bootrom_arg" / "pcie_boot_rom.bin").read_bytes(), ext_boot_rom.read_bytes())
 
 
 if __name__ == "__main__":

@@ -155,9 +155,6 @@ static inline uint32_t litenpu_pack_addr_space_cfg(
 #define LITENPU_PAD64_EXTRA_BYTES  64u
 #endif
 
-#define LITENPU_JOB_MAGIC       0x424A584Cu /* "LXJB" */
-#define LITENPU_JOB_ABI_VERSION 2u
-
 /* Explicit data types (matches litenpu.common.DType) */
 #ifndef LITENPU_DTYPE_DEFINED
 #define LITENPU_DTYPE_DEFINED
@@ -324,57 +321,8 @@ typedef enum {
     LITENPU_SOURCE_EMBEDDED_C_ARRAY = 0,
     LITENPU_SOURCE_HOST_UPLOAD      = 1,
     LITENPU_SOURCE_SPI_FLASH_MMAP   = 2,
-    LITENPU_SOURCE_SDCARD_FAT32     = 3,
-    LITENPU_SOURCE_SERIAL_UART      = 4
+    LITENPU_SOURCE_SDCARD_FAT32     = 3
 } litenpu_model_source_t;
-
-/* Framed runtime UART hot-load & scheduler control protocol ("LXSL") constants */
-#define LITENPU_SERIAL_SYNC             0x4C58534Cu /* "LXSL" */
-#define LITENPU_SERIAL_CMD_PING         0x01u
-#define LITENPU_SERIAL_CMD_LOAD_PKG     0x02u
-#define LITENPU_SERIAL_CMD_LOAD_IN      0x03u
-#define LITENPU_SERIAL_CMD_RUN          0x04u
-#define LITENPU_SERIAL_ACK              0x06u
-#define LITENPU_SERIAL_CMD_WRITE_MEM    0x10u
-#define LITENPU_SERIAL_CMD_READ_MEM     0x11u
-#define LITENPU_SERIAL_CMD_ADD_JOB      0x12u
-#define LITENPU_SERIAL_CMD_REMOVE_JOB   0x13u
-#define LITENPU_SERIAL_CMD_QUERY_STATUS 0x14u
-#define LITENPU_SERIAL_CMD_SET_TABLE    0x15u
-#define LITENPU_SERIAL_NAK              0x15u
-#define LITENPU_SERIAL_CMD_REBOOT       0x1Fu
-#define LITENPU_SERIAL_CMD_REPLY        0x80u
-
-/* Job scheduler slot states (matches litenpu.common.JobState) */
-typedef enum {
-    LITENPU_JOB_FREE      = 0,
-    LITENPU_JOB_WRITING   = 1,
-    LITENPU_JOB_PENDING   = 2,
-    LITENPU_JOB_RUNNING   = 3,
-    LITENPU_JOB_DONE      = 4,
-    LITENPU_JOB_ERROR     = 5,
-    LITENPU_JOB_CANCELLED = 6
-} litenpu_job_state_t;
-
-/* Job descriptor flags (matches litenpu.common.JobFlags) */
-#define LITENPU_JOB_FLAG_NONE        0u
-#define LITENPU_JOB_FLAG_AUTO_FREE   (1u << 0)
-#define LITENPU_JOB_FLAG_NO_CMD_RING (1u << 1)
-#define LITENPU_JOB_FLAG_MULTI_IO    (1u << 2) /* Job uses multi-input/output pointer tables (consumers added in later phases) */
-
-/*
- * Scheduler console telemetry & profiling verbosity levels (matches litenpu.common.SchedDebugLevel):
- *   LITENPU_SCHED_DEBUG_SILENT  = Suppress all boot/stage/telemetry text output (pure binary LXSL)
- *   LITENPU_SCHED_DEBUG_INFO    = Default stage transitions, completion progress & bottleneck summary
- *   LITENPU_SCHED_DEBUG_PROFILE = Verbose per-layer shape, tile utilization & cycle/stall profiler
- */
-#define LITENPU_SCHED_DEBUG_SILENT  0
-#define LITENPU_SCHED_DEBUG_INFO    1
-#define LITENPU_SCHED_DEBUG_PROFILE 2
-
-#ifndef LITENPU_SCHED_DEBUG
-#define LITENPU_SCHED_DEBUG LITENPU_SCHED_DEBUG_INFO
-#endif
 
 /*
  * `litenpu_pkg_header_t.flags` layout (matches litenpu.common.PackageHeader):
@@ -680,53 +628,11 @@ static inline int litenpu_io_binding_storage_bytes(const litenpu_pkg_io_binding_
 
 #endif /* !LITENPU_PKG_IO_HELPERS_DEFINED */
 
-/* 64-byte DDR job scheduler table header (matches litenpu.common.JobTableHeader; slots at offset 64) */
-typedef struct __attribute__((packed)) {
-    uint32_t magic;               /*  0: 0x424A584C ("LXJB") */
-    uint32_t abi_version;         /*  4: 2 */
-    uint32_t capacity;            /*  8: Number of 64B job slots at byte offset 64 */
-    int32_t  boot_pending;        /* 12: Pre-staged pending jobs on boot (moved to sched_pending CSR once) */
-    uint32_t default_arena_addr;  /* 16: Default 64B-aligned DDR arena address */
-    uint32_t default_arena_bytes; /* 20: Default arena size in bytes */
-    int32_t  active_slot;         /* 24: Currently RUNNING slot index (-1 when idle) */
-    int32_t  active_job_id;       /* 28: Currently RUNNING job_id (-1 when idle) */
-    uint32_t next_seq;            /* 32: Monotonic FIFO sequence counter */
-    uint32_t completed_jobs;      /* 36: Cumulative DONE count */
-    uint32_t failed_jobs;         /* 40: Cumulative ERROR count */
-    uint32_t cancelled_jobs;      /* 44: Cumulative CANCELLED count */
-    uint32_t flags;               /* 48: Reserved flags */
-    uint32_t reserved0;           /* 52 */
-    uint32_t reserved1;           /* 56 */
-    uint32_t reserved2;           /* 60 */
-} litenpu_job_table_t;
-
-/* 64-byte per-job scheduler slot descriptor (matches litenpu.common.JobDesc) */
-typedef struct __attribute__((packed)) {
-    uint32_t job_id;          /*  0: Caller job identifier */
-    uint8_t  state;           /*  4: litenpu_job_state_t */
-    int8_t   priority;        /*  5: Higher priority runs first; ties FIFO by submit_seq */
-    uint16_t flags;           /*  6: LITENPU_JOB_FLAG_* */
-    uint32_t submit_seq;      /*  8: Assigned monotonic sequence number */
-    uint32_t pkg_addr;        /* 12: 64B-aligned DDR address of litenpu_pkg.bin */
-    uint32_t pkg_bytes;       /* 16: Package buffer bytes (bound for validation/CRC; must be >= 64, 0 is rejected with PKG_TRUNCATED) */
-    uint32_t input_addr;      /* 20: Input tensor DDR address */
-    uint32_t output_addr;     /* 24: Output tensor DDR address */
-    uint32_t arena_addr;      /* 28: Per-job 64B-aligned arena address (0 = use table default) */
-    uint32_t arena_bytes;     /* 32: Per-job arena bytes (0 = use table default) */
-    uint32_t max_k_chunk;     /* 36: Optional K-chunk override (0 = default) */
-    int32_t  result_rc;       /* 40: Completion return code */
-    uint32_t cpu_cycles;      /* 44: Elapsed soft-core cycles */
-    uint64_t hw_cycles;       /* 48: Elapsed TileEngine cycles */
-    uint64_t hw_stall_cycles; /* 56: Elapsed TileEngine stall cycles */
-} litenpu_job_desc_t;
-
 #if defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
 _Static_assert(sizeof(litenpu_pkg_header_t)       == 64, "litenpu_pkg_header_t must be 64 bytes");
 _Static_assert(sizeof(litenpu_layer_desc_t)       == 64, "litenpu_layer_desc_t must be 64 bytes");
 _Static_assert(sizeof(litenpu_channel_epilogue_t) == 12, "litenpu_channel_epilogue_t must be 12 bytes");
 _Static_assert(sizeof(litenpu_pkg_io_binding_t)   == 64, "litenpu_pkg_io_binding_t must be 64 bytes");
-_Static_assert(sizeof(litenpu_job_table_t)        == 64, "litenpu_job_table_t must be 64 bytes");
-_Static_assert(sizeof(litenpu_job_desc_t)         == 64, "litenpu_job_desc_t must be 64 bytes");
 #endif
 
 #ifdef __cplusplus

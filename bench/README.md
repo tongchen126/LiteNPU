@@ -2,6 +2,8 @@
 
 `litenpu.bench` is the **100% board-agnostic** performance profiling, bottleneck analysis, and quantized model accuracy evaluation framework for **LiteNPU** (coupled to hardware exclusively via `--hw-dir` / `--bundle` / `csr.csv` / `hw_manifest.json` — zero `targets/` imports).
 
+> **Phase 3B clean tree:** benchmark execution uses the retained `emulator` backend by default. Deployment bundles contain production artifacts (bitstream, optional BIOS/boot ROM, `csr.csv`, models, optional `payload.bin`, `bundle_manifest.json`); the production PCIe boot ROM source remains under `software/pcie_boot_rom/`. Clean-build bitstreams and `.pkg.bin` packages must come from the current tree (no pre-3B compatibility), and device URIs are canonical (`npu://`, `baremetal://`; test-only opt-in `mock://`).
+
 ---
 
 ## 1. Modular Subpackage Layout
@@ -9,11 +11,11 @@
 ```text
 bench/
 ├── README.md                   # Architecture & CLI reference (this file)
-├── run_hw_test.py              # [File 3] Standard FPGA bundle verifier & LXSL job telemetry runner
-├── analyze_bottlenecks.py      # Multi-suite bottleneck, W4A8 scaling, CommandRing A/B & ablation CLI
+├── run_hw_test.py              # [File 3] Deployment bundle preflight, GoldenTileEmulator checks & cycle/GOPS report
+├── analyze_bottlenecks.py      # Level 1–3 model benchmark and offline roofline/bottleneck CLI
 ├── workloads.py                # Parametric synthetic `.pkg.bin` & Phase 1–4 ONNX microbenchmark builders
-├── profiler/                   # `[SCHED]` UART log parser, cycle decomposition, Roofline & XADC helpers
-│   ├── log_parser.py           # `MODEL_INIT` / `DONE` / per-layer `[SCHED]` parser & dual-clock (`sys`/`npu`) split
+├── profiler/                   # Generic cycle-share decomposition, analytical Roofline & XADC helpers
+│   ├── log_parser.py           # Generic cycle-share decomposition helper (`decompose_job_cycle_shares`, dual-clock `sys`/`npu` split)
 │   └── roofline.py             # Analytical `TileEngine` + `CommandRing` cycle model (`npu_clk_freq`) & K-sweep regression
 ├── bottlenecks/                # Operator microbenchmarks, W4A8 scaling, CommandRing A/B & HWFeature ablation
 │   └── suites.py               # Reusable cross-backend bottleneck & CommandRing ON-vs-OFF A/B helpers
@@ -21,7 +23,7 @@ bench/
 │   ├── datasets.py             # Offline-resilient MNIST 28x28, Natural-Scene RGB 16x16x3 & Token-Motif datasets
 │   ├── trainers.py             # Pure-NumPy trainers, percentile QDQ calibrators, W4A8/MatMulNBits exporters
 │   └── zoo.py                  # 10 trained/calibrated models across Level 1, Level 2, and Level 3
-└── runners/                    # Unified cross-backend (`emulator`, `c_sw`, `fpga`) runner & JSON/MD reporter
+└── runners/                    # Unified `emulator` backend runner & JSON/MD reporter
     ├── runner.py               # `run_benchmark_suite` (`0-ULP` parity + Task Accuracy + Roofline GOPS)
     ├── reporter.py             # Structured JSON + GitHub-Flavored Markdown table generator
     └── cli.py                  # Standalone CLI (`python3 bench/runners/cli.py`)
@@ -50,36 +52,44 @@ All models and datasets are deterministically trained/calibrated in pure NumPy/O
 
 ## 3. Quickstart Commands
 
-### Pure-Software Cross-Backend Evaluation (`emulator` + `c_sw`, No FPGA Required)
+### Emulator Accuracy & Performance Suite (No FPGA Required)
+
 ```sh
 python3 bench/runners/cli.py \
-  --backends emulator,c_sw \
+  --backends emulator \
   --levels 1,2,3 \
   --num-samples 24 \
-  --compare-cmd-ring \
-  --output-dir build/bench_sw_report
+  --output-dir build/bench_report
 ```
 
-### Hardware Evaluation (`emulator` + `c_sw` + `fpga`)
+Pass `--hw-dir build/hw/my_board` to evaluate against a board build's exact tile geometry and `HWFeature` mask instead of the default `--features FULL` config. The CLI reports 0-ULP parity, task accuracy, and analytical roofline telemetry in JSON and Markdown.
 
-Use an artifact directory from a target that supports UART serial boot and the `LXSL` scheduler. In this example, `HW_DIR` points to that directory, `UART_PORT` and `UART_BAUD` match the target, and `--cable` optionally overrides the `openFPGALoader` programmer (default: `jtag_cable` from the target's `hw_manifest.json` / `csr.csv`). Omit `--load` if you have already programmed the FPGA.
+### Deployment Bundle Preflight & Hardware Telemetry
+
+Use a production bundle from `deploy/bundle.py` (`fpga.bit`, optional `bios.bin` / `pcie_boot_rom.bin`, `csr.csv`, models, optional `payload.bin`, `bundle_manifest.json`). `--cable` optionally overrides the `openFPGALoader` programmer (default: `jtag_cable` from the bundle manifest / `hw_manifest.json` / `csr.csv`); add `--load` to program the bundle bitstream into volatile SRAM. Omit `--load` if you have already programmed the FPGA.
 
 ```sh
-python3 bench/runners/cli.py \
-  --backends emulator,c_sw,fpga \
-  --levels 1,2,3 \
-  --hw-dir "${HW_DIR:?Set HW_DIR to the hardware artifact directory, for example build/hw_bundle}" \
-  --port "${UART_PORT:?Set UART_PORT to your serial port, for example <serial-device>}" --baud "${UART_BAUD:-115200}" \
-  --compare-cmd-ring \
-  --load \
-  --output-dir build/bench_fpga_report
+python3 bench/run_hw_test.py \
+  --bundle build/bundles/my_board \
+  --uri npu:// \
+  --out-json build/bench/my_board_report.json
 ```
 
-### Multi-Bitstream Operator, `W4A8` Scaling & Roofline Bottleneck Analyzer
+`run_hw_test.py` validates `bundle_manifest.json` artifacts, checks hardware capability metadata, reconstructs expected outputs with `GoldenTileEmulator`, and records preflight/cycle/GOPS metadata. Use canonical `npu://` or `baremetal://` (`mock://` is test-only and requires `--allow-mock`). Without `--bundle`, the tool can assemble a benchmark bundle from `--hw-dir` / `--csr-csv` (or `--onnx`), and `--bundle-only` stops after bundle assembly and preflight.
+
+### Model Suite & Offline Roofline Analysis
+
 ```sh
 python3 bench/analyze_bottlenecks.py \
-  --suite step10 \
-  --hw-builds-dir build/hw_builds \
-  --work-dir build/perf_analysis \
-  --port "${UART_PORT:?Set UART_PORT to your serial port, for example <serial-device>}" --baud "${UART_BAUD:-115200}"
+  --suite models \
+  --backends emulator \
+  --levels 1,2,3 \
+  --work-dir build/perf_analysis
+
+python3 bench/analyze_bottlenecks.py \
+  --suite roofline \
+  --features FULL \
+  --work-dir build/perf_analysis
 ```
+
+`--suite models` runs the Level 1–3 accuracy/performance suite (`emulator` only). `--suite roofline` produces offline static workload profiles and analytical TileEngine roofline ceilings without board hardware.

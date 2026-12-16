@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Freestanding, thread-safe, per-core ABI v3 `HWTileDesc` tile math executor
- * for `backend_mock.c` (0-ULP bit-exact with RTL and `litenpu_hal_sw.c`).
+ * for `backend_mock.c` (0-ULP bit-exact with RTL/reference emulator).
  */
 
 #ifndef LITENPU_MOCK_TILE_EXEC_H

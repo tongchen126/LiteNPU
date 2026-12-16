@@ -20,28 +20,27 @@ from litenpu.common import (
     IO_PREPACK_NONE,
     LITENPU_ABI_VERSION,
     LITENPU_HW_ABI_VERSION,
-    LITENPU_JOB_ABI_VERSION,
-    LITENPU_JOB_MAGIC,
     LITENPU_PKG_ABI_VERSION,
     LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
     LITENPU_PKG_MAGIC,
     PKG_FLAGS_SIMD_K_SHIFT,
     ActType,
+    AddrSpaceID,
+    ChannelEpilogue,
+    DescOpcode,
     DType,
+    HWTileDesc,
     HardwareConfig,
     HWFeature,
-    JobDesc,
-    JobFlags,
-    JobState,
-    JobTableHeader,
     LayerDesc,
     LayerFlags,
+    ModelSource,
     OpType,
     PackageHeader,
     PackageIOBinding,
     compute_crc32,
     get_build_dir,
-    pack_job_table,
+    pack_addr_space_cfg,
     pack_package_flags,
     pack_package_io_bindings,
     prepack_io_bytes,
@@ -54,7 +53,6 @@ from litenpu.common import (
     package_trailer_offset,
     quantize_multiplier,
     requantize_int32,
-    unpack_job_table,
 )
 
 
@@ -119,6 +117,11 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual(unpacked.abi_version, LITENPU_PKG_ABI_VERSION)
         self.assertEqual(unpacked, hdr)
 
+        epi = ChannelEpilogue(effective_bias=-123, mult=0x12345678, rshift=7, w_zp=-5)
+        epi_bytes = epi.pack()
+        self.assertEqual(len(epi_bytes), 12)
+        self.assertEqual(ChannelEpilogue.unpack(epi_bytes), epi)
+
     def test_pkg_abi_is_decoupled_from_hw_abi(self):
         self.assertEqual(LITENPU_HW_ABI_VERSION, 3)
         self.assertEqual(LITENPU_ABI_VERSION, LITENPU_HW_ABI_VERSION)  # legacy alias for CSR / hw-caps checks
@@ -126,6 +129,15 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual(LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED, 4)
         self.assertEqual(PackageHeader().abi_version, LITENPU_PKG_ABI_VERSION)
         self.assertEqual(HardwareConfig().abi_version, LITENPU_HW_ABI_VERSION)
+        self.assertEqual(
+            {member.name: int(member) for member in ModelSource},
+            {
+                "EMBEDDED_C_ARRAY": 0,
+                "HOST_UPLOAD": 1,
+                "SPI_FLASH_MMAP": 2,
+                "SDCARD_FAT32": 3,
+            },
+        )
         # Previous package ABI v4 remains accepted for old-package fallback.
         legacy_v4 = bytearray(PackageHeader().pack())
         legacy_v4[4:8] = (4).to_bytes(4, "little")
@@ -283,59 +295,6 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual(GoldenTileEmulator(wild_pkg).simd_k, 8)
         self.assertEqual(GoldenTileEmulator(wild_pkg, hw_config=HardwareConfig(simd_k=4)).simd_k, 4)
 
-    def test_job_flag_multi_io(self):
-        self.assertEqual(int(JobFlags.MULTI_IO), 4)
-
-    def test_job_table_and_desc_binary_roundtrip(self):
-        j0 = JobDesc(
-            job_id          = 101,
-            state           = int(JobState.PENDING),
-            priority        = 7,
-            flags           = int(JobFlags.AUTO_FREE),
-            submit_seq      = 0,
-            pkg_addr        = 0x40100000,
-            pkg_bytes       = 8192,
-            input_addr      = 0x40200000,
-            output_addr     = 0x40201000,
-            arena_addr      = 0x40080000,
-            arena_bytes     = 65536,
-            max_k_chunk     = 32,
-            result_rc       = 0,
-            cpu_cycles      = 12345,
-            hw_cycles       = 9876543210,
-            hw_stall_cycles = 4321,
-        )
-        raw_j0 = j0.pack()
-        self.assertEqual(len(raw_j0), 64)
-        self.assertEqual(JobDesc.unpack(raw_j0), j0)
-
-        thdr = JobTableHeader(
-            capacity            = 8,
-            boot_pending        = 1,
-            default_arena_addr  = 0x40080000,
-            default_arena_bytes = 0x00080000,
-            active_slot         = -1,
-            active_job_id       = -1,
-            next_seq            = 1,
-            completed_jobs      = 3,
-            failed_jobs         = 0,
-            cancelled_jobs      = 1,
-        )
-        raw_hdr = thdr.pack()
-        self.assertEqual(len(raw_hdr), 64)
-        unpacked_hdr = JobTableHeader.unpack(raw_hdr)
-        self.assertEqual(unpacked_hdr.magic, LITENPU_JOB_MAGIC)
-        self.assertEqual(unpacked_hdr.abi_version, LITENPU_JOB_ABI_VERSION)
-        self.assertEqual(unpacked_hdr, thdr)
-
-        tbl_blob = pack_job_table(thdr, [j0], capacity=8)
-        self.assertEqual(len(tbl_blob), (1 + 8) * 64)
-        got_hdr, got_slots = unpack_job_table(tbl_blob)
-        self.assertEqual(got_hdr, thdr)
-        self.assertEqual(len(got_slots), 8)
-        self.assertEqual(got_slots[0], j0)
-        self.assertEqual(got_slots[1].state, int(JobState.FREE))
-
     def test_c_header_abi_matches_python_structs(self):
         gcc = os.environ.get("CC") or shutil.which("riscv64-unknown-elf-gcc") or shutil.which("gcc")
         if gcc is None:
@@ -344,7 +303,7 @@ class TestCommonABI(unittest.TestCase):
         test_dir = os.path.dirname(os.path.abspath(__file__))
         inc_dir  = os.path.abspath(os.path.join(test_dir, "..", "software", "include"))
         src      = os.path.join(test_dir, "c_fixtures", "abi_check.c")
-        base_tmp = get_build_dir("test_tmp")
+        base_tmp = get_build_dir("refactor", "P3B", "test_t4", "test_common_abi")
         base_tmp.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=str(base_tmp)) as tmp:
             obj = os.path.join(tmp, "abi_check.o")
@@ -363,7 +322,7 @@ class TestCommonABI(unittest.TestCase):
         sw_inc   = os.path.abspath(os.path.join(test_dir, "..", "software", "include"))
         drv_inc  = get_driver_include_dir()
         int_inc  = get_driver_internal_include_dir()
-        base_tmp = get_build_dir("test_tmp")
+        base_tmp = get_build_dir("refactor", "P3B", "test_t4", "test_common_abi")
         base_tmp.mkdir(parents=True, exist_ok=True)
 
         assert_block = (
@@ -428,15 +387,22 @@ class TestCommonABI(unittest.TestCase):
 
     def test_hw_tile_desc_dataclass_replace_and_desc_meta_compat(self):
         from dataclasses import fields, is_dataclass, replace
-        from litenpu.common import HWTileDesc, pack_addr_space_cfg
 
         self.assertTrue(is_dataclass(HWTileDesc))
         self.assertEqual(len(fields(HWTileDesc)), 16)
+        self.assertEqual(HWTileDesc.SIZE_BYTES, 64)
         d0 = HWTileDesc(
             flags=0x11, in_base=0x400, weight_base=0x800, epi_base=0x1000, out_base=0x2000,
             in_row_stride=16, out_row_stride=16, k_len=16, quant_cfg=0x100,
             addr_space_cfg=pack_addr_space_cfg(in_space=3, weight_space=1, epi_space=5, out_space=7),
         )
+        raw0 = d0.pack()
+        self.assertEqual(len(raw0), 64)
+        self.assertEqual(int.from_bytes(raw0[0:4], "little"), d0.flags)
+        self.assertEqual(int.from_bytes(raw0[12:16], "little"), d0.epi_base)
+        self.assertEqual(int.from_bytes(raw0[60:64], "little"), d0.addr_space_cfg)
+        with self.assertRaises(ValueError):
+            HWTileDesc.unpack(raw0[:63])
         d1 = replace(d0, quant_cfg=0x200, out_base=0x2400)
         self.assertEqual(d1.quant_cfg, 0x200)
         self.assertEqual(d1.out_base, 0x2400)
@@ -445,6 +411,26 @@ class TestCommonABI(unittest.TestCase):
         self.assertEqual(HWTileDesc.unpack(d1.pack()), d1)
         d2 = HWTileDesc(flags=0x22, desc_meta=0xABCD)
         self.assertEqual(d2.addr_space_cfg, 0xABCD)
+
+        set_base = HWTileDesc.make_set_base(AddrSpaceID.INPUT, 0x00000001_00002000, irq_fence=True)
+        self.assertEqual((set_base.in_base, set_base.weight_base), (0x00002000, 0x1))
+        self.assertEqual(
+            set_base.addr_space_cfg,
+            pack_addr_space_cfg(
+                irq_fence=True,
+                op_space_id=int(AddrSpaceID.INPUT),
+                desc_opcode=int(DescOpcode.OP_SET_BASE),
+            ),
+        )
+        nop_fence = HWTileDesc.make_nop_fence(irq_fence=False)
+        self.assertEqual(
+            nop_fence.addr_space_cfg,
+            pack_addr_space_cfg(
+                irq_fence=False,
+                desc_opcode=int(DescOpcode.OP_NOP_FENCE),
+            ),
+        )
+        self.assertEqual(HWTileDesc.unpack(set_base.pack()), set_base)
 
 
 if __name__ == "__main__":

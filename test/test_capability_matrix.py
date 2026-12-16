@@ -4,7 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Phase 2 capability/geometry/diagnostics contract matrix tests.
+"""Phase 2/3B capability/geometry/diagnostics contract matrix tests (Phase 3B clean tree).
 
 Fast host-only tests covering:
   * `compiler.geometry` tile/alignment/W4 group rules vs common/HW caps/headers/RTL;
@@ -95,7 +95,7 @@ def _rel_to_repo(path: Path) -> str:
 class TestCapabilityMatrix(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.work = get_build_dir("refactor", "P2", "test_capability_matrix")
+        cls.work = get_build_dir("refactor", "P3B", "test_t4", "test_capability_matrix")
         cls.work.mkdir(parents=True, exist_ok=True)
         cls.env = get_tool_env(include_vivado=False)
         cls.spec_path = _REPO_ROOT / "spec" / "capability_geometry.json"
@@ -1543,7 +1543,7 @@ class TestCapabilityMatrix(unittest.TestCase):
         )
 
         # Tamper reverse gate under a fixture root/output dir (no repo mutation).
-        base = get_build_dir("refactor", "P2", "test_capability_matrix", "contract_tamper")
+        base = get_build_dir("refactor", "P3B", "test_t4", "test_capability_matrix", "contract_tamper")
         shutil.rmtree(base, ignore_errors=True)
         root = base / "root"
         out = base / "out"

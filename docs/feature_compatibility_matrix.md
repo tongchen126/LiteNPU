@@ -1,8 +1,8 @@
 # Feature Compatibility Matrix
 
-Use this guide to pick the smallest `--features` mask for a model family, see which architectures are verified bit-exact in simulation, and check expected throughput on the reference `16×16 @ 133 MHz` array.
+Use this guide to pick the smallest `--features` mask for a model family, see which architectures are verified bit-exact in host-tier checks, and check expected throughput on the reference `16×16 @ 133 MHz` array.
 
-Every supported row below has a compact ONNX proxy in [`test/model_matrix/`](../test/model_matrix/README.md) compiled for that mask and checked bit-for-bit across software and RTL simulation (extending the architecture study in local `doc/20261211_edge_model_feature_matrix.md`, which isn't shipped in public checkouts).
+Every supported row below has a compact ONNX proxy in [`test/model_matrix/`](../test/model_matrix/README.md) compiled for that mask and checked bit-for-bit across the current host software tiers (`ir` and `emulator`), extending the architecture study in local `doc/20261211_edge_model_feature_matrix.md` (which isn't shipped in public checkouts). RTL simulation and physical-board evidence are deferred to later phases (final board verification is planned for Phase 8) and are not claimed as current evidence here.
 
 > **Note on model accuracy:** A verified row means the architecture's ops map to hardware and run bit-exact—not that every INT8/W4 checkpoint or quantization recipe will meet your task accuracy target.
 
@@ -71,78 +71,80 @@ export/lowering detail, not a new feature bit.
 
 ## 2. Verification method (summary)
 
+> **Phase 3B clean-build status:** host verification uses only the canonical `ir` and `emulator`
+> harness tiers. RTL and hardware/board evidence is deferred to later phases (final board
+> verification is planned for Phase 8) and is not claimed as current here.
+
 - **Proxies, not checkpoints.** Each row has a compact ONNX QDQ proxy that preserves the family's
   operator mix, ranks and layout patterns, scaled down so it compiles and simulates quickly.
 - **Reference geometry:** `tile_m=n=k=16`, `SIMD_K=8`, `LANES_N=8`, 128-bit DMA — the 8×8 array.
-- **Tiers:** `ir` (Graph IR), `emulator` (`GoldenTileEmulator`), `c_sw` (real C99 runtime + SW
-  tile HAL), and compiled Vivado `xsim` (real `TileEngine` + `TensorDMA`). All quantized outputs
-  must be byte-identical.
-- **No Python `migen.sim`:** it is too slow for real graph sizes; the matrix suite rejects it.
-  `xsim` rows run a single deterministic sample; the distribution sweep uses the fast tiers.
+- **Tiers:** `ir` (Graph IR) and `emulator` (`GoldenTileEmulator`). All quantized outputs must be
+  byte-identical. The harness `mockplan` tier is limited to Phase 3A R1 GEMM plans and is not part
+  of the model-matrix sweep.
 - **Gating:** the same package loaded on a reduced mask must be rejected with
-  `LITENPU_ERR_HW_CAPS_MISMATCH` by both the emulator and the C runtime.
+  `LITENPU_ERR_HW_CAPS_MISMATCH` by the emulator.
 
 Reproduce:
 
 ```sh
 source env.sh
-python3 test/model_matrix/run_matrix.py --tiers ir,emulator,c_sw \
-  --work-dir build/model_matrix_sw --out-json build/model_matrix_sw/report.json
+python3 test/model_matrix/run_matrix.py --tiers ir,emulator \
+  --work-dir build/model_matrix --out-json build/model_matrix/report.json
 
-# RTL confirmation for one row per feature class
+# Selective host-tier sweep for representative rows
 python3 test/model_matrix/run_matrix.py \
   --models lenet5_mnist,resnet18,bert_base,vit_b16,yolov8n_w4 \
-  --tiers ir,emulator,c_sw,xsim --work-dir build/model_matrix_xsim
+  --tiers ir,emulator --work-dir build/model_matrix_selective
 ```
 
 ---
 
 ## 3. Verified model matrix
 
-Legend: **Mask** = minimum feature preset; **Verified** lists the simulation tiers that passed bit-exact checks for the proxy; **Est.** is the first-order **16×16 @ 133 MHz** estimate (FPS for CNN rows, inferences/s otherwise; LLM decode tok/s is in [`performance_estimation.md`](performance_estimation.md)). Reference row numbers point to `doc/20261211_edge_model_feature_matrix.md`. **The speed is only an estimate, as actual performance is limited by both the hardware and software stacks.**
+Legend: **Mask** = minimum feature preset; **Verified** lists the host software tiers that passed bit-exact checks for the proxy; **Est.** is the first-order **16×16 @ 133 MHz** estimate (FPS for CNN rows, inferences/s otherwise; LLM decode tok/s is in [`performance_estimation.md`](performance_estimation.md)). Reference row numbers point to `doc/20261211_edge_model_feature_matrix.md`. **The speed is only an estimate, as actual performance is limited by both the hardware and software stacks.**
 
 | # | Family | Representative models | Mask | Proxy graph | Verified | Est. @16×16/133 MHz | Notes |
 |---:|---|---|---|---|---|---:|---|
-| 1 | Linear/MLP | DLinear, N-BEATS | `CORE_BASE` | 2-layer MLP | ir/emu/c_sw/xsim | 5,054 inf/s | Pure GEMM + ReLU; reference row 88 |
-| 2 | Recommender | DLRM, Wide&Deep | `POINTWISE` | Embedding Gather + MLP | ir/emu/c_sw/xsim | 1,917 inf/s | Gather is a DMA2D row gather; row 94 |
-| 3 | Classification | LeNet-5, MNIST-8 | `SPATIAL2D` | Conv/MaxPool/FC | ir/emu/c_sw/xsim | 3,822 FPS | ReLU only; canonical 32² MACs; row 1 |
-| 4 | Classification | MobileNetV1 | `SPATIAL2D` | DW/PW stack | ir/emu/c_sw/xsim | 23.6 FPS | No residual, ReLU; row 4 |
-| 5 | KWS | DS-CNN | `SPATIAL2D` | DW/PW + pool + FC | ir/emu/c_sw/xsim | 915 FPS | Small speech CNN; row 65 |
-| 6 | Classification | VGG16/19 | `SPATIAL2D` | Conv stacks + MaxPool | ir/emu/c_sw/xsim | 1.21 FPS | No pointwise ops required; row 2 |
-| 7 | Classification | ResNet-18/34/50 | `CNN` | Residual stages + GAP | ir/emu/c_sw/xsim | 11.2 FPS | Reference CNN preset; row 3 |
-| 8 | Classification | MobileNetV2 | `CNN` | Inverted residuals | ir/emu/c_sw/xsim | 43.1 FPS | DW + residual Add + ReLU6; row 5 |
-| 9 | Classification | MobileNetV3-S/EfficientNet | `CNN` | MBConv + SE + HardSwish/Swish | ir/emu/c_sw/xsim | 170 / 32.9 FPS | SE broadcast Mul + LUT; rows 6, 8 |
-| 10 | Classification | ShuffleNetV2 | `CNN` | Split branches + Slice/Concat shuffle | ir/emu/c_sw/xsim | 94.1 FPS | Channel permutation via Slice+Concat; row 9 |
-| 11 | Classification | DenseNet-121 | `CNN` | Dense concat blocks | ir/emu/c_sw/xsim | 5.84 FPS | 16-channel-aligned concat; row 11 |
-| 12 | Detection | YOLOv5n/YOLOv5s | `CNN` | SiLU + SPPF + nearest + Concat | ir/emu/c_sw/xsim | 3.39 FPS | 640×640 MACs; row 21 |
-| 13 | Detection | YOLOv8n/s/m, YOLOv10n, YOLO11n | `CNN` | Same neck/SPPF primitives | ir/emu/c_sw/xsim | 3.49 FPS | 640×640 MACs; rows 22–23 |
-| 14 | Detection | YOLOX-Nano/Tiny | `CNN` | Focus Slice/Concat + SPP | ir/emu/c_sw/xsim | 14.8 FPS | 416×416; row 24 |
-| 15 | Detection | SSDLite-MobileNetV3 | `CNN` | DW backbone + multi-scale heads | ir/emu/c_sw/xsim | 22.0 FPS | Stride-preserving feature maps; row 26 |
-| 16 | Segmentation | U-Net (nearest/conv up) | `CNN` | Encoder/decoder + skip Concat | ir/emu/c_sw/xsim | 0.56 FPS | 256×256; row 38 |
-| 17 | Depth | FastDepth | `CNN` | MobileNet encoder + nearest decoder | ir/emu/c_sw/xsim | 33.0 FPS | 224×224; row 99 |
-| 18 | Enhancement | Zero-DCE/++ | `CNN` | Conv stack + long skips | ir/emu/c_sw/xsim | 83.4 FPS | 256×256; row 48 |
-| 19 | Speech ASR | Citrinet | `CNN` | Conv TDS + SE + GAP | ir/emu/c_sw/xsim | 3.40 FPS | ~30 s utterance MACs; row 64 |
-| 20 | NLP | BERT-base/large, RoBERTa, ALBERT | `SEQ_TF` | LayerNorm + MHSA + GELU FFN | ir/emu/c_sw/xsim | 0.45 inf/s | S=128 canonical; row 70 |
-| 21 | NLP | GPT-2 small | `SEQ_TF` | Learned pos + causal MHSA + GELU | ir/emu/c_sw/xsim | 0.32 inf/s | S=128; row 75 |
-| 22 | NLP | T5-small, BART-base | `SEQ_TF` | Additive rel-pos + attention + FFN | ir/emu/c_sw/xsim | 0.66 inf/s | Cross-attention uses the same BMM/softmax; row 76 |
-| 23 | LLM | Llama-3.2-1B, TinyLlama, Qwen2.5-0.5B | `SEQ_TF` | RMSNorm + causal MHSA + SwiGLU | ir/emu/c_sw/xsim | 0.16 inf/s · 4.87 tok/s | UINT8 prefill S=32; row 78 |
-| 24 | LLM | SmolLM2-135M/360M W4 | `SEQ_TF+LOWBIT` | W4 group-quant causal decoder | ir/emu/c_sw/xsim | 2.37 inf/s · 72.16 tok/s | Native W4 LLaMA block; row 77 |
-| 25 | Vision Transformer | ViT-B/16, DeiT-Small | `VIT` | Patch Conv + CLS + MHSA/MLP | ir/emu/c_sw/xsim | 0.58 inf/s | S=197 canonical; row 16 |
-| 26 | ConvNet+LN | ConvNeXt-Tiny/Small | `VIT` | Patch Conv + LN + GELU MLP | ir/emu/c_sw/xsim | 3.05 FPS | 7×7 DW + LayerNorm; row 15 |
-| 27 | Detection | DETR-R50 | `VIT` | ResNet backbone + transformer encoder | ir/emu/c_sw/xsim | 0.17 inf/s | Standard (non-deformable) attention; row 29 |
-| 28 | Speech ASR | Whisper-tiny/base/small | `VIT` | Conv1d front-end + MHSA encoder/decoder | ir/emu/c_sw/xsim | 3.40 inf/s | KV-cache path; row 61 |
-| 29 | Speech | wav2vec2/HuBERT/WavLM-base | `VIT` | Conv feature extractor + MHSA | ir/emu/c_sw/xsim | 1.28 inf/s | k≤10, s≤5 conv; row 62 |
-| 30 | Multimodal | CLIP ViT-B/32 (vision tower) | `VIT` | Coarse patch Conv + attention | ir/emu/c_sw/xsim | 2.32 inf/s | Patch assembly; row 85 |
-| 31 | Time series | PatchTST | `SEQ_TF` | Channel tokens + patches + MHSA | ir/emu/c_sw/xsim | 25.4 inf/s | Reference study says VIT; graph needs only SEQ_TF; row 89 |
-| 32 | Classification | ResNet-18 W4A8 | `CNN+LOWBIT` | Residual CNN with INT4 weights | ir/emu/c_sw/xsim | 20.4 FPS | 2× array rate vs W8; row 3 + W4 |
-| 33 | Detection | YOLOv8n W4A8 | `CNN+LOWBIT` | SPPF/nearest neck + W4 Conv | ir/emu/c_sw/xsim | 6.94 FPS | 640×640; row 22 + W4 |
-| 34 | Vision Transformer | Hybrid ViT W8/W4 | `FULL` | ViT with W4 attention/MLP | ir/emu/c_sw/xsim | 1.16 inf/s | Exercises all four bits; row 16 + W4 |
-| 35 | Classification | SqueezeNet1.1 | `CNN` | Fire modules (squeeze/expand + Concat) | ir/emu/c_sw/xsim | 20.1 FPS | Multi-way Concat; row 10 |
-| 36 | Detection | RetinaNet-R50, FCOS-R50 | `CNN` | Backbone + nearest FPN Concat | ir/emu/c_sw/xsim | 0.45 FPS | Multi-scale FPN; row 27 |
-| 37 | Pose/face | MoveNet, BlazePose, BlazeFace | `CNN` | Two-scale DW backbone + nearest fuse | ir/emu/c_sw/xsim | 71.9 FPS | 17-keypoint head; row 33 |
-| 38 | OCR | PP-OCRv4 det (DBNet) | `CNN` | Conv encoder + nearest FPN decoder | ir/emu/c_sw/xsim | 6.78 FPS | 1-channel probability head; row 54 |
-| 39 | OCR | PP-OCRv4 rec (SVTR-LCNet) | `VIT` | LCNet conv stem + SVTR attention | ir/emu/c_sw/xsim | 49.8 inf/s | CTC-style per-token head; row 55 |
-| 40 | Speech ASR | Conformer (WeNet) | `VIT` | Conv subsampling + transformer encoder | ir/emu/c_sw/xsim | 2.55 inf/s | ~30 s utterance MACs; row 63 |
+| 1 | Linear/MLP | DLinear, N-BEATS | `CORE_BASE` | 2-layer MLP | ir/emulator | 5,054 inf/s | Pure GEMM + ReLU; reference row 88 |
+| 2 | Recommender | DLRM, Wide&Deep | `POINTWISE` | Embedding Gather + MLP | ir/emulator | 1,917 inf/s | Gather is a DMA2D row gather; row 94 |
+| 3 | Classification | LeNet-5, MNIST-8 | `SPATIAL2D` | Conv/MaxPool/FC | ir/emulator | 3,822 FPS | ReLU only; canonical 32² MACs; row 1 |
+| 4 | Classification | MobileNetV1 | `SPATIAL2D` | DW/PW stack | ir/emulator | 23.6 FPS | No residual, ReLU; row 4 |
+| 5 | KWS | DS-CNN | `SPATIAL2D` | DW/PW + pool + FC | ir/emulator | 915 FPS | Small speech CNN; row 65 |
+| 6 | Classification | VGG16/19 | `SPATIAL2D` | Conv stacks + MaxPool | ir/emulator | 1.21 FPS | No pointwise ops required; row 2 |
+| 7 | Classification | ResNet-18/34/50 | `CNN` | Residual stages + GAP | ir/emulator | 11.2 FPS | Reference CNN preset; row 3 |
+| 8 | Classification | MobileNetV2 | `CNN` | Inverted residuals | ir/emulator | 43.1 FPS | DW + residual Add + ReLU6; row 5 |
+| 9 | Classification | MobileNetV3-S/EfficientNet | `CNN` | MBConv + SE + HardSwish/Swish | ir/emulator | 170 / 32.9 FPS | SE broadcast Mul + LUT; rows 6, 8 |
+| 10 | Classification | ShuffleNetV2 | `CNN` | Split branches + Slice/Concat shuffle | ir/emulator | 94.1 FPS | Channel permutation via Slice+Concat; row 9 |
+| 11 | Classification | DenseNet-121 | `CNN` | Dense concat blocks | ir/emulator | 5.84 FPS | 16-channel-aligned concat; row 11 |
+| 12 | Detection | YOLOv5n/YOLOv5s | `CNN` | SiLU + SPPF + nearest + Concat | ir/emulator | 3.39 FPS | 640×640 MACs; row 21 |
+| 13 | Detection | YOLOv8n/s/m, YOLOv10n, YOLO11n | `CNN` | Same neck/SPPF primitives | ir/emulator | 3.49 FPS | 640×640 MACs; rows 22–23 |
+| 14 | Detection | YOLOX-Nano/Tiny | `CNN` | Focus Slice/Concat + SPP | ir/emulator | 14.8 FPS | 416×416; row 24 |
+| 15 | Detection | SSDLite-MobileNetV3 | `CNN` | DW backbone + multi-scale heads | ir/emulator | 22.0 FPS | Stride-preserving feature maps; row 26 |
+| 16 | Segmentation | U-Net (nearest/conv up) | `CNN` | Encoder/decoder + skip Concat | ir/emulator | 0.56 FPS | 256×256; row 38 |
+| 17 | Depth | FastDepth | `CNN` | MobileNet encoder + nearest decoder | ir/emulator | 33.0 FPS | 224×224; row 99 |
+| 18 | Enhancement | Zero-DCE/++ | `CNN` | Conv stack + long skips | ir/emulator | 83.4 FPS | 256×256; row 48 |
+| 19 | Speech ASR | Citrinet | `CNN` | Conv TDS + SE + GAP | ir/emulator | 3.40 FPS | ~30 s utterance MACs; row 64 |
+| 20 | NLP | BERT-base/large, RoBERTa, ALBERT | `SEQ_TF` | LayerNorm + MHSA + GELU FFN | ir/emulator | 0.45 inf/s | S=128 canonical; row 70 |
+| 21 | NLP | GPT-2 small | `SEQ_TF` | Learned pos + causal MHSA + GELU | ir/emulator | 0.32 inf/s | S=128; row 75 |
+| 22 | NLP | T5-small, BART-base | `SEQ_TF` | Additive rel-pos + attention + FFN | ir/emulator | 0.66 inf/s | Cross-attention uses the same BMM/softmax; row 76 |
+| 23 | LLM | Llama-3.2-1B, TinyLlama, Qwen2.5-0.5B | `SEQ_TF` | RMSNorm + causal MHSA + SwiGLU | ir/emulator | 0.16 inf/s · 4.87 tok/s | UINT8 prefill S=32; row 78 |
+| 24 | LLM | SmolLM2-135M/360M W4 | `SEQ_TF+LOWBIT` | W4 group-quant causal decoder | ir/emulator | 2.37 inf/s · 72.16 tok/s | Native W4 LLaMA block; row 77 |
+| 25 | Vision Transformer | ViT-B/16, DeiT-Small | `VIT` | Patch Conv + CLS + MHSA/MLP | ir/emulator | 0.58 inf/s | S=197 canonical; row 16 |
+| 26 | ConvNet+LN | ConvNeXt-Tiny/Small | `VIT` | Patch Conv + LN + GELU MLP | ir/emulator | 3.05 FPS | 7×7 DW + LayerNorm; row 15 |
+| 27 | Detection | DETR-R50 | `VIT` | ResNet backbone + transformer encoder | ir/emulator | 0.17 inf/s | Standard (non-deformable) attention; row 29 |
+| 28 | Speech ASR | Whisper-tiny/base/small | `VIT` | Conv1d front-end + MHSA encoder/decoder | ir/emulator | 3.40 inf/s | KV-cache path; row 61 |
+| 29 | Speech | wav2vec2/HuBERT/WavLM-base | `VIT` | Conv feature extractor + MHSA | ir/emulator | 1.28 inf/s | k≤10, s≤5 conv; row 62 |
+| 30 | Multimodal | CLIP ViT-B/32 (vision tower) | `VIT` | Coarse patch Conv + attention | ir/emulator | 2.32 inf/s | Patch assembly; row 85 |
+| 31 | Time series | PatchTST | `SEQ_TF` | Channel tokens + patches + MHSA | ir/emulator | 25.4 inf/s | Reference study says VIT; graph needs only SEQ_TF; row 89 |
+| 32 | Classification | ResNet-18 W4A8 | `CNN+LOWBIT` | Residual CNN with INT4 weights | ir/emulator | 20.4 FPS | 2× array rate vs W8; row 3 + W4 |
+| 33 | Detection | YOLOv8n W4A8 | `CNN+LOWBIT` | SPPF/nearest neck + W4 Conv | ir/emulator | 6.94 FPS | 640×640; row 22 + W4 |
+| 34 | Vision Transformer | Hybrid ViT W8/W4 | `FULL` | ViT with W4 attention/MLP | ir/emulator | 1.16 inf/s | Exercises all four bits; row 16 + W4 |
+| 35 | Classification | SqueezeNet1.1 | `CNN` | Fire modules (squeeze/expand + Concat) | ir/emulator | 20.1 FPS | Multi-way Concat; row 10 |
+| 36 | Detection | RetinaNet-R50, FCOS-R50 | `CNN` | Backbone + nearest FPN Concat | ir/emulator | 0.45 FPS | Multi-scale FPN; row 27 |
+| 37 | Pose/face | MoveNet, BlazePose, BlazeFace | `CNN` | Two-scale DW backbone + nearest fuse | ir/emulator | 71.9 FPS | 17-keypoint head; row 33 |
+| 38 | OCR | PP-OCRv4 det (DBNet) | `CNN` | Conv encoder + nearest FPN decoder | ir/emulator | 6.78 FPS | 1-channel probability head; row 54 |
+| 39 | OCR | PP-OCRv4 rec (SVTR-LCNet) | `VIT` | LCNet conv stem + SVTR attention | ir/emulator | 49.8 inf/s | CTC-style per-token head; row 55 |
+| 40 | Speech ASR | Conformer (WeNet) | `VIT` | Conv subsampling + transformer encoder | ir/emulator | 2.55 inf/s | ~30 s utterance MACs; row 63 |
 
 > Rows 35–40 extend the catalog to multi-scale detection, pose/face, OCR and Conformer-style
 > speech, so every supported category in the reference study has at least one simulated proxy.
@@ -200,20 +202,18 @@ The executable, maintained subset is the table above and `test/model_matrix/`.
 
 ## 5. Verification evidence snapshot
 
-Verified on 2026-12-14 with the **verification** geometry: reference `16×16×16` tile /
-`SIMD_K=8` / `LANES_N=8`. The *throughput estimates* in §3 use a different, wider
-**estimation** geometry (`SIMD_K=LANES_N=16` @ 133 MHz, see
-[`performance_estimation.md`](performance_estimation.md)); the two must not be conflated.
+Host-tier results use the **verification** geometry: reference `16×16×16` tile / `SIMD_K=8` /
+`LANES_N=8`. The *throughput estimates* in §3 use a different, wider **estimation** geometry
+(`SIMD_K=LANES_N=16` @ 133 MHz, see [`performance_estimation.md`](performance_estimation.md));
+the two must not be conflated.
 
-- **Software tiers** (`ir`, `emulator`, `c_sw`): **41/41 rows pass**, 74,808 checked output bytes
-  bit-exact (0 ULP), with minimality and capability-gating proofs enabled.
-  Command: `python3 test/model_matrix/run_matrix.py --tiers ir,emulator,c_sw` (artifacts under
-  `$LITENPU_BUILD_DIR/model_matrix_final_sw2`, default `build/`).
-- **RTL tier** (`xsim`): **41/41 rows pass** with compiled Vivado RTL in addition to the software
-  tiers, 37,404 checked bytes (one deterministic sample per row). The sweep is split by feature
-  mask so one elaborated snapshot is reused across rows; per-row `rtl_cycles`, `rtl_stalls` and
-  `dispatched_tiles` are recorded in the report JSON. Slowest proxy in RTL was `wav2vec2_base`
-  (~1.08 M cycles); smallest was `dlinear_mlp` (~2.3 K cycles).
+- **Current available host tiers** (`ir`, `emulator`): **41/41 rows pass**, 74,808 checked output
+  bytes bit-exact (0 ULP), with minimality and capability-gating proofs enabled.
+  Command: `python3 test/model_matrix/run_matrix.py --tiers ir,emulator` (artifacts under
+  `$LITENPU_BUILD_DIR/model_matrix`, default `build/`).
+- **RTL and board evidence:** deferred to later phases. Final board verification is planned for
+  Phase 8; no current RTL cycle/stall telemetry or physical-board sign-off is claimed by this
+  host-tier snapshot.
 - Evidence is reproducible from the checkout: the runner prints a one-line
   `[MATRIX PASS] models=… checked_bytes=…` summary and writes a machine-readable report with
   `required_features`, `hw_layers`, `glue_layers`, `im2col_layers`, `minimal_mask_ok`,

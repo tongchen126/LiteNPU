@@ -35,11 +35,6 @@ from litenpu.core import (
     WeightUnpacker,
 )
 from test.harness import (
-    LITENPU_ERR_HAL_CFG,
-    LITENPU_ERR_HW_CAPS_MISMATCH,
-    AlignedBuffer,
-    CTileDesc,
-    HostCSWRuntime,
     build_parametric_spatial2d_onnx,
     build_w4a8_comprehensive_onnx,
     select_model_specs,
@@ -53,7 +48,6 @@ class TestHWFeaturesAndGating(unittest.TestCase):
         base.mkdir(parents=True, exist_ok=True)
         cls._tmp = tempfile.TemporaryDirectory(dir=base, prefix="hw_gating_")
         cls.work_dir = Path(cls._tmp.name)
-        cls.c_sw = HostCSWRuntime(cls.work_dir)
 
     @classmethod
     def tearDownClass(cls):
@@ -126,7 +120,7 @@ class TestHWFeaturesAndGating(unittest.TestCase):
         self.assertEqual(unpacked.required_features, HWFeature.VIT)
 
     def test_02_static_subengine_elaboration_and_rtl_hal_cfg_err_gates(self):
-        """Verify sub-engines elaborate iff enabled, and RTL + C HAL reject unauthorized tile configs."""
+        """Verify sub-engines elaborate iff enabled, and RTL rejects unauthorized tile configs."""
         subengine_matrix = [
             ("CORE_BASE", False, False, False, False),
             ("POINTWISE", True,  False, False, False),
@@ -167,21 +161,6 @@ class TestHWFeaturesAndGating(unittest.TestCase):
             ("SEQ_TF",    HWOpMode.GEMM,         DType.INT8,  DType.INT8, 0, 0, 1),
         ]
 
-        dummy = AlignedBuffer(512)
-        for preset, op_m, in_dt, w_dt, flut, sp_im, mod_f in probes:
-            cfg = HardwareConfig(tile_m=4, tile_n=4, tile_k=4, simd_k=2, lanes_n=4, dma_bus_width=32, features=preset)
-            td  = CTileDesc(
-                in_base=dummy.addr, weight_base=dummy.addr, epi_base=dummy.addr,
-                in2_base=dummy.addr, lut_base=dummy.addr, out_base=dummy.addr + 256,
-                in_row_stride=4, out_row_stride=4, in2_stride=4, k_len=4,
-                spatial_cfg=(1 << 16) | 1,
-                op_mode=int(op_m), accum_init=1, accum_out=1,
-                in_dtype=int(in_dt), w_dtype=int(w_dt), out_dtype=int(in_dt),
-                fused_lut=flut, spatial_im2col=sp_im, modifier_flag=mod_f,
-            )
-            rc, _, _ = self.c_sw.run_tile(td, cfg=cfg)
-            self.assertEqual(rc, LITENPU_ERR_HAL_CFG, f"C SW HAL accepted illegal {preset} {op_m.name}")
-
         def tb():
             for preset, op_m, in_dt, w_dt, flut, sp_im, mod_f in probes:
                 d = duts[preset]
@@ -219,7 +198,7 @@ class TestHWFeaturesAndGating(unittest.TestCase):
         run_simulation(suite, tb())
 
     def test_03_compile_and_package_hw_caps_mismatch_guards(self):
-        """Verify compile-time `UINT8` guard on `CORE_BASE` and runtime `LITENPU_ERR_HW_CAPS_MISMATCH`."""
+        """Verify compile-time `UINT8` guard on `CORE_BASE` and emulator `HW_CAPS` mismatch guard."""
         u8_model = build_parametric_spatial2d_onnx(in_c=3, in_h=8, in_w=8, act_dtype=DType.UINT8, seed=71)
         u8_path  = self.work_dir / "u8_guard.onnx"
         with open(u8_path, "wb") as f:
@@ -235,7 +214,6 @@ class TestHWFeaturesAndGating(unittest.TestCase):
             bad_cfg = HardwareConfig(features=bad)
             with self.assertRaises(ValueError):
                 GoldenTileEmulator(w4_pkg.pkg_bytes, hw_config=bad_cfg)
-            self.assertEqual(self.c_sw.check_init(w4_pkg.pkg_bytes, bad_cfg), LITENPU_ERR_HW_CAPS_MISMATCH)
 
         # Verify `select_model_specs(compatible_with_hw_features=...)` compiles cleanly across all presets:
         for preset in ("CORE_BASE", "POINTWISE", "CNN", "SEQ_TF", "VIT", "CNN+LOWBIT", "FULL"):

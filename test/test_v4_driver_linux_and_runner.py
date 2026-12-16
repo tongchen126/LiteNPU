@@ -4180,7 +4180,7 @@ int main(void)
         self.assertTrue(assert_o.is_file())
 
     def test_05_backend_npu_dev_uri_and_no_sync_asan_ubsan(self) -> None:
-        """Verify npu://N multi-card URI parsing, /dev/npu0 fallback, and NPU_BIND_NO_SYNC on VRAM."""
+        """Verify canonical npu://N URI parsing, removed `npu_dev://` alias rejection, /dev/npu0 fallback, and NPU_BIND_NO_SYNC on VRAM."""
         cc = _find_compiler("CC", "gcc")
         self.assertIsNotNone(cc, "Host C compiler (CC / gcc) required")
 
@@ -4444,15 +4444,15 @@ int main(void)
     const litenpu_backend_ops_t *ops = litenpu_backend_npu_dev_ops();
     void *bctx = NULL;
 
-    /* 1. URI parser: npu://0 -> /dev/npu, npu://1 -> /dev/npu1, query strip, explicit path, overflow guard */
+    /* 1. URI parser: canonical npu:// only (`npu_dev://` alias rejected), query strip, explicit path, overflow guard */
     assert(npu_dev_parse_uri("npu://", path_buf, sizeof(path_buf)) == LITENPU_OK);
     assert(strcmp(path_buf, "/dev/npu") == 0);
     assert(npu_dev_parse_uri("npu://0", path_buf, sizeof(path_buf)) == LITENPU_OK);
     assert(strcmp(path_buf, "/dev/npu") == 0);
     assert(npu_dev_parse_uri("npu://1", path_buf, sizeof(path_buf)) == LITENPU_OK);
     assert(strcmp(path_buf, "/dev/npu1") == 0);
-    assert(npu_dev_parse_uri("npu_dev://12?cores=1", path_buf, sizeof(path_buf)) == LITENPU_OK);
-    assert(strcmp(path_buf, "/dev/npu12") == 0);
+    assert(npu_dev_parse_uri("npu_dev://12?cores=1", path_buf, sizeof(path_buf)) == LITENPU_ERR_NOT_FOUND);
+    assert(ops->open("npu_dev://0", NULL, &bctx) == LITENPU_ERR_NOT_FOUND && bctx == NULL);
     assert(npu_dev_parse_uri("npu:///dev/npu3?foo=1", path_buf, sizeof(path_buf)) == LITENPU_OK);
     assert(strcmp(path_buf, "/dev/npu3") == 0);
     assert(npu_dev_parse_uri("npu://1", tiny_buf, sizeof(tiny_buf)) == LITENPU_ERR_INVALID_ARG);
@@ -5441,7 +5441,8 @@ int main(int argc, char **argv)
     assert(litenpu_open("npu://99", NULL, &dev) == LITENPU_ERR_INVALID_ARG && dev == NULL);
     assert(litenpu_open_uri("npu://not-a-bdf", NULL, &dev) == LITENPU_ERR_INVALID_ARG && dev == NULL);
     assert(litenpu_open_uri("npu://0000:ff:1f.7", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
-    /* Removed legacy Linux bring-up schemes resolve cleanly to NOT_FOUND. */
+    /* Removed legacy Linux bring-up schemes & NPU backend aliases resolve cleanly to NOT_FOUND. */
+    assert(litenpu_open_uri("npu_dev://0", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
     assert(litenpu_open_uri("uio://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
     assert(litenpu_open_uri("linux_uio://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);
     assert(litenpu_open_uri("devmem://", NULL, &dev) == LITENPU_ERR_NOT_FOUND && dev == NULL);

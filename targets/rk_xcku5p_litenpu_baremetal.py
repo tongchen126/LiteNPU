@@ -245,7 +245,7 @@ class LiteNPUSoC(SoCCore):
         )
         add_litenpu_jtag_cable(self, _JTAG_CABLE)
 
-        # SYSMONE4 (Enabled by default for live die temperature & VCCINT telemetry over LXSL) ------
+        # SYSMONE4 (Enabled by default for live die temperature & VCCINT telemetry) ----------------
         if with_xadc:
             _add_sysmon(self)
 

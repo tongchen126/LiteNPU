@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Userspace backend for the resident Linux NPU character-device kernel driver
- * (`npu://`, `npu_dev://`). Delegates BO allocation, descriptor graph validation,
+ * (`npu://`). Delegates BO allocation, descriptor graph validation,
  * CommandRing submission/batching, cache maintenance, and PLIC/MSI IRQ waiting
  * to kernel ioctls without mmap'ing hardware CSRs or exposing physical DMA
  * addresses.
@@ -290,9 +290,11 @@ static int npu_dev_parse_uri_ex(
     if (uri == NULL || dev_path_out == NULL || cap == 0u) {
         return LITENPU_ERR_INVALID_ARG;
     }
+    if (strncasecmp(uri, "npu://", 6u) != 0) {
+        return LITENPU_ERR_NOT_FOUND;
+    }
 
-    p = strstr(uri, "://");
-    p = (p != NULL) ? (p + 3) : uri;
+    p = uri + 6u;
     q = strchr(p, '?');
     len = (q != NULL) ? (size_t)(q - p) : strlen(p);
     query = (q != NULL) ? (q + 1) : NULL;

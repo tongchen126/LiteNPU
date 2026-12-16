@@ -2,7 +2,7 @@
 
 If you're building a **non-Linux FPGA system** (like a camera, ISP, or industrial vision pipeline) where custom RTL peripherals share a **32-bit Wishbone bus** and DDR/SRAM with a VexRiscv soft core and 1..N `TileEngine` cores, this is the reference setup to start from.
 
-Instead of the standalone `LXSL` UART scheduler, this demo puts three stages together:
+This demo drives the production freestanding `driver/` stack directly from a bare-metal LiteX SoC and puts three stages together:
 
 1. **Hardware POST (`Phase 1`)** — Runs `litenpu_demo_run_all()` across every synthesized `LiteNPUCore`, printing bit-exact verification results, per-core job splits, and measured `GOPS`.
 2. **Model Load & Self-Test (`Phase 2`)** — Loads either your quantized `--onnx` / `.pkg.bin` model from DDR (`model_payload.bin`) or the built-in default model (`generated_default_pkg.h`), and checks its output bit-for-bit against `GoldenTileEmulator`.
@@ -37,7 +37,7 @@ Instead of the standalone `LXSL` UART scheduler, this demo puts three stages tog
 1. **Setup (Firmware)**: Allocates 64B-aligned `in_bo` and `out_bo` in DDR, programs `in_buf_addr`, `out_buf_addr`, `doorbell_wb_addr = CSR_NPU_BRIDGE_DOORBELL_SEQ_ADDR`, `sample_in_bytes`, `sample_out_bytes`, `batch_size`, clears `done_seq = 0`, and sets `svc_ctrl = 1` (`ready`).
 2. **Input Burst (`WRITE_IN`)**: `FPGAImageBatchFeeder` writes `total_in_words = ((batch_size * sample_in_bytes) + 3) >> 2` 32-bit words over Wishbone to `in_buf_addr`.
 3. **Doorbell (`RING_CSR`)**: `FPGAImageBatchFeeder` writes `cur_seq` to `doorbell_wb_addr` (`npu_bridge.doorbell_seq`).
-4. **Inference (Firmware + NPU)**: Firmware sees `doorbell_seq != last_seq`, invalidates the VexRiscv D-Cache via `litenpu_bo_sync(in_bo, LITENPU_SYNC_FROM_DEV)`, runs all `batch_size` frames with `litenpu_runner_run()`, zero-pads any trailing `< 4B` tail, computes `sw_crc`, flushes the D-Cache with `litenpu_bo_sync(out_bo, LITENPU_SYNC_TO_DEV)`, and writes `done_seq = cur_seq`.
+4. **Inference (Firmware + NPU)**: Firmware sees `doorbell_seq != last_seq`, invalidates the VexRiscv D-Cache via `litenpu_bo_sync(dev, in_bo, LITENPU_SYNC_FROM_DEV)`, runs all `batch_size` frames with `litenpu_runner_run()`, zero-pads any trailing `< 4B` tail, computes `sw_crc`, flushes the D-Cache with `litenpu_bo_sync(dev, out_bo, LITENPU_SYNC_TO_DEV)`, and writes `done_seq = cur_seq`.
 5. **Readback & Checksum (`READ_OUT`)**: `FPGAImageBatchFeeder` reads `total_out_words = ((batch_size * sample_out_bytes) + 3) >> 2` words from `out_buf_addr`, computes a 1-cycle-per-word rolling hash:
    ```text
    h_0 = 0x811C9DC5
@@ -148,5 +148,5 @@ To swap `fpga_img_batch_feeder.py` for your real RTL producer:
 
 ## Package I/O Bindings & Raw NHWC Layout
 
-- **`PackageIOBinding` trailer:** `compiler/packer.py` (`compile_onnx_to_package` / `serialize_package`) defaults to `include_io_bindings=True`, appending the 64-byte `litenpu_pkg_io_binding_t` trailer even for 1-in/1-out `.pkg.bin` files. Pass `include_io_bindings=False` only if a legacy bare-metal consumer expects header-only format.
+- **`PackageIOBinding` trailer:** `compiler/packer.py` (`compile_onnx_to_package` / `serialize_package`) defaults to `include_io_bindings=True`, appending the 64-byte `litenpu_pkg_io_binding_t` trailer even for 1-in/1-out `.pkg.bin` files. Pass `include_io_bindings=False` only for an external consumer that expects header-only format.
 - **Zero-copy raw NHWC:** `demo/baremetal/main.c` passes raw quantized DDR buffers straight to `litenpu_runner_run()` / `litenpu_runner_run_multi()` / `litenpu_runner_run_batch_bo()` without host-side transposes (and `litenpu_tensor_view_init()` defaults `layout` to `LITENPU_IO_LAYOUT_RAW`). External FPGA producers writing to `in_buf_addr` should output native hardware-packed NHWC/row-major tensors matching the compiled `.pkg.bin`.

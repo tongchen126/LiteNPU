@@ -14,10 +14,10 @@ For each catalog row the verifier:
 4. (optionally) proves minimality by compiling lower masks and showing they either fail to
    compile, still require missing bits, leave a feature-gated layer on the CPU, or add a soft-core
    `im2col` prepass (`LayerFlags.IM2COL_NEEDED`) that the declared mask removes,
-5. (optionally) proves capability gating: loading the package on a reduced mask must return
-   `LITENPU_ERR_HW_CAPS_MISMATCH`,6. runs `ir` / `emulator` / `c_sw` / `xsim` tiers through the reusable
+5. (optionally) proves capability gating: loading the package on a reduced mask must be
+   rejected by `GoldenTileEmulator` (runtime capability gating is verified separately),
+6. runs the canonical `ir` / `emulator` software tiers through the reusable
    :class:`test.harness.pipeline.VerificationPipeline` and requires 0-ULP byte equality.
-   Python `migen.sim` is deliberately not used: it is too slow for real graph sizes.
 
 Artifacts (ONNX, `.pkg.bin`, report JSON) are written under `build/` only.
 """
@@ -46,7 +46,6 @@ from litenpu.common import (
     get_build_dir,
 )
 from litenpu.compiler import GoldenTileEmulator, compile_onnx_to_package
-from test.harness.backends import LITENPU_ERR_HW_CAPS_MISMATCH
 from test.harness.distributions import CANONICAL_DISTRIBUTIONS, generate_input_suite
 from test.harness.pipeline import VerificationPipeline
 from test.model_matrix.catalog import MatrixModel, get_matrix_catalog, select_matrix_models
@@ -62,10 +61,8 @@ GLUE_OPS: frozenset[OpType] = frozenset({
     OpType.PAD,
 })
 
-#: Tiers supported by this suite.  Python `migen.sim` is deliberately excluded: it is far too
-#: slow for real graph sizes and multi-sample sweeps.  RTL evidence comes from compiled Vivado
-#: `xsim`; fast functional evidence comes from `ir` / `emulator` / `c_sw`.
-MATRIX_TIERS: tuple[str, ...] = ("ir", "emulator", "c_sw", "xsim")
+#: Canonical host software tiers supported by this suite.
+MATRIX_TIERS: tuple[str, ...] = ("ir", "emulator")
 
 #: Mask candidates used for the minimality probe (the six usable presets + LOWBIT/FULL combos).
 PROBE_MASKS: tuple[HWFeature, ...] = (
@@ -225,7 +222,7 @@ def _probe_minimality(proto, model: MatrixModel, verbose: bool,
 def verify_matrix_model(
     model: MatrixModel,
     *,
-    tiers: tuple[str, ...] = ("ir", "emulator", "c_sw"),
+    tiers: tuple[str, ...] = ("ir", "emulator"),
     distributions: tuple[str, ...] = ("uniform", "boundary"),
     work_dir: Path | str | None = None,
     check_minimal: bool = True,
@@ -237,7 +234,7 @@ def verify_matrix_model(
     work_root = Path(work_dir) if work_dir is not None else get_build_dir("model_matrix")
     model_dir = work_root / model.name
     model_dir.mkdir(parents=True, exist_ok=True)
-    # Share one C-runtime build and one xsim snapshot cache per feature/config across rows.
+    # Share one pipeline workspace per feature/config across rows.
     pipeline_dir = work_root / "_pipeline"
     pipeline_dir.mkdir(parents=True, exist_ok=True)
 
@@ -303,7 +300,6 @@ def verify_matrix_model(
 
         # --- Capability gating ------------------------------------------------------------
         if check_gating:
-            pipeline_for_gate = VerificationPipeline(work_dir=pipeline_dir)
             for mask in _lower_masks(model.features):
                 bad_cfg = HardwareConfig(
                     features=mask, tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
@@ -314,19 +310,12 @@ def verify_matrix_model(
                 try:
                     GoldenTileEmulator(compiled.pkg_bytes, hw_config=bad_cfg)
                 except ValueError:
-                    pass
+                    result.gating_masks_rejected += 1
                 else:
                     raise AssertionError(
                         f"GoldenTileEmulator accepted the package on reduced mask "
                         f"0x{int(mask):02x}"
                     )
-                rc = pipeline_for_gate.c_sw.check_init(compiled.pkg_bytes, bad_cfg)
-                if rc != LITENPU_ERR_HW_CAPS_MISMATCH:
-                    raise AssertionError(
-                        f"C runtime litenpu_init returned {rc} on reduced mask "
-                        f"0x{int(mask):02x}, expected {LITENPU_ERR_HW_CAPS_MISMATCH}"
-                    )
-                result.gating_masks_rejected += 1
 
         # --- 0-ULP simulation tiers -------------------------------------------------------
         pipeline = VerificationPipeline(work_dir=pipeline_dir)
@@ -335,10 +324,7 @@ def verify_matrix_model(
         import onnx as _onnx
         _onnx.save(proto, str(onnx_path))
 
-        samples = _build_samples(
-            model, compiled, distributions, seed,
-            1 if "xsim" in tiers else 2,
-        )
+        samples = _build_samples(model, compiled, distributions, seed, 2)
         records, fb_n, caps_n = pipeline.verify_compiled_model(
             name                  = model.name,
             compiled              = compiled,
@@ -354,24 +340,6 @@ def verify_matrix_model(
         result.checked_bytes = int(sum(r.checked_bytes for r in records))
         result.telemetry["fallbacks_verified"] = fb_n
         result.telemetry["caps_gates_verified"] = caps_n
-
-        # c_sw telemetry must agree with the static layer partition.
-        for rec in records:
-            telem = rec.telemetry.get("c_sw", {})
-            if telem:
-                result.telemetry.setdefault("c_sw", {})
-                result.telemetry["c_sw"].setdefault("hw_layers", telem.get("hw_layers"))
-                result.telemetry["c_sw"].setdefault("cpu_layers", telem.get("cpu_layers"))
-                result.telemetry["c_sw"].setdefault("tile_dispatches", telem.get("tile_dispatches"))
-                result.telemetry["c_sw"].setdefault("hw_cycles", telem.get("hw_cycles"))
-            xt = rec.telemetry.get("xsim", {})
-            if xt:
-                result.telemetry["xsim"] = {
-                    "rtl_cycles":      xt.get("rtl_cycles"),
-                    "rtl_stalls":      xt.get("rtl_stalls"),
-                    "dispatched_tiles": xt.get("dispatched_tiles"),
-                    "dram_rd_bursts":  xt.get("dram_rd_bursts"),
-                }
         result.status = "pass"
     except Exception as exc:  # noqa: BLE001 - report, don't abort the whole matrix
         result.status = "fail"
@@ -389,7 +357,7 @@ def verify_matrix_model(
 def run_matrix_verification(
     models: list[MatrixModel] | None = None,
     *,
-    tiers: tuple[str, ...] | str = ("ir", "emulator", "c_sw"),
+    tiers: tuple[str, ...] | str = ("ir", "emulator"),
     distributions: tuple[str, ...] | str = ("uniform", "boundary"),
     work_dir: Path | str | None = None,
     check_minimal: bool = True,
@@ -400,16 +368,16 @@ def run_matrix_verification(
     """Verify a list of matrix rows and return a JSON-friendly report."""
     if models is None:
         models = list(get_matrix_catalog().values())
-    norm_tiers = VerificationPipeline.normalize_tiers(
-        list(tiers.split(",")) if isinstance(tiers, str) else list(tiers)
-    )
-    unsupported = [t for t in norm_tiers if t not in MATRIX_TIERS]
+    raw_tiers = [t.strip().lower() for t in (
+        tiers.split(",") if isinstance(tiers, str) else tiers
+    ) if t.strip()]
+    unsupported = [t for t in raw_tiers if t not in MATRIX_TIERS]
     if unsupported:
         raise ValueError(
             f"Tier(s) {unsupported} are not supported by the matrix suite; "
-            f"use {MATRIX_TIERS}. Python migen.sim is intentionally excluded (too slow for "
-            f"real graph sizes / multi-sample sweeps); use compiled Vivado xsim for RTL."
+            f"use {MATRIX_TIERS}."
         )
+    norm_tiers = VerificationPipeline.normalize_tiers(raw_tiers)
     norm_dists = (
         tuple(d.strip() for d in distributions.split(",") if d.strip())
         if isinstance(distributions, str) else tuple(distributions)
@@ -464,9 +432,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--families", default=None,
                         help="Comma-separated families (e.g. classification,detection,llm).")
     parser.add_argument("--cnn-only", action="store_true", help="Only CNN/category rows.")
-    parser.add_argument("--tiers", default="ir,emulator,c_sw",
-                        help="Comma-separated tiers from ir,emulator,c_sw,xsim "
-                             "(default: ir,emulator,c_sw; Python migen.sim is not offered).")
+    parser.add_argument("--tiers", default="ir,emulator",
+                        help="Comma-separated tiers from ir,emulator (default: ir,emulator).")
     parser.add_argument("--distributions", default="uniform,boundary",
                         help="Comma-separated input distributions (default: uniform,boundary).")
     parser.add_argument("--work-dir", default=None,
@@ -475,7 +442,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-minimal-check", action="store_true",
                         help="Skip the lower-mask minimality proof (faster).")
     parser.add_argument("--no-gating", action="store_true",
-                        help="Skip the reduced-mask HW_CAPS_MISMATCH gate.")
+                        help="Skip the reduced-mask emulator rejection gate.")
     parser.add_argument("--list", action="store_true", help="List matrix rows and exit.")
     parser.add_argument("--throughput", action="store_true",
                         help="Print the 16x16 @ 133 MHz throughput table and exit.")

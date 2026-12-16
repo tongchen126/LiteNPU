@@ -11,8 +11,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from litenpu.bench.models import build_or_load_real_model, compile_real_model_for_hw
 from litenpu.bench.profiler import (
     classify_post_opt_roofline,
@@ -33,7 +31,7 @@ from litenpu.bench.workloads import (
     build_onnx_architecture_suite,
     build_tile_gemm_micro_suite,
 )
-from litenpu.common import HWFeature, HardwareConfig, JobFlags
+from litenpu.common import HardwareConfig
 from litenpu.compiler.packer import compute_layer_ops, parse_package
 
 
@@ -92,7 +90,12 @@ def make_cmd_ring_ab_job_specs(
     workloads: list[BenchWorkload],
     reps: int = 3,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Create bundle `models` and paired `(cmd_ring=ON, cmd_ring=OFF)` `jobs` specs for real silicon."""
+    """Create production bundle `models` and `jobs` specs for CommandRing A/B workloads.
+
+    Production bundles stage each workload identity once; repeated entries request multiple
+    steady-state inferences. Dispatch-mode selection belongs to the production runtime and
+    is not encoded as a per-job bundle flag.
+    """
     models_spec = [
         {
             "name":       w.name,
@@ -104,18 +107,16 @@ def make_cmd_ring_ab_job_specs(
     jobs_spec: list[dict[str, Any]] = []
     jid = 1
     for w in workloads:
-        for mode_tag, jflags in (("ring_on", int(JobFlags.NONE)), ("ring_off", int(JobFlags.NO_CMD_RING))):
-            for _ in range(max(1, reps)):
-                jobs_spec.append({
-                    "job_id":      jid,
-                    "run_name":    f"{w.name}__{mode_tag}",
-                    "model":       w.name,
-                    "input":       w.input_i8.tobytes(),
-                    "max_k_chunk": 0,
-                    "priority":    0,
-                    "flags":       jflags,
-                })
-                jid += 1
+        for _ in range(max(1, reps)):
+            jobs_spec.append({
+                "job_id":      jid,
+                "run_name":    w.name,
+                "model":       w.name,
+                "input":       w.input_i8.tobytes(),
+                "max_k_chunk": 0,
+                "priority":    0,
+            })
+            jid += 1
     return models_spec, jobs_spec
 
 
@@ -127,7 +128,7 @@ def summarize_cmd_ring_ab_pair(
     hw_cfg: HardwareConfig,
     sys_clk_freq: int = 100_000_000,
 ) -> dict[str, Any]:
-    """Compute speedup & MMIO% elimination between CommandRing ON and legacy single-tile CSR OFF."""
+    """Compute speedup & MMIO% difference between CommandRing ON and single-tile CSR OFF baselines."""
     e2e_on  = float(ring_on.get("e2e_cycles", 0.0))
     e2e_off = float(ring_off.get("e2e_cycles", 0.0))
     hw_on   = float(ring_on.get("hw_cycles", 0.0))

@@ -22,10 +22,11 @@ Host-runnable hooks (no FPGA, no kernel, no full RTL simulation):
     shared ``driver/common`` + ``backend_baremetal.c`` when the toolchain exists,
   * optional host ``mock://`` runner probe (see ``baremetal_runner_probe.py``)
     exercising the same runner-centric flow with static bare-metal profile pools,
-  * optional small Migen demo scripts (explicit opt-in only; low priority).
+  * low-priority demo helper source metrics (static only; no simulation).
 
-Scope note: LXSL legacy scheduler/firmware is excluded because the current
-bare-metal main (``demo/baremetal/main.c``) does not use it.
+Scope note: only the current bare-metal main path (``demo/baremetal/main.c``)
+and shared ``driver/common`` + ``backend_baremetal.c`` stack are audited here;
+Linux-only paths are reported separately.
 """
 
 from __future__ import annotations
@@ -61,8 +62,9 @@ BO_DEFAULT_SLOTS_BAREMETAL = 64
 JOB_DEFAULT_SLOTS_BAREMETAL = 32
 
 OUT_OF_SCOPE_NOTE = (
-    "LXSL legacy scheduler/firmware is excluded because the current bare-metal main "
-    "(`demo/baremetal/main.c`) does not use it."
+    "Only the current bare-metal main path (`demo/baremetal/main.c`) and the shared "
+    "`driver/common` + `backend_baremetal.c` stack are audited here; Linux-only paths "
+    "are reported separately."
 )
 
 _ALLOWED_FREESTANDING_HEADERS = frozenset({
@@ -369,7 +371,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         ),
         "post_suite_static_scratch": "Zero `malloc`" in demo_suite or "zero `malloc`" in demo_suite.lower(),
         "build_script_mentions_default_model_pkg": "default_model_pkg.py" in main_build,
-        "priority": "primary current bare-metal main path (no kernel driver, no persistent LXSL scheduler)",
+        "priority": "primary current bare-metal main path (no kernel driver, no persistent firmware scheduler)",
     }
 
     # --- Shared driver/common static pool contract ---------------------------------------------
@@ -561,7 +563,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "strict_header_lint_files": len([p for p in strict_header_files if p.is_file()]),
         "strict_header_lint_note": (
             "Strict system-header allow-list covers driver headers/common + backend_baremetal.c "
-            "(current bare-metal main shared stack; LXSL firmware excluded)."
+            "(current bare-metal main shared stack only)."
         ),
         "heap_allocator_hits": heap_hits[:40],
         "heap_allocator_hit_count": len(heap_hits),
@@ -621,9 +623,7 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "scope_labels": {
             "linux": "Linux kernel driver + Linux-specific library + ORT/ExecuTorch runtime adapters (path_relevance=linux)",
             "baremetal_main": "Current bare-metal main: demo/baremetal/main.c + shared driver/common + backend_baremetal.c (LITENPU_PROFILE_BAREMETAL=1)",
-            "host_c_sw": "Host C99 SW-HAL software-tier harness only (c_sw); not current bare-metal main and not LXSL firmware profiling",
             "shared": "Compiler/lowering/package format, shared driver/common library, model artifacts",
-            "legacy_lxsl": "Reserved/out-of-scope; excluded from profiling",
         },
     }
     _STATIC_AUDIT_CACHE = audit
@@ -941,7 +941,7 @@ def analyze_baremetal(
             ),
             _b(
                 "shared_input_prepack_runtime_boundary",
-                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c, driver/common/litenpu_session.c, software/src/litenpu_runtime.c",
+                "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c, driver/common/litenpu_session.c",
                 (
                     "Package ABI v5 input prepack contract: runtime/session/emulator prepack logical input rows "
                     "into padded internal rows (trailing channels filled with input zero-point) with fused "
@@ -967,7 +967,7 @@ def analyze_baremetal(
 
     path_comparison = {
         "linux_path": {
-            "uri": "npu:// / npu_dev://",
+            "uri": "npu://",
             "requires_kernel_driver": True,
             "requires_framework_adapter": True,
             "uses_driver_common_session_runner": True,
@@ -1057,8 +1057,7 @@ def analyze_baremetal(
         "scope_note": (
             "kernel_driver + linux_specific_library are Linux-only; current bare-metal main has no kernel "
             "driver. Bare-metal attribution uses baremetal_specific_code (backend_baremetal.c / "
-            "demo/baremetal/main.c) and shared_common_library:driver/common with path_relevance=baremetal_main. "
-            "c_sw is only a host software-tier harness (path_relevance=host_c_sw), not LXSL firmware profiling."
+            "demo/baremetal/main.c) and shared_common_library:driver/common with path_relevance=baremetal_main."
         ),
     }
 

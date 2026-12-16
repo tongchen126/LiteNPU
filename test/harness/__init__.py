@@ -4,11 +4,7 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Reusable parameterized multi-scale, multi-distribution, multi-tier verification harness (`test.harness`).
-
-`resolve_or_rebuild_scheduler_firmware` is a transitional helper for the deprecated legacy LXSL
-scheduler firmware isolated under `firmware/legacy_lxsl/firmware/` (`litenpu.deploy.legacy_lxsl`).
-"""
+"""Reusable canonical-tier (`ir`, `emulator`, `mockplan`) verification harness (`test.harness`)."""
 
 from test.harness.backends import (
     LITENPU_ERR_ALIGNMENT,
@@ -17,7 +13,6 @@ from test.harness.backends import (
     LITENPU_ERR_HAL_DMA,
     LITENPU_ERR_HW_CAPS_MISMATCH,
     LITENPU_OK,
-    VIVADO_BIN,
     AlignedBuffer,
     CContext,
     CHwCaps,
@@ -26,23 +21,16 @@ from test.harness.backends import (
     CRunStats,
     CTileDesc,
     EngineDMAHarness,
-    HostCSWRuntime,
-    MigenRTLRunner,
-    VivadoXSimRunner,
-    XSimSnapshotRunner,
     hw_caps_from_config,
-    is_vivado_xsim_available,
     make_axi_stream_protocol_monitor,
     make_native_dram_sim_model,
     pack_flags_word,
     pack_pad_zp,
     pack_quant_word,
     pack_win_cfg,
-    resolve_or_rebuild_scheduler_firmware,
     retarget_hw_config,
     run_golden_emulator,
     run_ir_reference,
-    run_onboard_fpga_batch,
 )
 from test.harness.distributions import (
     CANONICAL_DISTRIBUTIONS,
@@ -74,14 +62,11 @@ from test.harness.models import (
 )
 from test.harness.pipeline import (
     ALL_TIERS,
-    MIGEN_SIM_OPT_IN_ENV,
     SampleVerificationRecord,
     TierMismatchError,
     VerificationPipeline,
     VerificationReport,
     assert_0ulp_byte_exact,
-    guard_migen_sim_request,
-    migen_sim_opt_in_enabled,
 )
 from test.harness.mock_plan_runtime import (
     MockPlanResult,
@@ -107,9 +92,7 @@ from test.harness.mock_plan_runtime import (
 
 __all__ = [
     "ALL_TIERS",
-    "MIGEN_SIM_OPT_IN_ENV",
     "CANONICAL_DISTRIBUTIONS",
-    "VIVADO_BIN",
     "LITENPU_OK",
     "LITENPU_ERR_ALIGNMENT",
     "LITENPU_ERR_HW_CAPS_MISMATCH",
@@ -127,26 +110,18 @@ __all__ = [
     "ModelSpec",
     "OnnxQDQGraphBuilder",
     "EngineDMAHarness",
-    "HostCSWRuntime",
-    "MigenRTLRunner",
-    "XSimSnapshotRunner",
-    "VivadoXSimRunner",
     "SampleVerificationRecord",
     "VerificationReport",
     "VerificationPipeline",
     "TierMismatchError",
     "assert_0ulp_byte_exact",
-    "guard_migen_sim_request",
-    "migen_sim_opt_in_enabled",
     "hw_caps_from_config",
-    "is_vivado_xsim_available",
     "make_axi_stream_protocol_monitor",
     "make_native_dram_sim_model",
     "pack_flags_word",
     "pack_quant_word",
     "pack_win_cfg",
     "pack_pad_zp",
-    "resolve_or_rebuild_scheduler_firmware",
     "retarget_hw_config",
     "quantize_for_graph",
     "generate_distribution_sample",
@@ -170,7 +145,6 @@ __all__ = [
     "select_model_specs",
     "run_ir_reference",
     "run_golden_emulator",
-    "run_onboard_fpga_batch",
     "MockPlanResult",
     "MockPlanRuntime",
     "MockPlanRuntimeError",
