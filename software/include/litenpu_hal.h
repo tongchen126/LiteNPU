@@ -177,6 +177,33 @@ static inline void *litenpu_memset(void *dst, int val, size_t n)
 #ifndef LITENPU_ERR_INVALID_ARG
 #define LITENPU_ERR_INVALID_ARG       (-19)
 #endif
+#ifndef LITENPU_ERR_NO_MEM
+#define LITENPU_ERR_NO_MEM            (-20)
+#endif
+#ifndef LITENPU_ERR_POOL_EXHAUSTED
+#define LITENPU_ERR_POOL_EXHAUSTED    (-21)
+#endif
+#ifndef LITENPU_ERR_NOT_FOUND
+#define LITENPU_ERR_NOT_FOUND         (-22)
+#endif
+#ifndef LITENPU_ERR_BUSY
+#define LITENPU_ERR_BUSY              (-23)
+#endif
+#ifndef LITENPU_ERR_BACKEND
+#define LITENPU_ERR_BACKEND           (-24)
+#endif
+#ifndef LITENPU_ERR_CORE_RESET
+#define LITENPU_ERR_CORE_RESET        (-25)
+#endif
+#ifndef LITENPU_ERR_BAD_PACKAGE
+#define LITENPU_ERR_BAD_PACKAGE       (-26)
+#endif
+#ifndef LITENPU_ERR_BAD_PLAN
+#define LITENPU_ERR_BAD_PLAN          (-27)
+#endif
+#ifndef LITENPU_ERR_PLAN_COUNT
+#define LITENPU_ERR_PLAN_COUNT        (-28)
+#endif
 
 /* Tile Engine CSR bit definitions */
 #define LITENPU_CTRL_START           (1u << 0)

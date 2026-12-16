@@ -36,6 +36,23 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
   general slash-prefixed POSIX path detector (URLs, shebangs, and explicit benign tokens
   exempted), with narrow per-file baseline exceptions stored in
   `tools/architecture_baseline.json`.
+* Phase 3A layout/plan boundary rules:
+  - production/harness/tool source must not contain legacy custom hardware-template
+    markers (`LPT1`, `TILE_TEMPLATE_MAGIC`, `TILE_TEMPLATE_FMT`); the canonical
+    real-`HWTileDesc` alias/export in `compiler/plan_payload.py` is narrowly exempted;
+  - approved Phase 3A layout/plan Python/C/header modules forbid dynamic
+    hook/callback registration, function pointers/weak hooks, eval/exec/dynamic
+    imports, and dynamic getattr dispatch on layout/stride/tail/quant names;
+  - `lp_layout_*` C primitives are implemented only in
+    `driver/common/litenpu_layout.c` and declared only in
+    `driver/include/internal/litenpu_layout.h`; `litenpu_layout.c` may only include
+    freestanding layout contract headers, and canonical Python layout helpers live
+    only in `compiler/layout_normalize.py`;
+  - `driver/common/litenpu_plan_validator.c` remains pure validation/reloc apply
+    (no layout-transform references, layout/stride/tail/quant derivation helpers, or
+    compiler/lowering includes);
+  - mock plan metadata must emit `hardware_overlap_measured=False`, and no
+    production/harness/tool source may claim `hardware_overlap_measured=True`.
 
 Baseline exceptions live in `tools/architecture_baseline.json`. Every exception is
 matched by `(rule, path, match)` (no line numbers), so unrelated edits do not churn
@@ -308,6 +325,128 @@ _TEXT_NAMES = frozenset({"Makefile", "setup.py", "pyproject.toml"})
 _EXCLUDED_DIRS = frozenset({".git", "build", "__pycache__", ".Xil", "litenpu.egg-info"})
 _EXCLUDED_REL_PREFIXES = ("test/stage/",)
 _SOURCE_LIST_SKIP_PREFIXES = ("test/stage/", "doc/", "docs/", "test/profiling/families/")
+
+# Phase 3A Layout/Plan Boundary Rules --------------------------------------------------------------
+
+PHASE3A_APPROVED_PYTHON_RELS = frozenset({
+    "compiler/plan_schema.py",
+    "compiler/plan_payload.py",
+    "compiler/plan_builder.py",
+    "compiler/layout_normalize.py",
+    "compiler/_plan_contract_gen.py",
+})
+PHASE3A_APPROVED_C_RELS = frozenset({
+    "driver/common/litenpu_layout.c",
+    "driver/common/litenpu_plan_validator.c",
+})
+PHASE3A_APPROVED_HEADER_RELS = frozenset({
+    "driver/include/internal/litenpu_plan.h",
+    "driver/include/internal/litenpu_reloc.h",
+    "driver/include/internal/litenpu_layout.h",
+    "driver/include/internal/litenpu_plan_contract_gen.h",
+})
+PHASE3A_APPROVED_LAYOUT_PLAN_RELS = (
+    PHASE3A_APPROVED_PYTHON_RELS
+    | PHASE3A_APPROVED_C_RELS
+    | PHASE3A_APPROVED_HEADER_RELS
+)
+PHASE3A_LAYOUT_C_REL = "driver/common/litenpu_layout.c"
+PHASE3A_LAYOUT_HEADER_REL = "driver/include/internal/litenpu_layout.h"
+PHASE3A_VALIDATOR_C_REL = "driver/common/litenpu_plan_validator.c"
+PHASE3A_MOCK_PLAN_RUNTIME_REL = "test/harness/mock_plan_runtime.py"
+PHASE3A_PYTHON_LAYOUT_OWNER_RELS = frozenset({"compiler/layout_normalize.py"})
+
+_PHASE3A_SOURCE_SCAN_PREFIXES = (
+    "compiler/", "core/", "soc/", "software/", "driver/", "frontend/",
+    "adapters/", "targets/", "deploy/", "bench/", "demo/",
+    "test/harness/", "tools/",
+)
+_PHASE3A_SOURCE_SCAN_SUFFIXES = frozenset({
+    ".py", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".sh", ".mk", ".ld",
+})
+_PHASE3A_ROOT_SOURCE_FILES = frozenset({"common.py", "setup.py", "__init__.py"})
+
+_LEGACY_TEMPLATE_MARKER_RE = re.compile(
+    r"\b(?:LPT1|TILE_TEMPLATE_MAGIC|TILE_TEMPLATE_FMT)\b|0x3154504[Cc]|<8I4Q"
+)
+_PLAN_PAYLOAD_CANONICAL_TEMPLATE_ALIAS_ASSIGN_RE = re.compile(
+    r"^\s*TILE_TEMPLATE_FMT\s*=\s*HW_TILE_DESC_FMT\s*(?:#.*)?$"
+)
+_PLAN_PAYLOAD_CANONICAL_TEMPLATE_ALIAS_EXPORT_RE = re.compile(
+    r"""^\s*["']TILE_TEMPLATE_FMT["']\s*,?\s*(?:#.*)?$"""
+)
+
+_PHASE3A_DYNAMIC_PYTHON_CALL_NAMES = frozenset({
+    "eval", "exec", "compile", "__import__", "import_module",
+})
+_PHASE3A_DYNAMIC_PY_IDENT_RE = re.compile(
+    r"^(?:(?:register|unregister)_[A-Za-z0-9_]*|"
+    r"[A-Za-z0-9_]*(?:callback|hook)[A-Za-z0-9_]*)$",
+    re.IGNORECASE,
+)
+_PHASE3A_DYNAMIC_LAYOUT_LOOKUP_RE = re.compile(r"(?i)(?:layout|stride|tail|quant)")
+
+_PHASE3A_C_CALLBACK_IDENT_RE = re.compile(
+    r"\b[A-Za-z0-9_]*(?:callback|hook)[A-Za-z0-9_]*\b",
+    re.IGNORECASE,
+)
+_PHASE3A_C_REGISTER_IDENT_RE = re.compile(r"\b(?:register|unregister)_[A-Za-z0-9_]+\b")
+_PHASE3A_C_FUNC_PTR_RE = re.compile(
+    r"\(\s*\*\s*(?:[A-Za-z_][A-Za-z0-9_]*)?\s*\)\s*\("
+)
+_PHASE3A_C_DYNAMIC_SYMBOL_RE = re.compile(
+    r"\b(?:dlopen|dlsym)\s*\(|__attribute__\s*\(\(\s*weak\s*\)\)|\b__weak\b"
+)
+_PHASE3A_C_DYNAMIC_HEADERS = frozenset({"dlfcn.h"})
+
+_LAYOUT_C_ALLOWED_INCLUDE_BASENAMES = frozenset({
+    "litenpu_types.h",
+    "litenpu_package.h",
+    "litenpu_plan.h",
+    "litenpu_plan_contract_gen.h",
+    "litenpu_layout.h",
+})
+_C_LAYOUT_DEF_RE = re.compile(
+    r"\b(lp_layout_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{",
+    re.DOTALL,
+)
+_C_LAYOUT_DECL_RE = re.compile(
+    r"\b(lp_layout_[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*;",
+    re.DOTALL,
+)
+_PY_LAYOUT_HELPER_DEF_RE = re.compile(
+    r"^\s*(?:async\s+)?def\s+("
+    r"lp_layout_[A-Za-z0-9_]+|"
+    r"_?layout_(?:normalize(?:_graph)?|validate_desc|copy_strided|pad_tail|"
+    r"transpose|compact_rows|quantize|dequantize|im2col|pad)|"
+    r"normalize_layout"
+    r")\s*\("
+)
+
+_VALIDATOR_FORBIDDEN_LAYOUT_REFS_RE = re.compile(
+    r"\b(?:lp_layout_copy_strided|lp_layout_pad_tail|lp_layout_transpose|"
+    r"lp_layout_compact_rows|lp_layout_quantize|lp_layout_dequantize|"
+    r"lp_layout_im2col|lp_layout_pad)\b"
+)
+_VALIDATOR_FORBIDDEN_DERIVE_RE = re.compile(
+    r"\b(?:(?:derive|compute|resolve|infer|lower|normalize|transform|calculate|calc|build)_"
+    r"[A-Za-z0-9_]*(?:layout|stride|strides|tail|tails|quant|tile|tile_count|descriptor|geometry)"
+    r"[A-Za-z0-9_]*"
+    r"|(?:layout|stride|tail|quant)_(?:normalize|derive|lower|convert|transform|build))\b"
+)
+
+_OVERLAP_MEASURED_NAME = "hardware_overlap_measured"
+_OVERLAP_TRUE_RE = re.compile(
+    r"""(?:["']hardware_overlap_measured["']|\bhardware_overlap_measured\b)"""
+    r"""\s*\]?\s*(?::|=)\s*(?:True|true)\b"""
+    r"""|\bassertTrue\s*\([^\n]*\bhardware_overlap_measured\b"""
+    r"""|\bassert(?:True|Is)\s*\([^\n]*\bhardware_overlap_measured\b[^\n]*\b(?:True|true)\b"""
+    r"""|\bassert\b[^\n]*\bhardware_overlap_measured\b[^\n]*\bis\s+(?:True|true)\b"""
+)
+_OVERLAP_FALSE_RE = re.compile(
+    r"""(?:["']hardware_overlap_measured["']|\bhardware_overlap_measured\b)"""
+    r"""\s*\]?\s*(?::|=)\s*(?:False|false)\b"""
+)
 
 
 @dataclass(frozen=True)
@@ -957,6 +1096,524 @@ def scan_core_rtl_source(rel_path: str, text: str) -> list[Violation]:
     return findings
 
 
+# Phase 3A Layout/Plan Boundary Scanners ----------------------------------------------------------
+
+def is_phase3a_source_scan_target(rel_path: str) -> bool:
+    """Return True for production/harness/tool source paths covered by Phase 3A lint."""
+    if rel_path in _PHASE3A_ROOT_SOURCE_FILES:
+        return True
+    if not rel_path.startswith(_PHASE3A_SOURCE_SCAN_PREFIXES):
+        return False
+    path = Path(rel_path)
+    return path.suffix in _PHASE3A_SOURCE_SCAN_SUFFIXES or path.name == "Makefile"
+
+
+def is_phase3a_approved_layout_plan_module(rel_path: str) -> bool:
+    """Return True for the approved Phase 3A layout/plan contract surfaces."""
+    return rel_path in PHASE3A_APPROVED_LAYOUT_PLAN_RELS
+
+
+def scan_legacy_hardware_template_markers(rel_path: str, text: str) -> list[Violation]:
+    """Forbid legacy custom hardware-template markers in source/harness/tool code.
+
+    The canonical `compiler/plan_payload.py` alias/export of `TILE_TEMPLATE_FMT` to the
+    real `HWTileDesc` format is narrowly allowed; every other occurrence is flagged so
+    hidden custom template layouts are tamper-detectable. Docs/tests outside the
+    harness remain unscanned so historical ADR references stay allowed.
+    """
+    if not is_phase3a_source_scan_target(rel_path):
+        return []
+    findings: list[Violation] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        is_canonical_alias_line = False
+        if rel_path == "compiler/plan_payload.py":
+            is_canonical_alias_line = bool(
+                _PLAN_PAYLOAD_CANONICAL_TEMPLATE_ALIAS_ASSIGN_RE.match(line)
+                or _PLAN_PAYLOAD_CANONICAL_TEMPLATE_ALIAS_EXPORT_RE.match(line)
+            )
+        for match in _LEGACY_TEMPLATE_MARKER_RE.finditer(line):
+            symbol = match.group(0)
+            if symbol == "TILE_TEMPLATE_FMT" and is_canonical_alias_line:
+                continue
+            findings.append(Violation(
+                rule="legacy_hardware_template_marker",
+                path=rel_path,
+                line=lineno,
+                symbol=symbol,
+                message=(
+                    "production/harness/tool source must not contain legacy custom "
+                    f"hardware-template marker {symbol!r}; v6 TEMPLATES must use real "
+                    "64-byte HWTileDesc (16 x u32) bytes"
+                ),
+            ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def _strip_c_comments_and_strings(text: str) -> str:
+    """Blank C/C++ comments and string/char literals while preserving line numbers."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    state = "code"
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if ch == "/" and nxt == "*":
+                out.extend((" ", " "))
+                i += 2
+                state = "block_comment"
+                continue
+            if ch == "/" and nxt == "/":
+                out.extend((" ", " "))
+                i += 2
+                state = "line_comment"
+                continue
+            if ch == '"':
+                out.append(" ")
+                i += 1
+                state = "string"
+                continue
+            if ch == "'":
+                out.append(" ")
+                i += 1
+                state = "char"
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ("\n", "\r"):
+            out.append(ch)
+            if state == "line_comment":
+                state = "code"
+            i += 1
+            continue
+        if state == "block_comment":
+            if ch == "*" and nxt == "/":
+                out.extend((" ", " "))
+                i += 2
+                state = "code"
+                continue
+            out.append(" ")
+            i += 1
+            continue
+        if state == "line_comment":
+            out.append(" ")
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(" ")
+            out.append(nxt if nxt in ("\n", "\r") else " ")
+            i += 2
+            continue
+        if (state == "string" and ch == '"') or (state == "char" and ch == "'"):
+            out.append(" ")
+            i += 1
+            state = "code"
+            continue
+        out.append(" ")
+        i += 1
+    return "".join(out)
+
+
+def _c_brace_depth_at(text: str, pos: int) -> int:
+    depth = 0
+    for ch in text[:pos]:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+    return depth
+
+
+def _ast_text_tokens(node: ast.AST) -> str:
+    parts: list[str] = []
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            parts.append(child.id)
+        elif isinstance(child, ast.Attribute):
+            parts.append(child.attr)
+        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+            parts.append(child.value)
+    return " ".join(parts)
+
+
+def _scan_phase3a_dynamic_python(
+    rel_path: str, text: str, tree: ast.AST
+) -> list[Violation]:
+    findings: list[Violation] = []
+
+    def add(node: ast.AST, symbol: str, category: str) -> None:
+        findings.append(Violation(
+            rule="phase3a_dynamic_hook_dispatch",
+            path=rel_path,
+            line=int(getattr(node, "lineno", 1) or 1),
+            symbol=symbol,
+            message=(
+                "approved Phase 3A layout/plan module must not use dynamic hook/callback "
+                f"or code dispatch ({category}: {symbol!r})"
+            ),
+        ))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            call_name = ""
+            if isinstance(func, ast.Name):
+                call_name = func.id
+            elif isinstance(func, ast.Attribute):
+                call_name = func.attr
+                if call_name in ("import_module", "__import__"):
+                    add(node, call_name, "dynamic_import")
+                elif (
+                    call_name in ("eval", "exec", "compile")
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in ("builtins", "importlib")
+                ):
+                    add(node, call_name, "dynamic_exec")
+            if call_name in _PHASE3A_DYNAMIC_PYTHON_CALL_NAMES:
+                category = (
+                    "dynamic_import"
+                    if call_name in ("__import__", "import_module")
+                    else "dynamic_exec"
+                )
+                add(node, call_name, category)
+            if call_name in ("getattr", "setattr", "delattr") and len(node.args) >= 2:
+                attr_arg = node.args[1]
+                is_dynamic_attr = not (
+                    isinstance(attr_arg, ast.Constant) and isinstance(attr_arg.value, str)
+                )
+                if is_dynamic_attr:
+                    tokens = _ast_text_tokens(node)
+                    if _PHASE3A_DYNAMIC_LAYOUT_LOOKUP_RE.search(tokens):
+                        add(node, call_name, "dynamic_layout_attribute_dispatch")
+        elif isinstance(node, ast.Subscript):
+            value = node.value
+            if (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Name)
+                and value.func.id in ("globals", "locals")
+            ):
+                add(node, f"{value.func.id}[]", "dynamic_namespace_dispatch")
+            elif (
+                isinstance(value, ast.Attribute)
+                and value.attr == "modules"
+                and isinstance(value.value, ast.Name)
+                and value.value.id == "sys"
+            ):
+                add(node, "sys.modules[]", "dynamic_module_registry")
+
+        if isinstance(node, ast.Name) and _PHASE3A_DYNAMIC_PY_IDENT_RE.match(node.id):
+            add(node, node.id, "hook/callback identifier")
+        elif isinstance(node, ast.Attribute) and _PHASE3A_DYNAMIC_PY_IDENT_RE.match(node.attr):
+            add(node, node.attr, "hook/callback identifier")
+        elif (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and _PHASE3A_DYNAMIC_PY_IDENT_RE.match(node.name)
+        ):
+            add(node, node.name, "hook/callback definition")
+        elif isinstance(node, ast.arg) and _PHASE3A_DYNAMIC_PY_IDENT_RE.match(node.arg):
+            add(node, node.arg, "hook/callback parameter")
+    return findings
+
+
+def _scan_phase3a_dynamic_c(rel_path: str, text: str) -> list[Violation]:
+    findings: list[Violation] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        match = _INCLUDE_RE.match(line)
+        if not match:
+            continue
+        inc = _norm_include(match.group(1))
+        if Path(inc).name.lower() in _PHASE3A_C_DYNAMIC_HEADERS:
+            findings.append(Violation(
+                rule="phase3a_dynamic_hook_dispatch",
+                path=rel_path,
+                line=lineno,
+                symbol=inc,
+                message=(
+                    "approved Phase 3A layout/plan module must not include dynamic "
+                    f"hook/loader header {inc!r}"
+                ),
+            ))
+    stripped = _strip_c_comments_and_strings(text)
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        found: dict[str, str] = {}
+        for match in _PHASE3A_C_CALLBACK_IDENT_RE.finditer(line):
+            found.setdefault(match.group(0), "hook/callback identifier")
+        for match in _PHASE3A_C_REGISTER_IDENT_RE.finditer(line):
+            found.setdefault(match.group(0), "dynamic registration identifier")
+        for match in _PHASE3A_C_FUNC_PTR_RE.finditer(line):
+            token = match.group(0)
+            name_match = re.search(r"\*\s*([A-Za-z_][A-Za-z0-9_]*)", token)
+            symbol = name_match.group(1) if name_match else "(*fn)()"
+            found.setdefault(symbol, "function-pointer/callback dispatch")
+        for match in _PHASE3A_C_DYNAMIC_SYMBOL_RE.finditer(line):
+            symbol = match.group(0).split("(", 1)[0].strip()
+            found.setdefault(symbol, "dynamic symbol/weak hook")
+        for symbol, category in sorted(found.items()):
+            findings.append(Violation(
+                rule="phase3a_dynamic_hook_dispatch",
+                path=rel_path,
+                line=lineno,
+                symbol=symbol,
+                message=(
+                    "approved Phase 3A layout/plan module must not use dynamic "
+                    f"hook/callback dispatch ({category}: {symbol!r})"
+                ),
+            ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_phase3a_dynamic_dispatch(
+    rel_path: str,
+    text: str,
+    *,
+    tree: ast.AST | None = None,
+) -> list[Violation]:
+    """Forbid dynamic hook/callback dispatch in approved Phase 3A layout/plan modules."""
+    if not is_phase3a_approved_layout_plan_module(rel_path):
+        return []
+    suffix = Path(rel_path).suffix
+    if suffix == ".py":
+        if tree is None:
+            try:
+                tree = ast.parse(text, filename=rel_path)
+            except SyntaxError:
+                return []
+        return sorted(
+            set(_scan_phase3a_dynamic_python(rel_path, text, tree)),
+            key=lambda v: v.sort_key(),
+        )
+    if suffix in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
+        return _scan_phase3a_dynamic_c(rel_path, text)
+    return []
+
+
+def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]:
+    """Enforce pure layout-primitive ownership and boundary rules.
+
+    C: `lp_layout_*` implementations live only in `driver/common/litenpu_layout.c`,
+    declarations only in `driver/include/internal/litenpu_layout.h`, and layout.c
+    includes only freestanding layout contract headers. Python: canonical layout
+    helpers live only in `compiler/layout_normalize.py`.
+    """
+    findings: list[Violation] = []
+    suffix = Path(rel_path).suffix
+    if suffix in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
+        stripped = _strip_c_comments_and_strings(text)
+        definitions: dict[str, list[int]] = {}
+        for match in _C_LAYOUT_DEF_RE.finditer(stripped):
+            if _c_brace_depth_at(stripped, match.start()) != 0:
+                continue
+            symbol = match.group(1)
+            line = stripped[:match.start()].count("\n") + 1
+            definitions.setdefault(symbol, []).append(line)
+            if rel_path != PHASE3A_LAYOUT_C_REL:
+                findings.append(Violation(
+                    rule="layout_primitive_ownership",
+                    path=rel_path,
+                    line=line,
+                    symbol=symbol,
+                    message=(
+                        "lp_layout_* primitive implementation must live only in "
+                        f"{PHASE3A_LAYOUT_C_REL} (found definition in {rel_path})"
+                    ),
+                ))
+        if rel_path == PHASE3A_LAYOUT_C_REL:
+            for symbol, lines in sorted(definitions.items()):
+                for duplicate_line in lines[1:]:
+                    findings.append(Violation(
+                        rule="layout_primitive_ownership",
+                        path=rel_path,
+                        line=duplicate_line,
+                        symbol=symbol,
+                        message=f"duplicate lp_layout_* primitive definition {symbol!r}",
+                    ))
+        for match in _C_LAYOUT_DECL_RE.finditer(stripped):
+            if _c_brace_depth_at(stripped, match.start()) != 0:
+                continue
+            if rel_path == PHASE3A_LAYOUT_HEADER_REL:
+                continue
+            symbol = match.group(1)
+            line = stripped[:match.start()].count("\n") + 1
+            findings.append(Violation(
+                rule="layout_primitive_ownership",
+                path=rel_path,
+                line=line,
+                symbol=symbol,
+                message=(
+                    "lp_layout_* primitive declarations must live only in "
+                    f"{PHASE3A_LAYOUT_HEADER_REL} (found declaration in {rel_path})"
+                ),
+            ))
+        if rel_path == PHASE3A_LAYOUT_C_REL:
+            for lineno, line in enumerate(text.splitlines(), 1):
+                match = _INCLUDE_RE.match(line)
+                if not match:
+                    continue
+                inc = _norm_include(match.group(1))
+                base = Path(inc).name
+                if base not in _LAYOUT_C_ALLOWED_INCLUDE_BASENAMES:
+                    findings.append(Violation(
+                        rule="layout_primitive_ownership",
+                        path=rel_path,
+                        line=lineno,
+                        symbol=inc,
+                        message=(
+                            "litenpu_layout.c pure layout primitives may only include "
+                            "freestanding layout contract headers; forbidden include "
+                            f"{inc!r}"
+                        ),
+                    ))
+    elif suffix == ".py" and (
+        rel_path.startswith("compiler/") or is_phase3a_source_scan_target(rel_path)
+    ):
+        if rel_path not in PHASE3A_PYTHON_LAYOUT_OWNER_RELS:
+            for lineno, line in enumerate(text.splitlines(), 1):
+                match = _PY_LAYOUT_HELPER_DEF_RE.match(line)
+                if not match:
+                    continue
+                symbol = match.group(1)
+                findings.append(Violation(
+                    rule="layout_primitive_ownership",
+                    path=rel_path,
+                    line=lineno,
+                    symbol=symbol,
+                    message=(
+                        "canonical Python layout helper/primitive must live only in "
+                        f"compiler/layout_normalize.py; duplicate definition {symbol!r} "
+                        f"in {rel_path}"
+                    ),
+                ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_validator_no_layout_derivation(rel_path: str, text: str) -> list[Violation]:
+    """Enforce pure validation/reloc apply discipline in the Phase 3A plan validator."""
+    if rel_path != PHASE3A_VALIDATOR_C_REL:
+        return []
+    findings: list[Violation] = []
+    for lineno, line in enumerate(text.splitlines(), 1):
+        match = _INCLUDE_RE.match(line)
+        if not match:
+            continue
+        inc = _norm_include(match.group(1))
+        lower = inc.lower()
+        parts = _include_parts(inc)
+        if (
+            "compiler" in parts
+            or "compiler/" in lower
+            or "lowering" in lower
+            or "layout_normalize" in lower
+        ):
+            findings.append(Violation(
+                rule="validator_layout_derivation",
+                path=rel_path,
+                line=lineno,
+                symbol=inc,
+                message=(
+                    "ExecutionPlan validator must not include compiler/lowering "
+                    f"headers {inc!r}"
+                ),
+            ))
+    stripped = _strip_c_comments_and_strings(text)
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        symbols: dict[str, str] = {}
+        for match in _VALIDATOR_FORBIDDEN_LAYOUT_REFS_RE.finditer(line):
+            symbols.setdefault(match.group(0), "forbidden layout transform reference")
+        for match in _VALIDATOR_FORBIDDEN_DERIVE_RE.finditer(line):
+            symbols.setdefault(
+                match.group(0),
+                "forbidden layout/stride/tail/quant derivation helper",
+            )
+        for symbol, reason in sorted(symbols.items()):
+            findings.append(Violation(
+                rule="validator_layout_derivation",
+                path=rel_path,
+                line=lineno,
+                symbol=symbol,
+                message=(
+                    "driver/common/litenpu_plan_validator.c must stay pure validation/"
+                    f"reloc application without runtime layout derivation ({reason}: {symbol!r})"
+                ),
+            ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def _python_overlap_false_metadata_present(text: str) -> bool:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return bool(_OVERLAP_FALSE_RE.search(text))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if (
+                    isinstance(key, ast.Constant)
+                    and key.value == _OVERLAP_MEASURED_NAME
+                    and isinstance(value, ast.Constant)
+                    and value.value is False
+                ):
+                    return True
+        elif isinstance(node, ast.keyword):
+            if (
+                node.arg == _OVERLAP_MEASURED_NAME
+                and isinstance(node.value, ast.Constant)
+                and node.value.value is False
+            ):
+                return True
+        elif isinstance(node, ast.Assign):
+            if not (
+                isinstance(node.value, ast.Constant)
+                and node.value.value is False
+            ):
+                continue
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == _OVERLAP_MEASURED_NAME
+                ):
+                    return True
+                if (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.slice, ast.Constant)
+                    and target.slice.value == _OVERLAP_MEASURED_NAME
+                ):
+                    return True
+    return False
+
+
+def scan_mock_hardware_overlap_claim(rel_path: str, text: str) -> list[Violation]:
+    """Enforce mock-only metadata never claims a hardware overlap measurement."""
+    findings: list[Violation] = []
+    if is_phase3a_source_scan_target(rel_path):
+        for lineno, line in enumerate(text.splitlines(), 1):
+            for match in _OVERLAP_TRUE_RE.finditer(line):
+                findings.append(Violation(
+                    rule="mock_hardware_overlap_claim",
+                    path=rel_path,
+                    line=lineno,
+                    symbol=_OVERLAP_MEASURED_NAME,
+                    message=(
+                        "source must not claim hardware_overlap_measured=True; mockplan "
+                        "waves/stages are simulator-only and not hardware overlap evidence"
+                    ),
+                ))
+    if rel_path == PHASE3A_MOCK_PLAN_RUNTIME_REL:
+        if not _python_overlap_false_metadata_present(text):
+            findings.append(Violation(
+                rule="mock_hardware_overlap_claim",
+                path=rel_path,
+                line=1,
+                symbol=_OVERLAP_MEASURED_NAME,
+                message=(
+                    "test/harness/mock_plan_runtime.py must emit "
+                    "hardware_overlap_measured=False metadata"
+                ),
+            ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
 def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[Violation]:
     """Dispatch C/C++ boundary checks based on the repo-relative path."""
     findings: list[Violation] = []
@@ -972,6 +1629,10 @@ def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[V
         findings.extend(scan_kernel_bus_source(rel_path, text))
     if rel_path.startswith("core/") and Path(rel_path).suffix == ".py":
         findings.extend(scan_core_rtl_source(rel_path, text))
+    if Path(rel_path).suffix in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
+        findings.extend(scan_layout_primitive_ownership(rel_path, text))
+        findings.extend(scan_validator_no_layout_derivation(rel_path, text))
+        findings.extend(scan_phase3a_dynamic_dispatch(rel_path, text))
     return findings
 
 
@@ -1289,11 +1950,12 @@ def check_repo(
         parse_failed: Violation | None = None
         if suffix == ".py":
             need_import = _python_import_scan_needed(rel, text)
+            need_phase3a_dynamic = is_phase3a_approved_layout_plan_module(rel)
             need_source_list = (
                 not rel.startswith(_SOURCE_LIST_SKIP_PREFIXES)
                 and bool(source_list_prefilter.search(text))
             )
-            if need_import or need_source_list:
+            if need_import or need_source_list or need_phase3a_dynamic:
                 try:
                     parsed_tree = ast.parse(text, filename=rel)
                 except SyntaxError as exc:
@@ -1304,19 +1966,29 @@ def check_repo(
                         symbol="syntax",
                         message=f"unable to parse Python source: {exc.msg}",
                     )
-            if need_import:
+            if need_import or need_phase3a_dynamic:
                 if parse_failed is not None:
                     findings.append(parse_failed)
                 else:
-                    findings.extend(scan_python_source(rel, text, tree=parsed_tree))
+                    if need_import:
+                        findings.extend(scan_python_source(rel, text, tree=parsed_tree))
+                    if need_phase3a_dynamic:
+                        findings.extend(scan_phase3a_dynamic_dispatch(
+                            rel, text, tree=parsed_tree
+                        ))
             if rel.startswith("core/"):
                 findings.extend(scan_core_rtl_source(rel, text))
             if need_source_list and parsed_tree is not None:
                 findings.extend(scan_source_lists_in_source(
                     rel, text, all_source_names, tree=parsed_tree
                 ))
+            findings.extend(scan_layout_primitive_ownership(rel, text))
         if suffix in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
             findings.extend(scan_c_source(rel, text, root=root))
+
+        if is_phase3a_source_scan_target(rel):
+            findings.extend(scan_legacy_hardware_template_markers(rel, text))
+            findings.extend(scan_mock_hardware_overlap_claim(rel, text))
 
         if not rel.startswith(_SOURCE_LIST_SKIP_PREFIXES) and (
             Path(rel).name == "Makefile" or suffix in (".mk", ".sh")

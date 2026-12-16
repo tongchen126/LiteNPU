@@ -1,0 +1,474 @@
+{
+  "schema_version": 1,
+  "description": "LiteNPU Phase 3A v6 package, ExecutionPlan, layout, quantization, relocation, and validator contract (single machine-readable source for compiler/_plan_contract_gen.py and driver/include/internal/litenpu_plan_contract_gen.h).",
+  "package": {
+    "magic": 1313757260,
+    "abi_version": 6,
+    "header_size": 128,
+    "directory_offset": 128,
+    "section_entry_size": 32,
+    "alignment": 64,
+    "endianness": "little",
+    "crc32": {
+      "algorithm": "ieee8023",
+      "covers": "header_size..total_size"
+    },
+    "section_hash": {
+      "algorithm": "fnv1a64"
+    }
+  },
+  "plan": {
+    "schema_version": 1,
+    "default_waits_semantics": "empty waits_on means depends on previous step (conservative serial)"
+  },
+  "sections": {
+    "EXEC_PLAN": 1,
+    "TENSORS": 2,
+    "STEPS": 3,
+    "BUFFERS": 4,
+    "TEMPLATES": 5,
+    "RELOCS": 6,
+    "NAMES": 7,
+    "CONSTANTS": 8
+  },
+  "reserved_section_ranges": {
+    "PLAN_DIRECTORY_MIN": 65280,
+    "PLAN_DIRECTORY_MAX": 65535
+  },
+  "limits": {
+    "max_sections": 16,
+    "max_dims": 6,
+    "max_spans": 4,
+    "max_io": 127,
+    "max_name_bytes": 64,
+    "max_name_count": 4096,
+    "max_names_bytes": 65535,
+    "max_template_bytes": 4096,
+    "max_templates_bytes": 1048576,
+    "max_constants_bytes": 67108864,
+    "max_tensors": 4096,
+    "max_steps": 4096,
+    "max_buffers": 256,
+    "max_templates": 4096,
+    "max_relocs": 8192,
+    "max_waits_per_step": 64,
+    "max_access_per_step": 32,
+    "max_tile_stages": 8,
+    "max_stage_access": 32,
+    "max_pipe_depth": 4,
+    "max_source_ops": 65534,
+    "max_diagnostics_entries": 1024,
+    "max_diag_name_bytes": 64,
+    "max_diag_message_bytes": 256
+  },
+  "tags": {
+    "tensor_ref_none": 65535,
+    "name_ref_none": 65535,
+    "source_op_index_none": 65535,
+    "section_flags_mask": 1,
+    "section_flag_required": 1
+  },
+  "step_flags": {
+    "EXPLICIT_DEPS": 1,
+    "ALL_MASK": 1,
+    "RESERVED_MASK": 254
+  },
+  "access_flags": {
+    "COPY_INDEX_SHIFT": 0,
+    "COPY_INDEX_MASK": 255,
+    "ALL_MASK": 255,
+    "RESERVED_MASK": 0
+  },
+  "hw_tile_desc": {
+    "bytes": 64,
+    "word_bytes": 4,
+    "opcode_word": 15,
+    "opcode_shift": 28,
+    "opcode_mask": 15,
+    "op_space_id_shift": 25,
+    "op_space_id_mask": 7,
+    "opcode_tile": 0,
+    "opcode_set_base": 1,
+    "opcode_nop_fence": 2,
+    "reloc32_fields": {
+      "in_base": 4,
+      "weight_base": 8,
+      "epi_base": 12,
+      "out_base": 16,
+      "in2_base": 36,
+      "in2_stride": 40
+    },
+    "reloc64_set_base_offset": 4,
+    "max_set_base_space_id": 6
+  },
+  "enums": {
+    "layout_kind": {
+      "RAW": 0,
+      "PADDED_ROW": 1,
+      "TILED_BLOCKED": 2,
+      "ONCHIP": 3
+    },
+    "step_kind": {
+      "COMPUTE_HW": 0,
+      "COMPUTE_CPU": 1,
+      "COPY_STRIDED": 2,
+      "PAD_TAIL": 3,
+      "TRANSPOSE": 4,
+      "COMPACT_ROWS": 5,
+      "QUANTIZE": 6,
+      "DEQUANTIZE": 7,
+      "SYNC_RANGE": 8
+    },
+    "engine_id": {
+      "TILE": 0,
+      "DMA2D": 1,
+      "NORM_REDUCE": 2,
+      "POINTWISE": 3,
+      "TRANSPOSE": 4,
+      "CPU": 5,
+      "SYNC": 6
+    },
+    "access_mode": {
+      "READ": 0,
+      "WRITE": 1,
+      "RW": 2
+    },
+    "quant_mode": {
+      "NONE": 0,
+      "PER_TENSOR_AFFINE": 1,
+      "PER_TENSOR_SYM": 2,
+      "PER_CHANNEL_SYM": 3,
+      "GROUP_SYM": 4
+    },
+    "reloc_width": {
+      "32": 32,
+      "64": 64
+    },
+    "reloc_kind": {
+      "ABS_BASE": 0,
+      "BASE_PLUS_OFFSET": 1
+    },
+    "payload_kind": {
+      "NONE": 0,
+      "GEMM": 1
+    },
+    "buffer_owner": {
+      "UNSPECIFIED": 0,
+      "WEIGHTS": 1,
+      "ARENA": 2,
+      "INPUT": 3,
+      "OUTPUT": 4,
+      "CONSTANT": 5,
+      "SCRATCH": 6
+    }
+  },
+  "errors": {
+    "OK": 0,
+    "NULL_PTR": -1,
+    "ALIGNMENT": -2,
+    "BAD_MAGIC": -3,
+    "BAD_ABI": -4,
+    "PKG_TRUNCATED": -5,
+    "CRC_MISMATCH": -6,
+    "ARENA_TOO_SMALL": -7,
+    "HW_CAPS_MISMATCH": -8,
+    "UNSUPPORTED_OP": -9,
+    "UNSUPPORTED_DTYPE": -10,
+    "HAL_DMA": -11,
+    "HAL_CFG": -12,
+    "HAL_TIMEOUT": -13,
+    "BOUNDS": -14,
+    "IO": -15,
+    "JOB_TABLE_FULL": -16,
+    "JOB_NOT_FOUND": -17,
+    "JOB_BUSY": -18,
+    "INVALID_ARG": -19,
+    "NO_MEM": -20,
+    "POOL_EXHAUSTED": -21,
+    "NOT_FOUND": -22,
+    "BUSY": -23,
+    "BACKEND": -24,
+    "CORE_RESET": -25,
+    "BAD_PACKAGE": -26,
+    "BAD_PLAN": -27,
+    "PLAN_COUNT": -28
+  },
+  "hw_geometry": {
+    "algorithm_id": 1,
+    "algorithm_name": "FNV-1a 64 over canonical little-endian u32 fields",
+    "fnv1a64_offset_basis": 14695981039346656037,
+    "fnv1a64_prime": 1099511628211,
+    "fields": [
+      "tile_m",
+      "tile_n",
+      "tile_k",
+      "simd_k",
+      "lanes_n",
+      "dma_bus_width",
+      "onchip_arena_bytes"
+    ]
+  },
+  "diagnostics": {
+    "max_entries": 1024,
+    "max_name_bytes": 64,
+    "max_message_bytes": 256
+  },
+  "payloads": {
+    "compute_payload_bytes": 32,
+    "gemm_tensor_ref_none": 65535,
+    "convention": "COMPUTE_HW step with payload_kind GEMM references one 32-byte lp_compute_payload_t at step.payload_offset in CONSTANTS; payload fields reference TENSORS indices (65535 = none) and optional params range inside CONSTANTS. payload_kind NONE permits opaque constants bytes or zero-length payload."
+  },
+  "structs": {
+    "lp_hw_geometry_t": {
+      "macro": "LP_HW_GEOMETRY",
+      "align": 8,
+      "size": 40,
+      "fields": [
+        {"name": "tile_m", "type": "uint32_t", "offset": 0},
+        {"name": "tile_n", "type": "uint32_t", "offset": 4},
+        {"name": "tile_k", "type": "uint32_t", "offset": 8},
+        {"name": "simd_k", "type": "uint32_t", "offset": 12},
+        {"name": "lanes_n", "type": "uint32_t", "offset": 16},
+        {"name": "dma_bus_width", "type": "uint32_t", "offset": 20},
+        {"name": "onchip_arena_bytes", "type": "uint32_t", "offset": 24},
+        {"name": "reserved", "type": "uint32_t", "offset": 28},
+        {"name": "hash", "type": "uint64_t", "offset": 32}
+      ]
+    },
+    "lp_quant_desc_t": {
+      "macro": "LP_QUANT_DESC",
+      "align": 4,
+      "size": 32,
+      "fields": [
+        {"name": "mode", "type": "uint8_t", "offset": 0},
+        {"name": "flags", "type": "uint8_t", "offset": 1},
+        {"name": "reserved0", "type": "uint16_t", "offset": 2},
+        {"name": "zero_point", "type": "int32_t", "offset": 4},
+        {"name": "scale_ref", "type": "uint32_t", "offset": 8},
+        {"name": "scale_count", "type": "uint32_t", "offset": 12},
+        {"name": "channel_offset", "type": "uint32_t", "offset": 16},
+        {"name": "group_size", "type": "uint32_t", "offset": 20},
+        {"name": "group_scale_ref", "type": "uint32_t", "offset": 24},
+        {"name": "zp_ref", "type": "uint32_t", "offset": 28}
+      ]
+    },
+    "lp_memory_span_t": {
+      "macro": "LP_MEMORY_SPAN",
+      "align": 4,
+      "size": 16,
+      "fields": [
+        {"name": "buffer_slot", "type": "uint16_t", "offset": 0},
+        {"name": "flags", "type": "uint16_t", "offset": 2},
+        {"name": "byte_offset", "type": "uint32_t", "offset": 4},
+        {"name": "byte_len", "type": "uint32_t", "offset": 8},
+        {"name": "reserved", "type": "uint32_t", "offset": 12}
+      ]
+    },
+    "lp_tensor_desc_t": {
+      "macro": "LP_TENSOR_DESC",
+      "align": 8,
+      "size": 208,
+      "fields": [
+        {"name": "addr", "type": "uint64_t", "offset": 0},
+        {"name": "offset_bytes", "type": "uint32_t", "offset": 8},
+        {"name": "row_stride_bytes", "type": "uint32_t", "offset": 12},
+        {"name": "valid_m", "type": "uint32_t", "offset": 16},
+        {"name": "valid_n", "type": "uint32_t", "offset": 20},
+        {"name": "valid_k", "type": "uint32_t", "offset": 24},
+        {"name": "dtype", "type": "uint8_t", "offset": 28},
+        {"name": "layout_kind", "type": "uint8_t", "offset": 29},
+        {"name": "ndim", "type": "uint8_t", "offset": 30},
+        {"name": "span_count", "type": "uint8_t", "offset": 31},
+        {"name": "quant", "type": "lp_quant_desc_t", "offset": 32},
+        {"name": "flags", "type": "uint32_t", "offset": 64},
+        {"name": "source_op_index", "type": "uint16_t", "offset": 68},
+        {"name": "name_ref", "type": "uint16_t", "offset": 70},
+        {"name": "dims", "type": "uint32_t[6]", "offset": 72},
+        {"name": "elem_strides", "type": "uint32_t[6]", "offset": 96},
+        {"name": "byte_strides", "type": "uint32_t[6]", "offset": 120},
+        {"name": "spans", "type": "lp_memory_span_t[4]", "offset": 144}
+      ]
+    },
+    "lp_access_t": {
+      "macro": "LP_ACCESS",
+      "align": 4,
+      "size": 16,
+      "fields": [
+        {"name": "buffer_slot", "type": "uint16_t", "offset": 0},
+        {"name": "mode", "type": "uint8_t", "offset": 2},
+        {"name": "flags", "type": "uint8_t", "offset": 3},
+        {"name": "byte_offset", "type": "uint32_t", "offset": 4},
+        {"name": "byte_len", "type": "uint32_t", "offset": 8},
+        {"name": "reserved", "type": "uint32_t", "offset": 12}
+      ]
+    },
+    "lp_tile_loop_t": {
+      "macro": "LP_TILE_LOOP",
+      "align": 4,
+      "size": 12,
+      "fields": [
+        {"name": "tile_count", "type": "uint32_t", "offset": 0},
+        {"name": "pipe_depth", "type": "uint8_t", "offset": 4},
+        {"name": "reserved0", "type": "uint8_t", "offset": 5},
+        {"name": "stage_offset", "type": "uint16_t", "offset": 6},
+        {"name": "stage_count", "type": "uint16_t", "offset": 8},
+        {"name": "reserved1", "type": "uint16_t", "offset": 10}
+      ]
+    },
+    "lp_tile_stage_t": {
+      "macro": "LP_TILE_STAGE",
+      "align": 4,
+      "size": 16,
+      "fields": [
+        {"name": "engine_id", "type": "uint8_t", "offset": 0},
+        {"name": "lag", "type": "uint8_t", "offset": 1},
+        {"name": "reserved0", "type": "uint16_t", "offset": 2},
+        {"name": "access_offset", "type": "uint32_t", "offset": 4},
+        {"name": "access_count", "type": "uint32_t", "offset": 8},
+        {"name": "reserved1", "type": "uint32_t", "offset": 12}
+      ]
+    },
+    "lp_step_t": {
+      "macro": "LP_STEP",
+      "align": 4,
+      "size": 56,
+      "fields": [
+        {"name": "kind", "type": "uint8_t", "offset": 0},
+        {"name": "engine_id", "type": "uint8_t", "offset": 1},
+        {"name": "flags", "type": "uint8_t", "offset": 2},
+        {"name": "payload_kind", "type": "uint8_t", "offset": 3},
+        {"name": "source_op_index", "type": "uint16_t", "offset": 4},
+        {"name": "name_ref", "type": "uint16_t", "offset": 6},
+        {"name": "waits_offset", "type": "uint32_t", "offset": 8},
+        {"name": "waits_count", "type": "uint32_t", "offset": 12},
+        {"name": "access_offset", "type": "uint32_t", "offset": 16},
+        {"name": "access_count", "type": "uint32_t", "offset": 20},
+        {"name": "payload_offset", "type": "uint32_t", "offset": 24},
+        {"name": "payload_size", "type": "uint32_t", "offset": 28},
+        {"name": "template_offset", "type": "uint32_t", "offset": 32},
+        {"name": "template_size", "type": "uint32_t", "offset": 36},
+        {"name": "tile_loop", "type": "lp_tile_loop_t", "offset": 40},
+        {"name": "reserved", "type": "uint32_t", "offset": 52}
+      ]
+    },
+    "lp_buffer_slot_t": {
+      "macro": "LP_BUFFER_SLOT",
+      "align": 8,
+      "size": 24,
+      "fields": [
+        {"name": "slot", "type": "uint16_t", "offset": 0},
+        {"name": "flags", "type": "uint16_t", "offset": 2},
+        {"name": "owner_class", "type": "uint8_t", "offset": 4},
+        {"name": "copies", "type": "uint8_t", "offset": 5},
+        {"name": "reserved0", "type": "uint16_t", "offset": 6},
+        {"name": "size", "type": "uint64_t", "offset": 8},
+        {"name": "alignment", "type": "uint32_t", "offset": 16},
+        {"name": "reserved1", "type": "uint32_t", "offset": 20}
+      ]
+    },
+    "lp_reloc_t": {
+      "macro": "LP_RELOC",
+      "align": 4,
+      "size": 16,
+      "fields": [
+        {"name": "template_byte_offset", "type": "uint32_t", "offset": 0},
+        {"name": "bo_slot", "type": "uint16_t", "offset": 4},
+        {"name": "bo_byte_offset", "type": "uint32_t", "offset": 8},
+        {"name": "width", "type": "uint8_t", "offset": 12},
+        {"name": "kind", "type": "uint8_t", "offset": 13},
+        {"name": "flags", "type": "uint16_t", "offset": 14}
+      ]
+    },
+    "lp_plan_header_t": {
+      "macro": "LP_PLAN_HEADER",
+      "align": 8,
+      "size": 128,
+      "fields": [
+        {"name": "schema_version", "type": "uint32_t", "offset": 0},
+        {"name": "flags", "type": "uint32_t", "offset": 4},
+        {"name": "tensor_count", "type": "uint32_t", "offset": 8},
+        {"name": "step_count", "type": "uint32_t", "offset": 12},
+        {"name": "buffer_count", "type": "uint32_t", "offset": 16},
+        {"name": "template_count", "type": "uint32_t", "offset": 20},
+        {"name": "reloc_count", "type": "uint32_t", "offset": 24},
+        {"name": "name_count", "type": "uint32_t", "offset": 28},
+        {"name": "waits_count", "type": "uint32_t", "offset": 32},
+        {"name": "access_count", "type": "uint32_t", "offset": 36},
+        {"name": "stage_count", "type": "uint32_t", "offset": 40},
+        {"name": "num_io", "type": "uint32_t", "offset": 44},
+        {"name": "tensor_section_id", "type": "uint16_t", "offset": 48},
+        {"name": "step_section_id", "type": "uint16_t", "offset": 50},
+        {"name": "buffer_section_id", "type": "uint16_t", "offset": 52},
+        {"name": "template_section_id", "type": "uint16_t", "offset": 54},
+        {"name": "reloc_section_id", "type": "uint16_t", "offset": 56},
+        {"name": "name_section_id", "type": "uint16_t", "offset": 58},
+        {"name": "constant_section_id", "type": "uint16_t", "offset": 60},
+        {"name": "exec_plan_section_id", "type": "uint16_t", "offset": 62},
+        {"name": "num_inputs", "type": "uint32_t", "offset": 64},
+        {"name": "num_outputs", "type": "uint32_t", "offset": 68},
+        {"name": "total_arena_bytes", "type": "uint64_t", "offset": 72},
+        {"name": "total_onchip_bytes", "type": "uint64_t", "offset": 80},
+        {"name": "constant_bytes", "type": "uint64_t", "offset": 88},
+        {"name": "workspace_bytes", "type": "uint64_t", "offset": 96},
+        {"name": "max_pipe_depth", "type": "uint32_t", "offset": 104},
+        {"name": "tile_count_total", "type": "uint32_t", "offset": 108},
+        {"name": "diagnostics_flags", "type": "uint32_t", "offset": 112},
+        {"name": "source_op_count", "type": "uint32_t", "offset": 116},
+        {"name": "reserved", "type": "uint64_t", "offset": 120}
+      ]
+    },
+    "lp_section_entry_t": {
+      "macro": "LP_SECTION_ENTRY",
+      "align": 8,
+      "size": 32,
+      "fields": [
+        {"name": "section_id", "type": "uint16_t", "offset": 0},
+        {"name": "flags", "type": "uint16_t", "offset": 2},
+        {"name": "offset", "type": "uint32_t", "offset": 4},
+        {"name": "size", "type": "uint32_t", "offset": 8},
+        {"name": "alignment", "type": "uint32_t", "offset": 12},
+        {"name": "crc32", "type": "uint32_t", "offset": 16},
+        {"name": "reserved", "type": "uint32_t", "offset": 20},
+        {"name": "hash", "type": "uint64_t", "offset": 24}
+      ]
+    },
+    "lp_pkg_v6_header_t": {
+      "macro": "LP_PKG_V6_HEADER",
+      "align": 8,
+      "size": 128,
+      "fields": [
+        {"name": "magic", "type": "uint32_t", "offset": 0},
+        {"name": "abi_version", "type": "uint32_t", "offset": 4},
+        {"name": "header_size", "type": "uint32_t", "offset": 8},
+        {"name": "total_size", "type": "uint32_t", "offset": 12},
+        {"name": "section_count", "type": "uint32_t", "offset": 16},
+        {"name": "flags", "type": "uint32_t", "offset": 20},
+        {"name": "required_features", "type": "uint32_t", "offset": 24},
+        {"name": "payload_crc32", "type": "uint32_t", "offset": 28},
+        {"name": "hw_geometry", "type": "lp_hw_geometry_t", "offset": 32},
+        {"name": "directory_offset", "type": "uint32_t", "offset": 72},
+        {"name": "directory_entry_size", "type": "uint32_t", "offset": 76},
+        {"name": "reserved", "type": "uint32_t[12]", "offset": 80}
+      ]
+    },
+    "lp_compute_payload_t": {
+      "macro": "LP_COMPUTE_PAYLOAD",
+      "align": 4,
+      "size": 32,
+      "fields": [
+        {"name": "op_kind", "type": "uint16_t", "offset": 0},
+        {"name": "flags", "type": "uint16_t", "offset": 2},
+        {"name": "input_tensor", "type": "uint16_t", "offset": 4},
+        {"name": "input2_tensor", "type": "uint16_t", "offset": 6},
+        {"name": "weight_tensor", "type": "uint16_t", "offset": 8},
+        {"name": "output_tensor", "type": "uint16_t", "offset": 10},
+        {"name": "epilogue_tensor", "type": "uint16_t", "offset": 12},
+        {"name": "lut_tensor", "type": "uint16_t", "offset": 14},
+        {"name": "params_offset", "type": "uint32_t", "offset": 16},
+        {"name": "params_size", "type": "uint32_t", "offset": 20},
+        {"name": "reserved0", "type": "uint32_t", "offset": 24},
+        {"name": "reserved1", "type": "uint32_t", "offset": 28}
+      ]
+    }
+  }
+}

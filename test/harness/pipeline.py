@@ -53,7 +53,7 @@ from test.harness.models import ModelSpec
 
 # Constants & Diagnostics --------------------------------------------------------------------------
 
-ALL_TIERS: tuple[str, ...] = ("ir", "emulator", "c_sw", "migen_sim", "xsim", "fpga")
+ALL_TIERS: tuple[str, ...] = ("ir", "emulator", "mockplan", "c_sw", "migen_sim", "xsim", "fpga")
 MIGEN_SIM_OPT_IN_ENV = "LITENPU_HARNESS_ALLOW_MIGEN_SIM"
 _MIGEN_SIM_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
@@ -304,6 +304,22 @@ class VerificationPipeline:
                         f"got HW ops {[o.name for o in sorted(hw_op_types)]}."
                     )
 
+        mockplan_pkg: bytes | None = None
+        if "mockplan" in norm_tiers:
+            from litenpu.compiler.plan_builder import build_v6_plan_from_compiled, serialize_v6_plan
+            from test.harness.mock_plan_runtime import load_v6_package
+
+            try:
+                built_v6 = build_v6_plan_from_compiled(compiled)
+                v6_result = serialize_v6_plan(built_v6)
+                mockplan_pkg = bytes(v6_result.pkg_bytes)
+                load_v6_package(mockplan_pkg, hw_config=hw_cfg)
+            except Exception as exc:
+                raise ValueError(
+                    f"[{name}] tier 'mockplan' requires a Phase 3A R1 GEMM-compatible v6 plan "
+                    f"under {hw_cfg.features_expr!r}; v6 plan build/validation failed: {exc}"
+                ) from exc
+
         caps_checked = 0
         for bad_feat in incompatible_features:
             bad_cfg = retarget_hw_config(hw_cfg, bad_feat)
@@ -321,6 +337,23 @@ class VerificationPipeline:
                     f"[{name}] C litenpu_init returned rc={rc_bad} instead of "
                     f"LITENPU_ERR_HW_CAPS_MISMATCH ({LITENPU_ERR_HW_CAPS_MISMATCH}) on {bad_cfg.features_expr}!"
                 )
+            if mockplan_pkg is not None:
+                from test.harness.mock_plan_runtime import load_v6_package as load_v6_mockplan
+
+                try:
+                    load_v6_mockplan(mockplan_pkg, hw_config=bad_cfg)
+                except Exception as exc:
+                    if getattr(exc, "code", None) != LITENPU_ERR_HW_CAPS_MISMATCH:
+                        raise AssertionError(
+                            f"[{name}] mockplan loader rejected {bad_cfg.features_expr} with "
+                            f"{type(exc).__name__} code={getattr(exc, 'code', None)} instead of "
+                            f"LITENPU_ERR_HW_CAPS_MISMATCH ({LITENPU_ERR_HW_CAPS_MISMATCH})!"
+                        ) from exc
+                else:
+                    raise AssertionError(
+                        f"[{name}] mockplan loader failed to reject {hw_cfg.features_expr} v6 pkg "
+                        f"on {bad_cfg.features_expr}!"
+                    )
             caps_checked += 1
 
         fallback_pkgs: list[tuple[HardwareConfig, CompiledPackage]] = []
@@ -346,6 +379,14 @@ class VerificationPipeline:
                 outputs_by_tier["emulator"] = run_golden_emulator(
                     compiled.pkg_bytes, q_in, hw_cfg, max_k_chunk=max_k_chunk
                 )
+
+            if "mockplan" in norm_tiers:
+                from test.harness.mock_plan_runtime import run_mockplan_tier
+
+                assert mockplan_pkg is not None
+                mp_out, mp_meta = run_mockplan_tier(mockplan_pkg, q_in, hw_cfg)
+                outputs_by_tier["mockplan"] = mp_out
+                telemetry["mockplan"] = mp_meta
 
             if "c_sw" in norm_tiers:
                 c_out, c_meta = self.c_sw.run_package(

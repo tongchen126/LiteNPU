@@ -75,6 +75,9 @@ extern "C" {
 #define LITENPU_ERR_BUSY              (-23)
 #define LITENPU_ERR_BACKEND           (-24)
 #define LITENPU_ERR_CORE_RESET        (-25)
+#define LITENPU_ERR_BAD_PACKAGE       (-26)
+#define LITENPU_ERR_BAD_PLAN          (-27)
+#define LITENPU_ERR_PLAN_COUNT        (-28)
 
 #define LITENPU_POLL_DONE             1
 #define LITENPU_POLL_PENDING          0

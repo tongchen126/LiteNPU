@@ -10,6 +10,9 @@ build/
 # Binary, model & compiled artifacts
 *.onnx
 *.bin
+# Frozen golden corpus fixtures (narrow exceptions; keep all other *.bin ignored)
+!test/golden/inputs/*.bin
+!test/golden/outputs/*.bin
 *.npz
 *.bit
 *.so

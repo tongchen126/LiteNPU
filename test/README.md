@@ -5,7 +5,7 @@ This directory contains the automated unit test suites, ABI/RTL contract checks,
 > **Slow-simulation guardrail (`migen_sim`)**:
 > - `--tiers all` is **forbidden** and rejected with a clear error because it expands to include Python `migen.sim` (`migen_sim`) plus every hardware tier. Always pass explicit tier lists such as `--tiers ir,emulator,c_sw` or a directed `--tiers ir,emulator,c_sw,xsim` request.
 > - Running `migen_sim` on **medium/large models or multi-sample/multi-distribution sweeps is forbidden**. Such requests are rejected by `VerificationPipeline`/the CLI unless the caller explicitly opts in with `--allow-migen-sim` or `LITENPU_HARNESS_ALLOW_MIGEN_SIM=1`; use fast software tiers (`ir,emulator,c_sw`) for broad sweeps and single-sample directed Vivado `xsim`/FPGA for RTL evidence.
-> - There is **no `mock` harness tier**. `mock` is a host-only C backend used by unit/host tests, not a verification tier; do not add or expect `--tiers mock`.
+> - There is **no `mock` harness tier**. `mock` is a host-only C backend used by unit/host tests, not a verification tier; do not add or expect `--tiers mock`. The registered Phase 3A `mockplan` tier is a separate mechanical v6 ExecutionPlan mock/host runtime (`test/harness/mock_plan_runtime.py`), not the legacy `mock` C backend.
 
 ---
 
@@ -32,10 +32,22 @@ test/
 │   ├── distributions.py                # 6 deterministic input distributions + external / MNIST sample injection
 │   ├── models.py                       # Parameterized QDQ/QAT/W4A8 builders & micro/medium/large ModelSpec catalog
 │   ├── backends.py                     # Unified runners: `ir`, `emulator`, `c_sw`, `migen_sim`, `xsim`, `fpga`
+│   ├── mock_plan_runtime.py            # Phase 3A mechanical v6 plan runtime (`mockplan` tier, reloc/tile-loop helpers)
 │   ├── pipeline.py                     # Multi-tier 0-ULP comparator (`TierMismatchError`), fallback & caps verifier
 │   └── cli.py                          # CLI parser & batch runner (`python3 -m test.harness.cli ...`)
+├── golden/                             # Frozen numpy-oracle golden corpus (manifest + tiny .bin inputs/outputs + explicit refreeze script)
+├── test_oracle_independence.py         # Phase 3A oracle independence guard (emulator/golden must not reuse runtime layout primitives/emitter)
+├── test_golden_corpus.py               # Phase 3A frozen golden corpus read-only checks
+├── test_reloc_contract.py              # Phase 3A real 64B `HWTileDesc` template/reloc contract & negative tests (8)
+├── test_plan_cardinality.py            # Phase 3A single-plan cardinality/`PLAN_DIRECTORY`/clean-reject tests (9)
+├── test_hw_geometry_fingerprint.py     # Phase 3A `hw_geometry` fingerprint field/reject tests (6)
+├── test_layout_algebra.py              # Phase 3A Python/C/emulator layout algebra parity/property tests (8)
+├── test_step_kind_coverage.py          # Phase 3A closed step-kind coverage matrix tests (6)
+├── test_plan_schedule.py               # Phase 3A static waits/access conflict closure/schedule tests (22; not hardware overlap evidence)
+├── test_tile_pipeline.py               # Phase 3A tile-loop schema/conflict/copy + ABI v3 `pipe_depth>0` reject tests (25)
+├── test_p3a_boundary_rules.py          # Phase 3A boundary lint rule tests (9)
 ├── pkg_compiler/                       # Thin compatibility re-export shim of `litenpu.compiler` for v4 package test harnesses
-├── c_fixtures/                         # Compile-time C11 `sizeof`/`offsetof` ABI checks & mock LiteX CSR headers
+├── c_fixtures/                         # Compile-time C11 `sizeof`/`offsetof` ABI checks, mock LiteX CSR headers & Phase 3A `plan_contract_probe.c`
 ├── stage/                              # Local untracked archive of historical `test_phase1..4_*.py` (NO `__init__.py`)
 ├── test_common_abi.py                  # DTypes, 64B `PackageHeader`/`LayerDesc`/`JobDesc` round-trip, C ABI & requant
 ├── test_compiler_u1_u3.py              # Compiler U1 (ONNX IR vs ORT), U2 (packing, arena, CRC32, CLI), U3 (Emulator)
@@ -81,7 +93,62 @@ python3 test/verify_harness.py \
   --scales all \
   --distributions all \
   --work-dir build/harness_sw
+
+# Phase 3A R1 / R2-SIM minimal vertical slice (v6 plan + mechanical mockplan host runtime, 0-ULP, no board)
+python3 test/verify_harness.py \
+  --tiers ir,emulator,mockplan \
+  --models micro_gemm_odd_m1 \
+  --distributions uniform,boundary \
+  --work-dir build/refactor/P3A/mockplan_verify \
+  --out-json build/refactor/P3A/mockplan_verify/report.json
+
+# Phase 3A oracle independence + frozen golden corpus (read-only; explicit refreeze is a separate commit action)
+python3 -m unittest test.test_oracle_independence test.test_golden_corpus -v
+
+# Phase 3A plan budget (GEMM-only exact plans; non-GEMM proxies report phase3a_estimate=true)
+python3 tools/plan_budget.py --models micro_gemm_odd_m1 \
+  --out-json build/refactor/P3A/mockplan/plan_budget_micro.json
 ```
+
+### Phase 3A `mockplan` tier & golden corpus notes
+- Tiers registered in `test/harness/pipeline.py` are `ir`, `emulator`, `mockplan`, `c_sw`, `migen_sim`, `xsim`, `fpga`.
+  `mockplan` builds a v6 package from the compiled model and executes it mechanically through
+  `test/harness/mock_plan_runtime.py` (`MockPlanRuntime` / `run_mock_plan` / `execute_v6_package` /
+  `run_mockplan_tier`), validating `hw_geometry`/`required_features`, template descriptors, and
+  relocations, honoring static waits/waves (`force_serial=True` available), and replaying
+  declarative `tile_loop` stages/lags. Its Phase 3A scope is R1 GEMM plans; requesting `mockplan`
+  for an unsupported non-GEMM model raises a clear error (never a silent skip).
+- R1 `TEMPLATES` are real 64-byte hardware `HWTileDesc` records (`<16I`, `addr_space_cfg` opcode
+  `TILE` and per-slot `AddrSpaceID` bindings: input=INPUT(3), weights=WEIGHTS(1), epi=LUT(6),
+  params=AUX_KV(5), arena=ARENA(2), output=OUTPUT(4)). Operand words `in_base`/`weight_base`/
+  `epi_base`/`out_base` are zero placeholders patched by 32-bit `BASE_PLUS_OFFSET` relocations
+  relative to per-slot base-window offsets (`bo_bases`, default 0; 32-bit overflow rejected).
+  Optional `OP_SET_BASE` width-64 pseudo-descriptor templates are supported through the schema
+  relocation path (`inspect_op_set_base_templates` helper); R1 execution does not need 64-bit
+  pointer resolution. Tile order is frozen `mt * n_tiles + nt`; `m_valid`/`quant_cfg` and strides
+  are validated against `GemmParams` and tensor descriptors.
+- Frozen ABI v3 rejects active `tile_loop.pipe_depth > 0` with `LITENPU_ERR_UNSUPPORTED_OP`.
+  `load_v6_package`/`MockPlanRuntime`/`run_mock_plan` default `allow_pipelined=False`; synthetic
+  mock/schema-only pipeline tests may explicitly pass `allow_pipelined=True` (or
+  `PLAN_CAP_PIPELINED_TILE_LOOP` capability bit). This is a deterministic **mock stage replay**
+  and **mock wave replay**, not a hardware overlap or pipelining claim; metadata labels this
+  explicitly and reports static `overlap_potential_ratio` (alias `overlap_ratio`).
+- The frozen numpy-oracle corpus lives in `test/golden/` (`manifest.json` + tiny raw `.bin`
+  inputs/outputs only, no ONNX/package blobs). Tests are strictly read-only; an intentional
+  oracle/model update requires the separate explicit command
+  `python3 test/golden/freeze_corpus.py --refreeze` in a dedicated commit.
+- Phase 3A boundary lint rules live in `tools/check_layers.py`
+  (`legacy_hardware_template_marker`, `phase3a_dynamic_hook_dispatch`,
+  `layout_primitive_ownership`, `validator_layout_derivation`,
+  `mock_hardware_overlap_claim`); the baseline JSON is unchanged and the linter reports
+  `PASS findings=224 baselined=224 non_baselined=0`. The Phase 3A test files listed in
+  Section 2 and `test/c_fixtures/plan_contract_probe.c` are present and independently
+  verified (`V-STATIC-P3A` PASS zero defects; `V-SIM-P3A` PASS selected suite 161 tests
+  OK / 0 skips; R1/R2-SIM fresh 0-ULP PASS, 2 samples/24 bytes, 0 skips;
+  plan_bytes 5312, templates 3/192B, relocs 12, tiles 3, pipe_depth 0, mock-only labels;
+  plan budget PASS; driver prod/mock builds and strict C99 compiles PASS; reports
+  `build/refactor/verify/P3A/static/report_r3.md` and `build/refactor/verify/P3A/sim/report_r2.md`)
+  and are included in the Phase 3A commit.
 
 ### Tier B — Vivado `xsim` Cycle-Accurate RTL Simulation (`TileEngine` + `TensorDMA` + LFSR DRAM Stalls)
 ```sh

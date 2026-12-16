@@ -1262,6 +1262,9 @@ const char *litenpu_strerror(int err_code)
     case LITENPU_ERR_BUSY:             return "Resource busy";
     case LITENPU_ERR_BACKEND:          return "Backend error";
     case LITENPU_ERR_CORE_RESET:       return "Core reset occurred";
+    case LITENPU_ERR_BAD_PACKAGE:      return "Malformed package section/TLV";
+    case LITENPU_ERR_BAD_PLAN:         return "Invalid execution plan";
+    case LITENPU_ERR_PLAN_COUNT:       return "Package must contain exactly one execution plan";
     default:                           return "Unknown error";
     }
 }
