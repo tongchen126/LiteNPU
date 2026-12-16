@@ -32,6 +32,7 @@ setup(
         "litenpu",
         "litenpu.compiler",
         "litenpu.compiler.onnx_frontend",
+        "litenpu.compiler.passes",
         "litenpu.core",
         "litenpu.frontend",
         "litenpu.soc",
@@ -52,7 +53,6 @@ setup(
         "litenpu.demo",
         "litenpu.test",
         "litenpu.test.harness",
-        "litenpu.test.pkg_compiler",
     ],
     include_package_data          = True,
     package_data                  = {

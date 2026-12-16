@@ -20,6 +20,11 @@ from litenpu.common import (
     QuantScheme,
 )
 
+# Source-operator provenance sentinel (matches v6 plan `SOURCE_OP_INDEX_NONE` / `0xFFFF`) --------
+
+SOURCE_OP_INDEX_NONE = 0xFFFF
+
+
 # Sub-Operation Enumerations -----------------------------------------------------------------------
 
 class TransposeSubOp(IntEnum):
@@ -175,6 +180,9 @@ class LayerIR:
     g_mult_u16:         np.ndarray | None = None  # `[N, num_groups]` uint16 group multipliers in `[0..1023]`.
     g_wzp_s8:           np.ndarray | None = None  # `[N, num_groups]` int8 shifted zero-points `z'_w[n, g]`.
     raw_bias_fp32:      np.ndarray | None = None  # `[N]` exact FP32 bias before integer quantization.
+
+    # Provenance / metadata (backward-compatible defaults):
+    source_op_index:    int               = SOURCE_OP_INDEX_NONE  # Original GraphIR layer ordinal or NONE (0xFFFF).
 
     @property
     def asym_w_zp(self) -> int:

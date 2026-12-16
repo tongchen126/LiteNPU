@@ -10,8 +10,8 @@
 
 Usage::
 
-    python3 test/model_matrix/run_matrix.py --tiers ir,emulator
-    python3 test/model_matrix/run_matrix.py --tiers ir,emulator --models resnet18,vit_b16
+    python3 test/model_matrix/run_matrix.py --tiers ir,emulator,mockplan
+    python3 test/model_matrix/run_matrix.py --tiers ir,emulator,mockplan --models resnet18,vit_b16
     python3 test/model_matrix/run_matrix.py --throughput
 """
 

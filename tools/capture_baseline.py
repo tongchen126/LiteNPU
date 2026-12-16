@@ -249,7 +249,6 @@ def build_baseline(
     package_abi = {
         "pkg_magic": int(common.LITENPU_PKG_MAGIC),
         "pkg_abi_version": int(common.LITENPU_PKG_ABI_VERSION),
-        "pkg_abi_version_min_supported": int(common.LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED),
         "hw_abi_version": int(common.LITENPU_HW_ABI_VERSION),
         "legacy_abi_version": int(common.LITENPU_ABI_VERSION),
         "align_bytes": int(common.LITENPU_ALIGN_BYTES),

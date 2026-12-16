@@ -8,10 +8,12 @@ byte-exact** checks.
 It deliberately does **not** modify any existing test or library code: it consumes the public
 `test.harness` builders, `litenpu.compiler`, and `litenpu.common`.
 
-**Current baseline (reference 8x8 configuration):** matrix rows are verified across the
-canonical `ir` / `emulator` software tiers with minimality and capability gating enabled. See
-[`docs/feature_compatibility_matrix.md`](../../docs/feature_compatibility_matrix.md#5-verification-evidence-snapshot)
-for the evidence snapshot.
+**Current baseline (reference 8x8 configuration):** matrix rows are compiled through the v6
+single-plan package API; the runner supports the canonical `ir` / `emulator` / `mockplan` v6
+software tiers with minimality and capability gating enabled. Required representative proxies,
+W4 proxies, and the **full 41-row catalog 3-tier sweep pass 41/41 0-ULP** in Phase 4
+implementation logs (see the Phase 4 coverage note below and
+[`docs/feature_compatibility_matrix.md`](../../docs/feature_compatibility_matrix.md#5-verification-evidence-snapshot)).
 
 > **Two different geometries.** Verification (compile/0-ULP simulation) runs on the 8x8 @ 100 MHz
 > array described below; the throughput/FPS estimates in `fps.py` and
@@ -28,24 +30,46 @@ For every catalog row the runner (`verify.py`):
 
 1. **Builds** the compact ONNX QDQ proxy (architecture-faithful operator mix, scaled down so it
    simulates in seconds).
-2. **Compiles** it for the declared minimum feature mask on the reference geometry:
+2. **Compiles** it through the v6 `compile_onnx_to_package` / `CompiledPackage` compiler API
+   for the declared minimum feature mask on the reference geometry:
    `tile 16x16x16`, `SIMD_K=8`, `LANES_N=8`, `DMA 128-bit` — the `8x8 @ 100 MHz` verification
    array (throughput estimates use 16x16 @ 133 MHz, see the note above).
-3. **Checks feature coverage**: `package.required_features ⊆ declared mask`.
-4. **Checks acceleration**: every compute layer has `LayerFlags.HW_ACCELERATED`; only structural
-   glue (`FLATTEN_RESHAPE`, `PAD`) may stay on the soft core. The report also counts
-   `im2col_layers`: HW layers that still need a CPU im2col materialization prepass (possible on
-   stride/group edge cases). The minimality proof requires a lower mask not to *increase* that
-   count.
+3. **Checks feature coverage**: `parsed_package.required_features ⊆ declared mask` and the
+   emitted v6 `Plan`/wire package step kinds/engines/payload kinds agree with the normalized
+   layout, with valid payload/OpRecord references into LCP2 `CONSTANTS`.
+4. **Checks acceleration**: every compute layer is a `COMPUTE_HW` v6 step (with its
+   `LayerFlags.HW_ACCELERATED` flag); only structural glue (`FLATTEN_RESHAPE`, `PAD`) may stay
+   on the soft core. The report also counts `im2col_layers`: HW layers that still need a CPU
+   im2col materialization prepass (possible on stride/group edge cases). The minimality proof
+   requires a lower mask not to *increase* that count.
 5. **Proves minimality** (optional): every strictly smaller preset mask either fails to compile,
    still requires missing bits, or leaves a feature-gated layer on the CPU.
-6. **Proves capability gating** (optional): loading the same package on a reduced mask is
-   rejected by `GoldenTileEmulator` (runtime capability gating is verified separately).
-7. **Runs the canonical software tiers** through `test.harness.pipeline.VerificationPipeline`:
-   `ir` and `emulator`; both outputs must be byte-identical (0 ULP) to the IR reference.
+6. **Proves capability gating** (optional): loading the same v6 package on a reduced mask is
+   rejected by the v6 `GoldenTileEmulator` (runtime capability gating is verified separately).
+7. **Runs the canonical v6 software tiers** through `test.harness.pipeline.VerificationPipeline`:
+   `ir`, `emulator`, and `mockplan`; all outputs must be byte-identical (0 ULP) to the IR
+   reference.
 
-> **Canonical software tiers only.** This suite supports `ir` and `emulator`; other harness
-> tiers are rejected deterministically with `ValueError`.
+> **Canonical software tiers only.** This suite supports `ir`, `emulator`, and `mockplan`;
+> removed legacy tiers (e.g. `c_sw`, `migen_sim`, `xsim`, `fpga`) and unknown tiers are rejected
+> deterministically with `ValueError`.
+>
+> **Phase 4 coverage note (working tree; independently verified PASS `V-STATIC-P4`/`V-SIM-P4`;
+> ready for the Phase 4 commit — no commit hash claimed):** default CLI tiers are
+> `ir,emulator,mockplan`. Required proxies (`resnet18`, `mobilenetv3_small`, `bert_base`,
+> `vit_b16`, `yolov8n_w4`) and W4 proxies (`vit_w4`, `resnet18_w4`, `smollm2_w4`, `yolov8n_w4`)
+> pass 3-tier 0-ULP in evidence (`build/refactor/P4/TESTC/matrix/report.json`,
+> `build/refactor/P4/WP5C/models*/report.json`). **Full 41-row catalog 3-tier sweep passes 41/41
+> (failed_models=0, checked_bytes=37404, 0-ULP)** in `build/refactor/P4/WP5C/full/report.json`.
+> `mockplan` implements full CPU/layout opcode coverage including `CONV_TRANSPOSE2D`,
+> `RESIZE_BILINEAR`, `GROUPNORM`, `WHERE_SELECT`, `PRELU`, and standalone
+> `QUANTIZE_INPUT`/`DEQUANTIZE_OUTPUT`; truly unknown/unsupported opcodes fail loudly
+> (`MockPlanUnsupportedError`) rather than silently skipping. Independent verification PASSED:
+> `V-STATIC-P4` zero remaining defects (`build/refactor/verify/P4/static/report_r2.md`, original
+> `report.md`) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`,
+> original `report.md`; final delta 19/19 tests 0 skips, manifest SHA matches emulator, frozen
+> `.bin` unchanged); 63 root `test/test_*.py` files; one existing documented opt-in
+> `LITENPU_MATRIX_SIM=1` skip remains.
 
 ---
 
@@ -62,20 +86,20 @@ python3 test/model_matrix/run_matrix.py --list
 # Print the 16x16 @ 133 MHz throughput table (JSON lines)
 python3 test/model_matrix/run_matrix.py --throughput
 
-# Full sweep (compile + ir/emulator + minimality + gating)
+# Full sweep (v6 compile + ir/emulator/mockplan + minimality + gating)
 python3 test/model_matrix/run_matrix.py \
-  --tiers ir,emulator \
+  --tiers ir,emulator,mockplan \
   --work-dir build/model_matrix_sw \
   --out-json build/model_matrix_sw/report.json
 
 # Selective sweep
 python3 test/model_matrix/run_matrix.py \
   --models resnet18,mobilenetv3_small,bert_base,vit_b16,yolov8n_w4 \
-  --tiers ir,emulator \
+  --tiers ir,emulator,mockplan \
   --work-dir build/model_matrix_sel
 
 # Only CNN rows
-python3 test/model_matrix/run_matrix.py --cnn-only --tiers ir,emulator
+python3 test/model_matrix/run_matrix.py --cnn-only --tiers ir,emulator,mockplan
 ```
 
 Useful flags: `--models`, `--families`, `--cnn-only`, `--no-minimal-check`, `--no-gating`,
@@ -87,7 +111,7 @@ suite:
 ```sh
 python3 -m unittest test.model_matrix.test_model_matrix -v
 
-# Opt in to the full software-tier sweep inside unittest
+# Opt in to the full software-tier sweep inside unittest (one existing opt-in skip without this flag)
 LITENPU_MATRIX_SIM=1 python3 -m unittest test.model_matrix.test_model_matrix -v
 ```
 
@@ -137,5 +161,5 @@ small proxy shape. Camera-ready MAC counts and bandwidth assumptions are documen
    - `required_features ⊆ declared mask`,
    - no feature-gated CPU fallback,
    - the lower-mask probe reports the declared mask as minimal,
-   - `ir == emulator` at 0 ULP.
+   - `ir == emulator == mockplan` at 0 ULP via the v6 pipeline.
 4. Update `docs/feature_compatibility_matrix.md` and `docs/performance_estimation.md`.

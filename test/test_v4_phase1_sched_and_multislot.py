@@ -270,16 +270,15 @@ int main(int argc, char **argv)
 {
     size_t pkg_len = 0u, in_len = 0u, gold_len = 0u;
     uint8_t *pkg = NULL, *in_buf = NULL, *gold_buf = NULL;
-    uint8_t out_buf[4096];
-    uint8_t batch_in[4096];
     uint8_t batch_out[4096];
     size_t sched_pool_bytes;
     litenpu_device_cfg_t dcfg;
     litenpu_device_t *dev = NULL;
     litenpu_model_t *m1 = NULL, *m2 = NULL, *m3 = NULL;
     litenpu_runner_t *r1 = NULL, *r2 = NULL;
-    litenpu_session_t *s1 = NULL, *s2 = NULL, *s3 = NULL;
+    litenpu_session_t *s1 = NULL, *s2 = NULL;
     litenpu_delegate_t *d1 = NULL, *d2 = NULL;
+    litenpu_model_info_t minfo;
     litenpu_io_info_t in_info, out_info;
     litenpu_tensor_view_t in_v, out_v;
     litenpu_async_handle_t ah;
@@ -318,9 +317,10 @@ int main(int argc, char **argv)
         free(pkg); free(in_buf); free(gold_buf);
         return 12;
     }
+    memset(batch_out, 0, sizeof(batch_out));
 
     litenpu_device_cfg_init_default(&dcfg);
-    rc = litenpu_open_uri("mock://?cores=1&features=0x1f&onchip_kb=0", &dcfg, &dev);
+    rc = litenpu_open_uri("mock://?cores=1&features=0xf&onchip_kb=0", &dcfg, &dev);
     if (rc != LITENPU_OK || dev == NULL) {
         fprintf(stderr, "FAIL: open_uri rc=%d\n", rc);
         free(pkg); free(in_buf); free(gold_buf);
@@ -344,18 +344,34 @@ int main(int argc, char **argv)
         free(pkg); free(in_buf); free(gold_buf);
         return 15;
     }
+    if (litenpu_runner_num_inputs(r1) != 1u || litenpu_runner_num_outputs(r1) != 1u ||
+        litenpu_runner_num_arena_slots(r1) != 0u ||
+        litenpu_runner_is_pure_hw_single_seg(r1)) {
+        fprintf(stderr, "FAIL: Phase 4 runner metadata/API shape mismatch\n");
+        litenpu_runner_destroy(r1);
+        litenpu_close(dev);
+        free(pkg); free(in_buf); free(gold_buf);
+        return 15;
+    }
     litenpu_runner_destroy(r1);
     r1 = NULL;
 
     /* Check static model slot cap == 2u */
     rc = litenpu_model_load_buffer(dev, pkg, pkg_len, NULL, &m1);
-    rc |= litenpu_model_load_buffer(dev, pkg, pkg_len, NULL, &m2);
     if (rc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: load 2 static models rc=%d\n", rc);
+        fprintf(stderr, "FAIL: load m1 rc=%d\n", rc);
+        litenpu_close(dev);
+        free(pkg); free(in_buf); free(gold_buf);
+        return 16;
+    }
+    rc = litenpu_model_load_buffer(dev, pkg, pkg_len, NULL, &m2);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: load m2 rc=%d\n", rc);
         return 16;
     }
     if (litenpu_model_load_buffer(dev, pkg, pkg_len, NULL, &m3) != LITENPU_ERR_POOL_EXHAUSTED) {
         fprintf(stderr, "FAIL: expected 3rd static model to fail POOL_EXHAUSTED\n");
+        if (m3 != NULL) litenpu_model_destroy(m3);
         return 17;
     }
 
@@ -367,15 +383,36 @@ int main(int argc, char **argv)
     }
     if (litenpu_session_create(m2, NULL, &s2) != LITENPU_ERR_POOL_EXHAUSTED) {
         fprintf(stderr, "FAIL: expected 2nd static session to fail on runner slot cap=1\n");
+        if (s2 != NULL) litenpu_session_destroy(s2);
         return 19;
     }
-    (void)s3;
 
-    (void)litenpu_model_get_input_info(m1, 0u, &in_info);
-    (void)litenpu_model_get_output_info(m1, 0u, &out_info);
+    if (litenpu_model_get_info(m1, &minfo) != LITENPU_OK ||
+        minfo.num_inputs != 1u || minfo.num_outputs != 1u ||
+        minfo.num_layers < 1u || minfo.total_arena_bytes == 0ULL) {
+        fprintf(stderr, "FAIL: v6 model info mismatch\n");
+        return 19;
+    }
+    if (litenpu_model_get_input_info(m1, 0u, &in_info) != LITENPU_OK ||
+        litenpu_model_get_output_info(m1, 0u, &out_info) != LITENPU_OK) {
+        fprintf(stderr, "FAIL: get_input/output_info\n");
+        return 19;
+    }
+    if (in_info.direction != (uint8_t)LITENPU_IO_DIR_INPUT ||
+        out_info.direction != (uint8_t)LITENPU_IO_DIR_OUTPUT ||
+        in_info.dtype != (uint8_t)LITENPU_DTYPE_INT8 ||
+        out_info.dtype != (uint8_t)LITENPU_DTYPE_INT8 ||
+        in_info.ndim != 2u || out_info.ndim != 2u ||
+        in_info.shape[0] != 16u || in_info.shape[1] != 32u ||
+        out_info.shape[0] != 16u || out_info.shape[1] != 16u ||
+        in_info.byte_size != 512u || out_info.byte_size != 256u ||
+        in_len != 16u * (size_t)in_info.byte_size ||
+        gold_len != 16u * (size_t)out_info.byte_size) {
+        fprintf(stderr, "FAIL: v6 IO metadata / vector sizing mismatch\n");
+        return 19;
+    }
 
-    /* Zero-malloc session_run */
-    memset(out_buf, 0, sizeof(out_buf));
+    /* Phase 4 API shape: count validation is active; execution defers to Phase 5. */
     litenpu_tensor_view_init(&in_v);
     in_v.data = in_buf;
     in_v.dtype = in_info.dtype;
@@ -384,59 +421,67 @@ int main(int argc, char **argv)
     in_v.shape[1] = 32;
 
     litenpu_tensor_view_init(&out_v);
-    out_v.data = out_buf;
+    out_v.data = batch_out;
     out_v.dtype = out_info.dtype;
     out_v.ndim = 2u;
     out_v.shape[0] = 16;
     out_v.shape[1] = 16;
 
+    rc = litenpu_session_run(s1, &in_v, 0u, &out_v, 1u, &stats);
+    if (rc != LITENPU_ERR_INVALID_ARG || strlen(litenpu_session_last_error(s1)) == 0u) {
+        fprintf(stderr, "FAIL: expected INVALID_ARG on input count mismatch, got rc=%d\n", rc);
+        return 20;
+    }
+    rc = litenpu_session_run(s1, &in_v, 1u, &out_v, 2u, &stats);
+    if (rc != LITENPU_ERR_INVALID_ARG) {
+        fprintf(stderr, "FAIL: expected INVALID_ARG on output count mismatch, got rc=%d\n", rc);
+        return 20;
+    }
     rc = litenpu_session_run(s1, &in_v, 1u, &out_v, 1u, &stats);
-    if (rc != LITENPU_OK || memcmp(out_buf, gold_buf, out_info.byte_size) != 0) {
-        fprintf(stderr, "FAIL: baremetal static session_run rc=%d or 0-ULP mismatch\n", rc);
+    if (rc != LITENPU_ERR_UNSUPPORTED_OP ||
+        strstr(litenpu_session_last_error(s1), "Phase 5") == NULL) {
+        fprintf(stderr, "FAIL: baremetal static session_run rc=%d\n", rc);
         return 20;
     }
 
-    /* Zero-malloc session_run_async + poll + wait */
-    memset(out_buf, 0, sizeof(out_buf));
+    memset(&ah, 0xAA, sizeof(ah));
     rc = litenpu_session_run_async(s1, &in_v, 1u, &out_v, 1u, &ah);
-    if (rc != LITENPU_OK) {
+    if (rc != LITENPU_ERR_UNSUPPORTED_OP || ah.handle_id != 0u) {
         fprintf(stderr, "FAIL: baremetal session_run_async rc=%d\n", rc);
         return 21;
     }
-    rc = litenpu_session_poll(s1, ah);
-    if (rc < 0) {
-        fprintf(stderr, "FAIL: baremetal session_poll rc=%d\n", rc);
-        return 22;
-    }
-    rc = litenpu_session_wait(s1, ah, 0u, &stats);
-    if (rc != LITENPU_OK || memcmp(out_buf, gold_buf, out_info.byte_size) != 0) {
-        fprintf(stderr, "FAIL: baremetal session_wait rc=%d or 0-ULP mismatch\n", rc);
-        return 23;
-    }
 
-    /* Zero-malloc session_run_batch & bm_model_run_batch */
     for (i = 0u; i < 4u; ++i) {
-        memcpy(batch_in + (i * in_info.byte_size), in_buf + (i * in_info.byte_size), in_info.byte_size);
         b_ins[i] = in_v;
-        b_ins[i].data = batch_in + (i * in_info.byte_size);
+        b_ins[i].data = in_buf + ((size_t)i * in_info.byte_size);
         b_outs[i] = out_v;
-        b_outs[i].data = batch_out + (i * out_info.byte_size);
+        b_outs[i].data = batch_out + ((size_t)i * out_info.byte_size);
         b_items[i].inputs = &b_ins[i];
         b_items[i].num_in = 1u;
         b_items[i].outputs = &b_outs[i];
         b_items[i].num_out = 1u;
     }
-    memset(batch_out, 0, sizeof(batch_out));
     rc = litenpu_session_run_batch(s1, b_items, 4u, 0u, &stats);
-    if (rc != LITENPU_OK || memcmp(batch_out, gold_buf, 4u * out_info.byte_size) != 0) {
-        fprintf(stderr, "FAIL: baremetal session_run_batch rc=%d or 0-ULP mismatch\n", rc);
+    if (rc != LITENPU_ERR_UNSUPPORTED_OP) {
+        fprintf(stderr, "FAIL: baremetal session_run_batch rc=%d\n", rc);
+        return 24;
+    }
+    if (litenpu_session_run_batch(s1, b_items, 0u, 0u, &stats) != LITENPU_ERR_INVALID_ARG ||
+        litenpu_session_run_batch(s1, NULL, 1u, 0u, &stats) != LITENPU_ERR_NULL_PTR) {
+        fprintf(stderr, "FAIL: baremetal session_run_batch arg validation\n");
         return 24;
     }
 
-    memset(batch_out, 0, sizeof(batch_out));
-    rc = litenpu_bm_model_run_batch(s1, batch_in, 4u, in_info.byte_size, batch_out, out_info.byte_size, &stats);
-    if (rc != LITENPU_OK || memcmp(batch_out, gold_buf, 4u * out_info.byte_size) != 0) {
-        fprintf(stderr, "FAIL: baremetal bm_model_run_batch rc=%d or 0-ULP mismatch\n", rc);
+    rc = litenpu_bm_model_run_batch(s1, in_buf, 4u, in_info.byte_size, batch_out, out_info.byte_size, &stats);
+    if (rc != LITENPU_ERR_UNSUPPORTED_OP) {
+        fprintf(stderr, "FAIL: baremetal bm_model_run_batch rc=%d\n", rc);
+        return 25;
+    }
+    if (litenpu_bm_model_run_batch(s1, in_buf, 0u, in_info.byte_size, batch_out, out_info.byte_size, &stats)
+            != LITENPU_ERR_INVALID_ARG ||
+        litenpu_bm_model_run_batch(s1, NULL, 4u, in_info.byte_size, batch_out, out_info.byte_size, &stats)
+            != LITENPU_ERR_NULL_PTR) {
+        fprintf(stderr, "FAIL: baremetal bm_model_run_batch arg validation\n");
         return 25;
     }
 
@@ -446,15 +491,37 @@ int main(int argc, char **argv)
     litenpu_close(dev);
 
     /* Check static delegate slot cap == 1u */
-    rc = litenpu_delegate_init("mock://?cores=1&features=0x1f&onchip_kb=0", pkg, pkg_len, NULL, &d1);
+    rc = litenpu_delegate_init("mock://?cores=1&features=0xf&onchip_kb=0", pkg, pkg_len, NULL, &d1);
     if (rc != LITENPU_OK || d1 == NULL) {
         fprintf(stderr, "FAIL: delegate_init d1 rc=%d\n", rc);
         return 26;
     }
-    if (litenpu_delegate_init("mock://?cores=1&features=0x1f&onchip_kb=0", pkg, pkg_len, NULL, &d2) == LITENPU_OK) {
+    if (litenpu_delegate_num_inputs(d1) != 1u || litenpu_delegate_num_outputs(d1) != 1u) {
+        fprintf(stderr, "FAIL: delegate counts mismatch\n");
+        return 26;
+    }
+    if (litenpu_delegate_init("mock://?cores=1&features=0xf&onchip_kb=0", pkg, pkg_len, NULL, &d2) == LITENPU_OK) {
         fprintf(stderr, "FAIL: expected 2nd baremetal delegate to fail\n");
         litenpu_delegate_destroy(d2);
         return 27;
+    }
+    litenpu_tensor_view_init(&in_v);
+    in_v.data = in_buf;
+    in_v.dtype = in_info.dtype;
+    in_v.ndim = 2u;
+    in_v.shape[0] = 16;
+    in_v.shape[1] = 32;
+    litenpu_tensor_view_init(&out_v);
+    out_v.data = batch_out;
+    out_v.dtype = out_info.dtype;
+    out_v.ndim = 2u;
+    out_v.shape[0] = 16;
+    out_v.shape[1] = 16;
+    rc = litenpu_delegate_execute(d1, &in_v, 1u, &out_v, 1u, &stats);
+    if (rc != LITENPU_ERR_UNSUPPORTED_OP ||
+        strstr(litenpu_delegate_last_error(d1), "Phase 5") == NULL) {
+        fprintf(stderr, "FAIL: delegate_execute Phase 4 deferral rc=%d\n", rc);
+        return 28;
     }
     litenpu_delegate_destroy(d1);
 
@@ -781,7 +848,6 @@ int main(void)
 """
 
 _MULTISLOT_RUN_C = r"""
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -790,6 +856,7 @@ _MULTISLOT_RUN_C = r"""
 #include "litenpu_driver.h"
 #include "litenpu_runner.h"
 #include "litenpu_session.h"
+#include "litenpu_internal.h"
 
 static uint8_t *read_file_bytes(const char *path, size_t *len_out)
 {
@@ -813,383 +880,330 @@ static uint8_t *read_file_bytes(const char *path, size_t *len_out)
     return buf;
 }
 
+static int check_io_info(const litenpu_io_info_t *in_info, const litenpu_io_info_t *out_info)
+{
+    if (in_info->direction != (uint8_t)LITENPU_IO_DIR_INPUT ||
+        out_info->direction != (uint8_t)LITENPU_IO_DIR_OUTPUT ||
+        in_info->dtype != (uint8_t)LITENPU_DTYPE_INT8 ||
+        out_info->dtype != (uint8_t)LITENPU_DTYPE_INT8 ||
+        in_info->ndim != 2u || out_info->ndim != 2u ||
+        in_info->shape[0] != 16u || in_info->shape[1] != 32u ||
+        out_info->shape[0] != 16u || out_info->shape[1] != 16u ||
+        in_info->byte_size != 512u || out_info->byte_size != 256u) {
+        return -1;
+    }
+    return 0;
+}
+
 static int run_suite_for_uri(
     const char *uri,
     uint32_t    expected_cores,
-    uint32_t    expected_slots,
     uint32_t    is_device_local,
     const char *pkg_path,
-    const char *in_path,
-    const char *gold_path,
-    const char *fp32_in_path,
-    float       in_scale,
-    int32_t     in_zp,
-    float       out_scale,
-    int32_t     out_zp,
-    uint32_t    batch_cnt,
-    uint32_t    expect_min_qdepth)
+    uint32_t    batch_cnt)
 {
-    size_t pkg_len = 0u, in_len = 0u, gold_len = 0u, fp32_len = 0u;
+    size_t pkg_len = 0u;
     uint8_t *pkg = read_file_bytes(pkg_path, &pkg_len);
-    uint8_t *in_buf = read_file_bytes(in_path, &in_len);
-    uint8_t *gold_buf = read_file_bytes(gold_path, &gold_len);
-    uint8_t *fp32_buf = read_file_bytes(fp32_in_path, &fp32_len);
+    uint8_t *in_buf = NULL;
+    uint8_t *out_buf = NULL;
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
     litenpu_session_t *sess = NULL;
     litenpu_runner_t *runner = NULL;
-    litenpu_io_info_t in_info, out_info;
+    litenpu_model_info_t minfo;
+    litenpu_io_info_t in_info, out_info, r_in_info, r_out_info;
     litenpu_bo_t *user_in_bo = NULL, *user_out_bo = NULL;
     litenpu_bo_t *batch_in_bo = NULL, *batch_out_bo = NULL;
     litenpu_bo_t *pad_in_bo = NULL, *pad_out_bo = NULL;
     litenpu_device_stats_t dstats;
     litenpu_run_stats_t stats;
-    uint32_t b, c;
+    uint32_t num_layers = 0u, hw_layers = 0u, cpu_layers = 0u, arena_bytes = 0u;
+    uint32_t b;
     int rc;
 
-    if (pkg == NULL || in_buf == NULL || gold_buf == NULL || fp32_buf == NULL) {
-        free(pkg); free(in_buf); free(gold_buf); free(fp32_buf);
+    if (pkg == NULL) {
+        fprintf(stderr, "FAIL(%s): read pkg\n", uri);
+        return 100;
+    }
+    in_buf = (uint8_t *)calloc(1u, 512u * (size_t)batch_cnt);
+    out_buf = (uint8_t *)calloc(1u, 256u * (size_t)batch_cnt);
+    if (in_buf == NULL || out_buf == NULL) {
+        free(pkg); free(in_buf); free(out_buf);
         return 100;
     }
 
     rc = litenpu_open_uri(uri, NULL, &dev);
     if (rc != LITENPU_OK || dev == NULL) {
         fprintf(stderr, "FAIL(%s): open_uri rc=%d\n", uri, rc);
+        free(pkg); free(in_buf); free(out_buf);
+        return 101;
+    }
+    if (litenpu_get_num_cores(dev) != expected_cores) {
+        fprintf(stderr, "FAIL(%s): num_cores mismatch\n", uri);
+        litenpu_close(dev);
+        free(pkg); free(in_buf); free(out_buf);
+        return 101;
+    }
+    if (litenpu_get_device_stats(dev, &dstats) != LITENPU_OK ||
+        dstats.num_cores != expected_cores) {
+        fprintf(stderr, "FAIL(%s): device stats num_cores mismatch\n", uri);
+        litenpu_close(dev);
+        free(pkg); free(in_buf); free(out_buf);
         return 101;
     }
 
-    /* Direct runner multi-slot & run_batch_bo checks */
+    /* Direct runner v6 load/info/Phase-4 API shape checks. */
     rc = litenpu_runner_create(dev, pkg, pkg_len, NULL, &runner);
     if (rc != LITENPU_OK || runner == NULL) {
         fprintf(stderr, "FAIL(%s): runner_create rc=%d\n", uri, rc);
         return 102;
     }
-    if (litenpu_runner_num_arena_slots(runner) != expected_slots ||
-        !litenpu_runner_is_pure_hw_single_seg(runner)) {
-        fprintf(stderr, "FAIL(%s): slots=%u (exp %u) pure_hw=%d\n",
-                uri, litenpu_runner_num_arena_slots(runner), expected_slots,
-                (int)litenpu_runner_is_pure_hw_single_seg(runner));
+    if (litenpu_runner_num_inputs(runner) != 1u ||
+        litenpu_runner_num_outputs(runner) != 1u ||
+        litenpu_runner_num_arena_slots(runner) != 0u ||
+        litenpu_runner_is_pure_hw_single_seg(runner) ||
+        litenpu_runner_get_input_info(runner, 0u, &r_in_info) != LITENPU_OK ||
+        litenpu_runner_get_output_info(runner, 0u, &r_out_info) != LITENPU_OK ||
+        check_io_info(&r_in_info, &r_out_info) != 0) {
+        fprintf(stderr, "FAIL(%s): runner metadata/API shape mismatch\n", uri);
         return 103;
     }
-    (void)litenpu_runner_get_input_info(runner, 0u, &in_info);
-    (void)litenpu_runner_get_output_info(runner, 0u, &out_info);
-
-    /* Padded 64B stride batch BO test */
+    if (litenpu_runner_get_pkg_summary(runner, &num_layers, &hw_layers, &cpu_layers, &arena_bytes) != LITENPU_OK ||
+        num_layers < 1u || hw_layers + cpu_layers != num_layers || arena_bytes == 0u) {
+        fprintf(stderr, "FAIL(%s): runner summary mismatch\n", uri);
+        return 103;
+    }
     {
-        uint32_t in_stride = in_info.byte_size + 64u;
-        uint32_t out_stride = out_info.byte_size + 64u;
-        rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)batch_cnt * in_stride, &pad_in_bo);
-        rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)batch_cnt * out_stride, &pad_out_bo);
-        if (rc != LITENPU_OK) return 104;
-
-        for (b = 0u; b < batch_cnt; ++b) {
-            memcpy((uint8_t *)litenpu_bo_host_ptr(pad_in_bo) + (size_t)b * in_stride,
-                   in_buf + (size_t)b * in_info.byte_size, in_info.byte_size);
+        litenpu_runner_in_t rin;
+        litenpu_runner_out_t rout;
+        litenpu_runner_async_t req;
+        rin.data = in_buf; rin.byte_size = 512u; rin.bo_opt = NULL;
+        rout.data = out_buf; rout.byte_size = 256u; rout.bo_opt = NULL;
+        if (litenpu_runner_run_multi(NULL, &rin, 1u, &rout, 1u, &stats) != LITENPU_ERR_NULL_PTR ||
+            litenpu_runner_run(NULL, in_buf, 512u, out_buf, 256u, &stats) != LITENPU_ERR_NULL_PTR) {
+            fprintf(stderr, "FAIL(%s): runner null checks\n", uri);
+            return 103;
         }
-        memset(litenpu_bo_host_ptr(pad_out_bo), 0, (size_t)batch_cnt * out_stride);
-        rc = litenpu_runner_run_batch_bo(runner, pad_in_bo, in_stride, pad_out_bo, out_stride,
-                                         batch_cnt, 0u, &stats);
-        if (rc != LITENPU_OK) {
-            fprintf(stderr, "FAIL(%s): runner_run_batch_bo(padded) rc=%d\n", uri, rc);
-            return 105;
+        if (litenpu_runner_run(runner, in_buf, 512u, out_buf, 256u, &stats) != LITENPU_ERR_UNSUPPORTED_OP ||
+            litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, &stats) != LITENPU_ERR_UNSUPPORTED_OP) {
+            fprintf(stderr, "FAIL(%s): runner run Phase 4 deferral\n", uri);
+            return 103;
         }
-        for (b = 0u; b < batch_cnt; ++b) {
-            const uint8_t *got = (const uint8_t *)litenpu_bo_host_ptr(pad_out_bo) + (size_t)b * out_stride;
-            const uint8_t *exp = gold_buf + (size_t)b * out_info.byte_size;
-            if (memcmp(got, exp, out_info.byte_size) != 0) {
-                fprintf(stderr, "FAIL(%s): runner_run_batch_bo(padded) 0-ULP mismatch frame %u\n", uri, b);
-                return 106;
-            }
+        memset(&req, 0xAA, sizeof(req));
+        if (litenpu_runner_prepare_async(runner, 0u, &rin, 1u, &rout, 1u, 0u, &req) != LITENPU_ERR_UNSUPPORTED_OP ||
+            req.active) {
+            fprintf(stderr, "FAIL(%s): runner prepare_async Phase 4 deferral\n", uri);
+            return 103;
         }
-        litenpu_bo_free(dev, pad_in_bo);
-        litenpu_bo_free(dev, pad_out_bo);
+        if (litenpu_runner_submit_async(runner, 0u, &rin, 1u, &rout, 1u, 0u, &req) != LITENPU_ERR_UNSUPPORTED_OP ||
+            req.active ||
+            litenpu_runner_poll_async(runner, &req) != LITENPU_ERR_UNSUPPORTED_OP ||
+            litenpu_runner_wait_async(runner, &req, &stats) != LITENPU_ERR_UNSUPPORTED_OP) {
+            fprintf(stderr, "FAIL(%s): runner async Phase 4 deferral\n", uri);
+            return 103;
+        }
     }
 
-    /* Packed stride batch BO test (also tests DMA_COHERENT_IO when !device_local) */
+    /* BO allocation + run_batch_bo API shape (padded + packed stride, flags). */
     {
+        uint32_t in_stride = 512u + 64u;
+        uint32_t out_stride = 256u + 64u;
         uint32_t bflags = (is_device_local == 0u) ? LITENPU_RUNNER_FLAG_DMA_COHERENT_IO : 0u;
-        rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)batch_cnt * in_info.byte_size, &batch_in_bo);
-        rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)batch_cnt * out_info.byte_size, &batch_out_bo);
-        if (rc != LITENPU_OK) return 107;
-        memcpy(litenpu_bo_host_ptr(batch_in_bo), in_buf, (size_t)batch_cnt * in_info.byte_size);
-        memset(litenpu_bo_host_ptr(batch_out_bo), 0, (size_t)batch_cnt * out_info.byte_size);
-
-        rc = litenpu_runner_run_batch_bo(runner, batch_in_bo, in_info.byte_size,
-                                         batch_out_bo, out_info.byte_size, batch_cnt, bflags, &stats);
-        if (rc != LITENPU_OK ||
-            memcmp(litenpu_bo_host_ptr(batch_out_bo), gold_buf, (size_t)batch_cnt * out_info.byte_size) != 0) {
-            fprintf(stderr, "FAIL(%s): runner_run_batch_bo(packed) rc=%d or 0-ULP mismatch\n", uri, rc);
-            return 108;
+        rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)batch_cnt * in_stride, &pad_in_bo);
+        rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)batch_cnt * out_stride, &pad_out_bo);
+        rc |= litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)batch_cnt * 512u, &batch_in_bo);
+        rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)batch_cnt * 256u, &batch_out_bo);
+        if (rc != LITENPU_OK) {
+            fprintf(stderr, "FAIL(%s): BO alloc rc=%d\n", uri, rc);
+            return 104;
         }
-        litenpu_bo_free(dev, batch_in_bo);
-        litenpu_bo_free(dev, batch_out_bo);
+        for (b = 0u; b < batch_cnt; ++b) {
+            memcpy((uint8_t *)litenpu_bo_host_ptr(pad_in_bo) + (size_t)b * in_stride,
+                   in_buf + (size_t)b * 512u, 512u);
+        }
+        if (litenpu_runner_run_batch_bo(runner, pad_in_bo, in_stride, pad_out_bo, out_stride,
+                                        batch_cnt, bflags, &stats) != LITENPU_ERR_UNSUPPORTED_OP ||
+            litenpu_runner_run_batch_bo(runner, batch_in_bo, 512u, batch_out_bo, 256u,
+                                        batch_cnt, bflags, &stats) != LITENPU_ERR_UNSUPPORTED_OP) {
+            fprintf(stderr, "FAIL(%s): runner_run_batch_bo Phase 4 deferral\n", uri);
+            return 105;
+        }
+        if (litenpu_bo_free(dev, pad_in_bo) != LITENPU_OK ||
+            litenpu_bo_free(dev, pad_out_bo) != LITENPU_OK ||
+            litenpu_bo_free(dev, batch_in_bo) != LITENPU_OK ||
+            litenpu_bo_free(dev, batch_out_bo) != LITENPU_OK) {
+            fprintf(stderr, "FAIL(%s): BO free failed\n", uri);
+            return 105;
+        }
     }
     litenpu_runner_destroy(runner);
     runner = NULL;
 
-    /* Session tests: tensor_view.bo (offset 0 & >0), run_async/poll/wait, run_batch, bm_run_batch */
+    /* Model + session API shape: v6 IO metadata, count validation, Phase 5 deferral. */
     rc = litenpu_model_load_buffer(dev, pkg, pkg_len, NULL, &model);
-    if (rc != LITENPU_OK) return 109;
+    if (rc != LITENPU_OK || model == NULL) return 109;
+    if (litenpu_model_get_info(model, &minfo) != LITENPU_OK ||
+        minfo.num_inputs != 1u || minfo.num_outputs != 1u ||
+        minfo.num_layers < 1u || minfo.total_arena_bytes == 0ULL ||
+        litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK ||
+        litenpu_model_get_output_info(model, 0u, &out_info) != LITENPU_OK ||
+        check_io_info(&in_info, &out_info) != 0) {
+        fprintf(stderr, "FAIL(%s): model info/IO mismatch\n", uri);
+        return 109;
+    }
     rc = litenpu_session_create(model, NULL, &sess);
-    if (rc != LITENPU_OK) return 110;
+    if (rc != LITENPU_OK || sess == NULL) return 110;
 
-    /* A. tensor_view.bo with bo_offset == 0 and bo_offset == 128 (> 0, data == NULL!) */
-    rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, 128u + in_info.byte_size, &user_in_bo);
-    rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, 128u + out_info.byte_size, &user_out_bo);
+    {
+        litenpu_tensor_view_t inv, outv;
+        litenpu_tensor_view_init(&inv);
+        inv.data = in_buf; inv.dtype = in_info.dtype; inv.ndim = 2u;
+        inv.shape[0] = 16; inv.shape[1] = 32;
+        litenpu_tensor_view_init(&outv);
+        outv.data = out_buf; outv.dtype = out_info.dtype; outv.ndim = 2u;
+        outv.shape[0] = 16; outv.shape[1] = 16;
+        if (litenpu_session_run(sess, &inv, 0u, &outv, 1u, &stats) != LITENPU_ERR_INVALID_ARG ||
+            litenpu_session_run(sess, &inv, 1u, &outv, 2u, &stats) != LITENPU_ERR_INVALID_ARG) {
+            fprintf(stderr, "FAIL(%s): session_run count validation\n", uri);
+            return 111;
+        }
+        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_ERR_UNSUPPORTED_OP ||
+            strstr(litenpu_session_last_error(sess), "Phase 5") == NULL) {
+            fprintf(stderr, "FAIL(%s): session_run Phase 4 deferral\n", uri);
+            return 112;
+        }
+    }
+
+    /* tensor_view.bo at bo_offset 0 and 128 (data == NULL) + clean BO refcount free. */
+    rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, 128u + 512u, &user_in_bo);
+    rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, 128u + 256u, &user_out_bo);
     if (rc != LITENPU_OK) return 111;
-
     {
         uint64_t offs[2] = { 0ULL, 128ULL };
         uint32_t oi;
         for (oi = 0u; oi < 2u; ++oi) {
             litenpu_tensor_view_t inv, outv;
-            memcpy((uint8_t *)litenpu_bo_host_ptr(user_in_bo) + offs[oi], in_buf, in_info.byte_size);
-            memset((uint8_t *)litenpu_bo_host_ptr(user_out_bo) + offs[oi], 0, out_info.byte_size);
-
             litenpu_tensor_view_init(&inv);
-            inv.bo        = user_in_bo;
-            inv.bo_offset = offs[oi];
-            inv.dtype     = in_info.dtype;
-            inv.ndim      = 2u;
-            inv.shape[0]  = 16;
-            inv.shape[1]  = 32;
-
+            inv.bo = user_in_bo; inv.bo_offset = offs[oi];
+            inv.dtype = in_info.dtype; inv.ndim = 2u;
+            inv.shape[0] = 16; inv.shape[1] = 32;
             litenpu_tensor_view_init(&outv);
-            outv.bo        = user_out_bo;
-            outv.bo_offset = offs[oi];
-            outv.dtype     = out_info.dtype;
-            outv.ndim      = 2u;
-            outv.shape[0]  = 16;
-            outv.shape[1]  = 16;
-
-            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
-            if (rc != LITENPU_OK ||
-                memcmp((const uint8_t *)litenpu_bo_host_ptr(user_out_bo) + offs[oi],
-                       gold_buf, out_info.byte_size) != 0) {
-                fprintf(stderr, "FAIL(%s): session_run(bo_offset=%llu) rc=%d or 0-ULP mismatch\n",
-                        uri, (unsigned long long)offs[oi], rc);
+            outv.bo = user_out_bo; outv.bo_offset = offs[oi];
+            outv.dtype = out_info.dtype; outv.ndim = 2u;
+            outv.shape[0] = 16; outv.shape[1] = 16;
+            if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_ERR_UNSUPPORTED_OP) {
+                fprintf(stderr, "FAIL(%s): session_run(bo_offset=%llu) deferral\n",
+                        uri, (unsigned long long)offs[oi]);
                 return 112;
             }
         }
     }
-    /* Must free cleanly with zero subview refcount leaks before session_destroy! */
     if (litenpu_bo_free(dev, user_in_bo) != LITENPU_OK ||
         litenpu_bo_free(dev, user_out_bo) != LITENPU_OK) {
-        fprintf(stderr, "FAIL(%s): bo_free after session_run(bo_offset) failed (refcount leak!)\n", uri);
+        fprintf(stderr, "FAIL(%s): bo_free after session_run(bo_offset) failed\n", uri);
         return 113;
     }
 
-    /* B. Concurrent session_run_async + poll + wait (BO with bo_offset > 0 + FP32 host views) */
+    /* Async + FP32 host views Phase 4 deferral / handle shape. */
     {
-        uint32_t W = expected_slots;
+        uint32_t W = 2u;
         litenpu_bo_t *async_in_bo = NULL, *async_out_bo = NULL;
-        litenpu_tensor_view_t a_ins[8], a_outs[8];
-        litenpu_async_handle_t a_handles[8];
-        uint32_t stride_in = in_info.byte_size + 64u;
-        uint32_t stride_out = out_info.byte_size + 64u;
-        float fp32_out[8][256];
-
+        litenpu_tensor_view_t a_ins[2], a_outs[2];
+        litenpu_async_handle_t a_handles[2];
+        uint32_t stride_in = 512u + 64u;
+        uint32_t stride_out = 256u + 64u;
         rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)W * stride_in, &async_in_bo);
         rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)W * stride_out, &async_out_bo);
         if (rc != LITENPU_OK) return 114;
-
         for (b = 0u; b < W; ++b) {
-            memcpy((uint8_t *)litenpu_bo_host_ptr(async_in_bo) + (size_t)b * stride_in,
-                   in_buf + (size_t)b * in_info.byte_size, in_info.byte_size);
-            memset((uint8_t *)litenpu_bo_host_ptr(async_out_bo) + (size_t)b * stride_out,
-                   0, out_info.byte_size);
-
             litenpu_tensor_view_init(&a_ins[b]);
-            a_ins[b].bo        = async_in_bo;
-            a_ins[b].bo_offset = (uint64_t)b * stride_in;
-            a_ins[b].dtype     = in_info.dtype;
-            a_ins[b].ndim      = 2u;
-            a_ins[b].shape[0]  = 16;
-            a_ins[b].shape[1]  = 32;
-
+            a_ins[b].bo = async_in_bo; a_ins[b].bo_offset = (uint64_t)b * stride_in;
+            a_ins[b].dtype = in_info.dtype; a_ins[b].ndim = 2u;
+            a_ins[b].shape[0] = 16; a_ins[b].shape[1] = 32;
             litenpu_tensor_view_init(&a_outs[b]);
-            a_outs[b].bo        = async_out_bo;
-            a_outs[b].bo_offset = (uint64_t)b * stride_out;
-            a_outs[b].dtype     = out_info.dtype;
-            a_outs[b].ndim      = 2u;
-            a_outs[b].shape[0]  = 16;
-            a_outs[b].shape[1]  = 16;
-
+            a_outs[b].bo = async_out_bo; a_outs[b].bo_offset = (uint64_t)b * stride_out;
+            a_outs[b].dtype = out_info.dtype; a_outs[b].ndim = 2u;
+            a_outs[b].shape[0] = 16; a_outs[b].shape[1] = 16;
+            memset(&a_handles[b], 0xAA, sizeof(a_handles[b]));
             rc = litenpu_session_run_async(sess, &a_ins[b], 1u, &a_outs[b], 1u, &a_handles[b]);
-            if (rc != LITENPU_OK) {
+            if (rc != LITENPU_ERR_UNSUPPORTED_OP || a_handles[b].handle_id != 0u) {
                 fprintf(stderr, "FAIL(%s): session_run_async(bo) b=%u rc=%d\n", uri, b, rc);
                 return 115;
             }
         }
+        /* FP32 views only need API shape (execution deferred). */
         for (b = 0u; b < W; ++b) {
-            if (litenpu_session_poll(sess, a_handles[b]) < 0) return 116;
-            rc = litenpu_session_wait(sess, a_handles[b], 0u, &stats);
-            if (rc != LITENPU_OK) {
-                fprintf(stderr, "FAIL(%s): session_wait(bo) b=%u rc=%d\n", uri, b, rc);
-                return 117;
-            }
-            if (memcmp((const uint8_t *)litenpu_bo_host_ptr(async_out_bo) + (size_t)b * stride_out,
-                       gold_buf + (size_t)b * out_info.byte_size, out_info.byte_size) != 0) {
-                fprintf(stderr, "FAIL(%s): session_run_async(bo) 0-ULP mismatch b=%u\n", uri, b);
-                return 118;
+            litenpu_tensor_view_init(&a_ins[b]);
+            a_ins[b].data = in_buf; a_ins[b].dtype = (uint8_t)LITENPU_DTYPE_FP32;
+            a_ins[b].ndim = 2u; a_ins[b].shape[0] = 16; a_ins[b].shape[1] = 32;
+            litenpu_tensor_view_init(&a_outs[b]);
+            a_outs[b].data = out_buf; a_outs[b].dtype = (uint8_t)LITENPU_DTYPE_FP32;
+            a_outs[b].ndim = 2u; a_outs[b].shape[0] = 16; a_outs[b].shape[1] = 16;
+            rc = litenpu_session_run_async(sess, &a_ins[b], 1u, &a_outs[b], 1u, &a_handles[b]);
+            if (rc != LITENPU_ERR_UNSUPPORTED_OP || a_handles[b].handle_id != 0u) {
+                fprintf(stderr, "FAIL(%s): session_run_async(fp32) b=%u rc=%d\n", uri, b, rc);
+                return 120;
             }
         }
         if (litenpu_bo_free(dev, async_in_bo) != LITENPU_OK ||
             litenpu_bo_free(dev, async_out_bo) != LITENPU_OK) {
             return 119;
         }
-
-        /* Also test concurrent session_run_async with FP32 quant/dequant host buffers */
-        for (b = 0u; b < W; ++b) {
-            litenpu_tensor_view_init(&a_ins[b]);
-            a_ins[b].data       = fp32_buf + ((size_t)b * 512u * sizeof(float));
-            a_ins[b].dtype      = (uint8_t)LITENPU_DTYPE_FP32;
-            a_ins[b].ndim       = 2u;
-            a_ins[b].shape[0]   = 16;
-            a_ins[b].shape[1]   = 32;
-            a_ins[b].scale      = in_scale;
-            a_ins[b].zero_point = in_zp;
-
-            litenpu_tensor_view_init(&a_outs[b]);
-            a_outs[b].data       = fp32_out[b];
-            a_outs[b].dtype      = (uint8_t)LITENPU_DTYPE_FP32;
-            a_outs[b].ndim       = 2u;
-            a_outs[b].shape[0]   = 16;
-            a_outs[b].shape[1]   = 16;
-            a_outs[b].scale      = out_scale;
-            a_outs[b].zero_point = out_zp;
-
-            rc = litenpu_session_run_async(sess, &a_ins[b], 1u, &a_outs[b], 1u, &a_handles[b]);
-            if (rc != LITENPU_OK) return 120;
-        }
-        for (b = 0u; b < W; ++b) {
-            const int8_t *g = (const int8_t *)(gold_buf + (size_t)b * out_info.byte_size);
-            uint32_t j;
-            rc = litenpu_session_wait(sess, a_handles[b], 50u, &stats);
-            if (rc != LITENPU_OK) return 121;
-            for (j = 0u; j < out_info.byte_size; ++j) {
-                float exp_f = ((float)g[j] - (float)out_zp) * out_scale;
-                if (fabsf(fp32_out[b][j] - exp_f) > (out_scale * 0.6f)) {
-                    fprintf(stderr, "FAIL(%s): async FP32 mismatch b=%u j=%u got=%f exp=%f\n",
-                            uri, b, j, fp32_out[b][j], exp_f);
-                    return 122;
-                }
-            }
-        }
     }
 
-    /* C. litenpu_session_run_batch with mixed BO + host items */
+    /* Session batch mixed BO + host API shape. */
     {
         litenpu_bo_t *mix_in_bo = NULL, *mix_out_bo = NULL;
         litenpu_tensor_view_t *b_ins = (litenpu_tensor_view_t *)calloc(batch_cnt, sizeof(litenpu_tensor_view_t));
         litenpu_tensor_view_t *b_outs = (litenpu_tensor_view_t *)calloc(batch_cnt, sizeof(litenpu_tensor_view_t));
         litenpu_batch_item_t *items = (litenpu_batch_item_t *)calloc(batch_cnt, sizeof(litenpu_batch_item_t));
-        uint8_t *host_out_buf = (uint8_t *)calloc(batch_cnt, out_info.byte_size);
         uint32_t sflags = (is_device_local == 0u) ? LITENPU_RUNNER_FLAG_DMA_COHERENT_IO : 0u;
-
-        rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)batch_cnt * (in_info.byte_size + 64u), &mix_in_bo);
-        rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)batch_cnt * (out_info.byte_size + 64u), &mix_out_bo);
-        if (rc != LITENPU_OK || b_ins == NULL || b_outs == NULL || items == NULL || host_out_buf == NULL) {
-            return 123;
-        }
-
+        rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)batch_cnt * (512u + 64u), &mix_in_bo);
+        rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)batch_cnt * (256u + 64u), &mix_out_bo);
+        if (rc != LITENPU_OK || b_ins == NULL || b_outs == NULL || items == NULL) return 123;
         for (b = 0u; b < batch_cnt; ++b) {
             litenpu_tensor_view_init(&b_ins[b]);
             litenpu_tensor_view_init(&b_outs[b]);
-            b_ins[b].dtype     = in_info.dtype;
-            b_ins[b].ndim      = 2u;
-            b_ins[b].shape[0]  = 16;
-            b_ins[b].shape[1]  = 32;
-            b_outs[b].dtype    = out_info.dtype;
-            b_outs[b].ndim     = 2u;
-            b_outs[b].shape[0] = 16;
-            b_outs[b].shape[1] = 16;
-
+            b_ins[b].dtype = in_info.dtype; b_ins[b].ndim = 2u;
+            b_ins[b].shape[0] = 16; b_ins[b].shape[1] = 32;
+            b_outs[b].dtype = out_info.dtype; b_outs[b].ndim = 2u;
+            b_outs[b].shape[0] = 16; b_outs[b].shape[1] = 16;
             if ((b & 1u) == 0u) {
-                uint64_t off_i = (uint64_t)b * (in_info.byte_size + 64u);
-                uint64_t off_o = (uint64_t)b * (out_info.byte_size + 64u);
-                memcpy((uint8_t *)litenpu_bo_host_ptr(mix_in_bo) + off_i,
-                       in_buf + (size_t)b * in_info.byte_size, in_info.byte_size);
-                b_ins[b].bo        = mix_in_bo;
-                b_ins[b].bo_offset = off_i;
-                b_outs[b].bo        = mix_out_bo;
-                b_outs[b].bo_offset = off_o;
+                b_ins[b].bo = mix_in_bo;
+                b_ins[b].bo_offset = (uint64_t)b * (512u + 64u);
+                b_outs[b].bo = mix_out_bo;
+                b_outs[b].bo_offset = (uint64_t)b * (256u + 64u);
             } else {
-                b_ins[b].data  = in_buf + (size_t)b * in_info.byte_size;
-                b_outs[b].data = host_out_buf + (size_t)b * out_info.byte_size;
+                b_ins[b].data = in_buf + (size_t)b * 512u;
+                b_outs[b].data = out_buf + (size_t)b * 256u;
             }
-            items[b].inputs  = &b_ins[b];
-            items[b].num_in  = 1u;
+            items[b].inputs = &b_ins[b];
+            items[b].num_in = 1u;
             items[b].outputs = &b_outs[b];
             items[b].num_out = 1u;
         }
-
-        rc = litenpu_session_run_batch(sess, items, batch_cnt, sflags, &stats);
-        if (rc != LITENPU_OK) {
-            fprintf(stderr, "FAIL(%s): session_run_batch rc=%d\n", uri, rc);
+        if (litenpu_session_run_batch(sess, items, batch_cnt, sflags, &stats) != LITENPU_ERR_UNSUPPORTED_OP ||
+            litenpu_session_run_batch(sess, items, 0u, 0u, &stats) != LITENPU_ERR_INVALID_ARG ||
+            litenpu_session_run_batch(sess, NULL, 1u, 0u, &stats) != LITENPU_ERR_NULL_PTR) {
+            fprintf(stderr, "FAIL(%s): session_run_batch API shape\n", uri);
             return 124;
         }
-        for (b = 0u; b < batch_cnt; ++b) {
-            const uint8_t *got = ((b & 1u) == 0u)
-                ? ((const uint8_t *)litenpu_bo_host_ptr(mix_out_bo) + (size_t)b * (out_info.byte_size + 64u))
-                : (host_out_buf + (size_t)b * out_info.byte_size);
-            const uint8_t *exp = gold_buf + (size_t)b * out_info.byte_size;
-            if (memcmp(got, exp, out_info.byte_size) != 0) {
-                fprintf(stderr, "FAIL(%s): session_run_batch 0-ULP mismatch b=%u\n", uri, b);
-                return 125;
-            }
-        }
-        litenpu_bo_free(dev, mix_in_bo);
-        litenpu_bo_free(dev, mix_out_bo);
+        if (litenpu_bo_free(dev, mix_in_bo) != LITENPU_OK ||
+            litenpu_bo_free(dev, mix_out_bo) != LITENPU_OK) return 124;
         free(b_ins);
         free(b_outs);
         free(items);
-        free(host_out_buf);
     }
 
-    /* D. litenpu_bm_model_run_batch (BO-backed + plain host buffer) */
-    {
-        litenpu_bo_t *bm_in_bo = NULL, *bm_out_bo = NULL;
-        uint8_t *plain_out = (uint8_t *)calloc(batch_cnt, out_info.byte_size);
-        rc  = litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)batch_cnt * in_info.byte_size, &bm_in_bo);
-        rc |= litenpu_bo_alloc(dev, LITENPU_BO_OUTPUT, (uint64_t)batch_cnt * out_info.byte_size, &bm_out_bo);
-        if (rc != LITENPU_OK || plain_out == NULL) return 126;
-
-        memcpy(litenpu_bo_host_ptr(bm_in_bo), in_buf, (size_t)batch_cnt * in_info.byte_size);
-        memset(litenpu_bo_host_ptr(bm_out_bo), 0, (size_t)batch_cnt * out_info.byte_size);
-
-        rc = litenpu_bm_model_run_batch(sess, litenpu_bo_host_ptr(bm_in_bo), batch_cnt, in_info.byte_size,
-                                        litenpu_bo_host_ptr(bm_out_bo), out_info.byte_size, &stats);
-        if (rc != LITENPU_OK ||
-            memcmp(litenpu_bo_host_ptr(bm_out_bo), gold_buf, (size_t)batch_cnt * out_info.byte_size) != 0) {
-            fprintf(stderr, "FAIL(%s): bm_model_run_batch(BO) rc=%d or 0-ULP mismatch\n", uri, rc);
-            return 127;
-        }
-
-        rc = litenpu_bm_model_run_batch(sess, in_buf, batch_cnt, in_info.byte_size,
-                                        plain_out, out_info.byte_size, &stats);
-        if (rc != LITENPU_OK ||
-            memcmp(plain_out, gold_buf, (size_t)batch_cnt * out_info.byte_size) != 0) {
-            fprintf(stderr, "FAIL(%s): bm_model_run_batch(host) rc=%d or 0-ULP mismatch\n", uri, rc);
-            return 128;
-        }
-        litenpu_bo_free(dev, bm_in_bo);
-        litenpu_bo_free(dev, bm_out_bo);
-        free(plain_out);
-    }
-
-    /* Check device telemetry: qdepth >= 2 & per_core_completed distributed across all cores */
-    rc = litenpu_get_device_stats(dev, &dstats);
-    if (rc != LITENPU_OK || dstats.num_cores != expected_cores || dstats.peak_qdepth < expect_min_qdepth) {
-        fprintf(stderr, "FAIL(%s): stats cores=%u peak_qdepth=%u (exp >= %u)\n",
-                uri, dstats.num_cores, dstats.peak_qdepth, expect_min_qdepth);
-        return 129;
-    }
-    for (c = 0u; c < expected_cores; ++c) {
-        if (dstats.per_core_completed[c] == 0ULL) {
-            fprintf(stderr, "FAIL(%s): core %u completed 0 jobs!\n", uri, c);
-            return 130;
-        }
+    /* bm_model_run_batch Phase 4 deferral. */
+    if (litenpu_bm_model_run_batch(sess, in_buf, batch_cnt, 512u, out_buf, 256u, &stats)
+            != LITENPU_ERR_UNSUPPORTED_OP ||
+        litenpu_bm_model_run_batch(sess, in_buf, 0u, 512u, out_buf, 256u, &stats)
+            != LITENPU_ERR_INVALID_ARG ||
+        litenpu_bm_model_run_batch(sess, NULL, batch_cnt, 512u, out_buf, 256u, &stats)
+            != LITENPU_ERR_NULL_PTR) {
+        fprintf(stderr, "FAIL(%s): bm_model_run_batch API shape\n", uri);
+        return 127;
     }
 
     litenpu_session_destroy(sess);
@@ -1197,53 +1211,37 @@ static int run_suite_for_uri(
     litenpu_close(dev);
     free(pkg);
     free(in_buf);
-    free(gold_buf);
-    free(fp32_buf);
+    free(out_buf);
     return 0;
 }
 
 int main(int argc, char **argv)
 {
-    float in_scale1, out_scale1, in_scale2, out_scale2;
-    int32_t in_zp1, out_zp1, in_zp2, out_zp2;
     uint32_t batch_cnt;
     int rc;
 
-    if (argc != 18) {
-        fprintf(stderr, "Usage: %s <pkg1> <in1> <gold1> <fp32_1> <isc1> <izp1> <osc1> <ozp1> <pkg2> <in2> <gold2> <fp32_2> <isc2> <izp2> <osc2> <ozp2> <batch>\n", argv[0]);
+    if (argc != 4) {
+        fprintf(stderr, "Usage: %s <pkg1> <pkg2> <batch>\n", argv[0]);
         return 2;
     }
-    in_scale1  = (float)atof(argv[5]);
-    in_zp1     = atoi(argv[6]);
-    out_scale1 = (float)atof(argv[7]);
-    out_zp1    = atoi(argv[8]);
-    in_scale2  = (float)atof(argv[13]);
-    in_zp2     = atoi(argv[14]);
-    out_scale2 = (float)atof(argv[15]);
-    out_zp2    = atoi(argv[16]);
-    batch_cnt  = (uint32_t)strtoul(argv[17], NULL, 10);
+    batch_cnt = (uint32_t)strtoul(argv[3], NULL, 10);
 
-    /* Test 1-core, 2-core, 4-core shared DRAM + 2-core device_local=1 on both 1-layer & 2-layer models */
+    /* Test 1-core, 2-core, 4-core shared DRAM + 2-core device_local=1 on both models. */
     struct {
         const char *uri;
         uint32_t    cores;
-        uint32_t    slots;
         uint32_t    dev_local;
     } cfgs[4] = {
-        { "mock://?cores=1&features=0x1f&onchip_kb=0",                1u, 2u, 0u },
-        { "mock://?cores=2&features=0x1f&onchip_kb=0",                2u, 2u, 0u },
-        { "mock://?cores=4&features=0x1f&onchip_kb=0",                4u, 4u, 0u },
-        { "mock://?cores=2&device_local=1&features=0x1f&onchip_kb=0", 2u, 2u, 1u }
+        { "mock://?cores=1&features=0xf&onchip_kb=0",                1u, 0u },
+        { "mock://?cores=2&features=0xf&onchip_kb=0",                2u, 0u },
+        { "mock://?cores=4&features=0xf&onchip_kb=0",                4u, 0u },
+        { "mock://?cores=2&device_local=1&features=0xf&onchip_kb=0", 2u, 1u }
     };
     uint32_t ci;
     for (ci = 0u; ci < 4u; ++ci) {
-        rc = run_suite_for_uri(cfgs[ci].uri, cfgs[ci].cores, cfgs[ci].slots, cfgs[ci].dev_local,
-                               argv[1], argv[2], argv[3], argv[4],
-                               in_scale1, in_zp1, out_scale1, out_zp1, batch_cnt, 2u);
+        rc = run_suite_for_uri(cfgs[ci].uri, cfgs[ci].cores, cfgs[ci].dev_local, argv[1], batch_cnt);
         if (rc != 0) return rc;
-        rc = run_suite_for_uri(cfgs[ci].uri, cfgs[ci].cores, cfgs[ci].slots, cfgs[ci].dev_local,
-                               argv[9], argv[10], argv[11], argv[12],
-                               in_scale2, in_zp2, out_scale2, out_zp2, batch_cnt, 2u);
+        rc = run_suite_for_uri(cfgs[ci].uri, cfgs[ci].cores, cfgs[ci].dev_local, argv[2], batch_cnt);
         if (rc != 0) return rc;
     }
 
@@ -1342,27 +1340,13 @@ class TestV4Phase1SchedAndMultislot(unittest.TestCase):
             include_linux_platform=True,
             extra_c_flags=None,
         )
-        pkg1, in1, gold1, fp32_1, isc1, izp1, osc1, ozp1 = self.v1
-        pkg2, in2, gold2, fp32_2, isc2, izp2, osc2, ozp2 = self.v2
+        pkg1 = self.v1[0]
+        pkg2 = self.v2[0]
         proc = subprocess.run(
             [
                 str(bin_path),
                 str(pkg1),
-                str(in1),
-                str(gold1),
-                str(fp32_1),
-                f"{isc1:.9g}",
-                str(izp1),
-                f"{osc1:.9g}",
-                str(ozp1),
                 str(pkg2),
-                str(in2),
-                str(gold2),
-                str(fp32_2),
-                f"{isc2:.9g}",
-                str(izp2),
-                f"{osc2:.9g}",
-                str(ozp2),
                 str(self.batch_cnt),
             ],
             env=_sanitizer_env(),

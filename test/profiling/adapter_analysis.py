@@ -44,7 +44,6 @@ from litenpu.common import (
     HardwareConfig,
     LayerFlags,
     OpType,
-    PackageHeader,
     TRANSPOSE_SUBOP_MAT2D,
     IO_PREPACK_NONE,
     IO_PREPACK_KIND_NAMES,
@@ -402,7 +401,7 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
     """Static model of adapter/session boundary layout transforms, staging and copy passes."""
     lowered = compiled.lowered
     gir = compiled.graph_ir
-    bindings = list(lowered.io_bindings)
+    bindings = list(compiled.io_bindings)
     in_bindings = [b for b in bindings if int(b.direction) in (0, 2)]
     out_bindings = [b for b in bindings if int(b.direction) in (1, 2)]
     in_float_flags = list(gir.input_is_floats or [gir.input_is_float])
@@ -644,7 +643,7 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
 
 def _direct_in_eligible(compiled: CompiledPackage, hw_config: HardwareConfig, kinds: list[str]) -> tuple[bool, str]:
     lowered = compiled.lowered
-    in_bindings = [b for b in lowered.io_bindings if int(b.direction) in (0, 2)]
+    in_bindings = [b for b in compiled.io_bindings if int(b.direction) in (0, 2)]
     if len(in_bindings) != 1:
         return False, "requires single input binding"
     if int(in_bindings[0].direction) != 0:
@@ -698,7 +697,7 @@ def _direct_in_eligible(compiled: CompiledPackage, hw_config: HardwareConfig, ki
 
 def _direct_out_eligible(compiled: CompiledPackage, hw_config: HardwareConfig, kinds: list[str]) -> tuple[bool, str]:
     lowered = compiled.lowered
-    out_bindings = [b for b in lowered.io_bindings if int(b.direction) in (1, 2)]
+    out_bindings = [b for b in compiled.io_bindings if int(b.direction) in (1, 2)]
     if len(out_bindings) != 1:
         return False, "requires single output binding"
     if int(out_bindings[0].direction) != 1:

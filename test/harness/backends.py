@@ -193,20 +193,29 @@ class CHwTileDesc(ctypes.Structure):
 
 
 class CPackageIOBinding(ctypes.Structure):
+    """v6 `V6IoRecord` (64-byte LCP2 IO binding record) ctypes view."""
+
     _pack_ = 1
     _fields_ = [
-        ("direction",        ctypes.c_uint8),
-        ("dtype",            ctypes.c_uint8),
-        ("zp",               ctypes.c_int8),
-        ("ndim",             ctypes.c_uint8),
-        ("arena_offset",     ctypes.c_uint32),
-        ("byte_size",        ctypes.c_uint32),
-        ("row_stride_bytes", ctypes.c_uint32),
-        ("scale",            ctypes.c_float),
-        ("shape",            ctypes.c_uint32 * 4),
-        ("name",             ctypes.c_char * 24),
-        ("reserved",         ctypes.c_uint8 * 4),
+        ("direction",         ctypes.c_uint8),
+        ("dtype",             ctypes.c_uint8),
+        ("zp",                ctypes.c_int8),
+        ("ndim",              ctypes.c_uint8),
+        ("arena_offset",      ctypes.c_uint32),
+        ("byte_size",         ctypes.c_uint32),
+        ("row_stride_bytes",  ctypes.c_uint32),
+        ("scale",             ctypes.c_float),
+        ("shape",             ctypes.c_uint32 * 4),
+        ("name",              ctypes.c_char * 24),
+        ("layout",            ctypes.c_uint8),
+        ("prepack_kind",      ctypes.c_uint8),
+        ("prepack_pad_value", ctypes.c_uint8),
+        ("prepack_flags",     ctypes.c_uint8),
     ]
+
+
+CV6IoRecord = CPackageIOBinding
+assert ctypes.sizeof(CPackageIOBinding) == 64
 
 
 class AlignedBuffer:

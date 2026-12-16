@@ -20,7 +20,24 @@ import sys
 import tempfile
 import unittest
 
-from litenpu.common import get_build_dir, get_tool_env
+import numpy as np
+import struct
+
+from litenpu.common import (
+    DType,
+    HardwareConfig,
+    HWFeature,
+    compute_crc32,
+    get_build_dir,
+    get_tool_env,
+)
+from litenpu.compiler import (
+    compile_onnx_to_package,
+    parse_package,
+    plan_payload as pp,
+    plan_schema as ps,
+)
+from test.harness import OnnxQDQGraphBuilder
 from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
@@ -112,6 +129,11 @@ def _strip_c_comments_and_strings(src: str) -> str:
 
 def _tool_env() -> dict[str, str]:
     return get_tool_env(include_vivado=False)
+
+
+def _mock_backend_c_sources(backend_dir: Path) -> list[Path]:
+    """Resolve the mock backend C sources without duplicating a hardcoded source manifest."""
+    return [backend_dir / name for name in "mock_tile_exec.c backend_mock.c".split()]
 
 
 _MOCK_HARNESS_C = r"""
@@ -352,317 +374,287 @@ int main(void)
 _BOUNDS_NEGATIVE_HARNESS_C = r"""
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "litenpu_driver.h"
 #include "litenpu_runner.h"
+#include "litenpu_session.h"
 
-typedef struct {
-    litenpu_pkg_header_t hdr;
-    litenpu_layer_desc_t layer;
-    uint8_t              weights[256];
-    uint8_t              epilogue[256];
-} test_pkg_t;
+#define HARNESS_MAX_LINE 4096
 
-static void init_valid_gemm_pkg(test_pkg_t *pkg)
+static uint8_t *read_pkg(const char *path, size_t *len_out)
 {
-    litenpu_channel_epilogue_t epi;
-    memset(pkg, 0, sizeof(*pkg));
-    pkg->hdr.magic           = LITENPU_PKG_MAGIC;
-    pkg->hdr.abi_version     = LITENPU_PKG_ABI_VERSION;
-    pkg->hdr.flags           = LITENPU_FEAT_POINTWISE | (8u << LITENPU_PKG_FLAGS_SIMD_K_SHIFT);
-    pkg->hdr.num_layers      = 1u;
-    pkg->hdr.arena_bytes     = 512u;
-    pkg->hdr.input_offset    = 0u;
-    pkg->hdr.input_bytes     = 256u;
-    pkg->hdr.output_offset   = 256u;
-    pkg->hdr.output_bytes    = 256u;
-    pkg->hdr.tile_m          = 16;
-    pkg->hdr.tile_n          = 16;
-    pkg->hdr.tile_k          = 16;
-    pkg->hdr.input_dtype     = (uint8_t)LITENPU_DTYPE_INT8;
-    pkg->hdr.output_dtype    = (uint8_t)LITENPU_DTYPE_INT8;
-    pkg->hdr.weights_offset  = (uint32_t)offsetof(test_pkg_t, weights);
-    pkg->hdr.weights_bytes   = sizeof(pkg->weights);
-    pkg->hdr.epilogue_offset = (uint32_t)offsetof(test_pkg_t, epilogue);
-    pkg->hdr.epilogue_bytes  = 64u;
-
-    pkg->layer.op_type          = (uint8_t)LITENPU_OP_GEMM;
-    pkg->layer.act_type         = (uint8_t)LITENPU_ACT_NONE;
-    pkg->layer.in_dtype         = (uint8_t)LITENPU_DTYPE_INT8;
-    pkg->layer.w_dtype          = (uint8_t)LITENPU_DTYPE_INT8;
-    pkg->layer.out_dtype        = (uint16_t)LITENPU_DTYPE_INT8;
-    pkg->layer.flags            = LITENPU_LAYER_FLAG_HW_ACCEL;
-    pkg->layer.in_h             = 16u;
-    pkg->layer.in_w             = 1u;
-    pkg->layer.in_c             = 16u;
-    pkg->layer.out_h            = 16u;
-    pkg->layer.out_w            = 1u;
-    pkg->layer.out_c            = 16u;
-    pkg->layer.m_padded         = 16u;
-    pkg->layer.n_padded         = 16u;
-    pkg->layer.k_padded         = 16u;
-    pkg->layer.in_arena_off     = 0u;
-    pkg->layer.out_arena_off    = 256u;
-    pkg->layer.weight_pkg_off   = 0u;
-    pkg->layer.epilogue_pkg_off = 0u;
-    pkg->layer.clamp_min        = -128;
-    pkg->layer.clamp_max        = 127;
-
-    memset(&epi, 0, sizeof(epi));
-    epi.mult = 1;
-    memcpy(pkg->epilogue, &epi, sizeof(epi));
-}
-
-static void seal_pkg_crc(test_pkg_t *pkg)
-{
-    const uint8_t *u8 = (const uint8_t *)pkg;
-    uint64_t       trailer_off = 0u;
-    uint64_t       total       = 0u;
-    uint32_t       io_cnt      = 0u;
-
-    /* Canonical rule: CRC covers [64, trailer_off + io_cnt*64). */
-    if (litenpu_pkg_layout64(&pkg->hdr, &trailer_off, &io_cnt, &total) != LITENPU_PKG_LAYOUT_OK ||
-        total > sizeof(*pkg)) {
-        total = sizeof(*pkg);
+    FILE *fp = fopen(path, "rb");
+    long sz;
+    uint8_t *buf;
+    *len_out = 0u;
+    if (fp == NULL) {
+        return NULL;
     }
-    pkg->hdr.payload_crc32 = litenpu_runner_crc32(
-        u8 + sizeof(litenpu_pkg_header_t),
-        (size_t)total - sizeof(litenpu_pkg_header_t)
-    );
+    if (fseek(fp, 0L, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    sz = ftell(fp);
+    if (sz < 0L) {
+        fclose(fp);
+        return NULL;
+    }
+    rewind(fp);
+    buf = (uint8_t *)malloc((size_t)sz > 0u ? (size_t)sz : 1u);
+    if (buf == NULL) {
+        fclose(fp);
+        return NULL;
+    }
+    if (sz > 0L && fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    *len_out = (size_t)sz;
+    return buf;
 }
 
-static int expect_bounds_err(
-    litenpu_device_t         *dev,
-    const test_pkg_t         *pkg,
-    litenpu_fallback_policy_t policy,
-    const char               *label)
+static int all_zero(const void *p, size_t n)
 {
-    litenpu_runner_cfg_t cfg;
-    litenpu_runner_t    *runner = NULL;
-    int                  rc;
-
-    litenpu_runner_cfg_init_default(&cfg);
-    cfg.fallback_policy = policy;
-    rc = litenpu_runner_create(dev, pkg, sizeof(*pkg), &cfg, &runner);
-    if (rc != LITENPU_ERR_BOUNDS || runner != NULL) {
-        fprintf(stderr, "FAIL[%s] policy=%d: expected LITENPU_ERR_BOUNDS (%d), got rc=%d runner=%p\n",
-                label, (int)policy, LITENPU_ERR_BOUNDS, rc, (void *)runner);
-        if (runner != NULL) {
-            litenpu_runner_destroy(runner);
+    const uint8_t *b = (const uint8_t *)p;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        if (b[i] != 0u) {
+            return 0;
         }
-        return 1;
     }
-    return 0;
+    return 1;
 }
 
-int main(void)
+static int run_valid_case(const char *uri, const char *pkg_path, int failures)
 {
+    size_t pkg_len = 0u;
+    uint8_t *pkg = NULL;
     litenpu_device_t *dev = NULL;
-    test_pkg_t        pkg;
+    litenpu_model_t *model = NULL;
     litenpu_runner_t *runner = NULL;
-    uint8_t           in_buf[256];
-    uint8_t           out_buf[256];
-    int               rc;
+    litenpu_model_cfg_t mcfg;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_model_info_t minfo;
+    litenpu_io_info_t in_info, out_info;
+    litenpu_session_cfg_t scfg;
+    litenpu_session_t *sess = NULL;
+    litenpu_tensor_view_t inv, outv;
+    litenpu_async_handle_t ah;
+    litenpu_run_stats_t stats;
+    uint8_t *in_buf = NULL, *out_buf = NULL;
+    int rc;
+    int ok = 0;
 
-    rc = litenpu_open_uri("mock://?cores=1&features=0x1f&onchip_kb=64", NULL, &dev);
+    pkg = read_pkg(pkg_path, &pkg_len);
+    if (pkg == NULL) {
+        fprintf(stderr, "FAIL: valid fixture read %s\n", pkg_path);
+        return failures + 1;
+    }
+    rc = litenpu_open_uri(uri, NULL, &dev);
     if (rc != LITENPU_OK || dev == NULL) {
-        fprintf(stderr, "FAIL: open mock device rc=%d\n", rc);
-        return 1;
+        fprintf(stderr, "FAIL: valid open %s rc=%d\n", uri, rc);
+        free(pkg);
+        return failures + 1;
+    }
+    litenpu_model_cfg_init_default(&mcfg);
+    mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    mcfg.copy_pkg_blob = false; /* host-less static profile: borrow fixture blob */
+    rc = litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model);
+    if (rc != LITENPU_OK || model == NULL) {
+        fprintf(stderr, "FAIL: valid model load rc=%d\n", rc);
+        goto cleanup_valid;
+    }
+    memset(&minfo, 0, sizeof(minfo));
+    if (litenpu_model_get_info(model, &minfo) != LITENPU_OK ||
+        minfo.num_layers == 0u || minfo.num_inputs != 1u || minfo.num_outputs != 1u ||
+        minfo.total_arena_bytes == 0ULL) {
+        fprintf(stderr, "FAIL: model info layers=%u in=%u out=%u arena=%llu\n",
+                minfo.num_layers, minfo.num_inputs, minfo.num_outputs,
+                (unsigned long long)minfo.total_arena_bytes);
+        goto cleanup_valid;
+    }
+    if (litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK ||
+        litenpu_model_get_output_info(model, 0u, &out_info) != LITENPU_OK ||
+        in_info.byte_size == 0u || out_info.byte_size == 0u ||
+        in_info.ndim != 4u || in_info.layout != (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
+        in_info.name[0] == '\0') {
+        fprintf(stderr, "FAIL: model v6 IO metadata\n");
+        goto cleanup_valid;
+    }
+    litenpu_session_cfg_init_default(&scfg);
+    if (litenpu_session_create(model, &scfg, &sess) != LITENPU_OK || sess == NULL) {
+        fprintf(stderr, "FAIL: session create\n");
+        goto cleanup_valid;
+    }
+    in_buf = (uint8_t *)calloc((size_t)in_info.byte_size * 4u + 64u, 1u);
+    out_buf = (uint8_t *)calloc((size_t)out_info.byte_size + 64u, 1u);
+    if (in_buf == NULL || out_buf == NULL) {
+        fprintf(stderr, "FAIL: fixture calloc\n");
+        goto cleanup_valid;
+    }
+    litenpu_tensor_view_init(&inv);
+    inv.data = in_buf;
+    inv.dtype = (uint8_t)LITENPU_DTYPE_FP32;
+    inv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    inv.ndim = 4u;
+    inv.shape[0] = in_info.shape[0];
+    inv.shape[1] = in_info.shape[1];
+    inv.shape[2] = in_info.shape[2];
+    inv.shape[3] = in_info.shape[3];
+    litenpu_tensor_view_init(&outv);
+    outv.data = out_buf;
+    outv.dtype = out_info.dtype;
+    outv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    outv.ndim = 4u;
+    outv.shape[0] = out_info.shape[0];
+    outv.shape[1] = out_info.shape[1];
+    outv.shape[2] = out_info.shape[2];
+    outv.shape[3] = out_info.shape[3];
+    if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_ERR_UNSUPPORTED_OP ||
+        strstr(litenpu_session_last_error(sess), "Phase 5") == NULL ||
+        !all_zero(out_buf, (size_t)out_info.byte_size)) {
+        fprintf(stderr, "FAIL: session_run expected Phase 5 -9 (%s)\n",
+                litenpu_session_last_error(sess));
+        goto cleanup_valid;
+    }
+    memset(&ah, 0xAA, sizeof(ah));
+    if (litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ah) != LITENPU_ERR_UNSUPPORTED_OP ||
+        !all_zero(&ah, sizeof(ah))) {
+        fprintf(stderr, "FAIL: session_run_async expected -9\n");
+        goto cleanup_valid;
     }
 
-    /* 1. Valid baseline GEMM succeeds */
-    init_valid_gemm_pkg(&pkg);
-    seal_pkg_crc(&pkg);
-    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
-    if (rc != LITENPU_OK || runner == NULL) {
-        fprintf(stderr, "FAIL: valid baseline create rc=%d\n", rc);
-        litenpu_close(dev);
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    if (litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner) != LITENPU_OK || runner == NULL) {
+        fprintf(stderr, "FAIL: runner create\n");
+        goto cleanup_valid;
+    }
+    if (litenpu_runner_run(runner, in_buf, in_info.byte_size, out_buf,
+                           out_info.byte_size, &stats) != LITENPU_ERR_UNSUPPORTED_OP ||
+        !all_zero(out_buf, (size_t)out_info.byte_size)) {
+        fprintf(stderr, "FAIL: runner_run expected Phase 5 -9\n");
+        goto cleanup_valid;
+    }
+
+    printf("PASS VALID layers=%u in_bytes=%u out_bytes=%u\n",
+           minfo.num_layers, in_info.byte_size, out_info.byte_size);
+    ok = 1;
+
+cleanup_valid:
+    free(in_buf);
+    free(out_buf);
+    if (runner != NULL) litenpu_runner_destroy(runner);
+    if (sess != NULL) litenpu_session_destroy(sess);
+    if (model != NULL) litenpu_model_destroy(model);
+    litenpu_close(dev);
+    free(pkg);
+    return failures + (ok ? 0 : 1);
+}
+
+static int run_reject_case(const char *uri, const char *pkg_path, int expect_rc,
+                           const char *label, int failures)
+{
+    size_t pkg_len = 0u;
+    uint8_t *pkg = NULL;
+    litenpu_device_t *dev = NULL;
+    litenpu_model_t *model = NULL;
+    litenpu_runner_t *runner = NULL;
+    litenpu_model_cfg_t mcfg;
+    litenpu_runner_cfg_t rcfg;
+    int orc = 0, mrc, rrc;
+
+    pkg = read_pkg(pkg_path, &pkg_len);
+    if (pkg == NULL) {
+        fprintf(stderr, "FAIL[%s]: fixture read %s\n", label, pkg_path);
+        return failures + 1;
+    }
+    orc = litenpu_open_uri(uri, NULL, &dev);
+    if (orc != LITENPU_OK || dev == NULL) {
+        fprintf(stderr, "FAIL[%s]: open %s rc=%d\n", label, uri, orc);
+        free(pkg);
+        return failures + 1;
+    }
+    litenpu_model_cfg_init_default(&mcfg);
+    mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    mcfg.copy_pkg_blob = false; /* host-less static profile: borrow fixture blob */
+    mrc = litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model);
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    rrc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner);
+    if (mrc != expect_rc || rrc != expect_rc || model != NULL || runner != NULL) {
+        fprintf(stderr,
+                "FAIL[%s]: expected %d got model_rc=%d runner_rc=%d model=%p runner=%p\n",
+                label, expect_rc, mrc, rrc, (void *)model, (void *)runner);
+        failures += 1;
+    } else {
+        printf("PASS REJECT %s rc=%d\n", label, expect_rc);
+    }
+    if (runner != NULL) litenpu_runner_destroy(runner);
+    if (model != NULL) litenpu_model_destroy(model);
+    litenpu_close(dev);
+    free(pkg);
+    return failures;
+}
+
+int main(int argc, char **argv)
+{
+    FILE *mf;
+    char line[HARNESS_MAX_LINE];
+    int failures = 0;
+    int case_idx = 0;
+
+    if (argc != 2) {
+        fprintf(stderr, "Usage: %s <manifest.txt>\n", argv[0]);
         return 2;
     }
-    memset(in_buf, 0, sizeof(in_buf));
-    memset(out_buf, 0, sizeof(out_buf));
-    rc = litenpu_runner_run(runner, in_buf, sizeof(in_buf), out_buf, sizeof(out_buf), NULL);
-    litenpu_runner_destroy(runner);
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: valid baseline run rc=%d\n", rc);
-        litenpu_close(dev);
+    mf = fopen(argv[1], "r");
+    if (mf == NULL) {
+        fprintf(stderr, "FAIL: cannot open manifest %s\n", argv[1]);
         return 3;
     }
-
-    /* 2. OOB out_arena_off (> hdr.arena_bytes and partial span overflow) */
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.out_arena_off = 1024u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "out_gt_arena_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "out_gt_arena_cpu")) {
-        litenpu_close(dev);
-        return 4;
+    while (fgets(line, sizeof(line), mf) != NULL) {
+        char *toks[8];
+        int ntok = 0;
+        char *p = line;
+        size_t len = strlen(line);
+        while (len > 0u && (line[len - 1u] == '\n' || line[len - 1u] == '\r')) {
+            line[--len] = '\0';
+        }
+        if (len == 0u || line[0] == '#') {
+            continue;
+        }
+        while (*p != '\0' && ntok < 8) {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p == '\0') break;
+            toks[ntok++] = p;
+            while (*p != '\0' && *p != ' ' && *p != '\t') ++p;
+            if (*p != '\0') *p++ = '\0';
+        }
+        if (ntok >= 3 && strcmp(toks[0], "VALID") == 0) {
+            failures = run_valid_case(toks[1], toks[2], failures);
+        } else if (ntok >= 5 && strcmp(toks[0], "REJECT") == 0) {
+            failures = run_reject_case(toks[1], toks[2], (int)strtol(toks[3], NULL, 0),
+                                       toks[4], failures);
+        } else {
+            fprintf(stderr, "FAIL: malformed manifest line %d\n", case_idx);
+            failures += 1;
+        }
+        case_idx += 1;
     }
-
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.out_arena_off = 448u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "out_span_oob_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "out_span_oob_cpu")) {
-        litenpu_close(dev);
-        return 5;
+    fclose(mf);
+    if (failures != 0) {
+        fprintf(stderr, "FAIL: manifest cases=%d failures=%d\n", case_idx, failures);
+        return 1;
     }
-
-    /* 3. OOB in_arena_off (> hdr.arena_bytes and partial span overflow) */
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.in_arena_off = 2048u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "in_gt_arena_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "in_gt_arena_cpu")) {
-        litenpu_close(dev);
-        return 6;
-    }
-
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.in_arena_off = 320u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "in_span_oob_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "in_span_oob_cpu")) {
-        litenpu_close(dev);
-        return 7;
-    }
-
-    /* 4. OOB weight_pkg_off */
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.weight_pkg_off = 512u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "w_gt_bytes_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "w_gt_bytes_cpu")) {
-        litenpu_close(dev);
-        return 8;
-    }
-
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.weight_pkg_off = 64u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "w_span_oob_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "w_span_oob_cpu")) {
-        litenpu_close(dev);
-        return 9;
-    }
-
-    /* 5. OOB epilogue_pkg_off (direct and FUSED_LUT +256B tail) */
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.epilogue_pkg_off = 128u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "epi_gt_bytes_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "epi_gt_bytes_cpu")) {
-        litenpu_close(dev);
-        return 10;
-    }
-
-    init_valid_gemm_pkg(&pkg);
-    pkg.hdr.epilogue_bytes = sizeof(pkg.epilogue); /* 256B: 64B aligned epi + 256B LUT = 320B > 256B */
-    pkg.layer.flags       |= LITENPU_LAYER_FLAG_FUSED_LUT;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "epi_lut_oob_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "epi_lut_oob_cpu")) {
-        litenpu_close(dev);
-        return 11;
-    }
-
-    /* 6. OOB in2_arena_off on ELEMWISE_ADD */
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.op_type        = (uint8_t)LITENPU_OP_ELEMWISE_ADD;
-    pkg.layer.in2_arena_off  = 384u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "in2_oob_auto") ||
-        expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_FORCE_CPU, "in2_oob_cpu")) {
-        litenpu_close(dev);
-        return 12;
-    }
-
-    /* 7. OOB pads_packed on WHERE_SELECT (`(reserved0 & 2u) == 0u` -> y tensor in arena) */
-    init_valid_gemm_pkg(&pkg);
-    pkg.layer.op_type       = (uint8_t)LITENPU_OP_WHERE_SELECT;
-    pkg.layer.flags         = 0u;
-    pkg.layer.in2_arena_off = 0u;
-    pkg.layer.pads_packed   = 384u;
-    pkg.layer.reserved0     = 0u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "where_y_oob")) {
-        litenpu_close(dev);
-        return 13;
-    }
-
-    /* 8. OOB ONCHIP space offset */
-    init_valid_gemm_pkg(&pkg);
-    pkg.hdr.flags          |= (64u << 16);
-    pkg.layer.out_dtype    |= (uint16_t)LITENPU_LAYER_SPACE_OUT_ONCHIP;
-    pkg.layer.out_arena_off = 65536u;
-    seal_pkg_crc(&pkg);
-    if (expect_bounds_err(dev, &pkg, LITENPU_FALLBACK_AUTO_CPU, "onchip_out_oob")) {
-        litenpu_close(dev);
-        return 14;
-    }
-
-    /* 9. Package ABI / simd_k / trailer gates. */
-    init_valid_gemm_pkg(&pkg);
-    pkg.hdr.abi_version = 3u; /* legacy v3 package (reserved_u8 meaning differs) */
-    seal_pkg_crc(&pkg);
-    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
-    if (rc != LITENPU_ERR_BAD_ABI || runner != NULL) {
-        fprintf(stderr, "FAIL: legacy v3 package expected BAD_ABI, got rc=%d\n", rc);
-        litenpu_close(dev);
-        return 15;
-    }
-
-    init_valid_gemm_pkg(&pkg);
-    pkg.hdr.flags = (pkg.hdr.flags & ~(0xFFu << LITENPU_PKG_FLAGS_SIMD_K_SHIFT)) | (4u << LITENPU_PKG_FLAGS_SIMD_K_SHIFT);
-    seal_pkg_crc(&pkg);
-    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
-    if (rc != LITENPU_ERR_HW_CAPS_MISMATCH || runner != NULL) {
-        fprintf(stderr, "FAIL: simd_k mismatch expected HW_CAPS_MISMATCH, got rc=%d\n", rc);
-        litenpu_close(dev);
-        return 16;
-    }
-
-    init_valid_gemm_pkg(&pkg);
-    pkg.hdr.flags &= ~(0xFFu << LITENPU_PKG_FLAGS_SIMD_K_SHIFT); /* simd_k = 0: wildcard accepted */
-    seal_pkg_crc(&pkg);
-    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
-    if (rc != LITENPU_OK || runner == NULL) {
-        fprintf(stderr, "FAIL: simd_k wildcard expected OK, got rc=%d\n", rc);
-        litenpu_close(dev);
-        return 17;
-    }
-    litenpu_runner_destroy(runner);
-    runner = NULL;
-
-    /* Truncated trailer: 3 declared bindings but buffer ends before the trailer -> PKG_TRUNCATED (never 1-in/1-out). */
-    init_valid_gemm_pkg(&pkg);
-    pkg.hdr.reserved_u8 = 3u;
-    seal_pkg_crc(&pkg);
-    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg) - 64u, NULL, &runner);
-    if (rc != LITENPU_ERR_PKG_TRUNCATED || runner != NULL) {
-        fprintf(stderr, "FAIL: truncated trailer expected PKG_TRUNCATED, got rc=%d\n", rc);
-        litenpu_close(dev);
-        return 18;
-    }
-
-    /* reserved_u8 >= 128 (previously sign-extended) is rejected as PKG_TRUNCATED. */
-    init_valid_gemm_pkg(&pkg);
-    pkg.hdr.reserved_u8 = 128u;
-    seal_pkg_crc(&pkg);
-    rc = litenpu_runner_create(dev, &pkg, sizeof(pkg), NULL, &runner);
-    if (rc != LITENPU_ERR_PKG_TRUNCATED || runner != NULL) {
-        fprintf(stderr, "FAIL: reserved_u8=128 expected PKG_TRUNCATED, got rc=%d\n", rc);
-        litenpu_close(dev);
-        return 19;
-    }
-
-    printf("PASS bounds_negative_all\n");
-    litenpu_close(dev);
+    printf("PASS bounds_negative_all cases=%d\n", case_idx);
     return 0;
 }
 """
-
 
 class TestV4Step2DriverBaremetal(unittest.TestCase):
     """Fast (< 15s) canonical Step 2 verification for freestanding C99 driver & bare-metal demos."""
@@ -729,8 +721,8 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 
         rv_gcc = shutil.which("riscv64-unknown-elf-gcc")
         rv_nm = shutil.which("riscv64-unknown-elf-nm")
-        if rv_gcc is None or rv_nm is None:
-            self.skipTest("riscv64-unknown-elf-gcc / riscv64-unknown-elf-nm not found on PATH")
+        self.assertIsNotNone(rv_gcc, "riscv64-unknown-elf-gcc is required (no silent skip)")
+        self.assertIsNotNone(rv_nm, "riscv64-unknown-elf-nm is required (no silent skip)")
 
         obj_dir = self._work_root / "rv32_audit_objs"
         obj_dir.mkdir(parents=True, exist_ok=True)
@@ -795,8 +787,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         (`0x40000000L + 0x40000000` overflows and trips GCC `-Werror=overflow`).
         """
         rv_gcc = shutil.which("riscv64-unknown-elf-gcc")
-        if rv_gcc is None:
-            self.skipTest("riscv64-unknown-elf-gcc not found on PATH")
+        self.assertIsNotNone(rv_gcc, "riscv64-unknown-elf-gcc is required (no silent skip)")
 
         inc_dir = Path(get_driver_include_dir())
         int_dir = Path(get_driver_internal_include_dir())
@@ -856,11 +847,8 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         sources = (
             [harness_c]
             + sorted(com_dir.glob("*.c"))
-            + [
-                bak_dir / "mock_tile_exec.c",
-                bak_dir / "backend_mock.c",
-                suite_dir / "litenpu_demo_suite.c",
-            ]
+            + _mock_backend_c_sources(bak_dir)
+            + [suite_dir / "litenpu_demo_suite.c"]
         )
 
         def _compile_host(src: Path) -> tuple[Path, subprocess.CompletedProcess[str]]:
@@ -928,13 +916,12 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         self.assertIn("PASS cores=2 passed=4", run.stdout)
 
     def test_baremetal_demo_build_and_cpuless_wishbone_doorbell(self) -> None:
-        if not _has_boards_repo():
-            self.skipTest("Sibling 'boards' repository is not available")
+        self.assertTrue(_has_boards_repo(), "Sibling 'boards' repository is required (no silent skip)")
         env = _tool_env()
         rv_gcc = shutil.which("riscv64-unknown-elf-gcc", path=env.get("PATH"))
         rv_nm = shutil.which("riscv64-unknown-elf-nm", path=env.get("PATH"))
-        if rv_gcc is None or rv_nm is None:
-            self.skipTest("riscv64-unknown-elf-gcc / riscv64-unknown-elf-nm not found on PATH")
+        self.assertIsNotNone(rv_gcc, "riscv64-unknown-elf-gcc is required (no silent skip)")
+        self.assertIsNotNone(rv_nm, "riscv64-unknown-elf-nm is required (no silent skip)")
 
         # 1) Run Mode 3b CPU-less Wishbone Master doorbell --sim (< 600 cycles, 0-ULP)
         # and bare-metal 2-core demo bundle build concurrently.
@@ -1048,17 +1035,178 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
             f"demo_baremetal.elf must contain 0 malloc/sbrk symbols, found: {leaked_heap}",
         )
 
+    def _write_pkg(self, directory: Path, name: str, data: bytes) -> Path:
+        path = directory / f"{name}.pkg.bin"
+        path.write_bytes(bytes(data))
+        return path
+
+    def _v6_section_entries(self, raw: bytes | bytearray) -> list[dict[str, int]]:
+        count = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_SECTION_COUNT))[0]
+        dir_off = int(ps.PKG_V6_DIRECTORY_OFFSET)
+        out = []
+        for idx in range(int(count)):
+            pos = dir_off + idx * int(ps.SECTION_ENTRY_BYTES)
+            sid, flags, offset, size, alignment, crc32, reserved, h = struct.unpack_from(
+                "<HHIIIIIQ", raw, pos
+            )
+            out.append({
+                "pos": pos, "section_id": int(sid), "offset": int(offset),
+                "size": int(size), "crc32": int(crc32), "hash": int(h),
+            })
+        return out
+
+    def _v6_entry(self, raw: bytes | bytearray, section_id: int) -> dict[str, int]:
+        for entry in self._v6_section_entries(raw):
+            if entry["section_id"] == int(section_id):
+                return entry
+        raise AssertionError(f"section {section_id} not found")
+
+    @staticmethod
+    def _v6_fnv1a64(data: bytes) -> int:
+        h = int(ps.LP_HW_GEOMETRY_HASH_FNV1A64_OFFSET_BASIS)
+        prime = int(ps.LP_HW_GEOMETRY_HASH_FNV1A64_PRIME)
+        for byte in data:
+            h ^= int(byte)
+            h = (h * prime) & 0xFFFFFFFFFFFFFFFF
+        return h
+
+    def _v6_repair(self, raw: bytearray, section_id: int) -> None:
+        entry = self._v6_entry(raw, section_id)
+        payload = bytes(raw[entry["offset"]:entry["offset"] + entry["size"]])
+        struct.pack_into(
+            "<I", raw, entry["pos"] + int(ps.LP_SECTION_ENTRY_OFFSET_CRC32),
+            int(compute_crc32(payload)),
+        )
+        struct.pack_into(
+            "<Q", raw, entry["pos"] + int(ps.LP_SECTION_ENTRY_OFFSET_HASH),
+            self._v6_fnv1a64(payload),
+        )
+        total = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_TOTAL_SIZE))[0]
+        hdr_size = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_HEADER_SIZE))[0]
+        body = bytes(raw[int(hdr_size):int(total)])
+        struct.pack_into(
+            "<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32),
+            int(compute_crc32(body)),
+        )
+
+    def _v6_mutate_section(self, pkg: bytes, section_id: int, rel_off: int,
+                           new_bytes: bytes) -> bytes:
+        raw = bytearray(pkg)
+        entry = self._v6_entry(raw, section_id)
+        start = entry["offset"] + int(rel_off)
+        raw[start:start + len(new_bytes)] = new_bytes
+        self._v6_repair(raw, section_id)
+        return bytes(raw)
+
+    def _v6_mutate_io_record(self, pkg: bytes, index: int, field_off: int,
+                             new_bytes: bytes) -> bytes:
+        raw = bytearray(pkg)
+        entry = self._v6_entry(raw, int(ps.SECTION_ID_CONSTANTS))
+        constants = bytes(raw[entry["offset"]:entry["offset"] + entry["size"]])
+        chdr = pp.unpack_constants_header(constants)
+        rec_off = int(chdr.io_records_offset) + index * int(pp.V6_IO_RECORD_BYTES) + field_off
+        return self._v6_mutate_section(pkg, int(ps.SECTION_ID_CONSTANTS), rec_off, new_bytes)
+
     def test_runner_bounds_validation_negative_asan_ubsan(self) -> None:
         host_gcc = _find_compiler("CC", "gcc")
         self.assertIsNotNone(host_gcc, "Host C compiler (CC / gcc) must be installed")
+
+        # Generate a real v6 package fixture via the v6 compiler (no hand-built v4/v5 structs).
+        rng = np.random.default_rng(321)
+        b = OnnxQDQGraphBuilder("step2_v6_conv", act_dtype=DType.INT8)
+        x = b.qdq("X", "in", 0.03, -4)
+        y = b.conv2d(rng, x, "c0", 16, 16, kh=3, kw=3, pad=1, act="relu")
+        model = b.finalize("X", (1, 16, 4, 4), y, (1, 16, 4, 4))
+        cfg = HardwareConfig(features=HWFeature.CNN)
+        compiled = compile_onnx_to_package(model, hw_config=cfg)
+        valid_pkg = bytes(compiled.pkg_bytes)
+        parsed = parse_package(valid_pkg, hw_config=cfg)
+        self.assertEqual(parsed.header.abi_version, 6)
+        self.assertGreater(int(compiled.required_features), 0)
+        self.assertEqual(len(compiled.io_bindings), 2)
+
+        neg_dir = self._work_root / "bounds_neg_harness"
+        neg_dir.mkdir(parents=True, exist_ok=True)
+        valid_path = neg_dir / "valid_v6.pkg.bin"
+        valid_path.write_bytes(valid_pkg)
+
+        # Geometry mismatch package (different onchip_arena_bytes vs mock default 0).
+        geom_cfg = HardwareConfig(features=HWFeature.CNN, onchip_arena_bytes=65536)
+        geom_pkg = bytes(compile_onnx_to_package(model, hw_config=geom_cfg).pkg_bytes)
+        geom_path = neg_dir / "geom_mismatch_v6.pkg.bin"
+        geom_path.write_bytes(geom_pkg)
+
+        # Plan on-chip requirement > device capacity (keep header geometry matching mock onchip=0).
+        onchip_pkg = self._v6_mutate_section(
+            valid_pkg, int(ps.SECTION_ID_EXEC_PLAN), 80, struct.pack("<Q", 4096)
+        )
+        parse_package(onchip_pkg, hw_config=cfg)
+        onchip_path = neg_dir / "onchip_too_small_v6.pkg.bin"
+        onchip_path.write_bytes(onchip_pkg)
+
+        def _abi_pkg(abi: int) -> bytes:
+            raw = bytearray(valid_pkg)
+            struct.pack_into("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_ABI_VERSION), abi)
+            return bytes(raw)
+
+        def _magic_pkg(magic: int) -> bytes:
+            raw = bytearray(valid_pkg)
+            struct.pack_into("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_MAGIC), magic)
+            return bytes(raw)
+
+        crc_pkg = bytearray(valid_pkg)
+        crc_pkg[-1] ^= 0x5A
+        trunc_pkg = valid_pkg[:-64]
+        lcp2_pkg = bytearray(valid_pkg)
+        entry_const = self._v6_entry(lcp2_pkg, int(ps.SECTION_ID_CONSTANTS))
+        lcp2_pkg[entry_const["offset"]] ^= 0x01
+        self._v6_repair(lcp2_pkg, int(ps.SECTION_ID_CONSTANTS))
+        lcp2_bad = bytes(lcp2_pkg)
+
+        neg_pkgs = {
+            "abi_v3": _abi_pkg(3),
+            "abi_v4": _abi_pkg(4),
+            "abi_v5": _abi_pkg(5),
+            "abi_unknown": _abi_pkg(99),
+            "bad_magic": _magic_pkg(0x12345678),
+            "truncated": trunc_pkg,
+            "crc_mismatch": bytes(crc_pkg),
+            "lcp2_magic": lcp2_bad,
+            "io_dtype": self._v6_mutate_io_record(valid_pkg, 0, 1, bytes([0])),
+            "io_dir": self._v6_mutate_io_record(valid_pkg, 0, 0, bytes([7])),
+            "io_oob": self._v6_mutate_io_record(valid_pkg, 0, 4, struct.pack("<I", 0x7FFFFFFF)),
+        }
+        neg_paths = {
+            name: self._write_pkg(neg_dir, name, data) for name, data in neg_pkgs.items()
+        }
+        rejects = [
+            ("mock://?features=0x1&onchip_kb=0", valid_path, -8, "features_mismatch"),
+            ("mock://?features=0xf&onchip_kb=0", geom_path, -8, "geometry_mismatch"),
+            ("mock://?features=0xf&onchip_kb=0&vram=65552", valid_path, -20, "admission_no_mem"),
+            ("mock://?features=0xf&onchip_kb=0", onchip_path, -7, "admission_arena_too_small"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["abi_v3"], -4, "abi_v3"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["abi_v4"], -4, "abi_v4"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["abi_v5"], -4, "abi_v5"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["abi_unknown"], -4, "abi_unknown"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["bad_magic"], -3, "bad_magic"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["truncated"], -5, "truncated"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["crc_mismatch"], -6, "crc_mismatch"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["lcp2_magic"], -26, "lcp2_magic"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["io_dtype"], -26, "io_dtype_invalid"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["io_dir"], -26, "io_direction_invalid"),
+            ("mock://?features=0xf&onchip_kb=0", neg_paths["io_oob"], -14, "io_arena_oob"),
+        ]
+        manifest_lines = [f"VALID mock://?features=0xf&onchip_kb=0 {valid_path}"]
+        for uri, pkg_path, expect_rc, label in rejects:
+            manifest_lines.append(f"REJECT {uri} {pkg_path} {expect_rc} {label}")
+        manifest_path = neg_dir / "bounds_manifest.txt"
+        manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
 
         inc_dir = Path(get_driver_include_dir())
         int_dir = Path(get_driver_internal_include_dir())
         com_dir = Path(get_driver_common_dir())
         bak_dir = Path(get_driver_backends_dir())
 
-        neg_dir = self._work_root / "bounds_neg_harness"
-        neg_dir.mkdir(parents=True, exist_ok=True)
         harness_c = neg_dir / "bounds_neg_main.c"
         harness_bin = neg_dir / "bounds_neg_main"
         harness_c.write_text(_BOUNDS_NEGATIVE_HARNESS_C, encoding="utf-8")
@@ -1066,10 +1214,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         sources = (
             [harness_c]
             + sorted(com_dir.glob("*.c"))
-            + [
-                bak_dir / "mock_tile_exec.c",
-                bak_dir / "backend_mock.c",
-            ]
+            + _mock_backend_c_sources(bak_dir)
         )
 
         def _compile_host(src: Path) -> tuple[Path, subprocess.CompletedProcess[str]]:
@@ -1099,7 +1244,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
             return obj, subprocess.run(cmd, capture_output=True, text=True, check=False)
 
         host_objs: list[Path] = []
-        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+        with ThreadPoolExecutor(max_workers=min(8, len(sources))) as pool:
             for src, (obj, proc) in zip(sources, pool.map(_compile_host, sources)):
                 self.assertEqual(
                     proc.returncode,
@@ -1127,11 +1272,11 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         run_env.setdefault("ASAN_OPTIONS", "detect_leaks=1:abort_on_error=1")
         run_env.setdefault("UBSAN_OPTIONS", "print_stacktrace=1:halt_on_error=1")
         run = subprocess.run(
-            [str(harness_bin)],
+            [str(harness_bin), str(manifest_path)],
             env=run_env,
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=30,
             check=False,
         )
         self.assertEqual(
@@ -1141,7 +1286,11 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
             f"STDOUT:\n{run.stdout}\nSTDERR:\n{run.stderr}",
         )
         self.assertIn("PASS bounds_negative_all", run.stdout)
-
+        self.assertIn("PASS VALID", run.stdout)
+        self.assertIn("PASS REJECT geometry_mismatch", run.stdout)
+        self.assertIn("PASS REJECT features_mismatch", run.stdout)
+        self.assertIn("PASS REJECT admission_no_mem", run.stdout)
+        self.assertIn("PASS REJECT admission_arena_too_small", run.stdout)
     def test_stage1a_device_info_stats_watchdog_bw_cap_and_baremetal_profile(self) -> None:
         host_gcc = _find_compiler("CC", "gcc")
         self.assertIsNotNone(host_gcc, "Host C compiler (CC / gcc) must be installed")
@@ -1164,11 +1313,13 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
 #include "litenpu_driver.h"
 #include "litenpu_cmd_builder.h"
 #include "litenpu_scheduler.h"
+#include "litenpu_runner.h"
 #include "litenpu_internal.h"
 
-/* Ensure sizeof(litenpu_sched_job_slot_t) == 48 and sizeof(litenpu_pkg_io_binding_t) == 64 */
+/* Ensure sizeof(litenpu_sched_job_slot_t) == 48 and v6 IO records/public IO info == 64 */
 LITENPU_STATIC_ASSERT(sizeof(litenpu_sched_job_slot_t) == 48u, job_slot_48);
-LITENPU_STATIC_ASSERT(sizeof(litenpu_pkg_io_binding_t) == 64u, io_binding_64);
+LITENPU_STATIC_ASSERT(sizeof(litenpu_v6_io_record_t) == 64u, v6_io_record_64);
+LITENPU_STATIC_ASSERT(sizeof(litenpu_io_info_t) == 64u, io_info_64);
 
 /* Custom wrapper backend over mock to test async in-flight jobs, bw cap & progress watchdog. */
 typedef struct {
@@ -1473,10 +1624,7 @@ int main(void)
         sources = (
             [harness_c]
             + sorted(com_dir.glob("*.c"))
-            + [
-                bak_dir / "mock_tile_exec.c",
-                bak_dir / "backend_mock.c",
-            ]
+            + _mock_backend_c_sources(bak_dir)
         )
 
         def _compile_host(src: Path) -> tuple[Path, subprocess.CompletedProcess[str]]:

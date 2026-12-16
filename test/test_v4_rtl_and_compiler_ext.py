@@ -28,10 +28,8 @@ from litenpu.common import (
     HardwareConfig,
     LayerFlags,
     OpType,
-    PackageHeader,
     align_up,
     pack_spatial_window_5b,
-    unpack_package_io_bindings,
 )
 from litenpu.compiler import (
     GoldenTileEmulator,
@@ -39,8 +37,10 @@ from litenpu.compiler import (
     compile_onnx_to_package,
     evaluate_graph_ir,
     format_c_header,
+    parse_package,
     quantize_input_nchw_to_nhwc,
 )
+from litenpu.compiler import plan_payload as pp
 from litenpu.compiler.frontend_onnx import evaluate_graph_ir_multi
 from litenpu.core import DMA2DOpEngine, DMAStreamMux
 from test.harness import (
@@ -125,6 +125,13 @@ def _run_migen_cmdq_batch(
 
     run_simulation(dut, [tb(), dram_gen, mon_gen])
     return mem_bytes, res_out[0], res_out[1], res_out[2], res_out[3], res_out[4]
+
+
+def _v6_io_records(compiled) -> list[pp.V6IoRecord]:
+    """Decode the LCP2 CONSTANTS ``io_records`` region from a compiled v6 package."""
+    parsed = compiled.parsed_package if getattr(compiled, "parsed_package", None) is not None else parse_package(compiled.pkg_bytes)
+    regions = pp.split_constants_regions(parsed.constants)
+    return list(pp.unpack_v6_io_records(regions["io_records"]))
 
 
 def _assert_ir_vs_emulator_0ulp(
@@ -389,7 +396,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
             self.assertEqual(compiled.header.required_features, HWFeature.CORE_BASE, label)
 
     def test_05_multi_input_multi_output_pkg(self):
-        """Verify multi-in/multi-out ONNX package trailer, header.reserved_u8==4, and 0-ULP run_multi."""
+        """Verify multi-in/multi-out v6 LCP2 IO records, metadata/C header, and 0-ULP run_multi."""
         rng = np.random.default_rng(505)
         cfg = HardwareConfig(features=HWFeature.CNN)
 
@@ -419,9 +426,11 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         onnx.checker.check_model(model)
 
         compiled = compile_onnx_to_package(model, hw_config=cfg)
-        self.assertEqual(compiled.header.reserved_u8, 4)
-        bindings = unpack_package_io_bindings(compiled.pkg_bytes, compiled.header)
+        self.assertEqual(compiled.header.abi_version, 6)
+        self.assertEqual(compiled.header.num_io_bindings, 4)
+        bindings = _v6_io_records(compiled)
         self.assertEqual(len(bindings), 4)
+        self.assertEqual(tuple(compiled.io_bindings), tuple(bindings))
         self.assertEqual([bd.direction for bd in bindings], [IO_DIR_INPUT, IO_DIR_INPUT, IO_DIR_OUTPUT, IO_DIR_OUTPUT])
         self.assertEqual([bd.name for bd in bindings], [*compiled.graph_ir.input_names, *compiled.graph_ir.output_names])
 
@@ -449,12 +458,13 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
                 err_msg=f"0-ULP mismatch on multi-output '{oname}'",
             )
 
-        # Standard 1-in/1-out model now emits PackageIOBinding trailer (reserved_u8 == 2) by default
-        # with accurate scale, shape, and layout, while include_io_bindings=False preserves legacy opt-out.
+        # Standard 1-in/1-out model emits two v6 V6IoRecord entries in LCP2 CONSTANTS
+        # with accurate scale, shape, and layout; `include_io_bindings` is a compatibility
+        # no-op in v6 (IO records are always emitted inside CONSTANTS).
         m_single = build_parametric_gemm_onnx(m_rows=4, k_cols=16, n_cols=16, seed=55)
         comp_s   = compile_onnx_to_package(m_single, hw_config=cfg)
-        self.assertEqual(comp_s.header.reserved_u8, 2)
-        bds_s = unpack_package_io_bindings(comp_s.pkg_bytes, comp_s.header)
+        self.assertEqual(comp_s.header.num_io_bindings, 2)
+        bds_s = _v6_io_records(comp_s)
         self.assertEqual([bd.direction for bd in bds_s], [IO_DIR_INPUT, IO_DIR_OUTPUT])
         self.assertEqual(bds_s[0].layout, IO_LAYOUT_RAW)
         self.assertEqual(bds_s[1].layout, IO_LAYOUT_RAW)
@@ -463,9 +473,10 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         self.assertEqual((bds_s[0].ndim, bds_s[0].shape0, bds_s[0].shape1, bds_s[0].shape2), (3, 1, 4, 16))
         self.assertEqual((bds_s[1].ndim, bds_s[1].shape0, bds_s[1].shape1, bds_s[1].shape2), (3, 1, 4, 16))
 
-        comp_s_legacy = compile_onnx_to_package(m_single, hw_config=cfg, include_io_bindings=False)
-        self.assertEqual(comp_s_legacy.header.reserved_u8, 0)
-        self.assertEqual(unpack_package_io_bindings(comp_s_legacy.pkg_bytes, comp_s_legacy.header), [])
+        comp_s_compat = compile_onnx_to_package(m_single, hw_config=cfg, include_io_bindings=False)
+        self.assertEqual(comp_s_compat.header.num_io_bindings, 2)
+        self.assertEqual(len(_v6_io_records(comp_s_compat)), 2)
+        self.assertEqual(comp_s_compat.pkg_bytes, comp_s.pkg_bytes)
 
         # 4D NCHW Conv2D 1-in/1-out package must emit IO_LAYOUT_NCHW and logical [N, C, H, W] shape.
         rng_c = np.random.default_rng(56)
@@ -474,8 +485,8 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         y_c = bc.conv2d(rng_c, x_c, "c1", 8, 16, kh=3, kw=3, stride=1, pad=1, act="relu")
         m_conv = bc.finalize("X", (1, 8, 4, 4), y_c, (1, 16, 4, 4))
         comp_c = compile_onnx_to_package(m_conv, hw_config=cfg)
-        self.assertEqual(comp_c.header.reserved_u8, 2)
-        bds_c = unpack_package_io_bindings(comp_c.pkg_bytes, comp_c.header)
+        self.assertEqual(comp_c.header.num_io_bindings, 2)
+        bds_c = _v6_io_records(comp_c)
         self.assertEqual(bds_c[0].layout, IO_LAYOUT_NCHW)
         self.assertEqual((bds_c[0].ndim, bds_c[0].shape0, bds_c[0].shape1, bds_c[0].shape2, bds_c[0].shape3), (4, 1, 8, 4, 4))
         self.assertEqual(bds_c[1].layout, IO_LAYOUT_NCHW)
@@ -922,7 +933,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         comp_al, _, emu_al = _assert_multi_0ulp(
             m_al, {"X": rng.uniform(-1.0, 1.0, size=(1, 8, 4, 4)).astype(np.float32)}, label="aliased_outputs",
         )
-        out_bds = [bd for bd in unpack_package_io_bindings(comp_al.pkg_bytes, comp_al.header) if bd.direction == IO_DIR_OUTPUT]
+        out_bds = [bd for bd in _v6_io_records(comp_al) if bd.direction == IO_DIR_OUTPUT]
         self.assertEqual(len(out_bds), 3)
         self.assertEqual(len({bd.name for bd in out_bds}), 3)
         for bd in out_bds:
@@ -937,7 +948,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         self.assertEqual(len(meta_al["inputs"]), 1)
         self.assertEqual(len(meta_al["outputs"]), 3)
         hdr_c = format_c_header(comp_al.pkg_bytes, comp_al.lowered)
-        self.assertIn("#define LITENPU_MODEL_NUM_OUTPUTS  3u", hdr_c)
+        self.assertRegex(hdr_c, r"#define LITENPU_MODEL_NUM_OUTPUTS\s+3u")
 
         # (3) ArgMax with C=140 > 128 -> INT32 index without clamping at 127.
         b_am = OnnxQDQGraphBuilder("argmax_140", act_dtype=DType.INT8)
@@ -1188,7 +1199,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         y_a = b_res.qdq("r_out", "out", 0.03, -4)
         m_a = b_res.finalize("X", (1, 4, 2, 4), y_a, (1, 8, 8))
         comp_a = compile_onnx_to_package(m_a, hw_config=cfg)
-        bds_a  = unpack_package_io_bindings(comp_a.pkg_bytes, comp_a.header)
+        bds_a  = _v6_io_records(comp_a)
         self.assertEqual(bds_a[0].layout, IO_LAYOUT_NCHW)
         self.assertEqual(bds_a[1].layout, IO_LAYOUT_NCL)
         self.assertEqual((bds_a[1].ndim, bds_a[1].shape0, bds_a[1].shape1, bds_a[1].shape2), (3, 1, 8, 8))
@@ -1212,7 +1223,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         y_b = b_red.qdq("rm_out", "out", 0.03, -4)
         m_b = b_red.finalize("X", (1, 4, 4, 8), y_b, (1, 8, 8))
         comp_b = compile_onnx_to_package(m_b, hw_config=cfg)
-        bds_b  = unpack_package_io_bindings(comp_b.pkg_bytes, comp_b.header)
+        bds_b  = _v6_io_records(comp_b)
         self.assertEqual(bds_b[1].layout, IO_LAYOUT_NCL)
         self.assertEqual((bds_b[1].ndim, bds_b[1].shape0, bds_b[1].shape1, bds_b[1].shape2), (3, 1, 8, 8))
 
@@ -1235,7 +1246,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         y_g = b_gat.qdq("g_out", "out", 0.03, -4)
         m_g = b_gat.finalize("X", (1, 4, 4, 6), y_g, (1, 8, 6))
         comp_g = compile_onnx_to_package(m_g, hw_config=cfg)
-        bds_g  = unpack_package_io_bindings(comp_g.pkg_bytes, comp_g.header)
+        bds_g  = _v6_io_records(comp_g)
         self.assertEqual(bds_g[1].layout, IO_LAYOUT_NCL)
         self.assertEqual((bds_g[1].ndim, bds_g[1].shape0, bds_g[1].shape1, bds_g[1].shape2), (3, 1, 8, 6))
 
@@ -1259,7 +1270,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         y_rc = b_ch.qdq("rmc_out", "out", 0.03, -4)
         m_rc = b_ch.finalize("X", (1, 4, 4, 6), y_rc, (1, 4, 6))
         comp_rc = compile_onnx_to_package(m_rc, hw_config=cfg)
-        bds_rc  = unpack_package_io_bindings(comp_rc.pkg_bytes, comp_rc.header)
+        bds_rc  = _v6_io_records(comp_rc)
         self.assertEqual(bds_rc[1].layout, IO_LAYOUT_RAW)
 
         b_seq = OnnxQDQGraphBuilder("seq_3d_sym_raw", act_dtype=DType.INT8)
@@ -1267,7 +1278,7 @@ class TestV4RtlAndCompilerExt(unittest.TestCase):
         y_sq = b_seq.linear(rng, x_sq, "fc", 8, 8, act="relu")
         m_sq = b_seq.finalize("X", (1, 8, 8), y_sq, (1, 8, 8))
         comp_sq = compile_onnx_to_package(m_sq, hw_config=cfg)
-        bds_sq  = unpack_package_io_bindings(comp_sq.pkg_bytes, comp_sq.header)
+        bds_sq  = _v6_io_records(comp_sq)
         self.assertEqual(bds_sq[0].layout, IO_LAYOUT_RAW)
         self.assertEqual(bds_sq[1].layout, IO_LAYOUT_RAW)
 

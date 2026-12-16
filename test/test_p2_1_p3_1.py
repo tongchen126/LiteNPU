@@ -42,7 +42,12 @@ from litenpu.compiler import (
     extract_onnx_qdq_graph,
     lower_graph_ir,
     pack_weights_nhwc_to_tiles,
-    serialize_package,
+    parse_package,
+)
+from litenpu.compiler import packer as packer_mod
+from litenpu.compiler.plan_builder import (
+    build_v6_plan_from_graph_ir,
+    serialize_v6_plan,
 )
 from litenpu.frontend import OnChipArenaScratchpad
 from litenpu.soc import LiteNPUCore, add_litenpu
@@ -227,15 +232,39 @@ def _compile_model_variant(
 ) -> CompiledPackage:
     onnx_path = work_dir / f"{tag}.onnx"
     onnx.save(model, str(onnx_path))
-    graph_ir       = extract_onnx_qdq_graph(str(onnx_path))
-    lowered        = lower_graph_ir(
+    graph_ir = extract_onnx_qdq_graph(str(onnx_path))
+    lowered  = lower_graph_ir(
         graph_ir,
         hw_config          = cfg,
         allow_tile_blocked = allow_tile_blocked,
         allow_pad64        = allow_pad64,
     )
-    hdr, pkg_bytes = serialize_package(lowered)
-    return CompiledPackage(graph_ir=graph_ir, lowered=lowered, header=hdr, pkg_bytes=pkg_bytes)
+    built = build_v6_plan_from_graph_ir(graph_ir, lowered)
+    result = serialize_v6_plan(built, source_path=str(onnx_path))
+    parsed = parse_package(result.pkg_bytes, hw_config=cfg)
+    header = packer_mod._build_package_metadata(
+        parsed,
+        lowered=lowered,
+        hw_config=cfg,
+        normalized_layout=result.normalized_layout,
+        stats=result.stats,
+        graph_ir=graph_ir,
+        pkg_bytes_len=len(result.pkg_bytes),
+    )
+    return CompiledPackage(
+        graph_ir=graph_ir,
+        lowered=lowered,
+        header=header,
+        pkg_bytes=result.pkg_bytes,
+        plan=result.plan,
+        parsed_package=parsed,
+        v6_package=parsed,
+        metadata=result.metadata,
+        plan_stats=result.stats,
+        normalized_layout=result.normalized_layout,
+        hw_geometry=result.hw_geometry,
+        source_path=str(onnx_path),
+    )
 
 
 class TestWaveP2_1AndP3_1(unittest.TestCase):
@@ -319,14 +348,15 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         comp_4k  = _compile_model_variant(model, self.work_dir, "res_oc4k",  cfg_4k)
 
         # 1) Mode 1 (`0 KiB`): zero on-chip tensors.
-        self.assertEqual(comp_0k.header.required_onchip_kb, 0)
+        self.assertEqual(comp_0k.parsed.plan_header.total_onchip_bytes, 0)
         for d in comp_0k.lowered.layer_descs:
             self.assertFalse(d.out_onchip)
 
         # 2) Mode 2 (`64 KiB` full fit): all 4 intermediate tensors live in On-Chip Scratchpad (`AddrSpaceID.ONCHIP`),
         #    AND `ELEMWISE_ADD` reuses its dying main-branch input offset in-place!
-        self.assertGreater(comp_64k.header.required_onchip_kb, 0)
-        self.assertLess(comp_64k.header.arena_bytes, comp_0k.header.arena_bytes)
+        self.assertGreater(comp_64k.parsed.plan_header.total_onchip_bytes, 0)
+        self.assertLess(comp_64k.lowered.arena_bytes, comp_0k.lowered.arena_bytes)
+        self.assertEqual(comp_0k.lowered.arena_bytes, comp_0k.parsed.plan_header.total_arena_bytes)
         descs_64 = comp_64k.lowered.layer_descs
         add_descs = [d for d in descs_64 if d.op_type == int(OpType.ELEMWISE_ADD)]
         self.assertEqual(len(add_descs), 1)
@@ -337,7 +367,9 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
 
         # 3) Mode 3 (`4 KiB` partial fit + DDR spill): each `[32, 128]` tensor is `4,096B` (`4 KiB`),
         #    so at least 1 hot tensor fits in `4 KiB` on-chip while overlapping live branches spill to DDR!
-        self.assertEqual(comp_4k.header.required_onchip_kb, 4)
+        self.assertEqual(comp_4k.lowered.required_onchip_kb, 4)
+        self.assertGreater(comp_4k.parsed.plan_header.total_onchip_bytes, 0)
+        self.assertLessEqual(comp_4k.parsed.plan_header.total_onchip_bytes, 4 * 1024)
         inter_descs_4k = comp_4k.lowered.layer_descs[:-1]
         self.assertTrue(any(d.out_onchip for d in inter_descs_4k))
         self.assertTrue(any(not d.out_onchip for d in inter_descs_4k))

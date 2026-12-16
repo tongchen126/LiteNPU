@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import unittest
 
@@ -22,9 +23,14 @@ import numpy as np
 from onnx import TensorProto, helper
 
 from litenpu.common import (
+    IO_DIR_INPUT,
+    IO_DIR_OUTPUT,
     IO_LAYOUT_NCL,
     IO_LAYOUT_NCHW,
     IO_LAYOUT_RAW,
+    IO_PREPACK_CH_PAD_NHWC,
+    IO_PREPACK_NONE,
+    LITENPU_PKG_MAGIC,
     DType,
     HWFeature,
     HardwareConfig,
@@ -32,11 +38,14 @@ from litenpu.common import (
     get_tool_env,
 )
 from litenpu.compiler import (
+    PackageParseError,
     build_metadata_dict,
     compile_onnx_to_package,
+    parse_package,
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
 )
+from litenpu.compiler import plan_payload as pp
 from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
@@ -157,7 +166,8 @@ class TestV4SessionLayoutAndBundle(unittest.TestCase):
         self.assertEqual(_coerce_input_bytes(xr_fp, meta_r4), exp_r4)
         self.assertEqual(_coerce_input_blobs(xr_fp, meta_r4), [exp_r4])
 
-        # 4. Prepack packages require the ABI v5 trailer even when include_io_bindings=False.
+        # 4. v6 LCP2 IO records always carry declared layout/prepack metadata
+        #    (`include_io_bindings` is accepted only for call compatibility).
         self.assertTrue(bool(in4_m[0]["prepack_kind"]))
         self.assertEqual(in4_m[0]["prepack_kind_name"], "CH_PAD_NHWC")
         self.assertEqual(in4_m[0]["logical_channels"], 4)
@@ -165,84 +175,76 @@ class TestV4SessionLayoutAndBundle(unittest.TestCase):
         self.assertEqual(in4_m[0]["byte_size"], 4 * 4 * 4)
         self.assertEqual(in4_m[0]["storage_bytes"], 4 * 4 * 16)
         self.assertEqual(in4_m[0]["prepack_pad_value"], 0xFC)  # input zp = -4
-        c4_force = compile_onnx_to_package(m4, hw_config=cfg, include_io_bindings=False)
-        self.assertGreater(c4_force.header.num_io_bindings, 0)
-
-        # 5. Legacy package without trailer (aligned 16-ch entry, no prepack) falls back to "RAW"/0 in
-        #    `_extract_io_meta_list` and the rank heuristic in coerce.
-        b16 = OnnxQDQGraphBuilder("m16_nchw", act_dtype=DType.INT8)
-        x16 = b16.qdq("X", "in", 0.03, -4)
-        y16 = b16.conv2d(rng, x16, "c16", 16, 8, kh=3, kw=3, pad=1, act="relu")
-        m16 = b16.finalize("X", (1, 16, 4, 4), y16, (1, 8, 4, 4))
-        c16_leg = compile_onnx_to_package(m16, hw_config=cfg, include_io_bindings=False)
-        self.assertEqual(c16_leg.header.num_io_bindings, 0)
-        leg_in, leg_out, leg_n = _extract_io_meta_list(
-            c16_leg.pkg_bytes,
-            c16_leg.header,
-            {
-                "input_nchw_shape": [1, 16, 4, 4],
-                "output_shape":     [1, 8, 4, 4],
-                "input_scale":      c16_leg.lowered.input_scale,
-                "output_scale":     c16_leg.lowered.output_scale,
-            },
-        )
-        self.assertEqual(leg_n, 0)
-        self.assertEqual(leg_in[0]["layout"], "RAW")
-        self.assertEqual(leg_in[0]["layout_code"], IO_LAYOUT_RAW)
-        self.assertEqual(leg_out[0]["layout"], "RAW")
-        self.assertEqual(leg_out[0]["layout_code"], IO_LAYOUT_RAW)
-        x16_fp = rng.uniform(-1.0, 1.0, size=(1, 16, 4, 4)).astype(np.float32)
-        exp16 = quantize_input_nchw_to_nhwc(
-            x16_fp, c16_leg.lowered.input_scale, c16_leg.lowered.input_zp, DType.INT8,
-            nchw=True, ncl_3d=False,
-        ).reshape(-1).tobytes()
-        legacy_no_layout_meta = {
-            "byte_size": c16_leg.header.input_bytes,
-            "dtype":     "INT8",
-            "zp":        c16_leg.header.input_zp,
-            "scale":     c16_leg.lowered.input_scale,
-            "shape":     [1, 16, 4, 4],
-        }
-        self.assertEqual(_coerce_single_input_bytes(x16_fp, legacy_no_layout_meta), exp16)
-
-        # 6. A synthesized legacy binding (no trailer, no per-binding sidecar metadata) must be treated as an
-        #    UNDECLARED layout: a handwritten legacy sidecar with `input_nchw_shape` keeps the NCHW -> NHWC transpose
-        #    instead of silently taking the RAW branch (`quantize_input_sequence`, no transpose).
-        self.assertTrue(leg_in[0]["layout_synthesized"])
-        self.assertTrue(leg_out[0]["layout_synthesized"])
         self.assertFalse(in4_m[0].get("layout_synthesized", False))
+        self.assertEqual(meta4["schema"], "litenpu_v6_package_metadata_v1")
+        self.assertEqual(meta4["abi_version"], 6)
+        self.assertEqual(len(meta4["io_records"]), 2)
+        self.assertEqual(meta4["constants_header"]["magic"], int(pp.CONSTANTS_MAGIC))
+        self.assertEqual(meta4["constants_header"]["version"], 2)
         self.assertEqual(
-            _coerce_input_blobs(x16_fp, {
-                "inputs":           leg_in,
-                "outputs":          leg_out,
-                "input_nchw_shape": [1, 16, 4, 4],
-                "input_scale":      c16_leg.lowered.input_scale,
-                "input_zp":         c16_leg.header.input_zp,
-                "input_dtype":      "INT8",
-                "input_bytes":      c16_leg.header.input_bytes,
-            }),
-            [exp16],
+            build_metadata_dict(c4.header, c4.lowered, len(c4.pkg_bytes)),
+            meta4,
         )
-        # ... whereas a *declared* RAW binding (trailer / explicit sidecar) still takes the RAW branch.
-        declared_raw = [{**leg_in[0], "layout_synthesized": False}]
-        self.assertNotEqual(
-            _coerce_input_blobs(x16_fp, {
-                "inputs":           declared_raw,
-                "outputs":          leg_out,
-                "input_nchw_shape": [1, 16, 4, 4],
-                "input_scale":      c16_leg.lowered.input_scale,
-                "input_zp":         c16_leg.header.input_zp,
-                "input_dtype":      "INT8",
-                "input_bytes":      c16_leg.header.input_bytes,
-            }),
-            [exp16],
-        )
+
+        c4_force = compile_onnx_to_package(m4, hw_config=cfg, include_io_bindings=False)
+        self.assertEqual(c4_force.header.num_io_bindings, 2)
+        self.assertEqual(c4_force.header.num_io_bindings, c4.header.num_io_bindings)
+        self.assertEqual(c4_force.pkg_bytes, c4.pkg_bytes)
+        in4_f, out4_f, n4_f = _extract_io_meta_list(c4_force.pkg_bytes, c4_force.header, {})
+        self.assertEqual(n4_f, 2)
+        self.assertEqual(in4_f[0]["layout"], "NCHW")
+        self.assertEqual(out4_f[0]["layout_code"], IO_LAYOUT_NCHW)
+
+        parsed4 = parse_package(c4_force.pkg_bytes, hw_config=cfg)
+        self.assertNotIsInstance(parsed4, tuple)
+        self.assertEqual(parsed4.header.abi_version, 6)
+        self.assertEqual(parsed4.header.magic, int(LITENPU_PKG_MAGIC))
+        self.assertEqual(parsed4.plan_header.num_io, 2)
+        self.assertEqual(parsed4.plan_header.num_inputs, 1)
+        self.assertEqual(parsed4.plan_header.num_outputs, 1)
+        chdr4 = pp.unpack_constants_header(parsed4.constants)
+        self.assertEqual(chdr4.magic, int(pp.CONSTANTS_MAGIC))
+        self.assertEqual(chdr4.version, 2)
+        self.assertEqual(chdr4.record_count, len(parsed4.steps))
+        self.assertEqual(chdr4.op_records_size, chdr4.record_count * 128)
+        regions4 = pp.split_constants_regions(parsed4.constants)
+        io_rec4 = pp.unpack_v6_io_records(regions4["io_records"])
+        self.assertEqual(len(io_rec4), 2)
+        self.assertEqual(chdr4.io_records_offset % 64, 0)
+        self.assertEqual(chdr4.io_records_size, 2 * 64)
+        in_rec4, out_rec4 = io_rec4
+        self.assertEqual(in_rec4.direction, IO_DIR_INPUT)
+        self.assertEqual(in_rec4.layout, IO_LAYOUT_NCHW)
+        self.assertEqual(in_rec4.name, "X")
+        self.assertEqual(in_rec4.dtype, int(DType.INT8))
+        self.assertEqual(in_rec4.zp, -4)
+        self.assertEqual(in_rec4.byte_size, 64)
+        self.assertEqual(in_rec4.row_stride_bytes, 16)
+        self.assertEqual(in_rec4.prepack_kind, IO_PREPACK_CH_PAD_NHWC)
+        self.assertEqual(in_rec4.prepack_pad_value, 0xFC)
+        self.assertEqual(out_rec4.direction, IO_DIR_OUTPUT)
+        self.assertEqual(out_rec4.layout, IO_LAYOUT_NCHW)
+        self.assertEqual(out_rec4.prepack_kind, IO_PREPACK_NONE)
+        self.assertEqual(out_rec4.byte_size, 128)
+
+        # v4/v5 packages are rejected deterministically before payload parsing (no acceptance fixture).
+        for abi in (4, 5):
+            with self.subTest(legacy_abi=abi):
+                bad = bytearray(c4_force.pkg_bytes)
+                struct.pack_into("<I", bad, 4, abi)
+                bad[-1] ^= 0xFF
+                with self.assertRaises(PackageParseError) as cm:
+                    parse_package(bytes(bad))
+                self.assertEqual(cm.exception.code, -4)
+                self.assertEqual(cm.exception.code_name, "BAD_ABI")
 
     def test_02_session_invalid_layout_and_baremetal_zero_flag_asan_ubsan(self) -> None:
         cc = _find_cc()
         self.assertIsNotNone(cc, "Host C compiler (CC / gcc) required")
 
-        cfg = HardwareConfig(features=HWFeature.FULL)
+        # Match mock backend default core geometry (tile 16/16/16, simd 8, lanes 8,
+        # 128-bit DMA, 64 KiB on-chip arena) for v6 package geometry validation.
+        cfg = HardwareConfig(features=HWFeature.FULL, onchip_arena_bytes=65536)
         rng = np.random.default_rng(20262)
         b = OnnxQDQGraphBuilder("sym_4x4x4_conv", act_dtype=DType.INT8)
         x = b.qdq("X", "in", 0.03, -4)
@@ -285,28 +287,41 @@ static uint8_t *read_bin(const char *path, size_t *sz_out)
     return buf;
 }
 
+static void put_u32_le(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
 int main(int argc, char **argv)
 {
     size_t pkg_sz = 0u;
-    uint8_t *pkg;
+    uint8_t *pkg = NULL;
+    uint8_t *bad = NULL;
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
+    litenpu_model_t *bad_model = NULL;
     litenpu_session_t *sess = NULL;
     litenpu_delegate_t *dlg = NULL;
+    litenpu_model_info_t minfo;
+    litenpu_io_info_t in_info, out_info;
     litenpu_tensor_view_t inv, outv;
+    litenpu_async_handle_t ah;
+    litenpu_batch_item_t item;
     litenpu_run_stats_t stats;
-    int8_t q_in[4 * 4 * 4];
-    int8_t q_out[4 * 4 * 4];
-    float fp_in[4 * 4 * 4];
-    float fp_out[4 * 4 * 4];
+    int8_t q_in[64];
+    int8_t q_out[64];
     int rc;
 
     assert(argc == 2);
     pkg = read_bin(argv[1], &pkg_sz);
-    memset(q_in, 1, sizeof(q_in));
+    memset(q_in, 0, sizeof(q_in));
     memset(q_out, 0, sizeof(q_out));
-    memset(fp_in, 0, sizeof(fp_in));
-    memset(fp_out, 0, sizeof(fp_out));
+    memset(&minfo, 0, sizeof(minfo));
+    memset(&in_info, 0, sizeof(in_info));
+    memset(&out_info, 0, sizeof(out_info));
 
     /* Verify -DLITENPU_PROFILE_BAREMETAL=0 keeps Linux env var lookup active in delegate init */
     unsetenv("LITENPU_DEVICE_URI");
@@ -327,116 +342,117 @@ int main(int argc, char **argv)
 
     assert(litenpu_open_uri("mock://?features=0xf&onchip_kb=64", NULL, &dev) == LITENPU_OK);
     assert(litenpu_model_load_buffer(dev, pkg, pkg_sz, NULL, &model) == LITENPU_OK);
-    assert(litenpu_session_create(model, NULL, &sess) == LITENPU_OK);
+    assert(litenpu_model_get_info(model, &minfo) == LITENPU_OK);
+    assert(minfo.num_layers >= 1u);
+    assert(minfo.num_inputs == 1u && minfo.num_outputs == 1u);
+    assert(minfo.total_arena_bytes > 0ULL);
+    assert(minfo.required_features != 0u);
+    assert((minfo.required_features & ~(uint32_t)LITENPU_FEAT_FULL) == 0u);
 
-    /* 1. Invalid input view->layout (> LITENPU_IO_LAYOUT_LOGICAL) must return LITENPU_ERR_INVALID_ARG */
+    /* v6 V6IoRecord metadata exposed through model/runner introspection. */
+    assert(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK);
+    assert(in_info.direction == (uint8_t)LITENPU_IO_DIR_INPUT);
+    assert(in_info.dtype == (uint8_t)LITENPU_DTYPE_INT8);
+    assert(in_info.ndim == 4u);
+    assert(in_info.shape[0] == 1u && in_info.shape[1] == 4u &&
+           in_info.shape[2] == 4u && in_info.shape[3] == 4u);
+    assert(in_info.layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW);
+    assert(in_info.byte_size == 64u);
+    assert(in_info.row_stride_bytes == 16u);
+    assert(in_info.zp == -4);
+    assert(in_info.prepack_kind == (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC);
+    assert(in_info.prepack_pad_value == 0xFCu);
+    assert(strcmp(in_info.name, "X") == 0);
+    assert(litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK);
+    assert(out_info.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT);
+    assert(out_info.dtype == (uint8_t)LITENPU_DTYPE_INT8);
+    assert(out_info.ndim == 4u);
+    assert(out_info.shape[0] == 1u && out_info.shape[1] == 4u &&
+           out_info.shape[2] == 4u && out_info.shape[3] == 4u);
+    assert(out_info.layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW);
+    assert(out_info.byte_size == 64u);
+    assert(out_info.row_stride_bytes == 4u);
+    assert(out_info.prepack_kind == (uint8_t)LITENPU_IO_PREPACK_NONE);
+
+    /* v6 loader clean-rejects v4/v5/unknown ABI and bad magic before payload parsing. */
+    bad = (uint8_t *)malloc(pkg_sz);
+    assert(bad != NULL);
+    memcpy(bad, pkg, pkg_sz);
+    put_u32_le(bad + 4, 5u);
+    assert(litenpu_model_load_buffer(dev, bad, pkg_sz, NULL, &bad_model) == LITENPU_ERR_BAD_ABI);
+    assert(bad_model == NULL);
+    put_u32_le(bad + 4, 4u);
+    assert(litenpu_model_load_buffer(dev, bad, pkg_sz, NULL, &bad_model) == LITENPU_ERR_BAD_ABI);
+    assert(bad_model == NULL);
+    put_u32_le(bad + 4, 99u);
+    assert(litenpu_model_load_buffer(dev, bad, pkg_sz, NULL, &bad_model) == LITENPU_ERR_BAD_ABI);
+    assert(bad_model == NULL);
+    memcpy(bad, pkg, pkg_sz);
+    put_u32_le(bad + 0, 0x12345678u);
+    assert(litenpu_model_load_buffer(dev, bad, pkg_sz, NULL, &bad_model) == LITENPU_ERR_BAD_MAGIC);
+    free(bad);
+    bad = NULL;
+
+    assert(litenpu_model_num_inputs(model) == 1u && litenpu_model_num_outputs(model) == 1u);
+    assert(litenpu_session_create(model, NULL, &sess) == LITENPU_OK && sess != NULL);
+
     litenpu_tensor_view_init(&inv);
     inv.data     = q_in;
     inv.dtype    = LITENPU_DTYPE_INT8;
-    inv.layout   = 5u;
+    inv.layout   = LITENPU_IO_LAYOUT_NCHW;
     inv.ndim     = 4u;
     inv.shape[0] = 1; inv.shape[1] = 4; inv.shape[2] = 4; inv.shape[3] = 4;
 
     litenpu_tensor_view_init(&outv);
     outv.data     = q_out;
     outv.dtype    = LITENPU_DTYPE_INT8;
+    outv.layout   = LITENPU_IO_LAYOUT_NCHW;
     outv.ndim     = 4u;
     outv.shape[0] = 1; outv.shape[1] = 4; outv.shape[2] = 4; outv.shape[3] = 4;
 
-    rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
+    /* 1. Tensor count validation is preserved ahead of Phase 5 deferral. */
+    rc = litenpu_session_run(sess, &inv, 0u, &outv, 1u, &stats);
+    assert(rc == LITENPU_ERR_INVALID_ARG);
+    assert(strlen(litenpu_session_last_error(sess)) > 0u);
+    rc = litenpu_session_run(sess, &inv, 1u, &outv, 2u, &stats);
     assert(rc == LITENPU_ERR_INVALID_ARG);
     assert(strlen(litenpu_session_last_error(sess)) > 0u);
 
-    /* 2. Invalid output view->layout (255u) must also return LITENPU_ERR_INVALID_ARG */
-    inv.layout  = LITENPU_IO_LAYOUT_RAW;
-    outv.layout = 255u;
+    /* 2. Valid v6 session run returns deterministic Phase 5 UNSUPPORTED_OP. */
     rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
-    assert(rc == LITENPU_ERR_INVALID_ARG);
-    assert(strlen(litenpu_session_last_error(sess)) > 0u);
+    assert(rc == LITENPU_ERR_UNSUPPORTED_OP);
+    assert(strstr(litenpu_session_last_error(sess), "Phase 5") != NULL);
 
-    /* 3. Valid explicit LITENPU_IO_LAYOUT_NHWC on symmetric [1, 4, 4, 4] FP32 view succeeds */
-    inv.data    = fp_in;
-    inv.dtype   = LITENPU_DTYPE_FP32;
-    inv.layout  = LITENPU_IO_LAYOUT_NHWC;
-    outv.data   = fp_out;
-    outv.dtype  = LITENPU_DTYPE_FP32;
-    outv.layout = LITENPU_IO_LAYOUT_NHWC;
-    rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
-    assert(rc == LITENPU_OK);
+    memset(&ah, 0xAA, sizeof(ah));
+    rc = litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ah);
+    assert(rc == LITENPU_ERR_UNSUPPORTED_OP);
+    assert(ah.handle_id == 0u);
+    assert(strstr(litenpu_session_last_error(sess), "Phase 5") != NULL);
 
-    /* 4. Explicit NCHW / LOGICAL views whose shape differs from the NCHW model IO shape ([1,4,4,4], C=4, H*W=16)
-     *    must be rejected instead of silently running untransposed (element count alone matches: 64). */
-    {
-        static const uint8_t k_explicit[2] = {
-            (uint8_t)LITENPU_IO_LAYOUT_NCHW,
-            (uint8_t)LITENPU_IO_LAYOUT_LOGICAL
-        };
-        size_t li;
-        for (li = 0u; li < 2u; ++li) {
-            /* 4a. Same ndim, different dims: INT8 [1,2,8,4] */
-            litenpu_tensor_view_init(&inv);
-            inv.data     = q_in;
-            inv.dtype    = LITENPU_DTYPE_INT8;
-            inv.layout   = k_explicit[li];
-            inv.ndim     = 4u;
-            inv.shape[0] = 1; inv.shape[1] = 2; inv.shape[2] = 8; inv.shape[3] = 4;
-            litenpu_tensor_view_init(&outv);
-            outv.data     = q_out;
-            outv.dtype    = LITENPU_DTYPE_INT8;
-            outv.layout   = LITENPU_IO_LAYOUT_RAW;
-            outv.ndim     = 4u;
-            outv.shape[0] = 1; outv.shape[1] = 4; outv.shape[2] = 4; outv.shape[3] = 4;
-            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
-            assert(rc == LITENPU_ERR_INVALID_ARG);
-            assert(strstr(litenpu_session_last_error(sess), "does not match model IO shape") != NULL);
+    item.inputs  = &inv;
+    item.num_in  = 1u;
+    item.outputs = &outv;
+    item.num_out = 1u;
+    assert(litenpu_session_run_batch(sess, &item, 1u, 0u, &stats) == LITENPU_ERR_UNSUPPORTED_OP);
+    assert(litenpu_session_run_batch(sess, &item, 0u, 0u, &stats) == LITENPU_ERR_INVALID_ARG);
+    assert(litenpu_session_run_batch(sess, NULL, 1u, 0u, &stats) == LITENPU_ERR_NULL_PTR);
 
-            /* 4b. ndim mismatch: INT8 [1,4,16] */
-            inv.ndim     = 3u;
-            inv.shape[0] = 1; inv.shape[1] = 4; inv.shape[2] = 16; inv.shape[3] = 0;
-            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
-            assert(rc == LITENPU_ERR_INVALID_ARG);
-
-            /* 4c. Mismatching explicit OUTPUT view is rejected as well */
-            litenpu_tensor_view_init(&inv);
-            inv.data     = q_in;
-            inv.dtype    = LITENPU_DTYPE_INT8;
-            inv.layout   = LITENPU_IO_LAYOUT_RAW;
-            inv.ndim     = 4u;
-            inv.shape[0] = 1; inv.shape[1] = 4; inv.shape[2] = 4; inv.shape[3] = 4;
-            outv.layout   = k_explicit[li];
-            outv.shape[0] = 1; outv.shape[1] = 2; outv.shape[2] = 8; outv.shape[3] = 4;
-            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
-            assert(rc == LITENPU_ERR_INVALID_ARG);
-
-            /* 4d. Exact-match explicit views keep working */
-            inv.layout    = k_explicit[li];
-            outv.shape[0] = 1; outv.shape[1] = 4; outv.shape[2] = 4; outv.shape[3] = 4;
-            rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
-            assert(rc == LITENPU_OK);
-        }
-
-        /* 4e. RAW FP32 [1,2,8,4] keeps the legacy rank/shape heuristic (no transpose, no error) */
-        litenpu_tensor_view_init(&inv);
-        inv.data     = fp_in;
-        inv.dtype    = LITENPU_DTYPE_FP32;
-        inv.layout   = LITENPU_IO_LAYOUT_RAW;
-        inv.ndim     = 4u;
-        inv.shape[0] = 1; inv.shape[1] = 2; inv.shape[2] = 8; inv.shape[3] = 4;
-        litenpu_tensor_view_init(&outv);
-        outv.data     = fp_out;
-        outv.dtype    = LITENPU_DTYPE_FP32;
-        outv.layout   = LITENPU_IO_LAYOUT_RAW;
-        outv.ndim     = 4u;
-        outv.shape[0] = 1; outv.shape[1] = 2; outv.shape[2] = 8; outv.shape[3] = 4;
-        rc = litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats);
-        assert(rc == LITENPU_OK);
-    }
+    /* 3. Delegate execute shares Phase 4 session load/count contract. */
+    assert(litenpu_delegate_init("mock://?features=0xf&onchip_kb=64", pkg, pkg_sz, NULL, &dlg)
+           == LITENPU_OK && dlg != NULL);
+    assert(litenpu_delegate_num_inputs(dlg) == 1u && litenpu_delegate_num_outputs(dlg) == 1u);
+    assert(litenpu_delegate_execute(dlg, &inv, 1u, &outv, 1u, &stats) == LITENPU_ERR_UNSUPPORTED_OP);
+    assert(strstr(litenpu_delegate_last_error(dlg), "Phase 5") != NULL);
+    assert(litenpu_delegate_execute(dlg, &inv, 1u, &outv, 2u, &stats) == LITENPU_ERR_INVALID_ARG);
+    assert(strlen(litenpu_delegate_last_error(dlg)) > 0u);
+    litenpu_delegate_destroy(dlg);
+    dlg = NULL;
 
     litenpu_session_destroy(sess);
     litenpu_model_destroy(model);
     litenpu_close(dev);
     free(pkg);
-    printf("PASS SESSION_LAYOUT_VALIDATION_AND_BM0\n");
+    printf("PASS SESSION_V6_LOAD_INFO_IO_AND_PHASE5_DEFER\n");
     return 0;
 }
 """,
@@ -508,7 +524,94 @@ int main(int argc, char **argv)
             f"Session layout validation ASAN/UBSAN failed (rc={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
-        self.assertIn("PASS SESSION_LAYOUT_VALIDATION_AND_BM0", proc.stdout)
+        self.assertIn("PASS SESSION_V6_LOAD_INFO_IO_AND_PHASE5_DEFER", proc.stdout)
+
+    def test_04_v6_bundle_model_metadata_golden_and_legacy_reject(self) -> None:
+        """Deployment bundle + golden reconstruction from a v6 package; v4/v5 ABI clean reject."""
+        from litenpu.bench.run_hw_test import build_golden_records_from_bundle
+        from litenpu.compiler.emulator import GoldenTileEmulator
+
+        cfg = HardwareConfig(
+            features=HWFeature.FULL,
+            tile_m=8, tile_n=8, tile_k=8,
+            simd_k=4, lanes_n=4, dma_bus_width=32,
+            onchip_arena_bytes=65536,
+        )
+        rng = np.random.default_rng(20264)
+        b = OnnxQDQGraphBuilder("bundle_v6_mlp", act_dtype=DType.INT8)
+        x = b.qdq("X", "in", 0.03, -2)
+        y = b.linear(rng, x, "fc", 8, 8, act="relu")
+        model = b.finalize("X", (2, 8), y, (2, 8))
+        compiled = compile_onnx_to_package(model, hw_config=cfg)
+        self.assertEqual(compiled.header.abi_version, 6)
+        x_q = rng.integers(-64, 64, size=(2, 8), dtype=np.int8)
+        golden = GoldenTileEmulator(compiled.pkg_bytes, hw_config=cfg).run(x_q).reshape(-1)
+
+        work = self._work_root / "bundle_v6_model"
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True)
+        hw_dir = work / "hw"
+        hw_dir.mkdir()
+        (hw_dir / "csr.csv").write_text(
+            "\n".join([
+                f"constant,litenpu_tile_m,{cfg.tile_m},,",
+                f"constant,litenpu_tile_n,{cfg.tile_n},,",
+                f"constant,litenpu_tile_k,{cfg.tile_k},,",
+                f"constant,litenpu_simd_k,{cfg.simd_k},,",
+                f"constant,litenpu_lanes_n,{cfg.lanes_n},,",
+                f"constant,litenpu_dma_bus_width,{cfg.dma_bus_width},,",
+                f"constant,litenpu_feature_mask,{int(cfg.feature_mask)},,",
+                f"constant,litenpu_features_expr,{cfg.features_expr},,",
+                f"constant,litenpu_onchip_arena_bytes,{int(cfg.onchip_arena_bytes)},,",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        bundle_dir = work / "bundle"
+        manifest = create_deployment_bundle(
+            output_dir=bundle_dir,
+            hw_dir=hw_dir,
+            models=[{"name": "mlp_v6", "pkg_bytes": compiled.pkg_bytes}],
+            jobs=[{"model": "mlp_v6", "input": x_q.reshape(-1).tobytes(), "label": 0}],
+            print_hints=False,
+        )
+        self.assertTrue((bundle_dir / "models" / "mlp_v6.pkg.bin").is_file())
+        self.assertEqual((bundle_dir / "models" / "mlp_v6.pkg.bin").read_bytes(), compiled.pkg_bytes)
+        m_entry = manifest["models"]["mlp_v6"]
+        self.assertEqual(m_entry["num_io_bindings"], 2)
+        self.assertEqual(m_entry["num_inputs"], 1)
+        self.assertEqual(m_entry["num_outputs"], 1)
+        self.assertEqual(m_entry["inputs"][0]["name"], "X")
+        self.assertEqual(m_entry["inputs"][0]["layout"], "RAW")
+
+        m_meta = json.loads((bundle_dir / "models" / "mlp_v6_meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(m_meta["schema"], "litenpu_v6_package_metadata_v1")
+        self.assertEqual(m_meta["abi_version"], 6)
+        self.assertEqual(m_meta["constants_header"]["magic"], int(pp.CONSTANTS_MAGIC))
+        self.assertEqual(m_meta["constants_header"]["version"], 2)
+        self.assertEqual(len(m_meta["io_records"]), 2)
+        self.assertEqual(m_meta["io_records"][0]["name"], "X")
+        self.assertEqual(m_meta["num_io_bindings"], 2)
+
+        models_meta, expected = build_golden_records_from_bundle(bundle_dir, manifest)
+        self.assertIn("mlp_v6", models_meta)
+        self.assertEqual(len(expected), 1)
+        np.testing.assert_array_equal(expected[0]["expected_i8"], golden)
+
+        # v4/v5 ABI packages are deterministically rejected at bundle model resolution.
+        for abi in (4, 5):
+            with self.subTest(legacy_abi=abi):
+                legacy = bytearray(compiled.pkg_bytes)
+                struct.pack_into("<I", legacy, 4, abi)
+                with self.assertRaises(PackageParseError) as cm:
+                    create_deployment_bundle(
+                        output_dir=work / f"bundle_bad_abi_{abi}",
+                        hw_dir=hw_dir,
+                        models=[{"name": "bad_legacy", "pkg_bytes": bytes(legacy)}],
+                        print_hints=False,
+                    )
+                self.assertEqual(cm.exception.code, -4)
+                self.assertEqual(cm.exception.code_name, "BAD_ABI")
 
     def test_03_bundle_jtag_cable_from_board_build_metadata(self) -> None:
         """`create_deployment_bundle` / `bundle.py` take the JTAG cable from the board build (no hardcoded default)."""

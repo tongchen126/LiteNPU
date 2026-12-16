@@ -4,9 +4,13 @@
  * Copyright (c) 2026 LiteNPU Contributors
  * SPDX-License-Identifier: BSD-2-Clause
  *
- * Freestanding C99 L3 Model/Subgraph Runner unifying `.pkg.bin` (1-IO & Multi-IO)
- * execution on top of `litenpu_bo_t`, `litenpu_cmd_builder_t`, `litenpu_scheduler`,
- * and `litenpu_cpu_exec_pkg_layer`.
+ * Freestanding C99 L3 v6 package Runner metadata/introspection surface.
+ *
+ * Phase 4 loads/validates v6-only packages through the RT1 loader
+ * (`lp_pkg_load_and_validate` + `lp_pkg_check_admission`) and exposes v6-derived
+ * model/IO metadata. Production v6 plan execution/context/BO ownership/scheduling
+ * belongs to Phase 5; execution entry points return `LITENPU_ERR_UNSUPPORTED_OP`
+ * deterministically until then.
  */
 
 #ifndef LITENPU_DRV_RUNNER_H
@@ -54,7 +58,7 @@ typedef struct {
     uint32_t shape[4];
     char     name[25];
     uint8_t  layout;            /* LITENPU_IO_LAYOUT_RAW / NCHW / NCL */
-    uint8_t  prepack_kind;      /* LITENPU_IO_PREPACK_* (package ABI v5) */
+    uint8_t  prepack_kind;      /* LITENPU_IO_PREPACK_* (v6 V6IoRecord prepack metadata) */
     uint8_t  prepack_pad_value; /* Raw trailing-channel fill byte */
 } litenpu_io_info_t;
 
@@ -159,9 +163,9 @@ static inline int litenpu_io_storage_bytes(const litenpu_io_info_t *info, uint32
 
 typedef struct {
     const void   *data;
-    /* Package ABI v5 prepack input bindings accept either the logical external byte_size (runner
-     * prepacks logical rows into the padded arena layout) or the internal storage_bytes (caller
-     * already prepacked rows; enables direct-in zero-copy when bo_opt is provided/aligned). */
+    /* v6 V6IoRecord prepack input bindings accept either the logical external byte_size or the
+     * internal storage_bytes (caller already prepacked rows). Phase 5 production execution
+     * implements the prepack/zero-copy path; Phase 4 returns UNSUPPORTED_OP on execution. */
     uint32_t      byte_size;
     litenpu_bo_t *bo_opt; /* Optional zero-copy BO; if non-NULL & aligned, used directly */
 } litenpu_runner_in_t;
@@ -266,7 +270,7 @@ int      litenpu_runner_run(
 uint32_t litenpu_runner_num_arena_slots(const litenpu_runner_t *runner);
 bool     litenpu_runner_is_pure_hw_single_seg(const litenpu_runner_t *runner);
 
-/* Package ABI v5 input-prepack row copy helper (`rows` logical rows -> padded `row_stride` rows). */
+/* v6 V6IoRecord input-prepack row copy helper (`rows` logical rows -> padded `row_stride` rows). */
 void     litenpu_drv_prepack_rows_u8(
     const uint8_t *src,
     uint8_t       *dst,
@@ -320,11 +324,6 @@ int      litenpu_runner_run_batch_bo(
     uint32_t             batch_size,
     uint32_t             flags,
     litenpu_run_stats_t *stats_out);
-
-bool     litenpu_runner_can_accel_layer(
-    litenpu_device_t           *dev,
-    const litenpu_layer_desc_t *layer,
-    uint32_t                    core_id);
 
 bool     litenpu_can_accel_op(
     litenpu_device_t *dev,

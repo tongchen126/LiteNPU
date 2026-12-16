@@ -4,24 +4,39 @@ Reference for software APIs a LiteNPU deployment touches: the public C11 library
 (`liblitenpu`), the internal/static-link runtime API, the Linux kernel UAPI, the framework
 adapters, and the package binary ABI shared with firmware and the production PCIe boot ROM.
 The production runtime lives in `driver/`; the former soft-core runtime was removed in the
-Phase 3B clean build (Phase 3A committed at `1cbdef5`; Phase 3B in progress until independent
-verification).
+Phase 3B clean build (Phase 0/1/2/3A/3B committed at `899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`).
+**Phase 4 implementation status (working tree; independently verified PASS; ready for the Phase 4
+commit — no commit hash claimed):** v6-only compiler/loader implementation is complete and
+independently verified: `V-STATIC-P4` PASS zero remaining defects
+(`build/refactor/verify/P4/static/report_r2.md`, original `report.md`; static gates
+`git diff --check`, `gen_contracts --check`, `check_layers` 138/138/0, strict C99/key py_compile,
+no RTL/target changes all PASS) and `V-SIM-P4` PASS
+(`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`, original `report.md`; final
+emulator-flags delta fresh 19/19 tests 0 skips, manifest SHA matches emulator, frozen `.bin`
+unchanged; prior fresh reused per policy: core gate 238 pass + one documented opt-in
+`LITENPU_MATRIX_SIM` skip, R1/R2-SIM 3-tier 0-ULP 2 samples/24B, required-5/full-41 matrix
+3-tier 0-ULP 41/41, C mock CommandRing 0-ULP, plan budget, build matrix
+prod/mock/kernel/RV32/boot ROM syntax; no board tests/no large `migen.sim`). Full 41/41 3-tier
+sweep passes, required-5/W4 proxies pass, 63 test files, one documented opt-in skip. Phase 4 C
+runtime supports v6 load/info/IO/capability/admission/binding with zero-allocation loader;
+production execution APIs return deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP` pending Phase 5.
 
 Sources of truth used for this document (paths relative to the repository root):
 
 | Area | Authoritative file |
 |---|---|
 | Public user-space C11 ABI | `driver/include/litenpu.h` |
-| Internal (static-link only) API | `driver/include/internal/*.h` (`litenpu_bo.h`, `litenpu_package.h`, `litenpu_context.h`, `litenpu_profile.h`, `litenpu_backend.h`, ...) |
+| Internal (static-link only) API | `driver/include/internal/*.h` (`litenpu_bo.h`, `litenpu_package.h`, `litenpu_plan.h`, `litenpu_reloc.h`, `litenpu_plan_loader.h`, `litenpu_context.h`, `litenpu_profile.h`, `litenpu_backend.h`, ...) |
 | Kernel UAPI (ioctl) | `driver/kernel/include/uapi/litenpu.h` |
-| Package / I/O binary ABI | `driver/include/internal/litenpu_package.h` (runtime schema; `software/include/litenpu_abi.h` retains the current v5/boot-ROM schema) |
+| Package / I/O binary ABI | `driver/include/internal/litenpu_plan.h` / `litenpu_plan_loader.h` / `litenpu_reloc.h` / `litenpu_package.h` (v6-only schema; `software/include/litenpu_abi.h` mirrors the v6-only ABI/boot-ROM constants) |
 | Retained production `software/` headers | `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h` |
 | Production PCIe boot ROM | `software/pcie_boot_rom/` (`litenpu.software.get_boot_rom_dir()`) |
 
 `litenpu.software` exposes only `get_include_dir()` (for `software/include`) and
-`get_boot_rom_dir()` (for `software/pcie_boot_rom`). Clean-build Phase 3B artifacts are not
-compatible with pre-3B bitstreams or `.pkg.bin` packages; rebuild both from this tree. Device URIs
-are canonical: `npu://` (Linux), `baremetal://` (bare-metal), and test-only opt-in `mock://`.
+`get_boot_rom_dir()` (for `software/pcie_boot_rom`). Clean-build Phase 4 artifacts accept only
+v6 packages and are not compatible with pre-3B bitstreams or `.pkg.bin` packages; rebuild both
+from this tree. Device URIs are canonical: `npu://` (Linux), `baremetal://` (bare-metal), and
+test-only opt-in `mock://`.
 
 Everything in this file is derived from those headers and the implementations that back them.
 Where a demo README and the code disagree, the code wins and the difference is listed in
@@ -44,26 +59,32 @@ cache-maintenance path differ.
 
 What is shared across the three modes:
 
-* **Package format** — current tree package ABI v5: 64-byte `litenpu_pkg_header_t` + 64-byte layer
-  descriptors + weights + epilogue table + 64-byte `litenpu_pkg_io_binding_t` trailer (schema in
-  `driver/include/internal/litenpu_package.h`, mirrored in `software/include/litenpu_abi.h`).
-  Target is **v6-only** (single `ExecutionPlan`, versioned section directory/TLV, reloc,
-  `hw_geometry` fingerprint) with v4/v5 clean reject; implementation staging: Phase 3A
-  schema/validator + v4/v5 clean-reject tests, Phase 4 v6-only compiler/loader switch removing
-  v4/v5 acceptance paths (ADR-0010/0011/0012).
+* **Package format** — current tree package ABI is **v6-only** (`LITENPU_PKG_ABI_VERSION=6`):
+  128-byte `lp_pkg_v6_header_t` (magic `0x4E4E584C`, `abi_version=6`, `hw_geometry` fingerprint,
+  required features, section directory) + versioned section directory (`EXEC_PLAN`, `TENSORS`,
+  `STEPS`, `BUFFERS`, `TEMPLATES`, `RELOCS`, `NAMES`, `CONSTANTS`) with exactly one
+  `ExecutionPlan`. `CONSTANTS` uses the LCP2 header/regions (weights, epilogue, params, aux,
+  128-byte `LOP1` `OpRecord` records, 64-byte `V6IoRecord` I/O records) and `TEMPLATES` holds
+  real 64-byte `HWTileDesc` descriptors patched by `lp_reloc_t` records. Package ABI is
+  single-version: v4/v5/unknown versions are rejected before payload parsing with deterministic
+  `LITENPU_ERR_BAD_ABI`; old `PackageHeader`/v5 layer descriptors/IO trailer/prepack readers/
+  `serialize_package` are removed (ADR-0010/0011/0012, E-02/E-09).
 * **Public API surface** — one `litenpu.h` for bare-metal, RISC-V Linux, and PCIe hosts
   (`driver/include/litenpu.h`); only the public header is installed. Phase 2 freezes the public
   opaque `litenpu_context_t` execution-context typedef/API shape per ADR-0007 (full behavior
   Phase 5); `litenpu_session_t` remains stable sugar over one implicit context.
 * **Tensor binding / layout / quantisation boundary** — `litenpu_tensor_view_t`
-  (`driver/include/litenpu.h:341-374`, including `litenpu_tensor_view_init()`).
+  (`driver/include/litenpu.h:344-356`, including `litenpu_tensor_view_init()`).
 * **Status codes and capability bits** — `LITENPU_ERR_*` / `LITENPU_FEAT_*`
-  (`driver/include/litenpu.h:39-77`).
-* **Scheduling model** — current tree: immutable model + per-thread session + hardware `CommandRing v2`
-  descriptors built by `driver/common/litenpu_cmd_builder.c`; target Phase 4/5: immutable model +
+  (`driver/include/litenpu.h:39-80`).
+* **Scheduling model** — Phase 4 current tree: immutable v6 model + zero-allocation loader/binder
+  (`driver/common/litenpu_plan_loader.c/.h`) views + per-thread session; production execution
+  APIs deterministically return `-9 LITENPU_ERR_UNSUPPORTED_OP` pending Phase 5 (no production
+  serial executor/context/scheduler/BO allocation yet). Phase 5 target: immutable model +
   `litenpu_context_t` execution contexts (N contexts concurrent-safe, same context in-order,
   concurrent submit returns `LITENPU_ERR_BUSY`, no explicit stream) executing compiler-emitted
-  immutable `ExecutionPlan` steps with static partial order and reloc patch only (ADR-0007/0011).
+  immutable `ExecutionPlan` steps in declared order with reloc patch and `engine_id`
+  classification only (ADR-0007/0011/0013).
 
 ---
 
@@ -171,8 +192,9 @@ Consolidated limits:
 |---|---|---|
 | Cores per device | 8 | `litenpu.h:34` |
 | Tensor view rank | 1..6 | `litenpu.h:35` |
-| Package I/O bindings (trailer records) | 127 | `software/include/litenpu_abi.h:394` (`LITENPU_PKG_MAX_IO_BINDINGS`) |
-| Package layers (driver validation bound) | 65536 | `driver/common/litenpu_runner.c:3924-3926` |
+| Package I/O records (`V6IoRecord` in LCP2 `CONSTANTS`) | 127 | `spec/plan_contract.json` (`limits.max_io`; `LP_MAX_IO` in `litenpu_plan_contract_gen.h`) |
+| Plan steps (`lp_step_t`) | 4096 | `spec/plan_contract.json` (`limits.max_steps`; `LP_MAX_STEPS`) |
+| Per-step templates (`HWTileDesc` bytes) | 65536 | `spec/plan_contract.json` (`limits.max_template_bytes`; `LP_MAX_TEMPLATE_BYTES`) |
 | Alignment: packages, arenas, BOs, `bo_offset`, ring entries | 64 bytes | `software/include/litenpu_abi.h:44-45` |
 | `CommandRing v2` order / default | 5..16 (`32 … 65536` descriptors), default 10 | `software/include/litenpu_abi.h:80-83` |
 | Fence wait timeout default | 5000 ms | `driver/common/litenpu_internal.h:82-83` |
@@ -211,6 +233,9 @@ Status codes (`litenpu.h:52-77`; strings from `litenpu_strerror()`, `driver/comm
 | `LITENPU_ERR_BUSY` | `-23` | Resource busy |
 | `LITENPU_ERR_BACKEND` | `-24` | Backend error |
 | `LITENPU_ERR_CORE_RESET` | `-25` | Core reset occurred |
+| `LITENPU_ERR_BAD_PACKAGE` | `-26` | Malformed package section/TLV |
+| `LITENPU_ERR_BAD_PLAN` | `-27` | Invalid execution plan |
+| `LITENPU_ERR_PLAN_COUNT` | `-28` | Package must contain exactly one execution plan |
 
 The same enumeration is mirrored in the retained production headers
 `software/include/litenpu_abi.h` / `software/include/litenpu_hal.h`, so a status returned by
@@ -311,15 +336,17 @@ non-static ring buffers (`driver/common/litenpu_bo.c:762-848`).
 | hardware baking | `enable_hw_baking` | — | `true` (cache reusable `CommandRing` graphs) |
 | blob copy | `copy_pkg_blob` | — | `true` on Linux, `false` when no host allocator hook exists |
 
-**`litenpu_io_info_t`** (`litenpu.h:295-309`) — one entry per package I/O binding, copied from the
-64-byte trailer record: `direction`, `dtype`, `zp` (int8), `ndim`, `arena_offset`, `byte_size`,
-`row_stride_bytes`, `scale` (float), `shape[4]`, `name[25]` (NUL-terminated), `layout`,
-`prepack_kind` (`LITENPU_IO_PREPACK_*`; v5 `CH_PAD_NHWC`), `prepack_pad_value` (raw fill byte).
-Sizes are in bytes and `shape` holds at most 4 logical dimensions (channels-last order).
+**`litenpu_io_info_t`** (`litenpu.h:298-312`) — one entry per v6 `V6IoRecord`, decoded from the
+LCP2 `CONSTANTS` `io_records` region: `direction`, `dtype`, `zp` (int8), `ndim`, `arena_offset`,
+`byte_size`, `row_stride_bytes`, `scale` (float), `shape[4]`, `name[25]` (NUL-terminated),
+`layout`, `prepack_kind` (`LITENPU_IO_PREPACK_*`; v6 `CH_PAD_NHWC`), `prepack_pad_value` (raw
+fill byte). Sizes are in bytes and `shape` holds at most 4 logical dimensions (channels-last
+order). No v5 trailer record exists.
 
-**`litenpu_model_info_t`** (`litenpu.h:311-318`): `num_layers`, `required_features`
-(`flags[7:0]` of the package header), `total_arena_bytes`, `onchip_arena_bytes`
-(`flags[31:16]` KiB × 1024), `num_inputs`, `num_outputs` (`driver/common/litenpu_session.c:765-783`).
+**`litenpu_model_info_t`** (`litenpu.h:314-321`): `num_layers` = v6 plan `step_count`,
+`required_features` = v6 package header `required_features`, `total_arena_bytes` =
+plan `total_arena_bytes`, `onchip_arena_bytes` = plan `total_onchip_bytes` requirement,
+`num_inputs`/`num_outputs` = v6 `V6IoRecord` input/output counts (`driver/common/litenpu_session.c:662-704`).
 
 **`litenpu_session_cfg_t`** (`litenpu.h:327-339`) — defaults
 (`driver/common/litenpu_session.c:816-829`):
@@ -352,7 +379,9 @@ Sizes are in bytes and `shape` holds at most 4 logical dimensions (channels-last
 
 **`litenpu_batch_item_t`** (`litenpu.h:381-386`): `inputs`, `num_in`, `outputs`, `num_out`.
 
-**`litenpu_run_stats_t`** (`litenpu.h:388-398`) — filled by every run variant:
+**`litenpu_run_stats_t`** (`litenpu.h:391-401`) — Phase 4 execution placeholders zero `stats_out`
+and return `-9 LITENPU_ERR_UNSUPPORTED_OP`; Phase 5 will fill it on every run variant (target
+field semantics):
 
 | Field | Meaning |
 |---|---|
@@ -457,41 +486,39 @@ int      litenpu_model_get_info(const litenpu_model_t *model,
 `litenpu_model_load_buffer()` with the package pointer directly: without a host allocator the default
 `copy_pkg_blob` is false, so the blob is referenced in place instead of copied.
 
-### 3.5 Package validation order
+`litenpu_model_load_buffer()` validates the package against the selected device core (v6-only;
+`preferred_core` or first compatible core for `LITENPU_CORE_ANY`) through
+`litenpu_drv_v6_load_for_device()` / `lp_pkg_load_and_validate()` / `lp_pkg_check_admission()`
+(`driver/common/litenpu_session.c:428-640`):
 
-`litenpu_model_load_buffer()` validates integrity only — it does **not** require matching hardware
-(`driver/common/litenpu_session.c:474-688`):
+1. `dev`/`pkg_blob`/`model_out` non-NULL → else `LITENPU_ERR_NULL_PTR`; `pkg_bytes > 32-bit` →
+   `LITENPU_ERR_BOUNDS`.
+2. Effective config defaults (`copy_pkg_blob = (host_alloc != NULL)` when `cfg == NULL`).
+3. Core selection/device caps: `num_cores != 0`; explicit `preferred_core` in range; each candidate
+   core's 7-field `hw_geometry` (`tile_m/n/k`, `simd_k`, `lanes_n`, `dma_bus_width`,
+   `onchip_arena_bytes`) and `required_features` must match package pairing.
+4. v6 package header/ABI: bad magic → `LITENPU_ERR_BAD_MAGIC`; **only `abi_version == 6` is
+   accepted**; v4/v5/unknown/future versions → `LITENPU_ERR_BAD_ABI` before payload parsing;
+   short/truncated → `LITENPU_ERR_PKG_TRUNCATED`.
+5. Section directory/CRC/hash/plan validation: bounds/overlap/alignment/duplicate/unknown sections,
+   exactly one `EXEC_PLAN` (`LITENPU_ERR_PLAN_COUNT` for 0/>1), payload CRC32
+   (`LITENPU_ERR_CRC_MISMATCH`), per-section FNV-1a64 hashes, plan schema/plan-cardinality/
+   relocation/geometry-hash/feature gates (`LITENPU_ERR_BAD_PACKAGE`/`BAD_PLAN`/`BOUNDS`/
+   `HW_CAPS_MISMATCH` as applicable; active `tile_loop.pipe_depth > 0` → `UNSUPPORTED_OP`).
+6. Admission: immutable model residency > device memory → `LITENPU_ERR_NO_MEM`; plan on-chip
+   requirement > per-core on-chip capacity → `LITENPU_ERR_ARENA_TOO_SMALL`.
+7. LCP2 `CONSTANTS` metadata + `V6IoRecord` decoding: `record_count == step_count`, IO count vs
+   plan `num_inputs/num_outputs`, directions/dtypes/names/bounds validated (`BAD_PACKAGE`/`BOUNDS`);
+   model/IO metadata populated. `copy_pkg_blob` without a host allocator → `LITENPU_ERR_NO_MEM`.
+8. Allocate model handle/IO arrays (host heap or static pools) → `LITENPU_ERR_POOL_EXHAUSTED` on
+   pool exhaustion; optional package copy (`copy_pkg_blob`).
 
-1. `dev`, `pkg_blob`, `model_out` non-NULL → else `LITENPU_ERR_NULL_PTR`.
-2. `pkg_bytes >= 64` → else `LITENPU_ERR_PKG_TRUNCATED`.
-3. Effective config: `cfg == NULL` ⇒ defaults with `copy_pkg_blob = (host_alloc != NULL)`.
-4. `copy_pkg_blob` without a host allocator → `LITENPU_ERR_NO_MEM`.
-5. `magic == 0x4E4E584C` (`"LXNN"`) → else `LITENPU_ERR_BAD_MAGIC`.
-6. `abi_version` in `4..5` (`LITENPU_PKG_ABI_VERSION_MIN..LITENPU_PKG_ABI_VERSION`) → else `LITENPU_ERR_BAD_ABI`.
-7. Canonical layout rule (`litenpu_pkg_layout()`): trailer offset, I/O count, total size →
-   `LITENPU_ERR_BOUNDS` / `LITENPU_ERR_PKG_TRUNCATED`.
-8. `pkg_bytes < expected_total` → `LITENPU_ERR_PKG_TRUNCATED`.
-9. IEEE CRC32 over bytes `[64, total)` vs `payload_crc32` → `LITENPU_ERR_CRC_MISMATCH`.
-10. I/O trailer directions: `INPUT`/`OUTPUT`/`STATE_INOUT` only, at least one of each →
-    `LITENPU_ERR_INVALID_ARG`.
-11. Allocate the model handle (host heap, or one of 4 static slots) → `LITENPU_ERR_POOL_EXHAUSTED`
-    when the static pool is full and no allocator exists.
-
-Hardware/feature validation happens later, at `litenpu_session_create()` → `litenpu_runner_create()`
-(`driver/common/litenpu_runner.c:3878-4039, 4140-4230`):
-
-1. Package header re-checks (magic, ABI, `tile_m/n/k > 0`, `num_layers <= 65536`).
-2. Layout rule and CRC again, on the model's own copy.
-3. `timeout_ms == 0` ⇒ device default (5000 ms).
-4. `num_cores != 0`; `preferred_core` in range.
-5. `caps.abi_version == LITENPU_HW_ABI_VERSION` (3) → else `LITENPU_ERR_HW_CAPS_MISMATCH`.
-6. Geometry gate: `simd_k != 0`, `lanes_n != 0`, `tile_k % simd_k == 0`, `tile_n % lanes_n == 0`.
-7. Package `simd_k` (`flags[15:8]`, `0` = wildcard) must equal the core's `simd_k`.
-8. I/O trailer bounds (`arena_offset + storage_bytes <= arena_bytes`, where `storage_bytes = byte_size` for legacy/no-prepack bindings and `rows * row_stride_bytes` for ABI v5 channel-prepack input bindings) → `LITENPU_ERR_BOUNDS`.
-9. Per-layer feasibility (`litenpu_can_accel_op`-style feature-bit + tile checks). With
-   `LITENPU_FALLBACK_DISABLED`, any infeasible layer or non-matching tile aborts with
-   `LITENPU_ERR_HW_CAPS_MISMATCH`; with `AUTO_CPU` the layer is executed on the CPU.
-10. Static-pool capacity (layers, I/O count) → `LITENPU_ERR_POOL_EXHAUSTED`.
+`litenpu_session_create()` calls `litenpu_runner_create()` (`driver/common/litenpu_runner.c:202-...`),
+which repeats the same v6 load/validation/admission for the session's selected core, stores
+immutable views/LCP2 metadata and v6-derived IO info and layer accounting (`num_layers`, `hw_layers`,
+`cpu_layers`), and allocates no device BOs/context/scheduler/executor in Phase 4. All production
+execution APIs return `-9` deterministically; Phase 5 implements the serial executor/context/
+scheduler per ADR-0011/0013.
 
 The package ABI and validation contract are shared with firmware and the production PCIe boot ROM — see [§5](#5-package-binary-abi-guarantees).
 
@@ -526,30 +553,28 @@ ADR-0007. The target public concurrency unit is `litenpu_context_t` with frozen 
 `litenpu_context_run_batch`, `litenpu_context_last_error`); Phase 2 freezes typedef/API shape and
 Phase 5 implements behavior.
 
-Behaviour verified in `driver/common/litenpu_session.c`:
+**Phase 4 execution boundary (current tree):** `litenpu_session_create()`/`destroy()` and
+session/model metadata APIs work on v6 models. Production inference execution is Phase 5-deferred:
+`litenpu_session_run()`, `litenpu_session_run_async()`, `litenpu_session_run_batch()` and
+`litenpu_bm_model_run_batch()` validate null/count/flags arguments and then deterministically
+return `LITENPU_ERR_UNSUPPORTED_OP` (`-9`), setting `litenpu_session_last_error()` to
+`"v6 production executor deferred to Phase 5"` (async handle output is zeroed). `poll()`/`wait()`
+operate on async slot bookkeeping and return `LITENPU_ERR_JOB_NOT_FOUND` for unknown handles.
+The following legacy/detailed runtime execution behavior is **Phase 5 target/historical**
+(not active Phase 4 execution semantics), documented for API continuity:
 
 * `num_in`/`num_out` must equal `litenpu_model_num_inputs/outputs()`, else
-  `LITENPU_ERR_INVALID_ARG` with `"Input/output tensor count mismatch"` (`:2313-2316`).
-* `litenpu_session_last_error()` returns a session-local message set by the last failing call
-  (`:1103-1109`); it is cleared on success.
-* `run_async()` is *opportunistically* asynchronous: if the model is not a single-segment pure-HW
-  graph, the call executes synchronously and the returned handle replays the stored result
-  (`:2506-2513`). Otherwise one of up to 8 arena slots (`LITENPU_RUNNER_MAX_ARENA_SLOTS`) is claimed;
-  exhausting them returns `LITENPU_ERR_BUSY` (`:2488-2545`).
-* `poll()` returns `LITENPU_POLL_DONE` / `LITENPU_POLL_PENDING`, or the run's error code, or
-  `LITENPU_ERR_JOB_NOT_FOUND` for an unknown/stale handle (`:2688-2712`).
-* `wait()` with `timeout_ms == 0` uses `session_cfg.timeout_ms`; on timeout it returns
-  `LITENPU_ERR_HAL_TIMEOUT`, leaves the slot retryable if the core is still making progress, and
-  otherwise drops the slot (`:2760-2779`). Waiting twice on the same handle returns
-  `LITENPU_ERR_BUSY`. On success the output views are unpacked (dequantise, strided write-back,
-  NCHW/NCL→caller layout) before the handle is released (`:2802-2825`).
-* `run_batch()` accepts `LITENPU_BATCH_FLAG_DMA_COHERENT_IO` (`1<<0`), `..._SPREAD` (`1<<1`) and
-  `..._GROUP_WAIT` (`1<<2`); any other bit or `num_items == 0` is `LITENPU_ERR_INVALID_ARG`.
-  Only `DMA_COHERENT_IO` is currently forwarded to the runner
-  (`driver/common/litenpu_session.c:2858-2867`). In-flight depth is bounded by the model's arena slot
-  count, the session async-slot capacity and 8; the function streams `num_items` through that window
-  (`:2873-2889`). Aggregated stats sum `logical_ops`/`padded_ops` and compute `gops_x100` over the
-  whole batch (`:3092-3100`).
+  `LITENPU_ERR_INVALID_ARG` with `"Input/output tensor count mismatch"`.
+* `litenpu_session_last_error()` returns a session-local message set by the last failing call;
+  it is cleared on success.
+* (Phase 5 target) `run_async()` opportunistic async/sync behavior, up to 8 arena slots,
+  `LITENPU_ERR_BUSY` on exhaustion.
+* (Phase 5 target) `poll()` returns `LITENPU_POLL_DONE` / `LITENPU_POLL_PENDING`, or the run's
+  error code, or `LITENPU_ERR_JOB_NOT_FOUND` for an unknown/stale handle.
+* (Phase 5 target) `wait()` timeout/retry/double-wait and output unpack/write-back semantics.
+* (Phase 5 target) `run_batch()` flags (`DMA_COHERENT_IO`, `SPREAD`, `GROUP_WAIT`), in-flight
+  window, and aggregated stats. In Phase 4 `run_batch()` rejects invalid `num_items`/flags with
+  `LITENPU_ERR_INVALID_ARG` and otherwise returns `-9`.
 
 ### 3.7 Delegate API (framework boundary)
 
@@ -574,6 +599,8 @@ uint32_t litenpu_delegate_num_outputs(const litenpu_delegate_t *dlg);
    `npu://`, `baremetal://` → `mock://` only when `LITENPU_ALLOW_MOCK_FALLBACK=1` and the
    library was built with `LITENPU_ENABLE_MOCK_BACKEND=1`.
 3. Load + session create with default session config, then store device/model/session in the delegate.
+
+In Phase 4 the delegate loads v6 packages and validates the `ETLT` header/metadata; `litenpu_delegate_execute()` delegates to `litenpu_session_run()` and therefore returns deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP` (with `"Phase 5"` in `litenpu_delegate_last_error()` via the session) until the Phase 5 executor lands. The same Phase 4 deferral applies through the ORT/ExecuTorch adapter execution paths.
 
 ---
 
@@ -645,68 +672,66 @@ coalescing arena (`driver/backends/backend_baremetal.c:1-10,174-230`). Opening t
 
 ## 5. Package Binary ABI Guarantees
 
-> **Current tree vs target**: current package ABI is **v5** (`LITENPU_PKG_ABI_VERSION=5`,
-> `LITENPU_PKG_ABI_VERSION_MIN=4`), with v4–v5 accepted as baseline until the Phase 4 v6-only
-> compiler+loader switch. Frozen target (ADR-0010/0011/0012, E-02) is **v6-only**: exactly one
-> immutable `ExecutionPlan`, versioned section directory/TLV (constants, tensor layout/quant,
-> reloc/templates, NAMES), `hw_geometry` fingerprint, robust bounds/overlap/hash/CRC checks;
-> Phase 3A freezes schema/validator + v4/v5 clean-reject negative tests (no v4/v5 accept fixtures);
-> Phase 3B clean-build removes the former soft-core stack without changing the v5/v4 package
-> baseline; **Phase 4 removes v4/v5 accept paths** and requires end-to-end clean reject
-> (`LITENPU_ERR_BAD_ABI`) with no v4/v5 fallback/accept fixtures. This section documents the
-> current v5 baseline schema.
+> **Phase 4 runtime note:** Phase 4 C runtime supports v6 package load, model/IO metadata,
+> capability/geometry/admission validation, and loader/binding/reloc patching (zero-allocation
+> `litenpu_plan_loader.c/.h`). Production inference execution, context/scheduler/BO ownership,
+> baking, and runtime prepack staging are Phase 5 work; until then public execution APIs return
+> deterministic `LITENPU_ERR_UNSUPPORTED_OP` (`-9`). The C mock backend/default `CommandRing`
+> minimal real-`HWTileDesc` 0-ULP probe lives in `test/test_plan_executor_serial.py`.
 
-Header (`driver/include/internal/litenpu_package.h`; mirrored in `software/include/litenpu_abi.h`),
-64 bytes, `_Static_assert`-checked:
+> **Current tree (Phase 4 v6-only implementation; working tree; independently verified PASS
+> `V-STATIC-P4`/`V-SIM-P4`; ready for the Phase 4 commit, no commit hash claimed):** package ABI is **v6-only**
+> (`LITENPU_PKG_ABI_VERSION=6`; no `PKG_ABI_VERSION_MIN`). Exactly one immutable `ExecutionPlan`
+> is carried in a versioned section directory/TLV; v4/v5/unknown/future versions are rejected
+> before payload parsing with deterministic `LITENPU_ERR_BAD_ABI`. The v5 64-byte
+> `litenpu_pkg_header_t`/`litenpu_layer_desc_t` table/IO-binding trailer/input-prepack
+> `litenpu_pkg_io_binding_t`/`litenpu_pkg_layout64()` acceptance readers and `serialize_package`
+> are removed; only clean-reject negative tests for old-version/corrupt blobs remain (no v4/v5
+> acceptance fixtures). This section documents the current v6 schema; see
+> `spec/plan_contract.json` and `driver/include/internal/litenpu_plan.h` for exact wire fields.
 
-| Field | Meaning |
-|---|---|
-| `magic` | `0x4E4E584C` `"LXNN"` |
-| `abi_version` | Current tree `LITENPU_PKG_ABI_VERSION` = **5** (`4` accepted baseline until Phase 4 switch; target v6-only with v4/v5 clean reject) |
-| `flags` | `[7:0]` required feature bits, `[15:8]` packed `simd_k` (0 = wildcard), `[31:16]` required on-chip KiB |
-| `num_layers` | 64-byte `litenpu_layer_desc_t` records start at offset 64 |
-| `arena_bytes` | activation arena size |
-| `input_offset/bytes`, `output_offset/bytes` | 1-in/1-out bindings |
-| `tile_m/n/k` | int8; must match `CAPS1` |
-| `reserved_u8` | `num_io_bindings` (`0..127`); 0 = no trailer |
-| `input_dtype/output_dtype`, `input_zp/output_zp` | primary I/O |
-| `weights_offset/bytes`, `epilogue_offset/bytes` | payload regions |
-| `payload_crc32` | IEEE CRC32 over bytes `[64, total_bytes)` |
+v6 package shape (`driver/include/internal/litenpu_plan.h` / `litenpu_reloc.h` /
+`litenpu_plan_loader.h`; constants mirrored in `software/include/litenpu_abi.h`):
 
-Canonical layout rule (single rule shared by packer, emulator, driver and firmware):
+- **Header**: 128-byte `lp_pkg_v6_header_t` (`magic=0x4E4E584C`, `abi_version=6`,
+  `header_size=128`, `total_size`, flags, `hw_geometry` 40-byte struct with FNV-1a64 covering
+  hash, `required_features`, section directory offset/count, reserved-zero bytes). Little-endian
+  fixed-width structs, `_Static_assert`/`offsetof` checked.
+- **Section directory**: 32-byte entries (`section_id`, flags, alignment, offset, size, reserved;
+  CRC32/FNV-1a64 per section) for known sections `EXEC_PLAN(1)`, `TENSORS(2)`, `STEPS(3)`,
+  `BUFFERS(4)`, `TEMPLATES(5)`, `RELOCS(6)`, `NAMES(7)`, `CONSTANTS(8)`; `PLAN_DIRECTORY`
+  range `0xFF00..0xFFFF` reserved but not implemented; unknown/duplicate/overlapping/out-of-bounds
+  sections reject `BAD_PACKAGE`; plan cardinality requires exactly one `EXEC_PLAN`
+  (`LITENPU_ERR_PLAN_COUNT` for 0/>1).
+- **ExecutionPlan (plan schema v1)**: 128-byte plan header + canonical `lp_tensor_desc_t`
+  (`RAW`/`PADDED_ROW`/`TILED_BLOCKED`/`ONCHIP`, dims/strides/spans/quant), `lp_buffer_slot_t`,
+  closed 9-kind `lp_step_kind_t` with `engine_id` resource class, `waits_on[]`/`access[]`,
+  `tile_loop{tile_count, pipe_depth, stages[]}` (`pipe_depth > 0` deterministically rejected
+  `LITENPU_ERR_UNSUPPORTED_OP` on ABI v3; schema violations `BAD_PLAN`), real 64-byte
+  `HWTileDesc` templates with `lp_reloc_t` width32 offsets and width64 `OP_SET_BASE` base-binding
+  pseudo-descriptors, `NAMES` and `source_op_index` back-references.
+- **LCP2 `CONSTANTS`**: 64-byte LCP2 header (magic `"LCP2"`, version 2, relative region
+  offsets/sizes) + 64-byte-aligned regions: `weights`, `epilogue`, `params` (32B
+  `ComputePayload` + 128B `GemmParams`), `aux` (float scales/zps), 128-byte `LOP1` `OpRecord`
+  records in step order, and 64-byte `V6IoRecord` I/O records (direction/dtype/zp/ndim/
+  arena_offset/byte_size/row_stride/scale/shape/name/layout/prepack_kind/prepack_pad_value/
+  prepack_flags; v6 prepack kind `0=NONE`, `1=CH_PAD_NHWC`; no v5 package trailer).
+- **Validation**: bounds/alignment/non-overlap/CRC32/FNV-hash, section sizes, plan/step/template/
+  reloc rules, `hw_geometry` field-by-field + `required_features` pairing, LCP2 record/IO
+  consistency, loader tensor/quant hardening and admission accounting; malformed sections/
+  packages reject `BAD_PACKAGE`/`BAD_PLAN`/`BOUNDS`/`PLAN_COUNT`/`CRC_MISMATCH`/`BAD_ABI`.
 
-```text
-base_end    = max(64 + 64*num_layers, weights_offset+weights_bytes, epilogue_offset+epilogue_bytes)
-trailer_off = align_up(base_end, 64)
-io_cnt      = (uint8_t)reserved_u8        # <= 127
-total_bytes = trailer_off + io_cnt * 64
-```
-
-Package ABI v5 input-prepack contract (`litenpu_pkg_io_binding_t.reserved[0..3]`):
-
-- `reserved[0]` = logical IO layout (`LITENPU_IO_LAYOUT_*`).
-- `reserved[1]` = prepack kind: `0 = NONE`, `1 = CH_PAD_NHWC` (source logical rows `[rows, C]` →
-  internal padded rows `[rows, row_stride_bytes]`, trailing channels filled with `reserved[2]`).
-- `reserved[2]` = raw pad/fill byte (normally the input zero-point byte); `reserved[3]` = flags (0).
-- For prepack bindings the external logical `byte_size` stays `rows * C * elem_bytes` while
-  internal storage is `rows * row_stride_bytes`; `row_stride_bytes` is the padded channel stride.
-  Runtime/session/emulator prepack logical input rows into the arena/staging with fused layout
-  transpose and FP32 quantization where applicable; no graph CPU `PAD` layer is emitted. Older v4
-  packages decode `reserved[1..3] == 0` as no-prepack and keep their graph CPU PAD fallback
-  (current tree baseline until Phase 4 removes v4/v5 acceptance; target v6-only has no v4/v5
-  fallback/fixtures).
-
-Two independent version numbers must not be confused (`software/include/litenpu_abi.h:32-42`):
+Two independent version numbers must not be confused (`software/include/litenpu_abi.h:30-40`):
 
 | Constant | Value | Applies to |
 |---|---|---|
-| `LITENPU_PKG_ABI_VERSION` | 5 | `.pkg.bin` layout (`litenpu_pkg_header_t.abi_version`); current baseline minimum accepted `4` until Phase 4 v6-only switch (target v6-only + v4/v5 clean reject) |
-| `LITENPU_HW_ABI_VERSION` | 3 | Hardware `CAPS0[31:24]` (CSR + `HWTileDesc` layout), frozen RTL contract |
+| `LITENPU_PKG_ABI_VERSION` | 6 | `.pkg.bin` layout (`lp_pkg_v6_header_t.abi_version`); single accepted version; v4/v5/unknown rejected `LITENPU_ERR_BAD_ABI` |
+| `LITENPU_HW_ABI_VERSION` | 3 | Hardware `CAPS0[31:24]` (CSR + `HWTileDesc` layout), frozen RTL contract (`LITENPU_ABI_VERSION` is its legacy CSR/caps alias only) |
 
 Other fixed ABI guarantees: `LITENPU_ALIGN_BYTES` = 64 (packages, arenas, BOs, ring entries),
 `LITENPU_PHYS_ADDR_BITS` = 48 default, and `litenpu_hw_tile_desc_t` is exactly 64 bytes
 (`software/include/litenpu_hal.h`). The retained production PCIe boot ROM sources live under
-`software/pcie_boot_rom/`; the removed job-table/serial wire-format definitions are no longer part
+`software/pcie_boot_rom/`; removed job-table/serial wire-format definitions are no longer part
 of the active ABI.
 
 ---
@@ -715,6 +740,13 @@ of the active ABI.
 
 All commands assume the repository root is the working directory and `source env.sh` has been run, so
 `LITENPU_BUILD_DIR` (default `build`) is the only output location.
+
+> **Phase 4 execution note:** the recipes below show the full intended API flow. In the Phase 4
+> tree, v6 package load, model/IO info, session creation, and capability/admission checks succeed,
+> but `litenpu_session_run*()` / runner run APIs deterministically return `-9 UNSUPPORTED_OP`
+> (`"v6 production executor deferred to Phase 5"`) until the Phase 5 executor/context/scheduler
+> lands. On-board demo execution therefore requires the Phase 5 runtime; Phase 4 verification uses
+> the host v6 harness, C loader/validator probes, and the C mock CommandRing minimal probe.
 
 ### 6.1 Bare-metal (public API over `baremetal://`)
 
@@ -890,7 +922,9 @@ ORT nodes on the CPU execution provider.
 
 Both adapters therefore share one conversion boundary: framework tensors → `litenpu_tensor_view_t`
 (dtype mapping, `LOGICAL` layout, `scale`/`zero_point`), then `litenpu_session_run()`; outputs are
-dequantised and re-laid-out on the way back.
+dequantised and re-laid-out on the way back. In the Phase 4 tree both adapters load/inspect v6
+packages and validate metadata/URIs, while execution paths deterministically surface the Phase 5
+deferral (`-9 UNSUPPORTED_OP`).
 
 ---
 
@@ -904,9 +938,9 @@ dequantised and re-laid-out on the way back.
 > submit on the same context returns `LITENPU_ERR_BUSY` (no silent queue/implicit lock); no explicit
 > stream. Thread-safety matrix: device concurrent-safe (backend lock), model concurrent read-only
 > safe, context NOT thread-safe (one per thread), BO sync concurrent-safe but content access not
-> guaranteed. `litenpu_session_t` remains stable 1-context sugar. Current tree still exports
-> session-centric behavior below; Phase 5 implements the context semantics and Phase 6 moves
-> adapters to contexts.
+> guaranteed. `litenpu_session_t` remains stable 1-context sugar. In the Phase 4 tree the public
+> session/delegate APIs exist but production execution is Phase 5-deferred (`-9`); Phase 5
+> implements the context/scheduler/executor semantics and Phase 6 moves adapters to contexts.
 
 | Scope | Guarantee (current tree; target context semantics per ADR-0007) |
 |---|---|
@@ -917,15 +951,23 @@ dequantised and re-laid-out on the way back.
 
 ### 8.2 Async and batching
 
-* `run_async()` gives real overlap only for single-segment pure-HW graphs; otherwise it degrades to a
-  synchronous run plus a replayable handle. Use `litenpu_runner_is_pure_hw_single_seg()` (internal) or
-  simply check whether `poll()` already returns `DONE`.
-* Overlap depth is the model's arena-slot count, capped at 8. Exceeding it returns
+> **Phase 4 execution deferral:** `run()` / `run_async()` / `run_batch()` / runner run* /
+> delegate execute return deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP` after argument validation
+> until Phase 5 implements the production v6 serial executor/context/scheduler. The bullets below
+> describe Phase 5 target (and historical pre-Phase-4 runtime) semantics, not active Phase 4
+> execution behavior.
+
+* (Phase 5 target) `run_async()` gives real overlap only for single-segment pure-HW graphs;
+  otherwise it degrades to a synchronous run plus a replayable handle. In Phase 4
+  `litenpu_runner_num_arena_slots()` returns `0` and `litenpu_runner_is_pure_hw_single_seg()`
+  returns `false` until Phase 5.
+* (Phase 5 target) Overlap depth is the model's arena-slot count, capped at 8. Exceeding it returns
   `LITENPU_ERR_BUSY`; treat that as backpressure signal, not an error to abort on.
-* `run_batch()` streams work through that same window; it does not need `num_items <= 8`.
-* Batch flags: `DMA_COHERENT_IO` tells the runtime the buffers are already device-coherent (skip
-  per-frame sync); `SPREAD`/`GROUP_WAIT` are accepted and validated but not forwarded by the session
-  layer (`litenpu_session.c:2867`).
+* (Phase 5 target) `run_batch()` streams work through that same window; it does not need
+  `num_items <= 8`.
+* (Phase 5 target) Batch flags: `DMA_COHERENT_IO` tells the runtime the buffers are already
+  device-coherent (skip per-frame sync); `SPREAD`/`GROUP_WAIT` are accepted and validated but not
+  forwarded by the session layer.
 
 ### 8.3 Zero-copy rules
 
@@ -938,6 +980,10 @@ dequantised and re-laid-out on the way back.
 
 ### 8.4 Cache synchronisation
 
+> **Phase 4 note:** cache/BO sync interfaces remain available, but production runtime execution and
+> its cache-sync/timing behavior are deferred with the Phase 5 executor; the notes below describe
+> the retained backend/BO contract and Phase 5 execution target.
+
 * Device/library path: sync is done by the backend (`mem_sync64`) — call
   `litenpu_bo_sync()` / `litenpu_bo_sync_range()` when you hand memory back and forth yourself.
 * Bare-metal backend: `bm_mem_sync64()` (`driver/backends/backend_baremetal.c`) flushes the VexRiscv
@@ -948,6 +994,9 @@ dequantised and re-laid-out on the way back.
   part of backend sync when `CONFIG_L2_SIZE` exists.
 
 ### 8.5 Timeouts and watchdog
+
+> **Phase 4 note:** production execution timeouts/watchdog resets are Phase 5 target behavior;
+> Phase 4 execution APIs return `-9 UNSUPPORTED_OP` before dispatch and do not arm watchdogs.
 
 | Knob | Where | Behaviour |
 |---|---|---|
@@ -966,9 +1015,10 @@ the slot and returns `LITENPU_ERR_HAL_TIMEOUT` with `litenpu_session_last_error(
 | Symptom | Likely cause / next step |
 |---|---|
 | `LITENPU_ERR_NOT_FOUND` (-22) on `npu://1` or a BDF | Strict by design: the card/BDF is absent. `litenpu_diag --list` to enumerate. |
-| `LITENPU_ERR_HW_CAPS_MISMATCH` (-8) at `session_create` | Package `simd_k`/tile geometry differs from the bitstream, a required feature bit is missing, or `FALLBACK_DISABLED` was requested for a model with non-accelerable layers. Compare `litenpu_get_device_info()` with the `.pkg.bin` header. |
+| `LITENPU_ERR_HW_CAPS_MISMATCH` (-8) at `model_load`/`session_create` | Package `hw_geometry` (tile/simd/lanes/dma/onchip) differs from the selected core bitstream, a `required_features` bit is missing, or the geometry hash/feature pairing fails. Compare `litenpu_get_device_info()` with the v6 package header/plan. |
 | `LITENPU_ERR_BAD_ABI` (-4) at `open` | Bitstream hardware ABI ≠ 3; re-flash a matching bitstream. |
-| `LITENPU_ERR_BAD_ABI` at `model_load` | `.pkg.bin` built for an unsupported package ABI (current tree accepts `4..5`; after the Phase 4 v6-only switch only v6 is accepted and v4/v5/unknown are cleanly rejected). |
+| `LITENPU_ERR_BAD_ABI` (-4) at `model_load` | `.pkg.bin` built for an unsupported package ABI; only v6 is accepted and v4/v5/unknown are cleanly rejected before payload parsing. |
+| `LITENPU_ERR_UNSUPPORTED_OP` (-9) at `session_run*`/`runner_run*`/`delegate_execute` | Phase 4 production v6 executor is deferred to Phase 5; load/info/IO/caps/admission work, execution placeholders return `-9` with `"Phase 5"` last error. |
 | `LITENPU_ERR_CRC_MISMATCH` (-6) | Truncated/partially uploaded package, or text-mode transfer corruption. Re-upload and compare sizes. |
 | `LITENPU_ERR_ARENA_TOO_SMALL` (-7) | Bare-metal arena smaller than `hdr->arena_bytes`. |
 | `LITENPU_ERR_ALIGNMENT` (-2) | `bo_offset` not 64-byte aligned, or bare-metal package/arena not 64-byte aligned. |

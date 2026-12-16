@@ -37,7 +37,6 @@ from litenpu.bench.runners import (
 )
 from litenpu.bench.workloads import (
     BenchWorkload,
-    assemble_custom_pkg,
     build_conv2d_microbench,
     build_conv_and_cpu_micro_suite,
     build_cpu_op_microbench,
@@ -54,7 +53,6 @@ __all__ = [
     "MODEL_ZOO_CATALOG",
     "RealModelArtifact",
     "BenchWorkload",
-    "assemble_custom_pkg",
     "build_conv2d_microbench",
     "build_conv_and_cpu_micro_suite",
     "build_cpu_op_microbench",

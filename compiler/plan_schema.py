@@ -3167,6 +3167,13 @@ def _validate_buffers(buffers: Sequence[BufferSlot]) -> None:
     if len(buffers) > LP_MAX_BUFFERS:
         _fail(LP_ERR_BAD_PACKAGE, "buffer_count exceeds LP_MAX_BUFFERS", count=len(buffers))
     for idx, buf in enumerate(buffers):
+        if int(buf.flags) != 0:
+            _fail(
+                LP_ERR_BAD_PLAN,
+                f"buffer slot {idx} flags must be zero",
+                slot=idx,
+                flags=int(buf.flags),
+            )
         if int(buf.slot) != idx:
             _fail(
                 LP_ERR_BAD_PLAN,
@@ -3240,6 +3247,188 @@ def _validate_name_ref(value: int, name_count: int, owner: str) -> None:
         )
 
 
+_FLOAT_DTYPES = frozenset({
+    int(DType.FP16),
+    int(DType.BF16),
+    int(DType.FP32),
+})
+_PACKED4_DTYPES = frozenset({
+    int(DType.INT4),
+    int(DType.UINT4),
+})
+
+
+def _validate_tensor_quant(idx: int, tensor: TensorDesc, constants_len: int) -> None:
+    """Mirror RT1 loader tensor quant/dtype hardening (C `lp_ld_check_tensor_quant`)."""
+    quant = tensor.quant
+    dtype = int(tensor.dtype)
+    ndim = int(tensor.ndim)
+    if int(quant.flags) != 0:
+        _fail(
+            LP_ERR_BAD_PLAN,
+            "tensor quant flags must be zero",
+            index=idx,
+            flags=int(quant.flags),
+        )
+    if int(quant.reserved0) != 0:
+        _fail(LP_ERR_BAD_PLAN, "tensor quant reserved0 must be zero", index=idx)
+    mode = int(quant.mode)
+    if mode not in _QUANT_MODES:
+        _fail(
+            LP_ERR_BAD_PLAN,
+            f"tensor {idx} has unknown quant mode {mode}",
+            index=idx,
+            mode=mode,
+        )
+    for fname, fval in (
+        ("scale_ref", quant.scale_ref),
+        ("scale_count", quant.scale_count),
+        ("channel_offset", quant.channel_offset),
+        ("group_size", quant.group_size),
+        ("group_scale_ref", quant.group_scale_ref),
+        ("zp_ref", quant.zp_ref),
+    ):
+        if int(fval) < 0:
+            _fail(
+                LP_ERR_BAD_PLAN,
+                f"tensor {idx} quant {fname} must be non-negative",
+                index=idx,
+                field=fname,
+                value=int(fval),
+            )
+    group = int(quant.group_size)
+    if group != 0 and group not in LOWBIT_GROUP_SIZES:
+        _fail(
+            LP_ERR_BAD_PLAN,
+            f"tensor {idx} quant group_size {group} invalid",
+            index=idx,
+            group_size=group,
+        )
+    scale_ref = int(quant.scale_ref)
+    scale_count = int(quant.scale_count)
+    group_ref = int(quant.group_scale_ref)
+    zp_ref = int(quant.zp_ref)
+    zero_point = int(quant.zero_point)
+    if mode == LP_QUANT_MODE_NONE:
+        if (
+            scale_ref != 0 or scale_count != 0 or group != 0 or
+            group_ref != 0 or zp_ref != 0 or zero_point != 0
+        ):
+            _fail(
+                LP_ERR_BAD_PLAN,
+                f"tensor {idx} quant mode NONE requires zero quant fields",
+                index=idx,
+                mode=mode,
+            )
+        return
+    if dtype in _FLOAT_DTYPES:
+        _fail(
+            LP_ERR_BAD_PLAN,
+            f"tensor {idx} quantized mode {mode} invalid for float dtype {dtype}",
+            index=idx,
+            dtype=dtype,
+            mode=mode,
+        )
+    if scale_count < 1:
+        _fail(
+            LP_ERR_BAD_PLAN,
+            f"tensor {idx} quantized mode requires scale_count >= 1",
+            index=idx,
+            scale_count=scale_count,
+        )
+    scale_end = scale_ref + 4 * scale_count
+    if scale_end > constants_len:
+        _fail(
+            LP_ERR_BAD_PLAN,
+            f"tensor {idx} quant scale range exceeds CONSTANTS",
+            index=idx,
+            interval=[scale_ref, scale_end],
+            constants_bytes=constants_len,
+        )
+    if mode == LP_QUANT_MODE_GROUP_SYM:
+        if group == 0:
+            _fail(LP_ERR_BAD_PLAN, f"tensor {idx} GROUP_SYM requires group_size", index=idx)
+        if dtype not in _PACKED4_DTYPES:
+            _fail(
+                LP_ERR_BAD_PLAN,
+                f"tensor {idx} GROUP_SYM requires INT4/UINT4 dtype",
+                index=idx,
+                dtype=dtype,
+            )
+        if group_ref + 4 > constants_len:
+            _fail(
+                LP_ERR_BAD_PLAN,
+                f"tensor {idx} quant group_scale_ref range exceeds CONSTANTS",
+                index=idx,
+                interval=[group_ref, group_ref + 4],
+                constants_bytes=constants_len,
+            )
+    else:
+        if group != 0 or group_ref != 0:
+            _fail(
+                LP_ERR_BAD_PLAN,
+                f"tensor {idx} quant mode {mode} requires zero group fields",
+                index=idx,
+                mode=mode,
+            )
+        if mode in (LP_QUANT_MODE_PER_TENSOR_AFFINE, LP_QUANT_MODE_PER_TENSOR_SYM):
+            if scale_count != 1:
+                _fail(
+                    LP_ERR_BAD_PLAN,
+                    f"tensor {idx} per-tensor quant requires scale_count == 1",
+                    index=idx,
+                    scale_count=scale_count,
+                )
+        if mode == LP_QUANT_MODE_PER_CHANNEL_SYM:
+            d0 = int(tensor.dims[0]) if ndim >= 1 else 0
+            if 1 <= ndim <= LP_MAX_DIMS and d0 > 0:
+                if int(quant.channel_offset) > d0 or scale_count > d0 - int(quant.channel_offset):
+                    _fail(
+                        LP_ERR_BAD_PLAN,
+                        f"tensor {idx} PER_CHANNEL_SYM channel range exceeds dims[0]",
+                        index=idx,
+                        channel_offset=int(quant.channel_offset),
+                        scale_count=scale_count,
+                        dims0=d0,
+                    )
+        if mode in (LP_QUANT_MODE_PER_TENSOR_SYM, LP_QUANT_MODE_PER_CHANNEL_SYM):
+            if zero_point != 0:
+                _fail(
+                    LP_ERR_BAD_PLAN,
+                    f"tensor {idx} symmetric quant requires zero_point == 0",
+                    index=idx,
+                    zero_point=zero_point,
+                )
+    if zp_ref >= constants_len:
+        _fail(
+            LP_ERR_BAD_PLAN,
+            f"tensor {idx} quant zp_ref exceeds CONSTANTS",
+            index=idx,
+            zp_ref=zp_ref,
+            constants_bytes=constants_len,
+        )
+    if mode != LP_QUANT_MODE_GROUP_SYM and zp_ref + scale_count > constants_len:
+        _fail(
+            LP_ERR_BAD_PLAN,
+            f"tensor {idx} quant zp range exceeds CONSTANTS",
+            index=idx,
+            interval=[zp_ref, zp_ref + scale_count],
+            constants_bytes=constants_len,
+        )
+    if dtype == int(DType.INT8):
+        if not (-128 <= zero_point <= 127):
+            _fail(LP_ERR_BAD_PLAN, f"tensor {idx} INT8 zero_point out of range", index=idx, zero_point=zero_point)
+    elif dtype == int(DType.UINT8):
+        if not (0 <= zero_point <= 255):
+            _fail(LP_ERR_BAD_PLAN, f"tensor {idx} UINT8 zero_point out of range", index=idx, zero_point=zero_point)
+    elif dtype == int(DType.INT4):
+        if not (-8 <= zero_point <= 7):
+            _fail(LP_ERR_BAD_PLAN, f"tensor {idx} INT4 zero_point out of range", index=idx, zero_point=zero_point)
+    elif dtype == int(DType.UINT4):
+        if not (0 <= zero_point <= 15):
+            _fail(LP_ERR_BAD_PLAN, f"tensor {idx} UINT4 zero_point out of range", index=idx, zero_point=zero_point)
+
+
 def _validate_tensors(
     tensors: Sequence[TensorDesc],
     buffers: Sequence[BufferSlot],
@@ -3253,6 +3442,13 @@ def _validate_tensors(
     for idx, tensor in enumerate(tensors):
         if int(tensor.ndim) > LP_MAX_DIMS:
             _fail(LP_ERR_BAD_PLAN, f"tensor {idx} ndim {tensor.ndim} exceeds LP_MAX_DIMS", index=idx)
+        if int(tensor.flags) != 0:
+            _fail(
+                LP_ERR_BAD_PLAN,
+                f"tensor {idx} flags must be zero",
+                index=idx,
+                flags=int(tensor.flags),
+            )
         if int(tensor.layout_kind) not in _LAYOUT_KINDS:
             _fail(
                 LP_ERR_BAD_PLAN,
@@ -3276,6 +3472,14 @@ def _validate_tensors(
                 spans=len(tensor.spans),
             )
         for sidx, span in enumerate(tensor.spans):
+            if int(span.flags) != 0:
+                _fail(
+                    LP_ERR_BAD_PLAN,
+                    "memory span flags must be zero",
+                    index=idx,
+                    span=sidx,
+                    flags=int(span.flags),
+                )
             if int(span.reserved) != 0:
                 _fail(LP_ERR_BAD_PLAN, "memory span reserved must be zero", index=idx, span=sidx)
             slot = int(span.buffer_slot)
@@ -3297,35 +3501,24 @@ def _validate_tensors(
                     buffer_slot=slot,
                     interval=[int(span.byte_offset), end],
                 )
-        quant = tensor.quant
-        if int(quant.reserved0) != 0:
-            _fail(LP_ERR_BAD_PLAN, "tensor quant reserved0 must be zero", index=idx)
-        if int(quant.mode) not in _QUANT_MODES:
-            _fail(
-                LP_ERR_BAD_PLAN,
-                f"tensor {idx} has unknown quant mode {int(quant.mode)}",
-                index=idx,
-                mode=int(quant.mode),
-            )
-        group = int(quant.group_size)
-        if group != 0 and group not in LOWBIT_GROUP_SIZES:
-            _fail(LP_ERR_BAD_PLAN, f"tensor {idx} quant group_size {group} invalid", index=idx, group_size=group)
-        if int(quant.mode) == LP_QUANT_MODE_GROUP_SYM and group == 0:
-            _fail(LP_ERR_BAD_PLAN, f"tensor {idx} GROUP_SYM requires group_size", index=idx)
-        if int(quant.scale_count) > 0:
-            end = int(quant.scale_ref) + 4 * int(quant.scale_count)
-            if end > constants_len:
+            if int(tensor.offset_bytes) > int(buffers[slot].size):
                 _fail(
                     LP_ERR_BAD_PLAN,
-                    f"tensor {idx} quant scale range exceeds CONSTANTS",
+                    f"tensor {idx} offset_bytes exceeds buffer_slot={slot} size",
                     index=idx,
-                    interval=[int(quant.scale_ref), end],
-                    constants_bytes=constants_len,
+                    span=sidx,
+                    buffer_slot=slot,
+                    offset_bytes=int(tensor.offset_bytes),
+                    buffer_size=int(buffers[slot].size),
                 )
-        elif int(quant.scale_ref) > constants_len:
-            _fail(LP_ERR_BAD_PLAN, "tensor quant scale_ref exceeds CONSTANTS", index=idx)
-        if int(quant.group_scale_ref) > constants_len or int(quant.zp_ref) > constants_len:
-            _fail(LP_ERR_BAD_PLAN, "tensor quant ref exceeds CONSTANTS", index=idx)
+        if int(tensor.layout_kind) == LP_LAYOUT_KIND_ONCHIP and int(tensor.span_count) == 0:
+            _fail(
+                LP_ERR_BAD_PLAN,
+                f"tensor {idx} ONCHIP layout requires at least one span",
+                index=idx,
+                span_count=int(tensor.span_count),
+            )
+        _validate_tensor_quant(idx, tensor, constants_len)
         _validate_source_op(tensor.source_op_index, source_op_count, f"tensor[{idx}]")
         _validate_name_ref(tensor.name_ref, len(names), f"tensor[{idx}]")
 
@@ -3343,6 +3536,7 @@ def _validate_steps(
         _fail(LP_ERR_BAD_PACKAGE, "step_count exceeds LP_MAX_STEPS", count=len(steps))
     constants_len = len(constants)
     templates_len = len(templates)
+    template_ranges: list[tuple[int, int, int]] = []
     for idx, step in enumerate(steps):
         kind = int(step.kind)
         if kind not in _STEP_KINDS:
@@ -3353,6 +3547,24 @@ def _validate_steps(
         pk = int(step.payload_kind)
         if pk not in _PAYLOAD_KINDS:
             _fail(LP_ERR_BAD_PLAN, f"step {idx} has unknown payload_kind {pk}", step=idx, payload_kind=pk)
+        if kind != LP_STEP_KIND_COMPUTE_HW:
+            if int(step.template_size) != 0 or int(step.template_offset) != 0:
+                _fail(
+                    LP_ERR_BAD_PLAN,
+                    f"step {idx} non-COMPUTE_HW step must not own templates",
+                    step=idx,
+                    kind=kind,
+                    template_offset=int(step.template_offset),
+                    template_size=int(step.template_size),
+                )
+            if pk == LP_PAYLOAD_KIND_GEMM:
+                _fail(
+                    LP_ERR_BAD_PLAN,
+                    f"step {idx} non-COMPUTE_HW step must not carry GEMM payload",
+                    step=idx,
+                    kind=kind,
+                    payload_kind=pk,
+                )
         _validate_step_flags(step, idx)
         if int(step.reserved) != 0:
             _fail(LP_ERR_BAD_PLAN, f"step {idx} reserved must be zero", step=idx)
@@ -3434,6 +3646,8 @@ def _validate_steps(
                     LP_ERR_BAD_PLAN,
                     f"step {idx} template range exceeds TEMPLATES",
                     step=idx,
+                    template_offset=t_off,
+                    template_size=t_size,
                     interval=[t_off, t_off + t_size],
                     templates_bytes=templates_len,
                 )
@@ -3449,6 +3663,26 @@ def _validate_steps(
                     template_size=t_size,
                     template_bytes=LP_HW_TILE_DESC_BYTES,
                 )
+            prev = next(
+                (
+                    (prev_idx, prev_lo, prev_hi)
+                    for prev_idx, prev_lo, prev_hi in template_ranges
+                    if t_off < prev_hi and prev_lo < t_off + t_size
+                ),
+                None,
+            )
+            if prev is not None:
+                _fail(
+                    LP_ERR_BAD_PLAN,
+                    f"step {idx} template range overlaps step {prev[0]}",
+                    step=idx,
+                    other_step=prev[0],
+                    template_offset=t_off,
+                    template_size=t_size,
+                    interval=[t_off, t_off + t_size],
+                    other_interval=[prev[1], prev[2]],
+                )
+            template_ranges.append((idx, t_off, t_off + t_size))
         elif t_off < 0 or t_off > templates_len:
             _fail(LP_ERR_BAD_PLAN, f"step {idx} template_offset exceeds TEMPLATES", step=idx)
         if int(loop.active) and kind == LP_STEP_KIND_COMPUTE_HW:
@@ -3553,6 +3787,12 @@ def validate_plan(
                 f"unsupported plan schema_version {header.schema_version}",
                 schema_version=int(header.schema_version),
             )
+        if int(header.flags) != 0:
+            _fail(
+                LP_ERR_BAD_PLAN,
+                "plan header flags must be zero",
+                flags=int(header.flags),
+            )
         if (
             int(header.tensor_section_id) != LP_SECTION_ID_TENSORS
             or int(header.step_section_id) != LP_SECTION_ID_STEPS
@@ -3631,6 +3871,37 @@ def validate_plan(
         names_seq,
         source_op_count,
     )
+    for t_idx in range(len(templates_bytes) // LP_HW_TILE_DESC_BYTES):
+        desc_off = t_idx * LP_HW_TILE_DESC_BYTES
+        w15 = int.from_bytes(
+            templates_bytes[
+                desc_off + LP_HW_TILE_DESC_W15_OFFSET:
+                desc_off + LP_HW_TILE_DESC_W15_OFFSET + 4
+            ],
+            "little",
+        )
+        opcode = (w15 >> LP_HW_TILE_DESC_OPCODE_SHIFT) & LP_HW_TILE_DESC_OPCODE_MASK
+        if opcode > LP_HW_TILE_DESC_OP_NOP_FENCE:
+            _fail(
+                LP_ERR_BAD_PACKAGE,
+                f"template {t_idx} has invalid opcode {opcode}",
+                tile=t_idx,
+                opcode=opcode,
+                max_opcode=LP_HW_TILE_DESC_OP_NOP_FENCE,
+            )
+        if opcode == LP_HW_TILE_DESC_OP_SET_BASE:
+            space_id = (
+                w15 >> LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT
+            ) & LP_HW_TILE_DESC_OP_SPACE_ID_MASK
+            if space_id > LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID:
+                _fail(
+                    LP_ERR_BAD_PACKAGE,
+                    f"template {t_idx} OP_SET_BASE space_id {space_id} exceeds {LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID}",
+                    tile=t_idx,
+                    opcode=opcode,
+                    space_id=space_id,
+                    max_space_id=LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID,
+                )
     validate_waits(steps_seq)
     validate_access_conflicts(steps_seq, buffers_seq)
     validate_relocations(
@@ -3726,6 +3997,12 @@ def parse_v6_package(
             LP_ERR_BAD_PACKAGE,
             f"invalid v6 directory_entry_size {header.directory_entry_size}",
             directory_entry_size=int(header.directory_entry_size),
+        )
+    if int(header.flags) != 0:
+        _fail(
+            LP_ERR_BAD_PACKAGE,
+            "v6 package header flags must be zero",
+            flags=int(header.flags),
         )
     if any(int(v) != 0 for v in header.reserved):
         _fail(LP_ERR_BAD_PACKAGE, "v6 package header reserved fields must be zero")

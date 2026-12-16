@@ -26,6 +26,7 @@ from litenpu.compiler.onnx_frontend.utils import (
     _compute_clamp_bounds_for_dtype,
     _get_attr,
     _make_nonlinear_fn,
+    _onnx_shape_to_nhwc,
     _scalar_zp,
     _seq_logical_to_nhwc,
     build_lut_256,

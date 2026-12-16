@@ -235,13 +235,10 @@ def resolve_jtag_cable(cable: str | None, hw_dir: Path | str | None = None) -> s
 LITENPU_PKG_MAGIC       = _CONTRACT_GEN.PKG_MAGIC  # Little-endian ASCII "LXNN".
 # Two independent ABI versions (never conflate them):
 #   HW ABI  (`CAPS0[31:24]`, fixed by RTL)  : tile engine / CSR / HWTileDesc layout.
-#   PKG ABI (`PackageHeader.abi_version`)   : binary model package layout (v4: `reserved_u8` = num_io_bindings,
-#                                             `flags[15:8]` = simd_k, unified trailer rule; v5: adds
-#                                             input-prepack fields in `PackageIOBinding.reserved[1..3]`).
+#   PKG ABI (`lp_pkg_v6_header_t.abi_version`): v6-only model package layout (magic/ABI/header).
 LITENPU_HW_ABI_VERSION  = _CONTRACT_GEN.HW_ABI_VERSION  # HW ABI v3 (64-bit BASE_REG + AddrSpaceID + decoupled REUSE_LUT).
 LITENPU_ABI_VERSION     = LITENPU_HW_ABI_VERSION  # Legacy alias: CSR / hw-caps checks ONLY (== HW ABI).
-LITENPU_PKG_ABI_VERSION = _CONTRACT_GEN.PKG_ABI_VERSION  # Model package ABI (`PackageHeader.abi_version`).
-LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED = _CONTRACT_GEN.PKG_ABI_VERSION_MIN  # New runtime/tools still accept v4 packages (CPU PAD fallback).
+LITENPU_PKG_ABI_VERSION = _CONTRACT_GEN.PKG_ABI_VERSION  # Model package ABI v6 (v6-only).
 LITENPU_ALIGN_BYTES     = _CONTRACT_GEN.GEOMETRY_DEFAULT_ALIGN_BYTES  # Tensor / weight / table byte alignment for cache & burst DMA.
 PHYS_ADDR_BITS          = _CONTRACT_GEN.GEOMETRY_DEFAULT_PHYS_ADDR_BITS  # Default physical DMA byte address width (`256 TiB`).
 LITENPU_PHYS_ADDR_BITS  = PHYS_ADDR_BITS
@@ -1197,139 +1194,7 @@ def requantize_int32(
     return clamped.astype(out_dtype)
 
 
-# Binary Model Package ABI (64-byte Header + 64-byte Layer Descriptors) ----------------------------
-
-# `PackageHeader.flags` bit layout.
-PKG_FLAGS_FEATURES_MASK   = 0xFF    # [7:0]   required HWFeature mask
-PKG_FLAGS_SIMD_K_SHIFT    = 8       # [15:8]  simd_k (0 = wildcard, 1..127)
-PKG_FLAGS_ONCHIP_KB_SHIFT = 16      # [31:16] required_onchip_kb
-PKG_MAX_IO_BINDINGS       = 127
-
-
-def pack_package_flags(required_features: int = 0, simd_k: int = 0, required_onchip_kb: int = 0) -> int:
-    """Build `PackageHeader.flags` = `[7:0]` features | `[15:8]` simd_k | `[31:16]` onchip KiB."""
-    feats = int(required_features)
-    if feats < 0 or feats > PKG_FLAGS_FEATURES_MASK:
-        raise ValueError(f"required_features 0x{feats:x} does not fit in flags[7:0].")
-    sk = int(simd_k)
-    if sk < 0 or sk > 127:
-        raise ValueError(f"simd_k {sk} must be in 0..127 (0 = unspecified).")
-    kb = int(required_onchip_kb)
-    if kb < 0 or kb > 0xFFFF:
-        raise ValueError(f"required_onchip_kb {kb} must fit in 16 bits.")
-    return feats | (sk << PKG_FLAGS_SIMD_K_SHIFT) | (kb << PKG_FLAGS_ONCHIP_KB_SHIFT)
-
-@dataclass
-class PackageHeader:
-    """64-byte little-endian header at offset 0 of `litenpu_pkg.bin` (package ABI v5; v4 accepted).
-
-    `flags` layout: `[7:0]` = required `HWFeature` mask, `[15:8]` = `simd_k` the weights were packed for
-    (`0` = unspecified / wildcard, `1..127`), `[31:16]` = `required_onchip_kb`.
-    `reserved_u8` (byte offset 39) = `num_io_bindings` (`0` = legacy 1-in/1-out, no trailer; `<= 127`).
-    Canonical layout: see `package_trailer_offset()` / `package_expected_bytes()`.
-    """
-    STRUCT_FMT = "<IIIIIIIIIbbbBBBBBIIIII"
-    SIZE_BYTES = _CONTRACT_GEN.PACKAGE_HEADER_BYTES
-
-    magic:            int = LITENPU_PKG_MAGIC
-    abi_version:      int = LITENPU_PKG_ABI_VERSION
-    flags:            int = 0
-    num_layers:       int = 0
-    arena_bytes:      int = 0  # Required DDR activation + im2col scratch arena size in bytes.
-    input_offset:     int = 0  # Offset inside activation arena for primary model input tensor.
-    input_bytes:      int = 0
-    output_offset:    int = 0  # Offset inside activation arena for primary model output tensor.
-    output_bytes:     int = 0
-    tile_m:           int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_M
-    tile_n:           int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_N
-    tile_k:           int = _CONTRACT_GEN.GEOMETRY_DEFAULT_TILE_K
-    reserved_u8:      int = 0  # num_io_bindings (`PackageIOBinding` trailer records), uint8, <= 127.
-    input_dtype:      int = int(DType.INT8)
-    output_dtype:     int = int(DType.INT8)
-    input_zp:         int = 0  # Encoded as 1 byte (int8 for INT8, uint8 mod 256 for UINT8).
-    output_zp:        int = 0  # Encoded as 1 byte (int8 for INT8, uint8 mod 256 for UINT8).
-    weights_offset:   int = 0  # Layer table always begins immediately at byte offset 64.
-    weights_bytes:    int = 0
-    epilogue_offset:  int = 0
-    epilogue_bytes:   int = 0
-    payload_crc32:    int = 0  # IEEE CRC32 over bytes [64 .. end_of_package).
-
-    @property
-    def layers_offset(self) -> int:
-        return self.SIZE_BYTES
-
-    @property
-    def required_features(self) -> HWFeature:
-        return HWFeature.parse(int(self.flags) & PKG_FLAGS_FEATURES_MASK)
-
-    @property
-    def simd_k(self) -> int:
-        """`simd_k` the weight blob was packed for (`flags[15:8]`); `0` = unspecified / wildcard."""
-        return (int(self.flags) >> PKG_FLAGS_SIMD_K_SHIFT) & 0xFF
-
-    @property
-    def num_io_bindings(self) -> int:
-        return int(self.reserved_u8) & 0xFF
-
-    @property
-    def required_onchip_kb(self) -> int:
-        return (int(self.flags) >> 16) & 0xFFFF
-
-    @property
-    def required_onchip_bytes(self) -> int:
-        return self.required_onchip_kb * 1024
-
-    def pack(self) -> bytes:
-        assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
-        return struct.pack(
-            self.STRUCT_FMT,
-            self.magic,
-            self.abi_version,
-            self.flags,
-            self.num_layers,
-            self.arena_bytes,
-            self.input_offset,
-            self.input_bytes,
-            self.output_offset,
-            self.output_bytes,
-            self.tile_m,
-            self.tile_n,
-            self.tile_k,
-            int(self.reserved_u8) & 0xFF,
-            self.input_dtype & 0xFF,
-            self.output_dtype & 0xFF,
-            self.input_zp & 0xFF,
-            self.output_zp & 0xFF,
-            self.weights_offset,
-            self.weights_bytes,
-            self.epilogue_offset,
-            self.epilogue_bytes,
-            self.payload_crc32,
-        )
-
-    @classmethod
-    def unpack(cls, buf: bytes) -> "PackageHeader":
-        if len(buf) < cls.SIZE_BYTES:
-            raise ValueError(f"Buffer too short for PackageHeader ({len(buf)} < {cls.SIZE_BYTES}).")
-        fields = list(struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
-        in_dt  = fields[13] & 0xFF
-        out_dt = fields[14] & 0xFF
-        # Interpret input_zp / output_zp as uint8 when DType.UINT8, else signed int8 (-128..127).
-        if in_dt != int(DType.UINT8):
-            fields[15] = struct.unpack("<b", bytes([fields[15]]))[0]
-        if out_dt != int(DType.UINT8):
-            fields[16] = struct.unpack("<b", bytes([fields[16]]))[0]
-        hdr = cls(*fields)
-        if hdr.magic != LITENPU_PKG_MAGIC:
-            raise ValueError(f"Invalid LiteNPU package magic: 0x{hdr.magic:08x}.")
-        if not (LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED <= int(hdr.abi_version) <= LITENPU_PKG_ABI_VERSION):
-            raise ValueError(
-                f"Unsupported LiteNPU package ABI version {hdr.abi_version} "
-                f"(expected {LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED}..{LITENPU_PKG_ABI_VERSION})."
-            )
-        return hdr
-
-
+# Internal Lowering Op IR --------------------------------------------------------------------------
 def _to_s8(val: int) -> int:
     b = int(val) & 0xFF
     return b - 256 if b >= 128 else b
@@ -1343,9 +1208,9 @@ def _from_s8_for_dtype(val: int, dt_code: int) -> int:
 
 @dataclass
 class LayerDesc:
-    """64-byte little-endian descriptor per topological layer in `litenpu_pkg.bin`."""
+    """Internal lowering op IR descriptor (64-byte deterministic layout; not a v6 package header)."""
     STRUCT_FMT = "<BBBBHHHHHHHHHHHHIIIIIIhhbbBBBBBB"
-    SIZE_BYTES = _CONTRACT_GEN.LAYER_DESC_BYTES
+    SIZE_BYTES = 64  # Internal lowering op IR descriptor size (not a v6 package wire struct).
 
     op_type:          int = int(OpType.GEMM)
     act_type:         int = int(ActType.NONE)
@@ -1551,7 +1416,7 @@ class ChannelEpilogue:
         return cls(effective_bias=eff_bias, mult=mult, rshift=rshift, w_zp=w_zp)
 
 
-# Multi-IO Package Trailer ABI (64-byte I/O Binding Records) ----------------------------------------
+# Input/Output Metadata Constants (Internal IR + v6 V6IoRecord) ------------------------------------
 
 IO_DIR_INPUT       = 0
 IO_DIR_OUTPUT      = 1
@@ -1561,7 +1426,7 @@ IO_LAYOUT_RAW      = 0  # Row-major / NHWC / sequence / flat (no axis permutatio
 IO_LAYOUT_NCHW     = 1  # Logical [N, C, H, W] mapped to internal [N, H, W, C]
 IO_LAYOUT_NCL      = 2  # Logical [N, C, L] mapped to internal [N, L, C]
 
-# Package ABI v5 input-prepack kinds (`PackageIOBinding.prepack_kind`, reserved[1]).
+# Input-prepack kinds (`PackageIOBinding`/`V6IoRecord.prepack_kind`).
 IO_PREPACK_NONE             = 0  # No prepack: caller supplies internal-native bytes (legacy v4 behavior).
 IO_PREPACK_CH_PAD_NHWC      = 1  # Source rows `[rows, C]` (native NHWC/NLC logical layout) -> internal
                                  # `[rows, row_stride_bytes]` rows, trailing channels filled with
@@ -1653,7 +1518,7 @@ def io_binding_storage_bytes(b: "PackageIOBinding") -> int:
 
 
 def prepack_io_bytes(b: "PackageIOBinding", data: bytes | bytearray | memoryview | np.ndarray) -> bytes:
-    """Apply the package ABI v5 input-prepack contract to logical native-layout bytes.
+    """Apply the v6 IO-record input-prepack contract to logical native-layout bytes.
 
     Returns internal arena bytes (logical bytes for no-prepack bindings; `[rows, row_stride_bytes]`
     with trailing channels filled from `prepack_pad_value` for `CH_PAD_NHWC`).
@@ -1686,18 +1551,12 @@ def prepack_io_bytes(b: "PackageIOBinding", data: bytes | bytearray | memoryview
 
 @dataclass
 class PackageIOBinding:
-    """64-byte little-endian I/O tensor binding descriptor stored in the optional package trailer.
+    """Internal lowering IO metadata record (serialized into v6 `V6IoRecord` by `plan_payload`).
 
-    `PackageHeader.reserved_u8` stores `num_io_bindings` (`0` for legacy 1-in/1-out packages without trailer;
-    `1..127` places that many 64-byte records at `trailer_off = align_up(max(64 + num_layers*64,
-    weights_offset + weights_bytes, epilogue_offset + epilogue_bytes), 64)` (see `package_trailer_layout`),
-    inside the CRC32 range. Byte offset 60..63 (`reserved[0..3]`) encode `layout` (`IO_LAYOUT_*`),
-    `prepack_kind` (`IO_PREPACK_*`), `prepack_pad_value` (raw fill byte), and `prepack_flags`.
-    Package ABI v4 records leave reserved[1..3] zero, which decodes as `IO_PREPACK_NONE`.
+    Fields mirror the 64-byte v6 `V6IoRecord` layout (direction/dtype/zp/ndim/arena_offset/
+    byte_size/row_stride_bytes/scale/shape0..3/name/layout/prepack_kind/prepack_pad_value/
+    prepack_flags). Legacy package trailer wire encoding helpers have been removed.
     """
-    STRUCT_FMT = "<BBBBIIIfIIII24sBBBB"
-    SIZE_BYTES = _CONTRACT_GEN.IO_BINDING_BYTES
-
     direction:        int   = IO_DIR_INPUT
     dtype:            int   = int(DType.INT8)
     zp:               int   = 0
@@ -1715,108 +1574,6 @@ class PackageIOBinding:
     prepack_kind:     int   = IO_PREPACK_NONE
     prepack_pad_value: int  = 0
     prepack_flags:    int   = 0
-
-    def pack(self) -> bytes:
-        assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
-        dt = int(self.dtype) & 0xFF
-        zp_u8 = (int(self.zp) & 0xFF) if dt == int(DType.UINT8) else (_to_s8(self.zp) & 0xFF)
-        name_bytes = str(self.name).encode("utf-8")[:24].ljust(24, b"\x00")
-        return struct.pack(
-            self.STRUCT_FMT,
-            int(self.direction) & 0xFF,
-            dt,
-            zp_u8,
-            int(self.ndim) & 0xFF,
-            int(self.arena_offset) & 0xFFFFFFFF,
-            int(self.byte_size) & 0xFFFFFFFF,
-            int(self.row_stride_bytes) & 0xFFFFFFFF,
-            float(self.scale),
-            int(self.shape0) & 0xFFFFFFFF,
-            int(self.shape1) & 0xFFFFFFFF,
-            int(self.shape2) & 0xFFFFFFFF,
-            int(self.shape3) & 0xFFFFFFFF,
-            name_bytes,
-            int(self.layout) & 0xFF,
-            int(self.prepack_kind) & 0xFF,
-            int(self.prepack_pad_value) & 0xFF,
-            int(self.prepack_flags) & 0xFF,
-        )
-
-    @classmethod
-    def unpack(cls, buf: bytes) -> "PackageIOBinding":
-        if len(buf) < cls.SIZE_BYTES:
-            raise ValueError(f"Buffer too short for PackageIOBinding ({len(buf)} < {cls.SIZE_BYTES}).")
-        fields = list(struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
-        dt = int(fields[1]) & 0xFF
-        fields[2] = _from_s8_for_dtype(fields[2], dt)
-        raw_name = fields[12]
-        fields[12] = raw_name.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
-        fields[13] = int(fields[13]) & 0xFF
-        fields[14] = int(fields[14]) & 0xFF
-        fields[15] = int(fields[15]) & 0xFF
-        fields[16] = int(fields[16]) & 0xFF
-        return cls(*fields)
-
-
-def pack_package_io_bindings(bindings: list[PackageIOBinding] | tuple[PackageIOBinding, ...]) -> bytes:
-    """Serialize a sequence of `PackageIOBinding` records into a 64-byte-aligned trailer blob."""
-    return b"".join(b.pack() for b in bindings)
-
-
-def package_trailer_layout(hdr: PackageHeader) -> tuple[int, int, int]:
-    """Canonical package layout rule shared by common / packer / emulator / C runtime / C driver.
-
-    Returns `(trailer_off, io_cnt, expected_bytes)` where
-        base_end    = max(64 + num_layers*64, weights_offset + weights_bytes, epilogue_offset + epilogue_bytes)
-        trailer_off = align_up(base_end, 64)
-        io_cnt      = hdr.reserved_u8 & 0xFF  (must be <= 127)
-        expected    = trailer_off + io_cnt * 64      (payload CRC32 covers `[64, expected)`)
-    Raises `ValueError` for >127 bindings, 32-bit overflow, or blobs overlapping the layer table.
-    """
-    layers_end = PackageHeader.SIZE_BYTES + int(hdr.num_layers) * LayerDesc.SIZE_BYTES
-    w_off, w_bytes = int(hdr.weights_offset), int(hdr.weights_bytes)
-    e_off, e_bytes = int(hdr.epilogue_offset), int(hdr.epilogue_bytes)
-    if (w_bytes != 0 and w_off < layers_end) or (e_bytes != 0 and e_off < layers_end):
-        raise ValueError("Package weights/epilogue blob overlaps the layer descriptor table.")
-    base_end = max(layers_end, w_off + w_bytes, e_off + e_bytes)
-    trailer_off = align_up(base_end, LITENPU_ALIGN_BYTES)
-    io_cnt = int(hdr.reserved_u8) & 0xFF
-    if io_cnt > PKG_MAX_IO_BINDINGS:
-        raise ValueError(f"Package declares {io_cnt} I/O bindings (max {PKG_MAX_IO_BINDINGS}).")
-    expected = trailer_off + io_cnt * PackageIOBinding.SIZE_BYTES
-    if expected > 0xFFFFFFFF:
-        raise ValueError("Package size exceeds 32-bit limit.")
-    return trailer_off, io_cnt, expected
-
-
-def package_trailer_offset(hdr: PackageHeader) -> int:
-    """Byte offset of the `PackageIOBinding` trailer (canonical rule, see `package_trailer_layout`)."""
-    return package_trailer_layout(hdr)[0]
-
-
-def package_expected_bytes(hdr: PackageHeader) -> int:
-    """Total package bytes (header + payload + trailer) covered by `[64, n)` CRC32."""
-    return package_trailer_layout(hdr)[2]
-
-
-def unpack_package_io_bindings(pkg_bytes: bytes, hdr: PackageHeader) -> list[PackageIOBinding]:
-    """Decode `hdr.reserved_u8` 64-byte `PackageIOBinding` records from a package buffer."""
-    trailer_off, count, need_bytes = package_trailer_layout(hdr)
-    if count == 0:
-        return []
-    if len(pkg_bytes) < need_bytes:
-        raise ValueError(
-            f"Package buffer too short for {count} PackageIOBinding records ({len(pkg_bytes)} < {need_bytes})."
-        )
-    return [
-        PackageIOBinding.unpack(
-            pkg_bytes[
-                trailer_off + i * PackageIOBinding.SIZE_BYTES :
-                trailer_off + (i + 1) * PackageIOBinding.SIZE_BYTES
-            ]
-        )
-        for i in range(count)
-    ]
 
 
 # Hardware Tile Descriptor -------------------------------------------------------------------------

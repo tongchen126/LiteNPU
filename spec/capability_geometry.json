@@ -91,12 +91,8 @@
   "abi": {
     "hw_abi_version": 3,
     "pkg_magic": 1313757260,
-    "pkg_abi_version": 5,
-    "pkg_abi_version_min": 4,
+    "pkg_abi_version": 6,
     "channel_epilogue_bytes": 12,
-    "package_header_bytes": 64,
-    "layer_desc_bytes": 64,
-    "io_binding_bytes": 64,
     "hw_desc_bytes": 64,
     "hw_desc_words": 16,
     "lut_bytes": 256,

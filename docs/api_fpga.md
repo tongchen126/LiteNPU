@@ -14,6 +14,24 @@ Everything here is board-independent. A target never imports the compiler, runti
 they never import a target; the only interface between the two halves is the LiteX output directory
 (`csr.csv`, `soc.json`, `hw_manifest.json`).
 
+> **Phase 4 implementation status (working tree; 2026-12-16; independently verified PASS; ready for the Phase 4 commit — no commit hash claimed):** Phase 0/1/2/3A/3B are committed
+> (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`). Phase 4 v6-only compiler/loader implementation
+> is complete and independently verified: `V-STATIC-P4` PASS zero remaining defects
+> (`build/refactor/verify/P4/static/report_r2.md`, original `report.md`; static gates
+> `git diff --check`, `gen_contracts --check`, `check_layers` 138/138/0, strict C99/key py_compile,
+> no RTL/target changes all PASS) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md`
+> and `report_r3.md`, original `report.md`; final emulator-flags delta fresh 19/19 tests 0 skips,
+> manifest SHA matches emulator, frozen `.bin` unchanged; prior fresh reused per policy: core gate
+> 238 pass + one documented opt-in `LITENPU_MATRIX_SIM` skip, R1/R2-SIM 3-tier 0-ULP 2 samples/24B,
+> required-5/full-41 matrix 3-tier 0-ULP 41/41, C mock CommandRing 0-ULP, plan budget, build matrix
+> prod/mock/kernel/RV32/boot ROM syntax; no board tests/no large `migen.sim`). Full 41/41 3-tier
+> sweep passes, required-5/W4 proxies pass, 63 test files, one documented opt-in skip. Package ABI
+> is v6-only: v4/v5/unknown versions reject before payload parsing with `LITENPU_ERR_BAD_ABI`. In
+> the Phase 4 tree the C runtime provides v6 package load/validation/info/IO/capability/admission
+> and zero-allocation binding/reloc patching; production inference execution, contexts, scheduler,
+> and BO ownership are deferred to Phase 5 (execution APIs return deterministic `-9
+> LITENPU_ERR_UNSUPPORTED_OP`).
+
 ---
 
 ## 1. Architecture contract
@@ -86,7 +104,7 @@ def add_litenpu(
 | `soc` | `SoCCore`/`SoCMini` | — | Host SoC. Needs `soc.bus` (Wishbone mode) or `soc.sdram` (native mode); CSR data width must be 32. | Non-32-bit CSR data width raises `ValueError` (`integration.py:1193`) |
 | `name` | `str` | `"litenpu"` | Module name and CSR bank prefix (`<NAME>_engine_*`, `<NAME>_cmdq_*`). | Unique in the SoC; second core is conventionally `litenpu1` … `litenpu7` |
 | `mode` | `str` | `"auto"` | DMA backend: `auto`, `native`, `wishbone`, `axi`. | Any other value raises `ValueError` |
-| `tile_m` | `int` | `16` | Output tile rows (M). | `> 0`; package ABI packs tile/simd fields as int8, so `≤ 127` (`compiler/packer.py:62`); C fallback buffers cap at 64 |
+| `tile_m` | `int` | `16` | Output tile rows (M). | `> 0`; the v6 package stores tile/simd geometry as `uint32` fields in the 40-byte `lp_hw_geometry_t` within `lp_pkg_v6_header_t` (no legacy packed header fields); hardware `CAPS1` fields are 8-bit and CPU fallback/software-HAL buffers cap tile dimensions at `LITENPU_MAX_TILE_DIM` (64) |
 | `tile_n` | `int` | `16` | Output tile columns/channels (N). | Multiple of `lanes_n`; also multiple of DMA bytes (`core/engine.py:103`) |
 | `tile_k` | `int` | `16` | Reduction depth sub-tile (K). | Multiple of `simd_k`; multiple of DMA bytes; even when `LOWBIT` |
 | `simd_k` | `int` | `8` | INT8 SIMD dot-product width per PE lane. | Clamped to `dma_bus_width // 8`; `simd_k * 8 ≤ dma_bus_width` |
@@ -235,22 +253,41 @@ matches one exactly, otherwise `+`-joined atomic block names. Note the round tri
 input string — `"CNN+LOWBIT"` and `"FULL-TRANSFORMER"` both normalize to
 `"POINTWISE+SPATIAL2D+LOWBIT"` (`0x0B`), which is not itself a preset. Compare masks, not strings.
 
-### 3.2 How required features are recorded and checked
+### 3.2 How required features and package geometry are recorded and checked
 
-1. **Compiler** stamps the mask into `PackageHeader.flags[7:0]`
-   (`required_features`, `common.py:1298`), along with `flags[15:8]` = `simd_k` the weights were packed
-   for (`0` = wildcard) and `flags[31:16]` = `required_onchip_kb`.
-2. **Hardware** reports its synthesized mask in `engine.feature_mask` (`0x40`).
-3. **Loader** rejects the package with `LITENPU_ERR_HW_CAPS_MISMATCH` when
-   `(required_features & ~hw_caps.feature_mask) != 0`, when `required_onchip_kb * 1024 >
-   hw_caps.onchip_arena_bytes`, when `pkg_simd_k` disagrees, or when tile geometry differs
-   (`driver/common/litenpu_plan_validator.c:2340-2341`, `driver/common/litenpu_runner.c:4045-4055`).
-4. **Per-layer** checks repeat the same gate, and unsupported layers fall back to CPU rather than
-   failing the graph.
+1. **Compiler** emits the v6-only package (`LITENPU_PKG_ABI_VERSION=6`; no minimum-accepted-version
+   constant). The 128-byte `lp_pkg_v6_header_t` carries **`required_features`** at offset 24 (rather than
+   legacy header flag bytes), a 40-byte `lp_hw_geometry_t` (`uint32` `tile_m`/`tile_n`/`tile_k`/`simd_k`/
+   `lanes_n`/`dma_bus_width`/`onchip_arena_bytes` plus FNV-1a64 `hash`), and a versioned section
+   directory/TLV (`EXEC_PLAN`, `TENSORS`, `STEPS`, `BUFFERS`, `TEMPLATES`, `RELOCS`, `NAMES`,
+   `CONSTANTS`) holding exactly one immutable `ExecutionPlan`. Header `flags` and reserved bytes
+   must be zero. `CONSTANTS` uses the LCP2 header/regions (weights, epilogue, params, aux, 128-byte
+   `LOP1` `OpRecord` records, 64-byte `V6IoRecord` I/O records) and `TEMPLATES` holds real 64-byte
+   `HWTileDesc` descriptors patched by `lp_reloc_t`. v4/v5/unknown ABI versions are rejected before
+   payload parsing with `LITENPU_ERR_BAD_ABI`; legacy v5 header/descriptor readers and v4/v5
+   acceptance paths are removed.
+2. **Hardware** reports its synthesized mask in `engine.feature_mask` (`0x40`) and its tile/DMA/
+   on-chip geometry in the `CAPS0`/`CAPS1`/capability registers and `csr.csv`.
+3. **Loader** (`lp_pkg_load_and_validate` / `lp_plan_validate_v6_package`,
+   `driver/common/litenpu_plan_loader.c` and `litenpu_plan_validator.c`) rejects the package with
+   `LITENPU_ERR_HW_CAPS_MISMATCH` when `(required_features & ~available_features) != 0` or when any
+   `hw_geometry` field (`tile_m`, `tile_n`, `tile_k`, `simd_k`, `lanes_n`, `dma_bus_width`,
+   `onchip_arena_bytes`) differs from device capabilities; the stored FNV-1a64 geometry hash must
+   match the fields. Admission separately rejects model-resident memory shortfalls (`NO_MEM`) or a
+   plan whose `total_onchip_bytes` exceeds on-chip capacity (`ARENA_TOO_SMALL`).
+4. **CPU fallback** is explicit in the v6 plan (`COMPUTE_CPU` steps chosen at compile time); the
+   loader does not silently fall back when a required feature bit or geometry field is missing.
 
 So a `CNN` bitstream cannot run a package compiled for `FULL`, and lowering with `--features` that
 differ from the target's `csr.csv` produces a package that the loader refuses at load time (not at the
 first wrong tile).
+
+In the Phase 4 working tree the C runtime supports v6 load, model/IO metadata, capability/geometry/
+admission validation, and zero-allocation binding/reloc patching. Production inference execution,
+context/scheduler/BO ownership, and baking are Phase 5 work; until then production execution APIs
+return deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP` (the C mock backend/default `CommandRing`
+minimal real-`HWTileDesc` 0-ULP probe is `test/test_plan_executor_serial.py`). See
+[`api_software.md`](api_software.md#5-package-binary-abi-guarantees) for the full package ABI.
 
 ---
 
@@ -262,7 +299,7 @@ inside `add_litenpu()`, exported to `csr.csv`/`hw_manifest.json`, and reconstruc
 
 | Field | Type | Default | Meaning |
 |---|---|---:|---|
-| `abi_version` | `int` | `3` | HW ABI (CSR + `HWTileDesc` layout), exposed in `CAPS0[31:24]`. Distinct from the package ABI (`5`; v4 also accepted) |
+| `abi_version` | `int` | `3` | HW ABI (CSR + `HWTileDesc` layout), exposed in `CAPS0[31:24]`. Distinct from the package ABI: v6-only (`LITENPU_PKG_ABI_VERSION=6`), with v4/v5/unknown rejected `LITENPU_ERR_BAD_ABI` |
 | `tile_m` | `int` | `16` | Output tile rows |
 | `tile_n` | `int` | `16` | Output tile columns |
 | `tile_k` | `int` | `16` | Reduction sub-tile depth |
@@ -311,9 +348,11 @@ Derived properties used throughout the ABI: `onchip_arena_kb`, `vram_bytes_lo/hi
 | `norm_max_row_bytes ∈ [256..16384]` **and** a multiple of DMA bytes | `ValueError` |
 | `resize_max_pixel_bytes ∈ [256..4096]` **and** a multiple of DMA bytes | `ValueError` |
 
-> The **package ABI** additionally encodes `tile_m/tile_n/tile_k/simd_k` as `int8` in
-> `PackageHeader`, so `max(tile_m, tile_n, tile_k, simd_k) ≤ 127` at compile time
-> (`compiler/packer.py`). `HardwareConfig.validate()` itself does not enforce this upper bound.
+> The v6 **package ABI** stores geometry as `uint32` fields in the 40-byte `lp_hw_geometry_t`
+> inside `lp_pkg_v6_header_t` (with an FNV-1a64 `hash`); there is no legacy packed tile/simd header
+> encoding. The loader validates every geometry field against device capabilities and
+> rejects mismatches with `LITENPU_ERR_HW_CAPS_MISMATCH`. `HardwareConfig.validate()` itself does
+> not enforce the hardware `CAPS1` 8-bit field / `LITENPU_MAX_TILE_DIM` (64) practical ceiling.
 
 `TileEngine` adds four more geometry checks at construction (`core/engine.py:88`):
 `dma_bus_width % (simd_k * 8) == 0`, `tile_k % dma_bytes == 0`, `tile_n % dma_bytes == 0`, and the
@@ -535,10 +574,11 @@ descriptors). `OP_SET_BASE` descriptors can update spaces `0..6` inline; space `
 - `N = 0` synthesizes no BRAM; any descriptor targeting space `7` then fails with `dma_err`.
 - Size is reported in `cmdq.status[31:16]` (`onchip_kb`) and `topology_info[31:21]`.
 - The compiler packs the highest-traffic pure-HW tensors into the arena while capacity allows
-  (`compiler/lowering_passes.py` static arena planner), marking them `AddrSpaceID.ONCHIP`; everything
-  else stays in DRAM.
-- A package that requires more on-chip capacity than synthesized is rejected at load with
-  `LITENPU_ERR_HW_CAPS_MISMATCH` (`required_onchip_kb`).
+  (`compiler/passes/arena_plan.py` static arena planner), marking them `AddrSpaceID.ONCHIP`;
+  everything else stays in DRAM.
+- A package whose v6 header `hw_geometry.onchip_arena_bytes` does not match the synthesized arena
+  is rejected with `LITENPU_ERR_HW_CAPS_MISMATCH`; admission also rejects a plan whose
+  `total_onchip_bytes` exceeds synthesized capacity with `LITENPU_ERR_ARENA_TOO_SMALL`.
 - On the software side the arena is a distinct pointer tag (`LITENPU_ONCHIP_VIRT_BASE` in
   `software/include/litenpu_hal.h`, retained production ABI/HAL header), translated to
   `(space_id = 7, 32-bit offset)` in `w15`. No DMA address word ever carries an "on-chip" address bit.
@@ -600,9 +640,11 @@ Written by `deploy/build_hw.py:144`. Top level: `version`, `output_dir`, `soc_di
 | Kernel driver | BAR0 map + `csr.csv` offsets | `driver/kernel/bus/npu_pci.c` |
 | Production PCIe boot ROM | generated CSR/memory headers | `software/pcie_boot_rom/` (archived as `pcie_boot_rom.bin`) |
 
-> **Clean-build note (Phase 3B):** bitstreams and `.pkg.bin` packages built before Phase 3B are not
-> compatible with this tree; rebuild them from the current source. Retained production `software/`
-> assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and
+> **Clean-build note (Phase 3B/Phase 4):** bitstreams and `.pkg.bin` packages built before Phase 3B
+> are not compatible with this tree; rebuild them from the current source. In the Phase 4 working
+> tree packages are v6-only: v4/v5/unknown ABI versions reject before payload parsing with
+> `LITENPU_ERR_BAD_ABI` (no legacy v5 header/reader acceptance). Retained production
+> `software/` assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and
 > `software/pcie_boot_rom/`; the `litenpu.software` package exposes only `get_include_dir()` and
 > `get_boot_rom_dir()`. Device URIs are canonical: `npu://` (Linux), `baremetal://` (bare-metal),
 > and test-only opt-in `mock://`.

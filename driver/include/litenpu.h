@@ -149,7 +149,7 @@ typedef enum {
 #define LITENPU_IO_LAYOUT_LOGICAL (4u)
 #endif
 
-/* Package ABI v5 input-prepack contract (`litenpu_io_info_t.prepack_kind`) */
+/* v6 V6IoRecord input-prepack metadata values (`litenpu_io_info_t.prepack_kind`) */
 #ifndef LITENPU_IO_PREPACK_NONE
 #define LITENPU_IO_PREPACK_NONE        (0u)
 #define LITENPU_IO_PREPACK_CH_PAD_NHWC (1u)
@@ -307,17 +307,17 @@ typedef struct {
     uint32_t shape[4];
     char     name[25];
     uint8_t  layout;
-    uint8_t  prepack_kind;      /* LITENPU_IO_PREPACK_* (0 = legacy/no prepack; v5 CH_PAD_NHWC) */
+    uint8_t  prepack_kind;      /* LITENPU_IO_PREPACK_* (v6 V6IoRecord prepack metadata) */
     uint8_t  prepack_pad_value; /* Raw fill byte for trailing prepacked channels (input zp byte) */
 } litenpu_io_info_t;
 
 typedef struct {
-    uint32_t num_layers;
-    uint32_t required_features;
-    uint64_t total_arena_bytes;
-    uint64_t onchip_arena_bytes;
-    uint32_t num_inputs;
-    uint32_t num_outputs;
+    uint32_t num_layers;          /* v6 plan step_count (lowered layers/steps) */
+    uint32_t required_features;   /* v6 package header required_features bitmask */
+    uint64_t total_arena_bytes;   /* v6 plan header total_arena_bytes */
+    uint64_t onchip_arena_bytes;  /* v6 plan header total_onchip_bytes requirement */
+    uint32_t num_inputs;          /* v6 V6IoRecord input/state-inout count */
+    uint32_t num_outputs;         /* v6 V6IoRecord output/state-inout count */
 } litenpu_model_info_t;
 
 /*

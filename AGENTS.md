@@ -31,7 +31,7 @@
    - Hardware implements a parameterizable, high-density **Output-Stationary GEMM/Conv Tile Engine** (`Unpack -> SIMD MAC Array -> INT32 Accumulator -> Requant/Activation Epilogue`) with burst DMA.
    - Changing model topology, layer sizes, or weights **only regenerates `litenpu_pkg.bin`**, never the FPGA bitstream.
 2. **Control Flow in Soft-Core (C), Dataflow Math in Hardware (Migen/LiteX)**:
-   - **Single Source of Truth (`HWFeature` in `common.py` & `load_hw_config_from_dir()`)**: Hardware capabilities are controlled via `--features <EXPR>` (default `CNN = POINTWISE | SPATIAL2D`, plus `CORE_BASE`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`), exported into `csr.csv` / `hw_manifest.json` (`LITENPU_FEATURE_MASK`), exposed in silicon via `feature_mask` CSR, and verified against `PackageHeader.required_features` (`LITENPU_ERR_HW_CAPS_MISMATCH` on incompatible bitstreams).
+   - **Single Source of Truth (`HWFeature` in `common.py` & `load_hw_config_from_dir()`)**: Hardware capabilities are controlled via `--features <EXPR>` (default `CNN = POINTWISE | SPATIAL2D`, plus `CORE_BASE`, `SEQ_TF`, `VIT`, `CNN+LOWBIT`, `FULL`), exported into `csr.csv` / `hw_manifest.json` (`LITENPU_FEATURE_MASK`), exposed in silicon via `feature_mask` CSR, and verified against the v6 package header/plan `required_features` and `hw_geometry` fingerprint (`LITENPU_ERR_HW_CAPS_MISMATCH` on incompatible bitstreams).
    - **VexRiscv C runtime** owns package loading, CRC32 & `HW_CAPS` verification, topological graph execution, tile address calculation, cache maintenance, and bit-exact CPU fallbacks whenever optional `HWFeature` blocks are synthesized out.
    - **FPGA Tile Engine (`core/`)** combines a shared compute pipeline (`SIMDPEArray` + `WeightUnpacker` `128 MAC/cycle` 2× `W4A8` + `TileAccumulator` + 8× 64-bit `RequantEpilogue` + `256B` `FUSED_LUT` + `Spatial2DUnit` + `TileTransposeUnit`) with isolated peer streaming sub-engines behind `DMAStreamMux` (`DMA2DOpEngine` for `Concat/Slice/Pad/ResizeNearest` and `NormReduceEngine` for `LayerNorm/RMSNorm/Row-Softmax`), paired with a parameterized synchronous Block RAM `OnChipArenaScratchpad` (`--onchip-arena-kb`, `0x80000000` DMA bit) and optional asynchronous high-frequency `cd_npu` (`--npu-clk-freq`, `_EngineCDCBridge` + `LiteDRAMNativePortCDC`).
 3. **Decoupled Three-Stage Deployment Pipeline (`targets/` -> `deploy/` -> `bench/`)**:
@@ -39,7 +39,8 @@
    - **File 1 — Universal Hardware Artifact Builder (`deploy/build_hw.py`)**: Runs any board target script (or reuses `--soc-dir`) to generate FPGA bitstreams (`fpga.bit`, SPI `fpga.bin`), ROM `bios.bin`, optional production PCIe boot ROM (`pcie_boot_rom.bin`), `csr.csv`, and `hw_manifest.json`.
    - **File 2 — Deployment Bundle Generator (`deploy/bundle.py`)**: Combines bitstream + optional BIOS/production boot ROM + `csr.csv` + ONNX/`.pkg.bin` models (+ optional staged input payload) into a standalone, board-ready directory (`fpga.bit`, `fpga.bin`, `bios.bin`, `pcie_boot_rom.bin` when present, `csr.csv`, `payload.bin`, `models/*`, `bundle_manifest.json`) and prints copy-pasteable manual debug/UART helper commands (`python3 deploy/transport.py commands --dir <bundle>`).
    - **File 3 — Deployment Verification & Performance Runner (`bench/run_hw_test.py`)**: Validates a deployment bundle (`bundle_manifest.json` artifacts, hardware capability metadata, reconstructed `GoldenTileEmulator` outputs), optionally programs `fpga.bit` into volatile SRAM with `--load`, and records preflight/cycle/GOPS telemetry for canonical production URIs (`npu://`, `baremetal://`; test-only opt-in `mock://` requires `--allow-mock`).
-   - **Phase 3B clean-build contract**: Phase 3A is committed at `1cbdef5`; Phase 3B cleanup and independent verification are complete (`V-STATIC-P3B` PASS zero remaining defects, `build/refactor/verify/P3B/static/report_r2.md`; `V-SIM-P3B` PASS, `build/refactor/verify/P3B/sim/report_r2.md` with prior full PASS `build/refactor/verify/P3B/sim/report.md`), and Phase 3B is ready for the Phase 3B commit (no commit hash claimed). Phase 4 remains the v6-only compiler/loader switch + v4/v5 accept-path removal + real-HWTileDesc C mock backend/CommandRing 0-ULP hard gate. Clean tree has no backward compatibility with pre-3B bitstreams or `.pkg.bin` packages (rebuild both). Only canonical URIs (`npu://`, `baremetal://`, test-only opt-in `mock://`) are accepted. Retained production `software/` assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and `software/pcie_boot_rom/`; `litenpu.software` exposes only `get_include_dir()` / `get_boot_rom_dir()`.
+   - **Phase 3B clean-build contract (committed at `3696a2a`)**: Phase 0/1/2/3A/3B are committed (`899b0ec`/`126679b`/`1b68961`/`1cbdef5`/`3696a2a`); Phase 3B cleanup and independent verification are complete (`V-STATIC-P3B` PASS zero remaining defects, `build/refactor/verify/P3B/static/report_r2.md`; `V-SIM-P3B` PASS, `build/refactor/verify/P3B/sim/report_r2.md` with prior full PASS `build/refactor/verify/P3B/sim/report.md`). Clean tree has no backward compatibility with pre-3B bitstreams or `.pkg.bin` packages (rebuild both). Only canonical URIs (`npu://`, `baremetal://`, test-only opt-in `mock://`) are accepted. Retained production `software/` assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and `software/pcie_boot_rom/`; `litenpu.software` exposes only `get_include_dir()` / `get_boot_rom_dir()`.
+   - **Phase 4 status (implementation complete and independently verified PASS; ready for the Phase 4 commit — no commit hash claimed)**: package ABI is now **v6-only** (single version, `LITENPU_PKG_ABI_VERSION=6`, no `PKG_ABI_VERSION_MIN`; v4/v5/unknown and removed `PackageHeader`/v5 trailer/prepack/layout64/`serialize_package` paths are cleanly rejected with `LITENPU_ERR_BAD_ABI`). Compiler emits full v6 plans (LCP2 `CONSTANTS` with 128B `LOP1` `OpRecord` + 64B `V6IoRecord`, canonical tensors/buffers/accesses, real 64B `HWTileDesc` templates with width32 relocs and width64 `OP_SET_BASE`, conflict-derived waits, `hw_geometry`/`source_op_index`/`NAMES`, single plan, `pipe_depth=0`), uses the explicit `compiler/passes/*` pipeline (`LoweringContext`/`PassDiagnostics`), diagnostics schema v1 + `--strict-hw`/`--json-diagnostics`/`--diagnostics-json`, and a clean-room v6 package-only numpy oracle (`compiler/emulator.py`). The C runtime has a zero-allocation v6 loader/binder (`driver/common/litenpu_plan_loader.c/.h`) for load/info/IO/capability/admission and clean-ABI rejects; production execution APIs deterministically return `-9 LITENPU_ERR_UNSUPPORTED_OP` pending Phase 5. The Phase 4 hard gate exercises real `HWTileDesc` templates through the C mock backend/default `CommandRing` (`test/test_plan_executor_serial.py`, minimal Phase 4 subset; full serial executor/context/scheduler is Phase 5). Independent verification PASSED: `V-STATIC-P4` zero remaining defects (`build/refactor/verify/P4/static/report_r2.md`, original `report.md`; static gates `git diff --check`, `gen_contracts --check`, `check_layers` 138/138/0, strict C99/key py_compile, no RTL/target changes all PASS) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`, original `report.md`; final emulator-flags delta fresh 19/19 tests 0 skips, manifest SHA matches emulator, frozen `.bin` unchanged; prior fresh reused per policy: core gate 238 pass + one documented opt-in `LITENPU_MATRIX_SIM` skip, R1/R2-SIM 3-tier 0-ULP 2 samples/24B, required-5/full-41 matrix 3-tier 0-ULP 41/41, C mock CommandRing 0-ULP, plan budget, build matrix prod/mock/kernel/RV32/boot ROM syntax; no board tests/no large `migen.sim`). Full 41/41 3-tier sweep passes, required-5/W4 proxies pass, 63 root `test/test_*.py` files, one documented opt-in skip; implementation/verification evidence under `build/refactor/P4/` and `build/refactor/verify/P4/`; ready for the Phase 4 commit (no commit hash claimed).
 4. **High-Bandwidth Memory Access Discipline**:
    - **Never** attach production tensor DMA solely to 32-bit Wishbone (`~40–80 MiB/s`). In DDR SoCs, allocate dedicated `LiteDRAMNativePort`s via `self.sdram.crossbar.get_port()` (`128-bit` on 32-bit DDR2 @ 100 MHz -> `~1.35 GiB/s` measured) with `fifo_depth >= 32` on `LiteDRAMDMAReader` and `fifo_buffered=False` on `LiteDRAMDMAWriter`.
    - **Native Port Base Offset**: CPU Wishbone sees `MAIN_RAM` at `0x40000000`, whereas `LiteDRAMNativePort` starts at byte offset `0x00000000` (`dram_offset = cpu_phys_addr - MAIN_RAM_BASE`). Wait for both command done AND write-FIFO drain (`~writer.fifo.source.valid`) before signaling tile `done`.
@@ -58,16 +59,26 @@ LiteNPU/                                    # Package root (`import litenpu`)
 ├── pyproject.toml                          # Setuptools build config
 ├── setup.py                                # Flat package mapping (`package_dir={"litenpu": "."}`)
 ├── __init__.py                             # Top-level exports (`litenpu`)
-├── common.py                               # Shared DType/OpType/ActType enums, 64B ABI structs, fixed-point math
-├── compiler/                               # [U1-U3] `litenpu.compiler`: ONNX QDQ -> IR -> lowering -> pkg -> emulator
+├── common.py                               # Shared DType/OpType/ActType enums, HWTileDesc/epilogue/IO metadata, fixed-point math
+├── compiler/                               # [U1-U3] `litenpu.compiler`: ONNX QDQ -> IR -> passes -> v6 plan/package -> emulator
 │   ├── __init__.py
 │   ├── ir.py
-│   ├── frontend_onnx.py                    # ONNX QDQ/QLinear/W4A8 orchestrator & backward-compatible facade
+│   ├── frontend_onnx.py                    # ONNX QDQ/QLinear/W4A8 orchestrator facade
 │   ├── onnx_frontend/                      # Modular operator-family ONNX parsers, context & IR evaluator
+│   ├── lowering_context.py                 # `LoweringContext`/`PassDiagnostics` explicit pass-pipeline context
+│   ├── passes/                             # 11 explicit pass modules (entry_binding, layout_normalize, pad_elimination, concat_slice, transpose, weight_plan, arena_plan, fallback_diagnostics, program_emit, pipeline, __init__)
 │   ├── lowering.py                         # Tile blocking, weight packing & `LayerDesc` lowering
-│   ├── lowering_passes.py                  # Pre-lowering graph passes, HW predicates & static arena planner
-│   ├── packer.py
-│   ├── emulator.py
+│   ├── lowering_passes.py                  # Facade over explicit passes, HW predicates, metadata constraints & arena planning
+│   ├── layout_normalize.py                 # Full v6 canonical layout normalization + LCP2/OpRecord/IO builders
+│   ├── plan_ir.py                          # NormalizedPlanIR / normalized layout IR
+│   ├── plan_emitter.py                     # Real 64B HWTileDesc templates, width32/64 relocs, waits/accesses emitter
+│   ├── plan_builder.py                     # v6 plan/package builder (LCP2 CONSTANTS, single ExecutionPlan)
+│   ├── plan_payload.py                     # LCP2/OpRecord/V6IoRecord/HWTileDesc wire payloads
+│   ├── plan_schema.py                      # Frozen v6 schema/parser/validator + reloc apply
+│   ├── geometry.py / capabilities.py       # Single-source geometry/capability rules
+│   ├── diagnostics.py / compiler_diagnostics.py  # Schema v1 diagnostics, padded-op stats, constraints, `--strict-hw`
+│   ├── packer.py                           # v6-only compiler API, metadata, C header
+│   ├── emulator.py                         # Clean-room v6 package-only numpy oracle
 │   └── cli.py                              # Standalone compiler script (`python3 compiler/cli.py`)
 ├── core/                                   # [U4] `litenpu.core`: Modular Migen/LiteX compute datapath & sub-engines
 │   ├── __init__.py
@@ -130,10 +141,12 @@ LiteNPU/                                    # Package root (`import litenpu`)
 └── test/                                   # Canonical unit tests & reusable 0-ULP verification harness (`test/README.md`)
     ├── README.md                           # `test/` vs `bench/` boundary, file map, tiered commands & Stage B cookbook
     ├── verify_harness.py                   # Parameterized multi-tier CLI (`python3 test/verify_harness.py`)
-    ├── harness/                            # Reusable canonical `ir`/`emulator`/`mockplan` 0-ULP harness
-    ├── pkg_compiler/                       # Compatibility re-export shim of `litenpu.compiler` for v4 package test harnesses
-    ├── c_fixtures/                         # C11 ABI layout checks & mock LiteX headers
-    └── test_*.py                           # Canonical ABI, Compiler, Core RTL, DMA, Runtime, SoC, v4 & E2E Matrix suites
+    ├── harness/                            # Reusable canonical `ir`/`emulator`/`mockplan` v6 0-ULP harness
+    ├── golden/                             # Frozen v6 numpy-oracle golden corpus + explicit `--refreeze` workflow
+    ├── model_matrix/                       # Feature-compatibility matrix (v6 3-tier verifier/runner/tests)
+    ├── profiling/                          # Static structural/catalog/adapter/bare-metal profiling helpers
+    ├── c_fixtures/                         # C11 ABI layout checks, mock LiteX headers, Phase 3A/4 v6 loader & mock-CommandRing probes
+    └── test_*.py                           # 63 canonical unittest suites (v6 ABI/compiler/oracle/loader/harness, Phase 4 suites, RTL/DMA/Runtime/SoC/E2E)
 ```
 
 ---
@@ -150,10 +163,16 @@ LiteNPU/                                    # Package root (`import litenpu`)
    # Canonical offline unit + RTL regression suite (never scans untracked `test/stage/`)
    python3 -m unittest discover -s test -v
 
-   # Canonical host 0-ULP harness tiers (`ir`, `emulator`, `mockplan`; mockplan covers Phase 3A R1 GEMM plans)
+   # Canonical host 0-ULP harness tiers (`ir`, `emulator`, `mockplan`; mockplan covers full v6 plans)
    python3 test/verify_harness.py --tiers ir,emulator,mockplan --models micro_gemm_odd_m1 \
      --features FULL --work-dir build/harness_run
    ```
+   **Test economy & test-agent discipline (user directive, all future phases)**:
+   - Never rerun the same test across agents/steps if the files/targets it covers have not changed since the last green run; cite the prior log and covered-file hash/diff scope instead.
+   - Implementation/migration agents run only the minimal affected tests for the files they changed (once), with logs under `build/`; do not dispatch redundant standalone test-only agents per work package. Keep test-file migration inside bounded implementation WPs where possible.
+   - Full/matrix verification runs only once at phase end via independent `V-STATIC-Pn`/`V-SIM-Pn`. `V-SIM` must start from a test-target → last-green-log + covered-files/hash evidence registry: reuse prior green evidence for unchanged covered files (label reused-with-hash), and fresh-run only tests affected by files changed since their last green run plus mandatory phase hard gates not yet fresh on the final tree.
+   - After a defect fix, do delta re-verification only on affected tests/gates; only widen scope when changed modules touch previously uncovered paths. Reports must separate fresh vs reused-with-hash vs skipped (with reason); missing tools/boards must never be reported as fresh PASS.
+   - No slow large-graph multi-sample `migen.sim`; no board-level tests before Phase 8 `V-HW-FINAL`.
 4. **Workspace Hygiene**: Never commit generated `.onnx`, `.bin`, `build/`, or Vivado logs; write all test, cache, and build artifacts under relative `build/` (gitignored, via `LITENPU_BUILD_DIR` / `common.get_build_dir()`).
 5. **Hardware Safety**: Never modify external LiteX ecosystem repos or parent `boards/`; never write SPI flash (`--flash`) unless explicitly requested — always use volatile SRAM `--load`.
 6. **No Hardcoded Absolute Paths**: Never hardcode absolute home/workspace, temporary, or system-binary paths in Python, shell scripts, tests, or docs; define environment defaults in `env.sh` (sourced in shell or loaded via `common.py` helpers / `shutil.which` / `sys.executable`), and use relative `build/` (or `$LITENPU_BUILD_DIR`) for all work, cache, and test directories.

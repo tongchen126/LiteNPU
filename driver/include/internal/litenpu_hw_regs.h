@@ -409,56 +409,6 @@ typedef enum {
 #define LITENPU_IO_DIR_STATE_INOUT         2u
 #endif
 
-#ifndef LITENPU_LAYER_SPACE_IN_ONCHIP
-#define LITENPU_LAYER_SPACE_IN_ONCHIP      (1u << 13)
-#define LITENPU_LAYER_SPACE_IN2_ONCHIP     (1u << 14)
-#define LITENPU_LAYER_SPACE_OUT_ONCHIP     (1u << 15)
-#endif
-
-#ifndef LITENPU_LAYER_FLAG_HW_ACCEL
-#define LITENPU_LAYER_FLAG_HW_ACCEL        (1u << 0)
-#define LITENPU_LAYER_FLAG_PER_CHANNEL_REQ (1u << 1)
-#define LITENPU_LAYER_FLAG_IM2COL_NEEDED   (1u << 2)
-#define LITENPU_LAYER_FLAG_IN_PLACE_ALIAS  (1u << 3)
-#define LITENPU_LAYER_FLAG_FUSED_LUT       (1u << 4)
-#define LITENPU_LAYER_FLAG_STRIDED_IN      (1u << 5)
-#define LITENPU_LAYER_FLAG_STRIDED_OUT     (1u << 6)
-#define LITENPU_LAYER_FLAG_BROADCAST_IN2   (1u << 7)
-#define LITENPU_LAYER_FLAG_ASYM_WEIGHT_ZP  (1u << 8)
-#define LITENPU_LAYER_FLAG_GROUP_QUANT     (1u << 9)
-#define LITENPU_LAYER_FLAG_TRANSPOSE_B     (1u << 10)
-#define LITENPU_LAYER_FLAG_SPATIAL_IM2COL  (1u << 11)
-#define LITENPU_LAYER_FLAG_PAD64_IN        (1u << 12)
-#define LITENPU_LAYER_FLAG_PAD64_OUT       (1u << 13)
-#define LITENPU_LAYER_FLAG_TILE_BLOCKED_IN  (1u << 14)
-#define LITENPU_LAYER_FLAG_TILE_BLOCKED_OUT (1u << 15)
-#endif
-
-#ifndef LITENPU_R0_PAD64_IN2
-#define LITENPU_R0_PAD64_IN2               (1u << 0)
-#endif
-#ifndef LITENPU_SOFTMAX_R0_CAUSAL_MASK
-#define LITENPU_SOFTMAX_R0_CAUSAL_MASK     (1u << 0)
-#endif
-#ifndef LITENPU_GATHER_R0_WEIGHT_TABLE
-#define LITENPU_GATHER_R0_WEIGHT_TABLE     (1u << 0)
-#define LITENPU_GATHER_R0_CONST_INDICES    (1u << 1)
-#endif
-#ifndef LITENPU_TRANSPOSE_SUBOP_MAT2D
-#define LITENPU_TRANSPOSE_SUBOP_MAT2D      0u
-#define LITENPU_TRANSPOSE_SUBOP_SWAP_MID   1u
-#endif
-#ifndef LITENPU_SUBFLAG_IN2_UINT8
-#define LITENPU_SUBFLAG_IN2_UINT8          (1u << 0)
-#define LITENPU_SUBFLAG_STRIDED_IN2        (1u << 1)
-#define LITENPU_SUBFLAG_PRE_LUT_UINT8      (1u << 2)
-#define LITENPU_SUBFLAG_POOL_EXCLUDE_PAD   (1u << 3)
-#define LITENPU_SUBFLAG_AXIS_H             (1u << 4)
-#define LITENPU_SUBFLAG_AXIS_W             (1u << 5)
-#define LITENPU_SUBFLAG_FLAT_STREAM        (1u << 6)
-#define LITENPU_SUBFLAG_DECONV_INTERLEAVE  (1u << 7)
-#endif
-
 /* Fused activation / clamp modes (matches `litenpu.common.ActType`) */
 #ifndef LITENPU_ACT_T_DEFINED
 #define LITENPU_ACT_T_DEFINED

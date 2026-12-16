@@ -65,6 +65,22 @@ def _pad64_row_stride_config(
     return row_bytes
 
 
+class GeometryRuleError(ValueError):
+    """Structured deterministic geometry/group-size validation error (`ValueError` subclass)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "HW_CAPS_MISMATCH",
+        constraint: str = "UNSUPPORTED_GEOMETRY",
+    ) -> None:
+        super().__init__(message)
+        self.code = str(code)
+        self.reason_code = self.code
+        self.constraint = str(constraint)
+
+
 # Geometry Rule Container --------------------------------------------------------------------------
 
 @dataclass(frozen=True, init=False)
@@ -376,16 +392,21 @@ def geometry_for_hw(hw_config: HardwareConfig | GeometryRules) -> GeometryRules:
         raise TypeError(
             f"geometry_for_hw expects HardwareConfig or GeometryRules, got {type(hw_config).__name__}."
         )
-    hw_config.validate()
-    return GeometryRules(
-        tile_m        = hw_config.tile_m,
-        tile_n        = hw_config.tile_n,
-        tile_k        = hw_config.tile_k,
-        simd_k        = hw_config.simd_k,
-        lanes_n       = hw_config.lanes_n,
-        dma_bus_width = hw_config.dma_bus_width,
-        num_engines   = hw_config.num_engines,
-    )
+    try:
+        hw_config.validate()
+        return GeometryRules(
+            tile_m        = hw_config.tile_m,
+            tile_n        = hw_config.tile_n,
+            tile_k        = hw_config.tile_k,
+            simd_k        = hw_config.simd_k,
+            lanes_n       = hw_config.lanes_n,
+            dma_bus_width = hw_config.dma_bus_width,
+            num_engines   = hw_config.num_engines,
+        )
+    except GeometryRuleError:
+        raise
+    except ValueError as exc:
+        raise GeometryRuleError(str(exc), code="HW_CAPS_MISMATCH", constraint="UNSUPPORTED_GEOMETRY") from exc
 
 
 def validate_geometry(hw_config: HardwareConfig | GeometryRules) -> GeometryRules:
@@ -405,7 +426,7 @@ def _resolve_group_tile_k(
     return _require_int("tile_k", tile_k, minimum=1)
 
 
-def validate_group_size(
+def _validate_group_size_impl(
     group_size: int,
     tile_k: int | GeometryRules | HardwareConfig | None = None,
     *,
@@ -462,6 +483,33 @@ def validate_group_size(
             f"group_size ({gs}) must be in {LOWBIT_GROUP_SIZES} and a multiple of tile_k ({tk})."
         )
     return gs
+
+
+def validate_group_size(
+    group_size: int,
+    tile_k: int | GeometryRules | HardwareConfig | None = None,
+    *,
+    geometry: GeometryRules | None = None,
+    hw_config: HardwareConfig | None = None,
+    w_dtype: DType | int | None = None,
+    allow_zero: bool = False,
+) -> int:
+    """Validate a W4A8 `GROUP_QUANT` group size against the target `tile_k` (structured errors)."""
+    try:
+        return _validate_group_size_impl(
+            group_size,
+            tile_k,
+            geometry=geometry,
+            hw_config=hw_config,
+            w_dtype=w_dtype,
+            allow_zero=allow_zero,
+        )
+    except GeometryRuleError:
+        raise
+    except ValueError as exc:
+        msg = str(exc)
+        code = "UNSUPPORTED_DTYPE" if "INT4/UINT4" in msg else "HW_CAPS_MISMATCH"
+        raise GeometryRuleError(str(exc), code=code, constraint="UNSUPPORTED_GROUP_SIZE") from exc
 
 
 def group_ktiles(
@@ -550,6 +598,7 @@ __all__ = [
     "Geometry",
     "geometry_for_hw",
     "validate_geometry",
+    "GeometryRuleError",
     "tensor_root_stride",
     "validate_group_size",
     "validate_w4_group_size",

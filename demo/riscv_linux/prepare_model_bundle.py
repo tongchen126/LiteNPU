@@ -318,26 +318,29 @@ def prepare_model_bundle(
         model_name = src.stem
         if src.name.endswith(".pkg.bin") or src.suffix.lower() == ".bin":
             raw_pkg = src.read_bytes()
-            hdr, _, _, _ = parse_package(raw_pkg)
-            if (hdr.tile_m, hdr.tile_n, hdr.tile_k) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
+            parsed = parse_package(raw_pkg)
+            geom = parsed.hw_geometry
+            if (int(geom.tile_m), int(geom.tile_n), int(geom.tile_k)) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
                 raise ValueError(
-                    f"Pre-compiled package tile ({hdr.tile_m}, {hdr.tile_n}, {hdr.tile_k}) != "
+                    f"Pre-compiled package tile ({geom.tile_m}, {geom.tile_n}, {geom.tile_k}) != "
                     f"target hardware tile ({hw_cfg.tile_m}, {hw_cfg.tile_n}, {hw_cfg.tile_k})."
                 )
-            if hdr.simd_k != 0 and hdr.simd_k != hw_cfg.simd_k:
+            if int(geom.simd_k) != 0 and int(geom.simd_k) != hw_cfg.simd_k:
                 raise ValueError(
-                    f"Pre-compiled package simd_k={hdr.simd_k} != target hardware simd_k={hw_cfg.simd_k}."
+                    f"Pre-compiled package simd_k={geom.simd_k} != target hardware simd_k={hw_cfg.simd_k}."
                 )
-            missing_feats = int(hdr.required_features) & ~int(hw_cfg.features)
+            req_feats = int(parsed.required_features)
+            missing_feats = req_feats & ~int(hw_cfg.features)
             if missing_feats != 0:
                 raise ValueError(
-                    f"Pre-compiled package requires features 0x{int(hdr.required_features):02x}, "
+                    f"Pre-compiled package requires features 0x{req_feats:02x}, "
                     f"missing 0x{missing_feats:02x} on target (0x{int(hw_cfg.features):02x})."
                 )
-            if int(hdr.required_onchip_kb) * 1024 > int(hw_cfg.onchip_arena_bytes):
+            required_onchip_bytes = int(parsed.plan_header.total_onchip_bytes)
+            if required_onchip_bytes > int(hw_cfg.onchip_arena_bytes):
                 raise ValueError(
-                    f"Pre-compiled package requires {int(hdr.required_onchip_kb)} KiB on-chip arena, "
-                    f"exceeding target {int(hw_cfg.onchip_arena_bytes) // 1024} KiB."
+                    f"Pre-compiled package requires {required_onchip_bytes} B on-chip arena, "
+                    f"exceeding target {int(hw_cfg.onchip_arena_bytes)} B."
                 )
             if src != pkg_out.resolve():
                 shutil.copyfile(src, pkg_out)
@@ -397,7 +400,7 @@ def prepare_model_bundle(
     info = {
         "model_name":        model_name,
         "features":          hw_cfg.features_expr,
-        "required_features": HWFeature.format_expr(int(emu.header.flags) & 0xFF),
+        "required_features": HWFeature.format_expr(int(emu.pkg_header.required_features) & 0xFF),
         "num_samples":       int(num_samples),
         "num_inputs":        int(num_in),
         "num_outputs":       int(num_out),

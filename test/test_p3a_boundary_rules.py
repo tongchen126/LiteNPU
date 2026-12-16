@@ -34,6 +34,13 @@ _NEW_PHASE3B_RULES = (
     "legacy_path_reintroduced",
 )
 
+_NEW_PHASE4_RULES = (
+    "loader_layout_derivation",
+    "oracle_independence_import",
+    "legacy_pkg_abi_version_min",
+    "legacy_v5_package_surface",
+)
+
 _LEGACY_BAN_RULES = (
     "production_legacy_lxsl_reference",
     *_NEW_PHASE3B_RULES,
@@ -101,13 +108,15 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
         self.assertLessEqual(len(baseline_entries), 50)
 
         summary = result.summary()
-        for rule in (*_NEW_PHASE3A_RULES, *_NEW_PHASE3B_RULES):
+        for rule in (*_NEW_PHASE3A_RULES, *_NEW_PHASE3B_RULES, *_NEW_PHASE4_RULES):
             self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)
         self.assertEqual(
             [
                 v.to_dict()
                 for v in result.findings
-                if v.rule in (*_NEW_PHASE3A_RULES, *_NEW_PHASE3B_RULES)
+                if v.rule in (
+                    *_NEW_PHASE3A_RULES, *_NEW_PHASE3B_RULES, *_NEW_PHASE4_RULES
+                )
             ],
             [],
         )
@@ -133,6 +142,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             baseline_rules.isdisjoint(_NEW_PHASE3B_RULES),
             f"new Phase 3B rules must not be baselined: "
             f"{sorted(baseline_rules.intersection(_NEW_PHASE3B_RULES))}",
+        )
+        self.assertTrue(
+            baseline_rules.isdisjoint(_NEW_PHASE4_RULES),
+            f"new Phase 4 rules must not be baselined: "
+            f"{sorted(baseline_rules.intersection(_NEW_PHASE4_RULES))}",
         )
         self.assertNotIn(
             "production_legacy_lxsl_reference",
@@ -173,6 +187,14 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 self.assertTrue(cl.is_phase3a_source_scan_target(rel))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_LAYOUT_C_REL))
         self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE3A_VALIDATOR_C_REL))
+        self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE4_LOADER_C_REL))
+        self.assertTrue(cl.is_phase3a_source_scan_target(cl.PHASE4_LOADER_HEADER_REL))
+        self.assertTrue(
+            cl.is_phase3a_approved_layout_plan_module(cl.PHASE4_LOADER_C_REL)
+        )
+        self.assertTrue(
+            cl.is_phase3a_approved_layout_plan_module(cl.PHASE4_LOADER_HEADER_REL)
+        )
 
         for rel in (
             "doc/COMPATIBILITY.md",
@@ -194,6 +216,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 )
                 self.assertEqual(
                     cl.scan_layout_primitive_ownership(rel, text), [], rel
+                )
+        for rel in sorted(cl.PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS):
+            with self.subTest(loader=rel):
+                self.assertEqual(
+                    cl.scan_loader_no_layout_derivation(rel, _read_repo(rel)), []
                 )
         self.assertFalse(
             cl.is_phase3a_approved_layout_plan_module("compiler/lowering.py")
@@ -886,7 +913,7 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             )
 
     def test_07_new_rule_violations_never_baselined(self):
-        new_rules = set(_NEW_PHASE3A_RULES)
+        new_rules = set(_NEW_PHASE3A_RULES) | set(_NEW_PHASE4_RULES)
         legacy_rules = set(_LEGACY_BAN_RULES)
         for entry in self.baseline.get("exceptions", []):
             if isinstance(entry, dict):
@@ -903,6 +930,11 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "compiler/plan_builder.py": (
                 "def layout_normalize():\n    return None\n"
             ),
+            "compiler/emulator.py": (
+                "from litenpu.compiler import plan_schema\n"
+            ),
+            "compiler/v5_probe.py": "PackageHeader = 1\n",
+            "tools/abi_probe.py": "MIN = LITENPU_PKG_ABI_VERSION_MIN\n",
             "driver/include/internal/litenpu_reloc.h": (
                 "typedef void (*lp_callback_t)(void);\n"
             ),
@@ -910,6 +942,12 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "driver/include/internal/litenpu_plan.h": (
                 "int lp_layout_transpose(const void *s, const void *sd, "
                 "void *d, const void *dd);\n"
+            ),
+            "driver/common/litenpu_plan_loader.c": (
+                '#include "compiler/lowering.h"\n'
+                "int probe(void) {\n"
+                "    return compute_stride(4, 8);\n"
+                "}\n"
             ),
             "driver/common/litenpu_plan_validator.c": (
                 '#include "compiler/lowering.h"\n'
@@ -1404,6 +1442,9 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             driver/backends/backend_linux_uio.c
             driver/backends/backend_pcie.c
             test/c_fixtures/embedded_model_smoke.c
+            test/c_fixtures/pkg_header_check.c
+            test/pkg_compiler/__init__.py
+            test/test_runtime_u6.py
             test/profiling/c_sw.py
             test/profiling/driver_probe.c
             test/profiling/driver_probe.py
@@ -1455,6 +1496,9 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             "software/include/litenpu_scheduler.h": "#define Y 1\n",
             "test/baremetal_lxsl/firmware/main.c": "int main(void) { return 0; }\n",
             "test/c_fixtures/embedded_model_smoke.c": "int placeholder;\n",
+            "test/c_fixtures/pkg_header_check.c": "int placeholder;\n",
+            "test/pkg_compiler/__init__.py": "PLACEHOLDER = 1\n",
+            "test/test_runtime_u6.py": "PLACEHOLDER = 1\n",
             "test/profiling/c_sw.py": "PLACEHOLDER = 1\n",
             "test/profiling/driver_probe.c": "int placeholder;\n",
             "test/profiling/driver_probe.py": "PLACEHOLDER = 1\n",
@@ -1491,6 +1535,9 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
                 "software/include/litenpu_scheduler.h",
                 "test/baremetal_lxsl/firmware/main.c",
                 "test/c_fixtures/embedded_model_smoke.c",
+                "test/c_fixtures/pkg_header_check.c",
+                "test/pkg_compiler/__init__.py",
+                "test/test_runtime_u6.py",
                 "test/profiling/c_sw.py",
                 "test/profiling/driver_probe.c",
                 "test/profiling/driver_probe.py",
@@ -1552,6 +1599,447 @@ class TestPhase3ABoundaryRules(unittest.TestCase):
             ),
             [],
         )
+
+
+    def test_13_phase4_v6_only_clean_build_rules(self):
+        baseline_rules = {
+            entry.get("rule")
+            for entry in self.baseline.get("exceptions", [])
+            if isinstance(entry, dict)
+        }
+        self.assertTrue(
+            baseline_rules.isdisjoint(_NEW_PHASE4_RULES),
+            f"new Phase 4 rules must not be baselined: "
+            f"{sorted(baseline_rules.intersection(_NEW_PHASE4_RULES))}",
+        )
+
+        for rel in (
+            "compiler/lowering_context.py",
+            "compiler/passes/pipeline.py",
+            "compiler/plan_ir.py",
+            "compiler/plan_emitter.py",
+            "compiler/compiler_diagnostics.py",
+            "driver/common/litenpu_plan_loader.c",
+            "driver/include/internal/litenpu_plan_loader.h",
+            "common.py",
+            "tools/gen_contracts.py",
+            "spec/capability_geometry.json",
+        ):
+            with self.subTest(included=rel):
+                self.assertTrue(cl.is_phase4_v6_only_scan_target(rel), rel)
+        for rel in (
+            "test/test_probe.py",
+            "test/c_fixtures/negative_headers.c",
+            "test/README.md",
+            "doc/history.md",
+            "docs/guide.md",
+            "README.md",
+            "AGENTS.md",
+            "build/generated.py",
+            "tools/check_layers.py",
+            "tools/architecture_baseline.json",
+        ):
+            with self.subTest(excluded=rel):
+                self.assertFalse(cl.is_phase4_v6_only_scan_target(rel), rel)
+
+        version_cases = (
+            (
+                "driver/probe.h",
+                "#define LITENPU_PKG_ABI_VERSION_MIN 4u\n",
+                "LITENPU_PKG_ABI_VERSION_MIN",
+            ),
+            (
+                "driver/probe.h",
+                "#define LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED 4u\n",
+                "LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED",
+            ),
+            (
+                "compiler/probe.py",
+                "MIN_VERSION = PKG_ABI_VERSION_MIN\n",
+                "PKG_ABI_VERSION_MIN",
+            ),
+            (
+                "tools/probe.py",
+                'KEY = "pkg_abi_version_min"\n',
+                "pkg_abi_version_min",
+            ),
+            (
+                "spec/capability_geometry.json",
+                '{"abi": {"pkg_abi_version_min": 4}}\n',
+                "pkg_abi_version_min",
+            ),
+        )
+        for rel, source, expected_symbol in version_cases:
+            with self.subTest(version_case=expected_symbol, rel=rel):
+                hits = cl.scan_phase4_v6_only_references(rel, source)
+                self.assertTrue(hits, source)
+                self.assertTrue(
+                    all(v.rule == "legacy_pkg_abi_version_min" for v in hits),
+                    hits,
+                )
+                self.assertIn(expected_symbol, {v.symbol for v in hits})
+                self._assert_deterministic(hits)
+
+        py_v5_tokens = (
+            "PackageHeader",
+            "serialize_package",
+            "package_trailer_layout",
+            "package_expected_bytes",
+            "package_trailer_offset",
+            "pack_package_io_bindings",
+            "unpack_package_io_bindings",
+        )
+        for token in py_v5_tokens:
+            for source in (
+                f"{token} = None\n",
+                f'VALUE = "{token}"\n',
+                f"from litenpu.compiler import {token}\n",
+            ):
+                with self.subTest(py_v5=token, source=source.strip()):
+                    hits = cl.scan_phase4_v6_only_references(
+                        "compiler/probe.py", source
+                    )
+                    self.assertTrue(hits, source)
+                    self.assertTrue(
+                        all(
+                            v.rule == "legacy_v5_package_surface" for v in hits
+                        ),
+                        hits,
+                    )
+                    self.assertIn(token, {v.symbol for v in hits})
+                    self._assert_deterministic(hits)
+
+        c_v5_tokens = (
+            "litenpu_pkg_layout64",
+            "litenpu_pkg_header_t",
+            "litenpu_layer_desc_t",
+            "litenpu_pkg_io_binding_t",
+            "LITENPU_PKG_HEADER_BYTES",
+            "LITENPU_LAYER_DESC_BYTES",
+            "LITENPU_PKG_IO_BINDING_BYTES",
+        )
+        for token in c_v5_tokens:
+            for rel in ("driver/probe.c", "driver/probe.h", "software/probe.h"):
+                source = (
+                    f"#define {token} 1u\n"
+                    if token.isupper()
+                    else f"{token} legacy_value;\n"
+                )
+                with self.subTest(c_v5=token, rel=rel):
+                    hits = cl.scan_phase4_v6_only_references(rel, source)
+                    self.assertTrue(hits, source)
+                    self.assertTrue(
+                        all(
+                            v.rule == "legacy_v5_package_surface" for v in hits
+                        ),
+                        hits,
+                    )
+                    self.assertIn(token, {v.symbol for v in hits})
+                    self._assert_deterministic(hits)
+
+        benign_cases = (
+            ("compiler/probe.py", "LayerDesc = object()\n"),
+            (
+                "compiler/probe.py",
+                '"""Legacy PackageHeader removed; LITENPU_PKG_ABI_VERSION_MIN gone."""\n'
+                "VALUE = 1\n",
+            ),
+            (
+                "compiler/probe.py",
+                "# PackageHeader serialize_package pkg_abi_version_min\n"
+                "VALUE = 1\n",
+            ),
+            (
+                "driver/probe.c",
+                "/* PackageHeader litenpu_pkg_layout64 */\n"
+                "int ok(void) { return 0; }\n",
+            ),
+            (
+                "driver/probe.h",
+                "// LITENPU_PKG_HEADER_BYTES removed\n#define OK 1\n",
+            ),
+            (
+                "driver/probe.c",
+                'const char *msg = "serialize_package removed";\n',
+            ),
+            (
+                "tools/probe.py",
+                "# pkg_abi_version_min removed\nVALUE = 1\n",
+            ),
+            (
+                "driver/include/internal/litenpu_package.h",
+                "typedef struct litenpu_legacy_layer_desc litenpu_layer_desc_t;\n",
+            ),
+        )
+        for rel, source in benign_cases:
+            with self.subTest(benign=rel, source=source.strip()):
+                self.assertEqual(
+                    cl.scan_phase4_v6_only_references(rel, source), []
+                )
+
+        real_def_hits = cl.scan_phase4_v6_only_references(
+            "driver/probe.c",
+            "typedef struct { int x; } litenpu_layer_desc_t;\n",
+        )
+        self.assertIn(
+            ("legacy_v5_package_surface", "litenpu_layer_desc_t"),
+            {(v.rule, v.symbol) for v in real_def_hits},
+        )
+        use_hits = cl.scan_phase4_v6_only_references(
+            "driver/probe.c",
+            "const litenpu_layer_desc_t *layer = 0;\n",
+        )
+        self.assertIn(
+            ("legacy_v5_package_surface", "litenpu_layer_desc_t"),
+            {(v.rule, v.symbol) for v in use_hits},
+        )
+
+        banned_text = (
+            "PackageHeader serialize_package LITENPU_PKG_ABI_VERSION_MIN "
+            "litenpu_pkg_layout64\n"
+        )
+        excluded_paths = (
+            "test/test_probe.py",
+            "test/c_fixtures/negative_headers.c",
+            "doc/history.md",
+            "docs/guide.md",
+            "README.md",
+            "AGENTS.md",
+            "build/generated.py",
+        )
+        for rel in excluded_paths:
+            with self.subTest(excluded_content=rel):
+                self.assertEqual(
+                    cl.scan_phase4_v6_only_references(rel, banned_text), []
+                )
+
+        for rel in (
+            "compiler/emulator.py",
+            "driver/include/internal/litenpu_package.h",
+            "common.py",
+            "tools/gen_contracts.py",
+        ):
+            with self.subTest(real_repo_clean=rel):
+                self.assertEqual(
+                    cl.scan_phase4_v6_only_references(rel, _read_repo(rel)),
+                    [],
+                    rel,
+                )
+
+        files = {
+            "compiler/serialize_probe.py": "PackageHeader = None\n",
+            "compiler/emulator.py": (
+                "from litenpu.compiler import plan_schema\n"
+            ),
+            "compiler/abi_probe.py": "MIN = PKG_ABI_VERSION_MIN\n",
+            "driver/common/litenpu_plan_loader.c": (
+                '#include "compiler/lowering.h"\n'
+                "int probe(void) { return compute_stride(1, 2); }\n"
+            ),
+            "driver/v5_probe.c": "litenpu_pkg_header_t h;\n",
+            "software/v5_probe.h": "#define LITENPU_PKG_HEADER_BYTES 64u\n",
+            "spec/capability_geometry.json": (
+                '{"abi": {"pkg_abi_version_min": 4}}\n'
+            ),
+            "test/c_fixtures/negative_headers.c": (
+                "litenpu_pkg_header_t h; PackageHeader; "
+                "LITENPU_PKG_ABI_VERSION_MIN\n"
+            ),
+            "doc/history.md": (
+                "PackageHeader LITENPU_PKG_ABI_VERSION_MIN\n"
+            ),
+            "docs/guide.md": "PackageHeader serialize_package\n",
+            "build/generated.py": "PackageHeader = None\n",
+        }
+        with _synthetic_tree(files) as root:
+            result = cl.check_repo(
+                root, baseline={"exceptions": []}, use_git=False
+            )
+        phase4_findings = [
+            v for v in result.non_baselined if v.rule in _NEW_PHASE4_RULES
+        ]
+        self.assertEqual(
+            {v.rule for v in phase4_findings}, set(_NEW_PHASE4_RULES)
+        )
+        flagged_paths = {v.path for v in phase4_findings}
+        expected_flagged = {
+            "compiler/serialize_probe.py",
+            "compiler/emulator.py",
+            "compiler/abi_probe.py",
+            "driver/common/litenpu_plan_loader.c",
+            "driver/v5_probe.c",
+            "software/v5_probe.h",
+            "spec/capability_geometry.json",
+        }
+        self.assertEqual(flagged_paths, expected_flagged)
+        for excluded in (
+            "test/c_fixtures/negative_headers.c",
+            "doc/history.md",
+            "docs/guide.md",
+            "build/generated.py",
+        ):
+            self.assertNotIn(excluded, flagged_paths)
+
+    def test_14_phase4_loader_no_layout_derivation_and_oracle_independence(self):
+        for rel in sorted(cl.PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS):
+            with self.subTest(loader=rel):
+                self.assertEqual(
+                    cl.scan_loader_no_layout_derivation(rel, _read_repo(rel)), []
+                )
+
+        probe = (
+            '#include "compiler/lowering.h"\n'
+            '#include "layout_normalize.h"\n'
+            "/* lp_layout_transpose compute_stride ignored in comment */\n"
+            'const char *msg = "lp_layout_pad_tail derive_layout";\n'
+            "int probe(void) {\n"
+            "    int rc = lp_layout_copy_strided(0, 0, 0, 0);\n"
+            "    rc = compute_stride(4, 8);\n"
+            "    rc += derive_layout(2);\n"
+            "    rc += layout_build(2);\n"
+            "    return rc;\n"
+            "}\n"
+        )
+        for rel in sorted(cl.PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS):
+            with self.subTest(loader_probe=rel):
+                hits = cl.scan_loader_no_layout_derivation(rel, probe)
+                self.assertTrue(hits)
+                self.assertTrue(
+                    all(v.rule == "loader_layout_derivation" for v in hits),
+                    hits,
+                )
+                symbols = {v.symbol for v in hits}
+                self.assertTrue(
+                    {
+                        "compiler/lowering.h",
+                        "layout_normalize.h",
+                        "lp_layout_copy_strided",
+                        "compute_stride",
+                        "derive_layout",
+                        "layout_build",
+                    }.issubset(symbols),
+                    sorted(symbols),
+                )
+                self._assert_deterministic(hits)
+
+        comment_probe = (
+            "/* lp_layout_transpose compute_stride derive_layout */\n"
+            'static const char *s = "lp_layout_copy_strided compute_stride";\n'
+            "int ok(void) { return 0; }\n"
+        )
+        for rel in sorted(cl.PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS):
+            with self.subTest(loader_comment=rel):
+                self.assertEqual(
+                    cl.scan_loader_no_layout_derivation(rel, comment_probe), []
+                )
+        for other in (
+            cl.PHASE3A_VALIDATOR_C_REL,
+            cl.PHASE3A_LAYOUT_C_REL,
+            "compiler/passes/layout_normalize.py",
+        ):
+            with self.subTest(loader_scope_excluded=other):
+                self.assertEqual(
+                    cl.scan_loader_no_layout_derivation(other, probe), []
+                )
+        validator_hits = cl.scan_validator_no_layout_derivation(
+            cl.PHASE3A_VALIDATOR_C_REL, probe
+        )
+        self.assertTrue(validator_hits)
+        self.assertTrue(
+            all(
+                v.rule == "validator_layout_derivation"
+                for v in validator_hits
+            ),
+            validator_hits,
+        )
+
+        emulator_rel = cl.EMULATOR_REL
+        self.assertEqual(
+            cl.scan_python_source(emulator_rel, _read_repo(emulator_rel)), []
+        )
+        oracle_cases = (
+            (
+                "from litenpu.compiler import plan_schema\n",
+                "litenpu.compiler.plan_schema",
+            ),
+            (
+                "from litenpu.compiler import plan_emitter as pe\n",
+                "litenpu.compiler.plan_emitter",
+            ),
+            (
+                "from . import plan_ir\n",
+                "litenpu.compiler.plan_ir",
+            ),
+            (
+                "import litenpu.compiler.layout_normalize\n",
+                "litenpu.compiler.layout_normalize",
+            ),
+            (
+                "from litenpu.compiler.passes.pipeline import run_pipeline\n",
+                "litenpu.compiler.passes.pipeline",
+            ),
+            (
+                "from litenpu.compiler.packer import parse_package\n",
+                "litenpu.compiler.packer",
+            ),
+            (
+                "from litenpu.driver import get_driver_dir\n",
+                "litenpu.driver",
+            ),
+        )
+        for source, expected_symbol in oracle_cases:
+            with self.subTest(oracle_source=source.strip()):
+                hits = cl.scan_python_source(emulator_rel, source)
+                oracle_hits = [
+                    v for v in hits if v.rule == "oracle_independence_import"
+                ]
+                self.assertTrue(oracle_hits, hits)
+                self.assertIn(expected_symbol, {v.symbol for v in oracle_hits})
+                self.assertTrue(
+                    all(v.path == emulator_rel for v in oracle_hits), hits
+                )
+                self._assert_deterministic(hits)
+
+        for source in (
+            "import numpy as np\n",
+            "from litenpu.common import DType, HWFeature\n",
+            "from litenpu.compiler.onnx_frontend.utils import quantize_scale\n",
+            "import dataclasses, struct, zlib\n",
+        ):
+            with self.subTest(oracle_benign=source.strip()):
+                self.assertEqual(
+                    cl.scan_python_source(emulator_rel, source), []
+                )
+        self.assertEqual(
+            cl.scan_python_source(
+                "compiler/packer.py",
+                "from litenpu.compiler import plan_schema\n",
+            ),
+            [],
+        )
+        for target in (
+            "from litenpu.soc import add_litenpu\n",
+            "from litenpu.frontend import TensorDMA\n",
+        ):
+            with self.subTest(compiler_runtime=target.strip()):
+                hits = cl.scan_python_source("compiler/bad.py", target)
+                self.assertTrue(
+                    any(v.rule == "compiler_runtime_import" for v in hits),
+                    hits,
+                )
+        for malformed in ("", "def broken(:\n"):
+            self.assertEqual(
+                cl.scan_loader_no_layout_derivation(
+                    cl.PHASE4_LOADER_C_REL, malformed
+                ),
+                [],
+            )
+            self.assertEqual(
+                cl.scan_phase4_v6_only_references(
+                    "compiler/probe.py", malformed
+                ),
+                [],
+            )
 
 
 if __name__ == "__main__":

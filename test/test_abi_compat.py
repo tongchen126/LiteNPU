@@ -1,68 +1,65 @@
-#
-# This file is part of LiteNPU.
-#
-# Copyright (c) 2026 LiteNPU Contributors
-# SPDX-License-Identifier: BSD-2-Clause
+"""Phase 2/3B/4 ABI/header/capability/v6 package contract tests (Phase 4 clean tree).
 
-"""Phase 2/3B ABI/header/capability/packaging contract tests (Phase 3B clean tree).
-
-Fast host-only tests (no board access, no slow Migen simulations):
+Fast host-only tests (no board access):
   * public `litenpu.h` self-contained strict C99/C++17 compile and ABI snapshot;
   * removed public `litenpu_linux_init()` declaration, internal declaration and
     public-header-only static-link auto-registration;
-  * internal header self-containment and include-order compositions;
+  * internal header self-containment and include-order compositions (v6-only package
+    ABI 6, no legacy `LITENPU_PKG_ABI_VERSION_MIN`, no v5 package header/layer/IO
+    trailer/layout64 symbols);
   * backend ops v1 vtable contract, profile no-op/enabled semantics, and clean-tree
     rejection of removed legacy URI aliases (`npu_dev://`, `soc://`, `litex://`);
-  * deterministic current-v5/v4 package acceptance and corruption rejection (Phase 2
-    historical baseline retained until the Phase 4 v6-only switch; E-09 clean-build
-    adds no old-version compatibility promise);
+  * v6-only package acceptance (`compile_onnx_to_package`/`build_v6_package_from_onnx`
+    -> `parse_package`/`plan_schema`/`GoldenTileEmulator`/compiler CLI/`lp_pkg_load_and_validate`
+    /mock driver) and deterministic clean rejects (`BAD_MAGIC`/`BAD_ABI`/`PKG_TRUNCATED`/
+    `CRC_MISMATCH`/`PLAN_COUNT`/`BAD_PLAN`) for legacy v4/v5/unknown ABI and corrupted
+    v6 fixtures (no v4/v5 acceptance fixtures remain; E-09 clean-build);
   * A-03 single-source contract generator `--check` and tamper reverse test.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import unittest
+
+import numpy as np
+import onnx
+from onnx import TensorProto, helper, numpy_helper
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+import litenpu.common as common  # noqa: E402
 from litenpu.common import (  # noqa: E402
-    IO_DIR_INPUT,
-    IO_DIR_OUTPUT,
-    IO_LAYOUT_NCHW,
-    IO_PREPACK_NONE,
-    ActType,
-    ChannelEpilogue,
-    DType,
-    HardwareConfig,
     HWFeature,
-    LayerDesc,
-    LayerFlags,
+    HardwareConfig,
     LITENPU_PKG_ABI_VERSION,
-    LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
     LITENPU_PKG_MAGIC,
-    OpType,
-    PackageHeader,
-    PackageIOBinding,
-    align_up,
-    compute_crc32,
     get_build_dir,
     get_tool_env,
-    pack_package_flags,
-    pack_package_io_bindings,
-    package_trailer_layout,
-    unpack_package_io_bindings,
 )
-from litenpu.compiler.packer import parse_package  # noqa: E402
+from litenpu.compiler import (  # noqa: E402
+    GoldenTileEmulator,
+    PackageParseError,
+    build_metadata_dict,
+    compile_onnx_to_package,
+    format_c_header,
+    parse_package,
+)
+from litenpu.compiler import plan_builder as pb  # noqa: E402
+from litenpu.compiler import plan_payload as pp  # noqa: E402
+from litenpu.compiler import plan_schema as ps  # noqa: E402
+from litenpu.compiler.emulator import V6PackageError  # noqa: E402
 from litenpu.driver import (  # noqa: E402
     get_driver_include_dir,
     get_driver_internal_include_dir,
@@ -97,130 +94,140 @@ def _portable_assert_macro() -> str:
     )
 
 
-# Deterministic Package Fixture Generation ----------------------------------------------------------
+# Deterministic v6 Package Fixture & C Loader Probe Helpers --------------------------------------
 
-def _package_fixture_parts() -> tuple[LayerDesc, bytes, bytes, list[PackageIOBinding]]:
-    layer = LayerDesc(
-        op_type         = int(OpType.GEMM),
-        act_type        = int(ActType.RELU),
-        in_dtype        = int(DType.INT8),
-        w_dtype         = int(DType.INT8),
-        out_dtype       = int(DType.INT8),
-        flags           = int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
-        in_h            = 1,
-        in_w            = 1,
-        in_c            = 16,
-        out_h           = 1,
-        out_w           = 1,
-        out_c           = 16,
-        m_padded        = 16,
-        n_padded        = 16,
-        k_padded        = 16,
-        in_arena_off    = 0,
-        out_arena_off   = 64,
-        clamp_min       = -128,
-        clamp_max       = 127,
-        in_zp           = 0,
-        out_zp          = 0,
+def _build_v6_fixture_model() -> onnx.ModelProto:
+    """Build a deterministic tiny INT8 QDQ GEMM model for v6 package fixtures."""
+    rng = np.random.default_rng(7007)
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+
+    def qdq(src: str, tag: str, scale: float, zp: int) -> str:
+        inits.extend([
+            numpy_helper.from_array(np.array(scale, dtype=np.float32), f"{tag}_s"),
+            numpy_helper.from_array(np.array(zp, dtype=np.int8), f"{tag}_z"),
+        ])
+        q, dq = f"{tag}_q", f"{tag}_dq"
+        nodes.append(helper.make_node("QuantizeLinear", [src, f"{tag}_s", f"{tag}_z"], [q]))
+        nodes.append(helper.make_node("DequantizeLinear", [q, f"{tag}_s", f"{tag}_z"], [dq]))
+        return dq
+
+    x_dq = qdq("X", "in", 0.03, -4)
+    k_cols, n_cols = 16, 16
+    w_fp = (rng.standard_normal((k_cols, n_cols)) * 0.2).astype(np.float32)
+    w_sc = np.maximum(np.max(np.abs(w_fp), axis=0) / 100.0, 1e-4).astype(np.float32)
+    w_q = np.clip(np.rint(w_fp / w_sc[None, :]), -127, 127).astype(np.int8)
+    inits.extend([
+        numpy_helper.from_array(np.ascontiguousarray(w_q.T), "w_q"),
+        numpy_helper.from_array(w_sc, "w_sc"),
+        numpy_helper.from_array(np.zeros((n_cols,), dtype=np.int8), "w_zp"),
+        numpy_helper.from_array(np.zeros((n_cols,), dtype=np.float32), "b_fp"),
+    ])
+    nodes.append(helper.make_node("DequantizeLinear", ["w_q", "w_sc", "w_zp"], ["w_dq"], axis=0))
+    nodes.append(helper.make_node("Gemm", [x_dq, "w_dq", "b_fp"], ["mm"], transB=1))
+    y_dq = qdq("mm", "out", 0.04, 0)
+    nodes.append(helper.make_node("Identity", [y_dq], ["Y"]))
+    graph = helper.make_graph(
+        nodes,
+        "abi_v6_fixture_gemm",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 1, k_cols])],
+        [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 1, n_cols])],
+        inits,
     )
-    weights = bytes(((i * 37 + 11) & 0xFF) for i in range(256))
-    epi_rec = ChannelEpilogue(effective_bias=-17, mult=0x12345, rshift=7, w_zp=-3).pack()
-    epilogue = epi_rec * 16
-    bindings = [
-        PackageIOBinding(
-            direction         = IO_DIR_INPUT,
-            dtype             = int(DType.INT8),
-            zp                = 0,
-            ndim              = 4,
-            arena_offset      = 0,
-            byte_size         = 16,
-            row_stride_bytes  = 4,
-            scale             = 0.0625,
-            shape0            = 1,
-            shape1            = 4,
-            shape2            = 2,
-            shape3            = 2,
-            name              = "input",
-            layout            = IO_LAYOUT_NCHW,
-            prepack_kind      = IO_PREPACK_NONE,
-            prepack_pad_value = 0,
-            prepack_flags     = 0,
-        ),
-        PackageIOBinding(
-            direction         = IO_DIR_OUTPUT,
-            dtype             = int(DType.INT8),
-            zp                = 0,
-            ndim              = 4,
-            arena_offset      = 64,
-            byte_size         = 16,
-            row_stride_bytes  = 4,
-            scale             = 0.125,
-            shape0            = 1,
-            shape1            = 4,
-            shape2            = 2,
-            shape3            = 2,
-            name              = "output",
-            layout            = IO_LAYOUT_NCHW,
-            prepack_kind      = IO_PREPACK_NONE,
-            prepack_pad_value = 0,
-            prepack_flags     = 0,
-        ),
-    ]
-    return layer, weights, epilogue, bindings
+    return helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=9)
 
 
-def _build_deterministic_package(abi_version: int = LITENPU_PKG_ABI_VERSION) -> bytes:
-    """Build a deterministic current-schema package byte image using `common` helpers/CRC32."""
-    layer, weights, epilogue, bindings = _package_fixture_parts()
-    layers_bytes = layer.pack()
-    layers_end = PackageHeader.SIZE_BYTES + len(layers_bytes)
-    weights_offset = align_up(layers_end, 64)
-    epilogue_offset = align_up(weights_offset + len(weights), 64)
-    trailer_off = align_up(max(layers_end, weights_offset + len(weights),
-                               epilogue_offset + len(epilogue)), 64)
-    trailer = pack_package_io_bindings(bindings)
-    payload = (
-        layers_bytes
-        + b"\x00" * (weights_offset - layers_end)
-        + weights
-        + b"\x00" * (epilogue_offset - (weights_offset + len(weights)))
-        + epilogue
-        + b"\x00" * (trailer_off - (epilogue_offset + len(epilogue)))
-        + trailer
+def _compile_v6_loader_probe(work: Path, cc: str, env: dict[str, str]) -> Path:
+    build_dir = work / "v6_loader_probe_build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    inc_dir = _REPO_ROOT / "driver" / "include" / "internal"
+    sources = (
+        ("litenpu_plan_loader.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_loader.c"),
+        ("litenpu_plan_validator.o", _REPO_ROOT / "driver" / "common" / "litenpu_plan_validator.c"),
+        ("v6_loader_probe.o", _REPO_ROOT / "test" / "c_fixtures" / "v6_loader_probe.c"),
     )
-    hdr = PackageHeader(
-        magic           = LITENPU_PKG_MAGIC,
-        abi_version     = int(abi_version),
-        flags           = pack_package_flags(int(HWFeature.CNN), 8, 0),
-        num_layers      = 1,
-        arena_bytes     = 256,
-        input_offset    = 0,
-        input_bytes     = 16,
-        output_offset   = 64,
-        output_bytes    = 16,
-        tile_m          = 16,
-        tile_n          = 16,
-        tile_k          = 16,
-        reserved_u8     = len(bindings),
-        input_dtype     = int(DType.INT8),
-        output_dtype    = int(DType.INT8),
-        input_zp        = 0,
-        output_zp       = 0,
-        weights_offset  = weights_offset,
-        weights_bytes   = len(weights),
-        epilogue_offset = epilogue_offset,
-        epilogue_bytes  = len(epilogue),
-        payload_crc32   = compute_crc32(payload),
+    for obj_name, src in sources:
+        proc = subprocess.run(
+            [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-I", str(inc_dir),
+             "-c", str(src), "-o", str(build_dir / obj_name)],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=120, check=False,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"v6 loader probe compile failed for {src.name}:\n{proc.stdout}{proc.stderr}"
+            )
+    probe_bin = build_dir / "v6_loader_probe"
+    link = subprocess.run(
+        [cc, str(build_dir / "v6_loader_probe.o"), str(build_dir / "litenpu_plan_loader.o"),
+         str(build_dir / "litenpu_plan_validator.o"), "-o", str(probe_bin)],
+        cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=120, check=False,
     )
-    assert package_trailer_layout(hdr) == (trailer_off, len(bindings),
-                                           PackageHeader.SIZE_BYTES + len(payload))
-    return hdr.pack() + payload
+    if link.returncode != 0:
+        raise AssertionError(f"v6 loader probe link failed:\n{link.stdout}{link.stderr}")
+    return probe_bin
+
+
+def _run_v6_loader_probe(
+    probe: Path,
+    pkg: bytes,
+    *,
+    expect_rc: int,
+    geometry=None,
+    available_features: int = 0,
+    cwd: Path,
+    env: dict[str, str],
+) -> dict[str, str]:
+    geom_present = 1 if geometry is not None else 0
+    header = struct.pack(
+        "<12I3Q",
+        len(pkg),
+        geom_present,
+        int(available_features) & 0xFFFFFFFF,
+        int(expect_rc) & 0xFFFFFFFF,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    payload = bytearray(header)
+    payload += pkg
+    if geometry is not None:
+        payload += geometry.pack()
+    proc = subprocess.run(
+        [str(probe)], input=bytes(payload), cwd=str(cwd), env=env,
+        capture_output=True, timeout=120, check=False,
+    )
+    out_text = proc.stdout.decode("utf-8", "replace")
+    err_text = proc.stderr.decode("utf-8", "replace")
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"v6 loader probe failed rc={proc.returncode}:\n{out_text}\n{err_text}"
+        )
+    fields = dict(line.split("=", 1) for line in out_text.splitlines() if "=" in line)
+    if fields.get("result") != "PASS":
+        raise AssertionError(f"v6 loader probe did not pass:\n{out_text}")
+    if int(fields.get("load_rc", "-999")) != int(expect_rc):
+        raise AssertionError(
+            f"v6 loader probe load_rc mismatch expected={expect_rc} got={fields.get('load_rc')}\n{out_text}"
+        )
+    if int(fields.get("diag_code", "-999")) != int(expect_rc):
+        raise AssertionError(
+            f"v6 loader probe diag_code mismatch expected={expect_rc} got={fields.get('diag_code')}\n{out_text}"
+        )
+    return fields
 
 
 class TestABICompat(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.work = get_build_dir("refactor", "P3B", "test_t4", "test_abi_compat")
+        cls.work = get_build_dir("refactor", "P4", "TESTA", "test_abi_compat")
         cls.work.mkdir(parents=True, exist_ok=True)
         cls.env = get_tool_env(include_vivado=False)
         cls._driver_builds: dict[str, Path] = {}
@@ -624,7 +631,10 @@ class TestABICompat(unittest.TestCase):
             "litenpu_hw_regs.h",
             "litenpu_linux.h",
             "litenpu_package.h",
+            "litenpu_plan.h",
+            "litenpu_plan_loader.h",
             "litenpu_profile.h",
+            "litenpu_reloc.h",
             "litenpu_runner.h",
             "litenpu_scheduler.h",
             "litenpu_session.h",
@@ -653,10 +663,22 @@ class TestABICompat(unittest.TestCase):
                     )
 
         pkg_asserts = (
-            "typedef char p2_pkg_size[(sizeof(litenpu_pkg_header_t) == 64) ? 1 : -1];\n"
-            "typedef char p2_layer_size[(sizeof(litenpu_layer_desc_t) == 64) ? 1 : -1];\n"
-            "typedef char p2_io_size[(sizeof(litenpu_pkg_io_binding_t) == 64) ? 1 : -1];\n"
-            "typedef char p2_pkg_ver[(LITENPU_PKG_ABI_VERSION == 5u) ? 1 : -1];\n"
+            "#if defined(LITENPU_PKG_ABI_VERSION_MIN)\n"
+            "#error \"legacy LITENPU_PKG_ABI_VERSION_MIN must not be defined\"\n"
+            "#endif\n"
+            "typedef char p2_pkg_ver[(LITENPU_PKG_ABI_VERSION == 6u) ? 1 : -1];\n"
+            "typedef char p2_pkg_magic[(LITENPU_PKG_MAGIC == 0x4E4E584Cu) ? 1 : -1];\n"
+            "typedef char p2_pkg_epi[(LITENPU_CHANNEL_EPILOGUE_BYTES == 12u) ? 1 : -1];\n"
+        )
+        plan_asserts = (
+            "#if defined(LITENPU_PKG_ABI_VERSION_MIN)\n"
+            "#error \"legacy LITENPU_PKG_ABI_VERSION_MIN must not be defined\"\n"
+            "#endif\n"
+            "typedef char p2_plan_abi[(LP_PKG_V6_ABI_VERSION == 6u) ? 1 : -1];\n"
+            "typedef char p2_plan_magic[(LP_PKG_V6_MAGIC == 0x4E4E584Cu) ? 1 : -1];\n"
+            "typedef char p2_plan_hdr[(sizeof(lp_pkg_v6_header_t) == 128) ? 1 : -1];\n"
+            "typedef char p2_plan_geom[(sizeof(lp_hw_geometry_t) == 40) ? 1 : -1];\n"
+            "typedef char p2_plan_hdr_bytes[(LP_PKG_V6_HEADER_BYTES == 128u) ? 1 : -1];\n"
         )
         hwregs_asserts = (
             "typedef char p2_hwdesc_size[(sizeof(litenpu_hw_tile_desc_t) == 64) ? 1 : -1];\n"
@@ -681,6 +703,10 @@ class TestABICompat(unittest.TestCase):
             ("abi_then_hwregs", ["litenpu_abi.h", "litenpu_hw_regs.h"], hwregs_asserts),
             ("pkg_then_hwregs", ["litenpu_package.h", "litenpu_hw_regs.h"], pkg_asserts + hwregs_asserts),
             ("hwregs_then_pkg", ["litenpu_hw_regs.h", "litenpu_package.h"], pkg_asserts + hwregs_asserts),
+            ("pkg_then_plan", ["litenpu_package.h", "litenpu_plan.h"], pkg_asserts + plan_asserts),
+            ("plan_then_pkg", ["litenpu_plan.h", "litenpu_package.h"], pkg_asserts + plan_asserts),
+            ("plan_then_loader", ["litenpu_plan.h", "litenpu_plan_loader.h"], plan_asserts),
+            ("loader_then_plan", ["litenpu_plan_loader.h", "litenpu_plan.h"], plan_asserts),
             ("pub_then_ctx", ["litenpu.h", "litenpu_context.h"], public_asserts),
             ("ctx_then_pub", ["litenpu_context.h", "litenpu.h"], public_asserts),
             ("pub_then_pkg", ["litenpu.h", "litenpu_package.h"], pkg_asserts + public_asserts),
@@ -717,6 +743,29 @@ class TestABICompat(unittest.TestCase):
                     self.assertEqual(
                         proc.returncode, 0,
                         f"composition {tag} ({std}) failed:\n{proc.stderr}",
+                    )
+
+        # Removed v5 package symbols must not be declared by internal/public v6 headers.
+        removed_probes = (
+            ("litenpu_pkg_header_t", "litenpu_pkg_header_t p2_removed_pkg_header;"),
+            ("litenpu_pkg_io_binding_t", "litenpu_pkg_io_binding_t p2_removed_io_binding;"),
+            ("litenpu_pkg_layout64", "void p2_removed_layout64(void) { (void)litenpu_pkg_layout64(0, 0, 0, 0); }"),
+        )
+        for compiler, std, lang, ext in compilers:
+            for tag, body in removed_probes:
+                with self.subTest(std=std, removed_symbol=tag):
+                    src = self.work / f"removed_{tag}_{std.replace('+', 'p')}{ext}"
+                    obj = src.with_suffix(".o")
+                    src.write_text(
+                        '#include "litenpu_package.h"\n'
+                        '#include "litenpu_abi.h"\n'
+                        + body + "\n",
+                        encoding="utf-8",
+                    )
+                    proc = self._compile(compiler, std, lang, src, obj, include_flags)
+                    self.assertNotEqual(
+                        proc.returncode, 0,
+                        f"removed v5 symbol {tag} unexpectedly compiled ({std})",
                     )
 
     # 6. Backend ops contract ----------------------------------------------------------------------
@@ -866,156 +915,243 @@ class TestABICompat(unittest.TestCase):
         self.assertEqual(run.returncode, 0, f"enabled profile probe failed:\n{run.stdout}\n{run.stderr}")
         self.assertIn("PASS PROFILE_ENABLED", run.stdout)
 
-    # 8. Deterministic package fixtures (historical v5 + baseline v4) and corruption rejection -----
+    # 8. v6-only package acceptance + clean rejects (legacy v4/v5/unknown ABI and corruption) ----
 
-    def test_08_package_abi_v5_v4_accept_and_corruption_reject(self) -> None:
-        valid5 = _build_deterministic_package(LITENPU_PKG_ABI_VERSION)
-        self.assertEqual(valid5, _build_deterministic_package(LITENPU_PKG_ABI_VERSION),
-                         "package fixture generation must be deterministic")
-        hdr5, layers5, weights5, epilogue5 = parse_package(valid5)
-        self.assertEqual(hdr5.magic, LITENPU_PKG_MAGIC)
-        self.assertEqual(hdr5.abi_version, LITENPU_PKG_ABI_VERSION)
-        self.assertEqual(hdr5.abi_version, 5)
-        self.assertEqual(hdr5.num_io_bindings, 2)
-        self.assertEqual(len(layers5), 1)
-        self.assertEqual(layers5[0].op_type, int(OpType.GEMM))
-        self.assertEqual(bytes(weights5), _package_fixture_parts()[1])
-        self.assertEqual(bytes(epilogue5), _package_fixture_parts()[2])
-        bindings5 = unpack_package_io_bindings(valid5, hdr5)
-        self.assertEqual([b.name for b in bindings5], ["input", "output"])
-        self.assertTrue(all(b.prepack_kind == IO_PREPACK_NONE for b in bindings5))
-
-        # Historical Phase 2 baseline: current-v5 parser still accepts v4..v5 until the Phase 4
-        # v6-only switch; v6 clean-reject negative tests live in the Phase 3A plan/package tests.
-        valid4 = _build_deterministic_package(LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED)
-        self.assertEqual(LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED, 4)
-        hdr4, layers4, weights4, epilogue4 = parse_package(valid4)
-        self.assertEqual(hdr4.abi_version, 4)
-        self.assertEqual(len(layers4), 1)
-        self.assertEqual(bytes(weights4), _package_fixture_parts()[1])
-        self.assertEqual(bytes(epilogue4), _package_fixture_parts()[2])
-        bindings4 = unpack_package_io_bindings(valid4, hdr4)
-        self.assertEqual([b.name for b in bindings4], ["input", "output"])
-        self.assertTrue(all(b.prepack_kind == IO_PREPACK_NONE for b in bindings4))
-
-        # Bad magic.
-        bad_magic = bytearray(valid5)
-        bad_magic[0:4] = (0xDEADBEEF).to_bytes(4, "little")
-        with self.assertRaises(ValueError) as cm:
-            parse_package(bytes(bad_magic))
-        self.assertIn("magic", str(cm.exception).lower())
-        with self.assertRaises(ValueError):
-            PackageHeader.unpack(bytes(bad_magic[:64]))
-
-        # Bad CRC (payload byte flip and header CRC mismatch).
-        bad_crc_payload = bytearray(valid5)
-        bad_crc_payload[64 + 17] ^= 0x5A
-        with self.assertRaises(ValueError) as cm:
-            parse_package(bytes(bad_crc_payload))
-        self.assertIn("crc", str(cm.exception).lower())
-        bad_crc_header = bytearray(valid5)
-        bad_crc_header[60:64] = ((hdr5.payload_crc32 ^ 0xFFFFFFFF) & 0xFFFFFFFF).to_bytes(4, "little")
-        with self.assertRaises(ValueError) as cm:
-            parse_package(bytes(bad_crc_header))
-        self.assertIn("crc", str(cm.exception).lower())
-
-        # Truncated buffers at header/table/payload/trailer boundaries.
-        for label, blob in (
-            ("short_header", valid5[:63]),
-            ("header_only", valid5[:64]),
-            ("short_layers", valid5[:96]),
-            ("no_trailer", valid5[:-64]),
-            ("one_byte_short", valid5[:-1]),
-        ):
-            with self.subTest(truncated=label):
-                with self.assertRaises(ValueError):
-                    parse_package(blob)
-        with self.assertRaises(ValueError):
-            PackageHeader.unpack(valid5[:63])
-
-        # Unsupported package ABI versions (legacy v3 and far-future v99).
-        for bad_ver in (3, 99):
-            with self.subTest(abi_version=bad_ver):
-                raw = bytearray(valid5)
-                raw[4:8] = bad_ver.to_bytes(4, "little")
-                with self.assertRaises(ValueError) as cm:
-                    parse_package(bytes(raw))
-                self.assertIn("abi", str(cm.exception).lower())
-                with self.assertRaises(ValueError):
-                    PackageHeader.unpack(bytes(raw[:64]))
-
-        # Write deterministic fixture files for C helper/driver end-to-end checks.
-        pkg_dir = self.work / "pkg_fixtures"
-        pkg_dir.mkdir(parents=True, exist_ok=True)
-        fixtures = {
-            "valid_v5.bin": valid5,
-            "valid_v4.bin": valid4,
-            "bad_magic.bin": bytes(bad_magic),
-            "bad_crc.bin": bytes(bad_crc_payload),
-            "truncated_short.bin": valid5[:63],
-            "truncated_payload.bin": valid5[:-64],
-            "bad_ver_3.bin": valid5[:4] + (3).to_bytes(4, "little") + valid5[8:],
-            "bad_ver_99.bin": valid5[:4] + (99).to_bytes(4, "little") + valid5[8:],
-        }
-        for name, blob in fixtures.items():
-            (pkg_dir / name).write_bytes(blob)
-
+    def test_08_package_abi_v6_only_accept_and_clean_reject(self) -> None:
         cc = _find_tool("CC", "gcc", "cc", "clang")
         if cc is None:
-            self.skipTest("host C compiler unavailable for C package helper/driver checks")
-        self.assertIsNotNone(cc)
+            self.skipTest("host C compiler unavailable")
 
-        helper_src = (
-            "#include <stdio.h>\n"
-            "#include <string.h>\n"
-            '#include "litenpu_package.h"\n'
-            '#include "litenpu_abi.h"\n'
-            "int main(void)\n"
-            "{\n"
-            "    litenpu_pkg_header_t h;\n"
-            "    litenpu_pkg_io_binding_t b;\n"
-            "    uint64_t trailer = 0u, total = 0u;\n"
-            "    uint32_t io_cnt = 0u, storage = 0u, rows = 0u;\n"
-            "    if (litenpu_pkg_abi_supported(3u) != 0) return 1;\n"
-            "    if (litenpu_pkg_abi_supported(4u) != 1) return 2;\n"
-            "    if (litenpu_pkg_abi_supported(5u) != 1) return 3;\n"
-            "    if (litenpu_pkg_abi_supported(99u) != 0) return 4;\n"
-            "    memset(&h, 0, sizeof(h));\n"
-            "    h.num_layers = 1u; h.reserved_u8 = 2u;\n"
-            "    h.weights_offset = 128u; h.weights_bytes = 256u;\n"
-            "    h.epilogue_offset = 384u; h.epilogue_bytes = 192u;\n"
-            "    if (litenpu_pkg_layout64(&h, &trailer, &io_cnt, &total) != LITENPU_PKG_LAYOUT_OK ||\n"
-            "        trailer != 576u || io_cnt != 2u || total != 704u) return 5;\n"
-            "    h.reserved_u8 = 128u;\n"
-            "    if (litenpu_pkg_layout64(&h, &trailer, &io_cnt, &total) != LITENPU_PKG_LAYOUT_TRUNCATED) return 6;\n"
-            "    h.reserved_u8 = 2u; h.weights_offset = 64u; h.weights_bytes = 16u;\n"
-            "    if (litenpu_pkg_layout64(&h, &trailer, &io_cnt, &total) != LITENPU_PKG_LAYOUT_BOUNDS) return 7;\n"
-            "    memset(&b, 0, sizeof(b));\n"
-            "    b.direction = 0u; b.dtype = 1u; b.ndim = 4u;\n"
-            "    b.byte_size = 16u; b.row_stride_bytes = 4u;\n"
-            "    b.shape[0] = 1u; b.shape[1] = 4u; b.shape[2] = 2u; b.shape[3] = 2u;\n"
-            "    b.reserved[0] = 1u; b.reserved[1] = 1u; b.reserved[2] = 252u;\n"
-            "    if (litenpu_io_binding_prepack_kind(&b) != LITENPU_IO_PREPACK_CH_PAD_NHWC) return 8;\n"
-            "    if (litenpu_io_binding_prepack_pad(&b) != 252u) return 9;\n"
-            "    if (litenpu_io_binding_logical_channels(&b) != 4u) return 10;\n"
-            "    if (litenpu_io_binding_logical_rows(&b, &rows) != 0 || rows != 4u) return 11;\n"
-            "    if (litenpu_io_binding_storage_bytes(&b, &storage) != 0 || storage != 16u) return 12;\n"
-            '    printf("PASS C_PACKAGE_HELPERS\\n");\n'
-            "    return 0;\n"
-            "}\n"
+        cfg = HardwareConfig(features=HWFeature.CNN)
+        model = _build_v6_fixture_model()
+        onnx_path = self.work / "v6_fixture.onnx"
+        onnx.save(model, str(onnx_path))
+        compiled = compile_onnx_to_package(str(onnx_path), hw_config=cfg)
+        alias = pb.build_v6_package_from_onnx(str(onnx_path), hw_config=cfg)
+        self.assertEqual(alias.pkg_bytes, compiled.pkg_bytes)
+        valid_v6 = bytes(compiled.pkg_bytes)
+
+        self.assertEqual(LITENPU_PKG_ABI_VERSION, 6)
+        self.assertEqual(compiled.header.abi_version, 6)
+        parsed = parse_package(valid_v6, hw_config=cfg)
+        self.assertIsInstance(parsed, ps.ParsedPackage)
+        self.assertEqual(parsed.header.magic, LITENPU_PKG_MAGIC)
+        self.assertEqual(parsed.header.abi_version, 6)
+        self.assertEqual(parsed.header.magic, int(ps.PKG_V6_MAGIC))
+        self.assertEqual(parsed.header.abi_version, int(ps.PKG_V6_ABI_VERSION))
+        self.assertEqual(parsed.plan_header.schema_version, int(ps.LP_PLAN_SCHEMA_VERSION))
+        self.assertEqual(parsed.hw_geometry, ps.hw_geometry_from_hw_config(cfg))
+        self.assertEqual(parsed.required_features, int(compiled.header.required_features))
+        parsed_schema = ps.parse_v6_package(
+            valid_v6,
+            expected_hw_geometry=ps.hw_geometry_from_hw_config(cfg),
+            feature_mask=int(cfg.feature_mask),
         )
-        run = self._compile_and_run_c(
-            cc, "c99", "c_package_helpers_probe", helper_src,
+        self.assertEqual(parsed_schema.header, parsed.header)
+        self.assertEqual(parsed_schema.plan_header, parsed.plan_header)
+        self.assertEqual(compiled.header.num_io_bindings, int(parsed.plan_header.num_io))
+        self.assertEqual(parsed.constants[:4], b"LCP2")
+        regions = pp.split_constants_regions(parsed.constants)
+        io_recs = pp.unpack_v6_io_records(regions["io_records"])
+        self.assertEqual(len(io_recs), int(parsed.plan_header.num_io))
+        self.assertEqual(
+            [rec.name for rec in io_recs],
+            [*compiled.graph_ir.input_names, *compiled.graph_ir.output_names],
+        )
+        self.assertEqual([rec.direction for rec in io_recs], [0, 1])
+
+        # Independent v6 oracle accepts and executes the compiled package.
+        emu = GoldenTileEmulator(valid_v6, hw_config=cfg)
+        self.assertEqual(emu.header.abi_version, 6)
+        self.assertEqual(emu.header.magic, LITENPU_PKG_MAGIC)
+        self.assertEqual(len(emu.layers), len(parsed.steps))
+        q_in = np.zeros(tuple(compiled.graph_ir.input_nchw_shape), dtype=np.int8)
+        self.assertGreaterEqual(np.asarray(emu.run(q_in)).size, 1)
+
+        # Compiler CLI emits the same deterministic v6 package + v6 metadata.
+        cli_pkg = self.work / "cli_v6_fixture.pkg.bin"
+        cli_meta = self.work / "cli_v6_fixture.json"
+        for path in (cli_pkg, cli_meta):
+            if path.exists():
+                path.unlink()
+        cli = subprocess.run(
+            [
+                sys.executable, "compiler/cli.py",
+                "--model", str(onnx_path),
+                "--output", str(cli_pkg),
+                "--meta-json", str(cli_meta),
+                "--quiet",
+            ],
+            cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        self.assertEqual(cli.returncode, 0, f"compiler CLI failed:\n{cli.stdout}\n{cli.stderr}")
+        self.assertEqual(cli_pkg.read_bytes(), valid_v6)
+        self.assertEqual(parse_package(cli_pkg.read_bytes(), hw_config=cfg).header.abi_version, 6)
+        meta = json.loads(cli_meta.read_text(encoding="utf-8"))
+        self.assertEqual(meta["abi_version"], 6)
+        self.assertEqual(meta["pkg_bytes"], len(valid_v6))
+        self.assertEqual(meta["schema"], "litenpu_v6_package_metadata_v1")
+        self.assertEqual(build_metadata_dict(compiled), compiled.metadata)
+        hdr_c = format_c_header(valid_v6, compiled)
+        self.assertIn("#define LITENPU_MODEL_PKG_ABI_VERSION  6u", hdr_c)
+        self.assertNotIn("LITENPU_PKG_ABI_VERSION_MIN", hdr_c)
+
+        # v6-only ABI predicate + absence of legacy MIN macro/type (C helper probe).
+        abi_probe_src = r'''
+#include <stdio.h>
+#include "litenpu_package.h"
+#include "litenpu_abi.h"
+#if !defined(LITENPU_PKG_ABI_VERSION) || (LITENPU_PKG_ABI_VERSION != 6u)
+#error "LITENPU_PKG_ABI_VERSION must be 6"
+#endif
+#if defined(LITENPU_PKG_ABI_VERSION_MIN)
+#error "LITENPU_PKG_ABI_VERSION_MIN must not be defined"
+#endif
+int main(void)
+{
+    if (litenpu_pkg_abi_supported(0u) != 0) return 2;
+    if (litenpu_pkg_abi_supported(4u) != 0) return 3;
+    if (litenpu_pkg_abi_supported(5u) != 0) return 4;
+    if (litenpu_pkg_abi_supported(6u) != 1) return 5;
+    if (litenpu_pkg_abi_supported(7u) != 0) return 6;
+    if (litenpu_pkg_abi_supported(99u) != 0) return 7;
+    printf("PASS ABI_V6_ONLY\n");
+    return 0;
+}
+'''
+        abi_run = self._compile_and_run_c(
+            cc, "c99", "v6_abi_predicate_probe", abi_probe_src,
             [
                 f"-I{get_driver_include_dir()}",
                 f"-I{get_driver_internal_include_dir()}",
                 f"-I{_REPO_ROOT / 'software' / 'include'}",
             ],
         )
-        self.assertEqual(run.returncode, 0, f"C package helper probe failed:\n{run.stdout}\n{run.stderr}")
-        self.assertIn("PASS C_PACKAGE_HELPERS", run.stdout)
+        self.assertEqual(abi_run.returncode, 0, f"C ABI predicate probe failed:\n{abi_run.stdout}\n{abi_run.stderr}")
+        self.assertIn("PASS ABI_V6_ONLY", abi_run.stdout)
+        self.assertFalse(hasattr(common, "LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED"))
 
-        # C driver model loader end-to-end accept/reject via public-only static library.
+        # Build deterministic legacy-ABI + corrupted-v6 negative fixtures (never accepted).
+        fixtures: list[tuple[str, bytes, int]] = []
+        for abi in (0, 3, 4, 5, 7, 99, 0xFFFFFFFF):
+            minimal = struct.pack("<II", LITENPU_PKG_MAGIC, abi)
+            fixtures.append((f"legacy_abi_{abi:x}.bin", minimal, int(ps.LP_ERR_BAD_ABI)))
+        for abi in (4, 5, 99):
+            mutated = bytearray(valid_v6)
+            struct.pack_into("<I", mutated, int(ps.LP_PKG_V6_HEADER_OFFSET_ABI_VERSION), abi)
+            mutated[-1] ^= 0xFF
+            fixtures.append((f"v6_full_mut_abi_{abi}.bin", bytes(mutated), int(ps.LP_ERR_BAD_ABI)))
+
+        bad_magic = bytearray(valid_v6)
+        struct.pack_into("<I", bad_magic, 0, 0xDEADBEEF)
+        fixtures.append(("bad_magic_full.bin", bytes(bad_magic), int(ps.LP_ERR_BAD_MAGIC)))
+        fixtures.append(("bad_magic_min.bin", struct.pack("<II", 0xDEADBEEF, 6), int(ps.LP_ERR_BAD_MAGIC)))
+
+        bad_crc_payload = bytearray(valid_v6)
+        bad_crc_payload[-17] ^= 0x5A
+        fixtures.append(("bad_crc_payload.bin", bytes(bad_crc_payload), int(ps.LP_ERR_CRC_MISMATCH)))
+        bad_crc_header = bytearray(valid_v6)
+        old_crc = struct.unpack_from(
+            "<I", bad_crc_header, int(ps.LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32)
+        )[0]
+        struct.pack_into(
+            "<I", bad_crc_header, int(ps.LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32),
+            old_crc ^ 0xFFFFFFFF,
+        )
+        fixtures.append(("bad_crc_header.bin", bytes(bad_crc_header), int(ps.LP_ERR_CRC_MISMATCH)))
+
+        for label, blob in (
+            ("empty", b""),
+            ("short_4", valid_v6[:4]),
+            ("short_header_7", valid_v6[:7]),
+            ("short_header_8", valid_v6[:8]),
+            ("short_header_63", valid_v6[:63]),
+            ("short_header_127", valid_v6[:127]),
+            ("header_only_128", valid_v6[:128]),
+            ("truncated_minus_64", valid_v6[:-64]),
+            ("truncated_minus_1", valid_v6[:-1]),
+        ):
+            fixtures.append((f"truncated_{label}.bin", blob, int(ps.LP_ERR_PKG_TRUNCATED)))
+
+        for count in (0, 2):
+            pkg = ps.build_v6_package(parsed.plan, exec_plan_count=count)
+            fixtures.append((f"plan_count_{count}.bin", pkg, int(ps.LP_ERR_PLAN_COUNT)))
+
+        t0 = parsed.tensors[0]
+        span0 = t0.spans[0]
+        bad_tensor_plan = replace(
+            parsed.plan,
+            tensors=(replace(t0, spans=(replace(span0, byte_len=0xFFFFF),)),) + tuple(parsed.tensors[1:]),
+        )
+        fixtures.append(("bad_tensor_bounds.bin", ps.build_v6_package(bad_tensor_plan), int(ps.LP_ERR_BAD_PLAN)))
+
+        s0 = parsed.steps[0]
+        bad_step_plan = replace(
+            parsed.plan,
+            steps=(replace(s0, payload_offset=0xFFFFF),) + tuple(parsed.steps[1:]),
+        )
+        fixtures.append(("bad_step_bounds.bin", ps.build_v6_package(bad_step_plan), int(ps.LP_ERR_BAD_PLAN)))
+
+        # Write deterministic fixture files for C loader/driver end-to-end checks.
+        pkg_dir = self.work / "pkg_fixtures"
+        pkg_dir.mkdir(parents=True, exist_ok=True)
+        (pkg_dir / "valid_v6.bin").write_bytes(valid_v6)
+        for name, blob, _ in fixtures:
+            (pkg_dir / name).write_bytes(blob)
+
+        # C loader (`lp_pkg_load_and_validate`) accepts the v6 positive fixture + geometry/features.
+        probe = _compile_v6_loader_probe(self.work, cc, self.env)
+        valid_fields = _run_v6_loader_probe(
+            probe, valid_v6, expect_rc=int(ps.LP_ERR_OK),
+            geometry=ps.hw_geometry_from_hw_config(cfg),
+            available_features=int(cfg.feature_mask),
+            cwd=_REPO_ROOT, env=self.env,
+        )
+        self.assertEqual(valid_fields["load_rc"], "0")
+        self.assertEqual(valid_fields["diag_code"], "0")
+
+        code_names = {int(v): str(k) for k, v in ps.ERROR_CODES.items()}
+        for name, blob, expected_code in fixtures:
+            with self.subTest(fixture=name):
+                # parse_package rejects deterministically with exact numeric code/name.
+                with self.assertRaises(PackageParseError) as cm:
+                    parse_package(blob)
+                err = cm.exception
+                self.assertIsInstance(err, ValueError)
+                self.assertIsInstance(err, ps.PlanValidationError)
+                self.assertEqual(err.code, int(expected_code))
+                self.assertEqual(err.code_name, code_names[int(expected_code)])
+                with self.assertRaises(PackageParseError) as cm2:
+                    parse_package(blob)
+                self.assertEqual((cm2.exception.code, str(cm2.exception)), (err.code, str(err)))
+
+                # plan_schema parser rejects deterministically with same numeric code.
+                with self.assertRaises(ps.PlanValidationError) as cm_schema:
+                    ps.parse_v6_package(blob)
+                self.assertEqual(cm_schema.exception.code, int(expected_code))
+                self.assertEqual(cm_schema.exception.code, err.code)
+
+                # Clean-room oracle rejects independently with same numeric code.
+                with self.assertRaises(V6PackageError) as cm_emu:
+                    GoldenTileEmulator(blob)
+                self.assertEqual(cm_emu.exception.code, int(expected_code))
+                self.assertIsInstance(cm_emu.exception, ValueError)
+
+                # C loader/validator returns the same deterministic code.
+                c_fields = _run_v6_loader_probe(
+                    probe, blob, expect_rc=int(expected_code),
+                    cwd=_REPO_ROOT, env=self.env,
+                )
+                self.assertEqual(int(c_fields["load_rc"]), int(expected_code))
+                self.assertEqual(int(c_fields["diag_code"]), int(expected_code))
+
+                # BAD_ABI specifically reports the rejected ABI before payload parsing.
+                if int(expected_code) == int(ps.LP_ERR_BAD_ABI):
+                    self.assertEqual(err.code_name, "BAD_ABI")
+                    self.assertIn("ABI version", str(err))
+
+        # C driver model loader end-to-end accept/reject via public-only mock static library.
         make_bin = shutil.which("make")
         if make_bin is None:
             self.skipTest("make unavailable for C driver package fixture check")
@@ -1024,58 +1160,73 @@ class TestABICompat(unittest.TestCase):
         assert out_dir is not None
         driver_probe_src = self.work / "c_driver_pkg_fixture_probe.c"
         driver_probe_bin = self.work / "c_driver_pkg_fixture_probe"
+        expected_layers = len(parsed.steps)
         driver_probe_src.write_text(
-            "#include <stdio.h>\n"
-            "#include <stdlib.h>\n"
-            '#include "litenpu.h"\n\n'
-            "static int expect_load(litenpu_device_t *dev, const char *path, int expected)\n"
-            "{\n"
-            "    FILE *fp = fopen(path, \"rb\");\n"
-            "    unsigned char buf[4096];\n"
-            "    size_t n;\n"
-            "    litenpu_model_t *model = NULL;\n"
-            "    int rc;\n"
-            "    if (fp == NULL) { fprintf(stderr, \"FAIL open %s\\n\", path); return 1; }\n"
-            "    n = fread(buf, 1u, sizeof(buf), fp);\n"
-            "    fclose(fp);\n"
-            "    rc = litenpu_model_load_buffer(dev, buf, n, NULL, &model);\n"
-            "    if (rc != expected) {\n"
-            "        fprintf(stderr, \"FAIL %s expected=%d got=%d\\n\", path, expected, rc);\n"
-            "        if (model != NULL) litenpu_model_destroy(model);\n"
-            "        return 2;\n"
-            "    }\n"
-            "    if (expected == LITENPU_OK) {\n"
-            "        litenpu_model_info_t info;\n"
-            "        if (model == NULL) return 3;\n"
-            "        if (litenpu_model_get_info(model, &info) != LITENPU_OK || info.num_layers != 1u) {\n"
-            "            litenpu_model_destroy(model);\n"
-            "            return 4;\n"
-            "        }\n"
-            "        litenpu_model_destroy(model);\n"
-            "    } else if (model != NULL) {\n"
-            "        litenpu_model_destroy(model);\n"
-            "        return 5;\n"
-            "    }\n"
-            "    return 0;\n"
-            "}\n\n"
-            "int main(int argc, char **argv)\n"
-            "{\n"
-            "    litenpu_device_t *dev = NULL;\n"
-            "    int rc = 0;\n"
-            "    if (argc != 9) return 64;\n"
-            "    if (litenpu_open(\"mock://\", NULL, &dev) != LITENPU_OK || dev == NULL) return 65;\n"
-            "    rc |= expect_load(dev, argv[1], LITENPU_OK);\n"
-            "    rc |= expect_load(dev, argv[2], LITENPU_OK);\n"
-            "    rc |= expect_load(dev, argv[3], LITENPU_ERR_BAD_MAGIC);\n"
-            "    rc |= expect_load(dev, argv[4], LITENPU_ERR_CRC_MISMATCH);\n"
-            "    rc |= expect_load(dev, argv[5], LITENPU_ERR_PKG_TRUNCATED);\n"
-            "    rc |= expect_load(dev, argv[6], LITENPU_ERR_PKG_TRUNCATED);\n"
-            "    rc |= expect_load(dev, argv[7], LITENPU_ERR_BAD_ABI);\n"
-            "    rc |= expect_load(dev, argv[8], LITENPU_ERR_BAD_ABI);\n"
-            "    litenpu_close(dev);\n"
-            "    if (rc == 0) printf(\"PASS C_DRIVER_PKG_FIXTURES\\n\");\n"
-            "    return (rc == 0) ? 0 : 1;\n"
-            "}\n",
+            r'''#include <stdio.h>
+#include <stdlib.h>
+#include "litenpu.h"
+
+static int expect_load(litenpu_device_t *dev, const char *path, int expected,
+                       unsigned expected_layers)
+{
+    FILE *fp = fopen(path, "rb");
+    long sz;
+    unsigned char *buf = NULL;
+    size_t n = 0u;
+    litenpu_model_t *model = NULL;
+    int rc;
+
+    if (fp == NULL) { fprintf(stderr, "FAIL open %s\n", path); return 1; }
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 2; }
+    sz = ftell(fp);
+    if (sz < 0) { fclose(fp); return 3; }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return 4; }
+    n = (size_t)sz;
+    buf = (unsigned char *)malloc(n > 0u ? n : 1u);
+    if (buf == NULL) { fclose(fp); return 5; }
+    if (n > 0u && fread(buf, 1u, n, fp) != n) { free(buf); fclose(fp); return 6; }
+    fclose(fp);
+    rc = litenpu_model_load_buffer(dev, buf, n, NULL, &model);
+    free(buf);
+    if (rc != expected) {
+        fprintf(stderr, "FAIL %s expected=%d got=%d\n", path, expected, rc);
+        if (model != NULL) litenpu_model_destroy(model);
+        return 7;
+    }
+    if (expected == LITENPU_OK) {
+        litenpu_model_info_t info;
+        if (model == NULL) return 8;
+        if (litenpu_model_get_info(model, &info) != LITENPU_OK ||
+            info.num_layers != expected_layers) {
+            fprintf(stderr, "FAIL %s layers=%u expected=%u\n", path,
+                    (unsigned)info.num_layers, expected_layers);
+            litenpu_model_destroy(model);
+            return 9;
+        }
+        litenpu_model_destroy(model);
+    } else if (model != NULL) {
+        litenpu_model_destroy(model);
+        return 10;
+    }
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    litenpu_device_t *dev = NULL;
+    int i;
+    int rc = 0;
+    if (argc < 4 || ((argc - 1) % 3) != 0) return 64;
+    if (litenpu_open("mock://?onchip_kb=0", NULL, &dev) != LITENPU_OK || dev == NULL) return 65;
+    for (i = 1; i + 2 < argc; i += 3) {
+        rc |= expect_load(dev, argv[i], atoi(argv[i + 1]),
+                          (unsigned)strtoul(argv[i + 2], NULL, 0));
+    }
+    litenpu_close(dev);
+    if (rc == 0) printf("PASS C_DRIVER_V6_PKG_FIXTURES\n");
+    return (rc == 0) ? 0 : 1;
+}
+''',
             encoding="utf-8",
         )
         comp = subprocess.run(
@@ -1091,20 +1242,18 @@ class TestABICompat(unittest.TestCase):
             comp.returncode, 0,
             f"C driver fixture probe compile failed:\n{comp.stdout}\n{comp.stderr}",
         )
-        order = [
-            "valid_v5.bin", "valid_v4.bin", "bad_magic.bin", "bad_crc.bin",
-            "truncated_short.bin", "truncated_payload.bin", "bad_ver_3.bin", "bad_ver_99.bin",
-        ]
+        args = [str(driver_probe_bin), str(pkg_dir / "valid_v6.bin"), "0", str(expected_layers)]
+        for name, _blob, expected_code in fixtures:
+            args.extend([str(pkg_dir / name), str(int(expected_code)), "0"])
         run = subprocess.run(
-            [str(driver_probe_bin), *[str(pkg_dir / n) for n in order]],
-            cwd=str(_REPO_ROOT), env=self.env,
-            capture_output=True, text=True, timeout=30, check=False,
+            args, cwd=str(_REPO_ROOT), env=self.env,
+            capture_output=True, text=True, timeout=60, check=False,
         )
         self.assertEqual(
             run.returncode, 0,
             f"C driver fixture probe failed:\n{run.stdout}\n{run.stderr}",
         )
-        self.assertIn("PASS C_DRIVER_PKG_FIXTURES", run.stdout)
+        self.assertIn("PASS C_DRIVER_V6_PKG_FIXTURES", run.stdout)
 
     # 9. A-03 contract generator --check + tamper reverse gate -------------------------------------
 
@@ -1126,7 +1275,7 @@ class TestABICompat(unittest.TestCase):
         )
         self.assertIn("Contract check OK", check.stdout)
 
-        base = get_build_dir("refactor", "P3B", "test_t4", "test_abi_compat", "contract_tamper")
+        base = get_build_dir("refactor", "P4", "TESTA", "test_abi_compat", "contract_tamper")
         shutil.rmtree(base, ignore_errors=True)
         root = base / "root"
         out = base / "out"
@@ -1209,9 +1358,17 @@ class TestABICompat(unittest.TestCase):
 
         self.assertEqual(_contract_gen.PKG_MAGIC, spec["abi"]["pkg_magic"])
         self.assertEqual(_contract_gen.PKG_ABI_VERSION, spec["abi"]["pkg_abi_version"])
-        self.assertEqual(_contract_gen.PKG_ABI_VERSION_MIN, spec["abi"]["pkg_abi_version_min"])
+        self.assertEqual(spec["abi"]["pkg_abi_version"], 6)
+        self.assertEqual(_contract_gen.PKG_ABI_VERSION, 6)
         self.assertEqual(_contract_gen.PKG_ABI_VERSION, LITENPU_PKG_ABI_VERSION)
         self.assertEqual(_contract_gen.PKG_MAGIC, LITENPU_PKG_MAGIC)
+        self.assertEqual(LITENPU_PKG_ABI_VERSION, 6)
+        self.assertFalse(hasattr(_contract_gen, "PKG_ABI_VERSION_MIN"))
+        self.assertFalse(hasattr(common, "LITENPU_PKG_ABI_VERSION_MIN"))
+        self.assertFalse(hasattr(common, "LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED"))
+        self.assertNotIn("pkg_abi_version_min", spec["abi"])
+        spec_text = (_REPO_ROOT / "spec" / "capability_geometry.json").read_text(encoding="utf-8")
+        self.assertNotIn("pkg_abi_version_min", spec_text)
         cap_text = (_REPO_ROOT / "driver/include/internal/litenpu_capability_gen.h").read_text(
             encoding="utf-8"
         )
@@ -1219,6 +1376,12 @@ class TestABICompat(unittest.TestCase):
             encoding="utf-8"
         )
         public_text = (_REPO_ROOT / "driver/include/litenpu.h").read_text(encoding="utf-8")
+        abi_text = (_REPO_ROOT / "software/include/litenpu_abi.h").read_text(encoding="utf-8")
+        for rel in gen_rels:
+            text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("PKG_ABI_VERSION_MIN", text, f"legacy MIN symbol in {rel}")
+        self.assertNotIn("LITENPU_PKG_ABI_VERSION_MIN", abi_text)
+        self.assertRegex(abi_text, r"#define\s+LITENPU_PKG_ABI_VERSION\s+6u\b")
         self.assertRegex(cap_text, rf"#define\s+LITENPU_PKG_ABI_VERSION\s+{int(spec['abi']['pkg_abi_version'])}u\b")
         self.assertRegex(cap_text, rf"#define\s+LITENPU_PKG_MAGIC\s+0x{int(spec['abi']['pkg_magic']):08X}u\b")
         self.assertRegex(uapi_text, rf"#define\s+NPU_CONTRACT_HW_ABI_VERSION\s+{int(spec['abi']['hw_abi_version'])}u\b")

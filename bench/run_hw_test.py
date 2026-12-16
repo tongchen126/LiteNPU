@@ -16,6 +16,7 @@
 #
 
 import argparse
+from dataclasses import dataclass
 import importlib.util
 import json
 import os
@@ -44,15 +45,37 @@ from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
-    PackageIOBinding,
     get_build_dir,
     load_hw_config_from_dir,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
-from litenpu.compiler.packer import compile_onnx_to_package, compute_layer_ops
+from litenpu.compiler.packer import compile_onnx_to_package, compute_layer_ops, parse_package
 from litenpu.deploy.bundle import create_deployment_bundle, resolve_cli_hw_config_override
 from litenpu.deploy.transport import load_sram_bitstream, parse_soc_metadata
+
+
+@dataclass(frozen=True)
+class _FallbackIOBinding:
+    """Minimal v6 IO view used only when a package declares no IO records."""
+
+    name: str
+    direction: int
+    dtype: int
+    zp: int = 0
+    arena_offset: int = 0
+    byte_size: int = 0
+    row_stride_bytes: int = 0
+    scale: float = 1.0
+    ndim: int = 1
+    layout: int = 0
+    prepack_kind: int = 0
+    prepack_pad_value: int = 0
+    prepack_flags: int = 0
+    shape0: int = 1
+    shape1: int = 1
+    shape2: int = 1
+    shape3: int = 1
 
 
 # Canonical Production Device URIs & Bundle Validation ---------------------------------------------
@@ -247,15 +270,15 @@ def build_mnist_benchmark_bundle(
         for idx in range(num_samples):
             q_nhwc = quantize_input_nchw_to_nhwc(
                 x_fp32[idx : idx + 1],
-                compiled.lowered.input_scale,
-                compiled.lowered.input_zp,
+                compiled.header.input_scale,
+                compiled.header.input_zp,
             ).reshape(-1)
             in_q_list.append(q_nhwc)
             exp_q_list.append(emu.run(q_nhwc).reshape(-1))
 
         in_q_arr  = np.stack(in_q_list, axis=0)
         exp_q_arr = np.stack(exp_q_list, axis=0)
-        ops_info  = compute_layer_ops(compiled.lowered.layer_descs)
+        ops_info  = compute_layer_ops(compiled, tile_m=hw_cfg.tile_m)
 
         extra_meta = {
             "u0_fp32_accuracy":     u0_rep["fp32_accuracy"],
@@ -305,7 +328,7 @@ def build_mnist_benchmark_bundle(
     )
 
 
-def _sample_random_input_for_binding(rng: np.random.Generator, ib: PackageIOBinding) -> np.ndarray:
+def _sample_random_input_for_binding(rng: np.random.Generator, ib) -> np.ndarray:
     dt = _np_dtype_from_code(ib.dtype)
     elem_b = max(1, int(dt.itemsize))
     count = max(1, int(ib.byte_size) // elem_b)
@@ -357,7 +380,7 @@ def build_onnx_benchmark_bundle(
     emu = GoldenTileEmulator(compiled.pkg_bytes, hw_config=hw_cfg)
     in_bs, out_bs = _emu_io_bindings(emu)
     is_multi = (len(in_bs) != 1 or len(out_bs) != 1)
-    ops_info = compute_layer_ops(compiled.lowered.layer_descs, tile_m=hw_cfg.tile_m)
+    ops_info = compute_layer_ops(compiled, tile_m=hw_cfg.tile_m)
 
     rng = np.random.default_rng(seed)
     jobs_spec: list[dict] = []
@@ -417,21 +440,23 @@ def _model_np_dtypes(m_info: dict) -> tuple[np.dtype, np.dtype]:
     return in_dt, out_dt
 
 
-def _emu_io_bindings(emu: GoldenTileEmulator) -> tuple[list[PackageIOBinding], list[PackageIOBinding]]:
+def _emu_io_bindings(emu: GoldenTileEmulator) -> tuple[list[Any], list[Any]]:
     if emu.io_bindings:
         in_bs  = [b for b in emu.io_bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
         out_bs = [b for b in emu.io_bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
         return in_bs, out_bs
     hdr = emu.header
     return (
-        [PackageIOBinding(direction=IO_DIR_INPUT, dtype=int(hdr.input_dtype), zp=int(hdr.input_zp),
-                          arena_offset=int(hdr.input_offset), byte_size=int(hdr.input_bytes), name="input")],
-        [PackageIOBinding(direction=IO_DIR_OUTPUT, dtype=int(hdr.output_dtype), zp=int(hdr.output_zp),
-                          arena_offset=int(hdr.output_offset), byte_size=int(hdr.output_bytes), name="output")],
+        [_FallbackIOBinding(name="input", direction=IO_DIR_INPUT, dtype=int(hdr.input_dtype),
+                            zp=int(hdr.input_zp), arena_offset=int(hdr.input_offset),
+                            byte_size=int(hdr.input_bytes))],
+        [_FallbackIOBinding(name="output", direction=IO_DIR_OUTPUT, dtype=int(hdr.output_dtype),
+                            zp=int(hdr.output_zp), arena_offset=int(hdr.output_offset),
+                            byte_size=int(hdr.output_bytes))],
     )
 
 
-def _resolve_output_key(ob: PackageIOBinding, idx: int, total_outs: int) -> str:
+def _resolve_output_key(ob, idx: int, total_outs: int) -> str:
     return ob.name if ob.name else (f"output_{idx}" if total_outs > 1 else "output")
 
 
@@ -447,12 +472,14 @@ def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[
 
     for model_name, m_info in manifest.get("models", {}).items():
         pkg_bytes = (bundle_dir / m_info["pkg_relpath"]).read_bytes()
+        parsed = parse_package(pkg_bytes)
         emu = GoldenTileEmulator(pkg_bytes, hw_config=bundle_hw)
         pkg_blobs[model_name] = pkg_bytes
         emulators[model_name] = emu
-        in_dt_name  = DType(emu.header.input_dtype).name
-        out_dt_name = DType(emu.header.output_dtype).name
+        in_dt_name  = DType(int(emu.header.input_dtype)).name
+        out_dt_name = DType(int(emu.header.output_dtype)).name
         in_bs, out_bs = _emu_io_bindings(emu)
+        req_mask = int(parsed.required_features)
         models_meta[model_name] = {
             **(m_info.get("extra_meta") or {}),
             "pkg_bytes":             m_info["pkg_bytes"],
@@ -465,8 +492,8 @@ def build_golden_records_from_bundle(bundle_dir: Path, manifest: dict) -> tuple[
             "outputs":               m_info.get("outputs") or [],
             "input_dtype":           m_info.get("input_dtype", in_dt_name),
             "output_dtype":          m_info.get("output_dtype", out_dt_name),
-            "required_features":     m_info.get("required_features", HWFeature.format_expr(emu.header.required_features)),
-            "required_feature_mask": int(m_info.get("required_feature_mask", emu.header.required_features)),
+            "required_features":     m_info.get("required_features", HWFeature.format_expr(req_mask)),
+            "required_feature_mask": int(m_info.get("required_feature_mask", req_mask)),
             "num_layers":            m_info["num_layers"],
             "logical_ops_per_inf":   m_info["logical_ops_per_inf"],
             "padded_ops_per_inf":    m_info["padded_ops_per_inf"],

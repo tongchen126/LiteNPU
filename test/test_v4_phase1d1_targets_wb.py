@@ -20,35 +20,28 @@ import tempfile
 import unittest
 
 import numpy as np
+import onnx
+from onnx import TensorProto, helper, numpy_helper
 from migen import Array, ClockDomain, FSM, If, Module, NextState, NextValue, Signal, run_simulation
 from litex.build.generic_platform import GenericPlatform
 from litex.soc.integration.soc_core import SoCCore
 from litex.soc.interconnect import wishbone
 
 from litenpu.common import (
-    LITENPU_ALIGN_BYTES,
-    ActType,
     AddrSpaceID,
-    ChannelEpilogue,
     DescOpcode,
     HWOpMode,
     HWTileDesc,
     HardwareConfig,
     IRQ_FENCE_DONE,
-    LayerDesc,
-    LayerFlags,
-    OpType,
-    align_up,
     get_build_dir,
     get_tool_env,
     pack_addr_space_cfg,
-    quantize_multiplier,
 )
+from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
 from litenpu.soc import add_litenpu
 from test.harness import pack_flags_word, pack_quant_word
-from test.test_runtime_u6 import _assemble_pkg
 
 _REPO_ROOT    = Path(__file__).resolve().parent.parent
 _BAREMETAL_PY = _REPO_ROOT / "targets" / "xc7k70t_litenpu_baremetal.py"
@@ -73,34 +66,49 @@ def _has_boards_repo() -> bool:
 
 
 def _build_8x8_gemm_golden(cfg: HardwareConfig, seed: int = 303):
+    """Compile an 8x8x8 INT8 QDQ GEMM+ReLU v6 package and return HW blobs + 0-ULP golden."""
     rng = np.random.default_rng(seed)
     in_zp, out_zp = -17, 4
     m = n = k = 8
-    w_i8 = rng.integers(-64, 64, size=(n, k), dtype=np.int8)
-    b_i32 = rng.integers(-1200, 1200, size=(n,), dtype=np.int32)
-    w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, cfg.tile_n, cfg.tile_k, cfg.simd_k)
-    w_blob = w_packed.tobytes()
-    eff_b = b_i32 - in_zp * w_i8.astype(np.int32).sum(axis=1)
-    mult_arr, rsh_arr = quantize_multiplier(rng.uniform(0.005, 0.03, size=(n,)))
-    epi_raw = b"".join(ChannelEpilogue(int(eff_b[i]), int(mult_arr[i]), int(rsh_arr[i])).pack() for i in range(n))
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
-    out_off = align_up(m * k, LITENPU_ALIGN_BYTES)
-    layer = LayerDesc(
-        op_type=int(OpType.GEMM), act_type=int(ActType.RELU),
-        flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
-        in_h=m, in_w=1, in_c=k, out_h=m, out_w=1, out_c=n,
-        m_padded=m, n_padded=n_pad, k_padded=k_pad,
-        in_arena_off=0, out_arena_off=out_off, weight_pkg_off=0, epilogue_pkg_off=0,
-        clamp_min=out_zp, clamp_max=127, in_zp=in_zp, out_zp=out_zp,
+    w_i8 = rng.integers(-64, 64, size=(k, n), dtype=np.int8)
+    w_sc = np.maximum(
+        np.max(np.abs(w_i8.astype(np.float32)), axis=0) / 127.0, 1e-5
+    ).astype(np.float32)
+    inits = [
+        numpy_helper.from_array(np.array(0.04, dtype=np.float32), "in_sc"),
+        numpy_helper.from_array(np.array(in_zp, dtype=np.int8), "in_zp"),
+        numpy_helper.from_array(w_i8, "w_q"),
+        numpy_helper.from_array(w_sc, "w_sc"),
+        numpy_helper.from_array(np.zeros((n,), dtype=np.int8), "w_zp"),
+        numpy_helper.from_array(np.array(0.06, dtype=np.float32), "out_sc"),
+        numpy_helper.from_array(np.array(out_zp, dtype=np.int8), "out_zp"),
+    ]
+    nodes = [
+        helper.make_node("QuantizeLinear", ["X", "in_sc", "in_zp"], ["X_q"]),
+        helper.make_node("DequantizeLinear", ["X_q", "in_sc", "in_zp"], ["X_dq"]),
+        helper.make_node("DequantizeLinear", ["w_q", "w_sc", "w_zp"], ["w_dq"], axis=1),
+        helper.make_node("MatMul", ["X_dq", "w_dq"], ["mm"]),
+        helper.make_node("Relu", ["mm"], ["mm_r"]),
+        helper.make_node("QuantizeLinear", ["mm_r", "out_sc", "out_zp"], ["Y_q"]),
+        helper.make_node("DequantizeLinear", ["Y_q", "out_sc", "out_zp"], ["Y"]),
+    ]
+    proto = helper.make_model(
+        helper.make_graph(
+            nodes, "mode3b_gemm_8x8x8",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, m, k])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, m, n])],
+            inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 21)], ir_version=10,
     )
-    pkg = _assemble_pkg(
-        layers=[layer], weights_blob=w_blob, epilogue_blob=epi_blob,
-        arena_bytes=align_up(out_off + m * n, LITENPU_ALIGN_BYTES),
-        input_offset=0, input_bytes=m * k, output_offset=out_off, output_bytes=m * n,
-        input_zp=in_zp, output_zp=out_zp, hw_cfg=cfg,
-    )
+    onnx.checker.check_model(proto)
+    compiled = compile_onnx_to_package(proto, hw_config=cfg)
+    layer = compiled.lowered.layer_descs[0]
+    w_blob = bytes(compiled.lowered.weights_blob)
+    epi_raw = bytes(compiled.lowered.epilogue_blob[: n * 12])
+    out_zp = int(layer.out_zp)
     x_i8 = rng.integers(-128, 128, size=(m, k), dtype=np.int8)
-    golden = GoldenTileEmulator(pkg, hw_config=cfg).run(x_i8).reshape(m, n)
+    golden = GoldenTileEmulator(compiled.pkg_bytes, hw_config=cfg).run(x_i8).reshape(m, n)
     return x_i8.tobytes(), w_blob, epi_raw, out_zp, golden.tobytes()
 
 

@@ -707,12 +707,23 @@ class TileLoopPlanAndPackageValidationTests(_PlanErrorAssertions, unittest.TestC
 
         err = self.expect_plan_error(
             lambda: ps.validate_plan(
-                replace(plan, steps=(replace(step0, template_size=4096 + 64), step1)),
+                replace(
+                    plan,
+                    steps=(
+                        replace(
+                            step0,
+                            template_size=int(ps.LP_MAX_TEMPLATE_BYTES) + 64,
+                        ),
+                        step1,
+                    ),
+                ),
                 plan_header=header,
             ),
             ps.LP_ERR_BAD_PLAN,
         )
-        self.assertEqual(err.details["template_size"], 4096 + 64)
+        self.assertEqual(
+            err.details["template_size"], int(ps.LP_MAX_TEMPLATE_BYTES) + 64
+        )
 
         # TEMPLATES section total bytes must be a multiple of 64.
         err = self.expect_plan_error(

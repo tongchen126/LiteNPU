@@ -28,6 +28,8 @@ import struct
 import subprocess
 import unittest
 
+import numpy as np
+
 from litenpu.common import (
     AddrSpaceID,
     DescOpcode,
@@ -36,6 +38,8 @@ from litenpu.common import (
     HWTileDesc,
     HWOpMode,
     HardwareConfig,
+    LayerFlags,
+    align_up,
     get_build_dir,
     pack_addr_space_cfg,
 )
@@ -52,7 +56,14 @@ from litenpu.compiler.layout_normalize import (
     BUFFER_SLOT_WEIGHTS,
     BUFFER_SPACE_IDS,
 )
-from test.harness.models import build_parametric_gemm_onnx
+from test.test_plan_executor_serial import (
+    build_micro_gemm_onnx,
+    compile_v6_mock_ring_probe,
+    geom_fields_from_hw_geometry,
+    oracle_output_bytes,
+    plan_single_span,
+    run_v6_mock_ring_probe,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BUILD_DIR = get_build_dir("refactor", "P3A", "contract_tests_1")
@@ -139,6 +150,9 @@ class _TileReference:
     weight_space: int
     epilogue_space: int
     output_space: int
+    weight_layer_offset: int = 0
+    epilogue_layer_offset: int = 0
+    weight_nt_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -197,6 +211,78 @@ def _derive_tile_references(parsed: ps.ParsedPackage) -> tuple[list[_TileReferen
         w_span = w_t.spans[0]
         epi_span = epi_t.spans[0]
         out_span = out_t.spans[0]
+        # Canonical GEMM params reference aux-resident row-major weights/epilogue,
+        # while hardware templates must reference the slot-1/slot-2 lowering blobs.
+        aux_lo = int(header.aux_offset)
+        aux_hi = aux_lo + int(header.aux_size)
+        if not (
+            aux_lo <= int(params.weight_offset)
+            and int(params.weight_offset) + int(params.weight_bytes) <= aux_hi
+        ):
+            raise AssertionError("GemmParams canonical weight_offset not in CONSTANTS aux region.")
+        if not (
+            aux_lo <= int(params.epilogue_offset)
+            and int(params.epilogue_offset)
+                + int(params.epilogue_count) * int(params.epilogue_record_bytes) <= aux_hi
+        ):
+            raise AssertionError("GemmParams canonical epilogue_offset not in CONSTANTS aux region.")
+        if not (
+            0 <= int(w_span.byte_offset)
+            and int(w_span.byte_offset) + int(w_span.byte_len) <= int(header.weights_size)
+        ):
+            raise AssertionError("Hardware weight span outside LCP2 weights region.")
+        if not (
+            0 <= int(epi_span.byte_offset)
+            and int(epi_span.byte_offset) + int(epi_span.byte_len) <= int(header.epilogue_size)
+        ):
+            raise AssertionError("Hardware epilogue span outside LCP2 epilogue region.")
+
+        # Frozen LCP2 OpRecord carries the clean v6 layer semantics (logical dims/flags).
+        oprec_off = int(header.op_records_offset) + step_index * int(pp.OP_RECORD_BYTES)
+        oprec = pp.unpack_op_record(
+            parsed.constants[oprec_off:oprec_off + int(pp.OP_RECORD_BYTES)]
+        )
+        layer_flags = int(oprec.layer_flags)
+        per_ch = bool(layer_flags & int(LayerFlags.PER_CHANNEL_REQ))
+        if not per_ch:
+            raise AssertionError(f"step {step_index} micro GEMM expected PER_CHANNEL_REQ.")
+        if int(oprec.in_dtype) in (int(DType.INT8), int(DType.UINT8)):
+            if int(oprec.w_dtype) in (int(DType.INT8), int(DType.UINT8)):
+                nt_w_bytes = int(params.k_padded) * int(params.tile_n)
+            else:
+                group_size = (
+                    (1 << (int(oprec.param1) & 0x0F))
+                    if (layer_flags & int(LayerFlags.GROUP_QUANT)) else 0
+                )
+                num_kt = int(params.k_padded) // int(params.tile_k)
+                ktile_b = (int(params.tile_n) * int(params.tile_k)) // 2
+                if group_size == 0:
+                    nt_w_bytes = num_kt * ktile_b
+                else:
+                    num_grps = (int(params.k_padded) + group_size - 1) // group_size
+                    hdr_b = align_up(2 * int(params.tile_n), 16)
+                    nt_w_bytes = num_grps * hdr_b + num_kt * ktile_b
+        else:
+            raise AssertionError("micro GEMM expected 8-bit weights.")
+
+        # Hardware descriptor row strides follow runner/cmd_builder formulas.
+        if layer_flags & int(LayerFlags.STRIDED_IN):
+            in_row_stride = align_up(int(oprec.in_c), int(params.tile_n))
+        else:
+            in_row_stride = int(oprec.in_c)
+        if layer_flags & int(LayerFlags.PAD64_IN):
+            if in_row_stride >= 1024 and (in_row_stride % 512) == 0:
+                in_row_stride = align_up(in_row_stride, 64) + 64
+        if layer_flags & int(LayerFlags.STRIDED_OUT):
+            dst_stride = align_up(int(oprec.out_c), int(params.tile_n))
+        else:
+            dst_stride = int(oprec.out_c)
+        if layer_flags & int(LayerFlags.PAD64_OUT):
+            if dst_stride >= 1024 and (dst_stride % 512) == 0:
+                dst_stride = align_up(dst_stride, 64) + 64
+            out_row_stride = dst_stride
+        else:
+            out_row_stride = int(params.n_padded)
 
         in_slot = int(in_span.buffer_slot)
         w_slot = int(w_span.buffer_slot)
@@ -257,11 +343,11 @@ def _derive_tile_references(parsed: ps.ParsedPackage) -> tuple[list[_TileReferen
                     | ((out_dtype & 0xF) << 24)
                     | ((1 if asym_w_zp else 0) << 29)
                 )
-                in_off = int(in_span.byte_offset) + mt * int(params.tile_m) * int(in_t.row_stride_bytes)
-                w_off = int(w_span.byte_offset) + nt * int(params.tile_n) * int(w_t.row_stride_bytes)
+                in_off = int(in_span.byte_offset) + mt * int(params.tile_m) * int(in_row_stride)
+                w_off = int(w_span.byte_offset) + nt * int(nt_w_bytes)
                 out_off = (
                     int(out_span.byte_offset)
-                    + mt * int(params.tile_m) * int(out_t.row_stride_bytes)
+                    + mt * int(params.tile_m) * int(out_row_stride)
                     + nt * int(params.tile_n)
                 )
                 epi_off = int(epi_span.byte_offset) + nt * int(params.tile_n) * int(pp.EPILOGUE_RECORD_BYTES)
@@ -271,8 +357,8 @@ def _derive_tile_references(parsed: ps.ParsedPackage) -> tuple[list[_TileReferen
                     "weight_base": 0,
                     "epi_base": 0,
                     "out_base": 0,
-                    "in_row_stride": int(in_t.row_stride_bytes),
-                    "out_row_stride": int(out_t.row_stride_bytes),
+                    "in_row_stride": int(in_row_stride),
+                    "out_row_stride": int(out_row_stride),
                     "k_len": int(params.k_padded),
                     "quant_cfg": int(quant_cfg),
                     "in2_base": 0,
@@ -315,6 +401,9 @@ def _derive_tile_references(parsed: ps.ParsedPackage) -> tuple[list[_TileReferen
                     weight_space=int(w_space),
                     epilogue_space=int(epi_space),
                     output_space=int(out_space),
+                    weight_layer_offset=int(w_span.byte_offset),
+                    epilogue_layer_offset=int(epi_span.byte_offset),
+                    weight_nt_bytes=int(nt_w_bytes),
                 ))
     return refs, header
 
@@ -423,13 +512,7 @@ class TestRelocContract(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        model = build_parametric_gemm_onnx(
-            m_rows=1,
-            k_cols=24,
-            n_cols=12,
-            hidden_dim=24,
-            seed=102,
-        )
+        model = build_micro_gemm_onnx()
         cls.hw_config = HardwareConfig(features=HWFeature.CORE_BASE)
         cls.result = pb.compile_onnx_to_v6_package(model, hw_config=cls.hw_config)
         cls.parsed = cls.result.parsed
@@ -805,30 +888,26 @@ class TestRelocContract(unittest.TestCase):
 
                     desc = HWTileDesc.unpack(patched_slice)
                     # Address-independent semantics: resolve patched addresses against the chosen
-                    # BO bases and compare with frozen GemmParams/tensor-span offsets.
-                    expected_weight_rel = (
-                        int(ref.params.weight_offset)
-                        - int(header.weights_offset)
-                        + ref.nt * int(ref.params.tile_n) * int(ref.params.weight_row_stride_bytes)
+                    # BO bases and compare with hardware-packed weight/epilogue + tensor spans.
+                    self.assertEqual(
+                        ref.weight_offset - ref.weight_layer_offset,
+                        ref.nt * int(ref.weight_nt_bytes),
                     )
-                    expected_epi_rel = (
-                        int(ref.params.epilogue_offset)
-                        - int(header.epilogue_offset)
-                        + ref.nt * int(ref.params.tile_n) * int(ref.params.epilogue_record_bytes)
+                    self.assertEqual(
+                        ref.epilogue_offset - ref.epilogue_layer_offset,
+                        ref.nt * int(ref.params.tile_n) * int(ref.params.epilogue_record_bytes),
                     )
-                    self.assertEqual(expected_weight_rel, ref.weight_offset)
-                    self.assertEqual(expected_epi_rel, ref.epilogue_offset)
                     self.assertEqual(
                         int(desc.in_base) - int(bases[ref.input_buffer_slot]),
                         ref.input_offset,
                     )
                     self.assertEqual(
                         int(desc.weight_base) - int(bases[ref.weight_buffer_slot]),
-                        expected_weight_rel,
+                        ref.weight_offset,
                     )
                     self.assertEqual(
                         int(desc.epi_base) - int(bases[ref.epilogue_buffer_slot]),
-                        expected_epi_rel,
+                        ref.epilogue_offset,
                     )
                     self.assertEqual(
                         int(desc.out_base) - int(bases[ref.output_buffer_slot]),
@@ -1665,6 +1744,41 @@ class TestRelocContract(unittest.TestCase):
         c_rc, c_patched = self._probe_apply(overflow_tpls, overflow_relocs, near_max64)
         self.assertEqual(c_rc, -26)
         self.assertIsNone(c_patched)
+
+    # C Loader/Binder + Mock CommandRing 0-ULP Evidence ---------------------------------------
+
+    def test_c_mock_ring_loader_binding_0ulp_on_emitted_package(self) -> None:
+        _in_off, in_len = plan_single_span(self.parsed, 0)
+        _out_off, out_len = plan_single_span(self.parsed, 5)
+        rng = np.random.default_rng(424242)
+        input_bytes = rng.integers(-128, 128, size=in_len).astype(np.int8).tobytes()
+        expected = oracle_output_bytes(self.pkg_bytes, self.hw_config, input_bytes)
+        self.assertEqual(len(expected), out_len)
+        probe = compile_v6_mock_ring_probe()
+        geom_fields = geom_fields_from_hw_geometry(self.result.hw_geometry)
+        for label, extra in (
+            ("map0_per_slot", ["--base-map", "0"]),
+            ("map1_high_shared_window", ["--base-map", "1", "--shared-window"]),
+        ):
+            with self.subTest(case=label):
+                fields, _emitted = run_v6_mock_ring_probe(
+                    probe,
+                    self.pkg_bytes,
+                    geom_fields=geom_fields,
+                    features=int(self.hw_config.feature_mask),
+                    input_bytes=input_bytes,
+                    expected_bytes=expected,
+                    extra_args=extra,
+                )
+                self.assertEqual(fields["result"], "PASS")
+                self.assertEqual(fields["load_rc"], "0")
+                self.assertEqual(fields["bind_rc"], "0")
+                self.assertEqual(fields["ring_ok"], "1")
+                self.assertEqual(fields["templates"], "3")
+                self.assertEqual(fields["relocs"], "12")
+                self.assertEqual(fields["checked_bytes"], str(out_len))
+                self.assertEqual(fields["expected_match"], "1")
+                self.assertEqual(fields["output_hex"], expected.hex())
 
 
 if __name__ == "__main__":

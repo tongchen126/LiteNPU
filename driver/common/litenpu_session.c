@@ -94,21 +94,23 @@ typedef struct {
 } sess_shape_cache_entry_t;
 
 struct litenpu_model {
-    litenpu_device_t    *dev;
-    litenpu_model_cfg_t  cfg;
-    const uint8_t       *pkg_blob;
-    uint8_t             *owned_blob;
-    size_t               pkg_bytes;
-    litenpu_pkg_header_t hdr;
-    uint32_t             num_inputs;
-    uint32_t             num_outputs;
-    litenpu_io_info_t   *inputs;
-    litenpu_io_info_t   *outputs;
-    litenpu_io_info_t    static_inputs[LITENPU_SESSION_MAX_STATIC_IO];
-    litenpu_io_info_t    static_outputs[LITENPU_SESSION_MAX_STATIC_IO];
-    bool                 io_heap_allocated;
-    bool                 owns_heap_struct;
-    int32_t              static_slot;
+    litenpu_device_t              *dev;
+    litenpu_model_cfg_t            cfg;
+    const uint8_t                 *pkg_blob;
+    uint8_t                       *owned_blob;
+    size_t                         pkg_bytes;
+    lp_loaded_package_t            loaded;
+    litenpu_v6_constants_header_t  constants_meta;
+    lp_load_diag_t                 load_diag;
+    uint32_t                       num_inputs;
+    uint32_t                       num_outputs;
+    litenpu_io_info_t             *inputs;
+    litenpu_io_info_t             *outputs;
+    litenpu_io_info_t              static_inputs[LITENPU_SESSION_MAX_STATIC_IO];
+    litenpu_io_info_t              static_outputs[LITENPU_SESSION_MAX_STATIC_IO];
+    bool                           io_heap_allocated;
+    bool                           owns_heap_struct;
+    int32_t                        static_slot;
 };
 
 typedef struct {
@@ -188,30 +190,7 @@ static uint8_t                g_static_sess_used[LITENPU_SESSION_STATIC_SESSIONS
 static struct litenpu_delegate g_static_delegates[LITENPU_SESSION_STATIC_DELEGATES];
 static uint8_t                g_static_dlg_used[LITENPU_SESSION_STATIC_DELEGATES];
 
-/* Freestanding String, Division & IEEE CRC32 Helpers ------------------------------------------- */
-
-static const uint32_t k_sess_crc32_nibble[16] = {
-    0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
-    0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
-    0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
-    0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
-};
-
-static uint32_t sess_crc32(const void *data, size_t len)
-{
-    const uint8_t *p = (const uint8_t *)data;
-    uint32_t crc = 0xFFFFFFFFu;
-    size_t i;
-
-    if (data == NULL || len == 0u) {
-        return 0u;
-    }
-    for (i = 0u; i < len; ++i) {
-        crc = (crc >> 4) ^ k_sess_crc32_nibble[(crc ^ p[i]) & 0x0Fu];
-        crc = (crc >> 4) ^ k_sess_crc32_nibble[(crc ^ (p[i] >> 4)) & 0x0Fu];
-    }
-    return ~crc;
-}
+/* Freestanding String & Division Helpers -------------------------------------------------------- */
 
 static uint64_t sess_udiv64(uint64_t num, uint64_t den)
 {
@@ -359,33 +338,6 @@ static size_t sess_align_up_size(size_t val, size_t align)
     return (val + (align - 1u)) & ~(align - 1u);
 }
 
-/* Canonical package layout (see `litenpu_pkg_layout64()` in `litenpu_hw_regs.h`). */
-static int sess_pkg_layout(
-    const litenpu_pkg_header_t *hdr,
-    size_t                     *trailer_off_out,
-    uint32_t                   *io_cnt_out,
-    size_t                     *expected_bytes_out)
-{
-    uint64_t trailer_off = 0u;
-    uint64_t total       = 0u;
-    uint32_t io_cnt      = 0u;
-    int      lrc         = litenpu_pkg_layout64(hdr, &trailer_off, &io_cnt, &total);
-
-    if (lrc == LITENPU_PKG_LAYOUT_BOUNDS) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    if (lrc != LITENPU_PKG_LAYOUT_OK) {
-        return LITENPU_ERR_PKG_TRUNCATED;
-    }
-    if (total > (uint64_t)((size_t)-1)) {
-        return LITENPU_ERR_PKG_TRUNCATED;
-    }
-    *trailer_off_out    = (size_t)trailer_off;
-    *io_cnt_out         = io_cnt;
-    *expected_bytes_out = (size_t)total;
-    return LITENPU_OK;
-}
-
 static uint32_t sess_dtype_bytes(uint8_t dtype)
 {
     switch ((litenpu_dtype_t)dtype) {
@@ -428,30 +380,30 @@ static void sess_unlock_session(litenpu_session_t *sess)
     }
 }
 
-static void sess_io_info_from_binding(
-    const litenpu_pkg_io_binding_t *b,
-    litenpu_io_info_t              *out)
+static void sess_io_info_from_v6(
+    const litenpu_v6_io_record_t *rec,
+    litenpu_io_info_t            *out)
 {
     uint32_t i;
     litenpu_drv_memzero(out, sizeof(*out));
-    out->direction        = b->direction;
-    out->dtype            = b->dtype;
-    out->zp               = b->zp;
-    out->ndim             = b->ndim;
-    out->arena_offset     = b->arena_offset;
-    out->byte_size        = b->byte_size;
-    out->row_stride_bytes = b->row_stride_bytes;
-    out->scale            = b->scale;
+    out->direction        = rec->direction;
+    out->dtype            = rec->dtype;
+    out->zp               = rec->zp;
+    out->ndim             = rec->ndim;
+    out->arena_offset     = rec->arena_offset;
+    out->byte_size        = rec->byte_size;
+    out->row_stride_bytes = rec->row_stride_bytes;
+    out->scale            = rec->scale;
     for (i = 0u; i < 4u; ++i) {
-        out->shape[i] = b->shape[i];
+        out->shape[i] = rec->shape[i];
     }
-    for (i = 0u; i < 24u; ++i) {
-        out->name[i] = b->name[i];
+    for (i = 0u; i < 24u && rec->name[i] != '\0'; ++i) {
+        out->name[i] = rec->name[i];
     }
     out->name[24]          = '\0';
-    out->layout            = b->reserved[LITENPU_IO_RESERVED_LAYOUT];
-    out->prepack_kind      = b->reserved[LITENPU_IO_RESERVED_PREPACK_KIND];
-    out->prepack_pad_value = b->reserved[LITENPU_IO_RESERVED_PREPACK_PAD];
+    out->layout            = rec->layout;
+    out->prepack_kind      = rec->prepack_kind;
+    out->prepack_pad_value = rec->prepack_pad_value;
 }
 
 /* Immutable Model API (`litenpu_model_t`) ------------------------------------------------------ */
@@ -481,25 +433,29 @@ int litenpu_model_load_buffer(
     litenpu_model_t          **model_out)
 {
     litenpu_model_cfg_t eff_cfg;
-    litenpu_pkg_header_t hdr;
-    size_t expected_bytes;
-    uint32_t calc_crc;
+    lp_loaded_package_t loaded;
+    litenpu_v6_constants_header_t cmeta;
+    lp_load_diag_t diag;
+    litenpu_core_caps_t caps;
+    litenpu_v6_io_record_t rec;
+    uint32_t core_id = 0u;
     uint32_t io_cnt;
     uint32_t n_in = 0u;
     uint32_t n_out = 0u;
     uint32_t i;
-    size_t trailer_off;
     litenpu_model_t *m = NULL;
     int32_t slot = -1;
+    int rc;
 
     if (dev == NULL || pkg_blob == NULL || model_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
     *model_out = NULL;
-
-    if (pkg_bytes < sizeof(litenpu_pkg_header_t)) {
-        return LITENPU_ERR_PKG_TRUNCATED;
+#if defined(__SIZEOF_SIZE_T__) && (__SIZEOF_SIZE_T__ > 4)
+    if (pkg_bytes > (size_t)0xFFFFFFFFu) {
+        return LITENPU_ERR_BOUNDS;
     }
+#endif
 
     if (cfg != NULL) {
         litenpu_drv_memcpy(&eff_cfg, cfg, sizeof(eff_cfg));
@@ -508,68 +464,54 @@ int litenpu_model_load_buffer(
         eff_cfg.copy_pkg_blob = (dev->hooks.host_alloc != NULL);
     }
 
+    /* v6-only load/validation + admission (RT1 loader/validator). */
+    litenpu_drv_memzero(&loaded, sizeof(loaded));
+    litenpu_drv_memzero(&cmeta, sizeof(cmeta));
+    litenpu_drv_memzero(&diag, sizeof(diag));
+    litenpu_drv_memzero(&caps, sizeof(caps));
+    rc = litenpu_drv_v6_load_for_device(
+        dev,
+        pkg_blob,
+        pkg_bytes,
+        eff_cfg.preferred_core,
+        &loaded,
+        &caps,
+        &core_id,
+        &diag
+    );
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
     if (eff_cfg.copy_pkg_blob && dev->hooks.host_alloc == NULL) {
         return LITENPU_ERR_NO_MEM;
     }
 
-    litenpu_drv_memcpy(&hdr, pkg_blob, sizeof(hdr));
-    if (hdr.magic != LITENPU_PKG_MAGIC) {
-        return LITENPU_ERR_BAD_MAGIC;
+    /* Decode LCP2 CONSTANTS metadata and validate v6 IO records. */
+    rc = litenpu_v6_parse_constants_header(&loaded, &cmeta);
+    if (rc != LITENPU_OK) {
+        return rc;
     }
-    if (!litenpu_pkg_abi_supported(hdr.abi_version)) {
-        return LITENPU_ERR_BAD_ABI;
-    }
-
-    {
-        int lrc = sess_pkg_layout(&hdr, &trailer_off, &io_cnt, &expected_bytes);
-        if (lrc != LITENPU_OK) {
-            return lrc;
+    io_cnt = cmeta.io_records_size / LITENPU_V6_IO_RECORD_BYTES;
+    for (i = 0u; i < io_cnt; ++i) {
+        rc = litenpu_v6_read_io_record(&loaded, &cmeta, i, &rec);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        if (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
+            ++n_in;
+        } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+            ++n_out;
+        } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+            ++n_in;
+            ++n_out;
         }
     }
-    if (expected_bytes < sizeof(litenpu_pkg_header_t) || pkg_bytes < expected_bytes) {
-        return LITENPU_ERR_PKG_TRUNCATED;
-    }
-
-    calc_crc = sess_crc32(
-        (const uint8_t *)pkg_blob + sizeof(litenpu_pkg_header_t),
-        expected_bytes - sizeof(litenpu_pkg_header_t)
-    );
-    if (calc_crc != hdr.payload_crc32) {
-        return LITENPU_ERR_CRC_MISMATCH;
-    }
-
     if (io_cnt == 0u) {
-        n_in  = 1u;
-        n_out = 1u;
-    } else {
-        const uint8_t *base_p = (const uint8_t *)pkg_blob + trailer_off;
-        for (i = 0u; i < io_cnt; ++i) {
-            litenpu_pkg_io_binding_t b;
-            uint32_t storage_b = 0u;
-            litenpu_drv_memcpy(&b, base_p + ((size_t)i * sizeof(b)), sizeof(b));
-            if (litenpu_io_binding_storage_bytes(&b, &storage_b) != 0) {
-                return LITENPU_ERR_BAD_ABI;
-            }
-            if (litenpu_io_binding_prepack_kind(&b) != (uint8_t)LITENPU_IO_PREPACK_NONE &&
-                !(b.direction == (uint8_t)LITENPU_IO_DIR_INPUT ||
-                  b.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT)) {
-                return LITENPU_ERR_BAD_ABI;
-            }
-            if ((uint64_t)b.arena_offset + (uint64_t)storage_b > (uint64_t)hdr.arena_bytes) {
-                return LITENPU_ERR_BOUNDS;
-            }
-            if (b.direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
-                ++n_in;
-            } else if (b.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
-                ++n_out;
-            } else if (b.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-                ++n_in;
-                ++n_out;
-            }
+        if (loaded.plan.num_inputs != 0u || loaded.plan.num_outputs != 0u) {
+            return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (n_in == 0u || n_out == 0u) {
-            return LITENPU_ERR_INVALID_ARG;
-        }
+    } else if (n_in != loaded.plan.num_inputs || n_out != loaded.plan.num_outputs) {
+        return LITENPU_ERR_BAD_PACKAGE;
     }
 
     if (dev->hooks.host_alloc != NULL) {
@@ -597,102 +539,73 @@ int litenpu_model_load_buffer(
 
     m->dev = dev;
     m->cfg = eff_cfg;
-    m->hdr = hdr;
-    m->pkg_bytes = expected_bytes;
+    m->pkg_bytes = (size_t)loaded.pkg_bytes;
     m->num_inputs = n_in;
     m->num_outputs = n_out;
+    m->load_diag = diag;
 
     if (eff_cfg.copy_pkg_blob) {
         m->owned_blob = (uint8_t *)dev->hooks.host_alloc(
             dev->hooks.user_ctx,
-            expected_bytes,
+            (size_t)loaded.pkg_bytes,
             (size_t)LITENPU_ALIGN_BYTES
         );
         if (m->owned_blob == NULL) {
             litenpu_model_destroy(m);
             return LITENPU_ERR_NO_MEM;
         }
-        litenpu_drv_memcpy(m->owned_blob, pkg_blob, expected_bytes);
+        litenpu_drv_memcpy(m->owned_blob, pkg_blob, (size_t)loaded.pkg_bytes);
+        litenpu_v6_rebase_views(&loaded, m->owned_blob);
         m->pkg_blob = m->owned_blob;
     } else {
         m->pkg_blob = (const uint8_t *)pkg_blob;
     }
+    m->loaded = loaded;
+    m->constants_meta = cmeta;
 
     if (n_in <= LITENPU_SESSION_MAX_STATIC_IO && n_out <= LITENPU_SESSION_MAX_STATIC_IO) {
         m->inputs  = m->static_inputs;
         m->outputs = m->static_outputs;
         m->io_heap_allocated = false;
     } else if (dev->hooks.host_alloc != NULL) {
+        size_t in_cap  = (n_in  > 0u) ? (size_t)n_in  : 1u;
+        size_t out_cap = (n_out > 0u) ? (size_t)n_out : 1u;
         m->inputs = (litenpu_io_info_t *)dev->hooks.host_alloc(
             dev->hooks.user_ctx,
-            (size_t)n_in * sizeof(litenpu_io_info_t),
+            in_cap * sizeof(litenpu_io_info_t),
             16u
         );
         m->outputs = (litenpu_io_info_t *)dev->hooks.host_alloc(
             dev->hooks.user_ctx,
-            (size_t)n_out * sizeof(litenpu_io_info_t),
+            out_cap * sizeof(litenpu_io_info_t),
             16u
         );
+        m->io_heap_allocated = true;
         if (m->inputs == NULL || m->outputs == NULL) {
-            m->io_heap_allocated = true;
             litenpu_model_destroy(m);
             return LITENPU_ERR_NO_MEM;
         }
-        m->io_heap_allocated = true;
     } else {
         litenpu_model_destroy(m);
         return LITENPU_ERR_POOL_EXHAUSTED;
     }
 
-    if (io_cnt == 0u) {
-        litenpu_io_info_t *in0 = &m->inputs[0];
-        litenpu_io_info_t *out0 = &m->outputs[0];
-
-        litenpu_drv_memzero(in0, sizeof(*in0));
-        in0->direction        = LITENPU_IO_DIR_INPUT;
-        in0->dtype            = hdr.input_dtype;
-        in0->zp               = hdr.input_zp;
-        in0->ndim             = 1u;
-        in0->arena_offset     = hdr.input_offset;
-        in0->byte_size        = hdr.input_bytes;
-        in0->row_stride_bytes = hdr.input_bytes;
-        in0->scale            = 1.0f;
-        in0->shape[0]         = hdr.input_bytes;
-        in0->shape[1]         = 1u;
-        in0->shape[2]         = 1u;
-        in0->shape[3]         = 1u;
-        sess_copy_str(in0->name, sizeof(in0->name), "input");
-        in0->layout           = (uint8_t)LITENPU_IO_LAYOUT_RAW;
-
-        litenpu_drv_memzero(out0, sizeof(*out0));
-        out0->direction        = LITENPU_IO_DIR_OUTPUT;
-        out0->dtype            = hdr.output_dtype;
-        out0->zp               = hdr.output_zp;
-        out0->ndim             = 1u;
-        out0->arena_offset     = hdr.output_offset;
-        out0->byte_size        = hdr.output_bytes;
-        out0->row_stride_bytes = hdr.output_bytes;
-        out0->scale            = 1.0f;
-        out0->shape[0]         = hdr.output_bytes;
-        out0->shape[1]         = 1u;
-        out0->shape[2]         = 1u;
-        out0->shape[3]         = 1u;
-        sess_copy_str(out0->name, sizeof(out0->name), "output");
-        out0->layout           = (uint8_t)LITENPU_IO_LAYOUT_RAW;
-    } else {
-        const uint8_t *base_p = m->pkg_blob + trailer_off;
+    if (io_cnt > 0u) {
         uint32_t in_idx = 0u;
         uint32_t out_idx = 0u;
         for (i = 0u; i < io_cnt; ++i) {
-            litenpu_pkg_io_binding_t b;
-            litenpu_drv_memcpy(&b, base_p + ((size_t)i * sizeof(b)), sizeof(b));
-            if (b.direction == LITENPU_IO_DIR_INPUT) {
-                sess_io_info_from_binding(&b, &m->inputs[in_idx++]);
-            } else if (b.direction == LITENPU_IO_DIR_OUTPUT) {
-                sess_io_info_from_binding(&b, &m->outputs[out_idx++]);
-            } else if (b.direction == LITENPU_IO_DIR_STATE_INOUT) {
-                sess_io_info_from_binding(&b, &m->inputs[in_idx++]);
-                sess_io_info_from_binding(&b, &m->outputs[out_idx++]);
+            rc = litenpu_v6_read_io_record(&m->loaded, &m->constants_meta, i, &rec);
+            if (rc != LITENPU_OK) {
+                litenpu_model_destroy(m);
+                return rc;
+            }
+            if (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
+                sess_io_info_from_v6(&rec, &m->inputs[in_idx++]);
+            } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+                sess_io_info_from_v6(&rec, &m->outputs[out_idx++]);
+            } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+                sess_io_info_from_v6(&rec, &m->inputs[in_idx++]);
+                sess_io_info_from_v6(&rec, &m->outputs[out_idx++]);
             }
         }
     }
@@ -780,17 +693,14 @@ int litenpu_model_get_info(
     const litenpu_model_t *model,
     litenpu_model_info_t  *info_out)
 {
-    uint32_t onchip_kb;
-
     if (model == NULL || info_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
     litenpu_drv_memzero(info_out, sizeof(*info_out));
-    onchip_kb                     = LITENPU_PKG_REQUIRED_ONCHIP_KB(model->hdr.flags);
-    info_out->num_layers          = model->hdr.num_layers;
-    info_out->required_features   = LITENPU_PKG_REQUIRED_FEATURES(model->hdr.flags);
-    info_out->total_arena_bytes   = (uint64_t)model->hdr.arena_bytes;
-    info_out->onchip_arena_bytes  = (uint64_t)onchip_kb * 1024ULL;
+    info_out->num_layers          = model->loaded.plan.step_count;
+    info_out->required_features   = model->loaded.header.required_features;
+    info_out->total_arena_bytes   = model->loaded.plan.total_arena_bytes;
+    info_out->onchip_arena_bytes  = model->loaded.plan.total_onchip_bytes;
     info_out->num_inputs          = model->num_inputs;
     info_out->num_outputs         = model->num_outputs;
     return LITENPU_OK;
@@ -798,12 +708,12 @@ int litenpu_model_get_info(
 
 int litenpu_model_get_header(
     const litenpu_model_t *model,
-    litenpu_pkg_header_t  *hdr_out)
+    lp_pkg_v6_header_t    *hdr_out)
 {
     if (model == NULL || hdr_out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    litenpu_drv_memcpy(hdr_out, &model->hdr, sizeof(*hdr_out));
+    litenpu_drv_memcpy(hdr_out, &model->loaded.header, sizeof(*hdr_out));
     return LITENPU_OK;
 }
 
@@ -1945,7 +1855,7 @@ static void sess_unpack_nhwc_to_layout(
     }
 }
 
-/* Package ABI v5 Input Prepack with Fused Layout Transpose & FP32 Quantization ------------------ */
+/* v6 V6IoRecord Input Prepack with Fused Layout Transpose & FP32 Quantization ------------------ */
 
 static int32_t sess_round_f32_to_i32(float x)
 {
@@ -2707,7 +2617,9 @@ int litenpu_session_run(
     uint32_t                     num_out,
     litenpu_run_stats_t         *stats_out)
 {
-    int rc;
+    (void)inputs;
+    (void)outputs;
+    (void)stats_out;
 
     if (sess == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -2718,10 +2630,19 @@ int litenpu_session_run(
         sess_unlock_session(sess);
         return LITENPU_ERR_NULL_PTR;
     }
-
-    rc = sess_run_locked(sess, inputs, num_in, outputs, num_out, stats_out);
+    if (sess->model != NULL &&
+        (num_in != sess->model->num_inputs || num_out != sess->model->num_outputs)) {
+        sess_set_error(sess, "Input/output tensor count mismatch", LITENPU_ERR_INVALID_ARG);
+        sess_unlock_session(sess);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    sess_set_error(
+        sess,
+        "v6 production executor deferred to Phase 5",
+        LITENPU_ERR_UNSUPPORTED_OP
+    );
     sess_unlock_session(sess);
-    return rc;
+    return LITENPU_ERR_UNSUPPORTED_OP;
 }
 
 static sess_async_slot_t *sess_find_async_slot_locked(
@@ -2969,7 +2890,27 @@ int litenpu_session_run_async(
     uint32_t                     num_out,
     litenpu_async_handle_t      *handle_out)
 {
-    return sess_run_async_impl(sess, inputs, num_in, outputs, num_out, 0u, false, handle_out, NULL);
+    if (sess == NULL || handle_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(handle_out, sizeof(*handle_out));
+    if ((num_in > 0u && inputs == NULL) || (num_out > 0u && outputs == NULL)) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    sess_lock_session(sess);
+    if (sess->model != NULL &&
+        (num_in != sess->model->num_inputs || num_out != sess->model->num_outputs)) {
+        sess_set_error(sess, "Input/output tensor count mismatch", LITENPU_ERR_INVALID_ARG);
+        sess_unlock_session(sess);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    sess_set_error(
+        sess,
+        "v6 production executor deferred to Phase 5",
+        LITENPU_ERR_UNSUPPORTED_OP
+    );
+    sess_unlock_session(sess);
+    return LITENPU_ERR_UNSUPPORTED_OP;
 }
 
 int litenpu_session_poll(
@@ -3151,6 +3092,14 @@ int litenpu_session_run_batch(
         sess_unlock_session(sess);
         return LITENPU_ERR_INVALID_ARG;
     }
+    sess_lock_session(sess);
+    sess_set_error(
+        sess,
+        "v6 production executor deferred to Phase 5",
+        LITENPU_ERR_UNSUPPORTED_OP
+    );
+    sess_unlock_session(sess);
+    return LITENPU_ERR_UNSUPPORTED_OP;
     run_flags = flags & LITENPU_RUNNER_FLAG_DMA_COHERENT_IO;
 
     litenpu_drv_memzero(handles, sizeof(handles));
@@ -3466,6 +3415,12 @@ int litenpu_bm_model_run_batch(
         sess_set_error(sess, "litenpu_bm_model_run_batch requires 1-IO model", LITENPU_ERR_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
     }
+    sess_set_error(
+        sess,
+        "v6 production executor deferred to Phase 5",
+        LITENPU_ERR_UNSUPPORTED_OP
+    );
+    return LITENPU_ERR_UNSUPPORTED_OP;
 
     litenpu_drv_memzero(&agg, sizeof(agg));
     sess_lock_session(sess);

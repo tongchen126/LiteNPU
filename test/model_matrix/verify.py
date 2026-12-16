@@ -15,9 +15,14 @@ For each catalog row the verifier:
    compile, still require missing bits, leave a feature-gated layer on the CPU, or add a soft-core
    `im2col` prepass (`LayerFlags.IM2COL_NEEDED`) that the declared mask removes,
 5. (optionally) proves capability gating: loading the package on a reduced mask must be
-   rejected by `GoldenTileEmulator` (runtime capability gating is verified separately),
-6. runs the canonical `ir` / `emulator` software tiers through the reusable
-   :class:`test.harness.pipeline.VerificationPipeline` and requires 0-ULP byte equality.
+   rejected by the v6 `GoldenTileEmulator` (runtime capability gating is verified separately),
+6. runs the canonical `ir` / `emulator` / `mockplan` v6 software tiers through the
+   reusable :class:`test.harness.pipeline.VerificationPipeline` and requires 0-ULP byte
+   equality.
+
+All compilation goes through the v6 ``compile_onnx_to_package`` / ``CompiledPackage`` API;
+layer classification and payload checks use the emitted v6 ``Plan`` / normalized layout /
+parsed package metadata rather than legacy package headers or descriptors.
 
 Artifacts (ONNX, `.pkg.bin`, report JSON) are written under `build/` only.
 """
@@ -46,6 +51,7 @@ from litenpu.common import (
     get_build_dir,
 )
 from litenpu.compiler import GoldenTileEmulator, compile_onnx_to_package
+from litenpu.compiler import plan_schema as ps
 from test.harness.distributions import CANONICAL_DISTRIBUTIONS, generate_input_suite
 from test.harness.pipeline import VerificationPipeline
 from test.model_matrix.catalog import MatrixModel, get_matrix_catalog, select_matrix_models
@@ -61,8 +67,8 @@ GLUE_OPS: frozenset[OpType] = frozenset({
     OpType.PAD,
 })
 
-#: Canonical host software tiers supported by this suite.
-MATRIX_TIERS: tuple[str, ...] = ("ir", "emulator")
+#: Canonical host software tiers supported by this suite (removed legacy tiers are rejected).
+MATRIX_TIERS: tuple[str, ...] = ("ir", "emulator", "mockplan")
 
 #: Mask candidates used for the minimality probe (the six usable presets + LOWBIT/FULL combos).
 PROBE_MASKS: tuple[HWFeature, ...] = (
@@ -117,17 +123,151 @@ class MatrixResult:
 
 # Helpers ------------------------------------------------------------------------------------------
 
-def _layer_is_hw(desc) -> bool:
-    return bool(int(desc.flags) & int(LayerFlags.HW_ACCELERATED))
+def _normalized_steps(compiled) -> tuple:
+    """Return the v6 canonical normalized steps emitted for one compiled model."""
+    layout = getattr(compiled, "normalized_layout", None)
+    steps = tuple(getattr(layout, "steps", ()) or ())
+    if not steps:
+        raise AssertionError("v6 CompiledPackage is missing normalized_layout.steps")
+    return steps
+
+
+def _plan_steps(compiled) -> tuple:
+    """Return emitted v6 Plan steps (after verifying plan/wire round-trip agreement)."""
+    plan = getattr(compiled, "plan", None)
+    parsed = getattr(compiled, "parsed_package", None)
+    if plan is None or parsed is None:
+        raise AssertionError("v6 CompiledPackage is missing Plan/ParsedPackage")
+    plan_steps = tuple(plan.steps)
+    parsed_steps = tuple(parsed.steps)
+    if len(plan_steps) != len(parsed_steps):
+        raise AssertionError(
+            f"v6 Plan step count {len(plan_steps)} != parsed package step count {len(parsed_steps)}"
+        )
+    for idx, (pstep, wstep) in enumerate(zip(plan_steps, parsed_steps)):
+        if (
+            int(pstep.kind), int(pstep.engine_id), int(pstep.payload_kind),
+            int(pstep.payload_offset), int(pstep.payload_size),
+        ) != (
+            int(wstep.kind), int(wstep.engine_id), int(wstep.payload_kind),
+            int(wstep.payload_offset), int(wstep.payload_size),
+        ):
+            raise AssertionError(f"v6 Plan step {idx} differs from serialized/parsed step")
+    return plan_steps
+
+
+def _required_features(compiled) -> int:
+    parsed = getattr(compiled, "parsed_package", None)
+    if parsed is None:
+        raise AssertionError("v6 CompiledPackage is missing parsed_package")
+    return int(parsed.required_features)
+
+
+def _validate_step_payload_refs(compiled, plan_steps) -> None:
+    """Validate closed payload kinds and payload/OpRecord references into v6 CONSTANTS."""
+    parsed = getattr(compiled, "parsed_package", None)
+    layout = getattr(compiled, "normalized_layout", None)
+    if parsed is None or layout is None:
+        raise AssertionError("v6 CompiledPackage is missing parsed_package/normalized_layout")
+    constants = bytes(parsed.constants)
+    chdr = layout.constants_header
+    tensor_count = len(parsed.tensors)
+    for idx, step in enumerate(plan_steps):
+        pk = int(step.payload_kind)
+        if pk not in {int(ps.PayloadKind.NONE), int(ps.PayloadKind.GEMM)}:
+            raise AssertionError(f"step {idx} has unknown payload_kind {pk}")
+        off = int(step.payload_offset)
+        size = int(step.payload_size)
+        if off + size > len(constants):
+            raise AssertionError(
+                f"step {idx} payload range [{off}, {off + size}) exceeds CONSTANTS "
+                f"size {len(constants)}"
+            )
+        if pk == int(ps.PayloadKind.GEMM):
+            if size != 32:
+                raise AssertionError(f"step {idx} GEMM payload_size {size} != 32")
+            if off % 64 != 0:
+                raise AssertionError(f"step {idx} GEMM payload_offset {off} is not 64B aligned")
+            cp = ps.ComputePayload.unpack(constants[off:off + 32])
+            if cp.params_size != 128 or cp.params_offset + cp.params_size > len(constants):
+                raise AssertionError(
+                    f"step {idx} GEMM params range [{cp.params_offset}, "
+                    f"{cp.params_offset + cp.params_size}) invalid (size={cp.params_size})"
+                )
+            if cp.params_offset != off + 32:
+                raise AssertionError(
+                    f"step {idx} GEMM params_offset {cp.params_offset} != payload_offset+32"
+                )
+            if cp.reserved0 != 0 or cp.reserved1 != 0:
+                raise AssertionError(f"step {idx} GEMM ComputePayload reserved fields non-zero")
+            for ref_name in (
+                "input_tensor", "input2_tensor", "weight_tensor", "output_tensor",
+                "epilogue_tensor", "lut_tensor",
+            ):
+                ref = int(getattr(cp, ref_name))
+                if ref != int(ps.GEMM_TENSOR_REF_NONE) and ref >= tensor_count:
+                    raise AssertionError(
+                        f"step {idx} GEMM {ref_name}={ref} out of range (tensors={tensor_count})"
+                    )
+        else:
+            if size != 128:
+                raise AssertionError(f"step {idx} NONE payload_size {size} != 128")
+            expected_off = int(chdr.op_records_offset) + idx * 128
+            if off != expected_off:
+                raise AssertionError(
+                    f"step {idx} NONE payload_offset {off} != OpRecord offset {expected_off}"
+                )
 
 
 def _partition_layers(compiled) -> tuple[list[str], int, int, int]:
-    """Return (HW op names, hw layer count, glue layer count, feature-gated CPU layer count)."""
+    """Return (HW op names, hw layer count, glue layer count, feature-gated CPU layer count).
+
+    Classification comes from the emitted v6 normalized/plan steps and validates that the
+    wire-round-tripped plan preserves step kind/engine/payload classification.
+    """
+    norm_steps = _normalized_steps(compiled)
+    plan_steps = _plan_steps(compiled)
+    if len(plan_steps) < len(norm_steps):
+        raise AssertionError(
+            f"v6 Plan has {len(plan_steps)} steps for {len(norm_steps)} lowered layers"
+        )
+    # Contract: optional trailing final SYNC_RANGE (NOP) step only.
+    for extra in plan_steps[len(norm_steps):]:
+        if int(extra.kind) != int(ps.StepKind.SYNC_RANGE):
+            raise AssertionError(
+                f"unexpected trailing non-SYNC_RANGE v6 Plan step "
+                f"kind={ps.StepKind(int(extra.kind)).name}"
+            )
     hw_ops: list[str] = []
     hw = glue = gated = 0
-    for desc in compiled.lowered.layer_descs:
-        op = OpType(int(desc.op_type))
-        if _layer_is_hw(desc):
+    for idx, (nstep, pstep) in enumerate(zip(norm_steps, plan_steps)):
+        kind = int(nstep.step_kind)
+        if kind != int(pstep.kind):
+            raise AssertionError(
+                f"layer {idx} normalized step_kind {kind} != emitted plan kind {int(pstep.kind)}"
+            )
+        if int(nstep.engine_id) != int(pstep.engine_id):
+            raise AssertionError(
+                f"layer {idx} normalized engine_id {int(nstep.engine_id)} != "
+                f"emitted plan engine_id {int(pstep.engine_id)}"
+            )
+        if int(nstep.payload_kind) != int(pstep.payload_kind):
+            raise AssertionError(
+                f"layer {idx} normalized payload_kind {int(nstep.payload_kind)} != "
+                f"emitted plan payload_kind {int(pstep.payload_kind)}"
+            )
+        if kind not in {int(v) for v in ps.StepKind}:
+            raise AssertionError(f"layer {idx} has unknown step kind {kind}")
+        if int(pstep.payload_kind) not in {int(ps.PayloadKind.NONE), int(ps.PayloadKind.GEMM)}:
+            raise AssertionError(f"layer {idx} has unknown payload kind {int(pstep.payload_kind)}")
+        op = OpType(int(nstep.op_type))
+        layer_hw = bool(int(nstep.layer_desc.flags) & int(LayerFlags.HW_ACCELERATED))
+        if (kind == int(ps.StepKind.COMPUTE_HW)) != layer_hw:
+            raise AssertionError(
+                f"layer {idx} ({op.name}) step kind {ps.StepKind(kind).name} disagrees with "
+                f"HW_ACCELERATED flag={layer_hw}"
+            )
+        if kind == int(ps.StepKind.COMPUTE_HW):
             hw += 1
             hw_ops.append(op.name)
         elif op in GLUE_OPS:
@@ -135,6 +275,17 @@ def _partition_layers(compiled) -> tuple[list[str], int, int, int]:
         else:
             gated += 1
     return sorted(set(hw_ops)), hw, glue, gated
+
+
+def _gated_ops(compiled) -> list[str]:
+    out: list[str] = []
+    for nstep in _normalized_steps(compiled):
+        if int(nstep.step_kind) == int(ps.StepKind.COMPUTE_HW):
+            continue
+        op = OpType(int(nstep.op_type))
+        if op not in GLUE_OPS:
+            out.append(op.name)
+    return out
 
 
 def _degraded_layers(compiled) -> int:
@@ -145,8 +296,9 @@ def _degraded_layers(compiled) -> int:
     per-layer prepass, so the minimum-mask proof treats an increase in this count as a regression.
     """
     return sum(
-        1 for desc in compiled.lowered.layer_descs
-        if _layer_is_hw(desc) and (int(desc.flags) & int(LayerFlags.IM2COL_NEEDED))
+        1 for nstep in _normalized_steps(compiled)
+        if int(nstep.step_kind) == int(ps.StepKind.COMPUTE_HW)
+        and (int(nstep.layer_desc.flags) & int(LayerFlags.IM2COL_NEEDED))
     )
 
 
@@ -205,7 +357,7 @@ def _probe_minimality(proto, model: MatrixModel, verbose: bool,
             continue
         _, _, _, gated = _partition_layers(compiled)
         degraded = _degraded_layers(compiled)
-        req = int(compiled.lowered.required_features)
+        req = _required_features(compiled)
         if gated == 0 and (req & ~int(mask)) == 0 and degraded <= declared_degraded:
             return False, tested, (
                 f"lower mask 0x{int(mask):02x} already accelerates every layer "
@@ -222,7 +374,7 @@ def _probe_minimality(proto, model: MatrixModel, verbose: bool,
 def verify_matrix_model(
     model: MatrixModel,
     *,
-    tiers: tuple[str, ...] = ("ir", "emulator"),
+    tiers: tuple[str, ...] = ("ir", "emulator", "mockplan"),
     distributions: tuple[str, ...] = ("uniform", "boundary"),
     work_dir: Path | str | None = None,
     check_minimal: bool = True,
@@ -263,7 +415,8 @@ def verify_matrix_model(
 
         hw_ops, hw, glue, gated = _partition_layers(compiled)
         degraded = _degraded_layers(compiled)
-        req = int(compiled.lowered.required_features)
+        _validate_step_payload_refs(compiled, _plan_steps(compiled))
+        req = _required_features(compiled)
         result.required_features = HWFeature.format_expr(HWFeature(req))
         result.hw_layers  = hw
         result.cpu_layers = glue + gated
@@ -280,11 +433,7 @@ def verify_matrix_model(
                 f"0x{int(model.features):02x} ({model.features_expr})"
             )
         if gated:
-            bad = [
-                OpType(int(d.op_type)).name
-                for d in compiled.lowered.layer_descs
-                if not _layer_is_hw(d) and OpType(int(d.op_type)) not in GLUE_OPS
-            ]
+            bad = _gated_ops(compiled)
             raise AssertionError(
                 f"{gated} feature-gated layer(s) fell back to the CPU on "
                 f"{model.features_expr}: {bad}"
@@ -357,7 +506,7 @@ def verify_matrix_model(
 def run_matrix_verification(
     models: list[MatrixModel] | None = None,
     *,
-    tiers: tuple[str, ...] | str = ("ir", "emulator"),
+    tiers: tuple[str, ...] | str = ("ir", "emulator", "mockplan"),
     distributions: tuple[str, ...] | str = ("uniform", "boundary"),
     work_dir: Path | str | None = None,
     check_minimal: bool = True,
@@ -432,8 +581,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--families", default=None,
                         help="Comma-separated families (e.g. classification,detection,llm).")
     parser.add_argument("--cnn-only", action="store_true", help="Only CNN/category rows.")
-    parser.add_argument("--tiers", default="ir,emulator",
-                        help="Comma-separated tiers from ir,emulator (default: ir,emulator).")
+    parser.add_argument("--tiers", default="ir,emulator,mockplan",
+                        help="Comma-separated canonical tiers from ir,emulator,mockplan "
+                             "(default: ir,emulator,mockplan).")
     parser.add_argument("--distributions", default="uniform,boundary",
                         help="Comma-separated input distributions (default: uniform,boundary).")
     parser.add_argument("--work-dir", default=None,

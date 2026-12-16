@@ -39,16 +39,8 @@ def _find_compiler(env_var: str = "CC", default_bin: str = "gcc") -> str | None:
     return shutil.which(default_bin)
 
 
-def _has_module(name: str) -> bool:
-    try:
-        return importlib.util.find_spec(name) is not None
-    except Exception:
-        return False
-
-
 _TOOL_ENV       = get_tool_env(include_vivado=False)
-_HAS_ONNX_NUMPY = _has_module("onnx") and _has_module("numpy")
-_HAS_LITEX_DTS  = _has_module("litex.tools.litex_json2dts_linux")
+_HAS_LITEX_DTS  = importlib.util.find_spec("litex.tools.litex_json2dts_linux") is not None
 _HAS_DTC        = shutil.which("dtc", path=_TOOL_ENV.get("PATH")) is not None
 
 
@@ -182,82 +174,32 @@ def _sample_soc_dict(num_cores: int = 1) -> dict:
     }
 
 
-def _build_stdlib_gemm_pkg_and_samples(out_dir: Path, num_samples: int = 4) -> tuple[Path, Path]:
-    """Assemble a valid 1-layer 16x16x16 INT8 GEMM `.pkg.bin` + `"LNSM"` `samples.bin` using stdlib only."""
+def _write_target_csr(path: Path, features_mask: int) -> None:
+    path.write_text(
+        "constant,litenpu_tile_m,16,,\n"
+        "constant,litenpu_tile_n,16,,\n"
+        "constant,litenpu_tile_k,16,,\n"
+        "constant,litenpu_simd_k,8,,\n"
+        "constant,litenpu_lanes_n,8,,\n"
+        "constant,litenpu_dma_bus_width,128,,\n"
+        f"constant,litenpu_feature_mask,{features_mask},,\n"
+        "constant,litenpu_onchip_arena_bytes,65536,,\n",
+        encoding="utf-8",
+    )
+
+
+def _build_v6_gemm_pkg_and_samples(out_dir: Path, num_samples: int = 4) -> tuple[Path, Path]:
+    """Build a valid v6 compiler package + `"LNSM"` samples via `prepare_model_bundle`."""
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    # PackageHeader (64B)
-    magic = 0x4E4E584C  # "LXNN"
-    abi_version = 4     # legacy v4 package ABI (still accepted; current is v5)
-    flags = 0x0001  # CORE_BASE (bit 0)
-    num_layers = 1
-    in_bytes = 16 * 16
-    out_bytes = 16 * 16
-    in_off = 0
-    out_off = 256
-    arena_bytes = 512
-
-    weights_blob = b"\x01" * (16 * 16)  # 256B, all 1s -> uniform across any tile packing
-    # 16 channels * 12B ChannelEpilogue (<iiBbBB) = 192B -> pad to 256B
-    epi_raw = b"".join(struct.pack("<iiBbBB", 0, 1 << 30, 30, 0, 0, 0) for _ in range(16))
-    epi_blob = epi_raw + b"\x00" * (256 - len(epi_raw))
-
-    weights_offset = 64 + 64
-    epilogue_offset = weights_offset + len(weights_blob)
-
-    # LayerDesc (64B): <BBBBHHHHHHHHHHHHIIIIIIhhbbBBBBBB
-    layer_bytes = struct.pack(
-        "<BBBBHHHHHHHHHHHHIIIIIIhhbbBBBBBB",
-        1,       # op_type = OpType.GEMM
-        0,       # act_type = ActType.NONE
-        1,       # in_dtype = DType.INT8
-        1,       # w_dtype = DType.INT8
-        0x0301,  # out_dtype = INT8 | (PER_CHANNEL_SYM << 8)
-        0x0003,  # flags = HW_ACCELERATED | PER_CHANNEL_REQ
-        16, 1, 16,  # in_h, in_w, in_c
-        16, 1, 16,  # out_h, out_w, out_c
-        16, 16, 16, # m_padded, n_padded, k_padded
-        0,       # kernel_packed
-        in_off, 0, out_off, 0, 0, 0,
-        -128, 127, 0, 0,
-        0, 0, 0, 0, 0, 0,
-    )
-    payload_after_hdr = layer_bytes + weights_blob + epi_blob
-    crc = zlib.crc32(payload_after_hdr) & 0xFFFFFFFF
-
-    hdr_bytes = struct.pack(
-        "<IIIIIIIIIbbbbBBBBIIIII",
-        magic, abi_version, flags, num_layers,
-        arena_bytes, in_off, in_bytes, out_off, out_bytes,
-        16, 16, 16, 0,
-        1, 1, 0, 0,
-        weights_offset, len(weights_blob),
-        epilogue_offset, len(epi_blob),
-        crc,
-    )
-    pkg_path = out_dir / "stdlib_gemm.pkg.bin"
-    pkg_path.write_bytes(hdr_bytes + payload_after_hdr)
-
-    # Build "LNSM" v1 samples.bin
-    buf = bytearray()
-    buf += struct.pack("<16I", 0x4D534E4C, 1, num_samples, 1, 1, *([0] * 11))
-    buf += struct.pack("<IIiI", in_bytes, 1, 0, 0)
-    buf += struct.pack("<IIiI", out_bytes, 1, 0, 0)
-    for s in range(num_samples):
-        x_rows = []
-        y_rows = []
-        for r in range(16):
-            row_vals = [((s * 7 + r + k) % 13) - 6 for k in range(16)]
-            row_sum = max(-128, min(127, sum(row_vals)))
-            x_rows.extend(row_vals)
-            y_rows.extend([row_sum] * 16)
-        buf += struct.pack("<256b", *x_rows)
-        buf += struct.pack("<256b", *y_rows)
-
-    samples_path = out_dir / "stdlib_samples.bin"
-    samples_path.write_bytes(bytes(buf))
+    csr = out_dir / "csr.csv"
+    _write_target_csr(csr, 0x01)  # CORE_BASE MLP bundle
+    prep = _load_prepare_model_bundle()
+    info = prep.prepare_model_bundle(csr, out_dir, num_samples=num_samples)
+    assert info["num_layers"] >= 1
+    pkg_path = out_dir / "model.pkg.bin"
+    samples_path = out_dir / "samples.bin"
+    assert pkg_path.is_file() and samples_path.is_file()
     return pkg_path, samples_path
-
 
 def _sanitizer_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = get_tool_env(include_vivado=False)
@@ -350,43 +292,43 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 initrd_size=0x01000000,
             )
 
-        # Full soc.json -> DTB -> decompile check when litex & dtc are available
-        if _HAS_LITEX_DTS and _HAS_DTC:
-            out_dir = self._work_root / "dts_compile"
-            out_dir.mkdir(parents=True, exist_ok=True)
-            soc_json = out_dir / "soc_2c.json"
-            soc_json.write_text(json.dumps(_sample_soc_dict(2), indent=2), encoding="utf-8")
+        # Full soc.json -> DTB -> decompile check (requires litex & dtc; no silent skip)
+        self.assertTrue(_HAS_LITEX_DTS, "litex.tools.litex_json2dts_linux is required")
+        self.assertTrue(_HAS_DTC, "dtc is required")
+        out_dir = self._work_root / "dts_compile"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        soc_json = out_dir / "soc_2c.json"
+        soc_json.write_text(json.dumps(_sample_soc_dict(2), indent=2), encoding="utf-8")
 
-            # Compile & decompile default `npu` mode (2-core)
-            dts_npu_out = out_dir / "rv32_2c_npu.dts"
-            dtb_npu_out = out_dir / "rv32_2c_npu.dtb"
-            dtc_bin = shutil.which("dtc", path=get_tool_env(include_vivado=False).get("PATH")) or "dtc"
-            gen_dts.generate_litenpu_dts(
-                soc_json_path=soc_json,
-                out_dts_path=dts_npu_out,
-                out_dtb_path=dtb_npu_out,
-                dma_pool_mb=64,
-                baudrate=115200,
-                initrd_start=0x41000000,
-                initrd_size=0x00400000,
-                npu_driver="npu",
-            )
-            self.assertTrue(dtb_npu_out.is_file() and dtb_npu_out.stat().st_size > 0)
-            decompiled_npu = subprocess.run(
-                [dtc_bin, "-I", "dtb", "-O", "dts", str(dtb_npu_out)],
-                env=get_tool_env(include_vivado=False),
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout
-            self.assertIn("litex,npu", decompiled_npu)
-            self.assertNotIn("generic-uio", decompiled_npu)
-            self.assertIn("dma-ranges", decompiled_npu)
-            self.assertIn("npu@f0003000", decompiled_npu)
-            self.assertIn("memory-region", decompiled_npu)
-            self.assertIn("litex,dma-phys-offset", decompiled_npu)
+        # Compile & decompile default `npu` mode (2-core)
+        dts_npu_out = out_dir / "rv32_2c_npu.dts"
+        dtb_npu_out = out_dir / "rv32_2c_npu.dtb"
+        dtc_bin = shutil.which("dtc", path=get_tool_env(include_vivado=False).get("PATH")) or "dtc"
+        gen_dts.generate_litenpu_dts(
+            soc_json_path=soc_json,
+            out_dts_path=dts_npu_out,
+            out_dtb_path=dtb_npu_out,
+            dma_pool_mb=64,
+            baudrate=115200,
+            initrd_start=0x41000000,
+            initrd_size=0x00400000,
+            npu_driver="npu",
+        )
+        self.assertTrue(dtb_npu_out.is_file() and dtb_npu_out.stat().st_size > 0)
+        decompiled_npu = subprocess.run(
+            [dtc_bin, "-I", "dtb", "-O", "dts", str(dtb_npu_out)],
+            env=get_tool_env(include_vivado=False),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        self.assertIn("litex,npu", decompiled_npu)
+        self.assertNotIn("generic-uio", decompiled_npu)
+        self.assertIn("dma-ranges", decompiled_npu)
+        self.assertIn("npu@f0003000", decompiled_npu)
+        self.assertIn("memory-region", decompiled_npu)
+        self.assertIn("litex,dma-phys-offset", decompiled_npu)
 
-    @unittest.skipUnless(_HAS_ONNX_NUMPY, "onnx/numpy not installed in current Python environment")
     def test_02_prepare_model_bundle_default_and_custom_onnx(self) -> None:
         from litenpu.common import load_hw_config_from_dir
         from litenpu.compiler.emulator import GoldenTileEmulator
@@ -445,8 +387,16 @@ class TestStep3RISCVLinux(unittest.TestCase):
         )
         self.assertEqual(info_custom["num_samples"], 2)
         hw_cfg = load_hw_config_from_dir(mlp_dir / "csr.csv")
+        hw_cfg_cnn = load_hw_config_from_dir(cnn_dir / "csr.csv")
+        from litenpu.compiler import parse_package
+        for bundle_dir, bcfg in ((cnn_dir, hw_cfg_cnn), (mlp_dir, hw_cfg), (custom_dir, hw_cfg)):
+            raw_pkg = (bundle_dir / "model.pkg.bin").read_bytes()
+            parsed = parse_package(raw_pkg, hw_config=bcfg)
+            self.assertEqual(parsed.header.abi_version, 6)
+            self.assertEqual(parsed.constants[:4], b"LCP2")
         emu = GoldenTileEmulator((custom_dir / "model.pkg.bin").read_bytes(), hw_config=hw_cfg)
         self.assertGreaterEqual(len(emu.layers), 1)
+        self.assertEqual(emu.header.abi_version, 6)
 
     def test_03_host_asan_ubsan_demo_post_diag_and_riscv_linux_mock(self) -> None:
         cc = _find_compiler("CC", "gcc")
@@ -602,59 +552,37 @@ class TestStep3RISCVLinux(unittest.TestCase):
 
         env = _sanitizer_env()
 
-        # Generate POST package directory via prepare_post_packages.py (or stdlib fallback if no onnx/numpy)
+        # Generate v6 POST packages + LNSM samples via prepare_post_packages.py.
         post_dir = self._work_root / "asan_post_pkgs"
-        if _HAS_ONNX_NUMPY:
-            prep_post = _load_prepare_post_packages()
-            post_entries = prep_post.prepare_post_packages(post_dir, num_samples=3)
-            self.assertGreaterEqual(len(post_entries), 5)
-            self.assertTrue((post_dir / "manifest.txt").is_file())
-        else:
-            spkg, ssmp = _build_stdlib_gemm_pkg_and_samples(post_dir, num_samples=3)
-            (post_dir / "manifest.txt").write_text(
-                f"core_base_gemm both 0x00 {spkg.name} {ssmp.name}\n",
-                encoding="utf-8",
-            )
+        post_dir.mkdir(parents=True, exist_ok=True)
+        post_csr = post_dir / "csr.csv"
+        _write_target_csr(post_csr, 0x0F)
+        prep_post = _load_prepare_post_packages()
+        post_entries = prep_post.prepare_post_packages(post_dir, csr_csv=post_csr, num_samples=3)
+        self.assertGreaterEqual(len(post_entries), 5)
+        self.assertTrue((post_dir / "manifest.txt").is_file())
 
-        # Run demo_post on 1-core and 2-core mock:// + multiprocess/kill9 check
-        for post_args, expected in [
-            (
-                ["--uri", "mock://", "--post-dir", str(post_dir), "--perf", "short", "--iters", "4"],
-                ["POST-FUNC", "[NPU-PERF]", "PASS", "RESULT: PASS (0-ULP)"],
-            ),
-            (
-                ["--uri", "mock://?cores=2", "--post-dir", str(post_dir), "--perf", "short", "--iters", "4"],
-                ["POST-FUNC", "[NPU-PERF]", "PASS", "RESULT: PASS (0-ULP)"],
-            ),
-            (
-                [
-                    "--uri",
-                    "mock://?cores=2",
-                    "--post-dir",
-                    str(post_dir),
-                    "--perf",
-                    "off",
-                    "--multiprocess",
-                    "2",
-                    "--iters",
-                    "4",
-                    "--test-kill9",
-                ],
-                ["POST-FUNC", "[POST-MP]", "[POST-KILL9]", "PASS", "RESULT: PASS (0-ULP)"],
-            ),
-        ]:
+        # Phase 4 runtime validates v6 packages and loads metadata/IO, while execution returns the
+        # deterministic Phase 5 placeholder (-9). demo_post must fail cleanly without crashes.
+        for post_args in (
+            ["--uri", "mock://", "--post-dir", str(post_dir), "--perf", "off"],
+            ["--uri", "mock://?cores=2", "--post-dir", str(post_dir), "--perf", "off"],
+        ):
             proc = subprocess.run(
                 [str(demo_post_bin), *post_args],
                 env=env,
                 capture_output=True,
                 text=True,
+                timeout=120,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 0, f"demo_post {post_args} failed:\n{proc.stdout}\n{proc.stderr}")
-            for tok in expected:
-                self.assertIn(tok, proc.stdout)
+            self.assertNotEqual(proc.returncode, 0, f"demo_post {post_args} unexpectedly returned 0:\n{proc.stdout}")
+            for tok in ("[POST] device", "[POST-FUNC]", "Phase 5", "RESULT: FAIL"):
+                self.assertIn(tok, proc.stdout + proc.stderr, f"demo_post {post_args} missing {tok!r}")
+            self.assertNotIn("AddressSanitizer", proc.stderr)
+            self.assertNotIn("UndefinedBehaviorSanitizer", proc.stderr)
 
-        # Run litenpu_diag on 2-core mock://
+        # Run litenpu_diag on 2-core mock:// (driver-level, no model execution)
         diag_proc = subprocess.run(
             [str(sw_dir / "litenpu_diag"), "--uri", "mock://?cores=2", "--memtest-kb", "16"],
             env=env,
@@ -666,19 +594,18 @@ class TestStep3RISCVLinux(unittest.TestCase):
         self.assertIn("cores=2", diag_proc.stdout)
         self.assertIn("[MEMTEST] PASS:", diag_proc.stdout)
 
-        # Run demo_riscv_linux on stdlib GEMM bundle (--zero-copy, --user-buf, --batch, --async)
-        pkg_path, samples_path = _build_stdlib_gemm_pkg_and_samples(self._work_root / "stdlib_bundle", num_samples=4)
+        # Run demo_riscv_linux on a v6 model bundle (--zero-copy, --user-buf, --batch, --async).
+        pkg_path, samples_path = _build_v6_gemm_pkg_and_samples(
+            self._work_root / "v6_demo_bundle", num_samples=4
+        )
         demo_bin = sw_dir / "demo_riscv_linux"
-        for extra_args, extra_tokens in [
-            (["--uri", "mock://", "--zero-copy"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
-            (["--uri", "mock://", "--user-buf"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
-            (["--uri", "mock://?cores=2", "--no-irq"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
-            (
-                ["--uri", "mock://?cores=2", "--batch", "4", "--iters", "4", "--warmup", "1", "--group-wait"],
-                ["RESULT: PASS (0-ULP)", "[NPU-PERF]"],
-            ),
-            (["--uri", "mock://", "--async"], ["RESULT: PASS (0-ULP)", "max_ulp=0"]),
-        ]:
+        for extra_args in (
+            ["--uri", "mock://", "--zero-copy"],
+            ["--uri", "mock://", "--user-buf"],
+            ["--uri", "mock://?cores=2", "--no-irq"],
+            ["--uri", "mock://?cores=2", "--batch", "4", "--iters", "4", "--warmup", "1", "--group-wait"],
+            ["--uri", "mock://", "--async"],
+        ):
             dproc = subprocess.run(
                 [
                     str(demo_bin),
@@ -691,50 +618,54 @@ class TestStep3RISCVLinux(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                timeout=120,
                 check=False,
             )
-            self.assertEqual(
+            self.assertNotEqual(
                 dproc.returncode,
                 0,
-                f"demo_riscv_linux {extra_args} failed:\n{dproc.stdout}\n{dproc.stderr}",
+                f"demo_riscv_linux {extra_args} unexpectedly returned 0:\n{dproc.stdout}",
             )
-            for tok in extra_tokens:
-                self.assertIn(tok, dproc.stdout)
+            for tok in ("[RISCV-LINUX-DEMO] Model", "Phase 5", "RESULT: FAIL"):
+                self.assertIn(tok, dproc.stdout + dproc.stderr, f"{extra_args} missing {tok!r}")
+            self.assertNotIn("AddressSanitizer", dproc.stderr)
+            self.assertNotIn("UndefinedBehaviorSanitizer", dproc.stderr)
 
-        # Also run demo_riscv_linux against prepare_model_bundle CNN package if onnx/numpy installed
-        if _HAS_ONNX_NUMPY:
-            prep = _load_prepare_model_bundle()
-            cnn_dir = self._work_root / "asan_cnn_bundle"
-            cnn_dir.mkdir(parents=True, exist_ok=True)
-            (cnn_dir / "csr.csv").write_text(
-                "constant,litenpu_tile_m,16,,\n"
-                "constant,litenpu_tile_n,16,,\n"
-                "constant,litenpu_tile_k,16,,\n"
-                "constant,litenpu_simd_k,8,,\n"
-                "constant,litenpu_lanes_n,8,,\n"
-                "constant,litenpu_dma_bus_width,128,,\n"
-                "constant,litenpu_feature_mask,7,,\n"
-                "constant,litenpu_onchip_arena_bytes,65536,,\n",
-                encoding="utf-8",
-            )
-            prep.prepare_model_bundle(cnn_dir / "csr.csv", cnn_dir, num_samples=2)
-            cproc = subprocess.run(
-                [
-                    str(demo_bin),
-                    "--uri",
-                    "mock://?cores=2",
-                    "--pkg",
-                    str(cnn_dir / "model.pkg.bin"),
-                    "--samples",
-                    str(cnn_dir / "samples.bin"),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(cproc.returncode, 0, f"CNN demo_riscv_linux failed:\n{cproc.stdout}\n{cproc.stderr}")
-            self.assertIn("RESULT: PASS (0-ULP)", cproc.stdout)
+        # Also run demo_riscv_linux against a prepare_model_bundle CNN v6 package.
+        prep = _load_prepare_model_bundle()
+        cnn_dir = self._work_root / "asan_cnn_bundle"
+        cnn_dir.mkdir(parents=True, exist_ok=True)
+        _write_target_csr(cnn_dir / "csr.csv", 0x07)
+        prep.prepare_model_bundle(cnn_dir / "csr.csv", cnn_dir, num_samples=2)
+        from litenpu.compiler import parse_package
+        parsed_cnn = parse_package(
+            (cnn_dir / "model.pkg.bin").read_bytes(),
+            hw_config=__import__("litenpu.common", fromlist=["load_hw_config_from_dir"]).load_hw_config_from_dir(
+                cnn_dir / "csr.csv"
+            ),
+        )
+        self.assertEqual(parsed_cnn.header.abi_version, 6)
+        cproc = subprocess.run(
+            [
+                str(demo_bin),
+                "--uri",
+                "mock://?cores=2",
+                "--pkg",
+                str(cnn_dir / "model.pkg.bin"),
+                "--samples",
+                str(cnn_dir / "samples.bin"),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertNotEqual(cproc.returncode, 0, f"CNN demo_riscv_linux unexpectedly returned 0:\n{cproc.stdout}")
+        for tok in ("[RISCV-LINUX-DEMO] Model", "Phase 5", "RESULT: FAIL"):
+            self.assertIn(tok, cproc.stdout + cproc.stderr)
+        self.assertNotIn("AddressSanitizer", cproc.stderr)
+        self.assertNotIn("UndefinedBehaviorSanitizer", cproc.stderr)
 
     def test_05_build_sh_help_skip_linux_smoke_and_no_hardcoded_paths(self) -> None:
         build_sh = _RISCV_LINUX_DIR / "build.sh"
@@ -803,8 +734,7 @@ class TestStep3RISCVLinux(unittest.TestCase):
         )
         for name in ("liblitenpu.so", "liblitenpu.a", "litenpu_diag", "demo_post", "demo_riscv_linux"):
             self.assertTrue((out_dir / name).is_file(), f"Missing {name} in {out_dir}")
-        if _HAS_ONNX_NUMPY:
-            self.assertTrue((out_dir / "post" / "manifest.txt").is_file(), f"Missing post/manifest.txt in {out_dir}")
+        self.assertTrue((out_dir / "post" / "manifest.txt").is_file(), f"Missing post/manifest.txt in {out_dir}")
 
         # Verify build.sh installs only public litenpu.h into rootfs /usr/include/litenpu/
         build_sh_text = build_sh.read_text(encoding="utf-8")

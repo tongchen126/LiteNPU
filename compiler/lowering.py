@@ -8,7 +8,7 @@
 
 import math
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -60,6 +60,16 @@ from litenpu.common import (
     quantize_multiplier,
 )
 from litenpu.compiler.ir import GraphIR, LayerIR, TensorIR
+from litenpu.compiler import capabilities as _capabilities
+from litenpu.compiler.geometry import validate_geometry, validate_group_size
+from litenpu.compiler.lowering_context import (
+    EntryPrepackSpec,
+    LoweringContext,
+    LoweringIR,
+    PassDiagnosticRecord,
+    PassDiagnostics,
+    SOURCE_OP_PROVENANCE_POLICY,
+)
 from litenpu.compiler.lowering_passes import (
     ArenaAllocation,
     _bmm_can_hw,
@@ -212,10 +222,29 @@ class LoweredProgram:
     input_names:       tuple[str, ...]               = ()
     output_names:      tuple[str, ...]               = ()
     io_bindings:       tuple[PackageIOBinding, ...]  = ()
+    # Phase 4 WP2 metadata for WP3 full v6 layout/plan builder (in-memory only; LCP2/OO records
+    # carry serialized equivalents). Blob ranges include builder 64B alignment padding.
+    effective_layers:  tuple[LayerIR, ...]           = ()
+    layer_input_names: tuple[tuple[str, ...], ...]   = ()
+    layer_output_names: tuple[str, ...]              = ()
+    layer_source_op_indices: tuple[int, ...]         = ()
+    layer_weight_ranges:   tuple[tuple[int, int], ...] = ()
+    layer_epilogue_ranges: tuple[tuple[int, int], ...] = ()
+    entry_prepack_specs: dict[str, EntryPrepackSpec] = field(default_factory=dict)
+    source_op_count:     int                         = 0
+    source_op_provenance_policy: str                 = SOURCE_OP_PROVENANCE_POLICY
+    pass_diagnostics:    tuple[PassDiagnosticRecord, ...] = ()
 
     @property
     def required_onchip_kb(self) -> int:
         return align_up(self.onchip_bytes_used, 1024) // 1024
+
+    @property
+    def pipeline_diagnostics(self) -> PassDiagnostics:
+        return PassDiagnostics(records=tuple(self.pass_diagnostics))
+
+    def pass_diagnostics_to_dict(self) -> dict:
+        return self.pipeline_diagnostics.to_dict()
 
 
 # Shared Descriptor, Blob & Feature Helpers --------------------------------------------------------
@@ -474,63 +503,44 @@ def _pack_linear_group(
     return w_bytes_g, epi_bytes, k_pad_g, found_asym
 
 
-# GraphIR -> LoweredProgram ------------------------------------------------------------------------
+# Program Emission (LoweringIR -> LoweredProgram) --------------------------------------------------
 
-def lower_graph_ir(
-    graph_ir: GraphIR,
-    hw_config: HardwareConfig = HardwareConfig(),
-    *,
-    allow_tile_blocked: bool = True,
-    allow_pad64: bool = True,
-) -> LoweredProgram:
-    """Lower canonical `GraphIR` into tile-aligned `LayerDesc`s, packed weights, and epilogue tables."""
-    hw_config.validate()
-    tm, tn, tk    = hw_config.tile_m, hw_config.tile_n, hw_config.tile_k
+def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram:
+    """Emit tile-aligned `LayerDesc`s, packed weights/epilogues, and arena/IO metadata from `LoweringIR`."""
+    hw_config = ctx.hw_config
+    geo = validate_geometry(hw_config)
+    tm, tn, tk    = geo.tile_m, geo.tile_n, geo.tile_k
     dma_bytes     = hw_config.dma_bus_width // 8
     has_pointwise = HWFeature.POINTWISE in hw_config.features
     has_spatial2d = HWFeature.SPATIAL2D in hw_config.features
     has_lowbit    = HWFeature.LOWBIT in hw_config.features
 
-    layers_eff = (
-        _fuse_post_lut_layers(graph_ir.layers, graph_ir.output_names, hw_config)
-        if has_pointwise else list(graph_ir.layers)
-    )
-    layers_eff, tensors_eff = _decompose_conv_transpose_layers(layers_eff, graph_ir.tensors)
-    layers_eff, tensors_eff, entry_prepack_specs = _insert_spatial2d_entry_pad_if_needed(
-        layers_eff, tensors_eff, graph_ir.input_names, hw_config
-    )
-    layers_eff, tensors_eff = _insert_transformer_entry_stride_pad_if_needed(
-        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names, hw_config
-    )
-
-    alias_parent, reshaped_roots = _build_alias_map(layers_eff)
-    strided_roots                = _compute_strided_roots(
-        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names,
-        hw_config, alias_parent, reshaped_roots,
-    )
-    tile_blocked_roots           = _compute_tile_blocked_roots(
-        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names,
-        hw_config, alias_parent, reshaped_roots, enabled=allow_tile_blocked,
-    )
-    pad64_roots                  = _compute_pad64_roots(
-        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names,
-        hw_config, alias_parent, reshaped_roots, strided_roots, tile_blocked_roots,
-        enabled=allow_pad64,
-    )
-    arena_plan, arena_bytes, scratch_offset, scratch_bytes, onchip_bytes_used = _plan_static_arena(
-        layers_eff, tensors_eff, graph_ir.input_names, graph_ir.output_names,
-        hw_config, alias_parent, strided_roots,
-        pad64_roots        = pad64_roots,
-        tile_blocked_roots = tile_blocked_roots,
-        reshaped_roots     = reshaped_roots,
-    )
+    layers_eff          = list(ir.layers)
+    tensors_eff         = ir.tensor_copy()
+    entry_prepack_specs = dict(ir.entry_prepack_specs)
+    alias_parent        = dict(ir.alias_parent)
+    strided_roots       = set(ir.strided_roots)
+    tile_blocked_roots  = set(ir.tile_blocked_roots)
+    pad64_roots         = set(ir.pad64_roots)
+    arena_plan          = dict(ir.arena_plan)
+    arena_bytes         = int(ir.arena_bytes)
+    scratch_offset      = int(ir.scratch_offset)
+    scratch_bytes       = int(ir.scratch_bytes)
+    onchip_bytes_used   = int(ir.onchip_bytes_used)
 
     blobs                       = _PackageBlobBuilder()
     layer_descs: list[LayerDesc] = []
     layer_names: list[str]      = []
+    layer_input_names: list[tuple[str, ...]] = []
+    layer_output_names: list[str] = []
+    layer_source_op_indices: list[int] = []
+    layer_weight_ranges: list[tuple[int, int]] = []
+    layer_epilogue_ranges: list[tuple[int, int]] = []
     req_features                = HWFeature.CORE_BASE
 
     for layer in layers_eff:
+        w_start = blobs.weights_cursor
+        e_start = blobs.epilogue_cursor
         r_in1           = _resolve_alias_root(alias_parent, layer.inputs[0])
         r_out           = _resolve_alias_root(alias_parent, layer.output)
         in1_strided     = (r_in1 in strided_roots)
@@ -580,15 +590,21 @@ def lower_graph_ir(
             can_hw_linear = (not is_w4) or has_lowbit
 
             if grp_sz > 0:
-                if not is_w4:
-                    raise ValueError(
-                        f"Layer '{layer.name}' GROUP_QUANT requires INT4/UINT4 weights, got {layer.w_dtype.name}."
-                    )
-                if grp_sz not in LOWBIT_GROUP_SIZES or (grp_sz % tk) != 0:
-                    raise ValueError(
+                try:
+                    validate_group_size(grp_sz, tk, w_dtype=layer.w_dtype)
+                except ValueError as exc:
+                    if not is_w4:
+                        raise _capabilities.CapabilityError(
+                            f"Layer '{layer.name}' GROUP_QUANT requires INT4/UINT4 weights, got {layer.w_dtype.name}.",
+                            code=_capabilities.ERROR_CODE_UNSUPPORTED_DTYPE,
+                            details={"layer": layer.name, "constraint": "UNSUPPORTED_GROUP_SIZE"},
+                        ) from exc
+                    raise _capabilities.CapabilityError(
                         f"Layer '{layer.name}' group_size={grp_sz} must be in {LOWBIT_GROUP_SIZES} "
-                        f"and a multiple of tile_k={tk}."
-                    )
+                        f"and a multiple of tile_k={tk}.",
+                        code=_capabilities.ERROR_CODE_HW_CAPS_MISMATCH,
+                        details={"layer": layer.name, "constraint": "UNSUPPORTED_GROUP_SIZE"},
+                    ) from exc
 
             eff_b_full   = np.broadcast_to(layer.effective_bias_i32, (layer.out_c,)) if layer.effective_bias_i32 is not None else None
             mult_full    = np.broadcast_to(layer.mult_i32, (layer.out_c,))           if layer.mult_i32 is not None           else None
@@ -1720,15 +1736,32 @@ def lower_graph_ir(
             )
 
         else:
-            raise ValueError(f"Cannot lower unsupported OpType {layer.op_type}.")
+            raise _capabilities.CapabilityError(
+                f"Cannot lower unsupported OpType {layer.op_type}.",
+                code=_capabilities.ERROR_CODE_UNSUPPORTED_OP,
+                details={"layer": layer.name, "op_type": str(layer.op_type)},
+            )
 
         layer_descs.append(desc)
         layer_names.append(layer.name)
+        layer_input_names.append(tuple(str(n) for n in layer.inputs))
+        layer_output_names.append(str(layer.output))
+        layer_source_op_indices.append(int(getattr(layer, "source_op_index", 0xFFFF)))
+        layer_weight_ranges.append((int(w_start), int(blobs.weights_cursor - w_start)))
+        layer_epilogue_ranges.append((int(e_start), int(blobs.epilogue_cursor - e_start)))
 
-    if (int(req_features) & ~int(hw_config.features)) != 0:
-        raise ValueError(
+    missing_req = _capabilities.missing_features(req_features, hw_config.features)
+    if int(missing_req) != 0:
+        raise _capabilities.CapabilityError(
             f"Compiled model requires HWFeature {HWFeature.format_expr(req_features)!r}, "
-            f"which exceeds target HardwareConfig features {hw_config.features_expr!r}."
+            f"which exceeds target HardwareConfig features {hw_config.features_expr!r}.",
+            code=_capabilities.ERROR_CODE_HW_CAPS_MISMATCH,
+            details={
+                "required_features": int(req_features),
+                "available_features": int(hw_config.features),
+                "missing_features": int(missing_req),
+                "constraint": "required_features_exceed_target",
+            },
         )
 
     def _is_nchw_4d_tensor(t_obj: TensorIR) -> bool:
@@ -1843,15 +1876,15 @@ def lower_graph_ir(
             prepack_flags     = 0,
         )
 
-    in_b_names  = graph_ir.input_binding_names
-    out_b_names = graph_ir.output_binding_names
+    in_b_names  = tuple(ir.input_binding_names) if ir.input_binding_names else tuple(ir.input_names)
+    out_b_names = tuple(ir.output_binding_names) if ir.output_binding_names else tuple(ir.output_names)
     io_bindings = tuple(
-        [_make_io_binding(IO_DIR_INPUT, tn_i, bn_i) for tn_i, bn_i in zip(graph_ir.input_names, in_b_names)] +
-        [_make_io_binding(IO_DIR_OUTPUT, tn_o, bn_o) for tn_o, bn_o in zip(graph_ir.output_names, out_b_names)]
+        [_make_io_binding(IO_DIR_INPUT, tn_i, bn_i) for tn_i, bn_i in zip(ir.input_names, in_b_names)] +
+        [_make_io_binding(IO_DIR_OUTPUT, tn_o, bn_o) for tn_o, bn_o in zip(ir.output_names, out_b_names)]
     )
 
     return LoweredProgram(
-        graph_name        = graph_ir.name,
+        graph_name        = ir.graph_name,
         hw_config         = hw_config,
         layer_descs       = layer_descs,
         layer_names       = layer_names,
@@ -1861,21 +1894,69 @@ def lower_graph_ir(
         arena_plan        = arena_plan,
         scratch_offset    = scratch_offset,
         scratch_bytes     = scratch_bytes,
-        input_offset      = arena_plan[graph_ir.input_name].offset,
-        input_bytes       = graph_ir.input_tensor.nbytes,
-        output_offset     = arena_plan[graph_ir.output_name].offset,
-        output_bytes      = graph_ir.output_tensor.nbytes,
-        input_zp          = graph_ir.input_zp,
-        output_zp         = graph_ir.output_zp,
-        input_scale       = graph_ir.input_scale,
-        output_scale      = graph_ir.output_scale,
-        input_nchw_shape  = graph_ir.input_nchw_shape,
-        output_shape      = graph_ir.output_onnx_shape,
-        input_dtype       = graph_ir.input_dtype,
-        output_dtype      = graph_ir.output_dtype,
+        input_offset      = arena_plan[ir.input_name].offset,
+        input_bytes       = int(ir.input_bytes),
+        output_offset     = arena_plan[ir.output_name].offset,
+        output_bytes      = int(ir.output_bytes),
+        input_zp          = int(ir.input_zp),
+        output_zp         = int(ir.output_zp),
+        input_scale       = float(ir.input_scale),
+        output_scale      = float(ir.output_scale),
+        input_nchw_shape  = tuple(ir.input_nchw_shape),
+        output_shape      = tuple(ir.output_shape),
+        input_dtype       = ir.input_dtype,
+        output_dtype      = ir.output_dtype,
         required_features = req_features,
         onchip_bytes_used = onchip_bytes_used,
-        input_names       = tuple(graph_ir.input_names),
-        output_names      = tuple(graph_ir.output_names),
+        input_names       = tuple(ir.input_names),
+        output_names      = tuple(ir.output_names),
         io_bindings       = io_bindings,
+        effective_layers  = tuple(layers_eff),
+        layer_input_names = tuple(layer_input_names),
+        layer_output_names= tuple(layer_output_names),
+        layer_source_op_indices = tuple(layer_source_op_indices),
+        layer_weight_ranges   = tuple(layer_weight_ranges),
+        layer_epilogue_ranges = tuple(layer_epilogue_ranges),
+        entry_prepack_specs = dict(entry_prepack_specs),
+        source_op_count   = int(ir.source_op_count),
+        source_op_provenance_policy = SOURCE_OP_PROVENANCE_POLICY,
     )
+
+
+# GraphIR -> LoweredProgram (Explicit Pass Pipeline) ----------------------------------------------
+
+def lower_graph_ir_with_diagnostics(
+    graph_ir: GraphIR,
+    hw_config: HardwareConfig = HardwareConfig(),
+    *,
+    allow_tile_blocked: bool = True,
+    allow_pad64: bool = True,
+) -> tuple[LoweredProgram, PassDiagnostics]:
+    """Lower `GraphIR` through the explicit pass pipeline and return `(program, pass_diagnostics)`."""
+    from litenpu.compiler.passes.pipeline import run_lowering_pipeline
+
+    ctx = LoweringContext.create(
+        hw_config,
+        allow_tile_blocked=allow_tile_blocked,
+        allow_pad64=allow_pad64,
+    )
+    program, diagnostics, _final_ctx = run_lowering_pipeline(graph_ir, ctx)
+    program = replace(program, pass_diagnostics=tuple(diagnostics.records))
+    return program, diagnostics
+
+
+def lower_graph_ir(
+    graph_ir: GraphIR,
+    hw_config: HardwareConfig = HardwareConfig(),
+    *,
+    allow_tile_blocked: bool = True,
+    allow_pad64: bool = True,
+) -> LoweredProgram:
+    """Lower canonical `GraphIR` into tile-aligned `LayerDesc`s, packed weights, and epilogue tables."""
+    program, _diagnostics = lower_graph_ir_with_diagnostics(
+        graph_ir,
+        hw_config=hw_config,
+        allow_tile_blocked=allow_tile_blocked,
+        allow_pad64=allow_pad64,
+    )
+    return program

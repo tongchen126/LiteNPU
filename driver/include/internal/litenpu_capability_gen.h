@@ -114,22 +114,10 @@ extern "C" {
 #define LITENPU_PKG_MAGIC 0x4E4E584Cu
 #endif
 #ifndef LITENPU_PKG_ABI_VERSION
-#define LITENPU_PKG_ABI_VERSION 5u
-#endif
-#ifndef LITENPU_PKG_ABI_VERSION_MIN
-#define LITENPU_PKG_ABI_VERSION_MIN 4u
+#define LITENPU_PKG_ABI_VERSION 6u
 #endif
 #ifndef LITENPU_CHANNEL_EPILOGUE_BYTES
 #define LITENPU_CHANNEL_EPILOGUE_BYTES 12u
-#endif
-#ifndef LITENPU_PKG_HEADER_BYTES
-#define LITENPU_PKG_HEADER_BYTES 64u
-#endif
-#ifndef LITENPU_LAYER_DESC_BYTES
-#define LITENPU_LAYER_DESC_BYTES 64u
-#endif
-#ifndef LITENPU_PKG_IO_BINDING_BYTES
-#define LITENPU_PKG_IO_BINDING_BYTES 64u
 #endif
 
 /* Geometry Defaults ---------------------------------------------------------------------------- */

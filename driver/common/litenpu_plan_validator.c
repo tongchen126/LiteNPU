@@ -1709,6 +1709,7 @@ int lp_plan_validate_v6_package(
     uint64_t        dir_end;
     uint64_t        payload_crc;
     uint32_t        i;
+    uint32_t        j;
     int             exec_plan_count = 0;
     uint32_t        seen_mask = 0u;
     const uint8_t  *exec_payload;
@@ -1771,6 +1772,9 @@ int lp_plan_validate_v6_package(
         return LITENPU_ERR_BAD_PACKAGE;
     }
     if (entry_size != (uint32_t)LP_SECTION_ENTRY_BYTES) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    if (lp_pv_rd32(pkg + LP_PKG_V6_HEADER_OFFSET_FLAGS) != 0u) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
     for (i = 0u; i < 12u; ++i) {
@@ -1924,6 +1928,9 @@ int lp_plan_validate_v6_package(
     if (ph.schema_version != (uint32_t)LP_PLAN_SCHEMA_VERSION) {
         return LITENPU_ERR_BAD_PLAN;
     }
+    if (ph.flags != 0u) {
+        return LITENPU_ERR_BAD_PLAN;
+    }
     if (ph.tensor_section_id != LP_SECTION_ID_TENSORS ||
         ph.step_section_id != LP_SECTION_ID_STEPS ||
         ph.buffer_section_id != LP_SECTION_ID_BUFFERS ||
@@ -2041,11 +2048,15 @@ int lp_plan_validate_v6_package(
     for (i = 0u; i < buffer_count; ++i) {
         const uint8_t *bp = buffers_raw + (size_t)i * LP_BUFFER_SLOT_BYTES;
         uint16_t slot = lp_pv_rd16(bp + LP_BUFFER_SLOT_OFFSET_SLOT);
+        uint16_t bflags = lp_pv_rd16(bp + LP_BUFFER_SLOT_OFFSET_FLAGS);
         uint8_t copies = bp[LP_BUFFER_SLOT_OFFSET_COPIES];
         uint8_t owner = bp[LP_BUFFER_SLOT_OFFSET_OWNER_CLASS];
         uint16_t res0 = lp_pv_rd16(bp + LP_BUFFER_SLOT_OFFSET_RESERVED0);
         uint32_t align = lp_pv_rd32(bp + LP_BUFFER_SLOT_OFFSET_ALIGNMENT);
         uint32_t res1 = lp_pv_rd32(bp + LP_BUFFER_SLOT_OFFSET_RESERVED1);
+        if (bflags != 0u) {
+            return LITENPU_ERR_BAD_PLAN;
+        }
         if ((uint32_t)slot != i) {
             return LITENPU_ERR_BAD_PLAN;
         }
@@ -2070,11 +2081,15 @@ int lp_plan_validate_v6_package(
         uint8_t dtype = tp[LP_TENSOR_DESC_OFFSET_DTYPE];
         uint8_t layout = tp[LP_TENSOR_DESC_OFFSET_LAYOUT_KIND];
         uint8_t span_count = tp[LP_TENSOR_DESC_OFFSET_SPAN_COUNT];
+        uint32_t t_flags = lp_pv_rd32(tp + LP_TENSOR_DESC_OFFSET_FLAGS);
         const uint8_t *qp = tp + LP_TENSOR_DESC_OFFSET_QUANT;
         uint8_t  q_mode = qp[LP_QUANT_DESC_OFFSET_MODE];
+        uint8_t  q_flags = qp[LP_QUANT_DESC_OFFSET_FLAGS];
         uint16_t q_res0 = lp_pv_rd16(qp + LP_QUANT_DESC_OFFSET_RESERVED0);
+        int32_t  zero_point = (int32_t)lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_ZERO_POINT);
         uint32_t scale_ref = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_SCALE_REF);
         uint32_t scale_count = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_SCALE_COUNT);
+        uint32_t channel_offset = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_CHANNEL_OFFSET);
         uint32_t group_size = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_GROUP_SIZE);
         uint32_t group_ref = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_GROUP_SCALE_REF);
         uint32_t zp_ref = lp_pv_rd32(qp + LP_QUANT_DESC_OFFSET_ZP_REF);
@@ -2082,6 +2097,9 @@ int lp_plan_validate_v6_package(
         uint32_t name_ref = (uint32_t)lp_pv_rd16(tp + LP_TENSOR_DESC_OFFSET_NAME_REF);
         uint32_t s;
         if (ndim > LP_MAX_DIMS) {
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if (t_flags != 0u) {
             return LITENPU_ERR_BAD_PLAN;
         }
         if (layout > (uint8_t)LP_LAYOUT_ONCHIP) {
@@ -2098,9 +2116,13 @@ int lp_plan_validate_v6_package(
             const uint8_t *sp = tp + LP_TENSOR_DESC_OFFSET_SPANS +
                                 (size_t)s * LP_MEMORY_SPAN_BYTES;
             uint32_t slot = (uint32_t)lp_pv_rd16(sp + LP_MEMORY_SPAN_OFFSET_BUFFER_SLOT);
+            uint16_t sflags = lp_pv_rd16(sp + LP_MEMORY_SPAN_OFFSET_FLAGS);
             uint32_t off = lp_pv_rd32(sp + LP_MEMORY_SPAN_OFFSET_BYTE_OFFSET);
             uint32_t len = lp_pv_rd32(sp + LP_MEMORY_SPAN_OFFSET_BYTE_LEN);
             uint32_t res = lp_pv_rd32(sp + LP_MEMORY_SPAN_OFFSET_RESERVED);
+            if (sflags != 0u) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
             if (res != 0u) {
                 return LITENPU_ERR_BAD_PLAN;
             }
@@ -2110,6 +2132,16 @@ int lp_plan_validate_v6_package(
             if ((uint64_t)off + (uint64_t)len > lp_pv_buffer_size(buffers_raw, slot)) {
                 return LITENPU_ERR_BAD_PLAN;
             }
+            if ((uint64_t)lp_pv_rd32(tp + LP_TENSOR_DESC_OFFSET_OFFSET_BYTES) >
+                lp_pv_buffer_size(buffers_raw, slot)) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+        }
+        if (layout == (uint8_t)LP_LAYOUT_ONCHIP && span_count == 0u) {
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if (q_flags != 0u) {
+            return LITENPU_ERR_BAD_PLAN;
         }
         if (q_res0 != 0u) {
             return LITENPU_ERR_BAD_PLAN;
@@ -2121,19 +2153,84 @@ int lp_plan_validate_v6_package(
                                   group_size == 64u || group_size == 128u)) {
             return LITENPU_ERR_BAD_PLAN;
         }
-        if (q_mode == (uint8_t)LP_QUANT_GROUP_SYM && group_size == 0u) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if (scale_count > 0u) {
-            uint64_t end = (uint64_t)scale_ref + 4ULL * (uint64_t)scale_count;
-            if (end > (uint64_t)constants_size) {
+        if (q_mode == (uint8_t)LP_QUANT_NONE) {
+            if (scale_ref != 0u || scale_count != 0u || group_size != 0u ||
+                group_ref != 0u || zp_ref != 0u || zero_point != 0) {
                 return LITENPU_ERR_BAD_PLAN;
             }
-        } else if (scale_ref > constants_size) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        if (group_ref > constants_size || zp_ref > constants_size) {
-            return LITENPU_ERR_BAD_PLAN;
+        } else {
+            if (dtype == (uint8_t)LITENPU_DTYPE_FP16 ||
+                dtype == (uint8_t)LITENPU_DTYPE_BF16 ||
+                dtype == (uint8_t)LITENPU_DTYPE_FP32) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if (scale_count == 0u) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if ((uint64_t)scale_ref + 4ULL * (uint64_t)scale_count >
+                (uint64_t)constants_size) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if (q_mode == (uint8_t)LP_QUANT_GROUP_SYM) {
+                if (group_size == 0u) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+                if (dtype != (uint8_t)LITENPU_DTYPE_INT4 &&
+                    dtype != (uint8_t)LITENPU_DTYPE_UINT4) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+                if ((uint64_t)group_ref + 4ULL > (uint64_t)constants_size) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+            } else {
+                if (group_size != 0u || group_ref != 0u) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+                if ((q_mode == (uint8_t)LP_QUANT_PER_TENSOR_AFFINE ||
+                     q_mode == (uint8_t)LP_QUANT_PER_TENSOR_SYM) &&
+                    scale_count != 1u) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+                if (q_mode == (uint8_t)LP_QUANT_PER_CHANNEL_SYM &&
+                    ndim >= 1u && ndim <= (uint8_t)LP_MAX_DIMS) {
+                    uint32_t dim0 = lp_pv_rd32(tp + LP_TENSOR_DESC_OFFSET_DIMS);
+                    if (dim0 > 0u &&
+                        (channel_offset > dim0 ||
+                         scale_count > dim0 - channel_offset)) {
+                        return LITENPU_ERR_BAD_PLAN;
+                    }
+                }
+                if ((q_mode == (uint8_t)LP_QUANT_PER_TENSOR_SYM ||
+                     q_mode == (uint8_t)LP_QUANT_PER_CHANNEL_SYM) &&
+                    zero_point != 0) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+            }
+            if (zp_ref >= constants_size) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if (q_mode != (uint8_t)LP_QUANT_GROUP_SYM &&
+                (uint64_t)zp_ref + (uint64_t)scale_count >
+                    (uint64_t)constants_size) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            if (dtype == (uint8_t)LITENPU_DTYPE_INT8) {
+                if (zero_point < -128 || zero_point > 127) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+            } else if (dtype == (uint8_t)LITENPU_DTYPE_UINT8) {
+                if (zero_point < 0 || zero_point > 255) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+            } else if (dtype == (uint8_t)LITENPU_DTYPE_INT4) {
+                if (zero_point < -8 || zero_point > 7) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+            } else if (dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
+                if (zero_point < 0 || zero_point > 15) {
+                    return LITENPU_ERR_BAD_PLAN;
+                }
+            }
         }
         rc = lp_pv_validate_source_op(source_op, source_op_count);
         if (rc != LITENPU_OK) {
@@ -2157,6 +2254,14 @@ int lp_plan_validate_v6_package(
             return LITENPU_ERR_BAD_PLAN;
         }
         if (step.payload_kind > (uint8_t)LP_PAYLOAD_GEMM) {
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if (step.kind != (uint8_t)LP_STEP_COMPUTE_HW &&
+            (step.template_size != 0u || step.template_offset != 0u)) {
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        if (step.kind != (uint8_t)LP_STEP_COMPUTE_HW &&
+            step.payload_kind == (uint8_t)LP_PAYLOAD_GEMM) {
             return LITENPU_ERR_BAD_PLAN;
         }
         if ((step.flags & LP_STEP_FLAGS_RESERVED_MASK) != 0u) {
@@ -2272,6 +2377,24 @@ int lp_plan_validate_v6_package(
                 (step.template_size % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u) {
                 return LITENPU_ERR_BAD_PLAN;
             }
+            {
+                uint64_t lo_i = (uint64_t)step.template_offset;
+                uint64_t hi_i = lo_i + (uint64_t)step.template_size;
+                for (j = 0u; j < i; ++j) {
+                    lp_step_t other;
+                    uint64_t  lo_j;
+                    uint64_t  hi_j;
+                    lp_pv_unpack_step(steps_raw + (size_t)j * LP_STEP_BYTES, &other);
+                    if (other.template_size == 0u) {
+                        continue;
+                    }
+                    lo_j = (uint64_t)other.template_offset;
+                    hi_j = lo_j + (uint64_t)other.template_size;
+                    if (lo_i < hi_j && lo_j < hi_i) {
+                        return LITENPU_ERR_BAD_PLAN;
+                    }
+                }
+            }
         } else if (step.template_offset > templates_size) {
             return LITENPU_ERR_BAD_PLAN;
         }
@@ -2327,6 +2450,23 @@ int lp_plan_validate_v6_package(
                                    templates_raw, templates_size);
     if (rc != LITENPU_OK) {
         return rc;
+    }
+    for (i = 0u; i < templates_size / (uint32_t)LP_HW_TILE_DESC_BYTES; ++i) {
+        const uint8_t *desc = templates_raw +
+                              (size_t)i * LP_HW_TILE_DESC_BYTES;
+        uint32_t w15 = lp_pv_rd32(desc + LP_HW_TILE_DESC_W15_OFFSET);
+        uint32_t opcode = (w15 >> LP_HW_TILE_DESC_OPCODE_SHIFT) &
+                          LP_HW_TILE_DESC_OPCODE_MASK;
+        if (opcode > (uint32_t)LP_HW_TILE_DESC_OP_NOP_FENCE) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        if (opcode == (uint32_t)LP_HW_TILE_DESC_OP_SET_BASE) {
+            uint32_t space_id = (w15 >> LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT) &
+                                LP_HW_TILE_DESC_OP_SPACE_ID_MASK;
+            if (space_id > (uint32_t)LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID) {
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+        }
     }
     if (has_pipelined != 0) {
         return LITENPU_ERR_UNSUPPORTED_OP;

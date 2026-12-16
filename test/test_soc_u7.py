@@ -24,27 +24,15 @@ from litex.soc.integration.export import get_csr_csv, get_csr_header, get_soc_he
 from litex.soc.integration.soc_core import SoCMini
 
 from litenpu.common import (
-    LITENPU_ALIGN_BYTES,
-    LITENPU_PKG_ABI_VERSION,
-    LITENPU_PKG_MAGIC,
-    ActType,
-    ChannelEpilogue,
     DType,
     HardwareConfig,
-    LayerDesc,
-    LayerFlags,
-    OpType,
-    PackageHeader,
-    align_up,
-    compute_crc32,
     get_build_dir,
     load_hw_config_from_dir,
-    pack_package_flags,
-    quantize_multiplier,
 )
+from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
 from litenpu.soc import LiteNPUCore, add_litenpu
+from test.harness import OnnxQDQGraphBuilder
 
 
 _LITENPU_DIR = Path(__file__).resolve().parent.parent
@@ -143,115 +131,17 @@ class _WishboneSimSoC(SoCMini):
         )
 
 
-def _assemble_pkg(
-    layers: list[LayerDesc],
-    weights_blob: bytes,
-    epilogue_blob: bytes,
-    arena_bytes: int,
-    input_offset: int,
-    input_bytes: int,
-    output_offset: int,
-    output_bytes: int,
-    input_zp: int = 0,
-    output_zp: int = 0,
-    hw_cfg: HardwareConfig = HardwareConfig(),
-) -> bytes:
-    layers_bytes = b"".join(l.pack() for l in layers)
-    layers_end = PackageHeader.SIZE_BYTES + len(layers_bytes)
-    weights_off = align_up(layers_end, LITENPU_ALIGN_BYTES)
-    pad_l = b"\x00" * (weights_off - layers_end)
-
-    w_padded_len = align_up(len(weights_blob), LITENPU_ALIGN_BYTES)
-    w_pad = b"\x00" * (w_padded_len - len(weights_blob))
-    epi_off = weights_off + w_padded_len
-
-    epi_padded_len = align_up(len(epilogue_blob), LITENPU_ALIGN_BYTES)
-    epi_pad = b"\x00" * (epi_padded_len - len(epilogue_blob))
-
-    payload = layers_bytes + pad_l + weights_blob + w_pad + epilogue_blob + epi_pad
-    crc = compute_crc32(payload)
-    hdr = PackageHeader(
-        magic           = LITENPU_PKG_MAGIC,
-        abi_version     = LITENPU_PKG_ABI_VERSION,
-        flags           = pack_package_flags(0, hw_cfg.simd_k),
-        num_layers      = len(layers),
-        arena_bytes     = align_up(arena_bytes, LITENPU_ALIGN_BYTES),
-        input_offset    = input_offset,
-        input_bytes     = input_bytes,
-        output_offset   = output_offset,
-        output_bytes    = output_bytes,
-        tile_m          = hw_cfg.tile_m,
-        tile_n          = hw_cfg.tile_n,
-        tile_k          = hw_cfg.tile_k,
-        reserved_u8     = 0,
-        input_dtype     = int(DType.INT8),
-        output_dtype    = int(DType.INT8),
-        input_zp        = input_zp,
-        output_zp       = output_zp,
-        weights_offset  = weights_off,
-        weights_bytes   = w_padded_len,
-        epilogue_offset = epi_off,
-        epilogue_bytes  = epi_padded_len,
-        payload_crc32   = crc,
-    )
-    return hdr.pack() + payload
-
-
 def _build_small_gemm_pkg(hw_cfg: HardwareConfig, seed: int = 707) -> tuple[bytes, np.ndarray, np.ndarray]:
-    rng    = np.random.default_rng(seed)
-    in_zp  = -24
-    out_zp = 7
-    m, n, k = hw_cfg.tile_m * 2, hw_cfg.tile_n * 2, hw_cfg.tile_k * 2
-    w_i8   = rng.integers(-64, 64, size=(n, k), dtype=np.int8)
-    b_i32  = rng.integers(-2000, 2000, size=(n,), dtype=np.int32)
-    w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, hw_cfg.tile_n, hw_cfg.tile_k, hw_cfg.simd_k)
-    w_blob = w_packed.tobytes()
-    w_blob += b"\x00" * (align_up(len(w_blob), LITENPU_ALIGN_BYTES) - len(w_blob))
-
-    eff_b = b_i32 - in_zp * w_i8.astype(np.int32).sum(axis=1)
-    mult_arr, rsh_arr = quantize_multiplier(rng.uniform(0.003, 0.03, size=(n,)))
-    epi_blob = b"".join(
-        ChannelEpilogue(int(eff_b[i]), int(mult_arr[i]), int(rsh_arr[i])).pack()
-        for i in range(n)
-    )
-    epi_blob += b"\x00" * (align_up(len(epi_blob), LITENPU_ALIGN_BYTES) - len(epi_blob))
-
-    in_bytes  = m * k
-    out_bytes = m * n
-    out_off   = align_up(in_bytes, LITENPU_ALIGN_BYTES)
-    arena_sz  = align_up(out_off + out_bytes, LITENPU_ALIGN_BYTES)
-
-    layer = LayerDesc(
-        op_type          = int(OpType.GEMM),
-        act_type         = int(ActType.RELU),
-        flags            = int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
-        in_h             = m, in_w=1, in_c=k,
-        out_h            = m, out_w=1, out_c=n,
-        m_padded         = m, n_padded=n_pad, k_padded=k_pad,
-        in_arena_off     = 0,
-        out_arena_off    = out_off,
-        weight_pkg_off   = 0,
-        epilogue_pkg_off = 0,
-        clamp_min        = out_zp,
-        clamp_max        = 127,
-        in_zp            = in_zp,
-        out_zp           = out_zp,
-    )
-    pkg_bytes = _assemble_pkg(
-        layers        = [layer],
-        weights_blob  = w_blob,
-        epilogue_blob = epi_blob,
-        arena_bytes   = arena_sz,
-        input_offset  = 0,
-        input_bytes   = in_bytes,
-        output_offset = out_off,
-        output_bytes  = out_bytes,
-        input_zp      = in_zp,
-        output_zp     = out_zp,
-        hw_cfg        = hw_cfg,
-    )
-    x_i8       = rng.integers(-128, 128, size=(m, k), dtype=np.int8)
-    golden_out = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg).run(x_i8).reshape(m, n)
+    """Compile a 16x16x16 INT8 QDQ GEMM+ReLU v6 package for Wishbone / bundle tests."""
+    rng = np.random.default_rng(seed)
+    b = OnnxQDQGraphBuilder(f"small_gemm_{hw_cfg.tile_m}x{hw_cfg.tile_n}", act_dtype=DType.INT8)
+    x_dq = b.qdq("X", "in", 0.03, -3)
+    y_dq = b.linear(rng, x_dq, "fc", 16, 16, act="relu")
+    model = b.finalize("X", (16, 16), y_dq, (16, 16))
+    compiled = compile_onnx_to_package(model, hw_config=hw_cfg)
+    pkg_bytes = compiled.pkg_bytes
+    x_i8 = rng.integers(-64, 64, size=(16, 16), dtype=np.int8)
+    golden_out = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg).run(x_i8).reshape(16, 16)
     return pkg_bytes, x_i8, golden_out
 
 
@@ -513,7 +403,10 @@ class TestSoCU7(unittest.TestCase):
             # 2. File 2 (`deploy/bundle.py`): assemble a board-ready deployment bundle.
             hw_cfg = HardwareConfig(**{
                 k: hw_manifest["hw_config"][k]
-                for k in ("tile_m", "tile_n", "tile_k", "simd_k", "lanes_n", "dma_bus_width", "num_engines")
+                for k in (
+                    "tile_m", "tile_n", "tile_k", "simd_k", "lanes_n",
+                    "dma_bus_width", "num_engines", "features", "onchip_arena_bytes",
+                )
             })
             pkg_bytes, x_i8, golden_out = _build_small_gemm_pkg(hw_cfg, seed=909)
             bundle_manifest = create_deployment_bundle(

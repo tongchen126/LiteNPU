@@ -707,35 +707,11 @@ int litenpu_cpu_pad_2d(
     const void *src,
     void       *dst);
 
-int litenpu_cpu_im2col_nhwc(
-    const litenpu_layer_desc_t *layer,
-    const void                 *src,
-    uint32_t                    src_c_stride,
-    uint32_t                    group_idx,
-    uint32_t                    num_groups,
-    void                       *dst);
-
 void litenpu_cpu_compact_rows_inplace(
     void    *buf,
     uint32_t num_rows,
     uint32_t valid_cols,
     uint32_t src_row_stride);
-
-int litenpu_cpu_exec_pkg_layer(
-    const litenpu_layer_desc_t *layer,
-    const void                 *in1,
-    const void                 *in2,
-    void                       *out,
-    const void                 *weights_blob,
-    const void                 *epilogue_blob,
-    const void                 *arena_base,
-    uint32_t                    tile_m,
-    uint32_t                    tile_n,
-    uint32_t                    tile_k,
-    uint32_t                    simd_k,
-    uint32_t                    lanes_n,
-    uint32_t                    dma_bytes,
-    void                       *im2col_scratch);
 
 #ifdef __cplusplus
 }

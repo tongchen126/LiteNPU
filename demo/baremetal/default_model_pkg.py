@@ -212,27 +212,30 @@ def _format_c_u32_array(symbol: str, vals: list[int]) -> str:
     return f"static const uint32_t {symbol}[{len(eff)}] = {{ {items} }};"
 
 
-def _validate_precompiled_pkg(hdr, hw_cfg: HardwareConfig) -> None:
-    """Validate pre-compiled `.pkg.bin` geometry, simd_k, features, and on-chip arena vs `hw_cfg`."""
-    if (hdr.tile_m, hdr.tile_n, hdr.tile_k) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
+def _validate_precompiled_pkg(parsed, hw_cfg: HardwareConfig) -> None:
+    """Validate pre-compiled v6 `.pkg.bin` geometry, simd_k, features, and on-chip arena vs `hw_cfg`."""
+    geom = parsed.hw_geometry
+    if (int(geom.tile_m), int(geom.tile_n), int(geom.tile_k)) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
         raise ValueError(
-            f"Pre-compiled package tile ({hdr.tile_m}, {hdr.tile_n}, {hdr.tile_k}) != "
+            f"Pre-compiled package tile ({geom.tile_m}, {geom.tile_n}, {geom.tile_k}) != "
             f"target hardware tile ({hw_cfg.tile_m}, {hw_cfg.tile_n}, {hw_cfg.tile_k})."
         )
-    if hdr.simd_k != 0 and hdr.simd_k != hw_cfg.simd_k:
+    if int(geom.simd_k) != 0 and int(geom.simd_k) != hw_cfg.simd_k:
         raise ValueError(
-            f"Pre-compiled package simd_k={hdr.simd_k} != target hardware simd_k={hw_cfg.simd_k}."
+            f"Pre-compiled package simd_k={geom.simd_k} != target hardware simd_k={hw_cfg.simd_k}."
         )
-    missing_feats = int(hdr.required_features) & ~int(hw_cfg.features)
+    req_feats = int(parsed.required_features)
+    missing_feats = req_feats & ~int(hw_cfg.features)
     if missing_feats != 0:
         raise ValueError(
-            f"Pre-compiled package requires features 0x{int(hdr.required_features):02x}, "
+            f"Pre-compiled package requires features 0x{req_feats:02x}, "
             f"missing 0x{missing_feats:02x} on target (0x{int(hw_cfg.features):02x})."
         )
-    if int(hdr.required_onchip_kb) * 1024 > int(hw_cfg.onchip_arena_bytes):
+    required_onchip_bytes = int(parsed.plan_header.total_onchip_bytes)
+    if required_onchip_bytes > int(hw_cfg.onchip_arena_bytes):
         raise ValueError(
-            f"Pre-compiled package requires {int(hdr.required_onchip_kb)} KiB on-chip arena, "
-            f"exceeding target {int(hw_cfg.onchip_arena_bytes) // 1024} KiB."
+            f"Pre-compiled package requires {required_onchip_bytes} B on-chip arena, "
+            f"exceeding target {int(hw_cfg.onchip_arena_bytes)} B."
         )
 
 
@@ -400,12 +403,12 @@ def cmd_compile_onnx(
 
     if is_pkg:
         pkg_bytes = onnx_path.read_bytes()
-        hdr, _, _, _ = parse_package(pkg_bytes)
-        _validate_precompiled_pkg(hdr, hw_cfg)
+        parsed = parse_package(pkg_bytes)
+        _validate_precompiled_pkg(parsed, hw_cfg)
         if out_pkg is not None:
             out_pkg.parent.mkdir(parents=True, exist_ok=True)
             out_pkg.write_bytes(pkg_bytes)
-        num_layers = hdr.num_layers
+        num_layers = len(parsed.steps)
     else:
         compiled = compile_onnx_to_package(
             onnx_path=str(onnx_path),

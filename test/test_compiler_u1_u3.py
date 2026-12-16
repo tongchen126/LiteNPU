@@ -6,11 +6,15 @@
 
 """Automated unit tests for LiteNPU Compiler Units U1, U2, and U3."""
 
+import importlib.util
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+import types
 import unittest
 
 import numpy as np
@@ -18,7 +22,6 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 import onnxruntime as ort
 
-from litenpu.bench.fixtures.mnist.train_export import build_and_export_mnist_demo
 from litenpu.common import (
     LITENPU_ALIGN_BYTES,
     HardwareConfig,
@@ -40,7 +43,71 @@ from litenpu.compiler import (
     quantize_input_nchw_to_nhwc,
     unpack_weights_from_tiles,
 )
+from litenpu.compiler import plan_payload as pp
+from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.cli import main as cli_main
+
+
+def _load_mnist_train_export():
+    """Load the MNIST demo builder without executing unrelated `litenpu.bench` initializers."""
+    root = Path(__file__).resolve().parent.parent
+    package_paths = (
+        ("litenpu.bench", root / "bench"),
+        ("litenpu.bench.fixtures", root / "bench" / "fixtures"),
+        ("litenpu.bench.fixtures.mnist", root / "bench" / "fixtures" / "mnist"),
+    )
+    watched = (
+        "litenpu.bench",
+        "litenpu.bench.fixtures",
+        "litenpu.bench.fixtures.mnist",
+        "litenpu.bench.fixtures.mnist.dataset",
+        "litenpu.bench.fixtures.mnist.train_export",
+    )
+    saved: dict[str, object] = {name: sys.modules[name] for name in watched if name in sys.modules}
+    added: list[str] = []
+    try:
+        for name, path in package_paths:
+            if name not in saved:
+                pkg = types.ModuleType(name)
+                pkg.__path__ = [str(path)]
+                sys.modules[name] = pkg
+                added.append(name)
+        spec = importlib.util.spec_from_file_location(
+            "litenpu.bench.fixtures.mnist.train_export",
+            root / "bench" / "fixtures" / "mnist" / "train_export.py",
+        )
+        if spec is None or spec.loader is None:
+            raise ImportError("cannot load MNIST train_export module")
+        mod = importlib.util.module_from_spec(spec)
+        if "litenpu.bench.fixtures.mnist.train_export" not in saved:
+            added.append("litenpu.bench.fixtures.mnist.train_export")
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod.build_and_export_mnist_demo
+    finally:
+        for name in watched:
+            if name in saved:
+                sys.modules[name] = saved[name]
+            elif name in sys.modules and (name in added or name not in saved):
+                sys.modules.pop(name, None)
+
+
+build_and_export_mnist_demo = _load_mnist_train_export()
+
+
+def _iter_ratio_keys(obj, prefix=""):
+    found = []
+    if isinstance(obj, dict):
+        for key, value in obj.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            low = str(key).lower()
+            if low in {"channel_expansion", "ratios"} or low.endswith("_ratio"):
+                found.append(path)
+            found.extend(_iter_ratio_keys(value, path))
+    elif isinstance(obj, list):
+        for idx, value in enumerate(obj):
+            found.extend(_iter_ratio_keys(value, f"{prefix}[{idx}]"))
+    return found
 
 
 def _run_ort_with_q_intermediates(onnx_path: str, x_batch: np.ndarray, q_tensor_names: list[str]) -> dict[str, np.ndarray]:
@@ -267,24 +334,33 @@ class TestCompilerU1ToU3(unittest.TestCase):
                 pkg_path = os.path.join(self.work_dir, f"{key}.bin")
                 hdr_path = os.path.join(self.work_dir, f"{key}_pkg.h")
                 meta_path = os.path.join(self.work_dir, f"{key}_meta.json")
+                hw_cfg = HardwareConfig()
 
                 compiled = compile_onnx_to_package(
                     onnx_path             = onnx_path,
-                    hw_config             = HardwareConfig(),
+                    hw_config             = hw_cfg,
                     output_pkg_path       = pkg_path,
                     output_c_header_path  = hdr_path,
                     output_meta_json_path = meta_path,
                 )
 
-                # 1. Verify 64-byte alignment everywhere.
+                # 1. Verify v6 package metadata + 64-byte alignment everywhere.
                 hdr = compiled.header
+                self.assertEqual(type(hdr).__name__, "PackageMetadata")
+                self.assertEqual(hdr.abi_version, int(ps.PKG_V6_ABI_VERSION))
+                self.assertEqual(int(hdr.magic), int(ps.PKG_V6_MAGIC))
+                self.assertIsNotNone(compiled.plan)
+                self.assertIsNotNone(compiled.parsed_package)
+                self.assertIs(compiled.v6_package, compiled.parsed_package)
                 self.assertEqual(len(compiled.pkg_bytes) % LITENPU_ALIGN_BYTES, 0)
-                self.assertEqual(hdr.layers_offset, 64)
                 self.assertEqual(hdr.weights_offset % LITENPU_ALIGN_BYTES, 0)
                 self.assertEqual(hdr.epilogue_offset % LITENPU_ALIGN_BYTES, 0)
                 self.assertEqual(hdr.arena_bytes % LITENPU_ALIGN_BYTES, 0)
                 self.assertEqual(hdr.input_offset % LITENPU_ALIGN_BYTES, 0)
                 self.assertEqual(hdr.output_offset % LITENPU_ALIGN_BYTES, 0)
+                self.assertEqual(hdr.hw_geometry, ps.hw_geometry_from_hw_config(hw_cfg))
+                self.assertEqual(hdr.num_layers, len(compiled.plan.steps))
+                self.assertEqual(hdr.num_io_bindings, len(hdr.io_records))
 
                 for desc in compiled.lowered.layer_descs:
                     self.assertEqual(desc.in_arena_off % LITENPU_ALIGN_BYTES, 0)
@@ -292,6 +368,30 @@ class TestCompilerU1ToU3(unittest.TestCase):
                     self.assertEqual(desc.in2_arena_off % LITENPU_ALIGN_BYTES, 0)
                     self.assertEqual(desc.weight_pkg_off % LITENPU_ALIGN_BYTES, 0)
                     self.assertEqual(desc.epilogue_pkg_off % LITENPU_ALIGN_BYTES, 0)
+
+                parsed = parse_package(compiled.pkg_bytes, hw_config=hw_cfg)
+                self.assertIsInstance(parsed, ps.ParsedPackage)
+                self.assertEqual(parsed.header, compiled.parsed_package.header)
+                self.assertEqual(parsed.plan_header, compiled.parsed_package.plan_header)
+                self.assertEqual(parsed.constants, compiled.parsed_package.constants)
+                self.assertEqual(parsed.templates, compiled.parsed_package.templates)
+                self.assertEqual(parsed.header.total_size, len(compiled.pkg_bytes))
+                for entry in parsed.section_entries:
+                    self.assertEqual(int(entry.offset) % int(entry.alignment), 0)
+                constants_hdr = pp.unpack_constants_header(parsed.constants)
+                self.assertEqual(parsed.constants[:4], b"LCP2")
+                self.assertEqual(constants_hdr.version, int(pp.CONSTANTS_VERSION))
+                self.assertEqual(constants_hdr.total_size, len(parsed.constants))
+                for name in pp.CONSTANTS_REGION_NAMES:
+                    self.assertEqual(int(getattr(constants_hdr, f"{name}_offset")) % LITENPU_ALIGN_BYTES, 0)
+                    self.assertEqual(int(getattr(constants_hdr, f"{name}_size")) % LITENPU_ALIGN_BYTES, 0)
+                regions = pp.split_constants_regions(parsed.constants)
+                self.assertEqual(regions["weights"], compiled.lowered.weights_blob)
+                self.assertEqual(regions["epilogue"], compiled.lowered.epilogue_blob)
+                self.assertEqual(
+                    tuple(pp.unpack_v6_io_records(regions["io_records"])),
+                    tuple(hdr.io_records),
+                )
 
                 # 2. Verify liveness non-overlap across all execution steps.
                 plan = compiled.lowered.arena_plan
@@ -315,37 +415,58 @@ class TestCompilerU1ToU3(unittest.TestCase):
                             self.assertFalse(mem_overlap, msg=f"Overlapping live buffers: {a} vs {b}")
 
                 # 3. Verify CRC32 pass and corrupt-byte rejection.
-                parsed_hdr, parsed_layers, _, _ = parse_package(compiled.pkg_bytes)
-                self.assertEqual(parsed_hdr, hdr)
-                self.assertEqual(parsed_layers, compiled.lowered.layer_descs)
-
                 corrupted = bytearray(compiled.pkg_bytes)
                 corrupted[-17] ^= 0x5A
                 with self.assertRaisesRegex(ValueError, "CRC32 mismatch"):
                     parse_package(bytes(corrupted))
+                with self.assertRaises(ps.PlanValidationError):
+                    parse_package(bytes(corrupted))
 
-                # 4. Verify C99 header compiles cleanly with GCC and matches binary byte-for-byte.
+                # 4. Verify C99 header compiles cleanly with GCC; raw v6 array matches binary byte-for-byte.
+                header_text = Path(hdr_path).read_text(encoding="utf-8")
+                self.assertIn("LITENPU_MODEL_PKG_ABI_VERSION", header_text)
+                self.assertIn("static const uint8_t litenpu_model_pkg[", header_text)
+                self.assertNotIn("litenpu_pkg_header_t", header_text)
+                self.assertNotIn("LayerDesc", header_text)
                 gcc = shutil.which("gcc")
                 if gcc is not None:
-                    test_dir = os.path.dirname(os.path.abspath(__file__))
-                    c_src    = os.path.join(test_dir, "c_fixtures", "pkg_header_check.c")
-                    c_exe    = os.path.join(self.work_dir, f"{key}_verify")
-                    inc_dir  = os.path.abspath(os.path.join(test_dir, "..", "software", "include"))
+                    c_src = os.path.join(self.work_dir, f"{key}_v6_header_check.c")
+                    c_exe = os.path.join(self.work_dir, f"{key}_verify")
+                    with open(c_src, "w", encoding="utf-8") as f:
+                        f.write(
+                            "#include <stdint.h>\n"
+                            "#include <stdio.h>\n"
+                            "#include MODEL_HDR_FILE\n"
+                            "int main(void) {\n"
+                            "    if (sizeof(litenpu_model_pkg) != LITENPU_MODEL_PKG_LEN) return 1;\n"
+                            "    if (LITENPU_MODEL_PKG_LEN != EXPECTED_LEN) return 2;\n"
+                            "    if (LITENPU_MODEL_PKG_ABI_VERSION != 6u) return 3;\n"
+                            "    if (LITENPU_MODEL_PKG_MAGIC != EXPECTED_MAGIC) return 4;\n"
+                            "    if ((((uintptr_t)litenpu_model_pkg) & 63u) != 0u) return 5;\n"
+                            "    if (fwrite(litenpu_model_pkg, 1, sizeof(litenpu_model_pkg), stdout) != sizeof(litenpu_model_pkg)) return 6;\n"
+                            "    return 0;\n"
+                            "}\n"
+                        )
                     subprocess.run(
                         [
                             gcc,
                             "-std=c11", "-O2", "-Wall", "-Werror",
-                            f"-I{inc_dir}",
                             f"-I{self.work_dir}",
                             f'-DMODEL_HDR_FILE="{os.path.basename(hdr_path)}"',
-                            f"-DEXPECTED_LAYERS={hdr.num_layers}u",
-                            f"-DEXPECTED_CRC=0x{hdr.payload_crc32:08x}u",
+                            f"-DEXPECTED_LEN={len(compiled.pkg_bytes)}u",
+                            f"-DEXPECTED_MAGIC=0x{int(ps.PKG_V6_MAGIC):08x}u",
                             c_src,
                             "-o", c_exe,
                         ],
                         check=True,
                     )
-                    subprocess.run([c_exe], check=True)
+                    proc = subprocess.run([c_exe], check=True, capture_output=True)
+                    self.assertEqual(proc.stdout, compiled.pkg_bytes)
+
+                meta = json.loads(Path(meta_path).read_text(encoding="utf-8"))
+                self.assertEqual(meta["abi_version"], int(ps.PKG_V6_ABI_VERSION))
+                self.assertEqual(meta["pkg_bytes"], len(compiled.pkg_bytes))
+                self.assertEqual(_iter_ratio_keys(meta), [])
 
     def test_u2_cli_entrypoint(self):
         onnx_path = self.models["mlp_asym"]["int8_qdq_onnx_path"]
@@ -362,9 +483,16 @@ class TestCompilerU1ToU3(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(os.path.isfile(out_pkg))
         self.assertTrue(os.path.isfile(out_hdr))
+        parsed = parse_package(Path(out_pkg).read_bytes())
+        self.assertEqual(parsed.header.abi_version, int(ps.PKG_V6_ABI_VERSION))
         with open(out_meta, "r", encoding="utf-8") as f:
             meta = json.load(f)
+        self.assertEqual(meta["abi_version"], int(ps.PKG_V6_ABI_VERSION))
         self.assertEqual(meta["pkg_bytes"], os.path.getsize(out_pkg))
+        self.assertEqual(_iter_ratio_keys(meta), [])
+        hdr_text = Path(out_hdr).read_text(encoding="utf-8")
+        self.assertIn("LITENPU_MODEL_PKG_ABI_VERSION", hdr_text)
+        self.assertIn("LITENPU_MODEL_PKG_MAGIC", hdr_text)
 
     # Unit U3 Tests --------------------------------------------------------------------------------
 

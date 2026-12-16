@@ -10,14 +10,18 @@ Schema version 1 defines a deterministic JSON-serializable per-layer and whole-g
 how an operator is executed (pure hardware, hybrid, CPU fallback, or unsupported), including
 operation counts, tile padding ratios, descriptor/hardware submission counts, and fallback reasons.
 
-This module is contract scaffolding for Phase 2/3: no CLI or package metadata output is changed
-yet, and no compiler pass emits diagnostics automatically until later phases wire it up.
+This module owns the schema-v1 contract; :mod:`litenpu.compiler.compiler_diagnostics` builds
+validated deterministic instances from the lowered program/pass diagnostics and the CLI exposes
+them via ``--diagnostics-json`` / ``--json-diagnostics`` / ``--strict-hw``.  Optional counts-only
+additive fields (padded-op stats, constraints, pass diagnostics, strict-hw violations) are omitted
+from default serialization so legacy schema-v1 payloads stay byte-compatible.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import copy
 import json
 import math
 import numbers
@@ -46,6 +50,69 @@ _COMPUTED_LAYER_KEYS = frozenset({
     "padding_ratio",
     "padded_to_effective_ratio",
 })
+
+_DERIVED_RATIO_KEYS = frozenset({
+    "effective_ratio",
+    "padded_ratio",
+    "padding_ratio",
+    "padded_to_effective_ratio",
+    "effective_row_ratio",
+    "nk_padded_ratio",
+    "raw_onnx_ratio",
+    "raw_onnx_padded_ratio",
+    "ratio",
+    "ratios",
+    "padding_factor",
+})
+
+
+def _is_derived_ratio_key(key: Any) -> bool:
+    if not isinstance(key, str):
+        return False
+    low = key.strip().lower()
+    return low in _DERIVED_RATIO_KEYS or low.endswith("_ratio")
+
+
+def _find_derived_ratio_keys(payload: Any, prefix: str = "") -> list[str]:
+    found: list[str] = []
+    if isinstance(payload, Mapping):
+        for key, value in payload.items():
+            key_s = str(key)
+            path = f"{prefix}.{key_s}" if prefix else key_s
+            if _is_derived_ratio_key(key):
+                found.append(path)
+            found.extend(_find_derived_ratio_keys(value, path))
+    elif isinstance(payload, (list, tuple)):
+        for idx, item in enumerate(payload):
+            found.extend(_find_derived_ratio_keys(item, f"{prefix}[{idx}]"))
+    return sorted(set(found))
+
+
+def _plain_json_value(name: str, value: Any) -> Any:
+    """Validate a JSON-safe counts/metadata payload (no derived ratios, no NaN/inf)."""
+    if value is None or isinstance(value, (bool, str)):
+        return value
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"{name} contains non-finite number {value!r}.")
+        return float(value)
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise ValueError(f"{name} mapping keys must be strings, got {key!r}.")
+            if _is_derived_ratio_key(key):
+                raise ValueError(
+                    "Computed/derived ratio field(s) must not be serialized/supplied: "
+                    f"{key}."
+                )
+            out[key] = _plain_json_value(f"{name}.{key}", item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_plain_json_value(f"{name}[{idx}]", item) for idx, item in enumerate(value)]
+    raise ValueError(f"{name} contains non-JSON-serializable value {value!r}.")
 
 
 def _normalize_exec_class(value: Any) -> Any:
@@ -128,6 +195,9 @@ class LayerDiagnostic:
     steps: int
     hw_submissions: int
     pure_hw_single_seg: bool
+    raw_onnx_ops: int | float | None
+    nk_padded_ops: int | float | None
+    source_op_index: int | None
 
     def __init__(
         self,
@@ -150,6 +220,9 @@ class LayerDiagnostic:
         steps: int = 0,
         hw_submissions: int = 0,
         pure_hw_single_seg: bool = False,
+        raw_onnx_ops: int | float | None = None,
+        nk_padded_ops: int | float | None = None,
+        source_op_index: int | None = None,
         **extra: Any,
     ) -> None:
         if extra:
@@ -178,6 +251,9 @@ class LayerDiagnostic:
         self.steps = steps
         self.hw_submissions = hw_submissions
         self.pure_hw_single_seg = pure_hw_single_seg
+        self.raw_onnx_ops = raw_onnx_ops
+        self.nk_padded_ops = nk_padded_ops
+        self.source_op_index = source_op_index
 
     # Alias properties for ergonomic/schema compatibility.
     @property
@@ -246,11 +322,17 @@ class LayerDiagnostic:
         _validate_nonnegative_int("steps", self.steps)
         _validate_nonnegative_int("hw_submissions", self.hw_submissions)
         _validate_bool("pure_hw_single_seg", self.pure_hw_single_seg)
+        if self.raw_onnx_ops is not None:
+            _validate_nonnegative_number("raw_onnx_ops", self.raw_onnx_ops)
+        if self.nk_padded_ops is not None:
+            _validate_nonnegative_number("nk_padded_ops", self.nk_padded_ops)
+        if self.source_op_index is not None:
+            _validate_nonnegative_int("source_op_index", self.source_op_index)
 
     def to_dict(self) -> dict[str, Any]:
         """Return a deterministic, JSON-serializable dictionary for this layer."""
         self.validate()
-        return {
+        out = {
             "layer_index":             int(self.layer_index),
             "layer_name":              str(self.layer_name),
             "op_type":                 str(self.op_type),
@@ -265,6 +347,13 @@ class LayerDiagnostic:
             "hw_submissions":          int(self.hw_submissions),
             "pure_hw_single_seg":      bool(self.pure_hw_single_seg),
         }
+        if self.raw_onnx_ops is not None:
+            out["raw_onnx_ops"] = self.raw_onnx_ops
+        if self.nk_padded_ops is not None:
+            out["nk_padded_ops"] = self.nk_padded_ops
+        if self.source_op_index is not None:
+            out["source_op_index"] = int(self.source_op_index)
+        return out
 
     def to_json(self, indent: int | None = 2, *, sort_keys: bool = True) -> str:
         """Deterministic JSON representation (`json.loads(to_json()) == to_dict()`)."""
@@ -276,16 +365,19 @@ class LayerDiagnostic:
         if not isinstance(payload, Mapping):
             raise ValueError(f"LayerDiagnostic.from_dict expects a mapping, got {type(payload).__name__}.")
         computed = set(payload) & _COMPUTED_LAYER_KEYS
-        if computed:
+        ratio_paths = _find_derived_ratio_keys(payload)
+        if computed or ratio_paths:
+            names = sorted(set(computed) | set(ratio_paths))
             raise ValueError(
                 "Computed LayerDiagnostic field(s) must not be serialized/supplied: "
-                f"{', '.join(sorted(computed))}."
+                f"{', '.join(names)}."
             )
         allowed = {
             "layer_index", "layer_name", "name", "index", "op_type", "exec_class",
             "layer_class", "classification", "reason_code", "code", "reason",
             "fallback_reason", "logical_ops", "effective_ops", "padded_ops",
             "steps", "hw_submissions", "pure_hw_single_seg",
+            "raw_onnx_ops", "nk_padded_ops", "source_op_index",
         }
         unknown = set(payload) - allowed
         if unknown:
@@ -304,6 +396,9 @@ class LayerDiagnostic:
             steps=payload.get("steps", 0),
             hw_submissions=payload.get("hw_submissions", 0),
             pure_hw_single_seg=payload.get("pure_hw_single_seg", False),
+            raw_onnx_ops=payload.get("raw_onnx_ops"),
+            nk_padded_ops=payload.get("nk_padded_ops"),
+            source_op_index=payload.get("source_op_index"),
         )
         diag.validate()
         return diag
@@ -330,6 +425,10 @@ class CompileDiagnostics:
     graph_name: str = ""
     layers: list[LayerDiagnostic] = field(default_factory=list)
     pure_hw_single_seg: bool = False
+    padded_op_stats: Mapping[str, Any] | None = None
+    constraints: Mapping[str, Any] | None = None
+    pass_diagnostics: Mapping[str, Any] | None = None
+    strict_hw_violations: list[Mapping[str, Any]] | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.layers, tuple):
@@ -363,6 +462,10 @@ class CompileDiagnostics:
         *,
         graph_name: str = "",
         pure_hw_single_seg: bool = False,
+        padded_op_stats: Mapping[str, Any] | None = None,
+        constraints: Mapping[str, Any] | None = None,
+        pass_diagnostics: Mapping[str, Any] | None = None,
+        strict_hw_violations: list[Mapping[str, Any]] | None = None,
     ) -> "CompileDiagnostics":
         """Construct a schema-v1 diagnostics object from an iterable of layer records."""
         return cls(
@@ -370,6 +473,10 @@ class CompileDiagnostics:
             graph_name=graph_name,
             layers=list(layers),
             pure_hw_single_seg=pure_hw_single_seg,
+            padded_op_stats=padded_op_stats,
+            constraints=constraints,
+            pass_diagnostics=pass_diagnostics,
+            strict_hw_violations=strict_hw_violations,
         )
 
     @property
@@ -414,6 +521,28 @@ class CompileDiagnostics:
                     f"layers[{idx}] must be a LayerDiagnostic, got {type(layer).__name__}."
                 )
             layer.validate()
+        if self.padded_op_stats is not None and not isinstance(self.padded_op_stats, Mapping):
+            raise ValueError(
+                f"padded_op_stats must be a mapping, got {type(self.padded_op_stats).__name__}."
+            )
+        if self.constraints is not None and not isinstance(self.constraints, Mapping):
+            raise ValueError(f"constraints must be a mapping, got {type(self.constraints).__name__}.")
+        if self.pass_diagnostics is not None and not isinstance(self.pass_diagnostics, Mapping):
+            raise ValueError(
+                f"pass_diagnostics must be a mapping, got {type(self.pass_diagnostics).__name__}."
+            )
+        if self.strict_hw_violations is not None and not isinstance(self.strict_hw_violations, (list, tuple)):
+            raise ValueError(
+                f"strict_hw_violations must be a list, got {type(self.strict_hw_violations).__name__}."
+            )
+        if self.padded_op_stats is not None:
+            _plain_json_value("padded_op_stats", self.padded_op_stats)
+        if self.constraints is not None:
+            _plain_json_value("constraints", self.constraints)
+        if self.pass_diagnostics is not None:
+            _plain_json_value("pass_diagnostics", self.pass_diagnostics)
+        if self.strict_hw_violations is not None:
+            _plain_json_value("strict_hw_violations", self.strict_hw_violations)
 
     def summary(self) -> dict[str, Any]:
         """Return deterministic aggregate counts, steps, ops totals, and padding ratios."""
@@ -427,12 +556,23 @@ class CompileDiagnostics:
     def to_dict(self) -> dict[str, Any]:
         """Return deterministic, JSON-serializable whole-schema dictionary."""
         self.validate()
-        return {
+        out: dict[str, Any] = {
             "schema_version":      int(SCHEMA_VERSION),
             "graph_name":          str(self.graph_name),
             "pure_hw_single_seg":  bool(self.is_pure_hw_single_segment),
             "layers":              [layer.to_dict() for layer in self.layers],
         }
+        if self.padded_op_stats is not None:
+            out["padded_op_stats"] = _plain_json_value("padded_op_stats", self.padded_op_stats)
+        if self.constraints is not None:
+            out["constraints"] = _plain_json_value("constraints", self.constraints)
+        if self.pass_diagnostics is not None:
+            out["pass_diagnostics"] = _plain_json_value("pass_diagnostics", self.pass_diagnostics)
+        if self.strict_hw_violations is not None:
+            out["strict_hw_violations"] = _plain_json_value(
+                "strict_hw_violations", self.strict_hw_violations,
+            )
+        return out
 
     def to_json(self, indent: int | None = 2, *, sort_keys: bool = True) -> str:
         """Deterministic JSON string (`json.loads(to_json()) == to_dict()`)."""
@@ -443,7 +583,16 @@ class CompileDiagnostics:
         """Build a `CompileDiagnostics` from `to_dict()` output (validates schema)."""
         if not isinstance(payload, Mapping):
             raise ValueError(f"CompileDiagnostics.from_dict expects a mapping, got {type(payload).__name__}.")
-        allowed = {"schema_version", "graph_name", "layers", "pure_hw_single_seg"}
+        ratio_paths = _find_derived_ratio_keys(payload)
+        if ratio_paths:
+            raise ValueError(
+                "Computed/derived ratio field(s) must not be serialized/supplied: "
+                f"{', '.join(ratio_paths)}."
+            )
+        allowed = {
+            "schema_version", "graph_name", "layers", "pure_hw_single_seg",
+            "padded_op_stats", "constraints", "pass_diagnostics", "strict_hw_violations",
+        }
         unknown = set(payload) - allowed
         if unknown:
             raise ValueError(f"Unknown CompileDiagnostics field(s): {', '.join(sorted(unknown))}.")
@@ -459,6 +608,10 @@ class CompileDiagnostics:
             graph_name=payload.get("graph_name", ""),
             layers=layers,
             pure_hw_single_seg=payload.get("pure_hw_single_seg", False),
+            padded_op_stats=copy.deepcopy(payload.get("padded_op_stats")),
+            constraints=copy.deepcopy(payload.get("constraints")),
+            pass_diagnostics=copy.deepcopy(payload.get("pass_diagnostics")),
+            strict_hw_violations=copy.deepcopy(payload.get("strict_hw_violations")),
         )
         diag.validate()
         return diag

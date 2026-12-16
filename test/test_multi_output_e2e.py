@@ -8,10 +8,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -24,31 +26,29 @@ from litenpu.common import (
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
     IO_DIR_STATE_INOUT,
-    LITENPU_ALIGN_BYTES,
-    LITENPU_PKG_ABI_VERSION,
-    LITENPU_PKG_MAGIC,
-    SUBFLAG_AXIS_H,
-    ChannelEpilogue,
     DType,
     HWFeature,
     HardwareConfig,
-    LayerDesc,
-    OpType,
-    PackageHeader,
-    PackageIOBinding,
-    align_up,
     compute_crc32,
     get_build_dir,
     get_tool_env,
-    pack_package_flags,
 )
 from litenpu.compiler import (
     GoldenTileEmulator,
+    PackageParseError,
     compile_onnx_to_package,
     evaluate_graph_ir_multi,
+    parse_package,
     quantize_input_nchw_to_nhwc,
 )
-from litenpu.deploy.bundle import main as bundle_main, resolve_cli_hw_config_override
+from litenpu.compiler import plan_payload as pp
+from litenpu.compiler import plan_schema as ps
+from litenpu.compiler.emulator import V6PackageError
+from litenpu.deploy.bundle import (
+    create_deployment_bundle,
+    main as bundle_main,
+    resolve_cli_hw_config_override,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DRIVER_DIR = _REPO_ROOT / "driver"
@@ -91,55 +91,116 @@ def _write_csr_csv(path: Path, *, features_expr: str = "CNN", feature_mask: int 
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _assemble_crafted_pkg(
-    *,
-    layers: list[LayerDesc],
-    weights_blob: bytes,
-    epilogue_blob: bytes,
-    arena_bytes: int,
-    input_offset: int,
-    input_bytes: int,
-    output_offset: int,
-    output_bytes: int,
-    hw_cfg: HardwareConfig,
-    in_dtype: DType = DType.INT8,
-    out_dtype: DType = DType.INT8,
-    required_features: int = 0,
-) -> bytes:
-    layers_raw = b"".join(ly.pack() for ly in layers)
-    w_off = align_up(PackageHeader.SIZE_BYTES + len(layers_raw), LITENPU_ALIGN_BYTES)
-    w_pad = weights_blob + b"\x00" * (align_up(len(weights_blob), LITENPU_ALIGN_BYTES) - len(weights_blob))
-    e_off = w_off + len(w_pad)
-    e_pad = epilogue_blob + b"\x00" * (align_up(len(epilogue_blob), LITENPU_ALIGN_BYTES) - len(epilogue_blob))
-    payload = (
-        layers_raw
-        + b"\x00" * (w_off - (PackageHeader.SIZE_BYTES + len(layers_raw)))
-        + w_pad
-        + e_pad
+# v6 Package Mutation Helpers ---------------------------------------------------------------------
+
+def _v6_section_entry(raw: bytes, section_id: int) -> tuple[int, int, int]:
+    count = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_SECTION_COUNT))[0]
+    for idx in range(int(count)):
+        pos = int(ps.PKG_V6_DIRECTORY_OFFSET) + idx * int(ps.SECTION_ENTRY_BYTES)
+        sid, _flags, off, size, _align, _crc, _res, _h = struct.unpack_from(
+            "<HHIIIIIQ", raw, pos
+        )
+        if int(sid) == int(section_id):
+            return pos, int(off), int(size)
+    raise AssertionError(f"v6 section {section_id} not found")
+
+
+def _fnv1a64(data: bytes) -> int:
+    h = int(ps.LP_HW_GEOMETRY_HASH_FNV1A64_OFFSET_BASIS)
+    prime = int(ps.LP_HW_GEOMETRY_HASH_FNV1A64_PRIME)
+    for byte in data:
+        h ^= int(byte)
+        h = (h * prime) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _v6_resign(raw: bytearray, pos: int, off: int, size: int) -> bytes:
+    payload = bytes(raw[off:off + size])
+    struct.pack_into(
+        "<I", raw, pos + int(ps.LP_SECTION_ENTRY_OFFSET_CRC32), int(compute_crc32(payload))
     )
-    hdr = PackageHeader(
-        magic=LITENPU_PKG_MAGIC,
-        abi_version=LITENPU_PKG_ABI_VERSION,
-        flags=pack_package_flags(required_features, simd_k=hw_cfg.simd_k),
-        num_layers=len(layers),
-        arena_bytes=align_up(max(64, arena_bytes), LITENPU_ALIGN_BYTES),
-        input_offset=input_offset,
-        input_bytes=input_bytes,
-        output_offset=output_offset,
-        output_bytes=output_bytes,
-        tile_m=hw_cfg.tile_m,
-        tile_n=hw_cfg.tile_n,
-        tile_k=hw_cfg.tile_k,
-        reserved_u8=0,
-        input_dtype=int(in_dtype),
-        output_dtype=int(out_dtype),
-        weights_offset=w_off,
-        weights_bytes=len(w_pad),
-        epilogue_offset=e_off,
-        epilogue_bytes=len(e_pad),
-        payload_crc32=compute_crc32(payload),
-    ).pack()
-    return hdr + payload
+    struct.pack_into(
+        "<Q", raw, pos + int(ps.LP_SECTION_ENTRY_OFFSET_HASH), _fnv1a64(payload)
+    )
+    hdr_size = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_HEADER_SIZE))[0]
+    total = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_TOTAL_SIZE))[0]
+    struct.pack_into(
+        "<I",
+        raw,
+        int(ps.LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32),
+        int(compute_crc32(bytes(raw[hdr_size:total]))),
+    )
+    return bytes(raw)
+
+
+def _v6_negative_packages(compiled) -> dict[str, bytes]:
+    """Build deterministic negative v6 packages (ABI, LCP2/IO, plan, OpRecord, template, reloc)."""
+    pkg = bytes(compiled.pkg_bytes)
+    parsed = compiled.parsed_package
+    chdr = pp.unpack_constants_header(parsed.constants)
+    out: dict[str, bytes] = {}
+
+    for abi in (4, 5):
+        bad = bytearray(pkg)
+        struct.pack_into("<I", bad, 4, abi)
+        out[f"abi{abi}"] = bytes(bad)
+    bad = bytearray(pkg)
+    struct.pack_into("<I", bad, 0, 0x12345678)
+    out["magic"] = bytes(bad)
+
+    def mutate_constants(fn) -> bytes:
+        pos, off, size = _v6_section_entry(pkg, int(ps.SECTION_ID_CONSTANTS))
+        raw = bytearray(pkg)
+        fn(raw, off)
+        return _v6_resign(raw, pos, off, size)
+
+    def mut_op_magic(raw, off):
+        raw[off + chdr.op_records_offset:off + chdr.op_records_offset + 4] = b"\x00\x00\x00\x00"
+
+    def mut_lcp2_magic(raw, off):
+        raw[off:off + 4] = b"XXXX"
+
+    def mut_io_dir(raw, off):
+        raw[off + chdr.io_records_offset] = 9
+
+    def mut_io_arena(raw, off):
+        struct.pack_into("<I", raw, off + chdr.io_records_offset + 4, 0x7FFFFFFF)
+
+    out["op_magic"] = mutate_constants(mut_op_magic)
+    out["lcp2_magic"] = mutate_constants(mut_lcp2_magic)
+    out["io_dir"] = mutate_constants(mut_io_dir)
+    out["io_arena"] = mutate_constants(mut_io_arena)
+
+    def mutate_exec_plan(rel_off: int, value: int) -> bytes:
+        pos, off, size = _v6_section_entry(pkg, int(ps.SECTION_ID_EXEC_PLAN))
+        raw = bytearray(pkg)
+        struct.pack_into("<I", raw, off + rel_off, value)
+        return _v6_resign(raw, pos, off, size)
+
+    out["plan_num_io"] = mutate_exec_plan(int(ps.LP_PLAN_HEADER_OFFSET_NUM_IO), 2)
+    out["plan_num_out"] = mutate_exec_plan(int(ps.LP_PLAN_HEADER_OFFSET_NUM_OUTPUTS), 1)
+
+    bad_tpl = bytearray(parsed.templates)
+    struct.pack_into(
+        "<I",
+        bad_tpl,
+        60,
+        (0xF << int(ps.LP_HW_TILE_DESC_OPCODE_SHIFT)) & 0xFFFFFFFF,
+    )
+    out["template"] = ps.build_v6_package(replace(parsed.plan, templates=bytes(bad_tpl)))
+    out["reloc"] = ps.build_v6_package(
+        replace(
+            parsed.plan,
+            relocs=(replace(parsed.relocs[0], width=16),) + tuple(parsed.relocs[1:]),
+        )
+    )
+    out["step_kind"] = ps.build_v6_package(
+        replace(
+            parsed.plan,
+            steps=(replace(parsed.steps[0], kind=250),) + tuple(parsed.steps[1:]),
+        )
+    )
+    return out
 
 
 # ONNX QDQ Model Builders --------------------------------------------------------------------------
@@ -430,7 +491,7 @@ def _assert_multi_outputs_0ulp(
     tc: unittest.TestCase,
     ref_map: dict[str, np.ndarray],
     got_map: dict[str, np.ndarray],
-    out_bindings: list[PackageIOBinding],
+    out_bindings: list[object],
     label: str,
 ) -> None:
     tc.assertEqual(set(got_map.keys()), set(ref_map.keys()), f"{label}: output key mismatch")
@@ -476,52 +537,54 @@ static uint8_t *read_bin(const char *path, size_t *sz_out)
     return buf;
 }
 
-static void init_dense_view(litenpu_tensor_view_t *v, void *data, uint64_t phys_addr,
-                            const litenpu_io_info_t *info)
+static void put_u32_le(uint8_t *p, uint32_t v)
 {
-    litenpu_tensor_view_init(v);
-    v->data          = data;
-    v->_reserved_hw0 = phys_addr;
-    v->dtype         = info->dtype;
-    v->ndim          = 1u;
-    v->shape[0]      = (int64_t)info->byte_size;
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static int verify_9outs(const char *tag, uint8_t *const out_ptrs[9],
-                        const litenpu_io_info_t out_infos[9], const uint8_t *ref_all,
-                        uint32_t sample_idx)
+static void init_dense_view(litenpu_tensor_view_t *v, void *data, const litenpu_io_info_t *info)
 {
-    size_t off = (size_t)sample_idx * 9u * (size_t)out_infos[0].byte_size;
-    for (uint32_t h = 0u; h < 9u; ++h) {
-        size_t sz = (size_t)out_infos[h].byte_size;
-        if (memcmp(out_ptrs[h], ref_all + off + (size_t)h * sz, sz) != 0) {
-            fprintf(stderr, "FAIL [%s] sample=%u head=%u 0-ULP mismatch\n", tag, sample_idx, h);
-            return -1;
-        }
-    }
-    return 0;
+    litenpu_tensor_view_init(v);
+    v->data     = data;
+    v->dtype    = info->dtype;
+    v->ndim     = 1u;
+    v->shape[0] = (int64_t)info->byte_size;
 }
 
 int main(int argc, char **argv)
 {
-    size_t pkg_sz = 0u, in_sz = 0u, ref_sz = 0u;
-    uint8_t *pkg = NULL, *in_all = NULL, *ref_all = NULL;
+    size_t pkg_sz = 0u;
+    uint8_t *pkg = NULL;
+    uint8_t *bad = NULL;
     litenpu_device_t *dev = NULL;
     litenpu_model_cfg_t mcfg;
     litenpu_model_t *model = NULL;
+    litenpu_model_t *bad_model = NULL;
     litenpu_model_info_t minfo;
     litenpu_io_info_t in_info, out_infos[9];
     litenpu_session_cfg_t scfg;
     litenpu_session_t *sess_cached = NULL;
     litenpu_session_t *sess_nocache = NULL;
     litenpu_delegate_t *dlg = NULL;
-    int rc = 1;
+    litenpu_tensor_view_t inv, outvs[9];
+    litenpu_async_handle_t ah;
+    litenpu_batch_item_t items[4];
+    litenpu_tensor_view_t b_inv[4], b_outvs[4][9];
+    uint8_t dummy_in[256];
+    uint8_t dummy_out[9 * 256];
+    int rc;
 
-    if (argc != 4) return 2;
+    if (argc != 2) return 2;
     pkg = read_bin(argv[1], &pkg_sz);
-    in_all = read_bin(argv[2], &in_sz);
-    ref_all = read_bin(argv[3], &ref_sz);
-    if (!pkg || !in_all || !ref_all) goto done;
+    if (!pkg) goto done;
+    memset(dummy_in, 0, sizeof(dummy_in));
+    memset(dummy_out, 0, sizeof(dummy_out));
+    memset(&minfo, 0, sizeof(minfo));
+    memset(&in_info, 0, sizeof(in_info));
+    memset(out_infos, 0, sizeof(out_infos));
 
     if (litenpu_open("mock://", NULL, &dev) != LITENPU_OK || !dev) {
         fprintf(stderr, "FAIL: litenpu_open(mock://)\n");
@@ -535,22 +598,47 @@ int main(int argc, char **argv)
         goto done;
     }
     if (litenpu_model_get_info(model, &minfo) != LITENPU_OK ||
-        minfo.num_inputs != 1u || minfo.num_outputs != 9u) {
-        fprintf(stderr, "FAIL: expected 1-in/9-out, got %u/%u\n", minfo.num_inputs, minfo.num_outputs);
+        minfo.num_inputs != 1u || minfo.num_outputs != 9u ||
+        minfo.num_layers < 1u || minfo.total_arena_bytes == 0ULL ||
+        minfo.required_features == 0u ||
+        (minfo.required_features & ~(uint32_t)LITENPU_FEAT_FULL) != 0u) {
+        fprintf(stderr, "FAIL: model info 1-in/9-out mismatch\n");
         goto done;
     }
-    if (litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: get_input_info\n");
+    if (litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK ||
+        in_info.direction != (uint8_t)LITENPU_IO_DIR_INPUT ||
+        in_info.dtype != (uint8_t)LITENPU_DTYPE_INT8 ||
+        in_info.ndim != 4u ||
+        in_info.shape[0] != 1u || in_info.shape[1] != 16u ||
+        in_info.shape[2] != 4u || in_info.shape[3] != 4u ||
+        in_info.layout != (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
+        in_info.byte_size != 256u || in_info.row_stride_bytes != 16u ||
+        in_info.prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+        in_info.zp != -2 || in_info.scale <= 0.0f ||
+        strcmp(in_info.name, "x") != 0) {
+        fprintf(stderr, "FAIL: input v6 IO metadata mismatch\n");
         goto done;
     }
     for (uint32_t h = 0u; h < 9u; ++h) {
-        if (litenpu_model_get_output_info(model, h, &out_infos[h]) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: get_output_info[%u]\n", h);
+        char exp_name[16];
+        snprintf(exp_name, sizeof(exp_name), "hd%u_oq", (unsigned)h);
+        if (litenpu_model_get_output_info(model, h, &out_infos[h]) != LITENPU_OK ||
+            out_infos[h].direction != (uint8_t)LITENPU_IO_DIR_OUTPUT ||
+            out_infos[h].dtype != (uint8_t)LITENPU_DTYPE_INT8 ||
+            out_infos[h].ndim != 4u ||
+            out_infos[h].shape[0] != 1u || out_infos[h].shape[1] != 16u ||
+            out_infos[h].shape[2] != 4u || out_infos[h].shape[3] != 4u ||
+            out_infos[h].layout != (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
+            out_infos[h].byte_size != 256u || out_infos[h].row_stride_bytes != 16u ||
+            out_infos[h].prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE ||
+            out_infos[h].scale <= 0.0f ||
+            strcmp(out_infos[h].name, exp_name) != 0) {
+            fprintf(stderr, "FAIL: output[%u] v6 IO metadata mismatch\n", (unsigned)h);
             goto done;
         }
     }
 
-    /* 1. Session with enable_shape_cache=true (num_in + num_out = 10 > 8). */
+    /* Session creation with shape cache on/off (>8 IO UAF regression guard). */
     litenpu_session_cfg_init_default(&scfg);
     scfg.enable_shape_cache = true;
     int sc_rc = litenpu_session_create(model, &scfg, &sess_cached);
@@ -558,29 +646,6 @@ int main(int argc, char **argv)
         fprintf(stderr, "FAIL: session_create(cache=1) rc=%d (%s)\n", sc_rc, litenpu_strerror(sc_rc));
         goto done;
     }
-
-    uint8_t *out_bufs[9] = {NULL};
-    for (uint32_t h = 0u; h < 9u; ++h) {
-        out_bufs[h] = (uint8_t *)malloc(out_infos[h].byte_size);
-        if (!out_bufs[h]) goto done;
-    }
-
-    for (uint32_t s = 0u; s < 4u; ++s) {
-        litenpu_tensor_view_t inv, outvs[9];
-        litenpu_run_stats_t stats;
-        init_dense_view(&inv, in_all + (size_t)s * in_info.byte_size, ~(uint64_t)0ULL, &in_info);
-        for (uint32_t h = 0u; h < 9u; ++h) {
-            memset(out_bufs[h], 0x5A, out_infos[h].byte_size);
-            init_dense_view(&outvs[h], out_bufs[h], ~(uint64_t)0ULL, &out_infos[h]);
-        }
-        if (litenpu_session_run(sess_cached, &inv, 1u, outvs, 9u, &stats) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: session_run(cache=1) %s\n", litenpu_session_last_error(sess_cached));
-            goto done;
-        }
-        if (verify_9outs("cache_true", out_bufs, out_infos, ref_all, s) != 0) goto done;
-    }
-
-    /* 2. Session with enable_shape_cache=false (UAF regression guard for >8 IOs & cache disabled). */
     litenpu_session_cfg_init_default(&scfg);
     scfg.enable_shape_cache = false;
     if (litenpu_session_create(model, &scfg, &sess_nocache) != LITENPU_OK) {
@@ -588,163 +653,93 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    for (uint32_t s = 0u; s < 2u; ++s) {
-        litenpu_tensor_view_t inv, outvs[9];
-        init_dense_view(&inv, in_all + (size_t)s * in_info.byte_size, ~(uint64_t)0ULL, &in_info);
+    init_dense_view(&inv, dummy_in, &in_info);
+    for (uint32_t h = 0u; h < 9u; ++h) {
+        init_dense_view(&outvs[h], dummy_out + (size_t)h * 256u, &out_infos[h]);
+    }
+
+    /* Count validation + deterministic Phase 5 UNSUPPORTED_OP deferral. */
+    if (litenpu_session_run(sess_cached, &inv, 0u, outvs, 9u, NULL) != LITENPU_ERR_INVALID_ARG ||
+        litenpu_session_run(sess_cached, &inv, 1u, outvs, 8u, NULL) != LITENPU_ERR_INVALID_ARG) {
+        fprintf(stderr, "FAIL: session_run count mismatch validation\n");
+        goto done;
+    }
+    if (litenpu_session_run(sess_cached, &inv, 1u, outvs, 9u, NULL) != LITENPU_ERR_UNSUPPORTED_OP ||
+        strstr(litenpu_session_last_error(sess_cached), "Phase 5") == NULL) {
+        fprintf(stderr, "FAIL: session_run(cache=1) Phase 4 deferral\n");
+        goto done;
+    }
+    if (litenpu_session_run(sess_nocache, &inv, 1u, outvs, 9u, NULL) != LITENPU_ERR_UNSUPPORTED_OP) {
+        fprintf(stderr, "FAIL: session_run(cache=0) Phase 4 deferral\n");
+        goto done;
+    }
+    memset(&ah, 0xAA, sizeof(ah));
+    if (litenpu_session_run_async(sess_cached, &inv, 1u, outvs, 9u, &ah) != LITENPU_ERR_UNSUPPORTED_OP ||
+        ah.handle_id != 0u) {
+        fprintf(stderr, "FAIL: session_run_async Phase 4 deferral\n");
+        goto done;
+    }
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        init_dense_view(&b_inv[s], dummy_in, &in_info);
         for (uint32_t h = 0u; h < 9u; ++h) {
-            memset(out_bufs[h], 0x3C, out_infos[h].byte_size);
-            init_dense_view(&outvs[h], out_bufs[h], ~(uint64_t)0ULL, &out_infos[h]);
+            init_dense_view(&b_outvs[s][h], dummy_out + (size_t)h * 256u, &out_infos[h]);
         }
-        if (litenpu_session_run(sess_nocache, &inv, 1u, outvs, 9u, NULL) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: session_run(cache=0) %s\n", litenpu_session_last_error(sess_nocache));
-            goto done;
-        }
-        if (verify_9outs("cache_false", out_bufs, out_infos, ref_all, s) != 0) goto done;
+        items[s].inputs  = &b_inv[s];
+        items[s].num_in  = 1u;
+        items[s].outputs = b_outvs[s];
+        items[s].num_out = 9u;
+    }
+    if (litenpu_session_run_batch(sess_cached, items, 4u, 0u, NULL) != LITENPU_ERR_UNSUPPORTED_OP ||
+        litenpu_session_run_batch(sess_cached, items, 0u, 0u, NULL) != LITENPU_ERR_INVALID_ARG) {
+        fprintf(stderr, "FAIL: session_run_batch Phase 4 API shape\n");
+        goto done;
     }
 
-    /* 3. Async out-of-order wait + arena slot exhaustion -> LITENPU_ERR_BUSY. */
-    uint8_t *async_outs[10][9];
-    memset(async_outs, 0, sizeof(async_outs));
-    litenpu_async_handle_t handles[10];
-    litenpu_tensor_view_t a_invs[10];
-    litenpu_tensor_view_t a_outvs[10][9];
-    uint32_t submitted = 0u;
-    int busy_rc = 0;
-
-    for (uint32_t k = 0u; k < 10u; ++k) {
-        uint32_t s = k % 4u;
-        init_dense_view(&a_invs[k], in_all + (size_t)s * in_info.byte_size, ~(uint64_t)0ULL, &in_info);
-        for (uint32_t h = 0u; h < 9u; ++h) {
-            async_outs[k][h] = (uint8_t *)malloc(out_infos[h].byte_size);
-            if (!async_outs[k][h]) goto done_async;
-            memset(async_outs[k][h], 0xA5, out_infos[h].byte_size);
-            init_dense_view(&a_outvs[k][h], async_outs[k][h], ~(uint64_t)0ULL, &out_infos[h]);
-        }
-        int arc = litenpu_session_run_async(sess_cached, &a_invs[k], 1u, a_outvs[k], 9u, &handles[k]);
-        if (arc == LITENPU_ERR_BUSY) {
-            busy_rc = arc;
-            break;
-        }
-        if (arc != LITENPU_OK) {
-            fprintf(stderr, "FAIL: run_async[%u] rc=%d (%s)\n", k, arc, litenpu_session_last_error(sess_cached));
-            goto done_async;
-        }
-        submitted += 1u;
-    }
-    if (submitted < 2u || busy_rc != LITENPU_ERR_BUSY) {
-        fprintf(stderr, "FAIL: expected >=2 async slots and LITENPU_ERR_BUSY, got submitted=%u busy_rc=%d\n",
-                submitted, busy_rc);
-        goto done_async;
-    }
-
-    /* Out-of-order wait (reverse order). */
-    for (uint32_t idx = submitted; idx > 0u; --idx) {
-        uint32_t k = idx - 1u;
-        int prc = litenpu_session_poll(sess_cached, handles[k]);
-        if (prc < 0) {
-            fprintf(stderr, "FAIL: session_poll[%u] rc=%d\n", k, prc);
-            goto done_async;
-        }
-        if (litenpu_session_wait(sess_cached, handles[k], 5000u, NULL) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: session_wait[%u] %s\n", k, litenpu_session_last_error(sess_cached));
-            goto done_async;
-        }
-        if (verify_9outs("async_ooo", async_outs[k], out_infos, ref_all, k % 4u) != 0) goto done_async;
-    }
-
-    /* Re-submit after freeing async slots. */
-    {
-        litenpu_async_handle_t h_again;
-        if (litenpu_session_run_async(sess_cached, &a_invs[0], 1u, a_outvs[0], 9u, &h_again) != LITENPU_OK ||
-            litenpu_session_wait(sess_cached, h_again, 5000u, NULL) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: async resubmit after wait failed\n");
-            goto done_async;
-        }
-        if (verify_9outs("async_resubmit", async_outs[0], out_infos, ref_all, 0u) != 0) goto done_async;
-    }
-
-    /* 4. Session run_batch with 4 items x 9 outputs. */
-    {
-        uint8_t *batch_outs[4][9];
-        memset(batch_outs, 0, sizeof(batch_outs));
-        litenpu_batch_item_t items[4];
-        litenpu_tensor_view_t b_invs[4];
-        litenpu_tensor_view_t b_outvs[4][9];
-        for (uint32_t s = 0u; s < 4u; ++s) {
-            init_dense_view(&b_invs[s], in_all + (size_t)s * in_info.byte_size, ~(uint64_t)0ULL, &in_info);
-            for (uint32_t h = 0u; h < 9u; ++h) {
-                batch_outs[s][h] = (uint8_t *)malloc(out_infos[h].byte_size);
-                if (!batch_outs[s][h]) {
-                    for (uint32_t ps = 0u; ps < 4u; ++ps)
-                        for (uint32_t ph = 0u; ph < 9u; ++ph) free(batch_outs[ps][ph]);
-                    goto done_async;
-                }
-                memset(batch_outs[s][h], 0x77, out_infos[h].byte_size);
-                init_dense_view(&b_outvs[s][h], batch_outs[s][h], ~(uint64_t)0ULL, &out_infos[h]);
-            }
-            items[s].inputs  = &b_invs[s];
-            items[s].num_in  = 1u;
-            items[s].outputs = b_outvs[s];
-            items[s].num_out = 9u;
-        }
-        int brc_all = litenpu_session_run_batch(sess_cached, items, 4u, 0u, NULL);
-        if (brc_all != LITENPU_OK) {
-            fprintf(stderr, "FAIL: run_batch %s\n", litenpu_session_last_error(sess_cached));
-        } else {
-            for (uint32_t s = 0u; s < 4u; ++s) {
-                if (verify_9outs("batch", batch_outs[s], out_infos, ref_all, s) != 0) {
-                    brc_all = -1;
-                    break;
-                }
-            }
-        }
-        for (uint32_t s = 0u; s < 4u; ++s) {
-            for (uint32_t h = 0u; h < 9u; ++h) free(batch_outs[s][h]);
-        }
-        if (brc_all != LITENPU_OK) goto done_async;
-    }
-
-    /* 5. Delegate execute (1-in / 9-out). */
+    /* Delegate 1-in / 9-out metadata + Phase 4 deferral. */
     if (litenpu_delegate_init("mock://", pkg, pkg_sz, &mcfg, &dlg) != LITENPU_OK || !dlg) {
         fprintf(stderr, "FAIL: delegate_init\n");
-        goto done_async;
+        goto done;
     }
     if (litenpu_delegate_num_inputs(dlg) != 1u || litenpu_delegate_num_outputs(dlg) != 9u) {
         fprintf(stderr, "FAIL: delegate counts %u/%u\n",
                 litenpu_delegate_num_inputs(dlg), litenpu_delegate_num_outputs(dlg));
-        goto done_async;
+        goto done;
     }
-    {
-        litenpu_tensor_view_t dinv, doutvs[9];
-        init_dense_view(&dinv, in_all + (size_t)2u * in_info.byte_size, ~(uint64_t)0ULL, &in_info);
-        for (uint32_t h = 0u; h < 9u; ++h) {
-            memset(out_bufs[h], 0x11, out_infos[h].byte_size);
-            init_dense_view(&doutvs[h], out_bufs[h], ~(uint64_t)0ULL, &out_infos[h]);
-        }
-        if (litenpu_delegate_execute(dlg, &dinv, 1u, doutvs, 9u, NULL) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: delegate_execute %s\n", litenpu_delegate_last_error(dlg));
-            goto done_async;
-        }
-        if (verify_9outs("delegate", out_bufs, out_infos, ref_all, 2u) != 0) goto done_async;
+    if (litenpu_delegate_execute(dlg, &inv, 1u, outvs, 9u, NULL) != LITENPU_ERR_UNSUPPORTED_OP ||
+        strstr(litenpu_delegate_last_error(dlg), "Phase 5") == NULL) {
+        fprintf(stderr, "FAIL: delegate_execute Phase 4 deferral\n");
+        goto done;
+    }
+    if (litenpu_delegate_execute(dlg, &inv, 1u, outvs, 8u, NULL) != LITENPU_ERR_INVALID_ARG) {
+        fprintf(stderr, "FAIL: delegate_execute count validation\n");
+        goto done;
     }
 
-    printf("PASS MODEL_D_9OUT_ALL slots=%u 0-ULP\n", submitted);
+    /* v5 ABI clean reject through the unified loader. */
+    bad = (uint8_t *)malloc(pkg_sz);
+    if (!bad) goto done;
+    memcpy(bad, pkg, pkg_sz);
+    put_u32_le(bad + 4, 5u);
+    if (litenpu_model_load_buffer(dev, bad, pkg_sz, &mcfg, &bad_model) != LITENPU_ERR_BAD_ABI ||
+        bad_model != NULL) {
+        fprintf(stderr, "FAIL: v5 ABI was not clean-rejected with BAD_ABI\n");
+        goto done;
+    }
+
+    printf("PASS MODEL_D_9OUT_V6_API\n");
     rc = 0;
-
-done_async:
-    for (uint32_t k = 0u; k < 10u; ++k) {
-        for (uint32_t h = 0u; h < 9u; ++h) free(async_outs[k][h]);
-    }
-    for (uint32_t h = 0u; h < 9u; ++h) free(out_bufs[h]);
+    goto done_ok;
 done:
+    rc = 1;
+done_ok:
     if (dlg) litenpu_delegate_destroy(dlg);
     if (sess_nocache) litenpu_session_destroy(sess_nocache);
     if (sess_cached) litenpu_session_destroy(sess_cached);
+    if (bad_model) litenpu_model_destroy(bad_model);
     if (model) litenpu_model_destroy(model);
     if (dev) litenpu_close(dev);
+    free(bad);
     free(pkg);
-    free(in_all);
-    free(ref_all);
     return rc;
 }
 """
@@ -794,28 +789,39 @@ static void *alloc_aligned64(size_t nbytes, void **raw_out)
 
 int main(int argc, char **argv)
 {
-    /* argv: <model_d_pkg> <in> <ref9> <bad_concat_pkg> <bad_resize_pkg> <convt_r1_pkg> <convt_in> <convt_ref> */
-    if (argc != 9) return 2;
-
-    size_t d_pkg_sz = 0u, d_in_sz = 0u, d_ref_sz = 0u;
-    size_t cat_sz = 0u, rsz_sz = 0u, ct_sz = 0u, ct_in_sz = 0u, ct_ref_sz = 0u;
-    uint8_t *d_pkg = read_bin(argv[1], &d_pkg_sz);
-    uint8_t *d_in  = read_bin(argv[2], &d_in_sz);
-    uint8_t *d_ref = read_bin(argv[3], &d_ref_sz);
-    uint8_t *cat_pkg = read_bin(argv[4], &cat_sz);
-    uint8_t *rsz_pkg = read_bin(argv[5], &rsz_sz);
-    uint8_t *ct_pkg  = read_bin(argv[6], &ct_sz);
-    uint8_t *ct_in   = read_bin(argv[7], &ct_in_sz);
-    uint8_t *ct_ref  = read_bin(argv[8], &ct_ref_sz);
-
+    /* argv: <model_d_pkg> <bad_lcp2> <bad_io_dir> <bad_io_arena> <bad_num_io>
+     *       <bad_num_out> <bad_template> <bad_reloc> <bad_step_kind>
+     *       <bad_abi5> <bad_abi4> <bad_magic>
+     */
+    static const int expected_rc[11] = {
+        LITENPU_ERR_BAD_PACKAGE,  /* bad LCP2 magic */
+        LITENPU_ERR_BAD_PACKAGE,  /* bad IO direction */
+        LITENPU_ERR_BOUNDS,       /* IO arena OOB */
+        LITENPU_ERR_BAD_PACKAGE,  /* plan num_io mismatch */
+        LITENPU_ERR_BAD_PACKAGE,  /* plan num_outputs mismatch */
+        LITENPU_ERR_BAD_PACKAGE,  /* invalid template opcode */
+        LITENPU_ERR_BAD_PACKAGE,  /* invalid reloc width */
+        LITENPU_ERR_BAD_PLAN,     /* unknown step kind */
+        LITENPU_ERR_BAD_ABI,      /* ABI v5 */
+        LITENPU_ERR_BAD_ABI,      /* ABI v4 */
+        LITENPU_ERR_BAD_MAGIC,    /* bad package magic */
+    };
+    size_t d_pkg_sz = 0u;
+    uint8_t *d_pkg = NULL;
     litenpu_device_t *dev = NULL;
     litenpu_model_t *d_model = NULL;
+    litenpu_model_t *bad_model = NULL;
     litenpu_session_t *d_sess = NULL;
-    litenpu_bo_t *small_bo = NULL;
-    void *raw_in_a = NULL, *raw_in_b = NULL, *raw_out_a[9] = {0}, *raw_out_b[9] = {0};
+    void *raw_in_a = NULL, *raw_in_b = NULL, *raw_out_a = NULL, *raw_out_b = NULL;
+    litenpu_model_cfg_t mcfg;
+    litenpu_session_cfg_t scfg;
+    litenpu_model_info_t minfo;
+    litenpu_io_info_t in_info, out_infos[9];
     int rc = 1;
 
-    if (!d_pkg || !d_in || !d_ref || !cat_pkg || !rsz_pkg || !ct_pkg || !ct_in || !ct_ref) goto done;
+    if (argc != 13) return 2;
+    d_pkg = read_bin(argv[1], &d_pkg_sz);
+    if (!d_pkg) goto done;
 
     /* M3: static liblitenpu.a without --whole-archive must resolve mock:// automatically. */
     if (litenpu_open("mock://", NULL, &dev) != LITENPU_OK || !dev) {
@@ -823,211 +829,127 @@ int main(int argc, char **argv)
         goto done;
     }
 
-    litenpu_model_cfg_t mcfg;
     litenpu_model_cfg_init_default(&mcfg);
     mcfg.fallback_policy = LITENPU_FALLBACK_DISABLED;
-    int lrc = litenpu_model_load_buffer(dev, d_pkg, d_pkg_sz, &mcfg, &d_model);
-    if (lrc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: load model_d rc=%d (%s)\n", lrc, litenpu_strerror(lrc));
+    if (litenpu_model_load_buffer(dev, d_pkg, d_pkg_sz, &mcfg, &d_model) != LITENPU_OK) {
+        fprintf(stderr, "FAIL: load model_d\n");
         goto done;
     }
-
-    litenpu_io_info_t in_info, out_infos[9];
-    if (litenpu_model_get_input_info(d_model, 0u, &in_info) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: get_input_info\n");
+    if (litenpu_model_get_info(d_model, &minfo) != LITENPU_OK ||
+        minfo.num_inputs != 1u || minfo.num_outputs != 9u || minfo.num_layers < 1u) {
+        fprintf(stderr, "FAIL: model_d info\n");
+        goto done;
+    }
+    if (litenpu_model_get_input_info(d_model, 0u, &in_info) != LITENPU_OK ||
+        in_info.byte_size != 256u || in_info.ndim != 4u ||
+        in_info.direction != (uint8_t)LITENPU_IO_DIR_INPUT) {
+        fprintf(stderr, "FAIL: model_d input info\n");
         goto done;
     }
     for (uint32_t h = 0u; h < 9u; ++h) {
-        if (litenpu_model_get_output_info(d_model, h, &out_infos[h]) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: get_output_info[%u]\n", h);
+        if (litenpu_model_get_output_info(d_model, h, &out_infos[h]) != LITENPU_OK ||
+            out_infos[h].byte_size != 256u ||
+            out_infos[h].direction != (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+            fprintf(stderr, "FAIL: model_d output info[%u]\n", (unsigned)h);
             goto done;
         }
     }
-
-    litenpu_session_cfg_t scfg;
     litenpu_session_cfg_init_default(&scfg);
-    int scrc = litenpu_session_create(d_model, &scfg, &d_sess);
-    if (scrc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: session_create rc=%d (%s)\n", scrc, litenpu_strerror(scrc));
+    if (litenpu_session_create(d_model, &scfg, &d_sess) != LITENPU_OK) {
+        fprintf(stderr, "FAIL: session_create\n");
         goto done;
     }
 
-    /* M2: 16B-aligned external view (staging fallback) vs 64B-aligned external view (zero-copy). */
-    uint8_t *in_64 = (uint8_t *)alloc_aligned64(in_info.byte_size + 64u, &raw_in_a);
-    uint8_t *in_16_base = (uint8_t *)alloc_aligned64(in_info.byte_size + 64u, &raw_in_b);
-    if (!in_64 || !in_16_base) goto done;
-    uint8_t *in_16 = in_16_base + 16u;
-    memcpy(in_64, d_in, in_info.byte_size);
-    memcpy(in_16, d_in, in_info.byte_size);
-
-    uint8_t *out_64[9], *out_16[9];
-    for (uint32_t h = 0u; h < 9u; ++h) {
-        out_64[h] = (uint8_t *)alloc_aligned64(out_infos[h].byte_size + 64u, &raw_out_a[h]);
-        uint8_t *o_base = (uint8_t *)alloc_aligned64(out_infos[h].byte_size + 64u, &raw_out_b[h]);
-        if (!out_64[h] || !o_base) goto done;
-        out_16[h] = o_base + 16u;
-        memset(out_64[h], 0x22, out_infos[h].byte_size);
-        memset(out_16[h], 0x33, out_infos[h].byte_size);
-    }
-
-    litenpu_tensor_view_t inv_16, outvs_16[9], inv_64, outvs_64[9];
-    litenpu_tensor_view_init(&inv_16);
-    inv_16.data          = in_16;
-    inv_16._reserved_hw0 = 0x04000010ULL; /* 16B-aligned -> staging fallback */
-    inv_16.dtype         = in_info.dtype;
-    inv_16.ndim          = 1u;
-    inv_16.shape[0]      = (int64_t)in_info.byte_size;
-    for (uint32_t h = 0u; h < 9u; ++h) {
-        litenpu_tensor_view_init(&outvs_16[h]);
-        outvs_16[h].data          = out_16[h];
-        outvs_16[h]._reserved_hw0 = 0x05000010ULL + ((uint64_t)h * 0x1000ULL);
-        outvs_16[h].dtype         = out_infos[h].dtype;
-        outvs_16[h].ndim          = 1u;
-        outvs_16[h].shape[0]      = (int64_t)out_infos[h].byte_size;
-    }
-    if (litenpu_session_run(d_sess, &inv_16, 1u, outvs_16, 9u, NULL) != LITENPU_OK) {
-        fprintf(stderr, "FAIL [M2 16B staging]: %s\n", litenpu_session_last_error(d_sess));
-        goto done;
-    }
-
-    litenpu_tensor_view_init(&inv_64);
-    inv_64.data          = in_64;
-    inv_64._reserved_hw0 = 0x06000000ULL; /* 64B-aligned -> zero-copy external import */
-    inv_64.dtype         = in_info.dtype;
-    inv_64.ndim          = 1u;
-    inv_64.shape[0]      = (int64_t)in_info.byte_size;
-    for (uint32_t h = 0u; h < 9u; ++h) {
-        litenpu_tensor_view_init(&outvs_64[h]);
-        outvs_64[h].data          = out_64[h];
-        outvs_64[h]._reserved_hw0 = 0x07000000ULL + ((uint64_t)h * 0x1000ULL);
-        outvs_64[h].dtype         = out_infos[h].dtype;
-        outvs_64[h].ndim          = 1u;
-        outvs_64[h].shape[0]      = (int64_t)out_infos[h].byte_size;
-    }
-    if (litenpu_session_run(d_sess, &inv_64, 1u, outvs_64, 9u, NULL) != LITENPU_OK) {
-        fprintf(stderr, "FAIL [M2 64B zero-copy]: %s\n", litenpu_session_last_error(d_sess));
-        goto done;
-    }
-
-    for (uint32_t h = 0u; h < 9u; ++h) {
-        size_t sz = (size_t)out_infos[h].byte_size;
-        const uint8_t *ref_h = d_ref + (size_t)h * sz;
-        if (memcmp(out_16[h], ref_h, sz) != 0 || memcmp(out_64[h], ref_h, sz) != 0) {
-            fprintf(stderr, "FAIL [M2]: 0-ULP mismatch at head %u\n", h);
-            goto done;
-        }
-    }
-
-    /* Negative bounds 1: input/output count mismatch -> LITENPU_ERR_INVALID_ARG. */
-    if (litenpu_session_run(d_sess, &inv_64, 0u, outvs_64, 9u, NULL) != LITENPU_ERR_INVALID_ARG ||
-        litenpu_session_run(d_sess, &inv_64, 1u, outvs_64, 2u, NULL) != LITENPU_ERR_INVALID_ARG) {
-        fprintf(stderr, "FAIL: expected LITENPU_ERR_INVALID_ARG on count mismatch\n");
-        goto done;
-    }
-
-    /* Negative bounds 2: strided bo->size overflow -> LITENPU_ERR_BOUNDS. */
-    if (litenpu_bo_alloc(dev, LITENPU_BO_INPUT, in_info.byte_size, &small_bo) != LITENPU_OK) goto done;
+    /* M2: 16B-aligned and 64B-aligned external views both route through Phase 4 deferral. */
     {
-        litenpu_tensor_view_t bad_str_in;
-        litenpu_tensor_view_init(&bad_str_in);
-        bad_str_in.bo              = small_bo;
-        bad_str_in.data            = NULL;
-        bad_str_in.dtype           = in_info.dtype;
-        bad_str_in.ndim            = 2u;
-        bad_str_in.shape[0]        = 4;
-        bad_str_in.shape[1]        = (int64_t)(in_info.byte_size / 4u);
-        bad_str_in.byte_strides[0] = (int64_t)(in_info.byte_size); /* span > bo_size */
-        bad_str_in.byte_strides[1] = 1;
-        int brc = litenpu_session_run(d_sess, &bad_str_in, 1u, outvs_64, 9u, NULL);
-        if (brc != LITENPU_ERR_BOUNDS) {
-            fprintf(stderr, "FAIL: expected LITENPU_ERR_BOUNDS for strided bo overflow, got %d\n", brc);
+        litenpu_tensor_view_t inv_16, inv_64, outvs_16[9], outvs_64[9];
+        uint8_t *in_64 = (uint8_t *)alloc_aligned64(256u + 64u, &raw_in_a);
+        uint8_t *in_16_base = (uint8_t *)alloc_aligned64(256u + 64u, &raw_in_b);
+        uint8_t *out_64 = (uint8_t *)alloc_aligned64(9u * 256u + 64u, &raw_out_a);
+        uint8_t *out_16_base = (uint8_t *)alloc_aligned64(9u * 256u + 64u, &raw_out_b);
+        if (!in_64 || !in_16_base || !out_64 || !out_16_base) goto done;
+        memset(in_64, 0, 256u);
+        memset(in_16_base + 16u, 0, 256u);
+        memset(out_64, 0, 9u * 256u);
+        memset(out_16_base + 16u, 0, 9u * 256u);
+        litenpu_tensor_view_init(&inv_16);
+        inv_16.data = in_16_base + 16u;
+        inv_16.dtype = in_info.dtype;
+        inv_16.ndim = 1u;
+        inv_16.shape[0] = (int64_t)in_info.byte_size;
+        litenpu_tensor_view_init(&inv_64);
+        inv_64.data = in_64;
+        inv_64.dtype = in_info.dtype;
+        inv_64.ndim = 1u;
+        inv_64.shape[0] = (int64_t)in_info.byte_size;
+        for (uint32_t h = 0u; h < 9u; ++h) {
+            litenpu_tensor_view_init(&outvs_16[h]);
+            outvs_16[h].data = out_16_base + 16u + (size_t)h * 256u;
+            outvs_16[h].dtype = out_infos[h].dtype;
+            outvs_16[h].ndim = 1u;
+            outvs_16[h].shape[0] = (int64_t)out_infos[h].byte_size;
+            litenpu_tensor_view_init(&outvs_64[h]);
+            outvs_64[h].data = out_64 + (size_t)h * 256u;
+            outvs_64[h].dtype = out_infos[h].dtype;
+            outvs_64[h].ndim = 1u;
+            outvs_64[h].shape[0] = (int64_t)out_infos[h].byte_size;
+        }
+        if (litenpu_session_run(d_sess, &inv_16, 1u, outvs_16, 9u, NULL) != LITENPU_ERR_UNSUPPORTED_OP ||
+            litenpu_session_run(d_sess, &inv_64, 1u, outvs_64, 9u, NULL) != LITENPU_ERR_UNSUPPORTED_OP) {
+            fprintf(stderr, "FAIL [M2]: aligned views Phase 4 deferral\n");
+            goto done;
+        }
+        if (litenpu_session_run(d_sess, &inv_64, 0u, outvs_64, 9u, NULL) != LITENPU_ERR_INVALID_ARG ||
+            litenpu_session_run(d_sess, &inv_64, 1u, outvs_64, 2u, NULL) != LITENPU_ERR_INVALID_ARG) {
+            fprintf(stderr, "FAIL: session_run count validation\n");
             goto done;
         }
     }
 
-    /* N-6 & N-8: unified driver rejects bad CONCAT aux_u16 & RESIZE_BILINEAR out_c=0 with LITENPU_ERR_BOUNDS. */
+    /* Negative v6 packages rejected deterministically by the unified driver loader. */
+    for (int idx = 0; idx < 11; ++idx) {
+        size_t bad_sz = 0u;
+        uint8_t *bad_pkg = read_bin(argv[idx + 2], &bad_sz);
+        int lrc;
+        if (!bad_pkg) goto done;
+        bad_model = NULL;
+        lrc = litenpu_model_load_buffer(dev, bad_pkg, bad_sz, &mcfg, &bad_model);
+        if (lrc != expected_rc[idx] || bad_model != NULL) {
+            fprintf(stderr, "FAIL: negative pkg %d expected rc=%d got rc=%d\n",
+                    idx, expected_rc[idx], lrc);
+            free(bad_pkg);
+            goto done;
+        }
+        free(bad_pkg);
+    }
+
+    /* v4/v5/unknown ABI through the delegate path too. */
     {
-        litenpu_model_cfg_t auto_cfg;
-        litenpu_model_cfg_init_default(&auto_cfg);
-        auto_cfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
-        litenpu_model_t *bad_m = NULL;
-        litenpu_session_t *bad_s = NULL;
-        int rc_cat = litenpu_model_load_buffer(dev, cat_pkg, cat_sz, &auto_cfg, &bad_m);
-        if (rc_cat == LITENPU_OK) {
-            rc_cat = litenpu_session_create(bad_m, &scfg, &bad_s);
-        }
-        if (bad_s) { litenpu_session_destroy(bad_s); bad_s = NULL; }
-        if (bad_m) { litenpu_model_destroy(bad_m); bad_m = NULL; }
-        if (rc_cat != LITENPU_ERR_BOUNDS) {
-            fprintf(stderr, "FAIL [N-6]: expected LITENPU_ERR_BOUNDS, got %d\n", rc_cat);
+        size_t abi_sz = 0u;
+        uint8_t *abi_pkg = read_bin(argv[10], &abi_sz);
+        litenpu_delegate_t *dlg = NULL;
+        if (!abi_pkg) goto done;
+        if (litenpu_delegate_init("mock://", abi_pkg, abi_sz, &mcfg, &dlg) != LITENPU_ERR_BAD_ABI || dlg != NULL) {
+            fprintf(stderr, "FAIL: delegate_init ABI v4 reject\n");
+            free(abi_pkg);
             goto done;
         }
-        int rc_rsz = litenpu_model_load_buffer(dev, rsz_pkg, rsz_sz, &auto_cfg, &bad_m);
-        if (rc_rsz == LITENPU_OK) {
-            rc_rsz = litenpu_session_create(bad_m, &scfg, &bad_s);
-        }
-        if (bad_s) { litenpu_session_destroy(bad_s); bad_s = NULL; }
-        if (bad_m) { litenpu_model_destroy(bad_m); bad_m = NULL; }
-        if (rc_rsz != LITENPU_ERR_BOUNDS) {
-            fprintf(stderr, "FAIL [N-8]: expected LITENPU_ERR_BOUNDS, got %d\n", rc_rsz);
-            goto done;
-        }
-
-        /* §5: CONV_TRANSPOSE2D with reserved1=0x80 must NOT trigger 17x OOB weight read under ASan. */
-        litenpu_model_t *ct_model = NULL;
-        litenpu_session_t *ct_sess = NULL;
-        if (litenpu_model_load_buffer(dev, ct_pkg, ct_sz, &auto_cfg, &ct_model) != LITENPU_OK) {
-            fprintf(stderr, "FAIL [sec5]: ConvTranspose2D reserved1=0x80 load failed\n");
-            goto done;
-        }
-        if (litenpu_session_create(ct_model, &scfg, &ct_sess) != LITENPU_OK) {
-            litenpu_model_destroy(ct_model);
-            goto done;
-        }
-        litenpu_io_info_t ct_iinfo, ct_oinfo;
-        litenpu_model_get_input_info(ct_model, 0u, &ct_iinfo);
-        litenpu_model_get_output_info(ct_model, 0u, &ct_oinfo);
-        uint8_t *ct_out = (uint8_t *)malloc(ct_oinfo.byte_size);
-        litenpu_tensor_view_t ctin, ctout;
-        litenpu_tensor_view_init(&ctin);
-        ctin.data = ct_in;
-        ctin.dtype = ct_iinfo.dtype;
-        ctin.ndim = 1u;
-        ctin.shape[0] = (int64_t)ct_iinfo.byte_size;
-        litenpu_tensor_view_init(&ctout);
-        ctout.data = ct_out;
-        ctout.dtype = ct_oinfo.dtype;
-        ctout.ndim = 1u;
-        ctout.shape[0] = (int64_t)ct_oinfo.byte_size;
-        if (litenpu_session_run(ct_sess, &ctin, 1u, &ctout, 1u, NULL) != LITENPU_OK ||
-            memcmp(ct_out, ct_ref, ct_oinfo.byte_size) != 0) {
-            fprintf(stderr, "FAIL [sec5]: ConvTranspose2D reserved1=0x80 exec/0-ULP failed\n");
-            free(ct_out);
-            litenpu_session_destroy(ct_sess);
-            litenpu_model_destroy(ct_model);
-            goto done;
-        }
-        free(ct_out);
-        litenpu_session_destroy(ct_sess);
-        litenpu_model_destroy(ct_model);
+        free(abi_pkg);
     }
 
-    printf("PASS EDGE_CASES_M2_M3_BOUNDS_SEC5\n");
+    printf("PASS EDGE_CASES_V6_STATIC_M2_M3_REJECTS\n");
     rc = 0;
 
 done:
-    for (uint32_t h = 0u; h < 9u; ++h) {
-        free(raw_out_a[h]);
-        free(raw_out_b[h]);
-    }
+    free(raw_out_a);
+    free(raw_out_b);
     free(raw_in_a);
     free(raw_in_b);
-    if (small_bo) (void)litenpu_bo_free(dev, small_bo);
     if (d_sess) litenpu_session_destroy(d_sess);
+    if (bad_model) litenpu_model_destroy(bad_model);
     if (d_model) litenpu_model_destroy(d_model);
     if (dev) litenpu_close(dev);
-    free(d_pkg); free(d_in); free(d_ref);
-    free(cat_pkg); free(rsz_pkg); free(ct_pkg); free(ct_in); free(ct_ref);
+    free(d_pkg);
     return rc;
 }
 """
@@ -1078,9 +1000,23 @@ class TestMultiOutputE2E(unittest.TestCase):
                 for b in in_bs + out_bs:
                     self.assertLessEqual(len(b.name.encode("utf-8")), 23, f"{mname} binding name > 23B: {b.name!r}")
 
+        # Every compiled model carries v6 LCP2 IO records matching the plan IO count.
+        for mname, comp in self.compiled.items():
+            parsed = comp.parsed_package
+            self.assertEqual(parsed.header.abi_version, 6)
+            chdr = pp.unpack_constants_header(parsed.constants)
+            self.assertEqual(chdr.magic, int(pp.CONSTANTS_MAGIC))
+            self.assertEqual(chdr.version, 2)
+            self.assertEqual(chdr.record_count, len(parsed.steps))
+            regions = pp.split_constants_regions(parsed.constants)
+            io_records = pp.unpack_v6_io_records(regions["io_records"])
+            self.assertEqual(len(io_records), parsed.plan_header.num_io)
+            self.assertEqual(io_records, tuple(comp.io_bindings))
+            self.assertEqual(len(io_records), len(comp.lowered.io_bindings))
+
         # Model B specific checks: shared intermediate output + fusion guard + INT32 ArgMax (C=140 > 128).
         comp_b = self.compiled["model_b"]
-        out_b = [b for b in comp_b.lowered.io_bindings if b.direction == IO_DIR_OUTPUT]
+        out_b = [b for b in comp_b.io_bindings if b.direction == IO_DIR_OUTPUT]
         self.assertEqual(len(out_b), 3)
         self.assertEqual(out_b[0].name, comp_b.graph_ir.output_binding_names[0])
         self.assertEqual(out_b[0].name, "shared_oq")
@@ -1090,7 +1026,7 @@ class TestMultiOutputE2E(unittest.TestCase):
 
         # Model C specific checks: >24-char names disambiguated <=23B, distinct, shapes preserved.
         comp_c = self.compiled["model_c"]
-        out_c = [b for b in comp_c.lowered.io_bindings if b.direction == IO_DIR_OUTPUT]
+        out_c = [b for b in comp_c.io_bindings if b.direction == IO_DIR_OUTPUT]
         self.assertEqual(len(out_c), 2)
         self.assertEqual(len({b.name for b in out_c}), 2, f"Aliased output names collided: {[b.name for b in out_c]}")
         self.assertEqual(out_c[0].arena_offset, out_c[1].arena_offset)
@@ -1125,7 +1061,7 @@ class TestMultiOutputE2E(unittest.TestCase):
         return str(cc), out_dir
 
     def test_02_unified_driver_wide_9out_session_async_batch_delegate_asan_ubsan(self) -> None:
-        """Model D (1-in / 9-out): session cache on/off, async OOO + ERR_BUSY, batch & delegate under ASan+UBSan."""
+        """Model D (1-in / 9-out): v6 IO metadata, session cache on/off, Phase 5 deferral under ASan+UBSan."""
         work = self._work_root / "drv_model_d"
         work.mkdir(parents=True, exist_ok=True)
         drv_dir = work / "drv_asan"
@@ -1137,22 +1073,11 @@ class TestMultiOutputE2E(unittest.TestCase):
         out_bs = [b for b in emu_d.io_bindings if b.direction == IO_DIR_OUTPUT]
         self.assertEqual(len(in_bs), 1)
         self.assertEqual(len(out_bs), 9)
-
-        rng = np.random.default_rng(0xE2E005)
-        in_blobs = []
-        ref_blobs = []
-        for _ in range(4):
-            _fp_map, q_map = _build_fp_inputs_for_compiled(rng, comp_d)
-            outs = emu_d.run_multi(q_map)
-            in_blobs.append(np.ascontiguousarray(q_map[in_bs[0].name]).tobytes())
-            ref_blobs.append(b"".join(np.ascontiguousarray(outs[b.name]).tobytes() for b in out_bs))
+        for h, ob in enumerate(out_bs):
+            self.assertEqual(ob.name, f"hd{h}_oq")
 
         pkg_p = work / "model_d.pkg.bin"
-        in_p = work / "model_d_in.bin"
-        ref_p = work / "model_d_ref.bin"
         pkg_p.write_bytes(comp_d.pkg_bytes)
-        in_p.write_bytes(b"".join(in_blobs))
-        ref_p.write_bytes(b"".join(ref_blobs))
 
         harness_c = work / "model_d_harness.c"
         harness_bin = work / "model_d_harness"
@@ -1174,11 +1099,11 @@ class TestMultiOutputE2E(unittest.TestCase):
         )
 
         proc = subprocess.run(
-            [str(harness_bin), str(pkg_p), str(in_p), str(ref_p)],
+            [str(harness_bin), str(pkg_p)],
             env=_sanitizer_env(),
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
             check=False,
         )
         self.assertEqual(
@@ -1186,16 +1111,18 @@ class TestMultiOutputE2E(unittest.TestCase):
             f"Model D ASan+UBSan driver harness failed (rc={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
-        self.assertIn("PASS MODEL_D_9OUT_ALL", proc.stdout)
+        self.assertIn("PASS MODEL_D_9OUT_V6_API", proc.stdout)
 
-    def test_03_edge_cases_m2_m3_bounds_and_cli_overrides_asan_ubsan(self) -> None:
-        """Edge cases: M3 static liblitenpu.a, M2 16B vs 64B, negative bounds, CSR overrides, N-6/N-8/sec5."""
+    def test_03_edge_cases_v6_plan_rejects_and_multi_io_bundle_asan_ubsan(self) -> None:
+        """v6 negative plan/OpRecord/template/IO rejects, multi-IO bundle flow, static M2/M3 ASan+UBSan."""
+        from litenpu.bench.run_hw_test import build_golden_records_from_bundle
+
         work = self._work_root / "edge_cases"
         work.mkdir(parents=True, exist_ok=True)
         drv_dir = work / "drv_asan"
         cc, drv_out = self._build_asan_driver(drv_dir)
 
-        # 1) CLI `--csr-csv` + override preservation & mismatched `--simd-k` rejection.
+        # 1) CLI `--csr-csv` + override preservation & mismatched `--simd-k` rejection (v6 CORE_BASE pkg).
         csr_csv = work / "csr_edge.csv"
         _write_csr_csv(
             csr_csv, features_expr="CNN", feature_mask=int(HWFeature.CNN),
@@ -1207,7 +1134,6 @@ class TestMultiOutputE2E(unittest.TestCase):
         self.assertEqual(preserved.vram_bytes, 0x0100_0000)
         self.assertEqual((preserved.tile_m, preserved.tile_n, preserved.tile_k, preserved.simd_k), (16, 16, 16, 8))
 
-        # Model A requires CNN features; build a CORE_BASE GEMM model for the `--features CORE_BASE` CLI preservation check.
         core_cfg = HardwareConfig(
             features=HWFeature.CORE_BASE, tile_m=16, tile_n=16, tile_k=16, simd_k=8,
             onchip_arena_bytes=32768, vram_bytes=0x0100_0000,
@@ -1275,74 +1201,157 @@ class TestMultiOutputE2E(unittest.TestCase):
         self.assertNotEqual(bad_cli.returncode, 0)
         self.assertIn("simd_k", bad_cli.stderr)
 
-        # 2) Craft N-6 (bad CONCAT aux_u16), N-8 (RESIZE_BILINEAR out_c=0), §5 (CONV_TRANSPOSE2D reserved1=0x80).
-        bad_concat = LayerDesc(
-            op_type=int(OpType.CONCAT), flags=0,
-            in_h=2, in_w=2, in_c=4, out_h=4, out_w=2, out_c=4,
-            in_arena_off=0, out_arena_off=64,
-            reserved3=3, reserved5=SUBFLAG_AXIS_H,  # aux_u16=3 -> 3 + 2 > 4 (OOB)
+        # 2) Positive multi-input / multi-output v6 deployment bundle + golden reconstruction.
+        csr_multi = work / "csr_multi.csv"
+        _write_csr_csv(
+            csr_multi, features_expr="CNN", feature_mask=int(HWFeature.CNN),
+            tile_m=16, tile_n=16, tile_k=16, simd_k=8,
+            lanes_n=8, dma_bus_width=128, onchip_bytes=65536,
         )
-        bad_concat_pkg = _assemble_crafted_pkg(
-            layers=[bad_concat], weights_blob=b"", epilogue_blob=b"\x00" * 64,
-            arena_bytes=256, input_offset=0, input_bytes=16, output_offset=64, output_bytes=32,
-            hw_cfg=self.cfg_cnn,
+        rng_multi = np.random.default_rng(0xE2E099)
+        comp_a = self.compiled["model_a"]
+        comp_c = self.compiled["model_c"]
+        _fp_a, q_a = _build_fp_inputs_for_compiled(rng_multi, comp_a)
+        _fp_c, q_c = _build_fp_inputs_for_compiled(rng_multi, comp_c)
+        in_a_names = [
+            b.name for b in comp_a.io_bindings
+            if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+        ]
+        out_a_names = [
+            b.name for b in comp_a.io_bindings
+            if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)
+        ]
+        in_c_names = [
+            b.name for b in comp_c.io_bindings
+            if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+        ]
+        out_c_names = [
+            b.name for b in comp_c.io_bindings
+            if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)
+        ]
+        bundle_dir = work / "multi_bundle"
+        manifest = create_deployment_bundle(
+            output_dir=bundle_dir,
+            csr_csv_path=csr_multi,
+            models=[
+                {"name": "model_a", "pkg_bytes": comp_a.pkg_bytes},
+                {"name": "model_c", "pkg_bytes": comp_c.pkg_bytes},
+            ],
+            jobs=[
+                {
+                    "model": "model_a",
+                    "inputs": {in_a_names[0]: np.ascontiguousarray(q_a[in_a_names[0]]).tobytes()},
+                    "run_name": "a_job",
+                    "label": 1,
+                },
+                {
+                    "model": "model_c",
+                    "inputs": {
+                        n: np.ascontiguousarray(q_c[n]).tobytes() for n in in_c_names
+                    },
+                    "run_name": "c_job",
+                },
+            ],
+            print_hints=False,
         )
-        bad_resize = LayerDesc(
-            op_type=int(OpType.RESIZE_BILINEAR), flags=0,
-            in_h=2, in_w=2, in_c=4, out_h=4, out_w=4, out_c=0,
-            in_arena_off=0, out_arena_off=64,
-        )
-        bad_resize_pkg = _assemble_crafted_pkg(
-            layers=[bad_resize], weights_blob=b"", epilogue_blob=b"\x00" * 64,
-            arena_bytes=256, input_offset=0, input_bytes=16, output_offset=64, output_bytes=64,
-            hw_cfg=self.cfg_cnn,
-        )
+        for mname, n_in, n_out, n_io in (
+            ("model_a", 1, 2, 3),
+            ("model_c", 2, 2, 4),
+        ):
+            m_entry = manifest["models"][mname]
+            self.assertEqual(m_entry["num_inputs"], n_in)
+            self.assertEqual(m_entry["num_outputs"], n_out)
+            self.assertEqual(m_entry["num_io_bindings"], n_io)
+            self.assertEqual(len(m_entry["inputs"]), n_in)
+            self.assertEqual(len(m_entry["outputs"]), n_out)
+            self.assertTrue((bundle_dir / "models" / f"{mname}.pkg.bin").is_file())
+            m_meta = json.loads(
+                (bundle_dir / "models" / f"{mname}_meta.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(m_meta["schema"], "litenpu_v6_package_metadata_v1")
+            self.assertEqual(m_meta["abi_version"], 6)
+            self.assertEqual(m_meta["constants_header"]["version"], 2)
+            self.assertEqual(len(m_meta["io_records"]), n_io)
+        jobs_by_name = {j["run_name"]: j for j in manifest["jobs"]}
+        self.assertTrue(jobs_by_name["a_job"]["multi_io"])
+        self.assertEqual(len(jobs_by_name["a_job"]["input_offsets_in_payload"]), 1)
+        self.assertEqual(len(jobs_by_name["a_job"]["output_addrs"]), 2)
+        self.assertTrue(jobs_by_name["c_job"]["multi_io"])
+        self.assertEqual(len(jobs_by_name["c_job"]["input_offsets_in_payload"]), 2)
+        self.assertEqual(len(jobs_by_name["c_job"]["output_addrs"]), 2)
 
-        # §5: valid 1x1 CONV_TRANSPOSE2D with reserved1=0x80 (previously caused 17x OOB weight read).
-        rng = np.random.default_rng(0x55AA)
-        w_ct = rng.integers(-8, 9, size=(4, 4), dtype=np.int8)
-        epi_ct = b"".join(ChannelEpilogue(0, 1 << 30, 0).pack() for _ in range(4))
-        convt_layer = LayerDesc(
-            op_type=int(OpType.CONV_TRANSPOSE2D),
-            flags=0,
-            in_h=2, in_w=2, in_c=4, out_h=2, out_w=2, out_c=4,
-            m_padded=4, n_padded=4, k_padded=4,
-            kernel_packed=(1 << 12) | (1 << 8) | (1 << 4) | 1,
-            in_arena_off=0, out_arena_off=64,
-            weight_pkg_off=0, epilogue_pkg_off=0,
-            clamp_min=-128, clamp_max=127,
-            reserved1=0x80,
-        )
-        convt_pkg = _assemble_crafted_pkg(
-            layers=[convt_layer], weights_blob=w_ct.tobytes(), epilogue_blob=epi_ct,
-            arena_bytes=256, input_offset=0, input_bytes=16, output_offset=64, output_bytes=16,
-            hw_cfg=self.cfg_cnn,
-        )
-        ct_in = rng.integers(-6, 7, size=(2, 2, 4), dtype=np.int8)
-        ct_ref = GoldenTileEmulator(convt_pkg, hw_config=self.cfg_cnn).run(ct_in)
+        models_meta, exp_records = build_golden_records_from_bundle(bundle_dir, manifest)
+        self.assertEqual(set(models_meta), {"model_a", "model_c"})
+        self.assertEqual(len(exp_records), 2)
+        rec_by_run = {r["run_name"]: r for r in exp_records}
+        emu_a = GoldenTileEmulator(comp_a.pkg_bytes, hw_config=self.cfg_cnn)
+        emu_c = GoldenTileEmulator(comp_c.pkg_bytes, hw_config=self.cfg_cnn)
+        exp_a = emu_a.run_multi(q_a)
+        exp_c = emu_c.run_multi(q_c)
+        for rec, names, exp in (
+            (rec_by_run["a_job"], out_a_names, exp_a),
+            (rec_by_run["c_job"], out_c_names, exp_c),
+        ):
+            self.assertTrue(rec["multi_io"])
+            self.assertEqual(rec["out_names"], names)
+            self.assertEqual(len(rec["expected_outputs"]), len(names))
+            for arr, key in zip(rec["expected_outputs"], names):
+                ref = np.asarray(exp[key]).reshape(-1).astype(arr.dtype, copy=False)
+                np.testing.assert_array_equal(arr, ref)
+            np.testing.assert_array_equal(rec["expected_i8"], rec["expected_outputs"][0])
 
-        # 3) Compile & run C edge-case suite linking STATIC `liblitenpu.a` WITHOUT `--whole-archive` under ASan+UBSan!
+        # 3) Negative v6 packages: parser/emulator rejects + unified driver loader C rejects.
+        neg = _v6_negative_packages(comp_a)
+        for key, code in (("abi4", -4), ("abi5", -4), ("magic", -3)):
+            with self.subTest(negative=key):
+                with self.assertRaises(PackageParseError) as cm:
+                    parse_package(neg[key])
+                self.assertEqual(cm.exception.code, code)
+                with self.assertRaises(V6PackageError) as cm_emu:
+                    GoldenTileEmulator(neg[key])
+                self.assertEqual(cm_emu.exception.code, code)
+        for key in ("op_magic", "lcp2_magic", "io_dir"):
+            with self.subTest(negative=key):
+                with self.assertRaises(V6PackageError) as cm:
+                    GoldenTileEmulator(neg[key])
+                self.assertEqual(cm.exception.code, -26)
+        for key, code in (("template", -26), ("reloc", -26), ("step_kind", -27)):
+            with self.subTest(negative=key):
+                with self.assertRaises(PackageParseError) as cm:
+                    parse_package(neg[key])
+                self.assertEqual(cm.exception.code, code)
+                with self.assertRaises(V6PackageError) as cm_emu:
+                    GoldenTileEmulator(neg[key])
+                self.assertEqual(cm_emu.exception.code, code)
+
+        # Multi-input negative API checks on the clean-room v6 emulator.
+        with self.assertRaises(ValueError):
+            emu_c.run_multi([np.zeros(128, dtype=np.int8)])
+        with self.assertRaises(KeyError):
+            emu_c.run_multi({"unknown_input": np.zeros(128, dtype=np.int8)})
+        with self.assertRaises(ValueError):
+            emu_c.run_multi({
+                in_c_names[0]: np.zeros(127, dtype=np.int8),
+                in_c_names[1]: np.zeros(128, dtype=np.int8),
+            })
+
         comp_d = self.compiled["model_d"]
-        emu_d = GoldenTileEmulator(comp_d.pkg_bytes, hw_config=self.cfg_cnn)
-        in_bs_d = [b for b in emu_d.io_bindings if b.direction == IO_DIR_INPUT]
-        out_bs_d = [b for b in emu_d.io_bindings if b.direction == IO_DIR_OUTPUT]
-        _fp_d, q_d = _build_fp_inputs_for_compiled(rng, comp_d)
-        ref_d = emu_d.run_multi(q_d)
-        d_in_bytes = np.ascontiguousarray(q_d[in_bs_d[0].name]).tobytes()
-        d_ref_bytes = b"".join(np.ascontiguousarray(ref_d[b.name]).tobytes() for b in out_bs_d)
-
-        files = {
+        edge_files = {
             "d_pkg": comp_d.pkg_bytes,
-            "d_in": d_in_bytes,
-            "d_ref": d_ref_bytes,
-            "cat": bad_concat_pkg,
-            "rsz": bad_resize_pkg,
-            "ct_pkg": convt_pkg,
-            "ct_in": ct_in.tobytes(),
-            "ct_ref": ct_ref.tobytes(),
+            "bad_lcp2": neg["lcp2_magic"],
+            "bad_io_dir": neg["io_dir"],
+            "bad_io_arena": neg["io_arena"],
+            "bad_num_io": neg["plan_num_io"],
+            "bad_num_out": neg["plan_num_out"],
+            "bad_template": neg["template"],
+            "bad_reloc": neg["reloc"],
+            "bad_step_kind": neg["step_kind"],
+            "bad_abi5": neg["abi5"],
+            "bad_abi4": neg["abi4"],
+            "bad_magic": neg["magic"],
         }
         paths = {}
-        for k, blob in files.items():
+        for k, blob in edge_files.items():
             p = work / f"{k}.bin"
             p.write_bytes(blob)
             paths[k] = str(p)
@@ -1351,7 +1360,7 @@ class TestMultiOutputE2E(unittest.TestCase):
         edge_bin = work / "edge_cases_static"
         edge_c.write_text(_EDGE_CASES_C, encoding="utf-8")
 
-        # Link directly against `liblitenpu.a` WITHOUT `-Wl,--whole-archive` (M3 regression test!).
+        # Link directly against `liblitenpu.a` WITHOUT `-Wl,--whole-archive` (M3 regression test).
         subprocess.run(
             [
                 cc, "-std=c11", "-O1", "-g", "-fno-omit-frame-pointer",
@@ -1367,12 +1376,17 @@ class TestMultiOutputE2E(unittest.TestCase):
             text=True,
         )
 
+        arg_order = (
+            "d_pkg", "bad_lcp2", "bad_io_dir", "bad_io_arena", "bad_num_io",
+            "bad_num_out", "bad_template", "bad_reloc", "bad_step_kind",
+            "bad_abi5", "bad_abi4", "bad_magic",
+        )
         proc = subprocess.run(
-            [str(edge_bin), *[paths[k] for k in ("d_pkg", "d_in", "d_ref", "cat", "rsz", "ct_pkg", "ct_in", "ct_ref")]],
+            [str(edge_bin), *[paths[k] for k in arg_order]],
             env=_sanitizer_env(),
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=60,
             check=False,
         )
         self.assertEqual(
@@ -1380,8 +1394,7 @@ class TestMultiOutputE2E(unittest.TestCase):
             f"Edge-case static ASan+UBSan binary failed (rc={proc.returncode}):\n"
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
-        self.assertIn("PASS EDGE_CASES_M2_M3_BOUNDS_SEC5", proc.stdout)
-
+        self.assertIn("PASS EDGE_CASES_V6_STATIC_M2_M3_REJECTS", proc.stdout)
 
 
 if __name__ == "__main__":

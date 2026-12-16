@@ -150,11 +150,11 @@ class FeatureProbeTest(unittest.TestCase):
                 self.assertLess(mask.bit_count(), model.features.bit_count(), model.name)
 
     def test_matrix_tiers_are_canonical_software_tiers(self):
-        self.assertEqual(MATRIX_TIERS, ("ir", "emulator"))
+        self.assertEqual(MATRIX_TIERS, ("ir", "emulator", "mockplan"))
 
-    def test_unknown_tier_is_rejected_by_cli_runner(self):
-        for tier in ("unknown_tier", "mockplan"):
-            with self.assertRaises(ValueError):
+    def test_removed_and_unknown_tiers_are_rejected_by_cli_runner(self):
+        for tier in ("unknown_tier", "all", "c_sw", "migen_sim", "xsim", "fpga"):
+            with self.subTest(tier=tier), self.assertRaises(ValueError):
                 run_matrix_verification(
                     select_matrix_models(names=["dlinear_mlp"]),
                     tiers=("ir", tier),
@@ -174,7 +174,7 @@ class ProxyCompileTest(unittest.TestCase):
             _, hw, glue, gated = _partition_layers(compiled)
             self.assertEqual(gated, 0, f"{name} has feature-gated CPU layers")
             self.assertGreater(hw, 0, name)
-            req = int(compiled.lowered.required_features)
+            req = int(compiled.parsed_package.required_features)
             self.assertEqual(req & ~int(model.features), 0,
                              f"{name} requires 0x{req:02x} but declares {model.features_expr}")
 
@@ -186,7 +186,7 @@ class MatrixSimulationTest(unittest.TestCase):
 
     def test_full_matrix_software_tiers(self):
         report = run_matrix_verification(
-            tiers=("ir", "emulator"),
+            tiers=("ir", "emulator", "mockplan"),
             distributions=("uniform", "boundary"),
             check_minimal=True,
             check_gating=True,

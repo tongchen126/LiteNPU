@@ -4,34 +4,41 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Canonical R1 GEMM binary payload, constants layout, and tile template helpers.
+"""Canonical v6 LCP2 constants, OpRecord, IO record, and tile template helpers.
 
 This module defines the deterministic little-endian binary records stored inside the
 v6 ``CONSTANTS`` section and the address-free 64-byte tile descriptor templates stored
-inside the ``TEMPLATES`` section for Phase 3A R1 GEMM plans:
+inside the ``TEMPLATES`` section:
 
-* ``CONSTANTS`` layout::
+* ``CONSTANTS`` LCP2 layout (version 2; legacy R1 LCP1/v1 is rejected cleanly)::
 
-      [0, 64)                       ConstantsHeader (64 bytes, magic "LCP1")
-      [weights_offset, +size)       canonical row-major INT8/UINT8 weights ``[N, K]``
-      [epilogue_offset, +size)      per-channel 12-byte ``EpilogueRecord`` arrays
-      [params_offset, +size)        per-step block = 32-byte ``ComputePayload``
-                                    followed by 128-byte ``GemmParams`` (blocks 64B aligned)
-      [aux_offset, +size)           float32 activation/weight scales and int8 weight zps
+      [0, 64)                       ConstantsHeaderLCP2 (64 bytes, magic "LCP2")
+      [weights_offset, +size)       hardware-lowered packed layer weight blobs
+      [epilogue_offset, +size)      hardware-lowered epilogue/LUT blobs
+      [params_offset, +size)        per plain-GEMM step 64B-aligned block =
+                                    32B ComputePayload + 128B GemmParams (+32B zero pad)
+      [aux_offset, +size)           float32 activation/weight scales, int8 weight zps,
+                                    canonical row-major GEMM weights + EpilogueRecords
+      [op_records_offset, +size)    record_count (= step count) x 128B OpRecord ("LOP1")
+      [io_records_offset, +size)    one 64B V6IoRecord per plan IO binding
 
-  Each of the weights/epilogue/params regions is byte-identical to the payload of the
-  matching plan buffer slot (``BUFFER_SLOT_WEIGHTS`` / ``BUFFER_SLOT_EPILOGUE`` /
-  ``BUFFER_SLOT_PARAMS``), so a mock/host runtime can populate those buffer slots with
-  ``constants[region_offset:region_offset + region_size]``.
+  All regions are 64-byte aligned, non-overlapping, and bounded by ``total_size``.
 
 * ``GemmParams`` (128 bytes): frozen per-step GEMM geometry (logical + padded M/N/K,
   tile partition counts, tile dimensions, dtypes, zero points, clamp bounds, activation
-  mode, and absolute ``CONSTANTS`` offsets for weights/epilogue/scale/zp data). Runtime
-  code executes the frozen parameters mechanically and never derives tile counts, tails,
-  or strides from model geometry.
+  mode, and absolute ``CONSTANTS`` offsets for canonical weights/epilogue/scale/zp data).
+  Runtime code executes the frozen parameters mechanically and never derives tile counts,
+  tails, or strides from model geometry.
 
 * ``EpilogueRecord`` (12 bytes): per-output-channel requantization record
   ``(effective_bias:int32, mult:int32, rshift:uint8, w_zp:int8, flags:uint8, reserved:uint8)``.
+
+* ``OpRecord`` (128 bytes, magic "LOP1", version 1): clean v6 per-step frozen operator
+  semantics for oracle/mockplan/CPU fallback.  Slots are buffer-slot indices
+  (``0..5``); ``input2_slot`` is ``OP_RECORD_SLOT_NONE`` (0xFFFF) when absent; weight and
+  epilogue slots refer to the canonical slot 1 / slot 2 copies; ``reserved_slot`` is 0.
+
+* ``V6IoRecord`` (64 bytes): clean v6 IO binding record (no v5 package trailer).
 
 * ``TileTemplate`` (64 bytes): address-free wrapper around the real hardware
   ``litenpu_hw_tile_desc_t`` (``litenpu.common.HWTileDesc``, 16 x little-endian
@@ -73,22 +80,26 @@ import struct
 
 from litenpu.common import (
     AddrSpaceID,
+    DType,
     DescOpcode,
     HWTileDesc,
+    OpType,
     pack_addr_space_cfg,
 )
 
 # Constants Section Layout -------------------------------------------------------------------------
 
-CONSTANTS_MAGIC = 0x3150434C  # b"LCP1" in little-endian byte order.
-CONSTANTS_VERSION = 1
+# Phase 4 v6 CONSTANTS directory (`LCP2`, version 2, 64 bytes, 16 x u32).  The
+# legacy R1 `LCP1`/version-1 header is intentionally no longer accepted.
+CONSTANTS_MAGIC = 0x3250434C  # b"LCP2" in little-endian byte order.
+CONSTANTS_VERSION = 2
 CONSTANTS_HEADER_BYTES = 64
 CONSTANTS_HEADER_FMT = "<16I"
 
 CONSTANTS_HEADER_FIELDS: tuple[str, ...] = (
     "magic",
     "version",
-    "layer_count",
+    "record_count",
     "weights_offset",
     "weights_size",
     "epilogue_offset",
@@ -97,15 +108,148 @@ CONSTANTS_HEADER_FIELDS: tuple[str, ...] = (
     "params_size",
     "aux_offset",
     "aux_size",
+    "op_records_offset",
+    "op_records_size",
+    "io_records_offset",
+    "io_records_size",
     "total_size",
-    "reserved0",
-    "reserved1",
-    "reserved2",
-    "reserved3",
 )
 CONSTANTS_HEADER_OFFSETS: Mapping[str, int] = {
     name: idx * 4 for idx, name in enumerate(CONSTANTS_HEADER_FIELDS)
 }
+CONSTANTS_REGION_NAMES: tuple[str, ...] = (
+    "weights",
+    "epilogue",
+    "params",
+    "aux",
+    "op_records",
+    "io_records",
+)
+CONSTANTS_ALIGNMENT_BYTES = 64
+
+# OpRecord Constants (128 bytes, magic "LOP1", version 1) -----------------------------------------
+
+OP_RECORD_MAGIC = 0x31504F4C  # b"LOP1" in little-endian byte order.
+OP_RECORD_VERSION = 1
+OP_RECORD_BYTES = 128
+OP_RECORD_USED_BYTES = 84
+OP_RECORD_TAIL_BYTES = OP_RECORD_BYTES - OP_RECORD_USED_BYTES
+OP_RECORD_SLOT_NONE = 0xFFFF
+
+OP_RECORD_FIELDS: tuple[str, ...] = (
+    "magic",
+    "version",
+    "op_type",
+    "act_type",
+    "in_dtype",
+    "w_dtype",
+    "out_dtype",
+    "layer_flags",
+    "reserved_u16",
+    "in_h",
+    "in_w",
+    "in_c",
+    "out_h",
+    "out_w",
+    "out_c",
+    "m_padded",
+    "n_padded",
+    "k_padded",
+    "kernel_packed",
+    "input_slot",
+    "input2_slot",
+    "output_slot",
+    "weight_slot",
+    "epilogue_slot",
+    "reserved_slot",
+    "in_arena_off",
+    "in2_arena_off",
+    "out_arena_off",
+    "weight_pkg_off",
+    "epilogue_pkg_off",
+    "pads_packed",
+    "clamp_min",
+    "clamp_max",
+    "in_zp",
+    "out_zp",
+    "param0",
+    "param1",
+    "param2",
+    "param3",
+    "param4",
+    "param5",
+)
+OP_RECORD_OFFSETS: Mapping[str, int] = {
+    "magic": 0,
+    "version": 4,
+    "op_type": 6,
+    "act_type": 7,
+    "in_dtype": 8,
+    "w_dtype": 9,
+    "out_dtype": 10,
+    "layer_flags": 12,
+    "reserved_u16": 14,
+    "in_h": 16,
+    "in_w": 18,
+    "in_c": 20,
+    "out_h": 22,
+    "out_w": 24,
+    "out_c": 26,
+    "m_padded": 28,
+    "n_padded": 30,
+    "k_padded": 32,
+    "kernel_packed": 34,
+    "input_slot": 36,
+    "input2_slot": 38,
+    "output_slot": 40,
+    "weight_slot": 42,
+    "epilogue_slot": 44,
+    "reserved_slot": 46,
+    "in_arena_off": 48,
+    "in2_arena_off": 52,
+    "out_arena_off": 56,
+    "weight_pkg_off": 60,
+    "epilogue_pkg_off": 64,
+    "pads_packed": 68,
+    "clamp_min": 72,
+    "clamp_max": 74,
+    "in_zp": 76,
+    "out_zp": 77,
+    "param0": 78,
+    "param1": 79,
+    "param2": 80,
+    "param3": 81,
+    "param4": 82,
+    "param5": 83,
+}
+OP_RECORD_FMT = "<IHBBBBHHH6H4H6H6I2h2b6B44x"
+assert struct.calcsize(OP_RECORD_FMT) == OP_RECORD_BYTES
+
+# V6 IO Binding Record (64 bytes, stored in the LCP2 io_records region) ---------------------------
+
+V6_IO_RECORD_BYTES = 64
+V6_IO_RECORD_FMT = "<BBBBIIIfIIII24sBBBB"
+V6_IO_RECORD_NAME_BYTES = 24
+V6_IO_RECORD_FIELDS: tuple[str, ...] = (
+    "direction",
+    "dtype",
+    "zp",
+    "ndim",
+    "arena_offset",
+    "byte_size",
+    "row_stride_bytes",
+    "scale",
+    "shape0",
+    "shape1",
+    "shape2",
+    "shape3",
+    "name",
+    "layout",
+    "prepack_kind",
+    "prepack_pad_value",
+    "prepack_flags",
+)
+assert struct.calcsize(V6_IO_RECORD_FMT) == V6_IO_RECORD_BYTES
 
 # Compute Payload Constants ------------------------------------------------------------------------
 
@@ -385,15 +529,536 @@ def unpack_epilogue_records(
     )
 
 
-# ConstantsHeader (64 bytes) -----------------------------------------------------------------------
+# Small Range / Byte Helpers -----------------------------------------------------------------------
+
+def _require_u(value: Any, name: str, bits: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}.")
+    maximum = (1 << bits) - 1
+    if value < 0 or value > maximum:
+        raise ValueError(f"{name}={value} does not fit in u{bits}.")
+    return int(value)
+
+
+def _require_i(value: Any, name: str, bits: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer, got {value!r}.")
+    lo = -(1 << (bits - 1))
+    hi = (1 << (bits - 1)) - 1
+    if value < lo or value > hi:
+        raise ValueError(f"{name}={value} does not fit in i{bits}.")
+    return int(value)
+
+
+def _norm_i8(value: Any) -> int:
+    v = int(value)
+    if -128 <= v <= 127:
+        return v
+    if 128 <= v <= 255:
+        return v - 256
+    raise ValueError(f"int8 field value {value!r} out of representable byte range.")
+
+
+def _align64(value: int) -> int:
+    value = int(value)
+    if value < 0:
+        raise ValueError(f"Alignment value must be non-negative, got {value}.")
+    return (value + CONSTANTS_ALIGNMENT_BYTES - 1) // CONSTANTS_ALIGNMENT_BYTES * CONSTANTS_ALIGNMENT_BYTES
+
+
+def _pad_region_64(data: bytes) -> bytes:
+    raw = bytes(data)
+    pad = _align64(len(raw)) - len(raw)
+    return raw + (b"\x00" * pad)
+
+
+def _truncate_io_name(name: Any, max_bytes: int = V6_IO_RECORD_NAME_BYTES) -> bytes:
+    raw_name = "" if name is None else str(name)
+    if "\x00" in raw_name:
+        raise ValueError(f"IO binding name contains NUL byte: {raw_name!r}.")
+    raw = raw_name.encode("utf-8")
+    if len(raw) > max_bytes:
+        raw = raw[:max_bytes].decode("utf-8", errors="ignore").encode("utf-8")
+    return raw
+
+
+# OpRecord (128 bytes, magic "LOP1", version 1) ----------------------------------------------------
+
+@dataclass(frozen=True)
+class OpRecord:
+    """Fixed 128-byte v6 per-step frozen operator semantics record (``LOP1``)."""
+
+    STRUCT_FMT = OP_RECORD_FMT
+    SIZE_BYTES = OP_RECORD_BYTES
+    FIELDS = OP_RECORD_FIELDS
+
+    magic: int = OP_RECORD_MAGIC
+    version: int = OP_RECORD_VERSION
+    op_type: int = int(OpType.NOP)
+    act_type: int = 0
+    in_dtype: int = 0
+    w_dtype: int = 0
+    out_dtype: int = 0
+    layer_flags: int = 0
+    reserved_u16: int = 0
+    in_h: int = 0
+    in_w: int = 0
+    in_c: int = 0
+    out_h: int = 0
+    out_w: int = 0
+    out_c: int = 0
+    m_padded: int = 0
+    n_padded: int = 0
+    k_padded: int = 0
+    kernel_packed: int = 0
+    input_slot: int = 0
+    input2_slot: int = OP_RECORD_SLOT_NONE
+    output_slot: int = 0
+    weight_slot: int = 0
+    epilogue_slot: int = 0
+    reserved_slot: int = 0
+    in_arena_off: int = 0
+    in2_arena_off: int = 0
+    out_arena_off: int = 0
+    weight_pkg_off: int = 0
+    epilogue_pkg_off: int = 0
+    pads_packed: int = 0
+    clamp_min: int = 0
+    clamp_max: int = 0
+    in_zp: int = 0
+    out_zp: int = 0
+    param0: int = 0
+    param1: int = 0
+    param2: int = 0
+    param3: int = 0
+    param4: int = 0
+    param5: int = 0
+
+    def __post_init__(self) -> None:
+        # `in_zp`/`out_zp` are wire i8 fields; normalize raw uint8 byte values to their
+        # signed two's-complement representation so in-memory and unpacked records agree.
+        object.__setattr__(self, "in_zp", _norm_i8(self.in_zp))
+        object.__setattr__(self, "out_zp", _norm_i8(self.out_zp))
+
+    def pack(self) -> bytes:
+        values = (
+            _require_u(self.magic, "magic", 32),
+            _require_u(self.version, "version", 16),
+            _require_u(self.op_type, "op_type", 8),
+            _require_u(self.act_type, "act_type", 8),
+            _require_u(self.in_dtype, "in_dtype", 8),
+            _require_u(self.w_dtype, "w_dtype", 8),
+            _require_u(self.out_dtype, "out_dtype", 16),
+            _require_u(self.layer_flags, "layer_flags", 16),
+            _require_u(self.reserved_u16, "reserved_u16", 16),
+            _require_u(self.in_h, "in_h", 16),
+            _require_u(self.in_w, "in_w", 16),
+            _require_u(self.in_c, "in_c", 16),
+            _require_u(self.out_h, "out_h", 16),
+            _require_u(self.out_w, "out_w", 16),
+            _require_u(self.out_c, "out_c", 16),
+            _require_u(self.m_padded, "m_padded", 16),
+            _require_u(self.n_padded, "n_padded", 16),
+            _require_u(self.k_padded, "k_padded", 16),
+            _require_u(self.kernel_packed, "kernel_packed", 16),
+            _require_u(self.input_slot, "input_slot", 16),
+            _require_u(self.input2_slot, "input2_slot", 16),
+            _require_u(self.output_slot, "output_slot", 16),
+            _require_u(self.weight_slot, "weight_slot", 16),
+            _require_u(self.epilogue_slot, "epilogue_slot", 16),
+            _require_u(self.reserved_slot, "reserved_slot", 16),
+            _require_u(self.in_arena_off, "in_arena_off", 32),
+            _require_u(self.in2_arena_off, "in2_arena_off", 32),
+            _require_u(self.out_arena_off, "out_arena_off", 32),
+            _require_u(self.weight_pkg_off, "weight_pkg_off", 32),
+            _require_u(self.epilogue_pkg_off, "epilogue_pkg_off", 32),
+            _require_u(self.pads_packed, "pads_packed", 32),
+            _require_i(self.clamp_min, "clamp_min", 16),
+            _require_i(self.clamp_max, "clamp_max", 16),
+            _norm_i8(self.in_zp),
+            _norm_i8(self.out_zp),
+            _require_u(self.param0, "param0", 8),
+            _require_u(self.param1, "param1", 8),
+            _require_u(self.param2, "param2", 8),
+            _require_u(self.param3, "param3", 8),
+            _require_u(self.param4, "param4", 8),
+            _require_u(self.param5, "param5", 8),
+        )
+        raw = struct.pack(OP_RECORD_FMT, *values)
+        assert len(raw) == OP_RECORD_BYTES
+        return raw
+
+    @classmethod
+    def unpack(cls, data: bytes | bytearray | memoryview) -> "OpRecord":
+        raw = bytes(data)
+        if len(raw) != OP_RECORD_BYTES:
+            raise ValueError(
+                f"OpRecord must be exactly {OP_RECORD_BYTES} bytes, got {len(raw)}."
+            )
+        vals = struct.unpack(OP_RECORD_FMT, raw)
+        magic = int(vals[0])
+        version = int(vals[1])
+        if magic != OP_RECORD_MAGIC:
+            raise ValueError(
+                f"Bad OpRecord magic 0x{magic:08X} (expected 0x{OP_RECORD_MAGIC:08X})."
+            )
+        if version != OP_RECORD_VERSION:
+            raise ValueError(
+                f"Unsupported OpRecord version {version} (expected {OP_RECORD_VERSION})."
+            )
+        if raw[OP_RECORD_USED_BYTES:] != b"\x00" * OP_RECORD_TAIL_BYTES:
+            raise ValueError("OpRecord reserved tail bytes must be zero.")
+        return cls(**dict(zip(OP_RECORD_FIELDS, vals)))
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "OpRecord":
+        unknown = set(data) - set(OP_RECORD_FIELDS)
+        if unknown:
+            raise ValueError(f"Unknown OpRecord fields: {sorted(unknown)}.")
+        return cls(**dict(data))
+
+    @classmethod
+    def nop(cls) -> "OpRecord":
+        """Return a clean NOP OpRecord (used for optional sync / non-compute steps)."""
+        return cls(op_type=int(OpType.NOP), clamp_min=-128, clamp_max=127)
+
+    @classmethod
+    def from_layer_desc(
+        cls,
+        desc: Any,
+        *,
+        input_slot: int = 0,
+        input2_slot: int = OP_RECORD_SLOT_NONE,
+        output_slot: int = 0,
+        weight_slot: int = 0,
+        epilogue_slot: int = 0,
+        reserved_slot: int = 0,
+    ) -> "OpRecord":
+        """Construct an OpRecord from an internal lowering ``LayerDesc`` + operand slots."""
+        return cls(
+            magic=OP_RECORD_MAGIC,
+            version=OP_RECORD_VERSION,
+            op_type=int(desc.op_type),
+            act_type=int(desc.act_type),
+            in_dtype=int(desc.in_dtype),
+            w_dtype=int(desc.w_dtype),
+            out_dtype=int(desc.out_dtype),
+            layer_flags=int(desc.flags),
+            reserved_u16=0,
+            in_h=int(desc.in_h),
+            in_w=int(desc.in_w),
+            in_c=int(desc.in_c),
+            out_h=int(desc.out_h),
+            out_w=int(desc.out_w),
+            out_c=int(desc.out_c),
+            m_padded=int(desc.m_padded),
+            n_padded=int(desc.n_padded),
+            k_padded=int(desc.k_padded),
+            kernel_packed=int(desc.kernel_packed),
+            input_slot=int(input_slot),
+            input2_slot=int(input2_slot),
+            output_slot=int(output_slot),
+            weight_slot=int(weight_slot),
+            epilogue_slot=int(epilogue_slot),
+            reserved_slot=int(reserved_slot),
+            in_arena_off=int(desc.in_arena_off),
+            in2_arena_off=int(desc.in2_arena_off),
+            out_arena_off=int(desc.out_arena_off),
+            weight_pkg_off=int(desc.weight_pkg_off),
+            epilogue_pkg_off=int(desc.epilogue_pkg_off),
+            pads_packed=int(desc.pads_packed),
+            clamp_min=int(desc.clamp_min),
+            clamp_max=int(desc.clamp_max),
+            in_zp=_norm_i8(desc.in_zp),
+            out_zp=_norm_i8(desc.out_zp),
+            param0=int(desc.reserved0) & 0xFF,
+            param1=int(desc.reserved1) & 0xFF,
+            param2=int(desc.reserved2) & 0xFF,
+            param3=int(desc.reserved3) & 0xFF,
+            param4=int(desc.reserved4) & 0xFF,
+            param5=int(desc.reserved5) & 0xFF,
+        )
+
+    @classmethod
+    def from_desc(cls, desc: Any, **kwargs: Any) -> "OpRecord":
+        """Alias for :meth:`from_layer_desc`."""
+        return cls.from_layer_desc(desc, **kwargs)
+
+    def validate(self) -> None:
+        """Validate magic/version/field ranges/reserved tail via deterministic packing."""
+        if int(self.magic) != OP_RECORD_MAGIC:
+            raise ValueError(
+                f"Bad OpRecord magic 0x{int(self.magic):08X} (expected 0x{OP_RECORD_MAGIC:08X})."
+            )
+        if int(self.version) != OP_RECORD_VERSION:
+            raise ValueError(
+                f"Unsupported OpRecord version {int(self.version)} (expected {OP_RECORD_VERSION})."
+            )
+        self.pack()
+
+    def to_dict(self) -> dict[str, int]:
+        return {name: int(getattr(self, name)) for name in OP_RECORD_FIELDS}
+
+
+def pack_op_record(record: OpRecord | Mapping[str, Any]) -> bytes:
+    rec = record if isinstance(record, OpRecord) else OpRecord.from_dict(dict(record))
+    return rec.pack()
+
+
+def unpack_op_record(data: bytes | bytearray | memoryview) -> OpRecord:
+    return OpRecord.unpack(data)
+
+
+def pack_op_records(records: Iterable[OpRecord]) -> bytes:
+    out = bytearray()
+    for rec in records:
+        if not isinstance(rec, OpRecord):
+            rec = OpRecord.from_dict(dict(rec))
+        out += rec.pack()
+    return bytes(out)
+
+
+def unpack_op_records(
+    data: bytes | bytearray | memoryview,
+    count: int | None = None,
+) -> tuple[OpRecord, ...]:
+    raw = bytes(data)
+    if len(raw) % OP_RECORD_BYTES != 0:
+        raise ValueError(
+            f"OpRecord bytes length {len(raw)} is not a multiple of {OP_RECORD_BYTES}."
+        )
+    n = len(raw) // OP_RECORD_BYTES if count is None else int(count)
+    if len(raw) != n * OP_RECORD_BYTES:
+        raise ValueError(
+            f"OpRecord bytes length {len(raw)} != {n} * {OP_RECORD_BYTES}."
+        )
+    return tuple(
+        OpRecord.unpack(raw[i * OP_RECORD_BYTES:(i + 1) * OP_RECORD_BYTES])
+        for i in range(n)
+    )
+
+
+# V6 IoRecord (64 bytes) --------------------------------------------------------------------------
+
+def _io_zp_is_unsigned(dtype: int) -> bool:
+    dt = int(dtype)
+    return dt in (int(DType.UINT8), int(DType.UINT4))
+
+
+@dataclass(frozen=True)
+class V6IoRecord:
+    """Fixed 64-byte v6 IO binding record stored in the LCP2 ``io_records`` region."""
+
+    STRUCT_FMT = V6_IO_RECORD_FMT
+    SIZE_BYTES = V6_IO_RECORD_BYTES
+    FIELDS = V6_IO_RECORD_FIELDS
+
+    direction: int = 0
+    dtype: int = int(DType.INT8)
+    zp: int = 0
+    ndim: int = 1
+    arena_offset: int = 0
+    byte_size: int = 0
+    row_stride_bytes: int = 0
+    scale: float = 1.0
+    shape0: int = 1
+    shape1: int = 1
+    shape2: int = 1
+    shape3: int = 1
+    name: str = ""
+    layout: int = 0
+    prepack_kind: int = 0
+    prepack_pad_value: int = 0
+    prepack_flags: int = 0
+
+    def __post_init__(self) -> None:
+        # Wire `scale` is float32 and `name` is <=24 UTF-8 bytes; canonicalize so
+        # in-memory records and pack/unpack round-trips are value-identical.
+        object.__setattr__(
+            self,
+            "scale",
+            struct.unpack("<f", struct.pack("<f", float(self.scale)))[0],
+        )
+        object.__setattr__(
+            self,
+            "name",
+            _truncate_io_name(self.name).decode("utf-8"),
+        )
+
+    def pack(self) -> bytes:
+        dt = _require_u(self.dtype, "dtype", 8)
+        zp = int(self.zp)
+        if _io_zp_is_unsigned(dt):
+            if zp < 0 or zp > 0xFF:
+                raise ValueError(f"IO zp={zp} out of range for unsigned dtype {dt}.")
+            zp_byte = zp & 0xFF
+        else:
+            if not (-128 <= zp <= 255):
+                raise ValueError(f"IO zp={zp} does not fit in 8-bit signed/raw range.")
+            zp_byte = zp & 0xFF
+        name_raw = _truncate_io_name(self.name).ljust(V6_IO_RECORD_NAME_BYTES, b"\x00")
+        raw = struct.pack(
+            V6_IO_RECORD_FMT,
+            _require_u(self.direction, "direction", 8),
+            dt,
+            zp_byte,
+            _require_u(self.ndim, "ndim", 8),
+            _require_u(self.arena_offset, "arena_offset", 32),
+            _require_u(self.byte_size, "byte_size", 32),
+            _require_u(self.row_stride_bytes, "row_stride_bytes", 32),
+            float(self.scale),
+            _require_u(self.shape0, "shape0", 32),
+            _require_u(self.shape1, "shape1", 32),
+            _require_u(self.shape2, "shape2", 32),
+            _require_u(self.shape3, "shape3", 32),
+            name_raw,
+            _require_u(self.layout, "layout", 8),
+            _require_u(self.prepack_kind, "prepack_kind", 8),
+            _require_u(self.prepack_pad_value, "prepack_pad_value", 8),
+            _require_u(self.prepack_flags, "prepack_flags", 8),
+        )
+        assert len(raw) == V6_IO_RECORD_BYTES
+        return raw
+
+    @classmethod
+    def unpack(cls, data: bytes | bytearray | memoryview) -> "V6IoRecord":
+        raw = bytes(data)
+        if len(raw) != V6_IO_RECORD_BYTES:
+            raise ValueError(
+                f"V6IoRecord must be exactly {V6_IO_RECORD_BYTES} bytes, got {len(raw)}."
+            )
+        fields = list(struct.unpack(V6_IO_RECORD_FMT, raw))
+        dtype = int(fields[1]) & 0xFF
+        zp_raw = int(fields[2]) & 0xFF
+        if _io_zp_is_unsigned(dtype):
+            zp = zp_raw
+        else:
+            zp = zp_raw - 256 if zp_raw >= 128 else zp_raw
+        name_raw = fields[12]
+        if b"\x00" in name_raw:
+            head, tail = name_raw.split(b"\x00", 1)
+            if tail != b"\x00" * len(tail):
+                raise ValueError("V6IoRecord name padding after NUL must be zero.")
+        else:
+            head = name_raw
+        try:
+            name = head.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"V6IoRecord name is not valid UTF-8: {exc}") from exc
+        return cls(
+            direction=int(fields[0]) & 0xFF,
+            dtype=dtype,
+            zp=zp,
+            ndim=int(fields[3]) & 0xFF,
+            arena_offset=int(fields[4]),
+            byte_size=int(fields[5]),
+            row_stride_bytes=int(fields[6]),
+            scale=float(fields[7]),
+            shape0=int(fields[8]),
+            shape1=int(fields[9]),
+            shape2=int(fields[10]),
+            shape3=int(fields[11]),
+            name=name,
+            layout=int(fields[13]) & 0xFF,
+            prepack_kind=int(fields[14]) & 0xFF,
+            prepack_pad_value=int(fields[15]) & 0xFF,
+            prepack_flags=int(fields[16]) & 0xFF,
+        )
+
+    @classmethod
+    def from_package_io_binding(cls, binding: Any) -> "V6IoRecord":
+        """Convert a ``common.PackageIOBinding``-compatible record to a clean v6 IO record."""
+        return cls(
+            direction=int(getattr(binding, "direction", 0)),
+            dtype=int(getattr(binding, "dtype", int(DType.INT8))),
+            zp=int(getattr(binding, "zp", 0)),
+            ndim=int(getattr(binding, "ndim", 1)),
+            arena_offset=int(getattr(binding, "arena_offset", 0)),
+            byte_size=int(getattr(binding, "byte_size", 0)),
+            row_stride_bytes=int(getattr(binding, "row_stride_bytes", 0)),
+            scale=float(getattr(binding, "scale", 1.0)),
+            shape0=int(getattr(binding, "shape0", 1)),
+            shape1=int(getattr(binding, "shape1", 1)),
+            shape2=int(getattr(binding, "shape2", 1)),
+            shape3=int(getattr(binding, "shape3", 1)),
+            name=_truncate_io_name(getattr(binding, "name", "")).decode("utf-8"),
+            layout=int(getattr(binding, "layout", 0)),
+            prepack_kind=int(getattr(binding, "prepack_kind", 0)),
+            prepack_pad_value=int(getattr(binding, "prepack_pad_value", 0)),
+            prepack_flags=int(getattr(binding, "prepack_flags", 0)),
+        )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "V6IoRecord":
+        unknown = set(data) - set(V6_IO_RECORD_FIELDS)
+        if unknown:
+            raise ValueError(f"Unknown V6IoRecord fields: {sorted(unknown)}.")
+        return cls(**dict(data))
+
+    def validate(self) -> None:
+        """Validate field ranges/name encoding via deterministic packing."""
+        self.pack()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in V6_IO_RECORD_FIELDS}
+
+
+def pack_v6_io_record(record: V6IoRecord | Mapping[str, Any]) -> bytes:
+    rec = record if isinstance(record, V6IoRecord) else V6IoRecord.from_dict(dict(record))
+    return rec.pack()
+
+
+def unpack_v6_io_record(data: bytes | bytearray | memoryview) -> V6IoRecord:
+    return V6IoRecord.unpack(data)
+
+
+def pack_v6_io_records(records: Iterable[V6IoRecord]) -> bytes:
+    out = bytearray()
+    for rec in records:
+        if not isinstance(rec, V6IoRecord):
+            rec = V6IoRecord.from_dict(dict(rec))
+        out += rec.pack()
+    return bytes(out)
+
+
+def unpack_v6_io_records(
+    data: bytes | bytearray | memoryview,
+    count: int | None = None,
+) -> tuple[V6IoRecord, ...]:
+    raw = bytes(data)
+    if len(raw) % V6_IO_RECORD_BYTES != 0:
+        raise ValueError(
+            f"V6IoRecord bytes length {len(raw)} is not a multiple of {V6_IO_RECORD_BYTES}."
+        )
+    n = len(raw) // V6_IO_RECORD_BYTES if count is None else int(count)
+    if len(raw) != n * V6_IO_RECORD_BYTES:
+        raise ValueError(
+            f"V6IoRecord bytes length {len(raw)} != {n} * {V6_IO_RECORD_BYTES}."
+        )
+    return tuple(
+        V6IoRecord.unpack(raw[i * V6_IO_RECORD_BYTES:(i + 1) * V6_IO_RECORD_BYTES])
+        for i in range(n)
+    )
+
+
+pack_io_records = pack_v6_io_records
+unpack_io_records = unpack_v6_io_records
+io_record_from_binding = V6IoRecord.from_package_io_binding
+
+
+# ConstantsHeader (64 bytes, LCP2) -----------------------------------------------------------------
 
 @dataclass(frozen=True)
 class ConstantsHeader:
-    """64-byte header at the start of the v6 ``CONSTANTS`` section."""
+    """64-byte ``LCP2`` header at the start of the v6 ``CONSTANTS`` section."""
+
+    STRUCT_FMT = CONSTANTS_HEADER_FMT
+    SIZE_BYTES = CONSTANTS_HEADER_BYTES
+    FIELDS = CONSTANTS_HEADER_FIELDS
 
     magic: int = CONSTANTS_MAGIC
     version: int = CONSTANTS_VERSION
-    layer_count: int = 0
+    record_count: int = 0
     weights_offset: int = 0
     weights_size: int = 0
     epilogue_offset: int = 0
@@ -402,16 +1067,19 @@ class ConstantsHeader:
     params_size: int = 0
     aux_offset: int = 0
     aux_size: int = 0
+    op_records_offset: int = 0
+    op_records_size: int = 0
+    io_records_offset: int = 0
+    io_records_size: int = 0
     total_size: int = 0
-    reserved0: int = 0
-    reserved1: int = 0
-    reserved2: int = 0
-    reserved3: int = 0
 
     def pack(self) -> bytes:
         return struct.pack(
             CONSTANTS_HEADER_FMT,
-            *(int(getattr(self, name)) for name in CONSTANTS_HEADER_FIELDS),
+            *(
+                _require_u(getattr(self, name), f"ConstantsHeader.{name}", 32)
+                for name in CONSTANTS_HEADER_FIELDS
+            ),
         )
 
     @classmethod
@@ -428,58 +1096,200 @@ class ConstantsHeader:
         return {name: int(getattr(self, name)) for name in CONSTANTS_HEADER_FIELDS}
 
 
+ConstantsHeaderLCP2 = ConstantsHeader
+
+
 def pack_constants_header(header: ConstantsHeader | Mapping[str, Any]) -> bytes:
-    """Pack a deterministic 64-byte ``ConstantsHeader``."""
+    """Pack a deterministic 64-byte ``LCP2`` ``ConstantsHeader``."""
     rec = header if isinstance(header, ConstantsHeader) else ConstantsHeader(**dict(header))
     raw = rec.pack()
     assert len(raw) == CONSTANTS_HEADER_BYTES
     return raw
 
 
-def unpack_constants_header(constants: bytes | bytearray | memoryview) -> ConstantsHeader:
-    """Unpack and validate the header at the start of a ``CONSTANTS`` byte image."""
+def validate_constants_header(
+    constants: bytes | bytearray | memoryview,
+    header: ConstantsHeader | None = None,
+) -> ConstantsHeader:
+    """Validate LCP2 header magic/version/region alignment/bounds/non-overlap."""
     raw = bytes(constants)
-    header = ConstantsHeader.unpack(raw)
+    if len(raw) < CONSTANTS_HEADER_BYTES:
+        raise ValueError(
+            f"CONSTANTS image requires at least {CONSTANTS_HEADER_BYTES} bytes, got {len(raw)}."
+        )
+    if header is None:
+        header = ConstantsHeader.unpack(raw)
+    elif not isinstance(header, ConstantsHeader):
+        raise TypeError(f"header must be ConstantsHeader, got {type(header).__name__}.")
     if int(header.magic) != CONSTANTS_MAGIC:
         raise ValueError(
-            f"Bad CONSTANTS magic 0x{int(header.magic):08X} (expected 0x{CONSTANTS_MAGIC:08X})."
+            f"Bad CONSTANTS magic 0x{int(header.magic):08X} (expected LCP2 0x{CONSTANTS_MAGIC:08X})."
         )
     if int(header.version) != CONSTANTS_VERSION:
         raise ValueError(
             f"Unsupported CONSTANTS layout version {int(header.version)} "
-            f"(expected {CONSTANTS_VERSION})."
+            f"(expected LCP2 version {CONSTANTS_VERSION}); LCP1 v1 is no longer accepted."
         )
     total = int(header.total_size)
     if total != len(raw):
         raise ValueError(f"CONSTANTS total_size {total} does not match byte length {len(raw)}.")
-    regions = (
-        ("weights", int(header.weights_offset), int(header.weights_size)),
-        ("epilogue", int(header.epilogue_offset), int(header.epilogue_size)),
-        ("params", int(header.params_offset), int(header.params_size)),
-        ("aux", int(header.aux_offset), int(header.aux_size)),
+    if total < CONSTANTS_HEADER_BYTES or (total % CONSTANTS_ALIGNMENT_BYTES) != 0:
+        raise ValueError(
+            f"CONSTANTS total_size {total} must be 64-byte aligned and >= {CONSTANTS_HEADER_BYTES}."
+        )
+    regions = tuple(
+        (
+            name,
+            int(getattr(header, f"{name}_offset")),
+            int(getattr(header, f"{name}_size")),
+        )
+        for name in CONSTANTS_REGION_NAMES
     )
-    prev_end = CONSTANTS_HEADER_BYTES
     for name, off, size in regions:
-        if off < prev_end or off + size > total:
+        if off < CONSTANTS_HEADER_BYTES:
             raise ValueError(
-                f"CONSTANTS region {name} [{off},{off + size}) invalid for total {total}."
+                f"CONSTANTS region {name} offset {off} overlaps the {CONSTANTS_HEADER_BYTES}-byte header."
+            )
+        if (off % CONSTANTS_ALIGNMENT_BYTES) != 0:
+            raise ValueError(f"CONSTANTS region {name} offset {off} is not 64-byte aligned.")
+        if (size % CONSTANTS_ALIGNMENT_BYTES) != 0:
+            raise ValueError(f"CONSTANTS region {name} size {size} is not 64-byte aligned.")
+        if off + size > total:
+            raise ValueError(
+                f"CONSTANTS region {name} [{off},{off + size}) exceeds total {total}."
+            )
+    # Non-overlap over all positive-length regions.
+    ordered = sorted(((off, size, name) for name, off, size in regions if size > 0), key=lambda t: t[0])
+    prev_end = CONSTANTS_HEADER_BYTES
+    prev_name = "header"
+    for off, size, name in ordered:
+        if off < prev_end:
+            raise ValueError(
+                f"CONSTANTS region {name} offset {off} overlaps {prev_name} end {prev_end}."
             )
         prev_end = off + size
+        prev_name = name
+    rec_count = int(header.record_count)
+    op_size = int(header.op_records_size)
+    if op_size != rec_count * OP_RECORD_BYTES:
+        raise ValueError(
+            f"CONSTANTS op_records_size {op_size} != record_count {rec_count} * {OP_RECORD_BYTES}."
+        )
+    io_size = int(header.io_records_size)
+    if (io_size % V6_IO_RECORD_BYTES) != 0:
+        raise ValueError(
+            f"CONSTANTS io_records_size {io_size} is not a multiple of {V6_IO_RECORD_BYTES}."
+        )
     return header
+
+
+def unpack_constants_header(constants: bytes | bytearray | memoryview) -> ConstantsHeader:
+    """Unpack and strictly validate the LCP2 header at the start of ``CONSTANTS``."""
+    raw = bytes(constants)
+    header = ConstantsHeader.unpack(raw)
+    return validate_constants_header(raw, header)
+
+
+def build_constants_image(
+    *,
+    weights: bytes | bytearray | memoryview = b"",
+    epilogue: bytes | bytearray | memoryview = b"",
+    params: bytes | bytearray | memoryview = b"",
+    aux: bytes | bytearray | memoryview = b"",
+    op_records: bytes | bytearray | memoryview = b"",
+    io_records: bytes | bytearray | memoryview = b"",
+    record_count: int | None = None,
+) -> tuple[bytes, ConstantsHeader]:
+    """Build a deterministic 64B-aligned LCP2 ``CONSTANTS`` image and header."""
+    w_raw = bytes(weights)
+    e_raw = bytes(epilogue)
+    p_raw = bytes(params)
+    a_raw = bytes(aux)
+    o_raw = bytes(op_records)
+    i_raw = bytes(io_records)
+    if len(o_raw) % OP_RECORD_BYTES != 0:
+        raise ValueError(
+            f"op_records length {len(o_raw)} is not a multiple of {OP_RECORD_BYTES}."
+        )
+    if len(i_raw) % V6_IO_RECORD_BYTES != 0:
+        raise ValueError(
+            f"io_records length {len(i_raw)} is not a multiple of {V6_IO_RECORD_BYTES}."
+        )
+    n_records = len(o_raw) // OP_RECORD_BYTES
+    if record_count is not None and int(record_count) != n_records:
+        raise ValueError(
+            f"record_count {record_count} != op_records count {n_records}."
+        )
+    padded = {
+        "weights": _pad_region_64(w_raw),
+        "epilogue": _pad_region_64(e_raw),
+        "params": _pad_region_64(p_raw),
+        "aux": _pad_region_64(a_raw),
+        "op_records": o_raw,
+        "io_records": i_raw,
+    }
+    offsets: dict[str, int] = {}
+    cursor = CONSTANTS_HEADER_BYTES
+    for name in CONSTANTS_REGION_NAMES:
+        cursor = _align64(cursor)
+        offsets[name] = cursor
+        cursor += len(padded[name])
+    total_size = _align64(cursor)
+    image = bytearray(total_size)
+    for name in CONSTANTS_REGION_NAMES:
+        off = offsets[name]
+        data = padded[name]
+        image[off:off + len(data)] = data
+    header = ConstantsHeader(
+        magic=CONSTANTS_MAGIC,
+        version=CONSTANTS_VERSION,
+        record_count=n_records,
+        weights_offset=offsets["weights"],
+        weights_size=len(padded["weights"]),
+        epilogue_offset=offsets["epilogue"],
+        epilogue_size=len(padded["epilogue"]),
+        params_offset=offsets["params"],
+        params_size=len(padded["params"]),
+        aux_offset=offsets["aux"],
+        aux_size=len(padded["aux"]),
+        op_records_offset=offsets["op_records"],
+        op_records_size=len(padded["op_records"]),
+        io_records_offset=offsets["io_records"],
+        io_records_size=len(padded["io_records"]),
+        total_size=total_size,
+    )
+    image[0:CONSTANTS_HEADER_BYTES] = pack_constants_header(header)
+    out = bytes(image)
+    validate_constants_header(out, header)
+    return out, header
+
+
+def align_constants_offset(value: int, alignment: int = CONSTANTS_ALIGNMENT_BYTES) -> int:
+    """Align a CONSTANTS-relative offset to 64B (or another explicit alignment)."""
+    value_i = int(value)
+    align_i = int(alignment)
+    if value_i < 0 or align_i <= 0:
+        raise ValueError(f"Invalid constants alignment value={value!r}, alignment={alignment!r}.")
+    return (value_i + align_i - 1) // align_i * align_i
+
+
+build_constants_lcp2 = build_constants_image
+pack_constants_image = build_constants_image
+pack_constants_lcp2 = build_constants_image
 
 
 def split_constants_regions(
     constants: bytes | bytearray | memoryview,
 ) -> dict[str, bytes]:
-    """Return ``weights``/``epilogue``/``params``/``aux`` byte slices from CONSTANTS."""
+    """Return all six LCP2 region byte slices from a ``CONSTANTS`` image."""
     raw = bytes(constants)
     header = unpack_constants_header(raw)
-    return {
-        "weights": raw[int(header.weights_offset):int(header.weights_offset) + int(header.weights_size)],
-        "epilogue": raw[int(header.epilogue_offset):int(header.epilogue_offset) + int(header.epilogue_size)],
-        "params": raw[int(header.params_offset):int(header.params_offset) + int(header.params_size)],
-        "aux": raw[int(header.aux_offset):int(header.aux_offset) + int(header.aux_size)],
-    }
+    out: dict[str, bytes] = {}
+    for name in CONSTANTS_REGION_NAMES:
+        off = int(getattr(header, f"{name}_offset"))
+        size = int(getattr(header, f"{name}_size"))
+        out[name] = raw[off:off + size]
+    return out
 
 
 # Tile Descriptor Template (64 bytes: real hardware `HWTileDesc` / `<16I`) -------------------------
@@ -743,6 +1553,34 @@ __all__ = [
     "CONSTANTS_HEADER_FMT",
     "CONSTANTS_HEADER_FIELDS",
     "CONSTANTS_HEADER_OFFSETS",
+    "CONSTANTS_REGION_NAMES",
+    "CONSTANTS_ALIGNMENT_BYTES",
+    "OP_RECORD_MAGIC",
+    "OP_RECORD_VERSION",
+    "OP_RECORD_BYTES",
+    "OP_RECORD_USED_BYTES",
+    "OP_RECORD_TAIL_BYTES",
+    "OP_RECORD_SLOT_NONE",
+    "OP_RECORD_FIELDS",
+    "OP_RECORD_OFFSETS",
+    "OP_RECORD_FMT",
+    "OpRecord",
+    "pack_op_record",
+    "unpack_op_record",
+    "pack_op_records",
+    "unpack_op_records",
+    "V6_IO_RECORD_BYTES",
+    "V6_IO_RECORD_FMT",
+    "V6_IO_RECORD_NAME_BYTES",
+    "V6_IO_RECORD_FIELDS",
+    "V6IoRecord",
+    "pack_v6_io_record",
+    "unpack_v6_io_record",
+    "pack_v6_io_records",
+    "unpack_v6_io_records",
+    "pack_io_records",
+    "unpack_io_records",
+    "io_record_from_binding",
     "PAYLOAD_OP_KIND_GEMM",
     "PAYLOAD_FLAG_PER_CHANNEL",
     "PAYLOAD_FLAG_CANONICAL_ROW_MAJOR_WEIGHTS",
@@ -767,8 +1605,15 @@ __all__ = [
     "pack_epilogue_records",
     "unpack_epilogue_records",
     "ConstantsHeader",
+    "ConstantsHeaderLCP2",
     "pack_constants_header",
+    "validate_constants_header",
     "unpack_constants_header",
+    "align_constants_offset",
+    "build_constants_image",
+    "build_constants_lcp2",
+    "pack_constants_image",
+    "pack_constants_lcp2",
     "split_constants_regions",
     "HWTileDesc",
     "HW_TILE_DESC_BYTES",

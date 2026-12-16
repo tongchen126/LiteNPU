@@ -259,10 +259,15 @@ def baremetal_topology() -> dict[str, Any]:
             "priority": "low",
         },
         "shared_compiler_rtl_adjacent": {
-            "description": "Shared compiler/lowering/packer + adjacent RTL diagnostics",
+            "description": "Shared compiler/lowering/pass-pipeline/plan/packer + adjacent RTL diagnostics",
             "files": [
                 "compiler/lowering.py",
+                "compiler/lowering_context.py",
                 "compiler/lowering_passes.py",
+                "compiler/passes",
+                "compiler/plan_ir.py",
+                "compiler/plan_emitter.py",
+                "compiler/compiler_diagnostics.py",
                 "compiler/packer.py",
             ],
         },
@@ -935,7 +940,7 @@ def analyze_baremetal(
                 "shared_compiler_cpu_hybrid_boundary_layers",
                 "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c",
                 "Compiler-inserted CPU/hybrid boundaries (legacy/fallback channel PAD, GAP/GEMM IM2COL_NEEDED, "
-                "non-pure-HW plan) affect Linux session/runner and current bare-metal runner paths. Package ABI v5 "
+                "non-pure-HW plan) affect Linux session/runner and current bare-metal runner paths. Package ABI v6 "
                 "removes the entry channel PAD CPU layer via runtime/session input prepack.",
                 active=(not pure or cpu_layers > 0 or hybrid_layers > 0),
             ),
@@ -943,7 +948,7 @@ def analyze_baremetal(
                 "shared_input_prepack_runtime_boundary",
                 "shared", "compiler/lowering_passes.py, compiler/lowering.py, driver/common/litenpu_runner.c, driver/common/litenpu_session.c",
                 (
-                    "Package ABI v5 input prepack contract: runtime/session/emulator prepack logical input rows "
+                    "Package ABI v6 input prepack contract: runtime/session/emulator prepack logical input rows "
                     "into padded internal rows (trailing channels filled with input zero-point) with fused "
                     "layout/FP32-quantize where applicable; no CPU fallback graph layer. Runner direct-in zero-copy "
                     "from a caller BO requires prepacked storage layout (`storage_bytes`)."

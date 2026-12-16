@@ -4,7 +4,18 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Bit-exact Python Golden Tile Emulator operating solely on `litenpu_pkg.bin` (Unit U3)."""
+"""Bit-exact clean-room Python Golden Tile Emulator for v6 packages (Unit U3 / Phase 4).
+
+The emulator decodes the v6 package wire format itself (PKG_V6 header/section directory,
+ExecutionPlan sections, LCP2 CONSTANTS directory, 128-byte OpRecord table, and 64-byte
+V6 IO records) using only the Python standard library, numpy, and shared `litenpu.common`
+numerical/descriptor constants.  It never imports compiler plan/layout/pass/emitter/packer
+modules or ONNX/GraphIR objects.
+"""
+
+from dataclasses import dataclass
+import struct
+import zlib
 
 import numpy as np
 
@@ -19,6 +30,7 @@ from litenpu.common import (
     LITENPU_ALIGN_BYTES,
     prepack_io_bytes,
     io_binding_requires_prepack,
+    io_binding_storage_bytes,
     LOWBIT_GROUP_SIZES,
     PAD_MODE_EDGE,
     PAD_MODE_REFLECT,
@@ -39,11 +51,8 @@ from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
-    LayerDesc,
     LayerFlags,
     OpType,
-    PackageHeader,
-    PackageIOBinding,
     align_up,
     anti_conflict_row_stride,
     eval_layernorm_rows_from_params,
@@ -53,11 +62,9 @@ from litenpu.common import (
     is_w4_double_k,
     requantize_int32,
     unpack_int4_nibbles,
-    unpack_package_io_bindings,
     unpack_weights_w4_from_tiles,
     w4_ntile_weight_bytes,
 )
-from litenpu.compiler.lowering import unpack_weights_from_tiles
 from litenpu.compiler.onnx_frontend.utils import (
     eval_depth_to_space,
     eval_groupnorm_integer,
@@ -65,9 +72,658 @@ from litenpu.compiler.onnx_frontend.utils import (
     eval_resize_bilinear_q16,
     eval_where_bytes,
 )
-from litenpu.compiler.packer import parse_package
 
-# Low-Level Kernel Unpack & NHWC Lowering Helpers --------------------------------------------------
+# Clean-Room v6 Package Wire Reader ----------------------------------------------------------------
+#
+# Wire contract constants are intentionally declared locally so this oracle can decode package
+# bytes without importing any compiler plan/payload/schema module.
+
+LITENPU_ERR_BAD_MAGIC = -3
+LITENPU_ERR_BAD_ABI = -4
+LITENPU_ERR_PKG_TRUNCATED = -5
+LITENPU_ERR_CRC_MISMATCH = -6
+LITENPU_ERR_UNSUPPORTED_OP = -9
+LITENPU_ERR_BOUNDS = -14
+LITENPU_ERR_BAD_PACKAGE = -26
+LITENPU_ERR_BAD_PLAN = -27
+LITENPU_ERR_PLAN_COUNT = -28
+
+_V6_PKG_MAGIC = 0x4E4E584C
+_V6_PKG_ABI_VERSION = 6
+_V6_PKG_HEADER_BYTES = 128
+_V6_PKG_DIRECTORY_OFFSET = 128
+_V6_PKG_SECTION_ENTRY_BYTES = 32
+_V6_PKG_ALIGNMENT = 64
+_V6_MAX_SECTIONS = 16
+_V6_SECTION_EXEC_PLAN = 1
+_V6_SECTION_TENSORS = 2
+_V6_SECTION_STEPS = 3
+_V6_SECTION_BUFFERS = 4
+_V6_SECTION_TEMPLATES = 5
+_V6_SECTION_RELOCS = 6
+_V6_SECTION_NAMES = 7
+_V6_SECTION_CONSTANTS = 8
+_V6_SECTION_IDS = (
+    _V6_SECTION_EXEC_PLAN,
+    _V6_SECTION_TENSORS,
+    _V6_SECTION_STEPS,
+    _V6_SECTION_BUFFERS,
+    _V6_SECTION_TEMPLATES,
+    _V6_SECTION_RELOCS,
+    _V6_SECTION_NAMES,
+    _V6_SECTION_CONSTANTS,
+)
+_V6_REQUIRED_SECTIONS = frozenset(
+    sid for sid in _V6_SECTION_IDS if sid != _V6_SECTION_NAMES
+)
+_V6_PLAN_SCHEMA_VERSION = 1
+_V6_MAX_TENSORS = 4096
+_V6_MAX_STEPS = 4096
+_V6_MAX_BUFFERS = 256
+_V6_MAX_TEMPLATES = 4096
+_V6_MAX_RELOCS = 8192
+_V6_MAX_NAME_COUNT = 4096
+_V6_MAX_NAME_BYTES = 64
+_V6_MAX_NAMES_BYTES = 65535
+# Per-step template byte cap matches the updated Phase 4 contract (`max_template_bytes`
+# raised from 4096 to 65536 so large ViT projection steps fit in one COMPUTE_HW step).
+_V6_MAX_TEMPLATE_BYTES = 65536
+_V6_MAX_TEMPLATES_BYTES = 1048576
+_V6_MAX_CONSTANTS_BYTES = 67108864
+_V6_MAX_IO = 127
+_V6_MAX_WAITS_PER_STEP = 64
+_V6_MAX_ACCESS_PER_STEP = 32
+_V6_MAX_TILE_STAGES = 8
+_V6_MAX_STAGE_ACCESS = 32
+_V6_MAX_PIPE_DEPTH = 4
+_V6_MAX_SOURCE_OPS = 65534
+_V6_HW_TILE_DESC_BYTES = 64
+
+_V6_HW_GEOMETRY_FMT = "<8IQ"
+_V6_HW_GEOMETRY_BYTES = 40
+_V6_PLAN_HEADER_FMT = "<12I8H2I4Q4IQ"
+_V6_PLAN_HEADER_BYTES = 128
+_V6_SECTION_ENTRY_FMT = "<HHIIIIIQ"
+_V6_TENSOR_DESC_BYTES = 208
+_V6_TENSOR_TOP_FMT = "<QIIIIIBBBB"
+_V6_QUANT_DESC_FMT = "<BBHiIIIIII"
+_V6_MEMORY_SPAN_FMT = "<HHIII"
+_V6_ACCESS_FMT = "<HBBIII"
+_V6_STEP_FMT = "<BBBBHH8I"
+_V6_TILE_LOOP_FMT = "<IBBHHH"
+_V6_TILE_STAGE_FMT = "<BBHIII"
+_V6_BUFFER_SLOT_FMT = "<HHBBHQII"
+_V6_RELOC_FMT = "<IH2xIBBH"
+_V6_STEP_BYTES = 56
+_V6_ACCESS_BYTES = 16
+_V6_TILE_STAGE_BYTES = 16
+_V6_BUFFER_SLOT_BYTES = 24
+_V6_RELOC_BYTES = 16
+
+_V6_LCP2_MAGIC = 0x3250434C
+_V6_LCP2_VERSION = 2
+_V6_LCP2_HEADER_BYTES = 64
+_V6_LCP2_HEADER_FMT = "<16I"
+_V6_OP_RECORD_MAGIC = 0x31504F4C
+_V6_OP_RECORD_VERSION = 1
+_V6_OP_RECORD_BYTES = 128
+_V6_OP_RECORD_USED_BYTES = 84
+_V6_OP_RECORD_FMT = "<IHBBBBHHH6H4H6H6I2h2b6B44x"
+_V6_OP_RECORD_SLOT_NONE = 0xFFFF
+_V6_IO_RECORD_BYTES = 64
+_V6_IO_RECORD_FMT = "<BBBBIIIfIIII24sBBBB"
+
+_V6_LAYER_SPACE_IN_ONCHIP = 1 << 13
+_V6_LAYER_SPACE_IN2_ONCHIP = 1 << 14
+_V6_LAYER_SPACE_OUT_ONCHIP = 1 << 15
+_V6_VALID_DTYPE_CODES = frozenset(int(dt) for dt in DType)
+_V6_VALID_LAYOUT_KINDS = frozenset({0, 1, 2, 3})
+_V6_VALID_STEP_KINDS = frozenset(range(0, 9))
+_V6_VALID_ENGINE_IDS = frozenset(range(0, 7))
+_V6_VALID_PAYLOAD_KINDS = frozenset({0, 1})
+_V6_VALID_ACCESS_MODES = frozenset({0, 1, 2})
+_V6_QUANT_MODE_NONE = 0
+_V6_QUANT_MODE_PER_TENSOR_AFFINE = 1
+_V6_QUANT_MODE_PER_TENSOR_SYM = 2
+_V6_QUANT_MODE_PER_CHANNEL_SYM = 3
+_V6_QUANT_MODE_GROUP_SYM = 4
+_V6_VALID_QUANT_MODES = frozenset({
+    _V6_QUANT_MODE_NONE,
+    _V6_QUANT_MODE_PER_TENSOR_AFFINE,
+    _V6_QUANT_MODE_PER_TENSOR_SYM,
+    _V6_QUANT_MODE_PER_CHANNEL_SYM,
+    _V6_QUANT_MODE_GROUP_SYM,
+})
+_V6_VALID_BUFFER_OWNERS = frozenset(range(0, 7))
+_V6_RELOC32_OFFSETS = frozenset({4, 8, 12, 16, 36, 40})
+_V6_RELOC32_FIELD_OFFSETS = _V6_RELOC32_OFFSETS
+
+
+class V6PackageError(ValueError):
+    """Deterministic v6 package parse/validation failure carrying a numeric contract code."""
+
+    def __init__(self, code: int, message: str, **details):
+        super().__init__(str(message))
+        self.code = int(code)
+        self.message = str(message)
+        self.details = dict(details)
+
+
+def _v6_fail(code: int, message: str, **details):
+    raise V6PackageError(code, message, **details)
+
+
+def _v6_crc32(data: bytes) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def _v6_fnv1a64(data: bytes) -> int:
+    h = 14695981039346656037
+    prime = 1099511628211
+    for byte in data:
+        h ^= int(byte)
+        h = (h * prime) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _v6_hw_geometry_hash(fields: tuple[int, ...]) -> int:
+    return _v6_fnv1a64(struct.pack("<7I", *[int(v) & 0xFFFFFFFF for v in fields[:7]]))
+
+
+@dataclass(frozen=True)
+class _HwGeometryView:
+    tile_m: int
+    tile_n: int
+    tile_k: int
+    simd_k: int
+    lanes_n: int
+    dma_bus_width: int
+    onchip_arena_bytes: int
+    reserved: int = 0
+    hash: int = 0
+
+    def fields_dict(self) -> dict[str, int]:
+        return {
+            "tile_m": int(self.tile_m),
+            "tile_n": int(self.tile_n),
+            "tile_k": int(self.tile_k),
+            "simd_k": int(self.simd_k),
+            "lanes_n": int(self.lanes_n),
+            "dma_bus_width": int(self.dma_bus_width),
+            "onchip_arena_bytes": int(self.onchip_arena_bytes),
+        }
+
+
+@dataclass(frozen=True)
+class _SectionEntryView:
+    section_id: int
+    flags: int
+    offset: int
+    size: int
+    alignment: int
+    crc32: int
+    reserved: int
+    hash: int
+
+
+@dataclass(frozen=True)
+class _PkgV6HeaderView:
+    magic: int
+    abi_version: int
+    header_size: int
+    total_size: int
+    section_count: int
+    flags: int
+    required_features: int
+    payload_crc32: int
+    hw_geometry: _HwGeometryView
+    directory_offset: int
+    directory_entry_size: int
+    reserved: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class _PlanHeaderView:
+    schema_version: int
+    flags: int
+    tensor_count: int
+    step_count: int
+    buffer_count: int
+    template_count: int
+    reloc_count: int
+    name_count: int
+    waits_count: int
+    access_count: int
+    stage_count: int
+    num_io: int
+    tensor_section_id: int
+    step_section_id: int
+    buffer_section_id: int
+    template_section_id: int
+    reloc_section_id: int
+    name_section_id: int
+    constant_section_id: int
+    exec_plan_section_id: int
+    num_inputs: int
+    num_outputs: int
+    total_arena_bytes: int
+    total_onchip_bytes: int
+    constant_bytes: int
+    workspace_bytes: int
+    max_pipe_depth: int
+    tile_count_total: int
+    diagnostics_flags: int
+    source_op_count: int
+    reserved: int
+
+
+@dataclass(frozen=True)
+class _ConstantsHeaderView:
+    magic: int
+    version: int
+    record_count: int
+    weights_offset: int
+    weights_size: int
+    epilogue_offset: int
+    epilogue_size: int
+    params_offset: int
+    params_size: int
+    aux_offset: int
+    aux_size: int
+    op_records_offset: int
+    op_records_size: int
+    io_records_offset: int
+    io_records_size: int
+    total_size: int
+
+
+@dataclass(frozen=True)
+class _TensorView:
+    offset_bytes: int
+    row_stride_bytes: int
+    valid_m: int
+    valid_n: int
+    valid_k: int
+    dtype: int
+    layout_kind: int
+    ndim: int
+    quant_mode: int
+    zero_point: int
+    flags: int
+    source_op_index: int
+    name_ref: int
+    dims: tuple[int, ...]
+    elem_strides: tuple[int, ...]
+    byte_strides: tuple[int, ...]
+    spans: tuple[tuple[int, int, int, int, int], ...]
+
+
+@dataclass(frozen=True)
+class _BufferView:
+    slot: int
+    flags: int
+    owner_class: int
+    copies: int
+    size: int
+    alignment: int
+    reserved0: int
+    reserved1: int
+
+
+@dataclass(frozen=True)
+class _StepView:
+    kind: int
+    engine_id: int
+    flags: int
+    payload_kind: int
+    source_op_index: int
+    name_ref: int
+    waits_on: tuple[int, ...]
+    access: tuple[tuple[int, int, int, int, int, int], ...]
+    payload_offset: int
+    payload_size: int
+    template_offset: int
+    template_size: int
+    tile_count: int
+    pipe_depth: int
+    stages: tuple[tuple[int, int, int, int], ...]
+    reserved: int
+
+    @property
+    def tile_loop_active(self) -> bool:
+        return int(self.tile_count) != 0 or int(self.pipe_depth) != 0 or len(self.stages) != 0
+
+
+@dataclass(frozen=True)
+class _RelocView:
+    template_byte_offset: int
+    bo_slot: int
+    bo_byte_offset: int
+    width: int
+    kind: int
+    flags: int
+
+
+@dataclass(frozen=True)
+class _IoView:
+    direction: int
+    dtype: int
+    zp: int
+    ndim: int
+    arena_offset: int
+    byte_size: int
+    row_stride_bytes: int
+    scale: float
+    shape0: int
+    shape1: int
+    shape2: int
+    shape3: int
+    name: str
+    layout: int
+    prepack_kind: int
+    prepack_pad_value: int
+    prepack_flags: int
+
+
+class _LayerView:
+    """Internal OpRecord-backed layer view with legacy `LayerDesc`-compatible attributes."""
+
+    def __init__(
+        self,
+        *,
+        op_type: int,
+        act_type: int,
+        in_dtype: int,
+        w_dtype: int,
+        out_dtype: int,
+        flags: int,
+        in_h: int,
+        in_w: int,
+        in_c: int,
+        out_h: int,
+        out_w: int,
+        out_c: int,
+        m_padded: int,
+        n_padded: int,
+        k_padded: int,
+        kernel_packed: int,
+        in_arena_off: int,
+        in2_arena_off: int,
+        out_arena_off: int,
+        weight_pkg_off: int,
+        epilogue_pkg_off: int,
+        pads_packed: int,
+        clamp_min: int,
+        clamp_max: int,
+        in_zp: int,
+        out_zp: int,
+        reserved0: int,
+        reserved1: int,
+        reserved2: int,
+        reserved3: int,
+        reserved4: int,
+        reserved5: int,
+        input_slot: int = 0,
+        input2_slot: int = _V6_OP_RECORD_SLOT_NONE,
+        output_slot: int = 0,
+        weight_slot: int = 0,
+        epilogue_slot: int = 0,
+        reserved_slot: int = 0,
+        reserved_u16: int = 0,
+    ) -> None:
+        self.op_type = int(op_type)
+        self.act_type = int(act_type)
+        self.in_dtype = int(in_dtype)
+        self.w_dtype = int(w_dtype)
+        self.out_dtype = int(out_dtype)
+        self.flags = int(flags)
+        self.in_h = int(in_h)
+        self.in_w = int(in_w)
+        self.in_c = int(in_c)
+        self.out_h = int(out_h)
+        self.out_w = int(out_w)
+        self.out_c = int(out_c)
+        self.m_padded = int(m_padded)
+        self.n_padded = int(n_padded)
+        self.k_padded = int(k_padded)
+        self.kernel_packed = int(kernel_packed)
+        self.in_arena_off = int(in_arena_off)
+        self.in2_arena_off = int(in2_arena_off)
+        self.out_arena_off = int(out_arena_off)
+        self.weight_pkg_off = int(weight_pkg_off)
+        self.epilogue_pkg_off = int(epilogue_pkg_off)
+        self.pads_packed = int(pads_packed)
+        self.clamp_min = int(clamp_min)
+        self.clamp_max = int(clamp_max)
+        self.in_zp = int(in_zp)
+        self.out_zp = int(out_zp)
+        self.reserved0 = int(reserved0)
+        self.reserved1 = int(reserved1)
+        self.reserved2 = int(reserved2)
+        self.reserved3 = int(reserved3)
+        self.reserved4 = int(reserved4)
+        self.reserved5 = int(reserved5)
+        self.input_slot = int(input_slot)
+        self.input2_slot = int(input2_slot)
+        self.output_slot = int(output_slot)
+        self.weight_slot = int(weight_slot)
+        self.epilogue_slot = int(epilogue_slot)
+        self.reserved_slot = int(reserved_slot)
+        self.reserved_u16 = int(reserved_u16)
+
+    @property
+    def param0(self) -> int:
+        return self.reserved0
+
+    @property
+    def param1(self) -> int:
+        return self.reserved1
+
+    @property
+    def param2(self) -> int:
+        return self.reserved2
+
+    @property
+    def param3(self) -> int:
+        return self.reserved3
+
+    @property
+    def param4(self) -> int:
+        return self.reserved4
+
+    @property
+    def param5(self) -> int:
+        return self.reserved5
+
+    @property
+    def out_dtype_code(self) -> int:
+        return self.out_dtype & 0xFF
+
+    @property
+    def quant_scheme_code(self) -> int:
+        return (self.out_dtype >> 8) & 0x07
+
+    @property
+    def in_onchip(self) -> bool:
+        return (self.out_dtype & _V6_LAYER_SPACE_IN_ONCHIP) != 0
+
+    @property
+    def in2_onchip(self) -> bool:
+        return (self.out_dtype & _V6_LAYER_SPACE_IN2_ONCHIP) != 0
+
+    @property
+    def out_onchip(self) -> bool:
+        return (self.out_dtype & _V6_LAYER_SPACE_OUT_ONCHIP) != 0
+
+    @property
+    def in2_dtype_code(self) -> int:
+        return int(DType.UINT8) if (self.reserved5 & int(SUBFLAG_IN2_UINT8)) else int(DType.INT8)
+
+    @property
+    def in_zp_val(self) -> int:
+        return _v6_from_s8_for_dtype(self.in_zp, self.in_dtype)
+
+    @property
+    def out_zp_val(self) -> int:
+        return _v6_from_s8_for_dtype(self.out_zp, self.out_dtype_code)
+
+    @property
+    def in2_zp_val(self) -> int:
+        return _v6_from_s8_for_dtype(self.reserved2, self.in2_dtype_code)
+
+    @property
+    def aux_u16(self) -> int:
+        return (self.reserved3 & 0xFF) | ((self.reserved4 & 0xFF) << 8)
+
+    def unpack_kernel(self) -> tuple[int, int, int, int]:
+        kh = (int(self.kernel_packed) >> 12) & 0xF
+        kw = (int(self.kernel_packed) >> 8) & 0xF
+        sh = (int(self.kernel_packed) >> 4) & 0xF
+        sw = int(self.kernel_packed) & 0xF
+        if int(self.op_type) in (
+            int(OpType.CONV2D),
+            int(OpType.DEPTHWISE_CONV2D),
+            int(OpType.MAXPOOL2D),
+            int(OpType.AVGPOOL2D),
+        ):
+            hi = int(self.reserved1) & 0xFF
+            kh |= ((hi >> 7) & 1) << 4
+            kw |= ((hi >> 6) & 1) << 4
+            sh |= ((hi >> 5) & 1) << 4
+            sw |= ((hi >> 4) & 1) << 4
+        return kh, kw, sh, sw
+
+    def __repr__(self) -> str:
+        return (
+            f"_LayerView(op_type={self.op_type}, flags={self.flags}, "
+            f"in=({self.in_h},{self.in_w},{self.in_c}), out=({self.out_h},{self.out_w},{self.out_c}), "
+            f"padded=({self.m_padded},{self.n_padded},{self.k_padded}))"
+        )
+
+
+class _HeaderView:
+    """Neutral v6 compatibility view synthesized from the v6 plan/constants metadata."""
+
+    def __init__(
+        self,
+        *,
+        flags: int,
+        num_layers: int,
+        arena_bytes: int,
+        input_offset: int,
+        input_bytes: int,
+        output_offset: int,
+        output_bytes: int,
+        tile_m: int,
+        tile_n: int,
+        tile_k: int,
+        reserved_u8: int,
+        input_dtype: int,
+        output_dtype: int,
+        input_zp: int,
+        output_zp: int,
+        weights_offset: int,
+        weights_bytes: int,
+        epilogue_offset: int,
+        epilogue_bytes: int,
+        payload_crc32: int,
+        required_onchip_bytes: int,
+        required_onchip_kb: int,
+        onchip_arena_bytes: int,
+        required_features_mask: int,
+        constants_offset: int,
+        constants_bytes: int,
+    ) -> None:
+        self.magic = _V6_PKG_MAGIC
+        self.abi_version = _V6_PKG_ABI_VERSION
+        self.flags = int(flags) & 0xFFFFFFFF
+        self.num_layers = int(num_layers)
+        self.arena_bytes = int(arena_bytes)
+        self.input_offset = int(input_offset)
+        self.input_bytes = int(input_bytes)
+        self.output_offset = int(output_offset)
+        self.output_bytes = int(output_bytes)
+        self.tile_m = int(tile_m)
+        self.tile_n = int(tile_n)
+        self.tile_k = int(tile_k)
+        self.reserved_u8 = int(reserved_u8) & 0xFF
+        self.input_dtype = int(input_dtype)
+        self.output_dtype = int(output_dtype)
+        self.input_zp = int(input_zp)
+        self.output_zp = int(output_zp)
+        self.weights_offset = int(weights_offset)
+        self.weights_bytes = int(weights_bytes)
+        self.epilogue_offset = int(epilogue_offset)
+        self.epilogue_bytes = int(epilogue_bytes)
+        self.payload_crc32 = int(payload_crc32)
+        self.layers_offset = _V6_PKG_HEADER_BYTES
+        self.required_onchip_bytes = int(required_onchip_bytes)
+        self.required_onchip_kb = int(required_onchip_kb)
+        self.onchip_arena_bytes = int(onchip_arena_bytes)
+        self.required_features_mask = int(required_features_mask) & 0xFF
+        self.constants_offset = int(constants_offset)
+        self.constants_bytes = int(constants_bytes)
+
+    @property
+    def required_features(self) -> HWFeature:
+        return HWFeature.parse(self.required_features_mask)
+
+    @property
+    def simd_k(self) -> int:
+        return (self.flags >> 8) & 0xFF
+
+    @property
+    def num_io_bindings(self) -> int:
+        return int(self.reserved_u8) & 0xFF
+
+    def __repr__(self) -> str:
+        return (
+            f"_HeaderView(abi_version={self.abi_version}, num_layers={self.num_layers}, "
+            f"arena_bytes={self.arena_bytes}, tile=({self.tile_m},{self.tile_n},{self.tile_k}), "
+            f"weights_offset={self.weights_offset}, epilogue_offset={self.epilogue_offset})"
+        )
+
+
+@dataclass(frozen=True)
+class _ParsedV6Package:
+    pkg_header: _PkgV6HeaderView
+    hw_geometry: _HwGeometryView
+    section_entries: tuple[_SectionEntryView, ...]
+    sections: dict[int, bytes]
+    plan_header: _PlanHeaderView
+    tensors: tuple[_TensorView, ...]
+    steps: tuple[_StepView, ...]
+    buffers: tuple[_BufferView, ...]
+    relocs: tuple[_RelocView, ...]
+    names: tuple[str, ...]
+    templates: bytes
+    constants: bytes
+    constants_header: _ConstantsHeaderView
+    op_record_views: tuple[_LayerView, ...]
+    io_bindings: tuple[_IoView, ...]
+    weights_mv: memoryview
+    epilogue_mv: memoryview
+
+
+def _v6_from_s8_for_dtype(val: int, dt_code: int) -> int:
+    if (int(dt_code) & 0xFF) == int(DType.UINT8):
+        return int(val) & 0xFF
+    return _s8_from_byte(val)
+
+
+def _v6_parse_u32_section(data: bytes, fmt: str, size: int, name: str) -> tuple[int, ...]:
+    if len(data) % size != 0:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"{name} length {len(data)} is not a multiple of {size}",
+            section=name,
+            size=len(data),
+        )
+    count = len(data) // size
+    if count == 0:
+        return ()
+    return tuple(int(v) for v in struct.unpack_from(f"<{count}{fmt}", data, 0))
+
 
 def _unpack_pads(pads_packed: int) -> tuple[int, int, int, int]:
     pad_t = (pads_packed >> 24) & 0xFF
@@ -80,6 +736,8 @@ def _unpack_pads(pads_packed: int) -> tuple[int, int, int, int]:
 def _s8_from_byte(val: int) -> int:
     b = int(val) & 0xFF
     return b - 256 if b >= 128 else b
+
+
 def _np_dt(dt_code: int) -> np.dtype:
     code = int(dt_code) & 0xFF
     if code == int(DType.UINT8):
@@ -87,6 +745,1563 @@ def _np_dt(dt_code: int) -> np.dtype:
     if code == int(DType.INT32):
         return np.dtype(np.int32)
     return np.dtype(np.int8)
+
+
+# Clean-Room v6 Package Parser ---------------------------------------------------------------------
+
+def _v6_parse_hw_geometry(raw: bytes) -> _HwGeometryView:
+    vals = struct.unpack_from(_V6_HW_GEOMETRY_FMT, raw, 0)
+    tile_m, tile_n, tile_k, simd_k, lanes_n, dma_bus_width, onchip_arena_bytes, reserved = vals[:8]
+    stored_hash = int(vals[8])
+    if int(reserved) != 0:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "hw_geometry reserved field must be zero")
+    computed_hash = _v6_hw_geometry_hash(
+        (tile_m, tile_n, tile_k, simd_k, lanes_n, dma_bus_width, onchip_arena_bytes)
+    )
+    if stored_hash != computed_hash:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"hw_geometry hash mismatch: stored 0x{stored_hash:016X} computed 0x{computed_hash:016X}",
+            stored_hash=stored_hash,
+            computed_hash=computed_hash,
+        )
+    return _HwGeometryView(
+        tile_m=int(tile_m),
+        tile_n=int(tile_n),
+        tile_k=int(tile_k),
+        simd_k=int(simd_k),
+        lanes_n=int(lanes_n),
+        dma_bus_width=int(dma_bus_width),
+        onchip_arena_bytes=int(onchip_arena_bytes),
+        reserved=int(reserved),
+        hash=stored_hash,
+    )
+
+
+def _v6_parse_section_entries(raw: bytes, pkg_header: _PkgV6HeaderView) -> tuple[_SectionEntryView, ...]:
+    dir_offset = int(pkg_header.directory_offset)
+    entry_size = int(pkg_header.directory_entry_size)
+    section_count = int(pkg_header.section_count)
+    total_size = int(pkg_header.total_size)
+    dir_end = dir_offset + section_count * entry_size
+    if dir_end > total_size:
+        _v6_fail(
+            LITENPU_ERR_BOUNDS,
+            f"section directory end {dir_end} exceeds package total_size {total_size}",
+            directory_end=dir_end,
+            total_size=total_size,
+        )
+    entries: list[_SectionEntryView] = []
+    for idx in range(section_count):
+        off = dir_offset + idx * entry_size
+        vals = struct.unpack_from(_V6_SECTION_ENTRY_FMT, raw, off)
+        sid, flags, sec_off, sec_size, alignment, crc, reserved, fnv_hash = vals
+        if int(reserved) != 0:
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, "section entry reserved must be zero", index=idx)
+        if int(flags) & ~1:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                "section entry has unknown flag bits",
+                index=idx,
+                flags=int(flags),
+            )
+        align = int(alignment)
+        if align == 0 or (align & (align - 1)) != 0:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"section entry alignment {align} is not a positive power of two",
+                index=idx,
+            )
+        if align > _V6_PKG_ALIGNMENT:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"section entry alignment {align} exceeds package alignment {_V6_PKG_ALIGNMENT}",
+                index=idx,
+            )
+        if int(sec_off) < dir_end:
+            _v6_fail(
+                LITENPU_ERR_BOUNDS,
+                f"section offset {sec_off} overlaps header/directory (< {dir_end})",
+                index=idx,
+                offset=int(sec_off),
+                directory_end=dir_end,
+            )
+        if (int(sec_off) % align) != 0:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"section offset {sec_off} is not aligned to {align}",
+                index=idx,
+                offset=int(sec_off),
+                alignment=align,
+            )
+        if int(sec_off) + int(sec_size) > total_size:
+            _v6_fail(
+                LITENPU_ERR_BOUNDS,
+                f"section [{sec_off},{int(sec_off) + int(sec_size)}) exceeds total_size {total_size}",
+                index=idx,
+                offset=int(sec_off),
+                size=int(sec_size),
+                total_size=total_size,
+            )
+        if int(sid) not in _V6_SECTION_IDS:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"unsupported section_id {int(sid)}",
+                index=idx,
+                section_id=int(sid),
+            )
+        entries.append(
+            _SectionEntryView(
+                section_id=int(sid),
+                flags=int(flags),
+                offset=int(sec_off),
+                size=int(sec_size),
+                alignment=align,
+                crc32=int(crc),
+                reserved=int(reserved),
+                hash=int(fnv_hash),
+            )
+        )
+
+    exec_plan_entries = [e for e in entries if e.section_id == _V6_SECTION_EXEC_PLAN]
+    if len(exec_plan_entries) != 1:
+        _v6_fail(
+            LITENPU_ERR_PLAN_COUNT,
+            f"v6 package must contain exactly one EXEC_PLAN section, found {len(exec_plan_entries)}",
+            exec_plan_count=len(exec_plan_entries),
+        )
+    seen_ids: dict[int, int] = {}
+    for idx, entry in enumerate(entries):
+        if entry.section_id in seen_ids:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"duplicate section_id {entry.section_id}",
+                section_id=entry.section_id,
+                first_index=seen_ids[entry.section_id],
+                second_index=idx,
+            )
+        seen_ids[entry.section_id] = idx
+    missing = sorted(_V6_REQUIRED_SECTIONS - set(seen_ids))
+    if missing:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"missing required v6 sections: {missing}", missing=missing)
+    nonempty = sorted(
+        (e.offset, e.offset + e.size, e.section_id) for e in entries if e.size > 0
+    )
+    for pos in range(1, len(nonempty)):
+        prev_off, prev_end, prev_id = nonempty[pos - 1]
+        cur_off, cur_end, cur_id = nonempty[pos]
+        if cur_off < prev_end:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"overlapping sections {prev_id} [{prev_off},{prev_end}) and "
+                f"{cur_id} [{cur_off},{cur_end})",
+                section_a=prev_id,
+                section_b=cur_id,
+            )
+    return tuple(entries)
+
+
+def _v6_parse_plan_header(exec_plan_payload: bytes) -> _PlanHeaderView:
+    if len(exec_plan_payload) != _V6_PLAN_HEADER_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"EXEC_PLAN payload must be {_V6_PLAN_HEADER_BYTES} bytes, got {len(exec_plan_payload)}",
+            size=len(exec_plan_payload),
+        )
+    vals = struct.unpack(_V6_PLAN_HEADER_FMT, exec_plan_payload)
+    header = _PlanHeaderView(
+        schema_version=int(vals[0]),
+        flags=int(vals[1]),
+        tensor_count=int(vals[2]),
+        step_count=int(vals[3]),
+        buffer_count=int(vals[4]),
+        template_count=int(vals[5]),
+        reloc_count=int(vals[6]),
+        name_count=int(vals[7]),
+        waits_count=int(vals[8]),
+        access_count=int(vals[9]),
+        stage_count=int(vals[10]),
+        num_io=int(vals[11]),
+        tensor_section_id=int(vals[12]),
+        step_section_id=int(vals[13]),
+        buffer_section_id=int(vals[14]),
+        template_section_id=int(vals[15]),
+        reloc_section_id=int(vals[16]),
+        name_section_id=int(vals[17]),
+        constant_section_id=int(vals[18]),
+        exec_plan_section_id=int(vals[19]),
+        num_inputs=int(vals[20]),
+        num_outputs=int(vals[21]),
+        total_arena_bytes=int(vals[22]),
+        total_onchip_bytes=int(vals[23]),
+        constant_bytes=int(vals[24]),
+        workspace_bytes=int(vals[25]),
+        max_pipe_depth=int(vals[26]),
+        tile_count_total=int(vals[27]),
+        diagnostics_flags=int(vals[28]),
+        source_op_count=int(vals[29]),
+        reserved=int(vals[30]),
+    )
+    if header.schema_version != _V6_PLAN_SCHEMA_VERSION:
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"unsupported plan schema_version {header.schema_version}",
+            schema_version=header.schema_version,
+        )
+    if header.flags != 0:
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            "plan header flags must be zero",
+            flags=header.flags,
+        )
+    if (
+        header.tensor_section_id != _V6_SECTION_TENSORS
+        or header.step_section_id != _V6_SECTION_STEPS
+        or header.buffer_section_id != _V6_SECTION_BUFFERS
+        or header.template_section_id != _V6_SECTION_TEMPLATES
+        or header.reloc_section_id != _V6_SECTION_RELOCS
+        or header.name_section_id != _V6_SECTION_NAMES
+        or header.constant_section_id != _V6_SECTION_CONSTANTS
+        or header.exec_plan_section_id != _V6_SECTION_EXEC_PLAN
+    ):
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "plan header section id mismatch")
+    if header.reserved != 0:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, "plan header reserved must be zero")
+    limit_checks = (
+        ("tensor_count", header.tensor_count, _V6_MAX_TENSORS),
+        ("step_count", header.step_count, _V6_MAX_STEPS),
+        ("buffer_count", header.buffer_count, _V6_MAX_BUFFERS),
+        ("template_count", header.template_count, _V6_MAX_TEMPLATES),
+        ("reloc_count", header.reloc_count, _V6_MAX_RELOCS),
+        ("name_count", header.name_count, _V6_MAX_NAME_COUNT),
+        ("waits_count", header.waits_count, _V6_MAX_STEPS * _V6_MAX_WAITS_PER_STEP),
+        (
+            "access_count",
+            header.access_count,
+            _V6_MAX_STEPS * (_V6_MAX_ACCESS_PER_STEP + _V6_MAX_TILE_STAGES * _V6_MAX_STAGE_ACCESS),
+        ),
+        ("stage_count", header.stage_count, _V6_MAX_STEPS * _V6_MAX_TILE_STAGES),
+    )
+    for field_name, value, maximum in limit_checks:
+        if int(value) > int(maximum):
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"plan header {field_name} {value} exceeds limit {maximum}",
+                field=field_name,
+                value=int(value),
+                limit=int(maximum),
+            )
+    if header.num_io > _V6_MAX_IO:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, f"plan header num_io {header.num_io} exceeds LP_MAX_IO")
+    if header.num_inputs + header.num_outputs > _V6_MAX_IO:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, "plan header num_inputs+num_outputs exceeds LP_MAX_IO")
+    if header.source_op_count > _V6_MAX_SOURCE_OPS + 1:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, "plan header source_op_count exceeds LP_MAX_SOURCE_OPS")
+    return header
+
+
+def _v6_parse_buffers(data: bytes, count: int) -> tuple[_BufferView, ...]:
+    if count > _V6_MAX_BUFFERS:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "buffer_count exceeds LP_MAX_BUFFERS", count=count)
+    if len(data) != count * _V6_BUFFER_SLOT_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            "BUFFERS section size does not match buffer_count",
+            count=count,
+            size=len(data),
+        )
+    out: list[_BufferView] = []
+    for idx in range(count):
+        off = idx * _V6_BUFFER_SLOT_BYTES
+        slot, flags, owner_class, copies, reserved0, size, alignment, reserved1 = struct.unpack_from(
+            _V6_BUFFER_SLOT_FMT, data, off
+        )
+        if int(slot) != idx:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"buffer slot {slot} at index {idx} must use sequential slot == index",
+                index=idx,
+                slot=int(slot),
+            )
+        if int(copies) < 1:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"buffer slot {idx} copies must be >= 1", slot=idx)
+        if int(owner_class) not in _V6_VALID_BUFFER_OWNERS:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"buffer slot {idx} has unknown owner_class {int(owner_class)}",
+                slot=idx,
+            )
+        if int(alignment) != 0 and (int(alignment) & (int(alignment) - 1)) != 0:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"buffer slot {idx} alignment must be power of two",
+                slot=idx,
+            )
+        if int(flags) != 0:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"buffer slot {idx} flags must be zero",
+                slot=idx,
+                flags=int(flags),
+            )
+        if int(reserved0) != 0 or int(reserved1) != 0:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"buffer slot {idx} reserved fields must be zero", slot=idx)
+        out.append(
+            _BufferView(
+                slot=int(slot),
+                flags=int(flags),
+                owner_class=int(owner_class),
+                copies=int(copies),
+                size=int(size),
+                alignment=int(alignment),
+                reserved0=int(reserved0),
+                reserved1=int(reserved1),
+            )
+        )
+    return tuple(out)
+
+
+def _v6_parse_names(data: bytes, count: int) -> tuple[str, ...]:
+    if count > _V6_MAX_NAME_COUNT:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "name_count exceeds LP_MAX_NAME_COUNT", count=count)
+    if len(data) > _V6_MAX_NAMES_BYTES:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "NAMES section exceeds LP_MAX_NAMES_BYTES", size=len(data))
+    names: list[str] = []
+    offset = 0
+    for idx in range(count):
+        if offset + 4 > len(data):
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                "NAMES section truncated in length prefix",
+                index=idx,
+                offset=offset,
+            )
+        (length,) = struct.unpack_from("<I", data, offset)
+        offset += 4
+        if length > _V6_MAX_NAME_BYTES:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                "NAMES entry exceeds LP_MAX_NAME_BYTES",
+                index=idx,
+                length=int(length),
+            )
+        if offset + length > len(data):
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                "NAMES section truncated in string bytes",
+                index=idx,
+                offset=offset,
+            )
+        try:
+            name = data[offset:offset + length].decode("utf-8")
+        except UnicodeDecodeError as exc:
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, "NAMES entry is not valid UTF-8", index=idx, error=str(exc))
+        if "\x00" in name:
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, "NAMES entry contains NUL", index=idx)
+        names.append(name)
+        offset += length
+    if offset != len(data):
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            "NAMES section has trailing bytes",
+            consumed=offset,
+            size=len(data),
+        )
+    return tuple(names)
+
+
+def _v6_validate_tensor_quant(
+    idx: int,
+    *,
+    dtype: int,
+    ndim: int,
+    dims: tuple[int, ...],
+    mode: int,
+    flags: int,
+    reserved0: int,
+    zero_point: int,
+    scale_ref: int,
+    scale_count: int,
+    channel_offset: int,
+    group_size: int,
+    group_scale_ref: int,
+    zp_ref: int,
+    constants_len: int,
+) -> None:
+    """Mirror frozen schema/loader tensor quant hardening."""
+    if int(flags) != 0:
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            "tensor quant flags must be zero",
+            index=idx,
+            flags=int(flags),
+        )
+    if int(reserved0) != 0:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, "tensor quant reserved0 must be zero", index=idx)
+    mode = int(mode)
+    if mode not in _V6_VALID_QUANT_MODES:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} has unknown quant mode {mode}", index=idx)
+    if int(group_size) != 0 and int(group_size) not in LOWBIT_GROUP_SIZES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"tensor {idx} quant group_size {int(group_size)} invalid",
+            index=idx,
+        )
+    if mode == _V6_QUANT_MODE_NONE:
+        if (
+            int(scale_ref) != 0 or int(scale_count) != 0 or int(group_size) != 0 or
+            int(group_scale_ref) != 0 or int(zp_ref) != 0 or int(zero_point) != 0
+        ):
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor {idx} quant mode NONE requires zero quant fields",
+                index=idx,
+            )
+        return
+    if int(dtype) in (int(DType.FP16), int(DType.BF16), int(DType.FP32)):
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"tensor {idx} quantized mode {mode} invalid for float dtype {int(dtype)}",
+            index=idx,
+        )
+    if int(scale_count) < 1:
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"tensor {idx} quantized mode requires scale_count >= 1",
+            index=idx,
+        )
+    scale_end = int(scale_ref) + 4 * int(scale_count)
+    if scale_end > int(constants_len):
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"tensor {idx} quant scale range exceeds CONSTANTS",
+            index=idx,
+        )
+    if mode == _V6_QUANT_MODE_GROUP_SYM:
+        if int(group_size) == 0:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} GROUP_SYM requires group_size", index=idx)
+        if int(dtype) not in (int(DType.INT4), int(DType.UINT4)):
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor {idx} GROUP_SYM requires INT4/UINT4 dtype",
+                index=idx,
+            )
+        if int(group_scale_ref) + 4 > int(constants_len):
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor {idx} quant group_scale_ref range exceeds CONSTANTS",
+                index=idx,
+            )
+    else:
+        if int(group_size) != 0 or int(group_scale_ref) != 0:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor {idx} quant mode {mode} requires zero group fields",
+                index=idx,
+            )
+        if mode in (_V6_QUANT_MODE_PER_TENSOR_AFFINE, _V6_QUANT_MODE_PER_TENSOR_SYM):
+            if int(scale_count) != 1:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"tensor {idx} per-tensor quant requires scale_count == 1",
+                    index=idx,
+                )
+        if mode == _V6_QUANT_MODE_PER_CHANNEL_SYM:
+            d0 = int(dims[0]) if int(ndim) >= 1 else 0
+            if 1 <= int(ndim) <= 6 and d0 > 0:
+                if int(channel_offset) > d0 or int(scale_count) > d0 - int(channel_offset):
+                    _v6_fail(
+                        LITENPU_ERR_BAD_PLAN,
+                        f"tensor {idx} PER_CHANNEL_SYM channel range exceeds dims[0]",
+                        index=idx,
+                    )
+        if mode in (_V6_QUANT_MODE_PER_TENSOR_SYM, _V6_QUANT_MODE_PER_CHANNEL_SYM):
+            if int(zero_point) != 0:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"tensor {idx} symmetric quant requires zero_point == 0",
+                    index=idx,
+                )
+    if int(zp_ref) >= int(constants_len):
+        _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} quant zp_ref exceeds CONSTANTS", index=idx)
+    if mode != _V6_QUANT_MODE_GROUP_SYM and int(zp_ref) + int(scale_count) > int(constants_len):
+        _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} quant zp range exceeds CONSTANTS", index=idx)
+    zp = int(zero_point)
+    if int(dtype) == int(DType.INT8):
+        if not (-128 <= zp <= 127):
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} INT8 zero_point out of range", index=idx)
+    elif int(dtype) == int(DType.UINT8):
+        if not (0 <= zp <= 255):
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} UINT8 zero_point out of range", index=idx)
+    elif int(dtype) == int(DType.INT4):
+        if not (-8 <= zp <= 7):
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} INT4 zero_point out of range", index=idx)
+    elif int(dtype) == int(DType.UINT4):
+        if not (0 <= zp <= 15):
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} UINT4 zero_point out of range", index=idx)
+
+
+def _v6_parse_tensors(
+    data: bytes,
+    count: int,
+    *,
+    buffers: tuple[_BufferView, ...],
+    names: tuple[str, ...],
+    constants_len: int,
+    source_op_count: int,
+) -> tuple[_TensorView, ...]:
+    if count > _V6_MAX_TENSORS:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "tensor_count exceeds LP_MAX_TENSORS", count=count)
+    if len(data) != count * _V6_TENSOR_DESC_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            "TENSORS section size does not match tensor_count",
+            count=count,
+            size=len(data),
+        )
+    out: list[_TensorView] = []
+    for idx in range(count):
+        off = idx * _V6_TENSOR_DESC_BYTES
+        raw = data[off:off + _V6_TENSOR_DESC_BYTES]
+        (
+            _addr,
+            offset_bytes,
+            row_stride_bytes,
+            valid_m,
+            valid_n,
+            valid_k,
+            dtype,
+            layout_kind,
+            ndim,
+            span_count,
+        ) = struct.unpack_from(_V6_TENSOR_TOP_FMT, raw, 0)
+        quant = struct.unpack_from(_V6_QUANT_DESC_FMT, raw, 32)
+        (
+            q_mode,
+            q_flags,
+            q_reserved0,
+            q_zero_point,
+            q_scale_ref,
+            q_scale_count,
+            q_channel_offset,
+            q_group,
+            q_gs_ref,
+            q_zp_ref,
+        ) = quant
+        flags, source_op_index, name_ref = struct.unpack_from("<IHH", raw, 64)
+        dims = struct.unpack_from("<6I", raw, 72)
+        elem_strides = struct.unpack_from("<6I", raw, 96)
+        byte_strides = struct.unpack_from("<6I", raw, 120)
+        if int(ndim) > 6:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} ndim {ndim} exceeds LP_MAX_DIMS", index=idx)
+        if int(flags) != 0:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor {idx} flags must be zero",
+                index=idx,
+                flags=int(flags),
+            )
+        if int(layout_kind) not in _V6_VALID_LAYOUT_KINDS:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor {idx} has unknown layout_kind {int(layout_kind)}",
+                index=idx,
+            )
+        if int(dtype) not in _V6_VALID_DTYPE_CODES:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor {idx} has unknown dtype {int(dtype)}", index=idx)
+        if int(span_count) > 4:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor {idx} span_count {int(span_count)} exceeds LP_MAX_SPANS",
+                index=idx,
+            )
+        spans: list[tuple[int, int, int, int, int]] = []
+        for sidx in range(int(span_count)):
+            sp_raw = raw[144 + sidx * 16:144 + (sidx + 1) * 16]
+            bslot, sflags, soff, slen, sres = struct.unpack(_V6_MEMORY_SPAN_FMT, sp_raw)
+            if int(sflags) != 0:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    "memory span flags must be zero",
+                    index=idx,
+                    span=sidx,
+                    flags=int(sflags),
+                )
+            if int(sres) != 0:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, "memory span reserved must be zero", index=idx, span=sidx)
+            if int(bslot) >= len(buffers):
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"tensor {idx} span {sidx} buffer_slot={int(bslot)} out of range",
+                    index=idx,
+                    span=sidx,
+                )
+            slot_size = int(buffers[int(bslot)].size)
+            end = int(soff) + int(slen)
+            if end > slot_size:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"tensor {idx} span {sidx} exceeds buffer_slot={int(bslot)} size",
+                    index=idx,
+                    span=sidx,
+                    buffer_slot=int(bslot),
+                )
+            if int(offset_bytes) > slot_size:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"tensor {idx} offset_bytes exceeds buffer_slot={int(bslot)} size",
+                    index=idx,
+                    span=sidx,
+                    buffer_slot=int(bslot),
+                    offset_bytes=int(offset_bytes),
+                    buffer_size=slot_size,
+                )
+            spans.append((int(bslot), int(sflags), int(soff), int(slen), int(sres)))
+        if int(layout_kind) == 3 and int(span_count) == 0:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor {idx} ONCHIP layout requires at least one span",
+                index=idx,
+                span_count=0,
+            )
+        _v6_validate_tensor_quant(
+            idx,
+            dtype=int(dtype),
+            ndim=int(ndim),
+            dims=tuple(int(v) for v in dims),
+            mode=int(q_mode),
+            flags=int(q_flags),
+            reserved0=int(q_reserved0),
+            zero_point=int(q_zero_point),
+            scale_ref=int(q_scale_ref),
+            scale_count=int(q_scale_count),
+            channel_offset=int(q_channel_offset),
+            group_size=int(q_group),
+            group_scale_ref=int(q_gs_ref),
+            zp_ref=int(q_zp_ref),
+            constants_len=constants_len,
+        )
+        if int(source_op_index) != 0xFFFF:
+            if int(source_op_index) > _V6_MAX_SOURCE_OPS:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"tensor[{idx}] source_op_index out of range")
+            if source_op_count > 0 and int(source_op_index) >= source_op_count:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"tensor[{idx}] source_op_index {int(source_op_index)} exceeds source_op_count",
+                )
+        if int(name_ref) != 0xFFFF and int(name_ref) >= len(names):
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"tensor[{idx}] name_ref {int(name_ref)} out of range",
+            )
+        out.append(
+            _TensorView(
+                offset_bytes=int(offset_bytes),
+                row_stride_bytes=int(row_stride_bytes),
+                valid_m=int(valid_m),
+                valid_n=int(valid_n),
+                valid_k=int(valid_k),
+                dtype=int(dtype),
+                layout_kind=int(layout_kind),
+                ndim=int(ndim),
+                quant_mode=int(q_mode),
+                zero_point=int(q_zero_point),
+                flags=int(flags),
+                source_op_index=int(source_op_index),
+                name_ref=int(name_ref),
+                dims=tuple(int(v) for v in dims),
+                elem_strides=tuple(int(v) for v in elem_strides),
+                byte_strides=tuple(int(v) for v in byte_strides),
+                spans=tuple(spans),
+            )
+        )
+    return tuple(out)
+
+
+def _v6_validate_access_entry(
+    access: tuple[int, int, int, int, int, int],
+    buffers: tuple[_BufferView, ...],
+    *,
+    owner: str,
+    index: int,
+    is_stage: bool,
+) -> None:
+    bslot, mode, flags, byte_offset, byte_len, reserved = (int(v) for v in access)
+    if mode not in _V6_VALID_ACCESS_MODES:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, f"{owner} index {index} invalid access mode {mode}")
+    if reserved != 0:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, f"{owner} index {index} access reserved field must be zero")
+    if flags < 0 or flags > 0xFF:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, f"{owner} index {index} access flags out of u8 range")
+    if not is_stage and flags != 0:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, f"{owner} index {index} step access flags must be zero")
+    if bslot >= len(buffers):
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"{owner} index {index} buffer_slot={bslot} out of range",
+        )
+    if is_stage:
+        copy_index = (flags >> 0) & 0xFF
+        if copy_index >= int(buffers[bslot].copies):
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"{owner} index {index} copy_index={copy_index} out of range for buffer_slot={bslot}",
+            )
+    if byte_offset < 0 or byte_offset + byte_len > int(buffers[bslot].size):
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"{owner} index {index} access interval [{byte_offset},{byte_offset + byte_len}) "
+            f"exceeds buffer_slot={bslot} size {int(buffers[bslot].size)}",
+        )
+
+
+def _v6_parse_steps(
+    data: bytes,
+    plan_header: _PlanHeaderView,
+    *,
+    buffers: tuple[_BufferView, ...],
+    names: tuple[str, ...],
+    tensor_count: int,
+    constants: bytes,
+    templates_len: int,
+) -> tuple[_StepView, ...]:
+    step_count = int(plan_header.step_count)
+    waits_count = int(plan_header.waits_count)
+    access_count = int(plan_header.access_count)
+    stage_count = int(plan_header.stage_count)
+    if step_count > _V6_MAX_STEPS:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "step_count exceeds LP_MAX_STEPS", count=step_count)
+    expected = (
+        step_count * _V6_STEP_BYTES
+        + waits_count * 4
+        + access_count * _V6_ACCESS_BYTES
+        + stage_count * _V6_TILE_STAGE_BYTES
+    )
+    if len(data) != expected:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            "STEPS section size does not match counts",
+            size=len(data),
+            expected=expected,
+        )
+    steps_off = 0
+    waits_off = steps_off + step_count * _V6_STEP_BYTES
+    access_off = waits_off + waits_count * 4
+    stage_off = access_off + access_count * _V6_ACCESS_BYTES
+
+    waits_pool = tuple(
+        int(struct.unpack_from("<I", data, waits_off + 4 * i)[0]) for i in range(waits_count)
+    )
+    access_pool: list[tuple[int, int, int, int, int, int]] = []
+    for i in range(access_count):
+        off = access_off + i * _V6_ACCESS_BYTES
+        vals = struct.unpack_from(_V6_ACCESS_FMT, data, off)
+        access_pool.append(tuple(int(v) for v in vals))
+    stage_pool: list[tuple[int, int, int, int]] = []
+    for i in range(stage_count):
+        off = stage_off + i * _V6_TILE_STAGE_BYTES
+        engine_id, lag, res0, a_off, a_cnt, res1 = struct.unpack_from(_V6_TILE_STAGE_FMT, data, off)
+        if int(res0) != 0 or int(res1) != 0:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "tile stage reserved fields must be zero", stage=i)
+        if int(a_off) > access_count or int(a_cnt) > access_count - int(a_off):
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                "tile stage access range out of pool bounds",
+                stage=i,
+                offset=int(a_off),
+                count=int(a_cnt),
+            )
+        if int(a_cnt) > _V6_MAX_STAGE_ACCESS:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "tile stage access count exceeds limit", stage=i)
+        stage_pool.append((int(engine_id), int(lag), int(a_off), int(a_cnt)))
+
+    out: list[_StepView] = []
+    constants_len = len(constants)
+    for i in range(step_count):
+        off = steps_off + i * _V6_STEP_BYTES
+        (
+            kind,
+            engine_id,
+            flags,
+            payload_kind,
+            source_op_index,
+            name_ref,
+            waits_offset,
+            waits_count_s,
+            access_offset,
+            access_count_s,
+            payload_offset,
+            payload_size,
+            template_offset,
+            template_size,
+        ) = struct.unpack_from(_V6_STEP_FMT, data, off)
+        (
+            tile_count,
+            pipe_depth,
+            tl_res0,
+            stage_offset,
+            stage_count_s,
+            tl_res1,
+        ) = struct.unpack_from(_V6_TILE_LOOP_FMT, data, off + 40)
+        (reserved,) = struct.unpack_from("<I", data, off + 52)
+        if int(tl_res0) != 0 or int(tl_res1) != 0:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "tile_loop reserved fields must be zero", step=i)
+        if int(kind) not in _V6_VALID_STEP_KINDS:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} has unknown kind {int(kind)}", step=i)
+        if int(engine_id) not in _V6_VALID_ENGINE_IDS:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} has unknown engine_id {int(engine_id)}", step=i)
+        if int(payload_kind) not in _V6_VALID_PAYLOAD_KINDS:
+            _v6_fail(
+                LITENPU_ERR_BAD_PLAN,
+                f"step {i} has unknown payload_kind {int(payload_kind)}",
+                step=i,
+            )
+        if int(flags) & ~1:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} has reserved step flag bits set", step=i)
+        if int(reserved) != 0:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} reserved must be zero", step=i)
+        if int(waits_offset) > waits_count or int(waits_count_s) > waits_count - int(waits_offset):
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "step waits range out of pool bounds", step=i)
+        if int(access_offset) > access_count or int(access_count_s) > access_count - int(access_offset):
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "step access range out of pool bounds", step=i)
+        if int(stage_offset) > stage_count or int(stage_count_s) > stage_count - int(stage_offset):
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "step tile stage range out of pool bounds", step=i)
+        if int(stage_count_s) > _V6_MAX_TILE_STAGES:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "step tile stage count exceeds limit", step=i)
+        if int(waits_count_s) > _V6_MAX_WAITS_PER_STEP:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "step waits count exceeds limit", step=i)
+        if int(access_count_s) > _V6_MAX_ACCESS_PER_STEP:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, "step access count exceeds limit", step=i)
+        if int(source_op_index) != 0xFFFF:
+            if int(source_op_index) > _V6_MAX_SOURCE_OPS:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"step[{i}] source_op_index out of range")
+            if int(plan_header.source_op_count) > 0 and int(source_op_index) >= int(plan_header.source_op_count):
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"step[{i}] source_op_index {int(source_op_index)} exceeds source_op_count",
+                )
+        if int(name_ref) != 0xFFFF and int(name_ref) >= len(names):
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"step[{i}] name_ref {int(name_ref)} out of range")
+        waits_on = waits_pool[int(waits_offset):int(waits_offset) + int(waits_count_s)]
+        for w in waits_on:
+            if w >= i:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"waits_on step {i} references non-prior step {w}",
+                    step=i,
+                    wait=int(w),
+                )
+        step_access = tuple(
+            access_pool[int(access_offset):int(access_offset) + int(access_count_s)]
+        )
+        for a_idx, access in enumerate(step_access):
+            _v6_validate_access_entry(
+                access, buffers, owner=f"step[{i}]", index=a_idx, is_stage=False
+            )
+        stages: list[tuple[int, int, int, int]] = []
+        if int(stage_count_s) > 0:
+            for sidx in range(int(stage_offset), int(stage_offset) + int(stage_count_s)):
+                s_engine, s_lag, s_a_off, s_a_cnt = stage_pool[sidx]
+                if s_engine not in _V6_VALID_ENGINE_IDS:
+                    _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} stage has unknown engine_id {s_engine}")
+                for a_idx in range(s_a_cnt):
+                    _v6_validate_access_entry(
+                        access_pool[s_a_off + a_idx],
+                        buffers,
+                        owner=f"step[{i}].stage[{len(stages)}]",
+                        index=a_idx,
+                        is_stage=True,
+                    )
+                stages.append((s_engine, s_lag, s_a_off, s_a_cnt))
+        active_loop = int(tile_count) != 0 or int(pipe_depth) != 0 or len(stages) != 0
+        if active_loop:
+            if int(kind) != 0:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"step {i} active tile_loop is only allowed on COMPUTE_HW",
+                    step=i,
+                    kind=int(kind),
+                )
+            if int(tile_count) < 1:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, "tile_loop requires tile_count >= 1", step=i)
+            if int(pipe_depth) > _V6_MAX_PIPE_DEPTH:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"tile_loop pipe_depth {int(pipe_depth)} out of range", step=i)
+            if len(stages) == 0:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, "active tile_loop requires at least one stage", step=i)
+            if int(pipe_depth) > 0:
+                _v6_fail(
+                    LITENPU_ERR_UNSUPPORTED_OP,
+                    f"tile_loop.pipe_depth={int(pipe_depth)} > 0 is unsupported on frozen HW ABI v3",
+                    step=i,
+                    pipe_depth=int(pipe_depth),
+                )
+            prev_lag = -1
+            has_tile_stage = False
+            for s_engine, s_lag, _s_off, _s_cnt in stages:
+                if s_lag < prev_lag:
+                    _v6_fail(LITENPU_ERR_BAD_PLAN, "tile_loop stages must be sorted by lag", step=i)
+                if int(pipe_depth) == 0 and s_lag != 0:
+                    _v6_fail(LITENPU_ERR_BAD_PLAN, "pipe_depth 0 requires all stage lags to be 0", step=i)
+                if s_lag > int(pipe_depth):
+                    _v6_fail(LITENPU_ERR_BAD_PLAN, "tile_loop stage lag exceeds pipe_depth", step=i)
+                prev_lag = s_lag
+                if s_engine == 0 and s_lag == 0:
+                    has_tile_stage = True
+            if not has_tile_stage:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    "active tile_loop requires at least one TILE lag-0 stage",
+                    step=i,
+                )
+        p_off = int(payload_offset)
+        p_size = int(payload_size)
+        if p_size > 0:
+            if p_off + p_size > constants_len:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} payload range exceeds CONSTANTS", step=i)
+        elif p_off > constants_len:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} payload_offset exceeds CONSTANTS", step=i)
+        if int(payload_kind) == 1:
+            if p_size != 32:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} GEMM payload_size must be 32", step=i)
+            cp = struct.unpack_from("<8H4I", constants, p_off)
+            (
+                _op_kind,
+                _cp_flags,
+                cp_in,
+                cp_in2,
+                cp_w,
+                cp_out,
+                cp_epi,
+                cp_lut,
+                cp_params_off,
+                cp_params_size,
+                cp_res0,
+                cp_res1,
+            ) = cp
+            if int(cp_res0) != 0 or int(cp_res1) != 0:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} GEMM payload reserved fields must be zero")
+            for ref in (cp_in, cp_in2, cp_w, cp_out, cp_epi, cp_lut):
+                if int(ref) != 0xFFFF and int(ref) >= tensor_count:
+                    _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} GEMM payload tensor ref out of range")
+            if int(cp_params_size) > 0 and int(cp_params_off) + int(cp_params_size) > constants_len:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} GEMM payload params range exceeds CONSTANTS")
+        t_off = int(template_offset)
+        t_size = int(template_size)
+        if t_size > _V6_MAX_TEMPLATE_BYTES:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} template_size exceeds LP_MAX_TEMPLATE_BYTES", step=i)
+        if t_size > 0:
+            if t_off + t_size > templates_len:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} template range exceeds TEMPLATES", step=i)
+            if (t_off % _V6_HW_TILE_DESC_BYTES) != 0 or (t_size % _V6_HW_TILE_DESC_BYTES) != 0:
+                _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} template range must be 64-byte aligned/multiple", step=i)
+        elif t_off > templates_len:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"step {i} template_offset exceeds TEMPLATES", step=i)
+        if active_loop and int(kind) == 0:
+            if t_size != int(tile_count) * _V6_HW_TILE_DESC_BYTES:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PLAN,
+                    f"step {i} active tile_loop requires template_size == tile_count * 64",
+                    step=i,
+                )
+        out.append(
+            _StepView(
+                kind=int(kind),
+                engine_id=int(engine_id),
+                flags=int(flags),
+                payload_kind=int(payload_kind),
+                source_op_index=int(source_op_index),
+                name_ref=int(name_ref),
+                waits_on=tuple(int(v) for v in waits_on),
+                access=step_access,
+                payload_offset=p_off,
+                payload_size=p_size,
+                template_offset=t_off,
+                template_size=t_size,
+                tile_count=int(tile_count),
+                pipe_depth=int(pipe_depth),
+                stages=tuple(stages),
+                reserved=int(reserved),
+            )
+        )
+    return tuple(out)
+
+
+def _v6_parse_relocs(
+    data: bytes,
+    count: int,
+    *,
+    buffers: tuple[_BufferView, ...],
+    templates: bytes,
+) -> tuple[_RelocView, ...]:
+    if count > _V6_MAX_RELOCS:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "reloc_count exceeds LP_MAX_RELOCS", count=count)
+    if len(data) != count * _V6_RELOC_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            "RELOCS section size does not match reloc_count",
+            count=count,
+            size=len(data),
+        )
+    out: list[_RelocView] = []
+    templates_len = len(templates)
+    for idx in range(count):
+        off = idx * _V6_RELOC_BYTES
+        raw = data[off:off + _V6_RELOC_BYTES]
+        if raw[6:8] != b"\x00\x00":
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, "lp_reloc_t alignment padding bytes must be zero", reloc_index=idx)
+        t_off, bo_slot, bo_off, width, kind, flags = struct.unpack(_V6_RELOC_FMT, raw)
+        if int(width) not in (32, 64):
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"reloc {idx} has invalid width {int(width)}")
+        if int(kind) not in (0, 1):
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"reloc {idx} has invalid kind {int(kind)}")
+        if int(flags) != 0:
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, "reloc flags must be zero", reloc_index=idx)
+        if int(bo_slot) >= len(buffers):
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"reloc {idx} bo_slot={int(bo_slot)} out of range",
+                reloc_index=idx,
+            )
+        nbytes = int(width) // 8
+        start = int(t_off)
+        end = start + nbytes
+        if end > templates_len:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"reloc {idx} target [{start},{end}) out of template bounds {templates_len}",
+                reloc_index=idx,
+            )
+        desc_start = (start // _V6_HW_TILE_DESC_BYTES) * _V6_HW_TILE_DESC_BYTES
+        if desc_start + _V6_HW_TILE_DESC_BYTES > templates_len:
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"reloc {idx} template is truncated", reloc_index=idx)
+        if end > desc_start + _V6_HW_TILE_DESC_BYTES:
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"reloc {idx} crosses 64-byte template boundary", reloc_index=idx)
+        intra = start - desc_start
+        (w15,) = struct.unpack_from("<I", templates, desc_start + 60)
+        opcode = (int(w15) >> 28) & 0xF
+        if int(width) == 32:
+            if (intra % 4) != 0 or intra not in _V6_RELOC32_FIELD_OFFSETS:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PACKAGE,
+                    f"reloc {idx} width=32 target offset {intra} is not an allowed HWTileDesc field",
+                    reloc_index=idx,
+                )
+            if opcode != 0:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PACKAGE,
+                    f"reloc {idx} width=32 requires a TILE template (opcode={opcode})",
+                    reloc_index=idx,
+                )
+        else:
+            if intra != 4:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PACKAGE,
+                    f"reloc {idx} width=64 must target template offset 4 (got {intra})",
+                    reloc_index=idx,
+                )
+            if opcode != 1:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PACKAGE,
+                    f"reloc {idx} width=64 is only allowed on OP_SET_BASE templates (opcode={opcode})",
+                    reloc_index=idx,
+                )
+            space_id = (int(w15) >> 25) & 0x7
+            if space_id > 6:
+                _v6_fail(
+                    LITENPU_ERR_BAD_PACKAGE,
+                    f"reloc {idx} OP_SET_BASE template has invalid space_id={space_id}",
+                    reloc_index=idx,
+                )
+        out.append(
+            _RelocView(
+                template_byte_offset=int(t_off),
+                bo_slot=int(bo_slot),
+                bo_byte_offset=int(bo_off),
+                width=int(width),
+                kind=int(kind),
+                flags=int(flags),
+            )
+        )
+    return tuple(out)
+
+
+def _v6_parse_constants_header(constants: bytes) -> _ConstantsHeaderView:
+    if len(constants) < _V6_LCP2_HEADER_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"CONSTANTS image requires at least {_V6_LCP2_HEADER_BYTES} bytes, got {len(constants)}",
+        )
+    vals = struct.unpack_from(_V6_LCP2_HEADER_FMT, constants, 0)
+    header = _ConstantsHeaderView(
+        magic=int(vals[0]),
+        version=int(vals[1]),
+        record_count=int(vals[2]),
+        weights_offset=int(vals[3]),
+        weights_size=int(vals[4]),
+        epilogue_offset=int(vals[5]),
+        epilogue_size=int(vals[6]),
+        params_offset=int(vals[7]),
+        params_size=int(vals[8]),
+        aux_offset=int(vals[9]),
+        aux_size=int(vals[10]),
+        op_records_offset=int(vals[11]),
+        op_records_size=int(vals[12]),
+        io_records_offset=int(vals[13]),
+        io_records_size=int(vals[14]),
+        total_size=int(vals[15]),
+    )
+    if header.magic != _V6_LCP2_MAGIC:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"Bad CONSTANTS magic 0x{header.magic:08X} (expected LCP2 0x{_V6_LCP2_MAGIC:08X})",
+        )
+    if header.version != _V6_LCP2_VERSION:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"Unsupported CONSTANTS layout version {header.version} (expected LCP2 version 2)",
+        )
+    total = header.total_size
+    if total != len(constants):
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"CONSTANTS total_size {total} does not match byte length {len(constants)}",
+        )
+    if total < _V6_LCP2_HEADER_BYTES or (total % _V6_PKG_ALIGNMENT) != 0:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"CONSTANTS total_size {total} must be 64-byte aligned")
+    regions = (
+        ("weights", header.weights_offset, header.weights_size),
+        ("epilogue", header.epilogue_offset, header.epilogue_size),
+        ("params", header.params_offset, header.params_size),
+        ("aux", header.aux_offset, header.aux_size),
+        ("op_records", header.op_records_offset, header.op_records_size),
+        ("io_records", header.io_records_offset, header.io_records_size),
+    )
+    for name, off, size in regions:
+        if off < _V6_LCP2_HEADER_BYTES:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"CONSTANTS region {name} offset {off} overlaps header",
+            )
+        if (off % _V6_PKG_ALIGNMENT) != 0:
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"CONSTANTS region {name} offset {off} is not 64-byte aligned")
+        if (size % _V6_PKG_ALIGNMENT) != 0:
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"CONSTANTS region {name} size {size} is not 64-byte aligned")
+        if off + size > total:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"CONSTANTS region {name} [{off},{off + size}) exceeds total {total}",
+            )
+    ordered = sorted(((off, size, name) for name, off, size in regions if size > 0), key=lambda t: t[0])
+    prev_end = _V6_LCP2_HEADER_BYTES
+    prev_name = "header"
+    for off, size, name in ordered:
+        if off < prev_end:
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"CONSTANTS region {name} offset {off} overlaps {prev_name} end {prev_end}",
+            )
+        prev_end = off + size
+        prev_name = name
+    if header.op_records_size != header.record_count * _V6_OP_RECORD_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"CONSTANTS op_records_size {header.op_records_size} != record_count {header.record_count} * 128",
+        )
+    if (header.io_records_size % _V6_IO_RECORD_BYTES) != 0:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"CONSTANTS io_records_size {header.io_records_size} is not a multiple of 64",
+        )
+    return header
+
+
+def _v6_parse_op_record(raw: bytes, index: int) -> _LayerView:
+    if len(raw) != _V6_OP_RECORD_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"OpRecord {index} must be {_V6_OP_RECORD_BYTES} bytes, got {len(raw)}",
+        )
+    vals = struct.unpack(_V6_OP_RECORD_FMT, raw)
+    magic = int(vals[0])
+    version = int(vals[1])
+    if magic != _V6_OP_RECORD_MAGIC:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"Bad OpRecord magic 0x{magic:08X} (expected 0x{_V6_OP_RECORD_MAGIC:08X})",
+            index=index,
+        )
+    if version != _V6_OP_RECORD_VERSION:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"Unsupported OpRecord version {version} (expected {_V6_OP_RECORD_VERSION})",
+            index=index,
+        )
+    if raw[_V6_OP_RECORD_USED_BYTES:] != b"\x00" * (_V6_OP_RECORD_BYTES - _V6_OP_RECORD_USED_BYTES):
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "OpRecord reserved tail bytes must be zero", index=index)
+    input_slot = int(vals[19])
+    input2_slot = int(vals[20])
+    output_slot = int(vals[21])
+    weight_slot = int(vals[22])
+    epilogue_slot = int(vals[23])
+    reserved_slot = int(vals[24])
+    if reserved_slot != 0:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, "OpRecord reserved_slot must be zero", index=index)
+    if input2_slot != _V6_OP_RECORD_SLOT_NONE and input2_slot > 5:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, "OpRecord input2_slot out of range", index=index)
+    for slot_name, slot_val in (
+        ("input_slot", input_slot),
+        ("output_slot", output_slot),
+        ("weight_slot", weight_slot),
+        ("epilogue_slot", epilogue_slot),
+    ):
+        if slot_val > 5:
+            _v6_fail(LITENPU_ERR_BAD_PLAN, f"OpRecord {slot_name}={slot_val} out of range", index=index)
+    clamp_min = int(vals[31])
+    clamp_max = int(vals[32])
+    in_zp = int(vals[33])
+    out_zp = int(vals[34])
+    return _LayerView(
+        op_type=int(vals[2]),
+        act_type=int(vals[3]),
+        in_dtype=int(vals[4]),
+        w_dtype=int(vals[5]),
+        out_dtype=int(vals[6]),
+        flags=int(vals[7]),
+        reserved_u16=int(vals[8]),
+        in_h=int(vals[9]),
+        in_w=int(vals[10]),
+        in_c=int(vals[11]),
+        out_h=int(vals[12]),
+        out_w=int(vals[13]),
+        out_c=int(vals[14]),
+        m_padded=int(vals[15]),
+        n_padded=int(vals[16]),
+        k_padded=int(vals[17]),
+        kernel_packed=int(vals[18]),
+        input_slot=input_slot,
+        input2_slot=input2_slot,
+        output_slot=output_slot,
+        weight_slot=weight_slot,
+        epilogue_slot=epilogue_slot,
+        reserved_slot=reserved_slot,
+        in_arena_off=int(vals[25]),
+        in2_arena_off=int(vals[26]),
+        out_arena_off=int(vals[27]),
+        weight_pkg_off=int(vals[28]),
+        epilogue_pkg_off=int(vals[29]),
+        pads_packed=int(vals[30]),
+        clamp_min=clamp_min,
+        clamp_max=clamp_max,
+        in_zp=in_zp,
+        out_zp=out_zp,
+        reserved0=int(vals[35]),
+        reserved1=int(vals[36]),
+        reserved2=int(vals[37]),
+        reserved3=int(vals[38]),
+        reserved4=int(vals[39]),
+        reserved5=int(vals[40]),
+    )
+
+
+def _v6_parse_io_record(raw: bytes, index: int) -> _IoView:
+    if len(raw) != _V6_IO_RECORD_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"V6IoRecord {index} must be {_V6_IO_RECORD_BYTES} bytes, got {len(raw)}",
+        )
+    fields = struct.unpack(_V6_IO_RECORD_FMT, raw)
+    direction = int(fields[0]) & 0xFF
+    dtype = int(fields[1]) & 0xFF
+    zp_raw = int(fields[2]) & 0xFF
+    ndim = int(fields[3]) & 0xFF
+    arena_offset = int(fields[4])
+    byte_size = int(fields[5])
+    row_stride_bytes = int(fields[6])
+    scale = float(fields[7])
+    shape0, shape1, shape2, shape3 = (int(fields[i]) for i in range(8, 12))
+    name_raw = fields[12]
+    layout = int(fields[13]) & 0xFF
+    prepack_kind = int(fields[14]) & 0xFF
+    prepack_pad_value = int(fields[15]) & 0xFF
+    prepack_flags = int(fields[16]) & 0xFF
+    if direction not in (IO_DIR_INPUT, IO_DIR_OUTPUT, IO_DIR_STATE_INOUT):
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"V6IoRecord {index} invalid direction {direction}")
+    if dtype not in _V6_VALID_DTYPE_CODES:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"V6IoRecord {index} unknown dtype {dtype}")
+    if dtype in (int(DType.UINT8), int(DType.UINT4)):
+        zp = zp_raw
+    else:
+        zp = _s8_from_byte(zp_raw)
+    if b"\x00" in name_raw:
+        head, tail = name_raw.split(b"\x00", 1)
+        if tail != b"\x00" * len(tail):
+            _v6_fail(LITENPU_ERR_BAD_PACKAGE, "V6IoRecord name padding after NUL must be zero", index=index)
+    else:
+        head = name_raw
+    try:
+        name = head.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"V6IoRecord {index} name is not valid UTF-8: {exc}")
+    return _IoView(
+        direction=direction,
+        dtype=dtype,
+        zp=zp,
+        ndim=ndim,
+        arena_offset=arena_offset,
+        byte_size=byte_size,
+        row_stride_bytes=row_stride_bytes,
+        scale=scale,
+        shape0=shape0,
+        shape1=shape1,
+        shape2=shape2,
+        shape3=shape3,
+        name=name,
+        layout=layout,
+        prepack_kind=prepack_kind,
+        prepack_pad_value=prepack_pad_value,
+        prepack_flags=prepack_flags,
+    )
+
+
+def _v6_parse_io_records(constants: bytes, header: _ConstantsHeaderView) -> tuple[_IoView, ...]:
+    start = header.io_records_offset
+    end = start + header.io_records_size
+    region = constants[start:end]
+    if len(region) != header.io_records_size:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "CONSTANTS io_records region truncated")
+    count = header.io_records_size // _V6_IO_RECORD_BYTES
+    return tuple(
+        _v6_parse_io_record(region[i * _V6_IO_RECORD_BYTES:(i + 1) * _V6_IO_RECORD_BYTES], i)
+        for i in range(count)
+    )
+
+
+def _v6_parse_op_records(constants: bytes, header: _ConstantsHeaderView) -> tuple[_LayerView, ...]:
+    start = header.op_records_offset
+    end = start + header.op_records_size
+    region = constants[start:end]
+    if len(region) != header.record_count * _V6_OP_RECORD_BYTES:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "CONSTANTS op_records region truncated")
+    return tuple(
+        _v6_parse_op_record(
+            region[i * _V6_OP_RECORD_BYTES:(i + 1) * _V6_OP_RECORD_BYTES], i
+        )
+        for i in range(header.record_count)
+    )
+
+
+def _v6_parse_package(raw: bytes) -> _ParsedV6Package:
+    raw = bytes(raw)
+    if len(raw) < 8:
+        _v6_fail(
+            LITENPU_ERR_PKG_TRUNCATED,
+            "package truncated before magic/ABI fields",
+            size=len(raw),
+        )
+    magic, abi_version = struct.unpack_from("<II", raw, 0)
+    if magic != _V6_PKG_MAGIC:
+        _v6_fail(
+            LITENPU_ERR_BAD_MAGIC,
+            f"bad package magic 0x{magic:08X} (expected 0x{_V6_PKG_MAGIC:08X})",
+            magic=magic,
+            expected_magic=_V6_PKG_MAGIC,
+        )
+    if abi_version != _V6_PKG_ABI_VERSION:
+        _v6_fail(
+            LITENPU_ERR_BAD_ABI,
+            f"unsupported package ABI version {abi_version}; v6 required",
+            abi_version=abi_version,
+            expected_abi_version=_V6_PKG_ABI_VERSION,
+        )
+    if len(raw) < _V6_PKG_HEADER_BYTES:
+        _v6_fail(
+            LITENPU_ERR_PKG_TRUNCATED,
+            "package truncated before v6 header end",
+            size=len(raw),
+        )
+    vals = struct.unpack_from("<8I", raw, 0)
+    magic_i, abi_i, header_size, total_size, section_count, pkg_flags, req_features, payload_crc32 = vals
+    hw_geometry = _v6_parse_hw_geometry(raw[32:32 + _V6_HW_GEOMETRY_BYTES])
+    dir_offset, dir_entry_size = struct.unpack_from("<2I", raw, 72)
+    reserved = tuple(int(v) for v in struct.unpack_from("<12I", raw, 80))
+    if int(header_size) != _V6_PKG_HEADER_BYTES:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"invalid v6 header_size {header_size}",
+            header_size=int(header_size),
+        )
+    if int(dir_offset) != _V6_PKG_DIRECTORY_OFFSET:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"invalid v6 directory_offset {dir_offset}")
+    if int(dir_entry_size) != _V6_PKG_SECTION_ENTRY_BYTES:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, f"invalid v6 directory_entry_size {dir_entry_size}")
+    if int(pkg_flags) != 0:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            "v6 package header flags must be zero",
+            flags=int(pkg_flags),
+        )
+    if any(v != 0 for v in reserved):
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "v6 package header reserved fields must be zero")
+    if int(section_count) > _V6_MAX_SECTIONS:
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"section_count {section_count} exceeds LP_MAX_SECTIONS",
+            section_count=int(section_count),
+        )
+    if int(total_size) < _V6_PKG_HEADER_BYTES:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "invalid total_size < header_size", total_size=int(total_size))
+    if len(raw) < int(total_size):
+        _v6_fail(
+            LITENPU_ERR_PKG_TRUNCATED,
+            f"package truncated: {len(raw)} bytes < total_size {total_size}",
+            size=len(raw),
+            total_size=int(total_size),
+        )
+    if len(raw) != int(total_size):
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"package size {len(raw)} does not match header total_size {total_size}",
+            size=len(raw),
+            total_size=int(total_size),
+        )
+    pkg_header = _PkgV6HeaderView(
+        magic=int(magic_i),
+        abi_version=int(abi_i),
+        header_size=int(header_size),
+        total_size=int(total_size),
+        section_count=int(section_count),
+        flags=int(pkg_flags),
+        required_features=int(req_features),
+        payload_crc32=int(payload_crc32),
+        hw_geometry=hw_geometry,
+        directory_offset=int(dir_offset),
+        directory_entry_size=int(dir_entry_size),
+        reserved=reserved,
+    )
+    entries = _v6_parse_section_entries(raw, pkg_header)
+    payload_region = raw[int(pkg_header.header_size):int(pkg_header.total_size)]
+    actual_crc = _v6_crc32(payload_region)
+    if actual_crc != int(pkg_header.payload_crc32):
+        _v6_fail(
+            LITENPU_ERR_CRC_MISMATCH,
+            "v6 package payload CRC32 mismatch",
+            expected=int(pkg_header.payload_crc32),
+            actual=actual_crc,
+        )
+    sections: dict[int, bytes] = {}
+    for entry in entries:
+        payload = raw[entry.offset:entry.offset + entry.size]
+        if _v6_crc32(payload) != int(entry.crc32):
+            _v6_fail(
+                LITENPU_ERR_CRC_MISMATCH,
+                f"section {entry.section_id} CRC32 mismatch",
+                section_id=entry.section_id,
+                expected=int(entry.crc32),
+                actual=_v6_crc32(payload),
+            )
+        if _v6_fnv1a64(payload) != int(entry.hash):
+            _v6_fail(
+                LITENPU_ERR_BAD_PACKAGE,
+                f"section {entry.section_id} FNV-1a64 hash mismatch",
+                section_id=entry.section_id,
+            )
+        sections[entry.section_id] = payload
+
+    plan_header = _v6_parse_plan_header(sections[_V6_SECTION_EXEC_PLAN])
+    templates = sections[_V6_SECTION_TEMPLATES]
+    constants = sections[_V6_SECTION_CONSTANTS]
+    if len(templates) > _V6_MAX_TEMPLATES_BYTES:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "TEMPLATES section exceeds LP_MAX_TEMPLATES_BYTES")
+    if (len(templates) % _V6_HW_TILE_DESC_BYTES) != 0:
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"TEMPLATES section size {len(templates)} is not a multiple of 64",
+        )
+    if len(constants) > _V6_MAX_CONSTANTS_BYTES:
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "CONSTANTS section exceeds LP_MAX_CONSTANTS_BYTES")
+    if plan_header.template_count != len(templates) // _V6_HW_TILE_DESC_BYTES:
+        _v6_fail(LITENPU_ERR_BAD_PLAN, "plan header template_count does not match TEMPLATES section")
+    if plan_header.constant_bytes != len(constants):
+        _v6_fail(LITENPU_ERR_BAD_PACKAGE, "plan header constant_bytes does not match CONSTANTS section size")
+
+    buffers = _v6_parse_buffers(sections[_V6_SECTION_BUFFERS], plan_header.buffer_count)
+    names_payload = sections.get(_V6_SECTION_NAMES, b"")
+    names = _v6_parse_names(names_payload, plan_header.name_count)
+    tensors = _v6_parse_tensors(
+        sections[_V6_SECTION_TENSORS],
+        plan_header.tensor_count,
+        buffers=buffers,
+        names=names,
+        constants_len=len(constants),
+        source_op_count=plan_header.source_op_count,
+    )
+    steps = _v6_parse_steps(
+        sections[_V6_SECTION_STEPS],
+        plan_header,
+        buffers=buffers,
+        names=names,
+        tensor_count=len(tensors),
+        constants=constants,
+        templates_len=len(templates),
+    )
+    relocs = _v6_parse_relocs(
+        sections[_V6_SECTION_RELOCS],
+        plan_header.reloc_count,
+        buffers=buffers,
+        templates=templates,
+    )
+    constants_header = _v6_parse_constants_header(constants)
+    if constants_header.record_count != len(steps):
+        _v6_fail(
+            LITENPU_ERR_BAD_PACKAGE,
+            f"CONSTANTS record_count {constants_header.record_count} != plan step_count {len(steps)}",
+        )
+    op_record_views = _v6_parse_op_records(constants, constants_header)
+    io_bindings = _v6_parse_io_records(constants, constants_header)
+    if plan_header.num_io != len(io_bindings):
+        _v6_fail(
+            LITENPU_ERR_BAD_PLAN,
+            f"plan header num_io {plan_header.num_io} != io_records count {len(io_bindings)}",
+        )
+    constants_section_offset = next(
+        e.offset for e in entries if e.section_id == _V6_SECTION_CONSTANTS
+    )
+    weights_abs = constants_section_offset + constants_header.weights_offset
+    epilogue_abs = constants_section_offset + constants_header.epilogue_offset
+    mv = memoryview(raw)
+    weights_mv = mv[weights_abs:weights_abs + constants_header.weights_size]
+    epilogue_mv = mv[epilogue_abs:epilogue_abs + constants_header.epilogue_size]
+    return _ParsedV6Package(
+        pkg_header=pkg_header,
+        hw_geometry=hw_geometry,
+        section_entries=entries,
+        sections=sections,
+        plan_header=plan_header,
+        tensors=tensors,
+        steps=steps,
+        buffers=buffers,
+        relocs=relocs,
+        names=names,
+        templates=templates,
+        constants=constants,
+        constants_header=constants_header,
+        op_record_views=op_record_views,
+        io_bindings=io_bindings,
+        weights_mv=weights_mv,
+        epilogue_mv=epilogue_mv,
+    )
+
+
+def _unpack_weights_from_tiles(
+    w_packed_i8: np.ndarray,
+    n_padded: int,
+    k_padded: int,
+    tile_n: int,
+    simd_k: int,
+) -> np.ndarray:
+    """Clean-room inverse of tiled W8 weight packing, returning `(n_padded, k_padded)` `int8`."""
+    reshaped = w_packed_i8.reshape(n_padded // tile_n, k_padded // simd_k, tile_n, simd_k)
+    return np.ascontiguousarray(reshaped.transpose(0, 2, 1, 3).reshape(n_padded, k_padded))
 
 
 class _DualArena:
@@ -134,14 +2349,14 @@ def _read_blob(arena: bytearray | _DualArena, offset: int, nbytes: int) -> bytes
     return bytes(buf[off : off + nbytes])
 
 
-def _src1_stride(layer: LayerDesc, tile_n: int) -> int:
+def _src1_stride(layer: _LayerView, tile_n: int) -> int:
     base = align_up(int(layer.in_c), tile_n) if (layer.flags & int(LayerFlags.STRIDED_IN)) else int(layer.in_c)
     if layer.flags & int(LayerFlags.PAD64_IN):
         return anti_conflict_row_stride(base)
     return base
 
 
-def _src2_stride(layer: LayerDesc, tile_n: int) -> int:
+def _src2_stride(layer: _LayerView, tile_n: int) -> int:
     if layer.op_type == int(OpType.BATCHED_MATMUL):
         cols = int(layer.in_c) if (layer.flags & int(LayerFlags.TRANSPOSE_B)) else int(layer.out_c)
     else:
@@ -154,7 +2369,7 @@ def _src2_stride(layer: LayerDesc, tile_n: int) -> int:
     return base
 
 
-def _dst_stride(layer: LayerDesc, tile_n: int) -> int:
+def _dst_stride(layer: _LayerView, tile_n: int) -> int:
     base = align_up(int(layer.out_c), tile_n) if (layer.flags & int(LayerFlags.STRIDED_OUT)) else int(layer.out_c)
     if layer.flags & int(LayerFlags.PAD64_OUT):
         return anti_conflict_row_stride(base)
@@ -229,8 +2444,8 @@ def _write_rows_2d(
         buf[roff:roff + row_bytes] = raw_bytes[r].tobytes()
 
 
-def _nhwc_shape_from_io_binding(ob: PackageIOBinding, elem_bytes: int) -> tuple[int, ...] | None:
-    """Derive canonical NHWC `(H, W, C)` shape from a `PackageIOBinding` when producer metadata is absent/aliased."""
+def _nhwc_shape_from_io_binding(ob: _IoView, elem_bytes: int) -> tuple[int, ...] | None:
+    """Derive canonical NHWC `(H, W, C)` shape from a v6 IO record when producer metadata is absent/aliased."""
     if elem_bytes <= 0 or int(ob.byte_size) <= 0 or (int(ob.byte_size) % elem_bytes) != 0:
         return None
     n_elem = int(ob.byte_size) // elem_bytes
@@ -319,7 +2534,7 @@ def _read_tile_blocked_2d(
 
 def _extract_spatial_im2col_tile(
     arena: bytearray,
-    layer: LayerDesc,
+    layer: _LayerView,
     act_base: int,
     act_stride: int,
     m_tile: int,
@@ -370,7 +2585,7 @@ def _extract_spatial_im2col_tile(
 
 def materialize_hw_input_buffer(
     arena: bytearray,
-    layer: LayerDesc,
+    layer: _LayerView,
     tile_n: int = 16,
     group_idx: int = 0,
     num_groups: int = 1,
@@ -605,21 +2820,168 @@ class GoldenTileEmulator:
         else:
             self.pkg_bytes = bytes(pkg_bytes_or_path)
 
-        self.header, self.layers, self.weights_mv, self.epilogue_mv = parse_package(self.pkg_bytes)
-        self.tile_m = int(self.header.tile_m)
-        self.tile_n = int(self.header.tile_n)
-        self.tile_k = int(self.header.tile_k)
-        # Canonical trailer rule (common.package_trailer_layout); `parse_package` already validated the length.
-        self.io_bindings = unpack_package_io_bindings(self.pkg_bytes, self.header)
-        # `simd_k` comes from the package header (`flags[15:8]`); 0 = unspecified -> target config, else 8.
-        hdr_sk = int(self.header.simd_k)
+        parsed = _v6_parse_package(self.pkg_bytes)
+        self.parsed_v6 = parsed
+        self.pkg_header = parsed.pkg_header
+        self.hw_geometry = parsed.hw_geometry
+        self.section_entries = parsed.section_entries
+        self.sections = parsed.sections
+        self.plan_header = parsed.plan_header
+        self.tensors = parsed.tensors
+        self.steps = parsed.steps
+        self.buffers = parsed.buffers
+        self.relocs = parsed.relocs
+        self.names = parsed.names
+        self.templates = parsed.templates
+        self.constants = parsed.constants
+        self.constants_header = parsed.constants_header
+        self.weights_mv = parsed.weights_mv
+        self.epilogue_mv = parsed.epilogue_mv
+        self.io_bindings = list(parsed.io_bindings)
+        self.layers = [
+            ly for ly in parsed.op_record_views if ly.op_type != int(OpType.NOP)
+        ]
+
+        geom = parsed.hw_geometry
+        ph = parsed.plan_header
+        ch = parsed.constants_header
+        in_bindings = [
+            b for b in self.io_bindings
+            if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+        ]
+        out_bindings = [
+            b for b in self.io_bindings
+            if int(b.direction) in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)
+        ]
+        primary_in = in_bindings[0] if in_bindings else None
+        primary_out = out_bindings[0] if out_bindings else None
+        if primary_in is not None:
+            input_offset = int(primary_in.arena_offset)
+            input_bytes = int(primary_in.byte_size)
+            input_dtype = int(primary_in.dtype)
+            input_zp = int(primary_in.zp)
+        else:
+            in_tensor = next(
+                (
+                    t for t in parsed.tensors
+                    if any(int(sp[0]) == 0 for sp in t.spans)
+                ),
+                None,
+            )
+            if in_tensor is not None:
+                sp = next(sp for sp in in_tensor.spans if int(sp[0]) == 0)
+                input_offset = int(sp[2])
+                input_bytes = int(sp[3])
+                input_dtype = int(in_tensor.dtype)
+                input_zp = int(in_tensor.zero_point) & 0xFF if int(in_tensor.dtype) == int(DType.UINT8) else _s8_from_byte(in_tensor.zero_point)
+            else:
+                input_offset = 0
+                input_bytes = 0
+                input_dtype = int(DType.INT8)
+                input_zp = 0
+        if primary_out is not None:
+            output_offset = int(primary_out.arena_offset)
+            output_bytes = int(primary_out.byte_size)
+            output_dtype = int(primary_out.dtype)
+            output_zp = int(primary_out.zp)
+        else:
+            out_tensor = next(
+                (
+                    t for t in parsed.tensors
+                    if any(int(sp[0]) == 5 for sp in t.spans)
+                ),
+                None,
+            )
+            if out_tensor is not None:
+                sp = next(sp for sp in out_tensor.spans if int(sp[0]) == 5)
+                output_offset = int(sp[2])
+                output_bytes = int(sp[3])
+                output_dtype = int(out_tensor.dtype)
+                output_zp = _v6_from_s8_for_dtype(int(out_tensor.zero_point), output_dtype)
+            else:
+                output_offset = 0
+                output_bytes = 0
+                output_dtype = int(DType.INT8)
+                output_zp = 0
+
+        max_arena_end = 0
+        for tensor in parsed.tensors:
+            for sp in tensor.spans:
+                slot_idx, _sp_flags, sp_off, sp_len, _sp_res = sp
+                if int(slot_idx) in (0, 4, 5):
+                    max_arena_end = max(max_arena_end, int(sp_off) + int(sp_len))
+        for ob in self.io_bindings:
+            storage_bytes = int(ob.byte_size)
+            if io_binding_requires_prepack(ob):
+                storage_bytes = int(io_binding_storage_bytes(ob))
+            max_arena_end = max(max_arena_end, int(ob.arena_offset) + storage_bytes)
+        arena_bytes = max(int(ph.total_arena_bytes), int(max_arena_end))
+        required_onchip_bytes = int(ph.total_onchip_bytes)
+        required_onchip_kb = (
+            align_up(required_onchip_bytes, 1024) // 1024
+            if required_onchip_bytes > 0 else 0
+        )
+        required_features_mask = int(parsed.pkg_header.required_features) & 0xFF
+        compat_flags = (
+            required_features_mask
+            | ((int(geom.simd_k) & 0xFF) << 8)
+            | ((required_onchip_kb & 0xFFFF) << 16)
+        )
+        constants_offset = next(
+            e.offset for e in parsed.section_entries
+            if e.section_id == _V6_SECTION_CONSTANTS
+        )
+        self.header = _HeaderView(
+            flags=compat_flags,
+            num_layers=len(self.layers),
+            arena_bytes=arena_bytes,
+            input_offset=input_offset,
+            input_bytes=input_bytes,
+            output_offset=output_offset,
+            output_bytes=output_bytes,
+            tile_m=int(geom.tile_m),
+            tile_n=int(geom.tile_n),
+            tile_k=int(geom.tile_k),
+            reserved_u8=len(self.io_bindings) & 0xFF,
+            input_dtype=input_dtype,
+            output_dtype=output_dtype,
+            input_zp=input_zp,
+            output_zp=output_zp,
+            weights_offset=int(constants_offset) + int(ch.weights_offset),
+            weights_bytes=int(ch.weights_size),
+            epilogue_offset=int(constants_offset) + int(ch.epilogue_offset),
+            epilogue_bytes=int(ch.epilogue_size),
+            payload_crc32=int(parsed.pkg_header.payload_crc32),
+            required_onchip_bytes=required_onchip_bytes,
+            required_onchip_kb=required_onchip_kb,
+            onchip_arena_bytes=int(geom.onchip_arena_bytes),
+            required_features_mask=required_features_mask,
+            constants_offset=int(constants_offset),
+            constants_bytes=int(len(parsed.constants)),
+        )
+        self.tile_m = int(geom.tile_m)
+        self.tile_n = int(geom.tile_n)
+        self.tile_k = int(geom.tile_k)
         if hw_config is not None:
-            if hdr_sk != 0 and hdr_sk != int(hw_config.simd_k):
-                raise ValueError(
-                    f"Package was packed for simd_k={hdr_sk}, but target hw_config.simd_k={hw_config.simd_k}."
-                )
+            for field_name in (
+                "tile_m", "tile_n", "tile_k", "simd_k",
+                "lanes_n", "dma_bus_width", "onchip_arena_bytes",
+            ):
+                pkg_val = int(getattr(geom, field_name))
+                cfg_val = int(getattr(hw_config, field_name))
+                if pkg_val != cfg_val:
+                    if field_name == "simd_k":
+                        raise ValueError(
+                            f"Package was packed for simd_k={pkg_val}, "
+                            f"but target hw_config.simd_k={cfg_val}."
+                        )
+                    raise ValueError(
+                        f"Package hw_geometry.{field_name}={pkg_val} does not match "
+                        f"target hw_config.{field_name}={cfg_val}."
+                    )
             self.simd_k = int(hw_config.simd_k)
         else:
+            hdr_sk = int(geom.simd_k)
             self.simd_k = hdr_sk if hdr_sk != 0 else 8
         self.hw_config = hw_config
         self.max_k_chunk = max(0, int(max_k_chunk))
@@ -698,22 +3060,35 @@ class GoldenTileEmulator:
     def _effective_hw_config(self) -> HardwareConfig:
         if self.hw_config is not None:
             return self.hw_config
+        geom = self.hw_geometry
         return HardwareConfig(
-            tile_m   = self.tile_m,
-            tile_n   = self.tile_n,
-            tile_k   = self.tile_k,
-            simd_k   = self.simd_k,
-            features = HWFeature.FULL,
+            tile_m             = self.tile_m,
+            tile_n             = self.tile_n,
+            tile_k             = self.tile_k,
+            simd_k             = self.simd_k,
+            lanes_n            = int(geom.lanes_n) if int(geom.lanes_n) > 0 else 8,
+            dma_bus_width      = int(geom.dma_bus_width) if int(geom.dma_bus_width) > 0 else 128,
+            onchip_arena_bytes = max(0, int(geom.onchip_arena_bytes)),
+            features           = HWFeature.FULL,
         )
 
-    def _primary_input_binding(self) -> PackageIOBinding | None:
+    def _effective_onchip_bytes(self) -> int:
+        if self.hw_config is not None:
+            return int(self.hw_config.onchip_arena_bytes)
+        return max(
+            int(self.header.required_onchip_bytes),
+            int(self.hw_geometry.onchip_arena_bytes),
+            0,
+        )
+
+    def _primary_input_binding(self) -> _IoView | None:
         return next(
             (b for b in self.io_bindings if int(b.direction) in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)),
             None,
         )
 
     def _prepack_primary_input(self, input_q: np.ndarray) -> tuple[bytes, int]:
-        """Return `(arena_bytes, arena_offset)` applying package ABI v5 input-prepack metadata."""
+        """Return `(arena_bytes, arena_offset)` applying v6 IO prepack metadata."""
         in_raw = np.ascontiguousarray(input_q).view(np.uint8).reshape(-1)
         b = self._primary_input_binding()
         if b is not None and io_binding_requires_prepack(b):
@@ -737,12 +3112,7 @@ class GoldenTileEmulator:
         """Execute all layers in topological order inside a simulated physical DDR arena."""
         in_arena, in_off = self._prepack_primary_input(input_q)
 
-        eff_onchip_bytes = (
-            self.hw_config.onchip_arena_bytes
-            if self.hw_config is not None
-            else max(self.header.required_onchip_bytes, 0)
-        )
-        dual_arena = _DualArena(self.header.arena_bytes, eff_onchip_bytes)
+        dual_arena = _DualArena(self.header.arena_bytes, self._effective_onchip_bytes())
         _write_blob(dual_arena, in_off, in_arena)
 
         prev_k_chunk = self.max_k_chunk
@@ -813,12 +3183,7 @@ class GoldenTileEmulator:
                 raise ValueError(f"Expected {len(in_bindings)} positional inputs, got {len(inputs)}.")
             in_map = {b.name: arr for b, arr in zip(in_bindings, inputs)}
 
-        eff_onchip_bytes = (
-            self.hw_config.onchip_arena_bytes
-            if self.hw_config is not None
-            else max(self.header.required_onchip_bytes, 0)
-        )
-        dual_arena = _DualArena(self.header.arena_bytes, eff_onchip_bytes)
+        dual_arena = _DualArena(self.header.arena_bytes, self._effective_onchip_bytes())
         for b in in_bindings:
             if b.name in in_map:
                 arr_in = in_map[b.name]
@@ -900,7 +3265,7 @@ class GoldenTileEmulator:
             return outputs, dual_arena.ddr
         return outputs
 
-    def _execute_layer(self, arena: bytearray | _DualArena, layer: LayerDesc) -> None:
+    def _execute_layer(self, arena: bytearray | _DualArena, layer: _LayerView) -> None:
         flags = LayerFlags(layer.flags)
         op = OpType(layer.op_type)
         if op == OpType.NOP:
@@ -1245,7 +3610,7 @@ class GoldenTileEmulator:
                     w8_pack = np.frombuffer(
                         self.weights_mv, dtype=np.int8, count=n_pad_g * k_padded, offset=w_g_off
                     )
-                    w8_pad = unpack_weights_from_tiles(w8_pack, n_pad_g, k_padded, tn, sk)[:c_out_g, :k_total]
+                    w8_pad = _unpack_weights_from_tiles(w8_pack, n_pad_g, k_padded, tn, sk)[:c_out_g, :k_total]
                     x_s8 = ((x_mat.view(np.uint8) ^ 0x80).view(np.int8) if layer.in_dtype == int(DType.UINT8) else x_mat.view(np.int8)).astype(np.int32)
                     w_s8 = ((w8_pad.view(np.uint8) ^ 0x80).view(np.int8) if layer.w_dtype == int(DType.UINT8) else w8_pad).astype(np.int32)
                     acc_g = (x_s8 @ (w_s8 - wzp_g.astype(np.int32)[:, None]).T).astype(np.int32)
@@ -2412,7 +4777,7 @@ class GoldenTileEmulator:
             return
 
         else:
-            raise ValueError(f"Unsupported LayerDesc op_type={layer.op_type}.")
+            raise ValueError(f"Unsupported layer op_type={layer.op_type}.")
 
 
 # Hardware / RTL Test Vector Exporter (Feeds Units U4 & U5) ----------------------------------------
@@ -2431,7 +4796,7 @@ def export_golden_tile_vectors(
         raise ValueError(f"layer_idx {layer_idx} out of range [0, {len(emu.layers) - 1}].")
 
     in_arena, in_off = emu._prepack_primary_input(input_i8)
-    arena = _DualArena(emu.header.arena_bytes, max(emu.header.required_onchip_bytes, 0))
+    arena = _DualArena(emu.header.arena_bytes, emu._effective_onchip_bytes())
     _write_blob(arena, in_off, in_arena)
 
     for idx in range(layer_idx):

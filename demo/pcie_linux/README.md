@@ -385,7 +385,7 @@ LITENPU_DEVICE_URI=npu://0 ./build/pcie_ort/ort_runner \
 
 - **`LITENPU_DEVICE_URI`**: Picks the card (`npu://0`, `npu://1`, `npu://0000:1f:00.0`, etc.) when `device_uri` isn't embedded via `--embed-uri`.
 - **No silent `mock://` fallback**: `liblitenpu_ort.so` probes `npu://` -> `baremetal://` and errors out if no hardware is present. Set `LITENPU_ALLOW_MOCK_FALLBACK=1` only when intentionally testing with an opt-in `LITENPU_ENABLE_MOCK_BACKEND=1` build on the emulator.
-- **Automatic quant & layout handling (`LITENPU_IO_LAYOUT_LOGICAL`)**: `litenpu_session` handles FP32 quant/dequant and `NCHW <-> NHWC` (4D) / `NCL <-> NLC` (3D) transposes from each `.pkg.bin`'s 64-byte `PackageIOBinding` trailer.
+- **Automatic quant & layout handling (`LITENPU_IO_LAYOUT_LOGICAL`)**: `litenpu_session` handles FP32 quant/dequant and `NCHW <-> NHWC` (4D) / `NCL <-> NLC` (3D) transposes from each v6 `.pkg.bin`'s 64-byte IO records in the LCP2 `CONSTANTS` section.
 
 ## ExecuTorch Integration (`liblitenpu_et.a` + `.pte`)
 

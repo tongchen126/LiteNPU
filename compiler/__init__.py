@@ -4,11 +4,11 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""LiteNPU offline compiler package (Units U1-U3: ONNX QDQ frontend, lowering, packer, golden emulator).
+"""LiteNPU offline compiler package (ONNX QDQ frontend, pass pipeline, v6 plan/packer, oracle).
 
 Public package exports are resolved lazily via PEP 562 ``__getattr__`` so importing a
 submodule (for example ``litenpu.compiler.emulator``) does not eagerly load unrelated
-plan/layout modules.
+plan/layout modules. Package emission/parsing is v6-only (no legacy v4/v5 package API).
 """
 
 from __future__ import annotations
@@ -21,8 +21,10 @@ from types import ModuleType
 
 _LAZY_MODULE_EXPORTS: dict[str, str] = {
     "capabilities": "litenpu.compiler.capabilities",
+    "compiler_diagnostics": "litenpu.compiler.compiler_diagnostics",
     "diagnostics": "litenpu.compiler.diagnostics",
     "geometry": "litenpu.compiler.geometry",
+    "plan_ir": "litenpu.compiler.plan_ir",
     "plan_payload": "litenpu.compiler.plan_payload",
     "plan_schema": "litenpu.compiler.plan_schema",
     "plan_builder": "litenpu.compiler.plan_builder",
@@ -49,6 +51,7 @@ _LAZY_SYMBOL_GROUPS: dict[str, tuple[str, ...]] = {
         "ArenaAllocation",
         "LoweredProgram",
         "lower_graph_ir",
+        "lower_graph_ir_with_diagnostics",
         "pack_depthwise_weights_to_tiles",
         "pack_spatial_im2col_weights_to_tiles",
         "pack_weights_nhwc_to_tiles",
@@ -56,12 +59,40 @@ _LAZY_SYMBOL_GROUPS: dict[str, tuple[str, ...]] = {
     ),
     "litenpu.compiler.packer": (
         "CompiledPackage",
+        "PackageMetadata",
+        "PackageParseError",
         "build_metadata_dict",
         "compile_onnx_to_package",
         "compute_layer_ops",
         "format_c_header",
         "parse_package",
-        "serialize_package",
+        "parse_v6_package_bytes",
+    ),
+    "litenpu.compiler.compiler_diagnostics": (
+        "COMPILE_ERROR_EXIT_CODE",
+        "STRICT_HW_EXIT_CODE",
+        "ConstraintRecord",
+        "StrictHWError",
+        "build_compile_diagnostics",
+        "build_constraint_records",
+        "build_constraints_summary",
+        "compute_padded_op_stats",
+        "derive_padded_op_ratios",
+        "diagnostics_to_json",
+        "strict_hw_violations",
+        "write_diagnostics_json",
+    ),
+    "litenpu.compiler.plan_ir": (
+        "NormalizedPlan",
+        "NormalizedPlanIR",
+        "NormalizedStep",
+    ),
+    "litenpu.compiler.plan_schema": (
+        "ParsedPackage",
+        "Plan",
+        "PlanValidationError",
+        "build_v6_package",
+        "parse_v6_package",
     ),
     "litenpu.compiler.emulator": (
         "GoldenTileEmulator",
@@ -83,7 +114,9 @@ _LAZY_SYMBOL_GROUPS: dict[str, tuple[str, ...]] = {
         "NormalizedLayer",
         "NormalizedLayout",
         "layout_normalize",
+        "layout_normalize_full",
         "layout_normalize_graph",
+        "normalize_plan",
     ),
     "litenpu.compiler.plan_payload": (
         "BUFFER_ROLE_SPACE_IDS",
@@ -105,6 +138,7 @@ _LAZY_SYMBOL_GROUPS: dict[str, tuple[str, ...]] = {
         "build_v6_plan_from_graph_ir",
         "compile_onnx_to_v6_package",
         "compute_plan_stats",
+        "compute_wait_derivation_stats",
         "plan_budget_breakdown",
         "plan_budget_bytes",
         "serialize_v6_plan",
@@ -161,7 +195,9 @@ def __dir__() -> list[str]:
 __all__ = [
     "geometry",
     "capabilities",
+    "compiler_diagnostics",
     "diagnostics",
+    "plan_ir",
     "plan_schema",
     "plan_payload",
     "plan_builder",
@@ -184,13 +220,31 @@ __all__ = [
     "pack_depthwise_weights_to_tiles",
     "unpack_weights_from_tiles",
     "lower_graph_ir",
+    "lower_graph_ir_with_diagnostics",
     "CompiledPackage",
-    "serialize_package",
+    "PackageMetadata",
+    "PackageParseError",
     "parse_package",
+    "parse_v6_package_bytes",
     "format_c_header",
     "compute_layer_ops",
     "build_metadata_dict",
     "compile_onnx_to_package",
+    "build_compile_diagnostics",
+    "build_constraints_summary",
+    "compute_padded_op_stats",
+    "strict_hw_violations",
+    "diagnostics_to_json",
+    "write_diagnostics_json",
+    "StrictHWError",
+    "NormalizedPlan",
+    "NormalizedPlanIR",
+    "NormalizedStep",
+    "ParsedPackage",
+    "Plan",
+    "PlanValidationError",
+    "build_v6_package",
+    "parse_v6_package",
     "GoldenTileEmulator",
     "emulate_single_tile",
     "materialize_hw_input_buffer",
@@ -216,7 +270,9 @@ __all__ = [
     "NormalizedLayer",
     "NormalizedLayout",
     "layout_normalize",
+    "layout_normalize_full",
     "layout_normalize_graph",
+    "normalize_plan",
     "BuiltV6Plan",
     "PlanStats",
     "V6CompileResult",
@@ -226,6 +282,7 @@ __all__ = [
     "compile_onnx_to_v6_package",
     "build_v6_package_from_onnx",
     "compute_plan_stats",
+    "compute_wait_derivation_stats",
     "buffer_space_bindings",
     "plan_budget_breakdown",
     "plan_budget_bytes",

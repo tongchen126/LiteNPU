@@ -208,7 +208,7 @@ def compile_subgraph_to_delegate_blob(
                 f"non-HW-accelerated layers for target {hw_config.features_expr!r}: {detail}"
             )
 
-    req_feats = int(compiled.header.required_features) & 0xFFFF
+    req_feats = int(compiled.required_features) & 0xFFFF
     flags = req_feats | ((pol_code & 0xFF) << 16)
     et_hdr = struct.pack(
         ETLT_HEADER_FMT,

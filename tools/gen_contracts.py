@@ -109,11 +109,7 @@ _REQUIRED_ABI_KEYS = (
     "hw_abi_version",
     "pkg_magic",
     "pkg_abi_version",
-    "pkg_abi_version_min",
     "channel_epilogue_bytes",
-    "package_header_bytes",
-    "layer_desc_bytes",
-    "io_binding_bytes",
     "hw_desc_bytes",
     "hw_desc_words",
     "lut_bytes",
@@ -257,6 +253,13 @@ def validate_spec(spec: Mapping[str, Any]) -> None:
         raise ValueError("Contract spec 'abi' must be an object.")
     for key in _REQUIRED_ABI_KEYS:
         _require_int(f"abi.{key}", abi.get(key), minimum=0)
+    legacy_abi_keys = sorted(set(abi) - set(_REQUIRED_ABI_KEYS))
+    if legacy_abi_keys:
+        raise ValueError(
+            f"Contract spec 'abi' contains unsupported/legacy keys: {', '.join(legacy_abi_keys)}."
+        )
+    if int(abi["pkg_abi_version"]) != 6:
+        raise ValueError(f"abi.pkg_abi_version must be 6, got {abi['pkg_abi_version']!r}.")
 
 
 def load_spec(spec_path: Path | None = None, *, root: Path | None = None) -> dict[str, Any]:
@@ -419,11 +422,7 @@ def render_python_module(spec: Mapping[str, Any]) -> str:
         f"HW_ABI_VERSION = {_py_literal(int(abi['hw_abi_version']))}",
         f"PKG_MAGIC = {_py_literal(int(abi['pkg_magic']))}",
         f"PKG_ABI_VERSION = {_py_literal(int(abi['pkg_abi_version']))}",
-        f"PKG_ABI_VERSION_MIN = {_py_literal(int(abi['pkg_abi_version_min']))}",
         f"CHANNEL_EPILOGUE_BYTES = {_py_literal(int(abi['channel_epilogue_bytes']))}",
-        f"PACKAGE_HEADER_BYTES = {_py_literal(int(abi['package_header_bytes']))}",
-        f"LAYER_DESC_BYTES = {_py_literal(int(abi['layer_desc_bytes']))}",
-        f"IO_BINDING_BYTES = {_py_literal(int(abi['io_binding_bytes']))}",
         f"HW_DESC_BYTES = {_py_literal(int(abi['hw_desc_bytes']))}",
         f"HW_DESC_WORDS = {_py_literal(int(abi['hw_desc_words']))}",
         f"LUT_BYTES = {_py_literal(int(abi['lut_bytes']))}",
@@ -502,11 +501,7 @@ def render_internal_header(spec: Mapping[str, Any]) -> str:
     )
     lines += _c_guard_define("LITENPU_PKG_MAGIC", _c_hex(abi["pkg_magic"]))
     lines += _c_guard_define("LITENPU_PKG_ABI_VERSION", _c_uint(abi["pkg_abi_version"]))
-    lines += _c_guard_define("LITENPU_PKG_ABI_VERSION_MIN", _c_uint(abi["pkg_abi_version_min"]))
     lines += _c_guard_define("LITENPU_CHANNEL_EPILOGUE_BYTES", _c_uint(abi["channel_epilogue_bytes"]))
-    lines += _c_guard_define("LITENPU_PKG_HEADER_BYTES", _c_uint(abi["package_header_bytes"]))
-    lines += _c_guard_define("LITENPU_LAYER_DESC_BYTES", _c_uint(abi["layer_desc_bytes"]))
-    lines += _c_guard_define("LITENPU_PKG_IO_BINDING_BYTES", _c_uint(abi["io_binding_bytes"]))
     lines += [
         "",
         "/* Geometry Defaults ---------------------------------------------------------------------------- */",
@@ -1053,6 +1048,18 @@ def validate_plan_spec(spec: Mapping[str, Any]) -> None:
         raise ValueError("hw_tile_desc.bytes must equal 16 * word_bytes.")
     if int(hw_desc["opcode_word"]) * int(hw_desc["word_bytes"]) + int(hw_desc["word_bytes"]) > int(hw_desc["bytes"]):
         raise ValueError("hw_tile_desc.opcode_word is outside the descriptor.")
+    template_bytes = int(hw_desc["bytes"])
+    if int(limits["max_template_bytes"]) <= 0:
+        raise ValueError("limits.max_template_bytes must be >= 1.")
+    if int(limits["max_template_bytes"]) % template_bytes != 0:
+        raise ValueError(
+            f"limits.max_template_bytes {int(limits['max_template_bytes'])} must be a multiple "
+            f"of template descriptor size {template_bytes}."
+        )
+    if int(limits["max_template_bytes"]) > int(limits["max_templates_bytes"]):
+        raise ValueError("limits.max_template_bytes must not exceed limits.max_templates_bytes.")
+    if int(limits["max_templates"]) * template_bytes > int(limits["max_templates_bytes"]):
+        raise ValueError("limits.max_templates * descriptor size exceeds limits.max_templates_bytes.")
 
     enums = spec.get("enums")
     if not isinstance(enums, Mapping):
@@ -1546,6 +1553,18 @@ def render_contracts(
     validate_spec(spec)
     resolved_plan_spec = load_plan_spec() if plan_spec is None else plan_spec
     validate_plan_spec(resolved_plan_spec)
+    abi = spec["abi"]
+    pkg = resolved_plan_spec["package"]
+    if int(abi["pkg_magic"]) != int(pkg["magic"]):
+        raise ValueError(
+            f"abi.pkg_magic 0x{int(abi['pkg_magic']):08X} does not match plan contract "
+            f"package.magic 0x{int(pkg['magic']):08X}."
+        )
+    if int(abi["pkg_abi_version"]) != int(pkg["abi_version"]):
+        raise ValueError(
+            f"abi.pkg_abi_version {int(abi['pkg_abi_version'])} does not match plan contract "
+            f"package.abi_version {int(pkg['abi_version'])}."
+        )
     return {
         PY_OUT_REL.as_posix(): render_python_module(spec),
         INTERNAL_HEADER_OUT_REL.as_posix(): render_internal_header(spec),

@@ -45,29 +45,23 @@ from litenpu.common import (
     IO_LAYOUT_NCHW,
     IO_LAYOUT_RAW,
     LITENPU_PKG_ABI_VERSION,
-    LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
     IO_PREPACK_NONE,
     IO_PREPACK_KIND_NAMES,
-    dtype_element_bytes,
-    io_binding_requires_prepack,
-    io_binding_storage_bytes,
-    io_binding_logical_channels,
-    io_binding_logical_rows,
     DType,
     HWFeature,
     HardwareConfig,
-    PackageHeader,
     _derive_dtypes_for_features,
+    align_up,
     compute_crc32,
     load_hw_config_from_dir,
     resolve_jtag_cable,
-    unpack_package_io_bindings,
 )
 from litenpu.compiler.frontend_onnx import (
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
 )
 from litenpu.compiler.packer import (
+    PackageParseError,
     build_metadata_dict,
     compile_onnx_to_package,
     compute_layer_ops,
@@ -103,156 +97,118 @@ _IO_LAYOUT_NAMES = {
 _IO_LAYOUT_CODES = {name: code for code, name in _IO_LAYOUT_NAMES.items()}
 
 
+def _as_parsed_package(pkg_bytes: bytes, pkg_obj=None):
+    """Return a validated v6 `ParsedPackage` from bytes or a `PackageMetadata`/`ParsedPackage`."""
+    if pkg_obj is not None and hasattr(pkg_obj, "constants") and hasattr(pkg_obj, "steps"):
+        return pkg_obj
+    parsed = getattr(pkg_obj, "parsed_package", None) if pkg_obj is not None else None
+    if parsed is not None:
+        return parsed
+    return parse_package(pkg_bytes)
+
+
 def _extract_io_meta_list(
     pkg_bytes: bytes,
-    hdr: PackageHeader,
+    hdr,
     meta_in: dict,
 ) -> tuple[list[dict], list[dict], int]:
-    """Return `(inputs_meta, outputs_meta, num_io_bindings)` from trailer or legacy `PackageHeader`."""
-    n_bind = int(hdr.reserved_u8) & 0xFF
-    if n_bind > 0:
-        bindings = unpack_package_io_bindings(pkg_bytes, hdr)
-        items = []
-        for b in bindings:
-            ndim        = max(1, min(4, int(b.ndim)))
-            layout_code = int(b.layout)
-            prepack_kind = int(getattr(b, "prepack_kind", IO_PREPACK_NONE))
-            storage_bytes = io_binding_storage_bytes(b) if io_binding_requires_prepack(b) else int(b.byte_size)
-            items.append({
-                "name":             b.name,
-                "direction":        int(b.direction),
-                "dtype":            DType(int(b.dtype)).name,
-                "dtype_code":       int(b.dtype),
-                "zp":               int(b.zp),
-                "scale":            float(b.scale),
-                "ndim":             ndim,
-                "shape":            [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim],
-                "layout":           _IO_LAYOUT_NAMES.get(layout_code, "RAW"),
-                "layout_code":      layout_code,
-                "arena_offset":     int(b.arena_offset),
-                "byte_size":        int(b.byte_size),
-                "row_stride_bytes": int(b.row_stride_bytes),
-                "prepack_kind":     prepack_kind,
-                "prepack_kind_name": IO_PREPACK_KIND_NAMES.get(prepack_kind, f"PREPACK_{prepack_kind}"),
-                "prepack_pad_value": int(getattr(b, "prepack_pad_value", 0)) & 0xFF,
-                "prepack_flags":    int(getattr(b, "prepack_flags", 0)) & 0xFF,
-                "storage_bytes":    int(storage_bytes),
-                "logical_channels": int(io_binding_logical_channels(b)),
-                "logical_rows":     int(io_binding_logical_rows(b)),
-                "padded_channels":  int(int(b.row_stride_bytes) // max(1, dtype_element_bytes(int(b.dtype)))),
-                "channel_expansion": (
-                    round(float(int(b.row_stride_bytes) // max(1, dtype_element_bytes(int(b.dtype)))) /
-                          float(io_binding_logical_channels(b)), 6)
-                    if io_binding_logical_channels(b) > 0 else None
-                ),
-            })
-        in_meta  = [m for m in items if m["direction"] in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
-        out_meta = [m for m in items if m["direction"] in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
-        return in_meta, out_meta, len(bindings)
+    """Return `(inputs_meta, outputs_meta, num_io_bindings)` from v6 LCP2 IO records.
+
+    `hdr` may be a v6 ``ParsedPackage``, ``PackageMetadata``, or ``None``; legacy v5
+    package headers/trailers are never decoded.
+    """
+    meta_in = dict(meta_in or {})
+    parsed = _as_parsed_package(pkg_bytes, hdr)
+    built = build_metadata_dict(parsed)
+    in_meta = list(built.get("inputs") or [])
+    out_meta = list(built.get("outputs") or [])
+    n_bind = int(built.get("num_io_bindings", 0))
+    if n_bind > 0 or in_meta or out_meta:
+        return in_meta, out_meta, n_bind
 
     if meta_in.get("inputs") and meta_in.get("outputs"):
         return list(meta_in["inputs"]), list(meta_in["outputs"]), 0
 
-    in_shape  = list(meta_in.get("input_nchw_shape") or [])
-    out_shape = list(meta_in.get("output_shape") or [])
-    in_names  = list(meta_in.get("input_names") or [])
-    out_names = list(meta_in.get("output_names") or [])
-    in_scale  = meta_in.get("input_scale")
-    out_scale = meta_in.get("output_scale")
+    in_shape = list(meta_in.get("input_nchw_shape") or built.get("input_nchw_shape") or [])
+    out_shape = list(meta_in.get("output_shape") or built.get("output_shape") or [])
+    in_names = list(meta_in.get("input_names") or built.get("input_names") or [])
+    out_names = list(meta_in.get("output_names") or built.get("output_names") or [])
+    in_scale = meta_in.get("input_scale", built.get("input_scale"))
+    out_scale = meta_in.get("output_scale", built.get("output_scale"))
+    in_dtype_code = int(built.get("input_dtype_code", int(DType.INT8)))
+    out_dtype_code = int(built.get("output_dtype_code", int(DType.INT8)))
+    input_offset = int(meta_in.get("input_offset", built.get("input_offset", 0)))
+    input_bytes = int(meta_in.get("input_bytes", built.get("input_bytes", 0)))
+    output_offset = int(meta_in.get("output_offset", built.get("output_offset", 0)))
+    output_bytes = int(meta_in.get("output_bytes", built.get("output_bytes", 0)))
 
     in_meta = [{
         "name":             in_names[0] if in_names else "input",
         "direction":        IO_DIR_INPUT,
-        "dtype":            DType(hdr.input_dtype).name,
-        "dtype_code":       int(hdr.input_dtype),
-        "zp":               int(hdr.input_zp),
+        "dtype":            DType(in_dtype_code).name,
+        "dtype_code":       in_dtype_code,
+        "zp":               int(meta_in.get("input_zp", built.get("input_zp", 0))),
         "scale":            float(in_scale) if in_scale is not None else 1.0,
         "ndim":             len(in_shape) if in_shape else 4,
         "shape":            in_shape,
         "layout":           "RAW",
         "layout_code":      int(IO_LAYOUT_RAW),
-        "layout_synthesized": True,  # No trailer / per-binding metadata: layout is NOT declared by the package.
-        "arena_offset":     int(hdr.input_offset),
-        "byte_size":        int(hdr.input_bytes),
-        "row_stride_bytes": int(hdr.input_bytes),
+        "layout_synthesized": True,  # No v6 IO records declared: layout is NOT declared by the package.
+        "arena_offset":     input_offset,
+        "byte_size":        input_bytes,
+        "row_stride_bytes": input_bytes,
         "prepack_kind":     int(IO_PREPACK_NONE),
         "prepack_kind_name": IO_PREPACK_KIND_NAMES.get(int(IO_PREPACK_NONE)),
         "prepack_pad_value": 0,
         "prepack_flags":    0,
-        "storage_bytes":    int(hdr.input_bytes),
+        "storage_bytes":    input_bytes,
     }]
     out_meta = [{
         "name":             out_names[0] if out_names else "output",
         "direction":        IO_DIR_OUTPUT,
-        "dtype":            DType(hdr.output_dtype).name,
-        "dtype_code":       int(hdr.output_dtype),
-        "zp":               int(hdr.output_zp),
+        "dtype":            DType(out_dtype_code).name,
+        "dtype_code":       out_dtype_code,
+        "zp":               int(meta_in.get("output_zp", built.get("output_zp", 0))),
         "scale":            float(out_scale) if out_scale is not None else 1.0,
         "ndim":             len(out_shape) if out_shape else 4,
         "shape":            out_shape,
         "layout":           "RAW",
         "layout_code":      int(IO_LAYOUT_RAW),
         "layout_synthesized": True,
-        "arena_offset":     int(hdr.output_offset),
-        "byte_size":        int(hdr.output_bytes),
-        "row_stride_bytes": int(hdr.output_bytes),
+        "arena_offset":     output_offset,
+        "byte_size":        output_bytes,
+        "row_stride_bytes": output_bytes,
     }]
     return in_meta, out_meta, 0
 
 
-def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Path) -> tuple[str, bytes, dict]:
-    name       = str(entry["name"])
-    extra_meta = dict(entry.get("extra_meta") or {})
-    models_out_dir.mkdir(parents=True, exist_ok=True)
-    pkg_out  = models_out_dir / f"{name}.pkg.bin"
-    meta_out = models_out_dir / f"{name}_meta.json"
-
-    if "pkg_bytes" in entry and entry["pkg_bytes"] is not None:
-        pkg_bytes = bytes(entry["pkg_bytes"])
-        meta_in   = dict(entry.get("meta") or {})
-    else:
-        src_path = Path(entry["path"]).resolve()
-        if not src_path.is_file():
-            raise FileNotFoundError(f"Model file not found for '{name}': {src_path}")
-        if src_path.suffix.lower() == ".onnx":
-            compiled = compile_onnx_to_package(
-                str(src_path),
-                hw_config             = hw_cfg,
-                output_pkg_path       = str(pkg_out),
-                output_meta_json_path = str(meta_out),
-            )
-            meta_dict = build_metadata_dict(compiled.header, compiled.lowered, len(compiled.pkg_bytes))
-            in_meta, out_meta, n_bind = _extract_io_meta_list(compiled.pkg_bytes, compiled.header, meta_dict)
-            meta_dict.update({
-                "num_inputs":      len(in_meta),
-                "num_outputs":     len(out_meta),
-                "num_io_bindings": n_bind,
-                "inputs":          in_meta,
-                "outputs":         out_meta,
-                "extra_meta":      extra_meta,
-            })
-            return name, compiled.pkg_bytes, meta_dict
-
-        pkg_bytes = src_path.read_bytes()
-        sidecar   = src_path.parent / (
-            (src_path.name[:-8] if src_path.name.endswith(".pkg.bin") else src_path.stem) + "_meta.json"
-        )
-        meta_in   = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.is_file() else {}
-
-    hdr, layers, _w_mv, _e_mv = parse_package(pkg_bytes)
-    if not (LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED <= int(hdr.abi_version) <= LITENPU_PKG_ABI_VERSION):
+def _validate_and_build_model_meta(
+    name: str,
+    pkg_bytes: bytes,
+    parsed,
+    hw_cfg: HardwareConfig,
+    meta_in: dict,
+    extra_meta: dict,
+    *,
+    base_meta: dict | None = None,
+) -> dict:
+    meta_in = dict(meta_in or {})
+    geom = parsed.hw_geometry
+    if int(parsed.header.abi_version) != int(LITENPU_PKG_ABI_VERSION):
         raise ValueError(
-            f"Model '{name}' package ABI version {hdr.abi_version} is outside supported "
-            f"range {LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED}..{LITENPU_PKG_ABI_VERSION}."
+            f"Unsupported package ABI version {int(parsed.header.abi_version)} "
+            f"(expected v6 {LITENPU_PKG_ABI_VERSION}) for model '{name}'."
         )
-    if (hdr.tile_m, hdr.tile_n, hdr.tile_k) != (hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k):
+    if (int(geom.tile_m), int(geom.tile_n), int(geom.tile_k)) != (
+        hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k
+    ):
         raise ValueError(
-            f"Model '{name}' tile config ({hdr.tile_m}, {hdr.tile_n}, {hdr.tile_k}) "
+            f"Model '{name}' tile config ({geom.tile_m}, {geom.tile_n}, {geom.tile_k}) "
             f"does not match target HardwareConfig ({hw_cfg.tile_m}, {hw_cfg.tile_n}, {hw_cfg.tile_k})."
         )
-    if hdr.simd_k != 0 and hdr.simd_k != hw_cfg.simd_k:
+    if geom.simd_k != 0 and int(geom.simd_k) != hw_cfg.simd_k:
         raise ValueError(
-            f"Model '{name}' was packed for simd_k={hdr.simd_k}, "
+            f"Model '{name}' was packed for simd_k={geom.simd_k}, "
             f"which does not match target HardwareConfig simd_k={hw_cfg.simd_k}."
         )
     if meta_in.get("simd_k") is not None and int(meta_in["simd_k"]) != hw_cfg.simd_k:
@@ -260,32 +216,42 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
             f"Model '{name}' metadata simd_k={meta_in['simd_k']} "
             f"does not match target HardwareConfig simd_k={hw_cfg.simd_k}."
         )
-    if hdr.required_onchip_bytes > hw_cfg.onchip_arena_bytes:
+    required_onchip_bytes = int(parsed.plan_header.total_onchip_bytes)
+    required_onchip_kb = (
+        align_up(required_onchip_bytes, 1024) // 1024 if required_onchip_bytes > 0 else 0
+    )
+    if required_onchip_bytes > hw_cfg.onchip_arena_bytes:
         raise ValueError(
-            f"Model '{name}' requires on-chip arena {hdr.required_onchip_bytes}B "
-            f"({hdr.required_onchip_kb} KiB), which exceeds target HardwareConfig "
+            f"Model '{name}' requires on-chip arena {required_onchip_bytes}B "
+            f"({required_onchip_kb} KiB), which exceeds target HardwareConfig "
             f"onchip_arena_bytes={hw_cfg.onchip_arena_bytes}B ({hw_cfg.onchip_arena_kb} KiB)."
         )
-    req_feats = int(hdr.flags) & 0xFF  # flags[7:0]; [15:8] = simd_k, [31:16] = on-chip KiB
+    req_feats = int(parsed.required_features) & 0xFF
     if (req_feats & ~hw_cfg.feature_mask) != 0:
         raise ValueError(
             f"Model '{name}' requires HWFeature {HWFeature.format_expr(req_feats)!r} (0x{req_feats:04x}), "
             f"which is missing from target HardwareConfig {hw_cfg.features_expr!r} (0x{hw_cfg.feature_mask:04x})."
         )
 
-    in_meta, out_meta, n_bind = _extract_io_meta_list(pkg_bytes, hdr, meta_in)
-    ops_info  = compute_layer_ops(layers, tile_m=hdr.tile_m)
-    meta_dict = {
-        "graph_name":            meta_in.get("graph_name", name),
-        "abi_version":           hdr.abi_version,
+    in_meta, out_meta, n_bind = _extract_io_meta_list(pkg_bytes, parsed, meta_in)
+    ops_info = compute_layer_ops(parsed, tile_m=int(geom.tile_m))
+    if base_meta is None:
+        base_meta = build_metadata_dict(parsed)
+    meta_dict = dict(base_meta)
+    meta_dict.update({
+        "graph_name":            meta_in.get("graph_name", meta_dict.get("graph_name") or name),
+        "abi_version":           int(parsed.header.abi_version),
         "pkg_bytes":             len(pkg_bytes),
-        "payload_crc32":         f"0x{hdr.payload_crc32:08x}",
-        "num_layers":            hdr.num_layers,
-        "arena_bytes":           hdr.arena_bytes,
-        "tile_m":                hdr.tile_m,
-        "tile_n":                hdr.tile_n,
-        "tile_k":                hdr.tile_k,
-        "simd_k":                hdr.simd_k or hw_cfg.simd_k,
+        "payload_crc32":         f"0x{int(parsed.header.payload_crc32):08x}",
+        "num_layers":            int(meta_dict.get("num_layers", len(parsed.steps))),
+        "num_steps":             int(meta_dict.get("num_steps", len(parsed.steps))),
+        "arena_bytes":           int(parsed.plan_header.total_arena_bytes),
+        "required_onchip_bytes": required_onchip_bytes,
+        "required_onchip_kb":    required_onchip_kb,
+        "tile_m":                int(geom.tile_m),
+        "tile_n":                int(geom.tile_n),
+        "tile_k":                int(geom.tile_k),
+        "simd_k":                int(geom.simd_k) if int(geom.simd_k) != 0 else hw_cfg.simd_k,
         "num_inputs":            len(in_meta),
         "num_outputs":           len(out_meta),
         "num_io_bindings":       n_bind,
@@ -298,21 +264,86 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
         "feature_mask":          hw_cfg.feature_mask,
         "required_features":     HWFeature.format_expr(req_feats),
         "required_feature_mask": req_feats,
-        "input_dtype":           DType(hdr.input_dtype).name,
-        "output_dtype":          DType(hdr.output_dtype).name,
-        "input_nchw_shape":      meta_in.get("input_nchw_shape"),
-        "output_shape":          meta_in.get("output_shape"),
-        "input_offset":          hdr.input_offset,
-        "input_bytes":           hdr.input_bytes,
-        "input_scale":           meta_in.get("input_scale"),
-        "input_zp":              hdr.input_zp,
-        "output_offset":         hdr.output_offset,
-        "output_bytes":          hdr.output_bytes,
-        "output_scale":          meta_in.get("output_scale"),
-        "output_zp":             hdr.output_zp,
+        "input_nchw_shape":      meta_in.get("input_nchw_shape", meta_dict.get("input_nchw_shape")),
+        "output_shape":          meta_in.get("output_shape", meta_dict.get("output_shape")),
+        "input_scale":           meta_in.get("input_scale", meta_dict.get("input_scale")),
+        "output_scale":          meta_in.get("output_scale", meta_dict.get("output_scale")),
         **ops_info,
         "extra_meta":            extra_meta,
-    }
+    })
+    return meta_dict
+
+
+def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Path) -> tuple[str, bytes, dict]:
+    name       = str(entry["name"])
+    extra_meta = dict(entry.get("extra_meta") or {})
+    models_out_dir.mkdir(parents=True, exist_ok=True)
+    pkg_out  = models_out_dir / f"{name}.pkg.bin"
+    meta_out = models_out_dir / f"{name}_meta.json"
+
+    if "pkg_bytes" in entry and entry["pkg_bytes"] is not None:
+        pkg_bytes = bytes(entry["pkg_bytes"])
+        meta_in   = dict(entry.get("meta") or {})
+        try:
+            parsed = parse_package(pkg_bytes)
+        except PackageParseError as exc:
+            msg = str(exc.message)
+            prefix = f"{exc.code_name}: "
+            if msg.startswith(prefix):
+                msg = msg[len(prefix):]
+            raise PackageParseError(
+                exc.code,
+                f"Model '{name}': {msg}",
+                exc.details,
+                code_name=exc.code_name,
+            ) from exc
+        base_meta = None
+    else:
+        src_path = Path(entry["path"]).resolve()
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Model file not found for '{name}': {src_path}")
+        if src_path.suffix.lower() == ".onnx":
+            compiled = compile_onnx_to_package(
+                str(src_path),
+                hw_config       = hw_cfg,
+                output_pkg_path = str(pkg_out),
+            )
+            meta_dict = _validate_and_build_model_meta(
+                name,
+                compiled.pkg_bytes,
+                compiled.parsed_package,
+                hw_cfg,
+                {},
+                extra_meta,
+                base_meta=compiled.metadata,
+            )
+            pkg_out.write_bytes(compiled.pkg_bytes)
+            meta_out.write_text(json.dumps(meta_dict, indent=2) + "\n", encoding="utf-8")
+            return name, compiled.pkg_bytes, meta_dict
+
+        pkg_bytes = src_path.read_bytes()
+        sidecar   = src_path.parent / (
+            (src_path.name[:-8] if src_path.name.endswith(".pkg.bin") else src_path.stem) + "_meta.json"
+        )
+        meta_in   = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.is_file() else {}
+        try:
+            parsed = parse_package(pkg_bytes)
+        except PackageParseError as exc:
+            msg = str(exc.message)
+            prefix = f"{exc.code_name}: "
+            if msg.startswith(prefix):
+                msg = msg[len(prefix):]
+            raise PackageParseError(
+                exc.code,
+                f"Model '{name}': {msg}",
+                exc.details,
+                code_name=exc.code_name,
+            ) from exc
+        base_meta = None
+
+    meta_dict = _validate_and_build_model_meta(
+        name, pkg_bytes, parsed, hw_cfg, meta_in, extra_meta, base_meta=base_meta
+    )
     pkg_out.write_bytes(pkg_bytes)
     meta_out.write_text(json.dumps(meta_dict, indent=2) + "\n", encoding="utf-8")
     return name, pkg_bytes, meta_dict
@@ -321,9 +352,9 @@ def _resolve_model_entry(entry: dict, hw_cfg: HardwareConfig, models_out_dir: Pa
 def _declared_layout(io_meta: dict) -> tuple:
     """Return `(layout_code, layout_name)` declared by `io_meta`, or `(None, None)` when undeclared.
 
-    A synthesized legacy binding (`layout_synthesized`, built when the package has no IO-binding trailer
-    and the sidecar has no per-binding metadata) carries a placeholder `RAW` layout that must be treated as
-    undeclared so the legacy rank / `input_nchw_shape` heuristic (NCHW -> NHWC transpose) still applies.
+    A synthesized fallback binding (`layout_synthesized`, built only when a v6 package has no IO
+    records and the sidecar has no per-binding metadata) carries a placeholder `RAW` layout that
+    must be treated as undeclared so the rank / `input_nchw_shape` heuristic still applies.
     """
     if io_meta.get("layout_synthesized"):
         return None, None

@@ -148,5 +148,5 @@ To swap `fpga_img_batch_feeder.py` for your real RTL producer:
 
 ## Package I/O Bindings & Raw NHWC Layout
 
-- **`PackageIOBinding` trailer:** `compiler/packer.py` (`compile_onnx_to_package` / `serialize_package`) defaults to `include_io_bindings=True`, appending the 64-byte `litenpu_pkg_io_binding_t` trailer even for 1-in/1-out `.pkg.bin` files. Pass `include_io_bindings=False` only for an external consumer that expects header-only format.
+- **v6 IO records (LCP2 CONSTANTS):** `compiler/packer.py` (`compile_onnx_to_package`) emits the v6 `PKG_V6` package with 64-byte IO binding records stored inside the LCP2 `CONSTANTS` section (no package trailer; `include_io_bindings` is accepted only for call compatibility). `parse_package` returns a validated v6 `ParsedPackage` and rejects legacy v4/v5/unknown ABIs with `BAD_ABI`.
 - **Zero-copy raw NHWC:** `demo/baremetal/main.c` passes raw quantized DDR buffers straight to `litenpu_runner_run()` / `litenpu_runner_run_multi()` / `litenpu_runner_run_batch_bo()` without host-side transposes (and `litenpu_tensor_view_init()` defaults `layout` to `LITENPU_IO_LAYOUT_RAW`). External FPGA producers writing to `in_buf_addr` should output native hardware-packed NHWC/row-major tensors matching the compiled `.pkg.bin`.

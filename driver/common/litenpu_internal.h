@@ -17,11 +17,523 @@
 #include "litenpu_cmd_builder.h"
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
+#include "litenpu_plan_loader.h"
 #include "litenpu_scheduler.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Phase 4 v6-only Runtime Load / Metadata Helpers ---------------------------------------------- */
+
+/* Defined later in this header; forward-declared for the helpers below. */
+static inline void litenpu_drv_memzero(void *dst, size_t n);
+static inline void litenpu_drv_memcpy(void *dst, const void *src, size_t n);
+
+#define LITENPU_V6_LCP2_MAGIC             0x3250434Cu /* "LCP2" */
+#define LITENPU_V6_LCP2_VERSION           2u
+#define LITENPU_V6_LCP2_HEADER_BYTES      64u
+#define LITENPU_V6_OP_RECORD_BYTES        128u
+#define LITENPU_V6_IO_RECORD_BYTES        64u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t record_count;
+    uint32_t weights_offset;
+    uint32_t weights_size;
+    uint32_t epilogue_offset;
+    uint32_t epilogue_size;
+    uint32_t params_offset;
+    uint32_t params_size;
+    uint32_t aux_offset;
+    uint32_t aux_size;
+    uint32_t op_records_offset;
+    uint32_t op_records_size;
+    uint32_t io_records_offset;
+    uint32_t io_records_size;
+    uint32_t total_size;
+} litenpu_v6_constants_header_t;
+
+typedef struct {
+    uint8_t  direction;
+    uint8_t  dtype;
+    int8_t   zp;
+    uint8_t  ndim;
+    uint32_t arena_offset;
+    uint32_t byte_size;
+    uint32_t row_stride_bytes;
+    float    scale;
+    uint32_t shape[4];
+    char     name[24];
+    uint8_t  layout;
+    uint8_t  prepack_kind;
+    uint8_t  prepack_pad_value;
+    uint8_t  prepack_flags;
+} litenpu_v6_io_record_t;
+
+static inline uint16_t litenpu_v6_rd16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline uint32_t litenpu_v6_rd32(const uint8_t *p)
+{
+    return ((uint32_t)p[0]) |
+           (((uint32_t)p[1]) << 8) |
+           (((uint32_t)p[2]) << 16) |
+           (((uint32_t)p[3]) << 24);
+}
+
+static inline uint64_t litenpu_v6_rd64(const uint8_t *p)
+{
+    return (uint64_t)litenpu_v6_rd32(p) |
+           ((uint64_t)litenpu_v6_rd32(p + 4) << 32);
+}
+
+/* Derive the expected 7-field hardware geometry fingerprint from one core's caps. */
+static inline int litenpu_v6_geometry_from_caps(
+    const litenpu_core_caps_t *caps,
+    lp_hw_geometry_t          *geom_out)
+{
+    uint64_t dma_bits;
+    uint64_t onchip;
+
+    if (caps == NULL || geom_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (caps->abi_version != (uint8_t)LITENPU_HW_ABI_VERSION) {
+        return LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+    if (caps->tile_m == 0u || caps->tile_n == 0u || caps->tile_k == 0u ||
+        caps->simd_k == 0u || caps->lanes_n == 0u || caps->dma_bytes == 0u) {
+        return LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+    if ((caps->tile_k % caps->simd_k) != 0u ||
+        (caps->tile_n % caps->lanes_n) != 0u) {
+        return LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+    dma_bits = (uint64_t)caps->dma_bytes * 8ULL;
+    onchip   = caps->onchip_bytes;
+    if (dma_bits > 0xFFFFFFFFULL || onchip > 0xFFFFFFFFULL) {
+        return LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+    litenpu_drv_memzero(geom_out, sizeof(*geom_out));
+    geom_out->tile_m             = (uint32_t)caps->tile_m;
+    geom_out->tile_n             = (uint32_t)caps->tile_n;
+    geom_out->tile_k             = (uint32_t)caps->tile_k;
+    geom_out->simd_k             = (uint32_t)caps->simd_k;
+    geom_out->lanes_n            = (uint32_t)caps->lanes_n;
+    geom_out->dma_bus_width      = (uint32_t)dma_bits;
+    geom_out->onchip_arena_bytes = (uint32_t)onchip;
+    geom_out->reserved           = 0u;
+    geom_out->hash               = lp_hw_geometry_compute_hash(geom_out);
+    return LITENPU_OK;
+}
+
+/* Rebase all immutable raw views after the package blob has been copied. */
+static inline void litenpu_v6_rebase_views(
+    lp_loaded_package_t *view,
+    const uint8_t       *new_base)
+{
+    uintptr_t delta;
+    const uint8_t *old_base;
+
+    if (view == NULL || new_base == NULL || view->pkg == NULL ||
+        view->pkg == new_base) {
+        return;
+    }
+    old_base = view->pkg;
+    delta = (uintptr_t)new_base - (uintptr_t)old_base;
+#define LITENPU_V6_REBASE_PTR(field) \
+    do { \
+        if (view->field != NULL) { \
+            view->field = (const uint8_t *)((uintptr_t)view->field + delta); \
+        } \
+    } while (0)
+    view->pkg = new_base;
+    LITENPU_V6_REBASE_PTR(tensors_raw);
+    LITENPU_V6_REBASE_PTR(steps_raw);
+    LITENPU_V6_REBASE_PTR(waits_raw);
+    LITENPU_V6_REBASE_PTR(access_raw);
+    LITENPU_V6_REBASE_PTR(stage_raw);
+    LITENPU_V6_REBASE_PTR(buffers_raw);
+    LITENPU_V6_REBASE_PTR(templates_raw);
+    LITENPU_V6_REBASE_PTR(relocs_raw);
+    LITENPU_V6_REBASE_PTR(names_raw);
+    LITENPU_V6_REBASE_PTR(constants_raw);
+#undef LITENPU_V6_REBASE_PTR
+}
+
+/*
+ * Validate and decode the v6 LCP2 CONSTANTS directory (contract schema v2) and
+ * expose the V6IoRecord array location. An empty CONSTANTS section is accepted
+ * only when the plan declares zero IO records (minimal schema-only packages).
+ */
+static inline int litenpu_v6_parse_constants_header(
+    const lp_loaded_package_t      *pkg,
+    litenpu_v6_constants_header_t  *out)
+{
+    const uint8_t *raw;
+    uint32_t       total;
+    uint64_t       op_size;
+    uint64_t       io_count;
+    uint32_t       offs[6];
+    uint32_t       sizes[6];
+    uint32_t       i;
+    uint32_t       j;
+
+    if (pkg == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    if (pkg->constants_bytes == 0u) {
+        if (pkg->plan.num_io != 0u) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+        return LITENPU_OK;
+    }
+    raw = pkg->constants_raw;
+    if (raw == NULL || pkg->constants_bytes < LITENPU_V6_LCP2_HEADER_BYTES) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    out->magic            = litenpu_v6_rd32(raw + 0u);
+    out->version          = litenpu_v6_rd32(raw + 4u);
+    out->record_count     = litenpu_v6_rd32(raw + 8u);
+    out->weights_offset   = litenpu_v6_rd32(raw + 12u);
+    out->weights_size     = litenpu_v6_rd32(raw + 16u);
+    out->epilogue_offset  = litenpu_v6_rd32(raw + 20u);
+    out->epilogue_size    = litenpu_v6_rd32(raw + 24u);
+    out->params_offset    = litenpu_v6_rd32(raw + 28u);
+    out->params_size      = litenpu_v6_rd32(raw + 32u);
+    out->aux_offset       = litenpu_v6_rd32(raw + 36u);
+    out->aux_size         = litenpu_v6_rd32(raw + 40u);
+    out->op_records_offset = litenpu_v6_rd32(raw + 44u);
+    out->op_records_size  = litenpu_v6_rd32(raw + 48u);
+    out->io_records_offset = litenpu_v6_rd32(raw + 52u);
+    out->io_records_size  = litenpu_v6_rd32(raw + 56u);
+    out->total_size       = litenpu_v6_rd32(raw + 60u);
+
+    if (out->magic != LITENPU_V6_LCP2_MAGIC ||
+        out->version != LITENPU_V6_LCP2_VERSION) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    total = out->total_size;
+    if (total != pkg->constants_bytes ||
+        total < LITENPU_V6_LCP2_HEADER_BYTES ||
+        (total % (uint32_t)LP_PKG_ALIGNMENT) != 0u) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    offs[0]  = out->weights_offset;   sizes[0] = out->weights_size;
+    offs[1]  = out->epilogue_offset;  sizes[1] = out->epilogue_size;
+    offs[2]  = out->params_offset;    sizes[2] = out->params_size;
+    offs[3]  = out->aux_offset;       sizes[3] = out->aux_size;
+    offs[4]  = out->op_records_offset; sizes[4] = out->op_records_size;
+    offs[5]  = out->io_records_offset; sizes[5] = out->io_records_size;
+    for (i = 0u; i < 6u; ++i) {
+        if (offs[i] < LITENPU_V6_LCP2_HEADER_BYTES ||
+            (offs[i] % (uint32_t)LP_PKG_ALIGNMENT) != 0u ||
+            (sizes[i] % (uint32_t)LP_PKG_ALIGNMENT) != 0u ||
+            (uint64_t)offs[i] + (uint64_t)sizes[i] > (uint64_t)total) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+    }
+    for (i = 0u; i < 6u; ++i) {
+        if (sizes[i] == 0u) {
+            continue;
+        }
+        for (j = i + 1u; j < 6u; ++j) {
+            uint64_t si;
+            uint64_t ei;
+            uint64_t sj;
+            uint64_t ej;
+            if (sizes[j] == 0u) {
+                continue;
+            }
+            si = (uint64_t)offs[i];
+            ei = si + (uint64_t)sizes[i];
+            sj = (uint64_t)offs[j];
+            ej = sj + (uint64_t)sizes[j];
+            if (si < ej && sj < ei) {
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+        }
+    }
+    op_size = (uint64_t)out->record_count * (uint64_t)LITENPU_V6_OP_RECORD_BYTES;
+    if (op_size != (uint64_t)out->op_records_size) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    if (out->record_count != pkg->plan.step_count) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    if ((out->io_records_size % LITENPU_V6_IO_RECORD_BYTES) != 0u) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    io_count = (uint64_t)(out->io_records_size / LITENPU_V6_IO_RECORD_BYTES);
+    if (io_count != (uint64_t)pkg->plan.num_io) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    return LITENPU_OK;
+}
+
+static inline int litenpu_v6_validate_utf8(const uint8_t *s, uint32_t len)
+{
+    uint32_t i = 0u;
+    while (i < len) {
+        uint8_t  b = s[i];
+        uint32_t need;
+        uint32_t j;
+        if (b < 0x80u) {
+            i += 1u;
+            continue;
+        } else if ((b & 0xE0u) == 0xC0u) {
+            if (b < 0xC2u) {
+                return 0;
+            }
+            need = 1u;
+        } else if ((b & 0xF0u) == 0xE0u) {
+            need = 2u;
+        } else if ((b & 0xF8u) == 0xF0u) {
+            if (b > 0xF4u) {
+                return 0;
+            }
+            need = 3u;
+        } else {
+            return 0;
+        }
+        if (i + need >= len) {
+            return 0;
+        }
+        for (j = 1u; j <= need; ++j) {
+            if ((s[i + j] & 0xC0u) != 0x80u) {
+                return 0;
+            }
+        }
+        i += 1u + need;
+    }
+    return 1;
+}
+
+/* Decode one 64-byte v6 V6IoRecord from the LCP2 io_records region. */
+static inline int litenpu_v6_read_io_record(
+    const lp_loaded_package_t      *pkg,
+    const litenpu_v6_constants_header_t *ch,
+    uint32_t                        index,
+    litenpu_v6_io_record_t         *out)
+{
+    const uint8_t *raw;
+    uint64_t       off;
+    uint32_t       io_count;
+    uint32_t       i;
+    bool           seen_nul = false;
+
+    if (pkg == NULL || ch == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    if (pkg->constants_raw == NULL || ch->io_records_size == 0u) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    io_count = ch->io_records_size / LITENPU_V6_IO_RECORD_BYTES;
+    if (index >= io_count) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    off = (uint64_t)ch->io_records_offset +
+          (uint64_t)index * (uint64_t)LITENPU_V6_IO_RECORD_BYTES;
+    if (off + (uint64_t)LITENPU_V6_IO_RECORD_BYTES > (uint64_t)pkg->constants_bytes) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    raw = pkg->constants_raw + (uint32_t)off;
+    out->direction        = raw[0];
+    out->dtype            = raw[1];
+    out->ndim             = raw[3];
+    out->arena_offset     = litenpu_v6_rd32(raw + 4u);
+    out->byte_size        = litenpu_v6_rd32(raw + 8u);
+    out->row_stride_bytes = litenpu_v6_rd32(raw + 12u);
+    litenpu_drv_memcpy(&out->scale, raw + 16u, 4u);
+    out->shape[0]         = litenpu_v6_rd32(raw + 20u);
+    out->shape[1]         = litenpu_v6_rd32(raw + 24u);
+    out->shape[2]         = litenpu_v6_rd32(raw + 28u);
+    out->shape[3]         = litenpu_v6_rd32(raw + 32u);
+    for (i = 0u; i < 24u; ++i) {
+        out->name[i] = (char)raw[36u + i];
+    }
+    out->layout            = raw[60];
+    out->prepack_kind      = raw[61];
+    out->prepack_pad_value = raw[62];
+    out->prepack_flags     = raw[63];
+
+    if (out->direction > (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    if (out->dtype < (uint8_t)LITENPU_DTYPE_INT8 ||
+        out->dtype > (uint8_t)LITENPU_DTYPE_FP32) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    if (out->ndim == 0u || out->ndim > 4u) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    for (i = 0u; i < 24u; ++i) {
+        if (seen_nul) {
+            if (out->name[i] != '\0') {
+                return LITENPU_ERR_BAD_PACKAGE;
+            }
+        } else if (out->name[i] == '\0') {
+            seen_nul = true;
+        }
+    }
+    {
+        uint32_t name_len = 0u;
+        while (name_len < 24u && out->name[name_len] != '\0') {
+            ++name_len;
+        }
+        if (litenpu_v6_validate_utf8((const uint8_t *)out->name, name_len) == 0) {
+            return LITENPU_ERR_BAD_PACKAGE;
+        }
+    }
+    if (out->dtype == (uint8_t)LITENPU_DTYPE_UINT8 ||
+        out->dtype == (uint8_t)LITENPU_DTYPE_UINT4) {
+        out->zp = (int8_t)(uint8_t)raw[2];
+    } else {
+        int z = (raw[2] >= 128u) ? ((int)raw[2] - 256) : (int)raw[2];
+        out->zp = (int8_t)z;
+    }
+    if ((uint64_t)out->arena_offset + (uint64_t)out->byte_size >
+        (uint64_t)pkg->plan.total_arena_bytes) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    return LITENPU_OK;
+}
+
+/*
+ * Shared Phase 4 model/runner package admission helper: selects a matching core
+ * (preferred core, or first cap-compatible core when `LITENPU_CORE_ANY`), validates
+ * the v6 package with RT1's `lp_pkg_load_and_validate()` using all 7 geometry fields
+ * plus required_features, and runs `lp_pkg_check_admission()` against device memory
+ * info + the selected core's on-chip capacity. Phase 5 owns context workspace/BO
+ * ownership; this helper charges only immutable model residency at load/create.
+ */
+static inline int litenpu_drv_v6_load_for_device(
+    litenpu_device_t      *dev,
+    const void            *pkg_blob,
+    size_t                 pkg_bytes,
+    uint32_t               preferred_core,
+    lp_loaded_package_t   *loaded_out,
+    litenpu_core_caps_t   *caps_out,
+    uint32_t              *core_out,
+    lp_load_diag_t        *diag_out)
+{
+    litenpu_device_info_t dinfo;
+    uint32_t              num_cores;
+    uint32_t              attempts;
+    uint32_t              a;
+    int                   first_rc = LITENPU_ERR_INVALID_ARG;
+    lp_load_diag_t        first_diag;
+    bool                  have_first = false;
+    int                   rc;
+
+    if (dev == NULL || pkg_blob == NULL || loaded_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(loaded_out, sizeof(*loaded_out));
+#if defined(__SIZEOF_SIZE_T__) && (__SIZEOF_SIZE_T__ > 4)
+    if (pkg_bytes > (size_t)0xFFFFFFFFu) {
+        return LITENPU_ERR_BOUNDS;
+    }
+#endif
+    if (diag_out != NULL) {
+        litenpu_drv_memzero(diag_out, sizeof(*diag_out));
+    }
+    litenpu_drv_memzero(&first_diag, sizeof(first_diag));
+    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+
+    num_cores = litenpu_get_num_cores(dev);
+    if (num_cores == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (preferred_core != LITENPU_CORE_ANY && preferred_core >= num_cores) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    rc = litenpu_get_device_info(dev, &dinfo);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+
+    attempts = (preferred_core == LITENPU_CORE_ANY) ? num_cores : 1u;
+    for (a = 0u; a < attempts; ++a) {
+        uint32_t             core = (preferred_core == LITENPU_CORE_ANY)
+                                        ? a
+                                        : preferred_core;
+        litenpu_core_caps_t  cc;
+        lp_hw_geometry_t     geom;
+        uint32_t             avail_features;
+        lp_loaded_package_t  tmp;
+        lp_load_diag_t       diag;
+
+        litenpu_drv_memzero(&cc, sizeof(cc));
+        litenpu_drv_memzero(&diag, sizeof(diag));
+        rc = litenpu_get_core_caps(dev, core, &cc);
+        if (rc != LITENPU_OK) {
+            if (!have_first) {
+                first_rc = rc;
+                have_first = true;
+            }
+            continue;
+        }
+        rc = litenpu_v6_geometry_from_caps(&cc, &geom);
+        if (rc == LITENPU_OK) {
+            avail_features = cc.feature_mask & dinfo.feature_mask;
+            rc = lp_pkg_load_and_validate(
+                pkg_blob,
+                (uint32_t)pkg_bytes,
+                &geom,
+                avail_features,
+                &tmp,
+                &diag);
+            if (rc == LITENPU_OK) {
+                rc = lp_pkg_check_admission(
+                    &tmp,
+                    dinfo.mem_total_bytes,
+                    dinfo.mem_free_bytes,
+                    cc.onchip_bytes,
+                    &diag);
+                if (rc == LITENPU_OK) {
+                    *loaded_out = tmp;
+                    if (caps_out != NULL) {
+                        *caps_out = cc;
+                    }
+                    if (core_out != NULL) {
+                        *core_out = core;
+                    }
+                    if (diag_out != NULL) {
+                        *diag_out = diag;
+                    }
+                    return LITENPU_OK;
+                }
+            }
+        } else {
+            diag.code = rc;
+        }
+        if (!have_first) {
+            first_rc = rc;
+            first_diag = diag;
+            have_first = true;
+        }
+        if (rc != LITENPU_ERR_HW_CAPS_MISMATCH &&
+            rc != LITENPU_ERR_ARENA_TOO_SMALL &&
+            rc != LITENPU_ERR_NO_MEM) {
+            /* Package/schema/ABI failure is core-independent: fail immediately. */
+            if (diag_out != NULL) {
+                *diag_out = diag;
+            }
+            return rc;
+        }
+    }
+    if (diag_out != NULL) {
+        *diag_out = first_diag;
+    }
+    return first_rc;
+}
 
 /* Built-In Zero-Malloc Static Fallback Pool Capacities ----------------------------------------- */
 

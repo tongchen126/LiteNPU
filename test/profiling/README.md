@@ -9,6 +9,19 @@ All generated artifacts belong under relative `build/` (for example
 `build/refactor/baseline/` or `build/profiling/_cache/`). No production source
 files are modified; all toolkit code lives under `test/profiling/`.
 
+> **Phase 4 status (working tree; independently verified PASS; ready for the Phase 4 commit — no
+> commit hash claimed):** `V-STATIC-P4` PASS zero remaining defects
+> (`build/refactor/verify/P4/static/report_r2.md`, original `report.md`; static gates
+> `git diff --check`, `gen_contracts --check`, `check_layers` 138/138/0, strict C99/key py_compile,
+> no RTL/target changes all PASS) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md`
+> and `report_r3.md`, original `report.md`; final emulator-flags delta fresh 19/19 tests 0 skips,
+> manifest SHA matches emulator, frozen `.bin` unchanged; prior fresh reused per policy: core gate
+> 238 pass + one documented opt-in `LITENPU_MATRIX_SIM` skip, R1/R2-SIM 3-tier 0-ULP 2 samples/24B,
+> required-5/full-41 matrix 3-tier 0-ULP 41/41, C mock CommandRing 0-ULP, plan budget, build matrix
+> prod/mock/kernel/RV32/boot ROM syntax; no board tests/no large `migen.sim`). Full 41/41 3-tier
+> sweep passes, required-5/W4 proxies pass, 63 root `test/test_*.py` files, one documented opt-in
+> skip; Phase 5 production execution/baking remains deferred (`-9 UNSUPPORTED_OP` as noted below).
+
 ---
 
 ## Retained Modules
@@ -150,11 +163,13 @@ probe = run_baremetal_runner_probe(
   vs `baremetal://0`, and active blockers (`linux_only`, `baremetal_only`, `shared`).
 - `baremetal_cross_compile_audit()` uses `riscv64-unknown-elf-gcc`/`nm` when
   available and caches results under `build/profiling/_cache/baremetal_cross/`.
-- `run_baremetal_runner_probe()` exercises the production default
-  `enable_hw_baking=true` path with disjoint baked/streaming descriptor buffers;
-  failures are returned in the probe dict (`available=false`, `error`) rather than
-  raised.
+- `run_baremetal_runner_probe()` compiles/runs the host `mock://` runner/batch probe;
+  in the Phase 4 tree the production runtime exposes the baking config/metadata surface
+  (`enable_hw_baking=true`, `static_desc_buf` accepted) while execution/baking ownership is
+  deferred to Phase 5, so runner execution returns deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP`
+  and the probe reports that result (`available=false`, `runner_run.rc=-9`) rather than raising.
 - `tools/capture_structural_baseline.py` and `test/test_perf_structures.py` rely
   on the structural/catalog/adapter modules; `test/test_v4_mf01_runner_baking.py`
-  exercises `baremetal_analysis` + `baremetal_runner_probe`;
-  `test/test_v4_mf02_input_prepack.py` exercises `adapter_analysis` + `structural`.
+  exercises `baremetal_analysis` + `baremetal_runner_probe` (v6 load/metadata/clean rejects and
+  Phase 5 execution deferral); `test/test_v4_mf02_input_prepack.py` exercises `adapter_analysis` +
+  `structural` (v6 prepack metadata/binding, clean rejects, and Phase 5 deferral).

@@ -44,6 +44,7 @@ if str(_REPO_ROOT) not in sys.path:
 
 from litenpu.common import HardwareConfig, LayerFlags, OpType  # noqa: E402
 from litenpu.compiler import capabilities as capmod  # noqa: E402
+from litenpu.compiler import compile_onnx_to_package  # noqa: E402
 from litenpu.compiler import plan_schema as ps  # noqa: E402
 from litenpu.compiler import _plan_contract_gen as plan_gen  # noqa: E402
 from litenpu.compiler.frontend_onnx import extract_onnx_qdq_graph  # noqa: E402
@@ -205,6 +206,18 @@ def _parse_c_header_step_kind_macros(text: str) -> dict[str, int]:
     return values
 
 
+def _parse_c_header_payload_macros(text: str) -> dict[str, int]:
+    values: dict[str, int] = {}
+    for match in re.finditer(
+        r"^\s*#define\s+(LP_PAYLOAD_KIND_[A-Z0-9_]+)\s+([0-9]+)[uU]?\s*$", text, re.M
+    ):
+        name = match.group(1)[len("LP_PAYLOAD_KIND_"):]
+        if name in values:
+            raise AssertionError(f"duplicate generated C payload-kind macro {match.group(1)}")
+        values[name] = int(match.group(2))
+    return values
+
+
 def _parse_c_enum_step_kinds(text: str) -> list[tuple[str, str]]:
     block = re.search(r"typedef\s+enum\s*\{([^}]*)\}\s*lp_step_kind_t\s*;", text, re.S)
     if block is None:
@@ -219,6 +232,81 @@ def _parse_c_enum_step_kinds(text: str) -> list[tuple[str, str]]:
             raise AssertionError(f"unexpected lp_step_kind_t enum entry: {item!r}")
         out.append((match.group(1), match.group(2)))
     return out
+
+
+# Expected hardware resource engine for each hardware-capable OpType (contract resource classes).
+_HW_ENGINE_BY_OPTYPE: dict[str, str] = {
+    "GEMM": "TILE",
+    "CONV2D": "TILE",
+    "DEPTHWISE_CONV2D": "TILE",
+    "BATCHED_MATMUL": "TILE",
+    "MAXPOOL2D": "TILE",
+    "AVGPOOL2D": "TILE",
+    "GLOBAL_AVGPOOL2D": "TILE",
+    "GLOBAL_MAXPOOL2D": "TILE",
+    "GATHER": "TILE",
+    "CONCAT": "DMA2D",
+    "SLICE": "DMA2D",
+    "PAD": "DMA2D",
+    "RESIZE_NEAREST": "DMA2D",
+    "ELEMWISE_ADD": "POINTWISE",
+    "ELEMWISE_MUL": "POINTWISE",
+    "LUT_ACT": "POINTWISE",
+    "LAYERNORM": "NORM_REDUCE",
+    "RMSNORM": "NORM_REDUCE",
+    "SOFTMAX_FP32": "NORM_REDUCE",
+    "TRANSPOSE_2D": "TRANSPOSE",
+}
+
+# Frozen CPU/layout kind mapping for non-HW steps (contract CPU fallback classification).
+_CPU_LAYOUT_STEP_KIND: dict[str, str] = {
+    "FLATTEN_RESHAPE": "COPY_STRIDED",
+    "QUANTIZE_INPUT": "QUANTIZE",
+    "DEQUANTIZE_OUTPUT": "DEQUANTIZE",
+    "TRANSPOSE_2D": "TRANSPOSE",
+    "PAD": "PAD_TAIL",
+    "CONCAT": "COPY_STRIDED",
+    "SLICE": "COPY_STRIDED",
+    "RESIZE_NEAREST": "COPY_STRIDED",
+}
+
+# Expected architecture coverage for the five required high-value matrix proxies.
+_REQUIRED_MODEL_EXPECTED_OPS: dict[str, frozenset[str]] = {
+    "resnet18": frozenset({
+        "CONV2D", "ELEMWISE_ADD", "GLOBAL_AVGPOOL2D", "FLATTEN_RESHAPE", "GEMM",
+    }),
+    "mobilenetv3_small": frozenset({
+        "CONV2D", "DEPTHWISE_CONV2D", "GLOBAL_AVGPOOL2D", "ELEMWISE_MUL",
+        "ELEMWISE_ADD", "FLATTEN_RESHAPE", "GEMM",
+    }),
+    "bert_base": frozenset({
+        "LAYERNORM", "GEMM", "FLATTEN_RESHAPE", "TRANSPOSE_2D", "BATCHED_MATMUL",
+        "SOFTMAX_FP32", "ELEMWISE_ADD",
+    }),
+    "vit_b16": frozenset({
+        "CONV2D", "FLATTEN_RESHAPE", "GEMM", "CONCAT", "ELEMWISE_ADD", "LAYERNORM",
+        "TRANSPOSE_2D", "BATCHED_MATMUL", "SOFTMAX_FP32", "SLICE",
+    }),
+    "yolov8n_w4": frozenset({
+        "CONV2D", "MAXPOOL2D", "CONCAT", "RESIZE_NEAREST",
+    }),
+}
+
+_REQUIRED_MODEL_EXPECTED_ENGINES: dict[str, frozenset[str]] = {
+    "resnet18": frozenset({"TILE", "POINTWISE", "CPU"}),
+    "mobilenetv3_small": frozenset({"TILE", "POINTWISE", "CPU"}),
+    "bert_base": frozenset({"TILE", "NORM_REDUCE", "TRANSPOSE", "POINTWISE", "CPU"}),
+    "vit_b16": frozenset({
+        "TILE", "DMA2D", "NORM_REDUCE", "POINTWISE", "TRANSPOSE", "CPU",
+    }),
+    "yolov8n_w4": frozenset({"TILE", "DMA2D"}),
+}
+
+
+def _expected_emitted_kind(op_name: str, hw_accelerated: bool) -> str:
+    if hw_accelerated:
+        return "COMPUTE_HW"
+    return _CPU_LAYOUT_STEP_KIND.get(op_name, "COMPUTE_CPU")
 
 
 def _mini_model_config(model) -> HardwareConfig:
@@ -279,11 +367,12 @@ class TestClosedStepKindContract(unittest.TestCase):
             set(EXPECTED_STEP_KINDS),
         )
 
-        # PayloadKind is also a small closed set matching spec/generated header.
+        # PayloadKind is also a small closed set matching spec/Python/C generated artifacts.
         spec_payload = self.spec["enums"]["payload_kind"]
         py_payload = {m.name: int(m.value) for m in ps.PayloadKind}
         self.assertEqual(py_payload, spec_payload)
         self.assertEqual(set(spec_payload), {"NONE", "GEMM"})
+        self.assertEqual(_parse_c_header_payload_macros(gen_header), spec_payload)
 
         # Explicitly prove there is no escape generic/other kind in any representation.
         forbidden = {"OTHER", "UNKNOWN", "CUSTOM", "GENERIC", "PLUGIN", "VENDOR"}
@@ -387,6 +476,14 @@ class TestStepKindCoverageMatrix(unittest.TestCase):
             if not ops:
                 raise AssertionError(f"catalog model {name} has no ONNX nodes")
             cls.models[name] = (model, proto, ops)
+        # Compile the required high-value proxies through the real v6 compiler once. These
+        # emitted packages/plans are the primary step-kind evidence below (never skipped).
+        cls.required_compiled = {}
+        for name in _REQUIRED_MODELS:
+            model = cls.catalog[name]
+            cls.required_compiled[name] = compile_onnx_to_package(
+                model.build_fn(), hw_config=_mini_model_config(model),
+            )
 
     def test_03_onnx_op_coverage_all_catalog_rows(self) -> None:
         # Explicit mapping tables themselves must only reference existing closed step kinds.
@@ -467,7 +564,9 @@ class TestStepKindCoverageMatrix(unittest.TestCase):
                         self.assertNotIn("COMPUTE_HW", kinds, f"non-HW IR op {ir_op} mapped to COMPUTE_HW")
                         self.assertIn("COMPUTE_CPU", kinds, f"non-HW IR op {ir_op} lacks COMPUTE_CPU path")
 
-            # Lower with the model's declared feature mask and verify selected step path per layer.
+            # Lower with the model's declared feature mask and verify allowed step path per layer
+            # (the real emitted v6 Plan step kind/engine/payload mapping for required models is
+            # compiled and asserted independently in test_06 below).
             lowered = lower_graph_ir(graph_ir, hw_config=_mini_model_config(model))
             self.assertGreater(len(lowered.layer_descs), 0, name)
             for layer_idx, desc in enumerate(lowered.layer_descs):
@@ -492,7 +591,8 @@ class TestStepKindCoverageMatrix(unittest.TestCase):
                             self.assertTrue(kinds <= {"COMPUTE_CPU", "QUANTIZE", "DEQUANTIZE"})
                         else:
                             self.assertEqual(kinds, _CPU_ONLY)
-                    selected = "COMPUTE_HW" if (flags & LayerFlags.HW_ACCELERATED) else "COMPUTE_CPU"
+                    is_hw = bool(flags & LayerFlags.HW_ACCELERATED)
+                    selected = _expected_emitted_kind(op_name, is_hw)
                     self.assertIn(selected, kinds, f"{name} layer {layer_idx} ({op_name}) selected {selected}")
                     if selected == "COMPUTE_HW":
                         self.assertTrue(capability.hw_capable, f"{name} {op_name} hardware path is not capable")
@@ -563,58 +663,269 @@ class TestStepKindCoverageMatrix(unittest.TestCase):
         self.assertEqual(mapped_kinds | {"SYNC_RANGE"}, _CLOSED_KINDS)
         self.assertNotIn("SYNC_RANGE", mapped_kinds)  # sync is a plan step, not an operator math kind
 
-    def test_06_representative_models_have_closed_step_sequences(self) -> None:
-        # Build a deterministic conceptual step sequence for each required model from its
-        # lowered layer op types plus canonical quantization/sync boundary steps; every step
-        # kind in each sequence must belong to the frozen 9-kind set.
-        for name in _REQUIRED_MODELS:
-            model, proto, _ = self.models[name]
-            graph_ir = extract_onnx_qdq_graph(proto)
-            lowered = lower_graph_ir(graph_ir, hw_config=_mini_model_config(model))
-            sequence: list[str] = []
-            for desc in lowered.layer_descs:
-                op_name = OpType(int(desc.op_type)).name
-                flags = LayerFlags(int(desc.flags))
-                kinds = OPTYPE_STEP_KINDS[op_name]
-                selected = "COMPUTE_HW" if (flags & LayerFlags.HW_ACCELERATED) else "COMPUTE_CPU"
-                with self.subTest(model=name, op_type=op_name, selected=selected):
-                    self.assertIn(selected, kinds)
-                    self.assertIn(selected, _CLOSED_KINDS)
-                sequence.append(selected)
-                if op_name == "TRANSPOSE_2D":
-                    sequence.append("TRANSPOSE")
-                if op_name == "FLATTEN_RESHAPE":
-                    sequence.append("COPY_STRIDED")
-                if op_name == "PAD":
-                    sequence.append("PAD_TAIL")
-            # Canonical boundary range sync step (if a host/device range sync is emitted).
-            sequence.append("SYNC_RANGE")
-            with self.subTest(model=name):
-                self.assertGreater(len(sequence), 1)
-                self.assertTrue(set(sequence) <= _CLOSED_KINDS)
-                self.assertIn("SYNC_RANGE", sequence)
-                self.assertTrue(any(k in ("COMPUTE_HW", "COMPUTE_CPU") for k in sequence))
+    def test_06_required_models_emit_closed_v6_plan_steps_and_payload_refs(self) -> None:
+        closed_kind_ids = {int(k): n for n, k in EXPECTED_STEP_KINDS.items()}
+        closed_payload_ids = {int(m.value): m.name for m in ps.PayloadKind}
+        closed_engine_ids = {int(e.value): e.name for e in ps.EngineId}
+        self.assertEqual(set(closed_kind_ids.values()), _CLOSED_KINDS)
+        self.assertEqual(set(closed_payload_ids.values()), {"NONE", "GEMM"})
 
-        # Quantize/dequantize/compact rows/transpose/pad tail/copy strided/sync range are all
-        # expressible as existing step kinds without introducing a new generic step.
+        all_kinds: set[str] = set()
+        all_engines: set[str] = set()
+        all_payloads: set[str] = set()
+        all_ops: set[str] = set()
+
+        for name in _REQUIRED_MODELS:
+            compiled = self.required_compiled[name]
+            plan = compiled.plan
+            parsed = compiled.parsed_package
+            layout = compiled.normalized_layout
+            self.assertIsNotNone(plan, name)
+            self.assertIsNotNone(parsed, name)
+            self.assertIsNotNone(layout, name)
+            self.assertEqual(int(parsed.header.abi_version), 6, name)
+            self.assertEqual(int(compiled.header.abi_version), 6, name)
+            self.assertEqual(int(parsed.required_features) & ~int(
+                _mini_model_config(self.catalog[name]).feature_mask
+            ), 0, name)
+
+            plan_steps = tuple(plan.steps)
+            parsed_steps = tuple(parsed.steps)
+            norm_steps = tuple(layout.steps)
+            self.assertEqual(len(plan_steps), len(parsed_steps), name)
+            self.assertGreater(len(norm_steps), 0, name)
+            self.assertEqual(len(norm_steps), len(compiled.lowered.layer_descs), name)
+            self.assertGreaterEqual(len(plan_steps), len(norm_steps), name)
+
+            # Contract allows an optional final SYNC_RANGE (NOP) step only.
+            for extra_idx in range(len(norm_steps), len(plan_steps)):
+                extra = plan_steps[extra_idx]
+                with self.subTest(model=name, extra_step=extra_idx):
+                    self.assertEqual(
+                        int(extra.kind), int(ps.StepKind.SYNC_RANGE),
+                        f"{name} extra plan step is not SYNC_RANGE",
+                    )
+                    self.assertEqual(
+                        int(extra.payload_kind), int(ps.PayloadKind.NONE),
+                        f"{name} SYNC_RANGE payload_kind must be NONE",
+                    )
+                    self.assertEqual(int(extra.payload_size), 128)
+                    self.assertFalse(extra.tile_loop.active)
+                    self.assertEqual(int(extra.template_size), 0)
+                    # Trailing OpRecord payload reference must stay in CONSTANTS bounds.
+                    self.assertEqual(
+                        int(extra.payload_offset),
+                        int(layout.constants_header.op_records_offset) + extra_idx * 128,
+                    )
+
+            constants = bytes(parsed.constants)
+            chdr = layout.constants_header
+            templates_len = len(parsed.templates)
+            tensor_count = len(parsed.tensors)
+            model_kinds: set[str] = set()
+            model_engines: set[str] = set()
+            model_payloads: set[str] = set()
+            model_ops: set[str] = set()
+
+            for idx, (nstep, pstep, wstep) in enumerate(
+                zip(norm_steps, plan_steps, parsed_steps)
+            ):
+                # In-memory emitted Plan must survive wire serialization/parse identically.
+                self.assertEqual(
+                    (
+                        int(pstep.kind), int(pstep.engine_id), int(pstep.payload_kind),
+                        int(pstep.payload_offset), int(pstep.payload_size),
+                    ),
+                    (
+                        int(wstep.kind), int(wstep.engine_id), int(wstep.payload_kind),
+                        int(wstep.payload_offset), int(wstep.payload_size),
+                    ),
+                    f"{name} step {idx} Plan/wire field mismatch",
+                )
+                kind_id = int(pstep.kind)
+                engine_id = int(pstep.engine_id)
+                payload_id = int(pstep.payload_kind)
+                op_name = OpType(int(nstep.op_type)).name
+                with self.subTest(model=name, step=idx, op_type=op_name):
+                    # Closed sets: no new step kind / payload kind / engine id accepted.
+                    self.assertIn(kind_id, closed_kind_ids)
+                    kind_name = closed_kind_ids[kind_id]
+                    self.assertIn(kind_name, _CLOSED_KINDS)
+                    self.assertIn(payload_id, closed_payload_ids)
+                    payload_name = closed_payload_ids[payload_id]
+                    self.assertIn(engine_id, closed_engine_ids)
+                    engine_name = closed_engine_ids[engine_id]
+
+                    # Emitted Plan step matches normalized classification and lowered flags.
+                    self.assertEqual(kind_id, int(nstep.step_kind))
+                    self.assertEqual(engine_id, int(nstep.engine_id))
+                    self.assertEqual(payload_id, int(nstep.payload_kind))
+                    self.assertIn(op_name, OPTYPE_STEP_KINDS)
+                    allowed_kinds = OPTYPE_STEP_KINDS[op_name]
+                    self.assertTrue(allowed_kinds <= _CLOSED_KINDS)
+                    self.assertIn(
+                        kind_name, allowed_kinds,
+                        f"{name} step {idx} ({op_name}) emitted disallowed kind {kind_name}",
+                    )
+                    flags = int(nstep.layer_desc.flags)
+                    is_hw = bool(flags & int(LayerFlags.HW_ACCELERATED))
+                    capability = capmod.operator_capability(OpType[op_name])
+                    expected_kind = _expected_emitted_kind(op_name, is_hw)
+                    self.assertEqual(
+                        kind_name, expected_kind,
+                        f"{name} step {idx} ({op_name}) kind {kind_name} != expected {expected_kind}",
+                    )
+                    if is_hw:
+                        self.assertTrue(
+                            capability.hw_capable,
+                            f"{name} step {idx} ({op_name}) HW path is not hw_capable",
+                        )
+                        self.assertIn(op_name, _HW_ENGINE_BY_OPTYPE)
+                        expected_engine = _HW_ENGINE_BY_OPTYPE[op_name]
+                    else:
+                        expected_engine = "CPU"
+                        self.assertNotEqual(kind_name, "COMPUTE_HW")
+                    self.assertEqual(
+                        engine_name, expected_engine,
+                        f"{name} step {idx} ({op_name}) engine {engine_name} != {expected_engine}",
+                    )
+                    if capability.category is capmod.OperatorCategory.CPU_ONLY:
+                        self.assertNotEqual(kind_name, "COMPUTE_HW")
+
+                    # Payload references must be valid in v6 CONSTANTS / LCP2 / OpRecords.
+                    off = int(pstep.payload_offset)
+                    size = int(pstep.payload_size)
+                    self.assertGreaterEqual(off, 0)
+                    self.assertLessEqual(off + size, len(constants))
+                    self.assertEqual(int(nstep.payload_span.byte_offset), off)
+                    self.assertGreaterEqual(int(nstep.payload_span.byte_len), size)
+                    if payload_name == "GEMM":
+                        self.assertEqual(kind_name, "COMPUTE_HW")
+                        self.assertEqual(op_name, "GEMM")
+                        self.assertFalse(bool(flags & int(LayerFlags.FUSED_LUT)))
+                        self.assertEqual(size, 32)
+                        self.assertEqual(off % 64, 0)
+                        cp = ps.ComputePayload.unpack(constants[off:off + 32])
+                        self.assertEqual(cp.params_size, 128)
+                        self.assertEqual(cp.params_offset, off + 32)
+                        self.assertLessEqual(cp.params_offset + cp.params_size, len(constants))
+                        self.assertEqual((cp.reserved0, cp.reserved1), (0, 0))
+                        for ref_name in (
+                            "input_tensor", "input2_tensor", "weight_tensor",
+                            "output_tensor", "epilogue_tensor", "lut_tensor",
+                        ):
+                            ref = int(getattr(cp, ref_name))
+                            self.assertTrue(
+                                ref == int(ps.GEMM_TENSOR_REF_NONE) or ref < tensor_count,
+                                f"{name} step {idx} {ref_name}={ref} invalid",
+                            )
+                        self.assertNotEqual(cp.input_tensor, int(ps.GEMM_TENSOR_REF_NONE))
+                        self.assertNotEqual(cp.weight_tensor, int(ps.GEMM_TENSOR_REF_NONE))
+                        self.assertNotEqual(cp.output_tensor, int(ps.GEMM_TENSOR_REF_NONE))
+                        self.assertNotEqual(cp.epilogue_tensor, int(ps.GEMM_TENSOR_REF_NONE))
+                    else:
+                        self.assertEqual(payload_name, "NONE")
+                        self.assertEqual(size, 128)
+                        self.assertEqual(off, int(chdr.op_records_offset) + idx * 128)
+
+                    # Tile loop/template contract: active only on COMPUTE_HW steps.
+                    if kind_name == "COMPUTE_HW":
+                        self.assertTrue(pstep.tile_loop.active)
+                        self.assertEqual(int(pstep.tile_loop.pipe_depth), 0)
+                        self.assertGreater(int(pstep.tile_loop.tile_count), 0)
+                        self.assertGreater(int(pstep.template_size), 0)
+                        self.assertEqual(int(pstep.template_size) % 64, 0)
+                        self.assertEqual(
+                            int(pstep.tile_loop.tile_count) * 64,
+                            int(pstep.template_size),
+                        )
+                        self.assertEqual(int(pstep.template_offset) % 64, 0)
+                        self.assertLessEqual(
+                            int(pstep.template_offset) + int(pstep.template_size),
+                            templates_len,
+                        )
+                        self.assertTrue(any(
+                            int(stage.engine_id) == int(ps.EngineId.TILE)
+                            and int(stage.lag) == 0
+                            for stage in pstep.tile_loop.stages
+                        ))
+                    else:
+                        self.assertFalse(pstep.tile_loop.active)
+                        self.assertEqual(int(pstep.template_size), 0)
+
+                    model_kinds.add(kind_name)
+                    model_engines.add(engine_name)
+                    model_payloads.add(payload_name)
+                    model_ops.add(op_name)
+
+            with self.subTest(model=name, summary=True):
+                self.assertIn("COMPUTE_HW", model_kinds)
+                self.assertTrue(
+                    _REQUIRED_MODEL_EXPECTED_OPS[name] <= model_ops,
+                    f"{name} missing expected emitted ops: "
+                    f"{sorted(_REQUIRED_MODEL_EXPECTED_OPS[name] - model_ops)}",
+                )
+                self.assertTrue(
+                    _REQUIRED_MODEL_EXPECTED_ENGINES[name] <= model_engines,
+                    f"{name} missing expected engines: "
+                    f"{sorted(_REQUIRED_MODEL_EXPECTED_ENGINES[name] - model_engines)}",
+                )
+                self.assertTrue(model_kinds <= _CLOSED_KINDS)
+                self.assertTrue(model_payloads <= {"NONE", "GEMM"})
+                self.assertTrue(model_engines <= set(closed_engine_ids.values()))
+                # Models with CPU layout glue must emit its closed layout kind.
+                if any(
+                    not bool(int(s.layer_desc.flags) & int(LayerFlags.HW_ACCELERATED))
+                    for s in norm_steps
+                ):
+                    self.assertIn("COPY_STRIDED", model_kinds)
+
+            all_kinds |= model_kinds
+            all_engines |= model_engines
+            all_payloads |= model_payloads
+            all_ops |= model_ops
+
+        # Required high-value models collectively exercise meaningful closed kind/engine/payload
+        # variety and mapping (not just a single trivial kind).
+        self.assertTrue({"COMPUTE_HW", "COPY_STRIDED"} <= all_kinds)
+        self.assertTrue(all_kinds <= _CLOSED_KINDS)
+        self.assertEqual(all_payloads, {"NONE", "GEMM"})
+        self.assertTrue({
+            "TILE", "DMA2D", "NORM_REDUCE", "POINTWISE", "TRANSPOSE", "CPU",
+        } <= all_engines)
+        self.assertTrue(all_engines <= set(closed_engine_ids.values()))
+        self.assertIn("CONV2D", all_ops)
+        self.assertIn("GEMM", all_ops)
+        self.assertIn("BATCHED_MATMUL", all_ops)
+        self.assertIn("LAYERNORM", all_ops)
+        self.assertIn("MAXPOOL2D", all_ops)
+        self.assertIn("CONCAT", all_ops)
+        self.assertIn("RESIZE_NEAREST", all_ops)
+
+        # All nine closed kinds remain expressible/validated end-to-end even when the current
+        # real plans do not emit the optional final SYNC_RANGE or CPU-only layout steps.
         composite = [
-            "QUANTIZE", "COPY_STRIDED", "PAD_TAIL", "TRANSPOSE",
-            "COMPUTE_HW", "COMPACT_ROWS", "COMPUTE_CPU", "DEQUANTIZE", "SYNC_RANGE",
+            "COMPUTE_HW", "COMPUTE_CPU", "COPY_STRIDED", "PAD_TAIL", "TRANSPOSE",
+            "COMPACT_ROWS", "QUANTIZE", "DEQUANTIZE", "SYNC_RANGE",
         ]
-        self.assertTrue(set(composite) <= _CLOSED_KINDS)
         self.assertEqual(set(composite), _CLOSED_KINDS)
         steps = tuple(
             ps.Step(
                 kind=int(ps.StepKind[kind]),
-                engine_id=int(ps.EngineId.TILE),
+                engine_id=int(
+                    ps.EngineId.SYNC if kind == "SYNC_RANGE" else ps.EngineId.TILE
+                ),
                 flags=int(ps.STEP_FLAG_EXPLICIT_DEPS),
+                payload_kind=int(ps.PayloadKind.NONE),
             )
             for kind in composite
         )
         ps.validate_plan(ps.Plan(steps=steps))
-        parsed = ps.parse_v6_package(ps.build_v6_package(ps.Plan(steps=steps)))
-        self.assertEqual([ps.StepKind(int(s.kind)).name for s in parsed.steps], composite)
-
+        parsed_all = ps.parse_v6_package(ps.build_v6_package(ps.Plan(steps=steps)))
+        self.assertEqual(
+            [ps.StepKind(int(s.kind)).name for s in parsed_all.steps],
+            composite,
+        )
 
 if __name__ == "__main__":
     unittest.main()

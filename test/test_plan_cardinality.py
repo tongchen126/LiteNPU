@@ -24,6 +24,7 @@ import unittest
 
 from litenpu.common import HWFeature, HardwareConfig, compute_crc32
 from litenpu.compiler import plan_builder as pb
+from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from test.harness.models import build_parametric_gemm_onnx
 
@@ -179,6 +180,20 @@ class TestPlanCardinality(unittest.TestCase):
         self.assertEqual(int(ph.buffer_count), 6)
         self.assertEqual(int(ph.tensor_count), len(self.parsed.tensors))
         self.assertEqual(int(ph.constant_bytes), len(self.parsed.constants))
+        # Phase 4 full-plan LCP2 CONSTANTS with per-step OpRecord table + IO records.
+        hdr = pp.unpack_constants_header(self.parsed.constants)
+        self.assertEqual(int(hdr.magic), int(pp.CONSTANTS_MAGIC))
+        self.assertEqual(int(hdr.version), pp.CONSTANTS_VERSION)
+        self.assertEqual(int(hdr.record_count), int(ph.step_count))
+        self.assertEqual(int(hdr.op_records_size), int(ph.step_count) * int(pp.OP_RECORD_BYTES))
+        self.assertEqual(int(hdr.io_records_size), 2 * int(pp.V6_IO_RECORD_BYTES))
+        self.assertEqual(int(hdr.total_size), len(self.parsed.constants))
+        op_records = pp.unpack_op_records(
+            pp.split_constants_regions(self.parsed.constants)["op_records"],
+            count=int(ph.step_count),
+        )
+        self.assertEqual(len(op_records), int(ph.step_count))
+        self.assertTrue(all(r.magic == pp.OP_RECORD_MAGIC for r in op_records))
 
     def test_exec_plan_count_zero_and_two_rejected_plan_count(self) -> None:
         for count in (0, 2):

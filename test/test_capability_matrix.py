@@ -50,7 +50,6 @@ from litenpu.common import (  # noqa: E402
     LITENPU_ABI_VERSION,
     LITENPU_HW_ABI_VERSION,
     LITENPU_PKG_ABI_VERSION,
-    LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
     LITENPU_PKG_MAGIC,
     LITENPU_PAD64_CONFLICT_MOD,
     LITENPU_PAD64_EXTRA_BYTES,
@@ -399,6 +398,7 @@ class TestCapabilityMatrix(unittest.TestCase):
             "#include <stdint.h>",
             '#include "litenpu_capability_gen.h"',
             '#include "litenpu_package.h"',
+            '#include "litenpu_plan.h"',
             '#include "litenpu_abi.h"',
             "",
         ]
@@ -431,11 +431,7 @@ class TestCapabilityMatrix(unittest.TestCase):
             "LITENPU_LUT_BYTES": 256,
             "LITENPU_PKG_MAGIC": LITENPU_PKG_MAGIC,
             "LITENPU_PKG_ABI_VERSION": LITENPU_PKG_ABI_VERSION,
-            "LITENPU_PKG_ABI_VERSION_MIN": LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
             "LITENPU_CHANNEL_EPILOGUE_BYTES": 12,
-            "LITENPU_PKG_HEADER_BYTES": 64,
-            "LITENPU_LAYER_DESC_BYTES": 64,
-            "LITENPU_PKG_IO_BINDING_BYTES": 64,
             "LITENPU_DMA_BUS_WIDTH_MIN": min(constraints["dma_bus_widths"]),
             "LITENPU_DMA_BUS_WIDTH_MAX": max(constraints["dma_bus_widths"]),
             "LITENPU_PHYS_ADDR_BITS_MIN": constraints["phys_addr_bits_range"][0],
@@ -453,12 +449,16 @@ class TestCapabilityMatrix(unittest.TestCase):
             lines.append(
                 f'_Static_assert({macro} == {int(value)}u, "{macro} mismatch");'
             )
-        # Geometry structs / shared package ABI layout.
+        # v6-only package ABI + shared epilogue layout (no legacy v5 package structs/macros).
         lines.extend([
-            '_Static_assert(sizeof(litenpu_pkg_header_t) == LITENPU_PKG_HEADER_BYTES, "pkg hdr");',
-            '_Static_assert(sizeof(litenpu_layer_desc_t) == LITENPU_LAYER_DESC_BYTES, "layer desc");',
+            '_Static_assert(LITENPU_PKG_ABI_VERSION == 6u, "pkg abi v6");',
+            '#if defined(LITENPU_PKG_ABI_VERSION_MIN)',
+            '#error "legacy LITENPU_PKG_ABI_VERSION_MIN must not be defined"',
+            '#endif',
+            '_Static_assert(LP_PKG_V6_ABI_VERSION == LITENPU_PKG_ABI_VERSION, "plan pkg abi agrees");',
+            '_Static_assert(LP_PKG_V6_MAGIC == LITENPU_PKG_MAGIC, "plan pkg magic agrees");',
+            '_Static_assert(sizeof(lp_pkg_v6_header_t) == 128u, "v6 header bytes");',
             '_Static_assert(sizeof(litenpu_channel_epilogue_t) == LITENPU_CHANNEL_EPILOGUE_BYTES, "epi");',
-            '_Static_assert(sizeof(litenpu_pkg_io_binding_t) == LITENPU_PKG_IO_BINDING_BYTES, "io binding");',
             "int litenpu_phase2_geometry_c_probe(void) { return 0; }",
         ])
         self._compile_c_probe(
@@ -1326,11 +1326,7 @@ class TestCapabilityMatrix(unittest.TestCase):
             "hw_abi_version": "HW_ABI_VERSION",
             "pkg_magic": "PKG_MAGIC",
             "pkg_abi_version": "PKG_ABI_VERSION",
-            "pkg_abi_version_min": "PKG_ABI_VERSION_MIN",
             "channel_epilogue_bytes": "CHANNEL_EPILOGUE_BYTES",
-            "package_header_bytes": "PACKAGE_HEADER_BYTES",
-            "layer_desc_bytes": "LAYER_DESC_BYTES",
-            "io_binding_bytes": "IO_BINDING_BYTES",
             "hw_desc_bytes": "HW_DESC_BYTES",
             "hw_desc_words": "HW_DESC_WORDS",
             "lut_bytes": "LUT_BYTES",
@@ -1338,9 +1334,16 @@ class TestCapabilityMatrix(unittest.TestCase):
         }
         for key, attr in abi_attr_map.items():
             self.assertEqual(getattr(_contract_gen, attr), abi[key])
+        self.assertEqual(abi["pkg_abi_version"], 6)
+        for legacy_key in ("pkg_abi_version_min", "package_header_bytes",
+                           "layer_desc_bytes", "io_binding_bytes"):
+            self.assertNotIn(legacy_key, abi)
+        for legacy_attr in ("PKG_ABI_VERSION_MIN", "PACKAGE_HEADER_BYTES",
+                            "LAYER_DESC_BYTES", "IO_BINDING_BYTES"):
+            self.assertFalse(hasattr(_contract_gen, legacy_attr), legacy_attr)
         self.assertEqual(common.LITENPU_PKG_MAGIC, abi["pkg_magic"])
         self.assertEqual(common.LITENPU_PKG_ABI_VERSION, abi["pkg_abi_version"])
-        self.assertEqual(common.LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED, abi["pkg_abi_version_min"])
+        self.assertFalse(hasattr(common, "LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED"))
         self.assertEqual(common.LITENPU_HW_ABI_VERSION, abi["hw_abi_version"])
         self.assertEqual(common.LITENPU_ABI_VERSION, abi["hw_abi_version"])
         self.assertEqual(common.LITENPU_ALIGN_BYTES, defaults["align_bytes"])
@@ -1471,11 +1474,7 @@ class TestCapabilityMatrix(unittest.TestCase):
             '_Static_assert(LITENPU_LUT_BYTES == %du, "lut bytes");' % abi["lut_bytes"],
             '_Static_assert(LITENPU_PKG_MAGIC == 0x%08Xu, "pkg magic");' % abi["pkg_magic"],
             '_Static_assert(LITENPU_PKG_ABI_VERSION == %du, "pkg ver");' % abi["pkg_abi_version"],
-            '_Static_assert(LITENPU_PKG_ABI_VERSION_MIN == %du, "pkg ver min");' % abi["pkg_abi_version_min"],
             '_Static_assert(LITENPU_CHANNEL_EPILOGUE_BYTES == %du, "epi bytes");' % abi["channel_epilogue_bytes"],
-            '_Static_assert(LITENPU_PKG_HEADER_BYTES == %du, "hdr bytes");' % abi["package_header_bytes"],
-            '_Static_assert(LITENPU_LAYER_DESC_BYTES == %du, "layer bytes");' % abi["layer_desc_bytes"],
-            '_Static_assert(LITENPU_PKG_IO_BINDING_BYTES == %du, "io bytes");' % abi["io_binding_bytes"],
             '_Static_assert(LITENPU_DEFAULT_TILE_M == %du, "tile m");' % defaults["tile_m"],
             '_Static_assert(LITENPU_DEFAULT_TILE_N == %du, "tile n");' % defaults["tile_n"],
             '_Static_assert(LITENPU_DEFAULT_TILE_K == %du, "tile k");' % defaults["tile_k"],
@@ -1527,7 +1526,6 @@ class TestCapabilityMatrix(unittest.TestCase):
               for name, mask in _contract_gen.FEATURE_PRESETS.items()],
             '_Static_assert(LITENPU_HW_ABI_VERSION == %du, "hw abi");' % abi["hw_abi_version"],
             '_Static_assert(LITENPU_PKG_ABI_VERSION == %du, "pkg ver");' % abi["pkg_abi_version"],
-            '_Static_assert(LITENPU_PKG_ABI_VERSION_MIN == %du, "pkg min");' % abi["pkg_abi_version_min"],
             '_Static_assert(LITENPU_ALIGN_BYTES == %du, "align");' % defaults["align_bytes"],
             '_Static_assert(LITENPU_PHYS_ADDR_BITS == %du, "phys bits");' % defaults["phys_addr_bits"],
             '_Static_assert(LITENPU_DMA_TIMEOUT_DEFAULT == %du, "dma timeout");' % defaults["dma_timeout_default"],
@@ -1595,6 +1593,12 @@ class TestCapabilityMatrix(unittest.TestCase):
         bad_specs.append(s)
         s = json.loads(json.dumps(spec))
         s["geometry"]["constraints"]["phys_addr_bits_range"] = [64, 32]
+        bad_specs.append(s)
+        s = json.loads(json.dumps(spec))
+        s["abi"]["package_header_bytes"] = 64
+        bad_specs.append(s)
+        s = json.loads(json.dumps(spec))
+        s["abi"]["pkg_abi_version_min"] = 4
         bad_specs.append(s)
         for bad in bad_specs:
             with self.assertRaises(ValueError):
@@ -1975,7 +1979,7 @@ class TestCapabilityMatrix(unittest.TestCase):
 
     # 9. V-STATIC-P2 regression: A-03 leftover literals and package layout C macros ---------------
 
-    def test_10_a03_leftover_literal_defaults_and_package_layout_macros(self) -> None:
+    def test_10_a03_leftover_literal_defaults_and_v6_package_clean_surfaces(self) -> None:
         spec = self.spec
         defaults = spec["geometry"]["defaults"]
         abi = spec["abi"]
@@ -1992,19 +1996,13 @@ class TestCapabilityMatrix(unittest.TestCase):
         self.assertEqual(_contract_gen.GEOMETRY_DEFAULT_DMA_BYTES,
                          defaults["dma_bus_width"] // 8)
 
-        # Runtime defaults match generated contract / spec constants.
-        hdr_default = common.PackageHeader()
-        self.assertEqual(
-            (hdr_default.tile_m, hdr_default.tile_n, hdr_default.tile_k),
-            (gen_defaults["tile_m"], gen_defaults["tile_n"], gen_defaults["tile_k"]),
-        )
-        self.assertEqual(len(hdr_default.pack()), abi["package_header_bytes"])
+        # Runtime lowering op-IR defaults match generated contract / spec constants.
         layer_default = common.LayerDesc()
         self.assertEqual(
             (layer_default.m_padded, layer_default.n_padded, layer_default.k_padded),
             (gen_defaults["tile_m"], gen_defaults["tile_n"], gen_defaults["tile_k"]),
         )
-        self.assertEqual(len(layer_default.pack()), abi["layer_desc_bytes"])
+        self.assertEqual(common.LayerDesc.SIZE_BYTES, 64)
         self.assertEqual(
             inspect.signature(common.compute_group_quant_params).parameters["tile_k"].default,
             gen_defaults["tile_k"],
@@ -2052,9 +2050,6 @@ class TestCapabilityMatrix(unittest.TestCase):
             self.fail(f"missing default for {func_name}({arg_name}) in common.py")
 
         expected_exprs = [
-            ("class", "PackageHeader", "tile_m", "GEOMETRY_DEFAULT_TILE_M"),
-            ("class", "PackageHeader", "tile_n", "GEOMETRY_DEFAULT_TILE_N"),
-            ("class", "PackageHeader", "tile_k", "GEOMETRY_DEFAULT_TILE_K"),
             ("class", "LayerDesc", "m_padded", "GEOMETRY_DEFAULT_TILE_M"),
             ("class", "LayerDesc", "n_padded", "GEOMETRY_DEFAULT_TILE_N"),
             ("class", "LayerDesc", "k_padded", "GEOMETRY_DEFAULT_TILE_K"),
@@ -2072,105 +2067,48 @@ class TestCapabilityMatrix(unittest.TestCase):
                 self.assertIsInstance(expr, ast.Attribute)
                 self.assertEqual(ast.unparse(expr), f"_CONTRACT_GEN.{gen_attr}")
 
-        # C `litenpu_pkg_layout64()` must be parameterized by generated header macros.
+        # Clean build: legacy v5 package header/trailer APIs and layout macros are gone.
+        self.assertFalse(hasattr(common, "PackageHeader"))
+        self.assertFalse(hasattr(common, "package_trailer_layout"))
+        self.assertFalse(hasattr(common, "pack_package_io_bindings"))
+        self.assertFalse(hasattr(common, "unpack_package_io_bindings"))
+        self.assertFalse(hasattr(common, "pack_package_flags"))
+        self.assertFalse(hasattr(common, "PKG_MAX_IO_BINDINGS"))
+        for key in ("pkg_abi_version_min", "package_header_bytes",
+                    "layer_desc_bytes", "io_binding_bytes"):
+            self.assertNotIn(key, abi)
         pkg_header_text = (
             _REPO_ROOT / "driver" / "include" / "internal" / "litenpu_package.h"
         ).read_text(encoding="utf-8")
-        fn_start = pkg_header_text.index("static inline int litenpu_pkg_layout64(")
-        brace_start = pkg_header_text.index("{", fn_start)
-        depth = 0
-        brace_end = None
-        for idx in range(brace_start, len(pkg_header_text)):
-            ch = pkg_header_text[idx]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    brace_end = idx + 1
-                    break
-        self.assertIsNotNone(brace_end, "unable to locate litenpu_pkg_layout64 body")
-        layout_body = pkg_header_text[fn_start:brace_end]
-        for macro in (
-            "LITENPU_PKG_HEADER_BYTES",
-            "LITENPU_LAYER_DESC_BYTES",
-            "LITENPU_ALIGN_BYTES",
-            "LITENPU_PKG_IO_BINDING_BYTES",
+        pkg_header_code = "\n".join(
+            line for line in pkg_header_text.splitlines()
+            if not line.lstrip().startswith(("*", "/*", "//"))
+        )
+        for legacy_token in (
+            "litenpu_pkg_layout64",
+            "litenpu_pkg_header_t",
+            "litenpu_pkg_io_binding_t",
+            "LITENPU_PKG_FLAGS_",
+            "LITENPU_PKG_LAYOUT_",
             "LITENPU_PKG_MAX_IO_BINDINGS",
         ):
-            self.assertIn(macro, layout_body)
-        self.assertNotIn("64ULL", layout_body)
-        self.assertNotIn("* 64u", layout_body)
-
-        # Compile/run C layout probe with generated defaults matching Python layout rule.
-        hdr = common.PackageHeader(
-            num_layers=1,
-            reserved_u8=2,
-            weights_offset=128,
-            weights_bytes=256,
-            epilogue_offset=384,
-            epilogue_bytes=192,
-        )
-        exp_trailer, exp_io, exp_total = common.package_trailer_layout(hdr)
-        self.assertEqual((exp_trailer, exp_io, exp_total), (576, 2, 704))
-        include_flags = [
-            f"-I{get_driver_include_dir()}",
-            f"-I{get_driver_internal_include_dir()}",
-        ]
-        default_probe = (
-            "#include <stdint.h>\n"
-            "#include <string.h>\n"
-            '#include "litenpu_package.h"\n'
-            "int main(void)\n"
-            "{\n"
-            "    litenpu_pkg_header_t h;\n"
-            "    uint64_t trailer = 0u, total = 0u;\n"
-            "    uint32_t io = 0u;\n"
-            "    memset(&h, 0, sizeof(h));\n"
-            "    h.num_layers = 1u; h.reserved_u8 = 2u;\n"
-            "    h.weights_offset = 128u; h.weights_bytes = 256u;\n"
-            "    h.epilogue_offset = 384u; h.epilogue_bytes = 192u;\n"
-            "    if (litenpu_pkg_layout64(&h, &trailer, &io, &total) != LITENPU_PKG_LAYOUT_OK)\n"
-            "        return 1;\n"
-            f"    if (trailer != {exp_trailer}u || io != {exp_io}u || total != {exp_total}u)\n"
-            "        return 2;\n"
-            "    return 0;\n"
-            "}\n"
-        )
-        run = self._run_c_probe("pkg_layout_default_probe", default_probe, include_flags)
-        self.assertEqual(run.returncode, 0, f"default layout C probe failed:\n{run.stdout}\n{run.stderr}")
-
-        # Override generated `LITENPU_ALIGN_BYTES` before include: layout64 must honor it.
-        base_end = max(64 + 1 * 64, 128 + 256, 384 + 192)
-        override_align = 128
-        exp_trailer_override = align_up(base_end, override_align)
-        exp_total_override = exp_trailer_override + 2 * 64
-        self.assertEqual((exp_trailer_override, exp_total_override), (640, 768))
-        override_probe = (
-            "#define LITENPU_ALIGN_BYTES 128u\n"
-            "#include <stdint.h>\n"
-            "#include <string.h>\n"
-            '#include "litenpu_package.h"\n'
-            "int main(void)\n"
-            "{\n"
-            "    litenpu_pkg_header_t h;\n"
-            "    uint64_t trailer = 0u, total = 0u;\n"
-            "    uint32_t io = 0u;\n"
-            "    memset(&h, 0, sizeof(h));\n"
-            "    h.num_layers = 1u; h.reserved_u8 = 2u;\n"
-            "    h.weights_offset = 128u; h.weights_bytes = 256u;\n"
-            "    h.epilogue_offset = 384u; h.epilogue_bytes = 192u;\n"
-            "    if (litenpu_pkg_layout64(&h, &trailer, &io, &total) != LITENPU_PKG_LAYOUT_OK)\n"
-            "        return 1;\n"
-            f"    if (trailer != {exp_trailer_override}u || io != 2u || total != {exp_total_override}u)\n"
-            "        return 2;\n"
-            "    return 0;\n"
-            "}\n"
-        )
-        run = self._run_c_probe("pkg_layout_override_probe", override_probe, include_flags)
-        self.assertEqual(run.returncode, 0,
-                         f"override layout C probe failed:\n{run.stdout}\n{run.stderr}")
-
+            self.assertNotIn(legacy_token, pkg_header_code)
+        for rel in (
+            "compiler/_contract_gen.py",
+            "driver/include/internal/litenpu_capability_gen.h",
+            "driver/kernel/include/uapi/litenpu_contract_gen.h",
+        ):
+            text = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+            for legacy_token in (
+                "PKG_ABI_VERSION_MIN",
+                "PACKAGE_HEADER_BYTES",
+                "LAYER_DESC_BYTES",
+                "IO_BINDING_BYTES",
+                "LITENPU_PKG_HEADER_BYTES",
+                "LITENPU_LAYER_DESC_BYTES",
+                "LITENPU_PKG_IO_BINDING_BYTES",
+            ):
+                self.assertNotIn(legacy_token, text, f"{rel} still emits {legacy_token}")
         # All generated artifacts still match the single-source generator check.
         self.assertEqual(gen_contracts.check_contracts(), [])
         rendered = gen_contracts.render_contracts(spec)

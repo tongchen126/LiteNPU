@@ -1172,7 +1172,7 @@ def compile_real_model_for_hw(
 ) -> dict[str, Any]:
     """Compile a `RealModelArtifact` into a `CompiledPackage` + operator count summary."""
     compiled = compile_onnx_to_package(str(artifact.onnx_path), hw_config=hw_cfg)
-    ops_info = compute_layer_ops(compiled.lowered.layer_descs, tile_m=hw_cfg.tile_m)
+    ops_info = compute_layer_ops(compiled, tile_m=hw_cfg.tile_m)
     return {
         "compiled": compiled,
         "ops_info": ops_info,

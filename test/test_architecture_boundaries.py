@@ -56,9 +56,13 @@ class TestArchitectureBoundaries(unittest.TestCase):
                     "production_legacy_lxsl_reference",
                     "production_legacy_uri_alias",
                     "legacy_path_reintroduced",
+                    "loader_layout_derivation",
+                    "oracle_independence_import",
+                    "legacy_pkg_abi_version_min",
+                    "legacy_v5_package_surface",
                 )
             ],
-            "clean repository must not contain removed legacy reference/alias/path findings",
+            "clean repository must not contain removed legacy/v5 reference or boundary findings",
         )
 
     def test_01_python_import_boundaries_detected(self):
@@ -482,6 +486,9 @@ class TestArchitectureBoundaries(unittest.TestCase):
             "driver/backends/backend_linux_uio.c,"
             "driver/backends/backend_pcie.c,"
             "test/c_fixtures/embedded_model_smoke.c,"
+            "test/c_fixtures/pkg_header_check.c,"
+            "test/pkg_compiler/__init__.py,"
+            "test/test_runtime_u6.py,"
             "test/profiling/c_sw.py,"
             "test/profiling/driver_probe.c,"
             "test/profiling/driver_probe.py,"

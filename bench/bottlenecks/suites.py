@@ -32,6 +32,7 @@ from litenpu.bench.workloads import (
     build_tile_gemm_micro_suite,
 )
 from litenpu.common import HardwareConfig
+from litenpu.compiler import plan_payload as pp
 from litenpu.compiler.packer import compute_layer_ops, parse_package
 
 
@@ -70,7 +71,7 @@ def build_cmd_ring_ab_workloads(
             continue
         res      = compile_real_model_for_hw(art, cfg)
         compiled = res["compiled"]
-        q_in0    = art.quantize_inputs(compiled.lowered.input_scale, compiled.lowered.input_zp, num_samples=1)[0]
+        q_in0    = art.quantize_inputs(compiled.header.input_scale, compiled.header.input_zp, num_samples=1)[0]
         workloads.append(BenchWorkload(
             name        = f"ab_{mid}",
             category    = "cmd_ring_ab",
@@ -173,9 +174,15 @@ def summarize_cmd_ring_ab_pair(
 
 
 def summarize_workload_static_profile(workload: BenchWorkload, hw_cfg: HardwareConfig) -> dict[str, Any]:
-    """Compute static analytical cycle & roofline metrics for a `BenchWorkload` without a board."""
-    hdr, layers, _, _ = parse_package(workload.pkg_bytes)
-    ops_info = compute_layer_ops(layers, tile_m=hw_cfg.tile_m)
+    """Compute static analytical cycle & roofline metrics for a v6 `BenchWorkload` without a board."""
+    parsed = parse_package(workload.pkg_bytes)
+    ops_info = compute_layer_ops(parsed, tile_m=hw_cfg.tile_m)
+    const_hdr = pp.unpack_constants_header(parsed.constants)
+    op_raw = parsed.constants[
+        const_hdr.op_records_offset:const_hdr.op_records_offset + const_hdr.op_records_size
+    ]
+    op_records = pp.unpack_op_records(op_raw, len(parsed.steps))
+    layers = [rec for rec in op_records if int(rec.op_type) != 0]  # skip NOP records
     est_hw_cyc = 0.0
     for d in layers:
         if d.k_padded > 0 and d.m_padded > 0 and d.n_padded > 0:
@@ -192,8 +199,8 @@ def summarize_workload_static_profile(workload: BenchWorkload, hw_cfg: HardwareC
         "name":             workload.name,
         "category":         workload.category,
         "pkg_bytes":        len(workload.pkg_bytes),
-        "arena_bytes":      hdr.arena_bytes,
-        "num_layers":       hdr.num_layers,
+        "arena_bytes":      int(parsed.plan_header.total_arena_bytes),
+        "num_layers":       len(layers),
         "est_zero_st_cyc":  round(est_hw_cyc, 1),
         **ops_info,
     }

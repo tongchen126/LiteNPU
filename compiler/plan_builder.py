@@ -4,61 +4,52 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Deterministic Phase 3A R1 v6 ExecutionPlan and package builder.
+"""Phase 4 full v6 ``ExecutionPlan`` and package builder.
 
-This module turns a normalized R1 GEMM layout (see ``compiler.layout_normalize``)
-into an immutable v6 ``ExecutionPlan`` and a byte-exact, single-plan v6 package
-(``parse_v6_package``-validated), with:
+Turns a canonical ``GraphIR`` + ``LoweredProgram`` into an immutable validated
+v6 ``ExecutionPlan`` and a deterministic byte-exact single-plan v6 package
+(``parse_v6_package`` validated):
 
-* canonical ``TensorDesc``/``QuantDesc``/spans and sequential ``BufferSlot`` records;
-* closed ``COMPUTE_HW`` steps with ``engine_id=TILE``, ``payload_kind=GEMM``,
-  32-byte ``ComputePayload`` records in ``CONSTANTS``, ``source_op_index``/NAMES refs,
-  byte-range buffer ``access[]`` entries, and ``STEP_FLAG_EXPLICIT_DEPS`` on every step;
-* waits derived from access hazards via ``derive_waits_from_access`` (with valid
-  conflict closure and overlap statistics);
-* frozen tile-level geometry: per-step ``tile_loop`` declarative TILE stage with
-  ``pipe_depth=0`` for R1, tile partition frozen from target ``TILE_M/N/K``;
-* one address-free real 64-byte hardware ``HWTileDesc`` template (``<16I``,
-  ``TileTemplate`` wrapper) per output tile, emitted in deterministic
-  ``mt``-major/``nt``-minor order (``tile_index = mt * n_tiles + nt``), plus four
-  32-bit ``Reloc`` entries (``width=32``, ``BASE_PLUS_OFFSET``) per tile targeting
-  ``in_base`` @4, ``weight_base`` @8, ``epi_base`` @12, ``out_base`` @16; the
-  address-field placeholders are zero and ``addr_space_cfg`` uses real
-  ``AddrSpaceID`` bindings per buffer slot (see ``plan_payload.BUFFER_ROLE_SPACE_IDS``
-  and ``layout_normalize.BUFFER_SPACE_IDS``). No 64-bit pointer relocs/templates are
-  emitted; runtime base binding remains deterministic metadata (``OP_SET_BASE``
-  emission is an address-binding step, not a descriptor semantic field);
-* ``hw_geometry`` fingerprint from ``hw_geometry_from_hw_config(hw_config)`` and
-  ``required_features`` copied from the lowered program;
-* deterministic serialization (identical bytes across repeated builds).
+* runs ``layout_normalize_full`` (WP3A) to freeze tensors/quant/spans/buffers,
+  LCP2 ``CONSTANTS`` (weights/epilogue/params/aux/OpRecord/IO records), one
+  ``NormalizedStep`` per lowered layer (closed step kind/engine/payload);
+* emits real 64-byte address-free ``HWTileDesc`` templates + width-32
+  ``BASE_PLUS_OFFSET`` relocations for every ``COMPUTE_HW`` step through
+  ``compiler.plan_emitter`` (whose field/loop formulas mirror
+  ``driver/common/litenpu_cmd_builder.c`` / ``litenpu_runner.c``), referencing
+  lowering hardware-packed weights/epilogue blobs;
+* derives ``waits_on`` from access-interval RAW/WAR/WAW hazard analysis with
+  ``STEP_FLAG_EXPLICIT_DEPS`` on every step, plus deterministic dependency /
+  conflict / eliminated-false-dependency / access / tile statistics (static
+  diagnostics only; ``overlap_potential_ratio`` is never a hard gate);
+* freezes active ``COMPUTE_HW`` ``tile_loop`` metadata (``TILE`` lag 0 stage,
+  ``pipe_depth=0``, ``tile_count == template_size / 64``), explicit target
+  ``hw_geometry`` fingerprint, ``required_features``, IO counts, arena/onchip/
+  workspace sizes, and recomputes ``tile_count_total`` from emitted templates;
+* validates the in-memory plan via ``plan_schema.validate_plan`` and produces
+  deterministic serialization (identical bytes across repeated builds).
 
 Public entry points:
-  * ``compile_onnx_to_v6_package(onnx_path_or_model, hw_config=..., ...)`` -> ``V6CompileResult``
-  * ``build_v6_package_from_onnx(...)`` -> alias wrapper of the above
-  * ``build_v6_plan_from_compiled(compiled, ...)`` -> ``BuiltV6Plan``
-  * ``build_v6_plan_from_graph_ir(graph_ir, lowered, ...)`` -> ``BuiltV6Plan``
-  * ``serialize_v6_plan(built, ...)`` -> ``V6CompileResult``
+  * ``compile_onnx_to_v6_package(onnx_path_or_model, hw_config=..., ...)``
+  * ``build_v6_package_from_onnx(...)``
+  * ``build_v6_plan_from_compiled(compiled, ...)``
+  * ``build_v6_plan_from_graph_ir(graph_ir, lowered, ...)``
+  * ``serialize_v6_plan(built, ...)``
   * ``compute_plan_stats(parsed, ...)`` / ``PlanStats``
   * ``plan_budget_bytes(obj)`` / ``plan_budget_breakdown(obj)``
-
-Existing v5 packer/emulator behavior is untouched; this module imports only the
-frontend/lowering as input plus the v6 schema/payload/layout helpers.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 import os
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from litenpu.common import (
     AddrSpaceID,
-    DescOpcode,
-    DType,
     HWFeature,
     HardwareConfig,
-    HWOpMode,
-    pack_addr_space_cfg,
+    OpType,
 )
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
@@ -66,20 +57,18 @@ from litenpu.compiler.frontend_onnx import extract_onnx_qdq_graph
 from litenpu.compiler.ir import GraphIR
 from litenpu.compiler.layout_normalize import (
     BUFFER_ROLES,
-    BUFFER_SLOT_ARENA,
     BUFFER_SLOT_COUNT,
-    BUFFER_SLOT_EPILOGUE,
-    BUFFER_SLOT_INPUT,
-    BUFFER_SLOT_OUTPUT,
-    BUFFER_SLOT_PARAMS,
-    BUFFER_SLOT_WEIGHTS,
     BUFFER_SPACE_IDS,
-    COMPUTE_PAYLOAD_BYTES,
-    PARAMS_BLOCK_BYTES,
-    NormalizedLayout,
-    layout_normalize,
+    NormalizedPlan,
+    NormalizedStep,
+    layout_normalize_full,
 )
 from litenpu.compiler.lowering import LoweredProgram, lower_graph_ir
+from litenpu.compiler.plan_emitter import (
+    DEFAULT_MAX_K_CHUNK,
+    EmittedStepTemplates,
+    emit_step_templates,
+)
 
 
 # Plan Statistics & Result Containers --------------------------------------------------------------
@@ -116,6 +105,11 @@ class PlanStats:
     empty_wait_steps: int
     tile_loop_steps: int
     template_step_count: int = 0
+    dependency_closure_edges: int = 0
+    direct_hazard_pairs: int = 0
+    eliminated_false_dependency_pairs: int = 0
+    active_step_count: int = 0
+    non_hw_step_count: int = 0
 
     @property
     def package_bytes(self) -> int:
@@ -135,16 +129,72 @@ class PlanStats:
         return float(self.overlap_potential_ratio)
 
     @property
-    def overlap_stats(self) -> dict[str, Any]:
+    def eliminated_false_dependencies(self) -> int:
+        return int(self.eliminated_false_dependency_pairs)
+
+    @property
+    def eliminated_false_deps(self) -> int:
+        return int(self.eliminated_false_dependency_pairs)
+
+    @property
+    def eliminated_false_dependency_count(self) -> int:
+        return int(self.eliminated_false_dependency_pairs)
+
+    @property
+    def dependency_edge_count(self) -> int:
+        return int(self.dependency_edges)
+
+    @property
+    def static_overlappable_pair_count(self) -> int:
+        return int(self.overlappable_step_pairs)
+
+    @property
+    def static_overlappable_pairs(self) -> int:
+        return int(self.overlappable_step_pairs)
+
+    @property
+    def wait_derivation_stats(self) -> dict[str, Any]:
         return {
             "dependency_edges": int(self.dependency_edges),
+            "dependency_closure_edges": int(self.dependency_closure_edges),
             "total_step_pairs": int(self.total_step_pairs),
+            "static_overlappable_pairs": int(self.overlappable_step_pairs),
             "overlappable_step_pairs": int(self.overlappable_step_pairs),
             "overlap_potential_ratio": float(self.overlap_potential_ratio),
             "overlap_ratio": float(self.overlap_potential_ratio),  # backward-compatible alias
+            "direct_hazard_pairs": int(self.direct_hazard_pairs),
+            "eliminated_false_dependency_pairs": int(self.eliminated_false_dependency_pairs),
+            "eliminated_false_deps": int(self.eliminated_false_dependency_pairs),
+            "access_count": int(self.access_count),
+            "tile_count_total": int(self.tile_count_total),
+            "template_count": int(self.template_count),
+            "reloc_count": int(self.reloc_count),
             "explicit_dep_steps": int(self.explicit_dep_steps),
             "empty_wait_steps": int(self.empty_wait_steps),
+            "note": "static plan-structure diagnostic only; not measured hardware overlap",
         }
+
+    @property
+    def overlap_stats(self) -> dict[str, Any]:
+        out = {
+            "dependency_edges": int(self.dependency_edges),
+            "dependency_closure_edges": int(self.dependency_closure_edges),
+            "total_step_pairs": int(self.total_step_pairs),
+            "overlappable_step_pairs": int(self.overlappable_step_pairs),
+            "static_overlappable_pairs": int(self.overlappable_step_pairs),
+            "overlap_potential_ratio": float(self.overlap_potential_ratio),
+            "overlap_ratio": float(self.overlap_potential_ratio),  # backward-compatible alias
+            "direct_hazard_pairs": int(self.direct_hazard_pairs),
+            "eliminated_false_dependency_pairs": int(self.eliminated_false_dependency_pairs),
+            "eliminated_false_deps": int(self.eliminated_false_dependency_pairs),
+            "explicit_dep_steps": int(self.explicit_dep_steps),
+            "empty_wait_steps": int(self.empty_wait_steps),
+            "access_count": int(self.access_count),
+            "tile_count_total": int(self.tile_count_total),
+            "template_count": int(self.template_count),
+            "reloc_count": int(self.reloc_count),
+        }
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         out = asdict(self)
@@ -153,20 +203,26 @@ class PlanStats:
         out["tile_template_count"] = int(self.tile_template_count)
         out["overlap_ratio"] = float(self.overlap_potential_ratio)  # backward-compatible alias
         out["overlap_stats"] = self.overlap_stats
+        out["wait_derivation_stats"] = self.wait_derivation_stats
         return out
 
 
 @dataclass(frozen=True)
 class BuiltV6Plan:
-    """In-memory validated v6 plan built from a GraphIR/lowered R1 GEMM program."""
+    """In-memory validated v6 plan built from a GraphIR/lowered full program."""
 
     plan: ps.Plan
-    normalized_layout: NormalizedLayout
+    normalized_layout: NormalizedPlan
     graph_ir: GraphIR
     lowered: LoweredProgram
     hw_config: HardwareConfig
     hw_geometry: ps.HwGeometry
     required_features: int
+    template_fallback_steps: tuple[int, ...] = ()
+
+    @property
+    def normalized_plan(self) -> NormalizedPlan:
+        return self.normalized_layout
 
 
 @dataclass(frozen=True)
@@ -182,9 +238,13 @@ class V6CompileResult:
     metadata: dict[str, Any]
     graph_ir: GraphIR
     lowered: LoweredProgram
-    normalized_layout: NormalizedLayout
+    normalized_layout: NormalizedPlan
     source_path: str | None = None
     pkg_path: str | None = None
+
+    @property
+    def normalized_plan(self) -> NormalizedPlan:
+        return self.normalized_layout
 
     @property
     def required_features(self) -> int:
@@ -199,111 +259,92 @@ class V6CompileResult:
         return int(len(self.pkg_bytes))
 
 
-# Internal Builder Helpers -------------------------------------------------------------------------
+# Internal Wait-Derivation Statistics Helpers ------------------------------------------------------
 
-def _span_accesses(tensor_desc: ps.TensorDesc, mode: int) -> tuple[ps.Access, ...]:
-    return tuple(
-        ps.Access(
-            buffer_slot=int(span.buffer_slot),
-            mode=int(mode),
-            flags=0,
-            byte_offset=int(span.byte_offset),
-            byte_len=int(span.byte_len),
-            reserved=0,
-        )
-        for span in tensor_desc.spans
-    )
+def _access_bounds(access: ps.Access) -> tuple[int, int]:
+    start = int(access.byte_offset)
+    return start, start + int(access.byte_len)
 
 
-def _pack_desc_flags(
-    *,
-    accum_init: bool,
-    accum_out: bool,
-    per_channel: bool,
-    op_mode: int,
-    in_dtype: int,
-    w_dtype: int,
-    m_valid: int,
-    out_dtype: int,
-    fused_lut: bool = False,
-    asym_w_zp: bool = False,
-    modifier_flag: bool = False,
-    spatial_im2col: bool = False,
-) -> int:
-    """Pack `HWTileDesc.flags` matching `litenpu_pack_flags_word` / `common.py` bitfields."""
-    return (
-        ((1 if accum_init else 0) << 0)
-        | ((1 if accum_out else 0) << 1)
-        | ((1 if per_channel else 0) << 2)
-        | ((int(op_mode) & 0x1F) << 3)
-        | ((int(in_dtype) & 0xF) << 8)
-        | ((int(w_dtype) & 0xF) << 12)
-        | ((int(m_valid) & 0xFF) << 16)
-        | ((int(out_dtype) & 0xF) << 24)
-        | ((1 if fused_lut else 0) << 28)
-        | ((1 if asym_w_zp else 0) << 29)
-        | ((1 if modifier_flag else 0) << 30)
-        | ((1 if spatial_im2col else 0) << 31)
-    )
+def _access_conflict(a: ps.Access, b: ps.Access) -> tuple[int, int] | None:
+    if int(a.buffer_slot) != int(b.buffer_slot):
+        return None
+    a_write = int(a.mode) in (int(ps.AccessMode.WRITE), int(ps.AccessMode.RW))
+    b_write = int(b.mode) in (int(ps.AccessMode.WRITE), int(ps.AccessMode.RW))
+    if not (a_write or b_write):
+        return None
+    a0, a1 = _access_bounds(a)
+    b0, b1 = _access_bounds(b)
+    lo = max(a0, b0)
+    hi = min(a1, b1)
+    if lo < hi:
+        return lo, hi
+    return None
 
 
-def _pack_clamp_byte(value: int, out_dtype: int) -> int:
-    """Clamp a numeric clamp bound and convert to its 8-bit hardware byte (matches C builder)."""
-    val = int(value)
-    if int(out_dtype) == int(DType.UINT8):
-        return max(0, min(255, val)) & 0xFF
-    clamped = max(-128, min(127, val))
-    return clamped & 0xFF
+def _coarse_slot_hazard(a: ps.Access, b: ps.Access) -> bool:
+    if int(a.buffer_slot) != int(b.buffer_slot):
+        return False
+    a_write = int(a.mode) in (int(ps.AccessMode.WRITE), int(ps.AccessMode.RW))
+    b_write = int(b.mode) in (int(ps.AccessMode.WRITE), int(ps.AccessMode.RW))
+    return bool(a_write or b_write)
 
 
-def _pack_quant_cfg_word(
-    *,
-    out_zp: int,
-    clamp_min: int,
-    clamp_max: int,
-    out_dtype: int,
-    reuse_epi: bool = False,
-    sp_cache_reset: bool = False,
-    tile_blocked_in: bool = False,
-    reuse_lut: bool = False,
-) -> int:
-    """Pack `HWTileDesc.quant_cfg` matching `litenpu_pack_quant_cfg_word`."""
-    return (
-        (int(out_zp) & 0xFF)
-        | ((_pack_clamp_byte(clamp_min, out_dtype) & 0xFF) << 8)
-        | ((_pack_clamp_byte(clamp_max, out_dtype) & 0xFF) << 16)
-        | ((1 if reuse_epi else 0) << 24)
-        | ((1 if sp_cache_reset else 0) << 25)
-        | ((1 if tile_blocked_in else 0) << 26)
-        | ((1 if reuse_lut else 0) << 27)
-    )
+def compute_wait_derivation_stats(steps: Sequence[Any]) -> dict[str, int]:
+    """Deterministic dependency/conflict/overlap statistics for a step sequence.
 
-
-def _buffer_space_id(slot: int, *, where: str) -> int:
-    idx = int(slot)
-    if idx < 0 or idx >= len(BUFFER_SPACE_IDS):
-        raise ValueError(f"{where}: buffer_slot {idx} has no R1 AddrSpaceID binding.")
-    return int(BUFFER_SPACE_IDS[idx])
-
-
-def _append_reloc(
-    relocs: list[ps.Reloc],
-    *,
-    template_offset: int,
-    field_offset: int,
-    buffer_slot: int,
-    bo_byte_offset: int,
-) -> None:
-    relocs.append(
-        ps.Reloc(
-            template_byte_offset=int(template_offset + field_offset),
-            bo_slot=int(buffer_slot),
-            bo_byte_offset=int(bo_byte_offset),
-            width=int(ps.RelocWidth.W32),
-            kind=int(ps.RelocKind.BASE_PLUS_OFFSET),
-            flags=0,
-        )
-    )
+    Returns counts only (no derived ratios in diagnostics policy); callers may
+    compute ``overlap_potential_ratio`` as an explicitly static diagnostic.
+    """
+    seq = tuple(steps)
+    n = len(seq)
+    if n == 0:
+        return {
+            "dependency_edges": 0,
+            "dependency_closure_edges": 0,
+            "total_step_pairs": 0,
+            "static_overlappable_pairs": 0,
+            "direct_hazard_pairs": 0,
+            "eliminated_false_dependency_pairs": 0,
+            "access_count": 0,
+        }
+    closure = ps.effective_dependency_closure(seq)
+    accesses = [tuple(ps._step_access_tuple(s)) for s in seq]
+    dependency_edges = sum(len(ps._step_waits_tuple(s)) for s in seq)
+    closure_edges = sum(len(c) for c in closure)
+    total_pairs = n * (n - 1) // 2
+    overlappable = 0
+    direct_hazard = 0
+    eliminated_false = 0
+    for j in range(n):
+        for i in range(j):
+            is_overlappable = i not in closure[j]
+            if is_overlappable:
+                overlappable += 1
+            hazard = False
+            coarse = False
+            for a in accesses[i]:
+                for b in accesses[j]:
+                    if _access_conflict(a, b) is not None:
+                        hazard = True
+                        break
+                    if _coarse_slot_hazard(a, b):
+                        coarse = True
+                if hazard:
+                    break
+            if hazard:
+                direct_hazard += 1
+            elif is_overlappable and coarse:
+                eliminated_false += 1
+    return {
+        "dependency_edges": int(dependency_edges),
+        "dependency_closure_edges": int(closure_edges),
+        "total_step_pairs": int(total_pairs),
+        "static_overlappable_pairs": int(overlappable),
+        "direct_hazard_pairs": int(direct_hazard),
+        "eliminated_false_dependency_pairs": int(eliminated_false),
+        "access_count": int(sum(len(a) for a in accesses)),
+    }
 
 
 # Public Plan Builder ------------------------------------------------------------------------------
@@ -313,270 +354,130 @@ def build_v6_plan_from_graph_ir(
     lowered: LoweredProgram,
     *,
     padded_row_align_bytes: int | None = None,
+    max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
+    binding_mode: str = "base_reg",
 ) -> BuiltV6Plan:
-    """Build a deterministic validated v6 ``Plan`` from ``GraphIR`` + ``LoweredProgram``.
+    """Build a deterministic validated full v6 ``Plan`` from ``GraphIR`` + ``LoweredProgram``.
 
-    Runs the explicit ``layout_normalize`` pass, emits canonical tensors/buffers,
-    packed 32-byte GEMM ``ComputePayload`` records and 128-byte ``GemmParams`` blobs
-    in ``CONSTANTS``, address-free real 64-byte ``HWTileDesc`` per-tile templates +
-    32-bit ``BASE_PLUS_OFFSET`` relocations, tile-loop metadata (``pipe_depth=0``),
-    explicit access entries, and hazard-derived waits with
-    ``STEP_FLAG_EXPLICIT_DEPS`` set on every step.
-
-    R1 template ordering is ``mt``-major/``nt``-minor: tile index
-    ``mt * n_tiles + nt`` occupies template bytes ``[tile_index*64, +64)`` within the
-    step's template range. The real hardware descriptor ignores ``tile_coord`` for
-    plain GEMM (``tile_coord=0`` matching ``litenpu_cmd_builder.c``/``litenpu_runner.c``);
-    tile coordinates are implicit in the per-tile address relocations/order.
+    Runs the full ``layout_normalize_full`` pass, emits real 64-byte hardware
+    ``HWTileDesc`` templates + relocations for every ``COMPUTE_HW`` step through
+    ``plan_emitter``, derives waits from access hazards, and validates the
+    resulting plan with ``plan_schema.validate_plan``.
     """
     if not isinstance(graph_ir, GraphIR):
         raise TypeError(f"graph_ir must be GraphIR, got {type(graph_ir).__name__}.")
     if not isinstance(lowered, LoweredProgram):
         raise TypeError(f"lowered must be LoweredProgram, got {type(lowered).__name__}.")
-    normalized = layout_normalize(
+    hw_config = lowered.hw_config
+    if not isinstance(hw_config, HardwareConfig):
+        raise TypeError("lowered program must carry an explicit HardwareConfig.")
+    hw_config.validate()
+
+    normalized = layout_normalize_full(
         graph_ir,
         lowered,
         padded_row_align_bytes=padded_row_align_bytes,
     )
-    hw_config = normalized.hw_config
+    n_buffers = len(normalized.buffers)
+    if n_buffers != BUFFER_SLOT_COUNT:
+        raise ValueError(f"normalized plan must have {BUFFER_SLOT_COUNT} buffers, got {n_buffers}.")
+    buffer_sizes = tuple(int(b.size) for b in normalized.buffers)
     constants = bytearray(normalized.constants)
+
     templates = bytearray()
     relocs: list[ps.Reloc] = []
     draft_steps: list[ps.Step] = []
-    n_buffers = len(normalized.buffers)
-    assert n_buffers == BUFFER_SLOT_COUNT
-
-    for nl in normalized.layers:
-        # 32-byte generic GEMM ComputePayload stored inside CONSTANTS.
-        payload = ps.ComputePayload(
-            op_kind=int(pp.PAYLOAD_OP_KIND_GEMM),
-            flags=int(nl.payload_flags),
-            input_tensor=int(nl.input_tensor_index),
-            input2_tensor=int(ps.GEMM_TENSOR_REF_NONE),
-            weight_tensor=int(nl.weight_tensor_index),
-            output_tensor=int(nl.output_tensor_index),
-            epilogue_tensor=int(nl.epilogue_tensor_index),
-            lut_tensor=int(ps.GEMM_TENSOR_REF_NONE),
-            params_offset=int(nl.params_offset),
-            params_size=int(pp.GEMM_PARAMS_BYTES),
-            reserved0=0,
-            reserved1=0,
+    emissions: list[EmittedStepTemplates] = []
+    tile_count_total = 0
+    if int(ps.LP_MAX_TEMPLATE_BYTES) % pp.TILE_TEMPLATE_BYTES != 0:
+        raise ValueError(
+            f"LP_MAX_TEMPLATE_BYTES {int(ps.LP_MAX_TEMPLATE_BYTES)} is not a multiple "
+            f"of 64-byte HWTileDesc templates."
         )
-        payload_bytes = payload.pack()
-        if len(payload_bytes) != COMPUTE_PAYLOAD_BYTES:
-            raise ValueError("ComputePayload packing produced wrong byte length.")
-        p_off = int(nl.payload_offset)
-        if p_off + COMPUTE_PAYLOAD_BYTES > len(constants):
-            raise ValueError(
-                f"ComputePayload offset {p_off} out of CONSTANTS bounds {len(constants)}."
-            )
-        if any(constants[p_off:p_off + COMPUTE_PAYLOAD_BYTES]):
-            raise ValueError(
-                f"ComputePayload placeholder at CONSTANTS offset {p_off} is not zero before packing."
-            )
-        constants[p_off:p_off + COMPUTE_PAYLOAD_BYTES] = payload_bytes
 
-        in_t = normalized.tensors[nl.input_tensor_index]
-        w_t = normalized.tensors[nl.weight_tensor_index]
-        out_t = normalized.tensors[nl.output_tensor_index]
-        epi_t = normalized.tensors[nl.epilogue_tensor_index]
-        for role, desc in (
-            ("input", in_t), ("weight", w_t), ("output", out_t), ("epilogue", epi_t)
-        ):
-            if len(desc.spans) != 1:
+    for step_index, nstep in enumerate(normalized.steps):
+        emitted = emit_step_templates(
+            nstep,
+            hw_config,
+            max_k_chunk=max_k_chunk,
+            binding_mode=binding_mode,
+            buffer_sizes=buffer_sizes,
+        )
+        is_active_hw = int(nstep.step_kind) == int(ps.StepKind.COMPUTE_HW)
+        step_kind = int(nstep.step_kind)
+        engine_id = int(nstep.engine_id)
+        payload_kind = int(nstep.payload_kind)
+        payload_offset = int(nstep.payload_offset)
+        payload_size = int(nstep.payload_size)
+        step_accesses = tuple(nstep.accesses)
+        emissions.append(emitted)
+        if is_active_hw and emitted.template_count <= 0:
+            raise ValueError(
+                f"COMPUTE_HW step {step_index} ('{nstep.name}') emitted no HWTileDesc templates."
+            )
+        if (not is_active_hw) and (emitted.template_count > 0 or emitted.reloc_count > 0):
+            raise ValueError(
+                f"Non-COMPUTE_HW step {step_index} ('{nstep.name}') must not emit templates/relocs."
+            )
+        step_template_offset = 0
+        step_template_size = 0
+        tile_loop = ps.TileLoop()
+        if emitted.template_count > 0:
+            step_template_offset = len(templates)
+            templates += emitted.templates
+            step_template_size = len(emitted.templates)
+            if step_template_size > int(ps.LP_MAX_TEMPLATE_BYTES):
                 raise ValueError(
-                    f"R1 layer '{nl.name}' {role} tensor must have exactly one memory span, "
-                    f"got {len(desc.spans)}."
+                    f"Step {step_index} ('{nstep.name}') template_size {step_template_size} "
+                    f"exceeds LP_MAX_TEMPLATE_BYTES {int(ps.LP_MAX_TEMPLATE_BYTES)}."
                 )
-        in_span = in_t.spans[0]
-        w_span = w_t.spans[0]
-        out_span = out_t.spans[0]
-        epi_span = epi_t.spans[0]
-        for role, span in (
-            ("input", in_span), ("weight", w_span), ("output", out_span), ("epilogue", epi_span)
-        ):
-            if int(span.buffer_slot) >= n_buffers:
+            for rel in emitted.relocs:
+                relocs.append(ps.Reloc(
+                    template_byte_offset=int(rel.template_byte_offset) + step_template_offset,
+                    bo_slot=int(rel.bo_slot),
+                    bo_byte_offset=int(rel.bo_byte_offset),
+                    width=int(rel.width),
+                    kind=int(rel.kind),
+                    flags=int(rel.flags),
+                ))
+            if step_template_size != emitted.template_count * pp.TILE_TEMPLATE_BYTES:
                 raise ValueError(
-                    f"R1 layer '{nl.name}' {role} span buffer_slot {span.buffer_slot} out of range."
+                    f"Step {step_index} template bytes {step_template_size} != template_count * 64."
                 )
-
-        # Per-tile real 64-byte `HWTileDesc` templates + 32-bit offset relocations.
-        step_template_offset = len(templates)
-        gparams = nl.gemm_params
-        asym_w_zp = bool(int(gparams.flags) & int(pp.GEMM_PARAMS_FLAG_ASYM_WEIGHT_ZP))
-        in_space = _buffer_space_id(int(in_span.buffer_slot), where=f"layer '{nl.name}' input")
-        w_space = _buffer_space_id(int(w_span.buffer_slot), where=f"layer '{nl.name}' weight")
-        epi_space = _buffer_space_id(int(epi_span.buffer_slot), where=f"layer '{nl.name}' epilogue")
-        out_space = _buffer_space_id(int(out_span.buffer_slot), where=f"layer '{nl.name}' output")
-        addr_space_cfg = int(pack_addr_space_cfg(
-            in_space=int(in_space),
-            weight_space=int(w_space),
-            epi_space=int(epi_space),
-            out_space=int(out_space),
-            in2_space=int(AddrSpaceID.RAW),
-            lut_space=int(AddrSpaceID.RAW),
-            irq_fence=0,
-            op_space_id=0,
-            desc_opcode=int(DescOpcode.TILE),
-        ))
-        quant_cfg = _pack_quant_cfg_word(
-            out_zp=int(nl.out_zp),
-            clamp_min=int(nl.clamp_min),
-            clamp_max=int(nl.clamp_max),
-            out_dtype=int(nl.out_dtype),
-            reuse_epi=False,
-            sp_cache_reset=False,
-            tile_blocked_in=False,
-            reuse_lut=False,
-        )
-        for mt in range(int(nl.m_tiles)):
-            for nt in range(int(nl.n_tiles)):
-                tile_index = mt * int(nl.n_tiles) + nt
-                m_eff = min(int(nl.tile_m), int(nl.m) - mt * int(nl.tile_m))
-                n_eff = min(int(nl.tile_n), int(nl.n) - nt * int(nl.tile_n))
-                if m_eff <= 0 or m_eff > 0xFF:
-                    raise ValueError(
-                        f"Layer '{nl.name}' tile ({mt},{nt}) effective M={m_eff} does not fit "
-                        "8-bit HWTileDesc.flags.m_valid."
-                    )
-                if n_eff <= 0:
-                    raise ValueError(f"Layer '{nl.name}' tile ({mt},{nt}) has invalid effective N={n_eff}.")
-                flags = _pack_desc_flags(
-                    accum_init=True,
-                    accum_out=True,
-                    per_channel=True,
-                    op_mode=int(HWOpMode.GEMM),
-                    in_dtype=int(nl.in_dtype),
-                    w_dtype=int(nl.w_dtype),
-                    m_valid=int(m_eff),
-                    out_dtype=int(nl.out_dtype),
-                    fused_lut=False,
-                    asym_w_zp=bool(asym_w_zp),
-                    modifier_flag=False,
-                    spatial_im2col=False,
-                )
-                tpl = pp.TileTemplate(
-                    flags=int(flags),
-                    in_base=0,            # patched by 32-bit reloc @4
-                    weight_base=0,        # patched by 32-bit reloc @8
-                    epi_base=0,           # patched by 32-bit reloc @12
-                    out_base=0,           # patched by 32-bit reloc @16
-                    in_row_stride=int(in_t.row_stride_bytes),
-                    out_row_stride=int(out_t.row_stride_bytes),
-                    k_len=int(nl.k_padded),
-                    quant_cfg=int(quant_cfg),
-                    in2_base=0,
-                    in2_stride=0,
-                    spatial_cfg=0,
-                    window_cfg=0,
-                    pad_zp_cfg=0,
-                    tile_coord=0,
-                    addr_space_cfg=int(addr_space_cfg),
-                )
-                tile_off = len(templates)
-                templates += tpl.pack()
-                if len(templates) - tile_off != pp.TILE_TEMPLATE_BYTES:
-                    raise ValueError("HWTileDesc template packing produced wrong byte length.")
-                in_off = int(in_span.byte_offset) + mt * int(nl.tile_m) * int(in_t.row_stride_bytes)
-                w_off = int(w_span.byte_offset) + nt * int(nl.tile_n) * int(w_t.row_stride_bytes)
-                out_off = (
-                    int(out_span.byte_offset)
-                    + mt * int(nl.tile_m) * int(out_t.row_stride_bytes)
-                    + nt * int(nl.tile_n)
-                )
-                epi_off = int(epi_span.byte_offset) + nt * int(nl.tile_n) * int(pp.EPILOGUE_RECORD_BYTES)
-                _append_reloc(
-                    relocs,
-                    template_offset=tile_off,
-                    field_offset=pp.HW_TILE_DESC_OFFSET_IN_BASE,
-                    buffer_slot=int(in_span.buffer_slot),
-                    bo_byte_offset=in_off,
-                )
-                _append_reloc(
-                    relocs,
-                    template_offset=tile_off,
-                    field_offset=pp.HW_TILE_DESC_OFFSET_WEIGHT_BASE,
-                    buffer_slot=int(w_span.buffer_slot),
-                    bo_byte_offset=w_off,
-                )
-                _append_reloc(
-                    relocs,
-                    template_offset=tile_off,
-                    field_offset=pp.HW_TILE_DESC_OFFSET_EPI_BASE,
-                    buffer_slot=int(epi_span.buffer_slot),
-                    bo_byte_offset=epi_off,
-                )
-                _append_reloc(
-                    relocs,
-                    template_offset=tile_off,
-                    field_offset=pp.HW_TILE_DESC_OFFSET_OUT_BASE,
-                    buffer_slot=int(out_span.buffer_slot),
-                    bo_byte_offset=out_off,
-                )
-        step_template_size = len(templates) - step_template_offset
-        if step_template_size != int(nl.tile_count) * pp.TILE_TEMPLATE_BYTES:
-            raise ValueError(
-                f"Layer '{nl.name}' template bytes {step_template_size} != tile_count * 64 "
-                f"({nl.tile_count} * {pp.TILE_TEMPLATE_BYTES})."
-            )
-
-        # Byte-range accesses covering every read/write buffer the step touches.
-        accesses: list[ps.Access] = []
-        accesses.extend(_span_accesses(in_t, int(ps.AccessMode.READ)))
-        accesses.extend(_span_accesses(w_t, int(ps.AccessMode.READ)))
-        accesses.extend(_span_accesses(epi_t, int(ps.AccessMode.READ)))
-        params_access_len = COMPUTE_PAYLOAD_BYTES + int(pp.GEMM_PARAMS_BYTES)
-        if params_access_len > PARAMS_BLOCK_BYTES:
-            raise ValueError("Params access range exceeds frozen params block size.")
-        accesses.append(
-            ps.Access(
-                buffer_slot=BUFFER_SLOT_PARAMS,
-                mode=int(ps.AccessMode.READ),
-                flags=0,
-                byte_offset=int(nl.payload_buffer_offset),
-                byte_len=int(params_access_len),
-                reserved=0,
-            )
-        )
-        accesses.extend(_span_accesses(out_t, int(ps.AccessMode.WRITE)))
-        if len(accesses) > int(ps.LP_MAX_ACCESS_PER_STEP):
-            raise ValueError(
-                f"Layer '{nl.name}' has {len(accesses)} accesses; limit is {ps.LP_MAX_ACCESS_PER_STEP}."
-            )
-
-        tile_loop = ps.TileLoop(
-            tile_count=int(nl.tile_count),
-            pipe_depth=0,
-            stages=(
-                ps.TileStage(
-                    engine_id=int(ps.EngineId.TILE),
-                    lag=0,
-                    access=tuple(accesses),
+            tile_count_total += int(emitted.template_count)
+            tile_loop = ps.TileLoop(
+                tile_count=int(emitted.template_count),
+                pipe_depth=0,
+                stages=(
+                    ps.TileStage(
+                        engine_id=int(ps.EngineId.TILE),
+                        lag=0,
+                        access=step_accesses,
+                    ),
                 ),
-            ),
-        )
-        draft_steps.append(
-            ps.Step(
-                kind=int(ps.StepKind.COMPUTE_HW),
-                engine_id=int(ps.EngineId.TILE),
-                flags=int(ps.STEP_FLAG_EXPLICIT_DEPS),
-                payload_kind=int(ps.PayloadKind.GEMM),
-                source_op_index=int(nl.source_op_index),
-                name_ref=int(nl.name_ref),
-                waits_on=(),
-                access=tuple(accesses),
-                payload_offset=int(nl.payload_offset),
-                payload_size=int(COMPUTE_PAYLOAD_BYTES),
-                template_offset=int(step_template_offset),
-                template_size=int(step_template_size),
-                tile_loop=tile_loop,
-                reserved=0,
             )
-        )
+        draft_steps.append(ps.Step(
+            kind=int(step_kind),
+            engine_id=int(engine_id),
+            flags=int(ps.STEP_FLAG_EXPLICIT_DEPS),
+            payload_kind=int(payload_kind),
+            source_op_index=int(nstep.source_op_index),
+            name_ref=int(nstep.name_ref),
+            waits_on=(),
+            access=step_accesses,
+            payload_offset=int(payload_offset),
+            payload_size=int(payload_size),
+            template_offset=int(step_template_offset),
+            template_size=int(step_template_size),
+            tile_loop=tile_loop,
+            reserved=0,
+        ))
 
-    # Derive static partial-order waits from access interval hazards.
     waits = ps.derive_waits_from_access(tuple(draft_steps))
-    steps = tuple(replace(step, waits_on=tuple(int(w) for w in waits[idx])) for idx, step in enumerate(draft_steps))
+    steps = tuple(
+        replace(step, waits_on=tuple(int(w) for w in waits[idx]))
+        for idx, step in enumerate(draft_steps)
+    )
 
     if len(relocs) > int(ps.LP_MAX_RELOCS):
         raise ValueError(f"Reloc count {len(relocs)} exceeds limit {ps.LP_MAX_RELOCS}.")
@@ -585,27 +486,27 @@ def build_v6_plan_from_graph_ir(
             f"Templates bytes {len(templates)} exceed limit {ps.LP_MAX_TEMPLATES_BYTES}."
         )
 
-    arena_bytes = int(normalized.buffers[BUFFER_SLOT_ARENA].size)
     num_inputs = len(normalized.input_names)
     num_outputs = len(normalized.output_names)
+    num_io = len(normalized.io_records)
     plan = ps.Plan(
-        tensors=normalized.tensors,
+        tensors=tuple(normalized.tensors),
         steps=steps,
-        buffers=normalized.buffers,
+        buffers=tuple(normalized.buffers),
         relocs=tuple(relocs),
-        names=normalized.names,
+        names=tuple(normalized.names),
         templates=bytes(templates),
         constants=bytes(constants),
         num_inputs=int(num_inputs),
         num_outputs=int(num_outputs),
-        num_io=int(num_inputs + num_outputs),
-        total_arena_bytes=int(arena_bytes),
-        total_onchip_bytes=0,
+        num_io=int(num_io),
+        total_arena_bytes=int(normalized.arena_bytes),
+        total_onchip_bytes=int(normalized.total_onchip_bytes),
         workspace_bytes=int(normalized.workspace_bytes),
         max_pipe_depth=0,
-        tile_count_total=int(normalized.total_tile_count),
+        tile_count_total=int(tile_count_total),
         diagnostics_flags=0,
-        source_op_count=len(normalized.layers),
+        source_op_count=int(normalized.source_op_count),
         flags=0,
         schema_version=int(ps.PLAN_SCHEMA_VERSION),
         hw_geometry=normalized.hw_geometry,
@@ -621,6 +522,7 @@ def build_v6_plan_from_graph_ir(
         hw_config=hw_config,
         hw_geometry=normalized.hw_geometry,
         required_features=int(normalized.required_features),
+        template_fallback_steps=(),
     )
 
 
@@ -628,8 +530,10 @@ def build_v6_plan_from_compiled(
     compiled: Any,
     *,
     padded_row_align_bytes: int | None = None,
+    max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
+    binding_mode: str = "base_reg",
 ) -> BuiltV6Plan:
-    """Build a v6 ``Plan`` from a v5 ``CompiledPackage``-like object (GraphIR + LoweredProgram)."""
+    """Build a v6 ``Plan`` from a ``CompiledPackage``-like object (GraphIR + LoweredProgram)."""
     graph_ir = getattr(compiled, "graph_ir", None)
     lowered = getattr(compiled, "lowered", None)
     if not isinstance(graph_ir, GraphIR) or not isinstance(lowered, LoweredProgram):
@@ -641,6 +545,8 @@ def build_v6_plan_from_compiled(
         graph_ir,
         lowered,
         padded_row_align_bytes=padded_row_align_bytes,
+        max_k_chunk=max_k_chunk,
+        binding_mode=binding_mode,
     )
 
 
@@ -667,23 +573,21 @@ def compute_plan_stats(
     template_step_count = sum(1 for s in parsed.steps if int(s.template_size) > 0)
     constant_bytes = len(parsed.constants)
     reloc_bytes = len(parsed.relocs) * int(ps.LP_RELOC_BYTES)
-    n = len(parsed.steps)
-    closure = ps.effective_dependency_closure(parsed.steps)
-    total_pairs = n * (n - 1) // 2
-    overlappable = 0
-    for j in range(n):
-        for i in range(j):
-            if i not in closure[j]:
-                overlappable += 1
+    derivation = compute_wait_derivation_stats(parsed.steps)
+    total_pairs = int(derivation["total_step_pairs"])
+    overlappable = int(derivation["static_overlappable_pairs"])
     overlap_potential_ratio = (
         (float(overlappable) / float(total_pairs)) if total_pairs > 0 else 0.0
     )
-    dependency_edges = sum(len(s.waits_on) for s in parsed.steps)
     explicit_steps = sum(
         1 for s in parsed.steps if (int(s.flags) & int(ps.STEP_FLAG_EXPLICIT_DEPS)) != 0
     )
     empty_wait_steps = sum(1 for s in parsed.steps if len(s.waits_on) == 0)
     tile_loop_steps = sum(1 for s in parsed.steps if s.tile_loop.active)
+    active_step_count = sum(
+        1 for s in parsed.steps if int(s.kind) == int(ps.StepKind.COMPUTE_HW)
+    )
+    non_hw_step_count = len(parsed.steps) - active_step_count
     return PlanStats(
         plan_bytes=int(pkg_len),
         exec_plan_bytes=int(exec_plan_bytes),
@@ -705,7 +609,7 @@ def compute_plan_stats(
         step_section_bytes=int(step_bytes),
         buffer_section_bytes=int(buffer_bytes),
         names_section_bytes=int(names_bytes),
-        dependency_edges=int(dependency_edges),
+        dependency_edges=int(derivation["dependency_edges"]),
         total_step_pairs=int(total_pairs),
         overlappable_step_pairs=int(overlappable),
         overlap_potential_ratio=float(overlap_potential_ratio),
@@ -713,6 +617,11 @@ def compute_plan_stats(
         empty_wait_steps=int(empty_wait_steps),
         tile_loop_steps=int(tile_loop_steps),
         template_step_count=int(template_step_count),
+        dependency_closure_edges=int(derivation["dependency_closure_edges"]),
+        direct_hazard_pairs=int(derivation["direct_hazard_pairs"]),
+        eliminated_false_dependency_pairs=int(derivation["eliminated_false_dependency_pairs"]),
+        active_step_count=int(active_step_count),
+        non_hw_step_count=int(non_hw_step_count),
     )
 
 
@@ -724,16 +633,24 @@ def _build_metadata(
     source_path: str | None = None,
 ) -> dict[str, Any]:
     nl = built.normalized_layout
-    hdr = nl.constants_header
+    hdr = pp.unpack_constants_header(parsed.constants)
     geom = built.hw_geometry
     role_to_constants = {
         "weights": (int(hdr.weights_offset), int(hdr.weights_size)),
         "epilogue": (int(hdr.epilogue_offset), int(hdr.epilogue_size)),
         "params": (int(hdr.params_offset), int(hdr.params_size)),
+        "aux": (int(hdr.aux_offset), int(hdr.aux_size)),
+        "op_records": (int(hdr.op_records_offset), int(hdr.op_records_size)),
+        "io_records": (int(hdr.io_records_offset), int(hdr.io_records_size)),
     }
     buffers_meta: list[dict[str, Any]] = []
     for role, buf in zip(nl.buffer_roles, nl.buffers):
         c_off, c_size = role_to_constants.get(role, (None, None))
+        if role == "params" and c_off is not None:
+            c_off = int(hdr.params_offset)
+            c_size = int(hdr.params_size)
+        elif role == "input" or role == "output" or role == "arena":
+            c_off, c_size = None, None
         space_id = int(BUFFER_SPACE_IDS[int(buf.slot)])
         buffers_meta.append({
             "slot": int(buf.slot),
@@ -747,47 +664,97 @@ def _build_metadata(
             "constants_offset": c_off,
             "constants_size": c_size,
         })
-    layers_meta = [
-        {
-            "layer_index": int(l.layer_index),
-            "source_op_index": int(l.source_op_index),
-            "name": str(l.name),
-            "tensor_name": str(l.tensor_name),
-            "m": int(l.m),
-            "n": int(l.n),
-            "k": int(l.k),
-            "m_padded": int(l.m_padded),
-            "n_padded": int(l.n_padded),
-            "k_padded": int(l.k_padded),
-            "m_tiles": int(l.m_tiles),
-            "n_tiles": int(l.n_tiles),
-            "k_tiles": int(l.k_tiles),
-            "tile_count": int(l.tile_count),
-            "tile_m": int(l.tile_m),
-            "tile_n": int(l.tile_n),
-            "tile_k": int(l.tile_k),
-            "simd_k": int(l.simd_k),
-            "input_tensor_index": int(l.input_tensor_index),
-            "weight_tensor_index": int(l.weight_tensor_index),
-            "epilogue_tensor_index": int(l.epilogue_tensor_index),
-            "output_tensor_index": int(l.output_tensor_index),
-            "payload_offset": int(l.payload_offset),
-            "params_offset": int(l.params_offset),
-            "payload_buffer_offset": int(l.payload_buffer_offset),
-            "params_buffer_offset": int(l.params_buffer_offset),
-            "weight_constants_offset": int(l.weight_constants_offset),
-            "weight_bytes": int(l.weight_bytes),
-            "epilogue_constants_offset": int(l.epilogue_constants_offset),
-            "epilogue_count": int(l.epilogue_count),
-            "weight_scale_ref": int(l.weight_scale_ref),
-            "weight_zp_ref": int(l.weight_zp_ref),
-            "in_scale_ref": int(l.in_scale_ref),
-            "out_scale_ref": int(l.out_scale_ref),
-            "payload_flags": int(l.payload_flags),
-            "gemm_params": l.gemm_params.to_dict(),
-        }
-        for l in nl.layers
-    ]
+    tensors_meta: list[dict[str, Any]] = []
+    for idx, (tname, role, tensor) in enumerate(zip(nl.tensor_names, nl.tensor_roles, nl.tensors)):
+        tensors_meta.append({
+            "index": int(idx),
+            "name": str(tname),
+            "role": str(role),
+            "dtype": int(tensor.dtype),
+            "layout_kind": int(tensor.layout_kind),
+            "dims": [int(x) for x in tensor.dims],
+            "elem_strides": [int(x) for x in tensor.elem_strides],
+            "byte_strides": [int(x) for x in tensor.byte_strides],
+            "row_stride_bytes": int(tensor.row_stride_bytes),
+            "offset_bytes": int(tensor.offset_bytes),
+            "valid_m": int(tensor.valid_m),
+            "valid_n": int(tensor.valid_n),
+            "valid_k": int(tensor.valid_k),
+            "source_op_index": int(tensor.source_op_index),
+            "name_ref": int(tensor.name_ref),
+            "quant": tensor.quant.to_dict(),
+            "spans": [
+                {
+                    "buffer_slot": int(s.buffer_slot),
+                    "flags": int(s.flags),
+                    "byte_offset": int(s.byte_offset),
+                    "byte_len": int(s.byte_len),
+                }
+                for s in tensor.spans
+            ],
+        })
+    relocs_by_step: dict[int, int] = {i: 0 for i in range(len(parsed.steps))}
+    for rel in parsed.relocs:
+        off = int(rel.template_byte_offset)
+        for sidx, st in enumerate(parsed.steps):
+            lo = int(st.template_offset)
+            if lo <= off < lo + int(st.template_size):
+                relocs_by_step[sidx] += 1
+                break
+    steps_meta: list[dict[str, Any]] = []
+    for sidx, (nstep, step) in enumerate(zip(nl.steps, parsed.steps)):
+        op_name = _op_name(int(nstep.op_type))
+        step_kind_name = _enum_name(ps.StepKind, int(step.kind))
+        engine_name = _enum_name(ps.EngineId, int(step.engine_id))
+        payload_name = _enum_name(ps.PayloadKind, int(step.payload_kind))
+        desc = nstep.layer_desc
+        gparams = nstep.gemm_params
+        steps_meta.append({
+            "step_index": int(sidx),
+            "layer_index": int(nstep.layer_index),
+            "source_op_index": int(step.source_op_index),
+            "name": str(nstep.name),
+            "name_ref": int(step.name_ref),
+            "op_type": int(nstep.op_type),
+            "op_type_name": op_name,
+            "step_kind": int(step.kind),
+            "step_kind_name": step_kind_name,
+            "engine_id": int(step.engine_id),
+            "engine_name": engine_name,
+            "payload_kind": int(step.payload_kind),
+            "payload_kind_name": payload_name,
+            "payload_offset": int(step.payload_offset),
+            "payload_size": int(step.payload_size),
+            "template_offset": int(step.template_offset),
+            "template_size": int(step.template_size),
+            "template_count": int(step.template_size // pp.TILE_TEMPLATE_BYTES),
+            "tile_count": int(step.tile_loop.tile_count),
+            "reloc_count": int(relocs_by_step.get(sidx, 0)),
+            "waits_on": [int(w) for w in step.waits_on],
+            "access_count": int(len(step.access)),
+            "flags": int(step.flags),
+            "is_gemm_payload": bool(nstep.is_gemm_payload),
+            "input_tensor_indices": [int(x) for x in nstep.input_tensor_indices],
+            "input2_tensor_index": (
+                None if nstep.input2_tensor_index is None else int(nstep.input2_tensor_index)
+            ),
+            "output_tensor_index": int(nstep.output_tensor_index),
+            "weight_tensor_index": int(nstep.weight_tensor_index),
+            "epilogue_tensor_index": int(nstep.epilogue_tensor_index),
+            "m": int(desc.out_h) * int(desc.out_w),
+            "n": int(desc.out_c),
+            "k": int(desc.in_c),
+            "m_padded": int(desc.m_padded),
+            "n_padded": int(desc.n_padded),
+            "k_padded": int(desc.k_padded),
+            "in_dtype": int(desc.in_dtype),
+            "w_dtype": int(desc.w_dtype),
+            "out_dtype": int(desc.out_dtype) & 0xFF,
+            "layer_flags": int(desc.flags),
+            "gemm_params": None if gparams is None else gparams.to_dict(),
+            "op_record": nstep.op_record.to_dict(),
+            "op_record_offset": int(hdr.op_records_offset) + int(sidx) * int(pp.OP_RECORD_BYTES),
+        })
     source_kind = "onnx_path" if source_path is not None else "onnx_model_or_graph_ir"
     metadata: dict[str, Any] = {
         "schema": "litenpu_v6_plan_metadata_v1",
@@ -795,20 +762,28 @@ def _build_metadata(
             "kind": source_kind,
             "path": source_path,
             "graph_name": str(nl.graph_name),
-            "num_layers": len(nl.layers),
+            "num_layers": len(nl.steps),
+            "num_steps": len(nl.steps),
             "num_inputs": len(nl.input_names),
             "num_outputs": len(nl.output_names),
+            "num_io": len(nl.io_records),
         },
         "graph_name": str(nl.graph_name),
-        "num_layers": len(nl.layers),
-        "layer_names": [str(l.name) for l in nl.layers],
+        "num_layers": len(nl.steps),
+        "num_steps": len(nl.steps),
+        "layer_names": [str(s.name) for s in nl.steps],
         "input_names": list(nl.input_names),
         "output_names": list(nl.output_names),
-        "input_tensor_indices": list(nl.input_tensor_indices),
-        "output_tensor_indices": list(nl.output_tensor_indices),
+        "input_tensor_indices": [int(x) for x in nl.input_tensor_indices],
+        "output_tensor_indices": [int(x) for x in nl.output_tensor_indices],
         "tensor_names": list(nl.tensor_names),
         "tensor_roles": list(nl.tensor_roles),
         "names": list(parsed.names),
+        "tensors": tensors_meta,
+        "io_records": [rec.to_dict() for rec in nl.io_records],
+        "io_record_count": len(nl.io_records),
+        "op_records": [s.op_record.to_dict() for s in nl.steps],
+        "op_record_count": len(nl.steps),
         "hw_geometry": {**geom.fields_dict(), "hash": int(geom.hash)},
         "hw_config": {
             "tile_m": int(built.hw_config.tile_m),
@@ -832,15 +807,58 @@ def _build_metadata(
             "reloc_width_bits": 32,
             "reloc_kind": "BASE_PLUS_OFFSET",
             "reloc_fields": [name for name, _off in pp.TILE_TEMPLATE_RELOC_FIELDS],
-            "tile_order": "mt_major_nt_minor",
+            "reloc32_allowed_fields": [
+                "in_base", "weight_base", "epi_base", "out_base", "in2_base", "in2_stride"
+            ],
+            "reloc32_allowed_offsets": [
+                int(pp.HW_TILE_DESC_OFFSET_IN_BASE),
+                int(pp.HW_TILE_DESC_OFFSET_WEIGHT_BASE),
+                int(pp.HW_TILE_DESC_OFFSET_EPI_BASE),
+                int(pp.HW_TILE_DESC_OFFSET_OUT_BASE),
+                int(pp.HW_TILE_DESC_OFFSET_IN2_BASE),
+                int(pp.HW_TILE_DESC_OFFSET_IN2_STRIDE),
+            ],
+            "op_set_base_supported": True,
+            "op_set_base_reloc_width_bits": 64,
+            "op_set_base_reloc64_offset": int(ps.LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET),
+            "tile_order": "per_op_cmd_builder_deterministic",
         },
         "buffers": buffers_meta,
         "constants_header": hdr.to_dict(),
-        "layers": layers_meta,
+        "constants_regions": {
+            name: {
+                "offset": int(getattr(hdr, f"{name}_offset")),
+                "size": int(getattr(hdr, f"{name}_size")),
+            }
+            for name in pp.CONSTANTS_REGION_NAMES
+        },
+        "layers": steps_meta,
+        "steps": steps_meta,
+        "layout_warnings": list(nl.layout_warnings),
+        "tile_blocked_tensor_names": list(nl.tile_blocked_tensor_names),
+        "template_fallback_steps": [int(x) for x in built.template_fallback_steps],
+        "wait_derivation": stats.wait_derivation_stats,
+        "wait_derivation_stats": stats.wait_derivation_stats,
         "overlap_stats": stats.overlap_stats,
+        "overlap_potential_ratio": float(stats.overlap_potential_ratio),
+        "overlap_ratio": float(stats.overlap_potential_ratio),
         "stats": stats.to_dict(),
     }
     return metadata
+
+
+def _op_name(op_code: int) -> str:
+    try:
+        return OpType(int(op_code)).name
+    except Exception:
+        return str(int(op_code))
+
+
+def _enum_name(enum_cls: Any, value: int) -> str:
+    try:
+        return enum_cls(value).name
+    except Exception:
+        return str(int(value))
 
 
 def serialize_v6_plan(
@@ -851,6 +869,10 @@ def serialize_v6_plan(
     """Serialize ``BuiltV6Plan`` into a validated deterministic v6 package + result."""
     if not isinstance(built, BuiltV6Plan):
         raise TypeError(f"Expected BuiltV6Plan, got {type(built).__name__}.")
+    if not isinstance(built.hw_geometry, ps.HwGeometry):
+        raise TypeError("BuiltV6Plan.hw_geometry must be an explicit HwGeometry.")
+    if built.plan.hw_geometry != built.hw_geometry:
+        raise ValueError("Plan hw_geometry does not match BuiltV6Plan.hw_geometry.")
     pkg_bytes = ps.build_v6_package(built.plan)
     parsed = ps.parse_v6_package(
         pkg_bytes,
@@ -881,22 +903,26 @@ def compile_onnx_to_v6_package(
     *,
     output_pkg_path: str | None = None,
     padded_row_align_bytes: int | None = None,
+    max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
+    binding_mode: str = "base_reg",
 ) -> V6CompileResult:
-    """Compile an ONNX QDQ GEMM model into a deterministic validated v6 package.
+    """Compile an ONNX QDQ model into a deterministic validated full v6 package.
 
-    Uses the existing frontend/lowering only as input and leaves the v5 packer,
-    parser, and emulator outputs untouched. Supported coverage for Phase 3A R1 is
-    GEMM-only INT8/UINT8 graphs (e.g. ``micro_gemm_odd_m1`` with
-    ``HardwareConfig(features=HWFeature.CORE_BASE)``).
+    Uses the existing frontend/lowering as input; hardware geometry/features are
+    taken explicitly from ``hw_config`` / ``lowered.hw_config`` (no implicit
+    default geometry fallback inside the builder).
     """
     if not isinstance(hw_config, HardwareConfig):
         raise TypeError(f"hw_config must be HardwareConfig, got {type(hw_config).__name__}.")
+    hw_config.validate()
     graph_ir = extract_onnx_qdq_graph(onnx_path_or_model)
     lowered = lower_graph_ir(graph_ir, hw_config=hw_config)
     built = build_v6_plan_from_graph_ir(
         graph_ir,
         lowered,
         padded_row_align_bytes=padded_row_align_bytes,
+        max_k_chunk=max_k_chunk,
+        binding_mode=binding_mode,
     )
     source_path = str(onnx_path_or_model) if isinstance(onnx_path_or_model, (str, os.PathLike)) else None
     result = serialize_v6_plan(built, source_path=source_path)
@@ -916,19 +942,20 @@ def build_v6_package_from_onnx(
     hw_config: HardwareConfig = HardwareConfig(),
     **kwargs: Any,
 ) -> V6CompileResult:
-    """Alias wrapper around ``compile_onnx_to_v6_package`` for Phase 3A R1 callers."""
+    """Alias wrapper around ``compile_onnx_to_v6_package`` for full v6 callers."""
     return compile_onnx_to_v6_package(onnx_path_or_model, hw_config=hw_config, **kwargs)
 
 
 # Buffer-Slot / AddrSpaceID Binding Helper ---------------------------------------------------------
 
 def buffer_space_bindings() -> tuple[dict[str, Any], ...]:
-    """Return the deterministic R1 buffer-slot -> real ``AddrSpaceID`` binding metadata table.
+    """Return the deterministic buffer-slot -> real ``AddrSpaceID`` binding metadata table.
 
-    Each entry maps a plan buffer slot/role to the ``AddrSpaceID`` used in R1 ``HWTileDesc``
-    templates (``addr_space_cfg``). Runtime address binding loads ``BASE_REG[space_id]`` with
-    that slot's 64-bit BO base; ``lp_reloc_t`` entries then patch 32-bit offsets relative to
-    that bound base window (``bo_bases[slot] + bo_byte_offset``).
+    Each entry maps a plan buffer slot/role to the ``AddrSpaceID`` used in
+    ``HWTileDesc`` templates (``addr_space_cfg``). Runtime address binding loads
+    ``BASE_REG[space_id]`` with that slot's 64-bit BO base; ``lp_reloc_t`` entries
+    then patch 32-bit offsets relative to that bound base window
+    (``bo_bases[slot] + bo_byte_offset``).
     """
     out: list[dict[str, Any]] = []
     for slot, role in enumerate(BUFFER_ROLES):
@@ -974,6 +1001,7 @@ def plan_budget_breakdown(obj: Any) -> dict[str, Any]:
             "size": int(entry.size),
             "alignment": int(entry.alignment),
             "crc32": int(entry.crc32),
+            "hash": int(entry.hash),
         }
     header_bytes = int(ps.PKG_V6_HEADER_BYTES)
     directory_bytes = int(len(parsed.section_entries) * ps.SECTION_ENTRY_BYTES)
@@ -988,6 +1016,22 @@ def plan_budget_breakdown(obj: Any) -> dict[str, Any]:
         padding_bytes = int(inter_padding + tail_padding)
     template_bytes = int(len(parsed.templates))
     template_step_count = sum(1 for s in parsed.steps if int(s.template_size) > 0)
+    constants_header = None
+    constants_regions: dict[str, dict[str, int]] = {}
+    if parsed.constants:
+        try:
+            hdr = pp.unpack_constants_header(parsed.constants)
+            constants_header = hdr.to_dict()
+            constants_regions = {
+                name: {
+                    "offset": int(getattr(hdr, f"{name}_offset")),
+                    "size": int(getattr(hdr, f"{name}_size")),
+                }
+                for name in pp.CONSTANTS_REGION_NAMES
+            }
+        except Exception:
+            constants_header = None
+            constants_regions = {}
     return {
         "total_bytes": int(total_bytes),
         "plan_bytes": int(total_bytes),
@@ -1002,6 +1046,19 @@ def plan_budget_breakdown(obj: Any) -> dict[str, Any]:
         "constant_bytes": int(len(parsed.constants)),
         "tile_count_total": int(parsed.plan_header.tile_count_total),
         "pipe_depth": int(parsed.plan_header.max_pipe_depth),
+        "tensor_count": int(parsed.plan_header.tensor_count),
+        "step_count": int(parsed.plan_header.step_count),
+        "buffer_count": int(parsed.plan_header.buffer_count),
+        "name_count": int(parsed.plan_header.name_count),
+        "waits_count": int(parsed.plan_header.waits_count),
+        "access_count": int(parsed.plan_header.access_count),
+        "stage_count": int(parsed.plan_header.stage_count),
+        "tile_loop_steps": sum(1 for s in parsed.steps if s.tile_loop.active),
+        "active_compute_hw_steps": sum(
+            1 for s in parsed.steps if int(s.kind) == int(ps.StepKind.COMPUTE_HW)
+        ),
+        "constants_header": constants_header,
+        "constants_regions": constants_regions,
         "sections": sections,
     }
 
@@ -1021,6 +1078,7 @@ __all__ = [
     "compile_onnx_to_v6_package",
     "build_v6_package_from_onnx",
     "compute_plan_stats",
+    "compute_wait_derivation_stats",
     "BUFFER_SPACE_IDS",
     "buffer_space_bindings",
     "plan_budget_breakdown",

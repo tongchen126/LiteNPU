@@ -55,11 +55,9 @@ from litenpu.common import (
     IO_DIR_STATE_INOUT,
     get_build_dir,
     load_hw_config_from_dir,
-    unpack_package_io_bindings,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import quantize_input_nchw_to_nhwc
-from litenpu.compiler.packer import parse_package
 from litenpu.test.harness import OnnxQDQGraphBuilder
 
 
@@ -202,8 +200,10 @@ def _emulate_subgraph_fp32(
     hw_cfg: HardwareConfig,
     output_dtypes: list[int] | None = None,
 ) -> list[np.ndarray]:
-    hdr, _, _, _ = parse_package(pkg_bytes)
-    bindings = unpack_package_io_bindings(pkg_bytes, hdr)
+    # `GoldenTileEmulator` validates the v6-only package and exposes its LCP2 IO records.
+    emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
+    hdr = emu.header
+    bindings = list(emu.io_bindings)
     in_bindings = [b for b in bindings if b.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)]
     out_bindings = [b for b in bindings if b.direction in (IO_DIR_OUTPUT, IO_DIR_STATE_INOUT)]
 
@@ -219,7 +219,6 @@ def _emulate_subgraph_fp32(
         fp = ((arr_q.astype(np.int32) - np.int32(zp)).astype(np.float32) * np.float32(scale)).astype(np.float32)
         return np.ascontiguousarray(fp)
 
-    emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
     if in_bindings:
         q_in_map: dict[str, np.ndarray] = {}
         for bd, arr in zip(in_bindings, in_arrays):

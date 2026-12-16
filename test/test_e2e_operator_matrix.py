@@ -204,6 +204,16 @@ class TestE2EOperatorMatrix(unittest.TestCase):
         self.assertEqual(payload["total_models"], 7)
         self.assertEqual(payload["tiers_requested"], ["ir", "emulator"])
 
+        # Legacy hardware/software tier names and 'all' are rejected (canonical tiers only).
+        for bad_tiers in ("all", "ir,hardware", "ir,software", "ir,legacy"):
+            self.assertEqual(
+                harness_cli_main(["--tiers", bad_tiers, "--models", "micro_gemm_odd_m1"]),
+                2,
+                bad_tiers,
+            )
+        with self.assertRaises(ValueError):
+            VerificationPipeline.normalize_tiers(("ir", "legacy"))
+
 
 if __name__ == "__main__":
     unittest.main()

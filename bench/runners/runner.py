@@ -32,7 +32,6 @@ from litenpu.common import (
     DType,
     HWFeature,
     HardwareConfig,
-    PackageIOBinding,
     load_hw_config_from_dir,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
@@ -54,7 +53,7 @@ def _np_dt_from_code(dt_code: int) -> np.dtype:
     return np.dtype(np.int8)
 
 
-def _binding_name(b: PackageIOBinding, idx: int, total: int, default_prefix: str) -> str:
+def _binding_name(b, idx: int, total: int, default_prefix: str) -> str:
     raw_name = str(b.name)
     if raw_name:
         return raw_name
@@ -242,7 +241,7 @@ def run_benchmark_suite(
                         axis=0,
                     )
         else:
-            q_inputs = art.quantize_inputs(compiled.lowered.input_scale, compiled.lowered.input_zp, num_samples=n_eval)
+            q_inputs = art.quantize_inputs(compiled.header.input_scale, compiled.header.input_zp, num_samples=n_eval)
 
         if not is_multi_io:
             out_dt   = _np_dt_from_code(compiled.header.output_dtype)
@@ -267,8 +266,8 @@ def run_benchmark_suite(
             emu_outs    = {k: np.stack(v, axis=0) for k, v in per_head.items()}
             primary_emu = emu_outs[out_names[0]]
 
-        out_sc   = float(compiled.lowered.output_scale)
-        out_zp   = int(compiled.lowered.output_zp)
+        out_sc   = float(compiled.header.output_scale)
+        out_zp   = int(compiled.header.output_zp)
         deq_outs = (primary_emu.astype(np.float32) - float(out_zp)) * out_sc
         fp_ref   = (
             next(iter(art.fp32_ref_outputs.values()))[:n_eval]

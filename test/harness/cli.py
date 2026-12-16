@@ -20,7 +20,7 @@ if str(_REPO_ROOT) not in sys.path:
 from litenpu.common import HWFeature, HardwareConfig, get_build_dir, load_hw_config_from_dir
 from test.harness.backends import retarget_hw_config
 from test.harness.distributions import CANONICAL_DISTRIBUTIONS
-from test.harness.models import get_model_catalog, select_model_specs
+from test.harness.models import ModelSpec, get_model_catalog, select_model_specs
 from test.harness.pipeline import ALL_TIERS, VerificationPipeline
 
 
@@ -116,6 +116,63 @@ def _split_csv(val: str | None) -> list[str] | None:
     return items or None
 
 
+def _matrix_proxy_to_spec(model: object) -> ModelSpec:
+    """Adapt a read-only `test.model_matrix.catalog.MatrixModel` proxy into a harness ModelSpec."""
+    build_fn = getattr(model, "build_fn")
+    features = getattr(model, "features")
+    return ModelSpec(
+        name                  = str(getattr(model, "name")),
+        family                = str(getattr(model, "family")),
+        scale                 = "proxy",
+        alignment             = "model_matrix",
+        quant_mode            = "w4a8" if bool(getattr(model, "w4", False)) else "int8",
+        primary_features      = features,
+        input_shape           = tuple(getattr(model, "input_shape")),
+        build_fn              = lambda _work_dir, _fn=build_fn: _fn(),
+        min_compile_features  = features,
+        description           = str(getattr(model, "notes", "")),
+    )
+
+
+def _resolve_model_specs(
+    *,
+    names: list[str] | None,
+    families: list[str] | None,
+    scales: list[str] | None,
+    alignments: list[str] | None,
+    compatible_with_hw_features: HWFeature | None,
+) -> list[ModelSpec]:
+    if not names:
+        return select_model_specs(
+            names                       = None,
+            families                    = families,
+            scales                      = scales,
+            alignments                  = alignments,
+            compatible_with_hw_features = compatible_with_hw_features,
+        )
+    harness_catalog = get_model_catalog()
+    matrix_catalog: dict[str, object] = {}
+    missing_from_harness = [n for n in names if n not in harness_catalog]
+    if missing_from_harness:
+        try:
+            from test.model_matrix.catalog import get_matrix_catalog
+            matrix_catalog = dict(get_matrix_catalog())
+        except Exception:
+            matrix_catalog = {}
+    unknown = [n for n in names if n not in harness_catalog and n not in matrix_catalog]
+    if unknown:
+        raise KeyError(f"Unknown ModelSpec name(s): {unknown}.")
+    specs: list[ModelSpec] = []
+    for name in names:
+        spec = harness_catalog[name] if name in harness_catalog else _matrix_proxy_to_spec(matrix_catalog[name])
+        if compatible_with_hw_features is not None:
+            hw_f = HWFeature.parse(compatible_with_hw_features)
+            if (hw_f & spec.min_compile_features) != spec.min_compile_features:
+                continue
+        specs.append(spec)
+    return specs
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
 
@@ -154,13 +211,17 @@ def main(argv: list[str] | None = None) -> int:
 
     model_names = _split_csv(args.models)
     eff_scales  = _split_csv(args.scales) if args.scales is not None else (None if model_names else ["micro", "medium"])
-    specs = select_model_specs(
-        names                       = model_names,
-        families                    = _split_csv(args.families),
-        scales                      = eff_scales,
-        alignments                  = _split_csv(args.alignments),
-        compatible_with_hw_features = compat_feat,
-    )
+    try:
+        specs = _resolve_model_specs(
+            names                       = model_names,
+            families                    = _split_csv(args.families),
+            scales                      = eff_scales,
+            alignments                  = _split_csv(args.alignments),
+            compatible_with_hw_features = compat_feat,
+        )
+    except KeyError as exc:
+        print(f"[HARNESS ERROR] {exc.args[0]}", file=sys.stderr)
+        return 1
     if not specs:
         print("No ModelSpecs matched the requested filters.", file=sys.stderr)
         return 1

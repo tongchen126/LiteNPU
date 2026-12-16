@@ -4,10 +4,11 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""Read-only verification of the frozen Phase 3A numpy-oracle golden corpus.
+"""Read-only verification of the frozen Phase 3A v6 numpy-oracle golden corpus.
 
-The golden corpus in `test/golden/` is frozen data generated once by the v5
-numpy oracle (`GoldenTileEmulator`).  These tests:
+The golden corpus in `test/golden/` is frozen data generated from the v6
+compiler package format and consumed by the independent v6 package-only
+`GoldenTileEmulator`.  These tests:
 
 * verify the manifest schema/version, oracle provenance SHA-256, byte sizes,
   and SHA-256 hashes of every frozen input/output file;
@@ -40,8 +41,8 @@ from litenpu.common import (
     LITENPU_PKG_ABI_VERSION,
     get_build_dir,
 )
+from litenpu.compiler import compile_onnx_to_package
 from litenpu.compiler.emulator import GoldenTileEmulator
-from litenpu.compiler.packer import compile_onnx_to_package
 from test.golden import freeze_corpus
 from test.harness.models import build_parametric_gemm_onnx
 
@@ -53,6 +54,7 @@ _MANIFEST_SCHEMA_VERSION = 1
 _ORACLE_KIND = "numpy_golden_tile_emulator"
 _ORACLE_MODULE = "litenpu.compiler.emulator"
 _ORACLE_ENTRYPOINT = "GoldenTileEmulator"
+_ORACLE_PACKAGE_ABI = 6
 _ORACLE_SOURCE_REL = "compiler/emulator.py"
 
 
@@ -126,6 +128,11 @@ def verify_golden_corpus(corpus_dir: Path | str = _GOLDEN_DIR) -> dict:
     root = Path(corpus_dir)
     manifest = _load_manifest(root)
 
+    if int(LITENPU_PKG_ABI_VERSION) != _ORACLE_PACKAGE_ABI:
+        raise GoldenCorpusError(
+            f"Golden corpus requires package ABI {_ORACLE_PACKAGE_ABI}, "
+            f"compiler reports {int(LITENPU_PKG_ABI_VERSION)}."
+        )
     oracle = manifest.get("oracle")
     if not isinstance(oracle, dict):
         raise GoldenCorpusError("Manifest missing oracle provenance object.")
@@ -133,7 +140,7 @@ def verify_golden_corpus(corpus_dir: Path | str = _GOLDEN_DIR) -> dict:
         ("kind", _ORACLE_KIND),
         ("module", _ORACLE_MODULE),
         ("entrypoint", _ORACLE_ENTRYPOINT),
-        ("package_abi_version", int(LITENPU_PKG_ABI_VERSION)),
+        ("package_abi_version", _ORACLE_PACKAGE_ABI),
         ("source_path", _ORACLE_SOURCE_REL),
     ):
         if oracle.get(key) != expected:
@@ -287,7 +294,13 @@ class TestGoldenCorpus(unittest.TestCase):
         self.assertEqual(manifest["schema"], _MANIFEST_SCHEMA)
         self.assertEqual(manifest["oracle"]["kind"], _ORACLE_KIND)
         self.assertEqual(manifest["oracle"]["source_path"], _ORACLE_SOURCE_REL)
-        self.assertEqual(int(manifest["oracle"]["package_abi_version"]), int(LITENPU_PKG_ABI_VERSION))
+        self.assertEqual(_ORACLE_PACKAGE_ABI, 6)
+        self.assertEqual(int(LITENPU_PKG_ABI_VERSION), _ORACLE_PACKAGE_ABI)
+        self.assertEqual(int(manifest["oracle"]["package_abi_version"]), _ORACLE_PACKAGE_ABI)
+        self.assertEqual(
+            manifest["oracle"]["source_sha256"],
+            _sha256_file(_REPO_ROOT / _ORACLE_SOURCE_REL),
+        )
         self.assertIn("--refreeze", manifest["oracle"]["refreeze_command"])
         ids = {e["id"] for e in manifest["entries"]}
         self.assertIn("micro_gemm_odd_m1_uniform", ids)
@@ -357,6 +370,16 @@ class TestGoldenCorpus(unittest.TestCase):
         with self.assertRaises(GoldenCorpusError) as cm2:
             verify_golden_corpus(corpus2)
         self.assertIn("schema_version", str(cm2.exception))
+
+    def test_tampered_manifest_package_abi_detected(self) -> None:
+        corpus = self._copy_corpus()
+        manifest_path = corpus / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["oracle"]["package_abi_version"] = 5
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        with self.assertRaises(GoldenCorpusError) as cm:
+            verify_golden_corpus(corpus)
+        self.assertIn("package_abi_version", str(cm.exception))
 
     def test_no_auto_refreeze_without_explicit_flag(self) -> None:
         before = _snapshot_tree(_GOLDEN_DIR)

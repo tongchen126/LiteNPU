@@ -2,7 +2,7 @@
 
 Use this guide to pick the smallest `--features` mask for a model family, see which architectures are verified bit-exact in host-tier checks, and check expected throughput on the reference `16×16 @ 133 MHz` array.
 
-Every supported row below has a compact ONNX proxy in [`test/model_matrix/`](../test/model_matrix/README.md) compiled for that mask and checked bit-for-bit across the current host software tiers (`ir` and `emulator`), extending the architecture study in local `doc/20261211_edge_model_feature_matrix.md` (which isn't shipped in public checkouts). RTL simulation and physical-board evidence are deferred to later phases (final board verification is planned for Phase 8) and are not claimed as current evidence here.
+Every supported row below has a compact ONNX proxy in [`test/model_matrix/`](../test/model_matrix/README.md) compiled for that mask and checked bit-for-bit across the canonical v6 host software tiers (`ir`, `emulator`, `mockplan`; see §2/§5 for current Phase 4 sweep status), extending the architecture study in local `doc/20261211_edge_model_feature_matrix.md` (which isn't shipped in public checkouts). RTL simulation and physical-board evidence are deferred to later phases (final board verification is planned for Phase 8) and are not claimed as current evidence here.
 
 > **Note on model accuracy:** A verified row means the architecture's ops map to hardware and run bit-exact—not that every INT8/W4 checkpoint or quantization recipe will meet your task accuracy target.
 
@@ -71,30 +71,39 @@ export/lowering detail, not a new feature bit.
 
 ## 2. Verification method (summary)
 
-> **Phase 3B clean-build status:** host verification uses only the canonical `ir` and `emulator`
-> harness tiers. RTL and hardware/board evidence is deferred to later phases (final board
-> verification is planned for Phase 8) and is not claimed as current here.
+> **Phase 4 implementation status (working tree; independently verified PASS `V-STATIC-P4`/`V-SIM-P4`;
+> ready for the Phase 4 commit — no commit hash claimed):** the matrix suite compiles v6-only
+> packages and supports the canonical `ir`,
+> `emulator`, and `mockplan` tiers. Required representative proxies and W4 proxies pass all three
+> tiers 0-ULP in implementation logs, and the **full 41-row 3-tier sweep passes 41/41
+> (failed_models=0, checked_bytes=37404, 0-ULP)** in `build/refactor/P4/WP5C/full/report.json`
+> (one existing opt-in `LITENPU_MATRIX_SIM` skip remains). `mockplan` implements full CPU/layout
+> opcode coverage; truly unknown/unsupported opcodes fail loudly rather than silently skipping.
+> RTL and hardware/board evidence is deferred to later phases (final board verification is planned
+> for Phase 8) and is not claimed as current here.
 
 - **Proxies, not checkpoints.** Each row has a compact ONNX QDQ proxy that preserves the family's
   operator mix, ranks and layout patterns, scaled down so it compiles and simulates quickly.
 - **Reference geometry:** `tile_m=n=k=16`, `SIMD_K=8`, `LANES_N=8`, 128-bit DMA — the 8×8 array.
-- **Tiers:** `ir` (Graph IR) and `emulator` (`GoldenTileEmulator`). All quantized outputs must be
-  byte-identical. The harness `mockplan` tier is limited to Phase 3A R1 GEMM plans and is not part
-  of the model-matrix sweep.
+- **Tiers:** `ir` (Graph IR), `emulator` (independent v6 `GoldenTileEmulator`), and `mockplan`
+  (v6 mechanical ExecutionPlan runtime with full CPU/layout opcode coverage including
+  `CONV_TRANSPOSE2D`, `RESIZE_BILINEAR`, `GROUPNORM`, `WHERE_SELECT`, `PRELU`, standalone
+  `QUANTIZE_INPUT`/`DEQUANTIZE_OUTPUT`). All quantized outputs must be byte-identical (0-ULP) for
+  the requested tiers. Truly unknown/unsupported operations in `mockplan` fail loudly; no silent skip.
 - **Gating:** the same package loaded on a reduced mask must be rejected with
-  `LITENPU_ERR_HW_CAPS_MISMATCH` by the emulator.
+  `LITENPU_ERR_HW_CAPS_MISMATCH` by the v6 emulator.
 
 Reproduce:
 
 ```sh
 source env.sh
-python3 test/model_matrix/run_matrix.py --tiers ir,emulator \
+python3 test/model_matrix/run_matrix.py --tiers ir,emulator,mockplan \
   --work-dir build/model_matrix --out-json build/model_matrix/report.json
 
-# Selective host-tier sweep for representative rows
+# Selective all-tier sweep for the required representative rows
 python3 test/model_matrix/run_matrix.py \
-  --models lenet5_mnist,resnet18,bert_base,vit_b16,yolov8n_w4 \
-  --tiers ir,emulator --work-dir build/model_matrix_selective
+  --models resnet18,mobilenetv3_small,bert_base,vit_b16,yolov8n_w4 \
+  --tiers ir,emulator,mockplan --work-dir build/model_matrix_selective
 ```
 
 ---
@@ -207,10 +216,32 @@ Host-tier results use the **verification** geometry: reference `16×16×16` tile
 (`SIMD_K=LANES_N=16` @ 133 MHz, see [`performance_estimation.md`](performance_estimation.md));
 the two must not be conflated.
 
-- **Current available host tiers** (`ir`, `emulator`): **41/41 rows pass**, 74,808 checked output
-  bytes bit-exact (0 ULP), with minimality and capability-gating proofs enabled.
-  Command: `python3 test/model_matrix/run_matrix.py --tiers ir,emulator` (artifacts under
-  `$LITENPU_BUILD_DIR/model_matrix`, default `build/`).
+- **Historical 2-tier snapshot (`ir`, `emulator`; pre-Phase-4 baseline):** **41/41 rows pass**,
+  74,808 checked output bytes bit-exact (0 ULP), with minimality and capability-gating proofs
+  enabled. This remains the prior two-tier reference, not a fresh 3-tier claim.
+- **Current Phase 4 implementation/verification evidence (working tree; `V-STATIC-P4`/`V-SIM-P4` independently verified PASS; ready for the Phase 4 commit — no commit hash claimed):**
+  - Required representative proxies (`resnet18`, `mobilenetv3_small`, `bert_base`, `vit_b16`,
+    `yolov8n_w4`): **5/5 pass** across `ir`/`emulator`/`mockplan` on `uniform,boundary`
+    (6,524 checked bytes, 0-ULP; `build/refactor/P4/TESTC/matrix/report.json`).
+  - W4 proxies (`vit_w4`, `resnet18_w4`, `smollm2_w4`, `yolov8n_w4`): **4/4 pass** across all
+    three tiers on `uniform` (3,540 checked bytes, 0-ULP; `build/refactor/P4/WP5C/models_w4/report.json`).
+  - Full 41-row **3-tier** sweep: **41/41 pass** (`failed_models=0`, `checked_bytes=37404`,
+    `uniform`, 0-ULP across `ir`/`emulator`/`mockplan`;
+    `build/refactor/P4/WP5C/full/report.json`). `mockplan` implements full CPU/layout opcode
+    coverage including `CONV_TRANSPOSE2D`, `RESIZE_BILINEAR`, `GROUPNORM`, `WHERE_SELECT`,
+    `PRELU`, and standalone `QUANTIZE_INPUT`/`DEQUANTIZE_OUTPUT`; truly unknown/unsupported
+    opcodes fail loudly (`MockPlanUnsupportedError`), never silently skip. Independent Phase 4
+    verification PASSED: `V-STATIC-P4` zero remaining defects
+    (`build/refactor/verify/P4/static/report_r2.md`, original `report.md`; static gates
+    `git diff --check`, `gen_contracts --check`, `check_layers` 138/138/0, strict C99/key py_compile,
+    no RTL/target changes all PASS) and `V-SIM-P4` PASS
+    (`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`, original `report.md`; final
+    emulator-flags delta fresh 19/19 tests 0 skips, manifest SHA matches emulator, frozen `.bin`
+    unchanged; prior fresh reused per policy: core gate 238 pass + one documented opt-in
+    `LITENPU_MATRIX_SIM` skip, R1/R2-SIM 3-tier 0-ULP 2 samples/24B, required-5/full-41 matrix
+    3-tier 0-ULP, C mock CommandRing 0-ULP, plan budget, build matrix; no board tests/no large
+    `migen.sim`). Full 41/41 3-tier sweep passes, required-5/W4 proxies pass, 63 test files, one
+    documented opt-in skip; ready for the Phase 4 commit (no commit hash claimed).
 - **RTL and board evidence:** deferred to later phases. Final board verification is planned for
   Phase 8; no current RTL cycle/stall telemetry or physical-board sign-off is claimed by this
   host-tier snapshot.

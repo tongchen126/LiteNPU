@@ -28,17 +28,27 @@ _EMULATOR_REL = Path("compiler") / "emulator.py"
 _GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
 _GOLDEN_TEST_REL = Path("test") / "test_golden_corpus.py"
 
-# Forbidden module prefixes for the oracle and golden generator.
+# Forbidden module prefixes for the clean-room v6 oracle.  The oracle must decode package bytes
+# entirely itself using only stdlib/numpy + litenpu.common (+ onnx_frontend.utils numerical math):
+# no compiler plan/pass/emitter/normalizer/packer/lowering modules and no runtime layout helpers.
 FORBIDDEN_ORACLE_MODULES: tuple[str, ...] = (
     "litenpu.driver",
     "litenpu.driver.common",
     "litenpu.driver.common.layout",
     "litenpu.adapters",
+    "litenpu.compiler.plan_ir",
+    "litenpu.compiler.plan_emitter",
     "litenpu.compiler.plan_builder",
-    "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.plan_builder_module",
     "litenpu.compiler.plan_payload",
     "litenpu.compiler.plan_schema",
-    "litenpu.compiler.plan_builder_module",
+    "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.packer",
+    "litenpu.compiler.lowering",
+    "litenpu.compiler.lowering_context",
+    "litenpu.compiler.lowering_passes",
+    "litenpu.compiler.passes",
+    "litenpu.compiler.compiler_diagnostics",
     "litenpu.layout",
     "litenpu.test.harness.mock_plan_runtime",
     "test.harness.mock_plan_runtime",
@@ -49,11 +59,24 @@ FORBIDDEN_ORACLE_MODULES: tuple[str, ...] = (
     "litenpu_plan",
 )
 
+# Golden generator/verifier source guards.  Golden tooling may call the public
+# `litenpu.compiler.compile_onnx_to_package` compile API plus the independent oracle, but must
+# not import compiler.packer/plan/pass/emitter/normalizer/lowering or runtime-layout internals.
+FORBIDDEN_GOLDEN_MODULES: tuple[str, ...] = FORBIDDEN_ORACLE_MODULES
+
 FORBIDDEN_ORACLE_SYMBOLS: frozenset[str] = frozenset({
     "plan_builder",
     "layout_normalize",
+    "layout_normalize_full",
     "plan_payload",
     "plan_schema",
+    "plan_ir",
+    "plan_emitter",
+    "NormalizedPlan",
+    "NormalizedStep",
+    "emit_step_templates",
+    "parse_package",
+    "unpack_package_io_bindings",
     "MockPlanRuntime",
     "MockPlanResult",
     "run_mock_plan",
@@ -70,6 +93,8 @@ FORBIDDEN_ORACLE_SYMBOLS: frozenset[str] = frozenset({
     "build_v6_plan_from_compiled",
     "build_v6_plan_from_graph_ir",
     "serialize_v6_plan",
+    "build_v6_package_from_onnx",
+    "compile_onnx_to_v6_package",
     "plan_budget_breakdown",
     "plan_budget_bytes",
 })
@@ -77,10 +102,18 @@ FORBIDDEN_ORACLE_SYMBOLS: frozenset[str] = frozenset({
 DYNAMIC_IMPORT_CALLS: frozenset[str] = frozenset({"__import__", "import_module"})
 
 FRESH_IMPORT_FORBIDDEN_MODULES: tuple[str, ...] = (
+    "litenpu.compiler.plan_ir",
+    "litenpu.compiler.plan_emitter",
     "litenpu.compiler.plan_builder",
     "litenpu.compiler.plan_payload",
     "litenpu.compiler.plan_schema",
     "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.packer",
+    "litenpu.compiler.lowering",
+    "litenpu.compiler.lowering_context",
+    "litenpu.compiler.lowering_passes",
+    "litenpu.compiler.passes",
+    "litenpu.compiler.compiler_diagnostics",
     "litenpu.driver",
     "test.harness.mock_plan_runtime",
 )
@@ -90,9 +123,7 @@ FRESH_IMPORT_ALLOWED_MODULES: tuple[str, ...] = (
     "litenpu.common",
     "litenpu.compiler",
     "litenpu.compiler.emulator",
-    "litenpu.compiler.lowering",
     "litenpu.compiler.onnx_frontend.utils",
-    "litenpu.compiler.packer",
 )
 
 _FRESH_IMPORT_PROBE = "\n".join([
@@ -203,9 +234,7 @@ class TestOracleIndependence(unittest.TestCase):
         for expected in (
             "numpy",
             "litenpu.common",
-            "litenpu.compiler.lowering",
             "litenpu.compiler.onnx_frontend.utils",
-            "litenpu.compiler.packer",
         ):
             self.assertIn(expected, imports, f"emulator.py expected allowed import {expected!r}")
 
@@ -295,21 +324,27 @@ class TestOracleIndependence(unittest.TestCase):
             "import numpy as np",
             "from litenpu.driver.common.layout import compute_stride",
             "from litenpu.compiler.plan_builder import build_v6_plan_from_compiled",
+            "from litenpu.compiler.plan_emitter import emit_step_templates",
             "from litenpu.compiler import layout_normalize",
             "from litenpu.compiler import plan_payload",
+            "from litenpu.compiler.packer import parse_package",
+            "from litenpu.compiler.lowering import lower_graph_ir",
             "from test.harness.mock_plan_runtime import MockPlanRuntime",
             "x = MockPlanRuntime",
             "import importlib",
             "importlib.import_module('x')",
         ])
         violations = analyze_python_imports(sample, forbidden_modules=FORBIDDEN_ORACLE_MODULES)
-        self.assertGreaterEqual(len(violations), 7)
+        self.assertGreaterEqual(len(violations), 10)
         joined = "\n".join(violations)
         for token in (
             "litenpu.driver.common.layout",
             "plan_builder",
+            "plan_emitter",
             "layout_normalize",
             "plan_payload",
+            "packer",
+            "lowering",
             "mock_plan_runtime",
             "MockPlanRuntime",
             "dynamic import",
@@ -320,24 +355,33 @@ class TestOracleIndependence(unittest.TestCase):
         golden_sources = sorted(_GOLDEN_DIR.rglob("*.py"))
         self.assertTrue(golden_sources, "expected golden generator source under test/golden")
         found_oracle_emulator_import = False
+        all_imports: set[str] = set()
         for path in golden_sources:
             source = path.read_text(encoding="utf-8")
             imports = _collect_imported_modules(source)
+            all_imports |= imports
             self.assertNotIn("test.harness.mock_plan_runtime", imports)
             self.assertNotIn("litenpu.compiler.plan_builder", imports)
+            self.assertNotIn("litenpu.compiler.plan_ir", imports)
+            self.assertNotIn("litenpu.compiler.plan_emitter", imports)
             self.assertNotIn("litenpu.compiler.layout_normalize", imports)
             self.assertNotIn("litenpu.compiler.plan_payload", imports)
             self.assertNotIn("litenpu.compiler.plan_schema", imports)
+            self.assertNotIn("litenpu.compiler.passes", imports)
+            self.assertNotIn("litenpu.compiler.lowering", imports)
+            self.assertNotIn("litenpu.compiler.compiler_diagnostics", imports)
             self.assertNotIn("litenpu.driver", imports)
             if "litenpu.compiler.emulator" in imports:
                 found_oracle_emulator_import = True
-            violations = analyze_python_imports(source, forbidden_modules=FORBIDDEN_ORACLE_MODULES)
+            violations = analyze_python_imports(source, forbidden_modules=FORBIDDEN_GOLDEN_MODULES)
             self.assertEqual(
                 violations,
                 [],
                 f"golden source {path.relative_to(_REPO_ROOT)} violates oracle independence:\n"
                 + "\n".join(violations),
             )
+        self.assertIn("litenpu.compiler", all_imports)
+        self.assertNotIn("litenpu.compiler.packer", all_imports)
         self.assertTrue(
             found_oracle_emulator_import,
             "golden generator must use the numpy emulator oracle directly",
@@ -350,15 +394,22 @@ class TestOracleIndependence(unittest.TestCase):
         imports = _collect_imported_modules(source)
         for forbidden in (
             "test.harness.mock_plan_runtime",
+            "litenpu.compiler.packer",
             "litenpu.compiler.plan_builder",
+            "litenpu.compiler.plan_ir",
+            "litenpu.compiler.plan_emitter",
             "litenpu.compiler.layout_normalize",
             "litenpu.compiler.plan_payload",
             "litenpu.compiler.plan_schema",
+            "litenpu.compiler.passes",
+            "litenpu.compiler.lowering",
+            "litenpu.compiler.compiler_diagnostics",
             "litenpu.driver",
         ):
             self.assertNotIn(forbidden, imports)
+        self.assertIn("litenpu.compiler", imports)
         self.assertIn("litenpu.compiler.emulator", imports)
-        violations = analyze_python_imports(source, forbidden_modules=FORBIDDEN_ORACLE_MODULES)
+        violations = analyze_python_imports(source, forbidden_modules=FORBIDDEN_GOLDEN_MODULES)
         # `test.harness.pipeline` etc are forbidden; allow no violations.
         self.assertEqual(violations, [], "golden verifier violations:\n" + "\n".join(violations))
 

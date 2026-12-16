@@ -20,6 +20,8 @@ import numpy as np
 import onnx
 
 from litenpu.common import (
+    IO_DIR_INPUT,
+    IO_DIR_STATE_INOUT,
     LITENPU_ALIGN_BYTES,
     LITENPU_PKG_MAGIC,
     DType,
@@ -28,6 +30,7 @@ from litenpu.common import (
     get_tool_env,
     load_hw_config_from_dir,
 )
+from litenpu.compiler import plan_payload as pp
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.packer import parse_package
 
@@ -189,11 +192,27 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
                 self.assertIn(f"#define DEMO_DEFAULT_GOLDEN_IN_BYTES  {len(golden_in)}u", hdr_text)
                 self.assertIn(f"#define DEMO_DEFAULT_GOLDEN_OUT_BYTES {len(golden_out)}u", hdr_text)
 
-                parsed_hdr, _, _, _ = parse_package(pkg_bytes)
-                self.assertEqual(parsed_hdr.magic, LITENPU_PKG_MAGIC)
+                parsed_pkg = parse_package(pkg_bytes)
+                self.assertEqual(parsed_pkg.header.magic, LITENPU_PKG_MAGIC)
+                self.assertEqual(parsed_pkg.header.abi_version, 6)
+                consts = parsed_pkg.constants
+                self.assertTrue(consts.startswith(b"LCP2"))
+                chdr = pp.unpack_constants_header(consts)
+                self.assertEqual(chdr.version, 2)
+                self.assertEqual(chdr.record_count, len(parsed_pkg.steps))
+                io_records = pp.unpack_v6_io_records(
+                    consts[chdr.io_records_offset:chdr.io_records_offset + chdr.io_records_size]
+                )
+                self.assertEqual(len(io_records), parsed_pkg.plan_header.num_io)
+                in_rec = next(
+                    r for r in io_records
+                    if r.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+                )
 
                 emu = GoldenTileEmulator(pkg_bytes, hw_config=hw_cfg)
-                in_dt = np.uint8 if parsed_hdr.input_dtype == int(DType.UINT8) else np.int8
+                self.assertEqual(int(emu.header.abi_version), 6)
+                self.assertEqual(int(emu.header.input_dtype), int(in_rec.dtype))
+                in_dt = np.uint8 if int(in_rec.dtype) == int(DType.UINT8) else np.int8
                 emu_out = np.ascontiguousarray(
                     emu.run(np.frombuffer(golden_in, dtype=in_dt))
                 ).view(np.uint8).tobytes()
@@ -270,10 +289,23 @@ class TestV4DemoBaremetalWbFeeder(unittest.TestCase):
                 pay_out = payload[out_off:out_off + out_len]
                 self.assertEqual(pay_pkg, out_pkg.read_bytes())
 
-                pay_hdr, _, _, _ = parse_package(pay_pkg)
-                self.assertEqual(pay_hdr.magic, LITENPU_PKG_MAGIC)
+                pay_parsed = parse_package(pay_pkg)
+                self.assertEqual(pay_parsed.header.magic, LITENPU_PKG_MAGIC)
+                self.assertEqual(pay_parsed.header.abi_version, 6)
+                pay_chdr = pp.unpack_constants_header(pay_parsed.constants)
+                pay_io = pp.unpack_v6_io_records(
+                    pay_parsed.constants[
+                        pay_chdr.io_records_offset:pay_chdr.io_records_offset + pay_chdr.io_records_size
+                    ]
+                )
+                self.assertEqual(len(pay_io), pay_parsed.plan_header.num_io)
+                pay_in_rec = next(
+                    r for r in pay_io
+                    if r.direction in (IO_DIR_INPUT, IO_DIR_STATE_INOUT)
+                )
                 pay_emu = GoldenTileEmulator(pay_pkg, hw_config=hw_cfg)
-                pay_in_dt = np.uint8 if pay_hdr.input_dtype == int(DType.UINT8) else np.int8
+                self.assertEqual(int(pay_emu.header.input_dtype), int(pay_in_rec.dtype))
+                pay_in_dt = np.uint8 if int(pay_in_rec.dtype) == int(DType.UINT8) else np.int8
                 pay_emu_out = np.ascontiguousarray(
                     pay_emu.run(np.frombuffer(pay_in, dtype=pay_in_dt))
                 ).view(np.uint8).tobytes()

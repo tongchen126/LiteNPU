@@ -573,30 +573,22 @@ def run_feeder_sim(
     _ensure_litenpu_imported()
 
     import numpy as np
+    import onnx
+    from onnx import TensorProto, helper, numpy_helper
     from migen import ClockDomain, run_simulation
     from litex.build.generic_platform import GenericPlatform
     from litex.soc.integration.soc_core import SoCCore
 
     from litenpu.common import (
-        LITENPU_ALIGN_BYTES,
-        ActType,
         AddrSpaceID,
-        ChannelEpilogue,
         DType,
         DescOpcode,
         HWOpMode,
         HWTileDesc,
-        LayerDesc,
-        LayerFlags,
-        OpType,
-        align_up,
         pack_addr_space_cfg,
-        quantize_multiplier,
     )
     from litenpu.compiler.emulator import GoldenTileEmulator
-    from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
-    from litenpu.compiler.packer import serialize_package
-    from litenpu.compiler.lowering import LoweredProgram
+    from litenpu.compiler.packer import compile_onnx_to_package
     from litenpu.soc import add_litenpu
 
     class _SimFeederSoC(SoCCore):
@@ -652,56 +644,52 @@ def run_feeder_sim(
         bridge_csrs[csr.name] = bridge_base + off
         off += ((csr.size + 31) // 32) * 4
 
-    # Build an 8x8x8 INT8 GEMM+ReLU workload (64B input -> 64B output per frame).
+    # Build an 8x8x8 INT8 GEMM+ReLU v6 workload (64B input -> 64B output per frame).
     cfg = soc.litenpu.cfg
     rng = np.random.default_rng(707)
     in_zp, out_zp = -11, 3
     m = n = k = 8
-    w_i8 = rng.integers(-64, 64, size=(n, k), dtype=np.int8)
-    b_i32 = rng.integers(-800, 800, size=(n,), dtype=np.int32)
-    w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, cfg.tile_n, cfg.tile_k, cfg.simd_k)
-    w_blob = w_packed.tobytes()
-    eff_b = b_i32 - in_zp * w_i8.astype(np.int32).sum(axis=1)
-    mult_arr, rsh_arr = quantize_multiplier(rng.uniform(0.005, 0.03, size=(n,)))
-    epi_raw = b"".join(ChannelEpilogue(int(eff_b[i]), int(mult_arr[i]), int(rsh_arr[i])).pack() for i in range(n))
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
-
-    layer = LayerDesc(
-        op_type=int(OpType.GEMM),
-        act_type=int(ActType.RELU),
-        flags=int(LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ),
-        in_h=m, in_w=1, in_c=k,
-        out_h=m, out_w=1, out_c=n,
-        m_padded=m, n_padded=n_pad, k_padded=k_pad,
-        in_arena_off=0, out_arena_off=64,
-        weight_pkg_off=0, epilogue_pkg_off=0,
-        clamp_min=out_zp, clamp_max=127,
-        in_zp=in_zp, out_zp=out_zp,
+    w_i8 = rng.integers(-64, 64, size=(k, n), dtype=np.int8)
+    w_sc = np.maximum(np.max(np.abs(w_i8.astype(np.float32)), axis=0) / 127.0, 1e-5).astype(np.float32)
+    inits = [
+        numpy_helper.from_array(np.array(0.04, dtype=np.float32), "in_sc"),
+        numpy_helper.from_array(np.array(in_zp, dtype=np.int8), "in_zp"),
+        numpy_helper.from_array(w_i8, "w_q"),
+        numpy_helper.from_array(w_sc, "w_sc"),
+        numpy_helper.from_array(np.zeros((n,), dtype=np.int8), "w_zp"),
+        numpy_helper.from_array(np.array(0.075, dtype=np.float32), "out_sc"),
+        numpy_helper.from_array(np.array(out_zp, dtype=np.int8), "out_zp"),
+    ]
+    nodes = [
+        helper.make_node("QuantizeLinear", ["X", "in_sc", "in_zp"], ["X_q"]),
+        helper.make_node("DequantizeLinear", ["X_q", "in_sc", "in_zp"], ["X_dq"]),
+        helper.make_node("DequantizeLinear", ["w_q", "w_sc", "w_zp"], ["w_dq"], axis=1),
+        helper.make_node("MatMul", ["X_dq", "w_dq"], ["mm"]),
+        helper.make_node("Relu", ["mm"], ["mm_r"]),
+        helper.make_node("QuantizeLinear", ["mm_r", "out_sc", "out_zp"], ["Y_q"]),
+        helper.make_node("DequantizeLinear", ["Y_q", "out_sc", "out_zp"], ["Y"]),
+    ]
+    proto = helper.make_model(
+        helper.make_graph(
+            nodes, "sim_gemm_8x8x8",
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, m, k])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, m, n])],
+            inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 21)], ir_version=10,
     )
-    lowered = LoweredProgram(
-        graph_name="sim_gemm_8x8x8",
-        hw_config=cfg,
-        layer_descs=[layer],
-        layer_names=["gemm0"],
-        weights_blob=w_blob,
-        epilogue_blob=epi_blob,
-        arena_bytes=128,
-        arena_plan={},
-        scratch_offset=128,
-        scratch_bytes=0,
-        input_offset=0,
-        input_bytes=64,
-        output_offset=64,
-        output_bytes=64,
-        input_zp=in_zp,
-        output_zp=out_zp,
-        input_scale=1.0,
-        output_scale=1.0,
-        input_nchw_shape=(8, 1, 1, 8),
-        output_shape=(8, 8),
-    )
-    _, pkg_bytes = serialize_package(lowered)
+    compiled = compile_onnx_to_package(proto, hw_config=cfg)
+    pkg_bytes = compiled.pkg_bytes
     emu = GoldenTileEmulator(pkg_bytes, hw_config=cfg)
+    layer = compiled.lowered.layer_descs[0]
+    out_zp = int(layer.out_zp)
+    clamp_min = int(layer.clamp_min)
+    clamp_max = int(layer.clamp_max)
+    w_blob = bytes(compiled.lowered.weights_blob)
+    epi_blob = bytes(compiled.lowered.epilogue_blob[: n * 12])
+    k_len = int(layer.k_padded)
+    in_row_stride = int(layer.in_c)
+    out_row_stride = int(layer.out_c)
 
     RING_OFF = 0x0000
     W_OFF    = 0x0800
@@ -936,10 +924,10 @@ def run_feeder_sim(
                         weight_base=W_OFF,
                         epi_base=EPI_OFF,
                         out_base=cur_out_off + f * 64,
-                        in_row_stride=8,
-                        out_row_stride=8,
-                        k_len=8,
-                        quant_cfg=pack_quant(out_zp, 127, out_zp),
+                        in_row_stride=in_row_stride,
+                        out_row_stride=out_row_stride,
+                        k_len=k_len,
+                        quant_cfg=pack_quant(clamp_min, clamp_max, out_zp),
                         addr_space_cfg=pack_addr_space_cfg(irq_fence=(1 if is_last else 0)),
                     )
                 )

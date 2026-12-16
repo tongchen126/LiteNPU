@@ -44,7 +44,7 @@ Each demo includes a `build.sh` that runs the full flow—bitstream, model packa
 | **RISC-V Linux on FPGA** | [`demo/riscv_linux`](demo/riscv_linux/README.md) | Linux runs on the FPGA's RISC-V soft core and userspace apps call the NPU. | VexRiscv-SMP booting Linux 6.6 via OpenSBI, `liteuart`/PLIC, device tree with a `litex,npu` node and a `no-map` DMA pool, `litenpu_npu.ko`, plus `liblitenpu.so` and a boot POST in rootfs. |
 | **Linux host over PCIe** | [`demo/pcie_linux`](demo/pcie_linux/README.md) | A host x86/ARM machine drives the FPGA board over PCIe. | LitePCIe DMA + MSI with `VRAMDMABridge` to LiteDRAM NativePort, a cacheless boot ROM (`0x4c4e5052` handshake), and a host driver mapping the 64 KiB BAR0 window, device BOs, and NPU character-device nodes. |
 | **Zynq w/o PL RAM(TBD)** | [`demo/zynq_linux/build.sh`](demo/zynq_linux/build.sh) | TBD | TBD |
-| **No FPGA yet** | [`bench/`](bench/README.md) | You're developing software or checking accuracy on your host machine. | Test-only opt-in `mock://` backend (`LITENPU_ENABLE_MOCK_BACKEND=1`) runs compiled packages locally and compares outputs against the golden emulator. |
+| **No FPGA yet** | [`bench/`](bench/README.md) | You're developing software or checking accuracy on your host machine. | The retained emulator backend runs v6 packages locally against the clean-room golden emulator/roofline; the C `mock://` backend (`LITENPU_ENABLE_MOCK_BACKEND=1`) is opt-in for host C/loader/mock-ring tests (production C execution is Phase 5-deferred, returning `-9`). |
 
 See [`demo/README.md`](demo/README.md) for a map of drivers, HALs, and framework adapters, [`docs/deployment_workflow.md`](docs/deployment_workflow.md) for flags like `--no-compile-gateware` and `--uart-name`, and [`targets/README.md`](targets/README.md) (or `python3 "$TARGET" --help`) for board-specific clock, memory, and UART options.
 
@@ -157,7 +157,7 @@ Full per-preset tables, GOPS conventions (1 MAC = 2 ops), and throughput/FPS mod
 ## Integration APIs
 
 - **SoC integration:** `litenpu.soc.add_litenpu(soc, ...)` attaches the engine to a LiteX SoC and returns `LiteNPUCore` (`mode="auto"` picks AXI, LiteDRAM NativePort, or Wishbone). Details on CSRs, `CommandRing`, clock domains, and `csr.csv` constants are in [`docs/api_fpga.md`](docs/api_fpga.md) and [`soc/README.md`](soc/README.md).
-- **Linux C runtime:** Building the driver produces `liblitenpu.so` and `liblitenpu.a` behind [`driver/include/litenpu.h`](driver/include/litenpu.h). The flow is straightforward: open a device URI (`npu://`, with `baremetal://` for freestanding firmware, and test-only opt-in `mock://` builds enabled with `LITENPU_ENABLE_MOCK_BACKEND=1`), load a `.pkg.bin`, create a session, bind tensor views or BOs, run (sync, async, or batched), and destroy. Full API docs and recipes are in [`docs/api_software.md`](docs/api_software.md) and [`driver/README.md`](driver/README.md).
+- **Linux C runtime:** Building the driver produces `liblitenpu.so` and `liblitenpu.a` behind [`driver/include/litenpu.h`](driver/include/litenpu.h). The flow is straightforward: open a device URI (`npu://`, with `baremetal://` for freestanding firmware, and test-only opt-in `mock://` builds enabled with `LITENPU_ENABLE_MOCK_BACKEND=1`), load a v6 `.pkg.bin`, query model/IO metadata, create a session, bind tensor views or BOs, run (sync, async, or batched), and destroy. In the Phase 4 working tree load/info/IO/caps/admission work while execution APIs return `-9 UNSUPPORTED_OP` until Phase 5; full API docs and recipes are in [`docs/api_software.md`](docs/api_software.md) and [`driver/README.md`](driver/README.md).
 
 ## Porting to a new board
 
@@ -184,18 +184,20 @@ See [`targets/README.md`](targets/README.md#adding-a-new-board) for the full boa
 | `frontend/` | Strided `TensorDMA` interfaces and bus adapters. |
 | [`soc/`](soc/README.md) | LiteX integration helper, accelerator wrapper, and PCIe memory/interrupt bridges. |
 | [`targets/`](targets/README.md) | Board-specific LiteX SoC scripts, AXI export, and porting guide. |
-| `software/` | Portable C99 runtime and scheduler, HALs, and PCIe boot ROM. |
+| `software/` | Retained production ABI/HAL headers (`get_include_dir()`) and PCIe boot ROM (`get_boot_rom_dir()`). |
 | [`driver/`](driver/README.md) | Public C library, Linux backends, kernel module, diagnostics, and build files. |
 | `adapters/` | ONNX Runtime custom-op/partitioning and ExecuTorch AOT/runtime integrations. |
 | `demo/` | End-to-end bare-metal, RISC-V Linux, PCIe Linux, and AXI examples. |
 | `deploy/` | Hardware artifact collection, model bundling, UART transport, and PCIe reload helper. |
 | `bench/` | Workloads, cross-backend runners, hardware tests, and profiler. |
-| `test/` | Unit/regression tests, multi-tier verification harness, and scheduler firmware source. |
+| `test/` | Unit/regression tests, v6 multi-tier (`ir`/`emulator`/`mockplan`) verification harness, golden corpus, model matrix, and C ABI/loader probes. |
 | `docs/` | User guides: FPGA/software APIs, deployment workflow, compatibility matrices, and performance modeling. |
 
 ## Verification & benchmarking
 
-The easiest way to isolate bugs is to step through the stack in order: Python compiler/emulator → native C runtime (test-only opt-in `mock://` via `LITENPU_ENABLE_MOCK_BACKEND=1`) → Migen sim → Vivado `xsim` → FPGA board.
+> **Phase 4 status (working tree; independently verified PASS `V-STATIC-P4`/`V-SIM-P4`; ready for the Phase 4 commit — no commit hash claimed):** the compiler/packer/emulator/loader accept only package ABI v6 (v4/v5/unknown packages cleanly reject with `LITENPU_ERR_BAD_ABI`), and the compiler emits single-plan v6 packages with LCP2 constants, real 64B `HWTileDesc` templates/relocs, and an independent package-only numpy oracle. `V-STATIC-P4` PASS zero remaining defects (`build/refactor/verify/P4/static/report_r2.md`, original `report.md`) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`, original `report.md`; final emulator-flags delta fresh 19/19 tests 0 skips, manifest SHA matches emulator, frozen `.bin` unchanged; prior fresh reused per policy: core gate 238 pass + one documented opt-in `LITENPU_MATRIX_SIM` skip, 41/41 3-tier matrix 0-ULP, required-5/W4 proxies pass, C mock CommandRing 0-ULP, plan budget, build matrix; no board tests/no large `migen.sim`). Full 41/41 3-tier sweep passes, 63 test files, one documented opt-in skip. The C runtime loads/inspects v6 models, IO metadata, capabilities/geometry, and admission; production inference execution APIs deterministically return `-9 LITENPU_ERR_UNSUPPORTED_OP` until the Phase 5 serial executor/context/scheduler lands.
+
+The easiest way to isolate bugs is to step through the stack in order: Python compiler/emulator → native C runtime/mock CommandRing minimal probe → (Phase 5) production C runtime (`mock://` opt-in via `LITENPU_ENABLE_MOCK_BACKEND=1`) → Migen sim → Vivado `xsim` → FPGA board.
 
 ```sh
 # Offline Python unit + simulation suite
@@ -209,7 +211,7 @@ When evaluating a model, check both **correctness** (including CPU fallback coun
 ## Contributing & conventions
 
 - **Keep board code out of core layers:** Board wiring and clocks belong in `targets/` and platforms. Compiler, driver, runtime, bundler, and benchmark code should only consume build metadata (`csr.csv` / manifests).
-- **Versioning:** `setup.py` is currently at package version `0.2.0`, `common.py` defines hardware ABI v3, and the package header uses package ABI v5 (v4 packages remain accepted for legacy CPU-PAD fallback; v5 adds input-prepack metadata in `PackageIOBinding.reserved[1..3]`). Keep Python, C, and RTL in sync when touching ABIs.
+- **Versioning:** `setup.py` is currently at package version `0.2.0`, `common.py` defines hardware ABI v3, and the package format uses package ABI v6 only (`LITENPU_PKG_ABI_VERSION=6`: 128-byte `lp_pkg_v6_header_t`, versioned section directory, single `ExecutionPlan`, LCP2 `CONSTANTS` with `V6IoRecord`/`OpRecord`; v4/v5/unknown versions are rejected with `LITENPU_ERR_BAD_ABI`; no `PackageHeader`/v5 trailer). Keep Python, C, and RTL in sync when touching ABIs.
 - **Keep the tree clean:** Put all generated `.onnx`, `.bin`, logs, and bitstreams under `build/`.
 - **PRs and issues:** Please include your target, `--features` mask, tile geometry, toolchain version, whether fallback was enabled, and synthesis/timing results for hardware changes.
 

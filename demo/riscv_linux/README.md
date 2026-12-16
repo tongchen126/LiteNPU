@@ -192,7 +192,7 @@ demo_post --uri npu://
 
 ### 2. Tensor Layouts (`RAW` vs. `LOGICAL`)
 
-`litenpu_tensor_view_init()` defaults to `LITENPU_IO_LAYOUT_RAW` (`0`) for zero-copy raw NHWC/native buffers in `demo_riscv_linux`, `post_linux`, and `demo_post`. The ORT and ExecuTorch adapters set `LITENPU_IO_LAYOUT_LOGICAL` (`4`), so `litenpu_session` handles FP32 quant/dequant and `NCHW <-> NHWC` / `NCL <-> NLC` transposes using the package's `PackageIOBinding` trailer.
+`litenpu_tensor_view_init()` defaults to `LITENPU_IO_LAYOUT_RAW` (`0`) for zero-copy raw NHWC/native buffers in `demo_riscv_linux`, `post_linux`, and `demo_post`. The ORT and ExecuTorch adapters set `LITENPU_IO_LAYOUT_LOGICAL` (`4`), so `litenpu_session` handles FP32 quant/dequant and `NCHW <-> NHWC` / `NCL <-> NLC` transposes using the package's v6 64-byte IO records in the LCP2 `CONSTANTS` section.
 
 ### 3. ONNX Runtime Adapter (`liblitenpu_ort.so` + `ort_plugin_runner_c`)
 

@@ -228,20 +228,47 @@ class VerificationPipeline:
                         f"got HW ops {[o.name for o in sorted(hw_op_types)]}."
                     )
 
-        mockplan_pkg: bytes | None = None
+        compiled_parsed = getattr(compiled, "parsed", None)
+        if compiled_parsed is None:
+            compiled_parsed = getattr(compiled, "parsed_package", None)
+        plan_stats = getattr(compiled, "plan_stats", None)
+        if plan_stats is None:
+            plan_stats = getattr(compiled, "stats", None)
+        io_records = getattr(compiled, "io_bindings", ())
+        package_metrics: dict[str, Any] = {
+            "plan_bytes": int(len(compiled.pkg_bytes)),
+            "template_count": (
+                int(len(compiled_parsed.templates) // 64)
+                if compiled_parsed is not None else 0
+            ),
+            "template_bytes": int(len(compiled_parsed.templates)) if compiled_parsed is not None else 0,
+            "reloc_count": int(len(compiled_parsed.relocs)) if compiled_parsed is not None else 0,
+            "op_record_count": int(len(compiled_parsed.steps)) if compiled_parsed is not None else 0,
+            "io_record_count": int(len(io_records)),
+            "required_features": int(getattr(compiled, "required_features", 0)),
+            "mock_only": True,
+            "hardware_overlap_measured": False,
+        }
+        if plan_stats is not None:
+            package_metrics["plan_stats"] = {
+                "step_count": int(getattr(plan_stats, "step_count", 0)),
+                "tensor_count": int(getattr(plan_stats, "tensor_count", 0)),
+                "buffer_count": int(getattr(plan_stats, "buffer_count", 0)),
+                "tile_count_total": int(getattr(plan_stats, "tile_count_total", 0)),
+                "pipe_depth": int(getattr(plan_stats, "pipe_depth", 0)),
+                "constant_bytes": int(getattr(plan_stats, "constant_bytes", 0)),
+            }
+
+        mockplan_pkg: bytes = bytes(compiled.pkg_bytes)
         if "mockplan" in norm_tiers:
-            from litenpu.compiler.plan_builder import build_v6_plan_from_compiled, serialize_v6_plan
             from test.harness.mock_plan_runtime import load_v6_package
 
             try:
-                built_v6 = build_v6_plan_from_compiled(compiled)
-                v6_result = serialize_v6_plan(built_v6)
-                mockplan_pkg = bytes(v6_result.pkg_bytes)
                 load_v6_package(mockplan_pkg, hw_config=hw_cfg)
             except Exception as exc:
                 raise ValueError(
-                    f"[{name}] tier 'mockplan' requires a Phase 3A R1 GEMM-compatible v6 plan "
-                    f"under {hw_cfg.features_expr!r}; v6 plan build/validation failed: {exc}"
+                    f"[{name}] tier 'mockplan' failed v6 LCP2/OpRecord package validation "
+                    f"under {hw_cfg.features_expr!r}: {exc}"
                 ) from exc
 
         caps_checked = 0
@@ -255,7 +282,7 @@ class VerificationPipeline:
                 raise AssertionError(
                     f"[{name}] GoldenTileEmulator failed to reject {hw_cfg.features_expr} pkg on {bad_cfg.features_expr}!"
                 )
-            if mockplan_pkg is not None:
+            if "mockplan" in norm_tiers:
                 from test.harness.mock_plan_runtime import load_v6_package as load_v6_mockplan
 
                 try:
@@ -279,6 +306,11 @@ class VerificationPipeline:
             for fb_feat in fallback_features:
                 fb_cfg  = retarget_hw_config(hw_cfg, fb_feat)
                 fb_comp = compile_onnx_to_package(onnx_path, hw_config=fb_cfg)
+                if getattr(fb_comp, "lowered", None) is None:
+                    raise AssertionError(
+                        f"[{name}] v6 fallback compile under {fb_cfg.features_expr!r} "
+                        "did not produce a LoweredProgram."
+                    )
                 fallback_pkgs.append((fb_cfg, fb_comp))
 
         records: list[SampleVerificationRecord] = []
@@ -287,7 +319,7 @@ class VerificationPipeline:
         for sample in samples:
             q_in = quantize_for_graph(compiled.graph_ir, sample.x_fp32, sample.q_override)
             outputs_by_tier: dict[str, np.ndarray] = {}
-            telemetry: dict[str, Any] = {}
+            telemetry: dict[str, Any] = {"package": dict(package_metrics)}
 
             if "ir" in norm_tiers:
                 ir_q, _ = run_ir_reference(compiled, sample.x_fp32)
@@ -301,7 +333,6 @@ class VerificationPipeline:
             if "mockplan" in norm_tiers:
                 from test.harness.mock_plan_runtime import run_mockplan_tier
 
-                assert mockplan_pkg is not None
                 mp_out, mp_meta = run_mockplan_tier(mockplan_pkg, q_in, hw_cfg)
                 outputs_by_tier["mockplan"] = mp_out
                 telemetry["mockplan"] = mp_meta

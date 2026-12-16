@@ -43,7 +43,7 @@
     "max_name_bytes": 64,
     "max_name_count": 4096,
     "max_names_bytes": 65535,
-    "max_template_bytes": 4096,
+    "max_template_bytes": 65536,
     "max_templates_bytes": 1048576,
     "max_constants_bytes": 67108864,
     "max_tensors": 4096,

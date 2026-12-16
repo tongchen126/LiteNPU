@@ -4,25 +4,27 @@
 # Copyright (c) 2026 LiteNPU Contributors
 # SPDX-License-Identifier: BSD-2-Clause
 
-"""MF-02 regression tests: Package ABI v5 input prepack contract (no graph CPU entry PAD).
+"""MF-02 regression tests: v6 input prepack contract (no graph CPU entry PAD).
 
 Covers:
   * compiler prepack metadata for unaligned spatial entry channels (C=1/3/7, INT8/UINT8/asym/W4,
-    baseline+sensitivity) with no `entry_ch_align_pad` CPU fallback layer;
-  * legacy fallback PAD only for multi-consumer entry graphs (old-style v4 package compatibility);
-  * emulator + IR 0-ULP parity against GraphIR evaluator;
-  * runner/session ABI (logical vs prepacked input bytes, FP32/quantized/LOGICAL/RAW views,
-    async + batch fastpaths, BO-backed views) via the current C driver harness;
+    baseline+sensitivity) with no `entry_ch_align_pad` CPU fallback layer, emitted into v6 LCP2
+    `V6IoRecord`s and OpRecords;
+  * canonical prepack behavior for multi-consumer entry graphs (no legacy CPU PAD fallback);
+  * emulator + IR 0-ULP parity against GraphIR evaluator (v6 `GoldenTileEmulator`);
+  * Phase 4 runtime v6 load/info/IO/prepack metadata, v4/v5/ABI/corrupt clean rejection and
+    deterministic Phase 5 execution deferral (`LITENPU_ERR_UNSUPPORTED_OP` = -9) via the C
+    driver harness (production prepack execution/staging is Phase 5 work);
   * adapter `disabled` partitioner no longer blocked by entry channel PAD;
   * synthetic constant-GEMM entry consumer weight zero-extension at lowerer level.
 """
 
 from __future__ import annotations
 
-import dataclasses
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -32,32 +34,27 @@ import onnx
 from onnx import helper
 
 from litenpu.common import (
+    IO_LAYOUT_NCHW,
     IO_LAYOUT_RAW,
     IO_PREPACK_CH_PAD_NHWC,
     IO_PREPACK_NONE,
-    LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED,
     DType,
     HWFeature,
     HardwareConfig,
     OpType,
-    PackageHeader,
     PackageIOBinding,
     compute_crc32,
     get_build_dir,
     get_tool_env,
     io_binding_storage_bytes,
-    pack_package_io_bindings,
-    package_trailer_layout,
     prepack_io_bytes,
-    unpack_package_io_bindings,
 )
 from litenpu.compiler import (
     GoldenTileEmulator,
     compile_onnx_to_package,
-    extract_onnx_qdq_graph,
-    lower_graph_ir,
     parse_package,
-    quantize_input_nchw_to_nhwc,
+    plan_payload as pp,
+    plan_schema as ps,
 )
 from litenpu.compiler.ir import LayerIR, TensorIR
 from litenpu.compiler.lowering_passes import _insert_spatial2d_entry_pad_if_needed
@@ -104,47 +101,97 @@ def _build_conv_model(
     return b.finalize("X", (1, in_c, h, w), y, (1, out_c, h, w))
 
 
-def _make_v4_package(pkg_bytes: bytes) -> bytes:
-    """Re-tag a v5 package header as legacy v4 (keeping v4-compatible trailer bytes / CRC refresh)."""
-    hdr, _layers, _w, _e = parse_package(pkg_bytes)
-    hdr4 = dataclasses.replace(hdr, abi_version=LITENPU_PKG_ABI_VERSION_MIN_SUPPORTED)
-    payload_end = len(pkg_bytes)
-    hdr4.payload_crc32 = compute_crc32(pkg_bytes[64:payload_end])
-    return hdr4.pack() + pkg_bytes[64:]
+def _op_records(comp) -> tuple[pp.OpRecord, ...]:
+    regions = pp.split_constants_regions(comp.parsed.constants)
+    return pp.unpack_op_records(regions["op_records"], len(comp.parsed.steps))
 
 
-def _rebuild_package(
-    pkg_bytes: bytes,
-    *,
-    layer0_flags: int | None = None,
-    layer0_in2_off: int | None = None,
-    arena_bytes: int | None = None,
-    bindings: list[PackageIOBinding] | None = None,
-) -> bytes:
-    """Mutate header/layer0/trailer fields and recompute canonical package CRC."""
-    hdr, layers, _w, _e = parse_package(pkg_bytes)
-    old_trailer_off, _old_cnt, _old_expected = package_trailer_layout(hdr)
-    base = bytearray(pkg_bytes[:old_trailer_off])
-    if layer0_flags is not None:
-        layers[0] = dataclasses.replace(layers[0], flags=int(layer0_flags))
-    if layer0_in2_off is not None:
-        layers[0] = dataclasses.replace(layers[0], in2_arena_off=int(layer0_in2_off))
-    for i, ly in enumerate(layers):
-        base[64 + i * 64: 64 + (i + 1) * 64] = ly.pack()
-    if bindings is None:
-        bindings = unpack_package_io_bindings(pkg_bytes, hdr)
-    new_hdr = dataclasses.replace(
-        hdr,
-        arena_bytes=int(hdr.arena_bytes if arena_bytes is None else arena_bytes),
-        reserved_u8=len(bindings),
+def _v6_io_records(comp) -> tuple[pp.V6IoRecord, ...]:
+    regions = pp.split_constants_regions(comp.parsed.constants)
+    return pp.unpack_v6_io_records(regions["io_records"], len(comp.io_bindings))
+
+
+def _fnv1a64(data: bytes) -> int:
+    h = int(ps.LP_HW_GEOMETRY_HASH_FNV1A64_OFFSET_BASIS)
+    prime = int(ps.LP_HW_GEOMETRY_HASH_FNV1A64_PRIME)
+    for byte in data:
+        h ^= int(byte)
+        h = (h * prime) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def _section_entries(raw: bytes | bytearray) -> list[dict[str, int]]:
+    count = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_SECTION_COUNT))[0]
+    dir_off = int(ps.PKG_V6_DIRECTORY_OFFSET)
+    out = []
+    for idx in range(int(count)):
+        pos = dir_off + idx * int(ps.SECTION_ENTRY_BYTES)
+        sid, flags, offset, size, alignment, crc32, reserved, h = struct.unpack_from(
+            "<HHIIIIIQ", raw, pos
+        )
+        out.append({
+            "pos": pos, "section_id": int(sid), "flags": int(flags),
+            "offset": int(offset), "size": int(size), "alignment": int(alignment),
+            "crc32": int(crc32), "reserved": int(reserved), "hash": int(h),
+        })
+    return out
+
+
+def _section_entry(raw: bytes | bytearray, section_id: int) -> dict[str, int]:
+    for entry in _section_entries(raw):
+        if entry["section_id"] == int(section_id):
+            return entry
+    raise AssertionError(f"section {section_id} not found")
+
+
+def _repair_section_and_payload(raw: bytearray, section_id: int) -> None:
+    entry = _section_entry(raw, section_id)
+    payload = bytes(raw[entry["offset"]:entry["offset"] + entry["size"]])
+    struct.pack_into(
+        "<I", raw, entry["pos"] + int(ps.LP_SECTION_ENTRY_OFFSET_CRC32),
+        int(compute_crc32(payload)),
     )
-    full = bytearray(base)
-    if bindings:
-        full.extend(pack_package_io_bindings(bindings))
-    new_hdr.payload_crc32 = compute_crc32(bytes(full[64:]))
-    full[:64] = new_hdr.pack()
-    assert len(full) == package_trailer_layout(new_hdr)[2]
-    return bytes(full)
+    struct.pack_into(
+        "<Q", raw, entry["pos"] + int(ps.LP_SECTION_ENTRY_OFFSET_HASH),
+        _fnv1a64(payload),
+    )
+    hdr_size = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_HEADER_SIZE))[0]
+    total_size = struct.unpack_from("<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_TOTAL_SIZE))[0]
+    body = bytes(raw[int(hdr_size):int(total_size)])
+    struct.pack_into(
+        "<I", raw, int(ps.LP_PKG_V6_HEADER_OFFSET_PAYLOAD_CRC32),
+        int(compute_crc32(body)),
+    )
+
+
+def _mutate_abi(pkg_bytes: bytes, abi_version: int) -> bytes:
+    out = bytearray(pkg_bytes)
+    struct.pack_into("<I", out, int(ps.LP_PKG_V6_HEADER_OFFSET_ABI_VERSION), int(abi_version))
+    return bytes(out)
+
+
+def _mutate_magic(pkg_bytes: bytes, magic: int) -> bytes:
+    out = bytearray(pkg_bytes)
+    struct.pack_into("<I", out, int(ps.LP_PKG_V6_HEADER_OFFSET_MAGIC), int(magic))
+    return bytes(out)
+
+
+def _mutate_constants(pkg_bytes: bytes, rel_off: int, new_bytes: bytes) -> bytes:
+    out = bytearray(pkg_bytes)
+    entry = _section_entry(out, int(ps.SECTION_ID_CONSTANTS))
+    start = entry["offset"] + int(rel_off)
+    out[start:start + len(new_bytes)] = new_bytes
+    _repair_section_and_payload(out, int(ps.SECTION_ID_CONSTANTS))
+    return bytes(out)
+
+
+def _mutate_io_record(pkg_bytes: bytes, index: int, field_off: int, new_bytes: bytes) -> bytes:
+    out = bytearray(pkg_bytes)
+    entry = _section_entry(out, int(ps.SECTION_ID_CONSTANTS))
+    constants = bytes(out[entry["offset"]:entry["offset"] + entry["size"]])
+    chdr = pp.unpack_constants_header(constants)
+    rec_off = int(chdr.io_records_offset) + int(index) * int(pp.V6_IO_RECORD_BYTES) + int(field_off)
+    return _mutate_constants(bytes(out), rec_off, bytes(new_bytes))
 
 
 def _compile_driver_harness(work: Path, src_text: str) -> Path:
@@ -204,6 +251,8 @@ _HARNESS_C = r"""
 #include "litenpu_runner.h"
 #include "litenpu_session.h"
 
+#define EXPECT_PHASE5_RC (-9)
+
 static uint8_t *read_bin(const char *path, size_t *sz_out)
 {
     FILE *fp = fopen(path, "rb");
@@ -225,6 +274,18 @@ static uint8_t *read_bin(const char *path, size_t *sz_out)
     return buf;
 }
 
+static int all_zero(const void *p, size_t n)
+{
+    const uint8_t *b = (const uint8_t *)p;
+    size_t i;
+    for (i = 0u; i < n; ++i) {
+        if (b[i] != 0u) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static void reset_view(litenpu_tensor_view_t *v)
 {
     litenpu_tensor_view_init(v);
@@ -232,61 +293,44 @@ static void reset_view(litenpu_tensor_view_t *v)
 
 static int run_prepack_case(int argc, char **argv)
 {
-    if (argc != 16) {
+    if (argc != 14) {
         fprintf(stderr, "bad prepack args %d\n", argc);
         return 2;
     }
-    const char *pkg_path   = argv[2];
-    const char *in_nhwc_p  = argv[3];
-    const char *in_nchw_p  = argv[4];
-    const char *in_fp32_p  = argv[5];
-    const char *prepack_p  = argv[6];
-    const char *exp_nhwc_p = argv[7];
-    const char *exp_nchw_p = argv[8];
-    uint32_t exp_prepack_kind = (uint32_t)strtoul(argv[9], NULL, 0);
-    uint32_t exp_pad_value    = (uint32_t)strtoul(argv[10], NULL, 0);
-    uint32_t exp_logical_b    = (uint32_t)strtoul(argv[11], NULL, 0);
-    uint32_t exp_storage_b    = (uint32_t)strtoul(argv[12], NULL, 0);
-    uint32_t exp_in_ch        = (uint32_t)strtoul(argv[13], NULL, 0);
-    uint32_t exp_out_ch       = (uint32_t)strtoul(argv[14], NULL, 0);
-    uint32_t exp_hw           = (uint32_t)strtoul(argv[15], NULL, 0);
+    const char *pkg_path     = argv[2];
+    uint32_t exp_in_dtype    = (uint32_t)strtoul(argv[3], NULL, 0);
+    int      exp_in_zp       = (int)strtol(argv[4], NULL, 0);
+    uint32_t exp_kind        = (uint32_t)strtoul(argv[5], NULL, 0);
+    uint32_t exp_pad_value   = (uint32_t)strtoul(argv[6], NULL, 0);
+    uint32_t exp_logical_b   = (uint32_t)strtoul(argv[7], NULL, 0);
+    uint32_t exp_storage_b   = (uint32_t)strtoul(argv[8], NULL, 0);
+    uint32_t exp_row_stride  = (uint32_t)strtoul(argv[9], NULL, 0);
+    uint32_t exp_in_ch       = (uint32_t)strtoul(argv[10], NULL, 0);
+    uint32_t exp_out_ch      = (uint32_t)strtoul(argv[11], NULL, 0);
+    uint32_t exp_out_b       = (uint32_t)strtoul(argv[12], NULL, 0);
+    uint32_t exp_layers      = (uint32_t)strtoul(argv[13], NULL, 0);
 
-    size_t pkg_len, in_nhwc_len, in_nchw_len, in_fp32_len, prepack_len, exp_nhwc_len, exp_nchw_len;
+    size_t pkg_len = 0u;
     uint8_t *pkg = read_bin(pkg_path, &pkg_len);
-    uint8_t *in_nhwc = read_bin(in_nhwc_p, &in_nhwc_len);
-    uint8_t *in_nchw = read_bin(in_nchw_p, &in_nchw_len);
-    uint8_t *in_fp32 = read_bin(in_fp32_p, &in_fp32_len);
-    uint8_t *prepack = read_bin(prepack_p, &prepack_len);
-    uint8_t *exp_nhwc = read_bin(exp_nhwc_p, &exp_nhwc_len);
-    uint8_t *exp_nchw = read_bin(exp_nchw_p, &exp_nchw_len);
 
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
     litenpu_model_cfg_t mcfg;
+    litenpu_model_info_t minfo;
     litenpu_session_cfg_t scfg;
     litenpu_session_t *sess = NULL;
     litenpu_runner_cfg_t rcfg;
     litenpu_runner_t *runner = NULL;
-    litenpu_io_info_t in_info, out_info;
+    litenpu_io_info_t in_info, out_info, r_in_info, r_out_info;
     litenpu_run_stats_t stats;
-    uint32_t out_b = exp_nhwc_len;
-    uint32_t in_lb = exp_logical_b;
-    uint32_t in_sb = exp_storage_b;
-    uint8_t *out_buf = NULL;
     litenpu_bo_t *in_batch_bo = NULL, *out_batch_bo = NULL;
-    litenpu_bo_t *in_view_bo = NULL;
-    uint32_t in_stride = 0u, out_stride = 0u;
+    litenpu_async_handle_t ah;
+    uint8_t *in_fp32 = NULL, *out_buf = NULL, *in_q = NULL, *prepack = NULL;
+    uint32_t in_stride, out_stride;
+    uint32_t num_layers = 0u, hw_layers = 0u, cpu_layers = 0u, arena_bytes = 0u;
     int rc = 1;
 
-    assert(in_nhwc_len == in_lb);
-    assert(in_nchw_len == in_lb);
-    assert(in_fp32_len == (size_t)in_lb * 4u);
-    assert(prepack_len == in_sb);
-    assert(exp_nhwc_len == exp_nchw_len);
-    assert(exp_hw == 1u);
-    (void)exp_hw;
-    (void)exp_in_ch;
-    (void)exp_out_ch;
+    assert(exp_logical_b > 0u && exp_storage_b >= exp_logical_b && exp_out_b > 0u);
 
     if (litenpu_open_uri("mock://?features=0xf&onchip_kb=0", NULL, &dev) != LITENPU_OK || dev == NULL) {
         fprintf(stderr, "FAIL open mock\n");
@@ -298,21 +342,33 @@ static int run_prepack_case(int argc, char **argv)
         fprintf(stderr, "FAIL model load\n");
         goto done;
     }
+    if (litenpu_model_num_inputs(model) != 1u || litenpu_model_num_outputs(model) != 1u) {
+        fprintf(stderr, "FAIL model IO counts\n");
+        goto done;
+    }
     if (litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK ||
         litenpu_model_get_output_info(model, 0u, &out_info) != LITENPU_OK) {
         fprintf(stderr, "FAIL model io info\n");
         goto done;
     }
-    if ((uint32_t)in_info.prepack_kind != exp_prepack_kind ||
+    if ((uint32_t)in_info.prepack_kind != exp_kind ||
         (uint32_t)in_info.prepack_pad_value != exp_pad_value ||
         (uint32_t)in_info.byte_size != exp_logical_b ||
+        (uint32_t)in_info.row_stride_bytes != exp_row_stride ||
         (uint32_t)in_info.shape[1] != exp_in_ch ||
         (uint32_t)out_info.shape[1] != exp_out_ch ||
-        (uint32_t)out_info.byte_size != out_b) {
-        fprintf(stderr, "FAIL prepack/io metadata kind=%u pad=%u bytes=%u in_c=%u out_c=%u out_b=%u\n",
+        (uint32_t)out_info.byte_size != exp_out_b ||
+        (uint32_t)in_info.dtype != exp_in_dtype ||
+        (int)in_info.zp != exp_in_zp ||
+        in_info.layout != (uint8_t)LITENPU_IO_LAYOUT_NCHW ||
+        in_info.ndim != 4u || out_info.ndim != 4u ||
+        in_info.name[0] == '\0') {
+        fprintf(stderr, "FAIL v6 IO metadata kind=%u pad=%u bytes=%u rs=%u in_c=%u out_c=%u out_b=%u dt=%u zp=%d layout=%u ndim=%u\n",
                 (unsigned)in_info.prepack_kind, (unsigned)in_info.prepack_pad_value,
-                (unsigned)in_info.byte_size, (unsigned)in_info.shape[1],
-                (unsigned)out_info.shape[1], (unsigned)out_info.byte_size);
+                (unsigned)in_info.byte_size, (unsigned)in_info.row_stride_bytes,
+                (unsigned)in_info.shape[1], (unsigned)out_info.shape[1],
+                (unsigned)out_info.byte_size, (unsigned)in_info.dtype,
+                (int)in_info.zp, (unsigned)in_info.layout, (unsigned)in_info.ndim);
         goto done;
     }
     {
@@ -322,6 +378,15 @@ static int run_prepack_case(int argc, char **argv)
             goto done;
         }
     }
+    memset(&minfo, 0, sizeof(minfo));
+    if (litenpu_model_get_info(model, &minfo) != LITENPU_OK ||
+        minfo.num_layers != exp_layers || minfo.num_inputs != 1u ||
+        minfo.num_outputs != 1u || minfo.total_arena_bytes == 0ULL) {
+        fprintf(stderr, "FAIL model_get_info layers=%u/%u in=%u out=%u arena=%llu\n",
+                minfo.num_layers, exp_layers, minfo.num_inputs, minfo.num_outputs,
+                (unsigned long long)minfo.total_arena_bytes);
+        goto done;
+    }
 
     litenpu_session_cfg_init_default(&scfg);
     if (litenpu_session_create(model, &scfg, &sess) != LITENPU_OK || sess == NULL) {
@@ -329,49 +394,58 @@ static int run_prepack_case(int argc, char **argv)
         goto done;
     }
 
-    out_buf = (uint8_t *)calloc((size_t)out_b + 64u, 1u);
-    assert(out_buf != NULL);
-
-    /* 1) Runner raw API: logical native NHWC bytes (byte_size = logical) */
     litenpu_runner_cfg_init_default(&rcfg);
     rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
     if (litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner) != LITENPU_OK || runner == NULL) {
         fprintf(stderr, "FAIL runner create\n");
         goto done;
     }
-    if (!litenpu_runner_is_pure_hw_single_seg(runner)) {
-        fprintf(stderr, "FAIL expected pure_hw_single_seg\n");
+    if (litenpu_runner_num_inputs(runner) != 1u || litenpu_runner_num_outputs(runner) != 1u ||
+        litenpu_runner_get_input_info(runner, 0u, &r_in_info) != LITENPU_OK ||
+        litenpu_runner_get_output_info(runner, 0u, &r_out_info) != LITENPU_OK ||
+        memcmp(&in_info, &r_in_info, sizeof(in_info)) != 0 ||
+        memcmp(&out_info, &r_out_info, sizeof(out_info)) != 0) {
+        fprintf(stderr, "FAIL runner IO metadata parity\n");
         goto done;
     }
-    memset(out_buf, 0, out_b);
-    if (litenpu_runner_run(runner, in_nhwc, in_lb, out_buf, out_b, &stats) != LITENPU_OK) {
-        fprintf(stderr, "FAIL runner_run logical rc\n");
+    if (litenpu_runner_get_pkg_summary(runner, &num_layers, &hw_layers, &cpu_layers,
+                                       &arena_bytes) != LITENPU_OK ||
+        num_layers != exp_layers || (hw_layers + cpu_layers) != num_layers) {
+        fprintf(stderr, "FAIL runner summary layers=%u/%u hw=%u cpu=%u\n",
+                num_layers, exp_layers, hw_layers, cpu_layers);
         goto done;
     }
-    if (memcmp(out_buf, exp_nhwc, out_b) != 0) {
-        fprintf(stderr, "FAIL runner_run logical 0-ULP\n");
-        goto done;
-    }
-    if (stats.cpu_fallback_layers != 0u || stats.hw_layers != exp_hw) {
-        fprintf(stderr, "FAIL runner stats cpu=%u hw=%u\n",
-                (unsigned)stats.cpu_fallback_layers, (unsigned)stats.hw_layers);
-        goto done;
-    }
-
-    /* 2) Runner raw API: prepacked storage bytes (byte_size = storage) */
-    memset(out_buf, 0, out_b);
-    if (litenpu_runner_run(runner, prepack, in_sb, out_buf, out_b, &stats) != LITENPU_OK) {
-        fprintf(stderr, "FAIL runner_run prepacked rc\n");
-        goto done;
-    }
-    if (memcmp(out_buf, exp_nhwc, out_b) != 0) {
-        fprintf(stderr, "FAIL runner_run prepacked 0-ULP\n");
+    /* Phase 4 defers runtime prepack/executor/baking ownership to Phase 5. */
+    if (litenpu_runner_is_pure_hw_single_seg(runner) ||
+        litenpu_runner_num_arena_slots(runner) != 0u) {
+        fprintf(stderr, "FAIL Phase 4 runner execution metadata must be deferred\n");
         goto done;
     }
 
-    /* 3) Runner batch BO path (logical frames; runner prepacks per frame into arena slots) */
-    in_stride  = (uint32_t)((in_lb + 63u) & ~63u);
-    out_stride = (uint32_t)((out_b + 63u) & ~63u);
+    in_fp32 = (uint8_t *)calloc((size_t)exp_logical_b * 4u + 64u, 1u);
+    out_buf = (uint8_t *)calloc((size_t)exp_out_b + 64u, 1u);
+    in_q = (uint8_t *)calloc((size_t)exp_logical_b + 64u, 1u);
+    prepack = (uint8_t *)calloc((size_t)exp_storage_b + 64u, 1u);
+    assert(in_fp32 != NULL && out_buf != NULL && in_q != NULL && prepack != NULL);
+
+    /* Runner raw logical + prepacked lengths: deterministic Phase 5 unsupported. */
+    memset(&stats, 0xAA, sizeof(stats));
+    if (litenpu_runner_run(runner, in_q, exp_logical_b, out_buf, exp_out_b, &stats) != EXPECT_PHASE5_RC ||
+        !all_zero(&stats, sizeof(stats))) {
+        fprintf(stderr, "FAIL runner_run logical expected -9\n");
+        goto done;
+    }
+    if (litenpu_runner_run(runner, prepack, exp_storage_b, out_buf, exp_out_b, &stats) != EXPECT_PHASE5_RC) {
+        fprintf(stderr, "FAIL runner_run prepacked expected -9\n");
+        goto done;
+    }
+    if (!all_zero(out_buf, (size_t)exp_out_b)) {
+        fprintf(stderr, "FAIL Phase 4 runner wrote output\n");
+        goto done;
+    }
+
+    in_stride  = (uint32_t)((exp_logical_b + 63u) & ~63u);
+    out_stride = (uint32_t)((exp_out_b + 63u) & ~63u);
     if (in_stride < 64u) in_stride = 64u;
     if (out_stride < 64u) out_stride = 64u;
     if (litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)in_stride * 3u, &in_batch_bo) != LITENPU_OK ||
@@ -379,26 +453,15 @@ static int run_prepack_case(int argc, char **argv)
         fprintf(stderr, "FAIL batch BO alloc\n");
         goto done;
     }
-    for (uint32_t f = 0u; f < 3u; ++f) {
-        memcpy((uint8_t *)litenpu_bo_host_ptr(in_batch_bo) + (size_t)f * in_stride, in_nhwc, in_lb);
-    }
-    memset(litenpu_bo_host_ptr(out_batch_bo), 0, (size_t)out_stride * 3u);
     if (litenpu_runner_run_batch_bo(runner, in_batch_bo, in_stride, out_batch_bo, out_stride,
-                                    3u, 0u, &stats) != LITENPU_OK) {
-        fprintf(stderr, "FAIL runner_run_batch_bo rc\n");
+                                    3u, 0u, &stats) != EXPECT_PHASE5_RC ||
+        !all_zero(litenpu_bo_host_ptr(out_batch_bo), (size_t)out_stride * 3u)) {
+        fprintf(stderr, "FAIL runner_run_batch_bo expected -9\n");
         goto done;
-    }
-    for (uint32_t f = 0u; f < 3u; ++f) {
-        if (memcmp((uint8_t *)litenpu_bo_host_ptr(out_batch_bo) + (size_t)f * out_stride,
-                   exp_nhwc, out_b) != 0) {
-            fprintf(stderr, "FAIL runner_run_batch_bo 0-ULP frame %u\n", (unsigned)f);
-            goto done;
-        }
     }
 
     {
         litenpu_tensor_view_t inv, outv;
-        litenpu_async_handle_t ah;
         uint32_t C = (uint32_t)in_info.shape[1];
         uint32_t H = (uint32_t)in_info.shape[2];
         uint32_t W = (uint32_t)in_info.shape[3];
@@ -406,7 +469,7 @@ static int run_prepack_case(int argc, char **argv)
         uint32_t OH = (uint32_t)out_info.shape[2];
         uint32_t OW = (uint32_t)out_info.shape[3];
 
-        /* 4) Session sync: FP32 LOGICAL NCHW view -> fused quantize+transpose+prepack */
+        /* Session FP32 LOGICAL NCHW view */
         reset_view(&inv);
         inv.data = in_fp32;
         inv.dtype = (uint8_t)LITENPU_DTYPE_FP32;
@@ -414,308 +477,143 @@ static int run_prepack_case(int argc, char **argv)
         inv.ndim = 4u;
         inv.shape[0] = 1; inv.shape[1] = (int64_t)C; inv.shape[2] = (int64_t)H; inv.shape[3] = (int64_t)W;
         reset_view(&outv);
-        memset(out_buf, 0, out_b);
+        memset(out_buf, 0, exp_out_b);
         outv.data = out_buf;
         outv.dtype = out_info.dtype;
         outv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
         outv.ndim = 4u;
         outv.shape[0] = 1; outv.shape[1] = (int64_t)OC; outv.shape[2] = (int64_t)OH; outv.shape[3] = (int64_t)OW;
-        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_OK) {
-            fprintf(stderr, "FAIL session FP32 LOGICAL NCHW rc: %s\n", litenpu_session_last_error(sess));
-            goto done;
-        }
-        if (memcmp(out_buf, exp_nchw, out_b) != 0) {
-            fprintf(stderr, "FAIL session FP32 LOGICAL NCHW 0-ULP\n");
-            goto done;
-        }
-
-        /* 5) Session sync: quantized LOGICAL NCHW view (fused transpose+prepack, no quantize) */
-        reset_view(&inv);
-        inv.data = in_nchw;
-        inv.dtype = in_info.dtype;
-        inv.layout = (uint8_t)LITENPU_IO_LAYOUT_NCHW;
-        inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = (int64_t)C; inv.shape[2] = (int64_t)H; inv.shape[3] = (int64_t)W;
-        reset_view(&outv);
-        memset(out_buf, 0, out_b);
-        outv.data = out_buf;
-        outv.dtype = out_info.dtype;
-        outv.layout = (uint8_t)LITENPU_IO_LAYOUT_NCHW;
-        outv.ndim = 4u;
-        outv.shape[0] = 1; outv.shape[1] = (int64_t)OC; outv.shape[2] = (int64_t)OH; outv.shape[3] = (int64_t)OW;
-        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_OK) {
-            fprintf(stderr, "FAIL session quant NCHW rc: %s\n", litenpu_session_last_error(sess));
-            goto done;
-        }
-        if (memcmp(out_buf, exp_nchw, out_b) != 0) {
-            fprintf(stderr, "FAIL session quant NCHW 0-ULP\n");
+        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != EXPECT_PHASE5_RC ||
+            strstr(litenpu_session_last_error(sess), "Phase 5") == NULL ||
+            !all_zero(out_buf, (size_t)exp_out_b)) {
+            fprintf(stderr, "FAIL session_run FP32 expected Phase 5 -9: %s\n",
+                    litenpu_session_last_error(sess));
             goto done;
         }
 
-        /* 6) Session sync: RAW quantized native NHWC 1D view (row copy + zero-fill prepack) */
+        /* Session quantized RAW 1D view */
         reset_view(&inv);
-        inv.data = in_nhwc;
+        inv.data = in_q;
         inv.dtype = in_info.dtype;
         inv.layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
         inv.ndim = 1u;
-        inv.shape[0] = (int64_t)in_lb;
+        inv.shape[0] = (int64_t)exp_logical_b;
         reset_view(&outv);
-        memset(out_buf, 0, out_b);
         outv.data = out_buf;
         outv.dtype = out_info.dtype;
         outv.layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
         outv.ndim = 1u;
-        outv.shape[0] = (int64_t)out_b;
-        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_OK) {
-            fprintf(stderr, "FAIL session RAW rc: %s\n", litenpu_session_last_error(sess));
-            goto done;
-        }
-        if (memcmp(out_buf, exp_nhwc, out_b) != 0) {
-            fprintf(stderr, "FAIL session RAW 0-ULP\n");
+        outv.shape[0] = (int64_t)exp_out_b;
+        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != EXPECT_PHASE5_RC) {
+            fprintf(stderr, "FAIL session_run RAW expected -9\n");
             goto done;
         }
 
-        /* 7) Session async + wait with quantized LOGICAL NCHW view */
-        reset_view(&inv);
-        inv.data = in_nchw;
-        inv.dtype = in_info.dtype;
-        inv.layout = (uint8_t)LITENPU_IO_LAYOUT_NCHW;
-        inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = (int64_t)C; inv.shape[2] = (int64_t)H; inv.shape[3] = (int64_t)W;
+        /* Session async: deterministic -9, handle zeroed */
         reset_view(&outv);
-        memset(out_buf, 0, out_b);
         outv.data = out_buf;
         outv.dtype = out_info.dtype;
-        outv.layout = (uint8_t)LITENPU_IO_LAYOUT_NCHW;
+        outv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
         outv.ndim = 4u;
         outv.shape[0] = 1; outv.shape[1] = (int64_t)OC; outv.shape[2] = (int64_t)OH; outv.shape[3] = (int64_t)OW;
-        if (litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ah) != LITENPU_OK ||
-            litenpu_session_wait(sess, ah, 5000u, &stats) != LITENPU_OK) {
-            fprintf(stderr, "FAIL session async rc: %s\n", litenpu_session_last_error(sess));
-            goto done;
-        }
-        if (memcmp(out_buf, exp_nchw, out_b) != 0) {
-            fprintf(stderr, "FAIL session async 0-ULP\n");
+        reset_view(&inv);
+        inv.data = in_fp32;
+        inv.dtype = (uint8_t)LITENPU_DTYPE_FP32;
+        inv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+        inv.ndim = 4u;
+        inv.shape[0] = 1; inv.shape[1] = (int64_t)C; inv.shape[2] = (int64_t)H; inv.shape[3] = (int64_t)W;
+        memset(&ah, 0xAA, sizeof(ah));
+        if (litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ah) != EXPECT_PHASE5_RC ||
+            !all_zero(&ah, sizeof(ah))) {
+            fprintf(stderr, "FAIL session_run_async expected -9\n");
             goto done;
         }
 
-        /* 8) Session batch (2 items) with quantized LOGICAL NCHW views */
+        /* Session batch (2 items) */
         {
-            uint8_t *out_b1 = (uint8_t *)calloc((size_t)out_b + 64u, 1u);
             litenpu_tensor_view_t ins[2], outs[2];
             litenpu_batch_item_t items[2];
-            assert(out_b1 != NULL);
-            for (uint32_t bi = 0u; bi < 2u; ++bi) {
+            uint32_t bi;
+            for (bi = 0u; bi < 2u; ++bi) {
                 reset_view(&ins[bi]);
-                ins[bi].data = in_nchw;
-                ins[bi].dtype = in_info.dtype;
-                ins[bi].layout = (uint8_t)LITENPU_IO_LAYOUT_NCHW;
+                ins[bi].data = in_fp32;
+                ins[bi].dtype = (uint8_t)LITENPU_DTYPE_FP32;
+                ins[bi].layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
                 ins[bi].ndim = 4u;
                 ins[bi].shape[0] = 1; ins[bi].shape[1] = (int64_t)C;
                 ins[bi].shape[2] = (int64_t)H; ins[bi].shape[3] = (int64_t)W;
                 reset_view(&outs[bi]);
-                outs[bi].data = (bi == 0u) ? out_buf : out_b1;
-                memset(outs[bi].data, 0, out_b);
+                outs[bi].data = out_buf;
                 outs[bi].dtype = out_info.dtype;
-                outs[bi].layout = (uint8_t)LITENPU_IO_LAYOUT_NCHW;
+                outs[bi].layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
                 outs[bi].ndim = 4u;
                 outs[bi].shape[0] = 1; outs[bi].shape[1] = (int64_t)OC;
                 outs[bi].shape[2] = (int64_t)OH; outs[bi].shape[3] = (int64_t)OW;
                 items[bi].inputs = &ins[bi]; items[bi].num_in = 1u;
                 items[bi].outputs = &outs[bi]; items[bi].num_out = 1u;
             }
-            if (litenpu_session_run_batch(sess, items, 2u, 0u, &stats) != LITENPU_OK) {
-                fprintf(stderr, "FAIL session batch rc: %s\n", litenpu_session_last_error(sess));
-                free(out_b1);
+            if (litenpu_session_run_batch(sess, items, 2u, 0u, &stats) != EXPECT_PHASE5_RC) {
+                fprintf(stderr, "FAIL session_run_batch expected -9\n");
                 goto done;
             }
-            if (memcmp(out_buf, exp_nchw, out_b) != 0 || memcmp(out_b1, exp_nchw, out_b) != 0) {
-                fprintf(stderr, "FAIL session batch 0-ULP\n");
-                free(out_b1);
-                goto done;
-            }
-            free(out_b1);
-        }
-
-        /* 9) Session with BO-backed logical input view (must prepack from BO host ptr into staging) */
-        if (litenpu_bo_alloc(dev, LITENPU_BO_INPUT, (uint64_t)in_lb, &in_view_bo) != LITENPU_OK) {
-            fprintf(stderr, "FAIL input view BO alloc\n");
-            goto done;
-        }
-        memcpy(litenpu_bo_host_ptr(in_view_bo), in_nchw, in_lb);
-        if (litenpu_bo_sync(dev, in_view_bo, LITENPU_SYNC_TO_DEV) != LITENPU_OK) {
-            fprintf(stderr, "FAIL input view BO sync\n");
-            goto done;
-        }
-        reset_view(&inv);
-        inv.data = litenpu_bo_host_ptr(in_view_bo);
-        inv.bo = in_view_bo;
-        inv.dtype = in_info.dtype;
-        inv.layout = (uint8_t)LITENPU_IO_LAYOUT_NCHW;
-        inv.ndim = 4u;
-        inv.shape[0] = 1; inv.shape[1] = (int64_t)C; inv.shape[2] = (int64_t)H; inv.shape[3] = (int64_t)W;
-        reset_view(&outv);
-        memset(out_buf, 0, out_b);
-        outv.data = out_buf;
-        outv.dtype = out_info.dtype;
-        outv.layout = (uint8_t)LITENPU_IO_LAYOUT_NCHW;
-        outv.ndim = 4u;
-        outv.shape[0] = 1; outv.shape[1] = (int64_t)OC; outv.shape[2] = (int64_t)OH; outv.shape[3] = (int64_t)OW;
-        if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_OK) {
-            fprintf(stderr, "FAIL session BO input rc: %s\n", litenpu_session_last_error(sess));
-            goto done;
-        }
-        if (memcmp(out_buf, exp_nchw, out_b) != 0) {
-            fprintf(stderr, "FAIL session BO input 0-ULP\n");
-            goto done;
         }
     }
 
-    printf("PASS PREPACK kind=%u pad=%u logical=%u storage=%u\n",
-           (unsigned)exp_prepack_kind, (unsigned)exp_pad_value,
-           (unsigned)exp_logical_b, (unsigned)exp_storage_b);
+    printf("PASS V6_METADATA kind=%u pad=%u logical=%u storage=%u layers=%u phase5_rc=%d\n",
+           (unsigned)exp_kind, (unsigned)exp_pad_value,
+           (unsigned)exp_logical_b, (unsigned)exp_storage_b,
+           (unsigned)exp_layers, EXPECT_PHASE5_RC);
     rc = 0;
 
 done:
-    if (in_view_bo) (void)litenpu_bo_free(dev, in_view_bo);
     if (in_batch_bo) (void)litenpu_bo_free(dev, in_batch_bo);
     if (out_batch_bo) (void)litenpu_bo_free(dev, out_batch_bo);
-    if (out_buf) free(out_buf);
+    free(in_fp32); free(out_buf); free(in_q); free(prepack);
     if (runner) litenpu_runner_destroy(runner);
     if (sess) litenpu_session_destroy(sess);
     if (model) litenpu_model_destroy(model);
     if (dev) litenpu_close(dev);
-    free(pkg); free(in_nhwc); free(in_nchw); free(in_fp32); free(prepack);
-    free(exp_nhwc); free(exp_nchw);
+    free(pkg);
     return rc;
 }
 
-static int run_legacy_case(int argc, char **argv)
+static int run_reject_case(int argc, char **argv)
 {
-    if (argc != 6) return 2;
+    if (argc != 4) return 2;
     const char *pkg_path = argv[2];
-    const char *in_p     = argv[3];
-    const char *exp_p    = argv[4];
-    uint32_t exp_cpu_layers = (uint32_t)strtoul(argv[5], NULL, 0);
-    size_t pkg_len, in_len, exp_len;
+    int expected_rc = (int)strtol(argv[3], NULL, 0);
+    size_t pkg_len = 0u;
     uint8_t *pkg = read_bin(pkg_path, &pkg_len);
-    uint8_t *in_b = read_bin(in_p, &in_len);
-    uint8_t *exp = read_bin(exp_p, &exp_len);
     litenpu_device_t *dev = NULL;
     litenpu_model_t *model = NULL;
     litenpu_model_cfg_t mcfg;
-    litenpu_session_cfg_t scfg;
-    litenpu_session_t *sess = NULL;
     litenpu_runner_t *runner = NULL;
     litenpu_runner_cfg_t rcfg;
-    litenpu_io_info_t in_info, out_info;
-    litenpu_run_stats_t stats;
-    uint8_t *out = NULL;
-    litenpu_tensor_view_t inv, outv;
-    litenpu_async_handle_t ah;
-    int rc = 1;
-
-    assert(exp_len > 0u);
-    if (litenpu_open_uri("mock://?features=0xf&onchip_kb=0", NULL, &dev) != LITENPU_OK) {
-        fprintf(stderr, "FAIL legacy open\n");
-        goto done;
+    int mrc, rrc;
+    if (litenpu_open_uri("mock://?features=0xf&onchip_kb=0", NULL, &dev) != LITENPU_OK || dev == NULL) {
+        fprintf(stderr, "FAIL REJECT open\n");
+        free(pkg);
+        return 1;
     }
     litenpu_model_cfg_init_default(&mcfg);
     mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
-    if (litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model) != LITENPU_OK || model == NULL) {
-        fprintf(stderr, "FAIL legacy model load\n");
-        goto done;
-    }
-    if (litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK ||
-        litenpu_model_get_output_info(model, 0u, &out_info) != LITENPU_OK) {
-        fprintf(stderr, "FAIL legacy io info\n");
-        goto done;
-    }
-    if ((uint32_t)in_info.byte_size != (uint32_t)in_len ||
-        (uint32_t)out_info.byte_size != (uint32_t)exp_len ||
-        in_info.prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE) {
-        fprintf(stderr, "FAIL legacy io metadata\n");
-        goto done;
-    }
-
-    litenpu_session_cfg_init_default(&scfg);
-    if (litenpu_session_create(model, &scfg, &sess) != LITENPU_OK) {
-        fprintf(stderr, "FAIL legacy session create\n");
-        goto done;
-    }
-    out = (uint8_t *)calloc(exp_len + 64u, 1u);
-    assert(out != NULL);
-
-    /* Session RAW 1D quantized view (works for both NCHW-v4 and trailerless RAW packages) */
-    reset_view(&inv);
-    inv.data = in_b;
-    inv.dtype = in_info.dtype;
-    inv.layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
-    inv.ndim = 1u;
-    inv.shape[0] = (int64_t)in_len;
-    reset_view(&outv);
-    outv.data = out;
-    outv.dtype = out_info.dtype;
-    outv.layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
-    outv.ndim = 1u;
-    outv.shape[0] = (int64_t)exp_len;
-    if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_OK) {
-        fprintf(stderr, "FAIL legacy session run rc: %s\n", litenpu_session_last_error(sess));
-        goto done;
-    }
-    if (memcmp(out, exp, exp_len) != 0) {
-        fprintf(stderr, "FAIL legacy session 0-ULP\n");
-        goto done;
-    }
-    memset(out, 0, exp_len);
-    reset_view(&outv);
-    outv.data = out;
-    outv.dtype = out_info.dtype;
-    outv.layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
-    outv.ndim = 1u;
-    outv.shape[0] = (int64_t)exp_len;
-    if (litenpu_session_run_async(sess, &inv, 1u, &outv, 1u, &ah) != LITENPU_OK ||
-        litenpu_session_wait(sess, ah, 5000u, &stats) != LITENPU_OK) {
-        fprintf(stderr, "FAIL legacy session async rc: %s\n", litenpu_session_last_error(sess));
-        goto done;
-    }
-    if (memcmp(out, exp, exp_len) != 0) {
-        fprintf(stderr, "FAIL legacy session async 0-ULP\n");
-        goto done;
-    }
-
+    mrc = litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model);
     litenpu_runner_cfg_init_default(&rcfg);
     rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
-    if (litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner) != LITENPU_OK) {
-        fprintf(stderr, "FAIL legacy runner create\n");
-        goto done;
+    rrc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner);
+    if (mrc != expected_rc || rrc != expected_rc || model != NULL || runner != NULL) {
+        fprintf(stderr, "FAIL REJECT model_rc=%d runner_rc=%d expected=%d model=%p runner=%p\n",
+                mrc, rrc, expected_rc, (void *)model, (void *)runner);
+        if (runner) litenpu_runner_destroy(runner);
+        if (model) litenpu_model_destroy(model);
+        litenpu_close(dev);
+        free(pkg);
+        return 1;
     }
-    memset(out, 0, exp_len);
-    if (litenpu_runner_run(runner, in_b, in_len, out, exp_len, &stats) != LITENPU_OK) {
-        fprintf(stderr, "FAIL legacy runner run rc\n");
-        goto done;
-    }
-    if (memcmp(out, exp, exp_len) != 0) {
-        fprintf(stderr, "FAIL legacy runner run 0-ULP\n");
-        goto done;
-    }
-    if (stats.cpu_fallback_layers != exp_cpu_layers) {
-        fprintf(stderr, "FAIL legacy cpu layers=%u expected=%u\n",
-                (unsigned)stats.cpu_fallback_layers, (unsigned)exp_cpu_layers);
-        goto done;
-    }
-
-    printf("PASS LEGACY cpu_layers=%u\n", (unsigned)stats.cpu_fallback_layers);
-    rc = 0;
-
-done:
-    if (out) free(out);
-    if (runner) litenpu_runner_destroy(runner);
-    if (sess) litenpu_session_destroy(sess);
-    if (model) litenpu_model_destroy(model);
-    if (dev) litenpu_close(dev);
-    free(pkg); free(in_b); free(exp);
-    return rc;
+    printf("PASS REJECT model_rc=%d runner_rc=%d\n", mrc, rrc);
+    litenpu_close(dev);
+    free(pkg);
+    return 0;
 }
 
 static int run_rowcopy_case(void)
@@ -755,14 +653,14 @@ static int run_rowcopy_case(void)
             for (r = 0u; r < rows; ++r) {
                 for (k = 0u; k < lc; ++k) {
                     if (buf[(size_t)dst_off + (size_t)r * rs + k] != ref[(size_t)r * lc + k]) {
-                        fprintf(stderr, "FAIL ROWCOPY case=%u shift=%d row=%u k=%u\\n",
+                        fprintf(stderr, "FAIL ROWCOPY case=%u shift=%d row=%u k=%u\n",
                                 ci, shifts[si], (unsigned)r, (unsigned)k);
                         return 1;
                     }
                 }
                 for (k = lc; k < rs; ++k) {
                     if (buf[(size_t)dst_off + (size_t)r * rs + k] != 0x7Cu) {
-                        fprintf(stderr, "FAIL ROWCOPY pad case=%u shift=%d row=%u k=%u\\n",
+                        fprintf(stderr, "FAIL ROWCOPY pad case=%u shift=%d row=%u k=%u\n",
                                 ci, shifts[si], (unsigned)r, (unsigned)k);
                         return 1;
                     }
@@ -770,132 +668,7 @@ static int run_rowcopy_case(void)
             }
         }
     }
-    printf("PASS ROWCOPY\\n");
-    return 0;
-}
-
-static int run_extreme_case(int argc, char **argv)
-{
-    const char *pkg_path;
-    const char *in_fp32_p;
-    const char *exp_p;
-    size_t pkg_len, in_len, exp_len;
-    uint8_t *pkg;
-    uint8_t *in_fp32;
-    uint8_t *exp;
-    litenpu_device_t *dev = NULL;
-    litenpu_model_t *model = NULL;
-    litenpu_model_cfg_t mcfg;
-    litenpu_session_cfg_t scfg;
-    litenpu_session_t *sess = NULL;
-    litenpu_io_info_t in_info, out_info;
-    litenpu_run_stats_t stats;
-    litenpu_tensor_view_t inv, outv;
-    uint8_t *out_buf = NULL;
-    int rc = 1;
-    if (argc != 5) return 2;
-    pkg_path = argv[2];
-    in_fp32_p = argv[3];
-    exp_p = argv[4];
-    pkg = read_bin(pkg_path, &pkg_len);
-    in_fp32 = read_bin(in_fp32_p, &in_len);
-    exp = read_bin(exp_p, &exp_len);
-    if (litenpu_open_uri("mock://?features=0xf&onchip_kb=0", NULL, &dev) != LITENPU_OK || dev == NULL) {
-        fprintf(stderr, "FAIL EXTREME open\\n");
-        goto done;
-    }
-    litenpu_model_cfg_init_default(&mcfg);
-    mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
-    if (litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model) != LITENPU_OK || model == NULL) {
-        fprintf(stderr, "FAIL EXTREME model load\\n");
-        goto done;
-    }
-    if (litenpu_model_get_input_info(model, 0u, &in_info) != LITENPU_OK ||
-        litenpu_model_get_output_info(model, 0u, &out_info) != LITENPU_OK) {
-        fprintf(stderr, "FAIL EXTREME io info\\n");
-        goto done;
-    }
-    if (in_len != (size_t)in_info.byte_size * 4u || exp_len != (size_t)out_info.byte_size) {
-        fprintf(stderr, "FAIL EXTREME lengths in=%zu/%zu out=%zu/%u\\n",
-                in_len, (size_t)in_info.byte_size * 4u, exp_len, (unsigned)out_info.byte_size);
-        goto done;
-    }
-    litenpu_session_cfg_init_default(&scfg);
-    if (litenpu_session_create(model, &scfg, &sess) != LITENPU_OK || sess == NULL) {
-        fprintf(stderr, "FAIL EXTREME session create\\n");
-        goto done;
-    }
-    out_buf = (uint8_t *)calloc((size_t)out_info.byte_size + 64u, 1u);
-    assert(out_buf != NULL);
-    reset_view(&inv);
-    inv.data = in_fp32;
-    inv.dtype = (uint8_t)LITENPU_DTYPE_FP32;
-    inv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-    inv.ndim = in_info.ndim;
-    inv.shape[0] = in_info.shape[0]; inv.shape[1] = in_info.shape[1];
-    inv.shape[2] = in_info.shape[2]; inv.shape[3] = in_info.shape[3];
-    reset_view(&outv);
-    outv.data = out_buf;
-    outv.dtype = out_info.dtype;
-    outv.layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
-    outv.ndim = out_info.ndim;
-    outv.shape[0] = out_info.shape[0]; outv.shape[1] = out_info.shape[1];
-    outv.shape[2] = out_info.shape[2]; outv.shape[3] = out_info.shape[3];
-    if (litenpu_session_run(sess, &inv, 1u, &outv, 1u, &stats) != LITENPU_OK) {
-        fprintf(stderr, "FAIL EXTREME session run rc: %s\\n", litenpu_session_last_error(sess));
-        goto done;
-    }
-    if (memcmp(out_buf, exp, (size_t)out_info.byte_size) != 0) {
-        fprintf(stderr, "FAIL EXTREME 0-ULP\\n");
-        goto done;
-    }
-    printf("PASS EXTREME\\n");
-    rc = 0;
-done:
-    if (out_buf) free(out_buf);
-    if (sess) litenpu_session_destroy(sess);
-    if (model) litenpu_model_destroy(model);
-    if (dev) litenpu_close(dev);
-    free(pkg); free(in_fp32); free(exp);
-    return rc;
-}
-
-static int run_bad_dtype_case(int argc, char **argv)
-{
-    const char *pkg_path = argv[2];
-    size_t pkg_len;
-    uint8_t *pkg = read_bin(pkg_path, &pkg_len);
-    litenpu_device_t *dev = NULL;
-    litenpu_model_t *model = NULL;
-    litenpu_runner_t *runner = NULL;
-    litenpu_model_cfg_t mcfg;
-    litenpu_runner_cfg_t rcfg;
-    int mrc, rrc;
-    if (argc != 3) return 2;
-    if (litenpu_open_uri("mock://?features=0xf&onchip_kb=0", NULL, &dev) != LITENPU_OK || dev == NULL) {
-        fprintf(stderr, "FAIL BADDTYPE open\\n");
-        free(pkg);
-        return 1;
-    }
-    litenpu_model_cfg_init_default(&mcfg);
-    mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
-    mrc = litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model);
-    litenpu_runner_cfg_init_default(&rcfg);
-    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
-    rrc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner);
-    if (mrc == LITENPU_OK || rrc == LITENPU_OK) {
-        fprintf(stderr, "FAIL BADDTYPE accepted model_rc=%d runner_rc=%d\\n", mrc, rrc);
-        if (runner) litenpu_runner_destroy(runner);
-        if (model) litenpu_model_destroy(model);
-        litenpu_close(dev);
-        free(pkg);
-        return 1;
-    }
-    printf("PASS BADDTYPE model_rc=%d runner_rc=%d\\n", mrc, rrc);
-    if (runner) litenpu_runner_destroy(runner);
-    if (model) litenpu_model_destroy(model);
-    litenpu_close(dev);
-    free(pkg);
+    printf("PASS ROWCOPY\n");
     return 0;
 }
 
@@ -903,10 +676,8 @@ int main(int argc, char **argv)
 {
     if (argc < 2) return 2;
     if (strcmp(argv[1], "prepack") == 0) return run_prepack_case(argc, argv);
-    if (strcmp(argv[1], "legacy") == 0) return run_legacy_case(argc, argv);
+    if (strcmp(argv[1], "reject") == 0) return run_reject_case(argc, argv);
     if (strcmp(argv[1], "rowcopy") == 0) return run_rowcopy_case();
-    if (strcmp(argv[1], "extreme") == 0) return run_extreme_case(argc, argv);
-    if (strcmp(argv[1], "bad_dtype") == 0) return run_bad_dtype_case(argc, argv);
     return 2;
 }
 """
@@ -946,7 +717,7 @@ class TestV4MF02InputPrepack(unittest.TestCase):
             env=get_tool_env(include_vivado=False),
         )
 
-    def test_01_compiler_prepack_contract_and_legacy_fallback(self) -> None:
+    def test_01_compiler_prepack_contract_and_canonical_multi_consumer(self) -> None:
         for act_dtype, zp in ((DType.INT8, -4), (DType.UINT8, 124)):
             model = _build_conv_model(act_dtype=act_dtype, in_zp=zp, in_c=3, seed=101 + int(zp))
             for cfg_name, max_align in (("baseline", 16), ("sensitivity", 32)):
@@ -959,24 +730,30 @@ class TestV4MF02InputPrepack(unittest.TestCase):
                     )
                 )
                 comp = compile_onnx_to_package(model, hw_config=cfg)
+                parsed = parse_package(comp.pkg_bytes, hw_config=cfg)
+                self.assertEqual(parsed.header.abi_version, 6)
                 self.assertNotIn("entry_ch_align_pad", comp.lowered.layer_names)
                 self.assertTrue(comp.lowered.layer_names[0].startswith("c0"))
-                d0 = comp.lowered.layer_descs[0]
-                self.assertEqual(int(d0.op_type), int(OpType.CONV2D))
-                self.assertTrue(bool(d0.flags & 0x1 | d0.flags & 0x800))
-                self.assertTrue(bool(d0.flags & 0x800))  # SPATIAL_IM2COL
-                self.assertEqual(int(d0.in_c), max_align)
+                op0 = _op_records(comp)[0]
+                self.assertEqual(int(op0.op_type), int(OpType.CONV2D))
+                self.assertTrue(bool(op0.layer_flags & 0x1 | op0.layer_flags & 0x800))
+                self.assertTrue(bool(op0.layer_flags & 0x800))  # SPATIAL_IM2COL
+                self.assertEqual(int(op0.in_c), max_align)
 
-                in_b = next(b for b in comp.lowered.io_bindings if int(b.direction) == 0)
+                io_records = _v6_io_records(comp)
+                self.assertEqual(io_records, tuple(comp.io_bindings))
+                in_b = next(r for r in io_records if int(r.direction) == 0)
                 self.assertEqual(int(in_b.prepack_kind), IO_PREPACK_CH_PAD_NHWC)
                 self.assertEqual(int(in_b.prepack_pad_value), int(zp) & 0xFF)
                 self.assertEqual(int(in_b.shape1), 3)
                 self.assertEqual(int(in_b.row_stride_bytes), max_align)
                 self.assertEqual(int(in_b.byte_size), 4 * 4 * 3)
+                self.assertEqual(int(in_b.layout), IO_LAYOUT_NCHW)
                 self.assertEqual(io_binding_storage_bytes(in_b), 4 * 4 * max_align)
                 self.assertEqual(int(comp.header.input_bytes), 4 * 4 * 3)
                 self.assertGreaterEqual(int(comp.header.arena_bytes), 4 * 4 * max_align)
-                self.assertEqual(comp.header.reserved_u8, 2)
+                self.assertEqual(len(comp.io_bindings), 2)
+                self.assertEqual(int(comp.header.num_io_bindings), 2)
 
                 struct = profile_structure(comp, cfg)
                 c = struct["compile"]
@@ -1000,7 +777,7 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         for in_c in (1, 7):
             model = _build_conv_model(in_c=in_c, in_zp=-4, seed=200 + in_c)
             comp = compile_onnx_to_package(model, hw_config=HardwareConfig(features=HWFeature.CNN))
-            in_b = next(b for b in comp.lowered.io_bindings if int(b.direction) == 0)
+            in_b = next(r for r in comp.io_bindings if int(r.direction) == 0)
             self.assertEqual(int(in_b.prepack_kind), IO_PREPACK_CH_PAD_NHWC)
             self.assertEqual(int(in_b.shape1), in_c)
             self.assertEqual(int(in_b.row_stride_bytes), 16)
@@ -1009,12 +786,12 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         # H=W=1 edge skips spatial entry prepack (H*W <= 1) and has no CPU PAD layer.
         m11 = _build_conv_model(in_c=3, out_c=32, h=1, w=1, in_zp=-4, seed=303)
         c11 = compile_onnx_to_package(m11, hw_config=HardwareConfig(features=HWFeature.CNN))
-        b11 = next(b for b in c11.lowered.io_bindings if int(b.direction) == 0)
+        b11 = next(r for r in c11.io_bindings if int(r.direction) == 0)
         self.assertEqual(int(b11.prepack_kind), IO_PREPACK_NONE)
         self.assertNotIn("entry_ch_align_pad", c11.lowered.layer_names)
 
-        # Legacy fallback: graph with another consumer of the entry tensor keeps the legacy CPU PAD layer
-        # (exact old-package style behavior; no prepack metadata).
+        # Canonical multi-consumer entry: v6 MF-02 prepack applies to the shared entry tensor
+        # with no legacy CPU PAD layer and remains 0-ULP against the IR oracle.
         rng = np.random.default_rng(404)
         b = OnnxQDQGraphBuilder("multi_consumer_entry", act_dtype=DType.INT8)
         x = b.qdq("X", "in", 0.03, -4)
@@ -1024,12 +801,23 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         b.nodes.append(helper.make_node("Add", [conv, relu_q], ["add_raw"]))
         y = b.qdq("add_raw", "out", 0.035, 0)
         m_multi = b.finalize("X", (1, 3, 4, 4), y, (1, 3, 4, 4))
-        c_multi = compile_onnx_to_package(m_multi, hw_config=HardwareConfig(features=HWFeature.CNN))
-        self.assertIn("entry_ch_align_pad", c_multi.lowered.layer_names)
-        b_in = next(b for b in c_multi.lowered.io_bindings if int(b.direction) == 0)
-        self.assertEqual(int(b_in.prepack_kind), IO_PREPACK_NONE)
-        self.assertFalse(profile_structure(c_multi, HardwareConfig(features=HWFeature.CNN))
-                         ["compile"]["input_prepack_required"])
+        cfg_multi = HardwareConfig(features=HWFeature.CNN)
+        c_multi = compile_onnx_to_package(m_multi, hw_config=cfg_multi)
+        self.assertNotIn("entry_ch_align_pad", c_multi.lowered.layer_names)
+        b_in = next(r for r in c_multi.io_bindings if int(r.direction) == 0)
+        self.assertEqual(int(b_in.prepack_kind), IO_PREPACK_CH_PAD_NHWC)
+        self.assertEqual(int(b_in.row_stride_bytes), 16)
+        self.assertEqual(int(b_in.prepack_pad_value), (-4) & 0xFF)
+        self.assertTrue(
+            profile_structure(c_multi, cfg_multi)["compile"]["input_prepack_required"]
+        )
+        sample_m, q_in_m = self._sample_quant(c_multi, seed=405)
+        ir_q_m, _ = run_ir_reference(c_multi, sample_m.x_fp32)
+        emu_q_m = np.asarray(
+            GoldenTileEmulator(c_multi.pkg_bytes, hw_config=cfg_multi).run(q_in_m, max_k_chunk=65536),
+            dtype=np.int8,
+        ).reshape(-1)
+        np.testing.assert_array_equal(ir_q_m, emu_q_m)
 
     def test_02_lowerer_gemm_const_entry_consumer_padding(self) -> None:
         hw = HardwareConfig(features=HWFeature.CNN)
@@ -1105,11 +893,11 @@ class TestV4MF02InputPrepack(unittest.TestCase):
                         dma_bus_width=256, features=features,
                     )
                 comp = compile_onnx_to_package(model, hw_config=cfg)
-                in_b = next(b for b in comp.lowered.io_bindings if int(b.direction) == 0)
+                in_b = next(r for r in comp.io_bindings if int(r.direction) == 0)
                 self.assertEqual(int(in_b.prepack_kind), IO_PREPACK_CH_PAD_NHWC)
                 self.assertEqual(int(in_b.row_stride_bytes), max_align)
                 self.assertEqual(int(in_b.prepack_pad_value), int(kw["in_zp"]) & 0xFF)
-                self.assertEqual(int(comp.lowered.layer_descs[0].in_c), max_align)
+                self.assertEqual(int(_op_records(comp)[0].in_c), max_align)
 
                 sample, q_in = self._sample_quant(comp)
                 prepped = np.frombuffer(prepack_io_bytes(in_b, q_in), dtype=np.uint8)
@@ -1127,104 +915,72 @@ class TestV4MF02InputPrepack(unittest.TestCase):
                 ).reshape(-1)
                 np.testing.assert_array_equal(ir_q, emu_q)
 
-    def test_04_session_runner_abi_and_legacy_v4_compat(self) -> None:
+    def test_04_session_runner_v6_metadata_clean_reject_and_phase5_deferral(self) -> None:
+        cfg = HardwareConfig(features=HWFeature.CNN)
         for tag, act_dtype, in_zp in (
             ("int8", DType.INT8, -4),
             ("uint8", DType.UINT8, 124),
         ):
             with self.subTest(tag=tag):
                 model = _build_conv_model(act_dtype=act_dtype, in_zp=in_zp, in_c=3, out_c=32, seed=700 + int(in_zp))
-                cfg = HardwareConfig(features=HWFeature.CNN)
                 comp = compile_onnx_to_package(model, hw_config=cfg)
-                in_b = next(b for b in comp.lowered.io_bindings if int(b.direction) == 0)
+                parsed = parse_package(comp.pkg_bytes, hw_config=cfg)
+                self.assertEqual(parsed.header.abi_version, 6)
+                in_b = next(r for r in comp.io_bindings if int(r.direction) == 0)
+                self.assertEqual(int(in_b.prepack_kind), IO_PREPACK_CH_PAD_NHWC)
                 sample, q_in_nhwc = self._sample_quant(comp)
-                gir = comp.graph_ir
-                q_in = np.asarray(q_in_nhwc).reshape(int(in_b.shape0), int(in_b.shape2), int(in_b.shape3), int(in_b.shape1))
-                out_nhwc = np.asarray(
-                    GoldenTileEmulator(comp.pkg_bytes, hw_config=cfg).run(q_in, max_k_chunk=65536)
-                ).reshape(-1)
-                # NCHW logical quantized input/output views
-                q_in_nchw = q_in.transpose(3, 0, 1, 2).reshape(-1)
-                out_np_dt = np.uint8 if int(comp.header.output_dtype) == int(DType.UINT8) else np.int8
-                out_shape = list(comp.lowered.output_shape)
-                # output_shape from GraphIR is ONNX logical shape [1,32,4,4] (NCHW)
-                out_nchw = out_nhwc.astype(out_np_dt).reshape(1, 4, 4, 32).transpose(0, 3, 1, 2).reshape(-1)
-                # FP32 NCHW input reconstructed from quantized sample via model input scale/zp
-                in_scale = float(gir.input_scale)
-                in_zp_val = int(gir.input_zp)
-                fp_in_nchw = ((q_in_nchw.astype(np.float32) - np.float32(in_zp_val)) * np.float32(in_scale)).astype(np.float32)
                 prepacked = prepack_io_bytes(in_b, q_in_nhwc)
+                self.assertEqual(len(prepacked), io_binding_storage_bytes(in_b))
+                # Python v6 oracle remains 0-ULP; runtime prepack execution is Phase 5 deferred.
+                out_nhwc = np.asarray(
+                    GoldenTileEmulator(comp.pkg_bytes, hw_config=cfg).run(q_in_nhwc, max_k_chunk=65536)
+                ).reshape(-1)
+                self.assertEqual(out_nhwc.size, int(comp.header.output_bytes))
 
                 prefix = f"{tag}_"
+                num_layers = len(comp.parsed.steps)
                 args = [
                     "prepack",
                     str(self._write(prefix + "model.pkg.bin", comp.pkg_bytes)),
-                    str(self._write(prefix + "in_nhwc.bin", q_in_nhwc)),
-                    str(self._write(prefix + "in_nchw.bin", q_in_nchw)),
-                    str(self._write(prefix + "in_fp32_nchw.bin", fp_in_nchw)),
-                    str(self._write(prefix + "prepacked.bin", prepacked)),
-                    str(self._write(prefix + "exp_nhwc.bin", out_nhwc.astype(out_np_dt))),
-                    str(self._write(prefix + "exp_nchw.bin", out_nchw)),
+                    str(int(in_b.dtype)),
+                    str(int(in_b.zp)),
                     str(int(in_b.prepack_kind)),
                     str(int(in_b.prepack_pad_value)),
                     str(int(in_b.byte_size)),
                     str(io_binding_storage_bytes(in_b)),
+                    str(int(in_b.row_stride_bytes)),
                     str(int(in_b.shape1)),
-                    str(int(comp.lowered.layer_descs[0].out_c)),
-                    str(len(comp.lowered.layer_descs)),
+                    str(int(next(r for r in comp.io_bindings if int(r.direction) == 1).shape1)),
+                    str(int(comp.header.output_bytes)),
+                    str(num_layers),
                 ]
                 proc = self._run_harness(args)
                 self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
-                self.assertIn("PASS PREPACK", proc.stdout)
+                self.assertIn("PASS V6_METADATA", proc.stdout)
+                self.assertIn("phase5_rc=-9", proc.stdout)
 
-        # Legacy v4 package with graph CPU PAD layer (multi-consumer fallback)
-        rng = np.random.default_rng(801)
-        b = OnnxQDQGraphBuilder("legacy_pad", act_dtype=DType.INT8)
-        x = b.qdq("X", "in", 0.03, -4)
-        conv = b.conv2d(rng, x, "c0", 3, 3, kh=3, kw=3, stride=1, pad=1, act=None)
-        b.nodes.append(helper.make_node("Relu", [x], ["relu_raw"]))
-        relu_q = b.apply_act_qdq("relu_raw", "relu", 0.03, -4, None)
-        b.nodes.append(helper.make_node("Add", [conv, relu_q], ["add_raw"]))
-        y = b.qdq("add_raw", "out", 0.035, 0)
-        m_leg = b.finalize("X", (1, 3, 4, 4), y, (1, 3, 4, 4))
-        cfg = HardwareConfig(features=HWFeature.CNN)
-        comp_leg = compile_onnx_to_package(m_leg, hw_config=cfg)
-        self.assertIn("entry_ch_align_pad", comp_leg.lowered.layer_names)
-        pkg_v4 = _make_v4_package(comp_leg.pkg_bytes)
-        sample, q_in = self._sample_quant(comp_leg)
-        out_ref = np.asarray(
-            GoldenTileEmulator(comp_leg.pkg_bytes, hw_config=cfg).run(q_in, max_k_chunk=65536)
-        ).reshape(-1)
-        leg_cpu = int(profile_structure(comp_leg, cfg)["compile"]["cpu_fallback_layers"])
-        self.assertGreaterEqual(leg_cpu, 1)
-        proc = self._run_harness([
-            "legacy",
-            str(self._write("legacy_v4_pad.pkg.bin", pkg_v4)),
-            str(self._write("legacy_in.bin", q_in)),
-            str(self._write("legacy_exp.bin", out_ref)),
-            str(leg_cpu),
-        ])
-        self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
-        self.assertIn("PASS LEGACY", proc.stdout)
-
-        # Legacy v4 trailerless package (aligned entry, no binding trailer, no prepack)
-        m_align = _build_conv_model(in_c=16, out_c=32, seed=901)
-        comp_align = compile_onnx_to_package(m_align, hw_config=cfg, include_io_bindings=False)
-        self.assertEqual(comp_align.header.num_io_bindings, 0)
-        pkg_v4_legacy = _make_v4_package(comp_align.pkg_bytes)
-        sample, q_in = self._sample_quant(comp_align)
-        out_ref = np.asarray(
-            GoldenTileEmulator(comp_align.pkg_bytes, hw_config=cfg).run(q_in, max_k_chunk=65536)
-        ).reshape(-1)
-        proc = self._run_harness([
-            "legacy",
-            str(self._write("legacy_v4_notrailer.pkg.bin", pkg_v4_legacy)),
-            str(self._write("legacy_notrailer_in.bin", q_in)),
-            str(self._write("legacy_notrailer_exp.bin", out_ref)),
-            "0",
-        ])
-        self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
-        self.assertIn("PASS LEGACY", proc.stdout)
+        # v6-only clean rejects: legacy v4/v5 ABI, bad magic, invalid IO metadata and bounds.
+        model = _build_conv_model(act_dtype=DType.INT8, in_zp=-4, in_c=3, out_c=32, seed=750)
+        comp = compile_onnx_to_package(model, hw_config=cfg)
+        self.assertEqual(comp.parsed.header.abi_version, 6)
+        rejects = [
+            ("abi_v4", _mutate_abi(comp.pkg_bytes, 4), -4),
+            ("abi_v5", _mutate_abi(comp.pkg_bytes, 5), -4),
+            ("abi_v3", _mutate_abi(comp.pkg_bytes, 3), -4),
+            ("abi_unknown", _mutate_abi(comp.pkg_bytes, 99), -4),
+            ("bad_magic", _mutate_magic(comp.pkg_bytes, 0x12345678), -3),
+            ("bad_io_dtype", _mutate_io_record(comp.pkg_bytes, 0, 1, bytes([0])), -26),
+            ("bad_io_direction", _mutate_io_record(comp.pkg_bytes, 0, 0, bytes([7])), -26),
+            ("io_arena_oob", _mutate_io_record(comp.pkg_bytes, 0, 4, struct.pack("<I", 0x7FFFFFFF)), -14),
+            ("lcp2_magic", _mutate_constants(comp.pkg_bytes, 0, b"BAD!"), -26),
+        ]
+        for label, pkg_bad, expected_rc in rejects:
+            with self.subTest(reject=label):
+                proc = self._run_harness([
+                    "reject", str(self._write(f"reject_{label}.pkg.bin", pkg_bad)), str(expected_rc),
+                ])
+                self.assertEqual(proc.returncode, 0, msg=f"{label}: {proc.stdout}\n{proc.stderr}")
+                self.assertIn(f"PASS REJECT model_rc={expected_rc} runner_rc={expected_rc}", proc.stdout)
 
     def test_05_adapter_disabled_policy_accepts_prepack_entry(self) -> None:
         model = _build_conv_model(in_c=3, out_c=32, in_zp=-4, seed=1001)
@@ -1234,6 +990,10 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         part = partition_onnx_for_litenpu(model, hw_config=cfg, fallback_policy="disabled")
         custom = [n for n in part.graph.node if n.op_type == LITENPU_CUSTOM_OP_NAME]
         self.assertEqual(len(custom), 1)
+        pkg_attr = next((a for a in custom[0].attribute if a.name == "litenpu_pkg_blob"), None)
+        self.assertIsNotNone(pkg_attr)
+        parsed_blob = parse_package(bytes(pkg_attr.s), hw_config=cfg)
+        self.assertEqual(parsed_blob.header.abi_version, 6)
         blob = compile_subgraph_to_delegate_blob(model, hw_config=cfg, fallback_policy="disabled")
         self.assertGreater(len(blob), 16)
 
@@ -1242,7 +1002,7 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
         self.assertIn("PASS ROWCOPY", proc.stdout)
 
-    def test_08_session_fp32_extreme_quant_and_validation_parity(self) -> None:
+    def test_08_emulator_extreme_quant_and_validation_parity(self) -> None:
         cfg = HardwareConfig(features=HWFeature.CNN)
         cases = (
             ("uint8_pos", DType.UINT8, 124, 1.0e30, 255),
@@ -1254,27 +1014,18 @@ class TestV4MF02InputPrepack(unittest.TestCase):
                     in_c=3, out_c=32, act_dtype=act_dtype, in_zp=in_zp, seed=1080 + int(in_zp),
                 )
                 comp = compile_onnx_to_package(model, hw_config=cfg)
-                in_b = next(b for b in comp.lowered.io_bindings if int(b.direction) == 0)
+                in_b = next(r for r in comp.io_bindings if int(r.direction) == 0)
                 q_raw = np.frombuffer(bytes([rawq & 0xFF]) * int(in_b.byte_size), dtype=np.uint8)
                 emu_out = np.asarray(
                     GoldenTileEmulator(comp.pkg_bytes, hw_config=cfg).run(q_raw, max_k_chunk=65536)
                 ).reshape(-1)
-                d = comp.lowered.layer_descs[-1]
-                oh, ow, oc = int(d.out_h), int(d.out_w), int(d.out_c)
-                out_np_dt = np.uint8 if int(comp.header.output_dtype) == int(DType.UINT8) else np.int8
-                exp_nchw = emu_out.reshape(oh, ow, oc).transpose(2, 0, 1).reshape(-1).astype(out_np_dt)
                 fp32_shape = (
                     int(in_b.shape0), int(in_b.shape1), int(in_b.shape2), int(in_b.shape3),
                 )
                 fp32_nchw = np.full(fp32_shape, xval, dtype=np.float32)
-                proc = self._run_harness([
-                    "extreme",
-                    str(self._write(f"{tag}_model.pkg.bin", comp.pkg_bytes)),
-                    str(self._write(f"{tag}_fp32_nchw.bin", fp32_nchw)),
-                    str(self._write(f"{tag}_exp_nchw.bin", exp_nchw)),
-                ])
-                self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
-                self.assertIn("PASS EXTREME", proc.stdout)
+                ir_q, _ = run_ir_reference(comp, fp32_nchw)
+                out_np_dt = np.uint8 if int(comp.header.output_dtype) == int(DType.UINT8) else np.int8
+                np.testing.assert_array_equal(ir_q, emu_out.astype(out_np_dt).reshape(-1))
 
         # Python helper validation parity: reject non-INT8/UINT8 dtype and >32-bit storage.
         for dt in (DType.INT4, DType.UINT4):
@@ -1294,23 +1045,6 @@ class TestV4MF02InputPrepack(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             io_binding_storage_bytes(big_b)
-
-        # C loaders/runner/runtime reject INT4/UINT4 prepack bindings.
-        model = _build_conv_model(in_c=3, out_c=32, in_zp=-4, seed=1090)
-        comp = compile_onnx_to_package(model, hw_config=cfg)
-        hdr = PackageHeader.unpack(comp.pkg_bytes)
-        bindings = unpack_package_io_bindings(comp.pkg_bytes, hdr)
-        for dt in (DType.INT4, DType.UINT4):
-            bad_bindings = [
-                dataclasses.replace(b, dtype=int(dt)) if int(b.direction) == 0 else b
-                for b in bindings
-            ]
-            pkg_bad = _rebuild_package(comp.pkg_bytes, bindings=bad_bindings)
-            proc = self._run_harness([
-                "bad_dtype", str(self._write(f"bad_prepack_{int(dt)}.pkg.bin", pkg_bad)),
-            ])
-            self.assertEqual(proc.returncode, 0, msg=f"{proc.stdout}\n{proc.stderr}")
-            self.assertIn("PASS BADDTYPE", proc.stdout)
 
     def test_09_lowerer_uint8_default_wzp_none_prepack_weight_extension(self) -> None:
         hw = HardwareConfig(features=HWFeature.CNN)

@@ -644,7 +644,7 @@ def prepare_post_packages(
             if onnx_tmp.exists():
                 onnx_tmp.unlink()
 
-        req_feat = int(compiled.header.flags) & 0xFF
+        req_feat = int(compiled.header.required_feature_mask) & 0xFF
         manifest_lines.append(f"{name} {role} 0x{req_feat:02x} {pkg_file} {samples_file}")
         results.append({
             "name": name,

@@ -15,6 +15,7 @@
 
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
+#include "litenpu_plan.h"
 #include "litenpu_runner.h"
 
 #ifdef __cplusplus
@@ -89,7 +90,7 @@ LITENPU_API int  litenpu_model_get_info(
 
 int  litenpu_model_get_header(
     const litenpu_model_t *model,
-    litenpu_pkg_header_t  *hdr_out);
+    lp_pkg_v6_header_t    *hdr_out);
 
 /* Per-Thread Execution Session (`litenpu_session_t`) & Configuration ----------------------------- */
 

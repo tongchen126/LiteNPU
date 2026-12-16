@@ -48,11 +48,6 @@
       "match": "litenpu.test.harness"
     },
     {
-      "rule": "production_test_import",
-      "path": "demo/baremetal/hw_wishbone_doorbell_demo.py",
-      "match": "litenpu.test.test_runtime_u6"
-    },
-    {
       "rule": "source_list_duplicate",
       "path": "driver/kernel/Makefile",
       "match": "litenpu_bo.c,litenpu_scheduler.c"
@@ -96,11 +91,6 @@
       "rule": "source_list_duplicate",
       "path": "test/test_v4_session_layout_and_bundle.py",
       "match": "backend_mock.c,linux_file_io.c,linux_platform.c,mock_tile_exec.c"
-    },
-    {
-      "rule": "source_list_duplicate",
-      "path": "test/test_v4_step2_driver_baremetal.py",
-      "match": "backend_mock.c,mock_tile_exec.c"
     },
     {
       "rule": "absolute_path",

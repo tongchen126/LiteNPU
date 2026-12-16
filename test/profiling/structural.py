@@ -968,7 +968,7 @@ def profile_structure(
 
     io_bindings_dicts: list[dict[str, Any]] = []
     input_prepack_bindings: list[dict[str, Any]] = []
-    for b in lowered.io_bindings:
+    for b in compiled.io_bindings:
         ndim = max(1, min(4, int(b.ndim)))
         shape = [int(b.shape0), int(b.shape1), int(b.shape2), int(b.shape3)][:ndim]
         prepack_kind = int(getattr(b, "prepack_kind", IO_PREPACK_NONE))
@@ -1030,7 +1030,7 @@ def profile_structure(
         "input_storage_bytes": input_storage_bytes,
         "input_logical_bytes": int(primary_in_rec["byte_size"]) if primary_in_rec else int(hdr.input_bytes),
         "note": (
-            "Package ABI v5 input prepack: runtime/session/emulator prepack logical input rows into "
+            "v6 input prepack (LCP2 IO records): runtime/session/emulator prepack logical input rows into "
             "padded internal arena rows (trailing channels filled with input zero-point). No graph CPU PAD layer."
         ) if input_prepack_bindings else "No input prepack required (logical bytes == internal storage).",
     }
@@ -1058,9 +1058,9 @@ def profile_structure(
         "input_zp": int(lowered.input_zp),
         "output_scale": float(lowered.output_scale),
         "output_zp": int(lowered.output_zp),
-        "num_io_bindings": len(lowered.io_bindings),
-        "num_inputs": sum(1 for b in lowered.io_bindings if int(b.direction) in (0, 2)),
-        "num_outputs": sum(1 for b in lowered.io_bindings if int(b.direction) in (1, 2)),
+        "num_io_bindings": len(compiled.io_bindings),
+        "num_inputs": sum(1 for b in compiled.io_bindings if int(b.direction) in (0, 2)),
+        "num_outputs": sum(1 for b in compiled.io_bindings if int(b.direction) in (1, 2)),
         "io_bindings": io_bindings_dicts,
         "input_prepack": input_prepack_summary,
     }
@@ -1120,7 +1120,7 @@ def profile_structure(
         "output_zp": int(lowered.output_zp),
         "num_inputs": ir_trace["num_inputs"],
         "num_outputs": ir_trace["num_outputs"],
-        "num_io_bindings": len(lowered.io_bindings),
+        "num_io_bindings": len(compiled.io_bindings),
         "op_counts_lowered": dict(sorted(op_counts_lowered.items())),
         "quant_schemes": dict(sorted(quant_schemes.items())),
         "weight_quant": {

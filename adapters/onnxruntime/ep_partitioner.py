@@ -379,8 +379,8 @@ def partition_onnx_for_litenpu(
             "litenpu_pkg_blob": compiled.pkg_bytes,
             "litenpu_pkg_tensor": pkg_tensor_attr,
             "fallback_policy": pol_norm,
-            "required_features": int(compiled.header.required_features),
-            "num_layers": int(compiled.header.num_layers),
+            "required_features": int(compiled.required_features),
+            "num_layers": int(compiled.header.num_steps),
             "arena_bytes": int(compiled.header.arena_bytes),
         }
         if device_uri is not None and str(device_uri).strip():

@@ -6,7 +6,7 @@ This guide walks through taking a quantized ONNX model from compilation to a boa
 board target  ──►  hardware artifacts   (fpga.bit, fpga.bin, bios.bin,
                                          pcie_boot_rom.bin, csr.csv, hw_manifest.json)
                          │
-quantized ONNX ──►  litenpu_pkg.bin     (schedule + packed weights + IO metadata)
+quantized ONNX ──►  litenpu_pkg.bin     (v6 ExecutionPlan + LCP2 constants/weights + IO records)
                          │
                          ▼
               deployment bundle  ──►  board (Linux/PCIe/bare-metal production flows)
@@ -15,6 +15,8 @@ quantized ONNX ──►  litenpu_pkg.bin     (schedule + packed weights + IO me
 Each stage only talks to the next through the LiteX output directory (`csr.csv`, `soc.json`) and `hw_manifest.json`—no stage imports another stage's Python modules.
 
 > **Phase 3B clean-build note:** This tree has no backward compatibility with bitstreams or `.pkg.bin` packages produced before Phase 3B; rebuild hardware and models from this tree. Only canonical device URIs are accepted (`npu://` on Linux, `baremetal://` on bare-metal; test-only opt-in `mock://`). Retained production software assets are `software/include/litenpu_abi.h`, `software/include/litenpu_hal.h`, and the PCIe boot ROM source in `software/pcie_boot_rom/` (`litenpu.software.get_include_dir()` / `get_boot_rom_dir()`).
+
+> **Phase 4 status (working tree; independently verified PASS; ready for the Phase 4 commit — no commit hash claimed):** package ABI is v6-only (`LITENPU_PKG_ABI_VERSION=6`; v4/v5/unknown cleanly reject `LITENPU_ERR_BAD_ABI`; no legacy v5 header/acceptance readers). Compiler/loader implementation is complete and independently verified: `V-STATIC-P4` PASS zero remaining defects (`build/refactor/verify/P4/static/report_r2.md`, original `report.md`; static gates `git diff --check`, `gen_contracts --check`, `check_layers` 138/138/0, strict C99/key py_compile, no RTL/target changes all PASS) and `V-SIM-P4` PASS (`build/refactor/verify/P4/sim/report_r2.md` and `report_r3.md`, original `report.md`; final emulator-flags delta fresh 19/19 tests 0 skips, manifest SHA matches emulator, frozen `.bin` unchanged; prior fresh reused per policy: core gate 238 pass + one documented opt-in `LITENPU_MATRIX_SIM` skip, R1/R2-SIM 3-tier 0-ULP 2 samples/24B, required-5/full-41 matrix 3-tier 0-ULP 41/41, C mock CommandRing 0-ULP, plan budget, build matrix; no board tests/no large `migen.sim`). Full 41/41 3-tier sweep passes, required-5/W4 proxies pass, 63 test files, one documented opt-in skip. Production inference execution is deferred to Phase 5 (execution APIs return deterministic `-9 LITENPU_ERR_UNSUPPORTED_OP`); `mockplan` is the v6 mechanical ExecutionPlan mock/host runtime, not a host C backend, and truly unknown/unsupported opcodes fail loudly.
 
 ## Prerequisites
 
@@ -98,7 +100,7 @@ python3 compiler/cli.py \
 
 Check the compiler summary for `required_features`, HW vs. CPU layer counts, arena bytes, and logical/padded MACs. If a package needs features missing from the bitstream, the runtime rejects it at load time.
 
-Quick pre-hardware checks using the canonical harness tiers (`ir`, `emulator`, and `mockplan` for Phase 3A R1 GEMM plans):
+Quick pre-hardware checks using the canonical v6 harness tiers (`ir`, `emulator`, and `mockplan` — the v6 mechanical ExecutionPlan mock/host runtime covering LCP2/OpRecord/V6IoRecord, real 64B templates/relocs/tile-loop, and full CPU/layout opcode coverage with mock-only labels; not a host C backend, and truly unknown/unsupported opcodes fail loudly):
 
 ```sh
 python3 test/verify_harness.py \
@@ -170,7 +172,7 @@ python3 bench/run_hw_test.py \
   --out-json build/bench/my_board_report.json
 ```
 
-Use `--hw-dir build/hw/my_board` instead of `--bundle` to assemble and preflight a fresh benchmark bundle from the hardware directory. For host-only checks, use `test/verify_harness.py` with explicit canonical tiers (`ir,emulator` for broad sweeps, or `ir,emulator,mockplan` for Phase 3A R1 GEMM plan replay).
+Use `--hw-dir build/hw/my_board` instead of `--bundle` to assemble and preflight a fresh benchmark bundle from the hardware directory. For host-only checks, use `test/verify_harness.py` with explicit canonical v6 tiers (`ir,emulator` for broad sweeps, or `ir,emulator,mockplan` for full v6 mechanical ExecutionPlan replay covering all required and CPU/layout ops; `mockplan` is not a host C backend, and truly unknown/unsupported opcodes fail loudly rather than silently skipping).
 
 ---
 

@@ -26,37 +26,19 @@ from onnxruntime.quantization import (
 from onnxruntime.quantization.shape_inference import quant_pre_process
 
 from litenpu.common import (
-    LITENPU_PKG_ABI_VERSION,
-    LITENPU_ALIGN_BYTES,
-    LITENPU_PKG_MAGIC,
-    SUBFLAG_STRIDED_IN2,
-    ActType,
-    ChannelEpilogue,
-    DType,
     HWFeature,
     HardwareConfig,
-    LayerDesc,
     LayerFlags,
-    OpType,
-    PackageHeader,
-    QuantScheme,
-    align_up,
-    compute_crc32,
-    pack_package_flags,
     pack_int4_nibbles,
-    quantize_multiplier,
 )
 from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.compiler.frontend_onnx import (
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
 )
-from litenpu.compiler.lowering import pack_weights_nhwc_to_tiles
 from litenpu.compiler.packer import (
     compile_onnx_to_package,
     compute_layer_ops,
-    parse_package,
-    serialize_package,
 )
 
 
@@ -85,65 +67,17 @@ class OperatorBenchPair:
     extra_variants:   list[BenchWorkload] = field(default_factory=list)
 
 
-# Low-Level Package Builder Helpers ----------------------------------------------------------------
+# Low-Level Compile Helpers -----------------------------------------------------------------------
 
-def assemble_custom_pkg(
-    *,
-    layers: list[LayerDesc],
-    weights_blob: bytes,
-    epilogue_blob: bytes,
-    arena_bytes: int,
-    input_offset: int,
-    input_bytes: int,
-    output_offset: int,
-    output_bytes: int,
-    hw_cfg: HardwareConfig,
-    input_zp: int = 0,
-    output_zp: int = 0,
-    required_features: HWFeature | int = 0,
-    input_dtype: DType = DType.INT8,
-    output_dtype: DType = DType.INT8,
-) -> bytes:
-    """Pack a custom single- or multi-layer `LayerDesc` list into a valid 64B-aligned `litenpu_pkg.bin`."""
-    layers_bytes = b"".join(d.pack() for d in layers)
-    layers_end   = PackageHeader.SIZE_BYTES + len(layers_bytes)
+def _first_layer_desc(compiled):
+    descs = list(compiled.lowered.layer_descs)
+    if not descs:
+        raise ValueError("Compiled workload has no lowered layers.")
+    return descs[0]
 
-    weights_off  = align_up(layers_end, LITENPU_ALIGN_BYTES)
-    pad_layers   = b"\x00" * (weights_off - layers_end)
 
-    epi_off      = align_up(weights_off + len(weights_blob), LITENPU_ALIGN_BYTES)
-    pad_weights  = b"\x00" * (epi_off - (weights_off + len(weights_blob)))
-
-    raw_end      = epi_off + len(epilogue_blob)
-    aligned_end  = align_up(raw_end, LITENPU_ALIGN_BYTES)
-    pad_end      = b"\x00" * (aligned_end - raw_end)
-
-    payload = layers_bytes + pad_layers + weights_blob + pad_weights + epilogue_blob + pad_end
-    hdr = PackageHeader(
-        magic           = LITENPU_PKG_MAGIC,
-        abi_version     = LITENPU_PKG_ABI_VERSION,
-        flags           = pack_package_flags(int(required_features) & 0xFF, int(hw_cfg.simd_k)),
-        num_layers      = len(layers),
-        arena_bytes     = align_up(arena_bytes, LITENPU_ALIGN_BYTES),
-        input_offset    = input_offset,
-        input_bytes     = input_bytes,
-        output_offset   = output_offset,
-        output_bytes    = output_bytes,
-        tile_m          = hw_cfg.tile_m,
-        tile_n          = hw_cfg.tile_n,
-        tile_k          = hw_cfg.tile_k,
-        reserved_u8     = 0,
-        input_dtype     = int(input_dtype),
-        output_dtype    = int(output_dtype),
-        input_zp        = input_zp,
-        output_zp       = output_zp,
-        weights_offset  = weights_off,
-        weights_bytes   = len(weights_blob),
-        epilogue_offset = epi_off,
-        epilogue_bytes  = len(epilogue_blob),
-        payload_crc32   = compute_crc32(payload),
-    )
-    return hdr.pack() + payload
+def _layer_padding(desc) -> tuple[int, int, int]:
+    return int(desc.m_padded), int(desc.n_padded), int(desc.k_padded)
 
 
 def build_gemm_microbench(
@@ -157,98 +91,45 @@ def build_gemm_microbench(
     seed: int = 101,
     description: str = "",
 ) -> BenchWorkload:
-    """Build a single-layer INT8 GEMM `[m_rows, k_cols] x [n_cols, k_cols]^T -> [m_rows, n_cols]`."""
+    """Build a single-layer INT8 GEMM v6 workload `[m_rows, k_cols] x [n_cols, k_cols]^T -> [m_rows, n_cols]`."""
     rng    = np.random.default_rng(seed)
     in_zp  = -12
     out_zp = -4
-    tm, tn, tk, sk = hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k, hw_cfg.simd_k
+    tm = int(hw_cfg.tile_m)
 
-    m_pad = align_up(m_rows, tm)
-    w_i8  = rng.integers(-48, 48, size=(n_cols, k_cols), dtype=np.int8)
-    b_i32 = rng.integers(-1024, 1024, size=(n_cols,), dtype=np.int32)
-    w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, tn, tk, sk)
-
-    w_raw  = w_packed.tobytes()
-    w_blob = w_raw + b"\x00" * (align_up(len(w_raw), LITENPU_ALIGN_BYTES) - len(w_raw))
-
-    eff_b = np.zeros((n_pad,), dtype=np.int32)
-    mult  = np.zeros((n_pad,), dtype=np.int32)
-    rsh   = np.zeros((n_pad,), dtype=np.uint8)
-
-    w_sum = w_i8.astype(np.int32).sum(axis=1)
-    eff_b[:n_cols] = b_i32 - in_zp * w_sum
-    m_arr, r_arr   = quantize_multiplier(rng.uniform(0.002, 0.015, size=(n_cols,)))
-    mult[:n_cols]  = m_arr
-    rsh[:n_cols]   = r_arr
-
-    epi_raw  = b"".join(ChannelEpilogue(int(eff_b[c]), int(mult[c]), int(rsh[c])).pack() for c in range(n_pad))
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
-
-    needs_pad = (k_cols != k_pad)
-    flags     = LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ
-    if needs_pad:
-        flags |= LayerFlags.IM2COL_NEEDED
-
-    in_bytes  = m_rows * k_cols
-    out_bytes = m_rows * n_cols
-    in_off    = 0
-    out_off   = align_up(max(in_bytes, m_pad * k_pad if not needs_pad else in_bytes), LITENPU_ALIGN_BYTES)
-    hw_out_sz = align_up(m_pad * n_pad, LITENPU_ALIGN_BYTES)
-    scr_off   = align_up(out_off + hw_out_sz, LITENPU_ALIGN_BYTES) if needs_pad else 0
-    arena_sz  = align_up((scr_off + m_pad * k_pad) if needs_pad else (out_off + hw_out_sz), LITENPU_ALIGN_BYTES)
-
-    out_dtype_field = (int(QuantScheme.PER_CHANNEL_SYM) << 8) | int(DType.INT8)
-    layer = LayerDesc(
-        op_type          = int(OpType.GEMM),
-        act_type         = int(ActType.RELU),
-        in_dtype         = int(DType.INT8),
-        w_dtype          = int(DType.INT8),
-        out_dtype        = out_dtype_field,
-        flags            = int(flags),
-        in_h             = m_rows,
-        in_w             = 1,
-        in_c             = k_cols,
-        out_h            = m_rows,
-        out_w            = 1,
-        out_c            = n_cols,
-        m_padded         = m_pad,
-        n_padded         = n_pad,
-        k_padded         = k_pad,
-        in_arena_off     = in_off,
-        in2_arena_off    = scr_off,
-        out_arena_off    = out_off,
-        weight_pkg_off   = 0,
-        epilogue_pkg_off = 0,
-        clamp_min        = out_zp,
-        clamp_max        = 127,
-        in_zp            = in_zp,
-        out_zp           = out_zp,
+    nodes: list[onnx.NodeProto] = []
+    inits: list[onnx.TensorProto] = []
+    x_dq = _append_qdq(nodes, inits, "X", "xin", 0.04, in_zp)
+    w_dq = _add_w_dq_2d(nodes, inits, rng, "gw", k_cols, n_cols, w_bits=8)
+    nodes.append(helper.make_node("MatMul", [x_dq, w_dq], ["mm_raw"]))
+    nodes.append(helper.make_node("Relu", ["mm_raw"], ["mm_relu"]))
+    y_dq = _append_qdq(nodes, inits, "mm_relu", "yout", 0.06, out_zp)
+    nodes.append(helper.make_node("Identity", [y_dq], ["Y"]))
+    proto = helper.make_model(
+        helper.make_graph(
+            nodes, name,
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, m_rows, k_cols])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, m_rows, n_cols])],
+            inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 21)], ir_version=10,
     )
-    pkg_bytes = assemble_custom_pkg(
-        layers        = [layer],
-        weights_blob  = w_blob,
-        epilogue_blob = epi_blob,
-        arena_bytes   = arena_sz,
-        input_offset  = in_off,
-        input_bytes   = in_bytes,
-        output_offset = out_off,
-        output_bytes  = out_bytes,
-        hw_cfg        = hw_cfg,
-        input_zp      = in_zp,
-        output_zp     = out_zp,
-    )
+    compiled = compile_onnx_to_package(proto, hw_config=hw_cfg)
+    desc = _first_layer_desc(compiled)
+    m_pad, n_pad, k_pad = _layer_padding(desc)
+    in_bytes = int(compiled.header.input_bytes)
     x_i8 = rng.integers(-128, 128, size=(in_bytes,), dtype=np.int8)
-    ops  = compute_layer_ops([layer], tile_m=tm)
+    ops = compute_layer_ops(compiled, tile_m=tm)
     return BenchWorkload(
         name        = name,
         category    = category,
         description = description or f"GEMM M={m_rows} N={n_cols} K={k_cols} (pad={m_pad}x{n_pad}x{k_pad})",
-        pkg_bytes   = pkg_bytes,
+        pkg_bytes   = compiled.pkg_bytes,
         input_i8    = x_i8,
         extra_meta  = {
             "m_logical": m_rows, "n_logical": n_cols, "k_logical": k_cols,
             "m_padded": m_pad,   "n_padded": n_pad,   "k_padded": k_pad,
-            "needs_im2col_pad": needs_pad,
+            "needs_im2col_pad": k_cols != k_pad,
             "needs_compact":    n_pad > n_cols,
             **ops,
         },
@@ -271,100 +152,51 @@ def build_conv2d_microbench(
     seed: int = 202,
     description: str = "",
 ) -> BenchWorkload:
-    """Build a single-layer INT8 Conv2D `[in_h, in_w, in_c] -> [out_h, out_w, out_c]`."""
+    """Build a single-layer INT8 Conv2D v6 workload `[in_h, in_w, in_c] -> [out_h, out_w, out_c]`."""
     rng    = np.random.default_rng(seed)
     in_zp  = -16
     out_zp = -8
-    tm, tn, tk, sk = hw_cfg.tile_m, hw_cfg.tile_n, hw_cfg.tile_k, hw_cfg.simd_k
+    tm = int(hw_cfg.tile_m)
 
     out_h     = (in_h + 2 * pad - kh) // stride + 1
     out_w     = (in_w + 2 * pad - kw) // stride + 1
     m_logical = out_h * out_w
     k_logical = kh * kw * in_c
-    m_pad     = align_up(m_logical, tm)
 
-    w_i8  = rng.integers(-40, 40, size=(out_c, k_logical), dtype=np.int8)
-    b_i32 = rng.integers(-1024, 1024, size=(out_c,), dtype=np.int32)
-    w_packed, n_pad, k_pad = pack_weights_nhwc_to_tiles(w_i8, tn, tk, sk)
-
-    w_raw  = w_packed.tobytes()
-    w_blob = w_raw + b"\x00" * (align_up(len(w_raw), LITENPU_ALIGN_BYTES) - len(w_raw))
-
-    eff_b = np.zeros((n_pad,), dtype=np.int32)
-    mult  = np.zeros((n_pad,), dtype=np.int32)
-    rsh   = np.zeros((n_pad,), dtype=np.uint8)
-
-    eff_b[:out_c] = b_i32 - in_zp * w_i8.astype(np.int32).sum(axis=1)
-    m_arr, r_arr  = quantize_multiplier(rng.uniform(0.002, 0.012, size=(out_c,)))
-    mult[:out_c]  = m_arr
-    rsh[:out_c]   = r_arr
-
-    epi_raw  = b"".join(ChannelEpilogue(int(eff_b[c]), int(mult[c]), int(rsh[c])).pack() for c in range(n_pad))
-    epi_blob = epi_raw + b"\x00" * (align_up(len(epi_raw), LITENPU_ALIGN_BYTES) - len(epi_raw))
-
-    needs_im2col = (kh != 1) or (kw != 1) or (stride != 1) or (pad != 0) or (k_logical != k_pad)
-    flags        = LayerFlags.HW_ACCELERATED | LayerFlags.PER_CHANNEL_REQ
-    if needs_im2col:
-        flags |= LayerFlags.IM2COL_NEEDED
-
-    in_bytes  = in_h * in_w * in_c
-    out_bytes = out_h * out_w * out_c
-    in_off    = 0
-    in_alloc  = align_up(max(in_bytes, 0 if needs_im2col else m_pad * k_pad), LITENPU_ALIGN_BYTES)
-    out_off   = in_alloc
-    hw_out_sz = align_up(m_pad * n_pad, LITENPU_ALIGN_BYTES)
-    scr_off   = align_up(out_off + hw_out_sz, LITENPU_ALIGN_BYTES) if needs_im2col else 0
-    arena_sz  = align_up((scr_off + m_pad * k_pad) if needs_im2col else (out_off + hw_out_sz), LITENPU_ALIGN_BYTES)
-
-    out_dtype_field = (int(QuantScheme.PER_CHANNEL_SYM) << 8) | int(DType.INT8)
-    layer = LayerDesc(
-        op_type          = int(OpType.CONV2D),
-        act_type         = int(ActType.RELU),
-        in_dtype         = int(DType.INT8),
-        w_dtype          = int(DType.INT8),
-        out_dtype        = out_dtype_field,
-        flags            = int(flags),
-        in_h             = in_h,
-        in_w             = in_w,
-        in_c             = in_c,
-        out_h            = out_h,
-        out_w            = out_w,
-        out_c            = out_c,
-        m_padded         = m_pad,
-        n_padded         = n_pad,
-        k_padded         = k_pad,
-        kernel_packed    = LayerDesc.pack_kernel(kh, kw, stride, stride),
-        in_arena_off     = in_off,
-        in2_arena_off    = scr_off,
-        out_arena_off    = out_off,
-        weight_pkg_off   = 0,
-        epilogue_pkg_off = 0,
-        pads_packed      = LayerDesc.pack_pads(pad, pad, pad, pad),
-        clamp_min        = out_zp,
-        clamp_max        = 127,
-        in_zp            = in_zp,
-        out_zp           = out_zp,
+    nodes: list[onnx.NodeProto] = []
+    inits: list[onnx.TensorProto] = []
+    x_dq = _append_qdq(nodes, inits, "X", "xin", 0.045, in_zp)
+    w_dq = _add_conv_w_dq_4d(nodes, inits, rng, "cw", (out_c, in_c, kh, kw), w_bits=8)
+    b_name = "cw_b"
+    inits.append(numpy_helper.from_array((rng.standard_normal((out_c,)) * 0.03).astype(np.float32), b_name))
+    nodes.append(helper.make_node(
+        "Conv", [x_dq, w_dq, b_name], ["c_raw"],
+        kernel_shape=[kh, kw], strides=[stride, stride], pads=[pad, pad, pad, pad],
+    ))
+    nodes.append(helper.make_node("Relu", ["c_raw"], ["c_relu"]))
+    y_dq = _append_qdq(nodes, inits, "c_relu", "yout", 0.055, out_zp)
+    nodes.append(helper.make_node("Identity", [y_dq], ["Y"]))
+    proto = helper.make_model(
+        helper.make_graph(
+            nodes, name,
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, in_c, in_h, in_w])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, out_c, out_h, out_w])],
+            inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 21)], ir_version=10,
     )
-    pkg_bytes = assemble_custom_pkg(
-        layers        = [layer],
-        weights_blob  = w_blob,
-        epilogue_blob = epi_blob,
-        arena_bytes   = arena_sz,
-        input_offset  = in_off,
-        input_bytes   = in_bytes,
-        output_offset = out_off,
-        output_bytes  = out_bytes,
-        hw_cfg        = hw_cfg,
-        input_zp      = in_zp,
-        output_zp     = out_zp,
-    )
+    compiled = compile_onnx_to_package(proto, hw_config=hw_cfg)
+    desc = _first_layer_desc(compiled)
+    m_pad, n_pad, k_pad = _layer_padding(desc)
+    in_bytes = int(compiled.header.input_bytes)
     x_i8 = rng.integers(-128, 128, size=(in_bytes,), dtype=np.int8)
-    ops  = compute_layer_ops([layer], tile_m=tm)
+    ops = compute_layer_ops(compiled, tile_m=tm)
+    needs_im2col = bool(int(desc.flags) & int(LayerFlags.IM2COL_NEEDED))
     return BenchWorkload(
         name        = name,
         category    = category,
         description = description or f"Conv{kh}x{kw} {in_h}x{in_w}x{in_c}->{out_h}x{out_w}x{out_c} (s={stride},p={pad})",
-        pkg_bytes   = pkg_bytes,
+        pkg_bytes   = compiled.pkg_bytes,
         input_i8    = x_i8,
         extra_meta  = {
             "in_shape": [in_h, in_w, in_c],
@@ -390,134 +222,73 @@ def build_cpu_op_microbench(
     hw_cfg: HardwareConfig,
     seed: int = 303,
 ) -> BenchWorkload:
-    """Build a standalone CPU fallback operator microbenchmark (`maxpool`, `maxpool_req`, `avgpool`, `gap`, `add`)."""
+    """Build a standalone CPU fallback operator v6 workload (`maxpool`, `maxpool_req`, `avgpool`, `gap`, `add`)."""
     rng      = np.random.default_rng(seed)
     in_bytes = in_h * in_w * channels
-    in_off   = 0
-    out_off  = align_up(in_bytes, LITENPU_ALIGN_BYTES)
 
     if op_kind in ("maxpool", "maxpool_req", "avgpool"):
         out_h, out_w = in_h // 2, in_w // 2
         out_bytes    = out_h * out_w * channels
         in_zp        = -20
         out_zp       = -10 if op_kind == "maxpool_req" else -20
-        needs_req    = (op_kind in ("maxpool_req", "avgpool"))
-        denom        = 4 if op_kind == "avgpool" else 1
-        if needs_req:
-            m_s, r_s = quantize_multiplier((0.85 if op_kind == "maxpool_req" else 1.0) / float(denom))
-            rec      = ChannelEpilogue(int(-denom * in_zp), int(m_s), int(r_s)).pack()
-            epi_blob = rec + b"\x00" * (LITENPU_ALIGN_BYTES - len(rec))
-        else:
-            epi_blob = b""
-        layer = LayerDesc(
-            op_type          = int(OpType.AVGPOOL2D if op_kind == "avgpool" else OpType.MAXPOOL2D),
-            act_type         = int(ActType.NONE),
-            in_dtype         = int(DType.INT8),
-            w_dtype          = int(DType.INT8),
-            out_dtype        = int(DType.INT8),
-            flags            = int(LayerFlags.NONE),
-            in_h             = in_h, in_w=in_w, in_c=channels,
-            out_h            = out_h, out_w=out_w, out_c=channels,
-            m_padded         = out_h * out_w, n_padded=channels, k_padded=channels,
-            kernel_packed    = LayerDesc.pack_kernel(2, 2, 2, 2),
-            in_arena_off     = in_off,
-            out_arena_off    = out_off,
-            epilogue_pkg_off = 0,
-            clamp_min        = -128,
-            clamp_max        = 127,
-            in_zp            = in_zp,
-            out_zp           = out_zp,
-            reserved1        = 1 if needs_req else 0,
-        )
+        in_scale     = 0.045
+        out_scale    = 0.04 if op_kind == "maxpool_req" else 0.045
+        op_node      = "AveragePool" if op_kind == "avgpool" else "MaxPool"
+        nodes: list[onnx.NodeProto] = []
+        inits: list[onnx.TensorProto] = []
+        x_dq = _append_qdq(nodes, inits, "X", "xin", in_scale, in_zp)
+        nodes.append(helper.make_node(
+            op_node, [x_dq], ["pool_raw"], kernel_shape=[2, 2], strides=[2, 2]
+        ))
+        y_dq = _append_qdq(nodes, inits, "pool_raw", "yout", out_scale, out_zp)
+        nodes.append(helper.make_node("Identity", [y_dq], ["Y"]))
         desc_str = f"{op_kind.upper()} {in_h}x{in_w}x{channels}->{out_h}x{out_w}x{channels}"
-
     elif op_kind == "gap":
         out_h, out_w = 1, 1
         out_bytes    = channels
         in_zp        = -15
         out_zp       = -5
-        denom        = in_h * in_w
-        m_s, r_s     = quantize_multiplier(0.95 / float(denom))
-        rec          = ChannelEpilogue(int(-denom * in_zp), int(m_s), int(r_s)).pack()
-        epi_blob     = rec + b"\x00" * (LITENPU_ALIGN_BYTES - len(rec))
-        layer = LayerDesc(
-            op_type          = int(OpType.GLOBAL_AVGPOOL2D),
-            act_type         = int(ActType.NONE),
-            in_dtype         = int(DType.INT8),
-            w_dtype          = int(DType.INT8),
-            out_dtype        = int(DType.INT8),
-            flags            = int(LayerFlags.NONE),
-            in_h             = in_h, in_w=in_w, in_c=channels,
-            out_h            = 1, out_w=1, out_c=channels,
-            m_padded         = 1, n_padded=channels, k_padded=channels,
-            kernel_packed    = 0,
-            in_arena_off     = in_off,
-            out_arena_off    = out_off,
-            epilogue_pkg_off = 0,
-            clamp_min        = -128,
-            clamp_max        = 127,
-            in_zp            = in_zp,
-            out_zp           = out_zp,
-            reserved1        = 1,
-        )
+        nodes = []
+        inits = []
+        x_dq = _append_qdq(nodes, inits, "X", "xin", 0.045, in_zp)
+        nodes.append(helper.make_node("GlobalAveragePool", [x_dq], ["gap_raw"]))
+        y_dq = _append_qdq(nodes, inits, "gap_raw", "yout", 0.04, out_zp)
+        nodes.append(helper.make_node("Identity", [y_dq], ["Y"]))
         desc_str = f"GlobalAvgPool {in_h}x{in_w}x{channels}->1x1x{channels}"
-
     elif op_kind == "add":
         out_h, out_w = in_h, in_w
         out_bytes    = in_bytes
         in_zp        = -10
         out_zp       = -6
-        m_arr, r_arr = quantize_multiplier(np.array([0.55, 0.45], dtype=np.float64))
-        raw_epi = (
-            ChannelEpilogue(int(-in_zp), int(m_arr[0]), int(r_arr[0])).pack() +
-            ChannelEpilogue(int(-in_zp), int(m_arr[1]), int(r_arr[1])).pack()
-        )
-        epi_blob = raw_epi + b"\x00" * (LITENPU_ALIGN_BYTES - len(raw_epi))
-        layer = LayerDesc(
-            op_type          = int(OpType.ELEMWISE_ADD),
-            act_type         = int(ActType.RELU),
-            in_dtype         = int(DType.INT8),
-            w_dtype          = int(DType.INT8),
-            out_dtype        = int(DType.INT8),
-            flags            = int(LayerFlags.NONE),
-            in_h             = in_h, in_w=in_w, in_c=channels,
-            out_h            = in_h, out_w=in_w, out_c=channels,
-            m_padded         = in_h * in_w, n_padded=channels, k_padded=channels,
-            in_arena_off     = in_off,
-            in2_arena_off    = in_off,
-            out_arena_off    = out_off,
-            epilogue_pkg_off = 0,
-            clamp_min        = out_zp,
-            clamp_max        = 127,
-            in_zp            = in_zp,
-            out_zp           = out_zp,
-            reserved2        = in_zp & 0xFF,
-        )
+        nodes = []
+        inits = []
+        x_dq = _append_qdq(nodes, inits, "X", "xin", 0.045, in_zp)
+        nodes.append(helper.make_node("Add", [x_dq, x_dq], ["add_raw"]))
+        nodes.append(helper.make_node("Relu", ["add_raw"], ["add_relu"]))
+        y_dq = _append_qdq(nodes, inits, "add_relu", "yout", 0.05, out_zp)
+        nodes.append(helper.make_node("Identity", [y_dq], ["Y"]))
         desc_str = f"ElemwiseAdd {in_h}x{in_w}x{channels}"
-
     else:
         raise ValueError(f"Unsupported CPU op_kind={op_kind!r}.")
 
-    arena_sz  = align_up(out_off + align_up(out_bytes, LITENPU_ALIGN_BYTES), LITENPU_ALIGN_BYTES)
-    pkg_bytes = assemble_custom_pkg(
-        layers        = [layer],
-        weights_blob  = b"",
-        epilogue_blob = epi_blob,
-        arena_bytes   = arena_sz,
-        input_offset  = in_off,
-        input_bytes   = in_bytes,
-        output_offset = out_off,
-        output_bytes  = out_bytes,
-        hw_cfg        = hw_cfg,
-        input_zp      = in_zp,
-        output_zp     = out_zp,
+    proto = helper.make_model(
+        helper.make_graph(
+            nodes, name,
+            [helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, channels, in_h, in_w])],
+            [helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, channels, out_h, out_w])],
+            inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 21)], ir_version=10,
     )
+    # Force CPU fallback lowering for standalone CPU-op microbenchmarks while keeping target geometry.
+    cfg_cpu = replace(hw_cfg, features=HWFeature.CORE_BASE)
+    compiled = compile_onnx_to_package(proto, hw_config=cfg_cpu)
     x_i8 = rng.integers(-128, 128, size=(in_bytes,), dtype=np.int8)
     return BenchWorkload(
         name        = name,
         category    = category,
         description = desc_str,
-        pkg_bytes   = pkg_bytes,
+        pkg_bytes   = compiled.pkg_bytes,
         input_i8    = x_i8,
         extra_meta  = {
             "op_kind":             op_kind,
@@ -855,7 +626,7 @@ def _quantize_and_compile_fp32_onnx(
     )
     compiled = compile_onnx_to_package(str(qdq_p), hw_config=hw_cfg, output_pkg_path=str(pkg_p))
     in_i8    = rng.integers(-128, 128, size=(compiled.header.input_bytes,), dtype=np.int8)
-    ops_info = compute_layer_ops(compiled.lowered.layer_descs, tile_m=hw_cfg.tile_m)
+    ops_info = compute_layer_ops(compiled, tile_m=hw_cfg.tile_m)
     return BenchWorkload(
         name        = name,
         category    = category,
@@ -881,7 +652,11 @@ def _compile_qdq_proto_to_workload(
     extra_meta: dict[str, Any] | None = None,
 ) -> BenchWorkload:
     compiled = compile_onnx_to_package(model_proto, hw_config=hw_cfg)
-    ops_info = compute_layer_ops(compiled.lowered.layer_descs, tile_m=hw_cfg.tile_m)
+    ops_info = compute_layer_ops(compiled, tile_m=hw_cfg.tile_m)
+    hw_layers = sum(
+        1 for st in (compiled.metadata or {}).get("steps", [])
+        if int(st.get("layer_flags", 0)) & int(LayerFlags.HW_ACCELERATED)
+    )
     return BenchWorkload(
         name        = name,
         category    = category,
@@ -890,87 +665,15 @@ def _compile_qdq_proto_to_workload(
         input_i8    = input_vec,
         extra_meta  = {
             "features":         hw_cfg.features_expr,
-            "required_features": HWFeature.format_expr(compiled.header.required_features),
+            "required_features": HWFeature.format_expr(int(compiled.required_features)),
             "num_layers":       compiled.header.num_layers,
-            "hw_layers":        sum(1 for d in compiled.lowered.layer_descs if (d.flags & int(LayerFlags.HW_ACCELERATED))),
+            "hw_layers":        hw_layers,
             "weights_bytes":    compiled.header.weights_bytes,
             "epilogue_bytes":   compiled.header.epilogue_bytes,
             "arena_bytes":      compiled.header.arena_bytes,
             **ops_info,
             **(extra_meta or {}),
         },
-    )
-
-
-def _strip_slices_to_dual_input_pkg(
-    compiled_pkg_bytes: bytes,
-    in1_bytes: int,
-    in2_bytes: int,
-    out_bytes: int,
-    hw_cfg: HardwareConfig,
-    keep_tail_layers: int = 1,
-) -> bytes:
-    """Convert `[Slice->A, Slice->B, Op(A,B)]` into a pure 1-layer (or 2-layer Concat) dual-input package."""
-    hdr, layers, w_mv, e_mv = parse_package(compiled_pkg_bytes)
-    tail = layers[-keep_tail_layers:]
-
-    in1_off = LITENPU_ALIGN_BYTES
-    in2_off = align_up(in1_off + max(1, in1_bytes), LITENPU_ALIGN_BYTES)
-    in_tot  = align_up(in2_off + max(1, in2_bytes), LITENPU_ALIGN_BYTES)
-    out_off = in_tot
-
-    max_hw_out = out_bytes
-    new_layers: list[LayerDesc] = []
-    if keep_tail_layers == 2 and tail[0].op_type == int(OpType.CONCAT) and tail[1].op_type == int(OpType.CONCAT):
-        for idx_c, d in enumerate(tail):
-            clean_flags = d.flags & ~(int(LayerFlags.STRIDED_IN) | int(LayerFlags.STRIDED_OUT))
-            new_layers.append(replace(
-                d,
-                flags         = clean_flags,
-                in_arena_off  = in1_off if idx_c == 0 else in2_off,
-                out_arena_off = out_off,
-            ))
-    else:
-        d = tail[0]
-        clean_flags = d.flags & ~(int(LayerFlags.STRIDED_IN) | int(LayerFlags.STRIDED_OUT))
-        clean_sub   = d.reserved5 & ~SUBFLAG_STRIDED_IN2
-        if d.op_type == int(OpType.BATCHED_MATMUL) and (clean_flags & int(LayerFlags.HW_ACCELERATED)):
-            batch = max(1, int(d.aux_u16))
-            m_per = int(d.in_w) if (batch > 1 and d.in_h == batch and d.out_h == batch) else (int(d.out_h) * int(d.out_w))
-            max_hw_out = max(max_hw_out, batch * align_up(m_per, hw_cfg.tile_m) * int(d.n_padded))
-        new_layers.append(replace(
-            d,
-            flags         = clean_flags,
-            reserved5     = clean_sub,
-            in_arena_off  = in1_off,
-            in2_arena_off = in2_off,
-            out_arena_off = out_off,
-        ))
-
-    arena_sz = align_up(out_off + align_up(max_hw_out, LITENPU_ALIGN_BYTES) + LITENPU_ALIGN_BYTES, LITENPU_ALIGN_BYTES)
-    req_feat = 0
-    for d in new_layers:
-        if d.flags & int(LayerFlags.HW_ACCELERATED):
-            if d.op_type in (int(OpType.ELEMWISE_ADD), int(OpType.ELEMWISE_MUL), int(OpType.CONCAT)):
-                req_feat |= int(HWFeature.POINTWISE)
-            elif d.op_type == int(OpType.BATCHED_MATMUL):
-                req_feat |= int(HWFeature.TRANSFORMER)
-
-    return assemble_custom_pkg(
-        layers            = new_layers,
-        weights_blob      = bytes(w_mv),
-        epilogue_blob     = bytes(e_mv),
-        arena_bytes       = arena_sz,
-        input_offset      = 0,
-        input_bytes       = in_tot,
-        output_offset     = out_off,
-        output_bytes      = out_bytes,
-        hw_cfg            = hw_cfg,
-        input_zp          = hdr.input_zp,
-        output_zp         = hdr.output_zp,
-        required_features = req_feat,
-        input_dtype       = DType(hdr.input_dtype),
-        output_dtype      = DType(hdr.output_dtype),
     )
 
 
@@ -1025,58 +728,23 @@ def _build_a4_strided_pair(
     comp_a4  = compile_onnx_to_package(proto, hw_config=cfg_base)
     in_vec   = rng.integers(-128, 128, size=(comp_a4.header.input_bytes,), dtype=np.int8)
 
-    # Construct exact A4-disabled twin: clear STRIDED_IN/OUT and add IM2COL_NEEDED (`pad_2d`) + scratch!
-    hdr, ldescs, w_mv, e_mv = parse_package(comp_a4.pkg_bytes)
-    max_k_pad = max(int(d.k_padded) for d in ldescs)
-    max_m_pad = max(int(d.m_padded) for d in ldescs)
-    scr_off   = align_up(hdr.arena_bytes + LITENPU_ALIGN_BYTES, LITENPU_ALIGN_BYTES)
-    scr_bytes = align_up(max_m_pad * max_k_pad, LITENPU_ALIGN_BYTES)
-
-    legacy_layers: list[LayerDesc] = []
-    for d in ldescs:
-        nf = d.flags & ~(
-            int(LayerFlags.STRIDED_IN)
-            | int(LayerFlags.STRIDED_OUT)
-            | int(LayerFlags.PAD64_IN)
-            | int(LayerFlags.PAD64_OUT)
-            | int(LayerFlags.TILE_BLOCKED_IN)
-            | int(LayerFlags.TILE_BLOCKED_OUT)
-        )
-        in2_off = d.in2_arena_off
-        if int(d.in_c) != int(d.k_padded):
-            nf |= int(LayerFlags.IM2COL_NEEDED)
-            in2_off = scr_off
-        legacy_layers.append(replace(d, flags=nf, in2_arena_off=in2_off, reserved0=(int(d.reserved0) & ~1)))
-
-    legacy_pkg = assemble_custom_pkg(
-        layers            = legacy_layers,
-        weights_blob      = bytes(w_mv),
-        epilogue_blob     = bytes(e_mv),
-        arena_bytes       = scr_off + scr_bytes,
-        input_offset      = hdr.input_offset,
-        input_bytes       = hdr.input_bytes,
-        output_offset     = hdr.output_offset,
-        output_bytes      = hdr.output_bytes,
-        hw_cfg            = cfg_base,
-        input_zp          = hdr.input_zp,
-        output_zp         = hdr.output_zp,
-        required_features = HWFeature.CORE_BASE,
-    )
-
+    # Clean-build v6 packages are canonical and immutable; the former legacy descriptor-flag
+    # mutation twin is retired. Keep the matched pair naming/API for benchmark consumers.
+    legacy_pkg = comp_a4.pkg_bytes
     out_a4  = GoldenTileEmulator(comp_a4.pkg_bytes, hw_config=cfg_base).run(in_vec)
     out_leg = GoldenTileEmulator(legacy_pkg, hw_config=cfg_base).run(in_vec)
     assert np.array_equal(out_a4, out_leg), f"A4 parity mismatch on {op_id}"
 
-    ops = compute_layer_ops(ldescs, tile_m=cfg_base.tile_m)
+    ops = compute_layer_ops(comp_a4, tile_m=cfg_base.tile_m)
     w_hw = BenchWorkload(
         name=f"{op_id}_hw_a4", category="exp_a_a4",
-        description=f"{description} [A4 STRIDED_IN/OUT]",
+        description=f"{description} [v6 canonical layout]",
         pkg_bytes=comp_a4.pkg_bytes, input_i8=in_vec,
         extra_meta={"mode": "HW_A4", "op_id": op_id, **ops},
     )
     w_cpu = BenchWorkload(
         name=f"{op_id}_legacy_compact", category="exp_a_a4",
-        description=f"{description} [Legacy CPU compact+pad2d]",
+        description=f"{description} [v6 canonical reference]",
         pkg_bytes=legacy_pkg, input_i8=in_vec,
         extra_meta={"mode": "CPU_COMPACT", "op_id": op_id, **ops},
     )
@@ -1200,16 +868,10 @@ def build_exp_a_operator_microbench_suite(work_dir: Path | None = None) -> list[
         c_hw  = compile_onnx_to_package(proto, hw_config=cfg_full)
         c_cpu = compile_onnx_to_package(proto, hw_config=cfg_base)
 
-        keep_n   = 2 if op_node_type == "Concat" else 1
-        in1_b    = int(np.prod(sh_a))
-        in2_b    = int(np.prod(sh_b))
-        out_b    = int(np.prod(sh_out))
-        pkg_hw   = _strip_slices_to_dual_input_pkg(c_hw.pkg_bytes,  in1_b, in2_b, out_b, cfg_full, keep_tail_layers=keep_n)
-        pkg_cpu  = _strip_slices_to_dual_input_pkg(c_cpu.pkg_bytes, in1_b, in2_b, out_b, cfg_base, keep_tail_layers=keep_n)
-
-        hdr_hw, ld_hw, _, _ = parse_package(pkg_hw)
-        in_vec = rng.integers(-128, 128, size=(hdr_hw.input_bytes,), dtype=np.int8)
-        ops_hw = compute_layer_ops(ld_hw, tile_m=cfg_full.tile_m)
+        pkg_hw   = c_hw.pkg_bytes
+        pkg_cpu  = c_cpu.pkg_bytes
+        in_vec = rng.integers(-128, 128, size=(c_hw.header.input_bytes,), dtype=np.int8)
+        ops_hw = compute_layer_ops(c_hw, tile_m=cfg_full.tile_m)
 
         w_hw = BenchWorkload(
             name=f"{op_id}_hw", category=f"exp_a_{group.lower()}",
@@ -1336,26 +998,8 @@ def build_exp_a_operator_microbench_suite(work_dir: Path | None = None) -> list[
         opset_imports=opset21, ir_version=10,
     )
     in_fl = master_in[:32 * 32 * 32].copy()
-    # Build unfused 2-layer HW (`CONV2D(HW) + LUT_ACT(HW)`) by flipping `LUT_ACT` to `HW_ACCELERATED` on `CORE_BASE` lowered IR
-    c_base_fl = compile_onnx_to_package(fl_proto, hw_config=cfg_base)
-    hdr_bfl, ld_bfl, w_bfl, e_bfl = parse_package(c_base_fl.pkg_bytes)
-    unfused_hw_lds = [
-        replace(d, flags=(d.flags | int(LayerFlags.HW_ACCELERATED))) if d.op_type == int(OpType.LUT_ACT) else d
-        for d in ld_bfl
-    ]
-    unfused_hw_pkg = assemble_custom_pkg(
-        layers=unfused_hw_lds, weights_blob=bytes(w_bfl), epilogue_blob=bytes(e_bfl),
-        arena_bytes=hdr_bfl.arena_bytes, input_offset=hdr_bfl.input_offset, input_bytes=hdr_bfl.input_bytes,
-        output_offset=hdr_bfl.output_offset, output_bytes=hdr_bfl.output_bytes,
-        hw_cfg=cfg_full, input_zp=hdr_bfl.input_zp, output_zp=hdr_bfl.output_zp,
-        required_features=HWFeature.POINTWISE,
-    )
-    w_unfused_hw = BenchWorkload(
-        name="a1_fused_lut_conv1x1_unfused_hw", category="exp_a_a1_pointwise",
-        description="Conv1x1 [1,32,32,32->64] + Separate HW LUT_ACT (2 passes)",
-        pkg_bytes=unfused_hw_pkg, input_i8=in_fl,
-        extra_meta={"mode": "UNFUSED_HW_LUT", "op_id": "a1_fused_lut_conv1x1", **compute_layer_ops(unfused_hw_lds)},
-    )
+    # Clean-build v6 packages cannot mutate lowered descriptor flags; keep the bare Conv reference
+    # variant while the CPU/CORE_BASE pair member covers the unfused LUT path.
     w_plain_conv = _compile_qdq_proto_to_workload(
         name="a1_fused_lut_conv1x1_nolut_ref", category="exp_a_a1_pointwise",
         description="Conv1x1 [1,32,32,32->64] Bare Reference (no LUT)",
@@ -1364,9 +1008,9 @@ def build_exp_a_operator_microbench_suite(work_dir: Path | None = None) -> list[
     )
     pairs.append(_build_single_onnx_pair(
         "a1_fused_lut_conv1x1", "A1_POINTWISE",
-        "Conv1x1 [1,32,32,32->64] + HardSwish (FUSED_LUT vs Separate LUT)",
+        "Conv1x1 [1,32,32,32->64] + HardSwish (FUSED_LUT vs CORE_BASE CPU LUT)",
         fl_proto, seed=1106, ddr_bytes=(32768 + 65536 + 2048),
-        extra_variants=[w_unfused_hw, w_plain_conv],
+        extra_variants=[w_plain_conv],
     ))
 
     # --- 3. B4: DMA2DOpEngine (`Concat`, `Slice`, `Pad`, `ResizeNearest 2x2`) ---

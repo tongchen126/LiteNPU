@@ -62,8 +62,25 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
   - `driver/common/litenpu_plan_validator.c` remains pure validation/reloc apply
     (no layout-transform references, layout/stride/tail/quant derivation helpers, or
     compiler/lowering includes);
+  - `driver/common/litenpu_plan_loader.c` and
+    `driver/include/internal/litenpu_plan_loader.h` stay pure v6 load/view/binding
+    code (no layout/stride/tail/quant/geometry derivation helpers, layout transforms,
+    or compiler/lowering includes);
   - mock plan metadata must emit `hardware_overlap_measured=False`, and no
     production/harness/tool source may claim `hardware_overlap_measured=True`.
+* Phase 4 clean-build v6-only rules (production code/config prefixes only; tests,
+  negative fixtures, historical docs, and build artifacts excluded):
+  - reject reintroduction of the removed package ABI range constant/token
+    `LITENPU_PKG_ABI_VERSION_MIN`/`PKG_ABI_VERSION_MIN`/`pkg_abi_version_min`;
+  - reject removed v5 package acceptance/reader/serializer symbols, types, and
+    generated-layout macros (`PackageHeader`, `serialize_package`,
+    `package_trailer_*`, `package_expected_bytes`, `*_package_io_bindings`,
+    `litenpu_pkg_layout64`, `litenpu_pkg_header_t`, `litenpu_layer_desc_t`,
+    `litenpu_pkg_io_binding_t`, `LITENPU_PKG_HEADER_BYTES`,
+    `LITENPU_LAYER_DESC_BYTES`, `LITENPU_PKG_IO_BINDING_BYTES`); comments,
+    docstrings, and the internal lowering `LayerDesc` dataclass name remain allowed;
+  - `compiler/emulator.py` remains a clean-room oracle with no imports of
+    plan/layout/pass/emitter/packer/diagnostics/driver modules.
 
 Baseline exceptions live in `tools/architecture_baseline.json`. Every exception is
 matched by `(rule, path, match)` (no line numbers), so unrelated edits do not churn
@@ -102,6 +119,30 @@ COMPILER_FORBIDDEN_PREFIXES = (
     "litenpu.test",
     "litenpu.bench",
     "litenpu.software",
+    "litenpu.soc",
+    "litenpu.frontend",
+)
+
+EMULATOR_REL = "compiler/emulator.py"
+ORACLE_FORBIDDEN_PREFIXES = (
+    "litenpu.driver",
+    "litenpu.adapters",
+    "litenpu.targets",
+    "litenpu.test",
+    "litenpu.bench",
+    "litenpu.software",
+    "litenpu.compiler.plan_ir",
+    "litenpu.compiler.plan_emitter",
+    "litenpu.compiler.plan_builder",
+    "litenpu.compiler.plan_payload",
+    "litenpu.compiler.plan_schema",
+    "litenpu.compiler.layout_normalize",
+    "litenpu.compiler.lowering",
+    "litenpu.compiler.lowering_context",
+    "litenpu.compiler.lowering_passes",
+    "litenpu.compiler.passes",
+    "litenpu.compiler.packer",
+    "litenpu.compiler.compiler_diagnostics",
 )
 
 TARGETS_FORBIDDEN_DEPENDENCY_PREFIXES = (
@@ -295,6 +336,7 @@ _REMOVED_LEGACY_PATH_PREFIXES = (
     "software/src/",
     "test/baremetal_lxsl/",
     "test/profiling/families/",
+    "test/pkg_compiler/",
 )
 _REMOVED_LEGACY_PATH_FILES = frozenset({
     "deploy/legacy_lxsl.py",
@@ -303,6 +345,8 @@ _REMOVED_LEGACY_PATH_FILES = frozenset({
     "driver/backends/backend_linux_uio.c",
     "driver/backends/backend_pcie.c",
     "test/c_fixtures/embedded_model_smoke.c",
+    "test/c_fixtures/pkg_header_check.c",
+    "test/test_runtime_u6.py",
     "test/profiling/c_sw.py",
     "test/profiling/driver_probe.c",
     "test/profiling/driver_probe.py",
@@ -388,16 +432,34 @@ PHASE3A_APPROVED_PYTHON_RELS = frozenset({
     "compiler/plan_builder.py",
     "compiler/layout_normalize.py",
     "compiler/_plan_contract_gen.py",
+    # Phase 4 explicit pass pipeline / normalized IR / emitter / diagnostics modules.
+    "compiler/lowering_context.py",
+    "compiler/plan_ir.py",
+    "compiler/plan_emitter.py",
+    "compiler/compiler_diagnostics.py",
+    "compiler/passes/__init__.py",
+    "compiler/passes/arena_plan.py",
+    "compiler/passes/concat_slice.py",
+    "compiler/passes/entry_binding.py",
+    "compiler/passes/fallback_diagnostics.py",
+    "compiler/passes/layout_normalize.py",
+    "compiler/passes/pad_elimination.py",
+    "compiler/passes/pipeline.py",
+    "compiler/passes/program_emit.py",
+    "compiler/passes/transpose.py",
+    "compiler/passes/weight_plan.py",
 })
 PHASE3A_APPROVED_C_RELS = frozenset({
     "driver/common/litenpu_layout.c",
     "driver/common/litenpu_plan_validator.c",
+    "driver/common/litenpu_plan_loader.c",
 })
 PHASE3A_APPROVED_HEADER_RELS = frozenset({
     "driver/include/internal/litenpu_plan.h",
     "driver/include/internal/litenpu_reloc.h",
     "driver/include/internal/litenpu_layout.h",
     "driver/include/internal/litenpu_plan_contract_gen.h",
+    "driver/include/internal/litenpu_plan_loader.h",
 })
 PHASE3A_APPROVED_LAYOUT_PLAN_RELS = (
     PHASE3A_APPROVED_PYTHON_RELS
@@ -407,6 +469,12 @@ PHASE3A_APPROVED_LAYOUT_PLAN_RELS = (
 PHASE3A_LAYOUT_C_REL = "driver/common/litenpu_layout.c"
 PHASE3A_LAYOUT_HEADER_REL = "driver/include/internal/litenpu_layout.h"
 PHASE3A_VALIDATOR_C_REL = "driver/common/litenpu_plan_validator.c"
+PHASE4_LOADER_C_REL = "driver/common/litenpu_plan_loader.c"
+PHASE4_LOADER_HEADER_REL = "driver/include/internal/litenpu_plan_loader.h"
+PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS = frozenset({
+    PHASE4_LOADER_C_REL,
+    PHASE4_LOADER_HEADER_REL,
+})
 PHASE3A_MOCK_PLAN_RUNTIME_REL = "test/harness/mock_plan_runtime.py"
 PHASE3A_PYTHON_LAYOUT_OWNER_RELS = frozenset({"compiler/layout_normalize.py"})
 
@@ -500,6 +568,41 @@ _OVERLAP_TRUE_RE = re.compile(
 _OVERLAP_FALSE_RE = re.compile(
     r"""(?:["']hardware_overlap_measured["']|\bhardware_overlap_measured\b)"""
     r"""\s*\]?\s*(?::|=)\s*(?:False|false)\b"""
+)
+
+# Phase 4 Clean-Build v6-Only Static Rules ---------------------------------------------------------
+
+_PHASE4_V6_ONLY_SCAN_PREFIXES = (
+    "compiler/", "core/", "soc/", "software/", "driver/", "frontend/",
+    "adapters/", "targets/", "deploy/", "bench/", "demo/", "tools/",
+    "spec/", "firmware/",
+)
+_PHASE4_V6_ONLY_ROOT_FILES = frozenset({
+    "common.py", "setup.py", "__init__.py", "pyproject.toml",
+})
+_PHASE4_V6_ONLY_SCAN_SUFFIXES = frozenset({
+    ".py", ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".sh", ".mk", ".ld",
+    ".toml", ".json", ".yaml", ".yml",
+})
+_PHASE4_V6_ONLY_EXCLUDED_PREFIXES = (
+    "test/", "doc/", "docs/", "build/",
+)
+_LEGACY_VERSION_MIN_RE = re.compile(
+    r"\b(?:(?:LITENPU_)?PKG_ABI_VERSION_MIN(?:_SUPPORTED)?|pkg_abi_version_min)\b"
+)
+_LEGACY_V5_PACKAGE_SURFACE_RE = re.compile(
+    r"\b(?:PackageHeader|serialize_package|package_trailer_layout|"
+    r"package_expected_bytes|package_trailer_offset|"
+    r"pack_package_io_bindings|unpack_package_io_bindings|"
+    r"litenpu_pkg_layout64|litenpu_pkg_header_t|litenpu_layer_desc_t|"
+    r"litenpu_pkg_io_binding_t|LITENPU_PKG_HEADER_BYTES|"
+    r"LITENPU_LAYER_DESC_BYTES|LITENPU_PKG_IO_BINDING_BYTES)\b"
+)
+# The opaque forward typedef retained only as a compile placeholder for legacy
+# cmd_builder prototypes is not a v5 layout/reader use; any real definition or
+# field/parameter use of `litenpu_layer_desc_t` remains rejected.
+_OPAQUE_LEGACY_LAYER_FWD_TYPEDEF_RE = re.compile(
+    r"^\s*typedef\s+struct\s+[A-Za-z_][A-Za-z0-9_]*\s+litenpu_layer_desc_t\s*;\s*$"
 )
 
 
@@ -790,6 +893,21 @@ def _scan_python_import_rules(rel_path: str, line: int, raw_target: str, canon_t
                 symbol=canon_target,
                 message=f"production package must not import test modules: {raw_target!r}",
             ))
+
+    if rel_path == EMULATOR_REL:
+        matched_oracle = _module_matches_prefix(canon_target, ORACLE_FORBIDDEN_PREFIXES)
+        if matched_oracle:
+            out.append(Violation(
+                rule="oracle_independence_import",
+                path=rel_path,
+                line=line,
+                symbol=canon_target,
+                message=(
+                    "clean-room v6 oracle compiler/emulator.py must not import "
+                    f"plan/layout/pass/emitter/packer/diagnostics/runtime module "
+                    f"{raw_target!r} ({matched_oracle})"
+                ),
+            ))
     return out
 
 
@@ -817,8 +935,25 @@ def scan_python_source(
                 canon = _canonical_module(raw)
                 findings.extend(_scan_python_import_rules(rel_path, node.lineno, raw, canon))
         elif isinstance(node, ast.ImportFrom):
-            for raw, canon in _resolve_import_from_targets(rel_path, node):
+            resolved = _resolve_import_from_targets(rel_path, node)
+            for raw, canon in resolved:
                 findings.extend(_scan_python_import_rules(rel_path, node.lineno, raw, canon))
+            if rel_path == EMULATOR_REL and resolved:
+                base_canon = resolved[0][1]
+                if _module_matches_prefix(base_canon, ORACLE_FORBIDDEN_PREFIXES) is None:
+                    for alias in node.names:
+                        if alias.name == "*":
+                            continue
+                        alias_canon = (
+                            f"{base_canon}.{alias.name}" if base_canon else alias.name
+                        )
+                        if _module_matches_prefix(alias_canon, ORACLE_FORBIDDEN_PREFIXES):
+                            findings.extend(_scan_python_import_rules(
+                                rel_path,
+                                node.lineno,
+                                f"{node.module or ''}.{alias.name}".lstrip("."),
+                                alias_canon,
+                            ))
         elif isinstance(node, ast.Call):
             target_str: str | None = None
             is_dynamic_import = False
@@ -1599,10 +1734,13 @@ def scan_layout_primitive_ownership(rel_path: str, text: str) -> list[Violation]
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
-def scan_validator_no_layout_derivation(rel_path: str, text: str) -> list[Violation]:
-    """Enforce pure validation/reloc apply discipline in the Phase 3A plan validator."""
-    if rel_path != PHASE3A_VALIDATOR_C_REL:
-        return []
+def _scan_no_layout_derivation(
+    rel_path: str,
+    text: str,
+    *,
+    rule: str,
+    subject: str,
+) -> list[Violation]:
     findings: list[Violation] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         match = _INCLUDE_RE.match(line)
@@ -1618,12 +1756,12 @@ def scan_validator_no_layout_derivation(rel_path: str, text: str) -> list[Violat
             or "layout_normalize" in lower
         ):
             findings.append(Violation(
-                rule="validator_layout_derivation",
+                rule=rule,
                 path=rel_path,
                 line=lineno,
                 symbol=inc,
                 message=(
-                    "ExecutionPlan validator must not include compiler/lowering "
+                    f"{subject} must not include compiler/lowering "
                     f"headers {inc!r}"
                 ),
             ))
@@ -1635,20 +1773,45 @@ def scan_validator_no_layout_derivation(rel_path: str, text: str) -> list[Violat
         for match in _VALIDATOR_FORBIDDEN_DERIVE_RE.finditer(line):
             symbols.setdefault(
                 match.group(0),
-                "forbidden layout/stride/tail/quant derivation helper",
+                "forbidden layout/stride/tail/quant/geometry derivation helper",
             )
         for symbol, reason in sorted(symbols.items()):
             findings.append(Violation(
-                rule="validator_layout_derivation",
+                rule=rule,
                 path=rel_path,
                 line=lineno,
                 symbol=symbol,
                 message=(
-                    "driver/common/litenpu_plan_validator.c must stay pure validation/"
-                    f"reloc application without runtime layout derivation ({reason}: {symbol!r})"
+                    f"{subject} must stay pure validation/view/binding without "
+                    f"deriving or rewriting layout/stride/tail/quant/geometry "
+                    f"({reason}: {symbol!r})"
                 ),
             ))
     return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_validator_no_layout_derivation(rel_path: str, text: str) -> list[Violation]:
+    """Enforce pure validation/reloc apply discipline in the Phase 3A plan validator."""
+    if rel_path != PHASE3A_VALIDATOR_C_REL:
+        return []
+    return _scan_no_layout_derivation(
+        rel_path,
+        text,
+        rule="validator_layout_derivation",
+        subject="driver/common/litenpu_plan_validator.c",
+    )
+
+
+def scan_loader_no_layout_derivation(rel_path: str, text: str) -> list[Violation]:
+    """Enforce pure v6 load/view/binding discipline in the Phase 4 package loader."""
+    if rel_path not in PHASE4_LOADER_NO_LAYOUT_DERIVATION_RELS:
+        return []
+    return _scan_no_layout_derivation(
+        rel_path,
+        text,
+        rule="loader_layout_derivation",
+        subject="v6 package loader",
+    )
 
 
 def _python_overlap_false_metadata_present(text: str) -> bool:
@@ -1725,6 +1888,219 @@ def scan_mock_hardware_overlap_claim(rel_path: str, text: str) -> list[Violation
     return sorted(set(findings), key=lambda v: v.sort_key())
 
 
+def is_phase4_v6_only_scan_target(rel_path: str) -> bool:
+    """Return True for production code/config covered by Phase 4 v6-only bans.
+
+    Tests (including negative fixtures that deliberately craft v4/v5 headers),
+    historical `doc/`/`docs/`, package README/AGENTS prose, and build artifacts
+    stay outside this content scan.
+    """
+    if rel_path in (SELF_REL, BASELINE_REL_POSIX):
+        return False
+    if rel_path in _PHASE4_V6_ONLY_ROOT_FILES:
+        return True
+    if rel_path.startswith(_PHASE4_V6_ONLY_EXCLUDED_PREFIXES):
+        return False
+    if not rel_path.startswith(_PHASE4_V6_ONLY_SCAN_PREFIXES):
+        return False
+    path = Path(rel_path)
+    if path.name == "Makefile":
+        return True
+    return path.suffix.lower() in _PHASE4_V6_ONLY_SCAN_SUFFIXES
+
+
+def _phase4_v6_only_match_violations(
+    rel_path: str, line: int, text: str
+) -> list[Violation]:
+    findings: list[Violation] = []
+    for match in _LEGACY_VERSION_MIN_RE.finditer(text):
+        symbol = match.group(0)
+        findings.append(Violation(
+            rule="legacy_pkg_abi_version_min",
+            path=rel_path,
+            line=line,
+            symbol=symbol,
+            message=(
+                "clean-build v6-only rule: removed package ABI range constant/token "
+                f"{symbol!r} must not be reintroduced"
+            ),
+        ))
+    for match in _LEGACY_V5_PACKAGE_SURFACE_RE.finditer(text):
+        symbol = match.group(0)
+        findings.append(Violation(
+            rule="legacy_v5_package_surface",
+            path=rel_path,
+            line=line,
+            symbol=symbol,
+            message=(
+                "clean-build v6-only rule: removed v5 package reader/serializer/type/"
+                f"layout surface {symbol!r} must not be reintroduced in production code"
+            ),
+        ))
+    return findings
+
+
+def _python_docstring_value_ids(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        ):
+            body = getattr(node, "body", [])
+            if not body or not isinstance(body[0], ast.Expr):
+                continue
+            value = body[0].value
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                ids.add(id(value))
+    return ids
+
+
+def _scan_phase4_v6_only_python(
+    rel_path: str, text: str, tree: ast.AST
+) -> list[Violation]:
+    findings: list[Violation] = []
+    docstring_ids = _python_docstring_value_ids(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            findings.extend(_phase4_v6_only_match_violations(
+                rel_path, int(getattr(node, "lineno", 1) or 1), node.id
+            ))
+        elif isinstance(node, ast.Attribute):
+            findings.extend(_phase4_v6_only_match_violations(
+                rel_path, int(getattr(node, "lineno", 1) or 1), node.attr
+            ))
+        elif isinstance(node, ast.arg):
+            findings.extend(_phase4_v6_only_match_violations(
+                rel_path, int(getattr(node, "lineno", 1) or 1), node.arg
+            ))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            findings.extend(_phase4_v6_only_match_violations(
+                rel_path, int(getattr(node, "lineno", 1) or 1), node.name
+            ))
+        elif isinstance(node, ast.alias):
+            alias_line = int(getattr(node, "lineno", 1) or 1)
+            findings.extend(_phase4_v6_only_match_violations(
+                rel_path, alias_line, node.name
+            ))
+            if node.asname:
+                findings.extend(_phase4_v6_only_match_violations(
+                    rel_path, alias_line, node.asname
+                ))
+        elif isinstance(node, ast.keyword) and node.arg:
+            findings.extend(_phase4_v6_only_match_violations(
+                rel_path, int(getattr(node, "lineno", 1) or 1), node.arg
+            ))
+        elif isinstance(node, ast.Global):
+            line = int(getattr(node, "lineno", 1) or 1)
+            for name in node.names:
+                findings.extend(_phase4_v6_only_match_violations(rel_path, line, name))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if id(node) in docstring_ids:
+                continue
+            value = node.value
+            base_line = int(getattr(node, "lineno", 1) or 1)
+            match_hits: list[tuple[int, str, str, str]] = []
+            for match in _LEGACY_VERSION_MIN_RE.finditer(value):
+                match_hits.append(("legacy_pkg_abi_version_min", "version_min", match.group(0), value[:match.start()]))
+            for match in _LEGACY_V5_PACKAGE_SURFACE_RE.finditer(value):
+                match_hits.append(("legacy_v5_package_surface", "v5_surface", match.group(0), value[:match.start()]))
+            for rule, kind, symbol, prefix_text in match_hits:
+                line = base_line + prefix_text.count("\n")
+                if kind == "version_min":
+                    message = (
+                        "clean-build v6-only rule: removed package ABI range "
+                        f"constant/token {symbol!r} must not be reintroduced"
+                    )
+                else:
+                    message = (
+                        "clean-build v6-only rule: removed v5 package reader/serializer/"
+                        f"type/layout surface {symbol!r} must not be reintroduced in production code"
+                    )
+                findings.append(Violation(
+                    rule=rule,
+                    path=rel_path,
+                    line=line,
+                    symbol=symbol,
+                    message=message,
+                ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def _strip_hash_comments(text: str) -> str:
+    """Blank `#` comments outside quotes while preserving line/column positions."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    quote: str | None = None
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if quote is None:
+            if ch in ('"', "'"):
+                quote = ch
+                out.append(ch)
+                i += 1
+                continue
+            if ch == "#":
+                j = text.find("\n", i)
+                if j < 0:
+                    out.append(" " * (n - i))
+                    i = n
+                else:
+                    out.append(" " * (j - i))
+                    i = j
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        if ch == "\\" and quote == '"' and i + 1 < n:
+            out.append(nxt if nxt not in ("\n", "\r") else " ")
+            i += 2
+            continue
+        if ch == quote:
+            quote = None
+        i += 1
+    return "".join(out)
+
+
+def _scan_phase4_v6_only_text(rel_path: str, stripped: str) -> list[Violation]:
+    findings: list[Violation] = []
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        scan_line = line
+        if rel_path.endswith((".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".ld")):
+            if _OPAQUE_LEGACY_LAYER_FWD_TYPEDEF_RE.match(line):
+                scan_line = line.replace(
+                    "litenpu_layer_desc_t", "OPAQUE_FORWARD_DECL"
+                )
+        findings.extend(_phase4_v6_only_match_violations(rel_path, lineno, scan_line))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_phase4_v6_only_references(
+    rel_path: str,
+    text: str,
+    *,
+    tree: ast.AST | None = None,
+) -> list[Violation]:
+    """Forbid removed v5 package surfaces and ABI-min accept range in production code."""
+    if not is_phase4_v6_only_scan_target(rel_path):
+        return []
+    suffix = Path(rel_path).suffix.lower()
+    if suffix == ".py":
+        if tree is None:
+            try:
+                tree = ast.parse(text, filename=rel_path)
+            except SyntaxError:
+                return []
+        return _scan_phase4_v6_only_python(rel_path, text, tree)
+    if rel_path.endswith((".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".ld")):
+        return _scan_phase4_v6_only_text(
+            rel_path, _strip_c_comments_and_strings(text)
+        )
+    return _scan_phase4_v6_only_text(rel_path, _strip_hash_comments(text))
+
+
 def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[Violation]:
     """Dispatch C/C++ boundary checks based on the repo-relative path."""
     findings: list[Violation] = []
@@ -1743,6 +2119,7 @@ def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[V
     if Path(rel_path).suffix in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
         findings.extend(scan_layout_primitive_ownership(rel_path, text))
         findings.extend(scan_validator_no_layout_derivation(rel_path, text))
+        findings.extend(scan_loader_no_layout_derivation(rel_path, text))
         findings.extend(scan_phase3a_dynamic_dispatch(rel_path, text))
     return findings
 
@@ -2016,6 +2393,8 @@ _IMPORT_SCAN_TOKENS = {
 
 
 def _python_import_scan_needed(rel_path: str, text: str) -> bool:
+    if rel_path == EMULATOR_REL:
+        return True
     parts = Path(rel_path).parts
     top = parts[0] if parts else ""
     if top == "compiler":
@@ -2064,6 +2443,7 @@ def check_repo(
 
         parsed_tree: ast.AST | None = None
         parse_failed: Violation | None = None
+        need_phase4_v6_only = is_phase4_v6_only_scan_target(rel)
         if suffix == ".py":
             need_import = _python_import_scan_needed(rel, text)
             need_phase3a_dynamic = is_phase3a_approved_layout_plan_module(rel)
@@ -2071,7 +2451,12 @@ def check_repo(
                 not rel.startswith(_SOURCE_LIST_SKIP_PREFIXES)
                 and bool(source_list_prefilter.search(text))
             )
-            if need_import or need_source_list or need_phase3a_dynamic:
+            if (
+                need_import
+                or need_source_list
+                or need_phase3a_dynamic
+                or need_phase4_v6_only
+            ):
                 try:
                     parsed_tree = ast.parse(text, filename=rel)
                 except SyntaxError as exc:
@@ -2082,7 +2467,7 @@ def check_repo(
                         symbol="syntax",
                         message=f"unable to parse Python source: {exc.msg}",
                     )
-            if need_import or need_phase3a_dynamic:
+            if need_import or need_phase3a_dynamic or need_phase4_v6_only:
                 if parse_failed is not None:
                     findings.append(parse_failed)
                 else:
@@ -2101,6 +2486,11 @@ def check_repo(
             findings.extend(scan_layout_primitive_ownership(rel, text))
         if suffix in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
             findings.extend(scan_c_source(rel, text, root=root))
+
+        if need_phase4_v6_only:
+            findings.extend(scan_phase4_v6_only_references(
+                rel, text, tree=parsed_tree
+            ))
 
         if is_phase3a_source_scan_target(rel):
             findings.extend(scan_legacy_hardware_template_markers(rel, text))
