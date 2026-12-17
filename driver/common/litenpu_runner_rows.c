@@ -93,6 +93,7 @@ int ltr_resolve_row_layout(
     }
     litenpu_drv_memzero(out, sizeof(*out));
     if (info->byte_size == 0u) {
+        out->resolved = true;
         return LITENPU_OK;
     }
     loaded = &rt->loaded;
@@ -183,8 +184,104 @@ int ltr_resolve_row_layout(
     if (!found) {
         return LITENPU_ERR_BAD_PLAN;
     }
+    chosen.resolved = true;
     *out = chosen;
     return LITENPU_OK;
+}
+
+int ltr_resolve_row_layout_cached(
+    const litenpu_rt_model_t *rt,
+    const litenpu_io_info_t  *info,
+    uint8_t                   owner_class,
+    ltr_io_cache_t           *cache,
+    ltr_row_layout_t         *out)
+{
+    int rc;
+
+    if (out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (cache != NULL && cache->layout.resolved) {
+        *out = cache->layout;
+        return LITENPU_OK;
+    }
+    rc = ltr_resolve_row_layout(rt, info, owner_class, out);
+    if (rc == LITENPU_OK && cache != NULL) {
+        cache->layout = *out;
+        cache->layout.resolved = true;
+    }
+    return rc;
+}
+
+int ltr_prepack_meta_cached(
+    const litenpu_io_info_t *info,
+    ltr_io_cache_t          *cache,
+    bool                    *requires_out,
+    uint32_t                *storage_bytes_out,
+    uint32_t                *rows_out,
+    uint32_t                *channels_out)
+{
+    uint32_t storage = 0u;
+    uint32_t rows    = 0u;
+    uint32_t ch      = 0u;
+    bool     requires;
+
+    if (info == NULL) {
+        return -1;
+    }
+    requires = litenpu_io_requires_prepack(info);
+    if (requires_out != NULL) {
+        *requires_out = requires;
+    }
+    if (storage_bytes_out != NULL) {
+        *storage_bytes_out = info->byte_size;
+    }
+    if (rows_out != NULL) {
+        *rows_out = 0u;
+    }
+    if (channels_out != NULL) {
+        *channels_out = 0u;
+    }
+    if (!requires) {
+        return 0;
+    }
+    if (cache != NULL && cache->prepack.storage_bytes != 0u) {
+        if (storage_bytes_out != NULL) {
+            *storage_bytes_out = cache->prepack.storage_bytes;
+        }
+        if (rows_out != NULL) {
+            *rows_out = cache->prepack.rows;
+        }
+        if (channels_out != NULL) {
+            *channels_out = cache->prepack.channels;
+        }
+        return 0;
+    }
+    if (litenpu_io_storage_bytes(info, &storage) != 0 || storage == 0u) {
+        return -1;
+    }
+    if (litenpu_io_logical_rows(info, &rows) != 0 || rows == 0u) {
+        return -1;
+    }
+    ch = litenpu_io_logical_channels(info);
+    if (ch == 0u) {
+        return -1;
+    }
+    if (cache != NULL) {
+        cache->prepack.storage_bytes = storage;
+        cache->prepack.rows          = rows;
+        cache->prepack.channels      = ch;
+    }
+    if (storage_bytes_out != NULL) {
+        *storage_bytes_out = storage;
+    }
+    if (rows_out != NULL) {
+        *rows_out = rows;
+    }
+    if (channels_out != NULL) {
+        *channels_out = ch;
+    }
+    return 0;
 }
 
 int ltr_row_span_bytes(

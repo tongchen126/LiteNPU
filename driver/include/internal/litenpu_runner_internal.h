@@ -32,7 +32,23 @@ typedef struct {
     uint8_t  layout_kind;
     uint8_t  dtype;
     bool     found;
+    bool     resolved; /* Cached resolution completed (layout valid, including zero-size IO). */
 } ltr_row_layout_t;
+
+/*
+ * Per-runner, model-immutable IO metadata cache entry. An input is either a
+ * v6 channel-prepack input (using `prepack` geometry) or a row-layout input
+ * (using `layout`); outputs always use `layout`. The union keeps the per-IO
+ * cache footprint at 20 bytes.
+ */
+typedef union {
+    ltr_row_layout_t layout;
+    struct {
+        uint32_t storage_bytes;
+        uint32_t rows;
+        uint32_t channels;
+    } prepack;
+} ltr_io_cache_t;
 
 uint64_t ltr_udiv64(uint64_t num, uint64_t den);
 
@@ -42,6 +58,44 @@ int ltr_resolve_row_layout(
     const litenpu_io_info_t  *info,
     uint8_t                   owner_class,
     ltr_row_layout_t         *out);
+
+/* Cached resolver: fills `cache` on first valid use; warm hits avoid the full
+ * sequential tensor-descriptor scan. Model/plan metadata is immutable for the
+ * runner/model lifetime, so entries are never invalidated after fill. */
+int ltr_resolve_row_layout_cached(
+    const litenpu_rt_model_t *rt,
+    const litenpu_io_info_t  *info,
+    uint8_t                   owner_class,
+    ltr_io_cache_t           *cache,
+    ltr_row_layout_t         *out);
+
+/* Cached v6 input prepack metadata (requires/prepack_kind, storage bytes,
+ * logical rows/channels). Returns 0 on success, -1 on invalid package metadata
+ * (matching the `litenpu_io_*` wrapper convention). */
+int ltr_prepack_meta_cached(
+    const litenpu_io_info_t *info,
+    ltr_io_cache_t          *cache,
+    bool                    *requires_out,
+    uint32_t                *storage_bytes_out,
+    uint32_t                *rows_out,
+    uint32_t                *channels_out);
+
+/* Internal immutable metadata / cached prepack accessors used by session IO. */
+const litenpu_io_info_t *ltr_runner_input_info(
+    const litenpu_runner_t *runner,
+    uint32_t                idx);
+
+const litenpu_io_info_t *ltr_runner_output_info(
+    const litenpu_runner_t *runner,
+    uint32_t                idx);
+
+int ltr_runner_input_prepack_meta(
+    litenpu_runner_t *runner,
+    uint32_t          idx,
+    bool             *requires_out,
+    uint32_t         *storage_bytes_out,
+    uint32_t         *rows_out,
+    uint32_t         *channels_out);
 
 /* Byte span of the resolved rows (full physical row-padded span when requested). */
 int ltr_row_span_bytes(

@@ -45,7 +45,7 @@ typedef enum {
 #define LITENPU_POOL_CONTEXT_SLOT_BYTES        5184u
 #endif
 #ifndef LITENPU_POOL_SESSION_SLOT_BYTES
-#define LITENPU_POOL_SESSION_SLOT_BYTES        32768u
+#define LITENPU_POOL_SESSION_SLOT_BYTES        32832u
 #endif
 #ifndef LITENPU_POOL_MODEL_SLOT_BYTES
 #define LITENPU_POOL_MODEL_SLOT_BYTES          3776u
@@ -54,7 +54,7 @@ typedef enum {
 #define LITENPU_POOL_DELEGATE_SLOT_BYTES       64u
 #endif
 #ifndef LITENPU_POOL_RUNNER_SLOT_BYTES
-#define LITENPU_POOL_RUNNER_SLOT_BYTES         7296u
+#define LITENPU_POOL_RUNNER_SLOT_BYTES         8576u
 #endif
 
 /* Explicit Caller-Configurable Pool Policy/Allocator Interface --------------------------------- */

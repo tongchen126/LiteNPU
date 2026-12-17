@@ -136,6 +136,9 @@ struct litenpu_runner {
     /* Model/IO metadata (pointers into rt_model storage). */
     const litenpu_io_info_t        *inputs;
     const litenpu_io_info_t        *outputs;
+    /* Per-IO immutable metadata caches (lazy first use, runner-owned). */
+    ltr_io_cache_t                  io_cache_ins[LITENPU_RUNNER_STATIC_MAX_IO];
+    ltr_io_cache_t                  io_cache_outs[LITENPU_RUNNER_STATIC_MAX_IO];
     uint32_t                        num_inputs;
     uint32_t                        num_outputs;
     uint32_t                        num_layers;
@@ -423,8 +426,24 @@ static int runner_validate_flags(uint32_t flags)
     return LITENPU_OK;
 }
 
+static ltr_io_cache_t *runner_io_cache_in(litenpu_runner_t *runner, uint32_t idx)
+{
+    if (runner == NULL || idx >= (uint32_t)LITENPU_RUNNER_STATIC_MAX_IO) {
+        return NULL;
+    }
+    return &runner->io_cache_ins[idx];
+}
+
+static ltr_io_cache_t *runner_io_cache_out(litenpu_runner_t *runner, uint32_t idx)
+{
+    if (runner == NULL || idx >= (uint32_t)LITENPU_RUNNER_STATIC_MAX_IO) {
+        return NULL;
+    }
+    return &runner->io_cache_outs[idx];
+}
+
 static int runner_validate_io(
-    const litenpu_runner_t    *runner,
+    litenpu_runner_t          *runner,
     const litenpu_runner_in_t *inputs,
     uint32_t                   num_inputs,
     const litenpu_runner_out_t *outputs,
@@ -447,9 +466,10 @@ static int runner_validate_io(
         const litenpu_io_info_t *info = &runner->inputs[i];
         uint32_t logical_b = info->byte_size;
         uint32_t storage_b = logical_b;
-        bool     prepack = litenpu_io_requires_prepack(info);
+        bool     prepack = false;
 
-        if (litenpu_io_storage_bytes(info, &storage_b) != 0) {
+        if (ltr_prepack_meta_cached(info, runner_io_cache_in(runner, i),
+                                    &prepack, &storage_b, NULL, NULL) != 0) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
         if (inputs[i].byte_size != logical_b &&
@@ -1130,14 +1150,18 @@ static int runner_copy_inputs_to_workspace(
         const litenpu_io_info_t *info = &runner->inputs[i];
         uint32_t logical_b = info->byte_size;
         uint32_t storage_b = logical_b;
+        uint32_t prepack_rows = 0u;
+        uint32_t prepack_ch = 0u;
         uint32_t in_b = inputs[i].byte_size;
-        bool     prepack = litenpu_io_requires_prepack(info);
+        bool     prepack = false;
         const uint8_t *src = NULL;
         uint64_t off;
         uint64_t written_bytes = 0ULL;
         uint8_t *dst;
 
-        if (litenpu_io_storage_bytes(info, &storage_b) != 0) {
+        if (ltr_prepack_meta_cached(info, runner_io_cache_in(runner, i),
+                                    &prepack, &storage_b,
+                                    &prepack_rows, &prepack_ch) != 0) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
         if (inputs[i].bo_opt != NULL && inputs[i].bo_opt->host_ptr != NULL) {
@@ -1167,12 +1191,10 @@ static int runner_copy_inputs_to_workspace(
                     litenpu_drv_memcpy(dst, src, (size_t)storage_b);
                 }
             } else {
-                uint32_t rows = 0u;
-                uint32_t ch = litenpu_io_logical_channels(info);
-                if (litenpu_io_logical_rows(info, &rows) != 0 || ch == 0u) {
+                if (prepack_rows == 0u || prepack_ch == 0u) {
                     return LITENPU_ERR_BAD_PACKAGE;
                 }
-                litenpu_drv_prepack_rows_u8(src, dst, rows, ch,
+                litenpu_drv_prepack_rows_u8(src, dst, prepack_rows, prepack_ch,
                                             info->row_stride_bytes,
                                             info->prepack_pad_value);
             }
@@ -1180,10 +1202,11 @@ static int runner_copy_inputs_to_workspace(
         } else {
             ltr_row_layout_t layout;
             uint64_t         span = 0ULL;
-            rc = ltr_resolve_row_layout(
+            rc = ltr_resolve_row_layout_cached(
                 runner->rt_model,
                 info,
                 (uint8_t)LP_BUF_OWNER_INPUT,
+                runner_io_cache_in(runner, i),
                 &layout
             );
             if (rc != LITENPU_OK) {
@@ -1294,10 +1317,11 @@ static int runner_copy_outputs_from_workspace(
         if (bytes == 0u) {
             continue;
         }
-        rc = ltr_resolve_row_layout(
+        rc = ltr_resolve_row_layout_cached(
             runner->rt_model,
             info,
             (uint8_t)LP_BUF_OWNER_OUTPUT,
+            runner_io_cache_out(runner, i),
             &layout
         );
         if (rc != LITENPU_OK) {
@@ -2128,6 +2152,8 @@ static int runner_init_common(
     r->outputs     = rt->outputs;
     r->num_inputs  = rt->num_inputs;
     r->num_outputs = rt->num_outputs;
+    litenpu_drv_memzero(r->io_cache_ins, sizeof(r->io_cache_ins));
+    litenpu_drv_memzero(r->io_cache_outs, sizeof(r->io_cache_outs));
     loaded = &rt->loaded;
     r->num_layers            = loaded->plan.step_count;
     r->num_steps             = loaded->plan.step_count;
@@ -2599,6 +2625,50 @@ int litenpu_runner_get_output_info(
         return LITENPU_ERR_BOUNDS;
     }
     litenpu_drv_memcpy(out, &runner->outputs[idx], sizeof(*out));
+    return LITENPU_OK;
+}
+
+/* Internal Immutable IO Metadata & Cached Prepack Accessors ---------------------------------- */
+
+const litenpu_io_info_t *ltr_runner_input_info(
+    const litenpu_runner_t *runner,
+    uint32_t                idx)
+{
+    if (runner == NULL || idx >= runner->num_inputs || runner->inputs == NULL) {
+        return NULL;
+    }
+    return &runner->inputs[idx];
+}
+
+const litenpu_io_info_t *ltr_runner_output_info(
+    const litenpu_runner_t *runner,
+    uint32_t                idx)
+{
+    if (runner == NULL || idx >= runner->num_outputs || runner->outputs == NULL) {
+        return NULL;
+    }
+    return &runner->outputs[idx];
+}
+
+int ltr_runner_input_prepack_meta(
+    litenpu_runner_t *runner,
+    uint32_t          idx,
+    bool             *requires_out,
+    uint32_t         *storage_bytes_out,
+    uint32_t         *rows_out,
+    uint32_t         *channels_out)
+{
+    const litenpu_io_info_t *info;
+
+    if (runner == NULL || idx >= runner->num_inputs || runner->inputs == NULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    info = &runner->inputs[idx];
+    if (ltr_prepack_meta_cached(info, runner_io_cache_in(runner, idx),
+                                requires_out, storage_bytes_out,
+                                rows_out, channels_out) != 0) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
     return LITENPU_OK;
 }
 

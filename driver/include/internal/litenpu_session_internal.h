@@ -46,6 +46,9 @@ typedef struct {
     uint8_t              dtype;
     uint8_t              layout;
     uint8_t              layout_xform;
+    uint8_t              info_dtype;
+    uint8_t              info_layout;
+    uint8_t              prepack_kind;
     uint32_t             ndim;
     int64_t              shape[LITENPU_TENSOR_MAX_DIMS];
     int64_t              byte_strides[LITENPU_TENSOR_MAX_DIMS];
@@ -54,6 +57,7 @@ typedef struct {
     uint32_t             elem_count;
     uint32_t             elem_bytes;
     uint32_t             model_bytes;
+    uint64_t             view_span_bytes;
     void                *staging_host;
     size_t               staging_bytes;
     bool                 staging_is_static;
