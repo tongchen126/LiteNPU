@@ -84,8 +84,8 @@ from litenpu.common import (
     DescOpcode,
     HWTileDesc,
     OpType,
-    pack_addr_space_cfg,
 )
+from litenpu.compiler import _hw_desc_contract_gen as hwd
 
 # Constants Section Layout -------------------------------------------------------------------------
 
@@ -1294,49 +1294,32 @@ def split_constants_regions(
 
 # Tile Descriptor Template (64 bytes: real hardware `HWTileDesc` / `<16I`) -------------------------
 
-HW_TILE_DESC_BYTES = int(HWTileDesc.SIZE_BYTES)
-HW_TILE_DESC_FMT = str(HWTileDesc.STRUCT_FMT)
-HW_TILE_DESC_FIELD_NAMES: tuple[str, ...] = (
-    "flags",
-    "in_base",
-    "weight_base",
-    "epi_base",
-    "out_base",
-    "in_row_stride",
-    "out_row_stride",
-    "k_len",
-    "quant_cfg",
-    "in2_base",
-    "in2_stride",
-    "spatial_cfg",
-    "window_cfg",
-    "pad_zp_cfg",
-    "tile_coord",
-    "addr_space_cfg",
-)
+HW_TILE_DESC_BYTES = int(hwd.HWD_BYTES)
+HW_TILE_DESC_FMT = f"<{int(hwd.HWD_WORD_COUNT)}I"
+HW_TILE_DESC_FIELD_NAMES: tuple[str, ...] = tuple(hwd.HWD_FIELD_NAMES)
 HW_TILE_DESC_OFFSETS: Mapping[str, int] = {
-    name: idx * 4 for idx, name in enumerate(HW_TILE_DESC_FIELD_NAMES)
+    name: int(hwd.HWD_FIELD_OFFSETS[name]) for name in hwd.HWD_FIELD_NAMES
 }
 assert HW_TILE_DESC_BYTES == 64
 assert HW_TILE_DESC_FMT == "<16I"
 assert len(HW_TILE_DESC_FIELD_NAMES) == 16
 
-HW_TILE_DESC_OFFSET_FLAGS = HW_TILE_DESC_OFFSETS["flags"]                  # 0
-HW_TILE_DESC_OFFSET_IN_BASE = HW_TILE_DESC_OFFSETS["in_base"]              # 4
-HW_TILE_DESC_OFFSET_WEIGHT_BASE = HW_TILE_DESC_OFFSETS["weight_base"]      # 8
-HW_TILE_DESC_OFFSET_EPI_BASE = HW_TILE_DESC_OFFSETS["epi_base"]            # 12
-HW_TILE_DESC_OFFSET_OUT_BASE = HW_TILE_DESC_OFFSETS["out_base"]            # 16
-HW_TILE_DESC_OFFSET_IN_ROW_STRIDE = HW_TILE_DESC_OFFSETS["in_row_stride"]  # 20
-HW_TILE_DESC_OFFSET_OUT_ROW_STRIDE = HW_TILE_DESC_OFFSETS["out_row_stride"]  # 24
-HW_TILE_DESC_OFFSET_K_LEN = HW_TILE_DESC_OFFSETS["k_len"]                  # 28
-HW_TILE_DESC_OFFSET_QUANT_CFG = HW_TILE_DESC_OFFSETS["quant_cfg"]          # 32
-HW_TILE_DESC_OFFSET_IN2_BASE = HW_TILE_DESC_OFFSETS["in2_base"]            # 36
-HW_TILE_DESC_OFFSET_IN2_STRIDE = HW_TILE_DESC_OFFSETS["in2_stride"]        # 40
-HW_TILE_DESC_OFFSET_SPATIAL_CFG = HW_TILE_DESC_OFFSETS["spatial_cfg"]      # 44
-HW_TILE_DESC_OFFSET_WINDOW_CFG = HW_TILE_DESC_OFFSETS["window_cfg"]        # 48
-HW_TILE_DESC_OFFSET_PAD_ZP_CFG = HW_TILE_DESC_OFFSETS["pad_zp_cfg"]        # 52
-HW_TILE_DESC_OFFSET_TILE_COORD = HW_TILE_DESC_OFFSETS["tile_coord"]        # 56
-HW_TILE_DESC_OFFSET_ADDR_SPACE_CFG = HW_TILE_DESC_OFFSETS["addr_space_cfg"]  # 60
+HW_TILE_DESC_OFFSET_FLAGS = int(hwd.HWD_FIELD_FLAGS_OFFSET)                 # 0
+HW_TILE_DESC_OFFSET_IN_BASE = int(hwd.HWD_FIELD_IN_BASE_OFFSET)             # 4
+HW_TILE_DESC_OFFSET_WEIGHT_BASE = int(hwd.HWD_FIELD_WEIGHT_BASE_OFFSET)     # 8
+HW_TILE_DESC_OFFSET_EPI_BASE = int(hwd.HWD_FIELD_EPI_BASE_OFFSET)           # 12
+HW_TILE_DESC_OFFSET_OUT_BASE = int(hwd.HWD_FIELD_OUT_BASE_OFFSET)           # 16
+HW_TILE_DESC_OFFSET_IN_ROW_STRIDE = int(hwd.HWD_FIELD_IN_ROW_STRIDE_OFFSET)  # 20
+HW_TILE_DESC_OFFSET_OUT_ROW_STRIDE = int(hwd.HWD_FIELD_OUT_ROW_STRIDE_OFFSET)  # 24
+HW_TILE_DESC_OFFSET_K_LEN = int(hwd.HWD_FIELD_K_LEN_OFFSET)                 # 28
+HW_TILE_DESC_OFFSET_QUANT_CFG = int(hwd.HWD_FIELD_QUANT_CFG_OFFSET)         # 32
+HW_TILE_DESC_OFFSET_IN2_BASE = int(hwd.HWD_FIELD_IN2_BASE_OFFSET)           # 36
+HW_TILE_DESC_OFFSET_IN2_STRIDE = int(hwd.HWD_FIELD_IN2_STRIDE_OFFSET)       # 40
+HW_TILE_DESC_OFFSET_SPATIAL_CFG = int(hwd.HWD_FIELD_SPATIAL_CFG_OFFSET)     # 44
+HW_TILE_DESC_OFFSET_WINDOW_CFG = int(hwd.HWD_FIELD_WINDOW_CFG_OFFSET)       # 48
+HW_TILE_DESC_OFFSET_PAD_ZP_CFG = int(hwd.HWD_FIELD_PAD_ZP_CFG_OFFSET)       # 52
+HW_TILE_DESC_OFFSET_TILE_COORD = int(hwd.HWD_FIELD_TILE_COORD_OFFSET)       # 56
+HW_TILE_DESC_OFFSET_ADDR_SPACE_CFG = int(hwd.HWD_FIELD_ADDR_SPACE_CFG_OFFSET)  # 60
 
 # Tile-template naming retained for callers that treat the 64B `HWTileDesc` as a template.
 TILE_TEMPLATE_BYTES = HW_TILE_DESC_BYTES
@@ -1370,14 +1353,14 @@ TILE_TEMPLATE_RELOC_FIELDS: tuple[tuple[str, int], ...] = (
 
 # Deterministic per-buffer-role `AddrSpaceID` mapping for R1 GEMM plans (see module docstring).
 BUFFER_ROLE_SPACE_IDS: Mapping[str, int] = {
-    "input": int(AddrSpaceID.INPUT),
-    "weights": int(AddrSpaceID.WEIGHTS),
-    "epilogue": int(AddrSpaceID.LUT),
-    "params": int(AddrSpaceID.AUX_KV),
-    "arena": int(AddrSpaceID.ARENA),
-    "output": int(AddrSpaceID.OUTPUT),
+    "input": int(hwd.HWD_SPACE_INPUT),
+    "weights": int(hwd.HWD_SPACE_WEIGHTS),
+    "epilogue": int(hwd.HWD_SPACE_LUT),
+    "params": int(hwd.HWD_SPACE_AUX_KV),
+    "arena": int(hwd.HWD_SPACE_ARENA),
+    "output": int(hwd.HWD_SPACE_OUTPUT),
 }
-UNUSED_SPACE_ID = int(AddrSpaceID.RAW)
+UNUSED_SPACE_ID = int(hwd.HWD_SPACE_RAW)
 
 
 def buffer_role_space_id(role: str) -> int:
@@ -1432,7 +1415,7 @@ class TileTemplate:
         return cls(**{name: int(getattr(desc, name)) for name in HW_TILE_DESC_FIELD_NAMES})
 
     def pack(self) -> bytes:
-        raw = struct.pack(HW_TILE_DESC_FMT, *self.to_words())
+        raw = hwd.pack_hwd_bytes(self.to_words())
         assert len(raw) == HW_TILE_DESC_BYTES
         return raw
 
@@ -1443,7 +1426,7 @@ class TileTemplate:
             raise ValueError(
                 f"TileTemplate (HWTileDesc) must be exactly {HW_TILE_DESC_BYTES} bytes, got {len(raw)}."
             )
-        words = struct.unpack(HW_TILE_DESC_FMT, raw)
+        words = hwd.unpack_hwd_words(raw)
         return cls(**dict(zip(HW_TILE_DESC_FIELD_NAMES, words)))
 
     def to_dict(self) -> dict[str, int]:
@@ -1497,17 +1480,17 @@ def pack_addr_space_word(
     op_space_id: int = 0,
     desc_opcode: int = int(DescOpcode.TILE),
 ) -> int:
-    """Pack the real hardware ``HWTileDesc.addr_space_cfg`` word (``common.pack_addr_space_cfg``)."""
-    return int(pack_addr_space_cfg(
-        in_space=in_space,
-        weight_space=weight_space,
-        epi_space=epi_space,
-        out_space=out_space,
-        in2_space=in2_space,
-        lut_space=lut_space,
+    """Pack the real hardware ``HWTileDesc.addr_space_cfg`` word via generated helpers."""
+    return int(hwd.pack_addr_space_cfg(
+        in_space=int(in_space) & hwd.HWD_ADDR_SPACE_CFG_IN_SPACE_MASK,
+        weight_space=int(weight_space) & hwd.HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_MASK,
+        epi_space=int(epi_space) & hwd.HWD_ADDR_SPACE_CFG_EPI_SPACE_MASK,
+        out_space=int(out_space) & hwd.HWD_ADDR_SPACE_CFG_OUT_SPACE_MASK,
+        in2_space=int(in2_space) & hwd.HWD_ADDR_SPACE_CFG_IN2_SPACE_MASK,
+        lut_space=int(lut_space) & hwd.HWD_ADDR_SPACE_CFG_LUT_SPACE_MASK,
         irq_fence=irq_fence,
-        op_space_id=op_space_id,
-        desc_opcode=desc_opcode,
+        op_space_id=int(op_space_id) & hwd.HWD_ADDR_SPACE_CFG_OP_SPACE_ID_MASK,
+        desc_opcode=int(desc_opcode) & hwd.HWD_ADDR_SPACE_CFG_OPCODE_MASK,
     ))
 
 

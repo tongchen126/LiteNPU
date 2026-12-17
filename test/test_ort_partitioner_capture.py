@@ -38,7 +38,8 @@ from test.harness import OnnxQDQGraphBuilder
 _REPO_ROOT  = Path(__file__).resolve().parents[1]
 _MOCK_URI   = "mock://?features=0x3&onchip_kb=64"
 _SHAPE      = [1, 16, 4, 4]
-_CFG_CNN    = HardwareConfig(features="CNN")
+# Keep the fixture HardwareConfig on-chip arena consistent with `_MOCK_URI` (`onchip_kb=64`).
+_CFG_CNN    = HardwareConfig(features="CNN", onchip_arena_bytes=65536)
 
 
 # Helpers ------------------------------------------------------------------------------------------

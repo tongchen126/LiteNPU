@@ -9,42 +9,62 @@ All generated artifacts belong under relative `build/` (for example
 `build/refactor/baseline/` or `build/profiling/_cache/`). No production source
 files are modified; all toolkit code lives under `test/profiling/`.
 
-> **Phase 5 status (implementation complete and independently verified PASS — `V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`; ready for the Phase 5 commit — commit hash not claimed in docs; static-verification fixes from initial B-01..B-11/M-01..M-03 through post-rerun delta/final layout LOC splits/consolidation, doc/metric truthfulness, and latest compiler mixed-ONCHIP/DDR slot fallback + demo ONCHIP binding fixes applied in the working tree):**
-> Phase 4 v6-only compiler/loader/oracle/harness baseline remains in tree, with historical Phase 4
-> verification reports under `build/refactor/verify/P4/` for the Phase 4 tree. Phase 5
-> runtime/context/scheduler/executor implementation and the static-verification fix set are present
-> in the working tree (serial ExecutionPlan executor, public `litenpu_context_*` API and public
-> load diagnostics (`litenpu_load_diag_t`), model-owned shared BOs and workspace admission/isolation, BO pin lifecycle and
-> safe destroy lifetime, scheduler deferred priority/aging/cancel/timeout/watchdog/core-reset/cap/
-> fence-outcome behavior, per-core ONCHIP affinity/reservation/binding/reclaim + BO metadata
-> generation/binding `onchip_generation` reset isolation, exact `DMA_COHERENT_IO` semantics,
-> explicit pool/config/registry interfaces, FALLBACK_CLASSIFY layout-only fallback separation,
-> MF-16 exact range sync with order/liveness-aware boundary sync, MF-17 fused staging, MF-26 C
-> packer parity, MF-14 capability matrix and MF-15 direct-IO/liveness, mechanical runner/CPU
-> frozen-descriptor layout resolution with approved pure `lp_layout_*` modules `litenpu_layout.c`/
-> `litenpu_layout_f32.c`/`litenpu_layout_runtime.c` + `litenpu_layout_view.c` helper and
-> `litenpu_session_io.c` boundary, legacy `litenpu_cmd_builder*.c` excluded until Phase 6 removal,
-> §5.7 raw grep 22/31 modules informational only, 31 common C modules all <=2500 lines), with M5
-> test migration complete and local implementation/fix logs under `build/refactor/P5/`.
-> Latest compiler mixed-ONCHIP/DDR slot policy (ONCHIP allocations emitted only when slot 4 can be
-> exclusively ONCHIP, otherwise deterministic all-DDR fallback with `total_onchip_bytes=0`
-> preserving pure all-ONCHIP plans; `layout_normalize` rejects mixed/multiple ONCHIP slots; runtime
-> B-06 single-slot-space invariant) and demo `mlp_gemm_chain` space-7 ONCHIP BO binding/error
-> checks are applied.
-> Phase 5 is independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`,
-> `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`); ready for the Phase 5 commit — commit hash not claimed in docs.
-> The tree currently has **79 root `test/test_*.py` files** including the Phase 5 host
-> mock-backend suites (`test_context_concurrency.py`, `test_runtime_scheduler.py`,
-> `test_model_residency.py`, `test_bo_pin_lifecycle.py`, `test_weight_pack_parity.py`,
-> `test_layout_rows_copy.py`, `test_layout_runtime_residuals.py`, `test_mixed_onchip_slot_fallback.py`,
-> `test_runtime_capabilities.py`, `test_runtime_direct_io.py`, `test_runtime_pool_config.py`, `test_onchip_reservation.py`,
-> `test_runner_destroy_dma_coherent.py`, `test_kernel_profile_consistency.py`,
-> `test_runner_row_resolution.py`, `test_executor_boundary_sync.py`, extended
-> `test_plan_executor_serial.py`). Production execution/baking now goes through the Phase 5
-> runtime/executor paths; `-9 LITENPU_ERR_UNSUPPORTED_OP` remains only for genuinely unsupported
-> capability/contract gates (for example active `tile_loop.pipe_depth > 0`,
-> `LITENPU_BATCH_FLAG_SPREAD`, and unsupported op/dtype/layout combinations), not general
-> runner/session execution.
+> **Phase 6 working-tree status (implementation, tests, and docs complete and independently verified PASS in the uncommitted working tree atop Phase 5 commit `0e4b5da` — `V-STATIC-P6` `build/refactor/verify/P6/static/report.md`, `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`; ready for the Phase 6 commit — commit hash not claimed):**
+> Phase 4 v6-only compiler/loader/oracle/harness baseline and Phase 5 runtime/context/scheduler/
+> executor implementation remain in tree; Phase 5 was independently verified PASS at Phase 5
+> exit (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5`
+> `build/refactor/verify/P5/sim/report.md`) and is committed at `0e4b5da`; historical Phase 4
+> reports remain under `build/refactor/verify/P4/` for the Phase 4 tree.
+> Phase 6 working-tree changes relevant to profiling: `adapter_analysis.py` now models the
+> Phase 6 thin-adapter boundary (ORT shared model + per-request context pool; ET shared model +
+> per-thread TLS context; both execute via public `litenpu_context_*`; framework wrappers still
+> build LOGICAL host views without BOs so the structural copy-pass model is unchanged;
+> `direct_io_eligibility.adapter_path_zero_copy_bo_possible` is `True` qualified to direct
+> C/ET standalone tensor-view APIs forwarding caller BO/RAW views, not framework wrappers);
+> source-pattern audit has 27 patterns across 6 files and all hit >0. Generated 64B `HWTileDesc`
+> contract single source (`spec/plan_contract.json` + `tools/gen_contracts.py` ->
+> `compiler/_hw_desc_contract_gen.py` / `driver/include/internal/litenpu_hw_desc_contract_gen.h`,
+> `--check` OK), single emitter `compiler/plan_emitter.py` (`litenpu_emit_*` removed,
+> `litenpu_cmd_builder.c` shrunk to a 132-line graph container; 30 `driver/common/*.c` modules),
+> and new lint rules (`descriptor_emitter_reintroduction`, `descriptor_bitfield_mirror`,
+> `kernel_handwritten_op_branch`; baseline 27 entries unchanged; independent `check_layers` `PASS:
+> findings=103 baselined=103 non_baselined=0`) are in the working tree. Runtime metrics/fixes are
+> independently verified PASS by `V-STATIC-P6` (`build/refactor/verify/P6/static/report.md`, zero
+> blocking defects) and `V-SIM-P6` (`build/refactor/verify/P6/sim/report.md`: 48 suite-runs across
+> 47 distinct modules, 350 test-runs / 344 distinct tests, 0 failures/errors/skips): eligible RAW
+> INT8 caller-BO direct-IO copy passes/bytes 2→0 / 0 B via runner stats instrumentation (framework
+> LOGICAL wrappers remain 4 total boundary passes — 2 staging + 2 runner workspace copies — not
+> claimed 0); staged strided/FP32 per-direction transform ≤1; warm sync/async/batch and per-item
+> batch allocation 0 with disclosed one-time cold staging 256 B / lazy >16 context capacity growth
+> 544/768 B / one-time async slot tracking 7616 B (no "zero on every first call" claim); ET/ORT
+> >16 IO 0 per-execute adapter allocation; shared FP32 quant/dequant scalar primitives;
+> CPU-fallback packed-weight mapping; HW `IM2COL_NEEDED` prepass + grouped scratch contract;
+> golden manifest only `oracle.source_sha256` refrozen (`44a003d4…`) after intentional
+> `compiler/emulator.py` grouped support with frozen `.bin` unchanged and fresh
+> `test_golden_corpus`/`test_oracle_independence` PASS; strict host/RV32 30/30 compiles,
+> prod/mock/kernel builds and `gen_contracts --check` PASS; no RTL/kernel/UAPI/public API changes.
+> Non-blocking notes: pre-existing RV32 div helpers in unchanged `litenpu_layout.o`/
+> `litenpu_session_io.o`, kernel table-driven validator migration/exemption remains Phase 7, 3 new
+> suites carry conditional host-compiler skip guards (0 executed skips), unrelated `.gitignore` +
+> an unrelated untracked coupling-plan note are excluded from the Phase 6 commit. Implementation
+> evidence remains under `build/refactor/P6/`. The tree has **90 root `test/test_*.py` files** including the 11 new
+> Phase 6 suites (`test_adapter_io_limits.py`, `test_cpu_fallback_packed_weights.py`,
+> `test_descriptor_contract_gen.py`, `test_grouped_im2col_plan_parity.py`,
+> `test_hw_im2col_prepass.py`, `test_partitioner_capability_rules.py`,
+> `test_phase6_lint_rules.py`, `test_phase6_three_way_consistency.py`,
+> `test_quant_layout_parity.py`, `test_runtime_alloc_reuse.py`,
+> `test_runtime_direct_io_zero_copy.py`) alongside the Phase 5 host mock-backend suites
+> (`test_context_concurrency.py`, `test_runtime_scheduler.py`, `test_model_residency.py`,
+> `test_bo_pin_lifecycle.py`, `test_weight_pack_parity.py`, `test_layout_rows_copy.py`,
+> `test_layout_runtime_residuals.py`, `test_mixed_onchip_slot_fallback.py`,
+> `test_runtime_capabilities.py`, `test_runtime_direct_io.py`,
+> `test_runtime_pool_config.py`, `test_onchip_reservation.py`, `test_runner_destroy_dma_coherent.py`,
+> `test_kernel_profile_consistency.py`, `test_runner_row_resolution.py`,
+> `test_executor_boundary_sync.py`, extended `test_plan_executor_serial.py`). Production
+> execution/baking goes through the Phase 5 runtime/executor paths; `-9 LITENPU_ERR_UNSUPPORTED_OP`
+> remains only for genuinely unsupported capability/contract gates (for example active
+> `tile_loop.pipe_depth > 0`, `LITENPU_BATCH_FLAG_SPREAD`, and unsupported op/dtype/layout
+> combinations), not general runner/session execution. Phase 7/8 remain planned later work.
 
 ---
 
@@ -184,8 +204,15 @@ probe = run_baremetal_runner_probe(
   session/runner runtime contracts; their scan patterns are keyed to the current module layout
   (`driver/common/litenpu_session_io.c` for layout/FP32 staging patterns, `litenpu_session.c` for
   session lifecycle/orchestration, and `driver/common/litenpu_runner.c`; B-04 moved the session
-  layout/quant/dequant loops into the sole `session_io` boundary module). They do not execute
-  hardware or allocate runtime buffers.
+  layout/quant/dequant loops into the sole `session_io` boundary module). They model the
+  framework-wrapper LOGICAL host-view path through the Phase 6 thin adapters (`litenpu_context_*`
+  -> `session_io` staging boundaries); the static `adapter_path_zero_copy_bo_possible=True` flag
+  refers to direct C/ET standalone tensor-view APIs forwarding caller BO/RAW views unchanged, not
+  to framework wrappers (which build LOGICAL host views without a BO). Actual direct-IO zero-copy
+  copy counts (eligible 1-in/1-out RAW INT8 caller-BO path: 0 passes / 0 bytes via
+  `litenpu_runner_get_io_copy_stats`; framework LOGICAL wrappers retain 4 total boundary passes —
+  2 staging + 2 runner workspace copies — and are not claimed 0) are measured in
+  `test/test_runtime_direct_io_zero_copy.py`, not by this structural mirror. They do not execute hardware or allocate runtime buffers.
 - `analyze_baremetal()` reports static pool checks, path comparison for `npu://`
   vs `baremetal://0`, and active blockers (`linux_only`, `baremetal_only`, `shared`).
 - `baremetal_cross_compile_audit()` uses `riscv64-unknown-elf-gcc`/`nm` when
@@ -199,16 +226,21 @@ probe = run_baremetal_runner_probe(
   timings are wall-clock only. Local Phase 5 implementation/fix logs under
   `build/refactor/P5/MIGRATE_MF01/` and `build/refactor/P5/FIX_*/` exercise this baked execution
   path and explicit pool/config static scans (B-03 updated `baremetal_analysis.py` patterns to
-  `litenpu_pool`/`litenpu_runtime_config.h`); final layout LOC splits/consolidation and doc/metric
-  truthfulness fixes are applied; Phase 5 is independently verified PASS (`V-STATIC-P5`
-  `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`);
-  this README claims no independent full-discovery test count.
+  `litenpu_pool`/`litenpu_runtime_config.h`); Phase 5 was independently verified PASS
+  (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5`
+  `build/refactor/verify/P5/sim/report.md`; committed at `0e4b5da`). Phase 6 working-tree
+  profiling/adapter implementation evidence (`build/refactor/P6/PROFILING_ADAPTER/`, `METRICS/`,
+  `DIRECT_IO/`, `ALLOC_FIX/`, `QUANT_CONSOLIDATE/`) is validated by independent `V-STATIC-P6`
+  (`build/refactor/verify/P6/static/report.md`, zero blocking defects) and `V-SIM-P6`
+  (`build/refactor/verify/P6/sim/report.md`: 48 suite-runs across 47 distinct modules, 350
+  test-runs / 344 distinct tests, 0 failures/errors/skips); ready for the Phase 6 commit — commit
+  hash not claimed. This README claims no independent full-discovery test count.
 - `tools/capture_structural_baseline.py` and `test/test_perf_structures.py` rely
   on the structural/catalog/adapter modules; `test/test_v4_mf01_runner_baking.py`
   exercises `baremetal_analysis` + `baremetal_runner_probe` (v6 baked execution 0-ULP, batch
   flags including deterministic `SPREAD` rejection, static/heap profiles);
   `test/test_v4_mf02_input_prepack.py` exercises `adapter_analysis` + `structural` (v6 prepack
-  metadata/binding, clean rejects, and Phase 5 execution paths). Phase 5 pure layout/packer
+  metadata/binding, clean rejects, and production execution paths). Phase 5 pure layout/packer
   parity is covered by `test/test_layout_rows_copy.py` and `test/test_weight_pack_parity.py`;
   host mock-backend runtime capability diagnostics and direct-IO/liveness coverage live in
   `test/test_runtime_capabilities.py` and `test/test_runtime_direct_io.py`; explicit pool config,
@@ -219,11 +251,19 @@ probe = run_baremetal_runner_probe(
   `test/test_runner_row_resolution.py`, `test/test_executor_boundary_sync.py`,
   `test/test_layout_runtime_residuals.py`, and `test/test_mixed_onchip_slot_fallback.py`
   (compiler mixed ONCHIP/DDR slot4 deterministic all-DDR fallback 0-ULP and pure all-ONCHIP
-  preservation).
+  preservation). Phase 6 adds `test/test_adapter_io_limits.py` (ET/ORT >16 IO 0-ULP and 0
+  per-execute adapter alloc), `test/test_partitioner_capability_rules.py`,
+  `test/test_phase6_three_way_consistency.py`, `test/test_descriptor_contract_gen.py`,
+  `test/test_phase6_lint_rules.py`, `test/test_quant_layout_parity.py`,
+  `test/test_cpu_fallback_packed_weights.py`, `test/test_hw_im2col_prepass.py`,
+  `test/test_grouped_im2col_plan_parity.py`, `test/test_runtime_alloc_reuse.py`, and
+  `test/test_runtime_direct_io_zero_copy.py`.
   Static analysis lists remain explicitly test-only/baselined (`baremetal_analysis.py` scans the
   current runtime/config files; the runner probe compiles the `driver/common/*.c` glob, which
-  includes all 31 Phase 5 split modules). Non-legacy runtime layout/stride/tail/weight/tile/group
-  geometry lives in approved `litenpu_layout.c`/`litenpu_layout_f32.c`/`litenpu_layout_runtime.c` +
-  `litenpu_layout_view.c` helper modules (`litenpu_session_io.c` boundary); legacy
-  `litenpu_cmd_builder*.c` remains excluded until Phase 6 removal; §5.7 raw grep 22/31 modules is
-  informational only.
+  includes all 30 current common modules after deletion of `litenpu_cmd_builder_ops.c`).
+  Runtime layout/stride/tail/weight/tile/group geometry lives in approved
+  `litenpu_layout.c`/`litenpu_layout_f32.c`/`litenpu_layout_runtime.c` + `litenpu_layout_view.c`
+  helper modules (`litenpu_session_io.c` boundary); the Phase 6 single-emitter state leaves
+  `litenpu_cmd_builder.c` as a 132-line graph container/reloc/finalize module only and
+  `compiler/plan_emitter.py` as the sole descriptor emitter; literal `grep -l -e stride -e
+  STRIDED -e PAD64 driver/common/*.c` now matches 21/30 modules and remains informational only.

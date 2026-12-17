@@ -85,6 +85,33 @@ int lp_layout_copy_rows_pad(
     uint32_t       row_bytes,
     uint8_t        pad_byte);
 
+/*
+ * Single-source FP32 quantization/dequantization scalar semantics shared by
+ * `litenpu_cpu_quantize_f32` / `litenpu_cpu_dequantize_f32` and the fused
+ * strided/permuted primitives below.
+ *
+ * `lp_layout_f32_scale_valid` returns nonzero iff `scale` is finite, strictly
+ * positive and nonzero (positive subnormals are valid). `lp_layout_quantize_f32_scalar`
+ * computes `round_ties_to_even(x / scale)` (NaN -> 0, saturating to INT32),
+ * adds `zero_point` in 64-bit and clamps to the closed INT8/UINT8 destination
+ * range. `lp_layout_dequantize_f32_scalar` evaluates
+ * `(float)((int32_t)q - zero_point) * scale` with INT8 sign extension for
+ * `src_dtype == INT8` and zero extension for `src_dtype == UINT8`.
+ */
+int lp_layout_f32_scale_valid(float scale);
+
+uint8_t lp_layout_quantize_f32_scalar(
+    float    x,
+    float    scale,
+    int32_t  zero_point,
+    uint8_t  dst_dtype);
+
+float lp_layout_dequantize_f32_scalar(
+    uint8_t q_byte,
+    uint8_t src_dtype,
+    float   scale,
+    int32_t zero_point);
+
 /* Closed FP32 source-order transform for fused layout+quantization staging. */
 typedef enum {
     LP_LAYOUT_XFORM_NONE      = 0, /* destination follows source logical row-major order */
@@ -105,8 +132,9 @@ typedef enum {
  *
  * `dst_dtype` is the closed `litenpu_dtype_t` code for INT8 or UINT8. `scale` must be
  * finite and positive; `zero_point` is added after fixed-point ties-to-even rounding
- * (identical to `litenpu_cpu_quantize_f32`) and the result is clamped to the closed
- * destination dtype range. `dst_bytes` is the destination buffer capacity in bytes;
+ * via `lp_layout_quantize_f32_scalar` (shared with `litenpu_cpu_quantize_f32`) and
+ * the result is clamped to the closed destination dtype range. `dst_bytes` is the
+ * destination buffer capacity in bytes;
  * it must be at least the product of `dims[]`, and exactly that many bytes are written.
  *
  * Deterministic validation order/errors: NULL required pointers -> NULL_PTR; invalid
@@ -142,8 +170,9 @@ int lp_layout_quantize_f32_strided(
  * byte strides are zero the view is dense C-contiguous FP32; otherwise the supplied
  * strides are used literally (zero strides alias elements). `src_dtype` is the closed
  * `litenpu_dtype_t` code for INT8 or UINT8. `scale` must be finite and positive; each
- * element is `(float)((int32_t)q - zero_point) * scale` with exact bit semantics of
- * `litenpu_cpu_dequantize_f32` (`q` sign-extended for INT8, zero-extended for UINT8).
+ * element is `(float)((int32_t)q - zero_point) * scale` via
+ * `lp_layout_dequantize_f32_scalar` (shared with `litenpu_cpu_dequantize_f32`; `q`
+ * sign-extended for INT8, zero-extended for UINT8).
  * `dst_bytes` is the destination buffer capacity in bytes; it must be at least the
  * dense byte span `count * 4` when all strides are zero, or the strided byte span
  * `max_offset + 4` otherwise. Exactly the addressed FP32 elements are written; gap bytes
@@ -434,6 +463,77 @@ int lp_layout_pad_rows_2d(
     uint32_t       padded_rows,
     uint32_t       padded_cols,
     uint8_t        pad_byte);
+
+/*
+ * Per-group dense `IM2COL_NEEDED` HW activation scratch geometry
+ * (`CONV2D` grouped channels or single-group `GEMM`). The 8-bit dense leaf is
+ * `[m_padded, k_padded]` bytes, so:
+ *   - `group_stride_bytes = m_padded * k_padded`;
+ *   - `total_bytes = groups * group_stride_bytes` (all channel groups);
+ *   - group `g` occupies `[base_offset + g * group_stride_bytes,
+ *     base_offset + (g + 1) * group_stride_bytes)`.
+ * All arithmetic is checked (zero dims/groups or overflow -> BOUNDS).
+ */
+typedef struct {
+    uint32_t groups;
+    uint64_t group_stride_bytes;
+    uint64_t total_bytes;
+} lp_layout_hw_scratch_geom_t;
+
+int lp_layout_hw_scratch_geom(
+    uint32_t                   m_padded,
+    uint32_t                   k_padded,
+    uint32_t                   groups,
+    lp_layout_hw_scratch_geom_t *out);
+
+int lp_layout_hw_scratch_group_offset(
+    uint64_t                     base_offset_bytes,
+    const lp_layout_hw_scratch_geom_t *geom,
+    uint32_t                     group_idx,
+    uint64_t                    *offset_out);
+
+/*
+ * Mechanical CPU materialization of the dense `[m_padded, k_padded]` activation
+ * scratch buffer required by a wire `IM2COL_NEEDED` HW layer (`CONV2D` im2col
+ * NHWC sliding-window patch matrix or `GEMM` padded row copy). This mirrors the
+ * compiler emulator's `materialize_hw_input_buffer` exactly:
+ *   - spatial out-of-bounds taps are filled with `in_zp` (raw byte);
+ *   - K-tail and M-padding bytes are filled with `in_zp` when `k_pad_is_zp`
+ *     is nonzero (`ASYM_WEIGHT_ZP`/`GROUP_QUANT`/UINT8 input), else zero;
+ *   - `src_row_stride_bytes == 0` defaults to `in_c`; input dtype is 8-bit.
+ * Pure layout primitive: no allocation/global state/backend calls.
+ */
+typedef struct {
+    uint8_t  is_conv2d;             /* 1: CONV2D im2col, 0: GEMM padded row copy */
+    uint8_t  in_dtype;              /* `INT8` or `UINT8` */
+    uint8_t  in_zp;                 /* raw zero-point byte */
+    uint8_t  k_pad_is_zp;           /* nonzero: K-tail/M-pad fill = in_zp */
+    uint32_t in_h;
+    uint32_t in_w;
+    uint32_t in_c;
+    uint32_t out_h;
+    uint32_t out_w;
+    uint32_t m_padded;
+    uint32_t k_padded;
+    uint32_t kh;
+    uint32_t kw;
+    uint32_t stride_h;
+    uint32_t stride_w;
+    uint32_t dil_h;
+    uint32_t dil_w;
+    uint32_t pad_t;
+    uint32_t pad_l;
+    uint32_t group_idx;
+    uint32_t groups;
+    uint32_t src_row_stride_bytes;  /* 0 -> in_c */
+} lp_layout_hw_prepass_t;
+
+int lp_layout_hw_input_prepass(
+    const lp_layout_hw_prepass_t *req,
+    const uint8_t                *src,
+    uint64_t                      src_bytes,
+    uint8_t                      *dst,
+    uint64_t                      dst_bytes);
 
 int lp_layout_packed_weight_tile_bytes(
     uint32_t  tile_n,

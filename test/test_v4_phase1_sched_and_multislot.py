@@ -939,8 +939,6 @@ int main(void)
     litenpu_sched_stats_t sstats;
     litenpu_hw_tile_desc_t descs[SW_DESC_CAP];
     litenpu_cmd_graph_t graph;
-    litenpu_cmd_builder_t bld;
-    litenpu_core_caps_t caps0;
     litenpu_submit_opts_t opts;
     litenpu_fence_t inflight[SW_INFLIGHT_WINDOW];
     litenpu_fence_t first_fence;
@@ -966,10 +964,8 @@ int main(void)
         return SW_RC_OPEN_DEV;
     }
 
-    (void)litenpu_get_core_caps(dev, SW_CORE_ZERO, &caps0);
+    /* Minimal NOP_FENCE graph via graph-container finalize (no C emitter). */
     (void)litenpu_cmd_graph_init(&graph, descs, SW_DESC_CAP, NULL, 0u);
-    (void)litenpu_cmd_builder_init_graph(&bld, &caps0, &graph);
-    (void)litenpu_emit_nop_fence(&bld, true);
     (void)litenpu_cmd_graph_finalize(&graph, true);
 
     /* 1. Concurrent in-flight active_jobs & peak_qdepth >= 2 check */

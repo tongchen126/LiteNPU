@@ -5,6 +5,10 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * C++17 ExecuTorch BackendInterface adapter (`litenpu::executorch::LiteNPUBackend`).
+ * Thin public-API-only adapter over `litenpu.h`: one immutable model per handle,
+ * per-thread `litenpu_context_t` execution, stack tensor-view fast path plus
+ * per-context handle-owned buffers for larger IO arities, and no per-execute IO heap
+ * allocation.
  */
 
 #include "litenpu_et_backend.h"
@@ -12,7 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <memory>
+#include <new>
 
 namespace litenpu {
 namespace executorch {
@@ -21,6 +25,7 @@ namespace {
 
 constexpr uint32_t kEtltMagic       = 0x544C5445u; /* "ETLT" */
 constexpr size_t   kEtltHeaderBytes = 16u;
+constexpr uint32_t kTlsCacheSlots   = 16u;
 
 uint32_t read_le32(const uint8_t *p) noexcept
 {
@@ -58,6 +63,8 @@ bool to_c_tensor_view(const TensorView &src, litenpu_tensor_view_t *dst) noexcep
         return false;
     }
     dst->data       = src.data;
+    dst->bo         = src.bo;
+    dst->bo_offset  = src.bo_offset;
     dst->dtype      = mapped_dt;
     dst->layout     = src.layout;
     dst->ndim       = src.ndim;
@@ -70,15 +77,37 @@ bool to_c_tensor_view(const TensorView &src, litenpu_tensor_view_t *dst) noexcep
     return true;
 }
 
-litenpu_fallback_policy_t parse_fallback_policy(const std::string &val) noexcept
+bool parse_fallback_policy(const std::string &val, litenpu_fallback_policy_t *out) noexcept
 {
-    if (val == "auto" || val == "AUTO" || val == "auto_cpu" || val == "AUTO_CPU") {
-        return LITENPU_FALLBACK_AUTO_CPU;
+    if (out == nullptr) {
+        return false;
     }
-    if (val == "force_cpu" || val == "FORCE_CPU") {
-        return LITENPU_FALLBACK_FORCE_CPU;
+    char norm[24];
+    size_t n = 0u;
+    for (size_t i = 0u; i < val.size() && n + 1u < sizeof(norm); ++i) {
+        char c = val[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (c == ' ' || c == '\t') {
+            continue;
+        }
+        norm[n++] = c;
     }
-    return LITENPU_FALLBACK_DISABLED;
+    norm[n] = '\0';
+    if (std::strcmp(norm, "auto") == 0 || std::strcmp(norm, "auto_cpu") == 0) {
+        *out = LITENPU_FALLBACK_AUTO_CPU;
+        return true;
+    }
+    if (std::strcmp(norm, "force_cpu") == 0) {
+        *out = LITENPU_FALLBACK_FORCE_CPU;
+        return true;
+    }
+    if (std::strcmp(norm, "disabled") == 0 || n == 0u) {
+        *out = LITENPU_FALLBACK_DISABLED;
+        return true;
+    }
+    return false;
 }
 
 class MutexGuard {
@@ -110,6 +139,410 @@ bool probe_uri_available(const char *uri) noexcept
         return ncores > 0u;
     }
     return false;
+}
+
+int open_backend_device(const char *device_uri, litenpu_device_t **dev_out) noexcept
+{
+    static const char *const kHwUris[] = {
+        "npu://",
+        "baremetal://",
+    };
+    int rc = LITENPU_ERR_NOT_FOUND;
+
+    if (dev_out == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *dev_out = nullptr;
+    if (device_uri != nullptr && device_uri[0] != '\0') {
+        return litenpu_open_uri(device_uri, nullptr, dev_out);
+    }
+    const char *env_uri = std::getenv("LITENPU_DEVICE_URI");
+    if (env_uri != nullptr && env_uri[0] != '\0') {
+        return litenpu_open_uri(env_uri, nullptr, dev_out);
+    }
+    for (const char *uri : kHwUris) {
+        rc = litenpu_open_uri(uri, nullptr, dev_out);
+        if (rc == LITENPU_OK && *dev_out != nullptr) {
+            return LITENPU_OK;
+        }
+    }
+    const char *allow_mock = std::getenv("LITENPU_ALLOW_MOCK_FALLBACK");
+    if (allow_mock != nullptr && std::strcmp(allow_mock, "1") == 0) {
+        rc = litenpu_open_uri("mock://", nullptr, dev_out);
+        if (rc == LITENPU_OK && *dev_out != nullptr) {
+            return LITENPU_OK;
+        }
+    }
+    return (rc != LITENPU_OK) ? rc : LITENPU_ERR_NOT_FOUND;
+}
+
+struct ParsedPayload {
+    const void                 *pkg{nullptr};
+    size_t                      pkg_len{0u};
+    bool                        has_embedded_policy{false};
+    litenpu_fallback_policy_t   embedded_policy{LITENPU_FALLBACK_DISABLED};
+};
+
+int parse_processed_blob(const ProcessedBlob &processed, ParsedPayload *out) noexcept
+{
+    if (out == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (processed.data == nullptr || processed.size == 0u) {
+        return LITENPU_ERR_PKG_TRUNCATED;
+    }
+    const auto *bytes = static_cast<const uint8_t *>(processed.data);
+    if (processed.size >= kEtltHeaderBytes && read_le32(bytes) == kEtltMagic) {
+        const uint32_t et_ver = read_le32(bytes + 4u);
+        const uint32_t et_len = read_le32(bytes + 8u);
+        const uint32_t flags  = read_le32(bytes + 12u);
+        if (et_ver != 1u) {
+            return LITENPU_ERR_BAD_ABI;
+        }
+        if (static_cast<size_t>(et_len) > (processed.size - kEtltHeaderBytes)) {
+            return LITENPU_ERR_PKG_TRUNCATED;
+        }
+        out->pkg     = static_cast<const void *>(bytes + kEtltHeaderBytes);
+        out->pkg_len = static_cast<size_t>(et_len);
+        const uint32_t pol = (flags >> 16) & 0xFFu;
+        if (pol <= static_cast<uint32_t>(LITENPU_FALLBACK_FORCE_CPU)) {
+            out->has_embedded_policy = true;
+            out->embedded_policy = static_cast<litenpu_fallback_policy_t>(pol);
+        }
+        return LITENPU_OK;
+    }
+    out->pkg     = processed.data;
+    out->pkg_len = processed.size;
+    return LITENPU_OK;
+}
+
+uint32_t allocate_handle_id() noexcept
+{
+    static pthread_mutex_t s_id_mu = PTHREAD_MUTEX_INITIALIZER;
+    static uint32_t        s_next_id = 1u;
+    uint32_t id;
+
+    pthread_mutex_lock(&s_id_mu);
+    id = s_next_id++;
+    if (s_next_id == 0u) {
+        s_next_id = 1u;
+    }
+    pthread_mutex_unlock(&s_id_mu);
+    return id;
+}
+
+/*
+ * Per-thread context cache. Each entry binds one calling thread to one lazily-created
+ * `litenpu_context_t` for a specific handle generation. The cache is deliberately POD
+ * (zero-initialized TLS, no destructor/atexit dependency) so RV32IMA `-fno-threadsafe-statics`
+ * builds stay light; contexts are destroyed by the owning handle.
+ */
+struct ThreadContextEntry {
+    const BackendHandle *handle;
+    uint32_t             handle_id;
+    ContextRecord       *rec;
+};
+
+struct ThreadContextCache {
+    ThreadContextEntry entries[kTlsCacheSlots];
+    uint32_t           evict_cursor;
+};
+
+thread_local ThreadContextCache g_thread_context_cache;
+
+ContextRecord *lookup_thread_context(const BackendHandle *handle) noexcept
+{
+    if (handle == nullptr) {
+        return nullptr;
+    }
+    ThreadContextCache &cache = g_thread_context_cache;
+    for (uint32_t i = 0u; i < kTlsCacheSlots; ++i) {
+        const ThreadContextEntry &e = cache.entries[i];
+        if (e.handle == handle && e.handle_id == handle->handle_id && e.rec != nullptr) {
+            return e.rec;
+        }
+    }
+    return nullptr;
+}
+
+void remember_thread_context(BackendHandle *handle, ContextRecord *rec) noexcept
+{
+    if (handle == nullptr || rec == nullptr) {
+        return;
+    }
+    ThreadContextCache &cache = g_thread_context_cache;
+    uint32_t slot = kTlsCacheSlots;
+    for (uint32_t i = 0u; i < kTlsCacheSlots; ++i) {
+        ThreadContextEntry &e = cache.entries[i];
+        if (e.handle == handle && e.handle_id == handle->handle_id) {
+            e.rec = rec;
+            return;
+        }
+        if (slot == kTlsCacheSlots && e.handle == nullptr) {
+            slot = i;
+        }
+    }
+    if (slot == kTlsCacheSlots) {
+        slot = cache.evict_cursor % kTlsCacheSlots;
+        cache.evict_cursor = (slot + 1u) % kTlsCacheSlots;
+    }
+    ThreadContextEntry &e = cache.entries[slot];
+    e.handle    = handle;
+    e.handle_id = handle->handle_id;
+    e.rec       = rec;
+}
+
+void handle_set_error(BackendHandle *handle, const char *msg, int rc) noexcept
+{
+    if (handle == nullptr) {
+        return;
+    }
+    const char *text = (msg != nullptr && msg[0] != '\0') ? msg : litenpu_strerror(rc);
+    MutexGuard guard(handle->mu);
+    handle->last_error.assign(text != nullptr ? text : "");
+}
+
+void handle_clear_error_and_store_stats(
+    BackendHandle *handle,
+    const litenpu_run_stats_t *stats) noexcept
+{
+    if (handle == nullptr) {
+        return;
+    }
+    MutexGuard guard(handle->mu);
+    handle->last_error.clear();
+    if (stats != nullptr) {
+        handle->last_stats = *stats;
+    }
+}
+
+void report_auto_cpu_fallback_diagnostic(
+    BackendHandle *handle,
+    const litenpu_run_stats_t &stats) noexcept
+{
+    if (handle == nullptr ||
+        handle->fallback_policy != LITENPU_FALLBACK_AUTO_CPU ||
+        stats.cpu_fallback_layers == 0u) {
+        return;
+    }
+    bool report = false;
+    {
+        MutexGuard guard(handle->mu);
+        if (!handle->auto_cpu_fallback_reported) {
+            handle->auto_cpu_fallback_reported = true;
+            report = true;
+        }
+    }
+    if (report) {
+        std::fprintf(
+            stderr,
+            "[LiteNPU ExecuTorch] fallback_policy=auto_cpu: %u of %u layer(s) executed on host CPU\n",
+            static_cast<unsigned>(stats.cpu_fallback_layers),
+            static_cast<unsigned>(stats.total_layers));
+    }
+}
+
+bool register_handle_context(BackendHandle *handle, ContextRecord *rec) noexcept
+{
+    if (handle == nullptr || rec == nullptr) {
+        return false;
+    }
+    MutexGuard guard(handle->mu);
+    if (handle->num_contexts == handle->context_cap) {
+        uint32_t new_cap = (handle->context_cap == 0u) ? 4u : (handle->context_cap * 2u);
+        if (new_cap < handle->context_cap) {
+            return false;
+        }
+        auto **next = new (std::nothrow) ContextRecord *[new_cap];
+        if (next == nullptr) {
+            return false;
+        }
+        for (uint32_t i = 0u; i < handle->num_contexts; ++i) {
+            next[i] = handle->contexts[i];
+        }
+        delete[] handle->contexts;
+        handle->contexts = next;
+        handle->context_cap = new_cap;
+    }
+    handle->contexts[handle->num_contexts++] = rec;
+    return true;
+}
+
+int allocate_context_record_views(BackendHandle *handle, ContextRecord *rec) noexcept
+{
+    if (handle == nullptr || rec == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (handle->num_inputs > kMaxIoViews) {
+        rec->in_views = new (std::nothrow) litenpu_tensor_view_t[handle->num_inputs];
+        if (rec->in_views == nullptr) {
+            return LITENPU_ERR_NO_MEM;
+        }
+    }
+    if (handle->num_outputs > kMaxIoViews) {
+        rec->out_views = new (std::nothrow) litenpu_tensor_view_t[handle->num_outputs];
+        if (rec->out_views == nullptr) {
+            return LITENPU_ERR_NO_MEM;
+        }
+    }
+    const uint64_t total_io = static_cast<uint64_t>(handle->num_inputs) +
+                              static_cast<uint64_t>(handle->num_outputs);
+    const uint64_t wrapper_inline = static_cast<uint64_t>(kMaxIoViews) * 2u;
+    if (total_io > wrapper_inline) {
+        const uint64_t max_elems =
+            static_cast<uint64_t>(static_cast<size_t>(-1)) / sizeof(TensorView);
+        if (total_io > max_elems) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        rec->et_views = new (std::nothrow) TensorView[static_cast<size_t>(total_io)];
+        if (rec->et_views == nullptr) {
+            return LITENPU_ERR_NO_MEM;
+        }
+    }
+    return LITENPU_OK;
+}
+
+ContextRecord *acquire_thread_context(
+    BackendHandle      *handle,
+    int                *rc_out,
+    litenpu_load_diag_t *diag_out) noexcept
+{
+    if (rc_out != nullptr) {
+        *rc_out = LITENPU_OK;
+    }
+    if (handle == nullptr || handle->model == nullptr) {
+        if (rc_out != nullptr) {
+            *rc_out = LITENPU_ERR_NULL_PTR;
+        }
+        return nullptr;
+    }
+    ContextRecord *cached = lookup_thread_context(handle);
+    if (cached != nullptr) {
+        return cached;
+    }
+    litenpu_context_cfg_t cfg = handle->context_cfg;
+    litenpu_context_t *ctx = nullptr;
+    litenpu_load_diag_t diag;
+    litenpu_load_diag_init(&diag);
+    int rc = litenpu_model_create_context_ex(handle->model, &cfg, &ctx, &diag);
+    if (rc != LITENPU_OK || ctx == nullptr) {
+        if (rc == LITENPU_OK) {
+            rc = LITENPU_ERR_NO_MEM;
+        }
+        if (diag_out != nullptr) {
+            *diag_out = diag;
+        }
+        if (rc_out != nullptr) {
+            *rc_out = rc;
+        }
+        return nullptr;
+    }
+    auto *rec = new (std::nothrow) ContextRecord();
+    if (rec == nullptr) {
+        litenpu_context_destroy(ctx);
+        if (diag_out != nullptr) {
+            litenpu_load_diag_init(diag_out);
+        }
+        if (rc_out != nullptr) {
+            *rc_out = LITENPU_ERR_NO_MEM;
+        }
+        return nullptr;
+    }
+    rec->ctx = ctx;
+    rc = allocate_context_record_views(handle, rec);
+    if (rc != LITENPU_OK) {
+        delete rec;
+        litenpu_context_destroy(ctx);
+        if (diag_out != nullptr) {
+            litenpu_load_diag_init(diag_out);
+        }
+        if (rc_out != nullptr) {
+            *rc_out = rc;
+        }
+        return nullptr;
+    }
+    if (!register_handle_context(handle, rec)) {
+        delete rec;
+        litenpu_context_destroy(ctx);
+        if (diag_out != nullptr) {
+            litenpu_load_diag_init(diag_out);
+        }
+        if (rc_out != nullptr) {
+            *rc_out = LITENPU_ERR_NO_MEM;
+        }
+        return nullptr;
+    }
+    remember_thread_context(handle, rec);
+    if (diag_out != nullptr) {
+        litenpu_load_diag_init(diag_out);
+    }
+    return rec;
+}
+
+int validate_io_counts(
+    BackendHandle    *handle,
+    const EValueSpan &inputs,
+    const EValueSpan &outputs) noexcept
+{
+    if (inputs.size() != static_cast<size_t>(handle->num_inputs) ||
+        outputs.size() != static_cast<size_t>(handle->num_outputs)) {
+        handle_set_error(handle, "Input/output tensor count mismatch", LITENPU_ERR_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    return LITENPU_OK;
+}
+
+int prepare_c_views(
+    BackendHandle                 *handle,
+    const EValueSpan              &inputs,
+    const EValueSpan              &outputs,
+    litenpu_tensor_view_t         *c_ins,
+    litenpu_tensor_view_t         *c_outs) noexcept
+{
+    for (size_t i = 0u; i < inputs.size(); ++i) {
+        if (!to_c_tensor_view(inputs[i], &c_ins[i])) {
+            handle_set_error(handle, "Unsupported input tensor dtype or ndim", LITENPU_ERR_UNSUPPORTED_DTYPE);
+            return LITENPU_ERR_UNSUPPORTED_DTYPE;
+        }
+    }
+    for (size_t i = 0u; i < outputs.size(); ++i) {
+        if (!to_c_tensor_view(outputs[i], &c_outs[i])) {
+            handle_set_error(handle, "Unsupported output tensor dtype or ndim", LITENPU_ERR_UNSUPPORTED_DTYPE);
+            return LITENPU_ERR_UNSUPPORTED_DTYPE;
+        }
+    }
+    return LITENPU_OK;
+}
+
+int split_args_span(
+    BackendHandle  *handle,
+    const EValueSpan &args,
+    EValueSpan     *inputs_out,
+    EValueSpan     *outputs_out) noexcept
+{
+    const size_t expected = static_cast<size_t>(handle->num_inputs) +
+                            static_cast<size_t>(handle->num_outputs);
+    if (args.size() != expected) {
+        handle_set_error(handle, "ExecuTorch args span length mismatch", LITENPU_ERR_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    TensorView *base = args.data;
+    const size_t n_in = static_cast<size_t>(handle->num_inputs);
+    *inputs_out  = EValueSpan{base, n_in};
+    *outputs_out = EValueSpan{base != nullptr ? (base + n_in) : nullptr,
+                              static_cast<size_t>(handle->num_outputs)};
+    return LITENPU_OK;
+}
+
+int context_failure_error(
+    BackendHandle *handle,
+    litenpu_context_t *ctx,
+    const char *fallback_msg,
+    int rc) noexcept
+{
+    const char *err = (ctx != nullptr) ? litenpu_context_last_error(ctx) : nullptr;
+    handle_set_error(handle, (err != nullptr && err[0] != '\0') ? err : fallback_msg, rc);
+    return rc;
 }
 
 } // namespace
@@ -148,12 +581,14 @@ int LiteNPUBackend::init(
     }
     *handle_out = nullptr;
 
-    if (processed.data == nullptr || processed.size == 0u) {
-        return LITENPU_ERR_PKG_TRUNCATED;
+    ParsedPayload payload;
+    int rc = parse_processed_blob(processed, &payload);
+    if (rc != LITENPU_OK) {
+        return rc;
     }
 
-    const char *device_uri = nullptr;
     std::string device_uri_storage;
+    const char *device_uri = nullptr;
     litenpu_model_cfg_t cfg;
     litenpu_model_cfg_init_default(&cfg);
     cfg.fallback_policy = LITENPU_FALLBACK_DISABLED;
@@ -166,7 +601,11 @@ int LiteNPUBackend::init(
             device_uri_storage = spec.value;
             device_uri = device_uri_storage.empty() ? nullptr : device_uri_storage.c_str();
         } else if (spec.key == "fallback_policy") {
-            cfg.fallback_policy = parse_fallback_policy(spec.value);
+            litenpu_fallback_policy_t pol = LITENPU_FALLBACK_DISABLED;
+            if (!parse_fallback_policy(spec.value, &pol)) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            cfg.fallback_policy = pol;
             has_explicit_policy = true;
         } else if (spec.key == "preferred_core") {
             static bool s_warned_preferred_core = false;
@@ -182,32 +621,93 @@ int LiteNPUBackend::init(
         }
     }
 
-    /* Check optional 16-byte ETLT delegate header for embedded fallback policy */
-    if (!has_explicit_policy && processed.size >= kEtltHeaderBytes) {
-        const auto *b = static_cast<const uint8_t *>(processed.data);
-        if (read_le32(b) == kEtltMagic) {
-            const uint32_t et_flags = read_le32(b + 12u);
-            const uint32_t pol      = (et_flags >> 16) & 0xFFu;
-            if (pol <= static_cast<uint32_t>(LITENPU_FALLBACK_FORCE_CPU)) {
-                cfg.fallback_policy = static_cast<litenpu_fallback_policy_t>(pol);
-            }
-        }
+    if (!has_explicit_policy && payload.has_embedded_policy) {
+        cfg.fallback_policy = payload.embedded_policy;
     }
 
-    litenpu_delegate_t *dlg = nullptr;
-    const int rc = litenpu_delegate_init(device_uri, processed.data, processed.size, &cfg, &dlg);
-    if (rc != LITENPU_OK) {
+    litenpu_device_t *dev = nullptr;
+    rc = open_backend_device(device_uri, &dev);
+    if (rc != LITENPU_OK || dev == nullptr) {
+        return (rc != LITENPU_OK) ? rc : LITENPU_ERR_NOT_FOUND;
+    }
+
+    litenpu_model_t *model = nullptr;
+    rc = litenpu_model_load_buffer(dev, payload.pkg, payload.pkg_len, &cfg, &model);
+    if (rc != LITENPU_OK || model == nullptr) {
+        litenpu_close(dev);
+        return (rc != LITENPU_OK) ? rc : LITENPU_ERR_BAD_PACKAGE;
+    }
+
+    litenpu_context_cfg_t ccfg;
+    litenpu_context_cfg_init_default(&ccfg);
+    ccfg.fallback_policy  = cfg.fallback_policy;
+    ccfg.timeout_ms       = cfg.timeout_ms;
+    ccfg.enable_hw_baking = cfg.enable_hw_baking;
+
+    /* Validate hardware compatibility / fallback policy / workspace admission once at init
+     * through a primary per-handle context (reused by the init thread). */
+    litenpu_load_diag_t diag;
+    litenpu_load_diag_init(&diag);
+    litenpu_context_t *primary = nullptr;
+    rc = litenpu_model_create_context_ex(model, &ccfg, &primary, &diag);
+    if (rc != LITENPU_OK || primary == nullptr) {
+        if (rc == LITENPU_OK) {
+            rc = LITENPU_ERR_NO_MEM;
+        }
+        litenpu_model_destroy(model);
+        litenpu_close(dev);
         return rc;
     }
 
     auto *handle = new (std::nothrow) BackendHandle();
     if (handle == nullptr) {
-        litenpu_delegate_destroy(dlg);
+        litenpu_context_destroy(primary);
+        litenpu_model_destroy(model);
+        litenpu_close(dev);
         return LITENPU_ERR_NO_MEM;
     }
-    handle->delegate    = dlg;
-    handle->num_inputs  = litenpu_delegate_num_inputs(dlg);
-    handle->num_outputs = litenpu_delegate_num_outputs(dlg);
+    handle->contexts = new (std::nothrow) ContextRecord *[4u];
+    if (handle->contexts == nullptr) {
+        litenpu_context_destroy(primary);
+        litenpu_model_destroy(model);
+        litenpu_close(dev);
+        delete handle;
+        return LITENPU_ERR_NO_MEM;
+    }
+    handle->device          = dev;
+    handle->model           = model;
+    handle->fallback_policy = cfg.fallback_policy;
+    handle->context_cfg     = ccfg;
+    handle->num_inputs      = litenpu_model_num_inputs(model);
+    handle->num_outputs     = litenpu_model_num_outputs(model);
+    handle->handle_id       = allocate_handle_id();
+
+    auto *primary_rec = new (std::nothrow) ContextRecord();
+    if (primary_rec == nullptr) {
+        litenpu_context_destroy(primary);
+        litenpu_model_destroy(model);
+        delete[] handle->contexts;
+        handle->contexts = nullptr;
+        litenpu_close(dev);
+        delete handle;
+        return LITENPU_ERR_NO_MEM;
+    }
+    primary_rec->ctx = primary;
+    rc = allocate_context_record_views(handle, primary_rec);
+    if (rc != LITENPU_OK) {
+        delete primary_rec;
+        litenpu_context_destroy(primary);
+        litenpu_model_destroy(model);
+        delete[] handle->contexts;
+        handle->contexts = nullptr;
+        litenpu_close(dev);
+        delete handle;
+        return rc;
+    }
+    handle->contexts[0]     = primary_rec;
+    handle->num_contexts    = 1u;
+    handle->context_cap     = 4u;
+    remember_thread_context(handle, primary_rec);
     *handle_out = handle;
     return LITENPU_OK;
 }
@@ -219,6 +719,14 @@ int LiteNPUBackend::init(
     litenpu_fallback_policy_t  fallback_policy,
     BackendHandle            **handle_out) const
 {
+    if (fallback_policy != LITENPU_FALLBACK_AUTO_CPU &&
+        fallback_policy != LITENPU_FALLBACK_DISABLED &&
+        fallback_policy != LITENPU_FALLBACK_FORCE_CPU) {
+        if (handle_out != nullptr) {
+            *handle_out = nullptr;
+        }
+        return LITENPU_ERR_INVALID_ARG;
+    }
     ProcessedBlob processed{blob, blob_bytes};
     std::vector<CompileSpec> specs;
     if (device_uri != nullptr) {
@@ -239,18 +747,15 @@ int LiteNPUBackend::execute(
     const EValueSpan    &args,
     litenpu_run_stats_t *stats_out) const
 {
-    if (handle == nullptr || handle->delegate == nullptr) {
+    if (handle == nullptr || handle->model == nullptr) {
         return LITENPU_ERR_NULL_PTR;
     }
-    const size_t expected = static_cast<size_t>(handle->num_inputs) +
-                            static_cast<size_t>(handle->num_outputs);
-    if (args.size() != expected) {
-        MutexGuard lock(handle->mu);
-        handle->last_error = "ExecuTorch args span length mismatch";
-        return LITENPU_ERR_INVALID_ARG;
+    EValueSpan inputs{nullptr, 0u};
+    EValueSpan outputs{nullptr, 0u};
+    const int split_rc = split_args_span(handle, args, &inputs, &outputs);
+    if (split_rc != LITENPU_OK) {
+        return split_rc;
     }
-    EValueSpan inputs{args.data, handle->num_inputs};
-    EValueSpan outputs{args.data + handle->num_inputs, handle->num_outputs};
     return execute(handle, inputs, outputs, stats_out);
 }
 
@@ -260,48 +765,271 @@ int LiteNPUBackend::execute(
     const EValueSpan    &outputs,
     litenpu_run_stats_t *stats_out) const
 {
-    if (handle == nullptr || handle->delegate == nullptr) {
+    if (handle == nullptr || handle->model == nullptr) {
         return LITENPU_ERR_NULL_PTR;
     }
-    MutexGuard lock(handle->mu);
-    if (inputs.size() != handle->num_inputs || outputs.size() != handle->num_outputs) {
-        handle->last_error = "Input/output tensor count mismatch";
-        return LITENPU_ERR_INVALID_ARG;
-    }
 
-    std::vector<litenpu_tensor_view_t> c_ins(inputs.size());
-    std::vector<litenpu_tensor_view_t> c_outs(outputs.size());
-
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        if (!to_c_tensor_view(inputs[i], &c_ins[i])) {
-            handle->last_error = "Unsupported input tensor dtype or ndim";
-            return LITENPU_ERR_UNSUPPORTED_DTYPE;
-        }
-    }
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        if (!to_c_tensor_view(outputs[i], &c_outs[i])) {
-            handle->last_error = "Unsupported output tensor dtype or ndim";
-            return LITENPU_ERR_UNSUPPORTED_DTYPE;
-        }
-    }
-
-    litenpu_run_stats_t stats{};
-    const int rc = litenpu_delegate_execute(
-        handle->delegate,
-        c_ins.empty() ? nullptr : c_ins.data(),
-        static_cast<uint32_t>(c_ins.size()),
-        c_outs.empty() ? nullptr : c_outs.data(),
-        static_cast<uint32_t>(c_outs.size()),
-        &stats
-    );
+    int rc = validate_io_counts(handle, inputs, outputs);
     if (rc != LITENPU_OK) {
-        const char *err = litenpu_delegate_last_error(handle->delegate);
-        handle->last_error = (err != nullptr && err[0] != '\0') ? err : litenpu_strerror(rc);
         return rc;
     }
 
-    handle->last_stats = stats;
-    handle->last_error.clear();
+    litenpu_load_diag_t diag;
+    litenpu_load_diag_init(&diag);
+    int ctx_rc = LITENPU_OK;
+    ContextRecord *rec = acquire_thread_context(handle, &ctx_rc, &diag);
+    if (rec == nullptr) {
+        char msg[160];
+        std::snprintf(
+            msg,
+            sizeof(msg),
+            "Execution context creation failed: %s (rc=%d)",
+            litenpu_load_diag_cause_name(diag.cause),
+            ctx_rc);
+        handle_set_error(handle, msg, ctx_rc);
+        return ctx_rc;
+    }
+
+    litenpu_tensor_view_t stack_ins[kMaxIoViews];
+    litenpu_tensor_view_t stack_outs[kMaxIoViews];
+    litenpu_tensor_view_t *c_ins = stack_ins;
+    litenpu_tensor_view_t *c_outs = stack_outs;
+    if (handle->num_inputs > kMaxIoViews) {
+        if (rec->in_views == nullptr) {
+            handle_set_error(handle, "Missing ExecuTorch input view buffer", LITENPU_ERR_NO_MEM);
+            return LITENPU_ERR_NO_MEM;
+        }
+        c_ins = rec->in_views;
+    }
+    if (handle->num_outputs > kMaxIoViews) {
+        if (rec->out_views == nullptr) {
+            handle_set_error(handle, "Missing ExecuTorch output view buffer", LITENPU_ERR_NO_MEM);
+            return LITENPU_ERR_NO_MEM;
+        }
+        c_outs = rec->out_views;
+    }
+    rc = prepare_c_views(handle, inputs, outputs, c_ins, c_outs);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+
+    litenpu_context_t *ctx = rec->ctx;
+    litenpu_run_stats_t stats{};
+    rc = litenpu_context_run(
+        ctx,
+        c_ins,
+        handle->num_inputs,
+        c_outs,
+        handle->num_outputs,
+        &stats);
+    if (rc != LITENPU_OK) {
+        return context_failure_error(handle, ctx, "Context inference failed", rc);
+    }
+
+    handle_clear_error_and_store_stats(handle, &stats);
+    report_auto_cpu_fallback_diagnostic(handle, stats);
+    if (stats_out != nullptr) {
+        *stats_out = stats;
+    }
+    return LITENPU_OK;
+}
+
+int LiteNPUBackend::execute_async(
+    BackendHandle          *handle,
+    const EValueSpan       &args,
+    litenpu_async_handle_t *async_handle_out) const
+{
+    if (handle == nullptr || handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (async_handle_out == nullptr) {
+        handle_set_error(handle, "NULL async handle output", LITENPU_ERR_NULL_PTR);
+        return LITENPU_ERR_NULL_PTR;
+    }
+    std::memset(async_handle_out, 0, sizeof(*async_handle_out));
+    EValueSpan inputs{nullptr, 0u};
+    EValueSpan outputs{nullptr, 0u};
+    const int split_rc = split_args_span(handle, args, &inputs, &outputs);
+    if (split_rc != LITENPU_OK) {
+        return split_rc;
+    }
+    return execute_async(handle, inputs, outputs, async_handle_out);
+}
+
+int LiteNPUBackend::execute_async(
+    BackendHandle          *handle,
+    const EValueSpan       &inputs,
+    const EValueSpan       &outputs,
+    litenpu_async_handle_t *async_handle_out) const
+{
+    if (handle == nullptr || handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (async_handle_out == nullptr) {
+        handle_set_error(handle, "NULL async handle output", LITENPU_ERR_NULL_PTR);
+        return LITENPU_ERR_NULL_PTR;
+    }
+    std::memset(async_handle_out, 0, sizeof(*async_handle_out));
+
+    int rc = validate_io_counts(handle, inputs, outputs);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+
+    litenpu_load_diag_t diag;
+    litenpu_load_diag_init(&diag);
+    int ctx_rc = LITENPU_OK;
+    ContextRecord *rec = acquire_thread_context(handle, &ctx_rc, &diag);
+    if (rec == nullptr) {
+        char msg[160];
+        std::snprintf(
+            msg,
+            sizeof(msg),
+            "Execution context creation failed: %s (rc=%d)",
+            litenpu_load_diag_cause_name(diag.cause),
+            ctx_rc);
+        handle_set_error(handle, msg, ctx_rc);
+        return ctx_rc;
+    }
+
+    litenpu_tensor_view_t stack_ins[kMaxIoViews];
+    litenpu_tensor_view_t stack_outs[kMaxIoViews];
+    litenpu_tensor_view_t *c_ins = stack_ins;
+    litenpu_tensor_view_t *c_outs = stack_outs;
+    if (handle->num_inputs > kMaxIoViews) {
+        if (rec->in_views == nullptr) {
+            handle_set_error(handle, "Missing ExecuTorch input view buffer", LITENPU_ERR_NO_MEM);
+            return LITENPU_ERR_NO_MEM;
+        }
+        c_ins = rec->in_views;
+    }
+    if (handle->num_outputs > kMaxIoViews) {
+        if (rec->out_views == nullptr) {
+            handle_set_error(handle, "Missing ExecuTorch output view buffer", LITENPU_ERR_NO_MEM);
+            return LITENPU_ERR_NO_MEM;
+        }
+        c_outs = rec->out_views;
+    }
+    rc = prepare_c_views(handle, inputs, outputs, c_ins, c_outs);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+
+    litenpu_context_t *ctx = rec->ctx;
+    rc = litenpu_context_run_async(
+        ctx,
+        c_ins,
+        handle->num_inputs,
+        c_outs,
+        handle->num_outputs,
+        async_handle_out);
+    if (rc != LITENPU_OK) {
+        return context_failure_error(handle, ctx, "Context async submit failed", rc);
+    }
+    handle_clear_error_and_store_stats(handle, nullptr);
+    return LITENPU_OK;
+}
+
+int LiteNPUBackend::poll(
+    BackendHandle         *handle,
+    litenpu_async_handle_t async_handle) const
+{
+    if (handle == nullptr || handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    int ctx_rc = LITENPU_OK;
+    ContextRecord *rec = acquire_thread_context(handle, &ctx_rc, nullptr);
+    if (rec == nullptr) {
+        handle_set_error(handle, litenpu_strerror(ctx_rc), ctx_rc);
+        return ctx_rc;
+    }
+    litenpu_context_t *ctx = rec->ctx;
+    const int rc = litenpu_context_poll(ctx, async_handle);
+    if (rc == LITENPU_POLL_PENDING) {
+        return rc;
+    }
+    if (rc == LITENPU_POLL_DONE) {
+        handle_clear_error_and_store_stats(handle, nullptr);
+        return rc;
+    }
+    return context_failure_error(handle, ctx, "Context poll failed", rc);
+}
+
+int LiteNPUBackend::wait(
+    BackendHandle         *handle,
+    litenpu_async_handle_t async_handle,
+    uint32_t               timeout_ms,
+    litenpu_run_stats_t   *stats_out) const
+{
+    if (handle == nullptr || handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    int ctx_rc = LITENPU_OK;
+    ContextRecord *rec = acquire_thread_context(handle, &ctx_rc, nullptr);
+    if (rec == nullptr) {
+        handle_set_error(handle, litenpu_strerror(ctx_rc), ctx_rc);
+        return ctx_rc;
+    }
+    litenpu_context_t *ctx = rec->ctx;
+    litenpu_run_stats_t stats{};
+    const int rc = litenpu_context_wait(ctx, async_handle, timeout_ms, &stats);
+    if (rc != LITENPU_OK) {
+        return context_failure_error(handle, ctx, "Context wait failed", rc);
+    }
+    handle_clear_error_and_store_stats(handle, &stats);
+    report_auto_cpu_fallback_diagnostic(handle, stats);
+    if (stats_out != nullptr) {
+        *stats_out = stats;
+    }
+    return LITENPU_OK;
+}
+
+int LiteNPUBackend::cancel(
+    BackendHandle         *handle,
+    litenpu_async_handle_t async_handle) const
+{
+    if (handle == nullptr || handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    int ctx_rc = LITENPU_OK;
+    ContextRecord *rec = acquire_thread_context(handle, &ctx_rc, nullptr);
+    if (rec == nullptr) {
+        handle_set_error(handle, litenpu_strerror(ctx_rc), ctx_rc);
+        return ctx_rc;
+    }
+    litenpu_context_t *ctx = rec->ctx;
+    const int rc = litenpu_context_cancel(ctx, async_handle);
+    if (rc != LITENPU_OK) {
+        return context_failure_error(handle, ctx, "Context cancel failed", rc);
+    }
+    handle_clear_error_and_store_stats(handle, nullptr);
+    return LITENPU_OK;
+}
+
+int LiteNPUBackend::execute_batch(
+    BackendHandle              *handle,
+    const litenpu_batch_item_t *items,
+    uint32_t                    num_items,
+    uint32_t                    flags,
+    litenpu_run_stats_t        *stats_out) const
+{
+    if (handle == nullptr || handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    int ctx_rc = LITENPU_OK;
+    ContextRecord *rec = acquire_thread_context(handle, &ctx_rc, nullptr);
+    if (rec == nullptr) {
+        handle_set_error(handle, litenpu_strerror(ctx_rc), ctx_rc);
+        return ctx_rc;
+    }
+    litenpu_context_t *ctx = rec->ctx;
+    litenpu_run_stats_t stats{};
+    const int rc = litenpu_context_run_batch(ctx, items, num_items, flags, &stats);
+    if (rc != LITENPU_OK) {
+        return context_failure_error(handle, ctx, "Context batch failed", rc);
+    }
+    handle_clear_error_and_store_stats(handle, &stats);
+    report_auto_cpu_fallback_diagnostic(handle, stats);
     if (stats_out != nullptr) {
         *stats_out = stats;
     }
@@ -313,9 +1041,33 @@ void LiteNPUBackend::destroy(BackendHandle *handle) const noexcept
     if (handle == nullptr) {
         return;
     }
-    if (handle->delegate != nullptr) {
-        litenpu_delegate_destroy(handle->delegate);
-        handle->delegate = nullptr;
+    ContextRecord **contexts = nullptr;
+    uint32_t num_contexts = 0u;
+    {
+        MutexGuard guard(handle->mu);
+        contexts = handle->contexts;
+        num_contexts = handle->num_contexts;
+        handle->contexts = nullptr;
+        handle->num_contexts = 0u;
+        handle->context_cap = 0u;
+    }
+    for (uint32_t i = 0u; i < num_contexts; ++i) {
+        if (contexts != nullptr && contexts[i] != nullptr) {
+            if (contexts[i]->ctx != nullptr) {
+                litenpu_context_destroy(contexts[i]->ctx);
+                contexts[i]->ctx = nullptr;
+            }
+            delete contexts[i];
+        }
+    }
+    delete[] contexts;
+    if (handle->model != nullptr) {
+        litenpu_model_destroy(handle->model);
+        handle->model = nullptr;
+    }
+    if (handle->device != nullptr) {
+        litenpu_close(handle->device);
+        handle->device = nullptr;
     }
     delete handle;
 }
@@ -325,7 +1077,7 @@ const char *LiteNPUBackend::last_error(const BackendHandle *handle) noexcept
     if (handle == nullptr) {
         return "NULL BackendHandle";
     }
-    MutexGuard lock(handle->mu);
+    MutexGuard guard(handle->mu);
     return handle->last_error.c_str();
 }
 
@@ -438,7 +1190,7 @@ bool LiteNPUETBackend::is_available() const
 {
     (void)context;
     auto *bh = static_cast<BackendHandle *>(handle);
-    if (bh == nullptr) {
+    if (bh == nullptr || bh->model == nullptr) {
         return ::executorch::runtime::Error::InvalidArgument;
     }
     const size_t total = static_cast<size_t>(bh->num_inputs) +
@@ -447,8 +1199,32 @@ bool LiteNPUETBackend::is_available() const
         return ::executorch::runtime::Error::InvalidArgument;
     }
 
-    std::vector<TensorView> views(total);
+    TensorView stack_views[kMaxIoViews * 2u]{};
+    TensorView *views = stack_views;
+    if (total > static_cast<size_t>(kMaxIoViews) * 2u) {
+        litenpu_load_diag_t diag;
+        litenpu_load_diag_init(&diag);
+        int ctx_rc = LITENPU_OK;
+        ContextRecord *rec = acquire_thread_context(bh, &ctx_rc, &diag);
+        if (rec == nullptr) {
+            char msg[160];
+            std::snprintf(
+                msg,
+                sizeof(msg),
+                "Execution context creation failed: %s (rc=%d)",
+                litenpu_load_diag_cause_name(diag.cause),
+                ctx_rc);
+            handle_set_error(bh, msg, ctx_rc);
+            return ::executorch::runtime::Error::Internal;
+        }
+        if (rec->et_views == nullptr) {
+            handle_set_error(bh, "Missing ExecuTorch tensor view buffer", LITENPU_ERR_NO_MEM);
+            return ::executorch::runtime::Error::Internal;
+        }
+        views = rec->et_views;
+    }
     for (size_t i = 0; i < total; ++i) {
+        views[i] = TensorView{};
         if (args[i] == nullptr || !args[i]->isTensor()) {
             return ::executorch::runtime::Error::InvalidArgument;
         }
@@ -487,7 +1263,7 @@ bool LiteNPUETBackend::is_available() const
             }
         }
     }
-    EValueSpan span{views.data(), views.size()};
+    EValueSpan span{views, total};
     return (impl_.execute(bh, span) == LITENPU_OK)
                ? ::executorch::runtime::Error::Ok
                : ::executorch::runtime::Error::Internal;

@@ -12,22 +12,23 @@
 #define LITENPU_DRV_PLAN_LOADER_INTERNAL_H
 
 #include "litenpu_plan_loader.h"
+#include "litenpu_hw_desc_contract_gen.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Frozen dtype codes from the shared closed `litenpu_dtype_t` contract. */
+/* Frozen dtype codes from the shared closed `litenpu_dtype_t` / descriptor contract. */
 enum {
-    LP_LD_DTYPE_INT8  = 0x01,
-    LP_LD_DTYPE_UINT8 = 0x02,
-    LP_LD_DTYPE_INT16 = 0x03,
-    LP_LD_DTYPE_INT32 = 0x04,
-    LP_LD_DTYPE_INT4  = 0x05,
-    LP_LD_DTYPE_UINT4 = 0x06,
-    LP_LD_DTYPE_FP16  = 0x07,
-    LP_LD_DTYPE_BF16  = 0x08,
-    LP_LD_DTYPE_FP32  = 0x09
+    LP_LD_DTYPE_INT8  = LP_HWD_DTYPE_INT8,
+    LP_LD_DTYPE_UINT8 = LP_HWD_DTYPE_UINT8,
+    LP_LD_DTYPE_INT16 = LP_HWD_DTYPE_INT16,
+    LP_LD_DTYPE_INT32 = LP_HWD_DTYPE_INT32,
+    LP_LD_DTYPE_INT4  = LP_HWD_DTYPE_INT4,
+    LP_LD_DTYPE_UINT4 = LP_HWD_DTYPE_UINT4,
+    LP_LD_DTYPE_FP16  = LP_HWD_DTYPE_FP16,
+    LP_LD_DTYPE_BF16  = LP_HWD_DTYPE_BF16,
+    LP_LD_DTYPE_FP32  = LP_HWD_DTYPE_FP32
 };
 
 typedef struct {

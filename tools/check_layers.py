@@ -88,6 +88,24 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     docstrings, and the internal lowering `LayerDesc` dataclass name remain allowed;
   - `compiler/emulator.py` remains a clean-room oracle with no imports of
     plan/layout/pass/emitter/packer/diagnostics/driver modules.
+* Phase 6 single-emitter / descriptor-contract / kernel guard rules:
+  - `litenpu_emit_*` C op->`HWTileDesc` emitter definitions, declarations, and calls
+    are forbidden outside the sole compiler emitter `compiler/plan_emitter.py`
+    (source scan covers `driver/`, `demo/`, `test/`, and other production packages;
+    historical docs/build artifacts excluded);
+  - hand-written mirrored `HWTileDesc` bitfield/field constants, opcode encoders,
+    literal bitfield extraction/composition, and duplicate descriptor packers are
+    forbidden outside generated contract artifacts, approved thin alias/frozen public
+    headers, and the clean-room oracle (kernel sources use the dedicated guard below;
+    legacy boot-ROM/demo fixtures are explicitly documented exemptions);
+  - Phase 7 kernel guard (active): `driver/kernel/` sources must not define mirrored
+    descriptor bitfield constants, manual field bitfield operations outside the
+    grandfathered legacy `npu_graph.c:npu_validate_and_account_desc`, duplicate
+    descriptor packers, or new hand-written per-op (`HWOpMode`/`DMAOpSubMode`)
+    validation/span switch/if-chain helpers. The single legacy exemption is
+    tracked in `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` and must be removed in Phase 7
+    when `npu_graph.c` becomes table-driven; until then new kernel files/functions
+    and new mirrored constants are rejected immediately.
 
 Baseline exceptions live in `tools/architecture_baseline.json`. Every exception is
 matched by `(rule, path, match)` (no line numbers), so unrelated edits do not churn
@@ -99,11 +117,13 @@ from __future__ import annotations
 import argparse
 import ast
 from dataclasses import dataclass
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tokenize
 from typing import Any, Iterable
 
 
@@ -2257,6 +2277,742 @@ def scan_phase4_v6_only_references(
     return _scan_phase4_v6_only_text(rel_path, _strip_hash_comments(text))
 
 
+# Phase 6 Single-Emitter / Descriptor-Contract Mirror / Kernel Guard Rules -------------------------
+
+DESC_EMITTER_RULE = "descriptor_emitter_reintroduction"
+DESC_MIRROR_RULE = "descriptor_bitfield_mirror"
+KERNEL_OP_BRANCH_RULE = "kernel_handwritten_op_branch"
+
+_DESC_EMITTER_OWNER_REL = "compiler/plan_emitter.py"
+_DESC_EMITTER_TOKEN_RE = re.compile(r"\blitenpu_emit_[A-Za-z0-9_]*\b")
+_DESC_EMITTER_SCAN_PREFIXES = (
+    "compiler/", "driver/", "demo/", "test/", "adapters/", "bench/", "deploy/",
+    "soc/", "frontend/", "software/", "tools/", "core/", "targets/",
+)
+_DESC_EMITTER_SOURCE_SUFFIXES = frozenset({
+    ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".py",
+})
+
+_HWD_GENERATED_CONTRACT_RELS = frozenset({
+    "compiler/_hw_desc_contract_gen.py",
+    "compiler/_plan_contract_gen.py",
+    "compiler/_contract_gen.py",
+    "driver/include/internal/litenpu_hw_desc_contract_gen.h",
+    "driver/include/internal/litenpu_plan_contract_gen.h",
+    "driver/include/internal/litenpu_capability_gen.h",
+    "driver/kernel/include/uapi/litenpu_contract_gen.h",
+})
+_HWD_ORACLE_EXEMPT_RELS = frozenset({"compiler/emulator.py"})
+_HWD_GENERATOR_EXEMPT_RELS = frozenset({"tools/gen_contracts.py"})
+# Frozen public ABI/HAL headers and the retained PCIe boot ROM intentionally stay
+# standalone (no internal generated header dependency); they are not runtime/mock/compiler
+# descriptor emitters and are outside the Phase 6 generated-helper migration surface.
+_HWD_FROZEN_PUBLIC_EXEMPT_RELS = frozenset({
+    "software/include/litenpu_abi.h",
+    "software/include/litenpu_hal.h",
+    "software/pcie_boot_rom/main.c",
+})
+# Legacy standalone bare-metal Wishbone feeder simulation demo (hand-packs a micro-tile
+# only for its self-contained RTL simulation; not a runtime/backend/compiler path).
+_HWD_LEGACY_DEMO_EXEMPT_RELS = frozenset({
+    "demo/baremetal/fpga_img_batch_feeder.py",
+})
+_HWD_DESC_MIRROR_SCAN_PREFIXES = (
+    "compiler/", "driver/", "demo/", "adapters/", "soc/", "frontend/",
+    "deploy/", "bench/", "tools/", "software/", "core/",
+)
+_HWD_DESC_SOURCE_SUFFIXES = frozenset({
+    ".c", ".h", ".cpp", ".cc", ".cxx", ".hpp", ".py",
+})
+
+_HWD_DESC_UNIQUE_BITFIELD_FIELDS = (
+    "quant_cfg", "window_cfg", "spatial_cfg", "pad_zp_cfg", "tile_coord",
+    "in2_base", "in2_stride", "addr_space_cfg",
+)
+_HWD_DESC_BITFIELD_FIELDS = (*_HWD_DESC_UNIQUE_BITFIELD_FIELDS, "flags")
+
+_HWD_DESC_FIELD_WORDS = (
+    "QUANT_CFG", "WINDOW_CFG", "PAD_ZP_CFG", "SPATIAL_CFG", "TILE_COORD",
+    "ADDR_SPACE_CFG", "IN2_BASE", "IN2_STRIDE",
+)
+_HWD_DESC_BITFIELD_PHRASES = (
+    "ACCUM_INIT", "ACCUM_OUT", "PER_CHANNEL", "OP_MODE", "IN_DTYPE", "W_DTYPE",
+    "M_VALID", "OUT_DTYPE", "FUSED_LUT", "ASYM_W_ZP", "MODIFIER", "SPATIAL_IM2COL",
+    "OUT_ZP", "CLAMP_MIN", "CLAMP_MAX", "REUSE_EPI", "SP_CACHE_RESET",
+    "TILE_BLOCKED_IN", "REUSE_LUT", "WIN_SW_HI", "WIN_SH_HI", "WIN_KW_HI",
+    "WIN_KH_HI", "C_BLKS", "OW_START", "LUT_OFFSET", "KW_LO", "KH_LO", "SH_LO",
+    "SW_LO", "IN_ZP", "IN2_ZP", "PAD_L", "PAD_T", "REQ_N", "MAX_C_VALID",
+    "OUT_W", "VOCAB_ROWS", "IN_SPACE", "WEIGHT_SPACE", "EPI_SPACE", "OUT_SPACE",
+    "IN2_SPACE", "LUT_SPACE", "IRQ_FENCE", "OP_SPACE_ID", "OPCODE",
+)
+_HWD_LAYOUT_SUFFIX_TOKENS = frozenset({
+    "SHIFT", "MASK", "WIDTH", "OFFSET", "WORD", "BITS", "BYTES",
+})
+_HWD_STRONG_PREFIXES = (
+    "LITENPU_FLAG_", "LITENPU_QUANT_", "LITENPU_W15_", "W15_", "HWD_",
+    "LP_HWD_", "LP_HW_TILE_DESC_",
+)
+_HWD_STRONG_PHRASES = (
+    "W15", "HWD", "TILE_DESC", "HW_TILE_DESC", "DESC_OPCODE", "DESC_OP",
+    "HW_OP", "HW_OP_MODE", "DMA_SUBMODE",
+)
+_HWD_LITERAL_NUM_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:0x[0-9A-Fa-f]+|\d+)[uUlL]*(?![A-Za-z0-9_])"
+)
+_HWD_C_GEN_REF_RE = re.compile(
+    r"\b(?:LP_HWD_|LP_HW_TILE_DESC_)[A-Za-z0-9_]*\b"
+    r"|\blp_hwd_[A-Za-z0-9_]*\b"
+)
+_HWD_C_LITERAL_BITOP_RE = re.compile(
+    r"(?:<<|>>)\s*(?:0x[0-9A-Fa-f]+|\d+)[uUlL]*\b"
+    r"|&\s*(?:0x[0-9A-Fa-f]+|\d+)[uUlL]*\b"
+    r"|\|\s*(?:0x[0-9A-Fa-f]+|\d+)[uUlL]*\b"
+)
+_HWD_C_FIELD_ACCESS_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:->|\.)\s*("
+    + "|".join(_HWD_DESC_BITFIELD_FIELDS)
+    + r")\b"
+)
+_HWD_PY_PACKER_FN_RE = re.compile(
+    r"(?i)^_?(?:pack|encode|make|build|emit|compose)_+"
+    r"(?:hw_|tile_|desc_|hwd_)?"
+    r"(?:flags?|quant(?:_cfg)?|window(?:_cfg)?|pad_zp(?:_cfg)?|spatial_cfg|"
+    r"tile_coord|in2_base|in2_stride|addr_space_cfg|hw_tile_desc|tile_desc)"
+    r"(?:_[a-z0-9_]+)?$"
+)
+_HWD_PY_OPCODE_FN_RE = re.compile(
+    r"(?i)^_?(?:pack|encode|make|build|emit|compose)_+"
+    r"(?:hw_|tile_|desc_|hwd_)?"
+    r"(?:w15|addr_space(?:_cfg|_word)?|opcode|desc_opcode|op_mode|dma_submode)"
+    r"(?:_[a-z0-9_]+)?$"
+)
+_HWD_C_PACKER_FN_RE = re.compile(
+    r"(?i)^(?:[a-z0-9]+_)?(?:pack|encode|make|build|emit|compose)_+"
+    r"(?:hw_|tile_|desc_|hwd_)?"
+    r"(?:flags?|quant(?:_cfg)?|window(?:_cfg)?|pad_zp(?:_cfg)?|spatial_cfg|"
+    r"tile_coord|in2_base|in2_stride|addr_space_cfg|hw_tile_desc|tile_desc)"
+    r"(?:_[a-z0-9_]+)?$"
+)
+_HWD_C_DESC_CONTEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:litenpu_hw_tile_desc_t|w15|"
+    + "|".join(_HWD_DESC_BITFIELD_FIELDS)
+    + r")(?![A-Za-z0-9])"
+)
+
+_C_FN_DEF_HEAD_RE = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;{}]*\)\s*\{"
+)
+_C_FN_KEYWORDS = frozenset({
+    "if", "for", "while", "switch", "do", "else", "return", "sizeof", "case",
+    "typeof", "goto",
+})
+
+# Kernel guard (Phase 6 preparation for Phase 7 table-driven kernel validation).
+# The single legacy exemption below is the current hand-written per-op descriptor
+# validator in driver/kernel/core/npu_graph.c. Phase 7 must rewrite it to use the
+# generated descriptor bitfield/rule/span tables and delete this exemption so the
+# full no-handwritten-op-branch rule applies to all kernel sources.
+_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS = frozenset({
+    ("driver/kernel/core/npu_graph.c", "npu_validate_and_account_desc"),
+})
+_KERNEL_OP_MODE_TOKEN_RE = re.compile(
+    r"\b(?:LITENPU_HW_OP_|LP_HWD_OP_MODE_|LITENPU_DMA_OP_|LP_HWD_DMA_SUBMODE_)"
+    r"[A-Z0-9_]+\b"
+)
+_KERNEL_OP_IDENT_RE = re.compile(
+    r"(?i)(?:^|_)(?:gemm|conv2d?|dwconv2d?|dw_conv2d?|maxpool2d?|avgpool2d?|"
+    r"pool2d|elemwise(?:_add|_mul)?|lut_act|transpose2d?|"
+    r"bmm(?:_dyn)?|layernorm|rmsnorm|row_softmax|softmax)(?:_|$)"
+)
+_KERNEL_HELPER_WORD_RE = re.compile(
+    r"(?i)(?:^|_)(?:span|spans|account|accounts|validate|validate_desc|bounds|"
+    r"range|extent|check|desc|descriptor|feature|features|size|rule|rules)(?:_|$)"
+)
+_KERNEL_SWITCH_RE = re.compile(r"\bswitch\s*\(([^)]*)\)")
+
+
+def is_descriptor_emitter_scan_target(rel_path: str) -> bool:
+    """Return True for source files covered by the Phase 6 emitter reintroduction ban."""
+    if rel_path in (SELF_REL, BASELINE_REL_POSIX, _DESC_EMITTER_OWNER_REL):
+        return False
+    if rel_path.startswith(_EXCLUDED_REL_PREFIXES):
+        return False
+    if "/build/" in rel_path or rel_path.startswith("build/"):
+        return False
+    if not rel_path.startswith(_DESC_EMITTER_SCAN_PREFIXES):
+        return False
+    return Path(rel_path).suffix.lower() in _DESC_EMITTER_SOURCE_SUFFIXES
+
+
+def scan_descriptor_emitter_reintroduction(
+    rel_path: str,
+    text: str,
+    *,
+    tree: ast.AST | None = None,
+) -> list[Violation]:
+    """Forbid reintroduction of the removed C op->HWTileDesc `litenpu_emit_*` emitter."""
+    if not is_descriptor_emitter_scan_target(rel_path):
+        return []
+    findings: list[Violation] = []
+    suffix = Path(rel_path).suffix.lower()
+    if suffix == ".py":
+        try:
+            tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+            seen: set[tuple[int, str]] = set()
+            for tok in tokens:
+                if tok.type != tokenize.NAME:
+                    continue
+                if not _DESC_EMITTER_TOKEN_RE.fullmatch(tok.string):
+                    continue
+                key = (tok.start[0], tok.string)
+                if key in seen:
+                    continue
+                seen.add(key)
+                findings.append(Violation(
+                    rule=DESC_EMITTER_RULE,
+                    path=rel_path,
+                    line=int(tok.start[0]),
+                    symbol=tok.string,
+                    message=(
+                        "C op->HWTileDesc emitter `litenpu_emit_*` is forbidden outside "
+                        f"the sole compiler emitter {_DESC_EMITTER_OWNER_REL}; found "
+                        f"{tok.string!r} in {rel_path}"
+                    ),
+                ))
+        except (tokenize.TokenError, IndentationError, SyntaxError):
+            return []
+        return sorted(set(findings), key=lambda v: v.sort_key())
+    stripped = _strip_c_comments_and_strings(text)
+    for lineno, line in enumerate(stripped.splitlines(), 1):
+        for symbol in sorted(set(_DESC_EMITTER_TOKEN_RE.findall(line))):
+            findings.append(Violation(
+                rule=DESC_EMITTER_RULE,
+                path=rel_path,
+                line=lineno,
+                symbol=symbol,
+                message=(
+                    "C op->HWTileDesc emitter `litenpu_emit_*` is forbidden outside "
+                    f"the sole compiler emitter {_DESC_EMITTER_OWNER_REL}; found "
+                    f"{symbol!r} in {rel_path}"
+                ),
+            ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def is_descriptor_bitfield_mirror_scan_target(rel_path: str) -> bool:
+    """Return True for non-kernel production sources covered by mirror-packer rules."""
+    if rel_path in (SELF_REL, BASELINE_REL_POSIX):
+        return False
+    if rel_path in _HWD_GENERATED_CONTRACT_RELS:
+        return False
+    if rel_path in _HWD_ORACLE_EXEMPT_RELS:
+        return False
+    if rel_path in _HWD_GENERATOR_EXEMPT_RELS:
+        return False
+    if rel_path in _HWD_FROZEN_PUBLIC_EXEMPT_RELS:
+        return False
+    if rel_path in _HWD_LEGACY_DEMO_EXEMPT_RELS:
+        return False
+    if rel_path.startswith("driver/kernel/"):
+        return False
+    if rel_path.startswith(_EXCLUDED_REL_PREFIXES):
+        return False
+    if "/build/" in rel_path or rel_path.startswith("build/"):
+        return False
+    if not rel_path.startswith(_HWD_DESC_MIRROR_SCAN_PREFIXES):
+        return False
+    return Path(rel_path).suffix.lower() in _HWD_DESC_SOURCE_SUFFIXES
+
+
+def is_kernel_handwritten_op_branch_scan_target(rel_path: str) -> bool:
+    """Return True for kernel C/header sources covered by the Phase 7 guard."""
+    if rel_path in (SELF_REL, BASELINE_REL_POSIX):
+        return False
+    if rel_path in _HWD_GENERATED_CONTRACT_RELS:
+        return False
+    if not rel_path.startswith("driver/kernel/"):
+        return False
+    if "/build/" in rel_path or rel_path.startswith("build/"):
+        return False
+    return Path(rel_path).suffix.lower() in (".c", ".h")
+
+
+def _is_hwd_desc_layout_name(name: str) -> bool:
+    """Classify macro/constant names mirroring HWTileDesc layout or opcode encoding."""
+    up = str(name).upper()
+    if up.startswith(_HWD_STRONG_PREFIXES):
+        return True
+    padded = "_" + up + "_"
+    tokens = set(up.split("_"))
+    if "W15" in tokens or "HWD" in tokens:
+        return True
+    if "TILE_DESC" in up or "HW_TILE_DESC" in up:
+        return True
+    if any(("_" + phrase + "_") in padded for phrase in _HWD_STRONG_PHRASES):
+        return True
+    if tokens & _HWD_LAYOUT_SUFFIX_TOKENS:
+        if any(("_" + word + "_") in padded for word in _HWD_DESC_FIELD_WORDS):
+            return True
+        if any(("_" + phrase + "_") in padded for phrase in _HWD_DESC_BITFIELD_PHRASES):
+            return True
+    return False
+
+
+def _c_function_spans(
+    stripped: str,
+) -> list[tuple[str, int, int, int, int, int]]:
+    """Return top-level C function `(name, start, end, line, body_start, body_end)` spans."""
+    spans: list[tuple[str, int, int, int, int, int]] = []
+    for match in _C_FN_DEF_HEAD_RE.finditer(stripped):
+        name = match.group(1)
+        if name in _C_FN_KEYWORDS:
+            continue
+        if _c_brace_depth_at(stripped, match.start()) != 0:
+            continue
+        open_idx = match.end() - 1
+        depth = 0
+        close_idx: int | None = None
+        for idx in range(open_idx, len(stripped)):
+            ch = stripped[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    close_idx = idx
+                    break
+        if close_idx is None:
+            continue
+        line = stripped[:match.start()].count("\n") + 1
+        spans.append((name, match.start(), close_idx + 1, line, open_idx + 1, close_idx))
+    return spans
+
+
+def _enclosing_c_function(
+    spans: list[tuple[str, int, int, int, int, int]], offset: int
+) -> str | None:
+    best: tuple[str, int, int, int, int, int] | None = None
+    for span in spans:
+        if span[1] <= offset < span[2]:
+            if best is None or span[1] >= best[1]:
+                best = span
+    return best[0] if best is not None else None
+
+
+def _scan_c_hwd_constant_violations(
+    rel_path: str,
+    stripped: str,
+    *,
+    rule: str,
+    subject: str,
+) -> list[Violation]:
+    findings: list[Violation] = []
+
+    def add(line: int, symbol: str, detail: str) -> None:
+        findings.append(Violation(
+            rule=rule,
+            path=rel_path,
+            line=line,
+            symbol=symbol,
+            message=(
+                f"{subject} must not mirror HWTileDesc bitfield/field/opcode constants "
+                f"outside the generated contract ({detail}: {symbol!r})"
+            ),
+        ))
+
+    raw_lines = stripped.splitlines()
+    idx = 0
+    while idx < len(raw_lines):
+        line_no = idx + 1
+        line = raw_lines[idx]
+        while line.rstrip().endswith("\\") and idx + 1 < len(raw_lines):
+            idx += 1
+            line = line.rstrip()[:-1] + " " + raw_lines[idx]
+        idx += 1
+        match = re.match(r"\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\s+(.+)$", line)
+        if not match:
+            continue
+        name, rhs = match.group(1), match.group(2)
+        if (
+            _is_hwd_desc_layout_name(name)
+            and _HWD_LITERAL_NUM_RE.search(rhs)
+            and not _HWD_C_GEN_REF_RE.search(rhs)
+        ):
+            add(line_no, name, "literal #define")
+
+    for enum_match in re.finditer(r"\benum\b[^{;]*\{([^}]*)\}", stripped, re.DOTALL):
+        chunk = enum_match.group(1)
+        base_offset = enum_match.start(1)
+        base_line = stripped[:base_offset].count("\n") + 1
+        pos = 0
+        for entry in chunk.split(","):
+            entry_start = pos
+            pos += len(entry) + 1
+            em = re.match(
+                r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*$",
+                entry,
+                re.DOTALL,
+            )
+            if not em:
+                continue
+            name, rhs = em.group(1), em.group(2)
+            if (
+                _is_hwd_desc_layout_name(name)
+                and _HWD_LITERAL_NUM_RE.search(rhs)
+                and not _HWD_C_GEN_REF_RE.search(rhs)
+            ):
+                line = base_line + chunk[:entry_start].count("\n")
+                add(line, name, "literal enum value")
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def _blank_c_preprocessor_lines(stripped: str) -> str:
+    out: list[str] = []
+    for line in stripped.splitlines(keepends=True):
+        if line.lstrip().startswith("#"):
+            out.append("".join(
+                "\n" if ch == "\n" else ("\r" if ch == "\r" else " ")
+                for ch in line
+            ))
+        else:
+            out.append(line)
+    return "".join(out)
+
+
+def _iter_c_statement_spans(stripped: str) -> list[tuple[int, str]]:
+    text = _blank_c_preprocessor_lines(stripped)
+    spans: list[tuple[int, str]] = []
+    start = 0
+    for match in re.finditer(r"[;{}]", text):
+        spans.append((start, text[start:match.start()]))
+        start = match.end()
+    if start < len(text):
+        spans.append((start, text[start:]))
+    return spans
+
+
+def _receiver_looks_like_desc(receiver: str) -> bool:
+    return bool(
+        receiver in ("d", "w", "w0", "desc", "hwd", "tile")
+        or re.search(r"(?i)(?:desc|hwd|tile)$", receiver)
+    )
+
+
+def _collect_c_descriptor_field_bitops(
+    rel_path: str,
+    stripped: str,
+) -> list[tuple[int, str, str | None, str]]:
+    """Return `(line, field, enclosing_function, statement)` for manual field bitops."""
+    findings: list[tuple[int, str, str | None, str]] = []
+    funcs = _c_function_spans(stripped)
+    for stmt_offset, stmt in _iter_c_statement_spans(stripped):
+        if not _HWD_C_LITERAL_BITOP_RE.search(stmt):
+            continue
+        for field_match in _HWD_C_FIELD_ACCESS_RE.finditer(stmt):
+            receiver, field = field_match.group(1), field_match.group(2)
+            if field == "flags" and not _receiver_looks_like_desc(receiver):
+                continue
+            abs_offset = stmt_offset + field_match.start()
+            line = stripped[:abs_offset].count("\n") + 1
+            enclosing = _enclosing_c_function(funcs, abs_offset)
+            findings.append((line, field, enclosing, stmt.strip()))
+    return findings
+
+
+def _find_c_literal_packer_functions(
+    rel_path: str,
+    stripped: str,
+) -> list[tuple[int, str]]:
+    findings: list[tuple[int, str]] = []
+    for name, _start, _end, line, body_start, body_end in _c_function_spans(stripped):
+        if not _HWD_C_PACKER_FN_RE.match(name):
+            continue
+        body = stripped[body_start:body_end]
+        if not _HWD_C_DESC_CONTEXT_RE.search(name + " " + body):
+            continue
+        if not _HWD_C_LITERAL_BITOP_RE.search(body):
+            continue
+        if _HWD_C_GEN_REF_RE.search(body):
+            continue
+        findings.append((line, name))
+    return findings
+
+
+def _py_expr_has_literal_int(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if (
+            isinstance(child, ast.Constant)
+            and isinstance(child.value, int)
+            and not isinstance(child.value, bool)
+        ):
+            return True
+    return False
+
+
+def _py_expr_has_literal_bitop(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.BinOp) and isinstance(
+            child.op, (ast.LShift, ast.RShift, ast.BitAnd, ast.BitOr, ast.BitXor)
+        ):
+            if _py_expr_has_literal_int(child):
+                return True
+    return False
+
+
+def _py_node_has_hwd_gen_ref(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            if child.id in ("_HW_DESC_GEN", "hwd"):
+                return True
+            if child.id.startswith(("HWD_", "LP_HWD_", "LP_HW_TILE_DESC_")):
+                return True
+        elif isinstance(child, ast.Attribute):
+            if child.attr.startswith(("HWD_", "LP_HWD_", "LP_HW_TILE_DESC_")):
+                return True
+            if isinstance(child.value, ast.Name) and child.value.id in (
+                "_HW_DESC_GEN", "hwd",
+            ):
+                return True
+    return False
+
+
+def _scan_hwd_mirror_python(
+    rel_path: str,
+    text: str,
+    tree: ast.AST,
+) -> list[Violation]:
+    findings: list[Violation] = []
+
+    def add(node: ast.AST, symbol: str, detail: str) -> None:
+        findings.append(Violation(
+            rule=DESC_MIRROR_RULE,
+            path=rel_path,
+            line=int(getattr(node, "lineno", 1) or 1),
+            symbol=symbol,
+            message=(
+                "hand-written mirrored HWTileDesc bitfield/field/packer logic is "
+                "forbidden outside generated contract helpers "
+                f"({detail}: {symbol!r}); use litenpu.compiler._hw_desc_contract_gen"
+            ),
+        ))
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            value = node.value
+            if value is None:
+                continue
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    name = target.id
+                elif isinstance(target, ast.Attribute):
+                    name = target.attr
+                else:
+                    continue
+                if name.isupper() and _is_hwd_desc_layout_name(name):
+                    if (
+                        (_py_expr_has_literal_int(value) or _py_expr_has_literal_bitop(value))
+                        and not _py_node_has_hwd_gen_ref(value)
+                    ):
+                        add(node, name, "literal descriptor constant")
+                elif name in _HWD_DESC_UNIQUE_BITFIELD_FIELDS:
+                    if (
+                        _py_expr_has_literal_bitop(value)
+                        and not _py_node_has_hwd_gen_ref(value)
+                    ):
+                        add(node, name, "manual descriptor field bitfield composition")
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if not (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and key.value in _HWD_DESC_UNIQUE_BITFIELD_FIELDS
+                ):
+                    continue
+                if (
+                    _py_expr_has_literal_bitop(value)
+                    and not _py_node_has_hwd_gen_ref(value)
+                ):
+                    add(value, key.value, "manual descriptor dict field packing")
+        elif isinstance(node, ast.keyword) and node.arg:
+            if node.arg not in _HWD_DESC_UNIQUE_BITFIELD_FIELDS:
+                continue
+            if (
+                _py_expr_has_literal_bitop(node.value)
+                and not _py_node_has_hwd_gen_ref(node.value)
+            ):
+                add(node.value, node.arg, "manual descriptor keyword field packing")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if not (
+                _HWD_PY_PACKER_FN_RE.match(node.name)
+                or _HWD_PY_OPCODE_FN_RE.match(node.name)
+            ):
+                continue
+            body_nodes = [stmt for stmt in node.body if not isinstance(
+                stmt, (ast.FunctionDef, ast.AsyncFunctionDef)
+            )]
+            has_bitop = any(_py_expr_has_literal_bitop(stmt) for stmt in body_nodes)
+            has_gen_ref = any(_py_node_has_hwd_gen_ref(stmt) for stmt in body_nodes)
+            if has_bitop and not has_gen_ref:
+                add(node, node.name, "manual descriptor packer/opcode encoder function")
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def scan_descriptor_bitfield_mirror(
+    rel_path: str,
+    text: str,
+    *,
+    tree: ast.AST | None = None,
+) -> list[Violation]:
+    """Forbid hand-written mirrored HWTileDesc constants/packers in production sources."""
+    if not is_descriptor_bitfield_mirror_scan_target(rel_path):
+        return []
+    suffix = Path(rel_path).suffix.lower()
+    if suffix == ".py":
+        if tree is None:
+            try:
+                tree = ast.parse(text, filename=rel_path)
+            except SyntaxError:
+                return []
+        return _scan_hwd_mirror_python(rel_path, text, tree)
+    if suffix not in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
+        return []
+    stripped = _strip_c_comments_and_strings(text)
+    findings: list[Violation] = []
+    findings.extend(_scan_c_hwd_constant_violations(
+        rel_path,
+        stripped,
+        rule=DESC_MIRROR_RULE,
+        subject="production source",
+    ))
+    for line, field, _enclosing, _stmt in _collect_c_descriptor_field_bitops(
+        rel_path, stripped
+    ):
+        findings.append(Violation(
+            rule=DESC_MIRROR_RULE,
+            path=rel_path,
+            line=line,
+            symbol=field,
+            message=(
+                "hand-written mirrored HWTileDesc bitfield/field composition is "
+                f"forbidden in {rel_path} (field {field!r}); use generated "
+                "LP_HWD_* constants/inline codecs or compiler/plan_emitter.py"
+            ),
+        ))
+    for line, name in _find_c_literal_packer_functions(rel_path, stripped):
+        findings.append(Violation(
+            rule=DESC_MIRROR_RULE,
+            path=rel_path,
+            line=line,
+            symbol=name,
+            message=(
+                "duplicate hand-written HWTileDesc packer/opcode encoder function "
+                f"{name!r} is forbidden in {rel_path}; compiler/plan_emitter.py is "
+                "the sole op->descriptor emitter and generated helpers own field packing"
+            ),
+        ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
+def _is_per_op_kernel_helper_name(name: str) -> bool:
+    return bool(
+        _KERNEL_OP_IDENT_RE.search(name)
+        and _KERNEL_HELPER_WORD_RE.search(name)
+    )
+
+
+def scan_kernel_handwritten_op_branch(rel_path: str, text: str) -> list[Violation]:
+    """Guard kernel sources against new mirrored constants / hand-written op branches.
+
+    Active Phase 6 guard for the Phase 7 table-driven kernel rewrite:
+    * rejects new hand-written mirrored descriptor layout constants anywhere in
+      `driver/kernel/`;
+    * rejects manual `HWTileDesc` field bitfield operations outside the single
+      grandfathered legacy `driver/kernel/core/npu_graph.c:npu_validate_and_account_desc`;
+    * rejects duplicate descriptor packer functions;
+    * rejects new hand-written per-op (`HWOpMode`/`DMAOpSubMode`) validation/span
+      switch/if-chain helpers or op-specific span helper definitions outside the
+      same legacy exemption.
+    The full no-op-branch rule applies once Phase 7 removes
+    `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS`.
+    """
+    if not is_kernel_handwritten_op_branch_scan_target(rel_path):
+        return []
+    stripped = _strip_c_comments_and_strings(text)
+    findings: list[Violation] = []
+    findings.extend(_scan_c_hwd_constant_violations(
+        rel_path,
+        stripped,
+        rule=KERNEL_OP_BRANCH_RULE,
+        subject="kernel source",
+    ))
+    for line, field, enclosing, _stmt in _collect_c_descriptor_field_bitops(
+        rel_path, stripped
+    ):
+        if enclosing is not None and (
+            (rel_path, enclosing) in _KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS
+        ):
+            continue
+        findings.append(Violation(
+            rule=KERNEL_OP_BRANCH_RULE,
+            path=rel_path,
+            line=line,
+            symbol=field,
+            message=(
+                "kernel source must consume generated HWTileDesc bitfield helpers; "
+                f"manual descriptor field bitfield operation on {field!r} in "
+                f"{enclosing or '<top-level>'} is forbidden (Phase 7 removes the "
+                "legacy npu_graph.c exemption)"
+            ),
+        ))
+    for line, name in _find_c_literal_packer_functions(rel_path, stripped):
+        if (rel_path, name) in _KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS:
+            continue
+        findings.append(Violation(
+            rule=KERNEL_OP_BRANCH_RULE,
+            path=rel_path,
+            line=line,
+            symbol=name,
+            message=(
+                "kernel source must not define hand-written HWTileDesc packer/opcode "
+                f"encoder {name!r}; consume generated descriptor tables/helpers"
+            ),
+        ))
+    for name, _start, _end, line, body_start, body_end in _c_function_spans(stripped):
+        if (rel_path, name) in _KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS:
+            continue
+        body = stripped[body_start:body_end]
+        op_tokens = sorted(set(_KERNEL_OP_MODE_TOKEN_RE.findall(body)))
+        per_op_helper = _is_per_op_kernel_helper_name(name)
+        switch_on_op = False
+        for switch_match in _KERNEL_SWITCH_RE.finditer(body):
+            if re.search(r"\b(?:op_mode|submode)\b", switch_match.group(1)):
+                switch_on_op = True
+                break
+        if not (op_tokens or per_op_helper or switch_on_op):
+            continue
+        detail = []
+        if op_tokens:
+            detail.append("op-mode constants " + ",".join(op_tokens[:4]))
+        if per_op_helper:
+            detail.append("per-op helper name")
+        if switch_on_op:
+            detail.append("switch on op_mode/submode")
+        findings.append(Violation(
+            rule=KERNEL_OP_BRANCH_RULE,
+            path=rel_path,
+            line=line,
+            symbol=name,
+            message=(
+                "hand-written per-op kernel descriptor validation/span branch is "
+                f"forbidden in {name!r} ({'; '.join(detail)}); Phase 7 kernel must "
+                "use generated bitfield/rule/span tables (no handwritten per-op "
+                "switch/if chains)"
+            ),
+        ))
+    return sorted(set(findings), key=lambda v: v.sort_key())
+
+
 def scan_c_source(rel_path: str, text: str, *, root: Path = REPO_ROOT) -> list[Violation]:
     """Dispatch C/C++ boundary checks based on the repo-relative path."""
     findings: list[Violation] = []
@@ -2642,6 +3398,10 @@ def check_repo(
             findings.extend(scan_layout_primitive_ownership(rel, text))
         if suffix in (".c", ".h", ".cpp", ".cc", ".cxx", ".hpp"):
             findings.extend(scan_c_source(rel, text, root=root))
+
+        findings.extend(scan_descriptor_emitter_reintroduction(rel, text))
+        findings.extend(scan_descriptor_bitfield_mirror(rel, text, tree=parsed_tree))
+        findings.extend(scan_kernel_handwritten_op_branch(rel, text))
 
         if need_phase4_v6_only:
             findings.extend(scan_phase4_v6_only_references(

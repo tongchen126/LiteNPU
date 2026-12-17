@@ -41,6 +41,18 @@ else
   PROFILE_CFLAGS :=
 endif
 
+PYTHON_BIN ?= python3
+DEMO_PKGS_HDR := $(OUT_DIR)/generated_demo_pkgs.h
+DEMO_PKGS_GEN := $(REPO_ROOT)/demo/app_common/gen_demo_models.py
+CSR_CSV_FOR_DEMO := $(firstword $(wildcard \
+	$(OUT_DIR)/csr.csv \
+	$(BUILD_DIR)/csr.csv \
+	$(BUILD_DIR)/soc/csr.csv \
+	$(OUT_DIR)/soc/csr.csv))
+ifeq ($(strip $(CSR_CSV_FOR_DEMO)),)
+  CSR_CSV_FOR_DEMO := $(OUT_DIR)/csr.csv
+endif
+
 DEMO_CFLAGS := \
 	$(filter-out -Os -O0 -O1 -O3,$(CFLAGS)) \
 	-std=gnu99 -O2 -Wall -Wextra -Werror \
@@ -82,7 +94,10 @@ $(OBJ_DIR)/drv_%.o: $(REPO_ROOT)/driver/common/%.c | $(OBJ_DIR)
 $(OBJ_DIR)/backend_baremetal.o: $(BACKEND_SRC) | $(OBJ_DIR)
 	$(CC) -c $(DEMO_CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
 
-$(OBJ_DIR)/litenpu_demo_suite.o: $(SUITE_SRC) | $(OBJ_DIR)
+$(DEMO_PKGS_HDR): $(DEMO_PKGS_GEN) $(CSR_CSV_FOR_DEMO) | $(OBJ_DIR)
+	$(PYTHON_BIN) $(DEMO_PKGS_GEN) --csr-csv $(CSR_CSV_FOR_DEMO) --out-header $@
+
+$(OBJ_DIR)/litenpu_demo_suite.o: $(SUITE_SRC) $(DEMO_PKGS_HDR) | $(OBJ_DIR)
 	$(CC) -c $(DEMO_CFLAGS) -I$(BUILDINC_DIRECTORY) -o $@ $<
 
 $(OBJ_DIR)/main.o: $(MAIN_SRC) | $(OBJ_DIR)
@@ -111,6 +126,6 @@ endif
 -include $(OBJECTS:.o=.d)
 
 clean:
-	$(RM) -r $(OBJ_DIR) $(ELF_TARGET) $(ELF_TARGET).map $(BIN_TARGET)
+	$(RM) -r $(OBJ_DIR) $(ELF_TARGET) $(ELF_TARGET).map $(BIN_TARGET) $(DEMO_PKGS_HDR)
 
 .PHONY: all clean

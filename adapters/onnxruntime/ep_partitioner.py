@@ -8,38 +8,23 @@
 
 from copy import deepcopy
 import heapq
+import json
+from typing import Any
 
 import onnx
 from onnx import helper
 
-from litenpu.common import HardwareConfig, LayerFlags, OpType
+from litenpu.common import HardwareConfig, HWFeature, LayerFlags, OpType
+from litenpu.compiler import capabilities
 from litenpu.compiler.packer import compile_onnx_to_package
-try:
-    from litenpu.adapters.executorch.aot_partitioner import can_partition_onnx_node
-except ImportError:
-    from adapters.executorch.aot_partitioner import can_partition_onnx_node
 
 LITENPU_CUSTOM_OP_DOMAIN = "com.litenpu"
 LITENPU_CUSTOM_OP_NAME   = "LiteNPUSubgraph"
 
-_TRIVIAL_GLUE_OPS = frozenset({
-    "Identity",
-    "Dropout",
-    "Cast",
-    "Flatten",
-    "Reshape",
-    "Squeeze",
-    "Unsqueeze",
-    "QuantizeLinear",
-    "DequantizeLinear",
-})
-
-_BOUNDARY_PASS_OPS = frozenset({
-    int(OpType.NOP),
-    int(OpType.FLATTEN_RESHAPE),
-    int(OpType.QUANTIZE_INPUT),
-    int(OpType.DEQUANTIZE_OUTPUT),
-})
+# Compatibility aliases derived from the single-source `compiler.capabilities` tables.
+_TRIVIAL_GLUE_OPS = capabilities.ONNX_BOUNDARY_OPS
+_BOUNDARY_PASS_OPS = capabilities.BOUNDARY_PASS_LAYER_OPS
+_PARTITION_METADATA_KEY = "litenpu.partition.diagnostics"
 
 
 def _is_const_dq_node(node: onnx.NodeProto, init_map: dict[str, onnx.TensorProto]) -> bool:
@@ -276,22 +261,209 @@ def _find_convex_clusters(
     return clusters
 
 
+def _is_const_onnx_expr(
+    name: str,
+    producer_of: dict[str, int],
+    nodes: list[onnx.NodeProto],
+    init_map: dict[str, onnx.TensorProto],
+    memo: dict[str, bool],
+) -> bool:
+    """Return True when `name` is an initializer or constant-foldable expression."""
+    if not name:
+        return False
+    if name in init_map:
+        return True
+    if name in memo:
+        return memo[name]
+    memo[name] = False  # Cycle guard.
+    idx = producer_of.get(name)
+    if idx is None:
+        return False
+    node = nodes[idx]
+    op = str(node.op_type)
+    if op == "Constant":
+        ok = True
+    elif op == "DequantizeLinear":
+        ok = bool(node.input) and all(
+            (not inp) or _is_const_onnx_expr(inp, producer_of, nodes, init_map, memo)
+            for inp in node.input
+        )
+    elif op in ("Identity", "Cast", "Reshape", "Squeeze", "Unsqueeze", "Transpose") and node.input:
+        ok = _is_const_onnx_expr(node.input[0], producer_of, nodes, init_map, memo)
+    else:
+        ok = False
+    memo[name] = bool(ok)
+    return bool(ok)
+
+
+def _onnx_value_shape(
+    name: str,
+    vi_map: dict[str, onnx.ValueInfoProto],
+    init_map: dict[str, onnx.TensorProto],
+) -> tuple[int, ...] | None:
+    if name in init_map:
+        return tuple(int(d) for d in init_map[name].dims)
+    vi = vi_map.get(name)
+    if vi is None or not vi.HasField("type") or not vi.type.HasField("tensor_type"):
+        return None
+    dims: list[int] = []
+    for d in vi.type.tensor_type.shape.dim:
+        if d.dim_value <= 0:
+            return None
+        dims.append(int(d.dim_value))
+    return tuple(dims) if dims else None
+
+
+def _onnx_value_elem_type(
+    name: str,
+    vi_map: dict[str, onnx.ValueInfoProto],
+    init_map: dict[str, onnx.TensorProto],
+) -> int | None:
+    if name in init_map:
+        return int(init_map[name].data_type)
+    vi = vi_map.get(name)
+    if vi is None or not vi.HasField("type") or not vi.type.HasField("tensor_type"):
+        return None
+    et = int(vi.type.tensor_type.elem_type)
+    return et if et != onnx.TensorProto.UNDEFINED else None
+
+
+def _compute_fusion_contexts(
+    graph: onnx.GraphProto,
+    init_map: dict[str, onnx.TensorProto],
+    vi_map: dict[str, onnx.ValueInfoProto],
+    producer_of: dict[str, int],
+    consumers_of: dict[str, list[int]],
+    graph_outputs: set[str],
+    hw_config: HardwareConfig,
+) -> list[capabilities.OnnxFusionContext]:
+    """Build graph-local CORE_BASE fusion facts for every ONNX node in `graph`."""
+    nodes = list(graph.node)
+    memo_ctx: dict[int, capabilities.OnnxFusionContext] = {}
+    memo_prod: dict[int, bool] = {}
+    const_memo: dict[str, bool] = {}
+
+    def _is_core_base_producer(idx: int) -> bool:
+        if idx in memo_prod:
+            return memo_prod[idx]
+        memo_prod[idx] = False  # Cycle guard.
+        node = nodes[idx]
+        op = str(node.op_type)
+        if op in ("Conv", "Gemm", "MatMul"):
+            ok = True
+        elif op == "MatMulNBits":
+            ok = capabilities.has_feature(hw_config, HWFeature.LOWBIT)
+        elif op == "Add":
+            ctx = _context_for(idx)
+            ok = bool(capabilities.core_base_can_fuse_op("Add", fusion_context=ctx))
+        else:
+            ok = False
+        memo_prod[idx] = bool(ok)
+        return bool(ok)
+
+    def _context_for(idx: int) -> capabilities.OnnxFusionContext:
+        if idx in memo_ctx:
+            return memo_ctx[idx]
+        memo_ctx[idx] = capabilities.OnnxFusionContext()
+        node = nodes[idx]
+        op = str(node.op_type)
+        ctx = capabilities.OnnxFusionContext()
+        if op in ("Relu", "Clip") and node.input:
+            pidx = producer_of.get(node.input[0])
+            if pidx is not None:
+                pnode = nodes[pidx]
+                p_out = node.input[0]
+                p_users = consumers_of.get(p_out, [])
+                p_is_go = p_out in graph_outputs
+                act_outs = [o for o in node.output if o]
+                act_consumers: list[int] = []
+                for out_name in act_outs:
+                    act_consumers.extend(consumers_of.get(out_name, []))
+                trailing_ok = (
+                    not any(out_name in graph_outputs for out_name in act_outs) and
+                    len(act_consumers) == 1 and
+                    str(nodes[act_consumers[0]].op_type) == "QuantizeLinear"
+                )
+                ctx = capabilities.OnnxFusionContext(
+                    producer_op_name=str(pnode.op_type),
+                    producer_core_base_compute=_is_core_base_producer(pidx),
+                    producer_single_consumer=(len(p_users) == 1 and not p_is_go),
+                    producer_is_graph_output=p_is_go,
+                    trailing_qdq=trailing_ok,
+                )
+        elif op == "Add":
+            produced_inputs = [inp for inp in node.input if inp and inp in producer_of]
+            if produced_inputs:
+                prod_in = produced_inputs[0]
+                prod_idx = producer_of.get(prod_in)
+                others = [inp for inp in node.input if inp and inp != prod_in]
+                other_in = others[0] if others else ""
+                if prod_idx is not None:
+                    pnode = nodes[prod_idx]
+                    p_users = consumers_of.get(prod_in, [])
+                    p_is_go = prod_in in graph_outputs
+                    other_const = (
+                        _is_const_onnx_expr(other_in, producer_of, nodes, init_map, const_memo)
+                        if other_in else False
+                    )
+                    other_affine = False
+                    if other_const:
+                        o_sh = _onnx_value_shape(other_in, vi_map, init_map)
+                        p_sh = _onnx_value_shape(prod_in, vi_map, init_map)
+                        if o_sh is not None and p_sh is not None and len(p_sh) >= 1:
+                            oc = int(p_sh[-1])
+                            n_el = 1
+                            for d in o_sh:
+                                n_el *= int(d)
+                            other_affine = (
+                                n_el == oc and len(o_sh) >= 1 and int(o_sh[-1]) == oc
+                            )
+                    ctx = capabilities.OnnxFusionContext(
+                        producer_op_name=str(pnode.op_type),
+                        producer_core_base_compute=_is_core_base_producer(prod_idx),
+                        producer_single_consumer=(len(p_users) == 1 and not p_is_go),
+                        producer_is_graph_output=p_is_go,
+                        other_input_is_constant=bool(other_const),
+                        other_input_channel_affine=bool(other_affine),
+                    )
+        memo_ctx[idx] = ctx
+        return ctx
+
+    return [_context_for(i) for i in range(len(nodes))]
+
+
+def _attach_partition_diagnostics(model: onnx.ModelProto, summary: dict[str, Any]) -> None:
+    """Attach deterministic partition-policy diagnostics to `model.metadata_props`."""
+    payload = json.dumps(summary, sort_keys=True, separators=(",", ":"))
+    preserved = [mp for mp in model.metadata_props if mp.key != _PARTITION_METADATA_KEY]
+    del model.metadata_props[:]
+    model.metadata_props.extend(preserved)
+    prop = model.metadata_props.add()
+    prop.key = _PARTITION_METADATA_KEY
+    prop.value = payload
+
+
 def partition_onnx_for_litenpu(
     onnx_model: str | onnx.ModelProto,
     hw_config: HardwareConfig = HardwareConfig(),
     fallback_policy: str = "disabled",
     min_nodes: int = 1,
     device_uri: str | None = None,
+    *,
+    diagnostics_out: list[dict[str, Any]] | None = None,
 ) -> onnx.ModelProto:
-    """Partition an ONNX model into `com.litenpu::LiteNPUSubgraph` CustomOp nodes + CPU EP nodes."""
-    pol_norm = str(fallback_policy).strip().lower()
-    if pol_norm == "auto":
-        pol_norm = "auto_cpu"
-    if pol_norm not in ("disabled", "auto_cpu", "force_cpu"):
-        raise ValueError(
-            f"Unsupported fallback_policy={fallback_policy!r}; "
-            "expected 'disabled', 'auto_cpu', or 'force_cpu'."
-        )
+    """Partition an ONNX model into `com.litenpu::LiteNPUSubgraph` CustomOp nodes + CPU EP nodes.
+
+    Every node is classified through `compiler.capabilities.onnx_node_partition_decision` (with
+    graph-local CORE_BASE fusion facts).  Policies:
+      - `disabled`: only pure-HW clusters (plus boundary/layout ops) are offloaded; clusters with
+        CPU-fallback layers or compile errors are recursively split so supported regions remain
+        delegated rather than silently leaving the whole graph on CPU;
+      - `auto_cpu`/`force_cpu`: compiler-supported nodes may be delegated with CPU fallback layers.
+    Deterministic per-node diagnostics are appended to `diagnostics_out` when provided and always
+    embedded in the returned model as JSON metadata prop `litenpu.partition.diagnostics`.
+    """
+    pol_norm = capabilities.normalize_fallback_policy(fallback_policy)
 
     orig = onnx.load(onnx_model) if isinstance(onnx_model, str) else deepcopy(onnx_model)
     try:
@@ -317,11 +489,50 @@ def partition_onnx_for_litenpu(
         for inp in _node_all_inputs(node):
             consumers_of.setdefault(inp, []).append(idx)
 
-    eligible = [
-        (not _is_const_dq_node(node, init_map))
-        and can_partition_onnx_node(node, hw_config=hw_config, fallback_policy=pol_norm)
-        for node in graph.node
+    fusion_contexts = _compute_fusion_contexts(
+        graph, init_map, vi_map, producer_of, consumers_of, graph_outputs, hw_config
+    )
+    decisions = [
+        capabilities.onnx_node_partition_decision(
+            node,
+            hw_config=hw_config,
+            fallback_policy=pol_norm,
+            fusion_context=fusion_contexts[idx],
+        )
+        for idx, node in enumerate(graph.node)
     ]
+    const_dq_flags = [_is_const_dq_node(node, init_map) for node in graph.node]
+    eligible = [
+        (not const_dq_flags[idx]) and decisions[idx].eligible
+        for idx in range(num_nodes)
+    ]
+    node_diags: dict[int, dict[str, Any]] = {}
+    for idx, node in enumerate(graph.node):
+        dec = decisions[idx]
+        if const_dq_flags[idx]:
+            action, reason = "metadata", "const_weight_dequantize"
+            constraint, detail = "", ""
+        elif eligible[idx]:
+            action, reason = "candidate", dec.reason_code
+            constraint, detail = dec.constraint, dec.detail
+        else:
+            action, reason = "cpu", dec.reason_code
+            constraint, detail = dec.constraint, dec.detail
+        node_diags[idx] = {
+            "index": idx,
+            "name": node.name or f"{node.op_type}_{idx}",
+            "op_type": str(node.op_type),
+            "action": action,
+            "eligible": bool(eligible[idx]),
+            "reason_code": reason,
+            "decision_reason_code": dec.reason_code,
+            "constraint": constraint,
+            "detail": detail,
+            "hw_capable": bool(dec.hw_capable),
+            "fused_core_base": bool(dec.fused_core_base),
+            "required_features": None if dec.required_features is None else int(dec.required_features),
+            "missing_features": int(dec.missing_features),
+        }
 
     clusters = _find_convex_clusters(graph, eligible)
     replacements: dict[int, onnx.NodeProto] = {}
@@ -329,13 +540,21 @@ def partition_onnx_for_litenpu(
     preserved_vi_names: set[str] = set()
     sub_count = 0
 
-    for cluster in clusters:
-        has_compute = any(
-            graph.node[i].op_type not in _TRIVIAL_GLUE_OPS for i in cluster
-        )
-        if not has_compute or len(cluster) < int(min_nodes):
-            continue
+    def _mark_cpu(node_indices: list[int], reason: str, detail: str = "") -> None:
+        for node_idx in node_indices:
+            if node_diags[node_idx]["action"] != "delegated":
+                node_diags[node_idx]["action"] = "cpu"
+                node_diags[node_idx]["reason_code"] = reason
+                node_diags[node_idx]["detail"] = detail
 
+    def _try_compile_cluster(cluster: list[int]) -> tuple[Any | None, str, str, list[str]]:
+        has_compute = any(
+            str(graph.node[i].op_type) not in _TRIVIAL_GLUE_OPS for i in cluster
+        )
+        if not has_compute:
+            return None, "glue_only", "", []
+        if len(cluster) < int(min_nodes):
+            return None, "below_min_nodes", f"nodes={len(cluster)};min_nodes={int(min_nodes)}", []
         extracted = _build_subgraph_model(
             base_model=model,
             node_indices=cluster,
@@ -347,27 +566,64 @@ def partition_onnx_for_litenpu(
             subgraph_name=f"litenpu_subgraph_{sub_count}",
         )
         if extracted is None:
-            continue
-
+            return None, "no_io_boundary", "", []
         sub_model, sub_ins, sub_outs = extracted
+        cluster_names = {str(graph.node[i].name) for i in cluster if graph.node[i].name}
         try:
             compiled = compile_onnx_to_package(
                 sub_model,
                 hw_config=hw_config,
                 include_io_bindings=True,
             )
-        except Exception:
-            continue
-
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            offending = sorted(name for name in cluster_names if name in str(exc))
+            return None, "compile_error", msg, offending
         if pol_norm == "disabled":
-            has_cpu_layer = any(
-                not (d.flags & int(LayerFlags.HW_ACCELERATED))
+            cpu_layers = [
+                (i, OpType(d.op_type).name, str(compiled.lowered.layer_names[i]))
+                for i, d in enumerate(compiled.lowered.layer_descs)
+                if not (d.flags & int(LayerFlags.HW_ACCELERATED))
                 and int(d.op_type) not in _BOUNDARY_PASS_OPS
-                for d in compiled.lowered.layer_descs
-            )
-            if has_cpu_layer:
-                continue
+            ]
+            if cpu_layers:
+                detail = ",".join(f"L{i}:{name}" for i, name, _ln in cpu_layers)
+                offending = sorted({
+                    ln for _i, _nm, ln in cpu_layers if ln in cluster_names
+                })
+                return None, "disabled_cpu_fallback_layer", detail, offending
+        return (sub_model, sub_ins, sub_outs, compiled), "", "", []
 
+    def _safe_split_position(cluster: list[int]) -> int | None:
+        """Return a QDQ-safe cut position within `cluster`, or None."""
+        candidates: list[int] = []
+        for pos in range(1, len(cluster)):
+            left_idx = cluster[pos - 1]
+            right_idx = cluster[pos]
+            left_node = graph.node[left_idx]
+            right_node = graph.node[right_idx]
+            left_op = str(left_node.op_type)
+            right_op = str(right_node.op_type)
+            left_ok = left_op in (
+                "QuantizeLinear", "DequantizeLinear", "Identity", "Dropout", "Cast",
+                "Flatten", "Reshape", "Squeeze", "Unsqueeze",
+            )
+            if not left_ok and left_node.output:
+                et = _onnx_value_elem_type(left_node.output[0], vi_map, init_map)
+                left_ok = et is not None and et != onnx.TensorProto.FLOAT
+            right_ok = right_op in ("QuantizeLinear", "DequantizeLinear")
+            if not right_ok and right_node.input:
+                et = _onnx_value_elem_type(right_node.input[0], vi_map, init_map)
+                right_ok = et is not None and et != onnx.TensorProto.FLOAT
+            if left_ok and right_ok:
+                candidates.append(pos)
+        if not candidates:
+            return None
+        return min(candidates, key=lambda p: abs(p - len(cluster) // 2))
+
+    def _emit_subgraph(cluster: list[int], extracted: Any) -> None:
+        nonlocal sub_count
+        sub_model, sub_ins, sub_outs, compiled = extracted
         pkg_tensor_attr = helper.make_tensor(
             name="litenpu_pkg_tensor",
             data_type=onnx.TensorProto.UINT8,
@@ -385,7 +641,6 @@ def partition_onnx_for_litenpu(
         }
         if device_uri is not None and str(device_uri).strip():
             node_attrs["device_uri"] = str(device_uri).strip()
-
         custom_node = helper.make_node(
             LITENPU_CUSTOM_OP_NAME,
             inputs=sub_ins,
@@ -398,9 +653,62 @@ def partition_onnx_for_litenpu(
         replaced_indices.update(cluster)
         preserved_vi_names.update(sub_ins)
         preserved_vi_names.update(sub_outs)
+        for node_idx in cluster:
+            node_diags[node_idx]["action"] = "delegated"
+            node_diags[node_idx]["reason_code"] = "delegated"
+            node_diags[node_idx]["constraint"] = ""
+            node_diags[node_idx]["detail"] = f"subgraph={sub_count}"
         sub_count += 1
 
+    def _process_cluster(cluster: list[int]) -> None:
+        if not cluster:
+            return
+        extracted, reason, detail, offending_names = _try_compile_cluster(cluster)
+        if extracted is not None:
+            _emit_subgraph(cluster, extracted)
+            return
+        if offending_names:
+            blocked = {
+                i for i in cluster
+                if graph.node[i].name and str(graph.node[i].name) in offending_names
+            }
+            if blocked:
+                for i in blocked:
+                    node_diags[i]["action"] = "cpu"
+                    node_diags[i]["reason_code"] = reason
+                    node_diags[i]["detail"] = detail
+                sub_mask = [False] * num_nodes
+                for i in cluster:
+                    if i not in blocked:
+                        sub_mask[i] = eligible[i]
+                for subcluster in _find_convex_clusters(graph, sub_mask):
+                    _process_cluster(subcluster)
+                return
+        if len(cluster) > 1 and reason not in ("glue_only", "below_min_nodes"):
+            cut = _safe_split_position(cluster)
+            if cut is not None:
+                _process_cluster(cluster[:cut])
+                _process_cluster(cluster[cut:])
+                return
+        _mark_cpu(cluster, reason, detail=detail)
+
+    for cluster in clusters:
+        _process_cluster(cluster)
+
+    diag_nodes = [node_diags[i] for i in range(num_nodes)]
+    summary = {
+        "policy": pol_norm,
+        "custom_subgraphs": int(sub_count),
+        "delegated_nodes": int(sum(1 for d in diag_nodes if d["action"] == "delegated")),
+        "cpu_nodes": int(sum(1 for d in diag_nodes if d["action"] == "cpu")),
+        "metadata_nodes": int(sum(1 for d in diag_nodes if d["action"] == "metadata")),
+        "nodes": diag_nodes,
+    }
+    if diagnostics_out is not None:
+        diagnostics_out.extend(deepcopy(diag_nodes))
+
     if sub_count == 0:
+        _attach_partition_diagnostics(model, summary)
         return model
 
     new_nodes: list[onnx.NodeProto] = []
@@ -464,4 +772,5 @@ def partition_onnx_for_litenpu(
 
     out_model = helper.make_model(new_graph, opset_imports=opsets)
     out_model.ir_version = model.ir_version
+    _attach_partition_diagnostics(out_model, summary)
     return out_model

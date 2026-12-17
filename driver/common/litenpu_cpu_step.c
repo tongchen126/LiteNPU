@@ -334,7 +334,10 @@ static int cs_build_desc_impl(
     out_desc->out_zp         = (int32_t)rec->out_zp;
     out_desc->clamp_min      = rec->clamp_min;
     out_desc->clamp_max      = rec->clamp_max;
-    out_desc->weights_packed = (hw_accel != 0);
+    /* v6 compiler lowering always tile-packs GEMM/CONV2D/DEPTHWISE_CONV2D
+     * weights regardless of `HW_ACCELERATED`; the op-type switch below maps
+     * the matching packed vs raw weight layout. */
+    out_desc->weights_packed = false;
     out_desc->per_channel    = (per_ch != 0);
     out_desc->asym_w_zp      = ((rec->layer_flags & LITENPU_LAYER_FLAG_ASYM_WEIGHT_ZP) != 0u);
     out_desc->transpose_b    = ((rec->layer_flags & LITENPU_LAYER_FLAG_TRANSPOSE_B) != 0u);
@@ -362,6 +365,7 @@ static int cs_build_desc_impl(
         uint32_t n_rec_cnt = 0u;
         uint64_t epi_bytes = 0ULL;
         uint32_t epi_rec;
+        out_desc->weights_packed = true;
         rc = lp_layout_epi_plan((uint32_t)rec->out_c,
                                 (uint32_t)rec->n_padded,
                                 LP_LAYOUT_EPI_MAX, 0,
@@ -420,6 +424,7 @@ static int cs_build_desc_impl(
         uint32_t n_pad = 0u;
         uint64_t epi_bytes = 0ULL;
         uint32_t epi_rec;
+        out_desc->weights_packed = true;
         rc = lp_layout_epi_plan((uint32_t)rec->out_c,
                                 (uint32_t)rec->n_padded,
                                 LP_LAYOUT_EPI_MAX, 0,
@@ -1104,7 +1109,7 @@ static int cs_validate_operands(
             (void)lp_layout_packed_weight_group_ok(frozen_tk,
                                                    op->group_size,
                                                    &group_ok);
-            if (!hw_accel || !w_is_4b || frozen_tk == 0u ||
+            if (!op->weights_packed || !w_is_4b || frozen_tk == 0u ||
                 group_ok == 0) {
                 return LITENPU_ERR_INVALID_ARG;
             }

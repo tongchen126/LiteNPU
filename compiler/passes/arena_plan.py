@@ -661,8 +661,11 @@ def plan_static_arena(
                 if needs_im2col:
                     m_pad = align_up(m_rows, tm)
                     # Scratch materialization (`materialize_hw_input_buffer` / C CPU im2col)
-                    # writes a dense `[m_pad, k_pad]` buffer; keep the padded scratch contract.
-                    max_scratch_bytes = max(max_scratch_bytes, align_up(m_pad * k_pad, LITENPU_ALIGN_BYTES))
+                    # writes one dense `[m_pad, k_pad]` buffer per channel group at
+                    # `in2_arena_off + g * m_pad * k_pad` (plan emitter / emulator contract).
+                    group_scratch = m_pad * k_pad
+                    scratch_span  = align_up(groups * group_scratch, LITENPU_ALIGN_BYTES)
+                    max_scratch_bytes = max(max_scratch_bytes, scratch_span)
                     in_req            = align_up(in_rows * src_s, LITENPU_ALIGN_BYTES)
                     root_size[r_in]   = max(root_size.get(r_in, 0), in_req)
                 elif use_sp_im2col:

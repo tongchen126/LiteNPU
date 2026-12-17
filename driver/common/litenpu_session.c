@@ -24,6 +24,7 @@
 #endif
 
 #define LITENPU_SESSION_MAX_ASYNC_SLOTS LITENPU_RUNNER_MAX_ARENA_SLOTS
+#define LITENPU_SESSION_DYN_IO_ALIGN   16u
 #include "litenpu_session_internal.h"
 
 /* Freestanding String & Division Helpers -------------------------------------------------------- */
@@ -138,6 +139,36 @@ void sess_set_error(litenpu_session_t *sess, const char *msg, int32_t rc)
 size_t sess_align_up_size(size_t val, size_t align)
 {
     return (val + (align - 1u)) & ~(align - 1u);
+}
+
+static size_t sess_dyn_io_res_offset(size_t io_count, size_t desc_bytes)
+{
+    return sess_align_up_size(io_count * desc_bytes,
+                              (size_t)LITENPU_SESSION_DYN_IO_ALIGN);
+}
+
+static sess_io_res_t *sess_dyn_in_res(litenpu_session_t *sess)
+{
+    size_t off;
+
+    if (sess == NULL || sess->model == NULL || sess->dyn_run_ins == NULL) {
+        return NULL;
+    }
+    off = sess_dyn_io_res_offset((size_t)sess->model->num_inputs,
+                                 sizeof(litenpu_runner_in_t));
+    return (sess_io_res_t *)(void *)((uint8_t *)sess->dyn_run_ins + off);
+}
+
+static sess_io_res_t *sess_dyn_out_res(litenpu_session_t *sess)
+{
+    size_t off;
+
+    if (sess == NULL || sess->model == NULL || sess->dyn_run_outs == NULL) {
+        return NULL;
+    }
+    off = sess_dyn_io_res_offset((size_t)sess->model->num_outputs,
+                                 sizeof(litenpu_runner_out_t));
+    return (sess_io_res_t *)(void *)((uint8_t *)sess->dyn_run_outs + off);
 }
 
 uint32_t sess_dtype_bytes(uint8_t dtype)
@@ -366,19 +397,31 @@ int litenpu_session_create(
         uint32_t max_io = (model->num_inputs > model->num_outputs)
                               ? model->num_inputs
                               : model->num_outputs;
+        size_t in_desc_off;
+        size_t out_desc_off;
+        size_t in_block_bytes;
+        size_t out_block_bytes;
         if (dev->hooks.host_alloc == NULL) {
             litenpu_session_destroy(s);
             return LITENPU_ERR_POOL_EXHAUSTED;
         }
+        in_desc_off = sess_dyn_io_res_offset((size_t)model->num_inputs,
+                                             sizeof(litenpu_runner_in_t));
+        out_desc_off = sess_dyn_io_res_offset((size_t)model->num_outputs,
+                                              sizeof(litenpu_runner_out_t));
+        in_block_bytes = in_desc_off +
+            (size_t)model->num_inputs * sizeof(sess_io_res_t);
+        out_block_bytes = out_desc_off +
+            (size_t)model->num_outputs * sizeof(sess_io_res_t);
         s->dyn_run_ins = (litenpu_runner_in_t *)dev->hooks.host_alloc(
             dev->hooks.user_ctx,
-            (size_t)model->num_inputs * sizeof(litenpu_runner_in_t),
-            16u
+            in_block_bytes,
+            (size_t)LITENPU_SESSION_DYN_IO_ALIGN
         );
         s->dyn_run_outs = (litenpu_runner_out_t *)dev->hooks.host_alloc(
             dev->hooks.user_ctx,
-            (size_t)model->num_outputs * sizeof(litenpu_runner_out_t),
-            16u
+            out_block_bytes,
+            (size_t)LITENPU_SESSION_DYN_IO_ALIGN
         );
         if (s->dyn_run_ins == NULL || s->dyn_run_outs == NULL) {
             litenpu_session_destroy(s);
@@ -422,6 +465,11 @@ void sess_release_io_res_list(
             dev->hooks.host_free(dev->hooks.user_ctx, r->staging_host);
             r->staging_host = NULL;
         }
+        if (r->staging_reuse) {
+            r->staging_host  = NULL;
+            r->staging_bytes = 0u;
+            r->staging_reuse = false;
+        }
         if (r->cache_entry != NULL && r->cache_entry->pin_count > 0u) {
             r->cache_entry->pin_count -= 1u;
             r->cache_entry = NULL;
@@ -429,28 +477,53 @@ void sess_release_io_res_list(
     }
 }
 
-static void sess_clear_async_slot(
+static void sess_clear_async_slot_ex(
     litenpu_device_t  *dev,
-    sess_async_slot_t *slot)
+    sess_async_slot_t *slot,
+    bool               free_tracking_lists)
 {
+    sess_io_res_t *keep_ins  = NULL;
+    sess_io_res_t *keep_outs = NULL;
+
     if (slot == NULL) {
         return;
     }
     if (slot->ins != NULL) {
         sess_release_io_res_list(dev, slot->ins, slot->num_in);
-        if (slot->ins != slot->static_ins &&
-            dev != NULL && dev->hooks.host_free != NULL) {
-            dev->hooks.host_free(dev->hooks.user_ctx, slot->ins);
+        if (slot->ins != slot->static_ins) {
+            if (free_tracking_lists) {
+                if (dev != NULL && dev->hooks.host_free != NULL) {
+                    dev->hooks.host_free(dev->hooks.user_ctx, slot->ins);
+                }
+            } else {
+                keep_ins = slot->ins;
+            }
         }
     }
     if (slot->outs != NULL) {
         sess_release_io_res_list(dev, slot->outs, slot->num_out);
-        if (slot->outs != slot->static_outs &&
-            dev != NULL && dev->hooks.host_free != NULL) {
-            dev->hooks.host_free(dev->hooks.user_ctx, slot->outs);
+        if (slot->outs != slot->static_outs) {
+            if (free_tracking_lists) {
+                if (dev != NULL && dev->hooks.host_free != NULL) {
+                    dev->hooks.host_free(dev->hooks.user_ctx, slot->outs);
+                }
+            } else {
+                keep_outs = slot->outs;
+            }
         }
     }
     litenpu_drv_memzero(slot, sizeof(*slot));
+    if (!free_tracking_lists) {
+        slot->ins  = keep_ins;
+        slot->outs = keep_outs;
+    }
+}
+
+static void sess_clear_async_slot(
+    litenpu_device_t  *dev,
+    sess_async_slot_t *slot)
+{
+    sess_clear_async_slot_ex(dev, slot, false);
 }
 
 void litenpu_session_destroy(litenpu_session_t *sess)
@@ -509,7 +582,7 @@ void litenpu_session_destroy(litenpu_session_t *sess)
 
     if (sess->async_slots != NULL) {
         for (i = 0u; i < sess->async_slot_cap; ++i) {
-            sess_clear_async_slot(dev, &sess->async_slots[i]);
+            sess_clear_async_slot_ex(dev, &sess->async_slots[i], true);
         }
         if (sess->async_slots_heap && dev != NULL && dev->hooks.host_free != NULL) {
             dev->hooks.host_free(dev->hooks.user_ctx, sess->async_slots);
@@ -527,6 +600,11 @@ void litenpu_session_destroy(litenpu_session_t *sess)
         }
         if (sess->dyn_run_outs != NULL) {
             dev->hooks.host_free(dev->hooks.user_ctx, sess->dyn_run_outs);
+        }
+        if (sess->reusable_staging != NULL) {
+            dev->hooks.host_free(dev->hooks.user_ctx, sess->reusable_staging);
+            sess->reusable_staging = NULL;
+            sess->reusable_staging_bytes = 0u;
         }
     }
 
@@ -682,13 +760,9 @@ static int sess_run_locked(
             sess_set_error(sess, "Too many inputs without host_alloc", LITENPU_ERR_POOL_EXHAUSTED);
             return LITENPU_ERR_POOL_EXHAUSTED;
         }
-        in_res = (sess_io_res_t *)sess->dev->hooks.host_alloc(
-            sess->dev->hooks.user_ctx,
-            (size_t)num_in * sizeof(sess_io_res_t),
-            16u
-        );
+        in_res = sess_dyn_in_res(sess);
         if (in_res == NULL) {
-            sess_set_error(sess, "Failed to allocate input tracking list", LITENPU_ERR_NO_MEM);
+            sess_set_error(sess, "Input tracking storage unavailable", LITENPU_ERR_NO_MEM);
             return LITENPU_ERR_NO_MEM;
         }
         litenpu_drv_memzero(in_res, (size_t)num_in * sizeof(sess_io_res_t));
@@ -696,22 +770,12 @@ static int sess_run_locked(
 
     if (num_out > LITENPU_SESSION_MAX_STATIC_IO) {
         if (sess->dev->hooks.host_alloc == NULL) {
-            if (in_res != in_res_static && sess->dev->hooks.host_free != NULL) {
-                sess->dev->hooks.host_free(sess->dev->hooks.user_ctx, in_res);
-            }
             sess_set_error(sess, "Too many outputs without host_alloc", LITENPU_ERR_POOL_EXHAUSTED);
             return LITENPU_ERR_POOL_EXHAUSTED;
         }
-        out_res = (sess_io_res_t *)sess->dev->hooks.host_alloc(
-            sess->dev->hooks.user_ctx,
-            (size_t)num_out * sizeof(sess_io_res_t),
-            16u
-        );
+        out_res = sess_dyn_out_res(sess);
         if (out_res == NULL) {
-            if (in_res != in_res_static && sess->dev->hooks.host_free != NULL) {
-                sess->dev->hooks.host_free(sess->dev->hooks.user_ctx, in_res);
-            }
-            sess_set_error(sess, "Failed to allocate output tracking list", LITENPU_ERR_NO_MEM);
+            sess_set_error(sess, "Output tracking storage unavailable", LITENPU_ERR_NO_MEM);
             return LITENPU_ERR_NO_MEM;
         }
         litenpu_drv_memzero(out_res, (size_t)num_out * sizeof(sess_io_res_t));
@@ -758,12 +822,6 @@ static int sess_run_locked(
 done:
     sess_release_io_res_list(sess->dev, in_res, num_in);
     sess_release_io_res_list(sess->dev, out_res, num_out);
-    if (in_res != in_res_static && sess->dev->hooks.host_free != NULL) {
-        sess->dev->hooks.host_free(sess->dev->hooks.user_ctx, in_res);
-    }
-    if (out_res != out_res_static && sess->dev->hooks.host_free != NULL) {
-        sess->dev->hooks.host_free(sess->dev->hooks.user_ctx, out_res);
-    }
     return rc;
 }
 
@@ -840,6 +898,8 @@ static int sess_run_async_locked(
     sess_async_slot_t          **slot_out)
 {
     sess_async_slot_t *slot = NULL;
+    sess_io_res_t *keep_ins = NULL;
+    sess_io_res_t *keep_outs = NULL;
     litenpu_runner_in_t *run_ins;
     litenpu_runner_out_t *run_outs;
     size_t static_bump_off = 0u;
@@ -879,7 +939,15 @@ static int sess_run_async_locked(
         return LITENPU_ERR_BUSY;
     }
 
+    if (slot->ins != NULL && slot->ins != slot->static_ins) {
+        keep_ins = slot->ins;
+    }
+    if (slot->outs != NULL && slot->outs != slot->static_outs) {
+        keep_outs = slot->outs;
+    }
     litenpu_drv_memzero(slot, sizeof(*slot));
+    slot->ins       = keep_ins;
+    slot->outs      = keep_outs;
     slot->in_use    = true;
     slot->handle_id = sess->next_async_id++;
     if (sess->next_async_id == 0ULL) {
@@ -931,17 +999,23 @@ static int sess_run_async_locked(
     }
 
     if (num_in <= LITENPU_SESSION_MAX_STATIC_IO) {
+        if (slot->ins != NULL && slot->ins != slot->static_ins &&
+            sess->dev->hooks.host_free != NULL) {
+            sess->dev->hooks.host_free(sess->dev->hooks.user_ctx, slot->ins);
+        }
         slot->ins = slot->static_ins;
     } else if (sess->dev->hooks.host_alloc != NULL) {
-        slot->ins = (sess_io_res_t *)sess->dev->hooks.host_alloc(
-            sess->dev->hooks.user_ctx,
-            (size_t)num_in * sizeof(sess_io_res_t),
-            16u
-        );
         if (slot->ins == NULL) {
-            sess_clear_async_slot(sess->dev, slot);
-            sess_set_error(sess, "Failed to allocate async input tracking list", LITENPU_ERR_NO_MEM);
-            return LITENPU_ERR_NO_MEM;
+            slot->ins = (sess_io_res_t *)sess->dev->hooks.host_alloc(
+                sess->dev->hooks.user_ctx,
+                (size_t)num_in * sizeof(sess_io_res_t),
+                (size_t)LITENPU_SESSION_DYN_IO_ALIGN
+            );
+            if (slot->ins == NULL) {
+                sess_clear_async_slot(sess->dev, slot);
+                sess_set_error(sess, "Failed to allocate async input tracking list", LITENPU_ERR_NO_MEM);
+                return LITENPU_ERR_NO_MEM;
+            }
         }
         litenpu_drv_memzero(slot->ins, (size_t)num_in * sizeof(sess_io_res_t));
     } else {
@@ -952,17 +1026,23 @@ static int sess_run_async_locked(
     slot->num_in = num_in;
 
     if (num_out <= LITENPU_SESSION_MAX_STATIC_IO) {
+        if (slot->outs != NULL && slot->outs != slot->static_outs &&
+            sess->dev->hooks.host_free != NULL) {
+            sess->dev->hooks.host_free(sess->dev->hooks.user_ctx, slot->outs);
+        }
         slot->outs = slot->static_outs;
     } else if (sess->dev->hooks.host_alloc != NULL) {
-        slot->outs = (sess_io_res_t *)sess->dev->hooks.host_alloc(
-            sess->dev->hooks.user_ctx,
-            (size_t)num_out * sizeof(sess_io_res_t),
-            16u
-        );
         if (slot->outs == NULL) {
-            sess_clear_async_slot(sess->dev, slot);
-            sess_set_error(sess, "Failed to allocate async output tracking list", LITENPU_ERR_NO_MEM);
-            return LITENPU_ERR_NO_MEM;
+            slot->outs = (sess_io_res_t *)sess->dev->hooks.host_alloc(
+                sess->dev->hooks.user_ctx,
+                (size_t)num_out * sizeof(sess_io_res_t),
+                (size_t)LITENPU_SESSION_DYN_IO_ALIGN
+            );
+            if (slot->outs == NULL) {
+                sess_clear_async_slot(sess->dev, slot);
+                sess_set_error(sess, "Failed to allocate async output tracking list", LITENPU_ERR_NO_MEM);
+                return LITENPU_ERR_NO_MEM;
+            }
         }
         litenpu_drv_memzero(slot->outs, (size_t)num_out * sizeof(sess_io_res_t));
     } else {

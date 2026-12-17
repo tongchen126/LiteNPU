@@ -1,0 +1,1309 @@
+#
+# This file is part of LiteNPU.
+#
+# Copyright (c) 2026 LiteNPU Contributors
+# SPDX-License-Identifier: BSD-2-Clause
+
+"""Phase 6 P6-SPEC single-source HWTileDesc descriptor contract tests.
+
+Covers:
+  * generated Python/C descriptor field + bitfield layout and pack/unpack helpers;
+  * closed per-op/submode rule, feature, span, align, and accounting reference evaluator
+    parity between generated Python and generated freestanding C tables;
+  * positive representative descriptors built with the current compiler
+    `plan_emitter.py` packing helpers (all HWOpMode + DMAOpSubMode values) and explicit
+    reference span/feature/account expectations;
+  * negative validation/feature/config/accounting cases;
+  * structural schema rejection of invalid spec mutations;
+  * generator `--check` freshness and tamper detection for all generated artifacts;
+  * read-only independence of `compiler/emulator.py` (no generator imports).
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from litenpu.common import (  # noqa: E402
+    AddrSpaceID,
+    DescOpcode,
+    DType,
+    HWTileDesc,
+    HWOpMode,
+    HardwareConfig,
+    DescOpcode as _DO,
+    get_build_dir,
+    get_tool_env,
+    pack_addr_space_cfg,
+)
+from litenpu.compiler import _hw_desc_contract_gen as hwd  # noqa: E402
+from litenpu.compiler import _plan_contract_gen as plan_gen  # noqa: E402
+from litenpu.compiler import plan_emitter as pe  # noqa: E402
+from litenpu.compiler import plan_payload as pp  # noqa: E402
+from litenpu.compiler import plan_schema as ps  # noqa: E402
+from tools import gen_contracts  # noqa: E402
+
+_WORK = get_build_dir("refactor", "P6", "SPEC", "test_descriptor_contract_gen")
+_INT32 = int(DType.INT32)
+_INT8 = int(DType.INT8)
+_UINT8 = int(DType.UINT8)
+_INT4 = int(DType.INT4)
+_DMA_BYTES = 16
+_TM = _TN = _TK = 16
+_SIMD_K = 8
+_LANES = 8
+_FULL_FEATS = 0x0F
+_DTYPE_MASK = 0x3FE  # INT8..FP32 bits 1..9
+
+
+# --- Reference packing through current plan_emitter helpers -------------------------------------
+
+def _flags(**kw) -> int:
+    args = dict(
+        accum_init=False, accum_out=False, per_channel=False,
+        op_mode=0, in_dtype=0, w_dtype=0, m_valid=0, out_dtype=0,
+        fused_lut=False, asym_w_zp=False, modifier_flag=False,
+        spatial_im2col=False,
+    )
+    args.update(kw)
+    ref = pe._pack_flags_word(**args)
+    gen = hwd.pack_field_word("flags", {
+        "accum_init": 1 if args["accum_init"] else 0,
+        "accum_out": 1 if args["accum_out"] else 0,
+        "per_channel": 1 if args["per_channel"] else 0,
+        "op_mode": args["op_mode"],
+        "in_dtype": args["in_dtype"],
+        "w_dtype": args["w_dtype"],
+        "m_valid": args["m_valid"],
+        "out_dtype": args["out_dtype"],
+        "fused_lut": 1 if args["fused_lut"] else 0,
+        "asym_w_zp": 1 if args["asym_w_zp"] else 0,
+        "modifier": 1 if args["modifier_flag"] else 0,
+        "spatial_im2col": 1 if args["spatial_im2col"] else 0,
+    })
+    assert ref == gen, (hex(ref), hex(gen))
+    return ref
+
+
+def _quant(out_zp=0, clamp_min=0, clamp_max=127, out_dtype=_INT8, **kw) -> int:
+    args = dict(
+        out_zp=out_zp, clamp_min=clamp_min, clamp_max=clamp_max, out_dtype=out_dtype,
+        reuse_epi=kw.get("reuse_epi", False),
+        sp_cache_reset=kw.get("sp_cache_reset", False),
+        tile_blocked_in=kw.get("tile_blocked_in", False),
+        reuse_lut=kw.get("reuse_lut", False),
+    )
+    ref = pe._pack_quant_cfg_word(**args)
+    gen = hwd.pack_field_word("quant_cfg", {
+        "out_zp": out_zp & 0xFF,
+        "clamp_min": pe._pack_clamp_byte(clamp_min, out_dtype) & 0xFF,
+        "clamp_max": pe._pack_clamp_byte(clamp_max, out_dtype) & 0xFF,
+        "reuse_epi": 1 if args["reuse_epi"] else 0,
+        "sp_cache_reset": 1 if args["sp_cache_reset"] else 0,
+        "tile_blocked_in": 1 if args["tile_blocked_in"] else 0,
+        "reuse_lut": 1 if args["reuse_lut"] else 0,
+        "win_sw_hi": 0, "win_sh_hi": 0, "win_kw_hi": 0, "win_kh_hi": 0,
+    })
+    assert ref == gen, (hex(ref), hex(gen))
+    return ref
+
+
+def _window(kh, kw, sh=1, sw=1, dh=1, dw=1, aux=0, *, hi_bits=False) -> int:
+    ref = pe._pack_window_cfg_word(kh, kw, sh, sw, dh, dw, aux)
+    gen = hwd.pack_field_word("window_cfg", {
+        "kh_lo": kh & 0xF, "kw_lo": kw & 0xF, "sh_lo": sh & 0xF, "sw_lo": sw & 0xF,
+        "dh": dh & 0xF, "dw": dw & 0xF, "aux": aux & 0xFF,
+    })
+    assert ref == gen, (hex(ref), hex(gen))
+    if hi_bits:
+        hi_ref = pe._pack_win_hi_bits(kh, kw, sh, sw)
+        hi_gen = (
+            ((kh >> 4) & 1) << 31 | ((kw >> 4) & 1) << 30 |
+            ((sh >> 4) & 1) << 29 | ((sw >> 4) & 1) << 28
+        )
+        assert hi_ref == hi_gen
+    return ref
+
+
+def _pad_zp(pad_t=0, pad_l=0, in2_zp=0, in_zp=0) -> int:
+    ref = pe._pack_pad_zp_cfg_word(pad_t, pad_l, in2_zp, in_zp)
+    gen = hwd.pack_field_word("pad_zp_cfg", {
+        "pad_t": pad_t, "pad_l": pad_l, "in2_zp": in2_zp, "in_zp": in_zp,
+    })
+    assert ref == gen, (hex(ref), hex(gen))
+    return ref
+
+
+def _addr(**kw) -> int:
+    args = dict(
+        in_space=int(AddrSpaceID.RAW), weight_space=int(AddrSpaceID.RAW),
+        epi_space=int(AddrSpaceID.RAW), out_space=int(AddrSpaceID.RAW),
+        in2_space=int(AddrSpaceID.RAW), lut_space=int(AddrSpaceID.RAW),
+        irq_fence=0, op_space_id=0, desc_opcode=int(DescOpcode.TILE),
+    )
+    args.update(kw)
+    ref = pack_addr_space_cfg(**args)
+    gen = hwd.pack_addr_space_cfg(**args)
+    assert ref == gen, (hex(ref), hex(gen))
+    return ref
+
+
+def _desc(fields: dict) -> tuple[int, ...]:
+    vals = {name: 0 for name in hwd.HWD_FIELD_NAMES}
+    vals.update(fields)
+    raw = HWTileDesc(**vals).pack()
+    words = hwd.pack_hwd_words(fields)
+    assert words == HWTileDesc(**vals).to_words()
+    assert hwd.pack_hwd_bytes(words) == raw
+    assert hwd.unpack_hwd_words(raw) == words
+    return words
+
+
+def _base_flags(**kw) -> int:
+    return _flags(**kw)
+
+
+# --- Positive reference descriptors (all HWOpMode + DMAOpSubMode) -------------------------------
+
+def _build_positive_cases() -> list[tuple[str, tuple[int, ...], dict, dict]]:
+    S_IN = int(AddrSpaceID.INPUT)
+    S_W = int(AddrSpaceID.WEIGHTS)
+    S_ARENA = int(AddrSpaceID.ARENA)
+    S_OUT = int(AddrSpaceID.OUTPUT)
+    S_AUX = int(AddrSpaceID.AUX_KV)
+    S_LUT = int(AddrSpaceID.LUT)
+    S_ONCHIP = int(AddrSpaceID.ONCHIP)
+    cases: list[tuple[str, tuple[int, ...], dict, dict]] = []
+
+    # 1. Plain W8 GEMM.
+    c = _desc({
+        "flags": _flags(accum_init=True, accum_out=True, per_channel=True, op_mode=0,
+                        in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8),
+        "in_row_stride": 16, "out_row_stride": 16, "k_len": 16,
+        "quant_cfg": _quant(), "addr_space_cfg": _addr(
+            in_space=S_IN, weight_space=S_W, epi_space=S_LUT, out_space=S_OUT,
+        ),
+    })
+    cases.append(("gemm_w8", c, {}, {
+        "features": 0, "mask": 90, "op": "GEMM",
+        "ops": {"in": (1, S_IN, 0, 256, 1), "weight": (1, S_W, 0, 256, 1),
+                "epi": (1, S_LUT, 0, 192, 16), "out": (1, S_OUT, 0, 256, 1)},
+        "min": [0, 256, 0, 256, 256, 0, 192, 0],
+    }))
+
+    # 2. GEMM W4 group-quant spatial im2col + fused LUT + asym zp + UINT8 input.
+    c = _desc({
+        "flags": _flags(accum_init=True, accum_out=True, per_channel=True, op_mode=0,
+                        in_dtype=_UINT8, w_dtype=_INT4, out_dtype=_INT8,
+                        fused_lut=True, asym_w_zp=True, modifier_flag=True,
+                        spatial_im2col=True),
+        "in_row_stride": 32, "out_row_stride": 16, "k_len": 32,
+        "quant_cfg": _quant(sp_cache_reset=True) | pe._pack_win_hi_bits(1, 1, 1, 1),
+        "in2_base": 2,  # c_blks=2, ow_start=0
+        "spatial_cfg": (2 << 16) | 2,
+        "window_cfg": _window(1, 1, 1, 1, 1, 1, 0x10),  # grp_kt_shift=1 -> group_size=32
+        "tile_coord": (2 << 16) | 0,  # out_w=2, oh_start=0
+        "addr_space_cfg": _addr(in_space=S_IN, weight_space=S_W, epi_space=S_LUT,
+                                out_space=S_OUT, lut_space=S_LUT),
+    })
+    cases.append(("gemm_w4_group_spatial_fused_asym", c, {}, {
+        "features": 0x0B, "mask": 90, "op": "GEMM",
+        "ops": {"in": (1, S_IN, 0, 128, 1), "weight": (1, S_W, 0, 288, 1),
+                "epi": (1, S_LUT, 0, 192, 16), "out": (1, S_OUT, 0, 256, 1),
+                "lut": (1, S_LUT, 0, 256, 1)},
+        "min": [0, 288, 0, 128, 256, 0, 256, 0],
+    }))
+
+    # 3. GEMM tile_blocked_in span (tm * k_len).
+    c = _desc({
+        "flags": _flags(accum_init=True, accum_out=True, per_channel=True, op_mode=0,
+                        in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8),
+        "in_row_stride": 8, "out_row_stride": 16, "k_len": 16,
+        "quant_cfg": _quant(tile_blocked_in=True),
+        "addr_space_cfg": _addr(in_space=S_IN, weight_space=S_W, epi_space=S_LUT, out_space=S_OUT),
+    })
+    cases.append(("gemm_tile_blocked_in", c, {}, {
+        "features": 0, "mask": 90, "op": "GEMM",
+        "ops": {"in": (1, S_IN, 0, 256, 1), "weight": (1, S_W, 0, 256, 1),
+                "epi": (1, S_LUT, 0, 192, 16), "out": (1, S_OUT, 0, 256, 1)},
+        "min": [0, 256, 0, 256, 256, 0, 192, 0],
+    }))
+
+    # 4. DW_CONV.
+    c = _desc({
+        "flags": _flags(accum_init=True, accum_out=True, per_channel=True, op_mode=1,
+                        in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8, fused_lut=True),
+        "in_row_stride": 16, "out_row_stride": 16, "k_len": 16,
+        "quant_cfg": _quant() | pe._pack_win_hi_bits(3, 3, 1, 1),
+        "spatial_cfg": (4 << 16) | 4,
+        "window_cfg": _window(3, 3, 1, 1, 1, 1, 0),
+        "tile_coord": 2 << 16,
+        "addr_space_cfg": _addr(in_space=S_IN, weight_space=S_W, epi_space=S_LUT,
+                                out_space=S_OUT, lut_space=S_LUT),
+    })
+    cases.append(("dwconv", c, {}, {
+        "features": 0x03, "mask": 90, "op": "DW_CONV",
+        "ops": {"in": (1, S_IN, 0, 256, 1), "weight": (1, S_W, 0, 144, 1),
+                "epi": (1, S_LUT, 0, 192, 16), "out": (1, S_OUT, 0, 256, 1),
+                "lut": (1, S_LUT, 0, 256, 1)},
+        "min": [0, 144, 0, 256, 256, 0, 256, 0],
+    }))
+
+    # 5. MAXPOOL with POOL_BYPASS + fused LUT (skips epi span).
+    c = _desc({
+        "flags": _flags(accum_init=True, accum_out=True, op_mode=2,
+                        in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8, fused_lut=True),
+        "in_row_stride": 16, "out_row_stride": 16, "k_len": 16,
+        "quant_cfg": _quant() | pe._pack_win_hi_bits(2, 2, 2, 2),
+        "spatial_cfg": (4 << 16) | 4,
+        "window_cfg": _window(2, 2, 2, 2, 1, 1, 4),
+        "tile_coord": 2 << 16,
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT, lut_space=S_LUT),
+    })
+    cases.append(("maxpool_bypass_fused", c, {}, {
+        "features": 0x03, "mask": 88, "op": "MAXPOOL",
+        "ops": {"in": (1, S_IN, 0, 256, 1), "epi": (0, 0, 0, 0, 0),
+                "out": (1, S_OUT, 0, 256, 1), "lut": (1, S_LUT, 0, 256, 1)},
+        "min": [0, 0, 0, 256, 256, 0, 256, 0],
+    }))
+
+    # 6. AVGPOOL with EXCLUDE_PAD.
+    c = _desc({
+        "flags": _flags(accum_init=True, accum_out=True, op_mode=3,
+                        in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8),
+        "in_row_stride": 16, "out_row_stride": 16, "k_len": 16,
+        "quant_cfg": _quant() | pe._pack_win_hi_bits(2, 2, 2, 2),
+        "spatial_cfg": (4 << 16) | 4,
+        "window_cfg": _window(2, 2, 2, 2, 1, 1, 2),
+        "tile_coord": 2 << 16,
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT),
+    })
+    cases.append(("avgpool_exclude_pad", c, {}, {
+        "features": 0x02, "mask": 88, "op": "AVGPOOL",
+        "ops": {"in": (1, S_IN, 0, 256, 1), "epi": (1, S_LUT, 0, 192, 16),
+                "out": (1, S_OUT, 0, 256, 1)},
+        "min": [0, 0, 0, 256, 256, 0, 192, 0],
+    }))
+
+    # 7. ELEMWISE_ADD with fused LUT epi span extension (max(32, 320)).
+    c = _desc({
+        "flags": _flags(op_mode=4, in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8,
+                        fused_lut=True),
+        "in_row_stride": 32, "in2_stride": 32, "out_row_stride": 32, "k_len": 32,
+        "quant_cfg": _quant(), "spatial_cfg": 4,
+        "pad_zp_cfg": _pad_zp(in_zp=1, in2_zp=2),
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT,
+                                in2_space=S_AUX, lut_space=0),
+    })
+    cases.append(("elemwise_add_fused", c, {}, {
+        "features": 0x01, "mask": 120, "op": "ELEMWISE_ADD",
+        "ops": {"in": (1, S_IN, 0, 128, 1), "in2": (1, S_AUX, 0, 128, 1),
+                "epi": (1, S_LUT, 0, 320, 16), "out": (1, S_OUT, 0, 128, 1)},
+        "min": [0, 0, 0, 128, 128, 128, 320, 0],
+    }))
+
+    # 8. ELEMWISE_MUL with modifier broadcast in2.
+    c = _desc({
+        "flags": _flags(op_mode=5, in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8,
+                        modifier_flag=True),
+        "in_row_stride": 32, "in2_stride": 48, "out_row_stride": 32, "k_len": 32,
+        "quant_cfg": _quant(), "spatial_cfg": 4, "pad_zp_cfg": _pad_zp(in_zp=0, in2_zp=0),
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT, in2_space=S_AUX),
+    })
+    cases.append(("elemwise_mul_bcast", c, {}, {
+        "features": 0x01, "mask": 120, "op": "ELEMWISE_MUL",
+        "ops": {"in": (1, S_IN, 0, 128, 1), "in2": (1, S_AUX, 0, 32, 1),
+                "epi": (1, S_LUT, 0, 32, 16), "out": (1, S_OUT, 0, 128, 1)},
+        "min": [0, 0, 0, 128, 128, 32, 32, 0],
+    }))
+
+    # 9. LUT_ACT with LUT offset in in2_stride.
+    c = _desc({
+        "flags": _flags(op_mode=6), "in_row_stride": 32, "out_row_stride": 32,
+        "k_len": 32, "in2_stride": 64, "spatial_cfg": 2,
+        "addr_space_cfg": _addr(in_space=S_IN, out_space=S_OUT, lut_space=S_LUT),
+    })
+    cases.append(("lut_act", c, {}, {
+        "features": 0x01, "mask": 88, "op": "LUT_ACT",
+        "ops": {"in": (1, S_IN, 0, 64, 1), "out": (1, S_OUT, 0, 64, 1),
+                "lut": (1, S_LUT, 64, 256, 1)},
+        "min": [0, 0, 0, 64, 64, 0, 320, 0],
+    }))
+
+    # 10-13. DMA_2D submodes.
+    c = _desc({
+        "flags": _flags(op_mode=7), "in_row_stride": 32, "out_row_stride": 32,
+        "k_len": 32, "spatial_cfg": 3, "window_cfg": _window(0, 0, 1, 1, 1, 1, 0),
+        "addr_space_cfg": _addr(in_space=S_IN, out_space=S_OUT),
+    })
+    cases.append(("dma_copy_2d", c, {}, {
+        "features": 0x01, "mask": 24, "op": "DMA_2D_OP", "sub": "COPY_2D",
+        "ops": {"in": (1, S_IN, 0, 96, 1), "out": (1, S_OUT, 0, 96, 1)},
+        "min": [0, 0, 0, 96, 96, 0, 0, 0],
+    }))
+
+    c = _desc({
+        "flags": _flags(op_mode=7), "out_row_stride": 32, "k_len": 32,
+        "spatial_cfg": 3, "window_cfg": _window(0, 0, 1, 1, 1, 1, 1),
+        "pad_zp_cfg": 0x5A,
+        "addr_space_cfg": _addr(out_space=S_OUT),
+    })
+    cases.append(("dma_fill_const", c, {}, {
+        "features": 0x01, "mask": 16, "op": "DMA_2D_OP", "sub": "FILL_CONST",
+        "ops": {"out": (1, S_OUT, 0, 96, 1)},
+        "min": [0, 0, 0, 0, 96, 0, 0, 0],
+    }))
+
+    c = _desc({
+        "flags": _flags(op_mode=7), "in_row_stride": 32, "out_row_stride": 64,
+        "k_len": 16, "spatial_cfg": (2 << 16) | 2,
+        "window_cfg": _window(0, 0, 2, 2, 1, 1, 2),
+        "addr_space_cfg": _addr(in_space=S_IN, out_space=S_OUT),
+    })
+    cases.append(("dma_resize_nn", c, {}, {
+        "features": 0x01, "mask": 24, "op": "DMA_2D_OP", "sub": "RESIZE_NN",
+        "ops": {"in": (1, S_IN, 0, 64, 1), "out": (1, S_OUT, 0, 256, 1)},
+        "min": [0, 0, 0, 64, 256, 0, 0, 0],
+    }))
+
+    c = _desc({
+        "flags": _flags(op_mode=7), "in_row_stride": 16, "out_row_stride": 16,
+        "k_len": 16, "spatial_cfg": 2, "tile_coord": 8,
+        "window_cfg": _window(0, 0, 1, 1, 1, 1, 3),
+        "addr_space_cfg": _addr(in_space=S_IN, out_space=S_OUT, in2_space=S_AUX),
+    })
+    cases.append(("dma_gather_rows", c, {}, {
+        "features": 0x01, "mask": 56, "op": "DMA_2D_OP", "sub": "GATHER_ROWS",
+        "ops": {"in": (1, S_IN, 0, 128, 1), "in2": (1, S_AUX, 0, 16, 16),
+                "out": (1, S_OUT, 0, 32, 1)},
+        "min": [0, 0, 0, 128, 32, 16, 0, 0],
+    }))
+
+    # 14. TRANSPOSE_2D.
+    c = _desc({
+        "flags": _flags(op_mode=8, in_dtype=_INT8, out_dtype=_INT8),
+        "in_row_stride": 16, "out_row_stride": 16, "tile_coord": 5,
+        "pad_zp_cfg": _pad_zp(in_zp=0x80),
+        "addr_space_cfg": _addr(in_space=S_IN, out_space=S_OUT),
+    })
+    cases.append(("transpose_2d", c, {}, {
+        "features": 0x04, "mask": 24, "op": "TRANSPOSE_2D",
+        "ops": {"in": (1, S_IN, 0, 256, 1), "out": (1, S_OUT, 0, 80, 1)},
+        "min": [0, 0, 0, 256, 80, 0, 0, 0],
+    }))
+
+    # 15. BMM_DYN W8 + fused LUT in weight_base/weight_space.
+    c = _desc({
+        "flags": _flags(accum_init=True, accum_out=True, per_channel=True, op_mode=9,
+                        in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8,
+                        fused_lut=True),
+        "in_row_stride": 16, "out_row_stride": 16, "in2_stride": 16, "k_len": 16,
+        "spatial_cfg": 4, "tile_coord": 5, "weight_base": 32,
+        "quant_cfg": _quant(),
+        "addr_space_cfg": _addr(in_space=S_IN, weight_space=S_LUT, epi_space=S_LUT,
+                                out_space=S_OUT, in2_space=S_AUX),
+    })
+    cases.append(("bmm_w8_fused_lut", c, {}, {
+        "features": 0x05, "mask": 120, "op": "BMM_DYN",
+        "ops": {"in": (1, S_IN, 0, 256, 1), "in2": (1, S_AUX, 0, 256, 1),
+                "epi": (1, S_LUT, 0, 192, 16), "out": (1, S_OUT, 0, 256, 1),
+                "weight": (1, S_LUT, 32, 256, 1)},
+        "min": [0, 0, 0, 256, 256, 256, 288, 0],
+    }))
+
+    # 16. BMM_DYN transposed modifier, scalar epilogue.
+    c = _desc({
+        "flags": _flags(accum_init=True, accum_out=True, per_channel=False, op_mode=9,
+                        in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8,
+                        modifier_flag=True),
+        "in_row_stride": 16, "out_row_stride": 16, "in2_stride": 16, "k_len": 16,
+        "spatial_cfg": 0, "tile_coord": 5, "quant_cfg": _quant(),
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT,
+                                in2_space=S_AUX),
+    })
+    cases.append(("bmm_transposed_scalar_epi", c, {}, {
+        "features": 0x04, "mask": 120, "op": "BMM_DYN",
+        "ops": {"in": (1, S_IN, 0, 256, 1), "in2": (1, S_AUX, 0, 80, 1),
+                "epi": (1, S_LUT, 0, 16, 16), "out": (1, S_OUT, 0, 256, 1)},
+        "min": [0, 0, 0, 256, 256, 80, 16, 0],
+    }))
+
+    # 17. LAYERNORM per-channel epilogue span.
+    c = _desc({
+        "flags": _flags(op_mode=10, in_dtype=_INT8, out_dtype=_INT8, per_channel=True),
+        "in_row_stride": 16, "out_row_stride": 16, "k_len": 16,
+        "spatial_cfg": (8 << 16) | 2, "quant_cfg": _quant(),
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT),
+    })
+    cases.append(("layernorm_per_channel", c, {}, {
+        "features": 0x04, "mask": 88, "op": "LAYERNORM",
+        "ops": {"in": (1, S_IN, 0, 32, 1), "epi": (1, S_LUT, 0, 112, 16),
+                "out": (1, S_OUT, 0, 32, 1)},
+        "min": [0, 0, 0, 32, 32, 0, 112, 0],
+    }))
+
+    # 18. RMSNORM broadcast rows.
+    c = _desc({
+        "flags": _flags(op_mode=11, in_dtype=_INT8, out_dtype=_INT8),
+        "in_row_stride": 32, "out_row_stride": 32, "k_len": 32,
+        "spatial_cfg": 3, "quant_cfg": _quant(),
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT),
+    })
+    cases.append(("rmsnorm_broadcast", c, {}, {
+        "features": 0x04, "mask": 88, "op": "RMSNORM",
+        "ops": {"in": (1, S_IN, 0, 96, 1), "epi": (1, S_LUT, 0, 32, 16),
+                "out": (1, S_OUT, 0, 96, 1)},
+        "min": [0, 0, 0, 96, 96, 0, 32, 0],
+    }))
+
+    # 19. ROW_SOFTMAX causal.
+    c = _desc({
+        "flags": _flags(op_mode=12, in_dtype=_INT8, out_dtype=_INT8),
+        "in_row_stride": 16, "out_row_stride": 16, "k_len": 16,
+        "spatial_cfg": (8 << 16) | 2, "window_cfg": _window(0, 0, 1, 1, 1, 1, 1),
+        "tile_coord": 8, "quant_cfg": _quant(),
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT),
+    })
+    cases.append(("row_softmax_causal", c, {}, {
+        "features": 0x04, "mask": 88, "op": "ROW_SOFTMAX",
+        "ops": {"in": (1, S_IN, 0, 32, 1), "epi": (1, S_LUT, 0, 16, 16),
+                "out": (1, S_OUT, 0, 32, 1)},
+        "min": [0, 0, 0, 32, 32, 0, 16, 0],
+    }))
+
+    # 20. ROW_SOFTMAX non-causal.
+    c = _desc({
+        "flags": _flags(op_mode=12, in_dtype=_INT8, out_dtype=_INT8),
+        "in_row_stride": 16, "out_row_stride": 16, "k_len": 16,
+        "spatial_cfg": 2, "quant_cfg": _quant(),
+        "addr_space_cfg": _addr(in_space=S_IN, epi_space=S_LUT, out_space=S_OUT),
+    })
+    cases.append(("row_softmax_noncausal", c, {}, {
+        "features": 0x04, "mask": 88, "op": "ROW_SOFTMAX",
+        "ops": {"in": (1, S_IN, 0, 32, 1), "epi": (1, S_LUT, 0, 16, 16),
+                "out": (1, S_OUT, 0, 32, 1)},
+        "min": [0, 0, 0, 32, 32, 0, 16, 0],
+    }))
+
+    # 21-22. OP_SET_BASE / OP_NOP_FENCE pseudo-descriptors.
+    sb = hwd.make_set_base_words(2, 0x123456789ABCDEF0, 1)
+    assert sb == HWTileDesc.make_set_base(2, 0x123456789ABCDEF0, True).to_words()
+    cases.append(("op_set_base", sb, {}, {
+        "features": 0, "mask": 0, "desc": "OP_SET_BASE", "op": None, "ops": {}, "min": [0] * 8,
+    }))
+    nop = hwd.make_nop_fence_words(1)
+    assert nop == HWTileDesc.make_nop_fence(1).to_words()
+    cases.append(("op_nop_fence", nop, {}, {
+        "features": 0, "mask": 0, "desc": "OP_NOP_FENCE", "op": None, "ops": {}, "min": [0] * 8,
+    }))
+
+    # 23. ONCHIP space accounting (does not set bindable space mask).
+    c = _desc({
+        "flags": _flags(op_mode=7), "in_row_stride": 32, "out_row_stride": 32,
+        "k_len": 32, "spatial_cfg": 3, "window_cfg": _window(0, 0, 1, 1, 1, 1, 0),
+        "addr_space_cfg": _addr(in_space=S_ONCHIP, out_space=S_ONCHIP),
+    })
+    cases.append(("dma_copy_onchip", c, {"onchip_bytes": 4096}, {
+        "features": 0x01, "mask": 0, "op": "DMA_2D_OP", "sub": "COPY_2D",
+        "ops": {"in": (1, S_ONCHIP, 0, 96, 1), "out": (1, S_ONCHIP, 0, 96, 1)},
+        "min": [0] * 8,
+    }))
+    return cases
+
+
+def _build_negative_cases(positive_by_name: dict[str, tuple[int, ...]]) -> list[tuple[str, tuple[int, ...], dict, dict]]:
+    def mut(name: str, **changes) -> tuple[int, ...]:
+        words = list(positive_by_name[name])
+        offsets = hwd.HWD_FIELD_OFFSETS
+        for field, value in changes.items():
+            idx = hwd.HWD_FIELD_INDEX[field]
+            if isinstance(value, dict):
+                words[idx] = hwd.pack_field_word(field, value)
+            else:
+                words[idx] = value & 0xFFFFFFFF
+        return tuple(words)
+    S_IN = int(AddrSpaceID.INPUT)
+    S_OUT = int(AddrSpaceID.OUTPUT)
+    S_AUX = int(AddrSpaceID.AUX_KV)
+    S_LUT = int(AddrSpaceID.LUT)
+    S_ONCHIP = int(AddrSpaceID.ONCHIP)
+    negatives: list[tuple[str, tuple[int, ...], dict, dict]] = []
+    negatives.append(("neg_gemm_k_not_multiple", mut("gemm_w8", k_len=24), {}, {"error": "EINVAL", "id": "gemm_k_len_multiple_tk_if_pow2"}))
+    negatives.append(("neg_gemm_k_zero", mut("gemm_w8", k_len=0), {}, {"error": "EINVAL", "id": "gemm_k_len_min_tile_k"}))
+    negatives.append(("neg_gemm_bad_in_dtype", mut("gemm_w8", flags={
+        "in_dtype": _INT32, "w_dtype": _INT8, "out_dtype": _INT8, "op_mode": 0,
+        "accum_init": 1, "accum_out": 1, "per_channel": 1,
+    }), {}, {"error": "EINVAL", "id": "gemm_in_dtype_8bit"}))
+    negatives.append(("neg_gemm_w8_modifier", mut("gemm_w8", flags={
+        "op_mode": 0, "in_dtype": _INT8, "w_dtype": _INT8, "out_dtype": _INT8,
+        "accum_init": 1, "accum_out": 1, "per_channel": 1, "modifier": 1,
+    }), {}, {"error": "EINVAL", "id": "gemm_modifier_requires_w4"}))
+    negatives.append(("neg_gemm_spatial_cblks_overflow", mut(
+        "gemm_w4_group_spatial_fused_asym", in_row_stride=16,
+    ), {}, {"error": "EINVAL", "id": "gemm_spatial_c_blks_fit_row_stride"}))
+    negatives.append(("neg_gemm_raw_space", mut("gemm_w8", addr_space_cfg=_addr(
+        in_space=0, weight_space=1, epi_space=S_LUT, out_space=S_OUT,
+    )), {}, {"error": "EINVAL", "id": "account_in_raw_space"}))
+    negatives.append(("neg_gemm_feature_missing", positive_by_name["gemm_w4_group_spatial_fused_asym"],
+                      {"feature_mask": 0x03}, {"error": "EINVAL", "id": "feature_mask_mismatch"}))
+    negatives.append(("neg_lut_config_alignment", mut("lut_act", k_len=24),
+                      {"check_config": False}, {"error": None, "id": None}))
+    negatives.append(("neg_lut_config_alignment_full", mut("lut_act", k_len=24),
+                      {}, {"error": "EINVAL", "id": "lut_act_row_bytes_dma_aligned"}))
+    negatives.append(("neg_gather_vocab_zero", mut("dma_gather_rows", tile_coord=0),
+                      {}, {"error": "EINVAL", "id": "dma_gather_vocab_rows_nonzero"}))
+    negatives.append(("neg_dma_unknown_submode", mut("dma_copy_2d", window_cfg=_window(0, 0, 1, 1, 1, 1, 7)),
+                      {}, {"error": "EINVAL", "id": "unknown_dma_submode"}))
+    negatives.append(("neg_unknown_op_mode", mut("gemm_w8", flags=_flags(
+        op_mode=13, in_dtype=_INT8, w_dtype=_INT8, out_dtype=_INT8,
+    )), {}, {"error": "EINVAL", "id": "unknown_hw_op_mode"}))
+    negatives.append(("neg_unknown_desc_opcode", mut("gemm_w8", addr_space_cfg=_addr(
+        in_space=S_IN, weight_space=1, epi_space=S_LUT, out_space=S_OUT,
+        desc_opcode=15,
+    )), {}, {"error": "EINVAL", "id": "unknown_desc_opcode"}))
+    negatives.append(("neg_set_base_space7", _desc({
+        "addr_space_cfg": _addr(op_space_id=7, desc_opcode=1),
+    }), {}, {"error": "EINVAL", "id": "set_base_space_in_range"}))
+    negatives.append(("neg_set_base_reserved_bit", _desc({
+        "in_base": 0,
+        "addr_space_cfg": _addr(op_space_id=2, desc_opcode=1) | (1 << 18),
+    }), {}, {"error": "EINVAL", "id": "set_base_reserved_space_bits_zero"}))
+    negatives.append(("neg_nop_fence_reserved_bit", tuple(
+        list(hwd.make_nop_fence_words(1))[:15] + [hwd.make_nop_fence_words(1)[15] | (1 << 18)]
+    ), {}, {"error": "EINVAL", "id": "nop_fence_reserved_space_bits_zero"}))
+    negatives.append(("neg_tile_reserved_bit", tuple(
+        [positive_by_name["gemm_w8"][i] | ((1 << 18) if i == 15 else 0) for i in range(16)]
+    ), {}, {"error": "EINVAL", "id": "tile_reserved_space_bits_zero"}))
+    negatives.append(("neg_tile_m_valid_gt_tm", mut("gemm_w8", flags={
+        "op_mode": 0, "in_dtype": _INT8, "w_dtype": _INT8, "out_dtype": _INT8,
+        "accum_init": 1, "accum_out": 1, "per_channel": 1, "m_valid": 17,
+    }), {}, {"error": "EINVAL", "id": "tile_m_valid_within_tm"}))
+    negatives.append(("neg_transpose_req_n_gt_tn", mut("transpose_2d", tile_coord=17),
+                      {}, {"error": "EINVAL", "id": "transpose_req_n_le_tn"}))
+    negatives.append(("neg_avgpool_exclude_pad_invalid", mut(
+        "avgpool_exclude_pad", window_cfg=_window(2, 2, 2, 2, 1, 1, 4),
+    ), {"check_config": False}, {"error": None, "id": None}))
+    negatives.append(("neg_avgpool_exclude_pad_invalid_full", mut(
+        "avgpool_exclude_pad", window_cfg=_window(2, 2, 2, 2, 1, 1, 4),
+    ), {}, {"error": "EINVAL", "id": "avgpool_spatial_config_valid"}))
+    negatives.append(("neg_maxpool_exclude_pad_invalid", mut(
+        "maxpool_bypass_fused", window_cfg=_window(2, 2, 2, 2, 1, 1, 6),
+    ), {}, {"error": "EINVAL", "id": "maxpool_spatial_config_valid"}))
+    negatives.append(("neg_layernorm_aux_nonzero", mut(
+        "layernorm_per_channel", window_cfg=_window(0, 0, 1, 1, 1, 1, 1),
+    ), {}, {"error": "EINVAL", "id": "layernorm_aux_zero"}))
+    negatives.append(("neg_softmax_causal_bad_max", mut(
+        "row_softmax_causal", tile_coord=6,
+    ), {}, {"error": "EINVAL", "id": "row_softmax_causal_geometry"}))
+    negatives.append(("neg_onchip_capacity_zero", positive_by_name["dma_copy_onchip"],
+                      {"onchip_bytes": 0}, {"error": "EACCES", "id": None}))
+    negatives.append(("neg_onchip_capacity_small", positive_by_name["dma_copy_onchip"],
+                      {"onchip_bytes": 32}, {"error": "EACCES", "id": None}))
+    negatives.append(("neg_resize_pixel_bound", mut("dma_resize_nn", k_len=2048),
+                      {"check_config": False}, {"error": None, "id": None}))
+    negatives.append(("neg_resize_pixel_bound_full", mut("dma_resize_nn", k_len=2048),
+                      {}, {"error": "EINVAL", "id": "dma_resize_pixel_bytes_bound"}))
+    # RAW space on in2 for gather.
+    negatives.append(("neg_gather_raw_in2_space", mut(
+        "dma_gather_rows", addr_space_cfg=_addr(in_space=S_IN, out_space=S_OUT, in2_space=0),
+    ), {}, {"error": "EINVAL", "id": "account_in2_raw_space"}))
+    return negatives
+
+
+class TestDescriptorContractGen(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.env = get_tool_env(include_vivado=False)
+        cls.plan_spec = json.loads((_REPO_ROOT / "spec/plan_contract.json").read_text(encoding="utf-8"))
+        cls.cap_spec = json.loads((_REPO_ROOT / "spec/capability_geometry.json").read_text(encoding="utf-8"))
+        positive_cases = _build_positive_cases()
+        cls.positive_by_name = {name: words for name, words, _env, _exp in positive_cases}
+        cls.negative_cases = _build_negative_cases(cls.positive_by_name)
+        cls.positive_cases = positive_cases
+        cls.all_cases = (
+            [(name, words, overrides, True) for name, words, overrides, _exp in positive_cases]
+            + [(name, words, overrides, bool(overrides.get("check_config", True)))
+               for name, words, overrides, _exp in cls.negative_cases]
+        )
+        cls.c_probe = cls._compile_c_probe()
+        cls.c_case_outputs = cls._run_c_probe(cls.c_probe)
+        cls.mock_probe = cls._compile_mock_probe()
+        cls.mock_outputs = cls._run_mock_probe(cls.mock_probe)
+
+    @classmethod
+    def _cc(cls) -> str:
+        for name in ("gcc", "cc", "clang"):
+            path = shutil.which(cls.env.get("CC", "") or name) if cls.env.get("CC") else shutil.which(name)
+            if path:
+                return path
+        raise AssertionError("host C compiler is required for descriptor contract probe")
+
+    @classmethod
+    def _compile_c_probe(cls) -> Path:
+        _WORK.mkdir(parents=True, exist_ok=True)
+        all_cases = []
+        for name, words, overrides, _exp in cls.positive_cases:
+            all_cases.append((name, words, overrides, True))
+        for name, words, overrides, _exp in cls.negative_cases:
+            all_cases.append((name, words, overrides, bool(overrides.get("check_config", True))))
+        src: list[str] = [
+            '#include "litenpu_hw_desc_contract_gen.h"',
+            '#include "litenpu_hw_regs.h"',
+            '#include <stdio.h>',
+            '',
+            'static int field_parity_checks(void) {',
+            '    uint32_t words[16];',
+            '    uint8_t buf[64];',
+            '    uint32_t w;',
+            '    lp_hwd_words_zero(words);',
+            '    if (LP_HWD_BYTES != 64u || LP_HWD_FIELD_COUNT != 16u) return 1;',
+            '    if (sizeof(litenpu_hw_tile_desc_t) != LP_HWD_BYTES) return 2;',
+        ]
+        for f in hwd.HWD_FIELD_NAMES:
+            src.append(
+                f'    if (offsetof(litenpu_hw_tile_desc_t, {f}) != LP_HWD_FIELD_{f.upper()}_OFFSET) return 3;'
+            )
+        for f in hwd.HWD_FIELD_NAMES:
+            for entry in hwd.HWD_BITFIELDS[f]:
+                name, shift, width, mask, reserved = entry
+                if reserved:
+                    continue
+                src.append(
+                    f'    w = lp_hwd_set_{f}_{name}(0u, 0x{mask:X}u); '
+                    f'if (lp_hwd_get_{f}_{name}(w) != 0x{mask:X}u) return 4;'
+                )
+            for entry in hwd.HWD_ALIASES.get(f, ()):
+                name, shift, width, mask, _res = entry
+                src.append(
+                    f'    w = lp_hwd_set_{f}_{name}(0u, 0x{mask:X}u); '
+                    f'if (lp_hwd_get_{f}_{name}(w) != 0x{mask:X}u) return 5;'
+                )
+        src += [
+            '    if (lp_hwd_pack_addr_space_cfg(3u, 1u, 6u, 4u, 5u, 6u, 1u, 2u, 0u) !=',
+            '        litenpu_pack_addr_space_cfg(3u, 1u, 6u, 4u, 5u, 6u, 1u, 2u, 0u)) return 6;',
+            '    {',
+            '        litenpu_hw_tile_desc_t d;',
+            '        litenpu_hw_desc_make_set_base(&d, 2u, 0x123456789ABCDEF0ULL, 1u);',
+            '        lp_hwd_desc_make_set_base(words, 2u, 0x123456789ABCDEF0ULL, 1u);',
+            '        if (words[1] != d.in_base || words[2] != d.weight_base ||',
+            '            words[15] != d.addr_space_cfg) return 7;',
+            '        litenpu_hw_desc_make_nop_fence(&d, 1u);',
+            '        lp_hwd_desc_make_nop_fence(words, 1u);',
+            '        if (words[15] != d.addr_space_cfg) return 8;',
+            '    }',
+            '    lp_hwd_desc_make_set_base(words, 3u, 0x0011223344556677ULL, 0u);',
+            '    lp_hwd_desc_pack(words, buf);',
+            '    lp_hwd_desc_unpack(buf, words);',
+            '    if (words[LP_HWD_FIELD_IN_BASE_WORD] != 0x44556677u ||',
+            '        words[LP_HWD_FIELD_WEIGHT_BASE_WORD] != 0x00112233u) return 9;',
+            '    return 0;',
+            '}',
+            '',
+            'int main(void) {',
+            '    lp_hwd_eval_inputs_t in;',
+            '    lp_hwd_eval_result_t res;',
+            '    uint32_t words[16];',
+            '    int rc;',
+            '    int fp = field_parity_checks();',
+            '    printf("FIELD_PARITY=%d\\n", fp);',
+            '    in.onchip_bytes = 0ULL;',
+        ]
+        for idx, (name, words, overrides, check_config) in enumerate(all_cases):
+            arr = ','.join(f'{int(w)}u' for w in words)
+            onchip = int(overrides.get("onchip_bytes", 0))
+            feature_mask = int(overrides.get("feature_mask", _FULL_FEATS))
+            flags = 1 if check_config else 0
+            src += [
+                '    {',
+                f'        static const uint32_t cw[{len(words)}] = {{{arr}}};',
+                f'        int k; for (k = 0; k < 16; ++k) words[k] = cw[k];',
+                f'        in.tile_m = {_TM}u; in.tile_n = {_TN}u; in.tile_k = {_TK}u;',
+                f'        in.simd_k = {_SIMD_K}u; in.lanes_n = {_LANES}u; in.dma_bytes = {_DMA_BYTES}u;',
+                f'        in.feature_mask = {feature_mask}u; in.dtype_mask = {_DTYPE_MASK}u;',
+                f'        in.onchip_bytes = {onchip}ULL;',
+                f'        rc = lp_hwd_eval_desc_ex(words, &in, &res, {flags}u);',
+                f'        printf("CASE {idx} %d %d %d %d %d %u %u %u", rc, res.error_code,',
+                '               (int)res.selected_desc_opcode, (int)res.selected_op_mode,',
+                '               (int)res.selected_submode, res.required_features,',
+                '               res.used_space_mask, res.used_operands);',
+                '        for (k = 0; k < 6; ++k) {',
+                '            printf(" %u:%llu:%llu:%llu:%u", (unsigned)res.operand_space[k],',
+                '                   (unsigned long long)res.operand_offset[k],',
+                '                   (unsigned long long)res.operand_span[k],',
+                '                   (unsigned long long)res.operand_align[k],',
+                '                   (unsigned)((res.used_operands >> k) & 1u));',
+                '        }',
+                '        for (k = 0; k < 8; ++k) {',
+                '            printf(" %llu", (unsigned long long)res.min_space_bytes[k]);',
+                '        }',
+                '        printf("\\n");',
+                '    }',
+            ]
+        src += ['    return 0;', '}']
+        c_path = _WORK / "hwd_contract_probe.c"
+        bin_path = _WORK / "hwd_contract_probe"
+        c_path.write_text("\n".join(src) + "\n", encoding="utf-8")
+        cc = cls._cc()
+        cmd = [cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-O0",
+               "-I", str(_REPO_ROOT / "driver" / "include" / "internal"),
+               str(c_path), "-o", str(bin_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"descriptor C probe compile failed:\n{proc.stdout}{proc.stderr}")
+        return bin_path
+
+    @classmethod
+    def _run_c_probe(cls, bin_path: Path) -> dict:
+        proc = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=30, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"descriptor C probe failed rc={proc.returncode}:\n{proc.stdout}{proc.stderr}")
+        lines = proc.stdout.splitlines()
+        out = {"field_parity": None, "cases": {}}
+        for line in lines:
+            if line.startswith("FIELD_PARITY="):
+                out["field_parity"] = int(line.split("=", 1)[1])
+            elif line.startswith("CASE "):
+                parts = line.split()
+                idx = int(parts[1])
+                out["cases"][idx] = {
+                    "rc": int(parts[2]),
+                    "error_code": int(parts[3]),
+                    "desc_opcode": int(parts[4]),
+                    "op_mode": int(parts[5]),
+                    "submode": int(parts[6]),
+                    "required_features": int(parts[7]),
+                    "used_space_mask": int(parts[8]),
+                    "used_operands": int(parts[9]),
+                    "operand_tokens": parts[10:16],
+                    "min_space_bytes": tuple(int(x) for x in parts[16:24]),
+                }
+        return out
+
+    @classmethod
+    def _compile_mock_probe(cls) -> Path:
+        _WORK.mkdir(parents=True, exist_ok=True)
+        lines = [
+            '#include "mock_tile_exec.h"',
+            '#include <stdio.h>',
+            'static uint8_t g_mock_buf[1024u * 1024u];',
+            'static void *mock_resolve(void *ctx, uint32_t cid, uint8_t sp, uint32_t off,',
+            '                          uint64_t bytes, bool wr, uint32_t *err)',
+            '{',
+            '    (void)ctx; (void)cid; (void)sp; (void)off; (void)bytes; (void)wr;',
+            '    if (err != (uint32_t *)0) { *err = 0u; }',
+            '    return (void *)g_mock_buf;',
+            '}',
+            'int main(void)',
+            '{',
+            '    litenpu_mock_tile_state_t st;',
+            '    const litenpu_core_caps_t caps = {',
+            '        0u, 3u, 8u, 8u, 16u, 16u, 16u, 16u, 1u, 0x3FEu, 0x0Fu,',
+            '        0u, 48u, 0u, 0u, 0u, 0ULL, 0ULL, 0ULL',
+            '    };',
+            '    litenpu_hw_tile_desc_t d;',
+            '    uint32_t w[16];',
+            '    uint32_t err = 0u;',
+            '    uint32_t cyc = 0u;',
+            '    int rc;',
+            '    int k;',
+        ]
+        for idx, (name, words, overrides, _chk) in enumerate(cls.all_cases):
+            if hwd.extract_bitfield("addr_space_cfg", "opcode", words[15]) != 0:
+                continue
+            arr = ",".join(f"{int(w)}u" for w in words)
+            lines += [
+                f'    {{ static const uint32_t cw[16] = {{{arr}}};',
+                '       for (k = 0; k < 16; ++k) { w[k] = cw[k]; }',
+                '       for (k = 0; k < 16; ++k) { ((uint32_t *)&d)[k] = w[k]; }',
+                '       for (k = 0; k < 256; ++k) { g_mock_buf[k] = 0u; }',
+                '       litenpu_mock_tile_state_reset(&st, false);',
+                '       rc = litenpu_mock_exec_tile_desc(&st, &caps, 0u, &d, mock_resolve, 0, &err, &cyc);',
+                f'       printf("M {idx} %d %u\\n", rc, err); }}',
+            ]
+        lines += ['    return 0;', '}']
+        c_path = _WORK / "hwd_mock_probe.c"
+        bin_path = _WORK / "hwd_mock_probe"
+        c_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        cc = cls._cc()
+        cmd = [cc, "-std=gnu99", "-D_DEFAULT_SOURCE", "-D_POSIX_C_SOURCE=200809L",
+               "-Wall", "-Wextra", "-Werror", "-O0",
+               "-I", str(_REPO_ROOT / "driver" / "include" / "internal"),
+               "-I", str(_REPO_ROOT / "driver" / "include"),
+               "-I", str(_REPO_ROOT / "driver" / "common"),
+               "-I", str(_REPO_ROOT / "driver" / "backends"),
+               str(c_path), str(_REPO_ROOT / "driver" / "backends" / "mock_tile_exec.c"),
+               "-o", str(bin_path)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"mock reference probe compile failed:\n{proc.stdout}{proc.stderr}")
+        return bin_path
+
+    @classmethod
+    def _run_mock_probe(cls, bin_path: Path) -> dict:
+        proc = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=30, check=False)
+        if proc.returncode != 0:
+            raise AssertionError(f"mock reference probe failed rc={proc.returncode}:\n{proc.stdout}{proc.stderr}")
+        out = {}
+        for line in proc.stdout.splitlines():
+            if line.startswith("M "):
+                parts = line.split()
+                out[int(parts[1])] = (int(parts[2]), int(parts[3]))
+        return out
+
+    # 1. Python pack/unpack + generated layout helpers roundtrip -----------------------------------
+    def test_01_generated_python_layout_and_pack_unpack_helpers(self):
+        self.assertEqual(hwd.HWD_BYTES, 64)
+        self.assertEqual(hwd.HWD_WORD_COUNT, 16)
+        self.assertEqual(tuple(hwd.HWD_FIELD_NAMES), tuple(pp.HW_TILE_DESC_FIELD_NAMES))
+        self.assertEqual(hwd.HWD_FIELD_OFFSETS, dict(pp.HW_TILE_DESC_OFFSETS))
+        self.assertEqual(hwd.HWD_FIELD_OFFSETS, {n: i * 4 for i, n in enumerate(hwd.HWD_FIELD_NAMES)})
+        self.assertEqual(hwd.HWD_MAX_SET_BASE_SPACE_ID, int(plan_gen.LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID))
+        self.assertEqual(hwd.HWD_CONTRACT_SCHEMA_VERSION, 1)
+        # Reserved bits are explicitly covered and excluded from packable bitfields.
+        self.assertEqual(hwd.HWD_ADDR_SPACE_CFG_RESERVED0_SHIFT, 18)
+        self.assertEqual(hwd.HWD_ADDR_SPACE_CFG_RESERVED0_WIDTH, 6)
+        self.assertEqual(hwd.HWD_ADDR_SPACE_CFG_RESERVED_MASK, 0x00FC0000)
+        self.assertEqual(sum(hwd.HWD_RESERVED_MASKS.values()), 0x00FC0000)
+        with self.assertRaises(ValueError):
+            hwd.pack_bitfield("addr_space_cfg", "reserved0", 1)
+        with self.assertRaises(ValueError):
+            hwd.extract_bitfield("addr_space_cfg", "reserved0", 0)
+        # Field roundtrips for every descriptor word.
+        for f in hwd.HWD_FIELD_NAMES:
+            word_vals = hwd.unpack_field_word(f, 0xA5A5F00F)
+            if "value" in word_vals:
+                self.assertEqual(word_vals["value"], 0xA5A5F00F)
+            repacked = hwd.pack_field_word(f, {k: v for k, v in word_vals.items()
+                                               if any(e[0] == k and not e[4] for e in hwd.HWD_BITFIELDS[f])})
+            self.assertEqual(repacked & ~hwd.HWD_RESERVED_MASKS[f], 0xA5A5F00F & ~hwd.HWD_RESERVED_MASKS[f])
+            # Full canonical bitfield set reproduces non-reserved word bits exactly.
+            canon = {e[0]: e[4] for e in hwd.HWD_BITFIELDS[f]}
+            full = hwd.pack_field_word(f, {k: v for k, v in word_vals.items() if k in canon})
+            self.assertEqual(full, 0xA5A5F00F & ~hwd.HWD_RESERVED_MASKS[f])
+        # Bitfield set/extract roundtrip and range rejection.
+        for f in hwd.HWD_FIELD_NAMES:
+            entries = [(e[0], e[1], e[3], e[4]) for e in hwd.HWD_BITFIELDS[f]]
+            entries += [(e[0], e[1], e[3], False) for e in hwd.HWD_ALIASES.get(f, ())]
+            for name, shift, mask, reserved in entries:
+                if reserved:
+                    continue
+                val = mask
+                w = hwd.pack_field_word(f, {name: val})
+                self.assertEqual(hwd.extract_bitfield(f, name, w), val)
+                self.assertEqual(w, (val & mask) << shift)
+                self.assertEqual(hwd.unpack_field_word(f, w)[name], val)
+                with self.assertRaises(ValueError):
+                    hwd.pack_field_word(f, {name: mask + 1})
+        # Alias views overlap canonical fields as documented.
+        w = hwd.pack_field_word("window_cfg", {"aux": 0x21})
+        self.assertEqual(hwd.extract_bitfield("window_cfg", "grp_kt_sh", w), 2)
+        w = hwd.pack_field_word("tile_coord", {"lo16": 0x0005, "hi16": 0x0007})
+        self.assertEqual(hwd.extract_bitfield("tile_coord", "req_n", w), 5)
+        self.assertEqual(hwd.extract_bitfield("tile_coord", "out_w", w), 7)
+        self.assertEqual(hwd.extract_bitfield("tile_coord", "vocab_rows", w), 0x00070005)
+        # Descriptor pack/unpack mapping/bytes/words equivalence.
+        fields = {
+            "flags": {"op_mode": 0, "in_dtype": _INT8, "w_dtype": _INT8, "out_dtype": _INT8},
+            "k_len": 16,
+            "addr_space_cfg": {"in_space": 3, "out_space": 4, "opcode": 0},
+        }
+        words = hwd.pack_hwd_words(fields)
+        raw = hwd.pack_hwd_bytes(fields)
+        self.assertEqual(len(raw), 64)
+        self.assertEqual(hwd.unpack_hwd_words(raw), words)
+        self.assertEqual(hwd.pack_hwd_bytes(words), raw)
+        self.assertEqual(hwd.unpack_hwd_words(raw)[hwd.HWD_FIELD_INDEX["k_len"]], 16)
+        # Copy/make pseudo-descriptor helpers match common.HWTileDesc.
+        for space in range(7):
+            for fence in (0, 1):
+                base = 0x1122334455667788 + space
+                self.assertEqual(
+                    hwd.make_set_base_words(space, base, fence),
+                    HWTileDesc.make_set_base(space, base, bool(fence)).to_words(),
+                )
+        for fence in (0, 1):
+            self.assertEqual(
+                hwd.make_nop_fence_words(fence),
+                HWTileDesc.make_nop_fence(bool(fence)).to_words(),
+            )
+        # Emulator remains independent of generator/plan/emitter modules (read-only parity).
+        emu_tree = ast.parse((_REPO_ROOT / "compiler/emulator.py").read_text(encoding="utf-8"))
+        imported = set()
+        for node in ast.walk(emu_tree):
+            if isinstance(node, ast.ImportFrom) and node.module:
+                imported.add(node.module)
+            elif isinstance(node, ast.Import):
+                imported.update(alias.name for alias in node.names)
+        for forbidden in ("litenpu.compiler._hw_desc_contract_gen", "litenpu.compiler._plan_contract_gen",
+                          "litenpu.compiler.plan_emitter", "litenpu.compiler.plan_payload",
+                          "tools.gen_contracts"):
+            self.assertNotIn(forbidden, imported)
+        # Read-only emulator wire constant parity.
+        emu_src = (_REPO_ROOT / "compiler/emulator.py").read_text(encoding="utf-8")
+        self.assertIn("_V6_HW_TILE_DESC_BYTES = 64", emu_src)
+
+    # 2. C header self-contained compile / field helper parity ------------------------------------
+    def test_02_generated_c_header_field_and_evaluator_probe(self):
+        self.assertEqual(self.c_case_outputs["field_parity"], 0)
+        # Also verify standalone C99/C++17 header compile without extra project headers.
+        for std, lang, ext in (("c99", "c", ".c"), ("c++17", "c++", ".cpp")):
+            src = _WORK / f"hdr_probe_{std.replace('+', 'p')}{ext}"
+            obj = _WORK / f"hdr_probe_{std.replace('+', 'p')}.o"
+            src.write_text(
+                '#include "litenpu_hw_desc_contract_gen.h"\n'
+                'int probe(void) { return (int)LP_HWD_BYTES; }\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [self._cc(), f"-std={std}", "-Wall", "-Wextra", "-Werror", "-c",
+                 "-I", str(_REPO_ROOT / "driver" / "include" / "internal"),
+                 str(src), "-o", str(obj)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"{std} header compile failed:\n{proc.stderr}")
+        # Freestanding RV32 compile must not pull in 64-bit libgcc division helpers.
+        rv_cc = shutil.which("riscv64-unknown-elf-gcc")
+        rv_nm = shutil.which("riscv64-unknown-elf-nm")
+        if rv_cc and rv_nm:
+            src = _WORK / "rv32_probe.c"
+            obj = _WORK / "rv32_probe.o"
+            src.write_text(
+                '#include "litenpu_hw_desc_contract_gen.h"\n'
+                'int rv_probe(const uint32_t *words)\n'
+                '{\n'
+                '    lp_hwd_eval_inputs_t in;\n'
+                '    lp_hwd_eval_result_t res;\n'
+                '    in.tile_m = 16u; in.tile_n = 16u; in.tile_k = 16u; in.simd_k = 8u;\n'
+                '    in.lanes_n = 8u; in.dma_bytes = 16u; in.feature_mask = 0x0Fu;\n'
+                '    in.dtype_mask = 0x3FEu; in.onchip_bytes = 0ULL;\n'
+                '    return lp_hwd_eval_desc(words, &in, &res);\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [rv_cc, "-march=rv32imac", "-mabi=ilp32", "-ffreestanding", "-O2",
+                 "-Wall", "-Wextra", "-Werror",
+                 "-I", str(_REPO_ROOT / "driver" / "include" / "internal"),
+                 "-c", str(src), "-o", str(obj)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"RV32 header compile failed:\n{proc.stderr}")
+            nm = subprocess.run([rv_nm, "-u", str(obj)], capture_output=True, text=True, timeout=30)
+            undefined = {line.strip() for line in nm.stdout.splitlines() if line.strip()}
+            self.assertTrue(undefined.isdisjoint({"__udivdi3", "__umoddi3", "__divdi3", "__moddi3"}))
+
+    # 3. Positive reference evaluator cases + explicit span/feature/accounting expectations -------
+    def test_03_positive_rules_against_plan_emitter_reference(self):
+        cases = self.positive_cases
+        for idx, (name, words, overrides, expected) in enumerate(cases):
+            with self.subTest(case=name):
+                res = hwd.evaluate_descriptor(
+                    words,
+                    tile_m=_TM, tile_n=_TN, tile_k=_TK, simd_k=_SIMD_K,
+                    lanes_n=_LANES, dma_bytes=_DMA_BYTES,
+                    feature_mask=int(overrides.get("feature_mask", _FULL_FEATS)),
+                    dtype_mask=_DTYPE_MASK,
+                    onchip_bytes=int(overrides.get("onchip_bytes", 0)),
+                    check_config=True,
+                )
+                self.assertTrue(res.ok, f"{name} rejected: {res.error} {res.error_id}")
+                self.assertIsNone(res.error)
+                self.assertEqual(res.required_features, expected["features"], name)
+                self.assertEqual(res.used_space_mask, expected["mask"], name)
+                self.assertEqual(res.min_space_bytes, tuple(expected["min"]), name)
+                if "desc" in expected:
+                    self.assertEqual(res.selected_desc_opcode, expected["desc"])
+                else:
+                    self.assertEqual(res.selected_op_mode, expected["op"])
+                if "sub" in expected:
+                    self.assertEqual(res.selected_submode, expected["sub"])
+                for role, values in expected["ops"].items():
+                    got = res.operands[role]
+                    self.assertEqual(
+                        (int(got.used), got.space, got.offset, got.span, got.align),
+                        values, f"{name}.{role}",
+                    )
+                # C probe parity.
+                c = self.c_case_outputs["cases"][idx]
+                self.assertEqual(c["rc"], 0)
+                self.assertEqual(c["error_code"], 0)
+                self.assertEqual(c["required_features"], res.required_features)
+                self.assertEqual(c["used_space_mask"], res.used_space_mask)
+                self.assertEqual(c["min_space_bytes"], res.min_space_bytes)
+                self.assertEqual(c["desc_opcode"], int(DescOpcode[res.selected_desc_opcode]))
+                self.assertEqual(c["op_mode"], -1 if res.selected_op_mode_code is None else res.selected_op_mode_code)
+                self.assertEqual(c["submode"], -1 if res.selected_submode_code is None else res.selected_submode_code)
+                for role_idx, role in enumerate(hwd._HWD_OPERAND_ROLES):
+                    rr = res.operands[role]
+                    exp = f"{rr.space}:{rr.offset}:{rr.span}:{rr.align}:{1 if rr.used else 0}"
+                    self.assertEqual(c["operand_tokens"][role_idx], exp, f"C {name}.{role}")
+                # Bytes/mapping/word input coercion equivalence.
+                py_bytes = hwd.evaluate_descriptor(
+                    hwd.pack_hwd_bytes(words),
+                    tile_m=_TM, tile_n=_TN, tile_k=_TK, simd_k=_SIMD_K,
+                    lanes_n=_LANES, dma_bytes=_DMA_BYTES,
+                    feature_mask=int(overrides.get("feature_mask", _FULL_FEATS)),
+                    dtype_mask=_DTYPE_MASK,
+                    onchip_bytes=int(overrides.get("onchip_bytes", 0)),
+                    check_config=True,
+                )
+                self.assertEqual(py_bytes.ok, res.ok)
+                self.assertEqual(py_bytes.used_space_mask, res.used_space_mask)
+        # Structural-only evaluation on emitted positive descriptors equals full evaluation.
+        words = self.positive_by_name["gemm_w4_group_spatial_fused_asym"]
+        full = hwd.evaluate_descriptor(words, check_config=True)
+        structural = hwd.evaluate_descriptor(words, check_config=False)
+        self.assertEqual(full.ok, structural.ok)
+        self.assertEqual(full.used_space_mask, structural.used_space_mask)
+        self.assertEqual(full.min_space_bytes, structural.min_space_bytes)
+
+    # 4. Negative reference cases + C parity -------------------------------------------------------
+    def test_04_negative_rules_and_config_boundaries(self):
+        offset = len(self.positive_cases)
+        for nidx, (name, words, overrides, expected) in enumerate(self.negative_cases):
+            with self.subTest(case=name):
+                check_config = bool(overrides.get("check_config", True))
+                res = hwd.evaluate_descriptor(
+                    words,
+                    tile_m=_TM, tile_n=_TN, tile_k=_TK, simd_k=_SIMD_K,
+                    lanes_n=_LANES, dma_bytes=_DMA_BYTES,
+                    feature_mask=int(overrides.get("feature_mask", _FULL_FEATS)),
+                    dtype_mask=_DTYPE_MASK,
+                    onchip_bytes=int(overrides.get("onchip_bytes", 0)),
+                    check_config=check_config,
+                )
+                if expected["error"] is None:
+                    self.assertTrue(res.ok, f"{name} unexpectedly rejected: {res.error} {res.error_id}")
+                else:
+                    self.assertFalse(res.ok, f"{name} unexpectedly accepted")
+                    self.assertEqual(res.error, expected["error"], f"{name}: {res.error_id}")
+                    if expected["id"] is not None:
+                        self.assertEqual(res.error_id, expected["id"])
+                c = self.c_case_outputs["cases"][offset + nidx]
+                exp_code = 0 if expected["error"] is None else (1 if expected["error"] == "EINVAL" else 2)
+                self.assertEqual(c["rc"], exp_code, f"C {name}: {c}")
+                self.assertEqual(c["error_code"], exp_code, f"C {name}: {c}")
+                self.assertEqual(c["used_space_mask"], res.used_space_mask, f"C {name}")
+                self.assertEqual(c["required_features"], res.required_features, f"C {name}")
+                for role_idx, role in enumerate(hwd._HWD_OPERAND_ROLES):
+                    rr = res.operands[role]
+                    exp = f"{rr.space}:{rr.offset}:{rr.span}:{rr.align}:{1 if rr.used else 0}"
+                    self.assertEqual(c["operand_tokens"][role_idx], exp, f"C {name}.{role}")
+        # Explicit structural vs config distinction already covered; unknown evaluator inputs reject cleanly.
+        with self.assertRaises(ValueError):
+            hwd.evaluate_descriptor((0,) * 15)
+        with self.assertRaises(ValueError):
+            hwd.unpack_hwd_words(b"\x00" * 63)
+
+    def test_04b_mock_tile_exec_config_acceptance_parity(self):
+        # For descriptors that pass structural/feature/accounting rules, the full generated
+        # evaluator's config acceptance must match current `mock_tile_exec.c` HAL_CFG acceptance.
+        for idx, (name, words, overrides, _chk) in enumerate(self.all_cases):
+            if hwd.extract_bitfield("addr_space_cfg", "opcode", words[15]) != 0:
+                continue
+            inputs = dict(
+                tile_m=_TM, tile_n=_TN, tile_k=_TK, simd_k=_SIMD_K,
+                lanes_n=_LANES, dma_bytes=_DMA_BYTES,
+                feature_mask=int(overrides.get("feature_mask", _FULL_FEATS)),
+                dtype_mask=_DTYPE_MASK,
+                onchip_bytes=int(overrides.get("onchip_bytes", 0)),
+            )
+            structural = hwd.evaluate_descriptor(words, check_config=False, **inputs)
+            if not structural.ok:
+                continue
+            full = hwd.evaluate_descriptor(words, check_config=True, **inputs)
+            rc, err_mask = self.mock_outputs[idx]
+            mock_rejected_cfg = (rc == -12)  # LITENPU_ERR_HAL_CFG
+            self.assertEqual(
+                mock_rejected_cfg, not full.ok,
+                f"mock config mismatch for {name}: rc={rc} err=0x{err_mask:x} "
+                f"py={full.ok} {full.error} {full.error_id}",
+            )
+            if full.ok:
+                self.assertEqual(rc, 0, f"valid descriptor {name} failed mock rc={rc} err=0x{err_mask:x}")
+
+    # 5. Generator schema validation negative cases ------------------------------------------------
+    def test_05_invalid_plan_spec_schema_rejected(self):
+        def bad_copy() -> dict:
+            return copy.deepcopy(self.plan_spec)
+
+        # Bitfield overlap / out-of-range / unknown reserved bit / missing coverage.
+        s = bad_copy()
+        s["hw_tile_desc"]["bitfields"]["flags"][1]["shift"] = 0
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["bitfields"]["flags"][0]["width"] = 33
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["bitfields"]["addr_space_cfg"][6]["name"] = "not_reserved"
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["aliases"]["addr_space_cfg"] = [{"name": "bad_alias", "shift": 18, "width": 2}]
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        # Missing/duplicate op or submode and unknown feature.
+        s = bad_copy()
+        del s["hw_tile_desc"]["hw_ops"]["GEMM"]
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        del s["hw_tile_desc"]["hw_ops"]["DMA_2D_OP"]["submodes"]["COPY_2D"]
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["hw_ops"]["GEMM"]["features"][0]["mask"] = "NO_SUCH_FEATURE"
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["hw_ops"]["GEMM"]["checks"].append(
+            copy.deepcopy(s["hw_tile_desc"]["hw_ops"]["GEMM"]["checks"][0])
+        )
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        # Bad expressions: illegal op, unknown variable, arity mismatch, reserved state operand.
+        s = bad_copy()
+        s["hw_tile_desc"]["derived"]["eff_m"] = ["eval", "tm"]
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["derived"]["eff_m"] = ["select", ["eq", "bogus.var", 0], "tm", "tm"]
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["derived"]["eff_m"] = ["eq", "tm"]
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["hw_ops"]["GEMM"]["operands"]["in"]["space"] = "addr_space_cfg.reserved0"
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        # Descriptor size / field offset / duplicate field / unknown rule key / enum drift.
+        s = bad_copy()
+        s["hw_tile_desc"]["bytes"] = 68
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["fields"][0]["offset"] = 4
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["fields"][1]["name"] = "flags"
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["hw_tile_desc"]["hw_ops"]["GEMM"]["unexpected_key"] = 1
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        s = bad_copy()
+        s["enums"]["hw_op_mode"]["GEMM"] = 99
+        with self.assertRaises(ValueError):
+            gen_contracts.validate_plan_spec(s)
+
+        # Valid deep copy still validates cleanly.
+        self.assertIsNone(gen_contracts.validate_plan_spec(bad_copy()))
+
+    # 6. Generator --check freshness + all-artifact tamper/missing detection ----------------------
+    def test_06_generator_check_and_all_artifacts_tamper(self):
+        env = self.env
+        check = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--check"],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(check.returncode, 0, check.stderr)
+        self.assertIn("Contract check OK", check.stdout)
+        rendered = gen_contracts.render_contracts(self.cap_spec, self.plan_spec)
+        self.assertIn("compiler/_hw_desc_contract_gen.py", rendered)
+        self.assertIn("driver/include/internal/litenpu_hw_desc_contract_gen.h", rendered)
+        for rel, expected in rendered.items():
+            self.assertEqual((_REPO_ROOT / rel).read_text(encoding="utf-8"), expected, rel)
+            self.assertIn("DO NOT EDIT", expected, rel)
+        self.assertEqual(set(rendered.keys()), {p.as_posix() for p in gen_contracts.GENERATED_RELS})
+        # Independent fixture root containing both specs.
+        base = _WORK / "tamper"
+        shutil.rmtree(base, ignore_errors=True)
+        root = base / "root"
+        out = base / "out"
+        (root / "spec").mkdir(parents=True, exist_ok=True)
+        out.mkdir(parents=True, exist_ok=True)
+        for name in ("capability_geometry.json", "plan_contract.json"):
+            shutil.copyfile(_REPO_ROOT / "spec" / name, root / "spec" / name)
+        rel_root = os.path.relpath(str(root), str(_REPO_ROOT))
+        rel_out = os.path.relpath(str(out), str(_REPO_ROOT))
+        write = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--write",
+             "--root", rel_root, "--output-dir", rel_out],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(write.returncode, 0, write.stderr)
+        for rel in (p.as_posix() for p in gen_contracts.GENERATED_RELS):
+            self.assertTrue((out / rel).is_file(), rel)
+            self.assertEqual((out / rel).read_bytes(), (_REPO_ROOT / rel).read_bytes(), rel)
+        fresh = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--check",
+             "--root", rel_root, "--output-dir", rel_out],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        for rel in sorted(p.as_posix() for p in gen_contracts.GENERATED_RELS):
+            with self.subTest(tamper=rel):
+                target = out / rel
+                original = target.read_text(encoding="utf-8")
+                target.write_text(
+                    original + ("\n# tampered\n" if rel.endswith(".py") else "\n/* tampered */\n"),
+                    encoding="utf-8",
+                )
+                tampered = subprocess.run(
+                    [sys.executable, "tools/gen_contracts.py", "--check",
+                     "--root", rel_root, "--output-dir", rel_out],
+                    cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertNotEqual(tampered.returncode, 0)
+                self.assertIn(f"STALE {rel}", tampered.stderr)
+                target.write_text(original, encoding="utf-8")
+        # Missing generated artifact also reported stale.
+        missing_rel = "compiler/_hw_desc_contract_gen.py"
+        missing = out / missing_rel
+        original = missing.read_text(encoding="utf-8")
+        missing.unlink()
+        absent = subprocess.run(
+            [sys.executable, "tools/gen_contracts.py", "--check",
+             "--root", rel_root, "--output-dir", rel_out],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        self.assertNotEqual(absent.returncode, 0)
+        self.assertIn(f"STALE {missing_rel}", absent.stderr)
+        missing.write_text(original, encoding="utf-8")
+
+
+if __name__ == "__main__":
+    unittest.main()

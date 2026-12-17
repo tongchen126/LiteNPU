@@ -99,7 +99,4633 @@
       "in2_stride": 40
     },
     "reloc64_set_base_offset": 4,
-    "max_set_base_space_id": 6
+    "max_set_base_space_id": 6,
+    "contract_schema_version": 1,
+    "fields": [
+      {
+        "name": "flags",
+        "word": 0,
+        "offset": 0,
+        "width_bytes": 4
+      },
+      {
+        "name": "in_base",
+        "word": 1,
+        "offset": 4,
+        "width_bytes": 4
+      },
+      {
+        "name": "weight_base",
+        "word": 2,
+        "offset": 8,
+        "width_bytes": 4
+      },
+      {
+        "name": "epi_base",
+        "word": 3,
+        "offset": 12,
+        "width_bytes": 4
+      },
+      {
+        "name": "out_base",
+        "word": 4,
+        "offset": 16,
+        "width_bytes": 4
+      },
+      {
+        "name": "in_row_stride",
+        "word": 5,
+        "offset": 20,
+        "width_bytes": 4
+      },
+      {
+        "name": "out_row_stride",
+        "word": 6,
+        "offset": 24,
+        "width_bytes": 4
+      },
+      {
+        "name": "k_len",
+        "word": 7,
+        "offset": 28,
+        "width_bytes": 4
+      },
+      {
+        "name": "quant_cfg",
+        "word": 8,
+        "offset": 32,
+        "width_bytes": 4
+      },
+      {
+        "name": "in2_base",
+        "word": 9,
+        "offset": 36,
+        "width_bytes": 4
+      },
+      {
+        "name": "in2_stride",
+        "word": 10,
+        "offset": 40,
+        "width_bytes": 4
+      },
+      {
+        "name": "spatial_cfg",
+        "word": 11,
+        "offset": 44,
+        "width_bytes": 4
+      },
+      {
+        "name": "window_cfg",
+        "word": 12,
+        "offset": 48,
+        "width_bytes": 4
+      },
+      {
+        "name": "pad_zp_cfg",
+        "word": 13,
+        "offset": 52,
+        "width_bytes": 4
+      },
+      {
+        "name": "tile_coord",
+        "word": 14,
+        "offset": 56,
+        "width_bytes": 4
+      },
+      {
+        "name": "addr_space_cfg",
+        "word": 15,
+        "offset": 60,
+        "width_bytes": 4
+      }
+    ],
+    "bitfields": {
+      "flags": [
+        {
+          "name": "accum_init",
+          "shift": 0,
+          "width": 1
+        },
+        {
+          "name": "accum_out",
+          "shift": 1,
+          "width": 1
+        },
+        {
+          "name": "per_channel",
+          "shift": 2,
+          "width": 1
+        },
+        {
+          "name": "op_mode",
+          "shift": 3,
+          "width": 5
+        },
+        {
+          "name": "in_dtype",
+          "shift": 8,
+          "width": 4
+        },
+        {
+          "name": "w_dtype",
+          "shift": 12,
+          "width": 4
+        },
+        {
+          "name": "m_valid",
+          "shift": 16,
+          "width": 8
+        },
+        {
+          "name": "out_dtype",
+          "shift": 24,
+          "width": 4
+        },
+        {
+          "name": "fused_lut",
+          "shift": 28,
+          "width": 1
+        },
+        {
+          "name": "asym_w_zp",
+          "shift": 29,
+          "width": 1
+        },
+        {
+          "name": "modifier",
+          "shift": 30,
+          "width": 1
+        },
+        {
+          "name": "spatial_im2col",
+          "shift": 31,
+          "width": 1
+        }
+      ],
+      "in_base": [
+        {
+          "name": "value",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "weight_base": [
+        {
+          "name": "value",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "epi_base": [
+        {
+          "name": "value",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "out_base": [
+        {
+          "name": "value",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "in_row_stride": [
+        {
+          "name": "value",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "out_row_stride": [
+        {
+          "name": "value",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "k_len": [
+        {
+          "name": "value",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "quant_cfg": [
+        {
+          "name": "out_zp",
+          "shift": 0,
+          "width": 8
+        },
+        {
+          "name": "clamp_min",
+          "shift": 8,
+          "width": 8
+        },
+        {
+          "name": "clamp_max",
+          "shift": 16,
+          "width": 8
+        },
+        {
+          "name": "reuse_epi",
+          "shift": 24,
+          "width": 1
+        },
+        {
+          "name": "sp_cache_reset",
+          "shift": 25,
+          "width": 1
+        },
+        {
+          "name": "tile_blocked_in",
+          "shift": 26,
+          "width": 1
+        },
+        {
+          "name": "reuse_lut",
+          "shift": 27,
+          "width": 1
+        },
+        {
+          "name": "win_sw_hi",
+          "shift": 28,
+          "width": 1
+        },
+        {
+          "name": "win_sh_hi",
+          "shift": 29,
+          "width": 1
+        },
+        {
+          "name": "win_kw_hi",
+          "shift": 30,
+          "width": 1
+        },
+        {
+          "name": "win_kh_hi",
+          "shift": 31,
+          "width": 1
+        }
+      ],
+      "in2_base": [
+        {
+          "name": "lo16",
+          "shift": 0,
+          "width": 16
+        },
+        {
+          "name": "hi16",
+          "shift": 16,
+          "width": 16
+        }
+      ],
+      "in2_stride": [
+        {
+          "name": "value",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "spatial_cfg": [
+        {
+          "name": "lo16",
+          "shift": 0,
+          "width": 16
+        },
+        {
+          "name": "hi16",
+          "shift": 16,
+          "width": 16
+        }
+      ],
+      "window_cfg": [
+        {
+          "name": "aux",
+          "shift": 0,
+          "width": 8
+        },
+        {
+          "name": "dw",
+          "shift": 8,
+          "width": 4
+        },
+        {
+          "name": "dh",
+          "shift": 12,
+          "width": 4
+        },
+        {
+          "name": "sw_lo",
+          "shift": 16,
+          "width": 4
+        },
+        {
+          "name": "sh_lo",
+          "shift": 20,
+          "width": 4
+        },
+        {
+          "name": "kw_lo",
+          "shift": 24,
+          "width": 4
+        },
+        {
+          "name": "kh_lo",
+          "shift": 28,
+          "width": 4
+        }
+      ],
+      "pad_zp_cfg": [
+        {
+          "name": "in_zp",
+          "shift": 0,
+          "width": 8
+        },
+        {
+          "name": "in2_zp",
+          "shift": 8,
+          "width": 8
+        },
+        {
+          "name": "pad_l",
+          "shift": 16,
+          "width": 8
+        },
+        {
+          "name": "pad_t",
+          "shift": 24,
+          "width": 8
+        }
+      ],
+      "tile_coord": [
+        {
+          "name": "lo16",
+          "shift": 0,
+          "width": 16
+        },
+        {
+          "name": "hi16",
+          "shift": 16,
+          "width": 16
+        }
+      ],
+      "addr_space_cfg": [
+        {
+          "name": "in_space",
+          "shift": 0,
+          "width": 3
+        },
+        {
+          "name": "weight_space",
+          "shift": 3,
+          "width": 3
+        },
+        {
+          "name": "epi_space",
+          "shift": 6,
+          "width": 3
+        },
+        {
+          "name": "out_space",
+          "shift": 9,
+          "width": 3
+        },
+        {
+          "name": "in2_space",
+          "shift": 12,
+          "width": 3
+        },
+        {
+          "name": "lut_space",
+          "shift": 15,
+          "width": 3
+        },
+        {
+          "name": "reserved0",
+          "shift": 18,
+          "width": 6,
+          "reserved": true
+        },
+        {
+          "name": "irq_fence",
+          "shift": 24,
+          "width": 1
+        },
+        {
+          "name": "op_space_id",
+          "shift": 25,
+          "width": 3
+        },
+        {
+          "name": "opcode",
+          "shift": 28,
+          "width": 4
+        }
+      ]
+    },
+    "aliases": {
+      "in2_base": [
+        {
+          "name": "c_blks",
+          "shift": 0,
+          "width": 16
+        },
+        {
+          "name": "ow_start",
+          "shift": 16,
+          "width": 16
+        }
+      ],
+      "in2_stride": [
+        {
+          "name": "lut_offset",
+          "shift": 0,
+          "width": 32
+        }
+      ],
+      "spatial_cfg": [
+        {
+          "name": "in_w_or_rows",
+          "shift": 0,
+          "width": 16
+        },
+        {
+          "name": "in_h_or_cvalid",
+          "shift": 16,
+          "width": 16
+        }
+      ],
+      "window_cfg": [
+        {
+          "name": "grp_kt_sh",
+          "shift": 4,
+          "width": 4
+        }
+      ],
+      "tile_coord": [
+        {
+          "name": "req_n",
+          "shift": 0,
+          "width": 8
+        },
+        {
+          "name": "max_c_valid",
+          "shift": 0,
+          "width": 16
+        },
+        {
+          "name": "out_w",
+          "shift": 16,
+          "width": 16
+        },
+        {
+          "name": "vocab_rows",
+          "shift": 0,
+          "width": 32
+        }
+      ]
+    },
+    "derived": {
+      "eff_m": [
+        "select",
+        [
+          "eq",
+          "flags.m_valid",
+          0
+        ],
+        "tm",
+        "flags.m_valid"
+      ],
+      "is_w4": [
+        "dtype_is_4bit",
+        "flags.w_dtype"
+      ],
+      "out_dtype_eff": [
+        "select",
+        [
+          "eq",
+          "flags.out_dtype",
+          0
+        ],
+        1,
+        "flags.out_dtype"
+      ],
+      "has_u8": [
+        "or",
+        [
+          "or",
+          [
+            "eq",
+            "flags.in_dtype",
+            2
+          ],
+          [
+            "eq",
+            "flags.w_dtype",
+            2
+          ]
+        ],
+        [
+          "eq",
+          "out_dtype_eff",
+          2
+        ]
+      ],
+      "stream_rows": [
+        "select",
+        [
+          "eq",
+          "spatial_cfg.lo16",
+          0
+        ],
+        "eff_m",
+        "spatial_cfg.lo16"
+      ],
+      "win_kh": [
+        "bit_or",
+        "window_cfg.kh_lo",
+        [
+          "shl",
+          "quant_cfg.win_kh_hi",
+          4
+        ]
+      ],
+      "win_kw": [
+        "bit_or",
+        "window_cfg.kw_lo",
+        [
+          "shl",
+          "quant_cfg.win_kw_hi",
+          4
+        ]
+      ],
+      "win_sh_raw": [
+        "bit_or",
+        "window_cfg.sh_lo",
+        [
+          "shl",
+          "quant_cfg.win_sh_hi",
+          4
+        ]
+      ],
+      "win_sw_raw": [
+        "bit_or",
+        "window_cfg.sw_lo",
+        [
+          "shl",
+          "quant_cfg.win_sw_hi",
+          4
+        ]
+      ],
+      "win_sh": [
+        "select",
+        [
+          "eq",
+          "win_sh_raw",
+          0
+        ],
+        1,
+        "win_sh_raw"
+      ],
+      "win_sw": [
+        "select",
+        [
+          "eq",
+          "win_sw_raw",
+          0
+        ],
+        1,
+        "win_sw_raw"
+      ],
+      "win_dh": [
+        "select",
+        [
+          "eq",
+          "window_cfg.dh",
+          0
+        ],
+        1,
+        "window_cfg.dh"
+      ],
+      "win_dw": [
+        "select",
+        [
+          "eq",
+          "window_cfg.dw",
+          0
+        ],
+        1,
+        "window_cfg.dw"
+      ],
+      "group_size": [
+        "shl",
+        "tk",
+        "window_cfg.grp_kt_sh"
+      ],
+      "num_kt": [
+        "udiv32",
+        "k_len",
+        "tk"
+      ],
+      "num_grps": [
+        "select",
+        [
+          "le",
+          "k_len",
+          "group_size"
+        ],
+        1,
+        [
+          "add",
+          1,
+          [
+            "udiv32",
+            [
+              "sub",
+              "k_len",
+              1
+            ],
+            "group_size"
+          ]
+        ]
+      ],
+      "w4_ktile_bytes": [
+        "shr",
+        [
+          "mul",
+          "tn",
+          "tk"
+        ],
+        1
+      ],
+      "grp_hdr_bytes": [
+        "align_span",
+        [
+          "mul",
+          2,
+          "tn"
+        ],
+        "dma_b"
+      ],
+      "w4_weight_span_nogrp": [
+        "mul",
+        "num_kt",
+        "w4_ktile_bytes"
+      ],
+      "w4_weight_span_grp": [
+        "add",
+        [
+          "mul",
+          "num_grps",
+          "grp_hdr_bytes"
+        ],
+        [
+          "mul",
+          "num_kt",
+          "w4_ktile_bytes"
+        ]
+      ],
+      "spatial_im2col_in_span": [
+        "mul",
+        [
+          "mul",
+          "spatial_cfg.hi16",
+          "spatial_cfg.lo16"
+        ],
+        "in_row_stride"
+      ],
+      "tile_blocked_in_span": [
+        "mul",
+        "tm",
+        "k_len"
+      ],
+      "gemm_direct_in_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "eff_m",
+            1
+          ],
+          "in_row_stride"
+        ],
+        "k_len"
+      ],
+      "stream_in_span": [
+        "select",
+        [
+          "gt",
+          "stream_rows",
+          1
+        ],
+        [
+          "add",
+          [
+            "mul",
+            [
+              "sub",
+              "stream_rows",
+              1
+            ],
+            "in_row_stride"
+          ],
+          "k_len"
+        ],
+        "k_len"
+      ],
+      "stream_in2_span": [
+        "select",
+        [
+          "gt",
+          "stream_rows",
+          1
+        ],
+        [
+          "add",
+          [
+            "mul",
+            [
+              "sub",
+              "stream_rows",
+              1
+            ],
+            "in2_stride"
+          ],
+          "k_len"
+        ],
+        "k_len"
+      ],
+      "stream_out_span": [
+        "select",
+        [
+          "gt",
+          "stream_rows",
+          1
+        ],
+        [
+          "add",
+          [
+            "mul",
+            [
+              "sub",
+              "stream_rows",
+              1
+            ],
+            "out_row_stride"
+          ],
+          "k_len"
+        ],
+        "k_len"
+      ],
+      "eff_m_out_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "eff_m",
+            1
+          ],
+          "out_row_stride"
+        ],
+        "tn"
+      ],
+      "eff_n": [
+        "select",
+        [
+          "eq",
+          "tile_coord.req_n",
+          0
+        ],
+        "tn",
+        "tile_coord.req_n"
+      ],
+      "norm_c_valid": [
+        "select",
+        [
+          "eq",
+          "spatial_cfg.hi16",
+          0
+        ],
+        "k_len",
+        "spatial_cfg.hi16"
+      ],
+      "softmax_max_c_valid": [
+        "select",
+        [
+          "eq",
+          "tile_coord.lo16",
+          0
+        ],
+        "k_len",
+        "tile_coord.lo16"
+      ],
+      "softmax_causal": [
+        "bit_and",
+        "window_cfg.aux",
+        1
+      ],
+      "spatial_input_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            [
+              "mul",
+              "spatial_cfg.hi16",
+              "spatial_cfg.lo16"
+            ],
+            1
+          ],
+          "in_row_stride"
+        ],
+        "tn"
+      ],
+      "transpose_in_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "eff_m",
+            1
+          ],
+          "in_row_stride"
+        ],
+        "tn"
+      ],
+      "transpose_out_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "eff_n",
+            1
+          ],
+          "out_row_stride"
+        ],
+        "tm"
+      ],
+      "bmm_in_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "eff_m",
+            1
+          ],
+          "in_row_stride"
+        ],
+        "k_len"
+      ],
+      "bmm_in2_span_t": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "eff_n",
+            1
+          ],
+          "in2_stride"
+        ],
+        "k_len"
+      ],
+      "bmm_in2_span_nt": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "k_len",
+            1
+          ],
+          "in2_stride"
+        ],
+        "tn"
+      ],
+      "bmm_in2_span": [
+        "select",
+        "flags.modifier",
+        "bmm_in2_span_t",
+        "bmm_in2_span_nt"
+      ],
+      "gemm_epi_span": [
+        "align_span",
+        [
+          "mul",
+          "tn",
+          "CHANNEL_EPILOGUE_BYTES"
+        ],
+        "dma_b"
+      ],
+      "bmm_epi_span": [
+        "select",
+        "flags.per_channel",
+        [
+          "align_span",
+          [
+            "mul",
+            "tn",
+            "CHANNEL_EPILOGUE_BYTES"
+          ],
+          "dma_b"
+        ],
+        [
+          "align_span",
+          16,
+          "dma_b"
+        ]
+      ],
+      "elem_epi_span": [
+        "max",
+        [
+          "align_span",
+          [
+            "mul",
+            2,
+            "CHANNEL_EPILOGUE_BYTES"
+          ],
+          "dma_b"
+        ],
+        [
+          "select",
+          "flags.fused_lut",
+          [
+            "add",
+            64,
+            "LUT_BYTES"
+          ],
+          0
+        ]
+      ],
+      "norm_epi_span_ln": [
+        "align_span",
+        [
+          "mul",
+          [
+            "add",
+            1,
+            [
+              "select",
+              "flags.per_channel",
+              "norm_c_valid",
+              1
+            ]
+          ],
+          "CHANNEL_EPILOGUE_BYTES"
+        ],
+        "dma_b"
+      ],
+      "norm_epi_span_softmax": [
+        "align_span",
+        "CHANNEL_EPILOGUE_BYTES",
+        "dma_b"
+      ],
+      "dma_resize_in_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "spatial_cfg.hi16",
+            1
+          ],
+          "in_row_stride"
+        ],
+        [
+          "mul",
+          "spatial_cfg.lo16",
+          "k_len"
+        ]
+      ],
+      "dma_resize_out_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            [
+              "mul",
+              "spatial_cfg.hi16",
+              "window_cfg.sh_lo"
+            ],
+            1
+          ],
+          "out_row_stride"
+        ],
+        [
+          "mul",
+          [
+            "mul",
+            "spatial_cfg.lo16",
+            "window_cfg.sw_lo"
+          ],
+          "k_len"
+        ]
+      ],
+      "gather_in_span": [
+        "add",
+        [
+          "mul",
+          [
+            "sub",
+            "tile_coord",
+            1
+          ],
+          "in_row_stride"
+        ],
+        "k_len"
+      ],
+      "gather_in2_span": [
+        "align_span",
+        [
+          "mul",
+          "stream_rows",
+          4
+        ],
+        "dma_b"
+      ],
+      "w4_double_k": [
+        "and",
+        [
+          "and",
+          [
+            "and",
+            [
+              "and",
+              [
+                "ne",
+                "simd_k",
+                0
+              ],
+              [
+                "ne",
+                "dma_b",
+                0
+              ]
+            ],
+            [
+              "eq",
+              [
+                "umod32",
+                [
+                  "udiv32",
+                  "tk",
+                  "simd_k"
+                ],
+                2
+              ],
+              0
+            ]
+          ],
+          [
+            "ge",
+            [
+              "udiv32",
+              "dma_b",
+              "simd_k"
+            ],
+            2
+          ]
+        ],
+        [
+          "ge",
+          [
+            "mul",
+            "lanes",
+            "simd_k"
+          ],
+          "dma_b"
+        ]
+      ],
+      "lowbit_geom_ok": [
+        "and",
+        [
+          "or",
+          "w4_double_k",
+          [
+            "ge",
+            [
+              "mul",
+              "lanes",
+              "simd_k"
+            ],
+            [
+              "mul",
+              2,
+              "dma_b"
+            ]
+          ]
+        ],
+        [
+          "eq",
+          [
+            "bit_and",
+            "tk",
+            1
+          ],
+          0
+        ]
+      ]
+    },
+    "desc_ops": {
+      "TILE": {
+        "code": 0,
+        "checks": [
+          {
+            "id": "tile_reserved_space_bits_zero",
+            "expr": [
+              "eq",
+              "addr_space_cfg.reserved0",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "tile_m_valid_within_tm",
+            "expr": [
+              "le",
+              "flags.m_valid",
+              "tm"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "tile_geometry_dims_nonzero",
+            "expr": [
+              "and",
+              [
+                "and",
+                [
+                  "gt",
+                  "tm",
+                  0
+                ],
+                [
+                  "gt",
+                  "tn",
+                  0
+                ]
+              ],
+              [
+                "gt",
+                "tk",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "tile_geometry_simd_nonzero",
+            "expr": [
+              "gt",
+              "simd_k",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "tile_geometry_dma_nonzero",
+            "expr": [
+              "gt",
+              "dma_b",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "tile_geometry_lanes_nonzero",
+            "expr": [
+              "gt",
+              "lanes",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "tile_geometry_tk_multiple_simd",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "tk",
+                "simd_k"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "tile_geometry_tn_multiple_lanes",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "tn",
+                "lanes"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [],
+        "operands": {}
+      },
+      "OP_SET_BASE": {
+        "code": 1,
+        "checks": [
+          {
+            "id": "set_base_reserved_space_bits_zero",
+            "expr": [
+              "eq",
+              "addr_space_cfg.reserved0",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "set_base_space_in_range",
+            "expr": [
+              "le",
+              "addr_space_cfg.op_space_id",
+              "MAX_SET_BASE_SPACE_ID"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [],
+        "features": [],
+        "operands": {}
+      },
+      "OP_NOP_FENCE": {
+        "code": 2,
+        "checks": [
+          {
+            "id": "nop_fence_reserved_space_bits_zero",
+            "expr": [
+              "eq",
+              "addr_space_cfg.reserved0",
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [],
+        "features": [],
+        "operands": {}
+      }
+    },
+    "hw_ops": {
+      "GEMM": {
+        "op_mode": 0,
+        "checks": [
+          {
+            "id": "gemm_k_len_min_tile_k",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "k_len",
+                0
+              ],
+              [
+                "ge",
+                "k_len",
+                "tk"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_k_len_multiple_tk_if_pow2",
+            "expr": [
+              "or",
+              [
+                "ne",
+                [
+                  "bit_and",
+                  "tk",
+                  [
+                    "sub",
+                    "tk",
+                    1
+                  ]
+                ],
+                0
+              ],
+              [
+                "eq",
+                [
+                  "bit_and",
+                  "k_len",
+                  [
+                    "sub",
+                    "tk",
+                    1
+                  ]
+                ],
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_weight_dtype_8bit_or_4bit",
+            "expr": [
+              "or",
+              [
+                "dtype_is_8bit",
+                "flags.w_dtype"
+              ],
+              [
+                "dtype_is_4bit",
+                "flags.w_dtype"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_modifier_requires_w4",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "flags.modifier",
+                0
+              ],
+              "is_w4"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_group_shift_range",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "flags.modifier",
+                0
+              ],
+              [
+                "le",
+                "window_cfg.grp_kt_sh",
+                4
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_group_size_nonzero",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "flags.modifier",
+                0
+              ],
+              [
+                "ne",
+                "group_size",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_spatial_dims_nonzero",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "flags.spatial_im2col",
+                0
+              ],
+              [
+                "and",
+                [
+                  "ne",
+                  "spatial_cfg.hi16",
+                  0
+                ],
+                [
+                  "ne",
+                  "spatial_cfg.lo16",
+                  0
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_spatial_in_row_stride_ge_tk",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "flags.spatial_im2col",
+                0
+              ],
+              [
+                "ge",
+                "in_row_stride",
+                "tk"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_spatial_c_blks_nonzero",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "flags.spatial_im2col",
+                0
+              ],
+              [
+                "ne",
+                "in2_base.c_blks",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_spatial_c_blks_fit_row_stride",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "flags.spatial_im2col",
+                0
+              ],
+              [
+                "le",
+                [
+                  "mul",
+                  "in2_base.c_blks",
+                  "tk"
+                ],
+                "in_row_stride"
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "gemm_k_len_multiple_tile_k",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "tk"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_k_len_multiple_simd_k",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "simd_k"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_w_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.w_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_w4_geometry",
+            "expr": [
+              "or",
+              [
+                "not",
+                "is_w4"
+              ],
+              "lowbit_geom_ok"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "gemm_spatial_config_valid",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "flags.spatial_im2col",
+                0
+              ],
+              [
+                "and",
+                [
+                  "and",
+                  [
+                    "and",
+                    [
+                      "and",
+                      [
+                        "and",
+                        [
+                          "and",
+                          [
+                            "ne",
+                            "win_kh",
+                            0
+                          ],
+                          [
+                            "ne",
+                            "win_kw",
+                            0
+                          ]
+                        ],
+                        [
+                          "ne",
+                          "tile_coord.hi16",
+                          0
+                        ]
+                      ],
+                      [
+                        "lt",
+                        "in2_base.ow_start",
+                        "tile_coord.hi16"
+                      ]
+                    ],
+                    [
+                      "eq",
+                      [
+                        "umod32",
+                        "in_row_stride",
+                        "dma_b"
+                      ],
+                      0
+                    ]
+                  ],
+                  [
+                    "eq",
+                    "k_len",
+                    [
+                      "mul",
+                      [
+                        "mul",
+                        [
+                          "mul",
+                          "win_kh",
+                          "win_kw"
+                        ],
+                        "in2_base.c_blks"
+                      ],
+                      "tk"
+                    ]
+                  ]
+                ],
+                [
+                  "eq",
+                  [
+                    "bit_and",
+                    "window_cfg.aux",
+                    1
+                  ],
+                  0
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "CORE_BASE"
+          },
+          {
+            "mask": "LOWBIT",
+            "when": [
+              "or",
+              "is_w4",
+              "flags.modifier"
+            ]
+          },
+          {
+            "mask": "POINTWISE",
+            "when": [
+              "or",
+              [
+                "or",
+                "flags.fused_lut",
+                "flags.asym_w_zp"
+              ],
+              "has_u8"
+            ]
+          },
+          {
+            "mask": "SPATIAL2D",
+            "when": "flags.spatial_im2col"
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": [
+              "select",
+              "flags.spatial_im2col",
+              "spatial_im2col_in_span",
+              [
+                "select",
+                "quant_cfg.tile_blocked_in",
+                "tile_blocked_in_span",
+                "gemm_direct_in_span"
+              ]
+            ],
+            "align": 1
+          },
+          "weight": {
+            "space": "addr_space_cfg.weight_space",
+            "offset": "weight_base",
+            "span": [
+              "select",
+              "is_w4",
+              [
+                "select",
+                "flags.modifier",
+                "w4_weight_span_grp",
+                "w4_weight_span_nogrp"
+              ],
+              [
+                "mul",
+                "k_len",
+                "tn"
+              ]
+            ],
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "gemm_epi_span",
+            "align": "dma_b",
+            "when": "flags.accum_out"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "eff_m_out_span",
+            "align": 1,
+            "when": "flags.accum_out"
+          },
+          "lut": {
+            "space": "addr_space_cfg.lut_space",
+            "offset": "in2_stride",
+            "span": "LUT_BYTES",
+            "align": 1,
+            "when": [
+              "and",
+              "flags.accum_out",
+              "flags.fused_lut"
+            ]
+          }
+        }
+      },
+      "DW_CONV": {
+        "op_mode": 1,
+        "checks": [
+          {
+            "id": "dw_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_no_modifier",
+            "expr": [
+              "eq",
+              "flags.modifier",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_spatial_dims_nonzero",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "spatial_cfg.hi16",
+                0
+              ],
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_in_row_stride_ge_tn",
+            "expr": [
+              "ge",
+              "in_row_stride",
+              "tn"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_weight_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.w_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_kernel_nonzero",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "win_kh",
+                0
+              ],
+              [
+                "ne",
+                "win_kw",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "dw_eff_m_within_tm",
+            "expr": [
+              "and",
+              [
+                "gt",
+                "eff_m",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_w_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.w_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_in_row_stride_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "in_row_stride",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dw_spatial_config_valid",
+            "expr": [
+              "and",
+              [
+                "and",
+                [
+                  "and",
+                  [
+                    "and",
+                    [
+                      "and",
+                      [
+                        "ne",
+                        "win_kh",
+                        0
+                      ],
+                      [
+                        "ne",
+                        "win_kw",
+                        0
+                      ]
+                    ],
+                    [
+                      "ne",
+                      "tile_coord.hi16",
+                      0
+                    ]
+                  ],
+                  [
+                    "lt",
+                    "in2_base.ow_start",
+                    "tile_coord.hi16"
+                  ]
+                ],
+                [
+                  "eq",
+                  [
+                    "bit_and",
+                    "window_cfg.aux",
+                    2
+                  ],
+                  0
+                ]
+              ],
+              [
+                "eq",
+                [
+                  "bit_and",
+                  "window_cfg.aux",
+                  4
+                ],
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "SPATIAL2D"
+          },
+          {
+            "mask": "POINTWISE",
+            "when": [
+              "or",
+              [
+                "or",
+                "flags.fused_lut",
+                "flags.asym_w_zp"
+              ],
+              "has_u8"
+            ]
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "spatial_input_span",
+            "align": 1
+          },
+          "weight": {
+            "space": "addr_space_cfg.weight_space",
+            "offset": "weight_base",
+            "span": [
+              "mul",
+              [
+                "mul",
+                "win_kh",
+                "win_kw"
+              ],
+              "tn"
+            ],
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "gemm_epi_span",
+            "align": "dma_b",
+            "when": "flags.accum_out"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "eff_m_out_span",
+            "align": 1,
+            "when": "flags.accum_out"
+          },
+          "lut": {
+            "space": "addr_space_cfg.lut_space",
+            "offset": "in2_stride",
+            "span": "LUT_BYTES",
+            "align": 1,
+            "when": [
+              "and",
+              "flags.accum_out",
+              "flags.fused_lut"
+            ]
+          }
+        }
+      },
+      "MAXPOOL": {
+        "op_mode": 2,
+        "checks": [
+          {
+            "id": "maxpool_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_no_modifier",
+            "expr": [
+              "eq",
+              "flags.modifier",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_spatial_dims_nonzero",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "spatial_cfg.hi16",
+                0
+              ],
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_in_row_stride_ge_tn",
+            "expr": [
+              "ge",
+              "in_row_stride",
+              "tn"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "maxpool_eff_m_within_tm",
+            "expr": [
+              "and",
+              [
+                "gt",
+                "eff_m",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_w_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.w_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_in_row_stride_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "in_row_stride",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "maxpool_spatial_config_valid",
+            "expr": [
+              "and",
+              [
+                "and",
+                [
+                  "and",
+                  [
+                    "ne",
+                    "tile_coord.hi16",
+                    0
+                  ],
+                  [
+                    "lt",
+                    "in2_base.ow_start",
+                    "tile_coord.hi16"
+                  ]
+                ],
+                [
+                  "eq",
+                  [
+                    "bit_and",
+                    "window_cfg.aux",
+                    2
+                  ],
+                  0
+                ]
+              ],
+              [
+                "or",
+                [
+                  "ne",
+                  [
+                    "bit_and",
+                    "window_cfg.aux",
+                    1
+                  ],
+                  0
+                ],
+                [
+                  "and",
+                  [
+                    "ne",
+                    "win_kh",
+                    0
+                  ],
+                  [
+                    "ne",
+                    "win_kw",
+                    0
+                  ]
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "SPATIAL2D"
+          },
+          {
+            "mask": "POINTWISE",
+            "when": [
+              "or",
+              [
+                "or",
+                "flags.fused_lut",
+                "flags.asym_w_zp"
+              ],
+              "has_u8"
+            ]
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "spatial_input_span",
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "gemm_epi_span",
+            "align": "dma_b",
+            "when": [
+              "and",
+              "flags.accum_out",
+              [
+                "eq",
+                [
+                  "bit_and",
+                  "window_cfg.aux",
+                  4
+                ],
+                0
+              ]
+            ]
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "eff_m_out_span",
+            "align": 1,
+            "when": "flags.accum_out"
+          },
+          "lut": {
+            "space": "addr_space_cfg.lut_space",
+            "offset": "in2_stride",
+            "span": "LUT_BYTES",
+            "align": 1,
+            "when": [
+              "and",
+              "flags.accum_out",
+              "flags.fused_lut"
+            ]
+          }
+        }
+      },
+      "AVGPOOL": {
+        "op_mode": 3,
+        "checks": [
+          {
+            "id": "avgpool_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_no_modifier",
+            "expr": [
+              "eq",
+              "flags.modifier",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_spatial_dims_nonzero",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "spatial_cfg.hi16",
+                0
+              ],
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_in_row_stride_ge_tn",
+            "expr": [
+              "ge",
+              "in_row_stride",
+              "tn"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "avgpool_eff_m_within_tm",
+            "expr": [
+              "and",
+              [
+                "gt",
+                "eff_m",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_w_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.w_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_in_row_stride_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "in_row_stride",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "avgpool_spatial_config_valid",
+            "expr": [
+              "and",
+              [
+                "and",
+                [
+                  "and",
+                  [
+                    "ne",
+                    "tile_coord.hi16",
+                    0
+                  ],
+                  [
+                    "lt",
+                    "in2_base.ow_start",
+                    "tile_coord.hi16"
+                  ]
+                ],
+                [
+                  "eq",
+                  [
+                    "bit_and",
+                    "window_cfg.aux",
+                    4
+                  ],
+                  0
+                ]
+              ],
+              [
+                "or",
+                [
+                  "ne",
+                  [
+                    "bit_and",
+                    "window_cfg.aux",
+                    1
+                  ],
+                  0
+                ],
+                [
+                  "and",
+                  [
+                    "ne",
+                    "win_kh",
+                    0
+                  ],
+                  [
+                    "ne",
+                    "win_kw",
+                    0
+                  ]
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "SPATIAL2D"
+          },
+          {
+            "mask": "POINTWISE",
+            "when": [
+              "or",
+              [
+                "or",
+                "flags.fused_lut",
+                "flags.asym_w_zp"
+              ],
+              "has_u8"
+            ]
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "spatial_input_span",
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "gemm_epi_span",
+            "align": "dma_b",
+            "when": "flags.accum_out"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "eff_m_out_span",
+            "align": 1,
+            "when": "flags.accum_out"
+          },
+          "lut": {
+            "space": "addr_space_cfg.lut_space",
+            "offset": "in2_stride",
+            "span": "LUT_BYTES",
+            "align": 1,
+            "when": [
+              "and",
+              "flags.accum_out",
+              "flags.fused_lut"
+            ]
+          }
+        }
+      },
+      "ELEMWISE_ADD": {
+        "op_mode": 4,
+        "checks": [
+          {
+            "id": "elemwise_add_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_row_bytes_nonzero",
+            "expr": [
+              "ne",
+              "k_len",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_in2_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.w_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "elemwise_add_rows_within_tm",
+            "expr": [
+              "or",
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_stream_rows_nonzero",
+            "expr": [
+              "ne",
+              "stream_rows",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_row_bytes_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_in2_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.w_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_add_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "POINTWISE"
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "stream_in_span",
+            "align": 1
+          },
+          "in2": {
+            "space": "addr_space_cfg.in2_space",
+            "offset": "in2_base",
+            "span": [
+              "select",
+              "flags.modifier",
+              "k_len",
+              "stream_in2_span"
+            ],
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "elem_epi_span",
+            "align": "dma_b"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "stream_out_span",
+            "align": 1
+          }
+        }
+      },
+      "ELEMWISE_MUL": {
+        "op_mode": 5,
+        "checks": [
+          {
+            "id": "elemwise_mul_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_row_bytes_nonzero",
+            "expr": [
+              "ne",
+              "k_len",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_in2_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.w_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "elemwise_mul_rows_within_tm",
+            "expr": [
+              "or",
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_stream_rows_nonzero",
+            "expr": [
+              "ne",
+              "stream_rows",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_row_bytes_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_in2_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.w_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "elemwise_mul_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "POINTWISE"
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "stream_in_span",
+            "align": 1
+          },
+          "in2": {
+            "space": "addr_space_cfg.in2_space",
+            "offset": "in2_base",
+            "span": [
+              "select",
+              "flags.modifier",
+              "k_len",
+              "stream_in2_span"
+            ],
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "elem_epi_span",
+            "align": "dma_b"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "stream_out_span",
+            "align": 1
+          }
+        }
+      },
+      "LUT_ACT": {
+        "op_mode": 6,
+        "checks": [
+          {
+            "id": "lut_act_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "lut_act_row_bytes_nonzero",
+            "expr": [
+              "ne",
+              "k_len",
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "lut_act_rows_within_tm",
+            "expr": [
+              "or",
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "lut_act_stream_rows_nonzero",
+            "expr": [
+              "ne",
+              "stream_rows",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "lut_act_row_bytes_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "POINTWISE"
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "stream_in_span",
+            "align": 1
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "stream_out_span",
+            "align": 1
+          },
+          "lut": {
+            "space": "addr_space_cfg.lut_space",
+            "offset": "in2_stride",
+            "span": "LUT_BYTES",
+            "align": 1
+          }
+        }
+      },
+      "DMA_2D_OP": {
+        "op_mode": 7,
+        "checks": [
+          {
+            "id": "dma_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "dma_row_bytes_nonzero",
+            "expr": [
+              "ne",
+              "k_len",
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "dma_row_bytes_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "POINTWISE"
+          }
+        ],
+        "operands": {},
+        "submodes": {
+          "COPY_2D": {
+            "code": 0,
+            "checks": [],
+            "config_checks": [
+              {
+                "id": "dma_copy_rows_within_tm",
+                "expr": [
+                  "or",
+                  [
+                    "ne",
+                    "spatial_cfg.lo16",
+                    0
+                  ],
+                  [
+                    "le",
+                    "eff_m",
+                    "tm"
+                  ]
+                ],
+                "error": "EINVAL"
+              },
+              {
+                "id": "dma_copy_stream_rows_nonzero",
+                "expr": [
+                  "ne",
+                  "stream_rows",
+                  0
+                ],
+                "error": "EINVAL"
+              }
+            ],
+            "features": [],
+            "operands": {
+              "in": {
+                "space": "addr_space_cfg.in_space",
+                "offset": "in_base",
+                "span": "stream_in_span",
+                "align": 1
+              },
+              "out": {
+                "space": "addr_space_cfg.out_space",
+                "offset": "out_base",
+                "span": "stream_out_span",
+                "align": 1
+              }
+            }
+          },
+          "FILL_CONST": {
+            "code": 1,
+            "checks": [],
+            "config_checks": [
+              {
+                "id": "dma_fill_rows_within_tm",
+                "expr": [
+                  "or",
+                  [
+                    "ne",
+                    "spatial_cfg.lo16",
+                    0
+                  ],
+                  [
+                    "le",
+                    "eff_m",
+                    "tm"
+                  ]
+                ],
+                "error": "EINVAL"
+              },
+              {
+                "id": "dma_fill_stream_rows_nonzero",
+                "expr": [
+                  "ne",
+                  "stream_rows",
+                  0
+                ],
+                "error": "EINVAL"
+              }
+            ],
+            "features": [],
+            "operands": {
+              "out": {
+                "space": "addr_space_cfg.out_space",
+                "offset": "out_base",
+                "span": "stream_out_span",
+                "align": 1
+              }
+            }
+          },
+          "RESIZE_NN": {
+            "code": 2,
+            "checks": [
+              {
+                "id": "dma_resize_dims_nonzero",
+                "expr": [
+                  "and",
+                  [
+                    "ne",
+                    "spatial_cfg.hi16",
+                    0
+                  ],
+                  [
+                    "ne",
+                    "spatial_cfg.lo16",
+                    0
+                  ]
+                ],
+                "error": "EINVAL"
+              },
+              {
+                "id": "dma_resize_scales_nonzero",
+                "expr": [
+                  "and",
+                  [
+                    "ne",
+                    "window_cfg.sh_lo",
+                    0
+                  ],
+                  [
+                    "ne",
+                    "window_cfg.sw_lo",
+                    0
+                  ]
+                ],
+                "error": "EINVAL"
+              }
+            ],
+            "config_checks": [
+              {
+                "id": "dma_resize_pixel_bytes_bound",
+                "expr": [
+                  "le",
+                  "k_len",
+                  [
+                    "max",
+                    [
+                      "mul",
+                      "tm",
+                      "tk"
+                    ],
+                    "RESIZE_MAX_PIXEL_BYTES"
+                  ]
+                ],
+                "error": "EINVAL"
+              }
+            ],
+            "features": [],
+            "operands": {
+              "in": {
+                "space": "addr_space_cfg.in_space",
+                "offset": "in_base",
+                "span": "dma_resize_in_span",
+                "align": 1
+              },
+              "out": {
+                "space": "addr_space_cfg.out_space",
+                "offset": "out_base",
+                "span": "dma_resize_out_span",
+                "align": 1
+              }
+            }
+          },
+          "GATHER_ROWS": {
+            "code": 3,
+            "checks": [
+              {
+                "id": "dma_gather_vocab_rows_nonzero",
+                "expr": [
+                  "ne",
+                  "tile_coord",
+                  0
+                ],
+                "error": "EINVAL"
+              }
+            ],
+            "config_checks": [
+              {
+                "id": "dma_gather_rows_within_tm",
+                "expr": [
+                  "or",
+                  [
+                    "ne",
+                    "spatial_cfg.lo16",
+                    0
+                  ],
+                  [
+                    "le",
+                    "eff_m",
+                    "tm"
+                  ]
+                ],
+                "error": "EINVAL"
+              },
+              {
+                "id": "dma_gather_stream_rows_nonzero",
+                "expr": [
+                  "ne",
+                  "stream_rows",
+                  0
+                ],
+                "error": "EINVAL"
+              },
+              {
+                "id": "dma_gather_in_row_stride_dma_aligned",
+                "expr": [
+                  "eq",
+                  [
+                    "umod32",
+                    "in_row_stride",
+                    "dma_b"
+                  ],
+                  0
+                ],
+                "error": "EINVAL"
+              },
+              {
+                "id": "dma_gather_out_row_stride_dma_aligned",
+                "expr": [
+                  "or",
+                  [
+                    "le",
+                    "stream_rows",
+                    1
+                  ],
+                  [
+                    "eq",
+                    [
+                      "umod32",
+                      "out_row_stride",
+                      "dma_b"
+                    ],
+                    0
+                  ]
+                ],
+                "error": "EINVAL"
+              }
+            ],
+            "features": [],
+            "operands": {
+              "in": {
+                "space": "addr_space_cfg.in_space",
+                "offset": "in_base",
+                "span": "gather_in_span",
+                "align": 1
+              },
+              "in2": {
+                "space": "addr_space_cfg.in2_space",
+                "offset": "in2_base",
+                "span": "gather_in2_span",
+                "align": "dma_b"
+              },
+              "out": {
+                "space": "addr_space_cfg.out_space",
+                "offset": "out_base",
+                "span": "stream_out_span",
+                "align": 1
+              }
+            }
+          }
+        }
+      },
+      "TRANSPOSE_2D": {
+        "op_mode": 8,
+        "checks": [
+          {
+            "id": "transpose_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_no_fused_lut",
+            "expr": [
+              "eq",
+              "flags.fused_lut",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_req_n_le_tn",
+            "expr": [
+              "le",
+              "tile_coord.req_n",
+              "tn"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_in_row_stride_ge_tn",
+            "expr": [
+              "ge",
+              "in_row_stride",
+              "tn"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_out_row_stride_ge_tm",
+            "expr": [
+              "ge",
+              "out_row_stride",
+              "tm"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "transpose_eff_m_nonzero_within_tm",
+            "expr": [
+              "and",
+              [
+                "gt",
+                "eff_m",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_tm_dma_geometry",
+            "expr": [
+              "and",
+              [
+                "ge",
+                "tm",
+                "dma_b"
+              ],
+              [
+                "eq",
+                [
+                  "umod32",
+                  "tm",
+                  "dma_b"
+                ],
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_tn_dma_geometry",
+            "expr": [
+              "and",
+              [
+                "ge",
+                "tn",
+                "dma_b"
+              ],
+              [
+                "eq",
+                [
+                  "umod32",
+                  "tn",
+                  "dma_b"
+                ],
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_in_row_stride_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "in_row_stride",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_out_row_stride_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "out_row_stride",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "transpose_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "TRANSFORMER"
+          },
+          {
+            "mask": "POINTWISE",
+            "when": "has_u8"
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "transpose_in_span",
+            "align": 1
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "transpose_out_span",
+            "align": 1
+          }
+        }
+      },
+      "BMM_DYN": {
+        "op_mode": 9,
+        "checks": [
+          {
+            "id": "bmm_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_k_len_min_tile_k",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "k_len",
+                0
+              ],
+              [
+                "ge",
+                "k_len",
+                "tk"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_k_len_multiple_tk_if_pow2",
+            "expr": [
+              "or",
+              [
+                "ne",
+                [
+                  "bit_and",
+                  "tk",
+                  [
+                    "sub",
+                    "tk",
+                    1
+                  ]
+                ],
+                0
+              ],
+              [
+                "eq",
+                [
+                  "bit_and",
+                  "k_len",
+                  [
+                    "sub",
+                    "tk",
+                    1
+                  ]
+                ],
+                0
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_req_n_le_tn",
+            "expr": [
+              "le",
+              "tile_coord.req_n",
+              "tn"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_in2_stride_ge_min",
+            "expr": [
+              "ge",
+              "in2_stride",
+              [
+                "select",
+                "flags.modifier",
+                "tk",
+                "tn"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_w_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.w_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "bmm_eff_m_nonzero_within_tm",
+            "expr": [
+              "and",
+              [
+                "gt",
+                "eff_m",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_k_len_multiple_tile_k",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "tk"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_k_len_multiple_simd_k",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "simd_k"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_in2_stride_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "in2_stride",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_k_valid_le_k_len",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "spatial_cfg",
+                0
+              ],
+              [
+                "le",
+                "spatial_cfg",
+                "k_len"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_w_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.w_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "bmm_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "TRANSFORMER"
+          },
+          {
+            "mask": "POINTWISE",
+            "when": [
+              "or",
+              "flags.fused_lut",
+              "has_u8"
+            ]
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "bmm_in_span",
+            "align": 1
+          },
+          "in2": {
+            "space": "addr_space_cfg.in2_space",
+            "offset": "in2_base",
+            "span": "bmm_in2_span",
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "bmm_epi_span",
+            "align": "dma_b",
+            "when": "flags.accum_out"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "eff_m_out_span",
+            "align": 1,
+            "when": "flags.accum_out"
+          },
+          "weight": {
+            "space": "addr_space_cfg.weight_space",
+            "offset": "weight_base",
+            "span": "LUT_BYTES",
+            "align": 1,
+            "when": [
+              "and",
+              "flags.accum_out",
+              "flags.fused_lut"
+            ]
+          }
+        }
+      },
+      "LAYERNORM": {
+        "op_mode": 10,
+        "checks": [
+          {
+            "id": "layernorm_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_no_fused_lut",
+            "expr": [
+              "eq",
+              "flags.fused_lut",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_row_bytes_bounds",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "k_len",
+                0
+              ],
+              [
+                "le",
+                "k_len",
+                "NORM_MAX_ROW_BYTES"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "layernorm_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_row_bytes_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_rows_within_tm",
+            "expr": [
+              "or",
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_stream_rows_nonzero",
+            "expr": [
+              "ne",
+              "stream_rows",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_multi_row_stride_geometry",
+            "expr": [
+              "or",
+              [
+                "le",
+                "stream_rows",
+                1
+              ],
+              [
+                "and",
+                [
+                  "and",
+                  [
+                    "and",
+                    [
+                      "eq",
+                      [
+                        "umod32",
+                        "in_row_stride",
+                        "dma_b"
+                      ],
+                      0
+                    ],
+                    [
+                      "ge",
+                      "in_row_stride",
+                      "k_len"
+                    ]
+                  ],
+                  [
+                    "eq",
+                    [
+                      "umod32",
+                      "out_row_stride",
+                      "dma_b"
+                    ],
+                    0
+                  ]
+                ],
+                [
+                  "ge",
+                  "out_row_stride",
+                  "k_len"
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_aux_zero",
+            "expr": [
+              "eq",
+              "window_cfg.aux",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "layernorm_c_valid_bounds",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "norm_c_valid",
+                0
+              ],
+              [
+                "le",
+                "norm_c_valid",
+                "k_len"
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "TRANSFORMER"
+          },
+          {
+            "mask": "POINTWISE",
+            "when": "has_u8"
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "stream_in_span",
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "norm_epi_span_ln",
+            "align": "dma_b"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "stream_out_span",
+            "align": 1
+          }
+        }
+      },
+      "RMSNORM": {
+        "op_mode": 11,
+        "checks": [
+          {
+            "id": "rmsnorm_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_no_fused_lut",
+            "expr": [
+              "eq",
+              "flags.fused_lut",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_row_bytes_bounds",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "k_len",
+                0
+              ],
+              [
+                "le",
+                "k_len",
+                "NORM_MAX_ROW_BYTES"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "rmsnorm_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_row_bytes_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_rows_within_tm",
+            "expr": [
+              "or",
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_stream_rows_nonzero",
+            "expr": [
+              "ne",
+              "stream_rows",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_multi_row_stride_geometry",
+            "expr": [
+              "or",
+              [
+                "le",
+                "stream_rows",
+                1
+              ],
+              [
+                "and",
+                [
+                  "and",
+                  [
+                    "and",
+                    [
+                      "eq",
+                      [
+                        "umod32",
+                        "in_row_stride",
+                        "dma_b"
+                      ],
+                      0
+                    ],
+                    [
+                      "ge",
+                      "in_row_stride",
+                      "k_len"
+                    ]
+                  ],
+                  [
+                    "eq",
+                    [
+                      "umod32",
+                      "out_row_stride",
+                      "dma_b"
+                    ],
+                    0
+                  ]
+                ],
+                [
+                  "ge",
+                  "out_row_stride",
+                  "k_len"
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_aux_zero",
+            "expr": [
+              "eq",
+              "window_cfg.aux",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "rmsnorm_c_valid_bounds",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "norm_c_valid",
+                0
+              ],
+              [
+                "le",
+                "norm_c_valid",
+                "k_len"
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "TRANSFORMER"
+          },
+          {
+            "mask": "POINTWISE",
+            "when": "has_u8"
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "stream_in_span",
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "norm_epi_span_ln",
+            "align": "dma_b"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "stream_out_span",
+            "align": 1
+          }
+        }
+      },
+      "ROW_SOFTMAX": {
+        "op_mode": 12,
+        "checks": [
+          {
+            "id": "row_softmax_no_spatial_im2col",
+            "expr": [
+              "eq",
+              "flags.spatial_im2col",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_no_fused_lut",
+            "expr": [
+              "eq",
+              "flags.fused_lut",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_row_bytes_bounds",
+            "expr": [
+              "and",
+              [
+                "ne",
+                "k_len",
+                0
+              ],
+              [
+                "le",
+                "k_len",
+                "NORM_MAX_ROW_BYTES"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_in_dtype_8bit",
+            "expr": [
+              "dtype_is_8bit",
+              "flags.in_dtype"
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_out_dtype_8bit_or_zero",
+            "expr": [
+              "dtype_is_out8_or_zero",
+              "flags.out_dtype"
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "config_checks": [
+          {
+            "id": "row_softmax_in_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "flags.in_dtype"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_out_dtype_supported",
+            "expr": [
+              "ne",
+              [
+                "bit_and",
+                "dtype_mask",
+                [
+                  "shl",
+                  1,
+                  "out_dtype_eff"
+                ]
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_row_bytes_dma_aligned",
+            "expr": [
+              "eq",
+              [
+                "umod32",
+                "k_len",
+                "dma_b"
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_rows_within_tm",
+            "expr": [
+              "or",
+              [
+                "ne",
+                "spatial_cfg.lo16",
+                0
+              ],
+              [
+                "le",
+                "eff_m",
+                "tm"
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_stream_rows_nonzero",
+            "expr": [
+              "ne",
+              "stream_rows",
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_multi_row_stride_geometry",
+            "expr": [
+              "or",
+              [
+                "le",
+                "stream_rows",
+                1
+              ],
+              [
+                "and",
+                [
+                  "and",
+                  [
+                    "and",
+                    [
+                      "eq",
+                      [
+                        "umod32",
+                        "in_row_stride",
+                        "dma_b"
+                      ],
+                      0
+                    ],
+                    [
+                      "ge",
+                      "in_row_stride",
+                      "k_len"
+                    ]
+                  ],
+                  [
+                    "eq",
+                    [
+                      "umod32",
+                      "out_row_stride",
+                      "dma_b"
+                    ],
+                    0
+                  ]
+                ],
+                [
+                  "ge",
+                  "out_row_stride",
+                  "k_len"
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_aux_bits",
+            "expr": [
+              "eq",
+              [
+                "bit_and",
+                "window_cfg.aux",
+                254
+              ],
+              0
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_causal_geometry",
+            "expr": [
+              "or",
+              [
+                "eq",
+                "softmax_causal",
+                0
+              ],
+              [
+                "and",
+                [
+                  "and",
+                  [
+                    "ne",
+                    "spatial_cfg.hi16",
+                    0
+                  ],
+                  [
+                    "le",
+                    "spatial_cfg.hi16",
+                    "softmax_max_c_valid"
+                  ]
+                ],
+                [
+                  "le",
+                  "softmax_max_c_valid",
+                  "k_len"
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          },
+          {
+            "id": "row_softmax_c_valid_nonzero",
+            "expr": [
+              "or",
+              [
+                "ne",
+                "softmax_causal",
+                0
+              ],
+              [
+                "and",
+                [
+                  "ne",
+                  "norm_c_valid",
+                  0
+                ],
+                [
+                  "le",
+                  "norm_c_valid",
+                  "k_len"
+                ]
+              ]
+            ],
+            "error": "EINVAL"
+          }
+        ],
+        "features": [
+          {
+            "mask": "TRANSFORMER"
+          },
+          {
+            "mask": "POINTWISE",
+            "when": "has_u8"
+          }
+        ],
+        "operands": {
+          "in": {
+            "space": "addr_space_cfg.in_space",
+            "offset": "in_base",
+            "span": "stream_in_span",
+            "align": 1
+          },
+          "epi": {
+            "space": "addr_space_cfg.epi_space",
+            "offset": "epi_base",
+            "span": "norm_epi_span_softmax",
+            "align": "dma_b"
+          },
+          "out": {
+            "space": "addr_space_cfg.out_space",
+            "offset": "out_base",
+            "span": "stream_out_span",
+            "align": 1
+          }
+        }
+      }
+    },
+    "accounting": {
+      "raw_space": 0,
+      "onchip_space": 7,
+      "bindable_space_max": 6,
+      "input_vars": [
+        "tm",
+        "tn",
+        "tk",
+        "simd_k",
+        "lanes",
+        "dma_b",
+        "feature_mask",
+        "dtype_mask",
+        "onchip_bytes"
+      ],
+      "plan_constants": [
+        "MAX_SET_BASE_SPACE_ID"
+      ],
+      "capability_constants": [
+        "CHANNEL_EPILOGUE_BYTES",
+        "LUT_BYTES",
+        "NORM_MAX_ROW_BYTES",
+        "RESIZE_MAX_PIXEL_BYTES",
+        "LOWBIT_GROUP_ENTRY_BYTES",
+        "LOWBIT_GROUP_MAX_MULT",
+        "LOWBIT_WIN_GRP_KT_SHIFT_OFF",
+        "LOWBIT_WIN_GRP_KT_SHIFT_MASK"
+      ],
+      "features": [
+        "CORE_BASE",
+        "POINTWISE",
+        "SPATIAL2D",
+        "TRANSFORMER",
+        "LOWBIT"
+      ],
+      "errors": {
+        "validation": "EINVAL",
+        "feature": "EINVAL",
+        "raw_space": "EINVAL",
+        "overflow": "EINVAL",
+        "bad_space": "EINVAL",
+        "onchip_overflow": "EACCES"
+      },
+      "feature_check": "required_features_subset_of_feature_mask",
+      "account_rules": {
+        "raw_space": "reject_with_error",
+        "overflow": "check_offset_plus_span_u64",
+        "onchip_space": "require_capacity_and_within_onchip_bytes",
+        "bindable_space": "require_le_bindable_space_max_and_accumulate_mask_and_min_bytes"
+      }
+    }
   },
   "enums": {
     "layout_kind": {
@@ -160,6 +4786,53 @@
       "OUTPUT": 4,
       "CONSTANT": 5,
       "SCRATCH": 6
+    },
+    "hw_op_mode": {
+      "GEMM": 0,
+      "DW_CONV": 1,
+      "MAXPOOL": 2,
+      "AVGPOOL": 3,
+      "ELEMWISE_ADD": 4,
+      "ELEMWISE_MUL": 5,
+      "LUT_ACT": 6,
+      "DMA_2D_OP": 7,
+      "TRANSPOSE_2D": 8,
+      "BMM_DYN": 9,
+      "LAYERNORM": 10,
+      "RMSNORM": 11,
+      "ROW_SOFTMAX": 12
+    },
+    "dma_op_submode": {
+      "COPY_2D": 0,
+      "FILL_CONST": 1,
+      "RESIZE_NN": 2,
+      "GATHER_ROWS": 3
+    },
+    "dtype": {
+      "INT8": 1,
+      "UINT8": 2,
+      "INT16": 3,
+      "INT32": 4,
+      "INT4": 5,
+      "UINT4": 6,
+      "FP16": 7,
+      "BF16": 8,
+      "FP32": 9
+    },
+    "addr_space": {
+      "RAW": 0,
+      "WEIGHTS": 1,
+      "ARENA": 2,
+      "INPUT": 3,
+      "OUTPUT": 4,
+      "AUX_KV": 5,
+      "LUT": 6,
+      "ONCHIP": 7
+    },
+    "desc_opcode": {
+      "TILE": 0,
+      "OP_SET_BASE": 1,
+      "OP_NOP_FENCE": 2
     }
   },
   "errors": {
@@ -224,15 +4897,51 @@
       "align": 8,
       "size": 40,
       "fields": [
-        {"name": "tile_m", "type": "uint32_t", "offset": 0},
-        {"name": "tile_n", "type": "uint32_t", "offset": 4},
-        {"name": "tile_k", "type": "uint32_t", "offset": 8},
-        {"name": "simd_k", "type": "uint32_t", "offset": 12},
-        {"name": "lanes_n", "type": "uint32_t", "offset": 16},
-        {"name": "dma_bus_width", "type": "uint32_t", "offset": 20},
-        {"name": "onchip_arena_bytes", "type": "uint32_t", "offset": 24},
-        {"name": "reserved", "type": "uint32_t", "offset": 28},
-        {"name": "hash", "type": "uint64_t", "offset": 32}
+        {
+          "name": "tile_m",
+          "type": "uint32_t",
+          "offset": 0
+        },
+        {
+          "name": "tile_n",
+          "type": "uint32_t",
+          "offset": 4
+        },
+        {
+          "name": "tile_k",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "simd_k",
+          "type": "uint32_t",
+          "offset": 12
+        },
+        {
+          "name": "lanes_n",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "dma_bus_width",
+          "type": "uint32_t",
+          "offset": 20
+        },
+        {
+          "name": "onchip_arena_bytes",
+          "type": "uint32_t",
+          "offset": 24
+        },
+        {
+          "name": "reserved",
+          "type": "uint32_t",
+          "offset": 28
+        },
+        {
+          "name": "hash",
+          "type": "uint64_t",
+          "offset": 32
+        }
       ]
     },
     "lp_quant_desc_t": {
@@ -240,16 +4949,56 @@
       "align": 4,
       "size": 32,
       "fields": [
-        {"name": "mode", "type": "uint8_t", "offset": 0},
-        {"name": "flags", "type": "uint8_t", "offset": 1},
-        {"name": "reserved0", "type": "uint16_t", "offset": 2},
-        {"name": "zero_point", "type": "int32_t", "offset": 4},
-        {"name": "scale_ref", "type": "uint32_t", "offset": 8},
-        {"name": "scale_count", "type": "uint32_t", "offset": 12},
-        {"name": "channel_offset", "type": "uint32_t", "offset": 16},
-        {"name": "group_size", "type": "uint32_t", "offset": 20},
-        {"name": "group_scale_ref", "type": "uint32_t", "offset": 24},
-        {"name": "zp_ref", "type": "uint32_t", "offset": 28}
+        {
+          "name": "mode",
+          "type": "uint8_t",
+          "offset": 0
+        },
+        {
+          "name": "flags",
+          "type": "uint8_t",
+          "offset": 1
+        },
+        {
+          "name": "reserved0",
+          "type": "uint16_t",
+          "offset": 2
+        },
+        {
+          "name": "zero_point",
+          "type": "int32_t",
+          "offset": 4
+        },
+        {
+          "name": "scale_ref",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "scale_count",
+          "type": "uint32_t",
+          "offset": 12
+        },
+        {
+          "name": "channel_offset",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "group_size",
+          "type": "uint32_t",
+          "offset": 20
+        },
+        {
+          "name": "group_scale_ref",
+          "type": "uint32_t",
+          "offset": 24
+        },
+        {
+          "name": "zp_ref",
+          "type": "uint32_t",
+          "offset": 28
+        }
       ]
     },
     "lp_memory_span_t": {
@@ -257,11 +5006,31 @@
       "align": 4,
       "size": 16,
       "fields": [
-        {"name": "buffer_slot", "type": "uint16_t", "offset": 0},
-        {"name": "flags", "type": "uint16_t", "offset": 2},
-        {"name": "byte_offset", "type": "uint32_t", "offset": 4},
-        {"name": "byte_len", "type": "uint32_t", "offset": 8},
-        {"name": "reserved", "type": "uint32_t", "offset": 12}
+        {
+          "name": "buffer_slot",
+          "type": "uint16_t",
+          "offset": 0
+        },
+        {
+          "name": "flags",
+          "type": "uint16_t",
+          "offset": 2
+        },
+        {
+          "name": "byte_offset",
+          "type": "uint32_t",
+          "offset": 4
+        },
+        {
+          "name": "byte_len",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "reserved",
+          "type": "uint32_t",
+          "offset": 12
+        }
       ]
     },
     "lp_tensor_desc_t": {
@@ -269,24 +5038,96 @@
       "align": 8,
       "size": 208,
       "fields": [
-        {"name": "addr", "type": "uint64_t", "offset": 0},
-        {"name": "offset_bytes", "type": "uint32_t", "offset": 8},
-        {"name": "row_stride_bytes", "type": "uint32_t", "offset": 12},
-        {"name": "valid_m", "type": "uint32_t", "offset": 16},
-        {"name": "valid_n", "type": "uint32_t", "offset": 20},
-        {"name": "valid_k", "type": "uint32_t", "offset": 24},
-        {"name": "dtype", "type": "uint8_t", "offset": 28},
-        {"name": "layout_kind", "type": "uint8_t", "offset": 29},
-        {"name": "ndim", "type": "uint8_t", "offset": 30},
-        {"name": "span_count", "type": "uint8_t", "offset": 31},
-        {"name": "quant", "type": "lp_quant_desc_t", "offset": 32},
-        {"name": "flags", "type": "uint32_t", "offset": 64},
-        {"name": "source_op_index", "type": "uint16_t", "offset": 68},
-        {"name": "name_ref", "type": "uint16_t", "offset": 70},
-        {"name": "dims", "type": "uint32_t[6]", "offset": 72},
-        {"name": "elem_strides", "type": "uint32_t[6]", "offset": 96},
-        {"name": "byte_strides", "type": "uint32_t[6]", "offset": 120},
-        {"name": "spans", "type": "lp_memory_span_t[4]", "offset": 144}
+        {
+          "name": "addr",
+          "type": "uint64_t",
+          "offset": 0
+        },
+        {
+          "name": "offset_bytes",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "row_stride_bytes",
+          "type": "uint32_t",
+          "offset": 12
+        },
+        {
+          "name": "valid_m",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "valid_n",
+          "type": "uint32_t",
+          "offset": 20
+        },
+        {
+          "name": "valid_k",
+          "type": "uint32_t",
+          "offset": 24
+        },
+        {
+          "name": "dtype",
+          "type": "uint8_t",
+          "offset": 28
+        },
+        {
+          "name": "layout_kind",
+          "type": "uint8_t",
+          "offset": 29
+        },
+        {
+          "name": "ndim",
+          "type": "uint8_t",
+          "offset": 30
+        },
+        {
+          "name": "span_count",
+          "type": "uint8_t",
+          "offset": 31
+        },
+        {
+          "name": "quant",
+          "type": "lp_quant_desc_t",
+          "offset": 32
+        },
+        {
+          "name": "flags",
+          "type": "uint32_t",
+          "offset": 64
+        },
+        {
+          "name": "source_op_index",
+          "type": "uint16_t",
+          "offset": 68
+        },
+        {
+          "name": "name_ref",
+          "type": "uint16_t",
+          "offset": 70
+        },
+        {
+          "name": "dims",
+          "type": "uint32_t[6]",
+          "offset": 72
+        },
+        {
+          "name": "elem_strides",
+          "type": "uint32_t[6]",
+          "offset": 96
+        },
+        {
+          "name": "byte_strides",
+          "type": "uint32_t[6]",
+          "offset": 120
+        },
+        {
+          "name": "spans",
+          "type": "lp_memory_span_t[4]",
+          "offset": 144
+        }
       ]
     },
     "lp_access_t": {
@@ -294,12 +5135,36 @@
       "align": 4,
       "size": 16,
       "fields": [
-        {"name": "buffer_slot", "type": "uint16_t", "offset": 0},
-        {"name": "mode", "type": "uint8_t", "offset": 2},
-        {"name": "flags", "type": "uint8_t", "offset": 3},
-        {"name": "byte_offset", "type": "uint32_t", "offset": 4},
-        {"name": "byte_len", "type": "uint32_t", "offset": 8},
-        {"name": "reserved", "type": "uint32_t", "offset": 12}
+        {
+          "name": "buffer_slot",
+          "type": "uint16_t",
+          "offset": 0
+        },
+        {
+          "name": "mode",
+          "type": "uint8_t",
+          "offset": 2
+        },
+        {
+          "name": "flags",
+          "type": "uint8_t",
+          "offset": 3
+        },
+        {
+          "name": "byte_offset",
+          "type": "uint32_t",
+          "offset": 4
+        },
+        {
+          "name": "byte_len",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "reserved",
+          "type": "uint32_t",
+          "offset": 12
+        }
       ]
     },
     "lp_tile_loop_t": {
@@ -307,12 +5172,36 @@
       "align": 4,
       "size": 12,
       "fields": [
-        {"name": "tile_count", "type": "uint32_t", "offset": 0},
-        {"name": "pipe_depth", "type": "uint8_t", "offset": 4},
-        {"name": "reserved0", "type": "uint8_t", "offset": 5},
-        {"name": "stage_offset", "type": "uint16_t", "offset": 6},
-        {"name": "stage_count", "type": "uint16_t", "offset": 8},
-        {"name": "reserved1", "type": "uint16_t", "offset": 10}
+        {
+          "name": "tile_count",
+          "type": "uint32_t",
+          "offset": 0
+        },
+        {
+          "name": "pipe_depth",
+          "type": "uint8_t",
+          "offset": 4
+        },
+        {
+          "name": "reserved0",
+          "type": "uint8_t",
+          "offset": 5
+        },
+        {
+          "name": "stage_offset",
+          "type": "uint16_t",
+          "offset": 6
+        },
+        {
+          "name": "stage_count",
+          "type": "uint16_t",
+          "offset": 8
+        },
+        {
+          "name": "reserved1",
+          "type": "uint16_t",
+          "offset": 10
+        }
       ]
     },
     "lp_tile_stage_t": {
@@ -320,12 +5209,36 @@
       "align": 4,
       "size": 16,
       "fields": [
-        {"name": "engine_id", "type": "uint8_t", "offset": 0},
-        {"name": "lag", "type": "uint8_t", "offset": 1},
-        {"name": "reserved0", "type": "uint16_t", "offset": 2},
-        {"name": "access_offset", "type": "uint32_t", "offset": 4},
-        {"name": "access_count", "type": "uint32_t", "offset": 8},
-        {"name": "reserved1", "type": "uint32_t", "offset": 12}
+        {
+          "name": "engine_id",
+          "type": "uint8_t",
+          "offset": 0
+        },
+        {
+          "name": "lag",
+          "type": "uint8_t",
+          "offset": 1
+        },
+        {
+          "name": "reserved0",
+          "type": "uint16_t",
+          "offset": 2
+        },
+        {
+          "name": "access_offset",
+          "type": "uint32_t",
+          "offset": 4
+        },
+        {
+          "name": "access_count",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "reserved1",
+          "type": "uint32_t",
+          "offset": 12
+        }
       ]
     },
     "lp_step_t": {
@@ -333,22 +5246,86 @@
       "align": 4,
       "size": 56,
       "fields": [
-        {"name": "kind", "type": "uint8_t", "offset": 0},
-        {"name": "engine_id", "type": "uint8_t", "offset": 1},
-        {"name": "flags", "type": "uint8_t", "offset": 2},
-        {"name": "payload_kind", "type": "uint8_t", "offset": 3},
-        {"name": "source_op_index", "type": "uint16_t", "offset": 4},
-        {"name": "name_ref", "type": "uint16_t", "offset": 6},
-        {"name": "waits_offset", "type": "uint32_t", "offset": 8},
-        {"name": "waits_count", "type": "uint32_t", "offset": 12},
-        {"name": "access_offset", "type": "uint32_t", "offset": 16},
-        {"name": "access_count", "type": "uint32_t", "offset": 20},
-        {"name": "payload_offset", "type": "uint32_t", "offset": 24},
-        {"name": "payload_size", "type": "uint32_t", "offset": 28},
-        {"name": "template_offset", "type": "uint32_t", "offset": 32},
-        {"name": "template_size", "type": "uint32_t", "offset": 36},
-        {"name": "tile_loop", "type": "lp_tile_loop_t", "offset": 40},
-        {"name": "reserved", "type": "uint32_t", "offset": 52}
+        {
+          "name": "kind",
+          "type": "uint8_t",
+          "offset": 0
+        },
+        {
+          "name": "engine_id",
+          "type": "uint8_t",
+          "offset": 1
+        },
+        {
+          "name": "flags",
+          "type": "uint8_t",
+          "offset": 2
+        },
+        {
+          "name": "payload_kind",
+          "type": "uint8_t",
+          "offset": 3
+        },
+        {
+          "name": "source_op_index",
+          "type": "uint16_t",
+          "offset": 4
+        },
+        {
+          "name": "name_ref",
+          "type": "uint16_t",
+          "offset": 6
+        },
+        {
+          "name": "waits_offset",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "waits_count",
+          "type": "uint32_t",
+          "offset": 12
+        },
+        {
+          "name": "access_offset",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "access_count",
+          "type": "uint32_t",
+          "offset": 20
+        },
+        {
+          "name": "payload_offset",
+          "type": "uint32_t",
+          "offset": 24
+        },
+        {
+          "name": "payload_size",
+          "type": "uint32_t",
+          "offset": 28
+        },
+        {
+          "name": "template_offset",
+          "type": "uint32_t",
+          "offset": 32
+        },
+        {
+          "name": "template_size",
+          "type": "uint32_t",
+          "offset": 36
+        },
+        {
+          "name": "tile_loop",
+          "type": "lp_tile_loop_t",
+          "offset": 40
+        },
+        {
+          "name": "reserved",
+          "type": "uint32_t",
+          "offset": 52
+        }
       ]
     },
     "lp_buffer_slot_t": {
@@ -356,14 +5333,46 @@
       "align": 8,
       "size": 24,
       "fields": [
-        {"name": "slot", "type": "uint16_t", "offset": 0},
-        {"name": "flags", "type": "uint16_t", "offset": 2},
-        {"name": "owner_class", "type": "uint8_t", "offset": 4},
-        {"name": "copies", "type": "uint8_t", "offset": 5},
-        {"name": "reserved0", "type": "uint16_t", "offset": 6},
-        {"name": "size", "type": "uint64_t", "offset": 8},
-        {"name": "alignment", "type": "uint32_t", "offset": 16},
-        {"name": "reserved1", "type": "uint32_t", "offset": 20}
+        {
+          "name": "slot",
+          "type": "uint16_t",
+          "offset": 0
+        },
+        {
+          "name": "flags",
+          "type": "uint16_t",
+          "offset": 2
+        },
+        {
+          "name": "owner_class",
+          "type": "uint8_t",
+          "offset": 4
+        },
+        {
+          "name": "copies",
+          "type": "uint8_t",
+          "offset": 5
+        },
+        {
+          "name": "reserved0",
+          "type": "uint16_t",
+          "offset": 6
+        },
+        {
+          "name": "size",
+          "type": "uint64_t",
+          "offset": 8
+        },
+        {
+          "name": "alignment",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "reserved1",
+          "type": "uint32_t",
+          "offset": 20
+        }
       ]
     },
     "lp_reloc_t": {
@@ -371,12 +5380,36 @@
       "align": 4,
       "size": 16,
       "fields": [
-        {"name": "template_byte_offset", "type": "uint32_t", "offset": 0},
-        {"name": "bo_slot", "type": "uint16_t", "offset": 4},
-        {"name": "bo_byte_offset", "type": "uint32_t", "offset": 8},
-        {"name": "width", "type": "uint8_t", "offset": 12},
-        {"name": "kind", "type": "uint8_t", "offset": 13},
-        {"name": "flags", "type": "uint16_t", "offset": 14}
+        {
+          "name": "template_byte_offset",
+          "type": "uint32_t",
+          "offset": 0
+        },
+        {
+          "name": "bo_slot",
+          "type": "uint16_t",
+          "offset": 4
+        },
+        {
+          "name": "bo_byte_offset",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "width",
+          "type": "uint8_t",
+          "offset": 12
+        },
+        {
+          "name": "kind",
+          "type": "uint8_t",
+          "offset": 13
+        },
+        {
+          "name": "flags",
+          "type": "uint16_t",
+          "offset": 14
+        }
       ]
     },
     "lp_plan_header_t": {
@@ -384,37 +5417,161 @@
       "align": 8,
       "size": 128,
       "fields": [
-        {"name": "schema_version", "type": "uint32_t", "offset": 0},
-        {"name": "flags", "type": "uint32_t", "offset": 4},
-        {"name": "tensor_count", "type": "uint32_t", "offset": 8},
-        {"name": "step_count", "type": "uint32_t", "offset": 12},
-        {"name": "buffer_count", "type": "uint32_t", "offset": 16},
-        {"name": "template_count", "type": "uint32_t", "offset": 20},
-        {"name": "reloc_count", "type": "uint32_t", "offset": 24},
-        {"name": "name_count", "type": "uint32_t", "offset": 28},
-        {"name": "waits_count", "type": "uint32_t", "offset": 32},
-        {"name": "access_count", "type": "uint32_t", "offset": 36},
-        {"name": "stage_count", "type": "uint32_t", "offset": 40},
-        {"name": "num_io", "type": "uint32_t", "offset": 44},
-        {"name": "tensor_section_id", "type": "uint16_t", "offset": 48},
-        {"name": "step_section_id", "type": "uint16_t", "offset": 50},
-        {"name": "buffer_section_id", "type": "uint16_t", "offset": 52},
-        {"name": "template_section_id", "type": "uint16_t", "offset": 54},
-        {"name": "reloc_section_id", "type": "uint16_t", "offset": 56},
-        {"name": "name_section_id", "type": "uint16_t", "offset": 58},
-        {"name": "constant_section_id", "type": "uint16_t", "offset": 60},
-        {"name": "exec_plan_section_id", "type": "uint16_t", "offset": 62},
-        {"name": "num_inputs", "type": "uint32_t", "offset": 64},
-        {"name": "num_outputs", "type": "uint32_t", "offset": 68},
-        {"name": "total_arena_bytes", "type": "uint64_t", "offset": 72},
-        {"name": "total_onchip_bytes", "type": "uint64_t", "offset": 80},
-        {"name": "constant_bytes", "type": "uint64_t", "offset": 88},
-        {"name": "workspace_bytes", "type": "uint64_t", "offset": 96},
-        {"name": "max_pipe_depth", "type": "uint32_t", "offset": 104},
-        {"name": "tile_count_total", "type": "uint32_t", "offset": 108},
-        {"name": "diagnostics_flags", "type": "uint32_t", "offset": 112},
-        {"name": "source_op_count", "type": "uint32_t", "offset": 116},
-        {"name": "reserved", "type": "uint64_t", "offset": 120}
+        {
+          "name": "schema_version",
+          "type": "uint32_t",
+          "offset": 0
+        },
+        {
+          "name": "flags",
+          "type": "uint32_t",
+          "offset": 4
+        },
+        {
+          "name": "tensor_count",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "step_count",
+          "type": "uint32_t",
+          "offset": 12
+        },
+        {
+          "name": "buffer_count",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "template_count",
+          "type": "uint32_t",
+          "offset": 20
+        },
+        {
+          "name": "reloc_count",
+          "type": "uint32_t",
+          "offset": 24
+        },
+        {
+          "name": "name_count",
+          "type": "uint32_t",
+          "offset": 28
+        },
+        {
+          "name": "waits_count",
+          "type": "uint32_t",
+          "offset": 32
+        },
+        {
+          "name": "access_count",
+          "type": "uint32_t",
+          "offset": 36
+        },
+        {
+          "name": "stage_count",
+          "type": "uint32_t",
+          "offset": 40
+        },
+        {
+          "name": "num_io",
+          "type": "uint32_t",
+          "offset": 44
+        },
+        {
+          "name": "tensor_section_id",
+          "type": "uint16_t",
+          "offset": 48
+        },
+        {
+          "name": "step_section_id",
+          "type": "uint16_t",
+          "offset": 50
+        },
+        {
+          "name": "buffer_section_id",
+          "type": "uint16_t",
+          "offset": 52
+        },
+        {
+          "name": "template_section_id",
+          "type": "uint16_t",
+          "offset": 54
+        },
+        {
+          "name": "reloc_section_id",
+          "type": "uint16_t",
+          "offset": 56
+        },
+        {
+          "name": "name_section_id",
+          "type": "uint16_t",
+          "offset": 58
+        },
+        {
+          "name": "constant_section_id",
+          "type": "uint16_t",
+          "offset": 60
+        },
+        {
+          "name": "exec_plan_section_id",
+          "type": "uint16_t",
+          "offset": 62
+        },
+        {
+          "name": "num_inputs",
+          "type": "uint32_t",
+          "offset": 64
+        },
+        {
+          "name": "num_outputs",
+          "type": "uint32_t",
+          "offset": 68
+        },
+        {
+          "name": "total_arena_bytes",
+          "type": "uint64_t",
+          "offset": 72
+        },
+        {
+          "name": "total_onchip_bytes",
+          "type": "uint64_t",
+          "offset": 80
+        },
+        {
+          "name": "constant_bytes",
+          "type": "uint64_t",
+          "offset": 88
+        },
+        {
+          "name": "workspace_bytes",
+          "type": "uint64_t",
+          "offset": 96
+        },
+        {
+          "name": "max_pipe_depth",
+          "type": "uint32_t",
+          "offset": 104
+        },
+        {
+          "name": "tile_count_total",
+          "type": "uint32_t",
+          "offset": 108
+        },
+        {
+          "name": "diagnostics_flags",
+          "type": "uint32_t",
+          "offset": 112
+        },
+        {
+          "name": "source_op_count",
+          "type": "uint32_t",
+          "offset": 116
+        },
+        {
+          "name": "reserved",
+          "type": "uint64_t",
+          "offset": 120
+        }
       ]
     },
     "lp_section_entry_t": {
@@ -422,14 +5579,46 @@
       "align": 8,
       "size": 32,
       "fields": [
-        {"name": "section_id", "type": "uint16_t", "offset": 0},
-        {"name": "flags", "type": "uint16_t", "offset": 2},
-        {"name": "offset", "type": "uint32_t", "offset": 4},
-        {"name": "size", "type": "uint32_t", "offset": 8},
-        {"name": "alignment", "type": "uint32_t", "offset": 12},
-        {"name": "crc32", "type": "uint32_t", "offset": 16},
-        {"name": "reserved", "type": "uint32_t", "offset": 20},
-        {"name": "hash", "type": "uint64_t", "offset": 24}
+        {
+          "name": "section_id",
+          "type": "uint16_t",
+          "offset": 0
+        },
+        {
+          "name": "flags",
+          "type": "uint16_t",
+          "offset": 2
+        },
+        {
+          "name": "offset",
+          "type": "uint32_t",
+          "offset": 4
+        },
+        {
+          "name": "size",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "alignment",
+          "type": "uint32_t",
+          "offset": 12
+        },
+        {
+          "name": "crc32",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "reserved",
+          "type": "uint32_t",
+          "offset": 20
+        },
+        {
+          "name": "hash",
+          "type": "uint64_t",
+          "offset": 24
+        }
       ]
     },
     "lp_pkg_v6_header_t": {
@@ -437,18 +5626,66 @@
       "align": 8,
       "size": 128,
       "fields": [
-        {"name": "magic", "type": "uint32_t", "offset": 0},
-        {"name": "abi_version", "type": "uint32_t", "offset": 4},
-        {"name": "header_size", "type": "uint32_t", "offset": 8},
-        {"name": "total_size", "type": "uint32_t", "offset": 12},
-        {"name": "section_count", "type": "uint32_t", "offset": 16},
-        {"name": "flags", "type": "uint32_t", "offset": 20},
-        {"name": "required_features", "type": "uint32_t", "offset": 24},
-        {"name": "payload_crc32", "type": "uint32_t", "offset": 28},
-        {"name": "hw_geometry", "type": "lp_hw_geometry_t", "offset": 32},
-        {"name": "directory_offset", "type": "uint32_t", "offset": 72},
-        {"name": "directory_entry_size", "type": "uint32_t", "offset": 76},
-        {"name": "reserved", "type": "uint32_t[12]", "offset": 80}
+        {
+          "name": "magic",
+          "type": "uint32_t",
+          "offset": 0
+        },
+        {
+          "name": "abi_version",
+          "type": "uint32_t",
+          "offset": 4
+        },
+        {
+          "name": "header_size",
+          "type": "uint32_t",
+          "offset": 8
+        },
+        {
+          "name": "total_size",
+          "type": "uint32_t",
+          "offset": 12
+        },
+        {
+          "name": "section_count",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "flags",
+          "type": "uint32_t",
+          "offset": 20
+        },
+        {
+          "name": "required_features",
+          "type": "uint32_t",
+          "offset": 24
+        },
+        {
+          "name": "payload_crc32",
+          "type": "uint32_t",
+          "offset": 28
+        },
+        {
+          "name": "hw_geometry",
+          "type": "lp_hw_geometry_t",
+          "offset": 32
+        },
+        {
+          "name": "directory_offset",
+          "type": "uint32_t",
+          "offset": 72
+        },
+        {
+          "name": "directory_entry_size",
+          "type": "uint32_t",
+          "offset": 76
+        },
+        {
+          "name": "reserved",
+          "type": "uint32_t[12]",
+          "offset": 80
+        }
       ]
     },
     "lp_compute_payload_t": {
@@ -456,18 +5693,66 @@
       "align": 4,
       "size": 32,
       "fields": [
-        {"name": "op_kind", "type": "uint16_t", "offset": 0},
-        {"name": "flags", "type": "uint16_t", "offset": 2},
-        {"name": "input_tensor", "type": "uint16_t", "offset": 4},
-        {"name": "input2_tensor", "type": "uint16_t", "offset": 6},
-        {"name": "weight_tensor", "type": "uint16_t", "offset": 8},
-        {"name": "output_tensor", "type": "uint16_t", "offset": 10},
-        {"name": "epilogue_tensor", "type": "uint16_t", "offset": 12},
-        {"name": "lut_tensor", "type": "uint16_t", "offset": 14},
-        {"name": "params_offset", "type": "uint32_t", "offset": 16},
-        {"name": "params_size", "type": "uint32_t", "offset": 20},
-        {"name": "reserved0", "type": "uint32_t", "offset": 24},
-        {"name": "reserved1", "type": "uint32_t", "offset": 28}
+        {
+          "name": "op_kind",
+          "type": "uint16_t",
+          "offset": 0
+        },
+        {
+          "name": "flags",
+          "type": "uint16_t",
+          "offset": 2
+        },
+        {
+          "name": "input_tensor",
+          "type": "uint16_t",
+          "offset": 4
+        },
+        {
+          "name": "input2_tensor",
+          "type": "uint16_t",
+          "offset": 6
+        },
+        {
+          "name": "weight_tensor",
+          "type": "uint16_t",
+          "offset": 8
+        },
+        {
+          "name": "output_tensor",
+          "type": "uint16_t",
+          "offset": 10
+        },
+        {
+          "name": "epilogue_tensor",
+          "type": "uint16_t",
+          "offset": 12
+        },
+        {
+          "name": "lut_tensor",
+          "type": "uint16_t",
+          "offset": 14
+        },
+        {
+          "name": "params_offset",
+          "type": "uint32_t",
+          "offset": 16
+        },
+        {
+          "name": "params_size",
+          "type": "uint32_t",
+          "offset": 20
+        },
+        {
+          "name": "reserved0",
+          "type": "uint32_t",
+          "offset": 24
+        },
+        {
+          "name": "reserved1",
+          "type": "uint32_t",
+          "offset": 28
+        }
       ]
     }
   }

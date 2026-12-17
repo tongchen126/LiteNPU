@@ -1210,6 +1210,278 @@ int lp_layout_hw_geometry_extract(
     return LITENPU_OK;
 }
 
+/* Hardware IM2COL/GEMM Activation Prepass Materialization -------------------------------------- */
+
+int lp_layout_hw_scratch_geom(
+    uint32_t                     m_padded,
+    uint32_t                     k_padded,
+    uint32_t                     groups,
+    lp_layout_hw_scratch_geom_t *out)
+{
+    uint64_t stride = 0ULL;
+    uint64_t total = 0ULL;
+
+    if (out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    out->groups = 0u;
+    out->group_stride_bytes = 0ULL;
+    out->total_bytes = 0ULL;
+    if (m_padded == 0u || k_padded == 0u || groups == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (lrt_mul_u32_to_u64(m_padded, k_padded, &stride) != LITENPU_OK) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (lrt_mul_u64(stride, (uint64_t)groups, &total) != LITENPU_OK) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    out->groups = groups;
+    out->group_stride_bytes = stride;
+    out->total_bytes = total;
+    return LITENPU_OK;
+}
+
+int lp_layout_hw_scratch_group_offset(
+    uint64_t                     base_offset_bytes,
+    const lp_layout_hw_scratch_geom_t *geom,
+    uint32_t                     group_idx,
+    uint64_t                    *offset_out)
+{
+    uint64_t expected_total = 0ULL;
+    uint64_t rel = 0ULL;
+
+    if (geom == NULL || offset_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *offset_out = 0ULL;
+    if (geom->groups == 0u || geom->group_stride_bytes == 0ULL ||
+        geom->total_bytes == 0ULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (lrt_mul_u64(geom->group_stride_bytes, (uint64_t)geom->groups,
+                    &expected_total) != LITENPU_OK ||
+        expected_total != geom->total_bytes) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (group_idx >= geom->groups) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (base_offset_bytes > (UINT64_MAX - geom->total_bytes)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (lrt_mul_u64((uint64_t)group_idx, geom->group_stride_bytes,
+                    &rel) != LITENPU_OK ||
+        lrt_add_u64(base_offset_bytes, rel, offset_out) != LITENPU_OK) {
+        *offset_out = 0ULL;
+        return LITENPU_ERR_BOUNDS;
+    }
+    return LITENPU_OK;
+}
+
+static void lrt_fill_bytes(uint8_t *dst, uint8_t value, size_t count)
+{
+    size_t i;
+
+    for (i = 0u; i < count; ++i) {
+        dst[i] = value;
+    }
+}
+
+static void lrt_copy_bytes(uint8_t *dst, const uint8_t *src, size_t count)
+{
+    size_t i;
+
+    for (i = 0u; i < count; ++i) {
+        dst[i] = src[i];
+    }
+}
+
+int lp_layout_hw_input_prepass(
+    const lp_layout_hw_prepass_t *req,
+    const uint8_t                *src,
+    uint64_t                      src_bytes,
+    uint8_t                      *dst,
+    uint64_t                      dst_bytes)
+{
+    uint64_t m_logical64;
+    uint64_t dst_need;
+    uint64_t src_need;
+    uint64_t src_rows64;
+    uint64_t k_cols64;
+    uint32_t m_logical;
+    uint32_t src_rows;
+    uint32_t groups;
+    uint32_t c_in_g;
+    uint32_t group_off;
+    uint32_t stride;
+    uint32_t k_cols;
+    uint32_t k_tail;
+    uint8_t  k_pad_b;
+    int      rc;
+
+    if (req == NULL || src == NULL || dst == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (req->in_dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+        req->in_dtype != (uint8_t)LITENPU_DTYPE_UINT8) {
+        return LITENPU_ERR_UNSUPPORTED_DTYPE;
+    }
+    if (req->is_conv2d > 1u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (req->in_h == 0u || req->in_w == 0u || req->in_c == 0u ||
+        req->out_h == 0u || req->out_w == 0u ||
+        req->m_padded == 0u || req->k_padded == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    rc = lrt_mul_u32_to_u64(req->out_h, req->out_w, &m_logical64);
+    if (rc != LITENPU_OK || m_logical64 > 0xFFFFFFFFULL ||
+        m_logical64 > (uint64_t)req->m_padded) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    m_logical = (uint32_t)m_logical64;
+    rc = lrt_mul_u32_to_u64(req->in_h, req->in_w, &src_rows64);
+    if (rc != LITENPU_OK || src_rows64 > 0xFFFFFFFFULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    src_rows = (uint32_t)src_rows64;
+    rc = lrt_mul_u32_to_u64(req->m_padded, req->k_padded, &dst_need);
+    if (rc != LITENPU_OK || dst_need > dst_bytes ||
+        dst_need > (uint64_t)(~(size_t)0)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    groups = (req->groups == 0u) ? 1u : req->groups;
+    if (req->group_idx >= groups || (req->in_c % groups) != 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    c_in_g   = req->in_c / groups;
+    group_off = req->group_idx * c_in_g;
+    if (c_in_g == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    stride = (req->src_row_stride_bytes == 0u)
+        ? req->in_c : req->src_row_stride_bytes;
+    if (stride < req->in_c) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    k_pad_b = (req->k_pad_is_zp != 0u) ? req->in_zp : 0u;
+
+    if (req->is_conv2d == 0u) {
+        uint32_t m;
+        uint64_t row_off_src;
+        uint64_t row_off_dst;
+
+        if (src_rows < m_logical || req->k_padded < req->in_c) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        rc = lrt_mul_u32_to_u64(m_logical - 1u, stride, &src_need);
+        if (rc != LITENPU_OK) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        if (src_need > (UINT64_MAX - (uint64_t)req->in_c) ||
+            (src_need + (uint64_t)req->in_c) > src_bytes) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        lrt_fill_bytes(dst, k_pad_b, (size_t)dst_need);
+        row_off_src = 0ULL;
+        row_off_dst = 0ULL;
+        for (m = 0u; m < m_logical; ++m) {
+            lrt_copy_bytes(dst + (size_t)row_off_dst,
+                           src + (size_t)row_off_src,
+                           (size_t)req->in_c);
+            row_off_src += (uint64_t)stride;
+            row_off_dst += (uint64_t)req->k_padded;
+        }
+        return LITENPU_OK;
+    }
+
+    if (req->kh == 0u || req->kw == 0u ||
+        req->stride_h == 0u || req->stride_w == 0u ||
+        req->dil_h == 0u || req->dil_w == 0u) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (lrt_mul_u32_to_u64(req->kh, req->kw, &k_cols64) != LITENPU_OK ||
+        k_cols64 > 0xFFFFFFFFULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (lrt_mul_u32_to_u64((uint32_t)k_cols64, c_in_g, &k_cols64) != LITENPU_OK ||
+        k_cols64 > 0xFFFFFFFFULL) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    k_cols = (uint32_t)k_cols64;
+    if (req->k_padded < k_cols) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    k_tail = req->k_padded - k_cols;
+    rc = lrt_mul_u32_to_u64(src_rows - 1u, stride, &src_need);
+    if (rc != LITENPU_OK) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (src_need > (UINT64_MAX - (uint64_t)req->in_c) ||
+        (src_need + (uint64_t)req->in_c) > src_bytes) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    lrt_fill_bytes(dst, k_pad_b, (size_t)dst_need);
+    {
+        uint32_t oh;
+        uint32_t ow;
+        uint64_t dst_row_off = 0ULL;
+
+        for (oh = 0u; oh < req->out_h; ++oh) {
+            for (ow = 0u; ow < req->out_w; ++ow) {
+                uint8_t *dst_row = dst + (size_t)dst_row_off;
+                uint32_t col_off = 0u;
+                uint32_t r;
+
+                for (r = 0u; r < req->kh; ++r) {
+                    int64_t ih = (int64_t)oh * (int64_t)req->stride_h +
+                                 (int64_t)r * (int64_t)req->dil_h -
+                                 (int64_t)req->pad_t;
+                    uint32_t s;
+
+                    for (s = 0u; s < req->kw; ++s) {
+                        int64_t iw = (int64_t)ow * (int64_t)req->stride_w +
+                                     (int64_t)s * (int64_t)req->dil_w -
+                                     (int64_t)req->pad_l;
+                        uint8_t *cell = dst_row + (size_t)col_off;
+                        if (ih < 0 || ih >= (int64_t)req->in_h ||
+                            iw < 0 || iw >= (int64_t)req->in_w) {
+                            lrt_fill_bytes(cell, req->in_zp, (size_t)c_in_g);
+                        } else {
+                            uint32_t row_idx = (uint32_t)ih * req->in_w +
+                                               (uint32_t)iw;
+                            uint64_t pix_off;
+                            rc = lrt_mul_u32_to_u64(row_idx, stride, &pix_off);
+                            if (rc != LITENPU_OK) {
+                                return LITENPU_ERR_BOUNDS;
+                            }
+                            if (pix_off > (UINT64_MAX - (uint64_t)group_off) ||
+                                (pix_off + (uint64_t)group_off) >
+                                    (UINT64_MAX - (uint64_t)c_in_g) ||
+                                (pix_off + (uint64_t)group_off +
+                                 (uint64_t)c_in_g) > src_bytes) {
+                                return LITENPU_ERR_BOUNDS;
+                            }
+                            lrt_copy_bytes(cell,
+                                           src + (size_t)(pix_off +
+                                                          (uint64_t)group_off),
+                                           (size_t)c_in_g);
+                        }
+                        col_off += c_in_g;
+                    }
+                }
+                if (k_tail > 0u) {
+                    lrt_fill_bytes(dst_row + (size_t)k_cols, k_pad_b,
+                                   (size_t)k_tail);
+                }
+                dst_row_off += (uint64_t)req->k_padded;
+            }
+        }
+    }
+    return LITENPU_OK;
+}
+
 /* Legacy Direct-API Layout Preparation --------------------------------------------------------- */
 
 int lp_layout_direct_prepare(

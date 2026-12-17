@@ -16,7 +16,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "litenpu_cmd_builder.h"
 #include "litenpu_driver.h"
 #include "litenpu_scheduler.h"
 

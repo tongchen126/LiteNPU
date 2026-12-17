@@ -14,6 +14,7 @@
 
 #include "litenpu_types.h"
 
+#include "litenpu_hw_desc_contract_gen.h"
 #include "litenpu_plan.h"
 #include "litenpu_reloc.h"
 #include "litenpu_plan_loader.h"
@@ -1376,12 +1377,12 @@ int lp_ld_diag_pass(
                                   templates_size,
                                   (uint64_t)step.template_offset + step.template_size);
             }
-            if ((step.template_offset % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u ||
-                (step.template_size % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u) {
+            if ((step.template_offset % (uint32_t)LP_HWD_BYTES) != 0u ||
+                (step.template_size % (uint32_t)LP_HWD_BYTES) != 0u) {
                 return lp_ld_fail(d, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
                                   i, LP_LOAD_INDEX_NONE,
                                   pos + LP_STEP_OFFSET_TEMPLATE_OFFSET,
-                                  (uint64_t)LP_HW_TILE_DESC_BYTES,
+                                  (uint64_t)LP_HWD_BYTES,
                                   step.template_offset);
             }
             {
@@ -1436,12 +1437,12 @@ int lp_ld_diag_pass(
             if (step.kind == (uint8_t)LP_STEP_COMPUTE_HW &&
                 (uint64_t)step.template_size !=
                     (uint64_t)step.tile_loop.tile_count *
-                        (uint64_t)LP_HW_TILE_DESC_BYTES) {
+                        (uint64_t)LP_HWD_BYTES) {
                 return lp_ld_fail(d, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_STEPS,
                                   i, LP_LOAD_INDEX_NONE,
                                   pos + LP_STEP_OFFSET_TEMPLATE_SIZE,
                                   (uint64_t)step.tile_loop.tile_count *
-                                      LP_HW_TILE_DESC_BYTES,
+                                      LP_HWD_BYTES,
                                   step.template_size);
             }
             if (step.tile_loop.pipe_depth > 0u) {
@@ -1453,12 +1454,12 @@ int lp_ld_diag_pass(
             }
         }
     }
-    if ((templates_size % (uint32_t)LP_HW_TILE_DESC_BYTES) != 0u ||
-        ph.template_count != templates_size / (uint32_t)LP_HW_TILE_DESC_BYTES) {
+    if ((templates_size % (uint32_t)LP_HWD_BYTES) != 0u ||
+        ph.template_count != templates_size / (uint32_t)LP_HWD_BYTES) {
         return lp_ld_fail(d, LITENPU_ERR_BAD_PLAN, LP_SECTION_ID_TEMPLATES,
                           LP_LOAD_INDEX_NONE, LP_LOAD_INDEX_NONE, templates_off,
                           (uint64_t)ph.template_count,
-                          templates_size / (uint32_t)LP_HW_TILE_DESC_BYTES);
+                          templates_size / (uint32_t)LP_HWD_BYTES);
     }
     /* Waits validation. */
     for (i = 0u; i < step_count; ++i) {
@@ -1650,7 +1651,7 @@ int lp_ld_diag_pass(
             if (end > (uint64_t)templates_size) {
                 return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_RELOCS,
                                   LP_LOAD_INDEX_NONE,
-                                  start / (uint32_t)LP_HW_TILE_DESC_BYTES,
+                                  start / (uint32_t)LP_HWD_BYTES,
                                   pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
                                   templates_size, end);
             }
@@ -1670,42 +1671,41 @@ int lp_ld_diag_pass(
             if (owned == 0) {
                 return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_RELOCS,
                                   LP_LOAD_INDEX_NONE,
-                                  start / (uint32_t)LP_HW_TILE_DESC_BYTES,
+                                  start / (uint32_t)LP_HWD_BYTES,
                                   pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
                                   0u, start);
             }
             if (templates_raw == NULL) {
                 return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE, LP_SECTION_ID_RELOCS,
                                   owner_step,
-                                  start / (uint32_t)LP_HW_TILE_DESC_BYTES,
+                                  start / (uint32_t)LP_HWD_BYTES,
                                   pos, 0u, 0u);
             }
-            tile_index = start / (uint32_t)LP_HW_TILE_DESC_BYTES;
+            tile_index = start / (uint32_t)LP_HWD_BYTES;
             {
                 uint64_t desc_start = (uint64_t)tile_index *
-                                      (uint64_t)LP_HW_TILE_DESC_BYTES;
+                                      (uint64_t)LP_HWD_BYTES;
                 uint32_t intra;
                 uint32_t w15;
                 uint32_t opcode;
-                if (end > desc_start + (uint64_t)LP_HW_TILE_DESC_BYTES) {
+                if (end > desc_start + (uint64_t)LP_HWD_BYTES) {
                     return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                       LP_SECTION_ID_RELOCS, owner_step,
                                       tile_index,
                                       pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
-                                      desc_start + LP_HW_TILE_DESC_BYTES, end);
+                                      desc_start + LP_HWD_BYTES, end);
                 }
                 intra = (uint32_t)((uint64_t)start - desc_start);
-                w15 = lp_ld_rd32(templates_raw + (size_t)desc_start +
-                                 LP_HW_TILE_DESC_W15_OFFSET);
-                opcode = (w15 >> LP_HW_TILE_DESC_OPCODE_SHIFT) &
-                         LP_HW_TILE_DESC_OPCODE_MASK;
+                w15 = lp_hwd_load_le32(templates_raw + (size_t)desc_start +
+                                       LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+                opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
                 if (rel.width == (uint8_t)LP_RELOC_WIDTH_32) {
-                    int allowed = (intra == LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET ||
-                                   intra == LP_HW_TILE_DESC_RELOC32_WEIGHT_BASE_OFFSET ||
-                                   intra == LP_HW_TILE_DESC_RELOC32_EPI_BASE_OFFSET ||
-                                   intra == LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET ||
-                                   intra == LP_HW_TILE_DESC_RELOC32_IN2_BASE_OFFSET ||
-                                   intra == LP_HW_TILE_DESC_RELOC32_IN2_STRIDE_OFFSET);
+                    int allowed = (intra == LP_HWD_FIELD_IN_BASE_OFFSET ||
+                                   intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET ||
+                                   intra == LP_HWD_FIELD_EPI_BASE_OFFSET ||
+                                   intra == LP_HWD_FIELD_OUT_BASE_OFFSET ||
+                                   intra == LP_HWD_FIELD_IN2_BASE_OFFSET ||
+                                   intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET);
                     if ((intra % 4u) != 0u || allowed == 0) {
                         return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                           LP_SECTION_ID_RELOCS, owner_step,
@@ -1713,40 +1713,39 @@ int lp_ld_diag_pass(
                                           pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
                                           0u, intra);
                     }
-                    if (opcode != (uint32_t)LP_HW_TILE_DESC_OP_TILE) {
+                    if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
                         return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                           LP_SECTION_ID_RELOCS, owner_step,
                                           tile_index,
                                           pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
-                                          (uint64_t)LP_HW_TILE_DESC_OP_TILE,
+                                          (uint64_t)LP_HWD_DESC_OPCODE_TILE,
                                           opcode);
                     }
                 } else {
                     uint32_t space_id;
-                    if (intra != (uint32_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET) {
+                    if (intra != (uint32_t)LP_HWD_FIELD_IN_BASE_OFFSET) {
                         return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                           LP_SECTION_ID_RELOCS, owner_step,
                                           tile_index,
                                           pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
-                                          (uint64_t)LP_HW_TILE_DESC_RELOC64_SET_BASE_OFFSET,
+                                          (uint64_t)LP_HWD_FIELD_IN_BASE_OFFSET,
                                           intra);
                     }
-                    if (opcode != (uint32_t)LP_HW_TILE_DESC_OP_SET_BASE) {
+                    if (opcode != (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
                         return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                           LP_SECTION_ID_RELOCS, owner_step,
                                           tile_index,
                                           pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
-                                          (uint64_t)LP_HW_TILE_DESC_OP_SET_BASE,
+                                          (uint64_t)LP_HWD_DESC_OPCODE_OP_SET_BASE,
                                           opcode);
                     }
-                    space_id = (w15 >> LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT) &
-                               LP_HW_TILE_DESC_OP_SPACE_ID_MASK;
-                    if (space_id > (uint32_t)LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID) {
+                    space_id = lp_hwd_get_addr_space_cfg_op_space_id(w15);
+                    if (space_id > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
                         return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                           LP_SECTION_ID_RELOCS, owner_step,
                                           tile_index,
                                           pos + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET,
-                                          (uint64_t)LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID,
+                                          (uint64_t)LP_HWD_MAX_SET_BASE_SPACE_ID,
                                           space_id);
                     }
                 }
@@ -1760,7 +1759,7 @@ int lp_ld_diag_pass(
                 if ((uint64_t)start < ej && sj < end) {
                     return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                       LP_SECTION_ID_RELOCS, owner_step,
-                                      (uint32_t)(sj / LP_HW_TILE_DESC_BYTES),
+                                      (uint32_t)(sj / LP_HWD_BYTES),
                                       relocs_off + j * LP_RELOC_BYTES,
                                       end, sj);
                 }
@@ -1769,37 +1768,33 @@ int lp_ld_diag_pass(
         }
     }
     if (templates_raw != NULL &&
-        (templates_size % (uint32_t)LP_HW_TILE_DESC_BYTES) == 0u &&
-        ph.template_count == templates_size / (uint32_t)LP_HW_TILE_DESC_BYTES) {
-        for (i = 0u; i < templates_size / (uint32_t)LP_HW_TILE_DESC_BYTES; ++i) {
-            const uint8_t *desc = templates_raw +
-                                  (size_t)i * LP_HW_TILE_DESC_BYTES;
-            uint32_t w15 = lp_ld_rd32(desc + LP_HW_TILE_DESC_W15_OFFSET);
-            uint32_t opcode = (w15 >> LP_HW_TILE_DESC_OPCODE_SHIFT) &
-                              LP_HW_TILE_DESC_OPCODE_MASK;
-            if (opcode > (uint32_t)LP_HW_TILE_DESC_OP_NOP_FENCE) {
+        (templates_size % (uint32_t)LP_HWD_BYTES) == 0u &&
+        ph.template_count == templates_size / (uint32_t)LP_HWD_BYTES) {
+        for (i = 0u; i < templates_size / (uint32_t)LP_HWD_BYTES; ++i) {
+            const uint8_t *desc = templates_raw + (size_t)i * LP_HWD_BYTES;
+            uint32_t w15 = lp_hwd_load_le32(desc +
+                                            LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET);
+            uint32_t opcode = lp_hwd_get_addr_space_cfg_opcode(w15);
+            if (opcode > (uint32_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE) {
                 return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                   LP_SECTION_ID_TEMPLATES,
                                   LP_LOAD_INDEX_NONE, i,
                                   templates_off +
-                                      (i * LP_HW_TILE_DESC_BYTES) +
-                                      LP_HW_TILE_DESC_W15_OFFSET,
-                                  (uint64_t)LP_HW_TILE_DESC_OP_NOP_FENCE,
+                                      (i * LP_HWD_BYTES) +
+                                      LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET,
+                                  (uint64_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE,
                                   opcode);
             }
-            if (opcode == (uint32_t)LP_HW_TILE_DESC_OP_SET_BASE) {
-                uint32_t space_id =
-                    (w15 >> LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT) &
-                    LP_HW_TILE_DESC_OP_SPACE_ID_MASK;
-                if (space_id >
-                    (uint32_t)LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID) {
+            if (opcode == (uint32_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+                uint32_t space_id = lp_hwd_get_addr_space_cfg_op_space_id(w15);
+                if (space_id > (uint32_t)LP_HWD_MAX_SET_BASE_SPACE_ID) {
                     return lp_ld_fail(d, LITENPU_ERR_BAD_PACKAGE,
                                       LP_SECTION_ID_TEMPLATES,
                                       LP_LOAD_INDEX_NONE, i,
                                       templates_off +
-                                          (i * LP_HW_TILE_DESC_BYTES) +
-                                          LP_HW_TILE_DESC_W15_OFFSET,
-                                      (uint64_t)LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID,
+                                          (i * LP_HWD_BYTES) +
+                                          LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET,
+                                      (uint64_t)LP_HWD_MAX_SET_BASE_SPACE_ID,
                                       space_id);
                 }
             }

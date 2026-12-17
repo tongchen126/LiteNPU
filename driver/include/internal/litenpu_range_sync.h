@@ -78,17 +78,18 @@ typedef struct {
 /* Caller-Owned Fixed-Capacity Sync Plan ------------------------------------------------------- */
 
 typedef struct litenpu_range_sync_plan {
-    litenpu_device_t             *dev;
-    const litenpu_rt_model_t     *model; /* Optional; required for slot-target additions */
-    const litenpu_rt_workspace_t *ws;    /* Optional; required for non-model slot additions */
-    uint64_t                      range_count_before; /* Accepted non-skipped ranges */
-    uint64_t                      skipped_immutable;
-    uint64_t                      skipped_onchip;
-    uint64_t                      skipped_zero;
-    uint64_t                      skipped_unused;
-    uint32_t                      count; /* Raw entries before execute, merged after */
-    uint32_t                      reserved;
-    litenpu_range_sync_range_t    ranges[LITENPU_RANGE_SYNC_MAX_RANGES];
+    litenpu_device_t                  *dev;
+    const litenpu_rt_model_t          *model; /* Optional; required for slot-target additions */
+    const litenpu_rt_workspace_t      *ws;    /* Optional; required for non-model slot additions */
+    const litenpu_rt_slot_overrides_t *overrides; /* Optional direct-IO slot BO overrides */
+    uint64_t                           range_count_before; /* Accepted non-skipped ranges */
+    uint64_t                           skipped_immutable;
+    uint64_t                           skipped_onchip;
+    uint64_t                           skipped_zero;
+    uint64_t                           skipped_unused;
+    uint32_t                           count; /* Raw entries before execute, merged after */
+    uint32_t                           skip_slot_mask; /* Bit `slot`: suppress exact-boundary sync */
+    litenpu_range_sync_range_t         ranges[LITENPU_RANGE_SYNC_MAX_RANGES];
 } litenpu_range_sync_plan_t;
 
 /* Caller-Owned Deterministic MF-16 Metrics ---------------------------------------------------- */
@@ -116,6 +117,19 @@ void litenpu_range_sync_plan_init(
     litenpu_device_t                *dev,
     const litenpu_rt_model_t        *model,
     const litenpu_rt_workspace_t    *ws);
+
+/*
+ * Override-aware variant: slot-target additions resolve overridden non-model
+ * slots through `overrides` and skip (as deterministic no-ops) slots selected
+ * by `skip_slot_mask` bit `slot` (`0..31`).
+ */
+void litenpu_range_sync_plan_init_ex(
+    litenpu_range_sync_plan_t              *plan,
+    litenpu_device_t                       *dev,
+    const litenpu_rt_model_t               *model,
+    const litenpu_rt_workspace_t           *ws,
+    const litenpu_rt_slot_overrides_t      *overrides,
+    uint32_t                                skip_slot_mask);
 
 /*
  * Clear accumulated entries and skip counters while preserving the

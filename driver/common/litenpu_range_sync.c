@@ -126,37 +126,56 @@ static int plan_add_resolved_range(
 
 /* Plan Lifecycle ------------------------------------------------------------------------------- */
 
+void litenpu_range_sync_plan_init_ex(
+    litenpu_range_sync_plan_t          *plan,
+    litenpu_device_t                   *dev,
+    const litenpu_rt_model_t           *model,
+    const litenpu_rt_workspace_t       *ws,
+    const litenpu_rt_slot_overrides_t  *overrides,
+    uint32_t                            skip_slot_mask)
+{
+    if (plan == NULL) {
+        return;
+    }
+    litenpu_drv_memzero(plan, sizeof(*plan));
+    plan->dev            = dev;
+    plan->model          = model;
+    plan->ws             = ws;
+    plan->overrides      = overrides;
+    plan->skip_slot_mask = skip_slot_mask;
+}
+
 void litenpu_range_sync_plan_init(
     litenpu_range_sync_plan_t    *plan,
     litenpu_device_t             *dev,
     const litenpu_rt_model_t     *model,
     const litenpu_rt_workspace_t *ws)
 {
-    if (plan == NULL) {
-        return;
-    }
-    litenpu_drv_memzero(plan, sizeof(*plan));
-    plan->dev   = dev;
-    plan->model = model;
-    plan->ws    = ws;
+    litenpu_range_sync_plan_init_ex(plan, dev, model, ws, NULL, 0u);
 }
 
 void litenpu_range_sync_plan_reset(litenpu_range_sync_plan_t *plan)
 {
-    litenpu_device_t             *dev;
-    const litenpu_rt_model_t     *model;
-    const litenpu_rt_workspace_t *ws;
+    litenpu_device_t                   *dev;
+    const litenpu_rt_model_t           *model;
+    const litenpu_rt_workspace_t       *ws;
+    const litenpu_rt_slot_overrides_t  *overrides;
+    uint32_t                            skip_slot_mask;
 
     if (plan == NULL) {
         return;
     }
-    dev   = plan->dev;
-    model = plan->model;
-    ws    = plan->ws;
+    dev            = plan->dev;
+    model          = plan->model;
+    ws             = plan->ws;
+    overrides      = plan->overrides;
+    skip_slot_mask = plan->skip_slot_mask;
     litenpu_drv_memzero(plan, sizeof(*plan));
-    plan->dev   = dev;
-    plan->model = model;
-    plan->ws    = ws;
+    plan->dev            = dev;
+    plan->model          = model;
+    plan->ws             = ws;
+    plan->overrides      = overrides;
+    plan->skip_slot_mask = skip_slot_mask;
 }
 
 /* Range Accumulation --------------------------------------------------------------------------- */
@@ -188,11 +207,14 @@ int litenpu_range_sync_plan_add_slot(
     if (ms == NULL) {
         return LITENPU_ERR_BOUNDS;
     }
+    if (slot < 32u && (plan->skip_slot_mask & (1u << slot)) != 0u) {
+        return LITENPU_OK;
+    }
     model_owned = litenpu_rt_owner_is_model_owned(ms->owner_class);
     if (!model_owned && plan->ws == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    bo = litenpu_rt_slot_bo(plan->model, plan->ws, slot);
+    bo = litenpu_rt_slot_bo_ex(plan->model, plan->ws, slot, plan->overrides);
     if (bo == NULL) {
         plan->skipped_unused += 1ULL;
         return LITENPU_OK;

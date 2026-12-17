@@ -102,6 +102,20 @@ typedef struct {
     uint32_t gops_x100;
 } litenpu_run_stats_t;
 
+/*
+ * Runner IO-path instrumentation (internal introspection; not part of the
+ * public litenpu.h ABI). Counts cumulative caller<->workspace staging copies
+ * actually performed versus direct-IO caller-BO slot bindings installed.
+ */
+typedef struct {
+    uint64_t input_copy_pass_count;
+    uint64_t input_copy_bytes;
+    uint64_t output_copy_pass_count;
+    uint64_t output_copy_bytes;
+    uint64_t direct_input_binding_count;
+    uint64_t direct_output_binding_count;
+} litenpu_runner_io_copy_stats_t;
+
 #ifndef LITENPU_RUNNER_T_DEFINED
 #define LITENPU_RUNNER_T_DEFINED
 typedef struct litenpu_runner litenpu_runner_t;
@@ -214,6 +228,11 @@ int      litenpu_runner_run(
 
 uint32_t litenpu_runner_num_arena_slots(const litenpu_runner_t *runner);
 bool     litenpu_runner_is_pure_hw_single_seg(const litenpu_runner_t *runner);
+
+int      litenpu_runner_get_io_copy_stats(
+    const litenpu_runner_t         *runner,
+    litenpu_runner_io_copy_stats_t *stats_out);
+void     litenpu_runner_reset_io_copy_stats(litenpu_runner_t *runner);
 
 /* v6 V6IoRecord input-prepack row copy helper (`rows` logical rows -> padded `row_stride` rows). */
 void     litenpu_drv_prepack_rows_u8(

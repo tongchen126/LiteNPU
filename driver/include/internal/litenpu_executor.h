@@ -138,6 +138,16 @@ int litenpu_exec_sync_workspace_steps(
     uint32_t                        dir,
     litenpu_range_sync_metrics_t   *metrics_out);
 
+/* Override-aware variant of the steps sync (direct-IO caller BO slot bindings). */
+int litenpu_exec_sync_workspace_steps_ex(
+    const litenpu_rt_model_t             *model,
+    const litenpu_rt_workspace_t         *ws,
+    uint32_t                              step_begin,
+    uint32_t                              step_end,
+    uint32_t                              dir,
+    const litenpu_rt_slot_overrides_t    *slot_overrides,
+    litenpu_range_sync_metrics_t         *metrics_out);
+
 /*
  * Synchronize host/device boundary workspace ranges across all COMPUTE_HW steps
  * of the plan. Useful for runner async poll/wait/finish boundaries on
@@ -150,6 +160,12 @@ int litenpu_exec_sync_workspace(
     const litenpu_rt_model_t     *model,
     const litenpu_rt_workspace_t *ws,
     uint32_t                      dir);
+
+int litenpu_exec_sync_workspace_ex(
+    const litenpu_rt_model_t             *model,
+    const litenpu_rt_workspace_t         *ws,
+    uint32_t                              dir,
+    const litenpu_rt_slot_overrides_t    *slot_overrides);
 
 /*
  * Execute the complete serial plan synchronously in declared step order.
@@ -186,6 +202,18 @@ int litenpu_exec_run_sync(
     uint32_t                          flags,
     uint32_t                          timeout_ms,
     litenpu_run_stats_t              *stats_out);
+
+int litenpu_exec_run_sync_ex(
+    litenpu_rt_model_t                    *model,
+    litenpu_rt_workspace_t                *ws,
+    const uint8_t                         *relocated_templates,
+    uint32_t                               templates_len,
+    const litenpu_binding_table_t         *bindings,
+    uint32_t                               preferred_core,
+    uint32_t                               flags,
+    uint32_t                               timeout_ms,
+    const litenpu_rt_slot_overrides_t     *slot_overrides,
+    litenpu_run_stats_t                   *stats_out);
 
 #ifdef __cplusplus
 }

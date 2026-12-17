@@ -25,6 +25,7 @@
 
 #include "../common/litenpu_internal.h"
 #include "mock_tile_exec.h"
+#include "litenpu_hw_desc_contract_gen.h"
 
 #define MOCK_CMDQ_STATUS_OVERFLOW (1u << 6)
 
@@ -287,9 +288,9 @@ static int mock_parse_config(const char *uri, const litenpu_mock_cfg_t *in_cfg, 
         return LITENPU_ERR_INVALID_ARG;
     }
     if (cfg->dtype_mask == 0u) {
-        uint32_t dm = (1u << LITENPU_DTYPE_INT8) | (1u << LITENPU_DTYPE_INT32);
-        if ((cfg->feature_mask & LITENPU_FEAT_POINTWISE) != 0u) dm |= (1u << LITENPU_DTYPE_UINT8);
-        if ((cfg->feature_mask & LITENPU_FEAT_LOWBIT) != 0u)    dm |= (1u << LITENPU_DTYPE_INT4) | (1u << LITENPU_DTYPE_UINT4);
+        uint32_t dm = (1u << LP_HWD_DTYPE_INT8) | (1u << LP_HWD_DTYPE_INT32);
+        if ((cfg->feature_mask & LP_HWD_FEAT_POINTWISE) != 0u) dm |= (1u << LP_HWD_DTYPE_UINT8);
+        if ((cfg->feature_mask & LP_HWD_FEAT_LOWBIT) != 0u)    dm |= (1u << LP_HWD_DTYPE_INT4) | (1u << LP_HWD_DTYPE_UINT4);
         cfg->dtype_mask = dm;
     }
     return LITENPU_OK;
@@ -343,9 +344,9 @@ static void *mock_resolve_tile_ptr(
     void *ptr;
     (void)is_write;
 
-    if (space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
-        uint64_t off = core->base_regs[LITENPU_SPACE_ONCHIP] + (uint64_t)offset32;
-        if (off < core->base_regs[LITENPU_SPACE_ONCHIP] ||
+    if (space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+        uint64_t off = core->base_regs[LP_HWD_SPACE_ONCHIP] + (uint64_t)offset32;
+        if (off < core->base_regs[LP_HWD_SPACE_ONCHIP] ||
             core->onchip_buf == NULL || access_bytes > core->caps.onchip_bytes ||
             off > (core->caps.onchip_bytes - access_bytes)) {
             if (err_status_out != NULL) *err_status_out = LITENPU_STATUS_DMA_ERR;
@@ -354,7 +355,7 @@ static void *mock_resolve_tile_ptr(
         return core->onchip_buf + (size_t)off;
     }
 
-    if (space_id > (uint8_t)LITENPU_SPACE_ONCHIP) {
+    if (space_id > (uint8_t)LP_HWD_SPACE_ONCHIP) {
         if (err_status_out != NULL) *err_status_out = LITENPU_STATUS_CFG_ERR;
         return NULL;
     }
@@ -427,6 +428,46 @@ static void mock_latch_cmdq_error(mock_core_t *core, uint32_t status_err, uint32
     core->irq_status   |= LITENPU_IRQ_ERR_HALT;
 }
 
+static void mock_desc_words(const litenpu_hw_tile_desc_t *desc, uint32_t words[LP_HWD_FIELD_COUNT])
+{
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_FLAGS_WORD, desc->flags);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_IN_BASE_WORD, desc->in_base);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_WEIGHT_BASE_WORD, desc->weight_base);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_EPI_BASE_WORD, desc->epi_base);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_OUT_BASE_WORD, desc->out_base);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_IN_ROW_STRIDE_WORD, desc->in_row_stride);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_OUT_ROW_STRIDE_WORD, desc->out_row_stride);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_K_LEN_WORD, desc->k_len);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_QUANT_CFG_WORD, desc->quant_cfg);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_IN2_BASE_WORD, desc->in2_base);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_IN2_STRIDE_WORD, desc->in2_stride);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_SPATIAL_CFG_WORD, desc->spatial_cfg);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_WINDOW_CFG_WORD, desc->window_cfg);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_PAD_ZP_CFG_WORD, desc->pad_zp_cfg);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_TILE_COORD_WORD, desc->tile_coord);
+    lp_hwd_set_field_word(words, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD, desc->addr_space_cfg);
+}
+
+static int mock_eval_pseudo_desc(const litenpu_core_caps_t *caps, const litenpu_hw_tile_desc_t *desc)
+{
+    uint32_t words[LP_HWD_FIELD_COUNT];
+    lp_hwd_eval_inputs_t in;
+    lp_hwd_eval_result_t res;
+    uint32_t tk = (caps->tile_k == 0u) ? (uint32_t)caps->tile_m : (uint32_t)caps->tile_k;
+
+    mock_desc_words(desc, words);
+    in.tile_m       = (uint32_t)caps->tile_m;
+    in.tile_n       = (uint32_t)caps->tile_n;
+    in.tile_k       = tk;
+    in.simd_k       = (uint32_t)caps->simd_k;
+    in.lanes_n      = (caps->lanes_n == 0u) ? 1u : (uint32_t)caps->lanes_n;
+    in.dma_bytes    = (caps->dma_bytes == 0u) ? 16u : (uint32_t)caps->dma_bytes;
+    in.feature_mask = caps->feature_mask;
+    in.dtype_mask   = caps->dtype_mask;
+    in.onchip_bytes = caps->onchip_bytes;
+    return (lp_hwd_eval_desc(words, &in, &res) == LP_HWD_RULE_OK) ? 1 : 0;
+}
+
 static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
 {
     mock_core_t *core = &ctx->cores[core_id];
@@ -479,19 +520,25 @@ static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
             core->fault_countdown -= 1u;
         }
 
-        opcode = (uint8_t)((desc.addr_space_cfg >> LITENPU_W15_DESC_OPCODE_SHIFT) & LITENPU_W15_DESC_OPCODE_MASK);
-        if (opcode == (uint8_t)LITENPU_DESC_OP_SET_BASE) {
-            uint8_t sp = (uint8_t)((desc.addr_space_cfg >> LITENPU_W15_OP_SPACE_ID_SHIFT) & LITENPU_W15_SPACE_MASK);
-            if (sp >= (uint8_t)LITENPU_SPACE_ONCHIP) {
+        opcode = (uint8_t)lp_hwd_get_addr_space_cfg_opcode(desc.addr_space_cfg);
+        if (opcode == (uint8_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+            uint8_t sp;
+            if (!mock_eval_pseudo_desc(&core->caps, &desc)) {
                 mock_latch_cmdq_error(core, LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
                 break;
             }
-            core->base_regs[sp] = (((uint64_t)desc.weight_base) << 32) | (uint64_t)desc.in_base;
+            sp = (uint8_t)lp_hwd_get_addr_space_cfg_op_space_id(desc.addr_space_cfg);
+            core->base_regs[sp] = (((uint64_t)lp_hwd_get_weight_base_value(desc.weight_base)) << 32) |
+                                  (uint64_t)lp_hwd_get_in_base_value(desc.in_base);
             litenpu_mock_tile_state_reset(&core->tile_state, true);
             core->perf_cycles += 1u;
-        } else if (opcode == (uint8_t)LITENPU_DESC_OP_NOP_FENCE) {
+        } else if (opcode == (uint8_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE) {
+            if (!mock_eval_pseudo_desc(&core->caps, &desc)) {
+                mock_latch_cmdq_error(core, LITENPU_STATUS_CFG_ERR, core->cmdq_rptr, 0u);
+                break;
+            }
             core->perf_cycles += 1u;
-        } else if (opcode == (uint8_t)LITENPU_DESC_OP_TILE) {
+        } else if (opcode == (uint8_t)LP_HWD_DESC_OPCODE_TILE) {
             uint32_t hw_err = 0u, cyc = 0u;
             int rc = litenpu_mock_exec_tile_desc(
                 &core->tile_state, &core->caps, core_id, &desc,
@@ -508,7 +555,7 @@ static void mock_step_cmdq(mock_ctx_t *ctx, uint32_t core_id)
         }
 
         core->cmdq_rptr += 1u;
-        if ((desc.addr_space_cfg & LITENPU_W15_IRQ_FENCE) != 0u) {
+        if (lp_hwd_get_addr_space_cfg_irq_fence(desc.addr_space_cfg) != 0u) {
             core->cmdq_completed_seq += 1u;
             core->irq_status         |= LITENPU_IRQ_FENCE_DONE;
         }
@@ -798,7 +845,7 @@ static void mock_reg_write32(void *bctx, uint32_t core_id, uint32_t reg_offset, 
                     core->irq_status |= LITENPU_IRQ_ERR_HALT;
                 } else {
                     core->status = LITENPU_STATUS_DONE;
-                    if ((core->single_desc.addr_space_cfg & LITENPU_W15_IRQ_FENCE) != 0u) {
+                    if (lp_hwd_get_addr_space_cfg_irq_fence(core->single_desc.addr_space_cfg) != 0u) {
                         core->irq_status |= LITENPU_IRQ_FENCE_DONE;
                     }
                 }

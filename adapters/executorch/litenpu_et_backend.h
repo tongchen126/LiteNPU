@@ -5,7 +5,23 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * C++17 ExecuTorch BackendInterface adapter (`litenpu::executorch::LiteNPUBackend`)
- * built on the L4 `litenpu_delegate_*` / `litenpu_session_*` C API.
+ * built only on the public `litenpu.h` immutable-model / `litenpu_context_t` C API.
+ *
+ * Concurrency model (ADR-0007 / ADR-0013):
+ *   - one immutable `litenpu_model_t` (and its `litenpu_device_t`) is shared by the
+ *     backend handle;
+ *   - each calling thread lazily owns one private `litenpu_context_t` for this handle
+ *     (created once per thread/handle and reused across requests; no context is shared
+ *     concurrently and no framework session is created per execute);
+ *   - `litenpu_context_t` remains caller-serialized with deterministic same-context
+ *     `LITENPU_ERR_BUSY` semantics for in-flight async submissions.
+ *
+ * The handle mutex only protects last_error/last_stats and the context registry; it is
+ * never held across an inference execution. Tensor views use fixed stack buffers
+ * (bounded by `kMaxIoViews`) for the common arity; models with more inputs/outputs get
+ * per-context, handle-owned view buffers sized from model IO metadata when the context
+ * is created (at init for the primary context, lazily per calling thread thereafter) and
+ * reused across executes, so no per-request O(IO) heap allocation occurs.
  * Compiles cleanly standalone or against upstream ExecuTorch headers when
  * `EXECUTORCH_HEADER_AVAILABLE` is defined.
  */
@@ -31,6 +47,11 @@
 namespace litenpu {
 namespace executorch {
 
+/* Inline stack view capacity for the common per-side arity. Models with more inputs or
+ * outputs on a side use per-context handle-owned buffers allocated once at context
+ * creation from model IO metadata (never per execute). */
+constexpr uint32_t kMaxIoViews = 16u;
+
 enum class ScalarType : uint8_t {
     Byte     = 0,  /* uint8 */
     Char     = 1,  /* int8 */
@@ -42,6 +63,12 @@ enum class ScalarType : uint8_t {
     Unknown  = 255
 };
 
+/*
+ * Adapter tensor view. Fields map 1:1 to the public `litenpu_tensor_view_t`:
+ * `data` or (`bo`, `bo_offset`) backing storage, `layout` RAW/LOGICAL pass-through,
+ * and `scale`/`zero_point` preserved for RAW quantized / INT32 views. The additive
+ * `bo`/`bo_offset` fields are appended to preserve existing positional initialization.
+ */
 struct TensorView {
     void              *data{nullptr};
     ScalarType         dtype{ScalarType::Char};
@@ -51,6 +78,8 @@ struct TensorView {
     int64_t            byte_strides[LITENPU_TENSOR_MAX_DIMS]{0};
     float              scale{0.0f};
     int32_t            zero_point{0};
+    litenpu_bo_t      *bo{nullptr};
+    uint64_t           bo_offset{0};
 };
 
 struct CompileSpec {
@@ -77,12 +106,47 @@ struct EValueSpan {
     bool              empty() const noexcept { return count == 0; }
 };
 
+/* Per-context handle-owned conversion buffers. `in_views`/`out_views` are created only
+ * when a side exceeds `kMaxIoViews`; `et_views` only when total IO exceeds the inline
+ * 2*kMaxIoViews wrapper stack capacity. All are allocated once when the context is
+ * created and freed with this record on handle destroy/context failure cleanup. */
+struct ContextRecord {
+    litenpu_context_t     *ctx{nullptr};
+    litenpu_tensor_view_t *in_views{nullptr};
+    litenpu_tensor_view_t *out_views{nullptr};
+    TensorView            *et_views{nullptr};
+
+    ContextRecord() noexcept = default;
+    ~ContextRecord() noexcept
+    {
+        delete[] in_views;
+        delete[] out_views;
+        delete[] et_views;
+    }
+
+    ContextRecord(const ContextRecord &) = delete;
+    ContextRecord &operator=(const ContextRecord &) = delete;
+};
+
 struct BackendHandle {
-    litenpu_delegate_t *delegate{nullptr};
+    litenpu_device_t *device{nullptr};
+    litenpu_model_t  *model{nullptr};
+    litenpu_fallback_policy_t fallback_policy{LITENPU_FALLBACK_DISABLED};
+    litenpu_context_cfg_t context_cfg{};
     uint32_t            num_inputs{0};
     uint32_t            num_outputs{0};
+    /* Unique handle generation used by the per-thread context cache so a recycled
+     * handle address can never alias a stale thread-cached context pointer. */
+    uint32_t            handle_id{0};
+    /* Handle-owned registry of all execution contexts (and their view buffers) created
+     * for this model. Destroyed only by LiteNPUBackend::destroy() after caller threads
+     * have joined. */
+    ContextRecord     **contexts{nullptr};
+    uint32_t            num_contexts{0};
+    uint32_t            context_cap{0};
     litenpu_run_stats_t last_stats{};
     std::string         last_error;
+    bool                auto_cpu_fallback_reported{false};
     /* Use pthread_mutex_t directly so RV32IMA musl builds stay libstdc++-free. */
     mutable pthread_mutex_t mu{};
 
@@ -132,6 +196,41 @@ public:
         const EValueSpan    &inputs,
         const EValueSpan    &outputs,
         litenpu_run_stats_t *stats_out = nullptr) const;
+
+    /* Optional pure-HW async / batch entry points on the per-thread context. The async
+     * handle is owned by the calling thread's context; poll/wait/cancel must be issued
+     * from that same caller-serialized context (or callers use distinct contexts). */
+    int execute_async(
+        BackendHandle          *handle,
+        const EValueSpan       &args,
+        litenpu_async_handle_t *async_handle_out) const;
+
+    int execute_async(
+        BackendHandle          *handle,
+        const EValueSpan       &inputs,
+        const EValueSpan       &outputs,
+        litenpu_async_handle_t *async_handle_out) const;
+
+    int poll(
+        BackendHandle                *handle,
+        litenpu_async_handle_t        async_handle) const;
+
+    int wait(
+        BackendHandle                *handle,
+        litenpu_async_handle_t        async_handle,
+        uint32_t                      timeout_ms,
+        litenpu_run_stats_t          *stats_out = nullptr) const;
+
+    int cancel(
+        BackendHandle                *handle,
+        litenpu_async_handle_t        async_handle) const;
+
+    int execute_batch(
+        BackendHandle               *handle,
+        const litenpu_batch_item_t  *items,
+        uint32_t                     num_items,
+        uint32_t                     flags,
+        litenpu_run_stats_t         *stats_out = nullptr) const;
 
     void destroy(BackendHandle *handle) const noexcept;
 

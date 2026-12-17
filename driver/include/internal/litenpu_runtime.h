@@ -60,6 +60,23 @@ extern "C" {
 #define LITENPU_RT_MAX_STATIC_IO 16u
 #endif
 
+/*
+ * Borrowed per-execution slot BO overrides (direct-IO zero-copy bindings).
+ * `slot_bos[slot]` replaces the workspace/model BO lookup for that slot for the
+ * duration of one execution; the caller owns/lifetime-pins the BO and keeps the
+ * immutable workspace/model slot BOs untouched. Slots are only overridable for
+ * non-model-owned, non-ONCHIP slots below `LITENPU_RT_MAX_SLOTS`.
+ * `skip_sync_mask` bit `slot` suppresses range-sync plans for exact-boundary
+ * caller BOs (for example a coherent shared-memory direct output).
+ */
+typedef struct {
+    litenpu_bo_t *slot_bos[LITENPU_RT_MAX_SLOTS];
+    /* Plan logical slot offset where the borrowed BO starts (caller BO maps
+     * to `[slot_offsets[slot], slot_offsets[slot] + bo->size_bytes)`). */
+    uint64_t      slot_offsets[LITENPU_RT_MAX_SLOTS];
+    uint32_t      skip_sync_mask;
+} litenpu_rt_slot_overrides_t;
+
 /* Per-Slot Runtime Metadata & BO Ownership ----------------------------------------------------- */
 
 typedef struct {
@@ -287,11 +304,24 @@ const litenpu_rt_slot_t *litenpu_rt_workspace_get_slot(
     const litenpu_rt_workspace_t *ws,
     uint32_t                      slot);
 
+void litenpu_rt_slot_overrides_init(litenpu_rt_slot_overrides_t *overrides);
+bool litenpu_rt_slot_overrides_any(const litenpu_rt_slot_overrides_t *overrides);
+uint64_t litenpu_rt_slot_override_offset(
+    const litenpu_rt_slot_overrides_t *overrides,
+    uint32_t                           slot);
+
 /* Unified slot BO/host/address lookup across model and workspace ownership. */
 litenpu_bo_t *litenpu_rt_slot_bo(
     const litenpu_rt_model_t     *model,
     const litenpu_rt_workspace_t *ws,
     uint32_t                      slot);
+
+/* Override-aware slot BO lookup; NULL `overrides` is identical to `litenpu_rt_slot_bo`. */
+litenpu_bo_t *litenpu_rt_slot_bo_ex(
+    const litenpu_rt_model_t             *model,
+    const litenpu_rt_workspace_t         *ws,
+    uint32_t                              slot,
+    const litenpu_rt_slot_overrides_t    *overrides);
 void *litenpu_rt_workspace_slot_host_ptr(
     const litenpu_rt_workspace_t *ws,
     uint32_t                      slot);
@@ -306,6 +336,12 @@ int litenpu_rt_workspace_get_slot_binding(
     const litenpu_rt_workspace_t *ws,
     uint32_t                      slot,
     lp_slot_binding_t            *out);
+int litenpu_rt_workspace_get_slot_binding_ex(
+    const litenpu_rt_model_t             *model,
+    const litenpu_rt_workspace_t         *ws,
+    uint32_t                              slot,
+    const litenpu_rt_slot_overrides_t    *overrides,
+    lp_slot_binding_t                    *out);
 
 /*
  * Build `model->slot_count` per-slot bindings in canonical slot order:
@@ -319,6 +355,13 @@ int litenpu_rt_workspace_get_slot_bindings(
     lp_slot_binding_t            *out_bindings,
     uint32_t                      binding_capacity,
     uint32_t                     *binding_count_out);
+int litenpu_rt_workspace_get_slot_bindings_ex(
+    const litenpu_rt_model_t             *model,
+    const litenpu_rt_workspace_t         *ws,
+    const litenpu_rt_slot_overrides_t    *overrides,
+    lp_slot_binding_t                    *out_bindings,
+    uint32_t                              binding_capacity,
+    uint32_t                             *binding_count_out);
 
 /*
  * Build scheduler `litenpu_binding_table_t` from valid slot BOs via
@@ -328,6 +371,11 @@ int litenpu_rt_workspace_build_binding_table(
     const litenpu_rt_model_t     *model,
     const litenpu_rt_workspace_t *ws,
     litenpu_binding_table_t      *bt_out);
+int litenpu_rt_workspace_build_binding_table_ex(
+    const litenpu_rt_model_t             *model,
+    const litenpu_rt_workspace_t         *ws,
+    const litenpu_rt_slot_overrides_t    *overrides,
+    litenpu_binding_table_t              *bt_out);
 
 /*
  * Copy `model->loaded.templates_raw` into `out_bytes` (or workspace scratch when
@@ -345,6 +393,12 @@ int litenpu_rt_workspace_prepare_templates(
     litenpu_rt_workspace_t       *ws,
     uint8_t                      *out_bytes,
     uint32_t                     *out_len);
+int litenpu_rt_workspace_prepare_templates_ex(
+    const litenpu_rt_model_t             *model,
+    litenpu_rt_workspace_t               *ws,
+    const litenpu_rt_slot_overrides_t    *overrides,
+    uint8_t                              *out_bytes,
+    uint32_t                             *out_len);
 
 /* Session Bridge (defined in `litenpu_session.c`) ---------------------------------------------- */
 

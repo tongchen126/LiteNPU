@@ -37,6 +37,7 @@ from litenpu.common import (
 from litenpu.compiler import (
     GoldenTileEmulator,
     compile_onnx_to_package,
+    plan_schema as ps,
     quantize_input_nchw_to_nhwc,
 )
 from litenpu.driver import (
@@ -225,6 +226,52 @@ def _compile_host_c_binary(
     return bin_path
 
 
+def _build_large_streaming_gemm_chain_model() -> onnx.ModelProto:
+    """Build a 4-layer INT8 GEMM chain whose v6 plan emits 2,880 descriptor templates at max_k_chunk=16."""
+    rng = np.random.default_rng(20261217)
+    m_rows = 96
+    layers = [
+        (320, 128, 0.045, -2),
+        (128, 128, 0.045, -2),
+        (128, 256, 0.045, -2),
+        (256, 128, 0.05, 0),
+    ]
+    b = OnnxQDQGraphBuilder("p6_large_stream_chain", act_dtype=DType.INT8)
+    inp = b.qdq("X", "in", 0.04, -3)
+    for idx, (k_dim, n_out, out_scale, out_zp) in enumerate(layers):
+        tag = f"g{idx}"
+        w_fp = (rng.standard_normal((k_dim, n_out)) * 0.15).astype(np.float32)
+        sc_w = np.maximum(np.max(np.abs(w_fp), axis=0) / 110.0, 1e-4).astype(np.float32)
+        zp_w = np.zeros((n_out,), dtype=np.int8)
+        w_q = np.clip(np.rint(w_fp / sc_w[None, :]), -127, 127).astype(np.int8)
+        b.nodes.append(helper.make_node(
+            "DequantizeLinear",
+            [
+                b.const(f"{tag}_wq", w_q),
+                b.const(f"{tag}_ws", sc_w),
+                b.const(f"{tag}_wz", zp_w),
+            ],
+            [f"{tag}_wdq"],
+            axis=1,
+        ))
+        bias = b.const(
+            f"{tag}_bias",
+            (rng.standard_normal((n_out,)) * 0.05).astype(np.float32),
+        )
+        b.nodes.append(helper.make_node("Gemm", [inp, f"{tag}_wdq", bias], [f"{tag}_mm"]))
+        inp = b.qdq(f"{tag}_mm", tag, out_scale, out_zp)
+    graph = helper.make_graph(
+        b.nodes,
+        "p6_large_stream_chain",
+        [helper.make_tensor_value_info("X", TensorProto.FLOAT, [m_rows, layers[0][0]])],
+        [helper.make_tensor_value_info(inp, TensorProto.FLOAT, [m_rows, layers[-1][1]])],
+        initializer=b.inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 21)])
+    onnx.checker.check_model(model)
+    return model
+
+
 # 1. >2,500-Descriptor Large-Graph Streaming Test C Harness ----------------------------------------
 
 _LARGE_GRAPH_STREAMING_C = r"""
@@ -233,337 +280,178 @@ _LARGE_GRAPH_STREAMING_C = r"""
 #include <stdlib.h>
 #include <string.h>
 
-#include "litenpu_cmd_builder.h"
 #include "litenpu_driver.h"
-#include "litenpu_scheduler.h"
+#include "litenpu_runner.h"
 
-static void fill_pattern_i8(int8_t *dst, size_t n, uint32_t seed)
+static uint8_t *read_file_bytes(const char *path, size_t *len_out)
 {
-    uint32_t x = seed;
-    size_t i;
-    for (i = 0u; i < n; ++i) {
-        x = x * 1664525u + 1013904223u;
-        dst[i] = (int8_t)(((int32_t)((x >> 24) & 0x3Fu)) - 32);
+    FILE *fp = fopen(path, "rb");
+    long sz;
+    uint8_t *buf;
+    *len_out = 0u;
+    if (fp == NULL) {
+        return NULL;
     }
+    if (fseek(fp, 0L, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    sz = ftell(fp);
+    if (sz < 0L) {
+        fclose(fp);
+        return NULL;
+    }
+    rewind(fp);
+    buf = (uint8_t *)malloc((size_t)sz > 0u ? (size_t)sz : 1u);
+    if (buf == NULL) {
+        fclose(fp);
+        return NULL;
+    }
+    if (sz > 0L && fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    *len_out = (size_t)sz;
+    return buf;
 }
 
-static int run_large_chain_for_ring_order(uint8_t ring_order)
+static int run_large_chain_for_ring_order(
+    uint8_t ring_order,
+    const uint8_t *pkg, size_t pkg_len,
+    const uint8_t *in_buf, size_t in_len,
+    const uint8_t *gold_buf, size_t gold_len,
+    uint32_t expected_descs)
 {
-    /* 3 chained INT8 GEMMs -> 8*8*20 + 8*8*8 + 8*16*8 = 2816 tile descriptors (> 2500). */
-    const uint32_t M  = 128u;
-    const uint32_t K1 = 320u;
-    const uint32_t N1 = 128u;
-    const uint32_t K2 = 128u;
-    const uint32_t N2 = 128u;
-    const uint32_t K3 = 128u;
-    const uint32_t N3 = 256u;
-
     litenpu_device_cfg_t dcfg;
     litenpu_device_t *dev = NULL;
-    litenpu_core_caps_t caps;
-    litenpu_bo_t *w_bo = NULL;
-    litenpu_bo_t *epi_bo = NULL;
-    litenpu_bo_t *arena_bo = NULL;
-    litenpu_hw_tile_desc_t *descs = NULL;
-    litenpu_cmd_graph_t graph;
-    litenpu_cmd_builder_t bld;
-    litenpu_binding_table_t bt;
-    litenpu_submit_opts_t sopts;
-    litenpu_fence_t fence;
-
-    int8_t *x_raw = NULL;
-    int8_t *w1_raw = NULL, *w2_raw = NULL, *w3_raw = NULL;
-    int8_t *cpu_h1 = NULL, *cpu_h2 = NULL, *cpu_out = NULL;
-    int32_t *col_sum1 = NULL, *col_sum2 = NULL, *col_sum3 = NULL;
-    int32_t *bias1 = NULL, *bias2 = NULL, *bias3 = NULL;
-    int32_t *mult1 = NULL, *mult2 = NULL, *mult3 = NULL;
-    uint8_t *rsh1 = NULL, *rsh2 = NULL, *rsh3 = NULL;
-    int8_t *wzp1 = NULL, *wzp2 = NULL, *wzp3 = NULL;
-
-    uint64_t w1_sz, w2_sz, w3_sz, w_tot;
-    uint64_t e1_sz, e2_sz, e3_sz, e_tot;
-    uint64_t w1_off, w2_off, w3_off;
-    uint64_t e1_off, e2_off, e3_off;
-    uint64_t x_off, h1_off, h2_off, out_off, arena_tot;
-    uint8_t *w_ptr, *e_ptr, *a_ptr;
-    uint32_t i;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_runner_t *runner = NULL;
+    litenpu_runner_in_t in_desc;
+    litenpu_runner_out_t out_desc;
+    litenpu_io_info_t in_info, out_info;
+    litenpu_run_stats_t stats;
+    uint8_t *out_buf = NULL;
+    uint32_t mismatches = 0u;
+    uint32_t max_diff = 0u;
+    size_t i;
     int rc = 1;
 
     litenpu_device_cfg_init_default(&dcfg);
     dcfg.cmdq_ring_order = ring_order;
-    if (litenpu_open_uri("mock://?cores=1&features=0xf&onchip_kb=64", &dcfg, &dev) != LITENPU_OK) {
+    if (litenpu_open_uri("mock://?cores=1&features=0xf&onchip_kb=0", &dcfg, &dev) != LITENPU_OK ||
+        dev == NULL) {
         fprintf(stderr, "FAIL: open_uri ring_order=%u\n", (unsigned)ring_order);
         return 10;
     }
-    if (litenpu_get_core_caps(dev, 0u, &caps) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: get_core_caps\n");
+    memset(&in_info, 0, sizeof(in_info));
+    memset(&out_info, 0, sizeof(out_info));
+    litenpu_runner_cfg_init_default(&rcfg);
+    rc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner);
+    if (rc != LITENPU_OK || runner == NULL) {
+        fprintf(stderr, "FAIL: runner_create ring_order=%u rc=%d\n", (unsigned)ring_order, rc);
         goto cleanup;
     }
-
-    w1_sz = LITENPU_PAD64(litenpu_packed_weights_i8_bytes(&caps, N1, K1));
-    w2_sz = LITENPU_PAD64(litenpu_packed_weights_i8_bytes(&caps, N2, K2));
-    w3_sz = LITENPU_PAD64(litenpu_packed_weights_i8_bytes(&caps, N3, K3));
-    w1_off = 0ULL;
-    w2_off = w1_off + w1_sz;
-    w3_off = w2_off + w2_sz;
-    w_tot  = w3_off + w3_sz;
-
-    e1_sz = LITENPU_PAD64(litenpu_packed_epilogue_bytes(&caps, N1, true));
-    e2_sz = LITENPU_PAD64(litenpu_packed_epilogue_bytes(&caps, N2, true));
-    e3_sz = LITENPU_PAD64(litenpu_packed_epilogue_bytes(&caps, N3, true));
-    e1_off = 0ULL;
-    e2_off = e1_off + e1_sz;
-    e3_off = e2_off + e2_sz;
-    e_tot  = e3_off + e3_sz;
-
-    x_off   = 0ULL;
-    h1_off  = x_off   + LITENPU_PAD64((uint64_t)M * K1);
-    h2_off  = h1_off  + LITENPU_PAD64((uint64_t)M * N1);
-    out_off = h2_off  + LITENPU_PAD64((uint64_t)M * N2);
-    arena_tot = out_off + LITENPU_PAD64((uint64_t)M * N3);
-
-    if (litenpu_bo_alloc(dev, LITENPU_BO_WEIGHTS, w_tot, &w_bo) != LITENPU_OK ||
-        litenpu_bo_alloc(dev, LITENPU_BO_LUT, e_tot, &epi_bo) != LITENPU_OK ||
-        litenpu_bo_alloc(dev, LITENPU_BO_ARENA, arena_tot, &arena_bo) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: bo_alloc\n");
+    if (litenpu_runner_num_inputs(runner) != 1u || litenpu_runner_num_outputs(runner) != 1u ||
+        litenpu_runner_get_input_info(runner, 0u, &in_info) != LITENPU_OK ||
+        litenpu_runner_get_output_info(runner, 0u, &out_info) != LITENPU_OK ||
+        in_info.byte_size != (uint32_t)in_len ||
+        out_info.byte_size != (uint32_t)gold_len ||
+        !litenpu_runner_is_pure_hw_single_seg(runner)) {
+        fprintf(stderr, "FAIL: runner metadata ring_order=%u in=%u/%zu out=%u/%zu pure=%u\n",
+                (unsigned)ring_order, in_info.byte_size, in_len,
+                out_info.byte_size, gold_len,
+                litenpu_runner_is_pure_hw_single_seg(runner) ? 1u : 0u);
         goto cleanup;
     }
-
-    x_raw   = (int8_t *)calloc((size_t)M * K1, 1u);
-    w1_raw  = (int8_t *)calloc((size_t)N1 * K1, 1u);
-    w2_raw  = (int8_t *)calloc((size_t)N2 * K2, 1u);
-    w3_raw  = (int8_t *)calloc((size_t)N3 * K3, 1u);
-    cpu_h1  = (int8_t *)calloc((size_t)M * N1, 1u);
-    cpu_h2  = (int8_t *)calloc((size_t)M * N2, 1u);
-    cpu_out = (int8_t *)calloc((size_t)M * N3, 1u);
-
-    col_sum1 = (int32_t *)calloc(N1, sizeof(int32_t));
-    col_sum2 = (int32_t *)calloc(N2, sizeof(int32_t));
-    col_sum3 = (int32_t *)calloc(N3, sizeof(int32_t));
-    bias1 = (int32_t *)calloc(N1, sizeof(int32_t));
-    bias2 = (int32_t *)calloc(N2, sizeof(int32_t));
-    bias3 = (int32_t *)calloc(N3, sizeof(int32_t));
-    mult1 = (int32_t *)calloc(N1, sizeof(int32_t));
-    mult2 = (int32_t *)calloc(N2, sizeof(int32_t));
-    mult3 = (int32_t *)calloc(N3, sizeof(int32_t));
-    rsh1 = (uint8_t *)calloc(N1, 1u);
-    rsh2 = (uint8_t *)calloc(N2, 1u);
-    rsh3 = (uint8_t *)calloc(N3, 1u);
-    wzp1 = (int8_t *)calloc(N1, 1u);
-    wzp2 = (int8_t *)calloc(N2, 1u);
-    wzp3 = (int8_t *)calloc(N3, 1u);
-    descs = (litenpu_hw_tile_desc_t *)calloc(4096u, sizeof(litenpu_hw_tile_desc_t));
-
-    if (!x_raw || !w1_raw || !w2_raw || !w3_raw || !cpu_h1 || !cpu_h2 || !cpu_out ||
-        !col_sum1 || !col_sum2 || !col_sum3 || !bias1 || !bias2 || !bias3 ||
-        !mult1 || !mult2 || !mult3 || !rsh1 || !rsh2 || !rsh3 ||
-        !wzp1 || !wzp2 || !wzp3 || !descs) {
-        fprintf(stderr, "FAIL: host calloc\n");
+    out_buf = (uint8_t *)calloc(gold_len > 0u ? gold_len : 1u, 1u);
+    if (out_buf == NULL) {
+        fprintf(stderr, "FAIL: calloc ring_order=%u\n", (unsigned)ring_order);
         goto cleanup;
     }
-
-    fill_pattern_i8(x_raw,  (size_t)M * K1, 0x101u + ring_order);
-    fill_pattern_i8(w1_raw, (size_t)N1 * K1, 0x202u + ring_order);
-    fill_pattern_i8(w2_raw, (size_t)N2 * K2, 0x303u + ring_order);
-    fill_pattern_i8(w3_raw, (size_t)N3 * K3, 0x404u + ring_order);
-
-    for (i = 0u; i < N1; ++i) {
-        bias1[i] = (int32_t)(i % 19u) - 9;
-        (void)litenpu_quantize_multiplier_f32(0.0045f + 0.0001f * (float)(i % 7u), &mult1[i], &rsh1[i]);
-    }
-    for (i = 0u; i < N2; ++i) {
-        bias2[i] = (int32_t)(i % 17u) - 8;
-        (void)litenpu_quantize_multiplier_f32(0.0065f + 0.0001f * (float)(i % 5u), &mult2[i], &rsh2[i]);
-    }
-    for (i = 0u; i < N3; ++i) {
-        bias3[i] = (int32_t)(i % 23u) - 11;
-        (void)litenpu_quantize_multiplier_f32(0.0055f + 0.0001f * (float)(i % 9u), &mult3[i], &rsh3[i]);
-    }
-
-    w_ptr = (uint8_t *)litenpu_bo_host_ptr(w_bo);
-    e_ptr = (uint8_t *)litenpu_bo_host_ptr(epi_bo);
-    a_ptr = (uint8_t *)litenpu_bo_host_ptr(arena_bo);
-
-    if (litenpu_pack_weights_i8(&caps, w1_raw, N1, K1, w_ptr + w1_off, w1_sz, col_sum1) != LITENPU_OK ||
-        litenpu_pack_weights_i8(&caps, w2_raw, N2, K2, w_ptr + w2_off, w2_sz, col_sum2) != LITENPU_OK ||
-        litenpu_pack_weights_i8(&caps, w3_raw, N3, K3, w_ptr + w3_off, w3_sz, col_sum3) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: pack_weights_i8\n");
+    memset(&stats, 0, sizeof(stats));
+    in_desc.data = in_buf;
+    in_desc.byte_size = (uint32_t)in_len;
+    in_desc.bo_opt = NULL;
+    out_desc.data = out_buf;
+    out_desc.byte_size = (uint32_t)gold_len;
+    out_desc.bo_opt = NULL;
+    rc = litenpu_runner_run_multi(runner, &in_desc, 1u, &out_desc, 1u, &stats);
+    if (rc != LITENPU_OK) {
+        fprintf(stderr, "FAIL: runner_run ring_order=%u descs=%u rc=%d\n",
+                (unsigned)ring_order, (unsigned)expected_descs, rc);
         goto cleanup;
     }
-
-    if (litenpu_pack_epilogue(&caps, bias1, mult1, rsh1, wzp1, N1, true, e_ptr + e1_off, e1_sz) != LITENPU_OK ||
-        litenpu_pack_epilogue(&caps, bias2, mult2, rsh2, wzp2, N2, true, e_ptr + e2_off, e2_sz) != LITENPU_OK ||
-        litenpu_pack_epilogue(&caps, bias3, mult3, rsh3, wzp3, N3, true, e_ptr + e3_off, e3_sz) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: pack_epilogue\n");
+    if (stats.hw_cycles == 0ULL || stats.total_layers == 0u ||
+        stats.hw_layers != stats.total_layers || stats.cpu_fallback_layers != 0u) {
+        fprintf(stderr, "FAIL: stats ring_order=%u layers=%u hw=%u cpu=%u cycles=%llu\n",
+                (unsigned)ring_order, stats.total_layers, stats.hw_layers,
+                stats.cpu_fallback_layers, (unsigned long long)stats.hw_cycles);
         goto cleanup;
     }
-
-    memcpy(a_ptr + x_off, x_raw, (size_t)M * K1);
-
-    if (litenpu_bo_sync(dev, w_bo, LITENPU_SYNC_TO_DEV) != LITENPU_OK ||
-        litenpu_bo_sync(dev, epi_bo, LITENPU_SYNC_TO_DEV) != LITENPU_OK ||
-        litenpu_bo_sync(dev, arena_bo, LITENPU_SYNC_TO_DEV) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: bo_sync TO_DEV\n");
-        goto cleanup;
-    }
-
-    if (litenpu_cmd_graph_init(&graph, descs, 4096u, NULL, 0u) != LITENPU_OK ||
-        litenpu_cmd_builder_init_graph(&bld, &caps, &graph) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: cmd_graph/builder init\n");
-        goto cleanup;
-    }
-    litenpu_cmd_builder_set_max_k_chunk(&bld, 16u);
-
-    {
-        litenpu_gemm_params_t g1, g2, g3;
-        memset(&g1, 0, sizeof(g1));
-        g1.input = litenpu_ptr_ref(LITENPU_SPACE_ARENA, x_off);
-        g1.weights = litenpu_ptr_ref(LITENPU_SPACE_WEIGHTS, w1_off);
-        g1.epilogue = litenpu_ptr_ref(LITENPU_SPACE_LUT, e1_off);
-        g1.output = litenpu_ptr_ref(LITENPU_SPACE_ARENA, h1_off);
-        g1.m = M; g1.n = N1; g1.k = K1;
-        g1.in_dtype = LITENPU_DTYPE_INT8; g1.w_dtype = LITENPU_DTYPE_INT8; g1.out_dtype = LITENPU_DTYPE_INT8;
-        g1.out_zp = -128; g1.clamp_min = -128; g1.clamp_max = 127;
-        g1.per_channel = true;
-
-        memset(&g2, 0, sizeof(g2));
-        g2.input = litenpu_ptr_ref(LITENPU_SPACE_ARENA, h1_off);
-        g2.weights = litenpu_ptr_ref(LITENPU_SPACE_WEIGHTS, w2_off);
-        g2.epilogue = litenpu_ptr_ref(LITENPU_SPACE_LUT, e2_off);
-        g2.output = litenpu_ptr_ref(LITENPU_SPACE_ARENA, h2_off);
-        g2.m = M; g2.n = N2; g2.k = K2;
-        g2.in_dtype = LITENPU_DTYPE_INT8; g2.w_dtype = LITENPU_DTYPE_INT8; g2.out_dtype = LITENPU_DTYPE_INT8;
-        g2.out_zp = -128; g2.clamp_min = -128; g2.clamp_max = 127;
-        g2.per_channel = true;
-
-        memset(&g3, 0, sizeof(g3));
-        g3.input = litenpu_ptr_ref(LITENPU_SPACE_ARENA, h2_off);
-        g3.weights = litenpu_ptr_ref(LITENPU_SPACE_WEIGHTS, w3_off);
-        g3.epilogue = litenpu_ptr_ref(LITENPU_SPACE_LUT, e3_off);
-        g3.output = litenpu_ptr_ref(LITENPU_SPACE_ARENA, out_off);
-        g3.m = M; g3.n = N3; g3.k = K3;
-        g3.in_dtype = LITENPU_DTYPE_INT8; g3.w_dtype = LITENPU_DTYPE_INT8; g3.out_dtype = LITENPU_DTYPE_INT8;
-        g3.out_zp = 0; g3.clamp_min = -128; g3.clamp_max = 127;
-        g3.per_channel = true;
-
-        if (litenpu_emit_gemm(&bld, &g1) != LITENPU_OK ||
-            litenpu_emit_gemm(&bld, &g2) != LITENPU_OK ||
-            litenpu_emit_gemm(&bld, &g3) != LITENPU_OK ||
-            litenpu_cmd_graph_finalize(&graph, true) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: emit_gemm/finalize\n");
-            goto cleanup;
-        }
-    }
-
-    if (graph.num_descs <= 2500u) {
-        fprintf(stderr, "FAIL: expected >2500 descs, got %u\n", graph.num_descs);
-        goto cleanup;
-    }
-
-    litenpu_binding_init(&bt);
-    litenpu_binding_set_bo(&bt, LITENPU_SPACE_WEIGHTS, w_bo);
-    litenpu_binding_set_bo(&bt, LITENPU_SPACE_LUT, epi_bo);
-    litenpu_binding_set_bo(&bt, LITENPU_SPACE_ARENA, arena_bo);
-
-    litenpu_submit_opts_init_default(&sopts);
-    sopts.preferred_core = 0u;
-    if (litenpu_submit_graph(dev, &graph, &bt, &sopts, &fence) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: submit_graph ring_order=%u descs=%u\n", (unsigned)ring_order, graph.num_descs);
-        goto cleanup;
-    }
-    if (litenpu_wait(dev, fence, 10000u) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: wait ring_order=%u\n", (unsigned)ring_order);
-        goto cleanup;
-    }
-    if (litenpu_bo_sync(dev, arena_bo, LITENPU_SYNC_FROM_DEV) != LITENPU_OK) {
-        fprintf(stderr, "FAIL: bo_sync FROM_DEV\n");
-        goto cleanup;
-    }
-
-    /* Independent CPU reference execution for all 3 chained GEMMs */
-    {
-        litenpu_cpu_op_desc_t op1, op2, op3;
-        memset(&op1, 0, sizeof(op1));
-        op1.op_type = LITENPU_OP_GEMM; op1.caps = &caps;
-        op1.in1 = x_raw; op1.weights = w1_raw; op1.epilogue = e_ptr + e1_off; op1.out = cpu_h1;
-        op1.batch = 1u; op1.in_h = M; op1.in_w = 1u; op1.in_c = K1;
-        op1.out_h = M; op1.out_w = 1u; op1.out_c = N1;
-        op1.in1_dtype = LITENPU_DTYPE_INT8; op1.w_dtype = LITENPU_DTYPE_INT8; op1.out_dtype = LITENPU_DTYPE_INT8;
-        op1.out_zp = -128; op1.clamp_min = -128; op1.clamp_max = 127; op1.per_channel = true;
-
-        memset(&op2, 0, sizeof(op2));
-        op2.op_type = LITENPU_OP_GEMM; op2.caps = &caps;
-        op2.in1 = cpu_h1; op2.weights = w2_raw; op2.epilogue = e_ptr + e2_off; op2.out = cpu_h2;
-        op2.batch = 1u; op2.in_h = M; op2.in_w = 1u; op2.in_c = K2;
-        op2.out_h = M; op2.out_w = 1u; op2.out_c = N2;
-        op2.in1_dtype = LITENPU_DTYPE_INT8; op2.w_dtype = LITENPU_DTYPE_INT8; op2.out_dtype = LITENPU_DTYPE_INT8;
-        op2.out_zp = -128; op2.clamp_min = -128; op2.clamp_max = 127; op2.per_channel = true;
-
-        memset(&op3, 0, sizeof(op3));
-        op3.op_type = LITENPU_OP_GEMM; op3.caps = &caps;
-        op3.in1 = cpu_h2; op3.weights = w3_raw; op3.epilogue = e_ptr + e3_off; op3.out = cpu_out;
-        op3.batch = 1u; op3.in_h = M; op3.in_w = 1u; op3.in_c = K3;
-        op3.out_h = M; op3.out_w = 1u; op3.out_c = N3;
-        op3.in1_dtype = LITENPU_DTYPE_INT8; op3.w_dtype = LITENPU_DTYPE_INT8; op3.out_dtype = LITENPU_DTYPE_INT8;
-        op3.out_zp = 0; op3.clamp_min = -128; op3.clamp_max = 127; op3.per_channel = true;
-
-        if (litenpu_cpu_exec_op(&op1) != LITENPU_OK ||
-            litenpu_cpu_exec_op(&op2) != LITENPU_OK ||
-            litenpu_cpu_exec_op(&op3) != LITENPU_OK) {
-            fprintf(stderr, "FAIL: cpu_exec_op\n");
-            goto cleanup;
-        }
-    }
-
-    {
-        const int8_t *hw_out = (const int8_t *)(a_ptr + out_off);
-        uint32_t max_diff = 0u;
-        uint32_t mismatches = 0u;
-        size_t total_elems = (size_t)M * N3;
-        size_t idx;
-        for (idx = 0u; idx < total_elems; ++idx) {
-            int32_t d = (int32_t)hw_out[idx] - (int32_t)cpu_out[idx];
-            uint32_t ad = (uint32_t)(d < 0 ? -d : d);
-            if (ad > 0u) {
-                mismatches += 1u;
-                if (ad > max_diff) max_diff = ad;
+    for (i = 0u; i < gold_len; ++i) {
+        int32_t d = (int32_t)out_buf[i] - (int32_t)gold_buf[i];
+        uint32_t ad = (uint32_t)(d < 0 ? -d : d);
+        if (ad != 0u) {
+            mismatches += 1u;
+            if (ad > max_diff) {
+                max_diff = ad;
             }
         }
-        if (mismatches != 0u || max_diff != 0u) {
-            fprintf(stderr, "FAIL: 0-ULP mismatch ring_order=%u mismatches=%u max_diff=%u\n",
-                    (unsigned)ring_order, mismatches, max_diff);
-            goto cleanup;
-        }
-        printf("PASS ring_order=%u descs=%u elems=%zu max_abs_diff=0\n",
-               (unsigned)ring_order, graph.num_descs, total_elems);
     }
-
+    if (mismatches != 0u || max_diff != 0u) {
+        fprintf(stderr, "FAIL: 0-ULP mismatch ring_order=%u mismatches=%u max_diff=%u\n",
+                (unsigned)ring_order, mismatches, max_diff);
+        goto cleanup;
+    }
+    printf("PASS ring_order=%u descs=%u elems=%zu max_abs_diff=0\n",
+           (unsigned)ring_order, (unsigned)expected_descs, gold_len);
     rc = 0;
 
 cleanup:
-    free(x_raw); free(w1_raw); free(w2_raw); free(w3_raw);
-    free(cpu_h1); free(cpu_h2); free(cpu_out);
-    free(col_sum1); free(col_sum2); free(col_sum3);
-    free(bias1); free(bias2); free(bias3);
-    free(mult1); free(mult2); free(mult3);
-    free(rsh1); free(rsh2); free(rsh3);
-    free(wzp1); free(wzp2); free(wzp3);
-    free(descs);
-    if (arena_bo) litenpu_bo_free(dev, arena_bo);
-    if (epi_bo)   litenpu_bo_free(dev, epi_bo);
-    if (w_bo)     litenpu_bo_free(dev, w_bo);
-    if (dev)      litenpu_close(dev);
+    free(out_buf);
+    if (runner != NULL) {
+        litenpu_runner_destroy(runner);
+    }
+    if (dev != NULL) {
+        litenpu_close(dev);
+    }
     return rc;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    size_t pkg_len = 0u, in_len = 0u, gold_len = 0u;
+    uint8_t *pkg = NULL, *in_buf = NULL, *gold_buf = NULL;
+    uint32_t descs;
     int rc;
-    rc = run_large_chain_for_ring_order(10u);
-    if (rc != 0) return rc;
-    rc = run_large_chain_for_ring_order(5u);
-    if (rc != 0) return rc;
-    return 0;
+
+    if (argc != 5) {
+        fprintf(stderr, "Usage: %s <pkg> <in> <gold> <expected_descs>\n", argv[0]);
+        return 2;
+    }
+    pkg = read_file_bytes(argv[1], &pkg_len);
+    in_buf = read_file_bytes(argv[2], &in_len);
+    gold_buf = read_file_bytes(argv[3], &gold_len);
+    descs = (uint32_t)strtoul(argv[4], NULL, 10);
+    if (pkg == NULL || in_buf == NULL || gold_buf == NULL || descs <= 2500u) {
+        fprintf(stderr, "FAIL: fixture read/descs=%u\n", (unsigned)descs);
+        free(pkg);
+        free(in_buf);
+        free(gold_buf);
+        return 3;
+    }
+    rc = run_large_chain_for_ring_order(
+        10u, pkg, pkg_len, in_buf, in_len, gold_buf, gold_len, descs);
+    if (rc == 0) {
+        rc = run_large_chain_for_ring_order(
+            5u, pkg, pkg_len, in_buf, in_len, gold_buf, gold_len, descs);
+    }
+    free(pkg);
+    free(in_buf);
+    free(gold_buf);
+    return rc;
 }
 """
 
@@ -2334,12 +2222,45 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             cls._tmp_dir.cleanup()
 
     def test_01_large_graph_streaming_1023_and_31_slot_ring_asan_ubsan(self) -> None:
-        """Stream >2,500-desc GEMM chain on ring_order=10 (1023) & ring_order=5 (31) with 0-ULP under ASAN+UBSAN."""
+        """Stream >2,500-desc v6 GEMM chain package on ring_order=10 (1023) & ring_order=5 (31) with 0-ULP under ASAN+UBSAN."""
         work = self._work_root / "t1_large_ring"
         work.mkdir(parents=True, exist_ok=True)
+        model = _build_large_streaming_gemm_chain_model()
+        hw = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            features=HWFeature.FULL,
+            onchip_arena_bytes=0,
+        )
+        compiled = compile_onnx_to_package(model, hw_config=hw, max_k_chunk=16)
+        self.assertEqual(int(compiled.parsed.header.abi_version), 6)
+        template_count = int(compiled.parsed.plan_header.template_count)
+        self.assertGreater(template_count, 2500)
+        self.assertEqual(
+            [int(step.kind) for step in compiled.parsed.steps],
+            [int(ps.StepKind.COMPUTE_HW)] * 4,
+        )
+        rng = np.random.default_rng(20261218)
+        x_q = rng.integers(-64, 64, size=(96, 320), dtype=np.int8)
+        golden = np.asarray(
+            GoldenTileEmulator(compiled.pkg_bytes, hw_config=hw).run(x_q, max_k_chunk=16),
+            dtype=np.int8,
+        ).reshape(-1)
+        self.assertEqual(int(golden.size), 96 * 128)
+
+        pkg_path = work / "large_chain.pkg.bin"
+        in_path = work / "large_chain_in.bin"
+        gold_path = work / "large_chain_golden.bin"
+        pkg_path.write_bytes(compiled.pkg_bytes)
+        in_path.write_bytes(np.ascontiguousarray(x_q).tobytes())
+        gold_path.write_bytes(np.ascontiguousarray(golden).tobytes())
+
         src = work / "large_ring_test.c"
         src.write_text(_LARGE_GRAPH_STREAMING_C, encoding="utf-8")
-
         bin_path = _compile_host_c_binary(
             work,
             "large_ring_test_asan",
@@ -2347,7 +2268,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
             ["-fsanitize=address,undefined"],
         )
         proc = subprocess.run(
-            [str(bin_path)],
+            [str(bin_path), str(pkg_path), str(in_path), str(gold_path), str(template_count)],
             env=_sanitizer_env(),
             capture_output=True,
             text=True,
@@ -2362,6 +2283,7 @@ class TestV4DriverLinuxAndRunner(unittest.TestCase):
         )
         self.assertIn("PASS ring_order=10", proc.stdout)
         self.assertIn("PASS ring_order=5", proc.stdout)
+        self.assertIn(f"descs={template_count}", proc.stdout)
         self.assertIn("max_abs_diff=0", proc.stdout)
 
     def test_02_baremetal_auto_cpu_fallback_broad_models_0ulp(self) -> None:

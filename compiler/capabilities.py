@@ -865,6 +865,810 @@ def linear_needs_pointwise(layer: "LayerIR") -> bool:
     )
 
 
+# Partitioning Policy & ONNX Node Capability Rules ------------------------------------------------
+
+class FallbackPolicy(str, Enum):
+    """Partition fallback policy accepted by ORT/ET adapters (`auto` aliases `auto_cpu`)."""
+    DISABLED  = "disabled"
+    AUTO_CPU  = "auto_cpu"
+    FORCE_CPU = "force_cpu"
+
+
+FALLBACK_POLICY_CODES = MappingProxyType({
+    "auto_cpu":  0,
+    "auto":      0,
+    "disabled":  1,
+    "force_cpu": 2,
+})
+
+FALLBACK_POLICY_NAMES = MappingProxyType({
+    "auto_cpu":  "auto_cpu",
+    "auto":      "auto_cpu",
+    "disabled":  "disabled",
+    "force_cpu": "force_cpu",
+})
+
+
+def normalize_fallback_policy(policy: str | FallbackPolicy) -> str:
+    """Normalize a partition fallback policy (`auto` -> `auto_cpu`) or raise `ValueError`."""
+    key = policy.value if isinstance(policy, FallbackPolicy) else str(policy).strip().lower()
+    if key not in FALLBACK_POLICY_NAMES:
+        raise ValueError(
+            f"Unsupported fallback_policy={policy!r}; "
+            "expected 'disabled', 'auto_cpu', or 'force_cpu'."
+        )
+    return FALLBACK_POLICY_NAMES[key]
+
+
+def fallback_policy_code(policy: str | FallbackPolicy) -> int:
+    """Return the deterministic numeric policy code embedded in ETLT delegate headers."""
+    return FALLBACK_POLICY_CODES[normalize_fallback_policy(policy)]
+
+
+def allow_cpu_fallback(policy: str | FallbackPolicy) -> bool:
+    """Return True when `policy` permits compiler CPU-fallback layers in partitioned clusters."""
+    return normalize_fallback_policy(policy) != FallbackPolicy.DISABLED.value
+
+
+def requires_pure_hw_policy(policy: str | FallbackPolicy) -> bool:
+    """Return True when `policy` requires offloaded partitions to be 100% HW-accelerated."""
+    return not allow_cpu_fallback(policy)
+
+
+class OnnxOpKind(str, Enum):
+    """Framework-neutral ONNX operator capability class used by partitioners."""
+    BOUNDARY          = "boundary"
+    LINEAR            = "linear"
+    LOWBIT_LINEAR     = "lowbit_linear"
+    SPATIAL           = "spatial"
+    TRANSFORMER       = "transformer"
+    POINTWISE         = "pointwise"
+    FUSABLE_ACTIVATION = "fusable_activation"
+    FUSABLE_BIAS_ADD  = "fusable_bias_add"
+    BATCHNORM         = "batchnorm"
+    CPU_FALLBACK      = "cpu_fallback"
+
+
+@dataclass(frozen=True)
+class OnnxOpCapability:
+    """Single-source ONNX operator capability/constraint descriptor.
+
+    `required_features` is the baseline direct-HW feature requirement without CORE_BASE fusion.
+    `core_base_fusable` marks `Relu`/`Clip` epilogue and `Add` bias fusion candidates whose
+    concrete CORE_BASE fusion eligibility is decided by `core_base_can_fuse_op` using graph-local
+    `OnnxFusionContext` facts.  `allowed_modes`/`hw_modes` carry attribute-constraint metadata
+    (Resize/Pad mode) and `layout`/`shape_constraint`/`axis_constraint` document the canonical
+    compiler layout/shape/axis contract used by `onnx_op_partition_decision`/`onnx_axis_supported`.
+    """
+    op_name: str
+    kind: OnnxOpKind
+    required_features: HWFeature | None
+    hw_capable: bool
+    compiler_supported: bool = True
+    boundary_passthrough: bool = False
+    core_base_fusable: bool = False
+    layout: str = "NHWC"
+    shape_constraint: str = ""
+    axis_constraint: str = ""
+    allowed_modes: tuple[str, ...] = ()
+    hw_modes: tuple[str, ...] = ()
+    notes: str = ""
+
+
+def _onnx_cap(
+    op_name: str,
+    kind: OnnxOpKind,
+    required_features: HWFeature | None,
+    *,
+    hw_capable: bool = True,
+    boundary_passthrough: bool = False,
+    core_base_fusable: bool = False,
+    layout: str = "NHWC",
+    shape_constraint: str = "",
+    axis_constraint: str = "",
+    allowed_modes: tuple[str, ...] = (),
+    hw_modes: tuple[str, ...] = (),
+    notes: str = "",
+) -> OnnxOpCapability:
+    return OnnxOpCapability(
+        op_name=op_name,
+        kind=kind,
+        required_features=required_features,
+        hw_capable=hw_capable,
+        boundary_passthrough=boundary_passthrough,
+        core_base_fusable=core_base_fusable,
+        layout=layout,
+        shape_constraint=shape_constraint,
+        axis_constraint=axis_constraint,
+        allowed_modes=allowed_modes,
+        hw_modes=hw_modes,
+        notes=notes,
+    )
+
+
+_ONNX_NONLINEAR_OPS: tuple[str, ...] = (
+    "Sigmoid", "Tanh", "Erf", "LeakyRelu", "Elu", "Selu", "Celu", "HardSigmoid",
+    "HardSwish", "Gelu", "Softplus", "Mish", "Silu", "Swish", "Neg", "Abs", "Exp", "Log",
+    "Sqrt", "Reciprocal", "Cos", "Sin", "Floor", "Ceil", "Sign",
+)
+
+_ONNX_BOUNDARY_OP_NAMES: tuple[str, ...] = (
+    "Identity", "Dropout", "Cast", "Flatten", "Reshape", "Squeeze", "Unsqueeze",
+    "QuantizeLinear", "DequantizeLinear",
+)
+
+_ONNX_LINEAR_OP_NAMES: tuple[str, ...] = (
+    "Conv", "QLinearConv", "Gemm", "MatMul", "QLinearMatMul",
+)
+
+_ONNX_SPATIAL_POOL_OP_NAMES: tuple[str, ...] = (
+    "MaxPool", "AveragePool", "GlobalAveragePool", "GlobalMaxPool",
+    "QLinearAveragePool", "QLinearGlobalAveragePool",
+)
+
+_ONNX_TRANSFORMER_OP_NAMES: tuple[str, ...] = (
+    "LayerNormalization", "SimplifiedLayerNormalization", "RMSNormalization", "Softmax", "Transpose",
+)
+
+_ONNX_POINTWISE_OP_NAMES: tuple[str, ...] = (
+    "Mul", "Sub", "Div", "QLinearAdd", "QLinearMul", "QLinearSigmoid", "QLinearLeakyRelu",
+    "Concat", "QLinearConcat", "Slice", "Pad", "Resize", "Upsample", "Gather",
+    *_ONNX_NONLINEAR_OPS,
+)
+
+_ONNX_CPU_FALLBACK_OP_NAMES: tuple[str, ...] = (
+    "ConvTranspose", "QLinearConvTranspose", "GroupNormalization", "InstanceNormalization",
+    "ReduceMean", "ReduceMax", "ReduceMin", "ReduceSum", "Pow", "Where", "PRelu",
+    "DepthToSpace", "SpaceToDepth", "Split", "Expand", "Tile",
+)
+
+
+_ONNX_OP_CAPABILITY_LIST: tuple[OnnxOpCapability, ...] = (
+    *[
+        _onnx_cap(
+            op, OnnxOpKind.BOUNDARY, None, hw_capable=False, boundary_passthrough=True,
+            layout="passthrough", notes="Zero-cost layout/quant boundary op (metadata/alias).",
+        )
+        for op in _ONNX_BOUNDARY_OP_NAMES
+    ],
+    *[
+        _onnx_cap(
+            op, OnnxOpKind.LINEAR, HWFeature.CORE_BASE, layout="NHWC_canonical",
+            shape_constraint="2d_or_4d_conv_gemm",
+            notes="Base CORE_BASE GEMM/Conv2D; UINT8/W4 modifiers require POINTWISE/LOWBIT.",
+        )
+        for op in _ONNX_LINEAR_OP_NAMES
+    ],
+    _onnx_cap(
+        "MatMulNBits", OnnxOpKind.LOWBIT_LINEAR, HWFeature.LOWBIT, layout="NHWC_canonical",
+        shape_constraint="ops_params_group_quant", notes="W4A8 MatMulNBits requires LOWBIT.",
+    ),
+    *[
+        _onnx_cap(
+            op, OnnxOpKind.SPATIAL, HWFeature.SPATIAL2D, layout="NHWC_canonical",
+            shape_constraint="ceil_mode_0;avg_dilations_1",
+            notes="Spatial2D pooling requires SPATIAL2D (ceil_mode=0; AveragePool dilations=1).",
+        )
+        for op in _ONNX_SPATIAL_POOL_OP_NAMES
+    ],
+    *[
+        _onnx_cap(
+            op, OnnxOpKind.TRANSFORMER, HWFeature.TRANSFORMER,
+            layout="row_major_2d_or_batched",
+            axis_constraint="last_axis" if op != "Transpose" else "",
+            shape_constraint="last_axis" if op in (
+                "LayerNormalization", "SimplifiedLayerNormalization", "RMSNormalization", "Softmax"
+            ) else "2d_or_4d_swap",
+            notes="Transformer/NormReduce/Transpose HW path requires TRANSFORMER.",
+        )
+        for op in _ONNX_TRANSFORMER_OP_NAMES
+    ],
+    *[
+        _onnx_cap(
+            op, OnnxOpKind.POINTWISE, HWFeature.POINTWISE, layout="NHWC_canonical",
+            shape_constraint=(
+                "integer_scale_1_15" if op in ("Resize", "Upsample") else
+                ("constant_no_channel_pad" if op == "Pad" else
+                 ("nhwc_axis" if op in ("Concat", "Slice", "Gather") else ""))
+            ),
+            axis_constraint="nhwc_axis" if op == "Concat" else "",
+            allowed_modes=("nearest", "linear", "bilinear") if op in ("Resize", "Upsample") else (
+                ("constant", "edge", "reflect") if op == "Pad" else ()
+            ),
+            hw_modes=("nearest",) if op in ("Resize", "Upsample") else (
+                ("constant",) if op == "Pad" else ()
+            ),
+            notes="Pointwise/DMA2D op requires POINTWISE (and valid mode/axis constraints).",
+        )
+        for op in _ONNX_POINTWISE_OP_NAMES
+    ],
+    _onnx_cap(
+        "Relu", OnnxOpKind.FUSABLE_ACTIVATION, HWFeature.POINTWISE, core_base_fusable=True,
+        shape_constraint="epilogue_activation", notes=(
+            "Fuses into preceding Conv/Gemm/MatMul/MatMulNBits epilogue on CORE_BASE; "
+            "standalone lowers to LUT_ACT and requires POINTWISE."
+        ),
+    ),
+    _onnx_cap(
+        "Clip", OnnxOpKind.FUSABLE_ACTIVATION, HWFeature.POINTWISE, core_base_fusable=True,
+        shape_constraint="epilogue_activation", notes=(
+            "Fuses into preceding Conv/Gemm/MatMul/MatMulNBits epilogue on CORE_BASE; "
+            "standalone lowers to LUT_ACT and requires POINTWISE."
+        ),
+    ),
+    _onnx_cap(
+        "Add", OnnxOpKind.FUSABLE_BIAS_ADD, HWFeature.POINTWISE, core_base_fusable=True,
+        shape_constraint="elementwise_or_matmul_channel_bias", notes=(
+            "Constant channel-affine bias Add after MatMul/MatMulNBits fuses into GEMM on "
+            "CORE_BASE; standalone lowers to ELEMWISE_ADD/LUT_ACT and requires POINTWISE."
+        ),
+    ),
+    _onnx_cap(
+        "BatchNormalization", OnnxOpKind.BATCHNORM, HWFeature.POINTWISE,
+        shape_constraint="scalar_or_per_channel_affine", notes=(
+            "Folds into per-channel ELEMWISE_MUL+ADD or LUT_ACT; requires POINTWISE."
+        ),
+    ),
+    _onnx_cap(
+        "ArgMax", OnnxOpKind.CPU_FALLBACK, None, hw_capable=False, layout="NHWC_canonical",
+        axis_constraint="channel_axis",
+        notes="Compiler CPU-fallback layer; only channel axis (NCHW axis=1, else last) is supported.",
+    ),
+    *[
+        _onnx_cap(
+            op, OnnxOpKind.CPU_FALLBACK, None, hw_capable=False, layout="NHWC_canonical",
+            notes="Compiler CPU-fallback layer (no direct HW descriptor path).",
+        )
+        for op in _ONNX_CPU_FALLBACK_OP_NAMES
+    ],
+)
+
+ONNX_OP_CAPABILITIES = MappingProxyType({
+    cap.op_name: cap for cap in _ONNX_OP_CAPABILITY_LIST
+})
+ONNX_BOUNDARY_OPS = frozenset(
+    cap.op_name for cap in _ONNX_OP_CAPABILITY_LIST if cap.boundary_passthrough
+)
+ONNX_CPU_ONLY_OPS = frozenset(
+    cap.op_name for cap in _ONNX_OP_CAPABILITY_LIST if cap.kind is OnnxOpKind.CPU_FALLBACK
+)
+ONNX_SPATIAL_POOL_OPS = frozenset(
+    cap.op_name for cap in _ONNX_OP_CAPABILITY_LIST if cap.kind is OnnxOpKind.SPATIAL
+)
+ONNX_TRANSFORMER_OPS = frozenset(
+    cap.op_name for cap in _ONNX_OP_CAPABILITY_LIST if cap.kind is OnnxOpKind.TRANSFORMER
+)
+ONNX_POINTWISE_DMA_OPS = frozenset(
+    cap.op_name for cap in _ONNX_OP_CAPABILITY_LIST
+    if cap.kind in (
+        OnnxOpKind.POINTWISE, OnnxOpKind.FUSABLE_ACTIVATION, OnnxOpKind.FUSABLE_BIAS_ADD,
+    )
+)
+BOUNDARY_PASS_LAYER_OPS = frozenset({
+    int(OpType.NOP),
+    int(OpType.FLATTEN_RESHAPE),
+    int(OpType.QUANTIZE_INPUT),
+    int(OpType.DEQUANTIZE_OUTPUT),
+})
+
+_W4_DTYPE_CAPABLE_ONNX_OPS = frozenset({"Conv", "Gemm", "MatMul", "MatMulNBits"})
+_CORE_BASE_EPILOGUE_PRODUCERS = frozenset({"Conv", "Gemm", "MatMul", "MatMulNBits", "Add"})
+_CORE_BASE_BIAS_PRODUCERS = frozenset({"MatMul", "MatMulNBits"})
+
+
+def onnx_op_capability(op_name: str) -> OnnxOpCapability:
+    """Return the ONNX capability descriptor for `op_name` (raises `ValueError` if unknown)."""
+    key = str(op_name)
+    cap = ONNX_OP_CAPABILITIES.get(key)
+    if cap is None:
+        raise ValueError(
+            f"Unsupported ONNX operator {op_name!r} (not in compiler frontend dispatch)."
+        )
+    return cap
+
+
+def onnx_op_required_features(op_name: str) -> HWFeature | None:
+    """Return baseline direct-HW `HWFeature` requirement for `op_name` (None if no HW path)."""
+    cap = ONNX_OP_CAPABILITIES.get(str(op_name))
+    if cap is None or not cap.hw_capable:
+        return None
+    return cap.required_features
+
+
+def _hw_config_supported_dtypes(
+    hw_config: HardwareConfig | HWFeature | int | str | None,
+) -> tuple[DType, ...]:
+    if hw_config is None:
+        return HardwareConfig().supported_dtypes
+    if isinstance(hw_config, HardwareConfig):
+        return tuple(hw_config.supported_dtypes)
+    return supported_dtypes_for_features(hw_config)
+
+
+def onnx_op_supported_dtypes(
+    op_name: str,
+    hw_config: HardwareConfig | HWFeature | int | str | None = None,
+) -> tuple[DType, ...]:
+    """Return target-supported dtypes valid for `op_name` (W4 weights only on linear ops)."""
+    cap = ONNX_OP_CAPABILITIES.get(str(op_name))
+    if cap is None:
+        return ()
+    base = _hw_config_supported_dtypes(hw_config)
+    if cap.op_name in _W4_DTYPE_CAPABLE_ONNX_OPS:
+        return tuple(base)
+    return tuple(dt for dt in base if dt not in (DType.INT4, DType.UINT4))
+
+
+def onnx_op_dtype_supported(
+    op_name: str,
+    dtype: DType | int | str,
+    hw_config: HardwareConfig | HWFeature | int | str | None = None,
+) -> bool:
+    """Return True when `dtype` is supported for `op_name` under the target dtypes."""
+    dt = _coerce_dtype(dtype)
+    if dt is None:
+        return False
+    return dt in onnx_op_supported_dtypes(op_name, hw_config)
+
+
+def onnx_axis_supported(
+    op_name: str,
+    axis: int,
+    *,
+    rank: int,
+    is_nchw: bool = False,
+) -> bool:
+    """Validate an ONNX axis against the compiler's canonical layout/axis constraints."""
+    cap = ONNX_OP_CAPABILITIES.get(str(op_name))
+    if cap is None:
+        return False
+    r = _require_int("rank", rank, minimum=1)
+    ax = _require_int("axis", axis)
+    if ax < -r or ax >= r:
+        raise ValueError(f"axis ({ax}) out of range for rank {r}.")
+    norm = ax + r if ax < 0 else ax
+    rule = cap.axis_constraint
+    if rule == "last_axis":
+        if cap.op_name == "Softmax" and is_nchw and r == 4:
+            return norm in (1, 3)
+        return norm == r - 1
+    if rule == "channel_axis":
+        expected = 1 if is_nchw else r - 1
+        return norm == expected
+    if rule == "nhwc_axis":
+        if is_nchw:
+            if r == 4:
+                return norm in (1, 2, 3)
+            if r == 3:
+                return norm in (1, 2)
+            return False
+        if r == 4:
+            return norm in (1, 2, 3)
+        if r == 3:
+            return norm in (0, 1, 2)
+        if r == 2:
+            return norm in (0, 1)
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class OnnxFusionContext:
+    """Graph-local adjacency facts for CORE_BASE epilogue/bias fusion predicates.
+
+    Adapters populate these flags from their graph representation (ONNX producer/consumer map
+    or FX users/producers) so CORE_BASE fusion decisions match compiler lowering consumption.
+    """
+    producer_op_name: str = ""
+    producer_core_base_compute: bool = False
+    producer_single_consumer: bool = False
+    producer_is_graph_output: bool = False
+    trailing_qdq: bool = False
+    other_input_is_constant: bool = False
+    other_input_channel_affine: bool = False
+
+
+def core_base_fusion_kind(
+    op_name: str,
+    *,
+    fusion_context: OnnxFusionContext | None = None,
+) -> str:
+    """Return the CORE_BASE fusion kind for `op_name` (`epilogue_activation`/`bias_add`/"")."""
+    op = str(op_name)
+    ctx = fusion_context
+    if ctx is None:
+        return ""
+    if op in ("Relu", "Clip"):
+        if (
+            ctx.producer_core_base_compute and
+            ctx.producer_op_name in _CORE_BASE_EPILOGUE_PRODUCERS and
+            ctx.producer_single_consumer and
+            not ctx.producer_is_graph_output and
+            ctx.trailing_qdq
+        ):
+            return "epilogue_activation"
+        return ""
+    if op == "Add":
+        if (
+            ctx.producer_core_base_compute and
+            ctx.producer_op_name in _CORE_BASE_BIAS_PRODUCERS and
+            ctx.producer_single_consumer and
+            not ctx.producer_is_graph_output and
+            ctx.other_input_is_constant and
+            ctx.other_input_channel_affine
+        ):
+            return "bias_add"
+        return ""
+    return ""
+
+
+def core_base_can_fuse_op(
+    op_name: str,
+    *,
+    fusion_context: OnnxFusionContext | None = None,
+) -> bool:
+    """Return True when `op_name` can fuse into a CORE_BASE producer (no POINTWISE needed)."""
+    return bool(core_base_fusion_kind(op_name, fusion_context=fusion_context))
+
+
+def _coerce_onnx_op_name(node_or_op: Any) -> str:
+    if isinstance(node_or_op, str):
+        return node_or_op
+    if isinstance(node_or_op, Mapping):
+        if "op_type" in node_or_op:
+            return str(node_or_op["op_type"])
+        if "op_name" in node_or_op:
+            return str(node_or_op["op_name"])
+        raise TypeError("ONNX node mapping must contain 'op_type'.")
+    op = getattr(node_or_op, "op_type", None)
+    if op is None:
+        raise TypeError(
+            f"Expected ONNX node or operator name, got {type(node_or_op).__name__}."
+        )
+    return str(op)
+
+
+def _onnx_node_attrs(
+    node_or_op: Any,
+    attrs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if attrs is not None:
+        return {str(k): v for k, v in attrs.items()}
+    if isinstance(node_or_op, str) or node_or_op is None:
+        return {}
+    if isinstance(node_or_op, Mapping):
+        raw = node_or_op.get("attrs", node_or_op.get("attribute", {}))
+        return {str(k): v for k, v in raw.items()} if isinstance(raw, Mapping) else {}
+    out: dict[str, Any] = {}
+    raw_attrs = getattr(node_or_op, "attribute", None)
+    if not raw_attrs:
+        return out
+    for attr in raw_attrs:
+        name = getattr(attr, "name", None)
+        if not name:
+            continue
+        name = str(name)
+        atype = getattr(attr, "type", None)
+        # ONNX AttributeProto type codes: 1=FLOAT, 2=INT, 3=STRING, 6=FLOATS, 7=INTS, 8=STRINGS.
+        if atype == 3 or (atype is None and hasattr(attr, "s")):
+            raw_s = getattr(attr, "s", b"")
+            out[name] = (
+                raw_s.decode("utf-8", errors="replace")
+                if isinstance(raw_s, (bytes, bytearray))
+                else str(raw_s)
+            )
+        elif atype == 2:
+            out[name] = int(getattr(attr, "i", 0))
+        elif atype == 7:
+            out[name] = tuple(int(v) for v in getattr(attr, "ints", ()))
+        elif atype == 1:
+            out[name] = float(getattr(attr, "f", 0.0))
+        elif atype == 6:
+            out[name] = tuple(float(v) for v in getattr(attr, "floats", ()))
+        elif atype == 8:
+            out[name] = tuple(
+                v.decode("utf-8", errors="replace") if isinstance(v, (bytes, bytearray)) else str(v)
+                for v in getattr(attr, "strings", ())
+            )
+        else:
+            if hasattr(attr, "i"):
+                out[name] = int(attr.i)
+            elif hasattr(attr, "ints") and len(attr.ints):
+                out[name] = tuple(int(v) for v in attr.ints)
+            elif hasattr(attr, "s"):
+                raw_s = getattr(attr, "s", b"")
+                out[name] = raw_s.decode("utf-8", errors="replace") if isinstance(
+                    raw_s, (bytes, bytearray)
+                ) else str(raw_s)
+    return out
+
+
+def _onnx_attr_mode(attrs: Mapping[str, Any], default: str) -> str:
+    val = attrs.get("mode", default)
+    if isinstance(val, (bytes, bytearray)):
+        val = val.decode("utf-8", errors="replace")
+    return str(val).strip().lower() if val is not None else default
+
+
+def _onnx_attr_int_safe(attrs: Mapping[str, Any], name: str, default: int) -> int | None:
+    if name not in attrs or attrs.get(name) is None:
+        return default
+    val = attrs.get(name)
+    if isinstance(val, bool):
+        return int(val)
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _onnx_attr_violation(
+    cap: OnnxOpCapability,
+    attrs: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    op = cap.op_name
+    if op in ("Resize", "Upsample"):
+        mode = _onnx_attr_mode(attrs, "nearest")
+        if mode not in cap.allowed_modes:
+            return ("resize_mode", mode)
+    elif op == "Pad":
+        mode = _onnx_attr_mode(attrs, "constant")
+        if mode not in cap.allowed_modes:
+            return ("pad_mode", mode)
+    elif op in ("MaxPool", "AveragePool", "QLinearAveragePool"):
+        ceil_mode = _onnx_attr_int_safe(attrs, "ceil_mode", 0)
+        if ceil_mode is None or ceil_mode != 0:
+            return ("pool_ceil_mode", str(attrs.get("ceil_mode")))
+        if op in ("AveragePool", "QLinearAveragePool"):
+            dil = attrs.get("dilations")
+            if dil is not None:
+                if isinstance(dil, (list, tuple)):
+                    try:
+                        vals = tuple(int(v) for v in dil)
+                    except (TypeError, ValueError):
+                        return ("avgpool_dilations", str(dil))
+                else:
+                    try:
+                        vals = (int(dil),)
+                    except (TypeError, ValueError):
+                        return ("avgpool_dilations", str(dil))
+                if vals not in ((1,), (1, 1)):
+                    return ("avgpool_dilations", str(vals))
+    elif op in (
+        "Softmax", "LayerNormalization", "SimplifiedLayerNormalization", "RMSNormalization",
+        "ArgMax", "Concat",
+    ):
+        axis = attrs.get("axis")
+        rank = attrs.get("rank")
+        if axis is not None and rank is not None:
+            try:
+                ok = onnx_axis_supported(
+                    op,
+                    int(axis),
+                    rank=int(rank),
+                    is_nchw=bool(attrs.get("is_nchw", False)),
+                )
+            except (TypeError, ValueError):
+                ok = False
+            if not ok:
+                return (f"{op.lower()}_axis", str(axis))
+    return None
+
+
+def _onnx_attr_cpu_fallback(cap: OnnxOpCapability, attrs: Mapping[str, Any]) -> tuple[str, str] | None:
+    if cap.op_name in ("Resize", "Upsample"):
+        mode = _onnx_attr_mode(attrs, "nearest")
+        if mode not in cap.hw_modes:
+            return ("resize_mode", mode)
+    elif cap.op_name == "Pad":
+        mode = _onnx_attr_mode(attrs, "constant")
+        if mode not in cap.hw_modes:
+            return ("pad_mode", mode)
+    return None
+
+
+@dataclass(frozen=True)
+class OnnxNodeDecision:
+    """Deterministic partition-policy decision for one ONNX node/operator."""
+    op_name: str
+    policy: str
+    eligible: bool
+    hw_capable: bool
+    reason_code: str
+    required_features: HWFeature | None = None
+    missing_features: HWFeature = HWFeature(0)
+    constraint: str = ""
+    detail: str = ""
+    boundary_passthrough: bool = False
+    fused_core_base: bool = False
+    compiler_supported: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "op_name": str(self.op_name),
+            "policy": str(self.policy),
+            "eligible": bool(self.eligible),
+            "hw_capable": bool(self.hw_capable),
+            "reason_code": str(self.reason_code),
+            "required_features": (
+                None if self.required_features is None else int(self.required_features)
+            ),
+            "missing_features": int(self.missing_features),
+            "constraint": str(self.constraint),
+            "detail": str(self.detail),
+            "boundary_passthrough": bool(self.boundary_passthrough),
+            "fused_core_base": bool(self.fused_core_base),
+            "compiler_supported": bool(self.compiler_supported),
+        }
+
+
+def _resolve_target_features(
+    hw_config: HardwareConfig | HWFeature | int | str | None,
+) -> HWFeature:
+    if hw_config is None:
+        return HardwareConfig().features
+    return _coerce_features(hw_config)
+
+
+def onnx_op_partition_decision(
+    op_name: str,
+    hw_config: HardwareConfig | HWFeature | int | str | None = None,
+    fallback_policy: str | FallbackPolicy = "disabled",
+    *,
+    attrs: Mapping[str, Any] | None = None,
+    fusion_context: OnnxFusionContext | None = None,
+) -> OnnxNodeDecision:
+    """Return the deterministic capability/policy decision for one ONNX operator."""
+    pol = normalize_fallback_policy(fallback_policy)
+    op = str(op_name)
+    attr_map = {str(k): v for k, v in (attrs or {}).items()}
+    cap = ONNX_OP_CAPABILITIES.get(op)
+    if cap is None:
+        return OnnxNodeDecision(
+            op_name=op,
+            policy=pol,
+            eligible=False,
+            hw_capable=False,
+            reason_code="unsupported_op",
+            constraint="op_not_in_frontend_dispatch",
+            detail=op,
+            compiler_supported=False,
+        )
+
+    violation = _onnx_attr_violation(cap, attr_map)
+    if violation is not None:
+        return OnnxNodeDecision(
+            op_name=op,
+            policy=pol,
+            eligible=False,
+            hw_capable=False,
+            reason_code="unsupported_attr",
+            constraint=violation[0],
+            detail=violation[1],
+        )
+
+    features = _resolve_target_features(hw_config)
+    cpu_attr = _onnx_attr_cpu_fallback(cap, attr_map) if cap.hw_capable else None
+    fused = False
+    required: HWFeature | None = None
+    missing = HWFeature(0)
+    hw_ok = False
+    constraint = ""
+    detail = ""
+
+    if cap.boundary_passthrough or not cap.hw_capable:
+        hw_ok = False
+    elif cpu_attr is not None:
+        hw_ok = False
+    else:
+        fused = bool(
+            cap.core_base_fusable and
+            core_base_can_fuse_op(op, fusion_context=fusion_context)
+        )
+        required = HWFeature.CORE_BASE if fused else (cap.required_features or HWFeature.CORE_BASE)
+        missing = missing_features(required, features)
+        hw_ok = int(missing) == 0
+
+    if pol == FallbackPolicy.DISABLED.value:
+        if cap.boundary_passthrough:
+            eligible = True
+            reason_code = "eligible_boundary"
+        elif not cap.hw_capable:
+            eligible = False
+            reason_code = "cpu_only_op"
+            constraint = "cpu_fallback"
+            detail = op
+        elif cpu_attr is not None:
+            eligible = False
+            reason_code = "cpu_fallback_required"
+            constraint = cpu_attr[0]
+            detail = cpu_attr[1]
+        elif hw_ok:
+            eligible = True
+            reason_code = "eligible_core_base_fusion" if fused else "eligible_hw"
+        else:
+            eligible = False
+            if cap.core_base_fusable and int(missing & HWFeature.POINTWISE):
+                reason_code = "requires_pointwise_or_fusion"
+                constraint = "core_base_fusion"
+                detail = op
+            else:
+                reason_code = "missing_hw_feature"
+                constraint = "hw_feature"
+                detail = format_features(missing)
+    elif pol == FallbackPolicy.AUTO_CPU.value:
+        eligible = True
+        if cap.boundary_passthrough:
+            reason_code = "eligible_boundary"
+        elif hw_ok:
+            reason_code = "eligible_core_base_fusion" if fused else "eligible_hw"
+        else:
+            reason_code = "eligible_auto_cpu"
+    else:
+        eligible = True
+        reason_code = "eligible_boundary" if cap.boundary_passthrough else "eligible_force_cpu"
+
+    if cpu_attr is not None and constraint == "":
+        constraint, detail = cpu_attr[0], cpu_attr[1]
+    elif (
+        cap.hw_capable and not cap.boundary_passthrough and
+        not hw_ok and int(missing) != 0 and constraint == ""
+    ):
+        constraint, detail = "hw_feature", format_features(missing)
+
+    return OnnxNodeDecision(
+        op_name=op,
+        policy=pol,
+        eligible=eligible,
+        hw_capable=bool(hw_ok),
+        reason_code=reason_code,
+        required_features=required,
+        missing_features=missing,
+        constraint=constraint,
+        detail=detail,
+        boundary_passthrough=cap.boundary_passthrough,
+        fused_core_base=fused,
+        compiler_supported=cap.compiler_supported,
+    )
+
+
+def onnx_node_partition_decision(
+    node_or_op: Any,
+    hw_config: HardwareConfig | HWFeature | int | str | None = None,
+    fallback_policy: str | FallbackPolicy = "disabled",
+    *,
+    attrs: Mapping[str, Any] | None = None,
+    fusion_context: OnnxFusionContext | None = None,
+) -> OnnxNodeDecision:
+    """Return the deterministic capability/policy decision for an ONNX node or op name."""
+    op_name = _coerce_onnx_op_name(node_or_op)
+    node_attrs = _onnx_node_attrs(node_or_op, attrs)
+    return onnx_op_partition_decision(
+        op_name,
+        hw_config=hw_config,
+        fallback_policy=fallback_policy,
+        attrs=node_attrs,
+        fusion_context=fusion_context,
+    )
+
+
+def onnx_node_hw_capable(
+    node_or_op: Any,
+    hw_config: HardwareConfig | HWFeature | int | str | None = None,
+    *,
+    attrs: Mapping[str, Any] | None = None,
+    fusion_context: OnnxFusionContext | None = None,
+) -> bool:
+    """Return True when `node_or_op` has a direct HW-accelerated path under the target features."""
+    return bool(onnx_node_partition_decision(
+        node_or_op,
+        hw_config=hw_config,
+        fallback_policy="disabled",
+        attrs=attrs,
+        fusion_context=fusion_context,
+    ).hw_capable)
+
+
 def tensor_root_stride(cols: int, tile_n: int, is_strided: bool, is_pad64: bool = False) -> int:
     """Compute physical row byte stride via `compiler.geometry.tensor_root_stride`."""
     return int(_geometry_tensor_root_stride(cols, tile_n, is_strided, is_pad64))
@@ -1628,6 +2432,34 @@ __all__ = [
     "graph_feature_violations",
     "validate_graph_features",
     "linear_needs_pointwise",
+    "FallbackPolicy",
+    "FALLBACK_POLICY_CODES",
+    "FALLBACK_POLICY_NAMES",
+    "normalize_fallback_policy",
+    "fallback_policy_code",
+    "allow_cpu_fallback",
+    "requires_pure_hw_policy",
+    "OnnxOpKind",
+    "OnnxOpCapability",
+    "ONNX_OP_CAPABILITIES",
+    "ONNX_BOUNDARY_OPS",
+    "ONNX_CPU_ONLY_OPS",
+    "ONNX_SPATIAL_POOL_OPS",
+    "ONNX_TRANSFORMER_OPS",
+    "ONNX_POINTWISE_DMA_OPS",
+    "BOUNDARY_PASS_LAYER_OPS",
+    "onnx_op_capability",
+    "onnx_op_required_features",
+    "onnx_op_supported_dtypes",
+    "onnx_op_dtype_supported",
+    "onnx_axis_supported",
+    "OnnxFusionContext",
+    "core_base_fusion_kind",
+    "core_base_can_fuse_op",
+    "OnnxNodeDecision",
+    "onnx_op_partition_decision",
+    "onnx_node_partition_decision",
+    "onnx_node_hw_capable",
     "tensor_root_stride",
     "is_direct_hw_gemm_consumer",
     "conv_can_use_spatial_im2col",

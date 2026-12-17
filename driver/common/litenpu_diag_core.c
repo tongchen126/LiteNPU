@@ -13,6 +13,7 @@
 
 #include "litenpu_types.h"
 
+#include "litenpu_hw_desc_contract_gen.h"
 #include "litenpu_internal.h"
 
 /* Freestanding Bounded Buffer Writer Helpers --------------------------------------------------- */
@@ -241,11 +242,11 @@ size_t litenpu_diag_format_desc(
     }
 
     w15    = desc->addr_space_cfg;
-    opcode = (uint8_t)((w15 >> LITENPU_W15_DESC_OPCODE_SHIFT) & LITENPU_W15_DESC_OPCODE_MASK);
-    fence  = ((w15 & LITENPU_W15_IRQ_FENCE) != 0u) ? 1u : 0u;
+    opcode = (uint8_t)lp_hwd_get_addr_space_cfg_opcode(w15);
+    fence  = lp_hwd_get_addr_space_cfg_irq_fence(w15);
 
-    if (opcode == (uint8_t)LITENPU_DESC_OP_SET_BASE) {
-        uint32_t sp      = (w15 >> LITENPU_W15_OP_SPACE_ID_SHIFT) & LITENPU_W15_SPACE_MASK;
+    if (opcode == (uint8_t)LP_HWD_DESC_OPCODE_OP_SET_BASE) {
+        uint32_t sp      = lp_hwd_get_addr_space_cfg_op_space_id(w15);
         uint64_t base64  = (((uint64_t)desc->weight_base) << 32) | (uint64_t)desc->in_base;
         diag_puts(&w, "OP_SET_BASE space=");
         diag_put_u32(&w, sp);
@@ -257,14 +258,14 @@ size_t litenpu_diag_format_desc(
         return w.len;
     }
 
-    if (opcode == (uint8_t)LITENPU_DESC_OP_NOP_FENCE) {
+    if (opcode == (uint8_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE) {
         diag_puts(&w, "OP_NOP_FENCE fence=");
         diag_put_u32(&w, fence);
         diag_finish(&w);
         return w.len;
     }
 
-    if (opcode != (uint8_t)LITENPU_DESC_OP_TILE) {
+    if (opcode != (uint8_t)LP_HWD_DESC_OPCODE_TILE) {
         diag_puts(&w, "INVALID_DESC opcode=");
         diag_put_hex32(&w, opcode, 1u);
         diag_puts(&w, " w15=");
@@ -275,16 +276,16 @@ size_t litenpu_diag_format_desc(
 
     {
         uint32_t fl      = desc->flags;
-        uint8_t  op_mode = (uint8_t)((fl >> LITENPU_FLAG_OP_MODE_SHIFT)   & LITENPU_FLAG_OP_MODE_MASK);
-        uint8_t  in_dt   = (uint8_t)((fl >> LITENPU_FLAG_IN_DTYPE_SHIFT)  & LITENPU_FLAG_IN_DTYPE_MASK);
-        uint8_t  w_dt    = (uint8_t)((fl >> LITENPU_FLAG_W_DTYPE_SHIFT)   & LITENPU_FLAG_W_DTYPE_MASK);
-        uint8_t  out_dt  = (uint8_t)((fl >> LITENPU_FLAG_OUT_DTYPE_SHIFT) & LITENPU_FLAG_OUT_DTYPE_MASK);
-        uint32_t m_valid = (fl >> LITENPU_FLAG_M_VALID_SHIFT) & LITENPU_FLAG_M_VALID_MASK;
-        uint32_t in_sp   = (w15 >> LITENPU_W15_IN_SPACE_SHIFT)     & LITENPU_W15_SPACE_MASK;
-        uint32_t w_sp    = (w15 >> LITENPU_W15_WEIGHT_SPACE_SHIFT) & LITENPU_W15_SPACE_MASK;
-        uint32_t epi_sp  = (w15 >> LITENPU_W15_EPI_SPACE_SHIFT)    & LITENPU_W15_SPACE_MASK;
-        uint32_t out_sp  = (w15 >> LITENPU_W15_OUT_SPACE_SHIFT)    & LITENPU_W15_SPACE_MASK;
-        uint32_t in2_sp  = (w15 >> LITENPU_W15_IN2_SPACE_SHIFT)    & LITENPU_W15_SPACE_MASK;
+        uint8_t  op_mode = (uint8_t)lp_hwd_get_flags_op_mode(fl);
+        uint8_t  in_dt   = (uint8_t)lp_hwd_get_flags_in_dtype(fl);
+        uint8_t  w_dt    = (uint8_t)lp_hwd_get_flags_w_dtype(fl);
+        uint8_t  out_dt  = (uint8_t)lp_hwd_get_flags_out_dtype(fl);
+        uint32_t m_valid = lp_hwd_get_flags_m_valid(fl);
+        uint32_t in_sp   = lp_hwd_get_addr_space_cfg_in_space(w15);
+        uint32_t w_sp    = lp_hwd_get_addr_space_cfg_weight_space(w15);
+        uint32_t epi_sp  = lp_hwd_get_addr_space_cfg_epi_space(w15);
+        uint32_t out_sp  = lp_hwd_get_addr_space_cfg_out_space(w15);
+        uint32_t in2_sp  = lp_hwd_get_addr_space_cfg_in2_space(w15);
 
         diag_puts(&w, "TILE op=");
         diag_puts(&w, diag_hw_op_name(op_mode));

@@ -432,7 +432,22 @@ if [[ "${SKIP_HOST_SW}" -eq 0 ]]; then
         if [[ "${WITH_LEGACY_POST}" -eq 1 ]]; then
             echo "[build.sh] Building legacy static demo_post"
             mkdir -p "${OUT_DIR}/obj_post"
+            DEMO_CSR_CSV="${OUT_DIR}/csr.csv"
+            if [[ ! -f "${DEMO_CSR_CSV}" && -f "${OUT_DIR}/soc/csr.csv" ]]; then
+                DEMO_CSR_CSV="${OUT_DIR}/soc/csr.csv"
+            fi
+            if [[ ! -f "${DEMO_CSR_CSV}" ]]; then
+                echo "Error: csr.csv not found under ${OUT_DIR}; cannot generate generated_demo_pkgs.h for legacy demo_post." >&2
+                exit 1
+            fi
+            DEMO_PKGS_HDR="${OUT_DIR}/generated_demo_pkgs.h"
+            rm -f "${DEMO_PKGS_HDR}"
+            echo "[build.sh] Generating ${DEMO_PKGS_HDR} from ${DEMO_CSR_CSV}"
+            "${PYTHON_BIN}" "${REPO_ROOT}/demo/app_common/gen_demo_models.py" \
+                --csr-csv "${DEMO_CSR_CSV}" \
+                --out-header "${DEMO_PKGS_HDR}"
             "${BUILD_CC}" -std=c99 -O2 -Wall -Wextra -Werror \
+                -I"${OUT_DIR}" \
                 -I"${REPO_ROOT}/driver/include" \
                 -I"${REPO_ROOT}/driver/include/internal" \
                 -I"${REPO_ROOT}/driver/common" \

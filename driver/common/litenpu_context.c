@@ -65,6 +65,8 @@ struct litenpu_context {
     uint8_t                   static_out_bound[LITENPU_CONTEXT_MAX_STATIC_IO];
     bool                      owns_heap_struct;
     int32_t                   static_slot; /* Pool slot when not heap allocated */
+    litenpu_batch_item_t     *batch_items;
+    uint32_t                  batch_items_cap;
 };
 
 LITENPU_STATIC_ASSERT(sizeof(struct litenpu_context) <= LITENPU_POOL_CONTEXT_SLOT_BYTES,
@@ -279,6 +281,11 @@ static void ctx_release_struct(litenpu_context_t *ctx)
     pool = (dev != NULL) ? dev->pool : NULL;
     owns_heap = ctx->owns_heap_struct;
     slot = ctx->static_slot;
+    if (ctx->batch_items != NULL && dev != NULL && dev->hooks.host_free != NULL) {
+        dev->hooks.host_free(dev->hooks.user_ctx, ctx->batch_items);
+    }
+    ctx->batch_items = NULL;
+    ctx->batch_items_cap = 0u;
     litenpu_drv_memzero(ctx, sizeof(*ctx));
     if (owns_heap && dev != NULL && dev->hooks.host_free != NULL) {
         dev->hooks.host_free(dev->hooks.user_ctx, ctx);
@@ -1567,7 +1574,6 @@ int litenpu_context_run_batch(
 {
     litenpu_batch_item_t local_items[LITENPU_CONTEXT_BATCH_LOCAL_ITEMS];
     litenpu_batch_item_t *resolved = local_items;
-    bool resolved_heap = false;
     bool pre_session_error = false;
     int rc = LITENPU_OK;
     uint32_t i;
@@ -1604,6 +1610,15 @@ int litenpu_context_run_batch(
         return LITENPU_ERR_INVALID_ARG;
     } else {
         if (num_items > (uint32_t)LITENPU_CONTEXT_BATCH_LOCAL_ITEMS) {
+            uint64_t batch_bytes = 0ULL;
+            if (!ctx_mul_u64_safe((uint64_t)num_items,
+                                  (uint64_t)sizeof(litenpu_batch_item_t),
+                                  &batch_bytes) ||
+                batch_bytes > (uint64_t)(~(size_t)0u)) {
+                ctx_set_error(ctx, "Batch item array size overflow", LITENPU_ERR_BOUNDS);
+                ctx_end(ctx);
+                return LITENPU_ERR_BOUNDS;
+            }
             if (ctx->dev == NULL || ctx->dev->hooks.host_alloc == NULL ||
                 ctx->dev->hooks.host_free == NULL) {
                 ctx_set_error(ctx, "Batch items exceed static capacity without host_alloc",
@@ -1611,16 +1626,25 @@ int litenpu_context_run_batch(
                 ctx_end(ctx);
                 return LITENPU_ERR_POOL_EXHAUSTED;
             }
-            resolved = (litenpu_batch_item_t *)ctx->dev->hooks.host_alloc(
-                ctx->dev->hooks.user_ctx,
-                (size_t)num_items * sizeof(litenpu_batch_item_t),
-                (size_t)LITENPU_CTX_IO_ALLOC_ALIGN);
-            if (resolved == NULL) {
-                ctx_set_error(ctx, "Failed to allocate resolved batch items", LITENPU_ERR_NO_MEM);
-                ctx_end(ctx);
-                return LITENPU_ERR_NO_MEM;
+            if (ctx->batch_items == NULL || ctx->batch_items_cap < num_items) {
+                litenpu_batch_item_t *new_items =
+                    (litenpu_batch_item_t *)ctx->dev->hooks.host_alloc(
+                        ctx->dev->hooks.user_ctx,
+                        (size_t)batch_bytes,
+                        (size_t)LITENPU_CTX_IO_ALLOC_ALIGN);
+                if (new_items == NULL) {
+                    ctx_set_error(ctx, "Failed to allocate resolved batch items",
+                                  LITENPU_ERR_NO_MEM);
+                    ctx_end(ctx);
+                    return LITENPU_ERR_NO_MEM;
+                }
+                if (ctx->batch_items != NULL) {
+                    ctx->dev->hooks.host_free(ctx->dev->hooks.user_ctx, ctx->batch_items);
+                }
+                ctx->batch_items     = new_items;
+                ctx->batch_items_cap = num_items;
             }
-            resolved_heap = true;
+            resolved = ctx->batch_items;
         }
         for (i = 0u; i < num_items; ++i) {
             litenpu_drv_memzero(&resolved[i], sizeof(resolved[i]));
@@ -1638,10 +1662,6 @@ int litenpu_context_run_batch(
         if (rc == LITENPU_OK) {
             rc = litenpu_session_run_batch(
                 ctx->sess, resolved, num_items, flags, stats_out);
-        }
-        if (resolved_heap && ctx->dev != NULL &&
-            ctx->dev->hooks.host_free != NULL) {
-            ctx->dev->hooks.host_free(ctx->dev->hooks.user_ctx, resolved);
         }
     }
 

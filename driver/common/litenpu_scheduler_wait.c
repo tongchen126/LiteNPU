@@ -18,6 +18,7 @@
 #include "litenpu_scheduler.h"
 #include "litenpu_internal.h"
 #include "litenpu_scheduler_internal.h"
+#include "litenpu_hw_desc_contract_gen.h"
 
 /* Job Tracking Slot Lookup & Allocation Helpers ------------------------------------------------ */
 
@@ -218,7 +219,7 @@ int sched_acquire_slot_pin_set_locked(
         if (!sched_bo_owned_locked(dev, bo) || bo->in_use == 0u) {
             return LITENPU_ERR_INVALID_ARG;
         }
-        if (s == (uint32_t)LITENPU_SPACE_ONCHIP &&
+        if (s == (uint32_t)LP_HWD_SPACE_ONCHIP &&
             (bo->generation == 0u ||
              bindings->onchip_generation != bo->generation)) {
             return LITENPU_ERR_INVALID_ARG;

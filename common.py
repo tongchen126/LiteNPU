@@ -38,6 +38,26 @@ def _load_contract_gen():
 
 _CONTRACT_GEN = _load_contract_gen()
 
+
+def _load_hw_desc_contract_gen():
+    """Load the generated HWTileDesc descriptor contract module directly by path."""
+    gen_path = Path(__file__).resolve().parent / "compiler" / "_hw_desc_contract_gen.py"
+    module_name = "_litenpu_hw_desc_contract_gen"
+    spec = importlib.util.spec_from_file_location(module_name, gen_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load generated contract module {gen_path.name}.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
+    return module
+
+
+_HW_DESC_GEN = _load_hw_desc_contract_gen()
+
 # Environment & Path Helpers -----------------------------------------------------------------------
 
 _ENV_ASSIGN_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$")
@@ -258,15 +278,15 @@ class DType(IntEnum):
     reserved codes (not executed by the Tile Engine or the C runtime) so adding them later does not
     break the binary ABI or schedule format.
     """
-    INT8   = 0x01
-    UINT8  = 0x02
-    INT16  = 0x03
-    INT32  = 0x04
-    INT4   = 0x05  # Packed 2x signed 4-bit nibbles per byte (low nibble = even index).
-    UINT4  = 0x06  # Packed 2x unsigned 4-bit nibbles per byte.
-    FP16   = 0x07
-    BF16   = 0x08
-    FP32   = 0x09
+    INT8   = _HW_DESC_GEN.HWD_DTYPE_INT8
+    UINT8  = _HW_DESC_GEN.HWD_DTYPE_UINT8
+    INT16  = _HW_DESC_GEN.HWD_DTYPE_INT16
+    INT32  = _HW_DESC_GEN.HWD_DTYPE_INT32
+    INT4   = _HW_DESC_GEN.HWD_DTYPE_INT4  # Packed 2x signed 4-bit nibbles per byte (low nibble = even index).
+    UINT4  = _HW_DESC_GEN.HWD_DTYPE_UINT4  # Packed 2x unsigned 4-bit nibbles per byte.
+    FP16   = _HW_DESC_GEN.HWD_DTYPE_FP16
+    BF16   = _HW_DESC_GEN.HWD_DTYPE_BF16
+    FP32   = _HW_DESC_GEN.HWD_DTYPE_FP32
 
     @property
     def bitwidth(self) -> int:
@@ -401,21 +421,21 @@ LAYER_SPACE_OUT_ONCHIP = 1 << 15
 
 class AddrSpaceID(IntEnum):
     """3-bit logical address space identifier (`0..7`) in `HWTileDesc` `w15` / `addr_space_cfg`."""
-    RAW     = 0  # `BASE_REG[0]` (resets to `0`, compatible with raw physical offsets).
-    WEIGHTS = 1  # Resident model weights / parameter tables.
-    ARENA   = 2  # Dynamic activation scratch arena.
-    INPUT   = 3  # Primary input buffer.
-    OUTPUT  = 4  # Primary output buffer.
-    AUX_KV  = 5  # Auxiliary / persistent KV-Cache state space.
-    LUT     = 6  # Lookup table / auxiliary parameter space.
-    ONCHIP  = 7  # On-Chip synchronous Block RAM `OnChipArenaScratchpad` (bypasses external DRAM).
+    RAW     = _HW_DESC_GEN.HWD_SPACE_RAW  # `BASE_REG[0]` (resets to `0`, compatible with raw physical offsets).
+    WEIGHTS = _HW_DESC_GEN.HWD_SPACE_WEIGHTS  # Resident model weights / parameter tables.
+    ARENA   = _HW_DESC_GEN.HWD_SPACE_ARENA  # Dynamic activation scratch arena.
+    INPUT   = _HW_DESC_GEN.HWD_SPACE_INPUT  # Primary input buffer.
+    OUTPUT  = _HW_DESC_GEN.HWD_SPACE_OUTPUT  # Primary output buffer.
+    AUX_KV  = _HW_DESC_GEN.HWD_SPACE_AUX_KV  # Auxiliary / persistent KV-Cache state space.
+    LUT     = _HW_DESC_GEN.HWD_SPACE_LUT  # Lookup table / auxiliary parameter space.
+    ONCHIP  = _HW_DESC_GEN.HWD_SPACE_ONCHIP  # On-Chip synchronous Block RAM `OnChipArenaScratchpad` (bypasses external DRAM).
 
 
 class DescOpcode(IntEnum):
     """4-bit hardware descriptor opcode in `w15[31:28]` (`HWTileDesc.addr_space_cfg`)."""
-    TILE         = 0x0  # Execute standard 64B `TileEngine` operator descriptor.
-    OP_SET_BASE  = 0x1  # Inline 64-bit `BASE_REG[op_space_id]` update (`w1=lo32`, `w2=hi32`) + cache invalidate.
-    OP_NOP_FENCE = 0x2  # No-op barrier pseudo-descriptor (`rptr++`, optional `IRQ_FENCE` after `wr_done`).
+    TILE         = _HW_DESC_GEN.HWD_DESC_OPCODE_TILE  # Execute standard 64B `TileEngine` operator descriptor.
+    OP_SET_BASE  = _HW_DESC_GEN.HWD_DESC_OPCODE_OP_SET_BASE  # Inline 64-bit `BASE_REG[op_space_id]` update (`w1=lo32`, `w2=hi32`) + cache invalidate.
+    OP_NOP_FENCE = _HW_DESC_GEN.HWD_DESC_OPCODE_OP_NOP_FENCE  # No-op barrier pseudo-descriptor (`rptr++`, optional `IRQ_FENCE` after `wr_done`).
 
 
 # `CommandRing v2` ring sizing, `W1C` IRQ & `HW_TOPOLOGY` self-describing CSR bitfields:
@@ -455,18 +475,18 @@ def pack_topology_info(
     ) & 0xFFFFFFFF
 
 
-# `HWTileDesc` Word 15 (`addr_space_cfg`) bitfield layout:
-W15_IN_SPACE_SHIFT     = 0
-W15_WEIGHT_SPACE_SHIFT = 3
-W15_EPI_SPACE_SHIFT    = 6
-W15_OUT_SPACE_SHIFT    = 9
-W15_IN2_SPACE_SHIFT    = 12
-W15_LUT_SPACE_SHIFT    = 15
-W15_SPACE_MASK         = 0x7
-W15_IRQ_FENCE          = 1 << 24
-W15_OP_SPACE_ID_SHIFT  = 25
-W15_DESC_OPCODE_SHIFT  = 28
-W15_DESC_OPCODE_MASK   = 0xF
+# `HWTileDesc` Word 15 (`addr_space_cfg`) bitfield layout (generated descriptor contract):
+W15_IN_SPACE_SHIFT     = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT
+W15_WEIGHT_SPACE_SHIFT = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT
+W15_EPI_SPACE_SHIFT    = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT
+W15_OUT_SPACE_SHIFT    = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT
+W15_IN2_SPACE_SHIFT    = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT
+W15_LUT_SPACE_SHIFT    = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT
+W15_SPACE_MASK         = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_IN_SPACE_MASK
+W15_IRQ_FENCE          = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_IRQ_FENCE_MASK << _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_IRQ_FENCE_SHIFT
+W15_OP_SPACE_ID_SHIFT  = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_OP_SPACE_ID_SHIFT
+W15_DESC_OPCODE_SHIFT  = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_OPCODE_SHIFT
+W15_DESC_OPCODE_MASK   = _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_OPCODE_MASK
 
 
 def pack_addr_space_cfg(
@@ -480,31 +500,31 @@ def pack_addr_space_cfg(
     op_space_id:  int = 0,
     desc_opcode:  int = int(DescOpcode.TILE),
 ) -> int:
-    """Pack 32-bit `HWTileDesc` `w15` (`addr_space_cfg`) word."""
-    return (
-        ((int(in_space)     & W15_SPACE_MASK)       << W15_IN_SPACE_SHIFT) |
-        ((int(weight_space) & W15_SPACE_MASK)       << W15_WEIGHT_SPACE_SHIFT) |
-        ((int(epi_space)    & W15_SPACE_MASK)       << W15_EPI_SPACE_SHIFT) |
-        ((int(out_space)    & W15_SPACE_MASK)       << W15_OUT_SPACE_SHIFT) |
-        ((int(in2_space)    & W15_SPACE_MASK)       << W15_IN2_SPACE_SHIFT) |
-        ((int(lut_space)    & W15_SPACE_MASK)       << W15_LUT_SPACE_SHIFT) |
-        (W15_IRQ_FENCE if irq_fence else 0) |
-        ((int(op_space_id)  & W15_SPACE_MASK)       << W15_OP_SPACE_ID_SHIFT) |
-        ((int(desc_opcode)  & W15_DESC_OPCODE_MASK) << W15_DESC_OPCODE_SHIFT)
-    ) & 0xFFFFFFFF
+    """Pack 32-bit `HWTileDesc` `w15` (`addr_space_cfg`) word via generated helpers."""
+    return int(_HW_DESC_GEN.pack_addr_space_cfg(
+        in_space=int(in_space) & _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_IN_SPACE_MASK,
+        weight_space=int(weight_space) & _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_MASK,
+        epi_space=int(epi_space) & _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_EPI_SPACE_MASK,
+        out_space=int(out_space) & _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_OUT_SPACE_MASK,
+        in2_space=int(in2_space) & _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_IN2_SPACE_MASK,
+        lut_space=int(lut_space) & _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_LUT_SPACE_MASK,
+        irq_fence=irq_fence,
+        op_space_id=int(op_space_id) & _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_OP_SPACE_ID_MASK,
+        desc_opcode=int(desc_opcode) & _HW_DESC_GEN.HWD_ADDR_SPACE_CFG_OPCODE_MASK,
+    ))
 
 
 class TileFlags(IntFlag):
     """Per-tile on-chip table/cache residency & layout flags (`quant_cfg[31:24]`)."""
     NONE            = 0
-    REUSE_EPI       = 1 << 24  # `quant_cfg[24]`: reuse resident `EpilogueParamBuffer` when `epi_base` & mode match.
-    SP_CACHE_RESET  = 1 << 25  # `quant_cfg[25]`: force `Spatial2DUnit` line-buffer tag invalidation on tile start.
-    TILE_BLOCKED_IN = 1 << 26  # `quant_cfg[26]`: step GEMM/BMM input DMA offset by `TM*TK` per K-tile (`row_stride=TK`).
-    REUSE_LUT       = 1 << 27  # `quant_cfg[27]`: reuse resident 256B `LutTableBuffer` across tiles (incl. SPATIAL2D).
-    WIN_SW_HI       = 1 << 28  # `quant_cfg[28]`: 5th bit (`sw[4]`) of `Spatial2DUnit` stride W (`0..31`).
-    WIN_SH_HI       = 1 << 29  # `quant_cfg[29]`: 5th bit (`sh[4]`) of `Spatial2DUnit` stride H (`0..31`).
-    WIN_KW_HI       = 1 << 30  # `quant_cfg[30]`: 5th bit (`kw[4]`) of `Spatial2DUnit` kernel W (`0..31`).
-    WIN_KH_HI       = 1 << 31  # `quant_cfg[31]`: 5th bit (`kh[4]`) of `Spatial2DUnit` kernel H (`0..31`).
+    REUSE_EPI       = 1 << _HW_DESC_GEN.HWD_QUANT_CFG_REUSE_EPI_SHIFT  # `quant_cfg[24]`: reuse resident `EpilogueParamBuffer` when `epi_base` & mode match.
+    SP_CACHE_RESET  = 1 << _HW_DESC_GEN.HWD_QUANT_CFG_SP_CACHE_RESET_SHIFT  # `quant_cfg[25]`: force `Spatial2DUnit` line-buffer tag invalidation on tile start.
+    TILE_BLOCKED_IN = 1 << _HW_DESC_GEN.HWD_QUANT_CFG_TILE_BLOCKED_IN_SHIFT  # `quant_cfg[26]`: step GEMM/BMM input DMA offset by `TM*TK` per K-tile (`row_stride=TK`).
+    REUSE_LUT       = 1 << _HW_DESC_GEN.HWD_QUANT_CFG_REUSE_LUT_SHIFT  # `quant_cfg[27]`: reuse resident 256B `LutTableBuffer` across tiles (incl. SPATIAL2D).
+    WIN_SW_HI       = 1 << _HW_DESC_GEN.HWD_QUANT_CFG_WIN_SW_HI_SHIFT  # `quant_cfg[28]`: 5th bit (`sw[4]`) of `Spatial2DUnit` stride W (`0..31`).
+    WIN_SH_HI       = 1 << _HW_DESC_GEN.HWD_QUANT_CFG_WIN_SH_HI_SHIFT  # `quant_cfg[29]`: 5th bit (`sh[4]`) of `Spatial2DUnit` stride H (`0..31`).
+    WIN_KW_HI       = 1 << _HW_DESC_GEN.HWD_QUANT_CFG_WIN_KW_HI_SHIFT  # `quant_cfg[30]`: 5th bit (`kw[4]`) of `Spatial2DUnit` kernel W (`0..31`).
+    WIN_KH_HI       = 1 << _HW_DESC_GEN.HWD_QUANT_CFG_WIN_KH_HI_SHIFT  # `quant_cfg[31]`: 5th bit (`kh[4]`) of `Spatial2DUnit` kernel H (`0..31`).
 
 
 def pack_spatial_window_5b(
@@ -521,21 +541,27 @@ def pack_spatial_window_5b(
         if int(val) < 0 or int(val) > 31:
             raise ValueError(f"5-bit spatial parameter {name}={val} must be in [0..31].")
     ikh, ikw, ish, isw = int(kh), int(kw), int(sh), int(sw)
-    window_cfg = (
-        ((ikh & 0xF) << 28) |
-        ((ikw & 0xF) << 24) |
-        ((ish & 0xF) << 20) |
-        ((isw & 0xF) << 16) |
-        ((int(dh) & 0xF) << 12) |
-        ((int(dw) & 0xF) << 8) |
-        (int(aux) & 0xFF)
-    ) & 0xFFFFFFFF
-    quant_cfg_hi = (
-        (((ikh >> 4) & 1) << 31) |
-        (((ikw >> 4) & 1) << 30) |
-        (((ish >> 4) & 1) << 29) |
-        (((isw >> 4) & 1) << 28)
-    ) & 0xFFFFFFFF
+    window_cfg = int(_HW_DESC_GEN.pack_field_word(
+        "window_cfg",
+        {
+            "kh_lo": ikh & _HW_DESC_GEN.HWD_WINDOW_CFG_KH_LO_MASK,
+            "kw_lo": ikw & _HW_DESC_GEN.HWD_WINDOW_CFG_KW_LO_MASK,
+            "sh_lo": ish & _HW_DESC_GEN.HWD_WINDOW_CFG_SH_LO_MASK,
+            "sw_lo": isw & _HW_DESC_GEN.HWD_WINDOW_CFG_SW_LO_MASK,
+            "dh": int(dh) & _HW_DESC_GEN.HWD_WINDOW_CFG_DH_MASK,
+            "dw": int(dw) & _HW_DESC_GEN.HWD_WINDOW_CFG_DW_MASK,
+            "aux": int(aux) & _HW_DESC_GEN.HWD_WINDOW_CFG_AUX_MASK,
+        },
+    ))
+    quant_cfg_hi = int(_HW_DESC_GEN.pack_field_word(
+        "quant_cfg",
+        {
+            "win_kh_hi": (ikh >> 4) & _HW_DESC_GEN.HWD_QUANT_CFG_WIN_KH_HI_MASK,
+            "win_kw_hi": (ikw >> 4) & _HW_DESC_GEN.HWD_QUANT_CFG_WIN_KW_HI_MASK,
+            "win_sh_hi": (ish >> 4) & _HW_DESC_GEN.HWD_QUANT_CFG_WIN_SH_HI_MASK,
+            "win_sw_hi": (isw >> 4) & _HW_DESC_GEN.HWD_QUANT_CFG_WIN_SW_HI_MASK,
+        },
+    ))
     return window_cfg, quant_cfg_hi
 
 
@@ -573,51 +599,51 @@ GATHER_R0_CONST_INDICES  = 1 << 1  # Lookup table in `in_arena_off`; constant `i
 
 # `window_cfg[7:4]` encoding for `W4A8` `GROUP_QUANT` (`flags.modifier_flag == 1` on `GEMM`):
 #   `grp_kt_shift = log2(group_size // tile_k)` in `0..4` (`bits[7:4]`; `bits[3:0]` stay 0 for `SPATIAL2D`).
-LOWBIT_WIN_GRP_KT_SHIFT_OFF  = _CONTRACT_GEN.GEOMETRY_DEFAULT_LOWBIT_WIN_GRP_KT_SHIFT_OFF
-LOWBIT_WIN_GRP_KT_SHIFT_MASK = _CONTRACT_GEN.GEOMETRY_DEFAULT_LOWBIT_WIN_GRP_KT_SHIFT_MASK
-LOWBIT_GROUP_ENTRY_BYTES     = _CONTRACT_GEN.GEOMETRY_DEFAULT_LOWBIT_GROUP_ENTRY_BYTES  # 16-bit LE per `(group, channel)`: `[9:0]=g_mult_u10`, `[15:10]=g_wzp_s6`.
-LOWBIT_GROUP_MAX_MULT        = _CONTRACT_GEN.GEOMETRY_DEFAULT_LOWBIT_GROUP_MAX_MULT  # 10-bit unsigned group multiplier range `[0 .. 1023]`.
+LOWBIT_WIN_GRP_KT_SHIFT_OFF  = _HW_DESC_GEN.HWD_LOWBIT_WIN_GRP_KT_SHIFT_OFF
+LOWBIT_WIN_GRP_KT_SHIFT_MASK = _HW_DESC_GEN.HWD_LOWBIT_WIN_GRP_KT_SHIFT_MASK
+LOWBIT_GROUP_ENTRY_BYTES     = _HW_DESC_GEN.HWD_LOWBIT_GROUP_ENTRY_BYTES  # 16-bit LE per `(group, channel)`: `[9:0]=g_mult_u10`, `[15:10]=g_wzp_s6`.
+LOWBIT_GROUP_MAX_MULT        = _HW_DESC_GEN.HWD_LOWBIT_GROUP_MAX_MULT  # 10-bit unsigned group multiplier range `[0 .. 1023]`.
 LOWBIT_GROUP_SIZES           = tuple(_CONTRACT_GEN.LOWBIT_GROUP_SIZES)
 
 
 class HWOpMode(IntEnum):
     """TileEngine `flags.op_mode` (`bits[7:3]`) hardware execution modes."""
-    GEMM         = 0
-    DW_CONV      = 1
-    MAXPOOL      = 2
-    AVGPOOL      = 3
-    ELEMWISE_ADD = 4
-    ELEMWISE_MUL = 5
-    LUT_ACT      = 6
-    DMA_2D_OP    = 7
-    TRANSPOSE_2D = 8
-    BMM_DYN      = 9
-    LAYERNORM    = 10
-    RMSNORM      = 11
-    ROW_SOFTMAX  = 12
+    GEMM         = _HW_DESC_GEN.HWD_OP_MODE_GEMM
+    DW_CONV      = _HW_DESC_GEN.HWD_OP_MODE_DW_CONV
+    MAXPOOL      = _HW_DESC_GEN.HWD_OP_MODE_MAXPOOL
+    AVGPOOL      = _HW_DESC_GEN.HWD_OP_MODE_AVGPOOL
+    ELEMWISE_ADD = _HW_DESC_GEN.HWD_OP_MODE_ELEMWISE_ADD
+    ELEMWISE_MUL = _HW_DESC_GEN.HWD_OP_MODE_ELEMWISE_MUL
+    LUT_ACT      = _HW_DESC_GEN.HWD_OP_MODE_LUT_ACT
+    DMA_2D_OP    = _HW_DESC_GEN.HWD_OP_MODE_DMA_2D_OP
+    TRANSPOSE_2D = _HW_DESC_GEN.HWD_OP_MODE_TRANSPOSE_2D
+    BMM_DYN      = _HW_DESC_GEN.HWD_OP_MODE_BMM_DYN
+    LAYERNORM    = _HW_DESC_GEN.HWD_OP_MODE_LAYERNORM
+    RMSNORM      = _HW_DESC_GEN.HWD_OP_MODE_RMSNORM
+    ROW_SOFTMAX  = _HW_DESC_GEN.HWD_OP_MODE_ROW_SOFTMAX
 
 
 class DMAOpSubMode(IntEnum):
     """Sub-operation selector (`window_cfg[7:0]`) when `HWOpMode.DMA_2D_OP` is active."""
-    COPY_2D     = 0  # 2D strided burst copy (`CONCAT`, `SLICE`, interior `PAD`).
-    FILL_CONST  = 1  # 2D strided burst constant fill (`PAD` background `in_zp`).
-    RESIZE_NN   = 2  # Integer `sh x sw` nearest-neighbor spatial upsampling.
-    GATHER_ROWS = 3  # Streaming indirect row gather by `int32` index table at `in2_base`.
+    COPY_2D     = _HW_DESC_GEN.HWD_DMA_SUBMODE_COPY_2D  # 2D strided burst copy (`CONCAT`, `SLICE`, interior `PAD`).
+    FILL_CONST  = _HW_DESC_GEN.HWD_DMA_SUBMODE_FILL_CONST  # 2D strided burst constant fill (`PAD` background `in_zp`).
+    RESIZE_NN   = _HW_DESC_GEN.HWD_DMA_SUBMODE_RESIZE_NN  # Integer `sh x sw` nearest-neighbor spatial upsampling.
+    GATHER_ROWS = _HW_DESC_GEN.HWD_DMA_SUBMODE_GATHER_ROWS  # Streaming indirect row gather by `int32` index table at `in2_base`.
 
 
 class HWFeature(IntFlag):
     """Orthogonal hardware capability bits & composite presets (single source of truth)."""
-    CORE_BASE   = _CONTRACT_GEN.FEATURE_CORE_BASE
-    POINTWISE   = _CONTRACT_GEN.HW_FEATURE_POINTWISE  # 0x01: 256B LUT, UINT8/asym ZP, HW ElemwiseAdd/Mul, 2D DMA ops.
-    SPATIAL2D   = _CONTRACT_GEN.HW_FEATURE_SPATIAL2D  # 0x02: On-the-fly 2D sliding window (im2col/dilated, DWConv, Pool).
-    TRANSFORMER = _CONTRACT_GEN.HW_FEATURE_TRANSFORMER  # 0x04: 2D Transpose, dynamic Act*Act BMM, LayerNorm/RMSNorm/Softmax.
-    LOWBIT      = _CONTRACT_GEN.HW_FEATURE_LOWBIT  # 0x08: W4A8 INT4/UINT4 online unpack + group-wise scale.
+    CORE_BASE   = _HW_DESC_GEN.HWD_FEAT_CORE_BASE
+    POINTWISE   = _HW_DESC_GEN.HWD_FEAT_POINTWISE  # 0x01: 256B LUT, UINT8/asym ZP, HW ElemwiseAdd/Mul, 2D DMA ops.
+    SPATIAL2D   = _HW_DESC_GEN.HWD_FEAT_SPATIAL2D  # 0x02: On-the-fly 2D sliding window (im2col/dilated, DWConv, Pool).
+    TRANSFORMER = _HW_DESC_GEN.HWD_FEAT_TRANSFORMER  # 0x04: 2D Transpose, dynamic Act*Act BMM, LayerNorm/RMSNorm/Softmax.
+    LOWBIT      = _HW_DESC_GEN.HWD_FEAT_LOWBIT  # 0x08: W4A8 INT4/UINT4 online unpack + group-wise scale.
 
     # Composite presets in the same namespace:
     CNN    = _CONTRACT_GEN.HW_FEATURE_PRESET_CNN  # 0x03 (Default)
     SEQ_TF = _CONTRACT_GEN.HW_FEATURE_PRESET_SEQ_TF  # 0x05
     VIT    = _CONTRACT_GEN.HW_FEATURE_PRESET_VIT  # 0x07
-    FULL   = _CONTRACT_GEN.HW_FEATURE_PRESET_FULL  # 0x0F
+    FULL   = _HW_DESC_GEN.HWD_FEATURE_FULL  # 0x0F
 
     @classmethod
     def parse(cls, value: "HWFeature | int | str") -> "HWFeature":
@@ -1581,8 +1607,8 @@ class PackageIOBinding:
 @dataclass(init=False)
 class HWTileDesc:
     """64-byte (`16 x uint32`, `512-bit`) little-endian hardware `CommandRing` tile descriptor (`litenpu_hw_tile_desc_t`)."""
-    STRUCT_FMT = "<16I"
-    SIZE_BYTES = _CONTRACT_GEN.HW_DESC_BYTES
+    STRUCT_FMT = f"<{_HW_DESC_GEN.HWD_WORD_COUNT}I"
+    SIZE_BYTES = _HW_DESC_GEN.HWD_BYTES
 
     flags:          int = 0
     in_base:        int = 0
@@ -1661,34 +1687,21 @@ class HWTileDesc:
         )
 
     def to_words(self) -> tuple[int, ...]:
-        return (
-            int(self.flags) & 0xFFFFFFFF,
-            int(self.in_base) & 0xFFFFFFFF,
-            int(self.weight_base) & 0xFFFFFFFF,
-            int(self.epi_base) & 0xFFFFFFFF,
-            int(self.out_base) & 0xFFFFFFFF,
-            int(self.in_row_stride) & 0xFFFFFFFF,
-            int(self.out_row_stride) & 0xFFFFFFFF,
-            int(self.k_len) & 0xFFFFFFFF,
-            int(self.quant_cfg) & 0xFFFFFFFF,
-            int(self.in2_base) & 0xFFFFFFFF,
-            int(self.in2_stride) & 0xFFFFFFFF,
-            int(self.spatial_cfg) & 0xFFFFFFFF,
-            int(self.window_cfg) & 0xFFFFFFFF,
-            int(self.pad_zp_cfg) & 0xFFFFFFFF,
-            int(self.tile_coord) & 0xFFFFFFFF,
-            int(self.addr_space_cfg) & 0xFFFFFFFF,
+        return tuple(
+            int(getattr(self, name)) & 0xFFFFFFFF
+            for name in _HW_DESC_GEN.HWD_FIELD_NAMES
         )
 
     def pack(self) -> bytes:
-        assert struct.calcsize(self.STRUCT_FMT) == self.SIZE_BYTES
-        return struct.pack(self.STRUCT_FMT, *self.to_words())
+        raw = _HW_DESC_GEN.pack_hwd_bytes(self.to_words())
+        assert len(raw) == self.SIZE_BYTES
+        return raw
 
     @classmethod
     def unpack(cls, buf: bytes) -> "HWTileDesc":
         if len(buf) < cls.SIZE_BYTES:
             raise ValueError(f"Buffer too short for HWTileDesc ({len(buf)} < {cls.SIZE_BYTES}).")
-        return cls(*struct.unpack(cls.STRUCT_FMT, buf[:cls.SIZE_BYTES]))
+        return cls(*_HW_DESC_GEN.unpack_hwd_words(buf[:cls.SIZE_BYTES]))
 
     @classmethod
     def make_set_base(
@@ -1699,25 +1712,21 @@ class HWTileDesc:
     ) -> "HWTileDesc":
         """Build an inline 64-bit `OP_SET_BASE` (`w15[31:28] = 0x1`) pseudo-descriptor."""
         addr64 = int(base_addr64) & 0xFFFFFFFFFFFFFFFF
-        return cls(
-            in_base        = addr64 & 0xFFFFFFFF,
-            weight_base    = (addr64 >> 32) & 0xFFFFFFFF,
-            addr_space_cfg = pack_addr_space_cfg(
+        words = _HW_DESC_GEN.pack_hwd_words({
+            "in_base": addr64 & 0xFFFFFFFF,
+            "weight_base": (addr64 >> 32) & 0xFFFFFFFF,
+            "addr_space_cfg": pack_addr_space_cfg(
                 irq_fence   = irq_fence,
                 op_space_id = int(space_id),
                 desc_opcode = int(DescOpcode.OP_SET_BASE),
             ),
-        )
+        })
+        return cls(*words)
 
     @classmethod
     def make_nop_fence(cls, irq_fence: bool | int = True) -> "HWTileDesc":
         """Build an inline `OP_NOP_FENCE` (`w15[31:28] = 0x2`) barrier pseudo-descriptor."""
-        return cls(
-            addr_space_cfg = pack_addr_space_cfg(
-                irq_fence   = irq_fence,
-                desc_opcode = int(DescOpcode.OP_NOP_FENCE),
-            ),
-        )
+        return cls(*_HW_DESC_GEN.make_nop_fence_words(irq_fence))
 
 
 def align_up(value: int, alignment: int = LITENPU_ALIGN_BYTES) -> int:

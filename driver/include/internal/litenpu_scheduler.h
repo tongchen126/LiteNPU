@@ -18,6 +18,7 @@
 #include "litenpu_cmd_builder.h"
 #include "litenpu_driver.h"
 #include "litenpu_hw_regs.h"
+#include "litenpu_hw_desc_contract_gen.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,8 +45,8 @@ typedef enum {
 
 /* Binding table slots `0..6` map to hardware `BASE_REG[0..6]`/`OP_SET_BASE`; slot `7` is the
  * per-core ONCHIP arena (`SPACE_ONCHIP`) and never emits `OP_SET_BASE` (raw on-chip offsets). */
-#define LITENPU_NUM_BINDABLE_SPACES      8u /* `SPACE_RAW (0)` .. `SPACE_ONCHIP (7)` */
-#define LITENPU_NUM_BASE_REG_SPACES      7u /* `OP_SET_BASE`/`BASE_REG` spaces `0..6` */
+#define LITENPU_NUM_BINDABLE_SPACES      (LP_HWD_SPACE_ONCHIP + 1u) /* `SPACE_RAW (0)` .. `SPACE_ONCHIP (7)` */
+#define LITENPU_NUM_BASE_REG_SPACES      (LP_HWD_MAX_SET_BASE_SPACE_ID + 1u) /* `OP_SET_BASE`/`BASE_REG` spaces `0..6` */
 
 typedef struct {
     litenpu_dev_addr_t base_addrs[LITENPU_NUM_BASE_REG_SPACES]; /* 64-bit DMA physical base per `AddrSpaceID 0..6` */
@@ -104,10 +105,10 @@ static inline int litenpu_binding_set_bo(
     if (space_id >= LITENPU_NUM_BINDABLE_SPACES) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+    if (bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
         /* ONCHIP BOs are per-core: only space 7 binding is valid; ownership is checked at submit.
          * The raw on-chip offset lives in `bo->dev_addr`; no `BASE_REG` slot is consumed. */
-        if (space_id != (uint8_t)LITENPU_SPACE_ONCHIP ||
+        if (space_id != (uint8_t)LP_HWD_SPACE_ONCHIP ||
             bo->partition != (uint8_t)LITENPU_BO_ONCHIP) {
             return LITENPU_ERR_INVALID_ARG;
         }
@@ -116,7 +117,7 @@ static inline int litenpu_binding_set_bo(
         bt->onchip_generation  = bo->generation;
         return LITENPU_OK;
     }
-    if (space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+    if (space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
         return LITENPU_ERR_INVALID_ARG;
     }
     rc = litenpu_binding_set_addr(bt, space_id, bo->dev_addr);

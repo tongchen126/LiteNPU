@@ -2589,10 +2589,16 @@ def materialize_hw_input_buffer(
     tile_n: int = 16,
     group_idx: int = 0,
     num_groups: int = 1,
+    dst_offset: int | None = None,
 ) -> None:
-    """Materialize `[m_padded, k_padded]` activation scratch buffer at `layer.in2_arena_off`."""
+    """Materialize `[m_padded, k_padded]` activation scratch buffer.
+
+    Writes at `dst_offset` when supplied; the default preserves the legacy
+    single-group behavior of writing at `layer.in2_arena_off`.  Grouped HW
+    execution materializes group `g` at `layer.in2_arena_off + g*m_padded*k_padded`.
+    """
     m_logical = layer.out_h * layer.out_w
-    dst_bytes = layer.m_padded * layer.k_padded
+    target_off = int(layer.in2_arena_off) if dst_offset is None else int(dst_offset)
     s1_str = _src1_stride(layer, tile_n)
     in_np_dt = _np_dt(layer.in_dtype)
 
@@ -2643,7 +2649,7 @@ def materialize_hw_input_buffer(
     else:
         scratch[:m_logical, :layer.in_c] = x_2d.view(np.uint8)
 
-    _write_blob(ddr_mem, layer.in2_arena_off, scratch.tobytes())
+    _write_blob(ddr_mem, target_off, scratch.tobytes())
 
 
 # Single-Tile Hardware Datapath Emulation ----------------------------------------------------------
@@ -3327,11 +3333,19 @@ class GoldenTileEmulator:
             )
             w_grp_bytes = n_tiles_g * nt_w_bytes
 
+            group_scratch_bytes = int(layer.m_padded) * int(layer.k_padded)
             for g in range(groups):
                 if LayerFlags.IM2COL_NEEDED in flags:
-                    materialize_hw_input_buffer(arena, layer, tile_n=tn, group_idx=g, num_groups=groups)
+                    act_base = layer.in2_arena_off + g * group_scratch_bytes
+                    materialize_hw_input_buffer(
+                        arena,
+                        layer,
+                        tile_n=tn,
+                        group_idx=g,
+                        num_groups=groups,
+                        dst_offset=act_base,
+                    )
                     act_mem = ddr_mem
-                    act_base = layer.in2_arena_off
                     act_stride = k_padded
                 elif LayerFlags.SPATIAL_IM2COL in flags:
                     act_mem = in_mem
@@ -4809,20 +4823,53 @@ def export_golden_tile_vectors(
 
     tm, tn, sk = emu.tile_m, emu.tile_n, emu.simd_k
     k_padded = layer.k_padded
-    if LayerFlags.IM2COL_NEEDED in flags:
-        materialize_hw_input_buffer(arena, layer, tile_n=tn)
-        act_mem = _arena_target(arena, False)
-        act_base = layer.in2_arena_off
-        act_stride = k_padded
-    else:
-        act_mem = _arena_target(arena, layer.in_onchip)
-        act_base = layer.in_arena_off
-        act_stride = _src1_stride(layer, tn)
-
+    op = OpType(layer.op_type)
+    groups = max(1, int(layer.aux_u16)) if op == OpType.CONV2D else 1
+    if (int(layer.in_c) % groups) != 0 or (int(layer.out_c) % groups) != 0:
+        raise ValueError(
+            f"Layer {layer_idx} channels in_c={layer.in_c}, out_c={layer.out_c} not divisible by groups={groups}."
+        )
+    c_in_g = int(layer.in_c) // groups
+    c_out_g = int(layer.out_c) // groups
+    if (int(layer.n_padded) % groups) != 0:
+        raise ValueError(f"Layer {layer_idx} n_padded={layer.n_padded} not divisible by groups={groups}.")
+    n_pad_g = int(layer.n_padded) // groups
+    if tn <= 0 or (n_pad_g % tn) != 0:
+        raise ValueError(f"Layer {layer_idx} n_pad_group={n_pad_g} not divisible by tile_n={tn}.")
+    n_tiles_g = n_pad_g // tn
     m_tiles = layer.m_padded // tm
     n_tiles = layer.n_padded // tn
+    if n_tiles != groups * n_tiles_g:
+        raise ValueError(
+            f"Layer {layer_idx} n_tiles={n_tiles} != groups*n_tiles_g={groups * n_tiles_g}."
+        )
     if not (0 <= m_tile < m_tiles) or not (0 <= n_tile < n_tiles):
         raise ValueError(f"(m_tile={m_tile}, n_tile={n_tile}) out of bounds ({m_tiles}, {n_tiles}).")
+    g = n_tile // n_tiles_g
+    nt_in_g = n_tile % n_tiles_g
+
+    in_mem = _arena_target(arena, layer.in_onchip)
+    if LayerFlags.IM2COL_NEEDED in flags:
+        group_scratch_bytes = int(layer.m_padded) * int(layer.k_padded)
+        for gi in range(groups):
+            materialize_hw_input_buffer(
+                arena,
+                layer,
+                tile_n=tn,
+                group_idx=gi,
+                num_groups=groups,
+                dst_offset=layer.in2_arena_off + gi * group_scratch_bytes,
+            )
+        act_mem = _arena_target(arena, False)
+        act_base = layer.in2_arena_off + g * group_scratch_bytes
+        act_stride = k_padded
+    else:
+        act_mem = in_mem
+        if LayerFlags.SPATIAL_IM2COL in flags:
+            act_base = layer.in_arena_off + (g * align_up(c_in_g, emu.tile_k) if groups > 1 else 0)
+        else:
+            act_base = layer.in_arena_off + (g * c_in_g if groups > 1 else 0)
+        act_stride = _src1_stride(layer, tn)
 
     per_ch = (LayerFlags.PER_CHANNEL_REQ in flags)
     fused_lut = (LayerFlags.FUSED_LUT in flags)
@@ -4910,6 +4957,13 @@ def export_golden_tile_vectors(
     emu._execute_layer(arena, layer)
     arena_after_layer = bytes(arena)
 
+    out_tb = (LayerFlags.TILE_BLOCKED_OUT in flags)
+    if out_tb:
+        out_base_off = int(layer.out_arena_off) + (m_tile * n_tiles + n_tile) * (tm * tn)
+    else:
+        out_col_start = (g * c_out_g + nt_in_g * tn) if groups > 1 else (n_tile * tn)
+        out_base_off = int(layer.out_arena_off) + m_tile * tm * int(layer.n_padded) + out_col_start
+
     return {
         "layer_idx":             layer_idx,
         "layer_desc":            layer,
@@ -4929,7 +4983,7 @@ def export_golden_tile_vectors(
         "act_base_off":          int(act_base + m_tile * tm * act_stride),
         "weight_base_off":       int(emu.header.weights_offset + layer.weight_pkg_off + n_tile * nt_w_bytes),
         "epilogue_base_off":     int(emu.header.epilogue_offset + epi_off),
-        "out_base_off":          int(layer.out_arena_off + m_tile * tm * layer.n_padded + n_tile * tn),
+        "out_base_off":          out_base_off,
         "act_tile_i8":           act_tile_i8,
         "weight_tile_packed_i8": weight_tile_packed_i8,
         "epilogue_bytes":        epi_bytes,

@@ -15,19 +15,28 @@ No FPGA or proprietary runtime SDK is required:
   selected ``HardwareConfig`` under both ``disabled`` and ``auto_cpu`` policies.
   (The real ExecuTorch Edge-dialect path needs optional ``torch``/``executorch``;
   availability is reported and ONNX node decisions are used as the host-side proxy.)
-* **Boundary IO / layout / copy model**: mirrors the host-view path in
-  ``driver/common/litenpu_session_io.c`` (the sole user tensor boundary: LOGICAL
+* **Boundary IO / layout / copy model**: mirrors the framework-wrapper host-view
+  path through the Phase 6 thin adapters (``litenpu_context_*`` ->
+  ``driver/common/litenpu_session_io.c``, the sole user tensor boundary: LOGICAL
   layout detection, fused single-pass FP32 quantize/dequantize + layout/strided
   staging without an FP32 temp buffer, staging allocation, tensor layout
   transpose), ``driver/common/litenpu_session.c`` (staging/cache orchestration),
   and ``driver/common/litenpu_runner.c`` + ``litenpu_runner_rows.c`` (staging ->
   arena input copy and arena -> staging output copy; direct-BO zero-copy is
-  skipped when layout != NONE or no BO).
+  skipped when layout != NONE or no BO). The ORT ``KernelComputeV2`` and ET
+  ``BackendInterface::execute`` wrappers build LOGICAL host views without a BO;
+  the direct C / ET standalone tensor-view APIs forward caller views unchanged
+  (RAW/LOGICAL and optional BO).
 * **Runner/session boundary metrics**: mirrors static runner plan flags
   (``pure_hw_single_seg``, ``num_steps``, direct-in/out eligibility, batch/async
   fast-path eligibility) without executing hardware.
-* **Custom-op / runtime pattern audit**: lightweight regex audit of adapter and
-  driver source files for known layout/copy/alloc/mutex/single-sample patterns.
+* **Adapter / runtime pattern audit**: lightweight regex audit of current adapter
+  and driver source files for Phase 6 thin-adapter markers (ORT shared model +
+  pooled per-request contexts + stack/slot-owned views, no session-per-execute or
+  per-execute heap views; ET shared model + per-thread TLS context + fixed stack
+  views, no delegate/session), the intentional LOGICAL host views and explicit
+  default-disabled fallback policy, plus driver layout/copy/FP32/session/runner
+  markers.
 """
 
 from __future__ import annotations
@@ -82,14 +91,21 @@ from test.profiling.structural import (
 
 _SOURCE_PATTERNS: tuple[tuple[str, str, str], ...] = (
     ("ort_logical_layout_view", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"LITENPU_IO_LAYOUT_LOGICAL"),
-    ("ort_single_sample_session_run", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"litenpu_session_run\("),
+    ("ort_context_pool_slots", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"litenpu_ort_ctx_slot_t"),
+    ("ort_context_run_calls", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"litenpu_context_run(?:_batch)?\("),
+    ("ort_shared_model_context_create", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"litenpu_model_(?:load_buffer_ex|create_context_ex)\("),
     ("ort_kernel_mutex_guard", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"pthread_mutex_lock\(&kernel->mu\)"),
     ("ort_default_fallback_disabled", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"policy\s*=\s*LITENPU_FALLBACK_DISABLED"),
     ("ort_stack_io_views", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"LITENPU_ORT_STACK_IO"),
+    ("ort_slot_owned_view_buffers", "adapters/onnxruntime/litenpu_ort_custom_op.c", r"slot->(?:in|out)_views"),
     ("et_logical_layout_view", "adapters/executorch/litenpu_et_backend.cpp", r"LITENPU_IO_LAYOUT_LOGICAL"),
-    ("et_single_sample_delegate_execute", "adapters/executorch/litenpu_et_backend.cpp", r"litenpu_delegate_execute\("),
-    ("et_per_execute_vector_alloc", "adapters/executorch/litenpu_et_backend.cpp", r"std::vector<litenpu_tensor_view_t>"),
-    ("et_handle_mutex_guard", "adapters/executorch/litenpu_et_backend.cpp", r"MutexGuard lock\(handle->mu\)"),
+    ("et_per_thread_tls_context_cache", "adapters/executorch/litenpu_et_backend.cpp", r"thread_local\s+ThreadContextCache\s+g_thread_context_cache"),
+    ("et_context_acquire", "adapters/executorch/litenpu_et_backend.cpp", r"acquire_thread_context\("),
+    ("et_shared_model_load", "adapters/executorch/litenpu_et_backend.cpp", r"litenpu_model_load_buffer\("),
+    ("et_context_create_from_shared_model", "adapters/executorch/litenpu_et_backend.cpp", r"litenpu_model_create_context_ex\("),
+    ("et_context_api_execution", "adapters/executorch/litenpu_et_backend.cpp", r"litenpu_context_(?:run(?:_async|_batch)?|poll|wait|cancel)\("),
+    ("et_fixed_stack_io_views", "adapters/executorch/litenpu_et_backend.cpp", r"kMaxIoViews"),
+    ("et_handle_mutex_guard", "adapters/executorch/litenpu_et_backend.cpp", r"MutexGuard\s+\w+\(handle->mu\)"),
     ("et_default_fallback_disabled", "adapters/executorch/litenpu_et_backend.cpp", r"cfg\.fallback_policy\s*=\s*LITENPU_FALLBACK_DISABLED"),
     ("session_layout_transpose_scalar_loops", "driver/common/litenpu_session_io.c", r"static void sess_(?:pack_strided|unpack_strided|pack_layout_to_nhwc|unpack_nhwc_to_layout)\("),
     ("session_staging_buffer_cache", "driver/common/litenpu_session.c", r"staging_host"),
@@ -107,7 +123,7 @@ _SOURCE_AUDIT_CACHE: dict[str, Any] | None = None
 
 
 def source_pattern_audit(force: bool = False) -> dict[str, Any]:
-    """Scan adapter/driver sources for known runtime patterns (cached)."""
+    """Scan adapter/driver sources for current thin-adapter and runtime patterns (cached)."""
     global _SOURCE_AUDIT_CACHE
     if _SOURCE_AUDIT_CACHE is not None and not force:
         return _SOURCE_AUDIT_CACHE
@@ -401,7 +417,7 @@ def _binding_layout_xform(layout_code: int, ndim: int, shape: list[int]) -> str 
 
 
 def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) -> dict[str, Any]:
-    """Static model of adapter/session boundary layout transforms, staging and copy passes."""
+    """Static model of Phase 6 thin-adapter/session boundary transforms, staging and copy passes."""
     lowered = compiled.lowered
     gir = compiled.graph_ir
     bindings = list(compiled.io_bindings)
@@ -511,7 +527,9 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                     "note": "sess_pack_layout_to_nhwc into quantized staging",
                 })
             if staging_required or True:
-                # Adapters pass LOGICAL host views without a BO -> runner copies host/staged data to arena.
+                # Framework wrapper views (ORT KernelComputeV2 / ET BackendInterface::execute)
+                # are LOGICAL host pointers without a BO -> runner copies host/staged data to arena.
+                # Direct C/ET standalone tensor-view APIs can pass BO-backed RAW views unchanged.
                 copy_passes.append({
                     "stage": "session_staging_to_runner_arena",
                     "direction": "input",
@@ -519,12 +537,15 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                     "bytes": int(storage_bytes),
                     "note": (
                         "runner_copy_inputs_to_workspace / ltr_copy_input_rows memcpy or "
-                        "row-pad copy of staged input bytes into the arena slot; adapter "
-                        "path does not pass a BO"
+                        "row-pad copy of staged input bytes into the arena slot; framework "
+                        "wrapper LOGICAL host views (ORT KernelComputeV2 / ET wrapper execute) "
+                        "do not pass a BO, while direct C/ET tensor-view APIs may pass "
+                        "BO-backed RAW views unchanged"
                     ),
                 })
         else:
-            # Adapter output views are host LOGICAL pointers without BO -> runner copies arena to staging.
+            # Framework wrapper output views are host LOGICAL pointers without BO -> runner
+            # copies arena to staging; direct C/ET tensor-view APIs may pass BO-backed RAW views.
             copy_passes.append({
                 "stage": "runner_arena_to_session_staging",
                 "direction": "output",
@@ -532,7 +553,9 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
                 "bytes": q_bytes,
                 "note": (
                     "runner_copy_outputs_from_workspace / ltr_copy_output_logical memcpy "
-                    "or row-compact copy; adapter path does not pass a BO"
+                    "or row-compact copy; framework wrapper LOGICAL host views do not pass "
+                    "a BO, while direct C/ET tensor-view APIs may pass BO-backed RAW views "
+                    "unchanged"
                 ),
             })
             if needs_dequant:
@@ -620,8 +643,12 @@ def analyze_boundary_io(compiled: CompiledPackage, hw_config: HardwareConfig) ->
             "Mirrors driver/common/litenpu_session_io.c LOGICAL-view handling (fused single-pass "
             "FP32 quantize/dequantize + layout staging per MF-17, no trailing FP32 temp) and "
             "driver/common/litenpu_runner.c + litenpu_runner_rows.c staging/arena copies. "
-            "Assumes framework passes FP32 for float QDQ boundaries and LOGICAL layout (ORT/ET adapters). "
-            "Actual discrete-device BO_SYNC copies depend on backend; measured host wall timing is in phases.driver_probe."
+            "Phase 6 thin adapters execute via the public litenpu_context_* API; the framework "
+            "wrappers (ORT KernelComputeV2 / ET BackendInterface::execute) pass FP32 for float "
+            "QDQ boundaries with LOGICAL host views and no BO, while direct C/ET standalone "
+            "tensor-view APIs forward caller views unchanged (RAW/LOGICAL and optional BO). "
+            "This copy-pass estimate models the framework-wrapper LOGICAL host-view path; actual "
+            "discrete-device BO_SYNC copies depend on backend; measured host wall timing is in phases.driver_probe."
         ),
         "io_bindings": io_records,
         "input_bindings": [r for r in io_records if r["direction"] == "input"],
@@ -771,7 +798,7 @@ def analyze_driver_static(
     hw_config: HardwareConfig,
     structure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Static session/runner boundary metrics matching compiler/runner semantics."""
+    """Static session/context/runner boundary metrics matching compiler/runner semantics."""
     if structure is None:
         from test.profiling.structural import profile_structure
         structure = profile_structure(compiled, hw_config)
@@ -803,17 +830,26 @@ def analyze_driver_static(
             "default_arena_slots_on_ddr_single_core": 2,
             "shape_cache_entries": 8,
             "session_lock_held_during_sync_run": True,
-            "note": "Static mirror of session/runner decisions; no execution.",
+            "note": (
+                "Static mirror of driver session/context/runner decisions; Phase 6 adapters "
+                "execute through litenpu_context_* (ORT pooled per-request contexts; ET "
+                "per-thread TLS context) without holding an adapter lock across execute; "
+                "no execution."
+            ),
         },
         "direct_io_eligibility": {
             "direct_in_static_eligible": bool(direct_in_ok),
             "direct_in_reason": direct_in_reason,
             "direct_out_static_eligible": bool(direct_out_ok),
             "direct_out_reason": direct_out_reason,
-            "adapter_path_zero_copy_bo_possible": False,
+            "adapter_path_zero_copy_bo_possible": True,
             "note": (
                 "Runner direct-in/out zero-copy requires caller-passed 64B-aligned BO and "
-                "layout_xform==NONE; ORT/ET adapters use LOGICAL host views without BO."
+                "layout_xform==NONE. Phase 6 direct C/ET standalone tensor-view APIs forward "
+                "caller views unchanged, so BO-backed zero-copy is possible through those "
+                "APIs; framework-wrapper paths (ORT KernelComputeV2 / ET "
+                "BackendInterface::execute) still build LOGICAL host views without a BO and "
+                "use the staging copies modeled by analyze_boundary_io()."
             ),
         },
         "memory_boundaries": {

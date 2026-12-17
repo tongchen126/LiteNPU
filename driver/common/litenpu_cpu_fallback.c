@@ -51,61 +51,6 @@ void cf_memset(void *dst, uint8_t val, size_t n)
     }
 }
 
-static uint32_t cf_f32_to_bits(float v)
-{
-    const uint8_t *p = (const uint8_t *)&v;
-    return (uint32_t)p[0] |
-           ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
-static bool cf_f32_is_valid_pos_scale(float s)
-{
-    uint32_t u       = cf_f32_to_bits(s);
-    uint32_t sign    = (u >> 31) & 1u;
-    uint32_t exp_raw = (u >> 23) & 0xFFu;
-
-    if (exp_raw == 0xFFu || (u & 0x7FFFFFFFu) == 0u || sign != 0u) {
-        return false;
-    }
-    return true;
-}
-
-static int32_t cf_round_f32_to_i32(float x)
-{
-    int32_t t;
-    float   frac;
-
-    /* NaN check */
-    if (x != x) {
-        return 0;
-    }
-    if (x >= 2147483520.0f) {
-        return 2147483647;
-    }
-    if (x <= -2147483648.0f) {
-        return (-2147483647 - 1);
-    }
-
-    t    = (int32_t)x;
-    frac = x - (float)t;
-    if (frac > 0.5f) {
-        t += 1;
-    } else if (frac < -0.5f) {
-        t -= 1;
-    } else if (frac == 0.5f) {
-        if ((t & 1) != 0) {
-            t += 1;
-        }
-    } else if (frac == -0.5f) {
-        if ((t & 1) != 0) {
-            t -= 1;
-        }
-    }
-    return t;
-}
-
 uint32_t cf_load_le32(const uint8_t *p)
 {
     return (uint32_t)p[0] |
@@ -437,40 +382,22 @@ int litenpu_cpu_quantize_f32(
     int32_t         zero_point,
     litenpu_dtype_t dst_dtype)
 {
-    size_t i;
+    uint8_t *dst = (uint8_t *)dst_q;
+    size_t   i;
 
     if (src_f32 == NULL || dst_q == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (!cf_f32_is_valid_pos_scale(scale)) {
+    if (!lp_layout_f32_scale_valid(scale)) {
         return LITENPU_ERR_INVALID_ARG;
     }
     if (!cf_is_valid_act_dtype(dst_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
 
-    if (dst_dtype == LITENPU_DTYPE_UINT8) {
-        uint8_t *dst = (uint8_t *)dst_q;
-        for (i = 0u; i < num_elems; ++i) {
-            int64_t q = (int64_t)cf_round_f32_to_i32(src_f32[i] / scale) + (int64_t)zero_point;
-            if (q < 0) {
-                q = 0;
-            } else if (q > 255) {
-                q = 255;
-            }
-            dst[i] = (uint8_t)q;
-        }
-    } else {
-        int8_t *dst = (int8_t *)dst_q;
-        for (i = 0u; i < num_elems; ++i) {
-            int64_t q = (int64_t)cf_round_f32_to_i32(src_f32[i] / scale) + (int64_t)zero_point;
-            if (q < -128) {
-                q = -128;
-            } else if (q > 127) {
-                q = 127;
-            }
-            dst[i] = (int8_t)q;
-        }
+    for (i = 0u; i < num_elems; ++i) {
+        dst[i] = lp_layout_quantize_f32_scalar(
+            src_f32[i], scale, zero_point, (uint8_t)dst_dtype);
     }
     return LITENPU_OK;
 }
@@ -483,28 +410,22 @@ int litenpu_cpu_dequantize_f32(
     int32_t         zero_point,
     litenpu_dtype_t src_dtype)
 {
-    size_t i;
+    const uint8_t *src = (const uint8_t *)src_q;
+    size_t         i;
 
     if (src_q == NULL || dst_f32 == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    if (!cf_f32_is_valid_pos_scale(scale)) {
+    if (!lp_layout_f32_scale_valid(scale)) {
         return LITENPU_ERR_INVALID_ARG;
     }
     if (!cf_is_valid_act_dtype(src_dtype)) {
         return LITENPU_ERR_UNSUPPORTED_DTYPE;
     }
 
-    if (src_dtype == LITENPU_DTYPE_UINT8) {
-        const uint8_t *src = (const uint8_t *)src_q;
-        for (i = 0u; i < num_elems; ++i) {
-            dst_f32[i] = (float)((int32_t)src[i] - zero_point) * scale;
-        }
-    } else {
-        const int8_t *src = (const int8_t *)src_q;
-        for (i = 0u; i < num_elems; ++i) {
-            dst_f32[i] = (float)((int32_t)src[i] - zero_point) * scale;
-        }
+    for (i = 0u; i < num_elems; ++i) {
+        dst_f32[i] = lp_layout_dequantize_f32_scalar(
+            src[i], (uint8_t)src_dtype, scale, zero_point);
     }
     return LITENPU_OK;
 }

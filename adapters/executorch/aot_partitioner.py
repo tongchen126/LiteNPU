@@ -16,12 +16,11 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from litenpu.common import (
-    HWFeature,
     HardwareConfig,
     LayerFlags,
     OpType,
 )
-from litenpu.compiler.frontend_onnx import _NODE_DISPATCH, _NONLINEAR_OPS
+from litenpu.compiler import capabilities
 from litenpu.compiler.packer import compile_onnx_to_package
 
 ETLT_MAGIC       = 0x544C5445  # Little-endian "ETLT"
@@ -29,154 +28,33 @@ ETLT_VERSION     = 1
 ETLT_HEADER_FMT  = "<IIII"
 ETLT_HEADER_SIZE = 16
 
-_FALLBACK_POLICY_CODES: dict[str, int] = {
-    "auto_cpu":  0,
-    "auto":      0,
-    "disabled":  1,
-    "force_cpu": 2,
-}
-
-_FALLBACK_POLICY_NAMES: dict[str, str] = {
-    "auto_cpu":  "auto_cpu",
-    "auto":      "auto_cpu",
-    "disabled":  "disabled",
-    "force_cpu": "force_cpu",
-}
-
-_ZERO_COST_OPS = frozenset({
-    "Flatten",
-    "Reshape",
-    "Squeeze",
-    "Unsqueeze",
-    "Identity",
-    "Dropout",
-    "Cast",
-    "QuantizeLinear",
-    "DequantizeLinear",
-})
-
-_SPATIAL_POOL_OPS = frozenset({
-    "MaxPool",
-    "AveragePool",
-    "GlobalAveragePool",
-    "GlobalMaxPool",
-    "QLinearAveragePool",
-    "QLinearGlobalAveragePool",
-})
-
-_POINTWISE_DMA_OPS = frozenset({
-    "Add",
-    "Mul",
-    "Sub",
-    "Div",
-    "QLinearAdd",
-    "QLinearMul",
-    "Relu",
-    "Clip",
-    "QLinearSigmoid",
-    "QLinearLeakyRelu",
-    "Concat",
-    "QLinearConcat",
-    "Slice",
-    "Pad",
-    "Resize",
-    "Upsample",
-    "Gather",
-}) | frozenset(_NONLINEAR_OPS)
-
-_TRANSFORMER_OPS = frozenset({
-    "LayerNormalization",
-    "SimplifiedLayerNormalization",
-    "RMSNormalization",
-    "Softmax",
-    "Transpose",
-})
-
-_CPU_ONLY_OPS = frozenset({
-    "ConvTranspose",
-    "QLinearConvTranspose",
-    "GroupNormalization",
-    "InstanceNormalization",
-    "ReduceMean",
-    "ReduceMax",
-    "ReduceMin",
-    "ReduceSum",
-    "Pow",
-    "Where",
-    "PRelu",
-    "DepthToSpace",
-    "SpaceToDepth",
-    "ArgMax",
-    "Split",
-    "Expand",
-    "Tile",
-})
-
-_BOUNDARY_PASS_OPS = frozenset({
-    int(OpType.NOP),
-    int(OpType.FLATTEN_RESHAPE),
-    int(OpType.QUANTIZE_INPUT),
-    int(OpType.DEQUANTIZE_OUTPUT),
-})
-
-
-def _get_str_attr(node: onnx.NodeProto, name: str, default: str = "") -> str:
-    for attr in node.attribute:
-        if attr.name == name and attr.type == onnx.AttributeProto.STRING:
-            return attr.s.decode("utf-8", errors="replace").lower()
-    return default
+# Compatibility re-exports derived from the single-source `compiler.capabilities` tables
+# (used by profiling/analysis helpers; no local duplicate capability/fusion tables).
+_FALLBACK_POLICY_CODES = capabilities.FALLBACK_POLICY_CODES
+_FALLBACK_POLICY_NAMES = capabilities.FALLBACK_POLICY_NAMES
+_ZERO_COST_OPS         = capabilities.ONNX_BOUNDARY_OPS
+_SPATIAL_POOL_OPS      = capabilities.ONNX_SPATIAL_POOL_OPS
+_POINTWISE_DMA_OPS     = capabilities.ONNX_POINTWISE_DMA_OPS
+_TRANSFORMER_OPS       = capabilities.ONNX_TRANSFORMER_OPS
+_CPU_ONLY_OPS          = capabilities.ONNX_CPU_ONLY_OPS
+_BOUNDARY_PASS_OPS     = capabilities.BOUNDARY_PASS_LAYER_OPS
 
 
 def can_partition_onnx_node(
     node: onnx.NodeProto,
     hw_config: HardwareConfig = HardwareConfig(),
     fallback_policy: str = "disabled",
+    *,
+    fusion_context: capabilities.OnnxFusionContext | None = None,
 ) -> bool:
     """Return True if `node` can be partitioned into a LiteNPU ExecuTorch/ORT subgraph."""
-    op = str(node.op_type)
-    if op != "DequantizeLinear" and op not in _NODE_DISPATCH:
-        return False
-
-    pol = str(fallback_policy).strip().lower()
-    if pol not in _FALLBACK_POLICY_CODES:
-        raise ValueError(
-            f"Unsupported fallback_policy={fallback_policy!r}; "
-            "expected 'disabled', 'auto_cpu', or 'force_cpu'."
-        )
-
-    if pol != "disabled":
-        return True
-
-    feats = hw_config.features
-    if op in _ZERO_COST_OPS:
-        return True
-    if op in _CPU_ONLY_OPS:
-        return False
-    if op in ("Conv", "QLinearConv", "Gemm", "MatMul", "QLinearMatMul"):
-        return True
-    if op == "MatMulNBits":
-        return HWFeature.LOWBIT in feats
-    if op in _SPATIAL_POOL_OPS:
-        return HWFeature.SPATIAL2D in feats
-    if op in _TRANSFORMER_OPS:
-        return HWFeature.TRANSFORMER in feats
-    if op in _POINTWISE_DMA_OPS:
-        if op == "Resize":
-            mode = _get_str_attr(node, "mode", "nearest")
-            if mode != "nearest":
-                return False
-        if op == "Pad":
-            mode = _get_str_attr(node, "mode", "constant")
-            if mode != "constant":
-                return False
-        if op in ("Relu", "Clip"):
-            # Simple ReLU/Clip can fuse into Conv/Gemm even on CORE_BASE,
-            # while standalone LUT activations require POINTWISE.
-            return True
-        return HWFeature.POINTWISE in feats
-    if op == "BatchNormalization":
-        return True
-    return False
+    decision = capabilities.onnx_node_partition_decision(
+        node,
+        hw_config=hw_config,
+        fallback_policy=fallback_policy,
+        fusion_context=fusion_context,
+    )
+    return bool(decision.eligible)
 
 
 def compile_subgraph_to_delegate_blob(
@@ -185,13 +63,8 @@ def compile_subgraph_to_delegate_blob(
     fallback_policy: str = "disabled",
 ) -> bytes:
     """Compile an ONNX subgraph into a 16B `ETLT`-framed LiteNPU delegate payload."""
-    pol_key = str(fallback_policy).strip().lower()
-    if pol_key not in _FALLBACK_POLICY_CODES:
-        raise ValueError(
-            f"Unsupported fallback_policy={fallback_policy!r}; "
-            "expected 'disabled', 'auto_cpu', or 'force_cpu'."
-        )
-    pol_code = _FALLBACK_POLICY_CODES[pol_key]
+    pol_key = capabilities.normalize_fallback_policy(fallback_policy)
+    pol_code = capabilities.fallback_policy_code(pol_key)
 
     compiled = compile_onnx_to_package(onnx_model, hw_config=hw_config)
     if pol_key == "disabled":
@@ -531,7 +404,7 @@ if _HAS_EXECUTORCH:
             if cs.key == "features":
                 features = raw
             elif cs.key == "fallback_policy":
-                fallback_policy = _FALLBACK_POLICY_NAMES.get(raw.lower(), raw.lower())
+                fallback_policy = capabilities.normalize_fallback_policy(raw)
             elif cs.key == "onchip_kb":
                 onchip_kb = int(raw, 0)
             elif cs.key == "tile_m":
@@ -614,11 +487,125 @@ if _HAS_EXECUTORCH:
             self.hw_config = hw_config
             self._supported_nodes = self._compute_supported_nodes()
 
+        def _partition_eligible(
+            self,
+            op_name: str,
+            *,
+            attrs: dict[str, Any] | None = None,
+            fusion_context: capabilities.OnnxFusionContext | None = None,
+        ) -> bool:
+            decision = capabilities.onnx_op_partition_decision(
+                op_name,
+                hw_config=self.hw_config,
+                fallback_policy="disabled",
+                attrs=attrs,
+                fusion_context=fusion_context,
+            )
+            return bool(decision.eligible)
+
+        def _trace_fx_producer_from(self, arg: Any) -> tuple[Any, str]:
+            cur = arg
+            seen: set[int] = set()
+            while isinstance(cur, torch.fx.Node) and id(cur) not in seen:
+                seen.add(id(cur))
+                if cur.op != "call_function":
+                    return None, ""
+                t = _edge_target_name(cur.target)
+                if t in (
+                    "aten.convolution.default",
+                    "aten.addmm.default",
+                    "aten.mm.default",
+                    "aten.linear.default",
+                    "aten.bmm.default",
+                ):
+                    return cur, t
+                if t in (
+                    "quantized_decomposed.dequantize_per_tensor.default",
+                    "quantized_decomposed.dequantize_per_tensor.tensor",
+                    "quantized_decomposed.dequantize_per_channel.default",
+                    "quantized_decomposed.quantize_per_tensor.default",
+                    "quantized_decomposed.quantize_per_tensor.tensor",
+                    "aten.view_copy.default",
+                    "aten._unsafe_view.default",
+                    "aten.reshape.default",
+                    "aten.flatten.default",
+                    "aten.flatten.using_ints",
+                    "aten.squeeze_copy.dims",
+                    "aten.squeeze_copy.dim",
+                    "aten.squeeze_copy.default",
+                    "aten.unsqueeze_copy.default",
+                ):
+                    cur = cur.args[0] if cur.args else None
+                    continue
+                if t == "operator.getitem" and cur.args and isinstance(cur.args[0], torch.fx.Node):
+                    cur = cur.args[0]
+                    continue
+                return None, ""
+            return None, ""
+
+        def _fx_fusion_context(self, node: torch.fx.Node) -> capabilities.OnnxFusionContext:
+            args = getattr(node, "args", ())
+            prod = None
+            prod_t = ""
+            other = None
+            candidate_args = list(args[:2]) if len(args) >= 2 else list(args[:1])
+            for idx_a, a in enumerate(candidate_args):
+                if isinstance(a, torch.fx.Node):
+                    p, pt = self._trace_fx_producer_from(a)
+                    if p is not None:
+                        prod, prod_t = p, pt
+                        if len(candidate_args) >= 2:
+                            other = candidate_args[1 - idx_a]
+                        break
+            if prod is None:
+                return capabilities.OnnxFusionContext()
+            users = list(getattr(prod, "users", {}))
+            producer_is_graph_output = any(getattr(u, "op", "") == "output" for u in users)
+            producer_single_consumer = len(users) == 1 and not producer_is_graph_output
+            producer_op = {
+                "aten.convolution.default": "Conv",
+                "aten.addmm.default": "Gemm",
+                "aten.linear.default": "Gemm",
+                "aten.mm.default": "MatMul",
+                "aten.bmm.default": "MatMul",
+            }.get(prod_t, "")
+            node_users = list(getattr(node, "users", {}))
+            node_is_graph_output = any(getattr(u, "op", "") == "output" for u in node_users)
+            trailing_qdq = False
+            if not node_is_graph_output and len(node_users) == 1:
+                ut = _edge_target_name(node_users[0].target)
+                trailing_qdq = ut in (
+                    "quantized_decomposed.quantize_per_tensor.default",
+                    "quantized_decomposed.quantize_per_tensor.tensor",
+                )
+            other_const = bool(other is not None and _is_const_expr_fx(other, self.ep))
+            other_affine = False
+            if other_const:
+                if _is_scalar_const_arg(other, self.ep):
+                    other_affine = True
+                elif isinstance(other, torch.fx.Node):
+                    o_sh = _safe_node_shape(other)
+                    p_sh = _safe_node_shape(prod)
+                    if o_sh is not None and p_sh is not None and len(p_sh) >= 1:
+                        oc = int(p_sh[-1])
+                        n_el = 1
+                        for d in o_sh:
+                            n_el *= int(d)
+                        other_affine = n_el == oc and len(o_sh) >= 1 and int(o_sh[-1]) == oc
+            return capabilities.OnnxFusionContext(
+                producer_op_name=producer_op,
+                producer_core_base_compute=bool(prod_t),
+                producer_single_consumer=producer_single_consumer,
+                producer_is_graph_output=producer_is_graph_output,
+                trailing_qdq=trailing_qdq,
+                other_input_is_constant=other_const,
+                other_input_channel_affine=other_affine,
+            )
+
         def _is_structurally_supported(self, node: torch.fx.Node, q_tensor_nodes: set[torch.fx.Node]) -> bool:
             if node.op != "call_function":
                 return False
             tname = _edge_target_name(node.target)
-            feats = self.hw_config.features
             ep = self.ep
 
             if tname == "operator.getitem":
@@ -672,7 +659,9 @@ if _HAS_EXECUTORCH:
                 out_c, w_ic = int(w_sh[0]), int(w_sh[1])
                 in_c = w_ic * groups
                 if groups > 1 and groups == in_c and out_c == in_c:
-                    if HWFeature.SPATIAL2D not in feats:
+                    if not capabilities.operator_supported(
+                        OpType.DEPTHWISE_CONV2D, self.hw_config
+                    ):
                         return False
                 return True
 
@@ -703,7 +692,7 @@ if _HAS_EXECUTORCH:
                     return False
                 if _is_const_expr_fx(mat2_node, ep) or _is_weight_permute_node(mat2_node, ep):
                     return True
-                return HWFeature.TRANSFORMER in feats
+                return capabilities.operator_supported(OpType.BATCHED_MATMUL, self.hw_config)
 
             if tname == "aten.linear.default":
                 if len(node.args) < 2:
@@ -717,7 +706,7 @@ if _HAS_EXECUTORCH:
                 return b_node is None or _is_const_expr_fx(b_node, ep)
 
             if tname == "aten.bmm.default":
-                if HWFeature.TRANSFORMER not in feats or len(node.args) < 2:
+                if not capabilities.operator_supported(OpType.BATCHED_MATMUL, self.hw_config) or len(node.args) < 2:
                     return False
                 return all(isinstance(a, torch.fx.Node) and a in q_tensor_nodes for a in node.args[:2])
 
@@ -741,6 +730,12 @@ if _HAS_EXECUTORCH:
                     for b_arg in node.args[1:3]:
                         if b_arg is not None and not _is_static_num(b_arg):
                             return False
+                if tname in ("aten.relu.default", "aten.hardtanh.default", "aten.clamp.default"):
+                    onnx_act = "Relu" if tname == "aten.relu.default" else "Clip"
+                    if not self._partition_eligible(
+                        onnx_act, fusion_context=self._fx_fusion_context(node)
+                    ):
+                        return False
                 return True
 
             if tname == "aten.permute_copy.default":
@@ -750,10 +745,10 @@ if _HAS_EXECUTORCH:
                     return False
                 if _is_weight_permute_node(node, ep):
                     return True
-                return HWFeature.TRANSFORMER in feats
+                return self._partition_eligible("Transpose")
 
             if tname in ("aten.max_pool2d.default", "aten.max_pool2d_with_indices.default"):
-                if HWFeature.SPATIAL2D not in feats or len(node.args) < 2:
+                if not self._partition_eligible("MaxPool") or len(node.args) < 2:
                     return False
                 if not isinstance(node.args[0], torch.fx.Node) or node.args[0] not in q_tensor_nodes:
                     return False
@@ -769,7 +764,7 @@ if _HAS_EXECUTORCH:
                 return True
 
             if tname == "aten.avg_pool2d.default":
-                if HWFeature.SPATIAL2D not in feats or len(node.args) < 2:
+                if not self._partition_eligible("AveragePool") or len(node.args) < 2:
                     return False
                 if not isinstance(node.args[0], torch.fx.Node) or node.args[0] not in q_tensor_nodes:
                     return False
@@ -782,7 +777,7 @@ if _HAS_EXECUTORCH:
                 return True
 
             if tname == "aten.adaptive_avg_pool2d.default":
-                if HWFeature.SPATIAL2D not in feats or len(node.args) < 1:
+                if not self._partition_eligible("GlobalAveragePool") or len(node.args) < 1:
                     return False
                 x_node = node.args[0]
                 if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
@@ -800,7 +795,7 @@ if _HAS_EXECUTORCH:
                 return all(int(v) == 1 for v in raw_out_sz)
 
             if tname == "aten.mean.dim":
-                if HWFeature.SPATIAL2D not in feats or len(node.args) < 2:
+                if not self._partition_eligible("GlobalAveragePool") or len(node.args) < 2:
                     return False
                 if node.kwargs.get("dtype") is not None:
                     return False
@@ -820,7 +815,17 @@ if _HAS_EXECUTORCH:
                 return norm_dims == [2, 3]
 
             if tname in ("aten.add.Tensor", "aten.mul.Tensor", "aten.sub.Tensor", "aten.div.Tensor"):
-                if HWFeature.POINTWISE not in feats or len(node.args) < 2:
+                onnx_elem_op = {
+                    "aten.add.Tensor": "Add",
+                    "aten.mul.Tensor": "Mul",
+                    "aten.sub.Tensor": "Sub",
+                    "aten.div.Tensor": "Div",
+                }[tname]
+                if len(node.args) < 2:
+                    return False
+                if not self._partition_eligible(
+                    onnx_elem_op, fusion_context=self._fx_fusion_context(node)
+                ):
                     return False
                 if tname in ("aten.add.Tensor", "aten.sub.Tensor"):
                     alpha = node.kwargs.get("alpha", 1)
@@ -846,7 +851,7 @@ if _HAS_EXECUTORCH:
                 return True
 
             if tname == "aten.cat.default":
-                if HWFeature.POINTWISE not in feats or len(node.args) < 1:
+                if not self._partition_eligible("Concat") or len(node.args) < 1:
                     return False
                 t_seq = node.args[0]
                 if not isinstance(t_seq, (list, tuple)) or not t_seq:
@@ -862,7 +867,7 @@ if _HAS_EXECUTORCH:
                 return has_dyn_q
 
             if tname == "aten.slice_copy.Tensor":
-                if HWFeature.POINTWISE not in feats or len(node.args) < 1:
+                if not self._partition_eligible("Slice") or len(node.args) < 1:
                     return False
                 x_node = node.args[0]
                 if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
@@ -893,7 +898,7 @@ if _HAS_EXECUTORCH:
                 return True
 
             if tname == "aten.constant_pad_nd.default":
-                if HWFeature.POINTWISE not in feats or len(node.args) < 2:
+                if not self._partition_eligible("Pad", attrs={"mode": "constant"}) or len(node.args) < 2:
                     return False
                 x_node = node.args[0]
                 if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
@@ -918,7 +923,7 @@ if _HAS_EXECUTORCH:
                 return True
 
             if tname in ("aten.upsample_nearest2d.vec", "aten.upsample_nearest2d.default"):
-                if HWFeature.POINTWISE not in feats or len(node.args) < 1:
+                if not self._partition_eligible("Resize", attrs={"mode": "nearest"}) or len(node.args) < 1:
                     return False
                 x_node = node.args[0]
                 if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
@@ -960,7 +965,12 @@ if _HAS_EXECUTORCH:
                 return True
 
             if tname in ("aten.sigmoid.default", "aten.leaky_relu.default", "aten.gelu.default"):
-                if HWFeature.POINTWISE not in feats or len(node.args) < 1:
+                onnx_act = {
+                    "aten.sigmoid.default": "Sigmoid",
+                    "aten.leaky_relu.default": "LeakyRelu",
+                    "aten.gelu.default": "Gelu",
+                }[tname]
+                if not self._partition_eligible(onnx_act) or len(node.args) < 1:
                     return False
                 x_node = node.args[0]
                 if not isinstance(x_node, torch.fx.Node) or x_node not in q_tensor_nodes:
@@ -1670,15 +1680,10 @@ if _HAS_EXECUTORCH:
             compile_specs: list[CompileSpec] | None = None,
         ):
             super().__init__()
-            pol = str(fallback_policy).strip().lower()
-            if pol not in _FALLBACK_POLICY_CODES:
-                raise ValueError(
-                    f"Unsupported fallback_policy={fallback_policy!r}; "
-                    "expected 'disabled', 'auto_cpu', or 'force_cpu'."
-                )
-            pol = _FALLBACK_POLICY_NAMES[pol]
+            pol = capabilities.normalize_fallback_policy(fallback_policy)
             self.hw_config = hw_config
             self.fallback_policy = pol
+            self.last_partition_diagnostics: list[dict[str, Any]] = []
             specs: list[CompileSpec] = [
                 CompileSpec("features", hw_config.features_expr.encode("utf-8")),
                 CompileSpec("fallback_policy", pol.encode("utf-8")),
@@ -1712,7 +1717,9 @@ if _HAS_EXECUTORCH:
             partitions = cap_part.propose_partitions()
 
             partition_tags: dict[str, DelegationSpec] = {}
+            diagnostics: list[dict[str, Any]] = []
             tag_idx = 0
+            delegated_nodes: set[Any] = set()
             for part in partitions:
                 nodes = list(part.nodes)
                 has_compute = any(
@@ -1721,6 +1728,12 @@ if _HAS_EXECUTORCH:
                     if n.op == "call_function"
                 )
                 if not has_compute:
+                    diagnostics.append({
+                        "event": "partition_skipped",
+                        "reason_code": "glue_only_partition",
+                        "policy": self.fallback_policy,
+                        "nodes": [str(n.name) for n in nodes],
+                    })
                     continue
 
                 # Ensure QDQ-only nodes at a partition boundary don't leak half of an output pair.
@@ -1728,7 +1741,37 @@ if _HAS_EXECUTORCH:
                 tag_idx += 1
                 for n in nodes:
                     n.meta["delegation_tag"] = tag
+                    delegated_nodes.add(n)
                 partition_tags[tag] = self.delegation_spec
+
+            for n in gm.graph.nodes:
+                if n.op != "call_function":
+                    continue
+                if n in delegated_nodes:
+                    continue
+                if not support.is_node_supported({}, n):
+                    tname = _edge_target_name(n.target)
+                    if tname.startswith("quantized_decomposed.") or tname == "operator.getitem":
+                        reason = "qdq_boundary_or_getitem"
+                    elif tname in _EDGE_COMPUTE_TARGETS:
+                        reason = "capability_or_structure_rejected"
+                    else:
+                        reason = "unsupported_op"
+                    diagnostics.append({
+                        "event": "node_left_cpu",
+                        "policy": self.fallback_policy,
+                        "node": str(n.name),
+                        "target": tname,
+                        "reason_code": reason,
+                    })
+            if not partition_tags:
+                diagnostics.append({
+                    "event": "policy_result",
+                    "policy": self.fallback_policy,
+                    "reason_code": "no_eligible_partition",
+                    "partition_count": 0,
+                })
+            self.last_partition_diagnostics = diagnostics
 
             tag_constant_data(exported_program)
 

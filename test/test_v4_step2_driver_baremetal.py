@@ -22,6 +22,7 @@ import tempfile
 import unittest
 
 import numpy as np
+from onnx import helper
 import struct
 
 from litenpu.common import (
@@ -207,9 +208,11 @@ _MOCK_HARNESS_C = r"""
 
 #include "litenpu_driver.h"
 #include "litenpu_cmd_builder.h"
+#include "litenpu_runner.h"
 #include "litenpu_scheduler.h"
 #include "litenpu_internal.h"
 #include "litenpu_demo_suite.h"
+#include "dma_pkg.h"
 
 static void harness_log(void *ctx, const char *msg)
 {
@@ -224,18 +227,13 @@ int main(void)
     const char *uri = "mock://?cores=2&base=0x200000000&device_local=1&features=0x1f";
     litenpu_device_t *dev = NULL;
     litenpu_bo_t *probe_bo = NULL;
-    litenpu_bo_t *fault_bo = NULL;
+    litenpu_runner_t *dma_runner = NULL;
+    litenpu_runner_cfg_t rcfg;
     litenpu_demo_summary_t summary;
     litenpu_sched_stats_t stats_before;
     litenpu_sched_stats_t stats_after;
-    litenpu_hw_tile_desc_t descs[64] __attribute__((aligned(64)));
-    litenpu_cmd_graph_t graph;
-    litenpu_cmd_builder_t bld;
-    litenpu_core_caps_t caps0;
-    litenpu_dma_2d_params_t copy_p;
-    litenpu_binding_table_t bt;
-    litenpu_submit_opts_t opts;
-    litenpu_fence_t fence;
+    uint8_t dma_in[G_DMA_PKG_IN_BYTES];
+    uint8_t dma_out[G_DMA_PKG_OUT_BYTES];
     uint32_t log_lines = 0u;
     int rc;
 
@@ -301,58 +299,31 @@ int main(void)
         return 22;
     }
 
-    /* Fault-inject DMA watchdog timeout on Core 1 and verify isolated soft_reset recovery. */
-    rc = litenpu_get_core_caps(dev, 0u, &caps0);
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: litenpu_get_core_caps rc=%d\n", rc);
+    /* Fault-inject DMA watchdog timeout on Core 1 and verify isolated soft_reset recovery
+     * using a compiler-generated v6 DMA2D Slice package executed via the public runner. */
+    memset(dma_in, 0x3Cu, sizeof(dma_in));
+    memset(dma_out, 0, sizeof(dma_out));
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.preferred_core = 1u;
+    rc = litenpu_runner_create(dev, g_dma_pkg, sizeof(g_dma_pkg), &rcfg, &dma_runner);
+    if (rc != LITENPU_OK || dma_runner == NULL) {
+        fprintf(stderr, "FAIL: dma runner create rc=%d\n", rc);
         litenpu_close(dev);
         return 29;
     }
-    rc = litenpu_bo_alloc(dev, LITENPU_BO_ARENA, 4096u, &fault_bo);
-    if (rc != LITENPU_OK || fault_bo == NULL) {
-        fprintf(stderr, "FAIL: fault_bo alloc rc=%d\n", rc);
+    if (litenpu_runner_num_inputs(dma_runner) != 1u ||
+        litenpu_runner_num_outputs(dma_runner) != 1u ||
+        !litenpu_runner_is_pure_hw_single_seg(dma_runner)) {
+        fprintf(stderr, "FAIL: dma runner metadata mismatch\n");
+        litenpu_runner_destroy(dma_runner);
         litenpu_close(dev);
         return 29;
     }
-    rc = litenpu_cmd_graph_init(&graph, descs, 64u, NULL, 0u);
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: litenpu_cmd_graph_init rc=%d\n", rc);
-        litenpu_bo_free(dev, fault_bo);
-        litenpu_close(dev);
-        return 29;
-    }
-    rc = litenpu_cmd_builder_init_graph(&bld, &caps0, &graph);
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: litenpu_cmd_builder_init_graph rc=%d\n", rc);
-        litenpu_bo_free(dev, fault_bo);
-        litenpu_close(dev);
-        return 29;
-    }
-    memset(&copy_p, 0, sizeof(copy_p));
-    copy_p.submode        = LITENPU_DMA_OP_COPY_2D;
-    copy_p.src            = litenpu_ptr_bo(fault_bo, 0u);
-    copy_p.dst            = litenpu_ptr_bo(fault_bo, 256u);
-    copy_p.num_rows       = 4u;
-    copy_p.row_bytes      = 16u;
-    copy_p.src_row_stride = 16u;
-    copy_p.dst_row_stride = 16u;
-    rc = litenpu_emit_dma_2d(&bld, &copy_p);
-    if (rc == LITENPU_OK) {
-        rc = litenpu_cmd_graph_finalize(&graph, true);
-    }
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: build dma_2d graph rc=%d\n", rc);
-        litenpu_bo_free(dev, fault_bo);
-        litenpu_close(dev);
-        return 29;
-    }
-    litenpu_binding_init(&bt);
-    litenpu_binding_set_bo(&bt, LITENPU_SPACE_ARENA, fault_bo);
 
     rc = litenpu_get_sched_stats(dev, &stats_before);
     if (rc != LITENPU_OK) {
         fprintf(stderr, "FAIL: litenpu_get_sched_stats before rc=%d\n", rc);
-        litenpu_bo_free(dev, fault_bo);
+        litenpu_runner_destroy(dma_runner);
         litenpu_close(dev);
         return 30;
     }
@@ -360,21 +331,16 @@ int main(void)
     rc = litenpu_mock_inject_error(dev, 1u, LITENPU_STATUS_DMA_TIMEOUT, 0u);
     if (rc != LITENPU_OK) {
         fprintf(stderr, "FAIL: litenpu_mock_inject_error rc=%d\n", rc);
-        litenpu_bo_free(dev, fault_bo);
+        litenpu_runner_destroy(dma_runner);
         litenpu_close(dev);
         return 31;
     }
 
-    litenpu_submit_opts_init_default(&opts);
-    opts.preferred_core = 1u;
-    rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
-    if (rc == LITENPU_OK) {
-        rc = litenpu_wait(dev, fence, 500u);
-    }
+    rc = litenpu_runner_run(dma_runner, dma_in, sizeof(dma_in), dma_out, sizeof(dma_out), NULL);
     if (rc != LITENPU_ERR_HAL_TIMEOUT) {
         fprintf(stderr, "FAIL: expected LITENPU_ERR_HAL_TIMEOUT (%d), got %d\n",
                 LITENPU_ERR_HAL_TIMEOUT, rc);
-        litenpu_bo_free(dev, fault_bo);
+        litenpu_runner_destroy(dma_runner);
         litenpu_close(dev);
         return 32;
     }
@@ -382,7 +348,7 @@ int main(void)
     rc = litenpu_get_sched_stats(dev, &stats_after);
     if (rc != LITENPU_OK) {
         fprintf(stderr, "FAIL: litenpu_get_sched_stats after rc=%d\n", rc);
-        litenpu_bo_free(dev, fault_bo);
+        litenpu_runner_destroy(dma_runner);
         litenpu_close(dev);
         return 33;
     }
@@ -391,27 +357,21 @@ int main(void)
         fprintf(stderr, "FAIL: watchdog isolation mismatch c0=%u->%u c1=%u->%u\n",
                 stats_before.cores[0].watchdog_resets, stats_after.cores[0].watchdog_resets,
                 stats_before.cores[1].watchdog_resets, stats_after.cores[1].watchdog_resets);
-        litenpu_bo_free(dev, fault_bo);
+        litenpu_runner_destroy(dma_runner);
         litenpu_close(dev);
         return 34;
     }
 
     /* Post-recovery dispatch on Core 1 + full 0-ULP re-verification. */
-    rc = litenpu_submit_graph(dev, &graph, &bt, &opts, &fence);
+    memset(dma_out, 0, sizeof(dma_out));
+    rc = litenpu_runner_run(dma_runner, dma_in, sizeof(dma_in), dma_out, sizeof(dma_out), NULL);
     if (rc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: post-reset submit on core 1 rc=%d\n", rc);
-        litenpu_bo_free(dev, fault_bo);
+        fprintf(stderr, "FAIL: post-reset runner run on core 1 rc=%d\n", rc);
+        litenpu_runner_destroy(dma_runner);
         litenpu_close(dev);
         return 35;
     }
-    rc = litenpu_wait(dev, fence, 500u);
-    if (rc != LITENPU_OK) {
-        fprintf(stderr, "FAIL: post-reset wait on core 1 rc=%d\n", rc);
-        litenpu_bo_free(dev, fault_bo);
-        litenpu_close(dev);
-        return 36;
-    }
-    litenpu_bo_free(dev, fault_bo);
+    litenpu_runner_destroy(dma_runner);
 
     memset(&summary, 0, sizeof(summary));
     rc = litenpu_demo_run_all(dev, NULL, NULL, &summary);
@@ -1213,7 +1173,89 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
         mock_dir.mkdir(parents=True, exist_ok=True)
         harness_c = mock_dir / "harness_main.c"
         harness_bin = mock_dir / "harness_main"
+
+        # Deterministic v6 DMA2D package fixture (pure-HW single-step Slice) for fault recovery.
+        b = OnnxQDQGraphBuilder("step2_fault_dma_slice", act_dtype=DType.INT8)
+        x = b.qdq("X", "in", 0.03, -2)
+        b.nodes.append(helper.make_node(
+            "Slice",
+            [
+                x,
+                b.const("sl_st", np.array([0], dtype=np.int64)),
+                b.const("sl_en", np.array([4], dtype=np.int64)),
+                b.const("sl_ax", np.array([3], dtype=np.int64)),
+            ],
+            ["sl_r"],
+            name="slice_w",
+        ))
+        y = b.qdq("sl_r", "out", 0.03, -2)
+        dma_model = b.finalize("X", (1, 16, 4, 8), y, (1, 16, 4, 4))
+        dma_cfg = HardwareConfig(
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            features=HWFeature.FULL,
+            onchip_arena_bytes=65536,
+        )
+        dma_comp = compile_onnx_to_package(dma_model, hw_config=dma_cfg)
+        dma_parsed = parse_package(dma_comp.pkg_bytes, hw_config=dma_cfg)
+        self.assertEqual([int(st.kind) for st in dma_parsed.steps], [int(ps.StepKind.COMPUTE_HW)])
+        self.assertEqual([int(st.engine_id) for st in dma_parsed.steps], [int(ps.EngineId.DMA2D)])
+        self.assertEqual(int(dma_parsed.plan_header.template_count), 1)
+        in_rec = next(r for r in dma_comp.io_bindings if int(r.direction) == 0)
+        out_rec = next(r for r in dma_comp.io_bindings if int(r.direction) == 1)
+        dma_pkg = bytes(dma_comp.pkg_bytes)
+        hex_rows = [
+            "    " + ", ".join(f"0x{v:02x}" for v in dma_pkg[i:i + 16]) + ","
+            for i in range(0, len(dma_pkg), 16)
+        ]
+        header = "\n".join([
+            "/* Generated from a deterministic ONNX Slice model by test_v4_step2_driver_baremetal.py. */",
+            "#ifndef STEP2_DMA_PKG_H",
+            "#define STEP2_DMA_PKG_H",
+            f"#define G_DMA_PKG_IN_BYTES {int(in_rec.byte_size)}u",
+            f"#define G_DMA_PKG_OUT_BYTES {int(out_rec.byte_size)}u",
+            "static const uint8_t g_dma_pkg[] = {",
+            *hex_rows,
+            "};",
+            "#endif",
+            "",
+        ])
+        (mock_dir / "dma_pkg.h").write_text(header, encoding="utf-8")
         harness_c.write_text(_MOCK_HARNESS_C, encoding="utf-8")
+
+        # Generate deterministic v6 demo POST package/golden fixtures matching the mock hardware.
+        fixture_header = mock_dir / "generated_demo_pkgs.h"
+        fixture_proc = subprocess.run(
+            [
+                sys.executable,
+                str(suite_dir / "gen_demo_models.py"),
+                "--out-header", str(fixture_header),
+                "--tile-m", "16",
+                "--tile-n", "16",
+                "--tile-k", "16",
+                "--simd-k", "8",
+                "--lanes-n", "8",
+                "--dma-bus-width", "128",
+                "--features", "0x0f",
+                "--onchip-arena-bytes", "65536",
+            ],
+            cwd=str(_REPO_ROOT),
+            env=_tool_env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(
+            fixture_proc.returncode,
+            0,
+            f"Demo fixture generation failed:\nSTDOUT:\n{fixture_proc.stdout}\nSTDERR:\n{fixture_proc.stderr}",
+        )
+        self.assertTrue(fixture_header.is_file(), "generated_demo_pkgs.h missing")
 
         sources = (
             [harness_c]
@@ -1242,6 +1284,7 @@ class TestV4Step2DriverBaremetal(unittest.TestCase):
                 f"-I{com_dir}",
                 f"-I{bak_dir}",
                 f"-I{suite_dir}",
+                f"-I{mock_dir}",
                 "-c",
                 str(src),
                 "-o",
@@ -1881,8 +1924,6 @@ int main(void)
     litenpu_bo_t *bo = NULL;
     litenpu_hw_tile_desc_t descs[4];
     litenpu_cmd_graph_t graph;
-    litenpu_cmd_builder_t bld;
-    litenpu_core_caps_t caps0;
     litenpu_submit_opts_t opts;
     litenpu_fence_t f1, f2;
     wrap_ctx_t wctx;
@@ -1960,11 +2001,8 @@ int main(void)
         }
     }
 
-    /* Build a minimal valid NOP_FENCE graph */
-    (void)litenpu_get_core_caps(dev, 0u, &caps0);
+    /* Build a minimal valid NOP_FENCE graph via graph-container finalize (no C emitter). */
     (void)litenpu_cmd_graph_init(&graph, descs, 4u, NULL, 0u);
-    (void)litenpu_cmd_builder_init_graph(&bld, &caps0, &graph);
-    (void)litenpu_emit_nop_fence(&bld, true);
     (void)litenpu_cmd_graph_finalize(&graph, true);
 
     /* 2. Test O(1) free-list + retired FIFO recycling (>32 jobs on 32-slot pool) */

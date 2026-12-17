@@ -1094,6 +1094,43 @@ static bool sess_cache_key_matches(
     return true;
 }
 
+static bool sess_staging_in_active_async(
+    const litenpu_session_t *sess,
+    const void              *ptr)
+{
+    uint32_t s;
+
+    if (sess == NULL || sess->async_slots == NULL || ptr == NULL) {
+        return false;
+    }
+    for (s = 0u; s < sess->async_slot_cap; ++s) {
+        const sess_async_slot_t *as = &sess->async_slots[s];
+        const sess_io_res_t     *lists[2];
+        uint32_t                 cnts[2];
+        uint32_t                 li;
+
+        if (!as->in_use) {
+            continue;
+        }
+        lists[0] = as->ins;
+        cnts[0]  = as->num_in;
+        lists[1] = as->outs;
+        cnts[1]  = as->num_out;
+        for (li = 0u; li < 2u; ++li) {
+            uint32_t j;
+            if (lists[li] == NULL) {
+                continue;
+            }
+            for (j = 0u; j < cnts[li]; ++j) {
+                if (lists[li][j].staging_host == ptr) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 int sess_acquire_io_spec(
     litenpu_session_t           *sess,
     uint8_t                      is_output,
@@ -1212,32 +1249,76 @@ int sess_acquire_io_spec(
             need_staging = sess_align_up_size((size_t)info->byte_size, (size_t)LITENPU_ALIGN_BYTES);
         }
         if (need_staging > 0u) {
-            if (e != NULL && e->staging_host != NULL && !e->staging_is_static && !for_async_out) {
+            if (e != NULL && e->staging_host != NULL && !e->staging_is_static &&
+                e->pin_count == 1u) {
                 res_out->staging_host  = e->staging_host;
                 res_out->staging_bytes = e->staging_bytes;
                 res_out->staging_owned = false;
             } else if (sess->dev->hooks.host_alloc != NULL) {
-                void *buf = sess->dev->hooks.host_alloc(
-                    sess->dev->hooks.user_ctx,
-                    need_staging,
-                    (size_t)LITENPU_ALIGN_BYTES
-                );
-                if (buf == NULL) {
-                    sess_release_io_res_list(sess->dev, res_out, 1u);
-                    sess_set_error(sess, "Failed to allocate aligned staging buffer", LITENPU_ERR_NO_MEM);
-                    return LITENPU_ERR_NO_MEM;
-                }
-                if (e != NULL && e->staging_host == NULL && !for_async_out) {
-                    e->staging_host      = buf;
-                    e->staging_bytes     = need_staging;
-                    e->staging_is_static = false;
+                if (e != NULL && e->staging_host == NULL && !e->staging_is_static &&
+                    e->pin_count == 1u) {
+                    void *buf = sess->dev->hooks.host_alloc(
+                        sess->dev->hooks.user_ctx,
+                        need_staging,
+                        (size_t)LITENPU_ALIGN_BYTES
+                    );
+                    if (buf == NULL) {
+                        sess_release_io_res_list(sess->dev, res_out, 1u);
+                        sess_set_error(sess, "Failed to allocate aligned staging buffer",
+                                       LITENPU_ERR_NO_MEM);
+                        return LITENPU_ERR_NO_MEM;
+                    }
+                    e->staging_host        = buf;
+                    e->staging_bytes       = need_staging;
+                    e->staging_is_static   = false;
                     res_out->staging_host  = buf;
                     res_out->staging_bytes = need_staging;
                     res_out->staging_owned = false;
                 } else {
-                    res_out->staging_host  = buf;
-                    res_out->staging_bytes = need_staging;
-                    res_out->staging_owned = true;
+                    bool reuse_busy = sess_staging_in_active_async(
+                        sess, sess->reusable_staging);
+                    bool can_reuse = for_async_out && sess->reusable_staging != NULL &&
+                                     sess->reusable_staging_bytes >= need_staging && !reuse_busy;
+                    bool can_grow = for_async_out &&
+                                    (sess->reusable_staging == NULL ||
+                                     (!reuse_busy &&
+                                      sess->reusable_staging_bytes < need_staging));
+                    if (can_reuse) {
+                        res_out->staging_host  = sess->reusable_staging;
+                        res_out->staging_bytes = sess->reusable_staging_bytes;
+                        res_out->staging_owned = false;
+                        res_out->staging_reuse = true;
+                    } else {
+                        void *buf = sess->dev->hooks.host_alloc(
+                            sess->dev->hooks.user_ctx,
+                            need_staging,
+                            (size_t)LITENPU_ALIGN_BYTES
+                        );
+                        if (buf == NULL) {
+                            sess_release_io_res_list(sess->dev, res_out, 1u);
+                            sess_set_error(sess, "Failed to allocate aligned staging buffer",
+                                           LITENPU_ERR_NO_MEM);
+                            return LITENPU_ERR_NO_MEM;
+                        }
+                        if (can_grow) {
+                            if (sess->reusable_staging != NULL &&
+                                sess->dev->hooks.host_free != NULL) {
+                                sess->dev->hooks.host_free(
+                                    sess->dev->hooks.user_ctx,
+                                    sess->reusable_staging);
+                            }
+                            sess->reusable_staging       = buf;
+                            sess->reusable_staging_bytes = need_staging;
+                            res_out->staging_host  = buf;
+                            res_out->staging_bytes = need_staging;
+                            res_out->staging_owned = false;
+                            res_out->staging_reuse = true;
+                        } else {
+                            res_out->staging_host  = buf;
+                            res_out->staging_bytes = need_staging;
+                            res_out->staging_owned = true;
+                        }
+                    }
                 }
             } else {
                 rc = sess_alloc_static_staging_slice_locked(
@@ -1259,56 +1340,6 @@ int sess_acquire_io_spec(
 
 /* v6 V6IoRecord Input Prepack with Fused Layout Transpose & FP32 Quantization ------------------ */
 
-static int32_t sess_round_f32_to_i32(float x)
-{
-    int32_t t;
-    float   frac;
-    if (x != x) {
-        return 0;
-    }
-    if (x >= 2147483520.0f) {
-        return 2147483647;
-    }
-    if (x <= -2147483648.0f) {
-        return (-2147483647 - 1);
-    }
-    t    = (int32_t)x;
-    frac = x - (float)t;
-    if (frac > 0.5f) {
-        t += 1;
-    } else if (frac < -0.5f) {
-        t -= 1;
-    } else if (frac == 0.5f) {
-        if ((t & 1) != 0) {
-            t += 1;
-        }
-    } else if (frac == -0.5f) {
-        if ((t & 1) != 0) {
-            t -= 1;
-        }
-    }
-    return t;
-}
-
-static uint8_t sess_quant_byte(float x, float scale, int32_t zp, uint8_t dtype)
-{
-    int64_t q = (int64_t)sess_round_f32_to_i32(x / scale) + (int64_t)zp;
-    if (dtype == (uint8_t)LITENPU_DTYPE_UINT8) {
-        if (q < 0) {
-            q = 0;
-        } else if (q > 255) {
-            q = 255;
-        }
-        return (uint8_t)q;
-    }
-    if (q < -128) {
-        q = -128;
-    } else if (q > 127) {
-        q = 127;
-    }
-    return (uint8_t)(int8_t)q;
-}
-
 static void sess_prepack_write_elem(
     uint8_t       *dst_row,
     uint32_t       dst_c,
@@ -1322,7 +1353,7 @@ static void sess_prepack_write_elem(
     if (needs_quant) {
         float x;
         litenpu_drv_memcpy(&x, src_p, sizeof(float));
-        dst_row[dst_c] = sess_quant_byte(x, scale, zp, dst_dtype);
+        dst_row[dst_c] = lp_layout_quantize_f32_scalar(x, scale, zp, dst_dtype);
     } else {
         litenpu_drv_memcpy(&dst_row[dst_c], src_p, (size_t)src_elem_b);
     }

@@ -85,6 +85,7 @@ typedef struct {
     void                     *staging_host;
     size_t                    staging_bytes;
     bool                      staging_owned;
+    bool                      staging_reuse;
     litenpu_bo_t             *ext_bo;
     bool                      ext_bo_owned;
     litenpu_bo_t             *subview_bo;
@@ -142,6 +143,8 @@ struct litenpu_session {
     bool                      model_attached;
     bool                      owns_heap_struct;
     int32_t                   static_slot;
+    void                     *reusable_staging;
+    size_t                    reusable_staging_bytes;
 };
 
 LITENPU_STATIC_ASSERT(sizeof(struct litenpu_session) <= LITENPU_POOL_SESSION_SLOT_BYTES,

@@ -50,8 +50,6 @@ from litenpu.common import (
     LITENPU_PAD64_CONFLICT_MOD,
     LITENPU_PAD64_EXTRA_BYTES,
     LITENPU_PAD64_MIN_STRIDE,
-    LOWBIT_WIN_GRP_KT_SHIFT_MASK,
-    LOWBIT_WIN_GRP_KT_SHIFT_OFF,
     NORM_AUX_CAUSAL_ROW_INC,
     R0_PAD64_IN2,
     SOFTMAX_R0_CAUSAL_MASK,
@@ -67,8 +65,8 @@ from litenpu.common import (
     SUBFLAG_STRIDED_IN2,
     TRANSPOSE_SUBOP_MAT2D,
     TRANSPOSE_SUBOP_SWAP_MID,
-    pack_addr_space_cfg,
 )
+from litenpu.compiler import _hw_desc_contract_gen as hwd
 from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.layout_normalize import (
@@ -81,25 +79,23 @@ from litenpu.compiler.plan_ir import NormalizedPlan, NormalizedStep
 # Emitter Constants (mirrors driver/common/litenpu_cmd_builder.c) ---------------------------------
 
 CMD_MAX_STREAM_ROWS = 32768
-CMD_MAX_NORM_BYTES = 4096
-DEFAULT_NORM_MAX_ROW_BYTES = 4096
-DEFAULT_RESIZE_MAX_PIXEL_BYTES = 1024
-CHANNEL_EPILOGUE_BYTES = int(pp.EPILOGUE_RECORD_BYTES)
-LUT_BYTES = 256
+CMD_MAX_NORM_BYTES = int(hwd.HWD_NORM_MAX_ROW_BYTES)
+DEFAULT_NORM_MAX_ROW_BYTES = int(hwd.HWD_NORM_MAX_ROW_BYTES)
+DEFAULT_RESIZE_MAX_PIXEL_BYTES = int(hwd.HWD_RESIZE_MAX_PIXEL_BYTES)
+CHANNEL_EPILOGUE_BYTES = int(hwd.HWD_CHANNEL_EPILOGUE_BYTES)
+LUT_BYTES = int(hwd.HWD_LUT_BYTES)
 DEFAULT_MAX_K_CHUNK = 65536
 ADDR_SPACE_COUNT = len(BUFFER_SPACE_IDS)
-MAX_SET_BASE_SPACE_ID = int(ps.LP_HW_TILE_DESC_MAX_SET_BASE_SPACE_ID)
+MAX_SET_BASE_SPACE_ID = int(hwd.HWD_MAX_SET_BASE_SPACE_ID)
 
-_SPACE_FIELD_SHIFTS: tuple[int, ...] = (0, 3, 6, 9, 12, 15)
-_DESC_FIELD_NAMES = pp.HW_TILE_DESC_FIELD_NAMES
+_DESC_FIELD_NAMES = tuple(hwd.HWD_FIELD_NAMES)
 _RELOC32_FIELD_OFFSETS = {
-    "in_base": int(pp.HW_TILE_DESC_OFFSET_IN_BASE),
-    "weight_base": int(pp.HW_TILE_DESC_OFFSET_WEIGHT_BASE),
-    "epi_base": int(pp.HW_TILE_DESC_OFFSET_EPI_BASE),
-    "out_base": int(pp.HW_TILE_DESC_OFFSET_OUT_BASE),
-    "in2_base": int(pp.HW_TILE_DESC_OFFSET_IN2_BASE),
-    "in2_stride": int(pp.HW_TILE_DESC_OFFSET_IN2_STRIDE),
+    name: int(hwd.HWD_FIELD_OFFSETS[name])
+    for name in ("in_base", "weight_base", "epi_base", "out_base", "in2_base", "in2_stride")
 }
+_SPACE_FIELD_NAMES: tuple[str, ...] = (
+    "in_space", "weight_space", "epi_space", "out_space", "in2_space", "lut_space",
+)
 
 
 class PlanEmitterError(ValueError):
@@ -217,14 +213,70 @@ def _pack_clamp_byte(value: int, out_dtype: int) -> int:
     if int(out_dtype) == int(DType.UINT8):
         if val < 0:
             return 0
-        if val > 255:
-            return 255
+        if val > int(hwd.HWD_QUANT_CFG_CLAMP_MIN_MASK):
+            return int(hwd.HWD_QUANT_CFG_CLAMP_MIN_MASK)
         return val
     if val < -128:
         return 0x80
     if val > 127:
         return 127
-    return val & 0xFF
+    return val & int(hwd.HWD_QUANT_CFG_CLAMP_MIN_MASK)
+
+
+_FLAG_ACCUM_INIT = hwd.pack_bitfield("flags", "accum_init", 1)
+_FLAG_ACCUM_OUT = hwd.pack_bitfield("flags", "accum_out", 1)
+_QUANT_REUSE_EPI = hwd.pack_bitfield("quant_cfg", "reuse_epi", 1)
+_QUANT_SP_CACHE_RESET = hwd.pack_bitfield("quant_cfg", "sp_cache_reset", 1)
+_QUANT_REUSE_LUT = hwd.pack_bitfield("quant_cfg", "reuse_lut", 1)
+
+
+def _flags_m_valid_bits(m_valid: int) -> int:
+    return hwd.pack_bitfield("flags", "m_valid", int(m_valid) & hwd.HWD_FLAGS_M_VALID_MASK)
+
+
+def _pack_spatial_cfg(lo16: int = 0, hi16: int = 0) -> int:
+    return int(hwd.pack_field_word("spatial_cfg", {
+        "lo16": int(lo16) & hwd.HWD_SPATIAL_CFG_LO16_MASK,
+        "hi16": int(hi16) & hwd.HWD_SPATIAL_CFG_HI16_MASK,
+    }))
+
+
+def _pack_tile_coord(lo16: int = 0, hi16: int = 0) -> int:
+    return int(hwd.pack_field_word("tile_coord", {
+        "lo16": int(lo16) & hwd.HWD_TILE_COORD_LO16_MASK,
+        "hi16": int(hi16) & hwd.HWD_TILE_COORD_HI16_MASK,
+    }))
+
+
+def _pack_tile_coord_req_n(value: int) -> int:
+    return int(hwd.pack_bitfield(
+        "tile_coord",
+        "req_n",
+        int(value) & hwd.HWD_TILE_COORD_REQ_N_MASK,
+    ))
+
+
+def _pack_tile_coord_max_c_valid(value: int) -> int:
+    return int(hwd.pack_bitfield(
+        "tile_coord",
+        "max_c_valid",
+        int(value) & hwd.HWD_TILE_COORD_MAX_C_VALID_MASK,
+    ))
+
+
+def _pack_tile_coord_vocab_rows(value: int) -> int:
+    return int(hwd.pack_bitfield(
+        "tile_coord",
+        "vocab_rows",
+        int(value) & hwd.HWD_TILE_COORD_VOCAB_ROWS_MASK,
+    ))
+
+
+def _pack_in2_base(c_blks: int = 0, ow_start: int = 0) -> int:
+    return int(hwd.pack_field_word("in2_base", {
+        "c_blks": int(c_blks) & hwd.HWD_IN2_BASE_C_BLKS_MASK,
+        "ow_start": int(ow_start) & hwd.HWD_IN2_BASE_OW_START_MASK,
+    }))
 
 
 def _pack_flags_word(
@@ -242,20 +294,20 @@ def _pack_flags_word(
     modifier_flag: bool = False,
     spatial_im2col: bool = False,
 ) -> int:
-    return (
-        (0x1 if accum_init else 0)
-        | (0x2 if accum_out else 0)
-        | (0x4 if per_channel else 0)
-        | ((int(op_mode) & 0x1F) << 3)
-        | ((int(in_dtype) & 0xF) << 8)
-        | ((int(w_dtype) & 0xF) << 12)
-        | ((int(m_valid) & 0xFF) << 16)
-        | ((int(out_dtype) & 0xF) << 24)
-        | ((1 << 28) if fused_lut else 0)
-        | ((1 << 29) if asym_w_zp else 0)
-        | ((1 << 30) if modifier_flag else 0)
-        | ((1 << 31) if spatial_im2col else 0)
-    )
+    return int(hwd.pack_field_word("flags", {
+        "accum_init": 1 if accum_init else 0,
+        "accum_out": 1 if accum_out else 0,
+        "per_channel": 1 if per_channel else 0,
+        "op_mode": int(op_mode) & hwd.HWD_FLAGS_OP_MODE_MASK,
+        "in_dtype": int(in_dtype) & hwd.HWD_FLAGS_IN_DTYPE_MASK,
+        "w_dtype": int(w_dtype) & hwd.HWD_FLAGS_W_DTYPE_MASK,
+        "m_valid": int(m_valid) & hwd.HWD_FLAGS_M_VALID_MASK,
+        "out_dtype": int(out_dtype) & hwd.HWD_FLAGS_OUT_DTYPE_MASK,
+        "fused_lut": 1 if fused_lut else 0,
+        "asym_w_zp": 1 if asym_w_zp else 0,
+        "modifier": 1 if modifier_flag else 0,
+        "spatial_im2col": 1 if spatial_im2col else 0,
+    }))
 
 
 def _pack_quant_cfg_word(
@@ -269,24 +321,24 @@ def _pack_quant_cfg_word(
     tile_blocked_in: bool = False,
     reuse_lut: bool = False,
 ) -> int:
-    return (
-        (int(out_zp) & 0xFF)
-        | ((_pack_clamp_byte(clamp_min, out_dtype) & 0xFF) << 8)
-        | ((_pack_clamp_byte(clamp_max, out_dtype) & 0xFF) << 16)
-        | (0x01000000 if reuse_epi else 0)
-        | (0x02000000 if sp_cache_reset else 0)
-        | (0x04000000 if tile_blocked_in else 0)
-        | (0x08000000 if reuse_lut else 0)
-    )
+    return int(hwd.pack_field_word("quant_cfg", {
+        "out_zp": int(out_zp) & hwd.HWD_QUANT_CFG_OUT_ZP_MASK,
+        "clamp_min": _pack_clamp_byte(clamp_min, out_dtype) & hwd.HWD_QUANT_CFG_CLAMP_MIN_MASK,
+        "clamp_max": _pack_clamp_byte(clamp_max, out_dtype) & hwd.HWD_QUANT_CFG_CLAMP_MAX_MASK,
+        "reuse_epi": 1 if reuse_epi else 0,
+        "sp_cache_reset": 1 if sp_cache_reset else 0,
+        "tile_blocked_in": 1 if tile_blocked_in else 0,
+        "reuse_lut": 1 if reuse_lut else 0,
+    }))
 
 
 def _pack_win_hi_bits(kh: int, kw: int, sh: int, sw: int) -> int:
-    return (
-        (((int(kh) >> 4) & 1) << 31)
-        | (((int(kw) >> 4) & 1) << 30)
-        | (((int(sh) >> 4) & 1) << 29)
-        | (((int(sw) >> 4) & 1) << 28)
-    )
+    return int(hwd.pack_field_word("quant_cfg", {
+        "win_kh_hi": (int(kh) >> 4) & hwd.HWD_QUANT_CFG_WIN_KH_HI_MASK,
+        "win_kw_hi": (int(kw) >> 4) & hwd.HWD_QUANT_CFG_WIN_KW_HI_MASK,
+        "win_sh_hi": (int(sh) >> 4) & hwd.HWD_QUANT_CFG_WIN_SH_HI_MASK,
+        "win_sw_hi": (int(sw) >> 4) & hwd.HWD_QUANT_CFG_WIN_SW_HI_MASK,
+    }))
 
 
 def _pack_window_cfg_word(
@@ -298,24 +350,24 @@ def _pack_window_cfg_word(
     dw: int,
     aux_mode: int,
 ) -> int:
-    return (
-        ((int(kh) & 0xF) << 28)
-        | ((int(kw) & 0xF) << 24)
-        | ((int(sh) & 0xF) << 20)
-        | ((int(sw) & 0xF) << 16)
-        | ((int(dh) & 0xF) << 12)
-        | ((int(dw) & 0xF) << 8)
-        | (int(aux_mode) & 0xFF)
-    )
+    return int(hwd.pack_field_word("window_cfg", {
+        "kh_lo": int(kh) & hwd.HWD_WINDOW_CFG_KH_LO_MASK,
+        "kw_lo": int(kw) & hwd.HWD_WINDOW_CFG_KW_LO_MASK,
+        "sh_lo": int(sh) & hwd.HWD_WINDOW_CFG_SH_LO_MASK,
+        "sw_lo": int(sw) & hwd.HWD_WINDOW_CFG_SW_LO_MASK,
+        "dh": int(dh) & hwd.HWD_WINDOW_CFG_DH_MASK,
+        "dw": int(dw) & hwd.HWD_WINDOW_CFG_DW_MASK,
+        "aux": int(aux_mode) & hwd.HWD_WINDOW_CFG_AUX_MASK,
+    }))
 
 
 def _pack_pad_zp_cfg_word(pad_t: int, pad_l: int, in2_zp: int, in_zp: int) -> int:
-    return (
-        ((int(pad_t) & 0xFF) << 24)
-        | ((int(pad_l) & 0xFF) << 16)
-        | ((int(in2_zp) & 0xFF) << 8)
-        | (int(in_zp) & 0xFF)
-    )
+    return int(hwd.pack_field_word("pad_zp_cfg", {
+        "pad_t": int(pad_t) & hwd.HWD_PAD_ZP_CFG_PAD_T_MASK,
+        "pad_l": int(pad_l) & hwd.HWD_PAD_ZP_CFG_PAD_L_MASK,
+        "in2_zp": int(in2_zp) & hwd.HWD_PAD_ZP_CFG_IN2_ZP_MASK,
+        "in_zp": int(in_zp) & hwd.HWD_PAD_ZP_CFG_IN_ZP_MASK,
+    }))
 
 
 def _aux_u16(desc: LayerDesc) -> int:
@@ -712,8 +764,8 @@ class _StepEmitter:
                 kind=int(ps.RelocKind.BASE_PLUS_OFFSET),
                 flags=0,
             ))
-        raw = pp.TileTemplate(**vals).pack()
-        if len(raw) != pp.HW_TILE_DESC_BYTES:
+        raw = hwd.pack_hwd_bytes(vals)
+        if len(raw) != int(hwd.HWD_BYTES):
             raise PlanEmitterError("HWTileDesc packing produced wrong byte length.", code="PACK_SIZE")
         self._templates += raw
         self._desc_count += 1
@@ -857,18 +909,62 @@ class _StepEmitter:
             lut_slot, lut_off = self._lut_ref(epi_rec_b)
         else:
             lut_off = 0
+        c_out_g = int(desc.out_c) // groups
+        if int(desc.out_c) % groups != 0:
+            raise PlanEmitterError(
+                f"Layer '{self.step.name}' out_c={desc.out_c} not divisible by groups={groups}.",
+                code="GEOMETRY",
+            )
         c_in_g = int(desc.in_c) // groups
         if int(desc.in_c) % groups != 0:
             raise PlanEmitterError(
                 f"Layer '{self.step.name}' in_c={desc.in_c} not divisible by groups={groups}.",
                 code="GEOMETRY",
             )
+        im2col_nd = (self._flags & int(LayerFlags.IM2COL_NEEDED)) != 0
+        if sp_im2col and im2col_nd:
+            raise PlanEmitterError(
+                f"Layer '{self.step.name}' cannot combine SPATIAL_IM2COL and IM2COL_NEEDED.",
+                code="GEOMETRY",
+            )
+        # Grouped `IM2COL_NEEDED` materializes one dense `[m_padded, k_padded]` scratch
+        # buffer per group at `in2_arena_off + g * m_padded * k_padded` (matcher of
+        # `arena_plan.py` scratch reservation and emulator/CPU prepass contract).
+        group_scratch_bytes = int(desc.m_padded) * int(desc.k_padded)
+        if im2col_nd and groups > 1 and group_scratch_bytes <= 0:
+            raise PlanEmitterError(
+                f"Layer '{self.step.name}' invalid grouped IM2COL scratch "
+                f"m_padded={desc.m_padded}, k_padded={desc.k_padded}.",
+                code="GEOMETRY",
+            )
+        if im2col_nd and groups > 1 and self.buffer_sizes is not None and in_slot < len(self.buffer_sizes):
+            slot_size = int(self.buffer_sizes[in_slot])
+            scratch_end = int(in_base) + groups * group_scratch_bytes
+            if slot_size > 0 and scratch_end > slot_size:
+                raise PlanEmitterError(
+                    f"Layer '{self.step.name}' grouped IM2COL scratch range "
+                    f"[{int(in_base)}, {scratch_end}) exceeds buffer_slot {in_slot} size {slot_size}.",
+                    code="OFFSET_BOUNDS",
+                    details={"slot": in_slot, "end": scratch_end, "size": slot_size},
+                )
+        n_tiles_g = n_pad_g // self.tn
         for g in range(groups):
-            g_in_step = _align_up(c_in_g, self.tk) if sp_im2col else c_in_g
+            if sp_im2col:
+                g_in_step = _align_up(c_in_g, self.tk)
+            elif im2col_nd:
+                g_in_step = group_scratch_bytes
+            else:
+                g_in_step = c_in_g
             in_g_base = in_base + g * g_in_step
             w_g_base = w_base + g * w_grp_bytes
             epi_g_base = epi_base + ((g * n_pad_g * CHANNEL_EPILOGUE_BYTES) if self._per_ch else 0)
-            out_g_base = out_base + g * n_pad_g
+            if out_tb:
+                out_g_base = out_base + g * n_tiles_g * self.tm * self.tn
+            else:
+                # Grouped outputs pack each group's valid channels contiguously at
+                # `g * c_out_g` inside the padded `n_padded`-byte hardware output row;
+                # ascending group order lets later groups overwrite earlier channel padding.
+                out_g_base = out_base + g * c_out_g
             if sp_im2col:
                 self._emit_conv_spatial(
                     groups=groups,
@@ -928,7 +1024,11 @@ class _StepEmitter:
                     code="GROUP_SIZE",
                 )
             grp_kt_sh = _log2_pow2(group_size // tk)
-            grp_win_b = (grp_kt_sh & int(LOWBIT_WIN_GRP_KT_SHIFT_MASK)) << int(LOWBIT_WIN_GRP_KT_SHIFT_OFF)
+            grp_win_b = int(hwd.pack_bitfield(
+                "window_cfg",
+                "grp_kt_sh",
+                grp_kt_sh & int(hwd.HWD_WINDOW_CFG_GRP_KT_SH_MASK),
+            ))
             if group_size > k_unit:
                 k_unit = group_size
         max_k = self.max_k_chunk if self.max_k_chunk > 0 else DEFAULT_MAX_K_CHUNK
@@ -938,7 +1038,7 @@ class _StepEmitter:
         return grp_win_b, int(k_step_max), int(k_unit)
 
     def _emit_gemm_base_path(self) -> None:
-        """Cmd_builder ``litenpu_emit_gemm`` path (groups==1, non-TILE_BLOCKED_OUT)."""
+        """GEMM base path (groups==1, non-TILE_BLOCKED_OUT)."""
         desc = self.desc
         per_ch = self._per_ch
         fused = self._fused_lut
@@ -975,7 +1075,7 @@ class _StepEmitter:
         nt_w_bytes = _gemm_ntile_weight_bytes(int(desc.w_dtype), group_size, k_padded, self.cfg)
         k_w_step = _gemm_ntile_weight_bytes(int(desc.w_dtype), group_size, k_step_max, self.cfg)
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=in_tb, reuse_lut=False,
@@ -1003,7 +1103,7 @@ class _StepEmitter:
             for mt in range(m_tiles):
                 rem_m = m_logical - mt * tm
                 m_val = tm if rem_m > tm else rem_m
-                if m_val <= 0 or m_val > 0xFF:
+                if m_val <= 0 or m_val > int(hwd.HWD_FLAGS_M_VALID_MASK):
                     raise PlanEmitterError(
                         f"Layer '{self.step.name}' tile mt={mt} invalid effective M={m_val}.",
                         code="M_VALID_RANGE",
@@ -1019,17 +1119,17 @@ class _StepEmitter:
                     q_flags = quant_w
                     if is_out:
                         if self._check_reuse_epi(epi_slot, epi_nt, 1):
-                            q_flags |= 0x01000000
+                            q_flags |= _QUANT_REUSE_EPI
                         self._update_epi_cache(epi_slot, epi_nt, 1)
                         if fused:
                             if self._check_reuse_lut(lut_slot, lut_off):
-                                q_flags |= 0x08000000
+                                q_flags |= _QUANT_REUSE_LUT
                             self._update_lut_cache(lut_slot, lut_off)
                     d_flags = (
                         base_flags
-                        | (0x1 if is_init else 0)
-                        | (0x2 if is_out else 0)
-                        | ((m_val & 0xFF) << 16)
+                        | (_FLAG_ACCUM_INIT if is_init else 0)
+                        | (_FLAG_ACCUM_OUT if is_out else 0)
+                        | _flags_m_valid_bits(m_val)
                     )
                     in_off = in_m + k_off * k_in_mult
                     w_off = w_nt + kw_off
@@ -1056,7 +1156,7 @@ class _StepEmitter:
                         "window_cfg": grp_win_b,
                         "pad_zp_cfg": 0,
                         "tile_coord": 0,
-                        "addr_space_cfg": pack_addr_space_cfg(
+                        "addr_space_cfg": hwd.pack_addr_space_cfg(
                             in_space=in_space,
                             weight_space=w_space,
                             epi_space=epi_space if is_out else 0,
@@ -1143,23 +1243,24 @@ class _StepEmitter:
         n_tiles = n_pad_g // tn
         out_tb = (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
         out_nt_step = (tm * tn) if out_tb else tn
-        out_mt_step = (n_tiles * tm * tn) if out_tb else (tm * hw_out_str)
+        n_tiles_total = int(desc.n_padded) // tn
+        out_mt_step = (n_tiles_total * tm * tn) if out_tb else (tm * hw_out_str)
         eff_out_str = tn if out_tb else out_c_str
         epi_nt_step = (tn * CHANNEL_EPILOGUE_BYTES) if per_ch else 0
         base_flags, group_size, pre_dt, grp_quant, fused = self._gemm_base_flags(sp_im2col=True)
         grp_win_b, _k_step_max, _k_unit = self._k_chunk_plan(group_size)
         nt_w_bytes = _gemm_ntile_weight_bytes(int(desc.w_dtype), group_size, k_padded, self.cfg)
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=False, reuse_lut=False,
         ) | _pack_win_hi_bits(kh, kw, sh, sw)
-        sp_cfg = ((int(desc.in_h) & 0xFFFF) << 16) | (int(desc.in_w) & 0xFFFF)
-        win_cfg = _pack_window_cfg_word(kh, kw, sh, sw, dh, dw, grp_win_b & 0xFF)
+        sp_cfg = _pack_spatial_cfg(int(desc.in_w), int(desc.in_h))
+        win_cfg = _pack_window_cfg_word(kh, kw, sh, sw, dh, dw, grp_win_b)
         pad_t = (int(desc.pads_packed) >> 24) & 0xFF
         pad_l = (int(desc.pads_packed) >> 16) & 0xFF
-        pad_cfg = _pack_pad_zp_cfg_word(pad_t, pad_l, 0, int(desc.in_zp) & 0xFF)
+        pad_cfg = _pack_pad_zp_cfg_word(pad_t, pad_l, 0, int(desc.in_zp))
         sp_m_out = ((int(desc.in_w) * in_c_str) <= 2048) and (n_tiles > 1)
         sp_outer = m_tiles if sp_m_out else n_tiles
         sp_inner = n_tiles if sp_m_out else m_tiles
@@ -1180,7 +1281,7 @@ class _StepEmitter:
                 m0 = mt * tm
                 rem_m = m_logical - m0
                 m_val = tm if rem_m > tm else rem_m
-                if m_val <= 0 or m_val > 0xFF:
+                if m_val <= 0 or m_val > int(hwd.HWD_FLAGS_M_VALID_MASK):
                     raise PlanEmitterError(
                         f"Layer '{self.step.name}' conv tile ({mt},{nt}) invalid M={m_val}.",
                         code="M_VALID_RANGE",
@@ -1189,19 +1290,24 @@ class _StepEmitter:
                 ow0 = m0 - oh0 * out_w
                 q_flags = quant_w
                 if first_sp:
-                    q_flags |= 0x02000000  # SP_CACHE_RESET
+                    q_flags |= _QUANT_SP_CACHE_RESET  # SP_CACHE_RESET
                 if (not sp_m_out and inner > 0) or ((not per_ch) and (not first_sp)):
-                    q_flags |= 0x01000000  # REUSE_EPI
+                    q_flags |= _QUANT_REUSE_EPI  # REUSE_EPI
                 first_sp = False
                 if fused:
                     if lut_loaded:
-                        q_flags |= 0x08000000  # REUSE_LUT
+                        q_flags |= _QUANT_REUSE_LUT  # REUSE_LUT
                     else:
                         lut_loaded = True
                 w_off = w_base + nt * nt_w_bytes
                 epi_off = epi_base + nt * epi_nt_step
                 out_off = out_base + mt * out_mt_step + nt * out_nt_step
-                d_flags = base_flags | 0x1 | 0x2 | ((m_val & 0xFF) << 16)
+                d_flags = (
+                    base_flags
+                    | _FLAG_ACCUM_INIT
+                    | _FLAG_ACCUM_OUT
+                    | _flags_m_valid_bits(m_val)
+                )
                 relocs: list[tuple[int, int, int]] = [
                     (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), in_slot, in_base),
                     (int(pp.HW_TILE_DESC_OFFSET_WEIGHT_BASE), w_slot, w_off),
@@ -1216,13 +1322,13 @@ class _StepEmitter:
                     "out_row_stride": eff_out_str,
                     "k_len": k_padded,
                     "quant_cfg": q_flags,
-                    "in2_base": ((ow0 & 0xFFFF) << 16) | (c_blks & 0xFFFF),
+                    "in2_base": _pack_in2_base(c_blks, ow0),
                     "in2_stride": 0,
                     "spatial_cfg": sp_cfg,
                     "window_cfg": win_cfg,
                     "pad_zp_cfg": pad_cfg,
-                    "tile_coord": ((out_w & 0xFFFF) << 16) | (oh0 & 0xFFFF),
-                    "addr_space_cfg": pack_addr_space_cfg(
+                    "tile_coord": _pack_tile_coord(oh0, out_w),
+                    "addr_space_cfg": hwd.pack_addr_space_cfg(
                         in_space=in_space, weight_space=w_space,
                         epi_space=epi_space, out_space=out_space,
                         in2_space=0,
@@ -1263,12 +1369,19 @@ class _StepEmitter:
         im2col_nd = (flags & int(LayerFlags.IM2COL_NEEDED)) != 0
         in_tb = (not sp_im2col) and (not im2col_nd) and ((flags & int(LayerFlags.TILE_BLOCKED_IN)) != 0)
         out_tb = (flags & int(LayerFlags.TILE_BLOCKED_OUT)) != 0
-        act_row_stride = _src1_stride(desc, self.cfg)
         hw_out_str = _hw_out_stride(desc, self.cfg)
-        eff_in_str = tk if in_tb else act_row_stride
+        if im2col_nd:
+            eff_in_str = k_padded
+            act_mt_step = tm * k_padded
+        elif in_tb:
+            eff_in_str = tk
+            act_mt_step = tm * k_padded
+        else:
+            eff_in_str = _src1_stride(desc, self.cfg)
+            act_mt_step = tm * eff_in_str
         eff_out_str = tn if out_tb else hw_out_str
-        act_mt_step = (tm * k_padded) if in_tb else (tm * act_row_stride)
-        out_mt_step = (n_tiles * tm * tn) if out_tb else (tm * hw_out_str)
+        n_tiles_total = int(desc.n_padded) // tn
+        out_mt_step = (n_tiles_total * tm * tn) if out_tb else (tm * hw_out_str)
         out_nt_step = (tm * tn) if out_tb else tn
         k_in_mult = tm if in_tb else 1
         epi_nt_step = (tn * CHANNEL_EPILOGUE_BYTES) if per_ch else 0
@@ -1277,7 +1390,7 @@ class _StepEmitter:
         nt_w_bytes = _gemm_ntile_weight_bytes(int(desc.w_dtype), group_size, k_padded, self.cfg)
         k_w_step = _gemm_ntile_weight_bytes(int(desc.w_dtype), group_size, k_step_max, self.cfg)
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=in_tb, reuse_lut=False,
@@ -1297,7 +1410,7 @@ class _StepEmitter:
             for mt in range(m_tiles):
                 rem_m = m_logical - mt * tm
                 m_val = tm if rem_m > tm else rem_m
-                if m_val <= 0 or m_val > 0xFF:
+                if m_val <= 0 or m_val > int(hwd.HWD_FLAGS_M_VALID_MASK):
                     raise PlanEmitterError(
                         f"Layer '{self.step.name}' GEMM tile ({mt},{nt}) invalid M={m_val}.",
                         code="M_VALID_RANGE",
@@ -1313,18 +1426,18 @@ class _StepEmitter:
                     q_flags = quant_w
                     if is_out:
                         if mt > 0 or ((not per_ch) and (not first_mk)):
-                            q_flags |= 0x01000000
+                            q_flags |= _QUANT_REUSE_EPI
                         first_mk = False
                         if fused:
                             if lut_loaded:
-                                q_flags |= 0x08000000
+                                q_flags |= _QUANT_REUSE_LUT
                             else:
                                 lut_loaded = True
                     d_flags = (
                         base_flags
-                        | (0x1 if is_init else 0)
-                        | (0x2 if is_out else 0)
-                        | ((m_val & 0xFF) << 16)
+                        | (_FLAG_ACCUM_INIT if is_init else 0)
+                        | (_FLAG_ACCUM_OUT if is_out else 0)
+                        | _flags_m_valid_bits(m_val)
                     )
                     in_off = in_m + k_off * k_in_mult
                     w_off = w_nt + kw_off
@@ -1351,7 +1464,7 @@ class _StepEmitter:
                         "window_cfg": grp_win_b,
                         "pad_zp_cfg": 0,
                         "tile_coord": 0,
-                        "addr_space_cfg": pack_addr_space_cfg(
+                        "addr_space_cfg": hwd.pack_addr_space_cfg(
                             in_space=in_space, weight_space=w_space,
                             epi_space=epi_space if is_out else 0,
                             out_space=out_space if is_out else 0,
@@ -1406,16 +1519,16 @@ class _StepEmitter:
             modifier_flag=False, spatial_im2col=False,
         )
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=False, reuse_lut=False,
         ) | _pack_win_hi_bits(kh, kw, sh, sw)
-        sp_cfg = ((int(desc.in_h) & 0xFFFF) << 16) | (int(desc.in_w) & 0xFFFF)
+        sp_cfg = _pack_spatial_cfg(int(desc.in_w), int(desc.in_h))
         win_cfg = _pack_window_cfg_word(kh, kw, sh, sw, dh, dw, 0)
         pad_t = (int(desc.pads_packed) >> 24) & 0xFF
         pad_l = (int(desc.pads_packed) >> 16) & 0xFF
-        pad_cfg = _pack_pad_zp_cfg_word(pad_t, pad_l, 0, int(desc.in_zp) & 0xFF)
+        pad_cfg = _pack_pad_zp_cfg_word(pad_t, pad_l, 0, int(desc.in_zp))
         in_slot, in_base = self._input_ref()
         w_slot, w_base = self._weight_ref()
         epi_slot, epi_base = self._epilogue_ref()
@@ -1440,7 +1553,7 @@ class _StepEmitter:
                 m0 = mt * tm
                 rem_m = m_logical - m0
                 m_val = tm if rem_m > tm else rem_m
-                if m_val <= 0 or m_val > 0xFF:
+                if m_val <= 0 or m_val > int(hwd.HWD_FLAGS_M_VALID_MASK):
                     raise PlanEmitterError(
                         f"Layer '{self.step.name}' DWConv tile ({mt},{nt}) invalid M={m_val}.",
                         code="M_VALID_RANGE",
@@ -1450,13 +1563,13 @@ class _StepEmitter:
                 out_mn = out_base + m0 * out_c_str + nt * tn
                 q_flags = quant_w
                 if nt == 0 and mt == 0:
-                    q_flags |= 0x02000000
+                    q_flags |= _QUANT_SP_CACHE_RESET
                 if self._check_reuse_epi(epi_slot, epi_nt, 1):
-                    q_flags |= 0x01000000
+                    q_flags |= _QUANT_REUSE_EPI
                 self._update_epi_cache(epi_slot, epi_nt, 1)
                 if fused:
                     if self._check_reuse_lut(lut_slot, lut_off):
-                        q_flags |= 0x08000000
+                        q_flags |= _QUANT_REUSE_LUT
                     self._update_lut_cache(lut_slot, lut_off)
                 relocs: list[tuple[int, int, int]] = [
                     (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), in_slot, in_nt),
@@ -1467,18 +1580,18 @@ class _StepEmitter:
                 if fused:
                     relocs.append((int(pp.HW_TILE_DESC_OFFSET_IN2_STRIDE), lut_slot, lut_off))
                 fields = {
-                    "flags": base_flags | ((m_val & 0xFF) << 16),
+                    "flags": base_flags | _flags_m_valid_bits(m_val),
                     "in_row_stride": in_c_str,
                     "out_row_stride": out_c_str,
                     "k_len": tn,
                     "quant_cfg": q_flags,
-                    "in2_base": (ow0 & 0xFFFF) << 16,
+                    "in2_base": _pack_in2_base(0, ow0),
                     "in2_stride": 0,
                     "spatial_cfg": sp_cfg,
                     "window_cfg": win_cfg,
                     "pad_zp_cfg": pad_cfg,
-                    "tile_coord": ((out_w & 0xFFFF) << 16) | (oh0 & 0xFFFF),
-                    "addr_space_cfg": pack_addr_space_cfg(
+                    "tile_coord": _pack_tile_coord(oh0, out_w),
+                    "addr_space_cfg": hwd.pack_addr_space_cfg(
                         in_space=in_space, weight_space=w_space,
                         epi_space=epi_space, out_space=out_space,
                         in2_space=0, lut_space=lut_space if fused else 0,
@@ -1541,16 +1654,16 @@ class _StepEmitter:
             modifier_flag=False, spatial_im2col=False,
         )
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=False, reuse_lut=False,
         ) | _pack_win_hi_bits(0 if is_global else kh, 0 if is_global else kw, sh, sw)
-        sp_cfg = ((int(desc.in_h) & 0xFFFF) << 16) | (int(desc.in_w) & 0xFFFF)
-        win_cfg = _pack_window_cfg_word(kh, kw, sh, sw, 1, 1, aux_b & 0xFF)
+        sp_cfg = _pack_spatial_cfg(int(desc.in_w), int(desc.in_h))
+        win_cfg = _pack_window_cfg_word(kh, kw, sh, sw, 1, 1, aux_b)
         pad_t = (int(desc.pads_packed) >> 24) & 0xFF
         pad_l = (int(desc.pads_packed) >> 16) & 0xFF
-        pad_cfg = _pack_pad_zp_cfg_word(pad_t, pad_l, 0, int(desc.in_zp) & 0xFF)
+        pad_cfg = _pack_pad_zp_cfg_word(pad_t, pad_l, 0, int(desc.in_zp))
         in_slot, in_base = self._input_ref()
         epi_slot, epi_base = self._epilogue_ref()
         out_slot, out_base = self._output_ref()
@@ -1571,7 +1684,7 @@ class _StepEmitter:
                 m0 = mt * tm
                 rem_m = m_logical - m0
                 m_val = tm if rem_m > tm else rem_m
-                if m_val <= 0 or m_val > 0xFF:
+                if m_val <= 0 or m_val > int(hwd.HWD_FLAGS_M_VALID_MASK):
                     raise PlanEmitterError(
                         f"Layer '{self.step.name}' pool tile ({mt},{nt}) invalid M={m_val}.",
                         code="M_VALID_RANGE",
@@ -1581,14 +1694,14 @@ class _StepEmitter:
                 out_mn = out_base + m0 * out_c_str + nt * tn
                 q_flags = quant_w
                 if nt == 0 and mt == 0:
-                    q_flags |= 0x02000000
+                    q_flags |= _QUANT_SP_CACHE_RESET
                 if not bypass:
                     if self._check_reuse_epi(epi_slot, epi_base, 1):
-                        q_flags |= 0x01000000
+                        q_flags |= _QUANT_REUSE_EPI
                     self._update_epi_cache(epi_slot, epi_base, 1)
                 if fused:
                     if self._check_reuse_lut(lut_slot, lut_off):
-                        q_flags |= 0x08000000
+                        q_flags |= _QUANT_REUSE_LUT
                     self._update_lut_cache(lut_slot, lut_off)
                 relocs: list[tuple[int, int, int]] = [
                     (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), in_slot, in_nt),
@@ -1599,18 +1712,18 @@ class _StepEmitter:
                 if fused:
                     relocs.append((int(pp.HW_TILE_DESC_OFFSET_IN2_STRIDE), lut_slot, lut_off))
                 fields = {
-                    "flags": base_flags | ((m_val & 0xFF) << 16),
+                    "flags": base_flags | _flags_m_valid_bits(m_val),
                     "in_row_stride": in_c_str,
                     "out_row_stride": out_c_str,
                     "k_len": tn,
                     "quant_cfg": q_flags,
-                    "in2_base": (ow0 & 0xFFFF) << 16,
+                    "in2_base": _pack_in2_base(0, ow0),
                     "in2_stride": 0,
                     "spatial_cfg": sp_cfg,
                     "window_cfg": win_cfg,
                     "pad_zp_cfg": pad_cfg,
-                    "tile_coord": ((out_w & 0xFFFF) << 16) | (oh0 & 0xFFFF),
-                    "addr_space_cfg": pack_addr_space_cfg(
+                    "tile_coord": _pack_tile_coord(oh0, out_w),
+                    "addr_space_cfg": hwd.pack_addr_space_cfg(
                         in_space=in_space, weight_space=0,
                         epi_space=0 if bypass else epi_space,
                         out_space=out_space, in2_space=0,
@@ -1671,7 +1784,7 @@ class _StepEmitter:
         if k_step_max < tk:
             k_step_max = tk
         epi_nt_step = (tn * CHANNEL_EPILOGUE_BYTES) if per_ch else 0
-        pad_zp_word = (int(desc.in_zp) & 0xFF) | ((int(desc.reserved2) & 0xFF) << 8)
+        pad_zp_word = _pack_pad_zp_cfg_word(0, 0, int(desc.reserved2), int(desc.in_zp))
         base_flags = _pack_flags_word(
             accum_init=False, accum_out=False, per_channel=per_ch,
             op_mode=int(HWOpMode.BMM_DYN),
@@ -1680,7 +1793,7 @@ class _StepEmitter:
             modifier_flag=trans_b, spatial_im2col=False,
         )
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=False, reuse_lut=False,
@@ -1713,12 +1826,12 @@ class _StepEmitter:
                 for mt in range(m_tiles):
                     rem_m = m_per - mt * tm
                     m_val = tm if rem_m > tm else rem_m
-                    if m_val <= 0 or m_val > 0xFF:
+                    if m_val <= 0 or m_val > int(hwd.HWD_FLAGS_M_VALID_MASK):
                         raise PlanEmitterError(
                             f"Layer '{self.step.name}' BMM tile ({bi},{mt},{nt}) invalid M={m_val}.",
                             code="M_VALID_RANGE",
                         )
-                    m_field = 0 if m_val == tm else (m_val & 0xFF)
+                    m_field = 0 if m_val == tm else int(m_val)
                     in_str = a_row_str if m_val > 1 else s1_m1_str
                     c_tile = c_mat + mt * tm * out_row_str + nt * tn
                     for k_off in range(0, k_padded, k_step_max):
@@ -1738,17 +1851,17 @@ class _StepEmitter:
                         q_flags = quant_w
                         if is_out:
                             if self._check_reuse_epi(epi_slot, epi_nt, epi_mode):
-                                q_flags |= 0x01000000
+                                q_flags |= _QUANT_REUSE_EPI
                             self._update_epi_cache(epi_slot, epi_nt, epi_mode)
                             if fused:
                                 if self._check_reuse_lut(lut_slot, lut_off):
-                                    q_flags |= 0x08000000
+                                    q_flags |= _QUANT_REUSE_LUT
                                 self._update_lut_cache(lut_slot, lut_off)
                         d_flags = (
                             base_flags
-                            | (m_field << 16)
-                            | (0x1 if is_init else 0)
-                            | (0x2 if is_out else 0)
+                            | _flags_m_valid_bits(m_field)
+                            | (_FLAG_ACCUM_INIT if is_init else 0)
+                            | (_FLAG_ACCUM_OUT if is_out else 0)
                         )
                         relocs: list[tuple[int, int, int]] = [
                             (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), a_slot, a_tile),
@@ -1767,11 +1880,11 @@ class _StepEmitter:
                             "quant_cfg": q_flags,
                             "in2_base": 0,
                             "in2_stride": b_row_str,
-                            "spatial_cfg": k_val,
+                            "spatial_cfg": _pack_spatial_cfg(k_val, 0),
                             "window_cfg": 0,
                             "pad_zp_cfg": pad_zp_word,
-                            "tile_coord": n_val,
-                            "addr_space_cfg": pack_addr_space_cfg(
+                            "tile_coord": _pack_tile_coord_req_n(n_val),
+                            "addr_space_cfg": hwd.pack_addr_space_cfg(
                                 in_space=a_space,
                                 weight_space=lut_space if (is_out and fused) else 0,
                                 epi_space=epi_space if is_out else 0,
@@ -1818,7 +1931,7 @@ class _StepEmitter:
                 out_dtype=dtype, fused_lut=False, asym_w_zp=False,
                 modifier_flag=False, spatial_im2col=False,
             )
-            pad_w = int(desc.in_zp) & 0xFF
+            pad_w = _pack_pad_zp_cfg_word(0, 0, 0, int(desc.in_zp))
             for bi in range(batch):
                 b_src = in_base + bi * in_b_str
                 b_dst = out_base + bi * out_b_str
@@ -1831,7 +1944,7 @@ class _StepEmitter:
                         eff_m = rem_m if rem_m < tm else 0
                         src_off = b_src + mt * tm * in_str + nt * tn
                         dst_off = dst_nt + mt * tm
-                        d_flags = base_flags | ((eff_m & 0xFF) << 16)
+                        d_flags = base_flags | _flags_m_valid_bits(eff_m)
                         relocs = [
                             (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), in_slot, src_off),
                             (int(pp.HW_TILE_DESC_OFFSET_OUT_BASE), out_slot, dst_off),
@@ -1847,8 +1960,8 @@ class _StepEmitter:
                             "spatial_cfg": 0,
                             "window_cfg": 0,
                             "pad_zp_cfg": pad_w,
-                            "tile_coord": eff_n,
-                            "addr_space_cfg": pack_addr_space_cfg(
+                            "tile_coord": _pack_tile_coord_req_n(eff_n),
+                            "addr_space_cfg": hwd.pack_addr_space_cfg(
                                 in_space=in_space, weight_space=0, epi_space=0,
                                 out_space=out_space, in2_space=0, lut_space=0,
                                 irq_fence=0, op_space_id=0, desc_opcode=int(DescOpcode.TILE),
@@ -1953,12 +2066,12 @@ class _StepEmitter:
             modifier_flag=bcast, spatial_im2col=False,
         )
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=pre_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=False, reuse_lut=False,
         )
-        pad_zp = (int(desc.in_zp) & 0xFF) | ((int(desc.reserved2) & 0xFF) << 8)
+        pad_zp = _pack_pad_zp_cfg_word(0, 0, int(desc.reserved2), int(desc.in_zp))
         in_slot, in_base = self._input_ref()
         in2_slot, in2_base = self._input2_ref()
         epi_slot, epi_base = self._epilogue_ref()
@@ -1976,11 +2089,11 @@ class _StepEmitter:
             dst = out_base + r0 * d_str
             q_flags = quant_w
             if self._check_reuse_epi(epi_slot, epi_base, 3):  # POINTWISE
-                q_flags |= 0x01000000
+                q_flags |= _QUANT_REUSE_EPI
             self._update_epi_cache(epi_slot, epi_base, 3)
             if fused:
                 if self._check_reuse_lut(epi_slot, epi_base):
-                    q_flags |= 0x08000000
+                    q_flags |= _QUANT_REUSE_LUT
                 self._update_lut_cache(epi_slot, epi_base)
             relocs = [
                 (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), in_slot, src1),
@@ -1996,11 +2109,11 @@ class _StepEmitter:
                 "quant_cfg": q_flags,
                 "in2_base": 0,
                 "in2_stride": s2,
-                "spatial_cfg": r_chunk,
+                "spatial_cfg": _pack_spatial_cfg(r_chunk, 0),
                 "window_cfg": 0,
                 "pad_zp_cfg": pad_zp,
                 "tile_coord": 0,
-                "addr_space_cfg": pack_addr_space_cfg(
+                "addr_space_cfg": hwd.pack_addr_space_cfg(
                     in_space=in_space, weight_space=0,
                     epi_space=epi_space, out_space=out_space,
                     in2_space=in2_space, lut_space=0,
@@ -2078,7 +2191,7 @@ class _StepEmitter:
             dst = out_base + r0 * d_str
             q_flags = 0
             if self._check_reuse_lut(lut_slot, lut_base):
-                q_flags |= 0x08000000
+                q_flags |= _QUANT_REUSE_LUT
             self._update_lut_cache(lut_slot, lut_base)
             relocs = [
                 (int(pp.HW_TILE_DESC_OFFSET_IN_BASE), in_slot, src),
@@ -2093,11 +2206,11 @@ class _StepEmitter:
                 "quant_cfg": q_flags,
                 "in2_base": 0,
                 "in2_stride": 0,
-                "spatial_cfg": r_chunk,
+                "spatial_cfg": _pack_spatial_cfg(r_chunk, 0),
                 "window_cfg": 0,
                 "pad_zp_cfg": 0,
                 "tile_coord": 0,
-                "addr_space_cfg": pack_addr_space_cfg(
+                "addr_space_cfg": hwd.pack_addr_space_cfg(
                     in_space=in_space, weight_space=0, epi_space=0,
                     out_space=out_space, in2_space=0, lut_space=lut_space,
                     irq_fence=0, op_space_id=0, desc_opcode=int(DescOpcode.TILE),
@@ -2139,12 +2252,12 @@ class _StepEmitter:
             modifier_flag=False, spatial_im2col=False,
         )
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=out_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=False, reuse_lut=False,
         )
-        pad_zp = int(desc.in_zp) & 0xFF
+        pad_zp = _pack_pad_zp_cfg_word(0, 0, 0, int(desc.in_zp))
         in_slot, in_base = self._input_ref()
         epi_slot, epi_base = self._epilogue_ref()
         out_slot, out_base = self._output_ref()
@@ -2171,11 +2284,11 @@ class _StepEmitter:
                 "quant_cfg": quant_w,
                 "in2_base": 0,
                 "in2_stride": 0,
-                "spatial_cfg": ((c_valid & 0xFFFF) << 16) | (r_chunk & 0xFFFF),
+                "spatial_cfg": _pack_spatial_cfg(r_chunk, c_valid),
                 "window_cfg": 0,
                 "pad_zp_cfg": pad_zp,
                 "tile_coord": 0,
-                "addr_space_cfg": pack_addr_space_cfg(
+                "addr_space_cfg": hwd.pack_addr_space_cfg(
                     in_space=in_space, weight_space=0,
                     epi_space=epi_space, out_space=out_space,
                     in2_space=0, lut_space=0,
@@ -2225,7 +2338,7 @@ class _StepEmitter:
             modifier_flag=False, spatial_im2col=False,
         )
         quant_w = _pack_quant_cfg_word(
-            out_zp=int(desc.out_zp) & 0xFF,
+            out_zp=int(desc.out_zp),
             clamp_min=int(desc.clamp_min), clamp_max=int(desc.clamp_max),
             out_dtype=out_dt, reuse_epi=False, sp_cache_reset=False,
             tile_blocked_in=False, reuse_lut=False,
@@ -2257,11 +2370,11 @@ class _StepEmitter:
                 "quant_cfg": quant_w,
                 "in2_base": 0,
                 "in2_stride": 0,
-                "spatial_cfg": ((c_start & 0xFFFF) << 16) | (r_chunk & 0xFFFF),
+                "spatial_cfg": _pack_spatial_cfg(r_chunk, c_start),
                 "window_cfg": window_cfg,
                 "pad_zp_cfg": 0,
                 "tile_coord": tile_coord,
-                "addr_space_cfg": pack_addr_space_cfg(
+                "addr_space_cfg": hwd.pack_addr_space_cfg(
                     in_space=in_space, weight_space=0,
                     epi_space=epi_space, out_space=out_space,
                     in2_space=0, lut_space=0,
@@ -2287,8 +2400,8 @@ class _StepEmitter:
                     emit_one(
                         g_row=g_row, r_chunk=r_chunk, c_start=c_start,
                         hw_in_str=hw_in_str, hw_out_str=hw_out_str,
-                        window_cfg=int(NORM_AUX_CAUSAL_ROW_INC),
-                        tile_coord=max_cv & 0xFFFF,
+                        window_cfg=_pack_window_cfg_word(0, 0, 0, 0, 0, 0, int(NORM_AUX_CAUSAL_ROW_INC)),
+                        tile_coord=_pack_tile_coord_max_c_valid(max_cv),
                     )
                     r0 += r_chunk
                 head_r0 += s_q
@@ -2351,11 +2464,11 @@ class _StepEmitter:
                 "quant_cfg": 0,
                 "in2_base": 0,
                 "in2_stride": 0,
-                "spatial_cfg": r_chunk,
-                "window_cfg": int(DMAOpSubMode.COPY_2D),
+                "spatial_cfg": _pack_spatial_cfg(r_chunk, 0),
+                "window_cfg": _pack_window_cfg_word(0, 0, 0, 0, 0, 0, int(DMAOpSubMode.COPY_2D)),
                 "pad_zp_cfg": 0,
                 "tile_coord": 0,
-                "addr_space_cfg": pack_addr_space_cfg(
+                "addr_space_cfg": hwd.pack_addr_space_cfg(
                     in_space=in_space, weight_space=0, epi_space=0,
                     out_space=out_space, in2_space=0, lut_space=0,
                     irq_fence=0, op_space_id=0, desc_opcode=int(DescOpcode.TILE),
@@ -2399,11 +2512,11 @@ class _StepEmitter:
                 "quant_cfg": 0,
                 "in2_base": 0,
                 "in2_stride": 0,
-                "spatial_cfg": r_chunk,
-                "window_cfg": int(DMAOpSubMode.FILL_CONST),
-                "pad_zp_cfg": int(fill_byte) & 0xFF,
+                "spatial_cfg": _pack_spatial_cfg(r_chunk, 0),
+                "window_cfg": _pack_window_cfg_word(0, 0, 0, 0, 0, 0, int(DMAOpSubMode.FILL_CONST)),
+                "pad_zp_cfg": _pack_pad_zp_cfg_word(0, 0, 0, int(fill_byte)),
                 "tile_coord": 0,
-                "addr_space_cfg": pack_addr_space_cfg(
+                "addr_space_cfg": hwd.pack_addr_space_cfg(
                     in_space=0, weight_space=0, epi_space=0,
                     out_space=out_space, in2_space=0, lut_space=0,
                     irq_fence=0, op_space_id=0, desc_opcode=int(DescOpcode.TILE),
@@ -2424,8 +2537,10 @@ class _StepEmitter:
     ) -> None:
         max_px = max(self.tm * self.tk, DEFAULT_RESIZE_MAX_PIXEL_BYTES)
         if (
-            num_rows <= 0 or num_rows > 0xFFFF or in_w <= 0 or in_w > 0xFFFF
-            or scale_h <= 0 or scale_h > 15 or scale_w <= 0 or scale_w > 15
+            num_rows <= 0 or num_rows > int(hwd.HWD_SPATIAL_CFG_HI16_MASK)
+            or in_w <= 0 or in_w > int(hwd.HWD_SPATIAL_CFG_LO16_MASK)
+            or scale_h <= 0 or scale_h > int(hwd.HWD_WINDOW_CFG_SH_LO_MASK)
+            or scale_w <= 0 or scale_w > int(hwd.HWD_WINDOW_CFG_SW_LO_MASK)
             or row_bytes <= 0 or (row_bytes % self.dma_bytes) != 0 or row_bytes > max_px
         ):
             raise PlanEmitterError(
@@ -2455,15 +2570,13 @@ class _StepEmitter:
             "quant_cfg": 0,
             "in2_base": 0,
             "in2_stride": 0,
-            "spatial_cfg": ((num_rows & 0xFFFF) << 16) | (in_w & 0xFFFF),
-            "window_cfg": (
-                ((scale_h & 0xF) << 20)
-                | ((scale_w & 0xF) << 16)
-                | int(DMAOpSubMode.RESIZE_NN)
+            "spatial_cfg": _pack_spatial_cfg(in_w, num_rows),
+            "window_cfg": _pack_window_cfg_word(
+                0, 0, scale_h, scale_w, 0, 0, int(DMAOpSubMode.RESIZE_NN)
             ),
             "pad_zp_cfg": 0,
             "tile_coord": 0,
-            "addr_space_cfg": pack_addr_space_cfg(
+            "addr_space_cfg": hwd.pack_addr_space_cfg(
                 in_space=in_space, weight_space=0, epi_space=0,
                 out_space=out_space, in2_space=0, lut_space=0,
                 irq_fence=0, op_space_id=0, desc_opcode=int(DescOpcode.TILE),
@@ -2521,11 +2634,11 @@ class _StepEmitter:
                 "quant_cfg": 0,
                 "in2_base": 0,
                 "in2_stride": 0,
-                "spatial_cfg": r_chunk & 0xFFFF,
-                "window_cfg": int(DMAOpSubMode.GATHER_ROWS),
+                "spatial_cfg": _pack_spatial_cfg(r_chunk, 0),
+                "window_cfg": _pack_window_cfg_word(0, 0, 0, 0, 0, 0, int(DMAOpSubMode.GATHER_ROWS)),
                 "pad_zp_cfg": 0,
-                "tile_coord": int(vocab_rows) & 0xFFFFFFFF,
-                "addr_space_cfg": pack_addr_space_cfg(
+                "tile_coord": _pack_tile_coord_vocab_rows(vocab_rows),
+                "addr_space_cfg": hwd.pack_addr_space_cfg(
                     in_space=in_space, weight_space=0, epi_space=0,
                     out_space=out_space, in2_space=idx_space, lut_space=0,
                     irq_fence=0, op_space_id=0, desc_opcode=int(DescOpcode.TILE),
@@ -2801,15 +2914,9 @@ def make_op_set_base_template(space_id: int, *, irq_fence: bool = False) -> byte
             code="SET_BASE_SPACE",
             details={"space_id": sp, "max_space_id": MAX_SET_BASE_SPACE_ID},
         )
-    tpl = pp.TileTemplate(
-        addr_space_cfg=pack_addr_space_cfg(
-            in_space=0, weight_space=0, epi_space=0, out_space=0,
-            in2_space=0, lut_space=0, irq_fence=bool(irq_fence),
-            op_space_id=sp, desc_opcode=int(DescOpcode.OP_SET_BASE),
-        )
-    )
-    raw = tpl.pack()
-    if len(raw) != pp.HW_TILE_DESC_BYTES:
+    words = hwd.make_set_base_words(sp, 0, bool(irq_fence))
+    raw = hwd.pack_hwd_bytes(words)
+    if len(raw) != int(hwd.HWD_BYTES):
         raise PlanEmitterError("OP_SET_BASE template packing size mismatch.", code="PACK_SIZE")
     return raw
 
@@ -2857,11 +2964,14 @@ def emit_op_set_base_template(
 
 
 def _template_opcode_and_spaces(raw: bytes) -> tuple[int, int, tuple[int, ...]]:
-    desc = pp.TileTemplate.unpack(raw)
-    w15 = int(desc.addr_space_cfg)
-    opcode = (w15 >> int(ps.LP_HW_TILE_DESC_OPCODE_SHIFT)) & int(ps.LP_HW_TILE_DESC_OPCODE_MASK)
-    spaces = tuple((w15 >> shift) & int(ps.LP_HW_TILE_DESC_OP_SPACE_ID_MASK) for shift in _SPACE_FIELD_SHIFTS)
-    return int(opcode), w15, spaces
+    words = hwd.unpack_hwd_words(raw)
+    w15 = int(words[int(hwd.HWD_FIELD_WORDS["addr_space_cfg"])])
+    opcode = int(hwd.extract_bitfield("addr_space_cfg", "opcode", w15))
+    spaces = tuple(
+        int(hwd.extract_bitfield("addr_space_cfg", name, w15))
+        for name in _SPACE_FIELD_NAMES
+    )
+    return opcode, w15, spaces
 
 
 def validate_op_set_base_ordering(
@@ -2897,7 +3007,7 @@ def validate_op_set_base_ordering(
                 details={"template_index": idx, "opcode": opcode},
             )
         if opcode == int(DescOpcode.OP_SET_BASE):
-            space_id = (w15 >> int(ps.LP_HW_TILE_DESC_OP_SPACE_ID_SHIFT)) & int(ps.LP_HW_TILE_DESC_OP_SPACE_ID_MASK)
+            space_id = int(hwd.extract_bitfield("addr_space_cfg", "op_space_id", w15))
             if space_id > MAX_SET_BASE_SPACE_ID:
                 raise PlanEmitterError(
                     f"Template {idx} OP_SET_BASE has invalid space_id={space_id} (max {MAX_SET_BASE_SPACE_ID}).",

@@ -6,9 +6,10 @@
  *
  * Approved freestanding implementation module for the fused FP32 strided/permuted
  * quantization and dequantization layout primitives declared in `litenpu_layout.h`
- * (MF-17 input/output staging). All validation, fixed-point rounding and closed
- * layout transform behavior is identical to the canonical layout primitives: no
- * allocation, libc I/O, OS/backend calls, mutable global state, or dynamic hooks.
+ * (MF-17 input/output staging). The scalar FP32 scale validation, rounding, clamp
+ * and dequantization primitives here are the single source of truth shared with
+ * `litenpu_cpu_quantize_f32` / `litenpu_cpu_dequantize_f32`. No allocation, libc
+ * I/O, OS/backend calls, mutable global state, or dynamic hooks.
  */
 
 #include "litenpu_types.h"
@@ -61,7 +62,7 @@ static void lp_f32_store_le(uint8_t *p, float f)
     lp_st32(p, v.u);
 }
 
-static int lp_f32_scale_is_valid(float scale)
+int lp_layout_f32_scale_valid(float scale)
 {
     union {
         uint32_t u;
@@ -111,7 +112,7 @@ static int32_t lp_round_f32_to_i32(float x)
     return t;
 }
 
-static uint8_t lp_quantize_f32_elem(
+uint8_t lp_layout_quantize_f32_scalar(
     float    x,
     float    scale,
     int32_t  zero_point,
@@ -198,7 +199,7 @@ int lp_layout_quantize_f32_strided(
     default:
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (lp_f32_scale_is_valid(scale) == 0) {
+    if (lp_layout_f32_scale_valid(scale) == 0) {
         return LITENPU_ERR_INVALID_ARG;
     }
     if (dst_dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
@@ -289,7 +290,7 @@ int lp_layout_quantize_f32_strided(
                     for (c = 0u; c < dims[1]; ++c) {
                         uint64_t off = off_nhw + (uint64_t)c * s_c;
                         float    x   = lp_f32_load_le(src + (size_t)off);
-                        dst[out] = lp_quantize_f32_elem(x, scale, zero_point, dst_dtype);
+                        dst[out] = lp_layout_quantize_f32_scalar(x, scale, zero_point, dst_dtype);
                         out += 1u;
                     }
                 }
@@ -311,7 +312,7 @@ int lp_layout_quantize_f32_strided(
                 for (c = 0u; c < dims[1]; ++c) {
                     uint64_t off = off_nl + (uint64_t)c * s_c;
                     float    x   = lp_f32_load_le(src + (size_t)off);
-                    dst[out] = lp_quantize_f32_elem(x, scale, zero_point, dst_dtype);
+                    dst[out] = lp_layout_quantize_f32_scalar(x, scale, zero_point, dst_dtype);
                     out += 1u;
                 }
             }
@@ -326,7 +327,7 @@ int lp_layout_quantize_f32_strided(
         }
         for (k = 0ULL; k < count; ++k) {
             float x = lp_f32_load_le(src + (size_t)off);
-            dst[(size_t)k] = lp_quantize_f32_elem(x, scale, zero_point, dst_dtype);
+            dst[(size_t)k] = lp_layout_quantize_f32_scalar(x, scale, zero_point, dst_dtype);
             if (k + 1ULL < count) {
                 uint32_t d;
                 for (d = ndim; d > 0u; --d) {
@@ -347,7 +348,7 @@ int lp_layout_quantize_f32_strided(
 
 /* Fused INT8/UINT8 Staged Output Dequantization & Layout/Stride Unpack (MF-17 Output) ---------- */
 
-static float lp_dequantize_f32_elem(
+float lp_layout_dequantize_f32_scalar(
     uint8_t q_byte,
     uint8_t src_dtype,
     float   scale,
@@ -397,7 +398,7 @@ int lp_layout_dequantize_f32_strided(
     default:
         return LITENPU_ERR_INVALID_ARG;
     }
-    if (lp_f32_scale_is_valid(scale) == 0) {
+    if (lp_layout_f32_scale_valid(scale) == 0) {
         return LITENPU_ERR_INVALID_ARG;
     }
     if (src_dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
@@ -490,7 +491,7 @@ int lp_layout_dequantize_f32_strided(
                     uint64_t off_nhw = off_nh + (uint64_t)w * s_w;
                     for (c = 0u; c < dims[1]; ++c) {
                         uint64_t off = off_nhw + (uint64_t)c * s_c;
-                        float    y   = lp_dequantize_f32_elem(
+                        float    y   = lp_layout_dequantize_f32_scalar(
                             src[(size_t)out], src_dtype, scale, zero_point);
                         lp_f32_store_le(dst + (size_t)off, y);
                         out += 1ULL;
@@ -513,7 +514,7 @@ int lp_layout_dequantize_f32_strided(
                 uint64_t off_nl = off_n + (uint64_t)l * s_l;
                 for (c = 0u; c < dims[1]; ++c) {
                     uint64_t off = off_nl + (uint64_t)c * s_c;
-                    float    y   = lp_dequantize_f32_elem(
+                    float    y   = lp_layout_dequantize_f32_scalar(
                         src[(size_t)out], src_dtype, scale, zero_point);
                     lp_f32_store_le(dst + (size_t)off, y);
                     out += 1ULL;
@@ -529,7 +530,7 @@ int lp_layout_dequantize_f32_strided(
             idx[i] = 0u;
         }
         for (k = 0ULL; k < count; ++k) {
-            float y = lp_dequantize_f32_elem(
+            float y = lp_layout_dequantize_f32_scalar(
                 src[(size_t)k], src_dtype, scale, zero_point);
             lp_f32_store_le(dst + (size_t)off, y);
             if (k + 1ULL < count) {

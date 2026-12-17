@@ -77,9 +77,10 @@
  *     dequantization into a dense or strided little-endian FP32 logical view
  *     (`NONE` row-major, inverse rank-4 `NCHW_NHWC` stream-to-logical mapping, or
  *     inverse rank-3 `NCL_NLC` mapping). Consumes finite positive per-tensor scale
- *     and zero_point with the exact arithmetic of `litenpu_cpu_dequantize_f32`,
- *     writes only addressed elements with literal strides (dense when all strides
- *     are zero), and validates all pointers/spans/capacities before any write.
+ *     and zero_point with the shared `lp_layout_dequantize_f32_scalar` semantics
+ *     (also used by `litenpu_cpu_dequantize_f32`), writes only addressed elements
+ *     with literal strides (dense when all strides are zero), and validates all
+ *     pointers/spans/capacities before any write.
  *   - im2col: NHWC (`[N,H,W,C]` or `[H,W,C]`) sliding window into a frozen output
  *     descriptor (`[M_rows,K_cols]`, `[OH,OW,K_cols]` or `[N,OH,OW,K_cols]` with
  *     `K_cols >= kh*kw*C`). For the 2-D output form, `M_rows` selects symmetric

@@ -16,6 +16,7 @@
  */
 
 #include "litenpu_runtime.h"
+#include "litenpu_hw_desc_contract_gen.h"
 
 /* Small Freestanding Helpers ------------------------------------------------------------------- */
 
@@ -138,46 +139,37 @@ static void rt_diag_onchip_fail(
     diag->available_onchip_bytes  = rt_clamp_u32(available);
 }
 
-static uint32_t rt_rd32_le(const uint8_t *p)
-{
-    return (uint32_t)p[0] |
-           ((uint32_t)p[1] << 8) |
-           ((uint32_t)p[2] << 16) |
-           ((uint32_t)p[3] << 24);
-}
-
-static void rt_wr32_le(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v & 0xFFu);
-    p[1] = (uint8_t)((v >> 8) & 0xFFu);
-    p[2] = (uint8_t)((v >> 16) & 0xFFu);
-    p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-
 /* Canonical Compiler Slot Convention ------------------------------------------------------------ */
 
 uint8_t litenpu_rt_slot_space_id(uint32_t slot, uint8_t owner_class)
 {
-    static const uint8_t canonical[6] = { 3u, 1u, 6u, 5u, 2u, 4u };
+    static const uint8_t canonical[6] = {
+        (uint8_t)LP_HWD_SPACE_INPUT,
+        (uint8_t)LP_HWD_SPACE_WEIGHTS,
+        (uint8_t)LP_HWD_SPACE_LUT,
+        (uint8_t)LP_HWD_SPACE_AUX_KV,
+        (uint8_t)LP_HWD_SPACE_ARENA,
+        (uint8_t)LP_HWD_SPACE_OUTPUT
+    };
 
     if (slot < 6u) {
         return canonical[slot];
     }
     switch ((lp_buffer_owner_t)owner_class) {
     case LP_BUF_OWNER_WEIGHTS:
-        return (uint8_t)LITENPU_SPACE_WEIGHTS;
+        return (uint8_t)LP_HWD_SPACE_WEIGHTS;
     case LP_BUF_OWNER_ARENA:
-        return (uint8_t)LITENPU_SPACE_ARENA;
+        return (uint8_t)LP_HWD_SPACE_ARENA;
     case LP_BUF_OWNER_INPUT:
-        return (uint8_t)LITENPU_SPACE_INPUT;
+        return (uint8_t)LP_HWD_SPACE_INPUT;
     case LP_BUF_OWNER_OUTPUT:
-        return (uint8_t)LITENPU_SPACE_OUTPUT;
+        return (uint8_t)LP_HWD_SPACE_OUTPUT;
     case LP_BUF_OWNER_CONSTANT:
-        return (uint8_t)LITENPU_SPACE_AUX_KV;
+        return (uint8_t)LP_HWD_SPACE_AUX_KV;
     case LP_BUF_OWNER_SCRATCH:
     case LP_BUF_OWNER_UNSPECIFIED:
     default:
-        return (uint8_t)LITENPU_SPACE_RAW;
+        return (uint8_t)LP_HWD_SPACE_RAW;
     }
 }
 
@@ -187,7 +179,7 @@ uint8_t litenpu_rt_slot_effective_space_id(
     bool     layout_onchip)
 {
     if (layout_onchip) {
-        return (uint8_t)LITENPU_SPACE_ONCHIP;
+        return (uint8_t)LP_HWD_SPACE_ONCHIP;
     }
     return litenpu_rt_slot_space_id(slot, owner_class);
 }
@@ -444,7 +436,7 @@ static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
     if (ws->onchip_extra_bo != NULL) {
         if (!rt_bo_generation_matches(ws->onchip_extra_bo,
                                       ws->onchip_extra_generation) ||
-            ws->onchip_extra_bo->space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
+            ws->onchip_extra_bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP) {
             return true;
         }
     }
@@ -1263,7 +1255,7 @@ static void rt_workspace_free_extra_bo(litenpu_rt_workspace_t *ws)
     if (ws->dev != NULL && ws->onchip_extra_bo != NULL &&
         rt_bo_generation_matches(ws->onchip_extra_bo,
                                  ws->onchip_extra_generation) &&
-        ws->onchip_extra_bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        ws->onchip_extra_bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
         (void)litenpu_bo_free(ws->dev, ws->onchip_extra_bo);
     }
     ws->onchip_extra_bo = NULL;
@@ -1657,7 +1649,7 @@ int litenpu_rt_workspace_init(
         }
         slot->bo_size_bytes = total;
         slot->alloc_bytes   = aligned;
-        if (slot->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        if (slot->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
             have_onchip_slot = true;
             if (!rt_add_u64_safe(onchip_slot_total, aligned, &onchip_slot_total)) {
                 rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, UINT64_MAX, 0ULL);
@@ -1682,7 +1674,7 @@ int litenpu_rt_workspace_init(
             /* Single ONCHIP slot BO must cover the full plan-declared per-core reservation. */
             for (i = 0u; i < count; ++i) {
                 if (litenpu_rt_owner_is_model_owned(slots[i].owner_class) ||
-                    slots[i].space_id != (uint8_t)LITENPU_SPACE_ONCHIP ||
+                    slots[i].space_id != (uint8_t)LP_HWD_SPACE_ONCHIP ||
                     slots[i].bo_size_bytes == 0ULL) {
                     continue;
                 }
@@ -1697,7 +1689,7 @@ int litenpu_rt_workspace_init(
             onchip_slot_total = 0ULL;
             for (i = 0u; i < count; ++i) {
                 if (!litenpu_rt_owner_is_model_owned(slots[i].owner_class) &&
-                    slots[i].space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+                    slots[i].space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
                     if (!rt_add_u64_safe(onchip_slot_total, slots[i].alloc_bytes,
                                          &onchip_slot_total)) {
                         rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, UINT64_MAX, 0ULL);
@@ -1838,7 +1830,7 @@ int litenpu_rt_workspace_init(
             slot->bo_size_bytes == 0ULL) {
             continue;
         }
-        if (slot->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        if (slot->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
             uint64_t avail_cur = litenpu_onchip_avail_bytes(dev, chosen_core);
             rc = litenpu_onchip_alloc(dev, chosen_core, slot->bo_size_bytes, &slot->bo);
             if (rc != LITENPU_OK) {
@@ -2075,6 +2067,70 @@ litenpu_bo_t *litenpu_rt_slot_bo(
     return (wss != NULL) ? rt_ws_slot_bo_live(wss) : NULL;
 }
 
+void litenpu_rt_slot_overrides_init(litenpu_rt_slot_overrides_t *overrides)
+{
+    if (overrides != NULL) {
+        litenpu_drv_memzero(overrides, sizeof(*overrides));
+    }
+}
+
+bool litenpu_rt_slot_overrides_any(const litenpu_rt_slot_overrides_t *overrides)
+{
+    uint32_t i;
+
+    if (overrides == NULL) {
+        return false;
+    }
+    for (i = 0u; i < (uint32_t)LITENPU_RT_MAX_SLOTS; ++i) {
+        if (overrides->slot_bos[i] != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+uint64_t litenpu_rt_slot_override_offset(
+    const litenpu_rt_slot_overrides_t *overrides,
+    uint32_t                           slot)
+{
+    if (overrides == NULL || slot >= (uint32_t)LITENPU_RT_MAX_SLOTS ||
+        overrides->slot_bos[slot] == NULL) {
+        return 0ULL;
+    }
+    return overrides->slot_offsets[slot];
+}
+
+litenpu_bo_t *litenpu_rt_slot_bo_ex(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    uint32_t                           slot,
+    const litenpu_rt_slot_overrides_t *overrides)
+{
+    const litenpu_rt_slot_t *ms;
+    litenpu_bo_t            *bo;
+
+    if (overrides == NULL || slot >= (uint32_t)LITENPU_RT_MAX_SLOTS ||
+        overrides->slot_bos[slot] == NULL) {
+        return litenpu_rt_slot_bo(model, ws, slot);
+    }
+    if (model == NULL || slot >= model->slot_count) {
+        return NULL;
+    }
+    ms = litenpu_rt_model_get_slot(model, slot);
+    if (ms == NULL || litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+        return NULL;
+    }
+    if (ws == NULL || ws->model != model || slot >= ws->slot_count ||
+        rt_workspace_is_stale(ws)) {
+        return NULL;
+    }
+    bo = overrides->slot_bos[slot];
+    if (bo->in_use == 0u || bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        return NULL;
+    }
+    return bo;
+}
+
 void *litenpu_rt_workspace_slot_host_ptr(
     const litenpu_rt_workspace_t *ws,
     uint32_t                      slot)
@@ -2101,11 +2157,12 @@ litenpu_dev_addr_t litenpu_rt_workspace_slot_dev_addr(
     return (bo != NULL) ? bo->dev_addr : LITENPU_DEV_ADDR_INVALID;
 }
 
-int litenpu_rt_workspace_get_slot_binding(
-    const litenpu_rt_model_t     *model,
-    const litenpu_rt_workspace_t *ws,
-    uint32_t                      slot,
-    lp_slot_binding_t            *out)
+int litenpu_rt_workspace_get_slot_binding_ex(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    uint32_t                           slot,
+    const litenpu_rt_slot_overrides_t *overrides,
+    lp_slot_binding_t                 *out)
 {
     const litenpu_rt_slot_t *ms;
     litenpu_bo_t *bo;
@@ -2124,24 +2181,47 @@ int litenpu_rt_workspace_get_slot_binding(
     if (ws != NULL && ws->model == model && rt_workspace_is_stale(ws)) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    bo = litenpu_rt_slot_bo(model, ws, slot);
+    bo = litenpu_rt_slot_bo_ex(model, ws, slot, overrides);
     out->valid         = (bo != NULL) ? 1u : 0u;
     out->space_id      = ms->space_id;
     out->reserved      = 0u;
-    out->base_addr64   = (bo != NULL) ? bo->dev_addr : 0ULL;
-    /* ONCHIP uses raw space-7 offsets (no BASE_REG/OP_SET_BASE): the BO offset is the base. */
-    out->window_offset = (bo != NULL && bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP)
-                             ? bo->dev_addr
-                             : 0ULL;
+    out->base_addr64   = 0ULL;
+    out->window_offset = 0ULL;
+    if (bo != NULL) {
+        uint64_t base = bo->dev_addr;
+        if (overrides != NULL && slot < (uint32_t)LITENPU_RT_MAX_SLOTS &&
+            overrides->slot_bos[slot] != NULL) {
+            uint64_t off = overrides->slot_offsets[slot];
+            if (bo->dev_addr < off) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            base = bo->dev_addr - off;
+        }
+        out->base_addr64 = base;
+        /* ONCHIP uses raw space-7 offsets (no BASE_REG/OP_SET_BASE): the BO offset is the base. */
+        if (bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            out->window_offset = bo->dev_addr;
+        }
+    }
     return LITENPU_OK;
 }
 
-int litenpu_rt_workspace_get_slot_bindings(
+int litenpu_rt_workspace_get_slot_binding(
     const litenpu_rt_model_t     *model,
     const litenpu_rt_workspace_t *ws,
-    lp_slot_binding_t            *out_bindings,
-    uint32_t                      binding_capacity,
-    uint32_t                     *binding_count_out)
+    uint32_t                      slot,
+    lp_slot_binding_t            *out)
+{
+    return litenpu_rt_workspace_get_slot_binding_ex(model, ws, slot, NULL, out);
+}
+
+int litenpu_rt_workspace_get_slot_bindings_ex(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    const litenpu_rt_slot_overrides_t *overrides,
+    lp_slot_binding_t                 *out_bindings,
+    uint32_t                           binding_capacity,
+    uint32_t                          *binding_count_out)
 {
     uint32_t i;
     int rc;
@@ -2154,7 +2234,8 @@ int litenpu_rt_workspace_get_slot_bindings(
         return LITENPU_ERR_BOUNDS;
     }
     for (i = 0u; i < model->slot_count; ++i) {
-        rc = litenpu_rt_workspace_get_slot_binding(model, ws, i, &out_bindings[i]);
+        rc = litenpu_rt_workspace_get_slot_binding_ex(model, ws, i,
+                                                      overrides, &out_bindings[i]);
         if (rc != LITENPU_OK) {
             *binding_count_out = 0u;
             return rc;
@@ -2164,10 +2245,22 @@ int litenpu_rt_workspace_get_slot_bindings(
     return LITENPU_OK;
 }
 
-int litenpu_rt_workspace_build_binding_table(
+int litenpu_rt_workspace_get_slot_bindings(
     const litenpu_rt_model_t     *model,
     const litenpu_rt_workspace_t *ws,
-    litenpu_binding_table_t      *bt_out)
+    lp_slot_binding_t            *out_bindings,
+    uint32_t                      binding_capacity,
+    uint32_t                     *binding_count_out)
+{
+    return litenpu_rt_workspace_get_slot_bindings_ex(
+        model, ws, NULL, out_bindings, binding_capacity, binding_count_out);
+}
+
+int litenpu_rt_workspace_build_binding_table_ex(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    const litenpu_rt_slot_overrides_t *overrides,
+    litenpu_binding_table_t           *bt_out)
 {
     uint32_t i;
     int rc;
@@ -2182,47 +2275,72 @@ int litenpu_rt_workspace_build_binding_table(
     for (i = 0u; i < model->slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(model, i);
         litenpu_bo_t *bo;
-        uint8_t space;
-        uint8_t mask;
+        uint64_t      base_addr;
+        uint8_t       space;
+        uint8_t       mask;
 
         if (ms == NULL) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        bo = litenpu_rt_slot_bo(model, ws, i);
+        bo = litenpu_rt_slot_bo_ex(model, ws, i, overrides);
         if (bo == NULL) {
             continue;
+        }
+        base_addr = bo->dev_addr;
+        if (overrides != NULL && i < (uint32_t)LITENPU_RT_MAX_SLOTS &&
+            overrides->slot_bos[i] != NULL) {
+            uint64_t off = overrides->slot_offsets[i];
+            if (bo->dev_addr < off) {
+                return LITENPU_ERR_BOUNDS;
+            }
+            base_addr = bo->dev_addr - off;
         }
         space = ms->space_id;
         if (space >= (uint8_t)LITENPU_NUM_BINDABLE_SPACES) {
             return LITENPU_ERR_INVALID_ARG;
         }
-        if (space == (uint8_t)LITENPU_SPACE_ONCHIP &&
-            bo->space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
+        if (space == (uint8_t)LP_HWD_SPACE_ONCHIP &&
+            bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP) {
             return LITENPU_ERR_INVALID_ARG;
         }
-        if (space != (uint8_t)LITENPU_SPACE_ONCHIP &&
-            bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        if (space != (uint8_t)LP_HWD_SPACE_ONCHIP &&
+            bo->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
             return LITENPU_ERR_INVALID_ARG;
         }
         mask = (uint8_t)(1u << space);
         if ((bt_out->valid_mask & mask) != 0u) {
-            if (space == (uint8_t)LITENPU_SPACE_ONCHIP) {
+            if (space == (uint8_t)LP_HWD_SPACE_ONCHIP) {
                 if (bt_out->bo_refs[space] != bo) {
                     return LITENPU_ERR_INVALID_ARG;
                 }
                 continue;
             }
-            if (bt_out->base_addrs[space] != bo->dev_addr) {
+            if (bt_out->base_addrs[space] != base_addr) {
                 return LITENPU_ERR_INVALID_ARG;
             }
             continue;
         }
-        rc = litenpu_binding_set_bo(bt_out, space, bo);
+        if (space == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            rc = litenpu_binding_set_bo(bt_out, space, bo);
+        } else {
+            rc = litenpu_binding_set_addr(bt_out, space, base_addr);
+            if (rc == LITENPU_OK) {
+                bt_out->bo_refs[space] = bo;
+            }
+        }
         if (rc != LITENPU_OK) {
             return rc;
         }
     }
     return LITENPU_OK;
+}
+
+int litenpu_rt_workspace_build_binding_table(
+    const litenpu_rt_model_t     *model,
+    const litenpu_rt_workspace_t *ws,
+    litenpu_binding_table_t      *bt_out)
+{
+    return litenpu_rt_workspace_build_binding_table_ex(model, ws, NULL, bt_out);
 }
 
 static int rt_reloc32_operand_shift(uint32_t intra, uint32_t *shift_out)
@@ -2231,26 +2349,66 @@ static int rt_reloc32_operand_shift(uint32_t intra, uint32_t *shift_out)
         return LITENPU_ERR_NULL_PTR;
     }
     switch (intra) {
-    case LP_HW_TILE_DESC_RELOC32_IN_BASE_OFFSET:
-        *shift_out = 0u;
+    case LP_HWD_FIELD_IN_BASE_OFFSET:
+        *shift_out = LP_HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT;
         return LITENPU_OK;
-    case LP_HW_TILE_DESC_RELOC32_WEIGHT_BASE_OFFSET:
-        *shift_out = 3u;
+    case LP_HWD_FIELD_WEIGHT_BASE_OFFSET:
+        *shift_out = LP_HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT;
         return LITENPU_OK;
-    case LP_HW_TILE_DESC_RELOC32_EPI_BASE_OFFSET:
-        *shift_out = 6u;
+    case LP_HWD_FIELD_EPI_BASE_OFFSET:
+        *shift_out = LP_HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT;
         return LITENPU_OK;
-    case LP_HW_TILE_DESC_RELOC32_OUT_BASE_OFFSET:
-        *shift_out = 9u;
+    case LP_HWD_FIELD_OUT_BASE_OFFSET:
+        *shift_out = LP_HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT;
         return LITENPU_OK;
-    case LP_HW_TILE_DESC_RELOC32_IN2_BASE_OFFSET:
-        *shift_out = 12u;
+    case LP_HWD_FIELD_IN2_BASE_OFFSET:
+        *shift_out = LP_HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT;
         return LITENPU_OK;
-    case LP_HW_TILE_DESC_RELOC32_IN2_STRIDE_OFFSET:
-        *shift_out = 15u;
+    case LP_HWD_FIELD_IN2_STRIDE_OFFSET:
+        *shift_out = LP_HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT;
         return LITENPU_OK;
     default:
         return LITENPU_ERR_BAD_PACKAGE;
+    }
+}
+
+static uint32_t rt_w15_operand_space_get(uint32_t w15, uint32_t shift)
+{
+    switch (shift) {
+    case LP_HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT:
+        return lp_hwd_get_addr_space_cfg_in_space(w15);
+    case LP_HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT:
+        return lp_hwd_get_addr_space_cfg_weight_space(w15);
+    case LP_HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT:
+        return lp_hwd_get_addr_space_cfg_epi_space(w15);
+    case LP_HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT:
+        return lp_hwd_get_addr_space_cfg_out_space(w15);
+    case LP_HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT:
+        return lp_hwd_get_addr_space_cfg_in2_space(w15);
+    case LP_HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT:
+        return lp_hwd_get_addr_space_cfg_lut_space(w15);
+    default:
+        return 0u;
+    }
+}
+
+static uint32_t rt_w15_operand_space_set(uint32_t w15, uint32_t shift, uint8_t space)
+{
+    switch (shift) {
+    case LP_HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT:
+        return lp_hwd_set_addr_space_cfg_in_space(w15, space);
+    case LP_HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT:
+        return lp_hwd_set_addr_space_cfg_weight_space(w15, space);
+    case LP_HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT:
+        return lp_hwd_set_addr_space_cfg_epi_space(w15, space);
+    case LP_HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT:
+        return lp_hwd_set_addr_space_cfg_out_space(w15, space);
+    case LP_HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT:
+        return lp_hwd_set_addr_space_cfg_in2_space(w15, space);
+    case LP_HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT:
+        return lp_hwd_set_addr_space_cfg_lut_space(w15, space);
+    default:
+        return w15;
     }
 }
 
@@ -2273,7 +2431,7 @@ static int rt_rewrite_onchip_template_spaces(
     uint32_t                  binding_count,
     lp_load_diag_t           *diag)
 {
-    uint32_t template_count = template_size >> 6; /* / LP_HW_TILE_DESC_BYTES (64) */
+    uint32_t template_count = template_size / LP_HWD_BYTES;
     uint32_t r;
     int      rc;
 
@@ -2302,7 +2460,7 @@ static int rt_rewrite_onchip_template_spaces(
         slot_idx = (uint32_t)rel.bo_slot;
         if (bindings == NULL || slot_idx >= binding_count ||
             bindings[slot_idx].valid == 0u ||
-            bindings[slot_idx].space_id != (uint8_t)LITENPU_SPACE_ONCHIP) {
+            bindings[slot_idx].space_id != (uint8_t)LP_HWD_SPACE_ONCHIP) {
             continue;
         }
         if (rel.width != (uint8_t)LP_RELOC_WIDTH_32) {
@@ -2315,11 +2473,11 @@ static int rt_rewrite_onchip_template_spaces(
             }
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (template_size == 0u || (template_size & 63u) != 0u) {
+        if (template_size == 0u || (template_size % LP_HWD_BYTES) != 0u) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        desc_index = rel.template_byte_offset >> 6;
-        intra = rel.template_byte_offset & 63u;
+        desc_index = rel.template_byte_offset / LP_HWD_BYTES;
+        intra = rel.template_byte_offset % LP_HWD_BYTES;
         if (desc_index >= template_count) {
             return LITENPU_ERR_BAD_PACKAGE;
         }
@@ -2337,11 +2495,11 @@ static int rt_rewrite_onchip_template_spaces(
             return LITENPU_ERR_BAD_PACKAGE;
         }
         legacy_space = litenpu_rt_slot_space_id(slot_idx, ms->owner_class);
-        w15_ptr = template_copy + ((size_t)desc_index * 64u) +
-                  LP_HW_TILE_DESC_W15_OFFSET;
-        w15 = rt_rd32_le(w15_ptr);
-        cur_space = (uint8_t)((w15 >> shift) & LP_HW_TILE_DESC_OP_SPACE_ID_MASK);
-        if (cur_space != (uint8_t)LITENPU_SPACE_ONCHIP &&
+        w15_ptr = template_copy + ((size_t)desc_index * (size_t)LP_HWD_BYTES) +
+                  LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET;
+        w15 = lp_hwd_load_le32(w15_ptr);
+        cur_space = (uint8_t)rt_w15_operand_space_get(w15, shift);
+        if (cur_space != (uint8_t)LP_HWD_SPACE_ONCHIP &&
             cur_space != legacy_space) {
             if (diag != NULL) {
                 rt_diag_reset(diag);
@@ -2352,20 +2510,20 @@ static int rt_rewrite_onchip_template_spaces(
             }
             return LITENPU_ERR_BAD_PACKAGE;
         }
-        if (cur_space != (uint8_t)LITENPU_SPACE_ONCHIP) {
-            w15 = (w15 & ~(LP_HW_TILE_DESC_OP_SPACE_ID_MASK << shift)) |
-                  (((uint32_t)LITENPU_SPACE_ONCHIP & LP_HW_TILE_DESC_OP_SPACE_ID_MASK) << shift);
-            rt_wr32_le(w15_ptr, w15);
+        if (cur_space != (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            w15 = rt_w15_operand_space_set(w15, shift, (uint8_t)LP_HWD_SPACE_ONCHIP);
+            lp_hwd_store_le32(w15_ptr, w15);
         }
     }
     return LITENPU_OK;
 }
 
-int litenpu_rt_workspace_prepare_templates(
-    const litenpu_rt_model_t     *model,
-    litenpu_rt_workspace_t       *ws,
-    uint8_t                      *out_bytes,
-    uint32_t                     *out_len)
+int litenpu_rt_workspace_prepare_templates_ex(
+    const litenpu_rt_model_t          *model,
+    litenpu_rt_workspace_t            *ws,
+    const litenpu_rt_slot_overrides_t *overrides,
+    uint8_t                           *out_bytes,
+    uint32_t                          *out_len)
 {
     lp_slot_binding_t local_bindings[LITENPU_RT_MAX_SLOTS];
     lp_slot_binding_t *bindings = local_bindings;
@@ -2429,8 +2587,8 @@ int litenpu_rt_workspace_prepare_templates(
         bindings = (lp_slot_binding_t *)mem;
         bindings_heap = true;
     }
-    rc = litenpu_rt_workspace_get_slot_bindings(
-        model, ws, bindings, model->slot_count, &count);
+    rc = litenpu_rt_workspace_get_slot_bindings_ex(
+        model, ws, overrides, bindings, model->slot_count, &count);
     if (rc != LITENPU_OK) {
         if (bindings_heap) {
             model->dev->hooks.host_free(model->dev->hooks.user_ctx, bindings);
@@ -2462,4 +2620,14 @@ int litenpu_rt_workspace_prepare_templates(
         *out_len = tsize;
     }
     return LITENPU_OK;
+}
+
+int litenpu_rt_workspace_prepare_templates(
+    const litenpu_rt_model_t     *model,
+    litenpu_rt_workspace_t       *ws,
+    uint8_t                      *out_bytes,
+    uint32_t                     *out_len)
+{
+    return litenpu_rt_workspace_prepare_templates_ex(model, ws, NULL,
+                                                     out_bytes, out_len);
 }

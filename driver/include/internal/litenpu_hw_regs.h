@@ -11,12 +11,24 @@
  *
  * Model package ABI/IO/layer/epilogue schema lives in `litenpu_package.h` and is
  * included here so existing includes of `litenpu_hw_regs.h` stay self-contained.
+ * `HWTileDesc` field/bitfield constants and inline accessors come from the generated
+ * descriptor contract header `litenpu_hw_desc_contract_gen.h`; the legacy
+ * `LITENPU_*` macros below are thin compatibility aliases over `LP_HWD_*`.
  */
 
 #ifndef LITENPU_DRV_HW_REGS_H
 #define LITENPU_DRV_HW_REGS_H
 
 #include "litenpu_types.h"
+#if defined(__KERNEL__)
+#ifndef UINT32_MAX
+#define UINT32_MAX 0xFFFFFFFFU
+#endif
+#ifndef UINT64_MAX
+#define UINT64_MAX 0xFFFFFFFFFFFFFFFFULL
+#endif
+#endif
+#include "litenpu_hw_desc_contract_gen.h"
 #include "litenpu_capability_gen.h"
 #include "litenpu_package.h"
 
@@ -36,7 +48,8 @@ extern "C" {
 
 /* Hardware ABI & Geometry Constants (`litenpu_capability_gen.h`) ------------------------------- */
 
-/* Generated contract constants are included via `litenpu_capability_gen.h` above. */
+/* Generated descriptor contract is included via `litenpu_hw_desc_contract_gen.h`; generated
+ * capability/geometry constants via `litenpu_capability_gen.h`. */
 
 /* Shared Driver / HAL Return & Error Codes ----------------------------------------------------- */
 
@@ -146,8 +159,8 @@ extern "C" {
 #define LITENPU_REG_BASE_REG6_HI            0x94u
 #define LITENPU_REG_BASE_REG7_LO            0x98u
 #define LITENPU_REG_BASE_REG7_HI            0x9Cu
-#define LITENPU_REG_BASE_LO(space_id)       (0x60u + (((uint32_t)(space_id) & 0x7u) * 8u))
-#define LITENPU_REG_BASE_HI(space_id)       (0x64u + (((uint32_t)(space_id) & 0x7u) * 8u))
+#define LITENPU_REG_BASE_LO(space_id)       (0x60u + (((uint32_t)(space_id) & LP_HWD_ADDR_SPACE_CFG_IN_SPACE_MASK) * 8u))
+#define LITENPU_REG_BASE_HI(space_id)       (0x64u + (((uint32_t)(space_id) & LP_HWD_ADDR_SPACE_CFG_IN_SPACE_MASK) * 8u))
 
 #define LITENPU_REG_DMA_TIMEOUT_CYCLES      0xA0u
 
@@ -206,42 +219,42 @@ extern "C" {
 #endif
 #define LITENPU_STATUS_ERR_MASK             (LITENPU_STATUS_DMA_ERR | LITENPU_STATUS_CFG_ERR | LITENPU_STATUS_DMA_TIMEOUT)
 
-/* `FLAGS` (`0x14`) & `HWTileDesc.w0` bitfields */
+/* `FLAGS` (`0x14`) & `HWTileDesc.w0` bitfields (generated descriptor contract) */
 #ifndef LITENPU_FLAG_ACCUM_INIT
-#define LITENPU_FLAG_ACCUM_INIT             (1u << 0)
-#define LITENPU_FLAG_ACCUM_OUT              (1u << 1)
-#define LITENPU_FLAG_PER_CHANNEL            (1u << 2)
-#define LITENPU_FLAG_FUSED_LUT              (1u << 28)
-#define LITENPU_FLAG_ASYM_W_ZP              (1u << 29)
-#define LITENPU_FLAG_MODIFIER               (1u << 30)
-#define LITENPU_FLAG_SPATIAL_IM2COL         (1u << 31)
+#define LITENPU_FLAG_ACCUM_INIT             (LP_HWD_FLAGS_ACCUM_INIT_MASK << LP_HWD_FLAGS_ACCUM_INIT_SHIFT)
+#define LITENPU_FLAG_ACCUM_OUT              (LP_HWD_FLAGS_ACCUM_OUT_MASK << LP_HWD_FLAGS_ACCUM_OUT_SHIFT)
+#define LITENPU_FLAG_PER_CHANNEL            (LP_HWD_FLAGS_PER_CHANNEL_MASK << LP_HWD_FLAGS_PER_CHANNEL_SHIFT)
+#define LITENPU_FLAG_FUSED_LUT              (LP_HWD_FLAGS_FUSED_LUT_MASK << LP_HWD_FLAGS_FUSED_LUT_SHIFT)
+#define LITENPU_FLAG_ASYM_W_ZP              (LP_HWD_FLAGS_ASYM_W_ZP_MASK << LP_HWD_FLAGS_ASYM_W_ZP_SHIFT)
+#define LITENPU_FLAG_MODIFIER               (LP_HWD_FLAGS_MODIFIER_MASK << LP_HWD_FLAGS_MODIFIER_SHIFT)
+#define LITENPU_FLAG_SPATIAL_IM2COL         (LP_HWD_FLAGS_SPATIAL_IM2COL_MASK << LP_HWD_FLAGS_SPATIAL_IM2COL_SHIFT)
 #endif
-#define LITENPU_FLAG_OP_MODE_SHIFT          3u
-#define LITENPU_FLAG_OP_MODE_MASK           0x1Fu
-#define LITENPU_FLAG_IN_DTYPE_SHIFT         8u
-#define LITENPU_FLAG_IN_DTYPE_MASK          0x0Fu
-#define LITENPU_FLAG_W_DTYPE_SHIFT          12u
-#define LITENPU_FLAG_W_DTYPE_MASK           0x0Fu
-#define LITENPU_FLAG_M_VALID_SHIFT          16u
-#define LITENPU_FLAG_M_VALID_MASK           0xFFu
-#define LITENPU_FLAG_OUT_DTYPE_SHIFT        24u
-#define LITENPU_FLAG_OUT_DTYPE_MASK         0x0Fu
+#define LITENPU_FLAG_OP_MODE_SHIFT          LP_HWD_FLAGS_OP_MODE_SHIFT
+#define LITENPU_FLAG_OP_MODE_MASK           LP_HWD_FLAGS_OP_MODE_MASK
+#define LITENPU_FLAG_IN_DTYPE_SHIFT         LP_HWD_FLAGS_IN_DTYPE_SHIFT
+#define LITENPU_FLAG_IN_DTYPE_MASK          LP_HWD_FLAGS_IN_DTYPE_MASK
+#define LITENPU_FLAG_W_DTYPE_SHIFT          LP_HWD_FLAGS_W_DTYPE_SHIFT
+#define LITENPU_FLAG_W_DTYPE_MASK           LP_HWD_FLAGS_W_DTYPE_MASK
+#define LITENPU_FLAG_M_VALID_SHIFT          LP_HWD_FLAGS_M_VALID_SHIFT
+#define LITENPU_FLAG_M_VALID_MASK           LP_HWD_FLAGS_M_VALID_MASK
+#define LITENPU_FLAG_OUT_DTYPE_SHIFT        LP_HWD_FLAGS_OUT_DTYPE_SHIFT
+#define LITENPU_FLAG_OUT_DTYPE_MASK         LP_HWD_FLAGS_OUT_DTYPE_MASK
 
 /* `QUANT_CFG` (`0x34`) & `HWTileDesc.w8` bitfields (`REUSE_LUT` in `quant_cfg[27]`) */
-#define LITENPU_QUANT_OUT_ZP_SHIFT          0u
-#define LITENPU_QUANT_CLAMP_MIN_SHIFT       8u
-#define LITENPU_QUANT_CLAMP_MAX_SHIFT       16u
+#define LITENPU_QUANT_OUT_ZP_SHIFT          LP_HWD_QUANT_CFG_OUT_ZP_SHIFT
+#define LITENPU_QUANT_CLAMP_MIN_SHIFT       LP_HWD_QUANT_CFG_CLAMP_MIN_SHIFT
+#define LITENPU_QUANT_CLAMP_MAX_SHIFT       LP_HWD_QUANT_CFG_CLAMP_MAX_SHIFT
 #ifndef LITENPU_QUANT_REUSE_EPI
-#define LITENPU_QUANT_REUSE_EPI             (1u << 24)
-#define LITENPU_QUANT_SP_CACHE_RESET        (1u << 25)
-#define LITENPU_QUANT_TILE_BLOCKED_IN       (1u << 26)
-#define LITENPU_QUANT_REUSE_LUT             (1u << 27)
+#define LITENPU_QUANT_REUSE_EPI             (LP_HWD_QUANT_CFG_REUSE_EPI_MASK << LP_HWD_QUANT_CFG_REUSE_EPI_SHIFT)
+#define LITENPU_QUANT_SP_CACHE_RESET        (LP_HWD_QUANT_CFG_SP_CACHE_RESET_MASK << LP_HWD_QUANT_CFG_SP_CACHE_RESET_SHIFT)
+#define LITENPU_QUANT_TILE_BLOCKED_IN       (LP_HWD_QUANT_CFG_TILE_BLOCKED_IN_MASK << LP_HWD_QUANT_CFG_TILE_BLOCKED_IN_SHIFT)
+#define LITENPU_QUANT_REUSE_LUT             (LP_HWD_QUANT_CFG_REUSE_LUT_MASK << LP_HWD_QUANT_CFG_REUSE_LUT_SHIFT)
 #endif
 #ifndef LITENPU_QUANT_WIN_SW_HI
-#define LITENPU_QUANT_WIN_SW_HI             (1u << 28)
-#define LITENPU_QUANT_WIN_SH_HI             (1u << 29)
-#define LITENPU_QUANT_WIN_KW_HI             (1u << 30)
-#define LITENPU_QUANT_WIN_KH_HI             (1u << 31)
+#define LITENPU_QUANT_WIN_SW_HI             (LP_HWD_QUANT_CFG_WIN_SW_HI_MASK << LP_HWD_QUANT_CFG_WIN_SW_HI_SHIFT)
+#define LITENPU_QUANT_WIN_SH_HI             (LP_HWD_QUANT_CFG_WIN_SH_HI_MASK << LP_HWD_QUANT_CFG_WIN_SH_HI_SHIFT)
+#define LITENPU_QUANT_WIN_KW_HI             (LP_HWD_QUANT_CFG_WIN_KW_HI_MASK << LP_HWD_QUANT_CFG_WIN_KW_HI_SHIFT)
+#define LITENPU_QUANT_WIN_KH_HI             (LP_HWD_QUANT_CFG_WIN_KH_HI_MASK << LP_HWD_QUANT_CFG_WIN_KH_HI_SHIFT)
 #endif
 
 /* `WINDOW_CFG` (`0x50`) & `HWTileDesc.w12` auxiliary bits */
@@ -293,20 +306,28 @@ extern "C" {
 
 /* `HWTileDesc` Word 15 (`addr_space_cfg` / `0x5C`) 6x 3-bit `AddrSpaceID`, `IRQ_FENCE`, & `DescOpcode` */
 #ifndef LITENPU_W15_IN_SPACE_SHIFT
-#define LITENPU_W15_IN_SPACE_SHIFT          0u
-#define LITENPU_W15_WEIGHT_SPACE_SHIFT      3u
-#define LITENPU_W15_EPI_SPACE_SHIFT         6u
-#define LITENPU_W15_OUT_SPACE_SHIFT         9u
-#define LITENPU_W15_IN2_SPACE_SHIFT         12u
-#define LITENPU_W15_LUT_SPACE_SHIFT         15u
-#define LITENPU_W15_SPACE_MASK              0x7u
-#define LITENPU_W15_IRQ_FENCE               (1u << 24)
-#define LITENPU_W15_OP_SPACE_ID_SHIFT       25u
-#define LITENPU_W15_DESC_OPCODE_SHIFT       28u
-#define LITENPU_W15_DESC_OPCODE_MASK        0xFu
+#define LITENPU_W15_IN_SPACE_SHIFT          LP_HWD_ADDR_SPACE_CFG_IN_SPACE_SHIFT
+#define LITENPU_W15_WEIGHT_SPACE_SHIFT      LP_HWD_ADDR_SPACE_CFG_WEIGHT_SPACE_SHIFT
+#define LITENPU_W15_EPI_SPACE_SHIFT         LP_HWD_ADDR_SPACE_CFG_EPI_SPACE_SHIFT
+#define LITENPU_W15_OUT_SPACE_SHIFT         LP_HWD_ADDR_SPACE_CFG_OUT_SPACE_SHIFT
+#define LITENPU_W15_IN2_SPACE_SHIFT         LP_HWD_ADDR_SPACE_CFG_IN2_SPACE_SHIFT
+#define LITENPU_W15_LUT_SPACE_SHIFT         LP_HWD_ADDR_SPACE_CFG_LUT_SPACE_SHIFT
+#define LITENPU_W15_SPACE_MASK              LP_HWD_ADDR_SPACE_CFG_IN_SPACE_MASK
+#define LITENPU_W15_IRQ_FENCE               (LP_HWD_ADDR_SPACE_CFG_IRQ_FENCE_MASK << LP_HWD_ADDR_SPACE_CFG_IRQ_FENCE_SHIFT)
+#define LITENPU_W15_OP_SPACE_ID_SHIFT       LP_HWD_ADDR_SPACE_CFG_OP_SPACE_ID_SHIFT
+#define LITENPU_W15_DESC_OPCODE_SHIFT       LP_HWD_ADDR_SPACE_CFG_OPCODE_SHIFT
+#define LITENPU_W15_DESC_OPCODE_MASK        LP_HWD_ADDR_SPACE_CFG_OPCODE_MASK
 #endif
 
 /* Hardware Capability Feature Bits & Presets (`litenpu_capability_gen.h`) --------------------- */
+
+/* Cross-check generated capability feature masks against the descriptor contract feature bits. */
+LITENPU_STATIC_ASSERT((LITENPU_FEAT_CORE_BASE == LP_HWD_FEAT_CORE_BASE) &&
+                      (LITENPU_FEAT_POINTWISE == LP_HWD_FEAT_POINTWISE) &&
+                      (LITENPU_FEAT_SPATIAL2D == LP_HWD_FEAT_SPATIAL2D) &&
+                      (LITENPU_FEAT_TRANSFORMER == LP_HWD_FEAT_TRANSFORMER) &&
+                      (LITENPU_FEAT_LOWBIT == LP_HWD_FEAT_LOWBIT),
+                      lp_hwd_feature_mask_parity);
 
 /* Enumerations Matching `common.py` & `litenpu_abi.h` 1:1 -------------------------------------- */
 
@@ -316,14 +337,14 @@ extern "C" {
 #ifndef LITENPU_ADDR_SPACE_ID_T_DEFINED
 #define LITENPU_ADDR_SPACE_ID_T_DEFINED
 typedef enum {
-    LITENPU_SPACE_RAW     = 0, /* `BASE_REG[0]` (resets to 0, raw physical DMA byte offset) */
-    LITENPU_SPACE_WEIGHTS = 1, /* Resident model weights / parameter tables */
-    LITENPU_SPACE_ARENA   = 2, /* Dynamic activation scratch arena */
-    LITENPU_SPACE_INPUT   = 3, /* Primary input buffer */
-    LITENPU_SPACE_OUTPUT  = 4, /* Primary output buffer */
-    LITENPU_SPACE_AUX_KV  = 5, /* Auxiliary / persistent KV-Cache state space */
-    LITENPU_SPACE_LUT     = 6, /* Lookup table / auxiliary parameter space */
-    LITENPU_SPACE_ONCHIP  = 7  /* On-Chip synchronous BRAM `OnChipArenaScratchpad` */
+    LITENPU_SPACE_RAW     = LP_HWD_SPACE_RAW,     /* `BASE_REG[0]` (resets to 0, raw physical DMA byte offset) */
+    LITENPU_SPACE_WEIGHTS = LP_HWD_SPACE_WEIGHTS, /* Resident model weights / parameter tables */
+    LITENPU_SPACE_ARENA   = LP_HWD_SPACE_ARENA,   /* Dynamic activation scratch arena */
+    LITENPU_SPACE_INPUT   = LP_HWD_SPACE_INPUT,   /* Primary input buffer */
+    LITENPU_SPACE_OUTPUT  = LP_HWD_SPACE_OUTPUT,  /* Primary output buffer */
+    LITENPU_SPACE_AUX_KV  = LP_HWD_SPACE_AUX_KV,  /* Auxiliary / persistent KV-Cache state space */
+    LITENPU_SPACE_LUT     = LP_HWD_SPACE_LUT,     /* Lookup table / auxiliary parameter space */
+    LITENPU_SPACE_ONCHIP  = LP_HWD_SPACE_ONCHIP   /* On-Chip synchronous BRAM `OnChipArenaScratchpad` */
 } litenpu_addr_space_id_t;
 #endif
 
@@ -331,9 +352,9 @@ typedef enum {
 #ifndef LITENPU_DESC_OPCODE_T_DEFINED
 #define LITENPU_DESC_OPCODE_T_DEFINED
 typedef enum {
-    LITENPU_DESC_OP_TILE      = 0x0, /* Standard 64B `TileEngine` operator descriptor */
-    LITENPU_DESC_OP_SET_BASE  = 0x1, /* Inline 64-bit `BASE_REG[op_space_id]` update + cache invalidate */
-    LITENPU_DESC_OP_NOP_FENCE = 0x2  /* No-op barrier pseudo-descriptor (`rptr++`, optional `IRQ_FENCE`) */
+    LITENPU_DESC_OP_TILE      = LP_HWD_DESC_OPCODE_TILE,      /* Standard 64B `TileEngine` operator descriptor */
+    LITENPU_DESC_OP_SET_BASE  = LP_HWD_DESC_OPCODE_OP_SET_BASE, /* Inline 64-bit `BASE_REG[op_space_id]` update + cache invalidate */
+    LITENPU_DESC_OP_NOP_FENCE = LP_HWD_DESC_OPCODE_OP_NOP_FENCE /* No-op barrier pseudo-descriptor (`rptr++`, optional `IRQ_FENCE`) */
 } litenpu_desc_opcode_t;
 #endif
 
@@ -433,15 +454,9 @@ static inline uint32_t litenpu_pack_addr_space_cfg(
     uint8_t op_space_id,
     uint8_t desc_opcode)
 {
-    return (((uint32_t)in_space     & LITENPU_W15_SPACE_MASK)       << LITENPU_W15_IN_SPACE_SHIFT)     |
-           (((uint32_t)weight_space & LITENPU_W15_SPACE_MASK)       << LITENPU_W15_WEIGHT_SPACE_SHIFT) |
-           (((uint32_t)epi_space    & LITENPU_W15_SPACE_MASK)       << LITENPU_W15_EPI_SPACE_SHIFT)    |
-           (((uint32_t)out_space    & LITENPU_W15_SPACE_MASK)       << LITENPU_W15_OUT_SPACE_SHIFT)    |
-           (((uint32_t)in2_space    & LITENPU_W15_SPACE_MASK)       << LITENPU_W15_IN2_SPACE_SHIFT)    |
-           (((uint32_t)lut_space    & LITENPU_W15_SPACE_MASK)       << LITENPU_W15_LUT_SPACE_SHIFT)    |
-           ((irq_fence != 0u) ? LITENPU_W15_IRQ_FENCE : 0u)                                            |
-           (((uint32_t)op_space_id  & LITENPU_W15_SPACE_MASK)       << LITENPU_W15_OP_SPACE_ID_SHIFT)  |
-           (((uint32_t)desc_opcode  & LITENPU_W15_DESC_OPCODE_MASK) << LITENPU_W15_DESC_OPCODE_SHIFT);
+    return lp_hwd_pack_addr_space_cfg(
+        in_space, weight_space, epi_space, out_space, in2_space, lut_space,
+        (uint8_t)(irq_fence != 0u), op_space_id, desc_opcode);
 }
 #endif /* !LITENPU_PACK_ADDR_SPACE_CFG_DEFINED */
 
@@ -454,27 +469,27 @@ static inline uint32_t litenpu_pack_addr_space_cfg(
 
 /* `TileEngine` `flags.op_mode` (`bits[7:3]`, matches `litenpu.common.HWOpMode`) */
 typedef enum {
-    LITENPU_HW_OP_GEMM         = 0,
-    LITENPU_HW_OP_DW_CONV      = 1,
-    LITENPU_HW_OP_MAXPOOL      = 2,
-    LITENPU_HW_OP_AVGPOOL      = 3,
-    LITENPU_HW_OP_ELEMWISE_ADD = 4,
-    LITENPU_HW_OP_ELEMWISE_MUL = 5,
-    LITENPU_HW_OP_LUT_ACT      = 6,
-    LITENPU_HW_OP_DMA_2D_OP    = 7,
-    LITENPU_HW_OP_TRANSPOSE_2D = 8,
-    LITENPU_HW_OP_BMM_DYN      = 9,
-    LITENPU_HW_OP_LAYERNORM    = 10,
-    LITENPU_HW_OP_RMSNORM      = 11,
-    LITENPU_HW_OP_ROW_SOFTMAX  = 12
+    LITENPU_HW_OP_GEMM         = LP_HWD_OP_MODE_GEMM,
+    LITENPU_HW_OP_DW_CONV      = LP_HWD_OP_MODE_DW_CONV,
+    LITENPU_HW_OP_MAXPOOL      = LP_HWD_OP_MODE_MAXPOOL,
+    LITENPU_HW_OP_AVGPOOL      = LP_HWD_OP_MODE_AVGPOOL,
+    LITENPU_HW_OP_ELEMWISE_ADD = LP_HWD_OP_MODE_ELEMWISE_ADD,
+    LITENPU_HW_OP_ELEMWISE_MUL = LP_HWD_OP_MODE_ELEMWISE_MUL,
+    LITENPU_HW_OP_LUT_ACT      = LP_HWD_OP_MODE_LUT_ACT,
+    LITENPU_HW_OP_DMA_2D_OP    = LP_HWD_OP_MODE_DMA_2D_OP,
+    LITENPU_HW_OP_TRANSPOSE_2D = LP_HWD_OP_MODE_TRANSPOSE_2D,
+    LITENPU_HW_OP_BMM_DYN      = LP_HWD_OP_MODE_BMM_DYN,
+    LITENPU_HW_OP_LAYERNORM    = LP_HWD_OP_MODE_LAYERNORM,
+    LITENPU_HW_OP_RMSNORM      = LP_HWD_OP_MODE_RMSNORM,
+    LITENPU_HW_OP_ROW_SOFTMAX  = LP_HWD_OP_MODE_ROW_SOFTMAX
 } litenpu_hw_op_mode_t;
 
 /* `DMA_2D_OP` sub-modes (`window_cfg[7:0]`, matches `litenpu.common.DMAOpSubMode`) */
 typedef enum {
-    LITENPU_DMA_OP_COPY_2D     = 0,
-    LITENPU_DMA_OP_FILL_CONST  = 1,
-    LITENPU_DMA_OP_RESIZE_NN   = 2,
-    LITENPU_DMA_OP_GATHER_ROWS = 3
+    LITENPU_DMA_OP_COPY_2D     = LP_HWD_DMA_SUBMODE_COPY_2D,
+    LITENPU_DMA_OP_FILL_CONST  = LP_HWD_DMA_SUBMODE_FILL_CONST,
+    LITENPU_DMA_OP_RESIZE_NN   = LP_HWD_DMA_SUBMODE_RESIZE_NN,
+    LITENPU_DMA_OP_GATHER_ROWS = LP_HWD_DMA_SUBMODE_GATHER_ROWS
 } litenpu_dma_submode_t;
 
 /*
@@ -502,7 +517,40 @@ typedef struct {
 
 #endif /* !LITENPU_HAL_H */
 
-LITENPU_STATIC_ASSERT(sizeof(litenpu_hw_tile_desc_t)     == 64u, hw_tile_desc_must_be_64_bytes);
+LITENPU_STATIC_ASSERT(sizeof(litenpu_hw_tile_desc_t) == LP_HWD_BYTES,
+                      hw_tile_desc_must_be_64_bytes);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, flags) ==
+                      LP_HWD_FIELD_FLAGS_OFFSET, hw_tile_desc_flags_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, in_base) ==
+                      LP_HWD_FIELD_IN_BASE_OFFSET, hw_tile_desc_in_base_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, weight_base) ==
+                      LP_HWD_FIELD_WEIGHT_BASE_OFFSET, hw_tile_desc_weight_base_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, epi_base) ==
+                      LP_HWD_FIELD_EPI_BASE_OFFSET, hw_tile_desc_epi_base_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, out_base) ==
+                      LP_HWD_FIELD_OUT_BASE_OFFSET, hw_tile_desc_out_base_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, in_row_stride) ==
+                      LP_HWD_FIELD_IN_ROW_STRIDE_OFFSET, hw_tile_desc_in_row_stride_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, out_row_stride) ==
+                      LP_HWD_FIELD_OUT_ROW_STRIDE_OFFSET, hw_tile_desc_out_row_stride_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, k_len) ==
+                      LP_HWD_FIELD_K_LEN_OFFSET, hw_tile_desc_k_len_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, quant_cfg) ==
+                      LP_HWD_FIELD_QUANT_CFG_OFFSET, hw_tile_desc_quant_cfg_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, in2_base) ==
+                      LP_HWD_FIELD_IN2_BASE_OFFSET, hw_tile_desc_in2_base_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, in2_stride) ==
+                      LP_HWD_FIELD_IN2_STRIDE_OFFSET, hw_tile_desc_in2_stride_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, spatial_cfg) ==
+                      LP_HWD_FIELD_SPATIAL_CFG_OFFSET, hw_tile_desc_spatial_cfg_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, window_cfg) ==
+                      LP_HWD_FIELD_WINDOW_CFG_OFFSET, hw_tile_desc_window_cfg_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, pad_zp_cfg) ==
+                      LP_HWD_FIELD_PAD_ZP_CFG_OFFSET, hw_tile_desc_pad_zp_cfg_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, tile_coord) ==
+                      LP_HWD_FIELD_TILE_COORD_OFFSET, hw_tile_desc_tile_coord_off);
+LITENPU_STATIC_ASSERT(offsetof(litenpu_hw_tile_desc_t, addr_space_cfg) ==
+                      LP_HWD_FIELD_ADDR_SPACE_CFG_OFFSET, hw_tile_desc_addr_space_cfg_off);
 
 /* Inline Bitfield Packing & `CommandRing v2` Pseudo-Opcode Helpers ----------------------------- */
 
@@ -520,18 +568,21 @@ static inline uint32_t litenpu_pack_flags_word(
     bool     modifier_flag,
     bool     spatial_im2col)
 {
-    return (accum_init     ? LITENPU_FLAG_ACCUM_INIT     : 0u) |
-           (accum_out      ? LITENPU_FLAG_ACCUM_OUT      : 0u) |
-           (per_channel    ? LITENPU_FLAG_PER_CHANNEL    : 0u) |
-           (((uint32_t)op_mode   & LITENPU_FLAG_OP_MODE_MASK)   << LITENPU_FLAG_OP_MODE_SHIFT)   |
-           (((uint32_t)in_dtype  & LITENPU_FLAG_IN_DTYPE_MASK)  << LITENPU_FLAG_IN_DTYPE_SHIFT)  |
-           (((uint32_t)w_dtype   & LITENPU_FLAG_W_DTYPE_MASK)   << LITENPU_FLAG_W_DTYPE_SHIFT)   |
-           (((uint32_t)m_valid   & LITENPU_FLAG_M_VALID_MASK)   << LITENPU_FLAG_M_VALID_SHIFT)   |
-           (((uint32_t)out_dtype & LITENPU_FLAG_OUT_DTYPE_MASK) << LITENPU_FLAG_OUT_DTYPE_SHIFT) |
-           (fused_lut      ? LITENPU_FLAG_FUSED_LUT      : 0u) |
-           (asym_w_zp      ? LITENPU_FLAG_ASYM_W_ZP      : 0u) |
-           (modifier_flag  ? LITENPU_FLAG_MODIFIER       : 0u) |
-           (spatial_im2col ? LITENPU_FLAG_SPATIAL_IM2COL : 0u);
+    uint32_t w = 0u;
+
+    w = lp_hwd_set_flags_accum_init(w, accum_init ? 1u : 0u);
+    w = lp_hwd_set_flags_accum_out(w, accum_out ? 1u : 0u);
+    w = lp_hwd_set_flags_per_channel(w, per_channel ? 1u : 0u);
+    w = lp_hwd_set_flags_op_mode(w, op_mode);
+    w = lp_hwd_set_flags_in_dtype(w, in_dtype);
+    w = lp_hwd_set_flags_w_dtype(w, w_dtype);
+    w = lp_hwd_set_flags_m_valid(w, m_valid);
+    w = lp_hwd_set_flags_out_dtype(w, out_dtype);
+    w = lp_hwd_set_flags_fused_lut(w, fused_lut ? 1u : 0u);
+    w = lp_hwd_set_flags_asym_w_zp(w, asym_w_zp ? 1u : 0u);
+    w = lp_hwd_set_flags_modifier(w, modifier_flag ? 1u : 0u);
+    w = lp_hwd_set_flags_spatial_im2col(w, spatial_im2col ? 1u : 0u);
+    return w;
 }
 
 static inline uint32_t litenpu_pack_quant_cfg_word(
@@ -543,13 +594,16 @@ static inline uint32_t litenpu_pack_quant_cfg_word(
     bool     tile_blocked_in,
     bool     reuse_lut)
 {
-    return ((uint32_t)out_zp_raw    << LITENPU_QUANT_OUT_ZP_SHIFT)    |
-           ((uint32_t)clamp_min_raw << LITENPU_QUANT_CLAMP_MIN_SHIFT) |
-           ((uint32_t)clamp_max_raw << LITENPU_QUANT_CLAMP_MAX_SHIFT) |
-           (reuse_epi       ? LITENPU_QUANT_REUSE_EPI       : 0u)     |
-           (sp_cache_reset  ? LITENPU_QUANT_SP_CACHE_RESET  : 0u)     |
-           (tile_blocked_in ? LITENPU_QUANT_TILE_BLOCKED_IN : 0u)     |
-           (reuse_lut       ? LITENPU_QUANT_REUSE_LUT       : 0u);
+    uint32_t w = 0u;
+
+    w = lp_hwd_set_quant_cfg_out_zp(w, out_zp_raw);
+    w = lp_hwd_set_quant_cfg_clamp_min(w, clamp_min_raw);
+    w = lp_hwd_set_quant_cfg_clamp_max(w, clamp_max_raw);
+    w = lp_hwd_set_quant_cfg_reuse_epi(w, reuse_epi ? 1u : 0u);
+    w = lp_hwd_set_quant_cfg_sp_cache_reset(w, sp_cache_reset ? 1u : 0u);
+    w = lp_hwd_set_quant_cfg_tile_blocked_in(w, tile_blocked_in ? 1u : 0u);
+    w = lp_hwd_set_quant_cfg_reuse_lut(w, reuse_lut ? 1u : 0u);
+    return w;
 }
 
 static inline uint32_t litenpu_pack_window_cfg_word(
@@ -561,13 +615,16 @@ static inline uint32_t litenpu_pack_window_cfg_word(
     uint8_t dw,
     uint8_t aux_mode)
 {
-    return (((uint32_t)kh & 0x0Fu) << 28) |
-           (((uint32_t)kw & 0x0Fu) << 24) |
-           (((uint32_t)sh & 0x0Fu) << 20) |
-           (((uint32_t)sw & 0x0Fu) << 16) |
-           (((uint32_t)dh & 0x0Fu) << 12) |
-           (((uint32_t)dw & 0x0Fu) << 8)  |
-           ((uint32_t)aux_mode & 0xFFu);
+    uint32_t w = 0u;
+
+    w = lp_hwd_set_window_cfg_aux(w, aux_mode);
+    w = lp_hwd_set_window_cfg_dw(w, dw);
+    w = lp_hwd_set_window_cfg_dh(w, dh);
+    w = lp_hwd_set_window_cfg_sw_lo(w, sw);
+    w = lp_hwd_set_window_cfg_sh_lo(w, sh);
+    w = lp_hwd_set_window_cfg_kw_lo(w, kw);
+    w = lp_hwd_set_window_cfg_kh_lo(w, kh);
+    return w;
 }
 
 static inline uint32_t litenpu_pack_pad_zp_cfg_word(
@@ -576,19 +633,33 @@ static inline uint32_t litenpu_pack_pad_zp_cfg_word(
     uint8_t in2_zp_raw,
     uint8_t in_zp_raw)
 {
-    return ((uint32_t)pad_t      << 24) |
-           ((uint32_t)pad_l      << 16) |
-           ((uint32_t)in2_zp_raw << 8)  |
-           (uint32_t)in_zp_raw;
+    uint32_t w = 0u;
+
+    w = lp_hwd_set_pad_zp_cfg_in_zp(w, in_zp_raw);
+    w = lp_hwd_set_pad_zp_cfg_in2_zp(w, in2_zp_raw);
+    w = lp_hwd_set_pad_zp_cfg_pad_l(w, pad_l);
+    w = lp_hwd_set_pad_zp_cfg_pad_t(w, pad_t);
+    return w;
 }
 
 static inline void litenpu_hw_desc_zero(litenpu_hw_tile_desc_t *desc)
 {
-    uint32_t *w = &desc->flags;
-    size_t i;
-    for (i = 0u; i < LITENPU_HW_DESC_WORDS; ++i) {
-        w[i] = 0u;
-    }
+    desc->flags          = 0u;
+    desc->in_base        = 0u;
+    desc->weight_base    = 0u;
+    desc->epi_base       = 0u;
+    desc->out_base       = 0u;
+    desc->in_row_stride  = 0u;
+    desc->out_row_stride = 0u;
+    desc->k_len          = 0u;
+    desc->quant_cfg      = 0u;
+    desc->in2_base       = 0u;
+    desc->in2_stride     = 0u;
+    desc->spatial_cfg    = 0u;
+    desc->window_cfg     = 0u;
+    desc->pad_zp_cfg     = 0u;
+    desc->tile_coord     = 0u;
+    desc->addr_space_cfg = 0u;
 }
 
 static inline void litenpu_hw_desc_make_set_base(
@@ -598,14 +669,15 @@ static inline void litenpu_hw_desc_make_set_base(
     bool                    irq_fence)
 {
     litenpu_hw_desc_zero(desc);
-    desc->in_base        = (uint32_t)(base_addr64 & 0xFFFFFFFFULL);
-    desc->weight_base    = (uint32_t)((base_addr64 >> 32) & 0xFFFFFFFFULL);
-    desc->addr_space_cfg = litenpu_pack_addr_space_cfg(
+    desc->in_base = (uint32_t)(base_addr64 &
+                               (uint64_t)LP_HWD_IN_BASE_VALUE_MASK);
+    desc->weight_base = (uint32_t)((base_addr64 >> 32) &
+                                   (uint64_t)LP_HWD_WEIGHT_BASE_VALUE_MASK);
+    desc->addr_space_cfg = lp_hwd_pack_addr_space_cfg(
         0u, 0u, 0u, 0u, 0u, 0u,
-        irq_fence ? 1u : 0u,
+        (uint8_t)(irq_fence ? 1u : 0u),
         space_id,
-        (uint8_t)LITENPU_DESC_OP_SET_BASE
-    );
+        (uint8_t)LP_HWD_DESC_OPCODE_OP_SET_BASE);
 }
 
 static inline void litenpu_hw_desc_make_nop_fence(
@@ -613,12 +685,11 @@ static inline void litenpu_hw_desc_make_nop_fence(
     bool                    irq_fence)
 {
     litenpu_hw_desc_zero(desc);
-    desc->addr_space_cfg = litenpu_pack_addr_space_cfg(
+    desc->addr_space_cfg = lp_hwd_pack_addr_space_cfg(
         0u, 0u, 0u, 0u, 0u, 0u,
-        irq_fence ? 1u : 0u,
+        (uint8_t)(irq_fence ? 1u : 0u),
         0u,
-        (uint8_t)LITENPU_DESC_OP_NOP_FENCE
-    );
+        (uint8_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE);
 }
 
 #ifdef __cplusplus

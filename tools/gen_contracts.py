@@ -23,6 +23,10 @@ Generated files (all deterministic, no timestamps or host-specific paths):
   - `driver/kernel/include/uapi/litenpu_contract_gen.h` (wired into kernel UAPI header)
   - `compiler/_plan_contract_gen.py` (imported by `litenpu.compiler.plan_schema`)
   - `driver/include/internal/litenpu_plan_contract_gen.h` (wired into `litenpu_plan.h` / reloc/layout headers)
+  - `compiler/_hw_desc_contract_gen.py` (Phase 6 single-source 64B `HWTileDesc`
+    fields/bitfields/pack helpers/per-op rule reference evaluator)
+  - `driver/include/internal/litenpu_hw_desc_contract_gen.h` (Phase 6 freestanding
+    C descriptor constants/inline bitfield codecs/static op-rule tables + evaluator)
 
 `core/csr_defs.py` is read-only RTL reference code; this tool only asserts that it imports
 the generated Python contract constants from `litenpu.common` rather than duplicating them.
@@ -51,12 +55,16 @@ INTERNAL_HEADER_OUT_REL = Path("driver") / "include" / "internal" / "litenpu_cap
 UAPI_HEADER_OUT_REL = Path("driver") / "kernel" / "include" / "uapi" / "litenpu_contract_gen.h"
 PLAN_PY_OUT_REL = Path("compiler") / "_plan_contract_gen.py"
 PLAN_HEADER_OUT_REL = Path("driver") / "include" / "internal" / "litenpu_plan_contract_gen.h"
+DESC_PY_OUT_REL = Path("compiler") / "_hw_desc_contract_gen.py"
+DESC_HEADER_OUT_REL = Path("driver") / "include" / "internal" / "litenpu_hw_desc_contract_gen.h"
 GENERATED_RELS = (
     PY_OUT_REL,
     INTERNAL_HEADER_OUT_REL,
     UAPI_HEADER_OUT_REL,
     PLAN_PY_OUT_REL,
     PLAN_HEADER_OUT_REL,
+    DESC_PY_OUT_REL,
+    DESC_HEADER_OUT_REL,
 )
 RTL_REFERENCE_REL = Path("core") / "csr_defs.py"
 
@@ -829,6 +837,733 @@ _PLAN_ENUM_MACRO_PREFIX = {
 }
 
 
+
+# Phase 6 HWTileDesc Descriptor Contract Validation & Model ---------------------------------------
+
+_HWD_CONTRACT_SCHEMA_VERSION = 1
+_HWD_FIELD_NAMES = (
+    "flags", "in_base", "weight_base", "epi_base", "out_base",
+    "in_row_stride", "out_row_stride", "k_len", "quant_cfg", "in2_base",
+    "in2_stride", "spatial_cfg", "window_cfg", "pad_zp_cfg", "tile_coord",
+    "addr_space_cfg",
+)
+_HWD_REQUIRED_BITFIELDS: dict[str, tuple[tuple[str, int, int, bool], ...]] = {
+    "flags": (
+        ("accum_init", 0, 1, False), ("accum_out", 1, 1, False),
+        ("per_channel", 2, 1, False), ("op_mode", 3, 5, False),
+        ("in_dtype", 8, 4, False), ("w_dtype", 12, 4, False),
+        ("m_valid", 16, 8, False), ("out_dtype", 24, 4, False),
+        ("fused_lut", 28, 1, False), ("asym_w_zp", 29, 1, False),
+        ("modifier", 30, 1, False), ("spatial_im2col", 31, 1, False),
+    ),
+    "in_base": (("value", 0, 32, False),),
+    "weight_base": (("value", 0, 32, False),),
+    "epi_base": (("value", 0, 32, False),),
+    "out_base": (("value", 0, 32, False),),
+    "in_row_stride": (("value", 0, 32, False),),
+    "out_row_stride": (("value", 0, 32, False),),
+    "k_len": (("value", 0, 32, False),),
+    "quant_cfg": (
+        ("out_zp", 0, 8, False), ("clamp_min", 8, 8, False),
+        ("clamp_max", 16, 8, False), ("reuse_epi", 24, 1, False),
+        ("sp_cache_reset", 25, 1, False), ("tile_blocked_in", 26, 1, False),
+        ("reuse_lut", 27, 1, False), ("win_sw_hi", 28, 1, False),
+        ("win_sh_hi", 29, 1, False), ("win_kw_hi", 30, 1, False),
+        ("win_kh_hi", 31, 1, False),
+    ),
+    "in2_base": (("lo16", 0, 16, False), ("hi16", 16, 16, False)),
+    "in2_stride": (("value", 0, 32, False),),
+    "spatial_cfg": (("lo16", 0, 16, False), ("hi16", 16, 16, False)),
+    "window_cfg": (
+        ("aux", 0, 8, False), ("dw", 8, 4, False), ("dh", 12, 4, False),
+        ("sw_lo", 16, 4, False), ("sh_lo", 20, 4, False),
+        ("kw_lo", 24, 4, False), ("kh_lo", 28, 4, False),
+    ),
+    "pad_zp_cfg": (
+        ("in_zp", 0, 8, False), ("in2_zp", 8, 8, False),
+        ("pad_l", 16, 8, False), ("pad_t", 24, 8, False),
+    ),
+    "tile_coord": (("lo16", 0, 16, False), ("hi16", 16, 16, False)),
+    "addr_space_cfg": (
+        ("in_space", 0, 3, False), ("weight_space", 3, 3, False),
+        ("epi_space", 6, 3, False), ("out_space", 9, 3, False),
+        ("in2_space", 12, 3, False), ("lut_space", 15, 3, False),
+        ("reserved0", 18, 6, True), ("irq_fence", 24, 1, False),
+        ("op_space_id", 25, 3, False), ("opcode", 28, 4, False),
+    ),
+}
+_HWD_REQUIRED_ALIASES: dict[str, tuple[tuple[str, int, int], ...]] = {
+    "in2_base": (("c_blks", 0, 16), ("ow_start", 16, 16)),
+    "in2_stride": (("lut_offset", 0, 32),),
+    "spatial_cfg": (("in_w_or_rows", 0, 16), ("in_h_or_cvalid", 16, 16)),
+    "window_cfg": (("grp_kt_sh", 4, 4),),
+    "tile_coord": (
+        ("req_n", 0, 8), ("max_c_valid", 0, 16),
+        ("out_w", 16, 16), ("vocab_rows", 0, 32),
+    ),
+}
+_HWD_REQUIRED_ENUMS: dict[str, dict[str, int]] = {
+    "hw_op_mode": {
+        "GEMM": 0, "DW_CONV": 1, "MAXPOOL": 2, "AVGPOOL": 3,
+        "ELEMWISE_ADD": 4, "ELEMWISE_MUL": 5, "LUT_ACT": 6,
+        "DMA_2D_OP": 7, "TRANSPOSE_2D": 8, "BMM_DYN": 9,
+        "LAYERNORM": 10, "RMSNORM": 11, "ROW_SOFTMAX": 12,
+    },
+    "dma_op_submode": {
+        "COPY_2D": 0, "FILL_CONST": 1, "RESIZE_NN": 2, "GATHER_ROWS": 3,
+    },
+    "dtype": {
+        "INT8": 1, "UINT8": 2, "INT16": 3, "INT32": 4, "INT4": 5,
+        "UINT4": 6, "FP16": 7, "BF16": 8, "FP32": 9,
+    },
+    "addr_space": {
+        "RAW": 0, "WEIGHTS": 1, "ARENA": 2, "INPUT": 3,
+        "OUTPUT": 4, "AUX_KV": 5, "LUT": 6, "ONCHIP": 7,
+    },
+    "desc_opcode": {"TILE": 0, "OP_SET_BASE": 1, "OP_NOP_FENCE": 2},
+}
+_HWD_INPUT_VARS = (
+    "tm", "tn", "tk", "simd_k", "lanes", "dma_b",
+    "feature_mask", "dtype_mask", "onchip_bytes",
+)
+_HWD_PLAN_CONSTANTS = ("MAX_SET_BASE_SPACE_ID",)
+_HWD_CAP_CONSTANTS = (
+    "CHANNEL_EPILOGUE_BYTES", "LUT_BYTES", "NORM_MAX_ROW_BYTES",
+    "RESIZE_MAX_PIXEL_BYTES", "LOWBIT_GROUP_ENTRY_BYTES",
+    "LOWBIT_GROUP_MAX_MULT", "LOWBIT_WIN_GRP_KT_SHIFT_OFF",
+    "LOWBIT_WIN_GRP_KT_SHIFT_MASK",
+)
+_HWD_FEATURE_NAMES = ("CORE_BASE", "POINTWISE", "SPATIAL2D", "TRANSFORMER", "LOWBIT")
+_HWD_EXPR_OPS: dict[str, int] = {
+    "add": 2, "sub": 2, "mul": 2,
+    "bit_and": 2, "bit_or": 2, "bit_xor": 2,
+    "shl": 2, "shr": 2,
+    "eq": 2, "ne": 2, "lt": 2, "le": 2, "gt": 2, "ge": 2,
+    "and": 2, "or": 2, "not": 1,
+    "select": 3, "min": 2, "max": 2,
+    "align_span": 2, "udiv32": 2, "umod32": 2,
+    "dtype_is_8bit": 1, "dtype_is_4bit": 1, "dtype_is_out8_or_zero": 1,
+}
+_HWD_MAX_EXPR_NODES = 512
+_HWD_MAX_EXPR_DEPTH = 64
+_HWD_OPERAND_ROLES = ("in", "weight", "epi", "out", "in2", "lut")
+_HWD_SPACE_OFFSET_ROLE_FIELDS: dict[str, tuple[str, str]] = {
+    "in": ("addr_space_cfg.in_space", "in_base"),
+    "weight": ("addr_space_cfg.weight_space", "weight_base"),
+    "epi": ("addr_space_cfg.epi_space", "epi_base"),
+    "out": ("addr_space_cfg.out_space", "out_base"),
+    "in2": ("addr_space_cfg.in2_space", "in2_base"),
+    "lut": ("addr_space_cfg.lut_space", "in2_stride"),
+}
+_HWD_ALLOWED_ERRORS = frozenset({"EINVAL", "EACCES"})
+_HWD_EXPECTED_ACCOUNTING = {
+    "raw_space": 0,
+    "onchip_space": 7,
+    "bindable_space_max": 6,
+    "input_vars": list(_HWD_INPUT_VARS),
+    "plan_constants": list(_HWD_PLAN_CONSTANTS),
+    "capability_constants": list(_HWD_CAP_CONSTANTS),
+    "features": list(_HWD_FEATURE_NAMES),
+    "errors": {
+        "validation": "EINVAL",
+        "feature": "EINVAL",
+        "raw_space": "EINVAL",
+        "overflow": "EINVAL",
+        "bad_space": "EINVAL",
+        "onchip_overflow": "EACCES",
+    },
+    "feature_check": "required_features_subset_of_feature_mask",
+    "account_rules": {
+        "raw_space": "reject_with_error",
+        "overflow": "check_offset_plus_span_u64",
+        "onchip_space": "require_capacity_and_within_onchip_bytes",
+        "bindable_space": "require_le_bindable_space_max_and_accumulate_mask_and_min_bytes",
+    },
+}
+
+
+def _hwd_require_keys(obj: Any, name: str, required: set[str], optional: set[str] | None = None) -> None:
+    if not isinstance(obj, Mapping):
+        raise ValueError(f"{name} must be a JSON object.")
+    optional = optional or set()
+    keys = set(obj.keys())
+    missing = required - keys
+    extra = keys - required - optional
+    if missing:
+        raise ValueError(f"{name} missing required key(s): {', '.join(sorted(missing))}.")
+    if extra:
+        raise ValueError(f"{name} contains unknown key(s): {', '.join(sorted(extra))}.")
+
+
+def _hwd_mask(shift: int, width: int) -> int:
+    return ((1 << width) - 1) << shift
+
+
+def _hwd_validate_expr(
+    expr: Any,
+    vars_set: set[str],
+    *,
+    where: str,
+    counter: list[int],
+    depth: int = 0,
+) -> Any:
+    if depth > _HWD_MAX_EXPR_DEPTH:
+        raise ValueError(f"{where}: expression nesting exceeds {_HWD_MAX_EXPR_DEPTH}.")
+    counter[0] += 1
+    if counter[0] > _HWD_MAX_EXPR_NODES:
+        raise ValueError(f"{where}: expression node count exceeds {_HWD_MAX_EXPR_NODES}.")
+    if isinstance(expr, bool):
+        raise ValueError(f"{where}: boolean literals are not allowed in expressions.")
+    if isinstance(expr, int):
+        if expr < 0 or expr > 0xFFFFFFFFFFFFFFFF:
+            raise ValueError(f"{where}: integer constant {expr} out of u64 range.")
+        return int(expr)
+    if isinstance(expr, str):
+        if expr not in vars_set:
+            raise ValueError(f"{where}: unknown/reserved variable {expr!r}.")
+        return expr
+    if isinstance(expr, list):
+        if not expr or not isinstance(expr[0], str):
+            raise ValueError(f"{where}: expression list must start with an op name.")
+        op_name = expr[0]
+        if op_name not in _HWD_EXPR_OPS:
+            raise ValueError(f"{where}: illegal expression op {op_name!r}.")
+        arity = _HWD_EXPR_OPS[op_name]
+        if len(expr) - 1 != arity:
+            raise ValueError(
+                f"{where}: expression op {op_name!r} expects {arity} args, got {len(expr) - 1}."
+            )
+        args = tuple(
+            _hwd_validate_expr(arg, vars_set, where=where, counter=counter, depth=depth + 1)
+            for arg in expr[1:]
+        )
+        return (op_name, *args)
+    raise ValueError(f"{where}: unsupported expression node {expr!r}.")
+
+
+def _hwd_check_list(
+    raw: Any,
+    name: str,
+    vars_set: set[str],
+    seen_ids: set[str],
+) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{name} must be a list of validation checks.")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        where = f"{name}[{idx}]"
+        _hwd_require_keys(item, where, {"id", "expr", "error"})
+        cid = item["id"]
+        if not isinstance(cid, str) or not cid or not cid.replace("_", "").isalnum():
+            raise ValueError(f"{where}.id must be a non-empty identifier, got {cid!r}.")
+        if cid in seen_ids:
+            raise ValueError(f"{where}: duplicate validation rule id {cid!r}.")
+        seen_ids.add(cid)
+        err = item["error"]
+        if err not in _HWD_ALLOWED_ERRORS:
+            raise ValueError(f"{where}.error must be one of {sorted(_HWD_ALLOWED_ERRORS)}, got {err!r}.")
+        expr = _hwd_validate_expr(
+            item["expr"], vars_set, where=f"{where}.expr", counter=[0]
+        )
+        out.append({"id": cid, "error": str(err), "expr": expr})
+    return out
+
+
+def _hwd_feature_list(
+    raw: Any,
+    name: str,
+    vars_set: set[str],
+) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{name} must be a list of feature rules.")
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        where = f"{name}[{idx}]"
+        _hwd_require_keys(item, where, {"mask"}, optional={"when"})
+        mask = item["mask"]
+        if mask not in _HWD_FEATURE_NAMES:
+            raise ValueError(f"{where}.mask references unknown feature {mask!r}.")
+        when = None
+        if "when" in item:
+            when = _hwd_validate_expr(item["when"], vars_set, where=f"{where}.when", counter=[0])
+        out.append({"mask": str(mask), "when": when})
+    return out
+
+
+def _hwd_operand_map(
+    raw: Any,
+    name: str,
+    vars_set: set[str],
+) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"{name} must be an object keyed by operand role.")
+    out: dict[str, dict[str, Any]] = {}
+    for role, item in raw.items():
+        if role not in _HWD_OPERAND_ROLES:
+            raise ValueError(f"{name}: unknown operand role {role!r}.")
+        where = f"{name}.{role}"
+        _hwd_require_keys(item, where, {"space", "offset", "span", "align"}, optional={"when"})
+        exp_space, exp_offset = _HWD_SPACE_OFFSET_ROLE_FIELDS[role]
+        if item["space"] != exp_space:
+            raise ValueError(
+                f"{where}.space must be {exp_space!r} for role {role!r}, got {item['space']!r}."
+            )
+        if item["offset"] != exp_offset:
+            raise ValueError(
+                f"{where}.offset must be {exp_offset!r} for role {role!r}, got {item['offset']!r}."
+            )
+        when = None
+        if "when" in item:
+            when = _hwd_validate_expr(item["when"], vars_set, where=f"{where}.when", counter=[0])
+        span = _hwd_validate_expr(item["span"], vars_set, where=f"{where}.span", counter=[0])
+        align = _hwd_validate_expr(item["align"], vars_set, where=f"{where}.align", counter=[0])
+        out[str(role)] = {
+            "when": when,
+            "space": str(item["space"]),
+            "offset": str(item["offset"]),
+            "span": span,
+            "align": align,
+        }
+    return out
+
+
+def _hwd_rule_body(
+    raw: Any,
+    name: str,
+    vars_set: set[str],
+    seen_ids: set[str],
+    *,
+    extra_keys: set[str] | None = None,
+    required_extra: set[str] | None = None,
+) -> dict[str, Any]:
+    req = {"checks", "config_checks", "features", "operands"}
+    opt = set(extra_keys or set())
+    if required_extra:
+        req |= set(required_extra)
+    _hwd_require_keys(raw, name, req, opt)
+    return {
+        "checks": _hwd_check_list(raw["checks"], f"{name}.checks", vars_set, seen_ids),
+        "config_checks": _hwd_check_list(
+            raw["config_checks"], f"{name}.config_checks", vars_set, seen_ids
+        ),
+        "features": _hwd_feature_list(raw["features"], f"{name}.features", vars_set),
+        "operands": _hwd_operand_map(raw["operands"], f"{name}.operands", vars_set),
+    }
+
+
+def _hwd_cap_constants(cap_spec: Mapping[str, Any] | None) -> dict[str, int]:
+    names = _HWD_CAP_CONSTANTS
+    if cap_spec is None:
+        return {name: 0 for name in names}
+    try:
+        values = {
+            "CHANNEL_EPILOGUE_BYTES": int(cap_spec["abi"]["channel_epilogue_bytes"]),
+            "LUT_BYTES": int(cap_spec["abi"]["lut_bytes"]),
+            "NORM_MAX_ROW_BYTES": int(cap_spec["geometry"]["defaults"]["default_norm_max_row_bytes"]),
+            "RESIZE_MAX_PIXEL_BYTES": int(cap_spec["geometry"]["defaults"]["default_resize_max_pixel_bytes"]),
+            "LOWBIT_GROUP_ENTRY_BYTES": int(cap_spec["geometry"]["defaults"]["lowbit_group_entry_bytes"]),
+            "LOWBIT_GROUP_MAX_MULT": int(cap_spec["geometry"]["defaults"]["lowbit_group_max_mult"]),
+            "LOWBIT_WIN_GRP_KT_SHIFT_OFF": int(cap_spec["geometry"]["defaults"]["lowbit_win_grp_kt_shift_off"]),
+            "LOWBIT_WIN_GRP_KT_SHIFT_MASK": int(cap_spec["geometry"]["defaults"]["lowbit_win_grp_kt_shift_mask"]),
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Capability spec missing descriptor constant source: {exc}") from exc
+    if int(cap_spec["abi"]["hw_desc_bytes"]) != 64 or int(cap_spec["abi"]["hw_desc_words"]) != 16:
+        raise ValueError("Capability spec abi hw_desc_bytes/hw_desc_words must be 64/16.")
+    return values
+
+
+def _hwd_feature_masks(cap_spec: Mapping[str, Any] | None) -> dict[str, int]:
+    if cap_spec is None:
+        return {name: 0 for name in _HWD_FEATURE_NAMES}
+    feats = cap_spec["features"]
+    masks = {"CORE_BASE": int(feats["core_base"])}
+    for name, val in feats["bits"].items():
+        masks[str(name)] = int(val)
+    missing = [name for name in _HWD_FEATURE_NAMES if name not in masks]
+    if missing:
+        raise ValueError(f"Capability spec missing feature names {missing}.")
+    return masks
+
+
+def _hwd_build_model(
+    plan_spec: Mapping[str, Any],
+    cap_spec: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    hw_desc = plan_spec.get("hw_tile_desc")
+    if not isinstance(hw_desc, Mapping):
+        raise ValueError("Plan contract spec 'hw_tile_desc' must be an object.")
+    if hw_desc.get("contract_schema_version") != _HWD_CONTRACT_SCHEMA_VERSION:
+        raise ValueError(
+            f"hw_tile_desc.contract_schema_version must be {_HWD_CONTRACT_SCHEMA_VERSION}, "
+            f"got {hw_desc.get('contract_schema_version')!r}."
+        )
+    base_bytes = int(hw_desc.get("bytes", 0))
+    base_word_bytes = int(hw_desc.get("word_bytes", 0))
+    if base_bytes != 64 or base_word_bytes != 4:
+        raise ValueError(f"hw_tile_desc bytes/word_bytes must be 64/4, got {base_bytes}/{base_word_bytes}.")
+
+    # Field layout ------------------------------------------------------------------------------
+    raw_fields = hw_desc.get("fields")
+    if not isinstance(raw_fields, list) or len(raw_fields) != len(_HWD_FIELD_NAMES):
+        raise ValueError("hw_tile_desc.fields must be a 16-entry list.")
+    fields: list[dict[str, Any]] = []
+    for idx, (item, expected_name) in enumerate(zip(raw_fields, _HWD_FIELD_NAMES)):
+        where = f"hw_tile_desc.fields[{idx}]"
+        _hwd_require_keys(item, where, {"name", "word", "offset", "width_bytes"})
+        name = item["name"]
+        if name != expected_name:
+            raise ValueError(f"{where}.name must be {expected_name!r}, got {name!r}.")
+        word = _require_int(f"{where}.word", item["word"], minimum=0)
+        offset = _require_int(f"{where}.offset", item["offset"], minimum=0)
+        width_bytes = _require_int(f"{where}.width_bytes", item["width_bytes"], minimum=1)
+        if word != idx:
+            raise ValueError(f"{where}.word {word} must equal field index {idx}.")
+        if offset != word * base_word_bytes:
+            raise ValueError(f"{where}.offset {offset} != word * word_bytes ({word * base_word_bytes}).")
+        if width_bytes != base_word_bytes:
+            raise ValueError(f"{where}.width_bytes must equal {base_word_bytes}.")
+        fields.append({
+            "name": str(name), "word": word, "offset": offset, "width_bytes": width_bytes,
+        })
+    if base_bytes != len(fields) * base_word_bytes:
+        raise ValueError("hw_tile_desc.bytes does not match 16 words * word_bytes.")
+
+    # Canonical bitfields: full coverage + no overlap ------------------------------------------
+    raw_bitfields = hw_desc.get("bitfields")
+    if not isinstance(raw_bitfields, Mapping):
+        raise ValueError("hw_tile_desc.bitfields must be an object keyed by field.")
+    if set(raw_bitfields.keys()) != set(_HWD_FIELD_NAMES):
+        raise ValueError("hw_tile_desc.bitfields must cover exactly the 16 descriptor fields.")
+    bitfields: dict[str, list[dict[str, Any]]] = {}
+    canonical_masks: dict[str, int] = {}
+    reserved_masks: dict[str, int] = {}
+    for field_name in _HWD_FIELD_NAMES:
+        raw_list = raw_bitfields[field_name]
+        if not isinstance(raw_list, list) or not raw_list:
+            raise ValueError(f"hw_tile_desc.bitfields.{field_name} must be a non-empty list.")
+        covered = 0
+        seen_names: set[str] = set()
+        parsed: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_list):
+            where = f"hw_tile_desc.bitfields.{field_name}[{idx}]"
+            _hwd_require_keys(item, where, {"name", "shift", "width"}, optional={"reserved"})
+            name = item["name"]
+            if not isinstance(name, str) or not name.isidentifier():
+                raise ValueError(f"{where}.name must be an identifier, got {name!r}.")
+            if name in seen_names:
+                raise ValueError(f"{where}: duplicate bitfield name {name!r} in {field_name}.")
+            seen_names.add(name)
+            shift = _require_int(f"{where}.shift", item["shift"], minimum=0)
+            width = _require_int(f"{where}.width", item["width"], minimum=1)
+            if shift + width > 32:
+                raise ValueError(f"{where}: shift+width {shift + width} exceeds 32-bit word.")
+            reserved = bool(item.get("reserved", False))
+            if not isinstance(item.get("reserved", False), bool):
+                raise ValueError(f"{where}.reserved must be a boolean.")
+            if reserved and not name.startswith("reserved"):
+                raise ValueError(f"{where}: reserved bitfield name must start with 'reserved', got {name!r}.")
+            mask = _hwd_mask(shift, width) & 0xFFFFFFFF
+            if covered & mask:
+                raise ValueError(f"{where}: bitfield {name!r} overlaps another bitfield in {field_name}.")
+            covered |= mask
+            if reserved:
+                reserved_masks[field_name] = reserved_masks.get(field_name, 0) | mask
+            parsed.append({
+                "name": name, "shift": shift, "width": width, "mask": mask, "reserved": reserved,
+            })
+        if covered != 0xFFFFFFFF:
+            raise ValueError(
+                f"hw_tile_desc.bitfields.{field_name} does not cover all 32 bits "
+                f"(coverage 0x{covered:08X})."
+            )
+        expected = _HWD_REQUIRED_BITFIELDS[field_name]
+        actual_sig = tuple((b["name"], b["shift"], b["width"], b["reserved"]) for b in parsed)
+        if actual_sig != expected:
+            raise ValueError(
+                f"hw_tile_desc.bitfields.{field_name} does not match frozen layout {expected!r}, "
+                f"got {actual_sig!r}."
+            )
+        bitfields[field_name] = parsed
+        canonical_masks[field_name] = covered & ~reserved_masks.get(field_name, 0)
+    # Cross-check existing scalar hw_tile_desc attributes against the bitfield table.
+    addr_bits = {b["name"]: b for b in bitfields["addr_space_cfg"]}
+    opcode_bits = addr_bits["opcode"]
+    space_bits = addr_bits["op_space_id"]
+    if int(hw_desc["opcode_shift"]) != opcode_bits["shift"] or int(hw_desc["opcode_mask"]) != ((1 << opcode_bits["width"]) - 1):
+        raise ValueError("hw_tile_desc.opcode_shift/mask disagree with addr_space_cfg.opcode bitfield.")
+    if int(hw_desc["op_space_id_shift"]) != space_bits["shift"] or int(hw_desc["op_space_id_mask"]) != ((1 << space_bits["width"]) - 1):
+        raise ValueError("hw_tile_desc.op_space_id_shift/mask disagree with addr_space_cfg.op_space_id bitfield.")
+    field_by_name = {f["name"]: f for f in fields}
+    if int(hw_desc["opcode_word"]) != field_by_name["addr_space_cfg"]["word"]:
+        raise ValueError("hw_tile_desc.opcode_word disagrees with addr_space_cfg field word.")
+    for reloc_name, reloc_off in hw_desc["reloc32_fields"].items():
+        if reloc_name not in field_by_name:
+            raise ValueError(f"hw_tile_desc.reloc32_fields references unknown field {reloc_name!r}.")
+        if int(reloc_off) != int(field_by_name[reloc_name]["offset"]):
+            raise ValueError(
+                f"hw_tile_desc.reloc32_fields.{reloc_name} offset {reloc_off} disagrees with field layout."
+            )
+    if int(hw_desc["reloc64_set_base_offset"]) != int(field_by_name["in_base"]["offset"]):
+        raise ValueError("hw_tile_desc.reloc64_set_base_offset must match in_base field offset (4).")
+
+    # Aliases -----------------------------------------------------------------------------------
+    raw_aliases = hw_desc.get("aliases", {})
+    if not isinstance(raw_aliases, Mapping):
+        raise ValueError("hw_tile_desc.aliases must be an object.")
+    unknown_alias_fields = set(raw_aliases.keys()) - set(_HWD_FIELD_NAMES)
+    if unknown_alias_fields:
+        raise ValueError(f"hw_tile_desc.aliases contains unknown field(s): {sorted(unknown_alias_fields)}.")
+    aliases: dict[str, list[dict[str, Any]]] = {f: [] for f in _HWD_FIELD_NAMES}
+    for field_name, raw_list in raw_aliases.items():
+        if not isinstance(raw_list, list):
+            raise ValueError(f"hw_tile_desc.aliases.{field_name} must be a list.")
+        canonical_names = {b["name"] for b in bitfields[field_name] if not b["reserved"]}
+        for idx, item in enumerate(raw_list):
+            where = f"hw_tile_desc.aliases.{field_name}[{idx}]"
+            _hwd_require_keys(item, where, {"name", "shift", "width"})
+            name = item["name"]
+            if not isinstance(name, str) or not name.isidentifier():
+                raise ValueError(f"{where}.name must be an identifier, got {name!r}.")
+            if name in canonical_names or any(a["name"] == name for a in aliases[field_name]):
+                raise ValueError(f"{where}: duplicate bitfield/alias name {name!r} in {field_name}.")
+            shift = _require_int(f"{where}.shift", item["shift"], minimum=0)
+            width = _require_int(f"{where}.width", item["width"], minimum=1)
+            if shift + width > 32:
+                raise ValueError(f"{where}: shift+width {shift + width} exceeds 32-bit word.")
+            mask = _hwd_mask(shift, width) & 0xFFFFFFFF
+            if mask & ~canonical_masks[field_name]:
+                raise ValueError(f"{where}: alias {name!r} overlaps reserved bits in {field_name}.")
+            aliases[field_name].append({
+                "name": name, "shift": shift, "width": width, "mask": mask, "reserved": False, "alias": True,
+            })
+        expected_aliases = _HWD_REQUIRED_ALIASES.get(field_name, ())
+        actual_aliases = tuple((a["name"], a["shift"], a["width"]) for a in aliases[field_name])
+        if actual_aliases != expected_aliases:
+            raise ValueError(
+                f"hw_tile_desc.aliases.{field_name} does not match frozen aliases {expected_aliases!r}, "
+                f"got {actual_aliases!r}."
+            )
+
+    # Closed enums ------------------------------------------------------------------------------
+    enums = plan_spec.get("enums")
+    if not isinstance(enums, Mapping):
+        raise ValueError("Plan contract spec 'enums' must be an object.")
+    for enum_name, expected in _HWD_REQUIRED_ENUMS.items():
+        actual_raw = enums.get(enum_name)
+        if not isinstance(actual_raw, Mapping):
+            raise ValueError(f"Plan contract enum {enum_name!r} must be an object.")
+        actual = {str(k): _require_int(f"enums.{enum_name}.{k}", v) for k, v in actual_raw.items()}
+        if actual != expected:
+            raise ValueError(
+                f"Plan contract enum {enum_name!r} must be exactly {expected!r}, got {actual!r}."
+            )
+
+    # Accounting / policy block -----------------------------------------------------------------
+    accounting = hw_desc.get("accounting")
+    if not isinstance(accounting, Mapping):
+        raise ValueError("hw_tile_desc.accounting must be an object.")
+    _hwd_require_keys(
+        accounting, "hw_tile_desc.accounting",
+        set(_HWD_EXPECTED_ACCOUNTING.keys()),
+    )
+    if {k: accounting[k] for k in ("raw_space", "onchip_space", "bindable_space_max")} != {
+        k: _HWD_EXPECTED_ACCOUNTING[k] for k in ("raw_space", "onchip_space", "bindable_space_max")
+    }:
+        raise ValueError("hw_tile_desc.accounting space constants must be raw=0/onchip=7/bindable_max=6.")
+    for key in ("input_vars", "plan_constants", "capability_constants", "features"):
+        if list(accounting[key]) != _HWD_EXPECTED_ACCOUNTING[key]:
+            raise ValueError(f"hw_tile_desc.accounting.{key} must be exactly {_HWD_EXPECTED_ACCOUNTING[key]!r}.")
+    if dict(accounting["errors"]) != _HWD_EXPECTED_ACCOUNTING["errors"]:
+        raise ValueError("hw_tile_desc.accounting.errors does not match the frozen error mapping.")
+    for key in ("feature_check", "account_rules"):
+        if accounting[key] != _HWD_EXPECTED_ACCOUNTING[key]:
+            raise ValueError(f"hw_tile_desc.accounting.{key} does not match the frozen closed contract.")
+    if int(accounting["bindable_space_max"]) != int(hw_desc["max_set_base_space_id"]):
+        raise ValueError(
+            "hw_tile_desc.accounting.bindable_space_max must equal hw_tile_desc.max_set_base_space_id."
+        )
+
+    # Variables / expressions -------------------------------------------------------------------
+    var_order: list[str] = []
+    var_defs: dict[str, dict[str, Any]] = {}
+
+    def add_var(name: str, definition: dict[str, Any]) -> None:
+        if name in var_defs:
+            raise ValueError(f"Descriptor contract variable {name!r} is defined more than once.")
+        var_order.append(name)
+        var_defs[name] = definition
+
+    for f in fields:
+        add_var(f["name"], {"kind": "word", "word": f["word"]})
+    for field_name in _HWD_FIELD_NAMES:
+        for b in bitfields[field_name]:
+            add_var(f"{field_name}.{b['name']}", {
+                "kind": "bitfield", "word": field_by_name[field_name]["word"],
+                "shift": b["shift"], "mask": (1 << b["width"]) - 1,
+                "reserved": bool(b["reserved"]),
+            })
+        for a in aliases[field_name]:
+            add_var(f"{field_name}.{a['name']}", {
+                "kind": "bitfield", "word": field_by_name[field_name]["word"],
+                "shift": a["shift"], "mask": (1 << a["width"]) - 1,
+                "reserved": False,
+            })
+    for idx, name in enumerate(_HWD_INPUT_VARS):
+        add_var(name, {"kind": "input", "index": idx})
+    plan_constants = {"MAX_SET_BASE_SPACE_ID": int(hw_desc["max_set_base_space_id"])}
+    for name in _HWD_PLAN_CONSTANTS:
+        add_var(name, {"kind": "const", "value": plan_constants[name]})
+    cap_constants = _hwd_cap_constants(cap_spec)
+    for name in _HWD_CAP_CONSTANTS:
+        add_var(name, {"kind": "const", "value": cap_constants[name]})
+
+    base_vars = set(var_order)
+    derived_raw = hw_desc.get("derived")
+    if not isinstance(derived_raw, Mapping):
+        raise ValueError("hw_tile_desc.derived must be an object.")
+    derived: list[tuple[str, Any]] = []
+    derived_vars = set(base_vars)
+    derived_index: dict[str, int] = {}
+    for name, raw_expr in derived_raw.items():
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError(f"hw_tile_desc.derived key must be an identifier, got {name!r}.")
+        if name in base_vars or name in derived_vars:
+            raise ValueError(f"hw_tile_desc.derived name {name!r} collides with another variable.")
+        expr = _hwd_validate_expr(
+            raw_expr, derived_vars, where=f"hw_tile_desc.derived.{name}", counter=[0]
+        )
+        derived_index[name] = len(derived)
+        derived.append((name, expr))
+        derived_vars.add(name)
+        add_var(name, {"kind": "derived", "index": derived_index[name]})
+    all_vars = set(var_order)
+
+    # Rule tables (closed opcodes / modes / submodes) ------------------------------------------
+    seen_ids: set[str] = set()
+    raw_desc_ops = hw_desc.get("desc_ops")
+    if not isinstance(raw_desc_ops, Mapping):
+        raise ValueError("hw_tile_desc.desc_ops must be an object.")
+    desc_enum = _HWD_REQUIRED_ENUMS["desc_opcode"]
+    if set(raw_desc_ops.keys()) != set(desc_enum.keys()):
+        raise ValueError(
+            f"hw_tile_desc.desc_ops must contain exactly {sorted(desc_enum.keys())}, "
+            f"got {sorted(raw_desc_ops.keys())}."
+        )
+    desc_ops: dict[str, dict[str, Any]] = {}
+    for name in desc_enum:
+        raw = raw_desc_ops[name]
+        where = f"hw_tile_desc.desc_ops.{name}"
+        _hwd_require_keys(raw, where, {"code", "checks", "config_checks", "features", "operands"})
+        code = _require_int(f"{where}.code", raw["code"], minimum=0)
+        if code != desc_enum[name]:
+            raise ValueError(f"{where}.code {code} != enum desc_opcode.{name} ({desc_enum[name]}).")
+        body = _hwd_rule_body(raw, where, all_vars, seen_ids, extra_keys={"code"})
+        body.update({"name": name, "code": code})
+        desc_ops[name] = body
+
+    raw_hw_ops = hw_desc.get("hw_ops")
+    if not isinstance(raw_hw_ops, Mapping):
+        raise ValueError("hw_tile_desc.hw_ops must be an object.")
+    hw_enum = _HWD_REQUIRED_ENUMS["hw_op_mode"]
+    if set(raw_hw_ops.keys()) != set(hw_enum.keys()):
+        raise ValueError(
+            f"hw_tile_desc.hw_ops must contain exactly {sorted(hw_enum.keys())} "
+            f"(missing={sorted(set(hw_enum) - set(raw_hw_ops))}, "
+            f"extra={sorted(set(raw_hw_ops) - set(hw_enum))})."
+        )
+    dma_sub_enum = _HWD_REQUIRED_ENUMS["dma_op_submode"]
+    hw_ops: dict[str, dict[str, Any]] = {}
+    for name in hw_enum:
+        raw = raw_hw_ops[name]
+        where = f"hw_tile_desc.hw_ops.{name}"
+        is_dma = name == "DMA_2D_OP"
+        extra = {"submodes"} if is_dma else set()
+        _hwd_require_keys(raw, where, {"op_mode", "checks", "config_checks", "features", "operands"}, optional=extra)
+        if is_dma and "submodes" not in raw:
+            raise ValueError(f"{where}: DMA_2D_OP must declare closed 'submodes' rules.")
+        if not is_dma and "submodes" in raw:
+            raise ValueError(f"{where}: only DMA_2D_OP may declare 'submodes'.")
+        op_mode_code = _require_int(f"{where}.op_mode", raw["op_mode"], minimum=0)
+        if op_mode_code != hw_enum[name]:
+            raise ValueError(f"{where}.op_mode {op_mode_code} != enum hw_op_mode.{name} ({hw_enum[name]}).")
+        body = _hwd_rule_body(raw, where, all_vars, seen_ids, extra_keys=(extra | {"op_mode"}))
+        body.update({"name": name, "op_mode_code": op_mode_code, "submodes": {}})
+        if is_dma:
+            raw_sub = raw.get("submodes")
+            if not isinstance(raw_sub, Mapping):
+                raise ValueError(f"{where}.submodes must be an object.")
+            if set(raw_sub.keys()) != set(dma_sub_enum.keys()):
+                raise ValueError(
+                    f"{where}.submodes must contain exactly {sorted(dma_sub_enum.keys())}, "
+                    f"got {sorted(raw_sub.keys())}."
+                )
+            submodes: dict[str, dict[str, Any]] = {}
+            for sub_name in dma_sub_enum:
+                swhere = f"{where}.submodes.{sub_name}"
+                sub_raw = raw_sub[sub_name]
+                _hwd_require_keys(
+                    sub_raw, swhere, {"code", "checks", "config_checks", "features", "operands"}
+                )
+                sub_code = _require_int(f"{swhere}.code", sub_raw["code"], minimum=0)
+                if sub_code != dma_sub_enum[sub_name]:
+                    raise ValueError(
+                        f"{swhere}.code {sub_code} != enum dma_op_submode.{sub_name} ({dma_sub_enum[sub_name]})."
+                    )
+                sbody = _hwd_rule_body(sub_raw, swhere, all_vars, seen_ids, extra_keys={"code"})
+                overlap = set(body["operands"]) & set(sbody["operands"])
+                if overlap:
+                    raise ValueError(
+                        f"{swhere} redefines operand role(s) {sorted(overlap)} from DMA_2D_OP common rule."
+                    )
+                sbody.update({"name": sub_name, "code": sub_code})
+                submodes[sub_name] = sbody
+            body["submodes"] = submodes
+        hw_ops[name] = body
+
+    return {
+        "schema_version": _HWD_CONTRACT_SCHEMA_VERSION,
+        "bytes": base_bytes,
+        "word_bytes": base_word_bytes,
+        "fields": fields,
+        "field_names": _HWD_FIELD_NAMES,
+        "field_index": {f["name"]: f["word"] for f in fields},
+        "bitfields": bitfields,
+        "aliases": aliases,
+        "reserved_masks": reserved_masks,
+        "var_order": var_order,
+        "var_defs": var_defs,
+        "derived": derived,
+        "plan_constants": plan_constants,
+        "cap_constants": cap_constants,
+        "feature_masks": _hwd_feature_masks(cap_spec),
+        "desc_ops": desc_ops,
+        "hw_ops": hw_ops,
+        "enums": {k: dict(v) for k, v in _HWD_REQUIRED_ENUMS.items()},
+        "accounting": {
+            **{k: accounting[k] for k in (
+                "raw_space", "onchip_space", "bindable_space_max",
+                "input_vars", "plan_constants", "capability_constants", "features",
+                "errors", "feature_check", "account_rules",
+            )},
+        },
+        "hw_desc_scalars": {
+            "opcode_word": int(hw_desc["opcode_word"]),
+            "opcode_shift": int(hw_desc["opcode_shift"]),
+            "opcode_mask": int(hw_desc["opcode_mask"]),
+            "op_space_id_shift": int(hw_desc["op_space_id_shift"]),
+            "op_space_id_mask": int(hw_desc["op_space_id_mask"]),
+            "max_set_base_space_id": int(hw_desc["max_set_base_space_id"]),
+            "reloc32_fields": dict(hw_desc["reloc32_fields"]),
+            "reloc64_set_base_offset": int(hw_desc["reloc64_set_base_offset"]),
+        },
+    }
+
+
+def _validate_hw_desc_contract(plan_spec: Mapping[str, Any]) -> dict[str, Any]:
+    return _hwd_build_model(plan_spec, None)
+
+
 def _plan_field_type_info(
     type_str: str,
     structs: Mapping[str, Mapping[str, Any]],
@@ -1145,6 +1880,7 @@ def validate_plan_spec(spec: Mapping[str, Any]) -> None:
         raise ValueError("lp_tensor_desc_t dims array size must equal limits.max_dims.")
     if [f["type"] for f in tensor_desc["fields"] if f["name"] == "spans"] != [f"lp_memory_span_t[{max_spans}]"]:
         raise ValueError("lp_tensor_desc_t spans array size must equal limits.max_spans.")
+    _validate_hw_desc_contract(spec)
 
 
 def load_plan_spec(spec_path: Path | None = None, *, root: Path | None = None) -> dict[str, Any]:
@@ -1545,6 +2281,2001 @@ def render_plan_contract_header(plan_spec: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# Phase 6 HWTileDesc Descriptor Contract Renderers -------------------------------------------------
+
+_DESC_GEN_BANNER = (
+    "DO NOT EDIT - generated by tools/gen_contracts.py from "
+    "spec/plan_contract.json (hw_tile_desc descriptor contract)."
+)
+_HWD_RPN_OP_NAMES = (
+    "const", "var", "add", "sub", "mul", "bit_and", "bit_or", "bit_xor",
+    "shl", "shr", "eq", "ne", "lt", "le", "gt", "ge", "and", "or", "not",
+    "select", "min", "max", "align_span", "udiv32", "umod32",
+    "dtype_is_8bit", "dtype_is_4bit", "dtype_is_out8_or_zero",
+)
+_HWD_RPN_OP_IDS = {name: idx for idx, name in enumerate(_HWD_RPN_OP_NAMES)}
+_HWD_RPN_ARITY = {
+    "const": 0, "var": 0,
+    "add": 2, "sub": 2, "mul": 2, "bit_and": 2, "bit_or": 2, "bit_xor": 2,
+    "shl": 2, "shr": 2, "eq": 2, "ne": 2, "lt": 2, "le": 2, "gt": 2, "ge": 2,
+    "and": 2, "or": 2, "not": 1, "select": 3, "min": 2, "max": 2,
+    "align_span": 2, "udiv32": 2, "umod32": 2,
+    "dtype_is_8bit": 1, "dtype_is_4bit": 1, "dtype_is_out8_or_zero": 1,
+}
+_HWD_ERR_IDS = {"EINVAL": 1, "EACCES": 2}
+
+
+def _hwd_py_literal(value: Any) -> str:
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if value is None:
+        return "None"
+    if isinstance(value, int):
+        return str(int(value))
+    if isinstance(value, str):
+        return repr(value)
+    if isinstance(value, (list, tuple)):
+        body = ", ".join(_hwd_py_literal(v) for v in value)
+        if len(value) == 1:
+            body += ","
+        return "(" + body + ")"
+    if isinstance(value, Mapping):
+        return "{" + ", ".join(
+            f"{_hwd_py_literal(k)}: {_hwd_py_literal(v)}" for k, v in value.items()
+        ) + "}"
+    raise TypeError(f"Unsupported Python literal for descriptor contract: {value!r}")
+
+
+def _hwd_py_rule_body(body: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "checks": tuple((c["id"], c["error"], c["expr"]) for c in body["checks"]),
+        "config_checks": tuple((c["id"], c["error"], c["expr"]) for c in body["config_checks"]),
+        "features": tuple((f["mask"], f["when"]) for f in body["features"]),
+        "operands": {
+            role: {
+                "when": op["when"],
+                "space": op["space"],
+                "offset": op["offset"],
+                "span": op["span"],
+                "align": op["align"],
+            }
+            for role, op in body["operands"].items()
+        },
+    }
+
+
+_HWD_PY_RUNTIME = r'''
+# Pack / Unpack Helpers ---------------------------------------------------------------------------
+
+_MASK64 = (1 << 64) - 1
+_HWD_FIELD_NAMES = HWD_FIELD_NAMES
+_HWD_ALL_BITFIELDS = {
+    **{f: HWD_BITFIELDS[f] for f in HWD_FIELD_NAMES},
+}
+_HWD_OPERAND_ROLES = ("in", "weight", "epi", "out", "in2", "lut")
+_HWD_DTYPE_INT8 = HWD_DTYPE_INT8
+_HWD_DTYPE_UINT8 = HWD_DTYPE_UINT8
+_HWD_DTYPE_INT4 = HWD_DTYPE_INT4
+_HWD_DTYPE_UINT4 = HWD_DTYPE_UINT4
+
+
+def _field_word_index(field: str) -> int:
+    if not isinstance(field, str) or field not in HWD_FIELD_INDEX:
+        raise ValueError(f"unknown HWD field {field!r}.")
+    return int(HWD_FIELD_INDEX[field])
+
+
+def _bitfield_spec(field: str, name: str, *, allow_reserved: bool = False) -> tuple[int, int, int, int, bool]:
+    word_idx = _field_word_index(field)
+    key = f"{field}.{name}"
+    if key not in HWD_BITFIELD_TABLE:
+        raise ValueError(f"unknown HWD bitfield {key!r}.")
+    w, shift, mask, reserved = HWD_BITFIELD_TABLE[key]
+    if int(w) != word_idx:
+        raise ValueError(f"internal bitfield table mismatch for {key!r}.")
+    if reserved and not allow_reserved:
+        raise ValueError(f"HWD bitfield {key!r} is reserved and cannot be accessed.")
+    return int(w), int(shift), int(mask), int(reserved), bool(reserved)
+
+
+def extract_bitfield(field: str, name: str, word: int) -> int:
+    """Extract one canonical/alias non-reserved bitfield from a 32-bit word."""
+    if isinstance(word, bool) or not isinstance(word, int):
+        raise ValueError(f"word must be an integer, got {word!r}.")
+    _w, shift, mask, _res, _reserved = _bitfield_spec(field, name)
+    return (int(word) >> shift) & mask
+
+
+def pack_bitfield(field: str, name: str, value: int) -> int:
+    """Return the masked/shifted contribution of one non-reserved bitfield."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"bitfield value must be an integer, got {value!r}.")
+    _w, shift, mask, _res, _reserved = _bitfield_spec(field, name)
+    if value < 0 or value > mask:
+        raise ValueError(f"{field}.{name}={value} does not fit in {mask.bit_length()} bit(s).")
+    return (int(value) & mask) << shift
+
+
+def _set_bitfield_in_word(field: str, word: int, name: str, value: int) -> int:
+    w_idx = _field_word_index(field)
+    del w_idx
+    _w, shift, mask, _res, _reserved = _bitfield_spec(field, name)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"bitfield value must be an integer, got {value!r}.")
+    if value < 0 or value > mask:
+        raise ValueError(f"{field}.{name}={value} does not fit in {mask.bit_length()} bit(s).")
+    return (int(word) & ~(mask << shift) | ((int(value) & mask) << shift)) & 0xFFFFFFFF
+
+
+def pack_field_word(field: str, values=None, **kwargs) -> int:
+    """Pack one 32-bit HWD word from bitfield values (canonical names preferred)."""
+    word_idx = _field_word_index(field)
+    del word_idx
+    merged = {}
+    if values is not None:
+        if not isinstance(values, Mapping):
+            raise ValueError("values must be a mapping of bitfield name to integer.")
+        merged.update(values)
+    for key, val in kwargs.items():
+        if key in merged:
+            raise ValueError(f"duplicate bitfield value for {field}.{key!r}.")
+        merged[key] = val
+    word = 0
+    for name, value in merged.items():
+        word = _set_bitfield_in_word(field, word, name, value)
+    return word & 0xFFFFFFFF
+
+
+def unpack_field_word(field: str, word: int) -> dict:
+    """Decode all non-reserved canonical and alias bitfields of one HWD word."""
+    _field_word_index(field)
+    if isinstance(word, bool) or not isinstance(word, int):
+        raise ValueError(f"word must be an integer, got {word!r}.")
+    out = {}
+    for entry in HWD_BITFIELDS.get(field, ()):
+        name, shift, _width, mask, reserved = entry
+        if not reserved:
+            out[name] = (int(word) >> int(shift)) & int(mask)
+    for entry in HWD_ALIASES.get(field, ()):
+        name, shift, _width, mask, _reserved = entry
+        out[name] = (int(word) >> int(shift)) & int(mask)
+    return out
+
+
+def pack_hwd_words(fields) -> tuple:
+    """Pack a mapping of field -> int|bitfield-mapping into 16 little-endian u32 words."""
+    if not isinstance(fields, Mapping):
+        raise ValueError("descriptor fields must be a mapping.")
+    words = [0] * 16
+    for field, val in fields.items():
+        word_idx = _field_word_index(field)
+        if isinstance(val, Mapping):
+            words[word_idx] = pack_field_word(field, val)
+        elif isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"{field} must be an integer word or bitfield mapping.")
+        elif val < 0 or val > 0xFFFFFFFF:
+            raise ValueError(f"{field}={val} does not fit in u32.")
+        else:
+            words[word_idx] = int(val)
+    return tuple(words)
+
+
+def unpack_hwd_words(raw) -> tuple:
+    """Unpack exact 64-byte descriptor bytes into 16 u32 words."""
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise TypeError("raw descriptor must be bytes-like.")
+    buf = bytes(raw)
+    if len(buf) != HWD_BYTES:
+        raise ValueError(f"HWTileDesc must be exactly {HWD_BYTES} bytes, got {len(buf)}.")
+    return struct.unpack("<16I", buf)
+
+
+def pack_hwd_bytes(words_or_fields) -> bytes:
+    """Pack 16 u32 words (or a field mapping) into exact 64 descriptor bytes."""
+    if isinstance(words_or_fields, Mapping):
+        words = pack_hwd_words(words_or_fields)
+    else:
+        words = tuple(words_or_fields)
+        if len(words) != 16:
+            raise ValueError(f"HWTileDesc requires 16 u32 words, got {len(words)}.")
+        for idx, val in enumerate(words):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 0xFFFFFFFF:
+                raise ValueError(f"descriptor word {idx}={val!r} does not fit in u32.")
+        words = tuple(int(v) for v in words)
+    return struct.pack("<16I", *words)
+
+
+def pack_addr_space_cfg(
+    in_space=0,
+    weight_space=0,
+    epi_space=0,
+    out_space=0,
+    in2_space=0,
+    lut_space=0,
+    irq_fence=0,
+    op_space_id=0,
+    desc_opcode=0,
+) -> int:
+    """Pack `addr_space_cfg` using the generated bitfield layout (reserved bits zero)."""
+    return pack_field_word(
+        "addr_space_cfg",
+        {
+            "in_space": in_space,
+            "weight_space": weight_space,
+            "epi_space": epi_space,
+            "out_space": out_space,
+            "in2_space": in2_space,
+            "lut_space": lut_space,
+            "irq_fence": 1 if irq_fence else 0,
+            "op_space_id": op_space_id,
+            "opcode": desc_opcode,
+        },
+    )
+
+
+def unpack_addr_space_cfg(word: int) -> dict:
+    return unpack_field_word("addr_space_cfg", word)
+
+
+def make_set_base_words(space_id: int, base_addr64: int, irq_fence=0) -> tuple:
+    """Build 16-word OP_SET_BASE pseudo-descriptor (`w1=lo32`, `w2=hi32`, `w15`)."""
+    if isinstance(space_id, bool) or not isinstance(space_id, int):
+        raise ValueError("space_id must be an integer.")
+    if space_id < 0 or space_id > HWD_MAX_SET_BASE_SPACE_ID:
+        raise ValueError(f"OP_SET_BASE space_id {space_id} out of range 0..{HWD_MAX_SET_BASE_SPACE_ID}.")
+    if isinstance(base_addr64, bool) or not isinstance(base_addr64, int):
+        raise ValueError("base_addr64 must be an integer.")
+    if base_addr64 < 0 or base_addr64 > _MASK64:
+        raise ValueError("base_addr64 does not fit in u64.")
+    words = [0] * 16
+    words[HWD_FIELD_WORDS["in_base"]] = base_addr64 & 0xFFFFFFFF
+    words[HWD_FIELD_WORDS["weight_base"]] = (base_addr64 >> 32) & 0xFFFFFFFF
+    words[HWD_FIELD_WORDS["addr_space_cfg"]] = pack_addr_space_cfg(
+        irq_fence=irq_fence,
+        op_space_id=space_id,
+        desc_opcode=HWD_DESC_OPCODE_OP_SET_BASE,
+    )
+    return tuple(words)
+
+
+def make_nop_fence_words(irq_fence=1) -> tuple:
+    """Build 16-word OP_NOP_FENCE pseudo-descriptor."""
+    words = [0] * 16
+    words[HWD_FIELD_WORDS["addr_space_cfg"]] = pack_addr_space_cfg(
+        irq_fence=irq_fence,
+        desc_opcode=HWD_DESC_OPCODE_OP_NOP_FENCE,
+    )
+    return tuple(words)
+
+
+# Reference Rule / Span / Feature Evaluator -------------------------------------------------------
+
+def _align_span(value: int, beat: int) -> int:
+    v = int(value) & _MASK64
+    b = int(beat) & 0xFFFFFFFF
+    if b <= 1 or v == 0:
+        return v
+    if (b & (b - 1)) == 0:
+        return ((v + b - 1) & ~(b - 1)) & _MASK64
+    if v <= 0xFFFFFFFF:
+        q = (((v - 1) & 0xFFFFFFFF) // b) + 1
+        return (q * b) & _MASK64
+    n = v - 1
+    d = b
+    q = 0
+    rem = 0
+    for bit in range(63, -1, -1):
+        rem = ((rem << 1) | ((n >> bit) & 1)) & _MASK64
+        if rem >= d:
+            rem -= d
+            q |= 1 << bit
+    return ((q + 1) * d) & _MASK64
+
+
+def _eval_expr(expr, env: Mapping) -> int:
+    if isinstance(expr, str):
+        return int(env[expr])
+    if isinstance(expr, int):
+        return int(expr)
+    op = expr[0]
+    vals = [_eval_expr(arg, env) for arg in expr[1:]]
+    if op == "add":
+        return (vals[0] + vals[1]) & _MASK64
+    if op == "sub":
+        return (vals[0] - vals[1]) & _MASK64
+    if op == "mul":
+        return (vals[0] * vals[1]) & _MASK64
+    if op == "bit_and":
+        return vals[0] & vals[1]
+    if op == "bit_or":
+        return vals[0] | vals[1]
+    if op == "bit_xor":
+        return vals[0] ^ vals[1]
+    if op == "shl":
+        sh = vals[1] & _MASK64
+        return 0 if sh >= 64 else ((vals[0] << sh) & _MASK64)
+    if op == "shr":
+        sh = vals[1] & _MASK64
+        return 0 if sh >= 64 else ((vals[0] & _MASK64) >> sh)
+    if op == "eq":
+        return 1 if vals[0] == vals[1] else 0
+    if op == "ne":
+        return 1 if vals[0] != vals[1] else 0
+    if op == "lt":
+        return 1 if vals[0] < vals[1] else 0
+    if op == "le":
+        return 1 if vals[0] <= vals[1] else 0
+    if op == "gt":
+        return 1 if vals[0] > vals[1] else 0
+    if op == "ge":
+        return 1 if vals[0] >= vals[1] else 0
+    if op == "and":
+        return 1 if (vals[0] != 0 and vals[1] != 0) else 0
+    if op == "or":
+        return 1 if (vals[0] != 0 or vals[1] != 0) else 0
+    if op == "not":
+        return 1 if vals[0] == 0 else 0
+    if op == "select":
+        return vals[1] if vals[0] != 0 else vals[2]
+    if op == "min":
+        return vals[0] if vals[0] < vals[1] else vals[1]
+    if op == "max":
+        return vals[0] if vals[0] > vals[1] else vals[1]
+    if op == "align_span":
+        return _align_span(vals[0], vals[1])
+    if op == "udiv32":
+        aa = vals[0] & 0xFFFFFFFF
+        bb = vals[1] & 0xFFFFFFFF
+        return (aa // bb) if bb else 0
+    if op == "umod32":
+        aa = vals[0] & 0xFFFFFFFF
+        bb = vals[1] & 0xFFFFFFFF
+        return (aa % bb) if bb else 0
+    if op == "dtype_is_8bit":
+        v = vals[0] & 0xFFFFFFFF
+        return 1 if v in (HWD_DTYPE_INT8, HWD_DTYPE_UINT8) else 0
+    if op == "dtype_is_4bit":
+        v = vals[0] & 0xFFFFFFFF
+        return 1 if v in (HWD_DTYPE_INT4, HWD_DTYPE_UINT4) else 0
+    if op == "dtype_is_out8_or_zero":
+        v = vals[0] & 0xFFFFFFFF
+        return 1 if v in (0, HWD_DTYPE_INT8, HWD_DTYPE_UINT8) else 0
+    raise ValueError(f"unknown generated expression op {op!r}.")
+
+
+def _coerce_words(desc) -> tuple:
+    if isinstance(desc, Mapping):
+        return pack_hwd_words(desc)
+    if isinstance(desc, (bytes, bytearray, memoryview)):
+        return unpack_hwd_words(desc)
+    if isinstance(desc, (tuple, list)):
+        if len(desc) != 16:
+            raise ValueError(f"descriptor word sequence must have 16 entries, got {len(desc)}.")
+        words = []
+        for idx, val in enumerate(desc):
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > 0xFFFFFFFF:
+                raise ValueError(f"descriptor word {idx}={val!r} does not fit in u32.")
+            words.append(int(val))
+        return tuple(words)
+    raise TypeError("descriptor must be bytes, a 16-word sequence, or a field mapping.")
+
+
+def _hwd_build_env(
+    words: tuple,
+    *,
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    simd_k: int,
+    lanes_n: int,
+    dma_bytes: int,
+    feature_mask: int,
+    dtype_mask: int,
+    onchip_bytes: int,
+) -> dict:
+    env = {}
+    for name, word_idx, _offset, _width_bytes in HWD_FIELDS:
+        env[name] = int(words[word_idx])
+    for key, entry in HWD_BITFIELD_TABLE.items():
+        _word, shift, mask, _reserved = entry
+        field = key.split(".", 1)[0]
+        env[key] = (int(words[HWD_FIELD_INDEX[field]]) >> int(shift)) & int(mask)
+    env.update(
+        {
+            "tm": int(tile_m) & _MASK64,
+            "tn": int(tile_n) & _MASK64,
+            "tk": int(tile_k) & _MASK64,
+            "simd_k": int(simd_k) & _MASK64,
+            "lanes": int(lanes_n) & _MASK64,
+            "dma_b": int(dma_bytes) & _MASK64,
+            "feature_mask": int(feature_mask) & _MASK64,
+            "dtype_mask": int(dtype_mask) & _MASK64,
+            "onchip_bytes": int(onchip_bytes) & _MASK64,
+        }
+    )
+    env.update(HWD_CONSTANTS)
+    for name, expr in HWD_DERIVED:
+        env[name] = _eval_expr(expr, env) & _MASK64
+    return env
+
+
+@dataclass(frozen=True)
+class HwdOperandResult:
+    used: bool = False
+    space: int = 0
+    offset: int = 0
+    span: int = 0
+    align: int = 0
+
+
+@dataclass(frozen=True)
+class HwdEvalResult:
+    ok: bool
+    error: "str | None"
+    error_id: "str | None"
+    selected_desc_opcode: "str | None"
+    selected_op_mode: "str | None"
+    selected_op_mode_code: "int | None"
+    selected_submode: "str | None"
+    selected_submode_code: "int | None"
+    required_features: int
+    used_space_mask: int
+    min_space_bytes: tuple
+    operands: dict
+
+
+def _empty_operands() -> dict:
+    return {role: HwdOperandResult() for role in _HWD_OPERAND_ROLES}
+
+
+def _fail_result(
+    error: str,
+    error_id: str,
+    *,
+    selected_desc_opcode=None,
+    selected_op_mode=None,
+    selected_op_mode_code=None,
+    selected_submode=None,
+    selected_submode_code=None,
+    required_features: int = 0,
+) -> HwdEvalResult:
+    return HwdEvalResult(
+        ok=False,
+        error=error,
+        error_id=error_id,
+        selected_desc_opcode=selected_desc_opcode,
+        selected_op_mode=selected_op_mode,
+        selected_op_mode_code=selected_op_mode_code,
+        selected_submode=selected_submode,
+        selected_submode_code=selected_submode_code,
+        required_features=int(required_features),
+        used_space_mask=0,
+        min_space_bytes=(0,) * 8,
+        operands=_empty_operands(),
+    )
+
+
+def evaluate_descriptor(
+    desc,
+    *,
+    tile_m: int = 16,
+    tile_n: int = 16,
+    tile_k: int = 16,
+    simd_k: int = 8,
+    lanes_n: int = 8,
+    dma_bytes: int = 16,
+    feature_mask: int = HWD_FEATURE_FULL,
+    dtype_mask: int = 0x3FE,
+    onchip_bytes: int = 0,
+    check_config: bool = True,
+) -> HwdEvalResult:
+    """Evaluate closed HWTileDesc validation/feature/span/accounting rules."""
+    words = _coerce_words(desc)
+    env = _hwd_build_env(
+        words,
+        tile_m=tile_m,
+        tile_n=tile_n,
+        tile_k=tile_k,
+        simd_k=simd_k,
+        lanes_n=lanes_n,
+        dma_bytes=dma_bytes,
+        feature_mask=feature_mask,
+        dtype_mask=dtype_mask,
+        onchip_bytes=onchip_bytes,
+    )
+    desc_code = extract_bitfield("addr_space_cfg", "opcode", words[15])
+    desc_rule = HWD_DESC_OP_BY_CODE.get(desc_code)
+    if desc_rule is None:
+        return _fail_result("EINVAL", "unknown_desc_opcode")
+    desc_name = desc_rule["name"]
+    for cid, err, expr in desc_rule["checks"]:
+        if _eval_expr(expr, env) == 0:
+            return _fail_result(err, cid, selected_desc_opcode=desc_name)
+
+    required = 0
+
+    def apply_features(rule) -> None:
+        nonlocal required
+        for mask_name, when in rule["features"]:
+            if when is None or _eval_expr(when, env) != 0:
+                required |= int(HWD_FEATURES[mask_name])
+
+    apply_features(desc_rule)
+    op_rule = None
+    sub_rule = None
+    op_name = None
+    op_code = None
+    sub_name = None
+    sub_code = None
+    if desc_code == HWD_DESC_OPCODE_TILE:
+        op_code = extract_bitfield("flags", "op_mode", words[0])
+        op_rule = HWD_HW_OP_BY_CODE.get(op_code)
+        if op_rule is None:
+            return _fail_result(
+                "EINVAL", "unknown_hw_op_mode", selected_desc_opcode=desc_name,
+                required_features=required,
+            )
+        op_name = op_rule["name"]
+        if op_rule["submodes"]:
+            selector = extract_bitfield("window_cfg", "aux", words[12]) & 0xFF
+            sub_rule = HWD_DMA_SUBMODE_BY_CODE.get(selector)
+            if sub_rule is None:
+                return _fail_result(
+                    "EINVAL", "unknown_dma_submode", selected_desc_opcode=desc_name,
+                    selected_op_mode=op_name, selected_op_mode_code=op_code,
+                    required_features=required,
+                )
+            sub_name = sub_rule["name"]
+            sub_code = sub_rule["code"]
+        for cid, err, expr in op_rule["checks"]:
+            if _eval_expr(expr, env) == 0:
+                return _fail_result(
+                    err, cid, selected_desc_opcode=desc_name,
+                    selected_op_mode=op_name, selected_op_mode_code=op_code,
+                    selected_submode=sub_name, selected_submode_code=sub_code,
+                    required_features=required,
+                )
+        if sub_rule is not None:
+            for cid, err, expr in sub_rule["checks"]:
+                if _eval_expr(expr, env) == 0:
+                    return _fail_result(
+                        err, cid, selected_desc_opcode=desc_name,
+                        selected_op_mode=op_name, selected_op_mode_code=op_code,
+                        selected_submode=sub_name, selected_submode_code=sub_code,
+                        required_features=required,
+                    )
+        apply_features(op_rule)
+        if sub_rule is not None:
+            apply_features(sub_rule)
+    if (required & int(feature_mask)) != required:
+        return _fail_result(
+            "EINVAL", "feature_mask_mismatch", selected_desc_opcode=desc_name,
+            selected_op_mode=op_name, selected_op_mode_code=op_code,
+            selected_submode=sub_name, selected_submode_code=sub_code,
+            required_features=required,
+        )
+    if check_config:
+        for cid, err, expr in desc_rule["config_checks"]:
+            if _eval_expr(expr, env) == 0:
+                return _fail_result(
+                    err, cid, selected_desc_opcode=desc_name,
+                    selected_op_mode=op_name, selected_op_mode_code=op_code,
+                    selected_submode=sub_name, selected_submode_code=sub_code,
+                    required_features=required,
+                )
+        if op_rule is not None:
+            for cid, err, expr in op_rule["config_checks"]:
+                if _eval_expr(expr, env) == 0:
+                    return _fail_result(
+                        err, cid, selected_desc_opcode=desc_name,
+                        selected_op_mode=op_name, selected_op_mode_code=op_code,
+                        selected_submode=sub_name, selected_submode_code=sub_code,
+                        required_features=required,
+                    )
+        if sub_rule is not None:
+            for cid, err, expr in sub_rule["config_checks"]:
+                if _eval_expr(expr, env) == 0:
+                    return _fail_result(
+                        err, cid, selected_desc_opcode=desc_name,
+                        selected_op_mode=op_name, selected_op_mode_code=op_code,
+                        selected_submode=sub_name, selected_submode_code=sub_code,
+                        required_features=required,
+                    )
+    ops = _empty_operands()
+    used_mask = 0
+    min_space_bytes = [0] * 8
+    if desc_code == HWD_DESC_OPCODE_TILE:
+        merged_operands = dict(op_rule["operands"])
+        if sub_rule is not None:
+            merged_operands.update(sub_rule["operands"])
+        for role in _HWD_OPERAND_ROLES:
+            orule = merged_operands.get(role)
+            if orule is None:
+                continue
+            if orule["when"] is not None and _eval_expr(orule["when"], env) == 0:
+                continue
+            space_val = int(_eval_expr(orule["space"], env)) & 0xFF
+            offset_val = int(_eval_expr(orule["offset"], env)) & 0xFFFFFFFF
+            span_val = int(_eval_expr(orule["span"], env)) & _MASK64
+            align_val = int(_eval_expr(orule["align"], env)) & _MASK64
+            ops[role] = HwdOperandResult(True, space_val, offset_val, span_val, align_val)
+        acct = HWD_ACCOUNTING
+        for role in _HWD_OPERAND_ROLES:
+            o = ops[role]
+            if not o.used:
+                continue
+            if o.space == int(acct["raw_space"]):
+                return _fail_result(
+                    acct["errors"]["raw_space"], f"account_{role}_raw_space",
+                    selected_desc_opcode=desc_name,
+                    selected_op_mode=op_name, selected_op_mode_code=op_code,
+                    selected_submode=sub_name, selected_submode_code=sub_code,
+                    required_features=required,
+                )
+            if o.span > (_MASK64 - o.offset):
+                return _fail_result(
+                    acct["errors"]["overflow"], f"account_{role}_overflow",
+                    selected_desc_opcode=desc_name,
+                    selected_op_mode=op_name, selected_op_mode_code=op_code,
+                    selected_submode=sub_name, selected_submode_code=sub_code,
+                    required_features=required,
+                )
+            end = o.offset + o.span
+            if o.space == int(acct["onchip_space"]):
+                if int(onchip_bytes) == 0 or end > (int(onchip_bytes) & _MASK64):
+                    return _fail_result(
+                        acct["errors"]["onchip_overflow"], f"account_{role}_onchip_overflow",
+                        selected_desc_opcode=desc_name,
+                        selected_op_mode=op_name, selected_op_mode_code=op_code,
+                        selected_submode=sub_name, selected_submode_code=sub_code,
+                        required_features=required,
+                    )
+            elif o.space > int(acct["bindable_space_max"]):
+                return _fail_result(
+                    acct["errors"]["bad_space"], f"account_{role}_bad_space",
+                    selected_desc_opcode=desc_name,
+                    selected_op_mode=op_name, selected_op_mode_code=op_code,
+                    selected_submode=sub_name, selected_submode_code=sub_code,
+                    required_features=required,
+                )
+            else:
+                used_mask |= 1 << o.space
+                if end > min_space_bytes[o.space]:
+                    min_space_bytes[o.space] = end
+    return HwdEvalResult(
+        ok=True,
+        error=None,
+        error_id=None,
+        selected_desc_opcode=desc_name,
+        selected_op_mode=op_name,
+        selected_op_mode_code=op_code,
+        selected_submode=sub_name,
+        selected_submode_code=sub_code,
+        required_features=required,
+        used_space_mask=used_mask,
+        min_space_bytes=tuple(min_space_bytes),
+        operands=ops,
+    )
+'''
+
+
+def render_hw_desc_python_module(
+    cap_spec: Mapping[str, Any],
+    plan_spec: Mapping[str, Any],
+) -> str:
+    """Render `compiler/_hw_desc_contract_gen.py` from validated capability + plan specs."""
+    validate_plan_spec(plan_spec)
+    model = _hwd_build_model(plan_spec, cap_spec)
+    fields = model["fields"]
+    bitfields = model["bitfields"]
+    aliases = model["aliases"]
+    enums = model["enums"]
+
+    lines: list[str] = [
+        "#",
+        "# This file is part of LiteNPU.",
+        "#",
+        "# Copyright (c) 2026 LiteNPU Contributors",
+        "# SPDX-License-Identifier: BSD-2-Clause",
+        "#",
+        f"# {_DESC_GEN_BANNER}",
+        "#",
+        "",
+        '"""Generated HWTileDesc descriptor contract: fields, bitfields, pack helpers, and closed rule evaluator."""',
+        "",
+        "from __future__ import annotations",
+        "",
+        "from dataclasses import dataclass",
+        "import struct",
+        "from typing import Mapping",
+        "",
+        f"HWD_CONTRACT_SCHEMA_VERSION = {model['schema_version']}",
+        f"HWD_BYTES = {model['bytes']}",
+        f"HWD_WORD_BYTES = {model['word_bytes']}",
+        f"HWD_WORD_COUNT = {len(fields)}",
+        f"HWD_FIELD_NAMES = {_hwd_py_literal(model['field_names'])}",
+        f"HWD_FIELDS = {_hwd_py_literal(tuple((f['name'], f['word'], f['offset'], f['width_bytes']) for f in fields))}",
+        f"HWD_FIELD_INDEX = {_hwd_py_literal({f['name']: f['word'] for f in fields})}",
+        f"HWD_FIELD_OFFSETS = {_hwd_py_literal({f['name']: f['offset'] for f in fields})}",
+        f"HWD_FIELD_WORDS = {_hwd_py_literal({f['name']: f['word'] for f in fields})}",
+    ]
+    for f in fields:
+        up = f["name"].upper()
+        lines.append(f"HWD_FIELD_{up}_WORD = {int(f['word'])}")
+        lines.append(f"HWD_FIELD_{up}_OFFSET = {int(f['offset'])}")
+    lines.append("")
+    bf_py = {}
+    alias_py = {}
+    bf_table = {}
+    reserved_py = {}
+    for f in model["field_names"]:
+        word_idx = model["field_index"][f]
+        canon = []
+        for b in bitfields[f]:
+            wm = (1 << int(b["width"])) - 1
+            canon.append((b["name"], b["shift"], b["width"], wm, bool(b["reserved"])))
+            bf_table[f"{f}.{b['name']}"] = (word_idx, b["shift"], wm, bool(b["reserved"]))
+            up_f, up_b = f.upper(), b["name"].upper()
+            lines.append(f"HWD_{up_f}_{up_b}_SHIFT = {int(b['shift'])}")
+            lines.append(f"HWD_{up_f}_{up_b}_WIDTH = {int(b['width'])}")
+            lines.append(f"HWD_{up_f}_{up_b}_MASK = {int(wm)}")
+        al = []
+        for a in aliases[f]:
+            wm = (1 << int(a["width"])) - 1
+            al.append((a["name"], a["shift"], a["width"], wm, False))
+            bf_table[f"{f}.{a['name']}"] = (word_idx, a["shift"], wm, False)
+            up_f, up_a = f.upper(), a["name"].upper()
+            lines.append(f"HWD_{up_f}_{up_a}_SHIFT = {int(a['shift'])}")
+            lines.append(f"HWD_{up_f}_{up_a}_WIDTH = {int(a['width'])}")
+            lines.append(f"HWD_{up_f}_{up_a}_MASK = {int(wm)}")
+        lines.append(f"HWD_{f.upper()}_RESERVED_MASK = {int(model['reserved_masks'].get(f, 0))}")
+        bf_py[f] = tuple(canon)
+        alias_py[f] = tuple(al)
+        reserved_py[f] = int(model["reserved_masks"].get(f, 0))
+    lines += [
+        "",
+        f"HWD_BITFIELDS = {_hwd_py_literal(bf_py)}",
+        f"HWD_ALIASES = {_hwd_py_literal(alias_py)}",
+        f"HWD_BITFIELD_TABLE = {_hwd_py_literal(bf_table)}",
+        f"HWD_RESERVED_MASKS = {_hwd_py_literal(reserved_py)}",
+        "",
+        "# Closed Enums ------------------------------------------------------------------------------------",
+    ]
+    enum_constants = {
+        "hw_op_mode": "HWD_OP_MODE",
+        "dma_op_submode": "HWD_DMA_SUBMODE",
+        "dtype": "HWD_DTYPE",
+        "addr_space": "HWD_SPACE",
+        "desc_opcode": "HWD_DESC_OPCODE",
+    }
+    for enum_name, prefix in enum_constants.items():
+        vals = enums[enum_name]
+        for key, val in vals.items():
+            lines.append(f"{prefix}_{key} = {int(val)}")
+        lines.append(f"{prefix}S = {_hwd_py_literal(dict(vals))}")
+    lines += [
+        "",
+        "# Capability / Plan Constants ---------------------------------------------------------------------",
+    ]
+    for name in _HWD_FEATURE_NAMES:
+        lines.append(f"HWD_FEAT_{name} = {int(model['feature_masks'][name])}")
+    for name, val in model["feature_masks"].items():
+        if name not in _HWD_FEATURE_NAMES:
+            lines.append(f"HWD_FEAT_BIT_{name} = {int(val)}")
+    lines.append(
+        "HWD_FEATURES = {"
+        + ", ".join(f"{name!r}: {int(model['feature_masks'][name])}" for name in _HWD_FEATURE_NAMES)
+        + "}"
+    )
+    lines.append(
+        f"HWD_FEATURE_FULL = {int(sum(int(model['feature_masks'][n]) for n in _HWD_FEATURE_NAMES if n != 'CORE_BASE'))}"
+    )
+    for name, val in model["plan_constants"].items():
+        lines.append(f"HWD_{name} = {int(val)}")
+    for name, val in model["cap_constants"].items():
+        lines.append(f"HWD_{name} = {int(val)}")
+    const_map = {**model["plan_constants"], **model["cap_constants"]}
+    lines.append(f"HWD_CONSTANTS = {_hwd_py_literal(const_map)}")
+    lines += [
+        "HWD_ERROR_EINVAL = 'EINVAL'",
+        "HWD_ERROR_EACCES = 'EACCES'",
+        f"HWD_ACCOUNTING = {_hwd_py_literal(model['accounting'])}",
+        "",
+        "# Closed Rule Tables (normalized expressions: str=var, int=const, tuple=(op, args...)) ------------",
+        f"HWD_DERIVED = {_hwd_py_literal(tuple(model['derived']))}",
+    ]
+    desc_rules_py = {}
+    for name, rule in model["desc_ops"].items():
+        body = _hwd_py_rule_body(rule)
+        body.update({"name": name, "code": int(rule["code"])})
+        # Preserve readable order: name/code then checks/config/features/operands
+        desc_rules_py[name] = {
+            "name": name,
+            "code": int(rule["code"]),
+            "checks": body["checks"],
+            "config_checks": body["config_checks"],
+            "features": body["features"],
+            "operands": body["operands"],
+        }
+    hw_rules_py = {}
+    for name, rule in model["hw_ops"].items():
+        body = _hwd_py_rule_body(rule)
+        entry = {
+            "name": name,
+            "code": int(rule["op_mode_code"]),
+            "checks": body["checks"],
+            "config_checks": body["config_checks"],
+            "features": body["features"],
+            "operands": body["operands"],
+            "submodes": {},
+        }
+        for sub_name, sub in rule.get("submodes", {}).items():
+            sbody = _hwd_py_rule_body(sub)
+            entry["submodes"][sub_name] = {
+                "name": sub_name,
+                "code": int(sub["code"]),
+                "checks": sbody["checks"],
+                "config_checks": sbody["config_checks"],
+                "features": sbody["features"],
+                "operands": sbody["operands"],
+            }
+        hw_rules_py[name] = entry
+    lines.append(f"HWD_DESC_OP_RULES = {_hwd_py_literal(desc_rules_py)}")
+    lines.append(f"HWD_HW_OP_RULES = {_hwd_py_literal(hw_rules_py)}")
+    lines.append(
+        "HWD_DESC_OP_BY_CODE = {"
+        + ", ".join(f"{int(r['code'])}: HWD_DESC_OP_RULES[{name!r}]" for name, r in desc_rules_py.items())
+        + "}"
+    )
+    lines.append(
+        "HWD_HW_OP_BY_CODE = {"
+        + ", ".join(f"{int(r['code'])}: HWD_HW_OP_RULES[{name!r}]" for name, r in hw_rules_py.items())
+        + "}"
+    )
+    dma_subs = hw_rules_py.get("DMA_2D_OP", {}).get("submodes", {})
+    lines.append(
+        "HWD_DMA_SUBMODE_BY_CODE = {"
+        + ", ".join(f"{int(r['code'])}: HWD_HW_OP_RULES['DMA_2D_OP']['submodes'][{name!r}]" for name, r in dma_subs.items())
+        + "}"
+    )
+    lines += ["", _HWD_PY_RUNTIME, "", "__all__ = [name for name in globals() if name.isupper() or callable(globals()[name])]", ""]
+    return "\n".join(lines)
+
+
+# C Header Renderer --------------------------------------------------------------------------------
+
+_HWD_C_RUNTIME = r'''
+static inline uint64_t lp_hwd_align_span(uint64_t v, uint32_t beat)
+{
+    uint32_t q;
+    uint64_t rem;
+    int bit;
+    uint64_t n;
+    uint64_t d;
+    uint64_t quot;
+
+    if (beat <= 1u || v == 0ULL) {
+        return v;
+    }
+    if ((beat & (beat - 1u)) == 0u) {
+        return (v + (uint64_t)(beat - 1u)) & ~((uint64_t)(beat - 1u));
+    }
+    if (v <= (uint64_t)UINT32_MAX) {
+        q = (((uint32_t)v - 1u) / beat) + 1u;
+        return (uint64_t)q * (uint64_t)beat;
+    }
+    n = v - 1ULL;
+    d = (uint64_t)beat;
+    quot = 0ULL;
+    rem = 0ULL;
+    for (bit = 63; bit >= 0; --bit) {
+        rem = (rem << 1) | ((n >> (unsigned)bit) & 1ULL);
+        if (rem >= d) {
+            rem -= d;
+            quot |= (1ULL << (unsigned)bit);
+        }
+    }
+    return (quot + 1ULL) * d;
+}
+
+static inline uint64_t lp_hwd_eval_rpn(
+    const lp_hwd_rpn_t *prog,
+    lp_hwd_expr_ref_t ref,
+    const uint64_t *vars,
+    uint64_t *out)
+{
+    uint64_t stack[LP_HWD_RPN_STACK_MAX + 1u];
+    uint32_t sp = 0u;
+    uint32_t i;
+
+    for (i = 0u; i < (uint32_t)ref.count; ++i) {
+        const lp_hwd_rpn_t ins = prog[(uint32_t)ref.start + i];
+        uint64_t a;
+        uint64_t b;
+        uint64_t c;
+        switch (ins.op) {
+        case LP_HWD_RPN_CONST:
+            stack[sp++] = ins.imm;
+            break;
+        case LP_HWD_RPN_VAR:
+            stack[sp++] = vars[ins.a];
+            break;
+        case LP_HWD_RPN_ADD:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = a + b;
+            break;
+        case LP_HWD_RPN_SUB:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = a - b;
+            break;
+        case LP_HWD_RPN_MUL:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = a * b;
+            break;
+        case LP_HWD_RPN_BIT_AND:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = a & b;
+            break;
+        case LP_HWD_RPN_BIT_OR:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = a | b;
+            break;
+        case LP_HWD_RPN_BIT_XOR:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = a ^ b;
+            break;
+        case LP_HWD_RPN_SHL:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (b >= 64ULL) ? 0ULL : (a << (unsigned)b);
+            break;
+        case LP_HWD_RPN_SHR:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (b >= 64ULL) ? 0ULL : (a >> (unsigned)b);
+            break;
+        case LP_HWD_RPN_EQ:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a == b) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_NE:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a != b) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_LT:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a < b) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_LE:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a <= b) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_GT:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a > b) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_GE:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a >= b) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_AND:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = ((a != 0ULL) && (b != 0ULL)) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_OR:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = ((a != 0ULL) || (b != 0ULL)) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_NOT:
+            a = stack[--sp];
+            stack[sp++] = (a == 0ULL) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_SELECT:
+            c = stack[--sp]; b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a != 0ULL) ? b : c;
+            break;
+        case LP_HWD_RPN_MIN:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a < b) ? a : b;
+            break;
+        case LP_HWD_RPN_MAX:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = (a > b) ? a : b;
+            break;
+        case LP_HWD_RPN_ALIGN_SPAN:
+            b = stack[--sp]; a = stack[--sp];
+            stack[sp++] = lp_hwd_align_span(a, (uint32_t)b);
+            break;
+        case LP_HWD_RPN_UDIV32:
+            b = stack[--sp]; a = stack[--sp];
+            {
+                uint32_t aa = (uint32_t)a;
+                uint32_t bb = (uint32_t)b;
+                stack[sp++] = (bb == 0u) ? 0ULL : (uint64_t)(aa / bb);
+            }
+            break;
+        case LP_HWD_RPN_UMOD32:
+            b = stack[--sp]; a = stack[--sp];
+            {
+                uint32_t aa = (uint32_t)a;
+                uint32_t bb = (uint32_t)b;
+                stack[sp++] = (bb == 0u) ? 0ULL : (uint64_t)(aa % bb);
+            }
+            break;
+        case LP_HWD_RPN_DTYPE_IS_8BIT:
+            a = (uint32_t)stack[--sp];
+            stack[sp++] = ((a == (uint64_t)LP_HWD_DTYPE_INT8) ||
+                           (a == (uint64_t)LP_HWD_DTYPE_UINT8)) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_DTYPE_IS_4BIT:
+            a = (uint32_t)stack[--sp];
+            stack[sp++] = ((a == (uint64_t)LP_HWD_DTYPE_INT4) ||
+                           (a == (uint64_t)LP_HWD_DTYPE_UINT4)) ? 1ULL : 0ULL;
+            break;
+        case LP_HWD_RPN_DTYPE_IS_OUT8_OR_ZERO:
+            a = (uint32_t)stack[--sp];
+            stack[sp++] = ((a == 0u) || (a == (uint64_t)LP_HWD_DTYPE_INT8) ||
+                           (a == (uint64_t)LP_HWD_DTYPE_UINT8)) ? 1ULL : 0ULL;
+            break;
+        default:
+            stack[sp++] = 0ULL;
+            break;
+        }
+    }
+    *out = (sp > 0u) ? stack[sp - 1u] : 0ULL;
+    return *out;
+}
+
+static inline const lp_hwd_rule_t *lp_hwd_find_desc_rule(uint32_t desc_opcode)
+{
+    uint32_t i;
+    for (i = 0u; i < LP_HWD_DESC_RULE_COUNT; ++i) {
+        if ((uint32_t)lp_hwd_desc_rules[i].desc_opcode == desc_opcode) {
+            return &lp_hwd_desc_rules[i];
+        }
+    }
+    return (const lp_hwd_rule_t *)0;
+}
+
+static inline const lp_hwd_rule_t *lp_hwd_find_op_rule(uint32_t op_mode, uint32_t submode)
+{
+    uint32_t i;
+    for (i = 0u; i < LP_HWD_OP_RULE_COUNT; ++i) {
+        const lp_hwd_rule_t *r = &lp_hwd_op_rules[i];
+        if ((uint32_t)r->op_mode != op_mode) {
+            continue;
+        }
+        if ((uint32_t)r->submode == submode || (uint32_t)r->submode == 0xFFu) {
+            return r;
+        }
+    }
+    return (const lp_hwd_rule_t *)0;
+}
+
+static inline int lp_hwd_rule_check_pass(
+    const lp_hwd_check_t *checks,
+    uint32_t count,
+    const uint64_t *vars,
+    int *err_out)
+{
+    uint32_t i;
+    for (i = 0u; i < count; ++i) {
+        uint64_t value = 0ULL;
+        (void)lp_hwd_eval_rpn(lp_hwd_rpn_program, checks[i].expr, vars, &value);
+        if (value == 0ULL) {
+            *err_out = (int)checks[i].error;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static inline void lp_hwd_rule_features(
+    const lp_hwd_feature_rule_t *features,
+    uint32_t count,
+    const uint64_t *vars,
+    uint32_t *mask_io)
+{
+    uint32_t i;
+    for (i = 0u; i < count; ++i) {
+        uint64_t when = 1ULL;
+        if (features[i].when.count != 0u) {
+            (void)lp_hwd_eval_rpn(lp_hwd_rpn_program, features[i].when, vars, &when);
+        }
+        if (when != 0ULL) {
+            *mask_io |= (uint32_t)features[i].mask;
+        }
+    }
+}
+
+static inline void lp_hwd_result_clear(lp_hwd_eval_result_t *out)
+{
+    uint32_t i;
+    out->error_code = LP_HWD_RULE_OK;
+    out->selected_desc_opcode = -1;
+    out->selected_op_mode = -1;
+    out->selected_submode = -1;
+    out->required_features = 0u;
+    out->used_space_mask = 0u;
+    out->used_operands = 0u;
+    for (i = 0u; i < 6u; ++i) {
+        out->operand_space[i] = 0u;
+        out->operand_offset[i] = 0ULL;
+        out->operand_span[i] = 0ULL;
+        out->operand_align[i] = 0ULL;
+    }
+    for (i = 0u; i < 8u; ++i) {
+        out->min_space_bytes[i] = 0ULL;
+    }
+}
+
+static inline void lp_hwd_result_clear_account(lp_hwd_eval_result_t *out)
+{
+    uint32_t i;
+    out->used_space_mask = 0u;
+    out->used_operands = 0u;
+    for (i = 0u; i < 6u; ++i) {
+        out->operand_space[i] = 0u;
+        out->operand_offset[i] = 0ULL;
+        out->operand_span[i] = 0ULL;
+        out->operand_align[i] = 0ULL;
+    }
+    for (i = 0u; i < 8u; ++i) {
+        out->min_space_bytes[i] = 0ULL;
+    }
+}
+
+static inline int lp_hwd_eval_desc_ex(
+    const uint32_t *words,
+    const lp_hwd_eval_inputs_t *in,
+    lp_hwd_eval_result_t *out,
+    uint32_t eval_flags)
+{
+    uint64_t vars[LP_HWD_VAR_COUNT];
+    uint32_t i;
+    uint32_t desc_code;
+    const lp_hwd_rule_t *desc_rule;
+    const lp_hwd_rule_t *op_rule = (const lp_hwd_rule_t *)0;
+    uint32_t selected_op_mode = 0xFFFFFFFFu;
+    uint32_t selected_submode = 0xFFFFFFFFu;
+    uint32_t required = 0u;
+    int err = LP_HWD_RULE_OK;
+    const lp_hwd_operand_rule_t *op_operands = (const lp_hwd_operand_rule_t *)0;
+    uint32_t op_operand_count = 0u;
+    uint64_t operand_present[6];
+
+    if (words == (const uint32_t *)0 || in == (const lp_hwd_eval_inputs_t *)0 ||
+        out == (lp_hwd_eval_result_t *)0) {
+        return LP_HWD_RULE_ERR_EINVAL;
+    }
+    lp_hwd_result_clear(out);
+
+    for (i = 0u; i < LP_HWD_VAR_COUNT; ++i) {
+        const lp_hwd_var_t *vd = &lp_hwd_vars[i];
+        uint64_t value = 0ULL;
+        switch (vd->kind) {
+        case LP_HWD_VAR_WORD:
+            value = (uint64_t)words[vd->word_idx];
+            break;
+        case LP_HWD_VAR_BITFIELD:
+            value = (uint64_t)((words[vd->word_idx] >> vd->shift) & vd->mask);
+            break;
+        case LP_HWD_VAR_INPUT:
+            switch (vd->input_idx) {
+            case LP_HWD_INPUT_TM: value = (uint64_t)in->tile_m; break;
+            case LP_HWD_INPUT_TN: value = (uint64_t)in->tile_n; break;
+            case LP_HWD_INPUT_TK: value = (uint64_t)in->tile_k; break;
+            case LP_HWD_INPUT_SIMD_K: value = (uint64_t)in->simd_k; break;
+            case LP_HWD_INPUT_LANES: value = (uint64_t)in->lanes_n; break;
+            case LP_HWD_INPUT_DMA_B: value = (uint64_t)in->dma_bytes; break;
+            case LP_HWD_INPUT_FEATURE_MASK: value = (uint64_t)in->feature_mask; break;
+            case LP_HWD_INPUT_DTYPE_MASK: value = (uint64_t)in->dtype_mask; break;
+            case LP_HWD_INPUT_ONCHIP_BYTES: value = (uint64_t)in->onchip_bytes; break;
+            default: value = 0ULL; break;
+            }
+            break;
+        case LP_HWD_VAR_CONST:
+            value = vd->value;
+            break;
+        case LP_HWD_VAR_DERIVED:
+            (void)lp_hwd_eval_rpn(lp_hwd_rpn_program, lp_hwd_derived_exprs[vd->expr_idx], vars, &value);
+            break;
+        default:
+            value = 0ULL;
+            break;
+        }
+        vars[i] = value;
+    }
+
+    desc_code = lp_hwd_get_addr_space_cfg_opcode(words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD]);
+    desc_rule = lp_hwd_find_desc_rule(desc_code);
+    if (desc_rule == (const lp_hwd_rule_t *)0) {
+        out->error_code = LP_HWD_RULE_ERR_EINVAL;
+        return out->error_code;
+    }
+    out->selected_desc_opcode = (int32_t)desc_code;
+    if (!lp_hwd_rule_check_pass(&lp_hwd_checks[desc_rule->check_start],
+                                 desc_rule->check_count, vars, &err)) {
+        out->error_code = err;
+        return err;
+    }
+    lp_hwd_rule_features(&lp_hwd_features[desc_rule->feature_start],
+                         desc_rule->feature_count, vars, &required);
+    out->required_features = required;
+    if (desc_code == (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
+        uint32_t op_mode = lp_hwd_get_flags_op_mode(words[LP_HWD_FIELD_FLAGS_WORD]);
+        uint32_t submode = 0xFFFFFFFFu;
+        selected_op_mode = op_mode;
+        if (op_mode == (uint32_t)LP_HWD_OP_MODE_DMA_2D_OP) {
+            submode = lp_hwd_get_window_cfg_aux(words[LP_HWD_FIELD_WINDOW_CFG_WORD]) & 0xFFu;
+            selected_submode = submode;
+        }
+        op_rule = lp_hwd_find_op_rule(op_mode, submode);
+        if (op_rule == (const lp_hwd_rule_t *)0) {
+            out->error_code = LP_HWD_RULE_ERR_EINVAL;
+            return out->error_code;
+        }
+        out->selected_op_mode = (int32_t)selected_op_mode;
+        out->selected_submode = (selected_submode == 0xFFFFFFFFu) ? -1 : (int32_t)selected_submode;
+        if (!lp_hwd_rule_check_pass(&lp_hwd_checks[op_rule->check_start],
+                                     op_rule->check_count, vars, &err)) {
+            out->error_code = err;
+            return err;
+        }
+        lp_hwd_rule_features(&lp_hwd_features[op_rule->feature_start],
+                             op_rule->feature_count, vars, &required);
+        out->required_features = required;
+        if ((required & in->feature_mask) != required) {
+            out->required_features = required;
+            out->error_code = LP_HWD_RULE_ERR_EINVAL;
+            return out->error_code;
+        }
+        if ((eval_flags & LP_HWD_EVAL_FLAG_CHECK_CONFIG) != 0u) {
+            if (!lp_hwd_rule_check_pass(&lp_hwd_config_checks[desc_rule->config_start],
+                                         desc_rule->config_count, vars, &err)) {
+                out->error_code = err;
+                return err;
+            }
+            if (!lp_hwd_rule_check_pass(&lp_hwd_config_checks[op_rule->config_start],
+                                         op_rule->config_count, vars, &err)) {
+                out->error_code = err;
+                return err;
+            }
+        }
+        if (op_rule->operand_count != 0u) {
+            op_operands = &lp_hwd_operands[op_rule->operand_start];
+            op_operand_count = op_rule->operand_count;
+        }
+    } else {
+        if ((required & in->feature_mask) != required) {
+            out->required_features = required;
+            out->error_code = LP_HWD_RULE_ERR_EINVAL;
+            return out->error_code;
+        }
+        if ((eval_flags & LP_HWD_EVAL_FLAG_CHECK_CONFIG) != 0u) {
+            if (!lp_hwd_rule_check_pass(&lp_hwd_config_checks[desc_rule->config_start],
+                                         desc_rule->config_count, vars, &err)) {
+                out->error_code = err;
+                return err;
+            }
+        }
+    }
+    for (i = 0u; i < 6u; ++i) {
+        operand_present[i] = 0ULL;
+    }
+    for (i = 0u; i < op_operand_count; ++i) {
+        const lp_hwd_operand_rule_t *orule = &op_operands[i];
+        uint64_t when = 1ULL;
+        uint64_t space_val;
+        uint64_t offset_val;
+        uint64_t span_val;
+        uint64_t align_val;
+        uint32_t role = (uint32_t)orule->role;
+        if (orule->when.count != 0u) {
+            (void)lp_hwd_eval_rpn(lp_hwd_rpn_program, orule->when, vars, &when);
+        }
+        if (when == 0ULL || role >= 6u) {
+            continue;
+        }
+        (void)lp_hwd_eval_rpn(lp_hwd_rpn_program, orule->span, vars, &span_val);
+        (void)lp_hwd_eval_rpn(lp_hwd_rpn_program, orule->align, vars, &align_val);
+        space_val = vars[orule->space_var] & 0xFFULL;
+        offset_val = vars[orule->offset_var] & 0xFFFFFFFFULL;
+        operand_present[role] = 1ULL;
+        out->used_operands |= (1u << role);
+        out->operand_space[role] = (uint8_t)space_val;
+        out->operand_offset[role] = offset_val;
+        out->operand_span[role] = span_val;
+        out->operand_align[role] = align_val;
+    }
+    if (desc_code == (uint32_t)LP_HWD_DESC_OPCODE_TILE) {
+        for (i = 0u; i < 6u; ++i) {
+            uint32_t space_id;
+            uint64_t offset;
+            uint64_t span;
+            uint64_t end;
+            if (operand_present[i] == 0ULL) {
+                continue;
+            }
+            space_id = (uint32_t)out->operand_space[i];
+            offset = out->operand_offset[i];
+            span = out->operand_span[i];
+            if (space_id == (uint32_t)LP_HWD_ACCOUNT_RAW_SPACE) {
+                lp_hwd_result_clear_account(out);
+                out->error_code = LP_HWD_RULE_ERR_EINVAL;
+                return out->error_code;
+            }
+            if (span > (UINT64_MAX - offset)) {
+                lp_hwd_result_clear_account(out);
+                out->error_code = LP_HWD_RULE_ERR_EINVAL;
+                return out->error_code;
+            }
+            end = offset + span;
+            if (space_id == (uint32_t)LP_HWD_ACCOUNT_ONCHIP_SPACE) {
+                if (in->onchip_bytes == 0ULL || end > in->onchip_bytes) {
+                    lp_hwd_result_clear_account(out);
+                    out->error_code = LP_HWD_RULE_ERR_EACCES;
+                    return out->error_code;
+                }
+            } else if (space_id > (uint32_t)LP_HWD_ACCOUNT_BINDABLE_SPACE_MAX) {
+                lp_hwd_result_clear_account(out);
+                out->error_code = LP_HWD_RULE_ERR_EINVAL;
+                return out->error_code;
+            } else {
+                out->used_space_mask |= (1u << space_id);
+                if (end > out->min_space_bytes[space_id]) {
+                    out->min_space_bytes[space_id] = end;
+                }
+            }
+        }
+    }
+    out->error_code = LP_HWD_RULE_OK;
+    return LP_HWD_RULE_OK;
+}
+
+static inline int lp_hwd_eval_desc(
+    const uint32_t *words,
+    const lp_hwd_eval_inputs_t *in,
+    lp_hwd_eval_result_t *out)
+{
+    return lp_hwd_eval_desc_ex(words, in, out, LP_HWD_EVAL_FLAG_CHECK_CONFIG);
+}
+
+static inline int lp_hwd_eval_desc_structural(
+    const uint32_t *words,
+    const lp_hwd_eval_inputs_t *in,
+    lp_hwd_eval_result_t *out)
+{
+    return lp_hwd_eval_desc_ex(words, in, out, 0u);
+}
+'''
+
+
+def render_hw_desc_header(
+    cap_spec: Mapping[str, Any],
+    plan_spec: Mapping[str, Any],
+) -> str:
+    """Render `driver/include/internal/litenpu_hw_desc_contract_gen.h`."""
+    validate_plan_spec(plan_spec)
+    model = _hwd_build_model(plan_spec, cap_spec)
+    fields = model["fields"]
+    bitfields = model["bitfields"]
+    aliases = model["aliases"]
+    enums = model["enums"]
+    var_order = model["var_order"]
+    var_id = {name: idx for idx, name in enumerate(var_order)}
+
+    # Compile expressions to RPN and gather tables.
+    rpn_program: list[tuple[int, int, int]] = []  # (op_id, a, imm)
+    max_stack = [1]
+
+    def compile_expr(expr: Any) -> tuple[tuple[int, int], int]:
+        if isinstance(expr, str):
+            rpn_program.append((_HWD_RPN_OP_IDS["var"], var_id[expr], 0))
+            return (len(rpn_program) - 1, 1), 1
+        if isinstance(expr, int):
+            rpn_program.append((_HWD_RPN_OP_IDS["const"], 0, int(expr)))
+            return (len(rpn_program) - 1, 1), 1
+        op_name = expr[0]
+        args = expr[1:]
+        arity = _HWD_RPN_ARITY[op_name]
+        if len(args) != arity:
+            raise ValueError(f"descriptor expression {op_name!r} arity mismatch.")
+        start = len(rpn_program)
+        cur = 0
+        peak = 1
+        for arg in args:
+            _ref, need = compile_expr(arg)
+            if cur + need > peak:
+                peak = cur + need
+            cur += 1
+        cur = cur - arity + 1
+        if cur > peak:
+            peak = cur
+        rpn_program.append((_HWD_RPN_OP_IDS[op_name], 0, 0))
+        count = len(rpn_program) - start
+        return (start, count), peak
+
+    def add_expr(expr: Any) -> tuple[int, int]:
+        ref, need = compile_expr(expr)
+        if need > max_stack[0]:
+            max_stack[0] = need
+        return ref
+
+    derived_refs = [add_expr(expr) for _name, expr in model["derived"]]
+    desc_rules = []
+    hw_rules = []
+    checks_table: list[tuple[tuple[int, int], int]] = []
+    config_table: list[tuple[tuple[int, int], int]] = []
+    features_table: list[tuple[tuple[int, int], int]] = []
+    operands_table: list[tuple[int, int, tuple[int, int], tuple[int, int], tuple[int, int]]] = []
+
+    def add_checks(src: list[dict[str, Any]]) -> tuple[int, int]:
+        start = len(checks_table)
+        for c in src:
+            ref = add_expr(c["expr"])
+            checks_table.append((ref, _HWD_ERR_IDS[c["error"]]))
+        return start, len(checks_table) - start
+
+    def add_config(src: list[dict[str, Any]]) -> tuple[int, int]:
+        start = len(config_table)
+        for c in src:
+            ref = add_expr(c["expr"])
+            config_table.append((ref, _HWD_ERR_IDS[c["error"]]))
+        return start, len(config_table) - start
+
+    def add_features(src: list[dict[str, Any]]) -> tuple[int, int]:
+        start = len(features_table)
+        for f in src:
+            when = f["when"]
+            ref = add_expr(when) if when is not None else (0, 0)
+            mask = int(model["feature_masks"][f["mask"]])
+            features_table.append((ref, mask))
+        return start, len(features_table) - start
+
+    operands_table: list[tuple[int, int, int, tuple[int, int], tuple[int, int], tuple[int, int]]] = []
+    def add_operands_clean(src: dict[str, dict[str, Any]]) -> tuple[int, int]:
+        start = len(operands_table)
+        role_ids = {"in": 0, "weight": 1, "epi": 2, "out": 3, "in2": 4, "lut": 5}
+        for role in _HWD_OPERAND_ROLES:
+            op = src.get(role)
+            if op is None:
+                continue
+            when_ref = add_expr(op["when"]) if op["when"] is not None else (0, 0)
+            span_ref = add_expr(op["span"])
+            align_ref = add_expr(op["align"])
+            operands_table.append((
+                role_ids[role], var_id[op["space"]], var_id[op["offset"]],
+                when_ref, span_ref, align_ref,
+            ))
+        return start, len(operands_table) - start
+
+    for name, rule in model["desc_ops"].items():
+        chk = add_checks(rule["checks"])
+        cfg = add_config(rule["config_checks"])
+        fea = add_features(rule["features"])
+        opr = add_operands_clean(rule["operands"])
+        desc_rules.append((int(rule["code"]), chk, cfg, fea, opr))
+    for name, rule in model["hw_ops"].items():
+        submodes = rule.get("submodes") or {}
+        if submodes:
+            for sub_name, sub in submodes.items():
+                overlap = set(rule["operands"]) & set(sub["operands"])
+                if overlap:
+                    raise ValueError(
+                        f"hw_ops.{name}.submodes.{sub_name} redefines operand role(s) {sorted(overlap)}."
+                    )
+                checks_comb = rule["checks"] + sub["checks"]
+                config_comb = rule["config_checks"] + sub["config_checks"]
+                features_comb = rule["features"] + sub["features"]
+                operands_comb = dict(rule["operands"])
+                operands_comb.update(sub["operands"])
+                chk = add_checks(checks_comb)
+                cfg = add_config(config_comb)
+                fea = add_features(features_comb)
+                opr = add_operands_clean(operands_comb)
+                hw_rules.append((int(rule["op_mode_code"]), int(sub["code"]), chk, cfg, fea, opr))
+        else:
+            chk = add_checks(rule["checks"])
+            cfg = add_config(rule["config_checks"])
+            fea = add_features(rule["features"])
+            opr = add_operands_clean(rule["operands"])
+            hw_rules.append((int(rule["op_mode_code"]), 0xFF, chk, cfg, fea, opr))
+
+    if len(rpn_program) > 65535:
+        raise ValueError(f"Descriptor RPN program too large ({len(rpn_program)} instructions).")
+    if max_stack[0] > 64:
+        raise ValueError(f"Descriptor expression stack requirement {max_stack[0]} exceeds 64.")
+    for lst in (checks_table, config_table, features_table, operands_table):
+        if len(lst) > 65535:
+            raise ValueError("Descriptor static rule table exceeds 65535 entries.")
+
+    # Variable table -----------------------------------------------------------------------------
+    var_entries = []
+    for name in var_order:
+        vd = model["var_defs"][name]
+        kind = vd["kind"]
+        if kind == "word":
+            var_entries.append((0, int(vd["word"]), 0, 0, 0, int(vd["word"]), 0, 0))
+        elif kind == "bitfield":
+            var_entries.append((
+                1, int(vd["word"]), 0, 0, int(vd["shift"]), 0, int(vd["mask"]), 0
+            ))
+        elif kind == "input":
+            var_entries.append((2, 0, int(vd["index"]), 0, 0, 0, 0, 0))
+        elif kind == "const":
+            var_entries.append((3, 0, 0, 0, 0, 0, 0, int(vd["value"])))
+        else:  # derived
+            var_entries.append((4, 0, 0, 0, 0, int(vd["index"]), 0, 0))
+
+    lines: list[str] = [
+        "/*",
+        " * This file is part of LiteNPU.",
+        " *",
+        " * Copyright (c) 2026 LiteNPU Contributors",
+        " * SPDX-License-Identifier: BSD-2-Clause",
+        " *",
+        f" * {_DESC_GEN_BANNER}",
+        " */",
+        "",
+        "#ifndef LITENPU_DRV_HW_DESC_CONTRACT_GEN_H",
+        "#define LITENPU_DRV_HW_DESC_CONTRACT_GEN_H",
+        "",
+        '#include "litenpu_types.h"',
+        "",
+        "#ifdef __cplusplus",
+        'extern "C" {',
+        "#endif",
+        "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        "#define LP_HWD_UNUSED __attribute__((unused))",
+        "#else",
+        "#define LP_HWD_UNUSED",
+        "#endif",
+        "",
+        f"#define LP_HWD_CONTRACT_SCHEMA_VERSION {int(model['schema_version'])}u",
+        f"#define LP_HWD_BYTES {int(model['bytes'])}u",
+        f"#define LP_HWD_WORD_BYTES {int(model['word_bytes'])}u",
+        f"#define LP_HWD_FIELD_COUNT {len(fields)}u",
+    ]
+    for f in fields:
+        up = f["name"].upper()
+        lines.append(f"#define LP_HWD_FIELD_{up}_WORD {int(f['word'])}u")
+        lines.append(f"#define LP_HWD_FIELD_{up}_OFFSET {int(f['offset'])}u")
+    lines.append("")
+    for f in model["field_names"]:
+        up_f = f.upper()
+        for b in bitfields[f]:
+            up_b = b["name"].upper()
+            wm = (1 << int(b["width"])) - 1
+            lines.append(f"#define LP_HWD_{up_f}_{up_b}_SHIFT {int(b['shift'])}u")
+            lines.append(f"#define LP_HWD_{up_f}_{up_b}_WIDTH {int(b['width'])}u")
+            lines.append(f"#define LP_HWD_{up_f}_{up_b}_MASK 0x{wm:X}u")
+        for a in aliases[f]:
+            up_a = a["name"].upper()
+            wm = (1 << int(a["width"])) - 1
+            lines.append(f"#define LP_HWD_{up_f}_{up_a}_SHIFT {int(a['shift'])}u")
+            lines.append(f"#define LP_HWD_{up_f}_{up_a}_WIDTH {int(a['width'])}u")
+            lines.append(f"#define LP_HWD_{up_f}_{up_a}_MASK 0x{wm:X}u")
+        lines.append(f"#define LP_HWD_{up_f}_RESERVED_MASK 0x{int(model['reserved_masks'].get(f, 0)):08X}u")
+    lines.append("")
+    enum_constants = {
+        "hw_op_mode": "LP_HWD_OP_MODE",
+        "dma_op_submode": "LP_HWD_DMA_SUBMODE",
+        "dtype": "LP_HWD_DTYPE",
+        "addr_space": "LP_HWD_SPACE",
+        "desc_opcode": "LP_HWD_DESC_OPCODE",
+    }
+    for enum_name, prefix in enum_constants.items():
+        for key, val in enums[enum_name].items():
+            lines.append(f"#define {prefix}_{key} {int(val)}u")
+    lines.append("")
+    for name in _HWD_FEATURE_NAMES:
+        lines.append(f"#define LP_HWD_FEAT_{name} {int(model['feature_masks'][name])}u")
+    for name, val in model["plan_constants"].items():
+        lines.append(f"#define LP_HWD_{name} {int(val)}u")
+    for name, val in model["cap_constants"].items():
+        lines.append(f"#define LP_HWD_{name} {int(val)}u")
+    lines += [
+        f"#define LP_HWD_ACCOUNT_RAW_SPACE {int(model['accounting']['raw_space'])}u",
+        f"#define LP_HWD_ACCOUNT_ONCHIP_SPACE {int(model['accounting']['onchip_space'])}u",
+        f"#define LP_HWD_ACCOUNT_BINDABLE_SPACE_MAX {int(model['accounting']['bindable_space_max'])}u",
+        f"#define LP_HWD_RULE_OK {0}",
+        f"#define LP_HWD_RULE_ERR_EINVAL {_HWD_ERR_IDS['EINVAL']}",
+        f"#define LP_HWD_RULE_ERR_EACCES {_HWD_ERR_IDS['EACCES']}",
+        f"#define LP_HWD_EVAL_FLAG_CHECK_CONFIG {1}u",
+        "",
+        "/* Inline Field / Bitfield Accessors ------------------------------------------------------------ */",
+        "",
+        "static inline uint32_t lp_hwd_get_field_word(const uint32_t *words, uint32_t word_idx)",
+        "{",
+        "    return words[word_idx];",
+        "}",
+        "",
+        "static inline void lp_hwd_set_field_word(uint32_t *words, uint32_t word_idx, uint32_t value)",
+        "{",
+        "    words[word_idx] = value;",
+        "}",
+        "",
+    ]
+    for f in model["field_names"]:
+        word_idx = model["field_index"][f]
+        for group in (bitfields[f], aliases[f]):
+            for b in group:
+                if b.get("reserved"):
+                    continue
+                fn = f"lp_hwd_get_{f}_{b['name']}"
+                shift = int(b["shift"])
+                mask = (1 << int(b["width"])) - 1
+                lines += [
+                    f"static inline uint32_t {fn}(uint32_t word)",
+                    "{",
+                    f"    return (word >> {shift}u) & 0x{mask:X}u;",
+                    "}",
+                    f"static inline uint32_t lp_hwd_set_{f}_{b['name']}(uint32_t word, uint32_t value)",
+                    "{",
+                    f"    return (word & ~(0x{mask:X}u << {shift}u)) | ((value & 0x{mask:X}u) << {shift}u);",
+                    "}",
+                ]
+    lines += [
+        "",
+        "static inline void lp_hwd_words_zero(uint32_t words[16])",
+        "{",
+        "    uint32_t i;",
+        "    for (i = 0u; i < 16u; ++i) {",
+        "        words[i] = 0u;",
+        "    }",
+        "}",
+        "",
+        "static inline uint32_t lp_hwd_pack_addr_space_cfg(",
+        "    uint8_t in_space, uint8_t weight_space, uint8_t epi_space, uint8_t out_space,",
+        "    uint8_t in2_space, uint8_t lut_space, uint8_t irq_fence,",
+        "    uint8_t op_space_id, uint8_t desc_opcode)",
+        "{",
+        "    return (lp_hwd_set_addr_space_cfg_in_space(0u, in_space) |",
+        "            lp_hwd_set_addr_space_cfg_weight_space(0u, weight_space) |",
+        "            lp_hwd_set_addr_space_cfg_epi_space(0u, epi_space) |",
+        "            lp_hwd_set_addr_space_cfg_out_space(0u, out_space) |",
+        "            lp_hwd_set_addr_space_cfg_in2_space(0u, in2_space) |",
+        "            lp_hwd_set_addr_space_cfg_lut_space(0u, lut_space) |",
+        "            lp_hwd_set_addr_space_cfg_irq_fence(0u, irq_fence) |",
+        "            lp_hwd_set_addr_space_cfg_op_space_id(0u, op_space_id) |",
+        "            lp_hwd_set_addr_space_cfg_opcode(0u, desc_opcode));",
+        "}",
+        "",
+        "static inline void lp_hwd_desc_make_set_base(",
+        "    uint32_t words[16], uint8_t space_id, uint64_t base_addr64, uint8_t irq_fence)",
+        "{",
+        "    lp_hwd_words_zero(words);",
+        "    words[LP_HWD_FIELD_IN_BASE_WORD] = (uint32_t)(base_addr64 & 0xFFFFFFFFULL);",
+        "    words[LP_HWD_FIELD_WEIGHT_BASE_WORD] = (uint32_t)((base_addr64 >> 32) & 0xFFFFFFFFULL);",
+        "    words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD] = lp_hwd_pack_addr_space_cfg(",
+        "        0u, 0u, 0u, 0u, 0u, 0u, irq_fence, space_id, (uint8_t)LP_HWD_DESC_OPCODE_OP_SET_BASE);",
+        "}",
+        "",
+        "static inline void lp_hwd_desc_make_nop_fence(uint32_t words[16], uint8_t irq_fence)",
+        "{",
+        "    lp_hwd_words_zero(words);",
+        "    words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD] = lp_hwd_pack_addr_space_cfg(",
+        "        0u, 0u, 0u, 0u, 0u, 0u, irq_fence, 0u, (uint8_t)LP_HWD_DESC_OPCODE_OP_NOP_FENCE);",
+        "}",
+        "",
+        "static inline uint32_t lp_hwd_load_le32(const uint8_t *p)",
+        "{",
+        "    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |",
+        "           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);",
+        "}",
+        "",
+        "static inline void lp_hwd_store_le32(uint8_t *p, uint32_t v)",
+        "{",
+        "    p[0] = (uint8_t)(v & 0xFFu);",
+        "    p[1] = (uint8_t)((v >> 8) & 0xFFu);",
+        "    p[2] = (uint8_t)((v >> 16) & 0xFFu);",
+        "    p[3] = (uint8_t)((v >> 24) & 0xFFu);",
+        "}",
+        "",
+        "static inline void lp_hwd_desc_unpack(const uint8_t *buf, uint32_t words[16])",
+        "{",
+        "    uint32_t i;",
+        "    for (i = 0u; i < 16u; ++i) {",
+        "        words[i] = lp_hwd_load_le32(buf + (size_t)i * 4u);",
+        "    }",
+        "}",
+        "",
+        "static inline void lp_hwd_desc_pack(const uint32_t words[16], uint8_t *buf)",
+        "{",
+        "    uint32_t i;",
+        "    for (i = 0u; i < 16u; ++i) {",
+        "        lp_hwd_store_le32(buf + (size_t)i * 4u, words[i]);",
+        "    }",
+        "}",
+        "",
+        "/* Descriptor / Bitfield Metadata Tables -------------------------------------------------------- */",
+        "",
+        "typedef struct {",
+        "    uint8_t     word;",
+        "    uint8_t     shift;",
+        "    uint8_t     width;",
+        "    uint8_t     flags;",
+        "    uint32_t    mask;",
+        "    const char *name;",
+        "} lp_hwd_bitfield_desc_t;",
+        "",
+        "typedef struct {",
+        "    uint8_t     word;",
+        "    uint8_t     offset;",
+        "    uint8_t     width_bytes;",
+        "    uint8_t     reserved;",
+        "    const char *name;",
+        "} lp_hwd_field_desc_t;",
+        "",
+        "static const lp_hwd_field_desc_t lp_hwd_fields[] LP_HWD_UNUSED = {",
+    ]
+    for f in fields:
+        lines.append(
+            f"    {{ {int(f['word'])}u, {int(f['offset'])}u, {int(f['width_bytes'])}u, 0u, \"{f['name']}\" }},"
+        )
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_bitfield_desc_t lp_hwd_bitfields[] LP_HWD_UNUSED = {",
+    ]
+    for f in model["field_names"]:
+        word_idx = model["field_index"][f]
+        for b in bitfields[f]:
+            flags = 1 if b["reserved"] else 0
+            wm = (1 << int(b["width"])) - 1
+            lines.append(
+                f"    {{ {word_idx}u, {int(b['shift'])}u, {int(b['width'])}u, {flags}u, "
+                f"0x{wm:X}u, \"{f}.{b['name']}\" }},"
+            )
+        for a in aliases[f]:
+            wm = (1 << int(a["width"])) - 1
+            lines.append(
+                f"    {{ {word_idx}u, {int(a['shift'])}u, {int(a['width'])}u, 2u, "
+                f"0x{wm:X}u, \"{f}.{a['name']}\" }},"
+            )
+    lines += [
+        "};",
+        "",
+        "/* Static Closed Rule / Expression Tables ------------------------------------------------------- */",
+        "",
+        "typedef struct {",
+        "    uint64_t imm;",
+        "    uint16_t a;",
+        "    uint8_t  op;",
+        "    uint8_t  reserved;",
+        "} lp_hwd_rpn_t;",
+        "",
+        "typedef struct {",
+        "    uint16_t start;",
+        "    uint16_t count;",
+        "} lp_hwd_expr_ref_t;",
+        "",
+        "typedef struct {",
+        "    lp_hwd_expr_ref_t expr;",
+        "    uint8_t           error;",
+        "    uint8_t           reserved[3];",
+        "} lp_hwd_check_t;",
+        "",
+        "typedef struct {",
+        "    lp_hwd_expr_ref_t when;",
+        "    uint16_t          mask;",
+        "    uint16_t          reserved;",
+        "} lp_hwd_feature_rule_t;",
+        "",
+        "typedef struct {",
+        "    uint8_t           role;",
+        "    uint8_t           reserved0;",
+        "    uint16_t          space_var;",
+        "    uint16_t          offset_var;",
+        "    uint16_t          reserved1;",
+        "    lp_hwd_expr_ref_t when;",
+        "    lp_hwd_expr_ref_t span;",
+        "    lp_hwd_expr_ref_t align;",
+        "} lp_hwd_operand_rule_t;",
+        "",
+        "typedef struct {",
+        "    uint8_t  desc_opcode;",
+        "    uint8_t  op_mode;",
+        "    uint8_t  submode;",
+        "    uint8_t  reserved0;",
+        "    uint16_t check_start;",
+        "    uint16_t check_count;",
+        "    uint16_t config_start;",
+        "    uint16_t config_count;",
+        "    uint16_t feature_start;",
+        "    uint16_t feature_count;",
+        "    uint16_t operand_start;",
+        "    uint16_t operand_count;",
+        "} lp_hwd_rule_t;",
+        "",
+        "typedef struct {",
+        "    uint8_t  kind;",
+        "    uint8_t  word_idx;",
+        "    uint8_t  input_idx;",
+        "    uint8_t  reserved;",
+        "    uint16_t shift;",
+        "    uint16_t expr_idx;",
+        "    uint32_t mask;",
+        "    uint64_t value;",
+        "} lp_hwd_var_t;",
+        "",
+        "typedef struct {",
+        "    uint32_t tile_m;",
+        "    uint32_t tile_n;",
+        "    uint32_t tile_k;",
+        "    uint32_t simd_k;",
+        "    uint32_t lanes_n;",
+        "    uint32_t dma_bytes;",
+        "    uint32_t feature_mask;",
+        "    uint32_t dtype_mask;",
+        "    uint64_t onchip_bytes;",
+        "} lp_hwd_eval_inputs_t;",
+        "",
+        "typedef struct {",
+        "    int32_t  error_code;",
+        "    int32_t  selected_desc_opcode;",
+        "    int32_t  selected_op_mode;",
+        "    int32_t  selected_submode;",
+        "    uint32_t required_features;",
+        "    uint32_t used_space_mask;",
+        "    uint32_t used_operands;",
+        "    uint8_t  operand_space[6];",
+        "    uint8_t  reserved0[2];",
+        "    uint64_t operand_offset[6];",
+        "    uint64_t operand_span[6];",
+        "    uint64_t operand_align[6];",
+        "    uint64_t min_space_bytes[8];",
+        "} lp_hwd_eval_result_t;",
+        "",
+        "enum {",
+    ]
+    for idx, name in enumerate(_HWD_RPN_OP_NAMES):
+        lines.append(f"    LP_HWD_RPN_{name.upper()} = {idx},")
+    lines += [
+        "};",
+        "",
+        "enum {",
+        "    LP_HWD_VAR_WORD = 0,",
+        "    LP_HWD_VAR_BITFIELD = 1,",
+        "    LP_HWD_VAR_INPUT = 2,",
+        "    LP_HWD_VAR_CONST = 3,",
+        "    LP_HWD_VAR_DERIVED = 4,",
+        "};",
+        "",
+        "enum {",
+        "    LP_HWD_INPUT_TM = 0,",
+        "    LP_HWD_INPUT_TN = 1,",
+        "    LP_HWD_INPUT_TK = 2,",
+        "    LP_HWD_INPUT_SIMD_K = 3,",
+        "    LP_HWD_INPUT_LANES = 4,",
+        "    LP_HWD_INPUT_DMA_B = 5,",
+        "    LP_HWD_INPUT_FEATURE_MASK = 6,",
+        "    LP_HWD_INPUT_DTYPE_MASK = 7,",
+        "    LP_HWD_INPUT_ONCHIP_BYTES = 8,",
+        "};",
+        "",
+        "enum {",
+        "    LP_HWD_ROLE_IN = 0,",
+        "    LP_HWD_ROLE_WEIGHT = 1,",
+        "    LP_HWD_ROLE_EPI = 2,",
+        "    LP_HWD_ROLE_OUT = 3,",
+        "    LP_HWD_ROLE_IN2 = 4,",
+        "    LP_HWD_ROLE_LUT = 5,",
+        "};",
+        "",
+        f"#define LP_HWD_VAR_COUNT {len(var_entries)}u",
+        f"#define LP_HWD_DERIVED_EXPR_COUNT {len(derived_refs)}u",
+        f"#define LP_HWD_DESC_RULE_COUNT {len(desc_rules)}u",
+        f"#define LP_HWD_OP_RULE_COUNT {len(hw_rules)}u",
+        f"#define LP_HWD_RPN_STACK_MAX {max(1, max_stack[0])}u",
+        "",
+        "static const lp_hwd_rpn_t lp_hwd_rpn_program[] LP_HWD_UNUSED = {",
+    ]
+    for op_id, a, imm in rpn_program:
+        lines.append(f"    {{ 0x{imm:016X}ULL, {a}u, {op_id}u, 0u }},")
+    if not rpn_program:
+        lines.append("    { 0x0000000000000000ULL, 0u, 0u, 0u },")
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_expr_ref_t lp_hwd_derived_exprs[] LP_HWD_UNUSED = {",
+    ]
+    for start, count in derived_refs:
+        lines.append(f"    {{ {start}u, {count}u }},")
+    if not derived_refs:
+        lines.append("    { 0u, 0u },")
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_check_t lp_hwd_checks[] LP_HWD_UNUSED = {",
+    ]
+    for (start, count), err in checks_table:
+        lines.append(f"    {{ {{ {start}u, {count}u }}, {err}u, {{ 0u, 0u, 0u }} }},")
+    if not checks_table:
+        lines.append("    { { 0u, 0u }, 0u, { 0u, 0u, 0u } },")
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_check_t lp_hwd_config_checks[] LP_HWD_UNUSED = {",
+    ]
+    for (start, count), err in config_table:
+        lines.append(f"    {{ {{ {start}u, {count}u }}, {err}u, {{ 0u, 0u, 0u }} }},")
+    if not config_table:
+        lines.append("    { { 0u, 0u }, 0u, { 0u, 0u, 0u } },")
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_feature_rule_t lp_hwd_features[] LP_HWD_UNUSED = {",
+    ]
+    for (start, count), mask in features_table:
+        lines.append(f"    {{ {{ {start}u, {count}u }}, {mask}u, 0u }},")
+    if not features_table:
+        lines.append("    { { 0u, 0u }, 0u, 0u },")
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_operand_rule_t lp_hwd_operands[] LP_HWD_UNUSED = {",
+    ]
+    for role, space_var, offset_var, when_ref, span_ref, align_ref in operands_table:
+        lines.append(
+            f"    {{ {role}u, 0u, {space_var}u, {offset_var}u, 0u, "
+            f"{{ {when_ref[0]}u, {when_ref[1]}u }}, "
+            f"{{ {span_ref[0]}u, {span_ref[1]}u }}, "
+            f"{{ {align_ref[0]}u, {align_ref[1]}u }} }},"
+        )
+    if not operands_table:
+        lines.append("    { 0u, 0u, 0u, 0u, 0u, { 0u, 0u }, { 0u, 0u }, { 0u, 0u } },")
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_var_t lp_hwd_vars[] LP_HWD_UNUSED = {",
+    ]
+    for kind, word_idx, input_idx, reserved, shift, expr_idx, mask, value in var_entries:
+        lines.append(
+            f"    {{ {kind}u, {word_idx}u, {input_idx}u, {reserved}u, {shift}u, {expr_idx}u, "
+            f"0x{mask:08X}u, 0x{value:016X}ULL }},"
+        )
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_rule_t lp_hwd_desc_rules[] LP_HWD_UNUSED = {",
+    ]
+    for code, chk, cfg, fea, opr in desc_rules:
+        lines.append(
+            f"    {{ {code}u, 0xFFu, 0xFFu, 0u, "
+            f"{chk[0]}u, {chk[1]}u, {cfg[0]}u, {cfg[1]}u, "
+            f"{fea[0]}u, {fea[1]}u, {opr[0]}u, {opr[1]}u }},"
+        )
+    lines += [
+        "};",
+        "",
+        "static const lp_hwd_rule_t lp_hwd_op_rules[] LP_HWD_UNUSED = {",
+    ]
+    for op_mode, submode, chk, cfg, fea, opr in hw_rules:
+        lines.append(
+            f"    {{ 0u, {op_mode}u, {submode}u, 0u, "
+            f"{chk[0]}u, {chk[1]}u, {cfg[0]}u, {cfg[1]}u, "
+            f"{fea[0]}u, {fea[1]}u, {opr[0]}u, {opr[1]}u }},"
+        )
+    lines += [
+        "};",
+        "",
+        _HWD_C_RUNTIME,
+        "",
+        "#undef LP_HWD_UNUSED",
+        "",
+        "#ifdef __cplusplus",
+        "}",
+        "#endif",
+        "",
+        "#endif /* LITENPU_DRV_HW_DESC_CONTRACT_GEN_H */",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+
+
 def render_contracts(
     spec: Mapping[str, Any],
     plan_spec: Mapping[str, Any] | None = None,
@@ -1571,6 +4302,8 @@ def render_contracts(
         UAPI_HEADER_OUT_REL.as_posix(): render_uapi_header(spec),
         PLAN_PY_OUT_REL.as_posix(): render_plan_python_module(resolved_plan_spec),
         PLAN_HEADER_OUT_REL.as_posix(): render_plan_contract_header(resolved_plan_spec),
+        DESC_PY_OUT_REL.as_posix(): render_hw_desc_python_module(spec, resolved_plan_spec),
+        DESC_HEADER_OUT_REL.as_posix(): render_hw_desc_header(spec, resolved_plan_spec),
     }
 
 

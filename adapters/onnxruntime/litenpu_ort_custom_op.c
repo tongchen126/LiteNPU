@@ -5,7 +5,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * ONNX Runtime CustomOp plugin (`com.litenpu::LiteNPUSubgraph`) executing
- * compiled `.pkg.bin` subgraphs through `litenpu_model_t` + `litenpu_session_t`.
+ * compiled `.pkg.bin` subgraphs through the public `litenpu.h` API only:
+ * one immutable shared `litenpu_model_t` plus a pool of `litenpu_context_t`
+ * request contexts (one context per active infer request/thread).
  */
 
 #include "litenpu_ort_custom_op.h"
@@ -19,17 +21,33 @@
 #include <string.h>
 
 #define LITENPU_ORT_STACK_IO 16u
+#define LITENPU_ORT_ERR_CAP  256u
+
+typedef struct litenpu_ort_ctx_slot {
+    litenpu_context_t        *ctx;
+    litenpu_tensor_view_t    *in_views;
+    litenpu_tensor_view_t    *out_views;
+    bool                      in_use;
+    struct litenpu_ort_ctx_slot *next;
+} litenpu_ort_ctx_slot_t;
 
 struct litenpu_ort_kernel {
-    const OrtApi      *ort_api;
-    litenpu_device_t  *dev;
-    litenpu_model_t   *model;
-    litenpu_session_t *sess;
-    uint32_t           num_inputs;
-    uint32_t           num_outputs;
-    pthread_mutex_t    mu;
-    bool               mu_init;
-    char               last_error[256];
+    const OrtApi              *ort_api;
+    litenpu_device_t          *dev;
+    litenpu_model_t           *model;
+    litenpu_fallback_policy_t  fallback_policy;
+    uint32_t                   timeout_ms;
+    bool                       enable_hw_baking;
+    uint32_t                   num_inputs;
+    uint32_t                   num_outputs;
+    pthread_mutex_t            mu;
+    pthread_cond_t             cond;
+    bool                       mu_init;
+    bool                       cond_init;
+    bool                       shutting_down;
+    uint32_t                   active_computes;
+    litenpu_ort_ctx_slot_t    *slots;
+    char                       last_error[LITENPU_ORT_ERR_CAP];
 };
 
 typedef struct ort_domain_entry {
@@ -158,68 +176,200 @@ static void ort_release_status(const OrtApi *api, OrtStatus *st)
 
 /* Direct C Kernel API -------------------------------------------------------------------------- */
 
-int litenpu_ort_custom_op_create(
-    const char                *device_uri,
-    const void                *pkg_blob,
-    size_t                     pkg_bytes,
-    litenpu_fallback_policy_t  fallback_policy,
-    litenpu_ort_kernel_t     **kernel_out)
+static const char *ort_rc_text(int rc)
 {
-    litenpu_ort_kernel_t *k;
-    litenpu_model_cfg_t mcfg;
-    int rc;
-
-    if (pkg_blob == NULL || kernel_out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    *kernel_out = NULL;
-
-    k = (litenpu_ort_kernel_t *)calloc(1u, sizeof(*k));
-    if (k == NULL) {
-        return LITENPU_ERR_NO_MEM;
-    }
-    if (pthread_mutex_init(&k->mu, NULL) != 0) {
-        free(k);
-        return LITENPU_ERR_NO_MEM;
-    }
-    k->mu_init = true;
-
-    rc = open_ort_device(device_uri, &k->dev);
-    if (rc != LITENPU_OK) {
-        pthread_mutex_destroy(&k->mu);
-        free(k);
-        return rc;
-    }
-
-    litenpu_model_cfg_init_default(&mcfg);
-    mcfg.fallback_policy = fallback_policy;
-    mcfg.copy_pkg_blob   = true;
-
-    rc = litenpu_model_load_buffer(k->dev, pkg_blob, pkg_bytes, &mcfg, &k->model);
-    if (rc != LITENPU_OK) {
-        litenpu_close(k->dev);
-        pthread_mutex_destroy(&k->mu);
-        free(k);
-        return rc;
-    }
-
-    rc = litenpu_session_create(k->model, NULL, &k->sess);
-    if (rc != LITENPU_OK) {
-        litenpu_model_destroy(k->model);
-        litenpu_close(k->dev);
-        pthread_mutex_destroy(&k->mu);
-        free(k);
-        return rc;
-    }
-
-    k->num_inputs  = litenpu_model_num_inputs(k->model);
-    k->num_outputs = litenpu_model_num_outputs(k->model);
-    *kernel_out = k;
-    return LITENPU_OK;
+    const char *s = litenpu_strerror(rc);
+    return (s != NULL && s[0] != '\0') ? s : "LiteNPU runtime error";
 }
 
-static int ort_compute_locked(
+static const char *ort_fallback_policy_name(litenpu_fallback_policy_t policy)
+{
+    switch (policy) {
+    case LITENPU_FALLBACK_AUTO_CPU:  return "auto_cpu";
+    case LITENPU_FALLBACK_DISABLED:  return "disabled";
+    case LITENPU_FALLBACK_FORCE_CPU: return "force_cpu";
+    default:                         return "invalid";
+    }
+}
+
+static void ort_write_kernel_error(litenpu_ort_kernel_t *kernel, const char *msg)
+{
+    pthread_mutex_lock(&kernel->mu);
+    snprintf(
+        kernel->last_error,
+        sizeof(kernel->last_error),
+        "%s",
+        (msg != NULL && msg[0] != '\0') ? msg : "LiteNPU ORT error"
+    );
+    pthread_mutex_unlock(&kernel->mu);
+}
+
+static void ort_clear_kernel_error(litenpu_ort_kernel_t *kernel)
+{
+    pthread_mutex_lock(&kernel->mu);
+    kernel->last_error[0] = '\0';
+    pthread_mutex_unlock(&kernel->mu);
+}
+
+static int ort_create_context_for_kernel(
+    litenpu_ort_kernel_t *kernel,
+    litenpu_context_t   **ctx_out,
+    char                 *err_buf,
+    size_t                err_cap)
+{
+    litenpu_context_cfg_t ccfg;
+    litenpu_load_diag_t   diag;
+    int rc;
+
+    if (err_buf != NULL && err_cap > 0u) {
+        err_buf[0] = '\0';
+    }
+    litenpu_context_cfg_init_default(&ccfg);
+    ccfg.fallback_policy = kernel->fallback_policy;
+    ccfg.timeout_ms      = kernel->timeout_ms;
+    ccfg.enable_hw_baking = kernel->enable_hw_baking;
+
+    rc = litenpu_model_create_context_ex(kernel->model, &ccfg, ctx_out, &diag);
+    if (rc != LITENPU_OK && err_buf != NULL && err_cap > 0u) {
+        const char *cause = litenpu_load_diag_cause_name(diag.cause);
+        snprintf(
+            err_buf,
+            err_cap,
+            "context create failed (rc=%d: %s; fallback_policy=%s, cause=%s, "
+            "required=%llu, available=%llu, onchip_required=%u, onchip_available=%u)",
+            rc,
+            ort_rc_text(rc),
+            ort_fallback_policy_name(kernel->fallback_policy),
+            (cause != NULL && cause[0] != '\0') ? cause : "unknown",
+            (unsigned long long)diag.required_bytes,
+            (unsigned long long)diag.available_bytes,
+            (unsigned)diag.required_onchip_bytes,
+            (unsigned)diag.available_onchip_bytes
+        );
+    }
+    return rc;
+}
+
+static int ort_alloc_slot(
+    litenpu_ort_kernel_t       *kernel,
+    litenpu_ort_ctx_slot_t    **slot_out,
+    char                       *err_buf,
+    size_t                      err_cap)
+{
+    litenpu_ort_ctx_slot_t *slot;
+    int rc;
+
+    if (err_buf != NULL && err_cap > 0u) {
+        err_buf[0] = '\0';
+    }
+    slot = (litenpu_ort_ctx_slot_t *)calloc(1u, sizeof(*slot));
+    if (slot == NULL) {
+        if (err_buf != NULL && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "Out of memory allocating ORT request context slot");
+        }
+        return LITENPU_ERR_NO_MEM;
+    }
+
+    rc = ort_create_context_for_kernel(kernel, &slot->ctx, err_buf, err_cap);
+    if (rc != LITENPU_OK) {
+        free(slot);
+        return rc;
+    }
+
+    if (kernel->num_inputs > LITENPU_ORT_STACK_IO) {
+        slot->in_views = (litenpu_tensor_view_t *)calloc(
+            (size_t)kernel->num_inputs, sizeof(*slot->in_views));
+        if (slot->in_views == NULL) {
+            rc = LITENPU_ERR_NO_MEM;
+            goto fail_alloc;
+        }
+    }
+    if (kernel->num_outputs > LITENPU_ORT_STACK_IO) {
+        slot->out_views = (litenpu_tensor_view_t *)calloc(
+            (size_t)kernel->num_outputs, sizeof(*slot->out_views));
+        if (slot->out_views == NULL) {
+            rc = LITENPU_ERR_NO_MEM;
+            goto fail_alloc;
+        }
+    }
+
+    *slot_out = slot;
+    return LITENPU_OK;
+
+fail_alloc:
+    if (err_buf != NULL && err_cap > 0u) {
+        snprintf(err_buf, err_cap, "Out of memory allocating ORT request tensor views");
+    }
+    litenpu_context_destroy(slot->ctx);
+    free(slot->in_views);
+    free(slot->out_views);
+    free(slot);
+    return rc;
+}
+
+static litenpu_ort_ctx_slot_t *ort_checkout_slot(
+    litenpu_ort_kernel_t *kernel,
+    int                  *rc_out,
+    char                 *err_buf,
+    size_t                err_cap)
+{
+    litenpu_ort_ctx_slot_t *slot;
+    int rc;
+
+    *rc_out = LITENPU_OK;
+    if (err_buf != NULL && err_cap > 0u) {
+        err_buf[0] = '\0';
+    }
+
+    pthread_mutex_lock(&kernel->mu);
+    if (kernel->shutting_down) {
+        *rc_out = LITENPU_ERR_BUSY;
+        if (err_buf != NULL && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "ORT kernel is shutting down");
+        }
+        pthread_mutex_unlock(&kernel->mu);
+        return NULL;
+    }
+
+    for (slot = kernel->slots; slot != NULL; slot = slot->next) {
+        if (!slot->in_use) {
+            slot->in_use = true;
+            kernel->active_computes += 1u;
+            pthread_mutex_unlock(&kernel->mu);
+            return slot;
+        }
+    }
+
+    rc = ort_alloc_slot(kernel, &slot, err_buf, err_cap);
+    if (rc != LITENPU_OK) {
+        *rc_out = rc;
+        pthread_mutex_unlock(&kernel->mu);
+        return NULL;
+    }
+    slot->next = kernel->slots;
+    kernel->slots = slot;
+    slot->in_use = true;
+    kernel->active_computes += 1u;
+    pthread_mutex_unlock(&kernel->mu);
+    return slot;
+}
+
+static void ort_return_slot(litenpu_ort_kernel_t *kernel, litenpu_ort_ctx_slot_t *slot)
+{
+    pthread_mutex_lock(&kernel->mu);
+    slot->in_use = false;
+    if (kernel->active_computes > 0u) {
+        kernel->active_computes -= 1u;
+    }
+    if (kernel->active_computes == 0u && kernel->cond_init) {
+        pthread_cond_broadcast(&kernel->cond);
+    }
+    pthread_mutex_unlock(&kernel->mu);
+}
+
+static int ort_run_in_slot(
     litenpu_ort_kernel_t        *kernel,
+    litenpu_ort_ctx_slot_t      *slot,
     const litenpu_tensor_view_t *inputs,
     uint32_t                     num_in,
     litenpu_tensor_view_t       *outputs,
@@ -228,33 +378,199 @@ static int ort_compute_locked(
     char                        *err_copy,
     size_t                       err_copy_cap)
 {
+    char err_msg[LITENPU_ORT_ERR_CAP];
     int rc;
 
     if (err_copy != NULL && err_copy_cap > 0u) {
         err_copy[0] = '\0';
     }
-    if (kernel == NULL || kernel->sess == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
+    err_msg[0] = '\0';
 
-    pthread_mutex_lock(&kernel->mu);
-    rc = litenpu_session_run(kernel->sess, inputs, num_in, outputs, num_out, stats_out);
+    rc = litenpu_context_run(
+        slot->ctx, inputs, num_in, outputs, num_out, stats_out);
     if (rc != LITENPU_OK) {
-        const char *err = litenpu_session_last_error(kernel->sess);
+        const char *err = litenpu_context_last_error(slot->ctx);
         snprintf(
-            kernel->last_error,
-            sizeof(kernel->last_error),
+            err_msg,
+            sizeof(err_msg),
             "%s",
-            (err != NULL && err[0] != '\0') ? err : litenpu_strerror(rc)
+            (err != NULL && err[0] != '\0') ? err : ort_rc_text(rc)
         );
+        ort_write_kernel_error(kernel, err_msg);
         if (err_copy != NULL && err_copy_cap > 0u) {
-            snprintf(err_copy, err_copy_cap, "%s", kernel->last_error);
+            snprintf(err_copy, err_copy_cap, "%s", err_msg);
         }
     } else {
-        kernel->last_error[0] = '\0';
+        ort_clear_kernel_error(kernel);
     }
-    pthread_mutex_unlock(&kernel->mu);
     return rc;
+}
+
+static int ort_run_batch_in_slot(
+    litenpu_ort_kernel_t       *kernel,
+    litenpu_ort_ctx_slot_t     *slot,
+    const litenpu_batch_item_t *items,
+    uint32_t                    num_items,
+    uint32_t                    flags,
+    litenpu_run_stats_t        *stats_out,
+    char                       *err_copy,
+    size_t                      err_copy_cap)
+{
+    char err_msg[LITENPU_ORT_ERR_CAP];
+    int rc;
+
+    if (err_copy != NULL && err_copy_cap > 0u) {
+        err_copy[0] = '\0';
+    }
+    err_msg[0] = '\0';
+
+    rc = litenpu_context_run_batch(slot->ctx, items, num_items, flags, stats_out);
+    if (rc != LITENPU_OK) {
+        const char *err = litenpu_context_last_error(slot->ctx);
+        snprintf(
+            err_msg,
+            sizeof(err_msg),
+            "%s",
+            (err != NULL && err[0] != '\0') ? err : ort_rc_text(rc)
+        );
+        ort_write_kernel_error(kernel, err_msg);
+        if (err_copy != NULL && err_copy_cap > 0u) {
+            snprintf(err_copy, err_copy_cap, "%s", err_msg);
+        }
+    } else {
+        ort_clear_kernel_error(kernel);
+    }
+    return rc;
+}
+
+static int ort_kernel_create_internal(
+    const char                *device_uri,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    litenpu_fallback_policy_t  fallback_policy,
+    litenpu_ort_kernel_t     **kernel_out,
+    char                      *err_buf,
+    size_t                     err_cap)
+{
+    litenpu_ort_kernel_t *k;
+    litenpu_model_cfg_t mcfg;
+    litenpu_load_diag_t diag;
+    litenpu_ort_ctx_slot_t *slot = NULL;
+    int rc;
+
+    if (err_buf != NULL && err_cap > 0u) {
+        err_buf[0] = '\0';
+    }
+    if (pkg_blob == NULL || kernel_out == NULL) {
+        if (err_buf != NULL && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "NULL package blob or kernel output pointer");
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *kernel_out = NULL;
+
+    k = (litenpu_ort_kernel_t *)calloc(1u, sizeof(*k));
+    if (k == NULL) {
+        if (err_buf != NULL && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "Out of memory allocating ORT kernel");
+        }
+        return LITENPU_ERR_NO_MEM;
+    }
+    if (pthread_mutex_init(&k->mu, NULL) != 0) {
+        free(k);
+        if (err_buf != NULL && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "Failed to initialize ORT kernel mutex");
+        }
+        return LITENPU_ERR_NO_MEM;
+    }
+    k->mu_init = true;
+    if (pthread_cond_init(&k->cond, NULL) != 0) {
+        pthread_mutex_destroy(&k->mu);
+        free(k);
+        if (err_buf != NULL && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "Failed to initialize ORT kernel condition variable");
+        }
+        return LITENPU_ERR_NO_MEM;
+    }
+    k->cond_init = true;
+
+    rc = open_ort_device(device_uri, &k->dev);
+    if (rc != LITENPU_OK) {
+        if (err_buf != NULL && err_cap > 0u) {
+            snprintf(err_buf, err_cap, "device open failed (rc=%d: %s)", rc, ort_rc_text(rc));
+        }
+        goto fail;
+    }
+
+    litenpu_model_cfg_init_default(&mcfg);
+    mcfg.fallback_policy = fallback_policy;
+    mcfg.copy_pkg_blob   = true;
+
+    litenpu_load_diag_init(&diag);
+    rc = litenpu_model_load_buffer_ex(k->dev, pkg_blob, pkg_bytes, &mcfg, &k->model, &diag);
+    if (rc != LITENPU_OK) {
+        if (err_buf != NULL && err_cap > 0u) {
+            const char *cause = litenpu_load_diag_cause_name(diag.cause);
+            snprintf(
+                err_buf,
+                err_cap,
+                "model load failed (rc=%d: %s; fallback_policy=%s, cause=%s, "
+                "required=%llu, available=%llu)",
+                rc,
+                ort_rc_text(rc),
+                ort_fallback_policy_name(fallback_policy),
+                (cause != NULL && cause[0] != '\0') ? cause : "unknown",
+                (unsigned long long)diag.required_bytes,
+                (unsigned long long)diag.available_bytes
+            );
+        }
+        goto fail;
+    }
+
+    k->fallback_policy  = fallback_policy;
+    k->timeout_ms       = mcfg.timeout_ms;
+    k->enable_hw_baking = mcfg.enable_hw_baking;
+    k->num_inputs       = litenpu_model_num_inputs(k->model);
+    k->num_outputs      = litenpu_model_num_outputs(k->model);
+
+    rc = ort_alloc_slot(k, &slot, err_buf, err_cap);
+    if (rc != LITENPU_OK) {
+        goto fail;
+    }
+    k->slots = slot;
+    *kernel_out = k;
+    return LITENPU_OK;
+
+fail:
+    if (k->model != NULL) {
+        litenpu_model_destroy(k->model);
+        k->model = NULL;
+    }
+    if (k->dev != NULL) {
+        litenpu_close(k->dev);
+        k->dev = NULL;
+    }
+    if (k->cond_init) {
+        pthread_cond_destroy(&k->cond);
+        k->cond_init = false;
+    }
+    if (k->mu_init) {
+        pthread_mutex_destroy(&k->mu);
+        k->mu_init = false;
+    }
+    free(k);
+    return rc;
+}
+
+int litenpu_ort_custom_op_create(
+    const char                *device_uri,
+    const void                *pkg_blob,
+    size_t                     pkg_bytes,
+    litenpu_fallback_policy_t  fallback_policy,
+    litenpu_ort_kernel_t     **kernel_out)
+{
+    return ort_kernel_create_internal(
+        device_uri, pkg_blob, pkg_bytes, fallback_policy, kernel_out, NULL, 0u);
 }
 
 int litenpu_ort_custom_op_compute(
@@ -265,17 +581,82 @@ int litenpu_ort_custom_op_compute(
     uint32_t                     num_out,
     litenpu_run_stats_t         *stats_out)
 {
-    return ort_compute_locked(kernel, inputs, num_in, outputs, num_out, stats_out, NULL, 0u);
+    litenpu_ort_ctx_slot_t *slot;
+    char detail[LITENPU_ORT_ERR_CAP];
+    int rc;
+
+    if (kernel == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    slot = ort_checkout_slot(kernel, &rc, detail, sizeof(detail));
+    if (slot == NULL) {
+        const char *msg = (detail[0] != '\0') ? detail : ort_rc_text(rc);
+        ort_write_kernel_error(kernel, msg);
+        return rc;
+    }
+    rc = ort_run_in_slot(
+        kernel, slot, inputs, num_in, outputs, num_out, stats_out, NULL, 0u);
+    ort_return_slot(kernel, slot);
+    return rc;
+}
+
+int litenpu_ort_custom_op_compute_batch(
+    litenpu_ort_kernel_t       *kernel,
+    const litenpu_batch_item_t *items,
+    uint32_t                    num_items,
+    uint32_t                    flags,
+    litenpu_run_stats_t        *stats_out)
+{
+    litenpu_ort_ctx_slot_t *slot;
+    char detail[LITENPU_ORT_ERR_CAP];
+    int rc;
+
+    if (kernel == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    slot = ort_checkout_slot(kernel, &rc, detail, sizeof(detail));
+    if (slot == NULL) {
+        const char *msg = (detail[0] != '\0') ? detail : ort_rc_text(rc);
+        ort_write_kernel_error(kernel, msg);
+        return rc;
+    }
+    rc = ort_run_batch_in_slot(
+        kernel, slot, items, num_items, flags, stats_out, NULL, 0u);
+    ort_return_slot(kernel, slot);
+    return rc;
 }
 
 void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel)
 {
+    litenpu_ort_ctx_slot_t *slot;
+
     if (kernel == NULL) {
         return;
     }
-    if (kernel->sess != NULL) {
-        litenpu_session_destroy(kernel->sess);
-        kernel->sess = NULL;
+    if (kernel->mu_init) {
+        pthread_mutex_lock(&kernel->mu);
+        kernel->shutting_down = true;
+        if (kernel->cond_init) {
+            while (kernel->active_computes > 0u) {
+                (void)pthread_cond_wait(&kernel->cond, &kernel->mu);
+            }
+        }
+        slot = kernel->slots;
+        kernel->slots = NULL;
+        pthread_mutex_unlock(&kernel->mu);
+    } else {
+        slot = kernel->slots;
+        kernel->slots = NULL;
+    }
+    while (slot != NULL) {
+        litenpu_ort_ctx_slot_t *nxt = slot->next;
+        if (slot->ctx != NULL) {
+            litenpu_context_destroy(slot->ctx);
+        }
+        free(slot->in_views);
+        free(slot->out_views);
+        free(slot);
+        slot = nxt;
     }
     if (kernel->model != NULL) {
         litenpu_model_destroy(kernel->model);
@@ -284,6 +665,10 @@ void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel)
     if (kernel->dev != NULL) {
         litenpu_close(kernel->dev);
         kernel->dev = NULL;
+    }
+    if (kernel->cond_init) {
+        pthread_cond_destroy(&kernel->cond);
+        kernel->cond_init = false;
     }
     if (kernel->mu_init) {
         pthread_mutex_destroy(&kernel->mu);
@@ -474,19 +859,35 @@ static OrtStatus *ort_try_create_from_tensor_attr(
         return ort_make_status(api, ORT_FAIL, "LiteNPUSubgraph litenpu_pkg_tensor data is NULL");
     }
 
-    rc = litenpu_ort_custom_op_create(uri, data_ptr, elem_count, policy, kernel_out);
-    api->ReleaseValue(tval);
-    if (rc != LITENPU_OK) {
-        char msg[256];
-        snprintf(
-            msg,
-            sizeof(msg),
-            "LiteNPUSubgraph kernel init failed (uri=%s, rc=%d: %s)",
-            (uri != NULL && uri[0] != '\0') ? uri : "<auto>",
-            rc,
-            litenpu_strerror(rc)
-        );
-        return ort_make_status(api, ORT_FAIL, msg);
+    {
+        char detail[192];
+        rc = ort_kernel_create_internal(
+            uri, data_ptr, elem_count, policy, kernel_out, detail, sizeof(detail));
+        api->ReleaseValue(tval);
+        if (rc != LITENPU_OK) {
+            char msg[512];
+            if (detail[0] != '\0') {
+                snprintf(
+                    msg,
+                    sizeof(msg),
+                    "LiteNPUSubgraph kernel init failed (uri=%s, rc=%d: %s) [%s]",
+                    (uri != NULL && uri[0] != '\0') ? uri : "<auto>",
+                    rc,
+                    ort_rc_text(rc),
+                    detail
+                );
+            } else {
+                snprintf(
+                    msg,
+                    sizeof(msg),
+                    "LiteNPUSubgraph kernel init failed (uri=%s, rc=%d: %s)",
+                    (uri != NULL && uri[0] != '\0') ? uri : "<auto>",
+                    rc,
+                    ort_rc_text(rc)
+                );
+            }
+            return ort_make_status(api, ORT_FAIL, msg);
+        }
     }
     return NULL;
 }
@@ -552,28 +953,48 @@ static OrtStatus *ORT_API_CALL ort_create_kernel_v2(
     }
 
     /* Real ORT KernelInfoGetAttribute_string appends a trailing NUL byte to size. */
-    if (blob_len > 1u && blob[blob_len - 1u] == '\0') {
-        rc = litenpu_ort_custom_op_create(uri, blob, blob_len - 1u, policy, &k);
-        if (rc == LITENPU_ERR_PKG_TRUNCATED) {
-            rc = litenpu_ort_custom_op_create(uri, blob, blob_len, policy, &k);
+    {
+        char detail[192];
+        detail[0] = '\0';
+        if (blob_len > 1u && blob[blob_len - 1u] == '\0') {
+            rc = ort_kernel_create_internal(
+                uri, blob, blob_len - 1u, policy, &k, detail, sizeof(detail));
+            if (rc == LITENPU_ERR_PKG_TRUNCATED) {
+                detail[0] = '\0';
+                rc = ort_kernel_create_internal(
+                    uri, blob, blob_len, policy, &k, detail, sizeof(detail));
+            }
+        } else {
+            rc = ort_kernel_create_internal(
+                uri, blob, blob_len, policy, &k, detail, sizeof(detail));
         }
-    } else {
-        rc = litenpu_ort_custom_op_create(uri, blob, blob_len, policy, &k);
-    }
 
-    free(blob);
-    if (rc != LITENPU_OK) {
-        char msg[256];
-        snprintf(
-            msg,
-            sizeof(msg),
-            "LiteNPUSubgraph kernel init failed (uri=%s, rc=%d: %s)",
-            (uri != NULL && uri[0] != '\0') ? uri : "<auto>",
-            rc,
-            litenpu_strerror(rc)
-        );
-        free(uri);
-        return ort_make_status(api, ORT_FAIL, msg);
+        free(blob);
+        if (rc != LITENPU_OK) {
+            char msg[512];
+            if (detail[0] != '\0') {
+                snprintf(
+                    msg,
+                    sizeof(msg),
+                    "LiteNPUSubgraph kernel init failed (uri=%s, rc=%d: %s) [%s]",
+                    (uri != NULL && uri[0] != '\0') ? uri : "<auto>",
+                    rc,
+                    ort_rc_text(rc),
+                    detail
+                );
+            } else {
+                snprintf(
+                    msg,
+                    sizeof(msg),
+                    "LiteNPUSubgraph kernel init failed (uri=%s, rc=%d: %s)",
+                    (uri != NULL && uri[0] != '\0') ? uri : "<auto>",
+                    rc,
+                    ort_rc_text(rc)
+                );
+            }
+            free(uri);
+            return ort_make_status(api, ORT_FAIL, msg);
+        }
     }
 
     free(uri);
@@ -728,7 +1149,8 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
     litenpu_tensor_view_t stack_out[LITENPU_ORT_STACK_IO];
     litenpu_tensor_view_t *in_views = stack_in;
     litenpu_tensor_view_t *out_views = stack_out;
-    bool heap_io = false;
+    litenpu_ort_ctx_slot_t *slot = NULL;
+    char pool_detail[LITENPU_ORT_ERR_CAP];
     OrtStatus *st = NULL;
     size_t i;
     int rc;
@@ -765,21 +1187,30 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
             k->num_inputs,
             k->num_outputs
         );
-        pthread_mutex_lock(&k->mu);
-        snprintf(k->last_error, sizeof(k->last_error), "%s", msg);
-        pthread_mutex_unlock(&k->mu);
+        ort_write_kernel_error(k, msg);
         return ort_make_status(api, ORT_INVALID_ARGUMENT, msg);
     }
 
-    if (num_in > LITENPU_ORT_STACK_IO || num_out > LITENPU_ORT_STACK_IO) {
-        in_views  = (litenpu_tensor_view_t *)calloc(num_in > 0u ? num_in : 1u, sizeof(*in_views));
-        out_views = (litenpu_tensor_view_t *)calloc(num_out > 0u ? num_out : 1u, sizeof(*out_views));
-        if (in_views == NULL || out_views == NULL) {
-            free(in_views);
-            free(out_views);
-            return ort_make_status(api, ORT_FAIL, "Out of memory allocating ORT tensor views");
+    slot = ort_checkout_slot(k, &rc, pool_detail, sizeof(pool_detail));
+    if (slot == NULL) {
+        const char *msg = (pool_detail[0] != '\0') ? pool_detail : ort_rc_text(rc);
+        ort_write_kernel_error(k, msg);
+        return ort_make_status(api, ORT_FAIL, msg);
+    }
+
+    if (num_in > LITENPU_ORT_STACK_IO) {
+        if (slot->in_views == NULL) {
+            st = ort_make_status(api, ORT_FAIL, "Missing ORT input view buffer");
+            goto cleanup;
         }
-        heap_io = true;
+        in_views = slot->in_views;
+    }
+    if (num_out > LITENPU_ORT_STACK_IO) {
+        if (slot->out_views == NULL) {
+            st = ort_make_status(api, ORT_FAIL, "Missing ORT output view buffer");
+            goto cleanup;
+        }
+        out_views = slot->out_views;
     }
 
     for (i = 0u; i < num_in; ++i) {
@@ -807,7 +1238,7 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
 
         rc = litenpu_model_get_output_info(k->model, (uint32_t)i, &info);
         if (rc != LITENPU_OK) {
-            st = ort_make_status(api, ORT_FAIL, litenpu_strerror(rc));
+            st = ort_make_status(api, ORT_FAIL, ort_rc_text(rc));
             goto cleanup;
         }
         ndim = (info.ndim >= 1u && info.ndim <= 4u) ? (size_t)info.ndim : 1u;
@@ -829,9 +1260,10 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
     }
 
     {
-        char err_msg[256];
-        rc = ort_compute_locked(
+        char err_msg[LITENPU_ORT_ERR_CAP];
+        rc = ort_run_in_slot(
             k,
+            slot,
             in_views,
             (uint32_t)num_in,
             out_views,
@@ -844,16 +1276,13 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
             st = ort_make_status(
                 api,
                 ORT_FAIL,
-                (err_msg[0] != '\0') ? err_msg : litenpu_strerror(rc)
+                (err_msg[0] != '\0') ? err_msg : ort_rc_text(rc)
             );
         }
     }
 
 cleanup:
-    if (heap_io) {
-        free(in_views);
-        free(out_views);
-    }
+    ort_return_slot(k, slot);
     return st;
 }
 

@@ -5,7 +5,30 @@
  * SPDX-License-Identifier: BSD-2-Clause
  *
  * Zero-ORT-source-rebuild ONNX Runtime CustomOp plugin & C API for
- * `com.litenpu::LiteNPUSubgraph` built on `litenpu_model_t` + `litenpu_session_t`.
+ * `com.litenpu::LiteNPUSubgraph` built only on the public `litenpu.h` runtime API.
+ *
+ * Threading/ownership contract:
+ *   - Each kernel owns one immutable shared `litenpu_model_t` and a pool of
+ *     `litenpu_context_t` request contexts. The concurrency unit is the context:
+ *     concurrent `KernelComputeV2`/direct-C calls are dispatched to distinct
+ *     pooled contexts (one per active infer request/thread), while sequential
+ *     calls reuse a context. A context is never submitted concurrently; its
+ *     `LITENPU_ERR_BUSY` ordering rule is preserved by exclusive checkout.
+ *   - Per-request tensor views use stack storage for normal IO arities and live
+ *     in the owning request context slot for large arities, so there is no
+ *     per-execute `O(items)` heap allocation. Contexts/views are created during
+ *     kernel setup/lazy pool growth and destroyed deterministically with the
+ *     kernel (in-flight computes are drained first).
+ *   - Direct C `litenpu_tensor_view_t` arguments (single and batch) pass through
+ *     unchanged to the runtime: BO-backed views (`bo`/`bo_offset`), `RAW`
+ *     quantized views, `INT32`/mixed-dtype tensors, scales/zero-points and
+ *     strides are interpreted by the runtime's canonical session/context IO
+ *     boundary rather than re-laid out by the adapter.
+ *   - `fallback_policy` is passed unchanged to model/context creation. `disabled`
+ *     rejects packages requiring genuine CPU operator fallback layers with a
+ *     deterministic error; `auto_cpu`/`force_cpu` enable the runtime's explicit
+ *     fallback policy. The adapter never silently re-runs a failed subgraph on
+ *     CPU.
  */
 
 #ifndef LITENPU_ADAPTERS_ORT_CUSTOM_OP_H
@@ -282,6 +305,20 @@ LITENPU_API int litenpu_ort_custom_op_compute(
     uint32_t                     num_in,
     litenpu_tensor_view_t       *outputs,
     uint32_t                     num_out,
+    litenpu_run_stats_t         *stats_out);
+
+/*
+ * Batch compute through one checked-out request context (`litenpu_context_run_batch`).
+ * `items` follow the public `litenpu_batch_item_t`/`litenpu_tensor_view_t` contract
+ * (host or BO-backed views, RAW quantized/INT32 passthrough, runtime batch flags).
+ * The context is returned to the kernel pool after the call; no per-item heap
+ * allocation is performed by the adapter.
+ */
+LITENPU_API int litenpu_ort_custom_op_compute_batch(
+    litenpu_ort_kernel_t        *kernel,
+    const litenpu_batch_item_t  *items,
+    uint32_t                     num_items,
+    uint32_t                     flags,
     litenpu_run_stats_t         *stats_out);
 
 LITENPU_API void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel);
