@@ -2020,6 +2020,9 @@ int litenpu_session_run_batch(
 
             /* Lock session while preparing slots & copying bindings; `sess_lock -> dev_lock`. */
             sess_lock_session(sess);
+            if (use_batch_api) {
+                litenpu_runner_batch_request_slices(sess->runner, chunk);
+            }
             for (c = 0u; c < chunk; ++c) {
                 const litenpu_batch_item_t *it = &items[offset + c];
                 if ((it->num_in > 0u && it->inputs == NULL) ||
@@ -2051,6 +2054,7 @@ int litenpu_session_run_batch(
             }
             if (rc != LITENPU_OK) {
                 if (use_batch_api) {
+                    litenpu_runner_batch_request_slices(sess->runner, 0u);
                     litenpu_runner_abort_batch_all(sess->runner);
                 } else {
                     litenpu_runner_abort_prepared_async(sess->runner);

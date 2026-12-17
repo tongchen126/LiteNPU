@@ -28,12 +28,20 @@ Verifies:
     total/max/wait counts and 0-ULP;
   * NULL item / partial prepare / submit error / stale handle / wait error /
     workspace growth admission failure + mid-allocation rollback, direct caller
-    BO pin/leak cleanup, and destroy cleanup.
+    BO pin/leak cleanup, and destroy cleanup;
+  * compiler-emitted mixed slot-4 ONCHIP / slot-6 DDR shared-root fallback
+    package through kernel batch and multi-slot async: distinct per-item/per-slot
+    template windows, independent graph handles/descriptors, 0-ULP, warm handle
+    reuse, no BO pins, and fresh-handle release on non-stale async submit failure;
+  * ONCHIP sync bake -> lazy async grow demotion -> batch -> sync 0-ULP with
+    rebaked ARENA descriptors, memory-tight 2-item batch achieved 2-slice growth,
+    and bounded slot-4 slice BO ``owner_dev`` metadata.
 """
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import importlib.util
 import os
 from pathlib import Path
 import shlex
@@ -42,9 +50,12 @@ import subprocess
 import unittest
 
 import numpy as np
+import onnx
 
 from litenpu.common import DType, HWFeature, HardwareConfig, get_build_dir, get_tool_env
 from litenpu.compiler import compile_onnx_to_package
+from litenpu.compiler import plan_builder as pb
+from litenpu.compiler import plan_schema as ps
 from litenpu.driver import (
     get_driver_common_dir,
     get_driver_include_dir,
@@ -66,6 +77,10 @@ _HW = HardwareConfig(
 _HW_ONCHIP = HardwareConfig(
     tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
     dma_bus_width=128, onchip_arena_bytes=65536, features=HWFeature.FULL,
+)
+_HW_MIXED_VIT = HardwareConfig(
+    tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
+    dma_bus_width=128, onchip_arena_bytes=1024, features=HWFeature.VIT,
 )
 
 
@@ -102,6 +117,17 @@ def _make_nchw_model():
     return builder.finalize("X", (1, 16, 3, 5), y, (1, 16, 3, 5))
 
 
+def _load_prepare_model_bundle():
+    spec = importlib.util.spec_from_file_location(
+        "prepare_model_bundle_bgs_mod",
+        _REPO_ROOT / "demo" / "riscv_linux" / "prepare_model_bundle.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _hw_segments(parsed) -> tuple[int, int, int]:
     segments = 0
     descs = 0
@@ -124,6 +150,15 @@ def _write_fixtures() -> dict[str, int]:
     onchip = compile_onnx_to_package(_make_pure_model(), hw_config=_HW_ONCHIP)
     hybrid = compile_onnx_to_package(build_parametric_deconv_onnx(), hw_config=_HW)
     nchw = compile_onnx_to_package(_make_nchw_model(), hw_config=_HW)
+    mixed_onnx = _FIXTURE_DIR / "mixed_vit_cnn.onnx"
+    _load_prepare_model_bundle().build_representative_cnn_onnx(mixed_onnx)
+    mixed_res = pb.compile_onnx_to_v6_package(
+        onnx.load(str(mixed_onnx)), hw_config=_HW_MIXED_VIT
+    )
+    mixed_parsed = ps.parse_v6_package(mixed_res.pkg_bytes)
+    if len(mixed_parsed.plan.buffers) != 7:
+        raise AssertionError(f"mixed VIT fixture buffers={len(mixed_parsed.plan.buffers)}")
+    mseg, mdescs, mbytes = _hw_segments(mixed_parsed)
     pseg, pdescs, pbytes = _hw_segments(pure.parsed)
     oseg, odescs, obytes = _hw_segments(onchip.parsed)
     hseg, hdescs, hbytes = _hw_segments(hybrid.parsed)
@@ -136,20 +171,27 @@ def _write_fixtures() -> dict[str, int]:
         raise AssertionError(f"hybrid fixture unexpected segments={hseg}")
     if nseg != 1 or ndescs == 0:
         raise AssertionError(f"nchw fixture unexpected seg={nseg} descs={ndescs}")
+    if mseg != 1 or mdescs == 0 or not all(int(st.kind) == 0 for st in mixed_parsed.plan.steps):
+        raise AssertionError(f"mixed VIT fixture unexpected seg={mseg} descs={mdescs}")
     pure_path = _FIXTURE_DIR / "pure.pkg.bin"
     onchip_path = _FIXTURE_DIR / "onchip.pkg.bin"
     hybrid_path = _FIXTURE_DIR / "hybrid.pkg.bin"
     nchw_path = _FIXTURE_DIR / "nchw.pkg.bin"
+    mixed_vit_path = _FIXTURE_DIR / "mixed_vit.pkg.bin"
     pure_path.write_bytes(pure.pkg_bytes)
     onchip_path.write_bytes(onchip.pkg_bytes)
     hybrid_path.write_bytes(hybrid.pkg_bytes)
     nchw_path.write_bytes(nchw.pkg_bytes)
+    mixed_vit_path.write_bytes(mixed_res.pkg_bytes)
     return {
         "pure_bytes": pbytes,
         "pure_descs": pdescs,
         "onchip_path": str(onchip_path),
         "onchip_bytes": obytes,
         "onchip_descs": odescs,
+        "mixed_vit_path": str(mixed_vit_path),
+        "mixed_vit_bytes": mbytes,
+        "mixed_vit_descs": mdescs,
         "hybrid_segments": hseg,
         "hybrid_bytes": hbytes,
         "hybrid_descs": hdescs,
@@ -174,6 +216,7 @@ _BATCH_GROUP_HARNESS_C = r"""
 #include "litenpu_driver.h"
 #include "litenpu_internal.h"
 #include "litenpu_runner.h"
+#include "litenpu_runtime.h"
 #include "litenpu_scheduler.h"
 #include "litenpu_session.h"
 
@@ -1234,8 +1277,7 @@ static int scenario_pure_batch3(const char *pure_path, uint64_t pure_bytes,
                   e.fc.c.batch_max_items == 3u, "pure batch3 submit_batch shape");
     HARNESS_CHECK(e.fc.c.wait_fence == 1u && e.fc.c.submit_graph == 0u,
                   "pure batch3 single group wait");
-    HARNESS_CHECK(e.fc.c.mem_sync <= 12u &&
-                  (onchip_case || e.fc.c.mem_sync > 0u),
+    HARNESS_CHECK(e.fc.c.mem_sync > 0u && e.fc.c.mem_sync <= 12u,
                   "pure batch3 bounded range sync");
     HARNESS_CHECK(e.fc.last_batch_n == 3u, "pure batch3 observed items");
     for (i = 0u; i < 3u; ++i) {
@@ -2303,6 +2345,516 @@ static int scenario_batch_binding_validation(const char *pure_path)
     return HARNESS_OK;
 }
 
+static uint32_t fake_used_graph_count(const fake_ctx_t *fc)
+{
+    uint32_t i;
+    uint32_t n = 0u;
+    if (fc == NULL) {
+        return 0u;
+    }
+    for (i = 0u; i < HARNESS_MAX_GRAPHS; ++i) {
+        if (fc->graphs[i].used) {
+            n += 1u;
+        }
+    }
+    return n;
+}
+
+static bool fake_graph_crc_for_handle(const fake_ctx_t *fc, uint32_t handle,
+                                      uint32_t *crc_out)
+{
+    uint32_t i;
+    if (fc == NULL || crc_out == NULL || handle == 0u) {
+        return false;
+    }
+    for (i = 0u; i < HARNESS_MAX_GRAPHS; ++i) {
+        if (fc->graphs[i].used && fc->graphs[i].handle == handle) {
+            *crc_out = fc->graphs[i].desc_crc32;
+            return true;
+        }
+    }
+    return false;
+}
+
+static int scenario_mixed_slot46_kernel(const char *mixed_path,
+                                        uint64_t mixed_bytes,
+                                        uint64_t mixed_descs)
+{
+    env_t e;
+    litenpu_runner_cfg_t hcfg;
+    litenpu_runner_t *hold = NULL;
+    litenpu_runner_t *runner = NULL;
+    litenpu_session_t *sess = NULL;
+    litenpu_session_t *sess2 = NULL;
+    litenpu_batch_item_t items[4];
+    litenpu_tensor_view_t iv[4], ov[4];
+    litenpu_runner_in_t rin;
+    litenpu_runner_out_t rout;
+    litenpu_runner_async_t req;
+    litenpu_async_handle_t ah[4];
+    uint8_t *in_buf[4];
+    uint8_t *out_buf[4];
+    uint8_t *exp_buf = NULL;
+    uint32_t cold_handles[4];
+    uint32_t cold_crcs[4];
+    uint32_t b;
+    uint32_t j;
+    uint32_t live;
+    int rc;
+
+    (void)mixed_descs;
+    HARNESS_CHECK(env_setup_mode(&e, mixed_path, 1024ULL) == LITENPU_OK,
+                  "env mixed slot4/6 kernel");
+    env_enable_transform(&e);
+    HARNESS_CHECK(litenpu_onchip_avail_bytes(e.dev, 0u) == 1024ULL,
+                  "mixed onchip initial capacity");
+    litenpu_runner_cfg_init_default(&hcfg);
+    hcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    hcfg.timeout_ms = 1000u;
+    HARNESS_CHECK(litenpu_runner_create_from_model(e.dev, e.model, &hcfg, &hold) ==
+                  LITENPU_OK && hold != NULL, "mixed onchip holder runner");
+    HARNESS_CHECK(litenpu_onchip_avail_bytes(e.dev, 0u) == 0ULL,
+                  "mixed onchip consumed by holder");
+    HARNESS_CHECK(sess_create(&e, &sess) == LITENPU_OK && sess != NULL,
+                  "mixed fallback session create");
+    exp_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(exp_buf != NULL, "mixed alloc exp");
+    for (b = 0u; b < 4u; ++b) {
+        in_buf[b] = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+        out_buf[b] = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+        HARNESS_CHECK(in_buf[b] != NULL && out_buf[b] != NULL, "mixed alloc io");
+        for (j = 0u; j < e.in_info.byte_size; ++j) {
+            in_buf[b][j] = (uint8_t)((b * 67u + j * 29u + 11u) & 0xFFu);
+        }
+        make_raw_view(&e.in_info, in_buf[b], &iv[b]);
+        make_raw_view(&e.out_info, out_buf[b], &ov[b]);
+        memset(&items[b], 0, sizeof(items[b]));
+        items[b].inputs = &iv[b];
+        items[b].num_in = 1u;
+        items[b].outputs = &ov[b];
+        items[b].num_out = 1u;
+    }
+
+    /* 1. Cold 4-item kernel batch on fallback mixed shared root: distinct
+     * per-item template windows/handles; all items 0-ULP. */
+    metrics_reset(&e.fc);
+    for (b = 0u; b < 4u; ++b) {
+        memset(out_buf[b], 0xA5, e.out_info.byte_size);
+    }
+    rc = litenpu_session_run_batch(sess, items, 4u,
+                                   LITENPU_BATCH_FLAG_GROUP_WAIT, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "mixed batch4 run");
+    HARNESS_CHECK(e.fc.c.submit_batch == 1u && e.fc.c.batch_items_total == 4u &&
+                  e.fc.c.batch_max_items == 4u && e.fc.c.wait_fence == 1u,
+                  "mixed batch4 group counts");
+    HARNESS_CHECK(e.fc.c.graph_create == 4u && fake_used_graph_count(&e.fc) == 4u,
+                  "mixed batch4 distinct per-window graph handles");
+    HARNESS_CHECK(e.fc.c.desc_bytes_copied == 4ULL * mixed_bytes,
+                  "mixed batch4 per-window descriptor copies");
+    for (b = 0u; b < 4u; ++b) {
+        cold_handles[b] = e.fc.last_batch_handles[b];
+        HARNESS_CHECK(cold_handles[b] != 0u &&
+                      fake_graph_crc_for_handle(&e.fc, cold_handles[b],
+                                                &cold_crcs[b]),
+                      "mixed batch4 live handle");
+        for (j = 0u; j < b; ++j) {
+            HARNESS_CHECK(cold_handles[j] != cold_handles[b],
+                          "mixed batch4 distinct handles");
+            HARNESS_CHECK(cold_crcs[j] != cold_crcs[b],
+                          "mixed batch4 distinct template windows");
+        }
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "mixed batch4 item 0-ULP");
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "mixed batch4 no pins");
+
+    /* 2. Warm batch reuses all 4 handles with zero graph creates/copies. */
+    metrics_reset(&e.fc);
+    for (b = 0u; b < 4u; ++b) {
+        memset(out_buf[b], 0x5A, e.out_info.byte_size);
+    }
+    rc = litenpu_session_run_batch(sess, items, 4u, 0u, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "mixed batch4 warm run");
+    HARNESS_CHECK(e.fc.c.graph_create == 0u && e.fc.c.desc_bytes_copied == 0ULL &&
+                  e.fc.c.submit_batch == 1u && fake_used_graph_count(&e.fc) == 4u,
+                  "mixed batch4 warm graph handle reuse");
+    for (b = 0u; b < 4u; ++b) {
+        HARNESS_CHECK(e.fc.last_batch_handles[b] == cold_handles[b],
+                      "mixed batch4 warm same handles");
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "mixed batch4 warm 0-ULP");
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "mixed batch4 warm no pins");
+    litenpu_session_destroy(sess);
+    sess = NULL;
+    HARNESS_CHECK(fake_used_graph_count(&e.fc) == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "mixed batch4 destroy releases all handles");
+
+    /* 3. Four simultaneous kernel async requests with differing slice
+     * windows: 4 distinct live handles, all wait 0-ULP. */
+    HARNESS_CHECK(sess_create(&e, &sess2) == LITENPU_OK && sess2 != NULL,
+                  "mixed async session2 create");
+    metrics_reset(&e.fc);
+    for (b = 0u; b < 4u; ++b) {
+        memset(out_buf[b], 0xC3, e.out_info.byte_size);
+        memset(&ah[b], 0, sizeof(ah[b]));
+        rc = litenpu_session_run_async(sess2, &iv[b], 1u, &ov[b], 1u, &ah[b]);
+        HARNESS_CHECK(rc == LITENPU_OK && ah[b].handle_id != 0ULL,
+                      "mixed async submit");
+    }
+    HARNESS_CHECK(e.fc.c.graph_create == 4u && e.fc.c.submit_graph == 4u &&
+                  fake_used_graph_count(&e.fc) == 4u,
+                  "mixed async distinct per-slot graph handles");
+    live = fake_used_graph_count(&e.fc);
+    HARNESS_CHECK(live == 4u, "mixed async live handles");
+    for (b = 0u; b < 4u; ++b) {
+        HARNESS_CHECK(ah[b].handle_id != ah[(b + 1u) % 4u].handle_id ||
+                      b == 3u, "mixed async distinct session handles");
+        HARNESS_CHECK(litenpu_session_wait(sess2, ah[b], 1000u, NULL) == LITENPU_OK,
+                      "mixed async wait");
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "mixed async item 0-ULP");
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "mixed async no pins");
+    litenpu_session_destroy(sess2);
+    sess2 = NULL;
+    HARNESS_CHECK(fake_used_graph_count(&e.fc) == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "mixed async destroy releases all handles");
+
+    /* 4. NEW-3: non-stale submit failure on a fresh async multi preparation
+     * must release the newly created graph handle before slot clear. */
+    HARNESS_CHECK(litenpu_runner_create_from_model(e.dev, e.model, &hcfg, &runner) ==
+                  LITENPU_OK && runner != NULL, "mixed fault runner create");
+    metrics_reset(&e.fc);
+    memset(&rin, 0, sizeof(rin));
+    memset(&rout, 0, sizeof(rout));
+    memset(&req, 0, sizeof(req));
+    memset(out_buf[0], 0xEE, e.out_info.byte_size);
+    rin.data = in_buf[0];
+    rin.byte_size = e.in_info.byte_size;
+    rout.data = out_buf[0];
+    rout.byte_size = e.out_info.byte_size;
+    e.fc.submit_graph_fail_next_rc = LITENPU_ERR_BACKEND;
+    rc = litenpu_runner_submit_async(runner, 0u, &rin, 1u, &rout, 1u, 0u, &req);
+    HARNESS_CHECK(rc == LITENPU_ERR_BACKEND, "fresh async submit failure rc");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_destroy == 1u &&
+                  e.fc.c.graph_destroy_missing == 0u &&
+                  fake_used_graph_count(&e.fc) == 0u,
+                  "fresh async submit failure releases handle");
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "fresh async failure no pins");
+    memset(&req, 0, sizeof(req));
+    rc = litenpu_runner_submit_async(runner, 0u, &rin, 1u, &rout, 1u, 0u, &req);
+    HARNESS_CHECK(rc == LITENPU_OK, "fresh async retry submit");
+    HARNESS_CHECK(e.fc.c.graph_create == 2u && fake_used_graph_count(&e.fc) == 1u,
+                  "fresh async retry creates live handle");
+    HARNESS_CHECK(litenpu_runner_wait_async(runner, &req, NULL) == LITENPU_OK,
+                  "fresh async retry wait");
+    compute_expected_transform(in_buf[0], e.in_info.byte_size,
+                               exp_buf, e.out_info.byte_size);
+    HARNESS_CHECK(memcmp(out_buf[0], exp_buf, e.out_info.byte_size) == 0,
+                  "fresh async retry 0-ULP");
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+    HARNESS_CHECK(fake_used_graph_count(&e.fc) == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "fault runner destroy no leak");
+
+    litenpu_runner_destroy(hold);
+    hold = NULL;
+    HARNESS_CHECK(fake_used_graph_count(&e.fc) == 0u, "holder destroy clean");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "mixed kernel close cleanup");
+    free(exp_buf);
+    for (b = 0u; b < 4u; ++b) {
+        free(in_buf[b]);
+        free(out_buf[b]);
+    }
+    return HARNESS_OK;
+}
+
+static int scenario_onchip_sync_grow_kernel(const char *onchip_path,
+                                           uint64_t onchip_bytes,
+                                           uint64_t onchip_descs)
+{
+    env_t e;
+    litenpu_session_t *sess = NULL;
+    litenpu_tensor_view_t iv[2], ov[2];
+    litenpu_batch_item_t items[2];
+    litenpu_async_handle_t ah;
+    litenpu_run_stats_t stats;
+    uint8_t *in_buf[2];
+    uint8_t *out_buf[2];
+    uint8_t *exp_buf = NULL;
+    uint32_t sync_crc = 0u;
+    uint32_t async_crc = 0u;
+    uint32_t sync_handle = 0u;
+    uint32_t b;
+    uint32_t j;
+    int rc;
+
+    (void)onchip_descs;
+    HARNESS_CHECK(env_setup_mode(&e, onchip_path, 65536ULL) == LITENPU_OK,
+                  "env onchip sync grow");
+    env_enable_transform(&e);
+    HARNESS_CHECK(sess_create(&e, &sess) == LITENPU_OK && sess != NULL,
+                  "onchip sync grow session");
+    exp_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(exp_buf != NULL, "onchip sync grow exp");
+    for (b = 0u; b < 2u; ++b) {
+        in_buf[b] = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+        out_buf[b] = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+        HARNESS_CHECK(in_buf[b] != NULL && out_buf[b] != NULL, "onchip sync grow io");
+        for (j = 0u; j < e.in_info.byte_size; ++j) {
+            in_buf[b][j] = (uint8_t)((b * 41u + j * 13u + 7u) & 0xFFu);
+        }
+        make_raw_view(&e.in_info, in_buf[b], &iv[b]);
+        make_raw_view(&e.out_info, out_buf[b], &ov[b]);
+        memset(&items[b], 0, sizeof(items[b]));
+        items[b].inputs = &iv[b];
+        items[b].num_in = 1u;
+        items[b].outputs = &ov[b];
+        items[b].num_out = 1u;
+    }
+    metrics_reset(&e.fc);
+    memset(out_buf[0], 0x5A, e.out_info.byte_size);
+    memset(&stats, 0, sizeof(stats));
+    rc = litenpu_session_run(sess, &iv[0], 1u, &ov[0], 1u, &stats);
+    HARNESS_CHECK(rc == LITENPU_OK, "onchip pre-grow sync");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && fake_used_graph_count(&e.fc) == 1u &&
+                  e.fc.c.desc_bytes_copied == onchip_bytes,
+                  "onchip pre-grow sync baked graph");
+    sync_handle = e.fc.last_submit_handle;
+    HARNESS_CHECK(fake_graph_crc_for_handle(&e.fc, sync_handle, &sync_crc),
+                  "onchip pre-grow sync crc");
+    compute_expected_transform(in_buf[0], e.in_info.byte_size,
+                               exp_buf, e.out_info.byte_size);
+    HARNESS_CHECK(memcmp(out_buf[0], exp_buf, e.out_info.byte_size) == 0,
+                  "onchip pre-grow sync 0-ULP");
+
+    /* Lazy async grow demotes ONCHIP slot4 -> ARENA and invalidates baked
+     * space-7 descriptors; the async graph must be rebuilt from ARENA bytes. */
+    memset(out_buf[1], 0x5A, e.out_info.byte_size);
+    memset(&ah, 0, sizeof(ah));
+    rc = litenpu_session_run_async(sess, &iv[1], 1u, &ov[1], 1u, &ah);
+    HARNESS_CHECK(rc == LITENPU_OK && ah.handle_id != 0ULL,
+                  "onchip post-grow async submit");
+    HARNESS_CHECK(litenpu_session_wait(sess, ah, 1000u, NULL) == LITENPU_OK,
+                  "onchip post-grow async wait");
+    HARNESS_CHECK(e.fc.c.graph_create == 2u && fake_used_graph_count(&e.fc) == 2u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "onchip post-grow async rebaked graph");
+    HARNESS_CHECK(e.fc.last_submit_handle != sync_handle &&
+                  fake_graph_crc_for_handle(&e.fc, e.fc.last_submit_handle, &async_crc) &&
+                  async_crc != sync_crc,
+                  "onchip post-grow async descriptors rebaked from ARENA");
+    compute_expected_transform(in_buf[1], e.in_info.byte_size,
+                               exp_buf, e.out_info.byte_size);
+    HARNESS_CHECK(memcmp(out_buf[1], exp_buf, e.out_info.byte_size) == 0,
+                  "onchip post-grow async 0-ULP");
+
+    /* Batch after demotion uses ARENA slice descriptors for both items. */
+    memset(out_buf[0], 0xA5, e.out_info.byte_size);
+    memset(out_buf[1], 0xA5, e.out_info.byte_size);
+    rc = litenpu_session_run_batch(sess, items, 2u, 0u, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "onchip post-grow batch2");
+    for (b = 0u; b < 2u; ++b) {
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "onchip post-grow batch 0-ULP");
+    }
+
+    /* Final sync must rebake/use ARENA descriptors, not stale ONCHIP space-7. */
+    memset(out_buf[0], 0x5A, e.out_info.byte_size);
+    memset(&stats, 0, sizeof(stats));
+    rc = litenpu_session_run(sess, &iv[0], 1u, &ov[0], 1u, &stats);
+    HARNESS_CHECK(rc == LITENPU_OK, "onchip post-grow sync");
+    compute_expected_transform(in_buf[0], e.in_info.byte_size,
+                               exp_buf, e.out_info.byte_size);
+    HARNESS_CHECK(memcmp(out_buf[0], exp_buf, e.out_info.byte_size) == 0,
+                  "onchip post-grow sync 0-ULP");
+    HARNESS_CHECK(e.fc.c.graph_destroy_missing == 0u, "onchip grow graph destroys exact");
+    litenpu_session_destroy(sess);
+    sess = NULL;
+    HARNESS_CHECK(fake_used_graph_count(&e.fc) == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "onchip sync grow destroy handles");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "onchip sync grow close cleanup");
+    free(exp_buf);
+    for (b = 0u; b < 2u; ++b) {
+        free(in_buf[b]);
+        free(out_buf[b]);
+    }
+    return HARNESS_OK;
+}
+
+static uint64_t estimate_pure_grow_need(const env_t *e, uint32_t slices)
+{
+    const litenpu_rt_model_t *rt;
+    uint64_t peak = 0ULL;
+    uint32_t n;
+    uint32_t i;
+
+    if (e == NULL || e->model == NULL || slices == 0u) {
+        return 0ULL;
+    }
+    rt = litenpu_model_get_rt_model(e->model);
+    if (rt == NULL || !rt->initialized) {
+        return 0ULL;
+    }
+    n = litenpu_rt_model_slot_count(rt);
+    for (i = 0u; i < n; ++i) {
+        const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(rt, i);
+        uint64_t base, stride, target, alloc;
+        if (ms == NULL) {
+            return 0ULL;
+        }
+        if (litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+            continue;
+        }
+        if (ms->plan_size_bytes == 0ULL || ms->copies == 0u ||
+            ms->plan_size_bytes > (UINT64_MAX / (uint64_t)ms->copies)) {
+            return 0ULL;
+        }
+        base = ms->plan_size_bytes * (uint64_t)ms->copies;
+        stride = LITENPU_PAD64(base);
+        if ((uint64_t)(slices - 1u) > ((UINT64_MAX - base) / stride)) {
+            return 0ULL;
+        }
+        target = (uint64_t)(slices - 1u) * stride + base;
+        alloc = LITENPU_PAD64(target);
+        if (peak > UINT64_MAX - alloc) {
+            return 0ULL;
+        }
+        peak += alloc;
+    }
+    return peak;
+}
+
+static int scenario_achieved_batch_fallback(const char *pure_path)
+{
+    env_t e;
+    litenpu_session_t *sess = NULL;
+    litenpu_batch_item_t items[2];
+    litenpu_tensor_view_t iv[2], ov[2];
+    litenpu_bo_t *dummy = NULL;
+    litenpu_device_info_t dinfo;
+    uint8_t *in_buf[2];
+    uint8_t *out_buf[2];
+    uint8_t *exp_buf = NULL;
+    uint64_t need2, need4, spare;
+    uint32_t b;
+    uint32_t j;
+    int rc;
+
+    HARNESS_CHECK(env_setup_mode(&e, pure_path, 0ULL) == LITENPU_OK,
+                  "env achieved fallback");
+    env_enable_transform(&e);
+    HARNESS_CHECK(sess_create(&e, &sess) == LITENPU_OK && sess != NULL,
+                  "achieved fallback session create");
+    exp_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(exp_buf != NULL, "achieved fallback exp");
+    for (b = 0u; b < 2u; ++b) {
+        in_buf[b] = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+        out_buf[b] = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+        HARNESS_CHECK(in_buf[b] != NULL && out_buf[b] != NULL,
+                      "achieved fallback io alloc");
+        for (j = 0u; j < e.in_info.byte_size; ++j) {
+            in_buf[b][j] = (uint8_t)((b * 53u + j * 17u + 9u) & 0xFFu);
+        }
+        make_raw_view(&e.in_info, in_buf[b], &iv[b]);
+        make_raw_view(&e.out_info, out_buf[b], &ov[b]);
+        memset(&items[b], 0, sizeof(items[b]));
+        items[b].inputs = &iv[b];
+        items[b].num_in = 1u;
+        items[b].outputs = &ov[b];
+        items[b].num_out = 1u;
+    }
+    need2 = estimate_pure_grow_need(&e, 2u);
+    need4 = estimate_pure_grow_need(&e, 4u);
+    HARNESS_CHECK(need2 > 0ULL && need4 > need2 + 1024ULL,
+                  "achieved fallback grow need estimates");
+    HARNESS_CHECK(litenpu_get_device_info(e.dev, &dinfo) == LITENPU_OK,
+                  "achieved fallback info before fill");
+    HARNESS_CHECK(dinfo.mem_free_bytes > need2 + 1024ULL,
+                  "achieved fallback initial free room");
+    spare = dinfo.mem_free_bytes - need2 - 512ULL;
+    HARNESS_CHECK(litenpu_bo_alloc(e.dev, LITENPU_BO_ARENA, spare, &dummy) ==
+                  LITENPU_OK && dummy != NULL, "achieved fallback filler alloc");
+    HARNESS_CHECK(litenpu_get_device_info(e.dev, &dinfo) == LITENPU_OK,
+                  "achieved fallback info after fill");
+    HARNESS_CHECK(dinfo.mem_free_bytes >= need2 &&
+                  dinfo.mem_free_bytes < need4,
+                  "achieved fallback memory window between 2 and 4 slices");
+
+    /* Memory-tight window: only 2 slices fit (grow-to-4 would NO_MEM). The
+     * 2-item batch requests/grows exactly 2 achieved slices and completes
+     * 0-ULP; subsequent capacity reflects the achieved 2-slice workspace. */
+    metrics_reset(&e.fc);
+    for (b = 0u; b < 2u; ++b) {
+        memset(out_buf[b], 0x5A, e.out_info.byte_size);
+    }
+    rc = litenpu_session_run_batch(sess, items, 2u, 0u, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "achieved fallback batch2 run");
+    HARNESS_CHECK(e.fc.c.submit_batch == 1u && e.fc.c.batch_items_total == 2u &&
+                  e.fc.c.batch_max_items == 2u && e.fc.c.graph_create == 1u &&
+                  e.fc.c.graph_live == 1u,
+                  "achieved fallback batch2 counts");
+    for (b = 0u; b < 2u; ++b) {
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "achieved fallback item 0-ULP");
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "achieved fallback no pins");
+
+    /* Warm second batch reuses configured 2-slice workspace/handle. */
+    metrics_reset(&e.fc);
+    for (b = 0u; b < 2u; ++b) {
+        memset(out_buf[b], 0xA5, e.out_info.byte_size);
+    }
+    HARNESS_CHECK(litenpu_session_run_batch(sess, items, 2u, 0u, NULL) == LITENPU_OK,
+                  "achieved fallback warm batch2");
+    HARNESS_CHECK(e.fc.c.graph_create == 0u && e.fc.c.graph_destroy == 0u &&
+                  fake_used_graph_count(&e.fc) == 1u &&
+                  e.fc.c.submit_batch == 1u,
+                  "achieved fallback warm reuse");
+    for (b = 0u; b < 2u; ++b) {
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "achieved fallback warm 0-ULP");
+    }
+    HARNESS_CHECK(litenpu_bo_free(e.dev, dummy) == LITENPU_OK,
+                  "achieved fallback free filler");
+    dummy = NULL;
+    litenpu_session_destroy(sess);
+    sess = NULL;
+    HARNESS_CHECK(fake_used_graph_count(&e.fc) == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "achieved fallback graph cleanup");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "achieved fallback close cleanup");
+    free(exp_buf);
+    for (b = 0u; b < 2u; ++b) {
+        free(in_buf[b]);
+        free(out_buf[b]);
+    }
+    return HARNESS_OK;
+}
+
 static uint64_t parse_u64_arg(const char *s)
 {
     char *end = NULL;
@@ -2323,30 +2875,38 @@ int main(int argc, char **argv)
     const char *onchip_path;
     const char *hybrid_path;
     const char *nchw_path;
+    const char *mixed_vit_path;
     uint64_t pure_bytes;
     uint64_t pure_descs;
     uint64_t onchip_bytes;
     uint64_t onchip_descs;
     uint64_t hybrid_segments;
+    uint64_t mixed_vit_bytes;
+    uint64_t mixed_vit_descs;
     int failures = 0;
 
-    if (argc != 10) {
+    if (argc != 13) {
         fprintf(stderr, "Usage: %s <pure.pkg> <onchip.pkg> <hybrid.pkg> <nchw.pkg> "
-                        "<pure_bytes> <pure_descs> <onchip_bytes> <onchip_descs> "
-                        "<hybrid_segments>\n", argv[0]);
+                        "<mixed_vit.pkg> <pure_bytes> <pure_descs> <onchip_bytes> "
+                        "<onchip_descs> <hybrid_segments> <mixed_bytes> "
+                        "<mixed_descs>\n", argv[0]);
         return 2;
     }
     pure_path = argv[1];
     onchip_path = argv[2];
     hybrid_path = argv[3];
     nchw_path = argv[4];
-    pure_bytes = parse_u64_arg(argv[5]);
-    pure_descs = parse_u64_arg(argv[6]);
-    onchip_bytes = parse_u64_arg(argv[7]);
-    onchip_descs = parse_u64_arg(argv[8]);
-    hybrid_segments = parse_u64_arg(argv[9]);
+    mixed_vit_path = argv[5];
+    pure_bytes = parse_u64_arg(argv[6]);
+    pure_descs = parse_u64_arg(argv[7]);
+    onchip_bytes = parse_u64_arg(argv[8]);
+    onchip_descs = parse_u64_arg(argv[9]);
+    hybrid_segments = parse_u64_arg(argv[10]);
+    mixed_vit_bytes = parse_u64_arg(argv[11]);
+    mixed_vit_descs = parse_u64_arg(argv[12]);
     if (pure_bytes == 0ULL || pure_descs == 0ULL || onchip_bytes == 0ULL ||
-        onchip_descs == 0ULL || hybrid_segments == 0ULL) {
+        onchip_descs == 0ULL || hybrid_segments == 0ULL ||
+        mixed_vit_bytes == 0ULL || mixed_vit_descs == 0ULL) {
         fprintf(stderr, "FAIL invalid expected metadata\n");
         return 2;
     }
@@ -2360,6 +2920,11 @@ int main(int argc, char **argv)
     failures += scenario_direct_bo_batch(pure_path);
     failures += scenario_kernel_async_multi(pure_path);
     failures += scenario_batch_binding_validation(pure_path);
+    failures += scenario_mixed_slot46_kernel(mixed_vit_path, mixed_vit_bytes,
+                                              mixed_vit_descs);
+    failures += scenario_onchip_sync_grow_kernel(onchip_path, onchip_bytes,
+                                                 onchip_descs);
+    failures += scenario_achieved_batch_fallback(pure_path);
     if (failures != 0) {
         fprintf(stderr, "FAILURES %d\n", failures);
         return HARNESS_FAIL;
@@ -2447,10 +3012,11 @@ class TestBatchGroupSubmission(unittest.TestCase):
         nchw = _FIXTURE_DIR / "nchw.pkg.bin"
         argv = [
             str(self.probe_bin), str(pure), str(self.meta["onchip_path"]),
-            str(hybrid), str(nchw),
+            str(hybrid), str(nchw), str(self.meta["mixed_vit_path"]),
             str(self.meta["pure_bytes"]), str(self.meta["pure_descs"]),
             str(self.meta["onchip_bytes"]), str(self.meta["onchip_descs"]),
-            str(self.meta["hybrid_segments"]),
+            str(self.meta["hybrid_segments"]), str(self.meta["mixed_vit_bytes"]),
+            str(self.meta["mixed_vit_descs"]),
         ]
         proc = subprocess.run(
             argv, cwd=str(_REPO_ROOT), env=self.env, capture_output=True, text=True,

@@ -78,10 +78,12 @@ What is shared across the three modes:
   `access[]` are statically validated at load, and exact workspace access ranges are synced at
   HW segment boundaries (ADR-0007/0011/0013). On the kernel backend, per-segment graph handles
   are cached/reused per runner (created once warm; destroyed on teardown/stale invalidation) and
-  `run_batch()` uses bounded W=4 chunks over grown-in-place workspace root slices with one
-  `submit_batch_ext` call + one group-fence wait per chunk; non-kernel/direct async/batch grows
-  bounded multi-slot workspace slice views lazily on supported paths (kernel graph-cache or
-  ONCHIP-constrained models deterministically fall back to depth-1/serial W=1).
+  `run_batch()` uses bounded chunks up to W=4 over grown-in-place workspace root slices with one
+  `submit_batch_ext` call + one group-fence wait per chunk; pure-HW single-segment kernel and
+  non-kernel async/batch lazily grow bounded per-slot workspace slice views up to the achieved
+  capacity (ONCHIP workspaces may demote to DDR/mixed shared-root fallback when admitted;
+  memory-tight growth achieves fewer slices and exhaustion returns deterministic
+  `LITENPU_ERR_BUSY`/`NO_MEM`).
   `tile_loop.pipe_depth > 0` is deterministically rejected with `LITENPU_ERR_UNSUPPORTED_OP` on
   frozen HW ABI v3 (no cross-tile pipelining claim).
 
@@ -198,7 +200,7 @@ Consolidated limits:
 | `CommandRing v2` order / default | 5..16 (`32 … 65536` descriptors), default 10 | `software/include/litenpu_abi.h:80-83` |
 | Fence wait timeout default | 5000 ms | `driver/common/litenpu_internal.h:82-83` |
 | Hardware DMA timeout default | `0x00100000` cycles | `software/include/litenpu_abi.h:50-51` |
-| Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile. A context permits one active in-flight request; a session may hold multiple in-flight async requests across lazily grown runner arena slices up to its async-slot/runner-arena capacity (deterministic `LITENPU_ERR_BUSY` when exhausted; models with ONCHIP-layout slots or kernel graph-cache paths may remain depth-1/serial; ONCHIP workspaces may demote to DDR fallback when admitted with fallback enabled) | `driver/common/litenpu_session.c`, `driver/common/litenpu_runner.c` |
+| Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile. A context permits one active in-flight request; a session may hold multiple in-flight async requests across lazily grown runner arena slices up to its async-slot/runner-arena capacity (deterministic `LITENPU_ERR_BUSY` when exhausted; kernel graph-cache/ONCHIP/mixed shared-root slices are supported up to achieved capacity; ONCHIP workspaces may demote to DDR fallback when admitted with fallback enabled) | `driver/common/litenpu_session.c`, `driver/common/litenpu_runner.c` |
 | Zero-malloc pools: models / sessions / delegates / contexts / runners | 4 / 4 / 4 / 4 / 4 (bare-metal profile defaults 2 models / 4 sessions / 1 delegate / 4 contexts / 4 runners) | `driver/common/litenpu_session.c`, `driver/common/litenpu_context.c`, `driver/common/litenpu_runner.c` |
 | Static I/O arrays without a host allocator | 16 per model/session/context | `driver/common/litenpu_session.c`, `driver/common/litenpu_context.c` |
 
@@ -653,13 +655,13 @@ one private session/runner; its `thread_safe` knob serializes session entry poin
 mutex hooks exist. Unlike a single context, a session tracks multiple async slots
 (`LITENPU_SESSION_MAX_ASYNC_SLOTS` / `async_slot_cap`) and can have multiple pure-HW
 single-segment requests in flight when the underlying runner has grown enough arena slices (lazy
-`litenpu_runner_ensure_arena_slots()` on supported non-kernel paths); requests beyond the achieved
-slot capacity return `LITENPU_ERR_BUSY` before mutation. `litenpu_context_run_async()` remains
-single-flight per context (a second submit returns `LITENPU_ERR_BUSY`). Kernel graph-cache and
-ONCHIP-layout-constrained models can remain single-slot/single-item and fall back to one
-in-flight request / serial batch behavior deterministically (ONCHIP workspaces may demote to DDR
-fallback when admitted with fallback enabled). Non-pure-HW plans still run synchronously inside
-the session/context async slot and return replayable handles.
+`litenpu_runner_ensure_arena_slots()`); requests beyond the achieved slot capacity return
+`LITENPU_ERR_BUSY` before mutation. `litenpu_context_run_async()` remains single-flight per
+context (a second submit returns `LITENPU_ERR_BUSY`). Kernel graph-cache and ONCHIP/mixed
+shared-root models use independent per-slot template slices and graph handles up to achieved
+capacity (ONCHIP workspaces may demote to DDR fallback when admitted with fallback enabled;
+memory-tight growth achieves fewer slices deterministically). Non-pure-HW plans still run
+synchronously inside the session/context async slot and return replayable handles.
 
 `litenpu_context_bind_io()` binds a named input or output from the model metadata. It validates
 exact name, dtype compatibility (including FP32 boundary views for INT8/UINT8 models), layout
@@ -749,15 +751,17 @@ Parsing/quant helpers are unchanged from the Phase 5 public API contract.
 **Async / poll / wait / cancel:** `run_async()` gives real asynchronous CommandRing execution
 for pure-HW single-segment plans. The runner starts with one workspace root slot
 (`litenpu_runner_num_arena_slots() == 1`) and lazily grows synthetic per-slot slice views on
-demand via `litenpu_runner_ensure_arena_slots()` on supported non-kernel paths (bounded by
+demand via `litenpu_runner_ensure_arena_slots()` (bounded by
 `LITENPU_RUNNER_ASYNC_MAX_SLOTS` / `async_slot_cap`; workspace root BO count unchanged; ONCHIP
 workspaces demote to DDR fallback on grow when fallback admission is enabled). Each context
 permits one active in-flight request (a second submit returns `LITENPU_ERR_BUSY` before
 mutation); public session `run_async()` can keep multiple pure-HW single-segment requests in
 flight across distinct arena slots up to its bounded capacity and the runner's achieved arena
-slots (verified slot isolation/0-ULP in `test/test_p6_baremetal_batch.py` and
-`test/test_context_concurrency.py`; kernel graph-cache and ONCHIP-layout-constrained models may
-remain depth-1/single-item deterministically). Non-pure-HW plans (hybrid or multi-segment) run
+slots (verified slot isolation/0-ULP in `test/test_p6_baremetal_batch.py`,
+`test/test_context_concurrency.py`, and mixed/ONCHIP kernel
+`test/test_batch_group_submission.py` / `test/test_p10_context_residency.py`; kernel
+graph-cache and ONCHIP/mixed shared-root models grow independent per-slot template slices and
+graph handles up to achieved capacity). Non-pure-HW plans (hybrid or multi-segment) run
 synchronously inside the async slot and return a replayable handle whose `poll`/`wait` reports
 the completed result. `poll()` returns `LITENPU_POLL_DONE`,
 `LITENPU_POLL_PENDING`, the run's error code, or `LITENPU_ERR_JOB_NOT_FOUND` for unknown/stale
@@ -1489,10 +1493,12 @@ the runtime validator/executor reject any active `tile_loop.pipe_depth > 0` with
 slice (`litenpu_runner_num_arena_slots() == 1`) and lazily grows bounded synthetic per-item/per-slot
 slice views over grown-in-place workspace root BOs (root BO count unchanged; warm heap/BO alloc 0;
 bounded by `LITENPU_RUNNER_ASYNC_MAX_SLOTS` / session `async_slot_cap`, up to 4 concurrent async
-slots on supported non-kernel paths; ONCHIP workspaces demote to DDR ARENA fallback on grow when
-fallback admission is enabled, including mixed slot-4 ONCHIP / slot-6 DDR shared-root slices;
-kernel graph-cache and ONCHIP-constrained-strict models stay depth-1/single-item). Phase 7's
-kernel batch path embeds bounded W=4 per-item workspace slice views; non-kernel batch keeps its
+slots; ONCHIP workspaces demote to DDR ARENA fallback on grow when fallback admission is
+enabled, including mixed slot-4 ONCHIP / slot-6 DDR shared-root slices; kernel graph-cache,
+ONCHIP, and mixed shared-root models use per-slot template slices and independent graph handles
+per distinct template window, while memory-tight growth achieves fewer slices deterministically).
+Phase 7's kernel batch path embeds bounded up-to-W=4 per-item workspace slice views; non-kernel
+batch keeps its
 bounded multi-slot path when supported and otherwise streams serially. A future schema-only
 `copies = C` plan would charge `sum PAD64(size_i * C)`; ABI v3 rejects `pipe_depth > 0`, so
 multi-copy plan workspaces are not admissible/executable today.
@@ -1546,19 +1552,19 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
   internal runner async APIs return `LITENPU_ERR_UNSUPPORTED_OP` for non-pure-HW single-seg plans.
 * The runner starts with one workspace root slot (`litenpu_runner_num_arena_slots() == 1`) and
   grows bounded synthetic slice views lazily (`litenpu_runner_ensure_arena_slots()` / session
-  async lazy grow) on supported non-kernel paths up to `LITENPU_RUNNER_ASYNC_MAX_SLOTS` (4
-  in-flight async slots; bounded by runner scratch and session `async_slot_cap`). A context
-  permits one active in-flight single-item async request (second submit returns
-  `LITENPU_ERR_BUSY` before mutation); a session can have multiple in-flight pure-HW
-  single-segment requests up to its async-slot cap and the achieved runner arena slots
-  (exhaustion returns deterministic `LITENPU_ERR_BUSY`). Kernel graph-cache and ONCHIP-layout
-  constrained models may remain depth-1/single-item; workspaces whose planned ONCHIP slot is
-  demoted to DDR ARENA fallback (including mixed slot-4 ONCHIP / slot-6 DDR roots) grow
-  shared-root slice views with no-pin raw-address bindings when fallback admission is enabled.
-  Kernel batch slice views carry synthetic `LITENPU_RUNNER_BO_TAG_SLICE` ownership. The kernel
-  batch path uses bounded W=4 per-item slices over grown-in-place workspace roots (3 root BOs
-  unchanged, warm heap/BO alloc 0; one `submit_batch_ext` carrying all chunk items + one
-  group-fence wait per chunk; 5 items -> 4+1 chunks).
+  async lazy grow) up to `LITENPU_RUNNER_ASYNC_MAX_SLOTS` (4 in-flight async slots; bounded by
+  runner scratch and session `async_slot_cap`). A context permits one active in-flight
+  single-item async request (second submit returns `LITENPU_ERR_BUSY` before mutation); a session
+  can have multiple in-flight pure-HW single-segment requests up to its async-slot cap and the
+  achieved runner arena slots (exhaustion returns deterministic `LITENPU_ERR_BUSY`). Kernel
+  graph-cache and ONCHIP/mixed shared-root models use independent per-slot template slices and
+  graph handles per distinct template window; workspaces whose planned ONCHIP slot is demoted to
+  DDR ARENA fallback (including mixed slot-4 ONCHIP / slot-6 DDR roots) grow shared-root slice
+  views with no-pin raw-address bindings when fallback admission is enabled. Kernel batch slice
+  views carry synthetic `LITENPU_RUNNER_BO_TAG_SLICE` ownership. The kernel batch path uses
+  bounded up-to-W=4 per-item slices over grown-in-place workspace roots (3 root BOs unchanged,
+  warm heap/BO alloc 0; one `submit_batch_ext` carrying all chunk items + one group-fence wait
+  per chunk; 5 items -> 4+1 chunks; memory-tight 2-item batches grow only 2 slices).
 * Non-kernel/direct `run_batch()` streams frames serially for non-pure/unsupported models or uses
   the bounded multi-slot slice path when the runner supports it; it does not need
   `num_items <= 8`, and aggregated stats are reported on success. Kernel-path

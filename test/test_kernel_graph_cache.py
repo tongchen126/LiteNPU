@@ -29,7 +29,9 @@ kernel backend (``litenpu_kernel_backend_ops_t`` + strong
   negatives, device reset rejection, and close/reset lifecycle;
 * async timeout/cancel, session-destroy-drain, batch error unwind, stale batch
   handle invalidation, prepare failure cleanup, partial-init host-allocation
-  failure cleanup, and host-less one-shot sync no-leak path.
+  failure cleanup, and host-less one-shot sync no-leak path;
+* kernel async-multi non-stale submit failure releases a freshly created graph
+  handle exactly once and retry creates/reuses a new handle cleanly.
 """
 
 from __future__ import annotations
@@ -1685,6 +1687,75 @@ static int scenario_stale_async(const char *pure_path)
     return HARNESS_OK;
 }
 
+/* 8b. Kernel async-multi non-stale submit failure releases fresh handle ---------------------- */
+
+static int scenario_async_multi_submit_failure(const char *pure_path)
+{
+    harness_env_t e;
+    litenpu_runner_t *runner = NULL;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_runner_in_t rin;
+    litenpu_runner_out_t rout;
+    litenpu_runner_async_t req;
+    uint8_t *in_buf = NULL;
+    uint8_t *out_buf = NULL;
+    int rc;
+
+    HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK,
+                  "env async multi submit failure");
+    in_buf = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+    out_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(in_buf != NULL && out_buf != NULL, "alloc async multi fail io");
+    memset(&rin, 0, sizeof(rin));
+    memset(&rout, 0, sizeof(rout));
+    memset(&req, 0, sizeof(req));
+    rin.data = in_buf;
+    rin.byte_size = e.in_info.byte_size;
+    rout.data = out_buf;
+    rout.byte_size = e.out_info.byte_size;
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    rcfg.timeout_ms = 1000u;
+    rc = litenpu_runner_create(e.dev, e.pkg, e.pkg_len, &rcfg, &runner);
+    HARNESS_CHECK(rc == LITENPU_OK && runner != NULL,
+                  "async multi fail runner create");
+
+    /* Fresh prepare creates a new kernel graph handle; non-stale backend
+     * submit failure must destroy that handle before the slot is cleared. */
+    e.fc.submit_graph_fail_next_rc = LITENPU_ERR_BACKEND;
+    rc = litenpu_runner_submit_async(runner, 0u, &rin, 1u, &rout, 1u, 0u, &req);
+    HARNESS_CHECK(rc == LITENPU_ERR_BACKEND, "async multi backend failure rc");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_destroy == 1u &&
+                  e.fc.c.graph_live == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "async multi backend failure releases fresh handle");
+
+    /* Retry creates exactly one new handle and completes. */
+    memset(&req, 0, sizeof(req));
+    rc = litenpu_runner_submit_async(runner, 0u, &rin, 1u, &rout, 1u, 0u, &req);
+    HARNESS_CHECK(rc == LITENPU_OK && req.active,
+                  "async multi retry submit");
+    HARNESS_CHECK(e.fc.c.graph_create == 2u && e.fc.c.graph_live == 1u &&
+                  e.fc.c.submit_graph == 1u,
+                  "async multi retry handle count");
+    HARNESS_CHECK(litenpu_runner_wait_async(runner, &req, NULL) == LITENPU_OK,
+                  "async multi retry wait");
+    HARNESS_CHECK(e.fc.c.graph_live == 1u && e.fc.c.graph_destroy == 1u,
+                  "async multi retry handle retained");
+
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+    HARNESS_CHECK(e.fc.c.graph_destroy == 2u && e.fc.c.graph_live == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "async multi failure runner destroy clean");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u,
+                  "async multi failure live 0 close");
+    free(in_buf);
+    free(out_buf);
+    return HARNESS_OK;
+}
+
 /* 9. Async timeout/cancel and destroy-drain ---------------------------------------------------- */
 
 static int scenario_async_timeout_cancel(const char *pure_path)
@@ -2171,6 +2242,7 @@ int main(int argc, char **argv)
     failures += scenario_cmd_graph_negative();
     failures += scenario_stale_sync_and_id_reuse(pure_path);
     failures += scenario_stale_async(pure_path);
+    failures += scenario_async_multi_submit_failure(pure_path);
     failures += scenario_async_timeout_cancel(pure_path);
     failures += scenario_batch_errors(pure_path, pure_bytes, pure_descs);
     failures += scenario_prepare_failure_and_partial_init(pure_path);
