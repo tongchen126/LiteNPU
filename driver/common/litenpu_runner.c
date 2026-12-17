@@ -1144,10 +1144,7 @@ static runner_io_cache_t *runner_cache_ptr(const litenpu_runner_t *runner)
 {
     const litenpu_rt_workspace_t *ws;
     uintptr_t                     base;
-    uintptr_t                     aligned;
-    uintptr_t                     start;
     uintptr_t                     cache_addr;
-    uint32_t                      tbytes;
 
     if (runner == NULL || runner->rt_model == NULL || runner->ws == NULL) {
         return NULL;
@@ -1156,24 +1153,11 @@ static runner_io_cache_t *runner_cache_ptr(const litenpu_runner_t *runner)
     if (ws->scratch == NULL || !ws->initialized) {
         return NULL;
     }
-    tbytes = runner->rt_model->loaded.templates_bytes;
     base = (uintptr_t)ws->scratch;
     if (base > ((uintptr_t)(~(uintptr_t)0u) - 63u)) {
         return NULL;
     }
-    aligned = base;
-    if ((aligned & (uintptr_t)63u) != 0u) {
-        aligned += (uintptr_t)64u - (aligned & (uintptr_t)63u);
-    }
-    if (aligned < base ||
-        (uintptr_t)tbytes > ((uintptr_t)(~(uintptr_t)0u) - aligned)) {
-        return NULL;
-    }
-    start = aligned + (uintptr_t)tbytes;
-    if (start > ((uintptr_t)(~(uintptr_t)0u) - 63u)) {
-        return NULL;
-    }
-    cache_addr = start;
+    cache_addr = base;
     if ((cache_addr & (uintptr_t)63u) != 0u) {
         cache_addr += (uintptr_t)64u - (cache_addr & (uintptr_t)63u);
     }
@@ -1241,17 +1225,19 @@ static bool runner_mul_u64_to_size(uint64_t a, uint64_t b, size_t *out)
     return true;
 }
 
-static int runner_async_layout_calc(
-    const litenpu_runner_t *r,
-    uint32_t                cap,
-    uint32_t               *slot_stride_out,
-    uint32_t               *in_stride_out,
-    uint32_t               *out_stride_out,
-    size_t                 *hdr_end_out,
-    size_t                 *slots_off_out,
-    size_t                 *slice_off_out,
-    size_t                 *desc_off_out,
-    size_t                 *total_out)
+static int runner_async_layout_calc_dims(
+    uint32_t num_inputs,
+    uint32_t num_outputs,
+    uint32_t slot_count,
+    uint32_t cap,
+    uint32_t *slot_stride_out,
+    uint32_t *in_stride_out,
+    uint32_t *out_stride_out,
+    size_t   *hdr_end_out,
+    size_t   *slots_off_out,
+    size_t   *slice_off_out,
+    size_t   *desc_off_out,
+    size_t   *total_out)
 {
     size_t off = 0u;
     size_t tmp = 0u;
@@ -1261,14 +1247,12 @@ static int runner_async_layout_calc(
     size_t in_stride;
     size_t out_stride;
     size_t slot_stride;
-    uint32_t slot_count;
 
-    if (r == NULL || r->rt_model == NULL || cap == 0u ||
-        cap > (uint32_t)LITENPU_RUNNER_ASYNC_MAX_SLOTS) {
+    if (cap == 0u || cap > (uint32_t)LITENPU_RUNNER_ASYNC_MAX_SLOTS) {
         return LITENPU_ERR_INVALID_ARG;
     }
-    in_stride  = (size_t)r->num_inputs * sizeof(litenpu_runner_in_t);
-    out_stride = (size_t)r->num_outputs * sizeof(litenpu_runner_out_t);
+    in_stride  = (size_t)num_inputs * sizeof(litenpu_runner_in_t);
+    out_stride = (size_t)num_outputs * sizeof(litenpu_runner_out_t);
     if (!runner_align_up_sz(in_stride, 16u, &in_stride) ||
         !runner_align_up_sz(out_stride, 16u, &out_stride)) {
         return LITENPU_ERR_BOUNDS;
@@ -1300,7 +1284,6 @@ static int runner_async_layout_calc(
     if (slice_off_out != NULL) {
         *slice_off_out = off;
     }
-    slot_count = r->rt_model->slot_count;
     if (!runner_mul_u64_to_size((uint64_t)cap,
                                 (uint64_t)slot_count * sizeof(litenpu_bo_t),
                                 &slice_bytes) ||
@@ -1337,6 +1320,45 @@ static int runner_async_layout_calc(
         *total_out = off;
     }
     return LITENPU_OK;
+}
+
+static int runner_async_layout_calc(
+    const litenpu_runner_t *r,
+    uint32_t                cap,
+    uint32_t               *slot_stride_out,
+    uint32_t               *in_stride_out,
+    uint32_t               *out_stride_out,
+    size_t                 *hdr_end_out,
+    size_t                 *slots_off_out,
+    size_t                 *slice_off_out,
+    size_t                 *desc_off_out,
+    size_t                 *total_out)
+{
+    if (r == NULL || r->rt_model == NULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    return runner_async_layout_calc_dims(
+        r->num_inputs, r->num_outputs, r->rt_model->slot_count, cap,
+        slot_stride_out, in_stride_out, out_stride_out, hdr_end_out,
+        slots_off_out, slice_off_out, desc_off_out, total_out);
+}
+
+#define LITENPU_RUNNER_SCRATCH_PAD_BYTES 192u
+
+uint64_t litenpu_runner_required_scratch_bytes(const struct litenpu_rt_model *rt)
+{
+    size_t total = 0u;
+    if (rt == NULL) {
+        return 0ULL;
+    }
+    if (runner_async_layout_calc_dims(
+            rt->num_inputs, rt->num_outputs, rt->slot_count,
+            (uint32_t)LITENPU_RUNNER_ASYNC_MAX_SLOTS,
+            NULL, NULL, NULL, NULL, NULL, NULL, NULL, &total) != LITENPU_OK) {
+        return 0ULL;
+    }
+    return (uint64_t)sizeof(runner_io_cache_t) + (uint64_t)total +
+           (uint64_t)LITENPU_RUNNER_SCRATCH_PAD_BYTES;
 }
 
 static void runner_async_state_init(litenpu_runner_t *r)
@@ -3538,6 +3560,111 @@ static int runner_relocate_templates_to(
     return LITENPU_OK;
 }
 
+static int runner_ensure_desc_buf(litenpu_runner_t *runner, uint32_t tbytes)
+{
+    uint32_t desc_need;
+    int      rc;
+
+    if (runner == NULL || runner->rt_model == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (tbytes == 0u) {
+        return LITENPU_OK;
+    }
+    desc_need = tbytes / (uint32_t)LP_HW_TILE_DESC_BYTES;
+    if (runner->desc_buf == NULL) {
+        if (runner_has_host_alloc(runner->dev)) {
+            void *mem = runner_host_alloc(runner->dev, (size_t)tbytes,
+                                          (size_t)LITENPU_ALIGN_BYTES);
+            if (mem == NULL) {
+                return LITENPU_ERR_NO_MEM;
+            }
+            runner->heap_descs = mem;
+            runner->desc_buf   = (litenpu_hw_tile_desc_t *)mem;
+            runner->desc_cap   = desc_need;
+        } else {
+            void *pool_block = NULL;
+            if (desc_need > (uint32_t)LITENPU_RUNNER_STATIC_DESC_CAP) {
+                return LITENPU_ERR_POOL_EXHAUSTED;
+            }
+            rc = litenpu_pool_claim(
+                runner->dev->pool, LITENPU_POOL_RUNNER_DESCS,
+                (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * sizeof(litenpu_hw_tile_desc_t),
+                &pool_block, &runner->pool_desc_slot);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+            runner->desc_buf       = (litenpu_hw_tile_desc_t *)pool_block;
+            runner->desc_cap       = (uint32_t)LITENPU_RUNNER_STATIC_DESC_CAP;
+            runner->desc_is_static = true;
+        }
+    }
+    if ((uint64_t)runner->desc_cap * (uint64_t)LP_HW_TILE_DESC_BYTES <
+        (uint64_t)tbytes) {
+        return LITENPU_ERR_POOL_EXHAUSTED;
+    }
+    if (runner->baked_len != tbytes) {
+        rc = runner_relocate_templates_to(
+            runner, NULL,
+            (uint8_t *)runner->desc_buf,
+            (uint64_t)runner->desc_cap * (uint64_t)LP_HW_TILE_DESC_BYTES,
+            &runner->baked_len);
+        if (rc != LITENPU_OK) {
+            runner->baked_len = 0u;
+            return rc;
+        }
+    }
+    return LITENPU_OK;
+}
+
+static int runner_ensure_stream_buf(litenpu_runner_t *runner, uint32_t tbytes)
+{
+    uint32_t desc_need;
+    int      rc;
+
+    if (runner == NULL || runner->rt_model == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (tbytes == 0u) {
+        return LITENPU_OK;
+    }
+    if (runner->stream_desc_buf != NULL &&
+        (uint64_t)runner->stream_desc_cap * (uint64_t)LP_HW_TILE_DESC_BYTES >=
+            (uint64_t)tbytes) {
+        return LITENPU_OK;
+    }
+    if (runner->stream_desc_buf != NULL) {
+        return LITENPU_ERR_POOL_EXHAUSTED;
+    }
+    desc_need = tbytes / (uint32_t)LP_HW_TILE_DESC_BYTES;
+    if (runner_has_host_alloc(runner->dev)) {
+        void *mem = runner_host_alloc(runner->dev, (size_t)tbytes,
+                                      (size_t)LITENPU_ALIGN_BYTES);
+        if (mem == NULL) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        runner->heap_stream_descs = mem;
+        runner->stream_desc_buf   = (litenpu_hw_tile_desc_t *)mem;
+        runner->stream_desc_cap   = desc_need;
+    } else {
+        void *pool_block = NULL;
+        if (desc_need > (uint32_t)LITENPU_RUNNER_STATIC_STREAM_CAP) {
+            return LITENPU_ERR_POOL_EXHAUSTED;
+        }
+        rc = litenpu_pool_claim(
+            runner->dev->pool, LITENPU_POOL_RUNNER_STREAM_DESCS,
+            (size_t)LITENPU_RUNNER_STATIC_STREAM_CAP * sizeof(litenpu_hw_tile_desc_t),
+            &pool_block, &runner->pool_stream_slot);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        runner->stream_desc_buf  = (litenpu_hw_tile_desc_t *)pool_block;
+        runner->stream_desc_cap  = (uint32_t)LITENPU_RUNNER_STATIC_STREAM_CAP;
+        runner->stream_is_static = true;
+    }
+    return LITENPU_OK;
+}
+
 static bool runner_overrides_template_compatible(
     const litenpu_runner_t            *runner,
     const litenpu_rt_slot_overrides_t *overrides)
@@ -3598,10 +3725,9 @@ static int runner_get_templates(
                (!direct_active ||
                 runner_overrides_template_compatible(runner, overrides));
     if (baked_ok) {
-        if (runner->desc_buf == NULL ||
-            (uint64_t)runner->desc_cap * (uint64_t)LP_HW_TILE_DESC_BYTES <
-                (uint64_t)tbytes) {
-            return LITENPU_ERR_POOL_EXHAUSTED;
+        rc = runner_ensure_desc_buf(runner, tbytes);
+        if (rc != LITENPU_OK) {
+            return rc;
         }
         if (runner->baked_len != tbytes) {
             return LITENPU_ERR_BAD_PLAN;
@@ -3619,6 +3745,10 @@ static int runner_get_templates(
             }
         }
         return LITENPU_OK;
+    }
+    rc = runner_ensure_stream_buf(runner, tbytes);
+    if (rc != LITENPU_OK) {
+        return rc;
     }
     if (runner->stream_desc_buf == NULL ||
         (uint64_t)runner->stream_desc_cap * (uint64_t)LP_HW_TILE_DESC_BYTES <
@@ -4375,9 +4505,13 @@ static int runner_init_common(
     r->model_resident_bytes  = loaded->model_resident_bytes;
     r->onchip_required_bytes = loaded->onchip_required_bytes;
 
-    rc = litenpu_exec_inspect_plan(rt, &r->plan_info);
-    if (rc != LITENPU_OK) {
-        return rc;
+    if (loaded->plan_cache != NULL) {
+        r->plan_info = loaded->plan_cache->plan_info;
+    } else {
+        rc = litenpu_exec_inspect_plan(rt, &r->plan_info);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
     }
     r->hw_layers           = r->plan_info.hw_layers;
     r->cpu_fallback_layers = r->plan_info.cpu_fallback_layers;
@@ -4401,16 +4535,22 @@ static int runner_init_common(
     has_host = runner_has_host_alloc(dev);
 
     r->has_width64_reloc = 0u;
-    for (i = 0u; i < loaded->reloc_count; ++i) {
-        lp_reloc_t rel;
-        litenpu_drv_memzero(&rel, sizeof(rel));
-        rc = lp_load_read_reloc(loaded, i, &rel);
-        if (rc != LITENPU_OK) {
-            return rc;
-        }
-        if (rel.width == (uint8_t)LP_RELOC_WIDTH_64) {
-            r->has_width64_reloc = 1u;
-            break;
+    if (loaded->plan_cache != NULL) {
+        r->has_width64_reloc =
+            ((loaded->plan_cache->flags & LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC) != 0u)
+                ? 1u : 0u;
+    } else {
+        for (i = 0u; i < loaded->reloc_count; ++i) {
+            lp_reloc_t rel;
+            litenpu_drv_memzero(&rel, sizeof(rel));
+            rc = lp_load_read_reloc(loaded, i, &rel);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+            if (rel.width == (uint8_t)LP_RELOC_WIDTH_64) {
+                r->has_width64_reloc = 1u;
+                break;
+            }
         }
     }
 
@@ -4436,18 +4576,28 @@ static int runner_init_common(
 
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.preferred_core = eff_cfg.preferred_core;
-    wcfg.scratch_bytes  = 0ULL;
-    if (has_host) {
-        size_t async_total = 0u;
+    {
+        size_t   async_total = 0u;
+        uint64_t need;
         rc = runner_async_layout_calc(r, (uint32_t)LITENPU_RUNNER_ASYNC_MAX_SLOTS,
                                       NULL, NULL, NULL, NULL, NULL, NULL,
                                       NULL, &async_total);
         if (rc != LITENPU_OK) {
             return rc;
         }
-        wcfg.scratch_bytes = (uint64_t)tbytes +
-                             (uint64_t)sizeof(runner_io_cache_t) +
-                             (uint64_t)async_total + 320ULL;
+        need = (uint64_t)sizeof(runner_io_cache_t) +
+               (uint64_t)async_total +
+               (uint64_t)LITENPU_RUNNER_SCRATCH_PAD_BYTES;
+        if (!has_host && eff_cfg.static_arena_buf == NULL &&
+            need > (uint64_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES) {
+            /*
+             * Static pool fallback: cap the async layout request to the pool
+             * slot; `runner_async_state_init()` deterministically selects the
+             * largest in-flight slot count that fits in the available scratch.
+             */
+            need = (uint64_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES;
+        }
+        wcfg.scratch_bytes = need;
     }
     if (has_host) {
         rc = litenpu_rt_workspace_create(dev, rt, &wcfg, &r->ws_dyn);
@@ -4465,13 +4615,13 @@ static int runner_init_common(
             pool_block = NULL;
             rc = litenpu_pool_claim(
                 dev->pool, LITENPU_POOL_RUNNER_SCRATCH,
-                (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES,
+                (size_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES,
                 &pool_block, &r->pool_scratch_slot);
             if (rc != LITENPU_OK) {
                 return rc;
             }
             wcfg.static_scratch_buf   = pool_block;
-            wcfg.static_scratch_bytes = (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES;
+            wcfg.static_scratch_bytes = (size_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES;
         }
         rc = litenpu_rt_workspace_init(&r->ws_owned, dev, rt, &wcfg);
         if (rc != LITENPU_OK) {
@@ -4496,6 +4646,11 @@ static int runner_init_common(
         r->desc_cap       = eff_cfg.static_desc_cap;
         r->desc_is_caller = true;
     } else if (has_host) {
+        /*
+         * Allocate the runner-owned baked descriptor buffer once at create so
+         * the first inference performs no hidden template-buffer allocation;
+         * template relocation/baking itself remains lazy on first use.
+         */
         if (tbytes > 0u) {
             void *mem = runner_host_alloc(dev, (size_t)tbytes,
                                           (size_t)LITENPU_ALIGN_BYTES);
@@ -4524,16 +4679,7 @@ static int runner_init_common(
     }
 
     if (has_host) {
-        if (tbytes > 0u) {
-            void *mem = runner_host_alloc(dev, (size_t)tbytes,
-                                          (size_t)LITENPU_ALIGN_BYTES);
-            if (mem == NULL) {
-                return LITENPU_ERR_NO_MEM;
-            }
-            r->heap_stream_descs = mem;
-            r->stream_desc_buf   = (litenpu_hw_tile_desc_t *)mem;
-            r->stream_desc_cap   = desc_need;
-        }
+        /* Stream relocation storage is allocated lazily only on non-baked paths. */
     } else {
         if (!eff_cfg.enable_hw_baking &&
             desc_need > (uint32_t)LITENPU_RUNNER_STATIC_STREAM_CAP) {
@@ -4552,7 +4698,12 @@ static int runner_init_common(
         r->stream_is_static  = true;
     }
 
-    if (eff_cfg.enable_hw_baking && tbytes > 0u) {
+    /*
+     * Caller-supplied static descriptor storage keeps the legacy create-time
+     * populate contract. Runner-owned storage is baked/relocated on first use so
+     * create/init does not pay for unused baked/stream templates.
+     */
+    if (eff_cfg.enable_hw_baking && tbytes > 0u && r->desc_is_caller) {
         rc = runner_relocate_templates_to(
             r, NULL,
             (uint8_t *)r->desc_buf,
@@ -4939,6 +5090,14 @@ int litenpu_runner_get_pkg_summary(
             : (uint32_t)runner->total_arena_bytes;
     }
     return LITENPU_OK;
+}
+
+uint64_t litenpu_runner_workspace_available_bytes(const litenpu_runner_t *runner)
+{
+    if (runner == NULL || runner->ws == NULL || !runner->ws->initialized) {
+        return 0ULL;
+    }
+    return runner->ws->available_bytes;
 }
 
 uint32_t litenpu_runner_num_arena_slots(const litenpu_runner_t *runner)

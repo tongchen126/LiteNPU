@@ -79,13 +79,15 @@ typedef struct {
  * 1-16 KiB for small/medium plans). Plans larger than the static slot simply
  * fall back to wire decoding without failing model load.
  */
+#define LITENPU_PLAN_CACHE_FLAG_WIDTH64_RELOC 0x1u
+
 typedef struct litenpu_plan_cache {
     litenpu_exec_plan_info_t plan_info;
     lp_constants_header_t    constants_header;
     uint32_t                 step_count;
     uint32_t                 access_count;
     uint32_t                 cache_bytes;
-    uint32_t                 reserved;
+    uint32_t                 flags;          /* LITENPU_PLAN_CACHE_FLAG_* */
     lp_step_t               *steps;
     lp_access_t             *accesses;
     lp_op_record_t          *op_records;

@@ -269,9 +269,7 @@ int litenpu_model_load_buffer_ex(
     litenpu_model_cfg_t eff_cfg;
     litenpu_rt_model_cfg_t rt_cfg;
     litenpu_model_t *m = NULL;
-    litenpu_device_info_t dinfo_before;
     lp_load_diag_t internal_diag;
-    bool have_dinfo = false;
     int32_t slot = -1;
     int rc;
 
@@ -298,11 +296,6 @@ int litenpu_model_load_buffer_ex(
         return LITENPU_ERR_BOUNDS;
     }
 #endif
-
-    litenpu_drv_memzero(&dinfo_before, sizeof(dinfo_before));
-    if (litenpu_get_device_info(dev, &dinfo_before) == LITENPU_OK) {
-        have_dinfo = true;
-    }
 
     if (cfg != NULL) {
         litenpu_drv_memcpy(&eff_cfg, cfg, sizeof(eff_cfg));
@@ -379,9 +372,7 @@ int litenpu_model_load_buffer_ex(
         diag_out->code           = LITENPU_OK;
         diag_out->cause          = LITENPU_LOAD_DIAG_CAUSE_NONE;
         diag_out->required_bytes = m->rt.model_bo_required_bytes;
-        if (have_dinfo) {
-            diag_out->available_bytes = dinfo_before.mem_free_bytes;
-        }
+        diag_out->available_bytes = m->rt.load_available_bytes;
     }
     return LITENPU_OK;
 }

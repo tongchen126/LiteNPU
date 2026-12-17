@@ -867,7 +867,21 @@ static int rt_model_setup_slots(litenpu_rt_model_t *rt)
      * cleanup happens after it is released.
      */
     litenpu_dev_admission_lock(rt->dev);
-    rc = litenpu_drv_v6_admit_for_device(rt->dev, &rt->loaded, &rt->caps, &diag);
+    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
+    rc = litenpu_get_device_info(rt->dev, &dinfo);
+    if (rc != LITENPU_OK) {
+        rt_diag_reset(&diag);
+        diag.code = rc;
+        rt->load_diag = diag;
+        litenpu_dev_admission_unlock(rt->dev);
+        return rc;
+    }
+    rt->load_available_bytes = dinfo.mem_free_bytes;
+    rc = lp_pkg_check_admission(&rt->loaded,
+                                dinfo.mem_total_bytes,
+                                dinfo.mem_free_bytes,
+                                rt->caps.onchip_bytes,
+                                &diag);
     if (rc != LITENPU_OK) {
         rt->load_diag = diag;
         litenpu_dev_admission_unlock(rt->dev);
@@ -884,15 +898,6 @@ static int rt_model_setup_slots(litenpu_rt_model_t *rt)
         rt->load_diag = diag;
         litenpu_dev_admission_unlock(rt->dev);
         return LITENPU_OK;
-    }
-    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
-    rc = litenpu_get_device_info(rt->dev, &dinfo);
-    if (rc != LITENPU_OK) {
-        rt_diag_reset(&diag);
-        diag.code = rc;
-        rt->load_diag = diag;
-        litenpu_dev_admission_unlock(rt->dev);
-        return rc;
     }
     if (required > dinfo.mem_total_bytes) {
         rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, required, dinfo.mem_total_bytes);
@@ -1079,23 +1084,6 @@ int litenpu_rt_model_init(
         goto fail_cleanup;
     }
     io_cnt = cmeta.io_records_size / LITENPU_V6_IO_RECORD_BYTES;
-    for (i = 0u; i < io_cnt; ++i) {
-        rc = litenpu_v6_read_io_record(&loaded, &cmeta, i, &rec);
-        if (rc != LITENPU_OK) {
-            rt_diag_reset(&diag);
-            diag.code = rc;
-            rt->load_diag = diag;
-            goto fail_cleanup;
-        }
-        if (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
-            ++n_in;
-        } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
-            ++n_out;
-        } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
-            ++n_in;
-            ++n_out;
-        }
-    }
     if (io_cnt == 0u) {
         if (loaded.plan.num_inputs != 0u || loaded.plan.num_outputs != 0u) {
             rt_diag_reset(&diag);
@@ -1104,10 +1092,15 @@ int litenpu_rt_model_init(
             rt->load_diag = diag;
             goto fail_cleanup;
         }
-    } else if (n_in != loaded.plan.num_inputs || n_out != loaded.plan.num_outputs) {
+    }
+    /* Size the IO arrays from the validated plan counts, then parse every
+     * V6IoRecord exactly once while filling them. */
+    n_in  = loaded.plan.num_inputs;
+    n_out = loaded.plan.num_outputs;
+    if (n_in > (uint32_t)LP_MAX_IO || n_out > (uint32_t)LP_MAX_IO) {
         rt_diag_reset(&diag);
-        diag.code = LITENPU_ERR_BAD_PACKAGE;
-        rc = LITENPU_ERR_BAD_PACKAGE;
+        diag.code = LITENPU_ERR_BAD_PLAN;
+        rc = LITENPU_ERR_BAD_PLAN;
         rt->load_diag = diag;
         goto fail_cleanup;
     }
@@ -1202,13 +1195,47 @@ int litenpu_rt_model_init(
                 goto fail_cleanup;
             }
             if (rec.direction == (uint8_t)LITENPU_IO_DIR_INPUT) {
+                if (in_idx >= n_in) {
+                    rt_diag_reset(&diag);
+                    diag.code = LITENPU_ERR_BAD_PACKAGE;
+                    rc = LITENPU_ERR_BAD_PACKAGE;
+                    rt->load_diag = diag;
+                    goto fail_cleanup;
+                }
                 rt_io_info_from_v6(&rec, &rt->inputs[in_idx++]);
             } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_OUTPUT) {
+                if (out_idx >= n_out) {
+                    rt_diag_reset(&diag);
+                    diag.code = LITENPU_ERR_BAD_PACKAGE;
+                    rc = LITENPU_ERR_BAD_PACKAGE;
+                    rt->load_diag = diag;
+                    goto fail_cleanup;
+                }
                 rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
             } else if (rec.direction == (uint8_t)LITENPU_IO_DIR_STATE_INOUT) {
+                if (in_idx >= n_in || out_idx >= n_out) {
+                    rt_diag_reset(&diag);
+                    diag.code = LITENPU_ERR_BAD_PACKAGE;
+                    rc = LITENPU_ERR_BAD_PACKAGE;
+                    rt->load_diag = diag;
+                    goto fail_cleanup;
+                }
                 rt_io_info_from_v6(&rec, &rt->inputs[in_idx++]);
                 rt_io_info_from_v6(&rec, &rt->outputs[out_idx++]);
+            } else {
+                rt_diag_reset(&diag);
+                diag.code = LITENPU_ERR_BAD_PACKAGE;
+                rc = LITENPU_ERR_BAD_PACKAGE;
+                rt->load_diag = diag;
+                goto fail_cleanup;
             }
+        }
+        if (in_idx != n_in || out_idx != n_out) {
+            rt_diag_reset(&diag);
+            diag.code = LITENPU_ERR_BAD_PACKAGE;
+            rc = LITENPU_ERR_BAD_PACKAGE;
+            rt->load_diag = diag;
+            goto fail_cleanup;
         }
     }
 
@@ -1721,15 +1748,6 @@ int litenpu_rt_workspace_init(
         ws->diag = diag;
         goto fail_cleanup;
     }
-    litenpu_drv_memzero(&dinfo, sizeof(dinfo));
-    rc = litenpu_get_device_info(dev, &dinfo);
-    if (rc != LITENPU_OK) {
-        rt_diag_reset(&diag);
-        diag.code = rc;
-        ws->diag = diag;
-        goto fail_cleanup;
-    }
-
     count = model->slot_count;
     if (count <= LITENPU_RT_MAX_SLOTS) {
         slots = ws->slots_static;
@@ -1892,12 +1910,6 @@ int litenpu_rt_workspace_init(
                 goto fail_cleanup;
             }
         }
-    }
-
-    if (device_required > dinfo.mem_total_bytes) {
-        rt_diag_admission_fail(&diag, LITENPU_ERR_NO_MEM, device_required, dinfo.mem_total_bytes);
-        ws->diag = diag;
-        goto fail_cleanup;
     }
 
     {

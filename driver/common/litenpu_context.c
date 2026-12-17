@@ -23,6 +23,7 @@
 #include "litenpu_context.h"
 #include "litenpu_session.h"
 #include "litenpu_runtime_diag.h"
+#include "litenpu_runner.h"
 
 /* Static Bounded Capacities & Named Constants -------------------------------------------------- */
 
@@ -805,8 +806,7 @@ static bool ctx_ws_scratch_too_small(
         }
         return false;
     }
-    pool_cap = (uint64_t)LITENPU_RUNNER_STATIC_DESC_CAP *
-               (uint64_t)LP_HW_TILE_DESC_BYTES;
+    pool_cap = (uint64_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES;
     if (scratch_need > pool_cap) {
         if (avail_out != NULL) {
             *avail_out = pool_cap;
@@ -901,8 +901,9 @@ static void ctx_pub_fill_session_failure_diag(
     uint64_t scratch_need = 0ULL;
     uint64_t static_scratch_avail = 0ULL;
     bool have_static_scratch = false;
-    uint64_t free_before = have_dinfo ? dinfo_before->mem_free_bytes : 0ULL;
-    uint64_t total_before = have_dinfo ? dinfo_before->mem_total_bytes : 0ULL;
+    litenpu_device_info_t local_dinfo;
+    uint64_t free_before;
+    uint64_t total_before;
     litenpu_core_caps_t caps;
     bool have_caps = false;
     uint32_t want_core;
@@ -917,12 +918,21 @@ static void ctx_pub_fill_session_failure_diag(
         out->cause = LITENPU_LOAD_DIAG_CAUSE_NONE;
         return;
     }
+    if ((!have_dinfo || dinfo_before == NULL) && dev != NULL) {
+        litenpu_drv_memzero(&local_dinfo, sizeof(local_dinfo));
+        if (litenpu_get_device_info(dev, &local_dinfo) == LITENPU_OK) {
+            dinfo_before = &local_dinfo;
+            have_dinfo = true;
+        }
+    }
+    free_before = have_dinfo ? dinfo_before->mem_free_bytes : 0ULL;
+    total_before = have_dinfo ? dinfo_before->mem_total_bytes : 0ULL;
 
     rt = litenpu_model_get_rt_model(model);
     litenpu_drv_memzero(&caps, sizeof(caps));
     if (rt != NULL) {
         ws_req_ok = ctx_ws_required_bytes(rt, &ws_req);
-        scratch_need = (uint64_t)rt->loaded.templates_bytes;
+        scratch_need = litenpu_runner_required_scratch_bytes(rt);
         want_core = eff_cfg->preferred_core;
         if (want_core == LITENPU_CORE_ANY) {
             want_core = (rt->preferred_core != LITENPU_CORE_ANY)
@@ -1100,11 +1110,9 @@ int litenpu_model_create_context_ex(
     litenpu_context_t *ctx = NULL;
     litenpu_device_t *dev;
     litenpu_runtime_diag_t cfg_diag;
-    litenpu_device_info_t dinfo_before;
     litenpu_rt_model_t *rt;
     uint64_t ws_req = 0ULL;
     bool ws_req_ok = false;
-    bool have_dinfo = false;
     int32_t slot = -1;
     int rc;
 
@@ -1202,11 +1210,6 @@ int litenpu_model_create_context_ex(
     if (rt != NULL) {
         ws_req_ok = ctx_ws_required_bytes(rt, &ws_req);
     }
-    litenpu_drv_memzero(&dinfo_before, sizeof(dinfo_before));
-    if (litenpu_get_device_info(dev, &dinfo_before) == LITENPU_OK) {
-        have_dinfo = true;
-    }
-
     litenpu_session_cfg_init_default(&scfg);
     scfg.override_runner_cfg = true;
     scfg.fallback_policy     = (litenpu_fallback_policy_t)eff_cfg.fallback_policy;
@@ -1227,7 +1230,7 @@ int litenpu_model_create_context_ex(
         ctx_free_io_storage(ctx);
         ctx_release_struct(ctx);
         ctx_pub_fill_session_failure_diag(
-            diag_out, model, dev, &eff_cfg, rc, &dinfo_before, have_dinfo);
+            diag_out, model, dev, &eff_cfg, rc, NULL, false);
         return rc;
     }
 
@@ -1239,8 +1242,9 @@ int litenpu_model_create_context_ex(
         if (ws_req_ok) {
             diag_out->required_bytes = ws_req;
         }
-        if (have_dinfo) {
-            diag_out->available_bytes = dinfo_before.mem_free_bytes;
+        if (ctx->sess != NULL) {
+            diag_out->available_bytes =
+                litenpu_session_workspace_available_bytes(ctx->sess);
         }
     }
     return LITENPU_OK;
