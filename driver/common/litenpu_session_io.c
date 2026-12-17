@@ -12,6 +12,19 @@
 #include "litenpu_types.h"
 
 #include "litenpu_session_internal.h"
+#include "litenpu_runner_internal.h"
+
+static int sess_prepack_input_view_meta(
+    const litenpu_tensor_view_t *view,
+    const litenpu_io_info_t     *info,
+    bool                         is_contig,
+    bool                         needs_quant,
+    uint8_t                      layout_xform,
+    float                        eff_scale,
+    int32_t                      eff_zp,
+    uint32_t                     rows,
+    uint32_t                     ch,
+    void                        *dst_void);
 
 void *sess_view_host_ptr(const litenpu_tensor_view_t *view)
 {
@@ -253,58 +266,67 @@ int sess_prepare_input_binding(
     litenpu_runner_in_t         *run_in_out,
     sess_io_res_t               *io_res)
 {
-    litenpu_io_info_t info;
+    const litenpu_io_info_t *info;
     void *host_p;
     int rc;
 
     litenpu_drv_memzero(io_res, sizeof(*io_res));
-    rc = litenpu_runner_get_input_info(sess->runner, io_idx, &info);
-    if (rc != LITENPU_OK) {
+    info = ltr_runner_input_info(sess->runner, io_idx);
+    if (info == NULL) {
+        rc = LITENPU_ERR_BOUNDS;
         sess_set_error(sess, "Failed to query runner input info", rc);
         return rc;
     }
     rc = sess_acquire_io_spec(
-        sess, 0u, (uint8_t)io_idx, in_view, &info, false, static_bump_off_io, io_res);
+        sess, 0u, (uint8_t)io_idx, in_view, info, false, static_bump_off_io, io_res);
     if (rc != LITENPU_OK) {
         return rc;
     }
 
     host_p = sess_view_host_ptr(in_view);
-    if (litenpu_io_requires_prepack(&info)) {
-        uint32_t storage_b = 0u;
-        float    eff_scale = 0.0f;
-        int32_t  eff_zp    = 0;
-        if (litenpu_io_storage_bytes(&info, &storage_b) != 0) {
+    {
+        bool     prepack = false;
+        uint32_t storage_b = info->byte_size;
+        uint32_t prepack_rows = 0u;
+        uint32_t prepack_ch = 0u;
+        if (ltr_runner_input_prepack_meta(sess->runner, io_idx, &prepack,
+                                          &storage_b, &prepack_rows,
+                                          &prepack_ch) != LITENPU_OK) {
             sess_set_error(sess, "Invalid package input prepack metadata", LITENPU_ERR_BAD_ABI);
             return LITENPU_ERR_BAD_ABI;
         }
-        if (io_res->needs_quant) {
-            rc = sess_resolve_quant_params(in_view, &info, &eff_scale, &eff_zp);
+        if (prepack) {
+            float    eff_scale = 0.0f;
+            int32_t  eff_zp    = 0;
+            if (io_res->needs_quant) {
+                rc = sess_resolve_quant_params(in_view, info, &eff_scale, &eff_zp);
+                if (rc != LITENPU_OK) {
+                    sess_set_error(sess, "Invalid quantization scale <= 0 for FP32 input", rc);
+                    return rc;
+                }
+            }
+            if (io_res->staging_host == NULL || io_res->staging_bytes < (size_t)storage_b) {
+                sess_set_error(sess, "Prepack staging buffer unavailable or too small", LITENPU_ERR_NO_MEM);
+                return LITENPU_ERR_NO_MEM;
+            }
+            rc = sess_prepack_input_view_meta(
+                in_view, info, io_res->is_contiguous, io_res->needs_quant,
+                io_res->layout_xform, eff_scale, eff_zp,
+                prepack_rows, prepack_ch, io_res->staging_host);
             if (rc != LITENPU_OK) {
-                sess_set_error(sess, "Invalid quantization scale <= 0 for FP32 input", rc);
+                sess_set_error(sess, "Input channel-prepack/layout conversion failed", rc);
                 return rc;
             }
+            run_in_out->data      = io_res->staging_host;
+            run_in_out->byte_size = storage_b;
+            run_in_out->bo_opt    = NULL;
+            return LITENPU_OK;
         }
-        if (io_res->staging_host == NULL || io_res->staging_bytes < (size_t)storage_b) {
-            sess_set_error(sess, "Prepack staging buffer unavailable or too small", LITENPU_ERR_NO_MEM);
-            return LITENPU_ERR_NO_MEM;
-        }
-        rc = sess_prepack_input_view(
-            in_view, &info, io_res->is_contiguous, io_res->needs_quant,
-            io_res->layout_xform, eff_scale, eff_zp, io_res->staging_host);
-        if (rc != LITENPU_OK) {
-            sess_set_error(sess, "Input channel-prepack/layout conversion failed", rc);
-            return rc;
-        }
-        run_in_out->data      = io_res->staging_host;
-        run_in_out->byte_size = storage_b;
-        run_in_out->bo_opt    = NULL;
-        return LITENPU_OK;
     }
     if (in_view->bo != NULL && io_res->is_contiguous && !io_res->needs_quant &&
         io_res->layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NONE) {
         litenpu_liveness_result_t lv;
-        if (!sess_eval_direct_liveness(sess, 0u, io_idx, in_view, &info, io_res,
+        if (!sess_eval_direct_liveness(sess, 0u, io_idx, in_view, info, io_res,
                                        false, true, &lv)) {
             int lrc = litenpu_liveness_reason_rc(lv.reason_code);
             sess_set_error(sess, lv.reason != NULL ? lv.reason
@@ -319,7 +341,7 @@ int sess_prepare_input_binding(
                 sess->dev,
                 in_view->bo,
                 in_view->bo_offset,
-                (uint64_t)info.byte_size,
+                (uint64_t)info->byte_size,
                 &io_res->subview_bo
             );
             if (rc != LITENPU_OK) {
@@ -329,12 +351,12 @@ int sess_prepare_input_binding(
             run_in_out->bo_opt = io_res->subview_bo;
         }
         run_in_out->data      = host_p;
-        run_in_out->byte_size = info.byte_size;
+        run_in_out->byte_size = info->byte_size;
         return LITENPU_OK;
     }
 
     if (in_view->bo == NULL &&
-        sess_is_zero_copy_eligible(sess, 0u, io_idx, in_view, &info,
+        sess_is_zero_copy_eligible(sess, 0u, io_idx, in_view, info,
                                    io_res->is_contiguous, io_res->needs_quant,
                                    io_res->layout_xform, NULL)) {
         litenpu_bo_t *ext_bo = NULL;
@@ -344,7 +366,7 @@ int sess_prepare_input_binding(
             LITENPU_BO_INPUT,
             in_view->data,
             in_view->phys_addr,
-            info.byte_size,
+            info->byte_size,
             &ext_bo
         );
         if (rc != LITENPU_OK) {
@@ -352,7 +374,7 @@ int sess_prepare_input_binding(
             return rc;
         }
         run_in_out->data      = in_view->data;
-        run_in_out->byte_size = info.byte_size;
+        run_in_out->byte_size = info->byte_size;
         run_in_out->bo_opt    = ext_bo;
         return LITENPU_OK;
     }
@@ -360,7 +382,7 @@ int sess_prepare_input_binding(
     if (io_res->is_contiguous && !io_res->needs_quant &&
         io_res->layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NONE) {
         run_in_out->data      = host_p;
-        run_in_out->byte_size = info.byte_size;
+        run_in_out->byte_size = info->byte_size;
         run_in_out->bo_opt    = NULL;
         return LITENPU_OK;
     }
@@ -369,7 +391,7 @@ int sess_prepare_input_binding(
         float eff_scale = 0.0f;
         int32_t eff_zp = 0;
 
-        rc = sess_resolve_quant_params(in_view, &info, &eff_scale, &eff_zp);
+        rc = sess_resolve_quant_params(in_view, info, &eff_scale, &eff_zp);
         if (rc != LITENPU_OK) {
             sess_set_error(sess, "Invalid quantization scale <= 0 for FP32 input", rc);
             return rc;
@@ -381,7 +403,7 @@ int sess_prepare_input_binding(
                 (size_t)io_res->elem_count,
                 eff_scale,
                 eff_zp,
-                (litenpu_dtype_t)info.dtype
+                (litenpu_dtype_t)info->dtype
             );
         } else {
             uint32_t dims[LP_MAX_DIMS];
@@ -408,7 +430,7 @@ int sess_prepare_input_binding(
                 (lp_layout_xform_t)io_res->layout_xform,
                 (uint8_t *)io_res->staging_host,
                 (uint64_t)io_res->staging_bytes,
-                info.dtype,
+                info->dtype,
                 eff_scale,
                 eff_zp
             );
@@ -424,7 +446,7 @@ int sess_prepare_input_binding(
     }
 
     run_in_out->data      = io_res->staging_host;
-    run_in_out->byte_size = info.byte_size;
+    run_in_out->byte_size = info->byte_size;
     run_in_out->bo_opt    = NULL;
     return LITENPU_OK;
 }
@@ -447,16 +469,17 @@ int sess_unpack_output_view(
         return LITENPU_OK;
     }
     if (needs_quant) {
-        litenpu_io_info_t info;
+        const litenpu_io_info_t *info;
         float eff_scale = 0.0f;
         int32_t eff_zp = 0;
 
-        rc = litenpu_runner_get_output_info(sess->runner, io_idx, &info);
-        if (rc != LITENPU_OK) {
+        info = ltr_runner_output_info(sess->runner, io_idx);
+        if (info == NULL) {
+            rc = LITENPU_ERR_BOUNDS;
             sess_set_error(sess, "Failed to query output info for dequantize", rc);
             return rc;
         }
-        rc = sess_resolve_quant_params(out_view, &info, &eff_scale, &eff_zp);
+        rc = sess_resolve_quant_params(out_view, info, &eff_scale, &eff_zp);
         if (rc != LITENPU_OK) {
             sess_set_error(sess, "Invalid quantization scale <= 0 for FP32 output", rc);
             return rc;
@@ -469,7 +492,7 @@ int sess_unpack_output_view(
                 (size_t)elem_count,
                 eff_scale,
                 eff_zp,
-                (litenpu_dtype_t)info.dtype
+                (litenpu_dtype_t)info->dtype
             );
         } else {
             uint32_t dims[LP_MAX_DIMS];
@@ -495,7 +518,7 @@ int sess_unpack_output_view(
                 (lp_layout_xform_t)layout_xform,
                 (uint8_t *)sess_view_host_ptr(out_view),
                 dst_span_bytes,
-                info.dtype,
+                info->dtype,
                 eff_scale,
                 eff_zp
             );
@@ -1078,12 +1101,17 @@ static bool sess_cache_key_matches(
     uint8_t                         is_output,
     uint8_t                         io_idx,
     uint8_t                         layout_xform,
+    const litenpu_io_info_t        *info,
     const litenpu_tensor_view_t    *view)
 {
     uint32_t d;
     if (!e->valid || e->is_output != is_output || e->io_idx != io_idx ||
         e->dtype != view->dtype || e->layout != view->layout || e->ndim != view->ndim ||
-        e->layout_xform != layout_xform) {
+        e->layout_xform != layout_xform ||
+        e->model_bytes != info->byte_size ||
+        e->info_dtype != info->dtype || e->info_layout != info->layout ||
+        e->prepack_kind != info->prepack_kind ||
+        view->ndim > (uint32_t)LITENPU_TENSOR_MAX_DIMS) {
         return false;
     }
     for (d = 0u; d < view->ndim; ++d) {
@@ -1092,6 +1120,94 @@ static bool sess_cache_key_matches(
         }
     }
     return true;
+}
+
+/*
+ * Re-validate the dynamic view-binding fields (BO validity/alignment/size,
+ * host pointer presence) against an analyzed geometry cache entry. Shape,
+ * stride, dtype and layout metadata are immutable cache-key fields; pointer
+ * and BO bindings may change on every public call and are always re-checked
+ * here without re-running the full shape/stride analysis scan.
+ */
+static int sess_cached_view_binding_check(
+    const litenpu_tensor_view_t    *view,
+    const litenpu_io_info_t        *info,
+    const sess_shape_cache_entry_t *e,
+    const char                    **err_msg_out)
+{
+    bool packed4;
+
+    if (view == NULL || info == NULL || e == NULL) {
+        if (err_msg_out != NULL) {
+            *err_msg_out = "NULL tensor view or IO info";
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (view->layout > (uint8_t)LITENPU_IO_LAYOUT_LOGICAL) {
+        if (err_msg_out != NULL) {
+            *err_msg_out = "Unsupported tensor view layout";
+        }
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (view->bo != NULL) {
+        if (view->bo->in_use == 0u ||
+            view->bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+            if (err_msg_out != NULL) {
+                *err_msg_out = "Tensor view BO is invalid or ONCHIP";
+            }
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        if ((view->bo_offset & ((uint64_t)LITENPU_ALIGN_BYTES - 1ULL)) != 0ULL) {
+            if (err_msg_out != NULL) {
+                *err_msg_out = "Tensor view bo_offset must be 64-byte aligned";
+            }
+            return LITENPU_ERR_ALIGNMENT;
+        }
+    } else if (view->data == NULL) {
+        if (err_msg_out != NULL) {
+            *err_msg_out = "Tensor view data pointer is NULL";
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+
+    packed4 = (sess_dtype_bytes(e->dtype) == 0u) &&
+              (e->dtype == info->dtype);
+    if (view->bo != NULL) {
+        uint64_t bo_sz = litenpu_bo_size(view->bo);
+        if (packed4) {
+            if (view->bo_offset > bo_sz ||
+                (uint64_t)info->byte_size > (bo_sz - view->bo_offset)) {
+                if (err_msg_out != NULL) {
+                    *err_msg_out = "Tensor view bo_offset + byte_size exceeds BO size";
+                }
+                return LITENPU_ERR_BOUNDS;
+            }
+        } else {
+            uint64_t req_b = (uint64_t)info->byte_size;
+            if (view->data == NULL && e->view_span_bytes > req_b) {
+                req_b = e->view_span_bytes;
+            }
+            if (view->bo_offset > bo_sz ||
+                (uint64_t)info->byte_size > (bo_sz - view->bo_offset) ||
+                req_b > (bo_sz - view->bo_offset)) {
+                if (err_msg_out != NULL) {
+                    *err_msg_out = "Tensor view bo_offset + strided span exceeds BO size";
+                }
+                return LITENPU_ERR_BOUNDS;
+            }
+        }
+    }
+    if (!packed4 &&
+        (!e->is_contiguous || e->needs_quant ||
+         e->layout_xform != (uint8_t)SESS_LAYOUT_XFORM_NONE ||
+         litenpu_io_requires_prepack(info)) &&
+        sess_view_host_ptr(view) == NULL) {
+        if (err_msg_out != NULL) {
+            *err_msg_out = "Staged/quantized/prepack tensor view requires host data pointer";
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+    return LITENPU_OK;
 }
 
 static bool sess_staging_in_active_async(
@@ -1155,18 +1271,132 @@ int sess_acquire_io_spec(
     const char *err_msg   = NULL;
     size_t   need_staging = 0u;
     sess_shape_cache_entry_t *e = NULL;
+    bool     cached_hit   = false;
     int rc;
 
     litenpu_drv_memzero(res_out, sizeof(*res_out));
     res_out->view = *view;
 
-    rc = sess_analyze_view(
-        view, info, false, &is_contig, &needs_quant, &layout_xform, &elem_count, &elem_bytes,
-        &view_span_bytes, &err_msg
-    );
-    if (rc != LITENPU_OK) {
-        sess_set_error(sess, err_msg, rc);
-        return rc;
+    /*
+     * Warm shape-cache fast path: look up the analyzed view descriptor before
+     * running the full shape/stride analysis. Only dynamic binding fields are
+     * re-validated on hit; geometry/dtype/layout/prepack-flag changes miss and
+     * fall through to the full analyzer.
+     */
+    if (sess->cfg.enable_shape_cache && view != NULL && info != NULL &&
+        view->layout <= (uint8_t)LITENPU_IO_LAYOUT_LOGICAL &&
+        view->ndim <= (uint32_t)LITENPU_TENSOR_MAX_DIMS) {
+        bool    probe_lookup = true;
+        bool    probe_quant  = false;
+        uint8_t probe_xform  = (uint8_t)SESS_LAYOUT_XFORM_NONE;
+
+        if (view->dtype == info->dtype) {
+            probe_quant = false;
+        } else if (view->dtype == (uint8_t)LITENPU_DTYPE_FP32 &&
+                   (info->dtype == (uint8_t)LITENPU_DTYPE_INT8 ||
+                    info->dtype == (uint8_t)LITENPU_DTYPE_UINT8)) {
+            probe_quant = true;
+        } else {
+            probe_lookup = false;
+        }
+        if (probe_lookup) {
+            if (sess_dtype_bytes(view->dtype) == 0u) {
+                probe_xform = (uint8_t)SESS_LAYOUT_XFORM_NONE;
+            } else {
+                probe_xform = sess_detect_layout_xform(view, info, probe_quant);
+            }
+            for (i = 0u; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
+                const sess_shape_cache_entry_t *ce = &sess->shape_cache[i];
+                if (sess_cache_key_matches(ce, is_output, io_idx, probe_xform,
+                                           info, view)) {
+                    hit = (int32_t)i;
+                    break;
+                }
+            }
+        }
+        if (hit >= 0) {
+            const sess_shape_cache_entry_t *ce = &sess->shape_cache[(uint32_t)hit];
+            rc = sess_cached_view_binding_check(view, info, ce, &err_msg);
+            if (rc != LITENPU_OK) {
+                sess_set_error(sess, err_msg, rc);
+                return rc;
+            }
+            e                = &sess->shape_cache[(uint32_t)hit];
+            e->last_used_seq = ++sess->cache_use_seq;
+            e->pin_count    += 1u;
+            is_contig        = e->is_contiguous;
+            needs_quant      = e->needs_quant;
+            layout_xform     = e->layout_xform;
+            elem_count       = e->elem_count;
+            elem_bytes       = e->elem_bytes;
+            view_span_bytes  = e->view_span_bytes;
+            cached_hit       = true;
+        }
+    }
+
+    if (!cached_hit) {
+        rc = sess_analyze_view(
+            view, info, false, &is_contig, &needs_quant, &layout_xform, &elem_count, &elem_bytes,
+            &view_span_bytes, &err_msg
+        );
+        if (rc != LITENPU_OK) {
+            sess_set_error(sess, err_msg, rc);
+            return rc;
+        }
+
+        if (sess->cfg.enable_shape_cache) {
+            for (i = 0u; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
+                const sess_shape_cache_entry_t *ce = &sess->shape_cache[i];
+                if (sess_cache_key_matches(ce, is_output, io_idx, layout_xform,
+                                           info, view)) {
+                    hit = (int32_t)i;
+                    break;
+                }
+                if (!ce->valid && free_idx < 0) {
+                    free_idx = (int32_t)i;
+                }
+                if (ce->valid && ce->pin_count == 0u && ce->last_used_seq < lru_seq) {
+                    lru_seq   = ce->last_used_seq;
+                    evict_idx = (int32_t)i;
+                }
+            }
+            if (hit >= 0) {
+                e                = &sess->shape_cache[(uint32_t)hit];
+                e->last_used_seq = ++sess->cache_use_seq;
+                e->pin_count    += 1u;
+            } else {
+                int32_t use_slot = (free_idx >= 0) ? free_idx : evict_idx;
+                if (use_slot >= 0) {
+                    e = &sess->shape_cache[(uint32_t)use_slot];
+                    if (e->valid) {
+                        sess_clear_cache_entry(sess->dev, e);
+                    }
+                    litenpu_drv_memzero(e, sizeof(*e));
+                    e->valid         = true;
+                    e->is_output     = is_output;
+                    e->io_idx        = io_idx;
+                    e->dtype         = view->dtype;
+                    e->layout        = view->layout;
+                    e->layout_xform  = layout_xform;
+                    e->info_dtype    = info->dtype;
+                    e->info_layout   = info->layout;
+                    e->prepack_kind  = info->prepack_kind;
+                    e->ndim          = view->ndim;
+                    e->is_contiguous = is_contig;
+                    e->needs_quant   = needs_quant;
+                    e->elem_count    = elem_count;
+                    e->elem_bytes    = elem_bytes;
+                    e->model_bytes   = info->byte_size;
+                    e->view_span_bytes = view_span_bytes;
+                    e->pin_count     = 1u;
+                    e->last_used_seq = ++sess->cache_use_seq;
+                    for (i = 0u; i < view->ndim; ++i) {
+                        e->shape[i]        = view->shape[i];
+                        e->byte_strides[i] = view->byte_strides[i];
+                    }
+                }
+            }
+        }
     }
 
     res_out->is_contiguous  = is_contig;
@@ -1175,63 +1405,15 @@ int sess_acquire_io_spec(
     res_out->elem_count     = elem_count;
     res_out->elem_bytes     = elem_bytes;
     res_out->view_span_bytes = view_span_bytes;
-
-    if (sess->cfg.enable_shape_cache) {
-        for (i = 0u; i < LITENPU_SESSION_SHAPE_CACHE; ++i) {
-            const sess_shape_cache_entry_t *ce = &sess->shape_cache[i];
-            if (sess_cache_key_matches(ce, is_output, io_idx, layout_xform, view)) {
-                hit = (int32_t)i;
-                break;
-            }
-            if (!ce->valid && free_idx < 0) {
-                free_idx = (int32_t)i;
-            }
-            if (ce->valid && ce->pin_count == 0u && ce->last_used_seq < lru_seq) {
-                lru_seq   = ce->last_used_seq;
-                evict_idx = (int32_t)i;
-            }
-        }
-        if (hit >= 0) {
-            e                = &sess->shape_cache[(uint32_t)hit];
-            e->last_used_seq = ++sess->cache_use_seq;
-            e->pin_count    += 1u;
-        } else {
-            int32_t use_slot = (free_idx >= 0) ? free_idx : evict_idx;
-            if (use_slot >= 0) {
-                e = &sess->shape_cache[(uint32_t)use_slot];
-                if (e->valid) {
-                    sess_clear_cache_entry(sess->dev, e);
-                }
-                litenpu_drv_memzero(e, sizeof(*e));
-                e->valid         = true;
-                e->is_output     = is_output;
-                e->io_idx        = io_idx;
-                e->dtype         = view->dtype;
-                e->layout        = view->layout;
-                e->layout_xform  = layout_xform;
-                e->ndim          = view->ndim;
-                e->is_contiguous = is_contig;
-                e->needs_quant   = needs_quant;
-                e->elem_count    = elem_count;
-                e->elem_bytes    = elem_bytes;
-                e->model_bytes   = info->byte_size;
-                e->pin_count     = 1u;
-                e->last_used_seq = ++sess->cache_use_seq;
-                for (i = 0u; i < view->ndim; ++i) {
-                    e->shape[i]        = view->shape[i];
-                    e->byte_strides[i] = view->byte_strides[i];
-                }
-            }
-        }
-    }
-
     res_out->cache_entry = e;
 
     {
-        bool prepack_req = (!is_output) && litenpu_io_requires_prepack(info);
+        bool prepack_req = false;
         uint32_t storage_b = info->byte_size;
-        if (prepack_req) {
-            if (litenpu_io_storage_bytes(info, &storage_b) != 0) {
+        if (!is_output) {
+            if (ltr_runner_input_prepack_meta(sess->runner, (uint32_t)io_idx,
+                                              &prepack_req, &storage_b,
+                                              NULL, NULL) != LITENPU_OK) {
                 sess_release_io_res_list(sess->dev, res_out, 1u);
                 sess_set_error(sess, "Invalid package input prepack metadata", LITENPU_ERR_BAD_ABI);
                 return LITENPU_ERR_BAD_ABI;
@@ -1359,7 +1541,7 @@ static void sess_prepack_write_elem(
     }
 }
 
-int sess_prepack_input_view(
+static int sess_prepack_input_view_meta(
     const litenpu_tensor_view_t *view,
     const litenpu_io_info_t     *info,
     bool                         is_contig,
@@ -1367,12 +1549,12 @@ int sess_prepack_input_view(
     uint8_t                      layout_xform,
     float                        eff_scale,
     int32_t                      eff_zp,
+    uint32_t                     rows,
+    uint32_t                     ch,
     void                        *dst_void)
 {
     const uint8_t *src_base = (const uint8_t *)sess_view_host_ptr(view);
     uint8_t       *dst      = (uint8_t *)dst_void;
-    uint32_t       rows     = 0u;
-    uint32_t       ch       = litenpu_io_logical_channels(info);
     uint32_t       rs       = info->row_stride_bytes;
     uint8_t        pad_b    = info->prepack_pad_value;
     uint32_t       src_eb   = sess_dtype_bytes(view->dtype);
@@ -1387,8 +1569,7 @@ int sess_prepack_input_view(
         dst_eb != 1u || (dst_dt != (uint8_t)LITENPU_DTYPE_INT8 && dst_dt != (uint8_t)LITENPU_DTYPE_UINT8)) {
         return LITENPU_ERR_BAD_ABI;
     }
-    if (litenpu_io_logical_rows(info, &rows) != 0 || rows == 0u || ch == 0u ||
-        rs < ch || src_eb == 0u) {
+    if (rows == 0u || ch == 0u || rs < ch || src_eb == 0u) {
         return LITENPU_ERR_BAD_ABI;
     }
     if (layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NCHW_NHWC) {
@@ -1512,6 +1693,27 @@ int sess_prepack_input_view(
         return LITENPU_ERR_INVALID_ARG;
     }
     return LITENPU_OK;
+}
+
+int sess_prepack_input_view(
+    const litenpu_tensor_view_t *view,
+    const litenpu_io_info_t     *info,
+    bool                         is_contig,
+    bool                         needs_quant,
+    uint8_t                      layout_xform,
+    float                        eff_scale,
+    int32_t                      eff_zp,
+    void                        *dst_void)
+{
+    uint32_t rows = 0u;
+    uint32_t ch = litenpu_io_logical_channels(info);
+
+    if (litenpu_io_logical_rows(info, &rows) != 0) {
+        rows = 0u;
+    }
+    return sess_prepack_input_view_meta(view, info, is_contig, needs_quant,
+                                        layout_xform, eff_scale, eff_zp,
+                                        rows, ch, dst_void);
 }
 
 int sess_resolve_quant_params(
@@ -1692,18 +1894,19 @@ int sess_prepare_output_binding(
     litenpu_runner_out_t  *run_out_out,
     sess_io_res_t         *io_res)
 {
-    litenpu_io_info_t info;
+    const litenpu_io_info_t *info;
     void *host_p;
     int rc;
 
     litenpu_drv_memzero(io_res, sizeof(*io_res));
-    rc = litenpu_runner_get_output_info(sess->runner, io_idx, &info);
-    if (rc != LITENPU_OK) {
+    info = ltr_runner_output_info(sess->runner, io_idx);
+    if (info == NULL) {
+        rc = LITENPU_ERR_BOUNDS;
         sess_set_error(sess, "Failed to query runner output info", rc);
         return rc;
     }
     rc = sess_acquire_io_spec(
-        sess, 1u, (uint8_t)io_idx, out_view, &info, for_async_out, static_bump_off_io, io_res);
+        sess, 1u, (uint8_t)io_idx, out_view, info, for_async_out, static_bump_off_io, io_res);
     if (rc != LITENPU_OK) {
         return rc;
     }
@@ -1712,7 +1915,7 @@ int sess_prepare_output_binding(
     if (out_view->bo != NULL && io_res->is_contiguous && !io_res->needs_quant &&
         io_res->layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NONE) {
         litenpu_liveness_result_t lv;
-        if (!sess_eval_direct_liveness(sess, 1u, io_idx, out_view, &info, io_res,
+        if (!sess_eval_direct_liveness(sess, 1u, io_idx, out_view, info, io_res,
                                        false, true, &lv)) {
             int lrc = litenpu_liveness_reason_rc(lv.reason_code);
             sess_set_error(sess, lv.reason != NULL ? lv.reason
@@ -1727,7 +1930,7 @@ int sess_prepare_output_binding(
                 sess->dev,
                 out_view->bo,
                 out_view->bo_offset,
-                (uint64_t)info.byte_size,
+                (uint64_t)info->byte_size,
                 &io_res->subview_bo
             );
             if (rc != LITENPU_OK) {
@@ -1737,12 +1940,12 @@ int sess_prepare_output_binding(
             run_out_out->bo_opt = io_res->subview_bo;
         }
         run_out_out->data      = host_p;
-        run_out_out->byte_size = info.byte_size;
+        run_out_out->byte_size = info->byte_size;
         return LITENPU_OK;
     }
 
     if (out_view->bo == NULL &&
-        sess_is_zero_copy_eligible(sess, 1u, io_idx, out_view, &info,
+        sess_is_zero_copy_eligible(sess, 1u, io_idx, out_view, info,
                                    io_res->is_contiguous, io_res->needs_quant,
                                    io_res->layout_xform, NULL)) {
         litenpu_bo_t *ext_bo = NULL;
@@ -1752,7 +1955,7 @@ int sess_prepare_output_binding(
             LITENPU_BO_OUTPUT,
             out_view->data,
             out_view->phys_addr,
-            info.byte_size,
+            info->byte_size,
             &ext_bo
         );
         if (rc != LITENPU_OK) {
@@ -1760,7 +1963,7 @@ int sess_prepare_output_binding(
             return rc;
         }
         run_out_out->data      = out_view->data;
-        run_out_out->byte_size = info.byte_size;
+        run_out_out->byte_size = info->byte_size;
         run_out_out->bo_opt    = ext_bo;
         return LITENPU_OK;
     }
@@ -1768,11 +1971,11 @@ int sess_prepare_output_binding(
     if (io_res->is_contiguous && !io_res->needs_quant &&
         io_res->layout_xform == (uint8_t)SESS_LAYOUT_XFORM_NONE) {
         run_out_out->data      = host_p;
-        run_out_out->byte_size = info.byte_size;
+        run_out_out->byte_size = info->byte_size;
         run_out_out->bo_opt    = NULL;
     } else {
         run_out_out->data      = io_res->staging_host;
-        run_out_out->byte_size = info.byte_size;
+        run_out_out->byte_size = info->byte_size;
         run_out_out->bo_opt    = NULL;
     }
     return LITENPU_OK;
