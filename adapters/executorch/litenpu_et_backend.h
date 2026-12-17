@@ -53,6 +53,10 @@ namespace executorch {
  * outputs on a side use per-context handle-owned buffers allocated once at context
  * creation from model IO metadata (never per execute). */
 constexpr uint32_t kMaxIoViews = 16u;
+/* Hard bound on retained per-handle execution contexts. Idle contexts are
+ * reused across calling threads; excess thread churn cannot accumulate
+ * unbounded contexts or per-context view buffers. */
+constexpr uint32_t kMaxRetainedContexts = 8u;
 
 enum class ScalarType : uint8_t {
     Byte     = 0,  /* uint8 */
@@ -117,6 +121,12 @@ struct ContextRecord {
     litenpu_tensor_view_t *in_views{nullptr};
     litenpu_tensor_view_t *out_views{nullptr};
     TensorView            *et_views{nullptr};
+    /* Packed ownership/lease state: [31:8] owner token, [7:1] active call
+     * lease count, [0] async request in flight. Fast-path execute acquires a
+     * lease lock-free with a single 32-bit CAS so a record can never be
+     * evicted/reused while a request is active. */
+    uint32_t               state{0};
+    uintptr_t              owner_thread_tag{0};
 
     ContextRecord() noexcept = default;
     ~ContextRecord() noexcept
@@ -140,6 +150,8 @@ struct BackendHandle {
     /* Unique handle generation used by the per-thread context cache so a recycled
      * handle address can never alias a stale thread-cached context pointer. */
     uint32_t            handle_id{0};
+    /* Monotonic per-handle 24-bit context token generator used by ThreadContextEntry. */
+    uint32_t            next_context_token{1};
     /* Handle-owned registry of all execution contexts (and their view buffers) created
      * for this model. Destroyed only by LiteNPUBackend::destroy() after caller threads
      * have joined. */

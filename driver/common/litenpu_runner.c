@@ -4437,6 +4437,10 @@ static int runner_init_common(
     litenpu_rt_workspace_cfg_init_default(&wcfg);
     wcfg.preferred_core = eff_cfg.preferred_core;
     wcfg.scratch_bytes  = 0ULL;
+    /* Public contexts/sessions/adapters transparently fall back the ONCHIP
+     * workspace to DDR ARENA when all compatible cores lack per-core ONCHIP
+     * capacity; direct runtime workspace init stays strict by default. */
+    wcfg.allow_onchip_ddr_fallback = true;
     if (has_host) {
         size_t async_total = 0u;
         rc = runner_async_layout_calc(r, (uint32_t)LITENPU_RUNNER_ASYNC_MAX_SLOTS,

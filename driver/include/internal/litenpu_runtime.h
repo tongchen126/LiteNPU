@@ -133,7 +133,7 @@ typedef struct {
     uint8_t       owner_class;     /* `lp_buffer_owner_t` */
     uint8_t       space_id;        /* Resolved logical `AddrSpaceID` 0..7 (ONCHIP for layout_kind ONCHIP) */
     uint8_t       layout_onchip;   /* 1 when plan tensor descriptors map this slot to `SPACE_ONCHIP` */
-    uint8_t       reserved1;
+    uint8_t       reserved1;       /* Workspace slot: 1 when planned ONCHIP mapped to DDR ARENA fallback */
     uint16_t      slot;            /* Canonical buffer slot index == array index */
     uint16_t      reserved2;
     uint32_t      copies;          /* Plan-declared workspace copies (>= 1) */
@@ -206,6 +206,7 @@ typedef struct {
     uint64_t scratch_bytes;        /* 0 -> model templates_bytes */
     void    *static_scratch_buf;   /* Optional caller-owned template/scratch storage */
     size_t   static_scratch_bytes; /* Capacity of `static_scratch_buf` */
+    bool     allow_onchip_ddr_fallback; /* true: map planned ONCHIP workspace to DDR ARENA when per-core ONCHIP is full */
     lp_load_diag_t *diag_out;      /* Optional diagnostic copy on create/init */
 } litenpu_rt_workspace_cfg_t;
 
@@ -224,6 +225,10 @@ typedef struct litenpu_rt_workspace {
     uint64_t            device_required_bytes;  /* Aligned non-ONCHIP workspace BO bytes charged to device */
     uint64_t            onchip_reserved_bytes;  /* Actual 64B-aligned ONCHIP bytes allocated on core */
     uint64_t            onchip_remaining_bytes; /* Selected-core ONCHIP bytes free after admission */
+    uint64_t            onchip_fallback_bytes;  /* ONCHIP reservation bytes redirected to DDR fallback */
+    uint32_t            onchip_fallback_mask;   /* Bitmask of workspace slots mapped to DDR fallback */
+    uint8_t             onchip_ddr_fallback;    /* 1 when planned ONCHIP slot(s) fell back to DDR ARENA */
+    uint8_t             onchip_extra_skipped;   /* 1 when unmapped ONCHIP reservation was skipped */
     litenpu_bo_t       *onchip_extra_bo;    /* Optional reservation BO when requirement has no mapped slot */
     uint32_t            onchip_extra_generation; /* `onchip_extra_bo->generation` captured at admission */
     uint8_t            *scratch;            /* Host template-copy/scratch buffer */
