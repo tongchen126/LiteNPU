@@ -301,7 +301,32 @@ int main(int argc, char **argv)
             bad_handle != nullptr) return 36;
     }
 
-    backend.destroy(handle);
+    /* Multiple handles on one thread keep one TLS context each (hash lookup), and a
+     * destroyed handle address reused by a new generation must not hit a stale TLS slot. */
+    {
+        BackendHandle *handle2 = nullptr;
+        ProcessedBlob pb2{blob.data(), blob.size()};
+        if (backend.init(pb2, specs, &handle2) != LITENPU_OK || handle2 == nullptr) return 37;
+        for (int it = 0; it < 6; ++it) {
+            BackendHandle *h = (it & 1) ? handle2 : handle;
+            std::memset(out_buf, 0, sizeof(out_buf));
+            if (backend.execute(h, in_sp, out_sp) != LITENPU_OK ||
+                !outputs_match(out_buf, expected)) return 38;
+        }
+        if (handle->num_contexts != 2u || handle2->num_contexts != 1u) return 39;
+        backend.destroy(handle2);
+
+        backend.destroy(handle);
+        handle = nullptr;
+        BackendHandle *handle3 = nullptr;
+        ProcessedBlob pb3{blob.data(), blob.size()};
+        if (backend.init(pb3, specs, &handle3) != LITENPU_OK || handle3 == nullptr) return 40;
+        std::memset(out_buf, 0, sizeof(out_buf));
+        if (backend.execute(handle3, in_sp, out_sp) != LITENPU_OK ||
+            !outputs_match(out_buf, expected)) return 41;
+        if (handle3->num_contexts != 1u) return 42;
+        backend.destroy(handle3);
+    }
     std::printf("PASS ET_GT16_IO_0ULP\n");
     return 0;
 }
