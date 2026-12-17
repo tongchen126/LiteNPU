@@ -17,6 +17,12 @@
 
 #include "litenpu_runtime.h"
 #include "litenpu_plan_cache.h"
+
+#ifdef LITENPU_TEST_EXEC_SYNC_COUNTERS
+uint32_t litenpu_test_runtime_workspace_sync_begin_calls = 0u;
+uint32_t litenpu_test_runtime_stale_full_scans = 0u;
+uint32_t litenpu_test_runtime_slot_bo_ex_calls = 0u;
+#endif
 #include "litenpu_hw_desc_contract_gen.h"
 
 /* Small Freestanding Helpers ------------------------------------------------------------------- */
@@ -432,6 +438,7 @@ static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
         mws->dev->bo_epoch == mws->bo_epoch_seen) {
         return false;
     }
+    LITENPU_TEST_RUNTIME_SYNC_INC(litenpu_test_runtime_stale_full_scans);
     slots = rt_ws_slots_const(ws);
     if (slots != NULL) {
         for (i = 0u; i < ws->slot_count; ++i) {
@@ -457,6 +464,109 @@ static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
         mws->bo_epoch_valid = true;
     }
     return false;
+}
+
+static void rt_workspace_bump_sync_bind_version(litenpu_rt_workspace_t *ws)
+{
+    if (ws == NULL) {
+        return;
+    }
+    ws->sync_bind_version += 1u;
+    if (ws->sync_bind_version == 0u) {
+        ws->sync_bind_version = 1u;
+    }
+}
+
+bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws)
+{
+    litenpu_rt_workspace_t  *mws;
+    const litenpu_rt_slot_t *slots;
+    uint32_t                 i;
+    bool                     changed = false;
+
+    LITENPU_TEST_RUNTIME_SYNC_INC(litenpu_test_runtime_workspace_sync_begin_calls);
+    if (ws == NULL || !ws->initialized) {
+        return false;
+    }
+    mws = (litenpu_rt_workspace_t *)(uintptr_t)ws;
+    if (rt_workspace_is_stale(ws)) {
+        if (mws->sync_bind_valid) {
+            mws->sync_bind_valid = false;
+            rt_workspace_bump_sync_bind_version(mws);
+        }
+        mws->sync_bind_epoch_valid = false;
+        return false;
+    }
+    if (mws->sync_bind_valid && mws->sync_bind_epoch_valid &&
+        mws->sync_bind_slot_count == ws->slot_count &&
+        ws->slot_count <= (uint32_t)LITENPU_RT_MAX_SLOTS &&
+        ws->dev != NULL &&
+        mws->sync_bind_epoch_seen == ws->dev->bo_epoch) {
+        return true;
+    }
+    if (!mws->sync_bind_valid ||
+        mws->sync_bind_slot_count != ws->slot_count) {
+        changed = true;
+    }
+    if (ws->slot_count > (uint32_t)LITENPU_RT_MAX_SLOTS) {
+        /* Dynamic >16-slot workspace: disable schedule-cache reuse safely. */
+        changed = true;
+    }
+    slots = rt_ws_slots_const(ws);
+    for (i = 0u; i < (uint32_t)LITENPU_RT_MAX_SLOTS; ++i) {
+        litenpu_bo_t *bo = NULL;
+        uint32_t      gen = 0u;
+
+        if (i < ws->slot_count && slots != NULL && ws->model != NULL) {
+            const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(ws->model, i);
+            if (ms != NULL &&
+                !litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+                const litenpu_rt_slot_t *wss = &slots[i];
+                if (wss->bo != NULL) {
+                    bo = rt_ws_slot_bo_live(wss);
+                    if (bo == NULL) {
+                        mws->stale_latched = true;
+                        mws->sync_bind_valid = false;
+                        mws->sync_bind_epoch_valid = false;
+                        rt_workspace_bump_sync_bind_version(mws);
+                        return false;
+                    }
+                    gen = bo->generation;
+                }
+            }
+        }
+        if (mws->sync_slot_bo[i] != bo ||
+            mws->sync_slot_generation[i] != gen) {
+            changed = true;
+        }
+        mws->sync_slot_bo[i] = bo;
+        mws->sync_slot_generation[i] = gen;
+    }
+    if (changed) {
+        rt_workspace_bump_sync_bind_version(mws);
+    }
+    mws->sync_bind_valid = true;
+    mws->sync_bind_slot_count = ws->slot_count;
+    mws->sync_bind_epoch_seen = (ws->dev != NULL) ? ws->dev->bo_epoch : 0u;
+    mws->sync_bind_epoch_valid = (ws->dev != NULL);
+    return true;
+}
+
+litenpu_bo_t *litenpu_rt_workspace_slot_bo_checked(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot)
+{
+    const litenpu_rt_slot_t *slots;
+
+    if (ws == NULL || !ws->initialized || ws->model == NULL ||
+        slot >= ws->slot_count) {
+        return NULL;
+    }
+    slots = rt_ws_slots_const(ws);
+    if (slots == NULL) {
+        return NULL;
+    }
+    return rt_ws_slot_bo_live(&slots[slot]);
 }
 
 /* IO Record Conversion -------------------------------------------------------------------------- */
@@ -2113,6 +2223,8 @@ int litenpu_rt_workspace_grow_slices(litenpu_rt_workspace_t *ws, uint32_t slices
             (void)litenpu_bo_free(dev, old_bo);
         }
     }
+    ws->sync_bind_valid = false;
+    ws->sync_bind_epoch_valid = false;
     litenpu_dev_admission_unlock(dev);
 
     ws->device_required_bytes += delta_total;
@@ -2301,6 +2413,7 @@ litenpu_bo_t *litenpu_rt_slot_bo_ex(
     const litenpu_rt_slot_t *ms;
     litenpu_bo_t            *bo;
 
+    LITENPU_TEST_RUNTIME_SYNC_INC(litenpu_test_runtime_slot_bo_ex_calls);
     if (overrides == NULL || slot >= (uint32_t)LITENPU_RT_MAX_SLOTS ||
         overrides->slot_bos[slot] == NULL) {
         return litenpu_rt_slot_bo(model, ws, slot);
@@ -2321,6 +2434,52 @@ litenpu_bo_t *litenpu_rt_slot_bo_ex(
         return NULL;
     }
     return bo;
+}
+
+litenpu_bo_t *litenpu_rt_slot_bo_ex_checked(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    uint32_t                           slot,
+    const litenpu_rt_slot_overrides_t *overrides,
+    bool                               ws_ok)
+{
+    const litenpu_rt_slot_t *ms;
+    litenpu_bo_t            *bo;
+
+    if (overrides != NULL && slot < (uint32_t)LITENPU_RT_MAX_SLOTS &&
+        overrides->slot_bos[slot] != NULL) {
+        if (model == NULL || slot >= model->slot_count) {
+            return NULL;
+        }
+        ms = litenpu_rt_model_get_slot(model, slot);
+        if (ms == NULL ||
+            litenpu_rt_owner_is_model_owned(ms->owner_class) ||
+            ws == NULL || !ws_ok || ws->model != model ||
+            slot >= ws->slot_count) {
+            return NULL;
+        }
+        bo = overrides->slot_bos[slot];
+        if (bo->in_use == 0u ||
+            bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+            return NULL;
+        }
+        return bo;
+    }
+    if (model == NULL || slot >= model->slot_count) {
+        return NULL;
+    }
+    ms = litenpu_rt_model_get_slot(model, slot);
+    if (ms == NULL) {
+        return NULL;
+    }
+    if (litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+        return ms->bo;
+    }
+    if (ws == NULL || !ws_ok || ws->model != model ||
+        slot >= ws->slot_count) {
+        return NULL;
+    }
+    return litenpu_rt_workspace_slot_bo_checked(ws, slot);
 }
 
 void *litenpu_rt_workspace_slot_host_ptr(

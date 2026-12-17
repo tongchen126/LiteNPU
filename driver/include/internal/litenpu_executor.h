@@ -302,6 +302,26 @@ int litenpu_exec_run_sync_cached_ex(
     const litenpu_template_key_cache_t    *template_cache,
     litenpu_run_stats_t                   *stats_out);
 
+/* Optional test-only instrumentation counters (compiled out in production) --------------------- */
+
+#ifdef LITENPU_TEST_EXEC_SYNC_COUNTERS
+extern uint32_t litenpu_test_exec_sync_workspace_steps_calls;
+extern uint32_t litenpu_test_exec_sync_cache_hits;
+extern uint32_t litenpu_test_exec_sync_cache_misses;
+extern uint32_t litenpu_test_exec_sync_first_validation_calls;
+extern uint32_t litenpu_test_exec_trk_resolve_access_calls;
+extern uint32_t litenpu_test_exec_trk_to_range_calls;
+extern uint32_t litenpu_test_exec_trk_from_range_calls;
+extern uint32_t litenpu_test_exec_sync_plan_add_slot_calls;
+extern uint32_t litenpu_test_runtime_workspace_sync_begin_calls;
+extern uint32_t litenpu_test_runtime_stale_full_scans;
+extern uint32_t litenpu_test_runtime_slot_bo_ex_calls;
+#define LITENPU_TEST_EXEC_SYNC_INC(counter) \
+    do { (counter) += 1u; } while (0)
+#else
+#define LITENPU_TEST_EXEC_SYNC_INC(counter) ((void)0)
+#endif
+
 #ifdef __cplusplus
 }
 #endif

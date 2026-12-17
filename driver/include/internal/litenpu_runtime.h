@@ -60,6 +60,50 @@ extern "C" {
 #define LITENPU_RT_MAX_STATIC_IO 16u
 #endif
 
+/* Per-workspace precomputed exact-range sync schedule cache capacities. */
+#ifndef LITENPU_SYNC_CACHE_ENTRIES
+#define LITENPU_SYNC_CACHE_ENTRIES 24u
+#endif
+
+#ifndef LITENPU_SYNC_CACHE_RANGES
+#define LITENPU_SYNC_CACHE_RANGES 96u
+#endif
+
+/*
+ * One validated, accepted raw sync range captured from a static-binding
+ * provenance pass. Replay reconstructs the identical `litenpu_range_sync_plan_t`
+ * (same insertion order, chunk boundaries, coalescing and direction bytes).
+ */
+typedef struct {
+    uint64_t offset_bytes;
+    uint64_t size_bytes;
+    uint32_t slot;
+    uint32_t dir;
+} litenpu_sync_cache_range_t;
+
+/*
+ * Cached exact-range sync schedule keyed by immutable plan + step range +
+ * direction/input-presync + skip mask + workspace binding generation. Skip
+ * counters are precomputed once when the cache entry is built; accepted range
+ * count equals the replayed `range_count_before`.
+ */
+typedef struct {
+    const struct litenpu_rt_model *model;
+    const void                    *pkg;
+    uint32_t                       bind_version;
+    uint32_t                       skip_sync_mask;
+    uint32_t                       step_begin;
+    uint32_t                       step_end;
+    uint32_t                       dir_flags;
+    uint32_t                       range_off;
+    uint32_t                       range_count;
+    uint32_t                       valid;
+    uint64_t                       skipped_immutable;
+    uint64_t                       skipped_onchip;
+    uint64_t                       skipped_zero;
+    uint64_t                       skipped_unused;
+} litenpu_sync_cache_entry_t;
+
 /*
  * Borrowed per-execution slot BO overrides (direct-IO zero-copy bindings).
  * `slot_bos[slot]` replaces the workspace/model BO lookup for that slot for the
@@ -187,6 +231,19 @@ typedef struct litenpu_rt_workspace {
     litenpu_rt_slot_t  *slots_dyn;
     bool                slots_heap_allocated;
     bool                initialized;
+
+    /* Workspace slot-binding snapshot / generation used by executor sync cache. */
+    uint32_t            sync_bind_epoch_seen;
+    uint32_t            sync_bind_version;
+    uint32_t            sync_bind_slot_count;
+    bool                sync_bind_valid;
+    bool                sync_bind_epoch_valid;
+    litenpu_bo_t       *sync_slot_bo[LITENPU_RT_MAX_SLOTS];
+    uint32_t            sync_slot_generation[LITENPU_RT_MAX_SLOTS];
+    uint32_t            sync_cache_bind_version;
+    uint32_t            sync_range_used;
+    litenpu_sync_cache_entry_t sync_cache[LITENPU_SYNC_CACHE_ENTRIES];
+    litenpu_sync_cache_range_t sync_ranges[LITENPU_SYNC_CACHE_RANGES];
 } litenpu_rt_workspace_t;
 
 /* Model Load / Destroy / Metadata -------------------------------------------------------------- */
@@ -330,6 +387,21 @@ uint64_t litenpu_rt_slot_override_offset(
     const litenpu_rt_slot_overrides_t *overrides,
     uint32_t                           slot);
 
+/*
+ * Operation-entry workspace stale/generation check: performs the memoized
+ * workspace stale validation once, refreshes the non-model slot BO binding
+ * snapshot when the device BO mutation epoch changed, and bumps
+ * `sync_bind_version` whenever any slot binding/generation changed. Returns
+ * true when the workspace is initialized, non-stale and safe for unchecked
+ * per-slot lookups for the remainder of the operation.
+ */
+bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws);
+
+/* Checked-generation slot lookup for an already validated workspace (no stale scan). */
+litenpu_bo_t *litenpu_rt_workspace_slot_bo_checked(
+    const litenpu_rt_workspace_t *ws,
+    uint32_t                      slot);
+
 /* Unified slot BO/host/address lookup across model and workspace ownership. */
 litenpu_bo_t *litenpu_rt_slot_bo(
     const litenpu_rt_model_t     *model,
@@ -342,6 +414,17 @@ litenpu_bo_t *litenpu_rt_slot_bo_ex(
     const litenpu_rt_workspace_t         *ws,
     uint32_t                              slot,
     const litenpu_rt_slot_overrides_t    *overrides);
+/*
+ * Fast override-aware lookup using an operation-entry `ws_ok` validation
+ * result from `litenpu_rt_workspace_sync_begin()` (avoids per-lookup stale
+ * scans while preserving stale-workspace NULL semantics).
+ */
+litenpu_bo_t *litenpu_rt_slot_bo_ex_checked(
+    const litenpu_rt_model_t          *model,
+    const litenpu_rt_workspace_t      *ws,
+    uint32_t                           slot,
+    const litenpu_rt_slot_overrides_t *overrides,
+    bool                               ws_ok);
 void *litenpu_rt_workspace_slot_host_ptr(
     const litenpu_rt_workspace_t *ws,
     uint32_t                      slot);
@@ -424,6 +507,18 @@ int litenpu_rt_workspace_prepare_templates_ex(
 
 struct litenpu_model;
 litenpu_rt_model_t *litenpu_model_get_rt_model(const struct litenpu_model *model);
+
+/* Optional test-only instrumentation counters (compiled out in production) --------------------- */
+
+#ifdef LITENPU_TEST_EXEC_SYNC_COUNTERS
+extern uint32_t litenpu_test_runtime_workspace_sync_begin_calls;
+extern uint32_t litenpu_test_runtime_stale_full_scans;
+extern uint32_t litenpu_test_runtime_slot_bo_ex_calls;
+#define LITENPU_TEST_RUNTIME_SYNC_INC(counter) \
+    do { (counter) += 1u; } while (0)
+#else
+#define LITENPU_TEST_RUNTIME_SYNC_INC(counter) ((void)0)
+#endif
 
 #ifdef __cplusplus
 }

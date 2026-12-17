@@ -151,6 +151,34 @@ int litenpu_range_sync_plan_add_slot(
     uint32_t                   dir);
 
 /*
+ * Same slot-target semantics as `litenpu_range_sync_plan_add_slot`, but when
+ * `ws_validated` is true the workspace was validated once at operation entry
+ * (`litenpu_rt_workspace_sync_begin()`), so slot lookups use the checked-
+ * generation fast path without repeating per-add staleness scans.
+ */
+int litenpu_range_sync_plan_add_slot_checked(
+    litenpu_range_sync_plan_t *plan,
+    uint32_t                   slot,
+    uint64_t                   offset_bytes,
+    uint64_t                   size_bytes,
+    uint32_t                   dir,
+    bool                       ws_validated);
+
+/*
+ * Append an already filtered/non-skipped resolved range (precomputed schedule
+ * replay). Validates direction, live target, bounds and fixed capacity but
+ * performs no model/slot/override resolution or immutable/onchip/zero skip
+ * accounting.
+ */
+int litenpu_range_sync_plan_add_resolved(
+    litenpu_range_sync_plan_t *plan,
+    litenpu_bo_t              *bo,
+    uint32_t                   slot,
+    uint64_t                   offset_bytes,
+    uint64_t                   size_bytes,
+    uint32_t                   dir);
+
+/*
  * Add a range relative to a caller-supplied BO. If the plan is bound to a
  * model, a BO matching a model-owned immutable slot (or a subview of one) is
  * filtered as `skipped_immutable`.

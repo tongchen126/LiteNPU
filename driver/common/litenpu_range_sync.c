@@ -180,12 +180,13 @@ void litenpu_range_sync_plan_reset(litenpu_range_sync_plan_t *plan)
 
 /* Range Accumulation --------------------------------------------------------------------------- */
 
-int litenpu_range_sync_plan_add_slot(
+static int plan_add_slot_impl(
     litenpu_range_sync_plan_t *plan,
     uint32_t                   slot,
     uint64_t                   offset_bytes,
     uint64_t                   size_bytes,
-    uint32_t                   dir)
+    uint32_t                   dir,
+    bool                       ws_validated)
 {
     const litenpu_rt_slot_t *ms;
     litenpu_bo_t            *bo;
@@ -214,13 +215,87 @@ int litenpu_range_sync_plan_add_slot(
     if (!model_owned && plan->ws == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
-    bo = litenpu_rt_slot_bo_ex(plan->model, plan->ws, slot, plan->overrides);
+    if (ws_validated) {
+        bo = litenpu_rt_slot_bo_ex_checked(plan->model, plan->ws, slot,
+                                           plan->overrides, true);
+    } else {
+        bo = litenpu_rt_slot_bo_ex(plan->model, plan->ws, slot,
+                                   plan->overrides);
+    }
     if (bo == NULL) {
         plan->skipped_unused += 1ULL;
         return LITENPU_OK;
     }
     return plan_add_resolved_range(plan, bo, slot, offset_bytes, size_bytes, dir,
                                    model_owned);
+}
+
+int litenpu_range_sync_plan_add_slot(
+    litenpu_range_sync_plan_t *plan,
+    uint32_t                   slot,
+    uint64_t                   offset_bytes,
+    uint64_t                   size_bytes,
+    uint32_t                   dir)
+{
+    return plan_add_slot_impl(plan, slot, offset_bytes, size_bytes, dir, false);
+}
+
+int litenpu_range_sync_plan_add_slot_checked(
+    litenpu_range_sync_plan_t *plan,
+    uint32_t                   slot,
+    uint64_t                   offset_bytes,
+    uint64_t                   size_bytes,
+    uint32_t                   dir,
+    bool                       ws_validated)
+{
+    return plan_add_slot_impl(plan, slot, offset_bytes, size_bytes, dir,
+                              ws_validated);
+}
+
+int litenpu_range_sync_plan_add_resolved(
+    litenpu_range_sync_plan_t *plan,
+    litenpu_bo_t              *bo,
+    uint32_t                   slot,
+    uint64_t                   offset_bytes,
+    uint64_t                   size_bytes,
+    uint32_t                   dir)
+{
+    int rc;
+
+    if (plan == NULL || plan->dev == NULL || plan->model == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (!range_dir_valid(dir)) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (plan->ws != NULL && plan->ws->model != plan->model) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (bo == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (bo->in_use == 0u ||
+        bo->space_id == (uint8_t)LITENPU_SPACE_ONCHIP) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (size_bytes == 0ULL) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    rc = range_bounds_check(bo, offset_bytes, size_bytes);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    if (plan->count >= LITENPU_RANGE_SYNC_MAX_RANGES) {
+        return LITENPU_ERR_POOL_EXHAUSTED;
+    }
+    plan->ranges[plan->count].bo           = bo;
+    plan->ranges[plan->count].offset_bytes = offset_bytes;
+    plan->ranges[plan->count].size_bytes   = size_bytes;
+    plan->ranges[plan->count].dir          = dir;
+    plan->ranges[plan->count].slot         = slot;
+    plan->count += 1u;
+    plan->range_count_before += 1ULL;
+    return LITENPU_OK;
 }
 
 int litenpu_range_sync_plan_add_bo(
