@@ -16,12 +16,14 @@
  *   - `litenpu_context_t` remains caller-serialized with deterministic same-context
  *     `LITENPU_ERR_BUSY` semantics for in-flight async submissions.
  *
- * The handle mutex only protects last_error/last_stats and the context registry; it is
- * never held across an inference execution. Tensor views use fixed stack buffers
- * (bounded by `kMaxIoViews`) for the common arity; models with more inputs/outputs get
- * per-context, handle-owned view buffers sized from model IO metadata when the context
- * is created (at init for the primary context, lazily per calling thread thereafter) and
- * reused across executes, so no per-request O(IO) heap allocation occurs.
+ * The handle mutex only protects last_error and the context registry; it is never held
+ * across an inference execution. Successful calls clear an already-empty last_error
+ * without taking the mutex (an atomic pending flag is checked first). Tensor views use
+ * fixed stack buffers (bounded by `kMaxIoViews`) for the common arity; models with more
+ * inputs/outputs get per-context, handle-owned view buffers sized from model IO metadata
+ * when the context is created (at init for the primary context, lazily per calling
+ * thread thereafter) and reused across executes, so no per-request O(IO) heap allocation
+ * occurs.
  * Compiles cleanly standalone or against upstream ExecuTorch headers when
  * `EXECUTORCH_HEADER_AVAILABLE` is defined.
  */
@@ -144,8 +146,13 @@ struct BackendHandle {
     ContextRecord     **contexts{nullptr};
     uint32_t            num_contexts{0};
     uint32_t            context_cap{0};
+    /* Retained for source/ABI compatibility; stats are returned to the caller and not
+     * cached on the hot path. */
     litenpu_run_stats_t last_stats{};
     std::string         last_error;
+    /* Word-sized atomic flag mirroring whether `last_error` is non-empty, allowing the
+     * common success path to skip the handle mutex when no error is pending. */
+    uint32_t            last_error_active{0};
     bool                auto_cpu_fallback_reported{false};
     /* Use pthread_mutex_t directly so RV32IMA musl builds stay libstdc++-free. */
     mutable pthread_mutex_t mu{};
