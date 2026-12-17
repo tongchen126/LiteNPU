@@ -79,6 +79,7 @@ from onnx import TensorProto, helper, numpy_helper
 from litenpu.common import HardwareConfig, HWFeature, get_build_dir, get_tool_env
 from litenpu.compiler import plan_builder as pb
 from litenpu.compiler import plan_schema as ps
+from litenpu.compiler.emulator import GoldenTileEmulator
 from litenpu.driver import (
     get_driver_backends_dir,
     get_driver_common_dir,
@@ -91,6 +92,7 @@ _WORK_DIR = Path(get_build_dir("refactor", "P5", "TEST_RESIDENCY"))
 _FIXTURE_DIR = _WORK_DIR / "fixtures"
 _PROBE_SRC = _WORK_DIR / "model_residency_probe.c"
 _STATIC_CHECK_SRC = _WORK_DIR / "baremetal_pool_budget_check.c"
+_STATIC_MULTICTX_SRC = _WORK_DIR / "baremetal_static_multictx_probe.c"
 
 # Expected fixture properties asserted by the probe (named on the Python side too).
 _ONCHIP_ARENA_BYTES = 64 * 1024
@@ -465,6 +467,364 @@ def _compile_baremetal_static_check(cc: list[str], env: dict[str, str]) -> None:
     raise AssertionError(last_error)
 
 
+_STATIC_MULTICTX_PROBE_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "litenpu_internal.h"
+#include "litenpu_session.h"
+#include "litenpu_context.h"
+#include "litenpu_runtime.h"
+#include "litenpu_pool.h"
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+#define MC_URI "mock://?cores=2&features=0x1f&base=0x200000000&device_local=0&onchip_kb=0"
+#define MC_URI_ONCHIP "mock://?cores=2&features=0x1f&base=0x200000000&device_local=0&onchip_kb=64"
+#define MC_MAX_BUF 4096u
+
+static uint8_t *mc_read_file(const char *path, size_t *len_out)
+{
+    FILE *fp = fopen(path, "rb");
+    long sz;
+    uint8_t *buf;
+    if (fp == NULL) return NULL;
+    if (fseek(fp, 0L, SEEK_END) != 0) { fclose(fp); return NULL; }
+    sz = ftell(fp);
+    if (sz < 0L) { fclose(fp); return NULL; }
+    rewind(fp);
+    buf = (uint8_t *)malloc((size_t)sz > 0u ? (size_t)sz : 1u);
+    if (buf == NULL) { fclose(fp); return NULL; }
+    if (sz > 0L && fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    *len_out = (size_t)sz;
+    return buf;
+}
+
+static void mc_make_view(
+    litenpu_tensor_view_t   *view,
+    void                    *data,
+    const litenpu_io_info_t *info)
+{
+    uint32_t d;
+    litenpu_tensor_view_init(view);
+    view->data = data;
+    view->dtype = info->dtype;
+    view->layout = (uint8_t)LITENPU_IO_LAYOUT_RAW;
+    view->ndim = info->ndim;
+    for (d = 0u; d < info->ndim && d < LITENPU_TENSOR_MAX_DIMS; ++d) {
+        view->shape[d] = (int64_t)info->shape[d];
+    }
+}
+
+static int mc_run_async_four(
+    litenpu_context_t *ctxs[4],
+    const litenpu_io_info_t *in_info,
+    const litenpu_io_info_t *out_info,
+    const uint8_t *in_bytes,
+    const uint8_t *golden,
+    size_t in_len,
+    size_t out_len,
+    const char *tag)
+{
+    static uint8_t in_buf[MC_MAX_BUF] __attribute__((aligned(64)));
+    static uint8_t out_buf[4][MC_MAX_BUF] __attribute__((aligned(64)));
+    litenpu_tensor_view_t in_views[4];
+    litenpu_tensor_view_t out_views[4];
+    litenpu_async_handle_t handles[4];
+    litenpu_run_stats_t stats[4];
+    uint32_t i;
+    int rc;
+
+    if (in_len > MC_MAX_BUF || out_len > MC_MAX_BUF) {
+        fprintf(stderr, "FAIL %s: fixture too large\n", tag);
+        return 1;
+    }
+    memcpy(in_buf, in_bytes, in_len);
+    for (i = 0u; i < 4u; ++i) {
+        memset(out_buf[i], 0xA5, out_len);
+        memset(&handles[i], 0, sizeof(handles[i]));
+        memset(&stats[i], 0, sizeof(stats[i]));
+        mc_make_view(&in_views[i], in_buf, in_info);
+        mc_make_view(&out_views[i], out_buf[i], out_info);
+    }
+    for (i = 0u; i < 4u; ++i) {
+        rc = litenpu_context_run_async(ctxs[i], &in_views[i], 1u,
+                                       &out_views[i], 1u, &handles[i]);
+        CHECK(rc == LITENPU_OK && handles[i].handle_id != 0ULL,
+              "static multi-context async submit");
+    }
+    for (i = 0u; i < 4u; ++i) {
+        rc = litenpu_context_wait(ctxs[i], handles[i], 5000u, &stats[i]);
+        CHECK(rc == LITENPU_OK, "static multi-context async wait");
+        CHECK(stats[i].logical_ops > 0ULL && stats[i].hw_layers > 0u,
+              "static multi-context async stats");
+        CHECK(memcmp(out_buf[i], golden, out_len) == 0,
+              "static multi-context 0-ULP output mismatch");
+    }
+    (void)tag;
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    litenpu_device_cfg_t dcfg;
+    litenpu_device_t *dev = NULL;
+    litenpu_model_cfg_t mcfg;
+    litenpu_model_t *model = NULL;
+    litenpu_context_t *ctxs[5];
+    litenpu_io_info_t in_info, out_info;
+    litenpu_load_diag_t diag;
+    litenpu_rt_model_t *rt;
+    uint8_t *pkg_main = NULL, *pkg_onchip = NULL, *in_bytes = NULL, *golden = NULL;
+    size_t pkg_main_len = 0u, pkg_onchip_len = 0u, in_len = 0u, gold_len = 0u;
+    uint32_t cap = 0u, used = 0u;
+    uint32_t i;
+    int rc;
+
+    if (argc != 5) {
+        fprintf(stderr, "Usage: %s <pkg_main> <pkg_onchip> <in> <golden>\n", argv[0]);
+        return 2;
+    }
+    pkg_main = mc_read_file(argv[1], &pkg_main_len);
+    pkg_onchip = mc_read_file(argv[2], &pkg_onchip_len);
+    in_bytes = mc_read_file(argv[3], &in_len);
+    golden = mc_read_file(argv[4], &gold_len);
+    CHECK(pkg_main != NULL && pkg_onchip != NULL && in_bytes != NULL && golden != NULL,
+          "read fixtures");
+
+    litenpu_device_cfg_init_default(&dcfg);
+    rc = litenpu_open_uri(MC_URI, &dcfg, &dev);
+    CHECK(rc == LITENPU_OK && dev != NULL, "open static mock device");
+    CHECK(dev->hooks.host_alloc == NULL, "static profile requires host_alloc == NULL");
+    CHECK(dev->pool == litenpu_pool_default(), "expected default static pool");
+
+    litenpu_model_cfg_init_default(&mcfg);
+    mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    mcfg.copy_pkg_blob = false;
+    mcfg.enable_hw_baking = true;
+    mcfg.timeout_ms = 5000u;
+    rc = litenpu_model_load_buffer(dev, pkg_main, pkg_main_len, &mcfg, &model);
+    CHECK(rc == LITENPU_OK && model != NULL, "load static model");
+    rt = litenpu_model_get_rt_model(model);
+    CHECK(rt != NULL && rt->initialized, "model rt initialized");
+    CHECK(rt->shared_templates != NULL && rt->shared_templates_pool_slot >= 0 &&
+          rt->shared_templates_bytes == rt->loaded.templates_bytes,
+          "model-owned shared baked templates attached");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) ==
+              LITENPU_OK && cap == 2u && used == 1u,
+          "model template pool usage after load");
+
+    CHECK(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK,
+          "input info");
+    CHECK(litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK,
+          "output info");
+    CHECK(in_info.byte_size == (uint32_t)in_len &&
+          out_info.byte_size == (uint32_t)gold_len &&
+          in_info.dtype == (uint8_t)LITENPU_DTYPE_INT8 &&
+          out_info.dtype == (uint8_t)LITENPU_DTYPE_INT8,
+          "fixture IO sizes/dtypes mismatch");
+
+    for (i = 0u; i < 4u; ++i) {
+        litenpu_context_cfg_t ccfg;
+        ctxs[i] = NULL;
+        litenpu_context_cfg_init_default(&ccfg);
+        ccfg.preferred_core = (i % 2u == 0u) ? 0u : 1u;
+        ccfg.timeout_ms = 5000u;
+        rc = litenpu_model_create_context(model, &ccfg, &ctxs[i]);
+        CHECK(rc == LITENPU_OK && ctxs[i] != NULL, "create static context");
+    }
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_CONTEXT, &cap, &used) ==
+              LITENPU_OK && used == 4u, "context pool 4 used");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_SESSION, &cap, &used) ==
+              LITENPU_OK && used == 4u, "session pool 4 used");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_RUNNER, &cap, &used) ==
+              LITENPU_OK && used == 4u, "runner pool 4 used");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_RUNNER_SCRATCH, &cap, &used) ==
+              LITENPU_OK && used == 4u, "runner scratch pool 4 used");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_RUNNER_DESCS, &cap, &used) ==
+              LITENPU_OK && used == 0u, "shared templates avoid runner desc buffers");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_RUNNER_STREAM_DESCS, &cap, &used) ==
+              LITENPU_OK && used == 0u, "shared templates avoid runner stream buffers");
+
+    ctxs[4] = NULL;
+    litenpu_load_diag_init(&diag);
+    rc = litenpu_model_create_context_ex(model, NULL, &ctxs[4], &diag);
+    CHECK(rc == LITENPU_ERR_POOL_EXHAUSTED && ctxs[4] == NULL,
+          "fifth static context must fail POOL_EXHAUSTED");
+    CHECK(diag.code == rc && diag.cause == LITENPU_LOAD_DIAG_CAUSE_POOL_EXHAUSTED,
+          "fifth context diagnostic");
+    if (ctxs[4] != NULL) litenpu_context_destroy(ctxs[4]);
+
+    CHECK(mc_run_async_four(ctxs, &in_info, &out_info, in_bytes, golden,
+                            in_len, gold_len, "main") == 0,
+          "concurrent static four-context 0-ULP execution");
+    CHECK(rt->shared_templates != NULL, "shared templates retain after runs");
+
+    for (i = 0u; i < 4u; ++i) {
+        litenpu_context_destroy(ctxs[i]);
+        ctxs[i] = NULL;
+    }
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_CONTEXT, &cap, &used) ==
+              LITENPU_OK && used == 0u, "context pool released");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_SESSION, &cap, &used) ==
+              LITENPU_OK && used == 0u, "session pool released");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_RUNNER, &cap, &used) ==
+              LITENPU_OK && used == 0u, "runner pool released");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_RUNNER_SCRATCH, &cap, &used) ==
+              LITENPU_OK && used == 0u, "runner scratch pool released");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) ==
+              LITENPU_OK && used == 1u, "model template still held by model");
+    litenpu_model_destroy(model);
+    model = NULL;
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) ==
+              LITENPU_OK && used == 0u, "model template released on model destroy");
+    litenpu_close(dev);
+    dev = NULL;
+
+    /* Address-dependent ONCHIP plan falls back to per-runner descriptors and remains multi-context. */
+    litenpu_device_cfg_init_default(&dcfg);
+    rc = litenpu_open_uri(MC_URI_ONCHIP, &dcfg, &dev);
+    CHECK(rc == LITENPU_OK && dev != NULL && dev->hooks.host_alloc == NULL,
+          "reopen static mock device with onchip");
+    rc = litenpu_model_load_buffer(dev, pkg_onchip, pkg_onchip_len, &mcfg, &model);
+    CHECK(rc == LITENPU_OK && model != NULL, "load static onchip model");
+    rt = litenpu_model_get_rt_model(model);
+    CHECK(rt != NULL && rt->onchip_required_bytes > 0ULL,
+          "onchip fixture requirement missing");
+    CHECK(rt->shared_templates == NULL,
+          "onchip model must not use context-independent shared templates");
+    CHECK(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK &&
+          litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK,
+          "onchip IO info");
+    for (i = 0u; i < 2u; ++i) {
+        litenpu_context_cfg_t ccfg;
+        ctxs[i] = NULL;
+        litenpu_context_cfg_init_default(&ccfg);
+        ccfg.preferred_core = i;
+        ccfg.timeout_ms = 5000u;
+        rc = litenpu_model_create_context(model, &ccfg, &ctxs[i]);
+        CHECK(rc == LITENPU_OK && ctxs[i] != NULL, "onchip static context create");
+    }
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_RUNNER_DESCS, &cap, &used) ==
+              LITENPU_OK && used == 2u, "onchip fallback desc buffers claimed");
+    CHECK(litenpu_pool_usage(dev->pool, LITENPU_POOL_MODEL_TEMPLATES, &cap, &used) ==
+              LITENPU_OK && used == 0u, "onchip model leaves shared slot free");
+    {
+        static uint8_t onchip_in[MC_MAX_BUF] __attribute__((aligned(64)));
+        static uint8_t onchip_out[MC_MAX_BUF] __attribute__((aligned(64)));
+        litenpu_tensor_view_t iv, ov;
+        CHECK(in_len <= MC_MAX_BUF && gold_len <= MC_MAX_BUF, "onchip fixture bounds");
+        memcpy(onchip_in, in_bytes, in_len);
+        memset(onchip_out, 0, gold_len);
+        mc_make_view(&iv, onchip_in, &in_info);
+        mc_make_view(&ov, onchip_out, &out_info);
+        rc = litenpu_context_run(ctxs[0], &iv, 1u, &ov, 1u, NULL);
+        CHECK(rc == LITENPU_OK, "onchip static context run");
+        CHECK(memcmp(onchip_out, golden, gold_len) == 0, "onchip static 0-ULP mismatch");
+    }
+    for (i = 0u; i < 2u; ++i) {
+        litenpu_context_destroy(ctxs[i]);
+        ctxs[i] = NULL;
+    }
+    litenpu_model_destroy(model);
+    model = NULL;
+    litenpu_close(dev);
+    dev = NULL;
+    free(pkg_main);
+    free(pkg_onchip);
+    free(in_bytes);
+    free(golden);
+    printf("PASS baremetal_static_multictx\n");
+    return 0;
+}
+"""
+
+
+def _compile_static_multictx_probe(cc: list[str], env: dict[str, str]) -> Path:
+    inc_dir = Path(get_driver_include_dir())
+    int_dir = Path(get_driver_internal_include_dir())
+    com_dir = Path(get_driver_common_dir())
+    bak_dir = Path(get_driver_backends_dir())
+    common_srcs = sorted(com_dir.glob("*.c"))
+    backend_srcs = _parse_driver_sources_mk().get("LITENPU_DRIVER_BACKEND_MOCK_SRCS", [])
+    if not backend_srcs:
+        raise AssertionError("sources.mk defines no mock backend sources")
+    _WORK_DIR.mkdir(parents=True, exist_ok=True)
+    _STATIC_MULTICTX_SRC.write_text(_STATIC_MULTICTX_PROBE_C, encoding="utf-8")
+    common_flags = [
+        "-std=c99",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O1",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DLITENPU_PROFILE_BAREMETAL=1",
+        f"-I{inc_dir}",
+        f"-I{int_dir}",
+        f"-I{com_dir}",
+        f"-I{bak_dir}",
+    ]
+    probe_flags = [
+        "-std=gnu99",
+        "-D_DEFAULT_SOURCE",
+        "-D_POSIX_C_SOURCE=200809L",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O1",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DLITENPU_PROFILE_BAREMETAL=1",
+        "-DLITENPU_ENABLE_MOCK_BACKEND=1",
+        "-pthread",
+        f"-I{inc_dir}",
+        f"-I{int_dir}",
+        f"-I{com_dir}",
+        f"-I{bak_dir}",
+    ]
+    obj_dir = _WORK_DIR / "objs_static_multictx"
+    jobs: list[tuple[Path, Path, list[str]]] = [
+        (_STATIC_MULTICTX_SRC, obj_dir / "static_multictx_probe.o", probe_flags)
+    ]
+    for src in common_srcs:
+        jobs.append((src, obj_dir / f"common_{src.stem}.o", common_flags))
+    for src in backend_srcs:
+        jobs.append((src, obj_dir / f"backend_{src.stem}.o", probe_flags))
+    results = _compile_jobs(cc, jobs, env)
+    for (obj, proc), (src, _, _) in zip(results, jobs):
+        if proc.returncode != 0:
+            raise AssertionError(
+                f"static multictx compile failed for {src.name}:\n{proc.stdout}{proc.stderr}"
+            )
+    bin_path = _WORK_DIR / "baremetal_static_multictx_probe"
+    link = subprocess.run(
+        [*cc, "-O1", "-pthread", "-o", str(bin_path),
+         *[str(obj) for obj, _ in results], "-lm"],
+        cwd=str(_REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if link.returncode != 0:
+        raise AssertionError(
+            f"static multictx link failed:\nSTDOUT:\n{link.stdout}\nSTDERR:\n{link.stderr}"
+        )
+    return bin_path
+
+
 class TestModelResidency(unittest.TestCase):
     """Phase 5 model/context residency, admission, sharing, and isolation suite."""
 
@@ -541,6 +901,147 @@ class TestModelResidency(unittest.TestCase):
     def test_08_baremetal_static_profile_compile_and_pool_budget(self) -> None:
         _compile_baremetal_static_check(self.cc, self.env)
 
+    def test_09_baremetal_static_multicontext_shared_templates_0ulp(self) -> None:
+        probe_bin = _compile_static_multictx_probe(self.cc, self.env)
+        pkg_main = Path(self.fixtures["pkg0"]).read_bytes()
+        cfg_main = HardwareConfig(features=HWFeature.FULL, onchip_arena_bytes=0)
+        q_in = (np.arange(24, dtype=np.int16) * 3 - 17).astype(np.int8)
+        emu = GoldenTileEmulator(pkg_main, hw_config=cfg_main)
+        golden = np.asarray(emu.run(q_in), dtype=np.int8).reshape(-1).copy()
+        self.assertEqual(golden.size, 12)
+        in_path = self.work_dir / "static_multictx_in.bin"
+        gold_path = self.work_dir / "static_multictx_gold.bin"
+        in_path.write_bytes(q_in.tobytes())
+        gold_path.write_bytes(golden.tobytes())
+        proc = subprocess.run(
+            [
+                str(probe_bin),
+                str(self.fixtures["pkg0"]),
+                str(self.fixtures["pkg_onchip"]),
+                str(in_path),
+                str(gold_path),
+            ],
+            cwd=str(_REPO_ROOT),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"Static multictx probe failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("PASS baremetal_static_multictx", proc.stdout)
+
+    def test_10_baremetal_static_multicontext_rv32_budget(self) -> None:
+        env = get_tool_env(include_vivado=False)
+        rv_gcc = shutil.which("riscv64-unknown-elf-gcc", path=env.get("PATH"))
+        rv_size = shutil.which("riscv64-unknown-elf-size", path=env.get("PATH"))
+        if rv_gcc is None or rv_size is None:
+            self.skipTest("riscv64-unknown-elf toolchain unavailable for RV32 budget check")
+        inc_dir = Path(get_driver_include_dir())
+        int_dir = Path(get_driver_internal_include_dir())
+        com_dir = Path(get_driver_common_dir())
+        obj_dir = self.work_dir / "objs_rv32_budget"
+        obj_dir.mkdir(parents=True, exist_ok=True)
+        pool_obj = obj_dir / "litenpu_pool.o"
+        flags = [
+            "-march=rv32im",
+            "-mabi=ilp32",
+            "-ffreestanding",
+            "-fno-builtin",
+            "-std=c99",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DLITENPU_PROFILE_BAREMETAL=1",
+            "-DLITENPU_FREESTANDING=1",
+            f"-I{inc_dir}",
+            f"-I{int_dir}",
+            f"-I{com_dir}",
+        ]
+        comp = subprocess.run(
+            [rv_gcc, *flags, "-c", str(com_dir / "litenpu_pool.c"), "-o", str(pool_obj)],
+            cwd=str(_REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            comp.returncode,
+            0,
+            f"RV32 litenpu_pool.c compile failed:\n{comp.stdout}\n{comp.stderr}",
+        )
+        sz = subprocess.run(
+            [rv_size, "-A", str(pool_obj)],
+            cwd=str(_REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(sz.returncode, 0, f"RV32 size failed:\n{sz.stderr}")
+        bss_bytes = None
+        for line in sz.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == ".bss":
+                bss_bytes = int(parts[1], 0)
+                break
+        self.assertIsNotNone(bss_bytes, f"missing .bss in size output:\n{sz.stdout}")
+        assert bss_bytes is not None
+        self.assertLessEqual(
+            bss_bytes,
+            655360,
+            f"RV32 static pool .bss={bss_bytes} exceeds 640 KiB budget",
+        )
+        self.assertGreater(bss_bytes, 500000, f"unexpectedly small static pool .bss={bss_bytes}")
+        # Compile the changed runner/context/session_model/runtime units freestanding RV32 too.
+        for stem in ("litenpu_runner", "litenpu_context", "litenpu_session_model",
+                     "litenpu_runtime"):
+            src_path = com_dir / (stem + ".c")
+            obj = obj_dir / (stem + ".o")
+            c = subprocess.run(
+                [
+                    rv_gcc,
+                    "-march=rv32im",
+                    "-mabi=ilp32",
+                    "-ffreestanding",
+                    "-fno-builtin",
+                    "-std=c99",
+                    "-O1",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-Wno-error=maybe-uninitialized",
+                    "-DLITENPU_PROFILE_BAREMETAL=1",
+                    "-DLITENPU_FREESTANDING=1",
+                    f"-I{inc_dir}",
+                    f"-I{int_dir}",
+                    f"-I{com_dir}",
+                    "-c",
+                    str(src_path),
+                    "-o",
+                    str(obj),
+                ],
+                cwd=str(_REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(
+                c.returncode,
+                0,
+                f"RV32 {stem} compile failed:\n{c.stdout}\n{c.stderr}",
+            )
+
 
 _STATIC_CHECK_C = r"""
 #include "litenpu_runtime.h"
@@ -552,6 +1053,13 @@ LITENPU_STATIC_ASSERT(LITENPU_DEFAULT_BO_SLOTS == 64u, probe_bm_bo_slots);
 LITENPU_STATIC_ASSERT(LITENPU_DEFAULT_JOB_SLOTS == 32u, probe_bm_job_slots);
 LITENPU_STATIC_ASSERT(LITENPU_DEFERRED_QUEUE_CAP == 4u, probe_bm_def_queue);
 LITENPU_STATIC_ASSERT(LITENPU_DEFERRED_DESC_CAP == 0u, probe_bm_def_desc);
+LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_MAX_SLOTS == 4u, probe_bm_runner_slots);
+LITENPU_STATIC_ASSERT(LITENPU_CONTEXT_STATIC_CONTEXTS == 4u, probe_bm_contexts);
+LITENPU_STATIC_ASSERT(LITENPU_SESSION_STATIC_SESSIONS == 4u, probe_bm_sessions);
+LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_DESC_CAP == 512u, probe_bm_desc_cap);
+LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_STREAM_CAP == 512u, probe_bm_stream_cap);
+LITENPU_STATIC_ASSERT(LITENPU_RUNNER_STATIC_SCRATCH_BYTES == 20480u, probe_bm_scratch);
+LITENPU_STATIC_ASSERT(LITENPU_POOL_STATIC_BUDGET_BYTES == 655360u, probe_bm_pool_budget);
 LITENPU_STATIC_ASSERT(
     sizeof(struct litenpu_device) +
         (size_t)LITENPU_DEFAULT_BO_SLOTS * sizeof(litenpu_bo_t) +

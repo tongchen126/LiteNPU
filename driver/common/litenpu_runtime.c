@@ -651,6 +651,14 @@ static void rt_model_release_resources(litenpu_rt_model_t *rt)
     uint32_t i;
 
     litenpu_plan_cache_release(rt);
+    if (rt->shared_templates_pool_slot >= 0 && dev != NULL &&
+        dev->pool != NULL) {
+        litenpu_pool_release(dev->pool, LITENPU_POOL_MODEL_TEMPLATES,
+                             rt->shared_templates_pool_slot);
+    }
+    rt->shared_templates = NULL;
+    rt->shared_templates_bytes = 0u;
+    rt->shared_templates_pool_slot = -1;
     slots = rt_model_slots_mut(rt);
     if (dev != NULL && slots != NULL && rt->slot_count > 0u) {
         for (i = 0u; i < rt->slot_count; ++i) {
@@ -1026,6 +1034,7 @@ int litenpu_rt_model_init(
     }
     litenpu_drv_memzero(rt, sizeof(*rt));
     rt->plan_cache_pool_slot = -1;
+    rt->shared_templates_pool_slot = -1;
     if (dev == NULL || pkg_blob == NULL) {
         rt->load_diag.code = LITENPU_ERR_NULL_PTR;
         return LITENPU_ERR_NULL_PTR;
@@ -1228,6 +1237,91 @@ int litenpu_rt_model_init(
 fail_cleanup:
     rt_model_cleanup(rt, true);
     return rc;
+}
+
+int litenpu_rt_model_attach_shared_templates(litenpu_rt_model_t *rt)
+{
+    lp_slot_binding_t bindings[LITENPU_RT_MAX_SLOTS];
+    lp_loaded_package_t pkg_view;
+    lp_load_diag_t diag;
+    litenpu_device_t *dev;
+    void *mem = NULL;
+    int32_t pool_slot = -1;
+    uint32_t tbytes;
+    uint32_t i;
+    int rc;
+
+    if (rt == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (!rt->initialized || rt->dev == NULL || rt->shared_templates != NULL) {
+        return LITENPU_OK;
+    }
+    dev = rt->dev;
+    /* Shared model-owned template storage is targeted at the static no-host profile. */
+    if (dev->hooks.host_alloc != NULL || dev->hooks.host_free != NULL ||
+        dev->pool == NULL) {
+        return LITENPU_OK;
+    }
+    tbytes = rt->loaded.templates_bytes;
+    if (tbytes == 0u || rt->loaded.templates_raw == NULL ||
+        tbytes > (uint32_t)LITENPU_MODEL_TEMPLATE_SLOT_BYTES ||
+        rt->slot_count == 0u || rt->slot_count > (uint32_t)LITENPU_RT_MAX_SLOTS) {
+        return LITENPU_OK;
+    }
+    /* Only width-32 relocations without ONCHIP addresses are context-independent. */
+    for (i = 0u; i < rt->slot_count; ++i) {
+        const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(rt, i);
+        if (ms == NULL) {
+            return LITENPU_OK;
+        }
+        if (ms->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP ||
+            ms->layout_onchip != 0u) {
+            return LITENPU_OK;
+        }
+    }
+    for (i = 0u; i < rt->loaded.reloc_count; ++i) {
+        lp_reloc_t rel;
+        litenpu_drv_memzero(&rel, sizeof(rel));
+        rc = lp_load_read_reloc(&rt->loaded, i, &rel);
+        if (rc != LITENPU_OK ||
+            rel.width != (uint8_t)LP_RELOC_WIDTH_32) {
+            return LITENPU_OK;
+        }
+    }
+    litenpu_drv_memzero(bindings, sizeof(bindings));
+    for (i = 0u; i < rt->slot_count; ++i) {
+        const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(rt, i);
+        if (ms == NULL) {
+            return LITENPU_OK;
+        }
+        bindings[i].space_id = ms->space_id;
+        if (litenpu_rt_owner_is_model_owned(ms->owner_class)) {
+            bindings[i].valid = (ms->bo != NULL) ? 1u : 0u;
+        } else {
+            bindings[i].valid =
+                (ms->plan_size_bytes > 0ULL && ms->copies > 0u) ? 1u : 0u;
+        }
+    }
+    rc = litenpu_pool_claim(dev->pool, LITENPU_POOL_MODEL_TEMPLATES,
+                            (size_t)tbytes, &mem, &pool_slot);
+    if (rc != LITENPU_OK || mem == NULL) {
+        return LITENPU_OK;
+    }
+    litenpu_drv_memcpy(mem, rt->loaded.templates_raw, (size_t)tbytes);
+    pkg_view = rt->loaded;
+    pkg_view.templates_raw = (const uint8_t *)mem;
+    rt_diag_reset(&diag);
+    rc = lp_binding_apply_relocs((uint8_t *)mem, tbytes, &pkg_view,
+                                 bindings, rt->slot_count, &diag);
+    if (rc != LITENPU_OK) {
+        litenpu_pool_release(dev->pool, LITENPU_POOL_MODEL_TEMPLATES, pool_slot);
+        return LITENPU_OK;
+    }
+    rt->shared_templates = (const uint8_t *)mem;
+    rt->shared_templates_bytes = tbytes;
+    rt->shared_templates_pool_slot = pool_slot;
+    return LITENPU_OK;
 }
 
 int litenpu_rt_model_create(

@@ -128,11 +128,13 @@ struct litenpu_runner {
     litenpu_binding_table_t         bindings;
     litenpu_exec_plan_info_t        plan_info;
 
-    /* Baked relocated template storage (`desc_buf`: caller static, heap, or static pool). */
+    /* Baked relocated template storage (`desc_buf`: caller static, heap, static pool,
+     * or model-owned shared immutable templates). */
     litenpu_hw_tile_desc_t         *desc_buf;
     uint32_t                        desc_cap;
     bool                            desc_is_caller;
     bool                            desc_is_static;
+    bool                            desc_is_model_shared; /* Borrowed read-only model template bytes */
     void                           *heap_descs;
     uint32_t                        baked_len;
 
@@ -200,7 +202,7 @@ struct litenpu_runner {
     int32_t                         pool_stream_slot;  /* Stream descriptor pool block slot */
     int32_t                         pool_scratch_slot; /* Static scratch pool block slot */
     bool                            owns_heap_runner;
-    /* Non-kernel multi-slot async state in the workspace scratch tail. */
+    /* Non-kernel multi-slot async state in per-runner workspace scratch. */
     uint32_t                        async_slot_cap;
     uint32_t                        async_arena_slots;
     uint8_t                         async_state_ready;
@@ -247,16 +249,18 @@ typedef struct {
     litenpu_runner_batch_item_t items[LITENPU_RUNNER_BATCH_MAX_ITEMS];
 } litenpu_runner_batch_state_t;
 
-/* Non-Kernel Multi-Slot Async State (stored in the workspace scratch tail) --------------------- */
+/* Non-Kernel Multi-Slot Async State (stored in per-runner workspace scratch) ------------------- */
 /*
- * Kept out of `struct litenpu_runner` (fixed 8640B static pool slot) by using
- * the per-runner workspace scratch tail after the Stage 1 IO/liveness cache.
- * Hosted runners size the scratch allocation for the maximum slot count; static
- * bare-metal runners fit as many slots as the fixed 64 KiB scratch buffer holds
- * (clamped down, with slot 0 always available via the existing root workspace
- * BOs). Slots 1..N-1 use synthetic 64B-aligned workspace slice BO views; those
- * views carry no scheduler BO pin refs (`no_pin_mask`) and are kept alive by
- * the runner-owned workspace roots.
+ * Kept out of `struct litenpu_runner` (fixed static pool slot) by using each
+ * runner's workspace scratch after the Stage 1 IO/liveness cache. Relocated
+ * templates are stored separately in model-shared or runner descriptor/stream
+ * buffers and are never staged in scratch. Hosted runners size the scratch
+ * allocation for the maximum slot count; static bare-metal runners use the
+ * fixed 20,480 B scratch pool block and fit as many slots as it holds (clamped
+ * down, with slot 0 always available via the existing root workspace BOs).
+ * Slots 1..N-1 use synthetic 64B-aligned workspace slice BO views; those views
+ * carry no scheduler BO pin refs (`no_pin_mask`) and are kept alive by the
+ * runner-owned workspace roots.
  */
 typedef struct {
     litenpu_rt_slot_overrides_t overrides;
@@ -751,13 +755,14 @@ static bool runner_bo_root_is_imported(const litenpu_bo_t *bo)
 
 /* Persistent Per-Runner IO/Liveness/Template Cache --------------------------------------------- */
 /*
- * The cache metadata block lives in the unused tail of the workspace scratch
- * allocation (after `templates_bytes`, 64-byte aligned) so no per-context heap
- * allocation is added and the runner/workspace object pool sizes stay
- * unchanged. It is strictly per runner/context; there is no global mutable
- * state. Every entry is keyed by model/plan identity, workspace BO snapshot,
- * BO incarnation/fields, view/info/flags (session liveness) or request
- * signature (runner direct eligibility/template relocation).
+ * The cache metadata block lives at the 64-byte aligned start of the runner's
+ * workspace scratch allocation (relocated templates live in descriptor/stream
+ * storage instead) so no per-context heap allocation is added and the
+ * runner/workspace object pool sizes stay unchanged. It is strictly per
+ * runner/context; there is no global mutable state. Every entry is keyed by
+ * model/plan identity, workspace BO snapshot, BO incarnation/fields,
+ * view/info/flags (session liveness) or request signature (runner direct
+ * eligibility/template relocation).
  */
 #define LITENPU_RUNNER_CACHE_MAGIC      0x4E505552u
 #define LITENPU_RUNNER_CACHE_VERSION    1u
@@ -959,6 +964,23 @@ typedef struct {
     runner_cache_direct_entry_t direct_cache[LITENPU_RUNNER_DIRECT_CACHE_SLOTS];
 } runner_io_cache_t;
 
+#define LITENPU_RUNNER_CEIL64(n) ((((size_t)(n)) + 63u) & ~((size_t)63u))
+#define LITENPU_RUNNER_CEIL16(n) ((((size_t)(n)) + 15u) & ~((size_t)15u))
+LITENPU_STATIC_ASSERT(
+    (size_t)63u + sizeof(runner_io_cache_t) + (size_t)63u +
+        LITENPU_RUNNER_CEIL64(sizeof(runner_async_hdr_t)) +
+        (size_t)LITENPU_RUNNER_ASYNC_MAX_SLOTS *
+            LITENPU_RUNNER_CEIL64(sizeof(runner_async_slot_state_t)) +
+        (size_t)63u +
+        (size_t)LITENPU_RUNNER_ASYNC_MAX_SLOTS *
+            ((size_t)LITENPU_RT_MAX_SLOTS * sizeof(litenpu_bo_t) +
+             LITENPU_RUNNER_CEIL16((size_t)LITENPU_RUNNER_STATIC_MAX_IO *
+                                   sizeof(litenpu_runner_in_t)) +
+             LITENPU_RUNNER_CEIL16((size_t)LITENPU_RUNNER_STATIC_MAX_IO *
+                                   sizeof(litenpu_runner_out_t))) <=
+        (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES,
+    runner_static_scratch_fits_budget);
+
 static bool runner_cache_bytes_eq(const void *a, const void *b, size_t n)
 {
     const uint8_t *pa = (const uint8_t *)a;
@@ -1144,10 +1166,7 @@ static runner_io_cache_t *runner_cache_ptr(const litenpu_runner_t *runner)
 {
     const litenpu_rt_workspace_t *ws;
     uintptr_t                     base;
-    uintptr_t                     aligned;
-    uintptr_t                     start;
     uintptr_t                     cache_addr;
-    uint32_t                      tbytes;
 
     if (runner == NULL || runner->rt_model == NULL || runner->ws == NULL) {
         return NULL;
@@ -1156,31 +1175,21 @@ static runner_io_cache_t *runner_cache_ptr(const litenpu_runner_t *runner)
     if (ws->scratch == NULL || !ws->initialized) {
         return NULL;
     }
-    tbytes = runner->rt_model->loaded.templates_bytes;
+    /*
+     * Runner scratch stores only mutable per-runner metadata/cache and
+     * multi-slot async state; relocated templates live in descriptor buffers
+     * (model-shared or runner-owned) and are no longer staged at scratch[0].
+     */
     base = (uintptr_t)ws->scratch;
     if (base > ((uintptr_t)(~(uintptr_t)0u) - 63u)) {
         return NULL;
     }
-    aligned = base;
-    if ((aligned & (uintptr_t)63u) != 0u) {
-        aligned += (uintptr_t)64u - (aligned & (uintptr_t)63u);
-    }
-    if (aligned < base ||
-        (uintptr_t)tbytes > ((uintptr_t)(~(uintptr_t)0u) - aligned)) {
-        return NULL;
-    }
-    start = aligned + (uintptr_t)tbytes;
-    if (start > ((uintptr_t)(~(uintptr_t)0u) - 63u)) {
-        return NULL;
-    }
-    cache_addr = start;
+    cache_addr = base;
     if ((cache_addr & (uintptr_t)63u) != 0u) {
         cache_addr += (uintptr_t)64u - (cache_addr & (uintptr_t)63u);
     }
-    if (cache_addr < base) {
-        return NULL;
-    }
-    if ((uint64_t)(cache_addr - base) > (uint64_t)ws->scratch_bytes) {
+    if (cache_addr < base ||
+        (uint64_t)(cache_addr - base) > (uint64_t)ws->scratch_bytes) {
         return NULL;
     }
     if ((uint64_t)sizeof(runner_io_cache_t) >
@@ -4310,6 +4319,7 @@ static int runner_init_common(
     lp_loaded_package_t         *loaded;
     void                        *pool_block = NULL;
     bool                         has_host;
+    bool                         shared_template;
     uint32_t                     tbytes;
     uint32_t                     desc_need;
     uint32_t                     i;
@@ -4413,6 +4423,13 @@ static int runner_init_common(
             break;
         }
     }
+    shared_template = (!has_host &&
+                       eff_cfg.enable_hw_baking &&
+                       eff_cfg.static_desc_buf == NULL &&
+                       tbytes > 0u &&
+                       rt->shared_templates != NULL &&
+                       rt->shared_templates_bytes == tbytes &&
+                       tbytes <= (uint32_t)LITENPU_MODEL_TEMPLATE_SLOT_BYTES);
 
     if (runner_has_kernel_ops(dev) && has_host && r->plan_info.hw_layers > 0u) {
         uint32_t kg_cap = r->plan_info.hw_layers;
@@ -4445,8 +4462,7 @@ static int runner_init_common(
         if (rc != LITENPU_OK) {
             return rc;
         }
-        wcfg.scratch_bytes = (uint64_t)tbytes +
-                             (uint64_t)sizeof(runner_io_cache_t) +
+        wcfg.scratch_bytes = (uint64_t)sizeof(runner_io_cache_t) +
                              (uint64_t)async_total + 320ULL;
     }
     if (has_host) {
@@ -4465,14 +4481,20 @@ static int runner_init_common(
             pool_block = NULL;
             rc = litenpu_pool_claim(
                 dev->pool, LITENPU_POOL_RUNNER_SCRATCH,
-                (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES,
+                (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES,
                 &pool_block, &r->pool_scratch_slot);
             if (rc != LITENPU_OK) {
                 return rc;
             }
             wcfg.static_scratch_buf   = pool_block;
-            wcfg.static_scratch_bytes = (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES;
+            wcfg.static_scratch_bytes = (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES;
         }
+        /*
+         * Runner templates live in model-shared or runner descriptor/stream
+         * buffers; workspace scratch only carries optional runner cache/async
+         * state, so no template-bytes scratch floor is required here.
+         */
+        wcfg.scratch_bytes = (uint64_t)LITENPU_RUNNER_SCRATCH_MIN_BYTES;
         rc = litenpu_rt_workspace_init(&r->ws_owned, dev, rt, &wcfg);
         if (rc != LITENPU_OK) {
             return rc;
@@ -4495,6 +4517,10 @@ static int runner_init_common(
         r->desc_buf       = eff_cfg.static_desc_buf;
         r->desc_cap       = eff_cfg.static_desc_cap;
         r->desc_is_caller = true;
+    } else if (shared_template) {
+        r->desc_buf              = (litenpu_hw_tile_desc_t *)(uintptr_t)rt->shared_templates;
+        r->desc_cap              = desc_need;
+        r->desc_is_model_shared  = true;
     } else if (has_host) {
         if (tbytes > 0u) {
             void *mem = runner_host_alloc(dev, (size_t)tbytes,
@@ -4506,7 +4532,7 @@ static int runner_init_common(
             r->desc_buf   = (litenpu_hw_tile_desc_t *)mem;
             r->desc_cap   = desc_need;
         }
-    } else {
+    } else if (eff_cfg.enable_hw_baking) {
         if (desc_need > (uint32_t)LITENPU_RUNNER_STATIC_DESC_CAP) {
             return LITENPU_ERR_POOL_EXHAUSTED;
         }
@@ -4534,7 +4560,7 @@ static int runner_init_common(
             r->stream_desc_buf   = (litenpu_hw_tile_desc_t *)mem;
             r->stream_desc_cap   = desc_need;
         }
-    } else {
+    } else if (!shared_template) {
         if (!eff_cfg.enable_hw_baking &&
             desc_need > (uint32_t)LITENPU_RUNNER_STATIC_STREAM_CAP) {
             return LITENPU_ERR_POOL_EXHAUSTED;
@@ -4553,13 +4579,18 @@ static int runner_init_common(
     }
 
     if (eff_cfg.enable_hw_baking && tbytes > 0u) {
-        rc = runner_relocate_templates_to(
-            r, NULL,
-            (uint8_t *)r->desc_buf,
-            (uint64_t)r->desc_cap * (uint64_t)LP_HW_TILE_DESC_BYTES,
-            &r->baked_len);
-        if (rc != LITENPU_OK) {
-            return rc;
+        if (shared_template) {
+            /* Model-owned immutable baked templates are shared read-only by all contexts. */
+            r->baked_len = tbytes;
+        } else {
+            rc = runner_relocate_templates_to(
+                r, NULL,
+                (uint8_t *)r->desc_buf,
+                (uint64_t)r->desc_cap * (uint64_t)LP_HW_TILE_DESC_BYTES,
+                &r->baked_len);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
         }
     }
 
