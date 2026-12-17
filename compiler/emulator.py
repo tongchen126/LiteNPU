@@ -170,6 +170,7 @@ _V6_OP_RECORD_BYTES = 128
 _V6_OP_RECORD_USED_BYTES = 84
 _V6_OP_RECORD_FMT = "<IHBBBBHHH6H4H6H6I2h2b6B44x"
 _V6_OP_RECORD_SLOT_NONE = 0xFFFF
+_V6_OP_RECORD_SLOT_MAX = 6
 _V6_IO_RECORD_BYTES = 64
 _V6_IO_RECORD_FMT = "<BBBBIIIfIIII24sBBBB"
 
@@ -1946,7 +1947,7 @@ def _v6_parse_op_record(raw: bytes, index: int) -> _LayerView:
     reserved_slot = int(vals[24])
     if reserved_slot != 0:
         _v6_fail(LITENPU_ERR_BAD_PLAN, "OpRecord reserved_slot must be zero", index=index)
-    if input2_slot != _V6_OP_RECORD_SLOT_NONE and input2_slot > 5:
+    if input2_slot != _V6_OP_RECORD_SLOT_NONE and input2_slot > _V6_OP_RECORD_SLOT_MAX:
         _v6_fail(LITENPU_ERR_BAD_PLAN, "OpRecord input2_slot out of range", index=index)
     for slot_name, slot_val in (
         ("input_slot", input_slot),
@@ -1954,7 +1955,7 @@ def _v6_parse_op_record(raw: bytes, index: int) -> _LayerView:
         ("weight_slot", weight_slot),
         ("epilogue_slot", epilogue_slot),
     ):
-        if slot_val > 5:
+        if slot_val > _V6_OP_RECORD_SLOT_MAX:
             _v6_fail(LITENPU_ERR_BAD_PLAN, f"OpRecord {slot_name}={slot_val} out of range", index=index)
     clamp_min = int(vals[31])
     clamp_max = int(vals[32])
@@ -2912,9 +2913,11 @@ class GoldenTileEmulator:
 
         max_arena_end = 0
         for tensor in parsed.tensors:
+            if int(tensor.layout_kind) == 3:  # ONCHIP descriptors live in the BRAM arena
+                continue
             for sp in tensor.spans:
                 slot_idx, _sp_flags, sp_off, sp_len, _sp_res = sp
-                if int(slot_idx) in (0, 4, 5):
+                if int(slot_idx) in (0, 4, 5, 6):
                     max_arena_end = max(max_arena_end, int(sp_off) + int(sp_len))
         for ob in self.io_bindings:
             storage_bytes = int(ob.byte_size)

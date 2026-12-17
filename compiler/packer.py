@@ -24,6 +24,7 @@ from typing import Any, Mapping, Sequence
 import onnx
 
 from litenpu.common import (
+    AddrSpaceID,
     IO_DIR_INPUT,
     IO_DIR_OUTPUT,
     IO_DIR_STATE_INOUT,
@@ -55,6 +56,7 @@ from litenpu.compiler.compiler_diagnostics import (
 from litenpu.compiler.frontend_onnx import extract_onnx_qdq_graph
 from litenpu.compiler.geometry import validate_geometry
 from litenpu.compiler.ir import GraphIR
+from litenpu.compiler.layout_normalize import buffer_slot_space_id
 from litenpu.compiler.lowering import LoweredProgram, lower_graph_ir_with_diagnostics
 from litenpu.compiler.plan_builder import (
     DEFAULT_MAX_K_CHUNK,
@@ -853,6 +855,12 @@ def _buffers_metadata(parsed: ps.ParsedPackage, *, normalized_layout: Any | None
         slot = int(buf.slot)
         binding = space_bindings.get(slot, {})
         role = str(roles[idx]) if idx < len(roles) else str(binding.get("role", ""))
+        if binding:
+            space_id = int(binding.get("space_id", 0))
+            space_name = str(binding.get("space_name", "RAW"))
+        else:
+            space_id = int(buffer_slot_space_id(slot))
+            space_name = AddrSpaceID(space_id).name
         out.append({
             "slot": slot,
             "flags": int(buf.flags),
@@ -861,8 +869,8 @@ def _buffers_metadata(parsed: ps.ParsedPackage, *, normalized_layout: Any | None
             "copies": int(buf.copies),
             "size": int(buf.size),
             "alignment": int(buf.alignment),
-            "space_id": int(binding.get("space_id", 0)),
-            "space_name": str(binding.get("space_name", "RAW")),
+            "space_id": int(space_id),
+            "space_name": space_name,
         })
     return out
 

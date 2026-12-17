@@ -45,6 +45,8 @@ All test artifacts remain under the repository ``build/`` directory; no skips.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import importlib.util
 import os
 from pathlib import Path
 import re
@@ -191,6 +193,115 @@ def _write_fixtures() -> dict[str, object]:
     paths["pkg_over"].write_bytes(pkg_over)
     paths["input"].write_bytes(np.ascontiguousarray(q_in).tobytes())
     paths["expected"].write_bytes(np.ascontiguousarray(expected).tobytes())
+
+    # Mixed ONCHIP/DDR runtime fixture: representative CNN with slot 4 ONCHIP and
+    # slot 6 DDR arena sibling (plus in-place CPU FLATTEN alias step). Patch the
+    # declared per-core reservation to 32 KiB so two co-resident contexts fill 64 KiB.
+    prep_spec = importlib.util.spec_from_file_location(
+        "prepare_model_bundle_onchip_mixed_mod",
+        _REPO_ROOT / "demo" / "riscv_linux" / "prepare_model_bundle.py",
+    )
+    assert prep_spec is not None and prep_spec.loader is not None
+    prep_mod = importlib.util.module_from_spec(prep_spec)
+    prep_spec.loader.exec_module(prep_mod)
+    cnn_onnx = _FIXTURE_DIR / "mixed_cnn.onnx"
+    prep_mod.build_representative_cnn_onnx(cnn_onnx)
+    mixed_cfg = HardwareConfig(
+        features=HWFeature.CORE_BASE,
+        tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
+        dma_bus_width=128, onchip_arena_bytes=_ONCHIP_ARENA_BYTES,
+    )
+    mixed_res = pb.compile_onnx_to_v6_package(onnx.load(str(cnn_onnx)), hw_config=mixed_cfg)
+    mixed_parsed = ps.parse_v6_package(mixed_res.pkg_bytes)
+    assert len(mixed_parsed.plan.buffers) == 7, "mixed CNN fixture must use 7-slot layout"
+    assert int(mixed_parsed.plan_header.total_onchip_bytes) > 0
+    mixed_onchip = int(mixed_parsed.plan_header.total_onchip_bytes)
+    assert 0 < mixed_onchip <= _ONCHIP_CTX_REQUIRED_BYTES
+    mixed_pkg = ps.build_v6_package(
+        mixed_parsed.plan, total_onchip_bytes=_ONCHIP_CTX_REQUIRED_BYTES,
+    )
+    ps.parse_v6_package(mixed_pkg)
+    mixed_emu = GoldenTileEmulator(mixed_res.pkg_bytes, hw_config=mixed_cfg)
+    mixed_in_b = next(
+        r for r in mixed_emu.io_bindings if int(r.direction) == int(IO_DIR_INPUT)
+    )
+    mixed_rng = np.random.default_rng(60602)
+    mixed_q_in = mixed_rng.integers(-128, 128, size=int(mixed_in_b.byte_size), dtype=np.int8)
+    mixed_expected = np.asarray(mixed_emu.run(mixed_q_in), dtype=np.int8).reshape(-1)
+    paths.update({
+        "mixed_pkg": _FIXTURE_DIR / "pkg_mixed_onchip_ctx32k.bin",
+        "mixed_input": _FIXTURE_DIR / "mixed_input.bin",
+        "mixed_expected": _FIXTURE_DIR / "mixed_expected.bin",
+    })
+    paths["mixed_pkg"].write_bytes(mixed_pkg)
+    paths["mixed_input"].write_bytes(np.ascontiguousarray(mixed_q_in).tobytes())
+    paths["mixed_expected"].write_bytes(np.ascontiguousarray(mixed_expected).tobytes())
+
+    # Pure all-ONCHIP CNN fixture (6-slot, ONCHIP TILE_BLOCKED root + in-place CPU
+    # FLATTEN alias on ONCHIP slot 4) patched to a 32 KiB per-context reservation.
+    pure_cfg = HardwareConfig(
+        features=HWFeature.VIT,
+        tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
+        dma_bus_width=128, onchip_arena_bytes=_ONCHIP_ARENA_BYTES,
+    )
+    pure_res = pb.compile_onnx_to_v6_package(onnx.load(str(cnn_onnx)), hw_config=pure_cfg)
+    pure_parsed = ps.parse_v6_package(pure_res.pkg_bytes)
+    assert len(pure_parsed.plan.buffers) == 6, "pure CNN fixture must use 6-slot layout"
+    assert 0 < int(pure_parsed.plan_header.total_onchip_bytes) <= _ONCHIP_CTX_REQUIRED_BYTES
+    pure_pkg = ps.build_v6_package(
+        pure_parsed.plan, total_onchip_bytes=_ONCHIP_CTX_REQUIRED_BYTES,
+    )
+    ps.parse_v6_package(pure_pkg)
+    pure_emu = GoldenTileEmulator(pure_res.pkg_bytes, hw_config=pure_cfg)
+    pure_in_b = next(
+        r for r in pure_emu.io_bindings if int(r.direction) == int(IO_DIR_INPUT)
+    )
+    pure_q_in = mixed_rng.integers(-128, 128, size=int(pure_in_b.byte_size), dtype=np.int8)
+    pure_expected = np.asarray(pure_emu.run(pure_q_in), dtype=np.int8).reshape(-1)
+    paths.update({
+        "pure_pkg": _FIXTURE_DIR / "pkg_pure_onchip_ctx32k.bin",
+        "pure_input": _FIXTURE_DIR / "pure_input.bin",
+        "pure_expected": _FIXTURE_DIR / "pure_expected.bin",
+    })
+    paths["pure_pkg"].write_bytes(pure_pkg)
+    paths["pure_input"].write_bytes(np.ascontiguousarray(pure_q_in).tobytes())
+    paths["pure_expected"].write_bytes(np.ascontiguousarray(pure_expected).tobytes())
+
+    # Deterministically invalid layouts: mixed ONCHIP/RAW spans in one slot and
+    # multiple ONCHIP slots must be rejected by runtime model validation.
+    bad_mixed_tensors = []
+    flipped = False
+    for t in mixed_parsed.plan.tensors:
+        if (not flipped and int(t.layout_kind) == int(ps.LayoutKind.ONCHIP) and
+                any(int(sp.buffer_slot) == 4 for sp in t.spans)):
+            bad_mixed_tensors.append(replace(t, layout_kind=int(ps.LayoutKind.RAW)))
+            flipped = True
+        else:
+            bad_mixed_tensors.append(t)
+    assert flipped, "mixed fixture lacks ONCHIP slot4 tensor"
+    bad_mixed_plan = replace(mixed_parsed.plan, tensors=tuple(bad_mixed_tensors))
+    ps.validate_plan(bad_mixed_plan)
+    bad_mixed_pkg = ps.build_v6_package(bad_mixed_plan)
+
+    bad_multi_tensors = []
+    flipped = False
+    for t in mixed_parsed.plan.tensors:
+        if (not flipped and int(t.layout_kind) != int(ps.LayoutKind.ONCHIP) and
+                any(int(sp.buffer_slot) == 6 for sp in t.spans)):
+            bad_multi_tensors.append(replace(t, layout_kind=int(ps.LayoutKind.ONCHIP)))
+            flipped = True
+        else:
+            bad_multi_tensors.append(t)
+    assert flipped, "mixed fixture lacks non-ONCHIP slot6 tensor"
+    bad_multi_plan = replace(mixed_parsed.plan, tensors=tuple(bad_multi_tensors))
+    ps.validate_plan(bad_multi_plan)
+    bad_multi_pkg = ps.build_v6_package(bad_multi_plan)
+    paths.update({
+        "mixed_bad_pkg": _FIXTURE_DIR / "pkg_mixed_bad_slot.bin",
+        "multi_onchip_bad_pkg": _FIXTURE_DIR / "pkg_multi_onchip_bad.bin",
+    })
+    paths["mixed_bad_pkg"].write_bytes(bad_mixed_pkg)
+    paths["multi_onchip_bad_pkg"].write_bytes(bad_multi_pkg)
     return {
         **paths,
         "req": _ONCHIP_CTX_REQUIRED_BYTES,
@@ -561,6 +672,45 @@ static const litenpu_rt_slot_t *probe_find_onchip_slot(const litenpu_rt_workspac
         }
     }
     return NULL;
+}
+
+static uint32_t probe_hw_segment_count(const litenpu_rt_model_t *rt)
+{
+    uint32_t i;
+    uint32_t n = 0u;
+    uint32_t next_off = 0u;
+    bool     prev_hw = false;
+    for (i = 0u; i < rt->loaded.step_count; ++i) {
+        lp_step_t st;
+        litenpu_drv_memzero(&st, sizeof(st));
+        if (lp_load_read_step(&rt->loaded, i, &st) != LITENPU_OK) {
+            return 0u;
+        }
+        if (st.kind == (uint8_t)LP_STEP_COMPUTE_HW) {
+            if (!prev_hw || st.template_offset != next_off) {
+                ++n;
+            }
+            next_off = st.template_offset + st.template_size;
+            prev_hw = true;
+        } else {
+            prev_hw = false;
+        }
+    }
+    return n;
+}
+
+static uint32_t probe_ws_bo_count(const litenpu_rt_model_t *rt)
+{
+    uint32_t i;
+    uint32_t n = 0u;
+    for (i = 0u; i < rt->slot_count; ++i) {
+        const litenpu_rt_slot_t *s = litenpu_rt_model_get_slot(rt, i);
+        if (s != NULL && !litenpu_rt_owner_is_model_owned(s->owner_class) &&
+            s->plan_size_bytes > 0ULL) {
+            ++n;
+        }
+    }
+    return n;
 }
 
 static litenpu_bo_t *probe_find_active_onchip_bo(const litenpu_device_t *dev, uint32_t core)
@@ -1407,6 +1557,33 @@ static int probe_case_reset_alias(
 }
 
 /* Case 6: Public context execution 0-ULP with cumulative ONCHIP workspaces + rollback. */
+static int probe_case_reject_bad(const char *mixed_bad_path, const char *multi_bad_path)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_model_t *model = NULL;
+    litenpu_load_diag_t diag;
+    uint32_t bo_before;
+    int rc;
+
+    CHECK(probe_open_mock(&dev, PROBE_CORES_TWO, PROBE_ONCHIP_KB, NULL, 0u) == LITENPU_OK && dev != NULL,
+          "open reject_bad device");
+    bo_before = probe_active_bo_count(dev);
+    memset(&diag, PROBE_MEM_PATTERN, sizeof(diag));
+    rc = probe_load_pkg_file(dev, mixed_bad_path, LITENPU_CORE_ANY, &model, &diag);
+    CHECK(rc == LITENPU_ERR_UNSUPPORTED_OP && model == NULL,
+          "mixed ONCHIP/RAW slot rejected deterministically");
+    CHECK(diag.code == LITENPU_ERR_UNSUPPORTED_OP, "mixed bad slot diag code");
+    CHECK(probe_active_bo_count(dev) == bo_before, "mixed bad slot no BO leak");
+    memset(&diag, PROBE_MEM_PATTERN, sizeof(diag));
+    rc = probe_load_pkg_file(dev, multi_bad_path, LITENPU_CORE_ANY, &model, &diag);
+    CHECK(rc == LITENPU_ERR_UNSUPPORTED_OP && model == NULL,
+          "multiple ONCHIP slots rejected deterministically");
+    CHECK(diag.code == LITENPU_ERR_UNSUPPORTED_OP, "multi ONCHIP diag code");
+    CHECK(probe_active_bo_count(dev) == bo_before, "multi ONCHIP no BO leak");
+    litenpu_close(dev);
+    return PROBE_RESULT_OK;
+}
+
 static int probe_case_execution(
     const char *pkg_path,
     const char *input_path,
@@ -1427,7 +1604,7 @@ static int probe_case_execution(
     uint8_t *in_bytes = NULL, *exp_bytes = NULL;
     size_t in_len = 0u, exp_len = 0u;
     uint8_t *out_buf = NULL;
-    uint32_t bo_model, bo_before_fail;
+    uint32_t bo_model, bo_before_fail, ws_bos, hw_segs;
     int rc;
 
     CHECK(probe_open_mock(&dev, PROBE_CORES_TWO, PROBE_ONCHIP_KB, NULL, 0u) == LITENPU_OK && dev != NULL,
@@ -1438,6 +1615,17 @@ static int probe_case_execution(
     rt = litenpu_model_get_rt_model(model);
     CHECK(rt != NULL && rt->core_id == PROBE_CORE_ONE && rt->onchip_required_bytes == req,
           "exec model core1/onchip req");
+    CHECK(rt->slot_count >= 5u &&
+          litenpu_rt_model_get_slot(rt, 4u) != NULL &&
+          litenpu_rt_model_get_slot(rt, 4u)->layout_onchip == 1u &&
+          litenpu_rt_model_get_slot(rt, 4u)->space_id == (uint8_t)LITENPU_SPACE_ONCHIP,
+          "exec model slot4 retained ONCHIP mapping");
+    if (rt->slot_count >= 7u) {
+        CHECK(litenpu_rt_model_get_slot(rt, 6u) != NULL &&
+              litenpu_rt_model_get_slot(rt, 6u)->layout_onchip == 0u &&
+              litenpu_rt_model_get_slot(rt, 6u)->space_id == (uint8_t)LITENPU_SPACE_ARENA,
+              "exec mixed model slot6 DDR arena mapping");
+    }
     bo_model = probe_active_bo_count(dev);
     CHECK(bo_model == 3u, "exec model BO count");
     in_bytes = probe_read_file(input_path, &in_len);
@@ -1462,8 +1650,13 @@ static int probe_case_execution(
           "core1 onchip fully reserved by two contexts");
     CHECK(litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) == PROBE_ONCHIP_BYTES,
           "core0 onchip untouched");
+    ws_bos = probe_ws_bo_count(rt);
+    CHECK(ws_bos >= 3u, "model has at least three workspace BOs");
+    hw_segs = probe_hw_segment_count(rt);
+    CHECK(hw_segs >= 1u, "model has at least one HW segment");
     bo_before_fail = probe_active_bo_count(dev);
-    CHECK(bo_before_fail == bo_model + 6u, "two contexts allocate six workspace BOs");
+    CHECK(bo_before_fail == bo_model + 2u * ws_bos,
+          "two contexts allocate two workspace BO sets");
     CHECK(litenpu_get_device_info(dev, &info_fail) == LITENPU_OK, "info before failed ctx3");
 
     litenpu_context_cfg_init_default(&ccfg);
@@ -1497,7 +1690,7 @@ static int probe_case_execution(
     CHECK(memcmp(out_buf, exp_bytes, exp_len) == 0, "ctx2 0-ULP output");
     CHECK(litenpu_get_device_stats(dev, &st_after) == LITENPU_OK, "stats after exec");
     CHECK(st_after.per_core_completed[PROBE_CORE_ONE] ==
-          st_before.per_core_completed[PROBE_CORE_ONE] + 2u,
+          st_before.per_core_completed[PROBE_CORE_ONE] + 2u * hw_segs,
           "both contexts completed on affinity core1");
 
     litenpu_context_destroy(ctx1);
@@ -1553,6 +1746,8 @@ int main(int argc, char **argv)
     } else if (strcmp(g_case, "execution") == 0) {
         rc = probe_case_execution(argv[PROBE_ARG_PKG], argv[PROBE_ARG_INPUT],
                                   argv[PROBE_ARG_EXPECTED], req);
+    } else if (strcmp(g_case, "reject_bad") == 0) {
+        rc = probe_case_reject_bad(argv[PROBE_ARG_PKG], argv[PROBE_ARG_PKG_OVER]);
     } else {
         fprintf(stderr, "unknown case: %s\n", g_case);
         return PROBE_RESULT_FAIL;
@@ -1623,6 +1818,68 @@ class TestOnchipReservation(unittest.TestCase):
 
     def test_07_reset_reclaim_stale_context_isolation(self) -> None:
         self._run_case("reset_alias")
+
+    def _run_execution_fixture(self, pkg_key: str, in_key: str, exp_key: str, label: str) -> None:
+        proc = subprocess.run(
+            [
+                str(self.probe_bin),
+                "execution",
+                str(self.fixtures[pkg_key]),
+                str(self.fixtures["pkg_over"]),
+                str(self.fixtures[in_key]),
+                str(self.fixtures[exp_key]),
+                str(self.fixtures["req"]),
+            ],
+            cwd=str(_REPO_ROOT),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"{label} probe failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("PASS execution", proc.stdout)
+
+    def test_08_mixed_onchip_ddr_slot_execution_0ulp(self) -> None:
+        self._run_execution_fixture(
+            "mixed_pkg", "mixed_input", "mixed_expected", "mixed-slot",
+        )
+
+    def test_09_pure_onchip_cnn_alias_execution_0ulp(self) -> None:
+        self._run_execution_fixture(
+            "pure_pkg", "pure_input", "pure_expected", "pure-onchip CNN",
+        )
+
+    def test_10_invalid_mixed_and_multi_onchip_slots_rejected(self) -> None:
+        proc = subprocess.run(
+            [
+                str(self.probe_bin),
+                "reject_bad",
+                str(self.fixtures["mixed_bad_pkg"]),
+                str(self.fixtures["multi_onchip_bad_pkg"]),
+                str(self.fixtures["input"]),
+                str(self.fixtures["expected"]),
+                str(self.fixtures["req"]),
+            ],
+            cwd=str(_REPO_ROOT),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"reject_bad probe failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("PASS reject_bad", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -23,9 +23,10 @@ Covers:
     load/bind/patch through the strict C99 loader probe;
   * `vit_b16` step 7 (`const_load_7`) emits `COMPUTE_HW` with 100 templates
     (6400 bytes) and no CPU template fallback;
-  * compiler-emitted `ONCHIP` tensor descriptor loads through the C loader for
-    pure all-ONCHIP models, while mixed-root proxy models deterministically fall
-    back to all-DDR without mixed ONCHIP/non-ONCHIP buffer slots.
+  * compiler-emitted `ONCHIP` tensor descriptors load through the C loader for
+    pure all-ONCHIP models and mixed-root proxies (single ONCHIP slot 4 plus
+    optional DDR arena sibling slot 6, still without any mixed ONCHIP/non-ONCHIP
+    buffer slot).
 """
 
 from __future__ import annotations
@@ -692,9 +693,10 @@ class TestRealModelLoaderParity(_LoaderProbeMixin, unittest.TestCase):
 
     def test_03_compiler_emitted_onchip_layout_loads_c_loader(self) -> None:
         # Compile the inline micro model and all required proxies with a non-zero
-        # on-chip arena budget.  Pure all-ONCHIP models must emit ONCHIP descriptors
-        # that load through the C loader probe; mixed-root proxies deterministically
-        # fall back to all-DDR (slot 4 must never mix ONCHIP and non-ONCHIP layouts).
+        # on-chip arena budget.  Pure all-ONCHIP models emit an exclusive 6-slot
+        # ONCHIP layout; mixed-root proxies emit the pure-HW ONCHIP subset in slot 4
+        # plus the DDR arena sibling slot 6 (no slot may mix ONCHIP and non-ONCHIP
+        # layouts and at most one slot may be ONCHIP).
         compiled = [("micro_inline", _build_qdq_gemm_onnx(), HWFeature.CORE_BASE)]
         for name in _ALL_MODELS:
             compiled.append((
@@ -741,13 +743,17 @@ class TestRealModelLoaderParity(_LoaderProbeMixin, unittest.TestCase):
                     self.assertGreater(total_onchip_bytes, 0)
                     self.assertEqual(len(slot_has_onchip), 1)
                     self.assertEqual(onchip_tensor_slots, slot_has_onchip)
+                    self.assertEqual(slot_has_onchip, {4})
                     arena_slots = {
                         int(b.slot)
                         for b in parsed.buffers
                         if int(b.owner_class) == int(ps.BufferOwner.ARENA)
                     }
-                    self.assertEqual(len(arena_slots), 1)
-                    self.assertEqual(slot_has_onchip, arena_slots)
+                    if len(arena_slots) == 1:
+                        self.assertEqual(arena_slots, slot_has_onchip)
+                    else:
+                        self.assertEqual(arena_slots, {4, 6})
+                        self.assertEqual(slot_has_onchip, {4})
                 else:
                     self.assertEqual(total_onchip_bytes, 0)
                     self.assertEqual(slot_has_onchip, set())
@@ -757,9 +763,9 @@ class TestRealModelLoaderParity(_LoaderProbeMixin, unittest.TestCase):
                     self.assertTrue(has_onchip, f"{name} must retain ONCHIP layout")
                     self.assertGreater(total_onchip_bytes, 0)
                 elif name in _REQUIRED_MODELS:
-                    # Mixed-root proxies deterministically fall back to all-DDR.
-                    self.assertFalse(has_onchip, f"{name} must fall back to all-DDR")
-                    self.assertEqual(total_onchip_bytes, 0)
+                    # Mixed-root proxies restore partial pure-HW ONCHIP placement.
+                    self.assertTrue(has_onchip, f"{name} must emit ONCHIP layout")
+                    self.assertGreater(total_onchip_bytes, 0)
 
                 ps.parse_v6_package(
                     res.pkg_bytes,

@@ -20,7 +20,7 @@
 #include "litenpu_runner.h"
 
 #define EXEC_DEFAULT_TIMEOUT_MS 5000u /* Device default timeout fallback when configured as zero */
-#define EXEC_MAX_CPU_SLOTS      6u    /* DEC validates OpRecord slots <= 5 (0..5) */
+#define EXEC_MAX_CPU_SLOTS      7u    /* DEC validates OpRecord slots <= 6 (0..6) */
 /* Canonical v6 compiler buffer-slot index for `LP_BUF_OWNER_ARENA` (compiler BUFFER_SLOT_ARENA). */
 #define EXEC_CANONICAL_ARENA_SLOT 4u
 
@@ -614,12 +614,16 @@ static int exec_find_arena_slot(
         return LITENPU_ERR_NULL_PTR;
     }
     *slot_out = 0u;
+    /* CPU IM2COL prepass needs the host-accessible DDR arena slot: in mixed plans
+     * slot 4 is the ONCHIP slot and slot 6 is the DDR arena sibling. */
     for (i = 0u; i < model->slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(model, i);
         if (ms == NULL) {
             return LITENPU_ERR_BAD_PLAN;
         }
-        if (ms->owner_class == (uint8_t)LP_BUF_OWNER_ARENA) {
+        if (ms->owner_class == (uint8_t)LP_BUF_OWNER_ARENA &&
+            ms->layout_onchip == 0u &&
+            ms->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP) {
             ++count;
             found = i;
         }
@@ -635,7 +639,9 @@ static int exec_find_arena_slot(
         const litenpu_rt_slot_t *ms =
             litenpu_rt_model_get_slot(model, EXEC_CANONICAL_ARENA_SLOT);
         if (ms != NULL &&
-            ms->owner_class == (uint8_t)LP_BUF_OWNER_ARENA) {
+            ms->owner_class == (uint8_t)LP_BUF_OWNER_ARENA &&
+            ms->layout_onchip == 0u &&
+            ms->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP) {
             *slot_out = EXEC_CANONICAL_ARENA_SLOT;
             return LITENPU_OK;
         }

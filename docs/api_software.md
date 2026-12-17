@@ -1316,25 +1316,31 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
 - Per-context workspace:
   `workspace_req = sum_{owner not in {WEIGHTS, CONSTANT}} PAD64(size_i * copies_i)`; plan header
   `workspace_bytes` is the raw unpadded sum. The canonical 6-slot plan has 3 workspace BOs
-  (slots 0 INPUT, 4 ARENA, 5 OUTPUT). Without host allocator, buffer slots are capped at
+  (slots 0 INPUT, 4 ARENA, 5 OUTPUT); mixed ONCHIP/DDR plans add the slot 6 DDR arena sibling
+  (`BUFFER_SLOT_ARENA_DDR`, 4 workspace BOs). Without host allocator, buffer slots are capped at
   `LITENPU_RT_MAX_SLOTS = 16` (`LITENPU_ERR_POOL_EXHAUSTED` with expected/actual otherwise).
 - On-chip (per-core `ONCHIP`/space 7) admission, affinity, binding and reclaim:
   - **Mapping:** a plan tensor with `layout_kind == LP_LAYOUT_ONCHIP` marks its spanning buffer
-    slot(s) ONCHIP; an all-ONCHIP intermediate slot resolves to `SPACE_ONCHIP (7)` (canonical
+    slot ONCHIP; the single ONCHIP intermediate slot resolves to `SPACE_ONCHIP (7)` (canonical
     slot 4 is no longer unconditionally `ARENA`). Compiler-side slot policy
-    (`compiler/passes/arena_plan.py`) emits ONCHIP allocations only when slot 4 can be exclusively
-    ONCHIP (all slot-4 intermediate roots eligible, pure-HW, and non-`TILE_BLOCKED`) and otherwise
-    deterministically falls back to all-DDR allocations (`total_onchip_bytes = 0`), preserving
-    pure all-ONCHIP plans; `compiler/layout_normalize.py` final-plan validation rejects mixed
-    ONCHIP/non-ONCHIP slot layouts and multiple ONCHIP slots. Slots touched by non-`COMPUTE_HW`
-    CPU/layout steps are deterministically demoted to their canonical host-accessible DDR space
-    so CPU and HW steps address the same host-mapped BO; pure-HW plans keep space 7. Model-owned
-    ONCHIP slots are rejected deterministically at model load (`LITENPU_ERR_UNSUPPORTED_OP`, no
-    host mapping for immutable constants). Runtime B-06 enforces the single-slot-space invariant:
-    mixed ONCHIP+DDR spans in one slot or multiple ONCHIP slots are rejected deterministically
+    (`compiler/passes/arena_plan.py`) commits the highest-traffic pure-HW subset of slot-4 roots
+    that fits capacity (excluding non-pure / CPU-fallback roots; pure-HW `TILE_BLOCKED` roots keep
+    their tile-blocked `OpRecord.layer_flags`/span semantics with the `ONCHIP` storage-layout kind
+    instead of the loader-rejected `TILED_BLOCKED` layout kind); pure all-ONCHIP and all-DDR
+    graphs keep the canonical 6-slot plan, while mixed graphs put the ONCHIP subset
+    in slot 4 and all remaining arena roots plus host scratch in the optional slot 6
+    (`BUFFER_SLOT_ARENA_DDR`, owner `ARENA`, DDR space 2). `compiler/layout_normalize.py`
+    final-plan validation rejects any slot mixing ONCHIP/non-ONCHIP layouts, multiple ONCHIP
+    slots, or ONCHIP layouts outside slot 4. Slots touched by non-`COMPUTE_HW` CPU/layout steps
+    are deterministically demoted to their canonical host-accessible DDR space so CPU and HW
+    steps address the same host-mapped BO; pure in-place `FLATTEN_RESHAPE` alias steps are no-ops
+    and do not force demotion. Model-owned ONCHIP slots are rejected deterministically at model
+    load (`LITENPU_ERR_UNSUPPORTED_OP`, no host mapping for immutable constants). Runtime B-06
+    enforces the single-slot-space invariant: mixed ONCHIP+DDR spans in one slot, multiple ONCHIP
+    slots, or multiple non-ONCHIP arena slots are rejected deterministically
     (`LITENPU_ERR_UNSUPPORTED_OP`) because the frozen v6 slot table has one binding per slot;
-    `test/test_mixed_onchip_slot_fallback.py` covers the compiler all-DDR fallback and pure
-    all-ONCHIP preservation.
+    `test/test_mixed_onchip_slot_fallback.py` and `test/test_onchip_reservation.py` cover mixed
+    slot placement, pure all-ONCHIP preservation, and 0-ULP execution.
   - **Requirement/allocation:** `onchip_required_bytes = max(plan.total_onchip_bytes, max ONCHIP
     span end)`; model admission checks the plan total against `caps.onchip_bytes`, and workspace
     init under the per-device admission lock allocates ONCHIP-mapped slot BOs on the selected core
@@ -1361,10 +1367,12 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
     workspace access; `LITENPU_ERR_INVALID_ARG` on binding/template preparation) rather than
     aliasing a later context's reused BO metadata slot, so destroy/recreate the stale context;
     BO generation checks isolate the new context that reuses the slot.
-  - **Limitations:** the compiler deterministically falls back to all-DDR when slot 4 cannot be
-    exclusively ONCHIP (preserving pure all-ONCHIP plans) and `layout_normalize` rejects
-    mixed/multiple ONCHIP slots; runtime rejects mixed ONCHIP/DDR slots, multiple ONCHIP slots,
-    and model-owned ONCHIP slots deterministically (B-06 single-slot-space invariant); allocator hole reuse is non-LIFO/high-water only (freeing a lower-offset workspace
+  - **Limitations:** mixed graphs use the single ONCHIP slot 4 plus the DDR sibling slot 6
+    (capacity-excluded pure-HW roots and non-pure/CPU-fallback roots stay DDR deterministically);
+    `layout_normalize` rejects
+    mixed/multiple ONCHIP slots and runtime rejects mixed ONCHIP/DDR slots, multiple ONCHIP slots,
+    multiple non-ONCHIP arena slots, and model-owned ONCHIP slots deterministically (B-06
+    single-slot-space invariant); allocator hole reuse is non-LIFO/high-water only (freeing a lower-offset workspace
     while a higher-offset reservation on the same core remains live does not make the hole
     available until the higher reservation is freed or the core resets); kernel
     `npu_dev_pack_bindings`/UAPI ONCHIP space-7 binding is not implemented by Phase 7 and remains

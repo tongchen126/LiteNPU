@@ -48,7 +48,7 @@ extern "C" {
 #define LP_DEC_OP_RECORD_USED_BYTES   84u
 #define LP_DEC_OP_RECORD_TAIL_BYTES   44u
 #define LP_DEC_OP_RECORD_SLOT_NONE    0xFFFFu
-#define LP_DEC_OP_RECORD_SLOT_MAX     5u
+#define LP_DEC_OP_RECORD_SLOT_MAX     6u
 #endif
 
 #ifndef LP_DEC_GEMM_PARAMS_VERSION
@@ -243,7 +243,8 @@ int lp_decode_constants_for_package(
  * Decode one 128-byte OpRecord ("LOP1", version 1) from `raw[0..raw_bytes)`.
  * Validates magic/version/zero reserved tail plus frozen field ranges: known
  * closed `op_type`, valid activation/weight/output dtype codes, `reserved_slot ==
- * 0`, canonical slots in 0..5, `input2_slot` in {0..5, 0xFFFF}, `reserved_u16 ==
+ * 0`, canonical slots in 0..6 (slot 6 is the optional DDR arena sibling when
+ * slot 4 is ONCHIP), `input2_slot` in {0..6, 0xFFFF}, `reserved_u16 ==
  * 0`, and reserved `out_dtype` bits [12:11] zero.
  * Returns LITENPU_OK, NULL_PTR, BAD_PACKAGE (wire/header/type errors), or
  * BAD_PLAN (slot/reserved field errors).

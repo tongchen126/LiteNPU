@@ -939,11 +939,18 @@ def plan_static_arena(
     onchip_allocs: dict[str, ArenaAllocation] = {}
     onchip_bytes_used                 = 0
 
-    # All intermediate activations share buffer slot 4 (`BUFFER_SLOT_ARENA`), whose v6
-    # runtime mapping is one per-core ONCHIP BO (space 7) or a DDR arena BO -- never a
-    # mixture.  Determine the exact roots that layout_normalize will place in slot 4
-    # (layer inputs/outputs excluding graph IO bindings, resolved through flatten/slice
-    # aliases) so ONCHIP allocation is committed only when the whole slot is ONCHIP.
+    # All intermediate activations live in canonical buffer slot 4 (`BUFFER_SLOT_ARENA`) when
+    # homogeneous, or in a split pair of pure single-space slots when the graph mixes ONCHIP
+    # and DDR arena roots:
+    #   * slot 4 (owner ARENA) carries the pure-HW ONCHIP subset (`layout_kind == ONCHIP`),
+    #     mapped by the v6 runtime to one per-core ONCHIP BO (space 7);
+    #   * slot 6 (`BUFFER_SLOT_ARENA_DDR`, owner ARENA) carries every remaining
+    #     non-pure / CPU-fallback / capacity-excluded root plus the host-visible IM2COL
+    #     scratch region in DDR (space 2).
+    # Each slot therefore remains single-space, preserving the v6 layout/runtime contract
+    # while restoring main-level partial ONCHIP placement.  Collect the exact roots that
+    # layout_normalize places in slot 4 (layer inputs/outputs excluding graph IO bindings,
+    # resolved through flatten/slice aliases) and commit the eligible subset.
     io_names = set(in_names) | set(out_names)
     arena_slot4_roots: set[str] = set()
     for ly in layers:
@@ -953,11 +960,12 @@ def plan_static_arena(
             arena_slot4_roots.add(resolve_alias_root(alias_parent, nm))
 
     if onchip_cap > 0:
-        # TILE_BLOCKED roots are emitted as RAW descriptors (v6 loader hardening rejects
-        # TILED_BLOCKED), so they can never carry ONCHIP layout in slot 4.
+        # Pure-HW TILE_BLOCKED roots preserve their physical tile-blocked semantics through
+        # OpRecord layer flags/offsets and may carry the ONCHIP storage layout in slot 4 (v6
+        # descriptors still never emit the rejected TILED_BLOCKED layout kind).
         eligible = [
             r for r in birth
-            if root_pure_hw.get(r, False) and r not in tb_roots and root_size[r] <= onchip_cap
+            if root_pure_hw.get(r, False) and root_size[r] <= onchip_cap
         ]
         # Keep in-place child paired with its parent only when both are pure-HW eligible.
         onchip_inplace = {
@@ -972,7 +980,7 @@ def plan_static_arena(
                 r,
             ),
         )
-        candidate_onchip_allocs, raw_onchip_end = pack_liveness_pool(
+        candidate_onchip_allocs, _raw_onchip_end = pack_liveness_pool(
             eligible_sorted,
             birth          = birth,
             death          = death,
@@ -981,11 +989,18 @@ def plan_static_arena(
             onchip         = True,
             capacity_limit = onchip_cap,
         )
-        # Fall back deterministically to all-DDR allocations if slot 4 would mix ONCHIP
-        # and non-ONCHIP roots (or if any candidate root is outside slot 4).
-        if candidate_onchip_allocs and set(candidate_onchip_allocs) == arena_slot4_roots:
-            onchip_allocs = candidate_onchip_allocs
-            onchip_bytes_used = align_up(raw_onchip_end, LITENPU_ALIGN_BYTES)
+        # Commit only genuine slot-4 roots; non-pure / CPU-fallback / capacity-excluded
+        # roots remain in DDR for the mixed-slot layout (or the homogeneous all-DDR slot).
+        onchip_allocs = {
+            r: alloc for r, alloc in candidate_onchip_allocs.items()
+            if r in arena_slot4_roots
+        }
+        if onchip_allocs:
+            onchip_end = max(
+                (int(a.offset) + int(a.size_bytes) for a in onchip_allocs.values()),
+                default=0,
+            )
+            onchip_bytes_used = align_up(onchip_end, LITENPU_ALIGN_BYTES)
 
     ddr_roots = [r for r in birth if r not in onchip_allocs]
     ddr_inplace = {

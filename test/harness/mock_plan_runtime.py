@@ -37,7 +37,8 @@ Execution semantics (v6 / Phase 4)
   All other steps execute frozen `OpRecord` semantics per step (Conv2D / grouped /
   spatial im2col / Depthwise / pool / global pool / GEMM / W4 A8 per-channel &
   group quant / BMM / transpose / norm / softmax / elemwise / LUT / concat /
-  slice / pad / resize / flatten / layout / NOP) over the six package buffer slots
+  slice / pad / resize / flatten / layout / NOP) over the package buffer slots
+  (canonical six slots plus the optional slot 6 mixed-plan DDR arena sibling)
   using the package's LCP2 constants regions and V6 IO/prepack records.  Unsupported
   op types fail loudly with `MockPlanUnsupportedError` (no silent skip).
 * Multiple sequential and/or independent steps sharing buffer slots or using
@@ -315,13 +316,13 @@ def _validate_op_record(idx: int, rec: pp.OpRecord) -> None:
         _fail_plan(ps.LP_ERR_BAD_PLAN, "OpRecord reserved_slot must be zero", index=idx)
     for name in ("input_slot", "output_slot", "weight_slot", "epilogue_slot"):
         val = int(getattr(rec, name))
-        if val < 0 or val > 5:
+        if val < 0 or val > 6:
             _fail_plan(
                 ps.LP_ERR_BAD_PLAN,
-                f"OpRecord {name}={val} out of range (expected 0..5)",
+                f"OpRecord {name}={val} out of range (expected 0..6)",
                 index=idx,
             )
-    if int(rec.input2_slot) != _SLOT_NONE and not (0 <= int(rec.input2_slot) <= 5):
+    if int(rec.input2_slot) != _SLOT_NONE and not (0 <= int(rec.input2_slot) <= 6):
         _fail_plan(
             ps.LP_ERR_BAD_PLAN,
             f"OpRecord input2_slot={rec.input2_slot} out of range",
@@ -1115,7 +1116,7 @@ def _region_slice(region: memoryview | bytes, off: int, size: int, *, what: str)
 # OpRecord Mechanical Executor --------------------------------------------------------------------
 
 class _OpRecordExecutor:
-    """Executes one OpRecord layer mechanically over the package's six buffer slots."""
+    """Executes one OpRecord layer mechanically over the package buffer slots."""
 
     def __init__(
         self,
@@ -2869,12 +2870,12 @@ class _OpRecordExecutor:
             where="groupnorm.out",
         )
 
-    def _slot_for_activation_offset(self, offset: int, *, prefer: tuple[int, ...] = (4, 0, 5)) -> int:
+    def _slot_for_activation_offset(self, offset: int, *, prefer: tuple[int, ...] = (4, 0, 5, 6)) -> int:
         slots: list[int] = []
         for tensor in self.parsed.tensors:
             for span in tensor.spans:
                 slot = int(span.buffer_slot)
-                if slot in (0, 4, 5) and int(span.byte_offset) == int(offset):
+                if slot in (0, 4, 5, 6) and int(span.byte_offset) == int(offset):
                     if slot not in slots:
                         slots.append(slot)
         if not slots:
