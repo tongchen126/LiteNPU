@@ -18,7 +18,9 @@
  *     in the owning request context slot for large arities, so there is no
  *     per-execute `O(items)` heap allocation. Contexts/views are created during
  *     kernel setup/lazy pool growth and destroyed deterministically with the
- *     kernel (in-flight computes are drained first).
+ *     kernel (already-admitted in-flight computes and pending trims are drained
+ *     first). Callers must quiesce new compute submissions before destroy; do not
+ *     race new `KernelComputeV2`/direct-C calls against `litenpu_ort_custom_op_destroy`.
  *   - Direct C `litenpu_tensor_view_t` arguments (single and batch) pass through
  *     unchanged to the runtime: BO-backed views (`bo`/`bo_offset`), `RAW`
  *     quantized views, `INT32`/mixed-dtype tensors, scales/zero-points and
@@ -55,6 +57,11 @@ extern "C" {
 
 #define LITENPU_ORT_OP_DOMAIN "com.litenpu"
 #define LITENPU_ORT_OP_NAME   "LiteNPUSubgraph"
+
+/* Bound on idle pooled request contexts retained per kernel (excess slots are trimmed on return). */
+#ifndef LITENPU_ORT_MAX_IDLE_SLOTS
+#define LITENPU_ORT_MAX_IDLE_SLOTS 4u
+#endif
 
 /* Minimal ABI-Compatible ORT C Declarations (Guarded When Real ORT Headers Are Present) --------- */
 
@@ -323,9 +330,13 @@ LITENPU_API int litenpu_ort_custom_op_compute_batch(
 
 LITENPU_API void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel);
 
+/* Returns a per-thread snapshot copied under the kernel lock; the pointer stays valid
+ * until the next call on the same thread (preserves the const char * API). */
 LITENPU_API const char *litenpu_ort_custom_op_last_error(const litenpu_ort_kernel_t *kernel);
 LITENPU_API uint32_t    litenpu_ort_custom_op_num_inputs(const litenpu_ort_kernel_t *kernel);
 LITENPU_API uint32_t    litenpu_ort_custom_op_num_outputs(const litenpu_ort_kernel_t *kernel);
+/* Diagnostic accessor: current retained idle slot count (always <= LITENPU_ORT_MAX_IDLE_SLOTS). */
+LITENPU_API uint32_t    litenpu_ort_custom_op_idle_slots(const litenpu_ort_kernel_t *kernel);
 
 LITENPU_API const OrtCustomOp *litenpu_ort_get_custom_op_descriptor(void);
 

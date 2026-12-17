@@ -1070,6 +1070,350 @@ int main(int argc, char **argv)
 """
 
 
+_ET_SYMMETRIC_PROBE_CPP = r"""
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <executorch/runtime/core/exec_aten/exec_aten.h>
+#include <executorch/runtime/core/memory_allocator.h>
+#include <executorch/runtime/platform/runtime.h>
+#include "litenpu_et_backend.h"
+
+#define PROBE_URI "mock://?features=0xf&onchip_kb=64"
+
+extern "C" {
+struct adapter_view_counters {
+    int ok;
+    int is_contiguous;
+    int needs_quant;
+    int layout_xform;
+    int elem_count;
+    int elem_bytes;
+};
+int adapter_test_analyze_view(const void *info_p, const void *view_p,
+                              struct adapter_view_counters *out);
+int __real_litenpu_context_run(
+    litenpu_context_t *, const litenpu_tensor_view_t *, uint32_t,
+    litenpu_tensor_view_t *, uint32_t, litenpu_run_stats_t *);
+}
+
+static litenpu_tensor_view_t g_last_in;
+static litenpu_tensor_view_t g_last_out;
+
+extern "C" int __wrap_litenpu_context_run(
+    litenpu_context_t *ctx,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t num_in,
+    litenpu_tensor_view_t *outputs,
+    uint32_t num_out,
+    litenpu_run_stats_t *stats)
+{
+    if (num_in > 0u && inputs != nullptr) g_last_in = inputs[0];
+    if (num_out > 0u && outputs != nullptr) g_last_out = outputs[0];
+    return __real_litenpu_context_run(ctx, inputs, num_in, outputs, num_out, stats);
+}
+
+static bool read_file_any(const std::string &path, std::vector<uint8_t> *out)
+{
+    std::ifstream ifs(path.c_str(), std::ios::binary | std::ios::ate);
+    if (!ifs || out == nullptr) return false;
+    const auto end = ifs.tellg();
+    if (end <= 0) return false;
+    out->resize(static_cast<size_t>(end));
+    ifs.seekg(0, std::ios::beg);
+    ifs.read(reinterpret_cast<char *>(out->data()), static_cast<std::streamsize>(out->size()));
+    return static_cast<bool>(ifs) || ifs.eof();
+}
+
+static bool read_file_exact(const std::string &path, size_t expected, std::vector<uint8_t> *out)
+{
+    return read_file_any(path, out) && out->size() == expected;
+}
+
+static uint64_t shape_elems(const litenpu_io_info_t &info)
+{
+    uint64_t n = 1u;
+    for (uint32_t d = 0u; d < static_cast<uint32_t>(info.ndim); ++d) {
+        n *= static_cast<uint64_t>(info.shape[d]);
+    }
+    return n;
+}
+
+static bool channels_last_element_strides(const litenpu_io_info_t &info,
+                                          std::vector<executorch::aten::TensorImpl::StridesType> *out)
+{
+    out->clear();
+    if (info.ndim == 4u && info.layout == static_cast<uint8_t>(LITENPU_IO_LAYOUT_NCHW)) {
+        const int64_t c = static_cast<int64_t>(info.shape[1]);
+        const int64_t h = static_cast<int64_t>(info.shape[2]);
+        const int64_t w = static_cast<int64_t>(info.shape[3]);
+        out->push_back(h * w * c);
+        out->push_back(1);
+        out->push_back(w * c);
+        out->push_back(c);
+        return true;
+    }
+    if (info.ndim == 3u && info.layout == static_cast<uint8_t>(LITENPU_IO_LAYOUT_NCL)) {
+        const int64_t c = static_cast<int64_t>(info.shape[1]);
+        const int64_t l = static_cast<int64_t>(info.shape[2]);
+        out->push_back(l * c);
+        out->push_back(1);
+        out->push_back(c);
+        return true;
+    }
+    return false;
+}
+
+static bool logical_element_strides(const litenpu_io_info_t &info,
+                                    std::vector<executorch::aten::TensorImpl::StridesType> *out)
+{
+    out->assign(static_cast<size_t>(info.ndim), 0);
+    int64_t stride = 1;
+    for (uint32_t d = static_cast<uint32_t>(info.ndim); d > 0u; --d) {
+        const uint32_t ax = d - 1u;
+        (*out)[ax] = stride;
+        stride *= static_cast<int64_t>(info.shape[ax]);
+    }
+    return true;
+}
+
+struct EtTensorHolder {
+    std::vector<executorch::aten::TensorImpl::SizesType> sizes;
+    std::vector<executorch::aten::TensorImpl::DimOrderType> order;
+    std::vector<executorch::aten::TensorImpl::StridesType> strides;
+    std::unique_ptr<executorch::aten::TensorImpl> impl;
+    std::unique_ptr<executorch::aten::Tensor> tensor;
+    std::unique_ptr<executorch::runtime::EValue> eval;
+};
+
+static void make_tensor(
+    EtTensorHolder &h,
+    executorch::aten::ScalarType dtype,
+    const std::vector<executorch::aten::TensorImpl::SizesType> &sizes,
+    const std::vector<executorch::aten::TensorImpl::StridesType> &strides,
+    void *data)
+{
+    h.sizes = sizes;
+    h.order.resize(sizes.size());
+    for (size_t i = 0u; i < sizes.size(); ++i) {
+        h.order[i] = static_cast<executorch::aten::TensorImpl::DimOrderType>(i);
+    }
+    h.strides = strides;
+    h.impl.reset(new executorch::aten::TensorImpl(
+        dtype, static_cast<ssize_t>(sizes.size()), h.sizes.data(), data,
+        h.order.data(), h.strides.data()));
+    h.tensor.reset(new executorch::aten::Tensor(h.impl.get()));
+    h.eval.reset(new executorch::runtime::EValue(*h.tensor));
+}
+
+static std::vector<executorch::aten::TensorImpl::SizesType> sizes_from_info(
+    const litenpu_io_info_t &info)
+{
+    std::vector<executorch::aten::TensorImpl::SizesType> out;
+    for (uint32_t d = 0u; d < static_cast<uint32_t>(info.ndim); ++d) {
+        out.push_back(static_cast<executorch::aten::TensorImpl::SizesType>(info.shape[d]));
+    }
+    return out;
+}
+
+static bool print_counters(const char *tag,
+                           const litenpu_io_info_t &in_info,
+                           const litenpu_io_info_t &out_info)
+{
+    adapter_view_counters ci{};
+    adapter_view_counters co{};
+    const int rci = adapter_test_analyze_view(&in_info, &g_last_in, &ci);
+    const int rco = adapter_test_analyze_view(&out_info, &g_last_out, &co);
+    const int in_staging = (!ci.is_contiguous || ci.needs_quant || ci.layout_xform != 0) ? 1 : 0;
+    const int out_staging = (!co.is_contiguous || co.needs_quant || co.layout_xform != 0) ? 1 : 0;
+    std::printf("CASE %s in_layout=%u out_layout=%u in_xform=%d out_xform=%d "
+                "in_quant=%d out_quant=%d in_staging=%d out_staging=%d\n",
+                tag,
+                static_cast<unsigned>(g_last_in.layout),
+                static_cast<unsigned>(g_last_out.layout),
+                ci.layout_xform, co.layout_xform,
+                ci.needs_quant, co.needs_quant,
+                in_staging, out_staging);
+    return (rci == LITENPU_OK && rco == LITENPU_OK && ci.ok && co.ok);
+}
+
+static bool run_fixture(
+    const std::string &pkg_path,
+    const std::string &dir,
+    const std::string &prefix,
+    bool has_sym_files,
+    const std::string &override_in_fp_cl,
+    const std::string &override_ref_fp_cl)
+{
+    std::vector<uint8_t> pkg;
+    if (!read_file_any(pkg_path, &pkg) || pkg.empty()) {
+        std::fprintf(stderr, "FAIL: read pkg %s\n", pkg_path.c_str());
+        return false;
+    }
+    uint8_t arena[4096];
+    executorch::runtime::MemoryAllocator alloc(sizeof(arena), arena);
+    executorch::runtime::BackendInitContext init_ctx(&alloc);
+    auto free_cb = [](void *ctx, void *data, size_t) {
+        if (data != nullptr) std::memset(data, 0x55u, 16u);
+        auto *vec = static_cast<std::vector<uint8_t> *>(ctx);
+        if (vec != nullptr) vec->clear();
+    };
+    executorch::runtime::FreeableBuffer fb(pkg.data(), pkg.size(), free_cb, &pkg);
+    const char *uri = PROBE_URI;
+    const char *pol = "disabled";
+    executorch::runtime::CompileSpec specs[2] = {
+        {"device_uri", {const_cast<char *>(uri), std::strlen(uri)}},
+        {"fallback_policy", {const_cast<char *>(pol), std::strlen(pol)}},
+    };
+    litenpu::executorch::LiteNPUETBackend et_be;
+    auto res = et_be.init(init_ctx, &fb, {specs, 2});
+    if (!res.ok()) {
+        std::fprintf(stderr, "FAIL: ET wrapper init for %s\n", prefix.c_str());
+        return false;
+    }
+    auto *bh = static_cast<litenpu::executorch::BackendHandle *>(res.get());
+    litenpu_io_info_t in_info{};
+    litenpu_io_info_t out_info{};
+    if (litenpu_model_get_input_info(bh->model, 0u, &in_info) != LITENPU_OK ||
+        litenpu_model_get_output_info(bh->model, 0u, &out_info) != LITENPU_OK) {
+        std::fprintf(stderr, "FAIL: io info %s\n", prefix.c_str());
+        et_be.destroy(res.get());
+        return false;
+    }
+    const size_t in_elems = static_cast<size_t>(shape_elems(in_info));
+    const size_t out_elems = static_cast<size_t>(shape_elems(out_info));
+    const auto in_sizes = sizes_from_info(in_info);
+    const auto out_sizes = sizes_from_info(out_info);
+    std::vector<executorch::aten::TensorImpl::StridesType> in_cl;
+    std::vector<executorch::aten::TensorImpl::StridesType> out_cl;
+    std::vector<executorch::aten::TensorImpl::StridesType> in_logical_strides;
+    std::vector<executorch::aten::TensorImpl::StridesType> out_logical_strides;
+    if (!channels_last_element_strides(in_info, &in_cl) ||
+        !channels_last_element_strides(out_info, &out_cl)) {
+        std::fprintf(stderr, "FAIL: CL strides %s\n", prefix.c_str());
+        et_be.destroy(res.get());
+        return false;
+    }
+    logical_element_strides(in_info, &in_logical_strides);
+    logical_element_strides(out_info, &out_logical_strides);
+    executorch::runtime::BackendExecutionContext exec_ctx;
+    using executorch::aten::ScalarType;
+
+    auto run_case = [&](const std::string &tag,
+                        bool is_fp32,
+                        bool expect_zero_strides,
+                        const std::vector<executorch::aten::TensorImpl::StridesType> &in_st,
+                        const std::vector<executorch::aten::TensorImpl::StridesType> &out_st,
+                        const std::vector<uint8_t> &in_bytes,
+                        const std::vector<uint8_t> &ref_bytes,
+                        uint8_t expect_in_layout,
+                        uint8_t expect_out_layout) -> bool {
+        if (in_bytes.size() != in_elems * (is_fp32 ? 4u : 1u) ||
+            ref_bytes.size() != out_elems * (is_fp32 ? 4u : 1u)) {
+            std::fprintf(stderr, "FAIL: fixture size %s\n", tag.c_str());
+            return false;
+        }
+        EtTensorHolder in_h, out_h;
+        std::vector<uint8_t> out_buf(ref_bytes.size(), 0u);
+        make_tensor(in_h, is_fp32 ? ScalarType::Float : ScalarType::Char,
+                    in_sizes, in_st, const_cast<uint8_t *>(in_bytes.data()));
+        make_tensor(out_h, is_fp32 ? ScalarType::Float : ScalarType::Char,
+                    out_sizes, out_st, out_buf.data());
+        executorch::runtime::EValue *args[2] = {in_h.eval.get(), out_h.eval.get()};
+        const auto rc = et_be.execute(exec_ctx, res.get(), {args, 2u});
+        if (rc != executorch::runtime::Error::Ok) {
+            std::fprintf(stderr, "FAIL: execute %s rc=%d\n", tag.c_str(), static_cast<int>(rc));
+            return false;
+        }
+        if (std::memcmp(out_buf.data(), ref_bytes.data(), ref_bytes.size()) != 0) {
+            std::fprintf(stderr, "FAIL: 0-ULP mismatch %s\n", tag.c_str());
+            return false;
+        }
+        const bool strides_bad = expect_zero_strides &&
+            (g_last_in.byte_strides[0] != 0 || g_last_out.byte_strides[0] != 0);
+        if (g_last_in.layout != expect_in_layout ||
+            g_last_out.layout != expect_out_layout || strides_bad) {
+            std::fprintf(stderr, "FAIL: layout %s in=%u out=%u\n", tag.c_str(),
+                         static_cast<unsigned>(g_last_in.layout),
+                         static_cast<unsigned>(g_last_out.layout));
+            return false;
+        }
+        return print_counters(tag.c_str(), in_info, out_info);
+    };
+
+    bool ok = true;
+    if (has_sym_files) {
+        std::vector<uint8_t> in_i8, ref_i8, in_fp_cl, ref_fp_cl, in_fp_log, ref_fp_log;
+        if (!read_file_exact(dir + "/" + prefix + "_in_i8_cl.bin", in_elems, &in_i8) ||
+            !read_file_exact(dir + "/" + prefix + "_ref_i8_cl.bin", out_elems, &ref_i8) ||
+            !read_file_exact(dir + "/" + prefix + "_in_fp_cl.bin", in_elems * 4u, &in_fp_cl) ||
+            !read_file_exact(dir + "/" + prefix + "_ref_fp_cl.bin", out_elems * 4u, &ref_fp_cl) ||
+            !read_file_exact(dir + "/" + prefix + "_in_fp_logical.bin", in_elems * 4u, &in_fp_log) ||
+            !read_file_exact(dir + "/" + prefix + "_ref_fp_logical.bin", out_elems * 4u, &ref_fp_log)) {
+            std::fprintf(stderr, "FAIL: read symmetric fixture %s\n", prefix.c_str());
+            ok = false;
+        } else {
+            ok = ok && run_case(prefix + "_cl_i8", false, true, in_cl, out_cl,
+                                in_i8, ref_i8,
+                                static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW),
+                                static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW));
+            ok = ok && run_case(prefix + "_cl_fp32", true, true, in_cl, out_cl,
+                                in_fp_cl, ref_fp_cl,
+                                static_cast<uint8_t>(LITENPU_IO_LAYOUT_NHWC),
+                                static_cast<uint8_t>(LITENPU_IO_LAYOUT_NHWC));
+            ok = ok && run_case(prefix + "_logical_fp32", true, false, in_logical_strides, out_logical_strides,
+                                in_fp_log, ref_fp_log,
+                                static_cast<uint8_t>(LITENPU_IO_LAYOUT_LOGICAL),
+                                static_cast<uint8_t>(LITENPU_IO_LAYOUT_LOGICAL));
+        }
+    } else {
+        std::vector<uint8_t> in_fp_cl, ref_fp_cl;
+        if (!read_file_exact(override_in_fp_cl, in_elems * 4u, &in_fp_cl) ||
+            !read_file_exact(override_ref_fp_cl, out_elems * 4u, &ref_fp_cl)) {
+            std::fprintf(stderr, "FAIL: read nonsym fixture %s\n", prefix.c_str());
+            ok = false;
+        } else {
+            ok = ok && run_case(prefix + "_cl_fp32", true, true, in_cl, out_cl,
+                                in_fp_cl, ref_fp_cl,
+                                static_cast<uint8_t>(LITENPU_IO_LAYOUT_NHWC),
+                                static_cast<uint8_t>(LITENPU_IO_LAYOUT_NHWC));
+        }
+    }
+    et_be.destroy(res.get());
+    return ok;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 5) {
+        std::fprintf(stderr, "usage: %s sym_dir nonsym_pkg nonsym_in_fp_cl nonsym_ref_fp_cl\n", argv[0]);
+        return 2;
+    }
+    executorch::runtime::runtime_init();
+    const std::string sym_dir = argv[1];
+    bool ok = true;
+    ok = ok && run_fixture(sym_dir + "/nchw4_pkg.bin", sym_dir, "nchw4",
+                           true, "", "");
+    ok = ok && run_fixture(sym_dir + "/nchw2_pkg.bin", sym_dir, "nchw2",
+                           true, "", "");
+    ok = ok && run_fixture(sym_dir + "/ncl4_pkg.bin", sym_dir, "ncl4",
+                           true, "", "");
+    ok = ok && run_fixture(sym_dir + "/ncl2_pkg.bin", sym_dir, "ncl2",
+                           true, "", "");
+    ok = ok && run_fixture(argv[2], sym_dir, "nonsym",
+                           false, argv[3], argv[4]);
+    if (!ok) return 1;
+    std::printf("PASS ET_ADAPTER_CHANNELS_LAST_SYMMETRIC\n");
+    return 0;
+}
+"""
+
+
 class TestAdapterRawLogicalLayout(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -1077,6 +1421,7 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
         cls._work.mkdir(parents=True, exist_ok=True)
         cls._driver = cls._build_mock_driver()
         cls._build_fixture()
+        cls._build_symmetric_fixtures()
         cls._helper_obj = cls._compile_view_counter_helper()
 
     @classmethod
@@ -1157,6 +1502,12 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
         ).astype(np.float32)
         out_fp_logical = np.ascontiguousarray(out_fp_logical)
         x_fp = np.ascontiguousarray(x_fp)
+        x_fp_cl = np.ascontiguousarray(x_fp.transpose(0, 2, 3, 1))
+        out_fp_cl = (
+            (out_raw.astype(np.int32) - np.int32(int(compiled.graph_ir.output_zp)))
+            .astype(np.float32) * np.float32(float(compiled.graph_ir.output_scale))
+        ).astype(np.float32)
+        out_fp_cl = np.ascontiguousarray(out_fp_cl)
 
         cls._cfg = cfg
         cls._compiled = compiled
@@ -1168,12 +1519,124 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
         cls._ref_nchw_path = cls._work / "ref_nchw.bin"
         cls._in_fp_path = cls._work / "in_fp_logical.bin"
         cls._ref_fp_path = cls._work / "ref_fp_logical.bin"
+        cls._in_fp_cl_path = cls._work / "in_fp_channels_last.bin"
+        cls._ref_fp_cl_path = cls._work / "ref_fp_channels_last.bin"
         cls._in_raw_path.write_bytes(q_in_raw.tobytes())
         cls._in_nchw_path.write_bytes(q_in_nchw.tobytes())
         cls._ref_raw_path.write_bytes(out_raw.tobytes())
         cls._ref_nchw_path.write_bytes(out_nchw.tobytes())
         cls._in_fp_path.write_bytes(x_fp.tobytes())
         cls._ref_fp_path.write_bytes(out_fp_logical.tobytes())
+        cls._in_fp_cl_path.write_bytes(x_fp_cl.tobytes())
+        cls._ref_fp_cl_path.write_bytes(out_fp_cl.tobytes())
+
+    @classmethod
+    def _write_sym_fixture(
+        cls,
+        out_dir: Path,
+        prefix: str,
+        model: onnx.ModelProto,
+        cfg: HardwareConfig,
+        x_fp: np.ndarray,
+        *,
+        is_ncl: bool,
+    ) -> None:
+        compiled = compile_onnx_to_package(model, hw_config=cfg)
+        expected_layout = 2 if is_ncl else 1
+        in_b = next(r for r in compiled.io_bindings if int(r.direction) == 0)
+        out_b = next(r for r in compiled.io_bindings if int(r.direction) == 1)
+        if int(in_b.layout) != expected_layout or int(out_b.layout) != expected_layout:
+            raise RuntimeError(f"{prefix}: expected layout {expected_layout}")
+        emu = GoldenTileEmulator(compiled.pkg_bytes, hw_config=cfg)
+        in_scale = float(compiled.graph_ir.input_scale)
+        in_zp = int(compiled.graph_ir.input_zp)
+        out_scale = float(compiled.graph_ir.output_scale)
+        out_zp = int(compiled.graph_ir.output_zp)
+        if is_ncl:
+            q_raw = quantize_input_nchw_to_nhwc(
+                x_fp, in_scale, in_zp, DType.INT8, nchw=False, ncl_3d=True
+            )
+            q_raw = np.ascontiguousarray(q_raw)
+            out_raw = np.asarray(emu.run(q_raw), dtype=np.int8).reshape(q_raw.shape)
+            out_raw = np.ascontiguousarray(out_raw)
+            x_fp_cl = np.ascontiguousarray(x_fp.transpose(0, 2, 1))
+            out_logical = np.ascontiguousarray(out_raw.transpose(0, 2, 1))
+        else:
+            q_raw = quantize_input_nchw_to_nhwc(
+                x_fp, in_scale, in_zp, DType.INT8, nchw=True
+            )
+            q_raw = np.ascontiguousarray(q_raw.reshape(1, *q_raw.shape))
+            out_raw = np.asarray(emu.run(np.ascontiguousarray(q_raw.reshape(q_raw.shape[1:]))), dtype=np.int8)
+            out_raw = np.ascontiguousarray(out_raw.reshape(1, *out_raw.shape))
+            x_fp_cl = np.ascontiguousarray(x_fp.transpose(0, 2, 3, 1))
+            out_logical = np.ascontiguousarray(out_raw.transpose(0, 3, 1, 2))
+        out_fp_cl = (
+            (out_raw.astype(np.int32) - np.int32(out_zp)).astype(np.float32)
+            * np.float32(out_scale)
+        ).astype(np.float32)
+        out_fp_cl = np.ascontiguousarray(out_fp_cl)
+        out_fp_logical = (
+            (out_logical.astype(np.int32) - np.int32(out_zp)).astype(np.float32)
+            * np.float32(out_scale)
+        ).astype(np.float32)
+        out_fp_logical = np.ascontiguousarray(out_fp_logical)
+        (out_dir / f"{prefix}_pkg.bin").write_bytes(compiled.pkg_bytes)
+        (out_dir / f"{prefix}_in_i8_cl.bin").write_bytes(q_raw.tobytes())
+        (out_dir / f"{prefix}_ref_i8_cl.bin").write_bytes(out_raw.tobytes())
+        (out_dir / f"{prefix}_in_fp_cl.bin").write_bytes(x_fp_cl.tobytes())
+        (out_dir / f"{prefix}_ref_fp_cl.bin").write_bytes(out_fp_cl.tobytes())
+        (out_dir / f"{prefix}_in_fp_logical.bin").write_bytes(
+            np.ascontiguousarray(x_fp).tobytes()
+        )
+        (out_dir / f"{prefix}_ref_fp_logical.bin").write_bytes(out_fp_logical.tobytes())
+
+    @classmethod
+    def _build_symmetric_fixtures(cls) -> None:
+        sym_dir = cls._work / "sym_layouts"
+        sym_dir.mkdir(parents=True, exist_ok=True)
+        cls._sym_dir = sym_dir
+        rng = np.random.default_rng(1208)
+        cfg_cnn = HardwareConfig(features="CNN", onchip_arena_bytes=65536)
+        for c, h, w in ((4, 4, 4), (2, 2, 2)):
+            b = OnnxQDQGraphBuilder(f"adapter_sym_nchw_{c}", act_dtype=DType.INT8)
+            x_dq = b.qdq("X", "in", 0.03, -3)
+            y_dq = b.conv2d(rng, x_dq, "c0", c, c, kh=3, kw=3, stride=1, pad=1, act="relu")
+            model = b.finalize("X", (1, c, h, w), y_dq, (1, c, h, w))
+            onnx.checker.check_model(model)
+            x_fp = rng.uniform(-0.8, 0.8, size=(1, c, h, w)).astype(np.float32)
+            cls._write_sym_fixture(
+                sym_dir, f"nchw{c}", model, cfg_cnn, x_fp, is_ncl=False
+            )
+        for c, length in ((4, 4), (2, 2)):
+            b = OnnxQDQGraphBuilder(f"adapter_sym_ncl_{c}", act_dtype=DType.INT8)
+            x_dq = b.qdq("X", "in", 0.03, -4)
+            w_fp = (rng.standard_normal((c, c, 3)) * 0.15).astype(np.float32)
+            sc_w = np.maximum(np.max(np.abs(w_fp), axis=(1, 2)) / 110.0, 1e-4).astype(np.float32)
+            zp_w = np.zeros((c,), dtype=np.int8)
+            w_q = np.clip(np.rint(w_fp / sc_w[:, None, None]), -127, 127).astype(np.int8)
+            b.nodes.append(
+                helper.make_node(
+                    "DequantizeLinear",
+                    [b.const("wq", w_q), b.const("ws", sc_w), b.const("wz", zp_w)],
+                    ["wdq"],
+                    axis=0,
+                )
+            )
+            bias = b.const("cb", (rng.standard_normal((c,)) * 0.05).astype(np.float32))
+            b.nodes.append(
+                helper.make_node(
+                    "Conv", [x_dq, "wdq", bias], ["c1d"],
+                    strides=[1], pads=[1, 1], dilations=[1],
+                )
+            )
+            b.nodes.append(helper.make_node("Relu", ["c1d"], ["c1d_relu"]))
+            y_dq = b.qdq("c1d_relu", "out", 0.035, -3)
+            model = b.finalize("X", (1, c, length), y_dq, (1, c, length))
+            onnx.checker.check_model(model)
+            x_fp = rng.uniform(-0.8, 0.8, size=(1, c, length)).astype(np.float32)
+            cls._write_sym_fixture(
+                sym_dir, f"ncl{length}", model, cfg_cnn, x_fp, is_ncl=True
+            )
 
     def _tools(self) -> tuple[str, str, str]:
         cc = shutil.which(os.environ.get("CC", "gcc") or "gcc")
@@ -1317,6 +1780,67 @@ class TestAdapterRawLogicalLayout(unittest.TestCase):
         )
         self.assertIn(
             "ALLOC ET_FP32_LOGICAL_IN_OUT new_count=0 new_bytes=0 heap_count=0 heap_bytes=0 pm_count=0",
+            run.stdout,
+        )
+
+    def test_04_et_channels_last_symmetric_nchw_ncl_0ulp(self) -> None:
+        _, cxx, inc_dir = self._tools()
+        et_dir = _REPO_ROOT / "adapters" / "executorch"
+        et_src, et_src_link, et_exec_lib, et_core_lib, et_cmake_include = self._et_artifacts()
+        work = self._work / "et_layout_sym"
+        work.mkdir(parents=True, exist_ok=True)
+        src = _shot(work, "probe_et_layout_sym.cpp", _ET_SYMMETRIC_PROBE_CPP)
+        bin_path = work / "probe_et_layout_sym"
+        comp = _run([
+            cxx, "-std=c++17", "-O2", "-g",
+            "-fno-exceptions", "-fno-rtti",
+            "-DEXECUTORCH_HEADER_AVAILABLE",
+            "-DC10_USING_CUSTOM_GENERATED_MACROS",
+            "-DET_LOG_ENABLED=0",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{inc_dir}", f"-I{et_dir}",
+            "-isystem", str(et_src_link),
+            "-isystem", str(et_src / "runtime" / "core" / "portable_type" / "c10"),
+            "-isystem", str(et_cmake_include),
+            str(src), str(self._helper_obj),
+            str(et_dir / "litenpu_et_backend.cpp"),
+            "-Wl,--whole-archive",
+            str(et_exec_lib), str(self._driver),
+            "-Wl,--no-whole-archive",
+            str(et_core_lib),
+            "-Wl,--wrap=litenpu_context_run",
+            "-pthread", "-lm", "-o", str(bin_path),
+        ], timeout=180)
+        self.assertEqual(comp.returncode, 0, f"ET symmetric layout probe compile failed:\n{comp.stderr}")
+        run = _run([
+            str(bin_path),
+            str(self._sym_dir),
+            str(self._pkg_path),
+            str(self._in_fp_cl_path),
+            str(self._ref_fp_cl_path),
+        ], timeout=120)
+        self.assertEqual(run.returncode, 0, f"ET symmetric layout probe failed:\n{run.stdout}\n{run.stderr}")
+        self.assertIn("PASS ET_ADAPTER_CHANNELS_LAST_SYMMETRIC", run.stdout)
+        for prefix, xform in (("nchw4", 1), ("nchw2", 1), ("ncl4", 2), ("ncl2", 2)):
+            self.assertIn(
+                f"CASE {prefix}_cl_i8 in_layout=0 out_layout=0 "
+                "in_xform=0 out_xform=0 in_quant=0 out_quant=0 in_staging=0 out_staging=0",
+                run.stdout,
+            )
+            self.assertIn(
+                f"CASE {prefix}_cl_fp32 in_layout=3 out_layout=3 "
+                "in_xform=0 out_xform=0 in_quant=1 out_quant=1 in_staging=1 out_staging=1",
+                run.stdout,
+            )
+            self.assertIn(
+                f"CASE {prefix}_logical_fp32 in_layout=4 out_layout=4 "
+                f"in_xform={xform} out_xform={xform} in_quant=1 out_quant=1 "
+                "in_staging=1 out_staging=1",
+                run.stdout,
+            )
+        self.assertIn(
+            "CASE nonsym_cl_fp32 in_layout=3 out_layout=3 "
+            "in_xform=0 out_xform=0 in_quant=1 out_quant=1 in_staging=1 out_staging=1",
             run.stdout,
         )
 

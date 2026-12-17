@@ -22,8 +22,19 @@
 
 #define LITENPU_ORT_STACK_IO 16u
 #define LITENPU_ORT_ERR_CAP  256u
-/* Bound idle pooled contexts retained per kernel; excess slots are reclaimed on return. */
-#define LITENPU_ORT_MAX_IDLE_SLOTS 4u
+/* LITENPU_ORT_MAX_IDLE_SLOTS (4u) bounds idle pooled contexts retained per kernel;
+ * excess slots are reclaimed on return (defined in the public adapter header). */
+
+#if defined(__GNUC__) || defined(__clang__)
+#define LITENPU_ORT_TLS __thread
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define LITENPU_ORT_TLS _Thread_local
+#else
+#define LITENPU_ORT_TLS
+#endif
+
+/* Per-thread snapshot returned by litenpu_ort_custom_op_last_error (no allocation). */
+static LITENPU_ORT_TLS char g_ort_last_error_snapshot[LITENPU_ORT_ERR_CAP];
 
 typedef struct litenpu_ort_out_shape {
     int64_t dims[4];
@@ -1018,10 +1029,21 @@ void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel)
 
 const char *litenpu_ort_custom_op_last_error(const litenpu_ort_kernel_t *kernel)
 {
+    litenpu_ort_kernel_t *k = (litenpu_ort_kernel_t *)(uintptr_t)kernel;
+
     if (kernel == NULL) {
         return "NULL ORT kernel";
     }
-    return kernel->last_error;
+    if (k->mu_init) {
+        pthread_mutex_lock(&k->mu);
+        memcpy(g_ort_last_error_snapshot, k->last_error, sizeof(g_ort_last_error_snapshot));
+        g_ort_last_error_snapshot[sizeof(g_ort_last_error_snapshot) - 1u] = '\0';
+        pthread_mutex_unlock(&k->mu);
+    } else {
+        memcpy(g_ort_last_error_snapshot, k->last_error, sizeof(g_ort_last_error_snapshot));
+        g_ort_last_error_snapshot[sizeof(g_ort_last_error_snapshot) - 1u] = '\0';
+    }
+    return g_ort_last_error_snapshot;
 }
 
 uint32_t litenpu_ort_custom_op_num_inputs(const litenpu_ort_kernel_t *kernel)
@@ -1032,6 +1054,20 @@ uint32_t litenpu_ort_custom_op_num_inputs(const litenpu_ort_kernel_t *kernel)
 uint32_t litenpu_ort_custom_op_num_outputs(const litenpu_ort_kernel_t *kernel)
 {
     return (kernel != NULL) ? kernel->num_outputs : 0u;
+}
+
+uint32_t litenpu_ort_custom_op_idle_slots(const litenpu_ort_kernel_t *kernel)
+{
+    litenpu_ort_kernel_t *k = (litenpu_ort_kernel_t *)(uintptr_t)kernel;
+    uint32_t idle;
+
+    if (kernel == NULL || !k->mu_init) {
+        return 0u;
+    }
+    pthread_mutex_lock(&k->mu);
+    idle = k->idle_slots;
+    pthread_mutex_unlock(&k->mu);
+    return idle;
 }
 
 /* ORT C API CustomOp Descriptor & Registration ------------------------------------------------- */
@@ -1501,17 +1537,30 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
     }
     api = k->ort_api;
     if (context == NULL) {
+        ort_write_kernel_error(k, "NULL OrtKernelContext");
         return ort_make_status(api, ORT_INVALID_ARGUMENT, "NULL OrtKernelContext");
     }
     err_msg[0] = '\0';
 
     st = api->KernelContext_GetInputCount(context, &num_in);
     if (st != NULL) {
+        const char *api_msg = (api->GetErrorMessage != NULL) ? api->GetErrorMessage(st) : NULL;
+        ort_write_kernel_error(
+            k,
+            (api_msg != NULL && api_msg[0] != '\0')
+                ? api_msg
+                : "KernelContext_GetInputCount failed");
         return st;
     }
     if (api->KernelContext_GetOutputCount != NULL) {
         st = api->KernelContext_GetOutputCount(context, &num_out);
         if (st != NULL) {
+            const char *api_msg = (api->GetErrorMessage != NULL) ? api->GetErrorMessage(st) : NULL;
+            ort_write_kernel_error(
+                k,
+                (api_msg != NULL && api_msg[0] != '\0')
+                    ? api_msg
+                    : "KernelContext_GetOutputCount failed");
             return st;
         }
     } else {
