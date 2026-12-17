@@ -684,7 +684,14 @@ layout transforms are fused-quantized and re-laid-out in one pass into staging b
 `lp_layout_quantize_f32_strided()` (ties-to-even rounding and saturation clamped identically to
 the CPU quantizer; trailing FP32 input temp removed). Contiguous `NONE` FP32 input quantization
 retains the direct single-pass path; the v6 prepack input path already fused layout+quant+channel
-padding. On the output side, `litenpu_session_io.c::sess_unpack_output_view()` fuses FP32
+padding (`lp_layout_prepack_view_u8()`) and session bindings write the prepack result directly into
+runner workspace input storage (no intermediate staging write + workspace copy; arities above 32
+keep the legacy staging fallback). An additive native prepacked-storage caller-BO form is also
+accepted for v6 prepack inputs: a contiguous `RAW` view whose element count equals the
+`V6IoRecord` `storage_bytes` on a 64B-aligned BO is validated (dtype/layout/strides/BO bounds)
+and bound/copied as prepacked storage without re-running prepack; when direct-IO eligible it
+binds with zero input copy passes, while explicit logical `LOGICAL`/`NCHW`/`NCL`/logical-sized
+`RAW` views keep the existing prepack/quantization path. On the output side, `litenpu_session_io.c::sess_unpack_output_view()` fuses FP32
 dequantization with strided/layout-transformed unpack into the caller view via
 `lp_layout_dequantize_f32_strided()` (contiguous `NONE` FP32 outputs remain a direct
 `litenpu_cpu_dequantize_f32()` pass; non-FP32 strided/layout outputs use the layout/strided

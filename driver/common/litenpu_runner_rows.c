@@ -397,3 +397,61 @@ void litenpu_drv_prepack_rows_u8(
     (void)lp_layout_prepack_rows_u8(src, dst, rows, logical_ch,
                                     row_stride, pad_value);
 }
+
+int ltr_prepack_input_apply(
+    const litenpu_runner_prepack_binding_t *binding,
+    const litenpu_io_info_t                *info,
+    uint32_t                                rows,
+    uint32_t                                channels,
+    const uint8_t                          *src_base,
+    uint8_t                                *dst)
+{
+    const litenpu_tensor_view_t *src_view;
+    lp_prepack_view_t            pv;
+    uint64_t                     need;
+    uint32_t                     xform;
+
+    if (binding == NULL || info == NULL || src_base == NULL || dst == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if ((binding->flags & LITENPU_RUNNER_PREPACK_VIEW) == 0u ||
+        binding->view == NULL ||
+        (binding->flags & ~LITENPU_RUNNER_PREPACK_KNOWN_MASK) != 0u ||
+        (binding->flags & LITENPU_RUNNER_PREPACK_STORAGE) != 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (info->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC ||
+        (info->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+         info->dtype != (uint8_t)LITENPU_DTYPE_UINT8)) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+    need = (uint64_t)rows * (uint64_t)info->row_stride_bytes;
+    if (rows == 0u || channels == 0u || need != (uint64_t)binding->storage_bytes) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+    xform = (binding->flags & LITENPU_RUNNER_PREPACK_XFORM_MASK) >>
+            LITENPU_RUNNER_PREPACK_XFORM_SHIFT;
+    if (xform > (uint32_t)LP_LAYOUT_XFORM_NCL_NLC) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    src_view = (const litenpu_tensor_view_t *)binding->view;
+    litenpu_drv_memzero(&pv, sizeof(pv));
+    pv.shape            = src_view->shape;
+    pv.byte_strides     = src_view->byte_strides;
+    pv.rows             = rows;
+    pv.channels         = channels;
+    pv.row_stride_bytes = info->row_stride_bytes;
+    pv.src_elem_bytes   = binding->src_elem_bytes;
+    pv.ndim             = src_view->ndim;
+    pv.prepack_kind     = info->prepack_kind;
+    pv.dst_dtype        = info->dtype;
+    pv.pad_value        = info->prepack_pad_value;
+    pv.layout_xform     = (uint8_t)xform;
+    pv.needs_quant      = ((binding->flags & LITENPU_RUNNER_PREPACK_NEEDS_QUANT) != 0u)
+                              ? 1u : 0u;
+    pv.is_contiguous    = ((binding->flags & LITENPU_RUNNER_PREPACK_CONTIG) != 0u)
+                              ? 1u : 0u;
+    pv.scale            = binding->scale;
+    pv.zero_point       = binding->zero_point;
+    return lp_layout_prepack_view_u8(&pv, src_base, dst, need);
+}

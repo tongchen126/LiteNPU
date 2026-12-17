@@ -84,6 +84,30 @@ typedef struct {
     litenpu_bo_t *bo_opt; /* Optional zero-copy BO; if non-NULL & aligned, used directly */
 } litenpu_runner_in_t;
 
+/* Internal session -> runner prepack side-channel (kept out of public descriptor structs so
+ * warm direct-IO callers pay zero layout growth and uninitialised legacy padding is harmless). */
+#define LITENPU_RUNNER_PREPACK_VIEW          (1u << 0)
+#define LITENPU_RUNNER_PREPACK_STORAGE       (1u << 1)
+#define LITENPU_RUNNER_PREPACK_NEEDS_QUANT   (1u << 2)
+#define LITENPU_RUNNER_PREPACK_CONTIG        (1u << 3)
+#define LITENPU_RUNNER_PREPACK_XFORM_SHIFT   4u
+#define LITENPU_RUNNER_PREPACK_XFORM_MASK    (3u << 4)
+#define LITENPU_RUNNER_PREPACK_KNOWN_MASK    (LITENPU_RUNNER_PREPACK_VIEW | \
+                                              LITENPU_RUNNER_PREPACK_STORAGE | \
+                                              LITENPU_RUNNER_PREPACK_NEEDS_QUANT | \
+                                              LITENPU_RUNNER_PREPACK_CONTIG | \
+                                              LITENPU_RUNNER_PREPACK_XFORM_MASK)
+
+typedef struct {
+    const void    *view;           /* `const litenpu_tensor_view_t *` for PREPACK_VIEW */
+    const uint8_t *src;            /* Resolved host source base for fused prepack */
+    uint32_t       storage_bytes;  /* Internal padded storage bytes */
+    uint32_t       flags;          /* LITENPU_RUNNER_PREPACK_* */
+    uint32_t       src_elem_bytes; /* Logical source element bytes */
+    float          scale;          /* Effective FP32->INT8/UINT8 scale */
+    int32_t        zero_point;     /* Effective FP32->INT8/UINT8 zero point */
+} litenpu_runner_prepack_binding_t;
+
 typedef struct {
     void         *data;
     uint32_t      byte_size;
@@ -220,6 +244,16 @@ int      litenpu_runner_run_multi_flags(
     uint32_t                   flags,
     litenpu_run_stats_t       *stats_out);
 
+int      ltr_runner_run_multi_flags_ex(
+    litenpu_runner_t                         *runner,
+    const litenpu_runner_in_t                *inputs,
+    const litenpu_runner_prepack_binding_t   *prepack_bindings,
+    uint32_t                                  num_inputs,
+    litenpu_runner_out_t                     *outputs,
+    uint32_t                                  num_outputs,
+    uint32_t                                  flags,
+    litenpu_run_stats_t                      *stats_out);
+
 int      litenpu_runner_run(
     litenpu_runner_t    *runner,
     const void          *in_data,
@@ -255,6 +289,17 @@ int      litenpu_runner_prepare_async(
     uint32_t                   flags,
     litenpu_runner_async_t    *req_out);
 
+int      ltr_runner_prepare_async_ex(
+    litenpu_runner_t                         *runner,
+    uint32_t                                  slot_idx,
+    const litenpu_runner_in_t                *inputs,
+    const litenpu_runner_prepack_binding_t   *prepack_bindings,
+    uint32_t                                  num_inputs,
+    litenpu_runner_out_t                     *outputs,
+    uint32_t                                  num_outputs,
+    uint32_t                                  flags,
+    litenpu_runner_async_t                   *req_out);
+
 /*
  * Internal kernel-graph cache helpers used by the session batch kernel path.
  * `commit_active` transfers a handle created on `runner->active_graph` (e.g. by
@@ -286,6 +331,17 @@ int      litenpu_runner_prepare_batch_item(
     uint32_t                   num_outputs,
     uint32_t                   flags,
     litenpu_runner_async_t    *req_out);
+
+int      ltr_runner_prepare_batch_item_ex(
+    litenpu_runner_t                         *runner,
+    uint32_t                                  slot_idx,
+    const litenpu_runner_in_t                *inputs,
+    const litenpu_runner_prepack_binding_t   *prepack_bindings,
+    uint32_t                                  num_inputs,
+    litenpu_runner_out_t                     *outputs,
+    uint32_t                                  num_outputs,
+    uint32_t                                  flags,
+    litenpu_runner_async_t                   *req_out);
 int      litenpu_runner_finish_batch_item(
     litenpu_runner_t    *runner,
     uint32_t             slot_idx,
@@ -316,6 +372,17 @@ int      litenpu_runner_submit_async(
     uint32_t                   num_outputs,
     uint32_t                   flags,
     litenpu_runner_async_t    *req_out);
+
+int      ltr_runner_submit_async_ex(
+    litenpu_runner_t                         *runner,
+    uint32_t                                  slot_idx,
+    const litenpu_runner_in_t                *inputs,
+    const litenpu_runner_prepack_binding_t   *prepack_bindings,
+    uint32_t                                  num_inputs,
+    litenpu_runner_out_t                     *outputs,
+    uint32_t                                  num_outputs,
+    uint32_t                                  flags,
+    litenpu_runner_async_t                   *req_out);
 
 int      litenpu_runner_poll_async(
     litenpu_runner_t       *runner,

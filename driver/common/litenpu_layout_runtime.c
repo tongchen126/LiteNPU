@@ -389,6 +389,107 @@ int lp_layout_io_storage_bytes(
     return LITENPU_OK;
 }
 
+static void lrt_bulk_fill_u8(uint8_t *dst, uint8_t value, size_t count)
+{
+    size_t    i = 0u;
+    size_t    w = sizeof(uintptr_t);
+    uintptr_t a;
+    uintptr_t word;
+
+    if (dst == NULL || count == 0u) {
+        return;
+    }
+    a = (uintptr_t)dst;
+    word = (uintptr_t)value * ((~(uintptr_t)0u) / (uintptr_t)0xFFu);
+    while (i < count && ((a + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
+        dst[i] = value;
+        ++i;
+    }
+    while ((count - i) >= w) {
+        *(uintptr_t *)(void *)(dst + i) = word;
+        i += w;
+    }
+    while (i < count) {
+        dst[i] = value;
+        ++i;
+    }
+}
+
+static void lrt_bulk_copy_fwd_u8(uint8_t *dst, const uint8_t *src, size_t count)
+{
+    uintptr_t da = (uintptr_t)dst;
+    uintptr_t sa = (uintptr_t)src;
+    size_t    i = 0u;
+    size_t    w = sizeof(uintptr_t);
+
+    if (((da ^ sa) & (uintptr_t)(w - 1u)) == 0u) {
+        while (i < count && ((da + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
+            dst[i] = src[i];
+            ++i;
+        }
+        while ((count - i) >= w) {
+            uintptr_t v = *(const uintptr_t *)(const void *)(src + i);
+            *(uintptr_t *)(void *)(dst + i) = v;
+            i += w;
+        }
+    }
+    while (i < count) {
+        dst[i] = src[i];
+        ++i;
+    }
+}
+
+static void lrt_bulk_copy_bwd_u8(uint8_t *dst, const uint8_t *src, size_t count)
+{
+    uintptr_t da = (uintptr_t)dst;
+    uintptr_t sa = (uintptr_t)src;
+    size_t    i = count;
+    size_t    w = sizeof(uintptr_t);
+
+    if (((da ^ sa) & (uintptr_t)(w - 1u)) == 0u) {
+        while (i > 0u && ((da + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
+            --i;
+            dst[i] = src[i];
+        }
+        while (i >= w) {
+            uintptr_t v;
+            i -= w;
+            v = *(const uintptr_t *)(const void *)(src + i);
+            *(uintptr_t *)(void *)(dst + i) = v;
+        }
+    }
+    while (i > 0u) {
+        --i;
+        dst[i] = src[i];
+    }
+}
+
+static void lrt_bulk_move_u8(uint8_t *dst, const uint8_t *src, size_t count)
+{
+    uintptr_t da;
+    uintptr_t sa;
+    size_t    i;
+
+    if (dst == src || count == 0u) {
+        return;
+    }
+    da = (uintptr_t)dst;
+    sa = (uintptr_t)src;
+    if (da > sa && ((da - sa) < (uintptr_t)count)) {
+        for (i = count; i > 0u; --i) {
+            dst[i - 1u] = src[i - 1u];
+        }
+        return;
+    }
+    if (da < sa && ((sa - da) < (uintptr_t)count)) {
+        for (i = 0u; i < count; ++i) {
+            dst[i] = src[i];
+        }
+        return;
+    }
+    lrt_bulk_copy_fwd_u8(dst, src, count);
+}
+
 int lp_layout_prepack_rows_u8(
     const uint8_t *src,
     uint8_t       *dst,
@@ -402,6 +503,8 @@ int lp_layout_prepack_rows_u8(
     uint32_t  ri;
     uint64_t  s_span;
     uint64_t  d_span;
+    uint64_t  s_end;
+    uint64_t  d_end;
 
     if (src == NULL || dst == NULL) {
         return LITENPU_ERR_NULL_PTR;
@@ -417,19 +520,36 @@ int lp_layout_prepack_rows_u8(
     }
     s_base = (uintptr_t)src;
     d_base = (uintptr_t)dst;
+    s_end  = (uint64_t)s_base + s_span;
+    d_end  = (uint64_t)d_base + d_span;
+    if (s_end < (uint64_t)s_base || d_end < (uint64_t)d_base) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (s_end <= (uint64_t)d_base || d_end <= (uint64_t)s_base) {
+        /* Overlap-free fast path: copy each logical row and fill its trailing
+         * pad in one forward row-major pass. */
+        for (ri = 0u; ri < rows; ++ri) {
+            size_t s_off = (size_t)ri * (size_t)logical_ch;
+            size_t d_off = (size_t)ri * (size_t)row_stride;
+            lrt_bulk_copy_fwd_u8(dst + d_off, src + s_off,
+                                 (size_t)logical_ch);
+            if (row_stride > logical_ch) {
+                lrt_bulk_fill_u8(dst + d_off + logical_ch, pad_value,
+                                 (size_t)(row_stride - logical_ch));
+            }
+        }
+        return LITENPU_OK;
+    }
     for (ri = 0u; ri < rows; ++ri) {
         size_t    s_off = (size_t)ri * (size_t)logical_ch;
         size_t    d_off = (size_t)ri * (size_t)row_stride;
         uintptr_t s_row = s_base + (uintptr_t)s_off;
         uintptr_t d_row = d_base + (uintptr_t)d_off;
-        uint32_t  k;
         if (d_row > s_row) {
             break;
         }
         if (d_row != s_row) {
-            for (k = 0u; k < logical_ch; ++k) {
-                dst[d_off + k] = src[s_off + k];
-            }
+            lrt_bulk_move_u8(dst + d_off, src + s_off, (size_t)logical_ch);
         }
     }
     for (ri = rows; ri > 0u; --ri) {
@@ -438,24 +558,366 @@ int lp_layout_prepack_rows_u8(
         size_t    d_off = (size_t)r * (size_t)row_stride;
         uintptr_t s_row = s_base + (uintptr_t)s_off;
         uintptr_t d_row = d_base + (uintptr_t)d_off;
-        uint32_t  k;
         if (d_row <= s_row) {
             break;
         }
-        for (k = logical_ch; k > 0u; --k) {
-            dst[d_off + k - 1u] = src[s_off + k - 1u];
-        }
+        lrt_bulk_copy_bwd_u8(dst + d_off, src + s_off, (size_t)logical_ch);
     }
     if (row_stride > logical_ch) {
         for (ri = 0u; ri < rows; ++ri) {
-            size_t   d_off = (size_t)ri * (size_t)row_stride;
-            uint32_t k;
-            for (k = logical_ch; k < row_stride; ++k) {
-                dst[d_off + k] = pad_value;
-            }
+            size_t d_off = (size_t)ri * (size_t)row_stride;
+            lrt_bulk_fill_u8(dst + d_off + logical_ch, pad_value,
+                             (size_t)(row_stride - logical_ch));
         }
     }
     return LITENPU_OK;
+}
+
+static float lrt_prepack_ld_f32(const uint8_t *p)
+{
+    union {
+        uint32_t u;
+        float    f;
+    } v;
+    v.u = lp_ld32(p);
+    return v.f;
+}
+
+static void lrt_prepack_write_elem(
+    uint8_t       *dst_row,
+    uint32_t       dst_c,
+    const uint8_t *src_p,
+    uint32_t       src_elem_b,
+    uint8_t        dst_dtype,
+    bool           needs_quant,
+    float          scale,
+    int32_t        zp)
+{
+    if (needs_quant) {
+        float x = lrt_prepack_ld_f32(src_p);
+        dst_row[dst_c] = lp_layout_quantize_f32_scalar(x, scale, zp, dst_dtype);
+    } else if (src_elem_b == 1u) {
+        dst_row[dst_c] = src_p[0];
+    } else {
+        uint32_t b;
+        for (b = 0u; b < src_elem_b; ++b) {
+            dst_row[dst_c + b] = src_p[b];
+        }
+    }
+}
+
+int lp_layout_prepack_view_u8(
+    const lp_prepack_view_t *view,
+    const uint8_t           *src,
+    uint8_t                 *dst,
+    uint64_t                 dst_bytes)
+{
+    uint32_t rows;
+    uint32_t ch;
+    uint32_t rs;
+    uint32_t pad;
+    uint32_t src_eb;
+    uint8_t  dst_dt;
+    bool     needs_quant;
+    float    scale;
+    int32_t  zp;
+    uint64_t need;
+    uint64_t span64;
+    uint32_t r;
+
+    if (view == NULL || src == NULL || dst == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (view->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC ||
+        (view->dst_dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+         view->dst_dtype != (uint8_t)LITENPU_DTYPE_UINT8)) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+    rows = view->rows;
+    ch   = view->channels;
+    rs   = view->row_stride_bytes;
+    pad  = view->pad_value;
+    src_eb = view->src_elem_bytes;
+    dst_dt = view->dst_dtype;
+    needs_quant = (view->needs_quant != 0u);
+    scale = view->scale;
+    zp    = view->zero_point;
+    if (rows == 0u || ch == 0u || rs < ch || src_eb == 0u) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+    if (needs_quant) {
+        if (src_eb != 4u || !lp_layout_f32_scale_valid(scale)) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+    } else if (src_eb != 1u) {
+        return LITENPU_ERR_BAD_ABI;
+    }
+    if (lrt_mul_u32_to_u64(rows, rs, &need) != LITENPU_OK ||
+        need > dst_bytes || need > (uint64_t)(~(size_t)0)) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (lrt_mul_u32_to_u64(rows, ch, &span64) != LITENPU_OK ||
+        (!needs_quant && span64 > (uint64_t)(~(size_t)0)) ||
+        (needs_quant &&
+         (span64 > ((uint64_t)(~(size_t)0) >> 2u)))) {
+        return LITENPU_ERR_BOUNDS;
+    }
+
+    if (view->layout_xform == (uint8_t)LP_LAYOUT_XFORM_NONE) {
+        if (view->is_contiguous != 0u) {
+            if (!needs_quant) {
+                return lp_layout_prepack_rows_u8(src, dst, rows, ch, rs,
+                                                 (uint8_t)pad);
+            }
+            for (r = 0u; r < rows; ++r) {
+                const uint8_t *srow = src + (size_t)r * (size_t)ch * 4u;
+                uint8_t       *drow = dst + (size_t)r * (size_t)rs;
+                uint32_t       c;
+                for (c = 0u; c < ch; ++c) {
+                    float x = lrt_prepack_ld_f32(srow + (size_t)c * 4u);
+                    drow[c] = lp_layout_quantize_f32_scalar(x, scale, zp,
+                                                            dst_dt);
+                }
+                if (rs > ch) {
+                    lrt_bulk_fill_u8(drow + ch, (uint8_t)pad,
+                                     (size_t)(rs - ch));
+                }
+            }
+            return LITENPU_OK;
+        }
+        {
+            const int64_t *shape = view->shape;
+            const int64_t *strides = view->byte_strides;
+            int64_t        idx[LP_MAX_DIMS];
+            uint32_t       ndim = view->ndim;
+            uint32_t       r2;
+            uint32_t       c2;
+            uint32_t       d;
+
+            if (shape == NULL || strides == NULL ||
+                ndim == 0u || ndim > (uint32_t)LP_MAX_DIMS) {
+                return LITENPU_ERR_INVALID_ARG;
+            }
+            for (d = 0u; d < ndim; ++d) {
+                if (shape[d] <= 0 || strides[d] < 0) {
+                    return LITENPU_ERR_INVALID_ARG;
+                }
+                idx[d] = 0;
+            }
+            for (r2 = 0u; r2 < rows; ++r2) {
+                uint8_t *drow = dst + (size_t)r2 * (size_t)rs;
+                for (c2 = 0u; c2 < ch; ++c2) {
+                    uint64_t off = 0ULL;
+                    for (d = 0u; d < ndim; ++d) {
+                        off += (uint64_t)idx[d] *
+                               (uint64_t)strides[d];
+                    }
+                    lrt_prepack_write_elem(drow, c2,
+                                           src + (size_t)off,
+                                           src_eb, dst_dt, needs_quant,
+                                           scale, zp);
+                    for (d = ndim; d > 0u; --d) {
+                        uint32_t ax = d - 1u;
+                        idx[ax] += 1;
+                        if (idx[ax] < shape[ax]) {
+                            break;
+                        }
+                        idx[ax] = 0;
+                    }
+                }
+                if (rs > ch) {
+                    lrt_bulk_fill_u8(drow + ch, (uint8_t)pad,
+                                     (size_t)(rs - ch));
+                }
+            }
+        }
+        return LITENPU_OK;
+    }
+    if (view->layout_xform == (uint8_t)LP_LAYOUT_XFORM_NCHW_NHWC) {
+        const int64_t *shape = view->shape;
+        const int64_t *strides = view->byte_strides;
+        uint64_t       n_dim;
+        uint64_t       c_dim;
+        uint64_t       h_dim;
+        uint64_t       w_dim;
+        uint64_t       s0 = 0ULL;
+        uint64_t       s1 = 0ULL;
+        uint64_t       s2 = 0ULL;
+        uint64_t       s3 = 0ULL;
+        uint64_t       prod = 0ULL;
+        uint64_t       max_off = 0ULL;
+        uint64_t       tmp = 0ULL;
+        size_t         n;
+        size_t         h;
+        size_t         w;
+        uint64_t       rows64 = (uint64_t)rows;
+
+        if (shape == NULL || strides == NULL) {
+            return LITENPU_ERR_NULL_PTR;
+        }
+        if (shape[0] <= 0 || shape[1] <= 0 || shape[2] <= 0 ||
+            shape[3] <= 0 || strides[0] < 0 || strides[1] < 0 ||
+            strides[2] < 0 || strides[3] < 0) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        n_dim = (uint64_t)shape[0];
+        c_dim = (uint64_t)shape[1];
+        h_dim = (uint64_t)shape[2];
+        w_dim = (uint64_t)shape[3];
+        if (c_dim != (uint64_t)ch) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        {
+            bool all_zero = (strides[0] == 0 && strides[1] == 0 &&
+                             strides[2] == 0 && strides[3] == 0);
+            if (all_zero) {
+                s3 = (uint64_t)src_eb;
+                if (lrt_mul_u64(w_dim, s3, &s2) != LITENPU_OK ||
+                    lrt_mul_u64(h_dim, s2, &s1) != LITENPU_OK ||
+                    lrt_mul_u64(c_dim, s1, &s0) != LITENPU_OK) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            } else {
+                s3 = (uint64_t)strides[3];
+                s2 = (uint64_t)strides[2];
+                s1 = (uint64_t)strides[1];
+                s0 = (uint64_t)strides[0];
+            }
+        }
+        if (lrt_mul_u64(n_dim, h_dim, &prod) != LITENPU_OK ||
+            lrt_mul_u64(prod, w_dim, &prod) != LITENPU_OK ||
+            prod != rows64) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        max_off = 0ULL;
+        if (lrt_mul_u64(n_dim - 1ULL, s0, &tmp) != LITENPU_OK ||
+            lrt_add_u64(max_off, tmp, &max_off) != LITENPU_OK ||
+            lrt_mul_u64(h_dim - 1ULL, s2, &tmp) != LITENPU_OK ||
+            lrt_add_u64(max_off, tmp, &max_off) != LITENPU_OK ||
+            lrt_mul_u64(w_dim - 1ULL, s3, &tmp) != LITENPU_OK ||
+            lrt_add_u64(max_off, tmp, &max_off) != LITENPU_OK ||
+            lrt_mul_u64(c_dim - 1ULL, s1, &tmp) != LITENPU_OK ||
+            lrt_add_u64(max_off, tmp, &max_off) != LITENPU_OK ||
+            max_off > (uint64_t)(~(size_t)0)) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        r = 0u;
+        for (n = 0u; n < (size_t)n_dim; ++n) {
+            uint64_t off_n = (uint64_t)n * s0;
+            for (h = 0u; h < (size_t)h_dim; ++h) {
+                uint64_t off_nh = off_n + (uint64_t)h * s2;
+                for (w = 0u; w < (size_t)w_dim; ++w) {
+                    uint64_t       off_nhw = off_nh + (uint64_t)w * s3;
+                    uint8_t       *drow = dst + (size_t)r * (size_t)rs;
+                    const uint8_t *src_row;
+                    src_row = src + (size_t)off_nhw;
+                    if (!needs_quant && s1 == 1ULL) {
+                        lrt_bulk_copy_fwd_u8(drow, src_row, (size_t)ch);
+                    } else {
+                        uint32_t c;
+                        for (c = 0u; c < ch; ++c) {
+                            lrt_prepack_write_elem(drow, c,
+                                                   src_row + (size_t)c * (size_t)s1,
+                                                   src_eb, dst_dt, needs_quant,
+                                                   scale, zp);
+                        }
+                    }
+                    if (rs > ch) {
+                        lrt_bulk_fill_u8(drow + ch, (uint8_t)pad,
+                                         (size_t)(rs - ch));
+                    }
+                    r += 1u;
+                }
+            }
+        }
+        return (r == rows) ? LITENPU_OK : LITENPU_ERR_BOUNDS;
+    }
+    if (view->layout_xform == (uint8_t)LP_LAYOUT_XFORM_NCL_NLC) {
+        const int64_t *shape = view->shape;
+        const int64_t *strides = view->byte_strides;
+        uint64_t       n_dim;
+        uint64_t       c_dim;
+        uint64_t       l_dim;
+        uint64_t       s0 = 0ULL;
+        uint64_t       s1 = 0ULL;
+        uint64_t       s2 = 0ULL;
+        uint64_t       prod = 0ULL;
+        uint64_t       max_off = 0ULL;
+        uint64_t       tmp = 0ULL;
+        size_t         n;
+        size_t         l;
+
+        if (shape == NULL || strides == NULL) {
+            return LITENPU_ERR_NULL_PTR;
+        }
+        if (shape[0] <= 0 || shape[1] <= 0 || shape[2] <= 0 ||
+            strides[0] < 0 || strides[1] < 0 || strides[2] < 0) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
+        n_dim = (uint64_t)shape[0];
+        c_dim = (uint64_t)shape[1];
+        l_dim = (uint64_t)shape[2];
+        if (c_dim != (uint64_t)ch) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        {
+            bool all_zero = (strides[0] == 0 && strides[1] == 0 &&
+                             strides[2] == 0);
+            if (all_zero) {
+                s2 = (uint64_t)src_eb;
+                if (lrt_mul_u64(l_dim, s2, &s1) != LITENPU_OK ||
+                    lrt_mul_u64(c_dim, s1, &s0) != LITENPU_OK) {
+                    return LITENPU_ERR_BOUNDS;
+                }
+            } else {
+                s2 = (uint64_t)strides[2];
+                s1 = (uint64_t)strides[1];
+                s0 = (uint64_t)strides[0];
+            }
+        }
+        if (lrt_mul_u64(n_dim, l_dim, &prod) != LITENPU_OK ||
+            prod != (uint64_t)rows) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        max_off = 0ULL;
+        if (lrt_mul_u64(n_dim - 1ULL, s0, &tmp) != LITENPU_OK ||
+            lrt_add_u64(max_off, tmp, &max_off) != LITENPU_OK ||
+            lrt_mul_u64(l_dim - 1ULL, s2, &tmp) != LITENPU_OK ||
+            lrt_add_u64(max_off, tmp, &max_off) != LITENPU_OK ||
+            lrt_mul_u64(c_dim - 1ULL, s1, &tmp) != LITENPU_OK ||
+            lrt_add_u64(max_off, tmp, &max_off) != LITENPU_OK ||
+            max_off > (uint64_t)(~(size_t)0)) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        r = 0u;
+        for (n = 0u; n < (size_t)n_dim; ++n) {
+            uint64_t off_n = (uint64_t)n * s0;
+            for (l = 0u; l < (size_t)l_dim; ++l) {
+                uint64_t       off_nl = off_n + (uint64_t)l * s2;
+                uint8_t       *drow = dst + (size_t)r * (size_t)rs;
+                const uint8_t *src_l;
+                src_l = src + (size_t)off_nl;
+                if (!needs_quant && s1 == 1ULL) {
+                    lrt_bulk_copy_fwd_u8(drow, src_l, (size_t)ch);
+                } else {
+                    uint32_t c;
+                    for (c = 0u; c < ch; ++c) {
+                        lrt_prepack_write_elem(drow, c,
+                                               src_l + (size_t)c * (size_t)s1,
+                                               src_eb, dst_dt, needs_quant,
+                                               scale, zp);
+                    }
+                }
+                if (rs > ch) {
+                    lrt_bulk_fill_u8(drow + ch, (uint8_t)pad,
+                                     (size_t)(rs - ch));
+                }
+                r += 1u;
+            }
+        }
+        return (r == rows) ? LITENPU_OK : LITENPU_ERR_BOUNDS;
+    }
+    return LITENPU_ERR_INVALID_ARG;
 }
 
 void lp_layout_compact_rows_inplace(
@@ -1281,20 +1743,12 @@ int lp_layout_hw_scratch_group_offset(
 
 static void lrt_fill_bytes(uint8_t *dst, uint8_t value, size_t count)
 {
-    size_t i;
-
-    for (i = 0u; i < count; ++i) {
-        dst[i] = value;
-    }
+    lrt_bulk_fill_u8(dst, value, count);
 }
 
 static void lrt_copy_bytes(uint8_t *dst, const uint8_t *src, size_t count)
 {
-    size_t i;
-
-    for (i = 0u; i < count; ++i) {
-        dst[i] = src[i];
-    }
+    lrt_bulk_move_u8(dst, src, count);
 }
 
 int lp_layout_hw_input_prepass(

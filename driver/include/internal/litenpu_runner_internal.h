@@ -131,6 +131,16 @@ int ltr_copy_output_logical(
     const uint8_t          *src,
     uint8_t                *dst);
 
+/* Fused session input prepack: apply the logical view descriptor directly
+ * into the runner workspace destination using approved layout primitives. */
+int ltr_prepack_input_apply(
+    const litenpu_runner_prepack_binding_t *binding,
+    const litenpu_io_info_t                *info,
+    uint32_t                                rows,
+    uint32_t                                channels,
+    const uint8_t                          *src_base,
+    uint8_t                                *dst);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1011,6 +1011,9 @@ static int sess_run_locked(
 {
     litenpu_runner_in_t *run_ins;
     litenpu_runner_out_t *run_outs;
+    litenpu_runner_prepack_binding_t
+        prepack_bindings[LITENPU_SESSION_PREPACK_FUSE_MAX_IO];
+    bool allow_fuse = (num_in <= (uint32_t)LITENPU_SESSION_PREPACK_FUSE_MAX_IO);
     sess_io_res_t in_res_static[LITENPU_SESSION_MAX_STATIC_IO];
     sess_io_res_t out_res_static[LITENPU_SESSION_MAX_STATIC_IO];
     sess_io_res_t *in_res  = in_res_static;
@@ -1056,9 +1059,13 @@ static int sess_run_locked(
         litenpu_drv_memzero(out_res, (size_t)num_out * sizeof(sess_io_res_t));
     }
 
+    if (allow_fuse) {
+        litenpu_drv_memzero(prepack_bindings, sizeof(prepack_bindings));
+    }
     for (i = 0u; i < num_in; ++i) {
         rc = sess_prepare_input_binding(
-            sess, i, &inputs[i], &static_bump_off, &run_ins[i], &in_res[i]);
+            sess, i, &inputs[i], &static_bump_off, &run_ins[i], &in_res[i],
+            allow_fuse ? &prepack_bindings[i] : NULL, allow_fuse);
         if (rc != LITENPU_OK) {
             goto done;
         }
@@ -1072,8 +1079,9 @@ static int sess_run_locked(
         }
     }
 
-    rc = litenpu_runner_run_multi_flags(sess->runner, run_ins, num_in,
-                                        run_outs, num_out, flags, stats_out);
+    rc = ltr_runner_run_multi_flags_ex(
+        sess->runner, run_ins, allow_fuse ? prepack_bindings : NULL, num_in,
+        run_outs, num_out, flags, stats_out);
     if (rc != LITENPU_OK) {
         sess_set_error(sess, "litenpu_runner_run_multi failed", rc);
         goto done;
@@ -1180,6 +1188,9 @@ static int sess_run_async_locked(
     sess_io_res_t *keep_outs = NULL;
     litenpu_runner_in_t *run_ins;
     litenpu_runner_out_t *run_outs;
+    litenpu_runner_prepack_binding_t
+        prepack_bindings[LITENPU_SESSION_PREPACK_FUSE_MAX_IO];
+    bool allow_fuse = (num_in <= (uint32_t)LITENPU_SESSION_PREPACK_FUSE_MAX_IO);
     size_t static_bump_off = 0u;
     uint32_t nslots;
     uint32_t probe;
@@ -1365,10 +1376,18 @@ static int sess_run_async_locked(
         br->out_used     = 0u;
     }
 
+    if (allow_fuse) {
+        litenpu_drv_memzero(prepack_bindings, sizeof(prepack_bindings));
+    }
     for (i = 0u; i < num_in; ++i) {
         rc = sess_prepare_input_binding(
-            sess, i, &inputs[i], &static_bump_off, &run_ins[i], &slot->ins[i]);
-        if (rc == LITENPU_OK && batch_mode) {
+            sess, i, &inputs[i], &static_bump_off, &run_ins[i], &slot->ins[i],
+            allow_fuse ? &prepack_bindings[i] : NULL, allow_fuse);
+        if (rc == LITENPU_OK && batch_mode &&
+            !(allow_fuse &&
+              (prepack_bindings[i].flags &
+               (LITENPU_RUNNER_PREPACK_VIEW |
+                LITENPU_RUNNER_PREPACK_STORAGE)) != 0u)) {
             rc = sess_batch_rebind_input_staging(sess, &slot->ins[i], &run_ins[i]);
             if (rc == LITENPU_OK) {
                 sess_batch_release_cache_pin(&slot->ins[i]);
@@ -1405,10 +1424,11 @@ static int sess_run_async_locked(
     }
 
     if (batch_mode) {
-        rc = litenpu_runner_prepare_batch_item(
+        rc = ltr_runner_prepare_batch_item_ex(
             sess->runner,
             slot_idx,
             run_ins,
+            allow_fuse ? prepack_bindings : NULL,
             num_in,
             run_outs,
             num_out,
@@ -1416,10 +1436,11 @@ static int sess_run_async_locked(
             &slot->runner_req
         );
     } else if (prepare_only) {
-        rc = litenpu_runner_prepare_async(
+        rc = ltr_runner_prepare_async_ex(
             sess->runner,
             slot_idx,
             run_ins,
+            allow_fuse ? prepack_bindings : NULL,
             num_in,
             run_outs,
             num_out,
@@ -1427,10 +1448,11 @@ static int sess_run_async_locked(
             &slot->runner_req
         );
     } else {
-        rc = litenpu_runner_submit_async(
+        rc = ltr_runner_submit_async_ex(
             sess->runner,
             slot_idx,
             run_ins,
+            allow_fuse ? prepack_bindings : NULL,
             num_in,
             run_outs,
             num_out,
