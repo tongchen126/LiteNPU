@@ -1756,6 +1756,123 @@ static int scenario_async_multi_submit_failure(const char *pure_path)
     return HARNESS_OK;
 }
 
+/* 8c. Stale shared-handle drop + prepared retry must not leak keyless handle --------------- */
+
+static int scenario_stale_prepared_retry(const char *pure_path)
+{
+    harness_env_t e;
+    litenpu_runner_t *runner = NULL;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_runner_in_t rin;
+    litenpu_runner_out_t rout;
+    litenpu_runner_async_t req0, req1, req2, req3;
+    litenpu_submit_opts_t opts;
+    litenpu_fence_t fence;
+    uint8_t *in_buf = NULL;
+    uint8_t *out_buf = NULL;
+    int rc;
+
+    HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK,
+                  "env stale prepared retry");
+    in_buf = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+    out_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(in_buf != NULL && out_buf != NULL,
+                  "alloc stale prepared retry io");
+    memset(&rin, 0, sizeof(rin));
+    memset(&rout, 0, sizeof(rout));
+    rin.data = in_buf;
+    rin.byte_size = e.in_info.byte_size;
+    rout.data = out_buf;
+    rout.byte_size = e.out_info.byte_size;
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    rcfg.timeout_ms = 1000u;
+    rc = litenpu_runner_create(e.dev, e.pkg, e.pkg_len, &rcfg, &runner);
+    HARNESS_CHECK(rc == LITENPU_OK && runner != NULL,
+                  "stale prepared retry runner create");
+    HARNESS_CHECK(litenpu_runner_ensure_arena_slots(runner, 2u) == 2u,
+                  "stale prepared retry arena grow to 2");
+
+    /* Prepare slot 1 first: creates the shared prepared graph handle H1 while
+     * slot 0 stays idle so a failing slot-0 submit can exercise stale drop. */
+    memset(&req1, 0, sizeof(req1));
+    rc = litenpu_runner_prepare_async(runner, 1u, &rin, 1u, &rout, 1u,
+                                      0u, &req1);
+    HARNESS_CHECK(rc == LITENPU_OK && req1.active &&
+                  req1.prepared_graph != NULL,
+                  "stale prepared retry prepare slot1");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_live == 1u,
+                  "stale prepared retry shared handle created");
+
+    /* Slot-0 submit fails stale NOT_FOUND: scheduler destroys H1 and clears the
+     * slot graph handle; runner drops the prepared entry + graph refs (including
+     * prepared slot 1) without a double graph destroy. */
+    e.fc.submit_graph_fail_next_rc = LITENPU_ERR_NOT_FOUND;
+    memset(&req0, 0, sizeof(req0));
+    rc = litenpu_runner_submit_async(runner, 0u, &rin, 1u, &rout, 1u,
+                                     0u, &req0);
+    HARNESS_CHECK(rc == LITENPU_ERR_NOT_FOUND,
+                  "stale prepared retry slot0 NOT_FOUND");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_destroy == 1u &&
+                  e.fc.c.graph_live == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "stale prepared retry shared handle destroyed once");
+
+    /* Submit the still-prepared slot-1 graph directly: handle 0 is recreated as
+     * H2 and commit_prepared takes the keyless prepared-slot fallback path. */
+    litenpu_submit_opts_init_default(&opts);
+    opts.preferred_core = 0u;
+    opts.flags = (uint32_t)LITENPU_SUBMIT_FLAG_KEEP_BASES;
+    memset(&fence, 0, sizeof(fence));
+    rc = litenpu_submit_graph(e.dev, req1.prepared_graph,
+                              &req1.prepared_bindings, &opts, &fence);
+    HARNESS_CHECK(rc == LITENPU_OK, "stale prepared retry direct slot1 submit");
+    HARNESS_CHECK(e.fc.c.graph_create == 2u && e.fc.c.graph_live == 1u &&
+                  e.fc.c.submit_graph == 1u,
+                  "stale prepared retry slot1 recreated handle H2");
+    litenpu_runner_kernel_graph_commit_prepared(runner, req1.prepared_graph);
+    HARNESS_CHECK(litenpu_runner_finish_async(runner, &req1, 0ULL, 0ULL,
+                                              NULL) == LITENPU_OK,
+                  "stale prepared retry finish slot1");
+
+    /* Next prepare must preserve/destroy keyless H2 (no memzero leak). */
+    memset(&req2, 0, sizeof(req2));
+    rc = litenpu_runner_prepare_async(runner, 0u, &rin, 1u, &rout, 1u,
+                                      0u, &req2);
+    HARNESS_CHECK(rc == LITENPU_OK && req2.active,
+                  "stale prepared retry next prepare");
+    HARNESS_CHECK(e.fc.c.graph_create == 3u && e.fc.c.graph_live == 2u &&
+                  e.fc.c.graph_destroy == 1u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "stale prepared retry keyless handle retained");
+    litenpu_runner_abort_prepared_async(runner);
+
+    /* Warm prepare reuses the keyed handle with zero new graph creates. */
+    memset(&req3, 0, sizeof(req3));
+    rc = litenpu_runner_prepare_async(runner, 0u, &rin, 1u, &rout, 1u,
+                                      0u, &req3);
+    HARNESS_CHECK(rc == LITENPU_OK && req3.active,
+                  "stale prepared retry warm prepare");
+    HARNESS_CHECK(e.fc.c.graph_create == 3u && e.fc.c.graph_live == 2u &&
+                  e.fc.c.graph_destroy == 1u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "stale prepared retry warm graph_create=0 preserved");
+    litenpu_runner_abort_prepared_async(runner);
+
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+    HARNESS_CHECK(e.fc.c.graph_create == 3u && e.fc.c.graph_destroy == 3u &&
+                  e.fc.c.graph_live == 0u &&
+                  e.fc.c.graph_destroy_missing == 0u,
+                  "stale prepared retry destroy releases all handles");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u,
+                  "stale prepared retry live 0 close");
+    free(in_buf);
+    free(out_buf);
+    return HARNESS_OK;
+}
+
 /* 9. Async timeout/cancel and destroy-drain ---------------------------------------------------- */
 
 static int scenario_async_timeout_cancel(const char *pure_path)
@@ -2243,6 +2360,7 @@ int main(int argc, char **argv)
     failures += scenario_stale_sync_and_id_reuse(pure_path);
     failures += scenario_stale_async(pure_path);
     failures += scenario_async_multi_submit_failure(pure_path);
+    failures += scenario_stale_prepared_retry(pure_path);
     failures += scenario_async_timeout_cancel(pure_path);
     failures += scenario_batch_errors(pure_path, pure_bytes, pure_descs);
     failures += scenario_prepare_failure_and_partial_init(pure_path);

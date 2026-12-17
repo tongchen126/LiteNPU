@@ -538,6 +538,17 @@ static void rt_workspace_bump_sync_bind_version(litenpu_rt_workspace_t *ws)
     }
 }
 
+static void rt_workspace_bump_mutation_generation(litenpu_rt_workspace_t *ws)
+{
+    if (ws == NULL) {
+        return;
+    }
+    ws->mutation_generation += 1u;
+    if (ws->mutation_generation == 0u) {
+        ws->mutation_generation = 1u;
+    }
+}
+
 bool litenpu_rt_workspace_sync_begin(const litenpu_rt_workspace_t *ws)
 {
     litenpu_rt_workspace_t  *mws;
@@ -2655,6 +2666,7 @@ int litenpu_rt_workspace_init(
     ws->onchip_remaining_bytes = avail_after;
     rt_diag_reset(&diag);
     ws->diag = diag;
+    ws->mutation_generation = 1u;
     ws->initialized = true;
     if (eff_cfg.diag_out != NULL) {
         *eff_cfg.diag_out = diag;
@@ -3243,6 +3255,7 @@ int litenpu_rt_workspace_grow_slices(litenpu_rt_workspace_t *ws, uint32_t slices
     ws->required_bytes = ws->device_required_bytes;
     ws->sync_bind_valid = false;
     ws->sync_bind_epoch_valid = false;
+    rt_workspace_bump_mutation_generation(ws);
     if (ws->diag.code != LITENPU_OK) {
         /* Preserve the first post-commit release diagnostic if any. */
     } else {
@@ -3342,6 +3355,12 @@ void litenpu_rt_workspace_destroy(litenpu_rt_workspace_t *ws)
 const lp_load_diag_t *litenpu_rt_workspace_get_diag(const litenpu_rt_workspace_t *ws)
 {
     return (ws != NULL) ? &ws->diag : NULL;
+}
+
+uint32_t litenpu_rt_workspace_mutation_generation(
+    const litenpu_rt_workspace_t *ws)
+{
+    return (ws != NULL) ? ws->mutation_generation : 0u;
 }
 
 uint64_t litenpu_rt_workspace_required_bytes(const litenpu_rt_workspace_t *ws)

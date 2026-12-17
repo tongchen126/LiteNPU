@@ -240,6 +240,58 @@ typedef struct {
     uint32_t                      kg_entry_idx;
 } litenpu_runner_batch_item_t;
 
+/*
+ * Snapshot of the workspace roots/windows a batch synthetic slice-view cache
+ * was built from. Synthetic slice BOs embed raw root dev/host addresses,
+ * generations and shared-root parent pointers; any workspace grow/demotion/
+ * fallback change invalidates the snapshot so views are rebuilt before reuse.
+ */
+typedef struct {
+    litenpu_bo_t *slot_bo;
+    litenpu_bo_t *root;
+    const void   *host_ptr;
+    const void   *owner_dev;
+    uint64_t      dev_addr;
+    uint64_t      size_bytes;
+    uint64_t      sub_offset;
+    uint64_t      base;
+    uint64_t      stride;
+    uint64_t      item_off;
+    uint64_t      wss_bo_size;
+    uint64_t      wss_alloc;
+    uint64_t      wss_plan_size;
+    uint32_t      root_generation;
+    uint32_t      wss_bo_generation;
+    uint32_t      copies;
+    uint8_t       ms_owner_class;
+    uint8_t       ms_space_id;
+    uint8_t       ms_layout_onchip;
+    uint8_t       wss_space_id;
+    uint8_t       wss_reserved1;
+    uint8_t       wss_layout_onchip;
+    uint8_t       root_space_id;
+    uint8_t       root_partition;
+    uint8_t       root_slot_index;
+    uint8_t       shared_parent;
+    uint8_t       slice_active;
+    uint8_t       pad;
+} runner_batch_slice_slot_sig_t;
+
+typedef struct {
+    const litenpu_rt_model_t     *model;
+    const litenpu_rt_workspace_t *ws;
+    uint32_t                      ws_mutation_generation;
+    uint32_t                      slot_count;
+    uint32_t                      onchip_fallback_mask;
+    uint64_t                      onchip_fallback_slot_bytes;
+    uint64_t                      onchip_fallback_bytes;
+    uint8_t                       onchip_ddr_fallback;
+    uint8_t                       allow_onchip_ddr_fallback;
+    uint8_t                       valid;
+    uint8_t                       pad;
+    runner_batch_slice_slot_sig_t slots[LITENPU_RT_MAX_SLOTS];
+} runner_batch_slice_sig_t;
+
 typedef struct {
     uint32_t                   slices_ready;
     uint32_t                   slices_achieved;
@@ -248,6 +300,7 @@ typedef struct {
     uint8_t                   *desc_base;
     uint32_t                   in_stride;
     uint32_t                   out_stride;
+    runner_batch_slice_sig_t   slice_sig;
     litenpu_bo_t               slice_bos[LITENPU_RUNNER_BATCH_MAX_ITEMS][LITENPU_RT_MAX_SLOTS];
     litenpu_runner_batch_item_t items[LITENPU_RUNNER_BATCH_MAX_ITEMS];
 } litenpu_runner_batch_state_t;
@@ -309,6 +362,9 @@ typedef struct {
 static uint32_t runner_kg_capacity(const litenpu_runner_t *r);
 static bool     runner_has_multi_async(const litenpu_runner_t *r);
 static void     runner_async_destroy_wait_multi(litenpu_runner_t *r);
+static litenpu_runner_batch_state_t *runner_batch_state_get(litenpu_runner_t *r);
+static bool     runner_batch_any_active(const litenpu_runner_t *r);
+static void     runner_batch_invalidate_slices(litenpu_runner_t *r);
 
 /* Freestanding Host Allocation, String & Math Helpers ----------------------------------------- */
 
@@ -2183,7 +2239,7 @@ static int runner_async_ensure_slices(litenpu_runner_t *r,
     if (want <= r->async_arena_slots) {
         return runner_async_refresh_slices(r, hdr);
     }
-    if (runner_async_slot_any_active(r, hdr)) {
+    if (runner_async_slot_any_active(r, hdr) || runner_batch_any_active(r)) {
         return LITENPU_OK; /* Never grow workspace roots while DMA may use them. */
     }
     if (r->has_width64_reloc != 0u ||
@@ -2215,24 +2271,30 @@ static int runner_async_ensure_slices(litenpu_runner_t *r,
             return LITENPU_OK;
         }
     }
-    target = want;
-    while (target > r->async_arena_slots) {
-        grow_rc = litenpu_rt_workspace_grow_slices(r->ws, target);
-        if (grow_rc == LITENPU_OK) {
+    {
+        uint32_t gen_before = litenpu_rt_workspace_mutation_generation(r->ws);
+        target = want;
+        while (target > r->async_arena_slots) {
+            grow_rc = litenpu_rt_workspace_grow_slices(r->ws, target);
+            if (grow_rc == LITENPU_OK) {
+                break;
+            }
+            if (target > 2u && (target - 1u) > r->async_arena_slots) {
+                target = 2u;
+                continue;
+            }
+            target = r->async_arena_slots;
             break;
         }
-        if (target > 2u && (target - 1u) > r->async_arena_slots) {
-            target = 2u;
-            continue;
+        if (grow_rc != LITENPU_OK || target <= r->async_arena_slots) {
+            if (achieved_out != NULL) {
+                *achieved_out = r->async_arena_slots;
+            }
+            return LITENPU_OK;
         }
-        target = r->async_arena_slots;
-        break;
-    }
-    if (grow_rc != LITENPU_OK || target <= r->async_arena_slots) {
-        if (achieved_out != NULL) {
-            *achieved_out = r->async_arena_slots;
+        if (litenpu_rt_workspace_mutation_generation(r->ws) != gen_before) {
+            runner_batch_invalidate_slices(r);
         }
-        return LITENPU_OK;
     }
     r->async_arena_slots = target;
     hdr->slice_ready = 0u;
@@ -4437,6 +4499,234 @@ static void runner_batch_item_desc_ptrs(
     it->outs = (litenpu_runner_out_t *)(void *)(p + bs->in_stride);
 }
 
+static bool runner_batch_slice_slot_sig_eq(
+    const runner_batch_slice_slot_sig_t *a,
+    const runner_batch_slice_slot_sig_t *b)
+{
+    return (a->slot_bo == b->slot_bo &&
+            a->root == b->root &&
+            a->host_ptr == b->host_ptr &&
+            a->owner_dev == b->owner_dev &&
+            a->dev_addr == b->dev_addr &&
+            a->size_bytes == b->size_bytes &&
+            a->sub_offset == b->sub_offset &&
+            a->base == b->base &&
+            a->stride == b->stride &&
+            a->item_off == b->item_off &&
+            a->wss_bo_size == b->wss_bo_size &&
+            a->wss_alloc == b->wss_alloc &&
+            a->wss_plan_size == b->wss_plan_size &&
+            a->root_generation == b->root_generation &&
+            a->wss_bo_generation == b->wss_bo_generation &&
+            a->copies == b->copies &&
+            a->ms_owner_class == b->ms_owner_class &&
+            a->ms_space_id == b->ms_space_id &&
+            a->ms_layout_onchip == b->ms_layout_onchip &&
+            a->wss_space_id == b->wss_space_id &&
+            a->wss_reserved1 == b->wss_reserved1 &&
+            a->wss_layout_onchip == b->wss_layout_onchip &&
+            a->root_space_id == b->root_space_id &&
+            a->root_partition == b->root_partition &&
+            a->root_slot_index == b->root_slot_index &&
+            a->shared_parent == b->shared_parent &&
+            a->slice_active == b->slice_active);
+}
+
+static bool runner_batch_slice_sig_eq(
+    const runner_batch_slice_sig_t *a,
+    const runner_batch_slice_sig_t *b)
+{
+    uint32_t i;
+
+    if (a == NULL || b == NULL || a->valid == 0u || b->valid == 0u ||
+        a->model != b->model || a->ws != b->ws ||
+        a->ws_mutation_generation != b->ws_mutation_generation ||
+        a->slot_count != b->slot_count ||
+        a->onchip_fallback_mask != b->onchip_fallback_mask ||
+        a->onchip_fallback_slot_bytes != b->onchip_fallback_slot_bytes ||
+        a->onchip_fallback_bytes != b->onchip_fallback_bytes ||
+        a->onchip_ddr_fallback != b->onchip_ddr_fallback ||
+        a->allow_onchip_ddr_fallback != b->allow_onchip_ddr_fallback ||
+        a->slot_count > (uint32_t)LITENPU_RT_MAX_SLOTS) {
+        return false;
+    }
+    for (i = 0u; i < a->slot_count; ++i) {
+        if (!runner_batch_slice_slot_sig_eq(&a->slots[i], &b->slots[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int runner_batch_slice_sig_build(
+    const litenpu_runner_t *r,
+    runner_batch_slice_sig_t *out)
+{
+    const litenpu_rt_model_t     *rt;
+    const litenpu_rt_workspace_t *ws;
+    uint32_t                      i;
+
+    if (r == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    rt = r->rt_model;
+    ws = r->ws;
+    if (rt == NULL || ws == NULL || ws->model != rt || !ws->initialized) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (rt->slot_count > (uint32_t)LITENPU_RT_MAX_SLOTS ||
+        ws->slot_count < rt->slot_count) {
+        return LITENPU_ERR_BAD_PLAN;
+    }
+    litenpu_drv_memzero(out, sizeof(*out));
+    out->model                         = rt;
+    out->ws                            = ws;
+    out->ws_mutation_generation        =
+        litenpu_rt_workspace_mutation_generation(ws);
+    out->slot_count                    = rt->slot_count;
+    out->onchip_fallback_mask          = ws->onchip_fallback_mask;
+    out->onchip_fallback_slot_bytes    = ws->onchip_fallback_slot_bytes;
+    out->onchip_fallback_bytes         = ws->onchip_fallback_bytes;
+    out->onchip_ddr_fallback           = ws->onchip_ddr_fallback;
+    out->allow_onchip_ddr_fallback     = ws->allow_onchip_ddr_fallback;
+    for (i = 0u; i < rt->slot_count; ++i) {
+        const litenpu_rt_slot_t          *ms = litenpu_rt_model_get_slot(rt, i);
+        const litenpu_rt_slot_t          *wss = litenpu_rt_workspace_get_slot(ws, i);
+        runner_batch_slice_slot_sig_t    *s = &out->slots[i];
+        litenpu_bo_t                     *root;
+        uint64_t                          base = 0ULL;
+        uint64_t                          stride = 0ULL;
+        uint64_t                          item_off = 0ULL;
+        bool                              shared_parent = false;
+        int                               grc;
+
+        if (ms == NULL || wss == NULL) {
+            return LITENPU_ERR_BAD_PLAN;
+        }
+        s->ms_owner_class  = ms->owner_class;
+        s->ms_space_id     = ms->space_id;
+        s->ms_layout_onchip = ms->layout_onchip;
+        s->wss_space_id    = wss->space_id;
+        s->wss_reserved1   = wss->reserved1;
+        s->wss_layout_onchip = wss->layout_onchip;
+        s->wss_bo_generation = wss->bo_generation;
+        s->wss_plan_size   = wss->plan_size_bytes;
+        s->wss_bo_size     = wss->bo_size_bytes;
+        s->wss_alloc       = wss->alloc_bytes;
+        s->copies          = ms->copies;
+        s->slot_bo         = wss->bo;
+        if (litenpu_rt_owner_is_model_owned(ms->owner_class) ||
+            wss->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP ||
+            wss->plan_size_bytes == 0ULL || wss->copies == 0u) {
+            s->slice_active = 0u;
+            continue;
+        }
+        root = litenpu_rt_slot_bo(rt, ws, i);
+        if (root == NULL || root->in_use == 0u || root->host_ptr == NULL) {
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        grc = runner_ws_slice_geometry(r, i, &base, &stride,
+                                       &item_off, &shared_parent);
+        if (grc != LITENPU_OK) {
+            return grc;
+        }
+        if (shared_parent && root->is_subview != 0u && root->parent != NULL) {
+            root = root->parent;
+            if (root->in_use == 0u || root->host_ptr == NULL) {
+                return LITENPU_ERR_UNSUPPORTED_OP;
+            }
+        }
+        s->root             = root;
+        s->host_ptr         = root->host_ptr;
+        s->owner_dev        = root->owner_dev;
+        s->dev_addr         = root->dev_addr;
+        s->size_bytes       = root->size_bytes;
+        s->sub_offset       = root->sub_offset;
+        s->root_generation  = root->generation;
+        s->root_space_id    = root->space_id;
+        s->root_partition   = root->partition;
+        s->root_slot_index  = root->slot_index;
+        s->base             = base;
+        s->stride           = stride;
+        s->item_off         = item_off;
+        s->shared_parent    = shared_parent ? 1u : 0u;
+        s->slice_active     = 1u;
+    }
+    out->valid = 1u;
+    return LITENPU_OK;
+}
+
+static bool runner_batch_slices_signature_valid(
+    const litenpu_runner_t             *r,
+    const litenpu_runner_batch_state_t *bs)
+{
+    runner_batch_slice_sig_t cur;
+
+    if (r == NULL || bs == NULL || bs->slices_ready == 0u ||
+        bs->slices_achieved == 0u || bs->slice_sig.valid == 0u) {
+        return false;
+    }
+    if (runner_batch_slice_sig_build(r, &cur) != LITENPU_OK) {
+        return false;
+    }
+    return runner_batch_slice_sig_eq(&cur, &bs->slice_sig);
+}
+
+static void runner_batch_slice_state_reset(litenpu_runner_batch_state_t *bs)
+{
+    if (bs == NULL) {
+        return;
+    }
+    bs->slices_ready    = 0u;
+    bs->slices_achieved = 0u;
+    litenpu_drv_memzero(&bs->slice_sig, sizeof(bs->slice_sig));
+    litenpu_drv_memzero(bs->slice_bos, sizeof(bs->slice_bos));
+}
+
+static bool runner_batch_any_active(const litenpu_runner_t *r)
+{
+    litenpu_runner_batch_state_t *bs;
+
+    if (r == NULL) {
+        return false;
+    }
+    bs = runner_batch_state_get((litenpu_runner_t *)(uintptr_t)r);
+    return (bs != NULL && (bs->batch_active != 0u || bs->active_count != 0u));
+}
+
+static void runner_batch_invalidate_slices(litenpu_runner_t *r)
+{
+    litenpu_runner_batch_state_t *bs;
+
+    if (r == NULL) {
+        return;
+    }
+    bs = runner_batch_state_get(r);
+    if (bs == NULL || bs->batch_active != 0u || bs->active_count != 0u) {
+        return;
+    }
+    runner_batch_slice_state_reset(bs);
+}
+
+static bool runner_batch_work_active(
+    const litenpu_runner_t             *r,
+    const litenpu_runner_batch_state_t *bs)
+{
+    runner_async_hdr_t *hdr;
+
+    if (r == NULL) {
+        return true;
+    }
+    if (bs != NULL && (bs->batch_active != 0u || bs->active_count != 0u)) {
+        return true;
+    }
+    if (r->async_active || r->async_submitted) {
+        return true;
+    }
+    hdr = runner_async_state_get(r);
+    return (hdr != NULL && runner_async_slot_any_active(r, hdr));
+}
+
 static int runner_batch_build_slice_views(
     litenpu_runner_t             *r,
     litenpu_runner_batch_state_t *bs,
@@ -4455,14 +4745,18 @@ static int runner_batch_build_slice_views(
     if (want_slices > (uint32_t)LITENPU_RUNNER_BATCH_MAX_ITEMS) {
         want_slices = (uint32_t)LITENPU_RUNNER_BATCH_MAX_ITEMS;
     }
-    if (bs->slices_ready != 0u) {
-        if (bs->slices_achieved >= want_slices) {
-            return LITENPU_OK;
-        }
-    }
     if (r->ws == NULL || r->rt_model == NULL) {
         return LITENPU_ERR_INVALID_ARG;
     }
+    if (bs->slices_ready != 0u && bs->slice_sig.valid != 0u &&
+        bs->slices_achieved >= want_slices &&
+        runner_batch_slices_signature_valid(r, bs)) {
+        return LITENPU_OK;
+    }
+    if (runner_batch_work_active(r, bs)) {
+        return LITENPU_ERR_BUSY;
+    }
+    runner_batch_slice_state_reset(bs);
     rc = litenpu_rt_workspace_grow_slices(r->ws, want_slices);
     if (rc != LITENPU_OK) {
         return rc;
@@ -4472,7 +4766,6 @@ static int runner_batch_build_slice_views(
     if (rc != LITENPU_OK) {
         return rc;
     }
-    litenpu_drv_memzero(bs->slice_bos, sizeof(bs->slice_bos));
     for (i = 0u; i < r->rt_model->slot_count; ++i) {
         const litenpu_rt_slot_t *ms = litenpu_rt_model_get_slot(r->rt_model, i);
         const litenpu_rt_slot_t *wss = litenpu_rt_workspace_get_slot(r->ws, i);
@@ -4484,7 +4777,8 @@ static int runner_batch_build_slice_views(
         int                      grc;
 
         if (ms == NULL || wss == NULL) {
-            return LITENPU_ERR_BAD_PLAN;
+            rc = LITENPU_ERR_BAD_PLAN;
+            goto fail;
         }
         if (litenpu_rt_owner_is_model_owned(ms->owner_class)) {
             continue;
@@ -4496,34 +4790,44 @@ static int runner_batch_build_slice_views(
         grc = runner_ws_slice_geometry(r, i, &base, &stride,
                                        &item_off, &shared_parent);
         if (grc != LITENPU_OK) {
-            return grc;
+            rc = grc;
+            goto fail;
         }
         root = litenpu_rt_slot_bo(r->rt_model, r->ws, i);
-        if (root == NULL) {
-            return LITENPU_ERR_BAD_PLAN;
+        if (root == NULL || root->in_use == 0u) {
+            rc = LITENPU_ERR_UNSUPPORTED_OP;
+            goto fail;
         }
         if (shared_parent && root->is_subview != 0u &&
             root->parent != NULL) {
             root = root->parent;
+            if (root->in_use == 0u) {
+                rc = LITENPU_ERR_UNSUPPORTED_OP;
+                goto fail;
+            }
         }
         if (root->host_ptr == NULL) {
-            return LITENPU_ERR_UNSUPPORTED_OP;
+            rc = LITENPU_ERR_UNSUPPORTED_OP;
+            goto fail;
         }
         for (item = 0u; item < want_slices; ++item) {
             litenpu_bo_t *v = &bs->slice_bos[item][i];
             uint64_t      off;
 
             if ((uint64_t)item > (UINT64_MAX / stride)) {
-                return LITENPU_ERR_BOUNDS;
+                rc = LITENPU_ERR_BOUNDS;
+                goto fail;
             }
             off = (uint64_t)item * stride;
             if (off > (UINT64_MAX - item_off)) {
-                return LITENPU_ERR_BOUNDS;
+                rc = LITENPU_ERR_BOUNDS;
+                goto fail;
             }
             off += item_off;
             if (off > root->size_bytes ||
                 base > (root->size_bytes - off)) {
-                return LITENPU_ERR_BOUNDS;
+                rc = LITENPU_ERR_BOUNDS;
+                goto fail;
             }
             litenpu_drv_memzero(v, sizeof(*v));
             v->dev_addr    = root->dev_addr + off;
@@ -4546,9 +4850,16 @@ static int runner_batch_build_slice_views(
             v->owner_dev   = root->owner_dev;
         }
     }
+    rc = runner_batch_slice_sig_build(r, &bs->slice_sig);
+    if (rc != LITENPU_OK) {
+        goto fail;
+    }
     bs->slices_achieved = want_slices;
     bs->slices_ready    = 1u;
     return LITENPU_OK;
+fail:
+    runner_batch_slice_state_reset(bs);
+    return (rc != LITENPU_OK) ? rc : LITENPU_ERR_INVALID_ARG;
 }
 
 void litenpu_runner_batch_request_slices(litenpu_runner_t *runner, uint32_t want)
@@ -4654,6 +4965,31 @@ static void runner_kg_zero_graph_refs(
             }
         }
     }
+}
+
+static bool runner_kg_try_release_entry_handle(
+    litenpu_runner_t             *runner,
+    litenpu_kernel_graph_entry_t *e)
+{
+    uint32_t h;
+
+    if (e == NULL) {
+        return true;
+    }
+    if (e->handle == 0u) {
+        return true;
+    }
+    if (runner == NULL) {
+        return false;
+    }
+    if (runner_kg_handle_referenced(runner, e->handle, NULL)) {
+        return false;
+    }
+    h = e->handle;
+    (void)litenpu_sched_kernel_graph_release_handle(runner->dev, &e->handle);
+    runner_kg_zero_graph_refs(runner, h);
+    litenpu_drv_memzero(e, sizeof(*e));
+    return true;
 }
 
 static void runner_kg_drop_prepared_handle_no_destroy(
@@ -4798,7 +5134,7 @@ static int runner_kg_pick_prepared_slot(
     }
     for (i = 0u; i < count; ++i) {
         litenpu_kernel_graph_entry_t *e = &runner->kg_cache[base + i];
-        if (e->key_valid == 0u) {
+        if (e->key_valid == 0u && e->handle == 0u) {
             *chosen_out = base + i;
             return LITENPU_OK;
         }
@@ -4812,13 +5148,8 @@ static int runner_kg_pick_prepared_slot(
     }
     for (i = 0u; i < count; ++i) {
         litenpu_kernel_graph_entry_t *e = &runner->kg_cache[base + i];
-        if (!runner_kg_handle_referenced(runner, e->handle, NULL)) {
-            uint32_t h = e->handle;
+        if (runner_kg_try_release_entry_handle(runner, e)) {
             *chosen_out = base + i;
-            (void)litenpu_sched_kernel_graph_release_handle(runner->dev,
-                                                            &e->handle);
-            runner_kg_zero_graph_refs(runner, h);
-            litenpu_drv_memzero(e, sizeof(*e));
             return LITENPU_OK;
         }
     }
@@ -4910,6 +5241,10 @@ static int runner_kg_prepare_prepared(
         litenpu_kernel_graph_entry_t *e  = &runner->kg_cache[chosen];
         if (runner_kg_entry_key_matches(e0, &key, template_cache)) {
             uint32_t h = e0->handle;
+            if (e->handle != 0u &&
+                !runner_kg_try_release_entry_handle(runner, e)) {
+                return LITENPU_ERR_BUSY;
+            }
             litenpu_drv_memzero(e0, sizeof(*e0));
             litenpu_drv_memzero(e, sizeof(*e));
             e->key       = key;
@@ -4927,6 +5262,10 @@ static int runner_kg_prepare_prepared(
     }
     {
         litenpu_kernel_graph_entry_t *e = &runner->kg_cache[chosen];
+        if (e->handle != 0u &&
+            !runner_kg_try_release_entry_handle(runner, e)) {
+            return LITENPU_ERR_BUSY;
+        }
         litenpu_drv_memzero(e, sizeof(*e));
         e->key       = key;
         e->key_valid = 1u;
@@ -4971,6 +5310,15 @@ static int runner_kg_ensure_prepared_graph(
     if (kh == 0u) {
         runner_kg_clear_prepared_entry(runner, entry_idx);
         return LITENPU_ERR_BACKEND;
+    }
+    if (e->handle != 0u && e->handle != kh) {
+        uint32_t old = e->handle;
+        if (runner_kg_handle_referenced(runner, old, NULL)) {
+            return LITENPU_ERR_BUSY;
+        }
+        (void)litenpu_sched_kernel_graph_release_handle(runner->dev,
+                                                        &e->handle);
+        runner_kg_zero_graph_refs(runner, old);
     }
     e->handle = kh;
     return LITENPU_OK;
@@ -5044,7 +5392,17 @@ void litenpu_runner_kernel_graph_commit_prepared(
         uint32_t i;
         for (i = 0u; i < count; ++i) {
             litenpu_kernel_graph_entry_t *pe = &runner->kg_cache[base + i];
-            if (pe->key_valid == 0u && pe->handle == 0u) {
+            if (pe->key_valid != 0u) {
+                continue;
+            }
+            if (pe->handle == h) {
+                return;
+            }
+            if (pe->handle == 0u) {
+                pe->handle = h;
+                return;
+            }
+            if (runner_kg_try_release_entry_handle(runner, pe)) {
                 pe->handle = h;
                 return;
             }
@@ -6676,7 +7034,10 @@ uint32_t litenpu_runner_batch_capacity(const litenpu_runner_t *runner)
             runner_batch_state_get((litenpu_runner_t *)(uintptr_t)runner);
         if (bs != NULL && bs->slices_ready != 0u &&
             bs->slices_achieved > 0u) {
-            return bs->slices_achieved;
+            if (runner_batch_slices_signature_valid(runner, bs)) {
+                return bs->slices_achieved;
+            }
+            return (uint32_t)LITENPU_RUNNER_BATCH_MAX_ITEMS;
         }
     }
     return (uint32_t)LITENPU_RUNNER_BATCH_MAX_ITEMS;

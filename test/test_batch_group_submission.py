@@ -2855,6 +2855,431 @@ static int scenario_achieved_batch_fallback(const char *pure_path)
     return HARNESS_OK;
 }
 
+static int scenario_batch_grow_invalidation(const char *path,
+                                            uint64_t onchip_bytes,
+                                            int consume_onchip)
+{
+    env_t e;
+    litenpu_runner_cfg_t hcfg;
+    litenpu_runner_t *hold = NULL;
+    litenpu_session_t *sess = NULL;
+    litenpu_batch_item_t items[2];
+    litenpu_tensor_view_t iv[2], ov[2];
+    litenpu_async_handle_t ah;
+    uint8_t *in_buf[2] = { NULL, NULL };
+    uint8_t *out_buf[2] = { NULL, NULL };
+    uint8_t *exp_buf = NULL;
+    uint64_t pre_in_tok[2] = { 0ULL, 0ULL };
+    uint64_t pre_out_tok[2] = { 0ULL, 0ULL };
+    uint32_t pre_in_h[2] = { 0u, 0u };
+    uint32_t active_before;
+    uint32_t b;
+    uint32_t j;
+    int rc;
+
+    HARNESS_CHECK(env_setup_mode(&e, path, onchip_bytes) == LITENPU_OK,
+                  "env batch grow invalidation");
+    env_enable_transform(&e);
+    active_before = count_active_bos(&e.fc);
+    if (consume_onchip) {
+        litenpu_runner_cfg_init_default(&hcfg);
+        hcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+        hcfg.timeout_ms = 1000u;
+        HARNESS_CHECK(litenpu_runner_create_from_model(e.dev, e.model, &hcfg,
+                                                       &hold) == LITENPU_OK &&
+                      hold != NULL, "batch grow onchip holder create");
+        HARNESS_CHECK(litenpu_onchip_avail_bytes(e.dev, 0u) == 0ULL,
+                      "batch grow onchip consumed by holder");
+    }
+    exp_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(exp_buf != NULL, "batch grow exp alloc");
+    for (b = 0u; b < 2u; ++b) {
+        in_buf[b] = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+        out_buf[b] = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+        HARNESS_CHECK(in_buf[b] != NULL && out_buf[b] != NULL,
+                      "batch grow io alloc");
+        for (j = 0u; j < e.in_info.byte_size; ++j) {
+            in_buf[b][j] = (uint8_t)((b * 71u + j * 19u + 5u) & 0xFFu);
+        }
+        make_raw_view(&e.in_info, in_buf[b], &iv[b]);
+        make_raw_view(&e.out_info, out_buf[b], &ov[b]);
+        memset(&items[b], 0, sizeof(items[b]));
+        items[b].inputs = &iv[b];
+        items[b].num_in = 1u;
+        items[b].outputs = &ov[b];
+        items[b].num_out = 1u;
+    }
+    HARNESS_CHECK(sess_create(&e, &sess) == LITENPU_OK && sess != NULL,
+                  "batch grow session create");
+    metrics_reset(&e.fc);
+
+    /* 1. Initial batch2 grows workspace slices 1 -> 2 and caches slice views. */
+    for (b = 0u; b < 2u; ++b) {
+        memset(out_buf[b], 0xA5, e.out_info.byte_size);
+    }
+    rc = litenpu_session_run_batch(sess, items, 2u,
+                                   LITENPU_BATCH_FLAG_GROUP_WAIT, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "batch grow initial batch2");
+    HARNESS_CHECK(e.fc.c.submit_batch == 1u && e.fc.c.batch_items_total == 2u &&
+                  e.fc.c.batch_max_items == 2u,
+                  "batch grow initial batch2 counts");
+    for (b = 0u; b < 2u; ++b) {
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "batch grow initial item 0-ULP");
+        pre_in_tok[b] = e.fc.last_in_token[b];
+        pre_out_tok[b] = e.fc.last_out_token[b];
+        pre_in_h[b] = e.fc.last_in_handle[b];
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "batch grow initial no pins");
+
+    /* 2. Public async run requests 4 slices: workspace roots 2 -> 4 grow and
+     * old roots are freed. */
+    memset(out_buf[0], 0x5A, e.out_info.byte_size);
+    memset(&ah, 0, sizeof(ah));
+    rc = litenpu_session_run_async(sess, &iv[0], 1u, &ov[0], 1u, &ah);
+    HARNESS_CHECK(rc == LITENPU_OK && ah.handle_id != 0ULL,
+                  "batch grow async submit");
+    HARNESS_CHECK(litenpu_session_wait(sess, ah, 1000u, NULL) == LITENPU_OK,
+                  "batch grow async wait");
+    compute_expected_transform(in_buf[0], e.in_info.byte_size,
+                               exp_buf, e.out_info.byte_size);
+    HARNESS_CHECK(memcmp(out_buf[0], exp_buf, e.out_info.byte_size) == 0,
+                  "batch grow async 0-ULP");
+
+    /* 3. Second batch2 must invalidate/rebuild synthetic slice views from the
+     * new roots; stale views point at freed BO handles/windows (UAF/wrong). */
+    for (b = 0u; b < 2u; ++b) {
+        memset(out_buf[b], 0xC3, e.out_info.byte_size);
+    }
+    rc = litenpu_session_run_batch(sess, items, 2u, 0u, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "batch grow post-async batch2");
+    HARNESS_CHECK(e.fc.c.submit_batch == 2u && e.fc.c.batch_items_total == 4u &&
+                  e.fc.c.batch_max_items == 2u,
+                  "batch grow post-async batch2 counts");
+    for (b = 0u; b < 2u; ++b) {
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "batch grow post-async item 0-ULP");
+        HARNESS_CHECK(e.fc.last_in_token[b] != pre_in_tok[b] &&
+                      e.fc.last_out_token[b] != pre_out_tok[b],
+                      "batch grow slice tokens refreshed after root grow");
+        HARNESS_CHECK(e.fc.last_in_handle[b] != 0u &&
+                      e.fc.last_in_handle[b] != pre_in_h[b],
+                      "batch grow slice root handle refreshed");
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "batch grow post-async no pins");
+    HARNESS_CHECK(e.fc.c.graph_destroy_missing == 0u,
+                  "batch grow exact graph destroys");
+    litenpu_session_destroy(sess);
+    sess = NULL;
+    HARNESS_CHECK(fake_used_graph_count(&e.fc) == 0u &&
+                  e.fc.c.graph_destroy == e.fc.c.graph_create,
+                  "batch grow session destroy graph cleanup");
+    if (hold != NULL) {
+        litenpu_runner_destroy(hold);
+        hold = NULL;
+    }
+    HARNESS_CHECK(count_active_bos(&e.fc) == active_before &&
+                  count_pinned_bos(e.dev) == 0u,
+                  "batch grow destroy frees workspace BOs");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "batch grow close cleanup");
+    free(exp_buf);
+    for (b = 0u; b < 2u; ++b) {
+        free(in_buf[b]);
+        free(out_buf[b]);
+    }
+    return HARNESS_OK;
+}
+
+static int scenario_batch4_noop_async_grow_batch2(const char *path,
+                                                  uint64_t onchip_bytes,
+                                                  int consume_onchip)
+{
+    env_t e;
+    litenpu_runner_cfg_t hcfg;
+    litenpu_runner_t *hold = NULL;
+    litenpu_session_t *sess = NULL;
+    litenpu_batch_item_t items[4];
+    litenpu_tensor_view_t iv[4], ov[4];
+    litenpu_async_handle_t ah;
+    uint8_t *in_buf[4];
+    uint8_t *out_buf[4];
+    uint8_t *exp_buf = NULL;
+    uint64_t pre_in_tok[4];
+    uint64_t pre_out_tok[4];
+    uint32_t pre_handles[4];
+    uint32_t active_before;
+    uint32_t b;
+    uint32_t j;
+    int rc;
+
+    HARNESS_CHECK(env_setup_mode(&e, path, onchip_bytes) == LITENPU_OK,
+                  "env batch4 noop async grow");
+    env_enable_transform(&e);
+    active_before = count_active_bos(&e.fc);
+    if (consume_onchip) {
+        litenpu_runner_cfg_init_default(&hcfg);
+        hcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+        hcfg.timeout_ms = 1000u;
+        HARNESS_CHECK(litenpu_runner_create_from_model(e.dev, e.model, &hcfg,
+                                                       &hold) == LITENPU_OK &&
+                      hold != NULL, "batch4 noop onchip holder create");
+        HARNESS_CHECK(litenpu_onchip_avail_bytes(e.dev, 0u) == 0ULL,
+                      "batch4 noop onchip consumed by holder");
+    }
+    exp_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(exp_buf != NULL, "batch4 noop exp alloc");
+    for (b = 0u; b < 4u; ++b) {
+        in_buf[b] = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+        out_buf[b] = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+        HARNESS_CHECK(in_buf[b] != NULL && out_buf[b] != NULL,
+                      "batch4 noop io alloc");
+        for (j = 0u; j < e.in_info.byte_size; ++j) {
+            in_buf[b][j] = (uint8_t)((b * 43u + j * 23u + 3u) & 0xFFu);
+        }
+        make_raw_view(&e.in_info, in_buf[b], &iv[b]);
+        make_raw_view(&e.out_info, out_buf[b], &ov[b]);
+        memset(&items[b], 0, sizeof(items[b]));
+        items[b].inputs = &iv[b];
+        items[b].num_in = 1u;
+        items[b].outputs = &ov[b];
+        items[b].num_out = 1u;
+    }
+    HARNESS_CHECK(sess_create(&e, &sess) == LITENPU_OK && sess != NULL,
+                  "batch4 noop session create");
+    metrics_reset(&e.fc);
+
+    for (b = 0u; b < 4u; ++b) {
+        memset(out_buf[b], 0x5A, e.out_info.byte_size);
+    }
+    rc = litenpu_session_run_batch(sess, items, 4u,
+                                   LITENPU_BATCH_FLAG_GROUP_WAIT, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "batch4 noop initial batch4");
+    HARNESS_CHECK(e.fc.c.submit_batch == 1u && e.fc.c.batch_items_total == 4u &&
+                  e.fc.c.batch_max_items == 4u,
+                  "batch4 noop initial batch4 counts");
+    for (b = 0u; b < 4u; ++b) {
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "batch4 noop initial item 0-ULP");
+        pre_in_tok[b] = e.fc.last_in_token[b];
+        pre_out_tok[b] = e.fc.last_out_token[b];
+        pre_handles[b] = e.fc.last_batch_handles[b];
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "batch4 noop initial no pins");
+
+    /* Async requests 4 slices while the workspace already holds 4 slices: no
+     * actual grow/root replacement occurs, but async slice refresh runs. */
+    memset(out_buf[0], 0xA5, e.out_info.byte_size);
+    memset(&ah, 0, sizeof(ah));
+    rc = litenpu_session_run_async(sess, &iv[0], 1u, &ov[0], 1u, &ah);
+    HARNESS_CHECK(rc == LITENPU_OK && ah.handle_id != 0ULL,
+                  "batch4 noop async submit");
+    HARNESS_CHECK(litenpu_session_wait(sess, ah, 1000u, NULL) == LITENPU_OK,
+                  "batch4 noop async wait");
+    compute_expected_transform(in_buf[0], e.in_info.byte_size,
+                               exp_buf, e.out_info.byte_size);
+    HARNESS_CHECK(memcmp(out_buf[0], exp_buf, e.out_info.byte_size) == 0,
+                  "batch4 noop async 0-ULP");
+
+    /* Smaller follow-up batch2 reuses the still-valid 4-slice view cache. */
+    for (b = 0u; b < 2u; ++b) {
+        memset(out_buf[b], 0xC3, e.out_info.byte_size);
+    }
+    rc = litenpu_session_run_batch(sess, items, 2u, 0u, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "batch4 noop follow-up batch2");
+    HARNESS_CHECK(e.fc.c.submit_batch == 2u && e.fc.c.batch_items_total == 6u &&
+                  e.fc.c.batch_max_items == 4u,
+                  "batch4 noop follow-up batch2 counts");
+    for (b = 0u; b < 2u; ++b) {
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "batch4 noop follow-up item 0-ULP");
+        HARNESS_CHECK(e.fc.last_in_token[b] == pre_in_tok[b] &&
+                      e.fc.last_out_token[b] == pre_out_tok[b],
+                      "batch4 noop follow-up slice views reused");
+        HARNESS_CHECK(e.fc.last_batch_handles[b] == pre_handles[b],
+                      "batch4 noop follow-up graph handles reused");
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "batch4 noop follow-up no pins");
+    HARNESS_CHECK(e.fc.c.graph_destroy_missing == 0u,
+                  "batch4 noop exact graph destroys");
+    litenpu_session_destroy(sess);
+    sess = NULL;
+    HARNESS_CHECK(fake_used_graph_count(&e.fc) == 0u &&
+                  e.fc.c.graph_destroy == e.fc.c.graph_create,
+                  "batch4 noop session destroy graph cleanup");
+    if (hold != NULL) {
+        litenpu_runner_destroy(hold);
+        hold = NULL;
+    }
+    HARNESS_CHECK(count_active_bos(&e.fc) == active_before &&
+                  count_pinned_bos(e.dev) == 0u,
+                  "batch4 noop destroy frees workspace BOs");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "batch4 noop close cleanup");
+    free(exp_buf);
+    for (b = 0u; b < 4u; ++b) {
+        free(in_buf[b]);
+        free(out_buf[b]);
+    }
+    return HARNESS_OK;
+}
+
+static int scenario_direct_batch_grow_guard(const char *pure_path)
+{
+    env_t e;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_runner_t *runner = NULL;
+    litenpu_runner_in_t rin[2];
+    litenpu_runner_out_t rout[2];
+    litenpu_runner_async_t req0;
+    litenpu_runner_async_t req1;
+    uint8_t *in_buf[2];
+    uint8_t *out_buf[2];
+    uint64_t tok_slot0;
+    uint64_t tok_slot1;
+    uint64_t tok_after_req;
+    uint64_t tok_after_grow;
+    uint32_t active_before;
+    uint32_t b;
+    uint32_t j;
+    int rc;
+
+    HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK,
+                  "env direct batch grow guard");
+    active_before = count_active_bos(&e.fc);
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    rcfg.timeout_ms = 1000u;
+    HARNESS_CHECK(litenpu_runner_create_from_model(e.dev, e.model, &rcfg,
+                                                   &runner) == LITENPU_OK &&
+                  runner != NULL, "direct batch grow runner create");
+    for (b = 0u; b < 2u; ++b) {
+        in_buf[b] = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+        out_buf[b] = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+        HARNESS_CHECK(in_buf[b] != NULL && out_buf[b] != NULL,
+                      "direct batch grow io alloc");
+        for (j = 0u; j < e.in_info.byte_size; ++j) {
+            in_buf[b][j] = (uint8_t)((b * 37u + j * 11u + 2u) & 0xFFu);
+        }
+        memset(&rin[b], 0, sizeof(rin[b]));
+        memset(&rout[b], 0, sizeof(rout[b]));
+        rin[b].data = in_buf[b];
+        rin[b].byte_size = e.in_info.byte_size;
+        rout[b].data = out_buf[b];
+        rout[b].byte_size = e.out_info.byte_size;
+    }
+
+    /* 1. Direct prepare slot 0 grows/uses 1 slice; preparing slot 1 would need
+     * to grow roots while slot 0 is active: reject BUSY without corruption. */
+    memset(&req0, 0, sizeof(req0));
+    rc = litenpu_runner_prepare_batch_item(runner, 0u, &rin[0], 1u,
+                                           &rout[0], 1u, 0u, &req0);
+    HARNESS_CHECK(rc == LITENPU_OK && req0.active,
+                  "direct batch prepare slot0");
+    HARNESS_CHECK(litenpu_sched_validate_binding_table(
+                      e.dev, &req0.prepared_bindings) == LITENPU_OK,
+                  "direct batch slot0 binding valid");
+    tok_slot0 = req0.prepared_bindings.base_addrs[LITENPU_SPACE_INPUT];
+    memset(&req1, 0, sizeof(req1));
+    rc = litenpu_runner_prepare_batch_item(runner, 1u, &rin[1], 1u,
+                                           &rout[1], 1u, 0u, &req1);
+    HARNESS_CHECK(rc == LITENPU_ERR_BUSY && !req1.active,
+                  "direct batch slot1 growth rejected while slot0 active");
+    HARNESS_CHECK(litenpu_runner_ensure_arena_slots(runner, 4u) == 1u,
+                  "direct batch active slot blocks async workspace grow");
+    rc = litenpu_runner_prepare_batch_item(runner, 0u, &rin[0], 1u,
+                                           &rout[0], 1u, 0u, &req1);
+    HARNESS_CHECK(rc == LITENPU_ERR_BUSY && !req1.active,
+                  "direct batch slot0 still active after rejected grows");
+    HARNESS_CHECK(req0.prepared_bindings.base_addrs[LITENPU_SPACE_INPUT] ==
+                  tok_slot0, "direct batch active slot0 bindings undisturbed");
+    litenpu_runner_abort_batch_all(runner);
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u,
+                  "direct batch abort slot0 no pins");
+
+    /* 2. Slot 1 preparation is allowed once no item is active: sequential
+     * 0 -> 1 slice grow must rebuild views and bind slot 1 to a distinct offset. */
+    memset(&req1, 0, sizeof(req1));
+    rc = litenpu_runner_prepare_batch_item(runner, 1u, &rin[1], 1u,
+                                           &rout[1], 1u, 0u, &req1);
+    HARNESS_CHECK(rc == LITENPU_OK && req1.active,
+                  "direct batch slot1 prepare after abort grows safely");
+    HARNESS_CHECK(litenpu_sched_validate_binding_table(
+                      e.dev, &req1.prepared_bindings) == LITENPU_OK,
+                  "direct batch slot1 grown binding valid");
+    tok_slot1 = req1.prepared_bindings.base_addrs[LITENPU_SPACE_INPUT];
+    HARNESS_CHECK(tok_slot1 != tok_slot0,
+                  "direct batch slot1 distinct grown slice binding");
+    litenpu_runner_abort_batch_all(runner);
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u,
+                  "direct batch abort slot1 no pins");
+
+    /* 3. Session hardening: pre-requesting 2 slices grows on item 0 while idle,
+     * so item 1 preparation needs no growth while item 0 is active. */
+    litenpu_runner_batch_request_slices(runner, 2u);
+    memset(&req0, 0, sizeof(req0));
+    rc = litenpu_runner_prepare_batch_item(runner, 0u, &rin[0], 1u,
+                                           &rout[0], 1u, 0u, &req0);
+    HARNESS_CHECK(rc == LITENPU_OK && req0.active,
+                  "direct batch pre-requested slices slot0");
+    memset(&req1, 0, sizeof(req1));
+    rc = litenpu_runner_prepare_batch_item(runner, 1u, &rin[1], 1u,
+                                           &rout[1], 1u, 0u, &req1);
+    HARNESS_CHECK(rc == LITENPU_OK && req1.active,
+                  "direct batch pre-requested slices slot1 while slot0 active");
+    HARNESS_CHECK(litenpu_sched_validate_binding_table(
+                      e.dev, &req0.prepared_bindings) == LITENPU_OK &&
+                  litenpu_sched_validate_binding_table(
+                      e.dev, &req1.prepared_bindings) == LITENPU_OK,
+                  "direct batch pre-requested bindings valid");
+    tok_after_req = req0.prepared_bindings.base_addrs[LITENPU_SPACE_INPUT];
+    litenpu_runner_abort_batch_all(runner);
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u,
+                  "direct batch pre-requested no pins");
+
+    /* 4. Runner-side workspace grow invalidates cached slice views; next direct
+     * prepare rebuilds them against the new roots. */
+    HARNESS_CHECK(litenpu_runner_ensure_arena_slots(runner, 4u) == 4u,
+                  "direct batch idle async grow to 4");
+    memset(&req0, 0, sizeof(req0));
+    rc = litenpu_runner_prepare_batch_item(runner, 0u, &rin[0], 1u,
+                                           &rout[0], 1u, 0u, &req0);
+    HARNESS_CHECK(rc == LITENPU_OK && req0.active,
+                  "direct batch prepare after runner grow");
+    HARNESS_CHECK(litenpu_sched_validate_binding_table(
+                      e.dev, &req0.prepared_bindings) == LITENPU_OK,
+                  "direct batch post-grow binding valid");
+    tok_after_grow = req0.prepared_bindings.base_addrs[LITENPU_SPACE_INPUT];
+    HARNESS_CHECK(tok_after_grow != tok_after_req,
+                  "direct batch slice binding refreshed after runner grow");
+    litenpu_runner_abort_batch_all(runner);
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u &&
+                  count_active_bos(&e.fc) == active_before,
+                  "direct batch runner destroy frees workspace BOs");
+    HARNESS_CHECK(e.fc.c.graph_destroy_missing == 0u,
+                  "direct batch graph destroy exact");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "direct batch close cleanup");
+    for (b = 0u; b < 2u; ++b) {
+        free(in_buf[b]);
+        free(out_buf[b]);
+    }
+    return HARNESS_OK;
+}
+
 static uint64_t parse_u64_arg(const char *s)
 {
     char *end = NULL;
@@ -2925,6 +3350,13 @@ int main(int argc, char **argv)
     failures += scenario_onchip_sync_grow_kernel(onchip_path, onchip_bytes,
                                                  onchip_descs);
     failures += scenario_achieved_batch_fallback(pure_path);
+    failures += scenario_batch_grow_invalidation(pure_path, 0ULL, 0);
+    failures += scenario_batch_grow_invalidation(onchip_path, 65536ULL, 0);
+    failures += scenario_batch_grow_invalidation(mixed_vit_path, 1024ULL, 1);
+    failures += scenario_batch4_noop_async_grow_batch2(pure_path, 0ULL, 0);
+    failures += scenario_batch4_noop_async_grow_batch2(onchip_path, 65536ULL, 0);
+    failures += scenario_batch4_noop_async_grow_batch2(mixed_vit_path, 1024ULL, 1);
+    failures += scenario_direct_batch_grow_guard(pure_path);
     if (failures != 0) {
         fprintf(stderr, "FAILURES %d\n", failures);
         return HARNESS_FAIL;

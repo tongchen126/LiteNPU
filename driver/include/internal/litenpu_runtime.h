@@ -266,6 +266,8 @@ typedef struct litenpu_rt_workspace {
     /* Workspace slot-binding snapshot / generation used by executor sync cache. */
     uint32_t            sync_bind_epoch_seen;
     uint32_t            sync_bind_version;
+    /* Monotonic workspace root/window mutation generation (bumped on grow). */
+    uint32_t            mutation_generation;
     uint32_t            sync_bind_slot_count;
     bool                sync_bind_valid;
     bool                sync_bind_epoch_valid;
@@ -414,6 +416,8 @@ void litenpu_rt_workspace_destroy(litenpu_rt_workspace_t *ws);
  * request of 0 return `INVALID_ARG`; `slices == 1` is a no-op.
  */
 int litenpu_rt_workspace_grow_slices(litenpu_rt_workspace_t *ws, uint32_t slices);
+uint32_t litenpu_rt_workspace_mutation_generation(
+    const litenpu_rt_workspace_t *ws);
 
 const lp_load_diag_t *litenpu_rt_workspace_get_diag(const litenpu_rt_workspace_t *ws);
 uint64_t litenpu_rt_workspace_required_bytes(const litenpu_rt_workspace_t *ws);
