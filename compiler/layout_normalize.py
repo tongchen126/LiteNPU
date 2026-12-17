@@ -3677,6 +3677,143 @@ def layout_normalize_full(
     )
 
 
+
+def foldable_identity_reshape_layers(
+    layers,
+    tensors,
+    *,
+    input_names,
+    output_names,
+    alias_parent,
+    strided_roots,
+    pad64_roots,
+    tile_blocked_roots,
+    hw_config: HardwareConfig,
+):
+    """Return indices of `FLATTEN_RESHAPE` layers that are provable zero-work views.
+
+    The fold is strictly compiler-side and conservative: a reshape is foldable only when it
+    is a pure logical re-view of the same activation storage:
+
+      * both sides are non-IO activation tensors (both map to the arena buffer slot after
+        normalization);
+      * input/output alias the same storage root;
+      * dtype and element count match;
+      * identical 2D matrix geometry `(rows, cols)` is a no-op for both dense and
+        strided/PAD64/tile-blocked root layouts (uniform root stride on both views), while
+        shape-changing views require a flag-free root with tile/dma-aligned dense columns
+        (with grouped-convolution per-group alignment handled explicitly);
+      * no operand uses the WHERE_SELECT special stride encoding.
+
+    Non-dense / padded-row compaction reshapes and entry/output reshapes crossing buffer
+    slots remain explicit layout steps.  This helper owns the proof so later passes and
+    `layout_normalize_full` consume the resulting canonical layered plan unchanged.
+    """
+    def _root(name: str) -> str:
+        cur = str(name)
+        seen = set()
+        while cur in alias_parent and cur not in seen:
+            seen.add(cur)
+            cur = str(alias_parent[cur])
+        return cur
+
+    io_names = set(str(x) for x in (*input_names, *output_names))
+    strided = set(strided_roots)
+    padded64 = set(pad64_roots)
+    blocked = set(tile_blocked_roots)
+    tn = int(hw_config.tile_n)
+    tm = int(hw_config.tile_m)
+    dma_bytes = max(1, int(hw_config.dma_bus_width) // 8)
+    align_cols = max(1, tn, tm, dma_bytes)
+
+    # Producer lookup by exact tensor name (FLATTEN_RESHAPE aliases share the root storage).
+    producers = {}
+    for layer in layers:
+        producers.setdefault(str(layer.output), layer)
+
+    # Consumers of each tensor name using WHERE_SELECT's custom stride encoding.
+    where_operands = set()
+    for layer in layers:
+        if layer.op_type == OpType.WHERE_SELECT:
+            for inp in layer.inputs:
+                where_operands.add(str(inp))
+
+    foldable = []
+    for idx, layer in enumerate(layers):
+        if layer.op_type != OpType.FLATTEN_RESHAPE:
+            continue
+        if len(layer.inputs) != 1:
+            continue
+        in_nm = str(layer.inputs[0])
+        out_nm = str(layer.output)
+        if in_nm in io_names or out_nm in io_names:
+            continue
+        if in_nm in where_operands or out_nm in where_operands:
+            continue
+        t_in = tensors.get(in_nm)
+        t_out = tensors.get(out_nm)
+        if t_in is None or t_out is None:
+            continue
+        try:
+            in_dtype = DType(int(layer.in_dtype))
+            out_dtype = DType(int(layer.out_dtype))
+        except (TypeError, ValueError):
+            continue
+        if in_dtype != out_dtype:
+            continue
+        if in_dtype not in (DType.INT8, DType.UINT8, DType.INT32):
+            continue
+        if int(t_in.dtype) != int(in_dtype) or int(t_out.dtype) != int(out_dtype):
+            continue
+        in_shape = (int(t_in.shape_nhwc[0]), int(t_in.shape_nhwc[1]), int(t_in.shape_nhwc[2]))
+        out_shape = (int(t_out.shape_nhwc[0]), int(t_out.shape_nhwc[1]), int(t_out.shape_nhwc[2]))
+        if in_shape != (int(layer.in_h), int(layer.in_w), int(layer.in_c)):
+            continue
+        if out_shape != (int(layer.out_h), int(layer.out_w), int(layer.out_c)):
+            continue
+        if min(*in_shape, *out_shape) <= 0:
+            continue
+        in_rows = int(in_shape[0]) * int(in_shape[1])
+        in_cols = int(in_shape[2])
+        out_rows = int(out_shape[0]) * int(out_shape[1])
+        out_cols = int(out_shape[2])
+        if in_rows * in_cols != out_rows * out_cols:
+            continue
+        root_in = _root(in_nm)
+        root_out = _root(out_nm)
+        if root_in != root_out:
+            continue
+        root_has_layout_flag = (
+            root_in in strided or root_in in padded64 or root_in in blocked
+        )
+        same_matrix_view = (in_rows == out_rows and in_cols == out_cols)
+        prod = producers.get(in_nm)
+        if prod is not None and prod.op_type == OpType.CONV2D:
+            groups = max(1, int(getattr(prod, "group", 1)))
+            if groups > 1:
+                if int(prod.out_c) % groups != 0:
+                    continue
+                if ((int(prod.out_c) // groups) % max(1, tn)) != 0:
+                    continue
+        if same_matrix_view:
+            # Identical 2D row geometry: strided/PAD64/tile-blocked roots carry a uniform
+            # root stride on both views; otherwise dense tile/dma-aligned columns guarantee
+            # matching hardware-producer and consumer row strides.
+            if (not root_has_layout_flag) and (in_cols % align_cols) != 0:
+                continue
+        else:
+            # Shape-changing dense view: only safe when neither side carries a layout flag
+            # and both multi-row sides are guaranteed dense and tile/dma aligned.
+            if root_has_layout_flag:
+                continue
+            if in_rows > 1 and (in_cols % align_cols) != 0:
+                continue
+            if out_rows > 1 and (out_cols % max(1, dma_bytes)) != 0:
+                continue
+        foldable.append(int(idx))
+    return tuple(foldable)
+
+
 normalize_plan = layout_normalize_full
 layout_normalize_v6 = layout_normalize_full
 normalize_graph = layout_normalize_full
@@ -3705,6 +3842,7 @@ __all__ = [
     "NormalizedLayout",
     "layout_normalize",
     "layout_normalize_graph",
+    "foldable_identity_reshape_layers",
     "layout_normalize_full",
     "layout_normalize_v6",
     "normalize_plan",

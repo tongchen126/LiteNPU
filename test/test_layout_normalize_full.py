@@ -1119,21 +1119,24 @@ class TestLayoutNormalizeFullModels(unittest.TestCase):
         for name in _ALL_MODELS:
             with self.subTest(model=name):
                 self._check_model(name)
-        # Required proxies must include GEMM payload and CPU/layout classification cases.
+        # Required proxies fold provably identity reshape views into adjacent HW descriptors, so
+        # their normalized steps are pure COMPUTE_HW while still covering all HW engine classes.
         kinds = {
             ps.StepKind(int(s.step_kind)).name
             for name in _REQUIRED_MATRIX_MODELS
             for s in self.models[name][3].steps
         }
         self.assertIn("COMPUTE_HW", kinds)
-        self.assertIn("COPY_STRIDED", kinds)
+        self.assertEqual(kinds, {"COMPUTE_HW"})
         self.assertTrue(kinds <= set(self.stepkind["CLOSED_KINDS"]))
         engines = {
             ps.EngineId(int(s.engine_id)).name
             for name in _REQUIRED_MATRIX_MODELS
             for s in self.models[name][3].steps
         }
-        self.assertTrue({"TILE", "DMA2D", "POINTWISE", "NORM_REDUCE", "TRANSPOSE", "CPU"} <= engines)
+        self.assertTrue(
+            {"TILE", "DMA2D", "POINTWISE", "NORM_REDUCE", "TRANSPOSE"} <= engines
+        )
 
     def test_prepack_and_tile_blocked_fallback_metadata(self) -> None:
         # MF-02: prepack models carry canonical PADDED_ROW input descriptors + IO prepack metadata.

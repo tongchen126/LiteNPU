@@ -1028,9 +1028,49 @@ def apply(ir: LoweringIR, ctx: LoweringContext) -> tuple[LoweringIR, PassDiagnos
     if not isinstance(ir, LoweringIR):
         raise TypeError(f"arena_plan expects LoweringIR, got {type(ir).__name__}.")
 
-    layers       = list(ir.layers)
+    # Fold provably zero-work identity reshape views (same dense contiguous arena root,
+    # non-IO activation tensors) into adjacent hardware descriptors before arena planning.
+    # Real layout compaction/cross-slot reshapes remain explicit layout steps.
+    from litenpu.compiler.layout_normalize import foldable_identity_reshape_layers
+
+    layers_in    = list(ir.layers)
     tensors      = ir.tensor_copy()
     alias_parent = dict(ir.alias_parent)
+    if getattr(ctx, "fold_identity_layout", True):
+        folded_idx = foldable_identity_reshape_layers(
+            layers_in,
+            tensors,
+            input_names       = ir.input_names,
+            output_names      = ir.output_names,
+            alias_parent      = alias_parent,
+            strided_roots     = set(ir.strided_roots),
+            pad64_roots       = set(ir.pad64_roots),
+            tile_blocked_roots= set(ir.tile_blocked_roots),
+            hw_config         = ctx.hw_config,
+        )
+    else:
+        folded_idx = ()
+    if folded_idx:
+        folded_set = set(folded_idx)
+        layers = [ly for i, ly in enumerate(layers_in) if i not in folded_set]
+        old_src = tuple(int(x) for x in ir.layer_source_op_indices)
+        if len(old_src) == len(layers_in):
+            layer_source_op_indices = tuple(
+                old_src[i] for i in range(len(layers_in)) if i not in folded_set
+            )
+        else:
+            layer_source_op_indices = tuple(
+                int(getattr(ly, "source_op_index", 0xFFFF)) for ly in layers
+            )
+        ir = replace(
+            ir,
+            layers                  = tuple(layers),
+            layer_source_op_indices = layer_source_op_indices,
+        )
+        folded_names = tuple(str(layers_in[i].name) for i in folded_idx)
+    else:
+        layers = layers_in
+        folded_names = ()
     arena_plan, arena_bytes, scratch_offset, scratch_bytes, onchip_bytes_used = plan_static_arena(
         layers, tensors, ir.input_names, ir.output_names, ctx.hw_config,
         alias_parent, set(ir.strided_roots),
@@ -1048,7 +1088,7 @@ def apply(ir: LoweringIR, ctx: LoweringContext) -> tuple[LoweringIR, PassDiagnos
     )
     diag = make_pass_diagnostic(
         "arena_plan",
-        input_layers   = ir.layers,
+        input_layers   = layers_in,
         output_layers  = ir.layers,
         input_tensors  = ir.tensors,
         output_tensors = ir.tensors,
@@ -1057,12 +1097,14 @@ def apply(ir: LoweringIR, ctx: LoweringContext) -> tuple[LoweringIR, PassDiagnos
             f"scratch_bytes={scratch_bytes}",
             f"onchip_bytes_used={onchip_bytes_used}",
             f"arena_roots={len(arena_plan)}",
+            f"folded_identity_layout_layers={len(folded_names)}",
         ),
         metadata       = (
             ("arena_bytes", str(arena_bytes)),
             ("scratch_offset", str(scratch_offset)),
             ("scratch_bytes", str(scratch_bytes)),
             ("onchip_bytes_used", str(onchip_bytes_used)),
+            ("folded_identity_layers", ",".join(folded_names)),
         ),
     )
     return new_ir, diag
