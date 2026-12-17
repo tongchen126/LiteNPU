@@ -275,6 +275,17 @@ int lp_decode_step_op_record(
     uint32_t                   step_index,
     lp_op_record_t            *out);
 
+/*
+ * Header-reusing variant of `lp_decode_step_op_record`: `hdr` must be the
+ * validated LCP2 header for `loaded` (avoids re-decoding constants metadata per
+ * step during cache build/full validation).
+ */
+int lp_decode_step_op_record_hdr(
+    const lp_loaded_package_t   *loaded,
+    const lp_constants_header_t *hdr,
+    uint32_t                     step_index,
+    lp_op_record_t              *out);
+
 /* 32-byte ComputePayload (`lp_compute_payload_t`) decoder/validator. */
 int lp_decode_compute_payload(
     const uint8_t         *raw,

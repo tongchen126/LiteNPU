@@ -288,18 +288,20 @@ static int cs_step_access_span_len(
         return LITENPU_ERR_BAD_PLAN;
     }
     for (i = 0u; i < step->access_count; ++i) {
-        const uint8_t *raw = ctx->loaded->access_raw +
-            (size_t)(step->access_offset + i) * (size_t)LP_ACCESS_BYTES;
-        uint16_t a_slot = cs_rd_le16(raw + LP_ACCESS_OFFSET_BUFFER_SLOT);
-        uint8_t  a_mode = raw[LP_ACCESS_OFFSET_MODE];
-        uint32_t a_off  = cs_rd_le32(raw + LP_ACCESS_OFFSET_BYTE_OFFSET);
-        uint32_t a_len  = cs_rd_le32(raw + LP_ACCESS_OFFSET_BYTE_LEN);
-        if (a_mode > (uint8_t)LP_ACCESS_RW) {
+        lp_access_t acc;
+        int         rc;
+
+        cs_zero(&acc, sizeof(acc));
+        rc = lp_load_read_access(ctx->loaded, step->access_offset + i, &acc);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        if (acc.mode > (uint8_t)LP_ACCESS_RW) {
             return LITENPU_ERR_BAD_PLAN;
         }
-        if (a_slot == slot && a_off == byte_offset &&
-            (a_mode == required_mode || a_mode == (uint8_t)LP_ACCESS_RW)) {
-            *len_out = a_len;
+        if (acc.buffer_slot == slot && acc.byte_offset == byte_offset &&
+            (acc.mode == required_mode || acc.mode == (uint8_t)LP_ACCESS_RW)) {
+            *len_out = acc.byte_len;
             return LITENPU_OK;
         }
     }
@@ -399,21 +401,22 @@ static int cs_step_require_access(
         return LITENPU_ERR_BAD_PLAN;
     }
     for (i = 0u; i < step->access_count; ++i) {
-        const uint8_t *raw = ctx->loaded->access_raw +
-            (size_t)(step->access_offset + i) * (size_t)LP_ACCESS_BYTES;
-        uint16_t a_slot = cs_rd_le16(raw + LP_ACCESS_OFFSET_BUFFER_SLOT);
-        uint8_t  a_mode = raw[LP_ACCESS_OFFSET_MODE];
-        uint32_t a_off  = cs_rd_le32(raw + LP_ACCESS_OFFSET_BYTE_OFFSET);
-        uint32_t a_len  = cs_rd_le32(raw + LP_ACCESS_OFFSET_BYTE_LEN);
+        lp_access_t acc;
+        int         rc;
 
-        if (a_mode > (uint8_t)LP_ACCESS_RW) {
+        cs_zero(&acc, sizeof(acc));
+        rc = lp_load_read_access(ctx->loaded, step->access_offset + i, &acc);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        if (acc.mode > (uint8_t)LP_ACCESS_RW) {
             return LITENPU_ERR_BAD_PLAN;
         }
-        if (a_slot != slot || a_off != byte_offset ||
-            (span_len != 0u && a_len != span_len)) {
+        if (acc.buffer_slot != slot || acc.byte_offset != byte_offset ||
+            (span_len != 0u && acc.byte_len != span_len)) {
             continue;
         }
-        if (a_mode == required_mode || a_mode == (uint8_t)LP_ACCESS_RW) {
+        if (acc.mode == required_mode || acc.mode == (uint8_t)LP_ACCESS_RW) {
             return LITENPU_OK;
         }
     }

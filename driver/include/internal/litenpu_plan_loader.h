@@ -102,9 +102,14 @@ typedef struct {
     uint32_t available_onchip_bytes;
 } lp_load_diag_t;
 
+struct litenpu_plan_cache;
+
 /*
  * Immutable views into a validated v6 package blob. All raw pointers reference
  * bytes in `pkg[0..pkg_bytes)`; counts are decoded from the plan header.
+ * `plan_cache` is an optional model-owned immutable decoded plan cache
+ * (NULL for standalone loader/validator views); typed read/decode helpers may
+ * use it as an immutable fast path while retaining wire fallback semantics.
  */
 typedef struct {
     const uint8_t      *pkg;
@@ -134,6 +139,7 @@ typedef struct {
     uint64_t            model_resident_bytes;
     uint64_t            workspace_bytes;
     uint64_t            onchip_required_bytes;
+    const struct litenpu_plan_cache *plan_cache;
 } lp_loaded_package_t;
 
 /*

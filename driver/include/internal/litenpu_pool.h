@@ -35,6 +35,7 @@ typedef enum {
     LITENPU_POOL_RUNNER_DESCS,       /* Per-runner baked descriptor blocks */
     LITENPU_POOL_RUNNER_STREAM_DESCS,/* Per-runner stream descriptor blocks */
     LITENPU_POOL_RUNNER_SCRATCH,     /* Per-runner static arena/scratch blocks */
+    LITENPU_POOL_MODEL_PLAN_CACHE,   /* Per-model decoded immutable plan cache blocks */
     LITENPU_POOL_KIND_COUNT
 } litenpu_pool_kind_t;
 
@@ -54,7 +55,10 @@ typedef enum {
 #define LITENPU_POOL_DELEGATE_SLOT_BYTES       64u
 #endif
 #ifndef LITENPU_POOL_RUNNER_SLOT_BYTES
-#define LITENPU_POOL_RUNNER_SLOT_BYTES         7296u
+#define LITENPU_POOL_RUNNER_SLOT_BYTES         7360u
+#endif
+#ifndef LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES
+#define LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES 16384u
 #endif
 
 /* Explicit Caller-Configurable Pool Policy/Allocator Interface --------------------------------- */

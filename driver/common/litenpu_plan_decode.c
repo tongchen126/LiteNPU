@@ -15,6 +15,7 @@
 #include "litenpu_package.h"
 #include "litenpu_hw_regs.h"
 #include "litenpu_plan_decode.h"
+#include "litenpu_plan_cache.h"
 
 /* Unaligned Little-Endian Helpers --------------------------------------------------------------- */
 
@@ -182,6 +183,7 @@ int lp_decode_constants_header(
     if (raw == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    LITENPU_TEST_PLAN_CACHE_INC(litenpu_test_plan_decode_constants_calls);
     if (raw_bytes < LP_DEC_CONSTANTS_HEADER_BYTES) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
@@ -214,6 +216,10 @@ int lp_decode_constants_for_package(
 
     if (loaded == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
+    }
+    if (loaded->plan_cache != NULL) {
+        *out = loaded->plan_cache->constants_header;
+        return LITENPU_OK;
     }
     if (loaded->constants_raw == NULL ||
         loaded->constants_bytes < LP_DEC_CONSTANTS_HEADER_BYTES) {
@@ -297,6 +303,7 @@ int lp_decode_op_record(
     if (raw == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    LITENPU_TEST_PLAN_CACHE_INC(litenpu_test_plan_decode_op_record_calls);
     if (raw_bytes < LP_DEC_OP_RECORD_BYTES) {
         return LITENPU_ERR_BAD_PACKAGE;
     }
@@ -356,31 +363,57 @@ int lp_decode_op_record(
     return LITENPU_OK;
 }
 
+static int dec_decode_op_record_at_hdr(
+    const lp_loaded_package_t   *loaded,
+    const lp_constants_header_t *hdr,
+    uint32_t                     index,
+    lp_op_record_t              *out)
+{
+    uint64_t off;
+
+    if (loaded == NULL || hdr == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (index >= hdr->record_count) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    if (loaded->constants_raw == NULL) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    off = (uint64_t)hdr->op_records_offset + ((uint64_t)index << 7);
+    if (off + (uint64_t)LP_DEC_OP_RECORD_BYTES > (uint64_t)loaded->constants_bytes) {
+        return LITENPU_ERR_BAD_PACKAGE;
+    }
+    return lp_decode_op_record(loaded->constants_raw + (size_t)off,
+                               LP_DEC_OP_RECORD_BYTES, out);
+}
+
 int lp_decode_op_record_at(
     const lp_loaded_package_t *loaded,
     uint32_t                   index,
     lp_op_record_t            *out)
 {
     lp_constants_header_t hdr;
-    uint64_t              off;
     int                   rc;
 
     if (loaded == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    if (loaded->plan_cache != NULL) {
+        if (index >= loaded->plan_cache->step_count) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        if (loaded->plan_cache->op_records[index].magic ==
+            (uint32_t)LP_DEC_OP_RECORD_MAGIC) {
+            *out = loaded->plan_cache->op_records[index];
+            return LITENPU_OK;
+        }
+    }
     rc = lp_decode_constants_for_package(loaded, &hdr);
     if (rc != LITENPU_OK) {
         return rc;
     }
-    if (index >= hdr.record_count) {
-        return LITENPU_ERR_BOUNDS;
-    }
-    off = (uint64_t)hdr.op_records_offset + ((uint64_t)index << 7);
-    if (off + (uint64_t)LP_DEC_OP_RECORD_BYTES > (uint64_t)loaded->constants_bytes) {
-        return LITENPU_ERR_BAD_PACKAGE;
-    }
-    return lp_decode_op_record(loaded->constants_raw + (size_t)off,
-                               LP_DEC_OP_RECORD_BYTES, out);
+    return dec_decode_op_record_at_hdr(loaded, &hdr, index, out);
 }
 
 /* Local Step Wire Summary Reader (keeps plan_decode.o link-independent of loader) -------- */
@@ -409,35 +442,28 @@ static int dec_read_step_summary(
     return LITENPU_OK;
 }
 
-int lp_decode_step_op_record(
-    const lp_loaded_package_t *loaded,
-    uint32_t                   step_index,
-    lp_op_record_t            *out)
+static int dec_decode_step_op_record_hdr_impl(
+    const lp_loaded_package_t   *loaded,
+    const lp_constants_header_t *hdr,
+    uint32_t                     step_index,
+    lp_op_record_t              *out)
 {
-    lp_constants_header_t hdr;
-    uint64_t              expected_off;
-    uint8_t               payload_kind;
-    uint32_t              payload_offset;
-    uint32_t              payload_size;
-    int                   rc;
+    uint64_t expected_off;
+    uint8_t  payload_kind;
+    uint32_t payload_offset;
+    uint32_t payload_size;
+    int      rc;
 
-    if (loaded == NULL || out == NULL) {
-        return LITENPU_ERR_NULL_PTR;
-    }
-    rc = lp_decode_constants_for_package(loaded, &hdr);
-    if (rc != LITENPU_OK) {
-        return rc;
-    }
     rc = dec_read_step_summary(loaded, step_index, &payload_kind,
                                &payload_offset, &payload_size);
     if (rc != LITENPU_OK) {
         return rc;
     }
-    if (step_index >= hdr.record_count) {
+    if (step_index >= hdr->record_count) {
         return LITENPU_ERR_BAD_PLAN;
     }
     if (payload_kind == (uint8_t)LP_PAYLOAD_NONE) {
-        expected_off = (uint64_t)hdr.op_records_offset +
+        expected_off = (uint64_t)hdr->op_records_offset +
                        ((uint64_t)step_index << 7);
         if (payload_size != LP_DEC_OP_RECORD_BYTES ||
             (uint64_t)payload_offset != expected_off) {
@@ -449,7 +475,47 @@ int lp_decode_step_op_record(
     } else {
         return LITENPU_ERR_BAD_PLAN;
     }
-    return lp_decode_op_record_at(loaded, step_index, out);
+    return dec_decode_op_record_at_hdr(loaded, hdr, step_index, out);
+}
+
+int lp_decode_step_op_record_hdr(
+    const lp_loaded_package_t   *loaded,
+    const lp_constants_header_t *hdr,
+    uint32_t                     step_index,
+    lp_op_record_t              *out)
+{
+    if (loaded == NULL || hdr == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    return dec_decode_step_op_record_hdr_impl(loaded, hdr, step_index, out);
+}
+
+int lp_decode_step_op_record(
+    const lp_loaded_package_t *loaded,
+    uint32_t                   step_index,
+    lp_op_record_t            *out)
+{
+    lp_constants_header_t hdr;
+    int                   rc;
+
+    if (loaded == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (loaded->plan_cache != NULL) {
+        if (step_index >= loaded->plan_cache->step_count) {
+            return LITENPU_ERR_BOUNDS;
+        }
+        if (loaded->plan_cache->op_records[step_index].magic ==
+            (uint32_t)LP_DEC_OP_RECORD_MAGIC) {
+            *out = loaded->plan_cache->op_records[step_index];
+            return LITENPU_OK;
+        }
+    }
+    rc = lp_decode_constants_for_package(loaded, &hdr);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    return dec_decode_step_op_record_hdr_impl(loaded, &hdr, step_index, out);
 }
 
 /* ComputePayload -------------------------------------------------------------------------------- */
