@@ -113,7 +113,7 @@ test/
 ├── test_mf23_backend_kernel.py          # Phase 7 MF-23 backend scratch reuse/hash BO lookup/zero-size sync + runtime §5.7 metrics + kernel queue/mem real BO group batch
 ├── test_mf23_runtime_session.py         # Phase 7 MF-23 runtime/session metrics, grow rollback, allocation-failure sweep, missing submit_batch_ext serial fallback
 ├── test_baremetal_range_cache.py        # Phase 7 MF-24 baremetal range-aware D-cache/L2/fence matrix, capability fallback, custom arena + RV32 compile
-├── test_baremetal_demo_mf25.py          # Phase 7 MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate, multi-IO, CRC protocol + RV32 compile
+├── test_baremetal_demo_mf25.py          # Phase 7 MF-25 demo/baremetal 64B stride/BO, range sync, L2 policy, POST gate/scope, multi-IO, CRC protocol + RV32 compile
 ├── test_compiler_diagnostics.py        # Diagnostics schema v1, padded-op stats, constraints, capability helpers
 ├── test_strict_hw_cli.py               # Compiler CLI `--strict-hw` and deterministic diagnostics JSON behavior
 ├── test_emulator_v6.py                 # Clean-room v6 oracle parse/execution/export/API tests

@@ -352,6 +352,14 @@ static uint64_t demo_resolve_npu_hz(void)
     return LITENPU_DEMO_NPU_HZ;
 }
 
+/*
+ * POST GOPS/duty timing scope (`summary->elapsed_us`):
+ * `demo_perf_begin`/`demo_perf_end` wrap ONLY device inference execution
+ * (sync `litenpu_context_run`, or concurrent `litenpu_context_run_async`
+ * submit + `litenpu_context_wait` drain). Model loading, package validation,
+ * context create/destroy, tensor-view setup/binding, output verification,
+ * stats aggregation, and cleanup remain outside the timed interval.
+ */
 static void demo_perf_begin(
     litenpu_device_t *dev,
     uint32_t          num_cores,
@@ -708,6 +716,42 @@ static void demo_build_views(
     }
 }
 
+/*
+ * Build and bind per-job tensor views onto `ctx` outside any timed region.
+ * `litenpu_context_bind_io` copies the view descriptors into the context, so
+ * the temporary view arrays here do not need to outlive this call.
+ */
+static int demo_bind_job_views(
+    litenpu_context_t       *ctx,
+    const demo_fixture_t    *fx,
+    uint32_t                 sample_idx,
+    const litenpu_io_info_t *in_info,
+    const litenpu_io_info_t *out_info,
+    uint8_t                 *out_buf)
+{
+    litenpu_tensor_view_t in_views[DEMO_MAX_IO];
+    litenpu_tensor_view_t out_views[DEMO_MAX_IO];
+    uint32_t i;
+    int rc;
+
+    demo_zero_bytes(in_views, sizeof(in_views));
+    demo_zero_bytes(out_views, sizeof(out_views));
+    demo_build_views(fx, sample_idx, in_info, out_info, out_buf, in_views, out_views);
+    for (i = 0u; i < fx->num_inputs; ++i) {
+        rc = litenpu_context_bind_io(ctx, in_info[i].name, &in_views[i]);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+    }
+    for (i = 0u; i < fx->num_outputs; ++i) {
+        rc = litenpu_context_bind_io(ctx, out_info[i].name, &out_views[i]);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+    }
+    return LITENPU_OK;
+}
+
 static int demo_verify_outputs(
     const demo_fixture_t   *fx,
     const uint8_t          *out_buf,
@@ -756,6 +800,7 @@ static int demo_verify_outputs(
 }
 
 static int demo_run_sync_job(
+    litenpu_device_t         *dev,
     const litenpu_model_t    *model,
     const demo_fixture_t     *fx,
     uint32_t                  sample_idx,
@@ -770,30 +815,37 @@ static int demo_run_sync_job(
     uint32_t                 *mismatch_count_out)
 {
     litenpu_context_t *ctx = NULL;
-    litenpu_tensor_view_t in_views[DEMO_MAX_IO];
-    litenpu_tensor_view_t out_views[DEMO_MAX_IO];
     litenpu_run_stats_t rstats;
+    demo_perf_mark_t mark;
     uint32_t local_max = 0u;
     uint32_t local_mis = 0u;
     int rc;
 
+    demo_zero_bytes(&rstats, sizeof(rstats));
     rc = demo_create_ctx(model, fallback_policy, preferred_core, &ctx);
     if (rc != LITENPU_OK) {
         return rc;
     }
-    demo_zero_bytes(in_views, sizeof(in_views));
-    demo_zero_bytes(out_views, sizeof(out_views));
-    demo_zero_bytes(&rstats, sizeof(rstats));
-    demo_build_views(fx, sample_idx, in_info, out_info, out_buf, in_views, out_views);
+    rc = demo_bind_job_views(ctx, fx, sample_idx, in_info, out_info, out_buf);
+    if (rc != LITENPU_OK) {
+        litenpu_context_destroy(ctx);
+        return rc;
+    }
 
-    rc = litenpu_context_run(ctx, in_views, fx->num_inputs, out_views, fx->num_outputs, &rstats);
+    /* Timed interval: synchronous inference execution only (submit + wait/run). */
+    demo_perf_begin(dev, summary->num_cores, &mark);
+    rc = litenpu_context_run(ctx, NULL, 0u, NULL, 0u, &rstats);
+    demo_perf_end(dev, &mark, summary);
+
+    /* Verification, stats aggregation, and context teardown stay outside elapsed_us. */
     if (rc == LITENPU_OK) {
-        rc = demo_verify_outputs(fx, out_buf, sample_idx,
-                                 account ? summary : NULL, account,
-                                 &local_max, &local_mis);
+        int verify_rc = demo_verify_outputs(fx, out_buf, sample_idx,
+                                            account ? summary : NULL, account,
+                                            &local_max, &local_mis);
         if (account && summary != NULL) {
             demo_add_run_stats(summary, &rstats);
         }
+        rc = verify_rc;
     }
     litenpu_context_destroy(ctx);
     if (max_diff_out != NULL) {
@@ -818,7 +870,6 @@ static DEMO_NOINLINE int demo_run_mlp_gemm_chain(
     litenpu_io_info_t in_info[DEMO_MAX_IO];
     litenpu_io_info_t out_info[DEMO_MAX_IO];
     litenpu_model_info_t minfo;
-    demo_perf_mark_t mark;
     uint32_t max_diff = 0u;
     uint32_t mismatches = 0u;
     bool mid_onchip;
@@ -833,14 +884,12 @@ static DEMO_NOINLINE int demo_run_mlp_gemm_chain(
     }
     mid_onchip = (minfo.onchip_arena_bytes > 0ULL);
 
-    demo_perf_begin(dev, summary->num_cores, &mark);
-    rc = demo_run_sync_job(model, &g_fx_mlp, 0u, in_info, out_info, g_demo_mlp_out,
+    rc = demo_run_sync_job(dev, model, &g_fx_mlp, 0u, in_info, out_info, g_demo_mlp_out,
                            LITENPU_FALLBACK_AUTO_CPU, 0u, summary, true,
                            &max_diff, &mismatches);
     if (rc == LITENPU_OK) {
         summary->total_jobs_submitted += 1ULL;
     }
-    demo_perf_end(dev, &mark, summary);
     if (rc != LITENPU_OK) {
         demo_log_rc(log_fn, log_ctx, "mlp_gemm_chain exec failed", rc);
     }
@@ -881,6 +930,8 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
     litenpu_model_info_t minfo;
     litenpu_context_t *ctxs[DEMO_MAX_PARALLEL_JOBS];
     litenpu_async_handle_t handles[DEMO_MAX_PARALLEL_JOBS];
+    litenpu_run_stats_t job_stats[DEMO_MAX_PARALLEL_JOBS];
+    int wait_rc[DEMO_MAX_PARALLEL_JOBS];
     bool submitted[DEMO_MAX_PARALLEL_JOBS];
     demo_perf_mark_t mark;
     uint32_t k_jobs = (num_cores >= 2u) ? (num_cores * 2u) : 2u;
@@ -889,6 +940,7 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
     uint32_t max_diff_all = 0u;
     uint32_t total_mismatches = 0u;
     bool balanced_ok = true;
+    bool concurrent_mode;
     int rc = LITENPU_OK;
     int first_err = LITENPU_OK;
 
@@ -902,6 +954,8 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
     for (j = 0u; j < DEMO_MAX_PARALLEL_JOBS; ++j) {
         ctxs[j] = NULL;
         demo_zero_bytes(&handles[j], sizeof(handles[j]));
+        demo_zero_bytes(&job_stats[j], sizeof(job_stats[j]));
+        wait_rc[j] = LITENPU_OK;
         submitted[j] = false;
     }
 
@@ -912,7 +966,7 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
         return rc;
     }
 
-    /* Try to create one context per concurrent job (round-robin core affinity). */
+    /* Create contexts and bind per-job tensor views outside the timed region. */
     for (j = 0u; j < k_jobs; ++j) {
         uint32_t core_sel = (num_cores >= 2u) ? (j % num_cores) : 0u;
         rc = demo_create_ctx(model, LITENPU_FALLBACK_AUTO_CPU, core_sel, &ctxs[j]);
@@ -920,9 +974,19 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
             break;
         }
         ++created;
+        rc = demo_bind_job_views(ctxs[j], &g_fx_mc, j, in_info, out_info, g_demo_mc_out[j]);
+        if (rc != LITENPU_OK) {
+            break;
+        }
     }
-    if (rc != LITENPU_OK && created == 0u && rc != LITENPU_ERR_POOL_EXHAUSTED &&
+    if (rc != LITENPU_OK && rc != LITENPU_ERR_POOL_EXHAUSTED &&
         rc != LITENPU_ERR_BUSY) {
+        for (j = 0u; j < created; ++j) {
+            if (ctxs[j] != NULL) {
+                litenpu_context_destroy(ctxs[j]);
+                ctxs[j] = NULL;
+            }
+        }
         litenpu_model_destroy(model);
         demo_log_rc(log_fn, log_ctx, "multicore context create failed", rc);
         return rc;
@@ -932,47 +996,48 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
     demo_zero_bytes(&g_demo_sched_stats_b, sizeof(g_demo_sched_stats_b));
     (void)litenpu_get_sched_stats(dev, &g_demo_sched_stats_a);
 
-    demo_perf_begin(dev, summary->num_cores, &mark);
+    concurrent_mode = (created == k_jobs);
+    if (concurrent_mode) {
+        int submit_rc = LITENPU_OK;
 
-    if (created == k_jobs) {
-        /* Concurrent path: submit every job before waiting on any completion. */
+        /* Timed wall span: concurrent submit + wait only (no verify/stats/lifecycle). */
+        demo_perf_begin(dev, summary->num_cores, &mark);
         for (j = 0u; j < k_jobs; ++j) {
-            litenpu_tensor_view_t in_views[DEMO_MAX_IO];
-            litenpu_tensor_view_t out_views[DEMO_MAX_IO];
-            demo_zero_bytes(in_views, sizeof(in_views));
-            demo_zero_bytes(out_views, sizeof(out_views));
-            demo_build_views(&g_fx_mc, j, in_info, out_info, g_demo_mc_out[j],
-                             in_views, out_views);
-            rc = litenpu_context_run_async(
-                ctxs[j], in_views, g_fx_mc.num_inputs, out_views, g_fx_mc.num_outputs,
-                &handles[j]);
-            if (rc != LITENPU_OK) {
-                first_err = (first_err == LITENPU_OK) ? rc : first_err;
+            submit_rc = litenpu_context_run_async(
+                ctxs[j], NULL, 0u, NULL, 0u, &handles[j]);
+            if (submit_rc != LITENPU_OK) {
                 break;
             }
             submitted[j] = true;
-            summary->total_jobs_submitted += 1ULL;
         }
-        /* Wait/drain every submitted job and verify its output. */
+        for (j = 0u; j < k_jobs; ++j) {
+            if (!submitted[j]) {
+                continue;
+            }
+            wait_rc[j] = litenpu_context_wait(
+                ctxs[j], handles[j], DEMO_WAIT_TIMEOUT_MS, &job_stats[j]);
+        }
+        demo_perf_end(dev, &mark, summary);
+
+        if (submit_rc != LITENPU_OK && first_err == LITENPU_OK) {
+            first_err = submit_rc;
+        }
+        /* Drain bookkeeping, verification, and stats aggregation stay outside timed region. */
         for (j = 0u; j < k_jobs; ++j) {
             uint32_t job_diff = 0u;
             uint32_t job_mis = 0u;
             if (!submitted[j]) {
                 continue;
             }
-            {
-                litenpu_run_stats_t rstats;
-                demo_zero_bytes(&rstats, sizeof(rstats));
-                rc = litenpu_context_wait(ctxs[j], handles[j], DEMO_WAIT_TIMEOUT_MS, &rstats);
-                if (rc != LITENPU_OK) {
-                    demo_log_rc(log_fn, log_ctx, "multicore wait failed", rc);
-                    if (first_err == LITENPU_OK) {
-                        first_err = rc;
-                    }
-                    continue;
+            summary->total_jobs_submitted += 1ULL;
+            if (wait_rc[j] != LITENPU_OK) {
+                demo_log_rc(log_fn, log_ctx, "multicore wait failed", wait_rc[j]);
+                if (first_err == LITENPU_OK) {
+                    first_err = wait_rc[j];
                 }
-                demo_add_run_stats(summary, &rstats);
+                continue;
             }
+            demo_add_run_stats(summary, &job_stats[j]);
             rc = demo_verify_outputs(&g_fx_mc, g_demo_mc_out[j], j, summary, true,
                                      &job_diff, &job_mis);
             if (job_diff > max_diff_all) {
@@ -984,19 +1049,21 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
             }
         }
     } else {
-        /* Pool-limited freestanding path: run one context per job sequentially. */
+        /* Pool-limited freestanding path: per-job timing excludes lifecycle/verify. */
         for (j = 0u; j < created; ++j) {
-            litenpu_context_destroy(ctxs[j]);
-            ctxs[j] = NULL;
+            if (ctxs[j] != NULL) {
+                litenpu_context_destroy(ctxs[j]);
+                ctxs[j] = NULL;
+            }
         }
         created = 0u;
         for (j = 0u; j < k_jobs; ++j) {
             uint32_t core_sel = (num_cores >= 2u) ? (j % num_cores) : 0u;
             uint32_t job_diff = 0u;
             uint32_t job_mis = 0u;
-            rc = demo_run_sync_job(model, &g_fx_mc, j, in_info, out_info, g_demo_mc_out[j],
-                                   LITENPU_FALLBACK_AUTO_CPU, core_sel, summary, true,
-                                   &job_diff, &job_mis);
+            rc = demo_run_sync_job(dev, model, &g_fx_mc, j, in_info, out_info,
+                                   g_demo_mc_out[j], LITENPU_FALLBACK_AUTO_CPU, core_sel,
+                                   summary, true, &job_diff, &job_mis);
             if (rc != LITENPU_OK) {
                 if (first_err == LITENPU_OK) {
                     first_err = rc;
@@ -1010,8 +1077,6 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
             total_mismatches += job_mis;
         }
     }
-
-    demo_perf_end(dev, &mark, summary);
 
     for (j = 0u; j < created; ++j) {
         if (ctxs[j] != NULL) {
@@ -1045,6 +1110,8 @@ static DEMO_NOINLINE int demo_run_multicore_parallel_dispatch(
         sb_put_u64(&sb, (uint64_t)k_jobs);
         sb_puts(&sb, " cores=");
         sb_put_u64(&sb, (uint64_t)num_cores);
+        sb_puts(&sb, " mode=");
+        sb_puts(&sb, concurrent_mode ? "concurrent" : "sequential_fallback");
         sb_puts(&sb, " max_ulp=");
         sb_put_u64(&sb, (uint64_t)max_diff_all);
         sb_puts(&sb, " core_jobs=[");
@@ -1080,7 +1147,6 @@ static DEMO_NOINLINE int demo_run_cnn_block(
     litenpu_io_info_t in_info[DEMO_MAX_IO];
     litenpu_io_info_t out_info[DEMO_MAX_IO];
     litenpu_model_info_t minfo;
-    demo_perf_mark_t mark;
     uint32_t max_diff = 0u;
     uint32_t mismatches = 0u;
     int rc;
@@ -1102,14 +1168,12 @@ static DEMO_NOINLINE int demo_run_cnn_block(
         return rc;
     }
 
-    demo_perf_begin(dev, summary->num_cores, &mark);
-    rc = demo_run_sync_job(model, &g_fx_cnn, 0u, in_info, out_info, g_demo_cnn_out,
+    rc = demo_run_sync_job(dev, model, &g_fx_cnn, 0u, in_info, out_info, g_demo_cnn_out,
                            LITENPU_FALLBACK_AUTO_CPU, LITENPU_CORE_ANY, summary, true,
                            &max_diff, &mismatches);
     if (rc == LITENPU_OK) {
         summary->total_jobs_submitted += 1ULL;
     }
-    demo_perf_end(dev, &mark, summary);
     if (rc != LITENPU_OK) {
         demo_log_rc(log_fn, log_ctx, "cnn_block exec failed", rc);
     }
@@ -1150,7 +1214,6 @@ static DEMO_NOINLINE int demo_run_vit_attention_block(
     litenpu_io_info_t in_info[DEMO_MAX_IO];
     litenpu_io_info_t out_info[DEMO_MAX_IO];
     litenpu_model_info_t minfo;
-    demo_perf_mark_t mark;
     uint32_t max_diff = 0u;
     uint32_t mismatches = 0u;
     int rc;
@@ -1172,14 +1235,12 @@ static DEMO_NOINLINE int demo_run_vit_attention_block(
         return rc;
     }
 
-    demo_perf_begin(dev, summary->num_cores, &mark);
-    rc = demo_run_sync_job(model, &g_fx_vit, 0u, in_info, out_info, g_demo_vit_out,
+    rc = demo_run_sync_job(dev, model, &g_fx_vit, 0u, in_info, out_info, g_demo_vit_out,
                            LITENPU_FALLBACK_AUTO_CPU, LITENPU_CORE_ANY, summary, true,
                            &max_diff, &mismatches);
     if (rc == LITENPU_OK) {
         summary->total_jobs_submitted += 1ULL;
     }
-    demo_perf_end(dev, &mark, summary);
     if (rc != LITENPU_OK) {
         demo_log_rc(log_fn, log_ctx, "vit_block exec failed", rc);
     }
@@ -1221,6 +1282,8 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
     litenpu_model_info_t minfo;
     litenpu_context_t *ctxs[DEMO_POST_GEMM_REPEATS];
     litenpu_async_handle_t handles[DEMO_POST_GEMM_REPEATS];
+    litenpu_run_stats_t job_stats[DEMO_POST_GEMM_REPEATS];
+    int wait_rc[DEMO_POST_GEMM_REPEATS];
     bool submitted[DEMO_POST_GEMM_REPEATS];
     demo_perf_mark_t mark;
     const uint32_t repeats = DEMO_POST_GEMM_REPEATS;
@@ -1228,6 +1291,7 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
     uint32_t rep;
     uint32_t max_diff = 0u;
     uint32_t mismatches = 0u;
+    bool concurrent_mode;
     int rc = LITENPU_OK;
     int first_err = LITENPU_OK;
 
@@ -1238,6 +1302,8 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
     for (rep = 0u; rep < repeats; ++rep) {
         ctxs[rep] = NULL;
         demo_zero_bytes(&handles[rep], sizeof(handles[rep]));
+        demo_zero_bytes(&job_stats[rep], sizeof(job_stats[rep]));
+        wait_rc[rep] = LITENPU_OK;
         submitted[rep] = false;
     }
 
@@ -1248,58 +1314,74 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
         return rc;
     }
 
+    /* Create contexts and bind per-repeat tensor views outside the timed region. */
     for (rep = 0u; rep < repeats; ++rep) {
         rc = demo_create_ctx(model, LITENPU_FALLBACK_AUTO_CPU, 0u, &ctxs[rep]);
         if (rc != LITENPU_OK) {
             break;
         }
         ++created;
+        rc = demo_bind_job_views(ctxs[rep], &g_fx_post_gemm, 0u, in_info, out_info,
+                                 g_demo_post_gemm_out[rep]);
+        if (rc != LITENPU_OK) {
+            break;
+        }
     }
-    if (rc != LITENPU_OK && created == 0u && rc != LITENPU_ERR_POOL_EXHAUSTED &&
+    if (rc != LITENPU_OK && rc != LITENPU_ERR_POOL_EXHAUSTED &&
         rc != LITENPU_ERR_BUSY) {
+        for (rep = 0u; rep < created; ++rep) {
+            if (ctxs[rep] != NULL) {
+                litenpu_context_destroy(ctxs[rep]);
+                ctxs[rep] = NULL;
+            }
+        }
         litenpu_model_destroy(model);
         demo_log_rc(log_fn, log_ctx, "post_gemm_bench context create failed", rc);
         return rc;
     }
 
-    demo_perf_begin(dev, summary->num_cores, &mark);
-    if (created == repeats) {
+    concurrent_mode = (created == repeats);
+    if (concurrent_mode) {
+        int submit_rc = LITENPU_OK;
+
+        /* Timed wall span: concurrent submit + wait only (no verify/stats/lifecycle). */
+        demo_perf_begin(dev, summary->num_cores, &mark);
         for (rep = 0u; rep < repeats; ++rep) {
-            litenpu_tensor_view_t in_views[DEMO_MAX_IO];
-            litenpu_tensor_view_t out_views[DEMO_MAX_IO];
-            demo_zero_bytes(in_views, sizeof(in_views));
-            demo_zero_bytes(out_views, sizeof(out_views));
-            demo_build_views(&g_fx_post_gemm, 0u, in_info, out_info,
-                             g_demo_post_gemm_out[rep], in_views, out_views);
-            rc = litenpu_context_run_async(
-                ctxs[rep], in_views, g_fx_post_gemm.num_inputs,
-                out_views, g_fx_post_gemm.num_outputs, &handles[rep]);
-            if (rc != LITENPU_OK) {
-                if (first_err == LITENPU_OK) {
-                    first_err = rc;
-                }
+            submit_rc = litenpu_context_run_async(
+                ctxs[rep], NULL, 0u, NULL, 0u, &handles[rep]);
+            if (submit_rc != LITENPU_OK) {
                 break;
             }
             submitted[rep] = true;
-            summary->total_jobs_submitted += 1ULL;
         }
         for (rep = 0u; rep < repeats; ++rep) {
-            uint32_t job_diff = 0u;
-            uint32_t job_mis = 0u;
-            litenpu_run_stats_t rstats;
             if (!submitted[rep]) {
                 continue;
             }
-            demo_zero_bytes(&rstats, sizeof(rstats));
-            rc = litenpu_context_wait(ctxs[rep], handles[rep], DEMO_WAIT_TIMEOUT_MS, &rstats);
-            if (rc != LITENPU_OK) {
-                demo_log_rc(log_fn, log_ctx, "post_gemm_bench wait failed", rc);
+            wait_rc[rep] = litenpu_context_wait(
+                ctxs[rep], handles[rep], DEMO_WAIT_TIMEOUT_MS, &job_stats[rep]);
+        }
+        demo_perf_end(dev, &mark, summary);
+
+        if (submit_rc != LITENPU_OK && first_err == LITENPU_OK) {
+            first_err = submit_rc;
+        }
+        /* Drain bookkeeping, verification, and stats aggregation stay outside timed region. */
+        for (rep = 0u; rep < repeats; ++rep) {
+            uint32_t job_diff = 0u;
+            uint32_t job_mis = 0u;
+            if (!submitted[rep]) {
+                continue;
+            }
+            summary->total_jobs_submitted += 1ULL;
+            if (wait_rc[rep] != LITENPU_OK) {
+                demo_log_rc(log_fn, log_ctx, "post_gemm_bench wait failed", wait_rc[rep]);
                 if (first_err == LITENPU_OK) {
-                    first_err = rc;
+                    first_err = wait_rc[rep];
                 }
                 continue;
             }
-            demo_add_run_stats(summary, &rstats);
+            demo_add_run_stats(summary, &job_stats[rep]);
             rc = demo_verify_outputs(&g_fx_post_gemm, g_demo_post_gemm_out[rep], 0u,
                                      summary, true, &job_diff, &job_mis);
             if (job_diff > max_diff) {
@@ -1311,15 +1393,18 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
             }
         }
     } else {
+        /* Pool-limited freestanding path: per-job timing excludes lifecycle/verify. */
         for (rep = 0u; rep < created; ++rep) {
-            litenpu_context_destroy(ctxs[rep]);
-            ctxs[rep] = NULL;
+            if (ctxs[rep] != NULL) {
+                litenpu_context_destroy(ctxs[rep]);
+                ctxs[rep] = NULL;
+            }
         }
         created = 0u;
         for (rep = 0u; rep < repeats; ++rep) {
             uint32_t job_diff = 0u;
             uint32_t job_mis = 0u;
-            rc = demo_run_sync_job(model, &g_fx_post_gemm, 0u, in_info, out_info,
+            rc = demo_run_sync_job(dev, model, &g_fx_post_gemm, 0u, in_info, out_info,
                                    g_demo_post_gemm_out[rep], LITENPU_FALLBACK_AUTO_CPU, 0u,
                                    summary, true, &job_diff, &job_mis);
             if (rc != LITENPU_OK) {
@@ -1335,7 +1420,6 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
             mismatches += job_mis;
         }
     }
-    demo_perf_end(dev, &mark, summary);
 
     for (rep = 0u; rep < created; ++rep) {
         if (ctxs[rep] != NULL) {
@@ -1361,6 +1445,8 @@ static DEMO_NOINLINE int demo_run_post_gemm_bench(
         sb_put_u64(&sb, (uint64_t)DEMO_POST_GEMM_K);
         sb_puts(&sb, "x");
         sb_put_u64(&sb, (uint64_t)repeats);
+        sb_puts(&sb, " mode=");
+        sb_puts(&sb, concurrent_mode ? "concurrent" : "sequential_fallback");
         sb_puts(&sb, " descs=");
         sb_put_u64(&sb, (uint64_t)g_fx_post_gemm.template_count);
         sb_puts(&sb, " max_ulp=");
@@ -1388,7 +1474,6 @@ static DEMO_NOINLINE int demo_run_post_w4a8_gemm(
     litenpu_io_info_t in_info[DEMO_MAX_IO];
     litenpu_io_info_t out_info[DEMO_MAX_IO];
     litenpu_model_info_t minfo;
-    demo_perf_mark_t mark;
     uint32_t max_diff = 0u;
     uint32_t mismatches = 0u;
     int rc;
@@ -1408,14 +1493,12 @@ static DEMO_NOINLINE int demo_run_post_w4a8_gemm(
         return rc;
     }
 
-    demo_perf_begin(dev, summary->num_cores, &mark);
-    rc = demo_run_sync_job(model, &g_fx_post_w4, 0u, in_info, out_info, g_demo_post_w4_out,
+    rc = demo_run_sync_job(dev, model, &g_fx_post_w4, 0u, in_info, out_info, g_demo_post_w4_out,
                            LITENPU_FALLBACK_AUTO_CPU, 0u, summary, true,
                            &max_diff, &mismatches);
     if (rc == LITENPU_OK) {
         summary->total_jobs_submitted += 1ULL;
     }
-    demo_perf_end(dev, &mark, summary);
     if (rc != LITENPU_OK) {
         demo_log_rc(log_fn, log_ctx, "post_w4a8_gemm exec failed", rc);
     }
@@ -1532,6 +1615,13 @@ int litenpu_demo_run_all(
         sb_put_u64(&sb, caps.onchip_bytes);
         sb_puts(&sb, " feat=");
         sb_put_hex32(&sb, caps.feature_mask);
+        demo_emit_log(log_fn, log_ctx, &sb);
+    }
+
+    {
+        demo_strbuf_t sb;
+        sb_init(&sb);
+        sb_puts(&sb, "[DEMO] timing_scope=inference_only (GOPS/duty elapsed excludes model load, context lifecycle, view binding, verification, stats)");
         demo_emit_log(log_fn, log_ctx, &sb);
     }
 
