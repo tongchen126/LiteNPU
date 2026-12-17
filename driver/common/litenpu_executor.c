@@ -2204,6 +2204,40 @@ static bool exec_kernel_graph_key_match(
            (a->desc_crc32 == b->desc_crc32);
 }
 
+/*
+ * Reuse a cached key only when the template-generation stamp and every
+ * non-CRC key field match the current segment; otherwise recompute the CRC.
+ * Returns true when `key_out` was populated from `cache_entry` without CRC.
+ */
+static bool exec_kernel_graph_key_cached(
+    const litenpu_rt_model_t            *model,
+    uint32_t                             seg_off,
+    uint32_t                             seg_len,
+    const litenpu_binding_table_t       *bindings,
+    const litenpu_kernel_graph_entry_t  *cache_entry,
+    const litenpu_template_key_cache_t  *template_cache,
+    litenpu_kernel_graph_key_t          *key_out)
+{
+    if (cache_entry == NULL || template_cache == NULL ||
+        template_cache->cacheable == 0u ||
+        cache_entry->key_valid == 0u ||
+        cache_entry->template_sig_valid == 0u ||
+        cache_entry->template_sig != template_cache->signature) {
+        return false;
+    }
+    if (cache_entry->key.template_offset != seg_off ||
+        cache_entry->key.template_size != seg_len ||
+        cache_entry->key.num_descs !=
+            (seg_len / (uint32_t)LP_HW_TILE_DESC_BYTES) ||
+        cache_entry->key.required_features !=
+            model->loaded.header.required_features ||
+        cache_entry->key.used_space_mask != (uint32_t)bindings->valid_mask) {
+        return false;
+    }
+    *key_out = cache_entry->key;
+    return true;
+}
+
 /* Pure-HW Single-Segment Graph Build ----------------------------------------------------------- */
 
 int litenpu_exec_build_hw_graph_cached(
@@ -2266,7 +2300,7 @@ int litenpu_exec_build_hw_graph(
 
 /* Serial Execution ----------------------------------------------------------------------------- */
 
-int litenpu_exec_run_sync_cached(
+int litenpu_exec_run_sync_cached_ex(
     litenpu_rt_model_t                    *model,
     litenpu_rt_workspace_t                *ws,
     const uint8_t                         *relocated_templates,
@@ -2278,6 +2312,7 @@ int litenpu_exec_run_sync_cached(
     const litenpu_rt_slot_overrides_t     *slot_overrides,
     litenpu_kernel_graph_entry_t          *kg_cache,
     uint32_t                               kg_cache_cap,
+    const litenpu_template_key_cache_t    *template_cache,
     litenpu_run_stats_t                   *stats_out)
 {
     litenpu_device_t         *dev;
@@ -2436,10 +2471,15 @@ int litenpu_exec_run_sync_cached(
             if (rc != LITENPU_OK) {
                 return rc;
             }
-            exec_kernel_graph_key_build(model, relocated_templates, seg_off,
-                                        seg_len, bindings, &cache_key);
             if (kg_cache != NULL && seg_cache_idx < kg_cache_cap) {
                 cache_entry = &kg_cache[seg_cache_idx];
+                if (!exec_kernel_graph_key_cached(model, seg_off, seg_len,
+                                                  bindings, cache_entry,
+                                                  template_cache, &cache_key)) {
+                    exec_kernel_graph_key_build(model, relocated_templates,
+                                                seg_off, seg_len, bindings,
+                                                &cache_key);
+                }
                 if (cache_entry->key_valid != 0u &&
                     exec_kernel_graph_key_match(&cache_entry->key, &cache_key)) {
                     handle_in = cache_entry->handle;
@@ -2452,6 +2492,14 @@ int litenpu_exec_run_sync_cached(
                     cache_entry->key_valid = 1u;
                     cache_entry->handle    = 0u;
                     handle_in              = 0u;
+                }
+                if (template_cache != NULL &&
+                    template_cache->cacheable != 0u) {
+                    cache_entry->template_sig       = template_cache->signature;
+                    cache_entry->template_sig_valid = 1u;
+                } else {
+                    cache_entry->template_sig       = 0ULL;
+                    cache_entry->template_sig_valid = 0u;
                 }
             }
             seg_cache_idx += 1u;
@@ -2571,6 +2619,27 @@ int litenpu_exec_run_sync_cached(
         }
     }
     return LITENPU_OK;
+}
+
+int litenpu_exec_run_sync_cached(
+    litenpu_rt_model_t                    *model,
+    litenpu_rt_workspace_t                *ws,
+    const uint8_t                         *relocated_templates,
+    uint32_t                               templates_len,
+    const litenpu_binding_table_t         *bindings,
+    uint32_t                               preferred_core,
+    uint32_t                               flags,
+    uint32_t                               timeout_ms,
+    const litenpu_rt_slot_overrides_t     *slot_overrides,
+    litenpu_kernel_graph_entry_t          *kg_cache,
+    uint32_t                               kg_cache_cap,
+    litenpu_run_stats_t                   *stats_out)
+{
+    return litenpu_exec_run_sync_cached_ex(model, ws, relocated_templates,
+                                            templates_len, bindings,
+                                            preferred_core, flags, timeout_ms,
+                                            slot_overrides, kg_cache,
+                                            kg_cache_cap, NULL, stats_out);
 }
 
 int litenpu_exec_run_sync(
