@@ -37,6 +37,9 @@ static uint64_t litenpu_pool_default_sessions
 static uint64_t litenpu_pool_default_models
     [LITENPU_SESSION_STATIC_MODELS]
     [LITENPU_POOL_WORDS(LITENPU_POOL_MODEL_SLOT_BYTES)];
+static uint64_t litenpu_pool_default_model_plan_caches
+    [LITENPU_SESSION_STATIC_MODELS]
+    [LITENPU_POOL_WORDS(LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES)];
 static uint64_t litenpu_pool_default_delegates
     [LITENPU_SESSION_STATIC_DELEGATES]
     [LITENPU_POOL_WORDS(LITENPU_POOL_DELEGATE_SLOT_BYTES)];
@@ -99,7 +102,11 @@ static litenpu_pool_t litenpu_pool_default_state = {
         { (uint8_t *)litenpu_pool_default_runner_scratch,
           (size_t)LITENPU_RUNNER_STATIC_DESC_CAP * (size_t)LP_HW_TILE_DESC_BYTES,
           (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS, 0u },
+        { (uint8_t *)litenpu_pool_default_model_plan_caches,
+          (size_t)LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES,
+          (uint32_t)LITENPU_SESSION_STATIC_MODELS, 0u },
 #else
+        { NULL, 0u, 0u, 0u },
         { NULL, 0u, 0u, 0u },
         { NULL, 0u, 0u, 0u },
         { NULL, 0u, 0u, 0u },

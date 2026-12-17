@@ -144,6 +144,8 @@ typedef struct litenpu_rt_model {
     litenpu_rt_slot_t              slots_static[LITENPU_RT_MAX_SLOTS];
     litenpu_rt_slot_t             *slots_dyn;
     bool                           slots_heap_allocated;
+    int32_t                        plan_cache_pool_slot;   /* Static plan-cache pool slot or -1 */
+    bool                           plan_cache_heap_allocated; /* Plan cache via host hooks */
     bool                           initialized;
 } litenpu_rt_model_t;
 

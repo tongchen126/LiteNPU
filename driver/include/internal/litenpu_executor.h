@@ -28,6 +28,7 @@
 #include "litenpu_types.h"
 
 #include "litenpu_runtime.h"
+#include "litenpu_plan_cache.h"
 #include "litenpu_range_sync.h"
 
 #ifdef __cplusplus
@@ -54,32 +55,14 @@ extern "C" {
 
 /* Deterministic Frozen-Plan Summary ------------------------------------------------------------ */
 
-/*
- * Structural/semantic summary derived mechanically from the frozen v6 plan.
- * `logical_ops`/`padded_ops` are deterministic operation-count estimates derived
- * from decoded OpRecord logical/padded dimensions (for example 2*M*N*K for
- * GEMM/CONV2D, M*N for elementwise/pooling, 3/4*rows*C for norms/softmax); they
- * are plan statistics, not hardware overlap or throughput claims.
- */
-typedef struct {
-    uint32_t total_layers;
-    uint32_t hw_layers;
-    /* Genuine operator CPU fallback: only `LP_STEP_COMPUTE_CPU` steps. */
-    uint32_t cpu_fallback_layers;
-    /* Layout/transform/sync-only mechanics carried by the frozen plan (COPY_STRIDED,
-     * PAD_TAIL, TRANSPOSE, QUANTIZE, DEQUANTIZE, SYNC_RANGE). These execute via the
-     * host CPU path in declared order but are not CPU operator fallback layers; they do
-     * not trigger `LITENPU_FALLBACK_DISABLED` gating and still prevent pure-HW async. */
-    uint32_t layout_layers;
-    uint32_t hw_segments;
-    uint64_t logical_ops;
-    uint64_t padded_ops;
-    bool     pure_hw_single_seg;
-    uint32_t first_segment_offset_bytes;
-    uint32_t first_segment_bytes;
-} litenpu_exec_plan_info_t;
+/* `litenpu_exec_plan_info_t` is defined in `litenpu_plan_cache.h`. */
 
-/* Validate all frozen steps/OpRecords/GEMM payloads and summarize the plan. */
+/*
+ * Validate all frozen steps/OpRecords/GEMM payloads and summarize the plan.
+ * When the model owns a validated immutable plan cache, this returns the cached
+ * summary without traversing/decoding steps; otherwise it performs the full
+ * deterministic wire validation loop.
+ */
 int litenpu_exec_inspect_plan(
     const litenpu_rt_model_t *model,
     litenpu_exec_plan_info_t *info_out);

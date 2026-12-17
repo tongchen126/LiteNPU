@@ -19,6 +19,7 @@
 #include "litenpu_reloc.h"
 #include "litenpu_plan_loader.h"
 #include "litenpu_plan_loader_internal.h"
+#include "litenpu_plan_cache.h"
 
 /* Unaligned Little-Endian / Hash Helpers ------------------------------------------------------- */
 
@@ -356,6 +357,7 @@ int lp_load_unpack_step(const uint8_t *raw, lp_step_t *out)
     if (raw == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    LITENPU_TEST_PLAN_CACHE_INC(litenpu_test_plan_wire_unpack_step_calls);
     out->kind            = raw[LP_STEP_OFFSET_KIND];
     out->engine_id       = raw[LP_STEP_OFFSET_ENGINE_ID];
     out->flags           = raw[LP_STEP_OFFSET_FLAGS];
@@ -391,6 +393,7 @@ int lp_load_unpack_access(const uint8_t *raw, lp_access_t *out)
     if (raw == NULL || out == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    LITENPU_TEST_PLAN_CACHE_INC(litenpu_test_plan_wire_unpack_access_calls);
     out->buffer_slot = lp_ld_rd16(raw + LP_ACCESS_OFFSET_BUFFER_SLOT);
     out->mode        = raw[LP_ACCESS_OFFSET_MODE];
     out->flags       = raw[LP_ACCESS_OFFSET_FLAGS];
@@ -491,6 +494,10 @@ int lp_load_read_step(const lp_loaded_package_t *loaded, uint32_t index, lp_step
     if (loaded->steps_raw == NULL || index >= loaded->step_count) {
         return LITENPU_ERR_BOUNDS;
     }
+    if (loaded->plan_cache != NULL && index < loaded->plan_cache->step_count) {
+        *out = loaded->plan_cache->steps[index];
+        return LITENPU_OK;
+    }
     return lp_load_unpack_step(loaded->steps_raw + (size_t)index * LP_STEP_BYTES, out);
 }
 
@@ -513,6 +520,10 @@ int lp_load_read_access(const lp_loaded_package_t *loaded, uint32_t index, lp_ac
     }
     if (loaded->access_raw == NULL || index >= loaded->access_count) {
         return LITENPU_ERR_BOUNDS;
+    }
+    if (loaded->plan_cache != NULL && index < loaded->plan_cache->access_count) {
+        *out = loaded->plan_cache->accesses[index];
+        return LITENPU_OK;
     }
     return lp_load_unpack_access(
         loaded->access_raw + (size_t)index * LP_ACCESS_BYTES, out);

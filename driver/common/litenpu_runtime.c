@@ -16,6 +16,7 @@
  */
 
 #include "litenpu_runtime.h"
+#include "litenpu_plan_cache.h"
 #include "litenpu_hw_desc_contract_gen.h"
 
 /* Small Freestanding Helpers ------------------------------------------------------------------- */
@@ -490,6 +491,7 @@ static void rt_model_release_resources(litenpu_rt_model_t *rt)
     litenpu_rt_slot_t *slots;
     uint32_t i;
 
+    litenpu_plan_cache_release(rt);
     slots = rt_model_slots_mut(rt);
     if (dev != NULL && slots != NULL && rt->slot_count > 0u) {
         for (i = 0u; i < rt->slot_count; ++i) {
@@ -864,6 +866,7 @@ int litenpu_rt_model_init(
         return LITENPU_ERR_NULL_PTR;
     }
     litenpu_drv_memzero(rt, sizeof(*rt));
+    rt->plan_cache_pool_slot = -1;
     if (dev == NULL || pkg_blob == NULL) {
         rt->load_diag.code = LITENPU_ERR_NULL_PTR;
         return LITENPU_ERR_NULL_PTR;
@@ -1050,6 +1053,12 @@ int litenpu_rt_model_init(
         }
     }
 
+    /* Optional immutable decoded plan cache: attach before slot/layout mapping so
+     * load-time slot mapping and later inspect/warm paths reuse decoded records.
+     * On validation/allocation failure the model still loads and inspect/warm
+     * paths use the deterministic wire fallback (preserving existing
+     * malformed-package error timing). */
+    (void)litenpu_plan_cache_attach(rt);
     rc = rt_model_setup_slots(rt);
     if (rc != LITENPU_OK) {
         goto fail_cleanup;
