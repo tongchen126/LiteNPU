@@ -589,8 +589,13 @@ class TestRealModelLoaderParity(_LoaderProbeMixin, unittest.TestCase):
         vit = self.results["vit_b16"]
         parsed = vit.parsed
         self.assertEqual(vit.metadata["template_fallback_steps"], [])
-        step7 = parsed.steps[7]
-        self.assertEqual(vit.metadata["steps"][7]["name"], "const_load_7")
+        # Identity reshape views fold away, so locate the payload step by frozen layer name.
+        vit_const_idx = next(
+            i for i, s in enumerate(vit.metadata["steps"])
+            if s["name"] == "const_load_7"
+        )
+        step7 = parsed.steps[vit_const_idx]
+        self.assertEqual(vit.metadata["steps"][vit_const_idx]["name"], "const_load_7")
         self.assertEqual(int(step7.kind), int(ps.StepKind.COMPUTE_HW))
         self.assertEqual(int(step7.engine_id), int(ps.EngineId.TILE))
         self.assertEqual(int(step7.payload_kind), int(ps.PayloadKind.GEMM))

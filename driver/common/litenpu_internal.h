@@ -746,7 +746,7 @@ static inline void litenpu_drv_memzero(void *dst, size_t n)
         d[i] = 0u;
         ++i;
     }
-    while ((n - i) >= w) {
+    while (i <= n && (n - i) >= w) {
         *(uintptr_t *)(void *)(d + i) = (uintptr_t)0u;
         i += w;
     }
@@ -776,7 +776,7 @@ static inline void litenpu_drv_memset(void *dst, uint8_t value, size_t n)
         d[i] = value;
         ++i;
     }
-    while ((n - i) >= w) {
+    while (i <= n && (n - i) >= w) {
         *(uintptr_t *)(void *)(d + i) = word;
         i += w;
     }
@@ -801,7 +801,7 @@ static inline void litenpu_drv_memcpy_fwd(
             d[i] = s[i];
             ++i;
         }
-        while ((n - i) >= w) {
+        while (i <= n && (n - i) >= w) {
             uintptr_t v = *(const uintptr_t *)(const void *)(s + i);
             *(uintptr_t *)(void *)(d + i) = v;
             i += w;
@@ -828,7 +828,7 @@ static inline void litenpu_drv_memcpy_bwd(
             --i;
             d[i] = s[i];
         }
-        while (i >= w) {
+        while (i >= w && i <= n) {
             uintptr_t v;
             i -= w;
             v = *(const uintptr_t *)(const void *)(s + i);
