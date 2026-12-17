@@ -1612,8 +1612,24 @@ class TestV4Mf01RunnerBaking(unittest.TestCase):
             batch_size=2,
         )
 
-        shared = baremetal_static_audit(force=True)["shared_driver_common_static"]
+        audit = baremetal_static_audit(force=True)
+        shared = audit["shared_driver_common_static"]
         self.assertTrue(bool(shared.get("shared_zero_malloc_scan_ok")))
+        self.assertEqual(int(shared.get("runner_static_max_slots_baremetal_profile") or 0), 4)
+        self.assertEqual(int(shared.get("runner_static_max_slots_host") or 0), 4)
+        self.assertEqual(int(shared.get("context_static_contexts_baremetal_profile") or 0), 4)
+        self.assertEqual(int(shared.get("session_static_sessions_baremetal_profile") or 0), 4)
+        self.assertEqual(int(shared.get("session_static_models_baremetal_profile") or 0), 2)
+        self.assertEqual(int(shared.get("session_async_slots") or 0), 2)
+        note = str(shared.get("static_pool_limits_note") or "")
+        for token in ("4 runner slots", "4 contexts", "2 model slots", "4 session slots",
+                      "16384 B plan-cache slot", "32768 B shared-template slot",
+                      "20480 B runner scratch", "655360 B total static pool budget"):
+            self.assertIn(token, note)
+        self.assertEqual(
+            audit["baremetal_backend_static"].get("timer_source"),
+            "rdcycle > timer0 > sw_tick",
+        )
         baked_paths = shared.get("descriptor_buf_baked_paths")
         self.assertIsInstance(baked_paths, dict)
         self.assertEqual(

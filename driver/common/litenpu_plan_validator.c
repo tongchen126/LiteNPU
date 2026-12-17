@@ -1685,13 +1685,14 @@ static int lp_pv_validate_relocs_raw(
     /*
      * Duplicate/overlap validation in O(reloc_count): valid relocation targets
      * are one of six 4-byte descriptor field zones; width64 OP_SET_BASE spans
-     * the first two zones (in_base+weight_base). A 6-bit zone occupancy map per
-     * template descriptor catches every overlapping pair directly.
+     * the first two zones (in_base+weight_base). Check one zone at a time with
+     * a single 512-byte template bitset so the freestanding stack footprint
+     * stays bounded (previously 6 x 128 uint32_t = 3,072 bytes).
      */
     {
         uint32_t template_count = templates_size / (uint32_t)LP_HWD_BYTES;
         uint32_t zone_words = (template_count + 31u) / 32u;
-        uint32_t zones[6][(LP_MAX_TEMPLATES + 31u) / 32u];
+        uint32_t zone_bits[(LP_MAX_TEMPLATES + 31u) / 32u];
         uint32_t z;
         if (template_count > (uint32_t)LP_MAX_TEMPLATES) {
             return LITENPU_ERR_BAD_PACKAGE;
@@ -1699,52 +1700,49 @@ static int lp_pv_validate_relocs_raw(
         for (z = 0u; z < 6u; ++z) {
             uint32_t w;
             for (w = 0u; w < zone_words; ++w) {
-                zones[z][w] = 0u;
+                zone_bits[w] = 0u;
             }
-        }
-        for (i = 0u; i < reloc_count; ++i) {
-            const uint8_t *pi = relocs_raw + (size_t)i * LP_RELOC_BYTES;
-            uint32_t start = lp_pv_rd32(pi + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
-            uint8_t  width = pi[LP_RELOC_OFFSET_WIDTH];
-            uint32_t desc_index = start / (uint32_t)LP_HWD_BYTES;
-            uint32_t intra = start % (uint32_t)LP_HWD_BYTES;
-            uint32_t mask;
-            uint32_t w;
-            uint32_t bit;
-            if (desc_index >= template_count) {
-                return LITENPU_ERR_BAD_PACKAGE;
-            }
-            if (width == (uint8_t)LP_RELOC_WIDTH_32) {
-                uint32_t zone;
-                if (intra == LP_HWD_FIELD_IN_BASE_OFFSET) {
-                    zone = 0u;
-                } else if (intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET) {
-                    zone = 1u;
-                } else if (intra == LP_HWD_FIELD_EPI_BASE_OFFSET) {
-                    zone = 2u;
-                } else if (intra == LP_HWD_FIELD_OUT_BASE_OFFSET) {
-                    zone = 3u;
-                } else if (intra == LP_HWD_FIELD_IN2_BASE_OFFSET) {
-                    zone = 4u;
-                } else if (intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET) {
-                    zone = 5u;
-                } else {
+            for (i = 0u; i < reloc_count; ++i) {
+                const uint8_t *pi = relocs_raw + (size_t)i * LP_RELOC_BYTES;
+                uint32_t start = lp_pv_rd32(pi + LP_RELOC_OFFSET_TEMPLATE_BYTE_OFFSET);
+                uint8_t  width = pi[LP_RELOC_OFFSET_WIDTH];
+                uint32_t desc_index = start / (uint32_t)LP_HWD_BYTES;
+                uint32_t intra = start % (uint32_t)LP_HWD_BYTES;
+                uint32_t mask;
+                uint32_t bit;
+                if (desc_index >= template_count) {
                     return LITENPU_ERR_BAD_PACKAGE;
                 }
-                mask = (uint32_t)1u << zone;
-            } else {
-                mask = 0x3u; /* in_base [4,8) + weight_base [8,12) */
-            }
-            w = desc_index >> 5;
-            bit = (uint32_t)1u << (desc_index & 31u);
-            for (z = 0u; z < 6u; ++z) {
+                if (width == (uint8_t)LP_RELOC_WIDTH_32) {
+                    uint32_t zone;
+                    if (intra == LP_HWD_FIELD_IN_BASE_OFFSET) {
+                        zone = 0u;
+                    } else if (intra == LP_HWD_FIELD_WEIGHT_BASE_OFFSET) {
+                        zone = 1u;
+                    } else if (intra == LP_HWD_FIELD_EPI_BASE_OFFSET) {
+                        zone = 2u;
+                    } else if (intra == LP_HWD_FIELD_OUT_BASE_OFFSET) {
+                        zone = 3u;
+                    } else if (intra == LP_HWD_FIELD_IN2_BASE_OFFSET) {
+                        zone = 4u;
+                    } else if (intra == LP_HWD_FIELD_IN2_STRIDE_OFFSET) {
+                        zone = 5u;
+                    } else {
+                        return LITENPU_ERR_BAD_PACKAGE;
+                    }
+                    mask = (uint32_t)1u << zone;
+                } else {
+                    mask = 0x3u; /* in_base [4,8) + weight_base [8,12) */
+                }
                 if ((mask & ((uint32_t)1u << z)) == 0u) {
                     continue;
                 }
-                if ((zones[z][w] & bit) != 0u) {
+                w = desc_index >> 5;
+                bit = (uint32_t)1u << (desc_index & 31u);
+                if ((zone_bits[w] & bit) != 0u) {
                     return LITENPU_ERR_BAD_PACKAGE;
                 }
-                zones[z][w] |= bit;
+                zone_bits[w] |= bit;
             }
         }
     }

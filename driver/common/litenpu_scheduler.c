@@ -1082,8 +1082,17 @@ int sched_refresh_core_locked(litenpu_device_t *dev, uint32_t core_id)
 
     {
         bool progress_updated = false;
-        if (hw_rptr != core->wd_last_rptr || core->active_jobs == 0u) {
+        if (hw_rptr != core->wd_last_rptr) {
+            /*
+             * Refresh the PERF watchdog baseline together with RPTR on actual
+             * ring progress only; steady-state polls keep the reduced CSR set.
+             */
+            uint32_t perf_cyc = rd(bctx, core_id, LITENPU_REG_PERF_CYCLES);
             core->wd_last_rptr        = hw_rptr;
+            core->wd_last_perf_cyc    = perf_cyc;
+            core->wd_last_progress_us = dev->ops->now_us(bctx);
+            progress_updated          = true;
+        } else if (core->active_jobs == 0u) {
             core->wd_last_progress_us = dev->ops->now_us(bctx);
             progress_updated          = true;
         }
@@ -1158,7 +1167,9 @@ int sched_refresh_core_locked(litenpu_device_t *dev, uint32_t core_id)
         core->hw_completed_seq = hw_seq;
         sched_update_inflight_locked(core);
         if (hw_rptr != core->wd_last_rptr) {
+            uint32_t perf_cyc = rd(bctx, core_id, LITENPU_REG_PERF_CYCLES);
             core->wd_last_rptr        = hw_rptr;
+            core->wd_last_perf_cyc    = perf_cyc;
             core->wd_last_progress_us = dev->ops->now_us(bctx);
         }
         sched_retire_completed_slots_locked(dev, core_id, hw_seq);
@@ -1175,7 +1186,9 @@ int sched_refresh_core_locked(litenpu_device_t *dev, uint32_t core_id)
         core->hw_completed_seq = hw_seq;
         sched_update_inflight_locked(core);
         if (hw_rptr != core->wd_last_rptr) {
+            uint32_t perf_cyc = rd(bctx, core_id, LITENPU_REG_PERF_CYCLES);
             core->wd_last_rptr        = hw_rptr;
+            core->wd_last_perf_cyc    = perf_cyc;
             core->wd_last_progress_us = dev->ops->now_us(bctx);
         }
         sched_retire_completed_slots_locked(dev, core_id, hw_seq);
@@ -1384,7 +1397,18 @@ void litenpu_sched_shutdown_device(litenpu_device_t *dev)
     {
         uint32_t ps;
         for (ps = 0u; ps < (uint32_t)LITENPU_SCHED_PIN_SETS; ++ps) {
-            if (dev->pin_set_refs[ps][0] != NULL) {
+            bool set_in_use =
+                ((dev->pin_set_free_bitmap[ps >> 5] &
+                  (1u << (ps & 31u))) == 0u);
+            uint32_t s;
+
+            for (s = 0u; s < (uint32_t)LITENPU_NUM_BINDABLE_SPACES; ++s) {
+                if (dev->pin_set_refs[ps][s] != NULL) {
+                    set_in_use = true;
+                    break;
+                }
+            }
+            if (set_in_use) {
                 sched_pin_set_release_locked(dev, (int32_t)ps);
             }
         }

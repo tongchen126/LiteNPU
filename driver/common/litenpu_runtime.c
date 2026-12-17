@@ -1333,7 +1333,11 @@ int litenpu_rt_model_attach_shared_templates(litenpu_rt_model_t *rt)
     rc = litenpu_pool_claim(dev->pool, LITENPU_POOL_MODEL_TEMPLATES,
                             (size_t)tbytes, &mem, &pool_slot);
     if (rc != LITENPU_OK || mem == NULL) {
-        return LITENPU_OK;
+        /* Eligible model could not claim shared storage: report the failure and
+         * record it so callers/tests do not mistake it for a successful attach;
+         * runners retain their per-runner descriptor fallback. */
+        rt->shared_templates_state = LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED;
+        return (rc != LITENPU_OK) ? rc : LITENPU_ERR_POOL_EXHAUSTED;
     }
     litenpu_drv_memcpy(mem, rt->loaded.templates_raw, (size_t)tbytes);
     pkg_view = rt->loaded;
@@ -1343,11 +1347,13 @@ int litenpu_rt_model_attach_shared_templates(litenpu_rt_model_t *rt)
                                  bindings, rt->slot_count, &diag);
     if (rc != LITENPU_OK) {
         litenpu_pool_release(dev->pool, LITENPU_POOL_MODEL_TEMPLATES, pool_slot);
-        return LITENPU_OK;
+        rt->shared_templates_state = LITENPU_RT_SHARED_TEMPLATES_RELOC_FAILED;
+        return rc;
     }
     rt->shared_templates = (const uint8_t *)mem;
     rt->shared_templates_bytes = tbytes;
     rt->shared_templates_pool_slot = pool_slot;
+    rt->shared_templates_state = LITENPU_RT_SHARED_TEMPLATES_ATTACHED;
     return LITENPU_OK;
 }
 

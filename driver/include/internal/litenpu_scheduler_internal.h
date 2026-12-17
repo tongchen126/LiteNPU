@@ -28,6 +28,31 @@ static inline bool sched_seq_reached(uint32_t actual_seq, uint32_t target_seq)
     return ((int32_t)(actual_seq - target_seq)) >= 0;
 }
 
+/*
+ * Record an observed RPTR/PERF progress transition against the last-seen
+ * watchdog baseline. Returns true when either counter advanced; callers update
+ * the stored baseline and `wd_last_progress_us` together so a job that makes
+ * one progress step and then stalls is still detected on the next check.
+ */
+static inline bool sched_note_progress_locked(
+    litenpu_core_state_t *core,
+    uint32_t              cur_rptr,
+    uint32_t              cur_perf_cyc,
+    uint64_t              now_us)
+{
+    if (core == NULL) {
+        return false;
+    }
+    if (cur_rptr != core->wd_last_rptr ||
+        cur_perf_cyc != core->wd_last_perf_cyc) {
+        core->wd_last_rptr        = cur_rptr;
+        core->wd_last_perf_cyc    = cur_perf_cyc;
+        core->wd_last_progress_us = now_us;
+        return true;
+    }
+    return false;
+}
+
 /* Cross-file scheduler helpers (shared by `litenpu_scheduler.c` and `litenpu_scheduler_wait.c`) - */
 
 litenpu_sched_job_slot_t *sched_find_job_slot_locked(

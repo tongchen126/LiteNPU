@@ -163,6 +163,12 @@ typedef struct {
     bool     copy_pkg_blob;  /* true: copy blob via host_alloc; false: borrow caller blob */
 } litenpu_rt_model_cfg_t;
 
+/* Optional shared baked-template attach outcome (`shared_templates_state`). */
+#define LITENPU_RT_SHARED_TEMPLATES_NONE          0u /* not eligible / empty template set */
+#define LITENPU_RT_SHARED_TEMPLATES_ATTACHED      1u /* model-owned relocated copy attached */
+#define LITENPU_RT_SHARED_TEMPLATES_POOL_FAILED   2u /* eligible, template pool claim failed */
+#define LITENPU_RT_SHARED_TEMPLATES_RELOC_FAILED  3u /* eligible, relocation apply failed */
+
 /*
  * Validated immutable runtime model. All resources are released by
  * `litenpu_rt_model_fini()` / `litenpu_rt_model_destroy()`.
@@ -206,6 +212,7 @@ typedef struct litenpu_rt_model {
     const uint8_t                 *shared_templates;
     uint32_t                       shared_templates_bytes;
     int32_t                        shared_templates_pool_slot;
+    uint8_t                        shared_templates_state;
     bool                           initialized;
 } litenpu_rt_model_t;
 

@@ -542,8 +542,6 @@ int litenpu_wait(litenpu_device_t *dev, litenpu_fence_t fence, uint32_t timeout_
     uint64_t timeout_us;
     uint64_t prev_us;
     uint32_t dead_clock_spins = 0u;
-    uint32_t start_rptr;
-    uint32_t start_perf;
     int rc;
 
     if (dev == NULL) {
@@ -589,10 +587,8 @@ int litenpu_wait(litenpu_device_t *dev, litenpu_fence_t fence, uint32_t timeout_
     start_us   = dev->ops->now_us(dev->bctx);
     prev_us    = start_us;
     timeout_us = (uint64_t)eff_timeout_ms * 1000ULL;
-    /* Reuse the refreshed RPTR snapshot; only the PERF baseline needs one read
-     * (both baselines are consumed only on the timeout/watchdog path). */
-    start_rptr = dev->cores[fence.core_id].wd_last_rptr;
-    start_perf = dev->ops->reg_read32(dev->bctx, fence.core_id, LITENPU_REG_PERF_CYCLES);
+    /* Progress is compared against the core's last-seen RPTR/PERF watchdog
+     * baseline (refreshed on poll progress and on each timeout check). */
 
     for (;;) {
         uint64_t cur_us = dev->ops->now_us(dev->bctx);
@@ -634,13 +630,13 @@ int litenpu_wait(litenpu_device_t *dev, litenpu_fence_t fence, uint32_t timeout_
                 uint64_t stall_thresh_us = (dev->watchdog_stall_ms > 0u)
                     ? ((uint64_t)dev->watchdog_stall_ms * 1000ULL)
                     : timeout_us;
+                bool progressed = sched_note_progress_locked(
+                    core, cur_rptr, cur_perf, check_us);
                 uint64_t no_prog_us = (check_us >= core->wd_last_progress_us)
                     ? (check_us - core->wd_last_progress_us)
                     : 0ULL;
                 bool made_progress = (dead_clock_spins < LITENPU_DEAD_CLOCK_GUARD_SPINS) &&
-                                     ((cur_rptr != start_rptr) ||
-                                      (cur_perf != start_perf) ||
-                                      (no_prog_us < stall_thresh_us));
+                                     (progressed || no_prog_us < stall_thresh_us);
 
                 if (!made_progress) {
                     litenpu_sched_job_slot_t *slot;
@@ -906,9 +902,6 @@ int litenpu_wait_idle(litenpu_device_t *dev, uint32_t core_id, uint32_t timeout_
     uint64_t timeout_us;
     uint64_t prev_us;
     uint32_t dead_clock_spins = 0u;
-    uint32_t start_rptr[LITENPU_MAX_CORES];
-    uint32_t start_perf[LITENPU_MAX_CORES];
-    uint32_t init_c;
     int first_err = LITENPU_OK;
 
     if (dev == NULL) {
@@ -938,11 +931,6 @@ int litenpu_wait_idle(litenpu_device_t *dev, uint32_t core_id, uint32_t timeout_
     start_us   = dev->ops->now_us(dev->bctx);
     prev_us    = start_us;
     timeout_us = (uint64_t)eff_timeout_ms * 1000ULL;
-
-    for (init_c = c_begin; init_c < c_end; ++init_c) {
-        start_rptr[init_c] = dev->ops->reg_read32(dev->bctx, init_c, LITENPU_REG_CMDQ_RPTR);
-        start_perf[init_c] = dev->ops->reg_read32(dev->bctx, init_c, LITENPU_REG_PERF_CYCLES);
-    }
 
     for (;;) {
         uint32_t busy_mask = 0u;
@@ -1012,13 +1000,13 @@ int litenpu_wait_idle(litenpu_device_t *dev, uint32_t core_id, uint32_t timeout_
                         uint32_t cur_perf = dev->ops->reg_read32(
                             dev->bctx, c, LITENPU_REG_PERF_CYCLES
                         );
+                        bool progressed = sched_note_progress_locked(
+                            core, cur_rptr, cur_perf, check_us);
                         uint64_t no_prog_us = (check_us >= core->wd_last_progress_us)
                             ? (check_us - core->wd_last_progress_us)
                             : 0ULL;
                         bool made_progress = (dead_clock_spins < LITENPU_DEAD_CLOCK_GUARD_SPINS) &&
-                                             ((cur_rptr != start_rptr[c]) ||
-                                              (cur_perf != start_perf[c]) ||
-                                              (no_prog_us < stall_thresh_us));
+                                             (progressed || no_prog_us < stall_thresh_us);
                         if (!made_progress) {
                             core->stats.dma_timeout_count += 1u;
                             core->stats.last_err_idx       = cur_rptr;

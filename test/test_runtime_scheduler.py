@@ -575,7 +575,7 @@ static uint32_t probe_count_used_pin_sets(const litenpu_device_t *dev)
     uint32_t i;
     uint32_t count = 0u;
     for (i = 0u; i < (uint32_t)LITENPU_SCHED_PIN_SETS; ++i) {
-        if (dev->pin_set_refs[i][0] != NULL) {
+        if ((dev->pin_set_free_bitmap[i >> 5] & (1u << (i & 31u))) == 0u) {
             count += 1u;
         }
     }
@@ -594,6 +594,9 @@ typedef struct {
     uint32_t  fake_perf[LITENPU_MAX_CORES];
     uint32_t  held_wptr[LITENPU_MAX_CORES];
     uint8_t   has_held_wptr[LITENPU_MAX_CORES];
+    uint32_t  wait_irq_calls;
+    uint32_t  wait_irq_last_slice_ms;
+    uint32_t  wait_irq_release_mask;
     uint32_t  feature_override_valid_mask;
     uint32_t  feature_override_mask[LITENPU_MAX_CORES];
 } wrap_ctx_t;
@@ -684,6 +687,36 @@ static int wrap_mem_sync64(void *bctx, litenpu_dev_addr_t dev_addr, void *host_p
     return g_inner_ops->mem_sync64(w->inner_bctx, dev_addr, host_ptr, size, dir);
 }
 
+static void wrap_release_core(wrap_ctx_t *w, uint32_t core_id);
+
+static int wrap_wait_irq(void *bctx, uint32_t core_mask, uint32_t *ready_mask_out,
+                         uint32_t timeout_ms)
+{
+    wrap_ctx_t *w = (wrap_ctx_t *)bctx;
+    uint32_t rel;
+    uint32_t c;
+
+    if (w == NULL || ready_mask_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    w->wait_irq_calls += 1u;
+    w->wait_irq_last_slice_ms = timeout_ms;
+    rel = w->wait_irq_release_mask & core_mask;
+    if (rel != 0u) {
+        for (c = 0u; c < LITENPU_MAX_CORES; ++c) {
+            if ((rel & (1u << c)) != 0u) {
+                wrap_release_core(w, c);
+            }
+        }
+        w->wait_irq_release_mask &= ~rel;
+        *ready_mask_out = rel;
+        return LITENPU_OK;
+    }
+    *ready_mask_out = 0u;
+    w->fake_now_us += (uint64_t)timeout_ms * 1000ULL;
+    return LITENPU_ERR_HAL_TIMEOUT;
+}
+
 static uint64_t wrap_now_us(void *bctx)
 {
     wrap_ctx_t *w = (wrap_ctx_t *)bctx;
@@ -702,7 +735,7 @@ static const litenpu_backend_ops_t g_wrap_ops = {
     wrap_mem_alloc64,
     wrap_mem_free64,
     wrap_mem_sync64,
-    NULL,
+    wrap_wait_irq,
     wrap_now_us
 };
 
@@ -3173,6 +3206,114 @@ static int test_placement_cap_edges(void)
     return 0;
 }
 
+/* Case 15: Watchdog Progress Baseline Refresh Then Stall Detection ----------------------------- */
+
+static int test_timeout_watchdog_progress_stall(void)
+{
+    litenpu_device_t *dev = NULL;
+    wrap_ctx_t w;
+    void *inner = NULL;
+    litenpu_bo_t *bo = NULL;
+    litenpu_binding_table_t bt;
+    litenpu_submit_opts_t opts;
+    litenpu_hw_tile_desc_t desc;
+    litenpu_device_cfg_t cfg;
+    litenpu_fence_t fence;
+    litenpu_sched_stats_t ss;
+    int rc;
+
+    litenpu_device_cfg_init_default(&cfg);
+    cfg.watchdog_stall_ms = PROBE_WATCHDOG_STALL_MS;
+    CHECK(open_wrap_device(&dev, &w, &inner, PROBE_CORES_ONE,
+                           PROBE_RING_ORDER_PROBE, &cfg) == LITENPU_OK && dev != NULL,
+          "open progress-stall device");
+    wrap_hold_core(&w, 0u, true);
+    CHECK(litenpu_bo_alloc(dev, LITENPU_BO_ARENA, PROBE_BO_BYTES, &bo) == LITENPU_OK,
+          "progress-stall bo alloc");
+    litenpu_binding_init(&bt);
+    CHECK(litenpu_binding_set_bo(&bt, (uint8_t)LITENPU_SPACE_ARENA, bo) == LITENPU_OK,
+          "progress-stall bind bo");
+    litenpu_submit_opts_init_default(&opts);
+    opts.preferred_core = 0u;
+    probe_make_marker_nop(&desc, PROBE_MARKER_WATCHDOG_0);
+    rc = litenpu_submit_descs(dev, &desc, 1u, &bt, &opts, &fence);
+    CHECK(rc == LITENPU_OK, "progress-stall submit");
+
+    /* First timeout: PERF_CYCLES advances on read -> progress, no watchdog reset. */
+    CHECK_EQ_I32(litenpu_wait(dev, fence, PROBE_WAIT_SHORT_MS),
+                 LITENPU_ERR_HAL_TIMEOUT, "progressing wait timeout");
+    CHECK(litenpu_get_sched_stats(dev, &ss) == LITENPU_OK, "progressing stats");
+    CHECK_EQ_U32(ss.total_watchdog_resets, 0u, "progressing no reset");
+    CHECK_EQ_U32(ss.cores[0].dma_timeout_count, 0u, "progressing no dma timeout");
+    CHECK_EQ_U32(ss.cores[0].reset_epoch, 0u, "progressing epoch stable");
+    CHECK_EQ_U32(bo->pin_count, 1u, "progressing retains pin");
+
+    /* Freeze PERF_CYCLES: a job that made progress earlier must still trip the
+     * progress-based watchdog once its stall window elapses. */
+    w.progressing_mask &= ~1u;
+    CHECK_EQ_I32(litenpu_wait(dev, fence, PROBE_WATCHDOG_TIMEOUT_MS),
+                 LITENPU_ERR_HAL_TIMEOUT, "stalled-after-progress wait timeout");
+    CHECK(litenpu_get_sched_stats(dev, &ss) == LITENPU_OK, "stalled stats");
+    CHECK_EQ_U32(ss.total_watchdog_resets, 1u, "stalled watchdog reset total");
+    CHECK_EQ_U32(ss.cores[0].watchdog_resets, 1u, "stalled core watchdog reset");
+    CHECK_EQ_U32(ss.cores[0].reset_epoch, 1u, "stalled epoch increment");
+    CHECK(ss.cores[0].dma_timeout_count >= 1u, "stalled dma timeout counter");
+    CHECK(ss.cores[0].failed_jobs >= 1u, "stalled failed job retired");
+    CHECK_EQ_U32(bo->pin_count, 0u, "stalled reset unpins bo");
+    CHECK(litenpu_bo_free(dev, bo) == LITENPU_OK, "stalled free bo");
+    CHECK_EQ_I32(litenpu_poll(dev, fence), LITENPU_ERR_HAL_TIMEOUT,
+                 "stalled poll returns timeout");
+    close_wrap_device(dev, inner);
+    return 0;
+}
+
+/* Case 16: IRQ Wait Path Wakeup Accounting ----------------------------------------------------- */
+
+static int test_wait_irq_wakeup(void)
+{
+    litenpu_device_t *dev = NULL;
+    wrap_ctx_t w;
+    void *inner = NULL;
+    litenpu_bo_t *bo = NULL;
+    litenpu_binding_table_t bt;
+    litenpu_submit_opts_t opts;
+    litenpu_hw_tile_desc_t desc;
+    litenpu_device_cfg_t cfg;
+    litenpu_fence_t fence;
+    litenpu_sched_stats_t ss;
+    int rc;
+
+    litenpu_device_cfg_init_default(&cfg);
+    cfg.enable_irqs = true;
+    CHECK(open_wrap_device(&dev, &w, &inner, PROBE_CORES_ONE,
+                           PROBE_RING_ORDER_PROBE, &cfg) == LITENPU_OK && dev != NULL,
+          "open irq wait device");
+    wrap_hold_core(&w, 0u, false);
+    w.wait_irq_release_mask = 1u;
+    CHECK(litenpu_bo_alloc(dev, LITENPU_BO_ARENA, PROBE_BO_BYTES, &bo) == LITENPU_OK,
+          "irq wait bo alloc");
+    litenpu_binding_init(&bt);
+    CHECK(litenpu_binding_set_bo(&bt, (uint8_t)LITENPU_SPACE_ARENA, bo) == LITENPU_OK,
+          "irq wait bind bo");
+    litenpu_submit_opts_init_default(&opts);
+    opts.preferred_core = 0u;
+    probe_make_marker_nop(&desc, PROBE_MARKER_WATCHDOG_1);
+    rc = litenpu_submit_descs(dev, &desc, 1u, &bt, &opts, &fence);
+    CHECK(rc == LITENPU_OK, "irq wait submit");
+    CHECK(litenpu_wait(dev, fence, PROBE_WAIT_LONG_MS) == LITENPU_OK,
+          "irq wait completes after wake");
+    CHECK(w.wait_irq_calls >= 1u, "irq wait hook invoked");
+    CHECK(w.wait_irq_last_slice_ms > 0u && w.wait_irq_last_slice_ms <= PROBE_WAIT_LONG_MS,
+          "irq wait slice bounded");
+    CHECK(litenpu_get_sched_stats(dev, &ss) == LITENPU_OK, "irq wait stats");
+    CHECK(ss.cores[0].irq_wakeups >= 1ULL, "irq wakeup counted");
+    CHECK_EQ_U64(ss.cores[0].completed_jobs, 1u, "irq wait completed jobs");
+    CHECK_EQ_U32(bo->pin_count, 0u, "irq wait unpins bo");
+    CHECK(litenpu_bo_free(dev, bo) == LITENPU_OK, "irq wait free bo");
+    close_wrap_device(dev, inner);
+    return 0;
+}
+
 /* Probe Case Table & Dispatcher ---------------------------------------------------------------- */
 
 typedef struct {
@@ -3194,7 +3335,9 @@ static const probe_case_t g_cases[] = {
     { "static_pool_and_job_table",      test_static_pool_config_and_job_table_rollback },
     { "submit_validation_rollback",     test_submit_validation_rollback },
     { "fence_outcome_retention_reuse",  test_fence_outcome_retention_and_reuse },
-    { "placement_cap_edges",            test_placement_cap_edges }
+    { "placement_cap_edges",            test_placement_cap_edges },
+    { "watchdog_progress_stall",        test_timeout_watchdog_progress_stall },
+    { "wait_irq_wakeup",                test_wait_irq_wakeup }
 };
 
 int main(int argc, char **argv)
@@ -3270,6 +3413,12 @@ class TestRuntimeScheduler(unittest.TestCase):
 
     def test_14_placement_cap_edges(self) -> None:
         _run_probe_case("placement_cap_edges")
+
+    def test_15_watchdog_progress_then_stall(self) -> None:
+        _run_probe_case("watchdog_progress_stall")
+
+    def test_16_wait_irq_wakeup(self) -> None:
+        _run_probe_case("wait_irq_wakeup")
 
 
 if __name__ == "__main__":

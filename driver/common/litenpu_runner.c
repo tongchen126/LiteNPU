@@ -4726,9 +4726,10 @@ static int runner_init_common(
 
     if (has_host) {
         /* Stream relocation storage is allocated lazily only on non-baked paths. */
-    } else if (!shared_template) {
-        if (!eff_cfg.enable_hw_baking &&
-            desc_need > (uint32_t)LITENPU_RUNNER_STATIC_STREAM_CAP) {
+    } else if (!shared_template && !eff_cfg.enable_hw_baking) {
+        /* Non-baked runners always relocate through the stream buffer; claim now so
+         * create reports static stream capacity/pool exhaustion deterministically. */
+        if (desc_need > (uint32_t)LITENPU_RUNNER_STATIC_STREAM_CAP) {
             return LITENPU_ERR_POOL_EXHAUSTED;
         }
         pool_block = NULL;
@@ -4743,6 +4744,9 @@ static int runner_init_common(
         r->stream_desc_cap   = (uint32_t)LITENPU_RUNNER_STATIC_STREAM_CAP;
         r->stream_is_static  = true;
     }
+    /* Baking-enabled non-shared static runners use their runner descriptor slot for
+     * baked templates and claim a stream slot lazily in `runner_ensure_stream_buf()`
+     * only if a runtime override/fallback actually needs stream relocation. */
 
     /*
      * Model-owned shared templates are already baked at attach time; borrowed
