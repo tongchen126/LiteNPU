@@ -354,6 +354,80 @@ def _build_layer_desc(
     )
 
 
+def _producer_desc_row_dense_for_reshape(
+    desc: LayerDesc,
+    layer: LayerIR,
+) -> bool:
+    """Return True when a previous HW layer writes dense logical rows for ``layer`` input."""
+    flags = int(desc.flags)
+    if (flags & int(LayerFlags.HW_ACCELERATED)) == 0:
+        return False
+    if flags & (int(LayerFlags.PAD64_OUT) | int(LayerFlags.TILE_BLOCKED_OUT)):
+        return False
+    op = OpType(int(desc.op_type))
+    if op not in (
+        OpType.GEMM, OpType.CONV2D, OpType.DEPTHWISE_CONV2D,
+        OpType.MAXPOOL2D, OpType.AVGPOOL2D,
+        OpType.GLOBAL_AVGPOOL2D, OpType.GLOBAL_MAXPOOL2D,
+        OpType.BATCHED_MATMUL,
+    ):
+        return False
+    if int(desc.out_c) != int(layer.in_c):
+        return False
+    if int(desc.out_h) * int(desc.out_w) != int(layer.in_h) * int(layer.in_w):
+        return False
+    # These ops store their physical row width as desc.n_padded; padded rows require a
+    # real compaction step, not an IN_PLACE_ALIAS no-op.
+    return int(desc.n_padded) == int(desc.out_c)
+
+
+def _flatten_reshape_in_place_alias(
+    layer: LayerIR,
+    *,
+    in_off: int,
+    out_off: int,
+    in_onchip: bool,
+    out_onchip: bool,
+    s1_stride: int,
+    dst_stride: int,
+    root_has_layout_flag: bool,
+    producer_desc: LayerDesc | None,
+) -> bool:
+    """Conservative lowering proof for a byte-identical in-place reshape view.
+
+    ``layout_normalize_full`` performs the final physical-layout-exact check against the
+    canonical tensor descriptors; this lowering predicate only avoids flagging obvious
+    non-identity compaction copies (padded-row/stride reshapes).
+    """
+    if int(layer.in_dtype) != int(layer.out_dtype):
+        return False
+    if in_off != out_off or bool(in_onchip) != bool(out_onchip):
+        return False
+    in_rows = int(layer.in_h) * int(layer.in_w)
+    out_rows = int(layer.out_h) * int(layer.out_w)
+    in_cols = int(layer.in_c)
+    out_cols = int(layer.out_c)
+    if in_rows <= 0 or out_rows <= 0 or in_cols <= 0 or out_cols <= 0:
+        return False
+    if in_rows * in_cols != out_rows * out_cols:
+        return False
+    if in_rows == 1 and out_rows == 1:
+        return True
+    if root_has_layout_flag:
+        # Same-view strided/padded/tile-blocked roots are refined by layout_normalize_full;
+        # do not guess the physical root layout here.
+        return False
+    in_dense = int(s1_stride) == in_cols
+    out_dense = int(dst_stride) == out_cols
+    if not (in_dense and out_dense):
+        return False
+    if producer_desc is not None:
+        return _producer_desc_row_dense_for_reshape(producer_desc, layer)
+    # No prior producer descriptor (graph input / alias chain): layout_normalize_full
+    # proves the exact physical descriptor layout without relying on lowering hints.
+    return False
+
+
 def _pack_linear_group(
     layer: LayerIR,
     *,
@@ -539,6 +613,7 @@ def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram
     layer_source_op_indices: list[int] = []
     layer_weight_ranges: list[tuple[int, int]] = []
     layer_epilogue_ranges: list[tuple[int, int]] = []
+    desc_producers: dict[str, LayerDesc] = {}
     req_features                = HWFeature.CORE_BASE
 
     for layer in layers_eff:
@@ -954,6 +1029,21 @@ def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram
             )
 
         elif layer.op_type == OpType.FLATTEN_RESHAPE:
+            root_has_layout_flag = bool(
+                in1_strided or out_strided or in1_pad64 or out_pad64
+                or in1_tb or out_tb
+            )
+            in_place_alias = _flatten_reshape_in_place_alias(
+                layer,
+                in_off=in_off,
+                out_off=out_off,
+                in_onchip=in_alloc.onchip,
+                out_onchip=out_alloc.onchip,
+                s1_stride=s1_stride,
+                dst_stride=dst_stride,
+                root_has_layout_flag=root_has_layout_flag,
+                producer_desc=desc_producers.get(str(layer.inputs[0])),
+            )
             desc = _build_layer_desc(
                 layer,
                 op_type         = OpType.FLATTEN_RESHAPE,
@@ -961,7 +1051,7 @@ def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram
                 out_dtype_field = out_dtype_field,
                 flags           = (
                     LayerFlags.IN_PLACE_ALIAS
-                    if (in_off == out_off and in_alloc.onchip == out_alloc.onchip)
+                    if in_place_alias
                     else LayerFlags.NONE
                 ),
                 m_padded        = layer.out_h * layer.out_w,
@@ -1758,6 +1848,7 @@ def emit_lowered_program(ir: LoweringIR, ctx: LoweringContext) -> LoweredProgram
             )
 
         layer_descs.append(desc)
+        desc_producers[str(layer.output)] = desc
         layer_names.append(layer.name)
         layer_input_names.append(tuple(str(n) for n in layer.inputs))
         layer_output_names.append(str(layer.output))

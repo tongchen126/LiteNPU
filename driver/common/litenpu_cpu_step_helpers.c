@@ -589,6 +589,125 @@ int cs_resolve_operand_layout(
     return LITENPU_OK;
 }
 
+static int cs_flatten_layouts_identical(
+    const cs_operand_layout_t *a,
+    const cs_operand_layout_t *b)
+{
+    uint64_t a_total;
+    uint64_t b_total;
+    uint64_t a_row_bytes;
+    uint64_t b_row_bytes;
+    int      a_onchip;
+    int      b_onchip;
+
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    if (a->dtype != b->dtype || a->elem_bytes == 0u ||
+        a->elem_bytes != b->elem_bytes) {
+        return 0;
+    }
+    if (a->slot != b->slot || a->byte_offset != b->byte_offset) {
+        return 0;
+    }
+    a_onchip = (a->layout_kind == (uint8_t)LP_LAYOUT_ONCHIP) ? 1 : 0;
+    b_onchip = (b->layout_kind == (uint8_t)LP_LAYOUT_ONCHIP) ? 1 : 0;
+    if (a_onchip != b_onchip) {
+        return 0;
+    }
+    a_total = (uint64_t)a->rows * (uint64_t)a->cols;
+    b_total = (uint64_t)b->rows * (uint64_t)b->cols;
+    if (a_total == 0ULL || a_total != b_total) {
+        return 0;
+    }
+    if (a->rows == 1u && b->rows == 1u) {
+        return 1;
+    }
+    a_row_bytes = (uint64_t)a->cols * (uint64_t)a->elem_bytes;
+    b_row_bytes = (uint64_t)b->cols * (uint64_t)b->elem_bytes;
+    if (a->rows == 1u && (uint64_t)b->row_stride_bytes == b_row_bytes) {
+        return 1;
+    }
+    if (b->rows == 1u && (uint64_t)a->row_stride_bytes == a_row_bytes) {
+        return 1;
+    }
+    if (a->rows == b->rows && a->cols == b->cols &&
+        a->row_stride_bytes == b->row_stride_bytes) {
+        return 1;
+    }
+    if ((uint64_t)a->row_stride_bytes == a_row_bytes &&
+        (uint64_t)b->row_stride_bytes == b_row_bytes) {
+        return 1;
+    }
+    return 0;
+}
+
+int cs_flatten_identity_view(
+    const lp_op_record_t         *rec,
+    const litenpu_cpu_step_ctx_t *ctx)
+{
+    cs_operand_layout_t in_layout;
+    cs_operand_layout_t out_layout;
+    uint32_t            in_rows;
+    uint32_t            out_rows;
+    uint8_t             in_dt;
+    uint8_t             out_dt;
+    int                 rc;
+
+    if (rec == NULL || ctx == NULL) {
+        return 0;
+    }
+    if (rec->op_type != (uint8_t)LITENPU_OP_FLATTEN_RESHAPE) {
+        return 0;
+    }
+    if ((rec->layer_flags &
+         (uint16_t)LITENPU_LAYER_FLAG_IN_PLACE_ALIAS) == 0u) {
+        return 0;
+    }
+    if (rec->input_slot == (uint16_t)LP_DEC_OP_RECORD_SLOT_NONE ||
+        rec->output_slot == (uint16_t)LP_DEC_OP_RECORD_SLOT_NONE ||
+        rec->input_slot != rec->output_slot ||
+        rec->in_arena_off != rec->out_arena_off) {
+        return 0;
+    }
+    in_dt = (uint8_t)rec->in_dtype;
+    out_dt = (uint8_t)(rec->out_dtype & 0xFFu);
+    if (out_dt == 0u) {
+        out_dt = (uint8_t)LITENPU_DTYPE_INT8;
+    }
+    if (in_dt != out_dt) {
+        return 0;
+    }
+    if (cs_mul_u32((uint32_t)rec->in_h, (uint32_t)rec->in_w, &in_rows) != LITENPU_OK ||
+        cs_mul_u32((uint32_t)rec->out_h, (uint32_t)rec->out_w, &out_rows) != LITENPU_OK) {
+        return 0;
+    }
+    if (in_rows == 0u || out_rows == 0u || rec->in_c == 0u || rec->out_c == 0u) {
+        return 0;
+    }
+    if ((uint64_t)in_rows * (uint64_t)rec->in_c !=
+        (uint64_t)out_rows * (uint64_t)rec->out_c) {
+        return 0;
+    }
+    cs_zero(&in_layout, sizeof(in_layout));
+    cs_zero(&out_layout, sizeof(out_layout));
+    rc = cs_resolve_operand_layout(
+        ctx, rec->input_slot, rec->in_arena_off, 0, in_dt,
+        in_rows, (uint32_t)rec->in_c, (uint8_t)LP_ACCESS_MODE_READ,
+        &in_layout);
+    if (rc != LITENPU_OK) {
+        return 0;
+    }
+    rc = cs_resolve_operand_layout(
+        ctx, rec->output_slot, rec->out_arena_off, 0, out_dt,
+        out_rows, (uint32_t)rec->out_c, (uint8_t)LP_ACCESS_MODE_WRITE,
+        &out_layout);
+    if (rc != LITENPU_OK) {
+        return 0;
+    }
+    return cs_flatten_layouts_identical(&in_layout, &out_layout);
+}
+
 /* Dedicated Specialized Paths ------------------------------------------------------------------ */
 
 int cs_exec_slice(

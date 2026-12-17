@@ -267,6 +267,39 @@ def _write_fixtures() -> dict[str, object]:
     paths["pure_input"].write_bytes(np.ascontiguousarray(pure_q_in).tobytes())
     paths["pure_expected"].write_bytes(np.ascontiguousarray(pure_expected).tobytes())
 
+    # Capacity-limited mixed placement (VIT, 1024 B subset in slot 4, remaining roots in
+    # slot 6) rebuilt with 64 KiB device geometry + a 32 KiB per-context reservation so the
+    # C mock probe can execute HW steps reading/writing both slots 0-ULP.
+    cap_cfg = HardwareConfig(
+        features=HWFeature.VIT,
+        tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
+        dma_bus_width=128, onchip_arena_bytes=1024,
+    )
+    cap_res = pb.compile_onnx_to_v6_package(onnx.load(str(cnn_onnx)), hw_config=cap_cfg)
+    cap_parsed = ps.parse_v6_package(cap_res.pkg_bytes)
+    assert len(cap_parsed.plan.buffers) == 7, "capacity-limited fixture must use 7-slot layout"
+    assert int(cap_parsed.plan_header.total_onchip_bytes) == 1024
+    cap_geom = ps.hw_geometry_from_hw_config(pure_cfg)
+    cap_pkg = ps.build_v6_package(
+        replace(cap_parsed.plan, hw_geometry=cap_geom),
+        total_onchip_bytes=_ONCHIP_CTX_REQUIRED_BYTES,
+    )
+    ps.parse_v6_package(cap_pkg)
+    cap_emu = GoldenTileEmulator(cap_pkg, hw_config=pure_cfg)
+    cap_in_b = next(
+        r for r in cap_emu.io_bindings if int(r.direction) == int(IO_DIR_INPUT)
+    )
+    cap_q_in = mixed_rng.integers(-128, 128, size=int(cap_in_b.byte_size), dtype=np.int8)
+    cap_expected = np.asarray(cap_emu.run(cap_q_in), dtype=np.int8).reshape(-1)
+    paths.update({
+        "cap_pkg": _FIXTURE_DIR / "pkg_capacity_limited_onchip_ctx32k.bin",
+        "cap_input": _FIXTURE_DIR / "capacity_input.bin",
+        "cap_expected": _FIXTURE_DIR / "capacity_expected.bin",
+    })
+    paths["cap_pkg"].write_bytes(cap_pkg)
+    paths["cap_input"].write_bytes(np.ascontiguousarray(cap_q_in).tobytes())
+    paths["cap_expected"].write_bytes(np.ascontiguousarray(cap_expected).tobytes())
+
     # Deterministically invalid layouts: mixed ONCHIP/RAW spans in one slot and
     # multiple ONCHIP slots must be rejected by runtime model validation.
     bad_mixed_tensors = []
@@ -296,12 +329,83 @@ def _write_fixtures() -> dict[str, object]:
     bad_multi_plan = replace(mixed_parsed.plan, tensors=tuple(bad_multi_tensors))
     ps.validate_plan(bad_multi_plan)
     bad_multi_pkg = ps.build_v6_package(bad_multi_plan)
+
+    # ONCHIP tensor layout outside canonical slot 4 (slot 5 output).
+    bad_wrong_slot_tensors = []
+    has_slot5_onchip = False
+    for t in pure_parsed.plan.tensors:
+        if (int(t.layout_kind) == int(ps.LayoutKind.ONCHIP) and
+                any(int(sp.buffer_slot) == 4 for sp in t.spans)):
+            bad_wrong_slot_tensors.append(replace(t, layout_kind=int(ps.LayoutKind.RAW)))
+        elif any(int(sp.buffer_slot) == 5 for sp in t.spans):
+            bad_wrong_slot_tensors.append(replace(t, layout_kind=int(ps.LayoutKind.ONCHIP)))
+            has_slot5_onchip = True
+        else:
+            bad_wrong_slot_tensors.append(t)
+    assert has_slot5_onchip, "pure fixture lacks slot5 output tensor"
+    bad_wrong_slot_plan = replace(
+        pure_parsed.plan, tensors=tuple(bad_wrong_slot_tensors),
+    )
+    ps.validate_plan(bad_wrong_slot_plan)
+    bad_wrong_slot_pkg = ps.build_v6_package(bad_wrong_slot_plan)
+
+    # Slot 6 DDR sibling with non-ARENA owner.
+    bad_slot6_bufs = list(mixed_parsed.plan.buffers)
+    bad_slot6_bufs[6] = replace(
+        bad_slot6_bufs[6], owner_class=int(ps.BufferOwner.OUTPUT),
+    )
+    bad_slot6_owner_plan = replace(
+        mixed_parsed.plan, buffers=tuple(bad_slot6_bufs),
+    )
+    ps.validate_plan(bad_slot6_owner_plan)
+    bad_slot6_owner_pkg = ps.build_v6_package(bad_slot6_owner_plan)
+
+    # Slot 6 ARENA sibling without ONCHIP slot 4 (slot 4 relabeled non-ARENA).
+    unpaired_tensors = [
+        replace(t, layout_kind=int(ps.LayoutKind.RAW))
+        if (int(t.layout_kind) == int(ps.LayoutKind.ONCHIP) and
+            any(int(sp.buffer_slot) == 4 for sp in t.spans))
+        else t
+        for t in mixed_parsed.plan.tensors
+    ]
+    unpaired_bufs = list(mixed_parsed.plan.buffers)
+    unpaired_bufs[4] = replace(
+        unpaired_bufs[4], owner_class=int(ps.BufferOwner.OUTPUT),
+    )
+    bad_slot6_unpaired_plan = replace(
+        mixed_parsed.plan,
+        tensors=tuple(unpaired_tensors),
+        buffers=tuple(unpaired_bufs),
+    )
+    ps.validate_plan(bad_slot6_unpaired_plan)
+    bad_slot6_unpaired_pkg = ps.build_v6_package(bad_slot6_unpaired_plan)
+
+    # Two non-ONCHIP ARENA owner slots (slot 4 + slot 6) after removing ONCHIP layouts.
+    multi_ddr_tensors = [
+        replace(t, layout_kind=int(ps.LayoutKind.RAW))
+        if (int(t.layout_kind) == int(ps.LayoutKind.ONCHIP) and
+            any(int(sp.buffer_slot) == 4 for sp in t.spans))
+        else t
+        for t in mixed_parsed.plan.tensors
+    ]
+    multi_ddr_plan = replace(mixed_parsed.plan, tensors=tuple(multi_ddr_tensors))
+    ps.validate_plan(multi_ddr_plan)
+    multi_ddr_pkg = ps.build_v6_package(multi_ddr_plan)
+
     paths.update({
         "mixed_bad_pkg": _FIXTURE_DIR / "pkg_mixed_bad_slot.bin",
         "multi_onchip_bad_pkg": _FIXTURE_DIR / "pkg_multi_onchip_bad.bin",
+        "wrong_slot_bad_pkg": _FIXTURE_DIR / "pkg_onchip_wrong_slot.bin",
+        "slot6_owner_bad_pkg": _FIXTURE_DIR / "pkg_slot6_wrong_owner.bin",
+        "slot6_unpaired_bad_pkg": _FIXTURE_DIR / "pkg_slot6_unpaired.bin",
+        "multi_ddr_bad_pkg": _FIXTURE_DIR / "pkg_multiple_ddr_arena.bin",
     })
     paths["mixed_bad_pkg"].write_bytes(bad_mixed_pkg)
     paths["multi_onchip_bad_pkg"].write_bytes(bad_multi_pkg)
+    paths["wrong_slot_bad_pkg"].write_bytes(bad_wrong_slot_pkg)
+    paths["slot6_owner_bad_pkg"].write_bytes(bad_slot6_owner_pkg)
+    paths["slot6_unpaired_bad_pkg"].write_bytes(bad_slot6_unpaired_pkg)
+    paths["multi_ddr_bad_pkg"].write_bytes(multi_ddr_pkg)
     return {
         **paths,
         "req": _ONCHIP_CTX_REQUIRED_BYTES,
@@ -1584,6 +1688,43 @@ static int probe_case_reject_bad(const char *mixed_bad_path, const char *multi_b
     return PROBE_RESULT_OK;
 }
 
+/* Case 6b: Runtime layout/slot policy negatives (wrong ONCHIP slot, slot-6 owner/pairing,
+ * and multiple DDR ARENA slots) must reject deterministically. */
+static int probe_case_reject_policy(
+    const char *wrong_slot_path,
+    const char *slot6_owner_path,
+    const char *slot6_unpaired_path,
+    const char *multi_ddr_path)
+{
+    const char *paths[4];
+    litenpu_device_t *dev = NULL;
+    litenpu_model_t *model = NULL;
+    litenpu_load_diag_t diag;
+    uint32_t bo_before;
+    int rc;
+    uint32_t i;
+
+    paths[0] = wrong_slot_path;
+    paths[1] = slot6_owner_path;
+    paths[2] = slot6_unpaired_path;
+    paths[3] = multi_ddr_path;
+    CHECK(probe_open_mock(&dev, PROBE_CORES_TWO, PROBE_ONCHIP_KB, NULL, 0u) == LITENPU_OK && dev != NULL,
+          "open reject_policy device");
+    bo_before = probe_active_bo_count(dev);
+    for (i = 0u; i < 4u; ++i) {
+        memset(&diag, PROBE_MEM_PATTERN, sizeof(diag));
+        rc = probe_load_pkg_file(dev, paths[i], LITENPU_CORE_ANY, &model, &diag);
+        CHECK(rc == LITENPU_ERR_UNSUPPORTED_OP && model == NULL,
+              "invalid ONCHIP/slot policy rejected deterministically");
+        CHECK(diag.code == LITENPU_ERR_UNSUPPORTED_OP,
+              "invalid ONCHIP/slot policy diag code");
+        CHECK(probe_active_bo_count(dev) == bo_before,
+              "invalid ONCHIP/slot policy no BO leak");
+    }
+    litenpu_close(dev);
+    return PROBE_RESULT_OK;
+}
+
 static int probe_case_execution(
     const char *pkg_path,
     const char *input_path,
@@ -1748,6 +1889,9 @@ int main(int argc, char **argv)
                                   argv[PROBE_ARG_EXPECTED], req);
     } else if (strcmp(g_case, "reject_bad") == 0) {
         rc = probe_case_reject_bad(argv[PROBE_ARG_PKG], argv[PROBE_ARG_PKG_OVER]);
+    } else if (strcmp(g_case, "reject_policy") == 0) {
+        rc = probe_case_reject_policy(argv[PROBE_ARG_PKG], argv[PROBE_ARG_PKG_OVER],
+                                      argv[PROBE_ARG_INPUT], argv[PROBE_ARG_EXPECTED]);
     } else {
         fprintf(stderr, "unknown case: %s\n", g_case);
         return PROBE_RESULT_FAIL;
@@ -1819,7 +1963,15 @@ class TestOnchipReservation(unittest.TestCase):
     def test_07_reset_reclaim_stale_context_isolation(self) -> None:
         self._run_case("reset_alias")
 
-    def _run_execution_fixture(self, pkg_key: str, in_key: str, exp_key: str, label: str) -> None:
+    def _run_execution_fixture(
+        self,
+        pkg_key: str,
+        in_key: str,
+        exp_key: str,
+        label: str,
+        *,
+        req: int | None = None,
+    ) -> None:
         proc = subprocess.run(
             [
                 str(self.probe_bin),
@@ -1828,7 +1980,7 @@ class TestOnchipReservation(unittest.TestCase):
                 str(self.fixtures["pkg_over"]),
                 str(self.fixtures[in_key]),
                 str(self.fixtures[exp_key]),
-                str(self.fixtures["req"]),
+                str(self.fixtures["req"] if req is None else int(req)),
             ],
             cwd=str(_REPO_ROOT),
             env=self.env,
@@ -1853,6 +2005,12 @@ class TestOnchipReservation(unittest.TestCase):
     def test_09_pure_onchip_cnn_alias_execution_0ulp(self) -> None:
         self._run_execution_fixture(
             "pure_pkg", "pure_input", "pure_expected", "pure-onchip CNN",
+        )
+
+    def test_09b_capacity_limited_mixed_onchip_ddr_execution_0ulp(self) -> None:
+        self._run_execution_fixture(
+            "cap_pkg", "cap_input", "cap_expected",
+            "capacity-limited mixed ONCHIP/DDR",
         )
 
     def test_10_invalid_mixed_and_multi_onchip_slots_rejected(self) -> None:
@@ -1880,6 +2038,32 @@ class TestOnchipReservation(unittest.TestCase):
             f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
         )
         self.assertIn("PASS reject_bad", proc.stdout)
+
+    def test_11_invalid_onchip_slot_policy_and_slot6_owner_rejected(self) -> None:
+        proc = subprocess.run(
+            [
+                str(self.probe_bin),
+                "reject_policy",
+                str(self.fixtures["wrong_slot_bad_pkg"]),
+                str(self.fixtures["slot6_owner_bad_pkg"]),
+                str(self.fixtures["slot6_unpaired_bad_pkg"]),
+                str(self.fixtures["multi_ddr_bad_pkg"]),
+                str(self.fixtures["req"]),
+            ],
+            cwd=str(_REPO_ROOT),
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"reject_policy probe failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+        self.assertIn("PASS reject_policy", proc.stdout)
 
 
 if __name__ == "__main__":

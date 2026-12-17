@@ -56,8 +56,17 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from litenpu.common import DType, HWFeature, HardwareConfig, get_build_dir  # noqa: E402
+from litenpu.common import (  # noqa: E402
+    DType,
+    HWFeature,
+    HWTileDesc,
+    HardwareConfig,
+    OpType,
+    get_build_dir,
+)
 from litenpu.compiler import plan_builder as pb  # noqa: E402
+from litenpu.compiler import plan_emitter as pe  # noqa: E402
+from litenpu.compiler import plan_payload as pp  # noqa: E402
 from litenpu.compiler import plan_schema as ps  # noqa: E402
 from litenpu.compiler.emulator import GoldenTileEmulator  # noqa: E402
 from litenpu.compiler.frontend_onnx import (  # noqa: E402
@@ -65,6 +74,7 @@ from litenpu.compiler.frontend_onnx import (  # noqa: E402
     quantize_input_nchw_to_nhwc,
     quantize_input_sequence,
 )
+from litenpu.compiler.layout_normalize import buffer_slot_space_id  # noqa: E402
 from test.harness.mock_plan_runtime import run_mock_plan  # noqa: E402
 
 _DEMO_DIR = _REPO_ROOT / "demo" / "riscv_linux"
@@ -383,6 +393,265 @@ class TestMixedOnchipSlotFallback(unittest.TestCase):
         self.assertTrue(
             np.array_equal(np.asarray(mock_onchip.output).reshape(-1), got_onchip),
             "pure all-ONCHIP mockplan != emulator output",
+        )
+
+    def test_04_mixed_7slot_metadata_templates_and_op_set_base_rejected(self) -> None:
+        cfg = self._cfg(HWFeature.CORE_BASE, _ONCHIP_BYTES)
+        res = pb.compile_onnx_to_v6_package(self.cnn_proto, hw_config=cfg)
+        parsed = res.parsed
+        self.assertEqual(len(parsed.plan.buffers), 7)
+        meta = res.metadata
+        self.assertEqual(len(meta["buffer_space_ids"]), 7)
+        self.assertEqual(meta["buffer_space_ids"][4], 2)
+        self.assertEqual(meta["buffer_space_ids"][6], 2)
+        self.assertEqual(meta["buffer_role_space_ids"]["arena"], 2)
+        self.assertEqual(meta["buffer_role_space_ids"]["arena_ddr"], 2)
+        self.assertEqual(len(meta["buffers"]), 7)
+        self.assertEqual(meta["buffers"][4]["role"], "arena")
+        self.assertEqual(meta["buffers"][6]["role"], "arena_ddr")
+        self.assertEqual(meta["buffers"][6]["space_id"], 2)
+
+        shifts = {4: 0, 8: 3, 12: 6, 16: 9, 36: 12, 40: 15}
+        seen_slots: set[int] = set()
+        for rel in parsed.relocs:
+            slot = int(rel.bo_slot)
+            self.assertIn(slot, range(len(parsed.plan.buffers)))
+            seen_slots.add(slot)
+            off = int(rel.template_byte_offset)
+            intra = off % 64
+            desc_off = off - intra
+            self.assertIn(intra, shifts)
+            desc = HWTileDesc.unpack(parsed.templates[desc_off:desc_off + 64])
+            self.assertEqual(
+                (int(desc.addr_space_cfg) >> shifts[intra]) & 7,
+                int(buffer_slot_space_id(slot)),
+            )
+        self.assertIn(6, seen_slots)
+
+        hw_step = next(s for s in res.normalized_layout.steps if s.is_hw)
+        with self.assertRaises(pe.PlanEmitterError) as cm:
+            pe.emit_step_templates(hw_step, cfg, binding_mode="op_set_base")
+        self.assertEqual(cm.exception.code, "SET_BASE_ONCHIP_UNSUPPORTED")
+        with self.assertRaises(pe.PlanEmitterError) as cm2:
+            pb.compile_onnx_to_v6_package(
+                self.cnn_proto, hw_config=cfg, binding_mode="op_set_base",
+            )
+        self.assertEqual(cm2.exception.code, "SET_BASE_ONCHIP_UNSUPPORTED")
+        # Pure homogeneous all-DDR plans remain supported with op_set_base binding.
+        ddr_res = pb.compile_onnx_to_v6_package(
+            self.cnn_proto,
+            hw_config=self._cfg(HWFeature.CORE_BASE, 0),
+            binding_mode="op_set_base",
+        )
+        self.assertEqual(len(ddr_res.parsed.plan.buffers), 6)
+        self.assertTrue(any(int(r.width) == 64 for r in ddr_res.parsed.relocs))
+
+    def test_05_mixed_where_select_resolves_y_slot_from_step_access(self) -> None:
+        cfg = self._cfg(HWFeature.FULL, _ONCHIP_BYTES)
+        in_bytes = 8
+        rec = pp.OpRecord(
+            op_type=int(OpType.WHERE_SELECT),
+            act_type=0,
+            in_dtype=int(DType.UINT8),
+            w_dtype=int(DType.INT8),
+            out_dtype=int(DType.INT8),
+            layer_flags=0,
+            in_h=2, in_w=2, in_c=2,
+            out_h=2, out_w=2, out_c=2,
+            m_padded=4, n_padded=2, k_padded=2,
+            kernel_packed=2,
+            input_slot=0,
+            input2_slot=0,
+            output_slot=5,
+            weight_slot=1,
+            epilogue_slot=2,
+            reserved_slot=0,
+            in_arena_off=0,
+            in2_arena_off=64,
+            out_arena_off=0,
+            weight_pkg_off=2,
+            epilogue_pkg_off=0,
+            pads_packed=128,
+            clamp_min=-128,
+            clamp_max=127,
+            in_zp=0,
+            out_zp=0,
+        )
+        io_records = (
+            pp.V6IoRecord(
+                direction=0, dtype=int(DType.UINT8), zp=0, ndim=2,
+                arena_offset=0, byte_size=in_bytes, row_stride_bytes=2,
+                scale=1.0, shape0=4, shape1=2, shape2=1, shape3=1, name="cond",
+            ),
+            pp.V6IoRecord(
+                direction=0, dtype=int(DType.INT8), zp=0, ndim=2,
+                arena_offset=64, byte_size=in_bytes, row_stride_bytes=2,
+                scale=1.0, shape0=4, shape1=2, shape2=1, shape3=1, name="x",
+            ),
+            pp.V6IoRecord(
+                direction=0, dtype=int(DType.INT8), zp=0, ndim=2,
+                arena_offset=128, byte_size=in_bytes, row_stride_bytes=2,
+                scale=1.0, shape0=4, shape1=2, shape2=1, shape3=1, name="y",
+            ),
+            pp.V6IoRecord(
+                direction=1, dtype=int(DType.INT8), zp=0, ndim=2,
+                arena_offset=0, byte_size=in_bytes, row_stride_bytes=2,
+                scale=1.0, shape0=4, shape1=2, shape2=1, shape3=1, name="out",
+            ),
+        )
+        copy_rec = pp.OpRecord(
+            op_type=int(OpType.FLATTEN_RESHAPE),
+            act_type=0,
+            in_dtype=int(DType.INT8),
+            w_dtype=int(DType.INT8),
+            out_dtype=int(DType.INT8),
+            layer_flags=0,
+            in_h=2, in_w=2, in_c=2,
+            out_h=2, out_w=2, out_c=2,
+            m_padded=4, n_padded=2, k_padded=2,
+            input_slot=0,
+            input2_slot=int(pp.OP_RECORD_SLOT_NONE),
+            output_slot=6,
+            weight_slot=1,
+            epilogue_slot=2,
+            reserved_slot=0,
+            in_arena_off=128,
+            in2_arena_off=0,
+            out_arena_off=128,
+            weight_pkg_off=0,
+            epilogue_pkg_off=0,
+            pads_packed=0,
+            clamp_min=-128,
+            clamp_max=127,
+            in_zp=0,
+            out_zp=0,
+        )
+        constants, hdr = pp.build_constants_image(
+            op_records=pp.pack_op_records([copy_rec, rec]),
+            io_records=pp.pack_v6_io_records(io_records),
+            record_count=2,
+        )
+        names = ("where_mixed", "cond", "x", "y_in", "y_work", "decoy", "out")
+
+        def _tensor(idx, dt, slot, off, name_ref, layout=ps.LayoutKind.RAW):
+            return ps.TensorDesc(
+                offset_bytes=off, row_stride_bytes=2,
+                valid_m=4, valid_n=2, valid_k=2,
+                dtype=dt, layout_kind=int(layout), ndim=2, span_count=1,
+                quant=ps.QuantDesc(), flags=0,
+                source_op_index=int(ps.SOURCE_OP_INDEX_NONE), name_ref=name_ref,
+                dims=(4, 2), elem_strides=(2, 1), byte_strides=(2, 1),
+                spans=(ps.MemorySpan(
+                    buffer_slot=slot, byte_offset=off, byte_len=in_bytes,
+                ),),
+            )
+
+        tensors = (
+            _tensor(0, int(DType.UINT8), 0, 0, 1),
+            _tensor(1, int(DType.INT8), 0, 64, 2),
+            _tensor(2, int(DType.INT8), 0, 128, 3),
+            _tensor(3, int(DType.INT8), 6, 128, 4),
+            # Same (offset, shape, dtype) decoy in ONCHIP slot 4; WHERE accesses only slot 6.
+            _tensor(4, int(DType.INT8), 4, 128, 5, ps.LayoutKind.ONCHIP),
+            _tensor(5, int(DType.INT8), 5, 0, 6),
+        )
+        copy_step = ps.Step(
+            kind=int(ps.StepKind.COPY_STRIDED),
+            engine_id=int(ps.EngineId.CPU),
+            flags=int(ps.STEP_FLAG_EXPLICIT_DEPS),
+            payload_kind=int(ps.PayloadKind.NONE),
+            source_op_index=0,
+            name_ref=0,
+            waits_on=(),
+            access=(
+                ps.Access(buffer_slot=0, mode=int(ps.AccessMode.READ), byte_offset=128, byte_len=in_bytes),
+                ps.Access(buffer_slot=6, mode=int(ps.AccessMode.WRITE), byte_offset=128, byte_len=in_bytes),
+            ),
+            payload_offset=int(hdr.op_records_offset),
+            payload_size=int(pp.OP_RECORD_BYTES),
+            template_offset=0,
+            template_size=0,
+            tile_loop=ps.TileLoop(),
+            reserved=0,
+        )
+        step = ps.Step(
+            kind=int(ps.StepKind.COMPUTE_CPU),
+            engine_id=int(ps.EngineId.CPU),
+            flags=int(ps.STEP_FLAG_EXPLICIT_DEPS),
+            payload_kind=int(ps.PayloadKind.NONE),
+            source_op_index=1,
+            name_ref=0,
+            waits_on=(0,),
+            access=(
+                ps.Access(buffer_slot=0, mode=int(ps.AccessMode.READ), byte_offset=0, byte_len=in_bytes),
+                ps.Access(buffer_slot=0, mode=int(ps.AccessMode.READ), byte_offset=64, byte_len=in_bytes),
+                ps.Access(buffer_slot=6, mode=int(ps.AccessMode.READ), byte_offset=128, byte_len=in_bytes),
+                ps.Access(buffer_slot=5, mode=int(ps.AccessMode.WRITE), byte_offset=0, byte_len=in_bytes),
+            ),
+            payload_offset=int(hdr.op_records_offset) + int(pp.OP_RECORD_BYTES),
+            payload_size=int(pp.OP_RECORD_BYTES),
+            template_offset=0,
+            template_size=0,
+            tile_loop=ps.TileLoop(),
+            reserved=0,
+        )
+        owner = (
+            int(ps.BufferOwner.INPUT),
+            int(ps.BufferOwner.WEIGHTS),
+            int(ps.BufferOwner.CONSTANT),
+            int(ps.BufferOwner.CONSTANT),
+            int(ps.BufferOwner.ARENA),
+            int(ps.BufferOwner.OUTPUT),
+            int(ps.BufferOwner.ARENA),
+        )
+        sizes = (192, 64, 64, len(constants), 256, 64, 256)
+        buffers = tuple(
+            ps.BufferSlot(
+                slot=i, flags=0, owner_class=owner[i], copies=1,
+                size=sizes[i], alignment=64,
+            )
+            for i in range(7)
+        )
+        plan = ps.Plan(
+            tensors=tensors,
+            steps=(copy_step, step),
+            buffers=buffers,
+            relocs=(),
+            names=names,
+            templates=b"",
+            constants=constants,
+            num_inputs=3,
+            num_outputs=1,
+            num_io=4,
+            total_arena_bytes=256,
+            total_onchip_bytes=256,
+            workspace_bytes=0,
+            max_pipe_depth=0,
+            tile_count_total=0,
+            diagnostics_flags=0,
+            source_op_count=2,
+            flags=0,
+            schema_version=int(ps.PLAN_SCHEMA_VERSION),
+            hw_geometry=ps.hw_geometry_from_hw_config(cfg),
+            required_features=0,
+            pkg_flags=0,
+        )
+        ps.validate_plan(plan)
+        pkg = ps.build_v6_package(plan)
+        ps.parse_v6_package(pkg)
+        cond = (np.arange(8).reshape(4, 2) % 2 == 0).astype(np.uint8)
+        x = np.array([[1, -2], [3, -4], [5, -6], [7, -8]], dtype=np.int8)
+        y = np.array([[-1, 2], [-3, 4], [-5, 6], [-7, 8]], dtype=np.int8)
+        result = run_mock_plan(
+            pkg,
+            {"cond": cond, "x": x, "y_in": y},
+            hw_config=cfg,
+            force_serial=True,
+        )
+        expected = np.where(cond.astype(bool), x, y).reshape(-1)
+        self.assertTrue(
+            np.array_equal(np.asarray(result.output, dtype=np.int8).reshape(-1), expected),
+            "mixed ONCHIP/DDR WHERE_SELECT resolved wrong y slot",
         )
 
 

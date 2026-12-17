@@ -70,6 +70,7 @@ from litenpu.compiler.lowering import LoweredProgram, lower_graph_ir
 from litenpu.compiler.plan_emitter import (
     DEFAULT_MAX_K_CHUNK,
     EmittedStepTemplates,
+    PlanEmitterError,
     emit_step_templates,
 )
 
@@ -392,6 +393,22 @@ def build_v6_plan_from_graph_ir(
         if int(normalized.buffers[BUFFER_SLOT_ARENA_DDR].owner_class) != int(ps.BufferOwner.ARENA):
             raise ValueError(
                 f"normalized plan slot {BUFFER_SLOT_ARENA_DDR} must be an ARENA DDR sibling."
+            )
+    if binding_mode == "op_set_base":
+        has_onchip = any(
+            int(t.layout_kind) == int(ps.LayoutKind.ONCHIP)
+            for t in normalized.tensors
+        )
+        if has_onchip or n_buffers > BUFFER_SLOT_COUNT:
+            raise PlanEmitterError(
+                "binding_mode='op_set_base' is unsupported for ONCHIP/mixed-slot plans "
+                "(ONCHIP uses raw space 7 and the mixed DDR arena sibling slot shares ARENA "
+                "space 2, neither representable by OP_SET_BASE); use binding_mode='base_reg'.",
+                code="SET_BASE_ONCHIP_UNSUPPORTED",
+                details={
+                    "buffer_count": int(n_buffers),
+                    "has_onchip": bool(has_onchip),
+                },
             )
     buffer_sizes = tuple(int(b.size) for b in normalized.buffers)
     constants = bytearray(normalized.constants)
@@ -769,6 +786,7 @@ def _build_metadata(
             "op_record_offset": int(hdr.op_records_offset) + int(sidx) * int(pp.OP_RECORD_BYTES),
         })
     source_kind = "onnx_path" if source_path is not None else "onnx_model_or_graph_ir"
+    slot_bindings = buffer_space_bindings(len(parsed.buffers))
     metadata: dict[str, Any] = {
         "schema": "litenpu_v6_plan_metadata_v1",
         "source": {
@@ -811,8 +829,10 @@ def _build_metadata(
         },
         "required_features": int(parsed.required_features),
         "required_features_expr": str(HWFeature.format_expr(int(parsed.required_features))),
-        "buffer_space_ids": [int(s) for s in BUFFER_SPACE_IDS],
-        "buffer_role_space_ids": {str(k): int(v) for k, v in pp.BUFFER_ROLE_SPACE_IDS.items()},
+        "buffer_space_ids": [int(e["space_id"]) for e in slot_bindings],
+        "buffer_role_space_ids": {
+            str(e["role"]): int(e["space_id"]) for e in slot_bindings
+        },
         "template_format": {
             "kind": "HWTileDesc",
             "bytes": int(pp.HW_TILE_DESC_BYTES),
@@ -961,7 +981,7 @@ def build_v6_package_from_onnx(
 
 # Buffer-Slot / AddrSpaceID Binding Helper ---------------------------------------------------------
 
-def buffer_space_bindings() -> tuple[dict[str, Any], ...]:
+def buffer_space_bindings(buffer_count: int = BUFFER_SLOT_COUNT) -> tuple[dict[str, Any], ...]:
     """Return the deterministic buffer-slot -> real ``AddrSpaceID`` binding metadata table.
 
     Each entry maps a plan buffer slot/role to the ``AddrSpaceID`` used in
@@ -969,13 +989,28 @@ def buffer_space_bindings() -> tuple[dict[str, Any], ...]:
     ``BASE_REG[space_id]`` with that slot's 64-bit BO base; ``lp_reloc_t`` entries
     then patch 32-bit offsets relative to that bound base window
     (``bo_bases[slot] + bo_byte_offset``).
+
+    ``buffer_count=7`` includes the mixed ONCHIP/DDR arena sibling slot 6
+    (`role='arena_ddr'`, logical space ARENA=2; runtime keeps its distinct BO base
+    through relocations/BO slots rather than a second 3-bit space id).
     """
+    n = int(buffer_count)
+    if n not in (BUFFER_SLOT_COUNT, BUFFER_SLOT_COUNT + 1):
+        raise ValueError(
+            f"buffer_space_bindings supports {BUFFER_SLOT_COUNT} or "
+            f"{BUFFER_SLOT_COUNT + 1} slots, got {buffer_count}."
+        )
     out: list[dict[str, Any]] = []
-    for slot, role in enumerate(BUFFER_ROLES):
-        space_id = int(BUFFER_SPACE_IDS[slot])
+    for slot in range(n):
+        role = (
+            str(BUFFER_ROLES[slot])
+            if slot < len(BUFFER_ROLES)
+            else "arena_ddr"
+        )
+        space_id = int(buffer_slot_space_id(slot))
         out.append({
             "slot": int(slot),
-            "role": str(role),
+            "role": role,
             "space_id": int(space_id),
             "space_name": AddrSpaceID(space_id).name,
         })

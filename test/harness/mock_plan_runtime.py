@@ -1038,6 +1038,265 @@ def _tensor_for_span(parsed: ps.ParsedPackage, slot: int, offset: int) -> list[A
     return out
 
 
+def _desc_shape(tensor: Any) -> tuple[int, int] | None:
+    """Mirror `cs_desc_shape_from_raw`: ndim-1 -> (1, dim0), else (dim0, prod(dim1..))."""
+    try:
+        ndim = int(getattr(tensor, "ndim", 0))
+        dims = tuple(int(x) for x in getattr(tensor, "dims", ()))
+    except (TypeError, ValueError):
+        return None
+    if ndim <= 0 or ndim > len(dims):
+        return None
+    rows = dims[0]
+    if rows <= 0:
+        return None
+    if ndim == 1:
+        return (1, rows)
+    cols = 1
+    for d in range(1, ndim):
+        if dims[d] <= 0:
+            return None
+        cols *= dims[d]
+    if cols <= 0:
+        return None
+    return (int(rows), int(cols))
+
+
+def _bcast_rows_cols(code: int, out_rows: int, out_cols: int) -> tuple[int, int]:
+    c = int(code) & 0x3
+    if c == 1:  # BCAST_ROW
+        return 1, int(out_cols)
+    if c == 2:  # BCAST_COL
+        return int(out_rows), 1
+    if c == 3:  # SCALAR
+        return 1, 1
+    return int(out_rows), int(out_cols)
+
+
+def _expected_operand_geometry(op_view: "_OpLayer") -> dict[str, int]:
+    """Return expected `(rows, cols)` plus dtype controls mirroring C `cs_build_desc_impl`."""
+    in_rows = max(1, int(op_view.in_h) * int(op_view.in_w))
+    in_cols = max(1, int(op_view.in_c))
+    out_rows = max(1, int(op_view.out_h) * int(op_view.out_w))
+    out_cols = max(1, int(op_view.out_c))
+    in2_rows = in_rows
+    in2_cols = in_cols
+    op = int(op_view.op_type)
+    in_dt = int(op_view.in_dtype)
+    out_dt = int(op_view.out_dtype_code)
+    if out_dt == 0:
+        out_dt = int(DType.INT8)
+    in2_dt_any = 1
+    in2_dt = int(op_view.w_dtype) if int(op_view.w_dtype) != 0 else int(DType.INT8)
+    resolve_in2 = int(op_view.input2_slot) != _SLOT_NONE
+    if op == int(OpType.WHERE_SELECT):
+        bmask = int(op_view.aux_u16)
+        x_bcast = (bmask >> 2) & 0x3
+        in2_rows, in2_cols = _bcast_rows_cols(x_bcast, out_rows, out_cols)
+        if (int(op_view.reserved0) & 1) != 0 or int(op_view.input2_slot) == _SLOT_NONE:
+            resolve_in2 = False
+    elif op == int(OpType.BATCHED_MATMUL):
+        bmm_b = int(op_view.aux_u16) if int(op_view.aux_u16) > 0 else 1
+        kv_repeat = int(op_view.kernel_packed) if int(op_view.kernel_packed) > 1 else 1
+        transpose_b = (int(op_view.flags) & int(LayerFlags.TRANSPOSE_B)) != 0
+        broadcast_in2 = (int(op_view.flags) & int(LayerFlags.BROADCAST_IN2)) != 0
+        k_cols = max(1, int(op_view.in_c))
+        n_cols = max(1, int(op_view.out_c))
+        b_cols = k_cols if transpose_b else n_cols
+        b_rows = n_cols if transpose_b else k_cols
+        if bmm_b > 1 and int(op_view.in_h) == bmm_b and int(op_view.out_h) == bmm_b:
+            bmm_m = max(1, int(op_view.in_w))
+        else:
+            bmm_m = max(1, int(op_view.out_h) * int(op_view.out_w))
+        total_m = max(1, bmm_b * bmm_m)
+        in_rows = total_m
+        in_cols = k_cols
+        out_rows = total_m
+        out_cols = n_cols
+        if broadcast_in2:
+            b_batches = 1
+        else:
+            q = (bmm_b // kv_repeat) if kv_repeat > 0 else bmm_b
+            b_batches = q if q > 0 else 1
+        in2_rows = max(1, b_batches * b_rows)
+        in2_cols = b_cols
+        in2_dt_any = 0
+        if int(op_view.input2_slot) == _SLOT_NONE:
+            resolve_in2 = False
+    elif op in (int(OpType.ELEMWISE_ADD), int(OpType.ELEMWISE_MUL)):
+        ch = int(op_view.out_c) if int(op_view.out_c) > 0 else int(op_view.in_c)
+        in2_cols = max(1, ch)
+        in2_rows = 1 if (int(op_view.flags) & int(LayerFlags.BROADCAST_IN2)) != 0 else out_rows
+        in2_dt_any = 0
+        if int(op_view.input2_slot) == _SLOT_NONE:
+            resolve_in2 = False
+    elif op in (int(OpType.QUANTIZE_INPUT), int(OpType.DEQUANTIZE_OUTPUT)):
+        in_rows = out_rows
+        in_cols = max(1, int(op_view.in_c))
+        resolve_in2 = False
+    elif op == int(OpType.GATHER):
+        vocab = int(op_view.pads_packed)
+        in_rows = vocab if vocab > 0 else in_rows
+        in_cols = max(1, int(op_view.out_c))
+        resolve_in2 = False
+    return {
+        "in_rows": int(in_rows),
+        "in_cols": int(in_cols),
+        "in_dt": in_dt,
+        "in2_rows": int(in2_rows),
+        "in2_cols": int(in2_cols),
+        "in2_dt": in2_dt,
+        "in2_dt_any": int(in2_dt_any),
+        "resolve_in2": int(resolve_in2),
+        "out_rows": int(out_rows),
+        "out_cols": int(out_cols),
+        "out_dt": out_dt,
+    }
+
+
+def _step_access_covers(
+    step: ps.Step,
+    slot: int,
+    offset: int,
+    length: int,
+    required_mode: int,
+) -> bool:
+    accesses = tuple(getattr(step, "access", ()) or ())
+    if not accesses:
+        return True
+    rw = int(ps.AccessMode.RW)
+    for acc in accesses:
+        if int(acc.buffer_slot) != int(slot):
+            continue
+        mode = int(acc.mode)
+        if mode != int(required_mode) and mode != rw:
+            continue
+        acc_off = int(acc.byte_offset)
+        acc_len = int(acc.byte_len)
+        if acc_off == int(offset) and acc_len == int(length):
+            return True
+        if acc_off <= int(offset) and int(offset) + int(length) <= acc_off + acc_len:
+            return True
+    return False
+
+
+def _resolve_operand_tensor(
+    parsed: ps.ParsedPackage,
+    step: ps.Step,
+    *,
+    slot: int | None,
+    offset: int,
+    dtype_any: bool,
+    dtype_code: int,
+    rows: int,
+    cols: int,
+    required_mode: int,
+    source_hint: int | None = None,
+    where: str,
+) -> Any:
+    """Mirror C `cs_resolve_operand_layout` tensor-descriptor selection (phase 0/1)."""
+    rows = int(rows)
+    cols = int(cols)
+    if rows <= 0 or cols <= 0:
+        return None
+    phase_matches: list[tuple[int, Any]] = []
+    for phase in (0, 1):
+        found: list[tuple[int, Any]] = []
+        for ti, tensor in enumerate(parsed.tensors):
+            layout = int(tensor.layout_kind)
+            if layout > int(ps.LayoutKind.ONCHIP):
+                continue
+            dt = int(tensor.dtype)
+            if (not dtype_any) and dt != int(dtype_code):
+                continue
+            if int(tensor.offset_bytes) != int(offset):
+                continue
+            if phase == 0:
+                shape = _desc_shape(tensor)
+                if shape != (rows, cols):
+                    continue
+            try:
+                elem_b = int(_np_dtype_from_code(dt, where=where).itemsize)
+            except MockPlanUnsupportedError:
+                continue
+            row_stride_bytes = int(tensor.row_stride_bytes)
+            if row_stride_bytes <= 0 or (row_stride_bytes % elem_b) != 0:
+                continue
+            stride_elems = row_stride_bytes // elem_b
+            if stride_elems < cols:
+                continue
+            need = (rows - 1) * row_stride_bytes + cols * elem_b
+            sp_match = False
+            for sp in tensor.spans:
+                sp_slot = int(sp.buffer_slot)
+                if slot is not None and sp_slot != int(slot):
+                    continue
+                if int(sp.byte_offset) != int(offset):
+                    continue
+                if int(sp.byte_len) < need:
+                    continue
+                if not _step_access_covers(
+                    step, sp_slot, int(sp.byte_offset), int(sp.byte_len), int(required_mode)
+                ):
+                    continue
+                sp_match = True
+                break
+            if not sp_match:
+                continue
+            # Validate any duplicate matching descriptors agree on frozen layout/stride.
+            duplicate_conflict = False
+            for _prev_i, prev in found:
+                if (
+                    int(prev.dtype) != dt
+                    or int(prev.layout_kind) != layout
+                    or int(prev.row_stride_bytes) != row_stride_bytes
+                ):
+                    duplicate_conflict = True
+                    break
+                prev_span = next(
+                    (
+                        sp for sp in prev.spans
+                        if (slot is None or int(sp.buffer_slot) == int(slot))
+                        and int(sp.byte_offset) == int(offset)
+                    ),
+                    None,
+                )
+                cur_span = next(
+                    (
+                        sp for sp in tensor.spans
+                        if (slot is None or int(sp.buffer_slot) == int(slot))
+                        and int(sp.byte_offset) == int(offset)
+                    ),
+                    None,
+                )
+                if (
+                    prev_span is not None and cur_span is not None
+                    and (
+                        int(prev_span.buffer_slot) != int(cur_span.buffer_slot)
+                        or int(prev_span.byte_len) != int(cur_span.byte_len)
+                    )
+                ):
+                    duplicate_conflict = True
+                    break
+            if duplicate_conflict:
+                raise MockPlanRuntimeError(
+                    f"{where}: ambiguous frozen descriptors at offset {offset} "
+                    f"(phase={phase})."
+                )
+            found.append((ti, tensor))
+        if found:
+            phase_matches = found
+            break
+    if not phase_matches:
+        return None
+    # Deterministically prefer source-op-matched descriptor when identical duplicates exist.
+    if source_hint is not None and int(source_hint) != int(ps.SOURCE_OP_INDEX_NONE):
+        for _ti, tensor in phase_matches:
+            if int(tensor.source_op_index) == int(source_hint):
+                return tensor
+    return phase_matches[0][1]
+
+
 def _select_step_tensors(
     parsed: ps.ParsedPackage,
     step: ps.Step,
@@ -1045,51 +1304,40 @@ def _select_step_tensors(
 ) -> tuple[Any, Any, Any]:
     """Resolve canonical input/input2/output activation tensor descriptors for one plan step."""
     step_src = int(step.source_op_index)
-    in_cands = _tensor_for_span(parsed, int(op_view.input_slot), int(op_view.in_arena_off))
-    in2_cands = (
-        []
-        if int(op_view.input2_slot) == _SLOT_NONE
-        else _tensor_for_span(parsed, int(op_view.input2_slot), int(op_view.in2_arena_off))
+    source_hint = step_src if step_src != int(ps.SOURCE_OP_INDEX_NONE) else None
+    geom = _expected_operand_geometry(op_view)
+    if int(op_view.input_slot) == _SLOT_NONE or int(op_view.input_slot) == 0xFFFF:
+        input_tensor = None
+    else:
+        input_tensor = _resolve_operand_tensor(
+            parsed, step,
+            slot=int(op_view.input_slot), offset=int(op_view.in_arena_off),
+            dtype_any=False, dtype_code=int(geom["in_dt"]),
+            rows=int(geom["in_rows"]), cols=int(geom["in_cols"]),
+            required_mode=int(ps.AccessMode.READ),
+            source_hint=source_hint, where=f"step[{step_src}] input",
+        )
+    if int(geom["resolve_in2"]) == 0:
+        input2_tensor = None
+    else:
+        input2_tensor = _resolve_operand_tensor(
+            parsed, step,
+            slot=int(op_view.input2_slot), offset=int(op_view.in2_arena_off),
+            dtype_any=bool(int(geom["in2_dt_any"])),
+            dtype_code=int(geom["in2_dt"]),
+            rows=int(geom["in2_rows"]), cols=int(geom["in2_cols"]),
+            required_mode=int(ps.AccessMode.READ),
+            source_hint=None, where=f"step[{step_src}] input2",
+        )
+    output_tensor = _resolve_operand_tensor(
+        parsed, step,
+        slot=int(op_view.output_slot), offset=int(op_view.out_arena_off),
+        dtype_any=False, dtype_code=int(geom["out_dt"]),
+        rows=int(geom["out_rows"]), cols=int(geom["out_cols"]),
+        required_mode=int(ps.AccessMode.WRITE),
+        source_hint=source_hint, where=f"step[{step_src}] output",
     )
-    out_cands = _tensor_for_span(parsed, int(op_view.output_slot), int(op_view.out_arena_off))
-
-    exp_in_rows = max(1, int(op_view.in_h) * int(op_view.in_w))
-    exp_in_cols = max(1, int(op_view.in_c))
-    exp_out_rows = max(1, int(op_view.out_h) * int(op_view.out_w))
-    exp_out_cols = max(1, int(op_view.out_c))
-
-    def _in_score(t: Any) -> int:
-        score = 0
-        vm, vn = int(t.valid_m), int(t.valid_n)
-        if vm == exp_in_rows and vn == exp_in_cols:
-            score += 100
-        elif vm == exp_in_rows:
-            score += 20
-        elif vn == exp_in_cols:
-            score += 20
-        if step_src != int(ps.SOURCE_OP_INDEX_NONE) and int(t.source_op_index) != step_src:
-            score += 10
-        return score
-
-    def _out_score(t: Any) -> int:
-        score = 0
-        vm, vn = int(t.valid_m), int(t.valid_n)
-        if step_src != int(ps.SOURCE_OP_INDEX_NONE) and int(t.source_op_index) == step_src:
-            score += 100
-        if vm == exp_out_rows and vn == exp_out_cols:
-            score += 50
-        elif vm == exp_out_rows:
-            score += 10
-        elif vn == exp_out_cols:
-            score += 10
-        return score
-
-    def _pick(cands: list[Any], score_fn) -> Any:
-        if not cands:
-            return None
-        return max(cands, key=score_fn)
-
-    return _pick(in_cands, _in_score), _pick(in2_cands, _in_score), _pick(out_cands, _out_score)
+    return input_tensor, input2_tensor, output_tensor
 
 
 def _unpack_weights_from_tiles(
@@ -1168,6 +1416,7 @@ class _OpRecordExecutor:
         input_tensor: Any = None,
         input2_tensor: Any = None,
         output_tensor: Any = None,
+        step: ps.Step | None = None,
     ) -> None:
         flags = int(layer.flags)
         op = OpType(int(layer.op_type))
@@ -1273,6 +1522,7 @@ class _OpRecordExecutor:
             self._run_where_select(
                 buffers, layer, flags, in_slot, in2_slot, out_slot,
                 in_off, in2_off, out_off, s1_str, dst_str,
+                step=step,
             )
         elif op == OpType.PRELU:
             self._run_prelu(
@@ -2870,22 +3120,69 @@ class _OpRecordExecutor:
             where="groupnorm.out",
         )
 
-    def _slot_for_activation_offset(self, offset: int, *, prefer: tuple[int, ...] = (4, 0, 5, 6)) -> int:
-        slots: list[int] = []
-        for tensor in self.parsed.tensors:
-            for span in tensor.spans:
-                slot = int(span.buffer_slot)
-                if slot in (0, 4, 5, 6) and int(span.byte_offset) == int(offset):
-                    if slot not in slots:
-                        slots.append(slot)
-        if not slots:
+    def _resolve_where_y(
+        self,
+        layer: _OpLayer,
+        step: ps.Step | None,
+        y_sh: tuple[int, int, int],
+    ) -> tuple[int, int]:
+        if step is None:
             raise MockPlanRuntimeError(
-                f"WHERE_SELECT: cannot resolve activation slot for offset {offset}."
+                "WHERE_SELECT: cannot resolve y operand descriptor without step metadata."
             )
-        for slot in prefer:
-            if slot in slots:
-                return int(slot)
-        return int(slots[0])
+        y_rows = max(1, int(y_sh[0]) * int(y_sh[1]))
+        y_cols = max(1, int(y_sh[2]))
+        y_off = int(layer.pads_packed)
+        out_dt = int(layer.out_dtype_code)
+        if out_dt == 0:
+            out_dt = int(DType.INT8)
+        y_dt = int(layer.w_dtype) if int(layer.w_dtype) != 0 else out_dt
+        y_tensor = _resolve_operand_tensor(
+            self.parsed, step,
+            slot=None, offset=y_off,
+            dtype_any=False, dtype_code=y_dt,
+            rows=y_rows, cols=y_cols,
+            required_mode=int(ps.AccessMode.READ),
+            source_hint=(
+                int(step.source_op_index)
+                if int(step.source_op_index) != int(ps.SOURCE_OP_INDEX_NONE)
+                else None
+            ),
+            where="WHERE_SELECT.y",
+        )
+        if y_tensor is None:
+            raise MockPlanRuntimeError(
+                f"WHERE_SELECT: cannot resolve y operand descriptor at offset {y_off}."
+            )
+        try:
+            elem_b = int(_np_dtype_from_code(int(y_tensor.dtype), where="WHERE y").itemsize)
+        except MockPlanUnsupportedError as exc:
+            raise MockPlanRuntimeError(str(exc)) from exc
+        row_stride_bytes = int(y_tensor.row_stride_bytes)
+        if (
+            int(y_tensor.span_count) <= 0
+            or row_stride_bytes <= 0
+            or (row_stride_bytes % elem_b) != 0
+            or (row_stride_bytes // elem_b) < y_cols
+        ):
+            raise MockPlanRuntimeError(
+                f"WHERE_SELECT: invalid y descriptor stride {row_stride_bytes}."
+            )
+        y_slot: int | None = None
+        for sp in y_tensor.spans:
+            if int(sp.byte_offset) != y_off:
+                continue
+            if y_slot is None:
+                y_slot = int(sp.buffer_slot)
+            elif y_slot != int(sp.buffer_slot):
+                raise MockPlanRuntimeError(
+                    "WHERE_SELECT: ambiguous y descriptor spans across slots."
+                )
+        if y_slot is None:
+            raise MockPlanRuntimeError(
+                f"WHERE_SELECT: y descriptor lacks span at offset {y_off}."
+            )
+        return int(y_slot), int(row_stride_bytes // elem_b)
 
     def _run_where_select(
         self,
@@ -2900,6 +3197,8 @@ class _OpRecordExecutor:
         out_off: int,
         s1_str: int,
         dst_str: int,
+        *,
+        step: ps.Step | None = None,
     ) -> None:
         out_np_dt = _np_dt(layer.out_dtype_code)
         out_shape = (int(layer.out_h), int(layer.out_w), int(layer.out_c))
@@ -2948,8 +3247,7 @@ class _OpRecordExecutor:
         else:
             y_sh = _bshape(y_bcast)
             y_off = int(layer.pads_packed)
-            y_stride = int(layer.weight_pkg_off)
-            y_slot = self._slot_for_activation_offset(y_off)
+            y_slot, y_stride = self._resolve_where_y(layer, step, y_sh)
             y_val = _read_rows_slot(
                 buffers, y_slot, y_off,
                 y_sh[0] * y_sh[1], y_sh[2], y_stride, np.uint8,
@@ -3554,6 +3852,7 @@ def _execute_step(
             input_tensor=prepared.input_tensor,
             input2_tensor=prepared.input2_tensor,
             output_tensor=prepared.output_tensor,
+            step=prepared.step,
         )
         layer_executions = 1
         for _cycle, _stage_idx, engine_id, target_tile in events:

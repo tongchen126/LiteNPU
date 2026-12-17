@@ -2422,6 +2422,177 @@ class TestPlanExecutorSerialPhase5Production(unittest.TestCase):
         self.assertEqual(fields["runner_create_rc"], "0")
         self.assertEqual(fields["run_rc"], str(int(ps.LP_ERR_BAD_PLAN)))
 
+    def test_15_padded_row_reshape_compaction_ddr_and_onchip_0ulp(self) -> None:
+        """D1 regression: explicit padded-row reshape compaction executes 0-ULP on DDR + ONCHIP."""
+        from litenpu.common import LayerFlags
+        from test.test_identity_layout_folding import (
+            _flatten_layer,
+            _gemm_layer,
+            _graph,
+            _tensor,
+            _compile_graph,
+        )
+        from test.harness.mock_plan_runtime import run_mock_plan
+
+        g0 = _gemm_layer("g0", ["X"], "H0", (2, 1, 16), (2, 1, 24), seed=9)
+        flat = _flatten_layer("fl", "H0", "flat", (2, 1, 24), (1, 1, 48))
+        g1 = _gemm_layer("g1", ["flat"], "Y", (1, 1, 48), (1, 1, 16), in_zp=0, seed=10)
+        graph = _graph(
+            "padded_reshape_c_regression",
+            {
+                "X": _tensor("X", (2, 1, 16), zp=-4),
+                "H0": _tensor("H0", (2, 1, 24)),
+                "flat": _tensor("flat", (1, 1, 48)),
+                "Y": _tensor("Y", (1, 1, 16)),
+            },
+            [g0, flat, g1],
+            (2, 1, 16),
+            (1, 1, 16),
+        )
+
+        cfg_ddr = HardwareConfig(features=HWFeature.CORE_BASE, onchip_arena_bytes=0)
+        _lowered, _diags, built, serialized = _compile_graph(graph, cfg_ddr)
+        parsed = serialized.parsed
+        self.assertEqual(
+            [int(s.kind) for s in parsed.steps],
+            [
+                int(ps.StepKind.COMPUTE_HW),
+                int(ps.StepKind.COPY_STRIDED),
+                int(ps.StepKind.COMPUTE_HW),
+            ],
+        )
+        cut = built.normalized_layout.steps[1]
+        self.assertEqual((cut.in_row_stride_bytes, cut.out_row_stride_bytes), (32, 48))
+        self.assertEqual(
+            int(cut.op_record.layer_flags) & int(LayerFlags.IN_PLACE_ALIAS),
+            0,
+        )
+        self.assertEqual(int(cut.op_record.input_slot), 4)
+        self.assertEqual(int(cut.op_record.output_slot), 4)
+        self.assertEqual(
+            int(cut.op_record.in_arena_off), int(cut.op_record.out_arena_off),
+        )
+        span = plan_single_span(parsed, 0)
+        rng = np.random.default_rng(20261218)
+        input_bytes = rng.integers(-128, 128, size=span[1], dtype=np.int8).tobytes()
+        expected = oracle_output_bytes(serialized.pkg_bytes, cfg_ddr, input_bytes)
+        emu = GoldenTileEmulator(serialized.pkg_bytes, hw_config=cfg_ddr)
+        emu_out = np.asarray(
+            emu.run(np.frombuffer(input_bytes, dtype=np.int8)), dtype=np.int8,
+        ).reshape(-1).view(np.uint8).tobytes()
+        self.assertEqual(emu_out, expected)
+        mp = run_mock_plan(
+            serialized.pkg_bytes,
+            np.frombuffer(input_bytes, dtype=np.int8),
+            hw_config=cfg_ddr,
+            force_serial=True,
+        )
+        self.assertEqual(
+            np.asarray(mp.output, dtype=np.int8).reshape(-1).view(np.uint8).tobytes(),
+            expected,
+        )
+        fields, _ = run_phase5_exec_probe(
+            self.probe,
+            serialized.pkg_bytes,
+            geom_fields=geom_fields_from_hw_geometry(serialized.hw_geometry),
+            features=int(cfg_ddr.feature_mask),
+            input_bytes=input_bytes,
+            expected_bytes=expected,
+        )
+        self.assertEqual(fields["expected_match"], "1")
+        self.assertEqual(fields["mismatch_count"], "0")
+
+        # Same plan with slot-4 activation descriptors marked ONCHIP: the non-identity
+        # CPU reshape step must demote the slot to host-accessible DDR and still execute
+        # the compaction 0-ULP (never be skipped as a pure alias).
+        cfg_onchip = HardwareConfig(
+            features=HWFeature.CORE_BASE, onchip_arena_bytes=64 * 1024,
+        )
+        _l2, _d2, built2, serialized2 = _compile_graph(graph, cfg_onchip)
+        plan = serialized2.parsed.plan
+        patched_tensors = tuple(
+            replace(t, layout_kind=int(ps.LayoutKind.ONCHIP))
+            if any(int(sp.buffer_slot) == 4 for sp in t.spans)
+            else t
+            for t in plan.tensors
+        )
+        onchip_plan = replace(
+            plan, tensors=patched_tensors, total_onchip_bytes=1024,
+        )
+        ps.validate_plan(onchip_plan)
+        onchip_pkg = ps.build_v6_package(onchip_plan)
+        ps.parse_v6_package(onchip_pkg)
+        emu_on = GoldenTileEmulator(onchip_pkg, hw_config=cfg_onchip)
+        emu_on_out = np.asarray(
+            emu_on.run(np.frombuffer(input_bytes, dtype=np.int8)), dtype=np.int8,
+        ).reshape(-1).view(np.uint8).tobytes()
+        self.assertEqual(emu_on_out, expected)
+        mp_on = run_mock_plan(
+            onchip_pkg,
+            np.frombuffer(input_bytes, dtype=np.int8),
+            hw_config=cfg_onchip,
+            force_serial=True,
+        )
+        self.assertEqual(
+            np.asarray(mp_on.output, dtype=np.int8).reshape(-1).view(np.uint8).tobytes(),
+            expected,
+        )
+        fields, _ = run_phase5_exec_probe(
+            self.probe,
+            onchip_pkg,
+            geom_fields=geom_fields_from_hw_geometry(serialized2.hw_geometry),
+            features=int(cfg_onchip.feature_mask),
+            input_bytes=input_bytes,
+            expected_bytes=expected,
+        )
+        self.assertEqual(fields["expected_match"], "1")
+        self.assertEqual(fields["mismatch_count"], "0")
+
+    def test_16_bert_onchip_mockplan_and_c_mock_0ulp(self) -> None:
+        """D2 regression: BERT ONCHIP plan is 0-ULP in emulator, mockplan and C mock."""
+        from litenpu.common import IO_DIR_INPUT
+        from test.harness.mock_plan_runtime import run_mock_plan
+        from test.model_matrix.builders import build_bert_base_proxy
+
+        cfg = HardwareConfig(
+            features=HWFeature.SEQ_TF,
+            tile_m=16,
+            tile_n=16,
+            tile_k=16,
+            simd_k=8,
+            lanes_n=8,
+            dma_bus_width=128,
+            onchip_arena_bytes=64 * 1024,
+        )
+        proto = build_bert_base_proxy()
+        res = pb.compile_onnx_to_v6_package(proto, hw_config=cfg)
+        self.assertEqual(len(res.parsed.plan.buffers), 6)
+        self.assertGreater(int(res.parsed.plan_header.total_onchip_bytes), 0)
+        emu = GoldenTileEmulator(res.pkg_bytes, hw_config=cfg)
+        in_b = next(
+            b for b in emu.io_bindings if int(b.direction) == int(IO_DIR_INPUT)
+        )
+        rng = np.random.default_rng(20261219)
+        q = rng.integers(-128, 128, size=int(in_b.byte_size), dtype=np.int8)
+        expected = oracle_output_bytes(res.pkg_bytes, cfg, q.tobytes())
+        emu_out = np.asarray(emu.run(q), dtype=np.int8).reshape(-1).view(np.uint8).tobytes()
+        self.assertEqual(emu_out, expected)
+        mp = run_mock_plan(
+            res.pkg_bytes, q, hw_config=cfg, force_serial=True,
+        )
+        mp_out = np.asarray(mp.output, dtype=np.int8).reshape(-1).view(np.uint8).tobytes()
+        self.assertEqual(mp_out, expected)
+        fields, _ = run_phase5_exec_probe(
+            self.probe,
+            res.pkg_bytes,
+            geom_fields=geom_fields_from_hw_geometry(res.hw_geometry),
+            features=int(cfg.feature_mask),
+            input_bytes=q.tobytes(),
+            expected_bytes=expected,
+        )
+        self.assertEqual(fields["expected_match"], "1")
+        self.assertEqual(fields["mismatch_count"], "0")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -924,6 +924,25 @@ int litenpu_cpu_step_build_desc(
     return cs_build_desc_impl(rec, ctx, out_desc, NULL);
 }
 
+int litenpu_cpu_step_flatten_in_place_identity(
+    const lp_op_record_t       *rec,
+    const lp_loaded_package_t  *loaded,
+    const lp_step_t            *step)
+{
+    litenpu_cpu_step_ctx_t ctx;
+
+    if (rec == NULL || loaded == NULL) {
+        return 0;
+    }
+    cs_zero(&ctx, sizeof(ctx));
+    ctx.slot_ptrs  = NULL;
+    ctx.slot_count = (uint32_t)loaded->buffer_count;
+    ctx.caps       = NULL;
+    ctx.loaded     = loaded;
+    ctx.step       = step;
+    return cs_flatten_identity_view(rec, &ctx);
+}
+
 int litenpu_cpu_exec_prepare_layout(
     const litenpu_cpu_op_desc_t *op,
     litenpu_cpu_exec_layout_t   *lay)
@@ -2210,11 +2229,8 @@ int litenpu_cpu_step_exec(
     if (rec->op_type == (uint8_t)LITENPU_OP_NOP) {
         return LITENPU_OK;
     }
-    if (rec->op_type == (uint8_t)LITENPU_OP_FLATTEN_RESHAPE &&
-        (rec->layer_flags & (uint16_t)LITENPU_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
-        rec->input_slot == rec->output_slot &&
-        rec->in_arena_off == rec->out_arena_off) {
-        /* In-place alias is a pure view change: same physical span/layout bytes. */
+    if (cs_flatten_identity_view(rec, ctx) != 0) {
+        /* In-place alias is a pure view change: resolved physical row geometry/bytes match. */
         return LITENPU_OK;
     }
     if (ctx->slot_ptrs == NULL) {

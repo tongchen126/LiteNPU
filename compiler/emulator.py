@@ -4056,10 +4056,32 @@ class GoldenTileEmulator:
             _write_rows_2d(out_mem, layer.out_arena_off, out_q.reshape(-1, layer.out_c), dst_str)
 
         elif op == OpType.FLATTEN_RESHAPE:
+            in_rows_f = int(layer.in_h) * int(layer.in_w)
+            out_rows_f = int(layer.out_h) * int(layer.out_w)
+            in_cols_f = int(layer.in_c)
+            out_cols_f = int(layer.out_c)
+            in_dense_f = int(s1_str) == in_cols_f
+            out_dense_f = int(dst_str) == out_cols_f
+            identity_view = (
+                int(layer.in_dtype) == int(layer.out_dtype_code) and
+                in_rows_f * in_cols_f == out_rows_f * out_cols_f and
+                (
+                    (in_rows_f == 1 and out_rows_f == 1) or
+                    (in_rows_f == 1 and out_dense_f) or
+                    (out_rows_f == 1 and in_dense_f) or
+                    (
+                        in_rows_f == out_rows_f and
+                        in_cols_f == out_cols_f and
+                        int(s1_str) == int(dst_str)
+                    ) or
+                    (in_dense_f and out_dense_f)
+                )
+            )
             if (
                 LayerFlags.IN_PLACE_ALIAS in flags and
                 layer.in_arena_off == layer.out_arena_off and
-                layer.in_onchip == layer.out_onchip
+                layer.in_onchip == layer.out_onchip and
+                identity_view
             ):
                 return
             elem_b = 4 if int(layer.in_dtype) == int(DType.INT32) else 1

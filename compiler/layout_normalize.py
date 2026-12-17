@@ -46,7 +46,7 @@ for weights/epilogue/scale/zp data and frozen tile partition geometry.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 import struct
 
@@ -1327,6 +1327,69 @@ def _where_operand_roles(layer: Any, in_names: tuple[str, ...]) -> tuple[str, ..
             f"match scalar_flags=0x{scalar_flags:02X} (expected roles {tuple(roles)!r})."
         )
     return tuple(roles)
+
+
+def _flatten_descriptor_identity(
+    in_t: Any,
+    out_t: Any,
+    *,
+    in_tile_blocked: bool,
+    out_tile_blocked: bool,
+) -> bool:
+    """Return True iff ``in_t`` and ``out_t`` describe byte-identical 2-D physical views.
+
+    In-place alias skipping is safe only when the descriptor row geometry/stride maps every
+    logical element to the exact same physical byte in both views.  Padded-row compaction
+    (e.g. ``2x24`` stride 32 -> ``1x48`` stride 48) and differing row strides are real copy
+    steps even when both views share the same buffer slot/offset.
+    """
+    if int(in_t.dtype) != int(out_t.dtype):
+        return False
+    try:
+        eb = max(1, int(dtype_element_bytes(int(in_t.dtype))))
+    except (TypeError, ValueError):
+        return False
+    if int(in_t.span_count) <= 0 or int(out_t.span_count) <= 0:
+        return False
+    in_span = in_t.spans[0]
+    out_span = out_t.spans[0]
+    if int(in_span.buffer_slot) != int(out_span.buffer_slot):
+        return False
+    if int(in_span.byte_offset) != int(out_span.byte_offset):
+        return False
+    if int(in_t.dims[0]) <= 0 or int(in_t.dims[1]) <= 0:
+        return False
+    if int(out_t.dims[0]) <= 0 or int(out_t.dims[1]) <= 0:
+        return False
+    in_rows, in_cols = int(in_t.dims[0]), int(in_t.dims[1])
+    out_rows, out_cols = int(out_t.dims[0]), int(out_t.dims[1])
+    if in_rows * in_cols != out_rows * out_cols:
+        return False
+    onchip_in = int(in_t.layout_kind) == int(ps.LayoutKind.ONCHIP)
+    onchip_out = int(out_t.layout_kind) == int(ps.LayoutKind.ONCHIP)
+    if onchip_in != onchip_out:
+        return False
+    in_stride = int(in_t.row_stride_bytes)
+    out_stride = int(out_t.row_stride_bytes)
+    if bool(in_tile_blocked) or bool(out_tile_blocked):
+        return (
+            bool(in_tile_blocked) == bool(out_tile_blocked)
+            and in_rows == out_rows and in_cols == out_cols
+            and in_stride == out_stride
+        )
+    if in_rows == 1 and out_rows == 1:
+        return True
+    in_dense = in_stride == in_cols * eb
+    out_dense = out_stride == out_cols * eb
+    if in_rows == 1 and out_dense:
+        return True
+    if out_rows == 1 and in_dense:
+        return True
+    if in_rows == out_rows and in_cols == out_cols and in_stride == out_stride:
+        return True
+    if in_dense and out_dense:
+        return True
+    return False
 
 
 def _where_operand_use(
@@ -3228,6 +3291,9 @@ def layout_normalize_full(
     params_bytes = bytearray(params_size)
     io_records = tuple(pp.V6IoRecord.from_package_io_binding(b) for b in io_bindings)
     io_records_bytes = pp.pack_v6_io_records(io_records)
+    resolved_ddr_arena_slot = int(
+        BUFFER_SLOT_ARENA_DDR if used_arena_ddr_slot else BUFFER_SLOT_ARENA
+    )
 
     for i, info in enumerate(layer_infos):
         layer = info["layer"]
@@ -3244,6 +3310,28 @@ def layout_normalize_full(
         primary_idx = int(in_idxs[0])
         input2_idx = int(in_idxs[1]) if len(in_idxs) >= 2 else None
         out_idx = int(act_index_by_name[info["output_name"]])
+        if op == OpType.FLATTEN_RESHAPE:
+            # Recompute IN_PLACE_ALIAS against the final canonical tensor descriptors so
+            # only byte-identical physical views skip the copy; padded-row/stride
+            # compaction steps always execute.
+            identity_alias = _flatten_descriptor_identity(
+                tensors[primary_idx],
+                tensors[out_idx],
+                in_tile_blocked=bool(activation_specs[primary_idx].get("tile_blocked", False)),
+                out_tile_blocked=bool(activation_specs[out_idx].get("tile_blocked", False)),
+            )
+            have_alias = bool(int(desc.flags) & int(LayerFlags.IN_PLACE_ALIAS))
+            if have_alias != bool(identity_alias):
+                new_flags = int(desc.flags)
+                if identity_alias:
+                    new_flags |= int(LayerFlags.IN_PLACE_ALIAS)
+                else:
+                    new_flags &= ~int(LayerFlags.IN_PLACE_ALIAS)
+                desc = replace(desc, flags=int(new_flags))
+                info["desc"] = desc
+                info["flags"] = int(new_flags)
+                flags = int(new_flags)
+                is_hw = bool(flags & int(LayerFlags.HW_ACCELERATED))
         w_idx = int(weight_tensor_indices[i])
         e_idx = int(epilogue_tensor_indices[i])
         in_spans = tuple(tensors[idx].spans[0] for idx in in_idxs)
@@ -3467,6 +3555,24 @@ def layout_normalize_full(
         )
         for span in tensors[out_idx].spans:
             _add_access(span.buffer_slot, int(ps.AccessMode.WRITE), span.byte_offset, span.byte_len)
+        if (int(flags) & int(LayerFlags.IM2COL_NEEDED)) != 0:
+            if op == OpType.GEMM:
+                scratch_groups = 1
+            else:
+                scratch_groups = max(
+                    1,
+                    (int(desc.reserved3) & 0xFF) | ((int(desc.reserved4) & 0xFF) << 8),
+                )
+            scratch_len = (
+                int(scratch_groups) * int(desc.m_padded) * int(desc.k_padded)
+            )
+            if scratch_len > 0:
+                _add_access(
+                    int(resolved_ddr_arena_slot),
+                    int(ps.AccessMode.RW),
+                    int(desc.in2_arena_off),
+                    int(scratch_len),
+                )
         if len(accesses_list) > int(ps.LP_MAX_ACCESS_PER_STEP):
             raise LayoutNormalizeError(
                 f"Layer '{layer.name}' has {len(accesses_list)} accesses; "
@@ -3824,6 +3930,7 @@ def foldable_identity_reshape_layers(
         return cur
 
     io_names = set(str(x) for x in (*input_names, *output_names))
+    io_roots = {_root(x) for x in io_names}
     strided = set(strided_roots)
     padded64 = set(pad64_roots)
     blocked = set(tile_blocked_roots)
@@ -3832,17 +3939,21 @@ def foldable_identity_reshape_layers(
     dma_bytes = max(1, int(hw_config.dma_bus_width) // 8)
     align_cols = max(1, tn, tm, dma_bytes)
 
-    # Producer lookup by exact tensor name (FLATTEN_RESHAPE aliases share the root storage).
-    producers = {}
+    # Root producer lookup (resolve alias chains through the storage root; skip ambiguous
+    # roots produced by more than one non-reshape layer).
+    producers_by_root: dict[str, list] = {}
     for layer in layers:
-        producers.setdefault(str(layer.output), layer)
+        if layer.op_type == OpType.FLATTEN_RESHAPE:
+            continue
+        producers_by_root.setdefault(_root(str(layer.output)), []).append(layer)
 
-    # Consumers of each tensor name using WHERE_SELECT's custom stride encoding.
-    where_operands = set()
+    # Consumers of any tensor name/alias rooted where WHERE_SELECT's custom stride encoding
+    # is used; folding across such roots could change the view layout observed by WHERE.
+    where_operand_roots = set()
     for layer in layers:
         if layer.op_type == OpType.WHERE_SELECT:
             for inp in layer.inputs:
-                where_operands.add(str(inp))
+                where_operand_roots.add(_root(str(inp)))
 
     foldable = []
     for idx, layer in enumerate(layers):
@@ -3853,8 +3964,6 @@ def foldable_identity_reshape_layers(
         in_nm = str(layer.inputs[0])
         out_nm = str(layer.output)
         if in_nm in io_names or out_nm in io_names:
-            continue
-        if in_nm in where_operands or out_nm in where_operands:
             continue
         t_in = tensors.get(in_nm)
         t_out = tensors.get(out_nm)
@@ -3889,11 +3998,19 @@ def foldable_identity_reshape_layers(
         root_out = _root(out_nm)
         if root_in != root_out:
             continue
+        if root_in in io_roots or root_out in io_roots:
+            continue
+        if root_in in where_operand_roots or root_out in where_operand_roots:
+            continue
+        root_producers = producers_by_root.get(root_in, [])
+        if len(root_producers) > 1:
+            # Ambiguous storage-root producer: keep the reshape explicit.
+            continue
         root_has_layout_flag = (
             root_in in strided or root_in in padded64 or root_in in blocked
         )
         same_matrix_view = (in_rows == out_rows and in_cols == out_cols)
-        prod = producers.get(in_nm)
+        prod = root_producers[0] if root_producers else None
         if prod is not None and prod.op_type == OpType.CONV2D:
             groups = max(1, int(getattr(prod, "group", 1)))
             if groups > 1:

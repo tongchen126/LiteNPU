@@ -220,9 +220,10 @@ New/updated Phase 5 host-mock test paths (run individually via `unittest`; see �
   preservation, two-context same-core 0-ULP execution, and mixed slot-4 ONCHIP / slot-6 DDR
   runtime 0-ULP execution.
 * **`test/test_mixed_onchip_slot_fallback.py`** — compiler mixed ONCHIP/DDR slot placement:
-  representative CNN emits exclusive ONCHIP slot 4 plus DDR sibling slot 6 (TILE_BLOCKED root in
-  DDR slot 6, truthful `arena_plan` diagnostics, deterministic rebuild, 0-ULP vs GraphIR and
-  identical all-DDR compile in emulator and mockplan); capacity-limited partial ONCHIP subset is
+  representative CNN emits exclusive ONCHIP slot 4 plus DDR sibling slot 6 (pure-HW TILE_BLOCKED
+  root kept in ONCHIP slot 4 while the CPU-fallback root uses DDR slot 6, truthful `arena_plan`
+  diagnostics, deterministic rebuild, 0-ULP vs GraphIR and identical all-DDR compile in emulator
+  and mockplan); capacity-limited partial ONCHIP subset is
   deterministic and 0-ULP; pure all-ONCHIP MLP keeps the canonical 6-slot exclusive ONCHIP slot 4
   with nonzero `total_onchip_bytes` and 0-ULP.
 * **`test/test_runner_destroy_dma_coherent.py`** — destroy with progressing/stalled in-flight

@@ -123,6 +123,17 @@ int litenpu_cpu_step_exec(
     const lp_op_record_t         *rec,
     const litenpu_cpu_step_ctx_t *ctx);
 
+/*
+ * Resolve `rec` against `loaded` (and optional frozen `step` access metadata) and
+ * return 1 iff it is a byte-identical in-place FLATTEN_RESHAPE no-op, else 0.
+ * Used by runtime ONCHIP slot demotion so real padded-row/stride compaction steps
+ * force host-accessible storage while genuine view aliases keep ONCHIP placement.
+ */
+int litenpu_cpu_step_flatten_in_place_identity(
+    const lp_op_record_t       *rec,
+    const lp_loaded_package_t  *loaded,
+    const lp_step_t            *step);
+
 #ifdef __cplusplus
 }
 #endif

@@ -59,6 +59,7 @@ from litenpu.compiler import plan_schema as ps  # noqa: E402
 from litenpu.compiler.layout_normalize import (  # noqa: E402
     BUFFER_SLOT_COUNT,
     BUFFER_SPACE_IDS,
+    buffer_slot_space_id,
 )
 from test.test_layout_normalize_full import (  # noqa: E402
     _ALL_MODELS,
@@ -252,7 +253,7 @@ class TestPlanEmitterFullModels(unittest.TestCase):
                     if rec.input2_slot == int(pp.OP_RECORD_SLOT_NONE):
                         self.assertIsNone(ns.input2_tensor_index)
                     else:
-                        self.assertLess(int(rec.input2_slot), BUFFER_SLOT_COUNT)
+                        self.assertLess(int(rec.input2_slot), len(parsed.buffers))
                     # Tensor NAMES back-lookup for every span-bearing layer tensor.
                     for t_idx in (
                         *ns.input_tensor_indices,
@@ -349,14 +350,14 @@ class TestPlanEmitterFullModels(unittest.TestCase):
                     self.assertEqual(int(rel.width), int(ps.RelocWidth.W32))
                     self.assertEqual(int(rel.kind), int(ps.RelocKind.BASE_PLUS_OFFSET))
                     self.assertEqual(int(rel.flags), 0)
-                    self.assertIn(int(rel.bo_slot), range(BUFFER_SLOT_COUNT))
+                    self.assertIn(int(rel.bo_slot), range(len(parsed.buffers)))
                     off = int(rel.template_byte_offset)
                     intra = off % 64
                     self.assertIn(intra, _ALLOWED_RELOC32)
                     desc_off = off - intra
                     desc = HWTileDesc.unpack(parsed.templates[desc_off:desc_off + 64])
                     self.assertEqual(int(getattr(desc, _RELOC32_FIELD[intra][0])), 0)
-                    slot_space = int(BUFFER_SPACE_IDS[int(rel.bo_slot)])
+                    slot_space = int(buffer_slot_space_id(int(rel.bo_slot)))
                     field_shift = _RELOC32_FIELD[intra][1]
                     desc_space = (int(desc.addr_space_cfg) >> field_shift) & 0x7
                     self.assertEqual(desc_space, slot_space)
@@ -411,7 +412,7 @@ class TestPlanEmitterFullModels(unittest.TestCase):
                                     ]
                                     self.assertEqual(len(matching), 1)
                                     self.assertEqual(
-                                        int(BUFFER_SPACE_IDS[int(matching[0].bo_slot)]),
+                                        int(buffer_slot_space_id(int(matching[0].bo_slot))),
                                         space,
                                     )
                     else:
@@ -976,7 +977,7 @@ class TestPlanEmitterFullModels(unittest.TestCase):
                 self.assertEqual(int(rels[40].bo_slot), int(ns.epilogue_span.buffer_slot))
                 # LUT space is epilogue/LUT space.
                 w15 = int(desc.addr_space_cfg)
-                self.assertEqual((w15 >> 15) & 7, int(BUFFER_SPACE_IDS[int(ns.epilogue_span.buffer_slot)]))
+                self.assertEqual((w15 >> 15) & 7, int(buffer_slot_space_id(int(ns.epilogue_span.buffer_slot))))
                 self.assertEqual((w15 >> 12) & 7, 0)  # in2_base is scalar
 
         # head_86: UINT4 W4 GROUP_QUANT spatial conv, no out_tb, no fused LUT.

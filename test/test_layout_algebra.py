@@ -1018,6 +1018,10 @@ class LayoutCLib:
         lib.lp_layout_im2col.restype = ctypes.c_int
         lib.lp_layout_pad.argtypes = [u8p, tdp, u8p, tdp, u32, u32, u32, u32, ctypes.c_int32]
         lib.lp_layout_pad.restype = ctypes.c_int
+        lib.lp_layout_reshape_copy_2d.argtypes = [
+            u8p, u32, u8p, u32, u32, u32, u32, u32, u32,
+        ]
+        lib.lp_layout_reshape_copy_2d.restype = ctypes.c_int
 
 
 _U8P = ctypes.POINTER(ctypes.c_uint8)
@@ -1669,6 +1673,78 @@ class TestLayoutCopyPadTransposeCompact(_LayoutTestBase):
         self.assertEqual(_bytes_from(arr, len(buf)), bytes(ref_t))
         # Padding/sentinel outside descriptor unchanged by in-place transpose.
         self.assertEqual(bytes(ref_t[:2]), orig[:2])
+
+        # In-place reshape copy: forward compaction, backward expansion, identity and
+        # deterministically rejected bidirectional-overlap cases.
+        def _reshape_in_place(
+            buf_init: bytes,
+            src_stride: int,
+            in_rows: int,
+            in_cols: int,
+            dst_stride: int,
+            out_rows: int,
+            out_cols: int,
+            eb: int,
+        ) -> tuple[int, bytes]:
+            arr = _u8_array(bytes(buf_init))
+            rc_r = int(self.lib.lib.lp_layout_reshape_copy_2d(
+                _u8_ptr(arr), src_stride, _u8_ptr(arr), dst_stride,
+                in_rows, in_cols, out_rows, out_cols, eb,
+            ))
+            return rc_r, _bytes_from(arr, len(buf_init))
+
+        def _reshape_ref(
+            buf_init: bytes,
+            src_stride: int,
+            in_rows: int,
+            in_cols: int,
+            dst_stride: int,
+            out_rows: int,
+            out_cols: int,
+            eb: int,
+        ) -> bytes:
+            src = bytes(buf_init)
+            out = bytearray(buf_init)
+            total = in_rows * in_cols
+            for k in range(total):
+                sr = (k // in_cols) * src_stride + (k % in_cols) * eb
+                dr = (k // out_cols) * dst_stride + (k % out_cols) * eb
+                out[dr:dr + eb] = src[sr:sr + eb]
+            return bytes(out)
+
+        # Padded-row compaction (2x24 stride 32 -> 1x48 stride 48) overwrites in place
+        # safely in forward order.
+        comp_init = bytes(((i * 13 + 7) & 0xFF) for i in range(96))
+        rc_c, got_c = _reshape_in_place(comp_init, 32, 2, 24, 48, 1, 48, 1)
+        self.assertEqual(rc_c, LP_OK)
+        self.assertEqual(
+            got_c, _reshape_ref(comp_init, 32, 2, 24, 48, 1, 48, 1),
+        )
+        # Dense -> padded expansion (1x48 -> 2x24 stride 32) copies safely in reverse.
+        exp_init = bytes(((i * 17 + 3) & 0xFF) for i in range(96))
+        rc_e, got_e = _reshape_in_place(exp_init, 48, 1, 48, 32, 2, 24, 1)
+        self.assertEqual(rc_e, LP_OK)
+        self.assertEqual(
+            got_e, _reshape_ref(exp_init, 48, 1, 48, 32, 2, 24, 1),
+        )
+        # Same shape + same stride is an identity no-op.
+        ident_init = bytes(range(64))
+        rc_i, got_i = _reshape_in_place(ident_init, 8, 2, 4, 8, 2, 4, 1)
+        self.assertEqual(rc_i, LP_OK)
+        self.assertEqual(got_i, ident_init)
+        # 4-byte elements compact forward as well.
+        comp4_init = bytes(((i * 29 + 11) & 0xFF) for i in range(96))
+        rc_c4, got_c4 = _reshape_in_place(comp4_init, 16, 2, 3, 24, 1, 6, 4)
+        self.assertEqual(rc_c4, LP_OK)
+        self.assertEqual(
+            got_c4, _reshape_ref(comp4_init, 16, 2, 3, 24, 1, 6, 4),
+        )
+        # Mixed-sign overlap (source 2x4 stride 7 -> dest 4x2 stride 3) has no safe
+        # single direction; reject before writes keeping the buffer intact.
+        mix_init = bytes(((i * 5 + 1) & 0xFF) for i in range(32))
+        rc_m, got_m = _reshape_in_place(mix_init, 7, 2, 4, 3, 4, 2, 1)
+        self.assertEqual(rc_m, LP_ERR_UNSUPPORTED_OP)
+        self.assertEqual(got_m, mix_init)
 
         # In-place non-square is rejected; mismatched shape/ndim rejected; TILED rejected.
         nonsq = make_desc(dims=(2, 3))
