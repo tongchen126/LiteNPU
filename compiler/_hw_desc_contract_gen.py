@@ -328,6 +328,10 @@ HWD_DESC_OPCODE_OP_NOP_FENCE = 2
 HWD_DESC_OPCODES = {'TILE': 0, 'OP_SET_BASE': 1, 'OP_NOP_FENCE': 2}
 
 # Capability / Plan Constants ---------------------------------------------------------------------
+# operand.align is metadata only: computed and returned in evaluation results, not enforced as
+# operand offset alignment. Actual alignment constraints are align_span span expressions,
+# config checks, and 64B package binding alignment.
+HWD_OPERAND_ALIGN_SEMANTICS = 'metadata_only'
 HWD_FEAT_CORE_BASE = 0
 HWD_FEAT_POINTWISE = 1
 HWD_FEAT_SPATIAL2D = 2

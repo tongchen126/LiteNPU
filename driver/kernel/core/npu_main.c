@@ -366,6 +366,8 @@ static long npu_ioctl_dispatch(struct npu_file *nf, unsigned int cmd, unsigned l
 		return -EOPNOTSUPP;
 	case NPU_IOC_GRAPH_CREATE:
 		return npu_ioctl_graph_create(nf, arg);
+	case NPU_IOC_GRAPH_CREATE_V2:
+		return npu_ioctl_graph_create_v2(nf, arg);
 	case NPU_IOC_GRAPH_DESTROY:
 		return npu_ioctl_graph_destroy(nf, arg);
 	case NPU_IOC_SUBMIT:

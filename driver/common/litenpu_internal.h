@@ -410,9 +410,12 @@ static inline int litenpu_v6_read_io_record(
 /*
  * Shared Phase 4 model/runner package admission helper: selects a matching core
  * (preferred core, or first cap-compatible core when `LITENPU_CORE_ANY`), validates
- * the v6 package with RT1's `lp_pkg_load_and_validate()` using all 7 geometry fields
- * plus required_features, and runs `lp_pkg_check_admission()` against device memory
- * info + the selected core's on-chip capacity. Phase 5 owns context workspace/BO
+ * the v6 package with `lp_pkg_load_and_validate_ctx()` using all 7 device geometry
+ * fields, effective available features (`core_caps.feature_mask &
+ * device_info.feature_mask`), device dtype mask, per-core on-chip capacity, and
+ * `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG` full-config generated descriptor
+ * validation, then runs `lp_pkg_check_admission()` against device memory info +
+ * the selected core's on-chip capacity. Phase 5 owns context workspace/BO
  * ownership; this helper charges only immutable model residency at load/create.
  */
 static inline int litenpu_drv_v6_load_for_device_impl(
@@ -485,12 +488,19 @@ static inline int litenpu_drv_v6_load_for_device_impl(
         }
         rc = litenpu_v6_geometry_from_caps(&cc, &geom);
         if (rc == LITENPU_OK) {
+            lp_plan_validation_context_t vctx;
+
             avail_features = cc.feature_mask & dinfo.feature_mask;
-            rc = lp_pkg_load_and_validate(
+            litenpu_drv_memzero(&vctx, sizeof(vctx));
+            vctx.hw_geometry = geom;
+            vctx.available_features = avail_features;
+            vctx.dtype_mask = cc.dtype_mask;
+            vctx.onchip_bytes = cc.onchip_bytes;
+            vctx.flags = LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG;
+            rc = lp_pkg_load_and_validate_ctx(
                 pkg_blob,
                 (uint32_t)pkg_bytes,
-                &geom,
-                avail_features,
+                &vctx,
                 &tmp,
                 &diag);
             if (rc == LITENPU_OK) {

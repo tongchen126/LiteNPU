@@ -118,7 +118,8 @@ static bool rt_capability_fill(
                    LITENPU_RUNTIME_CAP_FLAG_SINGLE_WORKSPACE_SLOT,
                    LITENPU_OK, "batch_sync",
                    "Synchronous multi-item batch executes items in order and aggregates stats; "
-                   "the production runner has one workspace slot (W=1), so frames are not overlapped.");
+                   "kernel-backed pure-HW batches may use bounded W=4 workspace-sliced group "
+                   "submission, with serial W=1 fallback otherwise (no parallel/overlap claim).");
         return true;
     case LITENPU_RUNTIME_CAP_BATCH_ASYNC_PURE_HW:
         rt_cap_set(out, id,
@@ -127,7 +128,8 @@ static bool rt_capability_fill(
                    LITENPU_RUNTIME_CAP_FLAG_SINGLE_WORKSPACE_SLOT,
                    LITENPU_OK, "batch_async_pure_hw",
                    "Pure-HW single-segment batch items use scheduler-fenced async submission; "
-                   "the production workspace slot count is W=1 (kernel submit_batch_ext is optional).");
+                   "kernel paths may submit bounded W=4 workspace-sliced group batches when "
+                   "submit_batch_ext/wait_fence_ext exist, with serial W=1 fallback otherwise.");
         return true;
     case LITENPU_RUNTIME_CAP_BATCH_ASYNC_SYNC_FALLBACK:
         rt_cap_set(out, id,
@@ -137,17 +139,18 @@ static bool rt_capability_fill(
                    LITENPU_RUNTIME_CAP_FLAG_SINGLE_WORKSPACE_SLOT,
                    LITENPU_OK, "batch_async_sync_fallback",
                    "Non-pure (multi-step/hybrid/layout/CPU-fallback) batch items use the async "
-                   "API's synchronous fallback (W=1); submit completes before return and no "
+                   "API's synchronous serial fallback; submit completes before return and no "
                    "parallel or overlap behavior is claimed.");
         return true;
     case LITENPU_RUNTIME_CAP_BATCH_FLAG_DMA_COHERENT_IO:
         rt_cap_set(out, id,
                    LITENPU_RUNTIME_SUPPORT_SUPPORTED,
                    0u, LITENPU_OK, "batch_flag_dma_coherent_io",
-                   "LITENPU_BATCH_FLAG_DMA_COHERENT_IO is accepted and forwarded; runner "
-                   "async and BO-batch paths skip per-frame external output-BO publish sync "
+                   "LITENPU_BATCH_FLAG_DMA_COHERENT_IO is accepted and forwarded on runner "
+                   "async/BO-batch paths, which skip per-frame external output-BO publish sync "
                    "(TO_DEV) for caller-coherent buffers while preserving required internal "
-                   "workspace staging and INPUT/OUTPUT boundary sync.");
+                   "workspace staging and INPUT/OUTPUT boundary sync; kernel batch BO sync "
+                   "remains kernel-managed from binding flags.");
         return true;
     case LITENPU_RUNTIME_CAP_BATCH_FLAG_GROUP_WAIT:
         rt_cap_set(out, id,
@@ -155,9 +158,10 @@ static bool rt_capability_fill(
                    LITENPU_RUNTIME_CAP_FLAG_OPTIONAL_KERNEL_GROUP_PATH |
                    LITENPU_RUNTIME_CAP_FLAG_SERIAL_RING_EXECUTION,
                    LITENPU_OK, "batch_flag_group_wait",
-                   "LITENPU_BATCH_FLAG_GROUP_WAIT is accepted; the non-kernel path waits items "
-                   "serially as one group and the kernel path forwards the group flag to "
-                   "submit_batch_ext.");
+                   "LITENPU_BATCH_FLAG_GROUP_WAIT is accepted and mapped deterministically: the "
+                   "kernel batch path requests NPU_BATCH_GROUP_FENCE via submit_batch_ext and "
+                   "waits once on the returned group fence; the non-kernel/direct path waits "
+                   "items serially as one group.");
         return true;
     case LITENPU_RUNTIME_CAP_BATCH_FLAG_SPREAD:
         rt_cap_set(out, id,
@@ -165,8 +169,9 @@ static bool rt_capability_fill(
                    LITENPU_RUNTIME_CAP_FLAG_DETERMINISTIC_REJECT |
                    LITENPU_RUNTIME_CAP_FLAG_NO_SILENT_NOOP,
                    LITENPU_ERR_UNSUPPORTED_OP, "batch_flag_spread",
-                   "LITENPU_BATCH_FLAG_SPREAD has no implementation and is rejected "
-                   "deterministically with LITENPU_ERR_UNSUPPORTED_OP (never a silent no-op).");
+                   "LITENPU_BATCH_FLAG_SPREAD is a reserved/removed bit (UAPI ABI v3 removed "
+                   "NPU_BATCH_SPREAD); non-zero SPREAD is rejected deterministically with "
+                   "LITENPU_ERR_UNSUPPORTED_OP (kernel UAPI -EOPNOTSUPP), never a silent no-op.");
         return true;
     case LITENPU_RUNTIME_CAP_BATCH_UNKNOWN_FLAGS_REJECT:
         rt_cap_set(out, id,
@@ -175,7 +180,7 @@ static bool rt_capability_fill(
                    LITENPU_RUNTIME_CAP_FLAG_NO_SILENT_NOOP,
                    LITENPU_ERR_INVALID_ARG, "batch_unknown_flags_reject",
                    "Unknown or reserved batch flag bits are rejected deterministically with "
-                   "LITENPU_ERR_INVALID_ARG before any execution mutation.");
+                   "LITENPU_ERR_INVALID_ARG (kernel UAPI -EINVAL) before any execution mutation.");
         return true;
     case LITENPU_RUNTIME_CAP_ASYNC_PURE_HW_SINGLE_SEG:
         rt_cap_set(out, id,
@@ -298,7 +303,7 @@ static bool rt_capability_fill(
                    "admission reserves slot/extra ONCHIP BOs cumulatively per core through "
                    "the BO on-chip allocator on the selected affine core with no migration. "
                    "Mixed ONCHIP/DDR slots and model-owned ONCHIP are deterministic rejects; "
-                   "kernel space-7 binding remains Phase 7.");
+                   "kernel space-7 binding is not implemented and is not claimed.");
         return true;
     case LITENPU_RUNTIME_CAP_FALLBACK_AUTO_CPU:
         rt_cap_set(out, id,
@@ -563,6 +568,7 @@ int litenpu_runtime_validate_batch_flags(
     uint32_t                *accepted_flags_out,
     litenpu_runtime_diag_t  *diag)
 {
+    /* SPREAD bit is reserved/removed (UAPI v3) and explicitly rejected below. */
     const uint32_t known_mask =
         (uint32_t)LITENPU_BATCH_FLAG_DMA_COHERENT_IO |
         (uint32_t)LITENPU_BATCH_FLAG_SPREAD |
@@ -589,7 +595,7 @@ int litenpu_runtime_validate_batch_flags(
                       LITENPU_RUNTIME_DIAG_REASON_BATCH_SPREAD_UNSUPPORTED,
                       LITENPU_RUNTIME_SUPPORT_UNSUPPORTED,
                       flags, (uint32_t)LITENPU_BATCH_FLAG_SPREAD, 0u, 0u,
-                      "LITENPU_BATCH_FLAG_SPREAD is unsupported.");
+                      "LITENPU_BATCH_FLAG_SPREAD is reserved/removed (UAPI v3); rejected.");
         return LITENPU_ERR_UNSUPPORTED_OP;
     }
     if (accepted_flags_out != NULL) {
@@ -605,7 +611,8 @@ int litenpu_runtime_validate_batch_flags(
                         flags, flags & accepted_mask, 0u, 0u,
                         "Batch flags are supported; DMA_COHERENT_IO skips external output-BO "
                         "publish sync on supported runner async/BO-batch paths while internal "
-                        "workspace boundary sync remains required.");
+                        "workspace boundary sync remains required; GROUP_WAIT maps to the kernel "
+                        "group fence wait or serial group wait on direct paths.");
     return LITENPU_OK;
 }
 

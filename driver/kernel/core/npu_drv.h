@@ -155,6 +155,7 @@ struct npu_dev {
 	spinlock_t                      irq_lock;
 	wait_queue_head_t               irq_wq;
 	atomic_t                        irq_seq;
+	atomic_t                        wait_seq;
 	atomic_t                        irq_pending_mask;
 
 #ifdef CONFIG_DEBUG_FS
@@ -206,6 +207,7 @@ struct npu_graph {
 	u32                     required_features;
 	u32                     used_space_mask;
 	u64                     min_space_bytes[LITENPU_NUM_BINDABLE_SPACES];
+	u64                     max_reloc_delta[LITENPU_NUM_BINDABLE_SPACES];
 	litenpu_hw_tile_desc_t *descs;
 	litenpu_graph_reloc_t  *relocs;
 	litenpu_cmd_graph_t     cmd_graph;
@@ -230,6 +232,14 @@ struct npu_hw_fence_item {
 	bool            done;
 };
 
+/*
+ * Inline per-fence storage for the common case: a single SUBMIT carries at most
+ * `NPU_UAPI_MAX_BINDINGS` (8) BO bindings, and common repeats fit in 8 HW fence items.
+ * Larger batch group fences fall back to heap storage (`kvcalloc`) in `npu_queue.c`.
+ */
+#define NPU_FENCE_INLINE_BO_REFS    NPU_UAPI_MAX_BINDINGS
+#define NPU_FENCE_INLINE_HW_FENCES  8u
+
 struct npu_fence_entry {
 	struct kref               refcount;   /* 1 = idr/file registration, +1 per in-flight waiter */
 	struct mutex              lock;       /* serializes HW-fence polling / CPU sync among waiters */
@@ -241,9 +251,10 @@ struct npu_fence_entry {
 	u32                       fence_id;
 	u32                       num_hw_fences;
 	struct npu_hw_fence_item *hw_fences;
-	struct npu_hw_fence_item  inline_fence;
+	struct npu_hw_fence_item  inline_hw_fences[NPU_FENCE_INLINE_HW_FENCES];
 	u32                       num_bo_refs;
 	struct npu_fence_bo_ref  *bo_refs;
+	struct npu_fence_bo_ref   inline_bo_refs[NPU_FENCE_INLINE_BO_REFS];
 };
 
 /* Core lifecycle & shared entry points --------------------------------------------------------- */
@@ -301,6 +312,7 @@ void npu_graph_put(struct npu_graph *g);
 struct npu_graph *npu_graph_lookup_get(struct npu_file *nf, u32 handle, int *err_out);
 
 long npu_ioctl_graph_create(struct npu_file *nf, unsigned long arg);
+long npu_ioctl_graph_create_v2(struct npu_file *nf, unsigned long arg);
 long npu_ioctl_graph_destroy(struct npu_file *nf, unsigned long arg);
 void npu_graph_release_file(struct npu_file *nf);
 

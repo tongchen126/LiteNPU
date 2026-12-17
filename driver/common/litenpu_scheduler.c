@@ -2178,6 +2178,40 @@ static int sched_submit_common(
 
 /* Public Job Submission & Kernel Backend Dispatch APIs ----------------------------------------- */
 
+int litenpu_sched_kernel_graph_release_handle(
+    litenpu_device_t *dev,
+    uint32_t         *handle_ptr)
+{
+    const litenpu_kernel_backend_ops_t *kops;
+    uint32_t h;
+
+    if (dev == NULL || handle_ptr == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_dev_lock(dev);
+    h = *handle_ptr;
+    *handle_ptr = 0u;
+    litenpu_dev_unlock(dev);
+    if (h == 0u) {
+        return LITENPU_OK;
+    }
+    kops = litenpu_get_kernel_backend_ops(dev->ops);
+    if (kops != NULL && kops->graph_destroy != NULL) {
+        kops->graph_destroy(dev->bctx, h);
+    }
+    return LITENPU_OK;
+}
+
+int litenpu_sched_kernel_graph_release(
+    litenpu_device_t    *dev,
+    litenpu_cmd_graph_t *graph)
+{
+    if (dev == NULL || graph == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    return litenpu_sched_kernel_graph_release_handle(dev, &graph->kernel_graph_handle);
+}
+
 int litenpu_sched_ensure_kernel_graph(
     litenpu_device_t          *dev,
     const litenpu_cmd_graph_t *graph,
@@ -2353,6 +2387,22 @@ int litenpu_submit_graph(
         rc = kops->submit_graph_ext(dev->bctx, kh, bindings, opts, fence_out);
         if (rc == LITENPU_OK) {
             sched_kernel_track_fence(dev, kops, *fence_out);
+        } else if (rc == LITENPU_ERR_NOT_FOUND || rc == LITENPU_ERR_INVALID_ARG) {
+            /*
+             * Stale/invalid kernel graph handle: atomically clear it from the graph
+             * object and destroy it (best effort) so subsequent runs rebuild instead
+             * of reusing a potentially recycled idr handle id.
+             */
+            uint32_t stale = 0u;
+            litenpu_dev_lock(dev);
+            if (((litenpu_cmd_graph_t *)graph)->kernel_graph_handle == kh) {
+                ((litenpu_cmd_graph_t *)graph)->kernel_graph_handle = 0u;
+                stale = kh;
+            }
+            litenpu_dev_unlock(dev);
+            if (stale != 0u && kops->graph_destroy != NULL) {
+                kops->graph_destroy(dev->bctx, stale);
+            }
         }
         return rc;
     }

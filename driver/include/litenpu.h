@@ -92,6 +92,14 @@ extern "C" {
 #define LITENPU_SYNC_TO_DEV               (1u << 0)
 #define LITENPU_SYNC_FROM_DEV             (1u << 1)
 
+/*
+ * `LITENPU_BATCH_FLAG_SPREAD` is a reserved/removed bit (UAPI v3 removed
+ * NPU_BATCH_SPREAD): its macro value is retained for source/ABI compatibility
+ * and requests setting it are rejected deterministically with
+ * `LITENPU_ERR_UNSUPPORTED_OP` (never a silent no-op). GROUP_WAIT is accepted
+ * and mapped deterministically to the kernel group-fence wait path on the
+ * kernel backend and to serial group wait on direct/non-kernel paths.
+ */
 #define LITENPU_BATCH_FLAG_DMA_COHERENT_IO (1u << 0)
 #define LITENPU_BATCH_FLAG_SPREAD          (1u << 1)
 #define LITENPU_BATCH_FLAG_GROUP_WAIT      (1u << 2)

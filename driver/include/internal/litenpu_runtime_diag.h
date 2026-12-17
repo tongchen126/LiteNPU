@@ -16,7 +16,7 @@
  *     multi-core placement/preferred_core/CORE_ANY/per-core on-chip affinity
  *     (cumulative workspace reservation via the BO on-chip allocator; mixed
  *     ONCHIP/DDR and model-owned ONCHIP are deterministic rejects; kernel
- *     space-7 binding remains Phase 7), host CPU
+ *     space-7 binding is not implemented and is not claimed), host CPU
  *     fallback policies (AUTO/FORCE/DISABLED + layout-only steps), reserved
  *     configuration/flag rejection, and explicitly unsupported external feeder
  *     streaming requests (deterministic rejection, never a silent no-op).
@@ -216,8 +216,9 @@ int litenpu_runtime_validate_context_cfg(
 /*
  * Validate batch flags (`LITENPU_BATCH_FLAG_*`) deterministically:
  *   - unknown/reserved bits -> INVALID_ARG + UNKNOWN_BATCH_FLAG
- *     (precedence before SPREAD, matching the session validation order);
- *   - LITENPU_BATCH_FLAG_SPREAD -> UNSUPPORTED_OP + BATCH_SPREAD_UNSUPPORTED;
+ *     (precedence before SPREAD, matching the session and kernel UAPI order);
+ *   - LITENPU_BATCH_FLAG_SPREAD (reserved/removed bit, UAPI v3 removed
+ *     NPU_BATCH_SPREAD) -> UNSUPPORTED_OP + BATCH_SPREAD_UNSUPPORTED;
  *   - DMA_COHERENT_IO and GROUP_WAIT are accepted.
  * `accepted_flags_out` (optional) receives the accepted mask
  * (DMA_COHERENT_IO | GROUP_WAIT) on success.
@@ -228,9 +229,15 @@ int litenpu_runtime_validate_context_cfg(
  * plans), and by `litenpu_runner_run_batch_bo`. It skips only per-frame external
  * output-BO publish sync (`LITENPU_SYNC_TO_DEV`) for caller-coherent buffers;
  * staging copies and internal workspace INPUT/OUTPUT boundary sync remain
- * required because canonical descriptors bind workspace BOs. Kernel batch flags
- * are forwarded unchanged to `submit_batch_ext`; kernel/UAPI coherent semantics
- * remain Phase 7 kernel/user consistency work (not claimed here).
+ * required because canonical descriptors bind workspace BOs.
+ *
+ * GROUP_WAIT semantics: on the kernel batch path it maps deterministically to a
+ * `NPU_BATCH_GROUP_FENCE` request and a single wait on the returned group fence
+ * (backend `submit_batch_ext` -> `NPU_IOC_SUBMIT_BATCH`); on the non-kernel/direct
+ * path it keeps deterministic serial group waiting (items waited in order as one
+ * group). The kernel batch path validates public flags via the kernel backend
+ * before ioctl (`SPREAD` -> UNSUPPORTED_OP, unknown -> INVALID_ARG); kernel BO
+ * sync remains kernel-managed from binding flags.
  */
 int litenpu_runtime_validate_batch_flags(
     uint32_t                 flags,

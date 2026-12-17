@@ -14,9 +14,11 @@ asserts:
 * the structured capability matrix is complete and truthful (named entries,
   support classification, limitation/reject flags, diagnostic codes);
 * reserved ``litenpu_context_cfg_t`` fields, invalid fallback policies, invalid
-  ``preferred_core`` values, unknown batch flag bits, and ``SPREAD`` are rejected
+  ``preferred_core`` values, unknown batch flag bits, and the reserved/removed
+  ``SPREAD`` bit (UAPI ABI v3 removed ``NPU_BATCH_SPREAD``) are rejected
   deterministically with structured diagnostics and no output mutation;
-* ``GROUP_WAIT`` and ``DMA_COHERENT_IO`` batch flags are accepted;
+* ``GROUP_WAIT`` and ``DMA_COHERENT_IO`` batch flags are accepted (``GROUP_WAIT``
+  maps to the kernel group-fence wait path or serial group wait on direct paths);
 * distinct contexts on one shared immutable model run concurrently 0-ULP with
   isolated workspaces/shared model BOs, and same-context overlapping submits
   return ``LITENPU_ERR_BUSY``;
@@ -1104,6 +1106,18 @@ static int test_matrix(void)
                           LITENPU_RUNTIME_CAP_FLAG_NO_SILENT_NOOP,
                           LITENPU_RUNTIME_CAP_FLAG_SYNCHRONIZED_FALLBACK,
                           LITENPU_ERR_UNSUPPORTED_OP) == PROBE_RESULT_OK, "batch spread entry");
+    {
+        litenpu_runtime_capability_t group_cap;
+        litenpu_runtime_capability_t spread_cap;
+        CHECK(litenpu_runtime_capability_get(LITENPU_RUNTIME_CAP_BATCH_FLAG_GROUP_WAIT, &group_cap) ==
+              LITENPU_OK && strstr(group_cap.summary, "NPU_BATCH_GROUP_FENCE") != NULL &&
+              strstr(group_cap.summary, "group fence") != NULL,
+              "batch GROUP_WAIT summary maps NPU_BATCH_GROUP_FENCE");
+        CHECK(litenpu_runtime_capability_get(LITENPU_RUNTIME_CAP_BATCH_FLAG_SPREAD, &spread_cap) ==
+              LITENPU_OK && strstr(spread_cap.summary, "removed") != NULL &&
+              strstr(spread_cap.summary, "EOPNOTSUPP") != NULL,
+              "batch SPREAD summary documents UAPI removal/reject");
+    }
     CHECK(probe_check_cap(LITENPU_RUNTIME_CAP_BATCH_UNKNOWN_FLAGS_REJECT,
                           LITENPU_RUNTIME_SUPPORT_RESERVED_REJECTED,
                           LITENPU_RUNTIME_CAP_FLAG_DETERMINISTIC_REJECT |

@@ -13,10 +13,10 @@ Covers:
   * `descriptor_bitfield_mirror`: hand-written mirrored `HWTileDesc` bitfield/field
     constants, manual field composition, opcode encoders, and duplicate packers are
     rejected outside generated contract artifacts/approved thin wrappers;
-  * `kernel_handwritten_op_branch`: active Phase 7 preparation guard rejects new
-    kernel mirrored constants, manual descriptor field bitops, duplicate packers,
-    and new hand-written per-op validation/span branches while grandfathering only
-    the documented legacy `npu_graph.c:npu_validate_and_account_desc` function;
+  * `kernel_handwritten_op_branch`: active Phase 7 guard rejects kernel mirrored
+    constants, manual descriptor field bitops, duplicate packers, and hand-written
+    per-op validation/span branches with an empty legacy exemption set (the
+    `npu_graph.c` table-driven rewrite removed the former exemption);
   * synthetic positive/negative self-tests, allowed generated/exempt modules, and
     real-tree zero non-baselined / zero new baseline entries.
 """
@@ -94,8 +94,11 @@ class TestPhase6LintRules(unittest.TestCase):
         )
         self.assertTrue(result.ok)
         self.assertEqual(len(result.findings), len(result.baselined))
-        self.assertLessEqual(len(result.findings), 143)
+        # P7-W1 baseline: 103 baselined findings, 0 non-baselined, no new baseline entries.
+        self.assertEqual(len(result.findings), 103)
         summary = result.summary()
+        self.assertEqual(summary["baselined"], 103)
+        self.assertEqual(summary["non_baselined"], 0)
         for rule in _NEW_PHASE6_RULES:
             self.assertEqual(summary["by_rule"].get(rule, 0), 0, rule)
         self.assertEqual(
@@ -501,20 +504,22 @@ class TestPhase6LintRules(unittest.TestCase):
             [],
         )
 
-    def test_04_kernel_op_branch_guard_and_phase7_legacy_policy(self):
-        self.assertEqual(
-            cl._KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS,
-            frozenset({
-                ("driver/kernel/core/npu_graph.c", "npu_validate_and_account_desc")
-            }),
-        )
+    def test_04_kernel_op_branch_guard_and_empty_exemption_policy(self):
+        self.assertEqual(cl._KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS, frozenset())
+        real_graph_src = _read_repo("driver/kernel/core/npu_graph.c")
         self.assertEqual(
             cl.scan_kernel_handwritten_op_branch(
                 "driver/kernel/core/npu_graph.c",
-                _read_repo("driver/kernel/core/npu_graph.c"),
+                real_graph_src,
             ),
             [],
         )
+        # The real table-driven validator consumes the generated evaluator rather than
+        # hand-written op/field logic.
+        self.assertIn("lp_hwd_eval_desc_ex", real_graph_src)
+        self.assertIn("LP_HWD_EVAL_FLAG_CHECK_CONFIG", real_graph_src)
+        self.assertNotIn("npu_align_span", real_graph_src)
+        self.assertNotIn("npu_account_ptr", real_graph_src)
         for rel in (
             "driver/kernel/core/npu_graph.c",
             "driver/kernel/core/npu_new_ops.c",
@@ -589,8 +594,7 @@ class TestPhase6LintRules(unittest.TestCase):
                 )
                 self._assert_deterministic(hits)
 
-        # New handwritten field composition inside an additional npu_graph.c function
-        # is caught even though the single legacy function is grandfathered.
+        # New handwritten field composition inside npu_graph.c is caught.
         new_fn_hits = cl.scan_kernel_handwritten_op_branch(
             "driver/kernel/core/npu_graph.c",
             "static void npu_new_bad_fn(litenpu_hw_tile_desc_t *d, u32 kh)\n"
@@ -600,8 +604,9 @@ class TestPhase6LintRules(unittest.TestCase):
         )
         self.assertIn("window_cfg", {v.symbol for v in new_fn_hits})
 
-        # The exact legacy function + legacy bitops remain grandfathered.
-        legacy_only = (
+        # The former legacy validator shape is no longer exempt in npu_graph.c:
+        # manual field bitops and the op-mode switch are both rejected.
+        legacy_shape = (
             "static int npu_validate_and_account_desc(\n"
             "    const litenpu_hw_tile_desc_t *d, u32 op_mode)\n"
             "{\n"
@@ -614,9 +619,42 @@ class TestPhase6LintRules(unittest.TestCase):
             "    }\n"
             "}\n"
         )
+        legacy_hits = cl.scan_kernel_handwritten_op_branch(
+            "driver/kernel/core/npu_graph.c", legacy_shape
+        )
+        self.assertIn("window_cfg", {v.symbol for v in legacy_hits})
+        self.assertIn(
+            "npu_validate_and_account_desc", {v.symbol for v in legacy_hits}
+        )
+        self._assert_deterministic(legacy_hits)
+
+        # A generic table-driven wrapper calling the generated evaluator stays clean
+        # for the same npu_graph.c path/function name.
+        clean_wrapper = (
+            "static int npu_validate_and_account_desc(\n"
+            "    const struct npu_dev *nd, const litenpu_hw_tile_desc_t *d,\n"
+            "    u32 *feats_out)\n"
+            "{\n"
+            "    uint32_t words[LP_HWD_FIELD_COUNT];\n"
+            "    lp_hwd_eval_inputs_t in;\n"
+            "    lp_hwd_eval_result_t res;\n"
+            "    int rc;\n"
+            "    memcpy(words, d, sizeof(words));\n"
+            "    if (lp_hwd_get_addr_space_cfg_opcode(words[LP_HWD_FIELD_ADDR_SPACE_CFG_WORD]) !=\n"
+            "        (uint32_t)LP_HWD_DESC_OPCODE_TILE)\n"
+            "        return -EINVAL;\n"
+            "    memset(&in, 0, sizeof(in));\n"
+            "    in.dma_bytes = nd->dma_bytes;\n"
+            "    rc = lp_hwd_eval_desc_ex(words, &in, &res, LP_HWD_EVAL_FLAG_CHECK_CONFIG);\n"
+            "    if (rc != LP_HWD_RULE_OK)\n"
+            "        return -EINVAL;\n"
+            "    *feats_out |= res.required_features;\n"
+            "    return 0;\n"
+            "}\n"
+        )
         self.assertEqual(
             cl.scan_kernel_handwritten_op_branch(
-                "driver/kernel/core/npu_graph.c", legacy_only
+                "driver/kernel/core/npu_graph.c", clean_wrapper
             ),
             [],
         )

@@ -1713,6 +1713,125 @@ static int ku_graph_create(
     return rc;
 }
 
+/* Graph Create v2 Helpers ---------------------------------------------------------------------- */
+
+static int ku_graph_create_v2_raw(
+    struct npu_file *nf, const struct npu_ioc_graph_create_v2 *in,
+    struct npu_ioc_graph_create_v2 *out)
+{
+    struct npu_ioc_graph_create_v2 ioc = *in;
+    long rc = npu_ioctl_graph_create_v2(nf, (unsigned long)&ioc);
+    if (out != NULL) {
+        *out = ioc;
+    }
+    return (int)rc;
+}
+
+static int ku_graph_create_v2_ex(
+    struct npu_file *nf, const litenpu_hw_tile_desc_t *descs, u32 num_descs,
+    const struct npu_graph_reloc_v2 *relocs, u32 num_relocs,
+    u32 required_features, u32 flags, u32 abi_version, u32 struct_size,
+    u32 reserved0, u32 reserved1, u32 *handle_out, u32 *used_mask_out)
+{
+    struct npu_ioc_graph_create_v2 ioc;
+    int rc;
+    memset(&ioc, 0, sizeof(ioc));
+    ioc.descs_ptr = (descs != NULL) ? (u64)(uintptr_t)descs : 0ULL;
+    ioc.relocs_ptr = (relocs != NULL && num_relocs > 0u)
+        ? (u64)(uintptr_t)relocs : 0ULL;
+    ioc.num_descs = num_descs;
+    ioc.num_relocs = num_relocs;
+    ioc.required_features = required_features;
+    ioc.flags = flags;
+    ioc.abi_version = abi_version;
+    ioc.struct_size = struct_size;
+    ioc.reserved0 = reserved0;
+    ioc.reserved1 = reserved1;
+    rc = ku_graph_create_v2_raw(nf, &ioc, &ioc);
+    if (rc == 0) {
+        if (handle_out != NULL) {
+            *handle_out = ioc.graph_handle;
+        }
+        if (used_mask_out != NULL) {
+            *used_mask_out = ioc.used_space_mask;
+        }
+    }
+    return rc;
+}
+
+static int ku_graph_create_v2(
+    struct npu_file *nf, const litenpu_hw_tile_desc_t *descs, u32 num_descs,
+    const struct npu_graph_reloc_v2 *relocs, u32 num_relocs,
+    u32 required_features, u32 flags, u32 *handle_out, u32 *used_mask_out)
+{
+    return ku_graph_create_v2_ex(
+        nf, descs, num_descs, relocs, num_relocs, required_features, flags,
+        NPU_UAPI_ABI_VERSION, (u32)sizeof(struct npu_ioc_graph_create_v2),
+        0u, 0u, handle_out, used_mask_out);
+}
+
+static void ku_make_set_base_desc(litenpu_hw_tile_desc_t *d, u32 space_id, u8 irq_fence)
+{
+    uint32_t w[16];
+    lp_hwd_desc_make_set_base(w, (u8)space_id, 0ULL, irq_fence);
+    memcpy(d, w, sizeof(*d));
+}
+
+static void ku_make_nop_desc(litenpu_hw_tile_desc_t *d, u8 irq_fence)
+{
+    uint32_t w[16];
+    lp_hwd_desc_make_nop_fence(w, irq_fence);
+    memcpy(d, w, sizeof(*d));
+}
+
+static u32 ku_desc_opcode(const litenpu_hw_tile_desc_t *d)
+{
+    uint32_t w[16];
+    lp_hwd_desc_unpack((const uint8_t *)d, w);
+    return lp_hwd_get_addr_space_cfg_opcode(
+        lp_hwd_get_field_word(w, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD));
+}
+
+static u32 ku_desc_op_space(const litenpu_hw_tile_desc_t *d)
+{
+    uint32_t w[16];
+    lp_hwd_desc_unpack((const uint8_t *)d, w);
+    return lp_hwd_get_addr_space_cfg_op_space_id(
+        lp_hwd_get_field_word(w, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD));
+}
+
+static u32 ku_desc_irq_fence(const litenpu_hw_tile_desc_t *d)
+{
+    uint32_t w[16];
+    lp_hwd_desc_unpack((const uint8_t *)d, w);
+    return lp_hwd_get_addr_space_cfg_irq_fence(
+        lp_hwd_get_field_word(w, LP_HWD_FIELD_ADDR_SPACE_CFG_WORD));
+}
+
+static u32 ku_desc_word_field(const litenpu_hw_tile_desc_t *d, u32 word_idx)
+{
+    uint32_t w[16];
+    lp_hwd_desc_unpack((const uint8_t *)d, w);
+    return lp_hwd_get_field_word(w, word_idx);
+}
+
+static u64 ku_desc_set_base_payload(const litenpu_hw_tile_desc_t *d)
+{
+    uint32_t w[16];
+    u64 lo;
+    u64 hi;
+    lp_hwd_desc_unpack((const uint8_t *)d, w);
+    lo = (u64)lp_hwd_get_field_word(w, LP_HWD_FIELD_IN_BASE_WORD);
+    hi = (u64)lp_hwd_get_field_word(w, LP_HWD_FIELD_WEIGHT_BASE_WORD);
+    return (hi << 32) | lo;
+}
+
+static const litenpu_hw_tile_desc_t *ku_ring_desc(const struct npu_dev *nd, u32 pos)
+{
+    const litenpu_core_state_t *core = &nd->ldev->cores[0];
+    return &core->ring_host[pos & core->ring_mask];
+}
+
 static int ku_bo_create(struct npu_file *nf, u64 size, u32 flags, u32 *handle_out)
 {
     struct npu_ioc_bo_create ioc;
@@ -2090,6 +2209,33 @@ static int ku_case_group_timeout_release(void)
     KU_CHECK("group_fence_releases_bo", ku_bo_freed(bo_addr) &&
              ku_idr_count(&nd->fence_idr) == 0);
 
+    /* A2. UAPI v3 batch flags: removed SPREAD -> -EOPNOTSUPP; unknown -> -EINVAL
+     *     (unknown precedence); rejected before any fence/BO side effects. */
+    {
+        struct npu_ioc_submit_batch bad;
+
+        memset(&bad, 0, sizeof(bad));
+        bad.submits_ptr = (u64)(uintptr_t)subs;
+        bad.num_submits = 2u;
+        bad.flags = NPU_BATCH_SPREAD_REMOVED;
+        rc = (int)npu_ioctl_submit_batch(nf, (unsigned long)&bad);
+        KU_CHECK("group_batch_reject_spread_removed",
+                 rc == -EOPNOTSUPP && bad.group_fence == 0u &&
+                 ku_idr_count(&nd->fence_idr) == 0u && ku_bo_freed(bo_addr));
+        bad.flags = NPU_BATCH_GROUP_FENCE | NPU_BATCH_SPREAD_REMOVED;
+        rc = (int)npu_ioctl_submit_batch(nf, (unsigned long)&bad);
+        KU_CHECK("group_batch_reject_group_spread_removed",
+                 rc == -EOPNOTSUPP && bad.group_fence == 0u);
+        bad.flags = (1u << 5);
+        rc = (int)npu_ioctl_submit_batch(nf, (unsigned long)&bad);
+        KU_CHECK("group_batch_reject_unknown_flag",
+                 rc == -EINVAL && bad.group_fence == 0u);
+        bad.flags = (1u << 5) | NPU_BATCH_SPREAD_REMOVED;
+        rc = (int)npu_ioctl_submit_batch(nf, (unsigned long)&bad);
+        KU_CHECK("group_batch_reject_unknown_precedence",
+                 rc == -EINVAL && bad.group_fence == 0u);
+    }
+
     /* B. Timeout returns without releasing pending fence/BO pin; later wait completes. */
     KU_CHECK("timeout_bo_create",
              ku_bo_create(nf, KU_BO_SIZE_BYTES, NPU_BO_FLAG_HOST_RW, &bo) == 0 && bo != 0u);
@@ -2165,6 +2311,323 @@ static int ku_case_group_timeout_release(void)
     return 0;
 }
 
+static int ku_graph_destroy_handle(struct npu_file *nf, u32 handle)
+{
+    struct npu_ioc_graph_destroy d;
+    memset(&d, 0, sizeof(d));
+    d.graph_handle = handle;
+    return (int)npu_ioctl_graph_destroy(nf, (unsigned long)&d);
+}
+
+/* Case 4: Graph Create v2 Reloc/OP_SET_BASE/NOP Binding Through Kernel + Shared Scheduler ----- */
+
+static int ku_case_graph_reloc_binding(void)
+{
+    struct npu_dev *nd = NULL;
+    struct npu_file *nf = NULL;
+    struct npu_file *nf2 = NULL;
+    litenpu_hw_tile_desc_t descs[4];
+    litenpu_hw_tile_desc_t descs_b[4];
+    litenpu_hw_tile_desc_t descs_c[4];
+    struct npu_graph_reloc_v2 rel[4];
+    struct npu_graph_reloc_v2 rel_b[4];
+    struct npu_graph_reloc_v2 rel_c[4];
+    struct npu_space_binding binds[4];
+    struct npu_ioc_wait wioc;
+    struct npu_ioc_graph_create_v2 ioc_v2;
+    struct npu_graph *g;
+    u32 good_bo = 0u;
+    u32 good2_bo = 0u;
+    u32 small_bo = 0u;
+    u32 foreign_bo = 0u;
+    u32 temp_bo = 0u;
+    u32 delta_bo = 0u;
+    u32 near_bo = 0u;
+    u64 good_addr;
+    u64 good2_addr;
+    u64 near_addr;
+    u64 saved_next_dev_addr;
+    u32 saved_phys_bits;
+    u32 h = 0u;
+    u32 mask = 0u;
+    u32 h2 = 0u;
+    u32 mask2 = 0u;
+    u32 h3 = 0u;
+    u32 mask3 = 0u;
+    u32 s0;
+    u32 s1;
+    u32 fence = 0u;
+    int rc;
+
+    rc = ku_setup(&nd, &nf, KU_NUM_CORES_ONE);
+    KU_CHECK("reloc_v2_setup_ok", rc == 0 && nd != NULL && nf != NULL);
+    nf2 = ku_new_file(nd);
+    KU_CHECK("reloc_v2_second_file_ok", nf2 != NULL);
+    KU_CHECK("reloc_v2_bo_good",
+             ku_bo_create(nf, KU_BO_SIZE_BYTES, NPU_BO_FLAG_HOST_RW, &good_bo) == 0 &&
+             good_bo != 0u);
+    KU_CHECK("reloc_v2_bo_good2",
+             ku_bo_create(nf, 256u, NPU_BO_FLAG_HOST_RW, &good2_bo) == 0 &&
+             good2_bo != 0u);
+    KU_CHECK("reloc_v2_bo_small",
+             ku_bo_create(nf, 64u, NPU_BO_FLAG_HOST_RW, &small_bo) == 0 &&
+             small_bo != 0u);
+    KU_CHECK("reloc_v2_bo_foreign",
+             ku_bo_create(nf2, KU_BO_SIZE_BYTES, NPU_BO_FLAG_HOST_RW, &foreign_bo) == 0 &&
+             foreign_bo != 0u);
+    good_addr = ku_bo_dev_addr(nf, good_bo);
+    good2_addr = ku_bo_dev_addr(nf, good2_bo);
+    KU_CHECK("reloc_v2_bo_addrs", good_addr != 0ULL && good2_addr != 0ULL);
+
+    /* Graph A: OP_SET_BASE (width64 reloc) + TILE (width32 out_base reloc) + NOP_FENCE. */
+    ku_make_set_base_desc(&descs[0], NPU_SPACE_OUTPUT, 0u);
+    ku_make_fill_desc(&descs[1]); /* r_chunk=1, k_len=64 -> out span 64 */
+    ku_make_nop_desc(&descs[2], 0u);
+    memset(rel, 0, sizeof(rel));
+    rel[0].template_index = 1u;
+    rel[0].field_offset = LP_HWD_FIELD_OUT_BASE_OFFSET;
+    rel[0].offset = 64ULL;
+    rel[0].width = NPU_GRAPH_RELOC_WIDTH_32;
+    rel[0].kind = NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET;
+    rel[0].space_id = NPU_SPACE_OUTPUT;
+    rel[1].template_index = 0u;
+    rel[1].field_offset = LP_HWD_FIELD_IN_BASE_OFFSET;
+    rel[1].offset = 0ULL;
+    rel[1].width = NPU_GRAPH_RELOC_WIDTH_64;
+    rel[1].kind = NPU_GRAPH_RELOC_KIND_ABS_BASE;
+    rel[1].space_id = NPU_SPACE_OUTPUT;
+
+    rc = ku_graph_create_v2(nf, descs, 3u, rel, 2u, 0u, 0u, &h, &mask);
+    KU_CHECK("reloc_v2_create_tile_setbase_nop_ok",
+             rc == 0 && h != 0u &&
+             mask == (1u << NPU_SPACE_OUTPUT));
+    g = (struct npu_graph *)idr_find(&nd->graph_idr, h);
+    KU_CHECK("reloc_v2_graph_fields",
+             g != NULL && g->num_descs == 3u && g->num_relocs == 1u &&
+             g->relocs != NULL && g->cmd_graph.relocs == g->relocs &&
+             g->cmd_graph.num_relocs == 1u);
+    KU_CHECK("reloc_v2_graph_reloc_entry",
+             g->relocs[0].desc_index == 0u &&
+             g->relocs[0].space_id == NPU_SPACE_OUTPUT &&
+             g->relocs[0].irq_fence == 0u &&
+             g->relocs[0].base_delta == 0ULL);
+    KU_CHECK("reloc_v2_graph_width32_patched",
+             ku_desc_word_field(&g->descs[1], LP_HWD_FIELD_OUT_BASE_WORD) == 64u);
+    KU_CHECK("reloc_v2_graph_setbase_payload_zero",
+             ku_desc_opcode(&g->descs[0]) == LITENPU_DESC_OP_SET_BASE &&
+             ku_desc_set_base_payload(&g->descs[0]) == 0ULL);
+    KU_CHECK("reloc_v2_graph_min_span",
+             g->min_space_bytes[NPU_SPACE_OUTPUT] == 128ULL);
+    KU_CHECK("reloc_v2_user_template_unchanged",
+             descs[1].out_base == 0u);
+
+    /* Zero-TOCTOU: mutate user descriptors/relocs after create; kernel copy is immutable. */
+    descs[1].out_base = 999u;
+    descs[0].in_base = 0xDEADBEEFu;
+    rel[0].offset = 888ULL;
+    rel[1].offset = 777ULL;
+
+    /* Submit with good BO, inspect kernel scheduler ring (binding SET_BASE + payload 3). */
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, good_bo, 0ULL);
+    s0 = nd->ldev->cores[0].sw_wptr;
+    rc = ku_submit(nf, h, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence);
+    KU_CHECK("reloc_v2_submit_ok", rc == 0 && fence != 0u);
+    s1 = nd->ldev->cores[0].sw_wptr;
+    KU_CHECK("reloc_v2_ring_count_4", (s1 - s0) == 4u);
+    KU_CHECK("reloc_v2_ring_binding_setbase",
+             ku_desc_opcode(ku_ring_desc(nd, s0)) == LITENPU_DESC_OP_SET_BASE &&
+             ku_desc_op_space(ku_ring_desc(nd, s0)) == NPU_SPACE_OUTPUT &&
+             ku_desc_set_base_payload(ku_ring_desc(nd, s0)) == good_addr);
+    KU_CHECK("reloc_v2_ring_payload_setbase",
+             ku_desc_opcode(ku_ring_desc(nd, s0 + 1u)) == LITENPU_DESC_OP_SET_BASE &&
+             ku_desc_op_space(ku_ring_desc(nd, s0 + 1u)) == NPU_SPACE_OUTPUT &&
+             ku_desc_set_base_payload(ku_ring_desc(nd, s0 + 1u)) == good_addr &&
+             ku_desc_irq_fence(ku_ring_desc(nd, s0 + 1u)) == 0u);
+    KU_CHECK("reloc_v2_ring_tile_patched",
+             ku_desc_opcode(ku_ring_desc(nd, s0 + 2u)) == LITENPU_DESC_OP_TILE &&
+             ku_desc_word_field(ku_ring_desc(nd, s0 + 2u),
+                                LP_HWD_FIELD_OUT_BASE_WORD) == 64u);
+    KU_CHECK("reloc_v2_ring_nop_fence",
+             ku_desc_opcode(ku_ring_desc(nd, s0 + 3u)) == LITENPU_DESC_OP_NOP_FENCE &&
+             ku_desc_irq_fence(ku_ring_desc(nd, s0 + 3u)) == 1u);
+    rc = ku_wait(nf, fence, KU_WAIT_LONG_MS, &wioc);
+    KU_CHECK("reloc_v2_wait_ok", rc == 0 && wioc.status == 0);
+
+    /* Reuse same graph handle with different BO size/offset binding. */
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, good2_bo, 64ULL);
+    s0 = nd->ldev->cores[0].sw_wptr;
+    fence = 0u;
+    rc = ku_submit(nf, h, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence);
+    KU_CHECK("reloc_v2_submit_second_binding_ok", rc == 0 && fence != 0u);
+    s1 = nd->ldev->cores[0].sw_wptr;
+    KU_CHECK("reloc_v2_ring_second_count",
+             (s1 - s0) == 4u &&
+             ku_desc_set_base_payload(ku_ring_desc(nd, s0)) == good2_addr + 64ULL &&
+             ku_desc_set_base_payload(ku_ring_desc(nd, s0 + 1u)) == good2_addr + 64ULL &&
+             ku_desc_word_field(ku_ring_desc(nd, s0 + 2u),
+                                LP_HWD_FIELD_OUT_BASE_WORD) == 64u);
+    rc = ku_wait(nf, fence, KU_WAIT_LONG_MS, &wioc);
+    KU_CHECK("reloc_v2_wait_second_ok", rc == 0 && wioc.status == 0);
+
+    /* Submit range / binding negatives for the v2 graph. */
+    ku_fill_binding(&binds[0], NPU_SPACE_ARENA, good_bo, 0ULL);
+    KU_CHECK("reloc_v2_reject_missing_reloc_space",
+             ku_submit(nf, h, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence) == -EINVAL);
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, small_bo, 0ULL);
+    KU_CHECK("reloc_v2_reject_small_bo",
+             ku_submit(nf, h, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence) == -EACCES);
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, good_bo, KU_BO_SIZE_BYTES);
+    KU_CHECK("reloc_v2_reject_offset_oob",
+             ku_submit(nf, h, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence) == -EACCES);
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, foreign_bo, 0ULL);
+    KU_CHECK("reloc_v2_reject_foreign_bo",
+             ku_submit(nf, h, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence) == -EPERM);
+    KU_CHECK("reloc_v2_temp_bo_create",
+             ku_bo_create(nf, 128u, NPU_BO_FLAG_HOST_RW, &temp_bo) == 0 && temp_bo != 0u);
+    KU_CHECK("reloc_v2_temp_bo_destroy", ku_bo_destroy(nf, temp_bo) == 0);
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, temp_bo, 0ULL);
+    KU_CHECK("reloc_v2_reject_freed_bo",
+             ku_submit(nf, h, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence) == -ENOENT);
+
+    KU_CHECK("reloc_v2_graph_destroy_ok", ku_graph_destroy_handle(nf, h) == 0);
+    KU_CHECK("reloc_v2_graph_destroy_idr_empty", ku_idr_count(&nd->graph_idr) == 0);
+
+    /* Graph B: reloc spaces extend used_space_mask beyond TILE operand accounting. */
+    ku_make_fill_desc(&descs_b[0]);
+    memset(rel_b, 0, sizeof(rel_b));
+    rel_b[0].template_index = 0u;
+    rel_b[0].field_offset = LP_HWD_FIELD_IN_BASE_OFFSET;
+    rel_b[0].offset = 0ULL;
+    rel_b[0].width = NPU_GRAPH_RELOC_WIDTH_32;
+    rel_b[0].kind = NPU_GRAPH_RELOC_KIND_ABS_BASE;
+    rel_b[0].space_id = NPU_SPACE_INPUT;
+    rel_b[1].template_index = 0u;
+    rel_b[1].field_offset = LP_HWD_FIELD_IN2_STRIDE_OFFSET;
+    rel_b[1].offset = 32ULL;
+    rel_b[1].width = NPU_GRAPH_RELOC_WIDTH_32;
+    rel_b[1].kind = NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET;
+    rel_b[1].space_id = NPU_SPACE_LUT;
+    rc = ku_graph_create_v2(nf, descs_b, 1u, rel_b, 2u, 0u, 0u, &h2, &mask2);
+    KU_CHECK("reloc_v2_reloc_space_mask_ok",
+             rc == 0 && h2 != 0u &&
+             (mask2 & (1u << NPU_SPACE_INPUT)) != 0u &&
+             (mask2 & (1u << NPU_SPACE_OUTPUT)) != 0u &&
+             (mask2 & (1u << NPU_SPACE_LUT)) != 0u);
+    g = (struct npu_graph *)idr_find(&nd->graph_idr, h2);
+    KU_CHECK("reloc_v2_reloc_field_patch",
+             g != NULL &&
+             ku_desc_word_field(&g->descs[0], LP_HWD_FIELD_IN_BASE_WORD) == 0u &&
+             ku_desc_word_field(&g->descs[0], LP_HWD_FIELD_IN2_STRIDE_WORD) == 32u);
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, good_bo, 0ULL);
+    KU_CHECK("reloc_v2_submit_reject_unbound_reloc_only_space",
+             ku_submit(nf, h2, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence) == -EINVAL);
+    KU_CHECK("reloc_v2_graph_b_destroy", ku_graph_destroy_handle(nf, h2) == 0);
+
+    /* Graph C: width64 BASE_PLUS_OFFSET delta maps to kernel base_delta and BO bounds. */
+    ku_make_set_base_desc(&descs_c[0], NPU_SPACE_OUTPUT, 0u);
+    ku_make_fill_desc(&descs_c[1]);
+    memset(rel_c, 0, sizeof(rel_c));
+    rel_c[0] = rel[0];
+    rel_c[0].offset = 64ULL;
+    rel_c[1] = rel[1];
+    rel_c[1].offset = 0x1000ULL;
+    rel_c[1].kind = NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET;
+    rc = ku_graph_create_v2(nf, descs_c, 2u, rel_c, 2u, 0u, 0u, &h3, &mask3);
+    KU_CHECK("reloc_v2_delta_graph_create_ok", rc == 0 && h3 != 0u);
+    g = (struct npu_graph *)idr_find(&nd->graph_idr, h3);
+    KU_CHECK("reloc_v2_delta_graph_fields",
+             g != NULL && g->num_relocs == 1u &&
+             g->relocs[0].base_delta == 0x1000ULL &&
+             g->max_reloc_delta[NPU_SPACE_OUTPUT] == 0x1000ULL &&
+             g->min_space_bytes[NPU_SPACE_OUTPUT] == 128ULL);
+    /* BO too small for delta+span (128 + 128 < 0x1000 + 128) -> EACCES. */
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, good2_bo, 0ULL);
+    KU_CHECK("reloc_v2_reject_delta_bo_bounds",
+             ku_submit(nf, h3, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence) == -EACCES);
+    /* BO large enough for delta+span (0x4000 >= 0x1000 + 128) -> success and ring base+delta. */
+    KU_CHECK("reloc_v2_delta_bo_create",
+             ku_bo_create(nf, 0x4000u, NPU_BO_FLAG_HOST_RW, &delta_bo) == 0 &&
+             delta_bo != 0u);
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, delta_bo, 0ULL);
+    s0 = nd->ldev->cores[0].sw_wptr;
+    fence = 0u;
+    rc = ku_submit(nf, h3, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence);
+    KU_CHECK("reloc_v2_delta_submit_ok", rc == 0 && fence != 0u);
+    KU_CHECK("reloc_v2_delta_ring_payload",
+             ku_desc_set_base_payload(ku_ring_desc(nd, s0 + 1u)) ==
+             ku_bo_dev_addr(nf, delta_bo) + 0x1000ULL);
+    rc = ku_wait(nf, fence, KU_WAIT_LONG_MS, &wioc);
+    KU_CHECK("reloc_v2_delta_wait_ok", rc == 0 && wioc.status == 0);
+    KU_CHECK("reloc_v2_delta_graph_destroy", ku_graph_destroy_handle(nf, h3) == 0);
+
+    /* Core address range: binding base fits but relocated base+delta exceeds phys bits. */
+    ku_make_set_base_desc(&descs_c[0], NPU_SPACE_OUTPUT, 0u);
+    ku_make_fill_desc(&descs_c[1]);
+    rel_c[0] = rel[0];
+    rel_c[0].offset = 64ULL;
+    rel_c[1] = rel[1];
+    rel_c[1].offset = 0x1000ULL;
+    rel_c[1].kind = NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET;
+    rc = ku_graph_create_v2(nf, descs_c, 2u, rel_c, 2u, 0u, 0u, &h3, &mask3);
+    KU_CHECK("reloc_v2_core_bounds_graph_ok", rc == 0 && h3 != 0u);
+    saved_next_dev_addr = g_next_dev_addr;
+    g_next_dev_addr = 0x1FFFF000ULL;
+    KU_CHECK("reloc_v2_core_bounds_bo_create",
+             ku_bo_create(nf, 0x4000u, NPU_BO_FLAG_HOST_RW, &near_bo) == 0 &&
+             near_bo != 0u);
+    g_next_dev_addr = saved_next_dev_addr;
+    near_addr = ku_bo_dev_addr(nf, near_bo);
+    saved_phys_bits = nd->ldev->cores[0].caps.phys_addr_bits;
+    nd->ldev->cores[0].caps.phys_addr_bits = 29u; /* limit 0x20000000; base fits, base+0x1000 >= limit */
+    ku_fill_binding(&binds[0], NPU_SPACE_OUTPUT, near_bo, 0ULL);
+    rc = ku_submit(nf, h3, binds, 1u, NPU_PRIO_NORMAL, 0u, 1u, &fence);
+    nd->ldev->cores[0].caps.phys_addr_bits = saved_phys_bits;
+    KU_CHECK("reloc_v2_reject_core_bounds_delta",
+             near_addr == 0x1FFFF000ULL && rc == -EINVAL);
+    KU_CHECK("reloc_v2_core_bounds_graph_destroy", ku_graph_destroy_handle(nf, h3) == 0);
+    KU_CHECK("reloc_v2_near_bo_destroy", ku_bo_destroy(nf, near_bo) == 0);
+
+    /* v1 remains deterministic: rejects relocs / OP_SET_BASE / OP_NOP_FENCE. */
+    ku_make_set_base_desc(&descs[0], NPU_SPACE_OUTPUT, 0u);
+    ku_make_fill_desc(&descs[1]);
+    ku_make_nop_desc(&descs[2], 0u);
+    KU_CHECK("reloc_v1_reject_op_set_base",
+             ku_graph_create(nf, &descs[0], 1u, 0u, 0u, 0u, 0ULL, &h, &mask) == -EINVAL);
+    KU_CHECK("reloc_v1_reject_nop_fence",
+             ku_graph_create(nf, &descs[2], 1u, 0u, 0u, 0u, 0ULL, &h, &mask) == -EINVAL);
+    KU_CHECK("reloc_v1_reject_relocs",
+             ku_graph_create(nf, &descs[1], 1u, 0u, 0u, 1u, 0x1000ULL, &h, &mask) == -EINVAL);
+
+    /* v2 header/relocs_ptr validation. */
+    memset(&ioc_v2, 0, sizeof(ioc_v2));
+    ioc_v2.descs_ptr = (u64)(uintptr_t)&descs[0];
+    ioc_v2.relocs_ptr = 0x1234ULL;
+    ioc_v2.num_descs = 1u;
+    ioc_v2.num_relocs = 0u;
+    ioc_v2.abi_version = NPU_UAPI_ABI_VERSION;
+    ioc_v2.struct_size = sizeof(ioc_v2);
+    KU_CHECK("reloc_v2_reject_relocs_ptr_nonzero_zero_relocs",
+             ku_graph_create_v2_raw(nf, &ioc_v2, &ioc_v2) == -EINVAL);
+    ioc_v2.relocs_ptr = 0ULL;
+    ioc_v2.abi_version = 1u;
+    KU_CHECK("reloc_v2_reject_bad_abi",
+             ku_graph_create_v2_raw(nf, &ioc_v2, &ioc_v2) == -EINVAL);
+    ioc_v2.abi_version = 2u;
+    KU_CHECK("reloc_v2_reject_prev_v2_abi",
+             ku_graph_create_v2_raw(nf, &ioc_v2, &ioc_v2) == -EINVAL);
+    ioc_v2.abi_version = NPU_UAPI_ABI_VERSION;
+    ioc_v2.struct_size = 55u;
+    KU_CHECK("reloc_v2_reject_bad_size",
+             ku_graph_create_v2_raw(nf, &ioc_v2, &ioc_v2) == -EINVAL);
+
+    ku_release_file_full(nf2);
+    ku_release_file_full(nf);
+    ku_teardown(nd);
+    KU_CHECK("reloc_v2_shutdown_frees_allocations", ku_all_allocs_freed());
+    (void)saved_next_dev_addr;
+    return 0;
+}
+
 typedef struct {
     const char *name;
     int (*fn)(void);
@@ -2173,7 +2636,8 @@ typedef struct {
 static const ku_case_t g_ku_cases[] = {
     { "graph_validation",        ku_case_graph_validation },
     { "submit_bo_pins",          ku_case_submit_bo_pins },
-    { "group_timeout_release",   ku_case_group_timeout_release }
+    { "group_timeout_release",   ku_case_group_timeout_release },
+    { "graph_reloc_binding",     ku_case_graph_reloc_binding }
 };
 
 int main(int argc, char **argv)
@@ -2435,10 +2899,42 @@ class TestKernelProfileConsistency(unittest.TestCase):
         self._run_uapi_case(
             "group_timeout_release",
             ("group_batch_submit_ok", "group_fence_holds_bo_until_group_wait",
-             "group_fence_releases_bo", "timeout_returns_etimedout",
+             "group_fence_releases_bo",
+             "group_batch_reject_spread_removed",
+             "group_batch_reject_group_spread_removed",
+             "group_batch_reject_unknown_flag",
+             "group_batch_reject_unknown_precedence",
+             "timeout_returns_etimedout",
              "timeout_retains_bo_and_fence", "timeout_retry_wait_ok",
              "release_resets_cores_and_propagates_core_reset",
              "reset_coresident_wait_eio", "shutdown_frees_allocations"),
+        )
+
+    def test_08_kernel_uapi_graph_reloc_binding_v2(self) -> None:
+        self._run_uapi_case(
+            "graph_reloc_binding",
+            ("reloc_v2_create_tile_setbase_nop_ok",
+             "reloc_v2_graph_fields", "reloc_v2_graph_reloc_entry",
+             "reloc_v2_graph_width32_patched", "reloc_v2_graph_setbase_payload_zero",
+             "reloc_v2_user_template_unchanged", "reloc_v2_submit_ok",
+             "reloc_v2_ring_count_4", "reloc_v2_ring_binding_setbase",
+             "reloc_v2_ring_payload_setbase", "reloc_v2_ring_tile_patched",
+             "reloc_v2_ring_nop_fence",
+             "reloc_v2_submit_second_binding_ok", "reloc_v2_ring_second_count",
+             "reloc_v2_reject_missing_reloc_space", "reloc_v2_reject_small_bo",
+             "reloc_v2_reject_offset_oob", "reloc_v2_reject_foreign_bo",
+             "reloc_v2_reject_freed_bo", "reloc_v2_graph_destroy_ok",
+             "reloc_v2_reloc_space_mask_ok", "reloc_v2_reloc_field_patch",
+             "reloc_v2_submit_reject_unbound_reloc_only_space",
+             "reloc_v2_delta_graph_create_ok", "reloc_v2_delta_graph_fields",
+             "reloc_v2_reject_delta_bo_bounds", "reloc_v2_delta_submit_ok",
+             "reloc_v2_delta_ring_payload",
+             "reloc_v2_reject_core_bounds_delta",
+             "reloc_v1_reject_op_set_base", "reloc_v1_reject_nop_fence",
+             "reloc_v1_reject_relocs", "reloc_v2_reject_relocs_ptr_nonzero_zero_relocs",
+             "reloc_v2_reject_bad_abi", "reloc_v2_reject_prev_v2_abi",
+             "reloc_v2_reject_bad_size",
+             "reloc_v2_shutdown_frees_allocations"),
         )
 
 

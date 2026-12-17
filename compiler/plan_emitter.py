@@ -41,6 +41,7 @@ from litenpu.common import (
     DMAOpSubMode,
     DType,
     HWOpMode,
+    HardwareConfig,
     LayerFlags,
     LayerDesc,
     OpType,
@@ -111,6 +112,96 @@ class PlanEmitterError(ValueError):
         super().__init__(str(message))
         self.code = str(code)
         self.details = dict(details) if details is not None else {}
+
+
+# Generated Full-Config Emission Self-Check --------------------------------------------------------
+
+def _hwd_self_check_inputs(hw_config: Any | None) -> dict[str, int]:
+    """Build target-device evaluator inputs from a ``HardwareConfig`` (or default config)."""
+    cfg = hw_config if hw_config is not None else HardwareConfig()
+    feature_mask = getattr(cfg, "feature_mask", None)
+    if feature_mask is None:
+        feature_mask = int(cfg.features)
+    dtype_mask = getattr(cfg, "dtype_mask", None)
+    if dtype_mask is None:
+        dtype_mask = 0
+        for dt in cfg.supported_dtypes:
+            dtype_mask |= 1 << int(dt)
+    dma_bytes = int(cfg.dma_bus_width) // 8
+    return {
+        "tile_m": int(cfg.tile_m),
+        "tile_n": int(cfg.tile_n),
+        "tile_k": int(cfg.tile_k),
+        "simd_k": int(cfg.simd_k),
+        "lanes_n": int(cfg.lanes_n),
+        "dma_bytes": int(dma_bytes),
+        "feature_mask": int(feature_mask),
+        "dtype_mask": int(dtype_mask),
+        "onchip_bytes": int(cfg.onchip_arena_bytes),
+        "check_config": True,
+    }
+
+
+def _self_check_emitted_templates(
+    templates: bytes | bytearray | memoryview,
+    hw_config: Any | None,
+    *,
+    context: str = "",
+) -> None:
+    """Final compile-time gate: evaluate every emitted 64B template with full config checks.
+
+    Uses the generated closed contract evaluator (``hwd.evaluate_descriptor(...,
+    check_config=True)``) with the target ``HardwareConfig`` geometry, features,
+    dtype mask, and on-chip capacity.  Address-free raw templates are evaluated
+    as encoded (zeroed address fields) exactly like the runtime loader context
+    path.  Raises ``PlanEmitterError`` with the evaluator error id and descriptor
+    context on any rule failure; never alters emitted bytes.
+    """
+    raw = bytes(templates)
+    if len(raw) % int(hwd.HWD_BYTES) != 0:
+        raise PlanEmitterError(
+            f"Emitted templates size {len(raw)} is not a multiple of {int(hwd.HWD_BYTES)}.",
+            code="TEMPLATE_ALIGN",
+            details={"context": context, "size": len(raw)},
+        )
+    count = len(raw) // int(hwd.HWD_BYTES)
+    if count == 0:
+        return
+    inputs = _hwd_self_check_inputs(hw_config)
+    for idx in range(count):
+        template = raw[idx * int(hwd.HWD_BYTES):(idx + 1) * int(hwd.HWD_BYTES)]
+        res = hwd.evaluate_descriptor(template, **inputs)
+        if not res.ok:
+            details = {
+                "context": context,
+                "template_index": idx,
+                "error": res.error,
+                "error_id": res.error_id,
+                "selected_desc_opcode": res.selected_desc_opcode,
+                "selected_op_mode": res.selected_op_mode,
+                "selected_op_mode_code": res.selected_op_mode_code,
+                "selected_submode": res.selected_submode,
+                "selected_submode_code": res.selected_submode_code,
+                "required_features": int(res.required_features),
+                "feature_mask": inputs["feature_mask"],
+                "dtype_mask": inputs["dtype_mask"],
+                "onchip_bytes": inputs["onchip_bytes"],
+                "tile_m": inputs["tile_m"],
+                "tile_n": inputs["tile_n"],
+                "tile_k": inputs["tile_k"],
+                "simd_k": inputs["simd_k"],
+                "lanes_n": inputs["lanes_n"],
+                "dma_bytes": inputs["dma_bytes"],
+            }
+            where = f" ({context})" if context else ""
+            raise PlanEmitterError(
+                f"Emitted HWTileDesc template {idx}{where} failed generated full-config "
+                f"contract self-check: error={res.error} error_id={res.error_id} "
+                f"desc_opcode={res.selected_desc_opcode} op_mode={res.selected_op_mode} "
+                f"submode={res.selected_submode}.",
+                code="EMITTED_DESCRIPTOR_CONTRACT",
+                details=details,
+            )
 
 
 # Result Containers --------------------------------------------------------------------------------
@@ -861,8 +952,14 @@ class _StepEmitter:
             raise PlanEmitterError(
                 f"Layer '{self.step.name}' emitted no hardware templates.", code="NO_TEMPLATES"
             )
+        raw_templates = bytes(self._templates)
+        _self_check_emitted_templates(
+            raw_templates,
+            self.cfg,
+            context=f"step '{self.step.name}' op_type={self._op}",
+        )
         return EmittedStepTemplates(
-            templates=bytes(self._templates),
+            templates=raw_templates,
             relocs=tuple(self._relocs),
             op_type=self._op,
             engine_id=int(self.step.engine_id),
@@ -2869,6 +2966,7 @@ def emit_step_templates(
             validate=True,
             op_type=emitted.op_type,
             engine_id=emitted.engine_id,
+            hw_config=hw_config,
         )
     return emitted
 
@@ -2897,13 +2995,20 @@ def emit_plan_templates(
 
 # OP_SET_BASE Width-64 Pseudo-Descriptor Helpers ---------------------------------------------------
 
-def make_op_set_base_template(space_id: int, *, irq_fence: bool = False) -> bytes:
+def make_op_set_base_template(
+    space_id: int,
+    *,
+    irq_fence: bool = False,
+    hw_config: Any | None = None,
+) -> bytes:
     """Return one address-free 64B ``OP_SET_BASE`` pseudo-descriptor template.
 
     The template has zero ``w1/w2`` payload (relocated later with width-64
     ``lp_reloc_t`` at offset 4) and encodes ``space_id`` in
     ``addr_space_cfg.op_space_id``.  Space ids 7 (ONCHIP) and reserved ids are
-    rejected deterministically.
+    rejected deterministically.  The emitted pseudo-descriptor is also validated
+    against the generated full-config evaluator using ``hw_config`` (or the
+    default ``HardwareConfig`` when omitted for standalone calls).
     """
     if isinstance(space_id, bool) or not isinstance(space_id, int):
         raise PlanEmitterError(f"OP_SET_BASE space_id must be an integer, got {space_id!r}.", code="SET_BASE_SPACE")
@@ -2918,6 +3023,9 @@ def make_op_set_base_template(space_id: int, *, irq_fence: bool = False) -> byte
     raw = hwd.pack_hwd_bytes(words)
     if len(raw) != int(hwd.HWD_BYTES):
         raise PlanEmitterError("OP_SET_BASE template packing size mismatch.", code="PACK_SIZE")
+    _self_check_emitted_templates(
+        raw, hw_config, context=f"OP_SET_BASE space_id={sp} irq_fence={bool(irq_fence)}"
+    )
     return raw
 
 
@@ -2929,9 +3037,10 @@ def emit_op_set_base_template(
     kind: int = int(ps.RelocKind.ABS_BASE),
     irq_fence: bool = False,
     template_byte_offset: int = 0,
+    hw_config: Any | None = None,
 ) -> OpSetBaseTemplate:
     """Emit one ``OP_SET_BASE`` template plus its width-64 ``{w1,w2}`` reloc."""
-    template = make_op_set_base_template(space_id, irq_fence=irq_fence)
+    template = make_op_set_base_template(space_id, irq_fence=irq_fence, hw_config=hw_config)
     sl = int(bo_slot)
     if sl < 0 or sl > 0xFFFF:
         raise PlanEmitterError(f"OP_SET_BASE bo_slot={bo_slot} out of u16 range.", code="SET_BASE_BO_SLOT")
@@ -3055,6 +3164,7 @@ def build_op_set_base_templates(
     validate: bool = True,
     op_type: int = int(OpType.GEMM),
     engine_id: int = int(ps.EngineId.TILE),
+    hw_config: Any | None = None,
 ) -> EmittedStepTemplates:
     """Insert ordered width-64 ``OP_SET_BASE`` templates before dependent TILEs.
 
@@ -3193,6 +3303,7 @@ def build_op_set_base_templates(
                 kind=int(b.kind),
                 irq_fence=bool(b.irq_fence),
                 template_byte_offset=len(out_templates),
+                hw_config=hw_config,
             )
             out_templates += sb.template
             out_relocs.append(sb.reloc)
@@ -3220,6 +3331,11 @@ def build_op_set_base_templates(
                 steps=(ps.Step(template_offset=0, template_size=len(out_bytes)),),
                 templates=out_bytes,
             )
+    _self_check_emitted_templates(
+        out_bytes,
+        hw_config,
+        context=f"build_op_set_base_templates op_type={int(op_type)}",
+    )
     return EmittedStepTemplates(
         templates=out_bytes,
         relocs=tuple(out_relocs),

@@ -14,10 +14,17 @@
  * `litenpu_plan_contract_gen.h` via `litenpu_plan.h` / `litenpu_reloc.h`.
  *
  * Validation composition:
- *   - `lp_pkg_load_and_validate()` uses the frozen Phase 3A
- *     `lp_plan_validate_v6_package()` as the authoritative base v6 schema /
- *     directory / CRC / plan / geometry / feature gate, then fills typed views
- *     and applies additional hardening checks that do not break valid R1 /
+ *   - `lp_pkg_load_and_validate_ctx()` is the production runtime path: it passes
+ *     an explicit device validation context (`lp_plan_validation_context_t`) to
+ *     `lp_plan_validate_v6_package_ctx()`, which additionally validates every
+ *     64-byte template descriptor through the generated full-config contract
+ *     evaluator (`lp_hwd_eval_desc_ex(..., LP_HWD_EVAL_FLAG_CHECK_CONFIG)`) using
+ *     the device geometry, effective feature mask, dtype mask, and on-chip
+ *     capacity. The legacy `lp_pkg_load_and_validate()` wrapper keeps the frozen
+ *     structural-only low-level fixture behavior (non-production).
+ *   - Both loader entry points use the frozen Phase 3A schema / directory / CRC /
+ *     plan / geometry / feature gate as the authoritative base, then fill typed
+ *     views and apply additional hardening checks that do not break valid R1 /
  *     padded-row R1 packages:
  *       * reserved/undefined flags must be zero: package header, plan header,
  *         buffers, tensors, quant descriptors, memory spans;
@@ -171,7 +178,32 @@ int lp_load_read_compute_payload(
     lp_compute_payload_t      *out);
 
 /*
- * Validate and load a v6 package.
+ * Validate and load a v6 package with an explicit device validation context
+ * (production runtime model-load path). The context must be non-NULL; geometry,
+ * available features, dtype mask, on-chip capacity, and the
+ * `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG` flag are passed to
+ * `lp_plan_validate_v6_package_ctx()`. Generated descriptor evaluator errors map
+ * deterministically (see `lp_plan_validation_context_t`):
+ *   - EACCES / on-chip capacity -> LITENPU_ERR_ARENA_TOO_SMALL;
+ *   - missing descriptor-required feature -> LITENPU_ERR_HW_CAPS_MISMATCH;
+ *   - other EINVAL descriptor/config/span/dtype failures -> LITENPU_ERR_BAD_PACKAGE.
+ * Diagnostics report the offending template descriptor section/tile (and owner
+ * step where applicable). On failure `out` is zeroed; `diag` is initialized on
+ * every call.
+ */
+int lp_pkg_load_and_validate_ctx(
+    const void                        *pkg,
+    uint32_t                           pkg_bytes,
+    const lp_plan_validation_context_t *ctx,
+    lp_loaded_package_t               *out,
+    lp_load_diag_t                    *diag);
+
+/*
+ * Low-level structural-only compatibility wrapper (INTERNAL / NON-PRODUCTION).
+ * Keeps the frozen Phase 3A schema/relocation/template-opcode/geometry/features
+ * behavior and does NOT invoke the generated full-config descriptor evaluator;
+ * low-level fixtures rely on this structural-only path. Production callers must
+ * use `lp_pkg_load_and_validate_ctx()`.
  *   - v4/v5/unknown ABI -> LITENPU_ERR_BAD_ABI before payload parsing;
  *     bad magic -> LITENPU_ERR_BAD_MAGIC; truncation -> LITENPU_ERR_PKG_TRUNCATED;
  *     directory/CRC/FNV/hash/plan/schema/reloc/geometry/feature failures retain

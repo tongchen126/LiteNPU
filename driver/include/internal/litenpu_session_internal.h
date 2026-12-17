@@ -117,6 +117,30 @@ typedef struct {
     sess_io_res_t          static_outs[LITENPU_SESSION_MAX_STATIC_IO];
 } sess_async_slot_t;
 
+/*
+ * Kernel-batch I/O staging runtime (hosted kernel sessions only; stored in the
+ * tail of the session `async_slots` host allocation so `struct litenpu_session`
+ * remains within its fixed static pool slot budget). One bounded staging block
+ * holds per-batch-item input/output staging arenas and is allocated lazily once
+ * on first staged batch use, then reused (warm heap allocations = 0).
+ */
+typedef struct {
+    uint32_t stage_active;
+    uint32_t active_slot;
+    uint32_t stage_caps_ready;
+    uint32_t reserved;
+    size_t   in_used;
+    size_t   out_used;
+    size_t   in_arena_cap;
+    size_t   out_arena_cap;
+    size_t   in_slot_stride;
+    size_t   out_slot_stride;
+    size_t   stage_block_bytes;
+    uint8_t *stage_block;
+    uint8_t *in_base;
+    uint8_t *out_base;
+} sess_batch_runtime_t;
+
 struct litenpu_session {
     const litenpu_model_t    *model;
     litenpu_device_t         *dev;
@@ -171,6 +195,12 @@ void     sess_release_io_res_list(
 int      sess_alloc_static_staging_slice_locked(
     litenpu_session_t *sess,
     size_t            *bump_off_io,
+    size_t             need_bytes,
+    void             **ptr_out);
+sess_batch_runtime_t *sess_batch_runtime_get(litenpu_session_t *sess);
+int      sess_batch_stage_alloc(
+    litenpu_session_t *sess,
+    bool               is_output,
     size_t             need_bytes,
     void             **ptr_out);
 int      sess_open_delegate_device(

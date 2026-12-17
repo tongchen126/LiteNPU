@@ -1409,13 +1409,12 @@ static int lp_ld_build_views(
 
 /* Public Loader Entry -------------------------------------------------------------------------- */
 
-int lp_pkg_load_and_validate(
-    const void             *pkg_data,
-    uint32_t                pkg_bytes,
-    const lp_hw_geometry_t *expected_geometry,
-    uint32_t                available_features,
-    lp_loaded_package_t    *out,
-    lp_load_diag_t         *diag)
+int lp_pkg_load_and_validate_ctx(
+    const void                        *pkg_data,
+    uint32_t                           pkg_bytes,
+    const lp_plan_validation_context_t *ctx,
+    lp_loaded_package_t               *out,
+    lp_load_diag_t                    *diag)
 {
     const uint8_t *pkg = (const uint8_t *)pkg_data;
     lp_load_diag_t local_diag;
@@ -1427,17 +1426,15 @@ int lp_pkg_load_and_validate(
     if (out != NULL) {
         lp_ld_zero_bytes(out, sizeof(*out));
     }
-    if (pkg == NULL || out == NULL) {
+    if (pkg == NULL || out == NULL || ctx == NULL) {
         d->code = LITENPU_ERR_NULL_PTR;
         return LITENPU_ERR_NULL_PTR;
     }
-    rc = lp_plan_validate_v6_package(pkg, pkg_bytes, expected_geometry,
-                                     available_features);
+    rc = lp_plan_validate_v6_package_ctx(pkg, pkg_bytes, ctx);
     if (rc != LITENPU_OK) {
         lp_load_diag_t detail;
         lp_ld_diag_reset(&detail);
-        detail_rc = lp_ld_diag_pass(pkg, pkg_bytes, expected_geometry,
-                                    available_features, &detail);
+        detail_rc = lp_ld_diag_pass_ctx(pkg, pkg_bytes, ctx, &detail);
         (void)detail_rc;
         *d = detail;
         d->code = rc;
@@ -1450,6 +1447,30 @@ int lp_pkg_load_and_validate(
         return rc;
     }
     return LITENPU_OK;
+}
+
+int lp_pkg_load_and_validate(
+    const void             *pkg_data,
+    uint32_t                pkg_bytes,
+    const lp_hw_geometry_t *expected_geometry,
+    uint32_t                available_features,
+    lp_loaded_package_t    *out,
+    lp_load_diag_t         *diag)
+{
+    lp_plan_validation_context_t ctx;
+    uint8_t *p = (uint8_t *)&ctx;
+    size_t   n;
+
+    for (n = 0u; n < sizeof(ctx); ++n) {
+        p[n] = 0u;
+    }
+    ctx.available_features = available_features;
+    if (expected_geometry != NULL) {
+        ctx.hw_geometry = *expected_geometry;
+    } else {
+        ctx.flags |= LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH;
+    }
+    return lp_pkg_load_and_validate_ctx(pkg_data, pkg_bytes, &ctx, out, diag);
 }
 
 int lp_pkg_check_admission(

@@ -34,6 +34,7 @@ BATCH_SIZE="4"
 INTERVAL_MS="5000"
 WITH_WB_FEEDER=1
 WITH_LITENPU_IRQ=1
+ENABLE_POST=1
 
 HAS_CSR_CSV=0
 HAS_CSR_JSON=0
@@ -87,6 +88,8 @@ Model & External Wishbone Component Options:
   --batch-size <N>             Frames per batch sent by FPGAImageBatchFeeder (default: 4)
   --interval-ms <MS>           Wait interval between batches in ms (default: 5000 = 5s)
   --without-wb-feeder          Disable fpga_img_batch_feeder.py injection (POST-only SoC)
+  --without-post               Skip Phase 1 hardware POST in firmware (`-DDEMO_ENABLE_POST=0`)
+                               (default: enabled; Phase 2 self-test + Phase 3 bridge unchanged)
   -h, --help                   Show this help message and exit
 
 Any unrecognized flags (e.g. --ddram-width 16, --uart-name jtag_uart) are forwarded
@@ -182,6 +185,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --without-litenpu-irq)
             WITH_LITENPU_IRQ=0
+            shift
+            ;;
+        --with-post)
+            ENABLE_POST=1
+            shift
+            ;;
+        --without-post)
+            ENABLE_POST=0
             shift
             ;;
         --csr-csv)
@@ -456,6 +467,10 @@ print(f"0x{base + off:08x}")
 PY
 )"
     EXTRA_CFLAGS_VAL="${EXTRA_CFLAGS_VAL} -DDEMO_ONNX_PAYLOAD_ADDR=${PAYLOAD_ADDR_HEX}u"
+fi
+
+if [[ "${ENABLE_POST}" -eq 0 && "${EXTRA_CFLAGS_VAL}" != *DEMO_ENABLE_POST* ]]; then
+    EXTRA_CFLAGS_VAL="${EXTRA_CFLAGS_VAL} -DDEMO_ENABLE_POST=0"
 fi
 
 # Compile out-of-tree bare-metal production demo firmware

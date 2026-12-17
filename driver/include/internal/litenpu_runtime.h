@@ -298,6 +298,21 @@ int  litenpu_rt_workspace_create_ex(
 void litenpu_rt_workspace_fini(litenpu_rt_workspace_t *ws);
 void litenpu_rt_workspace_destroy(litenpu_rt_workspace_t *ws);
 
+/*
+ * Grow every non-model-owned, non-ONCHIP workspace BO so that it contains
+ * `slices` disjoint copies of its original per-slot logical region, each
+ * aligned to `LITENPU_PAD64(base_slot_bytes)`:
+ *   offset(item) = item * LITENPU_PAD64(plan_size_bytes * copies)
+ * BO count is unchanged (existing workspace-owned BO metadata slots are
+ * replaced; old roots are freed after all new allocations succeed). Admission
+ * is serialized under the device admission lock and is transactional: if any
+ * allocation or the memory-capacity check fails, all newly allocated BOs are
+ * freed and the workspace is left unchanged. Calls for an already-sufficient
+ * slice count are a no-op. Slot counts above `LITENPU_RT_MAX_SLOTS` or a
+ * request of 0 return `INVALID_ARG`; `slices == 1` is a no-op.
+ */
+int litenpu_rt_workspace_grow_slices(litenpu_rt_workspace_t *ws, uint32_t slices);
+
 const lp_load_diag_t *litenpu_rt_workspace_get_diag(const litenpu_rt_workspace_t *ws);
 uint64_t litenpu_rt_workspace_required_bytes(const litenpu_rt_workspace_t *ws);
 const litenpu_rt_slot_t *litenpu_rt_workspace_get_slot(

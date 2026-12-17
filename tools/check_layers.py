@@ -99,13 +99,12 @@ Checks performed (all paths are repo-relative, with no hardcoded workspace paths
     headers, and the clean-room oracle (kernel sources use the dedicated guard below;
     legacy boot-ROM/demo fixtures are explicitly documented exemptions);
   - Phase 7 kernel guard (active): `driver/kernel/` sources must not define mirrored
-    descriptor bitfield constants, manual field bitfield operations outside the
-    grandfathered legacy `npu_graph.c:npu_validate_and_account_desc`, duplicate
-    descriptor packers, or new hand-written per-op (`HWOpMode`/`DMAOpSubMode`)
-    validation/span switch/if-chain helpers. The single legacy exemption is
-    tracked in `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` and must be removed in Phase 7
-    when `npu_graph.c` becomes table-driven; until then new kernel files/functions
-    and new mirrored constants are rejected immediately.
+    descriptor bitfield constants, manual field bitfield operations, duplicate
+    descriptor packers, or hand-written per-op (`HWOpMode`/`DMAOpSubMode`)
+    validation/span switch/if-chain helpers. The P7-W1 table-driven rewrite of
+    `npu_graph.c` removed the sole legacy exemption, so
+    `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` is empty and the full no-op-branch rule
+    applies to every kernel file/function.
 
 Baseline exceptions live in `tools/architecture_baseline.json`. Every exception is
 matched by `(rule, path, match)` (no line numbers), so unrelated edits do not churn
@@ -2407,14 +2406,11 @@ _C_FN_KEYWORDS = frozenset({
     "typeof", "goto",
 })
 
-# Kernel guard (Phase 6 preparation for Phase 7 table-driven kernel validation).
-# The single legacy exemption below is the current hand-written per-op descriptor
-# validator in driver/kernel/core/npu_graph.c. Phase 7 must rewrite it to use the
-# generated descriptor bitfield/rule/span tables and delete this exemption so the
-# full no-handwritten-op-branch rule applies to all kernel sources.
-_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS = frozenset({
-    ("driver/kernel/core/npu_graph.c", "npu_validate_and_account_desc"),
-})
+# Kernel guard (P7-W1 table-driven kernel validation).
+# driver/kernel/core/npu_graph.c now consumes the generated descriptor contract
+# evaluator directly, so the legacy exemption set is empty and the full
+# no-handwritten-op-branch rule applies to all kernel sources.
+_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS: frozenset[tuple[str, str]] = frozenset()
 _KERNEL_OP_MODE_TOKEN_RE = re.compile(
     r"\b(?:LITENPU_HW_OP_|LP_HWD_OP_MODE_|LITENPU_DMA_OP_|LP_HWD_DMA_SUBMODE_)"
     r"[A-Z0-9_]+\b"
@@ -2924,17 +2920,15 @@ def _is_per_op_kernel_helper_name(name: str) -> bool:
 def scan_kernel_handwritten_op_branch(rel_path: str, text: str) -> list[Violation]:
     """Guard kernel sources against new mirrored constants / hand-written op branches.
 
-    Active Phase 6 guard for the Phase 7 table-driven kernel rewrite:
-    * rejects new hand-written mirrored descriptor layout constants anywhere in
+    Active kernel guard for the Phase 7 table-driven validator:
+    * rejects hand-written mirrored descriptor layout constants anywhere in
       `driver/kernel/`;
-    * rejects manual `HWTileDesc` field bitfield operations outside the single
-      grandfathered legacy `driver/kernel/core/npu_graph.c:npu_validate_and_account_desc`;
+    * rejects manual `HWTileDesc` field bitfield operations;
     * rejects duplicate descriptor packer functions;
-    * rejects new hand-written per-op (`HWOpMode`/`DMAOpSubMode`) validation/span
-      switch/if-chain helpers or op-specific span helper definitions outside the
-      same legacy exemption.
-    The full no-op-branch rule applies once Phase 7 removes
-    `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS`.
+    * rejects hand-written per-op (`HWOpMode`/`DMAOpSubMode`) validation/span
+      switch/if-chain helpers or op-specific span helper definitions.
+    `_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` is empty after the P7-W1 table-driven
+    `npu_graph.c` migration, so the full no-op-branch rule applies everywhere.
     """
     if not is_kernel_handwritten_op_branch_scan_target(rel_path):
         return []
@@ -2961,8 +2955,7 @@ def scan_kernel_handwritten_op_branch(rel_path: str, text: str) -> list[Violatio
             message=(
                 "kernel source must consume generated HWTileDesc bitfield helpers; "
                 f"manual descriptor field bitfield operation on {field!r} in "
-                f"{enclosing or '<top-level>'} is forbidden (Phase 7 removes the "
-                "legacy npu_graph.c exemption)"
+                f"{enclosing or '<top-level>'} is forbidden"
             ),
         ))
     for line, name in _find_c_literal_packer_functions(rel_path, stripped):
@@ -3005,9 +2998,9 @@ def scan_kernel_handwritten_op_branch(rel_path: str, text: str) -> list[Violatio
             symbol=name,
             message=(
                 "hand-written per-op kernel descriptor validation/span branch is "
-                f"forbidden in {name!r} ({'; '.join(detail)}); Phase 7 kernel must "
-                "use generated bitfield/rule/span tables (no handwritten per-op "
-                "switch/if chains)"
+                f"forbidden in {name!r} ({'; '.join(detail)}); kernel must use the "
+                "generated descriptor contract evaluator/tables (no handwritten "
+                "per-op switch/if chains)"
             ),
         ))
     return sorted(set(findings), key=lambda v: v.sort_key())

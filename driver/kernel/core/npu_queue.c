@@ -101,6 +101,17 @@ static void npu_sample_core_cycles(struct npu_dev *nd, u32 core_id,
 	spin_unlock_irqrestore(&nd->irq_lock, flags);
 }
 
+/*
+ * Wake every waiter on a queue state transition (IRQ, watchdog/reset, release cleanup,
+ * fence completion/unregister). `wait_seq` makes the wake predicate sticky across lost
+ * wakeups so a waiter re-polls promptly instead of only on its 10 ms fallback slice.
+ */
+static void npu_wake_waiters(struct npu_dev *nd)
+{
+	atomic_inc(&nd->wait_seq);
+	wake_up_interruptible_all(&nd->irq_wq);
+}
+
 void npu_core_handle_irq(struct npu_dev *nd, u32 core_id)
 {
 	u32 status;
@@ -126,7 +137,7 @@ void npu_core_handle_irq(struct npu_dev *nd, u32 core_id)
 
 	if (handled) {
 		atomic_inc(&nd->irq_seq);
-		wake_up_interruptible_all(&nd->irq_wq);
+		npu_wake_waiters(nd);
 	}
 }
 
@@ -207,7 +218,8 @@ static void npu_fence_free_bo_refs(struct npu_fence_entry *fe)
 		if (fe->bo_refs[i].bo)
 			npu_bo_put(fe->bo_refs[i].bo);
 	}
-	kvfree(fe->bo_refs);
+	if (fe->bo_refs != fe->inline_bo_refs)
+		kvfree(fe->bo_refs);
 	fe->bo_refs     = NULL;
 	fe->num_bo_refs = 0u;
 }
@@ -218,8 +230,9 @@ static void npu_fence_release(struct kref *ref)
 	struct npu_file *nf = fe->owner;
 
 	npu_fence_free_bo_refs(fe);
-	if (fe->hw_fences && fe->hw_fences != &fe->inline_fence)
+	if (fe->hw_fences && fe->hw_fences != fe->inline_hw_fences)
 		kvfree(fe->hw_fences);
+	fe->hw_fences = NULL;
 	mutex_destroy(&fe->lock);
 	kfree(fe);
 	if (nf)
@@ -247,11 +260,42 @@ static struct npu_fence_entry *npu_fence_entry_alloc(struct npu_dev *nd)
 	return fe;
 }
 
-/* HW fence item array: inline for a single item, else `kvcalloc` (may exceed KMALLOC_MAX_SIZE). */
+/*
+ * BO reference array: embedded inline storage for the common <= NPU_UAPI_MAX_BINDINGS
+ * case, `kvcalloc` fallback for large batch group fences (may exceed KMALLOC_MAX_SIZE).
+ * The caller fills entries and tracks `num_bo_refs` up to `count`.
+ */
+static int npu_fence_alloc_bo_refs(struct npu_fence_entry *fe, u32 count)
+{
+	if (fe->bo_refs)
+		npu_fence_free_bo_refs(fe);
+	if (count == 0u) {
+		fe->bo_refs     = NULL;
+		fe->num_bo_refs = 0u;
+		return 0;
+	}
+	if (count <= NPU_FENCE_INLINE_BO_REFS) {
+		fe->bo_refs = fe->inline_bo_refs;
+	} else {
+		fe->bo_refs = kvcalloc(count, sizeof(*fe->bo_refs), GFP_KERNEL);
+		if (!fe->bo_refs)
+			return -ENOMEM;
+	}
+	fe->num_bo_refs = 0u;
+	return 0;
+}
+
+/* HW fence item array: inline up to NPU_FENCE_INLINE_HW_FENCES, else `kvcalloc`. */
 static int npu_fence_alloc_items(struct npu_fence_entry *fe, u32 count)
 {
-	if (count == 1u) {
-		fe->hw_fences = &fe->inline_fence;
+	if (fe->hw_fences && fe->hw_fences != fe->inline_hw_fences)
+		kvfree(fe->hw_fences);
+	fe->hw_fences = NULL;
+	fe->num_hw_fences = 0u;
+	if (count == 0u)
+		return 0;
+	if (count <= NPU_FENCE_INLINE_HW_FENCES) {
+		fe->hw_fences = fe->inline_hw_fences;
 	} else {
 		fe->hw_fences = kvcalloc(count, sizeof(*fe->hw_fences), GFP_KERNEL);
 		if (!fe->hw_fences)
@@ -329,6 +373,211 @@ static void npu_fence_drain_hw(struct npu_dev *nd, struct npu_fence_entry *fe)
 	mutex_unlock(&fe->lock);
 }
 
+/* Range-Coalescing Kernel Cache/DMA Sync Helpers ---------------------------------------------- */
+
+#define NPU_SYNC_COALESCE_MAX NPU_FENCE_INLINE_BO_REFS
+
+struct npu_sync_range {
+	struct npu_bo *bo;
+	u64            offset;
+	u64            len;
+};
+
+/*
+ * Shared non-coherent VexRiscv DRAM: one full D-Cache flush covers every BO, so the
+ * first prepared/finished range lets the loop stop after a single transport call.
+ */
+static bool npu_sync_one_flush_covers_all(const struct npu_dev *nd)
+{
+#ifdef NPU_USE_VEXRISCV_FLUSH
+	return (!nd->mem_is_device_local && nd->has_reserved_pool);
+#else
+	(void)nd;
+	return false;
+#endif
+}
+
+/*
+ * Insert/merge `[offset, offset + len)` for `bo` into the coalescing window.
+ * Overlapping and exactly adjacent ranges for the same BO and direction merge so
+ * duplicate/overlapping bindings emit a single exact sync. Returns false when the
+ * window is full and a new disjoint range needs a flush first.
+ */
+static bool npu_sync_range_try_add(struct npu_sync_range *ranges, u32 *count,
+				   struct npu_bo *bo, u64 offset, u64 len)
+{
+	u32 i;
+	u32 j;
+	u32 k;
+	u64 s = offset;
+	u64 e = offset + len;
+
+	for (i = 0u; i < *count; ++i) {
+		u64 rs;
+		u64 re;
+
+		if (ranges[i].bo != bo)
+			continue;
+		rs = ranges[i].offset;
+		re = rs + ranges[i].len;
+		if (e < rs || re < s)
+			continue;
+		s = (rs < s) ? rs : s;
+		e = (re > e) ? re : e;
+		ranges[i].offset = s;
+		ranges[i].len = e - s;
+		/* Absorb any later/earlier ranges made overlapping by this extension. */
+		j = 0u;
+		while (j < *count) {
+			u64 js;
+			u64 je;
+
+			if (j == i || ranges[j].bo != bo) {
+				j++;
+				continue;
+			}
+			js = ranges[j].offset;
+			je = js + ranges[j].len;
+			if (e < js || je < s) {
+				j++;
+				continue;
+			}
+			s = (js < s) ? js : s;
+			e = (je > e) ? je : e;
+			ranges[i].offset = s;
+			ranges[i].len = e - s;
+			if (j < i)
+				i--;
+			for (k = j; k + 1u < *count; ++k)
+				ranges[k] = ranges[k + 1u];
+			(*count)--;
+		}
+		return true;
+	}
+	if (*count >= NPU_SYNC_COALESCE_MAX)
+		return false;
+	ranges[*count].bo     = bo;
+	ranges[*count].offset = offset;
+	ranges[*count].len    = len;
+	(*count)++;
+	return true;
+}
+
+static int npu_sync_prep_refs(struct npu_dev *nd,
+			      const struct npu_fence_bo_ref *refs, u32 count)
+{
+	struct npu_sync_range ranges[NPU_SYNC_COALESCE_MAX];
+	u32 nr = 0u;
+	u32 i;
+	u32 j;
+	bool one_flush;
+	int err = 0;
+
+	if (!nd || !refs || count == 0u)
+		return 0;
+	if (!nd->transport || !nd->transport->prep_for_device)
+		return 0;
+	one_flush = npu_sync_one_flush_covers_all(nd);
+
+	for (i = 0u; i < count; ++i) {
+		const struct npu_fence_bo_ref *r = &refs[i];
+
+		if (!r->bo || r->len == 0ULL)
+			continue;
+		if (r->bind_flags & NPU_BIND_NO_SYNC)
+			continue;
+		/* Only declared device-read bindings require host -> device maintenance. */
+		if ((r->bind_flags & (NPU_BIND_READ | NPU_BIND_WRITE)) == 0u)
+			continue;
+		if ((r->bind_flags & NPU_BIND_READ) == 0u)
+			continue;
+
+		while (!npu_sync_range_try_add(ranges, &nr, r->bo,
+					       r->offset, r->len)) {
+			for (j = 0u; j < nr; ++j) {
+				err = nd->transport->prep_for_device(
+					nd, ranges[j].bo, ranges[j].offset,
+					ranges[j].len, LITENPU_SYNC_TO_DEV);
+				if (err)
+					return err;
+				if (one_flush)
+					return 0;
+			}
+			nr = 0u;
+		}
+	}
+
+	for (j = 0u; j < nr; ++j) {
+		err = nd->transport->prep_for_device(
+			nd, ranges[j].bo, ranges[j].offset,
+			ranges[j].len, LITENPU_SYNC_TO_DEV);
+		if (err)
+			return err;
+		if (one_flush)
+			return 0;
+	}
+	return 0;
+}
+
+static void npu_flush_finish_ranges(struct npu_dev *nd,
+				    const struct npu_sync_range *ranges,
+				    u32 nr, bool one_flush, int *first_err)
+{
+	u32 j;
+
+	for (j = 0u; j < nr; ++j) {
+		int rc = nd->transport->finish_for_cpu(
+			nd, ranges[j].bo, ranges[j].offset,
+			ranges[j].len, LITENPU_SYNC_FROM_DEV);
+
+		if (rc != 0 && *first_err == 0)
+			*first_err = rc;
+		if (one_flush)
+			return;
+	}
+}
+
+/* Caller holds `fe->lock`. */
+static int npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry *fe)
+{
+	struct npu_sync_range ranges[NPU_SYNC_COALESCE_MAX];
+	u32 nr = 0u;
+	u32 i;
+	bool one_flush;
+	int first_err = 0;
+
+	if (!nd || !fe || !nd->transport || !nd->transport->finish_for_cpu)
+		return 0;
+	if (!fe->bo_refs || fe->num_bo_refs == 0u)
+		return 0;
+	one_flush = npu_sync_one_flush_covers_all(nd);
+
+	for (i = 0u; i < fe->num_bo_refs; ++i) {
+		struct npu_fence_bo_ref *r = &fe->bo_refs[i];
+
+		if (!r->bo || r->len == 0ULL)
+			continue;
+		if (r->bind_flags & NPU_BIND_NO_SYNC)
+			continue;
+		/* Only declared device-write bindings require device -> host maintenance. */
+		if ((r->bind_flags & (NPU_BIND_READ | NPU_BIND_WRITE)) == 0u)
+			continue;
+		if ((r->bind_flags & NPU_BIND_WRITE) == 0u)
+			continue;
+
+		while (!npu_sync_range_try_add(ranges, &nr, r->bo,
+					       r->offset, r->len)) {
+			npu_flush_finish_ranges(nd, ranges, nr, one_flush,
+						&first_err);
+			if (one_flush)
+				return first_err;
+			nr = 0u;
+		}
+	}
+	npu_flush_finish_ranges(nd, ranges, nr, one_flush, &first_err);
+	return first_err;
+}
+
 /* Progress Watchdog Check (Only resets core if HW truly stalled with active jobs) ------------- */
 
 static void npu_check_progress_watchdog(struct npu_dev *nd, u32 core_id)
@@ -376,7 +625,7 @@ static void npu_check_progress_watchdog(struct npu_dev *nd, u32 core_id)
 			nd, core_id, LITENPU_REG_CMDQ_STATUS);
 		(void)litenpu_sched_reset_core_locked(
 			ldev, core_id, true, LITENPU_ERR_HAL_TIMEOUT, cur_rptr, true);
-		wake_up_interruptible_all(&nd->irq_wq);
+		npu_wake_waiters(nd);
 	}
 	litenpu_dev_unlock(ldev);
 }
@@ -559,32 +808,55 @@ long npu_ioctl_query_stats(struct npu_file *nf, unsigned long arg)
 
 /* Submission Path (`NPU_IOC_SUBMIT` & `NPU_IOC_SUBMIT_BATCH`) ---------------------------------- */
 
-static int npu_prepare_one_submit(struct npu_file *nf,
-				  const struct npu_ioc_submit *sub,
-				  struct npu_graph **graph_out,
-				  litenpu_binding_table_t *bt_out,
-				  struct npu_fence_bo_ref **refs_out,
-				  u32 *num_refs_out,
-				  u32 *repeat_out)
+static int npu_validate_submit_header(const struct npu_ioc_submit *sub)
 {
-	struct npu_dev *nd = nf->nd;
-	struct npu_space_binding bindings[NPU_UAPI_MAX_BINDINGS];
-	struct npu_fence_bo_ref *refs = NULL;
-	struct npu_graph *g = NULL;
-	u32 bound_mask = 0u;
-	u32 repeat;
-	u32 i;
-	int err = 0;
-
+	if (!sub)
+		return -EINVAL;
 	if (sub->priority > NPU_PRIO_HIGH)
 		return -EINVAL;
 	if ((sub->flags & ~NPU_SUBMIT_FLAG_MASK) != 0u)
 		return -EINVAL;
 	if (sub->num_bindings > NPU_UAPI_MAX_BINDINGS)
 		return -EINVAL;
+	if (sub->repeat > NPU_UAPI_MAX_REPEAT)
+		return -EINVAL;
+	return 0;
+}
 
-	repeat = (sub->repeat == 0u) ? 1u : sub->repeat;
-	if (repeat > NPU_UAPI_MAX_REPEAT)
+static u32 npu_submit_effective_repeat(const struct npu_ioc_submit *sub)
+{
+	return (sub->repeat == 0u) ? 1u : sub->repeat;
+}
+
+/*
+ * Prepare one submit into caller-provided, preallocated `refs` storage
+ * (`sub->num_bindings` entries; inline in `npu_fence_entry` for common submits
+ * or a slice of a group fence BO-ref array). On failure, any BO references
+ * taken by this call are released before returning; the caller owns the storage.
+ */
+static int npu_prepare_one_submit(struct npu_file *nf,
+				  const struct npu_ioc_submit *sub,
+				  struct npu_graph **graph_out,
+				  litenpu_binding_table_t *bt_out,
+				  struct npu_fence_bo_ref *refs,
+				  u32 *num_refs_out,
+				  u32 *repeat_out,
+				  bool prep_sync)
+{
+	struct npu_dev *nd = nf->nd;
+	struct npu_space_binding bindings[NPU_UAPI_MAX_BINDINGS];
+	struct npu_graph *g = NULL;
+	u32 bound_mask = 0u;
+	u32 repeat;
+	u32 filled = 0u;
+	u32 i;
+	int err = 0;
+
+	err = npu_validate_submit_header(sub);
+	if (err)
+		return err;
+	repeat = npu_submit_effective_repeat(sub);
+	if (sub->num_bindings > 0u && !refs)
 		return -EINVAL;
 
 	g = npu_graph_lookup_get(nf, sub->graph_handle, &err);
@@ -602,12 +874,6 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 			npu_graph_put(g);
 			return -EFAULT;
 		}
-
-		refs = kcalloc(sub->num_bindings, sizeof(*refs), GFP_KERNEL);
-		if (!refs) {
-			npu_graph_put(g);
-			return -ENOMEM;
-		}
 	}
 
 	litenpu_binding_init(bt_out);
@@ -616,6 +882,7 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 		const struct npu_space_binding *b = &bindings[i];
 		struct npu_bo *bo;
 		u64 min_bytes;
+		u64 max_delta;
 		u32 sp_bit;
 
 		if (b->space_id == 0u || b->space_id >= LITENPU_NUM_BINDABLE_SPACES) {
@@ -641,7 +908,10 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 			goto err_refs;
 
 		min_bytes = g->min_space_bytes[b->space_id];
-		if (b->offset > bo->size || min_bytes > (bo->size - b->offset)) {
+		max_delta = g->max_reloc_delta[b->space_id];
+		if (b->offset >= bo->size ||
+		    min_bytes > (bo->size - b->offset) ||
+		    max_delta > (bo->size - b->offset) - min_bytes) {
 			npu_bo_put(bo);
 			err = -EACCES;
 			goto err_refs;
@@ -649,8 +919,10 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 
 		refs[i].bo         = bo;
 		refs[i].offset     = b->offset;
-		refs[i].len        = min_bytes ? min_bytes : (bo->size - b->offset);
+		/* Exact minimal range (`min_space_bytes + max_reloc_delta`), never full-BO sync. */
+		refs[i].len        = min_bytes + max_delta;
 		refs[i].bind_flags = b->flags;
+		filled = i + 1u;
 
 		litenpu_binding_set_addr(bt_out, (uint8_t)b->space_id,
 					 bo->dev_addr + b->offset);
@@ -662,39 +934,25 @@ static int npu_prepare_one_submit(struct npu_file *nf,
 		goto err_refs;
 	}
 
-	/* Synchronize host caches / H2C DMA for bound buffers before ringing CommandRing doorbell. */
-	for (i = 0u; i < sub->num_bindings; ++i) {
-		if (refs[i].bind_flags & NPU_BIND_NO_SYNC)
-			continue;
-		if ((refs[i].bind_flags & (NPU_BIND_READ | NPU_BIND_WRITE)) == 0u ||
-		    (refs[i].bind_flags & NPU_BIND_READ)) {
-			if (nd->transport->prep_for_device) {
-				err = nd->transport->prep_for_device(
-					nd, refs[i].bo, refs[i].offset,
-					refs[i].len, LITENPU_SYNC_TO_DEV);
-				if (err)
-					goto err_refs;
-#ifdef NPU_USE_VEXRISCV_FLUSH
-				/* On shared non-coherent VexRiscv, one full D-Cache flush covers all BOs. */
-				if (!nd->mem_is_device_local && nd->has_reserved_pool)
-					break;
-#endif
-			}
-		}
+	/* Synchronize exact coalesced ranges (skip NO_SYNC/non-access flags) before doorbell. */
+	if (prep_sync) {
+		err = npu_sync_prep_refs(nd, refs, sub->num_bindings);
+		if (err)
+			goto err_refs;
 	}
 
 	*graph_out    = g;
-	*refs_out     = refs;
 	*num_refs_out = sub->num_bindings;
 	*repeat_out   = repeat;
 	return 0;
 
 err_refs:
-	for (i = 0u; i < sub->num_bindings; ++i) {
-		if (refs && refs[i].bo)
+	for (i = 0u; i < filled; ++i) {
+		if (refs[i].bo) {
 			npu_bo_put(refs[i].bo);
+			refs[i].bo = NULL;
+		}
 	}
-	kfree(refs);
 	npu_graph_put(g);
 	return err;
 }
@@ -805,7 +1063,6 @@ long npu_ioctl_submit(struct npu_file *nf, unsigned long arg)
 	struct npu_ioc_submit ioc;
 	struct npu_graph *g = NULL;
 	litenpu_binding_table_t bt;
-	struct npu_fence_bo_ref *refs = NULL;
 	struct npu_fence_entry *fe = NULL;
 	u32 num_refs = 0u;
 	u32 repeat = 1u;
@@ -813,21 +1070,28 @@ long npu_ioctl_submit(struct npu_file *nf, unsigned long arg)
 
 	if (copy_from_user(&ioc, (void __user *)arg, sizeof(ioc)))
 		return -EFAULT;
-
-	rc = npu_prepare_one_submit(nf, &ioc, &g, &bt, &refs, &num_refs, &repeat);
+	rc = npu_validate_submit_header(&ioc);
 	if (rc)
 		return rc;
 
 	fe = npu_fence_entry_alloc(nd);
-	if (!fe) {
-		rc = -ENOMEM;
-		goto err_unprepare;
+	if (!fe)
+		return -ENOMEM;
+	rc = npu_fence_alloc_bo_refs(fe, ioc.num_bindings);
+	if (rc) {
+		npu_fence_put(fe);
+		return rc;
 	}
 
-	/* From here on `fe` owns the BO references. */
+	rc = npu_prepare_one_submit(nf, &ioc, &g, &bt, fe->bo_refs,
+				    &num_refs, &repeat, true);
+	if (rc) {
+		npu_fence_put(fe);
+		return rc;
+	}
+
+	/* From here on `fe` owns the BO references prepared above. */
 	fe->num_bo_refs = num_refs;
-	fe->bo_refs     = refs;
-	refs            = NULL;
 
 	rc = npu_fence_alloc_items(fe, repeat);
 	if (rc) {
@@ -859,36 +1123,36 @@ long npu_ioctl_submit(struct npu_file *nf, unsigned long arg)
 		return -EFAULT;
 
 	return 0;
-
-err_unprepare:
-	if (refs) {
-		u32 i;
-
-		for (i = 0u; i < num_refs; ++i) {
-			if (refs[i].bo)
-				npu_bo_put(refs[i].bo);
-		}
-		kvfree(refs);
-	}
-	if (g)
-		npu_graph_put(g);
-	return rc;
 }
+
+#define NPU_BATCH_INLINE_SUBMITS NPU_FENCE_INLINE_HW_FENCES
 
 long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 {
 	struct npu_dev *nd = nf->nd;
 	struct npu_ioc_submit_batch ioc;
-	struct npu_ioc_submit *subs = NULL;
-	u32 *fences_out = NULL;
+	struct npu_ioc_submit subs_inline[NPU_BATCH_INLINE_SUBMITS];
+	struct npu_ioc_submit *subs = subs_inline;
+	struct npu_fence_entry *sub_fes_inline[NPU_BATCH_INLINE_SUBMITS];
+	struct npu_fence_entry **sub_fes = sub_fes_inline;
+	u32 fences_out_inline[NPU_BATCH_INLINE_SUBMITS];
+	u32 *fences_out = fences_out_inline;
+	struct npu_graph *group_graphs_inline[NPU_BATCH_INLINE_SUBMITS];
+	litenpu_binding_table_t group_bts_inline[NPU_BATCH_INLINE_SUBMITS];
+	struct npu_graph **group_graphs = NULL;
+	litenpu_binding_table_t *group_bts = NULL;
 	struct npu_fence_entry *group_fe = NULL;
-	struct npu_fence_entry **sub_fes = NULL;
 	u32 total_hw_fences = 0u;
 	u32 total_bo_refs = 0u;
 	u32 num_sub_registered = 0u;
 	bool group_registered = false;
+	bool subs_heap = false;
+	bool want_sub_arrays_heap = false;
+	bool group_arrays_heap = false;
+	void *sub_arrays_heap = NULL;
 	bool want_sub;
 	bool want_group;
+	bool group_only;
 	u32 i;
 	int rc = 0;
 
@@ -897,125 +1161,254 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 
 	if (ioc.num_submits == 0u || ioc.num_submits > NPU_UAPI_MAX_BATCH)
 		return -EINVAL;
-	if ((ioc.flags & ~NPU_BATCH_FLAG_MASK) != 0u || ioc.submits_ptr == 0ULL)
+	if (ioc.submits_ptr == 0ULL)
 		return -EINVAL;
+	/*
+	 * UAPI ABI v3: bit 0 (former `NPU_BATCH_SPREAD`) is removed/reserved-rejected
+	 * with `-EOPNOTSUPP`; unknown bits are rejected with `-EINVAL` before any
+	 * allocation or submission. Unknown-bit precedence matches user-space flag
+	 * validation. `NPU_BATCH_GROUP_FENCE` is the only supported/consumed flag.
+	 */
+	if ((ioc.flags & ~(NPU_BATCH_FLAG_MASK | NPU_BATCH_SPREAD_REMOVED)) != 0u)
+		return -EINVAL;
+	if ((ioc.flags & NPU_BATCH_SPREAD_REMOVED) != 0u)
+		return -EOPNOTSUPP;
 
 	/* Per-submit fences only when userspace gave an output array; the group fence is built only
-	 * on request (or as the sole handle when no per-submit array exists). */
+	 * on request (`NPU_BATCH_GROUP_FENCE`) or as the sole handle when no per-submit array exists. */
 	want_sub   = (ioc.fences_out_ptr != 0ULL);
 	want_group = !want_sub || (ioc.flags & NPU_BATCH_GROUP_FENCE) != 0u;
+	group_only = !want_sub;
 
-	subs = kcalloc(ioc.num_submits, sizeof(*subs), GFP_KERNEL);
-	if (!subs)
-		return -ENOMEM;
+	if (ioc.num_submits <= NPU_BATCH_INLINE_SUBMITS) {
+		memset(subs_inline, 0, sizeof(subs_inline));
+		subs = subs_inline;
+	} else {
+		/* Large batches may exceed contiguous kmalloc order: vmalloc fallback safe. */
+		subs = kvcalloc(ioc.num_submits, sizeof(*subs), GFP_KERNEL);
+		if (!subs)
+			return -ENOMEM;
+		subs_heap = true;
+	}
 
 	if (copy_from_user(subs, (const void __user *)(uintptr_t)ioc.submits_ptr,
 			   (size_t)ioc.num_submits * sizeof(*subs))) {
-		kfree(subs);
-		return -EFAULT;
+		rc = -EFAULT;
+		goto out_free;
 	}
 
 	if (want_sub) {
-		fences_out = kcalloc(ioc.num_submits, sizeof(u32), GFP_KERNEL);
-		if (!fences_out) {
-			kfree(subs);
-			return -ENOMEM;
+		if (ioc.num_submits <= NPU_BATCH_INLINE_SUBMITS) {
+			memset(fences_out_inline, 0, sizeof(fences_out_inline));
+			memset(sub_fes_inline, 0, sizeof(sub_fes_inline));
+			fences_out = fences_out_inline;
+			sub_fes    = sub_fes_inline;
+		} else {
+			size_t n = (size_t)ioc.num_submits;
+			size_t ptr_bytes = n * sizeof(*sub_fes);
+			size_t total_bytes = ptr_bytes + n * sizeof(u32);
+
+			/* One batch-level allocation backs both per-submit output arrays. */
+			sub_arrays_heap = kvcalloc(total_bytes, 1u, GFP_KERNEL);
+			if (!sub_arrays_heap) {
+				rc = -ENOMEM;
+				goto out_free;
+			}
+			sub_fes = (struct npu_fence_entry **)sub_arrays_heap;
+			fences_out = (u32 *)((uint8_t *)sub_arrays_heap + ptr_bytes);
+			want_sub_arrays_heap = true;
 		}
+	} else {
+		fences_out = NULL;
+		sub_fes    = NULL;
 	}
 
-	sub_fes = kcalloc(ioc.num_submits, sizeof(*sub_fes), GFP_KERNEL);
-	if (!sub_fes) {
-		kfree(fences_out);
-		kfree(subs);
-		return -ENOMEM;
-	}
-
-	for (i = 0u; i < ioc.num_submits; ++i) {
-		struct npu_graph *g = NULL;
-		litenpu_binding_table_t bt;
-		struct npu_fence_bo_ref *refs = NULL;
-		struct npu_fence_entry *fe = NULL;
-		u32 num_refs = 0u;
-		u32 repeat = 1u;
-
-		rc = npu_prepare_one_submit(nf, &subs[i], &g, &bt, &refs, &num_refs, &repeat);
-		if (rc)
-			goto err_unwind;
-
-		fe = npu_fence_entry_alloc(nd);
-		if (!fe) {
-			u32 j;
-
-			for (j = 0u; j < num_refs; ++j)
-				npu_bo_put(refs[j].bo);
-			kvfree(refs);
-			npu_graph_put(g);
-			rc = -ENOMEM;
-			goto err_unwind;
-		}
-
-		fe->num_bo_refs = num_refs;
-		fe->bo_refs     = refs;
-
-		rc = npu_fence_alloc_items(fe, repeat);
-		if (rc) {
-			npu_graph_put(g);
-			npu_fence_put(fe);
-			goto err_unwind;
-		}
-
-		rc = npu_submit_graph_repeat(nd, g, &bt, &subs[i], repeat, fe->hw_fences);
-		npu_graph_put(g);
-		if (rc) {
-			npu_fence_put(fe);
-			goto err_unwind;
-		}
-
-		sub_fes[i]       = fe;
-		total_hw_fences += repeat;
-		total_bo_refs   += num_refs;
-	}
-
-	if (want_group) {
+	if (group_only) {
+		/*
+		 * Group-only batch (the W5a-II 3-item kernel submit shape): prepare and
+		 * submit straight into the group fence so there is one fence entry, one
+		 * combined HW-fence/BO-ref set, and zero per-item heap allocations.
+		 */
 		u32 hf_pos = 0u;
 		u32 bo_pos = 0u;
+
+		for (i = 0u; i < ioc.num_submits; ++i) {
+			rc = npu_validate_submit_header(&subs[i]);
+			if (rc)
+				goto err_unwind;
+			total_hw_fences += npu_submit_effective_repeat(&subs[i]);
+			total_bo_refs   += subs[i].num_bindings;
+		}
 
 		group_fe = npu_fence_entry_alloc(nd);
 		if (!group_fe) {
 			rc = -ENOMEM;
 			goto err_unwind;
 		}
-		/* Group-wide item array can exceed KMALLOC_MAX_SIZE (up to 1024*4096 items). */
 		rc = npu_fence_alloc_items(group_fe, total_hw_fences);
 		if (rc)
 			goto err_unwind;
+		/* Capacity allocated above; populate entries as each item submits. */
+		group_fe->num_hw_fences = 0u;
+		rc = npu_fence_alloc_bo_refs(group_fe, total_bo_refs);
+		if (rc)
+			goto err_unwind;
 
-		if (total_bo_refs > 0u) {
-			group_fe->bo_refs = kvcalloc(total_bo_refs, sizeof(*group_fe->bo_refs),
-						     GFP_KERNEL);
-			if (!group_fe->bo_refs) {
+		if (ioc.num_submits <= NPU_BATCH_INLINE_SUBMITS) {
+			memset(group_graphs_inline, 0, sizeof(group_graphs_inline));
+			memset(group_bts_inline, 0, sizeof(group_bts_inline));
+			group_graphs = group_graphs_inline;
+			group_bts    = group_bts_inline;
+		} else {
+			group_graphs = kvcalloc(ioc.num_submits, sizeof(*group_graphs),
+						GFP_KERNEL);
+			if (!group_graphs) {
 				rc = -ENOMEM;
 				goto err_unwind;
 			}
-			group_fe->num_bo_refs = total_bo_refs;
+			group_bts = kvcalloc(ioc.num_submits, sizeof(*group_bts),
+					     GFP_KERNEL);
+			if (!group_bts) {
+				kvfree(group_graphs);
+				group_graphs = NULL;
+				rc = -ENOMEM;
+				goto err_unwind;
+			}
+			group_arrays_heap = true;
 		}
 
+		/* Phase 1: resolve all bindings/BO refs without ringing any doorbell. */
 		for (i = 0u; i < ioc.num_submits; ++i) {
-			struct npu_fence_entry *fe = sub_fes[i];
-			u32 k;
+			struct npu_graph *g = NULL;
+			litenpu_binding_table_t bt;
+			struct npu_fence_bo_ref *refs_slice = NULL;
+			u32 num_refs = 0u;
+			u32 repeat = 1u;
 
-			for (k = 0u; k < fe->num_hw_fences; ++k)
-				group_fe->hw_fences[hf_pos++] = fe->hw_fences[k];
-			/* The group fence keeps its own BO references alive until it is waited. */
-			for (k = 0u; k < fe->num_bo_refs; ++k) {
-				group_fe->bo_refs[bo_pos] = fe->bo_refs[k];
-				npu_bo_get(group_fe->bo_refs[bo_pos].bo);
-				bo_pos++;
+			if (subs[i].num_bindings > 0u)
+				refs_slice = &group_fe->bo_refs[bo_pos];
+			rc = npu_prepare_one_submit(nf, &subs[i], &g, &bt,
+						    refs_slice, &num_refs, &repeat,
+						    false);
+			if (rc)
+				goto err_unwind;
+			group_graphs[i] = g;
+			group_bts[i]    = bt;
+			bo_pos         += num_refs;
+			group_fe->num_bo_refs = bo_pos;
+		}
+
+		/* One coalesced prep sync pass covers every item before the first doorbell. */
+		rc = npu_sync_prep_refs(nd, group_fe->bo_refs, bo_pos);
+		if (rc)
+			goto err_unwind;
+
+		/* Phase 2: submit every prepared item into the shared group fence. */
+		for (i = 0u; i < ioc.num_submits; ++i) {
+			struct npu_graph *g = group_graphs[i];
+			u32 repeat = npu_submit_effective_repeat(&subs[i]);
+
+			group_graphs[i] = NULL;
+			rc = npu_submit_graph_repeat(nd, g, &group_bts[i], &subs[i],
+						     repeat, &group_fe->hw_fences[hf_pos]);
+			npu_graph_put(g);
+			if (rc)
+				goto err_unwind;
+			hf_pos += repeat;
+			group_fe->num_hw_fences = hf_pos;
+		}
+
+		rc = npu_register_fence_entry(nf, group_fe);
+		if (rc)
+			goto err_unwind;
+		group_registered = true;
+		ioc.group_fence = group_fe->fence_id;
+	} else {
+		for (i = 0u; i < ioc.num_submits; ++i) {
+			struct npu_graph *g = NULL;
+			litenpu_binding_table_t bt;
+			struct npu_fence_entry *fe = NULL;
+			u32 num_refs = 0u;
+			u32 repeat = 1u;
+
+			rc = npu_validate_submit_header(&subs[i]);
+			if (rc)
+				goto err_unwind;
+
+			fe = npu_fence_entry_alloc(nd);
+			if (!fe) {
+				rc = -ENOMEM;
+				goto err_unwind;
+			}
+			rc = npu_fence_alloc_bo_refs(fe, subs[i].num_bindings);
+			if (rc) {
+				npu_fence_put(fe);
+				goto err_unwind;
+			}
+
+			rc = npu_prepare_one_submit(nf, &subs[i], &g, &bt,
+						    fe->bo_refs, &num_refs, &repeat,
+						    true);
+			if (rc) {
+				npu_fence_put(fe);
+				goto err_unwind;
+			}
+			fe->num_bo_refs = num_refs;
+
+			rc = npu_fence_alloc_items(fe, repeat);
+			if (rc) {
+				npu_graph_put(g);
+				npu_fence_put(fe);
+				goto err_unwind;
+			}
+
+			rc = npu_submit_graph_repeat(nd, g, &bt, &subs[i], repeat,
+						     fe->hw_fences);
+			npu_graph_put(g);
+			if (rc) {
+				npu_fence_put(fe);
+				goto err_unwind;
+			}
+
+			sub_fes[i]       = fe;
+			total_hw_fences += repeat;
+			total_bo_refs   += num_refs;
+		}
+
+		if (want_group) {
+			u32 hf_pos = 0u;
+			u32 bo_pos = 0u;
+
+			group_fe = npu_fence_entry_alloc(nd);
+			if (!group_fe) {
+				rc = -ENOMEM;
+				goto err_unwind;
+			}
+			/* Group-wide item array can exceed KMALLOC_MAX_SIZE (up to 1024*4096 items). */
+			rc = npu_fence_alloc_items(group_fe, total_hw_fences);
+			if (rc)
+				goto err_unwind;
+			rc = npu_fence_alloc_bo_refs(group_fe, total_bo_refs);
+			if (rc)
+				goto err_unwind;
+
+			for (i = 0u; i < ioc.num_submits; ++i) {
+				struct npu_fence_entry *fe = sub_fes[i];
+				u32 k;
+
+				for (k = 0u; k < fe->num_hw_fences; ++k)
+					group_fe->hw_fences[hf_pos++] = fe->hw_fences[k];
+				/* The group fence keeps its own BO references alive until it is waited. */
+				for (k = 0u; k < fe->num_bo_refs; ++k) {
+					group_fe->bo_refs[bo_pos] = fe->bo_refs[k];
+					if (group_fe->bo_refs[bo_pos].bo)
+						npu_bo_get(group_fe->bo_refs[bo_pos].bo);
+					bo_pos++;
+					group_fe->num_bo_refs = bo_pos;
+				}
 			}
 		}
-	}
 
-	if (want_sub) {
 		for (i = 0u; i < ioc.num_submits; ++i) {
 			rc = npu_register_fence_entry(nf, sub_fes[i]);
 			if (rc)
@@ -1023,16 +1416,16 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 			num_sub_registered++;
 			fences_out[i] = sub_fes[i]->fence_id;
 		}
-	}
 
-	if (want_group) {
-		rc = npu_register_fence_entry(nf, group_fe);
-		if (rc)
-			goto err_unwind;
-		group_registered = true;
-		ioc.group_fence = group_fe->fence_id;
-	} else {
-		ioc.group_fence = 0u;
+		if (want_group) {
+			rc = npu_register_fence_entry(nf, group_fe);
+			if (rc)
+				goto err_unwind;
+			group_registered = true;
+			ioc.group_fence = group_fe->fence_id;
+		} else {
+			ioc.group_fence = 0u;
+		}
 	}
 
 	if (fences_out) {
@@ -1054,70 +1447,53 @@ long npu_ioctl_submit_batch(struct npu_file *nf, unsigned long arg)
 err_unwind:
 	/*
 	 * 1. Make every partially registered fence unreachable so userspace never sees stale ids.
-	 * 2. Wait for / consume ALL submitted HW fences (they all live in `sub_fes[]`).
+	 * 2. Wait for / consume ALL submitted HW fences (`sub_fes[]`, or the direct group fence in
+	 *    the group-only shape).
 	 * 3. Only then drop the BO references (done by the final `npu_fence_put()`s in `out_free`).
 	 */
 	for (i = 0u; i < num_sub_registered; ++i) {
 		if (npu_fence_unregister(nf, sub_fes[i]))
 			npu_fence_put(sub_fes[i]);
 	}
-	if (group_registered && npu_fence_unregister(nf, group_fe))
+	if (group_registered && group_fe && npu_fence_unregister(nf, group_fe))
 		npu_fence_put(group_fe);
 
-	for (i = 0u; i < ioc.num_submits; ++i) {
-		if (sub_fes[i])
-			npu_fence_drain_hw(nd, sub_fes[i]);
+	if (group_graphs) {
+		for (i = 0u; i < ioc.num_submits; ++i) {
+			if (group_graphs[i]) {
+				npu_graph_put(group_graphs[i]);
+				group_graphs[i] = NULL;
+			}
+		}
 	}
 
+	if (sub_fes) {
+		for (i = 0u; i < ioc.num_submits; ++i) {
+			if (sub_fes[i])
+				npu_fence_drain_hw(nd, sub_fes[i]);
+		}
+	}
+	if (group_only && group_fe)
+		npu_fence_drain_hw(nd, group_fe);
+
 out_free:
-	for (i = 0u; i < ioc.num_submits; ++i)
-		npu_fence_put(sub_fes[i]);
+	if (sub_fes) {
+		for (i = 0u; i < ioc.num_submits; ++i)
+			npu_fence_put(sub_fes[i]);
+	}
 	npu_fence_put(group_fe);
-	kfree(sub_fes);
-	kfree(fences_out);
-	kfree(subs);
+	if (group_arrays_heap) {
+		kvfree(group_graphs);
+		kvfree(group_bts);
+	}
+	if (want_sub_arrays_heap)
+		kvfree(sub_arrays_heap);
+	if (subs_heap)
+		kvfree(subs);
 	return rc;
 }
 
 /* Fence Wait (`NPU_IOC_WAIT`) & `poll()` ------------------------------------------------------- */
-
-/* Caller holds `fe->lock`. */
-static int npu_finish_fence_cpu_sync(struct npu_dev *nd, struct npu_fence_entry *fe)
-{
-	u32 i;
-	int first_err = 0;
-#ifdef NPU_USE_VEXRISCV_FLUSH
-	bool did_flush = false;
-#endif
-
-	if (!nd->transport->finish_for_cpu)
-		return 0;
-
-	for (i = 0u; i < fe->num_bo_refs; ++i) {
-		struct npu_fence_bo_ref *r = &fe->bo_refs[i];
-		int rc;
-
-		if (r->bind_flags & NPU_BIND_NO_SYNC)
-			continue;
-		if ((r->bind_flags & (NPU_BIND_READ | NPU_BIND_WRITE)) == 0u ||
-		    (r->bind_flags & NPU_BIND_WRITE)) {
-#ifdef NPU_USE_VEXRISCV_FLUSH
-			/* One full VexRiscv D-Cache flush already covered every BO. */
-			if (!nd->mem_is_device_local && nd->has_reserved_pool && did_flush)
-				continue;
-#endif
-			rc = nd->transport->finish_for_cpu(nd, r->bo, r->offset,
-							   r->len, LITENPU_SYNC_FROM_DEV);
-			if (rc != 0 && first_err == 0)
-				first_err = rc;
-#ifdef NPU_USE_VEXRISCV_FLUSH
-			did_flush = true;
-#endif
-		}
-	}
-
-	return first_err;
-}
 
 long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 {
@@ -1154,6 +1530,7 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 
 	for (;;) {
 		int seq = atomic_read(&nd->irq_seq);
+		int wseq = atomic_read(&nd->wait_seq);
 
 		if (READ_ONCE(nd->unregistered)) {
 			ret = -ENODEV;
@@ -1189,6 +1566,7 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 			wrc = wait_event_interruptible_timeout(
 				nd->irq_wq,
 				atomic_read(&nd->irq_seq) != seq ||
+				atomic_read(&nd->wait_seq) != wseq ||
 				READ_ONCE(nd->unregistered),
 				wait_j);
 			if (wrc < 0) {
@@ -1214,8 +1592,10 @@ long npu_ioctl_wait(struct npu_file *nf, unsigned long arg)
 	mutex_unlock(&fe->lock);
 
 	/* Exactly one waiter wins the unregister and drops the registration reference. */
-	if (npu_fence_unregister(nf, fe))
+	if (npu_fence_unregister(nf, fe)) {
 		npu_fence_put(fe);
+		npu_wake_waiters(nd);
+	}
 
 	ioc.status       = first_err;
 	ioc.core_mask    = core_mask;
@@ -1394,7 +1774,7 @@ void npu_queue_release_file(struct npu_file *nf)
 		litenpu_dev_unlock(ldev);
 
 		if (dirty_core_mask != 0u)
-			wake_up_interruptible_all(&nd->irq_wq);
+			npu_wake_waiters(nd);
 	}
 	if (live)
 		npu_dev_exit(nd, idx);

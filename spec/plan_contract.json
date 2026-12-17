@@ -101,6 +101,7 @@
     "reloc64_set_base_offset": 4,
     "max_set_base_space_id": 6,
     "contract_schema_version": 1,
+    "align_semantics": "metadata_only",
     "fields": [
       {
         "name": "flags",

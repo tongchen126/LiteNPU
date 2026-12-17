@@ -165,6 +165,7 @@ int npu_pool_alloc_region(struct npu_dev *nd, u64 size, u64 align,
 			}
 			if (nd->transport && nd->transport->prep_for_device) {
 				struct npu_bo scrub_bo;
+				int sync_rc;
 
 				memset(&scrub_bo, 0, sizeof(scrub_bo));
 				scrub_bo.nd        = nd;
@@ -173,8 +174,14 @@ int npu_pool_alloc_region(struct npu_dev *nd, u64 size, u64 align,
 				scrub_bo.kvaddr    = *kvaddr_out;
 				scrub_bo.size      = eff_size;
 				scrub_bo.alloc_size = eff_size;
-				(void)nd->transport->prep_for_device(nd, &scrub_bo, 0ULL, eff_size,
-								     LITENPU_SYNC_TO_DEV);
+				sync_rc = nd->transport->prep_for_device(nd, &scrub_bo, 0ULL,
+									 eff_size,
+									 LITENPU_SYNC_TO_DEV);
+				if (sync_rc != 0) {
+					/* Roll back the reservation and propagate scrub failure. */
+					npu_pool_free_region(nd, aligned_off);
+					return sync_rc;
+				}
 			}
 		}
 		return 0;

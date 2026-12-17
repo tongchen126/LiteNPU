@@ -176,6 +176,20 @@ typedef struct {
     uint32_t                kernel_graph_handle; /* Non-zero handle when cached by the NPU kernel driver */
 } litenpu_cmd_graph_t;
 
+/*
+ * Handle-aware command graph lifecycle (`kernel_graph_handle` is a persistent
+ * kernel-backend graph handle owned by this object):
+ *   - Callers MUST zero-initialize a fresh `litenpu_cmd_graph_t` before the first
+ *     `litenpu_cmd_graph_init` / `litenpu_cmd_graph_init_bo` call.
+ *   - `init` / `init_bo` return `LITENPU_ERR_BUSY` without modifying the object when
+ *     `kernel_graph_handle` is non-zero; release the handle explicitly first via
+ *     `litenpu_sched_kernel_graph_release(dev, graph)`.
+ *   - `reset` clears descriptor/reloc/finalized state while PRESERVING
+ *     `kernel_graph_handle`: it never silently orphans or drops a live kernel graph.
+ *     Callers must release the handle (and zero it) before repopulating and
+ *     submitting new descriptors, otherwise the preserved handle remains BUSY for
+ *     re-init and must not be reused for mutated descriptors.
+ */
 int  litenpu_cmd_graph_init(
     litenpu_cmd_graph_t    *graph,
     litenpu_hw_tile_desc_t *desc_buf,

@@ -9,7 +9,7 @@
  *   - Auto-discovers 1..8 LiteNPUCore CSR banks from <generated/csr.h>.
  *   - Translates CPU physical addresses via 64-bit dma_phys_offset.
  *   - Zero-malloc 64B-aligned coalescing block allocator over static DDR/BSS arena.
- *   - Dual-cache maintenance (CPU D-Cache + optional L2) & RISC-V rdcycle timer.
+ *   - Range-aware dual-cache maintenance (CPU D-Cache + optional L2) & RISC-V rdcycle timer.
  */
 
 #if defined(__has_include)
@@ -50,6 +50,49 @@
 #endif
 
 #include "litenpu_baremetal.h"
+
+/* Cache Maintenance Compile-Time Capability Matrix ----------------------------------------------
+ *
+ * `bm_mem_sync64` performs range-aware maintenance on the exact `[host_ptr, host_ptr + size)` span:
+ *   - CPU D-cache: enabled only when LiteX configures `CONFIG_CPU_HAS_DCACHE` (either empty
+ *     `#define CONFIG_CPU_HAS_DCACHE` as emitted by LiteX, or explicit `1`; absent/`0` = no cache
+ *     -> fence only). True range APIs are used when the CPU `<system.h>` advertises them with
+ *     `HAS_CLEAN_CPU_DCACHE_RANGE` / `HAS_FLUSH_CPU_DCACHE_RANGE` / `HAS_INVD_CPU_DCACHE_RANGE`.
+ *     If range APIs are absent (for example standard VexRiscv), fall back to whole-cache
+ *     `flush_cpu_dcache()`; null/zero-size ranges skip cache calls and still issue the fence.
+ *   - L2 cache: enabled only when `CONFIG_L2_SIZE` is defined and > 0 (absent/`0` = no L2, never
+ *     call `flush_l2_cache()`). LiteX upstream exposes only whole-cache `flush_l2_cache()`; a SoC
+ *     with a range L2 primitive may define `HAS_FLUSH_L2_CACHE_RANGE` and provide
+ *     `flush_l2_cache_range(void *, size_t)` to use exact ranges instead.
+ *   - Ordering: TO_DEV = D-cache clean/flush -> L2 flush -> fence; FROM_DEV = L2 flush ->
+ *     D-cache invalidate/flush -> fence. Both directions still fence when no cache exists.
+ */
+
+#if defined(LITENPU_HAS_GENERATED_CSR) && defined(CONFIG_CPU_HAS_DCACHE)
+#  define LITENPU_BM_PP_CAT_(a, b) a##b
+#  define LITENPU_BM_CFG_FLAG_  1
+#  define LITENPU_BM_CFG_FLAG_0 0
+#  define LITENPU_BM_CFG_FLAG_1 1
+#  define LITENPU_BM_CFG_VALUE_I(x) LITENPU_BM_CFG_VALUE_P(x)
+#  define LITENPU_BM_CFG_VALUE_P(x) LITENPU_BM_PP_CAT_(LITENPU_BM_CFG_FLAG_, x)
+#  define LITENPU_BM_CFG_VALUE(x)   LITENPU_BM_CFG_VALUE_I(x)
+#  define LITENPU_BM_CPU_DCACHE_ENABLED LITENPU_BM_CFG_VALUE(CONFIG_CPU_HAS_DCACHE)
+#else
+#  define LITENPU_BM_CPU_DCACHE_ENABLED 0
+#endif
+
+#if defined(LITENPU_HAS_GENERATED_CSR) && defined(CONFIG_CPU_HAS_DCACHE) && \
+    LITENPU_BM_CPU_DCACHE_ENABLED
+#  define LITENPU_BM_HAS_DCACHE 1
+#else
+#  define LITENPU_BM_HAS_DCACHE 0
+#endif
+
+#if defined(LITENPU_HAS_GENERATED_CSR) && defined(CONFIG_L2_SIZE) && ((CONFIG_L2_SIZE + 0) > 0)
+#  define LITENPU_BM_HAS_L2 1
+#else
+#  define LITENPU_BM_HAS_L2 0
+#endif
 
 #ifndef MAIN_RAM_BASE
 #define MAIN_RAM_BASE 0x40000000UL
@@ -107,14 +150,90 @@ void litenpu_bm_notify_irq(uint32_t core_mask)
     g_bm_irq_events |= core_mask;
 }
 
+/* Default ordering barrier; standalone host tests may override to observe fence placement. */
+#ifndef LITENPU_BM_MEMORY_FENCE
+#if defined(__riscv)
+#define LITENPU_BM_MEMORY_FENCE() __asm__ __volatile__("fence iorw, iorw" : : : "memory")
+#else
+#define LITENPU_BM_MEMORY_FENCE() __asm__ __volatile__("" : : : "memory")
+#endif
+#endif
+
 static inline void bm_memory_fence(void)
 {
-#if defined(__riscv)
-    __asm__ __volatile__("fence iorw, iorw" : : : "memory");
+    LITENPU_BM_MEMORY_FENCE();
+}
+
+#if LITENPU_BM_HAS_DCACHE || LITENPU_BM_HAS_L2
+static int bm_sync_range_clip(void *host_ptr, uint64_t size, void **base_out, size_t *len_out)
+{
+    uintptr_t base;
+    uint64_t max_len;
+
+    if (host_ptr == NULL || size == 0ULL) {
+        *base_out = NULL;
+        *len_out = 0u;
+        return 0;
+    }
+    base = (uintptr_t)host_ptr;
+    max_len = (uint64_t)(~(uintptr_t)0) - (uint64_t)base + 1ULL;
+    if (size > max_len) {
+        size = max_len;
+    }
+    if (size > (uint64_t)(~(size_t)0)) {
+        size = (uint64_t)(~(size_t)0);
+    }
+    if (size == 0ULL) {
+        *base_out = NULL;
+        *len_out = 0u;
+        return 0;
+    }
+    *base_out = host_ptr;
+    *len_out = (size_t)size;
+    return 1;
+}
+#endif
+
+#if LITENPU_BM_HAS_DCACHE
+static void bm_dcache_clean_range(void *base, size_t len)
+{
+#if defined(HAS_CLEAN_CPU_DCACHE_RANGE)
+    clean_cpu_dcache_range(base, len);
+#elif defined(HAS_FLUSH_CPU_DCACHE_RANGE)
+    flush_cpu_dcache_range(base, len);
 #else
-    __asm__ __volatile__("" : : : "memory");
+    (void)base;
+    (void)len;
+    flush_cpu_dcache();
 #endif
 }
+
+static void bm_dcache_invalidate_range(void *base, size_t len)
+{
+#if defined(HAS_INVD_CPU_DCACHE_RANGE)
+    invd_cpu_dcache_range(base, len);
+#elif defined(HAS_FLUSH_CPU_DCACHE_RANGE)
+    flush_cpu_dcache_range(base, len);
+#else
+    (void)base;
+    (void)len;
+    flush_cpu_dcache();
+#endif
+}
+#endif
+
+#if LITENPU_BM_HAS_L2
+static void bm_l2_cache_maintain(void *base, size_t len)
+{
+#if defined(HAS_FLUSH_L2_CACHE_RANGE)
+    flush_l2_cache_range(base, len);
+#else
+    (void)base;
+    (void)len;
+    flush_l2_cache();
+#endif
+}
+#endif
 
 static litenpu_dev_addr_t bm_default_dma_offset(void)
 {
@@ -430,26 +549,44 @@ static int bm_mem_sync64(
     uint64_t            size,
     uint32_t            dir)
 {
+#if LITENPU_BM_HAS_DCACHE || LITENPU_BM_HAS_L2
+    void  *range_base = NULL;
+    size_t range_len  = 0u;
+    int    have_range;
+#endif
+
     (void)bctx;
     (void)dev_addr;
+#if !(LITENPU_BM_HAS_DCACHE || LITENPU_BM_HAS_L2)
     (void)host_ptr;
     (void)size;
+#else
+    have_range = bm_sync_range_clip(host_ptr, size, &range_base, &range_len);
+#endif
 
     if ((dir & LITENPU_SYNC_TO_DEV) != 0u) {
-#if defined(LITENPU_HAS_GENERATED_CSR)
-        flush_cpu_dcache();
-#  if defined(CONFIG_L2_SIZE) && ((CONFIG_L2_SIZE + 0) > 0)
-        flush_l2_cache();
-#  endif
+#if LITENPU_BM_HAS_DCACHE
+        if (have_range != 0) {
+            bm_dcache_clean_range(range_base, range_len);
+        }
+#endif
+#if LITENPU_BM_HAS_L2
+        if (have_range != 0) {
+            bm_l2_cache_maintain(range_base, range_len);
+        }
 #endif
         bm_memory_fence();
     }
     if ((dir & LITENPU_SYNC_FROM_DEV) != 0u) {
-#if defined(LITENPU_HAS_GENERATED_CSR)
-#  if defined(CONFIG_L2_SIZE) && ((CONFIG_L2_SIZE + 0) > 0)
-        flush_l2_cache();
-#  endif
-        flush_cpu_dcache();
+#if LITENPU_BM_HAS_L2
+        if (have_range != 0) {
+            bm_l2_cache_maintain(range_base, range_len);
+        }
+#endif
+#if LITENPU_BM_HAS_DCACHE
+        if (have_range != 0) {
+            bm_dcache_invalidate_range(range_base, range_len);
+        }
 #endif
         bm_memory_fence();
     }

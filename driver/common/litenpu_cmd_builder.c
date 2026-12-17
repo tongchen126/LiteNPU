@@ -26,6 +26,10 @@ int litenpu_cmd_graph_init(
     if (graph == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    /* Never silently drop a live kernel graph handle. */
+    if (graph->kernel_graph_handle != 0u) {
+        return LITENPU_ERR_BUSY;
+    }
     if (max_descs > 0u && desc_buf == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
@@ -56,7 +60,14 @@ int litenpu_cmd_graph_init_bo(
     uint64_t cap64;
     uint32_t max_descs;
 
-    if (graph == NULL || desc_bo == NULL || desc_bo->host_ptr == NULL) {
+    if (graph == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    /* Never silently drop a live kernel graph handle. */
+    if (graph->kernel_graph_handle != 0u) {
+        return LITENPU_ERR_BUSY;
+    }
+    if (desc_bo == NULL || desc_bo->host_ptr == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
     if (max_relocs > 0u && reloc_buf == NULL) {
@@ -93,7 +104,7 @@ void litenpu_cmd_graph_reset(litenpu_cmd_graph_t *graph)
     graph->required_features   = 0u;
     graph->used_space_mask     = 0u;
     graph->finalized           = false;
-    graph->kernel_graph_handle = 0u;
+    /* Preserve `kernel_graph_handle`; never silently orphan a live kernel graph. */
 }
 
 int litenpu_cmd_graph_finalize(litenpu_cmd_graph_t *graph, bool append_irq_fence)

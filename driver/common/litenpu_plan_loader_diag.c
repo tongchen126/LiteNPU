@@ -394,13 +394,52 @@ static int lp_ld_diag_step_access(
     return LITENPU_OK;
 }
 
-int lp_ld_diag_pass(
-    const uint8_t          *pkg,
-    uint32_t                pkg_bytes,
-    const lp_hw_geometry_t *expected_geometry,
-    uint32_t                available_features,
-    lp_load_diag_t         *d)
+typedef struct {
+    uint32_t step_index;
+    int      found;
+} lp_ld_owner_step_t;
+
+static lp_ld_owner_step_t lp_ld_owner_step_for_template(
+    const uint8_t *steps_raw,
+    uint32_t       step_count,
+    uint32_t       template_off)
 {
+    lp_ld_owner_step_t owner;
+    uint32_t           i;
+
+    owner.step_index = LP_LOAD_INDEX_NONE;
+    owner.found = 0;
+    if (steps_raw == NULL) {
+        return owner;
+    }
+    for (i = 0u; i < step_count; ++i) {
+        lp_step_t step;
+        uint64_t  lo;
+        uint64_t  hi;
+        lp_load_unpack_step(steps_raw + (size_t)i * LP_STEP_BYTES, &step);
+        if (step.template_size == 0u) {
+            continue;
+        }
+        lo = (uint64_t)step.template_offset;
+        hi = lo + (uint64_t)step.template_size;
+        if (lo <= (uint64_t)template_off &&
+            (uint64_t)template_off + (uint64_t)LP_HWD_BYTES <= hi) {
+            owner.step_index = i;
+            owner.found = 1;
+            break;
+        }
+    }
+    return owner;
+}
+
+static int lp_ld_diag_pass_ctx_impl(
+    const uint8_t                      *pkg,
+    uint32_t                            pkg_bytes,
+    const lp_plan_validation_context_t *ctx,
+    lp_load_diag_t                     *d)
+{
+    const lp_hw_geometry_t *expected_geometry;
+    uint32_t                available_features;
     lp_hw_geometry_t geom;
     lp_plan_header_t ph;
     lp_ld_section_t  sections[LP_MAX_SECTIONS];
@@ -456,10 +495,20 @@ int lp_ld_diag_pass(
     uint32_t         constants_off = 0u;
     int              rc;
 
-    if (pkg == NULL) {
+    if (pkg == NULL || ctx == NULL) {
         return lp_ld_fail(d, LITENPU_ERR_NULL_PTR, 0u, LP_LOAD_INDEX_NONE,
                           LP_LOAD_INDEX_NONE, 0u, 0u, 0u);
     }
+    if ((ctx->flags & ~(uint32_t)LP_PLAN_VALIDATION_FLAGS_KNOWN) != 0u) {
+        return lp_ld_fail(d, LITENPU_ERR_INVALID_ARG, 0u, LP_LOAD_INDEX_NONE,
+                          LP_LOAD_INDEX_NONE, 0u,
+                          (uint64_t)LP_PLAN_VALIDATION_FLAGS_KNOWN,
+                          (uint64_t)ctx->flags);
+    }
+    expected_geometry = ((ctx->flags & LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH) != 0u)
+                            ? NULL
+                            : &ctx->hw_geometry;
+    available_features = ctx->available_features;
     if (pkg_bytes < 8u) {
         return lp_ld_fail(d, LITENPU_ERR_PKG_TRUNCATED, 0u, LP_LOAD_INDEX_NONE,
                           LP_LOAD_INDEX_NONE, 0u, 8u, pkg_bytes);
@@ -1799,6 +1848,31 @@ int lp_ld_diag_pass(
                 }
             }
         }
+        if ((ctx->flags & LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG) != 0u) {
+            for (i = 0u; i < templates_size / (uint32_t)LP_HWD_BYTES; ++i) {
+                const uint8_t *desc = templates_raw + (size_t)i * LP_HWD_BYTES;
+                lp_hwd_eval_result_t eres;
+                int eval_rc = LP_HWD_RULE_ERR_EINVAL;
+                int mapped = lp_ld_eval_desc_full_ctx(desc, ctx, &eres, &eval_rc);
+                if (mapped != LITENPU_OK) {
+                    lp_ld_owner_step_t owner =
+                        lp_ld_owner_step_for_template(steps_raw, step_count,
+                                                      i * (uint32_t)LP_HWD_BYTES);
+                    uint64_t exp_val = 0ULL;
+                    uint64_t act_val = (uint64_t)eval_rc;
+                    if (mapped == LITENPU_ERR_HW_CAPS_MISMATCH) {
+                        exp_val = (uint64_t)eres.required_features;
+                        act_val = (uint64_t)ctx->available_features;
+                    }
+                    return lp_ld_fail(d, mapped, LP_SECTION_ID_TEMPLATES,
+                                      owner.found != 0 ? owner.step_index
+                                                       : LP_LOAD_INDEX_NONE,
+                                      i,
+                                      templates_off + (i * (uint32_t)LP_HWD_BYTES),
+                                      exp_val, act_val);
+                }
+            }
+        }
     }
     if (has_pipelined != 0) {
         return lp_ld_fail(d, LITENPU_ERR_UNSUPPORTED_OP, LP_SECTION_ID_STEPS,
@@ -1863,4 +1937,36 @@ int lp_ld_diag_pass(
                           required_features, available_features);
     }
     return LITENPU_OK;
+}
+
+int lp_ld_diag_pass_ctx(
+    const uint8_t                      *pkg,
+    uint32_t                            pkg_bytes,
+    const lp_plan_validation_context_t *ctx,
+    lp_load_diag_t                     *d)
+{
+    return lp_ld_diag_pass_ctx_impl(pkg, pkg_bytes, ctx, d);
+}
+
+int lp_ld_diag_pass(
+    const uint8_t          *pkg,
+    uint32_t                pkg_bytes,
+    const lp_hw_geometry_t *expected_geometry,
+    uint32_t                available_features,
+    lp_load_diag_t         *d)
+{
+    lp_plan_validation_context_t ctx;
+    uint8_t *p = (uint8_t *)&ctx;
+    size_t   n;
+
+    for (n = 0u; n < sizeof(ctx); ++n) {
+        p[n] = 0u;
+    }
+    ctx.available_features = available_features;
+    if (expected_geometry != NULL) {
+        ctx.hw_geometry = *expected_geometry;
+    } else {
+        ctx.flags |= LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH;
+    }
+    return lp_ld_diag_pass_ctx_impl(pkg, pkg_bytes, &ctx, d);
 }

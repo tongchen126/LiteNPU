@@ -441,15 +441,70 @@ static inline uint64_t lp_hw_geometry_compute_hash(const lp_hw_geometry_t *geom)
 /* Validator / Static Partial-Order Dispatch Skeleton APIs (Phase 3A prototypes only) ----------- */
 
 /*
- * Validate a complete v6 package (header, directory/TLV bounds/alignment/overlaps,
- * section CRC/hash, single-plan cardinality, plan payload counts/bounds, closed enums,
- * waits, access-conflict closure, tile_loop schema/copy/stage conflicts,
- * template_count total 64B-template semantics and per-step template consistency, real
- * HWTileDesc relocation template rules, geometry hash/fields, features).
+ * Explicit internal validation context for production runtime package loading.
+ *
+ * `hw_geometry` carries device-derived tile_m/tile_n/tile_k/simd_k/lanes_n and
+ * `dma_bus_width` (evaluator `dma_bytes = dma_bus_width / 8`), and is matched
+ * field-by-field against the package header geometry unless the low-level
+ * compatibility flag `LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH` is set.
+ * `available_features` is the effective device feature mask (typically
+ * `core_caps.feature_mask & device_info.feature_mask`), `dtype_mask` is the
+ * device DTYPE_MASK, and `onchip_bytes` is the real per-core on-chip capacity.
+ *
+ * When `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG` is set, every 64-byte
+ * template descriptor (TILE and pseudo-descriptor ops) is evaluated with the
+ * generated contract evaluator `lp_hwd_eval_desc_ex(..., LP_HWD_EVAL_FLAG_CHECK_CONFIG)`.
+ * Deterministic error mapping from the generated evaluator:
+ *   - `LP_HWD_RULE_ERR_EACCES` (on-chip capacity/overflow) -> `LITENPU_ERR_ARENA_TOO_SMALL`;
+ *   - missing descriptor-required feature bit -> `LITENPU_ERR_HW_CAPS_MISMATCH`;
+ *   - any other descriptor/config/span/dtype/raw-space failure (EINVAL) ->
+ *     `LITENPU_ERR_BAD_PACKAGE`.
+ */
+#define LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG       (1u << 0)
+/* Low-level legacy compatibility only (keeps null expected-geometry behavior). */
+#define LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH   (1u << 1)
+#define LP_PLAN_VALIDATION_FLAGS_KNOWN                  \
+    (LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG |        \
+     LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH)
+
+typedef struct {
+    lp_hw_geometry_t hw_geometry;
+    uint32_t         available_features;
+    uint32_t         dtype_mask;
+    uint64_t         onchip_bytes;
+    uint32_t         flags;
+    uint32_t         reserved0;
+} lp_plan_validation_context_t;
+
+/*
+ * Validate a complete v6 package with an explicit device validation context
+ * (header, directory/TLV bounds/alignment/overlaps, section CRC/hash,
+ * single-plan cardinality, plan payload counts/bounds, closed enums, waits,
+ * access-conflict closure, tile_loop schema/copy/stage conflicts,
+ * template_count total 64B-template semantics and per-step template consistency,
+ * real HWTileDesc relocation template rules, geometry hash/fields, features,
+ * and optional full-config generated descriptor validation per the context
+ * flags above).
  * Returns deterministic `LITENPU_OK` or negative `LITENPU_ERR_*`. A schema-valid
  * package containing active `tile_loop.pipe_depth > 0` is rejected with
  * `LITENPU_ERR_UNSUPPORTED_OP` on frozen HW ABI v3 (schema errors remain
  * `LITENPU_ERR_BAD_PLAN`).
+ */
+int lp_plan_validate_v6_package_ctx(
+    const void                        *pkg_data,
+    uint32_t                           pkg_bytes,
+    const lp_plan_validation_context_t *ctx);
+
+/*
+ * Low-level structural-only compatibility entry point (INTERNAL / NON-PRODUCTION).
+ *
+ * Keeps the frozen Phase 3A schema/relocation/template-opcode/geometry/features
+ * validation and intentionally does NOT run the generated full-config
+ * HWTileDesc rule evaluator over template descriptors (low-level fixtures rely
+ * on this structural behavior). Production runtime model loading MUST use
+ * `lp_plan_validate_v6_package_ctx()` (and `lp_pkg_load_and_validate_ctx()`)
+ * with `LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG` and real device caps.
+ * Returns deterministic `LITENPU_OK` or negative `LITENPU_ERR_*`.
  */
 int lp_plan_validate_v6_package(
     const void             *pkg_data,

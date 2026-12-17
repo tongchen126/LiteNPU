@@ -72,7 +72,7 @@ static void print_usage(const char *prog)
         "  --iters <N>       Timed iterations reusing samples round-robin (default: 0 = sweep once)\n"
         "  --warmup <M>      Warmup iterations before timing (default: 0, or 1 if --iters > 0)\n"
         "  --async           Use `litenpu_session_run_async` + `litenpu_session_wait` pipelining\n"
-        "  --group-wait      Use `LITENPU_BATCH_FLAG_SPREAD | LITENPU_BATCH_FLAG_GROUP_WAIT`\n"
+        "  --group-wait      Use `LITENPU_BATCH_FLAG_GROUP_WAIT`\n"
         "  --verify-only     Skip warmup/perf loop and verify all samples 0-ULP\n"
         "  --perf-only       Pre-fill inputs once before timed loop and skip ULP checks\n"
         "  --strict-hw       Reject models requiring CPU fallback (`LITENPU_FALLBACK_DISABLED`)\n"
@@ -615,7 +615,7 @@ drain_async:
 
     if (group_wait || chunk_n > 1u) {
         uint32_t flags = group_wait
-            ? (LITENPU_BATCH_FLAG_SPREAD | LITENPU_BATCH_FLAG_GROUP_WAIT)
+            ? LITENPU_BATCH_FLAG_GROUP_WAIT
             : 0u;
         return litenpu_session_run_batch(sess, batch_items, chunk_n, flags, stats_out);
     }

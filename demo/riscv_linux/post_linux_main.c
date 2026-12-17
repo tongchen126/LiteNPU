@@ -1268,7 +1268,7 @@ static int run_post_perf(
     memset(&bstats, 0, sizeof(bstats));
     rc = litenpu_session_run_batch(
         pm.sess, items, batch,
-        LITENPU_BATCH_FLAG_SPREAD | LITENPU_BATCH_FLAG_GROUP_WAIT,
+        LITENPU_BATCH_FLAG_GROUP_WAIT,
         &bstats
     );
     if (rc != LITENPU_OK) {
@@ -1296,7 +1296,7 @@ static int run_post_perf(
         t_a = now_monotonic_us();
         rc = litenpu_session_run_batch(
             pm.sess, items, batch,
-            LITENPU_BATCH_FLAG_SPREAD | LITENPU_BATCH_FLAG_GROUP_WAIT,
+            LITENPU_BATCH_FLAG_GROUP_WAIT,
             &bstats
         );
         t_b = now_monotonic_us();

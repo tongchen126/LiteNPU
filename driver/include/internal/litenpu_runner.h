@@ -124,8 +124,10 @@ typedef struct litenpu_runner litenpu_runner_t;
 typedef litenpu_op_t litenpu_op_type_t;
 
 #define LITENPU_RUNNER_MAX_ARENA_SLOTS      8u
+#define LITENPU_RUNNER_BATCH_MAX_ITEMS      4u
 #define LITENPU_RUNNER_FLAG_DMA_COHERENT_IO (1u << 0)
 #define LITENPU_BATCH_FLAG_DMA_COHERENT_IO  LITENPU_RUNNER_FLAG_DMA_COHERENT_IO
+/* Reserved/removed SPREAD bit (UAPI v3): explicitly rejected with UNSUPPORTED_OP. */
 #define LITENPU_BATCH_FLAG_SPREAD           (1u << 1)
 #define LITENPU_BATCH_FLAG_GROUP_WAIT       (1u << 2)
 
@@ -204,10 +206,10 @@ int      litenpu_runner_run_multi(
  * and synchronous-fallback paths (`sess_run_locked`). Accepts
  * `LITENPU_RUNNER_FLAG_DMA_COHERENT_IO` (skip per-frame external output-BO
  * publish sync while preserving required internal workspace staging/boundary
- * sync) and `LITENPU_RUNNER_FLAG_GROUP_WAIT` (serial sync wait); rejects
- * `SPREAD` with `LITENPU_ERR_UNSUPPORTED_OP` and unknown bits with
- * `LITENPU_ERR_INVALID_ARG` before any mutation. `stats_out` is zeroed on
- * entry/failure.
+ * sync) and `LITENPU_RUNNER_FLAG_GROUP_WAIT` (deterministic serial group wait
+ * on direct/non-kernel paths); rejects the reserved/removed `SPREAD` bit with
+ * `LITENPU_ERR_UNSUPPORTED_OP` and unknown bits with `LITENPU_ERR_INVALID_ARG`
+ * before any mutation. `stats_out` is zeroed on entry/failure.
  */
 int      litenpu_runner_run_multi_flags(
     litenpu_runner_t          *runner,
@@ -252,6 +254,51 @@ int      litenpu_runner_prepare_async(
     uint32_t                   num_outputs,
     uint32_t                   flags,
     litenpu_runner_async_t    *req_out);
+
+/*
+ * Internal kernel-graph cache helpers used by the session batch kernel path.
+ * `commit_active` transfers a handle created on `runner->active_graph` (e.g. by
+ * `litenpu_sched_ensure_kernel_graph`) into the runner's active cache entry.
+ * `invalidate_active` destroys and zeroes the active graph handle/cache entry
+ * exactly once after a stale-handle submit failure.
+ */
+void     litenpu_runner_kernel_graph_commit_active(litenpu_runner_t *runner);
+void     litenpu_runner_kernel_graph_commit_prepared(
+    litenpu_runner_t          *runner,
+    const litenpu_cmd_graph_t *graph);
+void     litenpu_runner_kernel_graph_invalidate_active(litenpu_runner_t *runner);
+
+/*
+ * Kernel-batch group submission helpers (pure-HW single-segment kernel runners).
+ * Up to `litenpu_runner_batch_capacity()` items may be prepared into distinct
+ * per-item workspace slices / binding tables sharing one cached kernel graph
+ * handle, submitted together with one `submit_batch_ext` call and waited with
+ * one group fence, then finished (per-item output extraction/unpin) in order.
+ * Returns capacity 1 when batch preparation is not applicable.
+ */
+uint32_t litenpu_runner_batch_capacity(const litenpu_runner_t *runner);
+int      litenpu_runner_prepare_batch_item(
+    litenpu_runner_t          *runner,
+    uint32_t                   slot_idx,
+    const litenpu_runner_in_t *inputs,
+    uint32_t                   num_inputs,
+    litenpu_runner_out_t      *outputs,
+    uint32_t                   num_outputs,
+    uint32_t                   flags,
+    litenpu_runner_async_t    *req_out);
+int      litenpu_runner_finish_batch_item(
+    litenpu_runner_t    *runner,
+    uint32_t             slot_idx,
+    uint64_t             hw_cyc,
+    uint64_t             stl_cyc,
+    litenpu_run_stats_t *stats_out);
+void     litenpu_runner_abort_batch_all(litenpu_runner_t *runner);
+
+/*
+ * Abort a prepared-but-never-submitted async request (`prepare_only` batch path)
+ * after an error before submission, releasing its BO pins and clearing active state.
+ */
+void     litenpu_runner_abort_prepared_async(litenpu_runner_t *runner);
 
 int      litenpu_runner_finish_async(
     litenpu_runner_t       *runner,

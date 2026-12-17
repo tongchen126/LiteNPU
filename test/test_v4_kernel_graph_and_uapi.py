@@ -27,6 +27,7 @@ Skips cleanly when no C compiler (or no ASAN/UBSAN runtime) is available.
 
 from __future__ import annotations
 
+import errno
 import os
 from pathlib import Path
 import shlex
@@ -36,6 +37,8 @@ import tempfile
 import unittest
 
 from litenpu.common import get_build_dir
+from litenpu.compiler import _contract_gen as cap_gen
+from litenpu.compiler import _hw_desc_contract_gen as hwd
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 KDIR = REPO_ROOT / "driver" / "kernel"
@@ -55,6 +58,8 @@ UAPI_SIZES = {
     "npu_ioc_bo_dmabuf": 16,
     "npu_graph_reloc": 16,
     "npu_ioc_graph_create": 40,
+    "npu_graph_reloc_v2": 24,
+    "npu_ioc_graph_create_v2": 56,
     "npu_ioc_graph_destroy": 8,
     "npu_space_binding": 24,
     "npu_ioc_submit": 32,
@@ -74,6 +79,7 @@ UAPI_IOCTLS = {
     "NPU_IOC_BO_EXPORT_DMABUF": (_IOC_READ | _IOC_WRITE, 0x15, "npu_ioc_bo_dmabuf"),
     "NPU_IOC_GRAPH_CREATE": (_IOC_READ | _IOC_WRITE, 0x20, "npu_ioc_graph_create"),
     "NPU_IOC_GRAPH_DESTROY": (_IOC_WRITE, 0x21, "npu_ioc_graph_destroy"),
+    "NPU_IOC_GRAPH_CREATE_V2": (_IOC_READ | _IOC_WRITE, 0x22, "npu_ioc_graph_create_v2"),
     "NPU_IOC_SUBMIT": (_IOC_READ | _IOC_WRITE, 0x30, "npu_ioc_submit"),
     "NPU_IOC_SUBMIT_BATCH": (_IOC_READ | _IOC_WRITE, 0x31, "npu_ioc_submit_batch"),
     "NPU_IOC_WAIT": (_IOC_READ | _IOC_WRITE, 0x32, "npu_ioc_wait"),
@@ -84,7 +90,7 @@ SHIM_HEADERS = (
     "slab sched mm uaccess mutex version poll platform_device pci overflow module ktime idr fs "
     "dma-mapping debugfs atomic wait srcu spinlock smp seq_file of_reserved_mem of_irq of "
     "of_address list kref jiffies io interrupt device cdev bitops "
-    "completion delay highmem kernel scatterlist vmalloc xarray"
+    "completion delay highmem kernel scatterlist vmalloc xarray string"
 ).split()
 
 KSHIM_H = r'''/* Host-side shim of the tiny subset of the Linux kernel API used by driver/kernel/. */
@@ -167,13 +173,75 @@ static inline void *ERR_PTR(long e) { return (void *)e; }
 #define cond_resched() do { } while (0)
 
 /* mem ----------------------------------------------------------------------------------------- */
-static inline void *kzalloc(size_t n, gfp_t f) { (void)f; return calloc(1, n ? n : 1); }
-static inline void *kmalloc(size_t n, gfp_t f) { (void)f; return malloc(n ? n : 1); }
-static inline void *kcalloc(size_t n, size_t s, gfp_t f) { (void)f; return calloc(n ? n : 1, s ? s : 1); }
-static inline void *kvzalloc(size_t n, gfp_t f) { (void)f; return calloc(1, n ? n : 1); }
-static inline void *kvcalloc(size_t n, size_t s, gfp_t f) { (void)f; return calloc(n ? n : 1, s ? s : 1); }
-static inline void kfree(const void *p) { free((void *)p); }
-static inline void kvfree(const void *p) { free((void *)p); }
+#ifdef KSHIM_ALLOC_COUNTERS
+/* Opt-in (`-DKSHIM_ALLOC_COUNTERS`) allocation instrumentation for W5a-I host probes. */
+static unsigned long kshim_alloc_calls __attribute__((unused));
+static unsigned long kshim_free_calls __attribute__((unused));
+static unsigned long kshim_alloc_bytes __attribute__((unused));
+static unsigned long kshim_alloc_attempts __attribute__((unused));
+static int kshim_alloc_fail_at __attribute__((unused));
+static inline void kshim_alloc_reset(void)
+{
+	kshim_alloc_calls = 0u;
+	kshim_free_calls = 0u;
+	kshim_alloc_bytes = 0u;
+	kshim_alloc_attempts = 0u;
+	kshim_alloc_fail_at = 0;
+}
+static inline void *kshim_alloc_note(void *p, size_t n)
+{
+	kshim_alloc_attempts++;
+	if (kshim_alloc_fail_at > 0 &&
+	    kshim_alloc_attempts == (unsigned long)kshim_alloc_fail_at) {
+		if (p)
+			free(p);
+		return NULL;
+	}
+	if (p) {
+		kshim_alloc_calls++;
+		kshim_alloc_bytes += (unsigned long)n;
+	}
+	return p;
+}
+static inline void kshim_free_note(const void *p)
+{
+	if (p)
+		kshim_free_calls++;
+}
+#else
+#define kshim_alloc_reset() do { } while (0)
+#define kshim_alloc_note(p, n) (p)
+#define kshim_free_note(p) do { (void)(p); } while (0)
+#endif
+static inline void *kzalloc(size_t n, gfp_t f)
+{
+	(void)f;
+	return kshim_alloc_note(calloc(1, n ? n : 1), n ? n : 1);
+}
+static inline void *kmalloc(size_t n, gfp_t f)
+{
+	(void)f;
+	return kshim_alloc_note(malloc(n ? n : 1), n ? n : 1);
+}
+static inline void *kcalloc(size_t n, size_t s, gfp_t f)
+{
+	(void)f;
+	return kshim_alloc_note(calloc(n ? n : 1, s ? s : 1),
+				(n ? n : 1) * (s ? s : 1));
+}
+static inline void *kvzalloc(size_t n, gfp_t f)
+{
+	(void)f;
+	return kshim_alloc_note(calloc(1, n ? n : 1), n ? n : 1);
+}
+static inline void *kvcalloc(size_t n, size_t s, gfp_t f)
+{
+	(void)f;
+	return kshim_alloc_note(calloc(n ? n : 1, s ? s : 1),
+				(n ? n : 1) * (s ? s : 1));
+}
+static inline void kfree(const void *p) { kshim_free_note(p); free((void *)p); }
+static inline void kvfree(const void *p) { kshim_free_note(p); free((void *)p); }
 static inline size_t strscpy(char *d, const char *s, size_t n) { snprintf(d, n, "%s", s); return strlen(d); }
 static inline unsigned long copy_from_user(void *to, const void *from, unsigned long n) { memcpy(to, from, n); return 0; }
 static inline unsigned long copy_to_user(void *to, const void *from, unsigned long n) { memcpy(to, from, n); return 0; }
@@ -561,52 +629,100 @@ static int g_fail;
 	if (cond) printf("PASS %s\n", name); \
 	else { printf("FAIL %s\n", name); g_fail++; } } while (0)
 
+#define ND_DTYPE_MASK ((1u << LITENPU_DTYPE_INT8) | (1u << LITENPU_DTYPE_UINT8) | \
+		       (1u << LITENPU_DTYPE_INT4) | (1u << LITENPU_DTYPE_UINT4))
+
 static struct npu_dev *mk_nd(u32 dma_b)
 {
 	struct npu_dev *nd = calloc(1, sizeof(*nd));
-	nd->tile_m = 16; nd->tile_n = 10; nd->tile_k = 16;
+	nd->tile_m = 16u; nd->tile_n = 16u; nd->tile_k = 16u;
+	nd->simd_k = 8u; nd->lanes_n = 8u;
 	nd->dma_bytes = dma_b;
 	nd->feature_mask_any = 0xFu;
-	nd->onchip_per_core_bytes = 0x10000;
+	nd->dtype_mask = ND_DTYPE_MASK;
+	nd->onchip_per_core_bytes = 0x10000ULL;
 	return nd;
+}
+
+static u64 al(u64 v, u64 a) { return ((v + a - 1ULL) / a) * a; }
+
+static u32 win_cfg(u32 kh, u32 kw, u32 sh, u32 sw, u32 dh, u32 dw, u32 aux)
+{
+	return litenpu_pack_window_cfg_word((u8)kh, (u8)kw, (u8)sh, (u8)sw,
+					    (u8)dh, (u8)dw, (u8)aux);
+}
+
+static u32 w15_full(u32 in, u32 w, u32 epi, u32 out, u32 in2, u32 lut,
+		    u32 irq_fence, u32 op_space, u32 opcode)
+{
+	return litenpu_pack_addr_space_cfg((u8)in, (u8)w, (u8)epi, (u8)out,
+					   (u8)in2, (u8)lut, (u8)irq_fence,
+					   (u8)op_space, (u8)opcode);
 }
 
 static u32 w15(u32 in, u32 w, u32 epi, u32 out, u32 in2, u32 lut)
 {
-	return (in << LITENPU_W15_IN_SPACE_SHIFT) | (w << LITENPU_W15_WEIGHT_SPACE_SHIFT) |
-	       (epi << LITENPU_W15_EPI_SPACE_SHIFT) | (out << LITENPU_W15_OUT_SPACE_SHIFT) |
-	       (in2 << LITENPU_W15_IN2_SPACE_SHIFT) | (lut << LITENPU_W15_LUT_SPACE_SHIFT);
+	return w15_full(in, w, epi, out, in2, lut, 0u, 0u, 0u);
 }
 
 /* Distinct spaces per role so each span is observable in g->min_space_bytes[]. */
+#define SP_RAW 0u
 #define SP_W 1u
 #define SP_ARENA 2u
 #define SP_IN 3u
 #define SP_OUT 4u
 #define SP_EPI 5u
 #define SP_IN2 6u
+#define SP_ONCHIP 7u
 
 static void base_desc(litenpu_hw_tile_desc_t *d, u32 op, u32 extra_flags)
 {
 	memset(d, 0, sizeof(*d));
-	d->flags = (op << LITENPU_FLAG_OP_MODE_SHIFT) |
-		   (LITENPU_DTYPE_INT8 << LITENPU_FLAG_IN_DTYPE_SHIFT) |
-		   (LITENPU_DTYPE_INT8 << LITENPU_FLAG_W_DTYPE_SHIFT) |
-		   (LITENPU_DTYPE_INT8 << LITENPU_FLAG_OUT_DTYPE_SHIFT) | extra_flags;
+	d->flags = litenpu_pack_flags_word(false, false, false, (u8)op,
+					   LITENPU_DTYPE_INT8, LITENPU_DTYPE_INT8,
+					   0u, LITENPU_DTYPE_INT8,
+					   false, false, false, false) | extra_flags;
 	d->addr_space_cfg = w15(SP_IN, SP_W, SP_EPI, SP_OUT, SP_IN2, SP_IN2);
-	d->in_row_stride = 64;
-	d->out_row_stride = 64;
-	d->k_len = 16;
+	d->in_row_stride = 64u;
+	d->out_row_stride = 64u;
+	d->k_len = 16u;
 }
 
-static int run(struct npu_dev *nd, litenpu_hw_tile_desc_t *d, struct npu_graph *g)
+static void parity_print(const char *name, const struct npu_dev *nd,
+			 const litenpu_hw_tile_desc_t *d, int rc,
+			 const struct npu_graph *g, u32 feats)
 {
-	u32 feats = 0;
-	memset(g, 0, sizeof(*g));
-	return npu_validate_and_account_desc(nd, g, d, &feats);
+	u32 w[16];
+	int i;
+
+	memcpy(w, d, sizeof(w));
+	printf("PARITY %s rc=%d feats=%u mask=%u min=%llu,%llu,%llu,%llu,%llu,%llu words=",
+	       name, rc, feats, g->used_space_mask,
+	       (unsigned long long)g->min_space_bytes[1],
+	       (unsigned long long)g->min_space_bytes[2],
+	       (unsigned long long)g->min_space_bytes[3],
+	       (unsigned long long)g->min_space_bytes[4],
+	       (unsigned long long)g->min_space_bytes[5],
+	       (unsigned long long)g->min_space_bytes[6]);
+	for (i = 0; i < 16; ++i)
+		printf("%08x%s", w[i], i == 15 ? "" : ",");
+	printf(" geom=%u,%u,%u,%u,%u,%u featmask=%u dtmask=%u onchip=%llu\n",
+	       nd->tile_m, nd->tile_n, nd->tile_k, nd->simd_k, nd->lanes_n,
+	       nd->dma_bytes, nd->feature_mask_any, nd->dtype_mask,
+	       (unsigned long long)nd->onchip_per_core_bytes);
 }
 
-static u64 al(u64 v, u64 a) { return ((v + a - 1) / a) * a; }
+static int run_case(const char *name, struct npu_dev *nd,
+		    const litenpu_hw_tile_desc_t *d, struct npu_graph *g)
+{
+	u32 feats = 0u;
+	int rc;
+
+	memset(g, 0, sizeof(*g));
+	rc = npu_validate_and_account_desc(nd, g, d, &feats);
+	parity_print(name, nd, d, rc, g, feats);
+	return rc;
+}
 
 int main(int argc, char **argv)
 {
@@ -614,30 +730,83 @@ int main(int argc, char **argv)
 	struct npu_dev *nd = mk_nd(dma_b);
 	struct npu_graph *g = calloc(1, sizeof(*g));
 	litenpu_hw_tile_desc_t d;
-	int rc;
-	char nm[96];
+	u32 row_bytes = dma_b;
+	u32 stream_stride = 4u * dma_b;
+	u32 spatial_stride = (u32)al(16u, dma_b);
+	u32 im2col_stride = (u32)al(48u, dma_b);
+	u32 rc;
+	char nm[128];
 
-	/* --- spatial_im2col: c_blks * tk must fit in in_row_stride --------------------------- */
+	/* --- generated evaluator policy: pseudo descriptors validated structurally -------- */
+	base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_ACCUM_OUT);
+	litenpu_hw_desc_make_set_base(&d, (u8)LITENPU_SPACE_ARENA, 0x1000ULL, false);
+	rc = run_case("op_set_base_desc_ok", nd, &d, g);
+	CHECK("op_set_base_desc_ok", rc == 0);
+
+	litenpu_hw_desc_make_nop_fence(&d, false);
+	rc = run_case("op_nop_fence_desc_ok", nd, &d, g);
+	CHECK("op_nop_fence_desc_ok", rc == 0);
+
+	base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_ACCUM_OUT);
+	d.addr_space_cfg = w15_full(SP_IN, SP_W, SP_EPI, SP_OUT, SP_IN2, SP_IN2,
+				    0u, 0u, 7u);
+	rc = run_case("unknown_opcode_rejected", nd, &d, g);
+	CHECK("unknown_opcode_rejected", rc == -EINVAL);
+
+	/* --- spatial_im2col: c_blks * tk must fit in in_row_stride and full config -------- */
 	nd->feature_mask_any = 0xFu;
 	base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_SPATIAL_IM2COL | LITENPU_FLAG_ACCUM_OUT);
 	d.spatial_cfg = (4u << 16) | 4u;   /* in_h=4 in_w=4 */
 	d.in2_base = 3u;                    /* c_blks=3 -> 48 B of tiles per pixel */
-	d.in_row_stride = 32;               /* < 48: RTL would DMA far past in_span */
-	rc = run(nd, &d, g);
+	d.in_row_stride = 32u;              /* < 48: RTL would DMA far past in_span */
+	d.k_len = 48u;                      /* kh=kw=1, c_blks=3, tk=16 */
+	d.window_cfg = win_cfg(1u, 1u, 1u, 1u, 1u, 1u, 0u);
+	d.tile_coord = (2u << 16);          /* out_w=2, oh_start=0 */
+	rc = run_case("im2col_cblks_x_tk_gt_stride", nd, &d, g);
 	CHECK("im2col_c_blks_x_tk_gt_stride_rejected", rc == -EINVAL);
-	d.in_row_stride = 48;
-	rc = run(nd, &d, g);
-	CHECK("im2col_c_blks_x_tk_eq_stride_accepted", rc == 0 && g->min_space_bytes[SP_IN] == 4ull * 4 * 48);
-	d.in_row_stride = 47;
-	CHECK("im2col_stride_just_below_rejected", run(nd, &d, g) == -EINVAL);
+	d.in_row_stride = im2col_stride;
+	rc = run_case("im2col_cblks_x_tk_eq_stride", nd, &d, g);
+	CHECK("im2col_c_blks_x_tk_eq_stride_accepted",
+	      rc == 0 && g->min_space_bytes[SP_IN] == 4ull * 4 * im2col_stride);
+	d.in_row_stride = im2col_stride - 1u;
+	rc = run_case("im2col_stride_just_below", nd, &d, g);
+	CHECK("im2col_stride_just_below_rejected", rc == -EINVAL);
 	d.in2_base = 0x10000u | 3u;         /* high half is ow_start, must not widen c_blks */
-	d.in_row_stride = 48;
-	CHECK("im2col_ow_start_ignored", run(nd, &d, g) == 0);
+	d.in_row_stride = im2col_stride;
+	rc = run_case("im2col_ow_start_ignored", nd, &d, g);
+	CHECK("im2col_ow_start_ignored", rc == 0);
+
+	/* Full-config spatial negatives. */
+	d.in2_base = 3u;
+	d.in_row_stride = im2col_stride + 1u;
+	rc = run_case("spatial_stride_unaligned", nd, &d, g);
+	CHECK("spatial_stride_dma_unaligned_rejected", rc == -EINVAL);
+	d.in_row_stride = im2col_stride;
+	d.k_len = 64u;
+	rc = run_case("spatial_k_len_mismatch", nd, &d, g);
+	CHECK("spatial_k_len_mismatch_rejected", rc == -EINVAL);
+	d.k_len = 48u;
+	d.tile_coord = 0u;
+	rc = run_case("spatial_out_w_zero", nd, &d, g);
+	CHECK("spatial_out_w_zero_rejected", rc == -EINVAL);
+	d.tile_coord = (2u << 16);
+	d.in2_base = (2u << 16) | 3u;       /* ow_start=2 >= out_w=2 */
+	rc = run_case("spatial_ow_start_oob", nd, &d, g);
+	CHECK("spatial_ow_start_oob_rejected", rc == -EINVAL);
+	d.in2_base = 3u;
+	d.window_cfg = win_cfg(1u, 1u, 1u, 1u, 1u, 1u, 1u);
+	rc = run_case("spatial_aux_bit0", nd, &d, g);
+	CHECK("spatial_aux_bit0_rejected", rc == -EINVAL);
+	d.window_cfg = win_cfg(0u, 1u, 1u, 1u, 1u, 1u, 0u);
+	rc = run_case("spatial_window_kh_zero", nd, &d, g);
+	CHECK("spatial_window_kh_zero_rejected", rc == -EINVAL);
 
 	/* --- GEMM epilogue is ALIGN(12*tn, dma_b) regardless of per_channel ------------------- */
 	for (int pc = 0; pc < 2; ++pc) {
-		base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_ACCUM_OUT | (pc ? LITENPU_FLAG_PER_CHANNEL : 0));
-		rc = run(nd, &d, g);
+		base_desc(&d, LITENPU_HW_OP_GEMM,
+			  LITENPU_FLAG_ACCUM_OUT | (pc ? LITENPU_FLAG_PER_CHANNEL : 0u));
+		snprintf(nm, sizeof nm, "gemm_epi_pc%d", pc);
+		rc = run_case(nm, nd, &d, g);
 		snprintf(nm, sizeof nm, "gemm_epi_span_pc%d", pc);
 		CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] == al(12ull * nd->tile_n, dma_b));
 	}
@@ -648,49 +817,122 @@ int main(int argc, char **argv)
 		for (int i = 0; i < 3; ++i) {
 			base_desc(&d, ops[i], LITENPU_FLAG_ACCUM_OUT);
 			d.spatial_cfg = (4u << 16) | 4u;
-			d.window_cfg = (3u << 28) | (3u << 24);
-			d.in_row_stride = 16;
-			rc = run(nd, &d, g);
+			d.window_cfg = win_cfg(3u, 3u, 1u, 1u, 1u, 1u, 0u);
+			d.in_row_stride = spatial_stride;
+			d.tile_coord = (2u << 16);
+			snprintf(nm, sizeof nm, "spatial_op%u", ops[i]);
+			rc = run_case(nm, nd, &d, g);
 			snprintf(nm, sizeof nm, "spatial_op%u_epi_span", ops[i]);
 			CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] == al(12ull * nd->tile_n, dma_b));
 		}
+		/* MAXPOOL bypass skips the epilogue operand entirely. */
+		base_desc(&d, LITENPU_HW_OP_MAXPOOL, LITENPU_FLAG_ACCUM_OUT);
+		d.spatial_cfg = (4u << 16) | 4u;
+		d.window_cfg = win_cfg(3u, 3u, 1u, 1u, 1u, 1u, LITENPU_SPATIAL_AUX_POOL_BYPASS);
+		d.in_row_stride = spatial_stride;
+		d.tile_coord = (2u << 16);
+		rc = run_case("maxpool_bypass", nd, &d, g);
+		CHECK("maxpool_bypass_skips_epi",
+		      rc == 0 && g->min_space_bytes[SP_EPI] == 0 &&
+		      (g->used_space_mask & (1u << SP_EPI)) == 0u);
+
+		/* DW_CONV spatial config / DMA stride negatives. */
+		base_desc(&d, LITENPU_HW_OP_DW_CONV, LITENPU_FLAG_ACCUM_OUT);
+		d.spatial_cfg = (4u << 16) | 4u;
+		d.window_cfg = win_cfg(3u, 3u, 1u, 1u, 1u, 1u, 2u);
+		d.in_row_stride = spatial_stride;
+		d.tile_coord = (2u << 16);
+		rc = run_case("dw_aux_spatial_config", nd, &d, g);
+		CHECK("dw_aux_spatial_config_rejected", rc == -EINVAL);
+		d.window_cfg = win_cfg(3u, 3u, 1u, 1u, 1u, 1u, 0u);
+		d.in_row_stride = spatial_stride + 1u;
+		rc = run_case("dw_stride_unaligned", nd, &d, g);
+		CHECK("dw_stride_dma_unaligned_rejected", rc == -EINVAL);
 	}
 
-	/* --- ELEMWISE ADD/MUL (no fused LUT): ALIGN(24, dma_b) ------------------------------- */
+	/* --- ELEMWISE ADD/MUL: ALIGN(24, dma_b), optional fused LUT extension ----------------- */
 	{
 		u32 ops[2] = { LITENPU_HW_OP_ELEMWISE_ADD, LITENPU_HW_OP_ELEMWISE_MUL };
 		for (int i = 0; i < 2; ++i) {
-			base_desc(&d, ops[i], 0);
+			base_desc(&d, ops[i], 0u);
 			d.spatial_cfg = 2u;
-			d.in2_stride = 64;
-			rc = run(nd, &d, g);
+			d.k_len = row_bytes;
+			d.in_row_stride = stream_stride;
+			d.out_row_stride = stream_stride;
+			d.in2_stride = stream_stride;
+			snprintf(nm, sizeof nm, "elemwise_op%u", ops[i]);
+			rc = run_case(nm, nd, &d, g);
 			snprintf(nm, sizeof nm, "elemwise_op%u_epi_span", ops[i]);
-			CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] >= al(24, dma_b) &&
-				  g->min_space_bytes[SP_EPI] == al(24, dma_b));
+			CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] == al(24, dma_b));
 		}
+		base_desc(&d, LITENPU_HW_OP_ELEMWISE_ADD, LITENPU_FLAG_FUSED_LUT);
+		d.spatial_cfg = 2u;
+		d.k_len = row_bytes;
+		d.in_row_stride = stream_stride;
+		d.out_row_stride = stream_stride;
+		d.in2_stride = stream_stride;
+		rc = run_case("elemwise_fused_lut", nd, &d, g);
+		CHECK("elemwise_fused_lut_epi_span",
+		      rc == 0 && g->min_space_bytes[SP_EPI] == 320ull);
 	}
+
+	/* --- LUT_ACT and non-DMA-aligned row_bytes negative ----------------------------------- */
+	base_desc(&d, LITENPU_HW_OP_LUT_ACT, 0u);
+	d.spatial_cfg = 2u;
+	d.k_len = row_bytes;
+	d.in_row_stride = stream_stride;
+	d.out_row_stride = stream_stride;
+	d.in2_stride = 64u;
+	rc = run_case("lut_act", nd, &d, g);
+	CHECK("lut_act_ok", rc == 0 && g->min_space_bytes[SP_IN2] == 64ull + 256ull);
+	d.k_len = row_bytes + 1u;
+	rc = run_case("lut_act_unaligned", nd, &d, g);
+	CHECK("lut_act_row_bytes_unaligned_rejected", rc == -EINVAL);
 
 	/* --- BMM_DYN: per_channel==0 -> ALIGN(16), per_channel==1 -> ALIGN(12*tn) ------------ */
 	for (int pc = 0; pc < 2; ++pc) {
-		base_desc(&d, LITENPU_HW_OP_BMM_DYN, LITENPU_FLAG_ACCUM_OUT | (pc ? LITENPU_FLAG_PER_CHANNEL : 0));
-		d.in2_stride = 64;
-		rc = run(nd, &d, g);
+		base_desc(&d, LITENPU_HW_OP_BMM_DYN,
+			  LITENPU_FLAG_ACCUM_OUT | (pc ? LITENPU_FLAG_PER_CHANNEL : 0u));
+		d.in2_stride = stream_stride;
+		d.k_len = 16u;
+		d.spatial_cfg = 0u;
+		d.tile_coord = 5u;
+		snprintf(nm, sizeof nm, "bmm_pc%d", pc);
+		rc = run_case(nm, nd, &d, g);
 		snprintf(nm, sizeof nm, "bmm_epi_span_pc%d", pc);
 		CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] ==
 				     (pc ? al(12ull * nd->tile_n, dma_b) : al(16, dma_b)));
 	}
+	base_desc(&d, LITENPU_HW_OP_BMM_DYN,
+		  LITENPU_FLAG_ACCUM_OUT | LITENPU_FLAG_MODIFIER);
+	d.in2_stride = stream_stride;
+	d.k_len = 16u;
+	d.spatial_cfg = 0u;
+	d.tile_coord = 5u;
+	rc = run_case("bmm_modifier", nd, &d, g);
+	CHECK("bmm_modifier_epi_span",
+	      rc == 0 && g->min_space_bytes[SP_EPI] == al(16, dma_b));
 
-	/* --- GATHER_ROWS: index words fetched in whole beats --------------------------------- */
+	/* --- GATHER_ROWS: index words fetched in whole beats; DMA-aligned config -------------- */
 	nd->feature_mask_any = 0xFu;
-	base_desc(&d, LITENPU_HW_OP_DMA_2D_OP, 0);
-	d.window_cfg = LITENPU_DMA_OP_GATHER_ROWS;
+	base_desc(&d, LITENPU_HW_OP_DMA_2D_OP, 0u);
+	d.window_cfg = win_cfg(0u, 0u, 1u, 1u, 1u, 1u, LITENPU_DMA_OP_GATHER_ROWS);
 	d.spatial_cfg = 5u;     /* r_chunk = 5 -> 20 B of indices */
 	d.tile_coord = 8u;      /* vocab_rows */
-	d.k_len = 16;
-	d.in2_base = 0;
+	d.k_len = row_bytes;
+	d.in2_base = 0u;
+	d.in_row_stride = stream_stride;
+	d.out_row_stride = stream_stride;
 	d.addr_space_cfg = w15(SP_IN, SP_W, SP_EPI, SP_OUT, SP_IN2, SP_IN2);
-	rc = run(nd, &d, g);
+	rc = run_case("gather_rows", nd, &d, g);
 	CHECK("gather_rows_index_span", rc == 0 && g->min_space_bytes[SP_IN2] == al(20, dma_b));
+	d.in_row_stride = stream_stride + 1u;
+	rc = run_case("gather_in_stride_unaligned", nd, &d, g);
+	CHECK("gather_in_stride_unaligned_rejected", rc == -EINVAL);
+	d.in_row_stride = stream_stride;
+	d.out_row_stride = stream_stride + 1u;
+	rc = run_case("gather_out_stride_unaligned", nd, &d, g);
+	CHECK("gather_out_stride_unaligned_rejected", rc == -EINVAL);
 
 	/* --- LAYERNORM / RMSNORM / ROW_SOFTMAX ------------------------------------------------ */
 	{
@@ -698,13 +940,133 @@ int main(int argc, char **argv)
 		for (int i = 0; i < 3; ++i) {
 			for (int pc = 0; pc < 2; ++pc) {
 				u64 recs = (ops[i] == LITENPU_HW_OP_ROW_SOFTMAX) ? 1 : (1 + (pc ? 3 : 1));
-				base_desc(&d, ops[i], pc ? LITENPU_FLAG_PER_CHANNEL : 0);
+				base_desc(&d, ops[i], pc ? LITENPU_FLAG_PER_CHANNEL : 0u);
 				d.spatial_cfg = (3u << 16) | 2u;   /* c_valid=3, r_chunk=2 */
-				rc = run(nd, &d, g);
+				d.k_len = row_bytes;
+				d.in_row_stride = stream_stride;
+				d.out_row_stride = stream_stride;
+				snprintf(nm, sizeof nm, "norm_op%u_pc%d", ops[i], pc);
+				rc = run_case(nm, nd, &d, g);
 				snprintf(nm, sizeof nm, "norm_op%u_pc%d_epi_span", ops[i], pc);
 				CHECK(nm, rc == 0 && g->min_space_bytes[SP_EPI] == al(recs * 12, dma_b));
 			}
 		}
+		/* Causal softmax positive and config negatives. */
+		base_desc(&d, LITENPU_HW_OP_ROW_SOFTMAX, 0u);
+		d.spatial_cfg = (3u << 16) | 2u;
+		d.k_len = row_bytes;
+		d.in_row_stride = stream_stride;
+		d.out_row_stride = stream_stride;
+		d.window_cfg = win_cfg(0u, 0u, 1u, 1u, 1u, 1u, 1u);
+		d.tile_coord = 8u;
+		rc = run_case("softmax_causal", nd, &d, g);
+		CHECK("softmax_causal_ok",
+		      rc == 0 && g->min_space_bytes[SP_EPI] == al(12, dma_b));
+
+		base_desc(&d, LITENPU_HW_OP_LAYERNORM, 0u);
+		d.spatial_cfg = (3u << 16) | 2u;
+		d.k_len = row_bytes;
+		d.in_row_stride = stream_stride;
+		d.out_row_stride = stream_stride;
+		d.window_cfg = win_cfg(0u, 1u, 1u, 1u, 1u, 1u, 1u);
+		rc = run_case("layernorm_aux_nonzero", nd, &d, g);
+		CHECK("layernorm_aux_nonzero_rejected", rc == -EINVAL);
+		d.window_cfg = 0u;
+		d.spatial_cfg = ((row_bytes + 1u) << 16) | 2u;
+		rc = run_case("layernorm_c_valid_oob", nd, &d, g);
+		CHECK("layernorm_c_valid_oob_rejected", rc == -EINVAL);
+		d.spatial_cfg = (3u << 16) | 2u;
+		d.k_len = row_bytes + 1u;
+		rc = run_case("layernorm_row_unaligned", nd, &d, g);
+		CHECK("layernorm_row_bytes_unaligned_rejected", rc == -EINVAL);
+		d.k_len = row_bytes;
+		d.in_row_stride = stream_stride + 1u;
+		rc = run_case("layernorm_stride_unaligned", nd, &d, g);
+		CHECK("layernorm_stride_unaligned_rejected", rc == -EINVAL);
+
+		base_desc(&d, LITENPU_HW_OP_ROW_SOFTMAX, 0u);
+		d.spatial_cfg = (3u << 16) | 2u;
+		d.k_len = row_bytes;
+		d.in_row_stride = stream_stride;
+		d.out_row_stride = stream_stride;
+		d.window_cfg = win_cfg(0u, 0u, 1u, 1u, 1u, 1u, 1u);
+		d.tile_coord = 2u;   /* max_c_valid=2 < c_valid=3 */
+		rc = run_case("softmax_causal_bad_geometry", nd, &d, g);
+		CHECK("row_softmax_causal_geometry_rejected", rc == -EINVAL);
+
+		base_desc(&d, LITENPU_HW_OP_ROW_SOFTMAX, 0u);
+		d.spatial_cfg = ((row_bytes + 1u) << 16) | 2u;
+		d.k_len = row_bytes;
+		d.in_row_stride = stream_stride;
+		d.out_row_stride = stream_stride;
+		d.tile_coord = 0u;
+		rc = run_case("softmax_noncausal_c_valid_oob", nd, &d, g);
+		CHECK("row_softmax_noncausal_c_valid_rejected", rc == -EINVAL);
+	}
+
+	/* --- DMA_2D_OP COPY/FILL/RESIZE + resize pixel-bound negative -------------------------- */
+	base_desc(&d, LITENPU_HW_OP_DMA_2D_OP, 0u);
+	d.spatial_cfg = 2u;
+	d.k_len = row_bytes;
+	d.in_row_stride = stream_stride;
+	d.out_row_stride = stream_stride;
+	d.window_cfg = win_cfg(0u, 0u, 1u, 1u, 1u, 1u, LITENPU_DMA_OP_COPY_2D);
+	rc = run_case("dma_copy_2d", nd, &d, g);
+	CHECK("dma_copy_2d_ok",
+	      rc == 0 && g->min_space_bytes[SP_IN] == 5ull * dma_b &&
+	      g->min_space_bytes[SP_OUT] == 5ull * dma_b &&
+	      g->used_space_mask == ((1u << SP_IN) | (1u << SP_OUT)));
+
+	base_desc(&d, LITENPU_HW_OP_DMA_2D_OP, 0u);
+	d.spatial_cfg = 2u;
+	d.k_len = row_bytes;
+	d.in_row_stride = stream_stride;
+	d.out_row_stride = stream_stride;
+	d.window_cfg = win_cfg(0u, 0u, 1u, 1u, 1u, 1u, LITENPU_DMA_OP_FILL_CONST);
+	rc = run_case("dma_fill_const", nd, &d, g);
+	CHECK("dma_fill_const_ok",
+	      rc == 0 && g->min_space_bytes[SP_OUT] == 5ull * dma_b &&
+	      g->used_space_mask == (1u << SP_OUT));
+
+	base_desc(&d, LITENPU_HW_OP_DMA_2D_OP, 0u);
+	d.spatial_cfg = (2u << 16) | 2u;
+	d.k_len = row_bytes;
+	d.in_row_stride = stream_stride;
+	d.out_row_stride = stream_stride;
+	d.window_cfg = win_cfg(0u, 0u, 2u, 2u, 1u, 1u, LITENPU_DMA_OP_RESIZE_NN);
+	rc = run_case("dma_resize_nn", nd, &d, g);
+	CHECK("dma_resize_nn_ok",
+	      rc == 0 && g->min_space_bytes[SP_IN] == 6ull * dma_b &&
+	      g->min_space_bytes[SP_OUT] == 16ull * dma_b);
+	d.k_len = 1152u;   /* > max(tm*tk, RESIZE_MAX_PIXEL_BYTES=1024), divisible by 16/64/12 */
+	rc = run_case("dma_resize_pixel_bound", nd, &d, g);
+	CHECK("resize_pixel_bytes_bound_rejected", rc == -EINVAL);
+	d.k_len = row_bytes;
+	d.window_cfg = win_cfg(0u, 0u, 0u, 2u, 1u, 1u, LITENPU_DMA_OP_RESIZE_NN);
+	rc = run_case("dma_resize_zero_scale", nd, &d, g);
+	CHECK("resize_zero_scale_rejected", rc == -EINVAL);
+
+	/* --- TRANSPOSE_2D with DMA-divisible geometry ----------------------------------------- */
+	{
+		u32 save_tm = nd->tile_m, save_tn = nd->tile_n, save_lanes = nd->lanes_n;
+		nd->tile_m = dma_b;
+		nd->tile_n = dma_b;
+		nd->lanes_n = dma_b;
+		base_desc(&d, LITENPU_HW_OP_TRANSPOSE_2D, 0u);
+		d.in_row_stride = dma_b;
+		d.out_row_stride = dma_b;
+		d.k_len = 16u;
+		d.tile_coord = 5u;
+		rc = run_case("transpose_2d", nd, &d, g);
+		CHECK("transpose_2d_ok",
+		      rc == 0 && g->min_space_bytes[SP_IN] == (u64)dma_b * dma_b &&
+		      g->min_space_bytes[SP_OUT] == 5ull * dma_b);
+		d.tile_coord = 255u;
+		rc = run_case("transpose_req_n_oob", nd, &d, g);
+		CHECK("transpose_req_n_oob_rejected", rc == -EINVAL);
+		nd->tile_m = save_tm;
+		nd->tile_n = save_tn;
+		nd->lanes_n = save_lanes;
 	}
 
 	/* --- W4A8 group-quant: k_len near UINT32_MAX must not wrap num_grps ------------------ */
@@ -718,27 +1080,195 @@ int main(int argc, char **argv)
 		u64 expect = num_grps * hdr_b + (u64)(k_len / 16u) * ktile_b;
 
 		base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_MODIFIER);
-		d.flags = (d.flags & ~(LITENPU_FLAG_W_DTYPE_MASK << LITENPU_FLAG_W_DTYPE_SHIFT)) |
-			  (LITENPU_DTYPE_INT4 << LITENPU_FLAG_W_DTYPE_SHIFT);
+		d.flags = lp_hwd_set_flags_w_dtype(d.flags, LITENPU_DTYPE_INT4);
 		d.k_len = k_len;
 		d.window_cfg = grp_sh << LITENPU_WIN_GRP_KT_SHIFT_OFF;
-		rc = run(nd, &d, g);
-		CHECK("w4_group_num_grps_no_u32_wrap", rc == 0 && g->min_space_bytes[SP_W] == expect &&
-							 expect > 0xFFFFFFFFull);
+		rc = run_case("w4_group_huge_k", nd, &d, g);
+		CHECK("w4_group_num_grps_no_u32_wrap", rc == 0 &&
+		      g->min_space_bytes[SP_W] == expect && expect > 0xFFFFFFFFull);
 	}
 
-	/* --- W4A8 group-quant: k_len <= group_size => 1 group, and >U32_MAX align fallback --- */
+	/* --- W4A8 group-quant: k_len <= group_size => 1 group, and u64 align fallback -------- */
 	{
-		u64 big_aligned = npu_align_span(0x100000005ULL, 12u);
-		CHECK("npu_align_span_u64_non_pow2", big_aligned == 0x100000008ULL);
+		u64 big_aligned = lp_hwd_align_span(0x100000005ULL, 12u);
+
+		CHECK("lp_hwd_align_span_u64_non_pow2", big_aligned == 0x100000008ULL);
 
 		base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_MODIFIER);
-		d.flags = (d.flags & ~(LITENPU_FLAG_W_DTYPE_MASK << LITENPU_FLAG_W_DTYPE_SHIFT)) |
-			  (LITENPU_DTYPE_INT4 << LITENPU_FLAG_W_DTYPE_SHIFT);
+		d.flags = lp_hwd_set_flags_w_dtype(d.flags, LITENPU_DTYPE_INT4);
 		d.k_len = 32u;
 		d.window_cfg = 4u << LITENPU_WIN_GRP_KT_SHIFT_OFF; /* group_size=256 >= k_len=32 */
-		rc = run(nd, &d, g);
-		CHECK("w4_group_k_le_groupsize", rc == 0 && g->min_space_bytes[SP_W] == al(2 * nd->tile_n, dma_b) + ((u64)(32u / 16u) * ((nd->tile_n * nd->tile_k) >> 1)));
+		rc = run_case("w4_group_small_k", nd, &d, g);
+		CHECK("w4_group_k_le_groupsize", rc == 0 &&
+		      g->min_space_bytes[SP_W] == al(2 * nd->tile_n, dma_b) +
+		      (u64)(32u / 16u) * (((u64)nd->tile_n * nd->tile_k) >> 1));
+
+		base_desc(&d, LITENPU_HW_OP_GEMM, 0u);
+		d.flags = lp_hwd_set_flags_w_dtype(d.flags, LITENPU_DTYPE_INT4);
+		d.k_len = 32u;
+		rc = run_case("w4_no_group", nd, &d, g);
+		CHECK("w4_no_group_weight_span", rc == 0 &&
+		      g->min_space_bytes[SP_W] ==
+		      (u64)(32u / 16u) * (((u64)nd->tile_n * nd->tile_k) >> 1));
+	}
+
+	/* --- Full-config geometry/dtype/feature negatives ------------------------------------- */
+	base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_ACCUM_OUT);
+	nd->simd_k = 5u;
+	rc = run_case("bad_geometry_simd", nd, &d, g);
+	CHECK("bad_geometry_simd_rejected", rc == -EINVAL);
+	nd->simd_k = 8u;
+	nd->lanes_n = 3u;
+	rc = run_case("bad_geometry_lanes", nd, &d, g);
+	CHECK("bad_geometry_lanes_rejected", rc == -EINVAL);
+	nd->lanes_n = 8u;
+	nd->dtype_mask = (1u << LITENPU_DTYPE_UINT8);
+	rc = run_case("bad_dtype_mask", nd, &d, g);
+	CHECK("bad_dtype_mask_rejected", rc == -EINVAL);
+	nd->dtype_mask = ND_DTYPE_MASK;
+
+	/* Feature requirement failures (LOWBIT for W4, TRANSFORMER for transformer ops). */
+	base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_MODIFIER);
+	d.flags = lp_hwd_set_flags_w_dtype(d.flags, LITENPU_DTYPE_INT4);
+	d.k_len = 32u;
+	nd->feature_mask_any = 0x7u;
+	rc = run_case("bad_feature_lowbit", nd, &d, g);
+	CHECK("bad_feature_lowbit_rejected", rc == -EINVAL);
+	nd->feature_mask_any = 0xFu;
+	base_desc(&d, LITENPU_HW_OP_BMM_DYN, LITENPU_FLAG_ACCUM_OUT);
+	d.in2_stride = stream_stride;
+	d.k_len = 16u;
+	d.spatial_cfg = 0u;
+	d.tile_coord = 5u;
+	nd->feature_mask_any = 0x3u;
+	rc = run_case("bad_feature_transformer", nd, &d, g);
+	CHECK("bad_feature_transformer_rejected", rc == -EINVAL);
+	nd->feature_mask_any = 0xFu;
+
+	/* Structural negatives: m_valid > tm and reserved addr_space bits. */
+	base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_ACCUM_OUT);
+	d.flags = lp_hwd_set_flags_m_valid(d.flags, 17u);
+	rc = run_case("m_valid_gt_tm", nd, &d, g);
+	CHECK("m_valid_gt_tm_rejected", rc == -EINVAL);
+	base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_ACCUM_OUT);
+	d.addr_space_cfg |= (1u << 18);
+	rc = run_case("reserved_space_bits", nd, &d, g);
+	CHECK("tile_reserved_bits_rejected", rc == -EINVAL);
+
+	/* --- ONCHIP accounting: success, offset overflow / zero capacity -> -EACCES ----------- */
+	base_desc(&d, LITENPU_HW_OP_DMA_2D_OP, 0u);
+	d.spatial_cfg = 2u;
+	d.k_len = row_bytes;
+	d.in_row_stride = stream_stride;
+	d.out_row_stride = stream_stride;
+	d.window_cfg = win_cfg(0u, 0u, 1u, 1u, 1u, 1u, LITENPU_DMA_OP_COPY_2D);
+	d.addr_space_cfg = w15(SP_ONCHIP, SP_W, SP_EPI, SP_ONCHIP, SP_IN2, SP_IN2);
+	rc = run_case("onchip_valid", nd, &d, g);
+	CHECK("onchip_valid_ok", rc == 0 && g->used_space_mask == 0u);
+	d.out_base = 0x10000u;
+	rc = run_case("onchip_overflow", nd, &d, g);
+	CHECK("onchip_overflow_eacces", rc == -EACCES);
+	d.out_base = 0u;
+	nd->onchip_per_core_bytes = 0ULL;
+	rc = run_case("onchip_zero_capacity", nd, &d, g);
+	CHECK("onchip_zero_capacity_eacces", rc == -EACCES);
+	nd->onchip_per_core_bytes = 0x10000ULL;
+
+	/* --- RAW space rejection -------------------------------------------------------------- */
+	base_desc(&d, LITENPU_HW_OP_LAYERNORM, 0u);
+	d.spatial_cfg = (3u << 16) | 2u;
+	d.k_len = row_bytes;
+	d.in_row_stride = stream_stride;
+	d.out_row_stride = stream_stride;
+	d.addr_space_cfg = w15(SP_RAW, SP_W, SP_EPI, SP_OUT, SP_IN2, SP_IN2);
+	rc = run_case("raw_space", nd, &d, g);
+	CHECK("raw_space_rejected", rc == -EINVAL);
+
+	/* --- offset + span u64 overflow rejection --------------------------------------------- */
+	{
+		struct { u32 dma, tn, klen; } ov_tbl[] = {
+			{ 16u, 0xaaaaaab0u, 0xfffffff8u },
+			{ 64u, 0xaaaaaac0u, 0xffffffe0u },
+			{ 12u, 0xaaaaaab4u, 0xfffffff2u },
+		};
+		u32 save_tm = nd->tile_m, save_tn = nd->tile_n, save_tk = nd->tile_k;
+		u32 save_simd = nd->simd_k, save_lanes = nd->lanes_n;
+		int found = 0;
+
+		for (size_t i = 0; i < sizeof(ov_tbl) / sizeof(ov_tbl[0]); ++i) {
+			if (ov_tbl[i].dma != dma_b)
+				continue;
+			found = 1;
+			nd->tile_m = 16u;
+			nd->tile_n = ov_tbl[i].tn;
+			nd->tile_k = 2u;
+			nd->simd_k = 1u;
+			nd->lanes_n = dma_b;
+			base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_MODIFIER);
+			d.flags = lp_hwd_set_flags_w_dtype(d.flags, LITENPU_DTYPE_INT4);
+			d.k_len = ov_tbl[i].klen;
+			d.window_cfg = 0u;
+			d.weight_base = 0u;
+			rc = run_case("offset_span_precondition", nd, &d, g);
+			{
+				u64 hdr = al(2ull * nd->tile_n, dma_b);
+				u64 num_grps = 1ull + ((u64)ov_tbl[i].klen - 1ull) / 2ull;
+				u64 ktile_b = ((u64)nd->tile_n * 2ull) >> 1;
+				u64 exp_span = num_grps * hdr +
+					       (u64)(ov_tbl[i].klen / 2u) * ktile_b;
+				CHECK("offset_span_overflow_precondition_ok",
+				      rc == 0 && g->min_space_bytes[SP_W] == exp_span &&
+				      exp_span > 0xFFFFFFFF00000000ULL);
+			}
+			d.weight_base = 0xFFFFFFFFu;
+			rc = run_case("offset_span_overflow", nd, &d, g);
+			CHECK("offset_span_overflow_rejected", rc == -EINVAL);
+			break;
+		}
+		CHECK("offset_span_overflow_geometry_known", found);
+		nd->tile_m = save_tm;
+		nd->tile_n = save_tn;
+		nd->tile_k = save_tk;
+		nd->simd_k = save_simd;
+		nd->lanes_n = save_lanes;
+	}
+
+	/* --- Zero geometry fields fall back to generated defaults ----------------------------- */
+	{
+		struct npu_dev *nd0 = calloc(1, sizeof(*nd0));
+		nd0->feature_mask_any = 0xFu;
+		nd0->dtype_mask = ND_DTYPE_MASK;
+		nd0->onchip_per_core_bytes = 0x10000ULL;
+		base_desc(&d, LITENPU_HW_OP_GEMM, LITENPU_FLAG_ACCUM_OUT);
+		rc = run_case("zero_geometry_defaults", nd0, &d, g);
+		CHECK("zero_geometry_defaults_ok",
+		      rc == 0 && g->min_space_bytes[SP_EPI] == al(12ull * 16u, 16u));
+		free(nd0);
+	}
+
+	/* --- Generic wrapper accumulates features/mask/min across descriptors ---------------- */
+	{
+		u32 f2 = 0u;
+		memset(g, 0, sizeof(*g));
+		base_desc(&d, LITENPU_HW_OP_LUT_ACT, 0u);
+		d.spatial_cfg = 2u;
+		d.k_len = row_bytes;
+		d.in_row_stride = stream_stride;
+		d.out_row_stride = stream_stride;
+		d.in2_stride = 64u;
+		rc = npu_validate_and_account_desc(nd, g, &d, &f2);
+		if (rc == 0) {
+			base_desc(&d, LITENPU_HW_OP_LAYERNORM, 0u);
+			d.spatial_cfg = (3u << 16) | 2u;
+			d.k_len = row_bytes;
+			d.in_row_stride = stream_stride;
+			d.out_row_stride = stream_stride;
+			rc = npu_validate_and_account_desc(nd, g, &d, &f2);
+		}
+		CHECK("multi_desc_feature_merge",
+		      rc == 0 && f2 == (LITENPU_FEAT_POINTWISE | LITENPU_FEAT_TRANSFORMER) &&
+		      (g->used_space_mask & (1u << SP_IN)) != 0u &&
+		      (g->used_space_mask & (1u << SP_EPI)) != 0u);
 	}
 
 	free(g);
@@ -930,6 +1460,10 @@ int main(void)
 	u32 outs[8], group = 0;
 	long rc;
 
+	/* Stub graph declares one used bindable space so queue syncs have an exact minimal span. */
+	g_graph.used_space_mask = 1u << 1;
+	g_graph.min_space_bytes[1] = 64ULL;
+
 	/* 1. Concurrent-waiter fence lifetime: exactly one unregister wins, one free. */
 	{
 		struct npu_fence_entry *fe = npu_fence_entry_alloc(nd);
@@ -985,11 +1519,33 @@ int main(void)
 	npu_queue_release_file(nf);
 	CHECK("batch_sub_and_group_cleanup", idr_count(nd) == 0 && g_bo_live == 0);
 
+	/* 5b. UAPI v3 batch flags: removed SPREAD/unknown reject before any BO/submit side effects. */
+	rc = do_batch(nf, 2, 100, NPU_BATCH_SPREAD_REMOVED, 1, outs, &group);
+	CHECK("batch_spread_removed_eopnotsupp", rc == -EOPNOTSUPP);
+	CHECK("batch_spread_removed_no_side_effects",
+	      g_nev == 0 && g_waits == 0 && g_bo_live == 0 && idr_count(nd) == 0 &&
+	      list_empty(&nf->fence_list));
+	rc = do_batch(nf, 2, 100, NPU_BATCH_GROUP_FENCE | NPU_BATCH_SPREAD_REMOVED, 1, outs, &group);
+	CHECK("batch_group_fence_with_spread_eopnotsupp",
+	      rc == -EOPNOTSUPP && g_nev == 0 && g_bo_live == 0 && idr_count(nd) == 0);
+	rc = do_batch(nf, 2, 100, (1u << 5), 1, outs, &group);
+	CHECK("batch_unknown_flag_einval",
+	      rc == -EINVAL && g_nev == 0 && g_bo_live == 0 && idr_count(nd) == 0);
+	rc = do_batch(nf, 2, 100, (1u << 5) | NPU_BATCH_SPREAD_REMOVED, 1, outs, &group);
+	CHECK("batch_unknown_precedence_einval",
+	      rc == -EINVAL && g_nev == 0 && g_bo_live == 0 && idr_count(nd) == 0);
+
 	/* 6. Group fence only (no fences_out): single registered entry, no BO leak after release. */
 	rc = do_batch(nf, 2, 100, 0, 0, outs, &group);
 	CHECK("batch_group_only_ok", rc == 0 && group != 0 && idr_count(nd) == 1);
 	npu_queue_release_file(nf);
 	CHECK("batch_group_only_cleanup", idr_count(nd) == 0 && g_bo_live == 0);
+
+	/* 6b. Explicit GROUP_FENCE without fences_out: same sole group fence handle. */
+	rc = do_batch(nf, 2, 100, NPU_BATCH_GROUP_FENCE, 0, outs, &group);
+	CHECK("batch_group_fence_no_out_ok", rc == 0 && group != 0 && idr_count(nd) == 1);
+	npu_queue_release_file(nf);
+	CHECK("batch_group_fence_no_out_cleanup", idr_count(nd) == 0 && g_bo_live == 0);
 
 	/* 7. Wait ioctl twice on the same fence (sequential stand-in for racing waiters). */
 	{
@@ -1318,6 +1874,7 @@ long npu_ioctl_bo_sync(struct npu_file *nf, unsigned long a) { (void)nf; (void)a
 int npu_bo_mmap(struct file *f, struct vm_area_struct *v) { (void)f; (void)v; return 0; }
 void npu_mem_release_file(struct npu_file *nf) { (void)nf; }
 long npu_ioctl_graph_create(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
+long npu_ioctl_graph_create_v2(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 long npu_ioctl_graph_destroy(struct npu_file *nf, unsigned long a) { (void)nf; (void)a; return 0; }
 void npu_graph_release_file(struct npu_file *nf) { (void)nf; }
 int npu_queue_init(struct npu_dev *nd) { (void)nd; return 0; }
@@ -1388,18 +1945,45 @@ int main(void)
 {
 	SZ(npu_ioc_device_info); SZ(npu_ioc_device_stats); SZ(npu_ioc_bo_create);
 	SZ(npu_ioc_bo_destroy); SZ(npu_ioc_bo_map); SZ(npu_ioc_bo_sync); SZ(npu_ioc_bo_dmabuf);
-	SZ(npu_graph_reloc); SZ(npu_ioc_graph_create); SZ(npu_ioc_graph_destroy);
+	SZ(npu_graph_reloc); SZ(npu_ioc_graph_create);
+	SZ(npu_graph_reloc_v2); SZ(npu_ioc_graph_create_v2); SZ(npu_ioc_graph_destroy);
 	SZ(npu_space_binding); SZ(npu_ioc_submit); SZ(npu_ioc_submit_batch); SZ(npu_ioc_wait);
 	IO(NPU_IOC_QUERY_DEVICE); IO(NPU_IOC_QUERY_STATS); IO(NPU_IOC_BO_CREATE);
 	IO(NPU_IOC_BO_DESTROY); IO(NPU_IOC_BO_MAP); IO(NPU_IOC_BO_SYNC);
 	IO(NPU_IOC_BO_IMPORT_DMABUF); IO(NPU_IOC_BO_EXPORT_DMABUF); IO(NPU_IOC_GRAPH_CREATE);
-	IO(NPU_IOC_GRAPH_DESTROY); IO(NPU_IOC_SUBMIT); IO(NPU_IOC_SUBMIT_BATCH); IO(NPU_IOC_WAIT);
+	IO(NPU_IOC_GRAPH_DESTROY); IO(NPU_IOC_GRAPH_CREATE_V2); IO(NPU_IOC_SUBMIT);
+	IO(NPU_IOC_SUBMIT_BATCH); IO(NPU_IOC_WAIT);
 	printf("offsetof submit.fence_id %zu\n", offsetof(struct npu_ioc_submit, fence_id));
 	printf("offsetof batch.group_fence %zu\n", offsetof(struct npu_ioc_submit_batch, group_fence));
 	printf("offsetof wait.hw_cycles %zu\n", offsetof(struct npu_ioc_wait, hw_cycles));
-	printf("const ABI %u MAXBATCH %u MAXREPEAT %u MAXDESCS %u GROUP_FENCE %u\n",
+	printf("offsetof reloc_v2.template_index %zu\n", offsetof(struct npu_graph_reloc_v2, template_index));
+	printf("offsetof reloc_v2.field_offset %zu\n", offsetof(struct npu_graph_reloc_v2, field_offset));
+	printf("offsetof reloc_v2.offset %zu\n", offsetof(struct npu_graph_reloc_v2, offset));
+	printf("offsetof reloc_v2.width %zu\n", offsetof(struct npu_graph_reloc_v2, width));
+	printf("offsetof reloc_v2.kind %zu\n", offsetof(struct npu_graph_reloc_v2, kind));
+	printf("offsetof reloc_v2.space_id %zu\n", offsetof(struct npu_graph_reloc_v2, space_id));
+	printf("offsetof reloc_v2.flags %zu\n", offsetof(struct npu_graph_reloc_v2, flags));
+	printf("offsetof reloc_v2.reserved %zu\n", offsetof(struct npu_graph_reloc_v2, reserved));
+	printf("offsetof graph_v2.descs_ptr %zu\n", offsetof(struct npu_ioc_graph_create_v2, descs_ptr));
+	printf("offsetof graph_v2.relocs_ptr %zu\n", offsetof(struct npu_ioc_graph_create_v2, relocs_ptr));
+	printf("offsetof graph_v2.num_descs %zu\n", offsetof(struct npu_ioc_graph_create_v2, num_descs));
+	printf("offsetof graph_v2.num_relocs %zu\n", offsetof(struct npu_ioc_graph_create_v2, num_relocs));
+	printf("offsetof graph_v2.required_features %zu\n", offsetof(struct npu_ioc_graph_create_v2, required_features));
+	printf("offsetof graph_v2.flags %zu\n", offsetof(struct npu_ioc_graph_create_v2, flags));
+	printf("offsetof graph_v2.graph_handle %zu\n", offsetof(struct npu_ioc_graph_create_v2, graph_handle));
+	printf("offsetof graph_v2.used_space_mask %zu\n", offsetof(struct npu_ioc_graph_create_v2, used_space_mask));
+	printf("offsetof graph_v2.abi_version %zu\n", offsetof(struct npu_ioc_graph_create_v2, abi_version));
+	printf("offsetof graph_v2.struct_size %zu\n", offsetof(struct npu_ioc_graph_create_v2, struct_size));
+	printf("offsetof graph_v2.reserved0 %zu\n", offsetof(struct npu_ioc_graph_create_v2, reserved0));
+	printf("offsetof graph_v2.reserved1 %zu\n", offsetof(struct npu_ioc_graph_create_v2, reserved1));
+	printf("const ABI %u MAXBATCH %u MAXREPEAT %u MAXDESCS %u RELOCS %u GROUP_FENCE %u\n",
 	       NPU_UAPI_ABI_VERSION, NPU_UAPI_MAX_BATCH, NPU_UAPI_MAX_REPEAT, NPU_UAPI_MAX_DESCS,
-	       NPU_BATCH_GROUP_FENCE);
+	       NPU_UAPI_MAX_RELOCS, NPU_BATCH_GROUP_FENCE);
+	printf("batch flags MASK %u GROUP_FENCE %u SPREAD_REMOVED %u\n",
+	       NPU_BATCH_FLAG_MASK, NPU_BATCH_GROUP_FENCE, NPU_BATCH_SPREAD_REMOVED);
+	printf("reloc consts W32 %u W64 %u ABS %u BASE_PLUS %u\n",
+	       NPU_GRAPH_RELOC_WIDTH_32, NPU_GRAPH_RELOC_WIDTH_64,
+	       NPU_GRAPH_RELOC_KIND_ABS_BASE, NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET);
 	return 0;
 }
 '''
@@ -2573,7 +3157,32 @@ class TestUapiAbi(KernelHostTestBase):
         self.assertIn("offsetof submit.fence_id 28", out)
         self.assertIn("offsetof batch.group_fence 24", out)
         self.assertIn("offsetof wait.hw_cycles 16", out)
-        self.assertIn("const ABI 1 MAXBATCH 1024 MAXREPEAT 4096 MAXDESCS 65536 GROUP_FENCE 2", out)
+        for line in (
+            "offsetof reloc_v2.template_index 0",
+            "offsetof reloc_v2.field_offset 4",
+            "offsetof reloc_v2.offset 8",
+            "offsetof reloc_v2.width 16",
+            "offsetof reloc_v2.kind 17",
+            "offsetof reloc_v2.space_id 18",
+            "offsetof reloc_v2.flags 19",
+            "offsetof reloc_v2.reserved 20",
+            "offsetof graph_v2.descs_ptr 0",
+            "offsetof graph_v2.relocs_ptr 8",
+            "offsetof graph_v2.num_descs 16",
+            "offsetof graph_v2.num_relocs 20",
+            "offsetof graph_v2.required_features 24",
+            "offsetof graph_v2.flags 28",
+            "offsetof graph_v2.graph_handle 32",
+            "offsetof graph_v2.used_space_mask 36",
+            "offsetof graph_v2.abi_version 40",
+            "offsetof graph_v2.struct_size 44",
+            "offsetof graph_v2.reserved0 48",
+            "offsetof graph_v2.reserved1 52",
+        ):
+            self.assertIn(line, out)
+        self.assertIn("const ABI 3 MAXBATCH 1024 MAXREPEAT 4096 MAXDESCS 65536 RELOCS 4096 GROUP_FENCE 2", out)
+        self.assertIn("batch flags MASK 2 GROUP_FENCE 2 SPREAD_REMOVED 1", out)
+        self.assertIn("reloc consts W32 32 W64 64 ABS 0 BASE_PLUS 1", out)
         for s in sizes.values():
             self.assertEqual(s % 8, 0)
 
@@ -2602,23 +3211,192 @@ class TestUapiAbi(KernelHostTestBase):
         self._check(self._compile_run(
             "uapi_kernel", ["-D__KERNEL__", f"-I{self.work / 'uapi_shim'}"]))
 
+    def test_uapi_layout_static_asserts_native_and_rv32(self) -> None:
+        """Fixed-width/8B-aligned UAPI v3 (v2 layout unchanged) snapshots compile on native and RV32."""
+        asserts = [
+            "NPU_UAPI_ABI_VERSION == 3u",
+            "NPU_BATCH_FLAG_MASK == NPU_BATCH_GROUP_FENCE",
+            "(NPU_BATCH_FLAG_MASK & NPU_BATCH_SPREAD_REMOVED) == 0u",
+        ]
+        for name, size in sorted(UAPI_SIZES.items()):
+            asserts.append(f"sizeof(struct {name}) == {size}u")
+        v2_reloc_offsets = {
+            "template_index": 0, "field_offset": 4, "offset": 8, "width": 16,
+            "kind": 17, "space_id": 18, "flags": 19, "reserved": 20,
+        }
+        for field, off in v2_reloc_offsets.items():
+            asserts.append(f"offsetof(struct npu_graph_reloc_v2, {field}) == {off}u")
+        v2_ioc_offsets = {
+            "descs_ptr": 0, "relocs_ptr": 8, "num_descs": 16, "num_relocs": 20,
+            "required_features": 24, "flags": 28, "graph_handle": 32,
+            "used_space_mask": 36, "abi_version": 40, "struct_size": 44,
+            "reserved0": 48, "reserved1": 52,
+        }
+        for field, off in v2_ioc_offsets.items():
+            asserts.append(f"offsetof(struct npu_ioc_graph_create_v2, {field}) == {off}u")
+        src_text = (
+            "#include <stddef.h>\n"
+            '#include "uapi/litenpu.h"\n'
+            + "".join(
+                f"typedef char sa_{i}[( {cond} ) ? 1 : -1];\n"
+                for i, cond in enumerate(asserts)
+            )
+            + "int litenpu_uapi_layout_probe(void) { return 0; }\n"
+        )
+        src = self.work / "uapi_layout_snapshot.c"
+        src.write_text(src_text, encoding="utf-8")
+        # Native compile.
+        native_obj = self.work / "uapi_layout_snapshot_native.o"
+        proc = _run(self.cc + ["-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic",
+                               f"-I{KDIR / 'include'}", "-c", str(src), "-o", str(native_obj)])
+        self.assertEqual(proc.returncode, 0, f"native UAPI layout compile failed:\n{proc.stderr}")
+        # RV32 ILP32 32-bit compile (freestanding shim headers so no libc dependency).
+        rv_cc = shutil.which("riscv64-unknown-elf-gcc")
+        if not rv_cc:
+            self.skipTest("riscv64-unknown-elf-gcc unavailable for RV32 UAPI layout check")
+        rv_inc = self.work / "rv32_uapi_inc"
+        (rv_inc / "sys").mkdir(parents=True, exist_ok=True)
+        (rv_inc / "stdint.h").write_text(
+            "#ifndef _RV32_STDINT_H\n#define _RV32_STDINT_H\n"
+            "typedef __INT8_TYPE__ int8_t; typedef __UINT8_TYPE__ uint8_t;\n"
+            "typedef __INT16_TYPE__ int16_t; typedef __UINT16_TYPE__ uint16_t;\n"
+            "typedef __INT32_TYPE__ int32_t; typedef __UINT32_TYPE__ uint32_t;\n"
+            "typedef __INT64_TYPE__ int64_t; typedef __UINT64_TYPE__ uint64_t;\n"
+            "#endif\n", encoding="utf-8")
+        (rv_inc / "stddef.h").write_text(
+            "#ifndef _RV32_STDDEF_H\n#define _RV32_STDDEF_H\n"
+            "typedef __SIZE_TYPE__ size_t;\n#define offsetof(t, m) __builtin_offsetof(t, m)\n"
+            "#endif\n", encoding="utf-8")
+        (rv_inc / "sys" / "ioctl.h").write_text(
+            "#ifndef _RV32_SYS_IOCTL_H\n#define _RV32_SYS_IOCTL_H\n"
+            "#define _IOC(d,t,n,s) (((d)<<30)|((s)<<16)|((t)<<8)|(n))\n"
+            "#define _IO(t,n) _IOC(0,(t),(n),0)\n"
+            "#define _IOR(t,n,s) _IOC(2,(t),(n),sizeof(s))\n"
+            "#define _IOW(t,n,s) _IOC(1,(t),(n),sizeof(s))\n"
+            "#define _IOWR(t,n,s) _IOC(3,(t),(n),sizeof(s))\n"
+            "#endif\n", encoding="utf-8")
+        rv_obj = self.work / "uapi_layout_snapshot_rv32.o"
+        proc = _run([rv_cc, "-march=rv32im", "-mabi=ilp32", "-ffreestanding",
+                     "-std=c99", "-Wall", "-Wextra", "-Werror",
+                     f"-I{rv_inc}", f"-I{KDIR / 'include'}", "-c", str(src), "-o", str(rv_obj)])
+        self.assertEqual(proc.returncode, 0, f"RV32 UAPI layout compile failed:\n{proc.stderr}")
+        self.assertTrue(rv_obj.is_file())
+
 
 class TestGraphValidator(KernelHostTestBase):
+    def _assert_parity(self, out: str) -> None:
+        """Compare every kernel wrapper result against the generated Python evaluator."""
+        lines = [ln for ln in out.splitlines() if ln.startswith("PARITY ")]
+        self.assertGreater(len(lines), 40)
+        seen: set[str] = set()
+        for line in lines:
+            parts = line.split()
+            self.assertEqual(parts[0], "PARITY")
+            name = parts[1]
+            seen.add(name)
+            fields: dict[str, str] = {}
+            for tok in parts[2:]:
+                key, value = tok.split("=", 1)
+                fields[key] = value
+            words = tuple(int(x, 16) for x in fields["words"].split(","))
+            self.assertEqual(len(words), 16, name)
+            geom = tuple(int(x) for x in fields["geom"].split(","))
+            self.assertEqual(len(geom), 6, name)
+            # Match the kernel's generated-default fallback for zero geometry fields.
+            tm, tn, tk, simd, lanes, dma = (
+                geom[0] or cap_gen.GEOMETRY_DEFAULT_TILE_M,
+                geom[1] or cap_gen.GEOMETRY_DEFAULT_TILE_N,
+                geom[2] or cap_gen.GEOMETRY_DEFAULT_TILE_K,
+                geom[3] or cap_gen.GEOMETRY_DEFAULT_SIMD_K,
+                geom[4] or cap_gen.GEOMETRY_DEFAULT_LANES_N,
+                geom[5] or cap_gen.GEOMETRY_DEFAULT_DMA_BYTES,
+            )
+            featmask = int(fields["featmask"])
+            dtmask = int(fields["dtmask"])
+            onchip = int(fields["onchip"])
+            c_rc = int(fields["rc"])
+            c_feats = int(fields["feats"])
+            c_mask = int(fields["mask"])
+            c_min = tuple(int(x) for x in fields["min"].split(","))
+            self.assertEqual(len(c_min), 6, name)
+
+            res = hwd.evaluate_descriptor(
+                words,
+                tile_m=tm, tile_n=tn, tile_k=tk, simd_k=simd,
+                lanes_n=lanes, dma_bytes=dma,
+                feature_mask=featmask, dtype_mask=dtmask,
+                onchip_bytes=onchip, check_config=True,
+            )
+            if res.ok:
+                self.assertEqual(c_rc, 0, name)
+                self.assertEqual(c_feats, res.required_features, name)
+                self.assertEqual(c_mask, res.used_space_mask, name)
+                self.assertEqual(c_min, tuple(res.min_space_bytes[1:7]), name)
+            else:
+                expected_rc = (
+                    -errno.EACCES if res.error == "EACCES" else -errno.EINVAL
+                )
+                self.assertEqual(
+                    c_rc, expected_rc,
+                    f"{name}: Python error={res.error} id={res.error_id}",
+                )
+                self.assertEqual(
+                    (c_feats, c_mask, c_min), (0, 0, (0,) * 6)
+                )
+        self.assertTrue({
+            "op_set_base_desc_ok",
+            "op_nop_fence_desc_ok",
+            "im2col_cblks_x_tk_eq_stride",
+            "gemm_epi_pc0",
+            "gather_rows",
+            "norm_op10_pc0",
+            "dma_resize_nn",
+            "dma_resize_pixel_bound",
+            "bad_geometry_simd",
+            "bad_dtype_mask",
+            "bad_feature_lowbit",
+            "onchip_overflow",
+            "onchip_zero_capacity",
+            "raw_space",
+            "offset_span_overflow",
+            "zero_geometry_defaults",
+        }.issubset(seen), sorted(seen))
+
     def test_graph_validator_asan_dma16(self) -> None:
         out = self._build_run("graph_harness16", GRAPH_HARNESS_C, ["16"])
-        self.assertIn("PASS im2col_c_blks_x_tk_gt_stride_rejected", out)
-        self.assertIn("PASS w4_group_num_grps_no_u32_wrap", out)
+        for name in (
+            "im2col_c_blks_x_tk_gt_stride_rejected",
+            "w4_group_num_grps_no_u32_wrap",
+            "spatial_stride_dma_unaligned_rejected",
+            "bad_geometry_simd_rejected",
+            "onchip_overflow_eacces",
+        ):
+            self.assertIn(f"PASS {name}", out)
+        self._assert_parity(out)
 
     def test_graph_validator_asan_dma64(self) -> None:
         out = self._build_run("graph_harness64", GRAPH_HARNESS_C, ["64"])
-        self.assertIn("PASS gather_rows_index_span", out)
-        self.assertIn("PASS elemwise_op5_epi_span", out)
+        for name in (
+            "gather_rows_index_span",
+            "elemwise_op5_epi_span",
+            "resize_pixel_bytes_bound_rejected",
+            "layernorm_aux_nonzero_rejected",
+            "offset_span_overflow_rejected",
+        ):
+            self.assertIn(f"PASS {name}", out)
+        self._assert_parity(out)
 
     def test_graph_validator_asan_non_pow2_dma12(self) -> None:
         out = self._build_run("graph_harness12", GRAPH_HARNESS_C, ["12"])
-        self.assertIn("PASS npu_align_span_u64_non_pow2", out)
-        self.assertIn("PASS w4_group_k_le_groupsize", out)
-        self.assertIn("PASS w4_group_num_grps_no_u32_wrap", out)
+        for name in (
+            "lp_hwd_align_span_u64_non_pow2",
+            "w4_group_k_le_groupsize",
+            "w4_group_num_grps_no_u32_wrap",
+            "gather_in_stride_unaligned_rejected",
+            "bad_feature_lowbit_rejected",
+        ):
+            self.assertIn(f"PASS {name}", out)
+        self._assert_parity(out)
 
 
 class TestQueueFenceLifecycle(KernelHostTestBase):
@@ -2627,6 +3405,12 @@ class TestQueueFenceLifecycle(KernelHostTestBase):
         for name in ("waiter_B_unregister_returns_false",
                      "batch_group_reg_failure_wait_before_bo_put",
                      "batch_sub_only_ok", "wait_second_enoent",
+                     "batch_spread_removed_eopnotsupp",
+                     "batch_spread_removed_no_side_effects",
+                     "batch_group_fence_with_spread_eopnotsupp",
+                     "batch_unknown_flag_einval",
+                     "batch_unknown_precedence_einval",
+                     "batch_group_fence_no_out_ok",
                      "irq_surprise_ff_immediate_bailout", "irq_bounded_16_iters",
                      "c2h_err_propagated_waiter_a",
                      "c2h_err_second_waiter_sees_cached_err",

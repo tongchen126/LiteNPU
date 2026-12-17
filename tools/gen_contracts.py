@@ -164,21 +164,25 @@ def validate_spec(spec: Mapping[str, Any]) -> None:
     if not isinstance(bits, Mapping):
         raise ValueError("Contract spec 'features.bits' must be an object.")
     bit_values: dict[str, int] = {}
-    for name in _REQUIRED_FEATURE_BITS:
-        if name not in bits:
-            raise ValueError(f"Contract spec missing feature bit {name!r}.")
-        val = _require_int(f"features.bits.{name}", bits[name], minimum=1)
+    for name, raw_val in bits.items():
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError(f"Contract feature bit name must be an identifier, got {name!r}.")
+        if name == "CORE_BASE":
+            raise ValueError("Contract feature bit name 'CORE_BASE' collides with features.core_base.")
+        val = _require_int(f"features.bits.{name}", raw_val, minimum=1)
         if val & (val - 1) != 0:
             raise ValueError(f"Feature bit {name!r} value {val} must be a power of two.")
+        if val > 0x80000000:
+            raise ValueError(f"Feature bit {name!r} value {val} exceeds the 32-bit feature mask.")
+        if val in bit_values.values():
+            raise ValueError(f"Feature bit values must be unique: {name!r}={val}.")
         bit_values[name] = val
-    if len(set(bit_values.values())) != len(bit_values):
-        raise ValueError(f"Feature bit values must be unique: {bit_values!r}.")
+    for name in _REQUIRED_FEATURE_BITS:
+        if name not in bit_values:
+            raise ValueError(f"Contract spec missing feature bit {name!r}.")
     all_bits_mask = 0
     for val in bit_values.values():
         all_bits_mask |= val
-    for name, val in bits.items():
-        if name not in bit_values:
-            _require_int(f"features.bits.{name}", val, minimum=1)
     presets = feats.get("presets")
     if not isinstance(presets, Mapping):
         raise ValueError("Contract spec 'features.presets' must be an object.")
@@ -790,22 +794,21 @@ _PLAN_HW_TILE_DESC_RELOC32_FIELDS = {
     "in2_base": 36,
     "in2_stride": 40,
 }
-
-_PLAN_REQUIRED_HW_TILE_DESC = {
-    "bytes": 64,
-    "word_bytes": 4,
-    "opcode_word": 15,
-    "opcode_shift": 28,
-    "opcode_mask": 15,
-    "op_space_id_shift": 25,
-    "op_space_id_mask": 7,
-    "opcode_tile": 0,
-    "opcode_set_base": 1,
-    "opcode_nop_fence": 2,
-    "reloc32_fields": _PLAN_HW_TILE_DESC_RELOC32_FIELDS,
-    "reloc64_set_base_offset": 4,
-    "max_set_base_space_id": 6,
-}
+_PLAN_REQUIRED_HW_TILE_DESC_KEYS = (
+    "bytes",
+    "word_bytes",
+    "opcode_word",
+    "opcode_shift",
+    "opcode_mask",
+    "op_space_id_shift",
+    "op_space_id_mask",
+    "opcode_tile",
+    "opcode_set_base",
+    "opcode_nop_fence",
+    "reloc32_fields",
+    "reloc64_set_base_offset",
+    "max_set_base_space_id",
+)
 
 _PLAN_REQUIRED_STRUCTS = (
     "lp_hw_geometry_t",
@@ -841,87 +844,19 @@ _PLAN_ENUM_MACRO_PREFIX = {
 # Phase 6 HWTileDesc Descriptor Contract Validation & Model ---------------------------------------
 
 _HWD_CONTRACT_SCHEMA_VERSION = 1
+# Generator/ADR envelope: the 64B descriptor ABI fixes 16 ordered u32 fields with these names.
+# Field add/remove/rename/reorder requires a generator update plus an ADR/ABI decision.
 _HWD_FIELD_NAMES = (
     "flags", "in_base", "weight_base", "epi_base", "out_base",
     "in_row_stride", "out_row_stride", "k_len", "quant_cfg", "in2_base",
     "in2_stride", "spatial_cfg", "window_cfg", "pad_zp_cfg", "tile_coord",
     "addr_space_cfg",
 )
-_HWD_REQUIRED_BITFIELDS: dict[str, tuple[tuple[str, int, int, bool], ...]] = {
-    "flags": (
-        ("accum_init", 0, 1, False), ("accum_out", 1, 1, False),
-        ("per_channel", 2, 1, False), ("op_mode", 3, 5, False),
-        ("in_dtype", 8, 4, False), ("w_dtype", 12, 4, False),
-        ("m_valid", 16, 8, False), ("out_dtype", 24, 4, False),
-        ("fused_lut", 28, 1, False), ("asym_w_zp", 29, 1, False),
-        ("modifier", 30, 1, False), ("spatial_im2col", 31, 1, False),
-    ),
-    "in_base": (("value", 0, 32, False),),
-    "weight_base": (("value", 0, 32, False),),
-    "epi_base": (("value", 0, 32, False),),
-    "out_base": (("value", 0, 32, False),),
-    "in_row_stride": (("value", 0, 32, False),),
-    "out_row_stride": (("value", 0, 32, False),),
-    "k_len": (("value", 0, 32, False),),
-    "quant_cfg": (
-        ("out_zp", 0, 8, False), ("clamp_min", 8, 8, False),
-        ("clamp_max", 16, 8, False), ("reuse_epi", 24, 1, False),
-        ("sp_cache_reset", 25, 1, False), ("tile_blocked_in", 26, 1, False),
-        ("reuse_lut", 27, 1, False), ("win_sw_hi", 28, 1, False),
-        ("win_sh_hi", 29, 1, False), ("win_kw_hi", 30, 1, False),
-        ("win_kh_hi", 31, 1, False),
-    ),
-    "in2_base": (("lo16", 0, 16, False), ("hi16", 16, 16, False)),
-    "in2_stride": (("value", 0, 32, False),),
-    "spatial_cfg": (("lo16", 0, 16, False), ("hi16", 16, 16, False)),
-    "window_cfg": (
-        ("aux", 0, 8, False), ("dw", 8, 4, False), ("dh", 12, 4, False),
-        ("sw_lo", 16, 4, False), ("sh_lo", 20, 4, False),
-        ("kw_lo", 24, 4, False), ("kh_lo", 28, 4, False),
-    ),
-    "pad_zp_cfg": (
-        ("in_zp", 0, 8, False), ("in2_zp", 8, 8, False),
-        ("pad_l", 16, 8, False), ("pad_t", 24, 8, False),
-    ),
-    "tile_coord": (("lo16", 0, 16, False), ("hi16", 16, 16, False)),
-    "addr_space_cfg": (
-        ("in_space", 0, 3, False), ("weight_space", 3, 3, False),
-        ("epi_space", 6, 3, False), ("out_space", 9, 3, False),
-        ("in2_space", 12, 3, False), ("lut_space", 15, 3, False),
-        ("reserved0", 18, 6, True), ("irq_fence", 24, 1, False),
-        ("op_space_id", 25, 3, False), ("opcode", 28, 4, False),
-    ),
-}
-_HWD_REQUIRED_ALIASES: dict[str, tuple[tuple[str, int, int], ...]] = {
-    "in2_base": (("c_blks", 0, 16), ("ow_start", 16, 16)),
-    "in2_stride": (("lut_offset", 0, 32),),
-    "spatial_cfg": (("in_w_or_rows", 0, 16), ("in_h_or_cvalid", 16, 16)),
-    "window_cfg": (("grp_kt_sh", 4, 4),),
-    "tile_coord": (
-        ("req_n", 0, 8), ("max_c_valid", 0, 16),
-        ("out_w", 16, 16), ("vocab_rows", 0, 32),
-    ),
-}
-_HWD_REQUIRED_ENUMS: dict[str, dict[str, int]] = {
-    "hw_op_mode": {
-        "GEMM": 0, "DW_CONV": 1, "MAXPOOL": 2, "AVGPOOL": 3,
-        "ELEMWISE_ADD": 4, "ELEMWISE_MUL": 5, "LUT_ACT": 6,
-        "DMA_2D_OP": 7, "TRANSPOSE_2D": 8, "BMM_DYN": 9,
-        "LAYERNORM": 10, "RMSNORM": 11, "ROW_SOFTMAX": 12,
-    },
-    "dma_op_submode": {
-        "COPY_2D": 0, "FILL_CONST": 1, "RESIZE_NN": 2, "GATHER_ROWS": 3,
-    },
-    "dtype": {
-        "INT8": 1, "UINT8": 2, "INT16": 3, "INT32": 4, "INT4": 5,
-        "UINT4": 6, "FP16": 7, "BF16": 8, "FP32": 9,
-    },
-    "addr_space": {
-        "RAW": 0, "WEIGHTS": 1, "ARENA": 2, "INPUT": 3,
-        "OUTPUT": 4, "AUX_KV": 5, "LUT": 6, "ONCHIP": 7,
-    },
-    "desc_opcode": {"TILE": 0, "OP_SET_BASE": 1, "OP_NOP_FENCE": 2},
-}
+# Closed descriptor enum categories emitted as generated constants and consulted by the evaluator.
+# Enum keys/codes live in spec/plan_contract.json; only semantic anchors referenced by the generated
+# evaluator/runtime are checked (no frozen full op/layout snapshot lives in the generator).
+_HWD_ENUM_NAMES = ("hw_op_mode", "dma_op_submode", "dtype", "addr_space", "desc_opcode")
+_HWD_ALIGN_SEMANTICS = "metadata_only"
 _HWD_INPUT_VARS = (
     "tm", "tn", "tk", "simd_k", "lanes", "dma_b",
     "feature_mask", "dtype_mask", "onchip_bytes",
@@ -933,7 +868,6 @@ _HWD_CAP_CONSTANTS = (
     "LOWBIT_GROUP_MAX_MULT", "LOWBIT_WIN_GRP_KT_SHIFT_OFF",
     "LOWBIT_WIN_GRP_KT_SHIFT_MASK",
 )
-_HWD_FEATURE_NAMES = ("CORE_BASE", "POINTWISE", "SPATIAL2D", "TRANSFORMER", "LOWBIT")
 _HWD_EXPR_OPS: dict[str, int] = {
     "add": 2, "sub": 2, "mul": 2,
     "bit_and": 2, "bit_or": 2, "bit_xor": 2,
@@ -956,14 +890,15 @@ _HWD_SPACE_OFFSET_ROLE_FIELDS: dict[str, tuple[str, str]] = {
     "lut": ("addr_space_cfg.lut_space", "in2_stride"),
 }
 _HWD_ALLOWED_ERRORS = frozenset({"EINVAL", "EACCES"})
+_HWD_ACCOUNTING_KEYS = frozenset({
+    "raw_space", "onchip_space", "bindable_space_max",
+    "input_vars", "plan_constants", "capability_constants", "features",
+    "errors", "feature_check", "account_rules",
+})
 _HWD_EXPECTED_ACCOUNTING = {
-    "raw_space": 0,
-    "onchip_space": 7,
-    "bindable_space_max": 6,
     "input_vars": list(_HWD_INPUT_VARS),
     "plan_constants": list(_HWD_PLAN_CONSTANTS),
     "capability_constants": list(_HWD_CAP_CONSTANTS),
-    "features": list(_HWD_FEATURE_NAMES),
     "errors": {
         "validation": "EINVAL",
         "feature": "EINVAL",
@@ -1073,6 +1008,7 @@ def _hwd_feature_list(
     raw: Any,
     name: str,
     vars_set: set[str],
+    feature_names: set[str],
 ) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         raise ValueError(f"{name} must be a list of feature rules.")
@@ -1081,7 +1017,7 @@ def _hwd_feature_list(
         where = f"{name}[{idx}]"
         _hwd_require_keys(item, where, {"mask"}, optional={"when"})
         mask = item["mask"]
-        if mask not in _HWD_FEATURE_NAMES:
+        if not isinstance(mask, str) or mask not in feature_names:
             raise ValueError(f"{where}.mask references unknown feature {mask!r}.")
         when = None
         if "when" in item:
@@ -1132,6 +1068,7 @@ def _hwd_rule_body(
     name: str,
     vars_set: set[str],
     seen_ids: set[str],
+    feature_names: set[str],
     *,
     extra_keys: set[str] | None = None,
     required_extra: set[str] | None = None,
@@ -1146,7 +1083,9 @@ def _hwd_rule_body(
         "config_checks": _hwd_check_list(
             raw["config_checks"], f"{name}.config_checks", vars_set, seen_ids
         ),
-        "features": _hwd_feature_list(raw["features"], f"{name}.features", vars_set),
+        "features": _hwd_feature_list(
+            raw["features"], f"{name}.features", vars_set, feature_names
+        ),
         "operands": _hwd_operand_map(raw["operands"], f"{name}.operands", vars_set),
     }
 
@@ -1173,16 +1112,167 @@ def _hwd_cap_constants(cap_spec: Mapping[str, Any] | None) -> dict[str, int]:
     return values
 
 
-def _hwd_feature_masks(cap_spec: Mapping[str, Any] | None) -> dict[str, int]:
+def _hwd_match_bitfield(
+    bitfields: Mapping[str, list[dict[str, Any]]],
+    field_name: str,
+    bit_name: str,
+) -> dict[str, Any]:
+    matches = [
+        b for b in bitfields.get(field_name, ())
+        if b["name"] == bit_name and not b["reserved"]
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"Descriptor contract requires non-reserved bitfield {field_name}.{bit_name}."
+        )
+    return matches[0]
+
+
+def _hwd_parse_enums(
+    plan_spec: Mapping[str, Any],
+    bitfields: Mapping[str, list[dict[str, Any]]],
+    hw_desc: Mapping[str, Any],
+) -> dict[str, dict[str, int]]:
+    enums_raw = plan_spec.get("enums")
+    if not isinstance(enums_raw, Mapping):
+        raise ValueError("Plan contract spec 'enums' must be an object.")
+    enums: dict[str, dict[str, int]] = {}
+    for enum_name in _HWD_ENUM_NAMES:
+        raw_enum = enums_raw.get(enum_name)
+        if not isinstance(raw_enum, Mapping) or not raw_enum:
+            raise ValueError(
+                f"Plan contract enum {enum_name!r} must be a non-empty object."
+            )
+        values: dict[str, int] = {}
+        code_owner: dict[int, str] = {}
+        for key, val in raw_enum.items():
+            if not isinstance(key, str) or not key.isidentifier():
+                raise ValueError(
+                    f"Plan contract enum {enum_name!r} key must be an identifier, got {key!r}."
+                )
+            code = _require_int(f"enums.{enum_name}.{key}", val, minimum=0)
+            if code in code_owner:
+                raise ValueError(
+                    f"Plan contract enum {enum_name!r} has duplicate integer code {code} "
+                    f"for {code_owner[code]!r} and {key!r}."
+                )
+            values[key] = code
+            code_owner[code] = key
+        enums[enum_name] = values
+
+    def check_fit(enum_name: str, width: int, field_label: str) -> None:
+        max_code = (1 << width) - 1
+        for key, code in enums[enum_name].items():
+            if code > max_code:
+                raise ValueError(
+                    f"Plan contract enum {enum_name}.{key} code {code} does not fit "
+                    f"{width}-bit width of {field_label}."
+                )
+
+    # dtype semantics used by dtype_is_8bit / dtype_is_4bit / dtype_is_out8_or_zero.
+    dtype_enum = enums["dtype"]
+    for key in ("INT8", "UINT8", "INT4", "UINT4"):
+        if key not in dtype_enum:
+            raise ValueError(
+                f"Plan contract enum 'dtype' must define semantic key {key!r} "
+                "required by generated dtype predicates."
+            )
+    for key, code in dtype_enum.items():
+        if code == 0:
+            raise ValueError(
+                f"Plan contract enum dtype.{key} code 0 is reserved for the "
+                "unspecified/default output dtype sentinel."
+            )
+    dtype_widths = [
+        int(_hwd_match_bitfield(bitfields, "flags", name)["width"])
+        for name in ("in_dtype", "w_dtype", "out_dtype")
+    ]
+    check_fit("dtype", min(dtype_widths), "flags.{in_dtype,w_dtype,out_dtype}")
+
+    # Address-space codes must fit every space-id bitfield they can be packed into.
+    addr_space_enum = enums["addr_space"]
+    for key in ("RAW", "ONCHIP"):
+        if key not in addr_space_enum:
+            raise ValueError(
+                f"Plan contract enum 'addr_space' must define semantic key {key!r}."
+            )
+    space_widths = [
+        int(b["width"])
+        for b in bitfields["addr_space_cfg"]
+        if not b["reserved"] and b["name"].endswith("_space")
+    ]
+    if not space_widths:
+        raise ValueError("addr_space_cfg must define at least one '*_space' bitfield.")
+    check_fit("addr_space", min(space_widths), "addr_space_cfg.*_space")
+
+    # Descriptor opcode semantic anchors and agreement with scalar hw_tile_desc metadata.
+    desc_opcode_enum = enums["desc_opcode"]
+    for key in ("TILE", "OP_SET_BASE", "OP_NOP_FENCE"):
+        if key not in desc_opcode_enum:
+            raise ValueError(
+                f"Plan contract enum 'desc_opcode' must define semantic key {key!r}."
+            )
+    check_fit(
+        "desc_opcode",
+        int(_hwd_match_bitfield(bitfields, "addr_space_cfg", "opcode")["width"]),
+        "addr_space_cfg.opcode",
+    )
+    for scalar_key, enum_key in (
+        ("opcode_tile", "TILE"),
+        ("opcode_set_base", "OP_SET_BASE"),
+        ("opcode_nop_fence", "OP_NOP_FENCE"),
+    ):
+        scalar_val = _require_int(
+            f"hw_tile_desc.{scalar_key}", hw_desc.get(scalar_key), minimum=0
+        )
+        if scalar_val != desc_opcode_enum[enum_key]:
+            raise ValueError(
+                f"hw_tile_desc.{scalar_key} {scalar_val} != enum desc_opcode.{enum_key} "
+                f"({desc_opcode_enum[enum_key]})."
+            )
+
+    # HW op modes fit flags.op_mode; DMA_2D_OP is the semantic submode-dispatch anchor.
+    hw_op_enum = enums["hw_op_mode"]
+    if "DMA_2D_OP" not in hw_op_enum:
+        raise ValueError(
+            "Plan contract enum 'hw_op_mode' must define semantic key 'DMA_2D_OP'."
+        )
+    check_fit(
+        "hw_op_mode",
+        int(_hwd_match_bitfield(bitfields, "flags", "op_mode")["width"]),
+        "flags.op_mode",
+    )
+    aux_width = min(int(_hwd_match_bitfield(bitfields, "window_cfg", "aux")["width"]), 8)
+    check_fit("dma_op_submode", aux_width, "window_cfg.aux")
+    return enums
+
+
+def _hwd_cap_feature_masks(cap_spec: Mapping[str, Any] | None) -> dict[str, int] | None:
     if cap_spec is None:
-        return {name: 0 for name in _HWD_FEATURE_NAMES}
-    feats = cap_spec["features"]
-    masks = {"CORE_BASE": int(feats["core_base"])}
-    for name, val in feats["bits"].items():
-        masks[str(name)] = int(val)
-    missing = [name for name in _HWD_FEATURE_NAMES if name not in masks]
-    if missing:
-        raise ValueError(f"Capability spec missing feature names {missing}.")
+        return None
+    feats = cap_spec.get("features")
+    if not isinstance(feats, Mapping):
+        raise ValueError("Capability spec 'features' must be an object.")
+    core_base = _require_int("features.core_base", feats.get("core_base"), minimum=0)
+    bits = feats.get("bits")
+    if not isinstance(bits, Mapping):
+        raise ValueError("Capability spec 'features.bits' must be an object.")
+    masks: dict[str, int] = {"CORE_BASE": core_base}
+    seen_values: set[int] = set()
+    for name, val in bits.items():
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError(f"Capability feature name must be an identifier, got {name!r}.")
+        if name == "CORE_BASE":
+            raise ValueError("Capability feature bit name 'CORE_BASE' collides with core_base.")
+        bit_val = _require_int(f"features.bits.{name}", val, minimum=1)
+        if bit_val & (bit_val - 1) != 0:
+            raise ValueError(f"Feature bit {name!r} value {bit_val} must be a power of two.")
+        if bit_val > 0x80000000:
+            raise ValueError(f"Feature bit {name!r} value {bit_val} exceeds u32 feature mask.")
+        if bit_val in seen_values:
+            raise ValueError(f"Feature bit values must be unique: {name!r}={bit_val}.")
+        seen_values.add(bit_val)
+        masks[str(name)] = bit_val
     return masks
 
 
@@ -1197,6 +1287,11 @@ def _hwd_build_model(
         raise ValueError(
             f"hw_tile_desc.contract_schema_version must be {_HWD_CONTRACT_SCHEMA_VERSION}, "
             f"got {hw_desc.get('contract_schema_version')!r}."
+        )
+    if hw_desc.get("align_semantics") != _HWD_ALIGN_SEMANTICS:
+        raise ValueError(
+            f"hw_tile_desc.align_semantics must be {_HWD_ALIGN_SEMANTICS!r}, "
+            f"got {hw_desc.get('align_semantics')!r}."
         )
     base_bytes = int(hw_desc.get("bytes", 0))
     base_word_bytes = int(hw_desc.get("word_bytes", 0))
@@ -1263,6 +1358,10 @@ def _hwd_build_model(
                 raise ValueError(f"{where}.reserved must be a boolean.")
             if reserved and not name.startswith("reserved"):
                 raise ValueError(f"{where}: reserved bitfield name must start with 'reserved', got {name!r}.")
+            if not reserved and name.startswith("reserved"):
+                raise ValueError(
+                    f"{where}: bitfield name {name!r} starts with 'reserved' but is not marked reserved:true."
+                )
             mask = _hwd_mask(shift, width) & 0xFFFFFFFF
             if covered & mask:
                 raise ValueError(f"{where}: bitfield {name!r} overlaps another bitfield in {field_name}.")
@@ -1277,13 +1376,6 @@ def _hwd_build_model(
                 f"hw_tile_desc.bitfields.{field_name} does not cover all 32 bits "
                 f"(coverage 0x{covered:08X})."
             )
-        expected = _HWD_REQUIRED_BITFIELDS[field_name]
-        actual_sig = tuple((b["name"], b["shift"], b["width"], b["reserved"]) for b in parsed)
-        if actual_sig != expected:
-            raise ValueError(
-                f"hw_tile_desc.bitfields.{field_name} does not match frozen layout {expected!r}, "
-                f"got {actual_sig!r}."
-            )
         bitfields[field_name] = parsed
         canonical_masks[field_name] = covered & ~reserved_masks.get(field_name, 0)
     # Cross-check existing scalar hw_tile_desc attributes against the bitfield table.
@@ -1297,14 +1389,23 @@ def _hwd_build_model(
     field_by_name = {f["name"]: f for f in fields}
     if int(hw_desc["opcode_word"]) != field_by_name["addr_space_cfg"]["word"]:
         raise ValueError("hw_tile_desc.opcode_word disagrees with addr_space_cfg field word.")
-    for reloc_name, reloc_off in hw_desc["reloc32_fields"].items():
+    raw_reloc32 = hw_desc.get("reloc32_fields")
+    if not isinstance(raw_reloc32, Mapping):
+        raise ValueError("hw_tile_desc.reloc32_fields must be an object.")
+    for reloc_name, reloc_off in raw_reloc32.items():
         if reloc_name not in field_by_name:
             raise ValueError(f"hw_tile_desc.reloc32_fields references unknown field {reloc_name!r}.")
-        if int(reloc_off) != int(field_by_name[reloc_name]["offset"]):
+        reloc_offset = _require_int(
+            f"hw_tile_desc.reloc32_fields.{reloc_name}", reloc_off, minimum=0
+        )
+        if reloc_offset != int(field_by_name[reloc_name]["offset"]):
             raise ValueError(
-                f"hw_tile_desc.reloc32_fields.{reloc_name} offset {reloc_off} disagrees with field layout."
+                f"hw_tile_desc.reloc32_fields.{reloc_name} offset {reloc_offset} disagrees with field layout."
             )
-    if int(hw_desc["reloc64_set_base_offset"]) != int(field_by_name["in_base"]["offset"]):
+    reloc64_off = _require_int(
+        "hw_tile_desc.reloc64_set_base_offset", hw_desc.get("reloc64_set_base_offset"), minimum=0
+    )
+    if reloc64_off != int(field_by_name["in_base"]["offset"]):
         raise ValueError("hw_tile_desc.reloc64_set_base_offset must match in_base field offset (4).")
 
     # Aliases -----------------------------------------------------------------------------------
@@ -1325,6 +1426,10 @@ def _hwd_build_model(
             name = item["name"]
             if not isinstance(name, str) or not name.isidentifier():
                 raise ValueError(f"{where}.name must be an identifier, got {name!r}.")
+            if name.startswith("reserved"):
+                raise ValueError(
+                    f"{where}: alias name {name!r} must not use the reserved* prefix."
+                )
             if name in canonical_names or any(a["name"] == name for a in aliases[field_name]):
                 raise ValueError(f"{where}: duplicate bitfield/alias name {name!r} in {field_name}.")
             shift = _require_int(f"{where}.shift", item["shift"], minimum=0)
@@ -1337,52 +1442,111 @@ def _hwd_build_model(
             aliases[field_name].append({
                 "name": name, "shift": shift, "width": width, "mask": mask, "reserved": False, "alias": True,
             })
-        expected_aliases = _HWD_REQUIRED_ALIASES.get(field_name, ())
-        actual_aliases = tuple((a["name"], a["shift"], a["width"]) for a in aliases[field_name])
-        if actual_aliases != expected_aliases:
-            raise ValueError(
-                f"hw_tile_desc.aliases.{field_name} does not match frozen aliases {expected_aliases!r}, "
-                f"got {actual_aliases!r}."
-            )
 
-    # Closed enums ------------------------------------------------------------------------------
-    enums = plan_spec.get("enums")
-    if not isinstance(enums, Mapping):
-        raise ValueError("Plan contract spec 'enums' must be an object.")
-    for enum_name, expected in _HWD_REQUIRED_ENUMS.items():
-        actual_raw = enums.get(enum_name)
-        if not isinstance(actual_raw, Mapping):
-            raise ValueError(f"Plan contract enum {enum_name!r} must be an object.")
-        actual = {str(k): _require_int(f"enums.{enum_name}.{k}", v) for k, v in actual_raw.items()}
-        if actual != expected:
-            raise ValueError(
-                f"Plan contract enum {enum_name!r} must be exactly {expected!r}, got {actual!r}."
-            )
+    # Closed enums (spec-driven codes + semantic/width invariants) ------------------------------
+    enums = _hwd_parse_enums(plan_spec, bitfields, hw_desc)
 
     # Accounting / policy block -----------------------------------------------------------------
     accounting = hw_desc.get("accounting")
     if not isinstance(accounting, Mapping):
         raise ValueError("hw_tile_desc.accounting must be an object.")
-    _hwd_require_keys(
-        accounting, "hw_tile_desc.accounting",
-        set(_HWD_EXPECTED_ACCOUNTING.keys()),
+    _hwd_require_keys(accounting, "hw_tile_desc.accounting", set(_HWD_ACCOUNTING_KEYS))
+    for key, expected in _HWD_EXPECTED_ACCOUNTING.items():
+        if key in ("errors", "account_rules"):
+            if not isinstance(accounting[key], Mapping) or dict(accounting[key]) != expected:
+                raise ValueError(
+                    f"hw_tile_desc.accounting.{key} does not match the frozen closed contract."
+                )
+        elif accounting[key] != expected:
+            raise ValueError(
+                f"hw_tile_desc.accounting.{key} must be exactly {expected!r}."
+            )
+    raw_space = _require_int(
+        "hw_tile_desc.accounting.raw_space", accounting["raw_space"], minimum=0
     )
-    if {k: accounting[k] for k in ("raw_space", "onchip_space", "bindable_space_max")} != {
-        k: _HWD_EXPECTED_ACCOUNTING[k] for k in ("raw_space", "onchip_space", "bindable_space_max")
-    }:
-        raise ValueError("hw_tile_desc.accounting space constants must be raw=0/onchip=7/bindable_max=6.")
-    for key in ("input_vars", "plan_constants", "capability_constants", "features"):
-        if list(accounting[key]) != _HWD_EXPECTED_ACCOUNTING[key]:
-            raise ValueError(f"hw_tile_desc.accounting.{key} must be exactly {_HWD_EXPECTED_ACCOUNTING[key]!r}.")
-    if dict(accounting["errors"]) != _HWD_EXPECTED_ACCOUNTING["errors"]:
-        raise ValueError("hw_tile_desc.accounting.errors does not match the frozen error mapping.")
-    for key in ("feature_check", "account_rules"):
-        if accounting[key] != _HWD_EXPECTED_ACCOUNTING[key]:
-            raise ValueError(f"hw_tile_desc.accounting.{key} does not match the frozen closed contract.")
-    if int(accounting["bindable_space_max"]) != int(hw_desc["max_set_base_space_id"]):
+    onchip_space = _require_int(
+        "hw_tile_desc.accounting.onchip_space", accounting["onchip_space"], minimum=0
+    )
+    bindable_space_max = _require_int(
+        "hw_tile_desc.accounting.bindable_space_max",
+        accounting["bindable_space_max"],
+        minimum=0,
+    )
+    if raw_space != enums["addr_space"]["RAW"]:
+        raise ValueError(
+            f"hw_tile_desc.accounting.raw_space {raw_space} != enum addr_space.RAW "
+            f"({enums['addr_space']['RAW']})."
+        )
+    if onchip_space != enums["addr_space"]["ONCHIP"]:
+        raise ValueError(
+            f"hw_tile_desc.accounting.onchip_space {onchip_space} != enum addr_space.ONCHIP "
+            f"({enums['addr_space']['ONCHIP']})."
+        )
+    if bindable_space_max != _require_int(
+        "hw_tile_desc.max_set_base_space_id", hw_desc.get("max_set_base_space_id"), minimum=0
+    ):
         raise ValueError(
             "hw_tile_desc.accounting.bindable_space_max must equal hw_tile_desc.max_set_base_space_id."
         )
+    if len({raw_space, onchip_space, bindable_space_max}) != 3:
+        raise ValueError(
+            "hw_tile_desc.accounting raw_space/onchip_space/bindable_space_max must be distinct."
+        )
+    op_space_bits = _hwd_match_bitfield(bitfields, "addr_space_cfg", "op_space_id")
+    if bindable_space_max > ((1 << int(op_space_bits["width"])) - 1):
+        raise ValueError(
+            f"hw_tile_desc.accounting.bindable_space_max {bindable_space_max} does not fit "
+            f"{int(op_space_bits['width'])}-bit addr_space_cfg.op_space_id."
+        )
+    space_widths = [
+        int(b["width"])
+        for b in bitfields["addr_space_cfg"]
+        if not b["reserved"] and b["name"].endswith("_space")
+    ]
+    space_max = (1 << min(space_widths)) - 1
+    for label, val in (
+        ("raw_space", raw_space),
+        ("onchip_space", onchip_space),
+        ("bindable_space_max", bindable_space_max),
+    ):
+        if val > space_max:
+            raise ValueError(
+                f"hw_tile_desc.accounting.{label} {val} exceeds {min(space_widths)}-bit space field width."
+            )
+
+    # Capability features (dynamic from capability spec; accounting.features lists them) ---------
+    cap_feature_masks = _hwd_cap_feature_masks(cap_spec)
+    raw_features = accounting["features"]
+    if not isinstance(raw_features, list) or not raw_features:
+        raise ValueError("hw_tile_desc.accounting.features must be a non-empty list.")
+    feature_names_list: list[str] = []
+    for idx, name in enumerate(raw_features):
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError(
+                f"hw_tile_desc.accounting.features[{idx}] must be an identifier, got {name!r}."
+            )
+        if name in feature_names_list:
+            raise ValueError(
+                f"hw_tile_desc.accounting.features contains duplicate feature {name!r}."
+            )
+        feature_names_list.append(name)
+    if cap_feature_masks is not None:
+        dynamic_feature_names = list(cap_feature_masks.keys())
+        if set(feature_names_list) != set(dynamic_feature_names):
+            raise ValueError(
+                "hw_tile_desc.accounting.features must match dynamic capability features "
+                f"{dynamic_feature_names!r}, got {feature_names_list!r}."
+            )
+        feature_masks = cap_feature_masks
+        model_feature_names = tuple(dynamic_feature_names)
+    else:
+        if "CORE_BASE" not in feature_names_list:
+            raise ValueError(
+                "hw_tile_desc.accounting.features must include 'CORE_BASE'."
+            )
+        feature_masks = {name: 0 for name in feature_names_list}
+        model_feature_names = tuple(feature_names_list)
+    feature_names = set(feature_names_list)
 
     # Variables / expressions -------------------------------------------------------------------
     var_order: list[str] = []
@@ -1444,11 +1608,11 @@ def _hwd_build_model(
     raw_desc_ops = hw_desc.get("desc_ops")
     if not isinstance(raw_desc_ops, Mapping):
         raise ValueError("hw_tile_desc.desc_ops must be an object.")
-    desc_enum = _HWD_REQUIRED_ENUMS["desc_opcode"]
+    desc_enum = enums["desc_opcode"]
     if set(raw_desc_ops.keys()) != set(desc_enum.keys()):
         raise ValueError(
-            f"hw_tile_desc.desc_ops must contain exactly {sorted(desc_enum.keys())}, "
-            f"got {sorted(raw_desc_ops.keys())}."
+            f"hw_tile_desc.desc_ops must contain exactly spec enum desc_opcode keys "
+            f"{sorted(desc_enum.keys())}, got {sorted(raw_desc_ops.keys())}."
         )
     desc_ops: dict[str, dict[str, Any]] = {}
     for name in desc_enum:
@@ -1458,21 +1622,24 @@ def _hwd_build_model(
         code = _require_int(f"{where}.code", raw["code"], minimum=0)
         if code != desc_enum[name]:
             raise ValueError(f"{where}.code {code} != enum desc_opcode.{name} ({desc_enum[name]}).")
-        body = _hwd_rule_body(raw, where, all_vars, seen_ids, extra_keys={"code"})
+        body = _hwd_rule_body(
+            raw, where, all_vars, seen_ids, feature_names, extra_keys={"code"}
+        )
         body.update({"name": name, "code": code})
         desc_ops[name] = body
 
     raw_hw_ops = hw_desc.get("hw_ops")
     if not isinstance(raw_hw_ops, Mapping):
         raise ValueError("hw_tile_desc.hw_ops must be an object.")
-    hw_enum = _HWD_REQUIRED_ENUMS["hw_op_mode"]
+    hw_enum = enums["hw_op_mode"]
     if set(raw_hw_ops.keys()) != set(hw_enum.keys()):
         raise ValueError(
-            f"hw_tile_desc.hw_ops must contain exactly {sorted(hw_enum.keys())} "
+            f"hw_tile_desc.hw_ops must contain exactly spec enum hw_op_mode keys "
+            f"{sorted(hw_enum.keys())} "
             f"(missing={sorted(set(hw_enum) - set(raw_hw_ops))}, "
             f"extra={sorted(set(raw_hw_ops) - set(hw_enum))})."
         )
-    dma_sub_enum = _HWD_REQUIRED_ENUMS["dma_op_submode"]
+    dma_sub_enum = enums["dma_op_submode"]
     hw_ops: dict[str, dict[str, Any]] = {}
     for name in hw_enum:
         raw = raw_hw_ops[name]
@@ -1487,7 +1654,10 @@ def _hwd_build_model(
         op_mode_code = _require_int(f"{where}.op_mode", raw["op_mode"], minimum=0)
         if op_mode_code != hw_enum[name]:
             raise ValueError(f"{where}.op_mode {op_mode_code} != enum hw_op_mode.{name} ({hw_enum[name]}).")
-        body = _hwd_rule_body(raw, where, all_vars, seen_ids, extra_keys=(extra | {"op_mode"}))
+        body = _hwd_rule_body(
+            raw, where, all_vars, seen_ids, feature_names,
+            extra_keys=(extra | {"op_mode"}),
+        )
         body.update({"name": name, "op_mode_code": op_mode_code, "submodes": {}})
         if is_dma:
             raw_sub = raw.get("submodes")
@@ -1495,8 +1665,8 @@ def _hwd_build_model(
                 raise ValueError(f"{where}.submodes must be an object.")
             if set(raw_sub.keys()) != set(dma_sub_enum.keys()):
                 raise ValueError(
-                    f"{where}.submodes must contain exactly {sorted(dma_sub_enum.keys())}, "
-                    f"got {sorted(raw_sub.keys())}."
+                    f"{where}.submodes must contain exactly spec enum dma_op_submode keys "
+                    f"{sorted(dma_sub_enum.keys())}, got {sorted(raw_sub.keys())}."
                 )
             submodes: dict[str, dict[str, Any]] = {}
             for sub_name in dma_sub_enum:
@@ -1510,7 +1680,9 @@ def _hwd_build_model(
                     raise ValueError(
                         f"{swhere}.code {sub_code} != enum dma_op_submode.{sub_name} ({dma_sub_enum[sub_name]})."
                     )
-                sbody = _hwd_rule_body(sub_raw, swhere, all_vars, seen_ids, extra_keys={"code"})
+                sbody = _hwd_rule_body(
+                    sub_raw, swhere, all_vars, seen_ids, feature_names, extra_keys={"code"}
+                )
                 overlap = set(body["operands"]) & set(sbody["operands"])
                 if overlap:
                     raise ValueError(
@@ -1525,6 +1697,7 @@ def _hwd_build_model(
         "schema_version": _HWD_CONTRACT_SCHEMA_VERSION,
         "bytes": base_bytes,
         "word_bytes": base_word_bytes,
+        "align_semantics": _HWD_ALIGN_SEMANTICS,
         "fields": fields,
         "field_names": _HWD_FIELD_NAMES,
         "field_index": {f["name"]: f["word"] for f in fields},
@@ -1536,10 +1709,11 @@ def _hwd_build_model(
         "derived": derived,
         "plan_constants": plan_constants,
         "cap_constants": cap_constants,
-        "feature_masks": _hwd_feature_masks(cap_spec),
+        "feature_names": model_feature_names,
+        "feature_masks": feature_masks,
         "desc_ops": desc_ops,
         "hw_ops": hw_ops,
-        "enums": {k: dict(v) for k, v in _HWD_REQUIRED_ENUMS.items()},
+        "enums": {k: dict(v) for k, v in enums.items()},
         "accounting": {
             **{k: accounting[k] for k in (
                 "raw_space", "onchip_space", "bindable_space_max",
@@ -1757,27 +1931,44 @@ def validate_plan_spec(spec: Mapping[str, Any]) -> None:
     hw_desc = spec.get("hw_tile_desc")
     if not isinstance(hw_desc, Mapping):
         raise ValueError("Plan contract spec 'hw_tile_desc' must be an object.")
-    for key, expected in _PLAN_REQUIRED_HW_TILE_DESC.items():
-        if key == "reloc32_fields":
-            fields = hw_desc.get("reloc32_fields")
-            if not isinstance(fields, Mapping):
-                raise ValueError("hw_tile_desc.reloc32_fields must be an object.")
-            normalized_fields = {
-                str(name): _require_int(f"hw_tile_desc.reloc32_fields.{name}", off, minimum=0)
-                for name, off in fields.items()
-            }
-            if normalized_fields != expected:
-                raise ValueError(
-                    f"hw_tile_desc.reloc32_fields must be exactly {expected!r}, got {normalized_fields!r}."
-                )
-            for name, off in normalized_fields.items():
-                if int(off) % 4 != 0:
-                    raise ValueError(f"hw_tile_desc.reloc32_fields.{name} must be 4-byte aligned.")
-        else:
-            val = _require_int(f"hw_tile_desc.{key}", hw_desc.get(key), minimum=0)
-            if val != expected:
-                raise ValueError(f"Plan contract hw_tile_desc.{key} must be {expected}, got {val}.")
-    if int(hw_desc["reloc32_fields"]["in_base"]) != int(hw_desc["word_bytes"]):
+    for key in _PLAN_REQUIRED_HW_TILE_DESC_KEYS:
+        if key not in hw_desc:
+            raise ValueError(f"Plan contract spec missing hw_tile_desc.{key}.")
+    # Generator/ADR envelope keeps the 64B descriptor shape; bitfields/codes/scalars are
+    # validated structurally against spec/plan_contract.json and spec/capability_geometry.json.
+    if _require_int("hw_tile_desc.bytes", hw_desc["bytes"], minimum=0) != 64:
+        raise ValueError("hw_tile_desc.bytes must be 64.")
+    if _require_int("hw_tile_desc.word_bytes", hw_desc["word_bytes"], minimum=0) != 4:
+        raise ValueError("hw_tile_desc.word_bytes must be 4.")
+    fields = hw_desc.get("reloc32_fields")
+    if not isinstance(fields, Mapping):
+        raise ValueError("hw_tile_desc.reloc32_fields must be an object.")
+    normalized_fields = {
+        str(name): _require_int(f"hw_tile_desc.reloc32_fields.{name}", off, minimum=0)
+        for name, off in fields.items()
+    }
+    if set(normalized_fields.keys()) != set(_PLAN_HW_TILE_DESC_RELOC32_FIELDS.keys()):
+        raise ValueError(
+            f"hw_tile_desc.reloc32_fields must contain exactly "
+            f"{sorted(_PLAN_HW_TILE_DESC_RELOC32_FIELDS.keys())}, got {sorted(normalized_fields.keys())}."
+        )
+    for name, off in normalized_fields.items():
+        if off % 4 != 0:
+            raise ValueError(f"hw_tile_desc.reloc32_fields.{name} must be 4-byte aligned.")
+    for key in (
+        "opcode_word",
+        "opcode_shift",
+        "opcode_mask",
+        "op_space_id_shift",
+        "op_space_id_mask",
+        "opcode_tile",
+        "opcode_set_base",
+        "opcode_nop_fence",
+        "reloc64_set_base_offset",
+        "max_set_base_space_id",
+    ):
+        _require_int(f"hw_tile_desc.{key}", hw_desc[key], minimum=0)
+    if int(normalized_fields["in_base"]) != int(hw_desc["word_bytes"]):
         raise ValueError("hw_tile_desc.reloc32_fields.in_base must match word_bytes.")
     if int(hw_desc["bytes"]) != 16 * int(hw_desc["word_bytes"]):
         raise ValueError("hw_tile_desc.bytes must equal 16 * word_bytes.")
@@ -2001,9 +2192,10 @@ def render_plan_python_module(plan_spec: Mapping[str, Any]) -> str:
         f"LP_HW_TILE_DESC_OP_SET_BASE = {_py_literal(int(hw_desc['opcode_set_base']))}",
         f"LP_HW_TILE_DESC_OP_NOP_FENCE = {_py_literal(int(hw_desc['opcode_nop_fence']))}",
     ]
-    for name, off in _PLAN_HW_TILE_DESC_RELOC32_FIELDS.items():
+    for name in _PLAN_HW_TILE_DESC_RELOC32_FIELDS:
         lines.append(
-            f"LP_HW_TILE_DESC_RELOC32_{name.upper()}_OFFSET = {_py_literal(int(off))}"
+            f"LP_HW_TILE_DESC_RELOC32_{name.upper()}_OFFSET = "
+            f"{_py_literal(int(hw_desc['reloc32_fields'][name]))}"
         )
     reloc32_offsets = tuple(int(hw_desc["reloc32_fields"][name]) for name in _PLAN_HW_TILE_DESC_RELOC32_FIELDS)
     lines += [
@@ -3053,22 +3245,27 @@ def render_hw_desc_python_module(
         for key, val in vals.items():
             lines.append(f"{prefix}_{key} = {int(val)}")
         lines.append(f"{prefix}S = {_hwd_py_literal(dict(vals))}")
+    feature_names = model["feature_names"]
     lines += [
         "",
         "# Capability / Plan Constants ---------------------------------------------------------------------",
+        "# operand.align is metadata only: computed and returned in evaluation results, not enforced as",
+        "# operand offset alignment. Actual alignment constraints are align_span span expressions,",
+        "# config checks, and 64B package binding alignment.",
+        "HWD_OPERAND_ALIGN_SEMANTICS = 'metadata_only'",
     ]
-    for name in _HWD_FEATURE_NAMES:
+    for name in feature_names:
         lines.append(f"HWD_FEAT_{name} = {int(model['feature_masks'][name])}")
     for name, val in model["feature_masks"].items():
-        if name not in _HWD_FEATURE_NAMES:
+        if name not in feature_names:
             lines.append(f"HWD_FEAT_BIT_{name} = {int(val)}")
     lines.append(
         "HWD_FEATURES = {"
-        + ", ".join(f"{name!r}: {int(model['feature_masks'][name])}" for name in _HWD_FEATURE_NAMES)
+        + ", ".join(f"{name!r}: {int(model['feature_masks'][name])}" for name in feature_names)
         + "}"
     )
     lines.append(
-        f"HWD_FEATURE_FULL = {int(sum(int(model['feature_masks'][n]) for n in _HWD_FEATURE_NAMES if n != 'CORE_BASE'))}"
+        f"HWD_FEATURE_FULL = {int(sum(int(model['feature_masks'][n]) for n in feature_names if n != 'CORE_BASE'))}"
     )
     for name, val in model["plan_constants"].items():
         lines.append(f"HWD_{name} = {int(val)}")
@@ -3662,6 +3859,8 @@ def render_hw_desc_header(
     enums = model["enums"]
     var_order = model["var_order"]
     var_id = {name: idx for idx, name in enumerate(var_order)}
+    max_feature_bit = max((int(v) for v in model["feature_masks"].values()), default=0)
+    feature_mask_c_type = "uint32_t" if max_feature_bit > 0xFFFF else "uint16_t"
 
     # Compile expressions to RPN and gather tables.
     rpn_program: list[tuple[int, int, int]] = []  # (op_id, a, imm)
@@ -3831,6 +4030,14 @@ def render_hw_desc_header(
         "#define LP_HWD_UNUSED",
         "#endif",
         "",
+        "/*",
+        " * Operand align metadata semantics: operand.align is metadata only (computed and",
+        " * returned via lp_hwd_eval_result_t.operand_align); it is not enforced as operand",
+        " * offset alignment. Actual alignment constraints are align_span span expressions,",
+        " * config checks, and 64B package binding alignment.",
+        " */",
+        "#define LP_HWD_OPERAND_ALIGN_SEMANTICS_METADATA_ONLY 1u",
+        "",
         f"#define LP_HWD_CONTRACT_SCHEMA_VERSION {int(model['schema_version'])}u",
         f"#define LP_HWD_BYTES {int(model['bytes'])}u",
         f"#define LP_HWD_WORD_BYTES {int(model['word_bytes'])}u",
@@ -3868,7 +4075,7 @@ def render_hw_desc_header(
         for key, val in enums[enum_name].items():
             lines.append(f"#define {prefix}_{key} {int(val)}u")
     lines.append("")
-    for name in _HWD_FEATURE_NAMES:
+    for name in model["feature_names"]:
         lines.append(f"#define LP_HWD_FEAT_{name} {int(model['feature_masks'][name])}u")
     for name, val in model["plan_constants"].items():
         lines.append(f"#define LP_HWD_{name} {int(val)}u")
@@ -4058,7 +4265,7 @@ def render_hw_desc_header(
         "",
         "typedef struct {",
         "    lp_hwd_expr_ref_t when;",
-        "    uint16_t          mask;",
+        f"    {feature_mask_c_type}          mask;",
         "    uint16_t          reserved;",
         "} lp_hwd_feature_rule_t;",
         "",

@@ -21,6 +21,7 @@
 #include "litenpu_reloc.h"
 #include "litenpu_hw_desc_contract_gen.h"
 #include "litenpu_hw_regs.h"
+#include "litenpu_plan_loader_internal.h"
 
 /* Real HWTileDesc layout/relocation field offsets must match the generated contract constants. */
 LITENPU_STATIC_ASSERT(sizeof(litenpu_hw_tile_desc_t) == LP_HWD_BYTES,
@@ -1693,13 +1694,14 @@ static uint8_t lp_pv_buffer_copies(
 
 /* Full v6 Package Validation ------------------------------------------------------------------- */
 
-int lp_plan_validate_v6_package(
-    const void             *pkg_data,
-    uint32_t                pkg_bytes,
-    const lp_hw_geometry_t *expected_hw_geometry,
-    uint32_t                available_features)
+static int lp_pv_validate_v6_package_ctx(
+    const void                        *pkg_data,
+    uint32_t                           pkg_bytes,
+    const lp_plan_validation_context_t *ctx)
 {
     const uint8_t  *pkg = (const uint8_t *)pkg_data;
+    const lp_hw_geometry_t *expected_hw_geometry;
+    uint32_t        available_features;
     lp_pv_section_t sections[LP_MAX_SECTIONS];
     lp_hw_geometry_t geom;
     lp_plan_header_t ph;
@@ -1747,9 +1749,16 @@ int lp_plan_validate_v6_package(
     int             has_pipelined = 0;
     int             rc;
 
-    if (pkg == NULL) {
+    if (pkg == NULL || ctx == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }
+    if ((ctx->flags & ~(uint32_t)LP_PLAN_VALIDATION_FLAGS_KNOWN) != 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    expected_hw_geometry = ((ctx->flags & LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH) != 0u)
+                               ? NULL
+                               : &ctx->hw_geometry;
+    available_features = ctx->available_features;
     if (pkg_bytes < 8u) {
         return LITENPU_ERR_PKG_TRUNCATED;
     }
@@ -2468,6 +2477,15 @@ int lp_plan_validate_v6_package(
             }
         }
     }
+    if ((ctx->flags & LP_PLAN_VALIDATION_FLAG_CHECK_DESC_CONFIG) != 0u) {
+        for (i = 0u; i < templates_size / (uint32_t)LP_HWD_BYTES; ++i) {
+            const uint8_t *desc = templates_raw + (size_t)i * LP_HWD_BYTES;
+            int desc_rc = lp_ld_eval_desc_full_ctx(desc, ctx, NULL, NULL);
+            if (desc_rc != LITENPU_OK) {
+                return desc_rc;
+            }
+        }
+    }
     if (has_pipelined != 0) {
         return LITENPU_ERR_UNSUPPORTED_OP;
     }
@@ -2482,4 +2500,36 @@ int lp_plan_validate_v6_package(
     }
     (void)lp_pv_buffer_copies;
     return LITENPU_OK;
+}
+
+int lp_plan_validate_v6_package_ctx(
+    const void                        *pkg_data,
+    uint32_t                           pkg_bytes,
+    const lp_plan_validation_context_t *ctx)
+{
+    return lp_pv_validate_v6_package_ctx(pkg_data, pkg_bytes, ctx);
+}
+
+int lp_plan_validate_v6_package(
+    const void             *pkg_data,
+    uint32_t                pkg_bytes,
+    const lp_hw_geometry_t *expected_hw_geometry,
+    uint32_t                available_features)
+{
+    lp_plan_validation_context_t ctx;
+
+    {
+        uint8_t *p = (uint8_t *)&ctx;
+        size_t   n;
+        for (n = 0u; n < sizeof(ctx); ++n) {
+            p[n] = 0u;
+        }
+    }
+    ctx.available_features = available_features;
+    if (expected_hw_geometry != NULL) {
+        ctx.hw_geometry = *expected_hw_geometry;
+    } else {
+        ctx.flags |= LP_PLAN_VALIDATION_FLAG_IGNORE_GEOMETRY_MATCH;
+    }
+    return lp_pv_validate_v6_package_ctx(pkg_data, pkg_bytes, &ctx);
 }

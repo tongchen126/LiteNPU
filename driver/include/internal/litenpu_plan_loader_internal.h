@@ -79,13 +79,69 @@ int lp_ld_check_tensor_quant(
     uint32_t                constants_size,
     lp_load_diag_t         *d);
 
-/* Diagnostic pass mirroring frozen Phase 3A validator order. */
+/* Generated descriptor evaluator bridge shared by validator + diagnostic pass. */
+
+static inline int lp_ld_map_hwd_eval_failure(
+    int      eval_rc,
+    uint32_t required_features,
+    uint32_t available_features)
+{
+    if (eval_rc == LP_HWD_RULE_OK) {
+        return LITENPU_OK;
+    }
+    if (eval_rc == LP_HWD_RULE_ERR_EACCES) {
+        return LITENPU_ERR_ARENA_TOO_SMALL;
+    }
+    if ((required_features & ~available_features) != 0u) {
+        return LITENPU_ERR_HW_CAPS_MISMATCH;
+    }
+    return LITENPU_ERR_BAD_PACKAGE;
+}
+
+static inline int lp_ld_eval_desc_full_ctx(
+    const uint8_t                      *desc,
+    const lp_plan_validation_context_t *ctx,
+    lp_hwd_eval_result_t               *res_out,
+    int                                *eval_rc_out)
+{
+    uint32_t                words[LP_HWD_FIELD_COUNT];
+    lp_hwd_eval_inputs_t    in;
+    lp_hwd_eval_result_t    local_res;
+    lp_hwd_eval_result_t   *res = (res_out != NULL) ? res_out : &local_res;
+    int                     rc;
+
+    lp_hwd_desc_unpack(desc, words);
+    in.tile_m       = ctx->hw_geometry.tile_m;
+    in.tile_n       = ctx->hw_geometry.tile_n;
+    in.tile_k       = ctx->hw_geometry.tile_k;
+    in.simd_k       = ctx->hw_geometry.simd_k;
+    in.lanes_n      = ctx->hw_geometry.lanes_n;
+    in.dma_bytes    = ctx->hw_geometry.dma_bus_width / 8u;
+    in.feature_mask = ctx->available_features;
+    in.dtype_mask   = ctx->dtype_mask;
+    in.onchip_bytes = ctx->onchip_bytes;
+    rc = lp_hwd_eval_desc_ex(words, &in, res, LP_HWD_EVAL_FLAG_CHECK_CONFIG);
+    if (eval_rc_out != NULL) {
+        *eval_rc_out = rc;
+    }
+    return lp_ld_map_hwd_eval_failure(rc, res->required_features,
+                                      ctx->available_features);
+}
+
+/* Diagnostic pass mirroring frozen Phase 3A validator order (legacy structural wrapper). */
 int lp_ld_diag_pass(
     const uint8_t          *pkg,
     uint32_t                pkg_bytes,
     const lp_hw_geometry_t *expected_geometry,
     uint32_t                available_features,
     lp_load_diag_t         *d);
+
+/* Context-aware diagnostic pass (mirrors lp_plan_validate_v6_package_ctx). */
+int lp_ld_diag_pass_ctx(
+    const uint8_t                      *pkg,
+    uint32_t                            pkg_bytes,
+    const lp_plan_validation_context_t *ctx,
+    lp_load_diag_t                     *d);
 
 #ifdef __cplusplus
 }

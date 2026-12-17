@@ -6,12 +6,14 @@
  *
  * Self-contained freestanding C99 bare-metal production demo entrypoint for
  * LiteNPU v4 (`demo_baremetal`). Zero `malloc`/`free`/`printf`:
- *   - Phase 1: BIOS-style Hardware POST (`litenpu_demo_run_all` 0-ULP + GOPS)
+ *   - Phase 1: BIOS-style Hardware POST (`litenpu_demo_run_all` 0-ULP + GOPS),
+ *              compile-time gated by `DEMO_ENABLE_POST` (default 1)
  *   - Phase 2: Load active model (`--onnx` payload in DDR or built-in default)
  *              and verify 1 golden inference (0-ULP)
  *   - Phase 3: Continuous external FPGA Wishbone component service loop via
- *              `soc.npu_bridge` (`CSR_NPU_BRIDGE_*`) with cache coherency &
- *              bit-exact RTL batch checksum verification
+ *              `soc.npu_bridge` (`CSR_NPU_BRIDGE_*`) with cache coherency,
+ *              64B-aligned batch frame strides & bit-exact RTL batch checksum
+ *              verification
  */
 
 #include <stdbool.h>
@@ -55,6 +57,13 @@ extern char _ebss[];
 #define DEMO_MAX_BATCHES 0u /* 0 = continuous service loop forever */
 #endif
 
+#ifndef DEMO_ENABLE_POST
+#define DEMO_ENABLE_POST 1u /* 1 = run Phase 1 POST self-test; 0 = skip in production */
+#endif
+
+#define DEMO_BM_FRAME_ALIGN       64u
+#define DEMO_BM_BRIDGE_SAMPLE_MAX 0xFFFFFFu /* Bridge CSRs use 24-bit frame strides */
+
 typedef struct {
     uint32_t magic;
     uint32_t version;
@@ -74,6 +83,8 @@ static litenpu_runner_in_t  g_bm_run_ins[DEMO_BM_MAX_MODEL_IO];
 static litenpu_runner_out_t g_bm_run_outs[DEMO_BM_MAX_MODEL_IO];
 static uint32_t             g_bm_in_offsets[DEMO_BM_MAX_MODEL_IO];
 static uint32_t             g_bm_out_offsets[DEMO_BM_MAX_MODEL_IO];
+static uint32_t             g_bm_in_sizes[DEMO_BM_MAX_MODEL_IO];
+static uint32_t             g_bm_out_sizes[DEMO_BM_MAX_MODEL_IO];
 
 int main(void);
 
@@ -290,6 +301,7 @@ static void demo_uart_put_fixed_x10(uint32_t val_x10)
     demo_uart_putc((char)('0' + frac));
 }
 
+#if DEMO_ENABLE_POST
 static void demo_uart_log(void *ctx, const char *msg)
 {
     (void)ctx;
@@ -297,6 +309,7 @@ static void demo_uart_log(void *ctx, const char *msg)
     demo_uart_putc('\n');
     demo_uart_sync();
 }
+#endif
 
 /* DDR BO Arena Placement Helper (Strictly Above `_ebss` & Optional ONNX Payload) --------------- */
 
@@ -306,6 +319,130 @@ static uintptr_t demo_align_up_ptr(uintptr_t val, uintptr_t align)
         return val & ~(align - (uintptr_t)1u);
     }
     return (val + (align - (uintptr_t)1u)) & ~(align - (uintptr_t)1u);
+}
+
+#ifdef CSR_NPU_BRIDGE_BASE
+static bool demo_align_up_u32(uint32_t val, uint32_t align, uint32_t *out)
+{
+    uint32_t rem;
+
+    if (out == NULL || align == 0u || (align & (align - 1u)) != 0u) {
+        return false;
+    }
+    rem = val & (align - 1u);
+    if (rem == 0u) {
+        *out = val;
+        return true;
+    }
+    if (val > (UINT32_MAX - (align - rem))) {
+        return false;
+    }
+    *out = val + (align - rem);
+    return true;
+}
+
+/* Batch Frame Layout / BO Sizing (64B-Aligned Strides, Overflow-Checked) ----------------------- */
+
+typedef struct {
+    uint32_t in_frame_stride;
+    uint32_t out_frame_stride;
+    uint32_t in_total_bytes;
+    uint32_t out_total_bytes;
+    uint32_t in_bo_bytes;
+    uint32_t out_bo_bytes;
+    uint32_t total_out_words;
+} demo_bridge_batch_plan_t;
+
+static bool demo_bridge_batch_plan_compute(
+    uint32_t                  batch_size,
+    uint32_t                  sample_in_bytes,
+    uint32_t                  sample_out_bytes,
+    demo_bridge_batch_plan_t *out)
+{
+    uint32_t in_stride;
+    uint32_t out_stride;
+    uint32_t in_total;
+    uint32_t out_total;
+
+    if (out == NULL) {
+        return false;
+    }
+    out->in_frame_stride  = 0u;
+    out->out_frame_stride = 0u;
+    out->in_total_bytes   = 0u;
+    out->out_total_bytes  = 0u;
+    out->in_bo_bytes      = 0u;
+    out->out_bo_bytes     = 0u;
+    out->total_out_words  = 0u;
+    if (batch_size == 0u || batch_size > 0xFFFFu ||
+        sample_in_bytes == 0u || sample_out_bytes == 0u) {
+        return false;
+    }
+    if (!demo_align_up_u32(sample_in_bytes, DEMO_BM_FRAME_ALIGN, &in_stride) ||
+        !demo_align_up_u32(sample_out_bytes, DEMO_BM_FRAME_ALIGN, &out_stride)) {
+        return false;
+    }
+    if (in_stride > DEMO_BM_BRIDGE_SAMPLE_MAX ||
+        out_stride > DEMO_BM_BRIDGE_SAMPLE_MAX) {
+        return false;
+    }
+    if (batch_size > ((UINT32_MAX - 63u) / in_stride) ||
+        batch_size > ((UINT32_MAX - 63u) / out_stride)) {
+        return false;
+    }
+    in_total  = batch_size * in_stride;
+    out_total = batch_size * out_stride;
+    out->in_frame_stride  = in_stride;
+    out->out_frame_stride = out_stride;
+    out->in_total_bytes   = in_total;
+    out->out_total_bytes  = out_total;
+    out->in_bo_bytes      = (in_total < 64u) ? 64u : in_total;
+    out->out_bo_bytes     = (out_total < 64u) ? 64u : out_total;
+    out->total_out_words  = (out_total + 3u) >> 2;
+    return true;
+}
+#endif /* CSR_NPU_BRIDGE_BASE */
+
+/* Multi-IO Metadata Range Bounds & Non-Overlap Validation --------------------------------------- */
+
+static bool demo_io_ranges_valid(
+    uint32_t        count,
+    const uint32_t *offsets,
+    const uint32_t *sizes,
+    uint32_t        total_bytes)
+{
+    uint32_t i;
+    uint32_t j;
+
+    if (count > DEMO_BM_MAX_MODEL_IO) {
+        return false;
+    }
+    if (count > 0u && (offsets == NULL || sizes == NULL)) {
+        return false;
+    }
+    for (i = 0u; i < count; ++i) {
+        uint32_t off = offsets[i];
+        uint32_t sz  = sizes[i];
+
+        if (off > total_bytes || sz > (total_bytes - off)) {
+            return false;
+        }
+        if (sz == 0u) {
+            continue;
+        }
+        for (j = 0u; j < i; ++j) {
+            uint32_t off_j = offsets[j];
+            uint32_t sz_j  = sizes[j];
+
+            if (sz_j == 0u) {
+                continue;
+            }
+            if (off < (off_j + sz_j) && off_j < (off + sz)) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 #if defined(DEMO_ONNX_PAYLOAD_ADDR) && defined(MAIN_RAM_BASE) && defined(MAIN_RAM_SIZE)
@@ -516,7 +653,6 @@ int main(void)
     litenpu_device_cfg_t    dev_cfg;
     litenpu_device_t       *dev    = NULL;
     litenpu_runner_t       *runner = NULL;
-    litenpu_demo_summary_t  summary;
     litenpu_runner_cfg_t    rcfg;
     litenpu_io_info_t       in_info          = {0};
     litenpu_io_info_t       out_info         = {0};
@@ -527,6 +663,9 @@ int main(void)
     const uint8_t          *golden_out_ptr   = NULL;
     uint32_t                golden_out_bytes = 0u;
     bool                    used_onnx_payload = false;
+#ifdef CSR_NPU_BRIDGE_BASE
+    bool                    model_io_meta_ok = false;
+#endif
     char                    model_name[32];
     uint32_t                num_layers  = 0u;
     uint32_t                hw_layers   = 0u;
@@ -535,7 +674,6 @@ int main(void)
     uint32_t                n_in        = 0u;
     uint32_t                n_out       = 0u;
     int                     rc;
-    uint32_t                c;
     uint32_t                i;
 
 #ifdef CSR_UART_BASE
@@ -643,69 +781,79 @@ int main(void)
         }
     }
 
-    /* Phase 1: BIOS-Style Hardware POST -------------------------------------------------------- */
-    rc = litenpu_demo_run_all(dev, demo_uart_log, NULL, &summary);
+    /* Phase 1: BIOS-Style Hardware POST (Compile-Time Gated by `DEMO_ENABLE_POST`) ------------- */
+#if DEMO_ENABLE_POST
+    {
+        litenpu_demo_summary_t summary;
+        uint32_t               c;
 
-    demo_uart_puts("[BAREMETAL-DEMO] SUMMARY num_cores=");
-    demo_uart_put_u32(summary.num_cores);
-    demo_uart_puts(" feature_mask=");
-    demo_uart_put_hex32(summary.feature_mask);
-    demo_uart_puts(" workloads_hw_passed=");
-    demo_uart_put_u32(summary.workloads_hw_passed);
-    demo_uart_puts(" workloads_skipped=");
-    demo_uart_put_u32(summary.workloads_skipped);
-    demo_uart_puts(" checked_bytes=");
-    demo_uart_put_u64(summary.checked_bytes);
-    demo_uart_puts(" max_ulp_diff=");
-    demo_uart_put_u32(summary.max_ulp_diff);
-    demo_uart_putc('\n');
+        rc = litenpu_demo_run_all(dev, demo_uart_log, NULL, &summary);
 
-    demo_uart_puts("[BAREMETAL-DEMO] PER_CORE_JOBS");
-    for (c = 0u; c < summary.num_cores && c < 8u; ++c) {
-        demo_uart_puts(" core");
-        demo_uart_put_u32(c);
-        demo_uart_putc('=');
-        demo_uart_put_u64(summary.per_core_completed[c]);
-    }
-    demo_uart_putc('\n');
-
-    demo_uart_puts("[BAREMETAL-DEMO] GOPS logical_ops=");
-    demo_uart_put_u64(summary.total_logical_ops);
-    demo_uart_puts(" padded_ops=");
-    demo_uart_put_u64(summary.total_padded_ops);
-    demo_uart_puts(" hw_cycles=");
-    demo_uart_put_u64(summary.total_hw_cycles);
-    demo_uart_puts(" stall_cycles=");
-    demo_uart_put_u64(summary.total_stall_cycles);
-    demo_uart_puts(" elapsed_us=");
-    demo_uart_put_u64(summary.elapsed_us);
-    demo_uart_puts(" measured=");
-    demo_uart_put_fixed_x100(summary.measured_gops_x100);
-    demo_uart_puts(" padded=");
-    demo_uart_put_fixed_x100(summary.padded_gops_x100);
-    demo_uart_puts(" stall_pct=");
-    demo_uart_put_fixed_x10(summary.stall_pct_x10);
-    demo_uart_puts("%\n");
-
-    if (rc == LITENPU_OK &&
-        summary.workloads_failed == 0u &&
-        summary.workloads_hw_passed > 0u &&
-        summary.max_ulp_diff == 0u) {
-        demo_uart_puts("[BAREMETAL-DEMO] RESULT: PASS (0-ULP)\n");
-    } else {
-        demo_uart_puts("[BAREMETAL-DEMO] RESULT: FAIL (rc=");
-        demo_uart_put_i32((int32_t)rc);
-        demo_uart_puts(" failed=");
-        demo_uart_put_u32(summary.workloads_failed);
-        demo_uart_puts(" max_ulp=");
+        demo_uart_puts("[BAREMETAL-DEMO] SUMMARY num_cores=");
+        demo_uart_put_u32(summary.num_cores);
+        demo_uart_puts(" feature_mask=");
+        demo_uart_put_hex32(summary.feature_mask);
+        demo_uart_puts(" workloads_hw_passed=");
+        demo_uart_put_u32(summary.workloads_hw_passed);
+        demo_uart_puts(" workloads_skipped=");
+        demo_uart_put_u32(summary.workloads_skipped);
+        demo_uart_puts(" checked_bytes=");
+        demo_uart_put_u64(summary.checked_bytes);
+        demo_uart_puts(" max_ulp_diff=");
         demo_uart_put_u32(summary.max_ulp_diff);
-        demo_uart_puts(")\n");
-        demo_uart_sync();
-        litenpu_close(dev);
-        for (;;) {
+        demo_uart_putc('\n');
+
+        demo_uart_puts("[BAREMETAL-DEMO] PER_CORE_JOBS");
+        for (c = 0u; c < summary.num_cores && c < 8u; ++c) {
+            demo_uart_puts(" core");
+            demo_uart_put_u32(c);
+            demo_uart_putc('=');
+            demo_uart_put_u64(summary.per_core_completed[c]);
         }
+        demo_uart_putc('\n');
+
+        demo_uart_puts("[BAREMETAL-DEMO] GOPS logical_ops=");
+        demo_uart_put_u64(summary.total_logical_ops);
+        demo_uart_puts(" padded_ops=");
+        demo_uart_put_u64(summary.total_padded_ops);
+        demo_uart_puts(" hw_cycles=");
+        demo_uart_put_u64(summary.total_hw_cycles);
+        demo_uart_puts(" stall_cycles=");
+        demo_uart_put_u64(summary.total_stall_cycles);
+        demo_uart_puts(" elapsed_us=");
+        demo_uart_put_u64(summary.elapsed_us);
+        demo_uart_puts(" measured=");
+        demo_uart_put_fixed_x100(summary.measured_gops_x100);
+        demo_uart_puts(" padded=");
+        demo_uart_put_fixed_x100(summary.padded_gops_x100);
+        demo_uart_puts(" stall_pct=");
+        demo_uart_put_fixed_x10(summary.stall_pct_x10);
+        demo_uart_puts("%\n");
+
+        if (rc == LITENPU_OK &&
+            summary.workloads_failed == 0u &&
+            summary.workloads_hw_passed > 0u &&
+            summary.max_ulp_diff == 0u) {
+            demo_uart_puts("[BAREMETAL-DEMO] RESULT: PASS (0-ULP)\n");
+        } else {
+            demo_uart_puts("[BAREMETAL-DEMO] RESULT: FAIL (rc=");
+            demo_uart_put_i32((int32_t)rc);
+            demo_uart_puts(" failed=");
+            demo_uart_put_u32(summary.workloads_failed);
+            demo_uart_puts(" max_ulp=");
+            demo_uart_put_u32(summary.max_ulp_diff);
+            demo_uart_puts(")\n");
+            demo_uart_sync();
+            litenpu_close(dev);
+            for (;;) {
+            }
+        }
+        demo_uart_sync();
     }
+#else
+    demo_uart_puts("[BAREMETAL-DEMO] Phase 1 POST skipped (DEMO_ENABLE_POST=0)\n");
     demo_uart_sync();
+#endif
 
     /* Phase 2: Load Active Model (User `--onnx` in DDR or Built-in Default) -------------------- */
     for (i = 0u; i < 32u; ++i) {
@@ -824,6 +972,8 @@ int main(void)
             g_bm_out_bos[i]     = NULL;
             g_bm_in_offsets[i]  = 0u;
             g_bm_out_offsets[i] = 0u;
+            g_bm_in_sizes[i]    = 0u;
+            g_bm_out_sizes[i]   = 0u;
         }
         if (io_meta_ok) {
             for (i = 0u; i < n_in; ++i) {
@@ -831,6 +981,7 @@ int main(void)
                     io_meta_ok = false;
                     break;
                 }
+                g_bm_in_sizes[i]   = g_bm_in_infos[i].byte_size;
                 g_bm_in_offsets[i] = total_in_bytes;
                 if (UINT32_MAX - total_in_bytes < g_bm_in_infos[i].byte_size) {
                     io_meta_ok = false;
@@ -839,12 +990,17 @@ int main(void)
                 total_in_bytes += g_bm_in_infos[i].byte_size;
             }
         }
+        if (io_meta_ok &&
+            !demo_io_ranges_valid(n_in, g_bm_in_offsets, g_bm_in_sizes, total_in_bytes)) {
+            io_meta_ok = false;
+        }
         if (io_meta_ok) {
             for (i = 0u; i < n_out; ++i) {
                 if (litenpu_runner_get_output_info(runner, i, &g_bm_out_infos[i]) != LITENPU_OK) {
                     io_meta_ok = false;
                     break;
                 }
+                g_bm_out_sizes[i]   = g_bm_out_infos[i].byte_size;
                 g_bm_out_offsets[i] = total_out_bytes;
                 if (UINT32_MAX - total_out_bytes < g_bm_out_infos[i].byte_size) {
                     io_meta_ok = false;
@@ -852,6 +1008,10 @@ int main(void)
                 }
                 total_out_bytes += g_bm_out_infos[i].byte_size;
             }
+        }
+        if (io_meta_ok &&
+            !demo_io_ranges_valid(n_out, g_bm_out_offsets, g_bm_out_sizes, total_out_bytes)) {
+            io_meta_ok = false;
         }
         if (n_in > 0u) {
             in_info = g_bm_in_infos[0];
@@ -870,19 +1030,29 @@ int main(void)
                         io_meta_ok = false;
                         break;
                     }
-                    g_bm_in_offsets[i] = g_demo_model_in_offsets[i];
+                    g_bm_in_sizes[i]    = g_demo_model_in_sizes[i];
+                    g_bm_in_offsets[i]  = g_demo_model_in_offsets[i];
                 }
                 for (i = 0u; i < n_out && io_meta_ok; ++i) {
                     if (g_bm_out_infos[i].byte_size != g_demo_model_out_sizes[i]) {
                         io_meta_ok = false;
                         break;
                     }
+                    g_bm_out_sizes[i]   = g_demo_model_out_sizes[i];
                     g_bm_out_offsets[i] = g_demo_model_out_offsets[i];
+                }
+                if (io_meta_ok &&
+                    (!demo_io_ranges_valid(n_in, g_bm_in_offsets, g_bm_in_sizes, total_in_bytes) ||
+                     !demo_io_ranges_valid(n_out, g_bm_out_offsets, g_bm_out_sizes, total_out_bytes))) {
+                    io_meta_ok = false;
                 }
             }
         }
 #else
         (void)used_onnx_payload;
+#endif
+#ifdef CSR_NPU_BRIDGE_BASE
+        model_io_meta_ok = io_meta_ok;
 #endif
 
         demo_uart_puts("[MODEL-LOAD] name=");
@@ -1051,27 +1221,30 @@ int main(void)
 #else
 #  define DEMO_BM_BRIDGE_SLOTS 1u
 #endif
-    if (litenpu_runner_num_inputs(runner) == 1u &&
-        litenpu_runner_num_outputs(runner) == 1u &&
+    if (model_io_meta_ok &&
+        n_in == 1u && n_out == 1u &&
         in_info.byte_size > 0u &&
         out_info.byte_size > 0u) {
-        uint32_t      batch_size         = npu_bridge_batch_size_read();
-        uint32_t      sample_in_bytes    = in_info.byte_size;
-        uint32_t      sample_out_bytes   = out_info.byte_size;
-        uint32_t      in_total_bytes;
-        uint32_t      out_total_bytes;
-        uint32_t      total_out_words;
-        uint32_t      in_alloc_bytes;
-        uint32_t      out_alloc_bytes;
-        litenpu_bo_t *in_bo[DEMO_BM_BRIDGE_SLOTS];
-        litenpu_bo_t *out_bo[DEMO_BM_BRIDGE_SLOTS];
-        bool          zero_copy_coherent;
-        uint32_t      period_cyc;
-        uint32_t      clock_hz;
-        uint32_t      interval_s;
-        uint32_t      last_seq           = 0u;
-        uint32_t      batch_num          = 0u;
-        uint32_t      s;
+        uint32_t                  batch_size         = npu_bridge_batch_size_read();
+        uint32_t                  sample_in_bytes    = in_info.byte_size;
+        uint32_t                  sample_out_bytes   = out_info.byte_size;
+        uint32_t                  in_frame_stride;
+        uint32_t                  out_frame_stride;
+        uint32_t                  in_total_bytes;
+        uint32_t                  out_total_bytes;
+        uint32_t                  total_out_words;
+        uint32_t                  in_alloc_bytes;
+        uint32_t                  out_alloc_bytes;
+        demo_bridge_batch_plan_t  bplan;
+        litenpu_bo_t             *in_bo[DEMO_BM_BRIDGE_SLOTS];
+        litenpu_bo_t             *out_bo[DEMO_BM_BRIDGE_SLOTS];
+        bool                      zero_copy_coherent;
+        uint32_t                  period_cyc;
+        uint32_t                  clock_hz;
+        uint32_t                  interval_s;
+        uint32_t                  last_seq           = 0u;
+        uint32_t                  batch_num          = 0u;
+        uint32_t                  s;
 
         for (s = 0u; s < DEMO_BM_BRIDGE_SLOTS; ++s) {
             in_bo[s]  = NULL;
@@ -1081,11 +1254,8 @@ int main(void)
         if (batch_size == 0u) {
             batch_size = 4u;
         }
-        if (batch_size > 0xFFFFu ||
-            sample_in_bytes > 0xFFFFFFu ||
-            sample_out_bytes > 0xFFFFFFu ||
-            batch_size > ((UINT32_MAX - 63u) / sample_in_bytes) ||
-            batch_size > ((UINT32_MAX - 63u) / sample_out_bytes)) {
+        if (!demo_bridge_batch_plan_compute(batch_size, sample_in_bytes,
+                                            sample_out_bytes, &bplan)) {
             demo_uart_puts("[WB-BRIDGE] FAIL invalid batch/sample limits batch=");
             demo_uart_put_u32(batch_size);
             demo_uart_puts(" in_bytes=");
@@ -1099,17 +1269,13 @@ int main(void)
             for (;;) {
             }
         }
-        in_total_bytes  = batch_size * sample_in_bytes;
-        out_total_bytes = batch_size * sample_out_bytes;
-        total_out_words = (out_total_bytes + 3u) >> 2;
-        in_alloc_bytes  = (in_total_bytes + 63u) & ~63u;
-        out_alloc_bytes = (out_total_bytes + 63u) & ~63u;
-        if (in_alloc_bytes < 64u) {
-            in_alloc_bytes = 64u;
-        }
-        if (out_alloc_bytes < 64u) {
-            out_alloc_bytes = 64u;
-        }
+        in_frame_stride  = bplan.in_frame_stride;
+        out_frame_stride = bplan.out_frame_stride;
+        in_total_bytes   = bplan.in_total_bytes;
+        out_total_bytes  = bplan.out_total_bytes;
+        total_out_words  = bplan.total_out_words;
+        in_alloc_bytes   = bplan.in_bo_bytes;
+        out_alloc_bytes  = bplan.out_bo_bytes;
 
         rc = LITENPU_OK;
         for (s = 0u; s < DEMO_BM_BRIDGE_SLOTS && rc == LITENPU_OK; ++s) {
@@ -1142,17 +1308,27 @@ int main(void)
             for (i = 0u; i < out_alloc_bytes; ++i) {
                 ob[i] = 0u;
             }
-            (void)litenpu_bo_sync(dev, out_bo[s], LITENPU_SYNC_TO_DEV);
+            (void)litenpu_bo_sync_range(dev, out_bo[s], 0ULL,
+                                        (uint64_t)out_alloc_bytes,
+                                        LITENPU_SYNC_TO_DEV);
         }
 
-#if defined(CONFIG_L2_SIZE) && ((CONFIG_L2_SIZE + 0) > 0)
-        zero_copy_coherent = false;
-#else
+        /*
+         * Zero-copy coherent policy (MF-25):
+         * - Frame strides are padded to 64 B (`in_frame_stride`/`out_frame_stride`),
+         *   so multi-sample batches use aligned frame boundaries regardless of logical
+         *   sample byte sizes.
+         * - L2-enabled SoCs (`CONFIG_L2_SIZE > 0`) are no longer blanket-forced staged.
+         *   Coherence uses targeted `litenpu_bo_sync_range()` calls on the active
+         *   batch input/output ranges around each batch boundary (backed by the
+         *   range-aware bare-metal cache maintenance path), never whole-arena flushes.
+         * - If the runner cannot bind IO BOs directly it transparently falls back to
+         *   its staged workspace path; the boundary range syncs remain correct for both.
+         */
         zero_copy_coherent = litenpu_runner_is_pure_hw_single_seg(runner) &&
                              !litenpu_io_requires_prepack(&in_info) &&
-                             ((sample_in_bytes & 63u) == 0u) &&
-                             ((sample_out_bytes & 63u) == 0u);
-#endif
+                             ((in_frame_stride & 63u) == 0u) &&
+                             ((out_frame_stride & 63u) == 0u);
 
         /*
          * Reset feeder state cleanly in case firmware was reloaded over an active FPGA bitstream:
@@ -1181,8 +1357,13 @@ int main(void)
         npu_bridge_out_buf_addr1_write((uint32_t)(uintptr_t)litenpu_bo_host_ptr(out_bo[1]));
 #endif
         npu_bridge_doorbell_wb_addr_write((uint32_t)CSR_NPU_BRIDGE_DOORBELL_SEQ_ADDR);
-        npu_bridge_sample_in_bytes_write(sample_in_bytes);
-        npu_bridge_sample_out_bytes_write(sample_out_bytes);
+        /*
+         * The bridge has one frame-byte size field per direction (no separate stride CSR):
+         * program the 64B-aligned frame stride so feeder write/read lengths and the RTL
+         * rolling checksum cover every padded frame consistently (padding is zero-initialized).
+         */
+        npu_bridge_sample_in_bytes_write(in_frame_stride);
+        npu_bridge_sample_out_bytes_write(out_frame_stride);
         npu_bridge_batch_size_write(batch_size);
 #ifdef CSR_NPU_BRIDGE_EV_PENDING_ADDR
         {
@@ -1209,6 +1390,14 @@ int main(void)
 
         demo_uart_puts("[WB-BRIDGE] ready batch_size=");
         demo_uart_put_u32(batch_size);
+        demo_uart_puts(" in_bytes=");
+        demo_uart_put_u32(sample_in_bytes);
+        demo_uart_puts(" out_bytes=");
+        demo_uart_put_u32(sample_out_bytes);
+        demo_uart_puts(" in_stride=");
+        demo_uart_put_u32(in_frame_stride);
+        demo_uart_puts(" out_stride=");
+        demo_uart_put_u32(out_frame_stride);
         demo_uart_puts(" in_addr=");
         demo_uart_put_hex32((uint32_t)(uintptr_t)litenpu_bo_host_ptr(in_bo[0]));
         demo_uart_puts(" out_addr=");
@@ -1288,15 +1477,28 @@ int main(void)
 
                 /* 2 & 3) Execute batch burst inference (zero-copy coherent IO vs staged arena). */
                 if (zero_copy_coherent) {
-                    rc = litenpu_runner_run_batch_bo(
-                        runner,
-                        active_in_bo,
-                        sample_in_bytes,
-                        active_out_bo,
-                        sample_out_bytes,
-                        batch_size,
-                        LITENPU_RUNNER_FLAG_DMA_COHERENT_IO,
-                        &batch_stats);
+                    /* Targeted frame-range cache maintenance before direct batch execution:
+                     * invalidate stale CPU/L2 lines for feeder-written input and clean output
+                     * lines (including zero-initialized padding) before hardware writes. */
+                    rc = litenpu_bo_sync_range(dev, active_in_bo, 0ULL,
+                                               (uint64_t)in_total_bytes,
+                                               LITENPU_SYNC_FROM_DEV);
+                    if (rc == LITENPU_OK) {
+                        rc = litenpu_bo_sync_range(dev, active_out_bo, 0ULL,
+                                                   (uint64_t)out_total_bytes,
+                                                   LITENPU_SYNC_TO_DEV);
+                    }
+                    if (rc == LITENPU_OK) {
+                        rc = litenpu_runner_run_batch_bo(
+                            runner,
+                            active_in_bo,
+                            in_frame_stride,
+                            active_out_bo,
+                            out_frame_stride,
+                            batch_size,
+                            LITENPU_RUNNER_FLAG_DMA_COHERENT_IO,
+                            &batch_stats);
+                    }
                     if (rc != LITENPU_OK) {
                         demo_uart_puts("[WB-BATCH #");
                         demo_uart_put_u32(cur_seq);
@@ -1306,27 +1508,35 @@ int main(void)
                         demo_uart_sync();
                         break;
                     }
-                    /* Invalidate CPU D-cache AFTER timing ends so SW can compute RTL CRC check. */
-                    (void)litenpu_bo_sync(dev, active_out_bo, LITENPU_SYNC_FROM_DEV);
+                    /* Invalidate CPU D-cache/L2 for the exact output batch range AFTER timing
+                     * ends so SW can compute RTL CRC check over padded frame strides. */
+                    (void)litenpu_bo_sync_range(dev, active_out_bo, 0ULL,
+                                                (uint64_t)out_total_bytes,
+                                                LITENPU_SYNC_FROM_DEV);
                     if (out_total_bytes < total_out_words * 4u) {
                         for (i = out_total_bytes; i < total_out_words * 4u; ++i) {
                             out_base[i] = 0u;
                         }
-                        sw_crc = demo_compute_wb_checksum(out_base, total_out_words);
-                        (void)litenpu_bo_sync(dev, active_out_bo, LITENPU_SYNC_TO_DEV);
-                    } else {
-                        sw_crc = demo_compute_wb_checksum(out_base, total_out_words);
                     }
+                    sw_crc = demo_compute_wb_checksum(out_base, total_out_words);
+                    /* Ensure fresh output words (direct HW writes or staged CPU fallback)
+                     * are visible to the RTL Wishbone readback/checksum engine. */
+                    (void)litenpu_bo_sync_range(dev, active_out_bo, 0ULL,
+                                                (uint64_t)(total_out_words * 4u),
+                                                LITENPU_SYNC_TO_DEV);
                 } else {
-                    /* Invalidate CPU D-Cache so CPU/runner sees fresh Wishbone-written DDR batch. */
-                    (void)litenpu_bo_sync(dev, active_in_bo, LITENPU_SYNC_FROM_DEV);
+                    /* Invalidate CPU D-cache/L2 for exact input batch range so CPU/runner
+                     * sees fresh Wishbone-written DDR batch. */
+                    (void)litenpu_bo_sync_range(dev, active_in_bo, 0ULL,
+                                                (uint64_t)in_total_bytes,
+                                                LITENPU_SYNC_FROM_DEV);
 
                     rc = litenpu_runner_run_batch_bo(
                         runner,
                         active_in_bo,
-                        sample_in_bytes,
+                        in_frame_stride,
                         active_out_bo,
-                        sample_out_bytes,
+                        out_frame_stride,
                         batch_size,
                         0u,
                         &batch_stats);
@@ -1346,8 +1556,11 @@ int main(void)
                     }
                     sw_crc = demo_compute_wb_checksum(out_base, total_out_words);
 
-                    /* 4) Flush CPU D-Cache so DDR2 has fresh output words for `FPGAImageBatchFeeder`. */
-                    (void)litenpu_bo_sync(dev, active_out_bo, LITENPU_SYNC_TO_DEV);
+                    /* 4) Flush exact output batch range so DDR2 has fresh output words for
+                     * `FPGAImageBatchFeeder`. */
+                    (void)litenpu_bo_sync_range(dev, active_out_bo, 0ULL,
+                                                (uint64_t)(total_out_words * 4u),
+                                                LITENPU_SYNC_TO_DEV);
                 }
 
                 /* 5) Acknowledge completion and wait for RTL Wishbone readback + checksum latch. */
@@ -1437,7 +1650,13 @@ int main(void)
             (void)litenpu_bo_free(dev, in_bo[s]);
         }
     } else {
-        demo_uart_puts("[WB-BRIDGE] SKIP (requires 1-IO model)\n");
+        demo_uart_puts("[WB-BRIDGE] SKIP (requires valid 1-IO model; multi-IO uses self-test path) inputs=");
+        demo_uart_put_u32(n_in);
+        demo_uart_puts(" outputs=");
+        demo_uart_put_u32(n_out);
+        demo_uart_puts(" meta_ok=");
+        demo_uart_put_u32(model_io_meta_ok ? 1u : 0u);
+        demo_uart_putc('\n');
     }
 #else
     demo_uart_puts("[WB-BRIDGE] No npu_bridge CSR detected; POST + model self-test complete.\n");

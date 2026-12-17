@@ -344,17 +344,27 @@ int litenpu_session_create(
     litenpu_drv_spin_init(&s->spin);
 
     if (dev->hooks.host_alloc != NULL) {
+        size_t slots_bytes = (size_t)LITENPU_SESSION_MAX_ASYNC_SLOTS *
+                             sizeof(sess_async_slot_t);
+        size_t extra_bytes = 0u;
+        size_t alloc_bytes;
+        if (litenpu_get_kernel_backend_ops(dev->ops) != NULL) {
+            extra_bytes = sess_align_up_size(sizeof(sess_batch_runtime_t), 64u);
+        }
+        alloc_bytes = sess_align_up_size(slots_bytes, 64u) + extra_bytes;
+        if (extra_bytes == 0u) {
+            alloc_bytes = slots_bytes;
+        }
         s->async_slots = (sess_async_slot_t *)dev->hooks.host_alloc(
             dev->hooks.user_ctx,
-            (size_t)LITENPU_SESSION_MAX_ASYNC_SLOTS * sizeof(sess_async_slot_t),
+            alloc_bytes,
             64u
         );
         if (s->async_slots == NULL) {
             litenpu_session_destroy(s);
             return LITENPU_ERR_NO_MEM;
         }
-        litenpu_drv_memzero(s->async_slots,
-                            (size_t)LITENPU_SESSION_MAX_ASYNC_SLOTS * sizeof(sess_async_slot_t));
+        litenpu_drv_memzero(s->async_slots, alloc_bytes);
         s->async_slot_cap   = LITENPU_SESSION_MAX_ASYNC_SLOTS;
         s->async_slots_heap = true;
     } else {
@@ -585,6 +595,12 @@ void litenpu_session_destroy(litenpu_session_t *sess)
             sess_clear_async_slot_ex(dev, &sess->async_slots[i], true);
         }
         if (sess->async_slots_heap && dev != NULL && dev->hooks.host_free != NULL) {
+            sess_batch_runtime_t *br = sess_batch_runtime_get(sess);
+            if (br != NULL && br->stage_block != NULL) {
+                dev->hooks.host_free(dev->hooks.user_ctx, br->stage_block);
+                br->stage_block = NULL;
+                br->stage_block_bytes = 0u;
+            }
             dev->hooks.host_free(dev->hooks.user_ctx, sess->async_slots);
         }
         sess->async_slots = NULL;
@@ -638,6 +654,265 @@ const char *litenpu_session_last_error(const litenpu_session_t *sess)
 }
 
 /* Strided Tensor Pack / Unpack & Shape-Keyed Cache Lookup -------------------------------------- */
+
+sess_batch_runtime_t *sess_batch_runtime_get(litenpu_session_t *sess)
+{
+    size_t slots_bytes;
+    size_t tail_off;
+
+    if (sess == NULL || sess->async_slots == NULL || !sess->async_slots_heap ||
+        sess->dev == NULL || sess->dev->ops == NULL ||
+        litenpu_get_kernel_backend_ops(sess->dev->ops) == NULL) {
+        return NULL;
+    }
+    slots_bytes = (size_t)LITENPU_SESSION_MAX_ASYNC_SLOTS *
+                  sizeof(sess_async_slot_t);
+    tail_off = sess_align_up_size(slots_bytes, 64u);
+    return (sess_batch_runtime_t *)(void *)((uint8_t *)sess->async_slots + tail_off);
+}
+
+static int sess_batch_stage_compute_caps(litenpu_session_t    *sess,
+                                         sess_batch_runtime_t *arena)
+{
+    uint32_t i;
+    uint64_t in_total = 0ULL;
+    uint64_t out_total = 0ULL;
+
+    for (i = 0u; i < sess->model->num_inputs; ++i) {
+        litenpu_io_info_t info;
+        uint32_t           bytes;
+        uint64_t           need;
+        int rc;
+
+        litenpu_drv_memzero(&info, sizeof(info));
+        rc = litenpu_runner_get_input_info(sess->runner, i, &info);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        bytes = info.byte_size;
+        if (litenpu_io_requires_prepack(&info)) {
+            uint32_t storage_b = 0u;
+            if (litenpu_io_storage_bytes(&info, &storage_b) == 0 &&
+                storage_b > bytes) {
+                bytes = storage_b;
+            }
+        }
+        need = sess_align_up_size((size_t)bytes, (size_t)LITENPU_ALIGN_BYTES);
+        if (need > (uint64_t)(~(size_t)0u) ||
+            in_total > (UINT64_MAX - (uint64_t)need)) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        in_total += (uint64_t)need;
+    }
+    for (i = 0u; i < sess->model->num_outputs; ++i) {
+        litenpu_io_info_t info;
+        uint64_t           need;
+        int rc;
+
+        litenpu_drv_memzero(&info, sizeof(info));
+        rc = litenpu_runner_get_output_info(sess->runner, i, &info);
+        if (rc != LITENPU_OK) {
+            return rc;
+        }
+        need = sess_align_up_size((size_t)info.byte_size,
+                                  (size_t)LITENPU_ALIGN_BYTES);
+        if (need > (uint64_t)(~(size_t)0u) ||
+            out_total > (UINT64_MAX - (uint64_t)need)) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        out_total += (uint64_t)need;
+    }
+    if (in_total > (uint64_t)(~(size_t)0u) ||
+        out_total > (uint64_t)(~(size_t)0u)) {
+        return LITENPU_ERR_NO_MEM;
+    }
+    arena->in_arena_cap  = (size_t)in_total;
+    arena->out_arena_cap = (size_t)out_total;
+    arena->in_slot_stride  = sess_align_up_size(arena->in_arena_cap,
+                                                (size_t)LITENPU_ALIGN_BYTES);
+    arena->out_slot_stride = sess_align_up_size(arena->out_arena_cap,
+                                                (size_t)LITENPU_ALIGN_BYTES);
+    return LITENPU_OK;
+}
+
+int sess_batch_stage_alloc(
+    litenpu_session_t *sess,
+    bool               is_output,
+    size_t             need_bytes,
+    void             **ptr_out)
+{
+    sess_batch_runtime_t *br;
+    uint8_t              *base;
+    size_t               *used;
+    size_t                cap;
+    size_t                need_aligned;
+    uint32_t              slot;
+
+    if (ptr_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *ptr_out = NULL;
+    if (sess == NULL || need_bytes == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    br = sess_batch_runtime_get(sess);
+    if (br == NULL || br->stage_active == 0u) {
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (br->stage_block == NULL) {
+        uint64_t total64;
+        size_t   total;
+        int      rc;
+
+        if (br->stage_caps_ready == 0u) {
+            rc = sess_batch_stage_compute_caps(sess, br);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+            br->stage_caps_ready = 1u;
+        }
+        if (br->in_slot_stride > (SIZE_MAX - br->out_slot_stride) ||
+            (br->in_slot_stride + br->out_slot_stride) >
+                (SIZE_MAX / (size_t)LITENPU_RUNNER_BATCH_MAX_ITEMS)) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        total64 = (uint64_t)(br->in_slot_stride + br->out_slot_stride) *
+                  (uint64_t)LITENPU_RUNNER_BATCH_MAX_ITEMS;
+        if (total64 == 0ULL || total64 > (uint64_t)(~(size_t)0u)) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        total = (size_t)total64;
+        if (sess->dev == NULL || sess->dev->hooks.host_alloc == NULL) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        br->stage_block = (uint8_t *)sess->dev->hooks.host_alloc(
+            sess->dev->hooks.user_ctx, total, 64u);
+        if (br->stage_block == NULL) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        br->stage_block_bytes = total;
+        br->in_base  = br->stage_block;
+        br->out_base = br->stage_block +
+            (br->in_slot_stride * (size_t)LITENPU_RUNNER_BATCH_MAX_ITEMS);
+    }
+    slot = br->active_slot;
+    if (slot >= (uint32_t)LITENPU_RUNNER_BATCH_MAX_ITEMS) {
+        return LITENPU_ERR_BUSY;
+    }
+    if (sess_align_up_size(need_bytes, (size_t)LITENPU_ALIGN_BYTES) < need_bytes) {
+        return LITENPU_ERR_BOUNDS;
+    }
+    need_aligned = sess_align_up_size(need_bytes, (size_t)LITENPU_ALIGN_BYTES);
+    if (is_output) {
+        base = br->out_base + ((size_t)slot * br->out_slot_stride);
+        used = &br->out_used;
+        cap  = br->out_arena_cap;
+    } else {
+        base = br->in_base + ((size_t)slot * br->in_slot_stride);
+        used = &br->in_used;
+        cap  = br->in_arena_cap;
+    }
+    if (*used > cap || need_aligned > (cap - *used)) {
+        return LITENPU_ERR_NO_MEM;
+    }
+    *ptr_out = (void *)(base + *used);
+    *used += need_aligned;
+    return LITENPU_OK;
+}
+
+static int sess_batch_rebind_input_staging(
+    litenpu_session_t    *sess,
+    sess_io_res_t        *res,
+    litenpu_runner_in_t  *run_in)
+{
+    void  *tmp;
+    void  *bank = NULL;
+    size_t copy_bytes;
+    int    rc;
+
+    if (res == NULL || run_in == NULL || res->staging_host == NULL) {
+        return LITENPU_OK;
+    }
+    tmp = res->staging_host;
+    copy_bytes = (size_t)run_in->byte_size;
+    if (copy_bytes == 0u) {
+        copy_bytes = res->staging_bytes;
+    }
+    rc = sess_batch_stage_alloc(sess, false,
+                                (copy_bytes > 0u) ? copy_bytes : 1u, &bank);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    if (copy_bytes > 0u) {
+        litenpu_drv_memcpy(bank, tmp, copy_bytes);
+    }
+    if (res->staging_owned && sess->dev != NULL &&
+        sess->dev->hooks.host_free != NULL) {
+        sess->dev->hooks.host_free(sess->dev->hooks.user_ctx, tmp);
+    }
+    res->staging_host  = bank;
+    res->staging_bytes = copy_bytes;
+    res->staging_owned = false;
+    res->staging_reuse = false;
+    run_in->data       = bank;
+    return LITENPU_OK;
+}
+
+static int sess_batch_rebind_output_staging(
+    litenpu_session_t     *sess,
+    sess_io_res_t         *res,
+    litenpu_runner_out_t  *run_out)
+{
+    void  *tmp;
+    void  *bank = NULL;
+    size_t need_bytes;
+    int    rc;
+
+    if (res == NULL || run_out == NULL || res->staging_host == NULL) {
+        return LITENPU_OK;
+    }
+    tmp = res->staging_host;
+    need_bytes = (size_t)run_out->byte_size;
+    if (need_bytes == 0u) {
+        need_bytes = res->staging_bytes;
+    }
+    need_bytes = sess_align_up_size(need_bytes, (size_t)LITENPU_ALIGN_BYTES);
+    if (need_bytes == 0u) {
+        need_bytes = (size_t)LITENPU_ALIGN_BYTES;
+    }
+    rc = sess_batch_stage_alloc(sess, true, need_bytes, &bank);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    if (res->staging_owned && sess->dev != NULL &&
+        sess->dev->hooks.host_free != NULL) {
+        sess->dev->hooks.host_free(sess->dev->hooks.user_ctx, tmp);
+    }
+    res->staging_host  = bank;
+    res->staging_bytes = need_bytes;
+    res->staging_owned = false;
+    res->staging_reuse = false;
+    run_out->data      = bank;
+    return LITENPU_OK;
+}
+
+/*
+ * Release this batch item's shape-cache pin once its staging has been rebound
+ * into the bounded per-item bank slice. The persistent shape-cache buffer is
+ * then reusable by the next sequential item without clobbering pins still held
+ * by in-flight/poll-completed async slots; ordinary single-run release paths
+ * keep using `sess_release_io_res_list()`.
+ */
+static void sess_batch_release_cache_pin(sess_io_res_t *res)
+{
+    if (res == NULL || res->cache_entry == NULL) {
+        return;
+    }
+    if (res->cache_entry->pin_count > 0u) {
+        res->cache_entry->pin_count -= 1u;
+    }
+    res->cache_entry = NULL;
+}
 
 int sess_alloc_static_staging_slice_locked(
     litenpu_session_t *sess,
@@ -894,10 +1169,13 @@ static int sess_run_async_locked(
     uint32_t                     num_out,
     uint32_t                     flags,
     bool                         prepare_only,
+    bool                         batch_mode,
+    uint32_t                     batch_idx,
     litenpu_async_handle_t      *handle_out,
     sess_async_slot_t          **slot_out)
 {
     sess_async_slot_t *slot = NULL;
+    sess_batch_runtime_t *br = NULL;
     sess_io_res_t *keep_ins = NULL;
     sess_io_res_t *keep_outs = NULL;
     litenpu_runner_in_t *run_ins;
@@ -919,12 +1197,14 @@ static int sess_run_async_locked(
         sess_set_error(sess, "Input/output tensor count mismatch", LITENPU_ERR_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
     }
-    for (i = 0u; i < sess->async_slot_cap; ++i) {
-        const sess_async_slot_t *as = &sess->async_slots[i];
-        if (as->in_use && !as->is_sync_fallback && !as->failed_cleanup &&
-            as->runner_req.active) {
-            sess_set_error(sess, "Session already has an in-flight async request", LITENPU_ERR_BUSY);
-            return LITENPU_ERR_BUSY;
+    if (!batch_mode) {
+        for (i = 0u; i < sess->async_slot_cap; ++i) {
+            const sess_async_slot_t *as = &sess->async_slots[i];
+            if (as->in_use && !as->is_sync_fallback && !as->failed_cleanup &&
+                as->runner_req.active) {
+                sess_set_error(sess, "Session already has an in-flight async request", LITENPU_ERR_BUSY);
+                return LITENPU_ERR_BUSY;
+            }
         }
     }
 
@@ -967,29 +1247,47 @@ static int sess_run_async_locked(
         return LITENPU_OK;
     }
 
-    nslots = litenpu_runner_num_arena_slots(sess->runner);
-    if (nslots == 0u) {
-        nslots = 1u;
-    }
-    for (probe = 0u; probe < nslots; ++probe) {
-        uint32_t cand = (sess->async_rr_cursor + probe) % nslots;
-        bool busy = false;
-        uint32_t s;
-        for (s = 0u; s < sess->async_slot_cap; ++s) {
-            const sess_async_slot_t *as = &sess->async_slots[s];
-            if (as != slot && as->in_use && !as->is_sync_fallback &&
-                as->has_arena_slot && as->arena_slot_idx == cand) {
-                busy = true;
+    if (batch_mode) {
+        if (batch_idx >= (uint32_t)LITENPU_RUNNER_BATCH_MAX_ITEMS) {
+            sess_clear_async_slot(sess->dev, slot);
+            sess_set_error(sess, "Kernel batch slot index out of range", LITENPU_ERR_BUSY);
+            return LITENPU_ERR_BUSY;
+        }
+        br = sess_batch_runtime_get(sess);
+        if (br == NULL) {
+            sess_clear_async_slot(sess->dev, slot);
+            sess_set_error(sess, "Kernel batch runtime unavailable", LITENPU_ERR_UNSUPPORTED_OP);
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        slot_idx              = batch_idx;
+        slot->arena_slot_idx  = batch_idx;
+        slot->has_arena_slot  = true;
+        found_arena           = true;
+    } else {
+        nslots = litenpu_runner_num_arena_slots(sess->runner);
+        if (nslots == 0u) {
+            nslots = 1u;
+        }
+        for (probe = 0u; probe < nslots; ++probe) {
+            uint32_t cand = (sess->async_rr_cursor + probe) % nslots;
+            bool busy = false;
+            uint32_t s;
+            for (s = 0u; s < sess->async_slot_cap; ++s) {
+                const sess_async_slot_t *as = &sess->async_slots[s];
+                if (as != slot && as->in_use && !as->is_sync_fallback &&
+                    as->has_arena_slot && as->arena_slot_idx == cand) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) {
+                slot_idx              = cand;
+                slot->arena_slot_idx  = cand;
+                slot->has_arena_slot  = true;
+                sess->async_rr_cursor = (cand + 1u) % nslots;
+                found_arena           = true;
                 break;
             }
-        }
-        if (!busy) {
-            slot_idx              = cand;
-            slot->arena_slot_idx  = cand;
-            slot->has_arena_slot  = true;
-            sess->async_rr_cursor = (cand + 1u) % nslots;
-            found_arena           = true;
-            break;
         }
     }
     if (!found_arena) {
@@ -1055,10 +1353,31 @@ static int sess_run_async_locked(
     run_ins  = (sess->dyn_run_ins != NULL)  ? sess->dyn_run_ins  : sess->static_run_ins;
     run_outs = (sess->dyn_run_outs != NULL) ? sess->dyn_run_outs : sess->static_run_outs;
 
+    if (batch_mode) {
+        if (batch_idx >= (uint32_t)LITENPU_RUNNER_BATCH_MAX_ITEMS) {
+            sess_clear_async_slot(sess->dev, slot);
+            sess_set_error(sess, "Kernel batch staging slot index out of range", LITENPU_ERR_BUSY);
+            return LITENPU_ERR_BUSY;
+        }
+        br->stage_active = 1u;
+        br->active_slot  = batch_idx;
+        br->in_used      = 0u;
+        br->out_used     = 0u;
+    }
+
     for (i = 0u; i < num_in; ++i) {
         rc = sess_prepare_input_binding(
             sess, i, &inputs[i], &static_bump_off, &run_ins[i], &slot->ins[i]);
+        if (rc == LITENPU_OK && batch_mode) {
+            rc = sess_batch_rebind_input_staging(sess, &slot->ins[i], &run_ins[i]);
+            if (rc == LITENPU_OK) {
+                sess_batch_release_cache_pin(&slot->ins[i]);
+            }
+        }
         if (rc != LITENPU_OK) {
+            if (br != NULL) {
+                br->stage_active = 0u;
+            }
             sess_clear_async_slot(sess->dev, slot);
             return rc;
         }
@@ -1067,13 +1386,36 @@ static int sess_run_async_locked(
     for (i = 0u; i < num_out; ++i) {
         rc = sess_prepare_output_binding(
             sess, i, &outputs[i], true, &static_bump_off, &run_outs[i], &slot->outs[i]);
+        if (rc == LITENPU_OK && batch_mode) {
+            rc = sess_batch_rebind_output_staging(sess, &slot->outs[i], &run_outs[i]);
+            if (rc == LITENPU_OK) {
+                sess_batch_release_cache_pin(&slot->outs[i]);
+            }
+        }
         if (rc != LITENPU_OK) {
+            if (br != NULL) {
+                br->stage_active = 0u;
+            }
             sess_clear_async_slot(sess->dev, slot);
             return rc;
         }
     }
+    if (br != NULL) {
+        br->stage_active = 0u;
+    }
 
-    if (prepare_only) {
+    if (batch_mode) {
+        rc = litenpu_runner_prepare_batch_item(
+            sess->runner,
+            slot_idx,
+            run_ins,
+            num_in,
+            run_outs,
+            num_out,
+            flags,
+            &slot->runner_req
+        );
+    } else if (prepare_only) {
         rc = litenpu_runner_prepare_async(
             sess->runner,
             slot_idx,
@@ -1098,7 +1440,9 @@ static int sess_run_async_locked(
     }
     if (rc != LITENPU_OK) {
         sess_clear_async_slot(sess->dev, slot);
-        sess_set_error(sess, prepare_only ? "litenpu_runner_prepare_async failed" : "litenpu_runner_submit_async failed", rc);
+        sess_set_error(sess, batch_mode ? "litenpu_runner_prepare_batch_item failed"
+                                      : (prepare_only ? "litenpu_runner_prepare_async failed"
+                                                      : "litenpu_runner_submit_async failed"), rc);
         return rc;
     }
 
@@ -1136,7 +1480,8 @@ static int sess_run_async_impl(
     }
 
     rc = sess_run_async_locked(
-        sess, inputs, num_in, outputs, num_out, flags, prepare_only, handle_out, slot_out);
+        sess, inputs, num_in, outputs, num_out, flags, prepare_only,
+        false, 0u, handle_out, slot_out);
     sess_unlock_session(sess);
     return rc;
 }
@@ -1505,6 +1850,7 @@ int litenpu_session_run_batch(
     uint32_t               tail      = 0u;
     uint32_t                            run_flags;
     const litenpu_kernel_backend_ops_t *kops;
+    bool                                has_kernel_batch_api;
     int                                 rc = LITENPU_OK;
 
     if (sess == NULL || items == NULL) {
@@ -1515,6 +1861,12 @@ int litenpu_session_run_batch(
         }
         return LITENPU_ERR_NULL_PTR;
     }
+    /*
+     * Batch flag contract: DMA_COHERENT_IO | GROUP_WAIT accepted; the
+     * reserved/removed SPREAD bit is rejected with UNSUPPORTED_OP; unknown bits
+     * are rejected with INVALID_ARG (unknown-bit precedence) before any item
+     * preparation or device/backend call.
+     */
     if (num_items == 0u ||
         (flags & ~(LITENPU_BATCH_FLAG_DMA_COHERENT_IO |
                    LITENPU_BATCH_FLAG_SPREAD |
@@ -1550,8 +1902,15 @@ int litenpu_session_run_batch(
     litenpu_drv_memzero(&agg, sizeof(agg));
     t0 = (sess->dev->ops->now_us != NULL) ? sess->dev->ops->now_us(sess->dev->bctx) : 0ULL;
 
+    kops = litenpu_get_kernel_backend_ops(sess->dev->ops);
+    has_kernel_batch_api = (kops != NULL &&
+                            kops->submit_batch_ext != NULL &&
+                            kops->wait_fence_ext != NULL);
     if (litenpu_runner_is_pure_hw_single_seg(sess->runner)) {
         W = litenpu_runner_num_arena_slots(sess->runner);
+        if (has_kernel_batch_api) {
+            W = litenpu_runner_batch_capacity(sess->runner);
+        }
         if (W == 0u) {
             W = 1u;
         }
@@ -1568,10 +1927,7 @@ int litenpu_session_run_batch(
         W = 1u;
     }
 
-    kops = litenpu_get_kernel_backend_ops(sess->dev->ops);
-    if (kops != NULL &&
-        kops->submit_batch_ext != NULL &&
-        kops->wait_fence_ext != NULL &&
+    if (has_kernel_batch_api &&
         litenpu_runner_is_pure_hw_single_seg(sess->runner)) {
         uint32_t offset = 0u;
         while (offset < num_items) {
@@ -1586,10 +1942,13 @@ int litenpu_session_run_batch(
             uint32_t eff_tmo   = (sess->cfg.timeout_ms != 0u) ? sess->cfg.timeout_ms : sess->dev->default_timeout_ms;
             uint32_t c;
             uint32_t prepared = 0u;
+            bool     use_batch_api = false;
 
             if (chunk > W) {
                 chunk = W;
             }
+            use_batch_api = (chunk > 1u) &&
+                            (litenpu_runner_batch_capacity(sess->runner) > 1u);
             litenpu_drv_memzero(batch_slots, sizeof(batch_slots));
             litenpu_drv_memzero(graph_handles, sizeof(graph_handles));
             litenpu_drv_memzero(bt_copies, sizeof(bt_copies));
@@ -1607,7 +1966,9 @@ int litenpu_session_run_batch(
                 }
                 rc = sess_run_async_locked(
                     sess, it->inputs, it->num_in, it->outputs, it->num_out,
-                    run_flags, true, &handles[c], &batch_slots[c]);
+                    run_flags, true, use_batch_api,
+                    use_batch_api ? c : 0u,
+                    &handles[c], &batch_slots[c]);
                 if (rc != LITENPU_OK) {
                     break;
                 }
@@ -1618,11 +1979,22 @@ int litenpu_session_run_batch(
                     sess_set_error(sess, "litenpu_sched_ensure_kernel_graph failed", rc);
                     break;
                 }
+                if (use_batch_api) {
+                    litenpu_runner_kernel_graph_commit_prepared(
+                        sess->runner, batch_slots[c]->runner_req.prepared_graph);
+                } else {
+                    litenpu_runner_kernel_graph_commit_active(sess->runner);
+                }
                 bt_copies[c] = batch_slots[c]->runner_req.prepared_bindings;
                 bt_ptrs[c]   = (const void *)&bt_copies[c];
                 prepared    += 1u;
             }
             if (rc != LITENPU_OK) {
+                if (use_batch_api) {
+                    litenpu_runner_abort_batch_all(sess->runner);
+                } else {
+                    litenpu_runner_abort_prepared_async(sess->runner);
+                }
                 for (c = 0u; c < chunk; ++c) {
                     if (batch_slots[c] != NULL) {
                         batch_slots[c]->runner_req.active = false;
@@ -1634,10 +2006,25 @@ int litenpu_session_run_batch(
             }
             sess_unlock_session(sess);
 
+            /*
+             * Kernel batch path: backend validates/maps public flags
+             * (GROUP_WAIT -> NPU_BATCH_GROUP_FENCE) and returns the kernel group
+             * fence; wait exactly once on that returned group fence. Without
+             * GROUP_WAIT the backend still returns `group_fence` as the sole
+             * batch handle because no per-submit fences are requested.
+             */
             rc = kops->submit_batch_ext(
                 sess->dev->bctx, graph_handles, bt_ptrs, prepared, flags, &group_fence);
             if (rc != LITENPU_OK) {
                 sess_lock_session(sess);
+                if (rc == LITENPU_ERR_NOT_FOUND || rc == LITENPU_ERR_INVALID_ARG) {
+                    litenpu_runner_kernel_graph_invalidate_active(sess->runner);
+                }
+                if (use_batch_api) {
+                    litenpu_runner_abort_batch_all(sess->runner);
+                } else {
+                    litenpu_runner_abort_prepared_async(sess->runner);
+                }
                 for (c = 0u; c < prepared; ++c) {
                     if (batch_slots[c] != NULL) {
                         batch_slots[c]->runner_req.active = false;
@@ -1653,6 +2040,11 @@ int litenpu_session_run_batch(
                 sess->dev->bctx, &group_fence, eff_tmo, &batch_hw, &batch_stl);
             if (rc != LITENPU_OK) {
                 sess_lock_session(sess);
+                if (use_batch_api) {
+                    litenpu_runner_abort_batch_all(sess->runner);
+                } else {
+                    litenpu_runner_abort_prepared_async(sess->runner);
+                }
                 for (c = 0u; c < prepared; ++c) {
                     if (batch_slots[c] != NULL) {
                         batch_slots[c]->runner_req.active = false;
@@ -1675,7 +2067,13 @@ int litenpu_session_run_batch(
                 int frc;
 
                 litenpu_drv_memzero(&fstats, sizeof(fstats));
-                frc = litenpu_runner_finish_async(sess->runner, &sl->runner_req, 0ULL, 0ULL, &fstats);
+                if (use_batch_api) {
+                    frc = litenpu_runner_finish_batch_item(
+                        sess->runner, sl->runner_req.slot_idx, 0ULL, 0ULL, &fstats);
+                } else {
+                    frc = litenpu_runner_finish_async(
+                        sess->runner, &sl->runner_req, 0ULL, 0ULL, &fstats);
+                }
                 if (frc == LITENPU_OK) {
                     for (oi = 0u; oi < sl->num_out; ++oi) {
                         frc = sess_unpack_output_view(
@@ -1709,6 +2107,11 @@ int litenpu_session_run_batch(
             offset += prepared;
         }
     } else {
+        /*
+         * Direct/non-kernel batch path: items are submitted and waited in order
+         * as one serial group; GROUP_WAIT keeps that deterministic serial group
+         * wait semantics (no silent spread/overlap claim).
+         */
         for (k = 0u; k < num_items; ++k) {
             if (in_flight == W) {
                 litenpu_run_stats_t fstats;

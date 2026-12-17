@@ -23,7 +23,24 @@
 #include "litenpu_contract_gen.h"
 
 #define NPU_IOC_MAGIC           'N'
-#define NPU_UAPI_ABI_VERSION    1u
+/*
+ * UAPI ABI version 3 (batch flag semantics; v2 graph layout unchanged):
+ *   - Existing v1/v2 structures and ioctls retain their v2 layout/semantics;
+ *     only `NPU_UAPI_ABI_VERSION` and batch flag semantics change in v3.
+ *   - `NPU_IOC_GRAPH_CREATE` (v1) remains deterministic: zero-reloc TILE-only
+ *     graphs only; non-zero `num_relocs`, `OP_SET_BASE`, `OP_NOP_FENCE`, and
+ *     unknown opcodes are rejected (`-EINVAL`).
+ *   - `NPU_IOC_GRAPH_CREATE_V2` accepts `TILE`, `OP_SET_BASE`, and
+ *     `OP_NOP_FENCE` templates plus `npu_graph_reloc_v2` structural relocation
+ *     records. Templates must be address-free; no raw physical/base address is
+ *     accepted from user space. Its `abi_version` field validates against
+ *     `NPU_UAPI_ABI_VERSION` (3); the v2 struct layout is unchanged.
+ *   - Batch flags: bit 0 (former `NPU_BATCH_SPREAD` in v2) is removed in v3
+ *     and reserved-rejected with `-EOPNOTSUPP`; only `NPU_BATCH_GROUP_FENCE`
+ *     (bit 1) remains supported (`NPU_BATCH_FLAG_MASK`). Unknown bits are
+ *     rejected with `-EINVAL`.
+ */
+#define NPU_UAPI_ABI_VERSION    3u
 #define NPU_UAPI_MAX_CORES      NPU_CONTRACT_MAX_CORES
 #define NPU_UAPI_MAX_BINDINGS   8u
 #define NPU_UAPI_MAX_DESCS      65536u
@@ -66,10 +83,16 @@
 #define NPU_SUBMIT_FLAG_KEEP_BASES  (1u << 1)
 #define NPU_SUBMIT_FLAG_MASK        (NPU_SUBMIT_FLAG_SINGLE_TILE | NPU_SUBMIT_FLAG_KEEP_BASES)
 
-/* Batch submission flags */
-#define NPU_BATCH_SPREAD        (1u << 0)
+/*
+ * Batch submission flags (UAPI ABI v3).
+ * Bit 0 was `NPU_BATCH_SPREAD` in v2; it is removed as a supported semantic in
+ * v3 and explicitly reserved-rejected (`-EOPNOTSUPP`, never a silent no-op).
+ * `NPU_BATCH_GROUP_FENCE` keeps bit 1; `NPU_BATCH_FLAG_MASK` lists only
+ * supported flags.
+ */
+#define NPU_BATCH_SPREAD_REMOVED (1u << 0)
 #define NPU_BATCH_GROUP_FENCE   (1u << 1)
-#define NPU_BATCH_FLAG_MASK     (NPU_BATCH_SPREAD | NPU_BATCH_GROUP_FENCE)
+#define NPU_BATCH_FLAG_MASK     (NPU_BATCH_GROUP_FENCE)
 
 /* Device & Telemetry Structures ---------------------------------------------------------------- */
 
@@ -158,13 +181,45 @@ struct npu_graph_reloc {
 
 struct npu_ioc_graph_create {
 	uint64_t descs_ptr;         /* IN: user ptr to num_descs * 64B descriptors */
-	uint64_t relocs_ptr;        /* IN: user ptr to num_relocs * npu_graph_reloc */
+	uint64_t relocs_ptr;        /* IN: must be 0 (v1 rejects relocs) */
 	uint32_t num_descs;         /* IN: descriptor count (> 0) */
-	uint32_t num_relocs;        /* IN: relocation fixup count */
+	uint32_t num_relocs;        /* IN: must be 0 in v1 */
 	uint32_t required_features; /* IN: required LITENPU_FEAT_* mask */
 	uint32_t flags;             /* IN: reserved (must be 0) */
 	uint32_t graph_handle;      /* OUT: immutable kernel graph handle */
 	uint32_t used_space_mask;   /* OUT: bitmask of bindable spaces 1..6 */
+};
+
+/* Graph Create v2 structural relocation record (24B, 8-byte aligned). */
+#define NPU_GRAPH_RELOC_WIDTH_32         32u
+#define NPU_GRAPH_RELOC_WIDTH_64         64u
+#define NPU_GRAPH_RELOC_KIND_ABS_BASE     0u
+#define NPU_GRAPH_RELOC_KIND_BASE_PLUS_OFFSET 1u
+
+struct npu_graph_reloc_v2 {
+	uint32_t template_index; /* IN: 0-based target 64B template index */
+	uint32_t field_offset;   /* IN: byte offset within 64B template */
+	uint64_t offset;         /* IN: width32 byte offset / width64 base delta */
+	uint8_t  width;          /* IN: 32 or 64 */
+	uint8_t  kind;           /* IN: ABS_BASE (0) / BASE_PLUS_OFFSET (1) */
+	uint8_t  space_id;       /* IN: bindable NPU_SPACE_* (1..6) */
+	uint8_t  flags;          /* IN: must be 0 */
+	uint32_t reserved;       /* IN: must be 0 */
+};
+
+struct npu_ioc_graph_create_v2 {
+	uint64_t descs_ptr;         /* IN: user ptr to num_descs * 64B templates */
+	uint64_t relocs_ptr;        /* IN: user ptr to num_relocs * npu_graph_reloc_v2 */
+	uint32_t num_descs;         /* IN: template count (1..MAX_DESCS) */
+	uint32_t num_relocs;        /* IN: relocation count (0..MAX_RELOCS) */
+	uint32_t required_features; /* IN: required LITENPU_FEAT_* mask */
+	uint32_t flags;             /* IN: must be 0 */
+	uint32_t graph_handle;      /* OUT: immutable kernel graph handle */
+	uint32_t used_space_mask;   /* OUT: bitmask of bindable spaces 1..6 */
+	uint32_t abi_version;       /* IN: must be NPU_UAPI_ABI_VERSION */
+	uint32_t struct_size;       /* IN: must be sizeof(struct npu_ioc_graph_create_v2) */
+	uint32_t reserved0;         /* IN: must be 0 */
+	uint32_t reserved1;         /* IN: must be 0 */
 };
 
 struct npu_ioc_graph_destroy {
@@ -194,7 +249,7 @@ struct npu_ioc_submit_batch {
 	uint64_t submits_ptr;    /* IN: user ptr to num_submits * npu_ioc_submit */
 	uint64_t fences_out_ptr; /* IN/OUT: optional user ptr to num_submits * uint32_t */
 	uint32_t num_submits;    /* IN: number of submits */
-	uint32_t flags;          /* IN: NPU_BATCH_* */
+	uint32_t flags;          /* IN: NPU_BATCH_GROUP_FENCE (bit0 removed/rejected) */
 	uint32_t group_fence;    /* OUT: fence covering all submits in batch */
 	uint32_t reserved;
 };
@@ -222,6 +277,7 @@ struct npu_ioc_wait {
 
 #define NPU_IOC_GRAPH_CREATE     _IOWR(NPU_IOC_MAGIC, 0x20, struct npu_ioc_graph_create)
 #define NPU_IOC_GRAPH_DESTROY    _IOW(NPU_IOC_MAGIC,  0x21, struct npu_ioc_graph_destroy)
+#define NPU_IOC_GRAPH_CREATE_V2  _IOWR(NPU_IOC_MAGIC, 0x22, struct npu_ioc_graph_create_v2)
 
 #define NPU_IOC_SUBMIT           _IOWR(NPU_IOC_MAGIC, 0x30, struct npu_ioc_submit)
 #define NPU_IOC_SUBMIT_BATCH     _IOWR(NPU_IOC_MAGIC, 0x31, struct npu_ioc_submit_batch)

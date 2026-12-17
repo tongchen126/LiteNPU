@@ -24,10 +24,12 @@ hardware geometry:
     ``litenpu_runner_is_pure_hw_single_seg()`` matches the compiled execution
     plan;
   * ``litenpu_runner_run`` (repeated), ``litenpu_runner_run_multi`` with
-    pinned BO bindings, and ``litenpu_runner_run_batch_bo`` execute bit-exactly
-    (0-ULP vs `GoldenTileEmulator`), report truthful deterministic stats, and
-    leave BO pin counts at zero; unsupported/unknown batch flags and pinned BO
-    free are rejected cleanly;
+    pinned BO bindings (including a repeated direct-BO run after the one-time
+    binding-setup ``OP_SET_BASE`` descriptor cycles), and
+    ``litenpu_runner_run_batch_bo`` execute bit-exactly (0-ULP vs
+    `GoldenTileEmulator`), report truthful deterministic stats, and leave BO
+    pin counts at zero; unsupported/unknown batch flags and pinned BO free are
+    rejected cleanly;
   * caller static-descriptor baking is populated and stable across runs when
     baking is enabled, while ``no_bake`` stream execution leaves the caller
     descriptor buffer untouched;
@@ -151,6 +153,7 @@ _RUNNER_BAKING_HARNESS_C = r"""
 #define MF01_EXPECTED_IO_COUNT      1u
 #define MF01_BAD_BATCH_FLAG         (MF01_ONE << 31)
 #define MF01_GOPS_DIVISOR           10ULL
+#define MF01_MAX_OP_SET_BASE_CYCLES 2u
 #define MF01_STRING_NUL             '\0'
 
 #define MF01_MODE_DEFAULT           "default"
@@ -415,11 +418,13 @@ int main(int argc, char **argv)
     uint32_t run1_mism = MF01_ZERO;
     uint32_t run2_mism = MF01_ZERO;
     uint32_t multi_mism = MF01_ZERO;
+    uint32_t multi2_mism = MF01_ZERO;
     uint32_t batch_mism = MF01_ZERO;
     uint32_t pin_checks = MF01_ZERO;
     uint64_t run1_cycles = 0ULL;
     uint64_t run2_cycles = 0ULL;
     uint64_t multi_cycles = 0ULL;
+    uint64_t multi2_cycles = 0ULL;
     uint64_t batch_cycles = 0ULL;
     uint8_t *in_host = NULL;
     uint8_t *out_host = NULL;
@@ -427,6 +432,7 @@ int main(int argc, char **argv)
     int run1_rc = LITENPU_ERR_INVALID_ARG;
     int run2_rc = LITENPU_ERR_INVALID_ARG;
     int multi_rc = LITENPU_ERR_INVALID_ARG;
+    int multi2_rc = LITENPU_ERR_INVALID_ARG;
     int batch_rc = LITENPU_ERR_INVALID_ARG;
     int status = MF01_STATUS_FAIL;
 
@@ -797,8 +803,18 @@ int main(int argc, char **argv)
                         expect_logical, expect_padded) != MF01_STATUS_OK) {
             goto cleanup;
         }
+        /*
+         * Direct-BO override bindings legitimately differ from the workspace
+         * bindings used by runner_run, so the first direct-BO call may emit
+         * binding-setup OP_SET_BASE descriptors counted by mock perf_cycles
+         * (at most one per overridden input/output space). Assert steady-state
+         * stats equality, allow only those bounded setup cycles, and compare a
+         * repeated direct-BO call for deterministic steady-state cycles.
+         */
         if (!same_deterministic_stats(&stats, &run1_stats) ||
-            (expect_hw > MF01_ZERO && multi_cycles != run2_cycles)) {
+            (expect_hw > MF01_ZERO &&
+             (multi_cycles < run2_cycles ||
+              (multi_cycles - run2_cycles) > (uint64_t)MF01_MAX_OP_SET_BASE_CYCLES))) {
             fprintf(stderr,
                     "FAIL runner_run_multi deterministic stats differ "
                     "run2(cyc=%llu stall=%llu ops=%llu pad=%llu layers=%u/%u/%u) "
@@ -820,6 +836,44 @@ int main(int argc, char **argv)
         if (litenpu_bo_pin_count(in_bo) != MF01_ZERO ||
             litenpu_bo_pin_count(out_bo) != MF01_ZERO) {
             fprintf(stderr, "FAIL run_multi BO pin counts not zero\n");
+            goto cleanup;
+        }
+
+        /* Repeated direct-BO call: same bindings, no setup cycles, same stats. */
+        memset(out_host, (int)MF01_OUTPUT_POISON, (size_t)out_bytes);
+        memset(&stats, (int)MF01_STATS_POISON, sizeof(stats));
+        multi2_rc = litenpu_runner_run_multi(runner, &rin, MF01_ONE, &rout, MF01_ONE, &stats);
+        if (multi2_rc != LITENPU_OK) {
+            fprintf(stderr, "FAIL runner_run_multi #2 rc=%d\n", multi2_rc);
+            goto cleanup;
+        }
+        multi2_cycles = stats.hw_cycles;
+        {
+            size_t first = (size_t)MF01_ZERO;
+            multi2_mism = count_mismatches(out_host, gold, (size_t)out_bytes, &first);
+            if (multi2_mism != MF01_ZERO) {
+                fprintf(stderr, "FAIL runner_run_multi #2 mismatches=%u first=%zu\n",
+                        multi2_mism, first);
+                goto cleanup;
+            }
+        }
+        if (check_stats("multi2", &stats, expect_layers, expect_hw, expect_cpu,
+                        expect_logical, expect_padded) != MF01_STATUS_OK) {
+            goto cleanup;
+        }
+        if (!same_deterministic_stats(&stats, &run1_stats) ||
+            multi2_cycles != run2_cycles || multi2_cycles > multi_cycles) {
+            fprintf(stderr,
+                    "FAIL runner_run_multi #2 steady-state stats differ "
+                    "run2_cycles=%llu multi_cycles=%llu multi2_cycles=%llu\n",
+                    (unsigned long long)run2_cycles,
+                    (unsigned long long)multi_cycles,
+                    (unsigned long long)multi2_cycles);
+            goto cleanup;
+        }
+        if (litenpu_bo_pin_count(in_bo) != MF01_ZERO ||
+            litenpu_bo_pin_count(out_bo) != MF01_ZERO) {
+            fprintf(stderr, "FAIL run_multi #2 BO pin counts not zero\n");
             goto cleanup;
         }
     }
@@ -953,16 +1007,19 @@ int main(int argc, char **argv)
     }
 
     printf("PASS mode=%s runtime_pure=%u arena_slots=%u layers=%u hw=%u cpu=%u "
-           "logical_ops=%llu padded_ops=%llu run1_rc=%d run2_rc=%d multi_rc=%d batch_rc=%d "
-           "run1_cycles=%llu run2_cycles=%llu multi_cycles=%llu batch_cycles=%llu "
-           "run1_mism=%u run2_mism=%u multi_mism=%u batch_mism=%u "
+           "logical_ops=%llu padded_ops=%llu "
+           "run1_rc=%d run2_rc=%d multi_rc=%d multi2_rc=%d batch_rc=%d "
+           "run1_cycles=%llu run2_cycles=%llu multi_cycles=%llu multi2_cycles=%llu "
+           "batch_cycles=%llu "
+           "run1_mism=%u run2_mism=%u multi_mism=%u multi2_mism=%u batch_mism=%u "
            "static_desc_untouched=%u static_desc_crc_stable=%u pin_checks=%u\n",
            mode, runner_pure, runner_arena_slots, num_layers, hw_layers, cpu_layers,
            (unsigned long long)expect_logical, (unsigned long long)expect_padded,
-           run1_rc, run2_rc, multi_rc, batch_rc,
+           run1_rc, run2_rc, multi_rc, multi2_rc, batch_rc,
            (unsigned long long)run1_cycles, (unsigned long long)run2_cycles,
-           (unsigned long long)multi_cycles, (unsigned long long)batch_cycles,
-           run1_mism, run2_mism, multi_mism, batch_mism,
+           (unsigned long long)multi_cycles, (unsigned long long)multi2_cycles,
+           (unsigned long long)batch_cycles,
+           run1_mism, run2_mism, multi_mism, multi2_mism, batch_mism,
            static_desc_untouched, static_desc_crc_stable, pin_checks);
     status = MF01_STATUS_OK;
 
@@ -1301,18 +1358,34 @@ class TestV4Mf01RunnerBaking(unittest.TestCase):
         self.assertEqual(
             int(fields.get("padded_ops", -1)), plan["padded_ops"], f"{tag} padded_ops"
         )
-        for key in ("run1_rc", "run2_rc", "multi_rc", "batch_rc"):
+        for key in ("run1_rc", "run2_rc", "multi_rc", "multi2_rc", "batch_rc"):
             self.assertEqual(int(fields.get(key, 1)), 0, f"{tag} {key}")
-        for key in ("run1_mism", "run2_mism", "multi_mism", "batch_mism"):
+        for key in ("run1_mism", "run2_mism", "multi_mism", "multi2_mism", "batch_mism"):
             self.assertEqual(int(fields.get(key, -1)), 0, f"{tag} {key}")
         run1_cycles = int(fields.get("run1_cycles", -1))
         run2_cycles = int(fields.get("run2_cycles", -1))
         multi_cycles = int(fields.get("multi_cycles", -1))
+        multi2_cycles = int(fields.get("multi2_cycles", -1))
         batch_cycles = int(fields.get("batch_cycles", -1))
         if plan["hw_layers"] > 0:
             self.assertGreater(run1_cycles, 0, f"{tag} run1 cycles")
             self.assertGreaterEqual(run1_cycles, run2_cycles, f"{tag} first run >= steady cycles")
-            self.assertEqual(run2_cycles, multi_cycles, f"{tag} steady-state repeated cycles")
+            self.assertGreaterEqual(
+                multi_cycles, run2_cycles, f"{tag} direct-BO multi >= steady workspace cycles"
+            )
+            self.assertLessEqual(
+                multi_cycles - run2_cycles,
+                2,
+                f"{tag} direct-BO binding setup cycles bounded (<=2 OP_SET_BASE)",
+            )
+            self.assertEqual(
+                multi2_cycles,
+                run2_cycles,
+                f"{tag} repeated direct-BO steady cycles after binding setup",
+            )
+            self.assertLessEqual(
+                multi2_cycles, multi_cycles, f"{tag} repeated direct-BO cycles non-increasing"
+            )
             self.assertGreater(batch_cycles, 0, f"{tag} batch cycles")
         expected_untouched = 1 if mode != "static_desc" else 0
         self.assertEqual(

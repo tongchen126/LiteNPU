@@ -965,6 +965,7 @@ int main(void)
     }
 
     /* Minimal NOP_FENCE graph via graph-container finalize (no C emitter). */
+    memset(&graph, 0, sizeof(graph));
     (void)litenpu_cmd_graph_init(&graph, descs, SW_DESC_CAP, NULL, 0u);
     (void)litenpu_cmd_graph_finalize(&graph, true);
 

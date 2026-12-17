@@ -22,6 +22,14 @@ extern "C" {
 #define LP_HWD_UNUSED
 #endif
 
+/*
+ * Operand align metadata semantics: operand.align is metadata only (computed and
+ * returned via lp_hwd_eval_result_t.operand_align); it is not enforced as operand
+ * offset alignment. Actual alignment constraints are align_span span expressions,
+ * config checks, and 64B package binding alignment.
+ */
+#define LP_HWD_OPERAND_ALIGN_SEMANTICS_METADATA_ONLY 1u
+
 #define LP_HWD_CONTRACT_SCHEMA_VERSION 1u
 #define LP_HWD_BYTES 64u
 #define LP_HWD_WORD_BYTES 4u

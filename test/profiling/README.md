@@ -9,63 +9,8 @@ All generated artifacts belong under relative `build/` (for example
 `build/refactor/baseline/` or `build/profiling/_cache/`). No production source
 files are modified; all toolkit code lives under `test/profiling/`.
 
-> **Phase 6 working-tree status (implementation, tests, and docs complete and independently verified PASS in the uncommitted working tree atop Phase 5 commit `0e4b5da` — `V-STATIC-P6` `build/refactor/verify/P6/static/report.md`, `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`; ready for the Phase 6 commit — commit hash not claimed):**
-> Phase 4 v6-only compiler/loader/oracle/harness baseline and Phase 5 runtime/context/scheduler/
-> executor implementation remain in tree; Phase 5 was independently verified PASS at Phase 5
-> exit (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5`
-> `build/refactor/verify/P5/sim/report.md`) and is committed at `0e4b5da`; historical Phase 4
-> reports remain under `build/refactor/verify/P4/` for the Phase 4 tree.
-> Phase 6 working-tree changes relevant to profiling: `adapter_analysis.py` now models the
-> Phase 6 thin-adapter boundary (ORT shared model + per-request context pool; ET shared model +
-> per-thread TLS context; both execute via public `litenpu_context_*`; framework wrappers still
-> build LOGICAL host views without BOs so the structural copy-pass model is unchanged;
-> `direct_io_eligibility.adapter_path_zero_copy_bo_possible` is `True` qualified to direct
-> C/ET standalone tensor-view APIs forwarding caller BO/RAW views, not framework wrappers);
-> source-pattern audit has 27 patterns across 6 files and all hit >0. Generated 64B `HWTileDesc`
-> contract single source (`spec/plan_contract.json` + `tools/gen_contracts.py` ->
-> `compiler/_hw_desc_contract_gen.py` / `driver/include/internal/litenpu_hw_desc_contract_gen.h`,
-> `--check` OK), single emitter `compiler/plan_emitter.py` (`litenpu_emit_*` removed,
-> `litenpu_cmd_builder.c` shrunk to a 132-line graph container; 30 `driver/common/*.c` modules),
-> and new lint rules (`descriptor_emitter_reintroduction`, `descriptor_bitfield_mirror`,
-> `kernel_handwritten_op_branch`; baseline 27 entries unchanged; independent `check_layers` `PASS:
-> findings=103 baselined=103 non_baselined=0`) are in the working tree. Runtime metrics/fixes are
-> independently verified PASS by `V-STATIC-P6` (`build/refactor/verify/P6/static/report.md`, zero
-> blocking defects) and `V-SIM-P6` (`build/refactor/verify/P6/sim/report.md`: 48 suite-runs across
-> 47 distinct modules, 350 test-runs / 344 distinct tests, 0 failures/errors/skips): eligible RAW
-> INT8 caller-BO direct-IO copy passes/bytes 2→0 / 0 B via runner stats instrumentation (framework
-> LOGICAL wrappers remain 4 total boundary passes — 2 staging + 2 runner workspace copies — not
-> claimed 0); staged strided/FP32 per-direction transform ≤1; warm sync/async/batch and per-item
-> batch allocation 0 with disclosed one-time cold staging 256 B / lazy >16 context capacity growth
-> 544/768 B / one-time async slot tracking 7616 B (no "zero on every first call" claim); ET/ORT
-> >16 IO 0 per-execute adapter allocation; shared FP32 quant/dequant scalar primitives;
-> CPU-fallback packed-weight mapping; HW `IM2COL_NEEDED` prepass + grouped scratch contract;
-> golden manifest only `oracle.source_sha256` refrozen (`44a003d4…`) after intentional
-> `compiler/emulator.py` grouped support with frozen `.bin` unchanged and fresh
-> `test_golden_corpus`/`test_oracle_independence` PASS; strict host/RV32 30/30 compiles,
-> prod/mock/kernel builds and `gen_contracts --check` PASS; no RTL/kernel/UAPI/public API changes.
-> Non-blocking notes: pre-existing RV32 div helpers in unchanged `litenpu_layout.o`/
-> `litenpu_session_io.o`, kernel table-driven validator migration/exemption remains Phase 7, 3 new
-> suites carry conditional host-compiler skip guards (0 executed skips), unrelated `.gitignore` +
-> an unrelated untracked coupling-plan note are excluded from the Phase 6 commit. Implementation
-> evidence remains under `build/refactor/P6/`. The tree has **90 root `test/test_*.py` files** including the 11 new
-> Phase 6 suites (`test_adapter_io_limits.py`, `test_cpu_fallback_packed_weights.py`,
-> `test_descriptor_contract_gen.py`, `test_grouped_im2col_plan_parity.py`,
-> `test_hw_im2col_prepass.py`, `test_partitioner_capability_rules.py`,
-> `test_phase6_lint_rules.py`, `test_phase6_three_way_consistency.py`,
-> `test_quant_layout_parity.py`, `test_runtime_alloc_reuse.py`,
-> `test_runtime_direct_io_zero_copy.py`) alongside the Phase 5 host mock-backend suites
-> (`test_context_concurrency.py`, `test_runtime_scheduler.py`, `test_model_residency.py`,
-> `test_bo_pin_lifecycle.py`, `test_weight_pack_parity.py`, `test_layout_rows_copy.py`,
-> `test_layout_runtime_residuals.py`, `test_mixed_onchip_slot_fallback.py`,
-> `test_runtime_capabilities.py`, `test_runtime_direct_io.py`,
-> `test_runtime_pool_config.py`, `test_onchip_reservation.py`, `test_runner_destroy_dma_coherent.py`,
-> `test_kernel_profile_consistency.py`, `test_runner_row_resolution.py`,
-> `test_executor_boundary_sync.py`, extended `test_plan_executor_serial.py`). Production
-> execution/baking goes through the Phase 5 runtime/executor paths; `-9 LITENPU_ERR_UNSUPPORTED_OP`
-> remains only for genuinely unsupported capability/contract gates (for example active
-> `tile_loop.pipe_depth > 0`, `LITENPU_BATCH_FLAG_SPREAD`, and unsupported op/dtype/layout
-> combinations), not general runner/session execution. Phase 7/8 remain planned later work.
-
+> **Phase 7 working-tree status (independently verified PASS — `V-STATIC-P7` `build/refactor/verify/P7/static/report.md` and split reports under `build/refactor/verify/P7/static/`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md` and split reports under `build/refactor/verify/P7/sim/`: 169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites in `.contract`; host-only verification — no board/hardware test performed, ORCH post-P7 hardware test pending/separate, board timing remains Phase 8 `V-HW-FINAL`; no Phase 7 commit hash claimed):**
+> Phase 4 v6-only compiler/loader/oracle/harness baseline remains in tree; Phase 5 is committed at `0e4b5da` and independently verified PASS (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5` `build/refactor/verify/P5/sim/report.md`); Phase 6 was independently verified PASS at its exit (`V-STATIC-P6` `build/refactor/verify/P6/static/report.md`, `V-SIM-P6` `build/refactor/verify/P6/sim/report.md`: 48 suite-runs/47 distinct modules, 350 test-runs/344 distinct tests, 0 failures/errors/skips) and its profiling updates remain: `adapter_analysis.py` models the thin-adapter boundary (ORT shared model + per-request context pool; ET shared model + per-thread TLS context; both execute via public `litenpu_context_*`; framework wrappers still build LOGICAL host views without BOs so the structural copy-pass model is unchanged; `direct_io_eligibility.adapter_path_zero_copy_bo_possible` is `True` for direct C/ET standalone tensor-view APIs forwarding caller BO/RAW views, not framework wrappers); source-pattern audit has 27 patterns across 6 files and all hit >0. Phase 7 implementation present in the working tree adds: generator structural invariants/dynamic capability features from `spec/plan_contract.json` (`align_semantics: metadata_only`, no hardcoded `_HWD_FEATURE_NAMES`), loader Option A full-config context validation (legacy structural-only wrappers internal/non-production), compiler emitter `check_config` self-check and read-only boot-ROM parity tests, kernel table-driven generated full-config validator with the legacy lint exemption removed (`_KERNEL_LEGACY_OP_BRANCH_EXEMPTIONS` empty; `check_layers` PASS findings=103 baselined=103 non_baselined=0), kernel UAPI ABI v3 + graph-create v2 address-free reloc/OP_SET_BASE/NOP binding, SPREAD removed/reserved-rejected and GROUP_WAIT mapped to GROUP_FENCE, graph handle cache/lifecycle, MF-22 kernel queue + W=4 batch group submission, MF-23 backend scratch/hash-BO/zero-size sync skip, MF-24 baremetal range-aware cache with full-flush fallback on current LiteX VexRiscv, and MF-25 demo/baremetal fixes. Measured host/mock §5.7 targets are recorded in the Phase 7 WP reports and evidence registry (`build/refactor/P7/EVIDENCE_REGISTRY.md`): pure 3-run 13 ioctl-class, hybrid 39, 3-item batch cold core 9 / warm 8, real-backend cold 19 with disclosed one-time workspace grow +10 and one-time `backend_heap_alloc=6` (5 `graph_create` temp arrays + 1 batch scratch; warm 0), warm alloc 0, 3 model BOs shared / 3 workspace roots per context, explicit-range BO_SYNC (0 sentinel). Production execution/baking goes through the runtime/executor paths; `-9 LITENPU_ERR_UNSUPPORTED_OP` remains only for genuine unsupported capability/contract gates (for example active `tile_loop.pipe_depth > 0`, `LITENPU_BATCH_FLAG_SPREAD` reserved/removed bit, unsupported op/dtype/layout combinations), not general runner/session execution. The tree has **103 root `test/test_*.py` files** (13 new Phase 7 suites; `test/test_v4_mf01_runner_baking.py` has a minimal test-only direct-BO binding-setup cycle correction, fresh PASS in `V-SIM-P7` runtime-cache, superseding the earlier W6 log). Phase 8 board verification remains planned/not claimed; no board/hardware test was performed in Phase 7 verification (ORCH post-P7 hardware test pending/separate); `doc/` was left untouched/excluded per user directive.
 ---
 
 ## Retained Modules
@@ -228,13 +173,18 @@ probe = run_baremetal_runner_probe(
   path and explicit pool/config static scans (B-03 updated `baremetal_analysis.py` patterns to
   `litenpu_pool`/`litenpu_runtime_config.h`); Phase 5 was independently verified PASS
   (`V-STATIC-P5` `build/refactor/verify/P5/static/report.md`, `V-SIM-P5`
-  `build/refactor/verify/P5/sim/report.md`; committed at `0e4b5da`). Phase 6 working-tree
+  `build/refactor/verify/P5/sim/report.md`; committed at `0e4b5da`). Phase 6
   profiling/adapter implementation evidence (`build/refactor/P6/PROFILING_ADAPTER/`, `METRICS/`,
-  `DIRECT_IO/`, `ALLOC_FIX/`, `QUANT_CONSOLIDATE/`) is validated by independent `V-STATIC-P6`
-  (`build/refactor/verify/P6/static/report.md`, zero blocking defects) and `V-SIM-P6`
-  (`build/refactor/verify/P6/sim/report.md`: 48 suite-runs across 47 distinct modules, 350
-  test-runs / 344 distinct tests, 0 failures/errors/skips); ready for the Phase 6 commit — commit
-  hash not claimed. This README claims no independent full-discovery test count.
+  `DIRECT_IO/`, `ALLOC_FIX/`, `QUANT_CONSOLIDATE/`) was validated at Phase 6 exit by independent
+  `V-STATIC-P6` (`build/refactor/verify/P6/static/report.md`, zero blocking defects) and
+  `V-SIM-P6` (`build/refactor/verify/P6/sim/report.md`: 48 suite-runs across 47 distinct modules,
+  350 test-runs / 344 distinct tests, 0 failures/errors/skips). Phase 7 implementation in the
+  working tree was independently verified PASS host-only (`V-STATIC-P7`
+  `build/refactor/verify/P7/static/report.md`; `V-SIM-P7` `build/refactor/verify/P7/sim/report.md`:
+  169 fresh test-runs, 0 failures/errors/executed skips, 4 reused-with-hash suites; no Phase 7
+  commit hash claimed; no board/hardware test performed, ORCH post-P7 hardware test
+  pending/separate; evidence registry `build/refactor/P7/EVIDENCE_REGISTRY.md`). This README
+  claims no independent full-discovery test count.
 - `tools/capture_structural_baseline.py` and `test/test_perf_structures.py` rely
   on the structural/catalog/adapter modules; `test/test_v4_mf01_runner_baking.py`
   exercises `baremetal_analysis` + `baremetal_runner_probe` (v6 baked execution 0-ULP, batch

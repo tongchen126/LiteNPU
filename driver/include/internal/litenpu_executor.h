@@ -84,18 +84,56 @@ int litenpu_exec_inspect_plan(
     const litenpu_rt_model_t *model,
     litenpu_exec_plan_info_t *info_out);
 
+/* Kernel-Backend Graph Handle Cache Key / Entry (per contiguous HW segment) --------------------- */
+
+/*
+ * Immutable cache key over the finalized relocated descriptor bytes plus segment
+ * identity/features. Binding base addresses are resolved by the kernel per submit
+ * (not embedded for current TILE/width32-reloc templates); if a future binding path
+ * patches binding-dependent bytes into templates, those bytes are covered by
+ * `desc_crc32` and invalidate on change. If kernel reloc metadata is later attached
+ * outside the descriptor bytes, extend this key with that immutable metadata.
+ */
+typedef struct {
+    uint32_t template_offset;   /* Segment byte offset in the relocated TEMPLATES section */
+    uint32_t template_size;     /* Segment byte length (`num_descs * 64`) */
+    uint32_t num_descs;         /* Number of 64B HWTileDesc templates in segment */
+    uint32_t required_features; /* LITENPU_FEAT_* mask required from the selected core */
+    uint32_t used_space_mask;   /* Binding spaces referenced by the finalized graph */
+    uint32_t desc_crc32;        /* CRC32 over the exact relocated segment descriptor bytes */
+} litenpu_kernel_graph_key_t;
+
+typedef struct {
+    litenpu_kernel_graph_key_t key;
+    uint32_t                   handle;     /* Cached kernel graph handle (0 = empty/stale) */
+    uint32_t                   key_valid;  /* 1 when `key` is populated */
+} litenpu_kernel_graph_entry_t;
+
 /*
  * Build a finalized `litenpu_cmd_graph_t` for the single pure-HW coalesced
  * template segment of a pure-HW plan. `relocated_templates` must point at the
  * full relocated TEMPLATES section (`templates_len == loaded.templates_bytes`).
  * Returns `LITENPU_ERR_UNSUPPORTED_OP` when the plan is not pure-HW single
- * segment.
+ * segment. Produces a fresh graph with `kernel_graph_handle == 0`.
  */
 int litenpu_exec_build_hw_graph(
     const litenpu_rt_model_t       *model,
     const uint8_t                  *relocated_templates,
     uint32_t                        templates_len,
     const litenpu_binding_table_t  *bindings,
+    litenpu_cmd_graph_t            *graph_out);
+
+/*
+ * Cached variant of `litenpu_exec_build_hw_graph`: preserves a validated cached
+ * kernel graph handle passed via `kernel_graph_handle_in` (0 builds a fresh graph).
+ * The caller remains responsible for key validation and handle ownership.
+ */
+int litenpu_exec_build_hw_graph_cached(
+    const litenpu_rt_model_t       *model,
+    const uint8_t                  *relocated_templates,
+    uint32_t                        templates_len,
+    const litenpu_binding_table_t  *bindings,
+    uint32_t                        kernel_graph_handle_in,
     litenpu_cmd_graph_t            *graph_out);
 
 /*
@@ -213,6 +251,29 @@ int litenpu_exec_run_sync_ex(
     uint32_t                               flags,
     uint32_t                               timeout_ms,
     const litenpu_rt_slot_overrides_t     *slot_overrides,
+    litenpu_run_stats_t                   *stats_out);
+
+/*
+ * Cache-aware synchronous executor used by the production runner. Each contiguous
+ * HW segment uses cache entry `[segment_ordinal]` when `kg_cache != NULL` and
+ * `kg_cache_cap` covers the segment count: matching key reuses the cached handle,
+ * mismatching key releases the old handle before creating a new one, and the
+ * returned handle is stored back in the entry. With `kg_cache == NULL` (public
+ * one-shot `litenpu_exec_run_sync`/`_ex` callers), any non-zero kernel graph handle
+ * is released immediately after its wait/error so no handle leaks.
+ */
+int litenpu_exec_run_sync_cached(
+    litenpu_rt_model_t                    *model,
+    litenpu_rt_workspace_t                *ws,
+    const uint8_t                         *relocated_templates,
+    uint32_t                               templates_len,
+    const litenpu_binding_table_t         *bindings,
+    uint32_t                               preferred_core,
+    uint32_t                               flags,
+    uint32_t                               timeout_ms,
+    const litenpu_rt_slot_overrides_t     *slot_overrides,
+    litenpu_kernel_graph_entry_t          *kg_cache,
+    uint32_t                               kg_cache_cap,
     litenpu_run_stats_t                   *stats_out);
 
 #ifdef __cplusplus

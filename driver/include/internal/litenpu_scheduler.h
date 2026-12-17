@@ -190,6 +190,25 @@ static inline void litenpu_submit_opts_init_default(litenpu_submit_opts_t *opts)
 /* Non-Stop Streaming Job Submission & Fence Wait / Poll APIs ----------------------------------- */
 
 /*
+ * Release a cached kernel-backend graph handle held in `graph->kernel_graph_handle`.
+ * Atomically takes and clears the field under the device lock, then invokes
+ * `kops->graph_destroy` once when the handle is non-zero. An empty (zero) handle is a
+ * deterministic no-op returning `LITENPU_OK`; NULL arguments return `LITENPU_ERR_NULL_PTR`.
+ * Safely callable repeatedly (second call is a no-op because the handle was cleared).
+ */
+int litenpu_sched_kernel_graph_release(
+    litenpu_device_t    *dev,
+    litenpu_cmd_graph_t *graph);
+
+/*
+ * Handle-only variant for runner/segment cache arrays: atomically takes and clears
+ * `*handle_ptr` under the device lock and invokes `kops->graph_destroy` once when non-zero.
+ */
+int litenpu_sched_kernel_graph_release_handle(
+    litenpu_device_t *dev,
+    uint32_t         *handle_ptr);
+
+/*
  * Submit a finalized `litenpu_cmd_graph_t` to `preferred_core` (or `LITENPU_CORE_ANY` least-loaded
  * core matching `graph->required_features`). Automatically prepends `OP_SET_BASE` descriptors for
  * `bindings`, patches any `>4GB` `graph->relocs`, appends an `IRQ_FENCE` completion barrier if
