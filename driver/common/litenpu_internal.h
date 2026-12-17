@@ -30,6 +30,7 @@ extern "C" {
 
 /* Defined later in this header; forward-declared for the helpers below. */
 static inline void litenpu_drv_memzero(void *dst, size_t n);
+static inline void litenpu_drv_memset(void *dst, uint8_t value, size_t n);
 static inline void litenpu_drv_memcpy(void *dst, const void *src, size_t n);
 
 #define LITENPU_V6_LCP2_MAGIC             0x3250434Cu /* "LCP2" */
@@ -717,10 +718,110 @@ static inline void litenpu_drv_spin_unlock(uint32_t *sp)
 
 static inline void litenpu_drv_memzero(void *dst, size_t n)
 {
-    uint8_t *d = (uint8_t *)dst;
-    size_t i;
-    for (i = 0u; i < n; ++i) {
+    uint8_t  *d = (uint8_t *)dst;
+    uintptr_t a = (uintptr_t)d;
+    size_t    i = 0u;
+    size_t    w = sizeof(uintptr_t);
+
+    if (dst == NULL || n == 0u) {
+        return;
+    }
+    while (i < n && ((a + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
         d[i] = 0u;
+        ++i;
+    }
+    while ((n - i) >= w) {
+        *(uintptr_t *)(void *)(d + i) = (uintptr_t)0u;
+        i += w;
+    }
+    while (i < n) {
+        d[i] = 0u;
+        ++i;
+    }
+}
+
+static inline void litenpu_drv_memset(void *dst, uint8_t value, size_t n)
+{
+    uint8_t  *d = (uint8_t *)dst;
+    uintptr_t a = (uintptr_t)d;
+    size_t    i = 0u;
+    size_t    w = sizeof(uintptr_t);
+    uintptr_t word;
+
+    if (dst == NULL || n == 0u || value == 0u) {
+        if (dst != NULL && n > 0u) {
+            litenpu_drv_memzero(dst, n);
+        }
+        return;
+    }
+    word = (uintptr_t)value *
+           ((~(uintptr_t)0u) / (uintptr_t)0xFFu);
+    while (i < n && ((a + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
+        d[i] = value;
+        ++i;
+    }
+    while ((n - i) >= w) {
+        *(uintptr_t *)(void *)(d + i) = word;
+        i += w;
+    }
+    while (i < n) {
+        d[i] = value;
+        ++i;
+    }
+}
+
+static inline void litenpu_drv_memcpy_fwd(
+    uint8_t       *d,
+    const uint8_t *s,
+    size_t         n)
+{
+    uintptr_t da = (uintptr_t)d;
+    uintptr_t sa = (uintptr_t)s;
+    size_t    i = 0u;
+    size_t    w = sizeof(uintptr_t);
+
+    if (((da ^ sa) & (uintptr_t)(w - 1u)) == 0u) {
+        while (i < n && ((da + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
+            d[i] = s[i];
+            ++i;
+        }
+        while ((n - i) >= w) {
+            uintptr_t v = *(const uintptr_t *)(const void *)(s + i);
+            *(uintptr_t *)(void *)(d + i) = v;
+            i += w;
+        }
+    }
+    while (i < n) {
+        d[i] = s[i];
+        ++i;
+    }
+}
+
+static inline void litenpu_drv_memcpy_bwd(
+    uint8_t       *d,
+    const uint8_t *s,
+    size_t         n)
+{
+    uintptr_t da = (uintptr_t)d;
+    uintptr_t sa = (uintptr_t)s;
+    size_t    i = n;
+    size_t    w = sizeof(uintptr_t);
+
+    if (((da ^ sa) & (uintptr_t)(w - 1u)) == 0u) {
+        while (i > 0u && ((da + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
+            --i;
+            d[i] = s[i];
+        }
+        while (i >= w) {
+            uintptr_t v;
+            i -= w;
+            v = *(const uintptr_t *)(const void *)(s + i);
+            *(uintptr_t *)(void *)(d + i) = v;
+        }
+    }
+    while (i > 0u) {
+        --i;
+        d[i] = s[i];
     }
 }
 
@@ -728,10 +829,32 @@ static inline void litenpu_drv_memcpy(void *dst, const void *src, size_t n)
 {
     uint8_t       *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    size_t i;
-    for (i = 0u; i < n; ++i) {
-        d[i] = s[i];
+    uintptr_t      da;
+    uintptr_t      sa;
+    size_t         i;
+
+    if (d == s || n == 0u) {
+        return;
     }
+    da = (uintptr_t)d;
+    sa = (uintptr_t)s;
+    if (da > sa && ((da - sa) < (uintptr_t)n)) {
+        /* Overlapping destination above source: copy bytes backwards so
+         * in-place operations preserve the original source sequence. */
+        for (i = n; i > 0u; --i) {
+            d[i - 1u] = s[i - 1u];
+        }
+        return;
+    }
+    if (da < sa && ((sa - da) < (uintptr_t)n)) {
+        /* Overlapping destination below source: byte-forward preserves the
+         * source before later iterations read it. */
+        for (i = 0u; i < n; ++i) {
+            d[i] = s[i];
+        }
+        return;
+    }
+    litenpu_drv_memcpy_fwd(d, s, n);
 }
 
 static inline char litenpu_drv_tolower(char c)

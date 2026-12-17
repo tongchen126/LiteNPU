@@ -652,6 +652,40 @@ int lp_layout_prepack_rows_u8(
     uint32_t       row_stride,
     uint8_t        pad_value);
 
+/*
+ * Full view-aware v6 input prepack (layout/quantization/channel-pad fusion).
+ * Consumes a validated logical view descriptor (`shape`/`byte_strides` may be
+ * NULL only for contiguous NONE-layout inputs) and writes `rows * row_stride`
+ * bytes into `dst`. Covers NONE contiguous/strided, NCHW->NHWC and NCL->NLC
+ * permutations, FP32 boundary quantization, and trailing-channel pad fill.
+ * Invalid metadata returns BAD_ABI/BOUNDS/INVALID_ARG/NULL_PTR; overlap-free
+ * and in-place-safe row copies preserve deterministic destination bytes.
+ */
+typedef struct {
+    const int64_t *shape;
+    const int64_t *byte_strides;
+    uint32_t       rows;
+    uint32_t       channels;
+    uint32_t       row_stride_bytes;
+    uint32_t       src_elem_bytes;
+    uint32_t       ndim;
+    uint8_t        prepack_kind;
+    uint8_t        dst_dtype;
+    uint8_t        pad_value;
+    uint8_t        layout_xform;
+    uint8_t        needs_quant;
+    uint8_t        is_contiguous;
+    uint8_t        reserved[2];
+    float          scale;
+    int32_t        zero_point;
+} lp_prepack_view_t;
+
+int lp_layout_prepack_view_u8(
+    const lp_prepack_view_t *view,
+    const uint8_t           *src,
+    uint8_t                 *dst,
+    uint64_t                 dst_bytes);
+
 /* Planner-row view geometry derived mechanically from a frozen tensor descriptor. */
 typedef struct {
     uint32_t rows;

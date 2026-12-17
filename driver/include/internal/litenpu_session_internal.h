@@ -28,6 +28,9 @@
 #ifndef LITENPU_SESSION_MAX_ASYNC_SLOTS
 #define LITENPU_SESSION_MAX_ASYNC_SLOTS LITENPU_RUNNER_MAX_ARENA_SLOTS
 #endif
+/* Stack prepack-binding side-channel cap; larger arities keep the legacy
+ * staging prepack path (preserves >32-IO fallback behavior). */
+#define LITENPU_SESSION_PREPACK_FUSE_MAX_IO 32u
 
 #ifdef __cplusplus
 extern "C" {
@@ -54,6 +57,7 @@ typedef struct {
     int64_t              byte_strides[LITENPU_TENSOR_MAX_DIMS];
     bool                 is_contiguous;
     bool                 needs_quant;
+    bool                 prepack_storage; /* Native prepacked-storage RAW BO view. */
     uint32_t             elem_count;
     uint32_t             elem_bytes;
     uint32_t             model_bytes;
@@ -272,13 +276,15 @@ bool sess_is_zero_copy_eligible(
     uint8_t                            layout_xform,
     litenpu_liveness_result_t         *lv_out);
 int  sess_prepare_input_binding(
-    litenpu_session_t           *sess,
-    uint32_t                     io_idx,
-    const litenpu_tensor_view_t *in_view,
-    bool                         share_reusable_staging,
-    size_t                      *static_bump_off_io,
-    litenpu_runner_in_t         *run_in_out,
-    sess_io_res_t               *io_res);
+    litenpu_session_t                  *sess,
+    uint32_t                            io_idx,
+    const litenpu_tensor_view_t        *in_view,
+    bool                                share_reusable_staging,
+    size_t                             *static_bump_off_io,
+    litenpu_runner_in_t                *run_in_out,
+    sess_io_res_t                      *io_res,
+    litenpu_runner_prepack_binding_t   *prepack_out,
+    bool                                allow_fuse);
 int  sess_prepare_output_binding(
     litenpu_session_t     *sess,
     uint32_t               io_idx,

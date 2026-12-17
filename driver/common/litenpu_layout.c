@@ -471,22 +471,85 @@ int lp_layout_compact_rows(
 
 /* Public Row Strided Copy / Compact / Pad Helpers --------------------------------------------- */
 
-static void lp_copy_row_bytes(const uint8_t *src_row, uint8_t *dst_row, uint32_t row_bytes)
+static void lp_bulk_fill_u8(uint8_t *dst, uint8_t value, size_t count)
 {
-    uint32_t k;
+    size_t    i = 0u;
+    size_t    w = sizeof(uintptr_t);
+    uintptr_t a;
+    uintptr_t word;
 
-    if (src_row == dst_row) {
+    if (dst == NULL || count == 0u) {
         return;
     }
-    if ((uintptr_t)dst_row < (uintptr_t)src_row) {
-        for (k = 0u; k < row_bytes; ++k) {
-            dst_row[k] = src_row[k];
+    a = (uintptr_t)dst;
+    word = (uintptr_t)value * ((~(uintptr_t)0u) / (uintptr_t)0xFFu);
+    while (i < count && ((a + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
+        dst[i] = value;
+        ++i;
+    }
+    while ((count - i) >= w) {
+        *(uintptr_t *)(void *)(dst + i) = word;
+        i += w;
+    }
+    while (i < count) {
+        dst[i] = value;
+        ++i;
+    }
+}
+
+static void lp_bulk_copy_fwd_u8(uint8_t *dst, const uint8_t *src, size_t count)
+{
+    uintptr_t da = (uintptr_t)dst;
+    uintptr_t sa = (uintptr_t)src;
+    size_t    i = 0u;
+    size_t    w = sizeof(uintptr_t);
+
+    if (((da ^ sa) & (uintptr_t)(w - 1u)) == 0u) {
+        while (i < count && ((da + (uintptr_t)i) & (uintptr_t)(w - 1u)) != 0u) {
+            dst[i] = src[i];
+            ++i;
         }
-    } else {
-        for (k = row_bytes; k > 0u; --k) {
-            dst_row[k - 1u] = src_row[k - 1u];
+        while ((count - i) >= w) {
+            uintptr_t v = *(const uintptr_t *)(const void *)(src + i);
+            *(uintptr_t *)(void *)(dst + i) = v;
+            i += w;
         }
     }
+    while (i < count) {
+        dst[i] = src[i];
+        ++i;
+    }
+}
+
+static void lp_bulk_move_u8(uint8_t *dst, const uint8_t *src, size_t count)
+{
+    uintptr_t da;
+    uintptr_t sa;
+    size_t    i;
+
+    if (dst == src || count == 0u) {
+        return;
+    }
+    da = (uintptr_t)dst;
+    sa = (uintptr_t)src;
+    if (da > sa && ((da - sa) < (uintptr_t)count)) {
+        for (i = count; i > 0u; --i) {
+            dst[i - 1u] = src[i - 1u];
+        }
+        return;
+    }
+    if (da < sa && ((sa - da) < (uintptr_t)count)) {
+        for (i = 0u; i < count; ++i) {
+            dst[i] = src[i];
+        }
+        return;
+    }
+    lp_bulk_copy_fwd_u8(dst, src, count);
+}
+
+static void lp_copy_row_bytes(const uint8_t *src_row, uint8_t *dst_row, uint32_t row_bytes)
+{
+    lp_bulk_move_u8(dst_row, src_row, (size_t)row_bytes);
 }
 
 static void lp_fill_row_pad(uint8_t *dst_row,
@@ -494,10 +557,9 @@ static void lp_fill_row_pad(uint8_t *dst_row,
                             uint32_t dst_row_stride_bytes,
                             uint8_t  pad_byte)
 {
-    uint32_t k;
-
-    for (k = row_bytes; k < dst_row_stride_bytes; ++k) {
-        dst_row[k] = pad_byte;
+    if (dst_row_stride_bytes > row_bytes) {
+        lp_bulk_fill_u8(dst_row + row_bytes, pad_byte,
+                        (size_t)(dst_row_stride_bytes - row_bytes));
     }
 }
 
@@ -1289,13 +1351,11 @@ int lp_layout_slice_copy_bytes(
                 (((size_t)oh_i * (size_t)out_w + (size_t)ow_i) *
                  (size_t)dst_row_stride_bytes);
             if (step_c == 1u) {
-                uint32_t k;
                 if ((uint64_t)start_c + (uint64_t)out_c > (uint64_t)in_c) {
                     return LITENPU_ERR_BOUNDS;
                 }
-                for (k = 0u; k < out_c; ++k) {
-                    dpix[k] = spix[start_c + k];
-                }
+                lp_bulk_move_u8(dpix, spix + (size_t)start_c,
+                                (size_t)out_c);
             } else {
                 uint32_t oc_i;
                 for (oc_i = 0u; oc_i < out_c; ++oc_i) {
@@ -1314,10 +1374,18 @@ int lp_layout_slice_copy_bytes(
 
 static void lp_copy_elem_bytes(uint8_t *dst, const uint8_t *src, uint32_t elem_bytes)
 {
-    uint32_t k;
-
-    for (k = 0u; k < elem_bytes; ++k) {
-        dst[k] = src[k];
+    if (elem_bytes == 1u) {
+        dst[0] = src[0];
+    } else if (elem_bytes == 2u) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+    } else if (elem_bytes == 4u) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+    } else {
+        lp_bulk_move_u8(dst, src, (size_t)elem_bytes);
     }
 }
 
@@ -2270,9 +2338,9 @@ int lp_layout_matrix_finish_row(
         if (rc != LITENPU_OK) {
             return rc;
         }
-        for (b = (uint32_t)logical_bytes; b < m->row_pitch_bytes; ++b) {
-            row_ptr[b] = pad_byte;
-        }
+        b = (uint32_t)logical_bytes;
+        lp_bulk_fill_u8(row_ptr + b, pad_byte,
+                        (size_t)(m->row_pitch_bytes - b));
     }
     return LITENPU_OK;
 }
@@ -2395,12 +2463,11 @@ int lp_layout_pad_rows_2d(
         uint32_t c;
         if (r < rows) {
             const uint8_t *srow = src + (size_t)r * (size_t)eff_src_pitch;
-            for (c = 0u; c < cols; ++c) {
-                drow[c] = srow[c];
-            }
+            lp_bulk_move_u8(drow, srow, (size_t)cols);
         }
-        for (c = (r < rows) ? cols : 0u; c < padded_cols; ++c) {
-            drow[c] = pad_byte;
+        c = (r < rows) ? cols : 0u;
+        if (padded_cols > c) {
+            lp_bulk_fill_u8(drow + c, pad_byte, (size_t)(padded_cols - c));
         }
     }
     return LITENPU_OK;
