@@ -265,7 +265,7 @@ firmware or the production PCIe boot ROM is directly comparable with `litenpu_st
 | `LITENPU_IO_LAYOUT_NCHW` | `1` | Explicitly `NCHW`; the session converts to hardware NHWC. |
 | `LITENPU_IO_LAYOUT_NCL` | `2` | Explicitly `NCL`; converted to NLC. |
 | `LITENPU_IO_LAYOUT_NHWC` | `3` | Explicitly NHWC/NLC — **suppresses** auto-transposition. Required for FP32 NHWC buffers whose shape is symmetric (e.g. `[1,4,4,4]`). |
-| `LITENPU_IO_LAYOUT_LOGICAL` | `4` | Always the model's ONNX logical layout; used by the ORT/ExecuTorch adapters. |
+| `LITENPU_IO_LAYOUT_LOGICAL` | `4` | Always the model's ONNX logical layout; used by the ORT/ExecuTorch adapters for logical-shaped/FP32/strided framework tensors. |
 
 **Buffer object usage** (`litenpu.h:155-161`) — values are the logical address-space IDs
 (`software/include/litenpu_abi.h`):
@@ -1132,14 +1132,23 @@ for (unsigned i = 0; i < 4u; ++i)
 
 In the current Phase 7 working tree both runtime adapters are thin over the public `litenpu.h` API only
 (no internal headers/CSR/ioctl/UAPI access, no `litenpu_session_*` or `litenpu_delegate_*` calls)
-and convert framework-owned tensors into `litenpu_tensor_view_t` with
-`layout = LITENPU_IO_LAYOUT_LOGICAL`, which enables transparent FP32→INT8/UINT8 quantisation and
+and convert framework-owned tensors into `litenpu_tensor_view_t` with per-tensor layout selection
+derived from the public `litenpu_io_info_t` metadata (logical shape/layout, storage dtype,
+`byte_size`, `row_stride_bytes`, `prepack_kind`) plus framework dtype/shape/strides. Contiguous
+quantized/int framework tensors already in the package RAW storage shape (INT8/UINT8 NHWC for NCHW
+models, NLC for NCL models, row-major for RAW bindings; prepack inputs included), or
+logical-shaped tensors whose explicit ET strides already describe the dense RAW physical order
+(e.g. channels-last NCHW/NCL), select `LITENPU_IO_LAYOUT_RAW` and pass through without layout/quant
+staging; logical-shaped dense-logical NCHW/NCL
+tensors, FP32 boundary tensors, and non-contiguous/strided tensors keep
+`LITENPU_IO_LAYOUT_LOGICAL`, enabling transparent FP32→INT8/UINT8 quantisation and
 `NCHW↔NHWC` / `NCL↔NLC` transposition at the runtime user-tensor boundary
-(`litenpu_session_io.c`). Standalone C/ET tensor-view APIs forward caller views unchanged
-(including `RAW`/`LOGICAL` and BO-backed views); ORT/ET framework wrappers build host `LOGICAL`
-views without BOs, so their staging boundary remains. Both adapters own one immutable shared
-`litenpu_model_t` and use `litenpu_context_t` as the concurrency unit (no per-execute session or
-context creation, no adapter per-execute heap allocation).
+(`litenpu_session_io.c`). Symmetric logical/RAW shapes retain legacy `LOGICAL` behavior rather
+than guessing. Standalone C/ET tensor-view APIs forward caller views unchanged (including
+`RAW`/`LOGICAL` and BO-backed views); ORT/ET framework wrappers still pass host views without BOs.
+Both adapters own one immutable shared `litenpu_model_t` and use `litenpu_context_t` as the
+concurrency unit (no per-execute session or context creation, no adapter per-execute heap
+allocation).
 
 ### 7.1 ONNX Runtime (`liblitenpu_ort.so`)
 
@@ -1176,9 +1185,13 @@ ORT nodes on the CPU execution provider.
 | Runtime build | `adapters/executorch/build_et_runtime.sh --arch {x86_64,rv32ima} --driver-dir ... --output-dir ...` |
 
 Both adapters share one public-API execution path: framework tensors → `litenpu_tensor_view_t`
-(dtype mapping, `LOGICAL` layout, `scale`/`zero_point`; ET standalone API also forwards
-`RAW`/BO-backed views) → `litenpu_context_run[_async|_batch]()`; outputs are dequantised/re-laid-out
-at the runtime boundary on the way back. Both load/inspect v6 packages through public model APIs,
+(dtype mapping, adaptive `RAW`/`LOGICAL` layout selection from cached public model IO metadata,
+`scale`/`zero_point`; ET standalone API also forwards caller `RAW`/BO-backed views) →
+`litenpu_context_run[_async|_batch]()`; outputs are dequantised/re-laid-out at the runtime boundary
+on the way back when the framework tensor is logical-shaped or FP32. ORT `KernelComputeV2`
+requests outputs in the package logical ONNX shape (so those output views remain `LOGICAL`), while
+the ET framework wrapper selects RAW vs LOGICAL per caller ET tensor dtype/shape/strides for both
+inputs and outputs. Both load/inspect v6 packages through public model APIs,
 propagate `fallback_policy` explicitly to model and context configuration, and add public
 model-load/context-create diagnostics to adapter init errors. `disabled` rejects packages with
 genuine CPU-fallback layers deterministically (`LITENPU_ERR_HW_CAPS_MISMATCH`; ET maps to
@@ -1208,9 +1221,13 @@ A-09 compiler/partitioner/runtime three-way consistency check; `test/test_v4_dri
 and ET `test_06`/`test_07`/`test_09` provide adapter/0-ULP coverage (fresh independent runs in `V-SIM-P6`).
 Limitations kept explicit: ORT `OrtCustomOp::KernelComputeV2` is a synchronous callback so no
 async ORT API is exposed (additive direct `compute_batch` exercises `litenpu_context_run_batch`);
-ORT/ET framework wrappers build `LOGICAL` host views without a BO, so BO/RAW direct pass-through
-is available through standalone C/ET tensor-view APIs only and framework-wrapper paths retain CPU
-staging copies (4 total boundary passes: 2 staging + 2 runner workspace copies); ET async handles
+ORT/ET framework wrappers pass host views without BOs, select RAW only when the framework tensor is
+contiguous and raw-shaped (otherwise keeping LOGICAL host views), and ORT `KernelComputeV2`
+allocates outputs in the logical ONNX shape; direct zero-copy BO pass-through remains available
+through the standalone C/ET tensor-view APIs, and logical/FP32 framework-wrapper paths retain CPU
+staging copies (2 staging + 2 runner workspace copies) while raw-quantized pass-through avoids
+layout/quant staging; symmetric logical==RAW shapes stay on legacy LOGICAL to avoid ambiguous
+relabeling; ET async handles
 are context-local (poll/wait/cancel on a different thread/context returns deterministic
 context-local job-not-found); the ET TLS cache holds 16 live handles per thread (cache eviction
 does not destroy contexts; handle destroy does); ET wrapper/standalone >16 IO uses context-owned

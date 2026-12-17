@@ -70,6 +70,9 @@ enum class ScalarType : uint8_t {
  * `data` or (`bo`, `bo_offset`) backing storage, `layout` RAW/LOGICAL pass-through,
  * and `scale`/`zero_point` preserved for RAW quantized / INT32 views. The additive
  * `bo`/`bo_offset` fields are appended to preserve existing positional initialization.
+ * Standalone callers control `layout` directly; the ExecuTorch framework wrapper
+ * selects RAW for contiguous raw-shaped tensors matching the package RAW storage
+ * geometry and LOGICAL for logical/FP32/strided tensors.
  */
 struct TensorView {
     void              *data{nullptr};
@@ -137,6 +140,10 @@ struct BackendHandle {
     litenpu_context_cfg_t context_cfg{};
     uint32_t            num_inputs{0};
     uint32_t            num_outputs{0};
+    /* Immutable public model IO metadata cached once at init so the framework
+     * wrapper can choose RAW vs LOGICAL tensor views without per-call queries. */
+    litenpu_io_info_t  *in_infos{nullptr};
+    litenpu_io_info_t  *out_infos{nullptr};
     /* Unique handle generation used by the per-thread context cache so a recycled
      * handle address can never alias a stale thread-cached context pointer. */
     uint32_t            handle_id{0};
@@ -165,6 +172,8 @@ struct BackendHandle {
 
     ~BackendHandle() noexcept
     {
+        delete[] in_infos;
+        delete[] out_infos;
         pthread_mutex_destroy(&mu);
     }
 

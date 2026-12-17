@@ -56,6 +56,8 @@ struct litenpu_ort_kernel {
     litenpu_ort_ctx_slot_t    *slots;
     litenpu_ort_ctx_slot_t    *free_slots;
     litenpu_ort_out_shape_t   *out_shapes;
+    litenpu_io_info_t         *in_infos;
+    litenpu_io_info_t         *out_infos;
     char                       last_error[LITENPU_ORT_ERR_CAP];
 };
 
@@ -152,6 +154,162 @@ static int open_ort_device(const char *device_uri, litenpu_device_t **dev_out)
     }
 
     return (rc != LITENPU_OK) ? rc : LITENPU_ERR_NOT_FOUND;
+}
+
+static uint32_t ort_dtype_elem_bytes(uint8_t dtype)
+{
+    switch (dtype) {
+    case (uint8_t)LITENPU_DTYPE_INT8:
+    case (uint8_t)LITENPU_DTYPE_UINT8:
+        return 1u;
+    case (uint8_t)LITENPU_DTYPE_INT16:
+    case (uint8_t)LITENPU_DTYPE_FP16:
+    case (uint8_t)LITENPU_DTYPE_BF16:
+        return 2u;
+    case (uint8_t)LITENPU_DTYPE_INT32:
+    case (uint8_t)LITENPU_DTYPE_FP32:
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+/*
+ * Derive the package RAW storage shape from public `litenpu_io_info_t` metadata
+ * (never internal headers): NCHW `[N,C,H,W]` -> NHWC `[N,H,W,C]`, NCL
+ * `[N,C,L]` -> NLC `[N,L,C]`, RAW row-major keeps its logical shape. Returns
+ * false unless the resulting raw geometry is consistent with `byte_size`,
+ * element dtype, and row stride/prepack metadata so callers never guess.
+ */
+static bool ort_io_raw_shape(
+    const litenpu_io_info_t *info,
+    uint32_t                 ndim,
+    int64_t                 *raw_shape)
+{
+    uint32_t elem_bytes;
+    uint32_t d;
+    uint64_t count = 1ULL;
+    uint64_t row_bytes;
+
+    if (info == NULL || raw_shape == NULL || ndim == 0u || ndim > 4u ||
+        ndim != (uint32_t)info->ndim) {
+        return false;
+    }
+    if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCHW && ndim == 4u) {
+        raw_shape[0] = (int64_t)info->shape[0];
+        raw_shape[1] = (int64_t)info->shape[2];
+        raw_shape[2] = (int64_t)info->shape[3];
+        raw_shape[3] = (int64_t)info->shape[1];
+    } else if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_NCL && ndim == 3u) {
+        raw_shape[0] = (int64_t)info->shape[0];
+        raw_shape[1] = (int64_t)info->shape[2];
+        raw_shape[2] = (int64_t)info->shape[1];
+    } else if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_RAW) {
+        for (d = 0u; d < ndim; ++d) {
+            raw_shape[d] = (int64_t)info->shape[d];
+        }
+    } else {
+        return false;
+    }
+
+    elem_bytes = ort_dtype_elem_bytes(info->dtype);
+    if (elem_bytes == 0u) {
+        return false;
+    }
+    for (d = 0u; d < ndim; ++d) {
+        uint64_t dim;
+        if (raw_shape[d] <= 0 || raw_shape[d] > 0x7FFFFFFFLL) {
+            return false;
+        }
+        dim = (uint64_t)raw_shape[d];
+        if (count > UINT64_MAX / dim) {
+            return false;
+        }
+        count *= dim;
+    }
+    if (count > 0xFFFFFFFFULL ||
+        count * (uint64_t)elem_bytes != (uint64_t)info->byte_size) {
+        return false;
+    }
+    row_bytes = (uint64_t)raw_shape[ndim - 1u] * (uint64_t)elem_bytes;
+    if (info->prepack_kind == (uint8_t)LITENPU_IO_PREPACK_NONE) {
+        if (info->row_stride_bytes != 0u &&
+            (uint64_t)info->row_stride_bytes != row_bytes) {
+            return false;
+        }
+    } else if (info->prepack_kind == (uint8_t)LITENPU_IO_PREPACK_CH_PAD_NHWC) {
+        if (elem_bytes != 1u ||
+            (info->dtype != (uint8_t)LITENPU_DTYPE_INT8 &&
+             info->dtype != (uint8_t)LITENPU_DTYPE_UINT8) ||
+            (uint64_t)info->row_stride_bytes < (uint64_t)raw_shape[ndim - 1u]) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Select RAW pass-through only when the framework tensor is contiguous (ORT C
+ * API exposes no strides; builders always present dense tensors) and its shape
+ * exactly matches the package RAW storage shape derived from public metadata.
+ * Matching-dtype INT8/UINT8 (and any exact-dtype) raw-shaped tensors bypass
+ * layout/quant staging. FP32 tensors needing boundary quantization/dequant use
+ * RAW only for an explicitly raw-permuted shape such as NHWC/NLC; logical-shaped
+ * FP32 tensors retain the existing LOGICAL quant/transpose path. Symmetric
+ * NCHW/NCL shapes where logical == raw preserve the legacy LOGICAL behavior.
+ */
+static uint8_t ort_select_view_layout(
+    const litenpu_io_info_t *info,
+    uint8_t                  view_dtype,
+    uint32_t                 view_ndim,
+    const int64_t           *view_shape)
+{
+    int64_t raw_shape[LITENPU_TENSOR_MAX_DIMS];
+    bool logical_match = true;
+    bool raw_match = true;
+    bool shape_differs = false;
+    bool quantized_info;
+    uint32_t d;
+
+    if (info == NULL || view_shape == NULL) {
+        return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    }
+    if (!ort_io_raw_shape(info, view_ndim, raw_shape)) {
+        return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    }
+    for (d = 0u; d < view_ndim; ++d) {
+        if (view_shape[d] != (int64_t)info->shape[d]) {
+            logical_match = false;
+        }
+        if (view_shape[d] != raw_shape[d]) {
+            raw_match = false;
+        }
+        if ((int64_t)info->shape[d] != raw_shape[d]) {
+            shape_differs = true;
+        }
+    }
+    if (!raw_match) {
+        return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    }
+    quantized_info = (info->dtype == (uint8_t)LITENPU_DTYPE_INT8 ||
+                      info->dtype == (uint8_t)LITENPU_DTYPE_UINT8);
+    if (view_dtype == info->dtype) {
+        if (info->layout == (uint8_t)LITENPU_IO_LAYOUT_RAW) {
+            return (uint8_t)LITENPU_IO_LAYOUT_RAW;
+        }
+        if (shape_differs) {
+            return (uint8_t)LITENPU_IO_LAYOUT_RAW;
+        }
+        return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    }
+    if (view_dtype == (uint8_t)LITENPU_DTYPE_FP32 && quantized_info) {
+        return (shape_differs && !logical_match)
+                   ? (uint8_t)LITENPU_IO_LAYOUT_RAW
+                   : (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    }
+    return (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
 }
 
 static uint8_t map_onnx_elem_type(ONNXTensorElementDataType et)
@@ -539,10 +697,43 @@ static int ort_kernel_create_internal(
     k->num_inputs       = litenpu_model_num_inputs(k->model);
     k->num_outputs      = litenpu_model_num_outputs(k->model);
 
+    /* Cache immutable public IO metadata once at kernel init (no per-call query/alloc). */
+    if (k->num_inputs > 0u) {
+        uint32_t ii;
+        const uint64_t in_bytes = (uint64_t)k->num_inputs * (uint64_t)sizeof(*k->in_infos);
+        if (in_bytes > (uint64_t)SIZE_MAX) {
+            rc = LITENPU_ERR_NO_MEM;
+            if (err_buf != NULL && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "Out of memory allocating ORT input metadata cache");
+            }
+            goto fail;
+        }
+        k->in_infos = (litenpu_io_info_t *)calloc(
+            (size_t)k->num_inputs, sizeof(*k->in_infos));
+        if (k->in_infos == NULL) {
+            rc = LITENPU_ERR_NO_MEM;
+            if (err_buf != NULL && err_cap > 0u) {
+                snprintf(err_buf, err_cap, "Out of memory allocating ORT input metadata cache");
+            }
+            goto fail;
+        }
+        for (ii = 0u; ii < k->num_inputs; ++ii) {
+            rc = litenpu_model_get_input_info(k->model, ii, &k->in_infos[ii]);
+            if (rc != LITENPU_OK) {
+                if (err_buf != NULL && err_cap > 0u) {
+                    snprintf(err_buf, err_cap, "Failed to query input metadata (rc=%d: %s)",
+                             rc, ort_rc_text(rc));
+                }
+                goto fail;
+            }
+        }
+    }
+
     if (k->num_outputs > 0u) {
         uint32_t oi;
         const uint64_t out_bytes = (uint64_t)k->num_outputs * (uint64_t)sizeof(*k->out_shapes);
-        if (out_bytes > (uint64_t)SIZE_MAX) {
+        const uint64_t out_infos_bytes = (uint64_t)k->num_outputs * (uint64_t)sizeof(*k->out_infos);
+        if (out_bytes > (uint64_t)SIZE_MAX || out_infos_bytes > (uint64_t)SIZE_MAX) {
             rc = LITENPU_ERR_NO_MEM;
             if (err_buf != NULL && err_cap > 0u) {
                 snprintf(err_buf, err_cap, "Out of memory allocating ORT output metadata cache");
@@ -551,7 +742,9 @@ static int ort_kernel_create_internal(
         }
         k->out_shapes = (litenpu_ort_out_shape_t *)calloc(
             (size_t)k->num_outputs, sizeof(*k->out_shapes));
-        if (k->out_shapes == NULL) {
+        k->out_infos = (litenpu_io_info_t *)calloc(
+            (size_t)k->num_outputs, sizeof(*k->out_infos));
+        if (k->out_shapes == NULL || k->out_infos == NULL) {
             rc = LITENPU_ERR_NO_MEM;
             if (err_buf != NULL && err_cap > 0u) {
                 snprintf(err_buf, err_cap, "Out of memory allocating ORT output metadata cache");
@@ -559,10 +752,9 @@ static int ort_kernel_create_internal(
             goto fail;
         }
         for (oi = 0u; oi < k->num_outputs; ++oi) {
-            litenpu_io_info_t info;
             size_t ndim;
             size_t d;
-            rc = litenpu_model_get_output_info(k->model, oi, &info);
+            rc = litenpu_model_get_output_info(k->model, oi, &k->out_infos[oi]);
             if (rc != LITENPU_OK) {
                 if (err_buf != NULL && err_cap > 0u) {
                     snprintf(err_buf, err_cap, "Failed to query output metadata (rc=%d: %s)",
@@ -570,11 +762,12 @@ static int ort_kernel_create_internal(
                 }
                 goto fail;
             }
-            ndim = (info.ndim >= 1u && info.ndim <= 4u) ? (size_t)info.ndim : 1u;
+            ndim = (k->out_infos[oi].ndim >= 1u && k->out_infos[oi].ndim <= 4u)
+                       ? (size_t)k->out_infos[oi].ndim : 1u;
             k->out_shapes[oi].ndim = (uint8_t)ndim;
             for (d = 0u; d < 4u; ++d) {
                 k->out_shapes[oi].dims[d] =
-                    (d < ndim) ? (int64_t)info.shape[d] : 1;
+                    (d < ndim) ? (int64_t)k->out_infos[oi].shape[d] : 1;
             }
         }
     }
@@ -594,6 +787,10 @@ static int ort_kernel_create_internal(
 fail:
     free(k->out_shapes);
     k->out_shapes = NULL;
+    free(k->in_infos);
+    k->in_infos = NULL;
+    free(k->out_infos);
+    k->out_infos = NULL;
     if (k->model != NULL) {
         litenpu_model_destroy(k->model);
         k->model = NULL;
@@ -714,6 +911,10 @@ void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel)
     }
     free(kernel->out_shapes);
     kernel->out_shapes = NULL;
+    free(kernel->in_infos);
+    kernel->in_infos = NULL;
+    free(kernel->out_infos);
+    kernel->out_infos = NULL;
     if (kernel->model != NULL) {
         litenpu_model_destroy(kernel->model);
         kernel->model = NULL;
@@ -1129,9 +1330,10 @@ static int ORT_API_CALL ort_get_variadic_homogeneity(const OrtCustomOp *op)
 }
 
 static OrtStatus *ort_fill_tensor_view(
-    const OrtApi          *api,
-    const OrtValue        *val,
-    litenpu_tensor_view_t *view)
+    const OrtApi            *api,
+    const OrtValue          *val,
+    const litenpu_io_info_t *info,
+    litenpu_tensor_view_t   *view)
 {
     OrtTensorTypeAndShapeInfo *tsi = NULL;
     ONNXTensorElementDataType et = ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
@@ -1188,7 +1390,7 @@ static OrtStatus *ort_fill_tensor_view(
 
     view->data   = data_ptr;
     view->dtype  = mapped;
-    view->layout = (uint8_t)LITENPU_IO_LAYOUT_LOGICAL;
+    view->layout = ort_select_view_layout(info, mapped, (uint32_t)ndim, view->shape);
     view->ndim   = (uint32_t)ndim;
     return NULL;
 }
@@ -1280,7 +1482,11 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
             st = ort_make_status(api, ORT_INVALID_ARGUMENT, "Missing required input tensor");
             goto cleanup;
         }
-        st = ort_fill_tensor_view(api, in_val, &in_views[i]);
+        st = ort_fill_tensor_view(
+            api,
+            in_val,
+            (k->in_infos != NULL) ? &k->in_infos[i] : NULL,
+            &in_views[i]);
         if (st != NULL) {
             goto cleanup;
         }
@@ -1303,7 +1509,11 @@ static OrtStatus *ORT_API_CALL ort_kernel_compute_v2(
             st = ort_make_status(api, ORT_FAIL, "KernelContext_GetOutput returned NULL");
             goto cleanup;
         }
-        st = ort_fill_tensor_view(api, out_val, &out_views[i]);
+        st = ort_fill_tensor_view(
+            api,
+            out_val,
+            (k->out_infos != NULL) ? &k->out_infos[i] : NULL,
+            &out_views[i]);
         if (st != NULL) {
             goto cleanup;
         }
