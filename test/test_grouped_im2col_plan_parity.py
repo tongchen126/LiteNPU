@@ -39,6 +39,7 @@ from litenpu.common import (
     get_build_dir,
 )
 from litenpu.compiler import plan_payload as pp
+from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.emulator import (
     GoldenTileEmulator,
     emulate_single_tile,
@@ -386,6 +387,17 @@ class TestGroupedIm2colPlanParity(unittest.TestCase):
                         self.assertLessEqual(end, int(comp.lowered.scratch_offset) + expected_scratch)
                         if g > 0:
                             self.assertGreaterEqual(start, int(comp.lowered.scratch_offset) + (g - 1) * group_scratch + group_scratch)
+                    # Scratch read/write is visible in the frozen step access list on the
+                    # DDR arena slot (slot 4 homogeneous, slot 6 mixed sibling).
+                    scratch_slot = 6 if len(parsed.buffers) > 6 else 4
+                    scratch_accesses = [
+                        a for a in ns.accesses
+                        if int(a.buffer_slot) == scratch_slot
+                        and int(a.byte_offset) == int(comp.lowered.scratch_offset)
+                        and int(a.byte_len) == groups * group_scratch
+                        and int(a.mode) == int(ps.AccessMode.RW)
+                    ]
+                    self.assertEqual(len(scratch_accesses), 1)
                 else:
                     self.assertEqual(int(comp.lowered.scratch_bytes), 0)
                     self.assertEqual(int(comp.lowered.scratch_offset), 0)

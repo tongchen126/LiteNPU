@@ -51,6 +51,9 @@ from litenpu.common import (
     LITENPU_PAD64_CONFLICT_MOD,
     LITENPU_PAD64_EXTRA_BYTES,
     LITENPU_PAD64_MIN_STRIDE,
+    LAYER_SPACE_IN_ONCHIP,
+    LAYER_SPACE_IN2_ONCHIP,
+    LAYER_SPACE_OUT_ONCHIP,
     NORM_AUX_CAUSAL_ROW_INC,
     R0_PAD64_IN2,
     SOFTMAX_R0_CAUSAL_MASK,
@@ -73,6 +76,7 @@ from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.layout_normalize import (
     BUFFER_SLOT_ARENA,
     BUFFER_SLOT_ARENA_DDR,
+    BUFFER_SLOT_COUNT,
     BUFFER_SPACE_IDS,
     buffer_slot_space_id,
 )
@@ -2962,6 +2966,7 @@ def emit_step_templates(
     )
     emitted = emitter.emit()
     if binding_mode == "op_set_base" and emitted.template_count > 0:
+        _reject_op_set_base_onchip_or_mixed(step, buffer_sizes)
         bindings: list[SetBaseBinding] = []
         for slot in range(len(BUFFER_SPACE_IDS)):
             bindings.append(SetBaseBinding(
@@ -2976,7 +2981,7 @@ def emit_step_templates(
             bindings,
             buffer_count=(
                 len(buffer_sizes) if buffer_sizes is not None
-                else max(len(BUFFER_SPACE_IDS), 6)
+                else BUFFER_SLOT_COUNT
             ),
             validate=True,
             op_type=emitted.op_type,
@@ -3097,6 +3102,50 @@ def _template_opcode_and_spaces(raw: bytes) -> tuple[int, int, tuple[int, ...]]:
         for name in _SPACE_FIELD_NAMES
     )
     return opcode, w15, spaces
+
+
+def _reject_op_set_base_onchip_or_mixed(
+    step: NormalizedStep,
+    buffer_sizes: Sequence[int] | None,
+) -> None:
+    """Deterministically reject OP_SET_BASE binding for ONCHIP/mixed-slot plans.
+
+    `OP_SET_BASE` encodes a 3-bit address-space id (`0..6`); ONCHIP uses raw space 7
+    (forbidden for OP_SET_BASE) and the mixed-plan DDR arena sibling slot 6 shares the
+    ARENA space id (2) with slot 4, so a single per-space binding cannot distinguish the
+    two BO bases.  Pure all-DDR canonical 6-slot plans remain supported.
+    """
+    desc = step.layer_desc
+    onchip_bits = int(desc.out_dtype) & (
+        int(LAYER_SPACE_IN_ONCHIP) | int(LAYER_SPACE_IN2_ONCHIP) | int(LAYER_SPACE_OUT_ONCHIP)
+    )
+    spans = []
+    if step.input_span is not None:
+        spans.append(step.input_span)
+    if step.input2_span is not None:
+        spans.append(step.input2_span)
+    spans.extend(step.input_spans)
+    spans.append(step.output_span)
+    slots = {int(sp.buffer_slot) for sp in spans if sp is not None}
+    if onchip_bits != 0 or BUFFER_SLOT_ARENA_DDR in slots or any(s >= 6 for s in slots):
+        raise PlanEmitterError(
+            f"Layer '{step.name}' binding_mode='op_set_base' is unsupported for ONCHIP/mixed-slot "
+            "plans (ONCHIP space 7 and slot-6/shared-ARENA-space bindings cannot be encoded by "
+            "OP_SET_BASE); use binding_mode='base_reg'.",
+            code="SET_BASE_ONCHIP_UNSUPPORTED",
+            details={
+                "step": str(step.name),
+                "slots": sorted(int(s) for s in slots),
+                "onchip_bits": int(onchip_bits),
+            },
+        )
+    if buffer_sizes is not None and len(buffer_sizes) > BUFFER_SLOT_COUNT:
+        raise PlanEmitterError(
+            f"Layer '{step.name}' binding_mode='op_set_base' requires a homogeneous 6-slot plan; "
+            f"got {len(buffer_sizes)} buffers (mixed slot 6).",
+            code="SET_BASE_ONCHIP_UNSUPPORTED",
+            details={"step": str(step.name), "buffer_count": len(buffer_sizes)},
+        )
 
 
 def validate_op_set_base_ordering(

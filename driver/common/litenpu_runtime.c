@@ -290,6 +290,36 @@ static int rt_model_map_layout_slots(
             return LITENPU_ERR_UNSUPPORTED_OP;
         }
     }
+    /* ONCHIP layouts are valid only in canonical slot 4; the optional DDR arena
+     * sibling slot 6 must be an ARENA slot paired with an ONCHIP slot 4. */
+    for (i = 0u; i < rt->slot_count; ++i) {
+        if (slots[i].layout_onchip != 0u && i != 4u) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_UNSUPPORTED_OP;
+            diag->section_id = LP_SECTION_ID_EXEC_PLAN;
+            diag->expected   = 4ULL;
+            diag->actual     = (uint64_t)i;
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+    }
+    if (rt->slot_count > 6u) {
+        if (slots[6u].owner_class != (uint8_t)LP_BUF_OWNER_ARENA) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_UNSUPPORTED_OP;
+            diag->section_id = LP_SECTION_ID_EXEC_PLAN;
+            diag->expected   = (uint64_t)LP_BUF_OWNER_ARENA;
+            diag->actual     = (uint64_t)slots[6u].owner_class;
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (slots[4u].layout_onchip == 0u) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_UNSUPPORTED_OP;
+            diag->section_id = LP_SECTION_ID_EXEC_PLAN;
+            diag->expected   = (uint64_t)LP_LAYOUT_ONCHIP;
+            diag->actual     = (uint64_t)slots[4u].layout_onchip;
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+    }
 
     /*
      * ONCHIP workspace BOs are device-local (space 7) and have no host pointer,
@@ -321,11 +351,8 @@ static int rt_model_map_layout_slots(
             lp_op_record_t rec;
             litenpu_drv_memzero(&rec, sizeof(rec));
             if (lp_decode_step_op_record(&rt->loaded, i, &rec) == LITENPU_OK &&
-                rec.op_type == (uint8_t)LITENPU_OP_FLATTEN_RESHAPE &&
-                (rec.layer_flags &
-                 (uint16_t)LITENPU_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
-                rec.input_slot == rec.output_slot &&
-                rec.in_arena_off == rec.out_arena_off) {
+                litenpu_cpu_step_flatten_in_place_identity(
+                    &rec, &rt->loaded, &step) != 0) {
                 continue;
             }
         }

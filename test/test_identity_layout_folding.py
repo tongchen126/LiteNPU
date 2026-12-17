@@ -14,14 +14,21 @@ reshapes remain explicit layout steps with 0-ULP emulator parity.
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
 import unittest
 
 import numpy as np
 
-from litenpu.common import (
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from litenpu.common import (  # noqa: E402
     DType,
     HWFeature,
     HardwareConfig,
+    LayerFlags,
     OpType,
     QuantScheme,
 )
@@ -31,6 +38,7 @@ from litenpu.compiler.frontend_onnx import evaluate_graph_ir
 from litenpu.compiler.ir import GraphIR, LayerIR, TensorIR
 from litenpu.compiler.lowering import lower_graph_ir_with_diagnostics
 from litenpu.compiler.plan_builder import build_v6_plan_from_graph_ir, serialize_v6_plan
+from test.harness.mock_plan_runtime import run_mock_plan
 
 
 def _cfg(features=HWFeature.CORE_BASE) -> HardwareConfig:
@@ -189,6 +197,12 @@ def _assert_emulator_0ulp(testcase: unittest.TestCase, graph: GraphIR, cfg: Hard
     _, env = evaluate_graph_ir(graph, x_fp, return_intermediates=True)
     ref = np.asarray(env[graph.output_name], dtype=np.int8).reshape(-1)
     testcase.assertTrue(np.array_equal(got, ref), f"0-ULP mismatch: {got[:16]} vs {ref[:16]}")
+    mock = run_mock_plan(pkg, q_in, hw_config=cfg, force_serial=True)
+    mock_got = np.asarray(mock.output, dtype=np.int8).reshape(-1)
+    testcase.assertTrue(
+        np.array_equal(mock_got, ref),
+        f"mockplan 0-ULP mismatch: {mock_got[:16]} vs {ref[:16]}",
+    )
     return got
 
 
@@ -311,8 +325,180 @@ class IdentityLayoutFoldingTest(unittest.TestCase):
         )
         cut = built.normalized_layout.steps[1]
         self.assertEqual((cut.in_row_stride_bytes, cut.out_row_stride_bytes), (32, 48))
+        self.assertEqual(
+            int(cut.op_record.layer_flags) & int(LayerFlags.IN_PLACE_ALIAS),
+            0,
+        )
         ps.validate_plan(plan)
         _assert_emulator_0ulp(self, graph, cfg, serialized.pkg_bytes, 32)
+
+    def test_padded_row_reshape_compaction_flag_cleared_with_onchip_geometry(self):
+        cfg = _cfg(HWFeature.CORE_BASE)
+        cfg = HardwareConfig(
+            features=cfg.features,
+            tile_m=cfg.tile_m,
+            tile_n=cfg.tile_n,
+            tile_k=cfg.tile_k,
+            simd_k=cfg.simd_k,
+            lanes_n=cfg.lanes_n,
+            dma_bus_width=cfg.dma_bus_width,
+            onchip_arena_bytes=64 * 1024,
+        )
+        g0 = _gemm_layer("g0", ["X"], "H0", (2, 1, 16), (2, 1, 24), seed=9)
+        flat = _flatten_layer("fl", "H0", "flat", (2, 1, 24), (1, 1, 48))
+        g1 = _gemm_layer("g1", ["flat"], "Y", (1, 1, 48), (1, 1, 16), in_zp=0, seed=10)
+        graph = _graph(
+            "padded_reshape_onchip_geometry",
+            {
+                "X": _tensor("X", (2, 1, 16), zp=-4),
+                "H0": _tensor("H0", (2, 1, 24)),
+                "flat": _tensor("flat", (1, 1, 48)),
+                "Y": _tensor("Y", (1, 1, 16)),
+            },
+            [g0, flat, g1],
+            (2, 1, 16),
+            (1, 1, 16),
+        )
+        lowered, _diags, built, serialized = _compile_graph(graph, cfg)
+        self.assertEqual(lowered.layer_names, ["g0", "fl", "g1"])
+        cut = built.normalized_layout.steps[1]
+        self.assertEqual(
+            int(cut.op_record.layer_flags) & int(LayerFlags.IN_PLACE_ALIAS),
+            0,
+        )
+        self.assertEqual((cut.in_row_stride_bytes, cut.out_row_stride_bytes), (32, 48))
+        ps.validate_plan(serialized.parsed.plan)
+        _assert_emulator_0ulp(self, graph, cfg, serialized.pkg_bytes, 32)
+
+    def test_alias_chain_of_dense_reshapes_all_fold(self):
+        cfg = _cfg(HWFeature.CORE_BASE)
+        g0 = _gemm_layer("g0", ["X"], "H0", (2, 1, 16), (2, 1, 16), seed=17)
+        f1 = _flatten_layer("f1", "H0", "flat1", (2, 1, 16), (1, 1, 32))
+        f2 = _flatten_layer("f2", "flat1", "flat2", (1, 1, 32), (1, 2, 16))
+        g1 = _gemm_layer("g1", ["flat2"], "Y", (1, 2, 16), (1, 2, 16), in_zp=0, seed=18)
+        graph = _graph(
+            "alias_chain_fold",
+            {
+                "X": _tensor("X", (2, 1, 16), zp=-4),
+                "H0": _tensor("H0", (2, 1, 16)),
+                "flat1": _tensor("flat1", (1, 1, 32)),
+                "flat2": _tensor("flat2", (1, 2, 16)),
+                "Y": _tensor("Y", (1, 2, 16)),
+            },
+            [g0, f1, f2, g1],
+            (2, 1, 16),
+            (1, 2, 16),
+        )
+        lowered, diags, built, serialized = _compile_graph(graph, cfg)
+        self.assertEqual(lowered.layer_names, ["g0", "g1"])
+        arena_rec = diags.by_name("arena_plan")
+        self.assertIn("folded_identity_layout_layers=2", arena_rec.notes)
+        self.assertEqual(
+            [int(s.kind) for s in serialized.parsed.steps],
+            [int(ps.StepKind.COMPUTE_HW), int(ps.StepKind.COMPUTE_HW)],
+        )
+        _assert_emulator_0ulp(self, graph, cfg, serialized.pkg_bytes, 32)
+
+    def test_io_rooted_alias_chain_is_not_folded(self):
+        cfg = _cfg(HWFeature.CORE_BASE)
+        e1 = _flatten_layer("e1", "X", "flat1", (2, 1, 16), (1, 1, 32))
+        e2 = _flatten_layer("e2", "flat1", "flat2", (1, 1, 32), (1, 2, 16))
+        g = _gemm_layer("g", ["flat2"], "Y", (1, 2, 16), (1, 2, 16), in_zp=0, seed=19)
+        graph = _graph(
+            "io_rooted_alias_chain",
+            {
+                "X": _tensor("X", (2, 1, 16), zp=-4),
+                "flat1": _tensor("flat1", (1, 1, 32)),
+                "flat2": _tensor("flat2", (1, 2, 16)),
+                "Y": _tensor("Y", (1, 2, 16)),
+            },
+            [e1, e2, g],
+            (2, 1, 16),
+            (1, 2, 16),
+        )
+        lowered, diags, built, serialized = _compile_graph(graph, cfg)
+        self.assertEqual(lowered.layer_names, ["e1", "e2", "g"])
+        arena_rec = diags.by_name("arena_plan")
+        self.assertIn("folded_identity_layout_layers=0", arena_rec.notes)
+        self.assertEqual(
+            [int(s.kind) for s in serialized.parsed.steps],
+            [
+                int(ps.StepKind.COPY_STRIDED),
+                int(ps.StepKind.COPY_STRIDED),
+                int(ps.StepKind.COMPUTE_HW),
+            ],
+        )
+        _assert_emulator_0ulp(self, graph, cfg, serialized.pkg_bytes, 32)
+
+    def test_grouped_conv_alias_chain_reshape_stays_explicit(self):
+        cfg = _cfg(HWFeature.FULL)
+        rng = np.random.default_rng(5)
+        out_c = 16
+        arrs = dict(
+            w_zp_s8=np.zeros(out_c, dtype=np.int8),
+            w_zp_raw=np.zeros(out_c, dtype=np.uint8),
+            raw_bias_i32=np.zeros(out_c, dtype=np.int32),
+            effective_bias_i32=np.zeros(out_c, dtype=np.int32),
+            mult_i32=np.full(out_c, 1 << 30, dtype=np.int32),
+            rshift_u8=np.full(out_c, 30, dtype=np.uint8),
+        )
+        conv = LayerIR(
+            name="conv",
+            op_type=OpType.CONV2D,
+            inputs=["X"],
+            output="H0",
+            in_dtype=DType.INT8,
+            w_dtype=DType.INT8,
+            out_dtype=DType.INT8,
+            quant_scheme=QuantScheme.PER_CHANNEL_SYM,
+            in_h=2, in_w=2, in_c=16,
+            out_h=2, out_w=2, out_c=16,
+            kernel_shape=(3, 3),
+            strides=(1, 1),
+            dilations=(1, 1),
+            pads=(1, 1, 1, 1),
+            group=2,
+            in_zp=0, out_zp=0,
+            in1_scale=0.1, out_scale=0.1,
+            weights_nhwc_i8=rng.integers(-4, 4, size=(out_c, 9 * 8), dtype=np.int8),
+            **arrs,
+        )
+        f0 = _flatten_layer("f0", "H0", "alias0", (2, 2, 16), (2, 2, 16))
+        flat = _flatten_layer("fl", "alias0", "flat", (2, 2, 16), (1, 1, 64))
+        g1 = _gemm_layer("g1", ["flat"], "Y", (1, 1, 64), (1, 1, 16), in_zp=0, seed=2)
+        graph = _graph(
+            "grouped_alias_chain_guard",
+            {
+                "X": _tensor("X", (2, 2, 16), zp=0),
+                "H0": _tensor("H0", (2, 2, 16)),
+                "alias0": _tensor("alias0", (2, 2, 16)),
+                "flat": _tensor("flat", (1, 1, 64)),
+                "Y": _tensor("Y", (1, 1, 16)),
+            },
+            [conv, f0, flat, g1],
+            (2, 2, 16),
+            (1, 1, 16),
+        )
+        lowered, diags, built, serialized = _compile_graph(graph, cfg)
+        self.assertEqual(lowered.layer_names, ["conv", "f0", "fl", "g1"])
+        arena_rec = diags.by_name("arena_plan")
+        self.assertIn("folded_identity_layout_layers=0", arena_rec.notes)
+        self.assertEqual(
+            [int(s.kind) for s in serialized.parsed.steps],
+            [
+                int(ps.StepKind.COMPUTE_HW),
+                int(ps.StepKind.COPY_STRIDED),
+                int(ps.StepKind.COPY_STRIDED),
+                int(ps.StepKind.COMPUTE_HW),
+            ],
+        )
+        # Grouped-conv per-group alignment proof keeps both explicit steps non-folded.
+        self.assertEqual(
+            int(built.normalized_layout.steps[1].op_record.layer_flags)
+            & int(LayerFlags.IN_PLACE_ALIAS),
+            0,
+        )
+        ps.validate_plan(serialized.parsed.plan)
 
     def test_entry_and_output_reshapes_crossing_io_slots_stay_explicit(self):
         cfg = _cfg(HWFeature.CORE_BASE)

@@ -848,7 +848,9 @@ def _tensors_metadata(
 
 
 def _buffers_metadata(parsed: ps.ParsedPackage, *, normalized_layout: Any | None) -> list[dict[str, Any]]:
-    space_bindings = {int(e["slot"]): e for e in buffer_space_bindings()}
+    space_bindings = {
+        int(e["slot"]): e for e in buffer_space_bindings(len(parsed.buffers))
+    }
     roles = tuple(getattr(normalized_layout, "buffer_roles", ()) or ())
     out: list[dict[str, Any]] = []
     for idx, buf in enumerate(parsed.buffers):
@@ -1160,10 +1162,11 @@ def _build_metadata_payload(
         "op_records": [rec.to_dict() for rec in op_records],
         "op_record_count": len(op_records),
         "buffer_space_ids": [
-            int(e["space_id"]) for e in buffer_space_bindings()
+            int(e["space_id"]) for e in buffer_space_bindings(len(parsed.buffers))
         ],
         "buffer_role_space_ids": {
-            str(e["role"]): int(e["space_id"]) for e in buffer_space_bindings()
+            str(e["role"]): int(e["space_id"])
+            for e in buffer_space_bindings(len(parsed.buffers))
         },
         "template_format": {
             "kind": "HWTileDesc",

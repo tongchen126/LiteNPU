@@ -1389,6 +1389,92 @@ static void lp_copy_elem_bytes(uint8_t *dst, const uint8_t *src, uint32_t elem_b
     }
 }
 
+static int lp_reshape_overlap_direction(
+    const uint8_t *src,
+    uint32_t       src_row_stride_bytes,
+    const uint8_t *dst,
+    uint32_t       dst_row_stride_bytes,
+    uint32_t       in_cols,
+    uint32_t       out_cols,
+    uint32_t       elem_bytes,
+    uint64_t       total_elems,
+    int           *reverse_out)
+{
+    uint64_t src_base = (uint64_t)(uintptr_t)src;
+    uint64_t dst_base = (uint64_t)(uintptr_t)dst;
+    uint32_t j_row = 0u;
+    uint32_t j_col = 0u;
+    uint32_t d_row = 0u;
+    uint32_t d_col = 0u;
+    uint64_t j_pos = 0ULL;
+    uint64_t d_pos = 0ULL;
+    uint64_t j = 0ULL;
+    uint64_t k;
+    int      forward_unsafe = 0;
+    int      reverse_unsafe = 0;
+
+    if (reverse_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    *reverse_out = 0;
+    for (k = 0ULL; k < total_elems; ++k) {
+        uint64_t w_start = dst_base + d_pos;
+        uint64_t w_end = w_start + (uint64_t)elem_bytes;
+
+        while (j < total_elems) {
+            uint64_t s_start = src_base + j_pos;
+            uint64_t s_end = s_start + (uint64_t)elem_bytes;
+            if (s_end > w_start) {
+                break;
+            }
+            j += 1ULL;
+            if (j < total_elems) {
+                if (j_col + 1u < in_cols) {
+                    j_col += 1u;
+                    j_pos += (uint64_t)elem_bytes;
+                } else {
+                    j_col = 0u;
+                    j_row += 1u;
+                    j_pos = (uint64_t)j_row * (uint64_t)src_row_stride_bytes;
+                }
+            }
+        }
+        if (j < total_elems) {
+            uint64_t s_start = src_base + j_pos;
+            uint64_t s_end = s_start + (uint64_t)elem_bytes;
+            if (s_start < w_end && w_start < s_end) {
+                if (j > k) {
+                    forward_unsafe = 1;
+                } else if (j < k) {
+                    reverse_unsafe = 1;
+                }
+            }
+        }
+        if (forward_unsafe && reverse_unsafe) {
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+        if (k + 1ULL < total_elems) {
+            if (d_col + 1u < out_cols) {
+                d_col += 1u;
+                d_pos += (uint64_t)elem_bytes;
+            } else {
+                d_col = 0u;
+                d_row += 1u;
+                d_pos = (uint64_t)d_row * (uint64_t)dst_row_stride_bytes;
+            }
+        }
+    }
+    if (!forward_unsafe) {
+        *reverse_out = 0;
+        return LITENPU_OK;
+    }
+    if (!reverse_unsafe) {
+        *reverse_out = 1;
+        return LITENPU_OK;
+    }
+    return LITENPU_ERR_UNSUPPORTED_OP;
+}
+
 int lp_layout_reshape_copy_2d(
     const uint8_t *src,
     uint32_t       src_row_stride_bytes,
@@ -1466,9 +1552,11 @@ int lp_layout_reshape_copy_2d(
         uintptr_t db = (uintptr_t)dst;
         if (sb < (uintptr_t)(db + (uintptr_t)dst_span) &&
             db < (uintptr_t)(sb + (uintptr_t)src_span)) {
-            if (db > sb ||
-                (db == sb && dst_row_stride_bytes > src_row_stride_bytes)) {
-                reverse = 1;
+            int drc = lp_reshape_overlap_direction(
+                src, src_row_stride_bytes, dst, dst_row_stride_bytes,
+                in_cols, out_cols, elem_bytes, tot_in, &reverse);
+            if (drc != LITENPU_OK) {
+                return drc;
             }
         }
     }

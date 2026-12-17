@@ -129,6 +129,16 @@ int cs_resolve_operand_layout(
     uint8_t                       required_access_mode,
     cs_operand_layout_t          *out);
 
+/*
+ * Return 1 iff `rec` is a FLATTEN_RESHAPE flagged IN_PLACE_ALIAS whose resolved
+ * input/output descriptors prove byte-identical physical row geometry (same slot,
+ * offset, element mapping and row stride), so skipping the copy is a true no-op.
+ * Padded-row/stride compaction steps resolve to non-identical layouts and return 0.
+ */
+int cs_flatten_identity_view(
+    const lp_op_record_t         *rec,
+    const litenpu_cpu_step_ctx_t *ctx);
+
 /* Dedicated Specialized Paths */
 
 int cs_exec_slice(
