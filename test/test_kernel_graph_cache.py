@@ -137,21 +137,29 @@ def _write_fixtures() -> dict[str, int]:
     pure = compile_onnx_to_package(_make_pure_model(), hw_config=cfg)
     hybrid = compile_onnx_to_package(build_parametric_deconv_onnx(), hw_config=cfg)
     two_out = compile_onnx_to_package(_make_two_output_model(), hw_config=cfg)
+    pure_sb = compile_onnx_to_package(
+        _make_pure_model(), hw_config=cfg, binding_mode="op_set_base"
+    )
     p_seg, p_descs, p_hw, p_cpu = _hw_segments(pure.parsed)
     h_seg, h_descs, h_hw, h_cpu = _hw_segments(hybrid.parsed)
     t_seg, t_descs, t_hw, t_cpu = _hw_segments(two_out.parsed)
+    sb_seg, sb_descs, sb_hw, sb_cpu = _hw_segments(pure_sb.parsed)
     if p_seg != 1 or p_hw < 2 or p_cpu != 0:
         raise AssertionError(f"pure fixture shape unexpected: seg={p_seg} hw={p_hw} cpu={p_cpu}")
     if h_seg != 3 or h_cpu != 3 or h_hw != 3:
         raise AssertionError(f"hybrid fixture shape unexpected: seg={h_seg} hw={h_hw} cpu={h_cpu}")
     if t_seg != 1 or t_cpu != 0:
         raise AssertionError(f"two_out fixture shape unexpected: seg={t_seg} hw={t_hw} cpu={t_cpu}")
+    if sb_seg != 1 or sb_hw < 2 or sb_cpu != 0:
+        raise AssertionError(f"pure_sb fixture shape unexpected: seg={sb_seg} hw={sb_hw} cpu={sb_cpu}")
     pure_path = _FIXTURE_DIR / "pure.pkg.bin"
     hybrid_path = _FIXTURE_DIR / "hybrid.pkg.bin"
     two_out_path = _FIXTURE_DIR / "two_out.pkg.bin"
+    pure_sb_path = _FIXTURE_DIR / "pure_sb.pkg.bin"
     pure_path.write_bytes(pure.pkg_bytes)
     hybrid_path.write_bytes(hybrid.pkg_bytes)
     two_out_path.write_bytes(two_out.pkg_bytes)
+    pure_sb_path.write_bytes(pure_sb.pkg_bytes)
     return {
         "pure_descs": p_descs,
         "pure_bytes": p_descs * 64,
@@ -160,6 +168,8 @@ def _write_fixtures() -> dict[str, int]:
         "hybrid_segments": h_seg,
         "two_out_descs": t_descs,
         "two_out_bytes": t_descs * 64,
+        "pure_sb_descs": sb_descs,
+        "pure_sb_bytes": sb_descs * 64,
     }
 
 
@@ -196,6 +206,18 @@ _KERNEL_GRAPH_CACHE_HARNESS_C = r"""
 
 #define HARNESS_OK            0
 #define HARNESS_FAIL          1
+
+/* CRC call instrumentation: production `litenpu_runner_crc32` callers resolve
+ * to this counting wrapper (the test-build copy of `litenpu_runner.c` renames
+ * its definition to `_real`), while the fake backend's own descriptor hashing
+ * calls `_real` so only driver hot-path CRC work is counted. */
+static uint64_t g_crc_calls = 0u;
+extern uint32_t litenpu_runner_crc32_real(const uint8_t *data, size_t len);
+uint32_t litenpu_runner_crc32(const uint8_t *data, size_t len)
+{
+    g_crc_calls += 1u;
+    return litenpu_runner_crc32_real(data, len);
+}
 
 #define HARNESS_CHECK(cond, msg) \
     do { \
@@ -443,7 +465,7 @@ static int harness_query_device_info(void *bctx, void *info_out)
 
 static uint32_t fake_crc32_bytes(const uint8_t *data, size_t len)
 {
-    return litenpu_runner_crc32(data, len);
+    return litenpu_runner_crc32_real(data, len);
 }
 
 static bool fake_graph_handle_used(const fake_ctx_t *fc, uint32_t handle)
@@ -499,7 +521,9 @@ static int harness_graph_create(void *bctx, const void *cmd_graph_ptr, uint32_t 
         uint32_t w15 = cg->descs[i].addr_space_cfg;
         uint32_t opcode = (w15 >> LITENPU_W15_DESC_OPCODE_SHIFT) & LITENPU_W15_DESC_OPCODE_MASK;
         fc->c.desc_validated += 1u;
-        if (opcode != LITENPU_DESC_OP_TILE) {
+        if (opcode != LITENPU_DESC_OP_TILE &&
+            opcode != LITENPU_DESC_OP_SET_BASE &&
+            opcode != LITENPU_DESC_OP_NOP_FENCE) {
             return LITENPU_ERR_INVALID_ARG;
         }
     }
@@ -962,11 +986,13 @@ static int scenario_pure_sync(const char *pure_path, uint64_t pure_bytes, uint64
     litenpu_tensor_view_t iv, ov, iv2, ov2;
     uint8_t *in_buf = NULL, *out_buf = NULL, *in2 = NULL, *out2 = NULL;
     uint64_t r;
+    uint64_t crc_base;
     int rc;
 
     HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK, "env setup pure sync");
     rc = ctx_create(&e, true, 1000u, &ctx);
     HARNESS_CHECK(rc == LITENPU_OK && ctx != NULL, "ctx create pure sync");
+    crc_base = g_crc_calls;
     in_buf = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
     out_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
     in2 = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
@@ -983,6 +1009,7 @@ static int scenario_pure_sync(const char *pure_path, uint64_t pure_bytes, uint64
     HARNESS_CHECK(e.fc.c.desc_bytes_copied == pure_bytes, "pure sync run1 desc bytes");
     HARNESS_CHECK(e.fc.c.desc_validated == pure_descs, "pure sync run1 desc validated");
     HARNESS_CHECK(e.fc.c.submit_graph == 1u && e.fc.c.wait_fence == 1u, "pure sync run1 submit/wait");
+    HARNESS_CHECK(g_crc_calls == crc_base + 1u, "pure sync cold computes one CRC");
     for (r = 0u; r < 2u; ++r) {
         HARNESS_CHECK(litenpu_context_run(ctx, &iv, 1u, &ov, 1u, NULL) == LITENPU_OK, "pure sync warm run");
         HARNESS_CHECK(check_snapshot_unchanged(&e.fc, 1u, pure_bytes, pure_descs),
@@ -992,6 +1019,7 @@ static int scenario_pure_sync(const char *pure_path, uint64_t pure_bytes, uint64
     HARNESS_CHECK(check_snapshot_unchanged(&e.fc, 1u, pure_bytes, pure_descs),
                   "alternate buffers reuse cached handle");
     HARNESS_CHECK(e.fc.c.submit_graph == 4u && e.fc.c.wait_fence == 4u, "pure sync submit/wait counts");
+    HARNESS_CHECK(g_crc_calls == crc_base + 1u, "pure sync warm CRC calls zero");
 
     litenpu_context_destroy(ctx);
     ctx = NULL;
@@ -1015,11 +1043,13 @@ static int scenario_pure_async(const char *pure_path, uint64_t pure_bytes, uint6
     uint8_t *in_buf = NULL, *out_buf = NULL;
     litenpu_async_handle_t ah;
     uint32_t r;
+    uint64_t crc_base;
     int rc;
 
     HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK, "env setup pure async");
     rc = sess_create(&e, true, 1000u, &sess);
     HARNESS_CHECK(rc == LITENPU_OK && sess != NULL, "session create pure async");
+    crc_base = g_crc_calls;
     in_buf = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
     out_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
     HARNESS_CHECK(in_buf && out_buf, "alloc async io");
@@ -1042,6 +1072,7 @@ static int scenario_pure_async(const char *pure_path, uint64_t pure_bytes, uint6
         }
     }
     HARNESS_CHECK(e.fc.c.submit_graph == 3u && e.fc.c.wait_fence == 3u, "pure async submit/wait counts");
+    HARNESS_CHECK(g_crc_calls == crc_base + 1u, "pure async cold-only CRC then warm zero");
     litenpu_session_destroy(sess);
     sess = NULL;
     HARNESS_CHECK(e.fc.c.graph_destroy == 1u && e.fc.c.graph_destroy_missing == 0u,
@@ -1066,11 +1097,13 @@ static int scenario_pure_batch(const char *pure_path, uint64_t pure_bytes, uint6
     uint8_t *out_buf[3] = { NULL, NULL, NULL };
     litenpu_run_stats_t stats;
     uint32_t b;
+    uint64_t crc_base;
     int rc;
 
     HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK, "env setup pure batch");
     rc = sess_create(&e, true, 1000u, &sess);
     HARNESS_CHECK(rc == LITENPU_OK && sess != NULL, "session create pure batch");
+    crc_base = g_crc_calls;
     for (b = 0u; b < 3u; ++b) {
         in_buf[b] = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
         out_buf[b] = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
@@ -1100,6 +1133,7 @@ static int scenario_pure_batch(const char *pure_path, uint64_t pure_bytes, uint6
     HARNESS_CHECK(e.fc.c.submit_batch == 2u && e.fc.c.batch_items_total == 6u &&
                   e.fc.c.batch_max_items == 3u && e.fc.c.wait_fence == 2u,
                   "pure batch run2 submit/wait counts");
+    HARNESS_CHECK(g_crc_calls == crc_base + 1u, "pure batch CRC once across items/runs");
     litenpu_session_destroy(sess);
     sess = NULL;
     HARNESS_CHECK(e.fc.c.graph_destroy == 1u && e.fc.c.graph_destroy_missing == 0u &&
@@ -1124,11 +1158,13 @@ static int scenario_hybrid_sync(const char *hybrid_path, uint64_t hybrid_bytes,
     litenpu_tensor_view_t iv, ov;
     uint8_t *in_buf = NULL, *out_buf = NULL;
     uint32_t r;
+    uint64_t crc_base;
     int rc;
 
     HARNESS_CHECK(env_setup(&e, hybrid_path) == LITENPU_OK, "env setup hybrid");
     rc = ctx_create(&e, true, 1000u, &ctx);
     HARNESS_CHECK(rc == LITENPU_OK && ctx != NULL, "ctx create hybrid");
+    crc_base = g_crc_calls;
     in_buf = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
     out_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
     HARNESS_CHECK(in_buf && out_buf, "alloc hybrid io");
@@ -1143,6 +1179,8 @@ static int scenario_hybrid_sync(const char *hybrid_path, uint64_t hybrid_bytes,
                   "hybrid run1 desc bytes");
     HARNESS_CHECK(e.fc.c.submit_graph == hybrid_segments && e.fc.c.wait_fence == hybrid_segments,
                   "hybrid run1 submit/wait per segment");
+    HARNESS_CHECK(g_crc_calls == crc_base + hybrid_segments,
+                  "hybrid cold computes one CRC per segment");
     for (r = 0u; r < 2u; ++r) {
         HARNESS_CHECK(litenpu_context_run(ctx, &iv, 1u, &ov, 1u, NULL) == LITENPU_OK,
                       "hybrid warm run");
@@ -1154,6 +1192,8 @@ static int scenario_hybrid_sync(const char *hybrid_path, uint64_t hybrid_bytes,
     }
     litenpu_context_destroy(ctx);
     ctx = NULL;
+    HARNESS_CHECK(g_crc_calls == crc_base + hybrid_segments,
+                  "hybrid warm CRC calls zero");
     HARNESS_CHECK(e.fc.c.graph_destroy == hybrid_segments &&
                   e.fc.c.graph_destroy_missing == 0u &&
                   e.fc.c.graph_live == 0u, "hybrid destroy all segments");
@@ -1224,11 +1264,13 @@ static int scenario_no_bake(const char *pure_path, uint64_t pure_bytes, uint64_t
     litenpu_tensor_view_t iv, ov;
     uint8_t *in_buf = NULL, *out_buf = NULL;
     uint32_t r;
+    uint64_t crc_base;
     int rc;
 
     HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK, "env setup no_bake");
     rc = ctx_create(&e, false, 1000u, &ctx);
     HARNESS_CHECK(rc == LITENPU_OK && ctx != NULL, "ctx create no_bake");
+    crc_base = g_crc_calls;
     in_buf = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
     out_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
     HARNESS_CHECK(in_buf && out_buf, "alloc no_bake io");
@@ -1243,6 +1285,8 @@ static int scenario_no_bake(const char *pure_path, uint64_t pure_bytes, uint64_t
     HARNESS_CHECK(e.fc.c.desc_bytes_copied == pure_bytes &&
                   e.fc.c.desc_validated == pure_descs,
                   "stream desc bytes once");
+    HARNESS_CHECK(g_crc_calls == crc_base + 1u,
+                  "stream no-bake CRC once when binding generation unchanged");
     litenpu_context_destroy(ctx);
     ctx = NULL;
     HARNESS_CHECK(e.fc.c.graph_destroy == 1u && e.fc.c.graph_live == 0u,
@@ -1886,6 +1930,7 @@ static int scenario_reset_and_no_cache(const char *pure_path, uint64_t pure_byte
     size_t pkg_len = 0u;
     static uint8_t arena[16384] __attribute__((aligned(64)));
     static litenpu_hw_tile_desc_t descs[HARNESS_MAX_STATIC_DESC] __attribute__((aligned(64)));
+    uint64_t crc_base;
     int rc;
 
     HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK, "env reset scenario");
@@ -1936,6 +1981,7 @@ static int scenario_reset_and_no_cache(const char *pure_path, uint64_t pure_byte
     {
         uint8_t *nb_in = (uint8_t *)calloc(1u, in_info.byte_size ? in_info.byte_size : 1u);
         uint8_t *nb_out = (uint8_t *)calloc(1u, out_info.byte_size ? out_info.byte_size : 1u);
+        crc_base = g_crc_calls;
         HARNESS_CHECK(nb_in && nb_out, "alloc no-host io");
         HARNESS_CHECK(litenpu_runner_run(runner, nb_in, in_info.byte_size,
                                          nb_out, out_info.byte_size, NULL) == LITENPU_OK,
@@ -1949,6 +1995,8 @@ static int scenario_reset_and_no_cache(const char *pure_path, uint64_t pure_byte
                       "no-host run2");
         HARNESS_CHECK(fc.c.graph_create == 2u && fc.c.graph_destroy == 2u &&
                       fc.c.graph_live == 0u, "no-cache one-shot run2");
+        HARNESS_CHECK(g_crc_calls == crc_base,
+                      "no kernel cache path skips all descriptor CRC work");
         free(nb_in);
         free(nb_out);
     }
@@ -1959,6 +2007,97 @@ static int scenario_reset_and_no_cache(const char *pure_path, uint64_t pure_byte
     dev = NULL;
     HARNESS_CHECK(fc.c.graph_live_at_close == 0u, "no-host live 0 close");
     free(pkg);
+    return HARNESS_OK;
+}
+
+/* 13. Direct-BO width-64 binding override signature invalidation + CRC cache ------------------- */
+
+static int scenario_direct_binding_crc(const char *pkg_path)
+{
+    harness_env_t e;
+    litenpu_runner_t *runner = NULL;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_runner_in_t rin;
+    litenpu_runner_out_t rout;
+    litenpu_runner_io_copy_stats_t ios;
+    litenpu_bo_t *in_bo = NULL;
+    litenpu_bo_t *in_bo2 = NULL;
+    litenpu_bo_t *out_bo = NULL;
+    uint32_t crc1 = 0u;
+    uint64_t crc_base;
+    int rc;
+
+    HARNESS_CHECK(env_setup(&e, pkg_path) == LITENPU_OK, "env setup direct binding");
+    litenpu_runner_cfg_init_default(&rcfg);
+    rcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    rcfg.timeout_ms = 1000u;
+    rc = litenpu_runner_create(e.dev, e.pkg, e.pkg_len, &rcfg, &runner);
+    HARNESS_CHECK(rc == LITENPU_OK && runner != NULL, "runner create direct binding");
+    HARNESS_CHECK(litenpu_bo_alloc(e.dev, LITENPU_BO_INPUT,
+                                   (uint64_t)e.in_info.byte_size, &in_bo) == LITENPU_OK &&
+                  in_bo != NULL, "alloc direct in bo");
+    HARNESS_CHECK(litenpu_bo_alloc(e.dev, LITENPU_BO_INPUT,
+                                   (uint64_t)e.in_info.byte_size, &in_bo2) == LITENPU_OK &&
+                  in_bo2 != NULL, "alloc direct in bo2");
+    HARNESS_CHECK(litenpu_bo_alloc(e.dev, LITENPU_BO_OUTPUT,
+                                   (uint64_t)e.out_info.byte_size, &out_bo) == LITENPU_OK &&
+                  out_bo != NULL, "alloc direct out bo");
+    memset(&rin, 0, sizeof(rin));
+    memset(&rout, 0, sizeof(rout));
+    rin.byte_size = e.in_info.byte_size;
+    rout.byte_size = e.out_info.byte_size;
+    rout.bo_opt = out_bo;
+    rout.data = out_bo->host_ptr;
+
+    crc_base = g_crc_calls;
+    rin.bo_opt = in_bo;
+    rin.data = in_bo->host_ptr;
+    rc = litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, NULL);
+    HARNESS_CHECK(rc == LITENPU_OK, "direct run1");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && e.fc.c.graph_live == 1u,
+                  "direct run1 one create");
+    HARNESS_CHECK(g_crc_calls == crc_base + 1u, "direct run1 one CRC");
+    HARNESS_CHECK(litenpu_runner_get_io_copy_stats(runner, &ios) == LITENPU_OK &&
+                  ios.direct_input_binding_count == 1u &&
+                  ios.direct_output_binding_count == 1u,
+                  "direct overrides actually active");
+    crc1 = e.fc.last_submit_crc;
+    HARNESS_CHECK(crc1 != 0u, "direct run1 crc captured");
+
+    HARNESS_CHECK(litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, NULL) == LITENPU_OK,
+                  "direct run2 warm same BOs");
+    HARNESS_CHECK(e.fc.c.graph_create == 1u && g_crc_calls == crc_base + 1u,
+                  "direct warm same bindings reuses graph and CRC");
+
+    /* Switching the direct input BO changes width-64 OP_SET_BASE template bytes:
+     * binding signature must invalidate the cached key, recompute CRC, release
+     * the old handle, and submit descriptors matching the new binding. */
+    rin.bo_opt = in_bo2;
+    rin.data = in_bo2->host_ptr;
+    HARNESS_CHECK(litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, NULL) == LITENPU_OK,
+                  "direct run3 changed in BO");
+    HARNESS_CHECK(g_crc_calls == crc_base + 2u,
+                  "direct run3 recomputes CRC for changed binding generation");
+    HARNESS_CHECK(e.fc.c.graph_create == 2u && e.fc.c.graph_destroy == 1u &&
+                  e.fc.c.graph_live == 1u, "direct run3 replaces cached handle");
+    HARNESS_CHECK(e.fc.last_submit_crc != crc1,
+                  "direct run3 submitted relocated descriptor CRC");
+
+    HARNESS_CHECK(litenpu_runner_run_multi(runner, &rin, 1u, &rout, 1u, NULL) == LITENPU_OK,
+                  "direct run4 warm new BO");
+    HARNESS_CHECK(e.fc.c.graph_create == 2u && g_crc_calls == crc_base + 2u,
+                  "direct run4 reuses new graph and cached CRC");
+
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+    HARNESS_CHECK(e.fc.c.graph_destroy == 2u && e.fc.c.graph_live == 0u,
+                  "direct binding teardown releases handles");
+    HARNESS_CHECK(litenpu_bo_free(e.dev, in_bo) == LITENPU_OK &&
+                  litenpu_bo_free(e.dev, in_bo2) == LITENPU_OK &&
+                  litenpu_bo_free(e.dev, out_bo) == LITENPU_OK,
+                  "free direct BOs");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u, "direct binding live 0 close");
     return HARNESS_OK;
 }
 
@@ -1985,26 +2124,34 @@ int main(int argc, char **argv)
 
     const char *two_out_path;
     uint64_t two_out_bytes, two_out_descs;
+    const char *pure_sb_path;
+    uint64_t pure_sb_bytes, pure_sb_descs;
 
-    if (argc != 11) {
-        fprintf(stderr, "Usage: %s <pure.pkg> <hybrid.pkg> <two_out.pkg> <pure_bytes> <pure_descs> "
+    if (argc != 14) {
+        fprintf(stderr, "Usage: %s <pure.pkg> <hybrid.pkg> <two_out.pkg> "
+                        "<pure_sb.pkg> <pure_bytes> <pure_descs> "
                         "<hybrid_bytes> <hybrid_descs> <hybrid_segments> "
-                        "<two_out_bytes> <two_out_descs>\n", argv[0]);
+                        "<two_out_bytes> <two_out_descs> "
+                        "<pure_sb_bytes> <pure_sb_descs>\n", argv[0]);
         return 2;
     }
     pure_path = argv[1];
     hybrid_path = argv[2];
     two_out_path = argv[3];
-    pure_bytes = parse_u64_arg(argv[4]);
-    pure_descs = parse_u64_arg(argv[5]);
-    hybrid_bytes = parse_u64_arg(argv[6]);
-    hybrid_descs = parse_u64_arg(argv[7]);
-    hybrid_segments = parse_u64_arg(argv[8]);
-    two_out_bytes = parse_u64_arg(argv[9]);
-    two_out_descs = parse_u64_arg(argv[10]);
+    pure_sb_path = argv[4];
+    pure_bytes = parse_u64_arg(argv[5]);
+    pure_descs = parse_u64_arg(argv[6]);
+    hybrid_bytes = parse_u64_arg(argv[7]);
+    hybrid_descs = parse_u64_arg(argv[8]);
+    hybrid_segments = parse_u64_arg(argv[9]);
+    two_out_bytes = parse_u64_arg(argv[10]);
+    two_out_descs = parse_u64_arg(argv[11]);
+    pure_sb_bytes = parse_u64_arg(argv[12]);
+    pure_sb_descs = parse_u64_arg(argv[13]);
     if (pure_bytes == 0ULL || pure_descs == 0ULL || hybrid_bytes == 0ULL ||
         hybrid_descs == 0ULL || hybrid_segments == 0ULL ||
-        two_out_bytes == 0ULL || two_out_descs == 0ULL) {
+        two_out_bytes == 0ULL || two_out_descs == 0ULL ||
+        pure_sb_bytes == 0ULL || pure_sb_descs == 0ULL) {
         fprintf(stderr, "FAIL invalid expected metadata args\n");
         return 2;
     }
@@ -2028,6 +2175,7 @@ int main(int argc, char **argv)
     failures += scenario_batch_errors(pure_path, pure_bytes, pure_descs);
     failures += scenario_prepare_failure_and_partial_init(pure_path);
     failures += scenario_reset_and_no_cache(pure_path, pure_bytes, pure_descs);
+    failures += scenario_direct_binding_crc(pure_sb_path);
     if (failures != 0) {
         fprintf(stderr, "FAILURES %d\n", failures);
         return HARNESS_FAIL;
@@ -2052,8 +2200,22 @@ def _compile_probe(work_dir: Path) -> Path:
 
     work_dir.mkdir(parents=True, exist_ok=True)
     _PROBE_SRC.write_text(_KERNEL_GRAPH_CACHE_HARNESS_C, encoding="utf-8")
+    # Instrument the sole CRC definition in a test-build copy so every production
+    # caller (executor + runner) resolves through the probe's counting wrapper.
+    runner_orig = com_dir / "litenpu_runner.c"
+    runner_text = runner_orig.read_text(encoding="utf-8")
+    crc_def = "uint32_t litenpu_runner_crc32(const uint8_t *data, size_t len)\n{"
+    crc_def_real = (
+        "uint32_t litenpu_runner_crc32_real(const uint8_t *data, size_t len)\n{"
+    )
+    if runner_text.count(crc_def) != 1:
+        raise AssertionError("unexpected litenpu_runner.c CRC definition shape")
+    runner_probe = work_dir / "litenpu_runner_crc_probe.c"
+    runner_probe.write_text(runner_text.replace(crc_def, crc_def_real), encoding="utf-8")
     common_srcs = sorted(com_dir.glob("*.c"))
-    srcs = [_PROBE_SRC, *common_srcs]
+    srcs = [_PROBE_SRC]
+    for src in common_srcs:
+        srcs.append(runner_probe if src.name == "litenpu_runner.c" else src)
     obj_dir = work_dir / "objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
     base_flags = [
@@ -2116,12 +2278,15 @@ class TestKernelGraphCache(unittest.TestCase):
         pure = _FIXTURE_DIR / "pure.pkg.bin"
         hybrid = _FIXTURE_DIR / "hybrid.pkg.bin"
         two_out = _FIXTURE_DIR / "two_out.pkg.bin"
+        pure_sb = _FIXTURE_DIR / "pure_sb.pkg.bin"
         argv = [
             str(self.probe_bin), str(pure), str(hybrid), str(two_out),
+            str(pure_sb),
             str(self.meta["pure_bytes"]), str(self.meta["pure_descs"]),
             str(self.meta["hybrid_bytes"]), str(self.meta["hybrid_descs"]),
             str(self.meta["hybrid_segments"]),
             str(self.meta["two_out_bytes"]), str(self.meta["two_out_descs"]),
+            str(self.meta["pure_sb_bytes"]), str(self.meta["pure_sb_descs"]),
         ]
         proc = subprocess.run(
             argv, cwd=str(_REPO_ROOT), env=self.env, capture_output=True, text=True,

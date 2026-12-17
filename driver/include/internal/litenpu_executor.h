@@ -107,7 +107,29 @@ typedef struct {
     litenpu_kernel_graph_key_t key;
     uint32_t                   handle;     /* Cached kernel graph handle (0 = empty/stale) */
     uint32_t                   key_valid;  /* 1 when `key` is populated */
+    /*
+     * Template-generation stamp captured when `key.desc_crc32` was computed.
+     * A matching `template_sig` (with `template_sig_valid == 1` and
+     * `cacheable != 0`) proves the relocated template bytes are unchanged so
+     * warm-path callers can reuse `key` without recomputing the descriptor CRC.
+     */
+    uint64_t                   template_sig;
+    uint32_t                   template_sig_valid;
+    uint32_t                   reserved;
 } litenpu_kernel_graph_entry_t;
+
+/*
+ * Template-content generation tag supplied by the runner for key caching.
+ * `cacheable != 0` promises `signature` identifies the exact relocated template
+ * byte generation (`relocated_templates` unchanged => identical signature).
+ * `cacheable == 0` forces descriptor CRC recomputation (for example a
+ * caller-owned static descriptor buffer that may be mutated externally).
+ */
+typedef struct {
+    uint64_t signature;
+    uint32_t cacheable;
+    uint32_t reserved;
+} litenpu_template_key_cache_t;
 
 /*
  * Build a finalized `litenpu_cmd_graph_t` for the single pure-HW coalesced
@@ -261,6 +283,12 @@ int litenpu_exec_run_sync_ex(
  * returned handle is stored back in the entry. With `kg_cache == NULL` (public
  * one-shot `litenpu_exec_run_sync`/`_ex` callers), any non-zero kernel graph handle
  * is released immediately after its wait/error so no handle leaks.
+ *
+ * `_ex` accepts an optional `template_cache` generation tag: when cacheable, a
+ * segment whose cached key stamp matches reuses `key` (including `desc_crc32`)
+ * without recomputing the descriptor CRC; when `kg_cache == NULL` no key/CRC is
+ * computed at all. `litenpu_exec_run_sync_cached` retains the uncached-key
+ * behavior (recomputes descriptor CRC when a cache entry is used).
  */
 int litenpu_exec_run_sync_cached(
     litenpu_rt_model_t                    *model,
@@ -274,6 +302,21 @@ int litenpu_exec_run_sync_cached(
     const litenpu_rt_slot_overrides_t     *slot_overrides,
     litenpu_kernel_graph_entry_t          *kg_cache,
     uint32_t                               kg_cache_cap,
+    litenpu_run_stats_t                   *stats_out);
+
+int litenpu_exec_run_sync_cached_ex(
+    litenpu_rt_model_t                    *model,
+    litenpu_rt_workspace_t                *ws,
+    const uint8_t                         *relocated_templates,
+    uint32_t                               templates_len,
+    const litenpu_binding_table_t         *bindings,
+    uint32_t                               preferred_core,
+    uint32_t                               flags,
+    uint32_t                               timeout_ms,
+    const litenpu_rt_slot_overrides_t     *slot_overrides,
+    litenpu_kernel_graph_entry_t          *kg_cache,
+    uint32_t                               kg_cache_cap,
+    const litenpu_template_key_cache_t    *template_cache,
     litenpu_run_stats_t                   *stats_out);
 
 #ifdef __cplusplus
