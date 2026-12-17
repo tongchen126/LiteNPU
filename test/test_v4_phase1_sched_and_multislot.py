@@ -438,7 +438,8 @@ int main(int argc, char **argv)
     litenpu_device_t *dev = NULL;
     litenpu_model_t *m1 = NULL, *m2 = NULL, *m3 = NULL;
     litenpu_runner_t *r1 = NULL, *r2 = NULL;
-    litenpu_session_t *s1 = NULL, *s2 = NULL;
+    litenpu_runner_t *r_extra[LITENPU_RUNNER_STATIC_MAX_SLOTS];
+    litenpu_session_t *s1 = NULL, *s2 = NULL, *s3 = NULL, *s4 = NULL, *s5 = NULL;
     litenpu_delegate_t *d1 = NULL, *d2 = NULL;
     litenpu_model_info_t minfo;
     litenpu_io_info_t in_info, out_info;
@@ -490,19 +491,29 @@ int main(int argc, char **argv)
         return BM_RC_OPEN;
     }
 
-    /* Check static runner slot cap == 1u under LITENPU_PROFILE_BAREMETAL=1 */
-    rc = litenpu_runner_create(dev, pkg, pkg_len, NULL, &r1);
-    if (rc != LITENPU_OK || r1 == NULL) {
-        fprintf(stderr, "FAIL: runner_create r1 rc=%d\n", rc);
-        litenpu_close(dev);
-        free(pkg); free(in_buf); free(gold_buf);
-        return BM_RC_RUNNER_CREATE;
+    /* Static runner pool supports LITENPU_RUNNER_STATIC_MAX_SLOTS concurrent objects. */
+    for (i = 0u; i < (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS; ++i) {
+        r_extra[i] = NULL;
+        rc = litenpu_runner_create(dev, pkg, pkg_len, NULL, &r_extra[i]);
+        if (rc != LITENPU_OK || r_extra[i] == NULL) {
+            fprintf(stderr, "FAIL: runner_create[%u] rc=%d\n", i, rc);
+            while (i > 0u) {
+                --i;
+                litenpu_runner_destroy(r_extra[i]);
+            }
+            litenpu_close(dev);
+            free(pkg); free(in_buf); free(gold_buf);
+            return BM_RC_RUNNER_CREATE;
+        }
     }
+    r1 = r_extra[0];
     rc = litenpu_runner_create(dev, pkg, pkg_len, NULL, &r2);
-    if (rc != LITENPU_ERR_POOL_EXHAUSTED) {
-        fprintf(stderr, "FAIL: expected POOL_EXHAUSTED for 2nd baremetal runner, got rc=%d\n", rc);
+    if (rc != LITENPU_ERR_POOL_EXHAUSTED || r2 != NULL) {
+        fprintf(stderr, "FAIL: expected POOL_EXHAUSTED for (N+1)th baremetal runner, got rc=%d\n", rc);
         if (r2 != NULL) litenpu_runner_destroy(r2);
-        litenpu_runner_destroy(r1);
+        for (i = 0u; i < (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS; ++i) {
+            litenpu_runner_destroy(r_extra[i]);
+        }
         litenpu_close(dev);
         free(pkg); free(in_buf); free(gold_buf);
         return BM_RC_RUNNER_POOL;
@@ -511,12 +522,17 @@ int main(int argc, char **argv)
         litenpu_runner_num_arena_slots(r1) != BM_ONE ||
         !litenpu_runner_is_pure_hw_single_seg(r1)) {
         fprintf(stderr, "FAIL: Phase 5 runner metadata/API shape mismatch\n");
-        litenpu_runner_destroy(r1);
+        for (i = 0u; i < (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS; ++i) {
+            litenpu_runner_destroy(r_extra[i]);
+        }
         litenpu_close(dev);
         free(pkg); free(in_buf); free(gold_buf);
         return BM_RC_RUNNER_META;
     }
-    litenpu_runner_destroy(r1);
+    for (i = 0u; i < (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS; ++i) {
+        litenpu_runner_destroy(r_extra[i]);
+        r_extra[i] = NULL;
+    }
     r1 = NULL;
 
     /* Check static model slot cap == 2u */
@@ -538,17 +554,31 @@ int main(int argc, char **argv)
         return BM_RC_MODEL_POOL;
     }
 
-    /* Create session s1 (claims the 1 static runner slot) */
+    /* Four static sessions/contexts are supported; the fifth fails POOL_EXHAUSTED. */
     rc = litenpu_session_create(m1, NULL, &s1);
     if (rc != LITENPU_OK || s1 == NULL) {
         fprintf(stderr, "FAIL: session_create s1 rc=%d\n", rc);
         return BM_RC_SESSION_CREATE;
     }
-    if (litenpu_session_create(m2, NULL, &s2) != LITENPU_ERR_POOL_EXHAUSTED) {
-        fprintf(stderr, "FAIL: expected 2nd static session to fail on runner slot cap=1\n");
+    if (litenpu_session_create(m2, NULL, &s2) != LITENPU_OK || s2 == NULL ||
+        litenpu_session_create(m1, NULL, &s3) != LITENPU_OK || s3 == NULL ||
+        litenpu_session_create(m2, NULL, &s4) != LITENPU_OK || s4 == NULL) {
+        fprintf(stderr, "FAIL: static profile must allow four concurrent sessions\n");
         if (s2 != NULL) litenpu_session_destroy(s2);
+        if (s3 != NULL) litenpu_session_destroy(s3);
+        if (s4 != NULL) litenpu_session_destroy(s4);
         return BM_RC_SESSION_POOL;
     }
+    rc = litenpu_session_create(m1, NULL, &s5);
+    if (rc != LITENPU_ERR_POOL_EXHAUSTED || s5 != NULL) {
+        fprintf(stderr, "FAIL: expected 5th static session to fail POOL_EXHAUSTED, got rc=%d\n", rc);
+        if (s5 != NULL) litenpu_session_destroy(s5);
+        return BM_RC_SESSION_POOL;
+    }
+    litenpu_session_destroy(s2);
+    litenpu_session_destroy(s3);
+    litenpu_session_destroy(s4);
+    s2 = s3 = s4 = NULL;
 
     if (litenpu_model_get_info(m1, &minfo) != LITENPU_OK ||
         minfo.num_inputs != BM_ONE || minfo.num_outputs != BM_ONE ||

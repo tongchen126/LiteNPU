@@ -37,11 +37,7 @@
 #define LITENPU_RUNNER_MAX_ARENA_SLOTS 8u
 #endif
 
-#if defined(LITENPU_PROFILE_BAREMETAL) && (LITENPU_PROFILE_BAREMETAL > 0)
-#define BP_RUNNER_STATIC_MAX_SLOTS 1u
-#else
-#define BP_RUNNER_STATIC_MAX_SLOTS 4u
-#endif
+#define BP_RUNNER_STATIC_MAX_SLOTS LITENPU_RUNNER_STATIC_MAX_SLOTS
 
 static uint64_t bp_now_ns(void)
 {
@@ -156,6 +152,10 @@ int main(int argc, char **argv)
     litenpu_model_t *model = NULL;
     litenpu_runner_t *runner = NULL;
     litenpu_runner_t *runner2 = NULL;
+    litenpu_runner_t *extra_runners[BP_RUNNER_STATIC_MAX_SLOTS];
+    uint32_t runner_create_ok_count = 0u;
+    int runner_exhausted_rc = LITENPU_OK;
+    uint32_t extra_runner_i = 0u;
     litenpu_io_info_t in_info = {0}, out_info = {0};
     litenpu_run_stats_t run_stats, batch_stats;
     uint8_t *pkg = NULL, *in_raw = NULL, *gold = NULL;
@@ -252,12 +252,49 @@ int main(int argc, char **argv)
         if (runner_rc != LITENPU_OK) {
             snprintf(err_buf, sizeof(err_buf), "litenpu_runner_create failed rc=%d", runner_rc);
         }
-        /* Verify static bare-metal profile: only 1 static runner slot available. */
+        /*
+         * Verify static profile supports LITENPU_RUNNER_STATIC_MAX_SLOTS
+         * concurrent runner objects; the next create must fail POOL_EXHAUSTED.
+         */
+        for (extra_runner_i = 0u; extra_runner_i < BP_RUNNER_STATIC_MAX_SLOTS; ++extra_runner_i) {
+            extra_runners[extra_runner_i] = NULL;
+        }
         if (runner_rc == LITENPU_OK) {
-            second_runner_rc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner2);
-            if (runner2 != NULL) {
-                litenpu_runner_destroy(runner2);
+            runner_create_ok_count = 1u;
+            while (runner_create_ok_count < BP_RUNNER_STATIC_MAX_SLOTS) {
+                litenpu_runner_t *extra = NULL;
+                int erc = litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &extra);
+                if (erc != LITENPU_OK || extra == NULL) {
+                    if (extra != NULL) {
+                        litenpu_runner_destroy(extra);
+                    }
+                    runner_exhausted_rc = erc;
+                    break;
+                }
+                if (runner_create_ok_count == 1u) {
+                    second_runner_rc = erc;
+                }
+                extra_runners[runner_create_ok_count - 1u] = extra;
+                runner_create_ok_count += 1u;
+            }
+            if (runner_create_ok_count == BP_RUNNER_STATIC_MAX_SLOTS) {
                 runner2 = NULL;
+                runner_exhausted_rc =
+                    litenpu_runner_create(dev, pkg, pkg_len, &rcfg, &runner2);
+                if (runner2 != NULL) {
+                    litenpu_runner_destroy(runner2);
+                    runner2 = NULL;
+                }
+            }
+            if (BP_RUNNER_STATIC_MAX_SLOTS <= 1u) {
+                second_runner_rc = runner_exhausted_rc;
+            }
+            for (extra_runner_i = 0u; extra_runner_i < BP_RUNNER_STATIC_MAX_SLOTS;
+                 ++extra_runner_i) {
+                if (extra_runners[extra_runner_i] != NULL) {
+                    litenpu_runner_destroy(extra_runners[extra_runner_i]);
+                    extra_runners[extra_runner_i] = NULL;
+                }
             }
         }
     }
@@ -424,7 +461,8 @@ int main(int argc, char **argv)
            "\"scheduler_pool_within_16k\":%s,"
            "\"scheduler_pool_scope\":\"sizeof(litenpu_device)+BO+job slot pools only; excludes other static driver/common BSS/arrays\","
            "\"runner_static_max_slots\":%u,"
-           "\"second_runner_create_rc\":%d,\"static_slots_enforced\":%s},",
+           "\"second_runner_create_rc\":%d,\"runner_create_ok_count\":%u,"
+           "\"runner_create_exhausted_rc\":%d,\"static_slots_enforced\":%s},",
            (int)LITENPU_PROFILE_BAREMETAL,
            (unsigned)LITENPU_DEFAULT_MAX_DEVICES,
            (unsigned)LITENPU_DEFAULT_BO_SLOTS,
@@ -436,7 +474,10 @@ int main(int argc, char **argv)
            (sched_pool_bytes <= 16384u) ? "true" : "false",
            (unsigned)BP_RUNNER_STATIC_MAX_SLOTS,
            second_runner_rc,
-           (second_runner_rc == LITENPU_ERR_POOL_EXHAUSTED) ? "true" : "false");
+           (unsigned)runner_create_ok_count,
+           runner_exhausted_rc,
+           (runner_create_ok_count == (uint32_t)BP_RUNNER_STATIC_MAX_SLOTS &&
+            runner_exhausted_rc == LITENPU_ERR_POOL_EXHAUSTED) ? "true" : "false");
     printf("\"timing_ns_host_only\":{\"open\":%llu,\"runner_create\":%llu,"
            "\"bo_alloc\":%llu,\"bo_sync\":%llu,\"runner_run\":%llu,\"runner_run_batch_bo\":%llu},",
            (unsigned long long)open_ns, (unsigned long long)runner_ns,

@@ -1283,49 +1283,63 @@ were not introduced by Phase 6 and 3 Phase 6 suites carry conditional host-compi
 > `compiler/{layout_normalize.py,plan_builder.py,plan_emitter.py}`; current-tree size/symbol
 > probes are under `build/refactor/P5/FIX_M02_DOCS/capacity/` (earlier Phase 5 worksheet under
 > `build/refactor/P5/FORMULA/`). Numbers below are the default `LITENPU_PROFILE_BAREMETAL=1` host
-> C99 (LP64) compile; RV32 ILP32 sizes differ with pointer width (measured scheduler scope
-> `12,088 B` and `driver/common` static `.bss` `311,624 B` vs `15,248 B` / `314,888 B` below).
+> C99 (LP64) compile; RV32 ILP32 sizes differ with pointer width (`litenpu_pool.o` `.bss`
+> `611,536 B` on RV32 vs `616,840 B` LP64 totals below).
 
 `PAD64(x) = (x + 63) & ~63` (`LITENPU_ALIGN_BYTES = 64`).
 
 **Static pool budget.** Scheduler-scope formula (16 KiB hard budget):
 `S_sched = N_dev * sizeof(litenpu_device_t) + N_dev * BO_SLOTS * sizeof(litenpu_bo_t) + N_dev * JOB_SLOTS * sizeof(litenpu_sched_job_slot_t)`.
 Bare-metal defaults are `N_dev = 1`, `BO_SLOTS = 64`, `JOB_SLOTS = 32`; measured current sizes
-are `sizeof(litenpu_device_t) = 9,104` (includes embedded pin-set table `64 * 8 * 8 = 4,096 B`,
+are `sizeof(litenpu_device_t) = 9,184` (includes embedded pin-set table `64 * 8 * 8 = 4,096 B`,
 deferred queue `4 * 168 = 672 B`, and pool pointer/slot metadata; `LITENPU_DEFERRED_DESC_CAP = 0`
-adds `0 B`), `sizeof(litenpu_bo_t) = 72`, `sizeof(litenpu_sched_job_slot_t) = 48`:
-`9,104 + 64 * 72 + 32 * 48 = 15,248 B <= 16,384 B` (1,136 B margin).
+adds `0 B`), `sizeof(litenpu_bo_t) = 80`, `sizeof(litenpu_sched_job_slot_t) = 48`:
+`9,184 + 64 * 80 + 32 * 48 = 15,840 B <= 16,384 B` (544 B margin).
 
 Other bare-metal static pools (`driver/common` `.bss`, LP64 defaults; all built-in fallback
 backing is owned by `driver/common/litenpu_pool.c` through the explicit default
 `litenpu_pool_policy_t`/`litenpu_pool_t` — business modules carry no mutable `g_static_*` arrays;
 callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops_t` callbacks via
 `litenpu_open_*_pool()`):
-- Device `1 * 9,104 = 9,104 B`; BO metadata `1 * 64 * 72 = 4,608 B`; job/fence
-  `1 * 32 * 48 = 1,536 B`.
-- Models `2 * 3,776 = 7,552 B` (pool slot span `LITENPU_POOL_MODEL_SLOT_BYTES = 3,776`; actual
-  `sizeof(litenpu_model_t) = 3,752 B` embeds `litenpu_rt_model_t` 3,688 B including 16 static IO
-  records and 16 static slot metadata records).
-- Sessions `2 * 32,768 = 65,536 B` (pool slot span `LITENPU_POOL_SESSION_SLOT_BYTES = 32,768`;
-  actual `sizeof(litenpu_session_t) = 17,776 B` includes `shape_cache[8]` and
-  `static_async_slots[2]` `2 * 7,488 = 14,976 B`; async-slot capacity is 2 bare-metal / 4 without
-  host allocator / 8 with host allocator).
-- Delegates `1 * 64 = 64 B` (pool slot span 64); contexts `4 * 5,184 = 20,736 B` (pool slot span
-  `LITENPU_POOL_CONTEXT_SLOT_BYTES = 5,184`); runners `1 * 7,296 = 7,296 B` (pool slot span
-  `LITENPU_POOL_RUNNER_SLOT_BYTES = 7,296`; each embeds `litenpu_rt_workspace_t` 1,160 B and a
-  runtime model member). The no-host static runner slot cap is 1, so despite declared
-  context/session pools of 4/2, effective concurrent no-host runner/context execution is 1 unless
-  `LITENPU_RUNNER_STATIC_MAX_SLOTS` is overridden at build time.
-- Runner descriptor pools: baked `1 * 1,024 * 64 = 65,536 B`, stream `65,536 B`, scratch `65,536 B`
-  (`196,608 B` total). Static IO arrays are 16 per model/session/context and 32 active I/O per
-  runner. Explicit default pool state (`litenpu_pool_default_state`: policy/region descriptors +
-  used bitmaps) is `1,848 B`; backend/platform registration uses explicit link-time sections
-  rather than a static registry array.
-- Total `driver/common` bare-metal static `.bss` = `314,888 B` (`118,280 B` excluding the three
-  64 KiB runner buffers). Separate from these pools: the `baremetal://` backend default arena is a
-  256 KiB `.bss` arena when `MAIN_RAM_SIZE < 4 MiB` (high DRAM otherwise), and per-core
-  CommandRing memory is `ring_bytes = 64 * 2^ring_order` allocated from the backend arena or a
-  caller static ring (`order` default 10 -> `65,536 B/core`; order 5..16 -> `2 KiB..4 MiB/core`).
+- Device `1 * 9,184 = 9,184 B`; BO metadata `1 * 64 * 80 = 5,120 B`; job/fence
+  `1 * 32 * 48 = 1,536 B`; delegates `1 * 64 = 64 B`.
+- Models `2 * 3,840 = 7,680 B` (pool slot span `LITENPU_POOL_MODEL_SLOT_BYTES = 3,840`; actual
+  `sizeof(litenpu_model_t) = 3,792 B` embeds `litenpu_rt_model_t` 3,728 B including 16 static IO
+  records, 16 static slot metadata records, and the optional shared baked-template pointer/slot).
+- Sessions `4 * 18,432 = 73,728 B` on the bare-metal profile (`LITENPU_POOL_SESSION_SLOT_BYTES =
+  18,432`; actual bare-metal `sizeof(litenpu_session_t) = 17,856 B` includes `shape_cache[8]` and
+  `static_async_slots[2]`; async-slot capacity is 2 bare-metal / 4 without host allocator / 8 with
+  host allocator; hosted default profile keeps the 32,832 B slot span for 4-static-async sessions).
+- Contexts `4 * 5,184 = 20,736 B` (pool slot span `LITENPU_POOL_CONTEXT_SLOT_BYTES = 5,184`);
+  runners `4 * 13,568 = 54,272 B` (pool slot span `LITENPU_POOL_RUNNER_SLOT_BYTES = 13,568`; each
+  embeds `litenpu_rt_workspace_t` and per-runner caches/state). The no-host static profile now
+  supports `LITENPU_RUNNER_STATIC_MAX_SLOTS = 4` concurrent runners/contexts/sessions matching the
+  4-context pool (the next create fails deterministically `LITENPU_ERR_POOL_EXHAUSTED`), enabling
+  concurrent dual-core/dual-Tile demo dispatch.
+- Model-owned shared baked templates: `2 * 32,768 = 65,536 B` (`LITENPU_POOL_MODEL_TEMPLATES`,
+  512 descriptors / 32 KiB per model) hold one immutable relocated template copy per model for
+  address-free width-32 plans without ONCHIP slots on the static no-host profile; all contexts of
+  that model borrow the same bytes and supply per-context base addresses through scheduler
+  bindings (no per-context full template duplication). Models with ONCHIP addresses, width-64 or
+  other relocations, templates above 512 descriptors, or no free model-template slot fall back to
+  per-runner descriptor/stream buffers (subject to the 512-descriptor static runner cap unless a
+  caller `static_desc_buf` is supplied).
+- Runner descriptor/scratch pools: baked `4 * 512 * 64 = 131,072 B`, stream
+  `4 * 512 * 64 = 131,072 B`, scratch `4 * 20,480 = 81,920 B`. Static runner scratch now holds
+  only per-runner IO/liveness/template metadata cache and multi-slot async state (compile-time
+  checked in `litenpu_runner.c` against the worst-case aligned layout of 20,037 B <= 20,480 B:
+  cache + 4 async slots x (slot state + 16 model slots + 32 IO inputs/outputs)); relocated
+  templates are never staged at `scratch[0]`. Static IO arrays are 16 per
+  model/session/context and 32 active I/O per runner. Explicit default pool state
+  (`litenpu_pool_default_state`: policy/region descriptors + used bitmaps) is `2,152 B`;
+  backend/platform registration uses explicit link-time sections rather than a static registry
+  array. The aggregate built-in bare-metal pool backing is `616,840 B` (`sizeof` sum including
+  pool state), compile-time guarded by `LITENPU_POOL_STATIC_BUDGET_BYTES = 655,360 B`; RV32
+  freestanding `litenpu_pool.o` `.bss` is `611,536 B`.
+- Separate from these pools: the `baremetal://` backend default arena is a 256 KiB `.bss` arena
+  when `MAIN_RAM_SIZE < 4 MiB` (high DRAM otherwise), and per-core CommandRing memory is
+  `ring_bytes = 64 * 2^ring_order` allocated from the backend arena or a caller static ring
+  (`order` default 10 -> `65,536 B/core`; order 5..16 -> `2 KiB..4 MiB/core`).
 
 **Model / workspace / on-chip admission.**
 - Loader required bytes:
@@ -1402,8 +1416,12 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
     `npu_dev_pack_bindings`/UAPI ONCHIP space-7 binding is not implemented by Phase 7 and remains
     unclaimed (host mock tests do not claim kernel ONCHIP execution).
 - Workspace template/scratch copy requires `templates_bytes` (or `cfg.scratch_bytes` if non-zero);
-  caller `static_scratch_buf` / `static_arena_buf` must supply at least that size or init fails
-  `LITENPU_ERR_ARENA_TOO_SMALL`; the bare-metal runner static scratch pool is `65,536 B`.
+  caller `static_scratch_buf` must supply at least that size or init fails
+  `LITENPU_ERR_ARENA_TOO_SMALL`. Runner workspaces use explicit descriptor storage / model-shared
+  baked templates and request only `LITENPU_RUNNER_SCRATCH_MIN_BYTES` (`64 B`) of scratch for
+  optional cache/async state; the bare-metal runner static scratch pool is `20,480 B` per runner.
+  Caller `static_arena_buf` for a runner therefore only needs enough capacity for that runner's
+  optional cache/async state (full multi-slot capacity uses the 20,480 B static pool block).
 
 **Workspace copies / `pipe_depth`.** `compiler/layout_normalize.py` emits `copies = 1` for every
 `lp_buffer_slot_t`; `compiler/plan_builder.py` emits `pipe_depth = 0` / `max_pipe_depth = 0`;
@@ -1434,25 +1452,27 @@ LP_MAX_TEMPLATE_BYTES = 65,536` (1,024 descriptors/step); plan total `template_c
 LP_MAX_TEMPLATES = 4,096` (effective max 4,096 * 64 = 262,144 B, below
 `LP_MAX_TEMPLATES_BYTES = 1,048,576`); `reloc_count <= LP_MAX_RELOCS = 8,192` (16 B each). A
 GEMM/BMM step needs `batch * ceil(M / tile_m) * ceil(N / tile_n) * ceil(k_padded / k_step_max)`
-descriptors, bounded by the 1,024/step and 4,096/plan caps. Bare-metal static runner pools are
-1,024 descriptors (65,536 B) baked, 1,024 stream (65,536 B) and 65,536 B scratch. Plans with
-`desc_need > 1,024` require caller `static_desc_buf` (`static_desc_cap >= desc_need`) and
-`static_arena_buf` (`>= templates_bytes`) with hardware baking enabled; non-baked no-host
-execution remains capped at 1,024 descriptors by the static stream pool.
+descriptors, bounded by the 1,024/step and 4,096/plan caps. Bare-metal static per-runner and
+model-shared pools are 512 descriptors (32,768 B) each (4 baked runner blocks, 4 stream blocks, and
+2 model-shared template blocks), with 20,480 B per-runner scratch for cache/async state. Plans with
+`desc_need > 512` require caller `static_desc_buf` (`static_desc_cap >= desc_need`) with hardware
+baking enabled; non-baked no-host execution remains capped at 512 descriptors by the static stream
+pool. `static_arena_buf` is only needed for optional runner cache/async state (`>= 64 B`; full
+multi-slot capacity uses the static pool block).
 
 **Worst-case numeric worksheet (`pkg_main.bin` fixture, `copies = 1`, `pipe_depth = 0`).**
 Package 8,128 B, 6 slots (INPUT 64, WEIGHTS 1536, EPILOGUE 576, CONSTANTS 4864, ARENA 128,
 OUTPUT 64), `templates_bytes = 192` (3 descriptors), `reloc_count = 12` (192 B), on-chip 0:
 `model_loader_req = 6,976 + 192 + 192 = 7,360 B`;
 `model_bo_req = PAD64(1536) + PAD64(576) + PAD64(4864) = 6,976 B` (3 model BOs);
-`workspace_req = PAD64(64) + PAD64(128) + PAD64(64) = 256 B` (3 workspace BOs); template scratch
-`192 B <= 65,536 B`; descriptors `3 <= 1,024`. This matches the measured `RT2_ADMISSION` metrics
+`workspace_req = PAD64(64) + PAD64(128) + PAD64(64) = 256 B` (3 workspace BOs); descriptors
+`3 <= 512` fit the model-shared template slot (`32,768 B`) with scratch used only for optional
+cache/async state (`192 B << 20,480 B`). This matches the measured `RT2_ADMISSION` metrics
 (`model_req=6976 loader_req=7360 ws_req=256 model_bos=3 ws_bos=3 slots=6`). BO-pool usage is
 3 model BOs + 3 workspace BOs = 6 of 64 slots; the 65,536 B default ring fits the 256 KiB
 bare-metal default arena. At theoretical maxima, a 4,096-descriptor / 262,144 B plan exceeds the
-default static runner desc/stream/scratch pools (1,024 descriptors / 65,536 B) and requires
-caller static buffers; 1,024 descriptors / 65,536 B fits the default per-step and static pools
-exactly.
+default static descriptor pools (512 descriptors / 32,768 B per block) and requires caller static
+buffers; 512 descriptors / 32,768 B fits the default per-step and static pools exactly.
 
 ### 8.2 Async and batching
 

@@ -22,7 +22,7 @@ Compiles ``test/profiling/baremetal_runner_probe.c`` with
 Limitations: the mock backend replaces ``backend_baremetal.c`` (no MMIO, IRQ/WFI,
 CSR timebase, or real D-Cache/L2 flush cost), and host timings are wall-clock only.
 Static pool limits (``LITENPU_PROFILE_BAREMETAL`` macros, ``sizeof(device)+BO+job``
-pool budget, single static runner slot enforcement) are compiled and checked.
+pool budget, static runner-slot capacity/exhaustion enforcement) are compiled and checked.
 The probe exercises the production default ``enable_hw_baking=true`` path with baked
 graph descriptors and runtime/hybrid streaming scratch in disjoint buffers (so
 ``pure_hw_single_seg`` and repeated-run/batch baked metrics are not masked).  It also

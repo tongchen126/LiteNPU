@@ -57,7 +57,7 @@ BACKEND_BM_HIGH_DRAM_ARENA_BYTES = 3 * 1024 * 1024
 BACKEND_BM_MAX_ALLOC_BLOCKS = 128
 RUNNER_STATIC_MAX_LAYERS = 256
 RUNNER_STATIC_MAX_IO = 32
-RUNNER_STATIC_SLOTS_BAREMETAL = 1
+RUNNER_STATIC_SLOTS_BAREMETAL = 4
 BO_DEFAULT_SLOTS_BAREMETAL = 64
 JOB_DEFAULT_SLOTS_BAREMETAL = 32
 
@@ -430,8 +430,8 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
         "runner_static_max_layers": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_LAYERS") or RUNNER_STATIC_MAX_LAYERS,
         "runner_static_max_io": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_IO") or RUNNER_STATIC_MAX_IO,
         "runner_static_max_segs": _extract_define(runner_c, "LITENPU_RUNNER_STATIC_MAX_SEGS") or 64,
-        "runner_static_desc_cap": _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_DESC_CAP") or 1024,
-        "runner_static_stream_cap": _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_STREAM_CAP") or 1024,
+        "runner_static_desc_cap": _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_DESC_CAP") or 512,
+        "runner_static_stream_cap": _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_STREAM_CAP") or 512,
         "runner_default_enable_hw_baking": "cfg->enable_hw_baking = true;" in runner_c,
         "session_static_models_baremetal_profile": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_MODELS"),
         "session_static_sessions_baremetal_profile": _extract_define(runtime_config_h, "LITENPU_SESSION_STATIC_SESSIONS"),

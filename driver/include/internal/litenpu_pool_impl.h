@@ -40,6 +40,9 @@ static uint64_t litenpu_pool_default_models
 static uint64_t litenpu_pool_default_model_plan_caches
     [LITENPU_SESSION_STATIC_MODELS]
     [LITENPU_POOL_WORDS(LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES)];
+static uint64_t litenpu_pool_default_model_templates
+    [LITENPU_SESSION_STATIC_MODELS]
+    [LITENPU_POOL_WORDS(LITENPU_MODEL_TEMPLATE_SLOT_BYTES)];
 static uint64_t litenpu_pool_default_delegates
     [LITENPU_SESSION_STATIC_DELEGATES]
     [LITENPU_POOL_WORDS(LITENPU_POOL_DELEGATE_SLOT_BYTES)];
@@ -52,7 +55,7 @@ static litenpu_hw_tile_desc_t litenpu_pool_default_runner_stream_descs
     [LITENPU_RUNNER_STATIC_MAX_SLOTS][LITENPU_RUNNER_STATIC_STREAM_CAP];
 static uint64_t litenpu_pool_default_runner_scratch
     [LITENPU_RUNNER_STATIC_MAX_SLOTS]
-    [LITENPU_POOL_WORDS((size_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES)];
+    [LITENPU_POOL_WORDS(LITENPU_RUNNER_STATIC_SCRATCH_BYTES)];
 #endif /* !LITENPU_CFG_KERNEL_BUILD */
 
 static litenpu_pool_t litenpu_pool_default_state = {
@@ -100,12 +103,16 @@ static litenpu_pool_t litenpu_pool_default_state = {
           (size_t)LITENPU_RUNNER_STATIC_STREAM_CAP * sizeof(litenpu_hw_tile_desc_t),
           (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS, 0u },
         { (uint8_t *)litenpu_pool_default_runner_scratch,
-          (size_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES,
+          (size_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES,
           (uint32_t)LITENPU_RUNNER_STATIC_MAX_SLOTS, 0u },
         { (uint8_t *)litenpu_pool_default_model_plan_caches,
           (size_t)LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES,
           (uint32_t)LITENPU_SESSION_STATIC_MODELS, 0u },
+        { (uint8_t *)litenpu_pool_default_model_templates,
+          (size_t)LITENPU_MODEL_TEMPLATE_SLOT_BYTES,
+          (uint32_t)LITENPU_SESSION_STATIC_MODELS, 0u },
 #else
+        { NULL, 0u, 0u, 0u },
         { NULL, 0u, 0u, 0u },
         { NULL, 0u, 0u, 0u },
         { NULL, 0u, 0u, 0u },
@@ -123,6 +130,28 @@ static litenpu_pool_t litenpu_pool_default_state = {
     },
     { { 0u }, }
 };
+
+/* Aggregate built-in static backing budget (bare-metal profile only). */
+#if !LITENPU_CFG_KERNEL_BUILD && LITENPU_CFG_PROFILE_BAREMETAL
+#define LITENPU_POOL_DEFAULT_BACKING_BYTES ( \
+    sizeof(litenpu_pool_default_devices) + \
+    sizeof(litenpu_pool_default_bo_pools) + \
+    sizeof(litenpu_pool_default_job_pools) + \
+    sizeof(litenpu_pool_default_contexts) + \
+    sizeof(litenpu_pool_default_sessions) + \
+    sizeof(litenpu_pool_default_models) + \
+    sizeof(litenpu_pool_default_model_plan_caches) + \
+    sizeof(litenpu_pool_default_model_templates) + \
+    sizeof(litenpu_pool_default_delegates) + \
+    sizeof(litenpu_pool_default_runners) + \
+    sizeof(litenpu_pool_default_runner_descs) + \
+    sizeof(litenpu_pool_default_runner_stream_descs) + \
+    sizeof(litenpu_pool_default_runner_scratch) )
+LITENPU_STATIC_ASSERT(
+    LITENPU_POOL_DEFAULT_BACKING_BYTES + sizeof(litenpu_pool_default_state) <=
+        (size_t)LITENPU_POOL_STATIC_BUDGET_BYTES,
+    baremetal_pool_static_backing_budget);
+#endif
 
 void litenpu_pool_policy_init(litenpu_pool_policy_t *policy)
 {

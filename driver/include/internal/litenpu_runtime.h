@@ -197,6 +197,15 @@ typedef struct litenpu_rt_model {
     bool                           slots_heap_allocated;
     int32_t                        plan_cache_pool_slot;   /* Static plan-cache pool slot or -1 */
     bool                           plan_cache_heap_allocated; /* Plan cache via host hooks */
+    /*
+     * Optional model-owned shared baked templates for address-free width-32
+     * plans without ONCHIP slots (static no-host profile). Read-only after
+     * attach; all contexts of the model borrow the same relocated descriptor
+     * bytes and supply per-context base addresses through scheduler bindings.
+     */
+    const uint8_t                 *shared_templates;
+    uint32_t                       shared_templates_bytes;
+    int32_t                        shared_templates_pool_slot;
     bool                           initialized;
 } litenpu_rt_model_t;
 
@@ -297,6 +306,15 @@ int  litenpu_rt_model_create(
     uint32_t                   preferred_core,
     bool                       copy_pkg_blob,
     litenpu_rt_model_t       **model_out);
+
+/*
+ * Optionally bake one immutable relocated template copy owned by the model
+ * (shared by all its contexts/runners) when the plan uses only width-32
+ * relocations and no ONCHIP slot. Static no-host profile claims a
+ * `LITENPU_POOL_MODEL_TEMPLATES` slot; when unavailable/ineligible this is a
+ * no-op and runners fall back to per-runner descriptor/stream buffers.
+ */
+int  litenpu_rt_model_attach_shared_templates(litenpu_rt_model_t *rt);
 
 void litenpu_rt_model_fini(litenpu_rt_model_t *rt);
 void litenpu_rt_model_destroy(litenpu_rt_model_t *rt);

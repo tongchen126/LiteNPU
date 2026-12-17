@@ -806,7 +806,7 @@ static bool ctx_ws_scratch_too_small(
         }
         return false;
     }
-    pool_cap = (uint64_t)LITENPU_POOL_RUNNER_SCRATCH_SLOT_BYTES;
+    pool_cap = (uint64_t)LITENPU_RUNNER_STATIC_SCRATCH_BYTES;
     if (scratch_need > pool_cap) {
         if (avail_out != NULL) {
             *avail_out = pool_cap;
@@ -932,6 +932,7 @@ static void ctx_pub_fill_session_failure_diag(
     litenpu_drv_memzero(&caps, sizeof(caps));
     if (rt != NULL) {
         ws_req_ok = ctx_ws_required_bytes(rt, &ws_req);
+        /* Runner templates live in descriptor/model storage; scratch is cache/async only. */
         scratch_need = litenpu_runner_required_scratch_bytes(rt);
         want_core = eff_cfg->preferred_core;
         if (want_core == LITENPU_CORE_ANY) {

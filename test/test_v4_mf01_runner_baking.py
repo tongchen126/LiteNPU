@@ -1502,9 +1502,14 @@ class TestV4Mf01RunnerBaking(unittest.TestCase):
 
         static_profile = probe.get("static_profile") or {}
         self.assertEqual(int(static_profile.get("macro_LITENPU_PROFILE_BAREMETAL", 0)), 1)
-        self.assertEqual(int(static_profile.get("runner_static_max_slots", 0)), 1)
+        self.assertEqual(int(static_profile.get("runner_static_max_slots", 0)), 4)
+        self.assertEqual(int(static_profile.get("second_runner_create_rc", -1)), 0)
         self.assertEqual(
-            int(static_profile.get("second_runner_create_rc", 0)), _ERR_POOL_EXHAUSTED
+            int(static_profile.get("runner_create_ok_count", 0)),
+            int(static_profile.get("runner_static_max_slots", 0)),
+        )
+        self.assertEqual(
+            int(static_profile.get("runner_create_exhausted_rc", 0)), _ERR_POOL_EXHAUSTED
         )
         self.assertTrue(static_profile.get("static_slots_enforced"), static_profile)
         self.assertTrue(static_profile.get("scheduler_pool_macros_ok"), static_profile)
