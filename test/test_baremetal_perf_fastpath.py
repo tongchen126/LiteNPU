@@ -184,9 +184,13 @@ int main(void)
     bo_b.host_ptr = host_b;
     bo_b.size_bytes = 256ULL;
     bo_b.owner_dev = &dev;
+    /* Deliberately sorts between bo_a (0x1000) and bo_b (0x2000) so the
+     * NULL-host range is the first carrier in the NULLTO/NULLFROM runs after
+     * dev_addr ordering; pre-fix carrier selection would pick bo_null and skip
+     * whole-cache maintenance for its host-backed peer. */
     bo_null.in_use = 1u;
     bo_null.space_id = (uint8_t)LITENPU_SPACE_ARENA;
-    bo_null.dev_addr = 0x3000ULL;
+    bo_null.dev_addr = 0x1800ULL;
     bo_null.host_ptr = NULL;
     bo_null.size_bytes = 256ULL;
     bo_null.owner_dev = &dev;
@@ -271,7 +275,9 @@ int main(void)
            (unsigned)g_flush_dcache, (unsigned)g_clean_range,
            (unsigned)g_l2_flush, (unsigned)g_fence);
     if (rc != LITENPU_OK || metrics.bytes_synced != 192ULL ||
-        metrics.range_count_after != 2ULL || g_fence == 0u) {
+        metrics.range_count_after != 2ULL || g_fence == 0u ||
+        plan.count != 2u || plan.ranges[0].bo != &bo_null ||
+        plan.ranges[1].bo != &bo_b) {
         printf("FAIL NULLTO\n");
         return 1;
     }
@@ -300,7 +306,9 @@ int main(void)
            (unsigned)g_flush_dcache, (unsigned)g_invd_range,
            (unsigned)g_l2_flush, (unsigned)g_fence);
     if (rc != LITENPU_OK || metrics.bytes_synced != 192ULL ||
-        metrics.range_count_after != 2ULL || g_fence == 0u) {
+        metrics.range_count_after != 2ULL || g_fence == 0u ||
+        plan.count != 2u || plan.ranges[0].bo != &bo_null ||
+        plan.ranges[1].bo != &bo_b) {
         printf("FAIL NULLFROM\n");
         return 1;
     }
@@ -888,6 +896,11 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
         self.assertEqual(to["dcache"], "1")
         self.assertEqual(to["l2"], "1")
         self.assertEqual(to["fence"], "1")
+        both = dict(x.split("=", 1) for x in lines["BOTH"])
+        self.assertEqual(both["calls"], "2")
+        self.assertEqual(both["dcache"], "2")
+        self.assertEqual(both["l2"], "2")
+        self.assertEqual(both["fence"], "2")
 
         # Null-host leading range must not suppress maintenance for host-backed peer
         # ranges in whole-cache fallback profiles.
@@ -920,6 +933,12 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
         self.assertEqual(to["clean"], "2")
         self.assertEqual(to["l2"], "2")
         self.assertEqual(to["fence"], "2")
+        both = dict(x.split("=", 1) for x in lines["BOTH"])
+        self.assertEqual(both["calls"], "2")
+        self.assertEqual(both["clean"], "1")
+        self.assertEqual(both["invd"], "1")
+        self.assertEqual(both["l2"], "2")
+        self.assertEqual(both["fence"], "2")
         null_to = dict(x.split("=", 1) for x in lines["NULLTO"])
         self.assertEqual(null_to["calls"], "2")
         self.assertEqual(null_to["clean"], "1")
@@ -940,12 +959,31 @@ class TestBaremetalPerfFastpath(unittest.TestCase):
 
         caps, lines = self._run_plan_profile("nocache", _RANGE_PLAN_PROFILES["nocache"])
         self.assertEqual(caps, 0x0)
+        to = dict(x.split("=", 1) for x in lines["TO"])
+        self.assertEqual(to["calls"], "2")
+        self.assertEqual(to["dcache"], "0")
+        self.assertEqual(to["clean"], "0")
+        self.assertEqual(to["l2"], "0")
+        self.assertEqual(to["fence"], "2")
+        both = dict(x.split("=", 1) for x in lines["BOTH"])
+        self.assertEqual(both["calls"], "2")
+        self.assertEqual(both["dcache"], "0")
+        self.assertEqual(both["clean"], "0")
+        self.assertEqual(both["invd"], "0")
+        self.assertEqual(both["l2"], "0")
+        self.assertEqual(both["fence"], "2")
         null_to = dict(x.split("=", 1) for x in lines["NULLTO"])
         self.assertEqual(null_to["calls"], "2")
         self.assertEqual(null_to["dcache"], "0")
         self.assertEqual(null_to["clean"], "0")
         self.assertEqual(null_to["l2"], "0")
         self.assertEqual(null_to["fence"], "2")
+        null_from = dict(x.split("=", 1) for x in lines["NULLFROM"])
+        self.assertEqual(null_from["calls"], "2")
+        self.assertEqual(null_from["dcache"], "0")
+        self.assertEqual(null_from["invd"], "0")
+        self.assertEqual(null_from["l2"], "0")
+        self.assertEqual(null_from["fence"], "2")
         null_only = dict(x.split("=", 1) for x in lines["NULLONLY"])
         self.assertEqual(null_only["calls"], "1")
         self.assertEqual(null_only["dcache"], "0")

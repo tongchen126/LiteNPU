@@ -1621,6 +1621,7 @@ class TestV4Mf01RunnerBaking(unittest.TestCase):
         self.assertEqual(int(shared.get("session_static_sessions_baremetal_profile") or 0), 4)
         self.assertEqual(int(shared.get("session_static_models_baremetal_profile") or 0), 2)
         self.assertEqual(int(shared.get("session_async_slots") or 0), 2)
+        self.assertEqual(int(shared.get("model_template_slot_bytes") or 0), 32768)
         note = str(shared.get("static_pool_limits_note") or "")
         for token in ("4 runner slots", "4 contexts", "2 model slots", "4 session slots",
                       "16384 B plan-cache slot", "32768 B shared-template slot",
