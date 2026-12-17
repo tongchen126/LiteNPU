@@ -333,6 +333,14 @@ void     litenpu_runner_kernel_graph_invalidate_active(litenpu_runner_t *runner)
  * Returns capacity 1 when batch preparation is not applicable.
  */
 uint32_t litenpu_runner_batch_capacity(const litenpu_runner_t *runner);
+/*
+ * Record the batch chunk size (1..4, 0 clears) that the next batch-item
+ * preparation should grow workspace slices for. Growth happens inside
+ * `prepare_batch_item` only after session staging succeeds, so host-allocation
+ * failures leave workspace BOs untouched.
+ */
+void     litenpu_runner_batch_request_slices(litenpu_runner_t *runner,
+                                             uint32_t          want);
 int      litenpu_runner_prepare_batch_item(
     litenpu_runner_t          *runner,
     uint32_t                   slot_idx,

@@ -20,7 +20,11 @@ Covers:
     keeping one context per handle, async lease safety, 0-ULP;
   * ONNX Runtime adapter slot-pool burst/thread churn: concurrent computes
     across >4 threads on a 64 KiB ONCHIP model (fallback works), idle-slot
-    trim on return, sequential churn reuse, 0-ULP, clean destroy.
+    trim on return, sequential churn reuse, 0-ULP, clean destroy;
+  * sync-bake -> lazy grow ONCHIP demotion / mixed slot-4 pair_from_onchip
+    shared-root merge -> async/batch/sync 0-ULP with rebaked descriptors, plus
+    forced mixed fallback batch/async lifecycle and explicit pair_from_onchip
+    runtime accounting/binding-window assertions.
 
 All generated artifacts stay under the repository ``build/`` directory; no skips.
 """
@@ -144,6 +148,20 @@ def _emu_io(emu: GoldenTileEmulator) -> tuple[bytes, bytes]:
     return np.ascontiguousarray(q_in).tobytes(), np.ascontiguousarray(expected).tobytes()
 
 
+def _emu_vectors(emu: GoldenTileEmulator, count: int, seed: int) -> bytes:
+    rng = np.random.default_rng(seed)
+    in_b = next(r for r in emu.io_bindings if int(r.direction) == int(IO_DIR_INPUT))
+    out_b = next(r for r in emu.io_bindings if int(r.direction) == int(IO_DIR_OUTPUT))
+    out = bytearray()
+    for _ in range(count):
+        q_in = rng.integers(-128, 128, size=int(in_b.byte_size), dtype=np.int8)
+        expected = np.asarray(emu.run(q_in), dtype=np.int8).reshape(-1)
+        assert expected.size == int(out_b.byte_size)
+        out.extend(np.ascontiguousarray(q_in).tobytes())
+        out.extend(np.ascontiguousarray(expected).tobytes())
+    return bytes(out)
+
+
 def _swap_mixed_slots_4_6(pkg: bytes) -> bytes:
     """Craft a non-canonical mixed package (ONCHIP slot 6, DDR sibling slot 4).
 
@@ -233,6 +251,25 @@ def _write_fixtures() -> dict[str, Path | int]:
     mixed_reorder_pkg = _swap_mixed_slots_4_6(mixed_pkg)
     mixed_emu = GoldenTileEmulator(mixed_res.pkg_bytes, hw_config=mixed_cfg)
     mixed_in, mixed_exp = _emu_io(mixed_emu)
+    pure_emu_vectors = GoldenTileEmulator(pure_res.pkg_bytes, hw_config=pure_cfg)
+    pure_vectors = _emu_vectors(pure_emu_vectors, 4, 10202)
+    mixed_vectors = _emu_vectors(mixed_emu, 4, 10203)
+
+    mixed_vit_cfg = HardwareConfig(
+        features=HWFeature.VIT,
+        tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
+        dma_bus_width=128, onchip_arena_bytes=1024,
+    )
+    mixed_vit_res = pb.compile_onnx_to_v6_package(
+        onnx.load(str(mixed_onnx)), hw_config=mixed_vit_cfg
+    )
+    mixed_vit_parsed = ps.parse_v6_package(mixed_vit_res.pkg_bytes)
+    assert len(mixed_vit_parsed.plan.buffers) == 7
+    assert int(mixed_vit_parsed.plan_header.total_onchip_bytes) == 1024
+    assert all(int(st.kind) == 0 for st in mixed_vit_parsed.plan.steps)
+    mixed_vit_emu = GoldenTileEmulator(mixed_vit_res.pkg_bytes,
+                                       hw_config=mixed_vit_cfg)
+    mixed_vit_vectors = _emu_vectors(mixed_vit_emu, 4, 10204)
 
     paths: dict[str, Path | int] = {
         "pure_pkg": _FIX / "pkg_pure_onchip32k.bin",
@@ -242,6 +279,9 @@ def _write_fixtures() -> dict[str, Path | int]:
         "mixed_reorder_pkg": _FIX / "pkg_mixed_reorder_onchip32k.bin",
         "mixed_in": _FIX / "mixed_in.bin",
         "mixed_exp": _FIX / "mixed_exp.bin",
+        "pure_vectors": _FIX / "pure_vectors.bin",
+        "mixed_vit_pkg": _FIX / "pkg_mixed_vit_pure.bin",
+        "mixed_vit_vectors": _FIX / "mixed_vit_vectors.bin",
         "req": _ONCHIP_CTX_REQUIRED_BYTES,
     }
     paths["pure_pkg"].write_bytes(pure_pkg)
@@ -251,6 +291,9 @@ def _write_fixtures() -> dict[str, Path | int]:
     paths["mixed_reorder_pkg"].write_bytes(mixed_reorder_pkg)
     paths["mixed_in"].write_bytes(mixed_in)
     paths["mixed_exp"].write_bytes(mixed_exp)
+    paths["pure_vectors"].write_bytes(pure_vectors)
+    paths["mixed_vit_pkg"].write_bytes(mixed_vit_res.pkg_bytes)
+    paths["mixed_vit_vectors"].write_bytes(mixed_vit_vectors)
     return paths
 
 
@@ -295,12 +338,18 @@ static uint8_t *probe_read_file(const char *path, size_t *len_out)
     return buf;
 }
 
-static int probe_open_mock(litenpu_device_t **dev, uint32_t cores)
+static int probe_open_mock_kb(litenpu_device_t **dev, uint32_t cores,
+                              uint32_t onchip_kb)
 {
     char uri[96];
     snprintf(uri, sizeof(uri), "mock://?cores=%u&features=0xf&onchip_kb=%u",
-             (unsigned)cores, (unsigned)PROBE_ONCHIP_KB);
+             (unsigned)cores, (unsigned)onchip_kb);
     return litenpu_open_uri(uri, NULL, dev);
+}
+
+static int probe_open_mock(litenpu_device_t **dev, uint32_t cores)
+{
+    return probe_open_mock_kb(dev, cores, PROBE_ONCHIP_KB);
 }
 
 static int probe_load(litenpu_device_t *dev, const char *path, litenpu_model_t **model)
@@ -915,10 +964,240 @@ static int probe_strict_explicit(const char *pkg_path, uint64_t req)
     return PROBE_OK;
 }
 
+static int probe_pair_from_onchip(const char *pkg_path, uint64_t req)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_model_t *model = NULL;
+    litenpu_rt_model_t *rt;
+    litenpu_rt_workspace_cfg_t wcfg;
+    litenpu_rt_workspace_t ws;
+    litenpu_binding_table_t bt;
+    const litenpu_rt_slot_t *ms4, *ms6, *s4, *s6;
+    lp_slot_binding_t sb4, sb6;
+    uint64_t base_s, base_f, pad_s, pad_f, stride, target, target_alloc;
+    uint32_t bo_model;
+    uint8_t *tbuf = NULL;
+    uint32_t tlen = 0u;
+    int rc;
+
+    CHECK(probe_open_mock_kb(&dev, 1u, 1u) == LITENPU_OK && dev != NULL,
+          "pair_from_onchip open mock");
+    CHECK(probe_load(dev, pkg_path, &model) == LITENPU_OK && model != NULL,
+          "pair_from_onchip load model");
+    rt = litenpu_model_get_rt_model(model);
+    CHECK(rt != NULL && rt->initialized && rt->onchip_required_bytes == req,
+          "pair_from_onchip runtime req");
+    bo_model = probe_active_bos(dev, -1);
+    memset(&ws, 0, sizeof(ws));
+    litenpu_rt_workspace_cfg_init_default(&wcfg);
+    wcfg.allow_onchip_ddr_fallback = true;
+    CHECK(litenpu_rt_workspace_init(&ws, dev, rt, &wcfg) == LITENPU_OK,
+          "pair_from_onchip ws init");
+    CHECK(ws.onchip_ddr_fallback == 0u && ws.onchip_reserved_bytes == req,
+          "pair_from_onchip initial ONCHIP reservation");
+    ms4 = litenpu_rt_model_get_slot(rt, 4u);
+    ms6 = litenpu_rt_model_get_slot(rt, 6u);
+    s4 = litenpu_rt_workspace_get_slot(&ws, 4u);
+    s6 = litenpu_rt_workspace_get_slot(&ws, 6u);
+    CHECK(ms4 != NULL && ms6 != NULL && s4 != NULL && s6 != NULL,
+          "pair_from_onchip slot lookups");
+    CHECK(s4->space_id == (uint8_t)LITENPU_SPACE_ONCHIP &&
+          s4->layout_onchip != 0u && s4->bo != NULL && s4->bo->in_use != 0u,
+          "pair_from_onchip slot4 initially ONCHIP");
+    CHECK(s6->space_id == (uint8_t)LITENPU_SPACE_ARENA &&
+          s6->bo != NULL && s6->bo->in_use != 0u,
+          "pair_from_onchip slot6 initially ARENA");
+    CHECK(ms6->plan_size_bytes > 0ULL && ms6->copies > 0u &&
+          ms6->plan_size_bytes <= (UINT64_MAX / (uint64_t)ms6->copies),
+          "pair_from_onchip sibling geometry");
+    base_s = ms6->plan_size_bytes * (uint64_t)ms6->copies;
+    base_f = s4->bo_size_bytes;
+    CHECK(base_s > 0ULL && base_f > 0ULL, "pair_from_onchip base sizes");
+    pad_s = PROBE_PAD64(base_s);
+    pad_f = PROBE_PAD64(base_f);
+    stride = pad_s + pad_f;
+    target = 2ULL * stride;
+    target_alloc = PROBE_PAD64(target);
+    rc = litenpu_rt_workspace_grow_slices(&ws, 2u);
+    CHECK(rc == LITENPU_OK, "pair_from_onchip grow slices 2");
+    CHECK(ws.diag.code == LITENPU_OK, "pair_from_onchip grow clears diag");
+    CHECK(ws.onchip_ddr_fallback == 1u, "pair_from_onchip sets fallback flag");
+    CHECK(ws.onchip_reserved_bytes == 0ULL, "pair_from_onchip releases reservation");
+    CHECK(ws.onchip_fallback_bytes == req, "pair_from_onchip fallback bytes");
+    CHECK((ws.onchip_fallback_mask & (1u << 4)) != 0u,
+          "pair_from_onchip fallback mask slot4");
+    CHECK(s4->space_id == (uint8_t)LITENPU_SPACE_ARENA &&
+          s4->layout_onchip == 0u && s4->reserved1 == 1u,
+          "pair_from_onchip slot4 demoted");
+    CHECK(s4->bo != NULL && s6->bo != NULL && s4->bo->in_use != 0u &&
+          s6->bo->in_use != 0u, "pair_from_onchip live BOs");
+    CHECK(s4->bo->is_subview != 0u && s4->bo->parent == s6->bo &&
+          s6->bo->ref_count == 2u, "pair_from_onchip shared root subview");
+    CHECK(s4->bo->size_bytes == base_f && s4->bo->sub_offset == pad_s,
+          "pair_from_onchip subview size/offset");
+    CHECK(s6->bo->size_bytes >= target && s6->bo->alloc_bytes == target_alloc,
+          "pair_from_onchip root size");
+    CHECK(s4->bo->dev_addr == s6->bo->dev_addr + pad_s &&
+          s4->bo->host_ptr ==
+              (void *)((uint8_t *)s6->bo->host_ptr + (size_t)pad_s),
+          "pair_from_onchip subview address");
+    CHECK(ws.required_bytes == ws.device_required_bytes,
+          "pair_from_onchip accounting mirror");
+    CHECK(litenpu_rt_workspace_build_binding_table(rt, &ws, &bt) == LITENPU_OK,
+          "pair_from_onchip binding table");
+    CHECK((bt.valid_mask & (uint8_t)(1u << (uint32_t)LITENPU_SPACE_ARENA)) != 0u,
+          "pair_from_onchip arena binding");
+    CHECK(litenpu_rt_workspace_get_slot_binding(rt, &ws, 6u, &sb6) == LITENPU_OK &&
+          litenpu_rt_workspace_get_slot_binding(rt, &ws, 4u, &sb4) == LITENPU_OK,
+          "pair_from_onchip slot bindings");
+    CHECK(sb6.base_addr64 == s6->bo->dev_addr && sb6.window_offset == 0ULL &&
+          sb4.base_addr64 == s6->bo->dev_addr && sb4.window_offset == pad_s,
+          "pair_from_onchip binding windows");
+    if (rt->loaded.templates_bytes > 0u) {
+        tbuf = (uint8_t *)malloc((size_t)rt->loaded.templates_bytes);
+        CHECK(tbuf != NULL, "pair_from_onchip template buffer");
+        tlen = rt->loaded.templates_bytes;
+        CHECK(litenpu_rt_workspace_prepare_templates(rt, &ws, tbuf, &tlen) ==
+              LITENPU_OK && tlen == rt->loaded.templates_bytes,
+              "pair_from_onchip prepare templates");
+        free(tbuf);
+        tbuf = NULL;
+    }
+    litenpu_rt_workspace_fini(&ws);
+    CHECK(ws.initialized == 0u, "pair_from_onchip fini");
+    CHECK(probe_active_bos(dev, -1) == bo_model,
+          "pair_from_onchip fini restores BOs");
+    litenpu_model_destroy(model);
+    CHECK(probe_active_bos(dev, -1) == 0u, "pair_from_onchip model destroy");
+    litenpu_close(dev);
+    return PROBE_OK;
+}
+
+static int probe_grow_lifecycle(const char *pkg_path, const char *vec_path,
+                                uint32_t onchip_kb, const char *tag,
+                                int hold_onchip)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_model_t *model = NULL;
+    litenpu_session_t *sess = NULL;
+    litenpu_context_t *hold_ctx = NULL;
+    litenpu_session_cfg_t scfg;
+    litenpu_io_info_t in_info, out_info;
+    litenpu_tensor_view_t in_v[4], out_v[4];
+    litenpu_batch_item_t items[4];
+    litenpu_async_handle_t ah;
+    litenpu_run_stats_t ast, bst, sst;
+    uint8_t *vec = NULL;
+    uint8_t *out_buf[4];
+    size_t vec_len = 0u;
+    size_t rec_len;
+    uint32_t bo_model;
+    uint32_t i;
+    int rc;
+
+    (void)tag;
+    CHECK(probe_open_mock_kb(&dev, 1u, onchip_kb) == LITENPU_OK && dev != NULL,
+          "open lifecycle mock");
+    CHECK(probe_load(dev, pkg_path, &model) == LITENPU_OK && model != NULL,
+          "load lifecycle model");
+    CHECK(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK &&
+          litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK,
+          "lifecycle IO info");
+    CHECK(in_info.byte_size > 0u && out_info.byte_size > 0u, "lifecycle IO sizes");
+    rec_len = (size_t)in_info.byte_size + (size_t)out_info.byte_size;
+    vec = probe_read_file(vec_path, &vec_len);
+    CHECK(vec != NULL && vec_len == 4u * rec_len, "lifecycle vectors");
+    bo_model = probe_active_bos(dev, -1);
+    for (i = 0u; i < 4u; ++i) {
+        out_buf[i] = (uint8_t *)calloc(1u, (size_t)out_info.byte_size);
+        CHECK(out_buf[i] != NULL, "alloc lifecycle out");
+        probe_make_view(&in_v[i], &in_info,
+                        vec + (size_t)i * rec_len);
+        probe_make_view(&out_v[i], &out_info, out_buf[i]);
+        memset(&items[i], 0, sizeof(items[i]));
+        items[i].inputs = &in_v[i];
+        items[i].num_in = 1u;
+        items[i].outputs = &out_v[i];
+        items[i].num_out = 1u;
+    }
+    if (hold_onchip) {
+        litenpu_context_cfg_t ccfg;
+        litenpu_context_cfg_init_default(&ccfg);
+        CHECK(litenpu_model_create_context(model, &ccfg, &hold_ctx) == LITENPU_OK &&
+              hold_ctx != NULL, "lifecycle hold ONCHIP context");
+        CHECK(litenpu_onchip_avail_bytes(dev, 0u) == 0ULL,
+              "lifecycle ONCHIP consumed by holder");
+    }
+    litenpu_session_cfg_init_default(&scfg);
+    CHECK(litenpu_session_create(model, &scfg, &sess) == LITENPU_OK && sess != NULL,
+          "lifecycle session create");
+
+    /* 1. Sync run bakes space-7 ONCHIP descriptors before any grow. */
+    memset(out_buf[0], 0x5A, (size_t)out_info.byte_size);
+    memset(&sst, 0, sizeof(sst));
+    CHECK(litenpu_session_run(sess, &in_v[0], 1u, &out_v[0], 1u, &sst) == LITENPU_OK,
+          "lifecycle pre-grow sync");
+    CHECK(memcmp(out_buf[0], vec + (size_t)in_info.byte_size,
+                 (size_t)out_info.byte_size) == 0,
+          "lifecycle pre-grow sync 0-ULP");
+
+    /* 2. Public session async lazily grows/demotes ONCHIP and rebakes. */
+    memset(out_buf[1], 0x5A, (size_t)out_info.byte_size);
+    memset(&ah, 0, sizeof(ah));
+    rc = litenpu_session_run_async(sess, &in_v[1], 1u, &out_v[1], 1u, &ah);
+    CHECK(rc == LITENPU_OK && ah.handle_id != 0ULL, "lifecycle post-grow async submit");
+    memset(&ast, 0, sizeof(ast));
+    CHECK(litenpu_session_wait(sess, ah, 5000u, &ast) == LITENPU_OK,
+          "lifecycle post-grow async wait");
+    CHECK(memcmp(out_buf[1], vec + rec_len + (size_t)in_info.byte_size,
+                 (size_t)out_info.byte_size) == 0,
+          "lifecycle post-grow async 0-ULP");
+
+    /* 3. Four-item batch uses per-slot shared-root/fallback slice windows. */
+    for (i = 0u; i < 4u; ++i) {
+        memset(out_buf[i], 0x5A, (size_t)out_info.byte_size);
+    }
+    memset(&bst, 0, sizeof(bst));
+    rc = litenpu_session_run_batch(sess, items, 4u, 0u, &bst);
+    CHECK(rc == LITENPU_OK, "lifecycle post-grow batch4");
+    for (i = 0u; i < 4u; ++i) {
+        const uint8_t *exp = vec + (size_t)i * rec_len + (size_t)in_info.byte_size;
+        CHECK(memcmp(out_buf[i], exp, (size_t)out_info.byte_size) == 0,
+              "lifecycle post-grow batch item 0-ULP");
+    }
+
+    /* 4. Final sync after grow/batch uses rebaked ARENA descriptors. */
+    memset(out_buf[2], 0x5A, (size_t)out_info.byte_size);
+    memset(&sst, 0, sizeof(sst));
+    CHECK(litenpu_session_run(sess, &in_v[2], 1u, &out_v[2], 1u, &sst) == LITENPU_OK,
+          "lifecycle post-grow sync");
+    CHECK(memcmp(out_buf[2], vec + 2u * rec_len + (size_t)in_info.byte_size,
+                 (size_t)out_info.byte_size) == 0,
+          "lifecycle post-grow sync 0-ULP");
+
+    litenpu_session_destroy(sess);
+    if (!hold_onchip) {
+        CHECK(probe_active_bos(dev, -1) == bo_model, "lifecycle session BO cleanup");
+    }
+    if (hold_ctx != NULL) {
+        litenpu_context_destroy(hold_ctx);
+        hold_ctx = NULL;
+        CHECK(probe_active_bos(dev, -1) == bo_model, "lifecycle holder BO cleanup");
+    }
+    litenpu_model_destroy(model);
+    CHECK(probe_active_bos(dev, -1) == 0u, "lifecycle model cleanup");
+    litenpu_close(dev);
+    for (i = 0u; i < 4u; ++i) {
+        free(out_buf[i]);
+    }
+    free(vec);
+    return PROBE_OK;
+}
+
 int main(int argc, char **argv)
 {
     uint64_t req;
-    if (argc != 10) return 2;
+    if (argc != 13) return 2;
     req = strtoull(argv[8], NULL, 0);
     if (strcmp(argv[1], "pure_public") == 0) {
         return probe_public_case(argv[2], argv[3], argv[4], req, 5);
@@ -940,6 +1219,18 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "mixed_reorder_reject") == 0) {
         return probe_runtime_reorder_reject(argv[9]);
+    }
+    if (strcmp(argv[1], "pure_grow") == 0) {
+        return probe_grow_lifecycle(argv[2], argv[10], PROBE_ONCHIP_KB, "pure", 0);
+    }
+    if (strcmp(argv[1], "mixed_vit_grow") == 0) {
+        return probe_grow_lifecycle(argv[11], argv[12], 1u, "mixed_vit", 0);
+    }
+    if (strcmp(argv[1], "mixed_vit_fallback") == 0) {
+        return probe_grow_lifecycle(argv[11], argv[12], 1u, "mixed_vit_fb", 1);
+    }
+    if (strcmp(argv[1], "mixed_vit_pair_from_onchip") == 0) {
+        return probe_pair_from_onchip(argv[11], 1024ULL);
     }
     return 3;
 }
@@ -1712,6 +2003,8 @@ class TestP10ContextResidency(unittest.TestCase):
             str(self.fx["pure_pkg"]), str(self.fx["pure_in"]), str(self.fx["pure_exp"]),
             str(self.fx["mixed_pkg"]), str(self.fx["mixed_in"]), str(self.fx["mixed_exp"]),
             str(self.fx["req"]), str(self.fx["mixed_reorder_pkg"]),
+            str(self.fx["pure_vectors"]), str(self.fx["mixed_vit_pkg"]),
+            str(self.fx["mixed_vit_vectors"]),
         ]
         run = _run(cmd, env={**get_tool_env(), "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1"}, timeout=120)
         self.assertEqual(run.returncode, 0, f"runtime case {case} failed:\n{run.stdout}\n{run.stderr}")
@@ -1728,6 +2021,13 @@ class TestP10ContextResidency(unittest.TestCase):
         self._run_runtime_case(exe, "mixed_runtime")
         self._run_runtime_case(exe, "mixed_reorder_reject")
         self._run_runtime_case(exe, "mixed_grow")
+
+    def test_02b_sync_bake_grow_demotion_async_batch_sync_0ulp(self) -> None:
+        exe = self._compile_runtime_probe()
+        self._run_runtime_case(exe, "pure_grow")
+        self._run_runtime_case(exe, "mixed_vit_grow")
+        self._run_runtime_case(exe, "mixed_vit_fallback")
+        self._run_runtime_case(exe, "mixed_vit_pair_from_onchip")
 
     def test_03_et_context_pool_bound_and_churn_0ulp(self) -> None:
         work = _WORK / "et_probe"

@@ -279,17 +279,19 @@ Phase 5 is committed at `0e4b5da`.
   classification metadata only and `pipe_depth > 0` remains deterministically unsupported on ABI
   v3.
 * The runner starts with one workspace root slot (`num_arena_slots() == 1`) and lazily grows
-  bounded per-slot slice views on supported non-kernel paths up to `LITENPU_RUNNER_ASYNC_MAX_SLOTS`
-  (4 in-flight async slots; root workspace BO count unchanged; ONCHIP workspaces may demote to DDR
-  fallback on grow when admitted with fallback enabled, including mixed slot-4 ONCHIP / slot-6 DDR
-  shared-root views). Per-context async remains single-flight (one active in-flight pure-HW
-  single-segment request; non-pure-HW plans use sync fallback in the async slot), while public
-  session `run_async()` can keep multiple pure-HW single-segment requests in flight across distinct
-  arena slots up to its async-slot cap and achieved runner arena slots (deterministic
-  `LITENPU_ERR_BUSY` when exhausted; kernel graph-cache/ONCHIP-layout models may remain
-  depth-1/single-item); concurrency across contexts comes from multiple contexts. Phase 7's kernel
-  batch path additionally uses bounded W=4 per-item slices over grown-in-place workspace roots
-  (root BO count unchanged; warm heap/BO alloc 0) with one group submission/wait per chunk.
+  bounded per-slot slice views up to `LITENPU_RUNNER_ASYNC_MAX_SLOTS` (4 in-flight async slots;
+  root workspace BO count unchanged; ONCHIP workspaces may demote to DDR fallback on grow when
+  admitted with fallback enabled, including mixed slot-4 ONCHIP / slot-6 DDR shared-root views).
+  Per-context async remains single-flight (one active in-flight pure-HW single-segment request;
+  non-pure-HW plans use sync fallback in the async slot), while public session `run_async()` can
+  keep multiple pure-HW single-segment requests in flight across distinct arena slots up to its
+  async-slot cap and achieved runner arena slots (deterministic `LITENPU_ERR_BUSY` when
+  exhausted; kernel graph-cache and ONCHIP/mixed shared-root models use independent per-slot
+  template slices and graph handles per distinct template window, with memory-tight growth
+  achieving fewer slices deterministically); concurrency across contexts comes from multiple
+  contexts. Phase 7's kernel batch path additionally uses bounded up-to-W=4 per-item slices over
+  grown-in-place workspace roots (root BO count unchanged; warm heap/BO alloc 0; memory-tight
+  2-item batches grow only 2 slices) with one group submission/wait per chunk.
 * ONCHIP limitations remain explicit: pure all-ONCHIP and all-DDR graphs keep the canonical
   6-slot plan, while mixed graphs place the pure-HW subset that fits ONCHIP capacity in slot 4 and
   all remaining arena roots plus host scratch in the optional DDR sibling slot 6
