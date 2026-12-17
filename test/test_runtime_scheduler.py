@@ -446,6 +446,7 @@ LITENPU_STATIC_ASSERT(sizeof(litenpu_hw_tile_desc_t) == 64u, probe_desc_64);
 #define PROBE_MARKER_TIMEOUT                540u
 #define PROBE_MARKER_WATCHDOG_0             560u
 #define PROBE_MARKER_WATCHDOG_1             561u
+#define PROBE_MARKER_WATCHDOG_2             562u
 #define PROBE_MARKER_RESET_BASE             580u
 #define PROBE_MARKER_DEFERRED_RESET         590u
 #define PROBE_MARKER_FAULT_BASE             800u
@@ -3220,6 +3221,7 @@ static int test_timeout_watchdog_progress_stall(void)
     litenpu_device_cfg_t cfg;
     litenpu_fence_t fence;
     litenpu_sched_stats_t ss;
+    litenpu_device_stats_t ds;
     int rc;
 
     litenpu_device_cfg_init_default(&cfg);
@@ -3247,6 +3249,14 @@ static int test_timeout_watchdog_progress_stall(void)
     CHECK_EQ_U32(ss.cores[0].dma_timeout_count, 0u, "progressing no dma timeout");
     CHECK_EQ_U32(ss.cores[0].reset_epoch, 0u, "progressing epoch stable");
     CHECK_EQ_U32(bo->pin_count, 1u, "progressing retains pin");
+
+    /* Device stats also samples PERF_CYCLES (advancing the fake counter); the
+     * cached watchdog baseline must stay synchronized with that observation so
+     * the stale value cannot masquerade as progress on the stalled check. */
+    CHECK(litenpu_get_device_stats(dev, &ds) == LITENPU_OK, "progressing dev stats");
+    CHECK(ds.total_hw_cycles > 0ULL, "progressing dev stats hw cycles");
+    CHECK_EQ_U32(dev->cores[0].wd_last_perf_cyc, w.fake_perf[0],
+                 "stats syncs cached watchdog perf baseline");
 
     /* Freeze PERF_CYCLES: a job that made progress earlier must still trip the
      * progress-based watchdog once its stall window elapses. */
@@ -3314,6 +3324,67 @@ static int test_wait_irq_wakeup(void)
     return 0;
 }
 
+/* Case 17: Device Stats PERF Advance Then Stalled Wait Reset ----------------------------------- */
+
+static int test_timeout_watchdog_stats_perf_stalled_reset(void)
+{
+    litenpu_device_t *dev = NULL;
+    wrap_ctx_t w;
+    void *inner = NULL;
+    litenpu_bo_t *bo = NULL;
+    litenpu_binding_table_t bt;
+    litenpu_submit_opts_t opts;
+    litenpu_hw_tile_desc_t desc;
+    litenpu_device_cfg_t cfg;
+    litenpu_fence_t fence;
+    litenpu_device_stats_t ds;
+    litenpu_sched_stats_t ss;
+    int rc;
+
+    litenpu_device_cfg_init_default(&cfg);
+    cfg.watchdog_stall_ms = PROBE_WATCHDOG_STALL_MS;
+    CHECK(open_wrap_device(&dev, &w, &inner, PROBE_CORES_ONE,
+                           PROBE_RING_ORDER_PROBE, &cfg) == LITENPU_OK && dev != NULL,
+          "open stats-stall device");
+    wrap_hold_core(&w, 0u, true);
+    CHECK(litenpu_bo_alloc(dev, LITENPU_BO_ARENA, PROBE_BO_BYTES, &bo) == LITENPU_OK,
+          "stats-stall bo alloc");
+    litenpu_binding_init(&bt);
+    CHECK(litenpu_binding_set_bo(&bt, (uint8_t)LITENPU_SPACE_ARENA, bo) == LITENPU_OK,
+          "stats-stall bind bo");
+    litenpu_submit_opts_init_default(&opts);
+    opts.preferred_core = 0u;
+    probe_make_marker_nop(&desc, PROBE_MARKER_WATCHDOG_2);
+    rc = litenpu_submit_descs(dev, &desc, 1u, &bt, &opts, &fence);
+    CHECK(rc == LITENPU_OK, "stats-stall submit");
+
+    /* Stats read advances PERF_CYCLES outside the wait path; cached baseline
+     * must follow it rather than stay stale at the submit snapshot. */
+    CHECK(litenpu_get_device_stats(dev, &ds) == LITENPU_OK, "stats-stall dev stats");
+    CHECK_EQ_U32(ds.active_jobs, 1u, "stats-stall active job");
+    CHECK_EQ_U32(ds.watchdog_resets, 0u, "stats-stall no reset yet");
+    CHECK_EQ_U32(dev->cores[0].wd_last_perf_cyc, w.fake_perf[0],
+                 "stats-stall baseline synchronized");
+
+    /* Stall the core: wait past watchdog_stall_ms must reset it even though the
+     * last PERF observation (stats) was newer than the submit baseline. */
+    w.progressing_mask &= ~1u;
+    CHECK_EQ_I32(litenpu_wait(dev, fence, PROBE_WATCHDOG_TIMEOUT_MS),
+                 LITENPU_ERR_HAL_TIMEOUT, "stats-stall wait timeout");
+    CHECK(litenpu_get_sched_stats(dev, &ss) == LITENPU_OK, "stats-stall sched stats");
+    CHECK(litenpu_get_device_stats(dev, &ds) == LITENPU_OK, "stats-stall post dev stats");
+    CHECK_EQ_U32(ds.watchdog_resets, 1u, "stats-stall device watchdog reset");
+    CHECK_EQ_U32(ss.total_watchdog_resets, 1u, "stats-stall total watchdog reset");
+    CHECK_EQ_U32(ss.cores[0].watchdog_resets, 1u, "stats-stall core watchdog reset");
+    CHECK_EQ_U32(ss.cores[0].reset_epoch, 1u, "stats-stall epoch increment");
+    CHECK_EQ_U32(bo->pin_count, 0u, "stats-stall reset unpins bo");
+    CHECK(litenpu_bo_free(dev, bo) == LITENPU_OK, "stats-stall free bo");
+    CHECK_EQ_I32(litenpu_poll(dev, fence), LITENPU_ERR_HAL_TIMEOUT,
+                 "stats-stall poll returns timeout");
+    close_wrap_device(dev, inner);
+    return 0;
+}
+
 /* Probe Case Table & Dispatcher ---------------------------------------------------------------- */
 
 typedef struct {
@@ -3337,6 +3408,7 @@ static const probe_case_t g_cases[] = {
     { "fence_outcome_retention_reuse",  test_fence_outcome_retention_and_reuse },
     { "placement_cap_edges",            test_placement_cap_edges },
     { "watchdog_progress_stall",        test_timeout_watchdog_progress_stall },
+    { "watchdog_stats_stall",           test_timeout_watchdog_stats_perf_stalled_reset },
     { "wait_irq_wakeup",                test_wait_irq_wakeup }
 };
 
@@ -3419,6 +3491,9 @@ class TestRuntimeScheduler(unittest.TestCase):
 
     def test_16_wait_irq_wakeup(self) -> None:
         _run_probe_case("wait_irq_wakeup")
+
+    def test_17_watchdog_stats_perf_then_stall(self) -> None:
+        _run_probe_case("watchdog_stats_stall")
 
 
 if __name__ == "__main__":
