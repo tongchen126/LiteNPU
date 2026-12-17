@@ -1304,8 +1304,9 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
 - Device `1 * 9,184 = 9,184 B`; BO metadata `1 * 64 * 80 = 5,120 B`; job/fence
   `1 * 32 * 48 = 1,536 B`; delegates `1 * 64 = 64 B`.
 - Models `2 * 3,840 = 7,680 B` (pool slot span `LITENPU_POOL_MODEL_SLOT_BYTES = 3,840`; actual
-  `sizeof(litenpu_model_t) = 3,792 B` embeds `litenpu_rt_model_t` 3,728 B including 16 static IO
-  records, 16 static slot metadata records, and the optional shared baked-template pointer/slot).
+  `sizeof(litenpu_model_t) = 3,800 B` embeds `litenpu_rt_model_t` 3,736 B including 16 static IO
+  records, 16 static slot metadata records, admission free-byte snapshot, and the optional shared
+  baked-template pointer/slot).
 - Sessions `4 * 18,432 = 73,728 B` on the bare-metal profile (`LITENPU_POOL_SESSION_SLOT_BYTES =
   18,432`; actual bare-metal `sizeof(litenpu_session_t) = 17,856 B` includes `shape_cache[8]` and
   `static_async_slots[2]`; async-slot capacity is 2 bare-metal / 4 without host allocator / 8 with
@@ -1418,10 +1419,11 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
 - Workspace template/scratch copy requires `templates_bytes` (or `cfg.scratch_bytes` if non-zero);
   caller `static_scratch_buf` must supply at least that size or init fails
   `LITENPU_ERR_ARENA_TOO_SMALL`. Runner workspaces use explicit descriptor storage / model-shared
-  baked templates and request only `LITENPU_RUNNER_SCRATCH_MIN_BYTES` (`64 B`) of scratch for
-  optional cache/async state; the bare-metal runner static scratch pool is `20,480 B` per runner.
-  Caller `static_arena_buf` for a runner therefore only needs enough capacity for that runner's
-  optional cache/async state (full multi-slot capacity uses the 20,480 B static pool block).
+  baked templates and request their exact per-runner IO/liveness cache + multi-slot async state
+  layout (`litenpu_runner_required_scratch_bytes(rt)`, worst-case bounded by the `20,480 B`
+  bare-metal static scratch pool block; model templates are never counted in runner scratch).
+  Caller `static_arena_buf` for a runner must supply that cache/async span; the bare-metal
+  runner static scratch pool provides `20,480 B` per runner for full multi-slot capacity.
 
 **Workspace copies / `pipe_depth`.** `compiler/layout_normalize.py` emits `copies = 1` for every
 `lp_buffer_slot_t`; `compiler/plan_builder.py` emits `pipe_depth = 0` / `max_pipe_depth = 0`;
@@ -1457,8 +1459,9 @@ model-shared pools are 512 descriptors (32,768 B) each (4 baked runner blocks, 4
 2 model-shared template blocks), with 20,480 B per-runner scratch for cache/async state. Plans with
 `desc_need > 512` require caller `static_desc_buf` (`static_desc_cap >= desc_need`) with hardware
 baking enabled; non-baked no-host execution remains capped at 512 descriptors by the static stream
-pool. `static_arena_buf` is only needed for optional runner cache/async state (`>= 64 B`; full
-multi-slot capacity uses the static pool block).
+pool. `static_arena_buf` supplies the runner cache/async state span returned by
+`litenpu_runner_required_scratch_bytes(rt)` (worst case <= 20,480 B; full multi-slot capacity
+uses the static pool block).
 
 **Worst-case numeric worksheet (`pkg_main.bin` fixture, `copies = 1`, `pipe_depth = 0`).**
 Package 8,128 B, 6 slots (INPUT 64, WEIGHTS 1536, EPILOGUE 576, CONSTANTS 4864, ARENA 128,
@@ -1466,8 +1469,8 @@ OUTPUT 64), `templates_bytes = 192` (3 descriptors), `reloc_count = 12` (192 B),
 `model_loader_req = 6,976 + 192 + 192 = 7,360 B`;
 `model_bo_req = PAD64(1536) + PAD64(576) + PAD64(4864) = 6,976 B` (3 model BOs);
 `workspace_req = PAD64(64) + PAD64(128) + PAD64(64) = 256 B` (3 workspace BOs); descriptors
-`3 <= 512` fit the model-shared template slot (`32,768 B`) with scratch used only for optional
-cache/async state (`192 B << 20,480 B`). This matches the measured `RT2_ADMISSION` metrics
+`3 <= 512` fit the model-shared template slot (`32,768 B`) with runner scratch sized only for
+per-runner cache/async state (well within the `20,480 B` static pool block). This matches the measured `RT2_ADMISSION` metrics
 (`model_req=6976 loader_req=7360 ws_req=256 model_bos=3 ws_bos=3 slots=6`). BO-pool usage is
 3 model BOs + 3 workspace BOs = 6 of 64 slots; the 65,536 B default ring fits the 256 KiB
 bare-metal default arena. At theoretical maxima, a 4,096-descriptor / 262,144 B plan exceeds the
