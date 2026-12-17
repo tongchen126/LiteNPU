@@ -2515,8 +2515,11 @@ int litenpu_rt_workspace_build_binding_table_ex(
         if (space == (uint8_t)LP_HWD_SPACE_ONCHIP) {
             rc = litenpu_binding_set_bo(bt_out, space, bo);
         } else {
+            bool no_pin = (overrides != NULL &&
+                           i < 32u &&
+                           (overrides->no_pin_mask & (1u << i)) != 0u);
             rc = litenpu_binding_set_addr(bt_out, space, base_addr);
-            if (rc == LITENPU_OK) {
+            if (rc == LITENPU_OK && !no_pin) {
                 bt_out->bo_refs[space] = bo;
             }
         }

@@ -1058,7 +1058,7 @@ static int sess_run_locked(
 
     for (i = 0u; i < num_in; ++i) {
         rc = sess_prepare_input_binding(
-            sess, i, &inputs[i], &static_bump_off, &run_ins[i], &in_res[i]);
+            sess, i, &inputs[i], false, &static_bump_off, &run_ins[i], &in_res[i]);
         if (rc != LITENPU_OK) {
             goto done;
         }
@@ -1066,7 +1066,7 @@ static int sess_run_locked(
 
     for (i = 0u; i < num_out; ++i) {
         rc = sess_prepare_output_binding(
-            sess, i, &outputs[i], false, &static_bump_off, &run_outs[i], &out_res[i]);
+            sess, i, &outputs[i], false, false, &static_bump_off, &run_outs[i], &out_res[i]);
         if (rc != LITENPU_OK) {
             goto done;
         }
@@ -1170,6 +1170,7 @@ static int sess_run_async_locked(
     uint32_t                     flags,
     bool                         prepare_only,
     bool                         batch_mode,
+    bool                         share_reusable_staging,
     uint32_t                     batch_idx,
     litenpu_async_handle_t      *handle_out,
     sess_async_slot_t          **slot_out)
@@ -1196,16 +1197,6 @@ static int sess_run_async_locked(
     if (num_in != sess->model->num_inputs || num_out != sess->model->num_outputs) {
         sess_set_error(sess, "Input/output tensor count mismatch", LITENPU_ERR_INVALID_ARG);
         return LITENPU_ERR_INVALID_ARG;
-    }
-    if (!batch_mode) {
-        for (i = 0u; i < sess->async_slot_cap; ++i) {
-            const sess_async_slot_t *as = &sess->async_slots[i];
-            if (as->in_use && !as->is_sync_fallback && !as->failed_cleanup &&
-                as->runner_req.active) {
-                sess_set_error(sess, "Session already has an in-flight async request", LITENPU_ERR_BUSY);
-                return LITENPU_ERR_BUSY;
-            }
-        }
     }
 
     for (i = 0u; i < sess->async_slot_cap; ++i) {
@@ -1367,7 +1358,8 @@ static int sess_run_async_locked(
 
     for (i = 0u; i < num_in; ++i) {
         rc = sess_prepare_input_binding(
-            sess, i, &inputs[i], &static_bump_off, &run_ins[i], &slot->ins[i]);
+            sess, i, &inputs[i], share_reusable_staging,
+            &static_bump_off, &run_ins[i], &slot->ins[i]);
         if (rc == LITENPU_OK && batch_mode) {
             rc = sess_batch_rebind_input_staging(sess, &slot->ins[i], &run_ins[i]);
             if (rc == LITENPU_OK) {
@@ -1385,7 +1377,8 @@ static int sess_run_async_locked(
 
     for (i = 0u; i < num_out; ++i) {
         rc = sess_prepare_output_binding(
-            sess, i, &outputs[i], true, &static_bump_off, &run_outs[i], &slot->outs[i]);
+            sess, i, &outputs[i], true, share_reusable_staging,
+            &static_bump_off, &run_outs[i], &slot->outs[i]);
         if (rc == LITENPU_OK && batch_mode) {
             rc = sess_batch_rebind_output_staging(sess, &slot->outs[i], &run_outs[i]);
             if (rc == LITENPU_OK) {
@@ -1462,6 +1455,7 @@ static int sess_run_async_impl(
     uint32_t                     num_out,
     uint32_t                     flags,
     bool                         prepare_only,
+    bool                         share_reusable_staging,
     litenpu_async_handle_t      *handle_out,
     sess_async_slot_t          **slot_out)
 {
@@ -1481,7 +1475,7 @@ static int sess_run_async_impl(
 
     rc = sess_run_async_locked(
         sess, inputs, num_in, outputs, num_out, flags, prepare_only,
-        false, 0u, handle_out, slot_out);
+        false, share_reusable_staging, 0u, handle_out, slot_out);
     sess_unlock_session(sess);
     return rc;
 }
@@ -1503,7 +1497,8 @@ int litenpu_session_run_async(
         return LITENPU_ERR_NULL_PTR;
     }
     rc = sess_run_async_impl(
-        sess, inputs, num_in, outputs, num_out, 0u, false, handle_out, NULL);
+        sess, inputs, num_in, outputs, num_out, 0u, false, false,
+        handle_out, NULL);
     return rc;
 }
 
@@ -1907,6 +1902,18 @@ int litenpu_session_run_batch(
                             kops->submit_batch_ext != NULL &&
                             kops->wait_fence_ext != NULL);
     if (litenpu_runner_is_pure_hw_single_seg(sess->runner)) {
+        if (!has_kernel_batch_api) {
+            uint32_t want = num_items;
+            if (want > sess->async_slot_cap) {
+                want = sess->async_slot_cap;
+            }
+            if (want > (uint32_t)LITENPU_SESSION_MAX_ASYNC_SLOTS) {
+                want = (uint32_t)LITENPU_SESSION_MAX_ASYNC_SLOTS;
+            }
+            if (want > 1u) {
+                (void)litenpu_runner_ensure_arena_slots(sess->runner, want);
+            }
+        }
         W = litenpu_runner_num_arena_slots(sess->runner);
         if (has_kernel_batch_api) {
             W = litenpu_runner_batch_capacity(sess->runner);
@@ -1966,7 +1973,7 @@ int litenpu_session_run_batch(
                 }
                 rc = sess_run_async_locked(
                     sess, it->inputs, it->num_in, it->outputs, it->num_out,
-                    run_flags, true, use_batch_api,
+                    run_flags, true, use_batch_api, false,
                     use_batch_api ? c : 0u,
                     &handles[c], &batch_slots[c]);
                 if (rc != LITENPU_OK) {
@@ -2139,6 +2146,7 @@ int litenpu_session_run_batch(
                 items[k].num_out,
                 run_flags,
                 false,
+                true,
                 &handles[tail],
                 NULL
             );

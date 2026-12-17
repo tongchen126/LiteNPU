@@ -1372,7 +1372,9 @@ int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
 
     if (bo->is_subview != 0u) {
         litenpu_bo_t *root = bo->parent;
-        if (bo->pin_count > 0u || (root != NULL && root->pin_count > 0u)) {
+        if (bo->pin_count > 0u ||
+            (root != NULL && root->pin_count > 0u &&
+             bo->reserved != (uint8_t)LITENPU_BO_TAG_SESSION_SUBVIEW)) {
             litenpu_dev_unlock(dev);
             return LITENPU_ERR_BUSY;
         }

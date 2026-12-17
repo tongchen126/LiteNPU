@@ -75,6 +75,10 @@ typedef struct {
      * to `[slot_offsets[slot], slot_offsets[slot] + bo->size_bytes)`). */
     uint64_t      slot_offsets[LITENPU_RT_MAX_SLOTS];
     uint32_t      skip_sync_mask;
+    /* Slots whose override BO is an internal/synthetic slice view (not a
+     * device-pool-owned BO): binding tables use raw-address bindings without
+     * scheduler BO pin refs. Caller-owned/device BO overrides keep pin refs. */
+    uint32_t      no_pin_mask;
 } litenpu_rt_slot_overrides_t;
 
 /* Per-Slot Runtime Metadata & BO Ownership ----------------------------------------------------- */
