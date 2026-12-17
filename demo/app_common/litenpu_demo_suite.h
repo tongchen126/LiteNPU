@@ -44,7 +44,8 @@ typedef struct {
     uint64_t total_padded_ops;      /* Total tile-padded ops executed by hardware TileEngine */
     uint64_t total_hw_cycles;       /* Cumulative hardware active cycles across all cores */
     uint64_t total_stall_cycles;    /* Cumulative hardware DMA/memory stall cycles across all cores */
-    uint64_t elapsed_us;            /* Cumulative hardware execution wall-clock microseconds */
+    uint64_t elapsed_us;            /* Cumulative inference-only wall-clock us (submit+wait/run;
+                                       excludes load, context lifecycle, view binding, verify, stats) */
     uint32_t measured_gops_x100;    /* Fixed-point `logical GOPS * 100` (`logical_ops / (elapsed_us * 10)`) */
     uint32_t padded_gops_x100;      /* Fixed-point `padded GOPS * 100` (`padded_ops / (elapsed_us * 10)`) */
     uint32_t stall_pct_x10;         /* Fixed-point `stall % * 10` (`stall_cycles * 1000 / hw_cycles`) */
