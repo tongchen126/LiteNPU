@@ -705,6 +705,7 @@ void litenpu_close(litenpu_device_t *dev)
             }
         }
     }
+    dev->bo_epoch += 1u;
 
     ops       = dev->ops;
     bctx      = dev->bctx;
@@ -899,6 +900,7 @@ static litenpu_bo_t *alloc_bo_slot_locked(litenpu_device_t *dev)
                     bo->slot_index = (uint16_t)i;
                     bo->generation = gen;
                     bo->in_use     = 1u;
+                    dev->bo_epoch += 1u;
                     return bo;
                 }
             }
@@ -935,6 +937,7 @@ static litenpu_bo_t *alloc_bo_slot_locked(litenpu_device_t *dev)
             }
             slots[0].in_use     = 1u;
             slots[0].generation = 1u;
+            dev->bo_epoch += 1u;
             return &slots[0];
         }
         return NULL;
@@ -951,6 +954,7 @@ static litenpu_bo_t *alloc_bo_slot_locked(litenpu_device_t *dev)
             bo->slot_index = (uint16_t)i;
             bo->generation = gen;
             bo->in_use     = 1u;
+            dev->bo_epoch += 1u;
             return bo;
         }
     }
@@ -1382,6 +1386,7 @@ int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
             bo->slot_index = saved_idx;
             bo->generation = saved_gen;
         }
+        dev->bo_epoch += 1u;
         litenpu_dev_unlock(dev);
         return LITENPU_OK;
     }
@@ -1404,6 +1409,7 @@ int litenpu_bo_free(litenpu_device_t *dev, litenpu_bo_t *bo)
         bo->slot_index = saved_idx;
         bo->generation = saved_gen;
     }
+    dev->bo_epoch += 1u;
 
     /* Rewind on-chip bump pointer to remaining high-water mark (0 when active count == 0). */
     if (saved_space == (uint8_t)LITENPU_SPACE_ONCHIP && saved_core < dev->num_cores) {
@@ -1614,6 +1620,7 @@ int litenpu_onchip_reset(litenpu_device_t *dev, uint32_t core_id)
             }
         }
     }
+    dev->bo_epoch += 1u;
     litenpu_dev_unlock(dev);
     return LITENPU_OK;
 }

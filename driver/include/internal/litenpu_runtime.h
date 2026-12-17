@@ -166,6 +166,7 @@ typedef struct litenpu_rt_workspace {
     uint32_t            core_id;            /* Affinity-bound selected core */
     litenpu_core_caps_t caps;               /* Selected core capabilities */
     uint32_t            slot_count;         /* Mirrors `model->slot_count` */
+    uint32_t            bo_epoch_seen;      /* Device BO mutation epoch of last full stale scan */
     uint64_t            required_bytes;     /* Sum of aligned workspace-owned BOs (device + on-chip) */
     uint64_t            available_bytes;    /* Device `mem_free_bytes` at admission */
     uint64_t            onchip_required_bytes;  /* Per-context per-core ONCHIP requirement */
@@ -179,6 +180,8 @@ typedef struct litenpu_rt_workspace {
     size_t              scratch_bytes;      /* Scratch capacity */
     size_t              scratch_required_bytes;
     bool                scratch_heap_allocated;
+    bool                bo_epoch_valid;     /* `bo_epoch_seen` holds a completed scan epoch */
+    bool                stale_latched;      /* Stale workspace latched until reinit/grow */
     lp_load_diag_t      diag;               /* Last admission/operation diagnostic */
     litenpu_rt_slot_t   slots_static[LITENPU_RT_MAX_SLOTS];
     litenpu_rt_slot_t  *slots_dyn;
