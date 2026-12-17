@@ -2779,26 +2779,24 @@ static int runner_get_templates(
                 (const uint8_t *)runner->stream_desc_buf,
                 stream_cap, tbytes)) {
             runner->stream_len = tbytes;
-            *ptr_out = (const uint8_t *)runner->stream_desc_buf;
-            *len_out = tbytes;
-            return LITENPU_OK;
+        } else {
+            runner_cache_template_invalidate(runner);
+            rc = runner_relocate_templates_to(
+                runner, overrides,
+                (uint8_t *)runner->stream_desc_buf,
+                stream_cap,
+                &runner->stream_len);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+            if (runner->stream_len != tbytes) {
+                return LITENPU_ERR_BAD_PLAN;
+            }
+            runner_cache_template_store(
+                runner, overrides,
+                (const uint8_t *)runner->stream_desc_buf,
+                stream_cap, tbytes);
         }
-        runner_cache_template_invalidate(runner);
-        rc = runner_relocate_templates_to(
-            runner, overrides,
-            (uint8_t *)runner->stream_desc_buf,
-            stream_cap,
-            &runner->stream_len);
-        if (rc != LITENPU_OK) {
-            return rc;
-        }
-        if (runner->stream_len != tbytes) {
-            return LITENPU_ERR_BAD_PLAN;
-        }
-        runner_cache_template_store(
-            runner, overrides,
-            (const uint8_t *)runner->stream_desc_buf,
-            stream_cap, tbytes);
     }
     *ptr_out = (const uint8_t *)runner->stream_desc_buf;
     *len_out = runner->stream_len;
