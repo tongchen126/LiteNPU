@@ -22,6 +22,8 @@
 
 #define LITENPU_ORT_STACK_IO 16u
 #define LITENPU_ORT_ERR_CAP  256u
+/* Bound idle pooled contexts retained per kernel; excess slots are reclaimed on return. */
+#define LITENPU_ORT_MAX_IDLE_SLOTS 4u
 
 typedef struct litenpu_ort_out_shape {
     int64_t dims[4];
@@ -34,6 +36,7 @@ typedef struct litenpu_ort_ctx_slot {
     litenpu_tensor_view_t    *out_views;
     bool                      in_use;
     struct litenpu_ort_ctx_slot *next;
+    struct litenpu_ort_ctx_slot *prev;
     struct litenpu_ort_ctx_slot *next_free;
 } litenpu_ort_ctx_slot_t;
 
@@ -55,6 +58,8 @@ struct litenpu_ort_kernel {
     uint32_t                   waiters;
     litenpu_ort_ctx_slot_t    *slots;
     litenpu_ort_ctx_slot_t    *free_slots;
+    uint32_t                   idle_slots;
+    uint32_t                   pending_cleanups;
     litenpu_ort_out_shape_t   *out_shapes;
     litenpu_io_info_t         *in_infos;
     litenpu_io_info_t         *out_infos;
@@ -472,6 +477,36 @@ fail_alloc:
     return rc;
 }
 
+static void ort_destroy_slot_chain(litenpu_ort_ctx_slot_t *slot)
+{
+    while (slot != NULL) {
+        litenpu_ort_ctx_slot_t *nxt = slot->next_free;
+        if (slot->ctx != NULL) {
+            litenpu_context_destroy(slot->ctx);
+        }
+        free(slot->in_views);
+        free(slot->out_views);
+        free(slot);
+        slot = nxt;
+    }
+}
+
+static void ort_unlink_slot_locked(
+    litenpu_ort_kernel_t   *kernel,
+    litenpu_ort_ctx_slot_t *slot)
+{
+    if (slot->prev != NULL) {
+        slot->prev->next = slot->next;
+    } else if (kernel->slots == slot) {
+        kernel->slots = slot->next;
+    }
+    if (slot->next != NULL) {
+        slot->next->prev = slot->prev;
+    }
+    slot->next = NULL;
+    slot->prev = NULL;
+}
+
 static litenpu_ort_ctx_slot_t *ort_checkout_slot(
     litenpu_ort_kernel_t *kernel,
     int                  *rc_out,
@@ -501,6 +536,9 @@ static litenpu_ort_ctx_slot_t *ort_checkout_slot(
         slot = kernel->free_slots;
         kernel->free_slots = slot->next_free;
         slot->next_free = NULL;
+        if (kernel->idle_slots > 0u) {
+            kernel->idle_slots -= 1u;
+        }
         slot->in_use = true;
         kernel->active_computes += 1u;
         pthread_mutex_unlock(&kernel->mu);
@@ -518,6 +556,10 @@ static litenpu_ort_ctx_slot_t *ort_checkout_slot(
         return NULL;
     }
     slot->next = kernel->slots;
+    slot->prev = NULL;
+    if (kernel->slots != NULL) {
+        kernel->slots->prev = slot;
+    }
     kernel->slots = slot;
     slot->next_free = NULL;
     slot->in_use = true;
@@ -531,6 +573,8 @@ static void ort_return_slot(
     litenpu_ort_ctx_slot_t  *slot,
     const char              *err_msg)
 {
+    litenpu_ort_ctx_slot_t *victims = NULL;
+
     pthread_mutex_lock(&kernel->mu);
     slot->in_use = false;
     if (err_msg != NULL) {
@@ -541,12 +585,44 @@ static void ort_return_slot(
     if (kernel->active_computes > 0u) {
         kernel->active_computes -= 1u;
     }
+    /* Trim older idle slots before retaining this one; active computes are never
+     * in the free list and never reclaimed. */
+    while (kernel->idle_slots >= LITENPU_ORT_MAX_IDLE_SLOTS &&
+           kernel->free_slots != NULL) {
+        litenpu_ort_ctx_slot_t *victim = kernel->free_slots;
+        kernel->free_slots = victim->next_free;
+        if (kernel->idle_slots > 0u) {
+            kernel->idle_slots -= 1u;
+        }
+        victim->next_free = NULL;
+        ort_unlink_slot_locked(kernel, victim);
+        victim->next_free = victims;
+        victims = victim;
+    }
     slot->next_free = kernel->free_slots;
     kernel->free_slots = slot;
-    if (kernel->active_computes == 0u && kernel->waiters > 0u && kernel->cond_init) {
+    kernel->idle_slots += 1u;
+    if (victims != NULL) {
+        kernel->pending_cleanups += 1u;
+    } else if (kernel->active_computes == 0u &&
+               kernel->pending_cleanups == 0u &&
+               kernel->waiters > 0u && kernel->cond_init) {
         pthread_cond_broadcast(&kernel->cond);
     }
     pthread_mutex_unlock(&kernel->mu);
+
+    if (victims != NULL) {
+        ort_destroy_slot_chain(victims);
+        pthread_mutex_lock(&kernel->mu);
+        if (kernel->pending_cleanups > 0u) {
+            kernel->pending_cleanups -= 1u;
+        }
+        if (kernel->active_computes == 0u && kernel->pending_cleanups == 0u &&
+            kernel->waiters > 0u && kernel->cond_init) {
+            pthread_cond_broadcast(&kernel->cond);
+        }
+        pthread_mutex_unlock(&kernel->mu);
+    }
 }
 
 static int ort_run_in_slot(
@@ -777,10 +853,12 @@ static int ort_kernel_create_internal(
         goto fail;
     }
     slot->next = NULL;
+    slot->prev = NULL;
     slot->next_free = NULL;
     slot->in_use = false;
     k->slots = slot;
     k->free_slots = slot;
+    k->idle_slots = 1u;
     *kernel_out = k;
     return LITENPU_OK;
 
@@ -883,9 +961,11 @@ void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel)
     if (kernel->mu_init) {
         pthread_mutex_lock(&kernel->mu);
         kernel->shutting_down = true;
-        if (kernel->cond_init && kernel->active_computes > 0u) {
+        if (kernel->cond_init &&
+            (kernel->active_computes > 0u || kernel->pending_cleanups > 0u)) {
             kernel->waiters += 1u;
-            while (kernel->active_computes > 0u) {
+            while (kernel->active_computes > 0u ||
+                   kernel->pending_cleanups > 0u) {
                 (void)pthread_cond_wait(&kernel->cond, &kernel->mu);
             }
             kernel->waiters -= 1u;
@@ -893,11 +973,13 @@ void litenpu_ort_custom_op_destroy(litenpu_ort_kernel_t *kernel)
         slot = kernel->slots;
         kernel->slots = NULL;
         kernel->free_slots = NULL;
+        kernel->idle_slots = 0u;
         pthread_mutex_unlock(&kernel->mu);
     } else {
         slot = kernel->slots;
         kernel->slots = NULL;
         kernel->free_slots = NULL;
+        kernel->idle_slots = 0u;
     }
     while (slot != NULL) {
         litenpu_ort_ctx_slot_t *nxt = slot->next;

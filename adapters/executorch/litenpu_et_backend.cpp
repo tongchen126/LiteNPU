@@ -552,17 +552,26 @@ uint32_t allocate_handle_id() noexcept
 
 /*
  * Per-thread context cache. Each entry binds one calling thread to one lazily-created
- * `litenpu_context_t` for a specific handle generation. Entries are indexed by a small
- * fixed hash table keyed on (handle pointer, unique handle_id) so lookup is O(1) instead
- * of scanning all 16 slots; the entry's `next` field forms a per-bucket chain for rare
- * collisions. The cache is deliberately POD (zero-initialized TLS, no destructor/atexit
- * dependency) so RV32IMA `-fno-threadsafe-statics` builds stay light; contexts are
- * destroyed by the owning handle.
+ * or reused `litenpu_context_t` for a specific handle generation. Entries are indexed by
+ * a small fixed hash table keyed on (handle pointer, unique handle_id) so lookup is O(1)
+ * instead of scanning all slots; the entry's `next` field forms a per-bucket chain for
+ * rare collisions. The cache is deliberately POD (zero-initialized TLS, no destructor/atexit
+ * dependency) so RV32IMA `-fno-threadsafe-statics` builds stay light.
+ *
+ * Context reclamation is handle-owned and bounded by `kMaxRetainedContexts`. Every
+ * ContextRecord carries an atomic packed state (owner token + active lease count +
+ * async-in-flight bit); fast-path execute acquires a lease lock-free, and a record is
+ * only eligible for eviction/reuse when its lease count and async bit are zero. A stale
+ * TLS entry is validated by token before use and simply falls back to the handle's idle
+ * pool. Records and their view buffers remain owned by the handle until destroy(), so a
+ * stale TLS entry can never dereference freed record memory (callers join worker threads
+ * before destroy, per the adapter lifetime contract).
  */
 struct ThreadContextEntry {
     const BackendHandle *handle;
     uint32_t             handle_id;
     ContextRecord       *rec;
+    uint32_t             token;
     uint32_t             next; /* index + 1 of next entry in bucket chain; 0 = end */
 };
 
@@ -574,6 +583,12 @@ struct ThreadContextCache {
 
 thread_local ThreadContextCache g_thread_context_cache;
 
+constexpr uint32_t kRecordTokenMask = 0x00FFFFFFu;
+constexpr uint32_t kRecordTokenShift = 8u;
+constexpr uint32_t kRecordAsyncBit = 1u;
+constexpr uint32_t kRecordLeaseStep = 2u;
+constexpr uint32_t kRecordLeaseMax = 0x7Fu;
+
 uint32_t thread_context_bucket(const BackendHandle *handle, uint32_t handle_id) noexcept
 {
     const uint64_t bits = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
@@ -582,6 +597,118 @@ uint32_t thread_context_bucket(const BackendHandle *handle, uint32_t handle_id) 
     x *= 0xFF51AFD7ED558CCDULL;
     x ^= x >> 33;
     return static_cast<uint32_t>(x & (static_cast<uint64_t>(kTlsCacheBuckets) - 1u));
+}
+
+bool record_try_lease_token(ContextRecord *rec, uint32_t token) noexcept
+{
+    if (rec == nullptr || token == 0u) {
+        return false;
+    }
+    for (;;) {
+        uint32_t s = __atomic_load_n(&rec->state, __ATOMIC_ACQUIRE);
+        if ((s >> kRecordTokenShift) != token) {
+            return false;
+        }
+        const uint32_t low = s & 0xFFu;
+        const uint32_t leases = (low >> 1) & kRecordLeaseMax;
+        if (leases >= kRecordLeaseMax) {
+            return false;
+        }
+        const uint32_t next =
+            (s & 0xFFFFFF00u) | (((leases + 1u) << 1) | (low & kRecordAsyncBit));
+        if (__atomic_compare_exchange_n(
+                &rec->state, &s, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return true;
+        }
+    }
+}
+
+bool record_lease_current_locked(ContextRecord *rec, uint32_t *token_out) noexcept
+{
+    if (rec == nullptr) {
+        return false;
+    }
+    for (;;) {
+        uint32_t s = __atomic_load_n(&rec->state, __ATOMIC_ACQUIRE);
+        const uint32_t token = s >> kRecordTokenShift;
+        if (token == 0u) {
+            return false;
+        }
+        const uint32_t low = s & 0xFFu;
+        const uint32_t leases = (low >> 1) & kRecordLeaseMax;
+        if (leases >= kRecordLeaseMax) {
+            return false;
+        }
+        const uint32_t next =
+            (s & 0xFFFFFF00u) | (((leases + 1u) << 1) | (low & kRecordAsyncBit));
+        if (__atomic_compare_exchange_n(
+                &rec->state, &s, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            if (token_out != nullptr) {
+                *token_out = token;
+            }
+            return true;
+        }
+    }
+}
+
+void record_release_lease(ContextRecord *rec) noexcept
+{
+    if (rec != nullptr) {
+        (void)__atomic_fetch_sub(&rec->state, kRecordLeaseStep, __ATOMIC_ACQ_REL);
+    }
+}
+
+void record_set_async(ContextRecord *rec, bool inflight) noexcept
+{
+    if (rec == nullptr) {
+        return;
+    }
+    for (;;) {
+        uint32_t s = __atomic_load_n(&rec->state, __ATOMIC_ACQUIRE);
+        const uint32_t next = inflight ? (s | kRecordAsyncBit) : (s & ~kRecordAsyncBit);
+        if (next == s) {
+            return;
+        }
+        if (__atomic_compare_exchange_n(
+                &rec->state, &s, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+}
+
+uint32_t record_assign_new_token_locked(BackendHandle *handle,
+                                        ContextRecord *rec,
+                                        uintptr_t thread_tag) noexcept
+{
+    for (;;) {
+        uint32_t s = __atomic_load_n(&rec->state, __ATOMIC_ACQUIRE);
+        if ((s & 0xFFu) != 0u) {
+            return 0u; /* active lease or async request: not evictable */
+        }
+        uint32_t tok = handle->next_context_token & kRecordTokenMask;
+        if (tok == 0u) {
+            tok = 1u;
+        }
+        uint32_t next_tok = (tok + 1u) & kRecordTokenMask;
+        if (next_tok == 0u) {
+            next_tok = 1u;
+        }
+        handle->next_context_token = next_tok;
+        const uint32_t next = tok << kRecordTokenShift;
+        if (__atomic_compare_exchange_n(
+                &rec->state, &s, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            rec->owner_thread_tag = thread_tag;
+            return tok;
+        }
+        if ((s & 0xFFu) != 0u) {
+            return 0u;
+        }
+    }
+}
+
+uintptr_t current_thread_tag() noexcept
+{
+    return reinterpret_cast<uintptr_t>(&g_thread_context_cache);
 }
 
 void forget_thread_entry(ThreadContextCache &cache, uint32_t slot) noexcept
@@ -603,10 +730,11 @@ void forget_thread_entry(ThreadContextCache &cache, uint32_t slot) noexcept
     e.handle    = nullptr;
     e.handle_id = 0u;
     e.rec       = nullptr;
+    e.token     = 0u;
     e.next      = 0u;
 }
 
-ContextRecord *lookup_thread_context(const BackendHandle *handle) noexcept
+ContextRecord *lookup_thread_context(BackendHandle *handle) noexcept
 {
     if (handle == nullptr) {
         return nullptr;
@@ -616,16 +744,21 @@ ContextRecord *lookup_thread_context(const BackendHandle *handle) noexcept
     const uint32_t bucket = thread_context_bucket(handle, handle_id);
     uint32_t cur = cache.buckets[bucket];
     while (cur != 0u) {
-        const ThreadContextEntry &e = cache.entries[cur - 1u];
+        const uint32_t slot = cur - 1u;
+        const ThreadContextEntry &e = cache.entries[slot];
         if (e.handle == handle && e.handle_id == handle_id && e.rec != nullptr) {
-            return e.rec;
+            if (record_try_lease_token(e.rec, e.token)) {
+                return e.rec;
+            }
+            forget_thread_entry(cache, slot);
+            return nullptr;
         }
         cur = e.next;
     }
     return nullptr;
 }
 
-void remember_thread_context(BackendHandle *handle, ContextRecord *rec) noexcept
+void remember_thread_context(BackendHandle *handle, ContextRecord *rec, uint32_t token) noexcept
 {
     if (handle == nullptr || rec == nullptr) {
         return;
@@ -636,7 +769,8 @@ void remember_thread_context(BackendHandle *handle, ContextRecord *rec) noexcept
     for (uint32_t cur = cache.buckets[bucket]; cur != 0u; cur = cache.entries[cur - 1u].next) {
         ThreadContextEntry &e = cache.entries[cur - 1u];
         if (e.handle == handle && e.handle_id == handle_id) {
-            e.rec = rec;
+            e.rec   = rec;
+            e.token = token;
             return;
         }
     }
@@ -656,9 +790,24 @@ void remember_thread_context(BackendHandle *handle, ContextRecord *rec) noexcept
     e.handle    = handle;
     e.handle_id = handle_id;
     e.rec       = rec;
+    e.token     = token;
     e.next      = cache.buckets[bucket];
     cache.buckets[bucket] = slot + 1u;
 }
+
+struct ContextLease {
+    ContextRecord *rec;
+    explicit ContextLease(ContextRecord *r) noexcept : rec(r) {}
+    ~ContextLease() noexcept
+    {
+        if (rec != nullptr) {
+            record_release_lease(rec);
+        }
+    }
+    ContextRecord *get() const noexcept { return rec; }
+    ContextLease(const ContextLease &) = delete;
+    ContextLease &operator=(const ContextLease &) = delete;
+};
 
 void handle_set_error(BackendHandle *handle, const char *msg, int rc) noexcept
 {
@@ -712,12 +861,11 @@ void report_auto_cpu_fallback_diagnostic(
     }
 }
 
-bool register_handle_context(BackendHandle *handle, ContextRecord *rec) noexcept
+bool handle_append_context_locked(BackendHandle *handle, ContextRecord *rec) noexcept
 {
     if (handle == nullptr || rec == nullptr) {
         return false;
     }
-    MutexGuard guard(handle->mu);
     if (handle->num_contexts == handle->context_cap) {
         uint32_t new_cap = (handle->context_cap == 0u) ? 4u : (handle->context_cap * 2u);
         if (new_cap < handle->context_cap) {
@@ -790,59 +938,132 @@ ContextRecord *acquire_thread_context(
     if (cached != nullptr) {
         return cached;
     }
-    litenpu_context_cfg_t cfg = handle->context_cfg;
-    litenpu_context_t *ctx = nullptr;
-    litenpu_load_diag_t diag;
-    litenpu_load_diag_init(&diag);
-    int rc = litenpu_model_create_context_ex(handle->model, &cfg, &ctx, &diag);
-    if (rc != LITENPU_OK || ctx == nullptr) {
-        if (rc == LITENPU_OK) {
-            rc = LITENPU_ERR_NO_MEM;
+
+    const uintptr_t thread_tag = current_thread_tag();
+    ContextRecord *rec = nullptr;
+    uint32_t       token = 0u;
+
+    pthread_mutex_lock(&handle->mu);
+    /* Prefer the current thread's existing record when present (TLS entry eviction
+     * for >16 handles or an async poll/wait gap): keeps context ownership stable. */
+    for (uint32_t i = 0u; i < handle->num_contexts; ++i) {
+        ContextRecord *r = handle->contexts[i];
+        if (r != nullptr && r->owner_thread_tag == thread_tag) {
+            if (record_lease_current_locked(r, &token)) {
+                rec = r;
+                break;
+            }
         }
-        if (diag_out != nullptr) {
-            *diag_out = diag;
-        }
-        if (rc_out != nullptr) {
-            *rc_out = rc;
-        }
-        return nullptr;
     }
-    auto *rec = new (std::nothrow) ContextRecord();
+    if (rec == nullptr && handle->num_contexts < kMaxRetainedContexts) {
+        litenpu_context_cfg_t cfg = handle->context_cfg;
+        litenpu_context_t *ctx = nullptr;
+        litenpu_load_diag_t diag;
+        litenpu_load_diag_init(&diag);
+        int rc = litenpu_model_create_context_ex(handle->model, &cfg, &ctx, &diag);
+        if (rc != LITENPU_OK || ctx == nullptr) {
+            if (rc == LITENPU_OK) {
+                rc = LITENPU_ERR_NO_MEM;
+            }
+            pthread_mutex_unlock(&handle->mu);
+            if (diag_out != nullptr) {
+                *diag_out = diag;
+            }
+            if (rc_out != nullptr) {
+                *rc_out = rc;
+            }
+            return nullptr;
+        }
+        auto *nr = new (std::nothrow) ContextRecord();
+        if (nr == nullptr) {
+            litenpu_context_destroy(ctx);
+            pthread_mutex_unlock(&handle->mu);
+            if (diag_out != nullptr) {
+                litenpu_load_diag_init(diag_out);
+            }
+            if (rc_out != nullptr) {
+                *rc_out = LITENPU_ERR_NO_MEM;
+            }
+            return nullptr;
+        }
+        nr->ctx = ctx;
+        rc = allocate_context_record_views(handle, nr);
+        if (rc != LITENPU_OK) {
+            delete nr;
+            litenpu_context_destroy(ctx);
+            pthread_mutex_unlock(&handle->mu);
+            if (diag_out != nullptr) {
+                litenpu_load_diag_init(diag_out);
+            }
+            if (rc_out != nullptr) {
+                *rc_out = rc;
+            }
+            return nullptr;
+        }
+        if (!handle_append_context_locked(handle, nr)) {
+            delete nr;
+            litenpu_context_destroy(ctx);
+            pthread_mutex_unlock(&handle->mu);
+            if (diag_out != nullptr) {
+                litenpu_load_diag_init(diag_out);
+            }
+            if (rc_out != nullptr) {
+                *rc_out = LITENPU_ERR_NO_MEM;
+            }
+            return nullptr;
+        }
+        token = record_assign_new_token_locked(handle, nr, thread_tag);
+        if (token == 0u || !record_try_lease_token(nr, token)) {
+            /* Should be unreachable for a fresh state==0 record. */
+            handle->contexts[handle->num_contexts - 1u] = nullptr;
+            handle->num_contexts -= 1u;
+            delete nr;
+            litenpu_context_destroy(ctx);
+            pthread_mutex_unlock(&handle->mu);
+            if (diag_out != nullptr) {
+                litenpu_load_diag_init(diag_out);
+            }
+            if (rc_out != nullptr) {
+                *rc_out = LITENPU_ERR_POOL_EXHAUSTED;
+            }
+            return nullptr;
+        }
+        rec = nr;
+    }
     if (rec == nullptr) {
-        litenpu_context_destroy(ctx);
-        if (diag_out != nullptr) {
-            litenpu_load_diag_init(diag_out);
+        /* Retained-context bound reached: reclaim an idle record in place. Active
+         * sync calls, in-flight async requests, and records with live leases are
+         * never evicted. */
+        for (uint32_t i = 0u; i < handle->num_contexts; ++i) {
+            ContextRecord *r = handle->contexts[i];
+            if (r == nullptr) {
+                continue;
+            }
+            uint32_t new_token = record_assign_new_token_locked(handle, r, thread_tag);
+            if (new_token == 0u) {
+                continue;
+            }
+            if (record_try_lease_token(r, new_token)) {
+                rec = r;
+                token = new_token;
+                break;
+            }
         }
-        if (rc_out != nullptr) {
-            *rc_out = LITENPU_ERR_NO_MEM;
+        if (rec == nullptr) {
+            pthread_mutex_unlock(&handle->mu);
+            if (diag_out != nullptr) {
+                litenpu_load_diag_init(diag_out);
+                diag_out->code = LITENPU_ERR_POOL_EXHAUSTED;
+                diag_out->cause = LITENPU_LOAD_DIAG_CAUSE_POOL_EXHAUSTED;
+            }
+            if (rc_out != nullptr) {
+                *rc_out = LITENPU_ERR_POOL_EXHAUSTED;
+            }
+            return nullptr;
         }
-        return nullptr;
     }
-    rec->ctx = ctx;
-    rc = allocate_context_record_views(handle, rec);
-    if (rc != LITENPU_OK) {
-        delete rec;
-        litenpu_context_destroy(ctx);
-        if (diag_out != nullptr) {
-            litenpu_load_diag_init(diag_out);
-        }
-        if (rc_out != nullptr) {
-            *rc_out = rc;
-        }
-        return nullptr;
-    }
-    if (!register_handle_context(handle, rec)) {
-        delete rec;
-        litenpu_context_destroy(ctx);
-        if (diag_out != nullptr) {
-            litenpu_load_diag_init(diag_out);
-        }
-        if (rc_out != nullptr) {
-            *rc_out = LITENPU_ERR_NO_MEM;
-        }
-        return nullptr;
-    }
-    remember_thread_context(handle, rec);
+    remember_thread_context(handle, rec, token);
+    pthread_mutex_unlock(&handle->mu);
     if (diag_out != nullptr) {
         litenpu_load_diag_init(diag_out);
     }
@@ -1148,7 +1369,20 @@ int LiteNPUBackend::init(
     handle->contexts[0]     = primary_rec;
     handle->num_contexts    = 1u;
     handle->context_cap     = 4u;
-    remember_thread_context(handle, primary_rec);
+    {
+        const uint32_t primary_token =
+            record_assign_new_token_locked(handle, primary_rec, current_thread_tag());
+        if (primary_token == 0u) {
+            litenpu_context_destroy(primary);
+            litenpu_model_destroy(model);
+            delete[] handle->contexts;
+            handle->contexts = nullptr;
+            litenpu_close(dev);
+            delete handle;
+            return LITENPU_ERR_POOL_EXHAUSTED;
+        }
+        remember_thread_context(handle, primary_rec, primary_token);
+    }
     *handle_out = handle;
     return LITENPU_OK;
 }
@@ -1230,6 +1464,7 @@ int LiteNPUBackend::execute(
         handle_set_error(handle, msg, ctx_rc);
         return ctx_rc;
     }
+    ContextLease lease(rec);
 
     litenpu_tensor_view_t inline_views[kMaxIoViews * 2u];
     litenpu_tensor_view_t *c_ins = nullptr;
@@ -1311,6 +1546,7 @@ int LiteNPUBackend::execute_async(
         handle_set_error(handle, msg, ctx_rc);
         return ctx_rc;
     }
+    ContextLease lease(rec);
 
     litenpu_tensor_view_t inline_views[kMaxIoViews * 2u];
     litenpu_tensor_view_t *c_ins = nullptr;
@@ -1335,6 +1571,7 @@ int LiteNPUBackend::execute_async(
     if (rc != LITENPU_OK) {
         return context_failure_error(handle, ctx, "Context async submit failed", rc);
     }
+    record_set_async(rec, true);
     handle_clear_error(handle);
     return LITENPU_OK;
 }
@@ -1352,11 +1589,13 @@ int LiteNPUBackend::poll(
         handle_set_error(handle, litenpu_strerror(ctx_rc), ctx_rc);
         return ctx_rc;
     }
+    ContextLease lease(rec);
     litenpu_context_t *ctx = rec->ctx;
     const int rc = litenpu_context_poll(ctx, async_handle);
     if (rc == LITENPU_POLL_PENDING) {
         return rc;
     }
+    record_set_async(rec, false);
     if (rc == LITENPU_POLL_DONE) {
         handle_clear_error(handle);
         return rc;
@@ -1379,6 +1618,7 @@ int LiteNPUBackend::wait(
         handle_set_error(handle, litenpu_strerror(ctx_rc), ctx_rc);
         return ctx_rc;
     }
+    ContextLease lease(rec);
     litenpu_context_t *ctx = rec->ctx;
     litenpu_run_stats_t stats{};
     litenpu_run_stats_t *stats_ptr = nullptr;
@@ -1386,6 +1626,9 @@ int LiteNPUBackend::wait(
         stats_ptr = &stats;
     }
     const int rc = litenpu_context_wait(ctx, async_handle, timeout_ms, stats_ptr);
+    if (rc != LITENPU_ERR_HAL_TIMEOUT) {
+        record_set_async(rec, false);
+    }
     if (rc != LITENPU_OK) {
         return context_failure_error(handle, ctx, "Context wait failed", rc);
     }
@@ -1412,11 +1655,13 @@ int LiteNPUBackend::cancel(
         handle_set_error(handle, litenpu_strerror(ctx_rc), ctx_rc);
         return ctx_rc;
     }
+    ContextLease lease(rec);
     litenpu_context_t *ctx = rec->ctx;
     const int rc = litenpu_context_cancel(ctx, async_handle);
     if (rc != LITENPU_OK) {
         return context_failure_error(handle, ctx, "Context cancel failed", rc);
     }
+    record_set_async(rec, false);
     handle_clear_error(handle);
     return LITENPU_OK;
 }
@@ -1437,6 +1682,7 @@ int LiteNPUBackend::execute_batch(
         handle_set_error(handle, litenpu_strerror(ctx_rc), ctx_rc);
         return ctx_rc;
     }
+    ContextLease lease(rec);
     litenpu_context_t *ctx = rec->ctx;
     litenpu_run_stats_t stats{};
     litenpu_run_stats_t *stats_ptr = nullptr;
@@ -1718,6 +1964,7 @@ bool LiteNPUETBackend::is_available() const
         handle_set_error(bh, msg, ctx_rc);
         return ::executorch::runtime::Error::Internal;
     }
+    ContextLease lease(rec);
 
     litenpu_tensor_view_t inline_views[kMaxIoViews * 2u];
     litenpu_tensor_view_t *c_ins = nullptr;

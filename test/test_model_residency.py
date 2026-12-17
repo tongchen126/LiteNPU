@@ -55,9 +55,10 @@ Covered:
     ``litenpu_model_load_buffer_ex()`` / ``litenpu_model_create_context_ex()``
     (with ``litenpu_model_get_load_diag()`` for loaded models), matching the
     internal runtime ``lp_load_diag_t`` required/available values and rollback
-    guarantees. Cumulative per-core ONCHIP context admission failures populate
-    ``ONCHIP_OOM`` cause and required/available on-chip fields through the
-    public context diagnostic path.
+    guarantees. Public contexts reserve per-core ONCHIP while capacity is available
+    and transparently fall back workspace storage to a DDR ARENA BO (deterministic
+    device-memory charge) once all compatible cores are exhausted; direct runtime
+    workspace admission keeps strict ``ONCHIP_OOM`` diagnostics when fallback is off.
   * No board/hardware profiling or kernel-path residency is exercised here.
 """
 
@@ -2451,7 +2452,7 @@ static int probe_test_workspace_isolation(const probe_args_t *a)
     return PROBE_RESULT_OK;
 }
 
-/* Case 7d: Public Cumulative Per-Core ONCHIP Failure Diagnostics (B-09 Public Diag) ------------ */
+/* Case 7d: Public Cumulative Per-Core ONCHIP Reservation + DDR Workspace Fallback ------------ */
 
 static int probe_check_public_onchip_cumulative(const probe_args_t *a)
 {
@@ -2459,14 +2460,18 @@ static int probe_check_public_onchip_cumulative(const probe_args_t *a)
     litenpu_model_t *model = NULL;
     litenpu_rt_model_t *rt;
     litenpu_context_t *ctxs[PROBE_CONTEXTS_SHARED];
-    litenpu_context_t *fail_ctx = NULL;
+    litenpu_context_t *fallback_ctx = NULL;
     litenpu_context_cfg_t ccfg;
     litenpu_load_diag_t pdiag;
     litenpu_device_info_t info_base;
     litenpu_device_info_t info_model;
+    litenpu_device_info_t info_two;
     litenpu_device_info_t info_fail;
     litenpu_device_info_t info_now;
+    litenpu_device_info_t info_after;
     probe_model_snap_t snaps[PROBE_MAX_WS_BOS];
+    uint64_t ws_charge;
+    uint64_t free_before_fallback;
     uint32_t snap_n = 0u;
     uint32_t bo_before_fail;
     uint32_t i;
@@ -2496,7 +2501,7 @@ static int probe_check_public_onchip_cumulative(const probe_args_t *a)
     CHECK(probe_snapshot_model_bos(rt, snaps, &snap_n) == PROBE_RESULT_OK,
           "snap public cumulative model BOs");
 
-    /* Two explicit-core0 contexts fill core0 exactly (2 x 32 KiB). */
+    /* Two explicit-core0 contexts fill core0 exactly (2 x 32 KiB) with ONCHIP BOs. */
     for (i = 0u; i < 2u; ++i) {
         litenpu_context_cfg_init_default(&ccfg);
         ccfg.preferred_core = PROBE_CORE_ZERO;
@@ -2508,17 +2513,26 @@ static int probe_check_public_onchip_cumulative(const probe_args_t *a)
           "core0 onchip not exhausted by two contexts");
     CHECK(litenpu_onchip_avail_bytes(dev, PROBE_CORE_ONE) == PROBE_ONCHIP_BYTES,
           "core1 onchip changed by core0 contexts");
+    CHECK(litenpu_get_device_info(dev, &info_two) == LITENPU_OK,
+          "public cumulative info after two contexts");
+    CHECK(info_two.mem_free_bytes < info_model.mem_free_bytes,
+          "public cumulative contexts did not charge device memory");
+    ws_charge = (info_model.mem_free_bytes - info_two.mem_free_bytes) / 2ULL;
+    CHECK(ws_charge > 0ULL &&
+          (info_model.mem_free_bytes - info_two.mem_free_bytes) == 2ULL * ws_charge,
+          "public cumulative workspace charge mismatch");
 
-    /* Third explicit-core0 context fails with public cumulative ONCHIP diag. */
+    /* Third explicit-core0 context is blocked by hard affinity while core1 still has
+     * ONCHIP capacity; it fails with deterministic public ONCHIP_OOM diagnostics. */
     bo_before_fail = probe_active_bo_count(dev);
     CHECK(litenpu_get_device_info(dev, &info_fail) == LITENPU_OK,
           "public cumulative info before explicit fail");
-    fail_ctx = NULL;
+    fallback_ctx = NULL;
     litenpu_context_cfg_init_default(&ccfg);
     ccfg.preferred_core = PROBE_CORE_ZERO;
     memset(&pdiag, PROBE_MEM_PATTERN, sizeof(pdiag));
-    rc = litenpu_model_create_context_ex(model, &ccfg, &fail_ctx, &pdiag);
-    CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL && fail_ctx == NULL,
+    rc = litenpu_model_create_context_ex(model, &ccfg, &fallback_ctx, &pdiag);
+    CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL && fallback_ctx == NULL,
           "explicit cumulative onchip context failure rc mismatch");
     CHECK(pdiag.code == LITENPU_ERR_ARENA_TOO_SMALL,
           "public cumulative explicit diag code mismatch");
@@ -2545,7 +2559,7 @@ static int probe_check_public_onchip_cumulative(const probe_args_t *a)
     CHECK(probe_verify_model_snaps(rt, snaps, snap_n) == PROBE_RESULT_OK,
           "public cumulative explicit failure mutated model BOs");
 
-    /* CORE_ANY skips exhausted core0 and fills core1 with next two contexts. */
+    /* CORE_ANY skips exhausted core0 and fills core1 with next two ONCHIP contexts. */
     for (i = 2u; i < PROBE_CONTEXTS_SHARED; ++i) {
         litenpu_context_cfg_init_default(&ccfg);
         ccfg.preferred_core = LITENPU_CORE_ANY;
@@ -2557,33 +2571,34 @@ static int probe_check_public_onchip_cumulative(const probe_args_t *a)
           litenpu_onchip_avail_bytes(dev, PROBE_CORE_ONE) == 0ULL,
           "CORE_ANY fallback did not fill core1 onchip");
 
-    /* All cores full -> CORE_ANY fails with max remaining 0 in public diag. */
-    bo_before_fail = probe_active_bo_count(dev);
-    CHECK(litenpu_get_device_info(dev, &info_fail) == LITENPU_OK,
-          "public cumulative info before CORE_ANY fail");
-    fail_ctx = NULL;
+    /* All cores full -> CORE_ANY context succeeds with DDR fallback and deterministic charge. */
+    CHECK(litenpu_get_device_info(dev, &info_now) == LITENPU_OK,
+          "public cumulative info before CORE_ANY fallback");
+    free_before_fallback = info_now.mem_free_bytes;
+    fallback_ctx = NULL;
     litenpu_context_cfg_init_default(&ccfg);
     ccfg.preferred_core = LITENPU_CORE_ANY;
     memset(&pdiag, PROBE_MEM_PATTERN, sizeof(pdiag));
-    rc = litenpu_model_create_context_ex(model, &ccfg, &fail_ctx, &pdiag);
-    CHECK(rc == LITENPU_ERR_ARENA_TOO_SMALL && fail_ctx == NULL,
-          "CORE_ANY cumulative onchip context failure rc mismatch");
-    CHECK(pdiag.code == LITENPU_ERR_ARENA_TOO_SMALL &&
-          pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_ONCHIP_OOM,
-          "public cumulative CORE_ANY diag code/cause mismatch");
-    CHECK(pdiag.required_onchip_bytes == (uint32_t)a->exp_onchip_ctx_req &&
-          pdiag.available_onchip_bytes == (uint32_t)PROBE_ZERO_U64,
-          "public cumulative CORE_ANY onchip diagnostic mismatch");
-    CHECK(pdiag.required_bytes == a->exp_onchip_ctx_req &&
-          pdiag.available_bytes == PROBE_ZERO_U64,
-          "public cumulative CORE_ANY required/available mismatch");
-    CHECK(probe_active_bo_count(dev) == bo_before_fail,
-          "public cumulative CORE_ANY failure BO rollback mismatch");
-    CHECK(litenpu_get_device_info(dev, &info_now) == LITENPU_OK &&
-          info_now.mem_free_bytes == info_fail.mem_free_bytes,
-          "public cumulative CORE_ANY failure mutated device free memory");
+    rc = litenpu_model_create_context_ex(model, &ccfg, &fallback_ctx, &pdiag);
+    CHECK(rc == LITENPU_OK && fallback_ctx != NULL,
+          "CORE_ANY cumulative onchip context DDR fallback failed");
+    CHECK(pdiag.code == LITENPU_OK && pdiag.cause == LITENPU_LOAD_DIAG_CAUSE_NONE,
+          "CORE_ANY cumulative fallback diag code/cause mismatch");
+    CHECK(litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) == 0ULL &&
+          litenpu_onchip_avail_bytes(dev, PROBE_CORE_ONE) == 0ULL,
+          "CORE_ANY cumulative fallback mutated onchip reservations");
+    CHECK(litenpu_get_device_info(dev, &info_after) == LITENPU_OK,
+          "public cumulative info after CORE_ANY fallback");
+    CHECK(free_before_fallback - info_after.mem_free_bytes ==
+          ws_charge + (uint64_t)a->exp_onchip_ctx_req,
+          "CORE_ANY fallback workspace DDR charge mismatch");
     CHECK(probe_verify_model_snaps(rt, snaps, snap_n) == PROBE_RESULT_OK,
-          "public cumulative CORE_ANY failure mutated model BOs");
+          "CORE_ANY cumulative fallback mutated model BOs");
+    litenpu_context_destroy(fallback_ctx);
+    fallback_ctx = NULL;
+    CHECK(litenpu_onchip_avail_bytes(dev, PROBE_CORE_ZERO) == 0ULL &&
+          litenpu_onchip_avail_bytes(dev, PROBE_CORE_ONE) == 0ULL,
+          "CORE_ANY fallback destroy mutated onchip reservations");
 
     for (i = 0u; i < PROBE_CONTEXTS_SHARED; ++i) {
         litenpu_context_destroy(ctxs[i]);
