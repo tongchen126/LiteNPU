@@ -12,6 +12,7 @@
 #include "litenpu_types.h"
 
 #include "litenpu_session_internal.h"
+#include "litenpu_runner_internal.h"
 
 void *sess_view_host_ptr(const litenpu_tensor_view_t *view)
 {
@@ -1611,14 +1612,13 @@ bool sess_eval_direct_liveness(
 {
     litenpu_liveness_result_t   local;
     litenpu_liveness_view_req_t req;
-    int                         rc;
 
     if (lv_out == NULL) {
         lv_out = &local;
     }
     litenpu_drv_memzero(lv_out, sizeof(*lv_out));
-    if (sess == NULL || sess->model == NULL || view == NULL || info == NULL ||
-        io_res == NULL) {
+    if (sess == NULL || sess->model == NULL || sess->runner == NULL ||
+        view == NULL || info == NULL || io_res == NULL) {
         return false;
     }
     litenpu_drv_memzero(&req, sizeof(req));
@@ -1630,9 +1630,8 @@ bool sess_eval_direct_liveness(
     req.require_ext_phys = require_ext_phys;
     req.allow_padded_canonicalize = allow_padded_canonicalize;
     req.required_align_bytes = (uint32_t)LITENPU_ALIGN_BYTES;
-    rc = litenpu_liveness_eval_model_io(&sess->model->rt, is_output, io_idx,
-                                        &req, lv_out);
-    return (rc == LITENPU_OK) && lv_out->eligible;
+    return litenpu_runner_liveness_cached(sess->runner, is_output, io_idx,
+                                          view, info, &req, lv_out);
 }
 
 bool sess_is_zero_copy_eligible(

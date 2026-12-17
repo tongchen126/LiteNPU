@@ -417,9 +417,18 @@ static litenpu_bo_t *rt_ws_slot_bo_live(const litenpu_rt_slot_t *slot)
 static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
 {
     const litenpu_rt_slot_t *slots;
-    uint32_t i;
+    litenpu_rt_workspace_t  *mws;
+    uint32_t                 i;
 
     if (ws == NULL) {
+        return false;
+    }
+    mws = (litenpu_rt_workspace_t *)(uintptr_t)ws;
+    if (mws->stale_latched) {
+        return true;
+    }
+    if (mws->dev != NULL && mws->bo_epoch_valid &&
+        mws->dev->bo_epoch == mws->bo_epoch_seen) {
         return false;
     }
     slots = rt_ws_slots_const(ws);
@@ -429,6 +438,7 @@ static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
                 continue;
             }
             if (slots[i].bo != NULL && rt_ws_slot_bo_live(&slots[i]) == NULL) {
+                mws->stale_latched = true;
                 return true;
             }
         }
@@ -437,8 +447,13 @@ static bool rt_workspace_is_stale(const litenpu_rt_workspace_t *ws)
         if (!rt_bo_generation_matches(ws->onchip_extra_bo,
                                       ws->onchip_extra_generation) ||
             ws->onchip_extra_bo->space_id != (uint8_t)LP_HWD_SPACE_ONCHIP) {
+            mws->stale_latched = true;
             return true;
         }
+    }
+    if (mws->dev != NULL) {
+        mws->bo_epoch_seen = mws->dev->bo_epoch;
+        mws->bo_epoch_valid = true;
     }
     return false;
 }

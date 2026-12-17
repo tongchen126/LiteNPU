@@ -235,6 +235,25 @@ int litenpu_liveness_eval_model_io(
     litenpu_liveness_result_t          *out);
 
 /*
+ * Plan-only split evaluation over a validated runtime model: computes the
+ * immutable plan-level def-use/alias/layout result for one IO record without
+ * applying caller-view checks. Combine with `litenpu_liveness_apply_view_req()`
+ * (same result as `litenpu_liveness_eval_model_io()` with the same view request)
+ * so callers can cache the plan scan across views.
+ */
+int litenpu_liveness_eval_model_io_plan(
+    const litenpu_rt_model_t           *model,
+    uint8_t                             is_output,
+    uint32_t                            io_idx,
+    litenpu_liveness_result_t          *out);
+
+/* Apply caller-view constraints to a plan-only result into `out` (may alias plan_res). */
+int litenpu_liveness_apply_view_req(
+    const litenpu_liveness_result_t     *plan_res,
+    const litenpu_liveness_view_req_t   *view_req,
+    litenpu_liveness_result_t           *out);
+
+/*
  * Analyze all V6IoRecord entries in package order. Fills up to `capacity`
  * results (`min(capacity, total)`), stores the total record count in
  * `*count_out` when non-NULL, and returns LITENPU_OK. Callers can inspect

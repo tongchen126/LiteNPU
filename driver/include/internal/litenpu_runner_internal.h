@@ -17,6 +17,7 @@
 #include "litenpu_plan.h"
 #include "litenpu_runner.h"
 #include "litenpu_runtime.h"
+#include "litenpu_liveness.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,21 @@ typedef struct {
 } ltr_row_layout_t;
 
 uint64_t ltr_udiv64(uint64_t num, uint64_t den);
+
+/*
+ * Per-runner cached session liveness/view evaluation. Builds the same result
+ * as `litenpu_liveness_eval_model_io()` for the normalized `req`, but caches
+ * plan and view results in the runner's per-context scratch-tail cache keyed
+ * by model/templates, IO identity, view/info fields, BO incarnation and flags.
+ */
+bool litenpu_runner_liveness_cached(
+    const litenpu_runner_t             *runner,
+    uint8_t                             is_output,
+    uint32_t                            io_idx,
+    const litenpu_tensor_view_t        *view,
+    const litenpu_io_info_t            *info,
+    const litenpu_liveness_view_req_t  *req,
+    litenpu_liveness_result_t          *lv_out);
 
 /* Exact frozen-descriptor row-layout resolution for one runner IO binding. */
 int ltr_resolve_row_layout(

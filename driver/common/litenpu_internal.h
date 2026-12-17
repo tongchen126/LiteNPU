@@ -874,6 +874,7 @@ struct litenpu_device {
 
     litenpu_bo_t                *bo_slots;
     uint32_t                     bo_slot_cap;
+    uint32_t                     bo_epoch;
 
     /* Fixed in-flight BO pin-set table; a set is free when `pin_set_refs[i][0] == NULL`. */
     litenpu_bo_t                *pin_set_refs[LITENPU_SCHED_PIN_SETS][LITENPU_NUM_BINDABLE_SPACES];

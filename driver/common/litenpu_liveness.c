@@ -1557,7 +1557,6 @@ static void lv_analyze_output(
 
 static bool lv_evaluate_view(
     const litenpu_liveness_view_req_t *req,
-    const litenpu_v6_io_record_t      *rec,
     const litenpu_liveness_result_t   *plan_res,
     litenpu_liveness_reason_t         *reason_out)
 {
@@ -1574,7 +1573,7 @@ static bool lv_evaluate_view(
         return false;
     }
     vi = &req->view_info;
-    if ((uint32_t)vi->model_byte_size != rec->byte_size) {
+    if ((uint64_t)vi->model_byte_size != plan_res->logical_bytes) {
         *reason_out = LITENPU_LIVENESS_REASON_VIEW_BYTE_SIZE;
         return false;
     }
@@ -1602,7 +1601,7 @@ static bool lv_evaluate_view(
         *reason_out = LITENPU_LIVENESS_REASON_VIEW_NOT_CONTIGUOUS;
         return false;
     }
-    if (rec->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE) {
+    if ((plan_res->flags & LITENPU_LIVENESS_FLAG_PREPACK_REQUIRED) != 0u) {
         *reason_out = LITENPU_LIVENESS_REASON_VIEW_PREPACK_REQUIRES_STAGING;
         return false;
     }
@@ -1630,7 +1629,7 @@ static bool lv_evaluate_view(
     }
     if (req->require_ext_phys &&
         plan_res->direction == (uint8_t)LITENPU_IO_DIR_OUTPUT &&
-        (((uint64_t)rec->byte_size & mask) != 0ULL)) {
+        ((plan_res->logical_bytes & mask) != 0ULL)) {
         *reason_out = LITENPU_LIVENESS_REASON_VIEW_SIZE_ALIGNMENT;
         return false;
     }
@@ -1644,16 +1643,15 @@ static bool lv_evaluate_view(
     return true;
 }
 
-/* Per-Record Core Analysis --------------------------------------------------------------------- */
+/* Per-Record Plan Analysis --------------------------------------------------------------------- */
 
-static int lv_eval_record(
+static int lv_eval_record_plan(
     const lp_loaded_package_t           *loaded,
     const litenpu_v6_constants_header_t *cmeta,
     uint32_t                             record_index,
     uint32_t                             input_index,
     uint32_t                             output_index,
     const litenpu_v6_io_record_t        *rec,
-    const litenpu_liveness_view_req_t   *view_req,
     litenpu_liveness_result_t           *res)
 {
     bool                   is_output;
@@ -1663,8 +1661,6 @@ static int lv_eval_record(
     uint64_t               logical_end;
     uint64_t               span_start;
     uint64_t               span_end;
-    litenpu_liveness_reason_t view_reason;
-    bool                   view_ok;
     int                    rc;
 
     lv_result_clear(res);
@@ -1692,17 +1688,6 @@ static int lv_eval_record(
     if (rec->byte_size == 0u) {
         res->plan_eligible = true;
         res->flags |= LITENPU_LIVENESS_FLAG_PLAN_ELIGIBLE;
-        view_ok = lv_evaluate_view(view_req, rec, res, &view_reason);
-        res->view_eligible = view_ok;
-        if (view_ok) {
-            res->flags |= LITENPU_LIVENESS_FLAG_VIEW_ELIGIBLE;
-            res->eligible = true;
-            res->flags |= LITENPU_LIVENESS_FLAG_ELIGIBLE;
-            lv_result_set_reason(res, LITENPU_LIVENESS_REASON_OK_ZERO_BYTES);
-        } else {
-            res->reason_code = (int)view_reason;
-            res->reason = litenpu_liveness_reason_str((int)view_reason);
-        }
         return LITENPU_OK;
     }
 
@@ -1801,10 +1786,38 @@ static int lv_eval_record(
                          (uint64_t)rec->arena_offset, logical_end,
                          &layout, res);
     }
+    return LITENPU_OK;
+}
+
+/* Apply Caller View Constraints to a Plan Result ----------------------------------------------- */
+
+static void lv_apply_view_req_internal(
+    const litenpu_liveness_view_req_t *view_req,
+    litenpu_liveness_result_t         *res)
+{
+    litenpu_liveness_reason_t view_reason;
+    bool                      view_ok;
+
     if (!res->plan_eligible) {
-        return LITENPU_OK;
+        return;
     }
-    if (rec->prepack_kind != (uint8_t)LITENPU_IO_PREPACK_NONE && view_req == NULL) {
+    if (res->logical_bytes == 0ULL) {
+        view_ok = lv_evaluate_view(view_req, res, &view_reason);
+        res->view_eligible = view_ok;
+        if (view_ok) {
+            res->flags |= LITENPU_LIVENESS_FLAG_VIEW_ELIGIBLE;
+            res->eligible = true;
+            res->flags |= LITENPU_LIVENESS_FLAG_ELIGIBLE;
+            lv_result_set_reason(res, LITENPU_LIVENESS_REASON_OK_ZERO_BYTES);
+        } else {
+            res->eligible = false;
+            res->reason_code = (int)view_reason;
+            res->reason = litenpu_liveness_reason_str((int)view_reason);
+        }
+        return;
+    }
+    if ((res->flags & LITENPU_LIVENESS_FLAG_PREPACK_REQUIRED) != 0x0u &&
+        view_req == NULL) {
         /* Prepack metadata is a model IO-record constraint: direct exact
          * logical layout is unsupported even for plan-only queries. */
         res->view_eligible = false;
@@ -1812,16 +1825,15 @@ static int lv_eval_record(
         res->flags &= ~(LITENPU_LIVENESS_FLAG_ELIGIBLE |
                         LITENPU_LIVENESS_FLAG_VIEW_ELIGIBLE);
         lv_result_set_reason(res, LITENPU_LIVENESS_REASON_VIEW_PREPACK_REQUIRES_STAGING);
-        return LITENPU_OK;
+        return;
     }
-
-    view_ok = lv_evaluate_view(view_req, rec, res, &view_reason);
+    view_ok = lv_evaluate_view(view_req, res, &view_reason);
     res->view_eligible = view_ok;
     if (!view_ok) {
         res->eligible = false;
         res->reason_code = (int)view_reason;
         res->reason = litenpu_liveness_reason_str((int)view_reason);
-        return LITENPU_OK;
+        return;
     }
     res->flags |= LITENPU_LIVENESS_FLAG_VIEW_ELIGIBLE;
     res->eligible = true;
@@ -1833,6 +1845,28 @@ static int lv_eval_record(
                res->reason_code == (int)LITENPU_LIVENESS_REASON_OK_PADDED_CANONICALIZED) {
         /* Keep plan reason; it distinguishes padded canonicalization honestly. */
     }
+}
+
+/* Per-Record Core Analysis --------------------------------------------------------------------- */
+
+static int lv_eval_record(
+    const lp_loaded_package_t           *loaded,
+    const litenpu_v6_constants_header_t *cmeta,
+    uint32_t                             record_index,
+    uint32_t                             input_index,
+    uint32_t                             output_index,
+    const litenpu_v6_io_record_t        *rec,
+    const litenpu_liveness_view_req_t   *view_req,
+    litenpu_liveness_result_t           *res)
+{
+    int rc;
+
+    rc = lv_eval_record_plan(loaded, cmeta, record_index, input_index,
+                             output_index, rec, res);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    lv_apply_view_req_internal(view_req, res);
     return LITENPU_OK;
 }
 
@@ -1894,6 +1928,60 @@ int litenpu_liveness_eval_model_io(
     }
     return litenpu_liveness_eval_io(&model->loaded, &model->constants_meta,
                                     is_output, io_idx, view_req, out);
+}
+
+int litenpu_liveness_eval_model_io_plan(
+    const litenpu_rt_model_t           *model,
+    uint8_t                             is_output,
+    uint32_t                            io_idx,
+    litenpu_liveness_result_t          *out)
+{
+    lv_io_sel_t sel;
+    int         rc;
+
+    if (model == NULL || out == NULL) {
+        if (out != NULL) {
+            lv_result_clear(out);
+            lv_result_set_fail(out, LITENPU_LIVENESS_REASON_NULL_ARG);
+        }
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (!model->initialized) {
+        lv_result_clear(out);
+        lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    if (is_output > 1u) {
+        lv_result_clear(out);
+        lv_result_set_fail(out, LITENPU_LIVENESS_REASON_INVALID_ARG);
+        return LITENPU_ERR_INVALID_ARG;
+    }
+    litenpu_drv_memzero(&sel, sizeof(sel));
+    rc = lv_select_io_record(&model->loaded, &model->constants_meta,
+                             is_output, io_idx, &sel);
+    if (rc != LITENPU_OK) {
+        lv_result_clear(out);
+        lv_result_set_fail(out, LITENPU_LIVENESS_REASON_IO_INDEX_BOUNDS);
+        return rc;
+    }
+    return lv_eval_record_plan(&model->loaded, &model->constants_meta,
+                               sel.record_index, sel.input_index,
+                               sel.output_index, &sel.rec, out);
+}
+
+int litenpu_liveness_apply_view_req(
+    const litenpu_liveness_result_t     *plan_res,
+    const litenpu_liveness_view_req_t   *view_req,
+    litenpu_liveness_result_t           *out)
+{
+    if (plan_res == NULL || out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (out != plan_res) {
+        litenpu_drv_memcpy(out, plan_res, sizeof(*out));
+    }
+    lv_apply_view_req_internal(view_req, out);
+    return LITENPU_OK;
 }
 
 int litenpu_liveness_analyze_plan(
