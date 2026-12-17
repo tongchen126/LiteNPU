@@ -1317,8 +1317,8 @@ static int test_dma_coherent_runner(const char *fixdir)
     pthread_mutex_unlock(&w.mtx);
     PROBE_CHECK(coh_watch == PROBE_ZERO, "coherent async skips external out BO sync");
     PROBE_CHECK(coh_total > PROBE_ZERO, "coherent async keeps internal workspace sync");
-    PROBE_CHECK(coh_total + PROBE_ONE == non_total,
-                "coherent async removes exactly output publish sync");
+    PROBE_CHECK(coh_total + PROBE_TWO == non_total,
+                "coherent async removes input boundary and output publish syncs");
     PROBE_CHECK(probe_bytes_equal(out_host, variants[PROBE_ZERO].exp, dims.out_bytes) ==
                 PROBE_RESULT_OK, "coherent async 0-ULP");
     PROBE_CHECK(probe_count_pinned_bos(dev) == PROBE_ZERO, "async completion releases pins");

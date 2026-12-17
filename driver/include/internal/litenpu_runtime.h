@@ -97,6 +97,7 @@ typedef struct {
     uint32_t                       step_begin;
     uint32_t                       step_end;
     uint32_t                       dir_flags;
+    uint64_t                       override_sig;
     uint32_t                       range_off;
     uint32_t                       range_count;
     uint32_t                       valid;
@@ -236,9 +237,11 @@ typedef struct litenpu_rt_workspace {
     uint64_t            onchip_reserved_bytes;  /* Actual 64B-aligned ONCHIP bytes allocated on core */
     uint64_t            onchip_remaining_bytes; /* Selected-core ONCHIP bytes free after admission */
     uint64_t            onchip_fallback_bytes;  /* ONCHIP reservation bytes redirected to DDR fallback */
+    uint64_t            onchip_fallback_slot_bytes; /* Per-slot DDR fallback/slice reservation base */
     uint32_t            onchip_fallback_mask;   /* Bitmask of workspace slots mapped to DDR fallback */
     uint8_t             onchip_ddr_fallback;    /* 1 when planned ONCHIP slot(s) fell back to DDR ARENA */
     uint8_t             onchip_extra_skipped;   /* 1 when unmapped ONCHIP reservation was skipped */
+    uint8_t             allow_onchip_ddr_fallback; /* Workspace admitted with ONCHIP->DDR fallback permitted */
     litenpu_bo_t       *onchip_extra_bo;    /* Optional reservation BO when requirement has no mapped slot */
     uint32_t            onchip_extra_generation; /* `onchip_extra_bo->generation` captured at admission */
     uint8_t            *scratch;            /* Host template-copy/scratch buffer */

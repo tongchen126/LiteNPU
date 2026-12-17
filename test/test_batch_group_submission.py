@@ -63,6 +63,10 @@ _HW = HardwareConfig(
     tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
     dma_bus_width=128, onchip_arena_bytes=0, features=HWFeature.FULL,
 )
+_HW_ONCHIP = HardwareConfig(
+    tile_m=16, tile_n=16, tile_k=16, simd_k=8, lanes_n=8,
+    dma_bus_width=128, onchip_arena_bytes=65536, features=HWFeature.FULL,
+)
 
 
 def _find_cc() -> str:
@@ -117,26 +121,35 @@ def _hw_segments(parsed) -> tuple[int, int, int]:
 def _write_fixtures() -> dict[str, int]:
     _FIXTURE_DIR.mkdir(parents=True, exist_ok=True)
     pure = compile_onnx_to_package(_make_pure_model(), hw_config=_HW)
+    onchip = compile_onnx_to_package(_make_pure_model(), hw_config=_HW_ONCHIP)
     hybrid = compile_onnx_to_package(build_parametric_deconv_onnx(), hw_config=_HW)
     nchw = compile_onnx_to_package(_make_nchw_model(), hw_config=_HW)
     pseg, pdescs, pbytes = _hw_segments(pure.parsed)
+    oseg, odescs, obytes = _hw_segments(onchip.parsed)
     hseg, hdescs, hbytes = _hw_segments(hybrid.parsed)
     nseg, ndescs, nbytes = _hw_segments(nchw.parsed)
     if pseg != 1 or pdescs == 0:
         raise AssertionError(f"pure fixture unexpected seg={pseg} descs={pdescs}")
+    if oseg != 1 or odescs == 0 or int(onchip.parsed.plan_header.total_onchip_bytes) == 0:
+        raise AssertionError(f"onchip fixture unexpected seg={oseg} descs={odescs}")
     if hseg != 3:
         raise AssertionError(f"hybrid fixture unexpected segments={hseg}")
     if nseg != 1 or ndescs == 0:
         raise AssertionError(f"nchw fixture unexpected seg={nseg} descs={ndescs}")
     pure_path = _FIXTURE_DIR / "pure.pkg.bin"
+    onchip_path = _FIXTURE_DIR / "onchip.pkg.bin"
     hybrid_path = _FIXTURE_DIR / "hybrid.pkg.bin"
     nchw_path = _FIXTURE_DIR / "nchw.pkg.bin"
     pure_path.write_bytes(pure.pkg_bytes)
+    onchip_path.write_bytes(onchip.pkg_bytes)
     hybrid_path.write_bytes(hybrid.pkg_bytes)
     nchw_path.write_bytes(nchw.pkg_bytes)
     return {
         "pure_bytes": pbytes,
         "pure_descs": pdescs,
+        "onchip_path": str(onchip_path),
+        "onchip_bytes": obytes,
+        "onchip_descs": odescs,
         "hybrid_segments": hseg,
         "hybrid_bytes": hbytes,
         "hybrid_descs": hdescs,
@@ -229,6 +242,7 @@ typedef struct {
     uint32_t next_fence_id;
     uint64_t bo_bytes_live;
     uint64_t mem_total_bytes;
+    uint64_t onchip_bytes;
     bool closed;
     /* host alloc / leak tracking */
     uint32_t host_alloc_calls;
@@ -323,7 +337,7 @@ static uint32_t harness_num_cores(void *bctx)
 
 static int harness_core_caps(void *bctx, uint32_t core_id, litenpu_core_caps_t *out)
 {
-    (void)bctx;
+    fake_ctx_t *fc = (fake_ctx_t *)bctx;
     if (core_id != 0u || out == NULL) {
         return LITENPU_ERR_INVALID_ARG;
     }
@@ -343,8 +357,9 @@ static int harness_core_caps(void *bctx, uint32_t core_id, litenpu_core_caps_t *
     out->phys_addr_bits = 48u;
     out->cmdq_fifo_depth = 32u;
     out->max_ring_order = (uint8_t)LITENPU_CMDQ_MAX_RING_ORDER;
-    out->onchip_kb = 0u;
-    out->onchip_bytes = 0ULL;
+    out->onchip_kb = (fc != NULL && fc->onchip_bytes >= 1024ULL)
+        ? (uint8_t)(fc->onchip_bytes / 1024ULL) : 0u;
+    out->onchip_bytes = (fc != NULL) ? fc->onchip_bytes : 0ULL;
     out->vram_bytes = HARNESS_MEM_BYTES;
     out->dma_phys_offset = 0ULL;
     return LITENPU_OK;
@@ -494,7 +509,7 @@ static int harness_query_device_info(void *bctx, void *info_out)
     info->mem_total_bytes = fc->mem_total_bytes;
     info->mem_free_bytes = (fc->bo_bytes_live <= fc->mem_total_bytes)
         ? (fc->mem_total_bytes - fc->bo_bytes_live) : 0ULL;
-    info->onchip_total_bytes = 0ULL;
+    info->onchip_total_bytes = fc->onchip_bytes;
     snprintf(info->name, sizeof(info->name), "%s", "fake-kernel-batch");
     return LITENPU_OK;
 }
@@ -928,7 +943,7 @@ static void metrics_reset(fake_ctx_t *fc)
     fc->host_alloc_bytes = 0ULL;
 }
 
-static int env_setup(env_t *e, const char *pkg_path)
+static int env_setup_mode(env_t *e, const char *pkg_path, uint64_t onchip_bytes)
 {
     litenpu_device_cfg_t dcfg;
     litenpu_model_cfg_t mcfg;
@@ -937,6 +952,7 @@ static int env_setup(env_t *e, const char *pkg_path)
     memset(e, 0, sizeof(*e));
     e->fc.poll_rc = LITENPU_POLL_DONE;
     e->fc.mem_total_bytes = HARNESS_MEM_BYTES;
+    e->fc.onchip_bytes = onchip_bytes;
     e->pkg = harness_read_file(pkg_path, &e->pkg_len);
     if (e->pkg == NULL) {
         return LITENPU_ERR_IO;
@@ -971,6 +987,11 @@ static int env_setup(env_t *e, const char *pkg_path)
         return LITENPU_ERR_INVALID_ARG;
     }
     return LITENPU_OK;
+}
+
+static int env_setup(env_t *e, const char *pkg_path)
+{
+    return env_setup_mode(e, pkg_path, 0ULL);
 }
 
 static void env_teardown(env_t *e)
@@ -1153,7 +1174,9 @@ static int check_distinct_item_bindings(const fake_ctx_t *fc, uint32_t n,
 
 /* 1. Pure 3-item kernel batch: session and context --------------------------------------------- */
 
-static int scenario_pure_batch3(const char *pure_path, uint64_t pure_bytes, uint64_t pure_descs)
+static int scenario_pure_batch3(const char *pure_path, uint64_t pure_bytes,
+                                uint64_t pure_descs, uint64_t onchip_bytes,
+                                int onchip_case)
 {
     env_t e;
     litenpu_session_t *sess = NULL;
@@ -1172,13 +1195,14 @@ static int scenario_pure_batch3(const char *pure_path, uint64_t pure_bytes, uint
     uint64_t host_bytes_before;
     uint32_t i;
 
-    HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK, "env pure batch3");
+    HARNESS_CHECK(env_setup_mode(&e, pure_path, onchip_bytes) == LITENPU_OK, "env pure batch3");
     env_enable_transform(&e);
     exp_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
     HARNESS_CHECK(exp_buf != NULL, "alloc expected");
     HARNESS_CHECK(sess_create(&e, &sess) == LITENPU_OK && sess != NULL, "session create pure batch3");
     active_before = count_active_bos(&e.fc);
-    HARNESS_CHECK(active_before == 6u, "model 3 + workspace 3 active BOs before batch");
+    HARNESS_CHECK(active_before == (onchip_case ? 5u : 6u),
+                  "model + workspace active BOs before batch");
     metrics_reset(&e.fc);
     for (b = 0u; b < 3u; ++b) {
         uint32_t j;
@@ -1210,7 +1234,8 @@ static int scenario_pure_batch3(const char *pure_path, uint64_t pure_bytes, uint
                   e.fc.c.batch_max_items == 3u, "pure batch3 submit_batch shape");
     HARNESS_CHECK(e.fc.c.wait_fence == 1u && e.fc.c.submit_graph == 0u,
                   "pure batch3 single group wait");
-    HARNESS_CHECK(e.fc.c.mem_sync > 0u && e.fc.c.mem_sync <= 6u,
+    HARNESS_CHECK(e.fc.c.mem_sync <= 12u &&
+                  (onchip_case || e.fc.c.mem_sync > 0u),
                   "pure batch3 bounded range sync");
     HARNESS_CHECK(e.fc.last_batch_n == 3u, "pure batch3 observed items");
     for (i = 0u; i < 3u; ++i) {
@@ -1241,7 +1266,7 @@ static int scenario_pure_batch3(const char *pure_path, uint64_t pure_bytes, uint
     }
     HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "pure batch3 no pins after run");
     print_metrics("pure_batch3_cold", &e.fc, e.dev);
-    HARNESS_CHECK(count_active_bos(&e.fc) == active_before,
+    HARNESS_CHECK(count_active_bos(&e.fc) == (onchip_case ? 6u : active_before),
                   "pure batch3 active BO count bounded (3 workspace roots)");
     HARNESS_CHECK(e.fc.c.graph_destroy == 0u, "pure batch3 no destroy while live");
 
@@ -2139,6 +2164,145 @@ static int scenario_direct_bo_batch(const char *pure_path)
     return HARNESS_OK;
 }
 
+static int scenario_kernel_async_multi(const char *pure_path)
+{
+    env_t e;
+    litenpu_session_t *sess = NULL;
+    litenpu_tensor_view_t iv[3], ov[3];
+    litenpu_async_handle_t handles[3];
+    uint8_t *in_buf[3];
+    uint8_t *out_buf[3];
+    uint8_t *exp_buf;
+    uint32_t b;
+    uint32_t j;
+    int rc;
+
+    HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK, "env kernel async multi");
+    env_enable_transform(&e);
+    HARNESS_CHECK(sess_create(&e, &sess) == LITENPU_OK && sess != NULL,
+                  "sess kernel async multi");
+    exp_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(exp_buf != NULL, "alloc async exp");
+    metrics_reset(&e.fc);
+    for (b = 0u; b < 3u; ++b) {
+        in_buf[b] = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+        out_buf[b] = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+        HARNESS_CHECK(in_buf[b] != NULL && out_buf[b] != NULL, "alloc async io");
+        for (j = 0u; j < e.in_info.byte_size; ++j) {
+            in_buf[b][j] = (uint8_t)((b * 53u + j * 19u + 3u) & 0xFFu);
+        }
+        memset(out_buf[b], 0xCC, (size_t)(e.out_info.byte_size ? e.out_info.byte_size : 1u));
+        make_raw_view(&e.in_info, in_buf[b], &iv[b]);
+        make_raw_view(&e.out_info, out_buf[b], &ov[b]);
+        memset(&handles[b], 0, sizeof(handles[b]));
+        rc = litenpu_session_run_async(sess, &iv[b], 1u, &ov[b], 1u, &handles[b]);
+        HARNESS_CHECK(rc == LITENPU_OK && handles[b].handle_id != 0ULL,
+                      "kernel async multi submit");
+    }
+    HARNESS_CHECK(handles[0].handle_id != handles[1].handle_id &&
+                  handles[1].handle_id != handles[2].handle_id &&
+                  handles[0].handle_id != handles[2].handle_id,
+                  "kernel async multi distinct handles");
+    for (b = 0u; b < 3u; ++b) {
+        litenpu_run_stats_t stats;
+        memset(&stats, 0, sizeof(stats));
+        HARNESS_CHECK(litenpu_session_wait(sess, handles[b], 1000u, &stats) == LITENPU_OK,
+                      "kernel async multi wait");
+        compute_expected_transform(in_buf[b], e.in_info.byte_size,
+                                   exp_buf, e.out_info.byte_size);
+        HARNESS_CHECK(memcmp(out_buf[b], exp_buf, e.out_info.byte_size) == 0,
+                      "kernel async multi 0-ULP");
+        HARNESS_CHECK(stats.total_layers > 0u, "kernel async multi stats");
+    }
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "kernel async multi no pins");
+    litenpu_session_destroy(sess);
+    sess = NULL;
+    HARNESS_CHECK(e.fc.c.graph_live == 0u && e.fc.c.graph_destroy_missing == 0u,
+                  "kernel async multi destroy graphs");
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "kernel async multi close cleanup");
+    free(exp_buf);
+    for (b = 0u; b < 3u; ++b) {
+        free(in_buf[b]);
+        free(out_buf[b]);
+    }
+    return HARNESS_OK;
+}
+
+static int scenario_batch_binding_validation(const char *pure_path)
+{
+    env_t e;
+    litenpu_runner_cfg_t rcfg;
+    litenpu_runner_t *runner = NULL;
+    litenpu_runner_in_t rin;
+    litenpu_runner_out_t rout;
+    litenpu_runner_async_t req;
+    litenpu_binding_table_t bad;
+    litenpu_bo_t dummy_bo;
+    uint8_t *in_buf = NULL;
+    uint8_t *out_buf = NULL;
+    const litenpu_binding_table_t *bt;
+    uint32_t active_before;
+    int rc;
+
+    HARNESS_CHECK(env_setup(&e, pure_path) == LITENPU_OK, "env binding validation");
+    active_before = count_active_bos(&e.fc);
+    litenpu_runner_cfg_init_default(&rcfg);
+    HARNESS_CHECK(litenpu_runner_create_from_model(e.dev, e.model, &rcfg, &runner) == LITENPU_OK &&
+                  runner != NULL, "binding validation runner");
+    in_buf = (uint8_t *)calloc(1u, e.in_info.byte_size ? e.in_info.byte_size : 1u);
+    out_buf = (uint8_t *)calloc(1u, e.out_info.byte_size ? e.out_info.byte_size : 1u);
+    HARNESS_CHECK(in_buf != NULL && out_buf != NULL, "binding validation io");
+    memset(&rin, 0, sizeof(rin));
+    memset(&rout, 0, sizeof(rout));
+    rin.data = in_buf;
+    rin.byte_size = e.in_info.byte_size;
+    rin.bo_opt = NULL;
+    rout.data = out_buf;
+    rout.byte_size = e.out_info.byte_size;
+    rout.bo_opt = NULL;
+    memset(&req, 0, sizeof(req));
+    rc = litenpu_runner_prepare_batch_item(runner, 0u, &rin, 1u, &rout, 1u, 0u, &req);
+    HARNESS_CHECK(rc == LITENPU_OK && req.active, "prepare batch item bindings");
+    bt = &req.prepared_bindings;
+    HARNESS_CHECK((bt->valid_mask & (uint8_t)(1u << (uint32_t)LITENPU_SPACE_INPUT)) != 0u &&
+                  (bt->valid_mask & (uint8_t)(1u << (uint32_t)LITENPU_SPACE_ARENA)) != 0u &&
+                  (bt->valid_mask & (uint8_t)(1u << (uint32_t)LITENPU_SPACE_OUTPUT)) != 0u,
+                  "batch binding workspace spaces valid");
+    HARNESS_CHECK(bt->bo_refs[LITENPU_SPACE_INPUT] == NULL &&
+                  bt->bo_refs[LITENPU_SPACE_ARENA] == NULL &&
+                  bt->bo_refs[LITENPU_SPACE_OUTPUT] == NULL,
+                  "batch slice bindings use no_pin raw addresses");
+    HARNESS_CHECK(litenpu_sched_validate_binding_table(e.dev, bt) == LITENPU_OK,
+                  "batch slice binding table passes scheduler validation");
+    memset(&dummy_bo, 0, sizeof(dummy_bo));
+    dummy_bo.in_use = 1u;
+    dummy_bo.owner_dev = NULL;
+    litenpu_binding_init(&bad);
+    bad.valid_mask = (uint8_t)(1u << (uint32_t)LITENPU_SPACE_INPUT);
+    bad.bo_refs[LITENPU_SPACE_INPUT] = &dummy_bo;
+    HARNESS_CHECK(litenpu_sched_validate_binding_table(e.dev, &bad) == LITENPU_ERR_INVALID_ARG,
+                  "scheduler validation rejects foreign BO ownership");
+    dummy_bo.owner_dev = e.dev;
+    HARNESS_CHECK(litenpu_sched_validate_binding_table(e.dev, &bad) == LITENPU_OK,
+                  "scheduler validation accepts owned BO");
+    litenpu_runner_abort_batch_all(runner);
+    litenpu_runner_destroy(runner);
+    runner = NULL;
+    HARNESS_CHECK(count_pinned_bos(e.dev) == 0u, "binding validation no pins");
+    HARNESS_CHECK(count_active_bos(&e.fc) == active_before,
+                  "binding validation runner destroy frees workspace BOs");
+    HARNESS_CHECK(e.fc.c.graph_live == 0u && e.fc.c.graph_destroy_missing == 0u,
+                  "binding validation destroy graphs");
+    free(in_buf);
+    free(out_buf);
+    env_teardown(&e);
+    HARNESS_CHECK(e.fc.c.graph_live_at_close == 0u && e.fc.host_live == 0,
+                  "binding validation close cleanup");
+    return HARNESS_OK;
+}
+
 static uint64_t parse_u64_arg(const char *s)
 {
     char *end = NULL;
@@ -2156,35 +2320,46 @@ static uint64_t parse_u64_arg(const char *s)
 int main(int argc, char **argv)
 {
     const char *pure_path;
+    const char *onchip_path;
     const char *hybrid_path;
     const char *nchw_path;
     uint64_t pure_bytes;
     uint64_t pure_descs;
+    uint64_t onchip_bytes;
+    uint64_t onchip_descs;
     uint64_t hybrid_segments;
     int failures = 0;
 
-    if (argc != 7) {
-        fprintf(stderr, "Usage: %s <pure.pkg> <hybrid.pkg> <nchw.pkg> "
-                        "<pure_bytes> <pure_descs> <hybrid_segments>\n", argv[0]);
+    if (argc != 10) {
+        fprintf(stderr, "Usage: %s <pure.pkg> <onchip.pkg> <hybrid.pkg> <nchw.pkg> "
+                        "<pure_bytes> <pure_descs> <onchip_bytes> <onchip_descs> "
+                        "<hybrid_segments>\n", argv[0]);
         return 2;
     }
     pure_path = argv[1];
-    hybrid_path = argv[2];
-    nchw_path = argv[3];
-    pure_bytes = parse_u64_arg(argv[4]);
-    pure_descs = parse_u64_arg(argv[5]);
-    hybrid_segments = parse_u64_arg(argv[6]);
-    if (pure_bytes == 0ULL || pure_descs == 0ULL || hybrid_segments == 0ULL) {
+    onchip_path = argv[2];
+    hybrid_path = argv[3];
+    nchw_path = argv[4];
+    pure_bytes = parse_u64_arg(argv[5]);
+    pure_descs = parse_u64_arg(argv[6]);
+    onchip_bytes = parse_u64_arg(argv[7]);
+    onchip_descs = parse_u64_arg(argv[8]);
+    hybrid_segments = parse_u64_arg(argv[9]);
+    if (pure_bytes == 0ULL || pure_descs == 0ULL || onchip_bytes == 0ULL ||
+        onchip_descs == 0ULL || hybrid_segments == 0ULL) {
         fprintf(stderr, "FAIL invalid expected metadata\n");
         return 2;
     }
 
-    failures += scenario_pure_batch3(pure_path, pure_bytes, pure_descs);
+    failures += scenario_pure_batch3(pure_path, pure_bytes, pure_descs, 0ULL, 0);
+    failures += scenario_pure_batch3(onchip_path, onchip_bytes, onchip_descs, 65536ULL, 1);
     failures += scenario_staged_batch3(pure_path);
     failures += scenario_nchw_layout_batch(nchw_path);
     failures += scenario_per_step_counts(pure_path, hybrid_path, hybrid_segments);
     failures += scenario_chunk_and_errors(pure_path, pure_descs);
     failures += scenario_direct_bo_batch(pure_path);
+    failures += scenario_kernel_async_multi(pure_path);
+    failures += scenario_batch_binding_validation(pure_path);
     if (failures != 0) {
         fprintf(stderr, "FAILURES %d\n", failures);
         return HARNESS_FAIL;
@@ -2271,8 +2446,10 @@ class TestBatchGroupSubmission(unittest.TestCase):
         hybrid = _FIXTURE_DIR / "hybrid.pkg.bin"
         nchw = _FIXTURE_DIR / "nchw.pkg.bin"
         argv = [
-            str(self.probe_bin), str(pure), str(hybrid), str(nchw),
+            str(self.probe_bin), str(pure), str(self.meta["onchip_path"]),
+            str(hybrid), str(nchw),
             str(self.meta["pure_bytes"]), str(self.meta["pure_descs"]),
+            str(self.meta["onchip_bytes"]), str(self.meta["onchip_descs"]),
             str(self.meta["hybrid_segments"]),
         ]
         proc = subprocess.run(

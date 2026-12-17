@@ -162,6 +162,7 @@ _PROBE_C = r"""
 #define P_ZERO    0u
 #define P_ONE     1u
 #define P_TWO     2u
+#define P_THREE   3u
 #define P_FOUR    4u
 #define P_GUARD   64u
 #define P_PAD_SENTINEL 0xA5u
@@ -270,6 +271,157 @@ static int p_all_bytes(const uint8_t *buf, size_t n, uint8_t value)
         }
     }
     return P_TRUE;
+}
+
+/* Instrumented Mock Backend Wrapper: Records mem_sync64 Ranges -------------------------------- */
+
+extern const litenpu_backend_ops_t *litenpu_backend_mock_ops(void);
+
+#define P_SYNC_EV_CAP 128u
+
+typedef struct {
+    void    *host;
+    uint64_t size;
+    uint32_t dir;
+} p_sync_ev_t;
+
+typedef struct {
+    void *inner_bctx;
+    uint32_t sync_calls;
+    uint32_t ev_count;
+    p_sync_ev_t ev[P_SYNC_EV_CAP];
+} p_swrap_t;
+
+static const litenpu_backend_ops_t *g_swrap_inner = NULL;
+
+static uint32_t p_swrap_num_cores(void *bctx)
+{
+    p_swrap_t *w = (p_swrap_t *)bctx;
+    return g_swrap_inner->get_num_cores(w->inner_bctx);
+}
+
+static int p_swrap_topology(void *bctx, uint32_t core_id, litenpu_core_caps_t *out)
+{
+    p_swrap_t *w = (p_swrap_t *)bctx;
+    return g_swrap_inner->get_core_topology(w->inner_bctx, core_id, out);
+}
+
+static uint32_t p_swrap_reg_read(void *bctx, uint32_t core_id, uint32_t reg)
+{
+    p_swrap_t *w = (p_swrap_t *)bctx;
+    return g_swrap_inner->reg_read32(w->inner_bctx, core_id, reg);
+}
+
+static void p_swrap_reg_write(void *bctx, uint32_t core_id, uint32_t reg, uint32_t val)
+{
+    p_swrap_t *w = (p_swrap_t *)bctx;
+    g_swrap_inner->reg_write32(w->inner_bctx, core_id, reg, val);
+}
+
+static int p_swrap_alloc64(void *bctx, uint64_t size, uint64_t align,
+                           litenpu_dev_addr_t *addr_out, void **host_out)
+{
+    p_swrap_t *w = (p_swrap_t *)bctx;
+    return g_swrap_inner->mem_alloc64(w->inner_bctx, size, align, addr_out, host_out);
+}
+
+static void p_swrap_free64(void *bctx, litenpu_dev_addr_t addr, void *host, uint64_t size)
+{
+    p_swrap_t *w = (p_swrap_t *)bctx;
+    g_swrap_inner->mem_free64(w->inner_bctx, addr, host, size);
+}
+
+static int p_swrap_sync(void *bctx, litenpu_dev_addr_t addr, void *host,
+                        uint64_t size, uint32_t dir)
+{
+    p_swrap_t *w = (p_swrap_t *)bctx;
+    w->sync_calls += 1u;
+    if (w->ev_count < P_SYNC_EV_CAP) {
+        w->ev[w->ev_count].host = host;
+        w->ev[w->ev_count].size = size;
+        w->ev[w->ev_count].dir  = dir;
+        w->ev_count += 1u;
+    }
+    return g_swrap_inner->mem_sync64(w->inner_bctx, addr, host, size, dir);
+}
+
+static uint64_t p_swrap_now_us(void *bctx)
+{
+    p_swrap_t *w = (p_swrap_t *)bctx;
+    return g_swrap_inner->now_us(w->inner_bctx);
+}
+
+static const litenpu_backend_ops_t g_swrap_ops = {
+    "p7b_sync_wrap_mock",
+    NULL,
+    NULL,
+    p_swrap_num_cores,
+    p_swrap_topology,
+    p_swrap_reg_read,
+    p_swrap_reg_write,
+    p_swrap_alloc64,
+    p_swrap_free64,
+    p_swrap_sync,
+    NULL,
+    p_swrap_now_us
+};
+
+static int p_open_swrap_dev(litenpu_device_t **dev_out, p_swrap_t *w,
+                            const char *uri)
+{
+    litenpu_device_cfg_t cfg;
+    void *inner = NULL;
+    int rc;
+
+    memset(w, P_ZERO, sizeof(*w));
+    *dev_out = NULL;
+    g_swrap_inner = litenpu_backend_mock_ops();
+    rc = g_swrap_inner->open(uri, NULL, &inner);
+    if (rc != LITENPU_OK) {
+        return rc;
+    }
+    w->inner_bctx = inner;
+    litenpu_device_cfg_init_default(&cfg);
+    cfg.enable_irqs = false;
+    rc = litenpu_open_with_backend(&g_swrap_ops, w, false, &cfg, dev_out);
+    if (rc != LITENPU_OK) {
+        g_swrap_inner->close(inner);
+    }
+    return rc;
+}
+
+static void p_close_swrap_dev(litenpu_device_t *dev, p_swrap_t *w)
+{
+    if (dev != NULL) {
+        litenpu_close(dev);
+    }
+    if (w->inner_bctx != NULL) {
+        g_swrap_inner->close(w->inner_bctx);
+        w->inner_bctx = NULL;
+    }
+}
+
+static uint32_t p_swrap_host_to_dev_events(const p_swrap_t *w, void *host,
+                                           uint64_t expect_size,
+                                           uint32_t *bad_size)
+{
+    uint32_t i;
+    uint32_t hits = P_ZERO;
+
+    if (bad_size != NULL) {
+        *bad_size = P_ZERO;
+    }
+    for (i = P_ZERO; i < w->ev_count; ++i) {
+        if (w->ev[i].host != host || (w->ev[i].dir & LITENPU_SYNC_TO_DEV) == 0u) {
+            continue;
+        }
+        if (w->ev[i].size == expect_size) {
+            hits += 1u;
+        } else if (bad_size != NULL) {
+            *bad_size += 1u;
+        }
+    }
+    return hits;
 }
 
 static int p_helpers_cases(void)
@@ -558,6 +710,18 @@ static int p_run_case(int argc, char **argv)
                 "prepack view xform+quant parity");
         P_CHECK(dst[2] == 0x5Au && dst[3u + pre_a_len] == 0x5Au,
                 "prepack view xform guards");
+        pv.ndim = P_THREE;
+        P_CHECK(lp_layout_prepack_view_u8(&pv, fp32_a, dst + 3u,
+                                          (uint64_t)(pre_a_len + 3u)) ==
+                LITENPU_ERR_INVALID_ARG, "prepack NCHW rank reject");
+        pv.layout_xform = (uint8_t)LP_LAYOUT_XFORM_NCL_NLC;
+        pv.ndim = P_TWO;
+        shape[0] = 1;
+        shape[1] = (int64_t)exp_ch;
+        shape[2] = (int64_t)exp_rows;
+        P_CHECK(lp_layout_prepack_view_u8(&pv, fp32_a, dst + 3u,
+                                          (uint64_t)(pre_a_len + 3u)) ==
+                LITENPU_ERR_INVALID_ARG, "prepack NCL rank reject");
         free(dst);
     }
 
@@ -581,9 +745,8 @@ static int p_run_case(int argc, char **argv)
             "sync fp32 logical guard");
     cin = p_find_cache(sess, P_ZERO, (uint8_t)LITENPU_DTYPE_FP32,
                        (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
-    P_CHECK(cin != NULL && cin->staging_host != NULL &&
-            cin->staging_bytes >= (size_t)exp_storage_b, "prepack staging cached");
-    memset(cin->staging_host, (int)P_PAD_SENTINEL, (size_t)exp_storage_b);
+    P_CHECK(cin != NULL && cin->staging_host == NULL && cin->staging_bytes ==
+            (size_t)P_ZERO, "fused prepack acquires no staging buffer");
     litenpu_runner_reset_io_copy_stats(sess->runner);
     p_view_4d(&inv, fp32_b, (uint8_t)LITENPU_DTYPE_FP32,
               (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, exp_in_c, exp_in_h, exp_in_w);
@@ -595,8 +758,34 @@ static int p_run_case(int argc, char **argv)
     P_CHECK(cs.input_copy_pass_count == 1ULL &&
             cs.input_copy_bytes == (uint64_t)exp_storage_b &&
             cs.direct_input_binding_count == 0ULL, "sync fused copy counters");
-    P_CHECK(p_all_bytes(cin->staging_host, (size_t)exp_storage_b, P_PAD_SENTINEL),
-            "sync fused prepack leaves staging untouched");
+
+    /* Legacy non-fused prepack path still allocates/uses staging when fusion is ineligible. */
+    {
+        litenpu_runner_in_t rin_legacy;
+        litenpu_runner_prepack_binding_t pb_legacy;
+        sess_io_res_t res_legacy;
+        size_t bump_legacy = P_ZERO;
+        uint8_t staging_before[4];
+        (void)staging_before;
+        p_view_4d(&inv, fp32_a, (uint8_t)LITENPU_DTYPE_FP32,
+                  (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, exp_in_c, exp_in_h, exp_in_w);
+        memset(&res_legacy, 0, sizeof(res_legacy));
+        memset(&pb_legacy, 0, sizeof(pb_legacy));
+        memset(&rin_legacy, 0, sizeof(rin_legacy));
+        rc = sess_prepare_input_binding(sess, P_ZERO, &inv, false,
+                                        &bump_legacy, &rin_legacy,
+                                        &res_legacy, &pb_legacy, false);
+        P_CHECK(rc == LITENPU_OK, "legacy non-fused prepack prepare");
+        P_CHECK(res_legacy.staging_host != NULL &&
+                res_legacy.staging_bytes >= (size_t)exp_storage_b &&
+                pb_legacy.flags == P_ZERO &&
+                rin_legacy.data == res_legacy.staging_host &&
+                rin_legacy.byte_size == exp_storage_b,
+                "legacy prepack retains staging fallback");
+        P_CHECK(p_bytes_eq(res_legacy.staging_host, pre_a, pre_a_len),
+                "legacy prepack staging contents");
+        sess_release_io_res_list(dev, &res_legacy, 1u);
+    }
 
     /* 2. Session RAW logical sync fused prepack, INT8 output NCHW. */
     p_view_flat(&inv, qlog_a, (uint8_t)exp_dtype,
@@ -615,10 +804,9 @@ static int p_run_case(int argc, char **argv)
             "sync raw logical fused counters");
     cin = p_find_cache(sess, P_ZERO, (uint8_t)exp_dtype,
                        (uint8_t)LITENPU_IO_LAYOUT_RAW);
-    P_CHECK(cin != NULL && cin->staging_host != NULL &&
-            cin->staging_bytes >= (size_t)exp_storage_b,
-            "raw logical staging cached");
-    memset(cin->staging_host, (int)P_PAD_SENTINEL, (size_t)exp_storage_b);
+    P_CHECK(cin != NULL && cin->staging_host == NULL &&
+            cin->staging_bytes == (size_t)P_ZERO,
+            "raw logical fused path acquires no staging");
     p_view_flat(&inv, qlog_b, (uint8_t)exp_dtype,
                 (uint8_t)LITENPU_IO_LAYOUT_RAW, logical_b);
     memset(out_buf, 0x5Au, (size_t)exp_qnchw_b_len + (size_t)P_GUARD);
@@ -631,8 +819,6 @@ static int p_run_case(int argc, char **argv)
     P_CHECK(cs.input_copy_pass_count == 1ULL &&
             cs.input_copy_bytes == (uint64_t)exp_storage_b,
             "sync raw logical warm fused counters");
-    P_CHECK(p_all_bytes(cin->staging_host, (size_t)exp_storage_b, P_PAD_SENTINEL),
-            "sync raw logical leaves staging untouched");
 
     /* 3. Async FP32 LOGICAL fused prepack. */
     {
@@ -653,8 +839,7 @@ static int p_run_case(int argc, char **argv)
         P_CHECK(cs.input_copy_pass_count == 1ULL &&
                 cs.input_copy_bytes == (uint64_t)exp_storage_b,
                 "async fused copy counters");
-        P_CHECK(p_all_bytes(cin->staging_host, (size_t)exp_storage_b, P_PAD_SENTINEL),
-                "async fused leaves staging untouched");
+        P_CHECK(cin->staging_host == NULL, "async fused acquires no staging");
     }
 
     /* 4. Batch (2 items) FP32 LOGICAL fused prepack. */
@@ -687,8 +872,7 @@ static int p_run_case(int argc, char **argv)
         P_CHECK(cs.input_copy_pass_count == 2ULL &&
                 cs.input_copy_bytes == 2ULL * (uint64_t)exp_storage_b,
                 "batch fused copy counters");
-        P_CHECK(p_all_bytes(cin->staging_host, (size_t)exp_storage_b, P_PAD_SENTINEL),
-                "batch fused leaves staging untouched");
+        P_CHECK(cin->staging_host == NULL, "batch fused acquires no staging");
         free(out2);
     }
 
@@ -884,7 +1068,6 @@ static int p_run_case(int argc, char **argv)
             p_view_flat(&inv, NULL, (uint8_t)exp_dtype,
                         (uint8_t)LITENPU_IO_LAYOUT_RAW, logical_b);
             inv.bo = lbo;
-            memset(cin->staging_host, (int)P_PAD_SENTINEL, (size_t)exp_storage_b);
             memset(out_buf, 0x5Au, (size_t)exp_qnchw_a_len + (size_t)P_GUARD);
             litenpu_runner_reset_io_copy_stats(sess->runner);
             rc = litenpu_session_run(sess, &inv, P_ONE, &outv, P_ONE, &stats);
@@ -896,10 +1079,197 @@ static int p_run_case(int argc, char **argv)
                     cs.input_copy_bytes == (uint64_t)exp_storage_b &&
                     cs.direct_input_binding_count == 0ULL,
                     "explicit RAW logical BO fused counters");
-            P_CHECK(p_all_bytes(cin->staging_host, (size_t)exp_storage_b, P_PAD_SENTINEL),
-                    "explicit RAW logical BO leaves staging untouched");
+            P_CHECK(cin->staging_host == NULL,
+                    "explicit RAW logical BO fused path acquires no staging");
             P_CHECK(litenpu_bo_free(dev, lbo) == LITENPU_OK, "free logical BO");
         }
+    }
+
+    /* 7. Non-coherent native prepacked BO async sync range (slot0 + slot1 subview). */
+    {
+        p_swrap_t w1;
+        litenpu_device_t *wdev = NULL;
+        litenpu_model_t *wmodel = NULL;
+        litenpu_model_cfg_t wmcfg;
+        litenpu_session_cfg_t wscfg;
+        litenpu_session_t *wsess = NULL;
+        litenpu_core_caps_t wcaps;
+        litenpu_bo_t *nbo0 = NULL;
+        litenpu_bo_t *parent1 = NULL;
+        uint8_t *out0 = NULL;
+        uint8_t *out1 = NULL;
+        litenpu_tensor_view_t winv0, winv1, woutv0, woutv1;
+        litenpu_async_handle_t wh0, wh1;
+        litenpu_run_stats_t wst;
+        uint32_t bad0 = P_ZERO, bad1 = P_ZERO;
+        uint32_t hits0, hits1;
+        void *h0;
+        void *h1;
+
+        P_CHECK(p_open_swrap_dev(&wdev, &w1,
+                   "mock://?features=0xf&onchip_kb=0&device_local=1") == LITENPU_OK &&
+                wdev != NULL, "open noncoherent wrapper dev");
+        litenpu_drv_memzero(&wcaps, sizeof(wcaps));
+        P_CHECK(litenpu_get_core_caps(wdev, P_ZERO, &wcaps) == LITENPU_OK &&
+                wcaps.mem_is_device_local != 0u, "wrapper device is device-local");
+        litenpu_model_cfg_init_default(&wmcfg);
+        P_CHECK(litenpu_model_load_buffer(wdev, pkg, pkg_len, &wmcfg, &wmodel) ==
+                LITENPU_OK && wmodel != NULL, "load native sync model");
+        litenpu_session_cfg_init_default(&wscfg);
+        wscfg.enable_shape_cache = true;
+        P_CHECK(litenpu_session_create(wmodel, &wscfg, &wsess) == LITENPU_OK &&
+                wsess != NULL, "create native sync session");
+        P_CHECK(litenpu_bo_alloc(wdev, LITENPU_BO_INPUT,
+                                 (uint64_t)exp_storage_b + 64u, &nbo0) == LITENPU_OK &&
+                nbo0 != NULL, "alloc native noncoherent BO0");
+        P_CHECK(litenpu_bo_alloc(wdev, LITENPU_BO_INPUT,
+                                 64u + (uint64_t)exp_storage_b + 64u, &parent1) ==
+                LITENPU_OK && parent1 != NULL, "alloc native noncoherent parent1");
+        memcpy(litenpu_bo_host_ptr(nbo0), pre_a, pre_a_len);
+        memset((uint8_t *)litenpu_bo_host_ptr(nbo0) + exp_storage_b, 0x5A, 64u);
+        memcpy((uint8_t *)litenpu_bo_host_ptr(parent1) + 64u, pre_b, pre_b_len);
+        memset((uint8_t *)litenpu_bo_host_ptr(parent1) + 64u + exp_storage_b,
+               0x5A, 64u);
+        out0 = (uint8_t *)malloc((size_t)exp_qnchw_a_len + (size_t)P_GUARD);
+        out1 = (uint8_t *)malloc((size_t)exp_qnchw_b_len + (size_t)P_GUARD);
+        P_CHECK(out0 != NULL && out1 != NULL, "alloc native async outputs");
+        memset(out0, 0x5A, (size_t)exp_qnchw_a_len + (size_t)P_GUARD);
+        memset(out1, 0x5A, (size_t)exp_qnchw_b_len + (size_t)P_GUARD);
+
+        p_view_flat(&winv0, NULL, (uint8_t)exp_dtype,
+                    (uint8_t)LITENPU_IO_LAYOUT_RAW, exp_storage_b);
+        winv0.bo = nbo0;
+        p_view_4d(&woutv0, out0, (uint8_t)exp_dtype,
+                  (uint8_t)LITENPU_IO_LAYOUT_NCHW, exp_out_c, exp_out_h, exp_out_w);
+        p_view_flat(&winv1, NULL, (uint8_t)exp_dtype,
+                    (uint8_t)LITENPU_IO_LAYOUT_RAW, exp_storage_b);
+        winv1.bo = parent1;
+        winv1.bo_offset = 64ULL;
+        p_view_4d(&woutv1, out1, (uint8_t)exp_dtype,
+                  (uint8_t)LITENPU_IO_LAYOUT_NCHW, exp_out_c, exp_out_h, exp_out_w);
+
+        w1.sync_calls = P_ZERO;
+        w1.ev_count = P_ZERO;
+        P_CHECK(litenpu_session_run_async(wsess, &winv0, P_ONE, &woutv0, P_ONE,
+                                          &wh0) == LITENPU_OK, "native async slot0 submit");
+        P_CHECK(litenpu_session_run_async(wsess, &winv1, P_ONE, &woutv1, P_ONE,
+                                          &wh1) == LITENPU_OK, "native async slot1 submit");
+        memset(&wst, 0, sizeof(wst));
+        P_CHECK(litenpu_session_wait(wsess, wh0, 5000u, &wst) == LITENPU_OK,
+                "native async slot0 wait");
+        P_CHECK(litenpu_session_wait(wsess, wh1, 5000u, &wst) == LITENPU_OK,
+                "native async slot1 wait");
+        P_CHECK(p_bytes_eq(out0, exp_qnchw_a, exp_qnchw_a_len) &&
+                p_bytes_eq(out1, exp_qnchw_b, exp_qnchw_b_len),
+                "native async noncoherent 0-ULP");
+        P_CHECK(p_all_bytes(out0 + exp_qnchw_a_len, (size_t)P_GUARD, 0x5Au) &&
+                p_all_bytes(out1 + exp_qnchw_b_len, (size_t)P_GUARD, 0x5Au),
+                "native async output guards");
+        h0 = litenpu_bo_host_ptr(nbo0);
+        h1 = (uint8_t *)litenpu_bo_host_ptr(parent1) + 64u;
+        hits0 = p_swrap_host_to_dev_events(&w1, h0, (uint64_t)exp_storage_b, &bad0);
+        hits1 = p_swrap_host_to_dev_events(&w1, h1, (uint64_t)exp_storage_b, &bad1);
+        P_CHECK(hits0 >= P_ONE && bad0 == P_ZERO,
+                "native async slot0 sync length == storage bytes");
+        P_CHECK(hits1 >= P_ONE && bad1 == P_ZERO,
+                "native async subview sync length == storage bytes");
+        P_CHECK(litenpu_bo_free(wdev, nbo0) == LITENPU_OK &&
+                litenpu_bo_free(wdev, parent1) == LITENPU_OK,
+                "free native noncoherent BOs");
+        litenpu_session_destroy(wsess);
+        litenpu_model_destroy(wmodel);
+        p_close_swrap_dev(wdev, &w1);
+        free(out0);
+        free(out1);
+    }
+
+    /* 8. Coherent direct-input async skips external TO_DEV but keeps internal sync. */
+    {
+        p_swrap_t w2;
+        litenpu_device_t *wdev = NULL;
+        litenpu_model_t *wmodel = NULL;
+        litenpu_model_cfg_t wmcfg;
+        litenpu_core_caps_t wcaps;
+        litenpu_runner_cfg_t wrcfg;
+        litenpu_runner_t *wrunner = NULL;
+        litenpu_bo_t *cbo = NULL;
+        uint8_t *cout = NULL;
+        litenpu_runner_in_t cin;
+        litenpu_runner_out_t coutd;
+        litenpu_runner_prepack_binding_t cpb;
+        litenpu_runner_async_t creq;
+        litenpu_run_stats_t cstats;
+        uint32_t bad = P_ZERO;
+        uint32_t hits;
+        void *ch;
+
+        P_CHECK(p_open_swrap_dev(&wdev, &w2,
+                   "mock://?features=0xf&onchip_kb=0&device_local=0") == LITENPU_OK &&
+                wdev != NULL, "open coherent wrapper dev");
+        litenpu_drv_memzero(&wcaps, sizeof(wcaps));
+        P_CHECK(litenpu_get_core_caps(wdev, P_ZERO, &wcaps) == LITENPU_OK &&
+                wcaps.mem_is_device_local == 0u, "wrapper device is coherent shared");
+        litenpu_model_cfg_init_default(&wmcfg);
+        P_CHECK(litenpu_model_load_buffer(wdev, pkg, pkg_len, &wmcfg, &wmodel) ==
+                LITENPU_OK && wmodel != NULL, "load coherent model");
+        litenpu_runner_cfg_init_default(&wrcfg);
+        wrcfg.timeout_ms = 5000u;
+        P_CHECK(litenpu_runner_create_from_model(wdev, wmodel, &wrcfg, &wrunner) ==
+                LITENPU_OK && wrunner != NULL, "create coherent runner");
+        P_CHECK(litenpu_bo_alloc(wdev, LITENPU_BO_INPUT,
+                                 (uint64_t)exp_storage_b + 64u, &cbo) == LITENPU_OK &&
+                cbo != NULL, "alloc coherent native BO");
+        memcpy(litenpu_bo_host_ptr(cbo), pre_a, pre_a_len);
+        cout = (uint8_t *)malloc((size_t)exp_qnchw_a_len + (size_t)P_GUARD);
+        P_CHECK(cout != NULL, "alloc coherent output");
+        memset(&cin, 0, sizeof(cin));
+        memset(&coutd, 0, sizeof(coutd));
+        memset(&cpb, 0, sizeof(cpb));
+        cin.data = litenpu_bo_host_ptr(cbo);
+        cin.byte_size = exp_storage_b;
+        cin.bo_opt = cbo;
+        coutd.data = cout;
+        coutd.byte_size = exp_qnchw_a_len;
+        cpb.flags = LITENPU_RUNNER_PREPACK_STORAGE;
+        cpb.src = (const uint8_t *)litenpu_bo_host_ptr(cbo);
+        cpb.storage_bytes = exp_storage_b;
+        cpb.src_elem_bytes = 1u;
+        ch = litenpu_bo_host_ptr(cbo);
+
+        w2.sync_calls = P_ZERO;
+        w2.ev_count = P_ZERO;
+        memset(&creq, 0, sizeof(creq));
+        memset(&cstats, 0, sizeof(cstats));
+        P_CHECK(ltr_runner_submit_async_ex(
+                    wrunner, P_ZERO, &cin, &cpb, P_ONE, &coutd, P_ONE,
+                    LITENPU_RUNNER_FLAG_DMA_COHERENT_IO, &creq) == LITENPU_OK,
+                "coherent direct async submit");
+        P_CHECK(litenpu_runner_wait_async(wrunner, &creq, &cstats) == LITENPU_OK,
+                "coherent direct async wait");
+        P_CHECK(w2.sync_calls > P_ZERO,
+                "coherent direct async retains internal workspace sync");
+        hits = p_swrap_host_to_dev_events(&w2, ch, (uint64_t)exp_storage_b, &bad);
+        P_CHECK(hits == P_ZERO && bad == P_ZERO,
+                "coherent direct async skips external input TO_DEV");
+
+        w2.sync_calls = P_ZERO;
+        w2.ev_count = P_ZERO;
+        memset(&creq, 0, sizeof(creq));
+        P_CHECK(ltr_runner_submit_async_ex(
+                    wrunner, P_ZERO, &cin, &cpb, P_ONE, &coutd, P_ONE,
+                    P_ZERO, &creq) == LITENPU_OK,
+                "noncoherent direct async submit");
+        P_CHECK(litenpu_runner_wait_async(wrunner, &creq, &cstats) == LITENPU_OK,
+                "noncoherent direct async wait");
+        hits = p_swrap_host_to_dev_events(&w2, ch, (uint64_t)exp_storage_b, &bad);
+        P_CHECK(hits >= P_ONE && bad == P_ZERO,
+                "noncoherent direct async syncs full storage bytes");
+
+        P_CHECK(litenpu_bo_free(wdev, cbo) == LITENPU_OK, "free coherent BO");
+        litenpu_runner_destroy(wrunner);
+        litenpu_model_destroy(wmodel);
+        p_close_swrap_dev(wdev, &w2);
+        free(cout);
     }
 
     free(out_buf);
@@ -932,6 +1302,214 @@ int main(int argc, char **argv)
     return p_run_case(argc, argv);
 }
 """
+
+
+_STATIC_PROBE_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "litenpu_internal.h"
+#include "litenpu_session.h"
+#include "litenpu_context.h"
+#include "litenpu_runtime.h"
+#include "litenpu_pool.h"
+
+#define S_CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, (msg)); \
+        return 1; \
+    } \
+} while (0)
+
+static uint8_t *s_read(const char *path, size_t *len_out)
+{
+    FILE *fp = fopen(path, "rb");
+    long sz;
+    uint8_t *buf;
+    if (fp == NULL) return NULL;
+    if (fseek(fp, 0L, SEEK_END) != 0) { fclose(fp); return NULL; }
+    sz = ftell(fp);
+    if (sz < 0L) { fclose(fp); return NULL; }
+    rewind(fp);
+    buf = (uint8_t *)malloc((size_t)sz > 0u ? (size_t)sz : 1u);
+    if (buf == NULL) { fclose(fp); return NULL; }
+    if (sz > 0L && fread(buf, 1u, (size_t)sz, fp) != (size_t)sz) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    *len_out = (size_t)sz;
+    return buf;
+}
+
+static void s_view_4d(litenpu_tensor_view_t *v, void *data, uint8_t dtype,
+                      uint8_t layout, uint32_t n, uint32_t c, uint32_t h, uint32_t w)
+{
+    litenpu_tensor_view_init(v);
+    v->data = data;
+    v->dtype = dtype;
+    v->layout = layout;
+    v->ndim = 4u;
+    v->shape[0] = (int64_t)n;
+    v->shape[1] = (int64_t)c;
+    v->shape[2] = (int64_t)h;
+    v->shape[3] = (int64_t)w;
+}
+
+int main(int argc, char **argv)
+{
+    uint8_t *pkg = NULL;
+    uint8_t *fp32_in = NULL;
+    uint8_t *exp_nhwc = NULL;
+    uint8_t *out_buf = NULL;
+    size_t pkg_len = 0u, in_len = 0u, exp_len = 0u;
+    litenpu_device_cfg_t dcfg;
+    litenpu_device_t *dev = NULL;
+    litenpu_model_cfg_t mcfg;
+    litenpu_model_t *model = NULL;
+    litenpu_context_cfg_t ccfg;
+    litenpu_context_t *ctx = NULL;
+    litenpu_io_info_t in_info, out_info;
+    litenpu_tensor_view_t inv, outv;
+    litenpu_run_stats_t stats;
+    uint32_t in_c, in_h, in_w, out_c, out_h, out_w;
+    int rc;
+
+    if (argc != 10) return 2;
+    pkg = s_read(argv[1], &pkg_len);
+    fp32_in = s_read(argv[2], &in_len);
+    exp_nhwc = s_read(argv[3], &exp_len);
+    in_c = (uint32_t)strtoul(argv[4], NULL, 10);
+    in_h = (uint32_t)strtoul(argv[5], NULL, 10);
+    in_w = (uint32_t)strtoul(argv[6], NULL, 10);
+    out_c = (uint32_t)strtoul(argv[7], NULL, 10);
+    out_h = (uint32_t)strtoul(argv[8], NULL, 10);
+    out_w = (uint32_t)strtoul(argv[9], NULL, 10);
+    S_CHECK(pkg != NULL && fp32_in != NULL && exp_nhwc != NULL, "read fixtures");
+
+    litenpu_device_cfg_init_default(&dcfg);
+    rc = litenpu_open_uri("mock://?features=0xf&onchip_kb=0", &dcfg, &dev);
+    S_CHECK(rc == LITENPU_OK && dev != NULL, "open static mock");
+    S_CHECK(dev->hooks.host_alloc == NULL && dev->hooks.host_free == NULL,
+            "static no-host profile");
+
+    litenpu_model_cfg_init_default(&mcfg);
+    mcfg.copy_pkg_blob = false;
+    mcfg.fallback_policy = LITENPU_FALLBACK_AUTO_CPU;
+    rc = litenpu_model_load_buffer(dev, pkg, pkg_len, &mcfg, &model);
+    S_CHECK(rc == LITENPU_OK && model != NULL, "load static model");
+    S_CHECK(litenpu_model_get_input_info(model, 0u, &in_info) == LITENPU_OK &&
+            litenpu_model_get_output_info(model, 0u, &out_info) == LITENPU_OK,
+            "static io info");
+
+    litenpu_context_cfg_init_default(&ccfg);
+    ccfg.timeout_ms = 5000u;
+    rc = litenpu_model_create_context(model, &ccfg, &ctx);
+    S_CHECK(rc == LITENPU_OK && ctx != NULL, "create static context");
+    out_buf = (uint8_t *)malloc(exp_len + 64u);
+    S_CHECK(out_buf != NULL, "alloc static output");
+    memset(out_buf, 0x5A, exp_len + 64u);
+
+    /* FP32 LOGICAL NCHW input requires fused prepack+quant with no staging. */
+    s_view_4d(&inv, fp32_in, (uint8_t)LITENPU_DTYPE_FP32,
+              (uint8_t)LITENPU_IO_LAYOUT_LOGICAL, 1u, in_c, in_h, in_w);
+    /* RAW NHWC output matches canonical workspace layout: no staging/unpack. */
+    s_view_4d(&outv, out_buf, out_info.dtype,
+              (uint8_t)LITENPU_IO_LAYOUT_RAW, 1u, out_h, out_w, out_c);
+    rc = litenpu_context_run(ctx, &inv, 1u, &outv, 1u, &stats);
+    S_CHECK(rc == LITENPU_OK, "static fused prepack context run");
+    S_CHECK(stats.logical_ops > 0ULL && stats.hw_layers > 0u, "static run stats");
+    S_CHECK(memcmp(out_buf, exp_nhwc, exp_len) == 0, "static fused prepack 0-ULP");
+    S_CHECK(out_buf[exp_len] == 0x5A && out_buf[exp_len + 63u] == 0x5A,
+            "static output guard untouched");
+
+    litenpu_context_destroy(ctx);
+    litenpu_model_destroy(model);
+    litenpu_close(dev);
+    free(out_buf);
+    free(pkg);
+    free(fp32_in);
+    free(exp_nhwc);
+    printf("PASS STATIC_PREPACK_NO_STAGING\n");
+    return 0;
+}
+"""
+
+
+def _compile_static_prepack_probe(work: Path) -> Path:
+    cc_argv = list(_find_cc())
+    inc_dir = Path(get_driver_include_dir())
+    int_dir = Path(get_driver_internal_include_dir())
+    com_dir = Path(get_driver_common_dir())
+    bak_dir = Path(get_driver_backends_dir())
+    kernel_inc = Path(get_driver_dir()) / "kernel" / "include"
+    manifest_path = Path(get_driver_dir()) / "sources.mk"
+    env = get_tool_env(include_vivado=False)
+    src = work / "static_prepack_probe.c"
+    src.write_text(_STATIC_PROBE_C, encoding="utf-8")
+    obj_dir = work / "objs_static_prepack"
+    obj_dir.mkdir(parents=True, exist_ok=True)
+    common_srcs = sorted(com_dir.glob("*.c"))
+    backend_srcs = _manifest_source_paths(manifest_path, "LITENPU_DRIVER_BACKEND_MOCK_SRCS")
+    common_flags = [
+        "-std=c99",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O1",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DLITENPU_PROFILE_BAREMETAL=1",
+        f"-I{inc_dir}",
+        f"-I{int_dir}",
+        f"-I{com_dir}",
+        f"-I{bak_dir}",
+        f"-I{kernel_inc}",
+    ]
+    probe_flags = [
+        "-std=gnu99",
+        "-D_DEFAULT_SOURCE",
+        "-D_POSIX_C_SOURCE=200809L",
+        "-D_FILE_OFFSET_BITS=64",
+        "-O1",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-DLITENPU_PROFILE_BAREMETAL=1",
+        "-DLITENPU_ENABLE_MOCK_BACKEND=1",
+        "-pthread",
+        f"-I{inc_dir}",
+        f"-I{int_dir}",
+        f"-I{com_dir}",
+        f"-I{bak_dir}",
+        f"-I{kernel_inc}",
+    ]
+    jobs = [(src, obj_dir / "static_prepack_probe.o", probe_flags)]
+    for s in common_srcs:
+        jobs.append((s, obj_dir / f"common_{s.stem}.o", common_flags))
+    for s in backend_srcs:
+        jobs.append((s, obj_dir / f"backend_{s.stem}.o", probe_flags))
+    objs = []
+    for s, obj, flags in jobs:
+        proc = subprocess.run(
+            [*cc_argv, *flags, "-c", str(s), "-o", str(obj)],
+            cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True,
+            timeout=180, check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"static prepack compile failed for {s.name}:\n{proc.stdout}{proc.stderr}")
+        objs.append(obj)
+    out = work / "static_prepack_probe"
+    proc = subprocess.run(
+        [*cc_argv, "-O1", "-pthread", *[str(o) for o in objs], "-lm", "-o", str(out)],
+        cwd=str(_REPO_ROOT), env=env, capture_output=True, text=True,
+        timeout=180, check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"static prepack link failed:\n{proc.stdout}{proc.stderr}")
+    return out
 
 
 class TestPrepackCopyFusion(unittest.TestCase):
@@ -987,6 +1565,7 @@ class TestPrepackCopyFusion(unittest.TestCase):
                 "prepacked": prepacked,
                 "exp_f32": np.ascontiguousarray(deq).tobytes(),
                 "exp_qnchw": np.ascontiguousarray(q_nchw).tobytes(),
+                "exp_nhwc": np.ascontiguousarray(raw_out).tobytes(),
             })
 
         pkg_path = _WORK_DIR / "model.pkg.bin"
@@ -1003,6 +1582,7 @@ class TestPrepackCopyFusion(unittest.TestCase):
             ("exp_f32_b", variants[1]["exp_f32"]),
             ("exp_qnchw_a", variants[0]["exp_qnchw"]),
             ("exp_qnchw_b", variants[1]["exp_qnchw"]),
+            ("exp_nhwc_a", variants[0]["exp_nhwc"]),
         ):
             p = _WORK_DIR / f"{name}.bin"
             p.write_bytes(payload)
@@ -1090,6 +1670,35 @@ class TestPrepackCopyFusion(unittest.TestCase):
         self.assertIn("ltr_runner_prepare_async_ex", runner)
         self.assertIn("ltr_runner_prepare_batch_item_ex", runner)
         self.assertIn("LITENPU_RUNNER_PREPACK_STORAGE", runner)
+
+    def test_03_static_no_host_fused_prepack_without_staging_buffer(self) -> None:
+        f = self.fixtures
+        probe = _compile_static_prepack_probe(_WORK_DIR)
+        proc = subprocess.run(
+            [
+                str(probe),
+                str(f["pkg"]),
+                str(f["fp32_a"]),
+                str(f["exp_nhwc_a"]),
+                str(f["in_c"]),
+                str(f["in_h"]),
+                str(f["in_w"]),
+                str(f["out_c"]),
+                str(f["out_h"]),
+                str(f["out_w"]),
+            ],
+            cwd=str(_REPO_ROOT),
+            env=get_tool_env(include_vivado=False),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(
+            proc.returncode, 0,
+            msg=f"static prepack probe failed\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
+        self.assertIn("PASS STATIC_PREPACK_NO_STAGING", proc.stdout)
 
 
 if __name__ == "__main__":

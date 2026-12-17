@@ -72,6 +72,11 @@ typedef litenpu_bo_partition_t litenpu_mem_partition_t;
 /* Reserved tag for session-owned temporary IO subviews: freeing an unpinned
  * session subview is safe even while the shared root BO is pinned elsewhere. */
 #define LITENPU_BO_TAG_SESSION_SUBVIEW 0x54u
+/* Reserved tags for runner-owned synthetic batch/async slice views and
+ * direct-IO override bindings (no device BO pin ownership). */
+#define LITENPU_RUNNER_BO_TAG_SLICE       0x51u
+#define LITENPU_RUNNER_BO_TAG_DIRECT_IN   0x52u
+#define LITENPU_RUNNER_BO_TAG_DIRECT_OUT  0x53u
 
 struct litenpu_bo {
     litenpu_dev_addr_t dev_addr;    /* 64-bit physical DMA byte address (or on-chip byte offset `[0..onchip_bytes)`) */

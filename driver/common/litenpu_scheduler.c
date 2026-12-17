@@ -1854,6 +1854,26 @@ static int sched_validate_bindings_locked(
     return LITENPU_OK;
 }
 
+int litenpu_sched_validate_binding_table(
+    litenpu_device_t              *dev,
+    const litenpu_binding_table_t *bindings)
+{
+    litenpu_bo_t *uniq[LITENPU_NUM_BINDABLE_SPACES];
+    bool          has_onchip = false;
+    uint32_t      onchip_core = 0u;
+    uint32_t      n_uniq = 0u;
+    int           rc;
+
+    if (dev == NULL || bindings == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_dev_lock(dev);
+    rc = sched_validate_bindings_locked(dev, bindings, &has_onchip,
+                                        &onchip_core, uniq, &n_uniq);
+    litenpu_dev_unlock(dev);
+    return rc;
+}
+
 static int sched_enqueue_deferred_locked(
     litenpu_device_t              *dev,
     uint32_t                       core_id,

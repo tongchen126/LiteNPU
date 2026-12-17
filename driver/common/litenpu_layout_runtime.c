@@ -755,6 +755,9 @@ int lp_layout_prepack_view_u8(
         if (shape == NULL || strides == NULL) {
             return LITENPU_ERR_NULL_PTR;
         }
+        if (view->ndim != 4u) {
+            return LITENPU_ERR_INVALID_ARG;
+        }
         if (shape[0] <= 0 || shape[1] <= 0 || shape[2] <= 0 ||
             shape[3] <= 0 || strides[0] < 0 || strides[1] < 0 ||
             strides[2] < 0 || strides[3] < 0) {
@@ -849,6 +852,9 @@ int lp_layout_prepack_view_u8(
 
         if (shape == NULL || strides == NULL) {
             return LITENPU_ERR_NULL_PTR;
+        }
+        if (view->ndim != 3u) {
+            return LITENPU_ERR_INVALID_ARG;
         }
         if (shape[0] <= 0 || shape[1] <= 0 || shape[2] <= 0 ||
             strides[0] < 0 || strides[1] < 0 || strides[2] < 0) {

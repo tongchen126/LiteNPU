@@ -196,7 +196,7 @@ Consolidated limits:
 | `CommandRing v2` order / default | 5..16 (`32 … 65536` descriptors), default 10 | `software/include/litenpu_abi.h:80-83` |
 | Fence wait timeout default | 5000 ms | `driver/common/litenpu_internal.h:82-83` |
 | Hardware DMA timeout default | `0x00100000` cycles | `software/include/litenpu_abi.h:50-51` |
-| Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile (one active in-flight request per context/session) | `driver/common/litenpu_session.c` |
+| Async slot bookkeeping capacity per session | 8 with host allocator; 4 without; 2 in bare-metal profile (context single-flight; public session async may have multiple in-flight requests across lazily grown arena slices up to capacity) | `driver/common/litenpu_session.c` |
 | Zero-malloc pools: models / sessions / delegates / contexts | 4 / 4 / 4 / 4 (bare-metal profile defaults 2 / 2 / 1; context pool 4) | `driver/common/litenpu_session.c`, `driver/common/litenpu_context.c` |
 | Static I/O arrays without a host allocator | 16 per model/session/context | `driver/common/litenpu_session.c`, `driver/common/litenpu_context.c` |
 
@@ -646,10 +646,14 @@ I/O views, async state) while sharing the model's immutable BOs. A context itsel
 thread-safe: operations within one context are in-order, and concurrent submissions on the same
 context (or any submit while an async request is still in flight) are rejected atomically with
 `LITENPU_ERR_BUSY` before view resolution/device/queue mutation. There is no silent queueing, no
-implicit lock, and no explicit stream. `litenpu_session_t` is 1-context sugar over one private
-session/runner; its `thread_safe` knob serializes session entry points when platform mutex hooks
-exist, but it still enforces one in-flight request and returns `LITENPU_ERR_BUSY` for overlapping
-submits.
+implicit lock, and no explicit stream. `litenpu_session_t` is a single-context sugar API over
+one private session/runner; its `thread_safe` knob serializes session entry points when platform
+mutex hooks exist. Public `litenpu_session_run_async()` lazily grows bounded runner arena slices
+(up to `async_slot_cap`, capped at `LITENPU_RUNNER_MAX_ARENA_SLOTS`) on pure-HW single-segment
+plans, so multiple in-flight async requests can occupy distinct arena slots up to that capacity;
+a request beyond capacity returns `LITENPU_ERR_BUSY` before mutation. `litenpu_context_run_async()`
+remains single-flight per context (a second submit returns `LITENPU_ERR_BUSY`). Non-pure-HW plans
+still run synchronously inside the session/context async slot and return replayable handles.
 
 `litenpu_context_bind_io()` binds a named input or output from the model metadata. It validates
 exact name, dtype compatibility (including FP32 boundary views for INT8/UINT8 models), layout
@@ -737,11 +741,14 @@ prepass (with multi-layer segment split/sync and grouped per-group scratch, `pur
 Parsing/quant helpers are unchanged from the Phase 5 public API contract.
 
 **Async / poll / wait / cancel:** `run_async()` gives real asynchronous CommandRing execution
-for pure-HW single-segment plans. The current production runner keeps one workspace root slot
-(`litenpu_runner_num_arena_slots() == 1`), so each context/session allows one active in-flight
-single-item async request; a second submit returns `LITENPU_ERR_BUSY` before mutation. Non-pure-HW plans (hybrid or
-multi-segment) run synchronously inside the async slot and return a replayable handle whose
-`poll`/`wait` reports the completed result. `poll()` returns `LITENPU_POLL_DONE`,
+for pure-HW single-segment plans. The runner starts with one workspace slice
+(`litenpu_runner_num_arena_slots() == 1`) and lazily grows synthetic per-slot slice views on
+demand (bounded by `LITENPU_RUNNER_ASYNC_MAX_SLOTS` / `async_slot_cap`; ONCHIP workspaces demote
+to DDR fallback on grow when fallback admission is enabled). Each context permits one active
+in-flight request (a second submit returns `LITENPU_ERR_BUSY` before mutation); public session
+`run_async()` can keep multiple requests in flight across distinct arena slots up to its bounded
+capacity. Non-pure-HW plans (hybrid or multi-segment) run synchronously inside the async slot and
+return a replayable handle whose `poll`/`wait` reports the completed result. `poll()` returns `LITENPU_POLL_DONE`,
 `LITENPU_POLL_PENDING`, the run's error code, or `LITENPU_ERR_JOB_NOT_FOUND` for unknown/stale
 handles; repeated poll after completion reports `DONE` until consumed. `wait()` consumes
 stats/output write-back once (also valid after `poll()` returned `DONE`); a wait timeout returns
@@ -1428,11 +1435,12 @@ callers may supply explicit `litenpu_pool_policy_t` regions or `litenpu_pool_ops
 **Workspace copies / `pipe_depth`.** `compiler/layout_normalize.py` emits `copies = 1` for every
 `lp_buffer_slot_t`; `compiler/plan_builder.py` emits `pipe_depth = 0` / `max_pipe_depth = 0`;
 the runtime validator/executor reject any active `tile_loop.pipe_depth > 0` with
-`LITENPU_ERR_UNSUPPORTED_OP` on frozen HW ABI v3, and the runner keeps one workspace root slot
-(`litenpu_runner_num_arena_slots() == 1`). Phase 5 therefore executes workspace copies = 1
+`LITENPU_ERR_UNSUPPORTED_OP` on frozen HW ABI v3; the runner initializes one workspace slice
+(`litenpu_runner_num_arena_slots() == 1`) and lazily grows bounded synthetic per-item/per-slot
+slice views over grown-in-place workspace root BOs. Phase 5 therefore executes workspace copies = 1
 (`workspace_req = sum PAD64(size_i)` over workspace slots). Phase 7's kernel batch path embeds
-bounded W=4 per-item workspace slice views over grown-in-place workspace root BOs (root BO count
-unchanged, warm heap/BO alloc 0; non-kernel batch remains serial W=1). A future schema-only
+bounded W=4 per-item workspace slice views (root BO count unchanged, warm heap/BO alloc 0;
+non-kernel batch remains serial W=1; session async lazy-grows slices up to bounded async capacity). A future schema-only
 `copies = C` plan would charge `sum PAD64(size_i * C)`; ABI v3 rejects `pipe_depth > 0`, so
 multi-copy plan workspaces are not admissible/executable today.
 
@@ -1483,12 +1491,18 @@ buffers; 512 descriptors / 32,768 B fits the default per-step and static pools e
   plans (`litenpu_runner_is_pure_hw_single_seg()`); non-pure-HW plans execute synchronously inside
   the async slot and return a replayable handle whose `poll`/`wait` reports the result. Direct
   internal runner async APIs return `LITENPU_ERR_UNSUPPORTED_OP` for non-pure-HW single-seg plans.
-* The current production runner keeps one workspace root slot (`litenpu_runner_num_arena_slots() == 1`),
-  so a context/session permits one in-flight single-item async request; a second submit returns
-  `LITENPU_ERR_BUSY` (backpressure; use another context for concurrent requests). The kernel batch
-  path uses bounded W=4 per-item slices over grown-in-place workspace roots (3 root BOs unchanged,
-  warm heap/BO alloc 0; one `submit_batch_ext` carrying all chunk items + one group-fence wait per
-  chunk; 5 items -> 4+1 chunks).
+* The runner starts with one workspace slice (`litenpu_runner_num_arena_slots() == 1`) and lazily
+  grows bounded per-slot slice views (`ensure_arena_slots` / session async lazy grow) up to the
+  configured async capacity (max 8 slots). A context permits one in-flight single-item async
+  request (a second submit returns `LITENPU_ERR_BUSY`; use another context for concurrent
+  context requests), while public session `run_async()` can keep multiple pure-HW single-segment
+  requests in flight across distinct arena slots up to capacity. Workspaces whose planned ONCHIP
+  slot is demoted to DDR ARENA fallback (including mixed slot-4 ONCHIP / slot-6 DDR roots) grow
+  shared-root slice views with no-pin raw-address bindings; kernel batch slice views carry
+  synthetic `LITENPU_RUNNER_BO_TAG_SLICE` ownership. The kernel batch path uses bounded W=4
+  per-item slices over grown-in-place workspace roots (3 root BOs unchanged, warm heap/BO alloc 0;
+  one `submit_batch_ext` carrying all chunk items + one group-fence wait per chunk; 5 items ->
+  4+1 chunks).
 * Non-kernel/direct `run_batch()` streams frames serially through the single workspace root/slot;
   it does not need `num_items <= 8`, and aggregated stats are reported on success. Kernel-path
   `submit_batch_ext` batches up to `litenpu_runner_batch_capacity()` (4) items per chunk and falls

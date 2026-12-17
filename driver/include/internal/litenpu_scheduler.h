@@ -220,6 +220,11 @@ int litenpu_sched_kernel_graph_release_handle(
  * supports the required features), submission fails deterministically with `LITENPU_ERR_BUSY`
  * before mutating slots/pins/ring state; callers may retry after in-flight work retires.
  */
+/* Standard scheduler binding/ownership validation (no submission side effects). */
+int litenpu_sched_validate_binding_table(
+    litenpu_device_t              *dev,
+    const litenpu_binding_table_t *bindings);
+
 int litenpu_submit_graph(
     litenpu_device_t              *dev,
     const litenpu_cmd_graph_t     *graph,
