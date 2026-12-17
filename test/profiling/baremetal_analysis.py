@@ -167,6 +167,42 @@ def _extract_defines(text: str, name: str) -> list[int]:
     return vals
 
 
+def _resolve_define_value(text: str, name: str, depth: int = 0) -> int | None:
+    """Resolve a numeric `#define` expression, substituting same-file macros."""
+    if depth > 8:
+        return None
+    raw = None
+    for m in re.finditer(
+        rf"^\s*#\s*define\s+{re.escape(name)}\s+(.+?)\s*(?:/\*.*)?$",
+        text,
+        re.MULTILINE,
+    ):
+        raw = re.sub(r"/\*.*?\*/", "", m.group(1)).strip()
+        raw = raw.split("//", 1)[0].strip()
+        break
+    if raw is None:
+        return None
+    expr = re.sub(r"\b(0x[0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", raw)
+
+    def _subst(match: re.Match[str]) -> str:
+        ident = match.group(0)
+        val = _resolve_define_value(text, ident, depth + 1)
+        if val is None:
+            raise ValueError(ident)
+        return str(val)
+
+    try:
+        expr = re.sub(r"\b[A-Za-z_][A-Za-z0-9_]*\b", _subst, expr)
+    except ValueError:
+        return None
+    if not re.fullmatch(r"[0-9a-fA-FxX+\-*/%() \t]+", expr):
+        return None
+    try:
+        return int(eval(expr, {"__builtins__": {}}, {}))
+    except Exception:
+        return None
+
+
 def _bool_markers(text: str, markers: list[str]) -> dict[str, bool]:
     return {m: (m in text) for m in markers}
 
@@ -428,7 +464,11 @@ def baremetal_static_audit(force: bool = False) -> dict[str, Any]:
     scratch_bytes_bm = _extract_define(runtime_config_h, "LITENPU_RUNNER_STATIC_SCRATCH_BYTES") or 20480
     pool_budget_bm = _extract_define(runtime_config_h, "LITENPU_POOL_STATIC_BUDGET_BYTES") or 655360
     plan_cache_slot_bm = _extract_define(pool_h, "LITENPU_POOL_MODEL_PLAN_CACHE_SLOT_BYTES") or 16384
-    model_template_slot_bm = desc_cap_bm * 64
+    model_template_slot_bm = _resolve_define_value(
+        runtime_config_h, "LITENPU_MODEL_TEMPLATE_SLOT_BYTES"
+    )
+    if model_template_slot_bm is None:
+        model_template_slot_bm = desc_cap_bm * 64
     shared_static = {
         "profile_baremetal_defines_present": (
             "LITENPU_PROFILE_BAREMETAL" in runtime_config_h and
