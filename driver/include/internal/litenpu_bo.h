@@ -69,6 +69,10 @@ typedef litenpu_bo_partition_t litenpu_mem_partition_t;
  * Exposed transparently so bare-metal callers can declare static `litenpu_bo_t` arrays in `.bss`
  * and pass them via `litenpu_pool_cfg_t.bo_slots` with zero `malloc`.
  */
+/* Reserved tag for session-owned temporary IO subviews: freeing an unpinned
+ * session subview is safe even while the shared root BO is pinned elsewhere. */
+#define LITENPU_BO_TAG_SESSION_SUBVIEW 0x54u
+
 struct litenpu_bo {
     litenpu_dev_addr_t dev_addr;    /* 64-bit physical DMA byte address (or on-chip byte offset `[0..onchip_bytes)`) */
     uint64_t           size_bytes;  /* 64-bit logical buffer size in bytes */

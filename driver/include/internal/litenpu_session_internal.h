@@ -226,6 +226,7 @@ int  sess_acquire_io_spec(
     const litenpu_tensor_view_t *view,
     const litenpu_io_info_t     *info,
     bool                         for_async_out,
+    bool                         share_reusable_staging,
     size_t                      *static_bump_off_io,
     sess_io_res_t               *res_out);
 int  sess_prepack_input_view(
@@ -274,6 +275,7 @@ int  sess_prepare_input_binding(
     litenpu_session_t           *sess,
     uint32_t                     io_idx,
     const litenpu_tensor_view_t *in_view,
+    bool                         share_reusable_staging,
     size_t                      *static_bump_off_io,
     litenpu_runner_in_t         *run_in_out,
     sess_io_res_t               *io_res);
@@ -282,6 +284,7 @@ int  sess_prepare_output_binding(
     uint32_t               io_idx,
     litenpu_tensor_view_t *out_view,
     bool                   for_async_out,
+    bool                   share_reusable_staging,
     size_t                *static_bump_off_io,
     litenpu_runner_out_t  *run_out_out,
     sess_io_res_t         *io_res);

@@ -229,6 +229,14 @@ int      litenpu_runner_run(
     litenpu_run_stats_t *stats_out);
 
 uint32_t litenpu_runner_num_arena_slots(const litenpu_runner_t *runner);
+/*
+ * Lazily grow the runner's workspace slices so up to `want` asynchronous
+ * arena slots can be in flight (bounded by internal max slots and device
+ * memory admission; falls back to fewer slots on OOM/ONCHIP models). Returns
+ * the achieved arena slot count (>= 1 on a valid runner).
+ */
+uint32_t litenpu_runner_ensure_arena_slots(litenpu_runner_t *runner,
+                                           uint32_t          want);
 bool     litenpu_runner_is_pure_hw_single_seg(const litenpu_runner_t *runner);
 
 int      litenpu_runner_get_io_copy_stats(

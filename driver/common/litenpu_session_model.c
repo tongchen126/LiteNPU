@@ -620,8 +620,17 @@ int litenpu_bm_model_run_batch(
 
     if (litenpu_runner_is_pure_hw_single_seg(sess->runner)) {
         litenpu_runner_async_t reqs[LITENPU_RUNNER_MAX_ARENA_SLOTS];
-        uint32_t               nslots = litenpu_runner_num_arena_slots(sess->runner);
-        uint32_t               W = (nslots > 0u) ? nslots : 1u;
+        uint32_t               want = batch_size;
+        uint32_t               nslots;
+        uint32_t               W;
+        if (want > (uint32_t)LITENPU_RUNNER_MAX_ARENA_SLOTS) {
+            want = (uint32_t)LITENPU_RUNNER_MAX_ARENA_SLOTS;
+        }
+        if (want > 1u) {
+            (void)litenpu_runner_ensure_arena_slots(sess->runner, want);
+        }
+        nslots = litenpu_runner_num_arena_slots(sess->runner);
+        W = (nslots > 0u) ? nslots : 1u;
         uint32_t               in_flight = 0u;
         uint32_t               head      = 0u;
         uint32_t               tail      = 0u;

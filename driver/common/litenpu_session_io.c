@@ -262,6 +262,7 @@ int sess_prepare_input_binding(
     litenpu_session_t           *sess,
     uint32_t                     io_idx,
     const litenpu_tensor_view_t *in_view,
+    bool                         share_reusable_staging,
     size_t                      *static_bump_off_io,
     litenpu_runner_in_t         *run_in_out,
     sess_io_res_t               *io_res)
@@ -278,7 +279,8 @@ int sess_prepare_input_binding(
         return rc;
     }
     rc = sess_acquire_io_spec(
-        sess, 0u, (uint8_t)io_idx, in_view, info, false, static_bump_off_io, io_res);
+        sess, 0u, (uint8_t)io_idx, in_view, info, false,
+        share_reusable_staging, static_bump_off_io, io_res);
     if (rc != LITENPU_OK) {
         return rc;
     }
@@ -348,6 +350,7 @@ int sess_prepare_input_binding(
                 sess_set_error(sess, "Failed to create input BO subview", rc);
                 return rc;
             }
+            io_res->subview_bo->reserved = (uint8_t)LITENPU_BO_TAG_SESSION_SUBVIEW;
             run_in_out->bo_opt = io_res->subview_bo;
         }
         run_in_out->data      = host_p;
@@ -1254,6 +1257,7 @@ int sess_acquire_io_spec(
     const litenpu_tensor_view_t *view,
     const litenpu_io_info_t     *info,
     bool                         for_async_out,
+    bool                         share_reusable_staging,
     size_t                      *static_bump_off_io,
     sess_io_res_t               *res_out)
 {
@@ -1432,13 +1436,13 @@ int sess_acquire_io_spec(
         }
         if (need_staging > 0u) {
             if (e != NULL && e->staging_host != NULL && !e->staging_is_static &&
-                e->pin_count == 1u) {
+                (e->pin_count == 1u || share_reusable_staging)) {
                 res_out->staging_host  = e->staging_host;
                 res_out->staging_bytes = e->staging_bytes;
                 res_out->staging_owned = false;
             } else if (sess->dev->hooks.host_alloc != NULL) {
                 if (e != NULL && e->staging_host == NULL && !e->staging_is_static &&
-                    e->pin_count == 1u) {
+                    (e->pin_count == 1u || share_reusable_staging)) {
                     void *buf = sess->dev->hooks.host_alloc(
                         sess->dev->hooks.user_ctx,
                         need_staging,
@@ -1457,13 +1461,14 @@ int sess_acquire_io_spec(
                     res_out->staging_bytes = need_staging;
                     res_out->staging_owned = false;
                 } else {
-                    bool reuse_busy = sess_staging_in_active_async(
+                    bool staging_active = sess_staging_in_active_async(
                         sess, sess->reusable_staging);
+                    bool reuse_busy = staging_active && !share_reusable_staging;
                     bool can_reuse = for_async_out && sess->reusable_staging != NULL &&
                                      sess->reusable_staging_bytes >= need_staging && !reuse_busy;
                     bool can_grow = for_async_out &&
                                     (sess->reusable_staging == NULL ||
-                                     (!reuse_busy &&
+                                     (!staging_active &&
                                       sess->reusable_staging_bytes < need_staging));
                     if (can_reuse) {
                         res_out->staging_host  = sess->reusable_staging;
@@ -1888,6 +1893,7 @@ int sess_prepare_output_binding(
     uint32_t               io_idx,
     litenpu_tensor_view_t *out_view,
     bool                   for_async_out,
+    bool                   share_reusable_staging,
     size_t                *static_bump_off_io,
     litenpu_runner_out_t  *run_out_out,
     sess_io_res_t         *io_res)
@@ -1904,7 +1910,8 @@ int sess_prepare_output_binding(
         return rc;
     }
     rc = sess_acquire_io_spec(
-        sess, 1u, (uint8_t)io_idx, out_view, info, for_async_out, static_bump_off_io, io_res);
+        sess, 1u, (uint8_t)io_idx, out_view, info, for_async_out,
+        share_reusable_staging, static_bump_off_io, io_res);
     if (rc != LITENPU_OK) {
         return rc;
     }
@@ -1935,6 +1942,7 @@ int sess_prepare_output_binding(
                 sess_set_error(sess, "Failed to create output BO subview", rc);
                 return rc;
             }
+            io_res->subview_bo->reserved = (uint8_t)LITENPU_BO_TAG_SESSION_SUBVIEW;
             run_out_out->bo_opt = io_res->subview_bo;
         }
         run_out_out->data      = host_p;
