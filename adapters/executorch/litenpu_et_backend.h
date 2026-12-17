@@ -76,7 +76,11 @@ enum class ScalarType : uint8_t {
  * `bo`/`bo_offset` fields are appended to preserve existing positional initialization.
  * Standalone callers control `layout` directly; the ExecuTorch framework wrapper
  * selects RAW for contiguous raw-shaped tensors matching the package RAW storage
- * geometry and LOGICAL for logical/FP32/strided tensors.
+ * geometry and for INT8/UINT8 logical-shaped channels-last tensors whose explicit
+ * strides already match dense RAW physical order. FP32 channels-last remaps keep
+ * that remapped raw shape with zero strides but emit `LITENPU_IO_LAYOUT_NHWC` so the
+ * runtime suppresses legacy logical-shape auto-transpose while still linearly
+ * quantizing/dequantizing. Dense logical/strided tensors keep LOGICAL.
  */
 struct TensorView {
     void              *data{nullptr};
@@ -116,19 +120,22 @@ struct EValueSpan {
 };
 
 /* Per-context handle-owned conversion buffers. `in_views`/`out_views` are created only
- * when a side exceeds `kMaxIoViews`; `et_views` only when total IO exceeds the inline
- * 2*kMaxIoViews wrapper stack capacity. All are allocated once when the context is
+ * when a side exceeds `kMaxIoViews`. Both are allocated once when the context is
  * created and freed with this record on handle destroy/context failure cleanup. */
 struct ContextRecord {
     litenpu_context_t     *ctx{nullptr};
     litenpu_tensor_view_t *in_views{nullptr};
     litenpu_tensor_view_t *out_views{nullptr};
-    TensorView            *et_views{nullptr};
     /* Packed ownership/lease state: [31:8] owner token, [7:1] active call
      * lease count, [0] async request in flight. Fast-path execute acquires a
      * lease lock-free with a single 32-bit CAS so a record can never be
      * evicted/reused while a request is active. */
     uint32_t               state{0};
+    /* Active async request handle id matching the record async bit. Set before
+     * publishing the async bit on execute_async and cleared only when the matching
+     * handle reaches a terminal outcome; mismatched/stale poll/wait/cancel calls
+     * never release async eviction protection. Accessed with atomic builtins. */
+    uint64_t               active_async_handle_id{0};
     uintptr_t              owner_thread_tag{0};
 
     ContextRecord() noexcept = default;
@@ -136,7 +143,6 @@ struct ContextRecord {
     {
         delete[] in_views;
         delete[] out_views;
-        delete[] et_views;
     }
 
     ContextRecord(const ContextRecord &) = delete;
@@ -227,7 +233,11 @@ public:
 
     /* Optional pure-HW async / batch entry points on the per-thread context. The async
      * handle is owned by the calling thread's context; poll/wait/cancel must be issued
-     * from that same caller-serialized context (or callers use distinct contexts). */
+     * from that same caller-serialized context (or callers use distinct contexts).
+     * The record tracks the active async handle id and keeps eviction protection until
+     * that matching request reaches a terminal outcome (completion/error/cancel/timeout
+     * semantics preserved); wrong/stale handles return JOB_NOT_FOUND/BUSY without
+     * clearing the in-flight protection. */
     int execute_async(
         BackendHandle          *handle,
         const EValueSpan       &args,
@@ -262,6 +272,8 @@ public:
 
     void destroy(BackendHandle *handle) const noexcept;
 
+    /* Returns a per-thread snapshot copied under the handle mutex; the pointer stays
+     * valid until the next call on the same thread (preserves the const char * API). */
     static const char *last_error(const BackendHandle *handle) noexcept;
     static uint32_t    num_inputs(const BackendHandle *handle) noexcept;
     static uint32_t    num_outputs(const BackendHandle *handle) noexcept;

@@ -27,6 +27,10 @@ constexpr uint32_t kEtltMagic       = 0x544C5445u; /* "ETLT" */
 constexpr size_t   kEtltHeaderBytes = 16u;
 constexpr uint32_t kTlsCacheSlots   = 16u;
 constexpr uint32_t kTlsCacheBuckets = 32u;
+constexpr size_t   kLastErrorSnapshotCap = 512u;
+
+/* Per-thread snapshot returned by LiteNPUBackend::last_error (no per-call allocation). */
+thread_local char g_last_error_snapshot[kLastErrorSnapshotCap];
 
 uint32_t read_le32(const uint8_t *p) noexcept
 {
@@ -250,9 +254,12 @@ enum EtViewLayoutChoice {
  * explicit strides already match the dense package RAW physical order (channels-
  * last NCHW/NCL). Same-dtype raw-shaped INT8/UINT8 (and other exact-dtype)
  * tensors pass through without layout/quant staging; FP32 boundary tensors use
- * RAW only for an explicitly raw-shaped/channels-last tensor and otherwise keep
- * the existing LOGICAL quant/dequant path. Symmetric logical/RAW shapes with
- * dense logical strides retain legacy LOGICAL behavior.
+ * RAW only for an explicitly raw-shaped tensor and otherwise keep the existing
+ * LOGICAL quant/dequant path. Channels-last FP32 remaps keep the remapped raw
+ * shape/zero strides but emit LITENPU_IO_LAYOUT_NHWC (never RAW) so a symmetric
+ * logical==RAW shape cannot trigger the runtime legacy FP32 auto-transpose,
+ * while INT8/UINT8 channels-last remaps remain RAW. Symmetric logical/RAW
+ * shapes with dense logical strides retain legacy LOGICAL behavior.
  */
 EtViewLayoutChoice select_et_view_layout(
     const litenpu_io_info_t *info,
@@ -676,6 +683,38 @@ void record_set_async(ContextRecord *rec, bool inflight) noexcept
     }
 }
 
+bool record_async_active_for(const ContextRecord *rec,
+                             const litenpu_async_handle_t &handle) noexcept
+{
+    if (rec == nullptr || handle.handle_id == 0u) {
+        return false;
+    }
+    return __atomic_load_n(&rec->active_async_handle_id, __ATOMIC_ACQUIRE) ==
+           handle.handle_id;
+}
+
+void record_begin_async(ContextRecord *rec,
+                        const litenpu_async_handle_t &handle) noexcept
+{
+    if (rec == nullptr || handle.handle_id == 0u) {
+        return;
+    }
+    __atomic_store_n(&rec->active_async_handle_id, handle.handle_id, __ATOMIC_RELEASE);
+    record_set_async(rec, true);
+}
+
+void record_clear_async_if_active(ContextRecord *rec,
+                                  const litenpu_async_handle_t &handle) noexcept
+{
+    if (!record_async_active_for(rec, handle)) {
+        return;
+    }
+    /* Clear the matching handle id before releasing the async bit so a reclaim
+     * that observes low byte 0 can never attach to a stale active handle id. */
+    __atomic_store_n(&rec->active_async_handle_id, 0u, __ATOMIC_RELEASE);
+    record_set_async(rec, false);
+}
+
 uint32_t record_assign_new_token_locked(BackendHandle *handle,
                                         ContextRecord *rec,
                                         uintptr_t thread_tag) noexcept
@@ -697,6 +736,7 @@ uint32_t record_assign_new_token_locked(BackendHandle *handle,
         const uint32_t next = tok << kRecordTokenShift;
         if (__atomic_compare_exchange_n(
                 &rec->state, &s, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&rec->active_async_handle_id, 0u, __ATOMIC_RELEASE);
             rec->owner_thread_tag = thread_tag;
             return tok;
         }
@@ -900,20 +940,6 @@ int allocate_context_record_views(BackendHandle *handle, ContextRecord *rec) noe
     if (handle->num_outputs > kMaxIoViews) {
         rec->out_views = new (std::nothrow) litenpu_tensor_view_t[handle->num_outputs];
         if (rec->out_views == nullptr) {
-            return LITENPU_ERR_NO_MEM;
-        }
-    }
-    const uint64_t total_io = static_cast<uint64_t>(handle->num_inputs) +
-                              static_cast<uint64_t>(handle->num_outputs);
-    const uint64_t wrapper_inline = static_cast<uint64_t>(kMaxIoViews) * 2u;
-    if (total_io > wrapper_inline) {
-        const uint64_t max_elems =
-            static_cast<uint64_t>(static_cast<size_t>(-1)) / sizeof(TensorView);
-        if (total_io > max_elems) {
-            return LITENPU_ERR_NO_MEM;
-        }
-        rec->et_views = new (std::nothrow) TensorView[static_cast<size_t>(total_io)];
-        if (rec->et_views == nullptr) {
             return LITENPU_ERR_NO_MEM;
         }
     }
@@ -1571,7 +1597,7 @@ int LiteNPUBackend::execute_async(
     if (rc != LITENPU_OK) {
         return context_failure_error(handle, ctx, "Context async submit failed", rc);
     }
-    record_set_async(rec, true);
+    record_begin_async(rec, *async_handle_out);
     handle_clear_error(handle);
     return LITENPU_OK;
 }
@@ -1595,7 +1621,7 @@ int LiteNPUBackend::poll(
     if (rc == LITENPU_POLL_PENDING) {
         return rc;
     }
-    record_set_async(rec, false);
+    record_clear_async_if_active(rec, async_handle);
     if (rc == LITENPU_POLL_DONE) {
         handle_clear_error(handle);
         return rc;
@@ -1626,8 +1652,13 @@ int LiteNPUBackend::wait(
         stats_ptr = &stats;
     }
     const int rc = litenpu_context_wait(ctx, async_handle, timeout_ms, stats_ptr);
-    if (rc != LITENPU_ERR_HAL_TIMEOUT) {
-        record_set_async(rec, false);
+    /* Timeout keeps the request in flight; BUSY means another waiter still owns
+     * it. All other matching outcomes are terminal for this request (success or
+     * terminal error), while mismatched/stale handles leave protection intact. */
+    if (rc != LITENPU_ERR_HAL_TIMEOUT &&
+        rc != LITENPU_ERR_BUSY &&
+        rc != LITENPU_ERR_JOB_BUSY) {
+        record_clear_async_if_active(rec, async_handle);
     }
     if (rc != LITENPU_OK) {
         return context_failure_error(handle, ctx, "Context wait failed", rc);
@@ -1661,7 +1692,7 @@ int LiteNPUBackend::cancel(
     if (rc != LITENPU_OK) {
         return context_failure_error(handle, ctx, "Context cancel failed", rc);
     }
-    record_set_async(rec, false);
+    record_clear_async_if_active(rec, async_handle);
     handle_clear_error(handle);
     return LITENPU_OK;
 }
@@ -1745,7 +1776,14 @@ const char *LiteNPUBackend::last_error(const BackendHandle *handle) noexcept
         return "NULL BackendHandle";
     }
     MutexGuard guard(handle->mu);
-    return handle->last_error.c_str();
+    const size_t n = (handle->last_error.size() < (kLastErrorSnapshotCap - 1u))
+                         ? handle->last_error.size()
+                         : (kLastErrorSnapshotCap - 1u);
+    if (n > 0u) {
+        std::memcpy(g_last_error_snapshot, handle->last_error.data(), n);
+    }
+    g_last_error_snapshot[n] = '\0';
+    return g_last_error_snapshot;
 }
 
 uint32_t LiteNPUBackend::num_inputs(const BackendHandle *handle) noexcept
@@ -1782,15 +1820,28 @@ ScalarType map_et_scalar_type(::executorch::aten::ScalarType st) noexcept
     litenpu_tensor_view_t             *dst) noexcept
 {
     if (arg == nullptr || !arg->isTensor()) {
+        handle_set_error(
+            handle,
+            is_input ? "Expected input to be an ExecuTorch tensor"
+                     : "Expected output to be an ExecuTorch tensor",
+            LITENPU_ERR_INVALID_ARG);
         return ::executorch::runtime::Error::InvalidArgument;
     }
     const auto &t = arg->toTensor();
     const ssize_t ndim = t.dim();
     if (ndim < 0 || static_cast<uint32_t>(ndim) > LITENPU_TENSOR_MAX_DIMS) {
+        handle_set_error(
+            handle,
+            is_input ? "Unsupported input tensor ndim" : "Unsupported output tensor ndim",
+            LITENPU_ERR_INVALID_ARG);
         return ::executorch::runtime::Error::InvalidArgument;
     }
     const auto sizes = t.sizes();
     if (ndim > 0 && sizes.data() == nullptr) {
+        handle_set_error(
+            handle,
+            is_input ? "Invalid input tensor sizes" : "Invalid output tensor sizes",
+            LITENPU_ERR_INVALID_ARG);
         return ::executorch::runtime::Error::InvalidArgument;
     }
     const uint8_t mapped = map_scalar_type(map_et_scalar_type(t.scalar_type()));
@@ -1849,7 +1900,14 @@ ScalarType map_et_scalar_type(::executorch::aten::ScalarType st) noexcept
                 dst->shape[i] = raw_shape[i];
                 dst->byte_strides[i] = 0;
             }
-            dst->layout = static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW);
+            /* INT8/UINT8 channels-last remaps stay RAW pass-through. FP32 remaps
+             * (even when a symmetric NCHW/NCL shape makes raw_shape == info->shape)
+             * use the explicit NHWC/NLC marker so the runtime never applies legacy
+             * logical-shape auto-transposition while still quantizing/dequantizing
+             * linearly over the dense channel-last bytes. */
+            dst->layout = (mapped == static_cast<uint8_t>(LITENPU_DTYPE_FP32))
+                              ? static_cast<uint8_t>(LITENPU_IO_LAYOUT_NHWC)
+                              : static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW);
         } else if (choice == ET_VIEW_LAYOUT_RAW_SAME) {
             dst->layout = static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW);
         }
@@ -1941,11 +1999,15 @@ bool LiteNPUETBackend::is_available() const
     (void)context;
     auto *bh = static_cast<BackendHandle *>(handle);
     if (bh == nullptr || bh->model == nullptr) {
+        if (bh != nullptr) {
+            handle_set_error(bh, "Invalid LiteNPU backend handle", LITENPU_ERR_NULL_PTR);
+        }
         return ::executorch::runtime::Error::InvalidArgument;
     }
     const size_t total = static_cast<size_t>(bh->num_inputs) +
                          static_cast<size_t>(bh->num_outputs);
     if (args.size() != total) {
+        handle_set_error(bh, "ExecuTorch args span length mismatch", LITENPU_ERR_INVALID_ARG);
         return ::executorch::runtime::Error::InvalidArgument;
     }
 

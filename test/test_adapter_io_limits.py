@@ -151,8 +151,7 @@ int main(int argc, char **argv)
         LiteNPUBackend::num_outputs(handle) != IO_COUNT) return 5;
     if (handle->num_contexts != 1u || handle->contexts == nullptr ||
         handle->contexts[0] == nullptr || handle->contexts[0]->ctx == nullptr ||
-        handle->contexts[0]->in_views == nullptr || handle->contexts[0]->out_views == nullptr ||
-        handle->contexts[0]->et_views == nullptr) {
+        handle->contexts[0]->in_views == nullptr || handle->contexts[0]->out_views == nullptr) {
         backend.destroy(handle);
         return 6;
     }
@@ -284,7 +283,7 @@ int main(int argc, char **argv)
         if (!thread_ok) return 33;
         if (handle->num_contexts != 2u) return 34;
         if (handle->contexts[1] == nullptr || handle->contexts[1]->in_views == nullptr ||
-            handle->contexts[1]->out_views == nullptr || handle->contexts[1]->et_views == nullptr) {
+            handle->contexts[1]->out_views == nullptr) {
             return 35;
         }
     }
@@ -483,8 +482,7 @@ int main(int argc, char **argv)
     std::vector<CompileSpec> specs{{"device_uri", MOCK_URI}, {"fallback_policy", "disabled"}};
     if (backend.init(pb, specs, &handle) != LITENPU_OK || handle == nullptr) return 4;
     if (handle->contexts == nullptr || handle->contexts[0] == nullptr ||
-        handle->contexts[0]->in_views == nullptr || handle->contexts[0]->out_views == nullptr ||
-        handle->contexts[0]->et_views == nullptr) return 5;
+        handle->contexts[0]->in_views == nullptr || handle->contexts[0]->out_views == nullptr) return 5;
 
     TensorView ins[IO_COUNT];
     TensorView outs[IO_COUNT];
@@ -575,7 +573,7 @@ int main(int argc, char **argv)
     if (thread_repeat_new != 0u || thread_repeat_new_bytes != 0u || thread_repeat_heap != 0u) return 11;
     if (thread_repeat_pm > 64u) return 11;
     if (handle->contexts[1] == nullptr || handle->contexts[1]->in_views == nullptr ||
-        handle->contexts[1]->out_views == nullptr || handle->contexts[1]->et_views == nullptr) return 12;
+        handle->contexts[1]->out_views == nullptr) return 12;
 
     count_reset(); count_on();
     std::memset(out_buf, 0, sizeof(out_buf));
@@ -686,9 +684,24 @@ int main(int argc, char **argv)
                         IO_ELEMS) != 0) return 6;
     }
     auto bad_rc = et_be.execute(exec_ctx, res.get(), {args, IO_COUNT * 2u - 1u});
+    if (bad_rc != executorch::runtime::Error::InvalidArgument) return 7;
+    {
+        auto *bh = static_cast<litenpu::executorch::BackendHandle *>(res.get());
+        const char *err = litenpu::executorch::LiteNPUBackend::last_error(bh);
+        if (err == nullptr || std::strstr(err, "mismatch") == nullptr) return 7;
+    }
+    std::memset(out_buf, 0, sizeof(out_buf));
+    if (et_be.execute(exec_ctx, res.get(), {args, IO_COUNT * 2u}) != executorch::runtime::Error::Ok) return 7;
+    for (int i = 0; i < IO_COUNT; ++i) {
+        if (std::memcmp(out_buf[i], expected.data() + static_cast<size_t>(i) * IO_ELEMS,
+                        IO_ELEMS) != 0) return 7;
+    }
+    {
+        auto *bh = static_cast<litenpu::executorch::BackendHandle *>(res.get());
+        if (litenpu::executorch::LiteNPUBackend::last_error(bh)[0] != '\0') return 7;
+    }
     for (int i = 0; i < IO_COUNT * 2; ++i) delete args[i];
     et_be.destroy(res.get());
-    if (bad_rc != executorch::runtime::Error::InvalidArgument) return 7;
     std::printf("PASS ET_BACKEND_INTERFACE_GT16_IO\n");
     return 0;
 }
@@ -880,13 +893,21 @@ static OrtStatus *ORT_API_CALL fake_get_data(OrtValue *v, void **out)
     *out = v->data;
     return NULL;
 }
+static int g_fail_in_count = 0;
+static int g_fail_out_count = 0;
 static OrtStatus *ORT_API_CALL fake_in_count(const OrtKernelContext *c, size_t *out)
 {
+    if (g_fail_in_count) {
+        return fake_create_status(ORT_FAIL, "fake input count failure");
+    }
     *out = c->num_in;
     return NULL;
 }
 static OrtStatus *ORT_API_CALL fake_out_count(const OrtKernelContext *c, size_t *out)
 {
+    if (g_fail_out_count) {
+        return fake_create_status(ORT_FAIL, "fake output count failure");
+    }
     *out = c->num_out;
     return NULL;
 }
@@ -1001,6 +1022,19 @@ int main(int argc, char **argv)
         rc = litenpu_ort_custom_op_compute_batch(kern, &item, 1u, 0u, &stats);
         if (rc != LITENPU_OK || !outputs_match(out_buf, expected)) return 8;
     }
+    /* Direct-C error preservation: failed compute records error, next success clears it. */
+    {
+        litenpu_tensor_view_t bad_inv = inv[0];
+        bad_inv.data = NULL;
+        memset(&stats, 0, sizeof(stats));
+        rc = litenpu_ort_custom_op_compute(kern, &bad_inv, 1u, &outv[0], 1u, &stats);
+        if (rc == LITENPU_OK) return 17;
+        if (litenpu_ort_custom_op_last_error(kern)[0] == '\0') return 17;
+        memset(out_buf, 0, sizeof(out_buf));
+        rc = litenpu_ort_custom_op_compute(kern, inv, IO_COUNT, outv, IO_COUNT, &stats);
+        if (rc != LITENPU_OK || !outputs_match(out_buf, expected)) return 17;
+        if (litenpu_ort_custom_op_last_error(kern)[0] != '\0') return 17;
+    }
     litenpu_ort_custom_op_destroy(kern);
     kern = NULL;
 
@@ -1092,8 +1126,38 @@ int main(int argc, char **argv)
         kctx.num_in = IO_COUNT - 1u;
         st = op->KernelComputeV2(kernel, &kctx);
         if (st == NULL || fake_err_code(st) == ORT_OK) return 16;
+        if (strstr(litenpu_ort_custom_op_last_error(kernel), "IO count mismatch") == NULL) return 16;
         fake_rel_status(st);
         kctx.num_in = IO_COUNT;
+
+        /* Early ORT-context API failures and NULL context must record last_error too. */
+        g_fail_in_count = 1;
+        st = op->KernelComputeV2(kernel, &kctx);
+        g_fail_in_count = 0;
+        if (st == NULL || fake_err_code(st) == ORT_OK) return 17;
+        if (strstr(litenpu_ort_custom_op_last_error(kernel), "fake input count failure") == NULL) {
+            return 17;
+        }
+        fake_rel_status(st);
+        g_fail_out_count = 1;
+        st = op->KernelComputeV2(kernel, &kctx);
+        g_fail_out_count = 0;
+        if (st == NULL || fake_err_code(st) == ORT_OK) return 17;
+        if (strstr(litenpu_ort_custom_op_last_error(kernel), "fake output count failure") == NULL) {
+            return 17;
+        }
+        fake_rel_status(st);
+        st = op->KernelComputeV2(kernel, NULL);
+        if (st == NULL || fake_err_code(st) == ORT_OK) return 17;
+        if (strstr(litenpu_ort_custom_op_last_error(kernel), "NULL OrtKernelContext") == NULL) {
+            return 17;
+        }
+        fake_rel_status(st);
+        memset(pool_out, 0, sizeof(pool_out));
+        st = op->KernelComputeV2(kernel, &kctx);
+        if (st != NULL) { fake_rel_status(st); return 17; }
+        if (!outputs_match(pool_out, expected)) return 17;
+        if (litenpu_ort_custom_op_last_error(kernel)[0] != '\0') return 17;
 
         op->KernelDestroy(kernel);
     }

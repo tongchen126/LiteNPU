@@ -921,6 +921,7 @@ int main(int argc, char **argv)
 
 
 _ET_PROBE_CPP = r"""
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1084,6 +1085,231 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Async protection: wrong/stale handle poll/wait/cancel must never clear the
+     * in-flight protection, and an extra caller under pool pressure must reclaim
+     * an idle record instead of the protected in-flight record. */
+    {
+        BackendHandle *ah_handle = nullptr;
+        if (!init_handle(&ah_handle)) return 41;
+        std::vector<uint8_t> out(expected.size(), 0u);
+        TensorView tin, tout;
+        fill_view(&tin, const_cast<uint8_t *>(input.data()), input.size());
+        fill_view(&tout, out.data(), out.size());
+        EValueSpan ins{&tin, 1u};
+        EValueSpan outs{&tout, 1u};
+        litenpu_async_handle_t ah{};
+        if (backend.execute_async(ah_handle, ins, outs, &ah) != LITENPU_OK ||
+            ah.handle_id == 0u) return 42;
+        litenpu::executorch::ContextRecord *main_rec = nullptr;
+        for (uint32_t i = 0u; i < ah_handle->num_contexts; ++i) {
+            auto *r = ah_handle->contexts[i];
+            if (r != nullptr && r->active_async_handle_id == ah.handle_id &&
+                (r->state & 1u) != 0u) {
+                main_rec = r;
+                break;
+            }
+        }
+        if (main_rec == nullptr) return 43;
+        const uintptr_t main_owner = main_rec->owner_thread_tag;
+        litenpu_async_handle_t wrong = ah;
+        wrong.handle_id = ah.handle_id + 0x1000ULL;
+        if (backend.poll(ah_handle, wrong) != LITENPU_ERR_JOB_NOT_FOUND) return 44;
+        if ((main_rec->state & 1u) == 0u ||
+            main_rec->active_async_handle_id != ah.handle_id) return 45;
+        if (backend.wait(ah_handle, wrong, 10u, nullptr) != LITENPU_ERR_JOB_NOT_FOUND) return 46;
+        if ((main_rec->state & 1u) == 0u) return 47;
+        if (backend.cancel(ah_handle, wrong) != LITENPU_ERR_JOB_NOT_FOUND) return 48;
+        if ((main_rec->state & 1u) == 0u) return 49;
+
+        std::atomic<int> wt_ok{0};
+        std::atomic<int> wt_done{0};
+        std::atomic<int> wt_release{0};
+        std::thread wt([&]() {
+            const int r1 = backend.poll(ah_handle, ah);
+            const int r2 = backend.wait(ah_handle, ah, 10u, nullptr);
+            const int r3 = backend.cancel(ah_handle, ah);
+            if (r1 == LITENPU_ERR_JOB_NOT_FOUND &&
+                r2 == LITENPU_ERR_JOB_NOT_FOUND &&
+                r3 == LITENPU_ERR_JOB_NOT_FOUND) {
+                wt_ok.store(1);
+            }
+            wt_done.store(1);
+            while (wt_release.load() == 0) std::this_thread::yield();
+        });
+        while (wt_done.load() == 0) std::this_thread::yield();
+        if (wt_ok.load() != 1) {
+            wt_release.store(1);
+            wt.join();
+            return 50;
+        }
+        if ((main_rec->state & 1u) == 0u ||
+            main_rec->active_async_handle_id != ah.handle_id) return 51;
+
+        const int kHoldWorkers = 6;
+        struct HoldState {
+            std::atomic<int> submitted{0};
+            std::atomic<int> release{0};
+            std::atomic<int> ok{0};
+        };
+        std::vector<HoldState> hs(kHoldWorkers);
+        std::vector<std::thread> wths;
+        for (int i = 0; i < kHoldWorkers; ++i) {
+            wths.emplace_back([&, i]() {
+                std::vector<uint8_t> wout(expected.size(), 0u);
+                TensorView wi, wo;
+                fill_view(&wi, const_cast<uint8_t *>(input.data()), input.size());
+                fill_view(&wo, wout.data(), wout.size());
+                EValueSpan win{&wi, 1u};
+                EValueSpan wout_sp{&wo, 1u};
+                litenpu_async_handle_t wh{};
+                const int rc = backend.execute_async(ah_handle, win, wout_sp, &wh);
+                if (rc != LITENPU_OK || wh.handle_id == 0u) {
+                    hs[i].submitted.store(-1);
+                    return;
+                }
+                hs[i].submitted.store(1);
+                while (hs[i].release.load() == 0) std::this_thread::yield();
+                const int wrc = backend.wait(ah_handle, wh, 5000u, nullptr);
+                hs[i].ok.store((wrc == LITENPU_OK &&
+                                outputs_match(wout.data(), expected)) ? 1 : 0);
+            });
+            while (hs[i].submitted.load() == 0) std::this_thread::yield();
+            if (hs[i].submitted.load() != 1) return 52;
+        }
+        if (ah_handle->num_contexts != kMaxRetainedContexts) return 53;
+        std::atomic<int> extra_ok{0};
+        std::thread extra([&]() {
+            std::vector<uint8_t> eout(expected.size(), 0u);
+            TensorView ei, eo;
+            fill_view(&ei, const_cast<uint8_t *>(input.data()), input.size());
+            fill_view(&eo, eout.data(), eout.size());
+            EValueSpan ein{&ei, 1u};
+            EValueSpan eout_sp{&eo, 1u};
+            const int rc = backend.execute(ah_handle, ein, eout_sp);
+            extra_ok.store((rc == LITENPU_OK &&
+                            outputs_match(eout.data(), expected)) ? 1 : 0);
+        });
+        extra.join();
+        wt_release.store(1);
+        wt.join();
+        if (extra_ok.load() != 1) return 54;
+        if ((main_rec->state & 1u) == 0u ||
+            main_rec->active_async_handle_id != ah.handle_id ||
+            main_rec->owner_thread_tag != main_owner) return 55;
+        for (int i = 0; i < kHoldWorkers; ++i) hs[i].release.store(1);
+        for (auto &t : wths) t.join();
+        for (int i = 0; i < kHoldWorkers; ++i) {
+            if (hs[i].ok.load() != 1) return 56;
+        }
+        if (ah_handle->num_contexts > kMaxRetainedContexts) return 57;
+        std::memset(out.data(), 0, out.size());
+        if (backend.wait(ah_handle, ah, 5000u, nullptr) != LITENPU_OK) return 58;
+        if (!outputs_match(out.data(), expected)) return 59;
+        if ((main_rec->state & 1u) != 0u ||
+            main_rec->active_async_handle_id != 0u) return 60;
+        if (LiteNPUBackend::last_error(ah_handle)[0] != '\0') return 61;
+
+        /* Stale completed handle against a new in-flight async request. */
+        std::memset(out.data(), 0, out.size());
+        litenpu_async_handle_t ah2{};
+        if (backend.execute_async(ah_handle, ins, outs, &ah2) != LITENPU_OK ||
+            ah2.handle_id == 0u) return 62;
+        if (backend.poll(ah_handle, ah) != LITENPU_ERR_JOB_NOT_FOUND) return 63;
+        if (backend.wait(ah_handle, ah, 10u, nullptr) != LITENPU_ERR_JOB_NOT_FOUND) return 64;
+        if ((main_rec->state & 1u) == 0u ||
+            main_rec->active_async_handle_id != ah2.handle_id) return 65;
+        if (backend.wait(ah_handle, ah2, 5000u, nullptr) != LITENPU_OK) return 66;
+        if (!outputs_match(out.data(), expected)) return 67;
+        if ((main_rec->state & 1u) != 0u ||
+            main_rec->active_async_handle_id != 0u) return 68;
+        backend.destroy(ah_handle);
+    }
+
+    /* Deterministic saturation: 8 async-protected contexts block a 9th active
+     * caller with POOL_EXHAUSTED, then release/reclaim keeps the pool bounded. */
+    {
+        BackendHandle *sat = nullptr;
+        if (!init_handle(&sat)) return 70;
+        std::vector<uint8_t> out(expected.size(), 0u);
+        TensorView tin, tout;
+        fill_view(&tin, const_cast<uint8_t *>(input.data()), input.size());
+        fill_view(&tout, out.data(), out.size());
+        EValueSpan ins{&tin, 1u};
+        EValueSpan outs{&tout, 1u};
+        litenpu_async_handle_t mah{};
+        if (backend.execute_async(sat, ins, outs, &mah) != LITENPU_OK ||
+            mah.handle_id == 0u) return 71;
+        const int kSatWorkers = static_cast<int>(kMaxRetainedContexts) - 1;
+        struct SatState {
+            std::atomic<int> submitted{0};
+            std::atomic<int> release{0};
+            std::atomic<int> ok{0};
+        };
+        std::vector<SatState> ss(kSatWorkers);
+        std::vector<std::thread> swths;
+        for (int i = 0; i < kSatWorkers; ++i) {
+            swths.emplace_back([&, i]() {
+                std::vector<uint8_t> wout(expected.size(), 0u);
+                TensorView wi, wo;
+                fill_view(&wi, const_cast<uint8_t *>(input.data()), input.size());
+                fill_view(&wo, wout.data(), wout.size());
+                EValueSpan win{&wi, 1u};
+                EValueSpan wout_sp{&wo, 1u};
+                litenpu_async_handle_t wh{};
+                const int rc = backend.execute_async(sat, win, wout_sp, &wh);
+                if (rc != LITENPU_OK || wh.handle_id == 0u) {
+                    ss[i].submitted.store(-1);
+                    return;
+                }
+                ss[i].submitted.store(1);
+                while (ss[i].release.load() == 0) std::this_thread::yield();
+                const int wrc = backend.wait(sat, wh, 5000u, nullptr);
+                ss[i].ok.store((wrc == LITENPU_OK &&
+                                outputs_match(wout.data(), expected)) ? 1 : 0);
+            });
+            while (ss[i].submitted.load() == 0) std::this_thread::yield();
+            if (ss[i].submitted.load() != 1) return 72;
+        }
+        if (sat->num_contexts != kMaxRetainedContexts) return 73;
+        std::atomic<int> sat_rc{LITENPU_OK};
+        std::thread sat_extra([&]() {
+            std::vector<uint8_t> sout(expected.size(), 0u);
+            TensorView si, so;
+            fill_view(&si, const_cast<uint8_t *>(input.data()), input.size());
+            fill_view(&so, sout.data(), sout.size());
+            EValueSpan sin{&si, 1u};
+            EValueSpan sout_sp{&so, 1u};
+            sat_rc.store(backend.execute(sat, sin, sout_sp));
+        });
+        sat_extra.join();
+        if (sat_rc.load() != LITENPU_ERR_POOL_EXHAUSTED) return 74;
+        if (sat->num_contexts > kMaxRetainedContexts) return 75;
+        for (int i = 0; i < kSatWorkers; ++i) ss[i].release.store(1);
+        for (auto &t : swths) t.join();
+        for (int i = 0; i < kSatWorkers; ++i) {
+            if (ss[i].ok.load() != 1) return 76;
+        }
+        std::memset(out.data(), 0, out.size());
+        if (backend.wait(sat, mah, 5000u, nullptr) != LITENPU_OK) return 77;
+        if (!outputs_match(out.data(), expected)) return 78;
+        std::atomic<int> retry_ok{0};
+        std::thread retry([&]() {
+            std::vector<uint8_t> rout(expected.size(), 0u);
+            TensorView ri, ro;
+            fill_view(&ri, const_cast<uint8_t *>(input.data()), input.size());
+            fill_view(&ro, rout.data(), rout.size());
+            EValueSpan rin{&ri, 1u};
+            EValueSpan rout_sp{&ro, 1u};
+            const int rc = backend.execute(sat, rin, rout_sp);
+            retry_ok.store((rc == LITENPU_OK &&
+                            outputs_match(rout.data(), expected)) ? 1 : 0);
+        });
+        retry.join();
+        if (retry_ok.load() != 1) return 79;
+        if (sat->num_contexts > kMaxRetainedContexts) return 80;
+        backend.destroy(sat);
+    }
+
     backend.destroy(handle);
     std::printf("PASS P10_ET_CONTEXT_RECLAIM\n");
     return 0;
@@ -1097,10 +1323,106 @@ _ORT_PROBE_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "litenpu_ort_custom_op.h"
 
 #define ORT_PROBE_IO 1u
+
+extern int __real_litenpu_context_run(
+    litenpu_context_t *, const litenpu_tensor_view_t *, uint32_t,
+    litenpu_tensor_view_t *, uint32_t, litenpu_run_stats_t *);
+extern void __real_litenpu_context_destroy(litenpu_context_t *ctx);
+
+static pthread_mutex_t g_gate_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_gate_cv = PTHREAD_COND_INITIALIZER;
+static int g_gate_enabled = 0;
+static int g_gate_active = 0;
+static int g_gate_release = 0;
+
+int __wrap_litenpu_context_run(
+    litenpu_context_t *ctx,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t num_in,
+    litenpu_tensor_view_t *outputs,
+    uint32_t num_out,
+    litenpu_run_stats_t *stats)
+{
+    pthread_mutex_lock(&g_gate_mu);
+    if (g_gate_enabled) {
+        g_gate_active += 1;
+        pthread_cond_broadcast(&g_gate_cv);
+        while (!g_gate_release) {
+            pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+        }
+    }
+    pthread_mutex_unlock(&g_gate_mu);
+    return __real_litenpu_context_run(ctx, inputs, num_in, outputs, num_out, stats);
+}
+
+static pthread_mutex_t g_slow_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_slow_destroy_once = 0;
+
+void __wrap_litenpu_context_destroy(litenpu_context_t *ctx)
+{
+    int slow = 0;
+    pthread_mutex_lock(&g_slow_mu);
+    if (g_slow_destroy_once) {
+        g_slow_destroy_once = 0;
+        slow = 1;
+    }
+    pthread_mutex_unlock(&g_slow_mu);
+    if (slow) {
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 150000000L;
+        (void)nanosleep(&ts, NULL);
+    }
+    __real_litenpu_context_destroy(ctx);
+}
+
+static int g_destroy_done = 0;
+
+typedef struct {
+    litenpu_ort_kernel_t *kern;
+} destroy_arg_t;
+
+static void *destroy_worker(void *p)
+{
+    destroy_arg_t *a = (destroy_arg_t *)p;
+    litenpu_ort_custom_op_destroy(a->kern);
+    __atomic_store_n(&g_destroy_done, 1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static size_t bounded_strlen(const char *s, size_t cap)
+{
+    size_t i;
+    for (i = 0u; i < cap; ++i) {
+        if (s[i] == '\0') return i;
+    }
+    return cap;
+}
+
+typedef struct {
+    const litenpu_ort_kernel_t *kern;
+    int ok;
+} reader_arg_t;
+
+static void *last_error_reader(void *p)
+{
+    reader_arg_t *a = (reader_arg_t *)p;
+    int i;
+    a->ok = 1;
+    for (i = 0; i < 20000; ++i) {
+        const char *s = litenpu_ort_custom_op_last_error(a->kern);
+        if (s == NULL || bounded_strlen(s, 256u) >= 256u) {
+            a->ok = 0;
+            return NULL;
+        }
+    }
+    return NULL;
+}
 
 static uint8_t *read_file(const char *path, size_t *len_out)
 {
@@ -1181,6 +1503,7 @@ int main(int argc, char **argv)
         "mock://?cores=1&features=0xf&onchip_kb=64", pkg, pkg_len,
         LITENPU_FALLBACK_DISABLED, &kern);
     if (rc != LITENPU_OK || kern == NULL) return 4;
+    if (litenpu_ort_custom_op_idle_slots(kern) != 1u) return 20;
     out = (uint8_t *)malloc(exp_len);
     if (out == NULL) return 5;
     fill_view(&inv, inb, in_len);
@@ -1188,7 +1511,7 @@ int main(int argc, char **argv)
     memset(&st, 0, sizeof(st));
 
     /* Burst of 8 concurrent computes -> ONCHIP fallback for contexts beyond 2;
-     * returns trim idle slot pool back to the retained bound. */
+     * returns trim idle slot pool back to the retained bound (<= 4). */
     {
         pthread_t th[8];
         ort_arg_t args[8];
@@ -1206,6 +1529,8 @@ int main(int argc, char **argv)
             if (!args[i].ok) return 7;
         }
     }
+    if (litenpu_ort_custom_op_idle_slots(kern) > LITENPU_ORT_MAX_IDLE_SLOTS ||
+        litenpu_ort_custom_op_idle_slots(kern) == 0u) return 20;
     /* Sequential thread churn mixed with direct API calls. */
     for (i = 0; i < 12; ++i) {
         pthread_t th;
@@ -1217,7 +1542,98 @@ int main(int argc, char **argv)
         if (litenpu_ort_custom_op_compute(kern, &inv, 1u, &outv, 1u, &st) != LITENPU_OK) return 10;
         if (memcmp(out, expb, exp_len) != 0) return 11;
     }
-    litenpu_ort_custom_op_destroy(kern);
+    if (litenpu_ort_custom_op_idle_slots(kern) > LITENPU_ORT_MAX_IDLE_SLOTS ||
+        litenpu_ort_custom_op_idle_slots(kern) == 0u) return 20;
+
+    /* Error preservation + concurrent last_error snapshot reads under lock. */
+    {
+        litenpu_tensor_view_t bad_out = outv;
+        pthread_t readers[2];
+        reader_arg_t ra[2];
+        int it;
+        bad_out.data = NULL;
+        rc = litenpu_ort_custom_op_compute(kern, &inv, 1u, &bad_out, 1u, &st);
+        if (rc == LITENPU_OK) return 21;
+        if (litenpu_ort_custom_op_last_error(kern)[0] == '\0') return 21;
+        memset(out, 0, exp_len);
+        rc = litenpu_ort_custom_op_compute(kern, &inv, 1u, &outv, 1u, &st);
+        if (rc != LITENPU_OK || memcmp(out, expb, exp_len) != 0 ||
+            litenpu_ort_custom_op_last_error(kern)[0] != '\0') return 21;
+        for (i = 0; i < 2; ++i) {
+            ra[i].kern = kern;
+            ra[i].ok = 0;
+            if (pthread_create(&readers[i], NULL, last_error_reader, &ra[i]) != 0) return 22;
+        }
+        for (it = 0; it < 200; ++it) {
+            memset(out, 0, exp_len);
+            rc = litenpu_ort_custom_op_compute(kern, &inv, 1u, &outv, 1u, &st);
+            if (rc != LITENPU_OK || memcmp(out, expb, exp_len) != 0) return 22;
+            bad_out.data = NULL;
+            rc = litenpu_ort_custom_op_compute(kern, &inv, 1u, &bad_out, 1u, &st);
+            if (rc == LITENPU_OK) return 22;
+        }
+        memset(out, 0, exp_len);
+        rc = litenpu_ort_custom_op_compute(kern, &inv, 1u, &outv, 1u, &st);
+        if (rc != LITENPU_OK || memcmp(out, expb, exp_len) != 0 ||
+            litenpu_ort_custom_op_last_error(kern)[0] != '\0') return 22;
+        for (i = 0; i < 2; ++i) {
+            if (pthread_join(readers[i], NULL) != 0 || !ra[i].ok) return 22;
+        }
+    }
+
+    /* Destroy while 6 computes are active and 2 idle trims are pending: exercises
+     * waiter cond broadcast for active_computes and pending_cleanups drains. */
+    {
+        pthread_t hth[6];
+        pthread_t dth;
+        ort_arg_t hargs[6];
+        destroy_arg_t darg;
+        for (i = 0; i < 6; ++i) {
+            hargs[i].kern = kern;
+            hargs[i].in = inb;
+            hargs[i].in_len = in_len;
+            hargs[i].exp = expb;
+            hargs[i].exp_len = exp_len;
+            hargs[i].ok = 0;
+        }
+        pthread_mutex_lock(&g_gate_mu);
+        g_gate_enabled = 1;
+        g_gate_release = 0;
+        g_gate_active = 0;
+        pthread_mutex_unlock(&g_gate_mu);
+        for (i = 0; i < 6; ++i) {
+            if (pthread_create(&hth[i], NULL, ort_worker, &hargs[i]) != 0) return 23;
+        }
+        pthread_mutex_lock(&g_gate_mu);
+        while (g_gate_active < 6) {
+            pthread_cond_wait(&g_gate_cv, &g_gate_mu);
+        }
+        pthread_mutex_unlock(&g_gate_mu);
+        pthread_mutex_lock(&g_slow_mu);
+        g_slow_destroy_once = 1;
+        pthread_mutex_unlock(&g_slow_mu);
+        __atomic_store_n(&g_destroy_done, 0, __ATOMIC_RELEASE);
+        darg.kern = kern;
+        if (pthread_create(&dth, NULL, destroy_worker, &darg) != 0) return 23;
+        {
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 50000000L;
+            (void)nanosleep(&ts, NULL);
+        }
+        if (__atomic_load_n(&g_destroy_done, __ATOMIC_ACQUIRE) != 0) return 23;
+        pthread_mutex_lock(&g_gate_mu);
+        g_gate_enabled = 0;
+        g_gate_release = 1;
+        pthread_cond_broadcast(&g_gate_cv);
+        pthread_mutex_unlock(&g_gate_mu);
+        for (i = 0; i < 6; ++i) {
+            if (pthread_join(hth[i], NULL) != 0 || !hargs[i].ok) return 24;
+        }
+        if (pthread_join(dth, NULL) != 0 ||
+            __atomic_load_n(&g_destroy_done, __ATOMIC_ACQUIRE) != 1) return 25;
+        kern = NULL;
+    }
     free(out);
     free(pkg);
     free(inb);
@@ -1334,6 +1750,8 @@ class TestP10ContextResidency(unittest.TestCase):
             "-Wall", "-Wextra", "-Werror",
             f"-I{self.inc_dir}", f"-I{_REPO_ROOT / 'adapters' / 'onnxruntime'}",
             str(src), str(adapter), str(self.lib),
+            "-Wl,--wrap=litenpu_context_run",
+            "-Wl,--wrap=litenpu_context_destroy",
             "-pthread", "-lm", "-o", str(exe),
         ])
         self.assertEqual(comp.returncode, 0, f"ORT probe compile failed:\n{comp.stderr}")

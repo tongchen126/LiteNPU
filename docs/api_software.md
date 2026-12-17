@@ -1145,14 +1145,19 @@ derived from the public `litenpu_io_info_t` metadata (logical shape/layout, stor
 quantized/int framework tensors already in the package RAW storage shape (INT8/UINT8 NHWC for NCHW
 models, NLC for NCL models, row-major for RAW bindings; prepack inputs included), or
 logical-shaped tensors whose explicit ET strides already describe the dense RAW physical order
-(e.g. channels-last NCHW/NCL), select `LITENPU_IO_LAYOUT_RAW` and pass through without layout/quant
-staging; logical-shaped dense-logical NCHW/NCL
-tensors, FP32 boundary tensors, and non-contiguous/strided tensors keep
-`LITENPU_IO_LAYOUT_LOGICAL`, enabling transparent FP32→INT8/UINT8 quantisation and
+(e.g. channels-last NCHW/NCL INT8/UINT8), select `LITENPU_IO_LAYOUT_RAW` and pass through without
+layout/quant staging. ET channels-last FP32 remaps keep the remapped raw shape with zero strides
+but emit `LITENPU_IO_LAYOUT_NHWC` (including symmetric NCHW/NCL shapes where raw shape equals the
+model logical shape) so the runtime suppresses legacy logical-shape auto-transposition and still
+quantises/dequantises linearly over the dense channels-last bytes; ORT has no framework strides
+and keeps symmetric logical-shaped FP32 tensors on `LITENPU_IO_LAYOUT_LOGICAL`. Logical-shaped
+dense-logical NCHW/NCL tensors, logical FP32 boundary tensors, and non-contiguous/strided tensors
+keep `LITENPU_IO_LAYOUT_LOGICAL`, enabling transparent FP32→INT8/UINT8 quantisation and
 `NCHW↔NHWC` / `NCL↔NLC` transposition at the runtime user-tensor boundary
-(`litenpu_session_io.c`). Symmetric logical/RAW shapes retain legacy `LOGICAL` behavior rather
-than guessing. Standalone C/ET tensor-view APIs forward caller views unchanged (including
-`RAW`/`LOGICAL` and BO-backed views); ORT/ET framework wrappers still pass host views without BOs.
+(`litenpu_session_io.c`). Symmetric logical/RAW shapes with dense logical strides retain legacy
+`LOGICAL` behavior rather than guessing. Standalone C/ET tensor-view APIs forward caller views
+unchanged (including `RAW`/`NCHW`/`NCL`/`NHWC`/`LOGICAL` and BO-backed views); ORT/ET framework
+wrappers still pass host views without BOs.
 Both adapters own one immutable shared `litenpu_model_t` and use `litenpu_context_t` as the
 concurrency unit (no per-execute session or context creation, no adapter per-execute heap
 allocation).
@@ -1165,8 +1170,9 @@ allocation).
 | Registration entry point | `OrtStatus *RegisterCustomOps(OrtSessionOptions *, const OrtApiBase *)` |
 | Direct C kernel API | `litenpu_ort_custom_op_create/compute/destroy/last_error/num_inputs/num_outputs`, additive `litenpu_ort_custom_op_compute_batch()` (`litenpu_context_run_batch()` forwarding), `litenpu_ort_get_custom_op_descriptor()` |
 | Node attributes | `device_uri` (overrides `LITENPU_DEVICE_URI`), `fallback_policy` (`disabled` default, `auto_cpu`/`auto`, `force_cpu`; propagated to both model and context cfg; deterministic `LITENPU_ERR_HW_CAPS_MISMATCH` for disabled packages with genuine CPU-fallback layers) |
-| Context/threading model | One immutable shared `litenpu_model_t`; lazy mutex-protected pool of per-request `litenpu_context_t` slots (one context per active infer-request; sequential calls reuse the first free slot; mutex never held across execute; cleanup waits/drains active calls and destroys all slots) |
+| Context/threading model | One immutable shared `litenpu_model_t`; lazy mutex-protected pool of per-request `litenpu_context_t` slots (one context per active infer-request; sequential calls reuse the first free slot; retained idle slots bounded by `LITENPU_ORT_MAX_IDLE_SLOTS = 4` with excess trimmed on return and observable via `litenpu_ort_custom_op_idle_slots()`; mutex never held across execute; already-admitted active computes/pending trims are drained on destroy, callers must quiesce new calls first) |
 | IO view buffers | Fixed stack view arrays (`LITENPU_ORT_STACK_IO = 16`) and slot-owned reusable arrays allocated only at slot setup when IO arity exceeds 16; no per-execute `calloc`/`free` |
+| Error accessor | `litenpu_ort_custom_op_last_error()` returns a per-thread snapshot copied under the kernel mutex (valid until the next call on that thread); early `KernelContext` API/NULL-context count errors and all compute failures record `last_error`, cleared on the next successful return |
 | Python partitioner | `adapters/onnxruntime/ep_partitioner.py` → `partition_onnx_for_litenpu(model, hw_config, fallback_policy="disabled", min_nodes=1, device_uri=None)` |
 | Host runners | `ort_plugin_runner_c` (no ORT SDK needed) and `ort_runner` (needs the ORT C++ SDK) |
 | Domain lifetime | `litenpu_ort_custom_op_release_domains()`; the plugin is linked `-z nodelete` |
@@ -1186,8 +1192,8 @@ ORT nodes on the CPU execution provider.
 | Delegate payload | 16-byte `ETLT` header + `.pkg.bin`: `magic 0x544C5445`, `version 1`, `payload_len`, `flags` (bits `[23:16]` = fallback policy) |
 | Compile-spec keys | `device_uri`, `fallback_policy`, `timeout_ms`, `enable_hw_baking` (`preferred_core` is accepted but ignored) |
 | Context/threading model | One handle-owned device + immutable shared `litenpu_model_t`; primary `litenpu_context_t` created at `init()` for deterministic init-time validation (disabled CPU-fallback rejection, geometry mismatch, workspace admission); each calling thread lazily owns one private context via a fixed 16-entry POD TLS cache keyed by handle pointer + generation, registered handle-side and destroyed only by handle destroy; handle mutex guards error/stats/registry only (never held across execute) |
-| IO view buffers | Fixed stack arrays `kMaxIoViews = 16` per side (32 total in the ET wrapper); models with >16 IO use context-owned `in_views`/`out_views`/`et_views` arrays allocated once at context setup (primary + lazy per-thread contexts) and reused across executes; no arbitrary 16-IO cap and no per-execute heap allocation |
-| Added context helpers | Standalone `execute_async` (args-span and split inputs/outputs), `poll`/`wait`/`cancel`, `execute_batch` (public `litenpu_batch_item_t`); async handle belongs to the calling thread's context |
+| IO view buffers | Fixed stack arrays `kMaxIoViews = 16` per side (32 total in the ET wrapper); models with >16 IO use context-owned `in_views`/`out_views` arrays allocated once at context setup (primary + lazy per-thread contexts) and reused across executes; no arbitrary 16-IO cap and no per-execute heap allocation |
+| Added context helpers | Standalone `execute_async` (args-span and split inputs/outputs), `poll`/`wait`/`cancel`, `execute_batch` (public `litenpu_batch_item_t`); async handle belongs to the calling thread's context. Each context record tracks the active async handle id and keeps async eviction protection until that matching request reaches a terminal outcome; wrong/stale-handle `poll`/`wait`/`cancel` (`JOB_NOT_FOUND`/`BUSY`) never clear protection, and timeout keeps it active. Handle `last_error()` returns a per-thread snapshot copied under the handle mutex; wrapper early argument/tensor errors record `last_error` and success clears it. Retained context pool is hard-bounded to `kMaxRetainedContexts = 8`; when all records are protected, >8 active callers fail deterministically with `LITENPU_ERR_POOL_EXHAUSTED` |
 | AOT export | `adapters/executorch/aot_partitioner.py`: `LiteNPUPartitioner`, `export_to_litenpu_pte(...)`, `compile_subgraph_to_delegate_blob`, `unpack_delegate_blob` |
 | Runtime build | `adapters/executorch/build_et_runtime.sh --arch {x86_64,rv32ima} --driver-dir ... --output-dir ...` |
 
@@ -1233,12 +1239,16 @@ contiguous and raw-shaped (otherwise keeping LOGICAL host views), and ORT `Kerne
 allocates outputs in the logical ONNX shape; direct zero-copy BO pass-through remains available
 through the standalone C/ET tensor-view APIs, and logical/FP32 framework-wrapper paths retain CPU
 staging copies (2 staging + 2 runner workspace copies) while raw-quantized pass-through avoids
-layout/quant staging; symmetric logical==RAW shapes stay on legacy LOGICAL to avoid ambiguous
-relabeling; ET async handles
+layout/quant staging; symmetric logical-shaped dense-logical FP32 tensors and ORT symmetric
+logical==RAW tensors stay on legacy LOGICAL to avoid ambiguous relabeling while ET channels-last
+FP32 remaps use the explicit `LITENPU_IO_LAYOUT_NHWC` marker; ET async handles
 are context-local (poll/wait/cancel on a different thread/context returns deterministic
-context-local job-not-found); the ET TLS cache holds 16 live handles per thread (cache eviction
+context-local job-not-found without clearing the owning context's active async protection,
+which is only released by a matching terminal outcome or successful cancel; timeouts keep it
+protected); the ET TLS cache holds 16 live handles per thread (cache eviction
 does not destroy contexts; handle destroy does); ET wrapper/standalone >16 IO uses context-owned
-view buffers instead of rejecting or carving a new arbitrary cap. Independent verification:
+view buffers instead of rejecting or carving a new arbitrary cap; ET/ORT `last_error()` returns
+a mutex-protected per-thread snapshot. Independent verification:
 `V-STATIC-P6` PASS zero blocking defects, `V-SIM-P6` PASS 48 suite-runs across 47 distinct modules /
 350 test-runs (344 distinct tests), 0 failures/errors/skips (historical Phase 6 record; pre-existing
 RV32 `__udivdi3`/`__umoddi3`/`__divdi3` helpers in unchanged `litenpu_layout.o`/`litenpu_session_io.o`
