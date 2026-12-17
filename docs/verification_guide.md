@@ -217,12 +217,14 @@ New/updated Phase 5 host-mock test paths (run individually via `unittest`; see �
 * **`test/test_onchip_reservation.py`** — per-core ONCHIP mapping/alloc/cumulative reservation,
   template space rewrite/binding table, affinity fallback/diagnostics, partial DDR+ONCHIP
   rollback, scheduler ONCHIP accept/reject/pin, core-reset reclaim with manually pinned
-  preservation, and two-context same-core 0-ULP execution.
-* **`test/test_mixed_onchip_slot_fallback.py`** — compiler mixed ONCHIP/DDR slot-4 policy:
-  representative CNN with arena capacity deterministically falls back to all-DDR
-  (`total_onchip_bytes == 0`, truthful `arena_plan` diagnostics, no mixed ONCHIP/non-ONCHIP slot
-  layouts, 0-ULP vs GraphIR and identical all-DDR compile); pure all-ONCHIP MLP is preserved
-  (exclusively ONCHIP slot 4, nonzero `total_onchip_bytes`, 0-ULP).
+  preservation, two-context same-core 0-ULP execution, and mixed slot-4 ONCHIP / slot-6 DDR
+  runtime 0-ULP execution.
+* **`test/test_mixed_onchip_slot_fallback.py`** — compiler mixed ONCHIP/DDR slot placement:
+  representative CNN emits exclusive ONCHIP slot 4 plus DDR sibling slot 6 (TILE_BLOCKED root in
+  DDR slot 6, truthful `arena_plan` diagnostics, deterministic rebuild, 0-ULP vs GraphIR and
+  identical all-DDR compile in emulator and mockplan); capacity-limited partial ONCHIP subset is
+  deterministic and 0-ULP; pure all-ONCHIP MLP keeps the canonical 6-slot exclusive ONCHIP slot 4
+  with nonzero `total_onchip_bytes` and 0-ULP.
 * **`test/test_runner_destroy_dma_coherent.py`** — destroy with progressing/stalled in-flight
   work (bounded wait slices/reset/drain, pins/workspace held until retirement, terminal errors
   deterministic); `DMA_COHERENT_IO` external-output-BO sync counts on runner async/batch,
@@ -254,7 +256,7 @@ New/updated Phase 5 host-mock test paths (run individually via `unittest`; see �
 
 Related Phase 5 implementation tests/updates also exercise fused layout+FP32 quantization/output
 dequantization (`test/test_layout_rows_copy.py`, session layout tests), compiler mixed ONCHIP/DDR
-slot-4 deterministic all-DDR fallback and pure all-ONCHIP preservation
+slot-4 ONCHIP + slot-6 DDR placement and pure all-ONCHIP preservation
 (`test/test_mixed_onchip_slot_fallback.py`), weight/epilogue packer
 parity (`test/test_weight_pack_parity.py`), multi-output/endpoint paths
 (`test/test_multi_output_e2e.py`), layout-only `LITENPU_FALLBACK_DISABLED` acceptance and genuine
@@ -280,11 +282,14 @@ Phase 5 is committed at `0e4b5da`.
   plans use sync fallback in the async slot); concurrency comes from multiple contexts. Phase 7's
   kernel batch path additionally uses bounded W=4 per-item slices over grown-in-place workspace
   roots (root BO count unchanged; warm heap/BO alloc 0) with one group submission/wait per chunk.
-* ONCHIP limitations remain explicit: the compiler emits ONCHIP allocations only when slot 4 can be exclusively ONCHIP and otherwise
-  falls back deterministically to all-DDR (`total_onchip_bytes=0`, preserving pure all-ONCHIP
-  plans), `layout_normalize` final-plan validation rejects mixed/multiple ONCHIP slots, and the
-  runtime enforces the B-06 single-slot-space invariant (mixed ONCHIP/DDR slots, multiple ONCHIP
-  slots, and model-owned ONCHIP slots are rejected deterministically); the demo `mlp_gemm_chain`
+* ONCHIP limitations remain explicit: pure all-ONCHIP and all-DDR graphs keep the canonical
+  6-slot plan, while mixed graphs place the pure-HW subset that fits ONCHIP capacity in slot 4 and
+  all remaining arena roots plus host scratch in the optional DDR sibling slot 6
+  (`BUFFER_SLOT_ARENA_DDR`, same `ARENA` logical space 2); capacity-excluded pure-HW roots stay
+  DDR deterministically. `layout_normalize` final-plan validation rejects mixed/multiple ONCHIP
+  slots, and the runtime enforces the B-06 single-slot-space invariant (mixed ONCHIP/DDR slots,
+  multiple ONCHIP slots, multiple non-ONCHIP arena slots, and model-owned ONCHIP slots are rejected
+  deterministically); the demo `mlp_gemm_chain`
   binds its ONCHIP intermediate BO to space 7 and checks binding errors; ONCHIP allocation is high-water/non-LIFO (hole reuse requires the
   higher reservation to be freed or the core to reset); core reset invalidates a still-live idle
   context's reclaimed ONCHIP workspace BO and its bindings fail deterministically (destroy/

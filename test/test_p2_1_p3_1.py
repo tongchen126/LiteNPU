@@ -334,7 +334,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         _check_0ulp(ir_ln, emu_ln, "ln_k1024", "ir", "emulator")
 
     def test_03_onchip_scratchpad_three_modes_residual_and_oob_guard_0ulp(self) -> None:
-        """Verify `onchip_arena_kb = 0 / 64 / 4` (pure DDR, full on-chip + in-place residual, 4 KiB all-DDR fallback & OOB)."""
+        """Verify `onchip_arena_kb = 0 / 64 / 4` (pure DDR, full on-chip + in-place residual, 4 KiB partial mixed-slot placement & OOB)."""
         rng   = np.random.default_rng(9090)
         model = _build_residual_mlp_model(m_rows=32, hidden_c=128, with_w4_head=False)
         x_fp  = rng.uniform(-1.0, 1.0, size=(32, 32)).astype(np.float32)
@@ -344,9 +344,7 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         cfg_4k  = HardwareConfig(features=HWFeature.FULL, onchip_arena_bytes=4 * 1024)
 
         # Disable `TILE_BLOCKED` roots for this ONCHIP-policy test: `TILE_BLOCKED` RAW
-        # roots are tested in `test_02_*`, and Phase 5's single-slot-space invariant
-        # emits ONCHIP only when the whole slot 4 is exclusively ONCHIP (otherwise
-        # deterministically all-DDR); see `test_mixed_onchip_slot_fallback.py`.
+        # roots are tested in `test_02_*` and in `test_mixed_onchip_slot_fallback.py`.
         comp_0k  = _compile_model_variant(model, self.work_dir, "res_oc0k",  cfg_0k,  allow_tile_blocked=False)
         comp_64k = _compile_model_variant(model, self.work_dir, "res_oc64k", cfg_64k, allow_tile_blocked=False)
         comp_4k  = _compile_model_variant(model, self.work_dir, "res_oc4k",  cfg_4k,  allow_tile_blocked=False)
@@ -369,14 +367,24 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
         self.assertTrue(add_descs[0].out_onchip)
         self.assertEqual(add_descs[0].out_arena_off, add_descs[0].in_arena_off)
 
-        # 3) Mode 3 (`4 KiB` cannot hold the full slot-4 live set): single-slot-space invariant
-        #    requires slot 4 to be exclusively ONCHIP, so the planner falls back to all-DDR
-        #    deterministically instead of mixing ONCHIP and DDR roots in one slot.
-        self.assertEqual(comp_4k.lowered.required_onchip_kb, 0)
-        self.assertEqual(comp_4k.parsed.plan_header.total_onchip_bytes, 0)
-        self.assertEqual(comp_4k.parsed.plan_header.total_arena_bytes, comp_0k.parsed.plan_header.total_arena_bytes)
-        for d in comp_4k.lowered.layer_descs:
-            self.assertFalse(d.in_onchip or d.in2_onchip or d.out_onchip)
+        # 3) Mode 3 (`4 KiB` cannot hold the full slot-4 live set): the pure-HW subset that fits
+        #    is placed in ONCHIP slot 4 and the remaining live roots move to the single DDR arena
+        #    sibling slot 6 (mixed-slot placement, no slot mixes ONCHIP and DDR layouts).
+        self.assertEqual(comp_4k.lowered.required_onchip_kb, 4)
+        self.assertEqual(comp_4k.parsed.plan_header.total_onchip_bytes, 4 * 1024)
+        self.assertGreater(comp_4k.parsed.plan_header.total_onchip_bytes, 0)
+        self.assertLess(
+            comp_4k.parsed.plan_header.total_onchip_bytes,
+            comp_64k.parsed.plan_header.total_onchip_bytes,
+        )
+        self.assertLess(
+            comp_4k.parsed.plan_header.total_arena_bytes,
+            comp_0k.parsed.plan_header.total_arena_bytes,
+        )
+        self.assertEqual(len(comp_4k.parsed_package.plan.buffers), 7)
+        descs_4k = comp_4k.lowered.layer_descs
+        self.assertTrue(any(d.in_onchip or d.out_onchip for d in descs_4k))
+        self.assertTrue(any(not (d.in_onchip or d.out_onchip) for d in descs_4k))
 
         q_in     = quantize_for_graph(comp_64k.graph_ir, x_fp)
         ir_q, _  = run_ir_reference(comp_64k, x_fp)
@@ -390,17 +398,22 @@ class TestWaveP2_1AndP3_1(unittest.TestCase):
             _check_0ulp(ir_q, emu_q, tag, "ir", "emulator")
 
         # 4) Mixed HW + CPU-fallback graph safety (`W4A8` head under `CNN + 64 KiB` scratchpad):
-        #    The CPU-fallback head's input shares slot 4; Phase 5 deterministically demotes
-        #    the whole slot to host-accessible DDR (no mixed ONCHIP/DDR binding space).
+        #    pure-HW roots stay ONCHIP in slot 4 while the CPU-fallback head's input/output root
+        #    moves to the host-accessible DDR arena sibling slot 6 (single-space slots, 0-ULP).
         mix_model = _build_residual_mlp_model(m_rows=32, hidden_c=64, with_w4_head=True)
         cfg_cnn   = HardwareConfig(features=HWFeature.CNN, onchip_arena_bytes=64 * 1024)
         comp_mix  = _compile_model_variant(mix_model, self.work_dir, "res_mix_cpu", cfg_cnn, allow_tile_blocked=False)
         head_desc = comp_mix.lowered.layer_descs[-1]
         self.assertEqual(head_desc.flags & int(LayerFlags.HW_ACCELERATED), 0)
         self.assertFalse(head_desc.in_onchip)
-        self.assertEqual(comp_mix.parsed.plan_header.total_onchip_bytes, 0)
-        for d in comp_mix.lowered.layer_descs:
-            self.assertFalse(d.in_onchip or d.in2_onchip or d.out_onchip)
+        self.assertGreater(comp_mix.parsed.plan_header.total_onchip_bytes, 0)
+        self.assertEqual(len(comp_mix.parsed_package.plan.buffers), 7)
+        self.assertTrue(any(
+            d.in_onchip or d.out_onchip
+            for d in comp_mix.lowered.layer_descs[:-1]
+        ))
+        self.assertFalse(head_desc.out_onchip)
+        self.assertFalse(comp_mix.lowered.layer_descs[-2].out_onchip)
 
         q_mix     = quantize_for_graph(comp_mix.graph_ir, x_fp)
         ir_mix, _ = run_ir_reference(comp_mix, x_fp)

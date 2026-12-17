@@ -35,8 +35,10 @@ inside the ``TEMPLATES`` section:
 
 * ``OpRecord`` (128 bytes, magic "LOP1", version 1): clean v6 per-step frozen operator
   semantics for oracle/mockplan/CPU fallback.  Slots are buffer-slot indices
-  (``0..5``); ``input2_slot`` is ``OP_RECORD_SLOT_NONE`` (0xFFFF) when absent; weight and
-  epilogue slots refer to the canonical slot 1 / slot 2 copies; ``reserved_slot`` is 0.
+  (``0..6``; slot 6 is the optional DDR arena sibling emitted when slot 4 carries the
+  single ONCHIP arena slot); ``input2_slot`` is ``OP_RECORD_SLOT_NONE`` (0xFFFF) when
+  absent; weight and epilogue slots refer to the canonical slot 1 / slot 2 copies;
+  ``reserved_slot`` is 0.
 
 * ``V6IoRecord`` (64 bytes): clean v6 IO binding record (no v5 package trailer).
 
@@ -67,6 +69,7 @@ window) without deriving descriptor semantics:
   not referenced directly by R1 ``TILE`` operand fields, exposed for binding metadata)
 * slot 4 ``arena``    -> ``AddrSpaceID.ARENA``  (2)
 * slot 5 ``output``   -> ``AddrSpaceID.OUTPUT`` (4)
+* slot 6 ``arena_ddr`` -> ``AddrSpaceID.ARENA`` (2, optional DDR sibling when slot 4 is ONCHIP)
 
 Unused ``in2_space``/``lut_space`` fields in R1 ``TILE`` descriptors are
 ``AddrSpaceID.RAW`` (0), matching the existing v5 GEMM descriptor builders.

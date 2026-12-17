@@ -57,10 +57,13 @@ from litenpu.compiler.frontend_onnx import extract_onnx_qdq_graph
 from litenpu.compiler.ir import GraphIR
 from litenpu.compiler.layout_normalize import (
     BUFFER_ROLES,
+    BUFFER_SLOT_ARENA,
+    BUFFER_SLOT_ARENA_DDR,
     BUFFER_SLOT_COUNT,
     BUFFER_SPACE_IDS,
     NormalizedPlan,
     NormalizedStep,
+    buffer_slot_space_id,
     layout_normalize_full,
 )
 from litenpu.compiler.lowering import LoweredProgram, lower_graph_ir
@@ -379,8 +382,17 @@ def build_v6_plan_from_graph_ir(
         padded_row_align_bytes=padded_row_align_bytes,
     )
     n_buffers = len(normalized.buffers)
-    if n_buffers != BUFFER_SLOT_COUNT:
-        raise ValueError(f"normalized plan must have {BUFFER_SLOT_COUNT} buffers, got {n_buffers}.")
+    if n_buffers not in (BUFFER_SLOT_COUNT, BUFFER_SLOT_COUNT + 1):
+        raise ValueError(
+            f"normalized plan must have {BUFFER_SLOT_COUNT} buffers "
+            f"(or {BUFFER_SLOT_COUNT + 1} with optional DDR arena sibling slot "
+            f"{BUFFER_SLOT_ARENA_DDR}), got {n_buffers}."
+        )
+    if n_buffers == BUFFER_SLOT_COUNT + 1:
+        if int(normalized.buffers[BUFFER_SLOT_ARENA_DDR].owner_class) != int(ps.BufferOwner.ARENA):
+            raise ValueError(
+                f"normalized plan slot {BUFFER_SLOT_ARENA_DDR} must be an ARENA DDR sibling."
+            )
     buffer_sizes = tuple(int(b.size) for b in normalized.buffers)
     constants = bytearray(normalized.constants)
 
@@ -402,6 +414,7 @@ def build_v6_plan_from_graph_ir(
             max_k_chunk=max_k_chunk,
             binding_mode=binding_mode,
             buffer_sizes=buffer_sizes,
+            ddr_arena_slot=int(getattr(normalized, "arena_ddr_slot", BUFFER_SLOT_ARENA)),
         )
         is_active_hw = int(nstep.step_kind) == int(ps.StepKind.COMPUTE_HW)
         step_kind = int(nstep.step_kind)
@@ -649,9 +662,9 @@ def _build_metadata(
         if role == "params" and c_off is not None:
             c_off = int(hdr.params_offset)
             c_size = int(hdr.params_size)
-        elif role == "input" or role == "output" or role == "arena":
+        elif role in ("input", "output", "arena", "arena_ddr"):
             c_off, c_size = None, None
-        space_id = int(BUFFER_SPACE_IDS[int(buf.slot)])
+        space_id = int(buffer_slot_space_id(int(buf.slot)))
         buffers_meta.append({
             "slot": int(buf.slot),
             "role": str(role),

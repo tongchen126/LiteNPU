@@ -18,6 +18,8 @@
  *       slot 4 owner ARENA    -> context workspace (ARENA space 2, or ONCHIP space 7 when
  *                                plan tensor descriptors declare `layout_kind == ONCHIP`)
  *       slot 5 owner OUTPUT   -> context workspace (OUTPUT space 4)
+ *       slot 6 owner ARENA    -> optional mixed-plan DDR arena sibling (ARENA space 2) when
+ *                                slot 4 carries the single ONCHIP slot
  *   - `litenpu_rt_workspace_t`: per-context mutable BOs for non-model-owned
  *     slots, scratch/template host buffer, core affinity/on-chip admission,
  *     cumulative per-core on-chip reservation diagnostics, slot binding
@@ -29,7 +31,7 @@
  *
  * Slot-table capacity: the zero-allocation static path supports up to
  * `LITENPU_RT_MAX_SLOTS` (16) buffer slots, which includes the canonical 6-slot
- * compiler layout. Packages with more slots are supported only when the device
+ * compiler layout and the 7-slot mixed ONCHIP/DDR layout. Packages with more slots are supported only when the device
  * supplies `host_alloc`/`host_free`; otherwise initialization fails
  * deterministically with `LITENPU_ERR_POOL_EXHAUSTED` and a structured
  * diagnostic (`expected = LITENPU_RT_MAX_SLOTS`, `actual = buffer_count`).

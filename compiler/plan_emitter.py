@@ -72,7 +72,9 @@ from litenpu.compiler import plan_payload as pp
 from litenpu.compiler import plan_schema as ps
 from litenpu.compiler.layout_normalize import (
     BUFFER_SLOT_ARENA,
+    BUFFER_SLOT_ARENA_DDR,
     BUFFER_SPACE_IDS,
+    buffer_slot_space_id,
 )
 from litenpu.compiler.plan_ir import NormalizedPlan, NormalizedStep
 
@@ -695,12 +697,19 @@ class _StepEmitter:
         *,
         max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
         buffer_sizes: Sequence[int] | None = None,
+        ddr_arena_slot: int = BUFFER_SLOT_ARENA,
     ) -> None:
         self.step = step
         self.desc = step.layer_desc
         self.cfg = hw_config
         self.max_k_chunk = int(max_k_chunk) if int(max_k_chunk) > 0 else DEFAULT_MAX_K_CHUNK
         self.buffer_sizes = tuple(int(x) for x in buffer_sizes) if buffer_sizes is not None else None
+        self.ddr_arena_slot = int(ddr_arena_slot)
+        if self.ddr_arena_slot not in (BUFFER_SLOT_ARENA, BUFFER_SLOT_ARENA_DDR):
+            raise PlanEmitterError(
+                f"Invalid DDR arena slot {ddr_arena_slot}.",
+                code="BUFFER_SLOT",
+            )
         self.tm = int(hw_config.tile_m)
         self.tn = int(hw_config.tile_n)
         self.tk = int(hw_config.tile_k)
@@ -723,7 +732,7 @@ class _StepEmitter:
             raise PlanEmitterError(f"Layer '{self.step.name}' missing {what} span.", code="MISSING_SPAN")
         slot = int(span.buffer_slot)
         off = int(span.byte_offset)
-        if slot < 0 or slot >= len(BUFFER_SPACE_IDS):
+        if slot < 0 or (slot >= len(BUFFER_SPACE_IDS) and slot != BUFFER_SLOT_ARENA_DDR):
             raise PlanEmitterError(
                 f"Layer '{self.step.name}' {what} slot {slot} out of range.", code="BUFFER_SLOT"
             )
@@ -731,11 +740,12 @@ class _StepEmitter:
         return slot, off
 
     def _space_of_slot(self, slot: int, what: str = "operand") -> int:
-        if slot < 0 or slot >= len(BUFFER_SPACE_IDS):
+        try:
+            return int(buffer_slot_space_id(slot))
+        except ValueError as exc:
             raise PlanEmitterError(
                 f"Layer '{self.step.name}' {what} slot {slot} out of range.", code="BUFFER_SLOT"
-            )
-        return int(BUFFER_SPACE_IDS[slot])
+            ) from exc
 
     def _input_ref(self) -> tuple[int, int]:
         if int(self.desc.op_type) in (
@@ -743,8 +753,8 @@ class _StepEmitter:
         ) and (int(self.desc.flags) & int(LayerFlags.IM2COL_NEEDED)) and not (
             int(self.desc.flags) & int(LayerFlags.SPATIAL_IM2COL)
         ):
-            # Materialized im2col scratch resides in the ARENA buffer slot.
-            return BUFFER_SLOT_ARENA, int(self.desc.in2_arena_off)
+            # Materialized im2col scratch resides in the host-visible DDR arena slot.
+            return self.ddr_arena_slot, int(self.desc.in2_arena_off)
         if self.step.input_span is not None:
             return self._span_slot_offset(self.step.input_span, "input")
         if self.step.input_spans:
@@ -757,7 +767,7 @@ class _StepEmitter:
     def _input2_ref(self) -> tuple[int, int]:
         if self.step.input2_span is not None:
             return self._span_slot_offset(self.step.input2_span, "input2")
-        return BUFFER_SLOT_ARENA, int(self.desc.in2_arena_off)
+        return self.ddr_arena_slot, int(self.desc.in2_arena_off)
 
     def _weight_ref(self) -> tuple[int, int]:
         return self._span_slot_offset(self.step.weight_span, "weight")
@@ -841,7 +851,7 @@ class _StepEmitter:
                     code="NONZERO_ADDRESS_FIELD",
                 )
             sl = int(slot)
-            if sl < 0 or sl >= len(BUFFER_SPACE_IDS):
+            if sl < 0 or (sl >= len(BUFFER_SPACE_IDS) and sl != BUFFER_SLOT_ARENA_DDR):
                 raise PlanEmitterError(
                     f"Reloc bo_slot {sl} out of range in {what}.", code="BUFFER_SLOT"
                 )
@@ -2927,6 +2937,7 @@ def emit_step_templates(
     max_k_chunk: int = DEFAULT_MAX_K_CHUNK,
     binding_mode: str = "base_reg",
     buffer_sizes: Sequence[int] | None = None,
+    ddr_arena_slot: int = BUFFER_SLOT_ARENA,
 ) -> EmittedStepTemplates:
     """Emit address-free ``HWTileDesc`` templates + relocs for one normalized step.
 
@@ -2946,7 +2957,8 @@ def emit_step_templates(
             code="BINDING_MODE",
         )
     emitter = _StepEmitter(
-        step, hw_config, max_k_chunk=max_k_chunk, buffer_sizes=buffer_sizes
+        step, hw_config, max_k_chunk=max_k_chunk, buffer_sizes=buffer_sizes,
+        ddr_arena_slot=ddr_arena_slot,
     )
     emitted = emitter.emit()
     if binding_mode == "op_set_base" and emitted.template_count > 0:
@@ -2962,7 +2974,10 @@ def emit_step_templates(
             emitted.templates,
             emitted.relocs,
             bindings,
-            buffer_count=max(len(BUFFER_SPACE_IDS), 6),
+            buffer_count=(
+                len(buffer_sizes) if buffer_sizes is not None
+                else max(len(BUFFER_SPACE_IDS), 6)
+            ),
             validate=True,
             op_type=emitted.op_type,
             engine_id=emitted.engine_id,
@@ -2988,6 +3003,7 @@ def emit_plan_templates(
             max_k_chunk=max_k_chunk,
             binding_mode=binding_mode,
             buffer_sizes=buffer_sizes,
+            ddr_arena_slot=int(getattr(normalized_plan, "arena_ddr_slot", BUFFER_SLOT_ARENA)),
         )
         for step in normalized_plan.steps
     )

@@ -602,26 +602,34 @@ descriptors). `OP_SET_BASE` descriptors can update spaces `0..6` inline; space `
 - Size is reported in `cmdq.status[31:16]` (`onchip_kb`) and `topology_info[31:21]`.
 - The compiler packs the highest-traffic pure-HW tensors into the arena while capacity allows
   (`compiler/passes/arena_plan.py` static arena planner), marking them `AddrSpaceID.ONCHIP`;
-  everything else stays in DRAM. Because v6 buffer slot 4 (`ARENA`) maps to a single runtime
-  binding space, ONCHIP allocations are emitted only when slot 4 can be exclusively ONCHIP (all
-  slot-4 intermediate roots eligible, pure-HW, and non-`TILE_BLOCKED`); otherwise the planner
-  deterministically falls back to all-DDR allocations (`total_onchip_bytes = 0`), preserving pure
-  all-ONCHIP plans. `compiler/layout_normalize.py` final-plan validation rejects any plan mixing
-  ONCHIP and non-ONCHIP layouts in one slot or using multiple ONCHIP slots
-  (`test/test_mixed_onchip_slot_fallback.py`).
+  everything else stays in DRAM. Pure-HW `TILE_BLOCKED` roots are also ONCHIP-eligible: their
+  v6 descriptor uses the `ONCHIP` storage-layout kind while tile-blocked physical semantics stay
+  encoded in `OpRecord.layer_flags`, spans, and offsets (the loader-rejected `TILED_BLOCKED`
+  layout kind is never emitted). Pure all-ONCHIP and all-DDR graphs keep the canonical 6-slot
+  plan (slot 4 exclusively ONCHIP or exclusively DDR) and the plan header
+  `total_arena_bytes` reports lowered DDR arena bytes separately from the ONCHIP slot 4 size.
+  When a graph mixes eligible pure-HW roots with non-pure / CPU-fallback / capacity-excluded roots
+  (or host IM2COL scratch), `compiler/layout_normalize.py` emits a 7-slot mixed plan: slot 4
+  (`ARENA`) carries the single exclusive ONCHIP slot and slot 6 (`BUFFER_SLOT_ARENA_DDR`,
+  owner `ARENA`, same logical space 2) carries the single DDR arena sibling. No slot mixes ONCHIP
+  and non-ONCHIP layouts and at most one slot is ONCHIP; final-plan validation rejects mixed-slot
+  or multiple-ONCHIP layouts deterministically (`test/test_mixed_onchip_slot_fallback.py`).
 - A package whose v6 header `hw_geometry.onchip_arena_bytes` does not match the synthesized arena
   is rejected with `LITENPU_ERR_HW_CAPS_MISMATCH`; admission also rejects a plan whose
   `total_onchip_bytes` exceeds synthesized capacity with `LITENPU_ERR_ARENA_TOO_SMALL`.
 - On the software side the arena is a distinct pointer tag (`LITENPU_ONCHIP_VIRT_BASE` in
   `software/include/litenpu_hal.h`, retained production ABI/HAL header), translated to
   `(space_id = 7, 32-bit offset)` in `w15`. No DMA address word ever carries an "on-chip" address bit.
-- Phase 5 runtime ONCHIP handling maps single all-ONCHIP slots to `SPACE_ONCHIP (7)` and
-  allocates them per core through the cumulative ONCHIP bump arena with per-context affinity,
+- Phase 5 runtime ONCHIP handling maps the single all-ONCHIP slot to `SPACE_ONCHIP (7)` and
+  allocates it per core through the cumulative ONCHIP bump arena with per-context affinity,
   space-7 binding/pinning (no `BASE_REG`/`OP_SET_BASE`), and core-reset/workspace-destroy reclaim.
-  This is the runtime B-06 single-slot-space invariant: mixed ONCHIP+DDR slots, multiple ONCHIP
-  slots, and model-owned ONCHIP slots are rejected deterministically at model load
-  (`LITENPU_ERR_UNSUPPORTED_OP`); slots accessed by non-`COMPUTE_HW` CPU/layout steps are demoted
-  to canonical host-accessible DDR space; hole reuse is high-water only (non-LIFO). The demo
+  In mixed 7-slot plans slot 4 maps to space 7 (ONCHIP BO) while slot 6 maps to host-accessible
+  DDR `ARENA` (space 2 BO), so each slot still has exactly one binding space. This is the runtime
+  B-06 single-slot-space invariant: mixed ONCHIP+DDR spans in one slot, multiple ONCHIP slots,
+  multiple non-ONCHIP arena slots, and model-owned ONCHIP slots are rejected deterministically at
+  model load (`LITENPU_ERR_UNSUPPORTED_OP`); slots accessed by non-`COMPUTE_HW` CPU/layout steps
+  are demoted to canonical host-accessible DDR space (pure in-place `FLATTEN_RESHAPE` alias steps
+  are no-ops and do not demote); hole reuse is high-water only (non-LIFO). The demo
   `mlp_gemm_chain` binds its ONCHIP intermediate BO to space 7 (`LITENPU_SPACE_ONCHIP`) and checks
   every `litenpu_binding_set_bo` result. Kernel ONCHIP space-7 binding/UAPI is not implemented by
   Phase 7 and remains unclaimed. See

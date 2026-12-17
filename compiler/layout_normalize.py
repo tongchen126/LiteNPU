@@ -97,6 +97,7 @@ BUFFER_SLOT_PARAMS = 3
 BUFFER_SLOT_ARENA = 4
 BUFFER_SLOT_OUTPUT = 5
 BUFFER_SLOT_COUNT = 6
+BUFFER_SLOT_ARENA_DDR = 6
 BUFFER_ROLES: tuple[str, ...] = ("input", "weights", "epilogue", "params", "arena", "output")
 # Deterministic real `AddrSpaceID` binding per buffer slot (from `plan_payload.BUFFER_ROLE_SPACE_IDS`):
 # input->INPUT(3), weights->WEIGHTS(1), epilogue->LUT(6), params->AUX_KV(5), arena->ARENA(2), output->OUTPUT(4).
@@ -104,6 +105,16 @@ BUFFER_SPACE_IDS: tuple[int, ...] = tuple(
     int(pp.BUFFER_ROLE_SPACE_IDS[role]) for role in BUFFER_ROLES
 )
 BUFFER_ALIGNMENT_BYTES = 64
+
+
+def buffer_slot_space_id(slot: int) -> int:
+    """Return the v6 logical `AddrSpaceID` for a canonical or optional mixed-slot index."""
+    s = int(slot)
+    if 0 <= s < len(BUFFER_SPACE_IDS):
+        return int(BUFFER_SPACE_IDS[s])
+    if s == BUFFER_SLOT_ARENA_DDR:
+        return int(BUFFER_SPACE_IDS[BUFFER_SLOT_ARENA])
+    raise ValueError(f"Unknown buffer slot index {slot}.")
 
 # `WHERE_SELECT` operand roles and scalar-presence flags (`LayerIR.where_scalar_flags` /
 # `OpRecord.param0` bits).  Scalar X/Y literals are omitted from the lowered input tensor list.
@@ -2384,9 +2395,9 @@ def layout_normalize_full(
         if tile_blocked:
             tile_blocked_names.append(ir_name)
             layout_warnings.append(
-                f"tensor '{ir_name}' lowered with TILE_BLOCKED layout; v6 descriptor uses RAW "
-                f"fallback because litenpu_plan_loader.c rejects LayoutKind TILED_BLOCKED "
-                f"(semantics preserved in OpRecord.layer_flags)."
+                f"tensor '{ir_name}' lowered with TILE_BLOCKED layout; v6 descriptor uses "
+                f"RAW/ONCHIP storage layout fallback because litenpu_plan_loader.c rejects "
+                f"LayoutKind TILED_BLOCKED (semantics preserved in OpRecord.layer_flags)."
             )
         is_prepack = False
         prepack_spec = entry_prepack_specs.get(ir_name)
@@ -2424,16 +2435,20 @@ def layout_normalize_full(
         alloc = arena_plan.get(ir_name)
         alloc_size = int(alloc.size_bytes) if alloc is not None else 0
         alloc_onchip = bool(getattr(alloc, "onchip", False)) if alloc is not None else False
-        if not tile_blocked and alloc_onchip:
+        if alloc_onchip:
+            # ONCHIP is the storage-location layout kind; tile-blocked physical ordering is
+            # preserved through OpRecord.layer_flags + span/offsets (TILED_BLOCKED layout kind
+            # is rejected by the v6 loader hardening).
             layout_kind = int(ps.LayoutKind.ONCHIP)
         elif (not tile_blocked) and row_stride_bytes > int(logical_row_bytes):
             layout_kind = int(ps.LayoutKind.PADDED_ROW)
         else:
             layout_kind = int(ps.LayoutKind.RAW)
         if tile_blocked:
-            # Loader hardening rejects TILED_BLOCKED; keep descriptor RAW and preserve semantics
-            # via OpRecord.layer_flags + original span/offsets.
-            layout_kind = int(ps.LayoutKind.RAW)
+            # Loader hardening rejects TILED_BLOCKED; keep descriptor RAW/ONCHIP and preserve
+            # semantics via OpRecord.layer_flags + original span/offsets.
+            if not alloc_onchip:
+                layout_kind = int(ps.LayoutKind.RAW)
         if packed4:
             elem_strides = (0, 0)
             byte_strides = (0, 0)
@@ -2598,6 +2613,33 @@ def layout_normalize_full(
             )
             act_index_by_name[out_nm] = len(activation_specs)
             activation_specs.append(spec)
+
+    # Intermediate activation placement: homogeneous graphs keep the canonical 6-slot plan
+    # (slot 4 exclusively ONCHIP or exclusively DDR).  When the graph mixes pure-HW ONCHIP
+    # roots with non-pure / CPU-fallback / capacity-excluded / host-scratch roots, slot 4
+    # carries the single pure ONCHIP slot and optional slot 6 (`BUFFER_SLOT_ARENA_DDR`)
+    # carries the single DDR arena sibling so every slot stays single-space.
+    arena_activation_specs = [
+        spec for spec in activation_specs if str(spec["role"]) == "activation"
+    ]
+    has_onchip_arena = any(
+        int(spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP)
+        for spec in arena_activation_specs
+    )
+    has_ddr_arena = any(
+        int(spec["layout_kind"]) != int(ps.LayoutKind.ONCHIP)
+        for spec in arena_activation_specs
+    )
+    lowered_scratch_bytes = int(getattr(lowered, "scratch_bytes", 0) or 0)
+    used_arena_ddr_slot = bool(
+        has_onchip_arena and (has_ddr_arena or lowered_scratch_bytes > 0)
+    )
+    if used_arena_ddr_slot:
+        for spec in arena_activation_specs:
+            if int(spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP):
+                spec["slot"] = BUFFER_SLOT_ARENA
+            else:
+                spec["slot"] = BUFFER_SLOT_ARENA_DDR
 
     # Physical-layout consistency for aliased activation specs (e.g. multiple graph
     # outputs or an in-place alias sharing one buffer span with identical logical
@@ -3511,8 +3553,10 @@ def layout_normalize_full(
     if int(constants_header.total_size) != int(constants_total_size):
         raise LayoutNormalizeError("Internal constants total_size mismatch.")
 
-    # Buffer sizes (6 slots, 64B aligned; may be 0 if unused).
-    slot_max: dict[int, int] = {slot: 0 for slot in range(BUFFER_SLOT_COUNT)}
+    # Buffer sizes (canonical 6 slots, plus optional slot 6 when slot 4 is ONCHIP and a
+    # DDR arena sibling / host scratch region is required; 64B aligned; may be 0 if unused).
+    slot_count_total = BUFFER_SLOT_COUNT + (1 if used_arena_ddr_slot else 0)
+    slot_max: dict[int, int] = {slot: 0 for slot in range(slot_count_total)}
     for spec in activation_specs:
         end = int(spec["offset"]) + int(spec["span_len"])
         slot = int(spec["slot"])
@@ -3525,23 +3569,62 @@ def layout_normalize_full(
                 if alloc_end > slot_max[slot]:
                     slot_max[slot] = alloc_end
     intermediate_end = 0
-    for spec in activation_specs:
-        if int(spec["slot"]) == BUFFER_SLOT_ARENA:
-            intermediate_end = max(intermediate_end, int(spec["offset"]) + int(spec["span_len"]))
-    arena_size = _align(
-        max(int(lowered.arena_bytes), int(intermediate_end)),
-        BUFFER_ALIGNMENT_BYTES,
-    )
-    if arena_size < int(intermediate_end):
-        raise LayoutNormalizeError(
-            f"Arena size {arena_size} cannot contain intermediate tensor span end {intermediate_end}."
+    if used_arena_ddr_slot or has_onchip_arena:
+        for spec in activation_specs:
+            spec_slot = int(spec["slot"])
+            spec_is_onchip = int(spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP)
+            if spec_slot == BUFFER_SLOT_ARENA_DDR or (
+                spec_slot == BUFFER_SLOT_ARENA and not spec_is_onchip
+            ):
+                intermediate_end = max(intermediate_end, int(spec["offset"]) + int(spec["span_len"]))
+        arena_size = _align(
+            max(int(lowered.arena_bytes), int(intermediate_end)),
+            BUFFER_ALIGNMENT_BYTES,
         )
-    if arena_size != int(lowered.arena_bytes) and int(lowered.arena_bytes) > 0:
-        # Preserve lowered effective arena sizing; only expand if required to bound spans.
-        layout_warnings.append(
-            f"arena_bytes expanded from lowered.arena_bytes={int(lowered.arena_bytes)} "
-            f"to {arena_size} to bound normalized tensor spans."
+        if arena_size < int(intermediate_end):
+            raise LayoutNormalizeError(
+                f"Arena size {arena_size} cannot contain DDR intermediate tensor span end {intermediate_end}."
+            )
+        if arena_size != int(lowered.arena_bytes) and int(lowered.arena_bytes) > 0:
+            layout_warnings.append(
+                f"arena_bytes expanded from lowered.arena_bytes={int(lowered.arena_bytes)} "
+                f"to {arena_size} to bound normalized DDR tensor spans."
+            )
+        onchip_end = 0
+        for spec in activation_specs:
+            if (
+                int(spec["slot"]) == BUFFER_SLOT_ARENA and
+                int(spec["layout_kind"]) == int(ps.LayoutKind.ONCHIP)
+            ):
+                onchip_end = max(onchip_end, int(spec["offset"]) + int(spec["span_len"]))
+        total_onchip_req = int(getattr(lowered, "onchip_bytes_used", 0) or 0)
+        arena_slot_size = _align(
+            max(int(onchip_end), int(total_onchip_req), BUFFER_ALIGNMENT_BYTES),
+            BUFFER_ALIGNMENT_BYTES,
         )
+        if arena_slot_size < int(onchip_end):
+            raise LayoutNormalizeError(
+                f"ONCHIP slot size {arena_slot_size} cannot contain tensor span end {onchip_end}."
+            )
+    else:
+        for spec in activation_specs:
+            if int(spec["slot"]) == BUFFER_SLOT_ARENA:
+                intermediate_end = max(intermediate_end, int(spec["offset"]) + int(spec["span_len"]))
+        arena_size = _align(
+            max(int(lowered.arena_bytes), int(intermediate_end)),
+            BUFFER_ALIGNMENT_BYTES,
+        )
+        if arena_size < int(intermediate_end):
+            raise LayoutNormalizeError(
+                f"Arena size {arena_size} cannot contain intermediate tensor span end {intermediate_end}."
+            )
+        if arena_size != int(lowered.arena_bytes) and int(lowered.arena_bytes) > 0:
+            # Preserve lowered effective arena sizing; only expand if required to bound spans.
+            layout_warnings.append(
+                f"arena_bytes expanded from lowered.arena_bytes={int(lowered.arena_bytes)} "
+                f"to {arena_size} to bound normalized tensor spans."
+            )
+        arena_slot_size = int(arena_size)
     input_slot_size = _align(slot_max[BUFFER_SLOT_INPUT], BUFFER_ALIGNMENT_BYTES) if slot_max[BUFFER_SLOT_INPUT] > 0 else 0
     output_slot_size = _align(slot_max[BUFFER_SLOT_OUTPUT], BUFFER_ALIGNMENT_BYTES) if slot_max[BUFFER_SLOT_OUTPUT] > 0 else 0
     buffer_sizes = [
@@ -3549,17 +3632,22 @@ def layout_normalize_full(
         int(weights_region_size),
         int(epilogue_region_size),
         int(len(constants)),
-        int(arena_size),
+        int(arena_slot_size),
         int(output_slot_size),
     ]
-    owner_map = (
+    owner_map = [
         int(ps.BufferOwner.INPUT),
         int(ps.BufferOwner.WEIGHTS),
         int(ps.BufferOwner.CONSTANT),
         int(ps.BufferOwner.CONSTANT),
         int(ps.BufferOwner.ARENA),
         int(ps.BufferOwner.OUTPUT),
-    )
+    ]
+    buffer_roles = BUFFER_ROLES
+    if used_arena_ddr_slot:
+        buffer_sizes.append(int(arena_size))
+        owner_map.append(int(ps.BufferOwner.ARENA))
+        buffer_roles = BUFFER_ROLES + ("arena_ddr",)
     buffers = tuple(
         ps.BufferSlot(
             slot=slot,
@@ -3571,7 +3659,7 @@ def layout_normalize_full(
             reserved0=0,
             reserved1=0,
         )
-        for slot in range(BUFFER_SLOT_COUNT)
+        for slot in range(slot_count_total)
     )
     # Validate tensor spans and accesses against the finalized buffers.
     slot_layout_kinds: dict[int, set[int]] = {}
@@ -3579,7 +3667,7 @@ def layout_normalize_full(
         is_onchip_layout = int(tensor.layout_kind) == int(ps.LayoutKind.ONCHIP)
         for span in tensor.spans:
             slot = int(span.buffer_slot)
-            if slot < 0 or slot >= BUFFER_SLOT_COUNT:
+            if slot < 0 or slot >= len(buffers):
                 raise LayoutNormalizeError(f"tensor[{t_idx}] span buffer_slot={slot} out of range.")
             if int(span.byte_offset) + int(span.byte_len) > int(buffers[slot].size):
                 raise LayoutNormalizeError(
@@ -3620,9 +3708,26 @@ def layout_normalize_full(
         raise LayoutNormalizeError(
             f"Multiple ONCHIP buffer slots {onchip_slots} are unsupported by the v6 runtime."
         )
+    if any(slot != BUFFER_SLOT_ARENA for slot in onchip_slots):
+        raise LayoutNormalizeError(
+            f"ONCHIP tensor layouts must use canonical slot {BUFFER_SLOT_ARENA}; got {onchip_slots}."
+        )
+    if used_arena_ddr_slot:
+        if len(buffers) != BUFFER_SLOT_COUNT + 1:
+            raise LayoutNormalizeError(
+                f"Mixed ONCHIP/DDR arena requires {BUFFER_SLOT_COUNT + 1} buffers, got {len(buffers)}."
+            )
+        if int(buffers[BUFFER_SLOT_ARENA_DDR].owner_class) != int(ps.BufferOwner.ARENA):
+            raise LayoutNormalizeError(
+                f"DDR arena sibling slot {BUFFER_SLOT_ARENA_DDR} must use owner ARENA."
+            )
+        if BUFFER_SLOT_ARENA not in onchip_slots:
+            raise LayoutNormalizeError(
+                "Mixed ONCHIP/DDR arena plan requires ONCHIP tensors in slot 4."
+            )
     for s_idx, step in enumerate(steps_tuple):
         for acc_idx, access in enumerate(step.accesses):
-            if int(access.buffer_slot) < 0 or int(access.buffer_slot) >= BUFFER_SLOT_COUNT:
+            if int(access.buffer_slot) < 0 or int(access.buffer_slot) >= len(buffers):
                 raise LayoutNormalizeError(
                     f"step[{s_idx}] access[{acc_idx}] buffer_slot={access.buffer_slot} out of range."
                 )
@@ -3654,7 +3759,7 @@ def layout_normalize_full(
         hw_geometry=ps.hw_geometry_from_hw_config(hw_config),
         required_features=int(required_features),
         buffers=buffers,
-        buffer_roles=BUFFER_ROLES,
+        buffer_roles=buffer_roles,
         tensors=tensors,
         tensor_names=tensor_names,
         tensor_roles=tensor_roles,
@@ -3674,6 +3779,7 @@ def layout_normalize_full(
         source_op_count=int(source_op_count),
         layout_warnings=tuple(layout_warnings),
         tile_blocked_tensor_names=tuple(dict.fromkeys(tile_blocked_names)),
+        arena_ddr_slot=int(BUFFER_SLOT_ARENA_DDR if used_arena_ddr_slot else BUFFER_SLOT_ARENA),
     )
 
 
@@ -3832,8 +3938,10 @@ __all__ = [
     "BUFFER_SLOT_ARENA",
     "BUFFER_SLOT_OUTPUT",
     "BUFFER_SLOT_COUNT",
+    "BUFFER_SLOT_ARENA_DDR",
     "BUFFER_ROLES",
     "BUFFER_SPACE_IDS",
+    "buffer_slot_space_id",
     "BUFFER_ALIGNMENT_BYTES",
     "COMPUTE_PAYLOAD_BYTES",
     "PARAMS_BLOCK_BYTES",

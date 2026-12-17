@@ -2210,6 +2210,13 @@ int litenpu_cpu_step_exec(
     if (rec->op_type == (uint8_t)LITENPU_OP_NOP) {
         return LITENPU_OK;
     }
+    if (rec->op_type == (uint8_t)LITENPU_OP_FLATTEN_RESHAPE &&
+        (rec->layer_flags & (uint16_t)LITENPU_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
+        rec->input_slot == rec->output_slot &&
+        rec->in_arena_off == rec->out_arena_off) {
+        /* In-place alias is a pure view change: same physical span/layout bytes. */
+        return LITENPU_OK;
+    }
     if (ctx->slot_ptrs == NULL) {
         return LITENPU_ERR_NULL_PTR;
     }

@@ -17,6 +17,7 @@
 
 #include "litenpu_runtime.h"
 #include "litenpu_plan_cache.h"
+#include "litenpu_cpu_step.h"
 
 #ifdef LITENPU_TEST_EXEC_SYNC_COUNTERS
 uint32_t litenpu_test_runtime_workspace_sync_begin_calls = 0u;
@@ -24,6 +25,7 @@ uint32_t litenpu_test_runtime_stale_full_scans = 0u;
 uint32_t litenpu_test_runtime_slot_bo_ex_calls = 0u;
 #endif
 #include "litenpu_hw_desc_contract_gen.h"
+#include "litenpu_plan_decode.h"
 
 /* Small Freestanding Helpers ------------------------------------------------------------------- */
 
@@ -271,14 +273,32 @@ static int rt_model_map_layout_slots(
         diag->actual     = (uint64_t)onchip_slots;
         return LITENPU_ERR_UNSUPPORTED_OP;
     }
+    {
+        uint32_t ddr_arena_slots = 0u;
+        for (i = 0u; i < rt->slot_count; ++i) {
+            if (slots[i].owner_class == (uint8_t)LP_BUF_OWNER_ARENA &&
+                slots[i].layout_onchip == 0u) {
+                ddr_arena_slots += 1u;
+            }
+        }
+        if (ddr_arena_slots > 1u) {
+            rt_diag_reset(diag);
+            diag->code       = LITENPU_ERR_UNSUPPORTED_OP;
+            diag->section_id = LP_SECTION_ID_EXEC_PLAN;
+            diag->expected   = 1ULL;
+            diag->actual     = (uint64_t)ddr_arena_slots;
+            return LITENPU_ERR_UNSUPPORTED_OP;
+        }
+    }
 
     /*
      * ONCHIP workspace BOs are device-local (space 7) and have no host pointer,
      * while every non-COMPUTE_HW step executes on the host CPU through slot
-     * host pointers. If the plan marks a host-touched slot (for example an
-     * in-place FLATTEN_RESHAPE alias step) as ONCHIP in its tensor metadata,
-     * keep that slot in its canonical host-accessible DDR arena space so the
-     * CPU step and the HW templates address one shared physical buffer.
+     * host pointers. If the plan marks a host-touched slot as ONCHIP in its
+     * tensor metadata, keep that slot in its canonical host-accessible DDR arena
+     * space so the CPU step and the HW templates address one shared physical
+     * buffer. In-place FLATTEN_RESHAPE alias steps are pure view changes and
+     * are skipped by the CPU executor, so they do not force demotion.
      */
     for (i = 0u; i < rt->loaded.step_count; ++i) {
         lp_step_t step;
@@ -292,8 +312,22 @@ static int rt_model_map_layout_slots(
             diag->code = rc;
             return rc;
         }
-        if (step.kind == (uint8_t)LP_STEP_COMPUTE_HW) {
+        if (step.kind == (uint8_t)LP_STEP_COMPUTE_HW ||
+            step.kind == (uint8_t)LP_STEP_SYNC_RANGE ||
+            step.kind == (uint8_t)LP_STEP_COMPACT_ROWS) {
             continue;
+        }
+        {
+            lp_op_record_t rec;
+            litenpu_drv_memzero(&rec, sizeof(rec));
+            if (lp_decode_step_op_record(&rt->loaded, i, &rec) == LITENPU_OK &&
+                rec.op_type == (uint8_t)LITENPU_OP_FLATTEN_RESHAPE &&
+                (rec.layer_flags &
+                 (uint16_t)LITENPU_LAYER_FLAG_IN_PLACE_ALIAS) != 0u &&
+                rec.input_slot == rec.output_slot &&
+                rec.in_arena_off == rec.out_arena_off) {
+                continue;
+            }
         }
         for (a = 0u; a < step.access_count; ++a) {
             lp_access_t acc;

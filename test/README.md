@@ -85,7 +85,7 @@ test/
 ├── test_runtime_direct_io.py           # Phase 5 MF-15 def-use/liveness direct-IO eligibility, zero-copy external-BO paths, overlap rejects
 ├── test_runtime_pool_config.py         # Phase 5 B-03 explicit pool policy/ops/regions, custom caller pool lifecycle, zero business mutable globals, baremetal budget
 ├── test_onchip_reservation.py          # Phase 5 B-06 per-core ONCHIP mapping/alloc/cumulative reservation, affinity/diagnostics, rollback, binding, reset reclaim, 0-ULP execution
-├── test_mixed_onchip_slot_fallback.py  # Phase 5 V-SIM fix: mixed ONCHIP/DDR slot4 deterministic all-DDR fallback 0-ULP + pure all-ONCHIP preservation
+├── test_mixed_onchip_slot_fallback.py  # Mixed ONCHIP/DDR placement: slot4 ONCHIP subset + slot6 DDR sibling 0-ULP (emulator/mockplan) + capacity-limited partial + pure all-ONCHIP preservation
 ├── test_runner_destroy_dma_coherent.py # Phase 5 B-07/B-10 safe destroy lifetime with in-flight work; exact DMA_COHERENT_IO external-output sync-skip counts and 0-ULP
 ├── test_kernel_profile_consistency.py  # Phase 5 B-11 shared host/kernel policy probe + Phase 7 UAPI v3 graph-create v2 reloc/OP_SET_BASE/delta binding, BO range/pin, group wait
 ├── test_runner_row_resolution.py       # Phase 5 B-05 runner frozen-descriptor row-layout resolution (no heuristic ranking or hand row geometry; approved lp_layout_* delegation), Models A/B/C/D 0-ULP + conflict BAD_PLAN

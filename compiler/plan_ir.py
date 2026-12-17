@@ -120,6 +120,8 @@ class NormalizedPlan:
     # Additive metadata for diagnostics/tests (not required by the plan wire schema).
     layout_warnings: tuple[str, ...] = ()
     tile_blocked_tensor_names: tuple[str, ...] = ()
+    # DDR arena buffer slot (`4` canonical, `6` optional sibling when slot 4 is ONCHIP).
+    arena_ddr_slot: int = 4
 
     @property
     def step_count(self) -> int:
