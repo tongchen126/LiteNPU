@@ -186,6 +186,13 @@ LITENPU_STATIC_ASSERT(sizeof(struct litenpu_model) <= LITENPU_POOL_MODEL_SLOT_BY
 
 /* Cross-file session internals (defined in `litenpu_session.c`) ------------------------------ */
 
+int      sess_run_async_single_flight(
+    litenpu_session_t           *sess,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_async_handle_t      *handle_out);
 void     sess_set_error(litenpu_session_t *sess, const char *msg, int32_t rc);
 uint64_t sess_udiv64(uint64_t num, uint64_t den);
 size_t   sess_align_up_size(size_t val, size_t align);
@@ -231,6 +238,7 @@ int  sess_acquire_io_spec(
     const litenpu_io_info_t     *info,
     bool                         for_async_out,
     bool                         share_reusable_staging,
+    bool                         skip_prepack_staging,
     size_t                      *static_bump_off_io,
     sess_io_res_t               *res_out);
 int  sess_prepack_input_view(

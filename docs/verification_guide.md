@@ -277,11 +277,14 @@ Phase 5 is committed at `0e4b5da`.
 * Execution is serial declared-order with no hardware overlap/pipelining claim; `engine_id` is
   classification metadata only and `pipe_depth > 0` remains deterministically unsupported on ABI
   v3.
-* The current production runner keeps one workspace root slot (`num_arena_slots() == 1`), so
-  per-context/session async is limited to one in-flight pure-HW single-segment request (non-pure-HW
-  plans use sync fallback in the async slot); concurrency comes from multiple contexts. Phase 7's
-  kernel batch path additionally uses bounded W=4 per-item slices over grown-in-place workspace
-  roots (root BO count unchanged; warm heap/BO alloc 0) with one group submission/wait per chunk.
+* The runner starts with one workspace slice (`num_arena_slots() == 1`) and lazily grows bounded
+  per-slot slice views on demand (max 8 slots; ONCHIP workspaces may demote to DDR fallback when
+  admitted with fallback enabled). Per-context async remains single-flight (one in-flight pure-HW
+  single-segment request; non-pure-HW plans use sync fallback in the async slot), while public
+  session `run_async()` can keep multiple pure-HW requests in flight across distinct arena slots up
+  to capacity; concurrency across contexts comes from multiple contexts. Phase 7's kernel batch path
+  additionally uses bounded W=4 per-item slices over grown-in-place workspace roots (root BO count
+  unchanged; warm heap/BO alloc 0) with one group submission/wait per chunk.
 * ONCHIP limitations remain explicit: pure all-ONCHIP and all-DDR graphs keep the canonical
   6-slot plan, while mixed graphs place the pure-HW subset that fits ONCHIP capacity in slot 4 and
   all remaining arena roots plus host scratch in the optional DDR sibling slot 6

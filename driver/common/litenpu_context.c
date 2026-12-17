@@ -22,6 +22,7 @@
 #include "litenpu_internal.h"
 #include "litenpu_context.h"
 #include "litenpu_session.h"
+#include "litenpu_session_internal.h"
 #include "litenpu_runtime_diag.h"
 #include "litenpu_runner.h"
 
@@ -1446,7 +1447,7 @@ int litenpu_context_run_async(
         ctx_end(ctx);
         return rc;
     }
-    rc = litenpu_session_run_async(
+    rc = sess_run_async_single_flight(
         ctx->sess, eff_in, eff_num_in, eff_out, eff_num_out, &handle);
     if (rc != LITENPU_OK) {
         ctx_error_from_session(ctx, "Context async submit failed", rc);

@@ -303,7 +303,8 @@ int sess_prepare_input_binding(
     }
     rc = sess_acquire_io_spec(
         sess, 0u, (uint8_t)io_idx, in_view, info, false,
-        share_reusable_staging, static_bump_off_io, io_res);
+        share_reusable_staging, allow_fuse && prepack_out != NULL,
+        static_bump_off_io, io_res);
     if (rc != LITENPU_OK) {
         return rc;
     }
@@ -380,10 +381,6 @@ int sess_prepare_input_binding(
                     return rc;
                 }
             }
-            if (io_res->staging_host == NULL || io_res->staging_bytes < (size_t)storage_b) {
-                sess_set_error(sess, "Prepack staging buffer unavailable or too small", LITENPU_ERR_NO_MEM);
-                return LITENPU_ERR_NO_MEM;
-            }
             if (allow_fuse && prepack_out != NULL) {
                 /* Stage the prepack directly into runner workspace: runner
                  * applies the approved layout primitive on the validated view
@@ -407,6 +404,10 @@ int sess_prepare_input_binding(
                 run_in_out->byte_size = info->byte_size;
                 run_in_out->bo_opt    = NULL;
                 return LITENPU_OK;
+            }
+            if (io_res->staging_host == NULL || io_res->staging_bytes < (size_t)storage_b) {
+                sess_set_error(sess, "Prepack staging buffer unavailable or too small", LITENPU_ERR_NO_MEM);
+                return LITENPU_ERR_NO_MEM;
             }
             rc = sess_prepack_input_view_meta(
                 in_view, info, io_res->is_contiguous, io_res->needs_quant,
@@ -1489,6 +1490,7 @@ int sess_acquire_io_spec(
     const litenpu_io_info_t     *info,
     bool                         for_async_out,
     bool                         share_reusable_staging,
+    bool                         skip_prepack_staging,
     size_t                      *static_bump_off_io,
     sess_io_res_t               *res_out)
 {
@@ -1667,8 +1669,9 @@ int sess_acquire_io_spec(
                 }
             }
         }
-    if ((prepack_req && !native_prepack) || !is_contig || needs_quant ||
-        layout_xform != (uint8_t)SESS_LAYOUT_XFORM_NONE) {
+    if (!(!is_output && skip_prepack_staging && prepack_req && !native_prepack) &&
+        ((prepack_req && !native_prepack) || !is_contig || needs_quant ||
+         layout_xform != (uint8_t)SESS_LAYOUT_XFORM_NONE)) {
         if (prepack_req && !native_prepack) {
             need_staging = sess_align_up_size((size_t)storage_b, (size_t)LITENPU_ALIGN_BYTES);
         } else {
@@ -2027,7 +2030,7 @@ int sess_prepare_output_binding(
     }
     rc = sess_acquire_io_spec(
         sess, 1u, (uint8_t)io_idx, out_view, info, for_async_out,
-        share_reusable_staging, static_bump_off_io, io_res);
+        share_reusable_staging, false, static_bump_off_io, io_res);
     if (rc != LITENPU_OK) {
         return rc;
     }

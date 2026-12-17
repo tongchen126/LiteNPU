@@ -27,6 +27,7 @@ All generated artifacts stay under the repository ``build/`` directory; no skips
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import os
 from pathlib import Path
@@ -143,6 +144,61 @@ def _emu_io(emu: GoldenTileEmulator) -> tuple[bytes, bytes]:
     return np.ascontiguousarray(q_in).tobytes(), np.ascontiguousarray(expected).tobytes()
 
 
+def _swap_mixed_slots_4_6(pkg: bytes) -> bytes:
+    """Craft a valid mixed package with ONCHIP slot index 6 > DDR sibling slot 4."""
+    parsed = ps.parse_v6_package(pkg)
+
+    def sw(slot: int) -> int:
+        return 6 if slot == 4 else (4 if slot == 6 else slot)
+
+    def swap_access(a):
+        return dataclasses.replace(a, buffer_slot=sw(int(a.buffer_slot)))
+
+    tensors = tuple(
+        dataclasses.replace(
+            t,
+            spans=tuple(
+                dataclasses.replace(sp, buffer_slot=sw(int(sp.buffer_slot)))
+                for sp in t.spans
+            ),
+        )
+        for t in parsed.tensors
+    )
+    steps = []
+    for st in parsed.steps:
+        tl = st.tile_loop
+        stages = tuple(
+            dataclasses.replace(
+                sg,
+                access=tuple(swap_access(a) for a in sg.access),
+            )
+            for sg in tl.stages
+        )
+        steps.append(
+            dataclasses.replace(
+                st,
+                access=tuple(swap_access(a) for a in st.access),
+                tile_loop=dataclasses.replace(tl, stages=stages),
+            )
+        )
+    buffers = list(parsed.buffers)
+    buffers[4] = dataclasses.replace(parsed.buffers[6], slot=4)
+    buffers[6] = dataclasses.replace(parsed.buffers[4], slot=6)
+    relocs = tuple(
+        dataclasses.replace(r, bo_slot=sw(int(r.bo_slot)))
+        for r in parsed.relocs
+    )
+    out = ps.build_v6_package(
+        parsed.plan,
+        tensors=tensors,
+        steps=tuple(steps),
+        buffers=tuple(buffers),
+        relocs=relocs,
+    )
+    ps.parse_v6_package(out)
+    return out
+
+
 def _write_fixtures() -> dict[str, Path | int]:
     _FIX.mkdir(parents=True, exist_ok=True)
     pure_cfg = HardwareConfig(features=HWFeature.FULL, onchip_arena_bytes=_ONCHIP_ARENA_BYTES)
@@ -170,6 +226,7 @@ def _write_fixtures() -> dict[str, Path | int]:
     assert 0 < int(mixed_parsed.plan_header.total_onchip_bytes) <= _ONCHIP_CTX_REQUIRED_BYTES
     mixed_pkg = ps.build_v6_package(mixed_parsed.plan, total_onchip_bytes=_ONCHIP_CTX_REQUIRED_BYTES)
     ps.parse_v6_package(mixed_pkg)
+    mixed_reorder_pkg = _swap_mixed_slots_4_6(mixed_pkg)
     mixed_emu = GoldenTileEmulator(mixed_res.pkg_bytes, hw_config=mixed_cfg)
     mixed_in, mixed_exp = _emu_io(mixed_emu)
 
@@ -178,6 +235,7 @@ def _write_fixtures() -> dict[str, Path | int]:
         "pure_in": _FIX / "pure_in.bin",
         "pure_exp": _FIX / "pure_exp.bin",
         "mixed_pkg": _FIX / "pkg_mixed_onchip32k.bin",
+        "mixed_reorder_pkg": _FIX / "pkg_mixed_reorder_onchip32k.bin",
         "mixed_in": _FIX / "mixed_in.bin",
         "mixed_exp": _FIX / "mixed_exp.bin",
         "req": _ONCHIP_CTX_REQUIRED_BYTES,
@@ -186,6 +244,7 @@ def _write_fixtures() -> dict[str, Path | int]:
     paths["pure_in"].write_bytes(pure_in)
     paths["pure_exp"].write_bytes(pure_exp)
     paths["mixed_pkg"].write_bytes(mixed_pkg)
+    paths["mixed_reorder_pkg"].write_bytes(mixed_reorder_pkg)
     paths["mixed_in"].write_bytes(mixed_in)
     paths["mixed_exp"].write_bytes(mixed_exp)
     return paths
@@ -487,6 +546,30 @@ static int probe_runtime_fallback(const char *pkg_path, uint64_t req, int mixed)
             CHECK(len == rt->loaded.templates_bytes, "fallback template length");
         }
     }
+    CHECK(litenpu_rt_workspace_grow_slices(&ws3, 2u) == LITENPU_OK,
+          "fallback grow slices 2");
+    CHECK(ws3.required_bytes == ws3.device_required_bytes,
+          "fallback grow required bytes");
+    CHECK(ws3.onchip_fallback_bytes == req, "fallback grow preserves reservation bytes");
+    CHECK(ws3.onchip_reserved_bytes == 0ULL, "fallback grow keeps onchip reserved zero");
+    CHECK(litenpu_rt_workspace_build_binding_table(rt, &ws3, &bt) == LITENPU_OK,
+          "fallback grow binding table");
+    if (mixed) {
+        CHECK(fb_slot != NULL && fb_slot->bo != NULL && fb_slot->bo->is_subview != 0u &&
+              fb_slot->bo->parent == sib_slot->bo && sib_slot->bo->ref_count == 2u,
+              "mixed fallback grow preserves shared root subview");
+    } else {
+        CHECK(fb_slot != NULL && fb_slot->bo != NULL && fb_slot->bo->is_subview == 0u,
+              "pure fallback grow root");
+    }
+    {
+        uint32_t tlen = (uint32_t)(sizeof(tmp) < rt->loaded.templates_bytes ? sizeof(tmp) : rt->loaded.templates_bytes);
+        if (tlen == rt->loaded.templates_bytes) {
+            CHECK(litenpu_rt_workspace_prepare_templates(rt, &ws3, tmp, &len) == LITENPU_OK,
+                  "fallback grow prepare templates");
+            CHECK(len == rt->loaded.templates_bytes, "fallback grow template length");
+        }
+    }
     litenpu_rt_workspace_fini(&ws3);
     litenpu_rt_workspace_fini(&ws1);
     litenpu_rt_workspace_fini(&ws0);
@@ -494,6 +577,281 @@ static int probe_runtime_fallback(const char *pkg_path, uint64_t req, int mixed)
     CHECK(probe_active_bos(dev, -1) == bo_model, "runtime destroy BOs");
     litenpu_model_destroy(model);
     CHECK(probe_active_bos(dev, -1) == 0u, "runtime model destroy");
+    litenpu_close(dev);
+    return PROBE_OK;
+}
+
+#define PROBE_PAD64(v) ((((uint64_t)(v)) + 63ULL) & ~63ULL)
+
+static int probe_runtime_reorder_grow(const char *pkg_path, uint64_t req)
+{
+    litenpu_device_t *dev = NULL;
+    litenpu_model_t *model = NULL;
+    litenpu_rt_model_t *rt;
+    litenpu_rt_workspace_cfg_t wcfg;
+    litenpu_rt_workspace_t ws0, ws1, ws3;
+    litenpu_binding_table_t bt;
+    litenpu_rt_slot_overrides_t ov;
+    const litenpu_rt_slot_t *fb_slot = NULL;
+    const litenpu_rt_slot_t *sib_slot = NULL;
+    const litenpu_rt_slot_t *ms_s;
+    litenpu_bo_t *old_fb = NULL;
+    litenpu_bo_t *old_sib = NULL;
+    litenpu_bo_t *dummy = NULL;
+    litenpu_bo_t slice_s, slice_f;
+    lp_slot_binding_t sb_s, sb_f;
+    litenpu_device_info_t dinfo;
+    uint64_t base_s, base_f, pad_s, pad_f, stride, target;
+    uint64_t old_sib_size, old_sib_alloc, old_sib_bsize, old_sib_abytes;
+    uint64_t old_fb_size, old_fb_alloc, old_fb_bsize, old_fb_abytes;
+    uint64_t old_dev_req, old_req, old_fb_bytes, old_res_avail;
+    uint32_t old_mask;
+    uint32_t bo_model, bo_before_ws3, bo_after_init;
+    uint32_t i;
+    uint32_t attempt;
+    uint8_t *tbuf = NULL;
+    uint32_t tlen = 0u;
+    int rc;
+
+    CHECK(probe_open_mock(&dev, 1u) == LITENPU_OK && dev != NULL, "open reorder mock");
+    CHECK(probe_load(dev, pkg_path, &model) == LITENPU_OK && model != NULL, "load reorder model");
+    rt = litenpu_model_get_rt_model(model);
+    CHECK(rt != NULL && rt->onchip_required_bytes == req, "reorder runtime req");
+    bo_model = probe_active_bos(dev, -1);
+    memset(&ws0, 0, sizeof(ws0));
+    memset(&ws1, 0, sizeof(ws1));
+    memset(&ws3, 0, sizeof(ws3));
+    litenpu_rt_workspace_cfg_init_default(&wcfg);
+    wcfg.allow_onchip_ddr_fallback = true;
+    CHECK(litenpu_rt_workspace_init(&ws0, dev, rt, &wcfg) == LITENPU_OK, "reorder ws0 init");
+    CHECK(litenpu_rt_workspace_init(&ws1, dev, rt, &wcfg) == LITENPU_OK, "reorder ws1 init");
+    CHECK(litenpu_onchip_avail_bytes(dev, 0u) == 0ULL, "reorder onchip full");
+    bo_before_ws3 = probe_active_bos(dev, -1);
+    CHECK(litenpu_rt_workspace_init(&ws3, dev, rt, &wcfg) == LITENPU_OK, "reorder ws3 fallback init");
+    CHECK(ws3.onchip_ddr_fallback == 1u && ws3.onchip_reserved_bytes == 0ULL,
+          "reorder fallback flags");
+    CHECK(ws3.onchip_fallback_bytes == req, "reorder fallback bytes");
+    CHECK((ws3.onchip_fallback_mask & (1u << 6)) != 0u, "reorder fallback mask slot6");
+    for (i = 0u; i < ws3.slot_count; ++i) {
+        const litenpu_rt_slot_t *sl = litenpu_rt_workspace_get_slot(&ws3, i);
+        CHECK(sl != NULL, "reorder slot");
+        if (sl->space_id == (uint8_t)LITENPU_SPACE_ARENA) {
+            if (sl->reserved1 != 0u) {
+                fb_slot = sl;
+            } else if (sl->bo != NULL && sl->plan_size_bytes > 0ULL) {
+                sib_slot = sl;
+            }
+        }
+    }
+    CHECK(fb_slot != NULL && sib_slot != NULL, "reorder fallback/sibling found");
+    CHECK(fb_slot->slot == 6u && sib_slot->slot == 4u,
+          "reorder fallback slot index after sibling");
+    CHECK(fb_slot->bo != NULL && sib_slot->bo != NULL &&
+          fb_slot->bo->is_subview != 0u && fb_slot->bo->parent == sib_slot->bo,
+          "reorder fallback subview parent");
+    CHECK(sib_slot->bo->ref_count == 2u, "reorder initial root refcount 2");
+    old_fb = fb_slot->bo;
+    old_sib = sib_slot->bo;
+    old_fb_size = old_fb->size_bytes;
+    old_fb_alloc = old_fb->alloc_bytes;
+    old_fb_bsize = fb_slot->bo_size_bytes;
+    old_fb_abytes = fb_slot->alloc_bytes;
+    old_sib_size = old_sib->size_bytes;
+    old_sib_alloc = old_sib->alloc_bytes;
+    old_sib_bsize = sib_slot->bo_size_bytes;
+    old_sib_abytes = sib_slot->alloc_bytes;
+    old_dev_req = ws3.device_required_bytes;
+    old_req = ws3.required_bytes;
+    old_fb_bytes = ws3.onchip_fallback_bytes;
+    old_res_avail = ws3.onchip_remaining_bytes;
+    old_mask = ws3.onchip_fallback_mask;
+    bo_after_init = probe_active_bos(dev, -1);
+
+    /* Grow rollback under memory shortage: state and accounting stay untouched. */
+    CHECK(litenpu_get_device_info(dev, &dinfo) == LITENPU_OK, "reorder info before fill");
+    for (attempt = 0u; attempt < 16u && dummy == NULL; ++attempt) {
+        uint64_t cut = (uint64_t)attempt * 64ULL;
+        if (dinfo.mem_free_bytes <= cut) {
+            break;
+        }
+        if (litenpu_bo_alloc(dev, LITENPU_BO_ARENA,
+                             dinfo.mem_free_bytes - cut, &dummy) != LITENPU_OK) {
+            dummy = NULL;
+        }
+    }
+    CHECK(dummy != NULL, "reorder fill memory dummy BO");
+    CHECK(litenpu_get_device_info(dev, &dinfo) == LITENPU_OK, "reorder info after fill");
+    CHECK(dinfo.mem_free_bytes < 1024ULL, "reorder memory filled below grow need");
+    rc = litenpu_rt_workspace_grow_slices(&ws3, 2u);
+    CHECK(rc == LITENPU_ERR_NO_MEM, "reorder grow admission rejects NO_MEM");
+    CHECK(ws3.diag.code == LITENPU_ERR_NO_MEM, "reorder grow NO_MEM diagnostic");
+    CHECK(fb_slot->bo == old_fb && sib_slot->bo == old_sib,
+          "reorder rollback preserves BO pointers");
+    CHECK(old_fb->size_bytes == old_fb_size && old_fb->alloc_bytes == old_fb_alloc &&
+          fb_slot->bo_size_bytes == old_fb_bsize && fb_slot->alloc_bytes == old_fb_abytes &&
+          old_sib->size_bytes == old_sib_size && old_sib->alloc_bytes == old_sib_alloc &&
+          sib_slot->bo_size_bytes == old_sib_bsize && sib_slot->alloc_bytes == old_sib_abytes,
+          "reorder rollback preserves BO sizes");
+    CHECK(ws3.device_required_bytes == old_dev_req && ws3.required_bytes == old_req &&
+          ws3.onchip_fallback_bytes == old_fb_bytes &&
+          ws3.onchip_reserved_bytes == 0ULL &&
+          ws3.onchip_remaining_bytes == old_res_avail &&
+          ws3.onchip_fallback_mask == old_mask,
+          "reorder rollback preserves accounting");
+    CHECK(probe_active_bos(dev, -1) == bo_after_init + 1u,
+          "reorder rollback leaks no BOs beyond dummy");
+    CHECK(litenpu_bo_free(dev, dummy) == LITENPU_OK, "free reorder dummy BO");
+    dummy = NULL;
+    CHECK(probe_active_bos(dev, -1) == bo_after_init, "reorder rollback BO count restored");
+
+    /* Successful mixed grow keeps one shared root plus fallback subview. */
+    ms_s = litenpu_rt_model_get_slot(rt, 4u);
+    CHECK(ms_s != NULL && ms_s->plan_size_bytes > 0ULL && ms_s->copies > 0u,
+          "reorder sibling plan geometry");
+    rc = litenpu_rt_workspace_grow_slices(&ws3, 2u);
+    CHECK(rc == LITENPU_OK, "reorder grow slices 2");
+    CHECK(ws3.diag.code == LITENPU_OK, "reorder grow clears diagnostic");
+    base_s = ms_s->plan_size_bytes * (uint64_t)ms_s->copies;
+    base_f = ws3.onchip_fallback_slot_bytes;
+    CHECK(base_f == req, "reorder grow fallback base bytes");
+    pad_s = PROBE_PAD64(base_s);
+    pad_f = PROBE_PAD64(base_f);
+    stride = pad_s + pad_f;
+    target = 2ULL * stride;
+    CHECK(fb_slot->bo != NULL && sib_slot->bo != NULL, "reorder grow new BOs");
+    CHECK(sib_slot->bo != old_sib && fb_slot->bo != old_fb, "reorder grow replaces BOs");
+    CHECK(old_sib->in_use == 0u && old_fb->in_use == 0u, "reorder old BOs freed");
+    CHECK(fb_slot->bo->is_subview != 0u && fb_slot->bo->parent == sib_slot->bo,
+          "reorder grow subview parent");
+    CHECK(sib_slot->bo->ref_count == 2u, "reorder grow root refcount 2");
+    CHECK(sib_slot->bo->size_bytes >= target && sib_slot->bo->alloc_bytes == target,
+          "reorder grow root size");
+    CHECK(fb_slot->bo->size_bytes == base_f && fb_slot->bo->sub_offset == pad_s,
+          "reorder grow subview size/offset");
+    CHECK(fb_slot->bo->dev_addr == sib_slot->bo->dev_addr + pad_s &&
+          fb_slot->bo->host_ptr ==
+              (void *)((uint8_t *)sib_slot->bo->host_ptr + (size_t)pad_s),
+          "reorder grow subview addresses");
+    {
+        uint64_t sum_roots = 0ULL;
+        for (i = 0u; i < ws3.slot_count; ++i) {
+            const litenpu_rt_slot_t *sl = litenpu_rt_workspace_get_slot(&ws3, i);
+            const litenpu_rt_slot_t *ms_i = litenpu_rt_model_get_slot(rt, i);
+            CHECK(sl != NULL && ms_i != NULL, "reorder sum slot");
+            if (litenpu_rt_owner_is_model_owned(ms_i->owner_class) ||
+                sl->bo == NULL || sl->bo->is_subview != 0u ||
+                sl->space_id == (uint8_t)LP_HWD_SPACE_ONCHIP) {
+                continue;
+            }
+            CHECK(sum_roots <= UINT64_MAX - sl->bo->alloc_bytes, "reorder sum overflow");
+            sum_roots += sl->bo->alloc_bytes;
+        }
+        CHECK(ws3.device_required_bytes == sum_roots,
+              "reorder grow device accounting equals live root allocations");
+    }
+    CHECK(ws3.device_required_bytes >= old_dev_req + (target - old_sib_alloc),
+          "reorder grow includes mixed root delta");
+    CHECK(ws3.required_bytes == ws3.device_required_bytes, "reorder grow required mirror");
+    CHECK(ws3.onchip_fallback_bytes == old_fb_bytes &&
+          ws3.onchip_reserved_bytes == 0ULL &&
+          ws3.onchip_fallback_mask == old_mask,
+          "reorder grow onchip accounting preserved");
+    CHECK(probe_active_bos(dev, -1) == bo_after_init, "reorder grow BO count stable");
+
+    CHECK(litenpu_rt_workspace_build_binding_table(rt, &ws3, &bt) == LITENPU_OK,
+          "reorder grown binding table");
+    CHECK((bt.valid_mask & (uint8_t)(1u << (uint32_t)LITENPU_SPACE_ARENA)) != 0u,
+          "reorder grown arena binding");
+    CHECK(litenpu_rt_workspace_get_slot_binding(rt, &ws3, 4u, &sb_s) == LITENPU_OK &&
+          litenpu_rt_workspace_get_slot_binding(rt, &ws3, 6u, &sb_f) == LITENPU_OK,
+          "reorder grown slot bindings");
+    CHECK(sb_s.base_addr64 == sib_slot->bo->dev_addr && sb_s.window_offset == 0ULL &&
+          sb_f.base_addr64 == sib_slot->bo->dev_addr && sb_f.window_offset == pad_s,
+          "reorder grown shared arena windows");
+
+    /* Synthetic per-item shared-space slice binding table (B-2 shape). */
+    memset(&slice_s, 0, sizeof(slice_s));
+    memset(&slice_f, 0, sizeof(slice_f));
+    slice_s.dev_addr = sib_slot->bo->dev_addr + stride;
+    slice_s.size_bytes = base_s;
+    slice_s.alloc_bytes = base_s;
+    slice_s.sub_offset = stride;
+    slice_s.host_ptr = (void *)((uint8_t *)sib_slot->bo->host_ptr + (size_t)stride);
+    slice_s.parent = sib_slot->bo;
+    slice_s.ref_count = 1u;
+    slice_s.owner_core = sib_slot->bo->owner_core;
+    slice_s.generation = sib_slot->bo->generation;
+    slice_s.slot_index = sib_slot->bo->slot_index;
+    slice_s.partition = sib_slot->bo->partition;
+    slice_s.space_id = sib_slot->bo->space_id;
+    slice_s.is_subview = 1u;
+    slice_s.in_use = 1u;
+    slice_s.reserved = (uint8_t)LITENPU_RUNNER_BO_TAG_SLICE;
+    slice_s.owner_dev = dev;
+    slice_f.dev_addr = sib_slot->bo->dev_addr + stride + pad_s;
+    slice_f.size_bytes = base_f;
+    slice_f.alloc_bytes = base_f;
+    slice_f.sub_offset = stride + pad_s;
+    slice_f.host_ptr = (void *)((uint8_t *)sib_slot->bo->host_ptr +
+                                (size_t)(stride + pad_s));
+    slice_f.parent = sib_slot->bo;
+    slice_f.ref_count = 1u;
+    slice_f.owner_core = sib_slot->bo->owner_core;
+    slice_f.generation = sib_slot->bo->generation;
+    slice_f.slot_index = sib_slot->bo->slot_index;
+    slice_f.partition = sib_slot->bo->partition;
+    slice_f.space_id = sib_slot->bo->space_id;
+    slice_f.is_subview = 1u;
+    slice_f.in_use = 1u;
+    slice_f.reserved = (uint8_t)LITENPU_RUNNER_BO_TAG_SLICE;
+    slice_f.owner_dev = dev;
+    litenpu_rt_slot_overrides_init(&ov);
+    ov.slot_bos[4] = &slice_s;
+    ov.slot_bos[6] = &slice_f;
+    ov.no_pin_mask = (1u << 4) | (1u << 6);
+    CHECK(litenpu_rt_workspace_build_binding_table_ex(rt, &ws3, &ov, &bt) == LITENPU_OK,
+          "reorder shared slice binding table");
+    CHECK(bt.base_addrs[LITENPU_SPACE_ARENA] == sib_slot->bo->dev_addr &&
+          bt.bo_refs[LITENPU_SPACE_ARENA] == NULL,
+          "reorder shared slice no_pin arena base");
+    CHECK(litenpu_rt_workspace_get_slot_binding_ex(rt, &ws3, 4u, &ov, &sb_s) == LITENPU_OK &&
+          litenpu_rt_workspace_get_slot_binding_ex(rt, &ws3, 6u, &ov, &sb_f) == LITENPU_OK,
+          "reorder shared slice slot bindings");
+    CHECK(sb_s.base_addr64 == sib_slot->bo->dev_addr && sb_s.window_offset == stride &&
+          sb_f.base_addr64 == sib_slot->bo->dev_addr &&
+          sb_f.window_offset == stride + pad_s,
+          "reorder shared slice relocation windows");
+    if (rt->loaded.templates_bytes > 0u) {
+        tbuf = (uint8_t *)malloc((size_t)rt->loaded.templates_bytes);
+        CHECK(tbuf != NULL, "reorder templates buffer");
+        tlen = rt->loaded.templates_bytes;
+        CHECK(litenpu_rt_workspace_prepare_templates_ex(rt, &ws3, &ov, tbuf, &tlen) ==
+              LITENPU_OK && tlen == rt->loaded.templates_bytes,
+              "reorder shared slice prepare templates");
+        free(tbuf);
+        tbuf = NULL;
+    }
+
+    /* Pinned shared root blocks teardown without dropping handles/metadata; retry succeeds. */
+    CHECK(litenpu_bo_pin(dev, sib_slot->bo) == LITENPU_OK, "reorder pin shared root");
+    litenpu_rt_workspace_fini(&ws3);
+    CHECK(ws3.initialized != 0u && ws3.diag.code == LITENPU_ERR_BUSY,
+          "reorder pinned fini reports BUSY and keeps workspace");
+    CHECK(probe_active_bos(dev, -1) == bo_after_init,
+          "reorder pinned fini leaks nothing");
+    CHECK(litenpu_bo_unpin(dev, sib_slot->bo) == LITENPU_OK, "reorder unpin shared root");
+
+    /* Teardown frees subview (slot6) before root (slot4) regardless of order. */
+    litenpu_rt_workspace_fini(&ws3);
+    CHECK(ws3.initialized == 0u, "reorder ws3 fini complete");
+    CHECK(probe_active_bos(dev, -1) == bo_before_ws3, "reorder ws3 fini frees all BOs");
+    litenpu_rt_workspace_fini(&ws1);
+    litenpu_rt_workspace_fini(&ws0);
+    CHECK(litenpu_onchip_avail_bytes(dev, 0u) == PROBE_ONCHIP_BYTES,
+          "reorder fini restores onchip");
+    CHECK(probe_active_bos(dev, -1) == bo_model, "reorder workspace BO cleanup");
+    litenpu_model_destroy(model);
+    CHECK(probe_active_bos(dev, -1) == 0u, "reorder model destroy cleanup");
     litenpu_close(dev);
     return PROBE_OK;
 }
@@ -537,7 +895,7 @@ static int probe_strict_explicit(const char *pkg_path, uint64_t req)
 int main(int argc, char **argv)
 {
     uint64_t req;
-    if (argc != 9) return 2;
+    if (argc != 10) return 2;
     req = strtoull(argv[8], NULL, 0);
     if (strcmp(argv[1], "pure_public") == 0) {
         return probe_public_case(argv[2], argv[3], argv[4], req, 5);
@@ -553,6 +911,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "strict_explicit") == 0) {
         return probe_strict_explicit(argv[2], req);
+    }
+    if (strcmp(argv[1], "mixed_reorder") == 0) {
+        return probe_runtime_reorder_grow(argv[9], req);
     }
     return 3;
 }
@@ -908,7 +1269,7 @@ class TestP10ContextResidency(unittest.TestCase):
             str(exe), case,
             str(self.fx["pure_pkg"]), str(self.fx["pure_in"]), str(self.fx["pure_exp"]),
             str(self.fx["mixed_pkg"]), str(self.fx["mixed_in"]), str(self.fx["mixed_exp"]),
-            str(self.fx["req"]),
+            str(self.fx["req"]), str(self.fx["mixed_reorder_pkg"]),
         ]
         run = _run(cmd, env={**get_tool_env(), "ASAN_OPTIONS": "detect_leaks=1:abort_on_error=1"}, timeout=120)
         self.assertEqual(run.returncode, 0, f"runtime case {case} failed:\n{run.stdout}\n{run.stderr}")
@@ -923,6 +1284,7 @@ class TestP10ContextResidency(unittest.TestCase):
         exe = self._compile_runtime_probe()
         self._run_runtime_case(exe, "pure_runtime")
         self._run_runtime_case(exe, "mixed_runtime")
+        self._run_runtime_case(exe, "mixed_reorder")
 
     def test_03_et_context_pool_bound_and_churn_0ulp(self) -> None:
         work = _WORK / "et_probe"

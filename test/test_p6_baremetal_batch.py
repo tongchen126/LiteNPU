@@ -18,8 +18,9 @@ single-segment 1-IO package fixture and clean-room numpy oracle golden frames:
   (``input_copy_pass_count==0`` / ``output_copy_pass_count==0``), direct binding
   counters == 4, per-slot output 0-ULP with guard bytes untouched, pins released;
 * ``litenpu_runner_run_batch_bo()`` coherent 0-ULP batch 4 with zero copy passes,
-  zero direct-output publish syncs, and exactly batch_size fewer ``mem_sync64``
-  calls than the non-coherent run (output publish syncs removed);
+  zero direct-output publish syncs and zero redundant coherent direct-input
+  TO_DEV syncs, i.e. 2*batch_size fewer ``mem_sync64`` calls than the
+  non-coherent run (input TO_DEV + output publish syncs removed);
 * staged pure-HW batch (non-64B stride / direct-ineligible) remains 0-ULP with
   bounded multi-slot workspace slices and output guard bytes untouched;
 * serial vs direct batch timing is recorded for the yolov8n-like 4-frame case.
@@ -535,8 +536,8 @@ int main(int argc, char **argv)
                                      batch_out, PFRAME_STRIDE, PBATCH, PZERO, &stats);
     PCHECK(rc == LITENPU_OK, "non-coherent batch run_batch_bo");
     non_sync = w.sync_calls;
-    PCHECK(non_sync == coh_sync + PBATCH,
-           "non-coherent batch adds exactly batch_size output publish syncs");
+    PCHECK(non_sync == coh_sync + (PBATCH * 2u),
+           "non-coherent batch adds output syncs and input TO_DEV syncs");
     PCHECK(litenpu_runner_get_io_copy_stats(runner, &cs) == LITENPU_OK &&
            cs.input_copy_pass_count == 0ULL && cs.output_copy_pass_count == 0ULL &&
            cs.direct_input_binding_count == (uint64_t)PBATCH &&

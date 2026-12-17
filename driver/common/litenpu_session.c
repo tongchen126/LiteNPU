@@ -1187,6 +1187,7 @@ static int sess_run_async_locked(
     bool                         prepare_only,
     bool                         batch_mode,
     bool                         share_reusable_staging,
+    bool                         allow_grow,
     uint32_t                     batch_idx,
     litenpu_async_handle_t      *handle_out,
     sess_async_slot_t          **slot_out)
@@ -1274,6 +1275,15 @@ static int sess_run_async_locked(
         slot->has_arena_slot  = true;
         found_arena           = true;
     } else {
+        if (allow_grow) {
+            uint32_t want = sess->async_slot_cap;
+            if (want > (uint32_t)LITENPU_RUNNER_MAX_ARENA_SLOTS) {
+                want = (uint32_t)LITENPU_RUNNER_MAX_ARENA_SLOTS;
+            }
+            if (want > 1u) {
+                (void)litenpu_runner_ensure_arena_slots(sess->runner, want);
+            }
+        }
         nslots = litenpu_runner_num_arena_slots(sess->runner);
         if (nslots == 0u) {
             nslots = 1u;
@@ -1486,6 +1496,7 @@ static int sess_run_async_impl(
     uint32_t                     flags,
     bool                         prepare_only,
     bool                         share_reusable_staging,
+    bool                         allow_grow,
     litenpu_async_handle_t      *handle_out,
     sess_async_slot_t          **slot_out)
 {
@@ -1505,9 +1516,25 @@ static int sess_run_async_impl(
 
     rc = sess_run_async_locked(
         sess, inputs, num_in, outputs, num_out, flags, prepare_only,
-        false, share_reusable_staging, 0u, handle_out, slot_out);
+        false, share_reusable_staging, allow_grow, 0u, handle_out, slot_out);
     sess_unlock_session(sess);
     return rc;
+}
+
+int sess_run_async_single_flight(
+    litenpu_session_t           *sess,
+    const litenpu_tensor_view_t *inputs,
+    uint32_t                     num_in,
+    litenpu_tensor_view_t       *outputs,
+    uint32_t                     num_out,
+    litenpu_async_handle_t      *handle_out)
+{
+    if (sess == NULL || handle_out == NULL) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    litenpu_drv_memzero(handle_out, sizeof(*handle_out));
+    return sess_run_async_impl(sess, inputs, num_in, outputs, num_out, 0u,
+                               false, false, false, handle_out, NULL);
 }
 
 int litenpu_session_run_async(
@@ -1527,7 +1554,7 @@ int litenpu_session_run_async(
         return LITENPU_ERR_NULL_PTR;
     }
     rc = sess_run_async_impl(
-        sess, inputs, num_in, outputs, num_out, 0u, false, false,
+        sess, inputs, num_in, outputs, num_out, 0u, false, false, true,
         handle_out, NULL);
     return rc;
 }
@@ -2003,7 +2030,7 @@ int litenpu_session_run_batch(
                 }
                 rc = sess_run_async_locked(
                     sess, it->inputs, it->num_in, it->outputs, it->num_out,
-                    run_flags, true, use_batch_api, false,
+                    run_flags, true, use_batch_api, false, false,
                     use_batch_api ? c : 0u,
                     &handles[c], &batch_slots[c]);
                 if (rc != LITENPU_OK) {
@@ -2016,12 +2043,8 @@ int litenpu_session_run_batch(
                     sess_set_error(sess, "litenpu_sched_ensure_kernel_graph failed", rc);
                     break;
                 }
-                if (use_batch_api) {
-                    litenpu_runner_kernel_graph_commit_prepared(
-                        sess->runner, batch_slots[c]->runner_req.prepared_graph);
-                } else {
-                    litenpu_runner_kernel_graph_commit_active(sess->runner);
-                }
+                litenpu_runner_kernel_graph_commit_prepared(
+                    sess->runner, batch_slots[c]->runner_req.prepared_graph);
                 bt_copies[c] = batch_slots[c]->runner_req.prepared_bindings;
                 bt_ptrs[c]   = (const void *)&bt_copies[c];
                 prepared    += 1u;
@@ -2177,6 +2200,7 @@ int litenpu_session_run_batch(
                 run_flags,
                 false,
                 true,
+                false,
                 &handles[tail],
                 NULL
             );

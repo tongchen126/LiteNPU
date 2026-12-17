@@ -2218,6 +2218,7 @@ static int test_session_equiv(const char *fixdir)
     litenpu_tensor_view_t in0;
     litenpu_tensor_view_t out_ctx_v;
     litenpu_tensor_view_t out_sess_v;
+    litenpu_tensor_view_t out_sess2_v;
     litenpu_tensor_view_t in1;
     litenpu_batch_item_t items_ctx[PROBE_TWO];
     litenpu_batch_item_t items_sess[PROBE_TWO];
@@ -2315,19 +2316,27 @@ static int test_session_equiv(const char *fixdir)
     PROBE_CHECK(strlen(litenpu_session_last_error(sess)) == (size_t)PROBE_ZERO,
           "session success clears error");
 
-    /* Async equivalence with variant 1: poll+wait both; session second submit BUSY preserved. */
+    /* Async equivalence with variant 1: context single-flight, session multi-in-flight. */
     probe_fill_sentinel(out_ctx, variants[PROBE_ONE].out_len);
     probe_fill_sentinel(out_sess, variants[PROBE_ONE].out_len);
+    probe_fill_sentinel(out_s1, variants[PROBE_ONE].out_len);
     PROBE_CHECK(probe_make_views_for_model(
               model, &in1, (void *)(uintptr_t)variants[PROBE_ONE].in, &out_ctx_v, out_ctx) ==
           PROBE_RESULT_OK, "equiv async ctx views");
     PROBE_CHECK(probe_make_views_for_model(
               model, &in1, (void *)(uintptr_t)variants[PROBE_ONE].in, &out_sess_v, out_sess) ==
           PROBE_RESULT_OK, "equiv async sess views");
+    PROBE_CHECK(probe_make_views_for_model(
+              model, &in1, (void *)(uintptr_t)variants[PROBE_ONE].in, &out_sess2_v, out_s1) ==
+          PROBE_RESULT_OK, "equiv async sess2 views");
     memset(&h, PROBE_ZERO, sizeof(h));
     PROBE_CHECK(litenpu_context_run_async(
               ctx, &in1, PROBE_ONE, &out_ctx_v, PROBE_ONE, &h) == LITENPU_OK &&
           h.handle_id != PROBE_U64_ZERO, "equiv ctx async submit");
+    memset(&h2, PROBE_HANDLE_SENTINEL, sizeof(h2));
+    rc = litenpu_context_run_async(ctx, &in1, PROBE_ONE, &out_ctx_v, PROBE_ONE, &h2);
+    PROBE_CHECK(rc == LITENPU_ERR_BUSY && probe_handle_is_zero(&h2) == PROBE_RESULT_OK,
+          "context async second submit BUSY zeroed handle");
     PROBE_CHECK(probe_context_poll_done(ctx, h, NULL) == LITENPU_POLL_DONE, "equiv ctx async poll");
     memset(&stats_ctx, PROBE_ZERO, sizeof(stats_ctx));
     PROBE_CHECK(litenpu_context_wait(ctx, h, PROBE_WAIT_OK_TIMEOUT_MS, &stats_ctx) == LITENPU_OK,
@@ -2340,9 +2349,10 @@ static int test_session_equiv(const char *fixdir)
               sess, &in1, PROBE_ONE, &out_sess_v, PROBE_ONE, &h) == LITENPU_OK &&
           h.handle_id != PROBE_U64_ZERO, "equiv session async submit");
     memset(&h2, PROBE_HANDLE_SENTINEL, sizeof(h2));
-    rc = litenpu_session_run_async(sess, &in1, PROBE_ONE, &out_sess_v, PROBE_ONE, &h2);
-    PROBE_CHECK(rc == LITENPU_ERR_BUSY && probe_handle_is_zero(&h2) == PROBE_RESULT_OK,
-          "session async active BUSY zeroed handle");
+    rc = litenpu_session_run_async(sess, &in1, PROBE_ONE, &out_sess2_v, PROBE_ONE, &h2);
+    PROBE_CHECK(rc == LITENPU_OK && h2.handle_id != PROBE_U64_ZERO &&
+          h2.handle_id != h.handle_id,
+          "session async second concurrent request accepted on fresh session");
     PROBE_CHECK(probe_session_poll_done(sess, h, NULL) == LITENPU_POLL_DONE,
           "equiv session async poll");
     memset(&stats_sess, PROBE_ZERO, sizeof(stats_sess));
@@ -2350,6 +2360,16 @@ static int test_session_equiv(const char *fixdir)
           "equiv session async wait");
     PROBE_CHECK(probe_check_output(out_sess, variants[PROBE_ONE].exp, variants[PROBE_ONE].out_len) ==
           PROBE_RESULT_OK, "equiv session async 0-ULP");
+    {
+        litenpu_run_stats_t s2;
+        memset(&s2, PROBE_ZERO, sizeof(s2));
+        PROBE_CHECK(litenpu_session_wait(sess, h2, PROBE_WAIT_OK_TIMEOUT_MS, &s2) == LITENPU_OK,
+              "equiv session async2 wait");
+        PROBE_CHECK(probe_check_output(out_s1, variants[PROBE_ONE].exp, variants[PROBE_ONE].out_len) ==
+              PROBE_RESULT_OK, "equiv session async2 0-ULP");
+        PROBE_CHECK(s2.logical_ops == stats_ctx.logical_ops,
+              "equiv session async2 stats match");
+    }
     PROBE_CHECK(stats_ctx.logical_ops == stats_sess.logical_ops &&
           stats_ctx.total_layers == stats_sess.total_layers &&
           stats_sess.logical_ops > PROBE_U64_ZERO, "equiv async stats match");

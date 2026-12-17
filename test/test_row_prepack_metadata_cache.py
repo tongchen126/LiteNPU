@@ -444,7 +444,8 @@ static int p_run_cache_probe(int argc, char **argv)
     P_CHECK(p_all_cache_unpinned(sess) == P_TRUE, "unpinned after A");
     in_staging = cin->staging_host;
     out_staging = cout->staging_host;
-    P_CHECK(in_staging != NULL && out_staging != NULL, "staging cached");
+    P_CHECK(in_staging == NULL && out_staging != NULL,
+            "fused prepack input needs no staging; output staging cached");
     seq = sess->cache_use_seq;
 
     /* Same geometry, new data bindings: warm early cache hit, exact 0-ULP. */
@@ -463,7 +464,7 @@ static int p_run_cache_probe(int argc, char **argv)
     cout = p_find_cache(sess, P_ONE, (uint8_t)LITENPU_DTYPE_FP32,
                         (uint8_t)LITENPU_IO_LAYOUT_LOGICAL);
     P_CHECK(cin != NULL && cout != NULL &&
-            cin->staging_host == in_staging &&
+            cin->staging_host == NULL &&
             cout->staging_host == out_staging, "warm staging reuse");
     P_CHECK(p_all_cache_unpinned(sess) == P_TRUE, "unpinned after B");
 

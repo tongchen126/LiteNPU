@@ -19,8 +19,10 @@ executor/runtime counters enabled, and verifies:
   tracker provenance scans even on the cold first use;
 * workspace `grow_slices` binding-generation changes invalidate and rebuild the
   cache without changing synced bytes;
-* direct-IO slot overrides bypass the static schedule cache and use the checked
-  tracker fallback;
+* direct-IO slot overrides participate in the static schedule cache keyed by an
+  override binding signature: the first use builds an override schedule, warm
+  repeats hit with zero tracker resolves and identical BO_SYNC metrics, and an
+  override BO/offset change deterministically misses and rebuilds;
 * repeated runner runs (per-segment TO/FROM phases) produce identical outputs
   on warm cache hits with zero tracker calls.
 """
@@ -240,7 +242,7 @@ class TestExecSyncScheduleCache(unittest.TestCase):
         self.assertEqual(f.get("from_warm_slot_bo_ex"), 0, f)
         self.assertGreater(f.get("from_bytes", 0), 0, f)
 
-    def test_02_grow_slices_invalidates_and_direct_override_falls_back(self) -> None:
+    def test_02_grow_slices_invalidates_and_direct_override_cache(self) -> None:
         f = _run_probe("hybrid", str(_HYBRID_PKG))
         self.assertEqual(f.get("grow_rc"), 0, f)
         self.assertEqual(f.get("grow_rc_sync"), 0, f)
@@ -251,9 +253,45 @@ class TestExecSyncScheduleCache(unittest.TestCase):
         self.assertEqual(f.get("grow_warm_metrics_equal"), 1, f)
         self.assertEqual(f.get("grow_warm_trk_resolve"), 0, f)
 
-        self.assertEqual(f.get("ov_rc"), 0, f)
-        self.assertEqual(f.get("ov_cache_hits"), 0, f)
-        self.assertGreater(f.get("ov_trk_resolve"), 0, f)
+        self.assertEqual(f.get("ov_rc1"), 0, f)
+        self.assertEqual(f.get("ov1_cache_hits"), 0, f)
+        self.assertEqual(f.get("ov1_cache_misses"), 1, f)
+        self.assertGreater(f.get("ov1_trk_resolve"), 0, f)
+        self.assertGreater(f.get("ov1_bytes"), 0, f)
+
+        self.assertEqual(f.get("ov_rc2"), 0, f)
+        self.assertEqual(f.get("ov2_cache_hits"), 1, f)
+        self.assertEqual(f.get("ov2_cache_misses"), 0, f)
+        self.assertEqual(f.get("ov2_trk_resolve"), 0, f)
+        self.assertEqual(f.get("ov2_trk_to"), 0, f)
+        self.assertEqual(f.get("ov2_trk_from"), 0, f)
+        self.assertEqual(f.get("ov2_first_validation"), 0, f)
+        self.assertEqual(f.get("ov2_plan_add_slot"), 0, f)
+        self.assertEqual(f.get("ov2_metrics_equal"), 1, f)
+        self.assertEqual(f.get("ov2_bytes"), f.get("ov1_bytes"), f)
+        self.assertEqual(f.get("ov2_calls"), f.get("ov1_calls"), f)
+
+        # Changed override BO (new incarnation/size) invalidates the cached
+        # override schedule and rebuilds exact ranges.
+        self.assertEqual(f.get("ov3_rc"), 0, f)
+        self.assertEqual(f.get("ov3_cache_hits"), 0, f)
+        self.assertEqual(f.get("ov3_cache_misses"), 1, f)
+        self.assertGreater(f.get("ov3_trk_resolve"), 0, f)
+
+        # Changing only the override slot offset also invalidates and
+        # rebuilds exact ranges (step 0 accesses slot 4 at logical offset
+        # 1024, so base offset 64 maps cleanly to BO offset 960).
+        self.assertEqual(f.get("ov4_base_rc"), 0, f)
+        self.assertEqual(f.get("ov4_base_hits"), 0, f)
+        self.assertEqual(f.get("ov4_base_misses"), 1, f)
+        self.assertEqual(f.get("ov4_warm_rc"), 0, f)
+        self.assertEqual(f.get("ov4_warm_hits"), 1, f)
+        self.assertEqual(f.get("ov4_warm_misses"), 0, f)
+        self.assertEqual(f.get("ov4_rc"), 0, f)
+        self.assertEqual(f.get("ov4_cache_hits"), 0, f)
+        self.assertEqual(f.get("ov4_cache_misses"), 1, f)
+        self.assertGreater(f.get("ov4_trk_resolve"), 0, f)
+        self.assertEqual(f.get("ov4_bytes_equal"), 1, f)
 
     def test_03_pure_hw_single_segment_fast_path(self) -> None:
         f = _run_probe("pure", str(_PURE_PKG))
@@ -558,7 +596,7 @@ static int probe_case_hybrid(const char *pkg_path)
     litenpu_rt_slot_overrides_init(&ov);
     if (slot0 != NULL &&
         litenpu_bo_alloc(dev, LITENPU_BO_INPUT,
-                         (size_t)slot0->size_bytes, &ovbo) == LITENPU_OK &&
+                         (size_t)slot0->size_bytes + 64u, &ovbo) == LITENPU_OK &&
         ovbo != NULL) {
         ov.slot_bos[0] = ovbo;
         ov.slot_offsets[0] = 0ULL;
@@ -568,9 +606,104 @@ static int probe_case_hybrid(const char *pkg_path)
     rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, steps,
                                               (uint32_t)LITENPU_SYNC_TO_DEV,
                                               &ov, &mo);
-    printf("ov_rc=%d ov_cache_hits=%u ov_trk_resolve=%u\n",
+    printf("ov_rc1=%d ov1_cache_hits=%u ov1_cache_misses=%u "
+           "ov1_trk_resolve=%u ov1_bytes=%llu ov1_calls=%llu\n",
            rc, litenpu_test_exec_sync_cache_hits,
-           litenpu_test_exec_trk_resolve_access_calls);
+           litenpu_test_exec_sync_cache_misses,
+           litenpu_test_exec_trk_resolve_access_calls,
+           (unsigned long long)mo.bytes_synced,
+           (unsigned long long)mo.bo_sync_calls);
+    {
+        litenpu_range_sync_metrics_t mo1 = mo;
+        reset_counters();
+        litenpu_drv_memzero(&mo, sizeof(mo));
+        rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, steps,
+                                                  (uint32_t)LITENPU_SYNC_TO_DEV,
+                                                  &ov, &mo);
+        printf("ov_rc2=%d ov2_cache_hits=%u ov2_cache_misses=%u "
+               "ov2_trk_resolve=%u ov2_trk_to=%u ov2_trk_from=%u "
+               "ov2_first_validation=%u ov2_plan_add_slot=%u "
+               "ov2_metrics_equal=%d ov2_bytes=%llu ov2_calls=%llu\n",
+               rc, litenpu_test_exec_sync_cache_hits,
+               litenpu_test_exec_sync_cache_misses,
+               litenpu_test_exec_trk_resolve_access_calls,
+               litenpu_test_exec_trk_to_range_calls,
+               litenpu_test_exec_trk_from_range_calls,
+               litenpu_test_exec_sync_first_validation_calls,
+               litenpu_test_exec_sync_plan_add_slot_calls,
+               metrics_equal(&mo1, &mo),
+               (unsigned long long)mo.bytes_synced,
+               (unsigned long long)mo.bo_sync_calls);
+    }
+    if (slot0 != NULL) {
+        litenpu_bo_t *ovbo2 = NULL;
+        litenpu_rt_slot_overrides_t ov2;
+        if (litenpu_bo_alloc(dev, LITENPU_BO_INPUT,
+                             (size_t)slot0->size_bytes + 64u,
+                             &ovbo2) == LITENPU_OK && ovbo2 != NULL) {
+            litenpu_rt_slot_overrides_init(&ov2);
+            ov2.slot_bos[0] = ovbo2;
+            ov2.slot_offsets[0] = 0ULL;
+            reset_counters();
+            litenpu_drv_memzero(&mo, sizeof(mo));
+            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, steps,
+                                                      (uint32_t)LITENPU_SYNC_TO_DEV,
+                                                      &ov2, &mo);
+            printf("ov3_rc=%d ov3_cache_hits=%u ov3_cache_misses=%u "
+                   "ov3_trk_resolve=%u\n",
+                   rc, litenpu_test_exec_sync_cache_hits,
+                   litenpu_test_exec_sync_cache_misses,
+                   litenpu_test_exec_trk_resolve_access_calls);
+            (void)litenpu_bo_free(dev, ovbo2);
+        }
+    }
+    {
+        litenpu_rt_slot_overrides_t ov4;
+        litenpu_bo_t *slot4 = litenpu_rt_slot_bo(&rt, &ws, 4u);
+        litenpu_bo_t *ovbo4 = NULL;
+        uint64_t ov4_bytes = 0ULL;
+
+        litenpu_rt_slot_overrides_init(&ov4);
+        if (slot4 != NULL &&
+            litenpu_bo_alloc(dev, LITENPU_BO_INPUT,
+                             (size_t)slot4->size_bytes + 64u,
+                             &ovbo4) == LITENPU_OK && ovbo4 != NULL) {
+            ov4.slot_bos[4] = ovbo4;
+            ov4.slot_offsets[4] = 0ULL;
+            reset_counters();
+            litenpu_drv_memzero(&mo, sizeof(mo));
+            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, 1u,
+                                                      (uint32_t)LITENPU_SYNC_TO_DEV,
+                                                      &ov4, &mo);
+            ov4_bytes = mo.bytes_synced;
+            printf("ov4_base_rc=%d ov4_base_hits=%u ov4_base_misses=%u\n",
+                   rc, litenpu_test_exec_sync_cache_hits,
+                   litenpu_test_exec_sync_cache_misses);
+            reset_counters();
+            litenpu_drv_memzero(&mo, sizeof(mo));
+            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, 1u,
+                                                      (uint32_t)LITENPU_SYNC_TO_DEV,
+                                                      &ov4, &mo);
+            printf("ov4_warm_rc=%d ov4_warm_hits=%u ov4_warm_misses=%u\n",
+                   rc, litenpu_test_exec_sync_cache_hits,
+                   litenpu_test_exec_sync_cache_misses);
+            ov4.slot_offsets[4] = 64ULL;
+            reset_counters();
+            litenpu_drv_memzero(&mo, sizeof(mo));
+            rc = litenpu_exec_sync_workspace_steps_ex(&rt, &ws, 0u, 1u,
+                                                      (uint32_t)LITENPU_SYNC_TO_DEV,
+                                                      &ov4, &mo);
+            printf("ov4_rc=%d ov4_cache_hits=%u ov4_cache_misses=%u "
+                   "ov4_trk_resolve=%u ov4_bytes_equal=%d\n",
+                   rc, litenpu_test_exec_sync_cache_hits,
+                   litenpu_test_exec_sync_cache_misses,
+                   litenpu_test_exec_trk_resolve_access_calls,
+                   (mo.bytes_synced == ov4_bytes) ? 1 : 0);
+        }
+        if (ovbo4 != NULL) {
+            (void)litenpu_bo_free(dev, ovbo4);
+        }
+    }
     if (ovbo != NULL) {
         (void)litenpu_bo_free(dev, ovbo);
     }
