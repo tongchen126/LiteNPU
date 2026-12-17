@@ -50,6 +50,319 @@ uint8_t map_scalar_type(ScalarType st) noexcept
     }
 }
 
+#ifdef EXECUTORCH_HEADER_AVAILABLE
+uint32_t dtype_elem_bytes(uint8_t dtype) noexcept
+{
+    switch (dtype) {
+    case static_cast<uint8_t>(LITENPU_DTYPE_INT8):
+    case static_cast<uint8_t>(LITENPU_DTYPE_UINT8):
+        return 1u;
+    case static_cast<uint8_t>(LITENPU_DTYPE_INT16):
+    case static_cast<uint8_t>(LITENPU_DTYPE_FP16):
+    case static_cast<uint8_t>(LITENPU_DTYPE_BF16):
+        return 2u;
+    case static_cast<uint8_t>(LITENPU_DTYPE_INT32):
+    case static_cast<uint8_t>(LITENPU_DTYPE_FP32):
+        return 4u;
+    default:
+        return 0u;
+    }
+}
+
+bool view_is_contiguous(
+    uint32_t       ndim,
+    const int64_t *shape,
+    const int64_t *byte_strides,
+    uint32_t       elem_bytes) noexcept
+{
+    bool all_zero = true;
+    uint64_t expected = static_cast<uint64_t>(elem_bytes);
+
+    if (shape == nullptr || byte_strides == nullptr || ndim == 0u || elem_bytes == 0u) {
+        return false;
+    }
+    for (uint32_t d = 0u; d < ndim; ++d) {
+        if (byte_strides[d] != 0) {
+            all_zero = false;
+            break;
+        }
+    }
+    if (all_zero) {
+        return true;
+    }
+    for (uint32_t d = ndim; d > 0u; --d) {
+        const uint32_t ax = d - 1u;
+        if (shape[ax] <= 0 || byte_strides[ax] < 0) {
+            return false;
+        }
+        if (shape[ax] > 1) {
+            if (static_cast<uint64_t>(byte_strides[ax]) != expected) {
+                return false;
+            }
+            if (expected > UINT64_MAX / static_cast<uint64_t>(shape[ax])) {
+                return false;
+            }
+            expected *= static_cast<uint64_t>(shape[ax]);
+        }
+    }
+    return true;
+}
+
+/* Derive package RAW storage shape from public `litenpu_io_info_t` metadata only
+ * (NCHW -> NHWC, NCL -> NLC, RAW row-major unchanged) and verify geometry/stride
+ * consistency before any RAW pass-through decision. */
+bool io_raw_shape(
+    const litenpu_io_info_t *info,
+    uint32_t                 ndim,
+    int64_t                 *raw_shape) noexcept
+{
+    if (info == nullptr || raw_shape == nullptr || ndim == 0u || ndim > 4u ||
+        ndim != static_cast<uint32_t>(info->ndim)) {
+        return false;
+    }
+    if (info->layout == static_cast<uint8_t>(LITENPU_IO_LAYOUT_NCHW) && ndim == 4u) {
+        raw_shape[0] = static_cast<int64_t>(info->shape[0]);
+        raw_shape[1] = static_cast<int64_t>(info->shape[2]);
+        raw_shape[2] = static_cast<int64_t>(info->shape[3]);
+        raw_shape[3] = static_cast<int64_t>(info->shape[1]);
+    } else if (info->layout == static_cast<uint8_t>(LITENPU_IO_LAYOUT_NCL) && ndim == 3u) {
+        raw_shape[0] = static_cast<int64_t>(info->shape[0]);
+        raw_shape[1] = static_cast<int64_t>(info->shape[2]);
+        raw_shape[2] = static_cast<int64_t>(info->shape[1]);
+    } else if (info->layout == static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW)) {
+        for (uint32_t d = 0u; d < ndim; ++d) {
+            raw_shape[d] = static_cast<int64_t>(info->shape[d]);
+        }
+    } else {
+        return false;
+    }
+
+    const uint32_t elem_bytes = dtype_elem_bytes(info->dtype);
+    if (elem_bytes == 0u) {
+        return false;
+    }
+    uint64_t count = 1ULL;
+    for (uint32_t d = 0u; d < ndim; ++d) {
+        if (raw_shape[d] <= 0 || raw_shape[d] > 0x7FFFFFFFLL) {
+            return false;
+        }
+        const uint64_t dim = static_cast<uint64_t>(raw_shape[d]);
+        if (count > UINT64_MAX / dim) {
+            return false;
+        }
+        count *= dim;
+    }
+    if (count > 0xFFFFFFFFULL ||
+        count * static_cast<uint64_t>(elem_bytes) != static_cast<uint64_t>(info->byte_size)) {
+        return false;
+    }
+    const uint64_t raw_row_bytes =
+        static_cast<uint64_t>(raw_shape[ndim - 1u]) * static_cast<uint64_t>(elem_bytes);
+    if (info->prepack_kind == static_cast<uint8_t>(LITENPU_IO_PREPACK_NONE)) {
+        if (info->row_stride_bytes != 0u &&
+            static_cast<uint64_t>(info->row_stride_bytes) != raw_row_bytes) {
+            return false;
+        }
+    } else if (info->prepack_kind == static_cast<uint8_t>(LITENPU_IO_PREPACK_CH_PAD_NHWC)) {
+        if (elem_bytes != 1u ||
+            (info->dtype != static_cast<uint8_t>(LITENPU_DTYPE_INT8) &&
+             info->dtype != static_cast<uint8_t>(LITENPU_DTYPE_UINT8)) ||
+            static_cast<uint64_t>(info->row_stride_bytes) <
+                static_cast<uint64_t>(raw_shape[ndim - 1u])) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    return true;
+}
+
+/*
+ * True when a logical-shaped framework tensor's explicit byte strides already
+ * describe the dense package RAW physical order (e.g. channels-last NCHW
+ * `[N,C,H,W]` stored as NHWC bytes, or channels-last NCL stored as NLC). Only
+ * explicit (non-zero) strides matching the mapped raw dense strides qualify.
+ */
+bool strides_match_raw_physical(
+    const litenpu_io_info_t *info,
+    uint32_t                 ndim,
+    const int64_t           *shape,
+    const int64_t           *byte_strides,
+    uint32_t                 elem_bytes,
+    const int64_t           *raw_shape) noexcept
+{
+    uint32_t axis_map[4];
+    uint64_t raw_stride[4];
+    uint64_t expected;
+    bool any_nonzero = false;
+
+    if (info == nullptr || shape == nullptr || byte_strides == nullptr ||
+        raw_shape == nullptr || elem_bytes == 0u) {
+        return false;
+    }
+    if (info->layout == static_cast<uint8_t>(LITENPU_IO_LAYOUT_NCHW) && ndim == 4u) {
+        axis_map[0] = 0u; /* N -> raw N */
+        axis_map[1] = 3u; /* C -> raw C */
+        axis_map[2] = 1u; /* H -> raw H */
+        axis_map[3] = 2u; /* W -> raw W */
+    } else if (info->layout == static_cast<uint8_t>(LITENPU_IO_LAYOUT_NCL) && ndim == 3u) {
+        axis_map[0] = 0u; /* N -> raw N */
+        axis_map[1] = 2u; /* C -> raw C */
+        axis_map[2] = 1u; /* L -> raw L */
+    } else {
+        return false;
+    }
+
+    expected = static_cast<uint64_t>(elem_bytes);
+    for (uint32_t d = ndim; d > 0u; --d) {
+        const uint32_t ax = d - 1u;
+        raw_stride[ax] = expected;
+        if (raw_shape[ax] <= 0 ||
+            expected > UINT64_MAX / static_cast<uint64_t>(raw_shape[ax])) {
+            return false;
+        }
+        expected *= static_cast<uint64_t>(raw_shape[ax]);
+    }
+    for (uint32_t d = 0u; d < ndim; ++d) {
+        if (byte_strides[d] != 0) {
+            any_nonzero = true;
+        }
+        if (shape[d] <= 1) {
+            continue;
+        }
+        if (byte_strides[d] < 0 ||
+            static_cast<uint64_t>(byte_strides[d]) != raw_stride[axis_map[d]]) {
+            return false;
+        }
+    }
+    return any_nonzero;
+}
+
+enum EtViewLayoutChoice {
+    ET_VIEW_LAYOUT_LOGICAL     = 0,
+    ET_VIEW_LAYOUT_RAW_SAME    = 1,
+    ET_VIEW_LAYOUT_RAW_REMAP   = 2
+};
+
+/*
+ * RAW is chosen for contiguous row-major framework tensors whose shape exactly
+ * matches the package RAW storage shape, and for logical-shaped tensors whose
+ * explicit strides already match the dense package RAW physical order (channels-
+ * last NCHW/NCL). Same-dtype raw-shaped INT8/UINT8 (and other exact-dtype)
+ * tensors pass through without layout/quant staging; FP32 boundary tensors use
+ * RAW only for an explicitly raw-shaped/channels-last tensor and otherwise keep
+ * the existing LOGICAL quant/dequant path. Symmetric logical/RAW shapes with
+ * dense logical strides retain legacy LOGICAL behavior.
+ */
+EtViewLayoutChoice select_et_view_layout(
+    const litenpu_io_info_t *info,
+    uint8_t                  view_dtype,
+    uint32_t                 ndim,
+    const int64_t           *shape,
+    const int64_t           *byte_strides,
+    int64_t                 *raw_shape_out) noexcept
+{
+    int64_t raw_shape[LITENPU_TENSOR_MAX_DIMS];
+    if (info == nullptr || shape == nullptr || byte_strides == nullptr ||
+        raw_shape_out == nullptr) {
+        return ET_VIEW_LAYOUT_LOGICAL;
+    }
+    if (!io_raw_shape(info, ndim, raw_shape)) {
+        return ET_VIEW_LAYOUT_LOGICAL;
+    }
+    const uint32_t view_elem_bytes = dtype_elem_bytes(view_dtype);
+    if (view_elem_bytes == 0u) {
+        return ET_VIEW_LAYOUT_LOGICAL;
+    }
+    bool logical_match = true;
+    bool raw_match = true;
+    bool shape_differs = false;
+    for (uint32_t d = 0u; d < ndim; ++d) {
+        if (shape[d] != static_cast<int64_t>(info->shape[d])) {
+            logical_match = false;
+        }
+        if (shape[d] != raw_shape[d]) {
+            raw_match = false;
+        }
+        if (static_cast<int64_t>(info->shape[d]) != raw_shape[d]) {
+            shape_differs = true;
+        }
+    }
+    const bool quantized_info =
+        (info->dtype == static_cast<uint8_t>(LITENPU_DTYPE_INT8) ||
+         info->dtype == static_cast<uint8_t>(LITENPU_DTYPE_UINT8));
+    const bool dtype_allowed =
+        (view_dtype == info->dtype) ||
+        (view_dtype == static_cast<uint8_t>(LITENPU_DTYPE_FP32) && quantized_info);
+
+    if (logical_match && dtype_allowed &&
+        strides_match_raw_physical(info, ndim, shape, byte_strides,
+                                   view_elem_bytes, raw_shape)) {
+        for (uint32_t d = 0u; d < ndim; ++d) {
+            raw_shape_out[d] = raw_shape[d];
+        }
+        return ET_VIEW_LAYOUT_RAW_REMAP;
+    }
+    if (!raw_match ||
+        !view_is_contiguous(ndim, shape, byte_strides, view_elem_bytes)) {
+        return ET_VIEW_LAYOUT_LOGICAL;
+    }
+    if (view_dtype == info->dtype) {
+        if (info->layout == static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW) ||
+            shape_differs) {
+            for (uint32_t d = 0u; d < ndim; ++d) {
+                raw_shape_out[d] = raw_shape[d];
+            }
+            return ET_VIEW_LAYOUT_RAW_SAME;
+        }
+        return ET_VIEW_LAYOUT_LOGICAL;
+    }
+    if (view_dtype == static_cast<uint8_t>(LITENPU_DTYPE_FP32) && quantized_info) {
+        if (shape_differs && !logical_match) {
+            for (uint32_t d = 0u; d < ndim; ++d) {
+                raw_shape_out[d] = raw_shape[d];
+            }
+            return ET_VIEW_LAYOUT_RAW_SAME;
+        }
+    }
+    return ET_VIEW_LAYOUT_LOGICAL;
+}
+
+int load_handle_io_infos(BackendHandle *handle) noexcept
+{
+    if (handle == nullptr || handle->model == nullptr) {
+        return LITENPU_ERR_NULL_PTR;
+    }
+    if (handle->num_inputs > 0u) {
+        handle->in_infos = new (std::nothrow) litenpu_io_info_t[handle->num_inputs];
+        if (handle->in_infos == nullptr) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        for (uint32_t i = 0u; i < handle->num_inputs; ++i) {
+            const int rc = litenpu_model_get_input_info(
+                handle->model, i, &handle->in_infos[i]);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
+    }
+    if (handle->num_outputs > 0u) {
+        handle->out_infos = new (std::nothrow) litenpu_io_info_t[handle->num_outputs];
+        if (handle->out_infos == nullptr) {
+            return LITENPU_ERR_NO_MEM;
+        }
+        for (uint32_t i = 0u; i < handle->num_outputs; ++i) {
+            const int rc = litenpu_model_get_output_info(
+                handle->model, i, &handle->out_infos[i]);
+            if (rc != LITENPU_OK) {
+                return rc;
+            }
+        }
+    }
+    return LITENPU_OK;
+}
+#endif
+
 bool to_c_tensor_view(const TensorView &src, litenpu_tensor_view_t *dst) noexcept
 {
     if (dst == nullptr) {
@@ -797,6 +1110,19 @@ int LiteNPUBackend::init(
     handle->num_outputs     = litenpu_model_num_outputs(model);
     handle->handle_id       = allocate_handle_id();
 
+#ifdef EXECUTORCH_HEADER_AVAILABLE
+    rc = load_handle_io_infos(handle);
+    if (rc != LITENPU_OK) {
+        litenpu_context_destroy(primary);
+        litenpu_model_destroy(model);
+        delete[] handle->contexts;
+        handle->contexts = nullptr;
+        litenpu_close(dev);
+        delete handle;
+        return rc;
+    }
+#endif
+
     auto *primary_rec = new (std::nothrow) ContextRecord();
     if (primary_rec == nullptr) {
         litenpu_context_destroy(primary);
@@ -1204,6 +1530,7 @@ ScalarType map_et_scalar_type(::executorch::aten::ScalarType st) noexcept
 
 ::executorch::runtime::Error fill_c_view_from_et_tensor(
     BackendHandle                      *handle,
+    const litenpu_io_info_t            *info,
     ::executorch::runtime::EValue     *arg,
     bool                                is_input,
     litenpu_tensor_view_t             *dst) noexcept
@@ -1265,6 +1592,20 @@ ScalarType map_et_scalar_type(::executorch::aten::ScalarType st) noexcept
             for (uint32_t i = 0u; i < ndim_u && i < strides.size(); ++i) {
                 dst->byte_strides[i] = static_cast<int64_t>(strides[i]) * elem_b;
             }
+        }
+    }
+    if (info != nullptr) {
+        int64_t raw_shape[LITENPU_TENSOR_MAX_DIMS];
+        const EtViewLayoutChoice choice = select_et_view_layout(
+            info, mapped, ndim_u, dst->shape, dst->byte_strides, raw_shape);
+        if (choice == ET_VIEW_LAYOUT_RAW_REMAP) {
+            for (uint32_t i = 0u; i < ndim_u; ++i) {
+                dst->shape[i] = raw_shape[i];
+                dst->byte_strides[i] = 0;
+            }
+            dst->layout = static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW);
+        } else if (choice == ET_VIEW_LAYOUT_RAW_SAME) {
+            dst->layout = static_cast<uint8_t>(LITENPU_IO_LAYOUT_RAW);
         }
     }
     return ::executorch::runtime::Error::Ok;
@@ -1387,13 +1728,20 @@ bool LiteNPUETBackend::is_available() const
     const size_t num_in = static_cast<size_t>(bh->num_inputs);
     const size_t num_out = static_cast<size_t>(bh->num_outputs);
     for (size_t i = 0u; i < num_in; ++i) {
-        const auto err = fill_c_view_from_et_tensor(bh, args[i], true, &c_ins[i]);
+        const litenpu_io_info_t *info =
+            (bh->in_infos != nullptr && i < static_cast<size_t>(bh->num_inputs))
+                ? &bh->in_infos[i] : nullptr;
+        const auto err = fill_c_view_from_et_tensor(bh, info, args[i], true, &c_ins[i]);
         if (err != ::executorch::runtime::Error::Ok) {
             return err;
         }
     }
     for (size_t i = 0u; i < num_out; ++i) {
-        const auto err = fill_c_view_from_et_tensor(bh, args[num_in + i], false, &c_outs[i]);
+        const litenpu_io_info_t *info =
+            (bh->out_infos != nullptr && i < static_cast<size_t>(bh->num_outputs))
+                ? &bh->out_infos[i] : nullptr;
+        const auto err = fill_c_view_from_et_tensor(
+            bh, info, args[num_in + i], false, &c_outs[i]);
         if (err != ::executorch::runtime::Error::Ok) {
             return err;
         }
