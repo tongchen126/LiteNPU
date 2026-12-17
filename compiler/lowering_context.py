@@ -264,6 +264,7 @@ class LoweringContext:
     feature_mask:      HWFeature
     allow_tile_blocked: bool = True
     allow_pad64:        bool = True
+    fold_identity_layout: bool = True
     diagnostics:        PassDiagnostics = field(default_factory=PassDiagnostics)
     reserved_names:     tuple[str, ...] = ()
     layer_provenance:   tuple[tuple[str, int], ...] = ()
@@ -276,6 +277,7 @@ class LoweringContext:
         *,
         allow_tile_blocked: bool = True,
         allow_pad64: bool = True,
+        fold_identity_layout: bool = True,
     ) -> "LoweringContext":
         if not isinstance(hw_config, HardwareConfig):
             raise TypeError(f"hw_config must be HardwareConfig, got {type(hw_config).__name__}.")
@@ -288,6 +290,7 @@ class LoweringContext:
             feature_mask       = feature_mask,
             allow_tile_blocked = bool(allow_tile_blocked),
             allow_pad64        = bool(allow_pad64),
+            fold_identity_layout = bool(fold_identity_layout),
         )
 
     # Capability / geometry queries ------------------------------------------------------------

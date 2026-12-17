@@ -1156,11 +1156,19 @@ class TestPlanEmitterFullModels(unittest.TestCase):
         # oversized-step COMPUTE_CPU fallback remains in the Phase 4 full builder).
         vit = self.results["vit_b16"]
         vit_parsed = self.serialized["vit_b16"].parsed
+        vit_norm = vit.normalized_layout
         self.assertEqual(len(vit_parsed.steps), len(self.models["vit_b16"][2].layer_descs))
         self.assertEqual(tuple(vit.template_fallback_steps), ())
-        self.assertEqual(int(vit_parsed.steps[7].kind), int(ps.StepKind.COMPUTE_HW))
-        self.assertEqual(int(vit_parsed.steps[7].payload_kind), int(ps.PayloadKind.GEMM))
-        self.assertEqual(int(vit_parsed.steps[7].template_size), 100 * pp.TILE_TEMPLATE_BYTES)
+        # Identity reshape views fold away, so locate the payload step by frozen layer name.
+        vit_const_idx = next(
+            i for i, ns in enumerate(vit_norm.steps) if ns.name == "const_load_7"
+        )
+        self.assertEqual(int(vit_parsed.steps[vit_const_idx].kind), int(ps.StepKind.COMPUTE_HW))
+        self.assertEqual(int(vit_parsed.steps[vit_const_idx].payload_kind), int(ps.PayloadKind.GEMM))
+        self.assertEqual(
+            int(vit_parsed.steps[vit_const_idx].template_size),
+            100 * pp.TILE_TEMPLATE_BYTES,
+        )
         # All other required models have no fallback steps.
         for name in ("resnet18", "mobilenetv3_small", "bert_base", "yolov8n_w4", "micro_gemm_odd_m1"):
             self.assertEqual(self.results[name].template_fallback_steps, ())

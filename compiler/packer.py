@@ -1597,6 +1597,7 @@ def compile_onnx_to_package(
     lowered, _pass_diagnostics = lower_graph_ir_with_diagnostics(
         graph_ir,
         hw_config=hw_config,
+        fold_identity_layout=(padded_row_align_bytes is None),
     )
     built = build_v6_plan_from_graph_ir(
         graph_ir,

@@ -273,18 +273,18 @@ _CPU_LAYOUT_STEP_KIND: dict[str, str] = {
 # Expected architecture coverage for the five required high-value matrix proxies.
 _REQUIRED_MODEL_EXPECTED_OPS: dict[str, frozenset[str]] = {
     "resnet18": frozenset({
-        "CONV2D", "ELEMWISE_ADD", "GLOBAL_AVGPOOL2D", "FLATTEN_RESHAPE", "GEMM",
+        "CONV2D", "ELEMWISE_ADD", "GLOBAL_AVGPOOL2D", "GEMM",
     }),
     "mobilenetv3_small": frozenset({
         "CONV2D", "DEPTHWISE_CONV2D", "GLOBAL_AVGPOOL2D", "ELEMWISE_MUL",
-        "ELEMWISE_ADD", "FLATTEN_RESHAPE", "GEMM",
+        "ELEMWISE_ADD", "GEMM",
     }),
     "bert_base": frozenset({
-        "LAYERNORM", "GEMM", "FLATTEN_RESHAPE", "TRANSPOSE_2D", "BATCHED_MATMUL",
+        "LAYERNORM", "GEMM", "TRANSPOSE_2D", "BATCHED_MATMUL",
         "SOFTMAX_FP32", "ELEMWISE_ADD",
     }),
     "vit_b16": frozenset({
-        "CONV2D", "FLATTEN_RESHAPE", "GEMM", "CONCAT", "ELEMWISE_ADD", "LAYERNORM",
+        "CONV2D", "GEMM", "CONCAT", "ELEMWISE_ADD", "LAYERNORM",
         "TRANSPOSE_2D", "BATCHED_MATMUL", "SOFTMAX_FP32", "SLICE",
     }),
     "yolov8n_w4": frozenset({
@@ -293,11 +293,11 @@ _REQUIRED_MODEL_EXPECTED_OPS: dict[str, frozenset[str]] = {
 }
 
 _REQUIRED_MODEL_EXPECTED_ENGINES: dict[str, frozenset[str]] = {
-    "resnet18": frozenset({"TILE", "POINTWISE", "CPU"}),
-    "mobilenetv3_small": frozenset({"TILE", "POINTWISE", "CPU"}),
-    "bert_base": frozenset({"TILE", "NORM_REDUCE", "TRANSPOSE", "POINTWISE", "CPU"}),
+    "resnet18": frozenset({"TILE", "POINTWISE"}),
+    "mobilenetv3_small": frozenset({"TILE", "POINTWISE"}),
+    "bert_base": frozenset({"TILE", "NORM_REDUCE", "TRANSPOSE", "POINTWISE"}),
     "vit_b16": frozenset({
-        "TILE", "DMA2D", "NORM_REDUCE", "POINTWISE", "TRANSPOSE", "CPU",
+        "TILE", "DMA2D", "NORM_REDUCE", "POINTWISE", "TRANSPOSE",
     }),
     "yolov8n_w4": frozenset({"TILE", "DMA2D"}),
 }
@@ -597,11 +597,14 @@ class TestStepKindCoverageMatrix(unittest.TestCase):
                     if selected == "COMPUTE_HW":
                         self.assertTrue(capability.hw_capable, f"{name} {op_name} hardware path is not capable")
 
-        # The full catalog must exercise hardware compute, CPU-only layout glue, and layout step kinds.
+        # The full catalog must exercise hardware compute, CPU-only layout glue, and layout step
+        # kinds; provably identity reshape views fold out of the lowered plan (the closed
+        # FLATTEN_RESHAPE -> COPY_STRIDED mapping remains asserted below and exercised by the
+        # real layout-transform negative coverage).
         self.assertIn("CONV2D", all_lowered_ops)
         self.assertIn("GEMM", all_lowered_ops)
         self.assertIn("TRANSPOSE_2D", all_lowered_ops)
-        self.assertIn("FLATTEN_RESHAPE", all_lowered_ops)
+        self.assertNotIn("FLATTEN_RESHAPE", all_lowered_ops)
         used_kinds = set().union(*(OPTYPE_STEP_KINDS[op] for op in all_lowered_ops))
         self.assertIn("COMPUTE_HW", used_kinds)
         self.assertIn("COMPUTE_CPU", used_kinds)
@@ -885,13 +888,14 @@ class TestStepKindCoverageMatrix(unittest.TestCase):
             all_payloads |= model_payloads
             all_ops |= model_ops
 
-        # Required high-value models collectively exercise meaningful closed kind/engine/payload
-        # variety and mapping (not just a single trivial kind).
-        self.assertTrue({"COMPUTE_HW", "COPY_STRIDED"} <= all_kinds)
+        # Required high-value models fold identity reshape views to pure-HW segments while still
+        # exercising the closed HW engine/payload mapping variety.
+        self.assertIn("COMPUTE_HW", all_kinds)
+        self.assertEqual(all_kinds, {"COMPUTE_HW"})
         self.assertTrue(all_kinds <= _CLOSED_KINDS)
         self.assertEqual(all_payloads, {"NONE", "GEMM"})
         self.assertTrue({
-            "TILE", "DMA2D", "NORM_REDUCE", "POINTWISE", "TRANSPOSE", "CPU",
+            "TILE", "DMA2D", "NORM_REDUCE", "POINTWISE", "TRANSPOSE",
         } <= all_engines)
         self.assertTrue(all_engines <= set(closed_engine_ids.values()))
         self.assertIn("CONV2D", all_ops)

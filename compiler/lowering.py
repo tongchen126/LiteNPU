@@ -1946,6 +1946,7 @@ def lower_graph_ir_with_diagnostics(
     *,
     allow_tile_blocked: bool = True,
     allow_pad64: bool = True,
+    fold_identity_layout: bool = True,
 ) -> tuple[LoweredProgram, PassDiagnostics]:
     """Lower `GraphIR` through the explicit pass pipeline and return `(program, pass_diagnostics)`."""
     from litenpu.compiler.passes.pipeline import run_lowering_pipeline
@@ -1954,6 +1955,7 @@ def lower_graph_ir_with_diagnostics(
         hw_config,
         allow_tile_blocked=allow_tile_blocked,
         allow_pad64=allow_pad64,
+        fold_identity_layout=fold_identity_layout,
     )
     program, diagnostics, _final_ctx = run_lowering_pipeline(graph_ir, ctx)
     program = replace(program, pass_diagnostics=tuple(diagnostics.records))
@@ -1966,6 +1968,7 @@ def lower_graph_ir(
     *,
     allow_tile_blocked: bool = True,
     allow_pad64: bool = True,
+    fold_identity_layout: bool = True,
 ) -> LoweredProgram:
     """Lower canonical `GraphIR` into tile-aligned `LayerDesc`s, packed weights, and epilogue tables."""
     program, _diagnostics = lower_graph_ir_with_diagnostics(
@@ -1973,5 +1976,6 @@ def lower_graph_ir(
         hw_config=hw_config,
         allow_tile_blocked=allow_tile_blocked,
         allow_pad64=allow_pad64,
+        fold_identity_layout=fold_identity_layout,
     )
     return program
